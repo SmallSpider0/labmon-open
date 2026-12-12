@@ -55,6 +55,7 @@ from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, snapshot, write_atomic
 from .users import person_of
+from .util import now as board_now
 from .worker import osutil as _WOS
 from .workerctl import clear_overrides
 
@@ -1378,6 +1379,9 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         pending: dict[tuple[str | None, str | None], set[str]] = {}
         roles_by_id: dict[str, list[dict]] = {}
         old, sl = boot(), FB.slots(cfg)                 # 组内服务器加自用主机（自用的克隆配置给“我”开新的时用）
+        hosts_now = {h["id"]: h for h in snapshot().get("hosts") or []}
+        fleet_sts = F._load_state()
+        down_s = float(cfg.get("auto_recover_min", 3)) * 60
         for s in sl:
             try:
                 j, roles, why, is_stopped = _lookup_job(cli, jobs, s, r.human, roles_by_id)
@@ -1392,6 +1396,9 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 continue
             d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
             found[s["id"]] = (j, d)
+            since = _confirmed_down_since(_host_down_info(s, hosts_now, fleet_sts), t, down_s)
+            if since is not None and _job_active(j) and not drop_pending(old.get(s["id"])):
+                _mark_host_fault(s["id"], since, t)
             if C.is_scm_slot(s):
                 R.confirm_running(C.fleet_host_id(s) or s["id"], j)
             def upd(b: dict[str, Any], s: dict[str, Any] = s, j: dict[str, Any] = j, d: dict[str, Any] = d) -> None:
@@ -3981,7 +3988,49 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 def auto_recover_state() -> dict:
     st = load_json(F.state_file("auto_recover.json"), {})
     return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}),
-            "cooldown": dict(st.get("cooldown") or {}), "warned": dict(st.get("warned") or {})}
+            "cooldown": dict(st.get("cooldown") or {}), "warned": dict(st.get("warned") or {}),
+            "platform_fault": dict(st.get("platform_fault") or {})}
+
+
+def host_fault(sid: str, faults: dict | None = None) -> dict | None:
+    """以平台登记 ID 读取故障待修状态。批量消费端共用一次状态读取。"""
+    return (auto_recover_state()["platform_fault"] if faults is None else faults).get(sid)
+
+
+def _mark_host_fault(sid: str, since: float, t: float, *, manual: bool = False) -> None:
+    reason = "管理员标记" if manual else "SSH 持续失联，平台作业仍在运行或排队"
+
+    def update(d: dict) -> bool:
+        faults = d.setdefault("platform_fault", {})
+        if sid in faults and not manual:
+            return False
+        faults[sid] = {"since": round(since), "t": round(t), "src": "manual" if manual else "auto", "reason": reason}
+        return True
+
+    if (manual or not host_fault(sid)) and F.edit_state("auto_recover.json", update):
+        log_events([{"kind": "platform_fault", "host": sid, "msg": f"已标为平台故障待修（{reason}）"}])
+
+
+def clear_host_fault(sid: str) -> None:
+    """收到在线证据即解除待修，独立于自动拉起开关。"""
+    if host_fault(sid):
+        F.edit_state("auto_recover.json", lambda d: d.get("platform_fault", {}).pop(sid, None))
+
+
+def set_host_fault(sid: str, marked: bool, *, cfg: dict) -> None:
+    LS.need("修改平台故障待修状态")
+    slots, hosts, fleet_sts = _active_slots(cfg)
+    s = next((s for s in slots if s["id"] == sid), None)
+    if s is None:
+        raise P.PlatformError(f"找不到在用的服务器 {sid}")
+    if marked:
+        online, _, since = _host_down_info(s, hosts, fleet_sts)
+        if online:
+            raise P.PlatformError(f"{sid} 的 SSH 在线，无需标记故障待修")
+        now = board_now()
+        _mark_host_fault(sid, since or now, now, manual=True)
+    else:
+        clear_host_fault(sid)
 
 
 def _same_down(rec: dict | None, since: float | None) -> bool:
@@ -4017,7 +4066,7 @@ def _clear_recover_host(sid: str) -> None:
         if isinstance(tr, dict) and tr.get("ok") is not None:
             d["tried"].pop(sid, None)
             changed = True
-        for k in ("warned", "cooldown"):
+        for k in ("warned", "cooldown", "platform_fault"):
             if sid in (d.get(k) or {}):
                 d[k].pop(sid, None)
                 changed = True
@@ -4074,42 +4123,51 @@ def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, 
     return False, fails, fst.get("since")
 
 
+def _confirmed_down_since(info: tuple[bool, int, float | None], now: float, down_s: float) -> float | None:
+    online, fails, since = info
+    return since if not online and fails >= 2 and since and now - since >= down_s else None
+
+
 def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, ar: dict,
                         boots: dict, now: float, down_s: float) -> list[tuple[float, dict]]:
     """清除已恢复主机的记录，按失联起点排列本轮可核对的主机。"""
     cands = []
     for s in slots:
         sid = s["id"]
-        online, fails, since = _host_down_info(s, hosts_by_id, fleet_sts)
-        if online:
-            if sid in ar["tried"] or sid in ar["warned"] or sid in ar["cooldown"]:
+        info = _host_down_info(s, hosts_by_id, fleet_sts)
+        if info[0]:
+            if any(sid in ar[k] for k in ("tried", "warned", "cooldown", "platform_fault")):
                 _clear_recover_host(sid)
             continue
-        if fails < 2 or not since or (now - since) < down_s:
+        since = _confirmed_down_since(info, now, down_s)
+        if since is None:
             continue
-        if sid in ar["skip"] or _pending_service(s, boots.get(sid, {})):
+        if sid in ar["skip"] or not s.get("job") or _pending_service(s, boots.get(sid, {})):
             continue
         cd = ar["cooldown"].get(sid)
         if isinstance(cd, dict) and now < float(cd.get("until") or 0):
             continue
         if _same_down(ar["tried"].get(sid), since):
             continue
-        c = (boots.get(sid) or {}).get("clone")
-        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]):
-            continue
         cands.append((since, s))
     cands.sort(key=lambda x: x[0])
     return cands
+
+
+def _can_auto_restart(s: dict, boots: dict) -> bool:
+    clone = (boots.get(s["id"]) or {}).get("clone") or {}
+    return clone.get("taskName") == s["job"] and P.clone_port_ok(clone, s["port"])
 
 
 def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
                       start_fn: _Start | None = None, notify_fn: _Notify | None = None) -> list[str]:
     """平台异常停机自动核对并重新开机保卡（#321，默认关闭）：
     - 仅主租约节点、开启 [fleet] auto_recover、无在途平台操作、服务未准备重启时执行；
-    - 仅对登记着的（关了机的已删掉登记）、未设单台「不自动拉起」豁免且 boot.json 存有有效克隆配置的主机生效；
+    - 仅核对仍在登记的作业；实际拉起仍须未豁免且有有效克隆配置；
     - 触发条件：SSH 连续失联满门槛（fails >= 2 且持续 >= auto_recover_min 分钟，排除单次瞬断）；
     - 登录态失效时按掉线事件去重推紧急告警（登录恢复交由 auto_relogin_tick 或管理员重连）；
-    - 登录态有效时只读查 1 次平台作业列表：仍在运行/排队中则加 30 分钟冷却不动平台；确认已停机则走唯一 submit_job 流程拉起；
+    - 每轮最多只读核对一台主机的同名作业：确认归属且仍活跃则标为故障待修，冷却到期继续核对；
+    - 确认已停机且有有效克隆配置则按原流程拉起，查询出错时进入短冷却；
     - 同一次掉线事件最多自动尝试开机 1 次，失败即熔断转人工绝不重试，主机恢复在线后自动解锁下一轮。"""
     if not LS.primary():
         return []
@@ -4159,8 +4217,10 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
     for since, s in cands:
         sid = s["id"]
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
+        can_restart = _can_auto_restart(s, boots)
         if not logged_in or cli is None:
-            _warn_auth_lost(s, since)
+            if can_restart:
+                _warn_auth_lost(s, since)
             continue
         with _platform_slot() as claimed:
             if not claimed or op().get("active") or DP.restarting():
@@ -4177,7 +4237,8 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
             except P.AuthError as x:
                 err = str(x)
                 logout(f"自动拉起核对时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
-                _warn_auth_lost(s, since, err)
+                if can_restart:
+                    _warn_auth_lost(s, since, err)
                 break
             except (P.PlatformError, OSError) as x:
                 err = str(x)
@@ -4186,11 +4247,16 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 log(f"自动拉起核对 {sid} 平台查询失败：{err}")
                 break
         same = [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"]]
-        if any(_job_active(j) for j in same):
-            F.edit_state("auto_recover.json", lambda d, sid=sid: d.setdefault("cooldown", {}).__setitem__(
-                sid, {"until": round(now + cool_s), "t": round(now), "reason": "平台作业仍在运行/排队中"}))
-            log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"),
-                         "msg": f"{label} 连续失联但平台核对作业仍在运行/排队中，判定为 SSH 抖动或限流，加 {int(cfg.get('auto_recover_cool_min', 30))} 分钟冷却不动平台"}])
+        active = [j for j in same if _job_active(j)]
+        if active or not can_restart:
+            reason = "平台作业仍在运行/排队中" if active else "平台作业已停，缺少有效克隆配置"
+            F.edit_state("auto_recover.json", lambda d: d.setdefault("cooldown", {}).__setitem__(
+                sid, {"until": round(now + cool_s), "t": round(now), "reason": reason}))
+            if active:
+                known_id = P.job_id({"id": (boots.get(sid) or {}).get("job_id")})
+                if (any(P.job_id(j) == known_id for j in active) if known_id else
+                        len(active) == 1 and sum(x["job"] == s["job"] and x["pool"] == s["pool"] for x in slots) == 1):
+                    _mark_host_fault(sid, since, now)
             break
         _mark_recover_try(sid, round(since), now)
         audit_msg = f"{label} 自动拉起中：平台作业已停，正按克隆配置重开"

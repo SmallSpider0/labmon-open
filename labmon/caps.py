@@ -175,6 +175,7 @@ class HostDisplayFields(_HostTraits, total=False):
     platform: dict | None
     lease_end: float | None
     health: dict
+    platform_fault: dict
     op_kind: str
     op_label: str
     auto_res: dict | None
@@ -910,6 +911,11 @@ def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
 
 
 FEATURE_NEEDS: dict[str, FeatureSpec] = {
+    "platform_fault": FeatureSpec(
+        "平台故障待修",
+        "记录 SCM 主机的故障待修状态，暂停普通掉线提醒",
+        lambda c, _rt: (True, "") if c.link == "ssh" and c.platform_ops == "scm" else (False, "仅支持 SCM SSH 主机"),
+    ),
     "queue": FeatureSpec(
         "清单排队与多车道",
         "通过 worker 登记清单文件并按 par 并行调度",

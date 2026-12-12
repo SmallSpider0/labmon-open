@@ -17,6 +17,20 @@ function checkAutoOpsCss(ok, has, fs, path) {
 module.exports = function register(ctx) {
   const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, clickOn, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
+  t("overview", "待修服务器在卡片和提醒栏显示灰态，标记操作限内网管理员", () => {
+    const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/srv/srv-e");
+    const h = page(C, "#/hosts/scm");
+    has(h, 'class="sm mut platform-fault-notes"');
+    has(h, 'class="badge b-mute" data-hstate="down"');
+    has(h, "已启用的保卡巡检照常");
+    ok(!run(C, 'fleetAlerts().some(m => m.includes("srv-e") && m.includes("掉线"))'));
+    has(drw(C, "#/hosts/scm/srv/srv-e"), "解除故障待修");
+    const pub = accCtx(OV, {...ADMIN_ME, entry: "public"}, "#/hosts/scm/srv/srv-e");
+    ok(!drw(pub, "#/hosts/scm/srv/srv-e").includes("解除故障待修"));
+    run(C, 'D.hosts[0] = {...D.hosts[0], platform_fault: D.fleet.servers.find(x => x.id === "srv-e").platform_fault, error: "连不上", health: {state: "down"}}');
+    ok(run(C, 'hostState(D.hosts[0]).label === PLATFORM_FAULT_LABEL && !alertsOf(D.hosts[0]).some(a => a.msg.includes("掉线"))'));
+  });
+
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
     run(O, `SAVED = [D, OPS, history.replaceState]; history.replaceState = (s, t, h) => { location.hash = h; };
@@ -868,7 +882,7 @@ module.exports = function register(ctx) {
     const OV_REC = structuredClone(OV);
     OV_REC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", auto_relogin: false, relogin_state: "off", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
     OV_REC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
-    OV_REC.fleet.ops.auto_recover = {enabled: true, down_min: 3, cool_min: 30,
+    OV_REC.fleet.ops.auto_recover = {enabled: true, down_min: 3,
       skip: {"srv-d": {by: "boss", t: OV.generated - 300}}, tried: {}, cooldown: {}};
     const OR = ovCtx(OV_REC, RR, "#/");
     run(OR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
@@ -942,7 +956,7 @@ module.exports = function register(ctx) {
     const OV_NONE = structuredClone(OV_OK);
     OV_NONE.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", auto_relogin: false, relogin_state: "off", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
     OV_NONE.fleet.ops.auto_renew = {enabled: false, pool_enabled: false, any_enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
-    OV_NONE.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
+    OV_NONE.fleet.ops.auto_recover = {enabled: false, down_min: 3, skip: {}, tried: {}, cooldown: {}};
     const ON = ovCtx(OV_NONE, RR, "#/");
     run(ON, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const topNone = el(ON, "top").innerHTML, hNone = topNone + el(ON, "view").innerHTML;
@@ -1137,7 +1151,7 @@ module.exports = function register(ctx) {
     const OV_AC = structuredClone(OV);
     OV_AC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
     OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
-    OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
+    OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, skip: {}, tried: {}, cooldown: {}};
 
     // 1. 管理员+ops：首页顶栏不再渲染自动运维入口（#388），平台服务器页保留「自动运维」抽屉入口（#775）；默认关闭且未登录时不弹 #sessbar
     const OA = accCtx(OV_AC, {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}, "#/");

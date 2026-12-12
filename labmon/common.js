@@ -1073,6 +1073,15 @@ function hostOpBadge(h) {
 }
 // 主机状态唯一实现（#690 U3a）：全站统一 5 个状态词（在跑 / 空闲 / 准备中 / 暂停接新 / 掉线），取代 workerBadge、ephemeralState 与 navModel 内联状态
 const HOST_STATE_WORDS = Object.freeze(["在跑", "空闲", "准备中", "暂停接新", "掉线"]);
+const PLATFORM_FAULT_LABEL = "平台故障待修";
+const platformFaultText = h => h.platform_fault?.src === "auto"
+  ? "平台上次仍在运行或排队 · SSH 不通 · 已启用的保卡巡检照常"
+  : "管理员标记 · SSH 待恢复 · 已启用的保卡巡检照常";
+function platformFaultNotes(hosts) {
+  const rows = hosts.filter(h => h.platform_fault);
+  return rows.length ? `<div class="sm mut platform-fault-notes">${rows.map(h =>
+    `<div>${esc(h.label || h.id)}：${PLATFORM_FAULT_LABEL}（${platformFaultText(h)}）</div>`).join("")}</div>` : "";
+}
 function hostState(h, now) {
   const c = hostCaps(h), isEph = c.source === "ephemeral";
   const ref = now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
@@ -1100,6 +1109,9 @@ function hostState(h, now) {
   }
   if (!isEph && h?.error && opL) {
     return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: opL, tip: hostOpTip(h)};
+  }
+  if (h?.platform_fault) {
+    return {code: "down", label: PLATFORM_FAULT_LABEL, cls: "b-mute", dot: "var(--faint)", detail: PLATFORM_FAULT_LABEL, tip: platformFaultText(h)};
   }
   if (!isEph && h?.error) {
     return {code: "down", label: "掉线", cls: "b-bad", dot: "var(--bad)", detail: "连不上", tip: String(h.error)};

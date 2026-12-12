@@ -3759,6 +3759,12 @@ class Handler(BaseHTTPRequestHandler):
             if act == "skip_renew":                        # 单台按期切换「本期不续」豁免（#319）
                 return self._json(200, FO.set_skip_renew(str(body.get("id") or ""), bool(body.get("skip")),
                                                          cfg=cfg, account=who.name))
+            if act == "platform_fault":
+                if not isinstance(body.get("marked"), bool):
+                    return self._json(400, {"error": "marked 须为布尔值"})
+                FO.set_host_fault(str(body.get("id") or ""), body["marked"], cfg=cfg)
+                self.board.overview.wake.set()
+                return self._json(200, {"ok": True})
             if act == "skip_recover":                      # 单台切换「不自动拉起」豁免（#321）
                 return self._json(200, FO.set_skip_recover(str(body.get("id") or ""), bool(body.get("skip")),
                                                            cfg=cfg, account=who.name))
@@ -4526,6 +4532,7 @@ ROUTES = [
     _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv", handler="_get_fleet_detail"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
     _R("GET", r"/fleet/.*", "read", admin=True, handler="_get_fleet_fallback"),                       # 兜底：其余组内路由只给管理员
     _R("POST", r"/fleet/pools/refresh", "read", admin=True, handler="_post_fleet_pools_refresh"),     # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
+    _R("POST", r"/fleet/op/platform_fault", "admin", admin=True, lan=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/.*", "admin", admin=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/probe/.*", "admin", admin=True, ops=True, handler="_post_fleet_probe"),
     _R("POST", r"/renew/.*", "admin", admin=True, ops=True, handler="_post_renew"),

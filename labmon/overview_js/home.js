@@ -304,6 +304,7 @@ function hostRowCommon(h, now, st, isEph, noteCls) {
     ? `<span class="sm mut ${noteCls}">${esc(st.detail)}</span>` : "";
   const opL = hostOpLabel(h);
   const offInner = h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>`
+    : h.platform_fault ? `<span class="mut">${platformFaultText(h)}</span>`
     : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>`
     : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`;
   return {jobSum, metaTail, stNote, offInner};
@@ -980,7 +981,8 @@ function home(opts = {}) {
   };
   const activeOrder = order.filter(id => !hidden.has(id));
   const svcAlertHtml = hidden.has("svc") ? svcHiddenAlertBar() : "";
-  const safetyHtml = alertsHtml + svcAlertHtml;
+  const fleetOnly = (D.fleet?.servers || []).filter(x => !hostForSrv(x)?.platform_fault);
+  const safetyHtml = alertsHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + svcAlertHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
   let s = intro + (safetyHtml && !alertsAfterKpi ? safetyHtml : "");
   let shownMods = 0;

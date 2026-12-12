@@ -1892,6 +1892,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         fids = {str(s["id"]) for s in (fleet_servers or []) if isinstance(s, dict) and s.get("id")}
     else:
         fids = {str(x) for x in fleet_ids}
+    faults = FO.auto_recover_state()["platform_fault"]
     for e in hosts:
         c, hs = cfg.get(e["id"], {}), st.setdefault(e["id"], {"fails": 0, "down": None, "warned": []})
         plat_info = e.get("platform") if isinstance(e.get("platform"), dict) else None
@@ -1900,6 +1901,13 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
             fsrv = fleet_server_for_host(c, servers=fleet_servers)
             if fsrv is not None:
                 fid = str(fsrv["id"])
+        sid = fid or e["id"]
+        fault = FO.host_fault(sid, faults)
+        if fault:
+            if e.get("error") or e.get("lan_off"):
+                e["platform_fault"] = fault
+            else:
+                FO.clear_host_fault(sid)
         bop = busy.get(e["id"]) or (busy.get(fid) if fid else None)
         if bop:
             e["op_kind"], e["op_label"] = bop["kind"], bop["label"]
@@ -1922,14 +1930,14 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                 end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
                 lease_exp = bool(end and t >= end - 3600)
                 plat_url = c.get("platform") or (fleet_plat if in_fleet and is_scm_managed else None)
-                plat_up = probe(plat_url) if (not lease_exp and ecaps.platform_ops == "scm" and plat_url) else None
+                plat_up = probe(plat_url) if (not fault and not lease_exp and ecaps.platform_ops == "scm" and plat_url) else None
                 why = host_down_why(ecaps, lease_expired=lease_exp, platform_up=plat_up)
                 hs["down"] = why
                 msg = host_down_event_msg(ecaps, label, hs["since"], why)
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
+                if not fault and not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
                     out.append(msg)
-                if per_host is not None:
+                if not fault and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         else:
             if step == "up":

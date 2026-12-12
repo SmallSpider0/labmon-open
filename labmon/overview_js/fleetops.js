@@ -60,13 +60,117 @@ function toPanel() {
   if (h && !(d && DH[d.k](d.id) === h)) nav(h);
 }
 // 平台操作：确认后直接发起，无有效会话时后端第一步自动无感登录（#917 起全链路无验证码）
+const FOP_WIZ_ACTS = new Set(["wiz", "wizcancel", "wizadv", "wiznew", "wizgo"]);
+const FOP_PERSON_ACTS = new Set(["pgive", "padd", "pedit", "pdef", "pdel", "dklim", "person-pop-save", "pcancel", "psave"]);
+async function fopWizAct(act, body, panel) {
+  if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开新的：选了池（关了机的服务器已删掉登记，#632）
+    const x = body.ids ? srvById(body.ids[0]) : null, move = body.kind === "move";
+    await panel();
+    FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
+            person: move ? x?.holder || null : body.name || null,
+            spec: null, gpus: body.kind === "open" ? 1 : null, ack: false, newp: "", adv: false};
+    wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
+    return 1;
+  }
+  if (act === "wizcancel") { FWIZ = null; return 1; }
+  if (act === "wizadv") { FWIZ.adv = !FWIZ.adv; return 1; }
+  if (act === "wiznew") {
+    const n = FWIZ.newp.trim();
+    if (!NAME_RE.test(n)) { FWIZ.err = "名字也是平台作业名：只能用字母、数字、_ ~ -，最多 32 个"; render(false); return 2; }
+    FWIZ = {...FWIZ, person: n, newp: "", err: null}; wizPreview();
+    return 1;
+  }
+  if (act === "wizgo") {
+    const W = FWIZ;
+    const gpusVal = W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "" ? Number(W.gpus) : null;
+    await startOp(W.kind, {ids: W.sid ? [W.sid] : [], ...(W.kind === "move" ? {} : {person: W.person}), pool: W.pool,
+      ...(W.spec ? {spec: W.spec} : {}), ...(gpusVal != null ? {gpus: gpusVal} : {}), ack: W.ack && W.sid ? [W.sid] : []});
+    return 1;
+  }
+  return 0;
+}
+async function fopPersonAct(act, body) {
+  if (act === "pgive") {
+    if (popIs("pgive", body.name) && POP.place !== body.place) popClose();
+    popToggle("pgive", body.name, {route: location.hash, place: body.place, trigger: personTrigger(act, body.name, body.place)});
+    return 1;
+  }
+  if (act === "padd") {
+    const d = fops().defaults || {};
+    FPED = {name: "", image: d.image || "", run_cmd: d.run_cmd || "", note: "", isNew: true};
+    nav(DH.person("+"));
+    return 1;
+  }
+  if (act === "pedit" || act === "pdef" || act === "pdel") {
+    const n = body?.name || "", p = act === "pdef" ? fops().defaults || {} : fops().people?.[n] || {};
+    if (popIs(act, n) && POP.place !== body?.place) popClose();
+    popToggle(act, n, {route: location.hash, place: body?.place, trigger: personTrigger(act, n, body?.place),
+      draft: {name: n, image: p.image || "", run_cmd: p.run_cmd || "", note: p.note || ""}});
+    if (POP && act !== "pdel") FFOCUS = "fpimg";
+    return 1;
+  }
+  if (act === "dklim") {                      // 共享盘提醒线：在这人的抽屉里改，空着就是不设
+    const v = (document.getElementById("dklim")?.value || "").trim(), n = route().drw?.id;
+    if (v && !(+v > 0)) throw new Error("提醒线要写一个正数（GiB），不设就空着");
+    await diskSet({name: n, limit: v ? +v : null});
+    return 2;
+  }
+  if (act === "person-pop-save") {
+    const pop = POP;
+    if (!pop || !["pedit", "pdef", "pdel"].includes(pop.k) || pop.busy) return 2;
+    const {name, image, run_cmd, note} = pop.draft;
+    const defaults = pop.k === "pdef", remove = pop.k === "pdel";
+    document.activeElement?.blur();
+    pop.busy = true; pop.err = null; render(false);
+    try {
+      OPS = await fleetPost(defaults ? "defaults" : "person", defaults ? {image, run_cmd}
+        : remove ? {name, remove} : {name, image, run_cmd, note, create: false});
+      if (POP === pop) {
+        FFOCUS = pop.trigger; popClose();
+        if (remove) closeDrw();
+      }
+    } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
+    pop.busy = false;
+    return 1;
+  }
+  if (act === "pcancel") { const nw = FPED?.isNew; FPED = null; if (nw) closeDrw(); return 1; }
+  if (act === "psave") {                      // 新的人存好后，抽屉换成这人的
+    const nw = FPED.isNew, name = FPED.name.trim(), editing = FPED;
+    OPS = await fleetPost("person", {name, image: FPED.image, run_cmd: FPED.run_cmd, note: FPED.note, create: nw});
+    if (FPED !== editing) return 2;
+    FPED = null;
+    if (nw) { nav(DH.person(name)); if (ME?.scopes.includes("admin")) accLoad("users"); }
+    return 1;
+  }
+  return 0;
+}
+async function fopPlatformFaultSave(body) {
+  const pop = POP;
+  if (!pop || pop.busy) return;
+  pop.busy = true;
+  render(false);
+  try {
+    await fleetPost("platform_fault", {id: pop.id, marked: body.kind === "1"});
+    popClose();
+    await collectNow(true);
+  } catch (e) {
+    pop.busy = false;
+    pop.err = e.message || String(e);
+  }
+}
 async function fopAct(act, body) {
   FERR = null;
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
   try {
-    if (act === "sync") {
+    if (FOP_WIZ_ACTS.has(act)) {
+      if (await fopWizAct(act, body, panel) === 2) return;
+    }
+    else if (FOP_PERSON_ACTS.has(act)) {
+      if (await fopPersonAct(act, body) === 2) return;
+    }
+    else if (act === "sync") {
       popToggle("sync", "", {route: location.hash, trigger: "fleet-sync"});
       const pop = POP;
       if (pop) {
@@ -89,6 +193,8 @@ async function fopAct(act, body) {
     else if (act === "skiprenew") {
       OPS = await fleetPost("skip_renew", {id: body.ids[0], skip: body.kind === "1"});
     }
+    else if (act === "platform-fault-pop") popToggle(act, body.ids[0]);
+    else if (act === "platform-fault-save") await fopPlatformFaultSave(body);
     else if (act === "skiprecover") {
       OPS = await fleetPost("skip_recover", {id: body.ids[0], skip: body.kind === "1"});
     }
@@ -131,66 +237,6 @@ async function fopAct(act, body) {
     }
     else if (act === "offpick") popToggle("off", body.ids[0]);
     else if (act === "offgo") { await dismissDone(); await startOp("off", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
-    else if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开新的：选了池（关了机的服务器已删掉登记，#632）
-      const x = body.ids ? srvById(body.ids[0]) : null, move = body.kind === "move";
-      await panel();
-      FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
-              person: move ? x?.holder || null : body.name || null,
-              spec: null, gpus: body.kind === "open" ? 1 : null, ack: false, newp: "", adv: false};
-      wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
-    } else if (act === "wizcancel") FWIZ = null;
-    else if (act === "wizadv") FWIZ.adv = !FWIZ.adv;
-    else if (act === "wiznew") {
-      const n = FWIZ.newp.trim();
-      if (!NAME_RE.test(n)) { FWIZ.err = "名字也是平台作业名：只能用字母、数字、_ ~ -，最多 32 个"; return render(false); }
-      FWIZ = {...FWIZ, person: n, newp: "", err: null}; wizPreview();
-    } else if (act === "wizgo") {
-      const W = FWIZ;
-      const gpusVal = W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "" ? Number(W.gpus) : null;
-      await startOp(W.kind, {ids: W.sid ? [W.sid] : [], ...(W.kind === "move" ? {} : {person: W.person}), pool: W.pool,
-        ...(W.spec ? {spec: W.spec} : {}), ...(gpusVal != null ? {gpus: gpusVal} : {}), ack: W.ack && W.sid ? [W.sid] : []});
-    } else if (act === "pgive") {
-      if (popIs("pgive", body.name) && POP.place !== body.place) popClose();
-      popToggle("pgive", body.name, {route: location.hash, place: body.place, trigger: personTrigger(act, body.name, body.place)});
-    }
-    else if (act === "padd") { const d = fops().defaults || {}; FPED = {name: "", image: d.image || "", run_cmd: d.run_cmd || "", note: "", isNew: true}; nav(DH.person("+")); }
-    else if (act === "pedit" || act === "pdef" || act === "pdel") {
-      const n = body?.name || "", p = act === "pdef" ? fops().defaults || {} : fops().people?.[n] || {};
-      if (popIs(act, n) && POP.place !== body?.place) popClose();
-      popToggle(act, n, {route: location.hash, place: body?.place, trigger: personTrigger(act, n, body?.place),
-        draft: {name: n, image: p.image || "", run_cmd: p.run_cmd || "", note: p.note || ""}});
-      if (POP && act !== "pdel") FFOCUS = "fpimg";
-    }
-    else if (act === "dklim") {                      // 共享盘提醒线：在这人的抽屉里改，空着就是不设
-      const v = (document.getElementById("dklim")?.value || "").trim(), n = route().drw?.id;
-      if (v && !(+v > 0)) throw new Error("提醒线要写一个正数（GiB），不设就空着");
-      return diskSet({name: n, limit: v ? +v : null});
-    }
-    else if (act === "person-pop-save") {
-      const pop = POP;
-      if (!pop || !["pedit", "pdef", "pdel"].includes(pop.k) || pop.busy) return;
-      const {name, image, run_cmd, note} = pop.draft;
-      const defaults = pop.k === "pdef", remove = pop.k === "pdel";
-      document.activeElement?.blur();
-      pop.busy = true; pop.err = null; render(false);
-      try {
-        OPS = await fleetPost(defaults ? "defaults" : "person", defaults ? {image, run_cmd}
-          : remove ? {name, remove} : {name, image, run_cmd, note, create: false});
-        if (POP === pop) {
-          FFOCUS = pop.trigger; popClose();
-          if (remove) closeDrw();
-        }
-      } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
-      pop.busy = false;
-    }
-    else if (act === "pcancel") { const nw = FPED?.isNew; FPED = null; if (nw) closeDrw(); }
-    else if (act === "psave") {                      // 新的人存好后，抽屉换成这人的
-      const nw = FPED.isNew, name = FPED.name.trim(), editing = FPED;
-      OPS = await fleetPost("person", {name, image: FPED.image, run_cmd: FPED.run_cmd, note: FPED.note, create: nw});
-      if (FPED !== editing) return;
-      FPED = null;
-      if (nw) { nav(DH.person(name)); if (ME?.scopes.includes("admin")) accLoad("users"); }
-    }
     else if (act === "ka") await startOp("ka", body);
     else if (BACTS.has(act)) await borrowAct(act, body?.ids?.[0] || POP?.id);
     else if (act === "kamark") popToggle("kamark", `${body.ids[0]}:${body.name}`, {busy: false, err: null});
@@ -260,6 +306,17 @@ function skipRenewBtn(x) {
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
 }
 // 单台「不自动拉起」豁免（#321）：卡片、详情抽屉、主机页共用
+function platformFaultBtn(x) {
+  if (!canOps() || !ME?.admin || ME.entry !== "lan" || !(x.down || x.error || x.platform_fault)) return "";
+  const mark = !x.platform_fault, title = mark ? "标为故障待修" : "解除故障待修";
+  const id = esc(x.id), open = popIs("platform-fault-pop", x.id);
+  const btn = `<button class="btn" data-fop="platform-fault-pop" data-id="${id}">${title}</button>`;
+  if (!open) return popConfirm(btn, false);
+  const why = mark ? "暂停普通掉线提醒。已启用的自动拉起照常巡检，SSH 恢复后自动解除。"
+    : "恢复普通掉线提醒。后续仍符合自动识别条件时会再次标记。";
+  const go = `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP.busy ? "disabled" : ""}>${title}</button>`;
+  return popConfirm(btn, true, `<div>${why}</div>${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`, go, false);
+}
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
 function skipRecoverBtn(x) {
@@ -974,7 +1031,7 @@ function autoOpsDrawer() {
         <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
+        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联达门槛后逐台只读核对。作业仍活跃时标记故障待修，冷却到期继续核对，确认停机后尝试拉起保卡")}
         <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
       </section>
     </div>

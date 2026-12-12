@@ -5,10 +5,10 @@ const FSC = {job: "var(--accent)", unknown: "var(--warn)", keepalive: "color-mix
              idle: "color-mix(in srgb, var(--muted) 22%, transparent)", down: "var(--bad)"};
 const fName = x => `${x.holder}（${x.id}）`;
 const fKind = x => x.mine ? "自用" : x.public ? "公用" : "专用";      // 服务器的池类型（抽屉标题、人员抽屉、小签、批量续租都用它）
-const fBadge = x => x.state ? `<span class="badge ${FSB[x.state]}">${FSN[x.state]}</span>` : `<span class="badge b-mute">还没探到</span>`;
+const fBadge = x => x.platform_fault ? hostStateBadge(x) : x.state ? `<span class="badge ${FSB[x.state]}">${FSN[x.state]}</span>` : `<span class="badge b-mute">还没探到</span>`;
 const fShare = x => x.sample?.share && x.state !== "down" ? `<span class="badge b-ok" ${tip("除保活外的实际占用都低于阈值：还能给别人并行用")}>可共享</span>` : "";
 const fState = x => fBadge(x) + (fShare(x) ? " " + fShare(x) : "");
-const fDot = x => x.down ? "var(--bad)" : x.state === "unknown" || leaseSoon(x.lease_end) ? "var(--warn)" : x.state ? "var(--ok)" : "var(--muted)";
+const fDot = x => x.platform_fault ? hostState(x).dot : x.down ? "var(--bad)" : x.state === "unknown" || leaseSoon(x.lease_end) ? "var(--warn)" : x.state ? "var(--ok)" : "var(--muted)";
 // 组员名下服务器自动接入调度 / 仅监控状态与切换（#224/#236，唯一实现）
 let MAN = {busy: false, id: null, where: null, msg: null, err: null};
 const manageBadge = x => !x || x.mine || !x.manage ? ""
@@ -76,7 +76,7 @@ function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首
     if (F.error) out.push(F.error);
     const q = F.quota || {};
     for (const x of [...F.servers, ...mine && F.mine || []]) {    // 平台页、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
-      if (x.down) out.push(`${fName(x)}：掉线 ${dur(now - (x.since || x.last))}，${x.down}`);
+      if (x.down && !x.platform_fault) out.push(`${fName(x)}：掉线 ${dur(now - (x.since || x.last))}，${x.down}`);
       if (leaseSoon(x.lease_end)) out.push(`${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`);
       if (x.guard?.status === "fail") out.push(`${fName(x)}：保活守护${guardText(x)}`);
     }
@@ -292,7 +292,8 @@ function srvBtns(x) {
 }
 // 卡片上一行「在跑什么」：自用主机列顶层的 work（平台操作口径：worker 的任务，含只用 CPU 的，加 labmon 之外的进程），组内服务器列探到的各组负载
 const fWhat = x => { const a = x.sample || {}, work = (x.work || a.work || []).filter(w => w.kind !== "keepalive");
-  return !x.state ? `<span class="mut">还没探到</span>`
+  return x.platform_fault ? `<span class="mut">${platformFaultText(x)}</span>`
+    : !x.state ? `<span class="mut">还没探到</span>`
     : x.state === "down" ? `<span style="color:var(--bad)">${esc(x.down)}</span>`
     : work.length ? work.slice(0, 2).map(w => `<span ${tip([w.label, ...(w.names || [])].join("\n"))}>${w.kind === "unknown" ? "？" : ""}${w.owner && w.owner !== x.holder ? `<b>${esc(w.owner)}</b> 的 ` : ""}${esc(w.label)}</span>`).join("、") + (work.length > 2 ? ` 等 ${work.length} 组` : "")
     : !x.sample ? `<span class="mut">${esc(x.error || "还没探到")}</span>`
@@ -337,7 +338,7 @@ function fleetCard(x) {
     if (mb) tags.push(mb);
     if (fShare(x)) tags.push(fShare(x));
     if (x.idle_h >= FREE_H) tags.push(`<span class="badge b-ok" ${tip(selfView ? `最近连着 ${x.idle_h} 小时只有保活或空闲` : `最近连着 ${x.idle_h} 小时只有保活或空闲：可以问问 ${x.holder} 还用不用，不用就换给别人`)}>闲置 · ${x.idle_h >= 48 ? Math.floor(x.idle_h / 24) + " 天" : x.idle_h + " 小时"}</span>`);
-    if (x.error && !x.down) tags.push(`<span class="sm" style="color:var(--warn)" ${tip(x.error)}>上次没连上</span>`);
+    if (x.error && !x.down && !x.platform_fault) tags.push(`<span class="sm" style="color:var(--warn)" ${tip(x.error)}>上次没连上</span>`);
     if (!selfView && !fops().boot?.[x.id]?.has_clone) tags.push(`<span class="sm" style="color:var(--warn)" ${tip("还没存平台克隆出的整份配置：开机、换人要用它。点「与平台核对」补存")}>开机参数不全</span>`);
   }
   if (x.lw?.risk) tags.push(heatTag(lwHeat(x.lw)));
@@ -754,7 +755,7 @@ function hostDrawer(id) {
   const stExtra = [
     st.detail && st.detail !== st.label && !(h.worker_up && /^运行\s+\d+/.test(st.detail)) ? esc(st.detail) : "",
     h.worker_up ? `运行 ${run.length}${isEph ? "" : ` · 等待 ${wait.length}`}` : "",
-    !isEph && h.error && opL ? "平台操作期间暂不可达，完成后自动恢复" : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
+    !isEph && h.error && opL ? "平台操作期间暂不可达，完成后自动恢复" : h.platform_fault ? platformFaultText(h) : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
   ].filter(Boolean).join(" · ");
   const tagsHtml = hostTags(h, {now});
   const ex = expiryOf(h, now);
@@ -1037,7 +1038,7 @@ function hostsScmTab() {
       D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
         tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
       {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", tip: lease ? `${lease.id} ${ts(lease.lease_end)} 到期` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
-    ]) + fleetAlertBox(al, false);
+    ]) + fleetAlertBox(al, false) + platformFaultNotes(all);
     s += `<div class="card"><div class="chd wrap"><b>平台服务器</b><span class="sm mut">按资源池分组，约 ${Math.round((F.interval || 600) / 60)} 分钟只读探一次；点卡片看详情与曲线</span></div>
       ${pools.map(poolGroup).join("") || hostsEmptyState("你名下当前没有持有的服务器")} ${fLegend()}</div>`;
     if (F.unknown?.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到</span></div><div class="scroll"><table>
@@ -1074,7 +1075,7 @@ function hostsScmTab() {
     D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
       tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
     {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", tip: lease ? `${lease.holder} ${ts(lease.lease_end)} 到期${due.length ? `\n${due.map(x => x.holder).join("、")} 一天内到期，见提醒条` : ""}` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
-  ]) + fleetAlertBox(al);
+  ]) + fleetAlertBox(al) + platformFaultNotes(all);
   const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
   if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
   if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
@@ -1444,7 +1445,7 @@ function srvDrawer(id) {
   const now = D.generated, a = x.sample || {}, F = D.fleet, selfView = LIVE && ME && !ME.admin, P = selfView ? {} : fPanel(x), nh = holdCount(x.holder), cmd = `ssh -p ${x.port} ${x.ssh}`, ph = DH.person(x.holder);
   const head = dHead(`${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}`, esc(x.holder),
     `${esc(fNode(x.ssh))}:${esc(x.port)} · ${fKind(x)}`, `<span class="fc-st">${fBusy(x) || fBadge(x)}</span>${dNav(srvOrder(), id)}`, gdIcon(x));
-  let s = fleetAlertBox(fleetAlerts(true, false).filter(m => m.startsWith(fName(x))), false) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
+  let s = fleetAlertBox(fleetAlerts(true, false).filter(m => m.startsWith(fName(x))), false) + platformFaultNotes([x]) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
   const holderVal = selfView ? esc(x.holder) : `<a href="${esc(ph)}" data-drw="${esc(ph)}">${esc(x.holder)}</a>`;
   const kv = [["使用人", `${holderVal}${nh > 1 ? ` <span class="mut">共占 ${nh} 台</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· 作业 ${esc(x.job)}</span>` : ""}`],
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];
@@ -1454,14 +1455,14 @@ function srvDrawer(id) {
   if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
-    ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span style="color:var(--bad)">${esc(x.error)}</span>` : ""}` : "还没探过"],
+    ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span ${x.platform_fault ? 'class="mut"' : 'style="color:var(--bad)"'}>${esc(x.error)}</span>` : ""}` : "还没探过"],
     ["保活守护", `${esc(guardText(x))}${wk || selfView ? "" : ` <a href="${DH.auto()}">设置</a>`}`]);
   if (x.mine) kv.push(["调度接入", "已在主机清单 [[hosts]] 单独配置"]);
   else if (x.manage) kv.push(["调度接入", `<span class="row wrap" style="gap:6px;align-items:center"><span>${esc(x.manage.why)}</span>${managePop(x, "drw")}${fleetDemotePop(x.id, {where: "srv", showPoolLink: true, showWhy: true})}</span>`]);
   const manNote = (MAN.id === id && MAN.where === "drw" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-drw", id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "")
     + fleetDemoteFeedback(id, "srv");
   const rhId = hostForSrv(x)?.id, rerr = RERR[id] || (rhId && rhId !== id ? RERR[rhId] : "");
-  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${rerr ? `<div class="rn-err">${esc(rerr)}</div>` : ""}` : "";
+  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}${platformFaultBtn(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${rerr ? `<div class="rn-err">${esc(rerr)}</div>` : ""}` : "";
   s += dSec("概况", kvHtml(kv) + manNote + btns) + borrowSec(x) + workerSec(x);
   s += srvNowSec(x) + srvWorkSec(x, {allowKaMark: true});
   const L = x.lw, hm = isManagedScmSrv(x) && hostForSrv(x);

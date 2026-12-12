@@ -459,7 +459,7 @@ function topline() {
   const feedback = offBadge(OFFLINE, `，显示的是 ${tsNear(NOW)} 的数据`) || (BUSY ? '<span class="sm mut">采集中…</span>' : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
-  return s + alertBox(D.alerts, SS.get("agal", false));
+  return s + alertBox(D.alerts, SS.get("agal", false)) + platformFaultNotes(D.hosts);
 }
 
 /* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */

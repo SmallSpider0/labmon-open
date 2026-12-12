@@ -1757,7 +1757,7 @@ VIEW_KEYS = ("generated", "lan", "event_kinds")
 VIEW_DISK = DK.VIEW_DISK
 VIEW_DISK_ALERTS = DK.VIEW_DISK_ALERTS
 # 本人持有服务器的字段白名单（#211、#224）：剥离 lease_cut、using、reserve、known_hosts 等平台/借用内部字段
-SELF_FLEET_KEYS = ("id", "holder", "job", "label", "ssh", "port", "pool", "public", "mine",
+SELF_FLEET_KEYS = ("id", "platform_fault", "holder", "job", "label", "ssh", "port", "pool", "public", "mine",
                    "last", "error", "down", "fails", "since", "started",
                    "lease_end", "last_job", "state", "lw",
                    "strip", "h0", "idle_h", "s7", "s30", "guard", "manage")

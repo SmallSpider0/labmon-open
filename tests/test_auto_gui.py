@@ -67,6 +67,7 @@ class TestSetFleetAuto(MediumTest):
         """已有键原地替换并保留行尾注释，缺键插入 [fleet] 顶层，其余段与注释原样保留。"""
         hf = K.hosts_file()
         hf.write_text(SAMPLE_HOSTS)
+        self.assertEqual(FO.view(F.conf(hf))["auto_recover"]["cool_min"], 30)
         out = K.set_fleet_auto({
             "auto_renew": True,
             "auto_renew_h": 12,
@@ -102,6 +103,7 @@ class TestSetFleetAuto(MediumTest):
         self.assertEqual(parsed["fleet"]["auto_recover"], True)
         self.assertEqual(parsed["fleet"]["auto_recover_min"], 5)
         self.assertEqual(parsed["fleet"]["auto_recover_cool_min"], 40)
+        self.assertEqual(FO.view(F.conf(hf))["auto_recover"]["cool_min"], 40)
         self.assertEqual(parsed["fleet"]["servers"][0]["id"], "srv-demo")
         self.assertEqual(parsed["hosts"][0]["id"], "h-demo")
 

@@ -533,12 +533,19 @@ def state_after(snap: dict, h: dict, t: float) -> bool:
     return snap.get("generated", 0) - h["age"] >= t
 
 
+def platform_fault_skip(h: dict) -> str:
+    if h.get("platform_fault") and h.get("error") and not h.get("lan_off") and not h.get("ephemeral"):
+        return f"跳过已知平台故障待修主机 {h['id']}（恢复上线后由看板自动拉起最新 worker）"
+    return ""
+
+
 def fresh(snap: dict | None, mark: float | None, started: dict) -> bool:
     """快照不早于 mark（采集请求前的时刻）、started 里的各台在写状态且状态不早于拉起：核对读得到这次部署之后的样子。"""
     if snap is None or mark is not None and snap.get("generated", 0) < mark:
         return False
     hs = {h["id"]: h for h in snap.get("hosts") or []}
-    return all((h := hs.get(hid)) and h.get("worker_up") and h.get("age") is not None and h["age"] <= AGE_OK and state_after(snap, h, t)
+    return all((h := hs.get(hid)) and (platform_fault_skip(h) or (h.get("worker_up") and h.get("age") is not None
+               and h["age"] <= AGE_OK and state_after(snap, h, t)))
                for hid, t in started.items())
 
 
@@ -563,6 +570,9 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
         hid = h["id"]
         if h.get("stopped"):
             parts.append(f"{hid} stop 过、不查")
+            continue
+        if skip := platform_fault_skip(h):
+            parts.append(skip)
             continue
         ephemeral = bool(h.get("ephemeral"))
         if ephemeral and h.get("released"):
@@ -847,6 +857,10 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
             for h in snap.get("hosts") or []:
                 hid = h["id"]
                 if h.get("stopped") or h.get("ephemeral") or not (h.get("auto") or h.get("status")) or not (wk or hid in pend or "*" in pend):
+                    continue
+                if skip := platform_fault_skip(h):
+                    say(skip)
+                    left.append(hid)
                     continue
                 if h.get("lan_off") or h.get("error"):
                     bad.append(f"{hid} 连不上、worker 没拉起（{h.get('error') or '不在内网'}）")
