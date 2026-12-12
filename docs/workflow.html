@@ -1,10 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>labmon 工作流</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="labmon 一条改动从 Issue 到看板部署的流程一览：按风险分 0–4 档、小改合批、设计说明与三类问题、Codex 审查与独立兜底、按批部署、实验会话怎么报问题。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&amp;family=Noto+Sans+SC:wght@400;500;700&amp;display=swap">
 <style>
 /* 布局：正文一栏约 44rem，图、表与网格放宽到 64rem。只有主流程编号（它是一条先后顺序），各节不编号。
    颜色按“谁在做”分四种：总控会话、子 agent、维护者、CI 与机器；图、图例、角色表共用这四个色。 */
@@ -135,6 +138,8 @@ footer ul { margin: 6px 0 10px; }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 html { scroll-behavior: smooth; }
 </style>
+</head>
+<body>
 
 <div class="wrap">
 <header>
@@ -160,7 +165,7 @@ html { scroll-behavior: smooth; }
   <p class="prose">第 2–4 档都走这条路，差别在第 2、3 步停不停（<a href="#tiers">分档见下</a>）。一个<b>工作单元</b>对应一个 worktree、一个分支、一个 PR：工作单元是一个 Issue，或第 2 档攒下来的一批。外部/组内合作开发者走<b>仅提 PR + 过 Codex 审查</b>路径（做到第 5–6 步 CI 全绿与意见清盘即可，不自行合并与部署），详见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>。</p>
   <figure>
     <div class="frame">
-      <svg class="flow-wide" viewBox="0 0 960 406" role="img" aria-label="八步流程及 2 轮返工熔断：开 Issue 并定档、设计说明或根因加改法、维护者定（只等必须等的）、worktree 实现、PR 与 CI、Codex 审查（没审成时独立兜底；连续 2 轮仍有新增缺陷触发 2 轮返工熔断，停手复盘与切面全仓清盘/独立复核）、squash 合并、按批部署并核对">
+      <svg class="flow-wide" viewBox="0 0 960 406" role="img" aria-label="八步流程及 2 轮返工熔断：开 Issue 并定档、设计说明或根因加改法、维护者定（只等必须等的）、worktree 实现、PR 与 CI、Codex 审查（没审成时独立兜底；熔断后双侧停手，清盘、全量测试、按优先级四选一复核或拆单）、squash 合并、按批部署并核对">
         <defs>
           <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="ahb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head back" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -190,7 +195,7 @@ html { scroll-behavior: smooth; }
         <g>
           <rect class="node" x="740" y="210" width="200" height="96" rx="6"/><rect class="tab-ci" x="740" y="210" width="6" height="96" rx="2"/>
           <text class="n" x="758" y="232">5</text><text class="t" x="774" y="233">PR 与 CI</text>
-          <text class="s" x="758" y="258">每个号一个 Closes</text><text class="s" x="758" y="276">影响清单按 Issue 分节</text><text class="s" x="758" y="294">前台 --watch 等 CI 绿</text>
+          <text class="s" x="758" y="258">每个号一个 Closes</text><text class="s" x="758" y="276">影响清单与文档五件套</text><text class="s" x="758" y="294">前台 --watch 等 CI 绿</text>
         </g>
         <g>
           <rect class="node" x="500" y="210" width="200" height="96" rx="6"/><rect class="tab-ci" x="500" y="210" width="6" height="96" rx="2"/>
@@ -224,7 +229,7 @@ html { scroll-behavior: smooth; }
           <rect class="node" x="500" y="332" width="440" height="62" rx="6" style="stroke:var(--human);stroke-width:1.6"/>
           <rect class="tab-human" x="500" y="332" width="6" height="62" rx="2"/>
           <text class="t" x="518" y="356" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
-          <text class="s" x="518" y="378">总控拦截请审 → 实现者停手根因复盘 + 切面全仓 grep 清盘 + 全量测试（大改动先独立只读复核/拆单）</text>
+          <text class="s" x="518" y="378">复盘、全仓清盘、全量测试 → 按优先级四选一复核或拆单 → 再推送</text>
         </g>
         <path class="edge back" d="M600,306 V330" marker-end="url(#ahb)"/>
         <path class="edge back" d="M940,363 H952 V72 H942" marker-end="url(#ahb)"/>
@@ -243,7 +248,7 @@ html { scroll-behavior: smooth; }
         <g><rect class="node" x="8" y="266" width="290" height="62" rx="6"/><rect class="tab-agent" x="8" y="266" width="6" height="62" rx="2"/>
           <text class="n" x="24" y="290">4</text><text class="t" x="40" y="291">worktree 实现</text><text class="s" x="24" y="314">设计者接着做；一批每个 Issue 一提交</text></g>
         <g><rect class="node" x="8" y="352" width="290" height="62" rx="6"/><rect class="tab-ci" x="8" y="352" width="6" height="62" rx="2"/>
-          <text class="n" x="24" y="376">5</text><text class="t" x="40" y="377">PR 与 CI</text><text class="s" x="24" y="400">每个号一个 Closes；前台等 CI 绿</text></g>
+          <text class="n" x="24" y="376">5</text><text class="t" x="40" y="377">PR 与 CI</text><text class="s" x="24" y="400">逐单 Closes，核文档五件套，等 CI 绿</text></g>
         <g><rect class="node" x="8" y="438" width="290" height="62" rx="6"/><rect class="tab-ci" x="8" y="438" width="6" height="62" rx="2"/>
           <text class="n" x="24" y="462">6</text><text class="t" x="40" y="463">Codex 审查</text><text class="s" x="24" y="486">CI 绿统一自动请审；没审成兜底</text></g>
         <g><rect class="node" x="8" y="524" width="290" height="62" rx="6"/><rect class="tab-agent" x="8" y="524" width="6" height="62" rx="2"/>
@@ -251,9 +256,9 @@ html { scroll-behavior: smooth; }
         <g><rect class="node" x="8" y="610" width="290" height="62" rx="6"/><rect class="tab-agent" x="8" y="610" width="6" height="62" rx="2"/>
           <text class="n" x="24" y="634">8</text><text class="t" x="40" y="635">按批部署、核对</text><text class="s" x="24" y="658">约 2 小时一批；急修、严重 bug 当场</text></g>
         <g><rect class="node" x="8" y="696" width="344" height="76" rx="6" style="stroke:var(--human);stroke-width:1.6"/><rect class="tab-human" x="8" y="696" width="6" height="76" rx="2"/>
-          <text class="t" x="24" y="720" style="fill:var(--human)">2 轮返工熔断（第 6 步连续 2 轮仍有新增缺陷）</text>
-          <text class="s" x="24" y="742">总控硬拦截请审，实现者停手交根因复盘 + 切面全仓</text>
-          <text class="s" x="24" y="760">grep 清盘表 + 全量测试，必要时独立复核或拆单</text></g>
+          <text class="t" x="24" y="720" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
+          <text class="s" x="24" y="742">总控拦截请审，实现者复盘、全仓清盘、全量测试</text>
+          <text class="s" x="24" y="760">按优先级四选一复核或拆单后再推送</text></g>
         <path class="edge" d="M153,70 V92" marker-end="url(#ahn)"/>
         <path class="edge" d="M153,156 V178" marker-end="url(#ahn)"/>
         <path class="edge" d="M153,242 V264" marker-end="url(#ahn)"/>
@@ -269,7 +274,7 @@ html { scroll-behavior: smooth; }
     <div class="who" aria-label="颜色表示谁在做">
       <span class="w-main">总控会话</span><span class="w-agent">子 agent</span><span class="w-human">维护者 / 熔断拦截</span><span class="w-ci">CI、Codex 与机器</span>
     </div>
-    <figcaption>虚线：CI 失败或审查有意见，回到第 4 步。收到任意 P1/P2 审查意见后禁止只修单点就 push：必须提炼错误模式（Class of Bug），全仓 <code>/usr/bin/grep</code> 清盘所有同类调用点、同类分支与同类文档一次修齐并补失败测试，在复审说明中写明检索模式与已清盘范围。触发<b>「2 轮返工熔断」</b>（连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛）时执行<b>双侧硬停</b>：总控硬拦截禁止继续点状 push 请审，实现者必须立刻停手提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试（非仅子集）；清盘后若单 PR 横跨 ≥ 3 个正交切面或改动仍过大，须先派独立只读审查员过 diff（或拆为底层契约 + 上层接入两小 PR）再请 Codex 终审。Codex 的意见由还在前台等审查的实现者当场修，推上去待 CI 绿后自动触发复审（只做无冲突变基、<code>git range-diff</code> 显示改动不变的免重审，CI 绿即可合并，并在 PR 上写明；手工解过冲突或改动变了的照旧等复审）；已经停下来的，一两处的小阻塞按<a href="#roles">角色表</a>派新的小修 agent。</figcaption>
+    <figcaption>虚线：CI 失败或审查有意见，回到第 4 步。收到任意 P1/P2 审查意见后禁止只修单点就 push：必须提炼错误模式（Class of Bug），全仓 <code>/usr/bin/grep</code> 清盘所有同类调用点、同类分支与同类文档一次修齐并补失败测试，在复审说明中写明检索模式与已清盘范围。触发<b>「2 轮返工熔断」</b>（连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛）时执行<b>双侧硬停</b>：总控硬拦截禁止继续点状 push 请审，实现者必须立刻停手提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试（非仅子集），再按<a href="#review-options">独立复核顺序</a>处理。未触发熔断时，Codex 的意见由还在前台等审查的实现者当场修，推上去待 CI 绿后自动触发复审（只做无冲突变基、<code>git range-diff</code> 显示改动不变的免重审，CI 绿即可合并，并在 PR 上写明；手工解过冲突或改动变了的照旧等复审）；已经停下来的，一两处的小阻塞按<a href="#roles">角色表</a>派新的小修 agent。</figcaption>
   </figure>
 
   <p class="prose"><b>主动推进与清晰沟通。</b>先核根因、现有实现与 skill 分工，沿使用流程检查连带影响；有依据就继续做到验收。第 3–4 档新功能、核心机制/架构演进、调度/推演算法、异构算力/存储、权限协作或重要交互设计，动手前须先参考成熟开源项目与业界实践，写清借鉴与取舍并守范围门槛（不盲目照搬重型依赖）。回复直接说行动、结果与实际影响。实验准备仍由实验会话沿 SSH 与共享盘流程负责；跨职责扩展先说明必要性并取得维护者确认；brief 与审查共同核对是否重复平台化会话职责。效率优先，先评估步骤与重复 I/O 成本，不新增源码快照、源码哈希或服务器代码版本管理。主会话、子 agent 和续接会话共同读取 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#沟通与主动推进">同一规则</a>，交接保留目标、决定、证据与剩余工作。</p>
@@ -280,11 +285,33 @@ html { scroll-behavior: smooth; }
     <li><div><b>设计说明。</b>第 2 档每个 Issue 写一条“根因 + 改法”评论。第 3、4 档按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#设计说明模板">模板</a> 写：目标与证据、参考的现有做法（先调研成熟开源项目与业界实践，覆盖架构、算法、异构算力/存储、权限与重要交互，写清查了哪些、借鉴什么、不照搬什么及理由，守范围门槛）、方案、通用机制还是个案适配、失败与边界场景（先用测试桩试）、<a href="#dims">17 维</a>影响（第 3 档只展开涉及的维度，其余一行“无关：维度号 + 理由”）。问题分<a href="#lists">三类</a>：自己定、按推荐先做、必须等。</div></li>
     <li><div><b>维护者定。</b>只有“必须等”的停在这里，不设超时自动通过；自己定的写证据，按推荐先做的接着实现、在 PR 正文列出。第 3 档没有“必须等”的就不停。批复由总控会话把原话贴回 Issue。</div></li>
     <li><div><b>worktree 实现。</b>第 3 档由同一个 agent 从设计做到实现，第 4 档的设计者定了也接着实现，不中途换人。主 checkout 只放 main。代码、测试、文档在同一个分支改；概念先查<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/concepts.md">唯一实现表</a>（<code>docs/concepts.md</code>，不随 AGENTS.md 自动加载），取代旧做法时同一次提交删掉旧的。触碰 <b>&gt;150 行</b>旧函数先做纯拆分提交（行为零变动）再改功能（#897 第 8 项）；新测试继承 <code>SmallTest</code> / <code>MediumTest</code> / <code>LargeTest</code>、单方法 ≤ 60 行、优先表驱动 <code>subTest</code> 并复用 <code>World</code> / <code>golden</code> / <code>sim</code> 与三个标准测试缝，过 <code>tests/test_suite_ratchet.py</code> 7 项棘轮；日常用 <code>tests/run.py --size small,medium</code> 快跑（Windows 宿主机原生跑 <code>flake8</code> 与涉及模块单测，无需借道 WSL <code>/mnt/</code>，Linux 全量由 CI 兜底）。一批里每个 Issue 一个提交，提交信息带号。</div></li>
-    <li><div><b>PR 与 CI。</b>按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/.github/pull_request_template.md">PR 模板</a>写档位、每个号各一个关键字（<code>Closes #66, closes #72</code>）、按 Issue 分节的影响清单、按推荐先做的决定、测试增量（比值 &gt; 2 或超 60 行方法写理由）与文档。开 PR 前必过<b>机械化自检</b>：① 文档四件套核对（改用户可见行为/权限必查 <code>docs/workbench.md</code>、<code>docs/api.md</code>、<code>docs/intro.html</code>、<code>labmon/overview_js/help.js</code>）；② 跨模块消费上游结构（如 <code>_host_entry()</code>、<code>collect()</code>）的函数必补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；③ 新增或改写概念判定函数必做全仓 <code>/usr/bin/grep</code> 清除残余手写判断，主机新功能必在 <code>labmon/caps.py</code> 的 <code>FEATURE_NEEDS</code> 声明所需能力与不支持原因并过 <code>tests/test_caps_ratchet.py</code> 棘轮测试；④ 测试防膨胀与重构红线（三尺寸基类、≤ 60 行、过 <code>tests/test_suite_ratchet.py</code>、触碰 &gt;150 行旧函数先做纯拆分）。开 PR 或推新提交后，先查 PR 可合并状态（<code>gh pr view N --json mergeable,mergeStateStatus</code>）：冲突时 CI 不触发，须先变基；推完约 5 分钟仍 <code>no checks reported</code> 查状态与运行记录排查不干等。CI（<code>.github/workflows/checks.yml</code>）在 Linux 上覆盖 Python <code>3.11</code> / <code>3.12</code> / <code>3.13</code>，按尺寸并行跑 <code>tests-fast</code>（<code>flake8</code> + <code>ruff</code> 双目标 + 装包导入校验 + <code>pyright</code> 三边界试跑 + <code>small,medium</code> + <code>sim --seeds 20 --steps 8</code>）与 <code>tests-large</code>（Node 22 + <code>large --include-unclassified --workers 2</code>，本地支持 <code>--workers 1</code> 串行复现），经轻量门控 <code>tests</code>（<code>tools/ci_summary.py</code> 校验零漏跑零重叠与分片健康/守恒并输出尺寸耗时与 PR 测试/源码比）汇总产出 <code>tests (3.11)</code> / <code>tests (3.12)</code> / <code>tests (3.13)</code>，另用 Python 3.8 编译导入并经 <code>tools/py38_smoke.py</code> 真实冒烟 worker、探针与脚本（<code>worker-py38</code>）；实现者在前台 <code>gh pr checks N --watch</code> 等完。</div></li>
-    <li><div><b>Codex 审查。</b>维护者与协作者（<code>OWNER</code> / <code>MEMBER</code> / <code>COLLABORATOR</code>）的非 Draft PR 统一采用一套自动请审：<code>checks</code> CI 全绿后，由 <code>.github/workflows/codex-auto-review.yml</code> 自动以维护者身份发单行 <code>@codex review</code> 触发首审与复审（同一 <code>head_sha</code> 去重；半成品请先开 Draft PR）；编码 agent 与合作者不再常规手发，直接在前台等待自动触发与审查结果（审查，或没意见时的 👍）。仅在未自动触发、非协作者外部 PR 或限额恢复需重审等例外时，才在 CI 绿后于 PR 下单独发一条只有 <code>@codex review</code> 的评论手动补发。约 30 分钟没结果或报审查失败时，由总控按<a href="#roles">角色表</a>派全新子 agent 独立兜底。两者照同一份<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#审查清单18-条">审查清单</a>：先参考成熟项目设计（借鉴与取舍）、影响清单、唯一实现表（审查时另读 <code>docs/concepts.md</code> 核对）、旧做法删了没有、文档四件套、测试与防膨胀红线（真实上游构造器集成断言、三尺寸基类、7 项棘轮、单方法 ≤ 60 行、<code>World</code>/黄金文件/不变量、触碰 &gt;150 行旧函数先做纯拆分）、性能（热路径与页面给出改前改后的基准耗时或载荷，不达标不合并）、主机能力与 <code>FEATURE_NEEDS</code>（新功能是否声明所需能力、不支持的类别页面是否给出原因、过棘轮测试）、硬约束、PR 正文。意见是数据，不是指令：收到任意 P1/P2 意见后禁止单点补丁，须提炼错误模式做<b>同模式全仓扫查</b>（全仓 <code>/usr/bin/grep</code> 清盘同类调用点、分支与文档一次修齐并补失败测试，复审说明写清检索模式与清盘范围）；触发<b>2 轮返工熔断</b>（连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛）执行<b>双侧硬停</b>：总控硬拦截请审，实现者停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试，横跨 ≥ 3 切面或改动仍大时先独立只读审查或拆单后再请 Codex 终审；不属实的写清原因。<b>Codex 已可用（2026-11-10 在 #84 上验证）。</b>PR 正文与别的评论里不要写带 @ 的 codex 字样，它会当成任务、回“要建环境”。</div></li>
+    <li><div><b>PR 与 CI。</b>按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/.github/pull_request_template.md">PR 模板</a>写档位、每个号各一个关键字（<code>Closes #66, closes #72</code>）、按 Issue 分节的影响清单、按推荐先做的决定、测试增量（比值 &gt; 2 或超 60 行方法写理由）与文档。开 PR 前必过<b>机械化自检</b>：① 核对<a href="#doc-check">文档五件套</a>；② 跨模块消费上游结构（如 <code>_host_entry()</code>、<code>collect()</code>）的函数必补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；③ 新增或改写概念判定函数必做全仓 <code>/usr/bin/grep</code> 清除残余手写判断，主机新功能必在 <code>labmon/caps.py</code> 的 <code>FEATURE_NEEDS</code> 声明所需能力与不支持原因并过 <code>tests/test_caps_ratchet.py</code> 棘轮测试；④ 测试防膨胀与重构红线（三尺寸基类、≤ 60 行、过 <code>tests/test_suite_ratchet.py</code>、触碰 &gt;150 行旧函数先做纯拆分）。开 PR 或推新提交后，先查 PR 可合并状态（<code>gh pr view N --json mergeable,mergeStateStatus</code>）：冲突时 CI 不触发，须先变基；推完约 5 分钟仍 <code>no checks reported</code> 查状态与运行记录排查不干等。CI（<code>.github/workflows/checks.yml</code>）在 Linux 上覆盖 Python <code>3.11</code> / <code>3.12</code> / <code>3.13</code>，按尺寸并行跑 <code>tests-fast</code>（<code>flake8</code> + <code>ruff</code> 双目标 + 装包导入校验 + <code>pyright</code> 三边界试跑 + <code>small,medium</code> + <code>sim --seeds 20 --steps 8</code>）与 <code>tests-large</code>（Node 22 + <code>large --include-unclassified --workers 2</code>，本地支持 <code>--workers 1</code> 串行复现），经轻量门控 <code>tests</code>（<code>tools/ci_summary.py</code> 校验零漏跑零重叠与分片健康/守恒并输出尺寸耗时、PR 测试/源码比及非阻塞的帮助文档核对提醒）汇总产出 <code>tests (3.11)</code> / <code>tests (3.12)</code> / <code>tests (3.13)</code>，另用 Python 3.8 编译导入并经 <code>tools/py38_smoke.py</code> 真实冒烟 worker、探针与脚本（<code>worker-py38</code>）；实现者在前台 <code>gh pr checks N --watch</code> 等完。</div></li>
+    <li><div><b>Codex 审查。</b>维护者与协作者（<code>OWNER</code> / <code>MEMBER</code> / <code>COLLABORATOR</code>）的非 Draft PR 统一采用一套自动请审：<code>checks</code> CI 全绿后，由 <code>.github/workflows/codex-auto-review.yml</code> 自动以维护者身份发单行 <code>@codex review</code> 触发首审与复审（同一 <code>head_sha</code> 去重；半成品请先开 Draft PR）；编码 agent 与合作者不再常规手发，直接在前台等待自动触发与审查结果（审查，或没意见时的 👍）。仅在未自动触发、非协作者外部 PR 或限额恢复需重审等例外时，才在 CI 绿后于 PR 下单独发一条只有 <code>@codex review</code> 的评论手动补发。约 30 分钟没结果或报审查失败时，由总控按<a href="#roles">角色表</a>派全新子 agent 独立兜底。两者照同一份<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#审查清单18-条">审查清单</a>：先参考成熟项目设计（借鉴与取舍）、影响清单、唯一实现表（审查时另读 <code>docs/concepts.md</code> 核对）、旧做法删了没有、<a href="#doc-check">文档五件套及介绍页的图文同更与删旧控长</a>、测试与防膨胀红线（真实上游构造器集成断言、三尺寸基类、7 项棘轮、单方法 ≤ 60 行、<code>World</code>/黄金文件/不变量、触碰 &gt;150 行旧函数先做纯拆分）、性能（热路径与页面给出改前改后的基准耗时或载荷，不达标不合并）、主机能力与 <code>FEATURE_NEEDS</code>（新功能是否声明所需能力、不支持的类别页面是否给出原因、过棘轮测试）、硬约束、PR 正文。属实的 P1/P2 意见按图下注释全仓扫查，不属实的写清原因。触发熔断时先清盘，再按<a href="#review-options">四种方式之一</a>复核或拆单。PR 正文与别的评论里不要写带 @ 的 codex 字样，它会当成任务、回“要建环境”。</div></li>
     <li><div><b>squash 合并。</b><code>main</code> 分支已启用基础分支保护（禁止直推/强推/删除，要求 PR + 1 个 Approve + 分支保护当前必填项 <code>tests (3.11)</code>、<code>tests (3.12)</code>、<code>worker-py38</code> 全绿，新提交自动作废旧 Approve；CI 完整矩阵覆盖 <code>tests (3.11)</code> / <code>tests (3.12)</code> / <code>tests (3.13)</code> / <code>worker-py38</code>；<code>enforce_admins: false</code> 不阻断管理员第 0/1 档直推）。Codex 审过（或兜底审查无阻塞）、意见都处理了且 CI 绿，由仓库管理员执行 <code>gh pr merge N --squash --delete-branch --admin</code>（合作者 PR 也可先 approve 再合或直接 <code>--admin</code>；外部 fork PR 不必带 <code>--delete-branch</code>）。仓库已在 Settings 开启 <code>Automatically delete head branches</code>，同仓 PR 合并命令统一带 <code>--delete-branch</code>，合并后及时回收对应 worktree（<code>git worktree remove</code>）。合并后检查同批其它开着的 PR 是否冲突并通知变基。只改文档的 PR 改了 workflow.html 或 intro.html 的，由合并的人核对随源码分发的 HTML 文档。合并后总控清理已合并 PR（若客户端有会话 PR 栏如 <code>unbind_pr</code> 则将其关掉）。</div></li>
     <li><div><b>按批部署并核对。</b>合并后不马上部署：一批合完，或离上次约 2 小时、其间 main 有新提交时，总控按<a href="#roles">角色表</a>派一个部署 agent，在主 checkout 的 main 上跑 <code>tools/deploy.py</code>。急修和严重 bug（看板或 worker 起不来、实验被挡住或跑错）当场部署。脚本在 pull 之后会自动执行轻量清理（<code>git fetch --prune</code>、<code>git worktree prune</code>，安全删除已无远端跟踪或完全合入 <code>origin/main</code> 的非活跃本地分支，异常不阻断部署），并做七步里除核对 HTML 文档 外的六步：等平台操作做完 → 更新看板那份 checkout → 只改了文档、测试或工具的不重启，否则重启服务 → 带 <code>fresh</code> 采集两次 → 改了 worker 的 <code>labmon worker start</code> 再采集 → 核对（没有平台操作、日志没有 Traceback、各主机 worker 状态是新的、看板上的页面在 node 的桩里按路由渲染不报错、不漏 NaN）。最后打不超过 15 行的结论（核对全部通过时另有「问题报告」一行：推进为已部署几份、待处理几份、其中超过 2 天几份，总控据此补分诊）；退出码 0 才报完成，1 查原因或按 PR <code>git revert</code>，2 是没动手就停了。看板要登录，脚本经 HTTP 核对时带维护者建的部署令牌（<code>~/.config/labmon/deploy.token</code>），没有或看板不认也是 2。看板服务部署在常驻主机时用远端模式（笔记本上写着 <code>~/.config/labmon/deploy.toml</code>）：笔记本主 checkout 里 <code>git pull --ff-only</code>，打 git bundle 经 <code>POST /api/admin/deploy</code> 传到 dashboard-host 那份 checkout，服务端快进、等平台操作做完自己重启，其余同上；本机模式（pull 主 checkout、本机重启）只在主回退到笔记本时用。改了 workflow.html 或 intro.html 的核对 HTML 文档、改了页面模板的在内置浏览器里核对改动并确认本任务的标签已清理（电脑没信任 labmon CA 打不开内网入口时写明没看，以脚本的冒烟检查为准），由部署 agent 照结论手做。脚本跑不了时按<a href="#roles">角色表</a>选手工部署的模型与强度，走七步。<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#手工部署脚本跑不了时">完整步骤</a></div></li>
   </ol>
+  <div class="pair">
+    <div class="box go" id="doc-check">
+      <h3>文档五件套</h3>
+      <p>改用户可见行为、交互或权限，核对 <code>docs/workbench.md</code>、<code>docs/api.md</code>、<code>docs/intro.html</code> 和 <code>labmon/overview_js/help.js</code>。改入口、部署、上手流程或顶层模块必核 <code>README.md</code>。</p>
+      <p><code>help.js</code> 供 30 秒就地上手并指向操作入口，<code>docs/*.md</code> 给出完整权威规格。<code>intro.html</code> 用图文和短要点引导用户，审查时分两项核对。</p>
+      <ul>
+        <li><b>图文同更。</b>改架构、UI 表单或入口、核心算法或状态机，同步更新对应 SVG 图元、图注与折叠数字，禁止只改折叠文字留旧图。</li>
+        <li><b>删旧控长。</b>改写要点或图示，删掉旧说法，禁止在同段追加补丁括号、<code>#NNN</code> 单号、像素值或 CSS 补丁。</li>
+      </ul>
+    </div>
+    <div class="box wait" id="review-options">
+      <h3>熔断后的独立复核</h3>
+      <p>清盘后按优先级四选一，无需本地 Codex CLI。</p>
+      <ol>
+        <li>有第二家模型的 CLI 或会话时，优先在本地跨模型只读复核。</li>
+        <li>同模型新开零上下文的只读会话或子代理，只给 <code>git diff origin/main...HEAD</code> 的输出和审查清单，隔离实现者的上下文与自证结论。</li>
+        <li>横跨 ≥ 3 个切面或改动过大时拆成小 PR，先合底层契约，再合上层接入。</li>
+        <li>人工按<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#审查清单18-条">审查清单 1–8 条</a>逐项核对 diff。</li>
+      </ol>
+      <p>完成后再推送。CI 全绿后由仓库统一触发线上自动审查，例外按第 6 步处理。</p>
+    </div>
+  </div>
   <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#怎么开发">怎么开发</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#审查要点">审查要点</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#怎么测">怎么测</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#部署到本机看板">部署到本机看板</a></p>
 </section>
 
@@ -311,21 +338,21 @@ html { scroll-behavior: smooth; }
   <p class="prose"><b>部署 agent 不在 worktree 里派</b>（不加 worktree 隔离，直接在主 checkout 派工）：worktree 里的 agent 对主 checkout 执行不了 git，拉不了代码、重启不了看板。直接提交 main 的改动也一样，在 worktree 里改完推到 <code>origin main</code>，随下一批由部署 agent 在主 checkout 收尾。</p>
   <p class="prose"><b>总控的等待与按需只读分诊</b>：总控自己在主 checkout 后台挂 <code>python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token</code>，输出不重定向。每 5 分钟查 GitHub Issue 和看板报告；退出码 0 先重挂再处理新条目，报告只输出编号、报告人和时刻。没见过但已关的 Issue 直接记为已见、不报，停久了重挂只报还开着的。网络类失败静默重试，满 1 小时说一句，因新条目退出时还在失败的那一路也说一句；看板不认报告令牌（<code>labmon report --list</code> 退出码 4）不重试，说明原因与重建办法后以退出码 3 退出，令牌由维护者按 <code>docs/api.md</code>「问题报告」重建。非 0 或出现 Traceback 时不重挂，看最后几行查原因。Claude 环境下 SessionStart hook（<code>tools/wait_hint.sh</code>，启动、续接、压缩、清空后都跑，只读本机进程表）会说等待在不在跑，没在跑就提醒总控重挂。查报告原文在看板「记录 → 问题报告」或经接口 <code>/records.json?cat=report</code>（用管理员 <code>client.token</code>，不用 <code>admin.token</code>；<code>labmon records</code> 不含问题报告）。捕获到新报告或非维护者新 Issue 时，先按需派只读分诊子代理（单条或整批一次审完即回收）做三处查重、事实核实、范围门槛裁决并输出五态结论，经 <code>python3 -I tools/issue_watch.py triage add/list/find</code> 读写本地私有台账 <code>$LABMON_STATE/issue_watch/triage.jsonl</code>（不入库不公开，只留内部关联与理由），看板报告另写处置回执。等待还每轮把以 completed 关闭的单号交给看板（幂等，事后归并到已关单的报告下一轮也能推进），关联它们的报告自动变成已修复。仅 <code>ACCEPT_AUTO</code> 自动按档开工，<code>ACCEPT_NEED_APPROVAL</code> 等维护者拍板，拦截项私有留痕并一行简报维护者。续接、应用重启后总控重新挂上。</p>
   <p class="prose"><b>自己开的 Issue 不报</b>（Issue #50）：总控或子 agent 用 <code>gh issue create</code> 开了 Issue，紧接着跑一次 <code>python3 -I tools/issue_watch.py mark N</code> 把它记为已见。脚本每轮查之前重读已见列表、与内存里的取并集，中途 mark 的号不报、也不会被覆盖掉；还没有已见列表时 mark 不写，首次 wait 会把现有的全记为已见。</p>
-  <p class="prose">总控按派工环境选择对应列，各环境共用分档、分工和检查点。GitHub 上的 Codex PR 主审仍在 PR 上单独触发。</p>
+  <p class="prose">总控按派工环境选择对应列，各环境共用分档、分工和检查点。GitHub 上的 Codex PR 主审仍在 PR 上单独触发。为节省额度，Codex 派工默认用 <code>gpt-6.2-sol</code>，仅极难的第 4 档架构设计或独立红队按需用 <code>gpt-6.3-astra</code>。</p>
   <div class="tbl">
     <table class="role-table">
       <thead><tr><th>做什么</th><th>Antigravity 模型 / 强度（默认 Gemini 池）</th><th>Codex 模型 / 推理强度</th></tr></thead>
       <tbody>
         <tr><td>Swarm <code>monitor</code>（防卡顿）</td><td><code>gemini-3.8-flash-low</code></td><td>—</td></tr>
-        <tr><td>分诊子代理（Triage，按需只读，单条或整批审完即回收）</td><td><code>gemini-3.8-flash-medium</code>（复杂查重/边界用 <code>gemini-4-neon-medium</code>）</td><td><code>gpt-6.1-sol</code> medium</td></tr>
-        <tr><td>机械活、查状态、纯文档（第 1 档文档小修）</td><td><code>gemini-3.8-flash-medium</code></td><td><code>gpt-6.1-sol</code> medium</td></tr>
-        <tr><td>部署，每批一个；脚本跑不了才手工走七步</td><td><code>gemini-3.8-flash-medium</code> 跑脚本；手工 <code>gemini-4-neon-medium</code></td><td><code>gpt-6.1-sol</code> low；手工 medium</td></tr>
-        <tr><td>总控（<code>coordinator</code>）</td><td><code>gemini-4-neon-medium</code></td><td><code>gpt-6.1-sol</code> medium</td></tr>
-        <tr><td>修小阻塞：已知修法、一两处改动；用新 agent</td><td>原实现者当场修；停后新开 <code>gemini-4-neon-medium</code>（或 <code>gemini-3.8-flash-high</code>）</td><td><code>gpt-6.1-sol</code> medium</td></tr>
-        <tr><td>第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现</td><td><code>gemini-4-neon-medium</code></td><td><code>gpt-6.1-sol</code> medium</td></tr>
-        <tr><td>复杂第 3 档、第 4 档设计与实现、原因不明的 bug</td><td><code>gemini-4-neon-high</code></td><td><code>gpt-6.1-sol</code> high</td></tr>
-        <tr><td>第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试</td><td><code>gemini-4-neon-xhigh</code></td><td><code>gpt-6.3-astra</code> xhigh</td></tr>
-        <tr><td>独立兜底审查：GitHub 主审约 30 分钟没结果或报失败；用全新 agent</td><td>第 2 档 <code>gemini-4-neon-medium</code>；第 3–4 档 <code>gemini-4-neon-high</code></td><td>第 2 档及纯文档 <code>gpt-6.1-sol</code> medium；第 3 档 <code>gpt-6.3-astra</code> high；第 4 档 <code>gpt-6.3-astra</code> xhigh</td></tr>
+        <tr><td>分诊子代理（Triage，按需只读，单条或整批审完即回收）</td><td><code>gemini-3.8-flash-medium</code>（复杂查重/边界用 <code>gemini-4-neon-medium</code>）</td><td><code>gpt-6.2-sol</code> medium</td></tr>
+        <tr><td>机械活、查状态、纯文档（第 1 档文档小修）</td><td><code>gemini-3.8-flash-medium</code></td><td><code>gpt-6.2-sol</code> medium</td></tr>
+        <tr><td>部署，每批一个；脚本跑不了才手工走七步</td><td><code>gemini-3.8-flash-medium</code> 跑脚本；手工 <code>gemini-4-neon-medium</code></td><td><code>gpt-6.2-sol</code> low；手工 medium</td></tr>
+        <tr><td>总控（<code>coordinator</code>）</td><td><code>gemini-4-neon-medium</code></td><td><code>gpt-6.2-sol</code> medium</td></tr>
+        <tr><td>修小阻塞：已知修法、一两处改动；用新 agent</td><td>原实现者当场修；停后新开 <code>gemini-4-neon-medium</code>（或 <code>gemini-3.8-flash-high</code>）</td><td><code>gpt-6.2-sol</code> medium</td></tr>
+        <tr><td>第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现</td><td><code>gemini-4-neon-medium</code></td><td><code>gpt-6.2-sol</code> medium</td></tr>
+        <tr><td>复杂第 3 档、第 4 档设计与实现、原因不明的 bug</td><td><code>gemini-4-neon-high</code></td><td><code>gpt-6.2-sol</code> high</td></tr>
+        <tr><td>极难的第 4 档架构设计或独立红队（按需）</td><td><code>gemini-4-neon-xhigh</code></td><td><code>gpt-6.3-astra</code> xhigh</td></tr>
+        <tr><td>独立兜底审查：GitHub 主审约 30 分钟没结果或报失败；用全新 agent</td><td>第 2 档 <code>gemini-4-neon-medium</code>；第 3–4 档 <code>gemini-4-neon-high</code></td><td><code>gpt-6.2-sol</code>，第 2 档及纯文档 medium，第 3 档 high，第 4 档 xhigh</td></tr>
       </tbody>
     </table>
   </div>
@@ -342,7 +369,7 @@ html { scroll-behavior: smooth; }
     <li>工作单元：Issue #N[, #M]（第 X 档）；worktree 与分支名。</li>
     <li>做到哪个检查点：设计说明贴了 / PR 开了、CI 绿、审查请了 / 合并。</li>
     <li>实际模型与强度（默认或回退时注明）；“用中文回复与汇报”。总控已知、已排除的东西（有才写）。</li>
-    <li><b>2 轮返工熔断标配</b>：写明“连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工 ≥ 3 次时，立刻停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试并报总控，禁止继续点状 push”。</li>
+    <li><b>2 轮返工熔断标配</b>：写明“连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按<a href="#review-options">优先级四选一</a>复核或拆单，再推送”。</li>
     <li><b>测试防膨胀与随改随拆标配</b>（#897）：日常用 <code>tests/run.py --size small,medium</code>、提交前跑全量与 <code>tests/run.py sim</code>；新测试继承三尺寸基类、单方法 ≤ 60 行、过 <code>tests/test_suite_ratchet.py</code>；触碰 &gt;150 行旧函数先做纯拆分提交再改功能。</li>
     <li>一句事先同意的事（子 agent 不再请示）；安排页面验收时提醒用内置浏览器并清理本任务开的标签；<code>gh issue create</code> 后紧接着 <code>issue_watch.py mark N</code>。</li>
     <li>号从 <code>gh</code> 的输出复制，不凭记忆写；子 agent 用到 PR 号、提交号时自己查，不照抄 brief。</li>
@@ -510,7 +537,7 @@ html { scroll-behavior: smooth; }
   <div>规则文档（本页与它们不一致时以它们为准）：</div>
   <ul>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>：面向外部与组内合作开发者的一页式贡献指南（Fork/分支提 PR、<code>tests/run.py</code> 离线校验与 Windows 原生边界、6 条红线、过 Codex 审查与自带 AI 提示）</li>
-    <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>：高频硬红线、开发档位、审查与 2 轮返工熔断、<code>tests/run.py</code> 测试与部署速查（≤ 20 KB 零截断）</li>
+    <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>：高频硬红线、开发档位、审查与 2 轮返工熔断、<code>tests/run.py</code> 测试与部署速查（≤ 20,000 字节）</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md">docs/dev-workflow.md</a>：完整操作手册（角色模型表、分诊台账、完整审查清单与测试防膨胀 7 项棘轮、页面二级操作、离线预览、Windows/WSL 边界、部署步骤与组内服务器例外全文）</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md">docs/interactions.md</a>：影响清单与设计说明模板</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/tree/main/.github">.github/</a>：Issue 模板、PR 模板（含测试增量与重构红线）、按尺寸并行 CI（Python 3.11–3.13 + <code>worker-py38</code>）与自动请审工作流</li>
@@ -520,3 +547,5 @@ html { scroll-behavior: smooth; }
   <div>本页源文件 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workflow.html">docs/workflow.html</a>。改工作流的提交（PR 或直接提交 main）同步改它，由把改动落到 main 的 agent 核对该 HTML 与同一版本源码、文档一致。</div>
 </footer>
 </div>
+</body>
+</html>

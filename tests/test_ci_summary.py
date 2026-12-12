@@ -284,6 +284,61 @@ class CiSummarySmallTest(SmallTest):
             self.assertEqual((rc2, errs2), (0, []))
             self.assertIn("跳过统计", md2)
 
+    def test_help_reminders_in_job_summary(self) -> None:
+        """按文档消除提醒，同类路径合并，帮助文件本身不算看板源码。"""
+        intro, help_js, readme = "docs/intro.html", "labmon/overview_js/help.js", "README.md"
+        board = "labmon/overview_js/hosts.js"
+        cases = [
+            ([board, "labmon/overview_js/list.js"], [intro + "#board", help_js]),
+            ([board, intro], [help_js]),
+            ([board, help_js], [intro + "#board"]),
+            ([board, help_js, intro], []),
+            ([help_js], []),
+            (["labmon/push.py"], [intro + "#push-guide"]),
+            (["tools/deploy.py"], [readme]),
+            (["labmon/colab.py"], [intro + "#a-ephemeral"]),
+            (["labmon/colab_launch.py"], [intro + "#a-ephemeral"]),
+            (["labmon/colab_relay.py", "labmon/worker/pure.py"], [intro + "#a-ephemeral", intro + "#a-sim"]),
+            (["labmon/{old.py => renew.py}", "labmon/fleetops.py"], [intro + "#a-renew"]),
+            (["labmon/disk.py"], ["共享盘", readme]),
+            (["labmon/users.py", readme], ["权限"]),
+            (["labmon/users.py", intro], [readme]),
+            (["tests/test_renew.py"], []),
+            (["labmon/renew.py.bak", "labmon/workerctl.py"], []),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fast = _write_json(root / "fast.json", _make_report())
+            large = _write_json(root / "large.json", _make_report(selected_ids=["c", "d"]))
+            gate = _write_json(root / "gate.json", {"flake8_ok": True, "sim_ok": True})
+            for paths, expected in cases:
+                diff = "".join(f"0\t1\t{path}\n" for path in paths)
+                with self.subTest(paths=paths), mock.patch.object(CS, "_run_git_numstat", return_value=(diff, None)):
+                    rc, md, errors = CS.evaluate_and_summarize(
+                        python_version="3.11", fast_result="success", large_result="success",
+                        fast_report_path=fast, fast_gate_path=gate, large_report_path=large, diff_base="abc123",
+                    )
+                    self.assertEqual((rc, errors), (0, []))
+                    self.assertEqual("帮助文档核对提醒" in md, bool(expected))
+                    for hint in expected:
+                        self.assertEqual(md.count(hint), 1)
+                    for doc in (intro, help_js, readme):
+                        if doc in paths:
+                            self.assertNotIn(doc, md)
+
+    def test_missing_git_skips_help_reminders(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(CS.subprocess, "run", side_effect=FileNotFoundError):
+            root = Path(td)
+            rc, md, errors = CS.evaluate_and_summarize(
+                python_version="3.11", fast_result="success", large_result="success", diff_base="abc123",
+                fast_report_path=_write_json(root / "fast.json", _make_report()),
+                fast_gate_path=_write_json(root / "gate.json", {"flake8_ok": True, "sim_ok": True}),
+                large_report_path=_write_json(root / "large.json", _make_report(selected_ids=["c", "d"])),
+            )
+            self.assertEqual((rc, errors), (0, []))
+            self.assertIn("跳过统计", md)
+            self.assertNotIn("帮助文档核对提醒", md)
+
     def test_cli_entrypoints_and_checks_yml_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gate_p = Path(td) / "gate.json"

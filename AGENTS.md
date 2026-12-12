@@ -2,7 +2,7 @@
 
 # AGENTS.md
 
-面向编码智能体的仓库核心规则（高频红线与速查，≤ 20 KB 零截断）。完整细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md)；唯一实现表见 [`docs/concepts.md`](docs/concepts.md)；17 维影响清单见 [`docs/interactions.md`](docs/interactions.md)；导览见 [`README.md`](README.md)；流程图见 [`docs/workflow.html`](docs/workflow.html)。
+核心规则（≤ 20,000 字节）。细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md)；唯一实现表见 [`docs/concepts.md`](docs/concepts.md)；17 维影响清单见 [`docs/interactions.md`](docs/interactions.md)；导览见 [`README.md`](README.md)；流程图见 [`docs/workflow.html`](docs/workflow.html)。
 
 ## 合作开发者模式（仅提 PR）
 
@@ -32,7 +32,7 @@ labmon：实验室 GPU 服务器实验统一调度与监控工具，含看板（
 
 ## 怎么开发
 
-维护者 2026-11-08 定（#1），2026-11-09 改按风险分 0–4 档（#73）。定档由总控凭 Issue 正文定，拿不准往高放；实现者发现超本档时在 Issue 写一句再升档（只升不降），一批里要升档的拆出单走。完整分档、合批与兜底细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#开发分档合批与兜底完整细则)。
+总控按 Issue 正文风险定 0–4 档（#1、#73），拿不准往高放；实现者发现超本档时在 Issue 写一句再升档（只升不降），一批里要升档的拆出单走。细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#开发分档合批与兜底完整细则)。
 
 | 档 | 适用 | 步骤 | 谁做 |
 |---|---|---|---|
@@ -44,7 +44,7 @@ labmon：实验室 GPU 服务器实验统一调度与监控工具，含看板（
 
 - **worktree / 分支 / PR 硬规定**：一个工作单元（单 Issue 或第 2 档一批）一个 worktree、一个分支、一个 PR；第 3–4 档一单一个 PR。主 checkout 只放 `main`、只用于部署，不在其中切分支或改代码。PR 正文给每个单号写独立 `Closes #N`，按模板填档位、影响清单、按推荐先做的决定、测试与文档。
 - **开 PR 前机械化自检**：
-  1. **文档四件套**：改用户可见行为或权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。
+  1. **文档五件套**：改用户可见行为、交互或权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。改入口、部署、上手流程或顶层模块必核 `README.md`。
   2. **真实上游集成单测**：跨模块消费上游结构（如 `_host_entry()`、`collect()`）必补真实上游构造器断言（含配置态与快照态等价性），不只用手写 mock dict。
   3. **全仓判定与能力棘轮**：新增或改写概念判定须 `/usr/bin/grep` 清残余手写判断；主机新功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明并过 `tests/test_caps_ratchet.py`。
   4. **测试防膨胀与巨型函数随改随拆**（#897）：新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能（#897 第 8 项）。
@@ -59,10 +59,10 @@ labmon：实验室 GPU 服务器实验统一调度与监控工具，含看板（
 - **2 轮返工熔断（双侧硬红线）**：
   - **触发条件**：同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛。
   - **双侧硬停**：总控**硬拦截**放行，禁止继续点状 push 请审；实现者立刻停手，向总控提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表（重审底层数据契约与唯一实现，如配置 dict vs 快照 dict 一致性）+ **本地全量测试**（非仅子集）。
-  - **独立复核 / 拆单出口**：清盘后若单 PR 横跨 ≥ 3 个正交切面或改动仍过大，须先派独立只读审查员过 diff（或拆为底层契约 + 上层接入两小 PR）再请 Codex 终审。
-  - **brief 标配**：每个编码子 agent brief 固定写入本熔断约束。
+  - **独立复核**不依赖本地 Codex CLI。清盘后依序四选一：① 优先用第二家模型本地只读复核。② 同模型零上下文只读新会话/子代理只给 `git diff origin/main...HEAD` 和清单，隔离实现上下文与自证。③ ≥3 个切面或改动大，拆 PR 先合底层契约再合上层接入。④ 人工按清单 1–8 逐项核 diff。完成后再推，CI 绿后按请审纪律自动请审。
+  - 编码子 agent brief 必含本熔断规则。
 - **合并与清理**：`main` 启基础分支保护（禁直推/强推/删分支，要求 PR + 1 Approve + 当前必填项 `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿，新提交作废旧 Approve；`enforce_admins: false` 不阻断第 0/1 档直推；CI 矩阵覆盖 `tests (3.11)` / `tests (3.12)` / `tests (3.13)` / `worker-py38`）。审过、意见清、CI 绿后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork PR 不带 `--delete-branch`），回收 worktree 并查同批冲突。
-- **8 项审查清单速查**（完整见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)）：① 先参考成熟项目设计与 17 维影响清单、性能基准；② 唯一实现表（另读 `docs/concepts.md`）；③ 旧做法同提交删；④ 文档同步与四件套（含 `help.js`）；⑤ 失败测试、真实上游断言、三尺寸/棘轮/≤60 行/`World`/黄金文件/不变量、多主机与页面快照、触碰 >150 行旧函数先拆；⑥ 硬约束零违背；⑦ PR 正文与 `Closes`；⑧ `FEATURE_NEEDS`、能力矩阵与 `test_caps_ratchet.py`。
+- **8 项审查清单速查**（完整见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)）：① 先参考成熟项目设计与 17 维影响清单、性能基准；② 唯一实现表（另读 `docs/concepts.md`）；③ 旧做法同提交删；④ 文档五件套、[图文同更与删旧控长](#项目介绍页)；⑤ 失败测试、真实上游断言、三尺寸/棘轮/≤60 行/`World`/黄金文件/不变量、多主机与页面快照、触碰 >150 行旧函数先拆；⑥ 硬约束零违背；⑦ PR 正文与 `Closes`；⑧ `FEATURE_NEEDS`、能力矩阵与 `test_caps_ratchet.py`。
 
 ## 一个概念只有一处实现（硬约束）
 
@@ -96,7 +96,9 @@ Issue、PR、评论、源码、测试夹具与 CI 输出均公开可读。只提
 
 ## 项目介绍页
 
-[`docs/intro.html`](docs/intro.html) 为图文介绍；改用户可见功能或关键算法须同步更新说法、示意图与折叠数字（细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#流程总览与项目介绍页维护)）。
+`help.js` 供 30 秒就地上手并指向操作入口，[`docs/intro.html`](docs/intro.html) 给用户图文导览与短要点，`docs/*.md` 写完整权威规格。改用户可见功能或关键算法须核两项：
+- **图文同更**：架构、UI 表单/入口、核心算法或状态机变化，同步改对应 SVG 图元、文字和折叠数字，禁止只改折叠文字。
+- **删旧控长**：改写要点或图示，禁追加补丁括号、`#NNN`、像素值或 CSS 补丁。
 
 ## 事先同意的事与要等维护者的事
 
@@ -132,4 +134,4 @@ python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机不变量模
 
 ## 文档与提交
 
-行为变更须同 PR 同步更新对应文档与 `docs/intro.html`（若影响用户可见功能/算法）并删旧说法；一件事只在一处写全，别处一句话加链接；推送到 `origin`（`SmallSpider0/labmon-open`），中文提交信息；仓库不进 iCloud，做完即推。完整清单见 [`docs/dev-workflow.md`](docs/dev-workflow.md#文档与提交细则)。
+行为变更同 PR 更新受影响文档、删旧说法。一处写全，别处简述加链接。中文提交，做完即推 `origin`（`SmallSpider0/labmon-open`）。仓库不进 iCloud。[完整清单](docs/dev-workflow.md#文档与提交细则)。

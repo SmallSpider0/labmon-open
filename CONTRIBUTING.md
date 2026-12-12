@@ -72,7 +72,7 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
 2. **公开仓库脱敏（仅用合成数据）**：本仓库公开可读。Issue、PR、评论、源码、测试夹具与截图严禁出现真实主机名/编号、资源池名、项目名、人名、账号、内网地址、令牌、证书私钥、生产日志或私有报告编号；页面截图仅允许使用 `tests/pages/preview.py` 的合成离线预览。
 3. **一个概念一处实现与能力声明**：动手前先搜唯一实现表 [`docs/concepts.md`](docs/concepts.md)，已有概念直接复用或扩展，取代旧做法时同提交删旧；新增或改写概念判定函数后全仓 `/usr/bin/grep` 清掉残余手写判断；跨模块消费上游结构（如 `_host_entry()`、`collect()`）须补真实上游构造器集成断言；涉及主机能力或新主机功能须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持时的自然中文原因，并通过 `tests/test_caps_ratchet.py`。
 4. **测试防膨胀棘轮与巨型函数随改随拆**（#897）：新测试文件必须继承 `tests/sizes.py` 的 `SmallTest` / `MediumTest` / `LargeTest`，新 `def test_*` 方法硬上限 **≤ 60 行**，优先表驱动 `subTest` 并复用 `tests/scenario.py`（`World`）、`tests/golden.py`、`tests/sim/` 与三个标准测试缝（`labmon/util.now()` / `fixtures.Clock`、`state.write_atomic` / `fixtures.touch_changed`、`LABMON_FAKE_DISK_FREE_GB`），且通过 `tests/test_suite_ratchet.py`（7 项指标只降不升）；触碰 **>150 行**旧函数须先提纯拆分提交（行为零变动）再改功能（完整写法见 [`docs/dev-workflow.md`「审查清单」第 5 条](docs/dev-workflow.md#审查清单18-条)）。
-5. **行为变更同步文档四件套**：改动用户可见行为、页面交互或权限时，同 PR 更新受影响文档并删除旧说法，必核四件套：`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`（改动工作流规则时同步 `docs/workflow.html`）。
+5. **文档五件套**。改用户可见行为、页面交互或权限时核对 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。改入口、部署、上手流程或顶层模块必核 `README.md`。同 PR 更新受影响文档并删旧说法，介绍页按[图文同更与删旧控长](docs/dev-workflow.md#审查清单18-条)核对。改工作流同步 `docs/workflow.html`。
 6. **全中文文案与提交**：Issue/PR 说明、文档、代码注释、页面文字与 commit message 一律使用中文（代码标识符、命令与路径保留原文）；页面提到某人用“这人”或名字，不用“他/她”。
 
 ---
@@ -84,7 +84,12 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
   - 仅在例外情况（未自动触发、令牌待续期、Draft 转正后未重跑 `checks`、非协作者外部 PR 或限额恢复需重审）下，才在 CI 全绿后于 PR 下**单独发一条仅包含 `@codex review` 一行的评论**手动补发（无写权限时由维护者代发）。
 - **严禁误触发**：PR 正文与普通评论里**不要写带 `@` 的 codex 字样**（会被当成建环境任务而非代码审查）。
 - **收到 P1/P2 属实意见 → 同模式全仓扫查**：不要只修单点就 push。应提炼错误模式（Class of Bug），全仓 `/usr/bin/grep` 扫出所有同类调用点、分支与文档一次修齐，补上在旧代码上会失败的测试，并在回复中写清检索模式与已清盘范围。若意见不属实，写清代码或规则依据，不照意见降低需求或关掉测试。
-- **连续 2 轮未收敛 → 停下来做根因清盘**：若同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次仍未收敛，停止点状修补，先复盘漏查原因、按切面全仓 `/usr/bin/grep` 重审底层数据契约并跑通本地全量测试（切面过杂时拆分为小 PR），清盘说明贴在 PR 评论后再请审。
+- **2 轮返工熔断**。同一 PR 连续 2 轮复审仍有新增逻辑或同类缺陷，或累计返工提交 ≥ 3 次仍未收敛，立即停止点状修补和推送。复盘漏查原因，按切面用 `/usr/bin/grep` 全仓重查数据契约与唯一实现，跑本地全量测试，在 PR 评论贴清盘表和结果。
+- **独立复核不依赖本地 Codex CLI**。清盘后按下列优先级四选一，完成后再推送。CI 全绿后由仓库统一触发线上自动审查，外部 PR 等例外按上文处理。
+  1. 有第二家模型的 CLI 或会话时，优先用它在本地只读复核。
+  2. 只有同一模型时，新开零上下文的只读会话或子代理，只给 `git diff origin/main...HEAD` 的输出和审查清单，不传实现者的上下文或自证结论。
+  3. 横跨 ≥ 3 个切面或改动过大时，拆成小 PR，先合底层契约，再合上层接入。
+  4. 人工按[审查清单 1–8 条](docs/dev-workflow.md#审查清单18-条)逐项核对 diff。
 - **免重审情形**：若仅因 `main` 前进做了无冲突变基，且 `git range-diff` 显示改动完全不变，在 PR 评论写明即可，无需重新请审；手工解过冲突或改动有变化时须重新请审。
 
 ---

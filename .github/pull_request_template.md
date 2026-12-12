@@ -56,9 +56,11 @@ Closes #
 - [ ] 新增或改写概念判定函数：已全仓 `/usr/bin/grep` 清除残余手写判断（不留配置/快照混用分支）；无关写“无关”
 - [ ] 主机相关功能与能力声明（#690 Q8）：已在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力并补齐 `CAP_PROFILES` 矩阵断言，对不支持的主机类别在页面/命令行给出自然中文原因（`supports`），且 `tests/test_caps_ratchet.py` 棘轮只降不升；无关写“无关”
 
-**文档**
+**文档**（不涉及的项写“无关”，合并后由落到 main 的人核对 HTML）
 - [ ] 文档在本 PR 里一起改了（不另开 PR 补）；行为变了的地方已同步、旧说法已删：README.md / docs/workbench.md / docs/worker.md / docs/fleet.md / docs/schema.md / docs/scheduler.md（设计与依据）/ skills/lab-experiments/SKILL.md / AGENTS.md / docs/concepts.md（唯一实现表）/ docs/workflow.html（改了工作流时）
-- [ ] 改了用户可见行为或权限：已核对文档四件套（`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`，合并后由落到 main 的 agent 核对 HTML 文档，见 AGENTS.md「项目介绍页」）；没改的写“无关”
+- [ ] 文档五件套。用户可见行为、交互或权限变化已核对 `docs/workbench.md`、`docs/api.md`、`docs/intro.html` 和 `labmon/overview_js/help.js`。入口、部署、上手流程或顶层模块变化已核对 `README.md`。完整规格写在 `docs/*.md`，介绍页只保留用户图文导览与短要点，`help.js` 供 30 秒就地上手并指向操作入口
+- [ ] `docs/intro.html` 图文同更。改架构、UI 表单或入口、核心算法或状态机时，已同步修改对应 SVG 图元、图注与折叠数字，未只改折叠文字。请写明图名与改动的节点或连线
+- [ ] `docs/intro.html` 删旧控长。已改写要点或图示并删除旧说法，未在同段追加补丁括号、`#NNN` 单号、像素值或 CSS 补丁
 
 **返工复审清盘**（仅收到审查意见返工时填写）
-- [ ] 收到 P1/P2 审查意见时已做「同模式全仓扫查」（同类调用点、分支、文档一次修齐）并写明清盘范围；若触发「2 轮返工熔断」（连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛），已停手清盘（维护者流程向总控提交根因复盘，外部合作者在 PR 评论说明清盘结果）：
+- [ ] 收到 P1/P2 审查意见时已做「同模式全仓扫查」（同类调用点、分支、文档一次修齐）并写明清盘范围；若触发「2 轮返工熔断」（连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛），已停手清盘（维护者流程向总控提交根因复盘，外部合作者在 PR 评论说明清盘结果），写明本地全量测试结果和采用的独立复核或拆单方式。
