@@ -1,6 +1,13 @@
 // 工作台总览、全路由与记录卡冒烟、调度卡、看板服务小卡、多主机、全站分段条及工作台恶意/缺省快照检查。
 "use strict";
 
+function checkHostRowCss(ok) {
+  const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.html"), "utf8");
+  ok(/\.hrow-main\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(ovCss), ".hrow-main 须启用 tabular-nums 等宽数字对齐");
+  const medCss = ovCss.match(/@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*861px\)\s*\{([\s\S]*?)\n\}/);
+  ok(!!medCss && /grid-template-columns:\s*minmax\(120px,\s*1\.2fr\)\s+206px\s+minmax\(54px,\s*0\.45fr\)\s+138px/.test(medCss[1]), "861–1120px 中等桌面轨道最小总宽须适配 861px 侧栏展开净宽（≤ 567px）");
+}
+
 module.exports = function register(ctx) {
   const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
   let O = null;
@@ -1479,10 +1486,7 @@ module.exports = function register(ctx) {
     const rowColab = run(C, "hostCompactRow(__g833colab, {inPoolGroup: false})");
     has(rowColab, ">临时实例</span>", "Colab 紧凑行保留 1 个主类标识");
     ok(!rowColab.includes(">限时计费</span>") && !rowColab.includes(">临时盘</span>") && !rowColab.includes(">推模式</span>"), "Colab 紧凑行不得平铺 4 个能力胶囊");
-    const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.html"), "utf8");
-    ok(/\.hrow-main\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(ovCss), ".hrow-main 须启用 tabular-nums 等宽数字对齐");
-    const medCss = ovCss.match(/@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*861px\)\s*\{([\s\S]*?)\n\}/);
-    ok(!!medCss && /grid-template-columns:\s*minmax\(120px,\s*1\.2fr\)\s+206px\s+minmax\(54px,\s*0\.45fr\)\s+138px/.test(medCss[1]), "861–1120px 中等桌面轨道最小总宽须适配 861px 侧栏展开净宽（≤ 567px）");
+    checkHostRowCss(ok);
   });
 
   t("overview", "#790 总览页轻量自定义：抽屉入口、3 档预设、模块显隐调序与 sortBind、安全硬保护、密度同源、旧键迁移与关注置顶", () => {
