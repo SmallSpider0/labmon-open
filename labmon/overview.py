@@ -2004,6 +2004,10 @@ def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) 
     out = []
     for h in snap["hosts"]:
         rs = relaunch_state(h)
+        if rs["code"] == "running" and F.worker_fresh(h):
+            if marker := FO.guest_pending(h):
+                FO.finish_guest(h, marker)
+            continue
         if rs["code"] == "slow":                     # 进程在、这一轮慢（#599）：不替换；同一次慢（按状态时刻认）只记一条
             rec = cast(dict, last.get(h["id"])) if isinstance(last.get(h["id"]), dict) else {}
             key = (h.get("status") or {}).get("t") or 0
@@ -2021,12 +2025,15 @@ def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) 
         prev_t = rec.get("t", 0) if isinstance(rec, dict) else (rec or 0)
         if time.time() - prev_t < RELAUNCH_GAP:
             continue
+        marker = FO.guest_pending(h)
         if start is not None:
             rc, text = start(h["id"])
         elif host_caps(h).source == "member":
             rc, text = run_out("start", h["id"], [], deploy="if_missing")
         else:
             rc, text = run_out("start", h["id"], [])
+        if rc == 0 and marker:
+            FO.finish_guest(h, marker)
         last[h["id"]] = {"t": round(time.time()), "rc": rc, "err": "" if rc == 0 else _relaunch_err(text)}
         msg = (f"{h['label']}：worker 不在" + (f"（状态停在 {fmt_time(h['status']['t'])}）" if h.get("status") else "")
                + ("，已重新拉起" if rc == 0 else f"，拉起失败（退出码 {rc}）"))

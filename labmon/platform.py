@@ -371,6 +371,28 @@ def drop_session(user: str) -> None:
     del_secret("platform-token", user)
 
 
+JOB_PAGE_SIZE = 50
+
+
+class JobPage(list[dict]):
+    """保留第一页的完整性，调用方过滤作业前先核对分页证据。"""
+
+    def __init__(self, data: dict) -> None:
+        rows = data.get("workManageVOList", data.get("list"))
+        super().__init__(rows if isinstance(rows, list) else [])
+        total, pages = data.get("total"), data.get("pages")
+        try:
+            self.truncated = (not isinstance(rows, list) or int(pages or 0) > 1 or
+                              (len(self) >= JOB_PAGE_SIZE if total in (None, "") else int(total) != len(self)))
+        except (ValueError, TypeError, OverflowError):
+            self.truncated = True
+
+
+def jobs_truncated(rows: list[dict]) -> bool:
+    """没有分页信息的普通列表，满页时无法证明已经列全。"""
+    return getattr(rows, "truncated", len(rows) >= JOB_PAGE_SIZE)
+
+
 class Client:
     def __init__(self, base: str, timeout: float = 30) -> None:
         self.base = base.rstrip("/")
@@ -441,10 +463,10 @@ class Client:
         if not self.token:
             raise PlatformError("登录返回里没有令牌")
 
-    def jobs(self, task_name: str = "") -> list[dict]:
+    def jobs(self, task_name: str = "") -> JobPage:
         """作业列表第一页（50 条）；task_name 非空时按作业名查，像在网页上搜名字。"""
-        d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": task_name})
-        return (d or {}).get("workManageVOList") or []
+        d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": JOB_PAGE_SIZE}, "poolName": "", "taskName": task_name})
+        return JobPage(d or {})
 
     def roles(self, jid: str | int) -> list[dict]:
         return (self.call("GET", f"/workManage/getWorkTaskInfo/{jid}") or {}).get("workTaskRoleVOList") or []
