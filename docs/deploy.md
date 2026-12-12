@@ -262,7 +262,7 @@ labmon server lease --release    # 释放（是这台的才清空）；本机标
 
 笔记本只当冷备（#163，`labmon/backup.py`）：每天经 API 取一份看板服务那台的状态，留 14 份，需要时一条命令在笔记本（或新机器）上恢复成看板服务。
 
-- **包里有**：状态根下的全部（内置 SQLite 数据库 `state/labmon.db`（服务端需 SQLite ≥ 3.24 以支持 WAL 与 UPSERT）、快照、组内服务器状态、账号库 `users.json`、`projects.json`、项目配置等）、主机清单 `hosts.toml`，与 `manifest.json`（何时、哪台、哪个提交、`storage: "sqlite-wal"`、服务里的项目配置路径）。其中 `state/labmon.db` 经标准库 `sqlite3.backup()` 在线一致导出并转为单文件自包含副本，不阻断服务写入，自动跳过 `-wal`/`-shm`/`-journal` 临时文件与历史 `*.migrated` 迁移归档副本；打包前先把还没迁的旧 JSONL（`events.jsonl`、`hostlog/`、`usage/`、项目 `history.jsonl`）迁进库，这些旧文件不再进包，恢复后不会重复导入。
+- **包里有**：状态根下的全部（内置 SQLite 数据库 `state/labmon.db`（服务端需 SQLite ≥ 3.24 以支持 WAL 与 UPSERT）、快照、组内服务器状态、账号库 `users.json`、`projects.json`、项目配置等）、主机清单 `hosts.toml`，与 `manifest.json`（何时、哪台、哪个提交、`storage: "sqlite-wal"`、服务里的项目配置路径）。其中 `state/labmon.db` 经标准库 `sqlite3.backup()` 在线一致导出并转为单文件自包含副本，不阻断服务写入，自动跳过 `-wal`/`-shm`/`-journal` 附属文件、`labmon.db.tmp*`、`labmon.db.stage*`、`labmon.db.copy*` 暂存文件、`*.db.bak` 与 `*.db.*.bak` 升级快照和历史 `*.migrated` 迁移归档副本。主节点打包前先把还没迁的旧 JSONL（`events.jsonl`、`hostlog/`、`usage/`、项目 `history.jsonl`）迁进库，这些旧文件不再进包，恢复后不会重复导入。备用节点若仍有待迁 JSONL，会拒绝打包并保留原文件。请在主节点打包或等本机接管后再试。
 - 备份文件与笔记本上的备份目录只给自己读（600、700）：里面有账号库的哈希。
 - **不含秘密**：平台密码与登录令牌、推送配置 `notify.d/`、ssh 私钥、证书私钥都不在状态根里，不进包；账号库只有口令与令牌的哈希。本机身份 `server.json`、服务日志、锁与临时文件也不进。每台机器的秘密各自放一份（[平台密码](#平台密码)）。
 - **取**：经内网入口取（`GET /api/admin/backup` 只在内网入口，公网入口回 404，#17）。看板服务那台的管理员建一个 `backup` 令牌，拷到笔记本：
@@ -284,6 +284,7 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 ```
 
 - **交接**（把主换到另一台）：新的那台恢复最近一份备份、装服务（备用待着）→ 旧的那台 `labmon service stop`（释放租约）→ 新的下一轮接管。回退同样：在旧的那台再恢复、装服务，停新的那台（两头的 `[server]` 各留各的，不用手工改主机清单）。
+- **SQLite v2 回退到 v1**（#985）。停服务后切回使用 SQLite v1 的代码，保留当前状态目录、`labmon.db` 和相邻的 WAL、SHM 文件，再启动服务。v2 只增加 `host_cursors`，v1 继续读写原表，升级后已提交的审计仍在。无需改版本号、删表或用旧快照覆盖活库。恢复 v1 冷备时保留源版本。恢复纯 JSONL 冷备时先写回本机身份并标记为备用，再把历史导入 v1。两种情况都在接管后首次写入时升级。
 - **升级回退（降级回旧版 JSONL）**：首次升级迁入 SQLite 后，原 JSONL 文件以 `*.migrated` 原地保留在状态根与各项目 `.labmon/` 下（不进冷备）。如升级后需紧急回退至 `#511` 之前的纯 JSONL 版本：先 `labmon service stop` 停服务 → 将状态根下的 `overview/events.jsonl.migrated`、`overview/hostlog/*.jsonl.migrated`、`overview/usage/*.jsonl.migrated` 与各 `projects/<id>/out/.labmon/history.jsonl.migrated` 去掉 `.migrated` 后缀还原为原文件名 → 将 `labmon.db`（连同旁边的 `labmon.db-wal`、`labmon.db-shm`）移出状态根另行留存 → 切回旧版代码并 `labmon service start`。回退后恢复至升级前的完整历史快照，升级运行期间新写入的记录留在已移出的 `labmon.db` 中。
 
 ## 公版部署路径

@@ -9,12 +9,13 @@
 数据库路径：<state_root>/labmon.db（权限 0o600，WAL 模式）。
 连接策略（#639）：
 - 按库常驻连接（_Pool）：一条写连接在进程内按库写锁（RLock）下独占使用，BEGIN IMMEDIATE 串行化写入，busy_timeout = 5000ms；
-  另留至多 _READERS_IDLE 条空闲只读连接（PRAGMA query_only = ON，WAL 下与写入并发不阻塞），并发读更多时临时多开、用完即关。
+  另留至多 _READERS_IDLE 条空闲只读连接（mode=ro 与 PRAGMA query_only = ON，WAL 下与写入并发不阻塞），并发读更多时临时多开、用完即关。
   进程里一直开着连接，WAL 不会在每次关连接时被 checkpoint 加 fsync（SQLite 只在最后一个连接关闭时这样做），
   提交只写 WAL（synchronous = NORMAL），满 1000 页由 SQLite 自动 checkpoint，checkpoint 后 WAL 截到 journal_size_limit；
 - 连接池只认当前这一个库文件（路径 + inode）：换了状态目录、恢复或删库重建都把旧库的连接全关掉；close_all 关掉全部连接
   （backup.restore 挪目录前、测试清理临时目录前调用，Windows 下文件不被占用），进程退出时 atexit 关闭；
-- 存量旧 JSONL 在首次读写对应表时自动一次性无损导入，事务 COMMIT 成功后改名为 *.migrated（标明「可删」，登记于 docs/concepts.md）；
+- 主节点有写权限时，存量旧 JSONL 在首次读写对应表时自动一次性无损导入，事务 COMMIT 成功后改名为 *.migrated（标明「可删」，登记于 docs/concepts.md）；
+- 主节点首次写入在显式事务内按版本加表。v2 的 host_cursors 只记每台主机各流的位置，原表结构保持不变；
 - 在线一致冷备与恢复统一走 sqlite3.backup()（backup_to / restore_from）。
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 import contextlib
+from functools import wraps
 import hashlib
 import json
 import os
@@ -30,9 +32,10 @@ import sqlite3
 import threading
 import time
 
+from . import util
 from .state import file_sig, iter_rows, state_dir, state_root
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_NAME = "labmon.db"
 MIGRATED_SUFFIX = ".migrated"
 USAGE_KEEP_S = 30 * 86400        # usage 表保留期（30 天，overview / waits 共用）
@@ -69,8 +72,12 @@ def db_path(root: Path | None = None) -> Path:
 
 
 def is_db_file(name: str) -> bool:
-    """判断文件名是否属于 SQLite 主库或 WAL/SHM/Journal 附属文件（backup._skip 与迁移排除共用）。"""
-    return name == DB_NAME or name.startswith(DB_NAME + "-")
+    """按根目录文件名识别主库、附属文件、暂存文件和升级快照。业务文件可以与暂存文件同前缀。"""
+    if name.endswith((".json", ".jsonl")):
+        return False
+    return (name == DB_NAME or name.startswith((DB_NAME + ".tmp", DB_NAME + ".stage", DB_NAME + ".copy"))
+            or name.endswith((".db-wal", ".db-shm", ".db-journal"))
+            or (".db." in name and name.endswith(".bak")))
 
 
 def is_migrated_file(name: str) -> bool:
@@ -81,7 +88,7 @@ def is_migrated_file(name: str) -> bool:
 def is_legacy_file(root: Path, p: Path) -> bool:
     """可删（#511 迁移，2027-01-15 后可删）：p 是否是 migrate_all 会迁进 SQLite 的旧 JSONL（root 是状态根）：
     overview/events.jsonl、overview/hostlog/*.jsonl、overview/usage/*.jsonl、projects/<项目>/out/.labmon/history.jsonl（项目目录不是软链接）。
-    backup._write 先 migrate_all 再打包，这几样已在库里、不再进包，免得恢复后按新 inode 再迁一遍成双份。"""
+    backup._write 在主节点先迁再打包，在备用节点遇到待迁文件就报错，避免漏备或重复导入。"""
     try:
         parts = p.relative_to(root).parts
     except ValueError:
@@ -198,11 +205,23 @@ def _create_private_file(path: Path) -> None:
         pass
 
 
+class _Writer(sqlite3.Connection):
+    """仅在 write_transaction 借出期间记录本轮是否必须回滚。"""
+    rollback_only: bool | None = None
+
+
+def _managed(conn: sqlite3.Connection | None) -> bool:
+    return isinstance(conn, _Writer) and conn.rollback_only is not None
+
+
 def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     _require_sqlite_version()
     # check_same_thread=False：常驻连接会在线程间传递，同一时刻只由一个线程使用（写连接靠按库写锁，只读连接靠借还）
-    conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False)
+    target = path.absolute().as_uri() + "?mode=ro" if readonly else str(path)
+    conn = None
     try:
+        conn = sqlite3.connect(target, uri=readonly, timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None,
+                               check_same_thread=False, factory=sqlite3.Connection if readonly else _Writer)
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute(f"PRAGMA cache_size = -{_CACHE_KB}")
@@ -212,12 +231,18 @@ def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         else:
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(f"PRAGMA journal_size_limit = {_WAL_LIMIT}")
-    except Exception:
-        conn.close()
+    except Exception as exc:
+        if conn is not None:
+            conn.close()
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if readonly and code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN) and not os.access(path.parent, os.W_OK):
+            # 活库可能还有未合并的提交，不能用 immutable 绕开 WAL。
+            raise sqlite3.OperationalError(f"只读目录无法打开 SQLite 库，请检查 WAL 附属文件 -wal、-shm 是否存在且可读：{exc}") from exc
         raise
     return conn
 
 
+# v1 原表与索引，后续版本只追加独立的建表语句。
 _DDL = (
     """
     CREATE TABLE IF NOT EXISTS store_meta (
@@ -318,6 +343,61 @@ _DDL = (
 )
 
 
+_SCHEMA_STEPS = {
+    1: _DDL,
+    2: ("""
+        CREATE TABLE IF NOT EXISTS host_cursors (
+            host TEXT NOT NULL,
+            stream TEXT NOT NULL,
+            inode TEXT NOT NULL DEFAULT '',
+            offset INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            meta TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (host, stream)
+        )
+    """,),
+}
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _upgrade_schema(conn: sqlite3.Connection) -> bool:
+    """持 BEGIN IMMEDIATE 后再认版本。返回能否缓存初始化成功，备用的 v1 库接管后还要重试。"""
+    from . import lease
+
+    read_version = "SELECT val FROM store_meta WHERE key='schema_version'"
+    try:
+        row = conn.execute(read_version).fetchone()
+    except sqlite3.OperationalError:
+        if _has_table(conn, "store_meta"):
+            raise
+        row = None
+    version = int(row[0]) if row else 0
+    if version >= SCHEMA_VERSION:
+        return True
+
+    # lease.set_marker / decide 在转备后仍要写本机审计。空目录仅建审计所需的 v1 基线，既有库不升级。
+    target = SCHEMA_VERSION if lease.primary() else 1
+    if version >= target:
+        return False
+    for step in range(version + 1, target + 1):
+        for stmt in _SCHEMA_STEPS[step]:
+            conn.execute(stmt)
+    if version == 0:
+        conn.executemany("INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
+                         [(f"gen_{tb}",) for tb in _TABLES])
+    if not row:
+        conn.execute("INSERT OR IGNORE INTO store_meta(key, val) VALUES ('schema_version', ?)", (str(target),))
+    else:
+        conn.execute("UPDATE store_meta SET val=? WHERE key='schema_version' AND CAST(val AS INT) < ?",
+                     (str(target), target))
+    if conn.execute(read_version).fetchone() != (str(target),):
+        raise RuntimeError(f"SQLite 版本未推进到 {target}，回滚本次迁移")
+    return target == SCHEMA_VERSION
+
+
 def _is_initialized(path: Path) -> bool:
     key = str(path)
     with _LOCKS_GUARD:
@@ -333,6 +413,44 @@ def _is_initialized(path: Path) -> bool:
     return st.st_ino == ino and st.st_size > 0
 
 
+@contextlib.contextmanager
+def _immediate(conn: sqlite3.Connection, *, pool: _Pool | None = None):
+    """迁移与普通写入共用。BEGIN 失败不能回滚调用方事务，磁盘满时 SQLite 可能已自行回滚。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if pool is not None:
+            # hostlog 在释放 SQLite 写锁前更新备忘，提交失败时须在放开按库写锁前撤销。
+            pool.recent.clear()
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            dirty = conn.in_transaction
+        except sqlite3.Error:
+            dirty = True
+        if dirty and pool is not None:
+            pool.writer = None
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        raise
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """两个进程同时从 DELETE 切到 WAL 时，SQLite 升锁可能跳过 busy_timeout 直接报忙。"""
+    deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+
+
 def _ensure_db(path: Path) -> None:
     _require_sqlite_version()
     if _is_initialized(path):
@@ -341,30 +459,12 @@ def _ensure_db(path: Path) -> None:
         if _is_initialized(path):
             return
         _create_private_file(path)
-        conn = _open_conn(path, readonly=False)
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("BEGIN IMMEDIATE")
-            for stmt in _DDL:
-                conn.execute(stmt)
-            conn.execute(
-                "INSERT OR IGNORE INTO store_meta(key, val) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-            for tb in _TABLES:
-                conn.execute(
-                    "INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
-                    (f"gen_{tb}",),
-                )
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
-        finally:
-            conn.close()
+        with contextlib.closing(_open_conn(path)) as conn:
+            _enable_wal(conn)
+            with _immediate(conn):
+                ready = _upgrade_schema(conn)
+        if not ready:
+            return
         _chmod_private(path)
         try:
             ino = os.stat(path).st_ino
@@ -381,7 +481,7 @@ def _ensure_db(path: Path) -> None:
 class _Pool:
     """一个库文件（按 (st_dev, st_ino) 认）的常驻连接（#639）：writer 只在持 _db_lock(path) 时使用；idle 是空闲只读连接。
     closed 之后借出去的只读连接还回来时直接关掉。"""
-    __slots__ = ("path", "ino", "writer", "idle", "closed", "recent")
+    __slots__ = ("path", "ino", "writer", "idle", "closed", "recent", "readable")
 
     def __init__(self, path: Path, ino: tuple[int, int]):
         self.path = path
@@ -389,6 +489,7 @@ class _Pool:
         self.writer: sqlite3.Connection | None = None
         self.idle: list[sqlite3.Connection] = []
         self.closed = False
+        self.readable = False  # 只缓存读侧已见到的原表，不能据此跳过写侧升级
         # (表, 主机) -> (保留期界, {预键: [上一批已落库的行的拷贝]})：keep_hostlog / keep_usage 跳过上一批已写过的行，见 _recent_split
         self.recent: dict[tuple[str, str], tuple[float, dict]] = {}
 
@@ -432,7 +533,25 @@ def _pool(path: Path) -> _Pool:
 
 
 @contextlib.contextmanager
-def _write_tx(path: Path):
+def _write_tx(path: Path, *, conn: sqlite3.Connection | None = None):
+    """受管事务已先取按库写锁，由外层统一回滚。外部连接可能已持 SQLite 写锁，
+    只能用保存点撤销本批，不能反向申请按库写锁或初始化连接池。"""
+    if conn is not None:
+        if not conn.in_transaction:
+            raise ValueError("外部连接须先开启写事务")
+        if _managed(conn):
+            yield conn
+            return
+        conn.execute("SAVEPOINT labmon_batch")
+        try:
+            yield conn
+            conn.execute("RELEASE labmon_batch")
+        except BaseException:
+            if conn.in_transaction:  # SQLite 可能已因磁盘满或触发器撤销整个事务
+                conn.execute("ROLLBACK TO labmon_batch")
+                conn.execute("RELEASE labmon_batch")
+            raise
+        return
     _ensure_db(path)
     with _db_lock(path):
         pool = _pool(path)
@@ -440,15 +559,8 @@ def _write_tx(path: Path):
             pool.writer = _open_conn(path, readonly=False)
         conn = pool.writer
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
+            with _immediate(conn, pool=pool):
+                yield conn
         finally:
             if pool.closed:                    # 事务途中池被关了（换库、close_all）：写连接用完就关
                 conn.close()
@@ -457,7 +569,6 @@ def _write_tx(path: Path):
 
 @contextlib.contextmanager
 def _read_conn(path: Path):
-    _ensure_db(path)
     pool = _pool(path)
     with _LOCKS_GUARD:
         conn = pool.idle.pop() if pool.idle else None
@@ -472,6 +583,18 @@ def _read_conn(path: Path):
                 pool.idle.append(conn)
         if not keep:
             conn.close()
+
+
+def _readable_db(path: Path) -> bool:
+    """首次建库提交前已有空文件，读方沿用无库语义，不抢写锁。只读检查不填写初始化缓存。"""
+    try:
+        pool = _pool(path)
+    except FileNotFoundError:
+        return False
+    if not pool.readable:
+        with _read_conn(path) as conn:
+            pool.readable = _has_table(conn, "store_meta")
+    return pool.readable
 
 
 def _bump_gen(conn: sqlite3.Connection, table: str) -> None:
@@ -661,11 +784,19 @@ def _usage_params(hid: str, row: dict) -> tuple | None:
     )
 
 
-def migrate_events() -> int:
+def _can_auto_import() -> bool:
+    """发现旧文件才检查。备用或只读目录延后导入，显式冷备仍须保证历史全部进包。"""
+    from . import lease
+    path = db_path()
+    return (lease.primary() and (not path.parent.exists() or os.access(path.parent, os.W_OK))
+            and (not path.exists() or os.access(path, os.W_OK)))
+
+
+def migrate_events(*, explicit: bool = False) -> int:
     """可删（#511 迁移，2027-01-15 后可删）：一次性无损导入旧 overview/events.jsonl。"""
     ev_path = state_dir() / "events.jsonl"
     sig = file_sig(ev_path)
-    if sig is None:
+    if sig is None or (not explicit and not _can_auto_import()):
         return 0
     path = db_path()
     meta_key = "migrated:overview/events.jsonl"
@@ -686,11 +817,11 @@ def migrate_events() -> int:
     return imported
 
 
-def migrate_hostlogs() -> int:
+def migrate_hostlogs(*, explicit: bool = False) -> int:
     """可删（#511 迁移，2027-01-15 后可删）：一次性无损导入旧 overview/hostlog/*.jsonl。"""
     hl_dir = state_dir() / "hostlog"
     files = _legacy_dir_has_jsonl(hl_dir)
-    if not files:
+    if not files or (not explicit and not _can_auto_import()):
         return 0
     path = db_path()
     total = 0
@@ -735,11 +866,11 @@ def migrate_hostlogs() -> int:
     return total
 
 
-def migrate_usage() -> int:
+def migrate_usage(*, explicit: bool = False) -> int:
     """可删（#511 迁移，2027-01-15 后可删）：一次性无损导入旧 overview/usage/*.jsonl。"""
     us_dir = state_dir() / "usage"
     files = _legacy_dir_has_jsonl(us_dir)
-    if not files:
+    if not files or (not explicit and not _can_auto_import()):
         return 0
     path = db_path()
     total = 0
@@ -787,11 +918,11 @@ def migrate_usage() -> int:
     return total
 
 
-def migrate_history(project: str, *, legacy_path: Path | None = None, drop_host: str | None = None) -> int:
+def migrate_history(project: str, *, legacy_path: Path | None = None, drop_host: str | None = None, explicit: bool = False) -> int:
     """可删（#511 迁移，2027-01-15 后可删）：一次性无损导入旧项目 .labmon/history.jsonl。"""
     hp = legacy_path if legacy_path is not None else (state_root() / "projects" / project / "out" / ".labmon" / "history.jsonl")
     sig = file_sig(hp)
-    if sig is None:
+    if sig is None or (not explicit and not _can_auto_import()):
         return 0
     path = db_path()
     meta_key = f"migrated:history:{project}:{hp.resolve()}"
@@ -830,9 +961,9 @@ def migrate_history(project: str, *, legacy_path: Path | None = None, drop_host:
 def migrate_all() -> dict[str, int]:
     """可删（#511 迁移，2027-01-15 后可删）：扫描状态根目录，一次性无损导入全部旧 JSONL。"""
     out = {
-        "events": migrate_events(),
-        "hostlog": migrate_hostlogs(),
-        "usage": migrate_usage(),
+        "events": migrate_events(explicit=True),
+        "hostlog": migrate_hostlogs(explicit=True),
+        "usage": migrate_usage(explicit=True),
         "history": 0,
     }
     p_root = state_root() / "projects"
@@ -842,7 +973,7 @@ def migrate_all() -> dict[str, int]:
                 continue
             hp = d / "out" / ".labmon" / "history.jsonl"
             if hp.is_file():
-                out["history"] += migrate_history(d.name, legacy_path=hp)
+                out["history"] += migrate_history(d.name, legacy_path=hp, explicit=True)
     return out
 
 
@@ -852,7 +983,7 @@ def migrate_all() -> dict[str, int]:
 
 def _table_gen(*tables: str) -> tuple:
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return (str(path),) + (0,) * len(tables)
     with _read_conn(path) as conn:
         return (str(path),) + _get_gens(conn, tables)
@@ -875,15 +1006,96 @@ def usage_sig() -> tuple:
 # events 读写与检索
 # ==============================================================================
 
+@contextlib.contextmanager
+def write_transaction():
+    """主节点将事件和游标放入同一写事务，用 conn= 传递连接。旧文件先独立导入，避免嵌套事务。"""
+    from . import lease
+    lease.need("写入主机事件与游标")
+    migrate_events()
+    migrate_hostlogs()
+    with _write_tx(db_path()) as conn:
+        conn.rollback_only = False
+        try:
+            yield conn
+            if conn.rollback_only:
+                raise RuntimeError("事务内写入失败，必须回滚整笔事务")
+        finally:
+            conn.rollback_only = None
+
+
+def _guard_write(func):
+    """覆盖写接口的整个调用，包括进入 SQL 前的租约检查、筛选和编码。"""
+    @wraps(func)
+    def guarded(*args, conn=None, **kwargs):
+        try:
+            return func(*args, conn=conn, **kwargs)
+        except BaseException:
+            if _managed(conn):
+                conn.rollback_only = True
+            raise
+
+    return guarded
+
+
+def get_cursor(host: str, stream: str, *, conn: sqlite3.Connection | None = None) -> dict | None:
+    """读主机指定流的游标。未建库、尚未升级或从未采集均返回 None。"""
+    if conn is None:
+        path = db_path()
+        if not path.is_file():
+            return None
+        with _read_conn(path) as reader:
+            return get_cursor(host, stream, conn=reader)
+    if not _has_table(conn, "host_cursors"):
+        return None
+    row = conn.execute("SELECT inode, offset, updated_at, meta FROM host_cursors WHERE host=? AND stream=?",
+                       (host, stream)).fetchone()
+    if row is None:
+        return None
+    return {"inode": row[0], "offset": row[1], "updated_at": row[2], "meta": json.loads(row[3])}
+
+
+@_guard_write
+def set_cursor(host: str, stream: str, *, inode: str = "", offset: int = 0, updated_at: float | None = None,
+               meta: dict | None = None, conn: sqlite3.Connection | None = None) -> None:
+    """按主机和流替换整条游标。偏移按字节计，文件轮转时允许回到零。"""
+    from . import lease
+    lease.need("写入主机游标")
+    with _write_tx(db_path(), conn=conn) as tx:
+        tx.execute(
+            "INSERT INTO host_cursors(host, stream, inode, offset, updated_at, meta) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(host, stream) DO UPDATE SET inode=excluded.inode, offset=excluded.offset, "
+            "updated_at=excluded.updated_at, meta=excluded.meta",
+            (host, stream, inode, offset, util.now() if updated_at is None else updated_at, _json_dumps(meta or {})),
+        )
+
+
+@_guard_write
+def delete_host_cursors(host: str, *, conn: sqlite3.Connection | None = None) -> int:
+    """清除该主机各流的游标，保留已入库的事件。"""
+    from . import lease
+    lease.need("清除主机游标")
+    path = db_path()
+    if conn is None and not path.is_file():
+        return 0
+    with _write_tx(path, conn=conn) as tx:
+        return tx.execute("DELETE FROM host_cursors WHERE host=?", (host,)).rowcount
+
+
+@_guard_write
 def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | None = None,
-                  kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None) -> int:
+                  kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None,
+                  conn: sqlite3.Connection | None = None) -> int:
     """批量写入看板事件（events + event_hosts），并按全局保留期与可选按 kind 保留期（如推送审计 30 天）索引裁剪过期行。"""
     if not rows:
         return 0
-    migrate_events()
+    if conn is None:
+        migrate_events()
+    elif keep_s is not None or kind_keep_s:
+        fk = conn.execute("PRAGMA foreign_keys").fetchone()
+        if not fk or fk[0] != 1:
+            raise RuntimeError("裁剪事件依赖级联删除，请在开启事务前执行 PRAGMA foreign_keys=ON")
     now = time.time() if t is None else float(t)
-    path = db_path()
-    with _write_tx(path) as conn:
+    with _write_tx(db_path(), conn=conn) as conn:
         for ev in rows:
             _insert_event_row(conn, ev)
         if keep_s is not None:
@@ -901,7 +1113,7 @@ def find_report(report_id: str) -> dict | None:
     """按 report_id 索引定位最新一条 kind='report' 记录（triage_report 专用）。"""
     migrate_events()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return None
     with _read_conn(path) as conn:
         row = conn.execute(
@@ -921,7 +1133,7 @@ def latest_report_triage() -> dict[str, dict]:
     """经 idx_events_kind_t 索引读取 report_triage，复用 records._collect_triage 唯一聚合每条 report_id 的最新回执。"""
     migrate_events()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return {}
     with _read_conn(path) as conn:
         rows = conn.execute(
@@ -943,7 +1155,7 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
     """按 (kind='session_notify', to_user, t) 复合索引读取 24h 内已发出的会话推送事件。"""
     migrate_events()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return []
     to_k = to_user.lower()
     with _read_conn(path) as conn:
@@ -1026,7 +1238,7 @@ def iter_records_merged(
     if include_hostlog:
         migrate_hostlogs()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return
 
     ev = _rec_from("events", since=since, before=before, host=host, cat=cat, view=view, who=who, to=to)
@@ -1114,7 +1326,7 @@ def record_days(*, since: float = 0.0, host: str | None = None, who: str | None 
     migrate_events()
     migrate_hostlogs()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return None, {}
     out: dict = {}
     with _read_conn(path) as conn:
@@ -1136,7 +1348,7 @@ def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who:
     """record_days 那几类行里 id 在 (after, upto] 的（给了 day 只取这一 UTC 日）：[(日, hostlog 的主机或 None, 行)]，
     解析不了的行给 None（record_days 也数它）。"""
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return []
     fw, params = _rec_from(table, since=since, host=host, who=who)
     fw += " AND e.id > ? AND e.id <= ?"
@@ -1182,7 +1394,7 @@ def query_project_events(
     glob_rows: list[dict] = []
     hl_by_host: dict[str, list[dict]] = {h: [] for h in uniq_hosts}
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return ev_by_host, glob_rows, hl_by_host
     lo = carry_since if carry_since is not None and carry_since < since else since
     with _read_conn(path) as conn:
@@ -1249,10 +1461,36 @@ def _recent_split(pool: _Pool, table: str, hid: str, items: list[tuple]) -> tupl
 
 
 def _recent_save(pool: _Pool, table: str, hid: str, memo: dict, cutoff: float | None) -> None:
-    """写事务提交后记下本批（持按库写锁调用）：本批里不早于这次保留期界的行此刻都在表里，下一批只按备忘跳过这些。"""
+    """持按库写锁记下本批，下一批只跳过不早于这次保留期界的行。"""
     pool.recent[(table, hid)] = (float("-inf") if cutoff is None else cutoff, memo)
 
 
+def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[dict], cutoff: float | None) -> int:
+    """在当前事务内按去重键合批，插入和裁剪共用一次版本推进。"""
+    batch: list[tuple] = []
+    seen_dedup: set[str] = set()
+    for e in todo:
+        params = _hostlog_params(hid, e)
+        dk = params[6]
+        if dk in seen_dedup:
+            continue
+        seen_dedup.add(dk)
+        batch.append(params)
+    inserted = 0
+    if batch:
+        before_changes = tx.total_changes
+        tx.executemany(_HOSTLOG_INSERT, batch)
+        inserted = tx.total_changes - before_changes
+    deleted = 0
+    if cutoff is not None:
+        del_cur = tx.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
+        deleted = max(0, del_cur.rowcount)
+    if inserted > 0 or deleted > 0:
+        _bump_gen(tx, "hostlog")
+    return inserted
+
+
+@_guard_write
 def keep_hostlog(
     hid: str,
     events: list[dict],
@@ -1260,46 +1498,44 @@ def keep_hostlog(
     t: float,
     keep_s: float | None = None,
     skip_kinds: set[str] | frozenset[str] = frozenset(),
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """将 worker 事件去重写入 hostlog（UNIQUE(host, dedup)）并按保留期索引裁剪旧行（keep_s=None 时不裁剪）。
-    上一批已写过的事件不再算去重键（_recent_split）。"""
-    if not events:
+    自管单批写入复用上一批备忘。传入连接时以该事务内的实际数据为准。"""
+    if not events and conn is None:
         return 0
-    migrate_hostlogs()
+    if conn is None:
+        migrate_hostlogs()
     cutoff = None if keep_s is None else (t - keep_s)
     items = [((_num_ts(e.get("t")), e.get("kind")), e, _num_ts(e.get("t"))) for e in events
              if isinstance(e, dict) and e.get("kind") not in skip_kinds and (cutoff is None or _num_ts(e.get("t")) >= cutoff)]
-    if not items:
+    if not items and conn is None:
         return 0
     path = db_path()
-    _ensure_db(path)
-    with _db_lock(path):
-        pool = _pool(path)
+    with _write_tx(path, conn=conn) as tx:
+        if conn is not None:
+            try:
+                if not items:
+                    return 0
+                return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
+            finally:
+                # 延迟事务在首条写语句前仍可能有普通批次提交，须在写后作废备忘。
+                # 调用方也可能已自行删行，空批次同样作废。只查现有池，避免换池反抢按库写锁。
+                with _LOCKS_GUARD:
+                    pool = _POOLS.get(str(path))
+                    if pool is not None:
+                        pool.recent.pop(("hostlog", hid), None)
+        # 等到 BEGIN IMMEDIATE 成功才读备忘，排队期间外部事务可能裁剪了旧行。
+        # 只用本次写连接所属的池，事务中途换池时不能把旧库的备忘写入新池。
+        with _LOCKS_GUARD:
+            pool = _POOLS.get(str(path))
+        if pool is None or pool.writer is not tx:
+            return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
         todo, memo = _recent_split(pool, "hostlog", hid, items)
-        batch: list[tuple] = []
-        seen_dedup: set[str] = set()
-        for e in todo:
-            params = _hostlog_params(hid, e)
-            dk = params[6]
-            if dk in seen_dedup:
-                continue
-            seen_dedup.add(dk)
-            batch.append(params)
-        pool.recent.pop(("hostlog", hid), None)          # 写失败时不留半截备忘
-        with _write_tx(path) as conn:
-            inserted = 0
-            if batch:
-                before_changes = conn.total_changes
-                conn.executemany(_HOSTLOG_INSERT, batch)
-                inserted = conn.total_changes - before_changes
-            deleted = 0
-            if cutoff is not None:
-                del_cur = conn.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
-                deleted = max(0, del_cur.rowcount)
-            if inserted > 0 or deleted > 0:
-                _bump_gen(conn, "hostlog")
+        inserted = _write_hostlog_batch(tx, hid, todo, cutoff)
+        # 提交后外部事务就能删行，不能在它作废备忘后再写回。提交失败由 _immediate 清理。
         _recent_save(pool, "hostlog", hid, memo, cutoff)
-    return inserted
+        return inserted
 
 
 # ==============================================================================
@@ -1396,7 +1632,7 @@ def has_usage(hid: str) -> bool:
     """该主机在 usage 表中是否已有记录（替代 overview.fetch 对 usage/<hid>.jsonl.exists() 的检查）。"""
     migrate_usage()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return False
     with _read_conn(path) as conn:
         row = conn.execute("SELECT 1 FROM usage WHERE host = ? LIMIT 1", (hid,)).fetchone()
@@ -1426,7 +1662,7 @@ def query_usage(
     """usage 表统一复合索引查询入口（occupancy / sched_view / gpu_mine / _attempts / _hist_payload / disk / waits / ephemeral / queuectl 共用）。"""
     migrate_usage()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return []
     clauses: list[str] = []
     params: list = []
@@ -1522,6 +1758,8 @@ def usage_index(name: str, new, add):
         except OSError:
             _UIDX.pop(name, None)
             return None
+        if not _readable_db(path):
+            return None
         with _read_conn(path) as conn:
             ver = (str(path), ino) + _get_gens(conn, ("usage_del",))
             hit = _UIDX.get(name)
@@ -1555,7 +1793,7 @@ def usage_rows_by_id(ids) -> dict[int, tuple[str, dict]]:
     """按行 id 取回用量行：{id: (主机, 行)}，已删掉的不在里面（usage_index 挑出的行只取回这几行）。"""
     ids = sorted({int(i) for i in ids})
     path = db_path()
-    if not ids or not path.is_file():
+    if not ids or not _readable_db(path):
         return {}
     out: dict[int, tuple[str, dict]] = {}
     with _read_conn(path) as conn:
@@ -1576,7 +1814,7 @@ def colab_usage_projects(ephemeral_queue: str) -> set[str]:
     """查出存在 Colab 临时用量历史的项目集合（兼容推模式 queue == ephemeral_queue 与临时 Agent 模式 eph=1，#739）。"""
     migrate_usage()
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return set()
     with _read_conn(path) as conn:
         rows = conn.execute(
@@ -1610,7 +1848,7 @@ def read_history(project: str, *, since: float = 0.0, legacy_path: Path | None =
     """按 (project, t ASC, id ASC) 复合索引读取项目采样历史（若存在旧 history.jsonl 则先自动一次性无损导入）。"""
     migrate_history(project, legacy_path=legacy_path)
     path = db_path()
-    if not path.is_file():
+    if not _readable_db(path):
         return []
     with _read_conn(path) as conn:
         rows = conn.execute(
@@ -1700,21 +1938,19 @@ def delete_history(project: str, *, host: str | None = None) -> int:
 
 def backup_to(dest: Path, *, src: Path | None = None) -> bool:
     """使用 sqlite3.backup() 在线一致导出单文件冷备副本（源库在 WAL 下持续写入时仍保证事务完整一致）。
-    导出副本转回 DELETE 日志模式保证单文件自包含（无需 -wal/-shm）；源库不存在返回 False，成功返回 True。"""
+    导出副本转回 DELETE 日志模式保证单文件自包含（无需 -wal/-shm）；源库不存在或尚未建表返回 False，成功返回 True。"""
     source = src or db_path()
     if not source.is_file():
         return False
-    _ensure_db(source)
-    _create_private_file(dest)
-    src_conn = _open_conn(source, readonly=True)
-    dst_conn = sqlite3.connect(str(dest), timeout=_BUSY_TIMEOUT_MS / 1000.0)
-    try:
+    with contextlib.ExitStack() as stack:
+        src_conn = stack.enter_context(contextlib.closing(_open_conn(source, readonly=True)))
+        if not src_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            return False
+        _create_private_file(dest)
+        dst_conn = stack.enter_context(contextlib.closing(sqlite3.connect(dest, timeout=_BUSY_TIMEOUT_MS / 1000.0)))
         src_conn.backup(dst_conn)
         dst_conn.execute("PRAGMA journal_mode = DELETE")
         dst_conn.commit()
-    finally:
-        dst_conn.close()
-        src_conn.close()
     _chmod_private(dest)
     return True
 
@@ -1724,20 +1960,18 @@ def check_db_file(path: Path) -> None:
     _require_sqlite_version()
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError("SQLite 数据库文件为空或缺失")
-    conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
     try:
-        conn.execute("PRAGMA query_only = ON")
-        res = conn.execute("PRAGMA quick_check").fetchall()
+        with contextlib.closing(_open_conn(path, readonly=True)) as conn:
+            res = conn.execute("PRAGMA quick_check").fetchall()
         if not res or any(str(r[0]).lower() != "ok" for r in res):
             raise ValueError(f"SQLite 完整性校验失败：{res[:3]}")
     except sqlite3.Error as e:
         raise ValueError(f"SQLite 数据库无法读取：{e}") from e
-    finally:
-        conn.close()
 
 
 def restore_from(src: Path, dest: Path | None = None) -> None:
     """先校验源备份库，再经 sqlite3.backup() 一致恢复到全新目标路径并启用 WAL 与 0o600 权限。
+    恢复时本机身份尚未写回，保留源版本，等接管后首次写入再升级。
     为防误覆盖正在使用的活库，目标文件若已存在直接抛 FileExistsError（调用方须先挪走旧状态目录）。"""
     _require_sqlite_version()
     check_db_file(src)
@@ -1751,19 +1985,13 @@ def restore_from(src: Path, dest: Path | None = None) -> None:
         p_side = target.with_name(target.name + suffix)
         if p_side.exists():
             p_side.unlink(missing_ok=True)
-    src_conn = sqlite3.connect(str(src), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-    dst_conn = sqlite3.connect(str(target), timeout=_BUSY_TIMEOUT_MS / 1000.0)
-    try:
-        src_conn.execute("PRAGMA query_only = ON")
+    with contextlib.closing(_open_conn(src, readonly=True)) as src_conn, \
+            contextlib.closing(sqlite3.connect(target, timeout=_BUSY_TIMEOUT_MS / 1000.0)) as dst_conn:
         src_conn.backup(dst_conn)
-        dst_conn.execute("PRAGMA journal_mode = WAL")
+        _enable_wal(dst_conn)
         dst_conn.execute("PRAGMA synchronous = NORMAL")
         dst_conn.commit()
-    finally:
-        dst_conn.close()
-        src_conn.close()
     _chmod_private(target)
-    _ensure_db(target)
 
 
 def stats(root: Path | None = None) -> dict:
