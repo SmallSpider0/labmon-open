@@ -988,15 +988,16 @@ function registerPostAndNetworkRetries(ctx) {
     run(O2, spy + `collectNow(); collectNow(true); renewAct("reserve", "srv-a"); probeNow("srv-a")`);
     run(P2, spy + `collectNow()`);
     const got = C => run(C, "JSON.stringify(SF)");
-    ok(got(O2) === JSON.stringify([["collect", "POST", "application/json", "{}"], ["collect?fresh=1", "POST", "application/json", "{}"],
+    ok(got(O2) === JSON.stringify([["collect?async=1", "POST", "application/json", "{}"], ["collect?async=1&fresh=1", "POST", "application/json", "{}"],
       ["renew/srv-a/reserve", "POST", "application/json", "{}"], ["fleet/probe/srv-a", "POST", "application/json", "{}"]]), "工作台：" + got(O2));
-    ok(got(P2) === JSON.stringify([["collect", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
+    ok(got(P2) === JSON.stringify([["collect?async=1", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
   });
 
   // 看板服务重启的那几秒（#177）：fetch 抛 TypeError（Safari「Load failed」）。页面上不露原始报错，说人话；
   // 定时取数只在顶栏标连不上、提早再试，连上自动恢复；立即采集与读数据自动重试；会改状态的写请求只发一次、提示再点
   const NETFAIL = `fetch = (u, o) => { SF.push(u); return Promise.reject(new TypeError("Load failed")); }`;
   const NETTIMERS = `T = []; setTimeout = (f, ms) => { T.push(ms); if (ms < 15000 && !NOT) Promise.resolve().then(f); return 0; }; NOT = false;`;
+  checkAsyncCollect(ctx, NETTIMERS);
   ta("overview", "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发", async () => {
     const O = ovCtx(OV, RR);
     run(O, `N = 0; ${NETTIMERS}
@@ -1028,9 +1029,9 @@ function registerPostAndNetworkRetries(ctx) {
     run(O, `fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
     await run(O, "poll()"); ok(run(O, "OFFLINE") === null, "连上了还标着连不上");
     // 立即采集：连不上两次后连上，自动重试到成
-    run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
+    run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: async () => u.startsWith("collect") ? {state: "done"} : structuredClone(D)}); }`);
     await run(O, "collectNow()");
-    ok(run(O, "SF.filter(u => u === 'collect').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
+    ok(run(O, "SF.filter(u => u === 'collect?async=1').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
     // 一直连不上：重试完说一句，不露原始报错
     run(O, `SF = []; ${NETFAIL}`); await run(O, "collectNow()");
     ok(run(O, "SF.length") === run(O, "NET_WAIT.length") + 1, "立即采集重试次数：" + run(O, "SF.length"));
@@ -1062,9 +1063,9 @@ function registerPostAndNetworkRetries(ctx) {
     has(app, run(P, 'netText("poll")'), "项目页顶栏"); ok(!/Load failed/.test(app), "项目页露了浏览器的原始报错");
     ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
     run(P, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed"))
-      : Promise.resolve({ok: true, json: () => Promise.resolve(u === "collect" ? JSON.parse(JSON.stringify(D)) : {})}); }`);
+      : Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("collect") ? {state: "done"} : JSON.parse(JSON.stringify(D)))}); }`);
     await run(P, "collectNow()");
-    ok(run(P, "SF.filter(u => u === 'collect').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
+    ok(run(P, "SF.filter(u => u === 'collect?async=1').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
   });
   ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来
@@ -1084,7 +1085,7 @@ function registerOverviewPolling(ctx) {
     for (const fn of ["etagFetch", "etagClear", "visPoll"]) once(fn);
   });
 
-  ta("overview", "工作台 ETag/304 跳过解析与重绘、collectNow 清 ETag、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
+  ta("overview", "工作台 ETag/304 跳过解析与重绘、collectNow 复用 ETag、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
     const O = ovCtx(OV, RR);
     run(O, `
       CALLS = []; RENDERS = 0;
@@ -1134,13 +1135,14 @@ function registerOverviewPolling(ctx) {
     run(O, "document.hidden = true");
     fire(O, "visibilitychange", O.document);
     ok(run(O, "IVS.size") === 0 && run(O, "CLEARED.length") >= 1, "再次切后台应暂停轮询定时器");
-    // 手动立即采集成功后清除旧 ETag
-    run(O, `fetch = (u, o) => {
+    // 命中采集缓存也立刻带旧标记补拉，304 不解析响应体。
+    run(O, `CALLS = []; fetch = async (u, o) => {
       CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
-      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(D))});
+      if (u.startsWith("collect")) return {ok: true, status: 202, json: async () => ({state: "done", cached: true})};
+      return {status: 304};
     }`);
     await run(O, "collectNow()");
-    ok(!run(O, 'ETAGS["overview.json"]'), "collectNow 成功后应清除旧 ETag");
+    ok(run(O, `CALLS[1][0] === "overview.json" && CALLS[1][1] === '"ov-v1"' && !OFFLINE`), "完成后未带原 ETag 刷新");
     // 响应体读取/解析失败时不得提前写入 ETag（Codex P2）
     run(O, `
       ETAGS["overview.json"] = '"ov-old"';
@@ -1179,7 +1181,7 @@ function registerProjectFramePolling(ctx) {
       fetch = (u, o) => {
         CALLS.push(u);
         if (u.startsWith("events.json")) return globalThis._evPending;
-        if (u === "collect") return Promise.resolve({ok: true, status: 200, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 20})});
+        if (u === "collect?async=1") return Promise.resolve({ok: true, status: 202, json: async () => ({state: "done"})});
         return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10})});
       };
       POLL_CTL = visPoll(poll, 15000, frameVisible);
@@ -1196,5 +1198,137 @@ function registerProjectFramePolling(ctx) {
     // collectNow 拿到新快照后立即解除 BUSY，不死等 events.json
     await run(P, "collectNow()");
     ok(run(P, "BUSY === false"), "collectNow 收到快照后应立即解除 BUSY，不等待 events.json");
+  });
+}
+
+function checkAsyncCollect(ctx, NETTIMERS) {
+  const {ok, t, ta, has, once, ovSrc, pgSrc, OV, PJ, RR, mkCtx, run, app, ovCtx, el, fire} = ctx;
+  t("collect", "采集提交、状态查询和清理各有一个实现", () => {
+    once("triggerAsyncCollect");
+    once("stopAsyncCollect");
+  });
+  const pending = {accepted: true, state: "collecting", target_run: 3, done_run: 2, generation: "abc"};
+  ta("collect", "两页共用目标轮次、防连点、完成即刷新；离线页面不发请求", async () => {
+    for (const [src, snap, key] of [[ovSrc, OV, "overview.json"], [pgSrc, PJ, "snapshot.json"]]) {
+      const c = mkCtx(src, snap);
+      run(c, `${NETTIMERS} SF = []; fetch = async u => {
+        SF.push(u);
+        if (u.includes("async=1")) return {ok:true, status:202, json:async () => (${JSON.stringify(pending)})};
+        if (u.startsWith("collect/")) return {ok:true, status:200, json:async () => ({state:"done", done_run:3})};
+        return {status:304};
+      }; TASK = collectNow(); collectNow();`);
+      ok(run(c, "BUSY && SF.length === 1"), "连点触发重复采集");
+      for (const width of [375, 1200]) {
+        c.innerWidth = width;
+        run(c, "render(true)");
+        const top = key === "overview.json" ? el(c, "top").innerHTML : app(c);
+        has(top, "采集中…");
+        has(top, "data-now disabled");
+        if (key === "overview.json") {
+          has(top, 'aria-busy="true"');
+          has(top, '<span class="dsk">采集中…</span>');
+          has(top, 'type="rotate"');
+        }
+      }
+      await run(c, "TASK");
+      ok(run(c, "!OFFLINE && !BUSY"), "完成后未恢复按钮");
+      ok(run(c, 'SF[1] === "collect/status.json?target_run=3&generation=abc"') && c.SF[2] === key, "请求顺序错误：" + c.SF);
+      const f = mkCtx(src, snap, {protocol: "file:"});
+      await run(f, "SF = []; fetch = u => SF.push(u); collectNow()");
+      ok(run(f, "!BUSY && !SF.length"), "离线页面仍触发采集");
+    }
+  });
+  ta("collect", "失败、项目撤权或移除、转备用均停止查询，顶栏提示", async () => {
+    for (const [status, body, hint] of [[200, {state:"error", error:"采集出错"}, "采集出错"],
+          [401, null, "登录已过期，请刷新重新登录"], [502, null, "HTTP 502"], [403, {error:"无权采集"}, "无权"], [404, {state:"removed"}, "项目已移除"], [409, {standby:true}, "备用"]]) {
+      const c = mkCtx(pgSrc, PJ);
+      run(c, `${NETTIMERS} N = 0; fetch = async u => ++N === 1
+        ? {ok:true, status:202, json:async () => (${JSON.stringify(pending)})}
+        : {ok:${status === 200}, status:${status}, json:async () => (${JSON.stringify(body)})};`);
+      await run(c, "collectNow()");
+      ok(run(c, "N === 2 && !BUSY"), "终态后继续查询或按钮未恢复");
+      has(app(c), hint);
+    }
+  });
+  ta("collect", "切工作台路由继续采集，两页隐藏标签暂停，回前台立即补查原轮次", async () => {
+    for (const [src, snap] of [[ovSrc, OV], [pgSrc, PJ]]) {
+      const c = mkCtx(src, snap);
+      run(c, `TIMERS = new Map(); setTimeout = (fn, ms) => { TIMERS.set(ms, fn); return ms; };
+        clearTimeout = ms => TIMERS.delete(ms);
+        URLS = []; N = 0;
+        fetch = async u => {
+          URLS.push(u);
+          if (!u.startsWith("collect")) return {status:304};
+          return {ok:true, status:200, json:async () => ++N < 3 ? ${JSON.stringify(pending)} : {state:"done"}};
+        };
+        TASK = collectNow(); CTL = COLLECT_CTL;`);
+      await new Promise(r => setImmediate(r));
+      if (src === ovSrc) run(c, 'location.hash = "#/hosts"; onRoute()');
+      ok(run(c, "BUSY && TIMERS.has(1500)"), "工作台切页中止采集");
+      c.document.hidden = true;
+      fire(c, "visibilitychange", c.document);
+      ok(run(c, "BUSY && !CTL.signal.aborted && !TIMERS.has(1500) && !TIMERS.has(120000)"), "标签隐藏未暂停");
+      c.document.hidden = false;
+      fire(c, "visibilitychange", c.document);
+      await new Promise(r => setImmediate(r));
+      ok(run(c, "CTL === COLLECT_CTL && N === 2 && TIMERS.has(1500)"), "回前台未立即补查并继续等待");
+      run(c, "TIMERS.get(1500)()");
+      await run(c, "TASK");
+      ok(run(c, '!BUSY && N === 3 && URLS.filter(u => u === "collect/status.json?target_run=3&generation=abc").length === 2'), "补查丢失目标轮次");
+      ok(c.URLS.at(-1) === "overview.json" || c.URLS.at(-1).startsWith("events.json"), "完成未刷新");
+    }
+  });
+  ta("collect", "反代返回非 JSON、嵌入项目已离开时，工作台仍能结束采集并提示", async () => {
+    const c = ovCtx(OV, RR);
+    run(c, `FRAME = "proj-a";
+      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset:{p:FRAME}, contentWindow:{collectNow(){ throw new Error("已离开"); }}}] : [];
+      fetch = async () => ({ok:false, status:504, json:async () => { throw new SyntaxError("模拟网页"); }});`);
+    await run(c, "collectNow()");
+    has(run(c, "OFFLINE"), "HTTP 504");
+    ok(!run(c, "BUSY"), "未解除采集态");
+  });
+  ta("collect", "采集完成后快照未变也清除事件标记并重画时间线", async () => {
+    const c = mkCtx(pgSrc, PJ);
+    run(c, `EVOK = true; EV_DAYS = evNeedDays(); ETAGS["events.json"] = "旧标记";
+      NEXT = []; UPDATED = false; drawTimeline = () => { if (EV === NEXT) UPDATED = true; }; HEADERS = [];
+      fetch = async (u, o) => {
+        if (u.startsWith("collect")) return {ok:true, status:202, json:async () => ({state:"done"})};
+        if (u === "snapshot.json") return {status:304};
+        HEADERS.push(o.headers?.["If-None-Match"]);
+        return {ok:true, status:200, json:async () => NEXT};
+      };`);
+    await run(c, "collectNow()");
+    await new Promise(r => setImmediate(r));
+    ok(run(c, "HEADERS.length === 1 && !HEADERS[0] && UPDATED"), "事件未无条件刷新一次");
+  });
+  ta("collect", "上一轮的中止回调晚到时保留新一轮状态", async () => {
+    const c = mkCtx(pgSrc, PJ);
+    run(c, `AbortController = class extends AbortController {
+        abort() { Promise.resolve().then(() => super.abort()); }
+      };
+      fetch = async () => ({ok:true, status:202, json:async () => (${JSON.stringify(pending)})});
+      OLD = collectNow();`);
+    await new Promise(r => setImmediate(r));
+    run(c, "NEXT = collectNow(true); CURRENT = COLLECT_CTL");
+    await run(c, "OLD");
+    ok(run(c, "BUSY && COLLECT_CTL === CURRENT && !CURRENT.signal.aborted"), "旧轮次误清了新轮次");
+    run(c, "stopAsyncCollect()");
+    await run(c, "NEXT");
+    ok(run(c, "!BUSY && !COLLECT_CTL"), "新一轮无法清理");
+  });
+  ta("collect", "隐藏项目、离开页面或超时，取消等待和定时器", async () => {
+    for (const action of ["setActive(false)", "winOn.pagehide.forEach(fn => fn())", "TIMERS.get(120000)()"]) {
+      const c = mkCtx(pgSrc, PJ);
+      run(c, `TIMERS = new Map(); setTimeout = (fn, ms) => { TIMERS.set(ms, fn); return ms; };
+        clearTimeout = ms => TIMERS.delete(ms);
+        N = 0; fetch = async () => { N++; return {ok:true, status:202, json:async () => (${JSON.stringify(pending)})}; };
+        TASK = collectNow();`);
+      await new Promise(r => setImmediate(r));
+      ok(run(c, "BUSY && TIMERS.has(1500)"), "未开始等待");
+      run(c, action);
+      await run(c, "TASK");
+      ok(run(c, "!BUSY && N === 1 && !TIMERS.has(1500) && !TIMERS.has(120000)"), action);
+      if (action.includes("120000")) has(run(c, "OFFLINE"), "超时");
+    }
   });
 }

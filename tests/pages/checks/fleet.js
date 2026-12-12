@@ -2544,7 +2544,8 @@ function makeStandaloneHostsSetup(ctx) {
       if (u === "api/worker/start") return {ok: true, status: 200, json: async () => ({rc: 0, out: "started"})};
       if (u === "api/me") return {ok: true, status: 200, json: async () => ({...(isAdm ? ADMIN_ME : {...OWNER_ME, name: "alice"}), colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}})};
       if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, json: async () => ({days: 7, total_gpu_hours: 0, total_cu: 0, unrated_hours: 0, jobs_done: 0, jobs_failed: 0, jobs_running: 0, total_hours: 0, daily: [], specs: []})};
-      if (u.startsWith("collect") || u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
+      if (u.startsWith("collect?")) return {ok: true, status: 202, json: async () => ({state: "done"})};
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     };
 

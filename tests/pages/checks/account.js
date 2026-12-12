@@ -1873,7 +1873,8 @@ function registerAccountActions(ctx) {
     const A = accCtx(OV, ADMIN_ME, "#/admin/users");
     run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...USERS, hosts: [{id: "srv-a", label: "A"}]})}; SF = [];
       fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
-        return Promise.resolve({ok: true, json: async () => u === "overview.json" || u.startsWith("collect") ? D : ACC.users}); };`);
+        if (u.startsWith("collect?")) return Promise.resolve({ok: true, status: 202, json: async () => ({state: "done"})});
+        return Promise.resolve({ok: true, json: async () => u === "overview.json" ? D : ACC.users}); };`);
     page(A, "#/admin/users/amy");
     await run(A, 'accAct("hosts", {n:"amy"})');
     has(run(A, 'directoryDrawer(route().drw)'), 'data-achost="srv-a"');

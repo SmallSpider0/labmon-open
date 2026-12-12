@@ -108,8 +108,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /fleet/op/…`、`/fleet/probe/…`、`/renew/…`（平台操作） | `admin`，只给管理员；公网须开启账号许可（全链路无感自动登录，已移除 `/fleet/op/captcha` 与 `/fleet/op/login`；`POST /fleet/op/reconnect` 在在线态、退避态、熔断态、冷却态与手动退出态均可立即重置并单次自动重连；`POST /fleet/op/auto_config` 同步支持 `auto_relogin`/`auto_relogin_lead_h`/`auto_relogin_cool_min`；`POST /fleet/op/open` 另支持可选正整数 `gpus` 指定单容器 `allocatedQuantity` 且保持 `machineAmount=1`，提交前按 GPU 卡数核对池配额与平台余量，#890、#903、#917、#934） |
 | `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的自有未登记运行中 SCM 作业，#890） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，服务端经 `users.person_of` + `fleetboot.own_scm_job` + `fleetboot.platform_owner_check`（平台账号与 `userId` 热/离线同口径校验）严禁纳管他人作业或重复登记，写 `hosts.toml` + `boot.json` + 清旧主机密钥、共享盘遗留借用指令与本机旧状态并自动拉起 worker |
 | `POST /sched/weight`（调度权重，#16） | `project`，只给管理员 |
-| `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
-| `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
+| `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`、`GET /p/<id>/collect/status.json`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
+| `POST /collect`、`GET /collect/status.json` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
 | `GET /api/admin/deploy` | `deploy`，只给管理员，只在内网入口（支持可选 `?diag=1` 按需返回轻量只读进程自诊，#164、#536） |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口（#17） |
 | `POST /api/admin/deploy`、`/api/deploy/tell` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
@@ -144,11 +144,32 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 不过时：没登录或凭据失效 401（页面拿到它就回登录页），没权限 403（改口令时原口令不对也是 403：会话还有效），锁着 429，回 `{"error": "一句人话"}`。
 
+## 立即采集
+
+`POST /collect`（管理员）和 `POST /p/<id>/collect`（项目主人或管理员）默认同步，发送 JSON 对象 `{}`。成功回 200 和快照，超时回 504 和 `error`，备用回 409 和 `standby: true`。默认最多等 45 秒。带 `fresh` 时内网最多等 90 秒，公网仍为 45 秒。部署脚本继续用 `POST /collect?fresh`，504 后轮询 `/overview.json` 核对生成时间。
+
+两种模式都按同一规则选轮。带 `?fresh` 或 `?fresh=1` 时，目标是请求后才开始的一轮。普通请求可复用进行中的一轮，刚采完不到 10 秒可复用结果（`cached: true`）。已标记配置变更时，至少要完成一轮在变更后开始的采集。
+
+仅显式指定 `async=1` 才异步。页面发 `POST /collect?async=1` 或 `POST /p/<id>/collect?async=1`，可追加 `&fresh=1`。服务立即回 202，不含快照。例如
+
+```json
+{"accepted":true,"cached":false,"generation":"a123456789abcdef","target_run":8,"done_run":7,"collecting":true,"state":"collecting"}
+```
+
+把返回的 `target_run` 和 `generation` 原样作为查询参数传给同一入口的 `GET /collect/status.json` 或 `GET /p/<id>/collect/status.json`。每次都按对应 POST 核验权限与主备。全局提交和查询均豁免最低客户端版本限制，项目级两者均受限。两个参数都只能出现一次，轮号为 1 至 16 位无前导零的正整数，实例标识为 16 位小写十六进制串，缺参、重复或格式错误回 400。只在 `state=collecting` 时继续查，命中缓存的 202 可直接给出终态。
+
+| 响应 | 页面处理 |
+|---|---|
+| 200，`state=done` | `done_run >= target_run` 且目标轮成功。`finished_at` 是该轮结束的 Unix 秒数。立即条件读取 `/overview.json` 或 `/p/<id>/snapshot.json`，304 沿用原数据。项目页还会独立刷新时间线事件。 |
+| 200，`state=error` | 目标轮失败或记录已过期，显示 `error` 摘要。每个采集线程只在内存中保存最近 64 轮的结果。 |
+| 404，`state=removed` 或 403 | 项目已归档或移除、采集实例已更换（包括服务重启）或无权访问。未登录回 401。 |
+| 409，`standby: true` | 本节点已转为备用，提示到主看板操作。 |
+
 ## 缓存、ETag/304、轻量化按需载荷、HTTP/1.1 Keep-Alive 与 gzip 压缩（#460、#518、#528）
 
 - **HTTP/1.1 Keep-Alive**：`serve.Handler` 启用 `HTTP/1.1` 持久连接与 15 秒空闲读超时（`request_queue_size = 64`）；长轮询（`/api/agent/poll`、`/api/wait`）与立即采集等待期间不受空闲超时误杀；提前拒绝未读完请求体的写请求显式返回 `Connection: close`；`204`/`304`/`HEAD` 响应不携带多余消息体。
 - **静态资源（`GET /assets/<name>`）**：HTTP 模式下工作台（相对前缀 `assets/`）与项目页（相对前缀 `../../assets/`）外链带内容哈希的 `common.<hash>.js`、`overview.<hash>.js/.css`、`page.<hash>.js/.css`（兼容反代子路径前缀；`file://` 离线导出仍为单文件内联）。直接复用文件名 12 位哈希作为强 `ETag`，下发 `Cache-Control: private, max-age=31536000, immutable` + `Vary: Accept-Encoding`；需登录（`read` 权限，未登录回 401），仅查内存白名单防路径遍历。
-- **总览 HTTP 轻量化视图与按需只读拆分（#528）**：磁盘 `snapshot.json` 与 `file://` 离线单文件导出保持全量数据不变（`users.view(..., lite=False)`）。HTTP 服务模式下 `/`，`/overview.json` 与 `POST /collect` 调用 `users.view(..., lite=True)` 自动裁剪重字段：① 剥离 `hosts[].series`（原本非空时置 `series_omitted: true`）；② `occ` 裁剪为近 48 小时（保留进行中 `run`/`plan`、无 `t1` 及 `t1 >= generated - 48h` 条目）并在顶层附 `occ_days: 2`；③ 剥离 `disk.owners[].units` 与 30 天 `disk.hist`（保留 `df`/`ours`/按人摘要并置 `detail_omitted: true`）；④ `hosts[].status.plan.lanes[]` 保留全部车道级字段（含 `eta_hi`、`eta_reasons`、`more`、`fc`、`proxy` 等）并补充汇总 `end`（这条车道全部行最晚的 `t1`），`jobs` 只留在跑（`run`）的行，`hosts[].status.todo[]` 去掉逐行的 `jobs`、`deps`、`gang`，加 `n`（还会跑几行，在跑的在内）（`users._lite_plan_todo`，#603）。逐行推演与依赖由 worker 状态与项目快照（项目页）给，CLI 与实验会话不经 `/overview.json` 取。完整明细拆为 3 个独立 `read` 只读接口按需拉取：`GET /api/host/<id>/series.json`（返回 `{"id", "series", "generated"}`）、`GET /api/overview/occ.json?days=<1..7>`（返回 `{"occ", "days", "generated"}`）、`GET /api/disk/detail.json`（返回 `{"disk", "generated"}`），全部复用 `users.py` 唯一可见性/脱敏投影与签名 LRU 缓存。
+- **总览 HTTP 轻量化视图与按需只读拆分（#528）**：磁盘 `snapshot.json` 与 `file://` 离线单文件导出保持全量数据不变（`users.view(..., lite=False)`）。HTTP 服务模式下 `/`，`/overview.json` 与同步 `POST /collect` 调用 `users.view(..., lite=True)` 自动裁剪重字段：① 剥离 `hosts[].series`（原本非空时置 `series_omitted: true`）；② `occ` 裁剪为近 48 小时（保留进行中 `run`/`plan`、无 `t1` 及 `t1 >= generated - 48h` 条目）并在顶层附 `occ_days: 2`；③ 剥离 `disk.owners[].units` 与 30 天 `disk.hist`（保留 `df`/`ours`/按人摘要并置 `detail_omitted: true`）；④ `hosts[].status.plan.lanes[]` 保留全部车道级字段（含 `eta_hi`、`eta_reasons`、`more`、`fc`、`proxy` 等）并补充汇总 `end`（这条车道全部行最晚的 `t1`），`jobs` 只留在跑（`run`）的行，`hosts[].status.todo[]` 去掉逐行的 `jobs`、`deps`、`gang`，加 `n`（还会跑几行，在跑的在内）（`users._lite_plan_todo`，#603）。逐行推演与依赖由 worker 状态与项目快照（项目页）给，CLI 与实验会话不经 `/overview.json` 取。完整明细拆为 3 个独立 `read` 只读接口按需拉取：`GET /api/host/<id>/series.json`（返回 `{"id", "series", "generated"}`）、`GET /api/overview/occ.json?days=<1..7>`（返回 `{"occ", "days", "generated"}`）、`GET /api/disk/detail.json`（返回 `{"disk", "generated"}`），全部复用 `users.py` 唯一可见性/脱敏投影与签名 LRU 缓存。
 - **快照、详情、记录与已登录页面（`/`、`/p/<id>/`、`/overview.json`、`/api/host/<id>/series.json`、`/api/overview/occ.json`、`/api/disk/detail.json`、`/p/<id>/snapshot.json`、`/p/<id>/events.json`、`/records.json`、`/fleet/<id>.json`、`/fleet/person/<name>.json`、`/api/hosts`）**：下发 `Cache-Control: private, no-cache` + 强 `ETag`（gzip 压缩版带 `-gzip` 后缀区分表示，严格符合 RFC 9110）+ `Vary: Accept-Encoding`；请求带匹配 `If-None-Match`（支持 `*`、多值逗号分隔与 `W/` 弱比较）时返回 `304 Not Modified`（0 字节响应体，保留安全头与会话续期 `Set-Cookie`）。`/overview.json`、三个总览按需接口、`/p/<id>/snapshot.json` 与 `/api/avatar/*` 在内存签名命中时直接 304 短路，跳过投影、读盘、序列化与哈希计算。前端轮询带 `If-None-Match` 收到 `304` 直接跳过 `JSON.parse` 与重绘，切后台时经 `visibilitychange` 暂停 15 秒轮询，切回前台立即补拉并恢复。其中 `/p/<id>/events.json` 支持可选查询参数 `?days=<1..30>`（默认 30，支持整数或浮点并钳位到 `[1, 30]`，非法值回退 30），`days <= 7` 时直接复用全局快照 `occ` 切片（#509、#518）；`/records.json` 支持可选主视图 `view=key|alerts|ops|all`（无 `view` 且无 `cat` 时默认 `view=key` 排除高频常规 `wait` 噪音；带 `cat=` 时默认 `view=all` 向后兼容既有分类链接；显式 `view=all` 查全量原始记录不丢一行；非法值返回 400）、时间窗 `days=<(0,365]>` / `since=<>=0>`，响应含 `rows`、`more`、`view` 及带 `cats` 时的 `cats` / `views`；列表行、详情、各分类/视图 Facet 计数与 ETag 共用同一可见性函数 `users.visible`（含管理员对他人私有机的隐藏边界）并在写回缓存前完整复核记录与权限版本签名（#939）。
 - **原生 `gzip` 压缩与紧凑 JSON**：`serve.Handler._send` 对 `Accept-Encoding` 支持 `gzip`（尊重 `q=0`）、状态码 200、原始体 `>= 1024` 字节且 `Content-Type` 为文本/HTML/JS/CSS/JSON/SVG 的响应自动压缩（或直发预压缩缓冲）并附 `Content-Encoding: gzip` + `Vary: Accept-Encoding`；不对 `application/gzip` 等二进制流重复压缩。JSON 接口采用紧凑序列化。
 - **前端版本指纹与安全自动刷新（#559、#823）**：服务端按全部前端静态资源与页面模板内容计算 12 位短哈希（`collect.ui_version()`，随 `collect.asset_sig()` 与静态资源/HTML 壳同一缓存同步更新，纯后端改动不变），在所有已登录响应（含 `304 Not Modified`）统一附带 `X-Labmon-UI-Version`（未登录请求不发送），并在 `/` 与 `/p/<id>/` 的 HTTP HTML 壳中写入 `<meta name="labmon-ui-version">` 锁定首屏基准。工作台、项目页与单机视图经 `common.js` 共享同一套逻辑：轮询发现响应头版本变化时，页面空闲（无打开弹窗/抽屉、焦点不在输入控件、无拖动、无待提交防抖写入与在途写请求）直接经带 `_ui` 缓存破坏参数的 `location.replace()` 绕缓存刷新（服务端对带 `_ui` 的 `/` 与 `/p/<id>/` 请求跳过 `304` 并下发 `Cache-Control: no-store`，加载后由 `uiReloadCleanUrl()` 静默清理地址栏中的 `_ui` 参数）；用户正在操作时不打断，顶部浮出温和提示条并在关闭弹窗、失焦或写入结束后自动刷新（若后续轮询回到当前版本则自动清除待刷新状态与提示条）；通过 `sessionStorage` 记录目标版本防止缓存异常引起刷新死循环，并在 `pageshow`（`event.persisted`）bfcache 恢复时通过轻量 `HEAD /api/me` 核对版本。

@@ -85,7 +85,7 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
   const qs = search && !search.startsWith("?") ? "?" + search : (search || "");
   const ctx = vm.constants?.DONT_CONTEXTIFY ? vm.createContext(vm.constants.DONT_CONTEXTIFY) : vm.createContext({});
   Object.assign(ctx, {
-    document: mkDoc(), console, Date, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
+    document: mkDoc(), console, Date, AbortController, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
     location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search: qs,
                href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + qs + hash,
                reload() {}, replace(u) { this.href = u; }},

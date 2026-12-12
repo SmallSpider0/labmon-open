@@ -1162,7 +1162,8 @@ function makeHostSharingSetup(ctx) {
         })};
       }
       if (u.startsWith("api/hosts/external/bob-sh/token")) return {ok: true, status: 200, json: async () => ({token_info: {prefix: "lma_test"}, agent_guide: {}})};
-      if (u.startsWith("collect") || u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
+      if (u.startsWith("collect?")) return {ok: true, status: 202, json: async () => ({state: "done"})};
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     };
 

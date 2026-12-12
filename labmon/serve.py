@@ -53,6 +53,7 @@
     /records.json?view=&cat=&host=&who=&q=&days=&since=&before=&limit=&cats=   记录（overview.records）：新的在前，无 view/cat 时默认 view=key 过滤高频 wait 噪音，view=all 查全部原始记录，before 往前翻页；返回 {"rows", "more", "view", "cats", "views"}
                                                        （带 cats 时 cats 是不分类、同样筛选下各分类的条数，记录页的选项卡用）
     POST /p/<id>/collect    立即采集一次，返回新快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true
+    两种 POST 加 async=1 均回 202，页面按返回的 generation 与 target_run 在对应 collect/status.json 查这一轮
     POST /renew/<主机>/<动作>  预备续租（见 renew.py；管理员、内网入口）：reserve、cancel（取消预备、恢复放行）。
                             续租本身与组内服务器一样走 POST /fleet/op/renew（ids 里放自用主机），「继续」走 ka
     /fleet/<id>.json        组内服务器一台（/fleet/* 只给管理员）近 7 天的探测曲线（打开这台的详情时取）
@@ -96,6 +97,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import ssl
 import sys
@@ -105,6 +107,7 @@ import traceback
 import zlib
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
@@ -498,12 +501,16 @@ class _Collector:
         self.started = 0             # 已开始的采集轮数
         self.runs = 0                # 已完成的采集轮数
         self.last_end = 0.0
+        self.generation = secrets.token_hex(8)  # 服务重启或同名项目重建后，旧页面不能认错轮次
+        self._last_target = 0        # 异步已受理的最大轮号，排队中的下一轮也算
+        self._results: OrderedDict[int, tuple[float, str | None]] = OrderedDict()
         self._dirty_after = -1       # 最近一次配置/状态变更发生时的 started 轮次（需至少完成一轮在此之后开始的采集）
         self.stop = False            # 项目归档了：这一轮做完就退出线程（Server.sync）
         self.alive = False           # 采集线程起了、还没退出（start 置上，loop 退出时在 cond 里清掉）
         self.round = threading.Lock()  # 一轮采集在做时持着：停服务时等这一轮做完再释放服务租约（halt）
 
-    def once(self) -> None:
+    def once(self) -> str | None:
+        """成功返回 None，失败只返回可公开的中文摘要，异常详情留在服务日志里。"""
         raise NotImplementedError
 
     def after_round(self) -> None:
@@ -534,10 +541,18 @@ class _Collector:
                     return
                 self.started += 1
             with self.round:
-                self.once()
+                try:
+                    error = self.once()
+                except Exception as exc:  # 读租约、重载配置或记录故障本身也可能失败，仍须结算这一轮
+                    error = "采集出错，请稍后重试"
+                    with suppress(Exception):
+                        log(f"采集轮次异常：{type(exc).__name__}")
             with self.cond:
                 self.runs += 1
                 self.last_end = time.time()
+                self._results[self.runs] = self.last_end, error
+                if len(self._results) > 64:  # 只保留最近的轮次，晚到的查询仍能分清哪轮失败
+                    self._results.popitem(last=False)
                 stopping = self.stop
                 self.cond.notify_all()
                 if stopping:
@@ -553,17 +568,52 @@ class _Collector:
             self._dirty_after = self.started
         self.wake.set()
 
+    def _target_run(self, fresh: bool) -> int:
+        """持 cond 选轮并唤醒。返回已完成轮号表示命中缓存，配置变更后至少等变更之后开始的一轮。"""
+        if not fresh and self._dirty_after < self.runs and time.time() - self.last_end < MIN_GAP:
+            return self.runs
+        target = (self.started if fresh else max(self.runs, self._dirty_after)) + 1
+        if self.started < target:
+            self.wake.set()
+        return target
+
     def collect_now(self, timeout: float | None = None, fresh: bool = False) -> str | None:
         """请求立即采集并等它完成：返回 "done"（这一轮做完了）、"cached"（离上一轮不到 MIN_GAP 秒，没采，拿现有快照）或 None（超时）。
         fresh：页面刚改了配置或状态，不受 MIN_GAP 限制，且要等请求之后才开始的那一轮（正在进行的那轮读的是改之前的）。"""
         with self.cond:
-            dirty_pending = self._dirty_after >= self.runs
-            if not fresh and not dirty_pending and time.time() - self.last_end < MIN_GAP:
+            target = self._target_run(fresh)
+            if target == self.runs:
                 return "cached"
-            n = self.started if fresh else (max(self.runs, self._dirty_after) if dirty_pending else self.runs)
-            if self.started <= n:
-                self.wake.set()
-            return "done" if self.cond.wait_for(lambda: self.runs > n, timeout if timeout is not None else self.TIMEOUT) else None
+            return "done" if self.cond.wait_for(lambda: self.runs >= target, timeout if timeout is not None else self.TIMEOUT) else None
+
+    @staticmethod
+    def removed() -> dict:
+        return {"state": "removed", "error": "采集实例已更换，请重新采集"}
+
+    def collect_async(self, fresh: bool) -> dict:
+        with self.cond:
+            if self.stop:
+                return self.removed()
+            target = self._target_run(fresh)
+            self._last_target = max(self._last_target, target)
+            return {"accepted": True, "cached": target == self.runs, **self._run_status(target)}
+
+    def _run_status(self, target: int) -> dict:
+        """持 cond 读取目标轮自己的完成时刻与结果，不读取快照或后一轮的错误。"""
+        data = {"generation": self.generation, "target_run": target, "done_run": self.runs, "collecting": target > self.runs}
+        if target > self.runs:
+            return {**data, "state": "collecting"}
+        ended, error = self._results[target]
+        result = {"state": "error", "error": error} if error else {"state": "done"}
+        return {**data, "finished_at": ended, **result}
+
+    def collect_status(self, generation: str, target: int) -> dict:
+        with self.cond:
+            if self.stop or generation != self.generation:
+                return self.removed()
+            if target > self._last_target or (target <= self.runs and target not in self._results):
+                return {"state": "error", "collecting": False, "error": "采集轮次不存在或已过期，请重新采集"}
+            return self._run_status(target)
 
 
 class Project(_Collector):
@@ -603,9 +653,9 @@ class Project(_Collector):
         except Exception as e:  # noqa: BLE001 — 配置里的任何错（写错类型、缺字段）都只记日志、沿用旧配置，项目线程不退出
             log(f"{self.id}：配置读取失败，沿用旧配置：{e!r}")
 
-    def once(self) -> None:
+    def once(self) -> str | None:
         if not LS.primary():                         # 备用（服务租约在别的看板服务手里，#163）：不采集，也不记“采集失败”（collect.collect 自己也挡）
-            return
+            return "采集时已切换到备用看板"
         self._reload()
         try:
             now_h = time.time()
@@ -627,6 +677,7 @@ class Project(_Collector):
             err = traceback.format_exc()
             trouble(f"项目 {self.id} ", err)
             log(f"{self.id}：采集出错\n{err}")
+            return "项目采集出错，请稍后重试"
 
     def push_owner(self, alerts: list[dict], t: float | None = None) -> list[str]:
         """项目的给用户告警（collect.user_alerts，连不上主机的不算：掉线另推给相关成员）推给项目主人（#167/#489）。
@@ -741,7 +792,7 @@ class Overview(_Collector):
                 "alerts": {k: (c.get("alerts") or {}).get(k) for k in ALERT_KEYS},
                 "stale": {"s": stale_limit(c["interval"], c["alerts"]["stale_min"]), "runs": STALE_RUNS, "pad": STALE_PAD_S, "iv": c["interval"]}}
 
-    def once(self) -> None:
+    def once(self) -> str | None:
         try:
             if self.sync:
                 self.sync()
@@ -749,7 +800,7 @@ class Overview(_Collector):
                 O.reset_sent()
                 if LS.tick() != "primary":
                     trouble("工作台", None)
-                    return
+                    return "采集时已切换到备用看板"
             start_migrate()                     # 可删（#511 迁移，2027-01-15 后可删）：持租约后后台一次迁完旧 JSONL（#641）
             now_h = time.time()
             need_html = (
@@ -760,7 +811,7 @@ class Overview(_Collector):
             snap = O.collect(self.proj_info(), write_html=need_html)
             if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
                 trouble("工作台", None)
-                return
+                return "采集时已切换到备用看板"
             if need_html:
                 self._last_html = now_h
             self.wake_moved(snap)
@@ -782,6 +833,7 @@ class Overview(_Collector):
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             trouble("工作台", traceback.format_exc())
             log(f"全局页：采集出错\n{traceback.format_exc()}")
+            return "工作台采集出错，请稍后重试"
 
     def after_round(self) -> None:
         """全局采集收尾后的空闲间隔低频归还 glibc 空闲堆页（Linux 下按 300s 节流，零热路径延迟，#884）。"""
@@ -1060,8 +1112,9 @@ class Server(ThreadingHTTPServer):
                         self.leaving.pop(lid, None)
             gone, msgs = PJ.archived(), []
             for p in [p for p in self.projects.values() if p.id in gone]:
-                p.stop = True
-                p.wake.set()
+                with p.cond:
+                    p.stop = True
+                    p.wake.set()
                 AG.unregister_project(p.id)
                 self.held.add(p.id)
                 self.leaving[p.id] = p
@@ -1418,12 +1471,13 @@ class Handler(BaseHTTPRequestHandler):
             self.cookies.append(self._cookie(who.cookie))
         # 备用的项目与主机权限可能落后于主看板，先让客户端切换入口。
         me_primary = (m == "GET" and path == "/api/me" and parse_qs(urlsplit(self.path).query).get("primary") == ["1"])
-        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)) or me_primary)
+        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)) or me_primary
+                         or r.handler == "_get_collect_status")
         if needs_primary and self._standby(path):
             return False
         minimum = self.board.min_client_commit
         commit = self.headers.get(CLIENT_HEADER, "")
-        recovery = path in ("/api/client/wheel", "/api/me", "/api/users", "/api/reports", "/api/report/fixed", "/collect", "/api/worker/start") or path.startswith("/api/admin/")
+        recovery = path in ("/api/client/wheel", "/api/me", "/api/users", "/api/reports", "/api/report/fixed", "/collect", "/collect/status.json", "/api/worker/start") or path.startswith("/api/admin/")
         # 只拦确认低于最低版本的；比不出先后的（比看板新、分支上跑、冷备回退后：unknown）放行，账号详情与 wait 只提示（#17）
         if minimum and who.via == "token" and commit and not recovery:
             if DI.client_status(commit, DP.RUNNING["commit"], minimum) == "below_minimum":
@@ -2703,7 +2757,12 @@ class Handler(BaseHTTPRequestHandler):
         命令行的接口（#162：wait、check、worker、pause 等，与读的 CLI_READS：主机列表、项目配置）同样过这道：client.toml 里几个地址时客户端认 standby 接着试下一个。"""
         if LS.primary() or standby_ok(path):
             return False
-        self._json(409, {"error": LS.text() or "这台看板服务是备用：要动东西到主那台做", "standby": True})   # standby：命令行（client.call）接着试下一个地址
+        handler = self._matched_route.handler
+        if handler == "_get_collect_status" or (handler == "_post_collect" and self._collect_options()[0]):
+            msg = "当前为备用看板，暂不可采集"
+        else:
+            msg = LS.text() or "这台看板服务是备用：要动东西到主那台做"
+        self._json(409, {"error": msg, "standby": True})
         return True
 
     def do_POST(self):
@@ -2728,20 +2787,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": f"不认识的动作 {path[len('/api/'):]}"})
         return self._send(404, "{}", "application/json")
 
-    def _collect_wait_args(self) -> tuple[bool, int]:
+    def _collect_source(self, path: str) -> _Collector | None:
+        return self._route()[1] if path.startswith("/p/") else self.board.overview
+
+    def _collect_options(self) -> tuple[bool, bool]:
+        """只有单个 async=1 才异步；部署使用的裸 fresh 也算强制采集。"""
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        return query.get("async") == ["1"], "fresh" in query
+
+    def _async_collect(self, path: str, who: U.Ident, collector: _Collector | None, *, status: dict | None = None, fresh: bool = False):
+        """查询先取轮次结果，再与提交共用最后一次鉴权。锁序同删除项目，回包前释放锁。"""
+        with ExitStack() as locks:
+            if isinstance(collector, Project):
+                locks.enter_context(self.board.lock)
+                locks.enter_context(PJ._reg_locked())
+                if self.board.projects.get(collector.id) is not collector or A.unknown_project(collector.id, require=True):
+                    collector = None
+            r = self._matched_route
+            current = U.recheck(who, need=r.scope, admin=r.admin)
+            if not self._own(r, path, current):
+                return
+            if collector is None:
+                data = _Collector.removed()
+            else:
+                data = status if status is not None else collector.collect_async(fresh)
+        code = 200 if status is not None else 202
+        return self._json(404 if data["state"] == "removed" else code, data)
+
+    def _get_collect_status(self, who: U.Ident, path: str):
+        collector = self._collect_source(path)
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        runs, generations = query.get("target_run", []), query.get("generation", [])
+        if (len(runs) != 1 or not re.fullmatch(r"[1-9][0-9]{0,15}", runs[0])
+                or len(generations) != 1 or not re.fullmatch(r"[0-9a-f]{16}", generations[0])):
+            return self._json(400, {"error": "请提供采集返回的 target_run 和 generation"})
+        status = collector.collect_status(generations[0], int(runs[0])) if collector else _Collector.removed()
+        return self._async_collect(path, who, collector, status=status)
+
+    def _post_collect(self, path: str, who: U.Ident):
+        collector = self._collect_source(path)
+        is_async, is_fresh = self._collect_options()
+        if is_async:
+            return self._async_collect(path, who, collector, fresh=is_fresh)
+        if collector is None:
+            return self._send(404, "{}", "application/json")
         try:
             self.connection.settimeout(None)           # 立即采集等待期间取消 15s 空闲读超时，避免写回时误杀（#518）
         except OSError:
             pass
-        is_fresh = "fresh" in parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         wait_s = COLLECT_FRESH_LAN_TIMEOUT if (is_fresh and self.entry == "lan") else COLLECT_HTTP_TIMEOUT
-        return is_fresh, wait_s
-
-    def _post_collect(self, path: str, who: U.Ident):
-        is_fresh, wait_s = self._collect_wait_args()
-        done = self.board.overview.collect_now(timeout=wait_s, fresh=is_fresh)
+        done = collector.collect_now(timeout=wait_s, fresh=is_fresh)
         if not done:
             return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
+        if isinstance(collector, Project):
+            snap = collector.snapshot()
+            if snap is None:
+                return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
+            return self._json(200, {**snap, "cached": True} if done == "cached" else snap)
         if done == "cached":                               # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
             snap = live_snapshot() or None
             if snap is None:
@@ -2753,19 +2855,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
         use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
         return self._send(200, b"" if use_gz else _packed_raw(packed), "application/json", cache="no-store", gz_body=packed[1])
-
-    def _post_project_collect(self, path: str, who: U.Ident):
-        _, proj, _ = self._route()
-        if proj is None:
-            return self._send(404, "{}", "application/json")
-        is_fresh, wait_s = self._collect_wait_args()
-        done = proj.collect_now(timeout=wait_s, fresh=is_fresh)
-        snap = proj.snapshot()
-        if not done or snap is None:
-            return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-        if done == "cached":                                   # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
-            snap = {**snap, "cached": True}
-        return self._json(200, snap)
 
     def _post_renew(self, path: str, who: U.Ident):
         return self._renew(path)
@@ -4387,6 +4476,8 @@ ROUTES = [
     _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：普通用户只看到自己的（users.view）
     _R("GET", r"/overview\.json", "read", handler="_get_overview_json"),       # 工作台快照：普通用户只看到自己的（users.view）
     _R("GET", r"/records\.json", "read", handler="_get_records_json"),         # 记录流：普通用户只看到自己的（users.visible）
+    _R("GET", r"/collect/status\.json", ("project", "deploy"), admin=True, handler="_get_collect_status"),
+    _R("GET", r"/p/[^/]+/collect/status\.json", "project", own="path", handler="_get_collect_status"),
     _R("GET", r"/p/.*", "read", own="path", handler="_get_project_page"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/op\.json", "read", admin=True, handler="_get_fleet_op"),   # 平台操作进度只给管理员
     _R("GET", r"/fleet/pools\.json", "read", admin=True, handler="_get_fleet_pools"),   # 平台资源池余量只给管理员
@@ -4403,7 +4494,7 @@ ROUTES = [
     _R("POST", r"/sched/[^/]+", "project", own="body", handler="_post_sched"),
     _R("POST", r"/project/[^/]+", "project", own="body", handler="_post_project"),
     _R("POST", r"/reg/(move|rm)", "project", own="reg", handler="_post_reg"),
-    _R("POST", r"/p/[^/]+/collect", "project", own="path", handler="_post_project_collect"),
+    _R("POST", r"/p/[^/]+/collect", "project", own="path", handler="_post_collect"),
     _R("POST", r"/collect", ("project", "deploy"), admin=True, handler="_post_collect"),         # 部署核对也要立即采集（tools/deploy.py 用 deploy 令牌）
 ]
 

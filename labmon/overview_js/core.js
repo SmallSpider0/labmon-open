@@ -299,7 +299,12 @@ const ICONS = {
   starf: '<path d="M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.9-1l3.086-6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z" fill="currentColor"/>',
   bell: '<path d="M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3H4a4 4 0 0 0 2-3v-3a7 7 0 0 1 4-6M9 17v1a3 3 0 0 0 6 0v-1"/>',
 };
-const icon = k => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg>`;
+const icon = (k, spin = false) => {
+  const path = spin && !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches)
+    ? `<g><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s" repeatCount="indefinite"/>${ICONS[k]}</g>`
+    : ICONS[k];
+  return `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+};
 // Logo：卡上三个任务占位，右上角的点是还能放
 const LOGO = (n = 28) => `<svg width="${n}" height="${n}" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#378ADD"/><rect x="7" y="15" width="4.5" height="10" rx="1.5" fill="#fff"/><rect x="13.75" y="10" width="4.5" height="15" rx="1.5" fill="#fff"/><rect x="20.5" y="18" width="4.5" height="7" rx="1.5" fill="#fff" opacity=".55"/><circle cx="22.75" cy="10" r="2.6" fill="#5DCAA5"/></svg>`;
 // 项目缩写：多段名取各段首字母，否则取前 3 个字符
@@ -684,6 +689,10 @@ function crumbHtml(crumbs) {
     return `<a class="${cls}" href="${esc(c.href)}" aria-label="返回${esc(c.label)}">${last ? icon("chevl") : ""}<span>${esc(c.label)}</span></a><span class="crumb-sep${last ? " crumb-last" : " crumb-parent"}" aria-hidden="true">/</span>`;
   }).join("")}</nav>`;
 }
+function collectButton(busy) {
+  const label = busy ? "采集中…" : "立即采集";
+  return `<button class="btn" data-now ${busy ? 'disabled aria-busy="true"' : ""} ${tip(busy ? label : "立即采集一次")} aria-label="${label}">${icon("renew", busy)}<span class="dsk">${label}</span></button>`;
+}
 function topbar(r) {
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
@@ -729,6 +738,6 @@ function topbar(r) {
     ${offBadge(off)}
     ${upd}
     ${rightAct}
-    ${canWrite() ? `<button class="btn" data-now ${BUSY ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">${BUSY ? "采集中…" : "立即采集"}</span></button>` : ""}
+    ${canWrite() ? collectButton(BUSY) : ""}
     `;
 }

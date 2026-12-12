@@ -2650,6 +2650,7 @@ window.setActive = function setActive(on) {
   if (FRAME_ACTIVE === next) return;
   FRAME_ACTIVE = next;
   if (!next) {
+    stopAsyncCollect();
     POLL_CTL?.stop();
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
@@ -2701,43 +2702,29 @@ function ensureEvents() {
     loadEvents(need).then(changed => { if (changed) drawTimeline(); });
   }
 }
-async function poll() {
+async function poll(signal) {
   if (!frameVisible()) return;
   const was = OFFLINE, gen = NOW;
   let unchanged = false;
   try {
-    const res = await etagFetch("snapshot.json");
+    const res = await etagFetch("snapshot.json", "snapshot.json", {signal});
     OFFLINE = pollNet(null);
     lastPollOk = Date.now();
     if (res.notModified) unchanged = true;
     else setData(res.body);
-  } catch (e) { OFFLINE = pollNet(e, poll); }
+  } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
   if (NOW !== gen || OFFLINE !== was) tellTop();
   const hasNew = !unchanged && NOW !== gen;
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
   if (!TL.d && (hasNew || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
-  if (hasNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
+  // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
+  if (signal) etagClear("events.json");
+  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
   else if (evMiss) loadEvents().then(changed => { if (changed) drawTimeline(); });
 }
-async function collectNow() {
-  BUSY = true; rerender(); tellTop();
-  let gotNew = false;
-  try {
-    const r = await postJSON("collect", {}, {retry: true, timeoutMs: 50000, onWait: () => { OFFLINE = netText("poll"); rerender(); tellTop(); }});     // 做两遍也没事：连不上自动重试
-    if (r.status === 504) {
-      const j = await r.json().catch(() => ({}));
-      OFFLINE = j.error || "后台仍在采集，页面将自动刷新";
-    } else if (!r.ok) {
-      throw new Error("HTTP " + r.status);
-    } else {
-      const j = await r.json();
-      setData(j); OFFLINE = null; lastPollOk = Date.now(); etagClear("snapshot.json"); etagClear("events.json");
-      gotNew = true;
-    }
-  } catch (e) { OFFLINE = e?.timeout ? e.message : "立即采集失败：" + (e.message || e); }
-  BUSY = false; rerender(); lastDraw = Date.now(); tellTop();
-  if (gotNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
+function collectNow(fresh) {
+  return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
 }
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
