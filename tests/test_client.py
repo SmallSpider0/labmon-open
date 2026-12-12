@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, make_token, register  # noqa: E402
 
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import __main__ as M  # noqa: E402
 from labmon import backup  # noqa: E402
 from labmon import client  # noqa: E402
@@ -43,7 +45,8 @@ def closed_port() -> int:
     return port
 
 
-class _Base(unittest.TestCase):
+# 客户端构造请求头时，源码版 dist.version() 首次取版本会调用 Git。尺寸不能依赖缓存命中。
+class _Base(LargeTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()
@@ -398,7 +401,7 @@ class CallTest(_Base):
         self.assertEqual(client.urls(), ["http://127.0.0.1:1/"])
 
 
-class SessionIdTest(unittest.TestCase):
+class SessionIdTest(SmallTest):
     def test_env_then_ancestor_skipping_shells(self):
         # 会话标识（#142）：环境变量优先；没有就从父进程往上跳过 shell 与包装，取第一个别的祖先；只发哈希、同一祖先一样
         tree = {10: (9, "zsh", "t10"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
@@ -475,10 +478,37 @@ class BoardTest(_Base):
         self.assertRegex(raw[:20], rb"^HTTP/1\.[01] 200 ")
         self.assertEqual(raw.count(b"HTTP/1."), 1, raw)
 
+    @contextlib.contextmanager
+    def _held_wait(self, srv, hold=10, **fields):
+        # 首次长轮询进入等待时，账号名额和会话归属都已生效，项目锁也已释放。
+        ready = threading.Event()
+        resume = threading.Event()
+        wait = srv.shutdown_ev.wait
+
+        def wait_for_takeover(timeout):
+            if ready.is_set():
+                return wait(timeout)
+            ready.set()
+            if not resume.wait(10):
+                raise TimeoutError("等待第二个请求完成超时")
+            return srv.shutdown_ev.is_set()
+
+        def request():
+            return client.call("POST", "/api/wait", {"project": "p1", "hold": hold, **fields}, timeout=30, idem=True)
+
+        with mock.patch.object(srv.shutdown_ev, "wait", wait_for_takeover), \
+                mock.patch.object(W, "POLL_S", 0), ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(self._catch, request)
+            try:
+                self.assertTrue(ready.wait(5), "首个 wait 未进入长轮询")
+                yield held
+            finally:
+                resume.set()
+
     def test_wait_one_session_per_project(self):
         # 一个项目只让一个会话等（#142）：别的会话来回 409、不领告警（告警留给正在等的那个）；同一会话重连、同时挂的照常；
         # --take 接手后原来那个正挂着的那次下一轮就被挡；正在等的满 WAIT_GONE_S 没来就让出；不带标识的（旧客户端）不挡也不占
-        board(self)
+        srv = board(self)
         go = lambda sess, **kw: client.call("POST", "/api/wait", {"project": "p1", "hold": 0, "session": sess, **kw}, idem=True)   # noqa: E731
         self.assertEqual(go("A")["new"], {})
         self.snap([{"key": "a1", "msg": "一"}])
@@ -493,16 +523,11 @@ class BoardTest(_Base):
         self.assertEqual(go(None)["new"], {})                                   # 旧客户端：不挡
         self.assertEqual(W.load_json(W.state_file(out), {})["holder"]["s"], "A")  # 也不占
         # --take：B 接手；A 正挂着的那次下一轮被挡，说法是“改由另一个会话等了”
-        res = {}
-        held = threading.Thread(target=lambda: res.update(r=self._catch(lambda: client.call(
-            "POST", "/api/wait", {"project": "p1", "hold": 10, "session": "A"}, timeout=30, idem=True))))
-        with mock.patch.object(W, "POLL_S", 0.5):
-            held.start()
-            time.sleep(0.8)
+        with self._held_wait(srv, session="A") as held:
             self.assertEqual(go("B", take=True)["new"], {})
-            held.join()
-        self.assertEqual(res["r"].code, 409)
-        self.assertIn("改由另一个会话等了", res["r"].msg)
+        reply = held.result()
+        self.assertEqual(reply.code, 409)
+        self.assertIn("改由另一个会话等了", reply.msg)
         with self.assertRaises(client.Failed) as e:
             go("A")                                                               # A 再挂：同样挡下，不当成“另有人想等”
         self.assertIn("改由另一个会话等了", e.exception.msg)
@@ -516,22 +541,17 @@ class BoardTest(_Base):
     def test_wait_same_session_replaces_plain_wait(self):
         # 同一会话只留一个普通 wait（#165）：新普通 wait 直接接替，旧的下一轮 409 退出、不领告警、不记 refused（不出 wait_dup）；
         # wait --job 与旧客户端（不带 wid）可并存；跨会话仍按 #142 挡下
-        board(self)
+        srv = board(self)
         go = lambda sess, **kw: client.call("POST", "/api/wait", {"project": "p1", "hold": 0, "session": sess, **kw}, idem=True)   # noqa: E731
         out = PJ.out_dir("p1")
         self.assertEqual(go("A", wid="w1")["new"], {})
         # W1 长轮询挂着期间，同会话起了新普通 wait W2 接替；新告警出现时 W1 被 409 挡下且不领告警，告警留给 W2
-        res = {}
-        held = threading.Thread(target=lambda: res.update(r=self._catch(lambda: client.call(
-            "POST", "/api/wait", {"project": "p1", "hold": 10, "session": "A", "wid": "w1"}, timeout=30, idem=True))))
-        with mock.patch.object(W, "POLL_S", 0.5):
-            held.start()
-            time.sleep(0.3)
+        with self._held_wait(srv, session="A", wid="w1") as held:
             self.assertEqual(go("A", wid="w2")["new"], {})
             self.snap([{"key": "a1", "msg": "一"}])
-            held.join()
-        self.assertEqual(res["r"].code, 409)
-        self.assertIn("已由本会话的新 wait 接替", res["r"].msg)
+        reply = held.result()
+        self.assertEqual(reply.code, 409)
+        self.assertIn("已由本会话的新 wait 接替", reply.msg)
         self.assertIsNone(W.dup_refused(out))                                    # 同会话接替不记 refused，不出 wait_dup
         self.assertEqual(go("A", wid="w2")["new"], {"a1": "一"})                 # 被挡的 W1 没领走告警
         with self.assertRaises(client.Failed) as e:
@@ -584,20 +604,17 @@ class BoardTest(_Base):
 
     def test_wait_slots_per_account(self):
         # 一个普通账号同时挂着的 wait 最多 ACCOUNT_SLOTS 个（#18）：再来回 429（是他自己挂多了，不当看板忙退避）；挂着的回了就让出；管理员只受全局 SLOTS 限
-        board(self, name="amy", role="user")
+        srv = board(self, name="amy", role="user")
         PJ.set_owner("p1", "amy", "测试")
         with mock.patch.object(W, "ACCOUNT_SLOTS", 1):
-            held = threading.Thread(target=client.call, args=("POST", "/api/wait", {"project": "p1", "hold": 3}), kwargs={"timeout": 30, "idem": True})
-            held.start()
-            time.sleep(0.5)
-            with self.assertRaises(client.Failed) as e:
-                client.call("POST", "/api/wait", {"project": "p1", "hold": 0}, idem=True, patience=0)
-            self.assertEqual(e.exception.code, 429)
-            self.assertIn("这个账号同时挂着", e.exception.msg)
-            boss = threading.Thread(target=W.wait, args=("p1",), kwargs={"hold": 0, "account": None})   # 管理员（account=None）不按账号数
-            boss.start()
-            boss.join()
-            held.join()
+            with self._held_wait(srv, hold=3) as held:
+                with self.assertRaises(client.Failed) as e:
+                    client.call("POST", "/api/wait", {"project": "p1", "hold": 0}, idem=True, patience=0)
+                self.assertEqual(e.exception.code, 429)
+                self.assertIn("这个账号同时挂着", e.exception.msg)
+                # 普通账号仍占着名额时，管理员（account=None）可并发查询。
+                self.assertEqual(W.wait("p1", hold=0, account=None)["new"], {})
+            self.assertEqual(held.result()["new"], {})
             self.assertEqual(client.call("POST", "/api/wait", {"project": "p1", "hold": 0}, idem=True)["new"], {})
         self.assertEqual(W._HELD, {})
 
@@ -665,7 +682,7 @@ class BoardTest(_Base):
         self.assertIn("[a] 一", out.getvalue())
 
 
-class EphemeralUrlsTest(unittest.TestCase):
+class EphemeralUrlsTest(LargeTest):
     """#435：[server].ephemeral_urls 校验、GET /api/me 下发与 labmon url 自动拼接展示及离线降级。"""
 
     def setUp(self):
@@ -890,6 +907,20 @@ class EphemeralUrlsTest(unittest.TestCase):
             info_dup = client.url_info("proj-a")
             self.assertEqual(info_dup["labmon_url"], "https://local-pub.example.com/p,https://edge.example.com")
 
+        self._assert_unsafe_public_urls_filtered()
+
+        # 4. 真实上游集成断言：仅配置内网入口 client.toml + 真实 serve.Server 下发 /api/me board_urls.public（含 #852 带路径前缀 public_url）
+        self._write_hosts(
+            '[server]\n'
+            'lan_hosts = ["127.0.0.1"]\n'
+            'public_hosts = ["board.example.com"]\n'
+            'public_url = "https://board.example.com/prefix/"\n'
+        )
+        board(self, scopes=("read", "project"), name="alice", role="user")
+        real_info = client.url_info("proj-a")
+        self.assertEqual(real_info["labmon_url"], "https://board.example.com/prefix")
+
+    def _assert_unsafe_public_urls_filtered(self):
         # 3. 过滤非法、私网、非 https、含凭据/查询串/逗号/空白/越界端口的 board_urls.public
         self._write_client("https://10.0.0.5:8443")
         bad_pubs = [
@@ -919,17 +950,6 @@ class EphemeralUrlsTest(unittest.TestCase):
         for bad in bad_pubs:
             with mock.patch.object(client, "call", return_value={"ephemeral_urls": [], "board_urls": {"public": bad}}):
                 self.assertEqual(client.url_info("proj-a")["labmon_url"], "", f"应拒收非法/私网公网地址：{bad!r}")
-
-        # 4. 真实上游集成断言：仅配置内网入口 client.toml + 真实 serve.Server 下发 /api/me board_urls.public（含 #852 带路径前缀 public_url）
-        self._write_hosts(
-            '[server]\n'
-            'lan_hosts = ["127.0.0.1"]\n'
-            'public_hosts = ["board.example.com"]\n'
-            'public_url = "https://board.example.com/prefix/"\n'
-        )
-        board(self, scopes=("read", "project"), name="alice", role="user")
-        real_info = client.url_info("proj-a")
-        self.assertEqual(real_info["labmon_url"], "https://board.example.com/prefix")
 
     def test_url_info_skips_inexact_public_url_when_local_has_same_host_prefix(self):
         """#863：board_urls.public_exact 为假且本地 client.toml 已有同主机带路径前缀公网入口时，不拼残缺无前缀地址（含真实上游断言）。"""
@@ -988,6 +1008,9 @@ class EphemeralUrlsTest(unittest.TestCase):
                 "https://board.example.com/old,https://board.example.com/new",
             )
 
+        self._assert_inexact_board_url_skipped()
+
+    def _assert_inexact_board_url_skipped(self):
         # 5. 真实上游集成断言：serve.Server 仅配 public_hosts（无 public_url => public_exact=False），
         #    本地 client.toml 含内网入口 + 同主机带前缀公网入口，labmon_url 绝不拼入残缺 https://board.example.com
         self._write_hosts(
@@ -1033,7 +1056,7 @@ class EphemeralUrlsTest(unittest.TestCase):
         self.assertIn("仍指向原来的安装", out2.getvalue())
 
 
-class SyncPublicServerTest(unittest.TestCase):
+class SyncPublicServerTest(LargeTest):
     """#867：client.sync_public_server 与 wait/update 自动无损同步精确公网入口到本地 client.toml（含真实上游集成断言）。"""
 
     def setUp(self):
@@ -1258,6 +1281,15 @@ class SyncPublicServerTest(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             self.assertEqual(client.update(), 0)
 
+        proj_cfg = self._assert_wait_sync_once(cf, lan_only)
+
+        self._assert_legacy_wait_sync(cf, lan_only, proj_cfg)
+
+        self._assert_installed_update_sync(cf, lan_only)
+
+        self._assert_auto_update_resume(cf, lan_only, proj_cfg)
+
+    def _assert_wait_sync_once(self, cf, lan_only):
         # 3. 真实 serve.Server 端到端测试 labmon wait（首轮连上主看板经 /api/wait 直推同步且后续轮询去重）
         cf.write_text(lan_only, encoding="utf-8")
         proj_cfg = self.d / "monitor.toml"
@@ -1294,7 +1326,9 @@ class SyncPublicServerTest(unittest.TestCase):
         self.assertIn(f"已自动补齐公网入口到 {cf}", out_w.getvalue())
         self.assertNotIn("board.example.com/pfx", out_w.getvalue())
         self.assertEqual([s["url"] for s in client.servers()][-1], "https://board.example.com/pfx")
+        return proj_cfg
 
+    def _assert_legacy_wait_sync(self, cf, lan_only, proj_cfg):
         # 4. 兼容旧看板（/api/wait 响应不含 board_urls）：进程内兜底调一次 GET /api/me，后续轮询不再重复调
         cf.write_text(lan_only, encoding="utf-8")
         calls_seen = []
@@ -1314,6 +1348,9 @@ class SyncPublicServerTest(unittest.TestCase):
         self.assertEqual(calls_seen.count(("GET", "/api/me?primary=1")), 1)
         self.assertIn("https://board.example.com/legacy", [s["url"] for s in client.servers()])
 
+    def _assert_installed_update_sync(self, cf, lan_only):
+        from labmon import dist
+
         # 5. update 新版本安装成功分支同样触发同步
         cf.write_text(lan_only, encoding="utf-8")
         fixed_bin = self.d / "bin" / "labmon"
@@ -1329,6 +1366,9 @@ class SyncPublicServerTest(unittest.TestCase):
         self.assertIn(f"已自动补齐公网入口到 {cf}", out_u2.getvalue())
         self.assertEqual(err_u2.getvalue(), "")
         self.assertIn("https://board.example.com/pfx", [s["url"] for s in client.servers()])
+
+    def _assert_auto_update_resume(self, cf, lan_only, proj_cfg):
+        from labmon import dist
 
         # 6. wait 自动更新成功路径：execve 前已完成同步并通过 WAIT_RESUME 传递 pub_synced，新进程不再重复写盘
         cf.write_text(lan_only, encoding="utf-8")
@@ -1389,51 +1429,13 @@ class SyncPublicServerTest(unittest.TestCase):
 
     def test_standby_first_binds_primary_for_legacy_wait_and_me_primary(self):
         """#867 Codex P2 回归：client.toml 备节点在前、主节点在后时，旧看板 wait 兜底与新版 /api/me?primary=1 均绝不读取备用节点配置。"""
-        from labmon import lease as LS
 
         standby_hits: list[tuple[str, str]] = []
         primary_hits: list[tuple[str, str]] = []
 
-        def make_node(hits: list, *, is_standby: bool):
-            class H(BaseHTTPRequestHandler):
-                def log_message(self, *a):
-                    pass
-
-                def _handle(self):
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n:
-                        self.rfile.read(n)
-                    hits.append((self.command, self.path))
-                    if self.path == "/api/wait":
-                        code, body = (
-                            (409, {"error": "备用看板", "standby": True})
-                            if is_standby
-                            else (200, {"new": {"a1": "到齐"}, "watch": None})  # 模拟旧版主看板：不含 board_urls
-                        )
-                    elif self.path.startswith("/api/me"):
-                        # 模拟旧版备/主看板：均忽略 ?primary=1 并返回 200（备节点故意给出陈旧错误公网地址）
-                        pub = "https://stale-standby.example.com/old" if is_standby else "https://primary-board.example.com/pfx"
-                        code, body = 200, {"board_urls": {"lan": "http://127.0.0.1:8765", "public": pub, "public_exact": True}}
-                    else:
-                        code, body = 404, {"error": "not found"}
-                    raw = json.dumps(body).encode("utf-8")
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-
-                do_GET = do_POST = _handle
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            return f"http://127.0.0.1:{srv.server_address[1]}"
-
         # 1. 旧版双看板：client.toml 中备节点排在第 1 位、主节点排在第 2 位
-        standby_url = make_node(standby_hits, is_standby=True)
-        primary_url = make_node(primary_hits, is_standby=False)
+        standby_url = self._make_legacy_node(standby_hits, is_standby=True)
+        primary_url = self._make_legacy_node(primary_hits, is_standby=False)
         self.client_path.write_text(
             f'[[servers]]\nurl = "{standby_url}"\n\n[[servers]]\nurl = "{primary_url}"\n',
             encoding="utf-8",
@@ -1476,6 +1478,48 @@ class SyncPublicServerTest(unittest.TestCase):
         urls_u = [s["url"] for s in client.servers()]
         self.assertIn("https://primary-board.example.com/pfx", urls_u)
         self.assertNotIn("https://stale-standby.example.com/old", urls_u)
+
+        self._assert_standby_me()
+
+    def _make_legacy_node(self, hits: list, *, is_standby: bool):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _handle(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                hits.append((self.command, self.path))
+                if self.path == "/api/wait":
+                    code, body = (
+                        (409, {"error": "备用看板", "standby": True})
+                        if is_standby
+                        else (200, {"new": {"a1": "到齐"}, "watch": None})  # 模拟旧版主看板：不含 board_urls
+                    )
+                elif self.path.startswith("/api/me"):
+                    # 模拟旧版备/主看板：均忽略 ?primary=1 并返回 200（备节点故意给出陈旧错误公网地址）
+                    pub = "https://stale-standby.example.com/old" if is_standby else "https://primary-board.example.com/pfx"
+                    code, body = 200, {"board_urls": {"lan": "http://127.0.0.1:8765", "public": pub, "public_exact": True}}
+                else:
+                    code, body = 404, {"error": "not found"}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = _handle
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _assert_standby_me(self):
+        from labmon import lease as LS
 
         # 2. 真实新版 serve.Server 备用态集成断言：GET /api/me 仍返回 200（页面正常），GET /api/me?primary=1 返回 409 standby
         self.hosts_path.write_text(

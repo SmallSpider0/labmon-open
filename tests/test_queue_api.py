@@ -22,6 +22,7 @@ from fixtures import NO_HOSTS, bearer_opener, make_token, post_req  # noqa: E402
 os.environ["LABMON_LAN"] = "on"
 os.environ["LABMON_HOSTS"] = NO_HOSTS
 
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
@@ -44,7 +45,7 @@ def _events() -> list[dict]:
     """看板记录（SQLite events 表），按写入先后。"""
     return [ev for _, _, ev in reversed(list(DB.iter_records_merged(include_hostlog=False)))]
 
-class QueueValidationTest(unittest.TestCase):
+class QueueValidationTest(LargeTest):
     """写前强校验、路径围栏与跨项目互斥单元测试。"""
 
     def test_validate_line_syntax_and_injection(self):
@@ -237,7 +238,7 @@ class QueueValidationTest(unittest.TestCase):
         self.assertEqual(clg2, "results/_logs_q3_new")
 
 
-class QueueOpsAndServerTest(unittest.TestCase):
+class QueueOpsAndServerTest(LargeTest):
     """远端 flock 原子读写、move 安全语义、共有池目录围栏、HTTP 鉴权与审计日志端到端测试。"""
 
     def setUp(self):
@@ -407,6 +408,20 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertNotIn("ja", cm.exception.msg)
         self.assertEqual(q1.read_text(encoding="utf-8"), orig)
 
+        self._assert_cascade_http(q1, orig, st_dir)
+
+        # CLI 参数解析与请求载荷透传
+        calls = []
+        with mock.patch.object(CLI, "_call", side_effect=lambda m, p, b=None: (calls.append((m, p, b)), {"ok": True, "out": ""})[1]):
+            self.assertEqual(CLI.cmd_queue([
+                "rm", "h1", "q1.txt", "--project", "pa", "--job", "jf", "--cascade-after", "--dry-run",
+            ]), 0)
+        self.assertEqual(calls, [("POST", "/api/queue/rm", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["jf"],
+            "cascade_after": True, "dry_run": True,
+        })])
+
+    def _assert_cascade_http(self, q1, orig, st_dir):
         # HTTP POST /api/queue/rm --dry-run 与真实级联移除
         srv = SV.Server(("127.0.0.1", 0), [])
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -460,17 +475,6 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(len(evs), evs_before + 1)
         self.assertEqual(evs[0].get("action"), "rm")
         self.assertEqual(evs[0].get("cascaded"), ["jd1", "jd2"])
-
-        # CLI 参数解析与请求载荷透传
-        calls = []
-        with mock.patch.object(CLI, "_call", side_effect=lambda m, p, b=None: (calls.append((m, p, b)), {"ok": True, "out": ""})[1]):
-            self.assertEqual(CLI.cmd_queue([
-                "rm", "h1", "q1.txt", "--project", "pa", "--job", "jf", "--cascade-after", "--dry-run",
-            ]), 0)
-        self.assertEqual(calls, [("POST", "/api/queue/rm", {
-            "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["jf"],
-            "cascade_after": True, "dry_run": True,
-        })])
 
     def test_move_success_target_fail_and_dep_before_guard(self):
         amy = self._ident("amy", "user")
@@ -555,6 +559,12 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertFalse(r3["changed"])
         self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
 
+        self._assert_invalid_reorder_targets(amy, before_txt)
+        self._assert_satisfied_reorder_dependencies(amy)
+        self._assert_reorder_deadlocks(amy)
+        self._assert_shared_reorder_audit(amy)
+
+    def _assert_invalid_reorder_targets(self, amy, before_txt):
         # 4. 运行中、已完成(.done) 或已失败(.failed) 任务重排拒绝 409
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["j2"], snap=self.snap)
@@ -587,6 +597,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertIn("after=/afterany=", cm.exception.msg)
         self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
 
+    def _assert_satisfied_reorder_dependencies(self, amy):
         # 7. 带已满足依赖（after=j1 且 j1 已 done，afterany=j_fail 且 j_fail 已 failed）允许 --before 插前
         (self.pa_root / "q1.txt").write_text(
             "# labmon: par=2\n"
@@ -601,6 +612,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         lines_ok = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
         self.assertEqual(lines_ok, ["j1", "j_fail", "t_ok_after", "t_ok_any", "t1"])
 
+    def _assert_reorder_deadlocks(self, amy):
         # 8. 重排引入串行逆序依赖（u1 被置尾排到等它的 d1 后面）-> _check_cycle 拒绝 400、不落盘
         (self.pa_root / "q2.txt").write_text("u1 | echo u1\nd1 | echo d1  # after=u1\n")
         q2_serial = (self.pa_root / "q2.txt").read_text()
@@ -623,6 +635,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertIn("并行窗口 par=2 被占满", cm.exception.msg)
         self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_par)
 
+    def _assert_shared_reorder_audit(self, amy):
         # 10. 同共享盘域不同主机入口指向同一文件时同样走单锁原子重排
         shared_snap = json.loads(json.dumps(self.snap))
         shared_snap["regs"][1]["queues"].append({"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa"})
@@ -687,6 +700,10 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
         (self.pa_root / "results" / "_q2" / "t1.failed").unlink()
 
+        self._assert_orphan_mark_ignored(amy)
+        self._assert_standalone_reorder_isolation(amy)
+
+    def _assert_orphan_mark_ignored(self, amy):
         # 3c. 孤立残留标记（q2 正文已移除 t1，但留着旧 t1.done；看板最新快照记 t1 为 failed）不得覆盖看板失败 -> 拒绝插前 400
         (self.pa_root / "q2.txt").write_text("other | echo other\n")
         (self.pa_root / "results" / "_q2" / "t1.done").write_text("")
@@ -700,6 +717,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
         (self.pa_root / "results" / "_q2" / "t1.done").unlink()
 
+    def _assert_standalone_reorder_isolation(self, amy):
         # 4. 独立主机快照里有同路径同名的运行中任务，不得误拦本机重排
         iso_snap = json.loads(json.dumps(self.snap))
         iso_snap["hosts"].append({
@@ -967,6 +985,9 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.add_jobs(bob, "pb", "h1", "queues/immediate.txt", ["t2 | echo x # gpus=0"])
         self.assertEqual(cm.exception.code, 403)
 
+        self._assert_recent_registration_merge()
+
+    def _assert_recent_registration_merge(self):
         # 4. 模拟连接失败沿用 stale 旧快照、落盘前 prune=False 二次合并与远端未刷新前的旧采集：保护项均不被提前消费
         h1_home = self.snap["regs"][0].get("home")
         prev_fallback = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": True,
@@ -1045,6 +1066,11 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(r_in["queue_state"], "results/_queue_in_proj")
         self.assertEqual(r_in["queue_logs"], "results/_logs_in_proj")
 
+        self._assert_external_log_access(repo_a, r_a, dr, amy)
+        self._assert_external_symlink_and_probe(dr, amy, ok_worker)
+        self._assert_sensitive_and_tilde_roots(amy, ok_worker)
+
+    def _assert_external_log_access(self, repo_a, r_a, dr, amy):
         # 4. read_job_log 放行外置 <data_root>/runs/ 目录下的任务日志，拦截任意越界目录
         (repo_a / "train.txt").write_text("exp1 | echo hi\n", encoding="utf-8")
         Path(r_a["queue_logs"]).mkdir(parents=True, exist_ok=True)
@@ -1081,6 +1107,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.read_job_log(amy, "pa", "mac1", "train.txt", "secret_job", root=str(repo_a), snap=snap_mac)
         self.assertEqual(cm.exception.code, 403)
 
+    def _assert_external_symlink_and_probe(self, dr, amy, ok_worker):
         # 4c. 绝对路径 data_root 下 projects/ 内的符号链接指向外部源码仓时，执行端按 realpath 判定仍外置
         repo_sym_target = self.base / "repo_sym_target"
         repo_sym_target.mkdir()
@@ -1108,6 +1135,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(pq["logs_dir"], str(sp_lg))
         self.assertIn("j_sp.done", pq["marks"])
 
+    def _assert_sensitive_and_tilde_roots(self, amy, ok_worker):
         # 5. 即使开 allow_outside_root，敏感系统目录仍被 400 拒绝
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.new_queue(amy, "pa", "mac1", "bad.txt", root="/etc", snap=self.snap, worker_fn=ok_worker)
@@ -1179,9 +1207,6 @@ class QueueOpsAndServerTest(unittest.TestCase):
 
     def test_public_standalone_user_root_fence_and_project_init(self):
         """#423：公共固定独立主机复用 check_user_root_fence 与 project_init 按用户目录隔离，管理员与私有单人机不受限。"""
-        from labmon import workerctl as WCTL
-        from labmon.worker import common as WCOM
-        from labmon.worker import pure as WP
 
         amy = self._ident("amy", "user")
         bob = self._ident("bob", "user")
@@ -1228,6 +1253,12 @@ class QueueOpsAndServerTest(unittest.TestCase):
         with self.assertRaises(CF.ConfigError):
             CF.host_defaults({"id": "bad2", "standalone": True, "user_root_prefix": "/srv/../etc"})
 
+        self._assert_public_user_fences(amy, pub_root, pub_host, boss, priv_host, custom_urp_host)
+        u_proj, bob_victim, custom_proj = self._assert_worker_root_fences(pub_root, pub_host, custom_urp_host)
+        self._assert_multiuser_workdisk(pub_root, u_proj, bob_victim, custom_urp_host, custom_proj)
+        self._assert_public_project_init(amy, boss, bob, pub_host)
+
+    def _assert_public_user_fences(self, amy, pub_root, pub_host, boss, priv_host, custom_urp_host):
         # 2. 默认围栏：<data_root>/users/<账号>/projects/<项目>/ 放行；越界、他人目录与 projects 根本身 403；管理员放行
         QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa"), host_cfg=pub_host)
         QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa" / "queues"), host_cfg=pub_host)
@@ -1262,6 +1293,9 @@ class QueueOpsAndServerTest(unittest.TestCase):
         with self.assertRaises(QCTL.QueueError) as cm_t:
             QCTL.check_user_root_fence(amy, "/home/lab/.local/share/labmon/work/users/bob/projects/pa", host_cfg=tilde_host)
         self.assertEqual(cm_t.exception.code, 403)
+
+    def _assert_worker_root_fences(self, pub_root, pub_host, custom_urp_host):
+        from labmon.worker import common as WCOM
 
         # 5. workerctl._check_standalone_root 与 worker 独立主机边界校验同步放行 users/<账号>/projects/<项目>/ 及显式 user_root_prefix，并拦截越界与符号链接逃逸
         u_proj = pub_root / "users" / "amy" / "projects" / "pa"
@@ -1318,6 +1352,10 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertNotEqual(r_sym.returncode, 0)
         self.assertEqual(json.loads(r_sym.stdout.strip())["code"], 403)
         self.assertFalse((bob_victim / "queues" / "hijack.txt").exists())
+        return u_proj, bob_victim, custom_proj
+
+    def _assert_multiuser_workdisk(self, pub_root, u_proj, bob_victim, custom_urp_host, custom_proj):
+        from labmon.worker import common as WCOM
 
         # 5c. project_dir / project_of 与 WorkDisk.summary 对多用户 users/<账号>/projects/<项目>/ 独立映射不互覆盖
         from labmon.worker import disk as WDISK
@@ -1371,6 +1409,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(wk2["projects"]["proj-ta"]["dir"], "team/amy/projects/demo")
         self.assertEqual(wk2["projects"]["proj-tb"]["dir"], "team/bob/projects/demo2")
 
+    def _assert_public_project_init(self, amy, boss, bob, pub_host):
         # 6. workerctl.project_init（本机模拟 SSH 路径）为普通用户建到 users/<账号>/projects/<项目>/，管理员建到 projects/<项目>/
         ssh_pub_root = self.base / "ssh_pub_work"
         old_hosts = self.hosts_path.read_text()
@@ -1412,31 +1451,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
             + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h2"]\nmembers = ["amy"]\n'
         )
         try:
-            snap = {
-                "hosts": [
-                    {
-                        "id": "h1", "worker_up": True, "home": str(self.work_home),
-                        "status": {
-                            "running": [{"project": "pa", "name": "j2", "pid": 4242, "t0": 1730000000.0, "root": str(self.pa_root), "queue": "q1.txt"}],
-                            "waiting": [{"project": "pa", "name": "j3", "root": str(self.pa_root), "queue": "q1.txt"}],
-                        },
-                    },
-                    {
-                        "id": "h2", "worker_up": True, "home": str(self.work_home),
-                        "status": {
-                            "running": [{"project": "pa", "name": "j_pool", "pid": 5353, "t0": 1730000100.0, "root": str(self.pa_root), "queue": "q2.txt"}],
-                            "waiting": [],
-                        },
-                    },
-                    {
-                        "id": "h3", "worker_up": False, "error": "ssh timeout", "home": str(self.work_home),
-                        "status": {
-                            "running": [{"project": "pb", "name": "jb1", "pid": 6464, "t0": 1730000200.0, "root": str(self.pb_root), "queue": "qb.txt"}],
-                        },
-                    },
-                ],
-                "regs": [],
-            }
+            snap = self._kill_snapshot()
             # 单机正常终止 + 幂等去重
             r1 = QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
             self.assertTrue(r1["ok"])
@@ -1464,35 +1479,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
             self.assertEqual(rows2[0]["name"], "j_pool")
             self.assertTrue(rows2[0]["requeue"])
 
-            # 排队中任务回 409 并指引 queue rm
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.kill_job(amy, "pa", "h1", "j3", snap=snap)
-            self.assertEqual(cm.exception.code, 409)
-            self.assertIn("queue rm", cm.exception.msg)
-
-            # 不存在任务回 404
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.kill_job(amy, "pa", "h1", "no_such", snap=snap)
-            self.assertEqual(cm.exception.code, 404)
-
-            # 目标主机离线 / worker 未运行回 409
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.kill_job(boss, "pb", "h3", "jb1", snap=snap)
-            self.assertEqual(cm.exception.code, 409)
-
-            # 普通用户越权终止他人项目或无权主机/池回 403
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.kill_job(bob, "pa", "h2", "j_pool", snap=snap)
-            self.assertEqual(cm.exception.code, 403)
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.kill_job(amy, "pa", "h3", "jb1", snap=snap)
-            self.assertEqual(cm.exception.code, 403)
-
-            # 备用节点拒绝 409
-            with mock.patch.object(LS, "primary", return_value=False):
-                with self.assertRaises(QCTL.QueueError) as cm:
-                    QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
-                self.assertEqual(cm.exception.code, 409)
+            self._assert_kill_errors(amy, snap, boss, bob)
 
             # 审计日志核对
             from labmon import records as RC
@@ -1502,6 +1489,65 @@ class QueueOpsAndServerTest(unittest.TestCase):
             self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h2" and e.get("name") == "j_pool" and e.get("requeue") is True for e in kill_evs))
         finally:
             self.hosts_path.write_text(old_hosts_txt)
+
+    def _kill_snapshot(self):
+        snap = {
+            "hosts": [
+                {
+                    "id": "h1", "worker_up": True, "home": str(self.work_home),
+                    "status": {
+                        "running": [{"project": "pa", "name": "j2", "pid": 4242, "t0": 1730000000.0, "root": str(self.pa_root), "queue": "q1.txt"}],
+                        "waiting": [{"project": "pa", "name": "j3", "root": str(self.pa_root), "queue": "q1.txt"}],
+                    },
+                },
+                {
+                    "id": "h2", "worker_up": True, "home": str(self.work_home),
+                    "status": {
+                        "running": [{"project": "pa", "name": "j_pool", "pid": 5353, "t0": 1730000100.0, "root": str(self.pa_root), "queue": "q2.txt"}],
+                        "waiting": [],
+                    },
+                },
+                {
+                    "id": "h3", "worker_up": False, "error": "ssh timeout", "home": str(self.work_home),
+                    "status": {
+                        "running": [{"project": "pb", "name": "jb1", "pid": 6464, "t0": 1730000200.0, "root": str(self.pb_root), "queue": "qb.txt"}],
+                    },
+                },
+            ],
+            "regs": [],
+        }
+        return snap
+
+    def _assert_kill_errors(self, amy, snap, boss, bob):
+        # 排队中任务回 409 并指引 queue rm
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(amy, "pa", "h1", "j3", snap=snap)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("queue rm", cm.exception.msg)
+
+        # 不存在任务回 404
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(amy, "pa", "h1", "no_such", snap=snap)
+        self.assertEqual(cm.exception.code, 404)
+
+        # 目标主机离线 / worker 未运行回 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(boss, "pb", "h3", "jb1", snap=snap)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 普通用户越权终止他人项目或无权主机/池回 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(bob, "pa", "h2", "j_pool", snap=snap)
+        self.assertEqual(cm.exception.code, 403)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(amy, "pa", "h3", "jb1", snap=snap)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 备用节点拒绝 409
+        with mock.patch.object(LS, "primary", return_value=False):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
+            self.assertEqual(cm.exception.code, 409)
 
     def test_http_routes_permissions_and_body_limit(self):
         """端到端 HTTP 路由：未登录 401、跨人/跨项目/跨主机 403、超体 413、正常 200。"""
@@ -1520,48 +1566,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
             amy_op = bearer_opener(self.amy_tok)
             bob_op = bearer_opener(self.bob_tok)
 
-            # amy 读取自己项目 200
-            with amy_op.open(f"{base}/api/queue/ls?project=pa&host=h1") as r:
-                d = json.loads(r.read())
-                self.assertTrue(d["ok"])
-                self.assertEqual(len(d["queues"]), 1)
-
-            # amy 读取 bob 项目 403
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(f"{base}/api/queue/ls?project=pb")
-            self.assertEqual(cm.exception.code, 403)
-
-            # bob 改 amy 项目 403
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                bob_op.open(_post("/api/queue/add", {
-                    "project": "pa", "host": "h2", "jobs": "q2.txt", "lines": ["x1 | echo x"],
-                }))
-            self.assertEqual(cm.exception.code, 403)
-
-            # amy 改无权主机 h3 403
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(_post("/api/queue/add", {
-                    "project": "pa", "host": "h3", "jobs": "qb.txt", "lines": ["x1 | echo x"],
-                }))
-            self.assertEqual(cm.exception.code, 403)
-
-            # amy 正常追加 200
-            with amy_op.open(_post("/api/queue/add", {
-                "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j9 | echo 9"],
-            })) as r:
-                d = json.loads(r.read())
-                self.assertEqual(d["added"], ["j9"])
-
-            # #400：POST /api/queue/move 同清单原子重排 200（把 j9 插到 j2 前）
-            with amy_op.open(_post("/api/queue/move", {
-                "project": "pa", "from_host": "h1", "from_jobs": "q1.txt",
-                "to_host": "h1", "to_jobs": "q1.txt", "names": ["j9"], "before": "j2",
-            })) as r:
-                d = json.loads(r.read())
-                self.assertTrue(d["ok"])
-                self.assertTrue(d["reordered"])
-                self.assertTrue(d["changed"])
-                self.assertEqual(d["moved"], ["j9"])
+            self._assert_queue_http_access(amy_op, base, bob_op, _post)
 
             # 超 256 KiB 请求体 413
             big_payload = {"project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j10 | " + "a" * (QCTL.QUEUE_MAX_BYTES + 100)]}
@@ -1569,137 +1574,190 @@ class QueueOpsAndServerTest(unittest.TestCase):
                 amy_op.open(_post("/api/queue/add", big_payload))
             self.assertEqual(cm.exception.code, 413)
 
-            # 备用看板拒绝写 409 standby
-            with mock.patch.object(LS, "primary", return_value=False):
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/add", {
-                        "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j11 | echo 11"],
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/par", {
-                        "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/new", {
-                        "project": "pa", "host": "h1", "jobs": "q_standby.txt",
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/kill", {
-                        "project": "pa", "host": "h1", "job": "j2",
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/retry", {
-                        "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j1"],
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-
-            # #340：POST /api/queue/kill 正常 200（池定位与单机）、越权 403
-            kill_snap = {
-                "hosts": [
-                    {
-                        "id": "h1", "worker_up": True, "home": str(self.work_home),
-                        "status": {"running": [{"project": "pa", "name": "j2", "pid": 7788, "t0": 1730000300.0, "root": str(self.pa_root), "queue": "q1.txt"}]},
-                    },
-                ],
-                "regs": [],
-            }
-            with mock.patch.object(SV, "snapshot", return_value=kill_snap):
-                with amy_op.open(_post("/api/queue/kill", {
-                    "project": "pa", "host": "h1", "job": "j2", "requeue": True,
-                })) as r:
-                    d = json.loads(r.read())
-                    self.assertTrue(d["ok"])
-                    self.assertEqual(d["host"], "h1")
-                    self.assertEqual(d["pid"], 7788)
-                    self.assertTrue(d["requeue"])
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    bob_op.open(_post("/api/queue/kill", {
-                        "project": "pa", "host": "h1", "job": "j2",
-                    }))
-                self.assertEqual(cm.exception.code, 403)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/kill", {
-                        "project": "pa", "host": "h3", "job": "jb1",
-                    }))
-                self.assertEqual(cm.exception.code, 403)
-
-            # #336：POST /api/queue/par 正常 200、越权 403
-            with amy_op.open(_post("/api/queue/par", {
-                "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
-            })) as r:
-                d = json.loads(r.read())
-                self.assertEqual(d["par"], 2)
-
-            # #409：POST /api/queue/retry 正常 200（单条 + all_failed）、越权 403
-            st_q1 = self.pa_root / "results" / "_q1"
-            st_q1.mkdir(parents=True, exist_ok=True)
-            (st_q1 / "j3.failed").write_text("rc=1\n", encoding="utf-8")
-            (st_q1 / "j3.rc").write_text("1\n", encoding="utf-8")
-            with amy_op.open(_post("/api/queue/retry", {
-                "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j3"],
-            })) as r:
-                d = json.loads(r.read())
-                self.assertTrue(d["ok"])
-                self.assertEqual(d["retried"], ["j3"])
-            self.assertFalse((st_q1 / "j3.failed").exists())
-            self.assertFalse((st_q1 / "j3.rc").exists())
-            with amy_op.open(_post("/api/queue/retry", {
-                "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
-            })) as r:
-                d = json.loads(r.read())
-                self.assertTrue(d["ok"])
-                self.assertEqual(d["retried"], [])
-                self.assertIn("没有可重跑的失败任务", d["out"])
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                bob_op.open(_post("/api/queue/retry", {
-                    "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
-                }))
-            self.assertEqual(cm.exception.code, 403)
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(_post("/api/queue/retry", {
-                    "project": "pa", "host": "h3", "jobs": "qb.txt", "all_failed": True,
-                }))
-            self.assertEqual(cm.exception.code, 403)
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                bob_op.open(_post("/api/queue/par", {
-                    "project": "pa", "host": "h2", "jobs": "q2.txt", "par": 2,
-                }))
-            self.assertEqual(cm.exception.code, 403)
-
-            # #336：POST /api/queue/new 正常 200、越权主机 403
-            with mock.patch.object(A, "worker", return_value={"rc": 0, "out": "ok\n", "err": ""}):
-                with amy_op.open(_post("/api/queue/new", {
-                    "project": "pa", "host": "h1", "jobs": "q_http.txt", "par": 2, "env_from": "q1.txt",
-                })) as r:
-                    d = json.loads(r.read())
-                    self.assertTrue(d["ok"])
-                    self.assertEqual(d["par"], 2)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/new", {
-                        "project": "pa", "host": "h3", "jobs": "q_forbid.txt",
-                    }))
-                self.assertEqual(cm.exception.code, 403)
-
-            # POST /api/worker/add 远端返回状态目录冲突时转为 HTTP 409（#314）
-            dup_msg = "状态目录 /data/state 已被主机 h1 上登记的 /data/q1.txt 用着：请修改清单旁 .env 中的 QUEUE_STATE\n"
-            with mock.patch.object(SV.W, "run_out", return_value=(2, dup_msg)):
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/worker/add", {
-                        "project": "pa", "host": "h1", "args": [str(self.pa_root), "q2.txt"],
-                    }))
-                self.assertEqual(cm.exception.code, 409)
-                err_body = json.loads(cm.exception.read())
-                self.assertIn("QUEUE_STATE", err_body["error"])
+            self._assert_standby_rejects_writes(amy_op, _post)
+            self._assert_http_kill(amy_op, _post, bob_op)
+            self._assert_http_par_and_retry(amy_op, _post, bob_op)
+            self._assert_http_new_and_worker_conflict(amy_op, _post)
         finally:
             srv.shutdown()
             srv.server_close()
 
+    def _assert_queue_http_access(self, amy_op, base, bob_op, _post):
+        # amy 读取自己项目 200
+        with amy_op.open(f"{base}/api/queue/ls?project=pa&host=h1") as r:
+            d = json.loads(r.read())
+            self.assertTrue(d["ok"])
+            self.assertEqual(len(d["queues"]), 1)
 
-class QueueCliTest(unittest.TestCase):
+        # amy 读取 bob 项目 403
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(f"{base}/api/queue/ls?project=pb")
+        self.assertEqual(cm.exception.code, 403)
+
+        # bob 改 amy 项目 403
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            bob_op.open(_post("/api/queue/add", {
+                "project": "pa", "host": "h2", "jobs": "q2.txt", "lines": ["x1 | echo x"],
+            }))
+        self.assertEqual(cm.exception.code, 403)
+
+        # amy 改无权主机 h3 403
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/add", {
+                "project": "pa", "host": "h3", "jobs": "qb.txt", "lines": ["x1 | echo x"],
+            }))
+        self.assertEqual(cm.exception.code, 403)
+
+        # amy 正常追加 200
+        with amy_op.open(_post("/api/queue/add", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j9 | echo 9"],
+        })) as r:
+            d = json.loads(r.read())
+            self.assertEqual(d["added"], ["j9"])
+
+        # #400：POST /api/queue/move 同清单原子重排 200（把 j9 插到 j2 前）
+        with amy_op.open(_post("/api/queue/move", {
+            "project": "pa", "from_host": "h1", "from_jobs": "q1.txt",
+            "to_host": "h1", "to_jobs": "q1.txt", "names": ["j9"], "before": "j2",
+        })) as r:
+            d = json.loads(r.read())
+            self.assertTrue(d["ok"])
+            self.assertTrue(d["reordered"])
+            self.assertTrue(d["changed"])
+            self.assertEqual(d["moved"], ["j9"])
+
+    def _assert_standby_rejects_writes(self, amy_op, _post):
+        # 备用看板拒绝写 409 standby
+        with mock.patch.object(LS, "primary", return_value=False):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/add", {
+                    "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j11 | echo 11"],
+                }))
+            self.assertEqual(cm.exception.code, 409)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/par", {
+                    "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
+                }))
+            self.assertEqual(cm.exception.code, 409)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/new", {
+                    "project": "pa", "host": "h1", "jobs": "q_standby.txt",
+                }))
+            self.assertEqual(cm.exception.code, 409)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/kill", {
+                    "project": "pa", "host": "h1", "job": "j2",
+                }))
+            self.assertEqual(cm.exception.code, 409)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/retry", {
+                    "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j1"],
+                }))
+            self.assertEqual(cm.exception.code, 409)
+
+    def _assert_http_kill(self, amy_op, _post, bob_op):
+        # #340：POST /api/queue/kill 正常 200（池定位与单机）、越权 403
+        kill_snap = {
+            "hosts": [
+                {
+                    "id": "h1", "worker_up": True, "home": str(self.work_home),
+                    "status": {"running": [{"project": "pa", "name": "j2", "pid": 7788, "t0": 1730000300.0, "root": str(self.pa_root), "queue": "q1.txt"}]},
+                },
+            ],
+            "regs": [],
+        }
+        with mock.patch.object(SV, "snapshot", return_value=kill_snap):
+            with amy_op.open(_post("/api/queue/kill", {
+                "project": "pa", "host": "h1", "job": "j2", "requeue": True,
+            })) as r:
+                d = json.loads(r.read())
+                self.assertTrue(d["ok"])
+                self.assertEqual(d["host"], "h1")
+                self.assertEqual(d["pid"], 7788)
+                self.assertTrue(d["requeue"])
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                bob_op.open(_post("/api/queue/kill", {
+                    "project": "pa", "host": "h1", "job": "j2",
+                }))
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/kill", {
+                    "project": "pa", "host": "h3", "job": "jb1",
+                }))
+            self.assertEqual(cm.exception.code, 403)
+
+    def _assert_http_par_and_retry(self, amy_op, _post, bob_op):
+        # #336：POST /api/queue/par 正常 200、越权 403
+        with amy_op.open(_post("/api/queue/par", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
+        })) as r:
+            d = json.loads(r.read())
+            self.assertEqual(d["par"], 2)
+
+        # #409：POST /api/queue/retry 正常 200（单条 + all_failed）、越权 403
+        st_q1 = self.pa_root / "results" / "_q1"
+        st_q1.mkdir(parents=True, exist_ok=True)
+        (st_q1 / "j3.failed").write_text("rc=1\n", encoding="utf-8")
+        (st_q1 / "j3.rc").write_text("1\n", encoding="utf-8")
+        with amy_op.open(_post("/api/queue/retry", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j3"],
+        })) as r:
+            d = json.loads(r.read())
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["retried"], ["j3"])
+        self.assertFalse((st_q1 / "j3.failed").exists())
+        self.assertFalse((st_q1 / "j3.rc").exists())
+        with amy_op.open(_post("/api/queue/retry", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
+        })) as r:
+            d = json.loads(r.read())
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["retried"], [])
+            self.assertIn("没有可重跑的失败任务", d["out"])
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            bob_op.open(_post("/api/queue/retry", {
+                "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
+            }))
+        self.assertEqual(cm.exception.code, 403)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/retry", {
+                "project": "pa", "host": "h3", "jobs": "qb.txt", "all_failed": True,
+            }))
+        self.assertEqual(cm.exception.code, 403)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            bob_op.open(_post("/api/queue/par", {
+                "project": "pa", "host": "h2", "jobs": "q2.txt", "par": 2,
+            }))
+        self.assertEqual(cm.exception.code, 403)
+
+    def _assert_http_new_and_worker_conflict(self, amy_op, _post):
+        # #336：POST /api/queue/new 正常 200、越权主机 403
+        with mock.patch.object(A, "worker", return_value={"rc": 0, "out": "ok\n", "err": ""}):
+            with amy_op.open(_post("/api/queue/new", {
+                "project": "pa", "host": "h1", "jobs": "q_http.txt", "par": 2, "env_from": "q1.txt",
+            })) as r:
+                d = json.loads(r.read())
+                self.assertTrue(d["ok"])
+                self.assertEqual(d["par"], 2)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/new", {
+                    "project": "pa", "host": "h3", "jobs": "q_forbid.txt",
+                }))
+            self.assertEqual(cm.exception.code, 403)
+
+        # POST /api/worker/add 远端返回状态目录冲突时转为 HTTP 409（#314）
+        dup_msg = "状态目录 /data/state 已被主机 h1 上登记的 /data/q1.txt 用着：请修改清单旁 .env 中的 QUEUE_STATE\n"
+        with mock.patch.object(SV.W, "run_out", return_value=(2, dup_msg)):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/worker/add", {
+                    "project": "pa", "host": "h1", "args": [str(self.pa_root), "q2.txt"],
+                }))
+            self.assertEqual(cm.exception.code, 409)
+            err_body = json.loads(cm.exception.read())
+            self.assertIn("QUEUE_STATE", err_body["error"])
+
+
+class QueueCliTest(SmallTest):
     """本机 CLI 参数解析测试（labmon queue ls|add|rm|move）。"""
 
     def test_parse_queue_target(self):
@@ -1743,6 +1801,10 @@ class QueueCliTest(unittest.TestCase):
             "to_host": "29", "to_jobs": "q2.txt", "names": ["j1"], "before": "j2",
         }))
 
+        self._assert_stdin_and_queue_options(calls, fake_call)
+        self._assert_kill_and_retry_arguments(calls, fake_call)
+
+    def _assert_stdin_and_queue_options(self, calls, fake_call):
         # --stdin 模式
         calls.clear()
         with mock.patch.object(CLI, "_call", side_effect=fake_call), \
@@ -1766,6 +1828,7 @@ class QueueCliTest(unittest.TestCase):
             "env_from": "q.txt", "root": "/data/pa", "stop": "term",
         }))
 
+    def _assert_kill_and_retry_arguments(self, calls, fake_call):
         # #340：kill 子命令
         calls.clear()
         with mock.patch.object(CLI, "_call", side_effect=fake_call):
@@ -1807,7 +1870,7 @@ class QueueCliTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
 
-class QueueRetryTest(unittest.TestCase):
+class QueueRetryTest(LargeTest):
     """#409：labmon queue retry 受控重跑失败任务（SSH / pool:<id> / 出站 Agent / 休眠唤醒 / 权限围栏 / 4 处文案）。"""
 
     def setUp(self):
@@ -2025,21 +2088,23 @@ class QueueRetryTest(unittest.TestCase):
                 QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_done"], snap=self.snap)
             self.assertEqual(cm.exception.code, 409)
 
-            # Agent 侧目录围栏越权拦截（403）
-            outside_root = self.root / "users" / "other" / "projects" / "pa"
-            outside_root.mkdir(parents=True, exist_ok=True)
-            (outside_root / "q1.txt").write_text("j_fail1 | echo fail\n", encoding="utf-8")
-            bad_snap = {
-                "hosts": self.snap["hosts"],
-                "regs": [{"host": "ag1", "queues": [{"root": str(outside_root), "jobs": "q1.txt", "project": "pa", "pool": False}]}],
-            }
-            with self.assertRaises(QCTL.QueueError) as cm:
-                QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=bad_snap)
-            self.assertEqual(cm.exception.code, 403)
+            self._assert_agent_retry_fence()
+
+    def _assert_agent_retry_fence(self):
+        # Agent 侧目录围栏越权拦截（403）
+        outside_root = self.root / "users" / "other" / "projects" / "pa"
+        outside_root.mkdir(parents=True, exist_ok=True)
+        (outside_root / "q1.txt").write_text("j_fail1 | echo fail\n", encoding="utf-8")
+        bad_snap = {
+            "hosts": self.snap["hosts"],
+            "regs": [{"host": "ag1", "queues": [{"root": str(outside_root), "jobs": "q1.txt", "project": "pa", "pool": False}]}],
+        }
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=bad_snap)
+        self.assertEqual(cm.exception.code, 403)
 
     def test_retry_hints_unified_and_ephemeral_preserved(self):
         # 核实 4 处失败提示文案：collect.py / waits.py / api.py / worker/deps.py，并保留 ephemeral 分支
-        from labmon import collect as C
         from labmon import waits as W
         from labmon.worker import deps as WD
 
@@ -2085,6 +2150,11 @@ class QueueRetryTest(unittest.TestCase):
         out = A.status("pa")["out"]
         self.assertIn("labmon queue retry", out)
         self.assertNotIn("删状态目录里的", out)
+
+        self._assert_collect_retry_hints()
+
+    def _assert_collect_retry_hints(self):
+        from labmon import collect as C
 
         # 4. collect.py（用真实上游 _lane_specs 构造含 jobs 字段的 q，验证不退化为 <清单> 且 ephemeral 保留原文案）
         now = time.time()
@@ -2141,7 +2211,7 @@ class QueueRetryTest(unittest.TestCase):
         self.assertNotIn("labmon queue retry", eph_alerts[0]["msg"])
 
 
-class SharedQueueCtlTest(unittest.TestCase):
+class SharedQueueCtlTest(LargeTest):
     """#581：算力池共享清单的受控编辑。待核验（.verify）的行经 queue retry 显式重试（--all-failed 不带它）；
     认领行的主机失联满 10 分钟或已归还时 --force 在清单锁内收回它那一行（旧 owner 回来时被 attempt 隔离），审计记 retry_force；
     ls 标出待核验与认领行所在主机；挪行不挪待核验的行；清单锁锁不上的远端脚本一律不改。"""
@@ -2638,6 +2708,9 @@ class SharedQueueCtlTest(unittest.TestCase):
                     {"j_run"},
                 )
 
+        self._assert_domain_registration_keys()
+
+    def _assert_domain_registration_keys(self):
         # Codex P2 回归：两块不同共享盘上同路径的 host="domain" 登记必须经 CF.reg_key(xh, xhome) 保留为 2 条；
         # 同一共享盘上同路径的 domain 重复项（含 stale）则仍合并为 1 条。
         home_a, home_b = str(self.work_home), str(self.work_home.parent / "disk_b_home")
@@ -2725,7 +2798,7 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before + 1)
 
 
-class EnvFromDiskFallbackTest(unittest.TestCase):
+class EnvFromDiskFallbackTest(LargeTest):
     """Issue #887：queue new --env-from 回退复用同项目目录围栏内未登记清单磁盘 .env 的全链路回归与安全集成测试。"""
 
     def setUp(self):
@@ -2739,60 +2812,9 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         self.work_home = self.shared / "labmon"
         self.work_home.mkdir(parents=True)
 
-        # 共有池用户规范目录（user_root_prefix = <shared>/users/{user}）与标准项目目录
-        self.amy_pool_proj = self.shared / "users" / "amy" / "projects" / "pa"
-        (self.amy_pool_proj / "queues").mkdir(parents=True)
-        (self.amy_pool_proj / "queues" / "old.txt").write_text("j0 | echo old\n", encoding="utf-8")
-        (self.amy_pool_proj / "queues" / "old.env").write_text(
-            "PY=/opt/venv/bin/python\n"
-            "OUT=/shared/users/amy/projects/pa/out\n"
-            "CODE=/shared/users/amy/projects/pa/src\n"
-            "QUEUE_STATE=results/_queue_old\n"
-            "QUEUE_LOGS=results/_logs_old\n",
-            encoding="utf-8",
-        )
+        self._prepare_pool_projects()
 
-        self.boss_proj_dir = self.shared / "projects" / "p_boss"
-        (self.boss_proj_dir / "queues").mkdir(parents=True)
-        (self.boss_proj_dir / "queues" / "old.env").write_text(
-            "PY=/opt/boss/python\nQUEUE_STATE=results/_old_b\nQUEUE_LOGS=results/_log_b\n",
-            encoding="utf-8",
-        )
-
-        self.bob_pool_proj = self.shared / "users" / "bob" / "projects" / "pb"
-        (self.bob_pool_proj / "queues").mkdir(parents=True)
-        (self.bob_pool_proj / "queues" / "pb_old.env").write_text(
-            "PY=/opt/bob/python\nSECRET_BOB=topsecret\nQUEUE_STATE=results/_q_pb\nQUEUE_LOGS=results/_l_pb\n",
-            encoding="utf-8",
-        )
-
-        # 独立机工作目录（含公共固定独立机、个人共享独立机、他人私有独立机、两台普通独立机）
-        self.pub_dr = self.base / "pub_work"
-        (self.pub_dr / "users" / "amy" / "projects" / "pa").mkdir(parents=True)
-        (self.pub_dr / "users" / "amy" / "projects" / "pa" / "old_pub.env").write_text(
-            "PY=/pub/py\nQUEUE_STATE=results/_old_pub\nQUEUE_LOGS=results/_log_pub\n", encoding="utf-8",
-        )
-        (self.pub_dr / "projects" / "pa").mkdir(parents=True)
-        (self.pub_dr / "projects" / "pa" / "outside_pub.env").write_text("SECRET=pub_root\n", encoding="utf-8")
-
-        self.bob_box_dr = self.base / "bob_box_work"
-        (self.bob_box_dr / "projects" / "pb").mkdir(parents=True)
-        (self.bob_box_dr / "projects" / "pb" / "bob_only.env").write_text("SECRET=bob_owner\n", encoding="utf-8")
-        (self.bob_box_dr / "projects" / "p_boss").mkdir(parents=True)
-        (self.bob_box_dr / "projects" / "p_boss" / "bad_place.env").write_text("PY=/bad\n", encoding="utf-8")
-        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss").mkdir(parents=True)
-        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss" / "good_boss.env").write_text(
-            "PY=/boss_box/py\nQUEUE_STATE=results/_gb\nQUEUE_LOGS=results/_lgb\n", encoding="utf-8",
-        )
-
-        self.mac_a_dr = self.base / "mac_a_work"
-        (self.mac_a_dr / "projects" / "pa").mkdir(parents=True)
-        (self.mac_a_dr / "projects" / "pa" / "legacy.env").write_text(
-            "PY=/mac_a/venv/python\nMODEL_TAG=v2\nQUEUE_STATE=results/_ma\nQUEUE_LOGS=results/_lma\n",
-            encoding="utf-8",
-        )
-        self.mac_b_dr = self.base / "mac_b_work"
-        (self.mac_b_dr / "projects" / "pa").mkdir(parents=True)
+        self._prepare_standalone_projects()
 
         self.hosts_path.write_text(
             f'[[hosts]]\nid = "p1"\nssh = "u@192.0.2.11"\npython = "{sys.executable}"\n'
@@ -2859,6 +2881,63 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         self.empty_snap = {"generated": int(t_now), "hosts": list(self.host_entries), "regs": []}
         ST.save_json(ST.state_dir() / "snapshot.json", self.empty_snap)
 
+    def _prepare_pool_projects(self):
+        # 共有池用户规范目录（user_root_prefix = <shared>/users/{user}）与标准项目目录
+        self.amy_pool_proj = self.shared / "users" / "amy" / "projects" / "pa"
+        (self.amy_pool_proj / "queues").mkdir(parents=True)
+        (self.amy_pool_proj / "queues" / "old.txt").write_text("j0 | echo old\n", encoding="utf-8")
+        (self.amy_pool_proj / "queues" / "old.env").write_text(
+            "PY=/opt/venv/bin/python\n"
+            "OUT=/shared/users/amy/projects/pa/out\n"
+            "CODE=/shared/users/amy/projects/pa/src\n"
+            "QUEUE_STATE=results/_queue_old\n"
+            "QUEUE_LOGS=results/_logs_old\n",
+            encoding="utf-8",
+        )
+
+        self.boss_proj_dir = self.shared / "projects" / "p_boss"
+        (self.boss_proj_dir / "queues").mkdir(parents=True)
+        (self.boss_proj_dir / "queues" / "old.env").write_text(
+            "PY=/opt/boss/python\nQUEUE_STATE=results/_old_b\nQUEUE_LOGS=results/_log_b\n",
+            encoding="utf-8",
+        )
+
+        self.bob_pool_proj = self.shared / "users" / "bob" / "projects" / "pb"
+        (self.bob_pool_proj / "queues").mkdir(parents=True)
+        (self.bob_pool_proj / "queues" / "pb_old.env").write_text(
+            "PY=/opt/bob/python\nSECRET_BOB=topsecret\nQUEUE_STATE=results/_q_pb\nQUEUE_LOGS=results/_l_pb\n",
+            encoding="utf-8",
+        )
+
+    def _prepare_standalone_projects(self):
+        # 独立机工作目录（含公共固定独立机、个人共享独立机、他人私有独立机、两台普通独立机）
+        self.pub_dr = self.base / "pub_work"
+        (self.pub_dr / "users" / "amy" / "projects" / "pa").mkdir(parents=True)
+        (self.pub_dr / "users" / "amy" / "projects" / "pa" / "old_pub.env").write_text(
+            "PY=/pub/py\nQUEUE_STATE=results/_old_pub\nQUEUE_LOGS=results/_log_pub\n", encoding="utf-8",
+        )
+        (self.pub_dr / "projects" / "pa").mkdir(parents=True)
+        (self.pub_dr / "projects" / "pa" / "outside_pub.env").write_text("SECRET=pub_root\n", encoding="utf-8")
+
+        self.bob_box_dr = self.base / "bob_box_work"
+        (self.bob_box_dr / "projects" / "pb").mkdir(parents=True)
+        (self.bob_box_dr / "projects" / "pb" / "bob_only.env").write_text("SECRET=bob_owner\n", encoding="utf-8")
+        (self.bob_box_dr / "projects" / "p_boss").mkdir(parents=True)
+        (self.bob_box_dr / "projects" / "p_boss" / "bad_place.env").write_text("PY=/bad\n", encoding="utf-8")
+        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss").mkdir(parents=True)
+        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss" / "good_boss.env").write_text(
+            "PY=/boss_box/py\nQUEUE_STATE=results/_gb\nQUEUE_LOGS=results/_lgb\n", encoding="utf-8",
+        )
+
+        self.mac_a_dr = self.base / "mac_a_work"
+        (self.mac_a_dr / "projects" / "pa").mkdir(parents=True)
+        (self.mac_a_dr / "projects" / "pa" / "legacy.env").write_text(
+            "PY=/mac_a/venv/python\nMODEL_TAG=v2\nQUEUE_STATE=results/_ma\nQUEUE_LOGS=results/_lma\n",
+            encoding="utf-8",
+        )
+        self.mac_b_dr = self.base / "mac_b_work"
+        (self.mac_b_dr / "projects" / "pa").mkdir(parents=True)
+
     def tearDown(self):
         self._ssh_patch.stop()
         self.tmp.cleanup()
@@ -2914,6 +2993,14 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         self.assertEqual(r_named["env_from"], "pool:gpu:queues/old.txt")
         self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "new_named.env").read_text(encoding="utf-8"))
 
+        self._assert_env_after_worker_rm(ok_w)
+        self._assert_missing_and_conflicting_env(calls, ok_w)
+
+        # 审计事件记录完整
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "new"]
+        self.assertTrue(any(e.get("env_from") == "pool:gpu:queues/old.txt" for e in evs))
+
+    def _assert_env_after_worker_rm(self, ok_w):
         # 4. 同主机无前缀写法 queues/old.txt（分别在 pool、单机 s1 与 domain 上验证）
         snap_empty2 = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
         r_bare_pool = QCTL.new_queue(
@@ -2954,6 +3041,7 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         self.assertEqual((r_dom["host"], r_dom["env_from"]), ("domain", "domain:queues/old.txt"))
         self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "new_dom.env").read_text(encoding="utf-8"))
 
+    def _assert_missing_and_conflicting_env(self, calls, ok_w):
         # 5. 磁盘也不存在时明确 404，绝不静默生成空 .env 或 .txt，也不调用 worker_fn
         calls_before = len(calls)
         snap_missing = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
@@ -2987,16 +3075,18 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         self.assertFalse((self.amy_pool_proj / "queues" / "f1.txt").exists())
         self.assertFalse((self.boss_proj_dir / "queues" / "f2.txt").exists())
 
-        # 审计事件记录完整
-        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "new"]
-        self.assertTrue(any(e.get("env_from") == "pool:gpu:queues/old.txt" for e in evs))
-
     def test_env_from_disk_fallback_security_fences_and_permissions(self):
         """#887：全套权限、能力、路径围栏、个人共享机非机主（含管理员）、独立机 data_root、符号链接与跨项目冲突拦截。"""
-        from labmon import ephemeral as EP
         ok_w, _ = self._ok_worker()
         snap = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
 
+        self._assert_env_source_paths(snap, ok_w)
+        self._assert_env_standalone_roots(snap, ok_w)
+        self._assert_env_personal_access(snap, ok_w)
+        self._assert_env_compute_permissions(ok_w, snap)
+        self._assert_env_cross_host_fallback(snap, ok_w)
+
+    def _assert_env_source_paths(self, snap, ok_w):
         # 1. 非 .txt 源名、路径穿越、绝对路径、控制字符、敏感系统目录 -> 400
         (self.amy_pool_proj / "secret.key").write_text("TOP_SECRET=1\n", encoding="utf-8")
         for bad_from, bad_root in (
@@ -3037,6 +3127,7 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
             QCTL.new_queue(self.amy, "pa", "pool", "queues/x.txt", root=str(self.amy_pool_proj), env_from="pool:queues/sym_env.txt", snap=snap, worker_fn=ok_w)
         self.assertEqual(cm.exception.code, 403)
 
+    def _assert_env_standalone_roots(self, snap, ok_w):
         # 3. 公共固定独立机默认围栏（<data_root>/users/<user>/projects/<proj>）：越界 403，合法目录放行
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.new_queue(self.amy, "pa", "pub1", "new_pub.txt", root=str(self.pub_dr / "projects" / "pa"), env_from="pub1:outside_pub.txt", snap=snap, worker_fn=ok_w)
@@ -3076,6 +3167,7 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
             self.assertIn("PY=/tilde/py\n", (fake_home / "work" / "projects" / "pa" / "new_t.env").read_text(encoding="utf-8"))
             self.assertEqual(r_t["env_from"], "mac_tilde:ok_t.txt")
 
+    def _assert_env_personal_access(self, snap, ok_w):
         # 5. 个人共享独立机非机主（含被共享管理员 boss！）：即使机主 bob 开了 allow_outside_root，管理员也不豁免目录围栏且只能动自己项目
         # 5a. 被共享管理员操作机主项目 pb -> need_host_project 403
         with self.assertRaises(QCTL.QueueError) as cm:
@@ -3103,6 +3195,9 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.new_queue(self.boss, "p_boss", "s1", "q_priv.txt", env_from="bob_priv:bob_only.txt", snap=snap, worker_fn=ok_w)
         self.assertEqual(cm.exception.code, 403)
+
+    def _assert_env_compute_permissions(self, ok_w, snap):
+        from labmon import ephemeral as EP
 
         # 7. check_cross_project：源路径虽不在 pool:gpu 登记下，但在同共享盘 s1 上登记在 pb 名下 -> 409 拦截
         snap_cross = {
@@ -3157,6 +3252,7 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
             QCTL.new_queue(self.bob, "pb", "s1", "queues/from_eph_bob.txt", root=str(self.bob_pool_proj), env_from="colab-push:queues/old.txt", snap=snap_eph, worker_fn=ok_w)
         self.assertEqual(cm.exception.code, 403)
 
+    def _assert_env_cross_host_fallback(self, snap, ok_w):
         # 11. 跨独立机回退（mac_a -> mac_b，未传 --root）：各自按独立机 data_root 推导，成功复用并隔离状态目录
         r_cross_sa = QCTL.new_queue(self.amy, "pa", "mac_b", "cloned.txt", env_from="mac_a:legacy.txt", snap=snap, worker_fn=ok_w)
         self.assertEqual(r_cross_sa["host"], "mac_b")
@@ -3255,34 +3351,37 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
                     self.assertTrue(d_b2["ok"])
                     self.assertEqual(d_b2["env_from"], "s1:queues/old.txt")
 
-                # 普通用户越权源主机 / 越界目录 -> HTTP 403；磁盘不存在 -> HTTP 404
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/new", {
-                        "project": "pa", "host": "s1", "jobs": "queues/http_forbid.txt",
-                        "root": str(self.amy_pool_proj), "env_from": "s3:queues/old.txt",
-                    }))
-                self.assertEqual(cm.exception.code, 403)
-
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/new", {
-                        "project": "pa", "host": "pool", "jobs": "queues/http_oob.txt",
-                        "root": str(self.bob_pool_proj), "env_from": "pool:queues/pb_old.txt",
-                    }))
-                self.assertEqual(cm.exception.code, 403)
-
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/queue/new", {
-                        "project": "pa", "host": "pool", "jobs": "queues/http_404.txt",
-                        "env_from": "pool:queues/missing_disk.txt",
-                    }))
-                self.assertEqual(cm.exception.code, 404)
-                self.assertFalse((self.amy_pool_proj / "queues" / "http_404.txt").exists())
+                self._assert_env_http_errors(amy_op, _post)
         finally:
             srv.shutdown()
             srv.server_close()
 
+    def _assert_env_http_errors(self, amy_op, _post):
+        # 普通用户越权源主机 / 越界目录 -> HTTP 403；磁盘不存在 -> HTTP 404
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/new", {
+                "project": "pa", "host": "s1", "jobs": "queues/http_forbid.txt",
+                "root": str(self.amy_pool_proj), "env_from": "s3:queues/old.txt",
+            }))
+        self.assertEqual(cm.exception.code, 403)
 
-class OrphanAndDrainingPoolTest(unittest.TestCase):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/new", {
+                "project": "pa", "host": "pool", "jobs": "queues/http_oob.txt",
+                "root": str(self.bob_pool_proj), "env_from": "pool:queues/pb_old.txt",
+            }))
+        self.assertEqual(cm.exception.code, 403)
+
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/new", {
+                "project": "pa", "host": "pool", "jobs": "queues/http_404.txt",
+                "env_from": "pool:queues/missing_disk.txt",
+            }))
+        self.assertEqual(cm.exception.code, 404)
+        self.assertFalse((self.amy_pool_proj / "queues" / "http_404.txt").exists())
+
+
+class OrphanAndDrainingPoolTest(LargeTest):
     """#902：退池成员机收尾、已删孤儿池与移出成员收尾（queue kill/ls/log/rm/move --from 与 pause/resume）及跨项目防枚举隔离。"""
 
     def setUp(self):
@@ -3436,6 +3535,31 @@ class OrphanAndDrainingPoolTest(unittest.TestCase):
 
     def test_orphan_pool_http_kill_ls_log_rm_move_pause_and_isolation(self):
         """#902：已删孤儿池下管理员与无单机权限普通用户的端到端 HTTP 收尾（kill/ls/log/rm/move --from/pause/resume）与跨项目防枚举隔离。"""
+        snap = self._write_orphan_snapshot()
+
+        srv = SV.Server(("127.0.0.1", 0), [])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        boss_op = bearer_opener(self.boss_tok)
+        amy_op = bearer_opener(self.amy_tok)
+        bob_op = bearer_opener(self.bob_tok)
+        carol_op = bearer_opener(self.carol_tok)
+
+        def _post(path: str, payload: dict):
+            return post_req(f"{base}{path}", json.dumps(payload).encode())
+
+        try:
+            self._assert_orphan_kill_and_reads(amy_op, _post, boss_op, base)
+            self._assert_orphan_queue_edits(amy_op, _post, boss_op)
+            self._assert_orphan_pause_resume(amy_op, _post, snap, boss_op, carol_op)
+            self._assert_orphan_isolation(bob_op, _post, carol_op, base)
+            self._assert_pool_membership_revoked(amy_op, _post, carol_op)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def _write_orphan_snapshot(self):
         # 仅保留无池的 hosts.toml（原 pool:old 已被彻底移除；amy 对 h2 无单机 users 权限）
         self.hosts_path.write_text(self.hosts_base, encoding="utf-8")
         entries = self._build_entries({
@@ -3471,233 +3595,221 @@ class OrphanAndDrainingPoolTest(unittest.TestCase):
             ],
         }
         ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        return snap
 
-        srv = SV.Server(("127.0.0.1", 0), [])
-        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        t.start()
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        boss_op = bearer_opener(self.boss_tok)
-        amy_op = bearer_opener(self.amy_tok)
-        bob_op = bearer_opener(self.bob_tok)
-        carol_op = bearer_opener(self.carol_tok)
+    def _assert_orphan_kill_and_reads(self, amy_op, _post, boss_op, base):
+        # 1. queue kill：无单机权限普通用户 amy 与管理员 boss 均可终止已删孤儿池 pool:old 上 pa 的 j_run
+        with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+            dk = json.loads(r.read())
+            self.assertTrue(dk["ok"])
+            self.assertEqual((dk["host"], dk["pid"]), ("h2", 8201))
+            self.assertIn("pool:old", dk["out"])
+        with boss_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+            dk_b = json.loads(r.read())
+            self.assertTrue(dk_b["ok"])
+            self.assertTrue(dk_b["dedup"])
 
-        def _post(path: str, payload: dict):
-            return post_req(f"{base}{path}", json.dumps(payload).encode())
+        # 2. queue ls：指定 host=pool:old 与省略 host 均能看到 pa 的孤儿池残留登记（且绝不混入 pb）
+        with amy_op.open(f"{base}/api/queue/ls?project=pa&host=pool:old") as r:
+            dl = json.loads(r.read())
+            self.assertEqual([q["jobs"] for q in dl["queues"]], ["q_old.txt"])
+        with amy_op.open(f"{base}/api/queue/ls?project=pa") as r:
+            dl_all = json.loads(r.read())
+            self.assertIn("q_old.txt", {q["jobs"] for q in dl_all["queues"]})
+            self.assertNotIn("qb_old.txt", {q["jobs"] for q in dl_all["queues"]})
 
-        try:
-            # 1. queue kill：无单机权限普通用户 amy 与管理员 boss 均可终止已删孤儿池 pool:old 上 pa 的 j_run
-            with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
-                dk = json.loads(r.read())
-                self.assertTrue(dk["ok"])
-                self.assertEqual((dk["host"], dk["pid"]), ("h2", 8201))
-                self.assertIn("pool:old", dk["out"])
-            with boss_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
-                dk_b = json.loads(r.read())
-                self.assertTrue(dk_b["ok"])
-                self.assertTrue(dk_b["dedup"])
+        # 3. queue log：无单机权限普通用户 amy 可读孤儿池残留清单的任务日志
+        with amy_op.open(f"{base}/api/queue/log?project=pa&host=pool:old&jobs=q_old.txt&job=j_run") as r:
+            dlg = json.loads(r.read())
+            self.assertTrue(dlg["ok"])
+            self.assertIn("loss=0.12", dlg["text"])
 
-            # 2. queue ls：指定 host=pool:old 与省略 host 均能看到 pa 的孤儿池残留登记（且绝不混入 pb）
-            with amy_op.open(f"{base}/api/queue/ls?project=pa&host=pool:old") as r:
-                dl = json.loads(r.read())
-                self.assertEqual([q["jobs"] for q in dl["queues"]], ["q_old.txt"])
-            with amy_op.open(f"{base}/api/queue/ls?project=pa") as r:
-                dl_all = json.loads(r.read())
-                self.assertIn("q_old.txt", {q["jobs"] for q in dl_all["queues"]})
-                self.assertNotIn("qb_old.txt", {q["jobs"] for q in dl_all["queues"]})
+    def _assert_orphan_queue_edits(self, amy_op, _post, boss_op):
+        # 4. queue rm：在跑任务 j_run 仍被 409 硬拦截，待跑任务 j_pend 可正常移除
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/rm", {
+                "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"],
+            }))
+        self.assertEqual(cm.exception.code, 409)
 
-            # 3. queue log：无单机权限普通用户 amy 可读孤儿池残留清单的任务日志
-            with amy_op.open(f"{base}/api/queue/log?project=pa&host=pool:old&jobs=q_old.txt&job=j_run") as r:
-                dlg = json.loads(r.read())
-                self.assertTrue(dlg["ok"])
-                self.assertIn("loss=0.12", dlg["text"])
+        with amy_op.open(_post("/api/queue/rm", {
+            "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_pend"],
+        })) as r:
+            drm = json.loads(r.read())
+            self.assertEqual(drm["removed"], ["j_pend"])
 
-            # 4. queue rm：在跑任务 j_run 仍被 409 硬拦截，待跑任务 j_pend 可正常移除
+        # 5. queue move --from pool:old → h1 允许移出；--to pool:old 严格拒绝
+        with amy_op.open(_post("/api/queue/move", {
+            "project": "pa", "from_host": "pool:old", "from_jobs": "q_old.txt",
+            "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_move"],
+        })) as r:
+            dmv = json.loads(r.read())
+            self.assertEqual(dmv["moved"], ["j_move"])
+        self.assertIn("j_move | python mv.py", (self.pa_root / "q_h1.txt").read_text(encoding="utf-8"))
+
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/move", {
+                "project": "pa", "from_host": "h1", "from_jobs": "q_h1.txt",
+                "to_host": "pool:old", "to_jobs": "q_old.txt", "names": ["h1_j0"],
+            }))
+        self.assertEqual(cm.exception.code, 403)
+
+        # 6. queue add / par / retry / new 在已删孤儿池上一律拒绝（普通用户 403，管理员 400）
+        for ep, payload in (
+            ("/api/queue/add", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x1 | echo 1"]}),
+            ("/api/queue/par", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "par": 2}),
+            ("/api/queue/retry", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
+            ("/api/queue/new", {"project": "pa", "host": "pool:old", "jobs": "q_new.txt"}),
+        ):
+            with self.subTest(endpoint=ep, role="user"):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post(ep, payload))
+                self.assertEqual(cm.exception.code, 403)
+            with self.subTest(endpoint=ep, role="admin"):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    boss_op.open(_post(ep, payload))
+                self.assertEqual(cm.exception.code, 400)
+
+    def _assert_orphan_pause_resume(self, amy_op, _post, snap, boss_op, carol_op):
+        # 7. pause / resume --host pool:old 支持收尾定位到 h2；focus 不开放孤儿池；且守住 need_pause
+        ov_calls: list[tuple] = []
+
+        def fake_ovr(action, kind, tgt, hs, until, now, **kw):
+            ov_calls.append((action, kind, tgt, list(hs), now, kw.get("by"), kw.get("host_pools")))
+            return [{"host": h, "rc": 0, "out": f"生效中：暂停 {tgt}，一直\n"} for h in hs]
+
+        with mock.patch.object(WCTL, "override_each", side_effect=fake_ovr):
+            with amy_op.open(_post("/api/override/pause", {"target": "pa", "hosts": ["pool:old"], "now": True})) as r:
+                dp = json.loads(r.read())
+                self.assertEqual(dp["rc"], 0)
+            self.assertEqual(ov_calls[-1][0:4], ("add", "pause", "pa", ["h2"]))
+            self.assertEqual(ov_calls[-1][6], {"h2": "old"})
+
+            with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                dr = json.loads(r.read())
+                self.assertEqual(dr["rc"], 0)
+            self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
+
+            # focus 对已删孤儿池拒绝 403
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(_post("/api/queue/rm", {
-                    "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"],
-                }))
-            self.assertEqual(cm.exception.code, 409)
-
-            with amy_op.open(_post("/api/queue/rm", {
-                "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_pend"],
-            })) as r:
-                drm = json.loads(r.read())
-                self.assertEqual(drm["removed"], ["j_pend"])
-
-            # 5. queue move --from pool:old → h1 允许移出；--to pool:old 严格拒绝
-            with amy_op.open(_post("/api/queue/move", {
-                "project": "pa", "from_host": "pool:old", "from_jobs": "q_old.txt",
-                "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_move"],
-            })) as r:
-                dmv = json.loads(r.read())
-                self.assertEqual(dmv["moved"], ["j_move"])
-            self.assertIn("j_move | python mv.py", (self.pa_root / "q_h1.txt").read_text(encoding="utf-8"))
-
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(_post("/api/queue/move", {
-                    "project": "pa", "from_host": "h1", "from_jobs": "q_h1.txt",
-                    "to_host": "pool:old", "to_jobs": "q_old.txt", "names": ["h1_j0"],
-                }))
+                amy_op.open(_post("/api/override/focus", {"target": "pa", "hosts": ["pool:old"]}))
             self.assertEqual(cm.exception.code, 403)
 
-            # 6. queue add / par / retry / new 在已删孤儿池上一律拒绝（普通用户 403，管理员 400）
-            for ep, payload in (
-                ("/api/queue/add", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x1 | echo 1"]}),
-                ("/api/queue/par", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "par": 2}),
-                ("/api/queue/retry", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
-                ("/api/queue/new", {"project": "pa", "host": "pool:old", "jobs": "q_new.txt"}),
-            ):
-                with self.subTest(endpoint=ep, role="user"):
-                    with self.assertRaises(urllib.error.HTTPError) as cm:
-                        amy_op.open(_post(ep, payload))
-                    self.assertEqual(cm.exception.code, 403)
-                with self.subTest(endpoint=ep, role="admin"):
-                    with self.assertRaises(urllib.error.HTTPError) as cm:
-                        boss_op.open(_post(ep, payload))
-                    self.assertEqual(cm.exception.code, 400)
+            # 若 h2 上存在管理员下的暂停，普通用户 resume --host pool:old 仍被 need_pause 403 拦截
+            snap_paused = json.loads(json.dumps(snap))
+            snap_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
+            ST.save_json(ST.state_dir() / "snapshot.json", snap_paused)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
+            self.assertEqual(cm.exception.code, 403)
 
-            # 7. pause / resume --host pool:old 支持收尾定位到 h2；focus 不开放孤儿池；且守住 need_pause
-            ov_calls: list[tuple] = []
+            # 7b. 孤儿池 pause --now 停掉任务后（running 已清空，overrides 留有带 pool="old" 的 pause）：
+            # amy 仍可经 resume --host pool:old 解除自己下的暂停；boss 暂停的仍 403 挡住 amy、放行 boss；carol 仍 403 防枚举
+            snap_after_now = json.loads(json.dumps(snap))
+            snap_after_now["hosts"][1]["status"]["running"] = []
+            snap_after_now["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "old"}]
+            ST.save_json(ST.state_dir() / "snapshot.json", snap_after_now)
+            with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                dr2 = json.loads(r.read())
+                self.assertEqual(dr2["rc"], 0)
+            self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
 
-            def fake_ovr(action, kind, tgt, hs, until, now, **kw):
-                ov_calls.append((action, kind, tgt, list(hs), now, kw.get("by"), kw.get("host_pools")))
-                return [{"host": h, "rc": 0, "out": f"生效中：暂停 {tgt}，一直\n"} for h in hs]
+            # 管理员下的暂停在 running 清空后：amy 仍 403，boss 可解除
+            snap_after_boss = json.loads(json.dumps(snap_after_now))
+            snap_after_boss["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
+            ST.save_json(ST.state_dir() / "snapshot.json", snap_after_boss)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
+            self.assertEqual(cm.exception.code, 403)
+            with boss_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                dr_boss = json.loads(r.read())
+                self.assertEqual(dr_boss["rc"], 0)
+            self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
 
-            with mock.patch.object(WCTL, "override_each", side_effect=fake_ovr):
-                with amy_op.open(_post("/api/override/pause", {"target": "pa", "hosts": ["pool:old"], "now": True})) as r:
-                    dp = json.loads(r.read())
-                    self.assertEqual(dp["rc"], 0)
-                self.assertEqual(ov_calls[-1][0:4], ("add", "pause", "pa", ["h2"]))
-                self.assertEqual(ov_calls[-1][6], {"h2": "old"})
+            # carol 持 pc 探测 resume --host pool:old（running 清空态）仍严格 403 防枚举
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                carol_op.open(_post("/api/override/resume", {"target": "pc", "hosts": ["pool:old"]}))
+            self.assertEqual(cm.exception.code, 403)
+            err_c = cm.exception.read().decode("utf-8", errors="replace")
+            for secret in ("h2", "pa", "pb"):
+                self.assertNotIn(secret, err_c)
 
-                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
-                    dr = json.loads(r.read())
-                    self.assertEqual(dr["rc"], 0)
-                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
-
-                # focus 对已删孤儿池拒绝 403
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/override/focus", {"target": "pa", "hosts": ["pool:old"]}))
-                self.assertEqual(cm.exception.code, 403)
-
-                # 若 h2 上存在管理员下的暂停，普通用户 resume --host pool:old 仍被 need_pause 403 拦截
-                snap_paused = json.loads(json.dumps(snap))
-                snap_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
-                ST.save_json(ST.state_dir() / "snapshot.json", snap_paused)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
-                self.assertEqual(cm.exception.code, 403)
-
-                # 7b. 孤儿池 pause --now 停掉任务后（running 已清空，overrides 留有带 pool="old" 的 pause）：
-                # amy 仍可经 resume --host pool:old 解除自己下的暂停；boss 暂停的仍 403 挡住 amy、放行 boss；carol 仍 403 防枚举
-                snap_after_now = json.loads(json.dumps(snap))
-                snap_after_now["hosts"][1]["status"]["running"] = []
-                snap_after_now["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "old"}]
-                ST.save_json(ST.state_dir() / "snapshot.json", snap_after_now)
-                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
-                    dr2 = json.loads(r.read())
-                    self.assertEqual(dr2["rc"], 0)
-                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
-
-                # 管理员下的暂停在 running 清空后：amy 仍 403，boss 可解除
-                snap_after_boss = json.loads(json.dumps(snap_after_now))
-                snap_after_boss["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
-                ST.save_json(ST.state_dir() / "snapshot.json", snap_after_boss)
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
-                self.assertEqual(cm.exception.code, 403)
-                with boss_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
-                    dr_boss = json.loads(r.read())
-                    self.assertEqual(dr_boss["rc"], 0)
-                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
-
-                # carol 持 pc 探测 resume --host pool:old（running 清空态）仍严格 403 防枚举
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    carol_op.open(_post("/api/override/resume", {"target": "pc", "hosts": ["pool:old"]}))
-                self.assertEqual(cm.exception.code, 403)
-                err_c = cm.exception.read().decode("utf-8", errors="replace")
-                for secret in ("h2", "pa", "pb"):
-                    self.assertNotIn(secret, err_c)
-
-                # 7c. 活跃池退池成员机（active_hosts=["h1"]，h2 退池，pause --now 后 h2 running 为空且挂着带 pool="g" 的 pause）：
-                # resume --host pool:g 同时覆盖 h1 与退池机 h2，不残留幽灵暂停；同盘他池与异盘单机暂停绝不被误带入
-                self.hosts_path.write_text(
-                    self.hosts_base + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n',
-                    encoding="utf-8",
-                )
-                snap_ex_paused = json.loads(json.dumps(snap_after_now))
-                snap_ex_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "g"}]
-                snap_ex_paused["hosts"].append({
-                    "id": "h_other", "worker_up": True, "home": self.wh.as_posix(), "standalone": False,
-                    "status": {"running": [], "waiting": [], "overrides": [{"kind": "pause", "target": "pa", "by": "amy"}]},
-                })
-                ST.save_json(ST.state_dir() / "snapshot.json", snap_ex_paused)
-                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:g"]})) as r:
-                    dr_ex = json.loads(r.read())
-                    self.assertEqual(dr_ex["rc"], 0)
-                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h1", "h2"]))
-                self.hosts_path.write_text(self.hosts_base, encoding="utf-8")
-                ST.save_json(ST.state_dir() / "snapshot.json", snap)
-
-            # 8. 严格防枚举与跨项目隔离：
-            # (a) bob 尝试操作 amy 的项目 pa -> 403
-            for ep, payload in (
-                ("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"}),
-                ("/api/queue/rm", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
-                ("/api/override/pause", {"target": "pa", "hosts": ["pool:old"]}),
-            ):
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    bob_op.open(_post(ep, payload))
-                self.assertEqual(cm.exception.code, 403)
-
-            # (b) carol 持本人项目 pc（无 pool:old 任何运行任务或登记）探测 pool:old 与 pool:nope -> 均回 403 且绝不泄露 h2/pa/pb
-            for probe_pool in ("pool:old", "pool:nope"):
-                for method, path, payload in (
-                    ("POST", "/api/queue/kill", {"project": "pc", "host": probe_pool, "job": "j_run"}),
-                    ("GET", f"/api/queue/ls?project=pc&host={probe_pool}", None),
-                    ("GET", f"/api/queue/log?project=pc&host={probe_pool}&jobs=q_old.txt&job=j_run", None),
-                    ("POST", "/api/queue/rm", {"project": "pc", "host": probe_pool, "jobs": "q_old.txt", "names": ["j_run"]}),
-                    ("POST", "/api/queue/move", {"project": "pc", "from_host": probe_pool, "from_jobs": "q_old.txt", "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_run"]}),
-                    ("POST", "/api/override/pause", {"target": "pc", "hosts": [probe_pool]}),
-                ):
-                    with self.subTest(probe_pool=probe_pool, path=path):
-                        with self.assertRaises(urllib.error.HTTPError) as cm:
-                            if method == "GET":
-                                carol_op.open(f"{base}{path}")
-                            else:
-                                carol_op.open(_post(path, payload))
-                        self.assertEqual(cm.exception.code, 403)
-                        body_err = cm.exception.read().decode("utf-8", errors="replace")
-                        for secret in ("h2", "pa", "pb", "jb_run"):
-                            self.assertNotIn(secret, body_err)
-
-            # 9. 池仍在 hosts.toml 但 amy 被移出 members 后的在跑收尾（POOL_NOT_MEMBER 场景）：
-            # amy 仍可通过 pool:old 终止自己项目 pa 的在跑任务，不能再 add；carol 仍被 403 挡住防枚举
+            # 7c. 活跃池退池成员机（active_hosts=["h1"]，h2 退池，pause --now 后 h2 running 为空且挂着带 pool="g" 的 pause）：
+            # resume --host pool:g 同时覆盖 h1 与退池机 h2，不残留幽灵暂停；同盘他池与异盘单机暂停绝不被误带入
             self.hosts_path.write_text(
-                self.hosts_base + '\n[pools.old]\nlabel = "原池"\nhosts = ["h2"]\nmembers = ["bob"]\n',
+                self.hosts_base + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n',
                 encoding="utf-8",
             )
-            with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
-                dk_nm = json.loads(r.read())
-                self.assertTrue(dk_nm["ok"])
-                self.assertEqual(dk_nm["host"], "h2")
+            snap_ex_paused = json.loads(json.dumps(snap_after_now))
+            snap_ex_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "g"}]
+            snap_ex_paused["hosts"].append({
+                "id": "h_other", "worker_up": True, "home": self.wh.as_posix(), "standalone": False,
+                "status": {"running": [], "waiting": [], "overrides": [{"kind": "pause", "target": "pa", "by": "amy"}]},
+            })
+            ST.save_json(ST.state_dir() / "snapshot.json", snap_ex_paused)
+            with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:g"]})) as r:
+                dr_ex = json.loads(r.read())
+                self.assertEqual(dr_ex["rc"], 0)
+            self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h1", "h2"]))
+            self.hosts_path.write_text(self.hosts_base, encoding="utf-8")
+            ST.save_json(ST.state_dir() / "snapshot.json", snap)
+
+    def _assert_orphan_isolation(self, bob_op, _post, carol_op, base):
+        # 8. 严格防枚举与跨项目隔离：
+        # (a) bob 尝试操作 amy 的项目 pa -> 403
+        for ep, payload in (
+            ("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"}),
+            ("/api/queue/rm", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
+            ("/api/override/pause", {"target": "pa", "hosts": ["pool:old"]}),
+        ):
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                amy_op.open(_post("/api/queue/add", {
-                    "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x2 | echo 2"],
-                }))
+                bob_op.open(_post(ep, payload))
             self.assertEqual(cm.exception.code, 403)
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                carol_op.open(_post("/api/queue/kill", {"project": "pc", "host": "pool:old", "job": "j_run"}))
-            self.assertEqual(cm.exception.code, 403)
-        finally:
-            srv.shutdown()
-            srv.server_close()
+
+        # (b) carol 持本人项目 pc（无 pool:old 任何运行任务或登记）探测 pool:old 与 pool:nope -> 均回 403 且绝不泄露 h2/pa/pb
+        for probe_pool in ("pool:old", "pool:nope"):
+            for method, path, payload in (
+                ("POST", "/api/queue/kill", {"project": "pc", "host": probe_pool, "job": "j_run"}),
+                ("GET", f"/api/queue/ls?project=pc&host={probe_pool}", None),
+                ("GET", f"/api/queue/log?project=pc&host={probe_pool}&jobs=q_old.txt&job=j_run", None),
+                ("POST", "/api/queue/rm", {"project": "pc", "host": probe_pool, "jobs": "q_old.txt", "names": ["j_run"]}),
+                ("POST", "/api/queue/move", {"project": "pc", "from_host": probe_pool, "from_jobs": "q_old.txt", "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_run"]}),
+                ("POST", "/api/override/pause", {"target": "pc", "hosts": [probe_pool]}),
+            ):
+                with self.subTest(probe_pool=probe_pool, path=path):
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        if method == "GET":
+                            carol_op.open(f"{base}{path}")
+                        else:
+                            carol_op.open(_post(path, payload))
+                    self.assertEqual(cm.exception.code, 403)
+                    body_err = cm.exception.read().decode("utf-8", errors="replace")
+                    for secret in ("h2", "pa", "pb", "jb_run"):
+                        self.assertNotIn(secret, body_err)
+
+    def _assert_pool_membership_revoked(self, amy_op, _post, carol_op):
+        # 9. 池仍在 hosts.toml 但 amy 被移出 members 后的在跑收尾（POOL_NOT_MEMBER 场景）：
+        # amy 仍可通过 pool:old 终止自己项目 pa 的在跑任务，不能再 add；carol 仍被 403 挡住防枚举
+        self.hosts_path.write_text(
+            self.hosts_base + '\n[pools.old]\nlabel = "原池"\nhosts = ["h2"]\nmembers = ["bob"]\n',
+            encoding="utf-8",
+        )
+        with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+            dk_nm = json.loads(r.read())
+            self.assertTrue(dk_nm["ok"])
+            self.assertEqual(dk_nm["host"], "h2")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            amy_op.open(_post("/api/queue/add", {
+                "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x2 | echo 2"],
+            }))
+        self.assertEqual(cm.exception.code, 403)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            carol_op.open(_post("/api/queue/kill", {"project": "pc", "host": "pool:old", "job": "j_run"}))
+        self.assertEqual(cm.exception.code, 403)
 
     def test_pool_resume_same_home_other_pool_not_resumed(self):
         """#902（PR #910 P2 回归）：双池同 worker_home 时 resume --host pool:g 绝不误撤他池或单机暂停；
         经 pause --host pool:<pid> 写入 pool 标记后，退池/删池且 running 清空仍精准恢复，且迁入他池改单机暂停后不误撤。"""
-        from labmon import api as API, workerctl as WCTL
-        from labmon.worker import cli as WCLI
 
         wh_s = self.wh.as_posix()
         self.hosts_path.write_text(
@@ -3752,6 +3864,11 @@ class OrphanAndDrainingPoolTest(unittest.TestCase):
         exp_leg_pa = QCTL.expand_override_hosts(self.amy, "pa", ["pool:g"], verb="resume", snap=snap_legacy)
         self.assertEqual(exp_leg_pa[0], ["h1", "h2", "h3"])
         self.assertEqual(exp_leg_pa[1], {"h2", "h3"})
+
+        self._assert_pause_pool_argument(snap2)
+
+    def _assert_pause_pool_argument(self, snap2):
+        from labmon import api as API
 
         # 3. 端到端写入校验：api.override("pause", "pa", ["pool:g"], ...) 向 override_each 传 host_pools；
         #    worker/cli.py --pool g 真实落盘 pool="g"，后续单机 pause（无 --pool）自动覆盖清掉 pool 字段
