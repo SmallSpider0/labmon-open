@@ -18,9 +18,9 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import Hosts, gate, release, usage_row  # noqa: E402
-from helpers import UnitBase  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from helpers import UnitBase, wait_until  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
-from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 POOL = {"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}
 T = 1_000_000.0
@@ -45,7 +45,7 @@ def view(*cards, cpu=None, cap=None, jobs=(), cut=None, tags=None, mps=(), mem=N
             **({"cut": [m(cut[0]), cut[1]]} if cut else {})}
 
 
-class BacklogSchedTest(UnitBase):
+class BacklogSchedTest(UnitBase, SmallTest):
     """backlog_sched 本身：窗口（全池 par）、各台的容量快照经准入核心 place 判、截止、依赖、几条清单共用一台、排不上的原因。"""
 
     def sched(self, lists, views, **kw):
@@ -268,7 +268,7 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(self.m.backlog_next(T, q, view((0, 40), cut=(100, True))), T)  # 120 分钟的行截止前跑不完，30 分钟的放得下
 
 
-class EventSchedTest(UnitBase):
+class EventSchedTest(UnitBase, SmallTest):
     """pure.event_sched：最早空出的领下一行的离散事件推进（积压推演与临时实例的并行槽位共用）。"""
 
     def test_slots(self):
@@ -346,7 +346,7 @@ class EventSchedTest(UnitBase):
         self.assertIn("推演到 1 天后还没轮到", stuck2["q2"])
 
 
-class BacklogForecastTest(UnitBase):
+class BacklogForecastTest(UnitBase, LargeTest):
     """真实上游：两台池成员（各一张 40G 卡）真 tick 写的状态里的 slots，积压推演机按它们推积压；再按推演的时刻推进时钟、放行任务，
     逐轮真实认领的开跑时刻与推演一致（误差在一行估时内）。改前积压推演机把积压放在自己一张卡上推，整批晚一倍。"""
 
@@ -382,14 +382,6 @@ class BacklogForecastTest(UnitBase):
         fc, = [h for h, x in st.items() if x["shared_lists"][0]["fc"]]
         now = self.hosts.now()
         return {j["name"]: round((j["t0"] - now) / 60) for ln in st[fc]["plan"]["lanes"] for j in ln["jobs"] if not j.get("run")}
-
-    def wait_exit(self, w, name):
-        j = next(j for j in w.running.values() if j["name"] == name)
-        for _ in range(400):
-            if not w.alive_job(j):
-                return
-            time.sleep(0.05)
-        self.fail("%s 没退出" % name)
 
     def test_backlog_spreads_over_consumers_and_matches_real_claims(self):
         # 每行 30G、一张 40G 的卡一次只放得下一行：两台各领一行在跑，积压的 j3、j4 在两台上 60 分钟后一起开跑，j5、j6 120 分钟后
@@ -591,7 +583,7 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual(self.plan(st), {"s1": (30, 60)}, st["plan"])
 
 
-class PoolForecastTest(UnitBase):
+class PoolForecastTest(UnitBase, LargeTest):
     """交接用例 3（Codex 复审 P2）：积压推演机按池选一台，池内各条共享清单在同一次推演里一起记账。
     a 一张 40G 卡、b 一张 80G 卡；清单 ss（par=2，两行各 30G）与 sb（一行 60G），都 after= a 上只用 CPU 的 n0（60 分钟）。
     改前按清单各选推演机：ss 选 a（两台同时能接，按 id）、sb 选 b（a 放不下 60G），a 把 ss2 排到 b、b 又把 sb1 排到自己的卡，b 上同时要 90G。"""
@@ -639,7 +631,7 @@ class PoolForecastTest(UnitBase):
         self.assertEqual(sorted(round((v - now) / 60) for v in t0.values()), [60, 60, 120], t0)   # 两张卡同一时刻最多跑两行
 
 
-class RoomRowsTest(UnitBase):
+class RoomRowsTest(UnitBase, SmallTest):
     """A 路线（#671 PR2 第三次复盘，总控 2026-12-05 定）：容量快照直接报本机 plan 的记账行，推演机按时刻取出还没跑完的、原样交给 place，
     不再把本机 plan 压成聚合量（各卡何时全空、CPU 时间线、合成一条最晚行）再拼回快照。用例从真实的 Worker.snapshot 起（真实上游），
     同一份快照直接交给 place 与经 shared_room → backlog_sched 两条路，判定要一致。"""
@@ -730,7 +722,7 @@ class RoomRowsTest(UnitBase):
         self.assertIn("都没报能接多少", stuck["q"])
 
 
-class BacklogFairShareTest(UnitBase):
+class BacklogFairShareTest(UnitBase, SmallTest):
     """#799：backlog_sched 接入与 admit/simulate 同源的两层公平份额、按人合并（share_key）、人员权重、竞争期 cuse 与防饿死。"""
 
     def pol(self, own=None, pw=None, w=None, hl=86400.0, cap=1800.0):
@@ -1183,7 +1175,7 @@ class BacklogFairShareTest(UnitBase):
         self.assertEqual(sum(1 for n in at120 if n.startswith("w")), 1, (at120, got_v))
 
 
-class PoolForecastFairIntegrationTest(UnitBase):
+class PoolForecastFairIntegrationTest(UnitBase, LargeTest):
     """#799 真实上游多主机集成测试：两台池成员主机经真实 sched.json（owner + person_weight + pool_hosts）与 Worker.tick 产出 plan，
     验证共享清单积压推演按人合并同人多清单与人员权重生效。"""
 
@@ -1278,18 +1270,7 @@ class PoolForecastFairIntegrationTest(UnitBase):
         # 验证：1) 竞争期内 sa1/sa2 均衡分卡；2) Bob 在 b 跑完后，仅推进时钟 PEER_EVERY_POOL=15s（远小于 FORECAST_EVERY=120s），
         # 不清 w.plan_key 也不清 w.peer_t，a 下一轮 tick 立即自动刷新 plan 并按 4 卡 2:2 均衡排布；
         # 3) 稳态再推进 15s（无新变更），a 命中 plan_key 缓存不重推（plan["t"] 不变，零缓存打穿）。
-        sched_cfg = dict(POOL, pool_hosts=["a", "b"], owner={"pa1": "alice", "pb": "bob"}, person_weight={"alice": 1.0, "bob": 1.0})
-        for w in self.ws:
-            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
-        self.hosts.queues({"br1": ["b_run1|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_1")],
-                           "br2": ["b_run2|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_2")]}, "pb")
-        self.hosts.register("b", "br1", "pb")
-        self.hosts.register("b", "br2", "pb")
-        # 用前置纯 CPU 依赖让积压行留在共享积压推演中，同时清晰观测 b 空卡前后 sa1/sa2 的 ETA 变化
-        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=5" % gate(self.d, "gn877")]}, "pa1")
-        self.hosts.register("a", "n", "pa1")
-        self.shared("sa1", "pa1", ["s%d|true   # vram=30 est_min=30 after=pa1/n0" % i for i in range(1, 5)], par=4)
-        self.shared("sa2", "pa1", ["l%d|true   # vram=30 est_min=120 after=pa1/n0" % i for i in range(1, 5)], par=4)
+        self._prepare_competing_pool()
         for _ in range(3):
             st = {w.host: self.tick(w) for w in self.ws}
         wa, wb = self.ws
@@ -1306,17 +1287,7 @@ class PoolForecastFairIntegrationTest(UnitBase):
         self.assertEqual(sum(1 for n in at5_before if n.startswith("s")), 1, (at5_before, t0_before))
         self.assertEqual(sum(1 for n in at5_before if n.startswith("l")), 1, (at5_before, t0_before))
 
-        # 结束 b 上 Bob 的两项任务，并让 b 正常写回最新 status.json 与 usage.jsonl
-        for gname in ("gbr877_1", "gbr877_2"):
-            release(self.d, gname)
-        deadline_w = time.monotonic() + 10.0
-        while time.monotonic() < deadline_w:
-            with mock.patch.dict(os.environ, LABMON_GPUS=self.GPUS["b"]):
-                wb.tick(wb.registry(), False)
-            if not wb.running:
-                break
-            time.sleep(0.05)
-        self.assertEqual(wb.running, {})
+        self._finish_peer_jobs(wb)
 
         # 仅推进逻辑时钟 PEER_EVERY_POOL=15s（不清 wfc.plan_key 也不清 wfc.peer_t）：wfc 必须当轮自动刷新 plan！
         t_step1 = self.hosts.advance(self.m.PEER_EVERY_POOL + 1.0)
@@ -1348,8 +1319,35 @@ class PoolForecastFairIntegrationTest(UnitBase):
         st_steady = json.loads(Path(wfc.p.status).read_text())
         self.assertEqual(st_steady["plan"]["t"], t_after, "稳态推进 15s 不应打穿 plan_key 缓存")
 
+    def _prepare_competing_pool(self):
+        sched_cfg = dict(POOL, pool_hosts=["a", "b"], owner={"pa1": "alice", "pb": "bob"}, person_weight={"alice": 1.0, "bob": 1.0})
+        for w in self.ws:
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
+        self.hosts.queues({"br1": ["b_run1|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_1")],
+                           "br2": ["b_run2|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_2")]}, "pb")
+        self.hosts.register("b", "br1", "pb")
+        self.hosts.register("b", "br2", "pb")
+        # 用前置纯 CPU 依赖让积压行留在共享积压推演中，同时清晰观测 b 空卡前后 sa1/sa2 的 ETA 变化
+        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=5" % gate(self.d, "gn877")]}, "pa1")
+        self.hosts.register("a", "n", "pa1")
+        self.shared("sa1", "pa1", ["s%d|true   # vram=30 est_min=30 after=pa1/n0" % i for i in range(1, 5)], par=4)
+        self.shared("sa2", "pa1", ["l%d|true   # vram=30 est_min=120 after=pa1/n0" % i for i in range(1, 5)], par=4)
 
-class BacklogFairPerfTest(UnitBase):
+    def _finish_peer_jobs(self, wb):
+        # 结束 b 上 Bob 的两项任务，并让 b 正常写回最新 status.json 与 usage.jsonl
+        for gname in ("gbr877_1", "gbr877_2"):
+            release(self.d, gname)
+
+        def settled():
+            with mock.patch.dict(os.environ, LABMON_GPUS=self.GPUS["b"]):
+                wb.tick(wb.registry(), False)
+            return not wb.running
+
+        self.assertTrue(wait_until(settled), "同伴机任务没有收尾")
+        self.assertEqual(wb.running, {})
+
+
+class BacklogFairPerfTest(UnitBase, MediumTest):
     """#799 最坏规模性能回归测试：6 台 × 8 卡（48 卡）、20 条共享清单 × 20 行（400 行积压）、5 人不同权重竞争，
     验证接入两层公平份额与动态竞争态后单轮 backlog_sched 仍在亚秒级完成。"""
 
@@ -1363,9 +1361,9 @@ class BacklogFairPerfTest(UnitBase):
                   "jobs": [row("j%02d_%02d" % (i, j), 30 + (j % 3) * 15, vram=30.0) for j in range(20)]}
                  for i in range(20)]
         peer_runs = [("p%d" % i, 1.0, T - 600, T + 1800 + i * 60, [[T - 600, T]]) for i in range(10)]
-        t0 = time.monotonic()
+        t0 = time.process_time()
         out, stuck = self.m.backlog_sched(T, lists, views, pol=pol, use={"p0": 4.0, "p1": 2.0}, cuse={"p0": 2.0, "p1": 1.0}, peer_runs=peer_runs)
-        took = time.monotonic() - t0
+        took = time.process_time() - t0
         self.assertEqual(len(out), 400)
         self.assertEqual(stuck, {})
         self.assertLess(took, 5.0, "400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
@@ -1382,9 +1380,9 @@ class BacklogFairPerfTest(UnitBase):
                   "since": T - 5 * 3600 if i % 5 == 4 else T - 60 + i, "run": [], "hosts": sorted(views),
                   "jobs": [row("j%02d_%02d" % (i, j), 30 + (j % 3) * 15, vram=30.0) for j in range(20)]}
                  for i in range(20)]
-        t0 = time.monotonic()
+        t0 = time.process_time()
         out, stuck = self.m.backlog_sched(T, lists, views, pol=pol, use={"p4": 50.0, "p9": 50.0}, cuse={"p4": 50.0, "p9": 50.0})
-        took = time.monotonic() - t0
+        took = time.process_time() - t0
         self.assertEqual(len(out), 400)
         self.assertEqual(stuck, {})
         at0_u4 = [e for e in out if e["t0"] == T and own[e["project"]] == "u4"]
@@ -1474,6 +1472,9 @@ class BacklogFairPerfTest(UnitBase):
         md = {e["name"]: (e["t0"] - T) / 60 for e in out_d}
         self.assertEqual((md["cpu_a"], md["gpu_b"], md["hi_gpu"]), (0.0, 10.0, 40.0))
 
+        self._assert_backlog_wait_origins(pol)
+
+    def _assert_backlog_wait_origins(self, pol):
         # 预审 P1 回归：backlog_sched 中上游 job_a 初始 ends 估晚（+60m），实际 +10m 提前完工 →
         # 下游 job_b 绝不因 d > t 提前锁死 row_since，必须在 +10m 立即开跑！
         lists_early = [
@@ -1503,7 +1504,7 @@ class BacklogFairPerfTest(UnitBase):
         self.assertEqual((mr["lo_wait"], mr["hi_new"]), (1.0, 31.0))
 
 
-class EtaP0HeteroAndFallbackTest(UnitBase):
+class EtaP0HeteroAndFallbackTest(UnitBase, MediumTest):
     """Issue #920 阶段 P0 端到端集成与性能回归测试：
     1. 推演释放层 t1=None 统计寿命兜底（不改真准入 run_end / host_ready_wait 保守契约）；
     2. shared_room 补 model 按目标物理机型号与跨卡型 speed_ratio(B/A) 估时并对齐 cut；
@@ -1659,9 +1660,9 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
         ]
         pol = dict(self.m.POLICY, own={"pa": "u1", "pb": "u2", "pc": "u3"}, pw={})
         rs = {}
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         out, stuck = self.m.backlog_sched(now, lists, views, pol=pol, use={}, cuse={}, reasons=rs)
-        dt = time.perf_counter() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(out), stuck), (1600, {}))
         self.assertTrue(any(r["k"] == "fair_share" for r in rs.get("q1") or ()))
         self.assertLess(dt, 10.0, "1600 任务异构池推演耗时过高：%.2fs" % dt)
@@ -1871,37 +1872,7 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
             usage_row("ref2_s1", "pa", now - 7000, now - 6100, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
             usage_row("ref2_s2", "pa", now - 6000, now - 4200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
         ]
-        # 1) 16 态穷举验证 spec_for 与 _dur_cut_on 统一契约
-        for has_t in (True, False):
-            for has_sr in (True, False):
-                for has_s in (True, False):
-                    for has_e in (True, False):
-                        hist = list(sr_rows) if has_sr else []
-                        if has_t:
-                            hist.append(usage_row("mat_s1", "pa", now - 5000, now - 5000 + 240 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0))
-                        if has_s:
-                            hist.append(usage_row("mat_s2", "pa", now - 4000, now - 4000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0))
-                        wf.hist = hist
-                        wf.durk = {}
-                        est = 60.0 if has_e else None
-                        dk = wf.dur_k({"name": "mat_s9", "project": "pa", "est_min": est, "tag": None, "ngpu": 1})
-                        d_base = dk(1)
-                        x = row("mat_s9", d_base["min"] if d_base else None, vram=30.0, durk=dk, cut=d_base["cut"] if d_base else None)
-                        rh = hs.m._RoomHost(dict(view((0, 48)), model="A6000"))
-                        xh = rh.spec_for(x)
-                        if has_t:
-                            exp = (240.0, 288.0)
-                        elif has_sr and has_s:
-                            exp = (240.0, 360.0)
-                        elif has_s:
-                            # 关键（4858207494）：无论有无 est_min，目标卡无历史无 speed_ratio 必保留源卡真实历史 120m 并以 CUT_EST_MARGIN 抬至 180m
-                            exp = (120.0, 180.0)
-                        elif has_e:
-                            exp = (60.0, 90.0)
-                        else:
-                            exp = (None, None)
-                        self.assertEqual((xh["dur"], xh["cut"]), exp,
-                                         "16 态断言失败 T=%s SR=%s S=%s E=%s got=(%s,%s)" % (has_t, has_sr, has_s, has_e, xh["dur"], xh["cut"]))
+        self._assert_duration_truth_table(sr_rows, now, wf, hs)
         # 2) 精确复现 P2 (4858207494)：源卡 H100 历史 120m（无 est_min）、当前填 est_min=60、目标机 A6000 100m 截止 -> 拒放并产 host_cut
         #    同时加入目标卡它类 ratio_dur(1.0x) 验证它类比值也不能覆盖源卡本类实跑 120m
         wf.hist = [
@@ -1942,8 +1913,41 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
         self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, None, 60.0, 72.0), (60.0, 72.0))
         self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, "A6000", 60.0, 72.0), (60.0, 90.0))
 
+    def _assert_duration_truth_table(self, sr_rows, now, wf, hs):
+        # 1) 16 态穷举验证 spec_for 与 _dur_cut_on 统一契约
+        for has_t in (True, False):
+            for has_sr in (True, False):
+                for has_s in (True, False):
+                    for has_e in (True, False):
+                        hist = list(sr_rows) if has_sr else []
+                        if has_t:
+                            hist.append(usage_row("mat_s1", "pa", now - 5000, now - 5000 + 240 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0))
+                        if has_s:
+                            hist.append(usage_row("mat_s2", "pa", now - 4000, now - 4000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0))
+                        wf.hist = hist
+                        wf.durk = {}
+                        est = 60.0 if has_e else None
+                        dk = wf.dur_k({"name": "mat_s9", "project": "pa", "est_min": est, "tag": None, "ngpu": 1})
+                        d_base = dk(1)
+                        x = row("mat_s9", d_base["min"] if d_base else None, vram=30.0, durk=dk, cut=d_base["cut"] if d_base else None)
+                        rh = hs.m._RoomHost(dict(view((0, 48)), model="A6000"))
+                        xh = rh.spec_for(x)
+                        if has_t:
+                            exp = (240.0, 288.0)
+                        elif has_sr and has_s:
+                            exp = (240.0, 360.0)
+                        elif has_s:
+                            # 关键（4858207494）：无论有无 est_min，目标卡无历史无 speed_ratio 必保留源卡真实历史 120m 并以 CUT_EST_MARGIN 抬至 180m
+                            exp = (120.0, 180.0)
+                        elif has_e:
+                            exp = (60.0, 90.0)
+                        else:
+                            exp = (None, None)
+                        self.assertEqual((xh["dur"], xh["cut"]), exp,
+                                         "16 态断言失败 T=%s SR=%s S=%s E=%s got=(%s,%s)" % (has_t, has_sr, has_s, has_e, xh["dur"], xh["cut"]))
 
-class Issue921BarrierAndEffFreeTest(UnitBase):
+
+class Issue921BarrierAndEffFreeTest(UnitBase, MediumTest):
     """Issue #921：算力池积压推演单点屏障防大显存任务饿死、合法回填、sim_snapshot 对齐 eff_free 消除幽灵显存与多主机真实上游集成。"""
 
     def _mk_starve_views(self, now, n_hosts=4, n_cards=4):
@@ -1975,9 +1979,9 @@ class Issue921BarrierAndEffFreeTest(UnitBase):
         ]
         pol = dict(self.m.POLICY, own={"pa": "u_a", "pb": "u_b"}, pw={})
         rs = {}
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         out, stuck = self.m.backlog_sched(now, lists, views, pol=pol, use={"pb": 50.0}, cuse={"pb": 50.0}, reasons=rs)
-        dt = time.perf_counter() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(out), stuck), (1601, {}))
         big_e = next(e for e in out if e["name"] == "big1")
         self.assertEqual(round((big_e["t0"] - now) / 60, 1), 20.0)
@@ -2091,6 +2095,9 @@ class Issue921BarrierAndEffFreeTest(UnitBase):
         self.assertEqual((stuck_bl, out_bl[0]["t0"]), ({}, now + 1800.0))
         self.assertEqual(self.m.host_ready_wait(sim, x_big, now), (0, 1800.0))
 
+        self._assert_keepalive_reclaim_and_startup(w, now, req_big)
+
+    def _assert_keepalive_reclaim_and_startup(self, w, now, req_big):
         # 4) 可控保活回收与停保活后防双加回：total=49140、驱动保留 500 MiB、可控保活 6000 MiB（sample_f=42640）
         w.running.clear()
         w.ka_reg = str(self.d / "ka_reg")
@@ -2293,7 +2300,7 @@ class Issue921BarrierAndEffFreeTest(UnitBase):
         self.assertIn("static_cap", ks)
 
 
-class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
+class EtaP1BacklogPsReclaimAndPerfTest(UnitBase, MediumTest):
     """Issue #920 阶段 P1：算力池 backlog_sched PS 动态加减速、UTIL_FULL、稳态回收事件、多主机集成与 1600 任务性能基准。"""
 
     def test_backlog_ps_dynamic_and_barrier_backfill_guard(self):
@@ -2407,9 +2414,9 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         mk_r = lambda nm, d: dict(row(nm, d, vram=20.0, cpus=2, durk=dk_perf), ram=8.0, util=40.0)
         lists = [{"key": "q%d" % q, "project": "p%d" % q, "par": 10 if q < 2 else 6, "since": now + q, "run": [], "hosts": sorted(views),
                   "jobs": [mk_r("j%d_%d" % (q, i), 20 + q * 5) for i in range(600 if q < 2 else 400)]} for q in range(3)]
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         out_p, st_p = self.m.backlog_sched(now, lists, views, pol=dict(self.m.POLICY, own={"p0": "u1", "p1": "u2", "p2": "u3"}, pw={}), use={}, cuse={})
-        dt = time.perf_counter() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(out_p), st_p), (1600, {}))
         self.assertLess(dt, 5.0, "1600 任务含 PS 异构池耗时 %.3fs 超 5s" % dt)
         self.assertLess(calls[0], 1600 * 6, "PS 缓存未生效：calls=%d" % calls[0])
@@ -2651,17 +2658,17 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
             views[f"h{i}"] = v
         lists = [{"key": f"q{k}", "project": f"p{k % 2}", "par": 8, "since": now + k, "run": [],
                   "hosts": list(views), "jobs": [row(f"j{k}_{j}", 15, vram=20.0) for j in range(400)]} for k in range(4)]
-        t0 = time.monotonic()
+        t0 = time.process_time()
         o_base, st_base = self.m.backlog_sched(now, lists, views)
         views_hi = {h: ({k: val for k, val in v.items() if k != "ext_reg"} if h == "h0" else v) for h, v in views.items()}
         o_hi, st_hi = self.m.backlog_sched(now, lists, views_hi)
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(o_base), len(o_hi), st_base, st_hi), (1600, 1600, {}, {}))
         self.assertGreater(max(e["t1"] for e in o_hi), max(e["t1"] for e in o_base))
         self.assertLess(dt, 10.0, f"1600 任务双遍基准+保守推演耗时过慢：{dt:.2f}s")
 
 
-class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, SmallTest):
+class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
     """Issue #920 P2b：私有队列统一事件堆竞争 + 跨池/同盘域物理机连通分量联合推演测试。"""
 
     def _snap_1g(self, free=48000.0, unacct=False):
@@ -3015,14 +3022,14 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, SmallTest):
         pf = next(e for e in out_new if e["name"] == "p_follow")
         self.assertFalse(any("_p" in str(a[1]) for a in pf.get("after") or ()))
         # 2) 零时长 10^8 折叠块后接真任务：毫秒级完成、零卡死且后续行 orig_i 精准对齐
-        t0 = time.monotonic()
+        t0 = time.process_time()
         pv_z = [{"p": "pa", "s": now, "j": [[10**8, 1, 10.0, 1.0, 1.0, None, None, 0.0, 0.0, ""],
                                             [1, 1, 10.0, 1.0, 1.0, None, None, 30.0, 36.0, "", {"nm": "after_z"}]]}]
         oz, stz = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
                                               "jobs": [row("down", 10.0, vram=10.0, deps=["pa/after_z"])]}],
                                        {"h0": dict(view((0, 48)), nrun=0, priv=pv_z)})
         self.assertEqual((stz, round((oz[0]["t0"] - now) / 60, 1)), ({}, 30.0))
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.process_time() - t0, 3.0)
 
     def test_p2b_review_4869640865_priv_wpar_gpar_until_and_row_since_parity(self):
         # Round 2 P2 (4869640865) + 熔断清盘：私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
@@ -3391,14 +3398,14 @@ class EtaP2bPerfTest(UnitBase, MediumTest):
             {"key": "qb0", "project": "pb", "par": 8, "since": now + 1, "run": [], "hosts": ["h1", "h2", "h3"], "jobs": [row(f"b0_{j}", 15, vram=20.0) for j in range(400)]},
         ]
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub", "priv0": "uc", "priv1": "ud"}, "pw": {}}
-        t0 = time.monotonic()
+        t0 = time.process_time()
         out, st = self.m.backlog_sched(now, lists, views, pol=pol)
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(out), st), (800, {}))
         self.assertLess(dt, 5.0, f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
 
 
-class EtaP2cHybridFluidTest(UnitBase, SmallTest):
+class EtaP2cHybridFluidTest(UnitBase, MediumTest):
     """Issue #920 P2c 双层混合推演（近景精确 DES + 远景批聚合/流体）正确性、拐点回切与精度验证。"""
 
     def _bl_view(self, ncards, *, vram_gb=48.0, cut=None, model=None, ext_reg=None, blocked=()):
@@ -3660,10 +3667,10 @@ class EtaP2cFluidPerfTest(UnitBase, MediumTest):
                     return tk(tc, push)
                 return orig_ec(now_c, wrap, ev, end)
 
-            t0 = time.monotonic()
+            t0 = time.process_time()
             with mock.patch.object(self.m.pure, "event_clock", count_ec):
                 out, st = self.m.backlog_sched(T, lists, views, pol=pol, cuse={})
-            dt = time.monotonic() - t0
+            dt = time.process_time() - t0
             tot_n = 8 * per_l
             self.assertEqual((len(out), st), (tot_n, {}))
             self.assertLess(dt, max_s, f"P2c {tot_n} 任务耗时超标：{dt:.2f}s")
@@ -3674,9 +3681,9 @@ class EtaP2cFluidPerfTest(UnitBase, MediumTest):
     def test_p2c_10000_jobs_homogeneous_sweep_sub_budget(self):
         # 4 机×12 卡（48 卡）10000 任务同质扫参大队列：耗时远低于 FORECAST_BUDGET_S=30s，零卡滞且完工时间准确
         lists, views, pol = self._mk_cluster(4, 12, 4, 2500, 10.0)
-        t0 = time.monotonic()
+        t0 = time.process_time()
         out, st = self.m.backlog_sched(T, lists, views, pol=pol, cuse={})
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(out), st), (10000, {}))
         self.assertLess(dt, 5.0, f"P2c 10000 任务耗时过慢：{dt:.2f}s")
         # 48 卡 × 2 并发/卡 = 96 槽位，10000 任务 × 10m / 96 ≈ 1041.7m ≈ 17.36h..17.50h

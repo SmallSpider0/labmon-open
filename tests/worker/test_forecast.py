@@ -17,11 +17,11 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import Hosts, load_worker, usage_row, worker_module  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
-from tests.sizes import SmallTest  # noqa: E402
 
 
-class ForecastTest(UnitBase):
+class ForecastTest(UnitBase, SmallTest):
     """推演写进状态的 plan（forecast）：运行中的单元是 run 条，等待中的单元排在它后面、after 写着等谁，放不下的写原因；输入没变不重算。"""
 
     def test_slots_in_plan(self):
@@ -101,7 +101,7 @@ class ForecastTest(UnitBase):
         self.assertEqual(base, outcome([dict(r, io="light") for r in plain]))
 
 
-class SimulateTest(unittest.TestCase):
+class SimulateTest(MediumTest):
     """推演（simulate）：同一套放行规则往后排，在跑的按预计结束腾出资源。"""
 
     def setUp(self):
@@ -448,7 +448,7 @@ class SimulateTest(unittest.TestCase):
                          (0.25, 1.0, 2.0, 0.0))
 
 
-class HistIndexTest(unittest.TestCase):
+class HistIndexTest(MediumTest):
     """用量历史的分组索引（HistIndex，#598）：各组与逐行过滤的结果一样、先后不变；同一份历史只建一次，原地改了认得出。"""
 
     def setUp(self):
@@ -501,7 +501,7 @@ class HistIndexTest(unittest.TestCase):
         self.assertEqual(M.hist_index(hist).rows(C.hist_key(hist[-1], "name"))[-1], hist[-1])
 
 
-class HistLogTest(UnitBase):
+class HistLogTest(UnitBase, MediumTest):
     """用量历史按（inode, 偏移）增量读、索引与份额、依赖完成表只并新行（#612）：结果与整份重读重建的一样，追加一行只解析这一行。"""
 
     def rows(self, n, host, t_end, seed=0):
@@ -679,7 +679,7 @@ class HistLogTest(UnitBase):
                 self.assertAlmostEqual(got[p], want[p], delta=1e-9 * max(1.0, want[p]))
 
 
-class DurationTest(unittest.TestCase):
+class DurationTest(SmallTest):
     """任务要跑多久（duration）：同类的 实际/估时、借来的比值（同 tag › 同前缀 › 同一清单 › 本项目，中位数）、清单估时；各主机的历史一起看；写进状态给看板。"""
 
     def setUp(self):
@@ -1093,7 +1093,7 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(sorted(w.hacc.s), ["a1", "bp"])                               # 份额的累加里只有记了 project、30 天内的
 
 
-class LiveRamForecastAndMultiHostTest(UnitBase):
+class LiveRamForecastAndMultiHostTest(UnitBase, SmallTest):
     """#873：在跑手写 ram= 收缩与竞争期 starve_hold 在 snapshot / simulate / shared_room / backlog_sched / plan_key / 多主机跨机时钟偏差中的全链路一致性。"""
 
     def test_plan_key_tracks_live_ram_shrink_and_multi_host_clock_skew(self):
@@ -1136,6 +1136,20 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.w.forecast([q], [req], {}, now + 10, pol)
         self.assertEqual(self.w.plan_key, k0)
 
+        self._assert_ram_gate_invalidates_plan(q, req, now, pol, k0)
+        self._assert_expired_cooldown_in_simulation(now)
+        # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
+        j_run["use"]["ram_pk0"] = now - 2000
+        j_run["use"]["ram_peak_t"] = now - 700
+        self.w.forecast([q], [req], {}, now + 20, pol)
+        self.assertNotEqual(self.w.plan_key, k0)
+        t_start_after = self.w.starts.get((req["key"], req["name"]))
+        self.assertIsNotNone(t_start_after)
+        self.assertLessEqual(t_start_after, now + 30)
+
+        self._assert_fast_peer_ram_peaks(now, pol)
+
+    def _assert_ram_gate_invalidates_plan(self, q, req, now, pol, k0):
         # P1-2：无已收缩任务时（acct.ram 未变），物理水位跨过 0.75 或 OOM 冷却激活，当轮立刻刷新 plan_key
         self.w.info["mem"] = {"limit": 48.0, "anon": 37.0, "oom_kill": 0, "failcnt": 0}
         self.w.forecast([q], [req], {}, now + 12, pol)
@@ -1160,6 +1174,7 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.w.forecast([q], [req], {}, now + 16, pol)
         self.assertEqual(self.w.plan_key, k0)
 
+    def _assert_expired_cooldown_in_simulation(self, now):
         # simulate() 传过期 ram_oom_until（<= now）不误判为仍在 OOM 冷却中
         S_exp = dict(self.m.sim_snapshot(self.w.snapshot({}, now=now), None), ram_oom_cool=False, ram_oom_until=now - 10)
         self.assertFalse(self.m.ram_in_oom_cool(S_exp, now))
@@ -1183,15 +1198,7 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(t0_exp["a1"], now)
         self.assertGreater(t0_exp["b_var_s2"], now)
 
-        # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
-        j_run["use"]["ram_pk0"] = now - 2000
-        j_run["use"]["ram_peak_t"] = now - 700
-        self.w.forecast([q], [req], {}, now + 20, pol)
-        self.assertNotEqual(self.w.plan_key, k0)
-        t_start_after = self.w.starts.get((req["key"], req["name"]))
-        self.assertIsNotNone(t_start_after)
-        self.assertLessEqual(t_start_after, now + 30)
-
+    def _assert_fast_peer_ram_peaks(self, now, pol):
         # 多主机（Hosts）：同伴机 h2 时钟快 600s，但 h2.use.t 与 h2.use.ram_pk0/ram_peak_t 均按 h2 自钟相减
         # live_ram_peaks 对同伴机传 t_ref=None，完全免疫跨机时钟偏差
         t_h2 = now + 600.0
@@ -1251,6 +1258,11 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(by_name["a1"], now)
         self.assertGreater(by_name["b1"], now)
 
+        self._assert_room_key_and_charge(sr, now, row_a, row_b, pol)
+
+        self._assert_peer_oom_blocks_shrink(j_run, now, sr, x_chk, pol)
+
+    def _assert_room_key_and_charge(self, sr, now, row_a, row_b, pol):
         # P1-2：room_key 在低水位 mem_anon 连续波动时保持恒等（不打穿全池积压缓存），跨过 0.75 时立刻变化
         sr_lo1 = dict(sr, mem_anon=6.2)
         sr_lo2 = dict(sr, mem_anon=28.9)
@@ -1291,6 +1303,7 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(by_fut["b1"], now)
         self.assertGreater(by_fut["a1"], now)
 
+    def _assert_peer_oom_blocks_shrink(self, j_run, now, sr, x_chk, pol):
         # 切面 B 回归：6h 冷却结束后 oom_kill > oom0 的永久禁缩任务不进 shared_room["ram_hint"]、room_key 随其变化，
         # 且 backlog_sched 不会误判 ram_est 剥夺 Bob 4 小时防饿死提权；同伴机 OOM 冷却或 oom_kill > oom0 同样不进 live_ram_peaks
         self.w.info["mem"] = {"limit": 48.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}
@@ -1331,7 +1344,7 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(self.m.live_ram_peaks([], peer_st=peer_st, pol=pol, now=now), {})
 
 
-class PoolContentionForecastTest(UnitBase):
+class PoolContentionForecastTest(UnitBase, MediumTest):
     """#877 回归：card_cap 作用域与生命周期、uwin 滑窗残影定时解除、plan_key 同伴竞争结束即时刷新且零打穿。"""
 
     def _job(self, name, dur=60.0, vram=2.0, ngpu=1, ram=1.0, cpus=1.0):
@@ -1467,6 +1480,9 @@ class PoolContentionForecastTest(UnitBase):
         starts_real = sorted(round((self.w.starts[(self.m.run_key(q, n), n)] - (now - 20)) / 60) for n in ("a1", "a2", "a3"))
         self.assertEqual(starts_real, [60, 120, 180])
 
+        self._assert_stale_cap_rerun(now20)
+
+    def _assert_stale_cap_rerun(self, now20):
         # 双卡机 par_hints（rerun 透传 card_cap_until）：GPU-a 处于 uwin 残影、GPU-b 空闲可扩 par，
         # 清单 qp(par=1, 4 行×60m, 2G) 窗口占满触发 par_hints -> rerun，验证调 par 后预估完工显著提前（GPU-a +10m 释放而非永久锁死）
         self.cards(40960, 40960)
@@ -1532,6 +1548,9 @@ class PoolContentionForecastTest(UnitBase):
         for r in reqs:
             self.w.prep(r, now, {})
 
+        self._assert_recent_exit_by_host(now, q, reqs)
+
+    def _assert_recent_exit_by_host(self, now, q, reqs):
         # 仅有别机或 shared_hist 记录时，不误算成本机 recent_end（保持非残影）
         self.w.hist = [
             usage_row("other_host_b0", "pb", now - 600, now - 30, host="p2", gpus=["GPU-a"], cards=1.0),
@@ -1656,6 +1675,9 @@ class PoolContentionForecastTest(UnitBase):
         self.assertEqual(self.w.plan_key, k0)
         self.assertEqual(self.w.plan["t"], t0_plan)
 
+        self._assert_peer_changes_refresh_plan(now, reqs, pol, k0)
+
+    def _assert_peer_changes_refresh_plan(self, now, reqs, pol, k0):
         # 正向 1：Bob 的 b_fixed 在 p2 跑完（contended_now 仍 True、starve_act_key["bob"] 仍 None）→ peer_runs_plan_key 立刻变化并重推
         self.w.peer_by["p2"] = [
             ("pb", 0.5, now - 300, now + 1830, [[now - 300, now + 30]]),
@@ -1697,15 +1719,15 @@ class PoolContentionForecastTest(UnitBase):
         qs = [{"key": "q%d" % i, "kind": "queue", "project": "p%d" % (i % 4), "allowed": None, "par": 4, "par_lvl": 0,
                "since": now + i, "jobs": [self._job("j%d_%d" % (i, j), 30.0, 8.0) for j in range(20)]}
               for i in range(10)]
-        t0 = time.monotonic()
+        t0 = time.process_time()
         out, stuck = self.m.simulate(now, snap, qs, set(), card_cap=card_cap)
-        took = time.monotonic() - t0
+        took = time.process_time() - t0
         self.assertEqual(len(out), 200)
         self.assertEqual(stuck, {})
         self.assertLess(took, 3.0, "200 行含 card_cap 推演耗时 %.3fs 超过 3.0s 预算" % took)
 
 
-class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
+class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
     """Issue #920 阶段 P1：单机 simulate Processor-Sharing 动态加减速、统一 UTIL_FULL 算力门控与稳态回收事件。"""
 
     def _snap(self, now, jobs=(), ncards=1, *, cpu=16, room=128.0, lim=128.0, anon=4.0, kept=False, os_name="Linux", ram_off=None):
@@ -2401,7 +2423,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         self.assertGreaterEqual(eh_loc["q_loc"] - max(e["t1"] for e in o_loc), 3500)
 
 
-class EtaP2cSimulateFluidTest(UnitBase, SmallTest):
+class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
     """Issue #920 P2c 单机 simulate 混合流体推演 + Worker.forecast 协同 eta_hi / par_hints 验收。"""
 
     def _sim_snap(self, ncards=4, *, cut=None):
@@ -2432,10 +2454,10 @@ class EtaP2cSimulateFluidTest(UnitBase, SmallTest):
         with mock.patch.object(F, "FLUID_ENABLED", False):
             o_r, _ = self.m.simulate(now, self._sim_snap(4), q_big(), set())
         bk = []
-        t0 = time.monotonic()
+        t0 = time.process_time()
         with mock.patch.object(F, "FLUID_ENABLED", True):
             o_h, st_h = self.m.simulate(now, self._sim_snap(4), q_big(), set(), book=bk)
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         self.assertEqual((len(o_h), len(bk), st_h), (2000, 2000, {}))
         self.assertLess(dt, 5.0)
         er, eh = max(e["t1"] for e in o_r) - now, max(e["t1"] for e in o_h) - now

@@ -27,6 +27,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import Hosts, load_worker, skip_on_windows, worker_env  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 
 # 支持逐卡 status/running/start/stop 的假 ka.sh：
 # 状态保存在 $AGRI_ROOT/ka_map（每行 "<gpu> <pgid>"），调用记录在 $AGRI_ROOT/ka.calls，
@@ -115,7 +116,7 @@ def _write_fake_proc(proc_dir: Path, pid: int, born: int, pgid: int | None = Non
 
 
 @skip_on_windows("依赖 POSIX bash 与 ka.sh")
-class PerGpuKeepaliveTest(unittest.TestCase):
+class PerGpuKeepaliveTest(LargeTest):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.d = Path(self.td.name)
@@ -461,39 +462,42 @@ class PerGpuKeepaliveTest(unittest.TestCase):
             self.assertFalse(res2[1])
             self.assertEqual(launched, [])
             self.assertEqual(w.ka_stuck()["gpus"], [0])
-            # 3) 进入 stuck 后快照按真实 16 GiB 算卡 0（ka_card_reclaimable(0) 为 False），卡 1 仍可回收 24 GiB：
-            self.assertFalse(w.ka_card_reclaimable(0))
-            self.assertTrue(w.ka_card_reclaimable(1))
-            S2 = w.snapshot({}, gpus, w.gp, reclaim_ka=True)
-            self.assertEqual([c["free"] for c in S2["cards"]], [16384.0, 24576.0])
-            # 仅限卡 0 的 20 GiB 任务直接因显存不足被 place 拒绝（绝不 OOM）
-            cards_only0, why_only0, _ = self.m.place(dict(req20, allowed=[0]), S2, time.time())
-            self.assertIsNone(cards_only0)
-            self.assertIsNotNone(why_only0)
-            # 未限卡的 20 GiB 任务自动绕开 stuck 的卡 0，选健康卡 1 精准停卡 1 安全放行
-            cards_alt, why_alt, _ = self.m.place(req20, S2, time.time())
-            self.assertIsNone(why_alt)
-            self.assertEqual([c["i"] for c in cards_alt], [1])
-            self.assertIsNone(w.launch(req20, cards_alt, gpus_buf=gpus, apps_buf=list(w.gp)))
-            self.assertEqual(launched, [("big20", [1])])
-            # 4) 仅限卡 0 的 10 GiB 非独占小任务按实测 16 GiB 可与 stuck 保活安全共跑
-            req10 = dict(req20, key="k10", name="small10", vram=10.0, allowed=[0])
-            cards10, why10, _ = self.m.place(req10, S2, time.time())
-            self.assertIsNone(why10)
-            self.assertEqual([c["i"] for c in cards10], [0])
-            self.assertIsNone(w.launch(req10, cards10, gpus_buf=gpus, apps_buf=list(w.gp)))
-            self.assertEqual(launched[-1], ("small10", [0]))
-            # 5) 核验 gpu_state 对 ka_fails 持续每轮重试停故障卡（推进 ka_stuck），绝不误停其余健康卡
-            w2 = self._mk_worker("h2b", ncards=2, free_mb=16384.0, total_mb=24576.0)
-            (self.ka_dir / "ka_map").write_text("0 4100\n1 4101\n")
-            (self.ka_dir / "ka.calls").write_text("")
-            w2.gp = list(w.gp)
-            w2.ka_fails = {0: {"t0": time.time() - self.m.KA_STUCK_S - 5, "n": 1, "why": "err", "said": False}}
-            active_req = {"key": "r0", "ngpu": 1, "excl": None, "allowed": None, "held": None, "dep": None, "stall": False, "no_hold": False}
-            w2.gpu_state([active_req], now=time.time())
-            self.assertEqual(w2.ka_stuck()["gpus"], [0])
-            self.assertEqual(self._calls(), ["stop 0"])
-            self.assertEqual(self._ka_map(), {0: 4100, 1: 4101})
+            self._assert_stuck_card_capacity_and_retry(w, gpus, req20, launched)
+
+    def _assert_stuck_card_capacity_and_retry(self, w, gpus, req20, launched):
+        # 3) 进入 stuck 后快照按真实 16 GiB 算卡 0（ka_card_reclaimable(0) 为 False），卡 1 仍可回收 24 GiB：
+        self.assertFalse(w.ka_card_reclaimable(0))
+        self.assertTrue(w.ka_card_reclaimable(1))
+        S2 = w.snapshot({}, gpus, w.gp, reclaim_ka=True)
+        self.assertEqual([c["free"] for c in S2["cards"]], [16384.0, 24576.0])
+        # 仅限卡 0 的 20 GiB 任务直接因显存不足被 place 拒绝（绝不 OOM）
+        cards_only0, why_only0, _ = self.m.place(dict(req20, allowed=[0]), S2, time.time())
+        self.assertIsNone(cards_only0)
+        self.assertIsNotNone(why_only0)
+        # 未限卡的 20 GiB 任务自动绕开 stuck 的卡 0，选健康卡 1 精准停卡 1 安全放行
+        cards_alt, why_alt, _ = self.m.place(req20, S2, time.time())
+        self.assertIsNone(why_alt)
+        self.assertEqual([c["i"] for c in cards_alt], [1])
+        self.assertIsNone(w.launch(req20, cards_alt, gpus_buf=gpus, apps_buf=list(w.gp)))
+        self.assertEqual(launched, [("big20", [1])])
+        # 4) 仅限卡 0 的 10 GiB 非独占小任务按实测 16 GiB 可与 stuck 保活安全共跑
+        req10 = dict(req20, key="k10", name="small10", vram=10.0, allowed=[0])
+        cards10, why10, _ = self.m.place(req10, S2, time.time())
+        self.assertIsNone(why10)
+        self.assertEqual([c["i"] for c in cards10], [0])
+        self.assertIsNone(w.launch(req10, cards10, gpus_buf=gpus, apps_buf=list(w.gp)))
+        self.assertEqual(launched[-1], ("small10", [0]))
+        # 5) 核验 gpu_state 对 ka_fails 持续每轮重试停故障卡（推进 ka_stuck），绝不误停其余健康卡
+        w2 = self._mk_worker("h2b", ncards=2, free_mb=16384.0, total_mb=24576.0)
+        (self.ka_dir / "ka_map").write_text("0 4100\n1 4101\n")
+        (self.ka_dir / "ka.calls").write_text("")
+        w2.gp = list(w.gp)
+        w2.ka_fails = {0: {"t0": time.time() - self.m.KA_STUCK_S - 5, "n": 1, "why": "err", "said": False}}
+        active_req = {"key": "r0", "ngpu": 1, "excl": None, "allowed": None, "held": None, "dep": None, "stall": False, "no_hold": False}
+        w2.gpu_state([active_req], now=time.time())
+        self.assertEqual(w2.ka_stuck()["gpus"], [0])
+        self.assertEqual(self._calls(), ["stop 0"])
+        self.assertEqual(self._ka_map(), {0: 4100, 1: 4101})
 
     def test_partial_start_failure_still_marks_started_cards(self):
         """回归（P2-3 同模式）：worker 多卡批启部分卡成功、另一卡失败返回非零时，ka_mark 仍登记已启动卡并受信号保护。"""

@@ -16,6 +16,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import usage_row  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon import collect as CL  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
@@ -25,7 +26,7 @@ def gpus(n, mb=40000):
     return ",".join("GPU-%s:%d:%d" % ("abcdefgh"[i], mb, mb) for i in range(n))
 
 
-class LocalParHintTest(UnitBase):
+class LocalParHintTest(UnitBase, LargeTest):
     """本机清单：窗口占满、还有空卡（或卡上还放得下、近 10 分钟没有新开跑的行、没吃满）时出提示。"""
 
     def setUp(self):
@@ -184,7 +185,7 @@ class LocalParHintTest(UnitBase):
         self.assertEqual(self.more(st), [])
 
 
-class SharedParHintTest(UnitBase):
+class SharedParHintTest(UnitBase, LargeTest):
     """共享清单：各消费者把本机此刻还能再放几行报进 shared_lists 的 more，积压推演机合起来出提示（hosts 写各台），
     早多少按换了 par 的积压推演（backlog_sched）比；看板的句子写明积压推演不建模的约束。"""
 

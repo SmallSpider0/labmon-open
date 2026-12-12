@@ -19,10 +19,23 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import dead_pid, pid_alive, running_job, usage_row  # noqa: E402
-from helpers import UnitBase  # noqa: E402
+from fixtures import dead_pid, isolated, pid_alive, running_job, usage_row  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
+from helpers import UnitBase, wait_until  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
+
+
+def wait_gone(pid, timeout=10.0):
+    """等真放行的任务进程退出（subprocess 可能已在别处回收了它：那时它已不在）。"""
+    def gone():
+        try:
+            return os.waitpid(pid, os.WNOHANG) != (0, 0)
+        except ChildProcessError:
+            return not pid_alive(pid)
+
+    if not wait_until(gone, timeout):
+        raise AssertionError(f"任务进程 {pid} 没有退出")
 
 
 def read_eio(*suffixes):
@@ -37,7 +50,7 @@ def read_eio(*suffixes):
     return mock.patch("builtins.open", side_effect=fake)
 
 
-class DepsTest(UnitBase):
+class DepsTest(UnitBase, LargeTest):
     """任务依赖（after= 跑成功、afterany= 跑完）：按 项目 + 任务名 认（dep_state），没满足的不放行（dep_block，同被临时指令挡住），
     推演里排在依赖满足的时刻，占位任务排上后结束取 dep_end。"""
 
@@ -101,9 +114,7 @@ class DepsTest(UnitBase):
             self.assertEqual(self.events("dep"), [])
             plan = {j["name"]: j for ln in st["plan"]["lanes"] for j in ln["jobs"]}
             self.assertEqual(plan["b1"]["deps"], [["pa", "a1"]])
-            j, t = next(iter(self.w.running.values())), time.time()
-            while self.w.alive_job(j) and time.time() - t < 10:
-                time.sleep(0.2)
+            self.wait_exit(self.w, "a1")
             self.hosts.advance(self.m.DEP_MISS_S)
             self.w.tick(qs, False)                          # 先收尾 a1（.done），同一轮里 b1 的依赖就满足了；c1 满时限报找不到、记 dep 事件
             self.assertIn("b1", {j["name"] for j in self.w.running.values()})
@@ -186,20 +197,7 @@ class DepsTest(UnitBase):
                         "s1|true   # gpus=0 est_min=30 after=t0"],
             "c_cpu": ["t0|sleep 5   # gpus=0 est_min=120"],
         }, "pa")
-        # 初始：主机 o1 上 p_fast 预计 16 小时后完、p_done 预计 14 小时后完
-        self.hosts.status("o1",
-                          plan={"t": now, "lanes": [{"project": "pb", "jobs": [
-                              {"name": "p_fast", "t0": now, "t1": now + 16 * 3600},
-                              {"name": "p_done", "t0": now, "t1": now + 14 * 3600},
-                          ]}]},
-                          todo=[{"project": "pb", "jobs": ["p_fast", "p_done"], "deps": {}, "held": None}])
-        # 已 stopped 的旧主机 o_old 留着 20 小时后的旧 plan：不应污染有效主机
-        self.hosts.status("o_old",
-                          plan={"t": now, "lanes": [{"project": "pb", "jobs": [
-                              {"name": "p_fast", "t0": now, "t1": now + 20 * 3600},
-                          ]}]},
-                          todo=[{"project": "pb", "jobs": ["p_fast"], "deps": {}, "held": None}],
-                          stopped=True)
+        self._prepare_dependency_peers(now)
         try:
             self.w.tick(qs, True)
             st1 = json.loads(Path(self.w.p.status).read_text())
@@ -239,6 +237,22 @@ class DepsTest(UnitBase):
                     os.waitpid(j["pid"], 0)
                 except OSError:
                     pass
+
+    def _prepare_dependency_peers(self, now):
+        # 初始：主机 o1 上 p_fast 预计 16 小时后完、p_done 预计 14 小时后完
+        self.hosts.status("o1",
+                          plan={"t": now, "lanes": [{"project": "pb", "jobs": [
+                              {"name": "p_fast", "t0": now, "t1": now + 16 * 3600},
+                              {"name": "p_done", "t0": now, "t1": now + 14 * 3600},
+                          ]}]},
+                          todo=[{"project": "pb", "jobs": ["p_fast", "p_done"], "deps": {}, "held": None}])
+        # 已 stopped 的旧主机 o_old 留着 20 小时后的旧 plan：不应污染有效主机
+        self.hosts.status("o_old",
+                          plan={"t": now, "lanes": [{"project": "pb", "jobs": [
+                              {"name": "p_fast", "t0": now, "t1": now + 20 * 3600},
+                          ]}]},
+                          todo=[{"project": "pb", "jobs": ["p_fast"], "deps": {}, "held": None}],
+                          stopped=True)
 
     def blocked(self, qs, now=None):
         """各清单队首的 dep_block：{任务: (状态, 原因) 或 None}。"""
@@ -378,7 +392,7 @@ class DepsTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
-class PoolListTest(UnitBase):
+class PoolListTest(UnitBase, LargeTest):
     """交给算力池的清单（#24）：worker add --host pool 登记在共享盘 HOME/hosts/pool/shared/（#671 PR4a 起池只用共享队列，池内各台逐行认领）；
     收的清单有限制（不收 --gpus 与成组）；清单还有行在跑时，跑它的主机得能按共享的规矩收尾才收。"""
 
@@ -487,7 +501,7 @@ class PoolListTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
-class SharedBoundaryTest(UnitBase):
+class SharedBoundaryTest(UnitBase, LargeTest):
     """算力池共享队列的逻辑身份与协议边界（#581 PR1）：登记在 hosts/<池伪主机 id>/shared/，旧的扫法（hosts/*/queues）看不到，
     不领这个池的 worker 不当普通清单放行；登记目录表（reg_dirs）把它算一处，查状态目录冲突与搬登记都认得；current 第 6 段 a<N> 与 .verify 标记读得出。"""
 
@@ -576,7 +590,7 @@ class SharedBoundaryTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.WNOHANG")
-class SharedClaimTest(UnitBase):
+class SharedClaimTest(UnitBase, LargeTest):
     """算力池共享队列的逐行认领（#581 PR2）：池内两台（t、o，sched.json 的 pool 都是 a100）在清单短锁里逐行认领同一条共享清单。
     par=N 是全池合计；启动握手没做完、放它的主机已归还且没留退出码的行记待核验（.verify），不自动重跑；
     owner 失联但没归还的行冻结；被显式重试（queue retry --force）收回的行，旧 owner 停下自己那一份、结果作废（attempt 隔离）。"""
@@ -603,19 +617,6 @@ class SharedClaimTest(UnitBase):
     def tick(self, w):
         w.tick(w.registry(), True)
         return json.loads(Path(w.p.status).read_text())
-
-    def wait_gone(self, pid, timeout=10.0):
-        """等真放行的任务进程退出（subprocess 可能已在别处回收了它：那时它已不在）。"""
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                if os.waitpid(pid, os.WNOHANG) != (0, 0):
-                    return
-            except ChildProcessError:
-                if not pid_alive(pid):
-                    return
-            time.sleep(0.02)
-        self.fail("任务进程 %d 没有退出" % pid)
 
     def test_claim_confirm_settle_attempt(self):
         q = dict(self.shared(["j1|true", "j2|true"]), shared="a100", par=1)
@@ -678,7 +679,7 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(locked, ["q.txt"])                                          # 整条清单开跑写 current 也在清单短锁里：转换那一轮不和别的主机的认领互相吞行
         (k, j), = self.w.running.items()
         self.assertEqual((j["name"], j.get("attempt"), bool(j["q"].get("shared"))), ("j1", None, False))
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(self.m.main(["add", q["root"], "jobs/q.txt", "--host", "pool:a100", "--project", "pa"]), 0)   # 在跑的 j1 原地转成共享
         calls, real_settle, real_drop = [], self.m.queue.settle, self.m.queue.drop_current
@@ -706,7 +707,7 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(so["waiting"], [])                                          # 清单在正常跑（j3 等 t 腾出一格）：不是受阻，o 不报等待（#635）
         self.assertEqual([(ln["jobs"], ln["shared"]) for ln in so["todo"]], [(["j3"], "a100")])   # t 认领着的行在 t 的车道里，不进 o 的待跑
         k1 = next(k for k, j in self.w.running.items() if j["name"] == "j1")
-        self.wait_gone(self.w.running[k1]["pid"])                                    # j1 跑完（true）
+        wait_gone(self.w.running[k1]["pid"])                                    # j1 跑完（true）
         self.w.finish(k1)
         self.assertTrue(Path(q["state"], "j1.done").exists())
         self.tick(self.o)                                                            # 腾出一格：o 认领下一行
@@ -737,7 +738,7 @@ class SharedClaimTest(UnitBase):
         self.tick(self.o)
         self.assertEqual(self.o.running, {})                                         # 几台合计 par=2 已满
         k1 = next(k for k, j in self.w.running.items() if j["name"] == "j1")
-        self.wait_gone(self.w.running[k1]["pid"])
+        wait_gone(self.w.running[k1]["pid"])
         self.w.finish(k1)
         self.tick(self.o)
         self.assertEqual([j["name"] for j in self.o.running.values()], ["j3"])
@@ -825,7 +826,7 @@ class SharedClaimTest(UnitBase):
             self.tick(self.w)
         self.assertTrue(j["fenced"])
         self.assertEqual((j["killing"]["by"], j["stopping"]), ("隔离", True))         # 停下本机这一份，免得两次认领同时写输出
-        self.wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
+        wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
         self.tick(self.w)
         self.assertEqual(self.w.running, {})
         self.assertEqual(sorted(p.name for p in Path(q["state"]).glob("j1.*")), [])   # 结果作废：不写标记，本次退出码文件删掉
@@ -846,7 +847,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
         (k, j), = self.w.running.items()
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         Path(q["state"], "current").write_text("j1 0 %s o a2\n" % self.m.now_str())   # 收回后 o 认领了第 2 次
         with mock.patch.object(self.m.queue, "holds", return_value=True), mock.patch.object(self.w, "publish") as pub:
             self.w.finish(k)
@@ -880,7 +881,7 @@ class SharedClaimTest(UnitBase):
         (j2,) = w2.running.values()
         self.assertEqual((j2["name"], j2["pid"], j2["attempt"], j2["fenced"]), ("j1", j["pid"], 1, True))
         self.assertEqual(j2["killing"]["by"], "隔离")
-        self.wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
+        wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
         self.tick(w2)
         self.assertEqual(w2.running, {})
         self.assertEqual(self.cur(q), ["j1 0 o a2"])                                 # o 的那一格不动
@@ -890,7 +891,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
         (k, j), = self.w.running.items()
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         real, calls = self.m.queue.settle, []
 
         def flaky(*a, **kw):
@@ -916,7 +917,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
         (k, j), = self.w.running.items()
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         real = self.m.queue.settle
         with mock.patch.object(self.m.queue, "settle", side_effect=OSError(37, "No locks available")):
             self.w.finish(k)
@@ -940,7 +941,7 @@ class SharedClaimTest(UnitBase):
         self.tick(self.w)
         js = {j["name"]: (k, j) for k, j in self.w.running.items()}
         for _, j in js.values():
-            self.wait_gone(j["pid"])
+            wait_gone(j["pid"])
         keep = [l for l in Path(q["state"], "current").read_text().splitlines() if l.startswith("j2 ")]
         Path(q["state"], "current").write_text("".join(l + "\n" for l in ["j1 0 %s o a2" % self.m.now_str()] + keep))
         with mock.patch.object(self.m.queue, "holds", return_value=True):
@@ -1051,7 +1052,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
         (k, j), = self.w.running.items()
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         with read_eio("j1.a1.rc"):
             self.w.finish(k)
         self.assertIn(k, self.w.running)                                             # 留到下一轮，不当成没有退出码记失败
@@ -1091,7 +1092,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
         (k, j), = self.w.running.items()
-        self.wait_gone(j["pid"])
+        wait_gone(j["pid"])
         real, n = self.m.queue._put_cur, []
 
         def flaky(st, lines):
@@ -1128,7 +1129,7 @@ class SharedClaimTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
-class SharedBacklogTest(UnitBase):
+class SharedBacklogTest(UnitBase, LargeTest):
     """算力池共享清单的推演与负载（#581 PR3）：还没认领的行全池只由一台积压推演机推一次，别的成员只推自己认领的；
     全池 par 按别处认领着的行的预计结束占着；所在主机失联的认领行冻结着照样算“还会跑”（依赖不报找不到）；按主机算的负载不算积压。"""
 
@@ -1315,16 +1316,15 @@ class SharedBacklogTest(UnitBase):
         mt.write_text(f'id = "pa"\nout_dir = "{out}"\n')
         gs = {"hosts": [{"id": "t", "worker_up": True, "status": st}, {"id": "o", "worker_up": True, "status": so}],
               "regs": [{"host": "pool:a100", "queues": [{"root": q["root"], "jobs": "jobs/q.txt", "project": "pa", "pool": "a100", "shared": "a100"}]}]}
-        env = {"LABMON_HOSTS": str(self.d / "hosts.toml"), "LABMON_STATE": str(self.d / "state")}
-        with mock.patch.dict(os.environ, env):
-            cfg = C.lanes_cfg(load(mt), gs, out / ".labmon", now)
-            lq, = [x for x in cfg["queues"] if x["host"] == "pool:a100"]
-            self.assertEqual(lq.get("reg_shared"), "a100")
-            rv = lq["read_via"]
-            raw = P.queue_gpu_queue({"root": q["root"], "jobs": "jobs/q.txt", "me": rv})
-            probes = {h["id"]: ({"t": now, "queues": {lq["id"]: raw} if h["id"] == rv else {}}, None) for h in cfg["hosts"] if not h.get("pool")}
-            probes.update({h["id"]: (None, C.POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})   # 同 collect.collect
-            snap = C.build(cfg, probes, out, glob_snap=gs)
+        isolated(self, hosts_toml=self.d / "hosts.toml")
+        cfg = C.lanes_cfg(load(mt), gs, out / ".labmon", now)
+        lq, = [x for x in cfg["queues"] if x["host"] == "pool:a100"]
+        self.assertEqual(lq.get("reg_shared"), "a100")
+        rv = lq["read_via"]
+        raw = P.queue_gpu_queue({"root": q["root"], "jobs": "jobs/q.txt", "me": rv})
+        probes = {h["id"]: ({"t": now, "queues": {lq["id"]: raw} if h["id"] == rv else {}}, None) for h in cfg["hosts"] if not h.get("pool")}
+        probes.update({h["id"]: (None, C.POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})   # 同 collect.collect
+        snap = C.build(cfg, probes, out, glob_snap=gs)
         ln, = [x for x in snap["lanes"] if x["id"] == lq["id"]]
         self.assertEqual((ln["shared"], ln["par"]), ("a100", 2))
         js = {j["id"]: j for j in snap["jobs"] if j.get("lane") == lq["id"]}
@@ -1340,18 +1340,16 @@ class SharedBacklogTest(UnitBase):
         # 冻结与 queue retry --force 同一门槛（pool.frozen_claim，独立审计 N5）：o 的 worker 刚不在一会儿、探针一轮出错、刚出池都不冻结，
         # 失联满 10 分钟（pool.json 的 down_state）才冻结；看板标了归还的由池内各台代收，也不冻结
         def frozen(**kw):
-            with mock.patch.dict(os.environ, env):
-                if "down" in kw:
-                    ST.save_json(PO.state_file(), {"down_state": {"o": {"fails": 12, "down": "失联满 10 分钟"}} if kw["down"] else {}})
-                snap = C.build(cfg, probes, out, glob_snap=gs)
+            if "down" in kw:
+                ST.save_json(PO.state_file(), {"down_state": {"o": {"fails": 12, "down": "失联满 10 分钟"}} if kw["down"] else {}})
+            snap = C.build(cfg, probes, out, glob_snap=gs)
             return sorted(j["id"] for j in snap["jobs"] if j.get("lane") == lq["id"] and j.get("frozen"))
         gs["hosts"][1]["worker_up"] = False
         self.assertEqual(frozen(), [])
         gs["hosts"][1].update(worker_up=True, error="探针超时", status=dict(so, shared_pools=[]))
         self.assertEqual(frozen(), [])
         self.assertEqual(frozen(down=True), ["j1", "j2"])
-        with mock.patch.dict(os.environ, env):
-            self.assertNotIn("o", PO.live_hosts())                                   # 页面标冻结的，--force 就收得回
+        self.assertNotIn("o", PO.live_hosts())                                   # 页面标冻结的，--force 就收得回
         ht = self.d / "hosts.toml"
         ht.write_text(ht.read_text().replace('id = "o"\n', 'id = "o"\nreturned = "2026-12-01 10:00"\n'))
         self.assertEqual(frozen(), [])
@@ -1391,7 +1389,7 @@ class SharedBacklogTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
-class SharedScaleTest(UnitBase):
+class SharedScaleTest(UnitBase, LargeTest):
     """共享模式的真实规模（#598）：4 台池主机 × 20 条共享清单 × 每条 8 行（百余行积压）、全池几千行用量历史、等满防饿死门槛的屏障。
     以前每台每轮按整份历史逐行扫（每个请求的资源估计、每个任务每种同卡并行数的时长、在跑任务的核数历史），加上屏障在推演每一步重推，
     一轮 tick 在生产上要近 5 分钟，看板 3 分钟不见新状态就当 worker 不在、反复拉起替换。现在历史按同类建一次索引，屏障的预约在只有回填时沿用。"""
@@ -1515,9 +1513,10 @@ class SharedScaleTest(UnitBase):
                 for w in self.ws:
                     w.plan_key = w.durs_key = None      # 每台每轮都重推、重算估时（生产上在跑任务的实测核数一变就是这样）
                     cnt.update(sim=0, bn=0, heap=0, place=0, hint=0, hsim=0, hbs=0, _done=0)
-                    t0 = time.monotonic()
+                    # 衡量本进程的调度计算量，排除并行分片抢占；整例墙钟仍由 LargeTest 限制。
+                    t0 = time.process_time()
                     st = self.tick(w)
-                    out.append((w, st, time.monotonic() - t0, cnt["sim"], cnt["bn"], cnt["heap"], cnt["place"]))
+                    out.append((w, st, time.process_time() - t0, cnt["sim"], cnt["bn"], cnt["heap"], cnt["place"]))
                     self.hints.append((cnt["hint"], cnt["hsim"], cnt["hbs"]))
         return out
 
@@ -1527,7 +1526,7 @@ class SharedScaleTest(UnitBase):
         res = self.measure(rounds=3)[len(self.ws):]
         n = len(res)
         room = [len(json.dumps(x[1].get("shared_room"), separators=(",", ":"))) for x in res]    # 状态里容量快照的体积（字节）
-        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d），place %.0f 次（最多 %d），shared_room %d–%d 字节" % (
+        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 CPU %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d），place %.0f 次（最多 %d），shared_room %d–%d 字节" % (
             type(self).__name__, len(self.ws), self.BORROW, self.GPUS.count(",") + 1, self.LISTS, self.ROWS,
             sum(x[2] for x in res) / n, sum(x[3] for x in res) / n, sum(x[5] for x in res) / n, max(x[5] for x in res),
             sum(x[6] for x in res) / n, max(x[6] for x in res), min(room), max(room))
@@ -1589,7 +1588,7 @@ class SharedScaleBorrowTest(SharedScaleTest):
         self.assertTrue(cut and all(x["next"] is None or x["next"] < cut[0] for x in sb["shared_lists"]))
 
 
-class RegDupTest(UnitBase):
+class RegDupTest(UnitBase, LargeTest):
     """同一条清单登记在两台（#88）：借来的主机还了再借回、自用主机恢复时，旧登记还在那台。两台共享 HOME（fixtures.Hosts）；
     o 的状态是假的（hosts.status），它容器里的任务 PID 在 t 这边看不到（dead_pid）。回来那台不能把 o 手上的任务当中断、删 current、重跑。"""
 
@@ -1653,8 +1652,8 @@ jobs = "jobs/q.txt"
         raw = P.queue_gpu_queue({"root": self.q["root"], "jobs": "jobs/q.txt", "me": "t"})
         self.assertEqual(raw["current"][0]["host"], "o")
         now = time.time()
-        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.d / "none.toml"), "LABMON_STATE": str(self.d / "state")}):
-            snap = C.build(load(mt), {"t": ({"t": now, "queues": {"s": raw}}, None), "o": ({"t": now}, None)}, out)
+        isolated(self)
+        snap = C.build(load(mt), {"t": ({"t": now, "queues": {"s": raw}}, None), "o": ({"t": now}, None)}, out)
         js = {j["id"]: j for j in snap["jobs"]}
         self.assertEqual((js["j1"]["status"], js["j1"].get("host")), ("running", "o"))
         self.assertNotIn("host", js["j2"])
@@ -1895,7 +1894,7 @@ jobs = "jobs/q.txt"
         pid = self.w.running[key]["pid"]
         Path(self.q["state"], "j1.rc").write_text("0\n")
         os.killpg(pid, 9)
-        time.sleep(0.2)
+        wait_gone(pid)
         self.w.tick(self.w.registry(), False)
         self.assertTrue(Path(self.q["state"], "j1.done").exists())
         self.assertFalse(Path(self.q["state"], "j1.failed").exists())
@@ -2011,7 +2010,7 @@ jobs = "jobs/q.txt"
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg/SIGKILL")
-class ParallelListTest(UnitBase):
+class ParallelListTest(UnitBase, LargeTest):
     """清单声明并行数（#147）：`# labmon: par=N` 的清单在一台上最多同时跑 N 行，worker 每轮按清单顺序补到上限（窗口）；current 一行一个在跑的。"""
 
     def lines(self, n, par=3, extra=None):
@@ -2189,11 +2188,12 @@ class ParallelListTest(UnitBase):
         out = io.StringIO()
         with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
             self.assertEqual(self.m.main(["override", "add", "pause", "pa", "--now", "--host", "t"]), 0, out.getvalue())
-        for _ in range(3):
+
+        def stopped():
             self.w.tick(self.w.registry(), False)
-            if not self.w.running:
-                break
-            time.sleep(0.3)
+            return not self.w.running
+
+        self.assertTrue(wait_until(stopped), "暂停后仍有任务在跑")
         self.assertEqual(self.w.running, {})
         self.assertEqual(self.m.read_current(self.q["state"]), [])
         self.assertEqual(sorted(x for x in os.listdir(self.q["state"]) if x.endswith((".done", ".failed"))), [])

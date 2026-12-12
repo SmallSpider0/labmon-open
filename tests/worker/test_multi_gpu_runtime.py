@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fixtures import Hosts, T0, load_worker, usage_row  # noqa: E402
-from worker.helpers import UnitBase  # noqa: E402
+from fixtures import T0, isolated, usage_row  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from worker.helpers import UnitBase, wait_until  # noqa: E402
 
 from labmon import caps as CAPS  # noqa: E402
 from labmon import collect as CL  # noqa: E402
@@ -29,7 +30,7 @@ from labmon.worker import pure as WP  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class MultiGpuRuntimeCoreTest(UnitBase):
+class _FourGpuBase(UnitBase):
     """P0 项 1–4、正文 P1（空卡免爬坡/CFS 回退）与 P1/P2 运行时特性回归测试。"""
 
     def _set_4gpu(self, total=40960.0, free=40960.0):
@@ -44,6 +45,8 @@ class MultiGpuRuntimeCoreTest(UnitBase):
             "disk": [{"path": str(self.hosts.d), "free": 200.0, "total": 500.0}],
         }
 
+
+class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
     def test_p0_1_keepalive_bubble_never_starts_on_assigned_cards(self):
         """项 1 必测：gpus=4 运行中超过 2*KA_CHECK_S 仅 GPU 0 有 compute-app 时，GPU 1–3 绝不起保活；且 ext/整机 excl_hold 均硬排除。"""
         self._set_4gpu()
@@ -193,105 +196,6 @@ class MultiGpuRuntimeCoreTest(UnitBase):
         self.assertEqual([(g["uuid"], g["owner"], g["job"], g["mb"]) for g in got2],
                          [("GPU-c0", "job", "own_mp", 8100.0), ("GPU-c1", "job", "own_mp", 6000.0)])
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 进程组/孤儿信号清理依赖 Linux")
-    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX setsid/killpg 与 SIGKILL 孤儿进程树")
-    def test_p0_4_orphan_rank_cleanup_and_stop_void_escalation_and_ka_protect(self):
-        """项 4：主进程退出后残留抗 SIGTERM 孤儿进程自动 SIGTERM→SIGKILL 清理再按原退出码 finish；stop_job/void_job 升级强杀；保护保活 PGID。"""
-        self._set_4gpu()
-        q, = self.hosts.queues({"mp": ["j_ok|true   # gpus=0"]}, "pa")
-        os.makedirs(q["state"], exist_ok=True)
-        os.makedirs(q["logs"], exist_ok=True)
-        (Path(q["state"]) / "j_ok.rc").write_text("0\n")
-
-        # 起一个新会话（setsid）进程，其子进程先装好 SIGTERM=SIG_IGN 并写就绪文件再让父壳退出，零竞态模拟抗 SIGTERM 孤儿 rank
-        ready_f = Path(self.d) / "orphan_ready"
-        stub_py = (
-            "import os, subprocess, sys, time\n"
-            "rf = sys.argv[1]\n"
-            "child_code = \"import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "pathlib.Path(sys.argv[1]).write_text('ok'); time.sleep(60)\"\n"
-            "p = subprocess.Popen([sys.executable, '-c', child_code, rf])\n"
-            "while not os.path.exists(rf): time.sleep(0.01)\n"
-            "print(p.pid, flush=True)\n"
-        )
-        lead = subprocess.Popen([sys.executable, "-c", stub_py, str(ready_f)], start_new_session=True, stdout=subprocess.PIPE, text=True)
-        child_pid = int(lead.stdout.readline().strip())
-        lead.stdout.close()
-        lead.wait(timeout=5)
-        try:
-            self.w.procs = None
-            j = {
-                "key": q["key"], "kind": "queue", "q": q, "project": "pa", "name": "j_ok",
-                "pid": lead.pid, "t0": self.hosts.now() - 30, "gpus": [], "use": {}, "est": None,
-                "excl": None, "stop": "term",
-            }
-            self.w.running[q["key"]] = j
-            # 第 1 拍 settle：主壳已退但孤儿还在 → 不直接 finish，进入 kind="orphan" 清理并保留 stopping=False
-            with mock.patch.object(self.m, "KILL_GRACE_S", 1.0):
-                self.w.settle([q])
-                self.assertIn(q["key"], self.w.running, "孤儿未清净前绝不可提前 finish")
-                self.assertEqual(j.get("killing", {}).get("kind"), "orphan")
-                self.assertFalse(j.get("stopping"))
-                # 宽限期满：poll_kills 升级 SIGKILL 杀掉抗 SIGTERM 孤儿
-                self.hosts.advance(2.0)
-                self.w.poll_kills(self.hosts.now())
-                for _ in range(30):
-                    if not self.m.is_pid_alive(child_pid, treat_zombie_dead=True):
-                        break
-                    time.sleep(0.05)
-                self.assertFalse(self.m.is_pid_alive(child_pid, treat_zombie_dead=True), "孤儿进程必须被 SIGKILL 清净")
-                # 下一拍 settle：孤儿清净，按原始 rc="0" 正常记 .done 且 usage.jsonl 保留 rc="0"（绝不误标“人工终止”或 rc=None）
-                self.w.settle([q])
-                self.assertNotIn(q["key"], self.w.running)
-                self.assertTrue((Path(q["state"]) / "j_ok.done").exists())
-                self.assertFalse((Path(q["state"]) / "j_ok.failed").exists())
-                usage_rows = [json.loads(line) for line in Path(self.w.p.usage).read_text(encoding="utf-8").splitlines() if line.strip()]
-                self.assertEqual((usage_rows[-1]["rc"], usage_rows[-1]["requeued"]), ("0", False))
-        finally:
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-        # 验证 stop_job(term) 与 void_job 均纳入 begin_kill / poll_kills 宽限升级 SIGKILL，且保护 ka_mine_pgids
-        ka_guard = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
-        try:
-            self.w.ka_mine_by = {0: {"g": ka_guard.pid, "born": 1, "t": self.hosts.now()}}
-            with self.assertRaises(ValueError):
-                self.w.send_signal({"pid": ka_guard.pid, "kind": "queue", "name": "bad"}, signal.SIGTERM)
-            self.assertIsNone(ka_guard.poll())
-
-            # stop_job / void_job 升级强杀验证（确认 SIG_IGN 已生效后再发 SIGTERM → 宽限升级 SIGKILL）
-            for act_kind in ("stop", "void"):
-                p_ig = subprocess.Popen(
-                    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"],
-                    start_new_session=True, stdout=subprocess.PIPE, text=True,
-                )
-                self.assertEqual(p_ig.stdout.readline().strip(), "ready")
-                p_ig.stdout.close()
-                try:
-                    j2 = {"key": "k_" + act_kind, "kind": "queue", "q": q, "project": "pa", "name": "j_" + act_kind,
-                          "pid": p_ig.pid, "t0": self.hosts.now() - 10, "gpus": [], "use": {}, "est": None, "excl": None, "stop": "term"}
-                    self.w.running[j2["key"]] = j2
-                    if act_kind == "stop":
-                        self.w.stop_job(j2)
-                    else:
-                        self.w.void_job(j2, "外部侵入")
-                    self.assertEqual(j2.get("killing", {}).get("kind"), act_kind)
-                    self.assertIsNone(p_ig.poll(), "仅发 SIGTERM 时抗 SIGTERM 进程仍在运行")
-                    self.hosts.advance(self.m.KILL_GRACE_S + 2)
-                    self.w.poll_kills(self.hosts.now())
-                    p_ig.wait(timeout=5)
-                    self.assertNotEqual(p_ig.returncode, 0)
-                finally:
-                    self.w.running.pop("k_" + act_kind, None)
-                    if p_ig.poll() is None:
-                        p_ig.kill()
-                        p_ig.wait(timeout=5)
-        finally:
-            ka_guard.kill()
-            ka_guard.wait(timeout=5)
-
     def test_p1_par_gate_empty_cards_skip_ramp_and_cfs_throttle_isolation(self):
         """正文 P1：4 空卡 par=4 同轮免 60s 爬坡直接铺满；第 5 行拼卡恢复爬坡；其他车道 CFS throttle 不连坐锁死纯空卡。"""
         self._set_4gpu()
@@ -423,25 +327,15 @@ class MultiGpuRuntimeCoreTest(UnitBase):
         # 3) overview 跨机同步白名单 & users 脱敏白名单均含 vram_card_peak
         self.assertIn("vram_card_peak", OV.HIST_ROW_KEYS)
         self.assertIn("vram_card_peak", U._ANON_USE_KEYS)
-        with tempfile.TemporaryDirectory() as td:
-            old_state = os.environ.get("LABMON_STATE")
-            os.environ["LABMON_STATE"] = td
-            try:
-                DB.close_all()
-                OV._keep_usage(Path(td), "h4", [row_new], now, {"GPU-%d" % i: i for i in range(4)})
-                saved = [r for _, r in DB.query_usage(host="h4", since_t=now - 3600)]
-                self.assertEqual(len(saved), 1)
-                self.assertEqual(saved[0].get("vram_card_peak"), 30 * 1024.0)
-                # 跨机同步载荷 _hist_payload（使用真实 host_defaults 上游构造）透传 vram_card_peak
-                pay = OV._hist_payload(CF.host_defaults({"id": "h_solo", "standalone": True}), [{"id": "pa", "lanes": []}], now, {})
-                self.assertIsNotNone(pay)
-                self.assertEqual(pay["rows"][0].get("vram_card_peak"), 30 * 1024.0)
-            finally:
-                DB.close_all()
-                if old_state is None:
-                    os.environ.pop("LABMON_STATE", None)
-                else:
-                    os.environ["LABMON_STATE"] = old_state
+        state = isolated(self) / "state"
+        OV._keep_usage(state, "h4", [row_new], now, {"GPU-%d" % i: i for i in range(4)})
+        saved = [r for _, r in DB.query_usage(host="h4", since_t=now - 3600)]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].get("vram_card_peak"), 30 * 1024.0)
+        # 跨机同步载荷 _hist_payload（使用真实 host_defaults 上游构造）透传 vram_card_peak
+        pay = OV._hist_payload(CF.host_defaults({"id": "h_solo", "standalone": True}), [{"id": "pa", "lanes": []}], now, {})
+        self.assertIsNotNone(pay)
+        self.assertEqual(pay["rows"][0].get("vram_card_peak"), 30 * 1024.0)
 
     def test_p2_9_physical_card_order_and_even_pair_affinity(self):
         """项 9：物理卡序稳定升序；gpus=2 优先 (0,1)/(2,3) 相邻偶对（兼容 4/8 卡）；无偶对时照常放行。"""
@@ -515,7 +409,105 @@ class MultiGpuRuntimeCoreTest(UnitBase):
             self.assertIn("/dev/shm", st_txt)
 
 
-class ProbeAndCollectMultiGpuTest(unittest.TestCase):
+class MultiGpuProcessTest(_FourGpuBase, LargeTest):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 进程组/孤儿信号清理依赖 Linux")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX setsid/killpg 与 SIGKILL 孤儿进程树")
+    def test_p0_4_orphan_rank_cleanup_and_stop_void_escalation_and_ka_protect(self):
+        """项 4：主进程退出后残留抗 SIGTERM 孤儿进程自动 SIGTERM→SIGKILL 清理再按原退出码 finish；stop_job/void_job 升级强杀；保护保活 PGID。"""
+        self._set_4gpu()
+        q, = self.hosts.queues({"mp": ["j_ok|true   # gpus=0"]}, "pa")
+        os.makedirs(q["state"], exist_ok=True)
+        os.makedirs(q["logs"], exist_ok=True)
+        (Path(q["state"]) / "j_ok.rc").write_text("0\n")
+
+        # 子进程装好 SIG_IGN 后通过管道报告就绪，再让会话首进程退出，模拟抗 SIGTERM 孤儿。
+        child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "print(os.getpid(), flush=True); time.sleep(60)")
+        stub_py = (
+            "import subprocess, sys\n"
+            "p = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE, text=True)\n"
+            "print(p.stdout.readline().strip(), flush=True)\n"
+        )
+        lead = subprocess.Popen([sys.executable, "-c", stub_py, child], start_new_session=True, stdout=subprocess.PIPE, text=True)
+        child_pid = int(lead.stdout.readline().strip())
+        lead.stdout.close()
+        lead.wait(timeout=5)
+        try:
+            self.w.procs = None
+            j = {
+                "key": q["key"], "kind": "queue", "q": q, "project": "pa", "name": "j_ok",
+                "pid": lead.pid, "t0": self.hosts.now() - 30, "gpus": [], "use": {}, "est": None,
+                "excl": None, "stop": "term",
+            }
+            self.w.running[q["key"]] = j
+            # 第 1 拍 settle：主壳已退但孤儿还在 → 不直接 finish，进入 kind="orphan" 清理并保留 stopping=False
+            with mock.patch.object(self.m, "KILL_GRACE_S", 1.0):
+                self.w.settle([q])
+                self.assertIn(q["key"], self.w.running, "孤儿未清净前绝不可提前 finish")
+                self.assertEqual(j.get("killing", {}).get("kind"), "orphan")
+                self.assertFalse(j.get("stopping"))
+                # 宽限期满：poll_kills 升级 SIGKILL 杀掉抗 SIGTERM 孤儿
+                self.hosts.advance(2.0)
+                self.w.poll_kills(self.hosts.now())
+                self.assertTrue(wait_until(lambda: not self.m.is_pid_alive(child_pid, treat_zombie_dead=True), 5))
+                self.assertFalse(self.m.is_pid_alive(child_pid, treat_zombie_dead=True), "孤儿进程必须被 SIGKILL 清净")
+                # 下一拍 settle：孤儿清净，按原始 rc="0" 正常记 .done 且 usage.jsonl 保留 rc="0"（绝不误标“人工终止”或 rc=None）
+                self.w.settle([q])
+                self.assertNotIn(q["key"], self.w.running)
+                self.assertTrue((Path(q["state"]) / "j_ok.done").exists())
+                self.assertFalse((Path(q["state"]) / "j_ok.failed").exists())
+                usage_rows = [json.loads(line) for line in Path(self.w.p.usage).read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual((usage_rows[-1]["rc"], usage_rows[-1]["requeued"]), ("0", False))
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        self._assert_stop_void_protect_keepalive(q)
+
+    def _assert_stop_void_protect_keepalive(self, q):
+        # 验证 stop_job(term) 与 void_job 均纳入 begin_kill / poll_kills 宽限升级 SIGKILL，且保护 ka_mine_pgids
+        ka_guard = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            self.w.ka_mine_by = {0: {"g": ka_guard.pid, "born": 1, "t": self.hosts.now()}}
+            with self.assertRaises(ValueError):
+                self.w.send_signal({"pid": ka_guard.pid, "kind": "queue", "name": "bad"}, signal.SIGTERM)
+            self.assertIsNone(ka_guard.poll())
+
+            # stop_job / void_job 升级强杀验证（确认 SIG_IGN 已生效后再发 SIGTERM → 宽限升级 SIGKILL）
+            for act_kind in ("stop", "void"):
+                p_ig = subprocess.Popen(
+                    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"],
+                    start_new_session=True, stdout=subprocess.PIPE, text=True,
+                )
+                self.assertEqual(p_ig.stdout.readline().strip(), "ready")
+                p_ig.stdout.close()
+                try:
+                    j2 = {"key": "k_" + act_kind, "kind": "queue", "q": q, "project": "pa", "name": "j_" + act_kind,
+                          "pid": p_ig.pid, "t0": self.hosts.now() - 10, "gpus": [], "use": {}, "est": None, "excl": None, "stop": "term"}
+                    self.w.running[j2["key"]] = j2
+                    if act_kind == "stop":
+                        self.w.stop_job(j2)
+                    else:
+                        self.w.void_job(j2, "外部侵入")
+                    self.assertEqual(j2.get("killing", {}).get("kind"), act_kind)
+                    self.assertIsNone(p_ig.poll(), "仅发 SIGTERM 时抗 SIGTERM 进程仍在运行")
+                    self.hosts.advance(self.m.KILL_GRACE_S + 2)
+                    self.w.poll_kills(self.hosts.now())
+                    p_ig.wait(timeout=5)
+                    self.assertNotEqual(p_ig.returncode, 0)
+                finally:
+                    self.w.running.pop("k_" + act_kind, None)
+                    if p_ig.poll() is None:
+                        p_ig.kill()
+                        p_ig.wait(timeout=5)
+        finally:
+            ka_guard.kill()
+            ka_guard.wait(timeout=5)
+
+
+class ProbeAndCollectMultiGpuTest(SmallTest):
     """项 5（probe.py gpu_uuid + collect.py 按任务绑定卡集合 gpu_idle）与项 8c（_shared_view 降档 nofit）。"""
 
     def test_probe_gpus_parses_uuid_and_gpu_uuid_with_legacy_compat(self):
@@ -593,6 +585,9 @@ class ProbeAndCollectMultiGpuTest(unittest.TestCase):
         CL._host_alerts(cfg, snap1, {}, hist1, {"hosts": [{"id": "h1", "status": {"info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": []}}]}, now)
         self.assertTrue(any(a["key"].startswith("gpu_idle:h1:") for a in snap1["alerts"]), snap1["alerts"])
 
+        self._assert_per_card_history(now)
+
+    def _assert_per_card_history(self, now):
         # 对照 D：历史防抖与压实按逐卡保真（卡 0 始终忙，卡 1 出现瞬时活跃脉冲不被吞）
         h_prev = [{"t": now - 10, "host": "h4", "ok": True, "busy": [80.0, 0.0, 0.0, 0.0]}]
         r_pulse = {"t": now, "host": "h4", "ok": True, "busy": [80.0, 40.0, 0.0, 0.0]}
@@ -616,7 +611,7 @@ class ProbeAndCollectMultiGpuTest(unittest.TestCase):
         self.assertEqual(agg["wait"], w_4gpu["why"])
 
 
-class HeterogeneousPoolEndToEndTest(UnitBase):
+class HeterogeneousPoolEndToEndTest(UnitBase, MediumTest):
     """Comment #1 + #2 必测：4 卡 + 2 卡 + 1 卡同池异构混排、单卡反碎片（三处一致）、1 卡零回归与性能/体积回归。"""
 
     def _view(self, *cards, jobs=()):
@@ -705,7 +700,6 @@ class HeterogeneousPoolEndToEndTest(UnitBase):
 
     def test_4_2_1_fit_list_prefers_fewer_gpu_host(self):
         """扩车道评估 fit_list：4 卡机 + 1 卡机同时空闲时，分单卡任务优先落 1 卡机，不打碎 4 卡机。"""
-        now = self.hosts.now()
         q, = self.hosts.queues({"fl": ["j1|true   # gpus=1 vram=10 est_min=30"]}, "pa")
         os.makedirs(q["state"], exist_ok=True)
         for hid, ng in (("a_4gpu", 4), ("z_1gpu", 1)):
@@ -741,9 +735,9 @@ class HeterogeneousPoolEndToEndTest(UnitBase):
             {"key": "q1", "project": "pc", "par": 4, "since": T + 2, "run": [], "hosts": ["h4", "h2", "h1a", "h1b"],
              "jobs": [self._row("s%d" % i, 15, ngpu=1, vram=10) for i in range(40)]},
         ]
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         out, stuck = self.m.backlog_sched(T, lists, views, {}, self.m.POLICY)
-        dt = time.perf_counter() - t0
+        dt = time.process_time() - t0
         self.assertEqual(stuck, {})
         self.assertEqual(len(out), 56)
         self.assertLess(dt, 3.0, f"4+2+1 混池 56 任务推演耗时异常：{dt:.3f}s")
@@ -751,7 +745,7 @@ class HeterogeneousPoolEndToEndTest(UnitBase):
         self.assertLess(zbytes, 512 * 1024, f"worker zipapp 超出 512 KiB 上限：{zbytes}")
 
 
-class PreReviewSweepRegressionTest(UnitBase):
+class PreReviewSweepRegressionTest(UnitBase, SmallTest):
     """独立双预审（#107 + #108）清盘回归测试：覆盖全部 12 类边界缺陷，每条在修复前均必败。"""
 
     def _set_cards(self, specs):
@@ -1152,82 +1146,39 @@ class PreReviewSweepRegressionTest(UnitBase):
             self.assertIsNone(self.w.par_gate(r_b1, now)[0])
             self.assertIn("限流", self.w.par_gate(r_b1, now)[1])
 
-            # 3) #115 回归：4 卡机（GPU 0 忙、GPU 1 有 600MB non-busy unacct 底噪、GPU 2-3 全空），par=4 限流期内
-            #    g1(1m)/g2(30m)/g3(30m) 在 t=0 铺满卡 1/2/3；t=+60s g1 完赛腾出卡 1 时，g4 须立即续落卡 1（不被负 base_slots 吃掉拖到 +600s）
-            self._set_cards([(40960, 40960), (40960, 40360), (40960, 40960), (40960, 40960)])
-            self.w.other["vram"] = {"GPU-r1": 600.0}
-            self.w.other["unacct"] = {"GPU-r1": {"mb": 600.0, "deduct": 600.0, "busy": False, "why": "桌面底噪"}}
-            q4 = dict(self.hosts.queues({"c4": [
-                "# labmon: par=4",
-                "g0|x   # vram=10 est_min=30",
-                "g1|x   # vram=10 est_min=1",
-                "g2|x   # vram=10 est_min=30",
-                "g3|x   # vram=10 est_min=30",
-                "g4|x   # vram=10 est_min=30",
-            ]}, "pa")[0], par=4)
-            os.makedirs(q4["state"], exist_ok=True)
-            self.w.qlists[q4["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q4)])
-            k_g0 = self.m.run_key(q4, "g0")
-            self.w.running = {
-                k_g0: {"key": k_g0, "kind": "queue", "q": q4, "project": "pa", "name": "g0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
-                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 31},
-            }
-            self.w.plan_key = None
-            r_g1 = self.m.queue_req(q4, self.m.job_of("g1", "x   # vram=10 est_min=1"))
-            self.assertEqual(self.w.par_gate(r_g1, now), ([1, 2, 3], None))
-            self.w.forecast([q4], [], {}, now, self.m.POLICY)
-            jobs4 = {j["name"]: j for ln in self.w.plan["lanes"] if ln["root"] == q4["root"] for j in ln["jobs"]}
-            for nm in ("g1", "g2", "g3"):
-                self.assertLessEqual(jobs4[nm]["t0"], now + 1, f"{nm} 应立落含 non-busy 底噪的纯空卡：{jobs4}")
-            self.assertEqual(sorted(jobs4[nm]["gpus"][0] for nm in ("g1", "g2", "g3")), [1, 2, 3])
-            self.assertLessEqual(jobs4["g4"]["t0"], now + 62, f"g1 60s 结束腾出纯空卡后 g4 必须立续，绝不可拖到 +600s：{jobs4['g4']}")
-            self.assertEqual(jobs4["g4"]["gpus"], jobs4["g1"]["gpus"])
+            self._assert_empty_card_reused(now)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 隔离 /proc 僵尸进程组回归依赖 Linux")
-    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX fork/killpg 僵尸进程组")
-    def test_osutil_is_pgrp_alive_isolated_proc_excludes_zombie_group(self):
-        """PR #900 R2 P2-1（切面 A）：LABMON_PROC 指向不存在的隔离目录（如 no_host）时，纯僵尸进程组绝不可误判存活；真实活孤儿仍判活。"""
-        # 构造未 wait 回收的纯僵尸进程组（start_new_session=True，子进程立刻退出成为本进程未回收僵尸）
-        z = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
-        try:
-            for _ in range(50):
-                if self.m.osutil.is_pid_zombie(z.pid):
-                    break
-                time.sleep(0.02)
-            self.assertTrue(self.m.osutil.is_pid_zombie(z.pid), "子进程应进入僵尸态")
-            os.killpg(z.pid, 0)  # 内核进程组仍因僵尸未回收而存在
-            # 1) 正常 /proc：纯僵尸组判死
-            with mock.patch.dict(os.environ, {"LABMON_PROC": "/proc"}):
-                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid))
-            # 2) 隔离目录（不存在，同 fixtures.no_host()）：纯僵尸组同样必须判死，不得卡死 settle/adopt
-            missing_proc = str(self.hosts.d / "noproc_missing")
-            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
-                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid), "隔离 LABMON_PROC 下纯僵尸进程组绝不可误判存活")
-        finally:
-            z.wait(timeout=5)
-
-        # 3) 对照：组长退出变僵尸但同 pgid 仍有活着的孤儿成员 → 即使在隔离 LABMON_PROC 下也必须判活！
-        lead = subprocess.Popen(
-            [sys.executable, "-c",
-             "import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); print(c.pid, flush=True)"],
-            start_new_session=True, stdout=subprocess.PIPE, text=True,
-        )
-        child_pid = int(lead.stdout.readline().strip())
-        lead.stdout.close()
-        try:
-            for _ in range(50):
-                if self.m.osutil.is_pid_zombie(lead.pid):
-                    break
-                time.sleep(0.02)
-            missing_proc = str(self.hosts.d / "noproc_missing")
-            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
-                self.assertTrue(self.m.osutil.is_pgrp_alive(lead.pid), "同 pgid 仍有活孤儿时必须判活")
-        finally:
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except OSError:
-                pass
-            lead.wait(timeout=5)
+    def _assert_empty_card_reused(self, now):
+        # 3) #115 回归：4 卡机（GPU 0 忙、GPU 1 有 600MB non-busy unacct 底噪、GPU 2-3 全空），par=4 限流期内
+        #    g1(1m)/g2(30m)/g3(30m) 在 t=0 铺满卡 1/2/3；t=+60s g1 完赛腾出卡 1 时，g4 须立即续落卡 1（不被负 base_slots 吃掉拖到 +600s）
+        self._set_cards([(40960, 40960), (40960, 40360), (40960, 40960), (40960, 40960)])
+        self.w.other["vram"] = {"GPU-r1": 600.0}
+        self.w.other["unacct"] = {"GPU-r1": {"mb": 600.0, "deduct": 600.0, "busy": False, "why": "桌面底噪"}}
+        q4 = dict(self.hosts.queues({"c4": [
+            "# labmon: par=4",
+            "g0|x   # vram=10 est_min=30",
+            "g1|x   # vram=10 est_min=1",
+            "g2|x   # vram=10 est_min=30",
+            "g3|x   # vram=10 est_min=30",
+            "g4|x   # vram=10 est_min=30",
+        ]}, "pa")[0], par=4)
+        os.makedirs(q4["state"], exist_ok=True)
+        self.w.qlists[q4["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q4)])
+        k_g0 = self.m.run_key(q4, "g0")
+        self.w.running = {
+            k_g0: {"key": k_g0, "kind": "queue", "q": q4, "project": "pa", "name": "g0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 31},
+        }
+        self.w.plan_key = None
+        r_g1 = self.m.queue_req(q4, self.m.job_of("g1", "x   # vram=10 est_min=1"))
+        self.assertEqual(self.w.par_gate(r_g1, now), ([1, 2, 3], None))
+        self.w.forecast([q4], [], {}, now, self.m.POLICY)
+        jobs4 = {j["name"]: j for ln in self.w.plan["lanes"] if ln["root"] == q4["root"] for j in ln["jobs"]}
+        for nm in ("g1", "g2", "g3"):
+            self.assertLessEqual(jobs4[nm]["t0"], now + 1, f"{nm} 应立落含 non-busy 底噪的纯空卡：{jobs4}")
+        self.assertEqual(sorted(jobs4[nm]["gpus"][0] for nm in ("g1", "g2", "g3")), [1, 2, 3])
+        self.assertLessEqual(jobs4["g4"]["t0"], now + 62, f"g1 60s 结束腾出纯空卡后 g4 必须立续，绝不可拖到 +600s：{jobs4['g4']}")
+        self.assertEqual(jobs4["g4"]["gpus"], jobs4["g1"]["gpus"])
 
     def test_collect_same_name_jobs_across_lists_isolated_state_and_alerts(self):
         """PR #900 R2 P2-2（切面 B）：同机两条清单运行同名任务同秒启动（一者 postprocess/挂起、另一者 running 低载）绝不串台覆盖。"""
@@ -1389,43 +1340,49 @@ class PreReviewSweepRegressionTest(UnitBase):
             self.assertEqual(j1_c["gpus"], [1])
             self.assertLessEqual(j1_c["t0"], now20 + 1)
 
-            # 4) 仅含 cards[].other 且未预填 ext_busy 的原始快照：idle_gpu_cards(S) 与 idle_gpu_cards(sim_snapshot(S)) 恒一致
-            raw_s = {
-                "cards": [
-                    {"i": 0, "uuid": "GPU-r0", "total": 40960.0, "free": 30960.0, "other": 10000.0, "keep": 0.0, "ka": False},
-                    {"i": 1, "uuid": "GPU-r1", "total": 40960.0, "free": 40960.0, "other": 0.0, "keep": 0.0, "ka": False},
-                ],
-                "jobs": [], "ext": [], "gp": [], "holds": {}, "gholds": {}, "owner": set(), "unacct": set(), "unacct_info": {},
-            }
-            self.assertEqual(self.m.idle_gpu_cards(raw_s, min_cards=2), [1])
-            self.assertEqual(self.m.idle_gpu_cards(self.m.sim_snapshot(raw_s, None), min_cards=2), [1])
+            self._assert_raw_snapshot_external_load()
 
-            # 5) 在跑卡（两卡皆在跑，idle_gpu_cards==[]）上 60s 后腾空的 GPU 0 落入 owner="other", mb=0 外部进程时，
-            #    plan_key 必须经 gpar_ext_busy 当轮失效，把原本 +60s 接盘的 j1 延后至 GPAR_TRANSIENT_S 后
-            now30 = self.hosts.advance(10.0)
-            q_pb = self.hosts.queues({"pb_short": ["other_x|x   # vram=10 est_min=1"]}, "pb")[0]
-            os.makedirs(q_pb["state"], exist_ok=True)
-            k_pb = self.m.run_key(q_pb, "other_x")
-            self.w.running = {
-                k_pb: {"key": k_pb, "kind": "queue", "q": q_pb, "project": "pb", "name": "other_x", "t0": now30, "est_min": 1.0, "ngpu": 1,
-                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 62},
-                k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now30 - 60, "est_min": 30.0, "ngpu": 1,
-                       "gpus": ["GPU-r1"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 61},
-            }
-            self.w.gp = []
-            self.w.plan_key = None
-            self.w.forecast([q], [], {}, now30, self.m.POLICY)
-            k3 = self.w.plan_key
-            j1_d = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
-            self.assertLess(j1_d["t0"] - now30, 120, f"pb 任务 60s 结束后应触发动态空卡豁免：{j1_d}")
+            self._assert_external_process_on_busy_card(k_j0, q)
 
-            now40 = self.hosts.advance(10.0)
-            self.w.gp = [{"hpid": 8889, "uuid": "GPU-r0", "mb": 0.0, "owner": "other"}]
-            self.w.forecast([q], [], {}, now40, self.m.POLICY)
-            self.assertNotEqual(self.w.plan_key, k3, "在跑卡上出现零显存外部进程必须使 plan_key 失效当轮重推")
-            j1_e = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
-            self.assertGreaterEqual(j1_e["t0"], now40 + self.m.GPAR_TRANSIENT_S - 1,
-                                    f"在跑卡 GPU 0 有 mb=0 外部进程时，pb 结束后不可误触发空卡豁免：{j1_e}")
+    def _assert_raw_snapshot_external_load(self):
+        # 4) 仅含 cards[].other 且未预填 ext_busy 的原始快照：idle_gpu_cards(S) 与 idle_gpu_cards(sim_snapshot(S)) 恒一致
+        raw_s = {
+            "cards": [
+                {"i": 0, "uuid": "GPU-r0", "total": 40960.0, "free": 30960.0, "other": 10000.0, "keep": 0.0, "ka": False},
+                {"i": 1, "uuid": "GPU-r1", "total": 40960.0, "free": 40960.0, "other": 0.0, "keep": 0.0, "ka": False},
+            ],
+            "jobs": [], "ext": [], "gp": [], "holds": {}, "gholds": {}, "owner": set(), "unacct": set(), "unacct_info": {},
+        }
+        self.assertEqual(self.m.idle_gpu_cards(raw_s, min_cards=2), [1])
+        self.assertEqual(self.m.idle_gpu_cards(self.m.sim_snapshot(raw_s, None), min_cards=2), [1])
+
+    def _assert_external_process_on_busy_card(self, k_j0, q):
+        # 5) 在跑卡（两卡皆在跑，idle_gpu_cards==[]）上 60s 后腾空的 GPU 0 落入 owner="other", mb=0 外部进程时，
+        #    plan_key 必须经 gpar_ext_busy 当轮失效，把原本 +60s 接盘的 j1 延后至 GPAR_TRANSIENT_S 后
+        now30 = self.hosts.advance(10.0)
+        q_pb = self.hosts.queues({"pb_short": ["other_x|x   # vram=10 est_min=1"]}, "pb")[0]
+        os.makedirs(q_pb["state"], exist_ok=True)
+        k_pb = self.m.run_key(q_pb, "other_x")
+        self.w.running = {
+            k_pb: {"key": k_pb, "kind": "queue", "q": q_pb, "project": "pb", "name": "other_x", "t0": now30, "est_min": 1.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 62},
+            k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now30 - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r1"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 61},
+        }
+        self.w.gp = []
+        self.w.plan_key = None
+        self.w.forecast([q], [], {}, now30, self.m.POLICY)
+        k3 = self.w.plan_key
+        j1_d = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+        self.assertLess(j1_d["t0"] - now30, 120, f"pb 任务 60s 结束后应触发动态空卡豁免：{j1_d}")
+
+        now40 = self.hosts.advance(10.0)
+        self.w.gp = [{"hpid": 8889, "uuid": "GPU-r0", "mb": 0.0, "owner": "other"}]
+        self.w.forecast([q], [], {}, now40, self.m.POLICY)
+        self.assertNotEqual(self.w.plan_key, k3, "在跑卡上出现零显存外部进程必须使 plan_key 失效当轮重推")
+        j1_e = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+        self.assertGreaterEqual(j1_e["t0"], now40 + self.m.GPAR_TRANSIENT_S - 1,
+                                f"在跑卡 GPU 0 有 mb=0 外部进程时，pb 结束后不可误触发空卡豁免：{j1_e}")
 
     def test_slot_reqs_upgrade_adopt_preserves_legacy_excl_none_and_avoids_void(self):
         """PR #900 R4 P1-2（模式 B）：升级接管旧版已放行的 excl=None 双卡单元时严格保留 excl=None 不被 void_check 误杀；未放行新申请仍默认 excl='gpu'。"""
@@ -1469,6 +1426,9 @@ class PreReviewSweepRegressionTest(UnitBase):
                 w2.void_check([j_old, peer_job], {id(j_old): {"GPU-r0", "GPU-r1"}, id(peer_job): {"GPU-r0"}}, [], None)
         self.assertEqual(void_calls, [], f"接管的 excl=None 旧双卡单元绝不可被 void_check 误杀：{void_calls}")
 
+        self._assert_slot_grant_exclusivity(now, rid_old)
+
+    def _assert_slot_grant_exclusivity(self, now, rid_old):
         # 4) 衍生保护：即使 status.json 丢失（prev 为空），旧 worker 放行（.ok 无 excl 键）的 excl=None 单元也保留 excl=None；
         #    而新版 grant() 写入 .ok 带 "excl": "gpu" 时，丢了 status.json 仍精准还原 excl="gpu"
         w3 = self.hosts.worker("t")
@@ -1549,26 +1509,29 @@ class PreReviewSweepRegressionTest(UnitBase):
                 self.assertGreaterEqual(by_name[blocked_nm]["t0"], now + self.m.GPAR_TRANSIENT_S - 1,
                                         f"{blocked_nm} 限流期不可提前误放：{by_name[blocked_nm]}")
 
-            # 3) 多空卡且 par=2 上限：4 卡机 3 张空卡但 par=2 仅剩 1 格，绝不可超 par 放两张卡
-            self._set_cards([(40960, 40960)] * 4)
-            q2 = dict(self.hosts.queues({"mix_par2": [
-                "# labmon: par=2",
-                "a0|x   # vram=10 est_min=30",
-                "a1|x   # gpus=1 vram=10 est_min=20",
-                "a2|x   # gpus=1 vram=10 est_min=20",
-            ]}, "pa")[0], par=2)
-            os.makedirs(q2["state"], exist_ok=True)
-            self.w.qlists[q2["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q2)])
-            k_a0 = self.m.run_key(q2, "a0")
-            self.w.running = {
-                k_a0: {"key": k_a0, "kind": "queue", "q": q2, "project": "pa", "name": "a0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
-                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 82},
-            }
-            self.w.plan_key = None
-            self.w.forecast([q2], [], {}, now, self.m.POLICY)
-            by_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
-            self.assertLessEqual(by_a["a1"]["t0"], now + 1)
-            self.assertGreaterEqual(by_a["a2"]["t0"], now + 20 * 60 - 60, f"par=2 上限不可突破：{by_a}")
+            self._assert_empty_cards_respect_par(now)
+
+    def _assert_empty_cards_respect_par(self, now):
+        # 3) 多空卡且 par=2 上限：4 卡机 3 张空卡但 par=2 仅剩 1 格，绝不可超 par 放两张卡
+        self._set_cards([(40960, 40960)] * 4)
+        q2 = dict(self.hosts.queues({"mix_par2": [
+            "# labmon: par=2",
+            "a0|x   # vram=10 est_min=30",
+            "a1|x   # gpus=1 vram=10 est_min=20",
+            "a2|x   # gpus=1 vram=10 est_min=20",
+        ]}, "pa")[0], par=2)
+        os.makedirs(q2["state"], exist_ok=True)
+        self.w.qlists[q2["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q2)])
+        k_a0 = self.m.run_key(q2, "a0")
+        self.w.running = {
+            k_a0: {"key": k_a0, "kind": "queue", "q": q2, "project": "pa", "name": "a0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 82},
+        }
+        self.w.plan_key = None
+        self.w.forecast([q2], [], {}, now, self.m.POLICY)
+        by_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+        self.assertLessEqual(by_a["a1"]["t0"], now + 1)
+        self.assertGreaterEqual(by_a["a2"]["t0"], now + 20 * 60 - 60, f"par=2 上限不可突破：{by_a}")
 
     def test_unified_arm_kill_contract_across_begin_stop_void_and_orphan(self):
         """PR #900 R5 P1（4850451684）：begin_kill（kill/orphan）、stop_job（stop）与 void_job（void）全部经唯一 _arm_kill 登记一致契约。"""
@@ -1647,6 +1610,48 @@ class PreReviewSweepRegressionTest(UnitBase):
             self.hosts.advance(step_s)
             self.w.keepalive([])
             self.assertEqual(started_calls, [[1]], f"busy=True 活跃外部占卡必须阻断 GPU 0 保活：{started_calls}")
+
+
+class ProcessGroupTest(UnitBase, LargeTest):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 隔离 /proc 僵尸进程组回归依赖 Linux")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX fork/killpg 僵尸进程组")
+    def test_osutil_is_pgrp_alive_isolated_proc_excludes_zombie_group(self):
+        """PR #900 R2 P2-1（切面 A）：LABMON_PROC 指向不存在的隔离目录（如 no_host）时，纯僵尸进程组绝不可误判存活；真实活孤儿仍判活。"""
+        # 构造未 wait 回收的纯僵尸进程组（start_new_session=True，子进程立刻退出成为本进程未回收僵尸）
+        z = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        try:
+            self.assertTrue(wait_until(lambda: self.m.osutil.is_pid_zombie(z.pid), 5), "等待僵尸态超时")
+            self.assertTrue(self.m.osutil.is_pid_zombie(z.pid), "子进程应进入僵尸态")
+            os.killpg(z.pid, 0)  # 内核进程组仍因僵尸未回收而存在
+            # 1) 正常 /proc：纯僵尸组判死
+            with mock.patch.dict(os.environ, {"LABMON_PROC": "/proc"}):
+                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid))
+            # 2) 隔离目录（不存在，同 fixtures.no_host()）：纯僵尸组同样必须判死，不得卡死 settle/adopt
+            missing_proc = str(self.hosts.d / "noproc_missing")
+            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
+                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid), "隔离 LABMON_PROC 下纯僵尸进程组绝不可误判存活")
+        finally:
+            z.wait(timeout=5)
+
+        # 3) 对照：组长退出变僵尸但同 pgid 仍有活着的孤儿成员 → 即使在隔离 LABMON_PROC 下也必须判活！
+        lead = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); print(c.pid, flush=True)"],
+            start_new_session=True, stdout=subprocess.PIPE, text=True,
+        )
+        child_pid = int(lead.stdout.readline().strip())
+        lead.stdout.close()
+        try:
+            self.assertTrue(wait_until(lambda: self.m.osutil.is_pid_zombie(lead.pid), 5), "等待僵尸态超时")
+            missing_proc = str(self.hosts.d / "noproc_missing")
+            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
+                self.assertTrue(self.m.osutil.is_pgrp_alive(lead.pid), "同 pgid 仍有活孤儿时必须判活")
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            lead.wait(timeout=5)
 
 
 if __name__ == "__main__":
