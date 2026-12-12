@@ -324,7 +324,7 @@ class FleetLogicTest(_FleetFixture, SmallTest):
         self.assertIn("再点一次续租会克隆重开", FO._note("renew", a, "AA", {"stop_sent": True, "stopped": True}))
         self.assertIn("不要再续租，免得重复开", FO._note("renew", a, "AA", {"stopped": True, "submit_sent": True}))
         self.assertIn("「开保活」；不要再续租，否则会把新作业又停掉", FO._note("renew", a, "AA", {"submit_sent": True, "up": True}))
-        self.assertIn("「继续」", FO._note("renew", m, "29", {"up": True}))
+        self.assertIn("「继续恢复」", FO._note("renew", m, "29", {"up": True}))
         b_lent = {**a, "borrow_since": "2026-11-06 10:00"}
         note_lent = FO._note("renew", b_lent, "AA", {"up": True})
         self.assertIn("下一轮采集会自动拉起 worker", note_lent)

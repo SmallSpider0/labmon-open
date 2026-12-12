@@ -149,6 +149,9 @@ class FleetSafetyTest(SmallTest):
         self.assertIn("worker 拉起失败", self._run("a", "ka")["error"])
         self.assertEqual(FO.boot()["a"]["pending_ka"], marker)
         self.assertIn("a", R.state()["renewing"])
+        FO.dismiss()
+        self.assertFalse(FO.op())
+        FO._check_start("ka", self.cfg, ["a"], {})
         self.worker.return_value = (0, "")
         self.assertFalse(self._run("a", "ka").get("error"))
         self.assertEqual(self.worker.call_count, 3)
@@ -158,6 +161,183 @@ class FleetSafetyTest(SmallTest):
         self.assertEqual(R.state()["res"]["a"]["state"], "held")
         self.assertFalse(R.state()["wakes"])
         self.assertTrue(all(c.args[:2] == ("add", "drain") for c in self.ovr.call_args_list))
+
+    def _promote(self) -> None:
+        # 历史配置里常驻主机与平台登记异名，按地址、端口关联。
+        write_atomic(self.path, HOSTS.split("borrow_since")[0] + """
+[[hosts]]
+id = "resident"
+ssh = "root@198.51.100.27"
+port = 15002
+worker = "auto"
+""")
+        self.cfg = F.conf()
+
+    def _failed_managed(self, sid: str, hid: str) -> dict:
+        self._stopped(sid)
+        self.worker.return_value = (1, "失败")
+        self.assertIn("worker 拉起失败", self._run(sid)["error"])
+        FO.dismiss()
+        self.assertFalse(FO.op())
+        self.assertTrue(FO.view(self.cfg)["boot"][sid]["needs_ka"])
+        self.worker.return_value = (0, "")
+        h = next(x for x in C.active_hosts() if x["id"] == hid)
+        self.assertTrue(C.is_scm_managed_host(h))
+        self.assertTrue(C.is_scm_managed_host(host_entry(h)))
+        return h
+
+    def test_promoted_continue_after_dismiss(self) -> None:
+        self._promote()
+        self._failed_managed("b", "resident")
+        FO._check_start("ka", self.cfg, ["b"], {})
+        self.assertFalse(self._run("b", "ka").get("error"))
+        self.worker.assert_called_with("resident")
+        self.assertNotIn("pending_ka", FO.boot()["b"])
+        self.assertNotIn("resident", R.state()["renewing"])
+        self.assertIn("resident", R.state()["done"])
+
+    def test_collect_relaunch_preserves_held_before_worker(self) -> None:
+        self._promote()
+        for sid, hid in (("a", "a"), ("b", "resident")):
+            with self.subTest(sid=sid):
+                loss = {"fatal": ["train"], "dirs": ["/tmp/data"]}
+                R._update(lambda st: st["res"].update({hid: {"state": "held", "mode": "drain", "loss": loss}}))
+                h = self._failed_managed(sid, hid)
+                calls = []
+
+                def override(action, kind, host, *args):
+                    calls.append((action, kind, host))
+                    return 0
+
+                with patch.object(R, "_ovr", override):
+                    O.relaunch({"hosts": [host_entry(h)]}, lambda host: (calls.append(host) or (0, "")))
+                self.assertEqual(calls, [("add", "drain", hid), hid])
+                self.assertNotIn("pending_ka", FO.boot()[sid])
+                self.assertNotIn(hid, R.state()["renewing"])
+                self.assertEqual(R.state()["res"][hid]["state"], "held")
+                self.assertEqual(R.state()["res"][hid]["loss"], loss)
+                self.assertFalse(R.state()["wakes"])
+                FO._check_start("renew", self.cfg, [sid], {})
+
+    def test_collect_after_held_saved_before_marker_clear(self) -> None:
+        # renew.json 的善后已写完，boot.json 的标记还没删，下一轮不能误解除 held。
+        loss = {"fatal": ["train"], "dirs": ["/tmp/data"]}
+        R._update(lambda st: st["loss"].update(a=loss))
+        self._stopped("a")
+        with patch.object(FO, "_finish_service", side_effect=OSError("写入中断")):
+            self.assertIn("写入中断", self._run("a")["error"])
+        self.assertNotIn("a", R.state()["renewing"])
+        self.assertIn("pending_ka", FO.boot()["a"])
+        now = FO.boot()["a"]["t"] + 10
+        h = next(x for x in C.active_hosts() if x["id"] == "a")
+        e = host_entry(h, fake_status(host="a", t=now), now=now)
+        O._annotate(e, h, [], {}, {}, now)
+        with patch.object(R, "_ovr", self.ovr):
+            O.relaunch({"hosts": [e]}, self.worker)
+        self.worker.assert_called_once_with("a")
+        self.assertNotIn("pending_ka", FO.boot()["a"])
+        self.assertEqual(R.state()["res"]["a"]["loss"], loss)
+        self.assertEqual(R.state()["res"]["a"]["state"], "held")
+        self.assertTrue(all(c.args[:2] == ("add", "drain") for c in self.ovr.call_args_list))
+        self.assertFalse(R.state()["wakes"])
+
+    def test_collect_online_checks_identity_and_finishes_once(self) -> None:
+        h = self._failed_managed("a", "a")
+        now = FO.boot()["a"]["t"] + 10
+        for host, offset in (("other", 0), ("a", -10), ("a", 0)):
+            e = host_entry(h, fake_status(host=host, t=now + offset), now=now)
+            O._annotate(e, h, [], {}, {}, now)
+            O.relaunch({"hosts": [e]}, self.worker)
+            self.assertEqual("pending_ka" in FO.boot()["a"], bool(offset or host != "a"))
+        O.relaunch({"hosts": [e]}, self.worker)
+        self.worker.assert_called_once_with("a")
+        self.assertNotIn("a", R.state()["renewing"])
+        self.assertEqual(len(R.state()["wakes"]), 1)
+
+    def test_collect_drain_failure_keeps_frozen_loss(self) -> None:
+        R._update(lambda st: st["loss"].update(a={"fatal": ["train"], "dirs": ["/tmp/data"]}))
+        h = self._failed_managed("a", "a")
+        with patch.object(R, "_ovr", return_value=1):
+            O.relaunch({"hosts": [host_entry(h)]}, self.worker)
+        self.worker.assert_called_once_with("a")
+        self.assertTrue(FO.boot()["a"].get("pending_ka"))
+        self.assertIn("a", R.state()["renewing"])
+        self.assertFalse(R.state()["wakes"])
+
+    def test_collect_does_not_release_held_added_during_start(self) -> None:
+        h = self._failed_managed("a", "a")
+        held = {"state": "held", "mode": "drain", "loss": {"fatal": ["train"], "dirs": ["/tmp/data"]}}
+
+        def start(hid):
+            R._update(lambda st: st["res"].update({hid: held}))
+            return 0, ""
+
+        with patch.object(R, "_ovr", self.ovr):
+            O.relaunch({"hosts": [host_entry(h)]}, start)
+        self.ovr.assert_not_called()
+        self.assertEqual(R.state()["res"]["a"], held)
+        self.assertIn("pending_ka", FO.boot()["a"])
+        self.assertIn("a", R.state()["renewing"])
+        self.assertFalse(R.state()["wakes"])
+
+    def test_new_lease_waits_for_release_before_waking(self) -> None:
+        R._update(lambda st: st["res"].update(a={"mode": "drain", "state": "ready", "end": 100}))
+        h = self._failed_managed("a", "a")
+        now = FO.boot()["a"]["t"] + 10
+        e = host_entry(h, fake_status(host="a", t=now), now=now)
+        O._annotate(e, h, [], {}, {}, now)
+        e["lease_end"] = now + 86400
+        R.check([e], {"a": h}, now, ovr=self.ovr)
+        self.ovr.assert_not_called()
+        with patch.object(R, "_ovr", self.ovr):
+            self.ovr.return_value = 1
+            O.relaunch({"hosts": [e]}, self.worker)
+            self.assertTrue(FO.boot()["a"].get("pending_ka"))
+            self.assertIn("a", R.state()["renewing"])
+            self.assertIn("a", R.state()["res"])
+            self.assertFalse(R.state()["wakes"])
+            self.ovr.return_value = 0
+            O.relaunch({"hosts": [e]}, self.worker)
+        self.worker.assert_called_once_with("a")
+        self.assertNotIn("pending_ka", FO.boot()["a"])
+        self.assertNotIn("a", R.state()["res"])
+        self.assertEqual(len(R.state()["wakes"]), 1)
+
+    def test_stale_pending_marker_does_not_block_normal_relaunch(self) -> None:
+        h = self._failed_managed("a", "a")
+        F.edit_state("boot.json", lambda b: b["a"].update(dropped=True))
+        start = Mock(return_value=(0, "ok"))
+        O.relaunch({"hosts": [host_entry(h)]}, start)
+        start.assert_called_once_with("a")
+
+    def test_collect_ignores_other_job_and_inflight_operation(self) -> None:
+        self._promote()
+        h = self._failed_managed("b", "resident")
+        now = FO.boot()["b"]["t"] + 10
+        e = host_entry(h, fake_status(host="resident", t=now), now=now)
+        O._annotate(e, h, [], {}, {}, now)
+        with patch.object(FO, "busy", return_value={"b": "ka"}):
+            O.relaunch({"hosts": [e]}, self.worker)
+        self.assertIn("pending_ka", FO.boot()["b"])
+        e["platform"]["job"] = "old"
+        O.relaunch({"hosts": [e]}, self.worker)
+        self.assertIn("pending_ka", FO.boot()["b"])
+        self.assertIn("resident", R.state()["renewing"])
+        self.assertFalse(R.state()["wakes"])
+
+    def test_plain_group_worker_cannot_clear_pending(self) -> None:
+        h = self._failed_guest()
+        write_atomic(self.path, HOSTS.split("borrow_since")[0])
+        s = F.conf()["servers"][0]
+        self.assertFalse(C.is_fleet_worker_managed(s))
+        # 归还后同名组内机器走 ka.sh，旧借用快照和组员自动接入均不能替它结清。
+        self.worker.return_value = (0, "")
+        O.relaunch({"hosts": [h]}, self.worker)
+        self.worker.assert_called_once_with("b")
+        member = C.member_host(s, [], "demo", F.conf())
+        O.relaunch({"hosts": [host_entry(member)]}, self.worker)
+        self.assertEqual(self.worker.call_count, 2)
+        self.assertTrue(FO.boot()["b"].get("pending_ka"))
 
     def _failed_guest(self) -> dict:
         self._stopped("b")

@@ -83,10 +83,6 @@ if TYPE_CHECKING:
         skip: set[str]
         target: dict
 
-    class _AfterOptions(TypedDict, total=False):
-        start_worker: Callable[[str], tuple[int, str]]
-        ovr: R.Override
-
     class _MineProbe(Protocol):
         def __call__(self, hid: str, /, *, borrowed: bool) -> tuple[str | None, str]: ...
 
@@ -1927,7 +1923,7 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     again = "续租" if kind == "renew" else "开机"
     if x.get("up"):
         if kind in ("renew", "recover") and old and C.is_scm_slot(old):
-            what, fix = "worker", "点「继续」（只等 ssh、拉起 worker，不碰平台）"
+            what, fix = "worker", "点「继续恢复」（只等 ssh、恢复 worker，不重开作业）"
         elif kind in ("renew", "recover") and old and F.borrowed(old):
             what, fix = "worker", "等能连上后看板下一轮采集会自动拉起 worker（或手动 labmon worker start）"
         else:
@@ -2104,7 +2100,8 @@ def _service_identity(s: dict, entry: dict) -> dict:
 
 def _pending_service(s: dict, entry: dict) -> dict | None:
     marker = entry.get("pending_ka")
-    if marker and not entry.get("dropped") and entry.get("job") == s.get("job") and marker == _service_identity(s, entry):
+    if (marker and not entry.get("dropped") and entry.get("job") == s.get("job")
+            and C.is_fleet_worker_managed(s) and marker == _service_identity(s, entry)):
         return marker
     return None
 
@@ -2142,42 +2139,78 @@ def _finish_service(s: dict, marker: dict) -> None:
     F.edit_state("boot.json", clear)
 
 
-def guest_pending(h: dict) -> dict | None:
-    """借用快照只认同一次借用。启动前取出标记，回包后再按当前登记核验。"""
-    borrow = h.get("borrow") or {}
-    if not borrow.get("since"):
-        return None
-    entry = boot().get(h["id"], {})
+def pending_worker_marker(h: dict, sid: str, entries: dict[str, Any] | None = None) -> dict | None:
+    """识别须拦截普通拉起的待恢复标记；已丢弃或已换作业的残留标记不阻塞后续拉起。"""
+    entry = (entries if entries is not None else boot()).get(sid, {})
     marker = entry.get("pending_ka")
-    if not marker or marker.get("borrow_since") != borrow["since"]:
+    if not marker or entry.get("dropped"):
         return None
-    if F.worker_fresh(h):
-        # 手动拉起也可结清。共享盘可能还留着旧容器的最后一帧，须晚于新作业登记。
-        status = h["status"]
-        if (h.get("error") or h.get("status_error") or status.get("host") != h["id"]
+    s = next((x for x in FB.slots(F.conf()) if x["id"] == sid), None)
+    if not s or entry.get("job") != s.get("job"):
+        return None
+    if h.get("borrow"):
+        return marker  # 旧借用快照遇已归还机器时交 recover_pending_worker 拦截，不走普通拉起。
+    return _pending_service(s, entry)
+
+
+def recover_pending_worker(h: dict, sid: str, marker: dict, start_worker: Callable[[str], tuple[int, str]] | None) -> tuple[int, str] | None:
+    """普通采集接手续租善后。传入空启动函数表示本轮已读到在线 worker，不再重复启动。"""
+    if sid in busy() or marker.get("host") != h["id"]:
+        return None
+    cfg = F.conf()
+    s = next((x for x in FB.slots(cfg) if x["id"] == sid), None)
+    entry = boot().get(sid, {})
+    if not s or _pending_service(s, entry) != marker:
+        return None
+    if F.borrowed(s):
+        borrow = h.get("borrow") or {}
+        if not borrow.get("since") or borrow["since"] != marker["borrow_since"] or borrow.get("holder") != s["holder"]:
+            return None
+    else:
+        job = (h.get("platform") or {}).get("job")
+        if not C.is_scm_managed_host(h) or (job and job != s["job"]):
+            return None
+    if start_worker is None:
+        # 共享盘可能还留着旧容器的最后一帧，须晚于新作业登记。
+        status = h.get("status") or {}
+        if (not F.worker_fresh(h) or h.get("error") or h.get("status_error") or status.get("host") != h["id"]
                 or status.get("t", 0) - (h.get("clock_skew") or 0) <= entry["t"]):
             return None
-    return marker
+
+    result = (0, "")
+
+    def checked_start(hid: str) -> tuple[int, str]:
+        nonlocal result
+        result = start_worker(hid) if start_worker else (0, "采集已确认 worker 在线")
+        # 启动期间可能换了登记或作业，旧回包不能解冻新一轮续租。
+        with C.HOSTS_LOCK:
+            current = next((x for x in FB.slots(F.conf()) if x["id"] == sid), None)
+            if not current or _pending_service(current, boot().get(sid, {})) != marker:
+                raise P.PlatformError("启动期间登记或作业已变更，请重新核对")
+        return result
+
+    try:
+        _restore_worker(s, checked_start, R._ovr, (cfg or {}).get("lease_days"), marker)
+        return result
+    except P.PlatformError as exc:
+        # 启动失败时沿用 worker 的原始退出码与输出，善后失败另记原因。
+        return result if result[0] else (1, str(exc))
 
 
-def finish_guest(h: dict, marker: dict) -> None:
-    with C.HOSTS_LOCK:
-        s = next((x for x in (F.conf() or {}).get("servers", []) if x["id"] == h["id"]), None)
-        if s and F.borrowed(s) and h["borrow"]["holder"] == s["holder"]:
-            _finish_service(s, marker)
-
-
-def _preserve_held(hid: str) -> None:
+def _preserve_held(hid: str, *, pending: bool) -> None:
     """旧容器的不可自愈依赖在新容器里扫不到，二次续租仍须先挡住再拉 worker。"""
     def merge(st: dict[str, Any]) -> None:
         held = st["res"].get(hid) or {}
         if held.get("state") != "held":
             return
+        prior = held.get("loss") or {}
         frozen = st["renewing"].get(hid)
+        if frozen is None and pending and prior.get("fatal"):
+            # 上次可能已写完 renew.json、尚未来得及结清 boot.json。沿用 held 中的原始依赖。
+            frozen = st["renewing"][hid] = {"t": held.get("t"), "loss": prior}
         if frozen is None:
             raise P.PlatformError("仍在保持不放行，请处理本地文件后点「恢复放行」")
         loss = frozen.get("loss") or {}
-        prior = held.get("loss") or {}
         if not prior.get("fatal") and not loss.get("fatal"):
             raise P.PlatformError("缺少保持不放行的依赖记录，请先核对本地文件")
         frozen["loss"] = {**loss, **{k: list(dict.fromkeys([*prior.get(k, []), *loss.get(k, [])]))
@@ -2190,6 +2223,12 @@ def mine_up(s: dict, ssh_fn: F.SSH, poll: float, wait_s: float, start_worker: Ca
             lease_days: int | None = None, *, marker: dict | None = None) -> str:
     """自用主机、升格常驻主机与借用中组内服务器续租后：等 ssh 连得上（每次只连一次，连不上隔 poll 秒再试），再交给 renew.after 挡住或放行、拉起 worker。"""
     _until(lambda: ssh_fn(s, "true", timeout=60)[0] != 255, "连上", wait_s, poll)
+    return _restore_worker(s, start_worker or R._start_worker, ovr or R._ovr, lease_days, marker)
+
+
+def _restore_worker(s: dict, start_worker: Callable[[str], tuple[int, str]], ovr: R.Override,
+                    lease_days: int | None, marker: dict | None) -> str:
+    """手动继续和普通采集共用：先保护旧依赖，启动或确认 worker，善后成功才结清。"""
     hid = C.fleet_host_id(s) or s["id"]
     h = next((x for x in active_hosts() if x["id"] == hid), {})
     days = h.get("lease_days") if h.get("lease_days") is not None else lease_days
@@ -2197,11 +2236,10 @@ def mine_up(s: dict, ssh_fn: F.SSH, poll: float, wait_s: float, start_worker: Ca
     brec = bmap.get(s["id"]) or (bmap.get(hid) if hid != s["id"] else None) or {}
     if marker and _pending_service(s, brec) != marker:
         raise P.PlatformError("等待连接期间作业已变更，请重新核对")
-    _preserve_held(hid)
+    _preserve_held(hid, pending=bool(marker))
     end = lease_end(parse_time(brec.get("created")), days)   # 没存开机参数的没有租期
     label = s.get("label") or h.get("label") or (f"{s['holder']}（{s['id']}）" if s.get("holder") else s["id"])
-    kw = {k: v for k, v in (("start_worker", start_worker), ("ovr", ovr)) if v}
-    note = R.after(hid, label, end, **cast("_AfterOptions", kw))
+    note = R.after(hid, label, end, start_worker=start_worker, ovr=ovr)
     if marker:
         _finish_service(s, marker)
     return note
@@ -2413,7 +2451,7 @@ def run_ka(cfg: dict, cli: P.Client | None, ids: list[str], ssh_poll: float = 30
            probe: _Probe = _probe, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
            start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None) -> None:
     """后台线程：给选的服务器开保活，不碰平台。上次探测报主机密钥变了的，先清掉旧密钥；先探一次，在跑实验或有未识别进程的不开。
-    自用主机（续租停在最后一步时的「继续」）：等 ssh、拉起 worker、解除预备。"""
+    自用和升格常驻主机点「继续恢复」时等 ssh、拉起 worker，按冻结的本地依赖决定是否放行。"""
     ssh_fn = ssh_fn or F.ssh
     forget_fn = forget_fn or F.forget
     srv = {x["id"]: x for x in FB.slots(cfg)}
