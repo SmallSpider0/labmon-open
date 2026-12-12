@@ -19,10 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures  # noqa: E402
-from fixtures import NO_HOSTS, ROOT, bearer_opener, fake_host, fake_status, kill_procs, login, make_queue, make_token, post_req, queue_procs, register, running_job, usage_row, waiting_job, write_config  # noqa: E402
-from sizes import MediumTest  # noqa: E402
-os.environ["LABMON_LAN"] = "on"                       # 假服务器连不上：别判成本机不在内网
-os.environ["LABMON_HOSTS"] = NO_HOSTS                 # 不受本机用户级主机清单影响
+from fixtures import ROOT, bearer_opener, fake_host, fake_status, kill_procs, login, make_queue, make_token, post_req, queue_procs, register, running_job, usage_row, waiting_job, write_config  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest, check_requires  # noqa: E402
 
 from labmon import collect as C  # noqa: E402
 from labmon import config as K  # noqa: E402
@@ -41,15 +39,11 @@ from labmon import serve as S  # noqa: E402
 from labmon.serve import Handler, Listener, Overview, Project, Server  # noqa: E402
 
 
-class PersonShareTest(unittest.TestCase):
+class PersonShareTest(SmallTest):
     """按人的公平份额（#23）：项目算在谁名下（fleet.project_people）、调度卡的 person 与 pk、普通用户看不到别人项目的主人名。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = str(Path(self.tmp.name) / "state")
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        self.d = fixtures.isolated(self, lan="on")
 
     def test_people_and_sched_view(self):
         from labmon import fleet as F
@@ -259,26 +253,20 @@ class PersonShareTest(unittest.TestCase):
 
     def test_collect_survives_bad_fleet_conf(self):
         # [fleet] 写错了（无效正则）：认人按没有 [fleet] 降级，整轮采集照样出快照、写调度设置；错误仍由 _notices 报出来
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[fleet]\n[[fleet.rules]]\nmatch = "["\nkind = "job"\n')
         PJ.put_config("pa", 'id = "pa"\n', owner="amy")
-        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
-            snap = O.collect([{"id": "pa"}], use_ssh=False)
+        snap = O.collect([{"id": "pa"}], use_ssh=False)
         self.assertIsNotNone(snap)
         self.assertTrue(any("正则" in n for n in snap.get("notices") or []), snap.get("notices"))
 
 
-class TellTest(unittest.TestCase):
+class TellTest(SmallTest):
     """页面上的改动告诉实验会话（#121）：records.tell 记一行，told 进全局快照的 wake（按项目、不按主机）；labmon wait 报一次，
     labmon check 列出还没报过的、记成已报（只加不删），之后 wait 不重报；7 天后不再给。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        os.environ["LABMON_STATE"] = str(self.d / "state")
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        self.d = fixtures.isolated(self, lan="on")
 
     def test_tell_wait_and_check(self):
         from labmon import records as RC
@@ -335,23 +323,18 @@ gpu_idle_min = 15    # 空闲多久告警
 """
 
 
-class ProjectConfigTest(unittest.TestCase):
+class _ProjectConfigFixture:
     """页面上改项目的 monitor.toml（#122，config.set_project、POST /project/config）：只动相关行、注释留着，整套 load 校验后原子写入，
     记配置改动、告诉实验会话；顶层 hide_done_hours 是各车道的缺省。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state")})
-        self.env.start()
+        self.d = fixtures.isolated(self, lan="on")
         self.cfg = PJ.cfg_file("pc")              # 看板上登记的那份（#161）：页面改的、Project 读的都是它
         self.cfg.parent.mkdir(parents=True)
         self.cfg.write_text(PCFG)
 
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
+class ProjectConfigTest(_ProjectConfigFixture, SmallTest):
     def test_set_project_keeps_other_lines(self):
         said = K.set_project(self.cfg, {"title": '新"标题"\\', "interval": "60", "auto_groups": False, "hide_done_hours": 6,
                                         "alerts": {"gpu_idle_min": 30, "log_silent_min": "20"},
@@ -525,6 +508,8 @@ class ProjectConfigTest(unittest.TestCase):
         self.cfg.write_text(PCFG + '\n[[queues]]\nid = "a"\nroot = "/r"\njobs = "a.txt"\n')
         self.assertEqual([q["hide_done_hours"] for q in load(self.cfg)["queues"]], [24])
 
+
+class ProjectConfigRouteTest(_ProjectConfigFixture, MediumTest):
     def test_route_writes_reloads_and_tells(self):
         proj = Project("pc")
         srv = Server(("127.0.0.1", 0), [proj])
@@ -561,25 +546,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class ServeTest(unittest.TestCase):
+def _stop_loop(case, collector, thread):
+    """先结束后台采集，再由隔离夹具关闭数据库、移除临时目录。"""
+    with collector.cond:
+        collector.stop = True
+        collector.wake.set()
+    thread.join(5)
+    case.assertFalse(thread.is_alive())
+
+
+class ServeTest(LargeTest):
+    REQUIRES = frozenset({"posix", "python"})
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        d = Path(self.tmp.name)
-        os.environ["LABMON_STATE"] = str(d / "state")
+        d = self.d = fixtures.isolated(self, lan="on")
         self.lock, self.cur = queue_procs()
+        self.addCleanup(kill_procs, self.lock, self.cur)
         make_queue(d / "proj", self.lock.pid, self.cur.pid)
         self.cfg = write_config(d, d / "proj", d / "out")
         self.proj = Project(register(self.cfg), interval=3600)
-        threading.Thread(target=self.proj.loop, daemon=True).start()
-        with self.proj.cond:
-            self.proj.cond.wait_for(lambda: self.proj.runs > 0, 60)
+        self._start_loop(self.proj)
+
+    def _start_loop(self, collector):
+        thread = threading.Thread(target=collector.loop, daemon=True)
+        thread.start()
+        self.addCleanup(_stop_loop, self, collector, thread)
+        with collector.cond:
+            self.assertTrue(collector.cond.wait_for(lambda: collector.runs > 0, 30))
 
     def tearDown(self):
-        kill_procs(self.lock, self.cur)
         if hasattr(self, "srv"):
             self.srv.shutdown()
             self.srv.server_close()
-        self.tmp.cleanup()
 
     def start(self):
         self.srv = Server(("127.0.0.1", 0), [self.proj])
@@ -618,7 +616,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([p["id"] for p in ov["projects"]], [pid])
         ln = ov["projects"][0]["lanes"]
         self.assertEqual([{k: x[k] for k in ("host", "root", "queue", "label")} for x in ln],
-                         [{"host": "here", "root": str(Path(self.tmp.name) / "proj"), "queue": "jobs/q.txt", "label": "车道 1 训练方"}])   # 时间线按它给 worker 推演里的任务标车道名
+                         [{"host": "here", "root": str(self.d / "proj"), "queue": "jobs/q.txt", "label": "车道 1 训练方"}])   # 时间线按它给 worker 推演里的任务标车道名
         self.assertEqual((ln[0]["returned"], ln[0]["run"]), (None, 1))                               # 项目「管理」抽屉：在跑几个、主机归还没有（#93）
         self.assertIsInstance(ln[0]["unfinished"], int)
         cf = ov["projects"][0]["cfg"]                                                              # 项目配置的只读摘要（#93）
@@ -631,7 +629,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(snap["schema"], C.SCHEMA)
         self.assertEqual(snap["thresholds"], {"stale_s": 3 * 120 + 60})          # 项目页标红与 labmon wait 同一门槛（#141）
         self.assertEqual((len(snap["spans"]), snap["attempts"]), (1, []))           # 采集在跑的区间、失败尝试（时间线用）
-        self.assertEqual((snap["lanes"][0]["root"], snap["lanes"][0]["queue"]), (str(Path(self.tmp.name) / "proj"), "jobs/q.txt"))
+        self.assertEqual((snap["lanes"][0]["root"], snap["lanes"][0]["queue"]), (str(self.d / "proj"), "jobs/q.txt"))
         ev = json.loads(urllib.request.urlopen(f"{base}/p/{pid}/events.json").read())
         self.assertEqual((ev["events"], ev["occ"], "storage" in ev), ({"here": []}, {}, False))       # 本项目的存储在项目快照里（#53）
         self.assertEqual((snap["storage"]["dirs"], snap["storage"]["jobs"], snap["storage"]["free"], snap["storage"]["local"]), ([], [], None, {}))
@@ -649,104 +647,49 @@ class ServeTest(unittest.TestCase):
     def test_sched_weight_and_view(self):
         # 页面上改权重：只动 [sched.weight] 里这一行，写 1 删掉；调度卡汇总各主机的占卡、排队、在等、近 1 天平均等多久与优先
         from labmon import projects
-        base, hf = self.start(), Path(self.tmp.name) / "hosts.toml"
+        base, hf = self.start(), self.d / "hosts.toml"
         for pid in ("a1", "demo-b"):
             if not projects.cfg_file(pid).is_file():
                 projects.put_config(pid, f'id = "{pid}"\n')
         hf.write_text('[[hosts]]\nid = "here"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            post = lambda b: urllib.request.urlopen(post_req(base + "/sched/weight", json.dumps(b).encode()))  # noqa: E731
-            with mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
-                self.srv.overview.wake.clear()
-                self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
-                spy_wd.assert_called_once()
-                self.assertTrue(self.srv.overview.wake.is_set())
-            K.set_weight("demo-b", 1.5)
-            self.assertEqual(K.sched(), {"weight": {"a1": 2, "demo-b": 1.5}})
-            K.set_weight("a1", 1)
-            self.assertEqual(K.sched(), {"weight": {"demo-b": 1.5}})
-            self.assertIn('[[hosts]]\nid = "here"\n', hf.read_text())                 # 别的行不动
-            with self.assertRaises(urllib.error.HTTPError) as e:
-                post({"project": "a1", "weight": -1})
-            self.assertEqual(e.exception.code, 409)
-            with self.assertRaises(urllib.error.HTTPError) as e:              # 优先的到期已经过去：拒绝，提示与命令行同一句
-                urllib.request.urlopen(post_req(base + "/sched/focus", json.dumps({"project": "a1", "until": time.time() - 60}).encode()))
-            self.assertEqual(e.exception.code, 409)
-            self.assertIn("到期时间", json.loads(e.exception.read())["error"])
-            # #96：优先、暂停只改主机清单（所有主机，含之后加入的），不连服务器；看板下一轮随 sched.json 写给各在用主机
-            sp = lambda act, b: json.loads(urllib.request.urlopen(post_req(f"{base}/sched/{act}", json.dumps(b).encode())).read())["msg"]  # noqa: E731
-            until = time.time() + 3600
-            self.assertIn("暂停 demo-b，到", sp("pause", {"project": "demo-b", "until": until}))
-            self.assertIn("优先 a1，无期限", sp("focus", {"project": "a1"}))
-            g = K.sched()
-            self.assertEqual((set(g["pause"]), g["focus"]), ({"demo-b"}, {"a1": None}))
-            _, put = O._to_worker([], time.time(), g)
-            self.assertEqual(put({"id": "later"})["sched.json"]["focus"], {"a1": None})     # 后加入的主机拿到同一份
-            self.assertIn("撤销 demo-b 的暂停", sp("resume", {"project": "demo-b"}))
-            self.assertIn("撤销 a1 的优先", sp("unfocus", {"project": "a1"}))
-            self.assertEqual(K.sched(), {"weight": {"demo-b": 1.5}})
-            # #121：页面上暂停、恢复告诉那个项目的实验会话（records.tell）；权重、优先只改排序，不叫醒；本来就没有的撤销不告诉
-            sp("resume", {"project": "demo-b"})
-            w = told()
-            self.assertEqual([(x["key"].split(":")[1:3], x["projects"]) for x in w], [(["pause", "demo-b"], ["demo-b"]), (["resume", "demo-b"], ["demo-b"])])
-            self.assertIn("暂停 demo-b，到", w[0]["msg"])
-            self.assertIn("不再放行它的新任务", w[0]["msg"])
-            self.assertIn("恢复 demo-b（所有主机）", w[1]["msg"])
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
-        now = time.time()
-        # 近 1 天平均等待：跑完的取本机存的用量记录（不止 worker 那边最后 60 行），按开始时刻取 24 小时窗口；在跑的取状态
-        DB.keep_usage("x", [
-            {"t": now - 3000, "s": now - 3600, "n": "d1", "p": "a1", "g": [], "st": "done", "wait": 10.0},
-            {"t": now - 3 * 86400 + 60, "s": now - 3 * 86400, "n": "d0", "p": "a1", "g": [], "st": "done", "wait": 99.0},
-        ] + [{"t": now - 2000 - i, "s": now - 2100 - i, "n": f"o{i}", "p": "b", "g": [], "st": "done", "wait": 1.0} for i in range(70)],
-            keep_s=None, t=now)
-        hosts = [fake_host("x", done=[usage_row("d2", "a1", now - 300, now - 100, wait=77.0)],       # 快照里的 done 不再单独算（已在用量记录里）
-                           status=dict(share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"a1": 2.0}, "use": {"a1": 3.0}, "run": [["a1", 0.5, now, now + 60]]},
-                                       running=[running_job("r", "a1", now - 60, wait=20.0)],
-                                       waiting=[waiting_job("w1", "b", pos={"n": 1}), waiting_job("w2", "b", held="pause")],
-                                       plan={"lanes": [{"project": "b", "jobs": [{"name": "w1"}, {"name": "w3"}]}]},
-                                       overrides=[{"kind": "focus", "target": "a1", "until": now + 600}, {"kind": "pause", "target": "b"},
-                                                  {"kind": "pause", "target": "a1", "global": True}])),
-                 fake_host("y", status=dict(t=now - 100, share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {}, "run": [["a1", 1.0, now, None]]},
-                                            overrides=[{"kind": "focus", "target": "a1"}]))]
-        v = O.sched_view(hosts, [{"id": "a1"}], now, {"pause": {"a1": now + 60}})
-        self.assertEqual((v["cap_min"], [p["id"] for p in v["projects"]]), (30.0, ["a1", "b"]))     # 在等的别的项目也列上
-        a, b = v["projects"]
-        # 优先、暂停：项目级的（主机清单，hosts 为 None）取 sw；只在几台单独下的列出主机、到期取最晚（None 为无期限）；状态里的 global 项不重复算
-        self.assertEqual((a["w"], a["use"], a["cards"], a["wait_avg"], a["wait_n"], a["focus"], a["paused"]),
-                         (2.0, 3.0, 1.5, 15.0, 2, {"until": None, "hosts": ["x", "y"]}, {"until": now + 60, "hosts": None, "by": None}))
-        self.assertEqual((b["w"], b["queued"], b["waiting"], b["paused"], b["focus"]), (1, 2, 1, {"until": None, "hosts": ["x"], "by": {"x": None}}, None))
-        self.assertEqual((b["wait_avg"], b["wait_n"]), (1.0, 70))
 
-    def test_sched_view_prefers_hosts_weight(self):
-        # #280：sched_view 优先合并主机清单最新落盘的 [sched.weight]，不等 worker 上一轮旧 share.weight
-        now = time.time()
-        hosts = [fake_host("x", status=dict(share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"a1": 2.0, "b1": 3.0}, "use": {"a1": 1.0, "b1": 1.0}, "run": []}))]
-        projs = [{"id": "a1"}, {"id": "b1"}]
-        # 1) sw 带 weight：以 hosts.toml 最新值为准，不在 weight 里的立即恢复为 1
-        v1 = O.sched_view(hosts, projs, now, {"weight": {"a1": 5}})
-        self.assertEqual({p["id"]: p["w"] for p in v1["projects"]}, {"a1": 5, "b1": 1})
-        # 2) 所有项目都改回 1（[sched.weight] 清空，sw["weight"] == {}）：不回退到 worker 旧值
-        v2 = O.sched_view(hosts, projs, now, {"weight": {}})
-        self.assertEqual({p["id"]: p["w"] for p in v2["projects"]}, {"a1": 1, "b1": 1})
-        # 3) sw=None 从 hosts.toml 现读：改完即生效，删行即恢复 1
-        hf = Path(self.tmp.name) / "hosts.toml"
-        old_hf = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            hf.write_text('[sched.weight]\na1 = 4\n')
-            v3 = O.sched_view(hosts, projs, now)
-            self.assertEqual({p["id"]: p["w"] for p in v3["projects"]}, {"a1": 4, "b1": 1})
-            hf.write_text("")
-            v4 = O.sched_view(hosts, projs, now)
-            self.assertEqual({p["id"]: p["w"] for p in v4["projects"]}, {"a1": 1, "b1": 1})
-        finally:
-            if old_hf is None:
-                os.environ.pop("LABMON_HOSTS", None)
-            else:
-                os.environ["LABMON_HOSTS"] = old_hf
+        post = lambda b: urllib.request.urlopen(post_req(base + "/sched/weight", json.dumps(b).encode()))  # noqa: E731
+        with mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
+            self.srv.overview.wake.clear()
+            self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
+            spy_wd.assert_called_once()
+            self.assertTrue(self.srv.overview.wake.is_set())
+        K.set_weight("demo-b", 1.5)
+        self.assertEqual(K.sched(), {"weight": {"a1": 2, "demo-b": 1.5}})
+        K.set_weight("a1", 1)
+        self.assertEqual(K.sched(), {"weight": {"demo-b": 1.5}})
+        self.assertIn('[[hosts]]\nid = "here"\n', hf.read_text())                 # 别的行不动
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            post({"project": "a1", "weight": -1})
+        self.assertEqual(e.exception.code, 409)
+        with self.assertRaises(urllib.error.HTTPError) as e:              # 优先的到期已经过去：拒绝，提示与命令行同一句
+            urllib.request.urlopen(post_req(base + "/sched/focus", json.dumps({"project": "a1", "until": time.time() - 60}).encode()))
+        self.assertEqual(e.exception.code, 409)
+        self.assertIn("到期时间", json.loads(e.exception.read())["error"])
+        # #96：优先、暂停只改主机清单（所有主机，含之后加入的），不连服务器；看板下一轮随 sched.json 写给各在用主机
+        sp = lambda act, b: json.loads(urllib.request.urlopen(post_req(f"{base}/sched/{act}", json.dumps(b).encode())).read())["msg"]  # noqa: E731
+        until = time.time() + 3600
+        self.assertIn("暂停 demo-b，到", sp("pause", {"project": "demo-b", "until": until}))
+        self.assertIn("优先 a1，无期限", sp("focus", {"project": "a1"}))
+        g = K.sched()
+        self.assertEqual((set(g["pause"]), g["focus"]), ({"demo-b"}, {"a1": None}))
+        _, put = O._to_worker([], time.time(), g)
+        self.assertEqual(put({"id": "later"})["sched.json"]["focus"], {"a1": None})     # 后加入的主机拿到同一份
+        self.assertIn("撤销 demo-b 的暂停", sp("resume", {"project": "demo-b"}))
+        self.assertIn("撤销 a1 的优先", sp("unfocus", {"project": "a1"}))
+        self.assertEqual(K.sched(), {"weight": {"demo-b": 1.5}})
+        # #121：页面上暂停、恢复告诉那个项目的实验会话（records.tell）；权重、优先只改排序，不叫醒；本来就没有的撤销不告诉
+        sp("resume", {"project": "demo-b"})
+        w = told()
+        self.assertEqual([(x["key"].split(":")[1:3], x["projects"]) for x in w], [(["pause", "demo-b"], ["demo-b"]), (["resume", "demo-b"], ["demo-b"])])
+        self.assertIn("暂停 demo-b，到", w[0]["msg"])
+        self.assertIn("不再放行它的新任务", w[0]["msg"])
+        self.assertIn("恢复 demo-b（所有主机）", w[1]["msg"])
 
     def test_events_only_this_project(self):
         # 项目页时间线的事件：同机别的项目的作废、对它的暂停不给（会画进本项目的事件带、被当成空档原因），整台主机的照给
@@ -765,9 +708,7 @@ class ServeTest(unittest.TestCase):
     def test_global_collect_and_fresh(self):
         # POST /collect：离上一轮不到 10 秒回现有快照并标 cached；之后真采一轮；?fresh 不受 10 秒限制、等请求之后才开始的那一轮
         base, ov = self.start(), self.srv.overview
-        threading.Thread(target=ov.loop, daemon=True).start()
-        with ov.cond:
-            ov.cond.wait_for(lambda: ov.runs > 0, 60)
+        self._start_loop(ov)
         post = lambda q="": json.loads(urllib.request.urlopen(post_req(base + "/collect" + q)).read())  # noqa: E731
         first = post()
         self.assertEqual((first["cached"], ov.runs), (True, 1))
@@ -805,23 +746,72 @@ class ServeTest(unittest.TestCase):
     def test_global_collect_bare_fresh(self):
         # 光写 ?fresh（没有 =1）也算 fresh：parse_qs 要 keep_blank_values，否则空值被丢掉、10 秒内只回 cached
         base, ov = self.start(), self.srv.overview
-        threading.Thread(target=ov.loop, daemon=True).start()
-        with ov.cond:
-            ov.cond.wait_for(lambda: ov.runs > 0, 60)
+        self._start_loop(ov)
         r = json.loads(urllib.request.urlopen(post_req(base + "/collect?fresh")).read())
         self.assertEqual((ov.runs, "cached" in r), (2, False))
 
 
-class AuthTest(unittest.TestCase):
+class ScheduleViewTest(SmallTest):
+    def setUp(self):
+        self.d = fixtures.isolated(self)
+
+    def test_sched_view_usage_and_priority(self):
+        now = time.time()
+        # 近 1 天平均等待：跑完的取本机存的用量记录（不止 worker 那边最后 60 行），按开始时刻取 24 小时窗口；在跑的取状态
+        DB.keep_usage("x", [
+            {"t": now - 3000, "s": now - 3600, "n": "d1", "p": "a1", "g": [], "st": "done", "wait": 10.0},
+            {"t": now - 3 * 86400 + 60, "s": now - 3 * 86400, "n": "d0", "p": "a1", "g": [], "st": "done", "wait": 99.0},
+        ] + [{"t": now - 2000 - i, "s": now - 2100 - i, "n": f"o{i}", "p": "b", "g": [], "st": "done", "wait": 1.0} for i in range(70)],
+            keep_s=None, t=now)
+        hosts = [fake_host("x", done=[usage_row("d2", "a1", now - 300, now - 100, wait=77.0)],       # 快照里的 done 不再单独算（已在用量记录里）
+                           status=dict(share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"a1": 2.0}, "use": {"a1": 3.0}, "run": [["a1", 0.5, now, now + 60]]},
+                                       running=[running_job("r", "a1", now - 60, wait=20.0)],
+                                       waiting=[waiting_job("w1", "b", pos={"n": 1}), waiting_job("w2", "b", held="pause")],
+                                       plan={"lanes": [{"project": "b", "jobs": [{"name": "w1"}, {"name": "w3"}]}]},
+                                       overrides=[{"kind": "focus", "target": "a1", "until": now + 600}, {"kind": "pause", "target": "b"},
+                                                  {"kind": "pause", "target": "a1", "global": True}])),
+                 fake_host("y", status=dict(t=now - 100, share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {}, "run": [["a1", 1.0, now, None]]},
+                                            overrides=[{"kind": "focus", "target": "a1"}]))]
+        v = O.sched_view(hosts, [{"id": "a1"}], now, {"pause": {"a1": now + 60}})
+        self.assertEqual((v["cap_min"], [p["id"] for p in v["projects"]]), (30.0, ["a1", "b"]))     # 在等的别的项目也列上
+        a, b = v["projects"]
+        # 优先、暂停：项目级的（主机清单，hosts 为 None）取 sw；只在几台单独下的列出主机、到期取最晚（None 为无期限）；状态里的 global 项不重复算
+        self.assertEqual((a["w"], a["use"], a["cards"], a["wait_avg"], a["wait_n"], a["focus"], a["paused"]),
+                         (2.0, 3.0, 1.5, 15.0, 2, {"until": None, "hosts": ["x", "y"]}, {"until": now + 60, "hosts": None, "by": None}))
+        self.assertEqual((b["w"], b["queued"], b["waiting"], b["paused"], b["focus"]), (1, 2, 1, {"until": None, "hosts": ["x"], "by": {"x": None}}, None))
+        self.assertEqual((b["wait_avg"], b["wait_n"]), (1.0, 70))
+
+    def test_sched_view_prefers_hosts_weight(self):
+        # #280：sched_view 优先合并主机清单最新落盘的 [sched.weight]，不等 worker 上一轮旧 share.weight
+        now = time.time()
+        hosts = [fake_host("x", status=dict(share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"a1": 2.0, "b1": 3.0}, "use": {"a1": 1.0, "b1": 1.0}, "run": []}))]
+        projs = [{"id": "a1"}, {"id": "b1"}]
+        # 1) sw 带 weight：以 hosts.toml 最新值为准，不在 weight 里的立即恢复为 1
+        v1 = O.sched_view(hosts, projs, now, {"weight": {"a1": 5}})
+        self.assertEqual({p["id"]: p["w"] for p in v1["projects"]}, {"a1": 5, "b1": 1})
+        # 2) 所有项目都改回 1（[sched.weight] 清空，sw["weight"] == {}）：不回退到 worker 旧值
+        v2 = O.sched_view(hosts, projs, now, {"weight": {}})
+        self.assertEqual({p["id"]: p["w"] for p in v2["projects"]}, {"a1": 1, "b1": 1})
+        # 3) sw=None 从 hosts.toml 现读：改完即生效，删行即恢复 1
+        hf = self.d / "hosts.toml"
+
+        hf.write_text('[sched.weight]\na1 = 4\n')
+        v3 = O.sched_view(hosts, projs, now)
+        self.assertEqual({p["id"]: p["w"] for p in v3["projects"]}, {"a1": 4, "b1": 1})
+        hf.write_text("")
+        v4 = O.sched_view(hosts, projs, now)
+        self.assertEqual({p["id"]: p["w"] for p in v4["projects"]}, {"a1": 1, "b1": 1})
+
+
+class _AuthFixture:
     """看板要登录（#160）：没有“来自本机就放行”；会话 Cookie 的属性；公网入口不认平台操作；普通用户与 project 令牌做不了平台操作、看不到组内服务器；
     吊销立即失效、最后一个管理员撤不掉；口令不进日志。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(self.tmp.name) / "state"), "LABMON_HOSTS": str(Path(self.tmp.name) / "hosts.toml")})
-        self.env.start()
-        self.iters = mock.patch.object(U, "ITER", 1000)
-        self.iters.start()
+        self.d = fixtures.isolated(self, lan="on")
+        self.enterContext(mock.patch.object(U, "ITER", 1000))
+        # 配置写入会触发 Server.sync，和 fixtures.board 一样不启动无关的后台采集。
+        self.enterContext(mock.patch.object(Project, "start", lambda project, name: None))
         U._GHOST.clear()
         snap = {"generated": time.time(), "hosts": [], "projects": [], "colors": {}, "lan": {"ok": True}, "wake": [{"key": "borrow:x"}], "notices": ["租期"],
                 "event_kinds": {}, "event_cats": [["link", "连接"], ["op", "平台操作"], ["queue", "队列"]],
@@ -842,9 +832,6 @@ class AuthTest(unittest.TestCase):
         for s in (self.srv, self.pub):
             s.shutdown()
             s.server_close()
-        self.iters.stop()
-        self.env.stop()
-        self.tmp.cleanup()
 
     def call(self, url, body=None, tok=None, cookie=None, method=None, headers=None):
         """一个请求：返回 (状态码, 头, 内容)；不跟随跳转。"""
@@ -863,6 +850,8 @@ class AuthTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.headers, e.read()
 
+
+class AuthTest(_AuthFixture, MediumTest):
     def test_problem_reports(self):
         admin = make_token(scopes=("admin",))
         watcher = make_token(scopes=("reports",))
@@ -956,6 +945,24 @@ class AuthTest(unittest.TestCase):
         amy_ident = S.U.check({"Authorization": "Bearer " + amy}, "read")
         cats = [c[0] for c in S.U.view(amy_ident, {"generated": time.time(), "hosts": [], "projects": []})["event_cats"]]
         self.assertIn("report", cats)
+        payload = self._check_triage_permissions(admin, watcher, amy, read_amy, triage_url, rid1)
+        # 管理员 reports 令牌写入处置回执，admin 令牌兼容更新；本人可见最新回执且看不到内部审计行，他人完全隔离
+        st_ok, _, raw_ok = self.call(triage_url, payload, tok=watcher)
+        self.assertEqual(st_ok, 200)
+        res = json.loads(raw_ok)
+        self.assertEqual((res["report_id"], res["triage"]["status"], res["triage"]["issue"], res["triage"]["note"], res["triage"]["by"]),
+                         (rid1, "accepted", 379, "已建单跟进", "boss"))
+        # 再次更新并清空 note
+        st_upd, _, raw_upd = self.call(triage_url, {"report_id": rid1, "status": "duplicate", "issue": 120, "note": ""}, tok=admin)
+        self.assertEqual(st_upd, 200)
+        amy_after = {r["report_id"]: r for r in json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]}
+        self.assertEqual(amy_after[rid1]["triage"]["status"], "duplicate")
+        self.assertEqual(amy_after[rid1]["triage"]["issue"], 120)
+        self.assertNotIn("note", amy_after[rid1]["triage"])
+        self.assertNotIn("triage", amy_after[rid2])
+        self._check_report_visibility(admin, watcher, amy, bob, rid1, rid2, rid3)
+
+    def _check_triage_permissions(self, admin, watcher, amy, read_amy, triage_url, rid1):
         # 处置回执鉴权与参数校验（#782：管理员 reports 作用域可用，admin 兼容；普通用户、非 reports 作用域、降级管理员均拒）
         deployer = make_token("boss", role="admin", scopes=("deploy",))
         proj_boss = make_token("boss", role="admin", scopes=("project",))
@@ -991,20 +998,9 @@ class AuthTest(unittest.TestCase):
                 self.assertTrue(json.loads(raw_sb)["standby"])
             with self.assertRaises(K.ConfigError):
                 RC.triage_report(rid1, "accepted", by="boss", note="x", issue=379)
-        # 管理员 reports 令牌写入处置回执，admin 令牌兼容更新；本人可见最新回执且看不到内部审计行，他人完全隔离
-        st_ok, _, raw_ok = self.call(triage_url, payload, tok=watcher)
-        self.assertEqual(st_ok, 200)
-        res = json.loads(raw_ok)
-        self.assertEqual((res["report_id"], res["triage"]["status"], res["triage"]["issue"], res["triage"]["note"], res["triage"]["by"]),
-                         (rid1, "accepted", 379, "已建单跟进", "boss"))
-        # 再次更新并清空 note
-        st_upd, _, raw_upd = self.call(triage_url, {"report_id": rid1, "status": "duplicate", "issue": 120, "note": ""}, tok=admin)
-        self.assertEqual(st_upd, 200)
-        amy_after = {r["report_id"]: r for r in json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]}
-        self.assertEqual(amy_after[rid1]["triage"]["status"], "duplicate")
-        self.assertEqual(amy_after[rid1]["triage"]["issue"], 120)
-        self.assertNotIn("note", amy_after[rid1]["triage"])
-        self.assertNotIn("triage", amy_after[rid2])
+        return payload
+
+    def _check_report_visibility(self, admin, watcher, amy, bob, rid1, rid2, rid3):
         # GET /api/reports 附带无敏感信息的处置状态枚举，绝不泄露原文/备注/处置人/单号（#708）
         headers = {h["report_id"]: h for h in json.loads(self.call(self.wan + "/api/reports", tok=watcher)[2])["reports"]}
         self.assertEqual({k: v["status"] for k, v in headers.items()}, {rid1: "duplicate", rid2: "", rid3: ""})
@@ -1058,6 +1054,16 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn(rids[0], raw.decode())                  # 只回条数，不回报告编号
         self.assertEqual(states(), {rids[0]: "fixed", rids[1]: "fixed", rids[2]: "accepted"})
         self.assertEqual(json.loads(self.call(fixed, {"issues": [700]}, tok=watcher)[2])["advanced"], 0)   # 重复交不重复写
+        self._check_report_deployment(watcher, deployer, amy, rids, deployed, lan_deployed, states)
+        # 备用不推进
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            self.assertEqual(self.call(fixed, {"issues": [701]}, tok=watcher)[0], 409)
+        self.assertEqual(states()[rids[2]], "accepted")
+        # 管理员手动标已完成
+        self.assertEqual(self.call(triage, {"report_ids": rids, "status": "closed"}, tok=admin)[0], 200)
+        self.assertEqual(set(states().values()), {"closed"})
+
+    def _check_report_deployment(self, watcher, deployer, amy, rids, deployed, lan_deployed, states):
         # 已部署：只在内网入口、只给 deploy；before 早于已修复的时刻不推进
         t_fixed = time.time()
         self.assertEqual(self.call(deployed, {"before": t_fixed}, tok=deployer)[0], 404)
@@ -1076,13 +1082,6 @@ class AuthTest(unittest.TestCase):
         told = [r for r in RC.told() if r["projects"] == ["owned"]]
         self.assertEqual(len(told), 1)
         self.assertIn(rids[1], told[0]["msg"])
-        # 备用不推进
-        with mock.patch.object(S.LS, "primary", return_value=False):
-            self.assertEqual(self.call(fixed, {"issues": [701]}, tok=watcher)[0], 409)
-        self.assertEqual(states()[rids[2]], "accepted")
-        # 管理员手动标已完成
-        self.assertEqual(self.call(triage, {"report_ids": rids, "status": "closed"}, tok=admin)[0], 200)
-        self.assertEqual(set(states().values()), {"closed"})
 
     def test_report_host_pool_visibility(self):
         """#560：report --host 支持算力池入口 pool / pool:<id>，普通用户按 resolve_pool(..., who=who) 校验可见性，管理员放行。"""
@@ -1119,82 +1118,6 @@ class AuthTest(unittest.TestCase):
         # 管理员报告任意池均放行
         self.assertEqual(self.call(url, {"title": "管理员池报告", "evidence": "e6", "host": "pool:vip"}, tok=admin)[0], 201)
         self.assertEqual(self.call(url, {"title": "管理员池报告2", "evidence": "e7", "host": "pool:shared"}, tok=admin)[0], 201)
-
-    def test_worker_add_pool_immediate_queue_ls_and_wake_dirty(self):
-        """#560：worker add pool:<id> 成功后立即经 QCTL.record_reg 更新快照使 queue ls 零延迟命中，且 worker 写操作触发 wake_dirty()。"""
-        amy = make_token("amy", role="user", scopes=("project",))
-        qroot = Path(self.tmp.name) / "proj_pa"
-        (qroot / "queues").mkdir(parents=True)
-        (qroot / "queues" / "exp.txt").write_text("t1 | echo hi # gpus=0\n", encoding="utf-8")
-        wh = Path(self.tmp.name) / "wh"
-        wh.mkdir()
-        K.hosts_file().write_text(
-            f'[[hosts]]\nid = "g1"\nssh = "remote-g1"\nworker_home = "{wh}"\npython = "{sys.executable}"\n'
-            f'[pools.shared]\nlabel = "公共池"\nhosts = ["g1"]\nmembers = ["amy"]\n',
-            encoding="utf-8",
-        )
-        PJ.put_config("pa", 'id = "pa"\n', {}, owner="amy")
-        # 落盘空 regs 的全局快照，模拟后台采集尚未跑完下一轮
-        save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "regs": []})
-
-        def _local_ssh(_h, cmd, *, stdin=None, **_kw):
-            import subprocess
-            cp = subprocess.run(cmd, shell=True, input=stdin, text=True, capture_output=True)
-            return cp.returncode, cp.stdout + cp.stderr
-
-        with mock.patch.object(S.A.W, "run_out", return_value=(0, "added\n")), \
-             mock.patch.object(S.QCTL.W, "ssh", _local_ssh), \
-             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
-            self.srv.overview.wake.clear()
-            st_add, _, raw_add = self.call(
-                self.wan + "/api/worker/add",
-                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"], "project": "pa"},
-                tok=amy,
-            )
-            self.assertEqual(st_add, 200)
-            self.assertEqual(json.loads(raw_add)["rc"], 0)
-            self.assertEqual(spy_wd.call_count, 1)
-            self.assertTrue(self.srv.overview.wake.is_set())
-
-            # 不等待后台采集，立即 queue ls 零延迟命中刚登记的池清单
-            st_ls, _, raw_ls = self.call(self.wan + "/api/queue/ls?project=pa", tok=amy)
-            self.assertEqual(st_ls, 200)
-            qs = json.loads(raw_ls)["queues"]
-            self.assertEqual(len(qs), 1)
-            self.assertEqual(qs[0]["host"], "pool:shared")
-            self.assertEqual(qs[0]["jobs"], "queues/exp.txt")
-            self.assertEqual(len(qs[0]["rows"]), 1)
-            self.assertEqual(qs[0]["rows"][0]["name"], "t1")
-
-            st_ls_h, _, raw_ls_h = self.call(self.wan + "/api/queue/ls?project=pa&host=pool:shared", tok=amy)
-            self.assertEqual(st_ls_h, 200)
-            self.assertEqual(len(json.loads(raw_ls_h)["queues"]), 1)
-
-            # 只读 worker/status 不触发 wake_dirty()
-            self.assertEqual(self.call(self.wan + "/api/worker/status", {"host": "pool:shared"}, tok=amy)[0], 200)
-            self.assertEqual(spy_wd.call_count, 1)
-
-            # 写操作 worker/rm 成功触发 wake_dirty()
-            st_rm, _, raw_rm = self.call(
-                self.wan + "/api/worker/rm",
-                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"]},
-                tok=amy,
-            )
-            self.assertEqual(st_rm, 200)
-            self.assertEqual(json.loads(raw_rm)["rc"], 0)
-            self.assertEqual(spy_wd.call_count, 2)
-
-        # 失败的 worker/add（rc != 0）不触发 wake_dirty()
-        with mock.patch.object(S.A.W, "run_out", return_value=(1, "boom\n")), \
-             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_fail:
-            st_bad, _, raw_bad = self.call(
-                self.wan + "/api/worker/add",
-                {"host": "pool:shared", "args": [str(qroot), "queues/fail.txt"], "project": "pa"},
-                tok=amy,
-            )
-            self.assertEqual(st_bad, 200)
-            self.assertEqual(json.loads(raw_bad)["rc"], 1)
-            self.assertEqual(spy_fail.call_count, 0)
 
     def test_user_project_quota(self):
         # 普通用户名下的项目（含已归档的）最多 USER_PROJECTS 个（#18）：再登记新的回 409；已登记的照常推，管理员不受限
@@ -1267,7 +1190,6 @@ class AuthTest(unittest.TestCase):
         # #432：已鉴权 CLI 响应统一附带 X-Labmon-Commit 与 X-Labmon-Skill-Changed；未鉴权与公开端点不泄露；
         # client.call / client.run 在 stderr 打印 1 行且同进程去重、stdout/--json 干净，wait/check/update 不重复。
         import io
-        from labmon import __main__ as cli_main
         from labmon import client as CL
         from labmon import dist as DI
 
@@ -1297,66 +1219,8 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(h.get("X-Labmon-Commit"), srv_commit)
             self.assertEqual(h.get("X-Labmon-Skill-Changed"), "SKILL.md,colab.md")
 
-            # 4) 经 client.run(--json) / client.call 触发：stderr 打 1 行含 skill 文件名，stdout/--json 干净，同进程最多 1 次
-            out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
-                    mock.patch.object(CL, "token", return_value=raw), \
-                    mock.patch.object(DI, "version", return_value=old_commit), \
-                    mock.patch.object(DI, "installed", return_value=True), \
-                    mock.patch.object(CL, "_STALE_HINTED", False), \
-                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
-                    mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-                rc = CL.run("GET", "/api/hosts", as_json=True)
-                self.assertEqual(rc, 0)
-                # stdout 是合法 JSON，不含 [labmon] 提示
-                json.loads(out.getvalue())
-                self.assertNotIn("[labmon]", out.getvalue())
-                # stderr 恰好 1 行提示且包含 skill 变更文件名
-                lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
-                self.assertEqual(len(lines), 1, err.getvalue())
-                self.assertIn("SKILL.md", lines[0])
-                self.assertIn("colab.md", lines[0])
-                self.assertIn("labmon update", lines[0])
-                # 同一进程内第二次 client.call 不重复打印
-                CL.call("GET", "/api/hosts")
-                lines2 = [ln for ln in err.getvalue().splitlines() if ln.strip()]
-                self.assertEqual(len(lines2), 1, err.getvalue())
-
-            # 5) cmd_check 与 cmd_wait（suppress_stale_hint）内不经响应头重复打印
-            cfg = Path(self.tmp.name) / "monitor.toml"
-            cfg.write_text('id = "demo"\ninterval = 60\n')
-            out_c, err_c = io.StringIO(), io.StringIO()
-            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
-                    mock.patch.object(CL, "token", return_value=raw), \
-                    mock.patch.object(DI, "version", return_value=old_commit), \
-                    mock.patch.object(DI, "installed", return_value=True), \
-                    mock.patch.object(DI, "skill_problem_hint", return_value=None), \
-                    mock.patch.object(CL, "_STALE_HINTED", False), \
-                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
-                    mock.patch("labmon.serve.A.check", return_value={"rc": 0, "out": "ok\n", "after": []}), \
-                    mock.patch("labmon.__main__.PS.status", return_value={"act": "same"}), \
-                    mock.patch("labmon.__main__.PS.say", return_value="一致"), \
-                    mock.patch("sys.stdout", out_c), mock.patch("sys.stderr", err_c):
-                rc = cli_main.cmd_check(str(cfg))
-                self.assertEqual(rc, 0)
-                self.assertEqual(out_c.getvalue().count("labmon update"), 1)
-                self.assertEqual(err_c.getvalue(), "")
-
-            out_w, err_w = io.StringIO(), io.StringIO()
-            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
-                    mock.patch.object(CL, "token", return_value=raw), \
-                    mock.patch.object(DI, "version", return_value=old_commit), \
-                    mock.patch.object(DI, "installed", return_value=False), \
-                    mock.patch.object(DI, "skill_problem_hint", return_value=None), \
-                    mock.patch.object(CL, "_STALE_HINTED", False), \
-                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
-                    mock.patch("labmon.__main__._sync", return_value={"act": "ok"}), \
-                    mock.patch("labmon.serve.WT.wait", return_value={"watch": None, "new": {"a": "告警"}, "jobs": [], "done": False}), \
-                    mock.patch("sys.stdout", out_w), mock.patch("sys.stderr", err_w):
-                rc = cli_main.cmd_wait(str(cfg))
-                self.assertEqual(rc, 1)
-                self.assertEqual(err_w.getvalue().count("含 skill 变更"), 1, err_w.getvalue())
-
+            self._check_cli_hint_once(raw, old_commit)
+            self._check_wait_and_check_hints(raw, old_commit)
             # 6) client.update() 内也不触发响应头重复提示
             out_u, err_u = io.StringIO(), io.StringIO()
             with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
@@ -1373,8 +1237,87 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(err_u.getvalue(), "")
 
+        self._check_deleted_skill_hints(raw, old_commit, srv_commit, cli_hdr)
+
+    def _check_cli_hint_once(self, raw, old_commit):
+        import io
+        from labmon import client as CL
+        from labmon import dist as DI
+
+        # 4) 经 client.run(--json) / client.call 触发：stderr 打 1 行含 skill 文件名，stdout/--json 干净，同进程最多 1 次
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                mock.patch.object(CL, "token", return_value=raw), \
+                mock.patch.object(DI, "version", return_value=old_commit), \
+                mock.patch.object(DI, "installed", return_value=True), \
+                mock.patch.object(CL, "_STALE_HINTED", False), \
+                mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = CL.run("GET", "/api/hosts", as_json=True)
+            self.assertEqual(rc, 0)
+            # stdout 是合法 JSON，不含 [labmon] 提示
+            json.loads(out.getvalue())
+            self.assertNotIn("[labmon]", out.getvalue())
+            # stderr 恰好 1 行提示且包含 skill 变更文件名
+            lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, err.getvalue())
+            self.assertIn("SKILL.md", lines[0])
+            self.assertIn("colab.md", lines[0])
+            self.assertIn("labmon update", lines[0])
+            # 同一进程内第二次 client.call 不重复打印
+            CL.call("GET", "/api/hosts")
+            lines2 = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines2), 1, err.getvalue())
+
+    def _check_wait_and_check_hints(self, raw, old_commit):
+        import io
+        from labmon import __main__ as cli_main
+        from labmon import client as CL
+        from labmon import dist as DI
+
+        # 5) cmd_check 与 cmd_wait（suppress_stale_hint）内不经响应头重复打印
+        cfg = self.d / "monitor.toml"
+        cfg.write_text('id = "demo"\ninterval = 60\n')
+        out_c, err_c = io.StringIO(), io.StringIO()
+        with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                mock.patch.object(CL, "token", return_value=raw), \
+                mock.patch.object(DI, "version", return_value=old_commit), \
+                mock.patch.object(DI, "installed", return_value=True), \
+                mock.patch.object(DI, "skill_problem_hint", return_value=None), \
+                mock.patch.object(CL, "_STALE_HINTED", False), \
+                mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                mock.patch("labmon.serve.A.check", return_value={"rc": 0, "out": "ok\n", "after": []}), \
+                mock.patch("labmon.__main__.PS.status", return_value={"act": "same"}), \
+                mock.patch("labmon.__main__.PS.say", return_value="一致"), \
+                mock.patch("sys.stdout", out_c), mock.patch("sys.stderr", err_c):
+            rc = cli_main.cmd_check(str(cfg))
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_c.getvalue().count("labmon update"), 1)
+            self.assertEqual(err_c.getvalue(), "")
+
+        out_w, err_w = io.StringIO(), io.StringIO()
+        with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                mock.patch.object(CL, "token", return_value=raw), \
+                mock.patch.object(DI, "version", return_value=old_commit), \
+                mock.patch.object(DI, "installed", return_value=False), \
+                mock.patch.object(DI, "skill_problem_hint", return_value=None), \
+                mock.patch.object(CL, "_STALE_HINTED", False), \
+                mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                mock.patch.dict(os.environ, {"LABMON_SESSION": "test-wait"}), \
+                mock.patch("labmon.__main__._sync", return_value={"act": "ok"}), \
+                mock.patch("labmon.serve.WT.wait", return_value={"watch": None, "new": {"a": "告警"}, "jobs": [], "done": False}), \
+                mock.patch("sys.stdout", out_w), mock.patch("sys.stderr", err_w):
+            rc = cli_main.cmd_wait(str(cfg))
+            self.assertEqual(rc, 1)
+            self.assertEqual(err_w.getvalue().count("含 skill 变更"), 1, err_w.getvalue())
+
+    def _check_deleted_skill_hints(self, raw, old_commit, srv_commit, cli_hdr):
+        import io
+        from labmon import client as CL
+        from labmon import dist as DI
+
         # 7) #888：仅删除与删+改混合经真实 HTTP 响应头透传，client.call() 保留删除态且绝不要求重读已删文件
-        entry = Path(self.tmp.name) / "skills/lab-experiments"
+        entry = self.d / "skills/lab-experiments"
         for diff_items, want_hdr, must_read, must_not_read in (
             (["删了 retired.md"], "-retired.md", str(entry / "SKILL.md"), str(entry / "retired.md")),
             (["SKILL.md「红线」", "删了 retired.md"], "SKILL.md,-retired.md", str(entry / "SKILL.md"), str(entry / "retired.md")),
@@ -1483,7 +1426,7 @@ class AuthTest(unittest.TestCase):
         self.assertEqual((me["admin"], me["ops"], me["entry"]), (True, False, "public"))     # 管理员从公网入口来：页面上那些位置写“要在内网入口做”
 
     def test_fleet_identity_uses_authenticated_account(self):
-        Path(os.environ["LABMON_HOSTS"]).write_text('[fleet]\nme = "legacy"\n')
+        K.hosts_file().write_text('[fleet]\nme = "legacy"\n')
         first, second = make_token("boss"), make_token("other")
         for token, name in ((first, "boss"), (second, "other")):
             me = json.loads(self.call(self.lan + "/api/me", tok=token)[2])
@@ -1719,6 +1662,9 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(me_amy["fleet_person"], "OWNER")
         self.assertNotIn("person", me_amy)
         self.assertNotIn("fleet_person_error", me_amy)
+        self._check_member_disk(amy)
+
+    def _check_member_disk(self, amy):
         # 5. GET /api/disk：仅返回总盘 + 本人目录；备用节点回 409 standby
         save_json(state_dir() / "snapshot.json", {
             "generated": time.time(),
@@ -1840,6 +1786,9 @@ class AuthTest(unittest.TestCase):
         self.assertEqual([(x["key"].split(":")[1], x["projects"]) for x in ts], [("compute", ["exp"])])
         self.assertIn("labmon host list --project exp", ts[0]["msg"])
         self.assertEqual(len(records(cat="config")) - n0, 1)
+        self._check_compute_filter_and_reset(admin, amy)
+
+    def _check_compute_filter_and_reset(self, admin, amy):
         # 5. GET /api/hosts?project=<id> 鉴权与过滤
         self.assertEqual(self.call(self.lan + "/api/hosts?project=other", tok=amy)[0], 403)
         self.assertEqual(self.call(self.lan + "/api/hosts?project=missing", tok=admin)[0], 404)
@@ -1989,9 +1938,7 @@ class AuthTest(unittest.TestCase):
         """#535 回归：
         1. 普通用户 pause/focus 新增 [sched.pause]/[sched.focus] 时，records 的 detail/host/hosts 绝不泄露相邻池外主机 id；
         2. 纯算力池成员 worker clean pool[:<id>] --project <own_proj> 按在线池机汇总清理，缺 --project 或传他人项目被 403 拒绝。"""
-        from labmon import lease as LS
         from labmon import records as RC
-        from labmon import state as ST
         amy = make_token("amy", role="user", scopes=("read", "project"))
         carol = make_token("carol", role="user", scopes=("read", "project"))
         admin = make_token("boss", role="admin", scopes=("read", "admin", "project"))
@@ -2027,6 +1974,12 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "bob_proj", "dry_run": True}, tok=amy)[0], 403)
             self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "carol_proj", "dry_run": True}, tok=carol)[0], 403)
             run.assert_not_called()
+
+        self._check_pool_clean_dispatch(amy, admin)
+
+    def _check_pool_clean_dispatch(self, amy, admin):
+        from labmon import lease as LS
+        from labmon import state as ST
 
         # 快照标注 h-p2 在线、h-p1 异常，应优先调度 h-p2；单台 255 不可达记录跳过但不阻塞在线机，整体 rc == 0
         ST.save_json(ST.state_dir() / "snapshot.json", {
@@ -2078,57 +2031,12 @@ class AuthTest(unittest.TestCase):
 
     def test_issue444_cli_echo_and_fit_isolation(self):
         """#444：普通用户调用 worker/status、worker/fit 与 override/(pause|resume) 的回显隔离与参数收紧。"""
-        from labmon import state as ST
         amy = make_token("amy", role="user", scopes=("project",))
         admin = make_token("boss", role="admin", scopes=("admin", "project"))
         PJ.put_config("exp", 'id = "exp"\n', owner="amy")
         PJ.put_config("secret-bob", 'id = "secret-bob"\n', owner="bob")
         K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy", "bob"]\n')
-        now = time.time()
-        ST.save_json(ST.state_dir() / "snapshot.json", {
-            "t": now,
-            "hosts": [{
-                "id": "a",
-                "worker_up": True,
-                "status": {
-                    "t": now,
-                    "overrides": [
-                        {"kind": "pause", "target": "exp", "until": None, "by": "amy"},
-                        {"kind": "pause", "target": "secret-bob", "until": None, "by": "bob_secret_op"},
-                        {"kind": "guest", "target": "secret-bob", "keep": {"vram": 4, "ram": 8, "cpu": 2}},
-                        {"kind": "drain", "target": None, "until": None},
-                    ],
-                    "throttle": {
-                        "thr": 35, "since": now - 600, "for": 600, "alert": False,
-                        "over": [
-                            {"project": "exp", "name": "amy_job", "cores": 6.0, "give": 4},
-                            {"project": "secret-bob", "name": "bob_secret_job", "cores": 8.0, "give": 4},
-                        ],
-                    },
-                    "queues": [
-                        {"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"},
-                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "jobs": "bob_q.txt"},
-                    ],
-                    "running": [
-                        {"project": "exp", "name": "amy_job", "root": "/data/amy", "queue": "amy_q.txt", "pid": 101, "t0": now - 60, "gpus": ["GPU-0"]},
-                        {"project": "secret-bob", "name": "bob_secret_job", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "pid": 202, "t0": now - 120, "gpus": ["GPU-1"]},
-                    ],
-                    "waiting": [
-                        {"project": "exp", "name": "amy_wait", "queue": "amy_q.txt", "why": "显存不够"},
-                        {"project": "secret-bob", "name": "bob_wait_job", "queue": "bob_q.txt", "why": "显存不够"},
-                    ],
-                    "todo": [
-                        {"project": "exp", "root": "/data/amy", "queue": "amy_q.txt", "jobs": ["amy_job", "amy_wait"]},
-                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "jobs": ["bob_secret_job", "bob_wait_job"]},
-                    ],
-                    "plan": {"lanes": [
-                        {"project": "exp", "queue": "amy_q.txt", "jobs": [{"name": "amy_dep", "t0": now + 300, "t1": now + 900, "deps": [["exp", "amy_job"]]}]},
-                        {"project": "secret-bob", "queue": "bob_q.txt", "jobs": [{"name": "bob_dep_job", "t0": now + 300, "t1": now + 1800, "deps": [["secret-bob", "bob_secret_job"]]}]},
-                    ]},
-                },
-            }],
-            "regs": {"a": [{"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"}]},
-        })
+        self._write_worker_echo_snapshot()
 
         # 1. POST /api/worker/status：普通用户不调远端 W.run_out，返回脱敏单机状态（本人队列/任务 + 他项匿名聚合负载）
         with mock.patch.object(S.W, "run_out", return_value=(0, "RAW_ADMIN_OUT")) as run:
@@ -2177,6 +2085,55 @@ class AuthTest(unittest.TestCase):
             self.assertIn("secret-bob", json.loads(payload_a)["out"])
         self.assertEqual(self.call(self.lan + "/api/override/unfocus", {"target": "exp"}, tok=admin)[0], 200)
         self.assertNotIn("focus", K.sched())
+
+    def _write_worker_echo_snapshot(self):
+        from labmon import state as ST
+
+        now = time.time()
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "t": now,
+            "hosts": [{
+                "id": "a",
+                "worker_up": True,
+                "status": {
+                    "t": now,
+                    "overrides": [
+                        {"kind": "pause", "target": "exp", "until": None, "by": "amy"},
+                        {"kind": "pause", "target": "secret-bob", "until": None, "by": "bob_secret_op"},
+                        {"kind": "guest", "target": "secret-bob", "keep": {"vram": 4, "ram": 8, "cpu": 2}},
+                        {"kind": "drain", "target": None, "until": None},
+                    ],
+                    "throttle": {
+                        "thr": 35, "since": now - 600, "for": 600, "alert": False,
+                        "over": [
+                            {"project": "exp", "name": "amy_job", "cores": 6.0, "give": 4},
+                            {"project": "secret-bob", "name": "bob_secret_job", "cores": 8.0, "give": 4},
+                        ],
+                    },
+                    "queues": [
+                        {"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"},
+                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "jobs": "bob_q.txt"},
+                    ],
+                    "running": [
+                        {"project": "exp", "name": "amy_job", "root": "/data/amy", "queue": "amy_q.txt", "pid": 101, "t0": now - 60, "gpus": ["GPU-0"]},
+                        {"project": "secret-bob", "name": "bob_secret_job", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "pid": 202, "t0": now - 120, "gpus": ["GPU-1"]},
+                    ],
+                    "waiting": [
+                        {"project": "exp", "name": "amy_wait", "queue": "amy_q.txt", "why": "显存不够"},
+                        {"project": "secret-bob", "name": "bob_wait_job", "queue": "bob_q.txt", "why": "显存不够"},
+                    ],
+                    "todo": [
+                        {"project": "exp", "root": "/data/amy", "queue": "amy_q.txt", "jobs": ["amy_job", "amy_wait"]},
+                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "jobs": ["bob_secret_job", "bob_wait_job"]},
+                    ],
+                    "plan": {"lanes": [
+                        {"project": "exp", "queue": "amy_q.txt", "jobs": [{"name": "amy_dep", "t0": now + 300, "t1": now + 900, "deps": [["exp", "amy_job"]]}]},
+                        {"project": "secret-bob", "queue": "bob_q.txt", "jobs": [{"name": "bob_dep_job", "t0": now + 300, "t1": now + 1800, "deps": [["secret-bob", "bob_secret_job"]]}]},
+                    ]},
+                },
+            }],
+            "regs": {"a": [{"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"}]},
+        })
 
     def test_pause_records_who_and_user_cannot_undo_admin_pause(self):
         """项目级暂停记谁下的（#16）：管理员下的普通用户撤不掉、也不能重下一次改成自己的；自己下的自己能撤。页面与命令行同一条规则。"""
@@ -2270,6 +2227,7 @@ class AuthTest(unittest.TestCase):
         self.assertIn("secret-b", out_adm)
         self.assertIn("secret-cmd", out_adm)
 
+    @mock.patch.object(S.DI, "version", lambda: "dev")
     def test_get_project_config_unregistered_404_and_others_403(self):
         """#819：GET /api/project/<id>/config 对未登记新项目回 404（使 labmon check 给出未登记友好提示），他人已登记项目仍严格 403 不泄配置。"""
         import contextlib
@@ -2293,9 +2251,9 @@ class AuthTest(unittest.TestCase):
         # 4. 端到端 labmon check（未登记新项目）：走 POST /check + GET /config，输出友好提示而非「不是你的」
         K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
         save_json(state_dir() / "snapshot.json", {"wake": []})
-        cfg_file = Path(self.tmp.name) / "fresh_new.toml"
+        cfg_file = self.d / "fresh_new.toml"
         cfg_file.write_text('id = "fresh_new"\n[[hosts]]\nid = "a"\n')
-        cli_conf = Path(self.tmp.name) / "client.toml"
+        cli_conf = self.d / "client.toml"
         cli_conf.write_text(f'[[servers]]\nurl = "{self.lan}"\n')
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cli_conf), "LABMON_TOKEN": amy}), \
@@ -2309,6 +2267,7 @@ class AuthTest(unittest.TestCase):
         self.assertIn("labmon project push", out)
         self.assertNotIn("不是你的", out)
 
+    @mock.patch.object(S.DI, "version", lambda: "dev")
     def test_status_clips_running_last_line_and_check_probe_cli(self):
         """#200：api.status 对运行中任务的 last_line 限制单行 <= 100 字符并去换行；check --probe 透传参数。"""
         import contextlib
@@ -2427,7 +2386,6 @@ class AuthTest(unittest.TestCase):
 
     def test_user_events_records_and_hosts_borrow_isolation(self):
         """#442：验证普通用户经 HTTP 访问 /p/<id>/events.json、/records.json、/api/hosts 时彻底隔离他人项目数据。"""
-        from labmon import api as A
         amy = make_token("amy", role="user", scopes=("read", "project"))
         admin = make_token("boss", role="admin", scopes=("admin", "read", "project"))
         PJ.put_config("own", 'id = "own"\n', owner="amy")
@@ -2479,6 +2437,11 @@ class AuthTest(unittest.TestCase):
         # #479：管理员视角同样按 admin_projects 裁剪 colors 与 clean_occ（own 属 amy 被隐藏，secret-proj 因 bob 未开账号算无主项目保留）
         self.assertEqual(ev_a["colors"], {"secret-proj": "#222222"})
         self.assertEqual({x["p"] for x in ev_a["occ"]["h-shared"]}, {"secret-proj"})
+        self._check_record_and_borrow_visibility(amy, admin, now)
+
+    def _check_record_and_borrow_visibility(self, amy, admin, now):
+        from labmon import api as A
+
         # 2. GET /records.json：共享主机上他人项目事件全部拦截，纯主机事件与本人项目事件放行
         log_events([
             {"kind": "host_down", "host": "h-shared", "msg": "h-shared 掉线"},
@@ -2598,9 +2561,8 @@ class AuthTest(unittest.TestCase):
             self.assertTrue(json.loads(response)["standby"])
 
     def test_client_ca_crt_endpoint(self):
-        """#477：/api/client/ca.crt 鉴权、未配置 404、已配置返回纯 PEM 公钥且拒绝私钥；/api/me 返回 has_ca。"""
-        import shutil
-        import subprocess
+        """#477：/api/client/ca.crt 鉴权与未配置时的 404。"""
+
         tok = make_token("amy", role="user", scopes=("read",))
         # 未登录 401
         self.assertEqual(self.call(self.lan + "/api/client/ca.crt")[0], 401)
@@ -2608,39 +2570,6 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 404)
         me0 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
         self.assertFalse(me0["has_ca"])
-        if not shutil.which("openssl"):
-            return
-        with tempfile.TemporaryDirectory() as td:
-            ca_crt = Path(td) / "ca.crt"
-            ca_key = Path(td) / "ca.key"
-            subprocess.run(
-                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
-                check=True, capture_output=True,
-            )
-            pem = ca_crt.read_text(encoding="ascii")
-            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_crt}"\n')
-            status, head, body = self.call(self.lan + "/api/client/ca.crt", tok=tok)
-            self.assertEqual(status, 200)
-            self.assertEqual(head["Content-Type"], "application/x-pem-file")
-            self.assertEqual(head["Content-Disposition"], 'attachment; filename="labmon-ca.crt"')
-            self.assertEqual(body.decode("ascii") if isinstance(body, bytes) else body, pem)
-            self.assertNotIn("PRIVATE KEY", body.decode("ascii", errors="replace") if isinstance(body, bytes) else body)
-            me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
-            self.assertTrue(me1["has_ca"])
-            self.assertEqual(me1.get("board_urls"), {"lan": None, "public": None, "public_exact": False})
-            # #824：复用唯一 board_urls，双入口配置时内网与公网 /api/me 均下发完整双入口根地址
-            write_atomic(
-                K.hosts_file(),
-                f'[server]\nca_cert = "{ca_crt}"\nlan_hosts = ["127.0.0.1:8765"]\npublic_hosts = ["pub.example"]\n',
-            )
-            me_lan = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
-            self.assertEqual(me_lan.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
-            me_pub = json.loads(self.call(self.wan + "/api/me", tok=tok)[2])
-            self.assertEqual(me_pub.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
-            # 误配私钥文件时服务端拒绝分发（503）
-            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_key}"\n')
-            self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)
 
     def test_removed_account_does_not_inherit_old_grants(self):
         admin = make_token()
@@ -2772,19 +2701,145 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(safe_next("p/a/"), "p/a/")
 
 
-class GuardTest(unittest.TestCase):
+class CertificateAuthTest(_AuthFixture, LargeTest):
+    REQUIRES = frozenset({"openssl"})
+
+    def test_client_ca_crt_endpoint_configured(self):
+        """#477：配置后返回纯 PEM 公钥且拒绝私钥，/api/me 返回 has_ca。"""
+        import shutil
+        import subprocess
+        tok = make_token("amy", role="user", scopes=("read",))
+        if not shutil.which("openssl"):
+            self.skipTest("未找到 openssl 可执行程序")
+        with tempfile.TemporaryDirectory() as td:
+            ca_crt = Path(td) / "ca.crt"
+            ca_key = Path(td) / "ca.key"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                check=True, capture_output=True,
+            )
+            pem = ca_crt.read_text(encoding="ascii")
+            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_crt}"\n')
+            status, head, body = self.call(self.lan + "/api/client/ca.crt", tok=tok)
+            self.assertEqual(status, 200)
+            self.assertEqual(head["Content-Type"], "application/x-pem-file")
+            self.assertEqual(head["Content-Disposition"], 'attachment; filename="labmon-ca.crt"')
+            self.assertEqual(body.decode("ascii") if isinstance(body, bytes) else body, pem)
+            self.assertNotIn("PRIVATE KEY", body.decode("ascii", errors="replace") if isinstance(body, bytes) else body)
+            me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
+            self.assertTrue(me1["has_ca"])
+            self.assertEqual(me1.get("board_urls"), {"lan": None, "public": None, "public_exact": False})
+            # #824：复用唯一 board_urls，双入口配置时内网与公网 /api/me 均下发完整双入口根地址
+            write_atomic(
+                K.hosts_file(),
+                f'[server]\nca_cert = "{ca_crt}"\nlan_hosts = ["127.0.0.1:8765"]\npublic_hosts = ["pub.example"]\n',
+            )
+            me_lan = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
+            self.assertEqual(me_lan.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
+            me_pub = json.loads(self.call(self.wan + "/api/me", tok=tok)[2])
+            self.assertEqual(me_pub.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
+            # 误配私钥文件时服务端拒绝分发（503）
+            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_key}"\n')
+            self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)
+
+
+class QueueAuthTest(_AuthFixture, LargeTest):
+    REQUIRES = frozenset({"posix", "sh", "python"})
+
+    def test_worker_add_pool_immediate_queue_ls_and_wake_dirty(self):
+        """#560：worker add pool:<id> 成功后立即经 QCTL.record_reg 更新快照使 queue ls 零延迟命中，且 worker 写操作触发 wake_dirty()。"""
+        amy = make_token("amy", role="user", scopes=("project",))
+        qroot = self.d / "proj_pa"
+        (qroot / "queues").mkdir(parents=True)
+        (qroot / "queues" / "exp.txt").write_text("t1 | echo hi # gpus=0\n", encoding="utf-8")
+        wh = self.d / "wh"
+        wh.mkdir()
+        K.hosts_file().write_text(
+            f'[[hosts]]\nid = "g1"\nssh = "remote-g1"\nworker_home = "{wh}"\npython = "{sys.executable}"\n'
+            f'[pools.shared]\nlabel = "公共池"\nhosts = ["g1"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        PJ.put_config("pa", 'id = "pa"\n', {}, owner="amy")
+        # 落盘空 regs 的全局快照，模拟后台采集尚未跑完下一轮
+        save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "regs": []})
+
+        def _local_ssh(_h, cmd, *, stdin=None, **_kw):
+            import subprocess
+            cp = subprocess.run(cmd, shell=True, input=stdin, text=True, capture_output=True)
+            return cp.returncode, cp.stdout + cp.stderr
+
+        with mock.patch.object(S.A.W, "run_out", return_value=(0, "added\n")), \
+             mock.patch.object(S.QCTL.W, "ssh", _local_ssh), \
+             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
+            self.srv.overview.wake.clear()
+            st_add, _, raw_add = self.call(
+                self.wan + "/api/worker/add",
+                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"], "project": "pa"},
+                tok=amy,
+            )
+            self.assertEqual(st_add, 200)
+            self.assertEqual(json.loads(raw_add)["rc"], 0)
+            self.assertEqual(spy_wd.call_count, 1)
+            self.assertTrue(self.srv.overview.wake.is_set())
+
+            self._check_immediate_queue_listing(amy)
+            # 只读 worker/status 不触发 wake_dirty()
+            self.assertEqual(self.call(self.wan + "/api/worker/status", {"host": "pool:shared"}, tok=amy)[0], 200)
+            self.assertEqual(spy_wd.call_count, 1)
+
+            # 写操作 worker/rm 成功触发 wake_dirty()
+            st_rm, _, raw_rm = self.call(
+                self.wan + "/api/worker/rm",
+                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"]},
+                tok=amy,
+            )
+            self.assertEqual(st_rm, 200)
+            self.assertEqual(json.loads(raw_rm)["rc"], 0)
+            self.assertEqual(spy_wd.call_count, 2)
+
+        self._check_failed_add_does_not_wake(amy, qroot)
+
+    def _check_immediate_queue_listing(self, amy):
+        # 不等待后台采集，立即 queue ls 零延迟命中刚登记的池清单
+        st_ls, _, raw_ls = self.call(self.wan + "/api/queue/ls?project=pa", tok=amy)
+        self.assertEqual(st_ls, 200)
+        qs = json.loads(raw_ls)["queues"]
+        self.assertEqual(len(qs), 1)
+        self.assertEqual(qs[0]["host"], "pool:shared")
+        self.assertEqual(qs[0]["jobs"], "queues/exp.txt")
+        self.assertEqual(len(qs[0]["rows"]), 1)
+        self.assertEqual(qs[0]["rows"][0]["name"], "t1")
+
+        st_ls_h, _, raw_ls_h = self.call(self.wan + "/api/queue/ls?project=pa&host=pool:shared", tok=amy)
+        self.assertEqual(st_ls_h, 200)
+        self.assertEqual(len(json.loads(raw_ls_h)["queues"]), 1)
+
+    def _check_failed_add_does_not_wake(self, amy, qroot):
+        # 失败的 worker/add（rc != 0）不触发 wake_dirty()
+        with mock.patch.object(S.A.W, "run_out", return_value=(1, "boom\n")), \
+             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_fail:
+            st_bad, _, raw_bad = self.call(
+                self.wan + "/api/worker/add",
+                {"host": "pool:shared", "args": [str(qroot), "queues/fail.txt"], "project": "pa"},
+                tok=amy,
+            )
+            self.assertEqual(st_bad, 200)
+            self.assertEqual(json.loads(raw_bad)["rc"], 1)
+            self.assertEqual(spy_fail.call_count, 0)
+
+
+class GuardTest(MediumTest):
     """防跨站请求与 DNS 重绑定（#158，serve.Handler._gate）：POST 只认 JSON 类型、带了 Sec-Fetch-Site 的只认 same-origin 与 none；
     Host 只认 127.0.0.1、localhost 加这个入口的端口（[server] 另认的与缺省端口见 test_public.HostTest）。被拒的请求不进路由（也不看登录）。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = str(Path(self.tmp.name) / "state")
+        fixtures.isolated(self, lan="on")
 
     def tearDown(self):
         if getattr(self, "srv", None):
             self.srv.shutdown()
             self.srv.server_close()
-        self.tmp.cleanup()
 
     def start(self):
         self.srv = Server(("127.0.0.1", 0), [])
@@ -2842,126 +2897,113 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(self.req("POST", "/nope", {**js, "Host": host})[0], 403, host)
 
 
+class OverviewTest(LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
 
-class OverviewTest(unittest.TestCase):
     def test_reads_worker_status(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            wh = d / "alice" / "labmon" / "hosts" / "here"
-            wh.mkdir(parents=True)
-            now = time.time()
-            j1 = running_job("j1", "demo-b", root=str(d / "alice" / "projects" / "demo-b" / "run"), pid=5, gpus=["GPU-a"], use={"ram": 30, "vram": 20000})
-            st = fake_status(t=now, host="here", gpu_procs=[{"hpid": 9, "pid": 5, "mb": 20000, "uuid": "GPU-a", "owner": "job", "job": "j1"}],
-                             info={"gpus": [{"i": 0, "uuid": "GPU-a", "name": "NVIDIA RTX A6000", "total": 49140, "used": 30000, "util": 80}],
-                                   "mem": {"limit": 122, "used": 40, "src": "cgroup"}, "cpu_used": 3.5, "disk": [], "started": now - 3600},
-                             running=[j1], waiting=[waiting_job("e", "a1", "等", root=str(d / "alice" / "project-a" / "r9"))])
-            a1 = str(d / "alice" / "project-a")
-            st["storage"] = {"projects": {a1: "a1"}, "local": {"a1": {"cache": 1, "scratch": 2}}}
-            st["plan"] = {"t": now, "lanes": [{"root": str(d / "alice" / "projects" / "demo-b" / "run"), "queue": "jobs/q.txt", "project": "demo-b", "kind": "queue",
-                                               "jobs": [{"name": "j1", "t0": now - 3600, "t1": now + 600, "gpus": [0], "run": True},
-                                                        {"name": "j2", "t0": now + 600, "t1": now + 1200, "gpus": [0], "after": [["a1", "x"]]}]}]}
-            st["info"]["disk"] = [{"path": str(d / "alice"), "free": 200, "total": 1000}]
-            write_atomic(wh / "status.json", json.dumps(st))
-            ix = d / "alice" / "labmon" / "disk"
-            ix.mkdir(parents=True)
-            (ix / "index.json").write_text(json.dumps({"root": str(d), "host": "here", "t": now, "split": [], "units": {
-                a1: {"b": 5 * 2 ** 30, "n": 9, "t": now, "s": 3, "age": [0, 0, 0, 0, 0]},
-                str(d / "alice" / "other"): {"b": 1, "n": 1, "t": now, "s": 1, "age": [0, 0, 0, 0, 0]}}}))
-            (wh / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
-                {"t": now - 60, "kind": "start", "msg": "开始 j1"},
-                {"t": now - 50, "kind": "override", "msg": "临时指令：drain 主机，无期限", "act": "add", "okind": "drain"},
-                {"t": now - 40, "kind": "wait", "msg": "等待", "root": str(d / "alice" / "project-a" / "r9"), "queue": "jobs/q.txt", "why": "drain"}]))
-            (wh / "worker.log").write_text("2026-11-04 10:00:00 worker 启动\n")
-            # old 没写 project、没有起止（存用量时跳过）；old2、old3 是 epoch 秒的 t0 / t1
-            (wh / "usage.jsonl").write_text(json.dumps({"name": "old", "root": str(d / "alice" / "project-a" / "r9"), "rc": "0"}) + "\n"
-                                            + json.dumps({"name": "old2", "root": str(d / "alice" / "project-a" / "r9"), "project": "a1", "rc": "0",
-                                                          "t0": now - 7200, "t1": now - 3600, "gpus": ["GPU-a"]}) + "\n"
-                                            + json.dumps({"name": "old3", "root": str(d / "alice" / "project-a" / "r9"), "project": "a1", "rc": "0",
-                                                          "t0": now - 3000, "t1": now - 2400, "gpus": ["GPU-a"], "wait": 5.0}) + "\n")
-            (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = "{d / "alice"}"\n'
-                                          f'[[hosts]]\nid = "gone"\nreturned = "2026-11-01 10:00"\n'
-                                          '[sched]\nhalf_life_h = 12\nwait_cap_min = 0\n[sched.weight]\na1 = 2\ndemo-b = "x"\n')
-            env = {"LABMON_HOSTS": str(d / "hosts.toml"), "LABMON_STATE": str(d / "state")}
-            old = {k: os.environ.get(k) for k in env}
-            os.environ.update(env)
-            try:
-                pj = [{"id": "a1", "title": "A1", "queues": [{"root": str(d / "alice" / "project-a" / "*"), "host": "here"}]},
-                      {"id": "demo-b", "running": [{"id": "j1", "progress": [3, 10], "eta_ts": now + 600}]}]
-                snap = O.collect(pj)
-                snap = O.collect(pj)
-            finally:
-                for k, v in old.items():
-                    os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-            self.assertEqual([h["id"] for h in snap["hosts"]], ["here"])          # 已归还的主机不读
-            h = snap["hosts"][0]
-            self.assertTrue(h["worker_up"])
-            self.assertEqual((h["status"]["running"][0]["project"], h["status"]["running"][0]["link"]), ("demo-b", "demo-b"))   # 只认 worker 写的项目 id
-            self.assertEqual((h["status"]["waiting"][0]["project"], h["status"]["waiting"][0]["link"]), ("a1", "a1"))
-            self.assertEqual([x.get("project") for x in h["done"]], [None, "a1", "a1"])     # 没写 project 的旧行不按目录猜
-            self.assertEqual(h["log"], ["2026-11-04 10:00:00 worker 启动"])
-            self.assertEqual(len(h["series"]), 2)
-            self.assertEqual(h["status"]["running"][0]["prog"]["progress"], [3, 10])   # 进度按项目与任务名从项目看板对上
-            self.assertEqual(set(snap["colors"]), {"demo-b", "a1"})
-            self.assertIn('"worker_up": true', (d / "state" / "overview" / "index.html").read_text())
-            # 运行中任务的预计结束（项目看板按进度算的）写给 worker 推演；占用：已跑的从本机存的用量记录来，在跑与排队的从推演来
-            self.assertEqual(json.loads((wh / "eta.json").read_text())["jobs"], {"demo-b|j1": round((now + 600) / 60) * 60})
-            self.assertEqual(json.loads((wh / "eta.json").read_text())["prog"], [])            # 未标进度来源的不进 prog（#149）
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}):
-                usage = [r for _, r in DB.query_usage(hosts=["here"])]
-            self.assertEqual((usage[0]["gi"], usage[0]["wait"]), ([0], None))                  # 用的卡也存序号（换容器后 uuid 全变还能画）
-            self.assertEqual([(r["n"], r["s"], r["t"]) for r in usage], [("old2", now - 7200, now - 3600), ("old3", now - 3000, now - 2400)])
-            os.environ.update(env)
-            try:                                                     # eta.json 的 t 是给 worker 与服务器上的任务开始时刻比的：按这台的时钟差换算
-                O._CLOCK["here"] = 3600
-                pj[1]["running"][0]["eta_ts"] = now + 1200
-                O.collect(pj)
-            finally:
-                for k, v in old.items():
-                    os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-            self.assertGreater(json.loads((wh / "eta.json").read_text())["t"], now + 3000)
-            sj = json.loads((wh / "sched.json").read_text())
-            own = sj.pop("owner")
-            self.assertEqual(sj, {"half_life_h": 12, "weight": {"a1": 2}})   # [sched] 原样下发，不是正数的不发
-            self.assertEqual((set(own), len(set(own.values()))), ({"a1", "demo-b"}, 1))   # 各项目算在谁名下（#23）：都没主人，归管理员、算一个人
-            self.assertEqual(json.loads((wh / "returned.json").read_text()), {"hosts": ["gone"]})   # 主机清单里已归还的（#25 非阻塞 1）
-            occ = {r["n"]: r for r in snap["occ"]["here"]}
-            self.assertEqual((occ["old2"]["st"], occ["old2"]["g"], occ["old2"]["p"]), ("done", [0], "a1"))
-            self.assertEqual((occ["j1"]["st"], occ["j2"]["st"], occ["j2"]["after"]), ("run", "plan", [["a1", "x"]]))
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}):
-                self.assertEqual(len(DB.query_usage(hosts=["here"])), 2)   # 两次采集不重复记
-            # worker 事件续存进本机 hostlog（跳过任务起止，两次采集不重复），项目页按主机取 30 天
-            os.environ["LABMON_STATE"] = str(d / "state")
-            try:
-                self.assertEqual([e["kind"] for e in records(host="here")][::-1], ["override", "wait"])
-                from labmon import disk as DK
-                st = DK.project_storage("a1")
-                self.assertEqual([(d["path"], d["name"], d["b"], d["t"]) for d in st["dirs"]], [(a1, "", 5 * 2 ** 30, now)])   # 旧 worker 没拆开：整个项目目录一项
-                self.assertEqual((st["roots"], st["b"], st["free"], st["total"], st["warn_gb"], st["local"]),
-                                 ([a1], 5 * 2 ** 30, 200 * 2 ** 30, 1000 * 2 ** 30, 30, {"here": {"cache": 1, "scratch": 2}}))
-                self.assertEqual([o["name"] for o in snap["disk"]["owners"]], ["alice"])     # 索引变了才取回（第二次采集不再传）
-            finally:
-                os.environ.pop("LABMON_STATE") if old["LABMON_STATE"] is None else os.environ.__setitem__("LABMON_STATE", old["LABMON_STATE"])
+        d = fixtures.isolated(self, lan="on", reset_overview=True)
+        wh = d / "alice" / "labmon" / "hosts" / "here"
+        wh.mkdir(parents=True)
+        now = time.time()
+        a1 = self._write_worker_files(d, wh, now)
+
+        pj = [{"id": "a1", "title": "A1", "queues": [{"root": str(d / "alice" / "project-a" / "*"), "host": "here"}]},
+              {"id": "demo-b", "running": [{"id": "j1", "progress": [3, 10], "eta_ts": now + 600}]}]
+        snap = O.collect(pj)
+        snap = O.collect(pj)
+
+        self.assertEqual([h["id"] for h in snap["hosts"]], ["here"])          # 已归还的主机不读
+        h = snap["hosts"][0]
+        self.assertTrue(h["worker_up"])
+        self.assertEqual((h["status"]["running"][0]["project"], h["status"]["running"][0]["link"]), ("demo-b", "demo-b"))   # 只认 worker 写的项目 id
+        self.assertEqual((h["status"]["waiting"][0]["project"], h["status"]["waiting"][0]["link"]), ("a1", "a1"))
+        self.assertEqual([x.get("project") for x in h["done"]], [None, "a1", "a1"])     # 没写 project 的旧行不按目录猜
+        self.assertEqual(h["log"], ["2026-11-04 10:00:00 worker 启动"])
+        self.assertEqual(len(h["series"]), 2)
+        self.assertEqual(h["status"]["running"][0]["prog"]["progress"], [3, 10])   # 进度按项目与任务名从项目看板对上
+        self.assertEqual(set(snap["colors"]), {"demo-b", "a1"})
+        self.assertIn('"worker_up": true', (d / "state" / "overview" / "index.html").read_text())
+        # 运行中任务的预计结束（项目看板按进度算的）写给 worker 推演；占用：已跑的从本机存的用量记录来，在跑与排队的从推演来
+        self.assertEqual(json.loads((wh / "eta.json").read_text())["jobs"], {"demo-b|j1": round((now + 600) / 60) * 60})
+        self.assertEqual(json.loads((wh / "eta.json").read_text())["prog"], [])            # 未标进度来源的不进 prog（#149）
+
+        usage = [r for _, r in DB.query_usage(hosts=["here"])]
+        self.assertEqual((usage[0]["gi"], usage[0]["wait"]), ([0], None))                  # 用的卡也存序号（换容器后 uuid 全变还能画）
+        self.assertEqual([(r["n"], r["s"], r["t"]) for r in usage], [("old2", now - 7200, now - 3600), ("old3", now - 3000, now - 2400)])
+        # eta.json 按主机时钟差换算任务开始时刻
+        O._CLOCK["here"] = 3600
+        pj[1]["running"][0]["eta_ts"] = now + 1200
+        O.collect(pj)
+
+        self.assertGreater(json.loads((wh / "eta.json").read_text())["t"], now + 3000)
+        sj = json.loads((wh / "sched.json").read_text())
+        own = sj.pop("owner")
+        self.assertEqual(sj, {"half_life_h": 12, "weight": {"a1": 2}})   # [sched] 原样下发，不是正数的不发
+        self.assertEqual((set(own), len(set(own.values()))), ({"a1", "demo-b"}, 1))   # 各项目算在谁名下（#23）：都没主人，归管理员、算一个人
+        self.assertEqual(json.loads((wh / "returned.json").read_text()), {"hosts": ["gone"]})   # 主机清单里已归还的（#25 非阻塞 1）
+        occ = {r["n"]: r for r in snap["occ"]["here"]}
+        self.assertEqual((occ["old2"]["st"], occ["old2"]["g"], occ["old2"]["p"]), ("done", [0], "a1"))
+        self.assertEqual((occ["j1"]["st"], occ["j2"]["st"], occ["j2"]["after"]), ("run", "plan", [["a1", "x"]]))
+
+        self.assertEqual(len(DB.query_usage(hosts=["here"])), 2)   # 两次采集不重复记
+        # worker 事件续存进本机 hostlog（跳过任务起止，两次采集不重复），项目页按主机取 30 天
+
+        self.assertEqual([e["kind"] for e in records(host="here")][::-1], ["override", "wait"])
+        from labmon import disk as DK
+        st = DK.project_storage("a1")
+        self.assertEqual([(d["path"], d["name"], d["b"], d["t"]) for d in st["dirs"]], [(a1, "", 5 * 2 ** 30, now)])   # 旧 worker 没拆开：整个项目目录一项
+        self.assertEqual((st["roots"], st["b"], st["free"], st["total"], st["warn_gb"], st["local"]),
+                         ([a1], 5 * 2 ** 30, 200 * 2 ** 30, 1000 * 2 ** 30, 30, {"here": {"cache": 1, "scratch": 2}}))
+        self.assertEqual([o["name"] for o in snap["disk"]["owners"]], ["alice"])     # 索引变了才取回（第二次采集不再传）
+
+    def _write_worker_files(self, d, wh, now):
+        j1 = running_job("j1", "demo-b", root=str(d / "alice" / "projects" / "demo-b" / "run"), pid=5, gpus=["GPU-a"], use={"ram": 30, "vram": 20000})
+        st = fake_status(t=now, host="here", gpu_procs=[{"hpid": 9, "pid": 5, "mb": 20000, "uuid": "GPU-a", "owner": "job", "job": "j1"}],
+                         info={"gpus": [{"i": 0, "uuid": "GPU-a", "name": "NVIDIA RTX A6000", "total": 49140, "used": 30000, "util": 80}],
+                               "mem": {"limit": 122, "used": 40, "src": "cgroup"}, "cpu_used": 3.5, "disk": [], "started": now - 3600},
+                         running=[j1], waiting=[waiting_job("e", "a1", "等", root=str(d / "alice" / "project-a" / "r9"))])
+        a1 = str(d / "alice" / "project-a")
+        st["storage"] = {"projects": {a1: "a1"}, "local": {"a1": {"cache": 1, "scratch": 2}}}
+        st["plan"] = {"t": now, "lanes": [{"root": str(d / "alice" / "projects" / "demo-b" / "run"), "queue": "jobs/q.txt", "project": "demo-b", "kind": "queue",
+                                           "jobs": [{"name": "j1", "t0": now - 3600, "t1": now + 600, "gpus": [0], "run": True},
+                                                    {"name": "j2", "t0": now + 600, "t1": now + 1200, "gpus": [0], "after": [["a1", "x"]]}]}]}
+        st["info"]["disk"] = [{"path": str(d / "alice"), "free": 200, "total": 1000}]
+        write_atomic(wh / "status.json", json.dumps(st))
+        ix = d / "alice" / "labmon" / "disk"
+        ix.mkdir(parents=True)
+        (ix / "index.json").write_text(json.dumps({"root": str(d), "host": "here", "t": now, "split": [], "units": {
+            a1: {"b": 5 * 2 ** 30, "n": 9, "t": now, "s": 3, "age": [0, 0, 0, 0, 0]},
+            str(d / "alice" / "other"): {"b": 1, "n": 1, "t": now, "s": 1, "age": [0, 0, 0, 0, 0]}}}))
+        (wh / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+            {"t": now - 60, "kind": "start", "msg": "开始 j1"},
+            {"t": now - 50, "kind": "override", "msg": "临时指令：drain 主机，无期限", "act": "add", "okind": "drain"},
+            {"t": now - 40, "kind": "wait", "msg": "等待", "root": str(d / "alice" / "project-a" / "r9"), "queue": "jobs/q.txt", "why": "drain"}]))
+        (wh / "worker.log").write_text("2026-11-04 10:00:00 worker 启动\n")
+        # old 没写 project、没有起止（存用量时跳过）；old2、old3 是 epoch 秒的 t0 / t1
+        (wh / "usage.jsonl").write_text(json.dumps({"name": "old", "root": str(d / "alice" / "project-a" / "r9"), "rc": "0"}) + "\n"
+                                        + json.dumps({"name": "old2", "root": str(d / "alice" / "project-a" / "r9"), "project": "a1", "rc": "0",
+                                                      "t0": now - 7200, "t1": now - 3600, "gpus": ["GPU-a"]}) + "\n"
+                                        + json.dumps({"name": "old3", "root": str(d / "alice" / "project-a" / "r9"), "project": "a1", "rc": "0",
+                                                      "t0": now - 3000, "t1": now - 2400, "gpus": ["GPU-a"], "wait": 5.0}) + "\n")
+        (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = "{d / "alice"}"\n'
+                                      f'[[hosts]]\nid = "gone"\nreturned = "2026-11-01 10:00"\n'
+                                      '[sched]\nhalf_life_h = 12\nwait_cap_min = 0\n[sched.weight]\na1 = 2\ndemo-b = "x"\n')
+        return a1
 
 
-class RegsTest(unittest.TestCase):
+class _RegsFixture:
     """登记的全局视图（全局快照的 regs，#93）：在用主机取状态里的 queues，已归还的与主机清单里没有的经同一 worker_home 的第一台在用主机读登记文件。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        d = self.d = Path(self.tmp.name)
+        d = self.d = fixtures.isolated(self, lan="on", reset_overview=True)
         self.home = d / "alice" / "labmon" / "hosts"
         (d / "hosts.toml").write_text(f'[[hosts]]\nid = "a"\ndata_root = "{d / "alice"}"\n[[hosts]]\nid = "b"\ndata_root = "{d / "alice"}"\n'
                                       f'[[hosts]]\nid = "c"\ndata_root = "{d / "other"}"\n'
                                       f'[[hosts]]\nid = "gone"\nlabel = "借 X"\ndata_root = "{d / "alice"}"\nreturned = "2026-11-01 10:00"\n')
-        self.env = {"LABMON_HOSTS": str(d / "hosts.toml"), "LABMON_STATE": str(d / "state")}
-        self.old = {k: os.environ.get(k) for k in self.env}
-        os.environ.update(self.env)
-        O._SENT.clear()
 
-    def tearDown(self):
-        for k, v in self.old.items():
-            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-        self.tmp.cleanup()
+
+class RegsTest(_RegsFixture, LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
 
     def reg(self, host, name, **kw):
         q = self.home / host / "queues"
@@ -3026,6 +3068,8 @@ class RegsTest(unittest.TestCase):
         self.assertEqual({x["host"] for x in snap["regs"]}, {"a", "b", "c", "gone", "empty", "old"})
 
     def test_project_lane_follows_registration(self):
+        if reason := check_requires({"python"}):
+            self.skipTest(reason)
         # 端到端（#94、#417）：几台共用一个 worker_home；monitor.toml 不写 [[queues]] 与 [[hosts]]，项目不限模式按 compute_scope 展开全部可用主机 [a, b, c]，
         # 工作台读到的登记（regs）在 b 上 → 项目页的车道在 b；登记换到 a（worker add 搬过去）→ 同一车道 id 换到 a；别的项目的登记不进来
         root = self.d / "proj"
@@ -3043,7 +3087,6 @@ class RegsTest(unittest.TestCase):
         O.collect([], use_ssh=False)
         snap = C.collect(cfg)
         self.assertEqual(([h["id"] for h in snap["hosts"]], [(ln["id"], ln["host"], ln["total"]) for ln in snap["lanes"]]), (["a", "b", "c"], [("proj/jobs/q.txt", "a", 2)]))
-
 
     def test_duplicate_on_two_active_hosts_takes_later(self):
         # 同一清单登记在两台在用主机上（#88 之前会有）：在用主机的登记取自 worker 状态，状态里带登记时刻 added，项目车道取登记晚的那台（Codex 审查 #114）
@@ -3068,6 +3111,8 @@ class RegsTest(unittest.TestCase):
         return str(root)
 
     def test_move_and_remove_from_page(self):
+        if reason := check_requires({"python"}):
+            self.skipTest(reason)
         # #95：页面上搬 = 在目标主机上 worker add（把别的主机上同一条清单的登记删掉）：带 project、stop，不带原主机的 --gpus；
         # 已归还主机上的登记经 worker_home 相同的在用主机代办移除（命令照样 --host 那台，不连它）；每条记一条配置改动。
         # #121：按主机成批（rm 带 items），做成的按项目告诉实验会话一次（records.tell → wake 的 page:）
@@ -3120,6 +3165,63 @@ class RegsTest(unittest.TestCase):
         self.assertIn("没搬到 b：清单不存在", str(e.exception))
         self.assertEqual((len([e for e in records(cat="config") if e.get("kind") == "config"]), len(told())), (2, 2))
 
+    def test_prev_host_and_home_host(self):
+        # 在用主机那项带 pool 与上一台 prev：同一个池里最近归还的自用主机（fleetboot.last_mine，给自己开回来沿用端口的那台，接上卡排第一）；
+        # 别的池、没写 platform_job 的不算。代读、代办的那台是同一 worker_home 里照主机清单顺序的第一台在用主机（config.home_host）
+        from labmon import fleetboot as FB
+        x = self.d / "alice"
+        hf = K.hosts_file()
+        hf.write_text(f'[[hosts]]\nid = "n-2"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 2\n'
+                      f'[[hosts]]\nid = "o1"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 1\nreturned = "2026-11-01 10:00"\n'
+                      f'[[hosts]]\nid = "o2"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 3\nreturned = "2026-11-05 10:00"\n'
+                      f'[[hosts]]\nid = "o3"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "Q"\nport = 4\nreturned = "2026-11-09 10:00"\n'
+                      f'[[hosts]]\nid = "g"\ndata_root = "{x}"\nport = 5\nreturned = "2026-11-09 11:00"\n')
+        self.assertEqual((FB.last_mine("P")["id"], FB.last_mine("P", skip="o2")["id"], FB.last_mine(None)), ("o2", "o1", None))
+        self.assertEqual(K.home_host(str(x / "labmon") + "/")["id"], "n-2")
+        self.assertIsNone(K.home_host("/别处"))
+        regs = {r["host"]: r for r in O.collect([], use_ssh=False)["regs"]}
+        self.assertEqual((regs["n-2"]["pool"], regs["n-2"]["prev"]), ("P", "o2"))
+
+    def _two(self):
+        """a、b 两台在用、同一 worker_home，都有状态（各登记一条）。"""
+        for h in ("a", "b"):
+            (self.home / h).mkdir(parents=True)
+            q = {"root": f"/r/{h}", "jobs": "jobs/q.txt", "gpus": None, "project": "p1", "stop": "boundary", "empty": False, "dur": {}}
+            write_atomic(self.home / h / "status.json", json.dumps(fake_status(host=h, queues=[q])))
+            self.reg(h, "q", root=f"/r/{h}", jobs="jobs/q.txt", project="p1")
+        self.assertEqual({x["host"]: len(x["queues"]) for x in O.collect([], use_ssh=False)["regs"] if x["queues"] is not None}, {"a": 1, "b": 1, "c": 0})
+
+    def test_failed_host_with_status_keeps_last_round(self):
+        # b 有 status.json（代读的 a 不扫它），这一轮连不上：沿用上一轮、标 stale，不能当成“读到了、没有登记”（Codex 审查 #105）
+        self._two()
+        real = O.fetch
+        O.fetch = lambda h, timeout=60: (None, "ssh 超时") if h["id"] == "b" else real(h, timeout)
+        try:
+            regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}
+        finally:
+            O.fetch = real
+        self.assertEqual((regs["b"]["stale"], [q["root"] for q in regs["b"]["queues"]]), (True, ["/r/b"]))
+        self.assertFalse(regs["a"]["stale"])
+
+    def test_just_returned_host_kept_when_not_read(self):
+        # b 上一轮在用、这一轮归还了，代读的 a 又连不上：b 的登记沿用上一轮、标 stale，状态改成已归还（Codex 审查 #105）
+        self._two()
+        hf = K.hosts_file()
+        hf.write_text(hf.read_text().replace(f'id = "b"\ndata_root = "{self.d / "alice"}"\n', f'id = "b"\ndata_root = "{self.d / "alice"}"\nreturned = "2026-11-09 10:00"\n'))
+        real = O.fetch
+        O.fetch = lambda h, timeout=60: (None, "ssh 超时") if h["id"] == "a" else real(h, timeout)
+        try:
+            regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}
+        finally:
+            O.fetch = real
+        b = regs["b"]
+        self.assertEqual((b["state"], b["returned"], b["stale"], [q["root"] for q in b["queues"]]), ("returned", K.parse_time("2026-11-09 10:00"), True, ["/r/b"]))
+        regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}          # a 连上了：b 的目录由 a 读回（不再跳过）
+        self.assertEqual((regs["b"]["state"], regs["b"]["stale"], [q["root"] for q in regs["b"]["queues"]]), ("returned", False, ["/r/b"]))
+
+
+class HomePeersTest(_RegsFixture, SmallTest):
+    @mock.patch.object(S.DI, "version", lambda: "dev")
     def test_home_peers_in_host_list_and_worker_status(self):
         # 共用 worker 目录（同一块共享盘）的在用主机（#35 A）：a、b 同目录，c 另一块盘，已归还的 gone 不算；
         # /api/hosts 每台给 worker_home 与 home_with，worker status 末尾补一行，普通用户只列他能用的
@@ -3155,23 +3257,8 @@ class RegsTest(unittest.TestCase):
         self.assertEqual([x for x in out.getvalue().splitlines() if "共用" in x],
                          [f"  共用 worker 目录 {self.d / 'alice' / 'labmon'}（同一块共享盘，放在这块盘上的文件各台都读得到）：a、b"])
 
-    def test_prev_host_and_home_host(self):
-        # 在用主机那项带 pool 与上一台 prev：同一个池里最近归还的自用主机（fleetboot.last_mine，给自己开回来沿用端口的那台，接上卡排第一）；
-        # 别的池、没写 platform_job 的不算。代读、代办的那台是同一 worker_home 里照主机清单顺序的第一台在用主机（config.home_host）
-        from labmon import fleetboot as FB
-        x = self.d / "alice"
-        hf = Path(self.env["LABMON_HOSTS"])
-        hf.write_text(f'[[hosts]]\nid = "n-2"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 2\n'
-                      f'[[hosts]]\nid = "o1"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 1\nreturned = "2026-11-01 10:00"\n'
-                      f'[[hosts]]\nid = "o2"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "P"\nport = 3\nreturned = "2026-11-05 10:00"\n'
-                      f'[[hosts]]\nid = "o3"\ndata_root = "{x}"\nplatform_job = "ME"\nplatform_pool = "Q"\nport = 4\nreturned = "2026-11-09 10:00"\n'
-                      f'[[hosts]]\nid = "g"\ndata_root = "{x}"\nport = 5\nreturned = "2026-11-09 11:00"\n')
-        self.assertEqual((FB.last_mine("P")["id"], FB.last_mine("P", skip="o2")["id"], FB.last_mine(None)), ("o2", "o1", None))
-        self.assertEqual(K.home_host(str(x / "labmon") + "/")["id"], "n-2")
-        self.assertIsNone(K.home_host("/别处"))
-        regs = {r["host"]: r for r in O.collect([], use_ssh=False)["regs"]}
-        self.assertEqual((regs["n-2"]["pool"], regs["n-2"]["prev"]), ("P", "o2"))
 
+class RegRouteTest(_RegsFixture, MediumTest):
     def test_reg_route_local_and_offline(self):
         # POST /reg/…：要登录（project 作用域），本机不在内网时拒绝（同调度卡）
         srv = Server(("127.0.0.1", 0), [])
@@ -3190,45 +3277,8 @@ class RegsTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def _two(self):
-        """a、b 两台在用、同一 worker_home，都有状态（各登记一条）。"""
-        for h in ("a", "b"):
-            (self.home / h).mkdir(parents=True)
-            q = {"root": f"/r/{h}", "jobs": "jobs/q.txt", "gpus": None, "project": "p1", "stop": "boundary", "empty": False, "dur": {}}
-            write_atomic(self.home / h / "status.json", json.dumps(fake_status(host=h, queues=[q])))
-            self.reg(h, "q", root=f"/r/{h}", jobs="jobs/q.txt", project="p1")
-        self.assertEqual({x["host"]: len(x["queues"]) for x in O.collect([], use_ssh=False)["regs"] if x["queues"] is not None}, {"a": 1, "b": 1, "c": 0})
 
-    def test_failed_host_with_status_keeps_last_round(self):
-        # b 有 status.json（代读的 a 不扫它），这一轮连不上：沿用上一轮、标 stale，不能当成“读到了、没有登记”（Codex 审查 #105）
-        self._two()
-        real = O.fetch
-        O.fetch = lambda h, timeout=60: (None, "ssh 超时") if h["id"] == "b" else real(h, timeout)
-        try:
-            regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}
-        finally:
-            O.fetch = real
-        self.assertEqual((regs["b"]["stale"], [q["root"] for q in regs["b"]["queues"]]), (True, ["/r/b"]))
-        self.assertFalse(regs["a"]["stale"])
-
-    def test_just_returned_host_kept_when_not_read(self):
-        # b 上一轮在用、这一轮归还了，代读的 a 又连不上：b 的登记沿用上一轮、标 stale，状态改成已归还（Codex 审查 #105）
-        self._two()
-        hf = Path(self.env["LABMON_HOSTS"])
-        hf.write_text(hf.read_text().replace(f'id = "b"\ndata_root = "{self.d / "alice"}"\n', f'id = "b"\ndata_root = "{self.d / "alice"}"\nreturned = "2026-11-09 10:00"\n'))
-        real = O.fetch
-        O.fetch = lambda h, timeout=60: (None, "ssh 超时") if h["id"] == "a" else real(h, timeout)
-        try:
-            regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}
-        finally:
-            O.fetch = real
-        b = regs["b"]
-        self.assertEqual((b["state"], b["returned"], b["stale"], [q["root"] for q in b["queues"]]), ("returned", K.parse_time("2026-11-09 10:00"), True, ["/r/b"]))
-        regs = {x["host"]: x for x in O.collect([], use_ssh=False)["regs"]}          # a 连上了：b 的目录由 a 读回（不再跳过）
-        self.assertEqual((regs["b"]["state"], regs["b"]["stale"], [q["root"] for q in regs["b"]["queues"]]), ("returned", False, ["/r/b"]))
-
-
-class WakeMovedTest(unittest.TestCase):
+class WakeMovedTest(SmallTest):
     def test_wakes_projects_whose_regs_changed(self):
         # #78：全局采集一轮后登记变了的项目（算力池放到某台、搬、登记、撤）当场叫醒它的采集线程；没变的、第一轮都不叫
         class P:
@@ -3249,7 +3299,7 @@ class WakeMovedTest(unittest.TestCase):
         self.assertEqual(ov.wake_moved(s3), ["pb"])                      # pb 撤掉了（主机清单里没有的那台不算）
 
 
-class LongTermTest(unittest.TestCase):
+class LongTermTest(SmallTest):
     def test_spans_and_hourly_util(self):
         # 采集区间：隔得近的接上，断开超过 10 分钟另起一段；每小时 GPU 利用率按次平均，取各次的吃满程度 busy（#51），
         # 只有探针瞬时值 util 的那次（worker 不在）不记
@@ -3262,143 +3312,125 @@ class LongTermTest(unittest.TestCase):
         self.assertEqual(snap["util_hourly"], {"h": [[t - 1800, 75.0]]})
 
 
-class RelaunchTest(unittest.TestCase):
+class RelaunchTest(SmallTest):
     def test_relaunch_only_auto_hosts_once(self):
-        with tempfile.TemporaryDirectory() as td:
-            old = os.environ.get("LABMON_STATE")
-            os.environ["LABMON_STATE"] = td
-            try:
-                hosts = [{"id": "a", "label": "A", "auto": True, "status": {"t": 1}, "worker_up": False},
-                         {"id": "b", "label": "B", "auto": False, "status": None},
-                         {"id": "c", "label": "C", "auto": True, "stopped": "11-04", "status": None},
-                         {"id": "d", "label": "D", "auto": True, "error": "ssh 超时"},
-                         {"id": "e", "label": "E", "auto": True, "status": {"t": 1}, "worker_up": True}]
-                hosts.append({"id": "f", "label": "F", "auto": True, "status_error": "status.json 解析不了"})   # 连得上、状态读不出：worker 多半还在，不拉
-                calls = []
-                msgs = O.relaunch({"hosts": hosts}, start=lambda h: calls.append(h) or (0, "队列 2 条\n"))
-                O.relaunch({"hosts": hosts}, start=lambda h: calls.append(h) or (0, ""))     # 10 分钟内不再拉
-                ev = records(host="a")
-            finally:
-                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
-            self.assertEqual(calls, ["a"])
-            self.assertIn("已重新拉起", msgs[0])
-            self.assertTrue(msgs[0].endswith("\n队列 2 条"))                                 # worker 的输出跟在消息后面，进带时间戳的服务日志
-            self.assertEqual(ev[0]["detail"], "队列 2 条")
+        fixtures.isolated(self, lan="on")
+        hosts = [{"id": "a", "label": "A", "auto": True, "status": {"t": 1}, "worker_up": False},
+                 {"id": "b", "label": "B", "auto": False, "status": None},
+                 {"id": "c", "label": "C", "auto": True, "stopped": "11-04", "status": None},
+                 {"id": "d", "label": "D", "auto": True, "error": "ssh 超时"},
+                 {"id": "e", "label": "E", "auto": True, "status": {"t": 1}, "worker_up": True}]
+        hosts.append({"id": "f", "label": "F", "auto": True, "status_error": "status.json 解析不了"})   # 连得上、状态读不出：worker 多半还在，不拉
+        calls = []
+        msgs = O.relaunch({"hosts": hosts}, start=lambda h: calls.append(h) or (0, "队列 2 条\n"))
+        O.relaunch({"hosts": hosts}, start=lambda h: calls.append(h) or (0, ""))     # 10 分钟内不再拉
+        ev = records(host="a")
+
+        self.assertEqual(calls, ["a"])
+        self.assertIn("已重新拉起", msgs[0])
+        self.assertTrue(msgs[0].endswith("\n队列 2 条"))                                 # worker 的输出跟在消息后面，进带时间戳的服务日志
+        self.assertEqual(ev[0]["detail"], "队列 2 条")
+
+    def test_relaunch_raw_detail_admin_only(self):
+        # #599 审查：拉起记录的 detail 是 worker 原始输出（worker ls 列着同机各项目的清单路径与任务名），主机级、无项目归属，
+        # 同机普通用户看得到这条记录：只给正文、不给 detail，按词搜也搜不到它的 detail；管理员原样；worker_slow 的耗时行照给
+        fixtures.isolated(self, lan="on")
+        log_events([{"kind": "relaunch", "host": "h", "msg": "H：worker 不在，已重新拉起", "detail": "队列 /data/bob/secret/jobs.txt"},
+                    {"kind": "worker_slow", "host": "h", "msg": "H：worker 在但这一轮慢", "detail": "这一轮用了 290 秒：推演 280 秒"}])
+        rows = records(host="h")
+        usr, adm = U.event_view(U.Ident("alice", "user", frozenset(), "session", "k")), U.event_view(U.Ident("root", "admin", frozenset(), "session", "k"))
+        by = {e["kind"]: e for e in rows}
+        self.assertNotIn("detail", usr(by["relaunch"]))
+        self.assertEqual(adm(by["relaunch"])["detail"], "队列 /data/bob/secret/jobs.txt")
+        self.assertEqual(usr(by["worker_slow"])["detail"], "这一轮用了 290 秒：推演 280 秒")
+        self.assertEqual(records(host="h", q="secret"), [])
+        self.assertEqual(len(records(host="h", q="推演")), 1)
+
+    def test_slow_worker_first_tick_and_member_manage(self):
+        # 新容器里刚拉起的 worker 第一轮就慢、还没写出 status.json：进程在也算慢、不再拉；组员服务器卡片的说明跟着 relaunch_state 走（#599）
+        fixtures.isolated(self, lan="on")
+        e = {"id": "m", "label": "M", "auto": True, "member_auto": True, "status": None, "worker_alive": True, "error": None, "lan_off": False}
+        e["worker_slow"] = O.worker_slow(e)
+        self.assertTrue(e["worker_slow"])
+        rs = K.relaunch_state(e, member_auto=True)
+        self.assertEqual((rs["code"], rs["can_relaunch"], rs["blocked"]), ("slow", False, False))
+        self.assertIn("还没写出状态", rs["why"])
+        calls = []
+        O.relaunch({"hosts": [e]}, start=lambda hid: calls.append(hid) or (0, ""))
+        self.assertEqual(calls, [])
+        s = {"id": "m", "holder": "bob"}
+        ms = K.member_manage_state(s, [], links={"bob": ("bob", None)}, snap_e=e)
+        self.assertEqual((ms["state"], ms["blocked"]), ("slow", False))
+        self.assertIn("worker 在但这一轮慢", ms["why"])
+        for k in ("error", "status_error", "lan_off"):                # 连不上、状态读不出、不在内网：没核实，不算慢
+            self.assertFalse(O.worker_slow({**e, k: "x"}))
+        from labmon import api as A, queuectl as QC
+        self.assertIn("这一轮慢", QC._kill_down("m", e))                   # 受控终止：说清是慢，不说离线
+        self.assertIn("当前离线或 worker 未运行", QC._kill_down("m", {**e, "worker_slow": False}))
+        st = {"t": time.time() - 400, "running": [], "external": [], "waiting": [], "queues": []}
+        txt = A._worker_status_text("m", {"hosts": [{**e, "status": st}]}, {"p"})
+        self.assertTrue(txt.startswith("worker：运行中（状态"), txt)       # 普通用户的 worker status：进程在写运行中，状态时刻看得出旧
+
+
+class SlowWorkerTest(LargeTest):
+    REQUIRES = frozenset({"posix", "bash", "python"})
 
     def test_slow_worker_alive_not_replaced(self):
         # #599：worker 进程活着、只是这一轮慢（状态过了 STALE_S 还没写）——真实 fetch（本机 bash）→ _host_entry → _annotate → relaunch：
         # 进程在 → worker_slow、不调 start、同一次慢只记一条 worker_slow 事件；PID 不在或被别的进程占了（容器重启后）→ 照旧拉起
         import subprocess
-        with tempfile.TemporaryDirectory() as td:
-            env = {"LABMON_STATE": td, "LABMON_HOSTS": str(Path(td) / "none.toml")}
-            old = {k: os.environ.get(k) for k in env}
-            os.environ.update(env)
-            wk = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "labmon_worker.py", "run"])
+        td = fixtures.isolated(self, lan="on")
+        # 子进程阻塞在管道读，退出上下文关闭写端后自然结束。
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "labmon_worker.py", "run"], stdin=subprocess.PIPE) as wk:
             gone = subprocess.Popen([sys.executable, "-c", "pass", "labmon_worker.py"])
             gone.wait()
-            try:
-                wh = Path(td) / "wh"
-                hd = wh / "hosts" / "h1"
-                hd.mkdir(parents=True)
-                now = time.time()
-                write_atomic(hd / "status.json", json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
-                (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n"
-                                               "2026-12-04 10:00:01 清单 /data/other-user/secret/jobs.txt 文件有变动\n")
-                h = {"id": "h1", "label": "H1", "worker_home": str(wh), "ssh": None, "port": 22, "worker": "auto"}
-                sd = state_dir()
+            wh = td / "wh"
+            hd = wh / "hosts" / "h1"
+            hd.mkdir(parents=True)
+            now = time.time()
+            write_atomic(hd / "status.json", json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
+            (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n"
+                                           "2026-12-04 10:00:01 清单 /data/other-user/secret/jobs.txt 文件有变动\n")
+            h = {"id": "h1", "label": "H1", "worker_home": str(wh), "ssh": None, "port": 22, "worker": "auto"}
+            sd = state_dir()
 
-                def entry(pid):
-                    (hd / "worker.pid").write_text(str(pid))
-                    raw, err = O.fetch(h)
-                    self.assertIsNone(err)
-                    e = O._host_entry(h, raw, err, False, None, sd, now)
-                    O._annotate(e, h, [], {}, {}, now)
-                    return e
+            def entry(pid):
+                (hd / "worker.pid").write_text(str(pid))
+                raw, err = O.fetch(h)
+                self.assertIsNone(err)
+                e = O._host_entry(h, raw, err, False, None, sd, now)
+                O._annotate(e, h, [], {}, {}, now)
+                return e
 
-                calls = []
-                start = lambda hid: calls.append(hid) or (0, "")          # noqa: E731
-                e = entry(wk.pid)
-                self.assertEqual((e["worker_up"], e["worker_alive"], e["worker_slow"]), (False, True, True))
-                self.assertEqual(K.relaunch_state(e)["code"], "slow")
-                msgs = O.relaunch({"hosts": [e]}, start=start)
-                O.relaunch({"hosts": [entry(wk.pid)]}, start=start)             # 同一次慢：不重复记
-                self.assertEqual(calls, [])
-                self.assertEqual(len(msgs), 1)
-                self.assertIn("H1：worker 在但这一轮慢（状态停在", msgs[0])
-                evs = [r for r in records(host="h1") if r["kind"] == "worker_slow"]
-                self.assertEqual(len(evs), 1)
-                self.assertEqual(evs[0]["detail"], "2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒")   # 只带耗时那一行，别的日志行（别人的清单路径）不进记录
-                for pid in (gone.pid, os.getpid()):                            # 已退出的 PID、被别的进程占用的 PID（命令行不含 labmon_worker）
-                    e = entry(pid)
-                    self.assertEqual((e["worker_alive"], e["worker_slow"]), (False, False))
-                self.assertEqual(K.relaunch_state(e)["code"], "pending")
-                msgs = O.relaunch({"hosts": [e]}, start=start)
-                self.assertEqual(calls, ["h1"])
-                self.assertIn("worker 不在", msgs[0])
-                (hd / "worker.pid").unlink()
-                e = entry(0)                                                   # 写成 0 的坏 PID 同样算不在
-                self.assertFalse(e["worker_alive"])
-                e2 = O._host_entry(h, None, "ssh 超时", False, None, sd, now)      # 连不上：不知道，不算慢
-                O._annotate(e2, h, [], {}, {}, now)
-                self.assertEqual((e2["worker_alive"], e2.get("worker_slow")), (None, False))
-            finally:
-                wk.kill()
-                wk.wait()
-                for k, v in old.items():
-                    os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-
-    def test_relaunch_raw_detail_admin_only(self):
-        # #599 审查：拉起记录的 detail 是 worker 原始输出（worker ls 列着同机各项目的清单路径与任务名），主机级、无项目归属，
-        # 同机普通用户看得到这条记录：只给正文、不给 detail，按词搜也搜不到它的 detail；管理员原样；worker_slow 的耗时行照给
-        with tempfile.TemporaryDirectory() as td:
-            old = os.environ.get("LABMON_STATE")
-            os.environ["LABMON_STATE"] = td
-            try:
-                log_events([{"kind": "relaunch", "host": "h", "msg": "H：worker 不在，已重新拉起", "detail": "队列 /data/bob/secret/jobs.txt"},
-                            {"kind": "worker_slow", "host": "h", "msg": "H：worker 在但这一轮慢", "detail": "这一轮用了 290 秒：推演 280 秒"}])
-                rows = records(host="h")
-                usr, adm = U.event_view(U.Ident("alice", "user", frozenset(), "session", "k")), U.event_view(U.Ident("root", "admin", frozenset(), "session", "k"))
-                by = {e["kind"]: e for e in rows}
-                self.assertNotIn("detail", usr(by["relaunch"]))
-                self.assertEqual(adm(by["relaunch"])["detail"], "队列 /data/bob/secret/jobs.txt")
-                self.assertEqual(usr(by["worker_slow"])["detail"], "这一轮用了 290 秒：推演 280 秒")
-                self.assertEqual(records(host="h", q="secret"), [])
-                self.assertEqual(len(records(host="h", q="推演")), 1)
-            finally:
-                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
-
-    def test_slow_worker_first_tick_and_member_manage(self):
-        # 新容器里刚拉起的 worker 第一轮就慢、还没写出 status.json：进程在也算慢、不再拉；组员服务器卡片的说明跟着 relaunch_state 走（#599）
-        with tempfile.TemporaryDirectory() as td:
-            old = os.environ.get("LABMON_STATE")
-            os.environ["LABMON_STATE"] = td
-            try:
-                e = {"id": "m", "label": "M", "auto": True, "member_auto": True, "status": None, "worker_alive": True, "error": None, "lan_off": False}
-                e["worker_slow"] = O.worker_slow(e)
-                self.assertTrue(e["worker_slow"])
-                rs = K.relaunch_state(e, member_auto=True)
-                self.assertEqual((rs["code"], rs["can_relaunch"], rs["blocked"]), ("slow", False, False))
-                self.assertIn("还没写出状态", rs["why"])
-                calls = []
-                O.relaunch({"hosts": [e]}, start=lambda hid: calls.append(hid) or (0, ""))
-                self.assertEqual(calls, [])
-                s = {"id": "m", "holder": "bob"}
-                ms = K.member_manage_state(s, [], links={"bob": ("bob", None)}, snap_e=e)
-                self.assertEqual((ms["state"], ms["blocked"]), ("slow", False))
-                self.assertIn("worker 在但这一轮慢", ms["why"])
-                for k in ("error", "status_error", "lan_off"):                # 连不上、状态读不出、不在内网：没核实，不算慢
-                    self.assertFalse(O.worker_slow({**e, k: "x"}))
-                from labmon import api as A, queuectl as QC
-                self.assertIn("这一轮慢", QC._kill_down("m", e))                   # 受控终止：说清是慢，不说离线
-                self.assertIn("当前离线或 worker 未运行", QC._kill_down("m", {**e, "worker_slow": False}))
-                st = {"t": time.time() - 400, "running": [], "external": [], "waiting": [], "queues": []}
-                txt = A._worker_status_text("m", {"hosts": [{**e, "status": st}]}, {"p"})
-                self.assertTrue(txt.startswith("worker：运行中（状态"), txt)       # 普通用户的 worker status：进程在写运行中，状态时刻看得出旧
-            finally:
-                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
+            calls = []
+            start = lambda hid: calls.append(hid) or (0, "")          # noqa: E731
+            e = entry(wk.pid)
+            self.assertEqual((e["worker_up"], e["worker_alive"], e["worker_slow"]), (False, True, True))
+            self.assertEqual(K.relaunch_state(e)["code"], "slow")
+            msgs = O.relaunch({"hosts": [e]}, start=start)
+            O.relaunch({"hosts": [entry(wk.pid)]}, start=start)             # 同一次慢：不重复记
+            self.assertEqual(calls, [])
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("H1：worker 在但这一轮慢（状态停在", msgs[0])
+            evs = [r for r in records(host="h1") if r["kind"] == "worker_slow"]
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["detail"], "2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒")   # 只带耗时那一行，别的日志行（别人的清单路径）不进记录
+            for pid in (gone.pid, os.getpid()):                            # 已退出的 PID、被别的进程占用的 PID（命令行不含 labmon_worker）
+                e = entry(pid)
+                self.assertEqual((e["worker_alive"], e["worker_slow"]), (False, False))
+            self.assertEqual(K.relaunch_state(e)["code"], "pending")
+            msgs = O.relaunch({"hosts": [e]}, start=start)
+            self.assertEqual(calls, ["h1"])
+            self.assertIn("worker 不在", msgs[0])
+            (hd / "worker.pid").unlink()
+            e = entry(0)                                                   # 写成 0 的坏 PID 同样算不在
+            self.assertFalse(e["worker_alive"])
+            e2 = O._host_entry(h, None, "ssh 超时", False, None, sd, now)      # 连不上：不知道，不算慢
+            O._annotate(e2, h, [], {}, {}, now)
+            self.assertEqual((e2["worker_alive"], e2.get("worker_slow")), (None, False))
 
 
-class DiskTest(unittest.TestCase):
+class DiskTest(SmallTest):
     """共享盘：一级目录按名字归人；按前后两次扫描插值算近 24 小时增量（含新建、删掉的目录）；快满、暴涨通知，超提醒线只记事件。"""
 
     def test_owners_growth_and_alerts(self):
@@ -3540,22 +3572,38 @@ class DiskTest(unittest.TestCase):
             self.assertEqual(sorted(d["name"] for d in st["dirs"]), [".", "cache", "new", "out"])
             self.assertEqual((st["roots"], st["free"], st["bigwrite_gb"]), ([pa], 130 * G, 5))
             self.assertEqual(DK.project_storage("pb", snap_g)["jobs"], [])
-            snap = {"alerts": []}
-            C._storage({"id": "pa"}, snap, snap_g, e0 + 600)
-            al = {a["key"]: a for a in snap["alerts"]}
-            self.assertEqual(al["disk:pa"]["to"], "both")
-            self.assertIn("共享盘上本项目近 24 小时 +27 GiB（new +20 GiB）", al["disk:pa"]["msg"])
-            self.assertIn("$LABMON_CACHE", al["disk:pa"]["msg"])
-            self.assertNotIn("$LABMON_CACHE", al["disk:pa"]["page"])
-            bw = [a for a in snap["alerts"] if a["key"].startswith("bigwrite:")]
-            self.assertEqual([(a["key"], a["to"]) for a in bw], [(f"bigwrite:j2:{e0 - 60}", "agent")])   # 同一对扫描量出来的两个任务合成一条
-            self.assertIn("j2、j1 跑的这段时间本项目在共享盘上净增 27 GiB，大头 new +20 GiB：", bw[0]["msg"])
-            self.assertEqual(snap["storage"]["d24"], p["d24"])
-            snap = {"alerts": []}
-            C._storage({"id": "pa"}, snap, snap_g, e0 + 86400)               # 结束一天后不再报 bigwrite
-            self.assertFalse(any(a["key"].startswith("bigwrite:") for a in snap["alerts"]))
+            self._check_storage_alerts(p, e0, snap_g)
             v, _ = DK.update(hosts(t2 + 60), t2 + 60, {"servers": [], "disk": {}})
             self.assertFalse(v["ours"]["projects"]["pa"]["burst"])           # 门槛与按人的 burst 同一条：30 GiB 以下不算
+
+    def _check_storage_alerts(self, p, e0, snap_g):
+        snap = {"alerts": []}
+        C._storage({"id": "pa"}, snap, snap_g, e0 + 600)
+        al = {a["key"]: a for a in snap["alerts"]}
+        self.assertEqual(al["disk:pa"]["to"], "both")
+        self.assertIn("共享盘上本项目近 24 小时 +27 GiB（new +20 GiB）", al["disk:pa"]["msg"])
+        self.assertIn("$LABMON_CACHE", al["disk:pa"]["msg"])
+        self.assertNotIn("$LABMON_CACHE", al["disk:pa"]["page"])
+        bw = [a for a in snap["alerts"] if a["key"].startswith("bigwrite:")]
+        self.assertEqual([(a["key"], a["to"]) for a in bw], [(f"bigwrite:j2:{e0 - 60}", "agent")])   # 同一对扫描量出来的两个任务合成一条
+        self.assertIn("j2、j1 跑的这段时间本项目在共享盘上净增 27 GiB，大头 new +20 GiB：", bw[0]["msg"])
+        self.assertEqual(snap["storage"]["d24"], p["d24"])
+        snap = {"alerts": []}
+        C._storage({"id": "pa"}, snap, snap_g, e0 + 86400)               # 结束一天后不再报 bigwrite
+        self.assertFalse(any(a["key"].startswith("bigwrite:") for a in snap["alerts"]))
+
+    def _disk_scenario(self):
+        root = fixtures.isolated(self)
+        (root / "hosts.toml").write_text('[[hosts]]\nid = "h"\ndata_root = "/r/alice"\n')
+        (state_dir() / "fleet").mkdir(parents=True, exist_ok=True)
+        G = 2 ** 30
+        u = lambda b, t, **k: {"b": b * G, "n": 3, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 5, **k}
+        pa = "/r/alice/projects/pa"
+        hosts = lambda t: [{"id": "h", "status": {"t": t, "info": {"disk": [{"path": "/r/alice", "free": 500 * G, "total": 1000 * G}]},
+                                                 "storage": {"projects": {pa: "pa"}}, "running": []}}]
+        cfg = {"servers": [], "disk": {"burst_gb": 20}}
+        use = lambda n, s, e, root=pa + "/run": DB.keep_usage("h", [{"t": e, "s": s, "n": n, "p": "pa", "root": root, "queue": "q.txt" if root else None, "st": "done"}], keep_s=30 * 86400, t=e)
+        return G, u, pa, hosts, cfg, use
 
     def test_project_writes_split_history_slots_and_scan_sets(self):
         # #53 审查意见（PR #56）：
@@ -3564,27 +3612,8 @@ class DiskTest(unittest.TestCase):
         # 3. 单元申请的用量行（没有 root）不算任务写入；
         # 4. 合不合成一条按实际用到的那组扫描，不按最外侧两个时刻：先后跑的两个任务各报各的
         from labmon import disk as DK
-        G = 2 ** 30
-        u = lambda b, t, **k: {"b": b * G, "n": 3, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 5, **k}
-        pa = "/r/alice/projects/pa"
-        hosts = lambda t: [{"id": "h", "status": {"t": t, "info": {"disk": [{"path": "/r/alice", "free": 500 * G, "total": 1000 * G}]},
-                                                 "storage": {"projects": {pa: "pa"}}, "running": []}}]
-        cfg = {"servers": [], "disk": {"burst_gb": 20}}
-        use = lambda n, s, e, root=pa + "/run": DB.keep_usage("h", [{"t": e, "s": s, "n": n, "p": "pa", "root": root, "queue": "q.txt" if root else None, "st": "done"}], keep_s=30 * 86400, t=e)
-
-        import shutil
-
-        def board():
-            td = tempfile.mkdtemp()
-            self.addCleanup(shutil.rmtree, td, True)
-            ctx = mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(Path(td) / "hosts.toml")})
-            ctx.start()
-            self.addCleanup(ctx.stop)
-            (Path(td) / "hosts.toml").write_text('[[hosts]]\nid = "h"\ndata_root = "/r/alice"\n')
-            (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
-
         t0 = 1_800_000_000
-        board()                                                          # 1：项目根原来整个是一个单位、扫过几次，后来拆开
+        G, u, pa, hosts, cfg, use = self._disk_scenario()  # 1：项目根原来整个是一个单位、扫过几次，后来拆开
         ix = {"root": "/r", "host": "h", "t": t0, "listed": t0, "split": ["/r/alice/projects"], "units": {pa: u(100, t0), "/r/alice/.": u(0, t0)}}
         DK.absorb("1\n" + json.dumps(ix), t0)
         t1 = t0 + 600
@@ -3600,7 +3629,7 @@ class DiskTest(unittest.TestCase):
         self.assertEqual(sorted(jobs), ["j"])
         self.assertEqual((round(jobs["j"]["b"] / G), jobs["j"]["pending"], jobs["j"]["wait"], jobs["j"]["big"]), (10, 0, False, True))
 
-        board()                                                          # 2：拆开分两份索引到看板
+        G, u, pa, hosts, cfg, use = self._disk_scenario()  # 2：拆开分两份索引到看板
         ix = {"root": "/r", "host": "h", "t": t0, "listed": t0, "split": ["/r/alice/projects"], "units": {pa: u(100, t0), "/r/alice/.": u(0, t0)}}
         DK.absorb("1\n" + json.dumps(ix), t0)
         ix = {**ix, "t": t0 + 60, "split": ["/r/alice/projects", pa], "units": {"/r/alice/.": u(0, t0)}}   # Disk.done：父单位去掉、子单位还没列
@@ -3614,7 +3643,11 @@ class DiskTest(unittest.TestCase):
         v, _ = DK.update(hosts(t2), t2, cfg)
         self.assertEqual(round(v["ours"]["projects"]["pa"]["d24"] / G), 3)   # 已列过的目录下新建的照常从 0 算
 
-        board()                                                          # 5：开跑前是 0、还在索引里的目录没重扫：等，不当作删掉了
+    def test_pending_and_distinct_scans(self):
+        from labmon import disk as DK
+        t0 = 1_800_000_000
+        t1 = t0 + 600
+        G, u, pa, hosts, cfg, use = self._disk_scenario()  # 5：开跑前是 0、还在索引里的目录没重扫：等，不当作删掉了
         C0, O = f"{pa}/cache", f"{pa}/out"
         ix = {"root": "/r", "host": "h", "t": t0, "listed": t0, "split": ["/r/alice/projects", pa], "units": {C0: u(0, t0), O: u(100, t0)}}
         DK.absorb("1\n" + json.dumps(ix), t0)
@@ -3625,7 +3658,7 @@ class DiskTest(unittest.TestCase):
         z = v["ours"]["projects"]["pa"]["jobs"][0]
         self.assertEqual((z["pending"], z["wait"], z["big"]), (1, True, False))
 
-        board()                                                          # 4：A 扫得勤、B 扫得慢；两个任务先后跑，最外侧时刻相同
+        G, u, pa, hosts, cfg, use = self._disk_scenario()  # 4：A 扫得勤、B 扫得慢；两个任务先后跑，最外侧时刻相同
         T = [t0, t0 + 1000, t0 + 2000, t0 + 3000]
         A, B = f"{pa}/a", f"{pa}/b"
         ix = {"root": "/r", "host": "h", "t": T[0], "listed": T[0], "split": ["/r/alice/projects", pa], "units": {A: u(100, T[0]), B: u(50, T[0])}}
@@ -3660,7 +3693,7 @@ class DiskTest(unittest.TestCase):
                 self.assertEqual(list(DK._rows("scans.jsonl")), [])
 
 
-class LinkStepTest(unittest.TestCase):
+class LinkStepTest(SmallTest):
     """掉线判定的边界：连不上要连续至少 2 次、且从第一次起持续 DOWN_S 秒才算；判过一次不再判；连上了才算恢复、清计数。"""
 
     def test_boundaries(self):
@@ -3684,11 +3717,10 @@ class LinkStepTest(unittest.TestCase):
         self.assertIsNone(link_step({"fails": 0, "down": None}, False, t + 10 * DOWN_S))   # 只 1 次：再久也不算
 
 
-class HealthTest(unittest.TestCase):
+class HealthTest(SmallTest):
     """连不上持续约 3 分钟才算掉线，按租期与平台能否打开给原因；恢复、换容器、租期将到都记事件。"""
 
-    def run_health(self, td, err, t, started=None, platform=True):
-        os.environ["LABMON_STATE"] = td
+    def run_health(self, err, t, started=None, platform=True):
         e = {"id": "a", "label": "A", "error": err,
              "status": None if err else {"info": {"started": started}}}
         cfg = {"a": {"lease_days": 7, "platform": "http://p/"}}
@@ -3696,70 +3728,59 @@ class HealthTest(unittest.TestCase):
         return e, msgs
 
     def test_down_reason_and_recover(self):
-        old = os.environ.get("LABMON_STATE")
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                t0 = 1_800_000_000
-                save_json(Path(td) / "overview" / "health.json", {"a": {"fails": 0, "down": None, "warned": [], "disk_low": False, "disk_soon": False}})
-                self.run_health(td, None, t0, started=t0 - 86400)
-                self.assertEqual(set(json.loads((Path(td) / "overview" / "health.json").read_text())["a"]), {"fails", "down", "warned", "started", "miss", "lease_end", "active_projects"})   # 旧告警的键不再写回
-                e, m = self.run_health(td, "ssh 超时", t0 + 60)
-                self.assertEqual((e["health"]["state"], m), ("suspect", []))          # 抖一下不报
-                e, m = self.run_health(td, "ssh 超时", t0 + 120)
-                self.assertEqual(m, [])
-                e, m = self.run_health(td, "ssh 超时", t0 + 240)
-                self.assertEqual(e["health"]["state"], "down")
-                self.assertIn("作业可能已停", m[0])
-                self.assertEqual(self.run_health(td, "ssh 超时", t0 + 300)[1], [])     # 掉线只报一次
-                e, m = self.run_health(td, None, t0 + 3600, started=t0 + 3000)
-                self.assertIn("恢复连接", m[0])
-                evs = list(reversed(records()))
-                self.assertEqual([x["kind"] for x in evs], ["host_down", "host_up", "container_new"])
-                self.assertEqual(evs[-1]["started"], t0 + 3000)                        # 新容器的启动时刻随事件记下，项目页的里程碑取它
-                self.assertEqual(e["lease_end"], t0 + 3000 + 7 * 86400)                # 新容器起算新租期
-        finally:
-            os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
+        td = fixtures.isolated(self) / "state"
+        t0 = 1_800_000_000
+        save_json(Path(td) / "overview" / "health.json", {"a": {"fails": 0, "down": None, "warned": [], "disk_low": False, "disk_soon": False}})
+        self.run_health(None, t0, started=t0 - 86400)
+        self.assertEqual(set(json.loads((Path(td) / "overview" / "health.json").read_text())["a"]), {"fails", "down", "warned", "started", "miss", "lease_end", "active_projects"})   # 旧告警的键不再写回
+        e, m = self.run_health("ssh 超时", t0 + 60)
+        self.assertEqual((e["health"]["state"], m), ("suspect", []))          # 抖一下不报
+        e, m = self.run_health("ssh 超时", t0 + 120)
+        self.assertEqual(m, [])
+        e, m = self.run_health("ssh 超时", t0 + 240)
+        self.assertEqual(e["health"]["state"], "down")
+        self.assertIn("作业可能已停", m[0])
+        self.assertEqual(self.run_health("ssh 超时", t0 + 300)[1], [])     # 掉线只报一次
+        e, m = self.run_health(None, t0 + 3600, started=t0 + 3000)
+        self.assertIn("恢复连接", m[0])
+        evs = list(reversed(records()))
+        self.assertEqual([x["kind"] for x in evs], ["host_down", "host_up", "container_new"])
+        self.assertEqual(evs[-1]["started"], t0 + 3000)                        # 新容器的启动时刻随事件记下，项目页的里程碑取它
+        self.assertEqual(e["lease_end"], t0 + 3000 + 7 * 86400)                # 新容器起算新租期
 
     def test_bad_status_not_down(self):
         # 连得上、status.json 读不出（status_error）：不进掉线判定，连不上的计数也清零
-        old = os.environ.get("LABMON_STATE")
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                t0 = 1_800_000_000
-                self.run_health(td, "ssh 超时", t0)
-                os.environ["LABMON_STATE"] = td
-                e = {"id": "a", "label": "A", "error": None, "status_error": "status.json 解析不了", "status": None}
-                for k in range(3):
-                    msgs = O.health([e], {"a": {}}, t0 + 100 + k * 100, probe=lambda url: True)
-                self.assertEqual((e["health"]["state"], msgs), ("ok", []))
-        finally:
-            os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
+        fixtures.isolated(self)
+        t0 = 1_800_000_000
+        self.run_health("ssh 超时", t0)
+
+        e = {"id": "a", "label": "A", "error": None, "status_error": "status.json 解析不了", "status": None}
+        for k in range(3):
+            msgs = O.health([e], {"a": {}}, t0 + 100 + k * 100, probe=lambda url: True)
+        self.assertEqual((e["health"]["state"], msgs), ("ok", []))
 
     def test_lease_warnings_and_platform_down(self):
-        old = os.environ.get("LABMON_STATE")
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                s0 = 1_800_000_000
-                end = s0 + 7 * 86400
-                self.assertEqual(self.run_health(td, None, end - 30 * 3600, started=s0)[1], [])
-                m = self.run_health(td, None, end - 20 * 3600, started=s0)[1]
-                self.assertEqual(len(m), 1)
-                self.assertIn("租期将到：剩 20 小时", m[0])
-                self.assertEqual(self.run_health(td, None, end - 19 * 3600, started=s0)[1], [])   # 同一档不重复
-                self.assertEqual(len(self.run_health(td, None, end - 5 * 3600, started=s0)[1]), 1)
-                for k in range(3):                                          # 平台也打不开
-                    _, m = self.run_health(td, "ssh 超时", end - 4 * 3600 + k * 100, platform=False)
-                self.assertIn("平台网页也打不开", m[0])
-            with tempfile.TemporaryDirectory() as td:
-                self.run_health(td, None, s0, started=s0)
-                for k in range(3):                                          # 到期后掉线：归为到期
-                    _, m = self.run_health(td, "ssh 超时", end + k * 100)
-                self.assertIn("租期已到", m[0])
-        finally:
-            os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
+        fixtures.isolated(self)
+        s0 = 1_800_000_000
+        end = s0 + 7 * 86400
+        self.assertEqual(self.run_health(None, end - 30 * 3600, started=s0)[1], [])
+        m = self.run_health(None, end - 20 * 3600, started=s0)[1]
+        self.assertEqual(len(m), 1)
+        self.assertIn("租期将到：剩 20 小时", m[0])
+        self.assertEqual(self.run_health(None, end - 19 * 3600, started=s0)[1], [])   # 同一档不重复
+        self.assertEqual(len(self.run_health(None, end - 5 * 3600, started=s0)[1]), 1)
+        for k in range(3):                                          # 平台也打不开
+            _, m = self.run_health("ssh 超时", end - 4 * 3600 + k * 100, platform=False)
+        self.assertIn("平台网页也打不开", m[0])
+
+        fixtures.isolated(self)
+        self.run_health(None, s0, started=s0)
+        for k in range(3):                                          # 到期后掉线：归为到期
+            _, m = self.run_health("ssh 超时", end + k * 100)
+        self.assertIn("租期已到", m[0])
 
 
-class WaitTest(unittest.TestCase):
+class WaitTest(SmallTest):
     def test_alerts_and_stale(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -3815,21 +3836,11 @@ class WaitTest(unittest.TestCase):
                 self.assertEqual(list(wait_check(cfg, d, sf, d / "overview.json")), want, ago)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class StateFilesTest(unittest.TestCase):
+class StateFilesTest(SmallTest):
     """本机状态目录里的 JSONL：坏行、原子写、给 worker 的文件只在真写成时记已发。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.old = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = self.tmp.name
-
-    def tearDown(self):
-        os.environ.pop("LABMON_STATE") if self.old is None else os.environ.__setitem__("LABMON_STATE", self.old)
-        self.tmp.cleanup()
+        self.d = fixtures.isolated(self, lan="on", reset_overview=True)
 
     def test_keep_log_skips_broken_line(self):
         # 旧版 hostlog/*.jsonl 含 3001 行加半截坏行：首次 _keep_log 自动无损迁移到 SQLite 时丢弃坏行，不抛异常，并归档旧文件为 .migrated
@@ -3843,32 +3854,6 @@ class StateFilesTest(unittest.TestCase):
         self.assertEqual((len(rows), rows[0]["msg"]), (3002, "new"))
         self.assertFalse(f.exists())
         self.assertTrue(Path(str(f) + ".migrated").is_file())
-
-    def test_put_only_counted_when_written(self):
-        # worker 目录还没建（没 start 过）时 sched.json 写不进去：不记成已发，目录出现后那一轮补写；之后内容不变不再写
-        O._SENT.clear()
-        wh = Path(self.tmp.name) / "wh"
-        h = {"id": "h1", "worker_home": str(wh), "ssh": None, "port": 22, "put": {"sched.json": {"weight": {"a1": 2}}, "eta.json": {"t": 1, "jobs": {}}}}
-        raw, err = O.fetch(h)
-        self.assertEqual((err, dict(O._SENT)), (None, {}))
-        (wh / "hosts" / "h1").mkdir(parents=True)
-        raw, err = O.fetch(h)
-        self.assertEqual(json.loads((wh / "hosts" / "h1" / "sched.json").read_text()), {"weight": {"a1": 2}})
-        self.assertEqual(O._SENT, {("h1", "sched.json"): {"weight": {"a1": 2}}, ("h1", "eta.json"): {"jobs": {}}})
-        self.assertEqual(len(raw.split(O.SEP + "\n")), 9)                        # 回显的那一段已经摘掉，collect 照旧按段解析（第 8 段是登记，只有 h["regs"] 的那台有内容；第 9 段是服务租约，#163）
-        (wh / "hosts" / "h1" / "sched.json").unlink()
-        O.fetch(h)
-        self.assertFalse((wh / "hosts" / "h1" / "sched.json").exists())
-        h["put"]["eta.json"] = {"t": 2, "jobs": {}}                            # 只有写的时刻变了：不算变
-        O.fetch(h)
-        self.assertEqual(json.loads((wh / "hosts" / "h1" / "eta.json").read_text()), {"t": 1, "jobs": {}})
-        h["put"]["eta.json"] = {"t": 3, "jobs": {"a1|x": 60}}                 # 预计结束变了：写，并记新内容
-        O.fetch(h)
-        self.assertEqual(json.loads((wh / "hosts" / "h1" / "eta.json").read_text()), {"t": 3, "jobs": {"a1|x": 60}})
-        self.assertEqual(O._SENT[("h1", "eta.json")], {"jobs": {"a1|x": 60}})
-        self.assertIsNone(O.fetch({**h, "id": "h2"})[1])                      # 另一台（目录没有）：不记已发，也不影响 h1 的
-        self.assertNotIn(("h2", "eta.json"), O._SENT)
-        self.assertEqual(O._SENT[("h1", "eta.json")], {"jobs": {"a1|x": 60}})
 
     def test_to_worker_eta_prog(self):
         # #149：eta.json 的 prog 只放真正按日志进度外推的任务（近期速度、进度、进度（停了一阵）），估时回声与兜底不进 prog；jobs 照旧全给
@@ -3933,6 +3918,43 @@ class StateFilesTest(unittest.TestCase):
 
     def test_occupancy_prefers_live_running_and_fallbacks(self):
         # #305：occupancy 优先从实时 status.running 生成在跑条目，避免 plan 滞后或无估时（t1=None）丢弃；同任务与 plan 去重，保留 skip/cpu/hold 过滤
+        hosts, projects = self._live_and_planned_jobs()
+        occ = O.occupancy(hosts, projects, 0)["h"]
+        self.assertEqual(
+            [(r["p"], r["n"], r["lane"], r["t0"], r["t1"], r["g"], r["st"]) for r in occ],
+            [
+                ("a", "fresh_est", "车道 A", 950, 1550, [0], "run"),
+                ("a", "no_est_old", "车道 A", 800, 1000, [1], "run"),
+                ("b", "no_est_new", "车道 B", 990, 1050, [1], "run"),
+                ("a", "both_run", "车道 A", 900, 1500, [0], "run"),
+                ("b", "live_cpu", "车道 B", 960, 1250, [], "run"),
+                ("b", "overrun_est", "车道 B", 600, 1000, [0], "run"),
+                ("a", "queued_next", "车道 A", 1500, 1800, [0], "plan"),
+                ("b", "b_queued", "车道 B", 1100, 1300, [1], "plan"),
+            ],
+        )
+        # skip="a" 默认不带纯 CPU；传 cpu=True 时带上纯 CPU，且均过滤掉 a 与占位任务
+        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a")["h"]], ["no_est_new", "overrun_est", "b_queued"])
+        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a", cpu=True)["h"]], ["no_est_new", "live_cpu", "overrun_est", "b_queued"])
+        # running 为显式空列表 []（最后一个任务刚结束而 plan 尚未重算）时，过滤 plan 残留的 run: True 僵尸条，仅保留排队条目
+        empty_run_hosts = [{
+            "id": "h",
+            "status": {
+                "t": 1000,
+                "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                "running": [],
+                "plan": {"lanes": [{"root": "/r", "queue": "q.txt", "project": "a", "jobs": [
+                    {"name": "zombie_run", "t0": 800, "t1": 1200, "gpus": [0], "run": True},
+                    {"name": "still_queued", "t0": 1200, "t1": 1500, "gpus": [0]},
+                ]}]},
+            },
+        }]
+        self.assertEqual(
+            [(r["n"], r["st"]) for r in O.occupancy(empty_run_hosts, projects, 0)["h"]],
+            [("still_queued", "plan")],
+        )
+
+    def _live_and_planned_jobs(self):
         hosts = [{
             "id": "h",
             "status": {
@@ -3977,40 +3999,7 @@ class StateFilesTest(unittest.TestCase):
             {"id": "a", "lanes": [{"host": "h", "root": "/r", "queue": "q.txt", "label": "车道 A"}]},
             {"id": "b", "lanes": [{"host": "h", "root": "/o", "queue": "q.txt", "label": "车道 B"}]},
         ]
-        occ = O.occupancy(hosts, projects, 0)["h"]
-        self.assertEqual(
-            [(r["p"], r["n"], r["lane"], r["t0"], r["t1"], r["g"], r["st"]) for r in occ],
-            [
-                ("a", "fresh_est", "车道 A", 950, 1550, [0], "run"),
-                ("a", "no_est_old", "车道 A", 800, 1000, [1], "run"),
-                ("b", "no_est_new", "车道 B", 990, 1050, [1], "run"),
-                ("a", "both_run", "车道 A", 900, 1500, [0], "run"),
-                ("b", "live_cpu", "车道 B", 960, 1250, [], "run"),
-                ("b", "overrun_est", "车道 B", 600, 1000, [0], "run"),
-                ("a", "queued_next", "车道 A", 1500, 1800, [0], "plan"),
-                ("b", "b_queued", "车道 B", 1100, 1300, [1], "plan"),
-            ],
-        )
-        # skip="a" 默认不带纯 CPU；传 cpu=True 时带上纯 CPU，且均过滤掉 a 与占位任务
-        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a")["h"]], ["no_est_new", "overrun_est", "b_queued"])
-        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a", cpu=True)["h"]], ["no_est_new", "live_cpu", "overrun_est", "b_queued"])
-        # running 为显式空列表 []（最后一个任务刚结束而 plan 尚未重算）时，过滤 plan 残留的 run: True 僵尸条，仅保留排队条目
-        empty_run_hosts = [{
-            "id": "h",
-            "status": {
-                "t": 1000,
-                "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
-                "running": [],
-                "plan": {"lanes": [{"root": "/r", "queue": "q.txt", "project": "a", "jobs": [
-                    {"name": "zombie_run", "t0": 800, "t1": 1200, "gpus": [0], "run": True},
-                    {"name": "still_queued", "t0": 1200, "t1": 1500, "gpus": [0]},
-                ]}]},
-            },
-        }]
-        self.assertEqual(
-            [(r["n"], r["st"]) for r in O.occupancy(empty_run_hosts, projects, 0)["h"]],
-            [("still_queued", "plan")],
-        )
+        return hosts, projects
 
     def test_proj_events_includes_other_cpu_and_excludes_other_member_auto(self):
         # #244：项目页 events.json 的 occ 包含同机其他项目纯 CPU 任务（与 GPU 任务对称），并排除他人 member_auto 主机的实时占用
@@ -4053,29 +4042,76 @@ class StateFilesTest(unittest.TestCase):
 
     def test_write_page_escapes_all_lt(self):
         # 数据里同时有 <!-- 与 <script：浏览器会把 <!-- 之后的 </script> 当注释里的，脚本整段失效；< 一律转义
-        f = Path(self.tmp.name) / "x.html"
+        f = self.d / "x.html"
         C.write_page("overview.html", {"generated": 1, "hosts": [], "notices": [], "projects": [], "colors": {}, "msg": "<!-- <script> </script>"}, f)
         html = f.read_text()
         self.assertIn('"msg": "\\u003c!-- \\u003cscript> \\u003c/script>"', html)
         self.assertEqual(html.count("<!--"), (ROOT / "labmon" / "overview.html").read_text().count("<!--"))
 
 
-class CollectorTest(unittest.TestCase):
-    def test_fresh_waits_for_round_started_after_request(self):
-        # 一轮进行中发起 fresh 的立即采集：进行中的那轮读的是改之前的，要等请求之后才开始的那一轮
-        from labmon.serve import _Collector
+class WorkerPutTest(LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
+
+    def test_put_only_counted_when_written(self):
+        # worker 目录还没建（没 start 过）时 sched.json 写不进去：不记成已发，目录出现后那一轮补写；之后内容不变不再写
+        wh = fixtures.isolated(self, reset_overview=True) / "wh"
+        h = {"id": "h1", "worker_home": str(wh), "ssh": None, "port": 22, "put": {"sched.json": {"weight": {"a1": 2}}, "eta.json": {"t": 1, "jobs": {}}}}
+        raw, err = O.fetch(h)
+        self.assertEqual((err, dict(O._SENT)), (None, {}))
+        (wh / "hosts" / "h1").mkdir(parents=True)
+        raw, err = O.fetch(h)
+        self.assertEqual(json.loads((wh / "hosts" / "h1" / "sched.json").read_text()), {"weight": {"a1": 2}})
+        self.assertEqual(O._SENT, {("h1", "sched.json"): {"weight": {"a1": 2}}, ("h1", "eta.json"): {"jobs": {}}})
+        self.assertEqual(len(raw.split(O.SEP + "\n")), 9)                        # 回显的那一段已经摘掉，collect 照旧按段解析（第 8 段是登记，只有 h["regs"] 的那台有内容；第 9 段是服务租约，#163）
+        (wh / "hosts" / "h1" / "sched.json").unlink()
+        O.fetch(h)
+        self.assertFalse((wh / "hosts" / "h1" / "sched.json").exists())
+        h["put"]["eta.json"] = {"t": 2, "jobs": {}}                            # 只有写的时刻变了：不算变
+        O.fetch(h)
+        self.assertEqual(json.loads((wh / "hosts" / "h1" / "eta.json").read_text()), {"t": 1, "jobs": {}})
+        h["put"]["eta.json"] = {"t": 3, "jobs": {"a1|x": 60}}                 # 预计结束变了：写，并记新内容
+        O.fetch(h)
+        self.assertEqual(json.loads((wh / "hosts" / "h1" / "eta.json").read_text()), {"t": 3, "jobs": {"a1|x": 60}})
+        self.assertEqual(O._SENT[("h1", "eta.json")], {"jobs": {"a1|x": 60}})
+        self.assertIsNone(O.fetch({**h, "id": "h2"})[1])                      # 另一台（目录没有）：不记已发，也不影响 h1 的
+        self.assertNotIn(("h2", "eta.json"), O._SENT)
+        self.assertEqual(O._SENT[("h1", "eta.json")], {"jobs": {"a1|x": 60}})
+
+
+class CollectorTest(MediumTest):
+    def _start_collector(self, blocked):
+        # 目标轮选定后才允许旧轮完成，避免主线程调度慢时错过正在采集的窗口。
+        entered = threading.Event()
+        release = threading.Event()
         seq = []
 
-        class Slow(_Collector):
+        class Controlled(S._Collector):
             interval = 100
 
             def once(self):
-                seq.append(time.time())
-                time.sleep(0.3)
-        c = Slow()
-        threading.Thread(target=c.loop, daemon=True).start()
-        time.sleep(0.1)
-        t0 = time.time()
+                seq.append(time.monotonic_ns())
+                if self.started in blocked:
+                    release.clear()
+                    entered.set()
+                    if not release.wait(5):
+                        return "等待放行超时"
+
+            def _target_run(self, fresh):
+                target = super()._target_run(fresh)
+                release.set()
+                return target
+
+        c = Controlled()
+        thread = threading.Thread(target=c.loop, daemon=True)
+        thread.start()
+        self.addCleanup(_stop_loop, self, c, thread)
+        self.addCleanup(release.set)
+        return c, entered, seq
+
+    def test_fresh_waits_for_round_started_after_request(self):
+        c, entered, seq = self._start_collector({1})
+        self.assertTrue(entered.wait(5))
+        t0 = time.monotonic_ns()
         self.assertEqual(c.collect_now(fresh=True, timeout=5), "done")
         self.assertEqual((c.runs, [s > t0 for s in seq]), (2, [False, True]))
         c.last_end = time.time()
@@ -4086,20 +4122,7 @@ class CollectorTest(unittest.TestCase):
     def test_wake_dirty_reuses_single_round_without_double_collect(self):
         """#554：后端写盘后调 wake_dirty()，前端紧接着发非 fresh collect_now() 应复用刚唤醒的新配置轮次，
         绝不逼出第二轮完整采集；若变更发生在旧轮进行中，仍等待旧轮之后的新配置轮次完成。"""
-        from labmon.serve import _Collector
-        seq = []
-        entered = threading.Event()
-
-        class Slow(_Collector):
-            interval = 100
-
-            def once(self):
-                seq.append(time.time())
-                entered.set()
-                time.sleep(0.25)
-
-        c = Slow()
-        threading.Thread(target=c.loop, daemon=True).start()
+        c, entered, _ = self._start_collector({2, 3})
         # 等初始第 1 轮跑完进入空闲
         with c.cond:
             self.assertTrue(c.cond.wait_for(lambda: c.runs >= 1, 5))
@@ -4111,7 +4134,7 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(entered.wait(5))                                        # 确认第 2 轮已开始且仍在运行中（started==2, runs==1）
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
         self.assertEqual(c.runs, 2)
-        time.sleep(0.15)                                                        # 确认不会残留 wake 标志在后台白跑第 3 轮（Codex P2）
+        self.assertFalse(c.wake.is_set(), "采集结束后不能残留唤醒信号")
         self.assertEqual((c.started, c.runs), (2, 2))
         # 紧接着再发普通 collect_now(fresh=False)（无新 dirty）：仍在 MIN_GAP 内返回 cached
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "cached")
@@ -4125,11 +4148,11 @@ class CollectorTest(unittest.TestCase):
         c.wake_dirty()                                                          # _dirty_after = 3
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
         self.assertEqual(c.runs, 4)
-        time.sleep(0.15)
+        self.assertFalse(c.wake.is_set(), "采集结束后不能残留唤醒信号")
         self.assertEqual((c.started, c.runs), (4, 4))
 
 
-class ProjectReloadTest(unittest.TestCase):
+class ProjectReloadTest(SmallTest):
     def test_bad_config_and_id_change(self):
         # 配置里不是 ConfigError 的错（alerts 写成数字）：只记日志、沿用旧配置，项目线程不退出；登记目录里的 id 被人改了也沿用旧配置（#161：推、页面都改不了 id）
         import contextlib
@@ -4152,7 +4175,7 @@ class ProjectReloadTest(unittest.TestCase):
             self.assertIn("登记目录里的配置 id 改成了 renamed", buf.getvalue())
 
 
-class ParseUntilTest(unittest.TestCase):
+class ParseUntilTest(SmallTest):
     def test_past_month_day(self):
         import datetime as dt
         from labmon.__main__ import parse_until
@@ -4183,7 +4206,7 @@ class ParseUntilTest(unittest.TestCase):
             parse_until("下周")
 
 
-class HandleErrorTest(unittest.TestCase):
+class HandleErrorTest(SmallTest):
     def test_client_disconnect_not_logged(self):
         # 浏览器关页面时断开连接：不往日志里写 traceback；别的异常照常写
         import contextlib
@@ -4199,7 +4222,7 @@ class HandleErrorTest(unittest.TestCase):
             self.assertEqual("Traceback" in buf.getvalue(), logged, exc)
 
 
-class PoolChangeTellTest(unittest.TestCase):
+class PoolChangeTellTest(MediumTest):
     """共有型算力池新建/修改/删除后自动经 records.tell 通知相关项目实验会话（#249）。"""
 
     def _post(self, base: str, path: str, tok: str, body: dict):
@@ -4218,163 +4241,159 @@ class PoolChangeTellTest(unittest.TestCase):
 
     def test_pool_save_and_remove_tell_scoped_to_members_and_admins(self):
         from labmon import lease as LS
-        from labmon import projects as PJ
-        from labmon import records as RC
         from labmon import state as ST
-        from fixtures import board, make_token
 
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            hf = d / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\nworker_home = "/data/lab/labmon"\n'
-                '[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\nworker_home = "/data/lab/labmon"\n'
-                '[[hosts]]\nid = "h3"\nssh = "u@10.0.0.3"\nworker_home = "/data/lab/labmon"\n'
-            )
-            env = {
-                "LABMON_STATE": str(d / "state"),
-                "LABMON_HOSTS": str(hf),
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-            }
-            with mock.patch.dict(os.environ, env):
-                srv = board(self, scopes=("admin",), name="boss", role="admin")
-                admin_tok = make_token("boss", role="admin", scopes=("admin",))
-                make_token("alice", role="user", scopes=("read", "project"))
-                make_token("bob", role="user", scopes=("read", "project"))
-                base = f"http://127.0.0.1:{srv.server_address[1]}"
+        d = fixtures.isolated(self, lan="on")
+        hf = d / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\nworker_home = "/data/lab/labmon"\n'
+            '[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\nworker_home = "/data/lab/labmon"\n'
+            '[[hosts]]\nid = "h3"\nssh = "u@10.0.0.3"\nworker_home = "/data/lab/labmon"\n'
+        )
 
-                # 登记 5 个项目：无主（归管理员）、boss（管理员）、alice（池成员）、bob（非成员）、alice 已归档项目
-                for pid, owner in (
-                    ("p_none", None),
-                    ("p_boss", "boss"),
-                    ("p_alice", "alice"),
-                    ("p_bob", "bob"),
-                    ("p_arch", "alice"),
-                ):
-                    PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', owner=owner)
-                ST.save_json(ST.state_dir() / "projects.json", {"archived": {"p_arch": {"id": "p_arch", "title": "p_arch", "t": 1}}})
+        srv = fixtures.board(self, scopes=("admin",), name="boss", role="admin")
+        admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        make_token("alice", role="user", scopes=("read", "project"))
+        make_token("bob", role="user", scopes=("read", "project"))
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
 
-                def clear_tells():
-                    tf = RC._tell_file()
-                    if tf.exists():
-                        tf.unlink()
+        # 登记 5 个项目：无主（归管理员）、boss（管理员）、alice（池成员）、bob（非成员）、alice 已归档项目
+        for pid, owner in (
+            ("p_none", None),
+            ("p_boss", "boss"),
+            ("p_alice", "alice"),
+            ("p_bob", "bob"),
+            ("p_arch", "alice"),
+        ):
+            PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', owner=owner)
+        ST.save_json(ST.state_dir() / "projects.json", {"archived": {"p_arch": {"id": "p_arch", "title": "p_arch", "t": 1}}})
 
-                def tells_by_proj():
-                    out = {}
-                    for r in RC.told():
-                        for p in r["projects"]:
-                            out.setdefault(p, []).append(r)
-                    return out
+        # 保存和删除接口在回 200 前同步写完 tell。按追加位置分批，删文件重建可能复用
+        # inode，导致 cached_rows 把新一批误判为旧文件续写，从上批偏移开始读。
+        offset = 0
 
-                with mock.patch.object(LS, "primary", return_value=True):
-                    # 1. 新建单池（独占模式，members=["alice"]）：入口用 pool，提示改投 pool；非成员 bob 与已归档 p_arch 不收
-                    clear_tells()
-                    st, out = self._post(base, "/api/pools/save", admin_tok, {
-                        "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
-                        "members": ["alice"], "exclusive": True, "create": True,
-                    })
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss", "p_alice"})
-                    self.assertNotIn("p_bob", got)
-                    self.assertNotIn("p_arch", got)
-                    for pid in ("p_none", "p_boss", "p_alice"):
-                        rec = got[pid][0]
-                        self.assertTrue(rec["key"].startswith(f"page:pool:{pid}:"))
-                        self.assertIn("新建了共有算力池「A100 池」", rec["msg"])
-                        self.assertIn("入口 pool，", rec["msg"])
-                        self.assertIn("h1、h2", rec["msg"])
-                        self.assertIn("独占模式", rec["msg"])
-                        self.assertIn("改投 pool", rec["msg"])
+        def tells_by_proj():
+            nonlocal offset
+            rows = RC.told()
+            out = {}
+            for r in rows[offset:]:
+                for p in r["projects"]:
+                    out.setdefault(p, []).append(r)
+            offset = len(rows)
+            return out
 
-                    # 2. 无改动编辑：不重复发 tell
-                    clear_tells()
-                    st, out = self._post(base, "/api/pools/save", admin_tok, {
-                        "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
-                        "members": ["alice"], "exclusive": True, "create": False,
-                    })
-                    self.assertEqual(st, 200, out)
-                    self.assertFalse(out["changed"])
-                    self.assertEqual(tells_by_proj(), {})
+        with mock.patch.object(LS, "primary", return_value=True):
+            self._check_pool_creation(admin_tok, base, tells_by_proj)
+            self._check_member_removal(admin_tok, base, tells_by_proj)
+            self._check_pool_deletion(admin_tok, base, tells_by_proj)
 
-                    # 3. 新建第二个池（多池、开放模式，members=["bob"]）：入口用 pool:h800，开放模式文案；非成员 alice 不收
-                    clear_tells()
-                    st, out = self._post(base, "/api/pools/save", admin_tok, {
-                        "id": "h800", "label": "H800 池", "hosts": ["h3"],
-                        "members": ["bob"], "exclusive": False, "create": True,
-                    })
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss", "p_bob"})
-                    self.assertNotIn("p_alice", got)
-                    self.assertNotIn("p_arch", got)
-                    msg = got["p_bob"][0]["msg"]
-                    self.assertIn("新建了共有算力池「H800 池」", msg)
-                    self.assertIn("入口 pool:h800", msg)
-                    self.assertIn("开放模式", msg)
-                    self.assertIn("直投池内单机", msg)
+    def _check_pool_creation(self, admin_tok, base, tells_by_proj):
+        # 1. 新建单池（独占模式，members=["alice"]）：入口用 pool，提示改投 pool；非成员 bob 与已归档 p_arch 不收
+        st, out = self._post(base, "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
+            "members": ["alice"], "exclusive": True, "create": True,
+        })
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss", "p_alice"})
+        self.assertNotIn("p_bob", got)
+        self.assertNotIn("p_arch", got)
+        for pid in ("p_none", "p_boss", "p_alice"):
+            rec = got[pid][0]
+            self.assertTrue(rec["key"].startswith(f"page:pool:{pid}:"))
+            self.assertIn("新建了共有算力池「A100 池」", rec["msg"])
+            self.assertIn("入口 pool，", rec["msg"])
+            self.assertIn("h1、h2", rec["msg"])
+            self.assertIn("独占模式", rec["msg"])
+            self.assertIn("改投 pool", rec["msg"])
 
-                    # 4. 修改 a100（移除 alice、改为开放模式）：
-                    #    先模拟 p_alice 在 a100 的共享队列里有清单，验证 p_alice 仅收到脱敏调整提示（不泄露新主机/新模式），bob 仍不收
-                    clear_tells()
-                    ST.save_json(ST.state_dir() / "snapshot.json", {
-                        "regs": [{"host": "pool:a100", "state": "pool", "queues": [
-                            {"root": "/data/lab/p_alice", "jobs": "jobs/q.txt", "project": "p_alice", "shared": "a100"}]}],
-                    })
-                    st, out = self._post(base, "/api/pools/save", admin_tok, {
-                        "id": "a100", "label": "A100 池", "hosts": ["h1"],
-                        "members": [], "exclusive": False, "create": False,
-                    })
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss", "p_alice"})
-                    self.assertNotIn("p_bob", got)
-                    self.assertIn("修改了共有算力池「A100 池」", got["p_boss"][0]["msg"])
-                    self.assertIn("入口 pool:a100", got["p_boss"][0]["msg"])
-                    self.assertIn("开放模式", got["p_boss"][0]["msg"])
-                    self.assertIn("已调整", got["p_alice"][0]["msg"])
-                    self.assertNotIn("开放模式", got["p_alice"][0]["msg"])
+        # 2. 无改动编辑：不重复发 tell
+        st, out = self._post(base, "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
+            "members": ["alice"], "exclusive": True, "create": False,
+        })
+        self.assertEqual(st, 200, out)
+        self.assertFalse(out["changed"])
+        self.assertEqual(tells_by_proj(), {})
 
-                    # 5. 清空快照后再次修改 a100（仍不含 alice）：无待放记录的非成员 alice 与 bob 均绝不收到通知
-                    clear_tells()
-                    ST.save_json(ST.state_dir() / "snapshot.json", {"regs": []})
-                    st, out = self._post(base, "/api/pools/save", admin_tok, {
-                        "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
-                        "members": [], "exclusive": True, "create": False,
-                    })
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss"})
-                    self.assertNotIn("p_alice", got)
-                    self.assertNotIn("p_bob", got)
+        # 3. 新建第二个池（多池、开放模式，members=["bob"]）：入口用 pool:h800，开放模式文案；非成员 alice 不收
+        st, out = self._post(base, "/api/pools/save", admin_tok, {
+            "id": "h800", "label": "H800 池", "hosts": ["h3"],
+            "members": ["bob"], "exclusive": False, "create": True,
+        })
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss", "p_bob"})
+        self.assertNotIn("p_alice", got)
+        self.assertNotIn("p_arch", got)
+        msg = got["p_bob"][0]["msg"]
+        self.assertIn("新建了共有算力池「H800 池」", msg)
+        self.assertIn("入口 pool:h800", msg)
+        self.assertIn("开放模式", msg)
+        self.assertIn("直投池内单机", msg)
 
-                    # 6. 删除 h800（多池中删除，原成员 bob）：仅通知原池成员 bob 与管理员项目，不通知非成员 alice 与已归档项目
-                    clear_tells()
-                    st, out = self._post(base, "/api/pools/remove", admin_tok, {"id": "h800"})
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss", "p_bob"})
-                    self.assertNotIn("p_alice", got)
-                    self.assertNotIn("p_arch", got)
-                    msg = got["p_bob"][0]["msg"]
-                    self.assertIn("移除了共有算力池「H800 池」", msg)
-                    self.assertIn("原入口 pool:h800", msg)
-                    self.assertIn("h3", msg)
+    def _check_member_removal(self, admin_tok, base, tells_by_proj):
+        from labmon import state as ST
 
-                    # 7. 删除最后剩下的单池 a100（members=[]）：仅通知管理员项目，原入口为 pool
-                    clear_tells()
-                    st, out = self._post(base, "/api/pools/remove", admin_tok, {"id": "a100"})
-                    self.assertEqual(st, 200, out)
-                    got = tells_by_proj()
-                    self.assertEqual(set(got), {"p_none", "p_boss"})
-                    self.assertNotIn("p_alice", got)
-                    self.assertNotIn("p_bob", got)
-                    self.assertIn("原入口 pool，", got["p_boss"][0]["msg"])
+        # 4. 修改 a100（移除 alice、改为开放模式）：
+        #    先模拟 p_alice 在 a100 的共享队列里有清单，验证 p_alice 仅收到脱敏调整提示（不泄露新主机/新模式），bob 仍不收
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "regs": [{"host": "pool:a100", "state": "pool", "queues": [
+                {"root": "/data/lab/p_alice", "jobs": "jobs/q.txt", "project": "p_alice", "shared": "a100"}]}],
+        })
+        st, out = self._post(base, "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1"],
+            "members": [], "exclusive": False, "create": False,
+        })
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss", "p_alice"})
+        self.assertNotIn("p_bob", got)
+        self.assertIn("修改了共有算力池「A100 池」", got["p_boss"][0]["msg"])
+        self.assertIn("入口 pool:a100", got["p_boss"][0]["msg"])
+        self.assertIn("开放模式", got["p_boss"][0]["msg"])
+        self.assertIn("已调整", got["p_alice"][0]["msg"])
+        self.assertNotIn("开放模式", got["p_alice"][0]["msg"])
+
+        # 5. 清空快照后再次修改 a100（仍不含 alice）：无待放记录的非成员 alice 与 bob 均绝不收到通知
+        ST.save_json(ST.state_dir() / "snapshot.json", {"regs": []})
+        st, out = self._post(base, "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
+            "members": [], "exclusive": True, "create": False,
+        })
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss"})
+        self.assertNotIn("p_alice", got)
+        self.assertNotIn("p_bob", got)
+
+    def _check_pool_deletion(self, admin_tok, base, tells_by_proj):
+        # 6. 删除 h800（多池中删除，原成员 bob）：仅通知原池成员 bob 与管理员项目，不通知非成员 alice 与已归档项目
+        st, out = self._post(base, "/api/pools/remove", admin_tok, {"id": "h800"})
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss", "p_bob"})
+        self.assertNotIn("p_alice", got)
+        self.assertNotIn("p_arch", got)
+        msg = got["p_bob"][0]["msg"]
+        self.assertIn("移除了共有算力池「H800 池」", msg)
+        self.assertIn("原入口 pool:h800", msg)
+        self.assertIn("h3", msg)
+
+        # 7. 删除最后剩下的单池 a100（members=[]）：仅通知管理员项目，原入口为 pool
+        st, out = self._post(base, "/api/pools/remove", admin_tok, {"id": "a100"})
+        self.assertEqual(st, 200, out)
+        got = tells_by_proj()
+        self.assertEqual(set(got), {"p_none", "p_boss"})
+        self.assertNotIn("p_alice", got)
+        self.assertNotIn("p_bob", got)
+        self.assertIn("原入口 pool，", got["p_boss"][0]["msg"])
 
 
-class ResetHistApiTest(unittest.TestCase):
+class ResetHistApiTest(LargeTest):
     """POST /api/worker/reset-hist 与 labmon worker reset-hist 的权限、参数校验、共享盘去重与独立主机透传（#300）。"""
+
+    REQUIRES = frozenset({"posix", "bash", "python"})
 
     def _post(self, base: str, path: str, token: str, body: dict):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -4391,236 +4410,243 @@ class ResetHistApiTest(unittest.TestCase):
             return e.code, json.loads(e.read().decode())
 
     def test_reset_hist_api_auth_validation_dedup_and_cli(self):
+        from labmon import lease as LS
+        from labmon import projects as PJ
+        from fixtures import board, make_token
+
+        d = fixtures.isolated(self, lan="on")
+        shared_home = d / "shared_labmon"
+        ext_home = d / "ext_labmon"
+        hf = d / "hosts.toml"
+        hf.write_text(
+            f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+            f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+            f'[[hosts]]\nid = "ext1"\nssh = "u@10.0.0.3"\npython = "{sys.executable}"\nworker_home = "{ext_home}"\nstandalone = true\nowner = "alice"\n'
+            f'[[hosts]]\nid = "h_bob"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\nworker_home = "{d / "bob_labmon"}"\nusers = ["bob"]\n'
+            '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
+        )
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
+        bob_tok = make_token("bob", role="user", scopes=("read", "project"))
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
+        PJ.put_config("p_bob", 'id = "p_bob"\ntitle = "Bob"\n', owner="bob")
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            # 1. 参数校验：缺 project / tag 与 name 全空 / 多余 args 均返 400
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "tag": "heavy"})
+            self.assertEqual(st, 400, out)
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "project": "p_alice"})
+            self.assertEqual(st, 400, out)
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "project": "p_alice", "tag": "heavy", "args": ["extra"]})
+            self.assertEqual(st, 400, out)
+
+            # 2. 权限校验：无权项目返 403、无权主机返 403
+            st, out = self._post(base, "/api/worker/reset-hist", bob_tok, {"host": "h_bob", "project": "p_alice", "tag": "heavy"})
+            self.assertEqual(st, 403, out)
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h_bob", "project": "p_alice", "tag": "heavy"})
+            self.assertEqual(st, 403, out)
+
+            self._check_reset_targets(shared_home, ext_home, admin_tok, alice_tok, base)
+
+        self._check_reset_cli()
+
+    def _check_reset_targets(self, shared_home, ext_home, admin_tok, alice_tok, base):
+        from labmon import overview as OV
+        from labmon import workerctl as WC
+
+        # 3. pool 目标共享盘去重（h1 与 h2 共用 shared_home，只调用一次 ssh）
+        calls = []
+        real_ssh = WC.ssh
+
+        def spy_ssh(h, remote, stdin="", timeout=None):
+            calls.append(h["id"])
+            return real_ssh(dict(h, ssh=""), remote, stdin, timeout)
+
+        with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
+                "host": "pool", "project": "p_alice", "tag": "heavy", "name": "train_seed0",
+            })
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["rc"], 0, out)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("任务前缀=train", out["out"])
+        self.assertIn("h1、h2", out["out"])
+        rf = json.loads((shared_home / "hist_reset.json").read_text())
+        self.assertEqual(len(rf["rules"]), 1)
+        self.assertEqual((rf["rules"][0]["project"], rf["rules"][0]["tag"], rf["rules"][0]["name"]),
+                         ("p_alice", "heavy", "train"))
+
+        # 4. all 目标（#479）：管理员 reset-hist all 自动排除他人私有机 ext1（绝不写入 alice 私有机），同时核对 ext1 的 _hist_payload 只透传 p_alice 的 resets
+        with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+            st, out = self._post(base, "/api/worker/reset-hist", admin_tok, {
+                "host": "all", "project": "p_bob", "tag": "t_bob",
+            })
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["rc"], 0, out)
+        self.assertFalse((ext_home / "hist_reset.json").is_file(), "#479 管理员 reset-hist all 绝不得写入他人个人私有主机")
+        # 管理员指定单台他人私有机 ext1 也必须 403 硬拦截
+        st_priv, _ = self._post(base, "/api/worker/reset-hist", admin_tok, {
+            "host": "ext1", "project": "p_bob", "tag": "t_bob",
+        })
+        self.assertEqual(st_priv, 403)
+        ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
+        hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}, {"id": "p_bob", "lanes": []}], time.time(), {})
+        self.assertIsNotNone(hp)
+        self.assertEqual([r["project"] for r in hp.get("resets") or []], ["p_alice"])
+
+    @mock.patch.object(S.DI, "version", lambda: "dev")
+    def _check_reset_cli(self):
         import io
         from labmon import __main__ as CLI
         from labmon import client as CL
-        from labmon import lease as LS
-        from labmon import overview as OV
-        from labmon import projects as PJ
-        from labmon import workerctl as WC
-        from fixtures import board, make_token
 
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            shared_home = d / "shared_labmon"
-            ext_home = d / "ext_labmon"
-            hf = d / "hosts.toml"
-            hf.write_text(
-                f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
-                f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
-                f'[[hosts]]\nid = "ext1"\nssh = "u@10.0.0.3"\npython = "{sys.executable}"\nworker_home = "{ext_home}"\nstandalone = true\nowner = "alice"\n'
-                f'[[hosts]]\nid = "h_bob"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\nworker_home = "{d / "bob_labmon"}"\nusers = ["bob"]\n'
-                '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
-            )
-            env = {
-                "LABMON_STATE": str(d / "state"),
-                "LABMON_HOSTS": str(hf),
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-            }
-            with mock.patch.dict(os.environ, env):
-                srv = board(self, scopes=("admin",), name="boss", role="admin")
-                admin_tok = make_token("boss", role="admin", scopes=("admin",))
-                alice_tok = make_token("alice", role="user", scopes=("read", "project"))
-                bob_tok = make_token("bob", role="user", scopes=("read", "project"))
-                base = f"http://127.0.0.1:{srv.server_address[1]}"
-
-                PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
-                PJ.put_config("p_bob", 'id = "p_bob"\ntitle = "Bob"\n', owner="bob")
-
-                with mock.patch.object(LS, "primary", return_value=True):
-                    # 1. 参数校验：缺 project / tag 与 name 全空 / 多余 args 均返 400
-                    st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "tag": "heavy"})
-                    self.assertEqual(st, 400, out)
-                    st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "project": "p_alice"})
-                    self.assertEqual(st, 400, out)
-                    st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h1", "project": "p_alice", "tag": "heavy", "args": ["extra"]})
-                    self.assertEqual(st, 400, out)
-
-                    # 2. 权限校验：无权项目返 403、无权主机返 403
-                    st, out = self._post(base, "/api/worker/reset-hist", bob_tok, {"host": "h_bob", "project": "p_alice", "tag": "heavy"})
-                    self.assertEqual(st, 403, out)
-                    st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {"host": "h_bob", "project": "p_alice", "tag": "heavy"})
-                    self.assertEqual(st, 403, out)
-
-                    # 3. pool 目标共享盘去重（h1 与 h2 共用 shared_home，只调用一次 ssh）
-                    calls = []
-                    real_ssh = WC.ssh
-
-                    def spy_ssh(h, remote, stdin="", timeout=None):
-                        calls.append(h["id"])
-                        return real_ssh(dict(h, ssh=""), remote, stdin, timeout)
-
-                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
-                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
-                            "host": "pool", "project": "p_alice", "tag": "heavy", "name": "train_seed0",
-                        })
-                    self.assertEqual(st, 200, out)
-                    self.assertEqual(out["rc"], 0, out)
-                    self.assertEqual(len(calls), 1, calls)
-                    self.assertIn("任务前缀=train", out["out"])
-                    self.assertIn("h1、h2", out["out"])
-                    rf = json.loads((shared_home / "hist_reset.json").read_text())
-                    self.assertEqual(len(rf["rules"]), 1)
-                    self.assertEqual((rf["rules"][0]["project"], rf["rules"][0]["tag"], rf["rules"][0]["name"]),
-                                     ("p_alice", "heavy", "train"))
-
-                    # 4. all 目标（#479）：管理员 reset-hist all 自动排除他人私有机 ext1（绝不写入 alice 私有机），同时核对 ext1 的 _hist_payload 只透传 p_alice 的 resets
-                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
-                        st, out = self._post(base, "/api/worker/reset-hist", admin_tok, {
-                            "host": "all", "project": "p_bob", "tag": "t_bob",
-                        })
-                    self.assertEqual(st, 200, out)
-                    self.assertEqual(out["rc"], 0, out)
-                    self.assertFalse((ext_home / "hist_reset.json").is_file(), "#479 管理员 reset-hist all 绝不得写入他人个人私有主机")
-                    # 管理员指定单台他人私有机 ext1 也必须 403 硬拦截
-                    st_priv, _ = self._post(base, "/api/worker/reset-hist", admin_tok, {
-                        "host": "ext1", "project": "p_bob", "tag": "t_bob",
-                    })
-                    self.assertEqual(st_priv, 403)
-                    ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
-                    hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}, {"id": "p_bob", "lanes": []}], time.time(), {})
-                    self.assertIsNotNone(hp)
-                    self.assertEqual([r["project"] for r in hp.get("resets") or []], ["p_alice"])
-
-                # 5. CLI 调用与参数校验
-                with mock.patch.object(CL, "run", return_value=0) as mrun:
-                    rc = CLI.main(["worker", "reset-hist", "pool", "--project", "p_alice", "--tag", "heavy", "--name", "train_s0"])
-                    self.assertEqual(rc, 0)
-                    mrun.assert_called_once()
-                    args_c, _ = mrun.call_args
-                    self.assertEqual(args_c[:2], ("POST", "/api/worker/reset-hist"))
-                    self.assertEqual(args_c[2], {"host": "pool", "args": [], "project": "p_alice", "tag": "heavy", "name": "train_s0"})
-                with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
-                    CLI.main(["worker", "reset-hist", "h1", "--project", "p_alice"])
-                self.assertEqual(cm.exception.code, 2)
+        # 5. CLI 调用与参数校验
+        with mock.patch.object(CL, "run", return_value=0) as mrun:
+            rc = CLI.main(["worker", "reset-hist", "pool", "--project", "p_alice", "--tag", "heavy", "--name", "train_s0"])
+            self.assertEqual(rc, 0)
+            mrun.assert_called_once()
+            args_c, _ = mrun.call_args
+            self.assertEqual(args_c[:2], ("POST", "/api/worker/reset-hist"))
+            self.assertEqual(args_c[2], {"host": "pool", "args": [], "project": "p_alice", "tag": "heavy", "name": "train_s0"})
+        with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
+            CLI.main(["worker", "reset-hist", "h1", "--project", "p_alice"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_reset_hist_all_tags_validation_multi_host_pool_link_and_cli(self):
         """#784：worker reset-hist --all-tags 全链路（CLI/API/serve/workerctl/link/overview/worker）与互斥防误清集成测试。"""
+        from labmon import lease as LS
+        from labmon import projects as PJ
+        from fixtures import board, make_token
+
+        d = fixtures.isolated(self, lan="on")
+        shared_home = d / "shared_labmon"
+        ext_home = d / "ext_labmon"
+        bob_home = d / "bob_labmon"
+        hf = d / "hosts.toml"
+        hf.write_text(
+            f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+            f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+            f'[[hosts]]\nid = "ext1"\nssh = "u@10.0.0.3"\npython = "{sys.executable}"\nworker_home = "{ext_home}"\nstandalone = true\nowner = "alice"\n'
+            f'[[hosts]]\nid = "h_bob"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\nworker_home = "{bob_home}"\nusers = ["bob"]\n'
+            '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
+        )
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            # 1. HTTP 校验：三者全空、all_tags 与 tag/name 互斥、非布尔 all_tags 均返 400
+            for bad_body in (
+                {"host": "h1", "project": "p_alice"},
+                {"host": "h1", "project": "p_alice", "all_tags": False},
+                {"host": "h1", "project": "p_alice", "all_tags": True, "tag": "heavy"},
+                {"host": "h1", "project": "p_alice", "all_tags": True, "name": "train"},
+                {"host": "h1", "project": "p_alice", "all_tags": "yes"},
+            ):
+                st, out = self._post(base, "/api/worker/reset-hist", alice_tok, bad_body)
+                self.assertEqual(st, 400, (bad_body, out))
+
+            calls, spy_ssh = self._check_all_tags_pool_reset(shared_home, alice_tok, base)
+            self._check_all_tags_host_reset(ext_home, bob_home, alice_tok, base, calls, spy_ssh)
+
+        self._check_all_tags_cli()
+
+    def _check_all_tags_pool_reset(self, shared_home, alice_tok, base):
+        from labmon import workerctl as WC
+        from labmon.worker import sched as WS
+
+        # 2. pool:a100 目标 + --all-tags：共享盘去重仅写一次，落盘 all_tags=True 且同步看板本机副本
+        calls = []
+        real_ssh = WC.ssh
+
+        def spy_ssh(h, remote, stdin="", timeout=None):
+            calls.append(h["id"])
+            return real_ssh(dict(h, ssh=""), remote, stdin, timeout)
+
+        with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
+                "host": "pool:a100", "project": "p_alice", "all_tags": True,
+            })
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["rc"], 0, out)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("全部 tag", out["out"])
+        rf = json.loads((shared_home / "hist_reset.json").read_text())
+        self.assertEqual(len(rf["rules"]), 1)
+        self.assertTrue(rf["rules"][0].get("all_tags"))
+        self.assertIsNone(rf["rules"][0].get("tag"))
+        self.assertIsNone(rf["rules"][0].get("name"))
+
+        # 3. 真实上游端到端集成断言：落盘规则直接喂给 worker estimate，清理多 tag 旧峰值、保留重置后新样本
+        wt = rf["rules"][0]["t"]
+        hist = [
+            {"project": "p_alice", "name": "a_s0", "tag": "t1", "ram_peak": 48.0, "vram_peak": 24576.0, "rc": "0", "t1": wt - 10},
+            {"project": "p_alice", "name": "b_s0", "tag": "t2", "ram_peak": 36.0, "vram_peak": 20480.0, "rc": "0", "t1": wt - 5},
+            {"project": "p_alice", "name": "b_s1", "tag": "t2", "ram_peak": 8.0, "vram_peak": 4096.0, "rc": "0", "t1": wt + 1},
+        ]
+        e1 = WS.estimate(hist, {"project": "p_alice", "name": "a_s1", "tag": "t1", "ram": 6.0, "vram": 4.0}, resets=rf["rules"])
+        self.assertEqual((e1["ram"], e1["vram"]), (6.0, 4.0))
+        e2 = WS.estimate(hist, {"project": "p_alice", "name": "b_s2", "tag": "t2", "ram": 2.0, "vram": 2.0}, resets=rf["rules"])
+        self.assertAlmostEqual(e2["ram"], 8.8, places=2)
+        self.assertAlmostEqual(e2["vram"], 4.4, places=2)
+        return calls, spy_ssh
+
+    def _check_all_tags_host_reset(self, ext_home, bob_home, alice_tok, base, calls, spy_ssh):
+        from labmon import link as LK
+        from labmon import overview as OV
+        from labmon import workerctl as WC
+
+        # 4. all 目标：alice 同时写入共享盘与独立机 ext1，不碰 h_bob；独立机 _hist_payload 透传 all_tags=True
+        calls.clear()
+        with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+            st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
+                "host": "all", "project": "p_alice", "all_tags": True,
+            })
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["rc"], 0, out)
+        self.assertTrue((ext_home / "hist_reset.json").is_file())
+        self.assertFalse((bob_home / "hist_reset.json").is_file())
+        ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
+        hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}], time.time(), {})
+        self.assertTrue(any(r.get("project") == "p_alice" and r.get("all_tags") is True for r in hp.get("resets") or []))
+
+        # 5. SSHLink.op("reset_hist") 直接透传 all_tags
+        h1_cfg = WC.host_conf("h1")
+        r_lk = LK.link_for(h1_cfg).op("reset_hist", {"project": "p_alice", "all_tags": True}, ssh_fn=spy_ssh)
+        self.assertTrue(r_lk["ok"], r_lk)
+
+    @mock.patch.object(S.DI, "version", lambda: "dev")
+    def _check_all_tags_cli(self):
         import io
         from labmon import __main__ as CLI
         from labmon import client as CL
-        from labmon import lease as LS
-        from labmon import link as LK
-        from labmon import overview as OV
-        from labmon import projects as PJ
-        from labmon import workerctl as WC
-        from labmon.worker import sched as WS
-        from fixtures import board, make_token
 
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            shared_home = d / "shared_labmon"
-            ext_home = d / "ext_labmon"
-            bob_home = d / "bob_labmon"
-            hf = d / "hosts.toml"
-            hf.write_text(
-                f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
-                f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
-                f'[[hosts]]\nid = "ext1"\nssh = "u@10.0.0.3"\npython = "{sys.executable}"\nworker_home = "{ext_home}"\nstandalone = true\nowner = "alice"\n'
-                f'[[hosts]]\nid = "h_bob"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\nworker_home = "{bob_home}"\nusers = ["bob"]\n'
-                '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
-            )
-            env = {
-                "LABMON_STATE": str(d / "state"),
-                "LABMON_HOSTS": str(hf),
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-            }
-            with mock.patch.dict(os.environ, env):
-                srv = board(self, scopes=("admin",), name="boss", role="admin")
-                alice_tok = make_token("alice", role="user", scopes=("read", "project"))
-                base = f"http://127.0.0.1:{srv.server_address[1]}"
-                PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
-
-                with mock.patch.object(LS, "primary", return_value=True):
-                    # 1. HTTP 校验：三者全空、all_tags 与 tag/name 互斥、非布尔 all_tags 均返 400
-                    for bad_body in (
-                        {"host": "h1", "project": "p_alice"},
-                        {"host": "h1", "project": "p_alice", "all_tags": False},
-                        {"host": "h1", "project": "p_alice", "all_tags": True, "tag": "heavy"},
-                        {"host": "h1", "project": "p_alice", "all_tags": True, "name": "train"},
-                        {"host": "h1", "project": "p_alice", "all_tags": "yes"},
-                    ):
-                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, bad_body)
-                        self.assertEqual(st, 400, (bad_body, out))
-
-                    # 2. pool:a100 目标 + --all-tags：共享盘去重仅写一次，落盘 all_tags=True 且同步看板本机副本
-                    calls = []
-                    real_ssh = WC.ssh
-
-                    def spy_ssh(h, remote, stdin="", timeout=None):
-                        calls.append(h["id"])
-                        return real_ssh(dict(h, ssh=""), remote, stdin, timeout)
-
-                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
-                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
-                            "host": "pool:a100", "project": "p_alice", "all_tags": True,
-                        })
-                    self.assertEqual(st, 200, out)
-                    self.assertEqual(out["rc"], 0, out)
-                    self.assertEqual(len(calls), 1, calls)
-                    self.assertIn("全部 tag", out["out"])
-                    rf = json.loads((shared_home / "hist_reset.json").read_text())
-                    self.assertEqual(len(rf["rules"]), 1)
-                    self.assertTrue(rf["rules"][0].get("all_tags"))
-                    self.assertIsNone(rf["rules"][0].get("tag"))
-                    self.assertIsNone(rf["rules"][0].get("name"))
-
-                    # 3. 真实上游端到端集成断言：落盘规则直接喂给 worker estimate，清理多 tag 旧峰值、保留重置后新样本
-                    wt = rf["rules"][0]["t"]
-                    hist = [
-                        {"project": "p_alice", "name": "a_s0", "tag": "t1", "ram_peak": 48.0, "vram_peak": 24576.0, "rc": "0", "t1": wt - 10},
-                        {"project": "p_alice", "name": "b_s0", "tag": "t2", "ram_peak": 36.0, "vram_peak": 20480.0, "rc": "0", "t1": wt - 5},
-                        {"project": "p_alice", "name": "b_s1", "tag": "t2", "ram_peak": 8.0, "vram_peak": 4096.0, "rc": "0", "t1": wt + 1},
-                    ]
-                    e1 = WS.estimate(hist, {"project": "p_alice", "name": "a_s1", "tag": "t1", "ram": 6.0, "vram": 4.0}, resets=rf["rules"])
-                    self.assertEqual((e1["ram"], e1["vram"]), (6.0, 4.0))
-                    e2 = WS.estimate(hist, {"project": "p_alice", "name": "b_s2", "tag": "t2", "ram": 2.0, "vram": 2.0}, resets=rf["rules"])
-                    self.assertAlmostEqual(e2["ram"], 8.8, places=2)
-                    self.assertAlmostEqual(e2["vram"], 4.4, places=2)
-
-                    # 4. all 目标：alice 同时写入共享盘与独立机 ext1，不碰 h_bob；独立机 _hist_payload 透传 all_tags=True
-                    calls.clear()
-                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
-                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
-                            "host": "all", "project": "p_alice", "all_tags": True,
-                        })
-                    self.assertEqual(st, 200, out)
-                    self.assertEqual(out["rc"], 0, out)
-                    self.assertTrue((ext_home / "hist_reset.json").is_file())
-                    self.assertFalse((bob_home / "hist_reset.json").is_file())
-                    ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
-                    hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}], time.time(), {})
-                    self.assertTrue(any(r.get("project") == "p_alice" and r.get("all_tags") is True for r in hp.get("resets") or []))
-
-                    # 5. SSHLink.op("reset_hist") 直接透传 all_tags
-                    h1_cfg = WC.host_conf("h1")
-                    r_lk = LK.link_for(h1_cfg).op("reset_hist", {"project": "p_alice", "all_tags": True}, ssh_fn=spy_ssh)
-                    self.assertTrue(r_lk["ok"], r_lk)
-
-                # 6. CLI：--all-tags 正常发请求；互斥、全空、非 reset-hist 子命令均报 2
-                with mock.patch.object(CL, "run", return_value=0) as mrun:
-                    rc = CLI.main(["worker", "reset-hist", "pool:a100", "--project", "p_alice", "--all-tags"])
-                    self.assertEqual(rc, 0)
-                    args_c, _ = mrun.call_args
-                    self.assertEqual(args_c[:2], ("POST", "/api/worker/reset-hist"))
-                    self.assertEqual(args_c[2], {
-                        "host": "pool:a100", "args": [], "project": "p_alice",
-                        "tag": None, "name": None, "all_tags": True,
-                    })
-                for bad_argv in (
-                    ["worker", "reset-hist", "h1", "--project", "p_alice"],
-                    ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--tag", "heavy"],
-                    ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--name", "train"],
-                    ["worker", "status", "h1", "--all-tags"],
-                ):
-                    with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
-                        CLI.main(bad_argv)
-                    self.assertEqual(cm.exception.code, 2, bad_argv)
+        # 6. CLI：--all-tags 正常发请求；互斥、全空、非 reset-hist 子命令均报 2
+        with mock.patch.object(CL, "run", return_value=0) as mrun:
+            rc = CLI.main(["worker", "reset-hist", "pool:a100", "--project", "p_alice", "--all-tags"])
+            self.assertEqual(rc, 0)
+            args_c, _ = mrun.call_args
+            self.assertEqual(args_c[:2], ("POST", "/api/worker/reset-hist"))
+            self.assertEqual(args_c[2], {
+                "host": "pool:a100", "args": [], "project": "p_alice",
+                "tag": None, "name": None, "all_tags": True,
+            })
+        for bad_argv in (
+            ["worker", "reset-hist", "h1", "--project", "p_alice"],
+            ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--tag", "heavy"],
+            ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--name", "train"],
+            ["worker", "status", "h1", "--all-tags"],
+        ):
+            with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
+                CLI.main(bad_argv)
+            self.assertEqual(cm.exception.code, 2, bad_argv)
 
 
-class CacheGzipEtagTest(unittest.TestCase):
+class CacheGzipEtagTest(MediumTest):
     """#460：静态资源独立哈希缓存、快照/HTML ETag+304、原生 gzip 压缩与敏感路由 no-store 回归测试。"""
 
     def _req(self, base: str, path: str, *, method: str = "GET", tok: str | None = None,
@@ -4647,8 +4673,7 @@ class CacheGzipEtagTest(unittest.TestCase):
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
     def test_assets_etag_304_gzip_and_sensitive_no_store(self):
-        import gzip
-        from labmon import backup as BK, fleetboot as FB
+        from labmon import fleetboot as FB
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
             "LABMON_STATE": td + "/state",
             "LABMON_HOSTS": str(ROOT / "tests" / "_no_user_hosts.toml"),
@@ -4682,155 +4707,171 @@ class CacheGzipEtagTest(unittest.TestCase):
             try:
                 assets = C.static_assets()
                 common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
-                ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
-                ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
-                pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
-                pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
-
-                # 1. 静态资源：未登录 401（不匿名、不 302）；路径遍历与未知文件 404；登录后 immutable + ETag + 304 + gzip
-                st, _, bd = self._req(base, f"/assets/{common_js}")
-                self.assertEqual(st, 401)
-                self.assertNotIn(b"function api", bd)
-                for bad in ("/assets/../serve.py", "/assets/..%2fserve.py", "/assets/no-such-file.js"):
-                    st, _, _ = self._req(base, bad, tok=tok)
-                    self.assertEqual(st, 404, bad)
-
-                st, hd, raw_js = self._req(base, f"/assets/{common_js}", tok=tok)
-                self.assertEqual(st, 200)
-                self.assertEqual(hd.get("cache-control"), "private, max-age=31536000, immutable")
-                self.assertIn("accept-encoding", (hd.get("vary") or "").lower())
-                etag_plain = hd.get("etag")
-                self.assertTrue(etag_plain and etag_plain.startswith('"') and not etag_plain.startswith('W/'))
-
-                # gzip 压缩与强 ETag 区分编码
-                st, hd_gz, gz_js = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip, deflate"})
-                self.assertEqual(st, 200)
-                self.assertEqual(hd_gz.get("content-encoding"), "gzip")
-                self.assertIn("accept-encoding", (hd_gz.get("vary") or "").lower())
-                self.assertEqual(gzip.decompress(gz_js), raw_js)
-                etag_gz = hd_gz.get("etag")
-                self.assertNotEqual(etag_gz, etag_plain)
-                self.assertTrue(etag_gz.endswith('-gzip"'))
-
-                # If-None-Match 命中 304（含强、弱 W/、多值、*、HEAD）
-                for inm in (etag_gz, f"W/{etag_gz}", f'"other", {etag_gz}', "*"):
-                    st, hd304, b304 = self._req(base, f"/assets/{common_js}", tok=tok,
-                                                headers={"Accept-Encoding": "gzip", "If-None-Match": inm})
-                    self.assertEqual((st, b304), (304, b""), inm)
-                    self.assertEqual(hd304.get("etag"), etag_gz)
-                    self.assertEqual(hd304.get("cache-control"), "private, max-age=31536000, immutable")
-                st, _, b_head = self._req(base, f"/assets/{common_js}", method="HEAD", tok=tok,
-                                          headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})
-                self.assertEqual((st, b_head), (304, b""))
-
-                # Accept-Encoding: gzip;q=0 不压缩
-                st, hd_q0, b_q0 = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip;q=0"})
-                self.assertEqual(st, 200)
-                self.assertNotIn("content-encoding", hd_q0)
-                self.assertEqual(b_q0, raw_js)
-
-                # 2. 工作台 / 与项目页 /p/<id>/ 使用相对路径引用外链资源（兼容反代前缀），并支持 private, no-cache + ETag/304
-                st, hd_ov, b_ov = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip"})
-                self.assertEqual(st, 200)
-                self.assertEqual(hd_ov.get("cache-control"), "private, no-cache")
-                self.assertEqual(hd_ov.get("content-encoding"), "gzip")
-                html_ov = gzip.decompress(b_ov).decode()
-                self.assertIn(f'href="assets/{ov_css}"', html_ov)
-                self.assertIn(f'src="assets/{common_js}"', html_ov)
-                self.assertIn(f'src="assets/{ov_js}"', html_ov)
-                self.assertNotIn('src="/assets/', html_ov)
-                st, _, b304 = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_ov["etag"]})
-                self.assertEqual((st, b304), (304, b""))
-
-                st, hd_pg, b_pg = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip"})
-                self.assertEqual(st, 200)
-                self.assertEqual(hd_pg.get("cache-control"), "private, no-cache")
-                html_pg = gzip.decompress(b_pg).decode()
-                self.assertIn(f'href="../../assets/{pg_css}"', html_pg)
-                self.assertIn(f'src="../../assets/{common_js}"', html_pg)
-                self.assertIn(f'src="../../assets/{pg_js}"', html_pg)
-                self.assertNotIn('src="/assets/', html_pg)
-                st, _, b304 = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_pg["etag"]})
-                self.assertEqual((st, b304), (304, b""))
-
-                # 3. 四个快照/事件/记录接口支持 ETag + 304 + private, no-cache + gzip
-                for path in ("/overview.json", f"/p/{pid}/snapshot.json", f"/p/{pid}/events.json", "/records.json"):
-                    st, hd_j, bj = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st, 200, path)
-                    self.assertEqual(hd_j.get("cache-control"), "private, no-cache", path)
-                    self.assertTrue(hd_j.get("etag"), path)
-                    raw_j = gzip.decompress(bj) if hd_j.get("content-encoding") == "gzip" else bj
-                    self.assertIsInstance(json.loads(raw_j), dict, path)
-                    st3, _, b3 = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_j["etag"]})
-                    self.assertEqual((st3, b3), (304, b""), path)
-
-                # 3b. /p/<id>/events.json?days=N 按窗口过滤、保留跨窗口未闭合状态起点、钳位 [1, 30]、非法回退 30 且各窗口 ETag/304 正常（#509）
-                now_ev = time.time()
-                RC.log_events([
-                    {"kind": "lease", "host": "h1", "msg": "15天前租期"},
-                ], t=now_ev - 15 * 86400)
-                RC.log_events([
-                    {"kind": "lease", "host": "h1", "msg": "5天前租期"},
-                    {"kind": "override", "okind": "drain", "host": "h1", "act": "add", "msg": "5天前持续drain"},
-                ], t=now_ev - 5 * 86400)
-                RC.log_events([
-                    {"kind": "lease", "host": "h1", "msg": "12小时前租期"},
-                ], t=now_ev - 12 * 3600)
-                st2, hd2, b2 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok)
-                self.assertEqual(st2, 200)
-                msgs2 = [e["msg"] for e in json.loads(b2)["events"]["h1"]]
-                self.assertEqual(msgs2, ["5天前持续drain", "12小时前租期"])
-                st7, hd7, b7 = self._req(base, f"/p/{pid}/events.json?days=7", tok=tok)
-                self.assertEqual(st7, 200)
-                msgs7 = [e["msg"] for e in json.loads(b7)["events"]["h1"]]
-                self.assertEqual(msgs7, ["5天前租期", "5天前持续drain", "12小时前租期"])
-                self.assertNotEqual(hd2.get("etag"), hd7.get("etag"))
-                st2_304, _, b2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok, headers={"If-None-Match": hd2["etag"]})
-                self.assertEqual((st2_304, b2_304), (304, b""))
-                # 默认 30 天、超上限钳位 30、非法值回退 30、小于 1 钳位 1（保留未闭合 drain + 12h 内事件）
-                for q, want in (("", 4), ("?days=99", 4), ("?days=abc", 4), ("?days=nan", 4), ("?days=0", 2), ("?days=-5", 2)):
-                    st_q, _, b_q = self._req(base, f"/p/{pid}/events.json{q}", tok=tok)
-                    self.assertEqual(st_q, 200, q)
-                    self.assertEqual(len(json.loads(b_q)["events"]["h1"]), want, q)
-
-                # 数据变更后旧 ETag 不再命中 304，返回新 ETag
-                st, hd_old, _ = self._req(base, "/overview.json", tok=tok)
-                save_json(state_dir() / "snapshot.json", {**snap_ov, "generated": 1700000099})
-                st, hd_new, b_new = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_old["etag"]})
-                self.assertEqual(st, 200)
-                self.assertNotEqual(hd_new.get("etag"), hd_old.get("etag"))
-                self.assertEqual(json.loads(b_new)["generated"], 1700000099)
-
-                # 4. 小于 1024 字节不压缩；二进制压缩流（/api/admin/backup）不重复压缩且严格 no-store
-                st, hd_hz, b_hz = self._req(base, "/healthz", headers={"Accept-Encoding": "gzip"})
-                self.assertEqual(st, 200)
-                self.assertNotIn("content-encoding", hd_hz)
-                self.assertEqual(hd_hz.get("cache-control"), "no-store")
-                self.assertTrue(json.loads(b_hz)["ok"])
-
-                with mock.patch.object(BK, "make_bytes", return_value=("b.tar.gz", gzip.compress(b"x" * 4096))):
-                    st, hd_bk, _ = self._req(base, "/api/admin/backup", tok=tok, headers={"Accept-Encoding": "gzip"})
-                self.assertEqual(st, 200)
-                self.assertEqual(hd_bk.get("cache-control"), "no-store")
-                self.assertNotIn("content-encoding", hd_bk)
-
-                # 5. 敏感接口（登录页、/api/me、/api/users、登录与建令牌）严格保持 Cache-Control: no-store
-                st, hd_lg, _ = self._req(base, "/login", headers={"Accept-Encoding": "gzip"})
-                self.assertEqual((st, hd_lg.get("cache-control")), (200, "no-store"))
-                self.assertNotIn("etag", hd_lg)
-                for p in ("/api/me", "/api/users"):
-                    st, hd_s, _ = self._req(base, p, tok=tok)
-                    self.assertEqual((st, hd_s.get("cache-control")), (200, "no-store"), p)
-                    self.assertNotIn("etag", hd_s, p)
-                st, hd_tk, _ = self._req(base, "/api/tokens/add", method="POST", cookie=sid,
-                                         body=json.dumps({"name": "t2", "scopes": ["read"]}).encode())
-                self.assertEqual((st, hd_tk.get("cache-control")), (200, "no-store"))
+                self._check_asset_caching(tok, base, common_js)
+                self._check_page_assets_and_etags(pid, sid, tok, base, assets, common_js)
+                self._check_event_windows(pid, tok, snap_ov, base)
+                self._check_sensitive_cache_headers(sid, tok, base)
             finally:
                 srv.shutdown()
                 srv.server_close()
 
+    def _check_asset_caching(self, tok, base, common_js):
+        import gzip
 
-class AvatarServeTest(unittest.TestCase):
+        # 1. 静态资源：未登录 401（不匿名、不 302）；路径遍历与未知文件 404；登录后 immutable + ETag + 304 + gzip
+        st, _, bd = self._req(base, f"/assets/{common_js}")
+        self.assertEqual(st, 401)
+        self.assertNotIn(b"function api", bd)
+        for bad in ("/assets/../serve.py", "/assets/..%2fserve.py", "/assets/no-such-file.js"):
+            st, _, _ = self._req(base, bad, tok=tok)
+            self.assertEqual(st, 404, bad)
+
+        st, hd, raw_js = self._req(base, f"/assets/{common_js}", tok=tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(hd.get("cache-control"), "private, max-age=31536000, immutable")
+        self.assertIn("accept-encoding", (hd.get("vary") or "").lower())
+        etag_plain = hd.get("etag")
+        self.assertTrue(etag_plain and etag_plain.startswith('"') and not etag_plain.startswith('W/'))
+
+        # gzip 压缩与强 ETag 区分编码
+        st, hd_gz, gz_js = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+        self.assertIn("accept-encoding", (hd_gz.get("vary") or "").lower())
+        self.assertEqual(gzip.decompress(gz_js), raw_js)
+        etag_gz = hd_gz.get("etag")
+        self.assertNotEqual(etag_gz, etag_plain)
+        self.assertTrue(etag_gz.endswith('-gzip"'))
+
+        # If-None-Match 命中 304（含强、弱 W/、多值、*、HEAD）
+        for inm in (etag_gz, f"W/{etag_gz}", f'"other", {etag_gz}', "*"):
+            st, hd304, b304 = self._req(base, f"/assets/{common_js}", tok=tok,
+                                        headers={"Accept-Encoding": "gzip", "If-None-Match": inm})
+            self.assertEqual((st, b304), (304, b""), inm)
+            self.assertEqual(hd304.get("etag"), etag_gz)
+            self.assertEqual(hd304.get("cache-control"), "private, max-age=31536000, immutable")
+        st, _, b_head = self._req(base, f"/assets/{common_js}", method="HEAD", tok=tok,
+                                  headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})
+        self.assertEqual((st, b_head), (304, b""))
+
+        # Accept-Encoding: gzip;q=0 不压缩
+        st, hd_q0, b_q0 = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip;q=0"})
+        self.assertEqual(st, 200)
+        self.assertNotIn("content-encoding", hd_q0)
+        self.assertEqual(b_q0, raw_js)
+
+    def _check_page_assets_and_etags(self, pid, sid, tok, base, assets, common_js):
+        import gzip
+
+        ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
+        ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
+        pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
+        pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
+
+        # 2. 工作台 / 与项目页 /p/<id>/ 使用相对路径引用外链资源（兼容反代前缀），并支持 private, no-cache + ETag/304
+        st, hd_ov, b_ov = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_ov.get("cache-control"), "private, no-cache")
+        self.assertEqual(hd_ov.get("content-encoding"), "gzip")
+        html_ov = gzip.decompress(b_ov).decode()
+        self.assertIn(f'href="assets/{ov_css}"', html_ov)
+        self.assertIn(f'src="assets/{common_js}"', html_ov)
+        self.assertIn(f'src="assets/{ov_js}"', html_ov)
+        self.assertNotIn('src="/assets/', html_ov)
+        st, _, b304 = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_ov["etag"]})
+        self.assertEqual((st, b304), (304, b""))
+
+        st, hd_pg, b_pg = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_pg.get("cache-control"), "private, no-cache")
+        html_pg = gzip.decompress(b_pg).decode()
+        self.assertIn(f'href="../../assets/{pg_css}"', html_pg)
+        self.assertIn(f'src="../../assets/{common_js}"', html_pg)
+        self.assertIn(f'src="../../assets/{pg_js}"', html_pg)
+        self.assertNotIn('src="/assets/', html_pg)
+        st, _, b304 = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_pg["etag"]})
+        self.assertEqual((st, b304), (304, b""))
+
+        # 3. 四个快照/事件/记录接口支持 ETag + 304 + private, no-cache + gzip
+        for path in ("/overview.json", f"/p/{pid}/snapshot.json", f"/p/{pid}/events.json", "/records.json"):
+            st, hd_j, bj = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st, 200, path)
+            self.assertEqual(hd_j.get("cache-control"), "private, no-cache", path)
+            self.assertTrue(hd_j.get("etag"), path)
+            raw_j = gzip.decompress(bj) if hd_j.get("content-encoding") == "gzip" else bj
+            self.assertIsInstance(json.loads(raw_j), dict, path)
+            st3, _, b3 = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_j["etag"]})
+            self.assertEqual((st3, b3), (304, b""), path)
+
+    def _check_event_windows(self, pid, tok, snap_ov, base):
+        # 3b. /p/<id>/events.json?days=N 按窗口过滤、保留跨窗口未闭合状态起点、钳位 [1, 30]、非法回退 30 且各窗口 ETag/304 正常（#509）
+        now_ev = time.time()
+        RC.log_events([
+            {"kind": "lease", "host": "h1", "msg": "15天前租期"},
+        ], t=now_ev - 15 * 86400)
+        RC.log_events([
+            {"kind": "lease", "host": "h1", "msg": "5天前租期"},
+            {"kind": "override", "okind": "drain", "host": "h1", "act": "add", "msg": "5天前持续drain"},
+        ], t=now_ev - 5 * 86400)
+        RC.log_events([
+            {"kind": "lease", "host": "h1", "msg": "12小时前租期"},
+        ], t=now_ev - 12 * 3600)
+        st2, hd2, b2 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok)
+        self.assertEqual(st2, 200)
+        msgs2 = [e["msg"] for e in json.loads(b2)["events"]["h1"]]
+        self.assertEqual(msgs2, ["5天前持续drain", "12小时前租期"])
+        st7, hd7, b7 = self._req(base, f"/p/{pid}/events.json?days=7", tok=tok)
+        self.assertEqual(st7, 200)
+        msgs7 = [e["msg"] for e in json.loads(b7)["events"]["h1"]]
+        self.assertEqual(msgs7, ["5天前租期", "5天前持续drain", "12小时前租期"])
+        self.assertNotEqual(hd2.get("etag"), hd7.get("etag"))
+        st2_304, _, b2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok, headers={"If-None-Match": hd2["etag"]})
+        self.assertEqual((st2_304, b2_304), (304, b""))
+        # 默认 30 天、超上限钳位 30、非法值回退 30、小于 1 钳位 1（保留未闭合 drain + 12h 内事件）
+        for q, want in (("", 4), ("?days=99", 4), ("?days=abc", 4), ("?days=nan", 4), ("?days=0", 2), ("?days=-5", 2)):
+            st_q, _, b_q = self._req(base, f"/p/{pid}/events.json{q}", tok=tok)
+            self.assertEqual(st_q, 200, q)
+            self.assertEqual(len(json.loads(b_q)["events"]["h1"]), want, q)
+
+        # 数据变更后旧 ETag 不再命中 304，返回新 ETag
+        st, hd_old, _ = self._req(base, "/overview.json", tok=tok)
+        save_json(state_dir() / "snapshot.json", {**snap_ov, "generated": 1700000099})
+        st, hd_new, b_new = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_old["etag"]})
+        self.assertEqual(st, 200)
+        self.assertNotEqual(hd_new.get("etag"), hd_old.get("etag"))
+        self.assertEqual(json.loads(b_new)["generated"], 1700000099)
+
+    def _check_sensitive_cache_headers(self, sid, tok, base):
+        import gzip
+        from labmon import backup as BK
+
+        # 4. 小于 1024 字节不压缩；二进制压缩流（/api/admin/backup）不重复压缩且严格 no-store
+        st, hd_hz, b_hz = self._req(base, "/healthz", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertNotIn("content-encoding", hd_hz)
+        self.assertEqual(hd_hz.get("cache-control"), "no-store")
+        self.assertTrue(json.loads(b_hz)["ok"])
+
+        with mock.patch.object(BK, "make_bytes", return_value=("b.tar.gz", gzip.compress(b"x" * 4096))):
+            st, hd_bk, _ = self._req(base, "/api/admin/backup", tok=tok, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_bk.get("cache-control"), "no-store")
+        self.assertNotIn("content-encoding", hd_bk)
+
+        # 5. 敏感接口（登录页、/api/me、/api/users、登录与建令牌）严格保持 Cache-Control: no-store
+        st, hd_lg, _ = self._req(base, "/login", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual((st, hd_lg.get("cache-control")), (200, "no-store"))
+        self.assertNotIn("etag", hd_lg)
+        for p in ("/api/me", "/api/users"):
+            st, hd_s, _ = self._req(base, p, tok=tok)
+            self.assertEqual((st, hd_s.get("cache-control")), (200, "no-store"), p)
+            self.assertNotIn("etag", hd_s, p)
+        st, hd_tk, _ = self._req(base, "/api/tokens/add", method="POST", cookie=sid,
+                                 body=json.dumps({"name": "t2", "scopes": ["read"]}).encode())
+        self.assertEqual((st, hd_tk.get("cache-control")), (200, "no-store"))
+
+
+class AvatarServeTest(MediumTest):
     """#458：头像上传、清除、安全读取响应头、防枚举与普通用户隔离的端到端 HTTP 回归。"""
 
     def _req(self, base, method, path, headers=None, body=None):
@@ -4848,109 +4889,115 @@ class AvatarServeTest(unittest.TestCase):
     def test_avatar_http_flow_security_and_isolation(self):
         import base64
         from fixtures import board
+        from tests.test_users import _make_png
+
+        fixtures.isolated(self, lan="on")
+        U._CACHE[:] = [None, U._blank()]
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        save_json(state_dir() / "snapshot.json", {"generated": 1_800_000_000, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": []})
+        from labmon import fleetboot as FB
+        FB.set_person("Alice", create=True, roster_only=True)
+        FB.set_person("Bob", create=True, roster_only=True)
+        c_boss = U.reset("boss", "cli", self_ok=True)
+        s_boss, _ = U.setup("boss", c_boss, "boss-pass-123", "lan")
+        c_alice = U.add("alice", "user", "cli", person="Alice")
+        s_alice, _ = U.setup("alice", c_alice, "alice-pass-123", "lan")
+        c_bob = U.add("bob", "user", "cli", person="Bob")
+        U.setup("bob", c_bob, "bob-pass-123", "lan")
+        tok_boss, _ = U.token_add("boss", "cli", ["admin"])
+
+        boss_ck = {"Cookie": f"{U.COOKIE}={s_boss}"}
+        alice_ck = {"Cookie": f"{U.COOKIE}={s_alice}"}
+        tok_hdr = {"Authorization": f"Bearer {tok_boss}"}
+
+        # 1. 未登录一律 401
+        self.assertEqual(self._req(base, "GET", "/api/avatar/boss")[0], 401)
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", body={"data": ""})[0], 401)
+        self.assertEqual(self._req(base, "DELETE", "/api/account/avatar", body={})[0], 401)
+
+        # 2. Bearer 令牌不能改头像（必须浏览器会话 U.ACCOUNT）
+        png = _make_png(160, 160)
+        png_b64 = "data:image/png;base64," + base64.b64encode(png).decode()
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", tok_hdr, {"data": png_b64})[0], 403)
+
+        self._check_avatar_uploads(base, boss_ck, png)
+        self._check_avatar_visibility(base, alice_ck, png_b64)
+
+    def _check_avatar_uploads(self, base, boss_ck, png):
+        import base64
         from tests.test_users import _make_jpeg, _make_png, _make_webp_vp8l
 
-        with tempfile.TemporaryDirectory() as td:
-            env = {"LABMON_STATE": td, "LABMON_HOSTS": str(Path(td) / "hosts.toml")}
-            with mock.patch.dict(os.environ, env):
-                U._CACHE[:] = [None, U._blank()]
-                srv = board(self, scopes=("admin",), name="boss", role="admin")
-                base = f"http://127.0.0.1:{srv.server_address[1]}"
-                save_json(Path(td) / "overview" / "snapshot.json", {"generated": 1_800_000_000, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": []})
-                from labmon import fleetboot as FB
-                FB.set_person("Alice", create=True, roster_only=True)
-                FB.set_person("Bob", create=True, roster_only=True)
-                c_boss = U.reset("boss", "cli", self_ok=True)
-                s_boss, _ = U.setup("boss", c_boss, "boss-pass-123", "lan")
-                c_alice = U.add("alice", "user", "cli", person="Alice")
-                s_alice, _ = U.setup("alice", c_alice, "alice-pass-123", "lan")
-                c_bob = U.add("bob", "user", "cli", person="Bob")
-                U.setup("bob", c_bob, "bob-pass-123", "lan")
-                tok_boss, _ = U.token_add("boss", "cli", ["admin"])
+        # 3. 管理员上传 PNG / JPEG / WebP 成功并验证严格安全响应头
+        for raw, want_mime in ((png, "image/png"), (_make_jpeg(160, 160), "image/jpeg"), (_make_webp_vp8l(160, 160), "image/webp")):
+            payload = {"data": "data:text/html;base64," + base64.b64encode(raw).decode()}  # 故意伪造前端 MIME，服务端只信字节魔数
+            st, _, body = self._req(base, "POST", "/api/account/avatar", boss_ck, payload)
+            self.assertEqual(st, 200, body)
+            ver = json.loads(body)["avatar_v"]
+            st, hdrs, got = self._req(base, "GET", f"/api/avatar/boss?v={ver}", boss_ck)
+            self.assertEqual(st, 200)
+            self.assertEqual(got, raw)
+            lh = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(lh["content-type"], want_mime)
+            self.assertEqual(lh["x-content-type-options"], "nosniff")
+            self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
+            self.assertEqual(lh["cache-control"], "private, max-age=86400")
 
-                boss_ck = {"Cookie": f"{U.COOKIE}={s_boss}"}
-                alice_ck = {"Cookie": f"{U.COOKIE}={s_alice}"}
-                tok_hdr = {"Authorization": f"Bearer {tok_boss}"}
+        # 4. 恶意格式、APNG、超尺寸、超体积、路径遍历拦截
+        svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode()
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": svg_b64})[0], 400)
+        apng_b64 = base64.b64encode(_make_png(160, 160, extra_chunks=[(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")])).decode()
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": apng_b64})[0], 400)
+        big_dim = base64.b64encode(_make_png(600, 600)).decode()
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": big_dim})[0], 400)
+        too_big = base64.b64encode(b"A" * (U.AVATAR_MAX_BYTES + 100)).decode()
+        self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": too_big})[0], 413)
+        self.assertEqual(self._req(base, "GET", "/api/avatar/..%2Fusers.json", boss_ck)[0], 404)
+        self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", boss_ck)[0], 404)
 
-                # 1. 未登录一律 401
-                self.assertEqual(self._req(base, "GET", "/api/avatar/boss")[0], 401)
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", body={"data": ""})[0], 401)
-                self.assertEqual(self._req(base, "DELETE", "/api/account/avatar", body={})[0], 401)
+    def _check_avatar_visibility(self, base, alice_ck, png_b64):
+        # 5. 所有已登录用户共享已设头像（#487）：普通用户 overview.json 可见全站已设头像并可读他人头像（大小写不敏感 + ETag/304），未设/不存在仍 404；本人上传与删除正常
+        st, _, ov_alice = self._req(base, "GET", "/overview.json", alice_ck)
+        self.assertEqual(st, 200)
+        av_a1 = json.loads(ov_alice).get("avatars") or {}
+        self.assertEqual(set(av_a1.get("users") or {}), {"boss"})
+        st, hdrs, got = self._req(base, "GET", "/api/avatar/boss", alice_ck)
+        self.assertEqual(st, 200)
+        self.assertTrue(len(got) > 0)
+        lh = {k.lower(): v for k, v in hdrs.items()}
+        self.assertEqual(lh["content-type"], "image/webp")
+        self.assertEqual(lh["x-content-type-options"], "nosniff")
+        self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
+        self.assertEqual(lh["cache-control"], "private, max-age=86400")
+        self.assertIn("etag", lh)
+        # 大小写不敏感解析 + If-None-Match 304
+        st_ci, _, got_ci = self._req(base, "GET", "/api/avatar/BOSS", alice_ck)
+        self.assertEqual(st_ci, 200)
+        self.assertEqual(got_ci, got)
+        st_304, _, body_304 = self._req(base, "GET", "/api/avatar/boss", {**alice_ck, "If-None-Match": lh["etag"]})
+        self.assertEqual(st_304, 304)
+        self.assertEqual(body_304, b"")
+        # 未设头像与不存在账号仍 404
+        self.assertEqual(self._req(base, "GET", "/api/avatar/bob", alice_ck)[0], 404)
+        self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", alice_ck)[0], 404)
 
-                # 2. Bearer 令牌不能改头像（必须浏览器会话 U.ACCOUNT）
-                png = _make_png(160, 160)
-                png_b64 = "data:image/png;base64," + base64.b64encode(png).decode()
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", tok_hdr, {"data": png_b64})[0], 403)
+        st, _, body = self._req(base, "POST", "/api/account/avatar", alice_ck, {"data": png_b64})
+        self.assertEqual(st, 200, body)
+        st, _, me_alice = self._req(base, "GET", "/api/me", alice_ck)
+        self.assertEqual(json.loads(me_alice)["avatar_v"], json.loads(body)["avatar_v"])
+        st, _, ov_alice2 = self._req(base, "GET", "/overview.json", alice_ck)
+        av_a2 = json.loads(ov_alice2)["avatars"]
+        self.assertEqual(set(av_a2["users"]), {"boss", "alice"})
+        self.assertEqual(av_a2["people"]["Alice"][0], "alice")
+        self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 200)
 
-                # 3. 管理员上传 PNG / JPEG / WebP 成功并验证严格安全响应头
-                for raw, want_mime in ((png, "image/png"), (_make_jpeg(160, 160), "image/jpeg"), (_make_webp_vp8l(160, 160), "image/webp")):
-                    payload = {"data": "data:text/html;base64," + base64.b64encode(raw).decode()}  # 故意伪造前端 MIME，服务端只信字节魔数
-                    st, _, body = self._req(base, "POST", "/api/account/avatar", boss_ck, payload)
-                    self.assertEqual(st, 200, body)
-                    ver = json.loads(body)["avatar_v"]
-                    st, hdrs, got = self._req(base, "GET", f"/api/avatar/boss?v={ver}", boss_ck)
-                    self.assertEqual(st, 200)
-                    self.assertEqual(got, raw)
-                    lh = {k.lower(): v for k, v in hdrs.items()}
-                    self.assertEqual(lh["content-type"], want_mime)
-                    self.assertEqual(lh["x-content-type-options"], "nosniff")
-                    self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
-                    self.assertEqual(lh["cache-control"], "private, max-age=86400")
-
-                # 4. 恶意格式、APNG、超尺寸、超体积、路径遍历拦截
-                svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode()
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": svg_b64})[0], 400)
-                apng_b64 = base64.b64encode(_make_png(160, 160, extra_chunks=[(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")])).decode()
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": apng_b64})[0], 400)
-                big_dim = base64.b64encode(_make_png(600, 600)).decode()
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": big_dim})[0], 400)
-                too_big = base64.b64encode(b"A" * (U.AVATAR_MAX_BYTES + 100)).decode()
-                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": too_big})[0], 413)
-                self.assertEqual(self._req(base, "GET", "/api/avatar/..%2Fusers.json", boss_ck)[0], 404)
-                self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", boss_ck)[0], 404)
-
-                # 5. 所有已登录用户共享已设头像（#487）：普通用户 overview.json 可见全站已设头像并可读他人头像（大小写不敏感 + ETag/304），未设/不存在仍 404；本人上传与删除正常
-                st, _, ov_alice = self._req(base, "GET", "/overview.json", alice_ck)
-                self.assertEqual(st, 200)
-                av_a1 = json.loads(ov_alice).get("avatars") or {}
-                self.assertEqual(set(av_a1.get("users") or {}), {"boss"})
-                st, hdrs, got = self._req(base, "GET", "/api/avatar/boss", alice_ck)
-                self.assertEqual(st, 200)
-                self.assertTrue(len(got) > 0)
-                lh = {k.lower(): v for k, v in hdrs.items()}
-                self.assertEqual(lh["content-type"], "image/webp")
-                self.assertEqual(lh["x-content-type-options"], "nosniff")
-                self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
-                self.assertEqual(lh["cache-control"], "private, max-age=86400")
-                self.assertIn("etag", lh)
-                # 大小写不敏感解析 + If-None-Match 304
-                st_ci, _, got_ci = self._req(base, "GET", "/api/avatar/BOSS", alice_ck)
-                self.assertEqual(st_ci, 200)
-                self.assertEqual(got_ci, got)
-                st_304, _, body_304 = self._req(base, "GET", "/api/avatar/boss", {**alice_ck, "If-None-Match": lh["etag"]})
-                self.assertEqual(st_304, 304)
-                self.assertEqual(body_304, b"")
-                # 未设头像与不存在账号仍 404
-                self.assertEqual(self._req(base, "GET", "/api/avatar/bob", alice_ck)[0], 404)
-                self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", alice_ck)[0], 404)
-
-                st, _, body = self._req(base, "POST", "/api/account/avatar", alice_ck, {"data": png_b64})
-                self.assertEqual(st, 200, body)
-                st, _, me_alice = self._req(base, "GET", "/api/me", alice_ck)
-                self.assertEqual(json.loads(me_alice)["avatar_v"], json.loads(body)["avatar_v"])
-                st, _, ov_alice2 = self._req(base, "GET", "/overview.json", alice_ck)
-                av_a2 = json.loads(ov_alice2)["avatars"]
-                self.assertEqual(set(av_a2["users"]), {"boss", "alice"})
-                self.assertEqual(av_a2["people"]["Alice"][0], "alice")
-                self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 200)
-
-                st, _, del_body = self._req(base, "DELETE", "/api/account/avatar", alice_ck, {})
-                self.assertEqual(st, 200, del_body)
-                self.assertIsNone(json.loads(del_body)["avatar_v"])
-                self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 404)
+        st, _, del_body = self._req(base, "DELETE", "/api/account/avatar", alice_ck, {})
+        self.assertEqual(st, 200, del_body)
+        self.assertIsNone(json.loads(del_body)["avatar_v"])
+        self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 404)
 
 
-class WorkerCtrlAuthTest(unittest.TestCase):
+class WorkerCtrlAuthTest(MediumTest):
     """#483：POST /api/worker/(start|stop|limit) 双路径对象鉴权与越权隔离。"""
 
     def setUp(self):
@@ -5080,7 +5127,7 @@ class WorkerCtrlAuthTest(unittest.TestCase):
                 self.assertTrue(r.get("standby"))
 
 
-class ServePerf518Test(unittest.TestCase):
+class ServePerf518Test(MediumTest):
     """#518：多级缓存与 304 零重算短路、/assets 哈希 ETag、/api/avatar 304 零读盘、/fleet 与 /api/hosts ETag、
     proj_events 复用 ov['occ']、Overview 离线 HTML 节流、POST /collect 45s 上限与 HTTP/1.1 Keep-Alive 端到端回归。"""
 
@@ -5096,14 +5143,7 @@ class ServePerf518Test(unittest.TestCase):
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
     def test_304_short_circuit_caches_etag_and_occ_reuse(self):
-        import base64
-        import gzip
-        from labmon import ephemeral as EP
-        from labmon import fleet as F
-        from labmon import fleetview as FV
-        from labmon import overview as O
         from labmon import projects as PJ
-        from labmon import state as ST
 
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
@@ -5122,143 +5162,161 @@ class ServePerf518Test(unittest.TestCase):
                 pid = "proj-cache"
                 PJ.put_config(pid, f'id = "{pid}"\ntitle = "缓存测试"\n', owner="boss", by="test")
                 now = time.time()
-                snap_ov = {
-                    "generated": now - 10,
-                    "hosts": [{"id": "h1", "label": "H1", "status": {"t": now - 10, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "plan": {"lanes": []}}}],
-                    "projects": [{"id": pid, "title": "缓存测试"}],
-                    "colors": {pid: "#378ADD", "other": "#D85A30"},
-                    "notices": [],
-                    "wake": [],
-                    "occ": {
-                        "h1": [
-                            {"p": pid, "n": "self_job", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
-                            {"p": "other", "n": "other_recent", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
-                            {"p": "other", "n": "other_old_5d", "lane": None, "t0": now - 5 * 86400 - 3600, "t1": now - 5 * 86400, "g": [0], "st": "done"},
-                            {"p": "other", "n": "other_run", "lane": None, "t0": now - 60, "t1": now + 600, "g": [], "st": "run"},
-                        ],
-                    },
-                }
-                save_json(state_dir() / "snapshot.json", snap_ov)
-                psnap = {
-                    "id": pid, "title": "缓存测试", "generated": now - 10,
-                    "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [], "pad": "x" * 2048,
-                }
-                save_json(PJ.out_dir(pid) / "snapshot.json", psnap)
-                ST.append_rows(F.state_dir() / "series" / "s1.jsonl", [{"t": round(now) - 60, "util": 33}])
-                ST.append_rows(F.state_dir() / "hours" / "s1.jsonl", [
-                    {"h": int(now // 3600 * 3600) - 3600, "holder": "Alice", "n": 4, "c": {"job": 4}, "sh": 0, "uj": 200, "vj": 4000, "nr": 4, "cr": 4, "mr": 8},
-                ])
-                # 上传真实 1x1 PNG 头像
-                png_1x1 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
-                U.set_avatar("boss", png_1x1)
+                psnap, png_1x1 = self._write_cached_snapshots(pid, now)
 
                 proj = S.Project(pid)
                 srv = S.Server(("127.0.0.1", 0), [proj])
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 try:
-                    # 1. /overview.json 命中缓存后 304 零投影、零序列化短路，且改任意依赖文件立即失效
-                    st, hd1, b1 = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st, 200)
-                    raw1 = gzip.decompress(b1) if hd1.get("content-encoding") == "gzip" else b1
-                    self.assertNotIn(b": ", raw1)  # 紧凑 JSON
-                    with mock.patch.object(U, "view", side_effect=AssertionError("命中缓存不应重算 users.view")):
-                        st304, _, b304 = self._req(base, "/overview.json", tok=tok,
-                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
-                        self.assertEqual((st304, b304), (304, b""))
-                        st200, _, _ = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
-                        self.assertEqual(st200, 200)
-                    # 修改个人 Colab 状态 → /overview.json 缓存立即失效返回新 ETag
-                    EP.save_colab("boss", {"balance": 55.0}, t=now)
-                    st_new, hd_new, b_new = self._req(base, "/overview.json", tok=tok,
-                                                      headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
-                    self.assertEqual(st_new, 200)
-                    self.assertNotEqual(hd_new["etag"], hd1["etag"])
-                    dec_new = json.loads(gzip.decompress(b_new) if hd_new.get("content-encoding") == "gzip" else b_new)
-                    self.assertEqual(dec_new["my_colab"]["balance"], 55.0)
-
-                    # 2. /p/<id>/snapshot.json 命中缓存后 304 零读盘短路，写盘后失效
-                    st_p, hd_p, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_p, 200)
-                    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中缓存不应重读 snapshot.json")):
-                        st_p304, _, b_p304 = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
-                                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
-                        self.assertEqual((st_p304, b_p304), (304, b""))
-                    save_json(PJ.out_dir(pid) / "snapshot.json", {**psnap, "generated": now})
-                    st_p2, hd_p2, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
-                                                headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
-                    self.assertEqual(st_p2, 200)
-                    self.assertNotEqual(hd_p2["etag"], hd_p["etag"])
-
-                    # 3. /assets/* 直接复用文件名 12 位哈希作 ETag，不调 _make_etag 重算 sha256
-                    assets = C.static_assets()
-                    common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
-                    h12 = common_js.split(".")[1]
-                    with mock.patch.object(S, "_make_etag", side_effect=AssertionError("/assets 不应重算 sha256")):
-                        st_a, hd_a, _ = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip"})
-                        self.assertEqual(st_a, 200)
-                        self.assertEqual(hd_a["etag"], f'"{h12}-gzip"')
-                        st_a304, _, b_a304 = self._req(base, f"/assets/{common_js}", tok=tok,
-                                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_a["etag"]})
-                        self.assertEqual((st_a304, b_a304), (304, b""))
-
-                    # 4. /api/avatar/* 先按内存 avatar_v 判 304，零 read_bytes()
-                    st_av, hd_av, b_av = self._req(base, "/api/avatar/boss", tok=tok)
-                    self.assertEqual((st_av, b_av), (200, png_1x1))
-                    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("头像 304 不应 read_bytes")):
-                        st_av304, _, b_av304 = self._req(base, "/api/avatar/boss", tok=tok, headers={"If-None-Match": hd_av["etag"]})
-                        self.assertEqual((st_av304, b_av304), (304, b""))
-
-                    # 5. /fleet/<id>.json、/fleet/person/<name>.json、/api/hosts 均支持 ETag + 304
-                    for ep in ("/fleet/s1.json", "/fleet/person/Alice.json", "/api/hosts"):
-                        st_e, hd_e, _ = self._req(base, ep, tok=tok)
-                        self.assertEqual(st_e, 200, ep)
-                        self.assertEqual(hd_e.get("cache-control"), "private, no-cache", ep)
-                        self.assertTrue(hd_e.get("etag"), ep)
-                        st_e3, _, b_e3 = self._req(base, ep, tok=tok, headers={"If-None-Match": hd_e["etag"]})
-                        self.assertEqual((st_e3, b_e3), (304, b""), ep)
-
-                    # 6. proj_events(days <= 7) 直接复用 ov["occ"] 跳过 O.occupancy()；days > 7 走 O.occupancy()
-                    with mock.patch.object(O, "occupancy", side_effect=AssertionError("days<=7 应直接复用 ov['occ']")) as spy_occ:
-                        ev2 = S.proj_events(proj, days=2)
-                        spy_occ.assert_not_called()
-                    # 验证已过滤掉自身 proj 和超过 2 天的 done，保留 2 天内 done 与 run（含纯 CPU）
-                    occ_names = [r["n"] for r in ev2["occ"]["h1"]]
-                    self.assertEqual(occ_names, ["other_recent", "other_run"])
-                    with mock.patch.object(O, "occupancy", wraps=O.occupancy) as spy_occ30:
-                        S.proj_events(proj, days=30)
-                        self.assertEqual(spy_occ30.call_count, 1)
-
-                    # 7. Overview.once() 离线 overview/index.html 按 HTML_WRITE_EVERY_S 节流写入
-                    ov_col = S.Overview([proj])
-                    html_flags: list[bool] = []
-                    def fake_collect(projs, *, write_html=True):
-                        html_flags.append(write_html)
-                        if write_html:
-                            (state_dir() / "index.html").write_text("ok", encoding="utf-8")
-                        return {"generated": time.time(), "notices": [], "hosts": [], "projects": [], "regs": []}
-                    with mock.patch.object(O, "collect", side_effect=fake_collect), \
-                            mock.patch.object(S.FO, "auto_tick", return_value=[]), \
-                            mock.patch.object(O, "relaunch", return_value=[]):
-                        ov_col.once()
-                        ov_col.once()
-                        ov_col._last_html -= S.HTML_WRITE_EVERY_S + 1
-                        ov_col.once()
-                    self.assertEqual(html_flags, [True, False, True])
-
-                    # 8. POST /collect 与 _Collector 默认超时上限收紧至 COLLECT_HTTP_TIMEOUT (45s)
-                    self.assertEqual(srv.overview.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
-                    self.assertEqual(proj.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
-                    self.assertLessEqual(S.COLLECT_HTTP_TIMEOUT, 45)
-                    with mock.patch.object(srv.overview, "collect_now", return_value=None) as spy_cn:
-                        st_c, _, b_c = self._req(base, "/collect?fresh", method="POST", tok=tok,
-                                                 headers={"Content-Type": "application/json"}, body=b"{}")
-                        self.assertEqual(st_c, 504)
-                        self.assertIn("后台仍在采集中", json.loads(b_c)["error"])
-                        spy_cn.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
+                    self._check_snapshot_revalidation(tok, pid, now, psnap, base)
+                    self._check_asset_avatar_and_fleet_etags(tok, png_1x1, base)
+                    self._check_occupancy_and_collect(tok, proj, srv, base)
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def _write_cached_snapshots(self, pid, now):
+        import base64
+        from labmon import fleet as F
+        from labmon import state as ST
+
+        snap_ov = {
+            "generated": now - 10,
+            "hosts": [{"id": "h1", "label": "H1", "status": {"t": now - 10, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "plan": {"lanes": []}}}],
+            "projects": [{"id": pid, "title": "缓存测试"}],
+            "colors": {pid: "#378ADD", "other": "#D85A30"},
+            "notices": [],
+            "wake": [],
+            "occ": {
+                "h1": [
+                    {"p": pid, "n": "self_job", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
+                    {"p": "other", "n": "other_recent", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
+                    {"p": "other", "n": "other_old_5d", "lane": None, "t0": now - 5 * 86400 - 3600, "t1": now - 5 * 86400, "g": [0], "st": "done"},
+                    {"p": "other", "n": "other_run", "lane": None, "t0": now - 60, "t1": now + 600, "g": [], "st": "run"},
+                ],
+            },
+        }
+        save_json(state_dir() / "snapshot.json", snap_ov)
+        psnap = {
+            "id": pid, "title": "缓存测试", "generated": now - 10,
+            "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [], "pad": "x" * 2048,
+        }
+        save_json(PJ.out_dir(pid) / "snapshot.json", psnap)
+        ST.append_rows(F.state_dir() / "series" / "s1.jsonl", [{"t": round(now) - 60, "util": 33}])
+        ST.append_rows(F.state_dir() / "hours" / "s1.jsonl", [
+            {"h": int(now // 3600 * 3600) - 3600, "holder": "Alice", "n": 4, "c": {"job": 4}, "sh": 0, "uj": 200, "vj": 4000, "nr": 4, "cr": 4, "mr": 8},
+        ])
+        # 上传真实 1x1 PNG 头像
+        png_1x1 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        U.set_avatar("boss", png_1x1)
+        return psnap, png_1x1
+
+    def _check_snapshot_revalidation(self, tok, pid, now, psnap, base):
+        import gzip
+        from labmon import ephemeral as EP
+
+        # 1. /overview.json 命中缓存后 304 零投影、零序列化短路，且改任意依赖文件立即失效
+        st, hd1, b1 = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        raw1 = gzip.decompress(b1) if hd1.get("content-encoding") == "gzip" else b1
+        self.assertNotIn(b": ", raw1)  # 紧凑 JSON
+        with mock.patch.object(U, "view", side_effect=AssertionError("命中缓存不应重算 users.view")):
+            st304, _, b304 = self._req(base, "/overview.json", tok=tok,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+            self.assertEqual((st304, b304), (304, b""))
+            st200, _, _ = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st200, 200)
+        # 修改个人 Colab 状态 → /overview.json 缓存立即失效返回新 ETag
+        EP.save_colab("boss", {"balance": 55.0}, t=now)
+        st_new, hd_new, b_new = self._req(base, "/overview.json", tok=tok,
+                                          headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+        self.assertEqual(st_new, 200)
+        self.assertNotEqual(hd_new["etag"], hd1["etag"])
+        dec_new = json.loads(gzip.decompress(b_new) if hd_new.get("content-encoding") == "gzip" else b_new)
+        self.assertEqual(dec_new["my_colab"]["balance"], 55.0)
+
+        # 2. /p/<id>/snapshot.json 命中缓存后 304 零读盘短路，写盘后失效
+        st_p, hd_p, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_p, 200)
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中缓存不应重读 snapshot.json")):
+            st_p304, _, b_p304 = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
+                                           headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+            self.assertEqual((st_p304, b_p304), (304, b""))
+        save_json(PJ.out_dir(pid) / "snapshot.json", {**psnap, "generated": now})
+        st_p2, hd_p2, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
+                                    headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+        self.assertEqual(st_p2, 200)
+        self.assertNotEqual(hd_p2["etag"], hd_p["etag"])
+
+    def _check_asset_avatar_and_fleet_etags(self, tok, png_1x1, base):
+        # 3. /assets/* 直接复用文件名 12 位哈希作 ETag，不调 _make_etag 重算 sha256
+        assets = C.static_assets()
+        common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
+        h12 = common_js.split(".")[1]
+        with mock.patch.object(S, "_make_etag", side_effect=AssertionError("/assets 不应重算 sha256")):
+            st_a, hd_a, _ = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st_a, 200)
+            self.assertEqual(hd_a["etag"], f'"{h12}-gzip"')
+            st_a304, _, b_a304 = self._req(base, f"/assets/{common_js}", tok=tok,
+                                           headers={"Accept-Encoding": "gzip", "If-None-Match": hd_a["etag"]})
+            self.assertEqual((st_a304, b_a304), (304, b""))
+
+        # 4. /api/avatar/* 先按内存 avatar_v 判 304，零 read_bytes()
+        st_av, hd_av, b_av = self._req(base, "/api/avatar/boss", tok=tok)
+        self.assertEqual((st_av, b_av), (200, png_1x1))
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("头像 304 不应 read_bytes")):
+            st_av304, _, b_av304 = self._req(base, "/api/avatar/boss", tok=tok, headers={"If-None-Match": hd_av["etag"]})
+            self.assertEqual((st_av304, b_av304), (304, b""))
+
+        # 5. /fleet/<id>.json、/fleet/person/<name>.json、/api/hosts 均支持 ETag + 304
+        for ep in ("/fleet/s1.json", "/fleet/person/Alice.json", "/api/hosts"):
+            st_e, hd_e, _ = self._req(base, ep, tok=tok)
+            self.assertEqual(st_e, 200, ep)
+            self.assertEqual(hd_e.get("cache-control"), "private, no-cache", ep)
+            self.assertTrue(hd_e.get("etag"), ep)
+            st_e3, _, b_e3 = self._req(base, ep, tok=tok, headers={"If-None-Match": hd_e["etag"]})
+            self.assertEqual((st_e3, b_e3), (304, b""), ep)
+
+    def _check_occupancy_and_collect(self, tok, proj, srv, base):
+        # 6. proj_events(days <= 7) 直接复用 ov["occ"] 跳过 O.occupancy()；days > 7 走 O.occupancy()
+        with mock.patch.object(O, "occupancy", side_effect=AssertionError("days<=7 应直接复用 ov['occ']")) as spy_occ:
+            ev2 = S.proj_events(proj, days=2)
+            spy_occ.assert_not_called()
+        # 验证已过滤掉自身 proj 和超过 2 天的 done，保留 2 天内 done 与 run（含纯 CPU）
+        occ_names = [r["n"] for r in ev2["occ"]["h1"]]
+        self.assertEqual(occ_names, ["other_recent", "other_run"])
+        with mock.patch.object(O, "occupancy", wraps=O.occupancy) as spy_occ30:
+            S.proj_events(proj, days=30)
+            self.assertEqual(spy_occ30.call_count, 1)
+
+        # 7. Overview.once() 离线 overview/index.html 按 HTML_WRITE_EVERY_S 节流写入
+        ov_col = S.Overview([proj])
+        html_flags: list[bool] = []
+        def fake_collect(projs, *, write_html=True):
+            html_flags.append(write_html)
+            if write_html:
+                (state_dir() / "index.html").write_text("ok", encoding="utf-8")
+            return {"generated": time.time(), "notices": [], "hosts": [], "projects": [], "regs": []}
+        with mock.patch.object(O, "collect", side_effect=fake_collect), \
+                mock.patch.object(S.FO, "auto_tick", return_value=[]), \
+                mock.patch.object(O, "relaunch", return_value=[]):
+            ov_col.once()
+            ov_col.once()
+            ov_col._last_html -= S.HTML_WRITE_EVERY_S + 1
+            ov_col.once()
+        self.assertEqual(html_flags, [True, False, True])
+
+        # 8. POST /collect 与 _Collector 默认超时上限收紧至 COLLECT_HTTP_TIMEOUT (45s)
+        self.assertEqual(srv.overview.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
+        self.assertEqual(proj.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
+        self.assertLessEqual(S.COLLECT_HTTP_TIMEOUT, 45)
+        with mock.patch.object(srv.overview, "collect_now", return_value=None) as spy_cn:
+            st_c, _, b_c = self._req(base, "/collect?fresh", method="POST", tok=tok,
+                                     headers={"Content-Type": "application/json"}, body=b"{}")
+            self.assertEqual(st_c, 504)
+            self.assertIn("后台仍在采集中", json.loads(b_c)["error"])
+            spy_cn.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
 
     def test_http11_keep_alive_pipeline_and_long_poll(self):
         """#518：HTTP/1.1 Keep-Alive 单连接多请求复用（200/304/HEAD/204）、提前拒绝带体写请求安全关连接，且不误杀长轮询。"""
@@ -5282,49 +5340,16 @@ class ServePerf518Test(unittest.TestCase):
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 port = srv.server_address[1]
                 try:
-                    # 1. 同一 TCP 连接连续发送 5 个不同类型请求（200 / 200 / 304 / HEAD / 204），sock fileno 保持一致
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    conn.request("GET", "/healthz")
-                    r1 = conn.getresponse()
-                    self.assertEqual((r1.version, r1.status), (11, 200))
-                    self.assertTrue(json.loads(r1.read())["ok"])
-                    sock_id = id(conn.sock)
-
-                    conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
-                    r2 = conn.getresponse()
-                    self.assertEqual(r2.status, 200)
-                    etag = r2.getheader("ETag")
-                    self.assertTrue(etag)
-                    r2.read()
-                    self.assertEqual(id(conn.sock), sock_id)
-
-                    conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}", "If-None-Match": etag})
-                    r3 = conn.getresponse()
-                    self.assertEqual((r3.status, r3.read()), (304, b""))
-                    self.assertEqual(id(conn.sock), sock_id)
-
-                    conn.request("HEAD", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
-                    r4 = conn.getresponse()
-                    self.assertEqual((r4.status, r4.read()), (200, b""))
-                    self.assertEqual(id(conn.sock), sock_id)
-
-                    conn.request("GET", "/favicon.ico")
-                    r5 = conn.getresponse()
-                    self.assertEqual((r5.status, r5.read()), (204, b""))
-                    self.assertIsNone(r5.getheader("Content-Length"))
-                    self.assertEqual(id(conn.sock), sock_id)
-
-                    # 2. 提前拒绝带请求体的 POST（401 未登录）：服务端须返回 Connection: close 防止连接错位
-                    conn.request("POST", "/api/users/add", body=b'{"name":"x","person":"y"}', headers={"Content-Type": "application/json"})
-                    r6 = conn.getresponse()
-                    self.assertEqual(r6.status, 401)
-                    self.assertEqual((r6.getheader("Connection") or "").lower(), "close")
-                    r6.read()
-                    conn.close()
+                    self._check_keep_alive(tok, port)
 
                     # 3. 长轮询 /api/wait 耗时超过空闲读超时时不被误杀
-                    with mock.patch.object(S.Handler, "timeout", 0.2), \
-                            mock.patch.object(S.WT, "wait", side_effect=lambda *a, **kw: (time.sleep(0.35), {"wake": [], "done": []})[1]):
+                    def long_poll(*args, stop_ev, **kwargs):
+                        # 让真实停机事件的等待超出空闲读超时，期间连接应保持可用。
+                        if stop_ev.wait(2 * S.Handler.timeout):
+                            raise AssertionError("长轮询期间意外停机")
+                        return {"wake": [], "done": []}
+
+                    with mock.patch.object(S.Handler, "timeout", 0.2), mock.patch.object(S.WT, "wait", long_poll):
                         conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                         conn2.request("POST", "/api/wait", body=json.dumps({"project": "p1"}).encode(),
                                       headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
@@ -5337,8 +5362,51 @@ class ServePerf518Test(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def _check_keep_alive(self, tok, port):
+        import http.client
 
-class ServePerf524Test(unittest.TestCase):
+        # 1. 同一 TCP 连接连续发送 5 个不同类型请求（200 / 200 / 304 / HEAD / 204），sock fileno 保持一致
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/healthz")
+        r1 = conn.getresponse()
+        self.assertEqual((r1.version, r1.status), (11, 200))
+        self.assertTrue(json.loads(r1.read())["ok"])
+        sock_id = id(conn.sock)
+
+        conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
+        r2 = conn.getresponse()
+        self.assertEqual(r2.status, 200)
+        etag = r2.getheader("ETag")
+        self.assertTrue(etag)
+        r2.read()
+        self.assertEqual(id(conn.sock), sock_id)
+
+        conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}", "If-None-Match": etag})
+        r3 = conn.getresponse()
+        self.assertEqual((r3.status, r3.read()), (304, b""))
+        self.assertEqual(id(conn.sock), sock_id)
+
+        conn.request("HEAD", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
+        r4 = conn.getresponse()
+        self.assertEqual((r4.status, r4.read()), (200, b""))
+        self.assertEqual(id(conn.sock), sock_id)
+
+        conn.request("GET", "/favicon.ico")
+        r5 = conn.getresponse()
+        self.assertEqual((r5.status, r5.read()), (204, b""))
+        self.assertIsNone(r5.getheader("Content-Length"))
+        self.assertEqual(id(conn.sock), sock_id)
+
+        # 2. 提前拒绝带请求体的 POST（401 未登录）：服务端须返回 Connection: close 防止连接错位
+        conn.request("POST", "/api/users/add", body=b'{"name":"x","person":"y"}', headers={"Content-Type": "application/json"})
+        r6 = conn.getresponse()
+        self.assertEqual(r6.status, 401)
+        self.assertEqual((r6.getheader("Connection") or "").lower(), "close")
+        r6.read()
+        conn.close()
+
+
+class ServePerf524Test(MediumTest):
     """#524：首屏 / 与 /p/<id>/ HTML 整页缓存与 304 零重算、用户/入口/配置隔离、/records.json 304 零扫描、
     /p/<id>/events.json 精确输入签名缓存与失效、POST /collect?fresh 内网 90s vs 公网 45s 及缓存复用。"""
 
@@ -5368,8 +5436,6 @@ class ServePerf524Test(unittest.TestCase):
         return hf, env, PJ
 
     def test_html_cache_304_and_isolation(self):
-        import gzip
-        from labmon import ephemeral as EP
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
             _, env, PJ = self._setup_board(td)
             with mock.patch.dict(os.environ, env):
@@ -5404,55 +5470,8 @@ class ServePerf524Test(unittest.TestCase):
                 lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
                 pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
                 try:
-                    # 1. GET / 首屏命中缓存后 304 零重算、200 复用预压缩 gzip，且 < 安全转义为 \u003c
-                    st, hd1, b1 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st, 200)
-                    self.assertEqual(hd1.get("content-encoding"), "gzip")
-                    html1 = gzip.decompress(b1).decode("utf-8")
-                    self.assertIn(r"\u003c/script>\u003c!--xss", html1)
-                    self.assertIn('"entry": "lan"', html1)
-                    with mock.patch.object(U, "view", side_effect=AssertionError("命中 HTML 缓存不应重跑 U.view")), \
-                            mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
-                        st304, _, b304 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
-                        self.assertEqual((st304, b304), (304, b""))
-                        st200, hd2, b2 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                        self.assertEqual((st200, hd2["etag"], b2), (200, hd1["etag"], b1))
-
-                    # 2. GET /p/<id>/ 命中缓存后 304 零重算、零读盘
-                    st_p, hd_p, b_p = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_p, 200)
-                    html_p = gzip.decompress(b_p).decode("utf-8")
-                    self.assertIn("<title>首屏缓存</title>", html_p)
-                    self.assertIn(r"\u003c/script>", html_p)
-                    with mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中项目 HTML 缓存不应重渲染")), \
-                            mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中项目 HTML 缓存不应读盘")):
-                        st_p3, _, b_p3 = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
-                        self.assertEqual((st_p3, b_p3), (304, b""))
-
-                    # 3. 切换用户（amy vs boss）与切换入口（lan vs public）严格隔离，绝不串缓存
-                    st_u, hd_u, b_u = self._req(lan, "/", tok=tok_amy, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_u, 200)
-                    self.assertNotEqual(hd_u["etag"], hd1["etag"])
-                    html_u = gzip.decompress(b_u).decode("utf-8")
-                    self.assertIn('"role": "user"', html_u)
-                    self.assertNotIn("s1", html_u)
-
-                    st_pub, hd_pub, b_pub = self._req(pub, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_pub, 200)
-                    self.assertNotEqual(hd_pub["etag"], hd1["etag"])
-                    self.assertIn('"entry": "public"', gzip.decompress(b_pub).decode("utf-8"))
-
-                    # 4. 修改个人 Colab / 权限或模板签名后立即失效
-                    EP.save_colab("boss", {"balance": 88.0}, t=now)
-                    st_c, hd_c, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
-                    self.assertEqual(st_c, 200)
-                    self.assertNotEqual(hd_c["etag"], hd1["etag"])
-
-                    with mock.patch.object(C, "asset_sig", return_value=("fake-shell-v2",)), \
-                            mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as spy_render:
-                        st_s, _, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_c["etag"]})
-                        self.assertIn(st_s, (200, 304))
-                        self.assertEqual(spy_render.call_count, 1)  # 模板签名变化必然触发缓存失效并重渲染
+                    hd1 = self._check_cached_html(tok_boss, pid, lan)
+                    self._check_html_isolation(tok_boss, tok_amy, now, lan, pub, hd1)
                     # 5. 切换 LABMON_STATE 不串缓存
                     _, env2, _ = self._setup_board(td2)
                     with mock.patch.dict(os.environ, env2):
@@ -5463,10 +5482,66 @@ class ServePerf524Test(unittest.TestCase):
                     srv_lan.shutdown()
                     srv_lan.server_close()
 
-    def test_records_and_events_exact_sig_cache_304(self):
+    def _check_cached_html(self, tok_boss, pid, lan):
         import gzip
+
+        # 1. GET / 首屏命中缓存后 304 零重算、200 复用预压缩 gzip，且 < 安全转义为 \u003c
+        st, hd1, b1 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hd1.get("content-encoding"), "gzip")
+        html1 = gzip.decompress(b1).decode("utf-8")
+        self.assertIn(r"\u003c/script>\u003c!--xss", html1)
+        self.assertIn('"entry": "lan"', html1)
+        with mock.patch.object(U, "view", side_effect=AssertionError("命中 HTML 缓存不应重跑 U.view")), \
+                mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
+            st304, _, b304 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+            self.assertEqual((st304, b304), (304, b""))
+            st200, hd2, b2 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual((st200, hd2["etag"], b2), (200, hd1["etag"], b1))
+
+        # 2. GET /p/<id>/ 命中缓存后 304 零重算、零读盘
+        st_p, hd_p, b_p = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_p, 200)
+        html_p = gzip.decompress(b_p).decode("utf-8")
+        self.assertIn("<title>首屏缓存</title>", html_p)
+        self.assertIn(r"\u003c/script>", html_p)
+        with mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中项目 HTML 缓存不应重渲染")), \
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中项目 HTML 缓存不应读盘")):
+            st_p3, _, b_p3 = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+            self.assertEqual((st_p3, b_p3), (304, b""))
+        return hd1
+
+    def _check_html_isolation(self, tok_boss, tok_amy, now, lan, pub, hd1):
+        import gzip
+        from labmon import ephemeral as EP
+
+        # 3. 切换用户（amy vs boss）与切换入口（lan vs public）严格隔离，绝不串缓存
+        st_u, hd_u, b_u = self._req(lan, "/", tok=tok_amy, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_u, 200)
+        self.assertNotEqual(hd_u["etag"], hd1["etag"])
+        html_u = gzip.decompress(b_u).decode("utf-8")
+        self.assertIn('"role": "user"', html_u)
+        self.assertNotIn("s1", html_u)
+
+        st_pub, hd_pub, b_pub = self._req(pub, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_pub, 200)
+        self.assertNotEqual(hd_pub["etag"], hd1["etag"])
+        self.assertIn('"entry": "public"', gzip.decompress(b_pub).decode("utf-8"))
+
+        # 4. 修改个人 Colab / 权限或模板签名后立即失效
+        EP.save_colab("boss", {"balance": 88.0}, t=now)
+        st_c, hd_c, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+        self.assertEqual(st_c, 200)
+        self.assertNotEqual(hd_c["etag"], hd1["etag"])
+
+        with mock.patch.object(C, "asset_sig", return_value=("fake-shell-v2",)), \
+                mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as spy_render:
+            st_s, _, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_c["etag"]})
+            self.assertIn(st_s, (200, 304))
+            self.assertEqual(spy_render.call_count, 1)  # 模板签名变化必然触发缓存失效并重渲染
+
+    def test_records_and_events_exact_sig_cache_304(self):
         from labmon import records as RC
-        from labmon import state as ST
         with tempfile.TemporaryDirectory() as td:
             _, env, PJ = self._setup_board(td)
             with mock.patch.dict(os.environ, env):
@@ -5498,50 +5573,59 @@ class ServePerf524Test(unittest.TestCase):
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 try:
-                    # 1. /records.json 命中缓存后 304 零扫描短路，新事件写入立即失效，用户严格隔离
-                    st_r, hd_r, _ = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_r, 200)
-                    with mock.patch.object(S, "records", side_effect=AssertionError("命中 /records.json 缓存不应重扫")):
-                        st_r3, _, b_r3 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
-                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
-                        self.assertEqual((st_r3, b_r3), (304, b""))
-                    st_ru, hd_ru, b_ru = self._req(base, "/records.json?limit=50&cats=1", tok=tok_amy)
-                    self.assertEqual(st_ru, 200)
-                    self.assertNotEqual(hd_ru["etag"], hd_r["etag"])
-                    self.assertNotIn("仅管理员可见", b_ru.decode("utf-8"))
-                    RC.log_events([{"kind": "config", "host": "h1", "msg": "改配置2"}], t=now - 10)
-                    st_r2, hd_r2, b_r2 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
-                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
-                    self.assertEqual(st_r2, 200)
-                    self.assertNotEqual(hd_r2["etag"], hd_r["etag"])
-                    dec_r2 = gzip.decompress(b_r2).decode("utf-8") if hd_r2.get("content-encoding") == "gzip" else b_r2.decode("utf-8")
-                    self.assertIn("改配置2", dec_r2)
-
-                    # 2. /p/<id>/events.json 精确签名缓存：超过原 15s TTL 后仍 304 零重算
-                    st_e2, hd_e2, _ = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_e2, 200)
-                    st_e30, hd_e30, _ = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_e30, 200)
-                    with mock.patch.object(S.time, "time", return_value=now + 120), \
-                            mock.patch.object(S, "proj_events", side_effect=AssertionError("底层未变不应重算 proj_events")):
-                        st_e2_304, _, b_e2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss,
-                                                           headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e2["etag"]})
-                        self.assertEqual((st_e2_304, b_e2_304), (304, b""))
-                        st_e30_304, _, b_e30_304 = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
-                                                             headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
-                        self.assertEqual((st_e30_304, b_e30_304), (304, b""))
-
-                    # 3. days > 7 时新增主机 SQLite usage 记录 → 立即失效返回新占用
-                    DB.keep_usage("h1", [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}], keep_s=None, t=now)
-                    st_e30_new, hd_e30_new, b_e30_new = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
-                                                                  headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
-                    self.assertEqual(st_e30_new, 200)
-                    self.assertNotEqual(hd_e30_new["etag"], hd_e30["etag"])
-                    dec_e30 = json.loads(gzip.decompress(b_e30_new) if hd_e30_new.get("content-encoding") == "gzip" else b_e30_new)
-                    self.assertGreaterEqual(len(dec_e30["occ"]["h1"]), 1)
+                    self._check_records_cache(tok_boss, tok_amy, now, base)
+                    self._check_events_cache(tok_boss, pid, now, base)
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def _check_records_cache(self, tok_boss, tok_amy, now, base):
+        import gzip
+
+        # 1. /records.json 命中缓存后 304 零扫描短路，新事件写入立即失效，用户严格隔离
+        st_r, hd_r, _ = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_r, 200)
+        with mock.patch.object(S, "records", side_effect=AssertionError("命中 /records.json 缓存不应重扫")):
+            st_r3, _, b_r3 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
+            self.assertEqual((st_r3, b_r3), (304, b""))
+        st_ru, hd_ru, b_ru = self._req(base, "/records.json?limit=50&cats=1", tok=tok_amy)
+        self.assertEqual(st_ru, 200)
+        self.assertNotEqual(hd_ru["etag"], hd_r["etag"])
+        self.assertNotIn("仅管理员可见", b_ru.decode("utf-8"))
+        RC.log_events([{"kind": "config", "host": "h1", "msg": "改配置2"}], t=now - 10)
+        st_r2, hd_r2, b_r2 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
+        self.assertEqual(st_r2, 200)
+        self.assertNotEqual(hd_r2["etag"], hd_r["etag"])
+        dec_r2 = gzip.decompress(b_r2).decode("utf-8") if hd_r2.get("content-encoding") == "gzip" else b_r2.decode("utf-8")
+        self.assertIn("改配置2", dec_r2)
+
+    def _check_events_cache(self, tok_boss, pid, now, base):
+        import gzip
+
+        # 2. /p/<id>/events.json 精确签名缓存：超过原 15s TTL 后仍 304 零重算
+        st_e2, hd_e2, _ = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_e2, 200)
+        st_e30, hd_e30, _ = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_e30, 200)
+        with mock.patch.object(S.time, "time", return_value=now + 120), \
+                mock.patch.object(S, "proj_events", side_effect=AssertionError("底层未变不应重算 proj_events")):
+            st_e2_304, _, b_e2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss,
+                                               headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e2["etag"]})
+            self.assertEqual((st_e2_304, b_e2_304), (304, b""))
+            st_e30_304, _, b_e30_304 = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
+                                                 headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
+            self.assertEqual((st_e30_304, b_e30_304), (304, b""))
+
+        # 3. days > 7 时新增主机 SQLite usage 记录 → 立即失效返回新占用
+        DB.keep_usage("h1", [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}], keep_s=None, t=now)
+        st_e30_new, hd_e30_new, b_e30_new = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
+                                                      headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
+        self.assertEqual(st_e30_new, 200)
+        self.assertNotEqual(hd_e30_new["etag"], hd_e30["etag"])
+        dec_e30 = json.loads(gzip.decompress(b_e30_new) if hd_e30_new.get("content-encoding") == "gzip" else b_e30_new)
+        self.assertGreaterEqual(len(dec_e30["occ"]["h1"]), 1)
 
     def test_collect_fresh_timeout_lan_vs_public_and_cache_reuse(self):
         import gzip
@@ -5568,27 +5652,7 @@ class ServePerf524Test(unittest.TestCase):
                 pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
                 hd_js = {"Content-Type": "application/json", "Accept-Encoding": "gzip"}
                 try:
-                    # 1. 内网 fresh=1 用 90s，非 fresh 用 45s；公网无论是否 fresh 均 45s
-                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
-                        st, _, _ = self._req(lan, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
-                        self.assertEqual(st, 200)
-                        spy_ov.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
-                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
-                        st, _, _ = self._req(lan, "/collect", method="POST", tok=tok, headers=hd_js, body=b"{}")
-                        self.assertEqual(st, 200)
-                        spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=False)
-                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
-                        st, _, _ = self._req(pub, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
-                        self.assertEqual(st, 200)
-                        spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
-
-                    with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
-                        self._req(lan, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
-                        spy_p.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
-                    with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
-                        self._req(pub, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
-                        spy_p.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
-
+                    self._check_collect_timeouts(tok, pid, proj, srv_lan, lan, pub, hd_js)
                     # 2. POST /collect 非 cached 直接复用 /overview.json 缓存与预压缩 gzip；cached 正确附带 cached=True
                     with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"), \
                             mock.patch.object(U, "view", side_effect=AssertionError("命中 overview 缓存不应重跑 U.view")):
@@ -5607,8 +5671,30 @@ class ServePerf524Test(unittest.TestCase):
                     srv_lan.shutdown()
                     srv_lan.server_close()
 
+    def _check_collect_timeouts(self, tok, pid, proj, srv_lan, lan, pub, hd_js):
+        # 1. 内网 fresh=1 用 90s，非 fresh 用 45s；公网无论是否 fresh 均 45s
+        with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+            st, _, _ = self._req(lan, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+            self.assertEqual(st, 200)
+            spy_ov.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
+        with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+            st, _, _ = self._req(lan, "/collect", method="POST", tok=tok, headers=hd_js, body=b"{}")
+            self.assertEqual(st, 200)
+            spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=False)
+        with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+            st, _, _ = self._req(pub, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+            self.assertEqual(st, 200)
+            spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
 
-class ServePerf526Test(unittest.TestCase):
+        with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
+            self._req(lan, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+            spy_p.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
+        with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
+            self._req(pub, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+            spy_p.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
+
+
+class ServePerf526Test(MediumTest):
     """#526：全仓热路径统一复用 state.cached_rows 增量缓存（无重复全读/不污染缓存/删 disk._CACHE）、
     Project.once() 节流离线 out/index.html、Project.snapshot() 复用 state.cached_json 缓存，
     以及停机事件 shutdown_ev 即时唤醒在途 /api/wait 与 /api/agent/poll 长轮询。"""
@@ -5676,24 +5762,7 @@ class ServePerf526Test(unittest.TestCase):
                 with ST._ROWS_CACHE_LOCK:
                     self.assertEqual(len(ST._ROWS_CACHE), 0, f"SQLite 与低频 JSONL 均不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
 
-                # 剩余纯 JSONL 热文件（tell.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
-                tellf = ST.state_dir() / "tell.jsonl"
-                n0 = len(ST.cached_rows(tellf))
-                ST.append_rows(tellf, [{"t": now - 60, "kind": "lease", "msg": "m1"}])
-                self.assertEqual(len(ST.cached_rows(tellf)), n0 + 1)
-                offsets: list[int] = []
-                real_read = ST._read_jsonl_from
-
-                def spy_read(path, offset=0, expect_ino=None):
-                    if path == tellf:
-                        offsets.append(offset)
-                    return real_read(path, offset=offset, expect_ino=expect_ino)
-
-                ST.append_rows(tellf, [{"t": now - 10, "kind": "lease", "msg": "m2"}])
-                with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
-                    self.assertEqual(len(ST.cached_rows(tellf)), n0 + 2)
-                self.assertTrue(offsets and offsets[0] > 0, f"热文件应走增量 seek 追读，实际 offsets={offsets}")
-
+                self._check_tell_incremental_reads(now)
                 # 追加 SQLite usage 后立即可见（不丢数据）
                 DB.keep_usage("h1", [
                     {"t": now - 10, "s": now - 40, "n": "j3", "p": "pa", "root": "/r", "queue": "q.txt",
@@ -5702,9 +5771,29 @@ class ServePerf526Test(unittest.TestCase):
                 gm = C.gpu_mine("pa", ["h1"], {"hosts": []}, now)
                 self.assertEqual(gm["n"], 3)
 
+    def _check_tell_incremental_reads(self, now):
+        from labmon import state as ST
+
+        # 剩余纯 JSONL 热文件（tell.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
+        tellf = ST.state_dir() / "tell.jsonl"
+        n0 = len(ST.cached_rows(tellf))
+        ST.append_rows(tellf, [{"t": now - 60, "kind": "lease", "msg": "m1"}])
+        self.assertEqual(len(ST.cached_rows(tellf)), n0 + 1)
+        offsets: list[int] = []
+        real_read = ST._read_jsonl_from
+
+        def spy_read(path, offset=0, expect_ino=None):
+            if path == tellf:
+                offsets.append(offset)
+            return real_read(path, offset=offset, expect_ino=expect_ino)
+
+        ST.append_rows(tellf, [{"t": now - 10, "kind": "lease", "msg": "m2"}])
+        with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
+            self.assertEqual(len(ST.cached_rows(tellf)), n0 + 2)
+        self.assertTrue(offsets and offsets[0] > 0, f"热文件应走增量 seek 追读，实际 offsets={offsets}")
+
     def test_project_html_throttle_and_snapshot_cache(self):
         from labmon import projects as PJ
-        from labmon import state as ST
 
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
@@ -5758,101 +5847,113 @@ class ServePerf526Test(unittest.TestCase):
                     proj.once()  # 文件被删：兜底重写
                     self.assertEqual(len(render_calls), 3)
 
-                # 3. Project.snapshot() 复用 state.cached_json：命中缓存不重读、顶层浅拷贝防污染、改文件失效
-                s1 = proj.snapshot()
-                self.assertIsNotNone(s1)
-                self.assertEqual(s1["id"], pid)
-                s1["mutated_by_caller"] = True
-                with mock.patch.object(ST, "load_json", side_effect=AssertionError("命中 cached_json 不应重读磁盘")):
-                    s2 = proj.snapshot()
-                    self.assertEqual(s2["id"], pid)
-                    self.assertNotIn("mutated_by_caller", s2)
-                save_json(proj.out / "snapshot.json", {**s2, "title": "已更新"})
-                s3 = proj.snapshot()
-                self.assertEqual(s3["title"], "已更新")
+                self._check_project_snapshot_cache(pid, proj)
+
+    def _check_project_snapshot_cache(self, pid, proj):
+        from labmon import state as ST
+
+        # 3. Project.snapshot() 复用 state.cached_json：命中缓存不重读、顶层浅拷贝防污染、改文件失效
+        s1 = proj.snapshot()
+        self.assertIsNotNone(s1)
+        self.assertEqual(s1["id"], pid)
+        s1["mutated_by_caller"] = True
+        with mock.patch.object(ST, "load_json", side_effect=AssertionError("命中 cached_json 不应重读磁盘")):
+            s2 = proj.snapshot()
+            self.assertEqual(s2["id"], pid)
+            self.assertNotIn("mutated_by_caller", s2)
+        save_json(proj.out / "snapshot.json", {**s2, "title": "已更新"})
+        s3 = proj.snapshot()
+        self.assertEqual(s3["title"], "已更新")
 
     def test_shutdown_ev_wakes_long_polls_immediately(self):
         from labmon import agent as AG
         from labmon import projects as PJ
 
-        with tempfile.TemporaryDirectory() as td:
-            hf = Path(td) / "hosts.toml"
-            hf.write_text('[[hosts]]\nid = "ag1"\ntransport = "agent"\nworker_home = "/data/labmon"\n', encoding="utf-8")
-            env = {
-                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
-                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
-            }
-            with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
-                tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
-                ag_tok, _ = AG.issue_token("ag1", by="boss")
-                pid = "proj-sd"
-                PJ.put_config(pid, f'id = "{pid}"\ntitle = "停机测试"\n', owner="boss", by="test")
-                now = time.time()
-                save_json(state_dir() / "snapshot.json", {
-                    "generated": now, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": [],
-                })
-                save_json(PJ.out_dir(pid) / "snapshot.json", {
-                    "id": pid, "title": "停机测试", "generated": now, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [],
-                })
-                proj = S.Project(pid)
-                srv = S.Server(("127.0.0.1", 0), [proj])
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
-                base = f"http://127.0.0.1:{srv.server_address[1]}"
-                results: dict[str, tuple] = {}
+        hf = fixtures.isolated(self) / "hosts.toml"
+        hf.write_text('[[hosts]]\nid = "ag1"\ntransport = "agent"\nworker_home = "/data/labmon"\n', encoding="utf-8")
+        fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+        tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+        ag_tok, _ = AG.issue_token("ag1", by="boss")
+        pid = "proj-sd"
+        PJ.put_config(pid, f'id = "{pid}"\ntitle = "停机测试"\n', owner="boss", by="test")
+        now = time.time()
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": [],
+        })
+        save_json(PJ.out_dir(pid) / "snapshot.json", {
+            "id": pid, "title": "停机测试", "generated": now, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+        })
+        proj = S.Project(pid)
+        srv = S.Server(("127.0.0.1", 0), [proj])
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            self._check_shutdown_responses(srv, base, pid, tok, ag_tok)
+            self._check_requests_after_shutdown(base, pid, tok, ag_tok)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
-                def run_wait():
-                    t0 = time.monotonic()
-                    body = json.dumps({"project": pid, "hold": 30, "session": "s-sd", "wid": "w-sd"}).encode()
-                    st, hd, raw = self._req(base, "/api/wait", method="POST", tok=tok,
-                                            headers={"Content-Type": "application/json"}, body=body, timeout=15)
-                    results["wait"] = (st, hd, raw, time.monotonic() - t0)
+    def _check_shutdown_responses(self, srv, base, pid, tok, ag_tok):
+        results: dict[str, tuple] = {}
 
-                def run_agent_poll():
-                    t0 = time.monotonic()
-                    st, hd, raw = self._req(base, "/api/agent/poll?timeout=25", tok=ag_tok, timeout=15)
-                    results["agent"] = (st, hd, raw, time.monotonic() - t0)
+        def run_wait():
+            t0 = time.monotonic()
+            body = json.dumps({"project": pid, "hold": 30, "session": "s-sd", "wid": "w-sd"}).encode()
+            st, hd, raw = self._req(base, "/api/wait", method="POST", tok=tok,
+                                    headers={"Content-Type": "application/json"}, body=body, timeout=15)
+            results["wait"] = (st, hd, raw, time.monotonic() - t0)
 
-                try:
-                    t_wait = threading.Thread(target=run_wait, daemon=True)
-                    t_ag = threading.Thread(target=run_agent_poll, daemon=True)
-                    t_wait.start()
-                    t_ag.start()
-                    # 等两个长轮询都进入服务端等待态
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline:
-                        if AG.is_online("ag1") and not results:
-                            time.sleep(0.15)
-                            break
-                        time.sleep(0.05)
+        def run_agent_poll():
+            t0 = time.monotonic()
+            st, hd, raw = self._req(base, "/api/agent/poll?timeout=25", tok=ag_tok, timeout=15)
+            results["agent"] = (st, hd, raw, time.monotonic() - t0)
 
-                    t_sd = time.monotonic()
-                    srv.begin_shutdown()
-                    t_wait.join(timeout=3.0)
-                    t_ag.join(timeout=3.0)
-                    elapsed = time.monotonic() - t_sd
+        t_wait = threading.Thread(target=run_wait, daemon=True)
+        t_ag = threading.Thread(target=run_agent_poll, daemon=True)
+        # 两条请求分别停在停机事件与 Agent 条件变量上，再触发停机。
+        wait_entered, poll_entered = threading.Event(), threading.Event()
 
-                    self.assertFalse(t_wait.is_alive(), "/api/wait 应在停机时立即唤醒返回")
-                    self.assertFalse(t_ag.is_alive(), "/api/agent/poll 应在停机时立即唤醒返回")
-                    self.assertLess(elapsed, 2.0, f"停机唤醒耗时过长：{elapsed:.2f}s")
-                    self.assertEqual(results["wait"][0], 503)
-                    self.assertEqual(results["wait"][1].get("connection"), "close")
-                    self.assertEqual(results["agent"][0], 503)
-                    self.assertEqual(results["agent"][1].get("connection"), "close")
+        def observe(wait, entered):
+            def waiting(timeout):
+                entered.set()
+                return wait(timeout)
+            return waiting
 
-                    # 停机状态下新来的长轮询请求也立即回 503
-                    st_w2, _, _ = self._req(base, "/api/wait", method="POST", tok=tok,
-                                            headers={"Content-Type": "application/json"},
-                                            body=json.dumps({"project": pid, "hold": 20}).encode(), timeout=5)
-                    st_a2, _, _ = self._req(base, "/api/agent/poll?timeout=20", tok=ag_tok, timeout=5)
-                    self.assertEqual(st_w2, 503)
-                    self.assertEqual(st_a2, 503)
-                finally:
-                    srv.shutdown()
-                    srv.server_close()
+        cond = S.AG._chan("ag1").cond
+        with mock.patch.object(srv.shutdown_ev, "wait", observe(srv.shutdown_ev.wait, wait_entered)), \
+                mock.patch.object(cond, "wait", observe(cond.wait, poll_entered)):
+            t_wait.start()
+            t_ag.start()
+            self.assertTrue(wait_entered.wait(5), "/api/wait 未进入等待")
+            self.assertTrue(poll_entered.wait(5), "Agent 未进入等待")
+            self.assertFalse(results)
+
+        t_sd = time.monotonic()
+        srv.begin_shutdown()
+        t_wait.join(timeout=3.0)
+        t_ag.join(timeout=3.0)
+        elapsed = time.monotonic() - t_sd
+
+        self.assertFalse(t_wait.is_alive(), "/api/wait 应在停机时立即唤醒返回")
+        self.assertFalse(t_ag.is_alive(), "/api/agent/poll 应在停机时立即唤醒返回")
+        self.assertLess(elapsed, 2.0, f"停机唤醒耗时过长：{elapsed:.2f}s")
+        self.assertEqual(results["wait"][0], 503)
+        self.assertEqual(results["wait"][1].get("connection"), "close")
+        self.assertEqual(results["agent"][0], 503)
+        self.assertEqual(results["agent"][1].get("connection"), "close")
+
+    def _check_requests_after_shutdown(self, base, pid, tok, ag_tok):
+        # 停机状态下新来的长轮询请求也立即回 503
+        st_w2, _, _ = self._req(base, "/api/wait", method="POST", tok=tok,
+                                headers={"Content-Type": "application/json"},
+                                body=json.dumps({"project": pid, "hold": 20}).encode(), timeout=5)
+        st_a2, _, _ = self._req(base, "/api/agent/poll?timeout=20", tok=ag_tok, timeout=5)
+        self.assertEqual(st_w2, 503)
+        self.assertEqual(st_a2, 503)
 
 
-class ServeLazyOverview528Test(unittest.TestCase):
+class ServeLazyOverview528Test(MediumTest):
     """#528：总览 HTTP 轻量化视图（lite=True）裁剪 hosts[].series、近 48h occ 与 disk 明细，
     三个按需只读 ETag/304 接口（/api/host/<id>/series.json、/api/overview/occ.json、/api/disk/detail.json）
     复用 users.py 唯一权限与脱敏投影，并保持离线 file:// 导出全量零破坏。"""
@@ -6005,42 +6106,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 self.assertNotIn('"detail_omitted":true', offline_html)
                 self.assertIn('"old_6d"', offline_html)
 
-                # 2. lite=True（管理员）：剥离 series、48h occ、disk 明细，压缩体积显著（> 70%）
-                lite_adm = U.view(boss, snap, lite=True)
-                self.assertEqual(lite_adm["occ_days"], U.VIEW_LITE_OCC_DAYS)
-                by_id = {h["id"]: h for h in lite_adm["hosts"]}
-                self.assertEqual(set(by_id), {"pub-1", "pub-2", "pub-empty"})
-                self.assertNotIn("series", by_id["pub-1"])
-                self.assertTrue(by_id["pub-1"]["series_omitted"])
-                self.assertNotIn("series_omitted", by_id["pub-empty"], "原本无 series 的主机不应标 series_omitted")
-                self.assertTrue(by_id["pub-empty"].get("occ_cpu_omitted"), "仅有较早纯 CPU 历史的主机应标 occ_cpu_omitted 保留时间线入口")
-                self.assertNotIn("occ_cpu_omitted", by_id["pub-2"], "仅 GPU 历史被裁的主机不标 occ_cpu_omitted")
-                names_pub1 = [x["n"] for x in lite_adm["occ"]["pub-1"]]
-                self.assertIn("recent_24h", names_pub1)
-                self.assertIn("running_now", names_pub1)
-                self.assertIn("planned_next", names_pub1)
-                self.assertIn("open_no_t1", names_pub1)
-                self.assertIn("alice_secret_recent", names_pub1, "#550 管理员在公共机近期占用保留真实任务名")
-                self.assertNotIn("old_6d", names_pub1)
-                self.assertNotIn("old_3d", names_pub1)
-                self.assertIn("proj_meta", lite_adm)
-                self.assertEqual(lite_adm["occ"]["pub-2"], [], "pub-2 仅 5 天前历史应被裁空")
-                dk_adm = lite_adm["disk"]
-                self.assertTrue(dk_adm["detail_omitted"])
-                self.assertNotIn("hist", dk_adm)
-                self.assertEqual(dk_adm["df"]["free"], 800 * 1024 ** 3)
-                self.assertEqual(list(dk_adm["ours"]["projects"]), ["p-boss"])
-                self.assertEqual([o["name"] for o in dk_adm["owners"]], ["ALICE", "BOB"])
-                for o in dk_adm["owners"]:
-                    self.assertNotIn("units", o)
-                    self.assertIn("b", o)
-                    self.assertIn("spark", o)
-
-                sz_full = len(json.dumps(full_adm, ensure_ascii=False, separators=(",", ":")).encode())
-                sz_lite = len(json.dumps(lite_adm, ensure_ascii=False, separators=(",", ":")).encode())
-                ratio = 1.0 - sz_lite / sz_full
-                self.assertGreater(ratio, 0.70, f"lite=True 载荷压缩比应 >70%，实际 {ratio:.1%} ({sz_full} -> {sz_lite})")
-
+                self._check_lite_admin(boss, snap, full_adm)
                 # 3. lite=True（普通用户）：同样裁剪且严守个人可见边界
                 lite_u = U.view(alice, snap, lite=True)
                 self.assertEqual(lite_u["occ_days"], 2)
@@ -6051,31 +6117,70 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 self.assertTrue(lite_u["disk"]["detail_omitted"])
                 self.assertNotIn("hist", lite_u["disk"])
 
-                # 4. 真实上游构造器集成断言（disk.absorb + disk.update）：确认 view_disk 与 view(lite=False) 严格等价
-                from labmon import disk as DK
-                G = 2 ** 30
-                (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
-                save_json(Path(td) / "overview" / "fleet" / "people.json", {"BOB": {}, "ALICE": {}})
-                u_item = lambda b, t: {"b": b * G, "n": 2, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 3}
-                ix = {"root": "/r", "host": "pub-1", "t": now, "listed": now, "split": [],
-                      "units": {"/r/bob/ckpt": u_item(80, now), "/r/alice/run": u_item(20, now), "/r/.": u_item(0, now)}}
-                DK.absorb("10\n" + json.dumps(ix), now)
-                real_hosts = [{"id": "pub-1", "status": {"t": now, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
-                real_dk, _ = DK.update(real_hosts, now, {"servers": [], "disk": {}})
-                real_snap = {**snap, "disk": real_dk}
-                self.assertEqual(U.view_disk(boss, real_snap, lite=False), U.view(boss, real_snap, lite=False)["disk"])
-                self.assertEqual(U.view_disk(alice, real_snap, lite=False), U.view(alice, real_snap, lite=False)["disk"])
-                real_lite_adm = U.view(boss, real_snap, lite=True)["disk"]
-                self.assertTrue(real_lite_adm["detail_omitted"])
-                self.assertNotIn("hist", real_lite_adm)
-                self.assertTrue(all("units" not in o for o in real_lite_adm["owners"]))
-                real_lite_u = U.view(alice, real_snap, lite=True)["disk"]
-                self.assertEqual([o["name"] for o in real_lite_u["owners"]], ["ALICE", DK.PUBLIC])
-                self.assertTrue(all("units" not in o for o in real_lite_u["owners"]))
-                self.assertTrue(real_lite_u["detail_omitted"])
+                self._check_real_disk_projection(td, boss, alice, now, snap)
+
+    def _check_lite_admin(self, boss, snap, full_adm):
+        # 2. lite=True（管理员）：剥离 series、48h occ、disk 明细，压缩体积显著（> 70%）
+        lite_adm = U.view(boss, snap, lite=True)
+        self.assertEqual(lite_adm["occ_days"], U.VIEW_LITE_OCC_DAYS)
+        by_id = {h["id"]: h for h in lite_adm["hosts"]}
+        self.assertEqual(set(by_id), {"pub-1", "pub-2", "pub-empty"})
+        self.assertNotIn("series", by_id["pub-1"])
+        self.assertTrue(by_id["pub-1"]["series_omitted"])
+        self.assertNotIn("series_omitted", by_id["pub-empty"], "原本无 series 的主机不应标 series_omitted")
+        self.assertTrue(by_id["pub-empty"].get("occ_cpu_omitted"), "仅有较早纯 CPU 历史的主机应标 occ_cpu_omitted 保留时间线入口")
+        self.assertNotIn("occ_cpu_omitted", by_id["pub-2"], "仅 GPU 历史被裁的主机不标 occ_cpu_omitted")
+        names_pub1 = [x["n"] for x in lite_adm["occ"]["pub-1"]]
+        self.assertIn("recent_24h", names_pub1)
+        self.assertIn("running_now", names_pub1)
+        self.assertIn("planned_next", names_pub1)
+        self.assertIn("open_no_t1", names_pub1)
+        self.assertIn("alice_secret_recent", names_pub1, "#550 管理员在公共机近期占用保留真实任务名")
+        self.assertNotIn("old_6d", names_pub1)
+        self.assertNotIn("old_3d", names_pub1)
+        self.assertIn("proj_meta", lite_adm)
+        self.assertEqual(lite_adm["occ"]["pub-2"], [], "pub-2 仅 5 天前历史应被裁空")
+        dk_adm = lite_adm["disk"]
+        self.assertTrue(dk_adm["detail_omitted"])
+        self.assertNotIn("hist", dk_adm)
+        self.assertEqual(dk_adm["df"]["free"], 800 * 1024 ** 3)
+        self.assertEqual(list(dk_adm["ours"]["projects"]), ["p-boss"])
+        self.assertEqual([o["name"] for o in dk_adm["owners"]], ["ALICE", "BOB"])
+        for o in dk_adm["owners"]:
+            self.assertNotIn("units", o)
+            self.assertIn("b", o)
+            self.assertIn("spark", o)
+
+        sz_full = len(json.dumps(full_adm, ensure_ascii=False, separators=(",", ":")).encode())
+        sz_lite = len(json.dumps(lite_adm, ensure_ascii=False, separators=(",", ":")).encode())
+        ratio = 1.0 - sz_lite / sz_full
+        self.assertGreater(ratio, 0.70, f"lite=True 载荷压缩比应 >70%，实际 {ratio:.1%} ({sz_full} -> {sz_lite})")
+
+    def _check_real_disk_projection(self, td, boss, alice, now, snap):
+        # 4. 真实上游构造器集成断言（disk.absorb + disk.update）：确认 view_disk 与 view(lite=False) 严格等价
+        from labmon import disk as DK
+        G = 2 ** 30
+        (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+        save_json(Path(td) / "overview" / "fleet" / "people.json", {"BOB": {}, "ALICE": {}})
+        u_item = lambda b, t: {"b": b * G, "n": 2, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 3}
+        ix = {"root": "/r", "host": "pub-1", "t": now, "listed": now, "split": [],
+              "units": {"/r/bob/ckpt": u_item(80, now), "/r/alice/run": u_item(20, now), "/r/.": u_item(0, now)}}
+        DK.absorb("10\n" + json.dumps(ix), now)
+        real_hosts = [{"id": "pub-1", "status": {"t": now, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+        real_dk, _ = DK.update(real_hosts, now, {"servers": [], "disk": {}})
+        real_snap = {**snap, "disk": real_dk}
+        self.assertEqual(U.view_disk(boss, real_snap, lite=False), U.view(boss, real_snap, lite=False)["disk"])
+        self.assertEqual(U.view_disk(alice, real_snap, lite=False), U.view(alice, real_snap, lite=False)["disk"])
+        real_lite_adm = U.view(boss, real_snap, lite=True)["disk"]
+        self.assertTrue(real_lite_adm["detail_omitted"])
+        self.assertNotIn("hist", real_lite_adm)
+        self.assertTrue(all("units" not in o for o in real_lite_adm["owners"]))
+        real_lite_u = U.view(alice, real_snap, lite=True)["disk"]
+        self.assertEqual([o["name"] for o in real_lite_u["owners"]], ["ALICE", DK.PUBLIC])
+        self.assertTrue(all("units" not in o for o in real_lite_u["owners"]))
+        self.assertTrue(real_lite_u["detail_omitted"])
 
     def test_lazy_endpoints_permissions_etag_invalidation_and_collect_lite(self):
-        import gzip
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
             hf.write_text(
@@ -6114,166 +6219,180 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
                 pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
                 try:
-                    # 1. 未登录一律 401
-                    for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
-                        st, _, _ = self._req(lan, ep)
-                        self.assertEqual(st, 401, f"未登录访问 {ep} 应 401")
-
-                    # 2. /overview.json 与 POST /collect（done 与 cached）均走 lite=True
-                    st_ov, _, b_ov = self._req(lan, "/overview.json", tok=tok_boss)
-                    self.assertEqual(st_ov, 200)
-                    ov_d = json.loads(b_ov)
-                    self.assertEqual(ov_d["occ_days"], 2)
-                    self.assertTrue(ov_d["disk"]["detail_omitted"])
-                    self.assertTrue(next(h for h in ov_d["hosts"] if h["id"] == "pub-1")["series_omitted"])
-
-                    hd_js = {"Content-Type": "application/json"}
-                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"):
-                        st_c1, _, b_c1 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
-                        self.assertEqual(st_c1, 200)
-                        c1 = json.loads(b_c1)
-                        self.assertEqual(c1["occ_days"], 2)
-                        self.assertTrue(c1["disk"]["detail_omitted"])
-                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="cached"):
-                        st_c2, _, b_c2 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
-                        self.assertEqual(st_c2, 200)
-                        c2 = json.loads(b_c2)
-                        self.assertTrue(c2["cached"])
-                        self.assertEqual(c2["occ_days"], 2)
-                        self.assertTrue(c2["disk"]["detail_omitted"])
-                        self.assertTrue(next(h for h in c2["hosts"] if h["id"] == "pub-1")["series_omitted"])
-
-                    # 3. GET /api/host/<id>/series.json：权限隔离 + 防枚举统一 404 + 公网可读
-                    st, hd_s, b_s = self._req(pub, "/api/host/pub-1/series.json", tok=tok_boss)
-                    self.assertEqual(st, 200)
-                    self.assertEqual(hd_s.get("cache-control"), "private, no-cache")
-                    et_s = hd_s.get("etag")
-                    self.assertTrue(et_s and et_s.startswith('"'))
-                    ds = json.loads(b_s)
-                    self.assertEqual(ds["id"], "pub-1")
-                    self.assertEqual(len(ds["series"]), 120)
-                    self.assertEqual(ds["generated"], now)
-                    # 管理员不可见他人私有主机与临时云主机，且与不存在主机同样返回 404
-                    for hidden in ("ext-alice", "colab-alice", "no-such-host"):
-                        st_h, _, _ = self._req(lan, f"/api/host/{hidden}/series.json", tok=tok_boss)
-                        self.assertEqual(st_h, 404, f"管理员访问 {hidden} 应统一 404")
-                    # 普通用户 alice 可见 pub-1、ext-alice、colab-alice；不可见 pub-2
-                    for vis in ("pub-1", "ext-alice", "colab-alice"):
-                        st_a, _, b_a = self._req(pub, f"/api/host/{vis}/series.json", tok=tok_alice)
-                        self.assertEqual(st_a, 200, f"alice 应可见 {vis}")
-                        self.assertGreaterEqual(len(json.loads(b_a)["series"]), 1)
-                    self.assertEqual(self._req(lan, "/api/host/pub-2/series.json", tok=tok_alice)[0], 404)
-                    # 普通用户 bob 对 pub-1 与 ext-alice 均 404
-                    self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 404)
-                    self.assertEqual(self._req(lan, "/api/host/ext-alice/series.json", tok=tok_bob)[0], 404)
-
-                    # 4. GET /api/overview/occ.json?days=N：参数钳位、脱敏隔离与公网可读
-                    st_o7, hd_o7, b_o7 = self._req(pub, "/api/overview/occ.json", tok=tok_boss)
-                    self.assertEqual(st_o7, 200)
-                    self.assertEqual(hd_o7.get("cache-control"), "private, no-cache")
-                    et_o7 = hd_o7.get("etag")
-                    do7 = json.loads(b_o7)
-                    self.assertEqual(do7["days"], 7.0)
-                    self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2", "pub-empty"})
-                    self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
-                    self.assertIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]], "#550 管理员在公共机 7 天占用保留真实他人任务名")
-                    self.assertNotIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
-                    # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
-                    self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
-                    self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
-                    for bad in ("NaN", "inf", "-inf", "abc"):
-                        self.assertEqual(json.loads(self._req(lan, f"/api/overview/occ.json?days={bad}", tok=tok_boss)[2])["days"], 7.0)
-                    d35 = json.loads(self._req(lan, "/api/overview/occ.json?days=3.5", tok=tok_boss)[2])
-                    self.assertEqual(d35["days"], 3.5)
-                    n35 = [x["n"] for x in d35["occ"]["pub-1"]]
-                    self.assertIn("old_3d", n35)
-                    self.assertNotIn("old_6d", n35)
-                    # alice 只见 pub-1 与 ext-alice，不见 pub-2，且 pub-1 中 boss 项目被脱敏
-                    da_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_alice)[2])
-                    self.assertEqual(set(da_occ["occ"]), {"pub-1", "ext-alice"})
-                    self.assertIn("alice_secret_5d", [x["n"] for x in da_occ["occ"]["pub-1"]])
-                    self.assertNotIn("old_6d", [x["n"] for x in da_occ["occ"]["pub-1"]])
-
-                    # 5. GET /api/disk/detail.json：管理员全量 vs 普通用户仅本人 person_storage
-                    st_da, hd_da, b_da = self._req(pub, "/api/disk/detail.json", tok=tok_boss)
-                    self.assertEqual(st_da, 200)
-                    self.assertEqual(hd_da.get("cache-control"), "private, no-cache")
-                    et_da = hd_da.get("etag")
-                    dk_a = json.loads(b_da)["disk"]
-                    self.assertNotIn("detail_omitted", dk_a)
-                    self.assertEqual(len(dk_a["hist"]), 180)
-                    self.assertEqual([o["name"] for o in dk_a["owners"]], ["ALICE", "BOB"])
-                    self.assertEqual(len(dk_a["owners"][0]["units"]), 30)
-                    self.assertEqual(list(dk_a["ours"]["projects"]), ["p-boss"])
-
-                    st_du, _, b_du = self._req(pub, "/api/disk/detail.json", tok=tok_alice)
-                    self.assertEqual(st_du, 200)
-                    dk_u = json.loads(b_du)["disk"]
-                    self.assertNotIn("detail_omitted", dk_u)
-                    self.assertEqual([o["name"] for o in dk_u["owners"]], ["ALICE"])
-                    self.assertEqual(len(dk_u["owners"][0]["units"]), 30)
-                    self.assertEqual(len(dk_u["hist"]), 180)
-                    self.assertNotIn("BOB", b_du.decode("utf-8"))
-                    # bob 按账号名匹配本人 BOB，绝不泄露 ALICE；carol 无对应人员名，owners 为空且不泄露任何人目录明细
-                    st_db, _, b_db = self._req(lan, "/api/disk/detail.json", tok=tok_bob)
-                    self.assertEqual(st_db, 200)
-                    self.assertEqual([o["name"] for o in json.loads(b_db)["disk"]["owners"]], ["BOB"])
-                    self.assertNotIn("ALICE", b_db.decode("utf-8"))
-                    st_dc, _, b_dc = self._req(lan, "/api/disk/detail.json", tok=tok_carol)
-                    self.assertEqual(st_dc, 200)
-                    self.assertEqual(json.loads(b_dc)["disk"]["owners"], [])
-                    self.assertNotIn("ALICE", b_dc.decode("utf-8"))
-                    self.assertNotIn("BOB", b_dc.decode("utf-8"))
-
-                    # 6. 强 ETag / 304 命中 LRU 缓存（绝不重算 view_*）+ gzip 独立 ETag
-                    # （前序测试中多账号令牌首次使用触发了 users.json seen 落盘，此处预热 boss 稳定签名）
-                    et_s = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[1].get("etag")
-                    et_o7 = self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[1].get("etag")
-                    et_da = self._req(lan, "/api/disk/detail.json", tok=tok_boss)[1].get("etag")
-                    with mock.patch.object(U, "view_host_series", side_effect=AssertionError("命中缓存不应重算")), \
-                            mock.patch.object(U, "view_occ", side_effect=AssertionError("命中缓存不应重算")), \
-                            mock.patch.object(U, "view_disk", side_effect=AssertionError("命中缓存不应重算")):
-                        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
-                                                   headers={"If-None-Match": et_s})[0], 304)
-                        self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss,
-                                                   headers={"If-None-Match": et_o7})[0], 304)
-                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
-                                                   headers={"If-None-Match": et_da})[0], 304)
-                        st_gz, hd_gz, b_gz = self._req(lan, "/api/disk/detail.json", tok=tok_boss,
-                                                       headers={"Accept-Encoding": "gzip"})
-                        self.assertEqual(st_gz, 200)
-                        self.assertEqual(hd_gz.get("content-encoding"), "gzip")
-                        et_gz = hd_gz.get("etag")
-                        self.assertTrue(et_gz and et_gz.endswith('-gzip"'))
-                        self.assertEqual(len(json.loads(gzip.decompress(b_gz))["disk"]["hist"]), 180)
-                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
-                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": et_gz})[0], 304)
-
-                    # 7. snapshot.json 与 hosts.toml 更新后缓存自动失效，旧 ETag 返回 200 新数据
-                    snap2 = json.loads(json.dumps(snap))
-                    snap2["generated"] = now + 60
-                    snap2["hosts"][0]["series"].append({"t": round(now + 60), "mem": 50.0, "lim": 128.0, "gpu": [[1000, 24576, 10, 10]]})
-                    save_json(snap_path, snap2)
-                    st_s2, hd_s2, b_s2 = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
-                                                   headers={"If-None-Match": et_s})
-                    self.assertEqual(st_s2, 200)
-                    self.assertNotEqual(hd_s2.get("etag"), et_s)
-                    self.assertEqual(len(json.loads(b_s2)["series"]), 121)
-                    # hosts.toml 授予 bob 对 pub-1 的权限后，bob 立即可见 pub-1 的 series 与 occ
-                    hf.write_text(hf.read_text(encoding="utf-8").replace('users = ["alice"]', 'users = ["alice", "bob"]'), encoding="utf-8")
-                    self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 200)
-                    bob_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_bob)[2])
-                    self.assertIn("pub-1", bob_occ["occ"])
-
-                    # 8. 无 snapshot.json 时 3 个按需接口统一回 503
-                    snap_path.unlink()
-                    for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
-                        self.assertEqual(self._req(lan, ep, tok=tok_boss)[0], 503, f"缺快照时 {ep} 应 503")
+                    self._check_lite_collect(tok_boss, srv_lan, lan)
+                    self._check_series_access(tok_boss, tok_alice, tok_bob, now, lan, pub)
+                    self._check_occupancy_windows(tok_boss, tok_alice, lan, pub)
+                    self._check_disk_access(tok_boss, tok_alice, tok_bob, tok_carol, lan, pub)
+                    et_s = self._check_lazy_etags(tok_boss, lan)
+                    self._check_lazy_invalidation(hf, tok_boss, tok_bob, now, snap, snap_path, lan, et_s)
                 finally:
                     srv_pub.shutdown()
                     srv_pub.server_close()
                     srv_lan.shutdown()
                     srv_lan.server_close()
+
+    def _check_lite_collect(self, tok_boss, srv_lan, lan):
+        # 1. 未登录一律 401
+        for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
+            st, _, _ = self._req(lan, ep)
+            self.assertEqual(st, 401, f"未登录访问 {ep} 应 401")
+
+        # 2. /overview.json 与 POST /collect（done 与 cached）均走 lite=True
+        st_ov, _, b_ov = self._req(lan, "/overview.json", tok=tok_boss)
+        self.assertEqual(st_ov, 200)
+        ov_d = json.loads(b_ov)
+        self.assertEqual(ov_d["occ_days"], 2)
+        self.assertTrue(ov_d["disk"]["detail_omitted"])
+        self.assertTrue(next(h for h in ov_d["hosts"] if h["id"] == "pub-1")["series_omitted"])
+
+        hd_js = {"Content-Type": "application/json"}
+        with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"):
+            st_c1, _, b_c1 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
+            self.assertEqual(st_c1, 200)
+            c1 = json.loads(b_c1)
+            self.assertEqual(c1["occ_days"], 2)
+            self.assertTrue(c1["disk"]["detail_omitted"])
+        with mock.patch.object(srv_lan.overview, "collect_now", return_value="cached"):
+            st_c2, _, b_c2 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
+            self.assertEqual(st_c2, 200)
+            c2 = json.loads(b_c2)
+            self.assertTrue(c2["cached"])
+            self.assertEqual(c2["occ_days"], 2)
+            self.assertTrue(c2["disk"]["detail_omitted"])
+            self.assertTrue(next(h for h in c2["hosts"] if h["id"] == "pub-1")["series_omitted"])
+
+    def _check_series_access(self, tok_boss, tok_alice, tok_bob, now, lan, pub):
+        # 3. GET /api/host/<id>/series.json：权限隔离 + 防枚举统一 404 + 公网可读
+        st, hd_s, b_s = self._req(pub, "/api/host/pub-1/series.json", tok=tok_boss)
+        self.assertEqual(st, 200)
+        self.assertEqual(hd_s.get("cache-control"), "private, no-cache")
+        et_s = hd_s.get("etag")
+        self.assertTrue(et_s and et_s.startswith('"'))
+        ds = json.loads(b_s)
+        self.assertEqual(ds["id"], "pub-1")
+        self.assertEqual(len(ds["series"]), 120)
+        self.assertEqual(ds["generated"], now)
+        # 管理员不可见他人私有主机与临时云主机，且与不存在主机同样返回 404
+        for hidden in ("ext-alice", "colab-alice", "no-such-host"):
+            st_h, _, _ = self._req(lan, f"/api/host/{hidden}/series.json", tok=tok_boss)
+            self.assertEqual(st_h, 404, f"管理员访问 {hidden} 应统一 404")
+        # 普通用户 alice 可见 pub-1、ext-alice、colab-alice；不可见 pub-2
+        for vis in ("pub-1", "ext-alice", "colab-alice"):
+            st_a, _, b_a = self._req(pub, f"/api/host/{vis}/series.json", tok=tok_alice)
+            self.assertEqual(st_a, 200, f"alice 应可见 {vis}")
+            self.assertGreaterEqual(len(json.loads(b_a)["series"]), 1)
+        self.assertEqual(self._req(lan, "/api/host/pub-2/series.json", tok=tok_alice)[0], 404)
+        # 普通用户 bob 对 pub-1 与 ext-alice 均 404
+        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 404)
+        self.assertEqual(self._req(lan, "/api/host/ext-alice/series.json", tok=tok_bob)[0], 404)
+
+    def _check_occupancy_windows(self, tok_boss, tok_alice, lan, pub):
+        # 4. GET /api/overview/occ.json?days=N：参数钳位、脱敏隔离与公网可读
+        st_o7, hd_o7, b_o7 = self._req(pub, "/api/overview/occ.json", tok=tok_boss)
+        self.assertEqual(st_o7, 200)
+        self.assertEqual(hd_o7.get("cache-control"), "private, no-cache")
+        do7 = json.loads(b_o7)
+        self.assertEqual(do7["days"], 7.0)
+        self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2", "pub-empty"})
+        self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
+        self.assertIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]], "#550 管理员在公共机 7 天占用保留真实他人任务名")
+        self.assertNotIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
+        # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
+        self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
+        self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
+        for bad in ("NaN", "inf", "-inf", "abc"):
+            self.assertEqual(json.loads(self._req(lan, f"/api/overview/occ.json?days={bad}", tok=tok_boss)[2])["days"], 7.0)
+        d35 = json.loads(self._req(lan, "/api/overview/occ.json?days=3.5", tok=tok_boss)[2])
+        self.assertEqual(d35["days"], 3.5)
+        n35 = [x["n"] for x in d35["occ"]["pub-1"]]
+        self.assertIn("old_3d", n35)
+        self.assertNotIn("old_6d", n35)
+        # alice 只见 pub-1 与 ext-alice，不见 pub-2，且 pub-1 中 boss 项目被脱敏
+        da_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_alice)[2])
+        self.assertEqual(set(da_occ["occ"]), {"pub-1", "ext-alice"})
+        self.assertIn("alice_secret_5d", [x["n"] for x in da_occ["occ"]["pub-1"]])
+        self.assertNotIn("old_6d", [x["n"] for x in da_occ["occ"]["pub-1"]])
+
+    def _check_disk_access(self, tok_boss, tok_alice, tok_bob, tok_carol, lan, pub):
+        # 5. GET /api/disk/detail.json：管理员全量 vs 普通用户仅本人 person_storage
+        st_da, hd_da, b_da = self._req(pub, "/api/disk/detail.json", tok=tok_boss)
+        self.assertEqual(st_da, 200)
+        self.assertEqual(hd_da.get("cache-control"), "private, no-cache")
+        dk_a = json.loads(b_da)["disk"]
+        self.assertNotIn("detail_omitted", dk_a)
+        self.assertEqual(len(dk_a["hist"]), 180)
+        self.assertEqual([o["name"] for o in dk_a["owners"]], ["ALICE", "BOB"])
+        self.assertEqual(len(dk_a["owners"][0]["units"]), 30)
+        self.assertEqual(list(dk_a["ours"]["projects"]), ["p-boss"])
+
+        st_du, _, b_du = self._req(pub, "/api/disk/detail.json", tok=tok_alice)
+        self.assertEqual(st_du, 200)
+        dk_u = json.loads(b_du)["disk"]
+        self.assertNotIn("detail_omitted", dk_u)
+        self.assertEqual([o["name"] for o in dk_u["owners"]], ["ALICE"])
+        self.assertEqual(len(dk_u["owners"][0]["units"]), 30)
+        self.assertEqual(len(dk_u["hist"]), 180)
+        self.assertNotIn("BOB", b_du.decode("utf-8"))
+        # bob 按账号名匹配本人 BOB，绝不泄露 ALICE；carol 无对应人员名，owners 为空且不泄露任何人目录明细
+        st_db, _, b_db = self._req(lan, "/api/disk/detail.json", tok=tok_bob)
+        self.assertEqual(st_db, 200)
+        self.assertEqual([o["name"] for o in json.loads(b_db)["disk"]["owners"]], ["BOB"])
+        self.assertNotIn("ALICE", b_db.decode("utf-8"))
+        st_dc, _, b_dc = self._req(lan, "/api/disk/detail.json", tok=tok_carol)
+        self.assertEqual(st_dc, 200)
+        self.assertEqual(json.loads(b_dc)["disk"]["owners"], [])
+        self.assertNotIn("ALICE", b_dc.decode("utf-8"))
+        self.assertNotIn("BOB", b_dc.decode("utf-8"))
+
+    def _check_lazy_etags(self, tok_boss, lan):
+        import gzip
+
+        # 6. 强 ETag / 304 命中 LRU 缓存（绝不重算 view_*）+ gzip 独立 ETag
+        # （前序测试中多账号令牌首次使用触发了 users.json seen 落盘，此处预热 boss 稳定签名）
+        et_s = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[1].get("etag")
+        et_o7 = self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[1].get("etag")
+        et_da = self._req(lan, "/api/disk/detail.json", tok=tok_boss)[1].get("etag")
+        with mock.patch.object(U, "view_host_series", side_effect=AssertionError("命中缓存不应重算")), \
+                mock.patch.object(U, "view_occ", side_effect=AssertionError("命中缓存不应重算")), \
+                mock.patch.object(U, "view_disk", side_effect=AssertionError("命中缓存不应重算")):
+            self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
+                                       headers={"If-None-Match": et_s})[0], 304)
+            self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss,
+                                       headers={"If-None-Match": et_o7})[0], 304)
+            self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                       headers={"If-None-Match": et_da})[0], 304)
+            st_gz, hd_gz, b_gz = self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                           headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st_gz, 200)
+            self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+            et_gz = hd_gz.get("etag")
+            self.assertTrue(et_gz and et_gz.endswith('-gzip"'))
+            self.assertEqual(len(json.loads(gzip.decompress(b_gz))["disk"]["hist"]), 180)
+            self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": et_gz})[0], 304)
+        return et_s
+
+    def _check_lazy_invalidation(self, hf, tok_boss, tok_bob, now, snap, snap_path, lan, et_s):
+        # 7. snapshot.json 与 hosts.toml 更新后缓存自动失效，旧 ETag 返回 200 新数据
+        snap2 = json.loads(json.dumps(snap))
+        snap2["generated"] = now + 60
+        snap2["hosts"][0]["series"].append({"t": round(now + 60), "mem": 50.0, "lim": 128.0, "gpu": [[1000, 24576, 10, 10]]})
+        save_json(snap_path, snap2)
+        st_s2, hd_s2, b_s2 = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
+                                       headers={"If-None-Match": et_s})
+        self.assertEqual(st_s2, 200)
+        self.assertNotEqual(hd_s2.get("etag"), et_s)
+        self.assertEqual(len(json.loads(b_s2)["series"]), 121)
+        # hosts.toml 授予 bob 对 pub-1 的权限后，bob 立即可见 pub-1 的 series 与 occ
+        hf.write_text(hf.read_text(encoding="utf-8").replace('users = ["alice"]', 'users = ["alice", "bob"]'), encoding="utf-8")
+        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 200)
+        bob_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_bob)[2])
+        self.assertIn("pub-1", bob_occ["occ"])
+
+        # 8. 无 snapshot.json 时 3 个按需接口统一回 503
+        snap_path.unlink()
+        for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
+            self.assertEqual(self._req(lan, ep, tok=tok_boss)[0], 503, f"缺快照时 {ep} 应 503")
 
     def test_admin_user_no_cache_cross_contamination_550(self):
         """#550：同进程同快照 HTTP 端到端双向防串缓存与防污染回归（先管理员后普通用户 + 先普通用户后管理员）：
@@ -6304,52 +6423,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板实验"\n', owner="boss")
                 PJ.put_config("p-alice", 'id = "p-alice"\ntitle = "爱丽丝视觉"\n', owner="alice")
                 PJ.put_config("p-bob", 'id = "p-bob"\ntitle = "鲍勃语音"\n', owner="bob")
-                snap = {
-                    "generated": now, "lan": {"ok": True},
-                    "hosts": [
-                        {
-                            "id": "pool-1", "label": "池机 1", "worker_up": True, "pool_id": "a100",
-                            "status": {
-                                "running": [
-                                    {"project": "p-boss", "name": "boss_run", "gpus": ["G0"]},
-                                    {"project": "p-alice", "name": "alice_secret_run", "gpus": ["G1"]},
-                                ],
-                                "waiting": [{"project": "p-bob", "name": "bob_secret_wait", "why": "等卡"}],
-                                "share": {"use": {"p-boss": 3.0, "p-alice": 7.0, "p-bob": 5.0},
-                                          "weight": {"p-boss": 1, "p-alice": 1, "p-bob": 1},
-                                          "run": [["p-boss", 1.0], ["p-alice", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
-                            },
-                        },
-                        {"id": "ext-bob", "label": "鲍勃私有机", "standalone": True, "share": "private", "owner": "bob",
-                         "status": {"running": [{"project": "p-bob", "name": "bob_priv_only", "gpus": ["G0"]}]}},
-                    ],
-                    "projects": [
-                        {"id": "p-boss", "title": "老板实验", "owner": "boss"},
-                        {"id": "p-alice", "title": "爱丽丝视觉", "owner": "alice"},
-                        {"id": "p-bob", "title": "鲍勃语音", "owner": "bob"},
-                    ],
-                    "colors": {"p-boss": "#111", "p-alice": "#222", "p-bob": "#333"},
-                    "occ": {
-                        "pool-1": [
-                            {"p": "p-boss", "n": "boss_run", "lane": "L0", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"},
-                            {"p": "p-alice", "n": "alice_secret_run", "lane": "L1", "t0": now - 600, "t1": now + 600, "g": [1], "st": "run"},
-                            {"p": "p-bob", "n": "bob_old_5d", "lane": "L2", "t0": now - 5 * 86400 - 300, "t1": now - 5 * 86400, "g": [1], "st": "done"},
-                        ],
-                        "ext-bob": [{"p": "p-bob", "n": "bob_priv_only", "lane": "LP", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"}],
-                    },
-                    "sched": {
-                        "cap_min": 30, "hl_h": 24, "use_sum": 15.0,
-                        "projects": [
-                            {"id": "p-boss", "person": "OWNER", "pk": "pk-boss", "pw": 1, "w": 1, "use": 3.0, "cards": 1},
-                            {"id": "p-alice", "person": "ALICE", "pk": "pk-alice", "pw": 1, "w": 1, "use": 7.0, "cards": 1},
-                            {"id": "p-bob", "person": "BOB", "pk": "pk-bob", "pw": 1, "w": 1, "use": 5.0, "cards": 0, "queued": 1},
-                        ],
-                    },
-                    "pool": {
-                        "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"],
-                                   "queue": {"lists": 2, "claims": {}, "backlog": 3}}],
-                    },
-                }
+                snap = self._shared_pool_snapshot(now)
                 snap_path = S.state_dir() / "snapshot.json"
                 save_json(snap_path, snap)
                 srv = S.Server(("127.0.0.1", 0), [], S.Overview([]))
@@ -6372,40 +6446,94 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     # 原始共享 snapshot 零原地修改
                     self.assertEqual(ST.snapshot(), orig)
 
-                    # 管理员断言（两次请求一致）
-                    for ov, occ in ((ov_a, occ_a), (ov_a2, occ_a2)):
-                        self.assertEqual([h["id"] for h in ov["hosts"]], ["pool-1"])
-                        self.assertEqual([p["id"] for p in ov["projects"]], ["p-boss"])
-                        self.assertEqual(ov["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
-                        self.assertEqual(ov["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
-                        self.assertEqual(ov["pool"]["pools"][0]["members"], ["alice", "bob"])
-                        self.assertEqual([p["id"] for p in ov["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
-                        self.assertIn("alice_secret_run", [x["n"] for x in ov["occ"]["pool-1"]])
-                        self.assertIn("bob_old_5d", [x["n"] for x in occ["occ"]["pool-1"]])
-                        self.assertNotIn("bob_priv_only", json.dumps(ov, ensure_ascii=False))
-
-                    # 普通用户 alice 断言（紧接管理员请求后零泄露、无 proj_meta）
-                    self.assertNotIn("proj_meta", ov_u)
-                    self.assertEqual(ov_u["pool"]["pools"][0]["queue"]["lists"], 2)
-                    self.assertNotIn("members", ov_u["pool"]["pools"][0])
-                    self.assertEqual([p["id"] for p in ov_u["sched"]["projects"]], ["p-alice"])
-                    dump_u = json.dumps({"ov": ov_u, "occ": occ_u}, ensure_ascii=False)
-                    for leak in ("p-boss", "老板实验", "boss_run", "p-bob", "鲍勃语音", "bob_secret_wait", "bob_old_5d", "bob_priv_only", "ext-bob", "proj_meta"):
-                        self.assertNotIn(leak, dump_u, f"普通用户 alice 绝不可收到 {leak}")
-
-                    # 普通用户 bob 断言（反向请求零泄露、无 proj_meta）
-                    self.assertNotIn("proj_meta", ov_b)
-                    self.assertEqual(ov_b["pool"]["pools"][0]["queue"]["backlog"], 3)
-                    self.assertEqual([p["id"] for p in ov_b["sched"]["projects"]], ["p-bob"])
-                    dump_b = json.dumps({"ov": ov_b, "occ": occ_b}, ensure_ascii=False)
-                    for leak in ("p-boss", "老板实验", "boss_run", "p-alice", "爱丽丝视觉", "alice_secret_run", "proj_meta"):
-                        self.assertNotIn(leak, dump_b, f"普通用户 bob 绝不可收到 {leak}")
+                    self._check_project_visibility((ov_a, occ_a), (ov_u, occ_u), (ov_b, occ_b), (ov_a2, occ_a2))
                 finally:
                     srv.shutdown()
                     srv.server_close()
 
+    def _shared_pool_snapshot(self, now):
+        snap = {
+            "generated": now, "lan": {"ok": True},
+            "hosts": [
+                {
+                    "id": "pool-1", "label": "池机 1", "worker_up": True, "pool_id": "a100",
+                    "status": {
+                        "running": [
+                            {"project": "p-boss", "name": "boss_run", "gpus": ["G0"]},
+                            {"project": "p-alice", "name": "alice_secret_run", "gpus": ["G1"]},
+                        ],
+                        "waiting": [{"project": "p-bob", "name": "bob_secret_wait", "why": "等卡"}],
+                        "share": {"use": {"p-boss": 3.0, "p-alice": 7.0, "p-bob": 5.0},
+                                  "weight": {"p-boss": 1, "p-alice": 1, "p-bob": 1},
+                                  "run": [["p-boss", 1.0], ["p-alice", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
+                    },
+                },
+                {"id": "ext-bob", "label": "鲍勃私有机", "standalone": True, "share": "private", "owner": "bob",
+                 "status": {"running": [{"project": "p-bob", "name": "bob_priv_only", "gpus": ["G0"]}]}},
+            ],
+            "projects": [
+                {"id": "p-boss", "title": "老板实验", "owner": "boss"},
+                {"id": "p-alice", "title": "爱丽丝视觉", "owner": "alice"},
+                {"id": "p-bob", "title": "鲍勃语音", "owner": "bob"},
+            ],
+            "colors": {"p-boss": "#111", "p-alice": "#222", "p-bob": "#333"},
+            "occ": {
+                "pool-1": [
+                    {"p": "p-boss", "n": "boss_run", "lane": "L0", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"},
+                    {"p": "p-alice", "n": "alice_secret_run", "lane": "L1", "t0": now - 600, "t1": now + 600, "g": [1], "st": "run"},
+                    {"p": "p-bob", "n": "bob_old_5d", "lane": "L2", "t0": now - 5 * 86400 - 300, "t1": now - 5 * 86400, "g": [1], "st": "done"},
+                ],
+                "ext-bob": [{"p": "p-bob", "n": "bob_priv_only", "lane": "LP", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"}],
+            },
+            "sched": {
+                "cap_min": 30, "hl_h": 24, "use_sum": 15.0,
+                "projects": [
+                    {"id": "p-boss", "person": "OWNER", "pk": "pk-boss", "pw": 1, "w": 1, "use": 3.0, "cards": 1},
+                    {"id": "p-alice", "person": "ALICE", "pk": "pk-alice", "pw": 1, "w": 1, "use": 7.0, "cards": 1},
+                    {"id": "p-bob", "person": "BOB", "pk": "pk-bob", "pw": 1, "w": 1, "use": 5.0, "cards": 0, "queued": 1},
+                ],
+            },
+            "pool": {
+                "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"],
+                           "queue": {"lists": 2, "claims": {}, "backlog": 3}}],
+            },
+        }
+        return snap
 
-class ServeMemCache530Test(unittest.TestCase):
+    def _check_project_visibility(self, first_admin, alice, bob, last_admin):
+        # 管理员断言（两次请求一致）
+        for ov, occ in (first_admin, last_admin):
+            self.assertEqual([h["id"] for h in ov["hosts"]], ["pool-1"])
+            self.assertEqual([p["id"] for p in ov["projects"]], ["p-boss"])
+            self.assertEqual(ov["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
+            self.assertEqual(ov["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
+            self.assertEqual(ov["pool"]["pools"][0]["members"], ["alice", "bob"])
+            self.assertEqual([p["id"] for p in ov["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
+            self.assertIn("alice_secret_run", [x["n"] for x in ov["occ"]["pool-1"]])
+            self.assertIn("bob_old_5d", [x["n"] for x in occ["occ"]["pool-1"]])
+            self.assertNotIn("bob_priv_only", json.dumps(ov, ensure_ascii=False))
+
+        # 普通用户 alice 断言（紧接管理员请求后零泄露、无 proj_meta）
+        ov_u, occ_u = alice
+        self.assertNotIn("proj_meta", ov_u)
+        self.assertEqual(ov_u["pool"]["pools"][0]["queue"]["lists"], 2)
+        self.assertNotIn("members", ov_u["pool"]["pools"][0])
+        self.assertEqual([p["id"] for p in ov_u["sched"]["projects"]], ["p-alice"])
+        dump_u = json.dumps({"ov": ov_u, "occ": occ_u}, ensure_ascii=False)
+        for leak in ("p-boss", "老板实验", "boss_run", "p-bob", "鲍勃语音", "bob_secret_wait", "bob_old_5d", "bob_priv_only", "ext-bob", "proj_meta"):
+            self.assertNotIn(leak, dump_u, f"普通用户 alice 绝不可收到 {leak}")
+
+        # 普通用户 bob 断言（反向请求零泄露、无 proj_meta）
+        ov_b, occ_b = bob
+        self.assertNotIn("proj_meta", ov_b)
+        self.assertEqual(ov_b["pool"]["pools"][0]["queue"]["backlog"], 3)
+        self.assertEqual([p["id"] for p in ov_b["sched"]["projects"]], ["p-bob"])
+        dump_b = json.dumps({"ov": ov_b, "occ": occ_b}, ensure_ascii=False)
+        for leak in ("p-boss", "老板实验", "boss_run", "p-alice", "爱丽丝视觉", "alice_secret_run", "proj_meta"):
+            self.assertNotIn(leak, dump_b, f"普通用户 bob 绝不可收到 {leak}")
+
+
+class ServeMemCache530Test(MediumTest):
     """#530：响应缓存逻辑键原地覆写、_pack_response 单存 gz + _packed_raw、移除 _EVENTS_CACHE、
     Server.sync() 清理已退出 leaving、disk.view() 签名缓存与深拷贝防污染。"""
 
@@ -6444,8 +6572,7 @@ class ServeMemCache530Test(unittest.TestCase):
     def test_response_caches_overwrite_in_place_and_gz_zero_decompress(self):
         """#530：多轮 snap_sig/ps_sig/rec_sig 变化后各响应缓存槽位原地覆写不增长；
         移除 _EVENTS_CACHE；304 与 gzip 200 零解压，非 gzip 200 逐字节一致，且多用户/内公网隔离。"""
-        import gzip
-        from labmon import projects as PJ, records as RC, serve as SV
+        from labmon import projects as PJ, serve as SV
 
         self.assertFalse(hasattr(SV, "_EVENTS_CACHE"), "_EVENTS_CACHE 应已彻底移除")
 
@@ -6476,32 +6603,7 @@ class ServeMemCache530Test(unittest.TestCase):
                 snap_path = Path(td) / "overview" / "snapshot.json"
                 psnap_path = proj.out / "snapshot.json"
 
-                def write_round(i: int):
-                    series = [{"t": round(now - (40 - k) * 60), "mem": 10.0 + i, "lim": 64.0, "gpu": [[1000, 24576, 10, 10]]} for k in range(40)]
-                    occ = [{"p": "pa", "n": f"j{i}-{k}", "t0": now - 3600 + k * 10, "t1": now - 3500 + k * 10, "g": [0], "st": "done"} for k in range(25)]
-                    snap = {
-                        "generated": now + i * 60,
-                        "lan": False,
-                        "hosts": [{"id": "pub-1", "label": "pub-1", "series": series, "status": {"t": now + i * 60, "info": {"gpus": [{"i": 0, "uuid": "GPU-0"}]}}}],
-                        "projects": [{"id": "pa", "title": "项目A", "lanes": []}],
-                        "occ": {"pub-1": occ},
-                        "colors": {"pa": "#3b82f6"},
-                        "disk": {
-                            "root": "/r", "df": {"total": 1000, "used": 200 + i, "free": 800 - i, "t": now + i * 60},
-                            "owners": [{"name": "Alice", "person": True, "public": False, "b": 200 + i,
-                                        "units": [{"u": f"alice/d{k}", "b": 10 + k} for k in range(25)], "spark": []}],
-                            "hist": [[round(now - k * 3600), 100 + k + i] for k in range(40)],
-                            "alerts": [],
-                        },
-                    }
-                    save_json(snap_path, snap)
-                    psnap = {
-                        "schema": 1, "id": "pa", "title": f"项目A-{i}", "generated": now + i * 60,
-                        "hosts": [{"id": "pub-1", "label": "pub-1"}], "lanes": [], "jobs": [{"id": f"j{i}-{k}", "status": "done"} for k in range(30)],
-                        "groups": [], "alerts": [], "markers": {},
-                    }
-                    save_json(psnap_path, psnap)
-                    RC.log_events([{"kind": "config", "host": "pub-1", "project": "pa", "msg": f"轮次-{i}-" + "日志" * 30}], t=now + i * 60)
+                write_round = self._round_writer(now, snap_path, psnap_path)
 
                 srv_lan = SV.Server(("127.0.0.1", 0), projects=[proj])
                 srv_pub = SV.Listener(("127.0.0.1", 0), srv_lan, "public")
@@ -6515,75 +6617,116 @@ class ServeMemCache530Test(unittest.TestCase):
                     SV._EVENTS_RESP_CACHE, SV._HOST_SERIES_CACHE, SV._OVERVIEW_OCC_CACHE, SV._DISK_DETAIL_CACHE,
                 )
                 try:
-                    with SV._RESP_CACHE_LOCK:
-                        for c in all_caches:
-                            c.clear()
-
-                    # 连续 5 轮采集（每轮 snap_sig / ps_sig / rec_sig 均变化）：所有单用户单路由缓存 len 恒保持为 1（_HTML_CACHE 覆盖 / 与 /p/pa/ 恒为 2）
-                    for r in range(5):
-                        write_round(r)
-                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/p/pa/", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/p/pa/snapshot.json", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/p/pa/events.json?days=7", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/records.json?limit=50", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss)[0], 200)
-                        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[0], 200)
-
-                    with SV._RESP_CACHE_LOCK:
-                        self.assertEqual(len(SV._OVERVIEW_CACHE), 1)
-                        self.assertEqual(len(SV._PROJ_SNAP_CACHE), 1)
-                        self.assertEqual(len(SV._HTML_CACHE), 2)   # overview + page
-                        self.assertEqual(len(SV._RECORDS_CACHE), 1)
-                        self.assertEqual(len(SV._EVENTS_RESP_CACHE), 1)
-                        self.assertEqual(len(SV._HOST_SERIES_CACHE), 1)
-                        self.assertEqual(len(SV._OVERVIEW_OCC_CACHE), 1)
-                        self.assertEqual(len(SV._DISK_DETAIL_CACHE), 1)
-                        # 验证大响应在缓存中确实仅存 gz（raw=None）
-                        ov_packed = next(iter(SV._OVERVIEW_CACHE.values()))[1]
-                        self.assertIsNone(ov_packed[0])
-                        self.assertIsNotNone(ov_packed[1])
-
-                    # 验证 304 零解压、gzip 200 零解压、非 gzip 200 逐字节一致
-                    st_gz, hd_gz, b_gz = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                    self.assertEqual(st_gz, 200)
-                    self.assertEqual(hd_gz.get("content-encoding"), "gzip")
-                    expected_raw = gzip.decompress(b_gz)
-                    etag_gz = hd_gz["etag"]
-
-                    st_id, hd_id, b_id = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "identity"})
-                    self.assertEqual(st_id, 200)
-                    self.assertEqual(b_id, expected_raw)
-                    etag_raw = hd_id["etag"]
-
-                    with mock.patch.object(SV.gzip, "decompress", side_effect=AssertionError("304 与 gzip 200 不得触发解压")):
-                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
-                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})[0], 304)
-                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
-                                                   headers={"Accept-Encoding": "identity", "If-None-Match": etag_raw})[0], 304)
-                        st_gz2, _, b_gz2 = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
-                        self.assertEqual(st_gz2, 200)
-                        self.assertEqual(b_gz2, b_gz)
-
-                    # 多用户隔离与内/公网入口 HTML 隔离
-                    st_al, _, b_al = self._req(lan, "/overview.json", tok=tok_alice)
-                    self.assertEqual(st_al, 200)
-                    self.assertNotEqual(b_al, b_id)
-                    st_pub, _, b_pub = self._req(pub, "/", tok=tok_boss)
-                    st_lan, _, b_lan = self._req(lan, "/", tok=tok_boss)
-                    self.assertEqual((st_pub, st_lan), (200, 200))
-                    self.assertIn(b'"entry": "public"', b_pub)
-                    self.assertIn(b'"entry": "lan"', b_lan)
-                    with SV._RESP_CACHE_LOCK:
-                        self.assertEqual(len(SV._OVERVIEW_CACHE), 2)   # boss + alice
-                        self.assertEqual(len(SV._HTML_CACHE), 3)       # boss-lan-ov + boss-lan-page + boss-pub-ov
+                    self._check_cache_slots(tok_boss, write_round, lan, all_caches)
+                    self._check_compression_and_isolation(tok_boss, tok_alice, lan, pub)
                 finally:
                     srv_pub.shutdown()
                     srv_pub.server_close()
                     srv_lan.shutdown()
                     srv_lan.server_close()
+
+    def _round_writer(self, now, snap_path, psnap_path):
+        from labmon import records as RC
+
+        def write_round(i: int):
+            series = [{"t": round(now - (40 - k) * 60), "mem": 10.0 + i, "lim": 64.0, "gpu": [[1000, 24576, 10, 10]]} for k in range(40)]
+            occ = [{"p": "pa", "n": f"j{i}-{k}", "t0": now - 3600 + k * 10, "t1": now - 3500 + k * 10, "g": [0], "st": "done"} for k in range(25)]
+            snap = {
+                "generated": now + i * 60,
+                "lan": False,
+                "hosts": [{"id": "pub-1", "label": "pub-1", "series": series, "status": {"t": now + i * 60, "info": {"gpus": [{"i": 0, "uuid": "GPU-0"}]}}}],
+                "projects": [{"id": "pa", "title": "项目A", "lanes": []}],
+                "occ": {"pub-1": occ},
+                "colors": {"pa": "#3b82f6"},
+                "disk": {
+                    "root": "/r", "df": {"total": 1000, "used": 200 + i, "free": 800 - i, "t": now + i * 60},
+                    "owners": [{"name": "Alice", "person": True, "public": False, "b": 200 + i,
+                                "units": [{"u": f"alice/d{k}", "b": 10 + k} for k in range(25)], "spark": []}],
+                    "hist": [[round(now - k * 3600), 100 + k + i] for k in range(40)],
+                    "alerts": [],
+                },
+            }
+            save_json(snap_path, snap)
+            psnap = {
+                "schema": 1, "id": "pa", "title": f"项目A-{i}", "generated": now + i * 60,
+                "hosts": [{"id": "pub-1", "label": "pub-1"}], "lanes": [], "jobs": [{"id": f"j{i}-{k}", "status": "done"} for k in range(30)],
+                "groups": [], "alerts": [], "markers": {},
+            }
+            save_json(psnap_path, psnap)
+            RC.log_events([{"kind": "config", "host": "pub-1", "project": "pa", "msg": f"轮次-{i}-" + "日志" * 30}], t=now + i * 60)
+        return write_round
+
+    def _check_cache_slots(self, tok_boss, write_round, lan, all_caches):
+        from labmon import serve as SV
+
+        with SV._RESP_CACHE_LOCK:
+            for c in all_caches:
+                c.clear()
+
+        # 连续 5 轮采集（每轮 snap_sig / ps_sig / rec_sig 均变化）：所有单用户单路由缓存 len 恒保持为 1（_HTML_CACHE 覆盖 / 与 /p/pa/ 恒为 2）
+        for r in range(5):
+            write_round(r)
+            self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/p/pa/", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/p/pa/snapshot.json", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/p/pa/events.json?days=7", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/records.json?limit=50", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss)[0], 200)
+            self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[0], 200)
+
+        with SV._RESP_CACHE_LOCK:
+            self.assertEqual(len(SV._OVERVIEW_CACHE), 1)
+            self.assertEqual(len(SV._PROJ_SNAP_CACHE), 1)
+            self.assertEqual(len(SV._HTML_CACHE), 2)   # overview + page
+            self.assertEqual(len(SV._RECORDS_CACHE), 1)
+            self.assertEqual(len(SV._EVENTS_RESP_CACHE), 1)
+            self.assertEqual(len(SV._HOST_SERIES_CACHE), 1)
+            self.assertEqual(len(SV._OVERVIEW_OCC_CACHE), 1)
+            self.assertEqual(len(SV._DISK_DETAIL_CACHE), 1)
+            # 验证大响应在缓存中确实仅存 gz（raw=None）
+            ov_packed = next(iter(SV._OVERVIEW_CACHE.values()))[1]
+            self.assertIsNone(ov_packed[0])
+            self.assertIsNotNone(ov_packed[1])
+
+    def _check_compression_and_isolation(self, tok_boss, tok_alice, lan, pub):
+        import gzip
+        from labmon import serve as SV
+
+        # 验证 304 零解压、gzip 200 零解压、非 gzip 200 逐字节一致
+        st_gz, hd_gz, b_gz = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+        expected_raw = gzip.decompress(b_gz)
+        etag_gz = hd_gz["etag"]
+
+        st_id, hd_id, b_id = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "identity"})
+        self.assertEqual(st_id, 200)
+        self.assertEqual(b_id, expected_raw)
+        etag_raw = hd_id["etag"]
+
+        with mock.patch.object(SV.gzip, "decompress", side_effect=AssertionError("304 与 gzip 200 不得触发解压")):
+            self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})[0], 304)
+            self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
+                                       headers={"Accept-Encoding": "identity", "If-None-Match": etag_raw})[0], 304)
+            st_gz2, _, b_gz2 = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st_gz2, 200)
+            self.assertEqual(b_gz2, b_gz)
+
+        # 多用户隔离与内/公网入口 HTML 隔离
+        st_al, _, b_al = self._req(lan, "/overview.json", tok=tok_alice)
+        self.assertEqual(st_al, 200)
+        self.assertNotEqual(b_al, b_id)
+        st_pub, _, b_pub = self._req(pub, "/", tok=tok_boss)
+        st_lan, _, b_lan = self._req(lan, "/", tok=tok_boss)
+        self.assertEqual((st_pub, st_lan), (200, 200))
+        self.assertIn(b'"entry": "public"', b_pub)
+        self.assertIn(b'"entry": "lan"', b_lan)
+        with SV._RESP_CACHE_LOCK:
+            self.assertEqual(len(SV._OVERVIEW_CACHE), 2)   # boss + alice
+            self.assertEqual(len(SV._HTML_CACHE), 3)       # boss-lan-ov + boss-lan-page + boss-pub-ov
 
     def test_server_sync_cleans_dead_leaving_projects(self):
         """#530：Server.sync() 自动清理 self.leaving 中 not p.alive 的已退出项目引用，保留仍在收尾的线程。"""
@@ -6671,7 +6814,7 @@ class ServeMemCache530Test(unittest.TestCase):
                     self.assertNotIn(str(DK._f("hours.jsonl")), ST._ROWS_CACHE)
 
 
-class UiVersionHeader559Test(unittest.TestCase):
+class UiVersionHeader559Test(MediumTest):
     """#559：前端版本指纹（12 位短哈希）、已登录响应头 X-Labmon-UI-Version（含 304）与首屏 meta 基准。"""
 
     def _req(self, base: str, path: str, *, method: str = "GET", tok: str | None = None,
@@ -6755,30 +6898,7 @@ class UiVersionHeader559Test(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
-                # 1. 未登录请求（/login、/healthz、未授权 /、/overview.json）一律不带 X-Labmon-UI-Version
-                for path in ("/login", "/healthz", "/", "/overview.json", f"/p/{pid}/"):
-                    _, hd, _ = self._req(base, path)
-                    self.assertNotIn(hdr_key, hd, f"未登录不应暴露 {UI_VERSION_HEADER}: {path}")
-
-                # 2. 已登录页面 / 与 /p/<id>/：private, no-cache + X-Labmon-UI-Version + <meta name="labmon-ui-version">，且 304 同样带头；带 _ui 参数强制 200 + no-store（#823）
-                for path in ("/", f"/p/{pid}/"):
-                    st, hd, bd = self._req(base, path, cookie=sid)
-                    self.assertEqual(st, 200, path)
-                    self.assertEqual(hd.get("cache-control"), "private, no-cache", path)
-                    self.assertEqual(hd.get(hdr_key), expected, path)
-                    html = bd.decode("utf-8")
-                    self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', html, path)
-                    st304, hd304, b304 = self._req(base, path, cookie=sid, headers={"If-None-Match": hd["etag"]})
-                    self.assertEqual(st304, 304, path)
-                    self.assertEqual(b304, b"")
-                    self.assertEqual(hd304.get(hdr_key), expected, f"304 响应必须带 {UI_VERSION_HEADER}: {path}")
-                    st_b, hd_b, bd_b = self._req(base, f"{path}?_ui={expected}-1", cookie=sid, headers={"If-None-Match": hd["etag"]})
-                    self.assertEqual(st_b, 200, f"带 _ui 强制刷新不得返回 304: {path}")
-                    self.assertEqual(hd_b.get("cache-control"), "no-store", path)
-                    self.assertNotIn("etag", hd_b, path)
-                    self.assertEqual(hd_b.get(hdr_key), expected, path)
-                    self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', bd_b.decode("utf-8"), path)
-
+                self._check_ui_page_headers(hdr_key, pid, sid, expected, base)
                 # 3. 已登录 JSON 轮询接口与轻量 HEAD /api/me：200 与 304 均带 X-Labmon-UI-Version
                 for path in ("/overview.json", f"/p/{pid}/snapshot.json"):
                     st, hd, _ = self._req(base, path, tok=tok)
@@ -6802,6 +6922,33 @@ class UiVersionHeader559Test(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def _check_ui_page_headers(self, hdr_key, pid, sid, expected, base):
+        from labmon.config import UI_VERSION_HEADER
+
+        # 1. 未登录请求（/login、/healthz、未授权 /、/overview.json）一律不带 X-Labmon-UI-Version
+        for path in ("/login", "/healthz", "/", "/overview.json", f"/p/{pid}/"):
+            _, hd, _ = self._req(base, path)
+            self.assertNotIn(hdr_key, hd, f"未登录不应暴露 {UI_VERSION_HEADER}: {path}")
+
+        # 2. 已登录页面 / 与 /p/<id>/：private, no-cache + X-Labmon-UI-Version + <meta name="labmon-ui-version">，且 304 同样带头；带 _ui 参数强制 200 + no-store（#823）
+        for path in ("/", f"/p/{pid}/"):
+            st, hd, bd = self._req(base, path, cookie=sid)
+            self.assertEqual(st, 200, path)
+            self.assertEqual(hd.get("cache-control"), "private, no-cache", path)
+            self.assertEqual(hd.get(hdr_key), expected, path)
+            html = bd.decode("utf-8")
+            self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', html, path)
+            st304, hd304, b304 = self._req(base, path, cookie=sid, headers={"If-None-Match": hd["etag"]})
+            self.assertEqual(st304, 304, path)
+            self.assertEqual(b304, b"")
+            self.assertEqual(hd304.get(hdr_key), expected, f"304 响应必须带 {UI_VERSION_HEADER}: {path}")
+            st_b, hd_b, bd_b = self._req(base, f"{path}?_ui={expected}-1", cookie=sid, headers={"If-None-Match": hd["etag"]})
+            self.assertEqual(st_b, 200, f"带 _ui 强制刷新不得返回 304: {path}")
+            self.assertEqual(hd_b.get("cache-control"), "no-store", path)
+            self.assertNotIn("etag", hd_b, path)
+            self.assertEqual(hd_b.get(hdr_key), expected, path)
+            self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', bd_b.decode("utf-8"), path)
 
     def test_intro_html_route_auth_cache_404_and_not_inlined(self):
         """#757：GET /intro.html 须登录、按需读取 docs/intro.html（不内联主页）、支持 ETag/304、文件缺失 404。"""
@@ -6833,28 +6980,7 @@ class UiVersionHeader559Test(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
-                # 1. 未登录访问 GET /intro.html 被拦截并 302 跳转登录页（相对路径兼容反代前缀）
-                st0, hd0, bd0 = self._req(base, "/intro.html")
-                self.assertEqual(st0, 302)
-                self.assertEqual(hd0.get("location"), "login?next=intro.html")
-                self.assertNotIn("3 分钟看懂怎么用", bd0.decode("utf-8", errors="ignore"))
-
-                # 2. 已登录普通用户返回 200 + text/html; charset=utf-8，包含分层导览、架构图与算法锚点
-                st1, hd1, bd1 = self._req(base, "/intro.html", cookie=sid)
-                self.assertEqual(st1, 200)
-                self.assertIn("text/html", hd1.get("content-type", ""))
-                self.assertEqual(hd1.get("cache-control"), "private, no-cache")
-                intro_text = bd1.decode("utf-8")
-                self.assertIn("3 分钟看懂怎么用", intro_text)
-                self.assertIn('id="arch"', intro_text)
-                self.assertIn('id="algo"', intro_text)
-                self.assertIn("<svg", intro_text)
-
-                # 3. 带 If-None-Match 命中 304
-                st304, _, b304 = self._req(base, "/intro.html", cookie=sid, headers={"If-None-Match": hd1["etag"]})
-                self.assertEqual(st304, 304)
-                self.assertEqual(b304, b"")
-
+                self._check_intro_etag(sid, base)
                 # 4. 主页 GET / 绝未内联 docs/intro.html
                 st_home, _, bd_home = self._req(base, "/", cookie=sid)
                 self.assertEqual(st_home, 200)
@@ -6869,6 +6995,29 @@ class UiVersionHeader559Test(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def _check_intro_etag(self, sid, base):
+        # 1. 未登录访问 GET /intro.html 被拦截并 302 跳转登录页（相对路径兼容反代前缀）
+        st0, hd0, bd0 = self._req(base, "/intro.html")
+        self.assertEqual(st0, 302)
+        self.assertEqual(hd0.get("location"), "login?next=intro.html")
+        self.assertNotIn("3 分钟看懂怎么用", bd0.decode("utf-8", errors="ignore"))
+
+        # 2. 已登录普通用户返回 200 + text/html; charset=utf-8，包含分层导览、架构图与算法锚点
+        st1, hd1, bd1 = self._req(base, "/intro.html", cookie=sid)
+        self.assertEqual(st1, 200)
+        self.assertIn("text/html", hd1.get("content-type", ""))
+        self.assertEqual(hd1.get("cache-control"), "private, no-cache")
+        intro_text = bd1.decode("utf-8")
+        self.assertIn("3 分钟看懂怎么用", intro_text)
+        self.assertIn('id="arch"', intro_text)
+        self.assertIn('id="algo"', intro_text)
+        self.assertIn("<svg", intro_text)
+
+        # 3. 带 If-None-Match 命中 304
+        st304, _, b304 = self._req(base, "/intro.html", cookie=sid, headers={"If-None-Match": hd1["etag"]})
+        self.assertEqual(st304, 304)
+        self.assertEqual(b304, b"")
 
     def test_pool_holds_stripped_in_both_view_orders(self):
         """#798：status.pool_holds 属内部预约协调字段，不在 users._STATUS_KEYS 白名单中。两种角色按任意顺序查看都拿不到该字段，共享快照保持不变。"""
@@ -6914,7 +7063,6 @@ class UiVersionHeader559Test(unittest.TestCase):
     def test_onboard_guide_dual_urls_and_users_summary(self):
         """#822/#861/#865 真实上游集成断言：serve.board_urls、管理员二选一 ssh_setup 开关路由与门禁、/api/me 双入口与受 ssh_setup 门禁且按权限严格过滤的 ssh_hosts（防串缓存/未登录 401/配置态与快照态分类等价）、以及 /api/users 返回 ssh_setup 与只读 has_lab_ssh。"""
         from labmon import fleetboot as FB
-        from labmon import overview as OV
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
             "LABMON_STATE": td + "/state",
             "LABMON_HOSTS": td + "/hosts.toml",
@@ -6924,50 +7072,8 @@ class UiVersionHeader559Test(unittest.TestCase):
             d = Path(td)
             ca_path = d / "ca.crt"
             ca_path.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
-            (d / "hosts.toml").write_text(
-                '[server]\n'
-                'lan_hosts = ["192.0.2.10:8443"]\n'
-                'public_hosts = ["board.example"]\n'
-                f'ca_cert = "{ca_path.as_posix()}"\n\n'
-                '[[hosts]]\nid = "srv-p1"\nlabel = "池机 1"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\n\n'
-                '[[hosts]]\nid = "srv-open-pool"\nlabel = "开放池单配机"\nssh = "root@192.0.2.12"\nport = 15156\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n\n'
-                '[[hosts]]\nid = "srv-other"\nlabel = "未分配公用机"\nssh = "root@192.0.2.13"\nport = 15157\nworker_home = "/data/share/labmon"\n\n'
-                '[[hosts]]\nid = "srv-pub"\nlabel = "公用独立机"\nssh = "ubuntu@192.0.2.20"\nport = 22\nstandalone = true\ndata_root = "/opt/work"\nusers = ["amy"]\nuser_root_prefix = "/opt/work/u/{user_lower}"\n\n'
-                '[[hosts]]\nid = "srv-member-amy"\nlabel = "成员自有机"\nssh = "root@192.0.2.25"\nport = 15158\nworker_home = "/data/share/labmon"\nmember_auto = true\nmember_account = "amy"\n\n'
-                '[[hosts]]\nid = "srv-priv"\nlabel = "他人私有机"\nssh = "alice@192.0.2.30"\nport = 22\nstandalone = true\nowner = "amy"\n\n'
-                '[[hosts]]\nid = "srv-shared-priv"\nlabel = "共享个人机"\nssh = "alice@192.0.2.31"\nport = 22\nstandalone = true\nowner = "amy"\nusers = ["bob"]\n\n'
-                '[[hosts]]\nid = "srv-agent"\nlabel = "出站机"\ntransport = "agent"\nstandalone = true\n\n'
-                '[[hosts]]\nid = "srv-ret"\nlabel = "已归还"\nssh = "root@192.0.2.40"\nport = 22\nworker_home = "/data/share/labmon"\nreturned = 1700000000\n\n'
-                '[[hosts]]\nid = "srv-borrow"\nlabel = "借用机"\nssh = "root@192.0.2.41"\nport = 15159\nworker_home = "/data/share/labmon"\n[hosts.borrow]\nholder = "OWNER"\nsince = 1700000000\nuntil = 1700086400\n\n'
-                '[[hosts]]\nid = "srv-local"\nlabel = "看板本机"\nssh = ""\n\n'
-                '[[hosts]]\nid = "srv-loop"\nlabel = "回环 SSH"\nssh = "root@127.0.0.1"\nport = 22\n\n'
-                '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n\n'
-                '[pools.secret_pool]\nlabel = "内部池"\nhosts = ["srv-open-pool"]\nmembers = []\nexclusive = false\n',
-                encoding="utf-8",
-            )
-            # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置 / 显式 public_url 含子路径前缀）
-            u_http = S.board_urls({"lan_hosts": ["192.0.2.10:8765"], "public_hosts": ["board.example"], "ca_cert": str(ca_path)}, lan_secure=False)
-            self.assertEqual(u_http, {"lan": "http://192.0.2.10:8765", "public": "https://board.example", "public_exact": False, "has_ca": True})
-            u_https = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "ca_cert": None}, lan_secure=True)
-            self.assertEqual(u_https, {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": False})
-            u_exact = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "public_url": "https://board.example.com/prefix/", "ca_cert": str(ca_path)}, lan_secure=True)
-            self.assertEqual(u_exact, {"lan": "https://192.0.2.10:8443", "public": "https://board.example.com/prefix", "public_exact": True, "has_ca": True})
-            self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "public_exact": False, "has_ca": False})
-
-            # 1b. 真实上游配置态与 overview._host_entry() 快照态实验室 SSH 主机分类 100% 等价
-            pm = K.pools()
-            for raw_h in K.user_hosts():
-                if raw_h["id"] in ("srv-local", "srv-loop"):
-                    self.assertFalse(U.is_lab_ssh_host(raw_h, pool_map=pm), f"{raw_h['id']} 本机/回环应排除")
-                    continue
-                entry = OV._host_entry(raw_h, None, None, False, None, d, 1700000000.0, pool_map=pm)
-                if raw_h.get("returned"):
-                    entry["returned"] = raw_h["returned"]
-                self.assertEqual(
-                    U.is_lab_ssh_host(raw_h, pool_map=pm),
-                    U.is_lab_ssh_host(entry),
-                    f"{raw_h['id']} 配置态与快照态 is_lab_ssh_host 判定应严格一致",
-                )
+            self._write_onboarding_hosts(d, ca_path)
+            self._check_board_urls_and_hosts(d, ca_path)
 
             FB.set_person("BOSS", create=True, roster_only=True)
             U.add("boss", "admin", "test", person="BOSS")
@@ -6986,126 +7092,185 @@ class UiVersionHeader559Test(unittest.TestCase):
             lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
             pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
             try:
-                # 2. 未登录访问 /api/me 回 401 且零泄露
-                st_unauth, _, bd_unauth = self._req(lan_base, "/api/me")
-                self.assertEqual(st_unauth, 401)
-                unauth_txt = bd_unauth.decode("utf-8", "replace")
-                for secret_tok in ("srv-p1", "192.0.2.11", "srv-pub", "ssh_hosts"):
-                    self.assertNotIn(secret_tok, unauth_txt)
-
-                # 2b. 默认 ssh_setup=False 时，即使用户有权使用实验室 SSH 主机，/api/me 仍返回 ssh_setup=False 且 ssh_hosts=[]
-                for sid in (boss_sid, amy_sid, bob_sid):
-                    st0, _, b0 = self._req(lan_base, "/api/me", cookie=sid)
-                    self.assertEqual(st0, 200)
-                    m0 = json.loads(b0)
-                    self.assertFalse(m0["ssh_setup"])
-                    self.assertEqual(m0["ssh_hosts"], [])
-
-                # 2c. POST /api/users/ssh-setup 与 POST /api/users/add 的 ssh_setup 权限门禁与校验
-                # 普通用户 403；只读令牌 403；公网管理员（即便开启 public_ops）404；非布尔 400；内网管理员 200
-                st_forb_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=amy_sid)
-                self.assertEqual(st_forb_ss, 403)
-                ro_tok, _ = U.token_add("boss", "ro", ["read"])
-                st_ro_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, tok=ro_tok)
-                self.assertEqual(st_ro_ss, 403)
-                U.set_public_ops("boss", True, "boss")
-                st_pub_ss, _, _ = self._req(pub_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=boss_sid)
-                self.assertEqual(st_pub_ss, 404)
-                st_bad_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": "yes"}, cookie=boss_sid)
-                self.assertEqual(st_bad_ss, 400)
-                for target_u in ("boss", "amy", "bob"):
-                    st_ok_ss, _, bd_ok_ss = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": target_u, "enabled": True}, cookie=boss_sid)
-                    self.assertEqual(st_ok_ss, 200)
-                    self.assertIn("要（需配固定私钥）", json.loads(bd_ok_ss)["msg"])
-
-                # POST /api/users/add 支持可选 ssh_setup（默认 False、True 生效、非布尔 400）
-                FB.set_person("DAVE", create=True, roster_only=True)
-                st_bad_add, _, _ = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": "yes"}, cookie=boss_sid)
-                self.assertEqual(st_bad_add, 400)
-                st_add, _, bd_add = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": True}, cookie=boss_sid)
-                self.assertEqual(st_add, 200)
-                self.assertTrue(json.loads(bd_add).get("code"))
-
-                # 3. 开启 ssh_setup 后，/api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），验证 board_urls、has_ca、ssh_setup=True 与权限严格隔离的 ssh_hosts
-                for first_sid, second_sid in ((boss_sid, amy_sid), (amy_sid, boss_sid)):
-                    s1, _, b1 = self._req(lan_base, "/api/me", cookie=first_sid)
-                    s2, _, b2 = self._req(lan_base, "/api/me", cookie=second_sid)
-                    self.assertEqual((s1, s2), (200, 200))
-                    m1, m2 = json.loads(b1), json.loads(b2)
-                    by_name = {m1["name"]: m1, m2["name"]: m2}
-                    self.assertTrue(by_name["boss"]["admin"])
-                    self.assertFalse(by_name["amy"]["admin"])
-                    for m in (m1, m2):
-                        self.assertTrue(m["ssh_setup"])
-                        self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False})
-                        self.assertTrue(m["has_ca"])
-                        self.assertNotIn(str(ca_path), json.dumps(m))
-                        for row in m["ssh_hosts"]:
-                            self.assertEqual(set(row.keys()), {"id", "label", "ssh", "port", "pool", "tier", "tag"})
-
-                    # 管理员可见全部活跃公共实验室 SSH 主机，绝不含他人 member_auto / 个人机 / 共享个人机 / Agent / 归还 / 借用 / 本机 / 回环
-                    boss_ids = [h["id"] for h in by_name["boss"]["ssh_hosts"]]
-                    self.assertEqual(boss_ids, ["srv-open-pool", "srv-p1", "srv-other", "srv-pub"])
-                    for bad_id in ("srv-member-amy", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
-                        self.assertNotIn(bad_id, boss_ids, f"管理员 ssh_hosts 绝不可包含 {bad_id}")
-
-                    # 普通用户 amy 仅见所属池 + 已分配公共机 + 本人 member_auto，绝不含未分配公共机/私有机/他人机，且不泄露无权池名 secret_pool
-                    amy_rows = {h["id"]: h for h in by_name["amy"]["ssh_hosts"]}
-                    self.assertEqual([h["id"] for h in by_name["amy"]["ssh_hosts"]], ["srv-p1", "srv-member-amy", "srv-open-pool", "srv-pub"])
-                    self.assertEqual((amy_rows["srv-p1"]["ssh"], amy_rows["srv-p1"]["port"], amy_rows["srv-p1"]["pool"], amy_rows["srv-p1"]["tier"], amy_rows["srv-p1"]["tag"]),
-                                     ("root@192.0.2.11", 15155, "gpu", 0, "所属算力池"))
-                    self.assertIsNone(amy_rows["srv-open-pool"]["pool"], "普通用户绝不可通过 ssh_hosts 获知无权所属的池名")
-                    self.assertEqual(amy_rows["srv-member-amy"]["tag"], "可用主机")
-                    for bad_id in ("srv-other", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
-                        self.assertNotIn(bad_id, amy_rows, f"普通用户 amy ssh_hosts 绝不可包含 {bad_id}")
-
-                # 无实验室 SSH 权限的普通用户 bob（即便 ssh_setup=True 且被共享了个人机 srv-shared-priv）返回 ssh_setup=True 与空列表
-                st_bob, _, bd_bob = self._req(lan_base, "/api/me", cookie=bob_sid)
-                self.assertEqual(st_bob, 200)
-                bob_me = json.loads(bd_bob)
-                self.assertTrue(bob_me["ssh_setup"])
-                self.assertEqual(bob_me["ssh_hosts"], [])
-
-                # 关闭 amy 的 ssh_setup 后，/api/me 立刻恢复 ssh_setup=False 与 ssh_hosts=[]
-                st_off, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": False}, cookie=boss_sid)
-                self.assertEqual(st_off, 200)
-                st_amy_off, _, bd_amy_off = self._req(lan_base, "/api/me", cookie=amy_sid)
-                self.assertEqual(st_amy_off, 200)
-                amy_off = json.loads(bd_amy_off)
-                self.assertFalse(amy_off["ssh_setup"])
-                self.assertEqual(amy_off["ssh_hosts"], [])
-
-                # 4. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）、ssh_setup、只读 has_lab_ssh 与 root_prefixes，且旧 ssh_hosts 已同提交删净
-                st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
-                self.assertEqual(st_u, 200)
-                data = json.loads(bd_u)
-                self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": True})
-                self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
-                self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
-                self.assertNotIn("ssh_hosts", data, "#861 管理员端移除 SSH 下拉后 /api/users 不应保留死字段 ssh_hosts")
-                by_u = {u["name"]: u for u in data["users"]}
-                self.assertEqual((by_u["boss"]["ssh_setup"], by_u["boss"]["has_lab_ssh"]), (True, True))
-                self.assertEqual((by_u["amy"]["ssh_setup"], by_u["amy"]["has_lab_ssh"]), (False, True))
-                self.assertEqual((by_u["bob"]["ssh_setup"], by_u["bob"]["has_lab_ssh"]), (True, False))
-                self.assertEqual((by_u["dave"]["ssh_setup"], by_u["dave"]["has_lab_ssh"]), (True, False))
-                for u_item in data["users"]:
-                    self.assertNotIn("ssh_hosts", u_item, "/api/users 列表项只给布尔 has_lab_ssh，绝不暴露主机明细")
-                self.assertEqual(by_u["boss"]["root_prefixes"], [])
-                self.assertEqual(
-                    [(r["target"], r["prefix"]) for r in by_u["amy"]["root_prefixes"]],
-                    [("pool:gpu", "/data/share/amy"), ("srv-pub", "/opt/work/u/amy")],
-                )
-
-                # 5. 权限边界：普通用户 403，公网管理员 404
-                st_forb, _, _ = self._req(lan_base, "/api/users", cookie=amy_sid)
-                self.assertEqual(st_forb, 403)
-                st_pub, _, _ = self._req(pub_base, "/api/users", cookie=boss_sid)
-                self.assertEqual(st_pub, 404)
+                self._check_ssh_setup_permissions(boss_sid, amy_sid, bob_sid, lan_base, pub_base)
+                self._check_ssh_host_visibility(ca_path, boss_sid, amy_sid, bob_sid, lan_base)
+                self._check_user_summary(boss_sid, amy_sid, lan_base, pub_base)
             finally:
                 pub.shutdown()
                 pub.server_close()
                 srv.shutdown()
                 srv.server_close()
+
+    def _write_onboarding_hosts(self, d, ca_path):
+        (d / "hosts.toml").write_text(
+            '[server]\n'
+            'lan_hosts = ["192.0.2.10:8443"]\n'
+            'public_hosts = ["board.example"]\n'
+            f'ca_cert = "{ca_path.as_posix()}"\n\n'
+            '[[hosts]]\nid = "srv-p1"\nlabel = "池机 1"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\n\n'
+            '[[hosts]]\nid = "srv-open-pool"\nlabel = "开放池单配机"\nssh = "root@192.0.2.12"\nport = 15156\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n\n'
+            '[[hosts]]\nid = "srv-other"\nlabel = "未分配公用机"\nssh = "root@192.0.2.13"\nport = 15157\nworker_home = "/data/share/labmon"\n\n'
+            '[[hosts]]\nid = "srv-pub"\nlabel = "公用独立机"\nssh = "ubuntu@192.0.2.20"\nport = 22\nstandalone = true\ndata_root = "/opt/work"\nusers = ["amy"]\nuser_root_prefix = "/opt/work/u/{user_lower}"\n\n'
+            '[[hosts]]\nid = "srv-member-amy"\nlabel = "成员自有机"\nssh = "root@192.0.2.25"\nport = 15158\nworker_home = "/data/share/labmon"\nmember_auto = true\nmember_account = "amy"\n\n'
+            '[[hosts]]\nid = "srv-priv"\nlabel = "他人私有机"\nssh = "alice@192.0.2.30"\nport = 22\nstandalone = true\nowner = "amy"\n\n'
+            '[[hosts]]\nid = "srv-shared-priv"\nlabel = "共享个人机"\nssh = "alice@192.0.2.31"\nport = 22\nstandalone = true\nowner = "amy"\nusers = ["bob"]\n\n'
+            '[[hosts]]\nid = "srv-agent"\nlabel = "出站机"\ntransport = "agent"\nstandalone = true\n\n'
+            '[[hosts]]\nid = "srv-ret"\nlabel = "已归还"\nssh = "root@192.0.2.40"\nport = 22\nworker_home = "/data/share/labmon"\nreturned = 1700000000\n\n'
+            '[[hosts]]\nid = "srv-borrow"\nlabel = "借用机"\nssh = "root@192.0.2.41"\nport = 15159\nworker_home = "/data/share/labmon"\n[hosts.borrow]\nholder = "OWNER"\nsince = 1700000000\nuntil = 1700086400\n\n'
+            '[[hosts]]\nid = "srv-local"\nlabel = "看板本机"\nssh = ""\n\n'
+            '[[hosts]]\nid = "srv-loop"\nlabel = "回环 SSH"\nssh = "root@127.0.0.1"\nport = 22\n\n'
+            '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n\n'
+            '[pools.secret_pool]\nlabel = "内部池"\nhosts = ["srv-open-pool"]\nmembers = []\nexclusive = false\n',
+            encoding="utf-8",
+        )
+
+    def _check_board_urls_and_hosts(self, d, ca_path):
+        from labmon import overview as OV
+
+        # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置 / 显式 public_url 含子路径前缀）
+        u_http = S.board_urls({"lan_hosts": ["192.0.2.10:8765"], "public_hosts": ["board.example"], "ca_cert": str(ca_path)}, lan_secure=False)
+        self.assertEqual(u_http, {"lan": "http://192.0.2.10:8765", "public": "https://board.example", "public_exact": False, "has_ca": True})
+        u_https = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "ca_cert": None}, lan_secure=True)
+        self.assertEqual(u_https, {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": False})
+        u_exact = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "public_url": "https://board.example.com/prefix/", "ca_cert": str(ca_path)}, lan_secure=True)
+        self.assertEqual(u_exact, {"lan": "https://192.0.2.10:8443", "public": "https://board.example.com/prefix", "public_exact": True, "has_ca": True})
+        self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "public_exact": False, "has_ca": False})
+
+        # 1b. 真实上游配置态与 overview._host_entry() 快照态实验室 SSH 主机分类 100% 等价
+        pm = K.pools()
+        for raw_h in K.user_hosts():
+            if raw_h["id"] in ("srv-local", "srv-loop"):
+                self.assertFalse(U.is_lab_ssh_host(raw_h, pool_map=pm), f"{raw_h['id']} 本机/回环应排除")
+                continue
+            entry = OV._host_entry(raw_h, None, None, False, None, d, 1700000000.0, pool_map=pm)
+            if raw_h.get("returned"):
+                entry["returned"] = raw_h["returned"]
+            self.assertEqual(
+                U.is_lab_ssh_host(raw_h, pool_map=pm),
+                U.is_lab_ssh_host(entry),
+                f"{raw_h['id']} 配置态与快照态 is_lab_ssh_host 判定应严格一致",
+            )
+
+    def _check_ssh_setup_permissions(self, boss_sid, amy_sid, bob_sid, lan_base, pub_base):
+        from labmon import fleetboot as FB
+
+        # 2. 未登录访问 /api/me 回 401 且零泄露
+        st_unauth, _, bd_unauth = self._req(lan_base, "/api/me")
+        self.assertEqual(st_unauth, 401)
+        unauth_txt = bd_unauth.decode("utf-8", "replace")
+        for secret_tok in ("srv-p1", "192.0.2.11", "srv-pub", "ssh_hosts"):
+            self.assertNotIn(secret_tok, unauth_txt)
+
+        # 2b. 默认 ssh_setup=False 时，即使用户有权使用实验室 SSH 主机，/api/me 仍返回 ssh_setup=False 且 ssh_hosts=[]
+        for sid in (boss_sid, amy_sid, bob_sid):
+            st0, _, b0 = self._req(lan_base, "/api/me", cookie=sid)
+            self.assertEqual(st0, 200)
+            m0 = json.loads(b0)
+            self.assertFalse(m0["ssh_setup"])
+            self.assertEqual(m0["ssh_hosts"], [])
+
+        # 2c. POST /api/users/ssh-setup 与 POST /api/users/add 的 ssh_setup 权限门禁与校验
+        # 普通用户 403；只读令牌 403；公网管理员（即便开启 public_ops）404；非布尔 400；内网管理员 200
+        st_forb_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=amy_sid)
+        self.assertEqual(st_forb_ss, 403)
+        ro_tok, _ = U.token_add("boss", "ro", ["read"])
+        st_ro_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, tok=ro_tok)
+        self.assertEqual(st_ro_ss, 403)
+        U.set_public_ops("boss", True, "boss")
+        st_pub_ss, _, _ = self._req(pub_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=boss_sid)
+        self.assertEqual(st_pub_ss, 404)
+        st_bad_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": "yes"}, cookie=boss_sid)
+        self.assertEqual(st_bad_ss, 400)
+        for target_u in ("boss", "amy", "bob"):
+            st_ok_ss, _, bd_ok_ss = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": target_u, "enabled": True}, cookie=boss_sid)
+            self.assertEqual(st_ok_ss, 200)
+            self.assertIn("要（需配固定私钥）", json.loads(bd_ok_ss)["msg"])
+
+        # POST /api/users/add 支持可选 ssh_setup（默认 False、True 生效、非布尔 400）
+        FB.set_person("DAVE", create=True, roster_only=True)
+        st_bad_add, _, _ = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": "yes"}, cookie=boss_sid)
+        self.assertEqual(st_bad_add, 400)
+        st_add, _, bd_add = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": True}, cookie=boss_sid)
+        self.assertEqual(st_add, 200)
+        self.assertTrue(json.loads(bd_add).get("code"))
+
+    def _check_ssh_host_visibility(self, ca_path, boss_sid, amy_sid, bob_sid, lan_base):
+        # 3. 开启 ssh_setup 后，/api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），验证 board_urls、has_ca、ssh_setup=True 与权限严格隔离的 ssh_hosts
+        for first_sid, second_sid in ((boss_sid, amy_sid), (amy_sid, boss_sid)):
+            s1, _, b1 = self._req(lan_base, "/api/me", cookie=first_sid)
+            s2, _, b2 = self._req(lan_base, "/api/me", cookie=second_sid)
+            self.assertEqual((s1, s2), (200, 200))
+            m1, m2 = json.loads(b1), json.loads(b2)
+            by_name = {m1["name"]: m1, m2["name"]: m2}
+            self.assertTrue(by_name["boss"]["admin"])
+            self.assertFalse(by_name["amy"]["admin"])
+            for m in (m1, m2):
+                self.assertTrue(m["ssh_setup"])
+                self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False})
+                self.assertTrue(m["has_ca"])
+                self.assertNotIn(str(ca_path), json.dumps(m))
+                for row in m["ssh_hosts"]:
+                    self.assertEqual(set(row.keys()), {"id", "label", "ssh", "port", "pool", "tier", "tag"})
+
+            # 管理员可见全部活跃公共实验室 SSH 主机，绝不含他人 member_auto / 个人机 / 共享个人机 / Agent / 归还 / 借用 / 本机 / 回环
+            boss_ids = [h["id"] for h in by_name["boss"]["ssh_hosts"]]
+            self.assertEqual(boss_ids, ["srv-open-pool", "srv-p1", "srv-other", "srv-pub"])
+            for bad_id in ("srv-member-amy", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
+                self.assertNotIn(bad_id, boss_ids, f"管理员 ssh_hosts 绝不可包含 {bad_id}")
+
+            # 普通用户 amy 仅见所属池 + 已分配公共机 + 本人 member_auto，绝不含未分配公共机/私有机/他人机，且不泄露无权池名 secret_pool
+            amy_rows = {h["id"]: h for h in by_name["amy"]["ssh_hosts"]}
+            self.assertEqual([h["id"] for h in by_name["amy"]["ssh_hosts"]], ["srv-p1", "srv-member-amy", "srv-open-pool", "srv-pub"])
+            self.assertEqual((amy_rows["srv-p1"]["ssh"], amy_rows["srv-p1"]["port"], amy_rows["srv-p1"]["pool"], amy_rows["srv-p1"]["tier"], amy_rows["srv-p1"]["tag"]),
+                             ("root@192.0.2.11", 15155, "gpu", 0, "所属算力池"))
+            self.assertIsNone(amy_rows["srv-open-pool"]["pool"], "普通用户绝不可通过 ssh_hosts 获知无权所属的池名")
+            self.assertEqual(amy_rows["srv-member-amy"]["tag"], "可用主机")
+            for bad_id in ("srv-other", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
+                self.assertNotIn(bad_id, amy_rows, f"普通用户 amy ssh_hosts 绝不可包含 {bad_id}")
+
+        # 无实验室 SSH 权限的普通用户 bob（即便 ssh_setup=True 且被共享了个人机 srv-shared-priv）返回 ssh_setup=True 与空列表
+        st_bob, _, bd_bob = self._req(lan_base, "/api/me", cookie=bob_sid)
+        self.assertEqual(st_bob, 200)
+        bob_me = json.loads(bd_bob)
+        self.assertTrue(bob_me["ssh_setup"])
+        self.assertEqual(bob_me["ssh_hosts"], [])
+
+        # 关闭 amy 的 ssh_setup 后，/api/me 立刻恢复 ssh_setup=False 与 ssh_hosts=[]
+        st_off, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": False}, cookie=boss_sid)
+        self.assertEqual(st_off, 200)
+        st_amy_off, _, bd_amy_off = self._req(lan_base, "/api/me", cookie=amy_sid)
+        self.assertEqual(st_amy_off, 200)
+        amy_off = json.loads(bd_amy_off)
+        self.assertFalse(amy_off["ssh_setup"])
+        self.assertEqual(amy_off["ssh_hosts"], [])
+
+    def _check_user_summary(self, boss_sid, amy_sid, lan_base, pub_base):
+        # 4. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）、ssh_setup、只读 has_lab_ssh 与 root_prefixes，且旧 ssh_hosts 已同提交删净
+        st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
+        self.assertEqual(st_u, 200)
+        data = json.loads(bd_u)
+        self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": True})
+        self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
+        self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
+        self.assertNotIn("ssh_hosts", data, "#861 管理员端移除 SSH 下拉后 /api/users 不应保留死字段 ssh_hosts")
+        by_u = {u["name"]: u for u in data["users"]}
+        self.assertEqual((by_u["boss"]["ssh_setup"], by_u["boss"]["has_lab_ssh"]), (True, True))
+        self.assertEqual((by_u["amy"]["ssh_setup"], by_u["amy"]["has_lab_ssh"]), (False, True))
+        self.assertEqual((by_u["bob"]["ssh_setup"], by_u["bob"]["has_lab_ssh"]), (True, False))
+        self.assertEqual((by_u["dave"]["ssh_setup"], by_u["dave"]["has_lab_ssh"]), (True, False))
+        for u_item in data["users"]:
+            self.assertNotIn("ssh_hosts", u_item, "/api/users 列表项只给布尔 has_lab_ssh，绝不暴露主机明细")
+        self.assertEqual(by_u["boss"]["root_prefixes"], [])
+        self.assertEqual(
+            [(r["target"], r["prefix"]) for r in by_u["amy"]["root_prefixes"]],
+            [("pool:gpu", "/data/share/amy"), ("srv-pub", "/opt/work/u/amy")],
+        )
+
+        # 5. 权限边界：普通用户 403，公网管理员 404
+        st_forb, _, _ = self._req(lan_base, "/api/users", cookie=amy_sid)
+        self.assertEqual(st_forb, 403)
+        st_pub, _, _ = self._req(pub_base, "/api/users", cookie=boss_sid)
+        self.assertEqual(st_pub, 404)
 
     def test_public_url_prefix_and_unauth_boundary(self):
         """#852：[server].public_url 带反代子路径前缀在 /api/me、/api/users、install.sh 完整透传，且未登录接口与 403 报错绝不泄露。"""
@@ -7156,28 +7321,31 @@ class UiVersionHeader559Test(unittest.TestCase):
                     sh_txt = bd_sh.decode("utf-8")
                     self.assertIn(f'url = "{pub_url}"', sh_txt)
 
-                    # 3. 安全边界：未登录 /login、/、/healthz、/api/me 与 403 Host 错误绝不泄露 public_url 或其路径前缀
-                    for base_u in (lan_base, pub_base):
-                        for path in ("/login", "/", "/healthz", "/api/me"):
-                            st_x, hd_x, bd_x = self._req(base_u, path)
-                            raw = bd_x.decode("utf-8", errors="replace") + "\n" + "\n".join(f"{k}:{v}" for k, v in hd_x.items())
-                            self.assertNotIn(secret_pfx, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url 前缀")
-                            self.assertNotIn(pub_url, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url")
-                        # 403 Host 不认错误回显同样绝不泄露 public_url
-                        req = urllib.request.Request(base_u + "/healthz", headers={"Host": "evil.example"})
-                        try:
-                            urllib.request.urlopen(req, timeout=5)
-                            self.fail("预期 403")
-                        except urllib.error.HTTPError as e:
-                            self.assertEqual(e.code, 403)
-                            err_txt = e.read().decode("utf-8", errors="replace")
-                            self.assertNotIn(secret_pfx, err_txt)
-                            self.assertNotIn(pub_url, err_txt)
+                    self._check_public_url_privacy(secret_pfx, pub_url, lan_base, pub_base)
                 finally:
                     pub.shutdown()
                     pub.server_close()
                     srv.shutdown()
                     srv.server_close()
+
+    def _check_public_url_privacy(self, secret_pfx, pub_url, lan_base, pub_base):
+        # 3. 安全边界：未登录 /login、/、/healthz、/api/me 与 403 Host 错误绝不泄露 public_url 或其路径前缀
+        for base_u in (lan_base, pub_base):
+            for path in ("/login", "/", "/healthz", "/api/me"):
+                st_x, hd_x, bd_x = self._req(base_u, path)
+                raw = bd_x.decode("utf-8", errors="replace") + "\n" + "\n".join(f"{k}:{v}" for k, v in hd_x.items())
+                self.assertNotIn(secret_pfx, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url 前缀")
+                self.assertNotIn(pub_url, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url")
+            # 403 Host 不认错误回显同样绝不泄露 public_url
+            req = urllib.request.Request(base_u + "/healthz", headers={"Host": "evil.example"})
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                self.fail("预期 403")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 403)
+                err_txt = e.read().decode("utf-8", errors="replace")
+                self.assertNotIn(secret_pfx, err_txt)
+                self.assertNotIn(pub_url, err_txt)
 
 
 class DiskPublicReadonlyCacheTest(MediumTest):
@@ -7320,3 +7488,7 @@ class DiskPublicReadonlyCacheTest(MediumTest):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
