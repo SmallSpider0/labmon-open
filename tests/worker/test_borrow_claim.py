@@ -17,13 +17,14 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import dead_pid, gate, release  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 POOL = {"claim": [{"pool": "a100", "projects": None}], "pool": "a100"}
 
 
-class BorrowClaimTest(UnitBase):
+class BorrowClaimTest(UnitBase, LargeTest):
 
     def setUp(self):
         super().setUp()
@@ -55,15 +56,6 @@ class BorrowClaimTest(UnitBase):
     def cur(self, q):
         f = Path(q["state"], "current")
         return sorted(l.split()[0] + " " + " ".join(l.split()[4:6]) for l in f.read_text().splitlines()) if f.exists() else []
-
-    def wait_exit(self, w, name):
-        """等 w 上在跑的 name 进程退出（满载机器上 true 也要几百毫秒）。"""
-        j = next(j for j in w.running.values() if j["name"] == name)
-        for _ in range(400):
-            if j["pid"] and not w.alive_job(j):
-                return
-            time.sleep(0.05)
-        self.fail("%s 没退出" % name)
 
     def names(self, w):
         return sorted(j["name"] for j in w.running.values())
@@ -252,7 +244,7 @@ class BorrowClaimTest(UnitBase):
         release(self.d)
 
 
-class SharedViewManagedTest(UnitBase):
+class SharedViewManagedTest(UnitBase, SmallTest):
     """审查 P2：项目页共享车道“有没有一台在管”（collect._shared_view 的 up）：借来的主机只领借用项目的清单，
     池内成员都停了时，只领别的项目的借来主机不能把这条清单算成有人在管（不然 lock_dead 告警被压掉）。"""
 

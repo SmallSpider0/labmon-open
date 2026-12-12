@@ -19,14 +19,15 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import WORKER, load_worker, pid_alive  # noqa: E402
-from helpers import WorkerBase, UnitBase  # noqa: E402
+from fixtures import WORKER, isolated, load_worker, pid_alive  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
+from helpers import WorkerBase, UnitBase, wait_until  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
-class WorkerTest(WorkerBase):
+class WorkerTest(WorkerBase, LargeTest):
     def test_parallel_queues_marks_and_probe(self):
         a = self.queue("a", [f"a1|{self.gate()}; echo $X $CUDA_VISIBLE_DEVICES   # est_min=1", "a2|exit 3"], env="X=从env来\n")
         b = self.queue("b", [f"b1|{self.gate()}   # gpus=0"])
@@ -58,8 +59,8 @@ class WorkerTest(WorkerBase):
         self.assertFalse((self.d / "keepalive_demo" / "ka_on").exists())   # 等卡期间保活保持停着，不来回停启
         self.assertFalse((a / "state" / "small.done").exists())  # 队列内按顺序，不越过等待中的任务
         self.assertIn("排第 1，预计开始 马上）", self.w("ls").stdout)   # 命令行的等待表也写排位与预计开始，与看板一致
-        # 等待原因记成事件（项目页时间线据此解释空档）；原因里的数字每轮在变，按类别只记一次（测试里轮与轮之间不睡，0.6 秒已是许多轮）
-        time.sleep(0.6)
+        # 等待原因记成事件（项目页时间线据此解释空档）；原因里的数字每轮在变，按类别只记一次
+        self.wait_ticks(2)
         ev = [json.loads(l) for l in (self.d / "home" / "hosts" / "t" / "events.jsonl").read_text().splitlines()]
         wt = [e for e in ev if e["kind"] == "wait"]
         self.assertEqual(len(wt), 1)
@@ -80,7 +81,7 @@ class WorkerTest(WorkerBase):
         self.assertEqual((j["est_min"], j["log"]), (5.0, "logs/t.log"))
         self.assertTrue(isinstance(j["t0"], float) and 0 < time.time() - j["t0"] < 60 and "start" not in j)   # 开始时刻只写 epoch 秒
         since = load()["waiting"][0]["since"]
-        time.sleep(0.5)
+        self.wait_ticks(2)
         self.assertEqual(load()["waiting"][0]["since"], since)
 
     def test_idle_start_brings_up_keepalive(self):
@@ -88,7 +89,7 @@ class WorkerTest(WorkerBase):
         (self.d / "keepalive_demo" / "ka_on").unlink()
         self.env["LABMON_GPU_APPS"] = "4242"
         p = self.start()
-        time.sleep(1.2)                                         # 多于 KA_CHECK_S（3 × LABMON_TICK = 0.9 秒）：至少又看过一次
+        self.wait_ticks(4)  # 超过 KA_CHECK_S（3 拍），确保至少复查过一次
         self.assertFalse((self.d / "keepalive_demo" / "ka_on").exists())
         p.terminate()
         p.wait()
@@ -182,7 +183,7 @@ class WorkerTest(WorkerBase):
         self.assertIn("暂停 p1", self.w("override", "add", "pause", "p1").stdout)
         self.start()
         self.until(lambda: "暂停中" in json.dumps(self.status().get("waiting", []), ensure_ascii=False))
-        time.sleep(0.5)
+        self.wait_ticks(2)
         self.assertTrue((self.d / "keepalive_demo" / "ka_on").exists())
 
     def test_hold_obeys_drain(self):
@@ -195,7 +196,7 @@ class WorkerTest(WorkerBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
-class RegistryTest(WorkerBase):
+class RegistryTest(WorkerBase, LargeTest):
     def test_add_rm_by_content(self):
         # 两个项目的子目录同名、清单路径也相同：各登记一份，不互相覆盖；再 add 同一条沿用原文件；rm 只删自己的
         roots = [self.d / "a1" / "smoke", self.d / "bp" / "smoke"]
@@ -294,7 +295,7 @@ class RegistryTest(WorkerBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
-class EmptyQueueTest(WorkerBase):
+class EmptyQueueTest(WorkerBase, LargeTest):
     def test_empty_queue_marked(self):
         # 清单跑空了的队列（项目暂时没实验）照样登记着，状态里标“空着”，别的项目不当它在抢卡
         root = self.queue("q", ["a|true"])
@@ -308,32 +309,23 @@ class EmptyQueueTest(WorkerBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 执行 project_init 远端脚本")
-class ProjectInitTest(unittest.TestCase):
+class ProjectInitTest(LargeTest):
     def test_init_builds_layout(self):
         from labmon import workerctl
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td).resolve()
-            (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = {json.dumps(str(d / "alice"))}\n')
-            (d / "alice" / "envs" / "py311-torch2.4").mkdir(parents=True)
-            old = os.environ.get("LABMON_HOSTS")
-            os.environ["LABMON_HOSTS"] = str(d / "hosts.toml")
-            try:
-                self.assertEqual(workerctl.project_init("here", "keepalive_demo")[0], 0)
-                rc, out = workerctl.project_init("here", None)
-                self.assertEqual(rc, 0)
-                self.assertIn("envs/：py311-torch2.4", out)                     # 回输出、不打印（命令行经 /api/project/init 原样打出，#162）
-            finally:
-                if old is None:
-                    os.environ.pop("LABMON_HOSTS")
-                else:
-                    os.environ["LABMON_HOSTS"] = old
-            for p in ("projects/keepalive_demo", "datasets", "weights", "archive", "envs/py311-torch2.4"):
-                self.assertTrue((d / "alice" / p).is_dir(), p)
-            self.assertTrue((d / "alice" / "README.md").read_text().startswith("# 共享盘目录"))
+        d = isolated(self).resolve()
+        (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = {json.dumps(str(d / "alice"))}\n')
+        (d / "alice" / "envs" / "py311-torch2.4").mkdir(parents=True)
+        self.assertEqual(workerctl.project_init("here", "keepalive_demo")[0], 0)
+        rc, out = workerctl.project_init("here", None)
+        self.assertEqual(rc, 0)
+        self.assertIn("envs/：py311-torch2.4", out)  # 命令行经 /api/project/init 原样打出
+        for p in ("projects/keepalive_demo", "datasets", "weights", "archive", "envs/py311-torch2.4"):
+            self.assertTrue((d / "alice" / p).is_dir(), p)
+        self.assertTrue((d / "alice" / "README.md").read_text().startswith("# 共享盘目录"))
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
-class LocalDepsTest(WorkerBase):
+class LocalDepsTest(WorkerBase, LargeTest):
     """本地盘：标准目录、needs= 声明、放行前检查、续租前列出会丢的文件。"""
 
     def test_local_deps(self):
@@ -378,15 +370,7 @@ class LocalDepsTest(WorkerBase):
         # 目录里增删过东西、有任务跑完的提前；扫得太慢的拆成子目录；别的主机不扫
         root = self.d / "data1"
         W = load_worker({"LABMON_HOME": str(root / "alice" / "labmon"), "LABMON_LOCAL": str(self.d / "local")})
-        # x.bin 占 12 KiB，sub 是目录块加 y.bin：ext4 上 8 KiB。x.bin 写 5000 字节时两边都是 8 KiB，同样大的顺序随 scandir，偶发互换（#70）
-        for p, n in (("alice/a1/x.bin", 9000), ("alice/a1/sub/y.bin", 3000), ("bob/ckpt/z.bin", 9000), ("bob/readme", 10), ("top.sh", 10)):
-            f = root / p
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(b"x" * n)
-        for k in range(30):
-            (root / "bob" / "big").mkdir(exist_ok=True)
-            (root / "bob" / "big" / f"f{k}").write_bytes(b"y" * 100)
-        os.link(root / "alice" / "a1" / "x.bin", root / "alice" / "a1" / "sub" / "x2.bin")   # 硬链接只算一次
+        self._populate_shared_disk(root)
         d = W.Disk(str(root), "t")
         scanned = []
 
@@ -406,19 +390,7 @@ class LocalDepsTest(WorkerBase):
             W.SCAN_SPLIT_S = old
         u = d.ix["units"]
         r = lambda p: f"{root}/{p}"
-        self.assertEqual(scanned[0], "list")
-        self.assertEqual(set(u), {r("."), r("bob/."), r("bob/ckpt"), r("bob/big/."), r("alice/."), r("alice/a1"), r("alice/labmon")})
-        self.assertEqual(d.ix["split"], [r("bob/big")])                         # 太慢：拆开，本层文件另算一个单位
-        self.assertEqual(u[r("bob/big/.")]["n"], 30)
-        a1 = u[r("alice/a1")]
-        self.assertEqual(a1["n"], 2)
-        self.assertEqual([x[0] for x in a1["top"]], ["x.bin", "sub"])            # 直接子项按占用排
-        self.assertEqual(u[r("bob/.")]["n"], 1)                                   # 只看本层：readme
-        self.assertEqual(a1["age"][0], sum(a1["age"]))                         # 刚写的文件都在“7 天内”
-        self.assertLessEqual(sum(a1["age"]), a1["b"])                             # 目录本身的块不分龄
-        ix = json.loads((root / "alice" / "labmon" / "disk" / "index.json").read_text())
-        self.assertEqual((ix["host"], len(ix["units"])), ("t", 7))              # 放在共享盘上，各主机都能读
-        self.assertIn("used", ix["df"])
+        self._assert_initial_disk_index(scanned, u, r, d, root)
         scanned.clear()
         run(t + 601)
         self.assertEqual(scanned, ["list"])                                       # 都扫过了：只列目录
@@ -443,6 +415,32 @@ class LocalDepsTest(WorkerBase):
         other.step(t + 4420 + W.SCAN_LEASE_S + 61)
         self.assertTrue(other.mine)                                               # t 久不续：接着扫，从它留下的索引接着来
         self.assertEqual(len(other.ix["units"]), 7)
+
+    def _populate_shared_disk(self, root):
+        # x.bin 占 12 KiB，sub 是目录块加 y.bin：ext4 上 8 KiB。x.bin 写 5000 字节时两边都是 8 KiB，同样大的顺序随 scandir，偶发互换（#70）
+        for p, n in (("alice/a1/x.bin", 9000), ("alice/a1/sub/y.bin", 3000), ("bob/ckpt/z.bin", 9000), ("bob/readme", 10), ("top.sh", 10)):
+            f = root / p
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x" * n)
+        for k in range(30):
+            (root / "bob" / "big").mkdir(exist_ok=True)
+            (root / "bob" / "big" / f"f{k}").write_bytes(b"y" * 100)
+        os.link(root / "alice" / "a1" / "x.bin", root / "alice" / "a1" / "sub" / "x2.bin")   # 硬链接只算一次
+
+    def _assert_initial_disk_index(self, scanned, u, r, d, root):
+        self.assertEqual(scanned[0], "list")
+        self.assertEqual(set(u), {r("."), r("bob/."), r("bob/ckpt"), r("bob/big/."), r("alice/."), r("alice/a1"), r("alice/labmon")})
+        self.assertEqual(d.ix["split"], [r("bob/big")])                         # 太慢：拆开，本层文件另算一个单位
+        self.assertEqual(u[r("bob/big/.")]["n"], 30)
+        a1 = u[r("alice/a1")]
+        self.assertEqual(a1["n"], 2)
+        self.assertEqual([x[0] for x in a1["top"]], ["x.bin", "sub"])            # 直接子项按占用排
+        self.assertEqual(u[r("bob/.")]["n"], 1)                                   # 只看本层：readme
+        self.assertEqual(a1["age"][0], sum(a1["age"]))                         # 刚写的文件都在“7 天内”
+        self.assertLessEqual(sum(a1["age"]), a1["b"])                             # 目录本身的块不分龄
+        ix = json.loads((root / "alice" / "labmon" / "disk" / "index.json").read_text())
+        self.assertEqual((ix["host"], len(ix["units"])), ("t", 7))              # 放在共享盘上，各主机都能读
+        self.assertIn("used", ix["df"])
 
     def test_standard_dirs_and_needs_gate(self):
         a = self.queue("a", ["need|true   # gpus=0 needs=$LABMON_CACHE/w0.pt"])
@@ -476,7 +474,7 @@ class LocalDepsTest(WorkerBase):
         self.assertIn("stage", kinds())
 
 
-class SinceRestartTest(UnitBase):
+class SinceRestartTest(UnitBase, SmallTest):
     """#586：worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障与防饿死门槛不因每次部署重启从头计时；
     被临时指令、依赖挡着的照旧从解除时起算；状态过期了从头计时。"""
 
@@ -502,7 +500,7 @@ class SinceRestartTest(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
-class IdleSleepTest(UnitBase):
+class IdleSleepTest(UnitBase, LargeTest):
     """#164：跑空登记满 IDLE_REG_S（2 天）自动休眠：不摘登记、每轮只 stat 清单文件（不读 .env、状态目录、清单正文）；
     清单文件变动或重新 worker add 自动醒来；worker 重启从 status.json 恢复休眠态；
     多主机（fixtures.Hosts）下休眠清单作为 after= 被等方仍能正常认出。"""
@@ -560,6 +558,9 @@ class IdleSleepTest(UnitBase):
         w2.tick(qs3, False)
         self.assertFalse(self.status(w2)["queues"][0]["sleeping"])
         self.assertTrue(any(j["name"] == "j2" for j in w2.running.values()) or Path(q["state"], "j2.done").exists())
+        self._assert_wake_after_offline_changes(w2, q)
+
+    def _assert_wake_after_offline_changes(self, w2, q):
         # 清理并测试停机期间修改清单后重启立刻醒来 + 重新 worker add 醒来
         for j in list(w2.running.values()):
             try:
@@ -636,6 +637,9 @@ class IdleSleepTest(UnitBase):
             p = Path(qb["state"], f)
             if p.exists():
                 p.unlink()
+        self._assert_sleeping_peer_dependency(qa, w2)
+
+    def _assert_sleeping_peer_dependency(self, qa, w2):
         # 3) 跨主机：o 有 usage.jsonl 记录 A 完成且 s 已休眠，t 上的 B after=A 通过 usage 认出已完成
         o = self.hosts.worker("o")
         self.hosts.usage("o", [{"name": "A", "project": "pa", "rc": "0", "t0": int(self.hosts.now() - 3 * 86400), "t1": int(self.hosts.now() - 3 * 86400 + 60)}])
@@ -833,7 +837,7 @@ class IdleSleepTest(UnitBase):
                 except OSError:
                     pass
 
-class WorkerPackageTest(unittest.TestCase):
+class WorkerPackageTest(LargeTest):
     """#168 第 1 步：worker 拆成 labmon/worker/ 子包后，默认路径、薄入口转发与模块级打桩透传均保持与原单文件一致。"""
 
     def test_default_paths_and_facade_forwarding(self):
@@ -868,7 +872,7 @@ class WorkerPackageTest(unittest.TestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg 与进程组信号")
-class TestAdoptOrphanStateGone(UnitBase):
+class TestAdoptOrphanStateGone(UnitBase, LargeTest):
     """Issue #310：队列摘除且状态目录被删后，worker 重启经 adopt_left 兜底接管存活任务且安全收尾。"""
 
     def _run_orphan_setup(self, cmd="sleep 30  # gpus=0 cpus=2 ram=2"):
@@ -968,7 +972,7 @@ class TestAdoptOrphanStateGone(UnitBase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg/os.WNOHANG 进程组终止")
-class QueueKillTest(UnitBase):
+class QueueKillTest(UnitBase, LargeTest):
     """受控终止运行中任务（#340）：进程组 SIGTERM→SIGKILL、身份核对防误杀、默认 .failed 与 --requeue 重排、重启接管。"""
 
     def _start_job(self, name, cmd, project="pa"):
@@ -987,13 +991,11 @@ class QueueKillTest(UnitBase):
             pass
 
     def _wait_dead(self, pid, timeout=5.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        def dead():
             self._reap(pid)
-            if not self.m.alive(pid, ("labmon-job:",)):
-                return True
-            time.sleep(0.05)
-        return False
+            return not self.m.alive(pid, ("labmon-job:",))
+
+        return wait_until(dead, timeout)
 
     def _cleanup_pgrp(self, pid):
         try:
@@ -1070,9 +1072,7 @@ class QueueKillTest(UnitBase):
         q, j = self._start_job("j_stubborn", cmd)
         pid = j["pid"]
         try:
-            deadline = time.time() + 5.0
-            while time.time() < deadline and not child_pid_f.exists():
-                time.sleep(0.05)
+            self.assertTrue(wait_until(lambda: child_pid_f.exists() and child_pid_f.read_text().strip(), 5))
             self.assertTrue(child_pid_f.exists())
             cpid = int(child_pid_f.read_text().strip())
 
@@ -1081,7 +1081,7 @@ class QueueKillTest(UnitBase):
                 "root": q["root"], "queue": q["jobs"], "requeue": False, "by": "admin", "t": time.time(),
             }]))
             self.w.tick(self.w.registry(), False)
-            time.sleep(0.15)
+            self.w.poll_kills(j["killing"]["t_term"] + self.m.KILL_GRACE_S / 2)
             # 忽略 SIGTERM：宽限期内进程组依然存活，且尚未发 SIGKILL
             self.assertTrue(self.w.alive_job(j) or self.w._pgrp_alive(j))
             self.assertIsNone(j["killing"]["t_kill"])
@@ -1091,13 +1091,7 @@ class QueueKillTest(UnitBase):
             self.assertIsNotNone(j["killing"]["t_kill"])
             self.assertTrue(self._wait_dead(pid), "SIGKILL 后主进程应立即退出")
             # 子进程也应随进程组一并终止
-            deadline = time.time() + 3.0
-            child_alive = True
-            while time.time() < deadline:
-                if not pid_alive(cpid):
-                    child_alive = False
-                    break
-                time.sleep(0.05)
+            child_alive = not wait_until(lambda: not pid_alive(cpid), 3)
             self.assertFalse(child_alive, "进程组内的子进程也应被 SIGKILL 清理")
         finally:
             self._cleanup_pgrp(pid)
@@ -1154,17 +1148,19 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TickSlowLogTest(UnitBase):
+class TickSlowLogTest(UnitBase, LargeTest):
     """#599：一轮 tick 超过 TICK_SLOW_S 时在 worker.log 记一行各阶段耗时（慢在哪一段），不慢不记。"""
 
     def test_slow_tick_logs_phases(self):
+        # Laps 读取 worker 自己的单调时钟，同步推进各阶段，不影响尺寸计时器。
+        self.hosts.clock.monotonic = self.hosts.now
         log = Path(self.w.p.log)
         self.w.tick(self.w.registry(), True)
         self.assertNotIn("这一轮用了", log.read_text() if log.exists() else "")
         real = self.w.forecast
 
         def slow_forecast(*a, **kw):
-            time.sleep(0.6)
+            self.hosts.advance(0.6)
             return real(*a, **kw)
 
         with mock.patch.object(self.m.common, "TICK_SLOW_S", 0.5), mock.patch.object(self.w, "forecast", side_effect=slow_forecast):

@@ -6,7 +6,6 @@ import io
 import json
 import os
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -16,11 +15,12 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import usage_row  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class CrossHostTest(UnitBase):
+class CrossHostTest(UnitBase, LargeTest):
     """两台 worker 共享一个 HOME（fixtures.Hosts）：一台 tick 写出的状态与用量记录，另一台按共享盘上的真实路径读；推进时钟看过期。"""
 
     def waiting(self, w):
@@ -119,9 +119,7 @@ class CrossHostTest(UnitBase):
             os.remove(Path(qa["state"], "paused"))
             self.hosts.advance(2)
             o.tick([qa], False)
-            j, t = next(iter(o.running.values())), time.monotonic()
-            while o.alive_job(j) and time.monotonic() - t < 10:
-                time.sleep(0.05)
+            self.wait_exit(o, next(iter(o.running.values()))["name"])
             self.hosts.advance(2)
             o.tick([qa], False)                                         # 收尾：A.done，用量记录写进 o 的 usage.jsonl
             self.assertTrue(Path(qa["state"], "A.done").exists())

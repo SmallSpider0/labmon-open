@@ -19,11 +19,12 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import Clock, running_job, usage_row, worker_module  # noqa: E402
-from helpers import UnitBase  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from helpers import UnitBase, wait_until  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class UsageTest(unittest.TestCase):
+class UsageTest(SmallTest):
     """用假 /proc、假 cgroup 与假 nvidia-smi 核对主机现状与每个任务的用量归属。"""
 
     def proc(self, pid, comm, sid, hpid, ticks=0, pss_kb=None, start=0, ppid=1, pgid=None):
@@ -116,26 +117,19 @@ class UsageTest(unittest.TestCase):
             m = worker_module(d, LABMON_PROC=str(self.p), LABMON_CGROUP=str(d / "cg"))
             clk = os.sysconf("SC_CLK_TCK")
             env = {"LABMON_GPUS": "GPU-aaa:20000:48000:80", "LABMON_GPU_APPS": "5102:4096:GPU-aaa"}
-            os.environ.update(env)
-            now = [10000.0]
-            old_time = m.time.time
-            m.time.time = lambda: now[0]
-            try:
+            m.time = Clock(fixed=10000.0)
+            with mock.patch.dict(os.environ, env):
                 w = m.Worker("t")
-                w.running["u"] = {"name": "job_a", "kind": "slot", "project": "p", "pid": 100, "t0": now[0], "gpus": ["GPU-aaa"], "use": {}}
+                w.running["u"] = {"name": "job_a", "kind": "slot", "project": "p", "pid": 100, "t0": m.time.time(), "gpus": ["GPU-aaa"], "use": {}}
                 ps = m.scan_procs()
                 self.assertEqual((ps[100]["pgid"], ps[102]["pgid"], ps[103]["pgid"]), (100, 100, 103))
                 w.sample([])
                 # 10 秒后：脱壳工作进程 102 跑了 15 核（150 CPU 秒），子进程 103 跑了 1 核（10 CPU 秒），容器总计 16 核
-                now[0] += 10.0
+                m.time.advance(10.0)
                 self.proc(102, "worker", 50, 5102, ticks=150 * clk, pss_kb=1024 * 1024, ppid=1, pgid=100)
                 self.proc(103, "helper", 50, 5103, ticks=10 * clk, pss_kb=512 * 1024, ppid=102, pgid=103)
                 (cga / "cpuacct.usage").write_text(str(160 * 10 ** 9))
                 w.sample([])
-            finally:
-                m.time.time = old_time
-                for k in env:
-                    os.environ.pop(k)
             u = w.running["u"]["use"]
             self.assertEqual(u["nproc"], 3)
             self.assertAlmostEqual(u["cores"], 16.0, delta=0.1)
@@ -497,7 +491,7 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(w.snapshot({})["owner"], {"GPU-bbb"})
 
 
-class PressTest(UnitBase):
+class _PressBase(UnitBase):
     """CPU 与读写的测量（期 1）：假 /proc 与 cgroup 上的主机压力（限流、共享盘、本地盘、PSI）、基线历史 press.jsonl 与 io_base、
     任务的读写与 1 分钟峰值、用量行新字段、清单的 cpus= / io= 与 LABMON_CPUS。时刻走夹具的时钟（Hosts.advance）。"""
 
@@ -529,6 +523,8 @@ class PressTest(UnitBase):
         (self.proc / "diskstats").write_text(f" 259       0 nvme0n1 {ios} 0 0 {wait} 0 0 0 0 0 {busy} 0\n   8       0 sda 9 0 0 9 9 0 0 9 0 9 0\n")
         (self.cg / "cpu" / "cpu.stat").write_text(f"nr_periods {periods}\nnr_throttled {throttled}\nthrottled_time 0\n")
 
+
+class PressTest(_PressBase, SmallTest):
     def test_host_press_rates_history_and_reset(self):
         t0 = self.hosts.now()
         self.counters(ops=1000, ms=8000, periods=100, ios=500, wait=1000)
@@ -701,95 +697,6 @@ class PressTest(UnitBase):
         self.w.cpu_hints(self.w.snapshot({}), {"GPU-a": 80})
         self.assertEqual(low_all2["cpu_fit"]["how"], "high")
 
-    def test_cpu_low_suppressed_for_singlethread_jobs(self):
-        # #286：单线程 GPU 任务在 cpus=1 与 cpus=2 下不再触发 cpu_low ↔ cpu_high 互斥告警；
-        # gpu_slack（fit）共用同一抑制口径
-        t = self.hosts.now()
-        use = lambda avg, peak=None: {   # noqa: E731
-            "t": t, "pk0": t - 700, "pks": [[t - 60 * i, avg] for i in range(10)],
-            "cores": avg, "cores_peak": avg if peak is None else peak,
-        }
-        self.w.info = dict(self.w.info, cpu_quota=8.0)
-        util = {"GPU-a": 30}
-        cards = [{"i": 0, "uuid": "GPU-a", "util": 30}]
-
-        # 1) 队列 .env 显式设 OMP_NUM_THREADS=1：cpus=1 + 稳定 1.0 核 + GPU 30% 不报 cpu_low，gpu_slack 也不标 bound
-        qdir = os.path.join(self.tmp.name, "st_env_proj")
-        os.makedirs(qdir, exist_ok=True)
-        envf = os.path.join(qdir, "q.env")
-        with open(envf, "w") as f:
-            f.write("OMP_NUM_THREADS=1\n")
-        q = {"key": "q_env1", "root": qdir, "jobs": "q.txt", "env": envf, "project": "pa"}
-        j_env = {"key": "e1", "name": "det_s1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"], "q": q,
-                 "root": qdir, "queue": "q.txt", "cmd": "python train.py # cpus=1",
-                 "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
-        self.w.running = {"e1": j_env}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertIsNone(j_env["cpu_fit"])
-        self.assertEqual(self.m.gpu_slack(cards, [j_env], None, 8, hist=self.w.hist, env_of=self.w.qenv)["bound"], {})
-        # 静态路径（fit 读 status.json，不传 q 与 env_of，只带 root/queue/cmd）同样生效
-        j_st = {k: v for k, v in j_env.items() if k != "q"}
-        self.assertEqual(self.m.gpu_slack(cards, [j_st], None, 8, hist=self.w.hist)["bound"], {})
-
-        # 边界：.env 中通过变量引用固定为 1（需 qenv 展开）同样识别；引用 LABMON_CPUS 则不视为写死
-        envf_var = os.path.join(qdir, "qvar.env")
-        with open(envf_var, "w") as f:
-            f.write("MY_TH=1\nOMP_NUM_THREADS=$MY_TH\n")
-        q_var = dict(q, key="q_var", env=envf_var, jobs="qvar.txt")
-        self.assertEqual(self.m.job_thread_cap({"q": q_var, "cmd": "python train.py"}, env_of=self.w.qenv), 1)
-        envf_dyn = os.path.join(qdir, "qdyn.env")
-        with open(envf_dyn, "w") as f:
-            f.write("OMP_NUM_THREADS=${LABMON_CPUS:-1}\n")
-        q_dyn = dict(q, key="q_dyn", env=envf_dyn, jobs="qdyn.txt")
-        j_dyn = dict(j_env, key="e_dyn", q=q_dyn, cpu_fit=None)
-        self.w.running = {"e_dyn": j_dyn}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertEqual(j_dyn["cpu_fit"]["how"], "low")
-        # 边界：.env 写 OMP_NUM_THREADS=1 但命令行覆盖为 OMP_NUM_THREADS=4：不抑制
-        j_ovr = dict(j_env, key="e_ovr", cmd="OMP_NUM_THREADS=4 python train.py # cpus=1", cpu_fit=None)
-        self.w.running = {"e_ovr": j_ovr}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertEqual(j_ovr["cpu_fit"]["how"], "low")
-        # 边界：无 .env 但命令行显式写 OMP_NUM_THREADS=1：抑制
-        j_cmd = dict(j_env, key="e_cmd", q=None, root=None, queue=None, cmd="OMP_NUM_THREADS=1 python train.py # cpus=1", cpu_fit=None)
-        self.w.running = {"e_cmd": j_cmd}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertIsNone(j_cmd["cpu_fit"])
-        # 边界：同时设 OMP_NUM_THREADS=1 与 OPENBLAS_NUM_THREADS=4（max=4 > give=1）：不抑制
-        self.assertEqual(self.m.thread_cap(env_text="OMP_NUM_THREADS=1\nOPENBLAS_NUM_THREADS=4\n"), 4)
-
-        # 2) 未设 .env，但同类历史在 give=2 下 cores_peak=1.0：cpus=1 不再报 cpu_low（含连跑多轮 cpus=1 后仍有效）
-        self.w.hist = [
-            {"project": "pa", "name": "solo_s0", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 2},
-            *[{"project": "pa", "name": f"solo_s{i}", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 1} for i in range(1, 7)],
-        ]
-        j_hist = {"key": "h1", "name": "solo_s7", "tag": "t1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
-                  "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
-        self.w.running = {"h1": j_hist}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertIsNone(j_hist["cpu_fit"])
-        self.assertEqual(self.m.gpu_slack(cards, [j_hist], None, 8, hist=self.w.hist)["bound"], {})
-
-        # 3) 反例：真正吃多核的任务（无锁 .env 且无更高 give 低核历史）仍正常报 cpu_low
-        j_multi_fresh = {"key": "m0", "name": "fresh_multi_s1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
-                         "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
-        self.w.running = {"m0": j_multi_fresh}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertEqual((j_multi_fresh["cpu_fit"]["how"], j_multi_fresh["cpu_fit"]["sug"]), ("low", 2))
-        self.assertIn("GPU-a", self.m.gpu_slack(cards, [j_multi_fresh], None, 8, hist=self.w.hist)["bound"])
-
-        # 反例：历史在 give=2 下确实跑到了 1.8 核，cpus=1 时仍正常报 cpu_low（且同 tag 下不同变体按 tag_name 隔离）
-        self.w.hist = [
-            {"project": "pa", "name": "solo_s0", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 2},
-            {"project": "pa", "name": "multi_s0", "tag": "t1", "rc": "0", "cores_peak": 1.8, "give": 2},
-        ]
-        j_multi = {"key": "m1", "name": "multi_s1", "tag": "t1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
-                   "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
-        self.w.running = {"m1": j_multi}
-        self.w.cpu_hints(self.w.snapshot({}), util)
-        self.assertEqual((j_multi["cpu_fit"]["how"], j_multi["cpu_fit"]["sug"]), ("low", 2))
-        self.assertIn("GPU-a", self.m.gpu_slack(cards, [j_multi], None, 8, hist=self.w.hist)["bound"])
-
     def test_cpu_low_sug_within_quota(self):
         # #112：配额 7 核，同一类两条车道各给 2 核、都跑满了：旧的建议各自是 2 倍 = 4（只封顶到配额），两条照改就要 8 核；
         # 现在按配额减同机别的任务已记的、同类同时在跑的条数均分：每条最多 3 核。别的项目、本项目别的类记的核先扣掉
@@ -898,31 +805,6 @@ class PressTest(UnitBase):
         m = self.m.host_info([], "/tmp")["mem"]
         self.assertEqual((m["anon"], m["used"]), (5.5, 25.5))                # 匿名 3 + shmem 2 + 内核 0.5；不活跃页缓存不算工作集
 
-    def test_press_write_failure_keeps_sampling(self):
-        # press.jsonl 写不进（这里换成目录）：这一轮的主机现状照常更新、准入用新数据；只记一次日志，5 分钟后再试，恢复后照常追加
-        self.counters(ops=1000, ms=8000)
-        self.w.sample([])
-        os.makedirs(self.w.p.press)
-        self.w.info = {"stale": True}
-        self.counters(ops=1100, ms=9000)
-        self.hosts.advance(self.m.PRESS_EVERY)
-        self.w.sample([])
-        self.assertNotIn("stale", self.w.info)
-        self.assertEqual(self.w.info["press"]["nfs"]["ms"], 10.0)
-        self.assertEqual(len(self.w.prows), 1)                              # 基线照常用这一段
-        t1 = self.w.plast["t"]
-        self.w.sample([])                                                   # 不到 5 分钟：不再试
-        self.assertEqual(self.w.plast["t"], t1)
-        self.hosts.advance(self.m.PRESS_EVERY)
-        self.w.sample([])                                                   # 5 分钟后再试，仍失败：日志只记一次
-        self.assertGreater(self.w.plast["t"], t1)
-        self.assertEqual(Path(self.w.p.log).read_text().count("press.jsonl 写不进"), 1)
-        os.rmdir(self.w.p.press)
-        self.hosts.advance(self.m.PRESS_EVERY)
-        self.w.sample([])                                                   # 恢复：照常追加
-        self.assertEqual(len(self.m.load_jsonl(self.w.p.press)), 1)
-        self.assertEqual(len(self.w.prows), 3)
-
     def test_io_base(self):
         now = self.hosts.now()
 
@@ -1001,6 +883,125 @@ class PressTest(UnitBase):
         self.w.finish("s")
         self.assertEqual(self.m.load_jsonl(self.w.p.usage)[-1]["conc"], 1.75)
 
+
+class PressProcessTest(_PressBase, LargeTest):
+    def test_cpu_low_suppressed_for_singlethread_jobs(self):
+        # #286：单线程 GPU 任务在 cpus=1 与 cpus=2 下不再触发 cpu_low ↔ cpu_high 互斥告警；
+        # gpu_slack（fit）共用同一抑制口径
+        t = self.hosts.now()
+        use = lambda avg, peak=None: {   # noqa: E731
+            "t": t, "pk0": t - 700, "pks": [[t - 60 * i, avg] for i in range(10)],
+            "cores": avg, "cores_peak": avg if peak is None else peak,
+        }
+        self.w.info = dict(self.w.info, cpu_quota=8.0)
+        util = {"GPU-a": 30}
+        cards = [{"i": 0, "uuid": "GPU-a", "util": 30}]
+
+        # 1) 队列 .env 显式设 OMP_NUM_THREADS=1：cpus=1 + 稳定 1.0 核 + GPU 30% 不报 cpu_low，gpu_slack 也不标 bound
+        qdir = os.path.join(self.tmp.name, "st_env_proj")
+        os.makedirs(qdir, exist_ok=True)
+        envf = os.path.join(qdir, "q.env")
+        with open(envf, "w") as f:
+            f.write("OMP_NUM_THREADS=1\n")
+        q = {"key": "q_env1", "root": qdir, "jobs": "q.txt", "env": envf, "project": "pa"}
+        j_env = {"key": "e1", "name": "det_s1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"], "q": q,
+                 "root": qdir, "queue": "q.txt", "cmd": "python train.py # cpus=1",
+                 "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
+        self.w.running = {"e1": j_env}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertIsNone(j_env["cpu_fit"])
+        self.assertEqual(self.m.gpu_slack(cards, [j_env], None, 8, hist=self.w.hist, env_of=self.w.qenv)["bound"], {})
+        # 静态路径（fit 读 status.json，不传 q 与 env_of，只带 root/queue/cmd）同样生效
+        j_st = {k: v for k, v in j_env.items() if k != "q"}
+        self.assertEqual(self.m.gpu_slack(cards, [j_st], None, 8, hist=self.w.hist)["bound"], {})
+
+        # 边界：.env 中通过变量引用固定为 1（需 qenv 展开）同样识别；引用 LABMON_CPUS 则不视为写死
+        envf_var = os.path.join(qdir, "qvar.env")
+        with open(envf_var, "w") as f:
+            f.write("MY_TH=1\nOMP_NUM_THREADS=$MY_TH\n")
+        q_var = dict(q, key="q_var", env=envf_var, jobs="qvar.txt")
+        self.assertEqual(self.m.job_thread_cap({"q": q_var, "cmd": "python train.py"}, env_of=self.w.qenv), 1)
+        envf_dyn = os.path.join(qdir, "qdyn.env")
+        with open(envf_dyn, "w") as f:
+            f.write("OMP_NUM_THREADS=${LABMON_CPUS:-1}\n")
+        q_dyn = dict(q, key="q_dyn", env=envf_dyn, jobs="qdyn.txt")
+        j_dyn = dict(j_env, key="e_dyn", q=q_dyn, cpu_fit=None)
+        self.w.running = {"e_dyn": j_dyn}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertEqual(j_dyn["cpu_fit"]["how"], "low")
+        # 边界：.env 写 OMP_NUM_THREADS=1 但命令行覆盖为 OMP_NUM_THREADS=4：不抑制
+        j_ovr = dict(j_env, key="e_ovr", cmd="OMP_NUM_THREADS=4 python train.py # cpus=1", cpu_fit=None)
+        self.w.running = {"e_ovr": j_ovr}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertEqual(j_ovr["cpu_fit"]["how"], "low")
+        # 边界：无 .env 但命令行显式写 OMP_NUM_THREADS=1：抑制
+        j_cmd = dict(j_env, key="e_cmd", q=None, root=None, queue=None, cmd="OMP_NUM_THREADS=1 python train.py # cpus=1", cpu_fit=None)
+        self.w.running = {"e_cmd": j_cmd}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertIsNone(j_cmd["cpu_fit"])
+        # 边界：同时设 OMP_NUM_THREADS=1 与 OPENBLAS_NUM_THREADS=4（max=4 > give=1）：不抑制
+        self.assertEqual(self.m.thread_cap(env_text="OMP_NUM_THREADS=1\nOPENBLAS_NUM_THREADS=4\n"), 4)
+
+        self._assert_cpu_low_from_history(t, use, util, cards)
+
+    def _assert_cpu_low_from_history(self, t, use, util, cards):
+        # 2) 未设 .env，但同类历史在 give=2 下 cores_peak=1.0：cpus=1 不再报 cpu_low（含连跑多轮 cpus=1 后仍有效）
+        self.w.hist = [
+            {"project": "pa", "name": "solo_s0", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 2},
+            *[{"project": "pa", "name": f"solo_s{i}", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 1} for i in range(1, 7)],
+        ]
+        j_hist = {"key": "h1", "name": "solo_s7", "tag": "t1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
+                  "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
+        self.w.running = {"h1": j_hist}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertIsNone(j_hist["cpu_fit"])
+        self.assertEqual(self.m.gpu_slack(cards, [j_hist], None, 8, hist=self.w.hist)["bound"], {})
+
+        # 3) 反例：真正吃多核的任务（无锁 .env 且无更高 give 低核历史）仍正常报 cpu_low
+        j_multi_fresh = {"key": "m0", "name": "fresh_multi_s1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
+                         "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
+        self.w.running = {"m0": j_multi_fresh}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertEqual((j_multi_fresh["cpu_fit"]["how"], j_multi_fresh["cpu_fit"]["sug"]), ("low", 2))
+        self.assertIn("GPU-a", self.m.gpu_slack(cards, [j_multi_fresh], None, 8, hist=self.w.hist)["bound"])
+
+        # 反例：历史在 give=2 下确实跑到了 1.8 核，cpus=1 时仍正常报 cpu_low（且同 tag 下不同变体按 tag_name 隔离）
+        self.w.hist = [
+            {"project": "pa", "name": "solo_s0", "tag": "t1", "rc": "0", "cores_peak": 1.0, "give": 2},
+            {"project": "pa", "name": "multi_s0", "tag": "t1", "rc": "0", "cores_peak": 1.8, "give": 2},
+        ]
+        j_multi = {"key": "m1", "name": "multi_s1", "tag": "t1", "project": "pa", "t0": t - 700, "gpus": ["GPU-a"],
+                   "est": {"ram": 1.0, "vram": 1.0, "cpus": 1, "cpu_src": "提示值"}, "use": use(1.0)}
+        self.w.running = {"m1": j_multi}
+        self.w.cpu_hints(self.w.snapshot({}), util)
+        self.assertEqual((j_multi["cpu_fit"]["how"], j_multi["cpu_fit"]["sug"]), ("low", 2))
+        self.assertIn("GPU-a", self.m.gpu_slack(cards, [j_multi], None, 8, hist=self.w.hist)["bound"])
+
+    def test_press_write_failure_keeps_sampling(self):
+        # press.jsonl 写不进（这里换成目录）：这一轮的主机现状照常更新、准入用新数据；只记一次日志，5 分钟后再试，恢复后照常追加
+        self.counters(ops=1000, ms=8000)
+        self.w.sample([])
+        os.makedirs(self.w.p.press)
+        self.w.info = {"stale": True}
+        self.counters(ops=1100, ms=9000)
+        self.hosts.advance(self.m.PRESS_EVERY)
+        self.w.sample([])
+        self.assertNotIn("stale", self.w.info)
+        self.assertEqual(self.w.info["press"]["nfs"]["ms"], 10.0)
+        self.assertEqual(len(self.w.prows), 1)                              # 基线照常用这一段
+        t1 = self.w.plast["t"]
+        self.w.sample([])                                                   # 不到 5 分钟：不再试
+        self.assertEqual(self.w.plast["t"], t1)
+        self.hosts.advance(self.m.PRESS_EVERY)
+        self.w.sample([])                                                   # 5 分钟后再试，仍失败：日志只记一次
+        self.assertGreater(self.w.plast["t"], t1)
+        self.assertEqual(Path(self.w.p.log).read_text().count("press.jsonl 写不进"), 1)
+        os.rmdir(self.w.p.press)
+        self.hosts.advance(self.m.PRESS_EVERY)
+        self.w.sample([])                                                   # 恢复：照常追加
+        self.assertEqual(len(self.m.load_jsonl(self.w.p.press)), 1)
+        self.assertEqual(len(self.w.prows), 3)
+
     def test_hints_cpus_io_and_labmon_cpus(self):
         h = self.m.hints("python x.py --cpus=8 io=medium   # cpus=4 io=heavy")
         self.assertEqual((h["cpus"], h["io"]), (4.0, "heavy"))
@@ -1022,9 +1023,7 @@ class PressTest(UnitBase):
         for name, cmd in self.m.list_jobs(q):
             r = self.w.prep(self.m.new_req("queue", "c", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
             self.w.start(q, r, [])
-            t = time.time()
-            while not Path(q["state"], name + ".rc").exists() and time.time() - t < 10:
-                time.sleep(0.05)
+            self.assertTrue(wait_until(Path(q["state"], name + ".rc").exists), "任务没有写回退出码")
             Path(q["state"], "current").unlink()                         # 同 finish 收尾：start 见 current 还在就不放（#88）
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "abz"], ["1", "3", "1"])
         os.makedirs(self.m.SLOTS)
@@ -1049,9 +1048,7 @@ class PressTest(UnitBase):
             for name, cmd in self.m.list_jobs(q):
                 r = self.w.prep(self.m.new_req("queue", "t", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
                 self.w.start(q, r, [])
-                t = time.time()
-                while not Path(q["state"], name + ".rc").exists() and time.time() - t < 10:
-                    time.sleep(0.05)
+                self.assertTrue(wait_until(Path(q["state"], name + ".rc").exists), "任务没有写回退出码")
                 Path(q["state"], "current").unlink()
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "ab"], ["3 3 4 6", "1 8 4 6"])
 
@@ -1081,7 +1078,7 @@ class PressTest(UnitBase):
                 os.killpg(j["pid"], 9)
 
 
-class IoYieldTest(UnitBase):
+class IoYieldTest(UnitBase, MediumTest):
     """共享盘慢时让路（扫描、拷本地依赖推迟，最多推迟 IO_YIELD_MAX_S）与“读写拥塞嫌疑”事件（只记录、不拦）。时刻走夹具的时钟。"""
 
     NF = {"path": "/data", "addr": "192.0.2.7", "ms": 80.0, "ops": 5.0, "mib": 3.0, "base": 25.0, "n": 300, "need": 288, "floor": 20, "min_ops": 2}
@@ -1208,7 +1205,7 @@ class IoYieldTest(UnitBase):
         self.assertIn("80 ms/次（本机基线 25），5.0 次/秒", ev["msg"])        # 次数只用本机读到的这一份，不按容器数相加
 
 
-class ProjectDiskTest(UnitBase):
+class ProjectDiskTest(UnitBase, MediumTest):
     """共享盘按项目（#53）：登记了清单的项目根（本机与别的主机状态里的 storage.projects）连同父目录拆开，项目根下的一级目录各成一个单位；
     各主机的用量行里新结束的清单任务（成败都算）让它的项目目录提前重扫（disk_ends，取代 finish 里只认本机跑成功的 hint）。"""
 
@@ -1288,7 +1285,7 @@ class ProjectDiskTest(UnitBase):
         self.assertLess(self.w.disk.ix["units"][pa]["due"], far)
 
 
-class LocalDiskTest(UnitBase):
+class LocalDiskTest(UnitBase, MediumTest):
     """容器根盘开机以来的新写入（#149）：LocalDisk 在假根盘上扫（只进开机以后动过的目录、跳过 /proc 等、labmon 目录拆到各项目）、
     借来的主机只数借来以后的、labmon 之外的新写入变了 LOCAL_DRIFT 才提前重扫；rootfs_info 的可信判定与 /dev/shm；scan_local 的接线。
     df 用假的 statvfs（根盘 750 GiB 配额、宿主盘 3.5 TiB，已用 self.used）：真的会随跑测试这台机器的写入变。"""
@@ -1298,16 +1295,40 @@ class LocalDiskTest(UnitBase):
         self.used = 2 * 2 ** 30
         return {"LABMON_ROOTFS": str(self.root), "LABMON_LOCAL": str(self.root / "tmp" / "labmon")}
 
+    def setUp(self):
+        super().setUp()
+        # ctime 不能用 utime 设置。只在这份 worker 的扫描入口替换 ctime，保留真实目录、块数与硬链接。
+        self.ctimes = {}
+        disk_os = mock.Mock(wraps=os, scandir=self._scandir)
+        self.enterContext(mock.patch.object(self.m.disk, "os", disk_os))
+
+    def _scandir(self, path):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                stamp = self.ctimes.get(Path(entry.path))
+                if stamp is None:
+                    yield entry
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                attrs = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+                attrs["st_ctime"] = stamp
+                yield SimpleNamespace(path=entry.path, name=entry.name, is_dir=entry.is_dir,
+                                      stat=mock.Mock(return_value=SimpleNamespace(**attrs)))
+
     def put(self, rel, n):
         f = self.root / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"x" * n)
+        self.ctimes[f] = self.hosts.now()
+        for parent in f.parents:
+            if parent == self.root:
+                break
+            self.ctimes.setdefault(parent, self.hosts.now())
 
     def mark(self):
-        """一个与前后写入的 ctime 分得开的时刻。"""
-        time.sleep(0.05)
-        t = time.time()
-        time.sleep(0.05)
+        """把扫描分界放在两批写入之间。"""
+        t = self.hosts.advance(1)
+        self.hosts.advance(1)
         return t
 
     def df(self, host=3584):
@@ -1442,7 +1463,7 @@ class LocalDiskTest(UnitBase):
 
     def test_worker_wiring(self):
         # scan_local：根盘测得准、知道开机时刻时扫整个根盘，数开机以来的；借来的主机数借来以后的；测不准时 wrote 为 None
-        st = time.time() - 60
+        st = self.hosts.now() - 60
         self.put("root/w.bin", 8192)
         w = self.w
 
@@ -1458,13 +1479,10 @@ class LocalDiskTest(UnitBase):
         w.info = {"started": st, "rootfs": {"ok": True}}
         s = go()
         self.assertEqual((s["wrote"]["since"], s["wrote"]["n"], s["projects"]), (round(st), 1, {}))
-        # 借来的时刻取文件自己的 ctime 往前 0.1 秒，不靠 time.time() 与文件时刻的先后（文件时刻按内核粗时钟，可能早几毫秒，#70）；
-        # 写在一秒的后段：借来时刻四舍五入会进到下一秒、晚于文件，往下取整才数得到它
-        time.sleep(1.2)                                                                                 # w.bin 与借来时刻隔开一秒以上
-        while not 0.7 <= time.time() % 1 < 0.8:
-            time.sleep(0.01)
+        # 确定地写在一秒的后段，借来时刻四舍五入会晚于文件，向下取整才数得到它。
+        self.hosts.freeze(int(self.hosts.now()) + 2.75)
         self.put("root/ours.bin", 4096)
-        g = (self.root / "root" / "ours.bin").stat().st_ctime - 0.1
+        g = self.hosts.now() - 0.1
         w.ovr = [{"kind": "guest", "target": None, "t": g}]
         s = go()
         self.assertEqual((s["wrote"]["since"], s["wrote"]["n"]), (int(g), 1))                         # 借来以前的 w.bin 不算，借来之后的 ours.bin 算
@@ -1474,7 +1492,7 @@ class LocalDiskTest(UnitBase):
         self.assertIsNone(go()["wrote"])
 
 
-class ScanTimingTest(UnitBase):
+class ScanTimingTest(UnitBase, MediumTest):
     """扫描的节奏（#153）：耗时按扫描本身记（不是主循环的一拍）、做完一件不等下一拍就接着下一件（Worker.scan_chain）、
     一件接一件时合起来照样守限速、共享盘慢时照样让路、接连做的时候索引不每件都写。共享盘 Disk 与本地盘 LocalDisk 各测一遍。"""
 
@@ -1520,18 +1538,20 @@ class ScanTimingTest(UnitBase):
     def test_pace_across_jobs(self):
         # 一件接一件的小活（每件不满 20 次）合起来也守每秒 iops 次；闲下来再开始时从头算，闲着的时间不攒成一阵猛扫
         rate = {}
-        t0 = time.monotonic()
+        # Pace 向 worker 时钟申请等待时直接推进，检查跨任务累计的限速额度。
+        self.hosts.clock.sleep = self.hosts.advance
+        t0 = self.hosts.now()
         for _ in range(10):
             p = self.m.Pace(200, None, rate)
             for _ in range(5):
                 p()
-        self.assertGreaterEqual(time.monotonic() - t0, 0.15)            # 50 次、每秒 200 次：约 0.2 秒（第一批 20 次不等）
-        time.sleep(0.5)
-        t0 = time.monotonic()
+        self.assertGreaterEqual(self.hosts.now() - t0, 0.15)            # 50 次、每秒 200 次：约 0.2 秒（第一批 20 次不等）
+        self.hosts.advance(0.5)
+        t0 = self.hosts.now()
         p = self.m.Pace(200, None, rate)
         for _ in range(40):
             p()
-        self.assertGreaterEqual(time.monotonic() - t0, 0.08)            # 闲了 0.5 秒：不攒下 100 次的额度
+        self.assertGreaterEqual(self.hosts.now() - t0, 0.08)            # 闲了 0.5 秒：不攒下 100 次的额度
         p = self.m.Pace(200, 1e-9, dict(rate))                          # 超时拆开按这一件自己的次数：不满 20 次的不超时
         for _ in range(15):
             p()
@@ -1615,7 +1635,7 @@ class ScanTimingTest(UnitBase):
         self.assertTrue(all(r.get("b") is not None for r in ix["units"].values()))
 
 
-class RamPeakStabilityTest(UnitBase):
+class RamPeakStabilityTest(UnitBase, SmallTest):
     """#873：measure() 维护 ram_pk0 / ram_peak_t / ram_peak_ref、缓慢爬升防早缩与 SIGSTOP 挂起顺延。"""
 
     def test_measure_ram_peak_tracking_slow_climb_and_sigstop(self):

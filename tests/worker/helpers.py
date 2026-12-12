@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -16,6 +17,18 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import WORKER, Hosts, gate, release, worker_env  # noqa: E402
+
+
+def wait_until(condition, timeout=10.0, *, interval=0.05):
+    """等真实进程或文件状态变化，成功立即返回，超时由调用处给出具体断言。"""
+    deadline = time.monotonic() + timeout
+    poll = threading.Event()
+    while not condition():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        poll.wait(min(interval, remaining))
+    return True
 
 
 def gpu_info(
@@ -111,14 +124,16 @@ class WorkerBase(unittest.TestCase):
         # 停在闸门上的任务（worker 的孙进程，worker 退出后照跑）先放走，再删目录：它们退出时收尾会往状态目录写 .rc，
         # 和删目录撞上就报 “Directory not empty”（#185 同一类，CI 上 test_exclusive_gpu_takes_free_card 撞到过）。删不掉就等它写完再删
         shutil.rmtree(self.d / "gates", ignore_errors=True)
-        for i in range(50):
+
+        def cleanup():
             try:
                 self.tmp.cleanup()
-                break
             except OSError:
-                if i == 49:
-                    raise
-                time.sleep(0.1)
+                return False
+            return True
+
+        if not wait_until(cleanup, timeout=5):
+            self.tmp.cleanup()  # 最后一次保留原始异常
 
     def w(self, *args):
         return subprocess.run([sys.executable, str(WORKER), *args, "--host", "t"], env=self.env,
@@ -159,12 +174,14 @@ class WorkerBase(unittest.TestCase):
         return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
 
     def until(self, cond, timeout=15):
-        t = time.time()
-        while time.time() - t < timeout:
-            if cond():
-                return True
-            time.sleep(0.1)
-        self.fail("等待超时")
+        self.assertTrue(wait_until(cond, timeout), "等待超时")
+        return True
+
+    def wait_ticks(self, count=1):
+        """以 worker 写出的状态时间确认已跨过指定拍数。"""
+        self.until(lambda: self.status().get("t"))
+        target = self.status()["t"] + count * float(self.env["LABMON_TICK"])
+        self.until(lambda: self.status().get("t", 0) >= target)
 
 
 class UnitBase(unittest.TestCase):
@@ -185,6 +202,11 @@ class UnitBase(unittest.TestCase):
     def tearDown(self):
         self.hosts.close()                        # tick 真放行的任务还在写状态目录时删不掉（#185）
         self.tmp.cleanup()
+
+    def wait_exit(self, w, name):
+        """等已放行任务真正退出，后续 tick 再收尾。"""
+        job = next(j for j in w.running.values() if j["name"] == name)
+        self.assertTrue(wait_until(lambda: job["pid"] and not w.alive_job(job), 20), f"{name} 没退出")
 
     def req(self, **kw):
         """一次单元申请（缺省不用卡），与 tick 一样经 new_req 拼、prep 补全（est、held、stall、since、dur、charge）；kw 覆盖字段。"""

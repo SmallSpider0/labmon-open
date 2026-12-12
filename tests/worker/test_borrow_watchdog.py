@@ -18,11 +18,12 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from fixtures import WORKER, Hosts, load_worker, skip_on_windows, worker_env  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class GuestTest(UnitBase):
+class GuestTest(UnitBase, SmallTest):
     """借来的主机（guest 指令）：给对方留的量、对方超出预留、整台不放、快撞上限、被挤掉、内核杀了对方的进程。用假 cgroup。"""
 
     KEEP = {"vram": 8, "ram": 16, "cpu": 4}
@@ -263,6 +264,9 @@ class GuestTest(UnitBase):
         self.w.guest_scan(t + 70 + self.m.GUEST_QUIET_S)
         self.assertEqual((self.w.back, self.w.back_last, self.w.guest_block()), ({}, {}, None))
 
+        self._assert_guest_cpu_headroom(t)
+
+    def _assert_guest_cpu_headroom(self, t):
         # 3. 整机 CPU 紧张（cpu_used = 13.5 / 16 = 84.4% >= 80%）：对方仅 2.2 核（超基线 2.0 但在滞回带内），首轮硬底线即触发
         self.w.info["cpu_used"] = 13.5
         self.w.other = {"vram": {}, "ram": 2.0, "cpu": 2.2, "ka": {}, "gid": {}, "ka_cpu": 0.0}
@@ -420,7 +424,7 @@ class GuestTest(UnitBase):
         self.assertEqual((self.w.hit, len(self.events("owner_oom"))), (round(t + 1), 1))
 
 
-class VoidTest(UnitBase):
+class VoidTest(UnitBase, SmallTest):
     """外来进程与作废：独占任务会被谁打扰（intruders），运行中连着两轮被打扰就作废（void_check → void_job），停下重排的记录（note_stop）。"""
 
     def gp(self, owner, uuid, hpid=7, job=None):
@@ -475,7 +479,7 @@ class VoidTest(UnitBase):
         self.assertEqual([(v["name"], v["how"]) for v in self.w.voided], [("h", "void"), ("n", "squeeze")])
 
 
-class BorrowEvacTest(unittest.TestCase):
+class BorrowEvacTest(SmallTest):
     """#333：借用机持续 guest_block / GPU back 纳入推演、热重启恢复 back_since、受阻关键上游豁免 waiters 拦截。"""
 
     def setUp(self):
@@ -573,7 +577,7 @@ class BorrowEvacTest(unittest.TestCase):
 
 
 @skip_on_windows("依赖 POSIX bash 看门狗与 fcntl.flock")
-class WatchdogTest(unittest.TestCase):
+class WatchdogTest(LargeTest):
     """保活看门狗：用假 /proc 认谁会把保活又拉起来；暂停、恢复用真的 sleep 进程试。"""
 
     def setUp(self):
