@@ -733,68 +733,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             continue
         hcaps = host_caps(h)
         if hcaps.link == "push":
-            # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step，掉线与云盘统一归并到 host_down / disk_low（#715）
-            online = bool(p and p.get("online"))
-            released = (not online) and bool(p and p.get("released"))
-            release_reason = p.get("release_reason") if released else None
-            grace_until = p.get("grace_until") if (p and online) else None
-            hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
-                  "released": released, "release_reason": release_reason,
-                  "grace_until": grace_until,
-                  "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
-                  "handover_until": p.get("handover_until") if (p and online) else None,
-                  "want_stop": bool(p.get("want_stop")) if (p and online) else False,
-                  "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
-                  "instance_id": p.get("instance_id") if p else None,
-                  "started_at": p.get("started_at") if p else None,
-                  "ttl_end": (p.get("ttl_end") if p.get("ttl_end") is not None else EP.ttl_end(p.get("started_at"))) if (p and online) else None,
-                  "down_at": p.get("down_at") if (p and not online) else None,
-                  "accel": p.get("accel") if p else None,
-                  "spec": p.get("spec") if p else None,      # 规格（#677，ephemeral.spec_of）：页面经 common.js ephemeralSpec 分组
-                  "cu_rate": p.get("cu_rate") if p else None}
-            if p and p.get("running_n") is not None:
-                hd["running_n"] = int(p["running_n"])
-            if p and p.get("age") is not None:
-                hd["age"] = p["age"]
-            raw_by_host[h["id"]] = p
-            rec = {"t": t, "host": h["id"], "ok": online}
-            if p:
-                gp = p.get("gpu") or []
-                cg = p.get("cgroup") or {}
-                hd.update(gpus=gp, gpu_procs=[], cgroup=cg, loadavg=None)
-                bi = {b["i"]: b for b in busy.get(h["id"]) or []}
-                if bi:
-                    hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]
-                if online:
-                    if any(b.get("m10") is not None for b in bi.values()):
-                        rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
-                    rec.update(util=[g.get("util") for g in gp],
-                               mem=[g.get("mem_used") for g in gp], ram=cg.get("mem_rss"))
-                    cpu_pct = p.get("cpu_pct")
-                    cpu_cnt = p.get("cpu_count")
-                    if cpu_pct is not None:
-                        rec["cpu_pct"] = round(min(100.0, max(0.0, float(cpu_pct))), 1)
-                        used_c = round(rec["cpu_pct"] / 100.0 * cpu_cnt, 2) if cpu_cnt else None
-                        hd["cpu"] = {"used": used_c, "quota": float(cpu_cnt) if cpu_cnt else None,
-                                     "cpus": (int(cpu_cnt) if cpu_cnt == int(cpu_cnt) else round(float(cpu_cnt), 4)) if cpu_cnt else None,
-                                     "pct": rec["cpu_pct"]}
-                        hd["cpu_pct"] = rec["cpu_pct"]
-                hd["mounts"] = []
-                for s in p.get("storage") or []:
-                    tot_gb = float(s.get("total_gb") or 0.0)
-                    av_gb = float(s.get("avail_gb") or 0.0)
-                    kind = s.get("kind") or "local"
-                    min_gb = EP.CLOUD_LOW_GB if kind == "cloud" else None
-                    md = {"path": s["path"], "label": s.get("label") or s["path"], "kind": kind,
-                          "total_gb": tot_gb, "avail_gb": av_gb,
-                          "used_pct": max(0.0, min(100.0, (1.0 - av_gb / tot_gb) * 100.0)) if tot_gb > 0 else None,
-                          "min_gb": min_gb}
-                    hd["mounts"].append(md)
-                    if online:
-                        rec.setdefault("disk", {})[md["path"]] = round(av_gb, 2)
-                        if kind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
-                            alerts.append(disk_low_alert(hcaps, h["id"], h["label"], md["path"], md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
-                hd["checks"] = []
+            hd, rec, online = _push_host_sample(h, hcaps, p, err, busy, alerts, raw_by_host, t)
             if online:
                 if new_rows is not None and _should_persist_hist(
                     hist, rec, cfg["interval"],
@@ -821,40 +760,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if not (p is None and bop):
             if link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t) == "down":
                 hs["down"] = err
-        hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
-        if hcaps.source == "ephemeral":
-            hd.update({
-                "ephemeral": True,
-                "transport": "agent",
-                "mode": "agent",
-                "project": h.get("project"),
-                "instance_id": h.get("instance_id"),
-                "started_at": h.get("started_at"),
-                "ttl_end": h.get("ttl_end") if h.get("ttl_end") is not None else EP.ttl_end(h.get("started_at")),
-                "accel": h.get("accel"),
-                "spec": h.get("spec"),
-                "cu_rate": h.get("cu_rate"),
-                "released": False,
-                "release_reason": None,
-                "grace_until": h.get("grace_until"),
-                "phase": h.get("phase"),
-                "handover_until": h.get("handover_until"),
-                "artifact_dir": h.get("artifact_dir"),
-                "want_stop": bool(h.get("want_stop")),
-            })
-        if bop:
-            ov = FO.op_view(bop["kind"], admin=owner_admin)
-            hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
-        if h.get("out_of_scope"):
-            hd["out_of_scope"] = True
-        le = (w_hosts.get(h["id"]) or {}).get("lease_end")
-        if le is None and h.get("lease_until"):
-            le = lease_end(None, None, h.get("lease_until"))
-        if le is not None:
-            hd["lease_end"] = le
-        hp = host_pool(h["id"], pm) if pm else None
-        if hp and _owner_can_see_pool(cfg["id"], hp["id"], pm):
-            hd["pool_id"], hd["pool_label"] = hp["id"], hp["label"]
+        hd, le = _probe_host_card(h, hcaps, p, err, lent, bop, owner_admin, w_hosts, pm, cfg)
         if p is None:
             p = load_json(last_path, None)            # 显示上一次的数据，并标明过期
             hd["stale"] = p is not None
@@ -870,89 +776,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 alerts.append(exp_a)
         rec = {"t": t, "host": h["id"], "ok": hd["ok"]}
         if p:
-            gp = [dict(g) for g in (p.get("gpu") or [])]
-            we = w_hosts.get(h["id"])
-            wst = we.get("status") if we and we.get("worker_up") else None
-            if wst:
-                wg_list = (wst.get("info") or {}).get("gpus") or []
-                ru = set((wst.get("room") or {}).get("unacct") or ())
-                if not gp and wg_list:
-                    # 无 nvidia-smi 的主机（如 Apple Silicon MPS）：直接由 worker 状态补出逻辑 GPU 列表
-                    gp = [{
-                        "index": wg.get("i", idx),
-                        "name": wg.get("name") or "",
-                        "util": wg.get("util"),
-                        "mem_used": wg.get("used"),
-                        "mem_total": wg.get("total"),
-                        "temp": None,
-                        "power": None,
-                        "power_limit": None,
-                        **({"backend": wg["backend"]} if wg.get("backend") else {}),
-                        **({"unacct_mb": wg["unacct_mb"]} if wg.get("unacct_mb") else {}),
-                        **({"unacct_paused": True} if wg.get("uuid") in ru else {}),
-                    } for idx, wg in enumerate(wg_list)]
-                elif gp:
-                    wgs = {g.get("i"): g for g in wg_list}
-                    for g in gp:
-                        wg = wgs.get(g.get("index"))
-                        if wg:
-                            if wg.get("backend"):
-                                g["backend"] = wg["backend"]
-                            if wg.get("unacct_mb"):
-                                g["unacct_mb"] = wg["unacct_mb"]
-                            if wg.get("uuid") in ru:
-                                g["unacct_paused"] = True
-            cg = p.get("cgroup") or {}
-            hd.update(gpus=gp, gpu_procs=p.get("gpu_procs") or [], cgroup=cg, loadavg=p.get("loadavg"))
-            bi = {b["i"]: b for b in busy.get(h["id"]) or []}
-            if bi:
-                hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]     # 与 gpus 一一对应；页面上 utilText 出字
-            if hd["ok"]:
-                if any(b.get("m10") is not None for b in bi.values()):   # 各卡近 10 分钟的吃满程度（worker 刚起、样本不够时没有）：时间线主机行的浅底、利用率小图、每小时平均与 gpu_idle 都按它
-                    rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
-                rec.update(util=[g.get("util") for g in gp], mem=[g.get("mem_used") for g in gp],
-                           cpu_ns=cg.get("cpu_usage_ns"), cpu_quota=cg.get("cpu_quota"), ram=cg.get("mem_rss"))
-                prev = next((x for x in reversed(hist) if x.get("host") == h["id"] and x.get("cpu_ns")), None)
-                cpu = _host_cpu(cg, prev, t, w_hosts.get(h["id"]))
-                if cpu:
-                    hd["cpu"] = cpu
-                    if cpu.get("pct") is not None:
-                        rec["cpu_pct"] = cpu["pct"]
-            hd["cpu_pct"] = rec.get("cpu_pct")
-            # 磁盘
-            hd["mounts"] = []
-            for m in h["mounts"]:
-                d = (p.get("mounts") or {}).get(m["path"])
-                if not d:
-                    continue
-                md = {"path": m["path"], "label": m["label"], "total_gb": d["total"] / GIB, "avail_gb": d["avail"] / GIB,          # 探针给字节；页面与告警一律 GiB
-                      "used_pct": d["used"] / d["total"] * 100 if d["total"] else None, "min_gb": m.get("min_gb")}
-                hd["mounts"].append(md)
-                if hd["ok"]:
-                    rec.setdefault("disk", {})[m["path"]] = round(md["avail_gb"], 2)
-                if hd["ok"] and ((m.get("min_gb") is not None and md["avail_gb"] < m["min_gb"]) or
-                                 (m.get("max_used_pct") is not None and (md["used_pct"] or 0) > m["max_used_pct"])):
-                    alerts.append(disk_low_alert(hcaps, h["id"], h["label"], m["path"], m["label"], md["avail_gb"], min_gb=m.get("min_gb")))
-            if hcaps.source == "ephemeral":
-                seen_mp = {m["path"] for m in hd["mounts"]}
-                for s in h.get("storage") or []:
-                    sp = s.get("path")
-                    if not sp or sp in seen_mp:
-                        continue
-                    seen_mp.add(sp)
-                    tot_gb = float(s.get("total_gb") or 0.0)
-                    av_gb = float(s.get("avail_gb") or 0.0)
-                    skind = s.get("kind") or "local"
-                    min_gb = EP.CLOUD_LOW_GB if skind == "cloud" else None
-                    md = {"path": sp, "label": s.get("label") or sp, "kind": skind,
-                          "total_gb": tot_gb, "avail_gb": av_gb,
-                          "used_pct": max(0.0, min(100.0, (1.0 - av_gb / tot_gb) * 100.0)) if tot_gb > 0 else None,
-                          "min_gb": min_gb}
-                    hd["mounts"].append(md)
-                    if hd["ok"]:
-                        rec.setdefault("disk", {})[sp] = round(av_gb, 2)
-                        if skind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
-                            alerts.append(disk_low_alert(hcaps, h["id"], h["label"], sp, md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
+            _probe_resources(h, p, hd, rec, w_hosts, busy, hist, t)
+            _probe_mounts(h, hcaps, p, hd, rec, alerts)
             # 自定义检查
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
@@ -960,25 +785,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
             new_rows.append(rec)
         hist.append(rec)
-        # 透传脱敏运行态摘要（纯布尔/数字，绝不含他人任务名或路径，#690 U3a / #723），供项目页 hostState() 与工作台 100% 等价
-        we_state = w_hosts.get(h["id"])
-        if hd["ok"] and isinstance(we_state, dict) and not we_state.get("error") and not we_state.get("lan_off"):
-            hd["worker_up"] = bool(we_state.get("worker_up"))
-            if we_state.get("worker_slow"):
-                hd["worker_slow"] = True
-            if we_state.get("age") is not None:
-                hd["age"] = we_state["age"]
-            if we_state.get("status") is None and not we_state.get("worker_up") and not we_state.get("worker_slow"):
-                hd["worker_none"] = True
-            wst_s = we_state.get("status") if we_state.get("worker_up") and isinstance(we_state.get("status"), dict) else None
-            if wst_s is not None:
-                hd["running_n"] = len(wst_s.get("running") or []) + len(wst_s.get("external") or [])
-                if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (wst_s.get("overrides") or [])):
-                    hd["draining"] = True
-                if (wst_s.get("gate") or {}).get("on"):
-                    hd["mem_gate"] = True
-                if (wst_s.get("disk_gate") or {}).get("on") or ((we_state.get("work_disk") or {}).get("disk_gate") or {}).get("on"):
-                    hd["disk_gate"] = True
+        _attach_worker_summary(h, hd, w_hosts)
         _src_h = {**h, **({"borrow": hd["borrow"]} if hd.get("borrow") else {}), **({"lease_end": hd["lease_end"]} if "lease_end" in hd else {})}
         CP.attach_caps(
             hd,
@@ -989,6 +796,225 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         )
         snap["hosts"].append(hd)
     return raw_by_host
+
+
+def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, busy: dict, alerts: list,
+                      raw_by_host: dict, t: float) -> tuple[dict, dict, bool]:
+    # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step，掉线与云盘统一归并到 host_down / disk_low（#715）
+    online = bool(p and p.get("online"))
+    released = (not online) and bool(p and p.get("released"))
+    release_reason = p.get("release_reason") if released else None
+    grace_until = p.get("grace_until") if (p and online) else None
+    hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
+          "released": released, "release_reason": release_reason,
+          "grace_until": grace_until,
+          "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
+          "handover_until": p.get("handover_until") if (p and online) else None,
+          "want_stop": bool(p.get("want_stop")) if (p and online) else False,
+          "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
+          "instance_id": p.get("instance_id") if p else None,
+          "started_at": p.get("started_at") if p else None,
+          "ttl_end": (p.get("ttl_end") if p.get("ttl_end") is not None else EP.ttl_end(p.get("started_at"))) if (p and online) else None,
+          "down_at": p.get("down_at") if (p and not online) else None,
+          "accel": p.get("accel") if p else None,
+          "spec": p.get("spec") if p else None,      # 规格（#677，ephemeral.spec_of）：页面经 common.js ephemeralSpec 分组
+          "cu_rate": p.get("cu_rate") if p else None}
+    if p and p.get("running_n") is not None:
+        hd["running_n"] = int(p["running_n"])
+    if p and p.get("age") is not None:
+        hd["age"] = p["age"]
+    raw_by_host[h["id"]] = p
+    rec = {"t": t, "host": h["id"], "ok": online}
+    if p:
+        gp = p.get("gpu") or []
+        cg = p.get("cgroup") or {}
+        hd.update(gpus=gp, gpu_procs=[], cgroup=cg, loadavg=None)
+        bi = {b["i"]: b for b in busy.get(h["id"]) or []}
+        if bi:
+            hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]
+        if online:
+            if any(b.get("m10") is not None for b in bi.values()):
+                rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
+            rec.update(util=[g.get("util") for g in gp],
+                       mem=[g.get("mem_used") for g in gp], ram=cg.get("mem_rss"))
+            cpu_pct = p.get("cpu_pct")
+            cpu_cnt = p.get("cpu_count")
+            if cpu_pct is not None:
+                rec["cpu_pct"] = round(min(100.0, max(0.0, float(cpu_pct))), 1)
+                used_c = round(rec["cpu_pct"] / 100.0 * cpu_cnt, 2) if cpu_cnt else None
+                hd["cpu"] = {"used": used_c, "quota": float(cpu_cnt) if cpu_cnt else None,
+                             "cpus": (int(cpu_cnt) if cpu_cnt == int(cpu_cnt) else round(float(cpu_cnt), 4)) if cpu_cnt else None,
+                             "pct": rec["cpu_pct"]}
+                hd["cpu_pct"] = rec["cpu_pct"]
+        hd["mounts"] = []
+        for s in p.get("storage") or []:
+            tot_gb = float(s.get("total_gb") or 0.0)
+            av_gb = float(s.get("avail_gb") or 0.0)
+            kind = s.get("kind") or "local"
+            min_gb = EP.CLOUD_LOW_GB if kind == "cloud" else None
+            md = {"path": s["path"], "label": s.get("label") or s["path"], "kind": kind,
+                  "total_gb": tot_gb, "avail_gb": av_gb,
+                  "used_pct": max(0.0, min(100.0, (1.0 - av_gb / tot_gb) * 100.0)) if tot_gb > 0 else None,
+                  "min_gb": min_gb}
+            hd["mounts"].append(md)
+            if online:
+                rec.setdefault("disk", {})[md["path"]] = round(av_gb, 2)
+                if kind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
+                    alerts.append(disk_low_alert(hcaps, h["id"], h["label"], md["path"], md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
+        hd["checks"] = []
+    return hd, rec, online
+
+
+def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, lent: dict, bop: dict | None,
+                     owner_admin: bool, w_hosts: dict, pm: dict, cfg: dict) -> tuple[dict, float | None]:
+    """先按本轮探针结果标注连通状态、借用、平台操作、租期与可见的池信息，再由调用方回退到上次采样。"""
+    hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
+    if hcaps.source == "ephemeral":
+        hd.update({
+            "ephemeral": True,
+            "transport": "agent",
+            "mode": "agent",
+            "project": h.get("project"),
+            "instance_id": h.get("instance_id"),
+            "started_at": h.get("started_at"),
+            "ttl_end": h.get("ttl_end") if h.get("ttl_end") is not None else EP.ttl_end(h.get("started_at")),
+            "accel": h.get("accel"),
+            "spec": h.get("spec"),
+            "cu_rate": h.get("cu_rate"),
+            "released": False,
+            "release_reason": None,
+            "grace_until": h.get("grace_until"),
+            "phase": h.get("phase"),
+            "handover_until": h.get("handover_until"),
+            "artifact_dir": h.get("artifact_dir"),
+            "want_stop": bool(h.get("want_stop")),
+        })
+    if bop:
+        ov = FO.op_view(bop["kind"], admin=owner_admin)
+        hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
+    if h.get("out_of_scope"):
+        hd["out_of_scope"] = True
+    le = (w_hosts.get(h["id"]) or {}).get("lease_end")
+    if le is None and h.get("lease_until"):
+        le = lease_end(None, None, h.get("lease_until"))
+    if le is not None:
+        hd["lease_end"] = le
+    hp = host_pool(h["id"], pm) if pm else None
+    if hp and _owner_can_see_pool(cfg["id"], hp["id"], pm):
+        hd["pool_id"], hd["pool_label"] = hp["id"], hp["label"]
+    return hd, le
+
+
+def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy: dict, hist: list, t: float) -> None:
+    """用 worker 补齐探针的 GPU 信息，仅将本轮有效的资源采样写入历史记录。"""
+    gp = [dict(g) for g in (p.get("gpu") or [])]
+    we = w_hosts.get(h["id"])
+    wst = we.get("status") if we and we.get("worker_up") else None
+    if wst:
+        wg_list = (wst.get("info") or {}).get("gpus") or []
+        ru = set((wst.get("room") or {}).get("unacct") or ())
+        if not gp and wg_list:
+            # 无 nvidia-smi 的主机（如 Apple Silicon MPS）：直接由 worker 状态补出逻辑 GPU 列表
+            gp = [{
+                "index": wg.get("i", idx),
+                "name": wg.get("name") or "",
+                "util": wg.get("util"),
+                "mem_used": wg.get("used"),
+                "mem_total": wg.get("total"),
+                "temp": None,
+                "power": None,
+                "power_limit": None,
+                **({"backend": wg["backend"]} if wg.get("backend") else {}),
+                **({"unacct_mb": wg["unacct_mb"]} if wg.get("unacct_mb") else {}),
+                **({"unacct_paused": True} if wg.get("uuid") in ru else {}),
+            } for idx, wg in enumerate(wg_list)]
+        elif gp:
+            wgs = {g.get("i"): g for g in wg_list}
+            for g in gp:
+                wg = wgs.get(g.get("index"))
+                if wg:
+                    if wg.get("backend"):
+                        g["backend"] = wg["backend"]
+                    if wg.get("unacct_mb"):
+                        g["unacct_mb"] = wg["unacct_mb"]
+                    if wg.get("uuid") in ru:
+                        g["unacct_paused"] = True
+    cg = p.get("cgroup") or {}
+    hd.update(gpus=gp, gpu_procs=p.get("gpu_procs") or [], cgroup=cg, loadavg=p.get("loadavg"))
+    bi = {b["i"]: b for b in busy.get(h["id"]) or []}
+    if bi:
+        hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]     # 与 gpus 一一对应；页面上 utilText 出字
+    if hd["ok"]:
+        if any(b.get("m10") is not None for b in bi.values()):   # 各卡近 10 分钟的吃满程度（worker 刚起、样本不够时没有）：时间线主机行的浅底、利用率小图、每小时平均与 gpu_idle 都按它
+            rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
+        rec.update(util=[g.get("util") for g in gp], mem=[g.get("mem_used") for g in gp],
+                   cpu_ns=cg.get("cpu_usage_ns"), cpu_quota=cg.get("cpu_quota"), ram=cg.get("mem_rss"))
+        prev = next((x for x in reversed(hist) if x.get("host") == h["id"] and x.get("cpu_ns")), None)
+        cpu = _host_cpu(cg, prev, t, w_hosts.get(h["id"]))
+        if cpu:
+            hd["cpu"] = cpu
+            if cpu.get("pct") is not None:
+                rec["cpu_pct"] = cpu["pct"]
+    hd["cpu_pct"] = rec.get("cpu_pct")
+
+
+def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts: list) -> None:
+    """汇总探针挂载点和临时主机补报的存储，记录可用空间并检查余量。"""
+    hd["mounts"] = []
+    for m in h["mounts"]:
+        d = (p.get("mounts") or {}).get(m["path"])
+        if not d:
+            continue
+        md = {"path": m["path"], "label": m["label"], "total_gb": d["total"] / GIB, "avail_gb": d["avail"] / GIB,          # 探针给字节；页面与告警一律 GiB
+              "used_pct": d["used"] / d["total"] * 100 if d["total"] else None, "min_gb": m.get("min_gb")}
+        hd["mounts"].append(md)
+        if hd["ok"]:
+            rec.setdefault("disk", {})[m["path"]] = round(md["avail_gb"], 2)
+        if hd["ok"] and ((m.get("min_gb") is not None and md["avail_gb"] < m["min_gb"]) or
+                         (m.get("max_used_pct") is not None and (md["used_pct"] or 0) > m["max_used_pct"])):
+            alerts.append(disk_low_alert(hcaps, h["id"], h["label"], m["path"], m["label"], md["avail_gb"], min_gb=m.get("min_gb")))
+    if hcaps.source == "ephemeral":
+        seen_mp = {m["path"] for m in hd["mounts"]}
+        for s in h.get("storage") or []:
+            sp = s.get("path")
+            if not sp or sp in seen_mp:
+                continue
+            seen_mp.add(sp)
+            tot_gb = float(s.get("total_gb") or 0.0)
+            av_gb = float(s.get("avail_gb") or 0.0)
+            skind = s.get("kind") or "local"
+            min_gb = EP.CLOUD_LOW_GB if skind == "cloud" else None
+            md = {"path": sp, "label": s.get("label") or sp, "kind": skind,
+                  "total_gb": tot_gb, "avail_gb": av_gb,
+                  "used_pct": max(0.0, min(100.0, (1.0 - av_gb / tot_gb) * 100.0)) if tot_gb > 0 else None,
+                  "min_gb": min_gb}
+            hd["mounts"].append(md)
+            if hd["ok"]:
+                rec.setdefault("disk", {})[sp] = round(av_gb, 2)
+                if skind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
+                    alerts.append(disk_low_alert(hcaps, h["id"], h["label"], sp, md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
+
+
+def _attach_worker_summary(h: dict, hd: dict, w_hosts: dict) -> None:
+    # 透传脱敏运行态摘要（纯布尔/数字，绝不含他人任务名或路径，#690 U3a / #723），供项目页 hostState() 与工作台 100% 等价
+    we_state = w_hosts.get(h["id"])
+    if hd["ok"] and isinstance(we_state, dict) and not we_state.get("error") and not we_state.get("lan_off"):
+        hd["worker_up"] = bool(we_state.get("worker_up"))
+        if we_state.get("worker_slow"):
+            hd["worker_slow"] = True
+        if we_state.get("age") is not None:
+            hd["age"] = we_state["age"]
+        if we_state.get("status") is None and not we_state.get("worker_up") and not we_state.get("worker_slow"):
+            hd["worker_none"] = True
+        wst_s = we_state.get("status") if we_state.get("worker_up") and isinstance(we_state.get("status"), dict) else None
+        if wst_s is not None:
+            hd["running_n"] = len(wst_s.get("running") or []) + len(wst_s.get("external") or [])
+            if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (wst_s.get("overrides") or [])):
+                hd["draining"] = True
+            if (wst_s.get("gate") or {}).get("on"):
+                hd["mem_gate"] = True
+            if (wst_s.get("disk_gate") or {}).get("on") or ((we_state.get("work_disk") or {}).get("disk_gate") or {}).get("on"):
+                hd["disk_gate"] = True
 
 
 HISTORY_WINDOW_S = 24 * 3600
@@ -1607,42 +1633,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     sv = _shared_view(q, work["wst"], t, regs=work.get("regs"), project=cfg["id"],
                       pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
-        paused = bool(lane.get("paused"))
-        lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
-                    waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
-                    head=None if paused else sv["head"], bad={} if paused else sv["bad"],
-                    cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
-        if sv.get("consumer_spans"):
-            lane["consumer_spans"] = sv["consumer_spans"]
-        if not paused and sv.get("eta_reasons"):
-            lane["eta_reasons"] = sv["eta_reasons"]
-        else:
-            lane.pop("eta_reasons", None)
-        if not paused and sv.get("eta_hi") is not None:
-            lane["eta_hi"] = sv["eta_hi"]
-        else:
-            lane.pop("eta_hi", None)
-        if not paused and sv["cycles"]:
-            lane["cycles"] = sv["cycles"]
-        else:
-            lane.pop("cycles", None)
-        if not paused and sv.get("win_deadlock"):
-            lane["win_deadlock"] = True
-        else:
-            lane.pop("win_deadlock", None)
-        if not paused and sv.get("active_wait") and sv.get("dep") in DEAD_DEPS:
-            lane["active_wait"] = True
-        else:
-            lane.pop("active_wait", None)
-        if not paused and sv.get("bad_deps"):
-            work.setdefault("bad_deps", {})[q["id"]] = sv["bad_deps"]
-        nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
-        if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
-            lane.update(managed=True, waiting=None if lane.get("paused") else nm)
-        for j in jobs:
-            j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
-            if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
-                j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
+        _apply_shared_view(q, lane, jobs, sv, cfg, work)
     else:
         wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
         if not lane.get("paused") and wk_bd:
@@ -1707,6 +1698,46 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
 
 
+def _apply_shared_view(q: dict, lane: dict, jobs: list, sv: dict, cfg: dict, work: dict) -> None:
+    """把池内合并的等待与推演结果写回共享车道和各任务。"""
+    paused = bool(lane.get("paused"))
+    lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
+                waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
+                head=None if paused else sv["head"], bad={} if paused else sv["bad"],
+                cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
+    if sv.get("consumer_spans"):
+        lane["consumer_spans"] = sv["consumer_spans"]
+    if not paused and sv.get("eta_reasons"):
+        lane["eta_reasons"] = sv["eta_reasons"]
+    else:
+        lane.pop("eta_reasons", None)
+    if not paused and sv.get("eta_hi") is not None:
+        lane["eta_hi"] = sv["eta_hi"]
+    else:
+        lane.pop("eta_hi", None)
+    if not paused and sv["cycles"]:
+        lane["cycles"] = sv["cycles"]
+    else:
+        lane.pop("cycles", None)
+    if not paused and sv.get("win_deadlock"):
+        lane["win_deadlock"] = True
+    else:
+        lane.pop("win_deadlock", None)
+    if not paused and sv.get("active_wait") and sv.get("dep") in DEAD_DEPS:
+        lane["active_wait"] = True
+    else:
+        lane.pop("active_wait", None)
+    if not paused and sv.get("bad_deps"):
+        work.setdefault("bad_deps", {})[q["id"]] = sv["bad_deps"]
+    nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
+    if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
+        lane.update(managed=True, waiting=None if lane.get("paused") else nm)
+    for j in jobs:
+        j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
+        if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
+            j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
+
+
 def _lane_supports(ln: dict, hcfg: dict, snap_hosts: dict[str, dict], feature: str) -> tuple[bool, str]:
     """判断快照车道所属主机是否支持某项能力（统一走 caps.supports，避免绕过能力表的手写判断，#869）。"""
     hid = str(ln.get("host") or "")
@@ -1739,26 +1770,7 @@ def _dep_stall_retry_plan(
     from . import waits as WT                    # waits 经 overview 在上层 import 本模块，这里延迟 import
 
     pid = cfg["id"]
-    if bad_deps:
-        scan_names = {n for n, d in bad_deps.items() if d == "failed"}
-        missing_bad_names = sorted(n for n, d in bad_deps.items() if d == "missing")
-    else:
-        scan_names = set((ln.get("bad") or {}).keys())
-        missing_bad_names = []
-    deps: list[tuple[str, str]] = []
-    seen_dep: set[tuple[str, str]] = set()
-    for j in snap.get("jobs") or []:
-        if j.get("lane") != ln.get("id") or j.get("id") not in scan_names:
-            continue
-        for d in j.get("deps") or []:
-            if not isinstance(d, (list, tuple)) or len(d) < 2:
-                continue
-            if len(d) >= 3 and d[2] == "any":       # afterany= 上游失败亦算满足，不是导致 failed 死依赖的上游
-                continue
-            k = (str(d[0]), str(d[1]))
-            if k not in seen_dep:
-                seen_dep.add(k)
-                deps.append(k)
+    deps, missing_bad_names = _stall_dependencies(ln, snap, bad_deps)
     resolved: dict[tuple[str, str, str, str], list[str]] = {}
     non_retry_by_host: dict[str, tuple[list[str], str]] = {}
     unresolved: list[tuple[str, str]] = []
@@ -1844,6 +1856,31 @@ def _dep_stall_retry_plan(
     if not retry_cmds and not non_retry_hints:
         retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
     return retry_cmds, non_retry_hints, missing_bad_names
+
+
+def _stall_dependencies(ln: dict, snap: dict, bad_deps: dict[str, str] | None) -> tuple[list[tuple[str, str]], list[str]]:
+    """按清单顺序收集失败阻塞任务的硬依赖，另列缺失依赖的任务名。"""
+    if bad_deps:
+        scan_names = {n for n, d in bad_deps.items() if d == "failed"}
+        missing_bad_names = sorted(n for n, d in bad_deps.items() if d == "missing")
+    else:
+        scan_names = set((ln.get("bad") or {}).keys())
+        missing_bad_names = []
+    deps: list[tuple[str, str]] = []
+    seen_dep: set[tuple[str, str]] = set()
+    for j in snap.get("jobs") or []:
+        if j.get("lane") != ln.get("id") or j.get("id") not in scan_names:
+            continue
+        for d in j.get("deps") or []:
+            if not isinstance(d, (list, tuple)) or len(d) < 2:
+                continue
+            if len(d) >= 3 and d[2] == "any":       # afterany= 上游失败亦算满足，不是导致 failed 死依赖的上游
+                continue
+            k = (str(d[0]), str(d[1]))
+            if k not in seen_dep:
+                seen_dep.add(k)
+                deps.append(k)
+    return deps, missing_bad_names
 
 
 def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
@@ -2015,38 +2052,44 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
                 rem, j["eta_source"] = 0.0, "无估时"
             j["remaining_min"] = rem / 60
             j["eta_ts"] = t + rem
-        # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
-        run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
-        # 运行中有效静默时长：非 running 准备阶段非进程挂起，log_silent 阶梯按真实日志静默计（不把准备期扣成 0）；
-        # running 阶段扣除本次 log_mtime 之后累计的挂起/准备时长，且仅在已知开跑时刻、未挂起、非占位时计（#339、#576）
-        raw_silent = max(0.0, t - j["log_mtime"]) if j.get("log_mtime") else 0.0
-        if in_prep:
-            wall_el = max(1.0, t - j["start_ts"]) if j.get("start_ts") else raw_silent
-            silent_s = min(wall_el, raw_silent) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+        _job_progress_alerts(j, al_cfg, alerts, t, where, fresh, in_prep, sr, el, seg)
+
+
+def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list, t: float, where: str, fresh: bool,
+                         in_prep: bool, sr: dict, el: float, seg: dict | None) -> None:
+    """按本轮采样和挂起时长判断无进度与日志静默告警。"""
+    # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
+    run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
+    # 运行中有效静默时长：非 running 准备阶段非进程挂起，log_silent 阶梯按真实日志静默计（不把准备期扣成 0）；
+    # running 阶段扣除本次 log_mtime 之后累计的挂起/准备时长，且仅在已知开跑时刻、未挂起、非占位时计（#339、#576）
+    raw_silent = max(0.0, t - j["log_mtime"]) if j.get("log_mtime") else 0.0
+    if in_prep:
+        wall_el = max(1.0, t - j["start_ts"]) if j.get("start_ts") else raw_silent
+        silent_s = min(wall_el, raw_silent) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+    else:
+        sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
+        silent_s = min(el, max(0.0, raw_silent - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+    if fresh and not in_prep and j.get("overrun_min") and not (seg or {}).get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
+        # 超了折算估时、这一次一直没见过有效步进（k>0）：看板估不出到哪了，让漏写进度行或只打 0/1 假壳的任务暴露（#68、#534）。占位任务不设 overrun_min
+        dur_s = (j["dur_min"] or 0.0) * 60
+        over_s = j["overrun_min"] * 60
+        severe = (dur_s > 0 and el >= dur_s * NOPROG_OVER_MULT) or over_s >= NOPROG_OVER_CAP_S
+        tier = _silent_tier(silent_s) if severe else None
+        if tier:
+            alerts.append(alert(f"noprogress:{j['id']}{run}:{tier}", "agent",
+                                f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无有效进度更新，疑似卡死）；"
+                                "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待"))
         else:
-            sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
-            silent_s = min(el, max(0.0, raw_silent - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
-        if fresh and not in_prep and j.get("overrun_min") and not (seg or {}).get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
-            # 超了折算估时、这一次一直没见过有效步进（k>0）：看板估不出到哪了，让漏写进度行或只打 0/1 假壳的任务暴露（#68、#534）。占位任务不设 overrun_min
-            dur_s = (j["dur_min"] or 0.0) * 60
-            over_s = j["overrun_min"] * 60
-            severe = (dur_s > 0 and el >= dur_s * NOPROG_OVER_MULT) or over_s >= NOPROG_OVER_CAP_S
-            tier = _silent_tier(silent_s) if severe else None
-            if tier:
-                alerts.append(alert(f"noprogress:{j['id']}{run}:{tier}", "agent",
-                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无有效进度更新，疑似卡死）；"
-                                    "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待"))
-            else:
-                alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
-                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
-                                    "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
-                                    "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
-        if fresh and al_cfg["log_silent_min"] and j.get("log_mtime") and t - j["log_mtime"] > al_cfg["log_silent_min"] * 60:
-            raw_silent = t - j["log_mtime"]
-            tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
-            key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
-            extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
-            alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
+            alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
+                                f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
+                                "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
+                                "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
+    if fresh and al_cfg["log_silent_min"] and j.get("log_mtime") and t - j["log_mtime"] > al_cfg["log_silent_min"] * 60:
+        raw_silent = t - j["log_mtime"]
+        tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
+        key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
+        extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
+        alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
 
 
 def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: str) -> None:
@@ -2291,350 +2334,19 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
             if rf and rf.get("sug"):
                 by, cls = (rf.get("by") or "name", rf["cls"]) if rf.get("cls") else ("job", r["name"])
                 ram_fits.setdefault((by, cls), []).append((r, rf, where, h_label))
+
     for hd in snap["hosts"]:
         if not hd["ok"]:
             continue
         hcaps = caps_of_entry(hd)
         tight_idle = supports(hcaps, "gpu_idle_tight")[0]
         lanes = [ln for ln in snap["lanes"] if ln["host"] == hd["id"]]
-        # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
-        gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
-        unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
-        # 按时/按 CU 计费临时实例（#690 S7 / #726 / #786）：
-        # 经唯一 ephemeral.phase_gpu_idle_mode 判定阶段豁免模式：
-        # - "prep"（provisioning/staging/grace）：豁免 gpu_idle；
-        # - "postprocess"（显式收尾阶段）：仅在 EP.POSTPROCESS_MAX_S（默认 20 分钟）硬上限内豁免，超时立即恢复常规 gpu_idle 告警防空烧；
-        # - "running"（含多路混排只要存在任意 running 要卡任务）：绝不豁免。
-        if tight_idle:
-            running_gpu_jobs = [
-                j for j in snap["jobs"]
-                if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
-                and j.get("status") == "running"
-                and not j.get("hold")
-                and not j.get("no_gpu")
-            ]
-            phase_mode = EP.phase_gpu_idle_mode(hd.get("phase"), running_gpu_jobs)
-        else:
-            running_gpu_jobs = []
-            phase_mode = "running"
-        if tight_idle:
-            if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
-                spec_rates = EP.spec_cu_rates(t)
-            eff_min, _cu_rate, rate_desc = EP.gpu_idle_threshold(hd, al_cfg["gpu_idle_min"], spec_rates=spec_rates)
-        else:
-            eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
-        win = eff_min * 60
-        hs = hstate.setdefault(hd["id"], {})
-        # 同 host_id 更换 instance_id 时重置空转段、切入时刻、收尾计时与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726、#786）
-        inst_id = hd.get("instance_id") if tight_idle else None
-        if inst_id:
-            if hs.get("instance_id") and hs["instance_id"] != inst_id:
-                hs["gpu_idle"] = None
-                hs["work_since"] = 0
-                hs["inst_since"] = round(t)
-                hs["postprocess_jobs"] = None
-                hs["postprocess_exempt"] = False
-            hs["instance_id"] = inst_id
-        inst_since = (hs.get("inst_since") or 0) if inst_id else 0
-        # 显式 postprocess 收尾阶段硬时长上限计时（#786）：按单个任务的运行身份保留收尾起点，
-        # 绝不因同机其他并行任务结束或切换而重置仍在收尾任务的计时；
-        # 有效豁免期内免报 gpu_idle；任一收尾任务超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
-        hs.pop("postprocess_since", None)
-        hs.pop("postprocess_key", None)
-        old_pp = hs.get("postprocess_jobs") if isinstance(hs.get("postprocess_jobs"), dict) else {}
-        was_pp_exempt = bool(hs.get("postprocess_exempt"))
-        postprocess_expired = False
-        postprocess_elapsed_s = 0.0
-        if tight_idle and unfinished:
-            new_pp: dict[str, int] = {}
-            for j in running_gpu_jobs:
-                if j.get("phase") == "postprocess":
-                    st_s = str(round(float(j["start_ts"]))) if j.get("start_ts") is not None else ""
-                    rk = f"{j.get('lane') or ''}/{j['id']}:{st_s}"
-                    new_pp[rk] = int(old_pp.get(rk) or round(t))
-            if not running_gpu_jobs and hd.get("phase") == "postprocess":
-                new_pp["__host__"] = int(old_pp.get("__host__") or round(t))
-            hs["postprocess_jobs"] = new_pp or None
-            if phase_mode == "postprocess" and new_pp:
-                oldest_pp = min(new_pp.values())
-                postprocess_elapsed_s = max(0.0, t - float(oldest_pp))
-                if postprocess_elapsed_s >= EP.POSTPROCESS_MAX_S:
-                    postprocess_expired = True
-                    in_prep_phase = False
-                    hs["postprocess_exempt"] = False
-                else:
-                    in_prep_phase = True
-                    hs["postprocess_exempt"] = True
-            else:
-                hs["postprocess_exempt"] = False
-                in_prep_phase = (phase_mode == "prep")
-                if was_pp_exempt and not in_prep_phase:
-                    # 从 postprocess 正常退出切回 running：给新 running 阶段重置 work_since，避免收尾期低利用率历史立刻误顶锅
-                    hs["work_since"] = round(t)
-        else:
-            hs["postprocess_jobs"] = None
-            hs["postprocess_exempt"] = False
-            in_prep_phase = (phase_mode == "prep")
-        if tight_idle:
-            # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
-            # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发
-            host_pts = [x for x in hist if x.get("host") == hd["id"] and x["t"] >= inst_since]
-            low_tail: list[dict] = []
-            for x in reversed(host_pts):
-                if not x.get("ok") or _hist_gpu_active(x, al_cfg["gpu_idle_util"], raw_util=True):
-                    break
-                low_tail.append(x)
-            low_tail.reverse()
-            recent = [x for x in host_pts if t - x["t"] <= win and x.get("ok")]
-        else:
-            low_tail = []
-            recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x["t"] >= inst_since and x.get("ok")]
-        # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
-        # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
-        if not unfinished or in_prep_phase:
-            hs["work_since"] = 0
-        elif postprocess_expired:
-            hs["work_since"] = 0
-        elif hs.get("work_since") == 0:
-            hs["work_since"] = round(t)
-        ws = hs.get("work_since") or 0
-        work_long = True if postprocess_expired else (not ws or t - ws >= win)
-        # 去保活实时利用率守门（#491）：常驻主机看 worker 去保活 now（仅保活时为 0）；
-        # 按时计费临时实例无 ka.sh 保活，直接看客户端实时 util，与 raw_util=True 历史口径一致（#726）
-        if tight_idle:
-            now_active = any((g.get("util") or 0) >= al_cfg["gpu_idle_util"] for g in hd.get("gpus") or ())
-        else:
-            now_active = any((b.get("now") or 0) >= al_cfg["gpu_idle_util"] for b in hd.get("busy") or ())
-        # 外部活跃占卡默认整卡暂停放新任务，或全为 MPS 逻辑卡（不采集实时利用率，util 为 None，#114）：不报 gpu_idle 异常，免得反复叫醒 labmon wait
-        all_unacct = bool(hd.get("gpus")) and all(g.get("unacct_paused") for g in hd["gpus"])
-        all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
-        if tight_idle:
-            win_slack = min(150.0, win * 0.25)
-            idle_hist_ok = bool(len(low_tail) >= 2 and t - low_tail[0]["t"] >= win - win_slack)
-        else:
-            idle_hist_ok = bool(
-                recent and t - recent[0]["t"] >= win - 150
-                and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
-            )
-        # 工作台快照里这台 worker 的状态（多卡按任务绑定卡集合判活、/dev/shm 提示与 CPU 限流共用，#889）
-        st = next((e.get("status") for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"] and not e.get("error")), None)
-        hd_gpus = hd.get("gpus") or []
-        hd_busy = hd.get("busy") or []
-        all_proj_run_gpu: list[dict] = [
-            j for j in (st.get("running") or ())
-            if isinstance(j, dict) and j.get("project") == cfg["id"]
-            and not is_hold(j.get("name")) and (j.get("gpus") or ())
-        ] if isinstance(st, dict) else []
-        proj_run_gpu: list[dict] = all_proj_run_gpu if (not tight_idle and len(hd_gpus) > 1) else []
-        # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
-        # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，1 卡机零回归，#889）
-        if proj_run_gpu:
-            idx2pos = {g.get("index"): pos for pos, g in enumerate(hd_gpus) if g.get("index") is not None}
-            u2pos: dict[str, int] = {}
-            u2idx: dict[str, int] = {}
-            for pos, g in enumerate(hd_gpus):
-                if g.get("uuid"):
-                    u2pos[g["uuid"]] = pos
-                    if g.get("index") is not None:
-                        u2idx[g["uuid"]] = int(g["index"])
-            for g in ((st.get("info") or {}).get("gpus") or ()):
-                if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
-                    gi = int(g["i"])
-                    u2idx.setdefault(g["uuid"], gi)
-                    if gi in idx2pos:
-                        u2pos.setdefault(g["uuid"], idx2pos[gi])
-            # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess），
-            # 严格按清单路径隔离同名任务，杜绝同机不同清单同名任务状态/挂起/收尾与告警键互串（#889）
-            lane_by_id = {ln["id"]: ln for ln in snap["lanes"]}
-            lane_id_by_lp: dict[str, str] = {}
-            for ln in snap["lanes"]:
-                if ln.get("root") and ln.get("queue"):
-                    lane_id_by_lp.setdefault(list_path(ln["root"], ln["queue"]), str(ln["id"]))
-            snap_run_by: dict[tuple, dict] = {}
-            snap_run_by_name_list: dict[str, list[dict]] = {}
-            for sj in snap["jobs"]:
-                if sj.get("status") != "running":
-                    continue
-                sj_host = sj.get("host") or lane_host_map.get(sj.get("lane"))
-                if sj_host != hd["id"]:
-                    ln_s = lane_by_id.get(sj.get("lane"))
-                    if not (ln_s and (ln_s.get("shared") or ln_s.get("pool"))):
-                        continue
-                sid = str(sj.get("id") or "")
-                if not sid:
-                    continue
-                ln_s = lane_by_id.get(sj.get("lane")) or {}
-                if ln_s.get("root") and ln_s.get("queue"):
-                    snap_run_by[(list_path(ln_s["root"], ln_s["queue"]), sid)] = sj
-                snap_run_by_name_list.setdefault(sid, []).append(sj)
-            run_name_cnt: dict[str, int] = {}
-            for j in proj_run_gpu:
-                jn = str(j.get("name") or "")
-                run_name_cnt[jn] = run_name_cnt.get(jn, 0) + 1
-            st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
-            job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
-            live_jkeys: set[str] = set()
-            busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
-            for j in proj_run_gpu:
-                jname = str(j.get("name") or "")
-                jt0 = float(j["t0"]) if isinstance(j.get("t0"), (int, float)) and not isinstance(j.get("t0"), bool) else 0.0
-                jgpus = list(j.get("gpus") or ())
-                card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
-                if not card_pos:
-                    card_pos = list(range(len(hd_gpus)))
-                lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
-                if lp_j:
-                    scope_tag = lane_id_by_lp.get(lp_j) or f"q-{hashlib.sha1(lp_j.encode()).hexdigest()[:8]}"
-                    sj = snap_run_by.get((lp_j, jname))
-                else:
-                    if j.get("key"):
-                        scope_tag = f"k-{hashlib.sha1(str(j['key']).encode()).hexdigest()[:8]}"
-                    elif run_name_cnt.get(jname, 0) > 1:
-                        scope_tag = f"g{'_'.join(str(p) for p in card_pos)}"
-                    else:
-                        scope_tag = None
-                    cands_sj = snap_run_by_name_list.get(jname) or ()
-                    sj = cands_sj[0] if (run_name_cnt.get(jname, 0) == 1 and len(cands_sj) == 1) else None
-                jkey = f"{scope_tag}:{jname}:{round(jt0)}" if scope_tag else f"{jname}:{round(jt0)}"
-                live_jkeys.add(jkey)
-                jst = job_states.setdefault(jkey, {})
-                # 挂起任务（worker use.sus_on 或 snap["jobs"] suspended）不误报 gpu_idle
-                if j.get("suspended") or bool((j.get("use") or {}).get("sus_on")) or bool((sj or {}).get("suspended")):
-                    continue
-                # 准备/收尾阶段豁免与 20 分钟硬上限（对齐 1 卡分支与 #786）：
-                j_phase = (sj or {}).get("phase") or hd.get("phase")
-                j_pmode = EP.phase_gpu_idle_mode(j_phase, []) if j_phase else "running"
-                if in_prep_phase or j_pmode == "prep":
-                    jst.pop("pp_since", None)
-                    continue
-                if j_pmode == "postprocess":
-                    pp_s = int(jst.get("pp_since") or round(t))
-                    jst["pp_since"] = pp_s
-                    if t - float(pp_s) < EP.POSTPROCESS_MAX_S:
-                        continue
-                else:
-                    if jst.pop("pp_since", None) is not None:
-                        jst["pp_end"] = round(t)
-                bound_gpus = [hd_gpus[p] for p in card_pos if p < len(hd_gpus)]
-                if bound_gpus and (all(g.get("unacct_paused") for g in bound_gpus) or all(g.get("backend") == "mps" for g in bound_gpus)):
-                    continue
-                job_now_active = any(
-                    ((((busy_by_i.get(hd_gpus[p].get("index")) if p < len(hd_gpus) else None)
-                       or (hd_busy[p] if p < len(hd_busy) else {})).get("now")) or 0) >= al_cfg["gpu_idle_util"]
-                    for p in card_pos
-                )
-                # 经远端 worker 状态时间 st["t"] 折算相对运行时长至看板时钟，消除跨机时钟偏差导致的漏报与误报（#889）
-                jt0_board = (t - max(0.0, st_t - jt0)) if (jt0 and st_t is not None) else jt0
-                pp_end = float(jst.get("pp_end") or 0.0)
-                jt0_eff = max(jt0_board, pp_end) if jt0_board else pp_end
-                j_recent = [x for x in recent if not jt0_eff or x["t"] >= jt0_eff - 60]
-                run_long = (not jt0_eff) or (t - jt0_eff >= win)
-                j_hist_ok = bool(
-                    run_long and j_recent and t - j_recent[0]["t"] >= win - 150
-                    and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"], idxs=card_pos) for x in j_recent)
-                )
-                job_idle = bool(not job_now_active and j_hist_ok)
-                job_used = bool(j_recent) and _hist_gpu_active(j_recent[-1], al_cfg["gpu_idle_util"], idxs=card_pos)
-                jsince = _idle_stretch(jst, job_idle, job_used, win, t)
-                if job_idle:
-                    c_idxs = sorted({u2idx[u] for u in jgpus if u in u2idx} or {hd_gpus[p].get("index", p) for p in card_pos if p < len(hd_gpus)})
-                    c_label = "GPU " + ",".join(str(i) for i in c_idxs)
-                    ln_lbl = (lane_by_id.get(scope_tag) or {}).get("label") if scope_tag else None
-                    host_tag = f"{hd['label']}（{ln_lbl}）" if ln_lbl else hd["label"]
-                    akey = f"gpu_idle:{hd['id']}:{scope_tag}:{jname}:{jsince}" if scope_tag else f"gpu_idle:{hd['id']}:{jname}:{jsince}"
-                    alerts.append(alert(
-                        akey, "agent",
-                        f"{host_tag} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
-                        f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
-                    ))
-            hs["gpu_idle_jobs"] = {k: v for k, v in job_states.items() if k in live_jkeys}
-            hs["gpu_idle"] = None
-        else:
-            hs.pop("gpu_idle_jobs", None)
-            idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
-            used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
-            since = _idle_stretch(hs, idle_gpu, used, win, t)
-            if idle_gpu:
-                # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
-                why = []
-                for ln in lanes:
-                    if ln.get("unfinished") and not gpu_left[ln["id"]]:
-                        continue                      # 只剩不用卡的任务的车道与 GPU 空着无关，不列
-                    j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"), None)
-                    if ln.get("paused"):
-                        why.append(f"{ln['label']} 已暂停")
-                    elif j is None:
-                        why.append((f"{ln['label']} 等待中：{ln['waiting']}" if ln.get("waiting") else f"{ln['label']} 没有运行中的任务")
-                                   if ln.get("unfinished") else None)
-                    elif j.get("suspended"):
-                        why.append(f"{j['id']} 被挂起")
-                    elif j.get("hold"):
-                        why.append(f"{j['id']} 暂停中")
-                    elif j.get("log_mtime"):
-                        why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
-                why = [w for w in why if w]
-                if postprocess_expired:
-                    why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
-                if tight_idle:
-                    res_s = _gpu_idle_res_summary(hd)
-                    rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
-                    head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
-                            f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                            + (f"，{res_s}" if res_s else "")
-                            + (f"（{'；'.join(why)}）" if why else ""))
-                    page_why = f"，{'；'.join(why)}" if why else ""
-                    page_res = f"，{res_s}" if res_s else ""
-                    page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
-                                f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
-                    agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
-                    alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
-                else:
-                    alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
-                                        f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                                        + (f"（{'；'.join(why)}）" if why else "")))
+        spec_rates, hs, st, all_proj_run_gpu = _gpu_idle_alerts(
+            cfg, snap, glob_snap, hist, hstate, t, hd, lanes, lane_host_map, tight_idle, spec_rates, al_cfg, alerts,
+        )
         if hcaps.runner != "worker":
             continue
-        shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=all_proj_run_gpu) if isinstance(st, dict) else None
-        if shm_w:
-            alerts.append(alert(f"shm_small:{hd['id']}", "user", f"{hd['label']}：{shm_w}"))
-        # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次
-        th = (st or {}).get("throttle")
-        over = [o for o in (th or {}).get("over") or [] if o.get("project") == cfg["id"]] if (th or {}).get("alert") else []
-        if over:
-            who = "、".join(f"{o['name']} 实测 {o['cores']:g} 核（给 {o['give']} 核）" for o in over)
-            thr = "" if th.get("thr") is None else f" {th['thr']:g}%"
-            say = f"{hd['label']}：容器 CPU 被配额限流{thr}（已持续 {fmt_dur(th['for'])}），本项目超核的任务：{who}"
-            alerts.append(alert(f"throttle:{hd['id']}:{th['since']}", "both",
-                                f"{say}。没设的 OMP/MKL/OPENBLAS 线程数 worker 已缺省成 $LABMON_CPUS，仍超核的是别处写死了：查代码、.env 与清单行前缀里的线程数与进程数"
-                                "（OMP_NUM_THREADS 等、torch.set_num_threads、DataLoader num_workers、进程池；按 nproc 取的是宿主机的核数），改成按 $LABMON_CPUS；"
-                                "确实要更多核就在清单那一行写 cpus=，下次放行按它记账", say))
-        # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
-        # 车道按清单认（目录 + 清单，list_path），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
-        # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
-        by_q = {list_path(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
-        _collect_fits(st, hd["label"], by_q)
-        # drain 是整台主机的（续租预备、跑完就还、别的会话手动下的）：挡住本项目的任务时报一次，免得会话一直睡着不知道
-        dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]
-        if dr:
-            ht = max((ln.get("held_t") or 0 for ln in dr), default=0)   # 这条 drain 下的时刻（#129）：撤了再下是新的一件
-            alerts.append(alert(f"drain:{hd['id']}" + (f":{ht}" if ht else ""), "agent", f"{hd['label']} 不放新任务（{dr[0]['waiting']}），本项目还有 "
-                                f"{sum(ln['unfinished'] for ln in dr)} 个任务在等；drain 管整台主机，可能是续租预备、跑完就还或别的会话下的，看工作台的临时指令"))
-        # 空闲关机风险：卡上有进程、或有任务在跑就不算空闲。任务看本项目的车道，同机别的项目的经工作台快照里 worker 的状态看
-        # （刚起来还没占卡的也算）；暂停占位不算，它不占卡、只能靠保活。
-        ids = {ln["id"] for ln in lanes}
-        wrun = (st or {}).get("running") or []
-        busy = (any(ln.get("alive") for ln in lanes) or bool(hd.get("gpu_procs")) or any(not j.get("hold") for j in wrun)
-                or any(g.get("unacct_paused") for g in hd.get("gpus") or [])
-                or any(j["status"] == "running" and not j["hold"] and j["lane"] in ids for j in snap["jobs"]))
-        hcfg = next(h for h in cfg["hosts"] if h["id"] == hd["id"])
-        idle = [c for c, cd in zip(hcfg["checks"], hd.get("checks") or []) if c.get("when_idle") and cd.get("state") == "fail" and not busy]
-        # 队列跑完到 worker 拉起保活之间有约半分钟空档，平台按空闲关机要几个小时：连续空闲 IDLE_GRACE_S 才报
-        hs["idle_since"] = (hs.get("idle_since") or t) if idle else None
-        for c in idle if hs["idle_since"] and t - hs["idle_since"] >= IDLE_GRACE_S else []:
-            idle_say = f"{hd['label']}：{c['when_idle']}（卡上没有进程、也没有任务在跑）"
-            alerts.append(alert(f"idle:{hd['id']}:{c['id']}", "both",
-                                f"{idle_say}：先看本项目没跑的任务为什么没放（项目页车道状态、labmon worker status {hd['id']}），"
-                                f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
+        _worker_alerts(cfg, snap, hd, hs, st, lanes, all_proj_run_gpu, t, alerts, _collect_fits)
 
     if shared_by_sq or shared_by_q:
         # 项目仅配共享算力池（物理成员机不在 snap["hosts"] 中，如 reader_only）时，从全局在线 worker 状态补采共享清单的 cpu_fit / ram_fit
@@ -2648,6 +2360,392 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
 
     alerts.extend(_cpu_fit_alerts(fits))
     alerts.extend(_ram_fit_alerts(ram_fits))
+
+
+def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list, hstate: dict, t: float, hd: dict,
+                     lanes: list, lane_host_map: dict, tight_idle: bool, spec_rates: dict | None,
+                     al_cfg: dict, alerts: list) -> tuple[dict | None, dict, dict | None, list]:
+    """判断一台主机的 GPU 空转，返回本轮复用的规格速率、主机状态、worker 状态和本项目用卡任务。"""
+    # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
+    gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
+    unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
+    # 按时/按 CU 计费临时实例（#690 S7 / #726 / #786）：
+    # 经唯一 ephemeral.phase_gpu_idle_mode 判定阶段豁免模式：
+    # - "prep"（provisioning/staging/grace）：豁免 gpu_idle；
+    # - "postprocess"（显式收尾阶段）：仅在 EP.POSTPROCESS_MAX_S（默认 20 分钟）硬上限内豁免，超时立即恢复常规 gpu_idle 告警防空烧；
+    # - "running"（含多路混排只要存在任意 running 要卡任务）：绝不豁免。
+    if tight_idle:
+        running_gpu_jobs = [
+            j for j in snap["jobs"]
+            if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
+            and j.get("status") == "running"
+            and not j.get("hold")
+            and not j.get("no_gpu")
+        ]
+        phase_mode = EP.phase_gpu_idle_mode(hd.get("phase"), running_gpu_jobs)
+    else:
+        running_gpu_jobs = []
+        phase_mode = "running"
+    if tight_idle:
+        if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
+            spec_rates = EP.spec_cu_rates(t)
+        eff_min, _cu_rate, rate_desc = EP.gpu_idle_threshold(hd, al_cfg["gpu_idle_min"], spec_rates=spec_rates)
+    else:
+        eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
+    win = eff_min * 60
+    hs = hstate.setdefault(hd["id"], {})
+    inst_since, in_prep_phase, postprocess_expired, postprocess_elapsed_s = _idle_phase(
+        hd, hs, tight_idle, unfinished, running_gpu_jobs, phase_mode, t,
+    )
+    if tight_idle:
+        # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
+        # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发
+        host_pts = [x for x in hist if x.get("host") == hd["id"] and x["t"] >= inst_since]
+        low_tail: list[dict] = []
+        for x in reversed(host_pts):
+            if not x.get("ok") or _hist_gpu_active(x, al_cfg["gpu_idle_util"], raw_util=True):
+                break
+            low_tail.append(x)
+        low_tail.reverse()
+        recent = [x for x in host_pts if t - x["t"] <= win and x.get("ok")]
+    else:
+        low_tail = []
+        recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x["t"] >= inst_since and x.get("ok")]
+    # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
+    # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
+    if not unfinished or in_prep_phase:
+        hs["work_since"] = 0
+    elif postprocess_expired:
+        hs["work_since"] = 0
+    elif hs.get("work_since") == 0:
+        hs["work_since"] = round(t)
+    ws = hs.get("work_since") or 0
+    work_long = True if postprocess_expired else (not ws or t - ws >= win)
+    # 去保活实时利用率守门（#491）：常驻主机看 worker 去保活 now（仅保活时为 0）；
+    # 按时计费临时实例无 ka.sh 保活，直接看客户端实时 util，与 raw_util=True 历史口径一致（#726）
+    if tight_idle:
+        now_active = any((g.get("util") or 0) >= al_cfg["gpu_idle_util"] for g in hd.get("gpus") or ())
+    else:
+        now_active = any((b.get("now") or 0) >= al_cfg["gpu_idle_util"] for b in hd.get("busy") or ())
+    # 外部活跃占卡默认整卡暂停放新任务，或全为 MPS 逻辑卡（不采集实时利用率，util 为 None，#114）：不报 gpu_idle 异常，免得反复叫醒 labmon wait
+    all_unacct = bool(hd.get("gpus")) and all(g.get("unacct_paused") for g in hd["gpus"])
+    all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
+    if tight_idle:
+        win_slack = min(150.0, win * 0.25)
+        idle_hist_ok = bool(len(low_tail) >= 2 and t - low_tail[0]["t"] >= win - win_slack)
+    else:
+        idle_hist_ok = bool(
+            recent and t - recent[0]["t"] >= win - 150
+            and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
+        )
+    # 工作台快照里这台 worker 的状态（多卡按任务绑定卡集合判活、/dev/shm 提示与 CPU 限流共用，#889）
+    st = next((e.get("status") for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"] and not e.get("error")), None)
+    hd_gpus = hd.get("gpus") or []
+    hd_busy = hd.get("busy") or []
+    all_proj_run_gpu: list[dict] = [
+        j for j in (st.get("running") or ())
+        if isinstance(j, dict) and j.get("project") == cfg["id"]
+        and not is_hold(j.get("name")) and (j.get("gpus") or ())
+    ] if isinstance(st, dict) else []
+    proj_run_gpu: list[dict] = all_proj_run_gpu if (not tight_idle and len(hd_gpus) > 1) else []
+    # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
+    # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，1 卡机零回归，#889）
+    if proj_run_gpu:
+        _multi_gpu_idle_alerts(hd, hs, st, hd_gpus, hd_busy, proj_run_gpu, snap, lane_host_map,
+                               in_prep_phase, recent, win, t, al_cfg, alerts)
+    else:
+        hs.pop("gpu_idle_jobs", None)
+        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
+        used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
+        since = _idle_stretch(hs, idle_gpu, used, win, t)
+        if idle_gpu:
+            _append_gpu_idle_alert(hd, lanes, gpu_left, snap, t, postprocess_expired, postprocess_elapsed_s,
+                                   tight_idle, rate_desc, eff_min, unfinished, al_cfg, since, alerts)
+    return spec_rates, hs, st, all_proj_run_gpu
+
+
+def _idle_phase(hd: dict, hs: dict, tight_idle: bool, unfinished: int, running_gpu_jobs: list,
+                phase_mode: str, t: float) -> tuple[float, bool, bool, float]:
+    """更新实例和收尾计时，返回历史起点、阶段豁免、收尾是否超时与已用秒数。"""
+    # 同 host_id 更换 instance_id 时重置空转段、切入时刻、收尾计时与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726、#786）
+    inst_id = hd.get("instance_id") if tight_idle else None
+    if inst_id:
+        if hs.get("instance_id") and hs["instance_id"] != inst_id:
+            hs["gpu_idle"] = None
+            hs["work_since"] = 0
+            hs["inst_since"] = round(t)
+            hs["postprocess_jobs"] = None
+            hs["postprocess_exempt"] = False
+        hs["instance_id"] = inst_id
+    inst_since = (hs.get("inst_since") or 0) if inst_id else 0
+    # 显式 postprocess 收尾阶段硬时长上限计时（#786）：按单个任务的运行身份保留收尾起点，
+    # 绝不因同机其他并行任务结束或切换而重置仍在收尾任务的计时；
+    # 有效豁免期内免报 gpu_idle；任一收尾任务超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
+    hs.pop("postprocess_since", None)
+    hs.pop("postprocess_key", None)
+    old_pp = hs.get("postprocess_jobs") if isinstance(hs.get("postprocess_jobs"), dict) else {}
+    was_pp_exempt = bool(hs.get("postprocess_exempt"))
+    postprocess_expired = False
+    postprocess_elapsed_s = 0.0
+    if tight_idle and unfinished:
+        new_pp: dict[str, int] = {}
+        for j in running_gpu_jobs:
+            if j.get("phase") == "postprocess":
+                st_s = str(round(float(j["start_ts"]))) if j.get("start_ts") is not None else ""
+                rk = f"{j.get('lane') or ''}/{j['id']}:{st_s}"
+                new_pp[rk] = int(old_pp.get(rk) or round(t))
+        if not running_gpu_jobs and hd.get("phase") == "postprocess":
+            new_pp["__host__"] = int(old_pp.get("__host__") or round(t))
+        hs["postprocess_jobs"] = new_pp or None
+        if phase_mode == "postprocess" and new_pp:
+            oldest_pp = min(new_pp.values())
+            postprocess_elapsed_s = max(0.0, t - float(oldest_pp))
+            if postprocess_elapsed_s >= EP.POSTPROCESS_MAX_S:
+                postprocess_expired = True
+                in_prep_phase = False
+                hs["postprocess_exempt"] = False
+            else:
+                in_prep_phase = True
+                hs["postprocess_exempt"] = True
+        else:
+            hs["postprocess_exempt"] = False
+            in_prep_phase = (phase_mode == "prep")
+            if was_pp_exempt and not in_prep_phase:
+                # 从 postprocess 正常退出切回 running：给新 running 阶段重置 work_since，避免收尾期低利用率历史立刻误顶锅
+                hs["work_since"] = round(t)
+    else:
+        hs["postprocess_jobs"] = None
+        hs["postprocess_exempt"] = False
+        in_prep_phase = (phase_mode == "prep")
+    return inst_since, in_prep_phase, postprocess_expired, postprocess_elapsed_s
+
+
+def _gpu_positions(hd_gpus: list, st: dict) -> tuple[dict, dict]:
+    """按 UUID 对齐历史采样中的卡位置和告警展示的卡号。"""
+    idx2pos = {g.get("index"): pos for pos, g in enumerate(hd_gpus) if g.get("index") is not None}
+    u2pos: dict[str, int] = {}
+    u2idx: dict[str, int] = {}
+    for pos, g in enumerate(hd_gpus):
+        if g.get("uuid"):
+            u2pos[g["uuid"]] = pos
+            if g.get("index") is not None:
+                u2idx[g["uuid"]] = int(g["index"])
+    for g in ((st.get("info") or {}).get("gpus") or ()):
+        if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
+            gi = int(g["i"])
+            u2idx.setdefault(g["uuid"], gi)
+            if gi in idx2pos:
+                u2pos.setdefault(g["uuid"], idx2pos[gi])
+    return u2pos, u2idx
+
+
+def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: list) -> tuple[dict, dict, dict, dict, dict]:
+    # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess），
+    # 严格按清单路径隔离同名任务，杜绝同机不同清单同名任务状态/挂起/收尾与告警键互串（#889）
+    lane_by_id = {ln["id"]: ln for ln in snap["lanes"]}
+    lane_id_by_lp: dict[str, str] = {}
+    for ln in snap["lanes"]:
+        if ln.get("root") and ln.get("queue"):
+            lane_id_by_lp.setdefault(list_path(ln["root"], ln["queue"]), str(ln["id"]))
+    snap_run_by: dict[tuple, dict] = {}
+    snap_run_by_name_list: dict[str, list[dict]] = {}
+    for sj in snap["jobs"]:
+        if sj.get("status") != "running":
+            continue
+        sj_host = sj.get("host") or lane_host_map.get(sj.get("lane"))
+        if sj_host != hd["id"]:
+            ln_s = lane_by_id.get(sj.get("lane"))
+            if not (ln_s and (ln_s.get("shared") or ln_s.get("pool"))):
+                continue
+        sid = str(sj.get("id") or "")
+        if not sid:
+            continue
+        ln_s = lane_by_id.get(sj.get("lane")) or {}
+        if ln_s.get("root") and ln_s.get("queue"):
+            snap_run_by[(list_path(ln_s["root"], ln_s["queue"]), sid)] = sj
+        snap_run_by_name_list.setdefault(sid, []).append(sj)
+    run_name_cnt: dict[str, int] = {}
+    for j in proj_run_gpu:
+        jn = str(j.get("name") or "")
+        run_name_cnt[jn] = run_name_cnt.get(jn, 0) + 1
+    return lane_by_id, lane_id_by_lp, snap_run_by, snap_run_by_name_list, run_name_cnt
+
+
+def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list, hd_busy: list, proj_run_gpu: list,
+                           snap: dict, lane_host_map: dict, in_prep_phase: bool, recent: list, win: float,
+                           t: float, al_cfg: dict, alerts: list) -> None:
+    """逐任务检查所有绑定卡，保留仍在运行的任务的空转计时。"""
+    u2pos, u2idx = _gpu_positions(hd_gpus, st)
+    lane_by_id, lane_id_by_lp, snap_run_by, snap_run_by_name_list, run_name_cnt = _idle_job_indexes(
+        snap, hd, lane_host_map, proj_run_gpu,
+    )
+    st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
+    job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
+    live_jkeys: set[str] = set()
+    busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
+    for j in proj_run_gpu:
+        jname = str(j.get("name") or "")
+        jt0 = float(j["t0"]) if isinstance(j.get("t0"), (int, float)) and not isinstance(j.get("t0"), bool) else 0.0
+        jgpus = list(j.get("gpus") or ())
+        card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
+        if not card_pos:
+            card_pos = list(range(len(hd_gpus)))
+        lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
+        if lp_j:
+            scope_tag = lane_id_by_lp.get(lp_j) or f"q-{hashlib.sha1(lp_j.encode()).hexdigest()[:8]}"
+            sj = snap_run_by.get((lp_j, jname))
+        else:
+            if j.get("key"):
+                scope_tag = f"k-{hashlib.sha1(str(j['key']).encode()).hexdigest()[:8]}"
+            elif run_name_cnt.get(jname, 0) > 1:
+                scope_tag = f"g{'_'.join(str(p) for p in card_pos)}"
+            else:
+                scope_tag = None
+            cands_sj = snap_run_by_name_list.get(jname) or ()
+            sj = cands_sj[0] if (run_name_cnt.get(jname, 0) == 1 and len(cands_sj) == 1) else None
+        jkey = f"{scope_tag}:{jname}:{round(jt0)}" if scope_tag else f"{jname}:{round(jt0)}"
+        live_jkeys.add(jkey)
+        jst = job_states.setdefault(jkey, {})
+        # 挂起任务（worker use.sus_on 或 snap["jobs"] suspended）不误报 gpu_idle
+        if j.get("suspended") or bool((j.get("use") or {}).get("sus_on")) or bool((sj or {}).get("suspended")):
+            continue
+        # 准备/收尾阶段豁免与 20 分钟硬上限（对齐 1 卡分支与 #786）：
+        j_phase = (sj or {}).get("phase") or hd.get("phase")
+        j_pmode = EP.phase_gpu_idle_mode(j_phase, []) if j_phase else "running"
+        if in_prep_phase or j_pmode == "prep":
+            jst.pop("pp_since", None)
+            continue
+        if j_pmode == "postprocess":
+            pp_s = int(jst.get("pp_since") or round(t))
+            jst["pp_since"] = pp_s
+            if t - float(pp_s) < EP.POSTPROCESS_MAX_S:
+                continue
+        else:
+            if jst.pop("pp_since", None) is not None:
+                jst["pp_end"] = round(t)
+        bound_gpus = [hd_gpus[p] for p in card_pos if p < len(hd_gpus)]
+        if bound_gpus and (all(g.get("unacct_paused") for g in bound_gpus) or all(g.get("backend") == "mps" for g in bound_gpus)):
+            continue
+        job_now_active = any(
+            ((((busy_by_i.get(hd_gpus[p].get("index")) if p < len(hd_gpus) else None)
+               or (hd_busy[p] if p < len(hd_busy) else {})).get("now")) or 0) >= al_cfg["gpu_idle_util"]
+            for p in card_pos
+        )
+        # 经远端 worker 状态时间 st["t"] 折算相对运行时长至看板时钟，消除跨机时钟偏差导致的漏报与误报（#889）
+        jt0_board = (t - max(0.0, st_t - jt0)) if (jt0 and st_t is not None) else jt0
+        pp_end = float(jst.get("pp_end") or 0.0)
+        jt0_eff = max(jt0_board, pp_end) if jt0_board else pp_end
+        j_recent = [x for x in recent if not jt0_eff or x["t"] >= jt0_eff - 60]
+        run_long = (not jt0_eff) or (t - jt0_eff >= win)
+        j_hist_ok = bool(
+            run_long and j_recent and t - j_recent[0]["t"] >= win - 150
+            and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"], idxs=card_pos) for x in j_recent)
+        )
+        job_idle = bool(not job_now_active and j_hist_ok)
+        job_used = bool(j_recent) and _hist_gpu_active(j_recent[-1], al_cfg["gpu_idle_util"], idxs=card_pos)
+        jsince = _idle_stretch(jst, job_idle, job_used, win, t)
+        if job_idle:
+            c_idxs = sorted({u2idx[u] for u in jgpus if u in u2idx} or {hd_gpus[p].get("index", p) for p in card_pos if p < len(hd_gpus)})
+            c_label = "GPU " + ",".join(str(i) for i in c_idxs)
+            ln_lbl = (lane_by_id.get(scope_tag) or {}).get("label") if scope_tag else None
+            host_tag = f"{hd['label']}（{ln_lbl}）" if ln_lbl else hd["label"]
+            akey = f"gpu_idle:{hd['id']}:{scope_tag}:{jname}:{jsince}" if scope_tag else f"gpu_idle:{hd['id']}:{jname}:{jsince}"
+            alerts.append(alert(
+                akey, "agent",
+                f"{host_tag} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
+                f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
+            ))
+    hs["gpu_idle_jobs"] = {k: v for k, v in job_states.items() if k in live_jkeys}
+    hs["gpu_idle"] = None
+
+
+def _append_gpu_idle_alert(hd: dict, lanes: list, gpu_left: dict, snap: dict, t: float,
+                           postprocess_expired: bool, postprocess_elapsed_s: float, tight_idle: bool,
+                           rate_desc: str, eff_min: float, unfinished: int, al_cfg: dict, since: int | None,
+                           alerts: list) -> None:
+    # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
+    why = []
+    for ln in lanes:
+        if ln.get("unfinished") and not gpu_left[ln["id"]]:
+            continue                      # 只剩不用卡的任务的车道与 GPU 空着无关，不列
+        j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"), None)
+        if ln.get("paused"):
+            why.append(f"{ln['label']} 已暂停")
+        elif j is None:
+            why.append((f"{ln['label']} 等待中：{ln['waiting']}" if ln.get("waiting") else f"{ln['label']} 没有运行中的任务")
+                       if ln.get("unfinished") else None)
+        elif j.get("suspended"):
+            why.append(f"{j['id']} 被挂起")
+        elif j.get("hold"):
+            why.append(f"{j['id']} 暂停中")
+        elif j.get("log_mtime"):
+            why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
+    why = [w for w in why if w]
+    if postprocess_expired:
+        why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
+    if tight_idle:
+        res_s = _gpu_idle_res_summary(hd)
+        rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
+        head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                + (f"，{res_s}" if res_s else "")
+                + (f"（{'；'.join(why)}）" if why else ""))
+        page_why = f"，{'；'.join(why)}" if why else ""
+        page_res = f"，{res_s}" if res_s else ""
+        page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
+                    f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
+        agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
+        alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
+    else:
+        alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                            f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                            + (f"（{'；'.join(why)}）" if why else "")))
+
+
+def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, lanes: list,
+                   all_proj_run_gpu: list, t: float, alerts: list, _collect_fits) -> None:
+    """检查共享内存、CPU 限流、排空与空闲关机风险，收集跨主机合并的资源建议。"""
+    shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=all_proj_run_gpu) if isinstance(st, dict) else None
+    if shm_w:
+        alerts.append(alert(f"shm_small:{hd['id']}", "user", f"{hd['label']}：{shm_w}"))
+    # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次
+    th = (st or {}).get("throttle")
+    over = [o for o in (th or {}).get("over") or [] if o.get("project") == cfg["id"]] if (th or {}).get("alert") else []
+    if over:
+        who = "、".join(f"{o['name']} 实测 {o['cores']:g} 核（给 {o['give']} 核）" for o in over)
+        thr = "" if th.get("thr") is None else f" {th['thr']:g}%"
+        say = f"{hd['label']}：容器 CPU 被配额限流{thr}（已持续 {fmt_dur(th['for'])}），本项目超核的任务：{who}"
+        alerts.append(alert(f"throttle:{hd['id']}:{th['since']}", "both",
+                            f"{say}。没设的 OMP/MKL/OPENBLAS 线程数 worker 已缺省成 $LABMON_CPUS，仍超核的是别处写死了：查代码、.env 与清单行前缀里的线程数与进程数"
+                            "（OMP_NUM_THREADS 等、torch.set_num_threads、DataLoader num_workers、进程池；按 nproc 取的是宿主机的核数），改成按 $LABMON_CPUS；"
+                            "确实要更多核就在清单那一行写 cpus=，下次放行按它记账", say))
+    # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
+    # 车道按清单认（目录 + 清单，list_path），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
+    # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
+    by_q = {list_path(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
+    _collect_fits(st, hd["label"], by_q)
+    # drain 是整台主机的（续租预备、跑完就还、别的会话手动下的）：挡住本项目的任务时报一次，免得会话一直睡着不知道
+    dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]
+    if dr:
+        ht = max((ln.get("held_t") or 0 for ln in dr), default=0)   # 这条 drain 下的时刻（#129）：撤了再下是新的一件
+        alerts.append(alert(f"drain:{hd['id']}" + (f":{ht}" if ht else ""), "agent", f"{hd['label']} 不放新任务（{dr[0]['waiting']}），本项目还有 "
+                            f"{sum(ln['unfinished'] for ln in dr)} 个任务在等；drain 管整台主机，可能是续租预备、跑完就还或别的会话下的，看工作台的临时指令"))
+    # 空闲关机风险：卡上有进程、或有任务在跑就不算空闲。任务看本项目的车道，同机别的项目的经工作台快照里 worker 的状态看
+    # （刚起来还没占卡的也算）；暂停占位不算，它不占卡、只能靠保活。
+    ids = {ln["id"] for ln in lanes}
+    wrun = (st or {}).get("running") or []
+    busy = (any(ln.get("alive") for ln in lanes) or bool(hd.get("gpu_procs")) or any(not j.get("hold") for j in wrun)
+            or any(g.get("unacct_paused") for g in hd.get("gpus") or [])
+            or any(j["status"] == "running" and not j["hold"] and j["lane"] in ids for j in snap["jobs"]))
+    hcfg = next(h for h in cfg["hosts"] if h["id"] == hd["id"])
+    idle = [c for c, cd in zip(hcfg["checks"], hd.get("checks") or []) if c.get("when_idle") and cd.get("state") == "fail" and not busy]
+    # 队列跑完到 worker 拉起保活之间有约半分钟空档，平台按空闲关机要几个小时：连续空闲 IDLE_GRACE_S 才报
+    hs["idle_since"] = (hs.get("idle_since") or t) if idle else None
+    for c in idle if hs["idle_since"] and t - hs["idle_since"] >= IDLE_GRACE_S else []:
+        idle_say = f"{hd['label']}：{c['when_idle']}（卡上没有进程、也没有任务在跑）"
+        alerts.append(alert(f"idle:{hd['id']}:{c['id']}", "both",
+                            f"{idle_say}：先看本项目没跑的任务为什么没放（项目页车道状态、labmon worker status {hd['id']}），"
+                            f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
 
 
 def _gpu_idle_res_summary(hd: dict) -> str:
