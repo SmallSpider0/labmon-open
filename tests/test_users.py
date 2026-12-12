@@ -4,21 +4,21 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import stat
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fixtures  # noqa: E402,F401  （设好测试环境：不发通知、不碰钥匙串）
+import fixtures  # noqa: E402
 
 from labmon import users as U  # noqa: E402
 from labmon.records import records  # noqa: E402
-from tests.sizes import SmallTest  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 T0 = 1_800_000_000.0
 
@@ -33,19 +33,13 @@ def hdr(token=None, cookie=None) -> dict:
     return h
 
 
-class UsersBase(unittest.TestCase):
+class UsersBase:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(self.tmp.name) / "state"), "LABMON_HOSTS": str(Path(self.tmp.name) / "hosts.toml")})
-        self.env.start()
-        self.iters = mock.patch.object(U, "ITER", 1000)       # 测试里 PBKDF2 少算几轮
-        self.iters.start()
-        U._GHOST.clear()
-
-    def tearDown(self):
-        self.iters.stop()
-        self.env.stop()
-        self.tmp.cleanup()
+        self.tmp = fixtures.isolated(self)
+        # 降低测试口令哈希的计算量，账号缓存和失败计数也按用例隔离。
+        self.enterContext(mock.patch.object(U, "ITER", 1000))
+        self.enterContext(mock.patch.object(U, "_GHOST", {}))
+        self.enterContext(mock.patch.object(U, "_CACHE", [None, U._blank()]))
 
     def admin(self, name="boss", pw="correct horse", t=T0) -> str:
         """建一个设好口令的管理员，返回会话原文。"""
@@ -54,8 +48,9 @@ class UsersBase(unittest.TestCase):
         return raw
 
 
-class StoreTest(UsersBase):
-    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.getuid 属主校验")
+class LocalOwnerTest(UsersBase, SmallTest):
+    REQUIRES = frozenset({"posix"})
+
     def test_local_bootstrap_requires_roster_then_opens_admin(self):
         import contextlib
         import io
@@ -72,18 +67,20 @@ class StoreTest(UsersBase):
         self.assertIn("设置码", out.getvalue())
         self.assertEqual(U.listing(directory=True)["users"][0]["fleet_person"], "Owner")
 
-    def test_account_directory_keeps_registered_people_when_config_is_unreadable(self):
-        from labmon import fleetboot as FB
+    def test_local_ok_refuses_other_owner(self):
         self.admin()
-        FB.set_person("Pending", create=True, roster_only=True)
-        Path(os.environ["LABMON_HOSTS"]).write_text("[fleet\n")
-        listing = U.listing(directory=True)
-        self.assertEqual(listing["people"], ["boss", "Pending"])
-        self.assertEqual(listing["users"][0]["fleet_person"], "boss")
-        self.assertIn("hosts_error", listing)
-        self.assertIn("people_error", listing)
-        self.assertNotIn("person_choices", listing)
+        U.local_ok()
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(U.Denied):
+                U.local_ok()
 
+    def test_account_file_mode_600(self):
+        self.admin()
+        U.token_add("boss", "部署", ["deploy"], t=T0)
+        self.assertEqual(stat.S_IMODE(U.path().stat().st_mode), 0o600)
+
+
+class AccountRaceTest(UsersBase, MediumTest):
     def test_only_one_account_can_open_for_registered_person(self):
         import concurrent.futures
         from labmon import fleetboot as FB
@@ -101,7 +98,21 @@ class StoreTest(UsersBase):
         self.assertEqual(results.count(409), 1)
         self.assertEqual(sum(isinstance(v, str) for v in results), 1)
 
-    def test_no_plaintext_and_mode_600(self):
+
+class StoreTest(UsersBase, SmallTest):
+    def test_account_directory_keeps_registered_people_when_config_is_unreadable(self):
+        from labmon import fleetboot as FB
+        self.admin()
+        FB.set_person("Pending", create=True, roster_only=True)
+        (self.tmp / "hosts.toml").write_text("[fleet\n")
+        listing = U.listing(directory=True)
+        self.assertEqual(listing["people"], ["boss", "Pending"])
+        self.assertEqual(listing["users"][0]["fleet_person"], "boss")
+        self.assertIn("hosts_error", listing)
+        self.assertIn("people_error", listing)
+        self.assertNotIn("person_choices", listing)
+
+    def test_no_plaintext(self):
         code = fixtures.add_account("boss", "admin", "本机命令行", t=T0)
         raw, who = U.setup("boss", code.lower().replace("-", " "), "correct horse", "lan", "Safari", t=T0)   # 设置码不分大小写、不管空格与连字符
         self.assertEqual(who, "boss")
@@ -112,8 +123,6 @@ class StoreTest(UsersBase):
         d = json.loads(text)
         self.assertRegex(d["users"]["boss"]["pw"], r"^pbkdf2_sha256\$1000\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$")
         self.assertIsNone(d["users"]["boss"]["setup"])                   # 用过的设置码作废
-        if sys.platform != "win32":
-            self.assertEqual(stat.S_IMODE(U.path().stat().st_mode), 0o600)
         self.assertTrue(tok.startswith("lm_"))
 
     def test_pw_hash_salted_and_checked(self):
@@ -134,7 +143,7 @@ class StoreTest(UsersBase):
         self.assertFalse(U.any_user())
 
 
-class LoginTest(UsersBase):
+class LoginTest(UsersBase, SmallTest):
     def test_login_and_wrong_pw(self):
         self.admin()
         raw, who = U.login("BOSS", "correct horse", "public", t=T0 + 5)     # 名字不分大小写
@@ -259,6 +268,8 @@ class LoginTest(UsersBase):
             U.login("amy", code, "lan", t=T0 + 20 + U.LOCK_S)
         self.assertEqual((e.exception.code, e.exception.msg, e.exception.extra), (401, "登录名或口令不对", {}))
 
+    def test_expired_setup_code_and_unknown_login(self):
+        self.admin()
         # 已过期设置码：400 setup_expired，不累加 fails、不消耗 setup、不回传原文
         code_exp = fixtures.add_account("carol", "user", "boss", t=T0)
         with self.assertRaises(U.Denied) as e:
@@ -339,7 +350,7 @@ class LoginTest(UsersBase):
         U.login("boss", "brand new pw", "lan", t=T0 + 5)
 
 
-class ScopeTest(UsersBase):
+class ScopeTest(UsersBase, SmallTest):
     def test_public_ops_changes_existing_credentials(self):
         sid = self.admin()
         self.admin("other")
@@ -358,9 +369,8 @@ class ScopeTest(UsersBase):
         with self.assertRaises(U.Denied):
             U.set_public_ops("boss", "yes", "other")
 
-    def test_ssh_setup_default_toggle_and_legacy_records(self):
-        """#865：ssh_setup 缺省与历史缺失记录默认 False，支持开通指定与管理员切换，非布尔拒绝，变更入 config 审计，且不随降级清除。"""
-        Path(self.tmp.name, "hosts.toml").write_text(
+    def _create_ssh_accounts(self):
+        (self.tmp / "hosts.toml").write_text(
             '[[hosts]]\nid = "srv-lab"\nlabel = "实验室机"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n',
             encoding="utf-8",
         )
@@ -393,7 +403,11 @@ class ScopeTest(UsersBase):
         carol_me = U.me(U.check(hdr(cookie=carol_sid), "read", t=T0), "lan")
         self.assertTrue(carol_me["ssh_setup"])
         self.assertEqual(carol_me["ssh_hosts"], [])  # carol 无实验室 SSH 主机
+        return boss_sid, amy_who
 
+    def test_ssh_setup_default_toggle_and_legacy_records(self):
+        """#865：ssh_setup 缺省与历史缺失记录默认 False，支持开通指定与管理员切换，非布尔拒绝，变更入 config 审计，且不随降级清除。"""
+        boss_sid, amy_who = self._create_ssh_accounts()
         # 4. set_ssh_setup 切换普通用户与管理员（管理员降级不清除），非布尔 400，不存在 404，变更入 config 审计
         U.set_ssh_setup("amy", True, "boss")
         me_on = U.me(amy_who, "lan")
@@ -492,7 +506,7 @@ class ScopeTest(UsersBase):
         self.assertEqual(e.exception.code, 401)
 
 
-class AdminTest(UsersBase):
+class AdminTest(UsersBase, SmallTest):
     def test_last_admin_cannot_be_demoted(self):
         self.admin()
         with self.assertRaises(U.Denied) as e:
@@ -527,7 +541,7 @@ class AdminTest(UsersBase):
 
     def test_remove_then_same_name_does_not_inherit_person(self):
         """删账号时人员绑定随账号一起删（#19：主机清单的 [fleet.account_people] 不再读，删账号也不再改主机清单）；同名新账号要重新选人。"""
-        hosts = Path(os.environ["LABMON_HOSTS"])
+        hosts = self.tmp / "hosts.toml"
         text = '[fleet]\n\n[fleet.account_people]\namy = "AMY"\n'
         hosts.write_text(text)
         self.admin()
@@ -616,16 +630,8 @@ class AdminTest(UsersBase):
         L = U.listing(t=T0)
         self.assertEqual([(u["name"], u["role"], u["pw"], len(u["sessions"]), len(u["tokens"])) for u in L["users"]], [("boss", "admin", True, 1, 1)])
 
-    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.getuid")
-    def test_local_ok_refuses_other_owner(self):
-        self.admin()
-        U.local_ok()
-        with mock.patch("os.getuid", return_value=os.getuid() + 1):
-            with self.assertRaises(U.Denied):
-                U.local_ok()
 
-
-class PeopleTest(UsersBase):
+class PeopleTest(UsersBase, SmallTest):
     """#19：账号对应的组内人员只认账号库的显式绑定（fleet_person）。项目主人只经 owner_of 判。"""
 
     def legacy(self, *names, role="user"):
@@ -693,7 +699,7 @@ class PeopleTest(UsersBase):
         self.assertEqual(next(iter(U._read()["tokens"].values()))["client_commit"], b)
 
 
-class ViewTest(UsersBase):
+class ViewTest(UsersBase, SmallTest):
     def test_user_view_strips_fleet(self):
         self.admin()
         fixtures.add_account("amy", "user", "boss", t=T0)
@@ -774,14 +780,55 @@ class ViewTest(UsersBase):
         snap["server"] = {"role": "primary", "id": "srv-main", "say": ""}
         self.assertEqual(U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))["server"], {"role": "primary", "say": ""})
 
-    def test_user_view_member_disk_self_fleet_and_pool(self):
-        """#211：普通用户只看到本人共享盘、自己持有的服务器（借出保留借用人名并脱敏对方进程）和所属算力池聚合概况（非成员为 None）。"""
-        from labmon import fleetboot as FB, pool as PO
-        self.admin()
-        FB.set_person("OWNER", create=True, roster_only=True)
-        fixtures.add_account("amy", "user", "boss", t=T0, person="OWNER")
-        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
-        snap = {
+    def _member_fleet(self):
+        return {
+            "ops": {"boot": {"srv-b": {"image": "secret-img"}}, "people": {"OTHER": {}}},
+            "holders": [{"holder": "OWNER"}, {"holder": "OTHER"}],
+            "quota": {"private": 1, "public": 2},
+            "interval": 600, "share": {"vram": 0.3}, "names": {"job": "实验"},
+            "servers": [
+                {
+                    "id": "srv-b", "holder": "OWNER", "job": "OWNER", "label": "OWNER", "pool": "pool-public", "public": True,
+                    "state": "job", "last": T0 - 60, "lease_end": T0 + 86400, "lease_cut": T0 + 80000,
+                    "reserve": {"vram": 2.0}, "using": "VS Code 远程连着",
+                    "borrow": {"since": T0 - 3600, "until": T0 + 3600, "by": "ME", "for": ["secret-proj"], "away": T0 + 3600, "returned": None},
+                    "lend": {"on": True, "open": True, "lent": False, "say": "入池，全天"},
+                    "strip": [["job", 0.0, ["ME"]], ["keepalive", 0.8]],
+                    "sample": {
+                        "state": "job", "util": 80,
+                        "work": [
+                            {"kind": "keepalive", "label": "keep_alive.py", "mb": 700, "n": 1, "etime": 100},
+                            {"kind": "job", "label": "python secret_train.py", "mb": 20000, "n": 2, "etime": 500,
+                             "cwd": "/data/share/other/secret_repo", "chain": ["bash secret.sh"], "args": "--token xyz", "owner": "ME", "pid": 999},
+                            {"kind": "job", "label": "owner_tool.py", "mb": 1000, "n": 1, "etime": 50, "owner": "OWNER", "cwd": "/data/share/owner/work"},
+                        ],
+                    },
+                },
+                {"id": "srv-other", "holder": "OTHER", "state": "job", "lend": {"on": True, "open": True, "lent": True, "say": "算力池借着"}},
+            ],
+            "mine": [
+                {
+                    "id": "srv-mine", "holder": "OWNER", "mine": True, "state": "job",
+                    "lend": {"on": True, "open": True, "mine": True, "placed": 1, "say": "入池，全天；跑着池里 1 条清单"},
+                    "work": [
+                        {"kind": "job", "label": "my_job", "mb": 10000},
+                        {"kind": "job", "label": "secret_other_job", "mb": 12000},
+                    ],
+                    "sample": {"work": [
+                        {"kind": "job", "label": "my_job", "mb": 10000, "n": 1, "etime": 100, "cwd": "/data/owner/p1"},
+                        {"kind": "job", "label": "secret_other_job", "mb": 12000, "n": 1, "etime": 200, "cwd": "/data/other/p2"},
+                    ]},
+                },
+                {"id": "srv-other-mine", "holder": "OTHER", "mine": True, "state": "job"},
+            ],
+            "unknown": [
+                {"id": "srv-b", "holder": "OWNER", "kind": "unknown", "label": "proc", "mb": 500, "n": 1, "cwd": "/secret/path", "chain": ["secret"]},
+                {"id": "srv-other", "holder": "OTHER", "kind": "unknown", "label": "other_proc", "mb": 500, "n": 1},
+            ],
+        }
+
+    def _member_snapshot(self):
+        return {
             "generated": T0,
             "hosts": [
                 {"id": "srv-mine", "worker_up": True, "status": {
@@ -814,51 +861,7 @@ class ViewTest(UsersBase):
                     {"key": "over:OTHER", "msg": "OTHER 超提醒线"},
                 ],
             },
-            "fleet": {
-                "ops": {"boot": {"srv-b": {"image": "secret-img"}}, "people": {"OTHER": {}}},
-                "holders": [{"holder": "OWNER"}, {"holder": "OTHER"}],
-                "quota": {"private": 1, "public": 2},
-                "interval": 600, "share": {"vram": 0.3}, "names": {"job": "实验"},
-                "servers": [
-                    {
-                        "id": "srv-b", "holder": "OWNER", "job": "OWNER", "label": "OWNER", "pool": "pool-public", "public": True,
-                        "state": "job", "last": T0 - 60, "lease_end": T0 + 86400, "lease_cut": T0 + 80000,
-                        "reserve": {"vram": 2.0}, "using": "VS Code 远程连着",
-                        "borrow": {"since": T0 - 3600, "until": T0 + 3600, "by": "ME", "for": ["secret-proj"], "away": T0 + 3600, "returned": None},
-                        "lend": {"on": True, "open": True, "lent": False, "say": "入池，全天"},
-                        "strip": [["job", 0.0, ["ME"]], ["keepalive", 0.8]],
-                        "sample": {
-                            "state": "job", "util": 80,
-                            "work": [
-                                {"kind": "keepalive", "label": "keep_alive.py", "mb": 700, "n": 1, "etime": 100},
-                                {"kind": "job", "label": "python secret_train.py", "mb": 20000, "n": 2, "etime": 500,
-                                 "cwd": "/data/share/other/secret_repo", "chain": ["bash secret.sh"], "args": "--token xyz", "owner": "ME", "pid": 999},
-                                {"kind": "job", "label": "owner_tool.py", "mb": 1000, "n": 1, "etime": 50, "owner": "OWNER", "cwd": "/data/share/owner/work"},
-                            ],
-                        },
-                    },
-                    {"id": "srv-other", "holder": "OTHER", "state": "job", "lend": {"on": True, "open": True, "lent": True, "say": "算力池借着"}},
-                ],
-                "mine": [
-                    {
-                        "id": "srv-mine", "holder": "OWNER", "mine": True, "state": "job",
-                        "lend": {"on": True, "open": True, "mine": True, "placed": 1, "say": "入池，全天；跑着池里 1 条清单"},
-                        "work": [
-                            {"kind": "job", "label": "my_job", "mb": 10000},
-                            {"kind": "job", "label": "secret_other_job", "mb": 12000},
-                        ],
-                        "sample": {"work": [
-                            {"kind": "job", "label": "my_job", "mb": 10000, "n": 1, "etime": 100, "cwd": "/data/owner/p1"},
-                            {"kind": "job", "label": "secret_other_job", "mb": 12000, "n": 1, "etime": 200, "cwd": "/data/other/p2"},
-                        ]},
-                    },
-                    {"id": "srv-other-mine", "holder": "OTHER", "mine": True, "state": "job"},
-                ],
-                "unknown": [
-                    {"id": "srv-b", "holder": "OWNER", "kind": "unknown", "label": "proc", "mb": 500, "n": 1, "cwd": "/secret/path", "chain": ["secret"]},
-                    {"id": "srv-other", "holder": "OTHER", "kind": "unknown", "label": "other_proc", "mb": 500, "n": 1},
-                ],
-            },
+            "fleet": self._member_fleet(),
             "regs": [
                 {"host": "pool", "state": "pool", "queues": [{"root": "/data/owner/p1", "jobs": "jobs/a.txt", "project": "p1"}]},
                 {"host": "srv-mine", "state": "active", "queues": [
@@ -868,6 +871,15 @@ class ViewTest(UsersBase):
             ],
             "pool": {"pools": []},
         }
+
+    def test_user_view_member_disk_self_fleet_and_pool(self):
+        """#211：普通用户只看到本人共享盘、自己持有的服务器（借出保留借用人名并脱敏对方进程）和所属算力池聚合概况（非成员为 None）。"""
+        from labmon import fleetboot as FB
+        self.admin()
+        FB.set_person("OWNER", create=True, roster_only=True)
+        fixtures.add_account("amy", "user", "boss", t=T0, person="OWNER")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        snap = self._member_snapshot()
         acc = U.Access({"p1"}, {"srv-mine"}, {"srv-mine"})
         v0 = U.view(amy, snap, acc)
         self.assertIsNone(v0["pool"])                                        # PR 1 清理旧借用池后安全降级为 None
@@ -956,13 +968,8 @@ class ViewTest(UsersBase):
         self.assertEqual(ve["sched"]["people_n"], 3)
         self.assertNotIn("secret-other", json.dumps(ve, ensure_ascii=False))
 
-    def test_user_view_weighted_sched_and_pool_shares_readonly(self):
-        """#455：普通用户调度卡带匿名总权重分母 people_w 且不泄露他人；本池成员只读可见本池权重分布 shares/member_weights，非成员不可见。"""
-        from labmon import config as CF
-        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
-        carol = U.Ident("carol", "user", frozenset({"read"}), "session", "k")
-        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
-        snap = {
+    def _weighted_snapshot(self):
+        return {
             "generated": T0,
             "hosts": [{
                 "id": "srv-a",
@@ -997,6 +1004,14 @@ class ViewTest(UsersBase):
                 }],
             },
         }
+
+    def test_user_view_weighted_sched_and_pool_shares_readonly(self):
+        """#455：普通用户调度卡带匿名总权重分母 people_w 且不泄露他人；本池成员只读可见本池权重分布 shares/member_weights，非成员不可见。"""
+        from labmon import config as CF
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        carol = U.Ident("carol", "user", frozenset({"read"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        snap = self._weighted_snapshot()
         pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["srv-a"], "active_hosts": ["srv-a"],
                        "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/labmon"}}
         with mock.patch.object(CF, "pools", return_value=pm):
@@ -1064,15 +1079,154 @@ class ViewTest(UsersBase):
         vu_zero = U.view(amy, {**snap, "sched": sc_zero}, U.Access({"p-amy"}, set(), set()))
         self.assertEqual((vu_zero["sched"]["cpeople_n"], vu_zero["sched"]["cpeople_w"]), (0, 0.0))
 
-    def test_user_view_clean_host_full_isolation(self):
-        """#442：普通用户共享主机快照经唯一 _clean_host 彻底隔离他人项目/任务/命令/路径/日志/份额/存储/进程明细。"""
-        from labmon.worker.pure import other_load
+    def _shared_jobs(self):
+        return {
+            "t": T0,
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "used": 20000, "total": 46068},
+                              {"i": 1, "uuid": "G1", "used": 15000, "total": 46068}]},
+            "running": [
+                {"project": "my-proj", "name": "my_run", "pid": 1001, "gpus": ["G0"], "t0": T0 - 100,
+                 "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "cmd": "python my_train.py",
+                 "log": "logs/my_run.log", "tail": ["step 10"], "link": "my-proj",
+                 "use": {"vram": 8000, "ram": 4.0, "cores": 2.0, "with_gpu": ["secret_train_job", "GPU 保活"],
+                         "with_host": ["secret_train_job"]},
+                 "acct": {"ram": 6.0, "vram": 10000, "cpu": 4.0}},
+                {"project": "secret-proj", "name": "secret_train_job", "pid": 2002, "gpus": ["G0", "G1"], "t0": T0 - 200,
+                 "root": "/data/bob/secret-proj", "queue": "jobs/b.txt", "cmd": "python secret_train.py --key xyz",
+                 "log": "logs/secret.log", "tail": ["secret_loss=0.1"], "link": "secret-proj",
+                 "tag": "secret-tag", "stop": "term", "excl": "gpu", "est_min": 60,
+                 "use": {"vram": 16000, "vram_peak": 18000, "ram": 12.0, "ram_peak": 14.0, "cores": 4.0,
+                         "with_gpu": ["my_run"], "with_host": ["my_run"]},
+                 "acct": {"ram": 16.0, "vram": 20000, "cpu": 4.0}},
+                {"project": "secret-proj", "name": "hold_secret", "pid": 2003, "gpus": [], "t0": T0 - 50,
+                 "cmd": "sleep 3600", "root": "/data/bob/secret-proj"},
+            ],
+            "external": [
+                {"project": "secret-proj", "name": "secret_ext_job", "pid": 2004, "gpus": ["G1"], "t0": T0 - 80,
+                 "root": "/data/bob/secret-proj", "queue": "old.txt", "cmd": "bash secret_ext.sh",
+                 "log": "secret_ext.log", "tail": ["ext secret"], "link": "secret-proj",
+                 "use": {"vram": 4000, "ram": 2.0, "cores": 1.0}},
+            ],
+            "waiting": [
+                {"project": "my-proj", "name": "my_wait", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
+                 "why": "显存不够", "since": T0 - 60,
+                 "pos": {"n": 2, "ratio": 1.2, "barrier": False, "behind": ["secret-proj", "secret_wait_job"]}},
+                {"project": "secret-proj", "name": "secret_wait_job", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                 "why": "等 secret-proj/prev_secret", "since": T0 - 300,
+                 "pos": {"n": 1, "ratio": 0.5, "barrier": True}},
+            ],
+        }
+
+    def _shared_queues(self):
         from labmon.worker.queue import qslug
-        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
-        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
         own_qkey = qslug("/data/amy/my-proj", "jobs/a.txt")
         oth_qkey = qslug("/data/bob/secret-proj", "jobs/b.txt")
-        snap = {
+        return {
+            "queues": [
+                {"project": "my-proj", "root": "/data/amy/my-proj", "jobs": "jobs/a.txt", "empty": False},
+                {"project": "secret-proj", "root": "/data/bob/secret-proj", "jobs": "jobs/b.txt", "empty": False},
+            ],
+            "todo": [
+                {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "jobs": ["my_run", "my_wait"]},
+                {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                 "jobs": ["secret_train_job", "secret_wait_job", "secret_q2"]},
+            ],
+            "plan": {"t": T0, "lanes": [
+                {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
+                 "jobs": [{"name": "my_wait", "t0": T0 + 100, "t1": T0 + 500, "gpus": [0],
+                           "after": [["secret-proj", "secret_train_job"], ["my-proj", "my_run"]]}]},
+                {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                 "jobs": [{"name": "secret_wait_job", "t0": T0 + 200, "t1": T0 + 900, "gpus": [1]}]},
+            ]},
+            "voided": [
+                {"project": "my-proj", "name": "my_void", "why": "打扰", "t": T0 - 10},
+                {"project": "secret-proj", "name": "secret_void", "why": "打扰", "t": T0 - 10},
+            ],
+            # 算力池共享清单（#581）：每项带项目名与清单路径，普通用户只留本人项目的
+            "shared_lists": [
+                {"root": "/data/amy/my-proj", "jobs": "jobs/s.txt", "project": "my-proj", "pool": "gpu", "par": 2, "next": T0, "fc": True},
+                {"root": "/data/bob/secret-proj", "jobs": "jobs/secret_shared.txt", "project": "secret-proj", "pool": "gpu", "par": 1},
+            ],
+            "dep_miss": [["my-proj", "my_dep", int(T0)], ["secret-proj", "secret_dep", int(T0)]],
+            "offers": [
+                {"project": "my-proj", "jobs": ["my_wait"]},
+                {"project": "secret-proj", "jobs": ["secret_wait_job"]},
+            ],
+            "reg_idle": {
+                own_qkey: {"since": int(T0 - 60), "sleep": False},
+                oth_qkey: {"since": int(T0 - 120), "sleep": True},
+            },
+            "throttle": {
+                "thr": 35.0, "for": 600, "alert": True, "other": 0.2,
+                "over": [
+                    {"project": "my-proj", "name": "my_run", "cores": 5.0, "give": 4},
+                    {"project": "secret-proj", "name": "secret_train_job", "cores": 8.0, "give": 4},
+                ],
+            },
+            "overrides": [
+                {"kind": "drain", "target": "shared-1", "by": "boss"},
+                {"kind": "pause", "target": "my-proj", "by": "amy"},
+                {"kind": "pause", "target": "secret-proj", "by": "bob"},
+                {"kind": "focus", "target": "secret-proj", "by": "boss"},
+                {"kind": "guest", "target": "my-proj,secret-proj", "by": "boss"},
+            ],
+            "local": {"t": T0, "jobs": [
+                {"project": "my-proj", "job": "my_wait", "files": ["/tmp/my.bin"], "bytes": 100, "heal": True},
+                {"project": "secret-proj", "job": "secret_wait_job", "files": ["/tmp/secret_weights.pt"], "bytes": 999, "heal": False},
+            ]},
+        }
+
+    def _shared_resources(self):
+        return {
+            "share": {
+                "wait_cap_min": 30, "half_life_h": 24,
+                "weight": {"my-proj": 1.0, "secret-proj": 2.0, "third-proj": 1.5},
+                "use": {"my-proj": 10.5, "secret-proj": 20.0, "third-proj": 5.5},
+                "run": {"my-proj": 1.0, "secret-proj": 2.0},
+            },
+            "storage": {
+                "t": T0, "own": 1024,
+                "local": {"my-proj": {"cache": 10, "scratch": 5}, "secret-proj": {"cache": 99, "scratch": 88}},
+                "projects": {"/data/amy/my-proj": "my-proj", "/data/bob/secret-proj": "secret-proj"},
+                "work": {"root": "/work", "t": T0, "b": 500, "pending": 0, "common": {"datasets": {"b": 50}},
+                         "projects": {"my-proj": {"b": 100}, "secret-proj": {"b": 300}}},
+                "wrote": {"since": T0 - 3600, "b": 8000, "n": 10, "pending": 0, "t": T0,
+                          "top": [["/tmp/bob_secret_cache", 6000, T0 - 120]], "more": [1, 2000]},
+            },
+            "disk": {"root": "/data", "units": 10, "pending": 1, "now": "/data/bob/secret-proj/checkpoints"},
+            "gpu_procs": [
+                {"uuid": "G0", "mb": 500, "owner": "keepalive", "hpid": 100, "pid": 10, "t0": T0 - 1000},
+                {"uuid": "G0", "mb": 8000, "owner": "job", "project": "my-proj", "job": "my_run", "hpid": 10010, "pid": 1001, "comm": "python"},
+                {"uuid": "G0", "mb": 9000, "owner": "job", "project": "secret-proj", "job": "secret_train_job", "hpid": 20020, "pid": 2002, "comm": "secret_bin"},
+                {"uuid": "G1", "mb": 3000, "owner": "job", "project": "secret-proj", "job": "my_run", "hpid": 20021, "pid": 2099, "comm": "collision_bin"},
+                {"uuid": "G1", "mb": 2000, "owner": "other", "hpid": 30030, "pid": 3003, "comm": "secret_manual_proc"},
+            ],
+            "watchdogs": {"frozen": [{"pid": 4242, "cmd": "bash /data/bob/secret_ka_watch.sh", "cwd": "/data/bob"}], "seen": []},
+            "guest": {"keep": {"vram": 4096}, "back": ["PID 8888 (secret_owner_proc)"]},
+        }
+
+    def _shared_work_disk(self):
+        return {
+            "root": "/work", "total": 1000, "free": 400, "used": 600, "work_b": 500,
+            "warn_gb": 50, "stop_gb": 10, "quota_gb": 800, "low": False, "quota_warn": False,
+            "projects": {
+                "my-proj": {"b": 100, "dir": "projects/my-proj"},
+                "secret-proj": {"b": 300, "dir": "projects/secret-proj"},
+            },
+            "dirs": [
+                {"u": "projects/my-proj", "name": "my-proj", "p": "my-proj", "b": 100},
+                {"u": "projects/secret-proj", "name": "secret-proj", "p": "secret-proj", "b": 300},
+                {"u": "datasets", "name": "datasets", "p": None, "b": 50},
+                {"u": "secret_unreg_dir", "name": "secret_unreg_dir", "p": None, "b": 50},
+            ],
+            "reclaimable": [
+                {"u": "projects/my-proj", "project": "my-proj", "b": 100},
+                {"u": "projects/secret-proj", "project": "secret-proj", "b": 300},
+            ],
+        }
+
+    def _shared_host_snapshot(self):
+        return {
             "generated": T0,
             "hosts": [{
                 "id": "shared-1",
@@ -1085,24 +1239,7 @@ class ViewTest(UsersBase):
                     {"project": "secret-proj", "name": "secret_done_job", "t1": T0 - 5, "min": 8, "rc": "0",
                      "cmd": "python secret_done.py", "root": "/data/bob/secret-proj"},
                 ],
-                "work_disk": {
-                    "root": "/work", "total": 1000, "free": 400, "used": 600, "work_b": 500,
-                    "warn_gb": 50, "stop_gb": 10, "quota_gb": 800, "low": False, "quota_warn": False,
-                    "projects": {
-                        "my-proj": {"b": 100, "dir": "projects/my-proj"},
-                        "secret-proj": {"b": 300, "dir": "projects/secret-proj"},
-                    },
-                    "dirs": [
-                        {"u": "projects/my-proj", "name": "my-proj", "p": "my-proj", "b": 100},
-                        {"u": "projects/secret-proj", "name": "secret-proj", "p": "secret-proj", "b": 300},
-                        {"u": "datasets", "name": "datasets", "p": None, "b": 50},
-                        {"u": "secret_unreg_dir", "name": "secret_unreg_dir", "p": None, "b": 50},
-                    ],
-                    "reclaimable": [
-                        {"u": "projects/my-proj", "project": "my-proj", "b": 100},
-                        {"u": "projects/secret-proj", "project": "secret-proj", "b": 300},
-                    ],
-                },
+                "work_disk": self._shared_work_disk(),
                 "borrow": {
                     "holder": "OWNER", "since": T0 - 3600, "until": T0 + 3600, "by": "boss",
                     "for": ["my-proj", "secret-proj"], "away": T0 + 3600,
@@ -1118,117 +1255,9 @@ class ViewTest(UsersBase):
                              "top": [["/tmp/bob_secret_cache", 6.0, T0 - 120]], "more": [1, 2.0]},
                 },
                 "status": {
-                    "t": T0,
-                    "info": {"gpus": [{"i": 0, "uuid": "G0", "used": 20000, "total": 46068},
-                                      {"i": 1, "uuid": "G1", "used": 15000, "total": 46068}]},
-                    "running": [
-                        {"project": "my-proj", "name": "my_run", "pid": 1001, "gpus": ["G0"], "t0": T0 - 100,
-                         "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "cmd": "python my_train.py",
-                         "log": "logs/my_run.log", "tail": ["step 10"], "link": "my-proj",
-                         "use": {"vram": 8000, "ram": 4.0, "cores": 2.0, "with_gpu": ["secret_train_job", "GPU 保活"],
-                                 "with_host": ["secret_train_job"]},
-                         "acct": {"ram": 6.0, "vram": 10000, "cpu": 4.0}},
-                        {"project": "secret-proj", "name": "secret_train_job", "pid": 2002, "gpus": ["G0", "G1"], "t0": T0 - 200,
-                         "root": "/data/bob/secret-proj", "queue": "jobs/b.txt", "cmd": "python secret_train.py --key xyz",
-                         "log": "logs/secret.log", "tail": ["secret_loss=0.1"], "link": "secret-proj",
-                         "tag": "secret-tag", "stop": "term", "excl": "gpu", "est_min": 60,
-                         "use": {"vram": 16000, "vram_peak": 18000, "ram": 12.0, "ram_peak": 14.0, "cores": 4.0,
-                                 "with_gpu": ["my_run"], "with_host": ["my_run"]},
-                         "acct": {"ram": 16.0, "vram": 20000, "cpu": 4.0}},
-                        {"project": "secret-proj", "name": "hold_secret", "pid": 2003, "gpus": [], "t0": T0 - 50,
-                         "cmd": "sleep 3600", "root": "/data/bob/secret-proj"},
-                    ],
-                    "external": [
-                        {"project": "secret-proj", "name": "secret_ext_job", "pid": 2004, "gpus": ["G1"], "t0": T0 - 80,
-                         "root": "/data/bob/secret-proj", "queue": "old.txt", "cmd": "bash secret_ext.sh",
-                         "log": "secret_ext.log", "tail": ["ext secret"], "link": "secret-proj",
-                         "use": {"vram": 4000, "ram": 2.0, "cores": 1.0}},
-                    ],
-                    "waiting": [
-                        {"project": "my-proj", "name": "my_wait", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
-                         "why": "显存不够", "since": T0 - 60,
-                         "pos": {"n": 2, "ratio": 1.2, "barrier": False, "behind": ["secret-proj", "secret_wait_job"]}},
-                        {"project": "secret-proj", "name": "secret_wait_job", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
-                         "why": "等 secret-proj/prev_secret", "since": T0 - 300,
-                         "pos": {"n": 1, "ratio": 0.5, "barrier": True}},
-                    ],
-                    "queues": [
-                        {"project": "my-proj", "root": "/data/amy/my-proj", "jobs": "jobs/a.txt", "empty": False},
-                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "jobs": "jobs/b.txt", "empty": False},
-                    ],
-                    "todo": [
-                        {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "jobs": ["my_run", "my_wait"]},
-                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
-                         "jobs": ["secret_train_job", "secret_wait_job", "secret_q2"]},
-                    ],
-                    "plan": {"t": T0, "lanes": [
-                        {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
-                         "jobs": [{"name": "my_wait", "t0": T0 + 100, "t1": T0 + 500, "gpus": [0],
-                                   "after": [["secret-proj", "secret_train_job"], ["my-proj", "my_run"]]}]},
-                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
-                         "jobs": [{"name": "secret_wait_job", "t0": T0 + 200, "t1": T0 + 900, "gpus": [1]}]},
-                    ]},
-                    "voided": [
-                        {"project": "my-proj", "name": "my_void", "why": "打扰", "t": T0 - 10},
-                        {"project": "secret-proj", "name": "secret_void", "why": "打扰", "t": T0 - 10},
-                    ],
-                    # 算力池共享清单（#581）：每项带项目名与清单路径，普通用户只留本人项目的
-                    "shared_lists": [
-                        {"root": "/data/amy/my-proj", "jobs": "jobs/s.txt", "project": "my-proj", "pool": "gpu", "par": 2, "next": T0, "fc": True},
-                        {"root": "/data/bob/secret-proj", "jobs": "jobs/secret_shared.txt", "project": "secret-proj", "pool": "gpu", "par": 1},
-                    ],
-                    "dep_miss": [["my-proj", "my_dep", int(T0)], ["secret-proj", "secret_dep", int(T0)]],
-                    "offers": [
-                        {"project": "my-proj", "jobs": ["my_wait"]},
-                        {"project": "secret-proj", "jobs": ["secret_wait_job"]},
-                    ],
-                    "reg_idle": {
-                        own_qkey: {"since": int(T0 - 60), "sleep": False},
-                        oth_qkey: {"since": int(T0 - 120), "sleep": True},
-                    },
-                    "throttle": {
-                        "thr": 35.0, "for": 600, "alert": True, "other": 0.2,
-                        "over": [
-                            {"project": "my-proj", "name": "my_run", "cores": 5.0, "give": 4},
-                            {"project": "secret-proj", "name": "secret_train_job", "cores": 8.0, "give": 4},
-                        ],
-                    },
-                    "overrides": [
-                        {"kind": "drain", "target": "shared-1", "by": "boss"},
-                        {"kind": "pause", "target": "my-proj", "by": "amy"},
-                        {"kind": "pause", "target": "secret-proj", "by": "bob"},
-                        {"kind": "focus", "target": "secret-proj", "by": "boss"},
-                        {"kind": "guest", "target": "my-proj,secret-proj", "by": "boss"},
-                    ],
-                    "local": {"t": T0, "jobs": [
-                        {"project": "my-proj", "job": "my_wait", "files": ["/tmp/my.bin"], "bytes": 100, "heal": True},
-                        {"project": "secret-proj", "job": "secret_wait_job", "files": ["/tmp/secret_weights.pt"], "bytes": 999, "heal": False},
-                    ]},
-                    "share": {
-                        "wait_cap_min": 30, "half_life_h": 24,
-                        "weight": {"my-proj": 1.0, "secret-proj": 2.0, "third-proj": 1.5},
-                        "use": {"my-proj": 10.5, "secret-proj": 20.0, "third-proj": 5.5},
-                        "run": {"my-proj": 1.0, "secret-proj": 2.0},
-                    },
-                    "storage": {
-                        "t": T0, "own": 1024,
-                        "local": {"my-proj": {"cache": 10, "scratch": 5}, "secret-proj": {"cache": 99, "scratch": 88}},
-                        "projects": {"/data/amy/my-proj": "my-proj", "/data/bob/secret-proj": "secret-proj"},
-                        "work": {"root": "/work", "t": T0, "b": 500, "pending": 0, "common": {"datasets": {"b": 50}},
-                                 "projects": {"my-proj": {"b": 100}, "secret-proj": {"b": 300}}},
-                        "wrote": {"since": T0 - 3600, "b": 8000, "n": 10, "pending": 0, "t": T0,
-                                  "top": [["/tmp/bob_secret_cache", 6000, T0 - 120]], "more": [1, 2000]},
-                    },
-                    "disk": {"root": "/data", "units": 10, "pending": 1, "now": "/data/bob/secret-proj/checkpoints"},
-                    "gpu_procs": [
-                        {"uuid": "G0", "mb": 500, "owner": "keepalive", "hpid": 100, "pid": 10, "t0": T0 - 1000},
-                        {"uuid": "G0", "mb": 8000, "owner": "job", "project": "my-proj", "job": "my_run", "hpid": 10010, "pid": 1001, "comm": "python"},
-                        {"uuid": "G0", "mb": 9000, "owner": "job", "project": "secret-proj", "job": "secret_train_job", "hpid": 20020, "pid": 2002, "comm": "secret_bin"},
-                        {"uuid": "G1", "mb": 3000, "owner": "job", "project": "secret-proj", "job": "my_run", "hpid": 20021, "pid": 2099, "comm": "collision_bin"},
-                        {"uuid": "G1", "mb": 2000, "owner": "other", "hpid": 30030, "pid": 3003, "comm": "secret_manual_proc"},
-                    ],
-                    "watchdogs": {"frozen": [{"pid": 4242, "cmd": "bash /data/bob/secret_ka_watch.sh", "cwd": "/data/bob"}], "seen": []},
-                    "guest": {"keep": {"vram": 4096}, "back": ["PID 8888 (secret_owner_proc)"]},
+                    **self._shared_jobs(),
+                    **self._shared_queues(),
+                    **self._shared_resources(),
                 },
             }],
             "occ": {
@@ -1240,43 +1269,8 @@ class ViewTest(UsersBase):
             },
             "colors": {"my-proj": "#111", "secret-proj": "#222"},
         }
-        # #550：管理员在可见公共主机视图保留各人各项目运行/时间线明细（绝不含 access），普通用户 100% 脱敏不变
-        v_boss = U.view(boss, snap)
-        self.assertNotIn("access", v_boss)
-        self.assertIn("secret_train_job", json.dumps(v_boss["hosts"], ensure_ascii=False))
-        self.assertIn("secret_train_job", json.dumps(v_boss["occ"], ensure_ascii=False))
-        self.assertIn("secret-proj", v_boss["colors"])
-        self.assertIn("secret-proj", v_boss["proj_meta"])
 
-        acc = U.Access({"my-proj"}, {"shared-1"}, {"shared-1"})
-        v = U.view(amy, snap, acc)
-        host = v["hosts"][0]
-        st = host["status"]
-
-        # 1. 全文序列化零泄露断言（严禁包含任何他人项目 ID、任务名、命令、路径、日志或进程名）
-        dumped = json.dumps({"hosts": v["hosts"], "occ": v["occ"], "colors": v["colors"]}, ensure_ascii=False)
-        for secret in (
-            "secret-proj", "third-proj", "secret_train_job", "secret_train.py", "secret_ext_job", "secret_ext.sh",
-            "secret_wait_job", "prev_secret", "secret_done_job", "secret_done.py", "secret_void", "secret_dep",
-            "secret_q2", "hold_secret", "secret-tag", "secret_loss", "secret_unreg_dir", "secret_weights.pt",
-            "secret_bin", "collision_bin", "secret_manual_proc", "secret_ka_watch", "secret_owner_proc",
-            "secret_user_proc", "bob_secret_cache", "/data/bob", "秘密车道", "checkpoints", "secret_other_done",
-        ):
-            self.assertNotIn(secret, dumped, f"泄露了敏感串: {secret}")
-
-        # 2. 正向验证：匿名资源占位与本人明细完整可用
-        self.assertEqual(host["log"], [])
-        self.assertEqual([r["name"] for r in host["done"]], ["my_done"])
-        self.assertEqual(host["done"][0]["with_gpu"], ["GPU 保活", "他人任务", "my_run"])
-        self.assertEqual(host["done"][0]["with_host"], ["他人任务"])
-        self.assertEqual(host["borrow"]["for"], ["my-proj"])
-        self.assertNotIn("away", host["borrow"])
-        self.assertEqual(len(host["borrow"]["late"]), 1)
-        self.assertEqual(host["borrow"]["back"], ["对方正在使用"])
-        self.assertEqual(list(host["work_disk"]["projects"]), ["my-proj"])
-        self.assertEqual([d["name"] for d in host["work_disk"]["dirs"]], ["my-proj", "datasets"])
-        self.assertEqual([r["project"] for r in host["work_disk"]["reclaimable"]], ["my-proj"])
-
+    def _assert_shared_jobs(self, st):
         # running / external
         self.assertEqual(len(st["running"]), 3)
         self.assertEqual(st["running"][0]["name"], "my_run")
@@ -1317,6 +1311,7 @@ class ViewTest(UsersBase):
                          [("drain", "shared-1"), ("pause", "my-proj"), ("guest", "my-proj")])
         self.assertEqual([r["project"] for r in st["local"]["jobs"]], ["my-proj"])
 
+    def _assert_shared_resources(self, st):
         # share / storage / disk / gpu_procs / watchdogs / guest
         self.assertEqual(st["share"]["use"], {"my-proj": 10.5})
         self.assertEqual(st["share"]["use_total"], 36.0)
@@ -1336,6 +1331,51 @@ class ViewTest(UsersBase):
         ])
         self.assertIsNone(st["watchdogs"])
         self.assertEqual(st["guest"]["back"], ["对方正在使用"])
+
+    def test_user_view_clean_host_full_isolation(self):
+        """#442：普通用户共享主机快照经唯一 _clean_host 彻底隔离他人项目/任务/命令/路径/日志/份额/存储/进程明细。"""
+        from labmon.worker.pure import other_load
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        snap = self._shared_host_snapshot()
+        # #550：管理员在可见公共主机视图保留各人各项目运行/时间线明细（绝不含 access），普通用户 100% 脱敏不变
+        v_boss = U.view(boss, snap)
+        self.assertNotIn("access", v_boss)
+        self.assertIn("secret_train_job", json.dumps(v_boss["hosts"], ensure_ascii=False))
+        self.assertIn("secret_train_job", json.dumps(v_boss["occ"], ensure_ascii=False))
+        self.assertIn("secret-proj", v_boss["colors"])
+        self.assertIn("secret-proj", v_boss["proj_meta"])
+
+        acc = U.Access({"my-proj"}, {"shared-1"}, {"shared-1"})
+        v = U.view(amy, snap, acc)
+        host = v["hosts"][0]
+        st = host["status"]
+
+        # 1. 全文序列化零泄露断言（严禁包含任何他人项目 ID、任务名、命令、路径、日志或进程名）
+        dumped = json.dumps({"hosts": v["hosts"], "occ": v["occ"], "colors": v["colors"]}, ensure_ascii=False)
+        for secret in (
+            "secret-proj", "third-proj", "secret_train_job", "secret_train.py", "secret_ext_job", "secret_ext.sh",
+            "secret_wait_job", "prev_secret", "secret_done_job", "secret_done.py", "secret_void", "secret_dep",
+            "secret_q2", "hold_secret", "secret-tag", "secret_loss", "secret_unreg_dir", "secret_weights.pt",
+            "secret_bin", "collision_bin", "secret_manual_proc", "secret_ka_watch", "secret_owner_proc",
+            "secret_user_proc", "bob_secret_cache", "/data/bob", "秘密车道", "checkpoints", "secret_other_done",
+        ):
+            self.assertNotIn(secret, dumped, f"泄露了敏感串: {secret}")
+
+        # 2. 正向验证：匿名资源占位与本人明细完整可用
+        self.assertEqual(host["log"], [])
+        self.assertEqual([r["name"] for r in host["done"]], ["my_done"])
+        self.assertEqual(host["done"][0]["with_gpu"], ["GPU 保活", "他人任务", "my_run"])
+        self.assertEqual(host["done"][0]["with_host"], ["他人任务"])
+        self.assertEqual(host["borrow"]["for"], ["my-proj"])
+        self.assertNotIn("away", host["borrow"])
+        self.assertEqual(len(host["borrow"]["late"]), 1)
+        self.assertEqual(host["borrow"]["back"], ["对方正在使用"])
+        self.assertEqual(list(host["work_disk"]["projects"]), ["my-proj"])
+        self.assertEqual([d["name"] for d in host["work_disk"]["dirs"]], ["my-proj", "datasets"])
+        self.assertEqual([r["project"] for r in host["work_disk"]["reclaimable"]], ["my-proj"])
+        self._assert_shared_jobs(st)
+        self._assert_shared_resources(st)
 
         # other_load 经脱敏状态仍能准确汇总他项 1 跑/2 排（排除 hold_secret）
         self.assertEqual(other_load(st, "my-proj"), {"running": 1, "queued": 2, "until": float(T0 + 900)})
@@ -1448,31 +1488,8 @@ def _make_webp_vp8x(w: int, h: int, *, anim: bool = False) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
-class AvatarTest(unittest.TestCase):
+class AvatarTest(UsersBase, SmallTest):
     """#458：纯标准库头像纵深校验、哈希路径隔离、删号清理与多用户投影隔离。"""
-
-    def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.old_state = os.environ.get("LABMON_STATE")
-        self.old_hosts = os.environ.get("LABMON_HOSTS")
-        self.old_iter = U.ITER
-        os.environ["LABMON_STATE"] = self.td.name
-        os.environ["LABMON_HOSTS"] = str(Path(self.td.name) / "hosts.toml")
-        U.ITER = 1000
-        U._CACHE[:] = [None, U._blank()]
-
-    def tearDown(self):
-        U.ITER = self.old_iter
-        if self.old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self.old_state
-        if self.old_hosts is None:
-            os.environ.pop("LABMON_HOSTS", None)
-        else:
-            os.environ["LABMON_HOSTS"] = self.old_hosts
-        U._CACHE[:] = [None, U._blank()]
-        self.td.cleanup()
 
     def test_parse_avatar_valid_formats(self):
         self.assertEqual(U.parse_avatar(_make_png(160, 160)), ("png", 160, 160))
@@ -1530,7 +1547,28 @@ class AvatarTest(unittest.TestCase):
         self.assertFalse(p_png.exists())
         self.assertTrue(U.avatar_path("boss", "jpg").is_file())
 
-        # 账号与人员跨命名空间碰撞（alice -> Carol, bob -> Alice）无歧义映射与读取
+        admin_id = self._check_avatar_visibility(png, jpg)
+        self._check_avatar_name_collision(admin_id, png, jpg)
+
+        # 备用机拒写（过 lease.need）
+        with mock.patch.object(LS, "need", side_effect=ConfigError("standby")):
+            with self.assertRaises(ConfigError):
+                U.set_avatar("alice", png)
+            with self.assertRaises(ConfigError):
+                U.clear_avatar("alice")
+
+        # 清除头像清理文件；删号清理文件
+        U.clear_avatar("boss")
+        self.assertFalse(U.avatar_path("boss", "jpg").exists())
+        self.assertIsNone(U.read_avatar("boss", viewer=admin_id))
+
+        self.assertTrue(U.avatar_path("alice", "png").is_file())
+        U.remove("alice", "boss")
+        self.assertFalse(U.avatar_path("alice", "png").exists())
+
+    def _check_avatar_visibility(self, png, jpg):
+        from labmon import fleetboot as FB
+        # 按账号读取头像，同时核对账号与人员两套映射。
         for p in ("Carol",):
             FB.set_person(p, create=True, roster_only=True)
         U.add("carol_acct", "user", "cli", person="Carol")
@@ -1557,8 +1595,11 @@ class AvatarTest(unittest.TestCase):
         amap_alice = U.avatars_map(alice_id)
         self.assertEqual(amap_alice, amap_admin)
         self.assertEqual(U.avatars_map(bob_id), amap_admin)
+        return admin_id
 
-        # 进一步验证真实跨命名空间碰撞：账号 dave -> 人员 Bob（而账号 bob 存在且绑定人员 Bob2）
+    def _check_avatar_name_collision(self, admin_id, png, jpg):
+        from labmon import fleetboot as FB
+        # 删除再重建同名账号，验证人员名与账号名重合时的头像归属。
         FB.set_person("Eve", create=True, roster_only=True)
         U.add("eve", "user", "cli", person="Eve")
         FB.set_person("Dave", create=True, roster_only=True)
@@ -1579,76 +1620,32 @@ class AvatarTest(unittest.TestCase):
         self.assertEqual(amap_bob2["people"]["Eve"][0], "bob2")
         self.assertEqual(U.read_avatar(amap_bob2["people"]["Eve"][0], viewer=bob2_id)[1], "image/jpeg")
 
-        # 备用机拒写（过 lease.need）
-        with mock.patch.object(LS, "need", side_effect=ConfigError("standby")):
-            with self.assertRaises(ConfigError):
-                U.set_avatar("alice", png)
-            with self.assertRaises(ConfigError):
-                U.clear_avatar("alice")
 
-        # 清除头像清理文件；删号清理文件
-        U.clear_avatar("boss")
-        self.assertFalse(U.avatar_path("boss", "jpg").exists())
-        self.assertIsNone(U.read_avatar("boss", viewer=admin_id))
-
-        self.assertTrue(U.avatar_path("alice", "png").is_file())
-        U.remove("alice", "boss")
-        self.assertFalse(U.avatar_path("alice", "png").exists())
-
-
-class AdminIsolation479Test(UsersBase):
+class AdminIsolation479Test(UsersBase, SmallTest):
     """#479：多用户与管理员视角彻底隔离 + 他人个人私有主机默认即便管理员也不可见、不可用。"""
 
-    def test_is_other_private_host_and_admin_projects_and_view_projection(self):
-        from labmon import config as CF, overview as OV, projects as PJ, serve as SV
-        self.admin()
-        fixtures.add_account("alice", "user", "boss", t=T0)
-        fixtures.add_account("bob", "user", "boss", t=T0)
-        fixtures.add_account("boss2", "admin", "boss", t=T0)
-        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
-        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+    def _admin_hosts(self, h_alice, h_boss, h_ma):
+        return [
+            {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
+                "running": [
+                    {"project": "p-boss", "name": "boss_run", "gpus": ["G0"], "cmd": "python boss.py"},
+                    {"project": "p-alice", "name": "alice_secret_job", "gpus": ["G1"], "cmd": "python alice_secret.py"},
+                ],
+                "waiting": [{"project": "p-alice", "name": "alice_wait"}],
+            }},
+            h_alice,
+            h_boss,
+            h_ma,
+            {"id": "colab-alice", "ephemeral": True, "project": "p-alice"},
+            {"id": "colab-boss", "ephemeral": True, "project": "p-boss"},
+        ]
 
-        # 1. is_other_private_host 唯一判定
-        h_alice = {"id": "ext-a", "standalone": True, "share": "private", "owner": "alice", "ssh": "u@203.0.113.10"}
-        h_boss = {"id": "ext-boss", "standalone": True, "share": "private", "owner": "boss", "ssh": "u@203.0.113.11"}
-        h_pub = {"id": "pub-sa", "standalone": True, "share": "private", "ssh": "u@203.0.113.12"}
-        h_ma = {"id": "ma-a", "member_auto": True, "member_account": "alice", "users": ["alice"]}
-        self.assertTrue(CF.is_other_private_host(h_alice, boss))
-        self.assertFalse(CF.is_other_private_host(h_alice, alice))
-        self.assertTrue(CF.is_other_private_host(h_alice, None))
-        self.assertFalse(CF.is_other_private_host(h_boss, boss))
-        self.assertTrue(CF.is_other_private_host(h_boss, None))
-        self.assertFalse(CF.is_other_private_host(h_pub, boss))
-        self.assertFalse(CF.is_other_private_host(h_pub, None))
-        self.assertTrue(CF.is_other_private_host(h_ma, boss))
-        self.assertFalse(CF.is_other_private_host(h_ma, alice))
-
-        # 2. admin_projects：本人 + 历史无主，排除 alice / bob / boss2
-        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
-        PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
-        PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
-        PJ.put_config("p-boss2", 'id = "p-boss2"\n', owner="boss2")
-        self.assertEqual(U.admin_projects(boss), {"p-boss", "p-legacy"})
-
-        # 3. users.view 管理员分支全字段隔离 + 严禁写 access + 保留运维字段
-        snap = {
+    def _admin_snapshot(self, h_alice, h_boss, h_ma):
+        return {
             "generated": T0, "lan": {"ok": True}, "event_kinds": {"done": "跑完"}, "event_cats": [["link", "连接"], ["op", "平台操作"]],
             "fleet": {"servers": [{"id": "s1", "holder": "ALICE"}], "mine": []},
             "hostcheck": {"t": T0}, "server": {"role": "primary", "id": "main"},
-            "hosts": [
-                {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
-                    "running": [
-                        {"project": "p-boss", "name": "boss_run", "gpus": ["G0"], "cmd": "python boss.py"},
-                        {"project": "p-alice", "name": "alice_secret_job", "gpus": ["G1"], "cmd": "python alice_secret.py"},
-                    ],
-                    "waiting": [{"project": "p-alice", "name": "alice_wait"}],
-                }},
-                h_alice,
-                h_boss,
-                h_ma,
-                {"id": "colab-alice", "ephemeral": True, "project": "p-alice"},
-                {"id": "colab-boss", "ephemeral": True, "project": "p-boss"},
-            ],
+            "hosts": self._admin_hosts(h_alice, h_boss, h_ma),
             "projects": [
                 {"id": "p-boss", "compute": {"hosts": ["pub-1", "ext-a"], "static_hosts": ["pub-1", "ext-a"], "configured": ["pub-1", "ext-a"]}},
                 {"id": "p-legacy"},
@@ -1694,6 +1691,8 @@ class AdminIsolation479Test(UsersBase):
                 {"key": "k4", "msg": "sys wake"},
             ],
         }
+
+    def _check_admin_projection(self, boss, snap):
         va = U.view(boss, snap)
         self.assertNotIn("access", va, "管理员快照绝不可写 access，否则触发 app.js 无限刷新")
         self.assertNotIn("host_notices", va)
@@ -1723,6 +1722,8 @@ class AdminIsolation479Test(UsersBase):
         for secret in ("ext-a", "ma-a", "colab-alice"):
             self.assertNotIn(secret, dumped_work)
 
+    def _check_legacy_projects(self, boss):
+        from labmon import config as CF, projects as PJ
         # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理个人独立主机（公共固定独立机一律 owner 留空，#481）
         hf = CF.hosts_file()
         hf.write_text(
@@ -1761,6 +1762,10 @@ class AdminIsolation479Test(UsersBase):
         cfg_leg = CF.load(PJ.cfg_file("p-legacy-h"), owner=None)
         self.assertEqual([h["id"] for h in cfg_leg["hosts"]], ["ext-boss"])
         self.assertFalse(cfg_leg["hosts"][0].get("returned"))
+        return raw_map
+
+    def _check_standalone_access(self, boss, raw_map):
+        from labmon import config as CF, overview as OV
         # 4c. 公共固定独立机（owner 留空）与个人已共享独立机（owner 非空 + users 含他人）配置态 vs _host_entry 真实快照输出等价（#481）
         pub_multi = {"id": "pub-sa", "ssh": "u@203.0.113.12", "standalone": True, "share": "private",
                      "users": ["alice", "bob"]}
@@ -1769,7 +1774,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertFalse(CF.is_other_private_host(pub_multi, boss))
         self.assertFalse(CF.is_other_private_host(pub_multi, "bob"))
         self.assertIs(CF.project_host_for_owner(pub_multi, "bob"), pub_multi)
-        he_pub = OV._host_entry(pub_multi, None, None, False, None, Path(self.tmp.name), T0)
+        he_pub = OV._host_entry(pub_multi, None, None, False, None, self.tmp, T0)
         self.assertNotIn("public_standalone", he_pub)
         self.assertEqual(he_pub.get("host_kind"), "public")
         self.assertEqual(he_pub.get("shared_count"), 0)
@@ -1779,9 +1784,9 @@ class AdminIsolation479Test(UsersBase):
         va_pub_sa = U.view(boss, {
             "generated": T0, "lan": {"ok": True}, "projects": [],
             "hosts": [
-                OV._host_entry(raw_map["pub-sa-multi"], None, None, False, None, Path(self.tmp.name), T0),
-                OV._host_entry(raw_map["ext-a"], None, None, False, None, Path(self.tmp.name), T0),
-                OV._host_entry(raw_map["ext-a-shared"], None, None, False, None, Path(self.tmp.name), T0),
+                OV._host_entry(raw_map["pub-sa-multi"], None, None, False, None, self.tmp, T0),
+                OV._host_entry(raw_map["ext-a"], None, None, False, None, self.tmp, T0),
+                OV._host_entry(raw_map["ext-a-shared"], None, None, False, None, self.tmp, T0),
             ],
         })
         self.assertEqual([h["id"] for h in va_pub_sa["hosts"]], ["pub-sa-multi"])
@@ -1805,6 +1810,47 @@ class AdminIsolation479Test(UsersBase):
         self.assertIn("pub-sa-multi", rem_map)
         self.assertEqual(rem_map["pub-sa-multi"].get("users"), ["bob"])
 
+    def test_is_other_private_host_and_admin_projects_and_view_projection(self):
+        from labmon import config as CF, projects as PJ
+        self.admin()
+        fixtures.add_account("alice", "user", "boss", t=T0)
+        fixtures.add_account("bob", "user", "boss", t=T0)
+        fixtures.add_account("boss2", "admin", "boss", t=T0)
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+
+        # 1. is_other_private_host 唯一判定
+        h_alice = {"id": "ext-a", "standalone": True, "share": "private", "owner": "alice", "ssh": "u@203.0.113.10"}
+        h_boss = {"id": "ext-boss", "standalone": True, "share": "private", "owner": "boss", "ssh": "u@203.0.113.11"}
+        h_pub = {"id": "pub-sa", "standalone": True, "share": "private", "ssh": "u@203.0.113.12"}
+        h_ma = {"id": "ma-a", "member_auto": True, "member_account": "alice", "users": ["alice"]}
+        self.assertTrue(CF.is_other_private_host(h_alice, boss))
+        self.assertFalse(CF.is_other_private_host(h_alice, alice))
+        self.assertTrue(CF.is_other_private_host(h_alice, None))
+        self.assertFalse(CF.is_other_private_host(h_boss, boss))
+        self.assertTrue(CF.is_other_private_host(h_boss, None))
+        self.assertFalse(CF.is_other_private_host(h_pub, boss))
+        self.assertFalse(CF.is_other_private_host(h_pub, None))
+        self.assertTrue(CF.is_other_private_host(h_ma, boss))
+        self.assertFalse(CF.is_other_private_host(h_ma, alice))
+
+        # 2. admin_projects：本人 + 历史无主，排除 alice / bob / boss2
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
+        PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+        PJ.put_config("p-boss2", 'id = "p-boss2"\n', owner="boss2")
+        self.assertEqual(U.admin_projects(boss), {"p-boss", "p-legacy"})
+
+        # 3. users.view 管理员分支全字段隔离 + 严禁写 access + 保留运维字段
+        snap = self._admin_snapshot(h_alice, h_boss, h_ma)
+        self._check_admin_projection(boss, snap)
+        raw_map = self._check_legacy_projects(boss)
+        self._check_standalone_access(boss, raw_map)
+        self._check_alert_recipients(boss)
+
+    def _check_alert_recipients(self, boss):
+        from labmon import config as CF, overview as OV, projects as PJ, serve as SV
+        hf = CF.hosts_file()
         # 5. overview.health() 与 serve.push_host_users()：个人私有机租期提醒只进 per_host 推机主本人，公共主机租期提醒只进全局 notices 不进 per_host
         fixtures.add_account("carol", "user", "boss", t=T0)
         hf.write_text(
@@ -1907,59 +1953,42 @@ class AdminIsolation479Test(UsersBase):
         for k in ("offers", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
-    def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):
-        """#550：同进程同快照下管理员与普通用户交替调用 view() / view_occ()（正反两序）：
-        - 管理员看到公共/算力池主机他人项目明细 + colors + proj_meta，隐藏他人私有主机，日常防打扰边界不变；
-        - 普通用户严格脱敏为「他人占用」、绝不含他人项目 ID/标题/任务名/proj_meta；
-        - 共享 snap 全程零原地修改。"""
-        import copy
-        from labmon import config as CF, projects as PJ
-        self.admin()
-        fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
-        fixtures.add_account("bob", "user", "boss", t=T0, person="BOB")
-        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k-boss")
-        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k-alice")
-        bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k-bob")
-        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板实验"\n', owner="boss")
-        PJ.put_config("p-alice", 'id = "p-alice"\ntitle = "爱丽丝视觉"\n', owner="alice")
-        PJ.put_config("p-bob", 'id = "p-bob"\ntitle = "鲍勃语音"\n', owner="bob")
-        CF.hosts_file().write_text(
-            '[[hosts]]\nid = "pool-1"\nssh = "u@192.0.2.10"\nworker_home = "/data/labmon"\n\n'
-            '[[hosts]]\nid = "ext-bob"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
-            '[pools.a100]\nlabel = "A100 池"\nhosts = ["pool-1"]\nmembers = ["alice", "bob"]\n'
-        )
-        snap = {
-            "generated": T0, "lan": {"ok": True},
-            "hosts": [
-                {
-                    "id": "pool-1", "label": "池机 1", "worker_up": True, "pool_id": "a100",
-                    "series": [{"t": T0 - 60, "u": 50}],
-                    "done": [
-                        {"project": "p-boss", "name": "boss_done", "t1": T0 - 100},
-                        {"project": "p-alice", "name": "alice_done", "t1": T0 - 50},
+    def _admin_pool_hosts(self):
+        return [
+            {
+                "id": "pool-1", "label": "池机 1", "worker_up": True, "pool_id": "a100",
+                "series": [{"t": T0 - 60, "u": 50}],
+                "done": [
+                    {"project": "p-boss", "name": "boss_done", "t1": T0 - 100},
+                    {"project": "p-alice", "name": "alice_done", "t1": T0 - 50},
+                ],
+                "status": {
+                    "running": [
+                        {"project": "p-boss", "name": "boss_run", "gpus": ["G0"], "use": {"vram": 8192}},
+                        {"project": "p-alice", "name": "alice_run_secret", "gpus": ["G1"], "use": {"vram": 12288}},
                     ],
-                    "status": {
-                        "running": [
-                            {"project": "p-boss", "name": "boss_run", "gpus": ["G0"], "use": {"vram": 8192}},
-                            {"project": "p-alice", "name": "alice_run_secret", "gpus": ["G1"], "use": {"vram": 12288}},
-                        ],
-                        "waiting": [
-                            {"project": "p-bob", "name": "bob_wait_secret", "why": "等卡", "pos": {"rank": 1}},
-                        ],
-                        "queues": [
-                            {"project": "p-alice", "root": "/a", "jobs": "q.txt", "dur": {"alice_run_secret": 12.0, "old": 5.0}},
-                        ],
-                        "plan": {"lanes": [{"project": "p-bob", "jobs": [{"name": "bob_wait_secret", "t0": T0, "t1": T0 + 60}]}]},
-                        "gpu_procs": [
-                            {"uuid": "G1", "mb": 12288, "owner": "job", "project": "p-alice", "job": "alice_run_secret"},
-                        ],
-                        "share": {"use": {"p-boss": 4.0, "p-alice": 8.0, "p-bob": 2.0}, "weight": {"p-boss": 1, "p-alice": 1, "p-bob": 1},
-                                  "run": [["p-boss", 1.0], ["p-alice", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
-                    },
+                    "waiting": [
+                        {"project": "p-bob", "name": "bob_wait_secret", "why": "等卡", "pos": {"rank": 1}},
+                    ],
+                    "queues": [
+                        {"project": "p-alice", "root": "/a", "jobs": "q.txt", "dur": {"alice_run_secret": 12.0, "old": 5.0}},
+                    ],
+                    "plan": {"lanes": [{"project": "p-bob", "jobs": [{"name": "bob_wait_secret", "t0": T0, "t1": T0 + 60}]}]},
+                    "gpu_procs": [
+                        {"uuid": "G1", "mb": 12288, "owner": "job", "project": "p-alice", "job": "alice_run_secret"},
+                    ],
+                    "share": {"use": {"p-boss": 4.0, "p-alice": 8.0, "p-bob": 2.0}, "weight": {"p-boss": 1, "p-alice": 1, "p-bob": 1},
+                              "run": [["p-boss", 1.0], ["p-alice", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
                 },
-                {"id": "ext-bob", "label": "鲍勃私有机", "standalone": True, "share": "private", "owner": "bob",
-                 "status": {"running": [{"project": "p-bob", "name": "bob_priv_only", "gpus": ["G0"]}]}},
-            ],
+            },
+            {"id": "ext-bob", "label": "鲍勃私有机", "standalone": True, "share": "private", "owner": "bob",
+             "status": {"running": [{"project": "p-bob", "name": "bob_priv_only", "gpus": ["G0"]}]}},
+        ]
+
+    def _admin_pool_snapshot(self):
+        return {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": self._admin_pool_hosts(),
             "projects": [
                 {"id": "p-boss", "title": "老板实验", "owner": "boss"},
                 {"id": "p-alice", "title": "爱丽丝视觉", "owner": "alice"},
@@ -1993,6 +2022,32 @@ class AdminIsolation479Test(UsersBase):
                 "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"], "queue": {"lists": 2, "claims": {}, "backlog": 0}}],
             },
         }
+
+    def _setup_pool_projects(self):
+        from labmon import config as CF, projects as PJ
+        self.admin()
+        fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
+        fixtures.add_account("bob", "user", "boss", t=T0, person="BOB")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k-boss")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k-alice")
+        bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k-bob")
+        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板实验"\n', owner="boss")
+        PJ.put_config("p-alice", 'id = "p-alice"\ntitle = "爱丽丝视觉"\n', owner="alice")
+        PJ.put_config("p-bob", 'id = "p-bob"\ntitle = "鲍勃语音"\n', owner="bob")
+        CF.hosts_file().write_text(
+            '[[hosts]]\nid = "pool-1"\nssh = "u@192.0.2.10"\nworker_home = "/data/labmon"\n\n'
+            '[[hosts]]\nid = "ext-bob"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
+            '[pools.a100]\nlabel = "A100 池"\nhosts = ["pool-1"]\nmembers = ["alice", "bob"]\n'
+        )
+        return boss, alice, bob
+
+    def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):
+        """#550：同进程同快照下管理员与普通用户交替调用 view() / view_occ()（正反两序）：
+        - 管理员看到公共/算力池主机他人项目明细 + colors + proj_meta，隐藏他人私有主机，日常防打扰边界不变；
+        - 普通用户严格脱敏为「他人占用」、绝不含他人项目 ID/标题/任务名/proj_meta；
+        - 共享 snap 全程零原地修改。"""
+        boss, alice, bob = self._setup_pool_projects()
+        snap = self._admin_pool_snapshot()
         orig = copy.deepcopy(snap)
 
         # 顺序 1：先管理员后普通用户（lite=True 与 lite=False + view_occ）
@@ -2036,27 +2091,8 @@ class AdminIsolation479Test(UsersBase):
             self.assertNotIn(leak, vo_u_dump, f"普通用户 view_occ 绝不能泄露 {leak}")
         self.assertEqual([x["n"] for x in vo_u["occ"]["pool-1"]], ["他人占用", "alice_run_secret"])
 
-    def test_admin_shared_personal_host_desensitized_and_sched_occ_scope_550(self):
-        """#550 复审回归：
-        1. 他人显式共享给管理员的个人独立主机（bob-shared）仍按仅本人项目脱敏（hosts / occ / view_occ / regs）；
-        2. 仅在他人私有主机运行的项目及 paused.hosts=['ext-priv'] 绝不漏进管理员 sched.projects 与 proj_meta，且扣减私有主机 cards/queued；
-        3. lite=True 裁剪 48h occ 后，3-7 天历史中出现在公共/池主机上的他人项目仍保留在 colors 与 proj_meta 中。"""
-        from labmon import config as CF, projects as PJ
-        self.admin()
-        fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
-        fixtures.add_account("bob", "user", "boss", t=T0, person="BOB")
-        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k-boss")
-        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板项目"\n', owner="boss")
-        PJ.put_config("p-priv", 'id = "p-priv"\ntitle = "纯私有秘密"\n', owner="alice")
-        PJ.put_config("p-sh-bob", 'id = "p-sh-bob"\ntitle = "共享私有机秘密"\n', owner="bob")
-        PJ.put_config("p-old5d", 'id = "p-old5d"\ntitle = "五天前池项目"\n', owner="alice")
-        CF.hosts_file().write_text(
-            '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.10"\nworker_home = "/data/labmon"\n\n'
-            '[[hosts]]\nid = "ext-priv"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
-            '[[hosts]]\nid = "bob-shared"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n',
-            encoding="utf-8",
-        )
-        snap = {
+    def _personal_host_snapshot(self):
+        return {
             "generated": T0, "lan": {"ok": True},
             "hosts": [
                 {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
@@ -2116,6 +2152,28 @@ class AdminIsolation479Test(UsersBase):
             },
         }
 
+    def test_admin_shared_personal_host_desensitized_and_sched_occ_scope_550(self):
+        """#550 复审回归：
+        1. 他人显式共享给管理员的个人独立主机（bob-shared）仍按仅本人项目脱敏（hosts / occ / view_occ / regs）；
+        2. 仅在他人私有主机运行的项目及 paused.hosts=['ext-priv'] 绝不漏进管理员 sched.projects 与 proj_meta，且扣减私有主机 cards/queued；
+        3. lite=True 裁剪 48h occ 后，3-7 天历史中出现在公共/池主机上的他人项目仍保留在 colors 与 proj_meta 中。"""
+        from labmon import config as CF, projects as PJ
+        self.admin()
+        fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
+        fixtures.add_account("bob", "user", "boss", t=T0, person="BOB")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k-boss")
+        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板项目"\n', owner="boss")
+        PJ.put_config("p-priv", 'id = "p-priv"\ntitle = "纯私有秘密"\n', owner="alice")
+        PJ.put_config("p-sh-bob", 'id = "p-sh-bob"\ntitle = "共享私有机秘密"\n', owner="bob")
+        PJ.put_config("p-old5d", 'id = "p-old5d"\ntitle = "五天前池项目"\n', owner="alice")
+        CF.hosts_file().write_text(
+            '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.10"\nworker_home = "/data/labmon"\n\n'
+            '[[hosts]]\nid = "ext-priv"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "bob-shared"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n',
+            encoding="utf-8",
+        )
+        snap = self._personal_host_snapshot()
+
         va = U.view(boss, snap, lite=True)
         vo7 = U.view_occ(boss, snap, days=7)
 
@@ -2152,80 +2210,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["colors"].get("p-old5d"), "#444")
         self.assertEqual(va["proj_meta"].get("p-old5d"), {"title": "五天前池项目", "person": "ALICE"})
 
-    def test_view_host_op_projection_and_dual_order_isolation(self):
-        """真实上游 overview._host_entry() + overview.health() 构造在途操作主机：普通用户仅见可见算力池主机通用状态，双序调用零串缓存零污染（#562）。"""
-        from labmon import overview as O
-        from fixtures import fake_op
-
-        hosts_toml = """
-[pools.shared]
-label = "共有池"
-hosts = ["pool-a"]
-members = ["alice"]
-
-[[hosts]]
-id = "pool-a"
-label = "池节点 A"
-ssh = "pool-a"
-worker_home = "/data/w"
-
-[[hosts]]
-id = "other-b"
-label = "其他节点 B"
-ssh = "other-b"
-worker_home = "/data/w"
-"""
-        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
-        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
-        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
-        with mock.patch("labmon.users._read", return_value={"users": {
-            "boss": {"role": "admin"},
-            "alice": {"role": "user"},
-        }}):
-            from labmon import config as CF
-            hcfg = {h["id"]: h for h in CF.active_hosts()}
-            raw = {"pool-a": (None, "ssh 超时"), "other-b": (None, "ssh 超时")}
-            sd = Path(self.tmp.name) / "state" / "overview"
-            sd.mkdir(parents=True, exist_ok=True)
-            entries = [O._host_entry(hcfg[k], raw[k][0], raw[k][1], False, None, sd, T0) for k in ("pool-a", "other-b")]
-            with fake_op(["pool-a", "other-b"], kind="swap"):
-                O.health(entries, hcfg, T0, fleet_ids=set())
-            snap = {
-                "generated": T0, "hosts": entries, "projects": [], "archived": [],
-                "colors": {}, "regs": [], "occ": {}, "sched": None,
-                "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
-                "lan": {"ok": True}, "server": {"role": "primary"},
-            }
-            # 序 1：先管理员后普通用户
-            va1 = U.view(boss, snap)
-            vu1 = U.view(alice, snap)
-            # 序 2：先普通用户后管理员
-            vu2 = U.view(alice, snap)
-            va2 = U.view(boss, snap)
-
-        for va in (va1, va2):
-            by_a = {h["id"]: h for h in va["hosts"]}
-            self.assertEqual(set(by_a), {"pool-a", "other-b"})
-            self.assertEqual((by_a["pool-a"]["op_kind"], by_a["pool-a"]["op_label"]), ("swap", "换人中"))
-            self.assertEqual(by_a["pool-a"]["health"]["why"], "正在换人")
-        for vu in (vu1, vu2):
-            by_u = {h["id"]: h for h in vu["hosts"]}
-            self.assertEqual(set(by_u), {"pool-a"})  # 不可见的 other-b 不得泄露
-            self.assertEqual((by_u["pool-a"]["op_kind"], by_u["pool-a"]["op_label"]), ("maint", "维护中"))
-            self.assertEqual(by_u["pool-a"]["health"]["why"], "维护中")
-        # 共享 snap 原对象未被原地修改
-        self.assertEqual((snap["hosts"][0]["op_kind"], snap["hosts"][0]["op_label"]), ("swap", "换人中"))
-        self.assertEqual(snap["hosts"][0]["health"]["why"], "正在换人")
-
-    def test_pool_queue_privacy_zero_leak_dual_order_and_cli_compat(self):
-        """#859：普通用户看他人等待/池排队严格走 _anon_waiting 零泄露白名单（含不可见 est_host 裁剪）、双序防串缓存防原地修改，且不误伤 other_load 与 format_status。"""
-        import copy
-        from labmon import config as CF
-        from labmon import overview as O
-        from labmon.worker import cli as WC
-        from labmon.worker import pure as WP
-
-        T0 = 1_760_000_000.0
+    def _write_queue_hosts(self):
         hosts_toml = """
 [pools.a100]
 label = "A100 共有池"
@@ -2251,15 +2236,11 @@ label = "隐藏借用机"
 ssh = "root@10.0.0.9"
 worker_home = "/data/lab/labmon"
 """
-        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
-        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
-        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        (self.tmp / "hosts.toml").write_text(hosts_toml)
 
-        secret_tokens = [
-            "bob-secret-proj", "bob_secret_job", "/data/bob/ultra-secret",
-            "jobs/bob_hidden.txt", "bob_upstream_model_v9", "secret-borrow",
-            "bob_blocked_queue",
-        ]
+    def _pool_queue_snapshot(self, T0):
+        from labmon import config as CF
+        from labmon import overview as O
         raw_waiting = [
             {"kind": "queue", "project": "bob-secret-proj", "name": "bob_secret_job",
              "root": "/data/bob/ultra-secret", "queue": "jobs/bob_hidden.txt", "link": "bob-secret-proj",
@@ -2285,7 +2266,7 @@ worker_home = "/data/lab/labmon"
         ]
         hcfg = {h["id"]: h for h in CF.active_hosts()}
         pm = CF.pools()
-        sd = Path(self.tmp.name) / "state" / "overview"
+        sd = self.tmp / "state" / "overview"
         sd.mkdir(parents=True, exist_ok=True)
         st1 = {"t": T0, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "external": [], "gpu_procs": [],
                "waiting": copy.deepcopy(raw_waiting), "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []}}
@@ -2306,28 +2287,11 @@ worker_home = "/data/lab/labmon"
             }]},
             "notices": [], "wake": [], "lan": {"ok": True}, "server": {"role": "primary"},
         }
-        snap_before = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+        return snap, st1, raw_waiting
 
-        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}, "bob": {"role": "user"}}}), \
-             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else ("bob" if p == "bob-secret-proj" else None)), \
-             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
-            # 同进程双序调用：先管理员后普通用户，再先普通用户后管理员
-            va1 = U.view(boss, snap)
-            vu1 = U.view(alice, snap)
-            vu2 = U.view(alice, snap)
-            va2 = U.view(boss, snap)
-
-        # 1. 原始共享 snap 零原地修改
-        self.assertEqual(json.dumps(snap, ensure_ascii=False, sort_keys=True), snap_before)
-
-        # 2. 管理员全量明细（且 colors/proj_meta 自动覆盖仅排队项目 bob-secret-proj）
-        for va in (va1, va2):
-            pitems = va["pool"]["pools"][0]["queue"]["items"]
-            self.assertEqual([x["name"] for x in pitems], ["bob_secret_job", "alice_job_1", "bob_backlog_secret"])
-            self.assertEqual(pitems[0]["est_host"], "secret-borrow")
-            self.assertIn("bob-secret-proj", va["colors"])
-            self.assertIn("bob-secret-proj", va["proj_meta"])
-
+    def _assert_queue_privacy(self, vu1, vu2, secret_tokens, st1, T0):
+        from labmon.worker import cli as WC
+        from labmon.worker import pure as WP
         # 3. 普通用户严苛零泄露断言（整个 JSON 序列化后不含任何他人敏感词与不可见主机名）
         for vu in (vu1, vu2):
             blob = json.dumps(vu, ensure_ascii=False)
@@ -2358,6 +2322,74 @@ worker_home = "/data/lab/labmon"
             self.assertNotIn("None", txt)
             self.assertNotIn("bob_secret_job", txt)
 
+    def _assert_truncated_queue(self, snap, alice, secret_tokens):
+        # 6. 池排队截断（items_total=3000, items_truncated=True）对普通池成员原样透传纯数字总数，同时继续保持零泄露与不可见池裁剪
+        from labmon import pool as PO
+        snap_trunc_pool = copy.deepcopy(snap["pool"])
+        snap_trunc_pool["pools"][0]["queue"]["items_total"] = 3000
+        snap_trunc_pool["pools"][0]["queue"]["items_truncated"] = True
+        with mock.patch("labmon.users._read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else "bob"), \
+             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
+            ps_u = PO.summary(snap_trunc_pool, alice)
+        pq_u = ps_u["pools"][0]["queue"]
+        self.assertEqual((pq_u["items_total"], pq_u["items_truncated"], len(pq_u["items"])), (3000, True, 3))
+        blob_p = json.dumps(ps_u, ensure_ascii=False)
+        for tok in secret_tokens:
+            self.assertNotIn(tok, blob_p)
+
+    def test_pool_queue_privacy_zero_leak_dual_order_and_cli_compat(self):
+        """#859：普通用户看他人等待/池排队严格走 _anon_waiting 零泄露白名单（含不可见 est_host 裁剪）、双序防串缓存防原地修改，且不误伤 other_load 与 format_status。"""
+        T0 = 1_760_000_000.0
+        self._write_queue_hosts()
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+
+        secret_tokens = [
+            "bob-secret-proj", "bob_secret_job", "/data/bob/ultra-secret",
+            "jobs/bob_hidden.txt", "bob_upstream_model_v9", "secret-borrow",
+            "bob_blocked_queue",
+        ]
+        snap, st1, raw_waiting = self._pool_queue_snapshot(T0)
+        snap_before = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+
+        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else ("bob" if p == "bob-secret-proj" else None)), \
+             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
+            # 同进程双序调用：先管理员后普通用户，再先普通用户后管理员
+            va1 = U.view(boss, snap)
+            vu1 = U.view(alice, snap)
+            vu2 = U.view(alice, snap)
+            va2 = U.view(boss, snap)
+
+        # 1. 原始共享 snap 零原地修改
+        self.assertEqual(json.dumps(snap, ensure_ascii=False, sort_keys=True), snap_before)
+
+        # 2. 管理员全量明细（且 colors/proj_meta 自动覆盖仅排队项目 bob-secret-proj）
+        for va in (va1, va2):
+            pitems = va["pool"]["pools"][0]["queue"]["items"]
+            self.assertEqual([x["name"] for x in pitems], ["bob_secret_job", "alice_job_1", "bob_backlog_secret"])
+            self.assertEqual(pitems[0]["est_host"], "secret-borrow")
+            self.assertIn("bob-secret-proj", va["colors"])
+            self.assertIn("bob-secret-proj", va["proj_meta"])
+        self._assert_queue_privacy(vu1, vu2, secret_tokens, st1, T0)
+        self._assert_truncated_queue(snap, alice, secret_tokens)
+
+        # 7. _anon_waiting 保留 stale=True 标记且零泄露；collect._normalize_overview_waiting 对旧快照非原地补齐 state/gpu_n
+        from labmon import collect as C
+        anon_stale = U._anon_waiting({**raw_waiting[0], "stale": True}, vis_hosts={"h1"}, vis_pools={"a100"})
+        self.assertIs(anon_stale.get("stale"), True)
+        self.assertNotIn("bob_secret_job", json.dumps(anon_stale, ensure_ascii=False))
+        legacy_snap = {"hosts": [{"id": "h1", "status": {"waiting": [
+            {"kind": "queue", "project": "alice-proj", "name": "old_w", "why": "要 2 张 GPU，显存不够", "pos": {"n": 1}},
+        ]}}]}
+        norm_snap = C._normalize_overview_waiting(legacy_snap)
+        self.assertNotIn("state", legacy_snap["hosts"][0]["status"]["waiting"][0])
+        nw0 = norm_snap["hosts"][0]["status"]["waiting"][0]
+        self.assertEqual((nw0["state"], nw0["gpu_n"]), ("vram", 2))
+
+    def test_legacy_shared_inference_and_hold_host_visibility(self):
+        T0 = 1_760_000_000.0
         # 5. 旧版 worker（waiting 未写 shared）自动按 shared_lists 推断 shared；不可见池 id 在匿名行中收紧为 True 不泄露
         st_infer = {
             "t": T0, "info": {"gpus": []}, "running": [], "external": [], "gpu_procs": [],
@@ -2388,41 +2420,8 @@ worker_home = "/data/lab/labmon"
         c_admin = U._clean_waiting_row(raw_w, {"alice-proj"}, vis_hosts=None)
         self.assertEqual(c_admin["pos"]["hold_host"], "secret-hold-host")
 
-        # 6. 池排队截断（items_total=3000, items_truncated=True）对普通池成员原样透传纯数字总数，同时继续保持零泄露与不可见池裁剪
-        from labmon import pool as PO
-        snap_trunc_pool = copy.deepcopy(snap["pool"])
-        snap_trunc_pool["pools"][0]["queue"]["items_total"] = 3000
-        snap_trunc_pool["pools"][0]["queue"]["items_truncated"] = True
-        with mock.patch("labmon.users._read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}), \
-             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else "bob"), \
-             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
-            ps_u = PO.summary(snap_trunc_pool, alice)
-        pq_u = ps_u["pools"][0]["queue"]
-        self.assertEqual((pq_u["items_total"], pq_u["items_truncated"], len(pq_u["items"])), (3000, True, 3))
-        blob_p = json.dumps(ps_u, ensure_ascii=False)
-        for tok in secret_tokens:
-            self.assertNotIn(tok, blob_p)
-
-        # 7. _anon_waiting 保留 stale=True 标记且零泄露；collect._normalize_overview_waiting 对旧快照非原地补齐 state/gpu_n
-        from labmon import collect as C
-        anon_stale = U._anon_waiting({**raw_waiting[0], "stale": True}, vis_hosts={"h1"}, vis_pools={"a100"})
-        self.assertIs(anon_stale.get("stale"), True)
-        self.assertNotIn("bob_secret_job", json.dumps(anon_stale, ensure_ascii=False))
-        legacy_snap = {"hosts": [{"id": "h1", "status": {"waiting": [
-            {"kind": "queue", "project": "alice-proj", "name": "old_w", "why": "要 2 张 GPU，显存不够", "pos": {"n": 1}},
-        ]}}]}
-        norm_snap = C._normalize_overview_waiting(legacy_snap)
-        self.assertNotIn("state", legacy_snap["hosts"][0]["status"]["waiting"][0])
-        nw0 = norm_snap["hosts"][0]["status"]["waiting"][0]
-        self.assertEqual((nw0["state"], nw0["gpu_n"]), ("vram", 2))
-
-    def test_live_ram_shrink_and_starve_hold_dual_order_isolation(self):
-        """#873：同进程「先管理员后普通用户 / 先普通用户后管理员」双序投影零污染；
-        他人运行中 ram_shrunk / ram_fit / use.ram_pk0 与等待中 ram_est 原文 / pos.starve_hold / tag 彻底剥离，
-        本人条目完整保留，room.ram_oom_until 在视图层剥离且原快照零原地篡改。"""
-        T0 = 1_795_120_000
-        import copy
-        raw_host = {
+    def _ram_shrink_host(self, T0):
+        return {
             "id": "h1", "label": "节点 1", "worker_up": True,
             "status": {
                 "t": T0, "host": "h1",
@@ -2467,6 +2466,13 @@ worker_home = "/data/lab/labmon"
                 ],
             },
         }
+
+    def test_live_ram_shrink_and_starve_hold_dual_order_isolation(self):
+        """#873：同进程「先管理员后普通用户 / 先普通用户后管理员」双序投影零污染；
+        他人运行中 ram_shrunk / ram_fit / use.ram_pk0 与等待中 ram_est 原文 / pos.starve_hold / tag 彻底剥离，
+        本人条目完整保留，room.ram_oom_until 在视图层剥离且原快照零原地篡改。"""
+        T0 = 1_795_120_000
+        raw_host = self._ram_shrink_host(T0)
         orig_frozen = copy.deepcopy(raw_host)
 
         # 序 1：先管理员后普通用户
@@ -2509,20 +2515,8 @@ worker_home = "/data/lab/labmon"
             self.assertEqual(va["status"]["waiting"][0]["state"], "ram")
             self.assertIn("starve_hold", va["status"]["waiting"][0]["pos"])
 
-    def test_room_hold_summary_privacy_and_dual_order_isolation(self):
-        """#889 PR3：room.holds / room.gholds / pool_holds 脱敏摘要与双序隔离：
-        - 管理员正常视图保留完整归属与预计腾空时刻；管理员带 exclude_projs 时剥离隐藏私有项目留卡；
-        - 普通用户（同池成员与无关陌生用户）彻底剥离原始 room.holds / room.gholds（含路径 slug、任务名、成组名），
-          仅输出脱敏 room.hold_summary（本人留卡见归属，他人留卡仅见「为 4 卡独占任务排空留卡」等安全文案）；
-        - _anon_job 保留纯数字 use.vram_by 供前端逐卡显存拆分且零泄名；
-        - _anon_waiting 透传白名单 nofit_reason 枚举并映射安全短文案，拒绝未知值与原始 why 泄漏；
-        - 管理员→普通用户 / 普通用户→管理员 双顺序零原地污染原共享快照。"""
-        import copy
-        from labmon.worker.queue import qslug
-        T0 = 1_795_120_000
-        bob_slug = qslug("/data/bob/secret_repo", "jobs/secret_4gpu.txt")
-        alice_slug = qslug("/data/alice/repo", "jobs/a_excl.txt")
-        raw_host = {
+    def _room_hold_host(self, T0, bob_slug, alice_slug):
+        return {
             "id": "gpu4-a", "label": "4卡节点 A", "worker_up": True,
             "status": {
                 "t": T0, "host": "gpu4-a",
@@ -2581,35 +2575,8 @@ worker_home = "/data/lab/labmon"
                 ],
             },
         }
-        orig_frozen = copy.deepcopy(raw_host)
 
-        # 双顺序投影：管理员→普通用户（同池）→陌生普通用户 vs 陌生普通用户→普通用户→管理员
-        va1 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
-        vu1 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
-        vs1 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
-        ve1 = U._clean_host(raw_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-
-        vs2 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
-        vu2 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
-        va2 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
-
-        self.assertEqual(raw_host, orig_frozen, "room_hold_summary 与 _clean_host 绝不可原地污染原共享快照")
-        self.assertEqual(va1, va2)
-        self.assertEqual(vu1, vu2)
-        self.assertEqual(vs1, vs2)
-
-        # 1) 管理员完整可见
-        adm_room = va1["status"]["room"]
-        self.assertIn("holds", adm_room)
-        self.assertIn("gholds", adm_room)
-        self.assertNotIn("ram_oom_until", adm_room)
-        adm_hs = adm_room["hold_summary"]
-        self.assertEqual(len(adm_hs), 3)
-        bob_h = next(x for x in adm_hs if x.get("name") == "bob_4gpu_secret")
-        self.assertEqual((bob_h["other"], bob_h["project"], bob_h["gpu_n"], bob_h["card_indices"], bob_h["pool"], bob_h["until"]),
-                         (False, "bob-secret-proj", 4, [3], True, T0 + 1200))
-        self.assertIn("bob-secret-proj/bob_4gpu_secret", bob_h["label"])
-
+    def _assert_member_holds(self, vu1, vs1, T0):
         # 2) 同池普通用户：绝不泄露他人任何敏感标识；本人留卡保留归属，他人留卡严格脱敏
         for view_u, own_visible in ((vu1, True), (vs1, False)):
             blob = json.dumps(view_u, ensure_ascii=False)
@@ -2647,6 +2614,50 @@ worker_home = "/data/lab/labmon"
             self.assertEqual(run0["use"]["vram_by"], {"GPU-0": 22528, "GPU-1": 14336})
             self.assertEqual(run0["use"]["vram_card_peak"], 24576)
 
+    def test_room_hold_summary_privacy_and_dual_order_isolation(self):
+        """#889 PR3：room.holds / room.gholds / pool_holds 脱敏摘要与双序隔离：
+        - 管理员正常视图保留完整归属与预计腾空时刻；管理员带 exclude_projs 时剥离隐藏私有项目留卡；
+        - 普通用户（同池成员与无关陌生用户）彻底剥离原始 room.holds / room.gholds（含路径 slug、任务名、成组名），
+          仅输出脱敏 room.hold_summary（本人留卡见归属，他人留卡仅见「为 4 卡独占任务排空留卡」等安全文案）；
+        - _anon_job 保留纯数字 use.vram_by 供前端逐卡显存拆分且零泄名；
+        - _anon_waiting 透传白名单 nofit_reason 枚举并映射安全短文案，拒绝未知值与原始 why 泄漏；
+        - 管理员→普通用户 / 普通用户→管理员 双顺序零原地污染原共享快照。"""
+        from labmon.worker.queue import qslug
+        T0 = 1_795_120_000
+        bob_slug = qslug("/data/bob/secret_repo", "jobs/secret_4gpu.txt")
+        alice_slug = qslug("/data/alice/repo", "jobs/a_excl.txt")
+        raw_host = self._room_hold_host(T0, bob_slug, alice_slug)
+        orig_frozen = copy.deepcopy(raw_host)
+
+        # 双顺序投影：管理员→普通用户（同池）→陌生普通用户 vs 陌生普通用户→普通用户→管理员
+        va1 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+        vu1 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        vs1 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
+        ve1 = U._clean_host(raw_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+
+        vs2 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
+        vu2 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        va2 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+
+        self.assertEqual(raw_host, orig_frozen, "room_hold_summary 与 _clean_host 绝不可原地污染原共享快照")
+        self.assertEqual(va1, va2)
+        self.assertEqual(vu1, vu2)
+        self.assertEqual(vs1, vs2)
+
+        # 1) 管理员完整可见
+        adm_room = va1["status"]["room"]
+        self.assertIn("holds", adm_room)
+        self.assertIn("gholds", adm_room)
+        self.assertNotIn("ram_oom_until", adm_room)
+        adm_hs = adm_room["hold_summary"]
+        self.assertEqual(len(adm_hs), 3)
+        bob_h = next(x for x in adm_hs if x.get("name") == "bob_4gpu_secret")
+        self.assertEqual((bob_h["other"], bob_h["project"], bob_h["gpu_n"], bob_h["card_indices"], bob_h["pool"], bob_h["until"]),
+                         (False, "bob-secret-proj", 4, [3], True, T0 + 1200))
+        self.assertIn("bob-secret-proj/bob_4gpu_secret", bob_h["label"])
+
+        self._assert_member_holds(vu1, vs1, T0)
+
         # 3) 管理员带 exclude_projs 时同步剔除隐藏私有项目的原始 holds/gholds 并脱敏 hold_summary
         ve_room_blob = json.dumps(ve1["status"]["room"], ensure_ascii=False)
         for secret in ("bob-secret-proj", "bob_4gpu_secret", "bob_gang_member", "bob_secret_gang"):
@@ -2654,6 +2665,7 @@ worker_home = "/data/lab/labmon"
         self.assertEqual(len(ve1["status"]["room"]["hold_summary"]), 3)
         self.assertTrue(next(x for x in ve1["status"]["room"]["hold_summary"] if x["card_indices"] == [3])["other"])
 
+    def test_anonymous_waiting_reason_allowlist(self):
         # 4) _anon_waiting 透传白名单 nofit_reason 且屏蔽未知枚举与原始主机名
         w_drain = U._anon_waiting({
             "project": "bob-secret-proj", "name": "b4", "gpu_n": 4, "state": "nofit",
@@ -2668,279 +2680,7 @@ worker_home = "/data/lab/labmon"
         self.assertNotIn("nofit_reason", w_bad)
         self.assertNotIn("secret_host_xyz", json.dumps(w_bad, ensure_ascii=False))
 
-        # 5) 回归 #152：按真实 worker write_status() 结构（waiting 无 key/id）构造双 hold（队列 + slot:）：
-        #    - 管理员带 exclude_projs 时，隐藏私有 slot 与无 waiting 佐证的未知归属 hold 一律保守剔除（fail-closed）；
-        #    - 普通用户 Alice 自己的 slot 留卡与同机他人队列留卡共存时，精准识别本人 slot 并脱敏他人队列。
-        slot_host = {
-            "id": "gpu4-slot", "label": "4卡节点 Slot", "worker_up": True,
-            "status": {
-                "t": T0, "host": "gpu4-slot",
-                "info": {"gpus": [{"i": i, "uuid": f"GS-{i}", "name": "NVIDIA A100", "total": 40960.0, "used": 100.0} for i in range(4)]},
-                "room": {
-                    "ram": 64.0, "margin": 8.0,
-                    "holds": {
-                        f"{bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": T0 + 1200},
-                        "slot:bob-secret-slot-id": {"cards": ["GS-2"], "until": T0 + 900},
-                    },
-                },
-                "queues": [{"root": "/data/bob/secret_repo", "jobs": "jobs/secret_4gpu.txt", "project": "bob-secret-proj"}],
-                "shared_lists": [{"root": "/data/bob/shared_repo", "jobs": "jobs/serial_4gpu.txt", "project": "bob-secret-proj", "pool": "mix"}],
-                "running": [], "external": [], "gpu_procs": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
-                "waiting": [
-                    # 真实 write_status() 输出不含 "key" 也不含 "id"
-                    {"kind": "slot", "queue": None, "root": None, "project": "bob-secret-proj", "name": "bob_slot_job",
-                     "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 张独占卡", "since": T0 - 100},
-                ],
-            },
-        }
-        ve_slot = U._clean_host(slot_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-        ve_slot_blob = json.dumps(ve_slot["status"]["room"], ensure_ascii=False)
-        for sec in ("bob-secret-proj", "bob-secret-slot-id", "bob_q_secret", "bob_slot_job"):
-            self.assertNotIn(sec, ve_slot_blob, f"exclude_projs 下不得泄漏原始 hold 键或任务名：{sec}")
-        self.assertNotIn("holds", ve_slot["status"]["room"])
-        self.assertTrue(all(x["other"] for x in ve_slot["status"]["room"]["hold_summary"]))
-        # 无 exclude_projs 管理员可凭真实 queues["jobs"] 反查出归属项目
-        va_slot = U._clean_host(slot_host, {"alice-proj"}, admin=True)
-        hs_bob_q = next(x for x in va_slot["status"]["room"]["hold_summary"] if x["card_indices"] == [3])
-        self.assertEqual((hs_bob_q["other"], hs_bob_q["project"]), (False, "bob-secret-proj"))
-
-        # 6) 回归 #159：真实上游 queues/shared_lists 的 "jobs" 键 + par=1 串行留卡（无 "|"）反查 + 跨用户防泄漏/防错绑
-        bob_serial_slug = qslug("/data/bob/shared_repo", "jobs/serial_4gpu.txt")
-        serial_host = copy.deepcopy(slot_host)
-        serial_host["status"]["waiting"] = []
-        serial_host["status"]["room"]["holds"] = {bob_serial_slug: {"cards": ["GS-3"], "until": T0 + 1200}}
-        va_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True)
-        self.assertEqual((va_ser["status"]["room"]["hold_summary"][0]["other"], va_ser["status"]["room"]["hold_summary"][0]["project"]),
-                         (False, "bob-secret-proj"))
-        ve_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-        self.assertNotIn("holds", ve_ser["status"]["room"])
-        self.assertTrue(ve_ser["status"]["room"]["hold_summary"][0]["other"])
-
-        # 跨用户防泄漏 A/B/C：Bob 的队列留卡暂不在 waiting 且无 queues 佐证，而同机有 Alice 的 queue_excl / slot_excl / 同名 queue_excl 时，
-        # 绝不可误绑到 Alice（既不可在 exclude_projs 下泄漏 Bob 原始 holds 键，也不可在 Alice 视角下错标 other=False）
-        for case_name, bob_hold_key, alice_wait in (
-            ("queue_vs_alice_queue", f"{bob_slug}|bob_secret_job",
-             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
-              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
-            ("queue_vs_alice_slot", f"{bob_slug}|bob_secret_job",
-             {"kind": "slot", "root": None, "queue": None, "project": "alice-proj",
-              "name": "alice_slot_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
-            ("serial_vs_alice_queue", bob_serial_slug,
-             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
-              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
-            ("same_name_diff_slug", f"{bob_slug}|train",
-             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
-              "name": "train", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
-        ):
-            leak_host = copy.deepcopy(slot_host)
-            leak_host["status"]["queues"] = []
-            leak_host["status"]["shared_lists"] = []
-            leak_host["status"]["room"]["holds"] = {bob_hold_key: {"cards": ["GS-3"], "until": T0 + 1200}}
-            leak_host["status"]["waiting"] = [alice_wait]
-            ve_leak = U._clean_host(leak_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-            self.assertNotIn("holds", ve_leak["status"]["room"], f"{case_name}: exclude_projs 下误留原始 holds")
-            self.assertNotIn("secret_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
-            self.assertNotIn("shared_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
-            self.assertTrue(ve_leak["status"]["room"]["hold_summary"][0]["other"], f"{case_name}: exclude_projs 未 fail-closed")
-            vu_leak = U._clean_host(leak_host, {"alice-proj"}, admin=False)
-            hs_leak = vu_leak["status"]["room"]["hold_summary"][0]
-            self.assertTrue(hs_leak["other"], f"{case_name}: 普通用户视图把 Bob 留卡误标为 Alice 本人")
-            self.assertNotIn("project", hs_leak, f"{case_name}: 错填他人留卡 project")
-            self.assertNotIn("name", hs_leak, f"{case_name}: 错填他人留卡 name")
-
-        # 真实 worker acct_job 的 gholds 字段 ngpu（无 gpu_n、无卡片列表）正确识别卡数
-        gh_host = copy.deepcopy(slot_host)
-        gh_host["status"]["waiting"] = []
-        gh_host["status"]["room"] = {
-            "ram": 64.0, "margin": 8.0,
-            "gholds": {
-                "g1": {"gang": ["bob-secret-proj", "g_real"], "name": "m1", "until": T0 + 900,
-                       "job": {"project": "bob-secret-proj", "name": "m1", "gpus": [], "ngpu": 4, "excl": "gpu"}},
-            },
-        }
-        vu_gh = U._clean_host(gh_host, {"alice-proj"}, admin=False)
-        self.assertEqual((vu_gh["status"]["room"]["hold_summary"][0]["gpu_n"], vu_gh["status"]["room"]["hold_summary"][0]["label"]),
-                         (4, "为 4 卡成组任务排空留卡"))
-
-        # 7) 回归 #163：真实 worker todo（queue 为路径串、jobs 为待跑任务名列表）正确反查 slug_proj 且绝不把 list 串化为脏键；
-        #    显式带不匹配 id/key 的 slot 等待项绝不跨槽位误绑
-        todo_slug = qslug("/data/bob/todo_repo", "jobs/todo_4gpu.txt")
-        todo_host = copy.deepcopy(slot_host)
-        todo_host["status"]["queues"] = []
-        todo_host["status"]["shared_lists"] = []
-        todo_host["status"]["waiting"] = []
-        todo_host["status"]["todo"] = [
-            {"project": "bob-secret-proj", "root": "/data/bob/todo_repo", "queue": "jobs/todo_4gpu.txt", "jobs": ["t1", "t2"]},
-        ]
-        todo_host["status"]["room"]["holds"] = {todo_slug: {"cards": ["GS-3"], "until": T0 + 1200}}
-        idx_todo = U._index_hold_waits(todo_host["status"])
-        self.assertEqual(idx_todo["slug_proj"], {todo_slug: "bob-secret-proj"})
-        va_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True)
-        self.assertEqual((va_todo["status"]["room"]["hold_summary"][0]["other"], va_todo["status"]["room"]["hold_summary"][0]["project"]),
-                         (False, "bob-secret-proj"))
-        ve_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-        self.assertNotIn("holds", ve_todo["status"]["room"])
-        self.assertTrue(ve_todo["status"]["room"]["hold_summary"][0]["other"])
-
-        mismatch_slot = copy.deepcopy(slot_host)
-        mismatch_slot["status"]["queues"] = []
-        mismatch_slot["status"]["shared_lists"] = []
-        mismatch_slot["status"]["room"]["holds"] = {"slot:bob-secret-id": {"cards": ["GS-2"], "until": T0 + 900}}
-        mismatch_slot["status"]["waiting"] = [
-            {"kind": "slot", "id": "alice-other-id", "queue": None, "root": None, "project": "alice-proj",
-             "name": "alice_slot", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 50},
-        ]
-        ve_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-        self.assertNotIn("holds", ve_ms["status"]["room"])
-        self.assertTrue(ve_ms["status"]["room"]["hold_summary"][0]["other"])
-        vu_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=False)
-        self.assertTrue(vu_ms["status"]["room"]["hold_summary"][0]["other"])
-        self.assertNotIn("project", vu_ms["status"]["room"]["hold_summary"][0])
-
-        # 无法证实归属的孤儿 hold 在带 exclude_projs 时同样保守剔除且标 other=True
-        orphan_host = copy.deepcopy(slot_host)
-        orphan_host["status"]["waiting"] = []
-        orphan_host["status"]["queues"] = []
-        orphan_host["status"]["room"]["holds"] = {"slot:unmatched-secret": {"cards": ["GS-1"], "until": T0 + 600}}
-        ve_orp = U._clean_host(orphan_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
-        self.assertNotIn("holds", ve_orp["status"]["room"])
-        self.assertNotIn("unmatched-secret", json.dumps(ve_orp["status"]["room"], ensure_ascii=False))
-        self.assertTrue(ve_orp["status"]["room"]["hold_summary"][0]["other"])
-
-        # Alice 自己的 slot 留卡与 Bob 队列留卡同机共存（waiting 均无 key/id）
-        alice_slot_host = copy.deepcopy(slot_host)
-        alice_slot_host["status"]["room"]["holds"] = {
-            f"{bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": T0 + 1200},
-            "slot:alice-slot-1": {"cards": ["GS-2"], "until": T0 + 600},
-        }
-        alice_slot_host["status"]["waiting"] = [
-            {"kind": "queue", "queue": "jobs/secret_4gpu.txt", "root": "/data/bob/secret_repo",
-             "project": "bob-secret-proj", "name": "bob_q_secret", "gpu_n": 4, "excl": "gpu", "code": "xgpu_wait", "why": "等 4 卡", "since": T0 - 200},
-            {"kind": "slot", "queue": None, "root": None, "project": "alice-proj", "name": "alice_slot_job",
-             "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 100},
-        ]
-        vu_slot = U._clean_host(alice_slot_host, {"alice-proj"}, admin=False)
-        vu_hs = vu_slot["status"]["room"]["hold_summary"]
-        hs_alice = next(x for x in vu_hs if x["card_indices"] == [2])
-        hs_bob = next(x for x in vu_hs if x["card_indices"] == [3])
-        self.assertEqual((hs_alice["other"], hs_alice["project"], hs_alice["name"], hs_alice["gpu_n"]),
-                         (False, "alice-proj", "alice_slot_job", 2))
-        self.assertEqual((hs_bob["other"], hs_bob["label"]), (True, "为 4 卡独占任务排空留卡"))
-        self.assertNotIn("bob_q_secret", json.dumps(vu_slot, ensure_ascii=False))
-
-        # 8) 熔断清盘回归（PR #911 comment 4852030922）：原始快照与 _clean_host 脱敏快照在全部 GPU 阻断源上严格等价：
-        #    - 他人 excl="host"（仅绑 1 卡）脱敏后保留 excl="host" 且不泄名，原始与脱敏视图 _free_gpu_count 均为 0；
-        #    - room.holds 剥离后由 hold_summary 承接，叠加 room.owner 与 room.unacct，原始与脱敏视图 _free_gpu_count 严格一致
-        from labmon import pool as PL
-        xh_raw = copy.deepcopy(slot_host)
-        xh_raw["status"]["running"] = [{
-            "kind": "queue", "project": "bob-secret-proj", "name": "bob_xhost_1g",
-            "root": "/data/bob/secret_repo", "queue": "jobs/secret_4gpu.txt",
-            "pid": 301, "t0": T0 - 300, "gpus": ["GS-0"], "gpu_n": 1, "hold": False, "excl": "host", "use": {},
-        }]
-        xh_raw["status"]["room"] = {"ram": 64.0, "margin": 8.0, "owner": [], "unacct": []}
-        xh_raw["status"]["waiting"] = []
-        xh_user = U._clean_host(xh_raw, {"alice-proj"}, admin=False)
-        self.assertEqual(xh_user["status"]["running"][0]["excl"], "host")
-        self.assertTrue(xh_user["status"]["running"][0]["other"])
-        self.assertNotIn("bob_xhost_1g", json.dumps(xh_user, ensure_ascii=False))
-        self.assertEqual(PL._free_gpu_count(xh_raw["status"]), 0)
-        self.assertEqual(PL._free_gpu_count(xh_user["status"]), 0)
-
-        mix_blk = copy.deepcopy(slot_host)
-        mix_blk["status"]["running"] = []
-        mix_blk["status"]["waiting"] = []
-        mix_blk["status"]["room"] = {
-            "ram": 64.0, "margin": 8.0,
-            "owner": ["GS-0"],
-            "unacct": ["GS-1"],
-            "holds": {f"{bob_slug}|bob_q_secret": {"cards": ["GS-2"], "until": T0 + 600}},
-        }
-        mix_user = U._clean_host(mix_blk, {"alice-proj"}, admin=False)
-        self.assertNotIn("holds", mix_user["status"]["room"])
-        self.assertEqual(PL._free_gpu_count(mix_blk["status"]), 1)
-        self.assertEqual(PL._free_gpu_count(mix_user["status"]), 1, "脱敏视图剥离原始 holds 后经 hold_summary 必须与原始快照 _free_gpu_count 严格等价")
-        # 显式 hold=False 不被 _anon_job / _clean_own_job / admin _clean_host / collect 离线规范化覆写；
-        # 缺 hold 键的旧快照任务在所有视角统一按 worker.pure.is_hold 补齐布尔 hold 且绝不原地污染共享快照
-        self.assertFalse(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"], "hold": False})["hold"])
-        self.assertTrue(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"]})["hold"])
-        legacy_run_hold = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_legacy", "gpus": ["GS-0"], "use": {}}
-        legacy_run_false = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_real", "gpus": ["GS-1"], "hold": False, "use": {}}
-        legacy_ext_hold = {"kind": "external", "project": "bob-secret-proj", "name": "pause_slot", "gpus": ["GS-2"], "use": {}}
-        legacy_host = copy.deepcopy(slot_host)
-        legacy_host["status"]["running"] = [legacy_run_hold, legacy_run_false]
-        legacy_host["status"]["external"] = [legacy_ext_hold]
-        legacy_adm = U._clean_host(legacy_host, {"alice-proj"}, admin=True)
-        self.assertIs(legacy_adm["status"]["running"][0]["hold"], True)
-        self.assertIs(legacy_adm["status"]["running"][1]["hold"], False)
-        self.assertIs(legacy_adm["status"]["external"][0]["hold"], True)
-        self.assertNotIn("hold", legacy_run_hold, "管理员视图补齐 hold 不得原地修改共享快照")
-        self.assertNotIn("hold", legacy_ext_hold, "管理员视图补齐 external.hold 不得原地修改共享快照")
-        legacy_own = U._clean_host(legacy_host, {"alice-proj"}, admin=False)
-        self.assertIs(legacy_own["status"]["running"][0]["hold"], True)
-        self.assertIs(legacy_own["status"]["running"][1]["hold"], False)
-        self.assertIs(legacy_own["status"]["external"][0]["hold"], True)
-        self.assertNotIn("hold", legacy_run_hold, "普通用户本人任务视图补齐 hold 不得原地修改共享快照")
-        from labmon import collect as C
-        ov_legacy = {"hosts": [legacy_host]}
-        ov_norm = C._normalize_overview_waiting(ov_legacy)
-        self.assertIs(ov_norm["hosts"][0]["status"]["running"][0]["hold"], True)
-        self.assertIs(ov_norm["hosts"][0]["status"]["running"][1]["hold"], False)
-        self.assertIs(ov_norm["hosts"][0]["status"]["external"][0]["hold"], True)
-        self.assertNotIn("hold", legacy_run_hold, "离线渲染规范化补齐 hold 不得原地修改调用方数据")
-
-        # 复审回归（PR #911 comment 4853023450）：成组留卡 gholds 以 excl="host" 仅申请 1 卡或 0 卡（job.gpus 不写 "*"）
-        # 以及 holds 命中 excl="host" 时，原始/管理员/普通用户脱敏三视角必须统一为全卡留卡（all_cards=True、cards=["*"]、全卡下标），
-        # 且 _free_gpu_count 恒为 0、普通用户零泄名
-        for case_name, g_gpus, g_ngpu in (("1卡整机成组留卡", ["GS-0"], 1), ("0卡整机成组留卡", [], 0)):
-            gh_xh = copy.deepcopy(slot_host)
-            gh_xh["status"]["running"] = []
-            gh_xh["status"]["waiting"] = []
-            gh_xh["status"]["room"] = {
-                "ram": 64.0, "margin": 8.0,
-                "gholds": {
-                    "gx": {
-                        "gang": ["bob-secret-proj", "secret_gang_xh"], "name": "bob_gang_xh", "until": T0 + 1200,
-                        "job": {"project": "bob-secret-proj", "name": "bob_gang_xh", "gpus": g_gpus, "ngpu": g_ngpu, "excl": "host", "hold": False},
-                    },
-                },
-            }
-            gh_adm = U._clean_host(gh_xh, {"alice-proj"}, admin=True)
-            gh_usr = U._clean_host(gh_xh, {"alice-proj"}, admin=False)
-            for tag, view in (("admin", gh_adm), ("user", gh_usr)):
-                hs_list = view["status"]["room"].get("hold_summary") or []
-                self.assertEqual(len(hs_list), 1, f"{case_name} ({tag}) 应产出 1 条全卡留卡摘要")
-                hs = hs_list[0]
-                self.assertTrue(hs["all_cards"], f"{case_name} ({tag}) excl=host 必须置 all_cards=True: {hs}")
-                self.assertEqual(hs["cards"], ["*"], f"{case_name} ({tag}) cards 应归一为 ['*']")
-                self.assertEqual(hs["card_indices"], [0, 1, 2, 3], f"{case_name} ({tag}) 应覆盖全机 4 张卡")
-                self.assertEqual(hs["excl"], "host")
-            self.assertEqual(gh_usr["status"]["room"]["hold_summary"][0]["label"], "为独占整机成组任务排空留卡")
-            usr_dump = json.dumps(gh_usr, ensure_ascii=False)
-            self.assertNotIn("bob_gang_xh", usr_dump)
-            self.assertNotIn("secret_gang_xh", usr_dump)
-            self.assertNotIn("bob-secret-proj", usr_dump)
-            self.assertEqual(PL._free_gpu_count(gh_xh["status"]), 0, f"{case_name}: 原始快照 _free_gpu_count 必须为 0")
-            self.assertEqual(PL._free_gpu_count(gh_adm["status"]), 0, f"{case_name}: 管理员视图 _free_gpu_count 必须为 0")
-            self.assertEqual(PL._free_gpu_count(gh_usr["status"]), 0, f"{case_name}: 普通用户视图 _free_gpu_count 必须为 0")
-
-        # holds 命中 excl="host"（显式 v.excl 或关联 waiting.excl）同样必须升级为 all_cards=True 且 _free_gpu_count=0
-        h_xh = copy.deepcopy(slot_host)
-        h_xh["status"]["running"] = []
-        h_xh["status"]["waiting"] = [{"key": "k_xh", "project": "bob-secret-proj", "name": "bob_w_xh", "excl": "host", "gpu_n": 1}]
-        h_xh["status"]["room"] = {"ram": 64.0, "margin": 8.0, "holds": {"k_xh": {"cards": ["GS-0"], "until": T0 + 900}}}
-        h_xh_usr = U._clean_host(h_xh, {"alice-proj"}, admin=False)
-        self.assertTrue(h_xh_usr["status"]["room"]["hold_summary"][0]["all_cards"])
-        self.assertEqual(h_xh_usr["status"]["room"]["hold_summary"][0]["card_indices"], [0, 1, 2, 3])
-        self.assertEqual((PL._free_gpu_count(h_xh["status"]), PL._free_gpu_count(h_xh_usr["status"])), (0, 0))
-
-    def test_eta_reasons_and_prog_min_privacy_both_orders(self):
-        """#920：plan.lanes[].eta_reasons 白名单清洗拷贝与 running[].prog_min 匿名剥离，同进程双序零泄露且不原地改共享快照。"""
-        import copy
-        from labmon import overview as O
-        from labmon import config as CF
-
-        T0 = 1_760_000_000.0
+    def _write_eta_hosts(self):
         hosts_toml = """
 [pools.shared]
 label = "共有池"
@@ -2953,15 +2693,15 @@ label = "池节点 1"
 ssh = "h1"
 worker_home = "/data/w"
 """
-        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
-        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
-        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        (self.tmp / "hosts.toml").write_text(hosts_toml)
+
+    def _eta_status(self, T0):
         raw_reasons = [
             {"k": "host_cut", "n": 1, "at": int(T0 + 3600), "secret": "bob-private-host"},
             {"k": "evil_kind", "n": 9, "text": "bob-secret-proj"},
             {"k": "static_cap", "sub": "ram", "n": 5},
         ]
-        st = {
+        return {
             "t": T0, "host": "h1",
             "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 40960, "free": 20480}]},
             "running": [
@@ -2977,11 +2717,22 @@ worker_home = "/data/w"
                  "jobs": [], "stuck": None, "eta_reasons": [{"k": "fair_share", "n": 2}]},
             ]},
         }
+
+    def test_eta_reasons_and_prog_min_privacy_both_orders(self):
+        """#920：plan.lanes[].eta_reasons 白名单清洗拷贝与 running[].prog_min 匿名剥离，同进程双序零泄露且不原地改共享快照。"""
+        from labmon import overview as O
+        from labmon import config as CF
+
+        T0 = 1_760_000_000.0
+        self._write_eta_hosts()
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        st = self._eta_status(T0)
         with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
              mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-secret-proj" else None)), \
              mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-secret-proj": {}}):
             hcfg = {h["id"]: h for h in CF.active_hosts()}
-            sd = Path(self.tmp.name) / "state" / "overview"
+            sd = self.tmp / "state" / "overview"
             sd.mkdir(parents=True, exist_ok=True)
             entry = O._host_entry(hcfg["h1"], {"t": T0, "worker": st}, None, False, None, sd, T0)
             entry["status"] = st
@@ -3026,7 +2777,7 @@ worker_home = "/data/w"
         from labmon import collect as CL, config as CF, overview as O, probe as PR
         T0 = float(int(time.time()))
         # 1) probe.worker_view 与 collect.parse_gpu_queue / _shared_view 透传校验（含非数字/倒挂过滤）
-        st_f = Path(self.tmp.name) / "st.json"
+        st_f = self.tmp / "st.json"
         st_f.write_text(json.dumps({
             "t": T0, "queues": [{"root": "/d/a", "jobs": "q.txt", "par": 1}],
             "plan": {"t": T0, "lanes": [{"root": "/d/a", "queue": "q.txt", "jobs": [{"name": "j1", "t0": T0, "t1": T0 + 1800}], "eta_hi": T0 + 5400}]},
@@ -3051,7 +2802,7 @@ worker_home = "/data/w"
         by_l = {x["id"]: x for x in snap_c["lanes"]}
         self.assertEqual((by_l["l1"].get("eta_hi"), by_l["l2"].get("eta_hi"), snap_c.get("eta_hi")), (int(T0 + 7200), None, int(T0 + 7200)))
         # 3) users._clean_plan_lane 双序隐私隔离 + 零原地修改（非法/倒挂/stuck 剥离，他人车道过滤）
-        (Path(self.tmp.name) / "hosts.toml").write_text('[pools.shared]\nlabel="池"\nhosts=["h1"]\nmembers=["alice","bob"]\n\n[[hosts]]\nid="h1"\nlabel="H1"\nssh="h1"\nworker_home="/data/w"\n', encoding="utf-8")
+        (self.tmp / "hosts.toml").write_text('[pools.shared]\nlabel="池"\nhosts=["h1"]\nmembers=["alice","bob"]\n\n[[hosts]]\nid="h1"\nlabel="H1"\nssh="h1"\nworker_home="/data/w"\n', encoding="utf-8")
         boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
         alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
         st_u = {"t": T0, "host": "h1", "info": {"gpus": []}, "running": [], "waiting": [], "queues": [], "todo": [],
@@ -3062,7 +2813,7 @@ worker_home = "/data/w"
         with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
              mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-p" else None)), \
              mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-p": {}}):
-            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, Path(self.tmp.name), T0)
+            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, self.tmp, T0)
             entry["status"] = st_u
             ov = {"generated": T0, "hosts": [entry], "projects": [{"id": "alice-p", "owner": "alice"}, {"id": "bob-p", "owner": "bob"}],
                   "archived": [], "colors": {}, "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [], "lan": {"ok": True}}
@@ -3077,6 +2828,364 @@ worker_home = "/data/w"
         self.assertEqual([len(v["hosts"][0]["status"]["plan"]["lanes"]) for v in (va1, va2)], [3, 3])
 
 
+class SlotHoldTest(UsersBase, SmallTest):
+    def setUp(self):
+        super().setUp()
+        from labmon.worker.queue import qslug
+        T0 = 1_795_120_000
+        bob_slug = qslug("/data/bob/secret_repo", "jobs/secret_4gpu.txt")
+        self.now = T0
+        self.bob_slug = bob_slug
+        # 5) 回归 #152：按真实 worker write_status() 结构（waiting 无 key/id）构造双 hold（队列 + slot:）：
+        #    - 管理员带 exclude_projs 时，隐藏私有 slot 与无 waiting 佐证的未知归属 hold 一律保守剔除（fail-closed）；
+        #    - 普通用户 Alice 自己的 slot 留卡与同机他人队列留卡共存时，精准识别本人 slot 并脱敏他人队列。
+        self.slot_host = {
+            "id": "gpu4-slot", "label": "4卡节点 Slot", "worker_up": True,
+            "status": {
+                "t": T0, "host": "gpu4-slot",
+                "info": {"gpus": [{"i": i, "uuid": f"GS-{i}", "name": "NVIDIA A100", "total": 40960.0, "used": 100.0} for i in range(4)]},
+                "room": {
+                    "ram": 64.0, "margin": 8.0,
+                    "holds": {
+                        f"{bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": T0 + 1200},
+                        "slot:bob-secret-slot-id": {"cards": ["GS-2"], "until": T0 + 900},
+                    },
+                },
+                "queues": [{"root": "/data/bob/secret_repo", "jobs": "jobs/secret_4gpu.txt", "project": "bob-secret-proj"}],
+                "shared_lists": [{"root": "/data/bob/shared_repo", "jobs": "jobs/serial_4gpu.txt", "project": "bob-secret-proj", "pool": "mix"}],
+                "running": [], "external": [], "gpu_procs": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+                "waiting": [
+                    # 真实 write_status() 输出不含 "key" 也不含 "id"
+                    {"kind": "slot", "queue": None, "root": None, "project": "bob-secret-proj", "name": "bob_slot_job",
+                     "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 张独占卡", "since": T0 - 100},
+                ],
+            },
+        }
+
+    def test_slot_hold_exclusion_and_queue_owner(self):
+        ve_slot = U._clean_host(self.slot_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        ve_slot_blob = json.dumps(ve_slot["status"]["room"], ensure_ascii=False)
+        for sec in ("bob-secret-proj", "bob-secret-slot-id", "bob_q_secret", "bob_slot_job"):
+            self.assertNotIn(sec, ve_slot_blob, f"exclude_projs 下不得泄漏原始 hold 键或任务名：{sec}")
+        self.assertNotIn("holds", ve_slot["status"]["room"])
+        self.assertTrue(all(x["other"] for x in ve_slot["status"]["room"]["hold_summary"]))
+        # 无 exclude_projs 管理员可凭真实 queues["jobs"] 反查出归属项目
+        va_slot = U._clean_host(self.slot_host, {"alice-proj"}, admin=True)
+        hs_bob_q = next(x for x in va_slot["status"]["room"]["hold_summary"] if x["card_indices"] == [3])
+        self.assertEqual((hs_bob_q["other"], hs_bob_q["project"]), (False, "bob-secret-proj"))
+
+    def test_serial_hold_and_cross_user_queue_isolation(self):
+        from labmon.worker.queue import qslug
+        # 6) 回归 #159：真实上游 queues/shared_lists 的 "jobs" 键 + par=1 串行留卡（无 "|"）反查 + 跨用户防泄漏/防错绑
+        bob_serial_slug = qslug("/data/bob/shared_repo", "jobs/serial_4gpu.txt")
+        serial_host = copy.deepcopy(self.slot_host)
+        serial_host["status"]["waiting"] = []
+        serial_host["status"]["room"]["holds"] = {bob_serial_slug: {"cards": ["GS-3"], "until": self.now + 1200}}
+        va_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True)
+        self.assertEqual((va_ser["status"]["room"]["hold_summary"][0]["other"], va_ser["status"]["room"]["hold_summary"][0]["project"]),
+                         (False, "bob-secret-proj"))
+        ve_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_ser["status"]["room"])
+        self.assertTrue(ve_ser["status"]["room"]["hold_summary"][0]["other"])
+
+        # 跨用户防泄漏 A/B/C：Bob 的队列留卡暂不在 waiting 且无 queues 佐证，而同机有 Alice 的 queue_excl / slot_excl / 同名 queue_excl 时，
+        # 绝不可误绑到 Alice（既不可在 exclude_projs 下泄漏 Bob 原始 holds 键，也不可在 Alice 视角下错标 other=False）
+        for case_name, bob_hold_key, alice_wait in (
+            ("queue_vs_alice_queue", f"{self.bob_slug}|bob_secret_job",
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 80}),
+            ("queue_vs_alice_slot", f"{self.bob_slug}|bob_secret_job",
+             {"kind": "slot", "root": None, "queue": None, "project": "alice-proj",
+              "name": "alice_slot_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 80}),
+            ("serial_vs_alice_queue", bob_serial_slug,
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 80}),
+            ("same_name_diff_slug", f"{self.bob_slug}|train",
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "train", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 80}),
+        ):
+            leak_host = copy.deepcopy(self.slot_host)
+            leak_host["status"]["queues"] = []
+            leak_host["status"]["shared_lists"] = []
+            leak_host["status"]["room"]["holds"] = {bob_hold_key: {"cards": ["GS-3"], "until": self.now + 1200}}
+            leak_host["status"]["waiting"] = [alice_wait]
+            ve_leak = U._clean_host(leak_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+            self.assertNotIn("holds", ve_leak["status"]["room"], f"{case_name}: exclude_projs 下误留原始 holds")
+            self.assertNotIn("secret_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
+            self.assertNotIn("shared_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
+            self.assertTrue(ve_leak["status"]["room"]["hold_summary"][0]["other"], f"{case_name}: exclude_projs 未 fail-closed")
+            vu_leak = U._clean_host(leak_host, {"alice-proj"}, admin=False)
+            hs_leak = vu_leak["status"]["room"]["hold_summary"][0]
+            self.assertTrue(hs_leak["other"], f"{case_name}: 普通用户视图把 Bob 留卡误标为 Alice 本人")
+            self.assertNotIn("project", hs_leak, f"{case_name}: 错填他人留卡 project")
+            self.assertNotIn("name", hs_leak, f"{case_name}: 错填他人留卡 name")
+
+    def test_gang_hold_card_count(self):
+        # 真实 worker acct_job 的 gholds 字段 ngpu（无 gpu_n、无卡片列表）正确识别卡数
+        gh_host = copy.deepcopy(self.slot_host)
+        gh_host["status"]["waiting"] = []
+        gh_host["status"]["room"] = {
+            "ram": 64.0, "margin": 8.0,
+            "gholds": {
+                "g1": {"gang": ["bob-secret-proj", "g_real"], "name": "m1", "until": self.now + 900,
+                       "job": {"project": "bob-secret-proj", "name": "m1", "gpus": [], "ngpu": 4, "excl": "gpu"}},
+            },
+        }
+        vu_gh = U._clean_host(gh_host, {"alice-proj"}, admin=False)
+        self.assertEqual((vu_gh["status"]["room"]["hold_summary"][0]["gpu_n"], vu_gh["status"]["room"]["hold_summary"][0]["label"]),
+                         (4, "为 4 卡成组任务排空留卡"))
+
+    def test_todo_hold_and_mismatched_slot(self):
+        from labmon.worker.queue import qslug
+        # 7) 回归 #163：真实 worker todo（queue 为路径串、jobs 为待跑任务名列表）正确反查 slug_proj 且绝不把 list 串化为脏键；
+        #    显式带不匹配 id/key 的 slot 等待项绝不跨槽位误绑
+        todo_slug = qslug("/data/bob/todo_repo", "jobs/todo_4gpu.txt")
+        todo_host = copy.deepcopy(self.slot_host)
+        todo_host["status"]["queues"] = []
+        todo_host["status"]["shared_lists"] = []
+        todo_host["status"]["waiting"] = []
+        todo_host["status"]["todo"] = [
+            {"project": "bob-secret-proj", "root": "/data/bob/todo_repo", "queue": "jobs/todo_4gpu.txt", "jobs": ["t1", "t2"]},
+        ]
+        todo_host["status"]["room"]["holds"] = {todo_slug: {"cards": ["GS-3"], "until": self.now + 1200}}
+        idx_todo = U._index_hold_waits(todo_host["status"])
+        self.assertEqual(idx_todo["slug_proj"], {todo_slug: "bob-secret-proj"})
+        va_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True)
+        self.assertEqual((va_todo["status"]["room"]["hold_summary"][0]["other"], va_todo["status"]["room"]["hold_summary"][0]["project"]),
+                         (False, "bob-secret-proj"))
+        ve_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_todo["status"]["room"])
+        self.assertTrue(ve_todo["status"]["room"]["hold_summary"][0]["other"])
+
+        mismatch_slot = copy.deepcopy(self.slot_host)
+        mismatch_slot["status"]["queues"] = []
+        mismatch_slot["status"]["shared_lists"] = []
+        mismatch_slot["status"]["room"]["holds"] = {"slot:bob-secret-id": {"cards": ["GS-2"], "until": self.now + 900}}
+        mismatch_slot["status"]["waiting"] = [
+            {"kind": "slot", "id": "alice-other-id", "queue": None, "root": None, "project": "alice-proj",
+             "name": "alice_slot", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 50},
+        ]
+        ve_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_ms["status"]["room"])
+        self.assertTrue(ve_ms["status"]["room"]["hold_summary"][0]["other"])
+        vu_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=False)
+        self.assertTrue(vu_ms["status"]["room"]["hold_summary"][0]["other"])
+        self.assertNotIn("project", vu_ms["status"]["room"]["hold_summary"][0])
+
+    def test_orphan_and_owned_slot_holds(self):
+        # 无法证实归属的孤儿 hold 在带 exclude_projs 时同样保守剔除且标 other=True
+        orphan_host = copy.deepcopy(self.slot_host)
+        orphan_host["status"]["waiting"] = []
+        orphan_host["status"]["queues"] = []
+        orphan_host["status"]["room"]["holds"] = {"slot:unmatched-secret": {"cards": ["GS-1"], "until": self.now + 600}}
+        ve_orp = U._clean_host(orphan_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_orp["status"]["room"])
+        self.assertNotIn("unmatched-secret", json.dumps(ve_orp["status"]["room"], ensure_ascii=False))
+        self.assertTrue(ve_orp["status"]["room"]["hold_summary"][0]["other"])
+
+        # Alice 自己的 slot 留卡与 Bob 队列留卡同机共存（waiting 均无 key/id）
+        alice_slot_host = copy.deepcopy(self.slot_host)
+        alice_slot_host["status"]["room"]["holds"] = {
+            f"{self.bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": self.now + 1200},
+            "slot:alice-slot-1": {"cards": ["GS-2"], "until": self.now + 600},
+        }
+        alice_slot_host["status"]["waiting"] = [
+            {"kind": "queue", "queue": "jobs/secret_4gpu.txt", "root": "/data/bob/secret_repo",
+             "project": "bob-secret-proj", "name": "bob_q_secret", "gpu_n": 4, "excl": "gpu", "code": "xgpu_wait", "why": "等 4 卡", "since": self.now - 200},
+            {"kind": "slot", "queue": None, "root": None, "project": "alice-proj", "name": "alice_slot_job",
+             "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": self.now - 100},
+        ]
+        vu_slot = U._clean_host(alice_slot_host, {"alice-proj"}, admin=False)
+        vu_hs = vu_slot["status"]["room"]["hold_summary"]
+        hs_alice = next(x for x in vu_hs if x["card_indices"] == [2])
+        hs_bob = next(x for x in vu_hs if x["card_indices"] == [3])
+        self.assertEqual((hs_alice["other"], hs_alice["project"], hs_alice["name"], hs_alice["gpu_n"]),
+                         (False, "alice-proj", "alice_slot_job", 2))
+        self.assertEqual((hs_bob["other"], hs_bob["label"]), (True, "为 4 卡独占任务排空留卡"))
+        self.assertNotIn("bob_q_secret", json.dumps(vu_slot, ensure_ascii=False))
+
+    def test_free_gpu_count_after_host_redaction(self):
+        # 8) 熔断清盘回归（PR #911 comment 4852030922）：原始快照与 _clean_host 脱敏快照在全部 GPU 阻断源上严格等价：
+        #    - 他人 excl="host"（仅绑 1 卡）脱敏后保留 excl="host" 且不泄名，原始与脱敏视图 _free_gpu_count 均为 0；
+        #    - room.holds 剥离后由 hold_summary 承接，叠加 room.owner 与 room.unacct，原始与脱敏视图 _free_gpu_count 严格一致
+        from labmon import pool as PL
+        xh_raw = copy.deepcopy(self.slot_host)
+        xh_raw["status"]["running"] = [{
+            "kind": "queue", "project": "bob-secret-proj", "name": "bob_xhost_1g",
+            "root": "/data/bob/secret_repo", "queue": "jobs/secret_4gpu.txt",
+            "pid": 301, "t0": self.now - 300, "gpus": ["GS-0"], "gpu_n": 1, "hold": False, "excl": "host", "use": {},
+        }]
+        xh_raw["status"]["room"] = {"ram": 64.0, "margin": 8.0, "owner": [], "unacct": []}
+        xh_raw["status"]["waiting"] = []
+        xh_user = U._clean_host(xh_raw, {"alice-proj"}, admin=False)
+        self.assertEqual(xh_user["status"]["running"][0]["excl"], "host")
+        self.assertTrue(xh_user["status"]["running"][0]["other"])
+        self.assertNotIn("bob_xhost_1g", json.dumps(xh_user, ensure_ascii=False))
+        self.assertEqual(PL._free_gpu_count(xh_raw["status"]), 0)
+        self.assertEqual(PL._free_gpu_count(xh_user["status"]), 0)
+
+        mix_blk = copy.deepcopy(self.slot_host)
+        mix_blk["status"]["running"] = []
+        mix_blk["status"]["waiting"] = []
+        mix_blk["status"]["room"] = {
+            "ram": 64.0, "margin": 8.0,
+            "owner": ["GS-0"],
+            "unacct": ["GS-1"],
+            "holds": {f"{self.bob_slug}|bob_q_secret": {"cards": ["GS-2"], "until": self.now + 600}},
+        }
+        mix_user = U._clean_host(mix_blk, {"alice-proj"}, admin=False)
+        self.assertNotIn("holds", mix_user["status"]["room"])
+        self.assertEqual(PL._free_gpu_count(mix_blk["status"]), 1)
+        self.assertEqual(PL._free_gpu_count(mix_user["status"]), 1, "脱敏视图剥离原始 holds 后经 hold_summary 必须与原始快照 _free_gpu_count 严格等价")
+
+    def test_legacy_hold_normalization(self):
+        # 显式 hold=False 不被 _anon_job / _clean_own_job / admin _clean_host / collect 离线规范化覆写；
+        # 缺 hold 键的旧快照任务在所有视角统一按 worker.pure.is_hold 补齐布尔 hold 且绝不原地污染共享快照
+        self.assertFalse(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"], "hold": False})["hold"])
+        self.assertTrue(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"]})["hold"])
+        legacy_run_hold = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_legacy", "gpus": ["GS-0"], "use": {}}
+        legacy_run_false = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_real", "gpus": ["GS-1"], "hold": False, "use": {}}
+        legacy_ext_hold = {"kind": "external", "project": "bob-secret-proj", "name": "pause_slot", "gpus": ["GS-2"], "use": {}}
+        legacy_host = copy.deepcopy(self.slot_host)
+        legacy_host["status"]["running"] = [legacy_run_hold, legacy_run_false]
+        legacy_host["status"]["external"] = [legacy_ext_hold]
+        legacy_adm = U._clean_host(legacy_host, {"alice-proj"}, admin=True)
+        self.assertIs(legacy_adm["status"]["running"][0]["hold"], True)
+        self.assertIs(legacy_adm["status"]["running"][1]["hold"], False)
+        self.assertIs(legacy_adm["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "管理员视图补齐 hold 不得原地修改共享快照")
+        self.assertNotIn("hold", legacy_ext_hold, "管理员视图补齐 external.hold 不得原地修改共享快照")
+        legacy_own = U._clean_host(legacy_host, {"alice-proj"}, admin=False)
+        self.assertIs(legacy_own["status"]["running"][0]["hold"], True)
+        self.assertIs(legacy_own["status"]["running"][1]["hold"], False)
+        self.assertIs(legacy_own["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "普通用户本人任务视图补齐 hold 不得原地修改共享快照")
+        from labmon import collect as C
+        ov_legacy = {"hosts": [legacy_host]}
+        ov_norm = C._normalize_overview_waiting(ov_legacy)
+        self.assertIs(ov_norm["hosts"][0]["status"]["running"][0]["hold"], True)
+        self.assertIs(ov_norm["hosts"][0]["status"]["running"][1]["hold"], False)
+        self.assertIs(ov_norm["hosts"][0]["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "离线渲染规范化补齐 hold 不得原地修改调用方数据")
+
+    def test_host_exclusive_holds_block_all_cards(self):
+        from labmon import pool as PL
+        # 复审回归（PR #911 comment 4853023450）：成组留卡 gholds 以 excl="host" 仅申请 1 卡或 0 卡（job.gpus 不写 "*"）
+        # 以及 holds 命中 excl="host" 时，原始/管理员/普通用户脱敏三视角必须统一为全卡留卡（all_cards=True、cards=["*"]、全卡下标），
+        # 且 _free_gpu_count 恒为 0、普通用户零泄名
+        for case_name, g_gpus, g_ngpu in (("1卡整机成组留卡", ["GS-0"], 1), ("0卡整机成组留卡", [], 0)):
+            gh_xh = copy.deepcopy(self.slot_host)
+            gh_xh["status"]["running"] = []
+            gh_xh["status"]["waiting"] = []
+            gh_xh["status"]["room"] = {
+                "ram": 64.0, "margin": 8.0,
+                "gholds": {
+                    "gx": {
+                        "gang": ["bob-secret-proj", "secret_gang_xh"], "name": "bob_gang_xh", "until": self.now + 1200,
+                        "job": {"project": "bob-secret-proj", "name": "bob_gang_xh", "gpus": g_gpus, "ngpu": g_ngpu, "excl": "host", "hold": False},
+                    },
+                },
+            }
+            gh_adm = U._clean_host(gh_xh, {"alice-proj"}, admin=True)
+            gh_usr = U._clean_host(gh_xh, {"alice-proj"}, admin=False)
+            for tag, view in (("admin", gh_adm), ("user", gh_usr)):
+                hs_list = view["status"]["room"].get("hold_summary") or []
+                self.assertEqual(len(hs_list), 1, f"{case_name} ({tag}) 应产出 1 条全卡留卡摘要")
+                hs = hs_list[0]
+                self.assertTrue(hs["all_cards"], f"{case_name} ({tag}) excl=host 必须置 all_cards=True: {hs}")
+                self.assertEqual(hs["cards"], ["*"], f"{case_name} ({tag}) cards 应归一为 ['*']")
+                self.assertEqual(hs["card_indices"], [0, 1, 2, 3], f"{case_name} ({tag}) 应覆盖全机 4 张卡")
+                self.assertEqual(hs["excl"], "host")
+            self.assertEqual(gh_usr["status"]["room"]["hold_summary"][0]["label"], "为独占整机成组任务排空留卡")
+            usr_dump = json.dumps(gh_usr, ensure_ascii=False)
+            self.assertNotIn("bob_gang_xh", usr_dump)
+            self.assertNotIn("secret_gang_xh", usr_dump)
+            self.assertNotIn("bob-secret-proj", usr_dump)
+            self.assertEqual(PL._free_gpu_count(gh_xh["status"]), 0, f"{case_name}: 原始快照 _free_gpu_count 必须为 0")
+            self.assertEqual(PL._free_gpu_count(gh_adm["status"]), 0, f"{case_name}: 管理员视图 _free_gpu_count 必须为 0")
+            self.assertEqual(PL._free_gpu_count(gh_usr["status"]), 0, f"{case_name}: 普通用户视图 _free_gpu_count 必须为 0")
+
+        # holds 命中 excl="host"（显式 v.excl 或关联 waiting.excl）同样必须升级为 all_cards=True 且 _free_gpu_count=0
+        h_xh = copy.deepcopy(self.slot_host)
+        h_xh["status"]["running"] = []
+        h_xh["status"]["waiting"] = [{"key": "k_xh", "project": "bob-secret-proj", "name": "bob_w_xh", "excl": "host", "gpu_n": 1}]
+        h_xh["status"]["room"] = {"ram": 64.0, "margin": 8.0, "holds": {"k_xh": {"cards": ["GS-0"], "until": self.now + 900}}}
+        h_xh_usr = U._clean_host(h_xh, {"alice-proj"}, admin=False)
+        self.assertTrue(h_xh_usr["status"]["room"]["hold_summary"][0]["all_cards"])
+        self.assertEqual(h_xh_usr["status"]["room"]["hold_summary"][0]["card_indices"], [0, 1, 2, 3])
+        self.assertEqual((PL._free_gpu_count(h_xh["status"]), PL._free_gpu_count(h_xh_usr["status"])), (0, 0))
+
+
+class HostOperationTest(UsersBase, MediumTest):
+    def _write_operation_hosts(self):
+        hosts_toml = """
+[pools.shared]
+label = "共有池"
+hosts = ["pool-a"]
+members = ["alice"]
+
+[[hosts]]
+id = "pool-a"
+label = "池节点 A"
+ssh = "pool-a"
+worker_home = "/data/w"
+
+[[hosts]]
+id = "other-b"
+label = "其他节点 B"
+ssh = "other-b"
+worker_home = "/data/w"
+"""
+        (self.tmp / "hosts.toml").write_text(hosts_toml)
+
+    def test_view_host_op_projection_and_dual_order_isolation(self):
+        """真实上游 overview._host_entry() + overview.health() 构造在途操作主机：普通用户仅见可见算力池主机通用状态，双序调用零串缓存零污染（#562）。"""
+        from labmon import overview as O
+        from fixtures import fake_op
+
+        self._write_operation_hosts()
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        with mock.patch("labmon.users._read", return_value={"users": {
+            "boss": {"role": "admin"},
+            "alice": {"role": "user"},
+        }}):
+            from labmon import config as CF
+            hcfg = {h["id"]: h for h in CF.active_hosts()}
+            raw = {"pool-a": (None, "ssh 超时"), "other-b": (None, "ssh 超时")}
+            sd = self.tmp / "state" / "overview"
+            sd.mkdir(parents=True, exist_ok=True)
+            entries = [O._host_entry(hcfg[k], raw[k][0], raw[k][1], False, None, sd, T0) for k in ("pool-a", "other-b")]
+            with fake_op(["pool-a", "other-b"], kind="swap"):
+                O.health(entries, hcfg, T0, fleet_ids=set())
+            snap = {
+                "generated": T0, "hosts": entries, "projects": [], "archived": [],
+                "colors": {}, "regs": [], "occ": {}, "sched": None,
+                "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
+                "lan": {"ok": True}, "server": {"role": "primary"},
+            }
+            # 序 1：先管理员后普通用户
+            va1 = U.view(boss, snap)
+            vu1 = U.view(alice, snap)
+            # 序 2：先普通用户后管理员
+            vu2 = U.view(alice, snap)
+            va2 = U.view(boss, snap)
+
+        for va in (va1, va2):
+            by_a = {h["id"]: h for h in va["hosts"]}
+            self.assertEqual(set(by_a), {"pool-a", "other-b"})
+            self.assertEqual((by_a["pool-a"]["op_kind"], by_a["pool-a"]["op_label"]), ("swap", "换人中"))
+            self.assertEqual(by_a["pool-a"]["health"]["why"], "正在换人")
+        for vu in (vu1, vu2):
+            by_u = {h["id"]: h for h in vu["hosts"]}
+            self.assertEqual(set(by_u), {"pool-a"})  # 不可见的 other-b 不得泄露
+            self.assertEqual((by_u["pool-a"]["op_kind"], by_u["pool-a"]["op_label"]), ("maint", "维护中"))
+            self.assertEqual(by_u["pool-a"]["health"]["why"], "维护中")
+        # 共享 snap 原对象未被原地修改
+        self.assertEqual((snap["hosts"][0]["op_kind"], snap["hosts"][0]["op_label"]), ("swap", "换人中"))
+        self.assertEqual(snap["hosts"][0]["health"]["why"], "正在换人")
+
+
 class P2bPrivacyIsolationTest(UsersBase, SmallTest):
     """Issue #920 P2b 私有队列摘要与跨池代理车道隐私隔离回归（SmallTest）。"""
 
@@ -3086,7 +3195,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
         from labmon import config as CF, overview as O, probe as PR
         from labmon.worker import pure as WP
         T0 = float(int(time.time()))
-        (Path(self.tmp.name) / "hosts.toml").write_text(
+        (self.tmp / "hosts.toml").write_text(
             '[pools.p1]\nlabel="池1"\nhosts=["h1"]\nmembers=["alice","bob"]\n\n'
             '[[hosts]]\nid="h1"\nlabel="H1"\nssh="h1"\nworker_home="/data/w"\n', encoding="utf-8")
         boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
@@ -3103,7 +3212,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             ]},
         }
         # probe.worker_view / overview.status_active_projects / pure.other_load 均不泄露或误归属
-        st_f = Path(self.tmp.name) / "st_p2b.json"
+        st_f = self.tmp / "st_p2b.json"
         st_f.write_text(json.dumps(st_u), encoding="utf-8")
         self.assertNotIn("secret_priv_job", json.dumps(PR.worker_view(str(st_f), 600), ensure_ascii=False))
         self.assertEqual(O.status_active_projects(st_u), set())
@@ -3111,7 +3220,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
         with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
              mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-secret-priv" else None)), \
              mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-secret-priv": {}}):
-            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, Path(self.tmp.name), T0)
+            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, self.tmp, T0)
             entry["status"] = st_u
             ov = {"generated": T0, "hosts": [entry], "projects": [{"id": "alice-p", "owner": "alice"}, {"id": "bob-secret-priv", "owner": "bob"}],
                   "archived": [], "colors": {}, "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [], "lan": {"ok": True}}

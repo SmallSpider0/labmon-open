@@ -11,15 +11,14 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import make_token  # noqa: E402
+from fixtures import isolated, make_token  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -125,25 +124,18 @@ def make_host_entry(hid: str, *, gpus: int = 2, busy_gpus: int = 0, running: lis
             "lease_end": t + 86400}
 
 
-class Base(unittest.TestCase):
+class Base:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.env = mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.d / "hosts.toml"), "LABMON_STATE": str(self.d / "state")})
-        self.env.start()
+        self.d = isolated(self).resolve()
         self.write()
         for name in ("boss", "AA", "BB", "alice", "bob", "carol"):
             make_token(name, role="admin" if name == "boss" else "user", scopes=("read", "project"))
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
     def write(self, extra: str = ""):
         (self.d / "hosts.toml").write_text(HOSTS.format(extra=extra))
 
 
-class LegacyPoolRemovedTest(Base):
+class LegacyPoolRemovedTest(Base, SmallTest):
     def test_legacy_pool_fields_rejected(self):
         """残留旧借用型算力池字段（lend / lend_hours / borrow_pool）时，config.user_hosts 与 fleet.conf 均给出清晰报错提示移除。"""
         for extra, field in (
@@ -223,7 +215,7 @@ class LegacyPoolRemovedTest(Base):
             self.assertEqual(e.exception.code, 403)
 
 
-class PoolConfigValidationTest(Base):
+class PoolConfigValidationTest(Base, SmallTest):
     def write_shared(self, pools_toml: str):
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools=pools_toml))
 
@@ -320,6 +312,7 @@ members = ["bob"]
                 CF.pools()
             self.assertIn(expect, str(e.exception))
 
+    def test_rejects_mixed_worker_homes_and_standalone_hosts(self):
         # 独立主机与不同 worker_home 混池
         (self.d / "hosts.toml").write_text("""
 [[hosts]]
@@ -357,6 +350,7 @@ members = ["alice"]
             CF.pools()
         self.assertIn(CF.supports(CF.host_caps({"id": "ind1", "standalone": True}), "pool_join")[1], str(e.exception))
 
+    def test_rejects_borrowed_pool_member(self):
         # 借用机不能加入共有池
         (self.d / "hosts.toml").write_text("""
 [[hosts]]
@@ -376,7 +370,7 @@ members = ["alice"]
         self.assertIn("借用", str(e.exception))
 
 
-class PoolAuthAndExclusiveTest(Base):
+class PoolAuthAndExclusiveTest(Base, SmallTest):
     def setUp(self):
         super().setUp()
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
@@ -498,7 +492,7 @@ members = ["alice"]
         self.assertTrue(P.member(who("bob"), "rtx4090"))
 
 
-class PoolSchedulingTest(Base):
+class PoolSchedulingTest(Base, SmallTest):
     def setUp(self):
         super().setUp()
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
@@ -617,13 +611,7 @@ members = ["alice"]
         self.assertEqual(snap["pool"]["pools"][0]["queue"]["lists"], 1)
         self.assertNotIn("migrate", snap["pool"]["pools"][0])
 
-    def test_borrowed_host_claims_via_real_collect(self):
-        """#671 真实上游：overview.collect 读到的登记视图（snap regs）与 worker 状态（caps）→ overview._to_worker → pool.claim_sources：
-        同共享盘借来的组内服务器 fb（borrow_for 限 pa、pc）的 sched.json 带 claim，只列借给它（pd 不在内）、项目可用范围也允许它（pa 归普通账号 alice、fb 不归她，不列）、
-        池里有共享清单的项目；池内成员领整池；独立主机与池外自用机不带。进入归还阶段（borrow.json returning）或 worker 没报 shq2 时不再领。
-        池卡统计把借来的主机认领的行另算（aid：只给台数与行数）；借来的主机进入失联跟踪（失联满门槛时它认领的行冻结、收得回）。"""
-        from labmon import overview as OV
-        from labmon.state import load_json, save_json, state_dir
+    def _write_borrowed_pool(self):
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
 [pools.a100]
 label = "双机池"
@@ -643,6 +631,14 @@ borrow_for = ["pa", "pc"]
 """)
         PJ.put_config("pc", 'id = "pc"\n', owner="boss")
         PJ.put_config("pd", 'id = "pd"\n', owner="boss")
+
+    def test_borrowed_host_claims_via_real_collect(self):
+        """#671 真实上游：overview.collect 读到的登记视图（snap regs）与 worker 状态（caps）→ overview._to_worker → pool.claim_sources：
+        同共享盘借来的组内服务器 fb（borrow_for 限 pa、pc）的 sched.json 带 claim，只列借给它（pd 不在内）、项目可用范围也允许它（pa 归普通账号 alice、fb 不归她，不列）、
+        池里有共享清单的项目；池内成员领整池；独立主机与池外自用机不带。进入归还阶段（borrow.json returning）或 worker 没报 shq2 时不再领。
+        池卡统计把借来的主机认领的行另算（aid：只给台数与行数）；借来的主机进入失联跟踪（失联满门槛时它认领的行冻结、收得回）。"""
+        from labmon import overview as OV
+        self._write_borrowed_pool()
         import time
         now = time.time()
         sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
@@ -738,6 +734,10 @@ members = ["alice", "bob"]
         _, for_host = OV._to_worker([], now, {}, snap, pool_map=CF.pools())
         self.assertEqual(for_host(hosts["h1"])["sched.json"].get("claim"), [{"pool": "a100", "projects": None}])
 
+
+class PoolRegistrationShellTest(Base, LargeTest):
+    REQUIRES = frozenset({"posix", "sh", "stat", "cat"})
+
     def test_reg_cmd_reads_shared_dir_in_shell(self):
         """#581：代读登记的那段 shell 真跑一遍：只有 shared/ 的池伪主机目录也读回，归到池下带 shared；有状态的在用主机照旧跳过。"""
         import subprocess
@@ -756,7 +756,18 @@ members = ["alice", "bob"]
         self.assertEqual(sorted(regs), ["pool:a100"])                  # h1 在用、有状态：跳过；h9 不是池，只有 shared 子目录的不认
         self.assertEqual(sorted((q["jobs"], q.get("shared")) for q in regs["pool:a100"]), [("jobs/s.txt", "a100"), ("jobs/w.txt", None)])
 
-class DomainSharedTest(Base):
+    def test_reg_cmd_reads_domain_dir_in_shell(self):
+        import subprocess
+        from labmon import overview as OV
+        home = self.d / "wh"
+        (home / "hosts" / "domain" / "shared").mkdir(parents=True)
+        (home / "hosts" / "domain" / "shared" / "d.json").write_text(json.dumps({"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa"}))
+        cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
+        regs = OV._parse_regs(subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(q["jobs"], q.get("shared")) for q in regs["domain"]], [("jobs/d.txt", "domain")])
+
+
+class DomainSharedTest(Base, SmallTest):
     """同盘域 domain（#671 B4）：项目可用算力里同一共享盘上的几台一起逐行领的共享清单。走真实上游：overview.collect 代读 hosts/domain/shared →
     _regs（每块盘一项）→ _to_worker → pool.claim_sources；worker add domain 经 api.worker 定盘、带 home 代办；check_compute_target 与 domain_home 判能不能用。"""
 
@@ -824,16 +835,6 @@ members = ["alice", "bob"]
         self.assertIsNone(claims["solo"])
         self.assertEqual(P.domain_home("pa"), "/data/lab/labmon")
         self.assertIsNone(PJ.check_compute_target("pa", "domain"))
-
-    def test_reg_cmd_reads_domain_dir_in_shell(self):
-        import subprocess
-        from labmon import overview as OV
-        home = self.d / "wh"
-        (home / "hosts" / "domain" / "shared").mkdir(parents=True)
-        (home / "hosts" / "domain" / "shared" / "d.json").write_text(json.dumps({"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa"}))
-        cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
-        regs = OV._parse_regs(subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual([(q["jobs"], q.get("shared")) for q in regs["domain"]], [("jobs/d.txt", "domain")])
 
     def test_domain_home_needs_one_shared_disk(self):
         txt = (self.d / "hosts.toml").read_text().replace('id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/lab"\nworker_home = "/data/lab/labmon"',
@@ -1006,7 +1007,7 @@ user_root_prefix = "/data/lab/{user}"
                 P.domain_home("pa", new=True, root="/data/lab/pa", jobs="jobs/b.txt")
 
 
-class PoolInfraTest(Base):
+class PoolInfraTest(Base, SmallTest):
     def test_locate_and_worker_rm(self):
         """池里的清单只登记在池入口（共享队列，#671 PR4a）：pool.locate 只在池入口的登记里找（含命名池），找不到落回池入口；普通主机登记不被误认。"""
         snap = {"regs": [
@@ -1030,12 +1031,10 @@ class PoolInfraTest(Base):
         self.assertEqual(got[0][:2], ("rm", "here"))
 
 
-class PoolGuiManagementTest(Base):
+class PoolGuiBase(Base):
     """Issue #240：管理员 GUI 可视化新建/编辑/删除共有型算力池，含原子写入、强校验与安全红线。"""
 
-    def setUp(self):
-        super().setUp()
-        self.hosts_toml = """# 保留顶部注释
+    HOSTS_TOML = """# 保留顶部注释
 [[hosts]]
 id = "h1"
 ssh = "root@10.0.0.1"
@@ -1094,8 +1093,13 @@ ssh = "root@10.0.0.9"
 port = 15001
 pool = "P"
 """
-        (self.d / "hosts.toml").write_text(self.hosts_toml)
 
+    def setUp(self):
+        super().setUp()
+        (self.d / "hosts.toml").write_text(self.HOSTS_TOML)
+
+
+class PoolGuiManagementTest(PoolGuiBase, SmallTest):
     def test_save_edit_remove_pool_atomic_and_events(self):
         """save_pool / remove_pool 原子改写 hosts.toml，保留原注释与其他段，记录 config 事件。"""
         res = CF.save_pool("a100", label="A100 共有池", hosts=["h1", "h2"], members=["alice", "Bob"],
@@ -1249,6 +1253,9 @@ pool = "P"
         self.assertIn("user_root_prefix", str(cm.exception))
         self.assertIn("重启对应 worker", str(cm.exception))
 
+        self._check_fleet_servers_visibility_and_pool_prefix()
+
+    def _check_fleet_servers_visibility_and_pool_prefix(self):
         # 3. manage_data 返回 pools[].user_root_prefix 与各类未接入 [[hosts]] 的 [[fleet.servers]]，并去重已入 [[hosts]] 项
         CF.save_pool("a100", label="多用户池2", hosts=["h1"], members=["alice"],
                      exclusive=True, user_root_prefix="/root/data1/{user}", create=False, by="boss")
@@ -1301,143 +1308,7 @@ pool = "P2"
         self.assertEqual(fs_map["fsrv_noacct"]["state"], "no_account")
         self.assertIn("未开通看板账号", fs_map["fsrv_noacct"]["why"])
 
-    def test_http_routes_security_lan_user_standby(self):
-        """HTTP 接口安全红线：内网管理员读写正常并唤醒采集；普通用户 403；公网（含开启 public_ops 管理员）一律 404；备用机写操作 409。"""
-        import threading
-        import urllib.error
-        import urllib.request
-        from fixtures import board
-
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        pub = S.Listener(("127.0.0.1", 0), srv)
-        threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.addCleanup(pub.server_close)
-        self.addCleanup(pub.shutdown)
-
-        # 开启 boss 的公网平台操作，验证池管理仍严格 lan=True 绝不随 public_ops 开放
-        U.set_public_ops("boss", True, "test")
-        admin_tok = make_token("boss", role="admin", scopes=("admin",))
-        user_tok = make_token("alice", role="user", scopes=("read", "project"))
-        lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
-        pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-        def call(base: str, method: str, path: str, tok: str, body: dict | None = None):
-            data = json.dumps(body).encode() if body is not None else None
-            hdr = {"Authorization": f"Bearer {tok}"}
-            if method == "POST":
-                hdr["Content-Type"] = "application/json"
-            req = urllib.request.Request(base + path, data=data, method=method, headers=hdr)
-            try:
-                with opener.open(req, timeout=5) as resp:
-                    return resp.status, json.loads(resp.read().decode())
-            except urllib.error.HTTPError as e:
-                return e.code, json.loads(e.read().decode())
-
-        with mock.patch.object(LS, "primary", return_value=True):
-            # 1. 内网管理员读取 options、新建、编辑、删除
-            st, data = call(lan_base, "GET", "/api/pools/options", admin_tok)
-            self.assertEqual(st, 200, data)
-            self.assertTrue(any(h["id"] == "h1" for h in data["hosts"]))
-            self.assertTrue(any(f["id"] == "fsrv1" for f in data["fleet_servers"]))
-            self.assertTrue(any(u["name"] == "alice" for u in data["users"]))
-
-            srv.overview.wake.clear()
-            st, out = call(lan_base, "POST", "/api/pools/save", admin_tok,
-                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"],
-                            "exclusive": True, "user_root_prefix": "/root/data1/{user}", "create": True})
-            self.assertEqual(st, 200, out)
-            self.assertTrue(srv.overview.wake.is_set())
-            self.assertIn("a100", CF.pools())
-            self.assertEqual(CF.pools()["a100"]["user_root_prefix"], "/root/data1/{user}")
-            # #671 PR4a：池只用共享队列，没有调度方式开关；旧客户端带的 shared 不认、不写进 hosts.toml
-            st, out = call(lan_base, "POST", "/api/pools/save", admin_tok,
-                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"], "shared": True})
-            self.assertEqual(st, 200, out)
-            self.assertNotIn("shared", CF.pools()["a100"])
-            self.assertNotIn("shared", (self.d / "hosts.toml").read_text())
-
-            # 2. 普通用户一律 403
-            for method, path, body in (
-                ("GET", "/api/pools/options", None),
-                ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
-                ("POST", "/api/pools/remove", {"id": "a100"}),
-                ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
-                ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
-            ):
-                st, err = call(lan_base, method, path, user_tok, body)
-                self.assertEqual(st, 403, f"普通用户应 403：{method} {path} → {st} {err}")
-
-            # 3. 公网入口（即使管理员开启了 public_ops）一律 404
-            for method, path, body in (
-                ("GET", "/api/pools/options", None),
-                ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
-                ("POST", "/api/pools/remove", {"id": "a100"}),
-                ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
-                ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
-            ):
-                st, err = call(pub_base, method, path, admin_tok, body)
-                self.assertEqual(st, 404, f"公网入口应 404：{method} {path} → {st} {err}")
-
-            # 4. 校验失败返回 409（含未确认 confirmed=false）
-            st, err = call(lan_base, "POST", "/api/pools/save", admin_tok,
-                           {"id": "bad_mix", "hosts": ["h1", "h3"], "members": [], "create": True})
-            self.assertEqual(st, 409, err)
-            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
-                           {"id": "fsrv1", "confirmed": False})
-            self.assertEqual(st, 409, err)
-            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
-                           {"id": "fsrv1", "confirmed": "yes"})
-            self.assertEqual(st, 400, err)
-
-            # 4b. 内网管理员一键 promote 与 demote（均唤醒采集并写 config 审计）
-            srv.overview.wake.clear()
-            st, out = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
-                           {"id": "fsrv1", "confirmed": True})
-            self.assertEqual(st, 200, out)
-            self.assertTrue(srv.overview.wake.is_set())
-            self.assertEqual(out["id"], "fsrv1")
-            st, opts2 = call(lan_base, "GET", "/api/pools/options", admin_tok)
-            self.assertEqual(st, 200, opts2)
-            self.assertTrue(any(h["id"] == "fsrv1" and h["from_fleet"] and h["can_demote"] for h in opts2["hosts"]))
-            self.assertFalse(any(f["id"] == "fsrv1" for f in opts2["fleet_servers"]))
-
-            srv.overview.wake.clear()
-            st, out = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
-            self.assertEqual(st, 200, out)
-            self.assertTrue(srv.overview.wake.is_set())
-            st, opts3 = call(lan_base, "GET", "/api/pools/options", admin_tok)
-            self.assertEqual(st, 200, opts3)
-            self.assertFalse(any(h["id"] == "fsrv1" for h in opts3["hosts"]))
-            self.assertTrue(any(f["id"] == "fsrv1" and f["can_promote"] for f in opts3["fleet_servers"]))
-
-            # 5. 内网管理员正常删除
-            srv.overview.wake.clear()
-            st, out = call(lan_base, "POST", "/api/pools/remove", admin_tok, {"id": "a100"})
-            self.assertEqual(st, 200, out)
-            self.assertTrue(srv.overview.wake.is_set())
-            self.assertEqual(CF.pools(), {})
-
-        # 6. 备用机拦截写操作返回 409（含 standby=True）
-        with mock.patch.object(LS, "primary", return_value=False):
-            st, err = call(lan_base, "POST", "/api/pools/save", admin_tok,
-                           {"id": "sb", "hosts": ["h1"], "members": [], "create": True})
-            self.assertEqual(st, 409, err)
-            self.assertTrue(err.get("standby"))
-            st, err = call(lan_base, "POST", "/api/pools/remove", admin_tok, {"id": "sb"})
-            self.assertEqual(st, 409, err)
-            self.assertTrue(err.get("standby"))
-            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok, {"id": "fsrv1", "confirmed": True})
-            self.assertEqual(st, 409, err)
-            self.assertTrue(err.get("standby"))
-            st, err = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
-            self.assertEqual(st, 409, err)
-            self.assertTrue(err.get("standby"))
-
-    def test_promote_and_demote_fleet_server_lifecycle(self):
-        """#434：promote/demote 继承字段、拦截各类边界条件（未确认/借用中/已登记/入池中/有活跃任务/非组内来源）并记审计（关了机的已删掉登记，#632）。"""
-        from labmon.state import load_rows, state_dir
-
+    def _add_custom_fleet_servers(self):
         extra = """
 [[fleet.servers]]
 id = "fsrv_borrow"
@@ -1459,33 +1330,39 @@ ka_bin = "/data/lab/ka/bin"
 """
         (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + extra)
 
+    def _check_fleet_promotion(self):
+        # 未确认拒绝
+        with self.assertRaises(CF.ConfigError):
+            P.promote_fleet_server("fsrv_custom", confirmed=False, by="boss")
+        # 不存在（含关机删掉了登记的）、借用中拒绝
+        with self.assertRaises(CF.ConfigError):
+            P.promote_fleet_server("no_such", confirmed=True, by="boss")
+        with self.assertRaises(CF.ConfigError):
+            P.promote_fleet_server("fsrv_borrow", confirmed=True, by="boss")
+
+        # 正常 promote：继承 label/ssh/port/worker_home/ka_bin，写入 worker=auto、share=pool
+        res = P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
+        self.assertEqual(res["id"], "fsrv_custom")
+        raw = CF._read_toml(self.d / "hosts.toml")
+        h_ent = next(h for h in raw["hosts"] if h["id"] == "fsrv_custom")
+        self.assertEqual(h_ent["label"], "DD-A100")
+        self.assertEqual(h_ent["ssh"], "root@10.0.0.23")
+        self.assertEqual(h_ent["port"], 15023)
+        self.assertEqual(h_ent["worker_home"], "/data/lab/labmon")
+        self.assertEqual(h_ent["ka_bin"], "/data/lab/ka/bin")
+        self.assertEqual(h_ent["worker"], "auto")
+        self.assertEqual(h_ent["share"], "pool")
+        self.assertIn("known_hosts", h_ent)
+
+        # 重复 promote 拒绝
+        with self.assertRaises(CF.ConfigError):
+            P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
+
+    def test_promote_and_demote_fleet_server_lifecycle(self):
+        """#434：promote/demote 继承字段、拦截各类边界条件（未确认/借用中/已登记/入池中/有活跃任务/非组内来源）并记审计（关了机的已删掉登记，#632）。"""
+        self._add_custom_fleet_servers()
         with mock.patch.object(LS, "primary", return_value=True):
-            # 未确认拒绝
-            with self.assertRaises(CF.ConfigError):
-                P.promote_fleet_server("fsrv_custom", confirmed=False, by="boss")
-            # 不存在（含关机删掉了登记的）、借用中拒绝
-            with self.assertRaises(CF.ConfigError):
-                P.promote_fleet_server("no_such", confirmed=True, by="boss")
-            with self.assertRaises(CF.ConfigError):
-                P.promote_fleet_server("fsrv_borrow", confirmed=True, by="boss")
-
-            # 正常 promote：继承 label/ssh/port/worker_home/ka_bin，写入 worker=auto、share=pool
-            res = P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
-            self.assertEqual(res["id"], "fsrv_custom")
-            raw = CF._read_toml(self.d / "hosts.toml")
-            h_ent = next(h for h in raw["hosts"] if h["id"] == "fsrv_custom")
-            self.assertEqual(h_ent["label"], "DD-A100")
-            self.assertEqual(h_ent["ssh"], "root@10.0.0.23")
-            self.assertEqual(h_ent["port"], 15023)
-            self.assertEqual(h_ent["worker_home"], "/data/lab/labmon")
-            self.assertEqual(h_ent["ka_bin"], "/data/lab/ka/bin")
-            self.assertEqual(h_ent["worker"], "auto")
-            self.assertEqual(h_ent["share"], "pool")
-            self.assertIn("known_hosts", h_ent)
-
-            # 重复 promote 拒绝
-            with self.assertRaises(CF.ConfigError):
-                P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
+            self._check_fleet_promotion()
 
             # 非源自组内服务器的常驻主机不能 demote
             with self.assertRaises(CF.ConfigError):
@@ -1527,10 +1404,120 @@ ka_bin = "/data/lab/ka/bin"
             self.assertTrue(any("登记为常驻主机" in m for m in msgs), msgs)
             self.assertTrue(any("撤回组内服务器" in m for m in msgs), msgs)
 
+    def _check_restricted_worker(self, stopped, fake_stop):
+        from labmon import borrow as B
+        # 验证 config.fleet_host_label 与 member_host 同口径（含持有人前后空白）
+        s_ws = {"id": "fsrv_ws", "ssh": "root@10.0.0.99", "holder": " AA ", "label": " AA "}
+        self.assertEqual(CF.fleet_host_label(s_ws), "99（AA）")
+        self.assertEqual(CF.member_host(s_ws, [], "alice")["label"], CF.fleet_host_label(s_ws))
+
+        snap_up = {"hosts": [{"id": "fsrv1", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+        # promote 旧 member_auto 在跑或状态不可读时，若停旧 worker 失败须中止且不写 [[hosts]]
+        for fail_snap in (snap_up, {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []}):
+            with self.assertRaises(CF.ConfigError) as cm_pf:
+                P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=fail_snap, stop_fn=lambda h, r: (255, "ssh timeout"))
+            self.assertIn("已中止操作", str(cm_pf.exception))
+            self.assertFalse(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
+        res_p = P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=snap_up, stop_fn=fake_stop)
+        self.assertEqual(res_p["id"], "fsrv1")
+        self.assertEqual(stopped, [("fsrv1", "promote", True)])
+
+        # 2. 已登记常驻的服务器禁止再进入个人借用流程
+        with self.assertRaises(CF.ConfigError) as cm:
+            B.begin("fsrv1", account="boss")
+        self.assertIn("已登记为常驻主机", str(cm.exception))
+
+        # 3. 无法读取任务状态（error / status=None / stale）或队列未知（queues=None / stale）一律拒撤回
+        bad_snaps = [
+            {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []},
+            {"hosts": [{"id": "fsrv1", "status": None}], "regs": []},
+            {"hosts": [{"id": "fsrv1", "stale": True, "status": {"running": [], "waiting": []}}], "regs": []},
+            {"hosts": [{"id": "fsrv1", "status": {"running": [], "waiting": []}}], "regs": [{"host": "fsrv1", "queues": None, "stale": True}]},
+        ]
+        for bs in bad_snaps:
+            data = P.manage_data(bs)
+            hf = next(h for h in data["hosts"] if h["id"] == "fsrv1")
+            self.assertFalse(hf["can_demote"], f"不可读状态应禁止撤回：{bs}")
+            self.assertIn("无法读取", hf["demote_why"])
+            with self.assertRaises(CF.ConfigError):
+                P.demote_fleet_server("fsrv1", by="boss", snap=bs, stop_fn=fake_stop)
+
+        # 4. 回落普通用户 member_auto 且 worker 在跑时，停旧 worker 失败须中止且保留 [[hosts]]；成功后才撤回
+        with self.assertRaises(CF.ConfigError) as cm_df:
+            P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=lambda h, r: (255, "ssh timeout"))
+        self.assertIn("已中止操作", str(cm_df.exception))
+        self.assertTrue(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+        stopped.clear()
+        res_d = P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=fake_stop)
+        self.assertEqual(res_d["id"], "fsrv1")
+        self.assertEqual(stopped, [("fsrv1", "demote", False)])
+
+    def _check_monitor_only_worker(self, stopped, fake_stop):
+        # 5. 撤回后回到仅监控（manage=false / 未开账号）时同样必须停止遗留常驻 worker
+        (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
+[[fleet.servers]]
+id = "fsrv_mon"
+holder = "NOACCT"
+ssh = "root@10.0.0.88"
+port = 15088
+pool = "P"
+manage = false
+""")
+        P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
+
+        # 6. 已登记常驻的组内服务器在换节点/换人/关机前应被拦截，提示先移出池并撤回常驻登记
+        from labmon import fleetops as FO, platform as PL
+        cfg_f = F.conf(self.d / "hosts.toml")
+        for op_kind, op_kw in (("move", {"spec": "A100"}), ("swap", {"person": "AA"}), ("off", {})):
+            with self.assertRaises(PL.PlatformError) as cm_op:
+                FO._check_start(op_kind, cfg_f, ["fsrv_mon"], dict(op_kw))
+            self.assertIn("撤回常驻登记", str(cm_op.exception))
+
+        # 7. 存在在途平台操作（fleetops.busy）时拒绝登记与撤回
+        with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
+            with self.assertRaises(CF.ConfigError) as cm_busy:
+                P.demote_fleet_server("fsrv_mon", by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
+            self.assertIn("平台操作", str(cm_busy.exception))
+        stopped.clear()
+        snap_mon = {"hosts": [{"id": "fsrv_mon", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+        # 8. 撤回为仅监控且旧 worker 在跑时，若停止失败必须中止撤回并保留 [[hosts]]
+        with self.assertRaises(CF.ConfigError) as cm_stopfail:
+            P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=lambda h, r: (255, "ssh timeout"))
+        self.assertIn("已中止操作", str(cm_stopfail.exception))
+        self.assertTrue(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
+        # 停止成功后才真正移除 [[hosts]]
+        P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
+        self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
+        self.assertFalse(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
+    def _check_admin_worker(self, stopped, fake_stop):
+        # 9. 管理员本人持有的 member_auto（member_restrict=False 但带 LABMON_NO_KA=1）升格/撤回同样须先严格停旧 worker
+        (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
+[[fleet.servers]]
+id = "fsrv_adm"
+holder = "BOSS_P"
+ssh = "root@10.0.0.89"
+port = 15089
+pool = "P"
+""")
+        with mock.patch.object(U, "people_of", return_value={"boss": ("BOSS_P", None), "alice": ("AA", None)}):
+            stopped.clear()
+            snap_adm = {"hosts": [{"id": "fsrv_adm", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+            P.promote_fleet_server("fsrv_adm", confirmed=True, by="boss", snap=snap_adm, stop_fn=fake_stop)
+            self.assertEqual(stopped, [("fsrv_adm", "promote", False)])
+            with self.assertRaises(CF.ConfigError) as cm_admf:
+                P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=lambda h, r: (255, "ssh timeout"))
+            self.assertIn("已中止操作", str(cm_admf.exception))
+            self.assertTrue(any(h["id"] == "fsrv_adm" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+            stopped.clear()
+            P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=fake_stop)
+            self.assertEqual(stopped, [("fsrv_adm", "demote", False)])
+
     def test_promote_demote_codex_fixes(self):
         """#434 审查回归：受限 worker 权限模式切换、唯一显示名复用、常驻机禁止个人借用、状态不可读拒撤回。"""
-        from labmon import borrow as B
-        from labmon import fleet as F
+        from labmon import fleetops as FO
 
         # 1. 受限 member_auto（fsrv1，持有人 AA 对应普通用户 alice）promote/demote 均平滑停止旧模式 worker
         stopped: list[tuple[str, str, bool]] = []
@@ -1540,112 +1527,9 @@ ka_bin = "/data/lab/ka/bin"
             return 0, ""
 
         with mock.patch.object(LS, "primary", return_value=True):
-            # 验证 config.fleet_host_label 与 member_host 同口径（含持有人前后空白）
-            s_ws = {"id": "fsrv_ws", "ssh": "root@10.0.0.99", "holder": " AA ", "label": " AA "}
-            self.assertEqual(CF.fleet_host_label(s_ws), "99（AA）")
-            self.assertEqual(CF.member_host(s_ws, [], "alice")["label"], CF.fleet_host_label(s_ws))
-
-            snap_up = {"hosts": [{"id": "fsrv1", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
-            # promote 旧 member_auto 在跑或状态不可读时，若停旧 worker 失败须中止且不写 [[hosts]]
-            for fail_snap in (snap_up, {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []}):
-                with self.assertRaises(CF.ConfigError) as cm_pf:
-                    P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=fail_snap, stop_fn=lambda h, r: (255, "ssh timeout"))
-                self.assertIn("已中止操作", str(cm_pf.exception))
-                self.assertFalse(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
-
-            res_p = P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=snap_up, stop_fn=fake_stop)
-            self.assertEqual(res_p["id"], "fsrv1")
-            self.assertEqual(stopped, [("fsrv1", "promote", True)])
-
-            # 2. 已登记常驻的服务器禁止再进入个人借用流程
-            with self.assertRaises(CF.ConfigError) as cm:
-                B.begin("fsrv1", account="boss")
-            self.assertIn("已登记为常驻主机", str(cm.exception))
-
-            # 3. 无法读取任务状态（error / status=None / stale）或队列未知（queues=None / stale）一律拒撤回
-            bad_snaps = [
-                {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []},
-                {"hosts": [{"id": "fsrv1", "status": None}], "regs": []},
-                {"hosts": [{"id": "fsrv1", "stale": True, "status": {"running": [], "waiting": []}}], "regs": []},
-                {"hosts": [{"id": "fsrv1", "status": {"running": [], "waiting": []}}], "regs": [{"host": "fsrv1", "queues": None, "stale": True}]},
-            ]
-            for bs in bad_snaps:
-                data = P.manage_data(bs)
-                hf = next(h for h in data["hosts"] if h["id"] == "fsrv1")
-                self.assertFalse(hf["can_demote"], f"不可读状态应禁止撤回：{bs}")
-                self.assertIn("无法读取", hf["demote_why"])
-                with self.assertRaises(CF.ConfigError):
-                    P.demote_fleet_server("fsrv1", by="boss", snap=bs, stop_fn=fake_stop)
-
-            # 4. 回落普通用户 member_auto 且 worker 在跑时，停旧 worker 失败须中止且保留 [[hosts]]；成功后才撤回
-            with self.assertRaises(CF.ConfigError) as cm_df:
-                P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=lambda h, r: (255, "ssh timeout"))
-            self.assertIn("已中止操作", str(cm_df.exception))
-            self.assertTrue(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
-            stopped.clear()
-            res_d = P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=fake_stop)
-            self.assertEqual(res_d["id"], "fsrv1")
-            self.assertEqual(stopped, [("fsrv1", "demote", False)])
-
-            # 5. 撤回后回到仅监控（manage=false / 未开账号）时同样必须停止遗留常驻 worker
-            (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
-[[fleet.servers]]
-id = "fsrv_mon"
-holder = "NOACCT"
-ssh = "root@10.0.0.88"
-port = 15088
-pool = "P"
-manage = false
-""")
-            P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
-
-            # 6. 已登记常驻的组内服务器在换节点/换人/关机前应被拦截，提示先移出池并撤回常驻登记
-            from labmon import fleetops as FO, platform as PL
-            cfg_f = F.conf(self.d / "hosts.toml")
-            for op_kind, op_kw in (("move", {"spec": "A100"}), ("swap", {"person": "AA"}), ("off", {})):
-                with self.assertRaises(PL.PlatformError) as cm_op:
-                    FO._check_start(op_kind, cfg_f, ["fsrv_mon"], dict(op_kw))
-                self.assertIn("撤回常驻登记", str(cm_op.exception))
-
-            # 7. 存在在途平台操作（fleetops.busy）时拒绝登记与撤回
-            with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
-                with self.assertRaises(CF.ConfigError) as cm_busy:
-                    P.demote_fleet_server("fsrv_mon", by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
-                self.assertIn("平台操作", str(cm_busy.exception))
-            stopped.clear()
-            snap_mon = {"hosts": [{"id": "fsrv_mon", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
-            # 8. 撤回为仅监控且旧 worker 在跑时，若停止失败必须中止撤回并保留 [[hosts]]
-            with self.assertRaises(CF.ConfigError) as cm_stopfail:
-                P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=lambda h, r: (255, "ssh timeout"))
-            self.assertIn("已中止操作", str(cm_stopfail.exception))
-            self.assertTrue(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
-
-            # 停止成功后才真正移除 [[hosts]]
-            P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
-            self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
-            self.assertFalse(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
-
-            # 9. 管理员本人持有的 member_auto（member_restrict=False 但带 LABMON_NO_KA=1）升格/撤回同样须先严格停旧 worker
-            (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
-[[fleet.servers]]
-id = "fsrv_adm"
-holder = "BOSS_P"
-ssh = "root@10.0.0.89"
-port = 15089
-pool = "P"
-""")
-            with mock.patch.object(U, "people_of", return_value={"boss": ("BOSS_P", None), "alice": ("AA", None)}):
-                stopped.clear()
-                snap_adm = {"hosts": [{"id": "fsrv_adm", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
-                P.promote_fleet_server("fsrv_adm", confirmed=True, by="boss", snap=snap_adm, stop_fn=fake_stop)
-                self.assertEqual(stopped, [("fsrv_adm", "promote", False)])
-                with self.assertRaises(CF.ConfigError) as cm_admf:
-                    P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=lambda h, r: (255, "ssh timeout"))
-                self.assertIn("已中止操作", str(cm_admf.exception))
-                self.assertTrue(any(h["id"] == "fsrv_adm" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
-                stopped.clear()
-                P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=fake_stop)
-                self.assertEqual(stopped, [("fsrv_adm", "demote", False)])
+            self._check_restricted_worker(stopped, fake_stop)
+            self._check_monitor_only_worker(stopped, fake_stop)
+            self._check_admin_worker(stopped, fake_stop)
             with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
                 with self.assertRaises(CF.ConfigError) as cm_pbusy:
                     P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
@@ -1688,6 +1572,203 @@ pool = "P"
         self.assertEqual(P.pool_activity("a100", snap=snap_live), {"lists": 1})
         msg = CF.remove_pool("a100", force=False, by="boss", snap=snap_done)
         self.assertIn("已删除", msg)
+
+    def test_project_snapshot_host_pool_badge_and_isolation(self):
+        """项目快照 hosts[] 透传 pool_id/pool_label（#251）：管理员与池成员可见，非池成员不泄露池名，未入池/临时/已归还主机不设。"""
+        from labmon import collect as CL
+        from labmon import projects as PJ
+        from labmon.state import save_json
+
+        CF.save_pool("a100", label="A100 共有池", hosts=["h1"], members=["alice"], create=True, by="boss")
+        for pid, owner in (("p-admin", "boss"), ("p-alice", "alice"), ("p-bob", "bob"), ("p-anon", None)):
+            f = PJ.cfg_file(pid)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f'[project]\nid = "{pid}"\n')
+            if owner:
+                save_json(f.parent / "meta.json", {"owner": owner})
+
+        def run_hosts(pid: str) -> dict[str, dict]:
+            cfg = {
+                "id": pid,
+                "hosts": [
+                    {"id": "h1", "label": "h1（A100）", "ssh": None, "returned": None, "mounts": [], "checks": []},
+                    {"id": "h2", "label": "h2（未入池）", "ssh": None, "returned": None, "mounts": [], "checks": []},
+                    {"id": "eph1", "label": "colab-t4", "ephemeral": True, "returned": None, "mounts": [], "checks": []},
+                    {"id": "ret1", "label": "已归还", "ssh": None, "returned": 1700000000, "mounts": [], "checks": []},
+                ],
+                "queues": [],
+            }
+            probes = {
+                "h1": ({"t": 1700001000, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
+                "h2": ({"t": 1700001000, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
+                "eph1": ({"online": True, "instance_id": "inst-1", "gpu": [], "cgroup": {}, "storage": []}, None),
+                "ret1": (None, None),
+            }
+            snap: dict = {"hosts": [], "alerts": []}
+            sd = self.d / f"sd_{pid}"
+            sd.mkdir(parents=True, exist_ok=True)
+            CL._hosts(cfg, probes, False, {"hosts": []}, snap, {}, [], sd, 1700001000.0)
+            return {h["id"]: h for h in snap["hosts"]}
+
+        # 管理员名下项目、无主项目与池成员 alice 项目均透传 pool_id / pool_label
+        for pid in ("p-admin", "p-anon", "p-alice"):
+            by = run_hosts(pid)
+            self.assertEqual(by["h1"].get("pool_id"), "a100", pid)
+            self.assertEqual(by["h1"].get("pool_label"), "A100 共有池", pid)
+            for other in ("h2", "eph1", "ret1"):
+                self.assertNotIn("pool_id", by[other], f"{pid}/{other}")
+                self.assertNotIn("pool_label", by[other], f"{pid}/{other}")
+
+        # 非池成员 bob 的项目不泄露池名
+        by_bob = run_hosts("p-bob")
+        self.assertNotIn("pool_id", by_bob["h1"])
+        self.assertNotIn("pool_label", by_bob["h1"])
+
+
+class PoolHttpBase:
+    def _start_listeners(self, *, public_ops=False):
+        import threading
+        import urllib.error
+        import urllib.request
+        from fixtures import board
+
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        pub = S.Listener(("127.0.0.1", 0), srv)
+        threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(pub.server_close)
+        self.addCleanup(pub.shutdown)
+        if public_ops:
+            U.set_public_ops("boss", True, "test")
+        admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        user_tok = make_token("alice", role="user", scopes=("read", "project"))
+        lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
+        pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def call(base: str, method: str, path: str, tok: str, body: dict | None = None):
+            data = json.dumps(body).encode() if body is not None else None
+            hdr = {"Authorization": f"Bearer {tok}"}
+            if method == "POST":
+                hdr["Content-Type"] = "application/json"
+            req = urllib.request.Request(base + path, data=data, method=method, headers=hdr)
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode())
+
+        return srv, call, lan_base, pub_base, admin_tok, user_tok
+
+
+class PoolGuiHttpTest(PoolHttpBase, PoolGuiBase, MediumTest):
+    def _check_route_permissions(self, call, lan_base, pub_base, admin_tok, user_tok):
+        # 2. 普通用户一律 403
+        for method, path, body in (
+            ("GET", "/api/pools/options", None),
+            ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
+            ("POST", "/api/pools/remove", {"id": "a100"}),
+            ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
+            ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
+        ):
+            st, err = call(lan_base, method, path, user_tok, body)
+            self.assertEqual(st, 403, f"普通用户应 403：{method} {path} → {st} {err}")
+
+        # 3. 公网入口（即使管理员开启了 public_ops）一律 404
+        for method, path, body in (
+            ("GET", "/api/pools/options", None),
+            ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
+            ("POST", "/api/pools/remove", {"id": "a100"}),
+            ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
+            ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
+        ):
+            st, err = call(pub_base, method, path, admin_tok, body)
+            self.assertEqual(st, 404, f"公网入口应 404：{method} {path} → {st} {err}")
+
+        # 4. 校验失败返回 409（含未确认 confirmed=false）
+        st, err = call(lan_base, "POST", "/api/pools/save", admin_tok,
+                       {"id": "bad_mix", "hosts": ["h1", "h3"], "members": [], "create": True})
+        self.assertEqual(st, 409, err)
+        st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                       {"id": "fsrv1", "confirmed": False})
+        self.assertEqual(st, 409, err)
+        st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                       {"id": "fsrv1", "confirmed": "yes"})
+        self.assertEqual(st, 400, err)
+
+    def _check_fleet_routes(self, srv, call, lan_base, admin_tok):
+        # 4b. 内网管理员一键 promote 与 demote（均唤醒采集并写 config 审计）
+        srv.overview.wake.clear()
+        st, out = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                       {"id": "fsrv1", "confirmed": True})
+        self.assertEqual(st, 200, out)
+        self.assertTrue(srv.overview.wake.is_set())
+        self.assertEqual(out["id"], "fsrv1")
+        st, opts2 = call(lan_base, "GET", "/api/pools/options", admin_tok)
+        self.assertEqual(st, 200, opts2)
+        self.assertTrue(any(h["id"] == "fsrv1" and h["from_fleet"] and h["can_demote"] for h in opts2["hosts"]))
+        self.assertFalse(any(f["id"] == "fsrv1" for f in opts2["fleet_servers"]))
+
+        srv.overview.wake.clear()
+        st, out = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
+        self.assertEqual(st, 200, out)
+        self.assertTrue(srv.overview.wake.is_set())
+        st, opts3 = call(lan_base, "GET", "/api/pools/options", admin_tok)
+        self.assertEqual(st, 200, opts3)
+        self.assertFalse(any(h["id"] == "fsrv1" for h in opts3["hosts"]))
+        self.assertTrue(any(f["id"] == "fsrv1" and f["can_promote"] for f in opts3["fleet_servers"]))
+
+    def test_http_routes_security_lan_user_standby(self):
+        """HTTP 接口安全红线：内网管理员读写正常并唤醒采集；普通用户 403；公网（含开启 public_ops 管理员）一律 404；备用机写操作 409。"""
+        # 开启 boss 的公网平台操作，验证池管理仍严格 lan=True 绝不随 public_ops 开放
+        srv, call, lan_base, pub_base, admin_tok, user_tok = self._start_listeners(public_ops=True)
+        with mock.patch.object(LS, "primary", return_value=True):
+            # 1. 内网管理员读取 options、新建、编辑、删除
+            st, data = call(lan_base, "GET", "/api/pools/options", admin_tok)
+            self.assertEqual(st, 200, data)
+            self.assertTrue(any(h["id"] == "h1" for h in data["hosts"]))
+            self.assertTrue(any(f["id"] == "fsrv1" for f in data["fleet_servers"]))
+            self.assertTrue(any(u["name"] == "alice" for u in data["users"]))
+
+            srv.overview.wake.clear()
+            st, out = call(lan_base, "POST", "/api/pools/save", admin_tok,
+                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"],
+                            "exclusive": True, "user_root_prefix": "/root/data1/{user}", "create": True})
+            self.assertEqual(st, 200, out)
+            self.assertTrue(srv.overview.wake.is_set())
+            self.assertIn("a100", CF.pools())
+            self.assertEqual(CF.pools()["a100"]["user_root_prefix"], "/root/data1/{user}")
+            # #671 PR4a：池只用共享队列，没有调度方式开关；旧客户端带的 shared 不认、不写进 hosts.toml
+            st, out = call(lan_base, "POST", "/api/pools/save", admin_tok,
+                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"], "shared": True})
+            self.assertEqual(st, 200, out)
+            self.assertNotIn("shared", CF.pools()["a100"])
+            self.assertNotIn("shared", (self.d / "hosts.toml").read_text())
+
+            self._check_route_permissions(call, lan_base, pub_base, admin_tok, user_tok)
+            self._check_fleet_routes(srv, call, lan_base, admin_tok)
+
+            # 5. 内网管理员正常删除
+            srv.overview.wake.clear()
+            st, out = call(lan_base, "POST", "/api/pools/remove", admin_tok, {"id": "a100"})
+            self.assertEqual(st, 200, out)
+            self.assertTrue(srv.overview.wake.is_set())
+            self.assertEqual(CF.pools(), {})
+
+        # 6. 备用机拦截写操作返回 409（含 standby=True）
+        with mock.patch.object(LS, "primary", return_value=False):
+            st, err = call(lan_base, "POST", "/api/pools/save", admin_tok,
+                           {"id": "sb", "hosts": ["h1"], "members": [], "create": True})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
+            st, err = call(lan_base, "POST", "/api/pools/remove", admin_tok, {"id": "sb"})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
+            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok, {"id": "fsrv1", "confirmed": True})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
+            st, err = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
 
     def test_worker_rm_deleted_named_pool_pending_list(self):
         """Codex P2-2：强制删除命名池后，仍可经 worker rm pool:<id> 按快照 home 精准撤回共享清单（含普通用户撤自己项目），而未知池名仍报错。"""
@@ -1750,59 +1831,8 @@ pool = "P"
         self.assertEqual(body["rc"], 0, body)
         self.assertEqual(seen_ssh[0][0], "h3")
 
-    def test_project_snapshot_host_pool_badge_and_isolation(self):
-        """项目快照 hosts[] 透传 pool_id/pool_label（#251）：管理员与池成员可见，非池成员不泄露池名，未入池/临时/已归还主机不设。"""
-        from labmon import collect as CL
-        from labmon import projects as PJ
-        from labmon.state import save_json
 
-        CF.save_pool("a100", label="A100 共有池", hosts=["h1"], members=["alice"], create=True, by="boss")
-        for pid, owner in (("p-admin", "boss"), ("p-alice", "alice"), ("p-bob", "bob"), ("p-anon", None)):
-            f = PJ.cfg_file(pid)
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(f'[project]\nid = "{pid}"\n')
-            if owner:
-                save_json(f.parent / "meta.json", {"owner": owner})
-
-        def run_hosts(pid: str) -> dict[str, dict]:
-            cfg = {
-                "id": pid,
-                "hosts": [
-                    {"id": "h1", "label": "h1（A100）", "ssh": None, "returned": None, "mounts": [], "checks": []},
-                    {"id": "h2", "label": "h2（未入池）", "ssh": None, "returned": None, "mounts": [], "checks": []},
-                    {"id": "eph1", "label": "colab-t4", "ephemeral": True, "returned": None, "mounts": [], "checks": []},
-                    {"id": "ret1", "label": "已归还", "ssh": None, "returned": 1700000000, "mounts": [], "checks": []},
-                ],
-                "queues": [],
-            }
-            probes = {
-                "h1": ({"t": 1700001000, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-                "h2": ({"t": 1700001000, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-                "eph1": ({"online": True, "instance_id": "inst-1", "gpu": [], "cgroup": {}, "storage": []}, None),
-                "ret1": (None, None),
-            }
-            snap: dict = {"hosts": [], "alerts": []}
-            sd = Path(self.tmp.name) / f"sd_{pid}"
-            sd.mkdir(parents=True, exist_ok=True)
-            CL._hosts(cfg, probes, False, {"hosts": []}, snap, {}, [], sd, 1700001000.0)
-            return {h["id"]: h for h in snap["hosts"]}
-
-        # 管理员名下项目、无主项目与池成员 alice 项目均透传 pool_id / pool_label
-        for pid in ("p-admin", "p-anon", "p-alice"):
-            by = run_hosts(pid)
-            self.assertEqual(by["h1"].get("pool_id"), "a100", pid)
-            self.assertEqual(by["h1"].get("pool_label"), "A100 共有池", pid)
-            for other in ("h2", "eph1", "ret1"):
-                self.assertNotIn("pool_id", by[other], f"{pid}/{other}")
-                self.assertNotIn("pool_label", by[other], f"{pid}/{other}")
-
-        # 非池成员 bob 的项目不泄露池名
-        by_bob = run_hosts("p-bob")
-        self.assertNotIn("pool_id", by_bob["h1"])
-        self.assertNotIn("pool_label", by_bob["h1"])
-
-
-class PoolMemberWeightsTest(Base):
+class PoolWeightsBase(Base):
     """#455：按算力池独立配置多用户调度权重 [[pools]].member_weights（配置解析/校验/写回/删人清理/pool.tick 挑机/sched.json 下发/HTTP 权限）。"""
 
     def setUp(self):
@@ -1813,6 +1843,37 @@ class PoolMemberWeightsTest(Base):
             '[[hosts]]\nid = "h3"\nlabel = "池外共享机"\nssh = "root@10.0.0.3"\nworker_home = "/data/lab/labmon"\n'
         )
 
+
+class PoolWeightsHttpTest(PoolHttpBase, PoolWeightsBase, MediumTest):
+    def test_http_save_member_weights_security_and_manage_data(self):
+        _, call, lan_base, pub_base, admin_tok, user_tok = self._start_listeners()
+        # 内网管理员带 member_weights 新建池成功，manage_data 返回 member_weights 与 admins
+        code, body = call(lan_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
+            "members": ["alice", "bob"], "member_weights": {"alice": 3, "bob": 1}, "exclusive": True, "create": True,
+        })
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["pool"]["member_weights"], {"alice": 3})
+        code_o, opts = call(lan_base, "GET", "/api/pools/options", admin_tok)
+        self.assertEqual(code_o, 200)
+        self.assertEqual(opts["pools"][0]["member_weights"], {"alice": 3})
+        self.assertEqual([a["name"] for a in opts["admins"]], ["boss"])
+        # 普通用户 POST /api/pools/save 返回 403，公网管理员返回 404，非法类型返回 400
+        c_u, _ = call(lan_base, "POST", "/api/pools/save", user_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
+        })
+        self.assertEqual(c_u, 403)
+        c_p, _ = call(pub_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
+        })
+        self.assertEqual(c_p, 404)
+        c_bad, _ = call(lan_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": [1, 2], "create": False,
+        })
+        self.assertEqual(c_bad, 400)
+
+
+class PoolMemberWeightsTest(PoolWeightsBase, SmallTest):
     def test_parse_validate_save_subtable_and_remove_user(self):
         # 1. save_pool 校验、归一化（移除非池成员 carol 与等于 1 的默认项 bob，保留池成员 alice 与管理员 boss）并原子写回
         res = CF.save_pool(
@@ -1893,61 +1954,6 @@ class PoolMemberWeightsTest(Base):
         _, put2 = O._to_worker([], t, sw)
         self.assertNotIn("person_weight", put2(h1_cfg)["sched.json"])
 
-    def test_http_save_member_weights_security_and_manage_data(self):
-        import threading
-        import urllib.error
-        import urllib.request
-        from fixtures import board
-
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        pub = S.Listener(("127.0.0.1", 0), srv)
-        threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.addCleanup(pub.server_close)
-        self.addCleanup(pub.shutdown)
-
-        admin_tok = make_token("boss", role="admin", scopes=("admin",))
-        user_tok = make_token("alice", role="user", scopes=("read", "project"))
-        lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
-        pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-        def call(base: str, method: str, path: str, tok: str, body: dict | None = None):
-            data = json.dumps(body).encode() if body is not None else None
-            hdr = {"Authorization": f"Bearer {tok}"}
-            if method == "POST":
-                hdr["Content-Type"] = "application/json"
-            req = urllib.request.Request(base + path, data=data, method=method, headers=hdr)
-            try:
-                with opener.open(req, timeout=5) as resp:
-                    return resp.status, json.loads(resp.read().decode())
-            except urllib.error.HTTPError as e:
-                return e.code, json.loads(e.read().decode())
-
-        # 内网管理员带 member_weights 新建池成功，manage_data 返回 member_weights 与 admins
-        code, body = call(lan_base, "POST", "/api/pools/save", admin_tok, {
-            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
-            "members": ["alice", "bob"], "member_weights": {"alice": 3, "bob": 1}, "exclusive": True, "create": True,
-        })
-        self.assertEqual(code, 200, body)
-        self.assertEqual(body["pool"]["member_weights"], {"alice": 3})
-        code_o, opts = call(lan_base, "GET", "/api/pools/options", admin_tok)
-        self.assertEqual(code_o, 200)
-        self.assertEqual(opts["pools"][0]["member_weights"], {"alice": 3})
-        self.assertEqual([a["name"] for a in opts["admins"]], ["boss"])
-        # 普通用户 POST /api/pools/save 返回 403，公网管理员返回 404，非法类型返回 400
-        c_u, _ = call(lan_base, "POST", "/api/pools/save", user_tok, {
-            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
-        })
-        self.assertEqual(c_u, 403)
-        c_p, _ = call(pub_base, "POST", "/api/pools/save", admin_tok, {
-            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
-        })
-        self.assertEqual(c_p, 404)
-        c_bad, _ = call(lan_base, "POST", "/api/pools/save", admin_tok, {
-            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": [1, 2], "create": False,
-        })
-        self.assertEqual(c_bad, 400)
-
     def test_gpu_owners_project_and_clean_host_same_name_jobs(self):
         """#548 Codex P1 回归：真实上游 gpu_owners() 透传 project 区分同卡多项目同名任务，且 _clean_host 对非本人任务严格脱敏。"""
         from labmon.worker import keepalive as WK
@@ -1990,12 +1996,8 @@ class PoolMemberWeightsTest(Base):
         for item, exp_mb in ((cgp[1], 24576), (cgp[2], 20480)):
             self.assertEqual(item, {"uuid": "GPU-0", "mb": exp_mb, "owner": "other_job"})
 
-    def test_project_collect_shared_pool_and_borrowed_host_history(self):
-        """#732 真实上游集成：项目使用算力池共享清单且池外借用机一同认领时，collect.lanes_cfg + collect.build
-        完整带回池成员与池外借用机的 snap['hosts']（含 caps / borrow / pool_id）、snap['history'] 与 jobs[].host。"""
+    def _borrowed_project_snapshot(self):
         import time
-        from labmon import collect as CO
-
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
 [pools.a100]
 label = "A100 池"
@@ -2038,6 +2040,13 @@ borrow_for = ["pc"]
             "hosts": [st_h1, st_fb],
             "regs": [{"host": "pool:a100", "queues": [{"project": "pc", "root": "/data/lab/pc", "jobs": "jobs/s.txt", "shared": "a100"}]}],
         }
+        return cfg0, now, glob_snap
+
+    def test_project_collect_shared_pool_and_borrowed_host_history(self):
+        """#732 真实上游集成：项目使用算力池共享清单且池外借用机一同认领时，collect.lanes_cfg + collect.build
+        完整带回池成员与池外借用机的 snap['hosts']（含 caps / borrow / pool_id）、snap['history'] 与 jobs[].host。"""
+        from labmon import collect as CO
+        cfg0, now, glob_snap = self._borrowed_project_snapshot()
         out_dir = self.d / "proj_pc"
         out_dir.mkdir(parents=True, exist_ok=True)
         cfg = CO.lanes_cfg(cfg0, glob_snap, out_dir / ".labmon", now)
@@ -2085,14 +2094,9 @@ borrow_for = ["pc"]
         self.assertEqual(by_job["s2"].get("host"), "fb")
         self.assertIsNone(by_job["s3"].get("host"))
 
-    def test_borrow_host_aiding_pool_syncs_person_weight_without_pool_scope(self):
-        """#800：直接借用机外援共有算力池共享清单时同步下发外援池 person_weight（单池直取、多池按 GPU 数加权），
-        绝不下发 pool 与 pool_hosts（保留 #683 借用机用量不计入池内份额的既有设计），归还阶段自动移除。"""
-        import time
-        from labmon import caps as CP, fleet as F, overview as OV, projects as PJ, state as ST
+    def _aid_host_entries(self, now):
+        from labmon import caps as CP, overview as OV
         from labmon.worker.common import CLAIM_CAP
-
-        now = time.time()
         (self.d / "hosts.toml").write_text(
             '[[hosts]]\nid = "h1"\nssh = "root@198.51.100.1"\nworker_home = "/data/lab/labmon"\n\n'
             '[[hosts]]\nid = "h2"\nssh = "root@198.51.100.2"\nworker_home = "/data/lab/labmon"\n\n'
@@ -2102,10 +2106,9 @@ borrow_for = ["pc"]
             '[pools.h100]\nhosts = ["h2"]\nmembers = ["alice", "bob"]\n'
         )
         pm = CF.pools()
-        pk_alice = F.share_key(F.account_person("alice", {}))
         h_map = {h["id"]: h for h in CF.user_hosts()}
         gpus = lambda hid, n: [{"i": i, "uuid": f"GPU-{hid}-{i}"} for i in range(n)]  # noqa: E731
-        sd = ST.state_dir()
+        sd = state_dir()
         snap_hosts = [
             OV._host_entry(h_map["h1"], {"status": {"t": now, "info": {"gpus": gpus("h1", 4)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
             OV._host_entry(h_map["h2"], {"status": {"t": now, "info": {"gpus": gpus("h2", 2)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
@@ -2113,6 +2116,16 @@ borrow_for = ["pc"]
         ]
         for e in snap_hosts:
             self.assertEqual(CP.host_caps(h_map[e["id"]], pool_map=pm), CP.caps_of_entry(e))
+        return pm, h_map, snap_hosts
+
+    def test_borrow_host_aiding_pool_syncs_person_weight_without_pool_scope(self):
+        """#800：直接借用机外援共有算力池共享清单时同步下发外援池 person_weight（单池直取、多池按 GPU 数加权），
+        绝不下发 pool 与 pool_hosts（保留 #683 借用机用量不计入池内份额的既有设计），归还阶段自动移除。"""
+        import time
+        from labmon import overview as OV, state as ST
+        now = time.time()
+        pm, h_map, snap_hosts = self._aid_host_entries(now)
+        pk_alice = F.share_key(F.account_person("alice", {}))
         snap_base = {
             "hosts": snap_hosts,
             "regs": [
@@ -2159,31 +2172,21 @@ borrow_for = ["pc"]
             self.assertNotIn("claim", sh_fb3)
             self.assertNotIn("person_weight", sh_fb3)
 
-    def test_pool_queue_items_dedup_backlog_and_perf(self):
-        """#859：4 台池成员机共享清单队头去重只留 1 行、融合积压推演机 fc、排除 running/frozen/verify、混排直投单机及最坏规模性能截断。"""
-        import time
-        from labmon import config as CF
+    def _queue_entry_builder(self, now):
         from labmon import overview as OV
-        from labmon import pool as P
-        from labmon import users as U
-
-        now = 1_760_000_000.0
-        hosts_toml = """
-[pools.a100]
-label = "A100 开放池"
-hosts = ["h1", "h2", "h3", "h4"]
-members = ["alice", "bob"]
-exclusive = false
-""" + "\n".join(
-            f'[[hosts]]\nid = "{hid}"\nlabel = "节点 {hid}"\nssh = "root@10.0.0.{i}"\nworker_home = "/data/lab/labmon"\n'
-            for i, hid in enumerate(("h1", "h2", "h3", "h4", "b_aid"), 1)
-        )
-        (self.d / "hosts.toml").write_text(hosts_toml)
         pm = CF.pools()
         h_map = {h["id"]: h for h in CF.active_hosts()}
         sd = self.d / "state" / "overview"
         sd.mkdir(parents=True, exist_ok=True)
 
+        def mk_entry(hid, st):
+            e = OV._host_entry(h_map[hid], {"status": st, "clock": int(now)}, None, False, None, sd, now, pool_map=pm)
+            OV._annotate(e, h_map[hid], [], {}, {}, now)
+            return e
+
+        return pm, mk_entry
+
+    def _backlog_entries(self, now, mk_entry):
         # 构造真实 _host_entry：4 台池成员机同报共享清单队头 s_head（h2 是 fc 积压推演机，h1 预约排空，h3/h4 报 pool_hold_other）
         # 外加 b_aid 同盘借用机在跑 s_running、todo 中含 frozen/verify 与未进 waiting 的 s_b1/s_b2，以及 h4 直投任务 direct_1 与阻塞项 blocked_1
         sh_list = {"root": "/data/alice/pa", "jobs": "jobs/s.txt", "project": "pa", "pool": "a100", "par": 2, "empty": False, "take": True}
@@ -2225,11 +2228,6 @@ exclusive = false
                      "gpu_n": 1, "dep": "failed", "why": "等 pb/prep 跑成功，但它失败了", "since": now - 300}
         r_aid = {"project": "pa", "name": "s_running", "root": "/data/alice/pa", "queue": "jobs/s.txt", "gpus": ["G-b_aid-0"], "t0": now - 100}
 
-        def mk_entry(hid, st):
-            e = OV._host_entry(h_map[hid], {"status": st, "clock": int(now)}, None, False, None, sd, now, pool_map=pm)
-            OV._annotate(e, h_map[hid], [], {}, {}, now)
-            return e
-
         entries = [
             mk_entry("h1", mk_st("h1", waiting=[w_h1])),
             mk_entry("h2", mk_st("h2", fc=True, waiting=[w_h2], plan=plan_fc)),
@@ -2237,10 +2235,9 @@ exclusive = false
             mk_entry("h4", mk_st("h4", waiting=[w_other, w_direct, w_blocked])),
             mk_entry("b_aid", mk_st("b_aid", running=[r_aid])),
         ]
-        regs = [{"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}]
-        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}):
-            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+        return entries, mk_st, todo_entry
 
+    def _assert_backlog_items(self, res, now):
         q = res["pools"][0]["queue"]
         # 原有字段向后兼容
         self.assertEqual(q["lists"], 1)
@@ -2267,6 +2264,28 @@ exclusive = false
         # blocked_1 排在末尾、无 pool_rank、状态为 dep_fail
         self.assertEqual((items[4]["state"], items[4]["pool_rank"]), ("dep_fail", None))
 
+    def test_pool_queue_items_dedup_backlog_and_perf(self):
+        """#859：4 台池成员机共享清单队头去重只留 1 行、融合积压推演机 fc、排除 running/frozen/verify、混排直投单机及最坏规模性能截断。"""
+        import time
+        now = 1_760_000_000.0
+        hosts_toml = """
+[pools.a100]
+label = "A100 开放池"
+hosts = ["h1", "h2", "h3", "h4"]
+members = ["alice", "bob"]
+exclusive = false
+""" + "\n".join(
+            f'[[hosts]]\nid = "{hid}"\nlabel = "节点 {hid}"\nssh = "root@10.0.0.{i}"\nworker_home = "/data/lab/labmon"\n'
+            for i, hid in enumerate(("h1", "h2", "h3", "h4", "b_aid"), 1)
+        )
+        (self.d / "hosts.toml").write_text(hosts_toml)
+        pm, mk_entry = self._queue_entry_builder(now)
+        entries, mk_st, todo_entry = self._backlog_entries(now, mk_entry)
+        regs = [{"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}):
+            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+        self._assert_backlog_items(res, now)
+
         # 性能与截断回归：超 POOL_QUEUE_ITEMS_MAX（3000 积压行 × 4 机）正常截断且耗时远低于 1 秒
         big_todo = {**todo_entry, "jobs": [f"bulk_{i}" for i in range(3000)], "frozen": [], "verify": []}
         big_entries = [mk_entry(hid, {**mk_st(hid), "todo": [big_todo]}) for hid in ("h1", "h2", "h3", "h4")]
@@ -2280,14 +2299,7 @@ exclusive = false
         self.assertTrue(qb["items_truncated"])
         self.assertLess(dt, 3.0, f"3000 行池去重耗时过长：{dt:.3f}s")
 
-    def test_pool_queue_items_paused_todo_and_aid_host(self):
-        """#859 复审回归：todo 中 held='paused' 清单保留暂停状态且不占正常顺位；单机 drain 不误判全池暂停；池外代领机共享 waiting 合并去重且不吞其直投任务。"""
-        from labmon import config as CF
-        from labmon import overview as OV
-        from labmon import pool as P
-        from labmon import users as U
-
-        now = 1_760_000_000.0
+    def _write_open_pool(self):
         hosts_toml = """
 [pools.a100]
 label = "A100 开放池"
@@ -2314,18 +2326,9 @@ ssh = "root@10.0.0.9"
 worker_home = "/data/lab/labmon"
 """
         (self.d / "hosts.toml").write_text(hosts_toml)
-        pm = CF.pools()
-        h_map = {h["id"]: h for h in CF.active_hosts()}
-        sd = self.d / "state" / "overview"
-        sd.mkdir(parents=True, exist_ok=True)
 
-        sh_active = {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+    def _paused_host_statuses(self, now, sh_active):
         sh_paused = {"root": "/data/alice/pa", "jobs": "jobs/paused.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
-
-        def mk_entry(hid, st):
-            e = OV._host_entry(h_map[hid], {"status": st, "clock": int(now)}, None, False, None, sd, now, pool_map=pm)
-            OV._annotate(e, h_map[hid], [], {}, {}, now)
-            return e
 
         # h1 处于单机 drain（held='drain'），h2 正常（held=None）→ active.txt 仍可由 h2 认领，不算全池暂停；
         # paused.txt 状态目录有 paused 文件（held='paused'）→ 必须标 state='paused'、backlog=False、pool_rank=None 且排在末尾；
@@ -2363,26 +2366,9 @@ worker_home = "/data/lab/labmon"
             ],
             "overrides": [], "plan": {"t": now, "lanes": []},
         }
-        regs = [{"host": "pool:a100", "queues": [
-            {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "shared": "a100"},
-            {"root": "/data/alice/pa", "jobs": "jobs/paused.txt", "project": "pa", "shared": "a100"},
-        ]}]
-        entries = [mk_entry("h1", st_h1), mk_entry("h2", st_h2), mk_entry("b_aid", st_aid)]
-        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
-            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+        return st_h1, st_h2, st_aid
 
-        items = res["pools"][0]["queue"]["items"]
-        by_name = {x["name"]: x for x in items}
-        # 池外代领机的共享等待项进入池列表并排在首位，但它的非共享本地任务绝不混入池列表
-        self.assertIn("aid_shared_head", by_name)
-        self.assertNotIn("aid_local_only", by_name)
-        # 顺序：已排位 aid_shared_head (#1) -> 正常积压 act_1 (#2，单机 drain 不误判暂停) -> 暂停清单 paused_1 (无顺位)
-        self.assertEqual([x["name"] for x in items], ["aid_shared_head", "act_1", "paused_1"])
-        self.assertEqual((by_name["aid_shared_head"]["pool_rank"], by_name["aid_shared_head"]["shared"]), (1, "a100"))
-        self.assertEqual((by_name["act_1"]["state"], by_name["act_1"]["backlog"], by_name["act_1"]["pool_rank"]), ("backlog", True, 2))
-        self.assertEqual((by_name["paused_1"]["state"], by_name["paused_1"]["held"], by_name["paused_1"]["backlog"], by_name["paused_1"]["pool_rank"]),
-                         ("paused", "paused", False, None))
-
+    def _check_aid_during_drain(self, now, pm, mk_entry, regs, st_h1, st_h2, st_aid):
         # 回归：正式成员机 h1 处于单机 drain（held='drain', pos=None），池外代领机 b_aid 正常参与认领（pos={n:1}, start=now+300）
         # 必须选中可认领的 b_aid 记录，绝不因成员机优先把单机 drain 误升为全池 paused；
         # 且若只有 drain 成员机上报了 waiting（另一个活跃成员机 h2 在 todo 里 held=None），也不误判为全池 paused。
@@ -2415,6 +2401,37 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_d["paused_1"]["state"], by_d["paused_1"]["held"], by_d["paused_1"]["pool_rank"]),
                          ("paused", "paused", None))
 
+    def test_pool_queue_items_paused_todo_and_aid_host(self):
+        """#859 复审回归：todo 中 held='paused' 清单保留暂停状态且不占正常顺位；单机 drain 不误判全池暂停；池外代领机共享 waiting 合并去重且不吞其直投任务。"""
+        now = 1_760_000_000.0
+        self._write_open_pool()
+        pm, mk_entry = self._queue_entry_builder(now)
+        sh_active = {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+        st_h1, st_h2, st_aid = self._paused_host_statuses(now, sh_active)
+        regs = [{"host": "pool:a100", "queues": [
+            {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "shared": "a100"},
+            {"root": "/data/alice/pa", "jobs": "jobs/paused.txt", "project": "pa", "shared": "a100"},
+        ]}]
+        entries = [mk_entry("h1", st_h1), mk_entry("h2", st_h2), mk_entry("b_aid", st_aid)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+
+        items = res["pools"][0]["queue"]["items"]
+        by_name = {x["name"]: x for x in items}
+        # 池外代领机的共享等待项进入池列表并排在首位，但它的非共享本地任务绝不混入池列表
+        self.assertIn("aid_shared_head", by_name)
+        self.assertNotIn("aid_local_only", by_name)
+        # 顺序：已排位 aid_shared_head (#1) -> 正常积压 act_1 (#2，单机 drain 不误判暂停) -> 暂停清单 paused_1 (无顺位)
+        self.assertEqual([x["name"] for x in items], ["aid_shared_head", "act_1", "paused_1"])
+        self.assertEqual((by_name["aid_shared_head"]["pool_rank"], by_name["aid_shared_head"]["shared"]), (1, "a100"))
+        self.assertEqual((by_name["act_1"]["state"], by_name["act_1"]["backlog"], by_name["act_1"]["pool_rank"]), ("backlog", True, 2))
+        self.assertEqual((by_name["paused_1"]["state"], by_name["paused_1"]["held"], by_name["paused_1"]["backlog"], by_name["paused_1"]["pool_rank"]),
+                         ("paused", "paused", False, None))
+
+        self._check_aid_during_drain(now, pm, mk_entry, regs, st_h1, st_h2, st_aid)
+        self._check_domain_and_stale_rows(now, pm, mk_entry, regs, sh_active)
+
+    def _domain_statuses(self, now, sh_active):
         # 预审回归 1（P2）：开放池成员机同时认领同盘域共享清单（shared='domain'），绝不误归为本池 direct_items 重复计入；
         # 预审回归 2（P2）：单机 pause 覆盖（仅 h1 held='pause'，h2 活跃 held=None）不得将同清单队头/队身误升为全池暂停；
         # 预审回归 3（P3）：同项目多清单含同名任务时，仅按 pk 隔离跳过 running，不误杀另一清单同名任务。
@@ -2455,6 +2472,10 @@ worker_home = "/data/lab/labmon"
             "waiting": [w_dom_explicit, w_dom_legacy],
             "overrides": [], "plan": {"t": now, "lanes": []},
         }
+        return st_h1_pause, st_h2_live, sh_dom, w_dom_explicit
+
+    def _check_domain_and_stale_rows(self, now, pm, mk_entry, regs, sh_active):
+        st_h1_pause, st_h2_live, sh_dom, w_dom_explicit = self._domain_statuses(now, sh_active)
         regs_dom = regs + [
             {"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/other_pool.txt", "project": "pa", "shared": "a100"}]},
             {"host": "domain", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/dom.txt", "project": "pa", "shared": "domain"}]},
@@ -2502,21 +2523,24 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
                          ("h1", True, 1))
 
-    def test_shared_consumers_includes_unclaimed_borrow_and_proj_events(self):
-        """#875 真实上游端到端集成（collect.build → serve.proj_events → page.html）：
-        验证 pool.shared_consumer_view 复用 claim_sources + consumes 并纳入同池/同盘已归还借用机及 [since, returned] 窗口，
-        经 collect.build() 真实产出 lane["consumers"] / lane["consumer_spans"]，直接喂给 serve.proj_events() 与 page.html 扫描线。"""
-        import re
-        import shutil
-        import subprocess
-        from labmon import collect as CL
-        from labmon import serve as SV
 
-        t_now = 1700010000.0
-        h_sec = 3600.0
-        ret_since = t_now - 5 * h_sec
-        ret_at = t_now - 1.3 * h_sec
-        brw_since = t_now - 0.5 * h_sec
+class SharedConsumerBase(PoolWeightsBase):
+    """#875：项目事件和页面掉线归因共用 collect.build 生成的借用机快照。"""
+
+    t_now = 1700010000.0
+    h_sec = 3600.0
+    ret_since = t_now - 5 * h_sec
+    ret_at = t_now - 1.3 * h_sec
+    brw_since = t_now - 0.5 * h_sec
+
+    def setUp(self):
+        super().setUp()
+        self.regs = [{"host": "pool:p1", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "p1"},
+        ]}]
+
+    def _consumer_inputs(self):
+        brw_since, ret_since, ret_at = self.brw_since, self.ret_since, self.ret_at
         hosts_cfg = [
             {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
             {"id": "h-brw", "label": "h-brw（同盘借用）", "worker_home": "/data/labmon",
@@ -2526,9 +2550,6 @@ worker_home = "/data/lab/labmon"
             {"id": "h-other", "label": "h-other（别处）", "worker_home": "/other/labmon"},
         ]
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "members": ["alice"], "worker_home": "/data/labmon"}}
-        regs = [{"host": "pool:p1", "state": "pool", "home": "/data/labmon", "queues": [
-            {"root": "/data/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "p1"},
-        ]}]
         # h1 掉线（无 status）、h-brw 在线带 CLAIM_CAP 但尚未认领过任务、h-ret 已归还、h-other 不在同盘
         glob_snap = {
             "hosts": [
@@ -2536,7 +2557,7 @@ worker_home = "/data/lab/labmon"
                 {"id": "h-brw", "error": None, "worker_up": True,
                  "status": {"caps": [P.CLAIM_CAP], "shared_pools": [], "shared_lists": []}},
             ],
-            "regs": regs,
+            "regs": self.regs,
             "projects": [],
             "colors": {},
         }
@@ -2553,6 +2574,12 @@ worker_home = "/data/lab/labmon"
                  "label": "车道 1", "discover": False, "project": "pa", "reg_shared": "p1", "state_dir": "state", "logs_dir": "logs", "par": 2},
             ],
         }
+        return hosts_cfg, pm, glob_snap, cfg
+
+    def _build_consumer_snapshot(self):
+        from labmon import collect as CL
+        t_now = self.t_now
+        hosts_cfg, pm, glob_snap, cfg = self._consumer_inputs()
         probes = {
             "pool:p1": (None, None),
             "h-brw": ({"t": t_now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {},
@@ -2561,7 +2588,7 @@ worker_home = "/data/lab/labmon"
             "h1": (None, "SSH 超时"),
         }
         scope = lambda p: {"static_hosts": [], "pool_hosts": ["h1"], "borrowed_hosts": ["h-brw"], "pools": ["p1"]}  # noqa: E731
-        out_dir = Path(self.tmp.name) / "out_build_875"
+        out_dir = self.d / "out_build_875"
         out_dir.mkdir(parents=True, exist_ok=True)
         with mock.patch.object(P.CF, "pools", return_value=pm), \
                 mock.patch.object(P.CF, "active_hosts", return_value=[h for h in hosts_cfg if not h.get("returned")]), \
@@ -2571,7 +2598,15 @@ worker_home = "/data/lab/labmon"
                 mock.patch.object(CL, "pools", return_value=pm), \
                 mock.patch.object(CL, "user_hosts", return_value=hosts_cfg):
             snap = CL.build(cfg, probes, out_dir, lan={"ok": True}, glob_snap=glob_snap)
+        return snap, hosts_cfg, glob_snap, out_dir
 
+
+class SharedConsumerTest(SharedConsumerBase, SmallTest):
+    def test_shared_consumers_includes_unclaimed_borrow_and_proj_events(self):
+        """#875：验证借用机的消费窗口，并将真实采集快照交给 serve.proj_events。"""
+        from labmon import serve as SV
+        snap, hosts_cfg, glob_snap, _ = self._build_consumer_snapshot()
+        brw_since, ret_since, ret_at = self.brw_since, self.ret_since, self.ret_at
         snap_host_ids = [h["id"] for h in snap["hosts"]]
         self.assertNotIn("h-brw", snap_host_ids)
         self.assertNotIn("h-ret", snap_host_ids)
@@ -2596,46 +2631,7 @@ worker_home = "/data/lab/labmon"
         for hid in ("h-brw", "h-ret", "h1"):
             self.assertIn(hid, captured["hs"])
 
-        # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标全池掉线、归还后精准归因
-        if shutil.which("node"):
-            snap["generated"] = t_now
-            page_html = CL.render_page("page.html", snap)
-            pg_js = re.search(r"<script>([\s\S]*)</script>", page_html).group(1)
-            js_path = out_dir / "page.js"
-            snap_path = out_dir / "snap.json"
-            ev_path = out_dir / "ev.json"
-            js_path.write_text(pg_js, encoding="utf-8")
-            snap_path.write_text(json.dumps(snap), encoding="utf-8")
-            ev_path.write_text(json.dumps({
-                "colors": {}, "occ": {},
-                "events": {
-                    "h1": [{"t": t_now - 1.9 * h_sec, "kind": "host_down", "host": "h1", "msg": "h1 掉线"},
-                           {"t": t_now - 1.0 * h_sec, "kind": "host_up", "host": "h1", "msg": "h1 恢复"}],
-                    "h-ret": [], "h-brw": [],
-                },
-            }), encoding="utf-8")
-            dom_js = Path(__file__).resolve().parent / "pages" / "dom.js"
-            node_code = (
-                "const fs=require('fs'),{mkCtx,run,freezeClock}=require(process.argv[1]);"
-                "const snap=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));"
-                "const ev=JSON.parse(fs.readFileSync(process.argv[4],'utf8'));"
-                "freezeClock(snap.generated*1000);"
-                "const C=mkCtx(fs.readFileSync(process.argv[2],'utf8'),snap,{filename:'page.js'});"
-                "C.EV0=ev; run(C,'EV=EV0; render();');"
-                "const w=run(C,`gapWhy(D.lanes.find(l=>l.id==='ps/jobs/s.txt'),${Number(process.argv[5])},${Number(process.argv[6])},hostBands('pool:p1'))`);"
-                "console.log(JSON.stringify(w));"
-            )
-            out = subprocess.check_output(
-                ["node", "-e", node_code, str(dom_js), str(js_path), str(snap_path), str(ev_path),
-                 str(t_now - 2.0 * h_sec), str(t_now - 0.8 * h_sec)],
-                text=True, encoding="utf-8",
-            )
-            why = json.loads(out)
-            self.assertEqual(len(why), 1, why)
-            self.assertEqual(why[0]["short"], "全池掉线", why)
-            self.assertAlmostEqual(why[0]["t0"], ret_at, places=1)
-            self.assertAlmostEqual(why[0]["t1"], t_now - 1.0 * h_sec, places=1)
-
+    def test_shared_consumers_config_fallback(self):
         # hosts.toml 池配置异常（ConfigError）时不中断采集，温和降级从 wst 的 consumes 汇总在线消费机
         wst_fallback = {"h2": {"id": "h2", "status": {"shared_pools": ["p1"]}}}
         with mock.patch.object(P.CF, "pools", side_effect=P.CF.ConfigError("bad pool")), \
@@ -2643,6 +2639,8 @@ worker_home = "/data/lab/labmon"
                 mock.patch.object(P.CF, "all_hosts", side_effect=P.CF.ConfigError("bad hosts")):
             self.assertEqual(P.shared_consumers("p1", "pa", wst_fallback), ["h2"])
 
+    def test_returned_consumer_visibility(self):
+        ret_since, ret_at, regs = self.ret_since, self.ret_at, self.regs
         # 独立兜底复核 P1-1 + P2-1 回归：
         # 1) 管理员归还 borrow_for=None 的私借机（users=[]）不得泄露到普通用户 alice 的项目 consumers/consumer_spans；
         # 2) 非池成员项目不得看到已归还池成员；
@@ -2679,19 +2677,72 @@ worker_home = "/data/lab/labmon"
             self.assertNotIn("h-admin-ret", c_bob)
             self.assertNotIn("h-bool-ret", c_bob)
 
-    def test_mixed_pool_gpu_specs_max_free_and_nofit_reason(self):
-        """#889 PR3：异构混池（1×4卡 + 2×1卡）pool.tick / manage_data / summary 端到端集成：
-        - pool 摘要输出 max_free_gpus（在线非 drain 最大单机空卡）与 gpu_specs（按卡数降序分布）；
-        - manage_data 返回候选主机 gpu_names 列表；
-        - 准确区分全池无匹配卡数主机（no_host）、匹配主机维护/排空（drain，不再错退化为 backlog）与匹配主机离线（offline）；
-        - 普通用户经 pool.summary() 收到脱敏 nofit_reason 且绝不泄露他人任务名或隐藏主机名。"""
-        t_now = 1795120000.0
-        hosts_cfg = [
+
+class SharedConsumerPageTest(SharedConsumerBase, LargeTest):
+    REQUIRES = frozenset({"node"})
+
+    def test_returned_consumer_outage_window(self):
+        import re
+        import subprocess
+        from labmon import collect as CL
+        snap, _, _, out_dir = self._build_consumer_snapshot()
+        t_now, h_sec, ret_at = self.t_now, self.h_sec, self.ret_at
+        # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标全池掉线、归还后精准归因
+        snap["generated"] = t_now
+        page_html = CL.render_page("page.html", snap)
+        pg_js = re.search(r"<script>([\s\S]*)</script>", page_html).group(1)
+        js_path = out_dir / "page.js"
+        snap_path = out_dir / "snap.json"
+        ev_path = out_dir / "ev.json"
+        js_path.write_text(pg_js, encoding="utf-8")
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        ev_path.write_text(json.dumps({
+            "colors": {}, "occ": {},
+            "events": {
+                "h1": [{"t": t_now - 1.9 * h_sec, "kind": "host_down", "host": "h1", "msg": "h1 掉线"},
+                       {"t": t_now - 1.0 * h_sec, "kind": "host_up", "host": "h1", "msg": "h1 恢复"}],
+                "h-ret": [], "h-brw": [],
+            },
+        }), encoding="utf-8")
+        dom_js = Path(__file__).resolve().parent / "pages" / "dom.js"
+        node_code = (
+            "const fs=require('fs'),{mkCtx,run,freezeClock}=require(process.argv[1]);"
+            "const snap=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));"
+            "const ev=JSON.parse(fs.readFileSync(process.argv[4],'utf8'));"
+            "freezeClock(snap.generated*1000);"
+            "const C=mkCtx(fs.readFileSync(process.argv[2],'utf8'),snap,{filename:'page.js'});"
+            "C.EV0=ev; run(C,'EV=EV0; render();');"
+            "const w=run(C,`gapWhy(D.lanes.find(l=>l.id==='ps/jobs/s.txt'),${Number(process.argv[5])},${Number(process.argv[6])},hostBands('pool:p1'))`);"
+            "console.log(JSON.stringify(w));"
+        )
+        out = subprocess.check_output(
+            ["node", "-e", node_code, str(dom_js), str(js_path), str(snap_path), str(ev_path),
+             str(t_now - 2.0 * h_sec), str(t_now - 0.8 * h_sec)],
+            text=True, encoding="utf-8",
+        )
+        why = json.loads(out)
+        self.assertEqual(len(why), 1, why)
+        self.assertEqual(why[0]["short"], "全池掉线", why)
+        self.assertAlmostEqual(why[0]["t0"], ret_at, places=1)
+        self.assertAlmostEqual(why[0]["t1"], t_now - 1.0 * h_sec, places=1)
+
+
+class MixedPoolGpuTest(PoolWeightsBase, SmallTest):
+    """#889 PR3：异构混池（1×4卡 + 2×1卡）pool.tick / manage_data / summary 端到端集成：
+    - pool 摘要输出 max_free_gpus（在线非 drain 最大单机空卡）与 gpu_specs（按卡数降序分布）；
+    - manage_data 返回候选主机 gpu_names 列表；
+    - 准确区分全池无匹配卡数主机（no_host）、匹配主机维护/排空（drain，不再错退化为 backlog）与匹配主机离线（offline）；
+    - 普通用户经 pool.summary() 收到脱敏 nofit_reason 且绝不泄露他人任务名或隐藏主机名。"""
+
+    def setUp(self):
+        super().setUp()
+        self.t_now = 1795120000.0
+        self.hosts_cfg = [
             {"id": "h4", "label": "4卡主节点", "worker_home": "/data/labmon", "ssh": "u@h4"},
             {"id": "h1a", "label": "1卡节点 A", "worker_home": "/data/labmon", "ssh": "u@h1a"},
             {"id": "h1b", "label": "1卡节点 B", "worker_home": "/data/labmon", "ssh": "u@h1b"},
         ]
-        pm = {
+        self.pm = {
             "mix": {
                 "id": "mix", "host_id": "pool:mix", "label": "异构混池",
                 "hosts": ["h4", "h1a", "h1b"], "active_hosts": ["h4", "h1a", "h1b"],
@@ -2699,39 +2750,40 @@ worker_home = "/data/lab/labmon"
                 "worker_home": "/data/labmon",
             },
         }
-        regs = [{"host": "pool:mix", "state": "pool", "home": "/data/labmon", "queues": [
+        self.regs = [{"host": "pool:mix", "state": "pool", "home": "/data/labmon", "queues": [
             {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "mix"},
             {"root": "/data/bob/sec", "jobs": "jobs/b.txt", "project": "pb", "shared": "mix"},
         ]}]
 
-        def _mk_host(hid, gpu_names, *, online=True, drain=False, running=None, waiting=None, todo=None):
-            gs = [{"i": i, "uuid": f"{hid}-G{i}", "name": nm, "total": 40960, "used": 200, "util": 0} for i, nm in enumerate(gpu_names)]
-            st = {
-                "t": t_now, "host": hid,
-                "caps": [P.CLAIM_CAP], "shared_pools": ["mix"],
-                "shared_lists": [{"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": hid == "h1a"}],
-                "info": {"gpus": gs},
-                "running": running or [], "external": [], "gpu_procs": [],
-                "waiting": waiting or [], "todo": todo or [],
-                "overrides": ([{"kind": "drain", "until": t_now + 3600}] if drain else []),
-                "plan": {"t": t_now, "lanes": []},
-            }
-            return {"id": hid, "label": hid, "worker_up": online, "error": None if online else "SSH 超时", "status": st}
+    def _mk_host(self, hid, gpu_names, *, online=True, drain=False, running=None, waiting=None, todo=None):
+        gs = [{"i": i, "uuid": f"{hid}-G{i}", "name": nm, "total": 40960, "used": 200, "util": 0} for i, nm in enumerate(gpu_names)]
+        st = {
+            "t": self.t_now, "host": hid,
+            "caps": [P.CLAIM_CAP], "shared_pools": ["mix"],
+            "shared_lists": [{"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": hid == "h1a"}],
+            "info": {"gpus": gs},
+            "running": running or [], "external": [], "gpu_procs": [],
+            "waiting": waiting or [], "todo": todo or [],
+            "overrides": ([{"kind": "drain", "until": self.t_now + 3600}] if drain else []),
+            "plan": {"t": self.t_now, "lanes": []},
+        }
+        return {"id": hid, "label": hid, "worker_up": online, "error": None if online else "SSH 超时", "status": st}
 
+    def test_mixed_pool_gpu_specs_max_free_and_nofit_reason(self):
         # 场景 A：4 卡机在线且 2 卡在跑（空 2 卡）、1 卡机空 1 卡；另有 8 卡任务 → no_host
         snap_hosts_a = [
-            _mk_host("h4", ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"],
+            self._mk_host("h4", ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"],
                      running=[{"project": "pa", "name": "mp2", "gpus": ["h4-G0", "h4-G1"], "hold": False}],
                      waiting=[{"project": "pa", "name": "need8", "root": "/data/alice/p", "queue": "jobs/q.txt",
                                "shared": "mix", "gpu_n": 8, "code": "nofit_gpu_count", "why": "要 8 张卡，本机只有 4 张"}]),
-            _mk_host("h1a", ["NVIDIA RTX 4090"],
+            self._mk_host("h1a", ["NVIDIA RTX 4090"],
                      waiting=[{"project": "pa", "name": "need8", "root": "/data/alice/p", "queue": "jobs/q.txt",
                                "shared": "mix", "gpu_n": 8, "code": "nofit_gpu_count", "why": "要 8 张卡，本机只有 1 张"}]),
-            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+            self._mk_host("h1b", ["NVIDIA RTX 4090"]),
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_a = P.tick(snap_hosts_a, regs, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_a = P.tick(snap_hosts_a, self.regs, self.t_now, pool_map=self.pm)
         pa_a = res_a["pools"][0]
         self.assertEqual((pa_a["gpus"], pa_a["free_gpus"], pa_a["max_free_gpus"]), (6, 4, 2))
         self.assertEqual([(s["gpus"], s["total"], s["sched"], s["max_free"]) for s in pa_a["gpu_specs"]],
@@ -2741,21 +2793,32 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((it_nohost["state"], it_nohost["nofit_reason"]), ("nofit", "no_host"))
         self.assertIn("全池无匹配卡数主机", it_nohost["why"])
 
+        # 场景 D：manage_data 附带候选主机 gpu_names
+        raw_cfg = {"hosts": self.hosts_cfg, "pools": {"mix": {"label": "异构混池", "hosts": ["h4", "h1a", "h1b"], "members": ["alice"]}}}
+        with mock.patch.object(P.CF, "_read_toml", return_value=raw_cfg), \
+                mock.patch.object(P.CF, "hosts_file", return_value=self.d / "hosts.toml"), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            (self.d / "hosts.toml").write_text("", encoding="utf-8")
+            md = P.manage_data({"hosts": snap_hosts_a, "regs": self.regs})
+        h4_md = next(x for x in md["hosts"] if x["id"] == "h4")
+        self.assertEqual((h4_md["gpus"], h4_md["gpu_names"]), (4, ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"]))
+
+    def test_drain_reason_and_anonymous_summary(self):
         # 场景 B：4 卡机在线但处于 drain 维护（即使 4 卡机报 held=drain、1 卡机报 nofit_gpu_count，也不得错变 backlog！）
         snap_hosts_b = [
-            _mk_host("h4", ["NVIDIA A100"] * 4, drain=True,
+            self._mk_host("h4", ["NVIDIA A100"] * 4, drain=True,
                      waiting=[{"project": "pb", "name": "bob_need4", "root": "/data/bob/sec", "queue": "jobs/b.txt",
                                "shared": "mix", "gpu_n": 4, "held": "drain", "why": "主机维护排空中"}],
                      todo=[{"project": "pb", "root": "/data/bob/sec", "queue": "jobs/b.txt", "shared": "mix", "held": "drain", "jobs": ["bob_need4"]}]),
-            _mk_host("h1a", ["NVIDIA RTX 4090"],
+            self._mk_host("h1a", ["NVIDIA RTX 4090"],
                      waiting=[{"project": "pb", "name": "bob_need4", "root": "/data/bob/sec", "queue": "jobs/b.txt",
                                "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}],
                      todo=[{"project": "pb", "root": "/data/bob/sec", "queue": "jobs/b.txt", "shared": "mix", "held": None, "jobs": ["bob_need4"]}]),
-            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+            self._mk_host("h1b", ["NVIDIA RTX 4090"]),
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_b = P.tick(snap_hosts_b, regs, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_b = P.tick(snap_hosts_b, self.regs, self.t_now, pool_map=self.pm)
         pa_b = res_b["pools"][0]
         # 4 卡机 drain 时，max_free_gpus 仅计在线可调度主机（1 卡），gpu_specs 准确标注 drain=1
         self.assertEqual(pa_b["max_free_gpus"], 1)
@@ -2765,53 +2828,45 @@ worker_home = "/data/lab/labmon"
         # 普通用户 alice 经 pool.summary() 看到他人任务脱敏 nofit_reason="drain" 且零泄名
         alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
         acc_a = U.Access(projects=frozenset({"pa"}), hosts=frozenset({"h4", "h1a", "h1b"}), allowed=frozenset({"h4", "h1a", "h1b"}))
-        sum_b = P.summary(res_b, alice, acc=acc_a, pool_map=pm)
+        sum_b = P.summary(res_b, alice, acc=acc_a, pool_map=self.pm)
         anon_b = sum_b["pools"][0]["queue"]["items"][0]
         self.assertEqual((anon_b["other"], anon_b["state"], anon_b["nofit_reason"]), (True, "nofit", "drain"))
         self.assertNotIn("bob_need4", json.dumps(sum_b, ensure_ascii=False))
 
+    def test_offline_and_cold_members(self):
         # 场景 C：4 卡机离线 → nofit_reason="offline"
         snap_hosts_c = [
-            _mk_host("h4", ["NVIDIA A100"] * 4, online=False),
-            _mk_host("h1a", ["NVIDIA RTX 4090"],
+            self._mk_host("h4", ["NVIDIA A100"] * 4, online=False),
+            self._mk_host("h1a", ["NVIDIA RTX 4090"],
                      waiting=[{"project": "pa", "name": "alice_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
                                "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}]),
-            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+            self._mk_host("h1b", ["NVIDIA RTX 4090"]),
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_c = P.tick(snap_hosts_c, regs, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_c = P.tick(snap_hosts_c, self.regs, self.t_now, pool_map=self.pm)
         pa_c = res_c["pools"][0]
         self.assertEqual(pa_c["gpu_specs"][0]["offline"], 1)
         it_off = next(x for x in pa_c["queue"]["items"] if x["name"] == "alice_need4")
         self.assertEqual((it_off["state"], it_off["nofit_reason"]), ("nofit", "offline"))
         self.assertIn("离线", it_off["why"])
 
-        # 场景 D：manage_data 附带候选主机 gpu_names
-        raw_cfg = {"hosts": hosts_cfg, "pools": {"mix": {"label": "异构混池", "hosts": ["h4", "h1a", "h1b"], "members": ["alice"]}}}
-        with mock.patch.object(P.CF, "_read_toml", return_value=raw_cfg), \
-                mock.patch.object(P.CF, "hosts_file", return_value=Path(self.tmp.name) / "hosts.toml"), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            (Path(self.tmp.name) / "hosts.toml").write_text("", encoding="utf-8")
-            md = P.manage_data({"hosts": snap_hosts_a, "regs": regs})
-        h4_md = next(x for x in md["hosts"] if x["id"] == "h4")
-        self.assertEqual((h4_md["gpus"], h4_md["gpu_names"]), (4, ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"]))
-
         # 场景 E（回归 #152）：冷离线成员（status=None，卡数未知）+ 1 卡在线机，4 卡任务必须归 offline 而非误判 no_host
         snap_hosts_cold = [
             {"id": "h4", "label": "h4", "worker_up": False, "error": "SSH 超时", "status": None},
-            _mk_host("h1a", ["NVIDIA RTX 4090"],
+            self._mk_host("h1a", ["NVIDIA RTX 4090"],
                      waiting=[{"project": "pa", "name": "alice_need4_cold", "root": "/data/alice/p", "queue": "jobs/q.txt",
                                "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}]),
-            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+            self._mk_host("h1b", ["NVIDIA RTX 4090"]),
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_cold = P.tick(snap_hosts_cold, regs, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_cold = P.tick(snap_hosts_cold, self.regs, self.t_now, pool_map=self.pm)
         it_cold = next(x for x in res_cold["pools"][0]["queue"]["items"] if x["name"] == "alice_need4_cold")
         self.assertEqual((it_cold["state"], it_cold["nofit_reason"]), ("nofit", "offline"))
         self.assertNotIn("全池无匹配卡数主机", it_cold["why"])
 
+    def test_single_member_drain_pauses_pool(self):
         # 场景 F（回归 #152）：全池唯一 1 卡机处于 drain（全池统一维护而非异构局部 drain），保持 state="paused" 不覆写为 nofit
         pm_solo = {
             "solo": {
@@ -2824,7 +2879,7 @@ worker_home = "/data/lab/labmon"
         regs_solo = [{"host": "pool:solo", "state": "pool", "home": "/data/labmon", "queues": [
             {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "solo"},
         ]}]
-        h1_drain = _mk_host(
+        h1_drain = self._mk_host(
             "h1a", ["NVIDIA RTX 4090"], drain=True,
             waiting=[{"project": "pa", "name": "j_1g", "root": "/data/alice/p", "queue": "jobs/q.txt",
                       "shared": "solo", "gpu_n": 1, "held": "drain", "why": "主机已 drain"}],
@@ -2832,30 +2887,31 @@ worker_home = "/data/lab/labmon"
         )
         h1_drain["status"]["shared_pools"] = ["solo"]
         h1_drain["status"]["shared_lists"] = [{"pool": "solo", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": True}]
-        with mock.patch.object(P.CF, "all_hosts", return_value=[hosts_cfg[1]]), \
+        with mock.patch.object(P.CF, "all_hosts", return_value=[self.hosts_cfg[1]]), \
                 mock.patch.object(P.CF, "pools", return_value=pm_solo):
-            res_solo = P.tick([h1_drain], regs_solo, t_now, pool_map=pm_solo)
+            res_solo = P.tick([h1_drain], regs_solo, self.t_now, pool_map=pm_solo)
         it_solo = next(x for x in res_solo["pools"][0]["queue"]["items"] if x["name"] == "j_1g")
         self.assertEqual(it_solo["state"], "paused")
         self.assertNotIn("nofit_reason", it_solo)
 
+    def test_borrowed_gpu_scope_and_capacity(self):
         # 场景 G（PR #911 终审回归）：池外 4 卡借用机仅授权认领 pa（shared_scope={"mix": ["pa"]}），
         # 绝不可被算入 pb 的可调度能力——既不能让 pb 4 卡任务在仅 1 卡成员池漏判 no_host，也不能在 4 卡成员 drain/离线时掩盖 drain/offline
-        brw4 = _mk_host("brw4", ["NVIDIA A100"] * 4)
+        brw4 = self._mk_host("brw4", ["NVIDIA A100"] * 4)
         brw4["status"]["shared_pools"] = ["mix"]
         brw4["status"]["shared_scope"] = {"mix": ["pa"]}
         brw4["status"]["shared_lists"] = [{"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": False}]
         brw4["status"]["waiting"] = [
             {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
-             "shared": "mix", "gpu_n": 4, "excl": "gpu", "why": "等 4 卡独占", "since": t_now - 100},
+             "shared": "mix", "gpu_n": 4, "excl": "gpu", "why": "等 4 卡独占", "since": self.t_now - 100},
         ]
         regs_ab = [{"host": "pool:mix", "state": "pool", "home": "/data/labmon", "queues": [
             {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "mix"},
             {"root": "/data/bob/p", "jobs": "jobs/qb.txt", "project": "pb", "shared": "mix"},
         ]}]
         # G1: 仅 1 卡成员池 + 仅限 pa 的 4 卡借用机 → pa 可跑（非 nofit），pb 精准判 no_host
-        pm_1g = dict(pm["mix"], hosts=["h1a", "h1b"], active_hosts=["h1a", "h1b"])
-        h1a_ab = _mk_host(
+        pm_1g = dict(self.pm["mix"], hosts=["h1a", "h1b"], active_hosts=["h1a", "h1b"])
+        h1a_ab = self._mk_host(
             "h1a", ["NVIDIA RTX 4090"],
             waiting=[
                 {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
@@ -2868,16 +2924,18 @@ worker_home = "/data/lab/labmon"
             {"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": True},
             {"pool": "mix", "root": "/data/bob/p", "jobs": "jobs/qb.txt", "fc": True},
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg[1:]), \
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg[1:]), \
                 mock.patch.object(P.CF, "pools", return_value={"mix": pm_1g}):
-            res_g1 = P.tick([h1a_ab, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map={"mix": pm_1g})
+            res_g1 = P.tick([h1a_ab, self._mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, self.t_now, pool_map={"mix": pm_1g})
         items_g1 = {x["name"]: x for x in res_g1["pools"][0]["queue"]["items"]}
         self.assertNotEqual(items_g1["pa_need4"]["state"], "nofit")
         self.assertNotIn("nofit_reason", items_g1["pa_need4"])
         self.assertEqual((items_g1["pb_need4"]["state"], items_g1["pb_need4"]["nofit_reason"]), ("nofit", "no_host"))
+        self._check_borrowed_scope_drain_and_offline(h1a_ab, brw4, regs_ab)
 
+    def _check_borrowed_scope_drain_and_offline(self, h1a_ab, brw4, regs_ab):
         # G2: 4 卡成员机 drain + 1 卡成员机 + 仅限 pa 的 4 卡借用机 → pa 可跑，pb 仍精准判 drain
-        h4_dr_ab = _mk_host(
+        h4_dr_ab = self._mk_host(
             "h4", ["NVIDIA A100"] * 4, drain=True,
             waiting=[
                 {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
@@ -2896,68 +2954,71 @@ worker_home = "/data/lab/labmon"
             {"project": "pa", "root": "/data/alice/p", "queue": "jobs/q.txt", "shared": "mix", "held": None, "jobs": ["pa_need4"]},
             {"project": "pb", "root": "/data/bob/p", "queue": "jobs/qb.txt", "shared": "mix", "held": None, "jobs": ["pb_need4"]},
         ]
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_g2 = P.tick([h4_dr_ab, h1a_g2, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_g2 = P.tick([h4_dr_ab, h1a_g2, self._mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, self.t_now, pool_map=self.pm)
         items_g2 = {x["name"]: x for x in res_g2["pools"][0]["queue"]["items"]}
         self.assertNotEqual(items_g2["pa_need4"]["state"], "nofit")
         self.assertEqual((items_g2["pb_need4"]["state"], items_g2["pb_need4"]["nofit_reason"]), ("nofit", "drain"))
 
         # G3: 4 卡成员机离线 + 仅限 pa 的 4 卡借用机 → pa 可跑，pb 精准判 offline
-        h4_off_ab = _mk_host("h4", ["NVIDIA A100"] * 4, online=False)
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_g3 = P.tick([h4_off_ab, h1a_ab, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map=pm)
+        h4_off_ab = self._mk_host("h4", ["NVIDIA A100"] * 4, online=False)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_g3 = P.tick([h4_off_ab, h1a_ab, self._mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, self.t_now, pool_map=self.pm)
         items_g3 = {x["name"]: x for x in res_g3["pools"][0]["queue"]["items"]}
         self.assertNotEqual(items_g3["pa_need4"]["state"], "nofit")
         self.assertEqual((items_g3["pb_need4"]["state"], items_g3["pb_need4"]["nofit_reason"]), ("nofit", "offline"))
 
+    def test_free_gpu_count_excludes_busy_and_held_cards(self):
         # 场景 H（PR #911 终审回归）：_free_gpu_count 与 pool_gpu_stats 同步排除 room.owner、room.unacct、keepalive.stuck 与 room.holds
-        h4_own = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_own = self._mk_host("h4", ["NVIDIA A100"] * 4)
         h4_own["status"]["room"] = {
             "owner": ["h4-G0", "h4-G1"],
             "unacct": ["h4-G2"],
             "holds": {},
         }
-        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
-                mock.patch.object(P.CF, "pools", return_value=pm):
-            res_h = P.tick([h4_own, _mk_host("h1a", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r1", "gpus": ["h1a-G0"]}]),
-                            _mk_host("h1b", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r2", "gpus": ["h1b-G0"]}])],
-                           regs, t_now, pool_map=pm)
+        with mock.patch.object(P.CF, "all_hosts", return_value=self.hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=self.pm):
+            res_h = P.tick([h4_own, self._mk_host("h1a", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r1", "gpus": ["h1a-G0"]}]),
+                            self._mk_host("h1b", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r2", "gpus": ["h1b-G0"]}])],
+                           self.regs, self.t_now, pool_map=self.pm)
         ph = res_h["pools"][0]
         self.assertEqual((ph["free_gpus"], ph["max_free_gpus"]), (1, 1), "room.owner(2) 与 room.unacct(1) 必须排除出可调度空卡")
         # 再叠加卡 3 的 keepalive.stuck，整机可调度空卡降为 0
         h4_own["status"]["gpu_procs"] = [{"uuid": "h4-G3", "owner": "keepalive", "mb": 500}]
-        h4_own["status"]["keepalive"] = {"stuck": {"t0": t_now - 200, "n": 3, "why": "timeout", "gpus": [3]}}
+        h4_own["status"]["keepalive"] = {"stuck": {"t0": self.t_now - 200, "n": 3, "why": "timeout", "gpus": [3]}}
         self.assertEqual(P._free_gpu_count(h4_own["status"]), 0)
         # 单独留卡排空也排除出可调度空卡（原始 holds 与脱敏 hold_summary 同口径）
-        h4_hold = _mk_host("h4", ["NVIDIA A100"] * 4)
-        h4_hold["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0", "h4-G1"], "until": t_now + 600}}}
+        h4_hold = self._mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hold["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0", "h4-G1"], "until": self.t_now + 600}}}
         self.assertEqual(P._free_gpu_count(h4_hold["status"]), 2)
-        h4_hs = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hs = self._mk_host("h4", ["NVIDIA A100"] * 4)
         h4_hs["status"]["room"] = {"hold_summary": [{"kind": "excl", "cards": ["h4-G0", "h4-G1"], "card_indices": [0, 1], "all_cards": False}]}
         self.assertEqual(P._free_gpu_count(h4_hs["status"]), 2)
-        h4_hs_all = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hs_all = self._mk_host("h4", ["NVIDIA A100"] * 4)
         h4_hs_all["status"]["room"] = {"hold_summary": [{"kind": "excl", "cards": ["*"], "card_indices": [0, 1, 2, 3], "all_cards": True}]}
         self.assertEqual(P._free_gpu_count(h4_hs_all["status"]), 0)
+
+    def test_free_gpu_count_host_exclusive_and_explicit_hold(self):
         # 整机独占 excl="host"（1 卡绑定与 0 卡绑定）整机可调度空卡均为 0
-        h4_xh1 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh1", "gpus": ["h4-G0"], "excl": "host"}])
-        h4_xh0 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh0", "gpus": [], "excl": "host"}])
+        h4_xh1 = self._mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh1", "gpus": ["h4-G0"], "excl": "host"}])
+        h4_xh0 = self._mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh0", "gpus": [], "excl": "host"}])
         self.assertEqual((P._free_gpu_count(h4_xh1["status"]), P._free_gpu_count(h4_xh0["status"])), (0, 0))
         # 显式 hold=False 不被任务名 is_hold 覆写（与 worker.pure.idle_gpu_cards 一致）
-        h4_hf = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": False}])
-        h4_ht = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": True}])
+        h4_hf = self._mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": False}])
+        h4_ht = self._mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": True}])
         self.assertEqual((P._free_gpu_count(h4_hf["status"]), P._free_gpu_count(h4_ht["status"])), (3, 4))
         # 复审回归（PR #911 comment 4853023450）：成组留卡 gholds（1 卡或 0 卡 excl="host"）与 holds excl="host" 均须判定全卡留卡返回 0
-        h4_gh1 = _mk_host("h4", ["NVIDIA A100"] * 4)
-        h4_gh1["status"]["room"] = {"gholds": {"g1": {"gang": ["pa", "g"], "name": "m1", "until": t_now + 600,
+        h4_gh1 = self._mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_gh1["status"]["room"] = {"gholds": {"g1": {"gang": ["pa", "g"], "name": "m1", "until": self.t_now + 600,
                                                       "job": {"gpus": ["h4-G0"], "ngpu": 1, "excl": "host", "hold": False}}}}
-        h4_gh0 = _mk_host("h4", ["NVIDIA A100"] * 4)
-        h4_gh0["status"]["room"] = {"gholds": {"g0": {"gang": ["pa", "g"], "name": "m0", "until": t_now + 600,
+        h4_gh0 = self._mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_gh0["status"]["room"] = {"gholds": {"g0": {"gang": ["pa", "g"], "name": "m0", "until": self.t_now + 600,
                                                       "job": {"gpus": [], "ngpu": 0, "excl": "host", "hold": False}}}}
-        h4_hx = _mk_host("h4", ["NVIDIA A100"] * 4)
-        h4_hx["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0"], "excl": "host", "until": t_now + 600}}}
-        h4_hsx = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hx = self._mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hx["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0"], "excl": "host", "until": self.t_now + 600}}}
+        h4_hsx = self._mk_host("h4", ["NVIDIA A100"] * 4)
         h4_hsx["status"]["room"] = {"hold_summary": [{"kind": "gang", "cards": ["h4-G0"], "card_indices": [0], "all_cards": False, "excl": "host"}]}
         self.assertEqual(
             (P._free_gpu_count(h4_gh1["status"]), P._free_gpu_count(h4_gh0["status"]),
@@ -2965,12 +3026,10 @@ worker_home = "/data/lab/labmon"
             (0, 0, 0, 0),
         )
 
-    def test_collect_build_multigpu_job_fields(self):
-        """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的
-        gpus（卡号列表）、gpu_n、vram、vram_by（卡号键）、vram_peak 与 vram_card_peak，保持单卡兼容。"""
-        from labmon import collect as CL
-        t_now = 1795120000.0
-        glob_snap = {
+
+class MultiGpuCollectionTest(PoolWeightsBase, SmallTest):
+    def _multigpu_snapshot(self, t_now):
+        return {
             "hosts": [{
                 "id": "gpu4-a", "label": "4卡节点 A", "worker_up": True, "error": None,
                 "status": {
@@ -3002,6 +3061,13 @@ worker_home = "/data/lab/labmon"
             }],
             "regs": [], "projects": [], "colors": {},
         }
+
+    def test_collect_build_multigpu_job_fields(self):
+        """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的
+        gpus（卡号列表）、gpu_n、vram、vram_by（卡号键）、vram_peak 与 vram_card_peak，保持单卡兼容。"""
+        from labmon import collect as CL
+        t_now = 1795120000.0
+        glob_snap = self._multigpu_snapshot(t_now)
         cfg = {
             "id": "pm", "title": "多卡项目", "refresh": 60, "interval": 60, "history_hours": 24,
             "markers": [], "groups": [], "auto_groups": False,
@@ -3032,7 +3098,7 @@ worker_home = "/data/lab/labmon"
                 },
             }, None),
         }
-        out_dir = Path(self.tmp.name) / "out_multigpu_889"
+        out_dir = self.d / "out_multigpu_889"
         out_dir.mkdir(parents=True, exist_ok=True)
         with mock.patch.object(CL, "pools", return_value={}), \
                 mock.patch.object(CL, "user_hosts", return_value=[]):
@@ -3055,8 +3121,8 @@ worker_home = "/data/lab/labmon"
         self.assertNotIn("vram_by", q_j)
         self.assertNotIn("vram_card_peak", q_j)
 
-        # 回归 #152：同项目两条清单同名任务防串台（running / done / DB.query_usage）+ 缺 gpus 键不覆写 ng
-        work_iso = {
+    def _same_name_work(self, t_now):
+        return {
             "wst": {
                 "gpu4-a": {
                     "id": "gpu4-a",
@@ -3079,6 +3145,12 @@ worker_home = "/data/lab/labmon"
                 },
             },
         }
+
+    def test_enrich_job_gpu_distinguishes_queues(self):
+        from labmon import collect as CL
+        t_now = 1795120000.0
+        # 回归 #152：同项目两条清单同名任务防串台（running / done / DB.query_usage）+ 缺 gpus 键不覆写 ng
+        work_iso = self._same_name_work(t_now)
         j_run_b = {"id": "train", "status": "running", "host": "gpu4-a"}
         CL._enrich_job_gpu(j_run_b, 1, {"host": "gpu4-a", "root": "/data/pm", "jobs": "jobs/q_b.txt"},
                            {"root": "/data/pm", "queue": "jobs/q_b.txt"}, "pm", work_iso)

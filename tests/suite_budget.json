@@ -62,8 +62,7 @@
       "tests/test_member_onboard.py": 9,
       "tests/test_pages.py": 1,
       "tests/test_queue_api.py": 13,
-      "tests/test_serve.py": 34,
-      "tests/test_users.py": 10
+      "tests/test_serve.py": 34
     },
     "long_test_methods": {
       "tests/test_auto_renew.py::AutoRenewTest.test_ignore_mine_lw_safety_boundary": 63,
@@ -100,19 +99,6 @@
       "tests/test_pages.py::PagesTest.test_pool_graceful_autorenew_upstream_to_frontend_e2e": 93,
       "tests/test_pages.py::PagesTest.test_promoted_scm_host_upstream_to_frontend_e2e": 100,
       "tests/test_pages.py::PagesTest.test_shared_claimers_upstream_returned_host_e2e": 75,
-      "tests/test_pool.py::PoolConfigValidationTest.test_validation_rejects_bad_configs": 75,
-      "tests/test_pool.py::PoolGuiManagementTest.test_http_routes_security_lan_user_standby": 132,
-      "tests/test_pool.py::PoolGuiManagementTest.test_multiuser_user_root_prefix_and_fleet_servers_visibility": 82,
-      "tests/test_pool.py::PoolGuiManagementTest.test_promote_and_demote_fleet_server_lifecycle": 92,
-      "tests/test_pool.py::PoolGuiManagementTest.test_promote_demote_codex_fixes": 123,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_borrow_host_aiding_pool_syncs_person_weight_without_pool_scope": 73,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_collect_build_multigpu_job_fields": 146,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_mixed_pool_gpu_specs_max_free_and_nofit_reason": 285,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_pool_queue_items_dedup_backlog_and_perf": 120,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_pool_queue_items_paused_todo_and_aid_host": 221,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_project_collect_shared_pool_and_borrowed_host_history": 94,
-      "tests/test_pool.py::PoolMemberWeightsTest.test_shared_consumers_includes_unclaimed_borrow_and_proj_events": 176,
-      "tests/test_pool.py::PoolSchedulingTest.test_borrowed_host_claims_via_real_collect": 73,
       "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_fleetops_realtime_worker_state_guard_and_fleetview": 72,
       "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_pre_review_regression_probes": 122,
       "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_promote_and_legacy_hosts_caps_equivalence": 76,
@@ -153,21 +139,7 @@
       "tests/test_serve.py::UiVersionHeader559Test.test_intro_html_route_auth_cache_404_and_not_inlined": 66,
       "tests/test_serve.py::UiVersionHeader559Test.test_onboard_guide_dual_urls_and_users_summary": 195,
       "tests/test_serve.py::UiVersionHeader559Test.test_public_url_prefix_and_unauth_boundary": 71,
-      "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80,
-      "tests/test_users.py::AdminIsolation479Test.test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap": 128,
-      "tests/test_users.py::AdminIsolation479Test.test_admin_shared_personal_host_desensitized_and_sched_occ_scope_550": 115,
-      "tests/test_users.py::AdminIsolation479Test.test_eta_reasons_and_prog_min_privacy_both_orders": 85,
-      "tests/test_users.py::AdminIsolation479Test.test_is_other_private_host_and_admin_projects_and_view_projection": 263,
-      "tests/test_users.py::AdminIsolation479Test.test_live_ram_shrink_and_starve_hold_dual_order_isolation": 92,
-      "tests/test_users.py::AdminIsolation479Test.test_pool_queue_privacy_zero_leak_dual_order_and_cli_compat": 198,
-      "tests/test_users.py::AdminIsolation479Test.test_room_hold_summary_privacy_and_dual_order_isolation": 424,
-      "tests/test_users.py::AdminIsolation479Test.test_view_host_op_projection_and_dual_order_isolation": 64,
-      "tests/test_users.py::AvatarTest.test_avatar_lifecycle_isolation_and_cleanup": 87,
-      "tests/test_users.py::LoginTest.test_login_setup_code_fallback_and_security": 62,
-      "tests/test_users.py::ScopeTest.test_ssh_setup_default_toggle_and_legacy_records": 73,
-      "tests/test_users.py::ViewTest.test_user_view_clean_host_full_isolation": 283,
-      "tests/test_users.py::ViewTest.test_user_view_member_disk_self_fleet_and_pool": 122,
-      "tests/test_users.py::ViewTest.test_user_view_weighted_sched_and_pool_shares_readonly": 71
+      "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80
     },
     "unclassified_test_files": [
       "tests/test_auto_recover.py",
@@ -175,10 +147,8 @@
       "tests/test_fleet.py",
       "tests/test_fleetops.py",
       "tests/test_pages.py",
-      "tests/test_pool.py",
       "tests/test_promoted_scm_chain.py",
-      "tests/test_serve.py",
-      "tests/test_users.py"
+      "tests/test_serve.py"
     ],
     "board_time_time": {
       "labmon/__main__.py": 10,
