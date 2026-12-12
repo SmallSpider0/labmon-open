@@ -95,6 +95,22 @@ def borrow_text(b: dict | None) -> str:
         + (f"，只给 {'、'.join(b['for'])} 用" if b.get("for") else "")
 
 
+def lease_text(h: dict, fallback_end: float | None = None) -> str:
+    """主机行的租期说明。项目快照缺时刻时沿用全局快照，约定归还时间由 borrow_text 单列。"""
+    end = h.get("lease_end") or fallback_end
+    if not end:
+        return ""
+    when = fmt_time(end)
+    caps = caps_of_entry(h)
+    if caps.tenancy == "borrowed" or h.get("borrow"):
+        return f"主机租期到 {when}"
+    if caps.platform_ops == "remind":
+        return f"外租到期 {when}"
+    if caps.platform_ops == "scm":
+        return f"租期到 {when}（续租重启容器，非收回）"
+    return f"租期到 {when}"
+
+
 def unknown_project(pid: str, *, require: bool = False) -> str | None:
     """项目 id 不是看板上的（worker 按字符串比，写错了指令静默不生效）：返回说明；旧的调度命令在看板没项目时也能用，登记要求目标存在。"""
     if pid in PJ.archived():
@@ -1151,8 +1167,9 @@ def _status_hosts(o: Out, pid: str, snap: dict, glob: dict | None) -> None:
         cards = "，".join(_card(g) for g in h.get("gpus") or [])
         hst = (wst.get(h["id"]) or {}) if h.get("ok") else {}
         other = other_load_text(other_load(hst, pid)) if hst else ""
-        le = h.get("lease_end") or ((g_hosts.get(h["id"]) or {}).get("lease_end"))
-        o.p(f"  {name}：{st}" + (f"；{cards}" if cards else "") + (f"；{other}" if other else "") + (f"；{borrow_text(h['borrow'])}" if h.get("borrow") else "") + (f"；租期到 {fmt_time(le)}" if le else ""))
+        lease = lease_text(h, g_hosts.get(h["id"], {}).get("lease_end"))
+        parts = (st, cards, other, borrow_text(h.get("borrow")), lease)
+        o.p(f"  {name}：" + "；".join(part for part in parts if part))
         for ln in ka_lines(hst) + unacct_lines(hst) + [cpu_line(hst)] if hst else []:   # 这台的 GPU 保活（#61）、外部占卡（#114）与 CPU 配额、已记的核（#112）
             if ln:
                 o.p(f"    {ln}")

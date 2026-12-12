@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, make_token, register  # noqa: E402
+from fixtures import NO_HOSTS, board, host_entry, make_token, register  # noqa: E402
 from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
@@ -316,63 +316,65 @@ class ReadsTest(MediumTest):
             self.assertTrue(need in text, f"skill 里没有 {need}")
 
     def test_lease_end_expose_hosts_collect_and_status(self):
-        """#272：GET /api/hosts、collect._hosts 项目快照、labmon host list 与 labmon status 暴露平台租期到期时间，无租期机不显示。"""
+        """#272、#1044：两条命令区分周期续租、外租到期与借用归还，快照保留原始时刻。"""
         from labmon import api as A
-        from labmon.config import fmt_time
+        from labmon.caps import caps_of_entry, host_caps
+        from labmon.config import active_hosts, fmt_time
 
         hosts_toml = self.d / "hosts_lease.toml"
         hosts_toml.write_text(
-            '[[hosts]]\nid = "h1"\nssh = "root@192.0.2.1"\nlabel = "自用机1"\nlease_days = 7\n'
+            '[[hosts]]\nid = "h1"\nssh = "root@192.0.2.1"\nlabel = "自用机1"\nplatform_kind = "scm"\nlease_days = 7\n'
             '[[hosts]]\nid = "ext1"\nssh = "u@203.0.113.10"\nlabel = "自有外部机"\nplatform_kind = "none"\nstandalone = true\n'
             '[[hosts]]\nid = "ext2"\nssh = "u@203.0.113.11"\nlabel = "外租机"\nplatform_kind = "other"\nstandalone = true\nlease_until = "2026-12-01 12:00"\n'
             '[[hosts]]\nid = "ret1"\nssh = "root@192.0.2.2"\nlabel = "已归还机"\nreturned = "2026-11-01 10:00"\nlease_days = 7\n'
+            '[[fleet.servers]]\nid = "guest"\nssh = "root@192.0.2.3"\nholder = "甲"\npool = "p"\n'
+            'borrow_since = "2026-11-28 09:00"\nborrow_until = "2026-11-30 18:00"\n'
         )
         le1 = round(self.now + 3 * 86400)
         with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
-            save_json(state_dir() / "snapshot.json", {
-                "generated": self.now,
-                "hosts": [
-                    {"id": "h1", "worker_up": True, "lease_end": le1, "status": {"running": [], "info": {"gpus": []}}},
-                    {"id": "ext1", "worker_up": True, "status": {"running": [], "info": {"gpus": []}}},
-                ],
-            })
-            # 1. GET /api/hosts 透传动态 lease_end（外租机无快照时回退 lease_until；无租期机与已归还机为 None）
-            res = A.hosts()
-            by_id = {h["id"]: h for h in res["hosts"]}
+            hosts = active_hosts()
+            entries = []
+            for h in hosts:
+                if h["id"] == "ext2":  # 外租机缺全局快照，两个入口均从配置的 lease_until 取时间
+                    continue
+                entry = host_entry(h, now=self.now)
+                if h["id"] in ("h1", "guest"):
+                    entry["lease_end"] = le1
+                self.assertEqual(caps_of_entry(entry), host_caps(h))
+                entries.append(entry)
+            self.glob(hosts=entries)
+            by_id = {h["id"]: h for h in A.hosts()["hosts"]}
             self.assertEqual(by_id["h1"]["lease_end"], le1)
             self.assertIsNone(by_id["ext1"]["lease_end"])
             self.assertIsNotNone(by_id["ext2"]["lease_end"])
             self.assertIsNone(by_id["ret1"]["lease_end"])
 
-            # 2. labmon host list 展示有租期主机的到期时间，无租期外部机与已归还机不显示
             board(self)
             rc, out, err = run(["host", "list"])
             self.assertEqual(rc, 0, err)
             lines = {ln.strip().split()[0]: ln for ln in out.splitlines() if ln.strip()}
-            self.assertIn(f"租期到 {fmt_time(le1)}", lines["h1"])
-            self.assertIn("租期到 12-01 12:00", lines["ext2"])
-            self.assertNotIn("租期到", lines["ext1"])
+            self._check_lease_lines(lines, fmt_time(le1))
             self.assertNotIn("租期到", lines["ret1"])
+            self.assertNotIn("外租到期", lines["ret1"])
+            self._check_lease_snapshot(hosts, le1)
 
-            self._check_lease_snapshot(le1)
-            self._check_lease_status(le1)
+    def _check_lease_lines(self, lines, when):
+        self.assertIn(f"租期到 {when}（续租重启容器，非收回）", lines["h1"])
+        self.assertIn("外租到期 12-01 12:00", lines["ext2"])
+        self.assertIn("借 甲（11-28 09:00 起），约定 11-30 18:00 还", lines["guest"])
+        self.assertIn(f"主机租期到 {when}", lines["guest"])
+        for hid in ("ext2", "guest"):
+            self.assertNotIn("续租重启", lines[hid])
+        self.assertNotIn("租期到", lines["ext1"])
+        self.assertNotIn("外租到期", lines["ext1"])
 
-    def _check_lease_snapshot(self, le1):
+    def _check_lease_snapshot(self, hosts, le1):
         from labmon import collect as CL
+        from labmon.caps import caps_of_entry, host_caps
+        from labmon.config import fmt_time
 
-        # 3. collect._hosts 透传 lease_end 到项目快照 snap["hosts"]，无租期机缺省
-        cfg = {
-            "id": "p1",
-            "hosts": [
-                {"id": "h1", "label": "自用机1", "ssh": None, "returned": None, "mounts": [], "checks": []},
-                {"id": "ext1", "label": "自有外部机", "ssh": None, "returned": None, "mounts": [], "checks": []},
-            ],
-            "queues": [],
-        }
-        probes = {
-            "h1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-            "ext1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-        }
+        cfg = {"id": "p1", "hosts": [dict(h, returned=None, mounts=[], checks=[]) for h in hosts], "queues": []}
+        probes = {h["id"]: ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None) for h in hosts}
         psnap: dict = {"hosts": [], "alerts": []}
         sd = self.d / "sd_lease"
         sd.mkdir()
@@ -381,28 +383,31 @@ class ReadsTest(MediumTest):
         self.assertEqual(ph["h1"].get("lease_end"), le1)
         self.assertNotIn("lease_end", ph["ext1"])
 
-    def _check_lease_status(self, le1):
-        from labmon.config import fmt_time
+        for h in hosts:
+            self.assertEqual(caps_of_entry(ph[h["id"]]), host_caps(h))
 
-        # 4. labmon status 文本与 --json 展示 lease_end（无租期机不显示）
-        self.snap(hosts=[
-            {"id": "h1", "label": "h1（A6000）", "ok": True, "lease_end": le1,
-             "gpus": [{"index": 0, "util": 50, "mem_used": 10240, "mem_total": 46068}]},
-            {"id": "ext1", "label": "自有外部机", "ok": True,
-             "gpus": [{"index": 0, "util": 10, "mem_used": 2048, "mem_total": 24576}]},
-        ])
+        self.snap(hosts=psnap["hosts"])
         rc, out, err = run(["status", "p1"])
         self.assertEqual(rc, 0, err)
-        h1_line = next(ln for ln in out.splitlines() if "h1（A6000）" in ln)
-        ext1_line = next(ln for ln in out.splitlines() if "自有外部机" in ln)
-        self.assertIn(f"租期到 {fmt_time(le1)}", h1_line)
-        self.assertNotIn("租期到", ext1_line)
+        lines = {hid: next(ln for ln in out.splitlines() if ln.startswith(f"  {h['label']}：")) for hid, h in ph.items()}
+        self._check_lease_lines(lines, fmt_time(le1))
 
         rc, jout, err = run(["status", "p1", "--json"])
         self.assertEqual(rc, 0, err)
         jhosts = {h["id"]: h for h in json.loads(jout)["hosts"]}
         self.assertEqual(jhosts["h1"]["lease_end"], le1)
         self.assertNotIn("lease_end", jhosts["ext1"])
+        self.assertEqual(jhosts["ext2"]["lease_end"], ph["ext2"]["lease_end"])
+        self.assertEqual(jhosts["guest"]["lease_end"], le1)
+
+        # 项目快照缺时刻、借用明细时，仍按借用能力解释全局快照的租期。
+        guest = ph["guest"].copy()
+        del guest["lease_end"], guest["borrow"]
+        self.snap(hosts=[guest])
+        rc, out, err = run(["status", "p1"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"主机租期到 {fmt_time(le1)}", out)
+        self.assertNotIn("续租重启", out)
 
     def _shared_pool_snapshot(self):
         wh = self.d / "shared_wh"
