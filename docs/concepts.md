@@ -82,7 +82,7 @@
 | 73 | 使用记录；按人统计 | 记 `fleet._hour`（`fleet.accs`；整点写进 hours 只经 `fleet._roll_hour`，一台一小时一行；删掉登记的那台没满的一小时留在状态里到整点写，同一个 id 在组内与自用之间换了地方由 `fleet.record_mine` 经 `fleet._take_acc` 接过来合成一份，#632；公共固定机经 `fleetboot.public_fixed`/`usage_hosts` 按 `caps.supports(..., "fleet_usage")` 纳入，`holder=None` 且按活跃 GPU 任务所属人员写进 `bw`，个人机与临时实例写读双侧隔离，#716）；拆 `fleetview._parts`、汇总 `fleetview._by_person`（过滤 `_private_usage_host_ids`）、`fleetview._stats`、借来借出 `fleetview._lending`；页面上 `useBar`、`perHist`（`PKS`、`PSN`、`PSC`、`lendLines`、overview_js/fleetops.js；三套按人用量口径统一定义于 `help.js` `HELP_TIPS.usage_scopes`） |
 | 74 | worker 状态新鲜度门槛；自用主机、公共固定机与借用中组内服务器的使用样本；逐次样本的一行 | `fleet.worker_fresh`（`fleetboot.mine`、`fleetboot.public_fixed`、`fleetview.view`、`collect._host_cpu`）、`fleet.from_worker`（`fleetboot.mine`、`fleetboot.public_fixed`、`fleetview.view`、`sample`）、`fleetboot.usage_hosts`、`fleet.record_mine`（`overview._notices`）；`fleet._series_row`；曲线接口认哪些 id `fleetview.known` |
 | 75 | 可共享 | `fleet.shareable`（`analyze`、`from_worker`） |
-| 76 | 预备续租、原子先锁排空、续租后拉起 worker 与恢复排任务唤醒 | `renew.drain_margin_s`、`renew.reserve`、`renew.lock_drain`、`renew.unlock_idle_drain`、`renew.cancel`、`renew.begin`、`renew.after`、`fleetops._pending_service`（当前作业的待恢复标记，页面统一读 `needsKa`）、`fleetops._restore_worker`（`mine_up` 和普通采集 `recover_pending_worker` 共用，善后成功后由 `_finish_service` 结清）、`renew.wakes`（`renew_ready:<主机>:<时刻>` 经 `overview._notices` 并入全局 `wake`，#319/#908）；页面上统一阶段徽标 `renewChip`、自用与升格常驻主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js） |
+| 76 | 预备续租、原子先锁排空、续租后拉起 worker 与恢复排任务唤醒 | `renew.drain_margin_s`、`renew.reserve`、`renew.lock_drain`、`renew.unlock_idle_drain`、`renew.cancel`、`renew.release`、`renew.begin`、`renew.abort`、`renew.confirm_running`、`renew.after`、`fleetops._pending_service`（当前作业的待恢复标记，页面统一读 `needsKa`）、`fleetops._restore_worker`（`mine_up` 和普通采集 `recover_pending_worker` 共用，善后成功后由 `_finish_service` 结清）、`renew.wakes`（`renew_ready:<主机>:<时刻>` 经 `overview._notices` 并入全局 `wake`，#319/#908）；页面上统一阶段徽标 `renewChip`、自用与升格常驻主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js） |
 | 77 | 后端看 worker 状态里运行中任务的预计结束 | `renew.eta_of` |
 | 78 | 借用 | `borrow.begin`（`fleetops.run_borrow`）、`borrow.cutoff`、`borrow.check`、`borrow.request_return`、`borrow.cancel_return`、`borrow.finish`（`gone=True|"stopped"`）；页面上 `borrowText`（common.js、`borrow.check`；含总览卡、侧栏、平台卡详版与机主借出态的全部借用徽标归入第 214 条 `hostTags`），操作按钮 `borrowBtns`（overview_js/fleet.js） |
 | 79 | 按钮旁的小弹窗与按钮配色 | `popConfirm`、`popToggle`、`popClose`、`closePop`、`fitPops`；平台操作的弹窗 `opPop`（overview_js/fleet.js） |
@@ -407,7 +407,7 @@
 75. **可共享**：可共享（除保活外的显存、利用率、CPU、内存都低于 `[fleet] share`）
    实现：`fleet.shareable`（`analyze` 与 `from_worker` 共用）
 76. **预备续租、续租后拉起 worker**：预备续租（取消时记下这一期，自动预备时段里取消过的不再自动预备）、续租后拉起 worker
-   实现：`renew.reserve`、`renew.cancel`、`renew.begin`、`renew.after`；页面上自用主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js，都由主机页与组内服务器抽屉共用）
+   实现：`renew.reserve`、`renew.cancel`、`renew.release`、`renew.begin`、`renew.abort`、`renew.confirm_running`、`renew.after`；页面上自用主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js，都由主机页与组内服务器抽屉共用）。同一主机通过 `renew._host_lock` 串行核验、发指令和提交，`renew.forget` 也走同一把锁。普通取消只撤预备，依赖按容器单独核验。恢复放行须匹配当前保护记录的 `t`。
 77. **后端看 worker 状态里运行中任务的预计结束**：后端看 worker 状态里运行中任务的预计结束（续租与借用的截止判断共用）
    实现：`renew.eta_of`
 78. **借用**：借用（借来、约定时间与对方租期取早、补齐指令、到点提醒、要还、归还；在 `health.link_step` 判掉线且 `fleetops.job_stopped` 确认平台核对作业不在运行时自动走 `finish(gone="stopped")` 归还，不 ssh 目标机，连不上时经 `workerctl.clear_overrides` 删共享盘上的 `overrides.json`，#171）

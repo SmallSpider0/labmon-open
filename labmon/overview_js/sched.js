@@ -2344,9 +2344,9 @@ function renewBtns(h) {
   if (!canOps()) return opsNote();
   const r = h.renew, id = esc(h.id), dis = fops().op?.active ? "disabled" : "", sx = srvForHost(h);
   if (needsKa(sx)) return "";  // 主机页与主机抽屉统一在续租卡里恢复，避免重复按钮。
-  const rb = (act, cls, ic, text, hint = "") => `<button class="btn ${cls}" data-renew="${act}" data-host="${id}" ${dis} ${hint ? tip(hint) : ""}>${ic ? icon(ic) : ""}${text}</button>`;
+  const rb = (act, cls, ic, text, hint = "") => `<button class="btn ${cls}" data-renew="${act}" data-host="${id}" ${act === "release" ? `data-t="${esc(r.t)}"` : ""} ${dis} ${hint ? tip(hint) : ""}>${ic ? icon(ic) : ""}${text}</button>`;
   const pb = (k, cls, ic, text, hint) => `<button class="btn ${cls}" data-fop="rpop" data-kind="${k}" data-id="${id}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
-  if (r?.state === "held") return rb("cancel", "pri", "play", "恢复放行", `${r.why ? r.why + "\n" : ""}撤掉 drain，worker 照常放行排队任务`);
+  if (r?.state === "held") return rb("release", "pri", "play", "恢复放行", `${r.why ? r.why + "\n" : ""}撤掉 drain，worker 照常放行排队任务`);
   const run = (h.status?.running || []).filter(j => !j.hold);     // 暂停占位不等（同 renew.py）
   if (!r) {
     const dh = finiteNum(fops().auto_renew?.drain_h) ?? 2;
@@ -2383,10 +2383,10 @@ function renewCard(h) {
   const body = (recovery ? `<div class="rn">${recovery}</div>` : "") + P.h;
   return `<div class="card"><div class="chd"><b style="display:inline-flex;align-items:center;gap:6px">${icon("cloud")}平台续租</b>${helpTip("scm_renew")}<span class="sm mut">${lease}</span></div>${body}</div>`;
 }
-async function renewAct(act, id) {               // 预备续租、取消预备（续租本身走组内操作）
+async function renewAct(act, id, t) {            // 预备续租、取消预备、恢复放行（续租本身走组内操作）
   delete RERR[id];
   try {
-    const r = await postJSON(`renew/${encodeURIComponent(id)}/${act}`);
+    const r = await postJSON(`renew/${encodeURIComponent(id)}/${act}`, act === "release" ? {t: Number(t)} : {});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     return collectNow(true);

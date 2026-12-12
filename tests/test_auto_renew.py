@@ -433,8 +433,8 @@ class AutoRenewTest(MediumTest):
         R._update(lambda st: st["renewing"].__setitem__("h1", {"t": round(now), "loss": {"fatal": ["j1"], "copy": [], "heal": [], "dirs": ["/tmp/x"]}}))
         R.after("h1", "主机1", now + 7 * 86400, start_worker=lambda h: (0, "ok"), ovr=lambda *a: 0, t=now)
         self.assertEqual(R.wakes(now + 10), [])
-        # 维护者点「恢复放行」（cancel）：此时发出 renew_ready
-        R.cancel("h1", now + 7 * 86400, ovr=lambda *a: 0, t=now + 60)
+        # 维护者点「恢复放行」（release）：此时发出 renew_ready
+        R.release("h1", R.state()["res"]["h1"]["t"], ovr=lambda *a: 0, t=now + 60)
         ws = R.wakes(now + 120)
         self.assertEqual(len(ws), 1)
         self.assertTrue(ws[0]["key"].startswith("renew_ready:h1:"))

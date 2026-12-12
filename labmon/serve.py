@@ -54,7 +54,7 @@
                                                        （带 cats 时 cats 是不分类、同样筛选下各分类的条数，记录页的选项卡用）
     POST /p/<id>/collect    立即采集一次，返回新快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true
     两种 POST 加 async=1 均回 202，页面按返回的 generation 与 target_run 在对应 collect/status.json 查这一轮
-    POST /renew/<主机>/<动作>  预备续租（见 renew.py；管理员、内网入口）：reserve、cancel（取消预备、恢复放行）。
+    POST /renew/<主机>/<动作>  预备续租（见 renew.py；管理员，公网须获许可）：reserve、cancel（取消预备）、release（按 t 恢复放行）。
                             续租本身与组内服务器一样走 POST /fleet/op/renew（ids 里放自用主机），「继续」走 ka
     /fleet/<id>.json        组内服务器一台（/fleet/* 只给管理员）近 7 天的探测曲线（打开这台的详情时取）
     /fleet/person/<名字>.json  人员详情：近 30 天逐日各状态的小时数、实验时利用率，按服务器的统计（打开这人的详情时取）
@@ -3853,6 +3853,11 @@ class Handler(BaseHTTPRequestHandler):
                 msg = R.reserve(hid, e.get("lease_end"))
             elif act == "cancel":
                 msg = R.cancel(hid, e.get("lease_end"))
+            elif act == "release":
+                body = self._body()
+                if body is None:
+                    return
+                msg = R.release(hid, body.get("t"))
             else:
                 return self._json(404, {"error": f"不认识的动作 {act}"})
         except PF.PlatformError as x:

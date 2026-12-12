@@ -231,6 +231,29 @@ module.exports = function register(ctx) {
     ok(!pubHist.includes("已不在清单里"), "在用公共固定机不应误标「已不在清单里」");
     clean(pubHist, "公共固定机人员近 30 天明细");
   });
+  t("overview", "取消预备与恢复放行分别提交，保护标识来自点下的按钮", () => {
+    const C = accCtx(OV, ADMIN_ME, "#/hosts/scm");
+    run(C, `calls = []; fetch = async (url, opt) => {
+      calls.push([url, opt.method, JSON.parse(opt.body)]);
+      return {ok: false, status: 409, json: async () => ({error: "请刷新"})};
+    }`);
+    for (const width of [1440, 375]) {
+      C.innerWidth = width;
+      for (const [state, action] of [["ready", "cancel"], ["held", "release"]]) {
+        run(C, `D = {...D, hosts: D.hosts.map(h => h.id === "srv-a" ? {...h, auto_res: null, renew: {state: "${state}", t: 123.456}} : h)}`);
+        for (const route of ["#/host/srv-a", "#/hosts/scm/srv/srv-a"]) {
+          const html = page(C, route);
+          const btn = html.match(/<button[^>]*data-renew="[^"]+"[^>]*data-host="srv-a"[^>]*>/)?.[0] || "";
+          const dataset = Object.fromEntries([...btn.matchAll(/data-(\w+)="([^"]*)"/g)].map(m => [m[1], m[2]]));
+          ok(dataset.renew === action, route + " " + state + " 按钮动作不符：" + btn);
+          clickOn(C, "[data-renew]", dataset, "button");
+          const req = run(C, "calls.pop()");
+          ok(req?.[0] === "renew/srv-a/" + action && req[1] === "POST", "续租请求路径或方法不符");
+          ok(JSON.stringify(req[2]) === (action === "release" ? '{"t":123.456}' : "{}"), "恢复放行须带对应的保护标识");
+        }
+      }
+    }
+  });
   // 自用主机的抽屉与组内服务器同一套（#58）：节一一对应（借用换成 worker），概况的行同名；按钮按这台能做什么给，续租是主机页那一组（renewBtns）
   t("overview", "自用主机抽屉（#58）：与组内服务器同一套模板；按钮按能力给；三处小问题", () => {
     const secs = h => [...h.matchAll(/<section class="card"[^>]*><div class="chd wrap"><b>([^<]*)<\/b>/g)].map(m => m[1]);

@@ -149,6 +149,7 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("POST", "/fleet/op/dismiss", "admin", True, False, None, True),
             ("POST", "/fleet/probe/s-alice", "admin", True, False, None, True),
             ("POST", "/renew/h1/cancel", "admin", True, False, None, True),
+            ("POST", "/renew/h1/release", "admin", True, False, None, True),
             ("POST", "/sched/weight", "project", True, False, None, False),
             ("POST", "/sched/focus", "project", False, False, "body", False),
             ("POST", "/project/owner", "admin", True, False, None, False),
