@@ -256,6 +256,7 @@ class PagesTest(unittest.TestCase):
     def test_common(self):
         """第 4 批：悬停提示外壳、租期文字、主机短名、车道名、本机存储只在 common.js 一份（源码上两页同一行，行为上各一条）。"""
         self._group("common")
+        self._group("collect")
 
     def test_mobile_layout_and_overflow_guards(self):
         """移动端防溢出与首屏优先级回归（Issue #354）：全局 overflow-x: clip、.rchip 截断、所有表格包裹 .scroll、核心表格卡片化与主机表首屏顺序。"""

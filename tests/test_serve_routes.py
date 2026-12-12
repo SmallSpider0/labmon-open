@@ -156,6 +156,8 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("POST", "/project/compute", "project", False, False, "body", False),
             ("POST", "/reg/move", "project", False, False, "reg", False),
             ("POST", "/reg/rm", "project", False, False, "reg", False),
+            ("GET", "/p/p-alice/collect/status.json", "project", False, False, "path", False),
+            ("GET", "/collect/status.json", ("project", "deploy"), True, False, None, False),
             ("POST", "/p/p-alice/collect", "project", False, False, "path", False),
             ("POST", "/collect", ("project", "deploy"), True, False, None, False),
             ("PUT", "/api/hosts/external/h1", "project", False, False, "ext_host", False),
@@ -269,6 +271,16 @@ class ServeGetMatrixTest(MediumTest):
             self.addCleanup(s.server_close)
             self.addCleanup(s.shutdown)
 
+    def _collect_status_rows(self):
+        rows = []
+        for path, collector, wants in (
+            ("/collect", self.srv.overview, {"anon": 401, "alice": 403, "admin_ro": 403, "admin": 200}),
+            ("/p/p-alice/collect", self.srv.projects["p-alice"], {"anon": 401, "alice": 200, "bob": 403, "alice_ro": 403, "admin": 200}),
+        ):
+            data = collector.collect_async(False)
+            rows.append((f'{path}/status.json?target_run={data["target_run"]}&generation={data["generation"]}', wants))
+        return rows
+
     def _lan_matrix_rows(self) -> list[tuple[str, dict[str, int]]]:
         return [
             # 开放路由
@@ -347,7 +359,7 @@ class ServeGetMatrixTest(MediumTest):
         with mock.patch.object(S.FV, "detail", return_value={"id": "s-alice", "series": []}), \
              mock.patch.object(S.FV, "person", return_value={"name": "OWNER", "days": []}), \
              mock.patch.object(S.FB, "preview", return_value={"kind": "open", "ok": True}):
-            for path, expects in self._lan_matrix_rows():
+            for path, expects in self._lan_matrix_rows() + self._collect_status_rows():
                 for role, want in expects.items():
                     with self.subTest(entry="lan", path=path, role=role):
                         st, _, _ = _http_req(self.lan_port, path, tok=self.toks[role])
@@ -370,7 +382,7 @@ class ServeGetMatrixTest(MediumTest):
             ("/", {"anon": 302, "alice": 200, "admin": 200, "admin_ops": 200}),
         ]
         with mock.patch.object(S.FV, "detail", return_value={"id": "s-alice", "series": []}):
-            for path, expects in rows:
+            for path, expects in rows + self._collect_status_rows():
                 for role, want in expects.items():
                     with self.subTest(entry="public", path=path, role=role):
                         st, _, _ = _http_req(self.pub_port, path, tok=self.toks[role])

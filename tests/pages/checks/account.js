@@ -297,32 +297,7 @@ module.exports = function register(ctx) {
     const A = accCtx(OVU, OWNER_ME); ok(!page(A, "#/").includes("开始使用"), "分配了主机仍有开始使用");
   });
 
-  ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
-    const U = accCtx(OVU, OWNER_ME, "#/me");
-    run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
-      return Promise.resolve({ok: true, json: async () => ME}); };`);
-    await run(U, 'accAct("pushtest")');
-    ok(JSON.stringify(run(U, "SF")) === JSON.stringify([["api/push/test", {}]]), "试推接口写错");
-    const A = accCtx(OV, ADMIN_ME, "#/admin/users");
-    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...USERS, hosts: [{id: "srv-a", label: "A"}]})}; SF = [];
-      fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
-        return Promise.resolve({ok: true, json: async () => u === "overview.json" || u.startsWith("collect") ? D : ACC.users}); };`);
-    page(A, "#/admin/users/amy");
-    await run(A, 'accAct("hosts", {n:"amy"})');
-    has(run(A, 'directoryDrawer(route().drw)'), 'data-achost="srv-a"');
-    run(A, 'POP.sel.add("srv-a")');
-    await run(A, 'accAct("hostsgo", {n:"amy"})');
-    page(A, "#/p/proj-a/manage");
-    await run(A, 'pjAct("owner", "proj-a")');
-    has(run(A, 'projDrawer("proj-a")'), 'data-owner');
-    run(A, 'POP.owner = "bob"');
-    await run(A, 'pjAct("ownergo", "proj-a")');
-    const posts = run(A, "SF").filter(([u]) => !u.startsWith("collect"));
-    ok(JSON.stringify(posts) === JSON.stringify([
-      ["api/users/hosts", {name: "amy", hosts: ["srv-a"]}],
-      ["project/owner", {project: "proj-a", owner: "bob"}]
-    ]), "授权接口写错：" + JSON.stringify(posts));
-  });
+  registerAccountActions(ctx);
 
   t("auth", "获准管理员公网显示平台操作", () => {
     const A = accCtx(OV, {...PUB_ME, ops: true});
@@ -1886,3 +1861,34 @@ module.exports = function register(ctx) {
     ok(el(L, "pw").value === "" && el(L, "msg").textContent.includes("已过期"), "setup_expired 应清口令并显示过期提示");
   });
 };
+
+function registerAccountActions(ctx) {
+  const {ok, ta, has, OV, OVU, run, ADMIN_ME, page, OWNER_ME, USERS, accCtx} = ctx;
+  ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
+    const U = accCtx(OVU, OWNER_ME, "#/me");
+    run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
+      return Promise.resolve({ok: true, json: async () => ME}); };`);
+    await run(U, 'accAct("pushtest")');
+    ok(JSON.stringify(run(U, "SF")) === JSON.stringify([["api/push/test", {}]]), "试推接口写错");
+    const A = accCtx(OV, ADMIN_ME, "#/admin/users");
+    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...USERS, hosts: [{id: "srv-a", label: "A"}]})}; SF = [];
+      fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
+        if (u.startsWith("collect?")) return Promise.resolve({ok: true, status: 202, json: async () => ({state: "done"})});
+        return Promise.resolve({ok: true, json: async () => u === "overview.json" ? D : ACC.users}); };`);
+    page(A, "#/admin/users/amy");
+    await run(A, 'accAct("hosts", {n:"amy"})');
+    has(run(A, 'directoryDrawer(route().drw)'), 'data-achost="srv-a"');
+    run(A, 'POP.sel.add("srv-a")');
+    await run(A, 'accAct("hostsgo", {n:"amy"})');
+    page(A, "#/p/proj-a/manage");
+    await run(A, 'pjAct("owner", "proj-a")');
+    has(run(A, 'projDrawer("proj-a")'), 'data-owner');
+    run(A, 'POP.owner = "bob"');
+    await run(A, 'pjAct("ownergo", "proj-a")');
+    const posts = run(A, "SF").filter(([u]) => !u.startsWith("collect"));
+    ok(JSON.stringify(posts) === JSON.stringify([
+      ["api/users/hosts", {name: "amy", hosts: ["srv-a"]}],
+      ["project/owner", {project: "proj-a", owner: "bob"}]
+    ]), "授权接口写错：" + JSON.stringify(posts));
+  });
+}

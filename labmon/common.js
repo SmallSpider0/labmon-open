@@ -202,30 +202,22 @@ const NET_SAY = {down: "", poll: "，几秒后自动重试", write: "：这一�
                  gave: `：自动重试了 ${NET_WAIT.length} 次还没连上，过一会再试`};
 const netText = (how = "down") => "看板服务连不上，可能正在重启" + NET_SAY[how];
 let UI_WRITES = 0;                         // 在途非 GET/HEAD 写请求计数（防自动刷新打断写提交，#559）
-async function api(url, opt = {}, {retry = false, onWait, json = false, timeoutMs = 0} = {}) {
+const apiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function api(url, opt = {}, {retry = false, onWait, json = false, signal, delay = apiDelay} = {}) {
   const isWrite = !!opt?.method && !/^(GET|HEAD)$/i.test(opt.method);
   if (isWrite) UI_WRITES++;
   let r;
   try {
     for (let i = 0; ; i++) {
-      let ac = null, tid = 0;
       try {
-        let reqOpt = opt;
-        if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
-          ac = new AbortController();
-          tid = setTimeout(() => ac.abort(), timeoutMs);
-          reqOpt = {...opt, signal: ac.signal};
-        }
-        r = await fetch(url, reqOpt);
-        clearTimeout(tid);
+        r = await fetch(url, signal ? {...opt, signal} : opt);
         break;
       } catch (e) {
-        clearTimeout(tid);
-        if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
+        if (signal?.aborted) throw e;
         if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
         if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
         onWait?.(i);
-        await new Promise(r => setTimeout(r, NET_WAIT[i] * 1000));
+        await delay(NET_WAIT[i] * 1000);
       }
     }
     if (!json) return r;
@@ -252,7 +244,7 @@ function pollNet(e, again) {
   }
   return netText("poll");
 }
-// 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；手动立即采集后调 etagClear 清除旧标记
+// 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；立即采集完成也走同一条条件请求
 const ETAGS = {};
 async function etagFetch(url, key = url, how) {
   const headers = ETAGS[key] ? {"If-None-Match": ETAGS[key]} : undefined;
@@ -269,7 +261,7 @@ function etagClear(key) {
   if (key == null) { for (const k of Object.keys(ETAGS)) delete ETAGS[k]; }
   else delete ETAGS[key];
 }
-// 后台标签页或隐藏 iframe 暂停定时轮询，切回前台/可见时立即补拉并恢复（#460、#519，工作台与项目页共用）；不干扰在途平台操作轮询与手动立即采集
+// 后台标签页或隐藏 iframe 暂停定时轮询，切回前台/可见时立即补拉并恢复（#460、#519，工作台与项目页共用）；平台操作进度另行轮询
 function visPoll(fn, ms, isActive) {
   let tid = 0;
   const active = () => !document.hidden && (!isActive || isActive());
@@ -290,6 +282,88 @@ const offBadge = (off, tail = "") => off ? `<span class="sm" style="color:var(--
    how 传给 api：只有做两遍也没事的（立即采集、立即探测）才带 {retry: true} ---------- */
 const postJSON = (url, body = {}, how) => api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}, how);
 const sendJSON = (method, url, body = {}, how) => api(url, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}, how);
+
+// 两页各自跟踪一轮。点击去重，配置写入后的显式 true/false 则重新选轮，避免漏掉后一次变更。
+let COLLECT_CTL = null;
+function stopAsyncCollect() { COLLECT_CTL?.abort(); }
+window.addEventListener("pagehide", stopAsyncCollect);
+
+// 轮询与断线重试串行共用一个等待。标签隐藏时保留在途请求，只按前台时间累计超时。
+function collectDelay(ctl) {
+  const {signal} = ctl;
+  let timer, timeout, resume, since, remaining = 120000;
+  function wake() {
+    clearTimeout(timer);
+    resume?.();
+    resume = null;
+  }
+  function visibility() {
+    if (signal.aborted) return;
+    if (document.hidden) {
+      clearTimeout(timer);
+      clearTimeout(timeout);
+      if (since != null) remaining -= Date.now() - since;
+      since = null;
+    } else if (since == null) {
+      since = Date.now();
+      timeout = setTimeout(() => {
+        OFFLINE = "等待采集超时，页面会自动刷新";
+        ctl.abort();
+      }, remaining);
+      wake();
+    }
+  }
+  document.addEventListener("visibilitychange", visibility, {signal});
+  signal.addEventListener("abort", () => { clearTimeout(timeout); wake(); }, {once: true});
+  visibility();
+  return async ms => {
+    await new Promise(resolve => {
+      resume = resolve;
+      if (!document.hidden) timer = setTimeout(wake, ms);
+    });
+    if (signal.aborted) throw new Error("aborted");
+  };
+}
+
+async function triggerAsyncCollect(fresh, repaint, refresh) {
+  if (!LIVE || (BUSY && fresh === undefined)) return;
+  stopAsyncCollect();
+  const ctl = new AbortController(), {signal} = ctl;
+  COLLECT_CTL = ctl;
+  const delay = collectDelay(ctl);
+  signal.addEventListener("abort", () => {
+    if (COLLECT_CTL === ctl) {
+      COLLECT_CTL = null; BUSY = false; repaint();
+    }
+  }, {once: true});
+  BUSY = true; OFFLINE = null; repaint();
+  const how = {signal, delay, retry: true, onWait: () => { OFFLINE = netText("poll"); repaint(); }};
+  try {
+    let res = await postJSON("collect?async=1" + (fresh ? "&fresh=1" : ""), {}, how);
+    while (!signal.aborted) {
+      const {status} = res;
+      if (status === 401) throw new Error("登录已过期，请刷新重新登录");
+      if (status === 403) throw new Error("无权采集，请检查账号和项目权限");
+      const body = await res.json().catch(() => null);
+      if (signal.aborted) return;
+      if (status === 409 && body?.standby) throw new Error("已切换为备用，请到主看板采集");
+      if (status === 404) throw new Error(body?.error || "项目已移除或不可见");
+      if (!res.ok) throw new Error("HTTP " + status);
+      if (body?.state === "error") throw new Error(body?.error || "采集出错，请稍后重试");
+      if (body?.state === "done") return await refresh(signal);
+      if (body?.state !== "collecting") throw new Error("无法确认采集状态，请刷新页面");
+      if (OFFLINE) { OFFLINE = null; repaint(); }
+      if (body?.target_run == null || !body?.generation) throw new Error("无法确认采集状态，请刷新页面");
+      const query = new URLSearchParams({target_run: body.target_run, generation: body.generation});
+      await delay(1500);
+      res = await api("collect/status.json?" + query, {cache: "no-store"}, how);
+    }
+  } catch (e) {
+    if (!signal.aborted) OFFLINE = "立即采集失败：" + (e.message || e);
+  } finally {
+    ctl.abort();
+  }
+}
 
 /* ---------- 看板账号（#160）：ME 是看板服务发页面时填进来的“我是谁”（users.me，与 /api/me 同一份）；file:// 打开的、离线预览没填的是 null（只读）。
    canOps：平台操作（续租、关机、换人、开机、借卡、保活守护、探测、人员、共享盘归属：管理员、入口获准）；

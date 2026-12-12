@@ -733,13 +733,13 @@ function syncAvatarFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
   }
 }
-async function poll() {
-  if (TL.d) return;                                       // 正拖着时间线：这次不刷新
+async function poll(signal) {
+  if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null), avatars = JSON.stringify(D.avatars ?? null);
   let unchanged = false;
   try {
-    const res = await etagFetch("overview.json");
+    const res = await etagFetch("overview.json", "overview.json", {signal});
     OFFLINE = pollNet(null);
     if (res.notModified) {
       unchanged = true;
@@ -764,7 +764,7 @@ async function poll() {
       syncAvatarFromSnap();
       if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
-  } catch (e) { OFFLINE = pollNet(e, poll); }
+  } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
   mePushRefreshIfDue();
   if (unchanged) {
     if (OFFLINE !== was || PENDING) render(false);
@@ -773,32 +773,20 @@ async function poll() {
   if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
-async function collectNow(fresh = false) {
+async function collectNow(fresh) {
+  // 嵌入项目与工作台各自完成就刷新，普通用户只触发自己的项目。
+  if (FRAME && canWrite(FRAME)) {
+    try { frameWin()?.collectNow?.(fresh); } catch (e) {}
+  }
   if (!canWrite()) {
-    if (canWrite(FRAME)) frameWin()?.collectNow?.();
     if (fresh) await poll();
     return;
   }
-  BUSY = true; render(false);
-  // 在项目页上：工作台与项目各自完成后立即更新，不互相死等（#519）
-  try { frameWin()?.collectNow?.(); } catch (e) {}
-  try {
-    const wait = () => { OFFLINE = netText("poll"); render(false); };           // 立即采集做两遍也没事：连不上自动重试，等的时候顶栏说一句
-    const r = await postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, timeoutMs: 50000, onWait: wait});
-    if (r.status === 504) {
-      const j = await r.json().catch(() => ({}));
-      OFFLINE = j.error || "后台仍在采集，页面将自动刷新";
-    } else if (!r.ok) {
-      throw new Error("HTTP " + r.status);
-    } else {
-      D = await r.json(); OFFLINE = null; etagClear("overview.json");
-      OCC_FULL.errGen = null; DISK_DET.errGen = null;
-      for (const v of Object.values(HSER)) v.errGen = null;
-      syncColabFromSnap();
-      syncAvatarFromSnap();
-    }
-  } catch (e) { OFFLINE = e?.timeout ? e.message : "立即采集失败：" + (e.message || e); }
-  BUSY = false; render(false);
+  return triggerAsyncCollect(fresh, () => render(false), signal => {
+    OCC_FULL.errGen = null; DISK_DET.errGen = null;
+    for (const v of Object.values(HSER)) v.errGen = null;
+    return poll(signal);
+  });
 }
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
