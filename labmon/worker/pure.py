@@ -1200,11 +1200,12 @@ def dep_keys(src, project=None):
     return out
 
 
-def clean_dep_pairs(ds):
+def clean_dep_pairs(ds, *, strict=False):
     """清洗单个任务的依赖对列表为 [[str(p), str(n)], ...]（唯一实现，忽略非法或空项）。"""
     if not isinstance(ds, (list, tuple)):
         return []
-    return [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+    return [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]
+            and (not strict or (isinstance(x[0], str) and isinstance(x[1], str)))]
 
 
 def _clean_dep_map(raw):
@@ -1607,6 +1608,73 @@ def after_closure(parsed, project, roots, done=()):
 
 def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+# 混版期冻结 shared_room.jobs 的列顺序和线上的值类型，旧 worker 按位置解包。
+ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")
+
+
+def encode_room_job(job):
+    return [job[k] for k in ROOM_JOB]
+
+
+def _room_num(v):
+    try:
+        return _num(float(v) if isinstance(v, str) else v)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _room_index(v):
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
+    if isinstance(v, str) and v.isdecimal():
+        try:
+            return int(v)
+        except ValueError:  # 超过解释器的整数字符串长度上限
+            return None
+    # 从 2**53 起，相邻整数可能已经舍入成同一个浮点数。
+    if isinstance(v, float) and 0 <= v < 2**53 and v.is_integer():
+        return int(v)
+    return None
+
+
+def decode_room_job(row):
+    """只取已知字段。没有任务名的行不可关联，其余字段按旧摘要缺省值还原。"""
+    if isinstance(row, (list, tuple)):
+        # 最后受支持的旧生产者和旧备份恢复窗口均退出后可删。
+        row = dict(zip(ROOM_JOB, row))
+    if not isinstance(row, dict) or not _ne_str(row.get("name")):
+        return None
+    by_gpu = {}
+    values = row.get("vram")
+    if isinstance(row.get("gpus"), (list, tuple)):
+        for i, raw in enumerate(row["gpus"]):
+            gpu = _room_index(raw)
+            if gpu is not None:
+                mb = values[i] if isinstance(values, (list, tuple)) and i < len(values) else None
+                by_gpu[gpu] = max(by_gpu.get(gpu, 0.0), _room_num(mb) or 0.0)
+    ngpu = _room_index(row.get("ngpu"))
+    hold = row.get("hold") in (1, "1", "true")
+    excl = row.get("excl")
+    return dict(t0=_room_num(row.get("t0")), t1=_room_num(row.get("t1")), name=row["name"],
+                gpus=list(by_gpu), vram=list(by_gpu.values()), ram=max(0.0, _room_num(row.get("ram")) or 0.0),
+                cpu=max(0.0, _room_num(row.get("cpu")) or 0.0),
+                ngpu=0 if hold else len(by_gpu) if ngpu is None else ngpu,
+                excl=excl if excl in ("gpu", "host") else None, tag=_ne_str(row.get("tag")),
+                hold=int(hold), idle=int(row.get("idle") in (1, "1", "true")),
+                wait=clean_dep_pairs(row.get("wait"), strict=True))
+
+
+def decode_room_jobs(rows, limit=None):
+    """按原行号截取并返回有效行，保留 proj、est_t1、priv.ri 等引用的下标。"""
+    if isinstance(rows, (list, tuple)):
+        for i, row in enumerate(rows):
+            if limit is not None and i >= limit:
+                break
+            job = decode_room_job(row)
+            if job is not None:
+                yield i, job
 
 
 def encode_deps_board(jobs, lanes, t, *, skew_s=0, ref_keys=(), refresh_bucket=None, max_jobs=DEPS_BOARD_MAX):
