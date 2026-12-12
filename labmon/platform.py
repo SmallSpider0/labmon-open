@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .config import fmt_time, host_ssh_key
 from .state import write_atomic
@@ -375,22 +375,42 @@ JOB_PAGE_SIZE = 50
 
 
 class JobPage(list[dict]):
-    """保留第一页的完整性，调用方过滤作业前先核对分页证据。"""
+    """保留分页证据。单独的后续页永远不能作为完整列表。"""
 
-    def __init__(self, data: dict) -> None:
-        rows = data.get("workManageVOList", data.get("list"))
+    def __init__(self, data: dict, page_num: int = 1) -> None:
+        page = data.get("page")
+        nested = page if isinstance(page, dict) else {}
+        rows = data.get("workManageVOList", data.get("list", nested.get("workManageVOList", nested.get("list"))))
         super().__init__(rows if isinstance(rows, list) else [])
-        total, pages = data.get("total"), data.get("pages")
         try:
-            self.truncated = (not isinstance(rows, list) or int(pages or 0) > 1 or
-                              (len(self) >= JOB_PAGE_SIZE if total in (None, "") else int(total) != len(self)))
+            totals = _page_values("total", data, nested)
+            pages = _page_values("pages", data, nested)
+            numbers = _page_values("pageNum", data, nested)
+            self.truncated = (page_num != 1 or not isinstance(rows, list) or bool(numbers - {1})
+                              or bool(totals - {len(self)}) or bool(pages - ({1} if self else {0, 1}))
+                              or (not totals and len(self) >= JOB_PAGE_SIZE))
         except (ValueError, TypeError, OverflowError):
             self.truncated = True
+
+
+def _page_values(key: str, *data: dict) -> set[int]:
+    return {int(d[key]) for d in data if d.get(key) not in (None, "")}
 
 
 def jobs_truncated(rows: list[dict]) -> bool:
     """没有分页信息的普通列表，满页时无法证明已经列全。"""
     return getattr(rows, "truncated", len(rows) >= JOB_PAGE_SIZE)
+
+
+def job_id(row: dict) -> str | None:
+    """平台作业 id 在列表和本地缓存中可为数字或字符串。"""
+    jid = row.get("id")
+    return None if jid in (None, "") else str(jid)
+
+
+def unique_jobs(rows: Iterable[dict]) -> list[dict]:
+    """同一作业保留最后读到的一行，缺 id 的行各自保留。"""
+    return list({job_id(row) or i: row for i, row in enumerate(rows)}.values())
 
 
 class Client:
@@ -463,10 +483,11 @@ class Client:
         if not self.token:
             raise PlatformError("登录返回里没有令牌")
 
-    def jobs(self, task_name: str = "") -> JobPage:
-        """作业列表第一页（50 条）；task_name 非空时按作业名查，像在网页上搜名字。"""
-        d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": JOB_PAGE_SIZE}, "poolName": "", "taskName": task_name})
-        return JobPage(d or {})
+    def jobs(self, task_name: str = "", *, page_num: int = 1) -> JobPage:
+        """按页查作业，每页 50 条。需要补页的调用方负责控制请求间隔。"""
+        d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": page_num, "pageSize": JOB_PAGE_SIZE},
+                                                "poolName": "", "taskName": task_name})
+        return JobPage(d or {}, page_num)
 
     def roles(self, jid: str | int) -> list[dict]:
         return (self.call("GET", f"/workManage/getWorkTaskInfo/{jid}") or {}).get("workTaskRoleVOList") or []
@@ -523,6 +544,10 @@ def clone_port_ok(c: dict, port: str | int) -> bool:
 
 
 def roles_port_ok(roles: list[dict], port: str | int) -> bool:
+    return str(port) in roles_ssh_ports(roles)
+
+
+def roles_ssh_ports(roles: list[dict]) -> set[str]:
     def pm(r: dict[str, Any]) -> dict[str, str | int]:
         m = r.get("portMap") or {}
         if isinstance(m, str):
@@ -531,4 +556,4 @@ def roles_port_ok(roles: list[dict], port: str | int) -> bool:
             except ValueError:
                 m = {}
         return m
-    return any(str(pm(r).get("22")) == str(port) for r in roles)
+    return {str(port) for r in roles if (port := pm(r).get("22")) not in (None, "")}

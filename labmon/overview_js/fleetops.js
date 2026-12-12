@@ -684,7 +684,7 @@ function syncLine() {
     else sessHtml = ` · 未登录平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
   }
   const pfTs = safeTs(pf?.t), poolsTs = safeTs(o.pools_t);
-  return `<span class="sm mut">${pf && pfTs ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的` : "")}>${pfTs} 核对</span>${bad ? ` · <span style="color:var(--bad)">${bad} 处对不上</span>` : " · 都对得上"}` : "还没与平台核对过"}${sessHtml}</span>`;
+  return `<span class="sm mut">${pf && pfTs ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的` : "")}>${pfTs} 核对</span>${bad ? ` · <span style="color:var(--bad)">${bad} 条核对提示</span>` : " · 都对得上"}` : "还没与平台核对过"}${sessHtml}</span>`;
 }
 // 组内统一「自动运维」模块（#338）：整合保活守护（POST /fleet/op/guard）、自动续租与平台异常停机自动拉起（POST /fleet/op/auto_config）
 let GDERR = null, GDPEND = {}, GDDRAFT = null;           // GDPEND：拨了还没存好的开关（id → 开或关）；GDDRAFT：守护时间草稿 {idle_min, watch_min, busy, err, msg}
@@ -1152,6 +1152,6 @@ function unlistedCard() {
       <td class="r nw">${act}</td>
     </tr>`;
   };
-  return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>平台未登记运行中作业</b><span class="sm mut">上次核对 ${pf?.t ? ts(pf.t) : "—"}，共 ${rows.length} 个未在看板登记；仅本人自有作业可一键纳管（限内网管理员）</span></div>
+  return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>平台未登记运行中作业</b><span class="sm mut">上次核对 ${pf?.t ? ts(pf.t) : "—"}，已查到 ${rows.length} 个未在看板登记；仅本人自有作业可一键纳管（限内网管理员）</span></div>
     ${feedback}<div class="scroll"><table class="utbl"><tr><th>作业</th><th>资源池</th><th>连接与配置</th><th class="r">操作</th></tr>${rows.map(tr).join("")}</table></div></div>`;
 }

@@ -113,17 +113,137 @@ class FleetSafetyTest(SmallTest):
                 FO.stop_job(FO._Run(0), self.cli, "b", {"id": "old"}, "BB", 0, 0)
         self.assertFalse(FO.op()["servers"]["b"].get("stopped"))
 
-    def test_sync_rechecks_even_visible_job_on_truncated_page(self) -> None:
+    def test_sync_matches_visible_job_on_truncated_page(self) -> None:
         s = self.cfg["servers"][0]
         row = {"taskName": "BB", "poolName": "P", "id": "old", "runningCount": 1}
         self.call.return_value = {"workManageVOList": [row], "total": 51}
         with patch.object(self.cli, "roles", return_value=[{"portMap": {"22": 15002}}]) as roles:
             job, _, why, stopped = FO._find_job(self.cli, self.cli.jobs(), s, lambda: None)
-            self.assertIsNone(job)
-            self.assertFalse(stopped)
-            self.assertIn("截断", why)
-            roles.assert_not_called()
-            self.assertEqual(self.call.call_args.args[2]["taskName"], "BB")
+            self.assertEqual((job, why, stopped), (row, None, False))
+            roles.assert_called_once_with("old")
+            self.call.assert_called_once()
+
+    def test_nested_pagination_preserves_quota_evidence(self) -> None:
+        rows = [{"id": i} for i in range(50)]
+        for data, expected in (
+            ({"workManageVOList": rows, "page": {"total": "50"}}, False),
+            ({"page": {"list": rows, "total": 50, "pages": 1}}, False),
+            ({"page": {"list": rows, "pages": 1}}, True),
+            ({"workManageVOList": rows[:1], "page": {"total": 51}}, True),
+            ({"workManageVOList": rows, "total": 50, "page": {"pages": 2}}, True),
+            ({"workManageVOList": rows, "total": 51, "page": {"total": 50}}, True),
+        ):
+            with self.subTest(data=data):
+                self.call.return_value = data
+                jobs = self.cli.jobs()
+                self.assertEqual(len(jobs), len(data.get("workManageVOList", rows)))
+                self.assertEqual(jobs.truncated, expected)
+                if expected:
+                    with self.assertRaisesRegex(P.PlatformError, "截断"):
+                        FO._quota(jobs, self.cfg, "P")
+
+    def test_sync_reads_one_more_named_page_when_no_port_hit(self) -> None:
+        s = self.cfg["servers"][0]
+        hist = [{"taskName": "BB", "poolName": "P", "id": f"past-{i}"} for i in range(50)]
+        row = dict(hist[0], id="live", runningCount=1)
+        self.call.side_effect = [{"workManageVOList": hist, "total": 101},
+                                 {"workManageVOList": [row], "total": 101}]
+        human = Mock()
+        with patch.object(self.cli, "roles", return_value=[{"portMap": {"22": 15002}}]) as roles:
+            job, _, why, stopped = FO._find_job(self.cli, [], s, human)
+        self.assertEqual((job, why, stopped), (row, None, False))
+        self.assertEqual([(c.args[2]["taskName"], c.args[2]["pageReq"]["pageNum"])
+                          for c in self.call.call_args_list], [("BB", 1), ("BB", 2)])
+        self.assertEqual(human.call_count, 3)
+        roles.assert_called_once_with("live")
+
+    def test_sync_accepts_named_page_hit_without_reading_history(self) -> None:
+        s = self.cfg["servers"][0]
+        row = {"id": "live", "taskName": "BB", "poolName": "P", "runningCount": 1}
+        history = [dict(row, id=f"past-{i}", runningCount=0) for i in range(49)]
+        self.call.return_value = {"workManageVOList": [*history, row], "total": 251}
+        with patch.object(self.cli, "roles", return_value=[{"portMap": {"22": 15002}}]) as roles:
+            job, _, why, stopped = FO._find_job(self.cli, [], s, lambda: None)
+        self.assertEqual((job, why, stopped), (row, None, False))
+        self.call.assert_called_once()
+        roles.assert_called_once_with("live")
+
+    def test_sync_bounds_named_pages_and_does_not_infer_stopped(self) -> None:
+        s = self.cfg["servers"][0]
+        hist = [{"taskName": "BB", "poolName": "P", "id": f"past-{i}"} for i in range(50)]
+        self.call.side_effect = [{"workManageVOList": hist, "total": 51},
+                                 {"workManageVOList": [dict(hist[0], id="old")], "total": 51}]
+        with patch.object(self.cli, "roles") as roles:
+            job, _, why, stopped = FO._find_job(self.cli, [], s, lambda: None)
+        self.assertIsNone(job)
+        self.assertIn("截断", why)
+        self.assertFalse(stopped)
+        self.assertEqual(self.call.call_count, 2)
+        roles.assert_not_called()
+
+    def test_sync_does_not_choose_between_two_visible_port_matches(self) -> None:
+        s = self.cfg["servers"][0]
+        row = {"id": "one", "taskName": "BB", "poolName": "P", "runningCount": 1}
+        with patch.object(self.cli, "roles", return_value=[{"portMap": {"22": 15002}}]):
+            found, _, why, stopped = FO._find_job(self.cli, [row, dict(row, id="two")], s, lambda: None)
+        self.assertIsNone(found)
+        self.assertIn("多个作业", why)
+        self.assertFalse(stopped)
+
+    def _sync(self) -> dict:
+        save_json(F.state_file("op.json"), {"kind": "sync", "steps": []})
+        with patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}):
+            FO.run_sync(self.cfg, self.cli, pace=0)
+        self.assertIsNone(FO.op().get("error"))
+        return FO.platform_state()
+
+    def test_sync_does_not_offer_truncated_slot_as_unlisted(self) -> None:
+        self.cfg.update(public_max=4, private_pools=[])
+        row = {"id": "job-b", "taskName": "BB", "poolName": "P", "runningCount": 1}
+        other = dict(row, id="extra", taskName="alice-extra", poolName="pool-pub")
+        different_pool = dict(row, id="job-c", poolName="pool-pub")
+        first = {"workManageVOList": [row, other, different_pool], "total": 101}
+        named = {"workManageVOList": [row], "total": 101}
+        pages = {"": first, "BB": named, "AA": {"workManageVOList": []}}
+        self.call.side_effect = lambda method, path, body=None: (
+            pages[body["taskName"]] if body["pageReq"]["pageNum"] == 1 else {"workManageVOList": [], "total": 101})
+        with patch.object(self.cli, "roles", return_value=[]) as roles, \
+                patch.object(FO.FB, "own_candidate_people", return_value=["BB"]):
+            plat = self._sync()
+        self.assertEqual([x["id"] for x in plat["running"]], ["extra", "job-c"])
+        self.assertTrue(any("（b）" in x and "截断" in x for x in plat["issues"]))
+        self.assertEqual(sum("看板没登记" in x for x in plat["issues"]), 2)
+        self.assertTrue(any("统计可能不全" in x for x in plat["issues"]))
+        self.assertNotIn("b", plat["stopped"])
+        self.assertNotIn("b", FO.boot())
+        self.assertEqual(sum(c.args == ("job-b",) for c in roles.call_args_list), 1)
+
+    def test_sync_reports_port_mismatch_and_one_row_per_job(self) -> None:
+        self.cfg.update(public_max=2, private_pools=[])
+        row = {"id": "job-b", "taskName": "BB", "poolName": "P", "runningCount": 1, "unusedTime": "6s"}
+        other = dict(row, id="extra", taskName="alice-extra")
+        rows = [row, dict(row, unusedTime="5s"), other]
+        self.call.side_effect = lambda method, path, body=None: {
+            "workManageVOList": [] if body["taskName"] == "AA" else rows,
+        }
+        with patch.object(self.cli, "roles", return_value=[{"portMap": {"22": 15003}}]) as roles:
+            plat = self._sync()
+        self.assertEqual([(x["id"], x["left"]) for x in plat["running"]], [("job-b", "5s"), ("extra", "6s")])
+        self.assertTrue(any("端口映射" in x for x in plat["issues"]))
+        self.assertEqual(sum("看板没登记" in x for x in plat["issues"]), 2)
+        self.assertFalse(any("超" in x or "截断" in x for x in plat["issues"]))
+        roles.assert_called_once_with("job-b")
+
+    def test_reconcile_and_quota_count_latest_row_once(self) -> None:
+        self.cfg.update(public_max=4, private_pools=[])
+        row = {"id": "job-b", "taskName": "BB", "poolName": "P", "runningCount": 1, "gpuTotal": 1}
+        running = [row, dict(row, gpuTotal=2, unusedTime="5s"),
+                   dict(row, id=None), dict(row, id="")]
+        rec = FO.reconcile(self.cfg, FO.FB.slots(self.cfg), running, {"b": (row, {})}, {}, {})
+        self.assertEqual((rec["pools"], rec["public"]), ({"P": 4}, 4))
+        self.assertEqual([(x["id"], x["left"]) for x in rec["rows"]], [("job-b", "5s"), (None, None), ("", None)])
+        self.assertFalse(any("超" in x for x in rec["issues"]))
+        self.assertEqual(FO._quota(running, self.cfg, "P")[0], 4)
 
     def test_truncated_after_submission_cannot_identify_new_job(self) -> None:
         row = {"id": "new", "taskName": "AA", "poolName": "P", "runningCount": 1}

@@ -26,6 +26,8 @@
 `POST /api/workManage/list`，请求体 `{"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": ""}`（看板按名字查时 `taskName` 填作业名）。
 `data.workManageVOList` 每行：`id`、`taskName`、`poolName`、`createTime`、`runningCount`、`waitingCount`、`totalCount`、`unusedTime`（剩余时长，如 `6d 13m 38s`；停止后为“无限期”）。列表行本身不含失败计数、作业状态码或错误原因。
 
+核对会读取顶层和 `page` 内的分页信息。缺少 `total` 的满页仍视为可能截断。按名核对只在满页且尚未命中端口时补读第 2 页，每次请求之间保留拟人间隔。新增用卡的配额预检、认定旧作业已停和识别新提交的作业仍要求其列表查询完整。
+
 `GET /api/workManage/getWorkTaskInfo/<id>` → `data.workTaskRoleVOList[]` 每个角色有 `ipAddress`（192.0.2.29）、`portMap`（`{"22": "15155"}`）、
 `containerId`、`status`、`remark`（运行正常时如“容器正在运行”，失败时附带平台异常说明原文）。其中 `status` 为数字枚举（字符串或整数均可能）：
 `"0"` 创建中、`"1"` 运行中、`"2"` 成功/已结束、`"3"` 失败、`"4"` 暂停、`"5"` 停止、`"6"` 等待/排队。
