@@ -953,6 +953,39 @@ def _deps_board_payload(
     return payload
 
 
+def _worker_sched_limits(h: dict, sh: dict, *, standalone: bool, is_eph: bool) -> None:
+    """补齐单机调度配置里的资源限制与租期截止时间。"""
+    for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
+        if h.get(k) is not None:
+            sh[k] = h[k]
+    # 独立主机或配置了 cpu_quota/mem_quota_gb/vram_quota_gb 时显式下发（清空为 null 也能覆盖启动环境变量）
+    if standalone or h.get("cpu_quota") is not None:
+        sh["cpu_quota"] = h.get("cpu_quota")
+    if standalone or h.get("mem_quota_gb") is not None:
+        sh["mem_quota_gb"] = h.get("mem_quota_gb")
+    if standalone or h.get("vram_quota_gb") is not None:
+        sh["vram_quota_gb"] = h.get("vram_quota_gb")
+    # 独立主机或显式配置了 allow_shared_gpu / mps_vram_gb 时随 sched.json 下发（改配置免重启 worker 即时生效，#114）
+    if standalone or "allow_shared_gpu" in h:
+        sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
+    if standalone or h.get("mps_vram_gb") is not None:
+        sh["mps_vram_gb"] = h.get("mps_vram_gb")
+    # 外租短租主机（配置了 lease_until 的非 SCM 主机）与临时 Agent 主机（24h TTL）自动下发到期前安全缓冲截止（#421/#739），复用唯一 deadline 准入机制；
+    # 目标主机与看板存在分钟级时钟偏差（_CLOCK）时按整分钟换算到目标主机时钟，避免提前停放或放行跑不完的任务，同时防秒级抖动重写
+    if is_eph:
+        raw_te = h.get("ttl_end")
+        if raw_te is None and h.get("started_at") is not None:
+            raw_te = EP.ttl_end(h.get("started_at"))
+        if isinstance(raw_te, (int, float)) and not isinstance(raw_te, bool):
+            skew = _CLOCK.get(h["id"], 0)
+            sh["lease_deadline"] = round(float(raw_te)) + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
+    elif host_platform(h) != "scm" and h.get("lease_until"):
+        dl = lease_deadline(h.get("lease_until"))
+        if dl is not None:
+            skew = _CLOCK.get(h["id"], 0)
+            sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
+
+
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
                board_deps: dict | None = None):
@@ -1053,35 +1086,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                     pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
                     if pw_eff:
                         sh["person_weight"] = pw_eff
-        for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
-            if h.get(k) is not None:
-                sh[k] = h[k]
-        # 独立主机或配置了 cpu_quota/mem_quota_gb/vram_quota_gb 时显式下发（清空为 null 也能覆盖启动环境变量）
-        if standalone or h.get("cpu_quota") is not None:
-            sh["cpu_quota"] = h.get("cpu_quota")
-        if standalone or h.get("mem_quota_gb") is not None:
-            sh["mem_quota_gb"] = h.get("mem_quota_gb")
-        if standalone or h.get("vram_quota_gb") is not None:
-            sh["vram_quota_gb"] = h.get("vram_quota_gb")
-        # 独立主机或显式配置了 allow_shared_gpu / mps_vram_gb 时随 sched.json 下发（改配置免重启 worker 即时生效，#114）
-        if standalone or "allow_shared_gpu" in h:
-            sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
-        if standalone or h.get("mps_vram_gb") is not None:
-            sh["mps_vram_gb"] = h.get("mps_vram_gb")
-        # 外租短租主机（配置了 lease_until 的非 SCM 主机）与临时 Agent 主机（24h TTL）自动下发到期前安全缓冲截止（#421/#739），复用唯一 deadline 准入机制；
-        # 目标主机与看板存在分钟级时钟偏差（_CLOCK）时按整分钟换算到目标主机时钟，避免提前停放或放行跑不完的任务，同时防秒级抖动重写
-        if is_eph:
-            raw_te = h.get("ttl_end")
-            if raw_te is None and h.get("started_at") is not None:
-                raw_te = EP.ttl_end(h.get("started_at"))
-            if isinstance(raw_te, (int, float)) and not isinstance(raw_te, bool):
-                skew = _CLOCK.get(h["id"], 0)
-                sh["lease_deadline"] = round(float(raw_te)) + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
-        elif host_platform(h) != "scm" and h.get("lease_until"):
-            dl = lease_deadline(h.get("lease_until"))
-            if dl is not None:
-                skew = _CLOCK.get(h["id"], 0)
-                sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
+        _worker_sched_limits(h, sh, standalone=standalone, is_eph=is_eph)
         h_ver = [k for k in by_ver if k in h_jobs]
         eta_doc = {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog}
         if h_ver:
@@ -1424,21 +1429,8 @@ def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, s
         return False, str(e)
 
 
-def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict | None:
-    """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
-    不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
-    projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
-    除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
-    t = time.time()
-    projects = projects or []
-    sd = state_dir()
-    sd.mkdir(parents=True, exist_ok=True)
-    colors = load_json(sd / "colors.json", {})
-    # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
-    sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
-    old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
-    prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
-    hcfg = {h["id"]: h for h in active_hosts()}
+def _gather_hosts(hcfg: dict, put, use_ssh: bool, old: dict, t: float) -> tuple[dict, dict, dict, dict] | None:
+    """先采集参与租约仲裁的主机。仅主节点继续采集其他主机并补读共享域登记。"""
     homes = LS.homes(list(hcfg.values()))
     lease_ids = {h["id"] for g in homes.values() for h in g}
     by = {}
@@ -1494,6 +1486,28 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                     pick.pop("regs", None)
                     alt["regs"] = list(by)
                     got[alt["id"]] = r2
+    return by, by_other_agent, lan, got
+
+
+def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict | None:
+    """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
+    不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
+    projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
+    除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
+    t = time.time()
+    projects = projects or []
+    sd = state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    colors = load_json(sd / "colors.json", {})
+    # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
+    sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
+    old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
+    prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
+    hcfg = {h["id"]: h for h in active_hosts()}
+    gathered = _gather_hosts(hcfg, put, use_ssh, old, t)
+    if gathered is None:
+        return None
+    by, by_other_agent, lan, got = gathered
     _expire(t)
     prev = {} if lan["ok"] else {x["id"]: x for x in old.get("hosts", [])}
     hosts = []
@@ -1776,6 +1790,43 @@ def status_active_projects(st: dict | None) -> set[str]:
     return pids
 
 
+def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool, evs: list, out: list,
+                          per_user: dict | None, per_host: dict | None) -> dict:
+    """按项目归属分发缺文件告警，返回本轮缺文件的任务供健康状态去重。"""
+    miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
+    for n, (why, proj) in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
+        if n not in hs.setdefault("miss", []):
+            msg = f"{label} 缺本地文件：{n} {why}"
+            ev = {"host": e["id"], "kind": "missing", "msg": msg}
+            if proj:
+                ev["project"] = proj
+            evs.append(ev)
+            proj_owner = U.owner_of(str(proj)) if proj else None
+            proj_is_user = bool(proj_owner and (U.account(proj_owner) or {}).get("role") != "admin")
+            if not is_priv and not proj_is_user:
+                out.append(msg)
+            elif proj_is_user and not is_priv:
+                if per_user is not None and proj_owner:
+                    per_user.setdefault(proj_owner, []).append(msg)
+            elif is_priv:
+                # 个人主机（含已共享个人机）的项目缺文件告警定向推给项目主人；无主项目归管理员，仅推给获权使用该机的管理员，绝不泄露给普通机主
+                if proj_owner and per_user is not None:
+                    per_user.setdefault(proj_owner, []).append(msg)
+                elif proj_owner is None and per_user is not None:
+                    adm_targets = [
+                        acc["name"] for u in dict.fromkeys(x for x in [host_owner(c), *host_shared_users(c)] if x)
+                        if (acc := U.account(u)) and acc.get("role") == "admin"
+                    ]
+                    if adm_targets:
+                        for an in adm_targets:
+                            per_user.setdefault(an, []).append(msg)
+                    elif per_host is not None:
+                        per_host.setdefault(e["id"], []).append(msg)
+                elif per_host is not None:
+                    per_host.setdefault(e["id"], []).append(msg)
+    return miss
+
+
 def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
            fleet_ids: set[str] | frozenset[str] | None = None,
            fleet_cfg: dict | None = None,
@@ -1874,37 +1925,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                     out.append(msg)
                 elif per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
-        miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
-        for n, (why, proj) in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
-            if n not in hs.setdefault("miss", []):
-                msg = f"{label} 缺本地文件：{n} {why}"
-                ev = {"host": e["id"], "kind": "missing", "msg": msg}
-                if proj:
-                    ev["project"] = proj
-                evs.append(ev)
-                proj_owner = U.owner_of(str(proj)) if proj else None
-                proj_is_user = bool(proj_owner and (U.account(proj_owner) or {}).get("role") != "admin")
-                if not is_priv and not proj_is_user:
-                    out.append(msg)
-                elif proj_is_user and not is_priv:
-                    if per_user is not None and proj_owner:
-                        per_user.setdefault(proj_owner, []).append(msg)
-                elif is_priv:
-                    # 个人主机（含已共享个人机）的项目缺文件告警定向推给项目主人；无主项目归管理员，仅推给获权使用该机的管理员，绝不泄露给普通机主
-                    if proj_owner and per_user is not None:
-                        per_user.setdefault(proj_owner, []).append(msg)
-                    elif proj_owner is None and per_user is not None:
-                        adm_targets = [
-                            acc["name"] for u in dict.fromkeys(x for x in [host_owner(c), *host_shared_users(c)] if x)
-                            if (acc := U.account(u)) and acc.get("role") == "admin"
-                        ]
-                        if adm_targets:
-                            for an in adm_targets:
-                                per_user.setdefault(an, []).append(msg)
-                        elif per_host is not None:
-                            per_host.setdefault(e["id"], []).append(msg)
-                    elif per_host is not None:
-                        per_host.setdefault(e["id"], []).append(msg)
+        miss = _missing_file_notices(e, c, hs, label, is_priv, evs, out, per_user, per_host)
         if e.get("status") is not None:
             hs["miss"] = list(miss)
             hs["active_projects"] = sorted(status_active_projects(e["status"]))
