@@ -24,9 +24,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import GB, GUARD_PROBE as GUARD, KA_PROBE as KA, NO_HOSTS, T0, fake_op, fake_status, fleet_cfg as cfg, login, post_req, probe_out, skip_on_windows  # noqa: E402
-os.environ["LABMON_LAN"] = "on"                       # 假服务器连不上：别判成本机不在内网
-os.environ["LABMON_HOSTS"] = NO_HOSTS
+from fixtures import GB, GUARD_PROBE as GUARD, KA_PROBE as KA, isolated, T0, fake_op, fake_status, fleet_cfg as cfg, login, post_req, probe_out  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest, check_requires  # noqa: E402
+from tests.worker.helpers import wait_until  # noqa: E402
 
 from labmon import config as K  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -39,7 +39,8 @@ from labmon.health import container_step, lease_due  # noqa: E402
 from labmon.records import EVENT_KEEP_S, log_events, records  # noqa: E402
 from labmon.state import load_json, load_rows, save_json, state_dir  # noqa: E402
 
-class ParseTest(unittest.TestCase):
+
+class ParseTest(SmallTest):
     def test_parse(self):
         s = F.parse(KA)
         self.assertEqual(s["started"], T0 - 86400)
@@ -54,11 +55,23 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(s["ps"][9]["rss"], 3 * GB)
         self.assertEqual(F._secs("05:06"), 306)
 
-    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
+    def test_brief(self):
+        self.assertEqual(F.brief("/x/python -u -m pkg.run --config /a/b/c.yaml --seed 1"), "pkg.run · c.yaml")
+        self.assertEqual(F.brief("/x/python3.8 /a/train.py"), "train.py")
+        self.assertEqual(F.brief("bash /a/run.sh s2"), "run.sh")
+        self.assertEqual(F.brief("/x/python -u -c import x"), "python -c …")
+        self.assertEqual(F.brief("bash -c 'python a.py'"), "bash")
+
+
+class ProbeScriptTest(LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
+
+    def setUp(self):
+        isolated(self, lan="on")
+
     def test_probe_script(self):
         subprocess.run(["bash", "-n", str(F.PROBE)], check=True)
 
-    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_unevictable_memory(self):
         """探针只送用量与文件页，本机算收不回的内存 = 用量 − 文件页（与 worker 的 mem_unevictable 同口径）：3.10 内核的 v1 没有 total_shmem，
         /dev/shm 的 20 GiB 照样算收不回的；v2 同理。真跑 fleet_probe.sh（LABMON_CG 指到假 cgroup，其余段在本机跑空）。"""
@@ -85,10 +98,7 @@ class ParseTest(unittest.TestCase):
             m = run()
             self.assertEqual((m["anon"], m["used"]), (5.5, 25.5))
 
-    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
-    def test_probe_ps_utf8_safe_truncation(self):
-        """探针截断长 ps 命令行时按 UTF-8 字节边界回退（#232）：LC_ALL=C 与 UTF-8 环境下，
-        2/3/4 字节字符落在第 400 字节边界都不腰斩成非法 UTF-8，且 fleet.fetch 正常采纳。"""
+    def _ps_boundary_cases(self):
         # 每条行前段（PID 等列 + 'a' 填充）控制目标多字节字符落在第 400 字节的不同偏移位
         cases = []  # (pid, line, expected_tail, expected_bytes)
         pid = 100
@@ -102,6 +112,14 @@ class ParseTest(unittest.TestCase):
                     cases.append((pid, line, ch, 400))
                 else:
                     cases.append((pid, line, "a", 400 - cut_at))
+        return cases
+
+    def test_probe_ps_utf8_safe_truncation(self):
+        """探针截断长 ps 命令行时按 UTF-8 字节边界回退（#232）：LC_ALL=C 与 UTF-8 环境下，
+        2/3/4 字节字符落在第 400 字节边界都不腰斩成非法 UTF-8，且 fleet.fetch 正常采纳。"""
+        if reason := check_requires({"sh"}):
+            self.skipTest(reason)
+        cases = self._ps_boundary_cases()
         # 短行（含中文，<=400 字节）原样保留
         short_pid = 200
         short_line = f"{short_pid} 1 10 00:00:01 0.0 1000 python3 /data/中文目录/train.py"
@@ -153,7 +171,6 @@ class ParseTest(unittest.TestCase):
                 for c_pid, _, _, _ in cases:
                     self.assertIn(c_pid, parsed["ps"])
 
-    @skip_on_windows("fleet_guard.sh 为 POSIX bash 脚本")
     def test_guard_running_groups_utf8_safe_truncation(self):
         """fleet_guard.sh 的 strict 报错截断到 200 字节同样按 UTF-8 边界回退（#232）。"""
         bad_line = "x" * 199 + "中文报错信息"
@@ -162,7 +179,7 @@ class ParseTest(unittest.TestCase):
             (d / "ka.sh").write_text(f"printf '%s\\n' {bad_line!r}\n", encoding="utf-8")
             (d / "proc" / "11").mkdir(parents=True)
             (d / "proc" / "11" / "stat").write_text("11 (python) S 1 9 9 0\n")
-            env = dict(os.environ, LC_ALL="C", LABMON_GUARD_PROC=str(d / "proc"))
+            env = dict(os.environ, LC_ALL="C", GUARD_PROC=str(d / "proc"))
             res = subprocess.run(["bash", "-s", "--", "kacheck", f"bash {d / 'ka.sh'}", "11"],
                                  input=F.GUARD.read_bytes(), capture_output=True, timeout=15, env=env)
             self.assertEqual(res.returncode, 0)
@@ -170,15 +187,11 @@ class ParseTest(unittest.TestCase):
             self.assertIn("认不出的一行：" + "x" * 199, err)
             self.assertNotIn("中", err)
 
-    def test_brief(self):
-        self.assertEqual(F.brief("/x/python -u -m pkg.run --config /a/b/c.yaml --seed 1"), "pkg.run · c.yaml")
-        self.assertEqual(F.brief("/x/python3.8 /a/train.py"), "train.py")
-        self.assertEqual(F.brief("bash /a/run.sh s2"), "run.sh")
-        self.assertEqual(F.brief("/x/python -u -c import x"), "python -c …")
-        self.assertEqual(F.brief("bash -c 'python a.py'"), "bash")
 
+class ClassifyTest(SmallTest):
+    def setUp(self):
+        isolated(self, lan="on")
 
-class ClassifyTest(unittest.TestCase):
     def test_keepalive_only(self):
         a = F.analyze(F.parse(KA), cfg())
         self.assertEqual(a["state"], "keepalive")
@@ -285,20 +298,11 @@ class ClassifyTest(unittest.TestCase):
         self.assertIn("999", a["work"][0]["label"])
 
 
-class TickTest(unittest.TestCase):
+class TickDecodeTest(LargeTest):
+    REQUIRES = frozenset({"python"})
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
-        self.calls = []
-        self.out = {"a": KA, "b": GUARD}
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def fetch(self, s):
-        self.calls.append(s["id"])
-        r = self.out[s["id"]]
-        return (r, None) if r else (None, "Connection refused")
+        isolated(self, lan="on")
 
     def test_bad_stderr_is_not_replaced_or_returned_as_probe_data(self):
         def run(cmd, **kw):
@@ -333,6 +337,18 @@ class TickTest(unittest.TestCase):
             F.tick(T0 + 1, F.fetch, cfg())
         self.assertEqual(len(calls), 2)
         self.assertEqual(F._load_state()['b']['last'], T0 + 1)
+
+
+class TickTest(SmallTest):
+    def setUp(self):
+        self.d = isolated(self, lan="on")
+        self.calls = []
+        self.out = {"a": KA, "b": GUARD}
+
+    def fetch(self, s):
+        self.calls.append(s["id"])
+        r = self.out[s["id"]]
+        return (r, None) if r else (None, "Connection refused")
 
     def test_round_robin_down_up(self):
         c = cfg()
@@ -563,194 +579,177 @@ class TickTest(unittest.TestCase):
     def test_acc_moves_between_fleet_and_mine(self):
         """#632：同一个 id 在组内服务器（state.json）与自用主机（mine.json）之间换了地方，这一小时的累计接过去合成一份，一台一小时只写一行：
         换给自己接成自用主机、自用主机换给别人成了组内服务器都这样；归还了不再用的自用主机到整点照常写出、之后不留。"""
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('')
-        os.environ["LABMON_HOSTS"] = str(hf)
         g = {"info": {"gpus": [{"used": 9000, "total": 46000, "util": 90}], "mem": {"used": 10, "limit": 100}, "cpu_used": 4, "cpu_quota": 16}}
         e = lambda hid: {"id": hid, "worker_up": True, "lan_off": False, "status": fake_status(gpu_procs=[{"owner": "job", "pid": 5, "mb": 9000}], **g)}  # noqa: E731
         mine_toml = lambda hid: f'[[hosts]]\nid = "{hid}"\nssh = "root@198.51.100.29"\nport = 15001\nplatform_job = "AA"\nplatform_pool = "P"\n'  # noqa: E731
         h = int(T0 // 3600 * 3600)
         rows = lambda hid: [(r["h"], r["n"]) for r in load_rows(F.state_dir() / "hours" / f"{hid}.jsonl")] if (F.state_dir() / "hours" / f"{hid}.jsonl").exists() else []  # noqa: E731
-        try:
-            c = cfg()
-            c2 = {**c, "servers": [x for x in c["servers"] if x["id"] != "a"]}
-            # 换给自己：a 从组内服务器变成自用主机，同一小时
-            F.tick(T0, self.fetch, c, force="a")
-            hf.write_text(mine_toml("a"))
-            F.record_mine(FB.mine(c2, [e("a")]), T0 + 60, c2)
-            F.tick(T0 + 120, self.fetch, c2)
-            self.assertEqual(F.accs()["a"]["n"], 2)
-            self.assertNotIn("a", F._load_state())
-            F.record_mine(FB.mine(c2, [e("a")]), h + 3600 + 60, c2)
-            F.tick(h + 3600 + 90, self.fetch, c2)
-            self.assertEqual(rows("a"), [(h, 2)])
-            # 自用主机 a 换给别人：同一个 id 又成了组内服务器，下一小时里
-            F.tick(h + 3600 + 120, self.fetch, c, force="a")
-            hf.write_text('')
-            F.record_mine(FB.mine(c, []), h + 3600 + 180, c)
-            self.assertNotIn("a", load_json(F.state_file("mine.json"), {}))
-            self.assertEqual(F.accs()["a"]["n"], 2)                           # 这一小时自用那份 1 + 组内这份 1
-            F.tick(h + 7200 + 60, self.fetch, c, force="a")
-            self.assertEqual(rows("a"), [(h, 2), (h + 3600, 2)])
-            # 归还了、不再用的自用主机：整点照常写出，之后 mine.json 不留它
-            hf.write_text(mine_toml("m"))
-            F.record_mine(FB.mine(c, [e("m")]), h + 7200 + 120, c)
-            hf.write_text('')
-            F.record_mine(FB.mine(c, []), h + 7200 + 180, c)
-            self.assertEqual(rows("m"), [])
-            F.record_mine(FB.mine(c, []), h + 3 * 3600 + 30, c)
-            F.record_mine(FB.mine(c, []), h + 3 * 3600 + 90, c)
-            self.assertEqual(rows("m"), [(h + 7200, 1)])
-            self.assertNotIn("m", load_json(F.state_file("mine.json"), {}))
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
+        c = cfg()
+        c2 = {**c, "servers": [x for x in c["servers"] if x["id"] != "a"]}
+        # 换给自己：a 从组内服务器变成自用主机，同一小时
+        F.tick(T0, self.fetch, c, force="a")
+        hf.write_text(mine_toml("a"))
+        F.record_mine(FB.mine(c2, [e("a")]), T0 + 60, c2)
+        F.tick(T0 + 120, self.fetch, c2)
+        self.assertEqual(F.accs()["a"]["n"], 2)
+        self.assertNotIn("a", F._load_state())
+        F.record_mine(FB.mine(c2, [e("a")]), h + 3600 + 60, c2)
+        F.tick(h + 3600 + 90, self.fetch, c2)
+        self.assertEqual(rows("a"), [(h, 2)])
+        # 自用主机 a 换给别人：同一个 id 又成了组内服务器，下一小时里
+        F.tick(h + 3600 + 120, self.fetch, c, force="a")
+        hf.write_text('')
+        F.record_mine(FB.mine(c, []), h + 3600 + 180, c)
+        self.assertNotIn("a", load_json(F.state_file("mine.json"), {}))
+        self.assertEqual(F.accs()["a"]["n"], 2)                           # 这一小时自用那份 1 + 组内这份 1
+        F.tick(h + 7200 + 60, self.fetch, c, force="a")
+        self.assertEqual(rows("a"), [(h, 2), (h + 3600, 2)])
+        # 归还了、不再用的自用主机：整点照常写出，之后 mine.json 不留它
+        hf.write_text(mine_toml("m"))
+        F.record_mine(FB.mine(c, [e("m")]), h + 7200 + 120, c)
+        hf.write_text('')
+        F.record_mine(FB.mine(c, []), h + 7200 + 180, c)
+        self.assertEqual(rows("m"), [])
+        F.record_mine(FB.mine(c, []), h + 3 * 3600 + 30, c)
+        F.record_mine(FB.mine(c, []), h + 3 * 3600 + 90, c)
+        self.assertEqual(rows("m"), [(h + 7200, 1)])
+        self.assertNotIn("m", load_json(F.state_file("mine.json"), {}))
 
     def test_mine_usage_hours(self):
         """自用主机也有使用记录（#52）：每轮按 worker 状态记一次（fleet.from_worker，与探针同口径），view 给它逐小时条与统计，人员里有这人。
         状态只看 GPU 进程：labmon 的任务与容器里找得到的 labmon 之外的进程算实验，对不回容器的算未识别，只有保活算保活，只有 CPU 的任务算空闲；
         本机不在内网、worker 状态过期不记，掉线记掉线；fleet 的 _tick 不会删掉它的当前小时累计。"""
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "m"\nssh = "root@h"\nport = 1\nplatform_job = "ALICE"\nplatform_pool = "P"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            c = cfg()
-            g = {"info": {"gpus": [{"used": 9000, "total": 46000, "util": 90}], "mem": {"used": 10, "limit": 100}, "cpu_used": 4, "cpu_quota": 16}}
-            st = lambda procs, **kw: fake_status(gpu_procs=procs, **{**g, **kw})  # noqa: E731
-            fw = lambda procs, **kw: F.from_worker(st(procs, **kw), c)["state"]  # noqa: E731
-            self.assertEqual(fw([{"owner": "job", "pid": 5, "mb": 9000}]), "job")
-            self.assertEqual(fw([{"owner": "other", "pid": 5, "mb": 9000}]), "job")       # 探针口径：找得到、不是保活的算实验
-            self.assertEqual(fw([{"owner": "other", "pid": None, "mb": 9000}]), "unknown")
-            self.assertEqual(fw([{"owner": "keepalive", "pid": 5, "mb": 9000}]), "keepalive")
-            self.assertEqual(fw([], running=[{"name": "cpu_only"}]), "idle")             # 只有 CPU 的任务不占 GPU
-            a = F.from_worker(st([{"owner": "keepalive", "pid": 5, "mb": 6000}, {"owner": "job", "pid": 6, "mb": 3000}]), c)
-            self.assertEqual((a["state"], a["vram_real"], a["util_real"], a["vram_total"]), ("job", 3000, 90, 46000))
-            self.assertEqual(FB.mine(c, [{"id": "m", "status": st([])}])[0]["sample"], None)     # 没标 worker_up：状态不新鲜
-            e = lambda procs, **kw: {"id": "m", "worker_up": True, "lan_off": False, "status": st(procs), **kw}  # noqa: E731
-            for k in range(70):                               # 跨过整点；最后 10 轮是只有保活
-                F.record_mine(FB.mine(c, [e([{"owner": "job", "pid": 5, "mb": 9000}] if k < 60 else [{"owner": "keepalive", "pid": 5, "mb": 900}])]), T0 + k * 60, c)
-            F.record_mine(FB.mine(c, [e([], lan_off=True)]), T0 + 70 * 60, c)                 # 不在内网：不记
-            F.record_mine(FB.mine(c, [e([], worker_up=False)]), T0 + 71 * 60, c)              # worker 状态过期：不记
-            F.record_mine(FB.mine(c, [e([], health={"state": "down"})]), T0 + 72 * 60, c)     # 掉线：记掉线
-            F.tick(T0 + 73 * 60, self.fetch, c)                                            # 组内的 _tick 不删自用主机的累计
-            rows = load_rows(F.state_dir() / "hours" / "m.jsonl") + [F.accs()["m"]]
-            self.assertEqual(sum(r["n"] for r in rows), 71)
-            self.assertEqual(sum(r["c"].get("down", 0) for r in rows), 1)
-            self.assertEqual({r["holder"] for r in rows}, {"ALICE"})
-            t = T0 + 73 * 60
-            v = FV.view([e([{"owner": "job", "pid": 5, "mb": 9000}])], t, c)
-            m = v["mine"][0]
-            self.assertEqual((len(m["strip"]), m["strip"][-1] is not None), (168, True))
-            self.assertEqual(m["s30"]["frac"]["job"], 0.5)          # T0 是整点：头一小时全是实验，第二小时是保活与掉线（按小时算，各占一半）
-            self.assertEqual(m["s30"]["util_job"], 90)
-            x = next(h for h in v["holders"] if h["holder"] == "ALICE")
-            self.assertEqual((x["servers"], x["borrowed"], x["lent"]), (["m"], [], []))
-            self.assertEqual(FV.person("ALICE", t=t)["servers"][0]["id"], "m")
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
+        c = cfg()
+        g = {"info": {"gpus": [{"used": 9000, "total": 46000, "util": 90}], "mem": {"used": 10, "limit": 100}, "cpu_used": 4, "cpu_quota": 16}}
+        st = lambda procs, **kw: fake_status(gpu_procs=procs, **{**g, **kw})  # noqa: E731
+        fw = lambda procs, **kw: F.from_worker(st(procs, **kw), c)["state"]  # noqa: E731
+        self.assertEqual(fw([{"owner": "job", "pid": 5, "mb": 9000}]), "job")
+        self.assertEqual(fw([{"owner": "other", "pid": 5, "mb": 9000}]), "job")       # 探针口径：找得到、不是保活的算实验
+        self.assertEqual(fw([{"owner": "other", "pid": None, "mb": 9000}]), "unknown")
+        self.assertEqual(fw([{"owner": "keepalive", "pid": 5, "mb": 9000}]), "keepalive")
+        self.assertEqual(fw([], running=[{"name": "cpu_only"}]), "idle")             # 只有 CPU 的任务不占 GPU
+        a = F.from_worker(st([{"owner": "keepalive", "pid": 5, "mb": 6000}, {"owner": "job", "pid": 6, "mb": 3000}]), c)
+        self.assertEqual((a["state"], a["vram_real"], a["util_real"], a["vram_total"]), ("job", 3000, 90, 46000))
+        self.assertEqual(FB.mine(c, [{"id": "m", "status": st([])}])[0]["sample"], None)     # 没标 worker_up：状态不新鲜
+        e = lambda procs, **kw: {"id": "m", "worker_up": True, "lan_off": False, "status": st(procs), **kw}  # noqa: E731
+        for k in range(70):                               # 跨过整点；最后 10 轮是只有保活
+            F.record_mine(FB.mine(c, [e([{"owner": "job", "pid": 5, "mb": 9000}] if k < 60 else [{"owner": "keepalive", "pid": 5, "mb": 900}])]), T0 + k * 60, c)
+        F.record_mine(FB.mine(c, [e([], lan_off=True)]), T0 + 70 * 60, c)                 # 不在内网：不记
+        F.record_mine(FB.mine(c, [e([], worker_up=False)]), T0 + 71 * 60, c)              # worker 状态过期：不记
+        F.record_mine(FB.mine(c, [e([], health={"state": "down"})]), T0 + 72 * 60, c)     # 掉线：记掉线
+        F.tick(T0 + 73 * 60, self.fetch, c)                                            # 组内的 _tick 不删自用主机的累计
+        rows = load_rows(F.state_dir() / "hours" / "m.jsonl") + [F.accs()["m"]]
+        self.assertEqual(sum(r["n"] for r in rows), 71)
+        self.assertEqual(sum(r["c"].get("down", 0) for r in rows), 1)
+        self.assertEqual({r["holder"] for r in rows}, {"ALICE"})
+        t = T0 + 73 * 60
+        v = FV.view([e([{"owner": "job", "pid": 5, "mb": 9000}])], t, c)
+        m = v["mine"][0]
+        self.assertEqual((len(m["strip"]), m["strip"][-1] is not None), (168, True))
+        self.assertEqual(m["s30"]["frac"]["job"], 0.5)          # T0 是整点：头一小时全是实验，第二小时是保活与掉线（按小时算，各占一半）
+        self.assertEqual(m["s30"]["util_job"], 90)
+        x = next(h for h in v["holders"] if h["holder"] == "ALICE")
+        self.assertEqual((x["servers"], x["borrowed"], x["lent"]), (["m"], [], []))
+        self.assertEqual(FV.person("ALICE", t=t)["servers"][0]["id"], "m")
 
     def test_mine_other_process_is_unknown(self):
         """自用主机当成组内的一台（fleetboot.mine）：labmon 之外的 GPU 进程算未识别（勾「已说好」才动），worker 的任务才算实验；
         没状态的是 None（没探到）；不给快照时只有清单里的字段（平台操作用），known_hosts 是拉起 worker 用的那份。"""
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "m"\nssh = "root@h"\nport = 1\nplatform_job = "ALICE-2"\nplatform_pool = "P"\nknown_hosts = "/me/kh"\n'
                       '[[hosts]]\nid = "n"\nssh = "root@h"\nport = 2\n')                     # 没写 platform_job：不算
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            row = lambda st: FB.mine(None, [{"id": "m", "status": st and fake_status(**st)}])[0]
-            r = row({"gpu_procs": [{"owner": "other", "comm": "python", "mb": 900}]})
-            self.assertEqual((r["state"], r["work"]), ("unknown", [{"kind": "unknown", "label": "python", "mb": 900}]))
-            self.assertEqual((r["holder"], r["job"], r["known_hosts"], r["mine"]), ("ALICE", "ALICE-2", "/me/kh", True))
-            self.assertEqual(row({"gpu_procs": [{"owner": "other"}], "running": [{"name": "x"}]})["state"], "job")
-            self.assertEqual(row({"gpu_procs": [{"owner": "keepalive"}]})["state"], "keepalive")
-            self.assertIsNone(row(None)["state"])
-            self.assertEqual([(x["id"], x["state"], x["pool"], x["port"]) for x in FB.mine(cfg())], [("m", None, "P", 1)])
-            self.assertEqual([x["id"] for x in FB.slots(cfg())], ["a", "b", "m"])
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
+        row = lambda st: FB.mine(None, [{"id": "m", "status": st and fake_status(**st)}])[0]
+        r = row({"gpu_procs": [{"owner": "other", "comm": "python", "mb": 900}]})
+        self.assertEqual((r["state"], r["work"]), ("unknown", [{"kind": "unknown", "label": "python", "mb": 900}]))
+        self.assertEqual((r["holder"], r["job"], r["known_hosts"], r["mine"]), ("ALICE", "ALICE-2", "/me/kh", True))
+        self.assertEqual(row({"gpu_procs": [{"owner": "other"}], "running": [{"name": "x"}]})["state"], "job")
+        self.assertEqual(row({"gpu_procs": [{"owner": "keepalive"}]})["state"], "keepalive")
+        self.assertIsNone(row(None)["state"])
+        self.assertEqual([(x["id"], x["state"], x["pool"], x["port"]) for x in FB.mine(cfg())], [("m", None, "P", 1)])
+        self.assertEqual([x["id"] for x in FB.slots(cfg())], ["a", "b", "m"])
 
     def test_mine_share_ignores_page_cache(self):
         """自用主机的可共享同样按不算页缓存的内存（worker 的 mem.anon）：工作集 50/61 GiB 多是活跃页缓存时仍可共享（11-10 急修）。"""
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "m"\nssh = "root@h"\nport = 1\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 6000, "total": 46000, "free": 40000, "util": 0}],
-                    "mem": {"used": 50.0, "limit": 61.0, "anon": 1.0, "src": "cgroup"}, "cpu_used": 0.5, "cpu_quota": 17.0, "nproc": 128}
-            procs = [{"owner": "keepalive", "pid": 14, "hpid": 104, "mb": 6000, "comm": "python"}]
-            self.assertTrue(F.from_worker(fake_status(t=T0, info=info, gpu_procs=procs, running=[]), cfg())["share"])
-            info["mem"]["anon"] = 40.0
-            self.assertFalse(F.from_worker(fake_status(t=T0, info=info, gpu_procs=procs, running=[]), cfg())["share"])
-        finally:
-            os.environ.pop("LABMON_HOSTS", None)
+        info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 6000, "total": 46000, "free": 40000, "util": 0}],
+                "mem": {"used": 50.0, "limit": 61.0, "anon": 1.0, "src": "cgroup"}, "cpu_used": 0.5, "cpu_quota": 17.0, "nproc": 128}
+        procs = [{"owner": "keepalive", "pid": 14, "hpid": 104, "mb": 6000, "comm": "python"}]
+        self.assertTrue(F.from_worker(fake_status(t=T0, info=info, gpu_procs=procs, running=[]), cfg())["share"])
+        info["mem"]["anon"] = 40.0
+        self.assertFalse(F.from_worker(fake_status(t=T0, info=info, gpu_procs=procs, running=[]), cfg())["share"])
 
     def test_mine_drawer_fields(self):
         """自用主机的抽屉与组内服务器同一套（#58）：from_worker 给的样本与 analyze 同形（work 按任务归组、gpus、mem、CPU 配额、本地盘、保活显存），
         fleetboot.mine 的行带与 view.servers 同名的字段（last、started、down、public、error），view 给保活守护的 worker 状态；
         record_mine 按 interval 节流写组内的逐次样本（与探针同形），曲线接口认它。平台操作口径（state、work）不变。"""
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "m"\nssh = "root@h"\nport = 1\nplatform_job = "ALICE"\nplatform_pool = "P"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            c = cfg()
-            info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 16000, "total": 46000, "free": 30000, "util": 90}],
-                    "mem": {"used": 30.0, "limit": 120.0, "anon": 8.0, "src": "cgroup"}, "cpu_used": 7.0, "cpu_quota": 17.0, "nproc": 128,
-                    "disk": [{"path": "/root/data1/alice", "free": 100.0, "total": 1024.0}], "started": T0 - 7200,
-                    "rootfs": {"used": 50.0, "total": 750.0, "fs": "overlay", "ok": True}}
-            procs = [{"owner": "job", "job": "t0", "pid": 11, "hpid": 101, "mb": 3000, "comm": "python"}, {"owner": "job", "job": "t0", "pid": 12, "hpid": 102, "mb": 1000, "comm": "python"},
-                     {"owner": "job", "job": "t1", "pid": 13, "hpid": 103, "mb": 5000, "comm": "python"}, {"owner": "keepalive", "pid": 14, "hpid": 104, "mb": 6000, "comm": "python"},
-                     {"owner": "other", "pid": 15, "hpid": 105, "mb": 500, "comm": "jupyter"}, {"owner": "other", "pid": None, "hpid": 106, "mb": 200, "comm": None}]
-            running = [{"name": "t0", "project": "p", "t0": T0 - 600, "root": "/root/data1/alice/p"}, {"name": "t1", "project": "p", "t0": T0 - 60, "root": "/root/data1/alice/p"},
-                       {"name": "cpu_only", "project": "p", "t0": T0 - 30, "root": "/root/data1/alice/p"}]
-            st = fake_status(t=T0, info=info, gpu_procs=procs, running=running)
-            a = F.from_worker(st, c, "ALICE")
-            w = {x["label"]: x for x in a["work"]}
-            self.assertEqual((w["t0"]["kind"], w["t0"]["mb"], w["t0"]["n"], w["t0"]["etime"], w["t0"]["cwd"], w["t0"]["owner"]), ("job", 4000, 2, 600, "/root/data1/alice/p", "ALICE"))
-            self.assertEqual((w["t1"]["mb"], w["t1"]["n"]), (5000, 1))
-            self.assertEqual([x["kind"] for x in a["work"]], ["job", "job", "job", "unknown", "keepalive"])   # 按 STATES 的先后，同类按显存
-            self.assertIn("labmon 之外：jupyter", w)
-            self.assertIn("宿主机 PID 106（容器里找不到）", w)                     # 与 analyze 同一写法
-            self.assertFalse(any(x.get("pid") for x in a["work"]))               # 不带 pid：页面上不出「这是保活」（worker 不认 [fleet] keepalive）
-            self.assertEqual((a["vram_ka"], a["cpu"], a["cpu_quota"], a["nproc"], a["mem"]["limit"], a["mem_ka"], a["root"], a["started"]),
-                             (6000, 7.0, 17.0, 128, 120.0, None, {"used": 50.0, "total": 750.0, "fs": "overlay", "ok": True}, T0 - 7200))   # 根盘取 worker 的 info.rootfs（#149）
-            self.assertEqual([g["uuid"] for g in a["gpus"]], ["G0"])
-            self.assertEqual((a["state"], a["vram_real"], a["util_real"]), ("job", 9700, 90))     # 已有的口径不变（小时计数照旧）
-            e = {"id": "m", "worker_up": True, "lan_off": False, "status": st, "lease_end": T0 + 86400,
-                 "health": {"state": "ok", "fails": 0, "since": None, "why": None}}
-            r = FB.mine(c, [e])[0]
-            self.assertEqual((r["last"], r["started"], r["public"], r["down"], r["error"]), (T0, T0 - 7200, False, None, None))
-            self.assertFalse(any(k in r for k in ("util", "vram", "vram_total", "vram_real")))      # 利用率、显存只在 sample 里
-            self.assertEqual(r["sample"]["work"], a["work"])
-            # 平台操作口径不变：只有 CPU 任务也算 job，work 是 worker 的任务名（含只用 CPU 的）加 labmon 之外的进程
-            self.assertEqual(r["state"], "job")
-            self.assertEqual([x["label"] for x in r["work"]][:3], ["t0", "t1", "cpu_only"])
-            cpu = FB.mine(c, [{**e, "status": fake_status(t=T0, info=info, running=[running[2]], gpu_procs=[procs[3]])}])[0]
-            self.assertEqual((cpu["state"], cpu["sample"]["state"]), ("job", "keepalive"))
-            with unittest.mock.patch.object(FO, "snapshot", lambda: {"hosts": [{**e, "status": fake_status(t=T0, info=info, running=[running[2]], gpu_procs=[procs[3]])}]}):
-                self.assertEqual(FO._probe_mine("m"), ("job", "cpu_only"))
-            off = FB.mine(c, [{**e, "lan_off": True}])[0]
-            self.assertEqual((off["sample"], off["error"]), (None, "本机不在内网"))
-            stale = FB.mine(c, [{**e, "worker_up": False, "age": 900}])[0]
-            self.assertIsNone(stale["sample"])
-            self.assertIn("worker", stale["error"])
-            down = FB.mine(c, [{**e, "health": {"state": "down", "fails": 3, "since": T0 - 300, "why": "连不上"}}])[0]
-            self.assertEqual((down["state"], down["down"], down["since"]), ("down", "连不上", T0 - 300))
-            # 保活守护：自用主机的保活由 worker 停启，守护不管（以前 mine 行没有 guard，页面当作没探到）
-            self.assertEqual(F.guard_state(r, {}, c, T0), {"on": False, "status": "worker"})
-            v = FV.view([e], T0, c)
-            self.assertEqual(v["mine"][0]["guard"]["status"], "worker")
-            # 组内的逐次样本：第一轮写一行，同一 interval 里不再写，满 interval 再写；掉线写 down
-            for k in range(12):
-                F.record_mine(FB.mine(c, [e]), T0 + k * 60, c)
-            F.record_mine(FB.mine(c, [{**e, "health": {"state": "down", "fails": 3, "since": T0, "why": "x"}}]), T0 + 1300, c)
-            rows = load_rows(F.state_dir() / "series" / "m.jsonl")
-            self.assertEqual([r["t"] - T0 for r in rows], [0, 600, 1300])
-            self.assertEqual((rows[0]["st"], rows[0]["vr"], rows[0]["vt"], rows[0]["cq"], rows[0]["ml"], rows[0]["mr"], rows[2]["st"]), ("job", 9700, 46000, 17.0, 120.0, 30.0, "down"))
-            self.assertNotIn("bw", rows[0])
-            self.assertEqual(len(FV.detail("m", t=T0 + 1300)["series"]), 3)
-            self.assertTrue(FV.known("m", c) and FV.known("a", c))
-            self.assertFalse(FV.known("zz", c))
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
+        c = cfg()
+        info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 16000, "total": 46000, "free": 30000, "util": 90}],
+                "mem": {"used": 30.0, "limit": 120.0, "anon": 8.0, "src": "cgroup"}, "cpu_used": 7.0, "cpu_quota": 17.0, "nproc": 128,
+                "disk": [{"path": "/root/data1/alice", "free": 100.0, "total": 1024.0}], "started": T0 - 7200,
+                "rootfs": {"used": 50.0, "total": 750.0, "fs": "overlay", "ok": True}}
+        procs = [{"owner": "job", "job": "t0", "pid": 11, "hpid": 101, "mb": 3000, "comm": "python"}, {"owner": "job", "job": "t0", "pid": 12, "hpid": 102, "mb": 1000, "comm": "python"},
+                 {"owner": "job", "job": "t1", "pid": 13, "hpid": 103, "mb": 5000, "comm": "python"}, {"owner": "keepalive", "pid": 14, "hpid": 104, "mb": 6000, "comm": "python"},
+                 {"owner": "other", "pid": 15, "hpid": 105, "mb": 500, "comm": "jupyter"}, {"owner": "other", "pid": None, "hpid": 106, "mb": 200, "comm": None}]
+        running = [{"name": "t0", "project": "p", "t0": T0 - 600, "root": "/root/data1/alice/p"}, {"name": "t1", "project": "p", "t0": T0 - 60, "root": "/root/data1/alice/p"},
+                   {"name": "cpu_only", "project": "p", "t0": T0 - 30, "root": "/root/data1/alice/p"}]
+        st = fake_status(t=T0, info=info, gpu_procs=procs, running=running)
+        a = F.from_worker(st, c, "ALICE")
+        w = {x["label"]: x for x in a["work"]}
+        self.assertEqual((w["t0"]["kind"], w["t0"]["mb"], w["t0"]["n"], w["t0"]["etime"], w["t0"]["cwd"], w["t0"]["owner"]), ("job", 4000, 2, 600, "/root/data1/alice/p", "ALICE"))
+        self.assertEqual((w["t1"]["mb"], w["t1"]["n"]), (5000, 1))
+        self.assertEqual([x["kind"] for x in a["work"]], ["job", "job", "job", "unknown", "keepalive"])   # 按 STATES 的先后，同类按显存
+        self.assertIn("labmon 之外：jupyter", w)
+        self.assertIn("宿主机 PID 106（容器里找不到）", w)                     # 与 analyze 同一写法
+        self.assertFalse(any(x.get("pid") for x in a["work"]))               # 不带 pid：页面上不出「这是保活」（worker 不认 [fleet] keepalive）
+        self.assertEqual((a["vram_ka"], a["cpu"], a["cpu_quota"], a["nproc"], a["mem"]["limit"], a["mem_ka"], a["root"], a["started"]),
+                         (6000, 7.0, 17.0, 128, 120.0, None, {"used": 50.0, "total": 750.0, "fs": "overlay", "ok": True}, T0 - 7200))   # 根盘取 worker 的 info.rootfs（#149）
+        self.assertEqual([g["uuid"] for g in a["gpus"]], ["G0"])
+        self.assertEqual((a["state"], a["vram_real"], a["util_real"]), ("job", 9700, 90))     # 已有的口径不变（小时计数照旧）
+        e = {"id": "m", "worker_up": True, "lan_off": False, "status": st, "lease_end": T0 + 86400,
+             "health": {"state": "ok", "fails": 0, "since": None, "why": None}}
+        r = FB.mine(c, [e])[0]
+        self.assertEqual((r["last"], r["started"], r["public"], r["down"], r["error"]), (T0, T0 - 7200, False, None, None))
+        self.assertFalse(any(k in r for k in ("util", "vram", "vram_total", "vram_real")))      # 利用率、显存只在 sample 里
+        self.assertEqual(r["sample"]["work"], a["work"])
+        # 平台操作口径不变：只有 CPU 任务也算 job，work 是 worker 的任务名（含只用 CPU 的）加 labmon 之外的进程
+        self.assertEqual(r["state"], "job")
+        self.assertEqual([x["label"] for x in r["work"]][:3], ["t0", "t1", "cpu_only"])
+        cpu = FB.mine(c, [{**e, "status": fake_status(t=T0, info=info, running=[running[2]], gpu_procs=[procs[3]])}])[0]
+        self.assertEqual((cpu["state"], cpu["sample"]["state"]), ("job", "keepalive"))
+        with unittest.mock.patch.object(FO, "snapshot", lambda: {"hosts": [{**e, "status": fake_status(t=T0, info=info, running=[running[2]], gpu_procs=[procs[3]])}]}):
+            self.assertEqual(FO._probe_mine("m"), ("job", "cpu_only"))
+        off = FB.mine(c, [{**e, "lan_off": True}])[0]
+        self.assertEqual((off["sample"], off["error"]), (None, "本机不在内网"))
+        stale = FB.mine(c, [{**e, "worker_up": False, "age": 900}])[0]
+        self.assertIsNone(stale["sample"])
+        self.assertIn("worker", stale["error"])
+        down = FB.mine(c, [{**e, "health": {"state": "down", "fails": 3, "since": T0 - 300, "why": "连不上"}}])[0]
+        self.assertEqual((down["state"], down["down"], down["since"]), ("down", "连不上", T0 - 300))
+        # 保活守护：自用主机的保活由 worker 停启，守护不管（以前 mine 行没有 guard，页面当作没探到）
+        self.assertEqual(F.guard_state(r, {}, c, T0), {"on": False, "status": "worker"})
+        v = FV.view([e], T0, c)
+        self.assertEqual(v["mine"][0]["guard"]["status"], "worker")
+        # 组内的逐次样本：第一轮写一行，同一 interval 里不再写，满 interval 再写；掉线写 down
+        self._assert_mine_series(c, e)
+
+    def _assert_mine_series(self, c, e):
+        for k in range(12):
+            F.record_mine(FB.mine(c, [e]), T0 + k * 60, c)
+        F.record_mine(FB.mine(c, [{**e, "health": {"state": "down", "fails": 3, "since": T0, "why": "x"}}]), T0 + 1300, c)
+        rows = load_rows(F.state_dir() / "series" / "m.jsonl")
+        self.assertEqual([r["t"] - T0 for r in rows], [0, 600, 1300])
+        self.assertEqual((rows[0]["st"], rows[0]["vr"], rows[0]["vt"], rows[0]["cq"], rows[0]["ml"], rows[0]["mr"], rows[2]["st"]), ("job", 9700, 46000, 17.0, 120.0, 30.0, "down"))
+        self.assertNotIn("bw", rows[0])
+        self.assertEqual(len(FV.detail("m", t=T0 + 1300)["series"]), 3)
+        self.assertTrue(FV.known("m", c) and FV.known("a", c))
+        self.assertFalse(FV.known("zz", c))
 
     def test_forget_and_accept_new(self):
         """换了容器清旧主机密钥：只删这一台 host:port 的条目（22 端口不带方括号），删状态目录的 known_hosts，自用主机再删它拉起 worker 用的那份；
@@ -776,18 +775,14 @@ class TickTest(unittest.TestCase):
         kh = lambda argv: next(a.split("=", 1)[1] for a in argv if a.startswith("UserKnownHostsFile="))
         self.assertEqual(kh(F._ssh_cmd({"ssh": "root@h", "port": 1})), str(F.state_dir() / "known_hosts"))
         self.assertEqual(kh(F._ssh_cmd({"ssh": "root@h", "port": 1, "known_hosts": "/me/kh"})), "/me/kh")
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "m"\nssh = "root@h"\nport = 1\nplatform_job = "ALICE"\nplatform_pool = "P"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            s = next(x for x in FB.slots(cfg()) if x["id"] == "m")
-            self.assertEqual(kh(F._ssh_cmd(s)), os.path.expanduser("~/.ssh/known_hosts"))      # 与拉起 worker、实验会话裸 ssh 同一份
-            got = []
-            with unittest.mock.patch.object(F.L, "ssh_run", lambda cmd, **kw: got.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")):
-                F.ssh(s, "true")
-            self.assertEqual(kh(got[0]), os.path.expanduser("~/.ssh/known_hosts"))
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
+        s = next(x for x in FB.slots(cfg()) if x["id"] == "m")
+        self.assertEqual(kh(F._ssh_cmd(s)), os.path.expanduser("~/.ssh/known_hosts"))      # 与拉起 worker、实验会话裸 ssh 同一份
+        got = []
+        with unittest.mock.patch.object(F.L, "ssh_run", lambda cmd, **kw: got.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")):
+            F.ssh(s, "true")
+        self.assertEqual(kh(got[0]), os.path.expanduser("~/.ssh/known_hosts"))
 
     def test_lease_notices(self):
         c = cfg()
@@ -843,29 +838,17 @@ class TickTest(unittest.TestCase):
         self.assertEqual((records()[0]["kind"], records()[0]["started"]), ("container_new", T0 + 100))   # 带容器启动时刻，项目页的里程碑取它
         self.assertEqual(F._load_state()["a"]["started"], T0 + 100)
 
-    def test_worker_fresh_started_syncs_view_lease_and_notices(self):
-        """#904 真实上游集成回归：探针 st['started'] 停在 5 天前，但经 overview._host_entry/_annotate/health 产出的新鲜 worker 快照
-        info.started 为刚刚启动（0 天前）时：
-        1. fleetview.view() 对 borrowed 与 member_auto 返回一致的新 started / lease_end / lease_cut（约 7 天）；
-        2. fleet.lease_notices() 不被旧探针 st['started'] 误导发旧租期提醒，且后续 worker 短暂失联也不倒流误报；
-        3. worker 过期（age >= STALE_S）/ lan_off / 掉线回退 st['started'] 或更新的 boot.json created；
-        4. 旧 boot.json、dropped 记录、滞后旧快照及同容器时钟偏差（<600s）均不倒退或抖动覆盖真实新容器。"""
-        from labmon import borrow as B
-        from labmon import config as C
-        from labmon import overview as O
-        from labmon.state import state_dir
+    def _worker_entries(self, now, old_started):
+        """用真实上游构造借用主机和自动接入主机的快照，先给两台写入旧探针。"""
         from fixtures import add_account
 
-        now = T0 + 6.5 * 86400
-        old_started = T0                                       # 6.5 天前旧容器（剩 12 小时，已进 24h 提醒窗）
-        new_started = now - 60                                 # 刚刚启动的新容器（约 7 天后到期）
         c = cfg(me="ME")
         c["servers"][0] = {**c["servers"][0], "borrow_since": "2026-11-01 00:00", "borrow_by": "ME"}
         # 为服务器 b 绑定组员账号，使其成为真实 member_auto 接入主机
         with unittest.mock.patch("labmon.users._log"):
             add_account("adm", "admin", person="ME")
             add_account("bob", "user", person="BB")
-        hf = Path(self.tmp.name) / "hosts.toml"
+        hf = self.d / "hosts.toml"
         hf.write_text(
             '[[hosts]]\nid = "tpl"\nssh = "root@198.51.100.1"\nport = 15151\n'
             'worker_home = "/root/data1/labmon"\ndata_root = "/root/data1"\npython = "/usr/bin/python3"\n\n'
@@ -875,113 +858,123 @@ class TickTest(unittest.TestCase):
             '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@198.51.100.28"\nport = 15159\npool = "pub"\n',
             encoding="utf-8",
         )
-        old_hosts_env = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            # 先写入旧探针缓存（两台均停在 6.5 天前的旧容器）
-            self.out["a"] = probe_out(started=old_started)
-            self.out["b"] = probe_out(started=old_started)
-            F.tick(old_started + 60, self.fetch, c, force="a")
-            F.tick(old_started + 120, self.fetch, c, force="b")
+        # 先写入旧探针缓存（两台均停在 6.5 天前的旧容器）
+        self.out["a"] = probe_out(started=old_started)
+        self.out["b"] = probe_out(started=old_started)
+        F.tick(old_started + 60, self.fetch, c, force="a")
+        F.tick(old_started + 120, self.fetch, c, force="b")
 
-            uh = {h["id"]: h for h in C.active_hosts()}
-            self.assertIn("a", uh)
-            self.assertIn("b", uh)
-            self.assertTrue(uh["b"].get("member_auto"))
+        uh = {h["id"]: h for h in K.active_hosts()}
+        self.assertIn("a", uh)
+        self.assertIn("b", uh)
+        self.assertTrue(uh["b"].get("member_auto"))
 
-            def build_entry(hid: str, *, st_started: float, st_t: float, lan_off: bool = False, err: str | None = None):
-                h = uh[hid]
-                info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 2000, "total": 46000, "free": 44000, "util": 0}],
-                        "mem": {"used": 4.0, "limit": 120.0, "anon": 2.0, "src": "cgroup"},
-                        "cpu_used": 0.5, "cpu_quota": 16.0, "nproc": 64, "started": st_started}
-                raw = None if err else {"status": fake_status(t=st_t, info=info), "clock": round(now)}
-                e = O._host_entry(h, raw, err, lan_off, None, state_dir(), now)
-                O._annotate(e, h, [], {}, {}, now)
-                O.health([e], {hid: h}, now, fleet_ids={"a", "b"})
-                return e
+        def build_entry(hid: str, *, st_started: float, st_t: float, lan_off: bool = False, err: str | None = None):
+            h = uh[hid]
+            info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 2000, "total": 46000, "free": 44000, "util": 0}],
+                    "mem": {"used": 4.0, "limit": 120.0, "anon": 2.0, "src": "cgroup"},
+                    "cpu_used": 0.5, "cpu_quota": 16.0, "nproc": 64, "started": st_started}
+            raw = None if err else {"status": fake_status(t=st_t, info=info), "clock": round(now)}
+            e = O._host_entry(h, raw, err, lan_off, None, state_dir(), now)
+            O._annotate(e, h, [], {}, {}, now)
+            O.health([e], {hid: h}, now, fleet_ids={"a", "b"})
+            return e
 
-            e_a = build_entry("a", st_started=new_started, st_t=now - 10)
-            e_b = build_entry("b", st_started=new_started, st_t=now - 10)
-            self.assertTrue(F.worker_fresh(e_a))
-            self.assertTrue(F.worker_fresh(e_b))
+        return c, build_entry
 
-            # 1. fleetview.view：借用中 a 与自动接入 b 的 started / lease_end / lease_cut 立即对齐约 7 天新租期
-            expected_end = new_started + 7 * 86400
-            v = FV.view([e_a, e_b], now, c)
-            by_id = {x["id"]: x for x in v["servers"]}
-            for sid in ("a", "b"):
-                self.assertAlmostEqual(by_id[sid]["started"], new_started, delta=1)
-                self.assertAlmostEqual(by_id[sid]["lease_end"], expected_end, delta=1)
-                self.assertEqual(by_id[sid]["lease_cut"], B.cutoff({"holder": by_id[sid]["holder"]}, expected_end)[0])
+    def test_worker_fresh_started_syncs_view_lease_and_notices(self):
+        """#904 新鲜快照修正借用和自动接入主机的租期，随后失联也不会误报旧租期。"""
+        from labmon import borrow as B
 
-            # 2. fleet.lease_notices：落盘真实全局快照后，绝不被旧探针 st['started'] 误导发旧租期提醒
-            save_json(state_dir() / "snapshot.json", {"t": round(now), "hosts": [e_a, e_b]})
-            sts = F._load_state()
-            self.assertEqual(F.lease_notices(c, sts, now), [])
-            # 后续若 worker 短暂过期，因已确认进入新容器，绝不倒流回旧探针误报旧租期提醒
-            e_a_stale = build_entry("a", st_started=new_started, st_t=now - C.STALE_S - 60)
-            e_b_stale = build_entry("b", st_started=new_started, st_t=now - C.STALE_S - 60)
-            self.assertFalse(F.worker_fresh(e_a_stale))
-            self.assertEqual(F.lease_notices(c, sts, now + 60, hosts=[e_a_stale, e_b_stale]), [])
+        now = T0 + 6.5 * 86400
+        old_started = T0
+        new_started = now - 60
+        c, build_entry = self._worker_entries(now, old_started)
+        e_a = build_entry("a", st_started=new_started, st_t=now - 10)
+        e_b = build_entry("b", st_started=new_started, st_t=now - 10)
+        self.assertTrue(F.worker_fresh(e_a))
+        self.assertTrue(F.worker_fresh(e_b))
 
-            # 3. 视图层在 worker 过期 / lan_off / 掉线且无更新 boot.json 时回退探针 st['started']
-            # 重新把 state.json 恢复为旧容器探针，测试只读回退边界
-            raw_sts = F._load_state()
-            raw_sts["a"]["started"] = old_started
-            raw_sts["b"]["started"] = old_started
-            save_json(F.state_dir() / "state.json", raw_sts)
-            e_b_lan = build_entry("b", st_started=new_started, st_t=now - 10, lan_off=True)
-            for bad_b in (e_b_stale, e_b_lan):
-                self.assertFalse(F.worker_fresh(bad_b))
-                vb = {x["id"]: x for x in FV.view([e_a_stale, bad_b], now, c)["servers"]}["b"]
-                self.assertEqual(vb["started"], old_started)
-                self.assertEqual(vb["lease_end"], old_started + 7 * 86400)
+        # 1. fleetview.view：借用中 a 与自动接入 b 的 started / lease_end / lease_cut 立即对齐约 7 天新租期
+        expected_end = new_started + 7 * 86400
+        v = FV.view([e_a, e_b], now, c)
+        by_id = {x["id"]: x for x in v["servers"]}
+        for sid in ("a", "b"):
+            self.assertAlmostEqual(by_id[sid]["started"], new_started, delta=1)
+            self.assertAlmostEqual(by_id[sid]["lease_end"], expected_end, delta=1)
+            self.assertEqual(by_id[sid]["lease_cut"], B.cutoff({"holder": by_id[sid]["holder"]}, expected_end)[0])
 
-            # 4. worker 过期但 boot.json 有更晚未关机 created 时，回退并采用 boot.json created
-            boot_new_ts = now - 120
-            save_json(F.state_file("boot.json"), {
-                "a": {"created": C.fmt_time(boot_new_ts, year=True), "dropped": {"t": round(now)}},
-                "b": {"created": C.fmt_time(boot_new_ts, year=True)},
-            })
-            v_boot = {x["id"]: x for x in FV.view([e_a_stale, e_b_stale], now, c)["servers"]}
-            self.assertAlmostEqual(v_boot["b"]["started"], boot_new_ts, delta=60)
-            self.assertAlmostEqual(v_boot["b"]["lease_end"], boot_new_ts + 7 * 86400, delta=60)
-            # dropped 的 boot.json 绝不采信，仍回退探针 old_started
-            self.assertEqual(v_boot["a"]["started"], old_started)
-            self.assertEqual(v_boot["a"]["lease_end"], old_started + 7 * 86400)
+        # 2. fleet.lease_notices：落盘真实全局快照后，绝不被旧探针 st['started'] 误导发旧租期提醒
+        save_json(state_dir() / "snapshot.json", {"t": round(now), "hosts": [e_a, e_b]})
+        sts = F._load_state()
+        self.assertEqual(F.lease_notices(c, sts, now), [])
+        # 后续若 worker 短暂过期，因已确认进入新容器，绝不倒流回旧探针误报旧租期提醒
+        e_a_stale = build_entry("a", st_started=new_started, st_t=now - K.STALE_S - 60)
+        e_b_stale = build_entry("b", st_started=new_started, st_t=now - K.STALE_S - 60)
+        self.assertFalse(F.worker_fresh(e_a_stale))
+        self.assertEqual(F.lease_notices(c, sts, now + 60, hosts=[e_a_stale, e_b_stale]), [])
 
-            # 5. 单调与防抖护栏：旧 boot.json / 滞后旧快照绝不倒退覆盖新容器；同容器时钟快 120s 的 boot.json 不覆盖真实容器 started
-            save_json(F.state_file("boot.json"), {
-                "a": {"created": C.fmt_time(old_started, year=True)},
-                "b": {"created": C.fmt_time(new_started + 120, year=True)},
-            })
-            raw_sts["a"]["started"] = new_started
-            raw_sts["b"]["started"] = new_started
-            save_json(F.state_dir() / "state.json", raw_sts)
-            e_a_old_snap = build_entry("a", st_started=old_started, st_t=now - 10)
-            v_mono = {x["id"]: x for x in FV.view([e_a_old_snap, e_b], now, c)["servers"]}
-            self.assertEqual(v_mono["a"]["started"], new_started)
-            self.assertEqual(v_mono["b"]["started"], new_started)
+        self._assert_lease_fallback(c, build_entry, now, e_a_stale, e_b_stale, e_b)
 
-            # 6. 换期不吞新一期 24h 提醒：旧状态带 warned=[24] 且无 lease_end 键时，经新鲜 worker 推进须同步清 warned 与 guard_*
-            legacy_sts = {"a": {"started": old_started, "warned": [24], "guard_repair_at": round(old_started)}}
-            c_one = {**c, "servers": [c["servers"][0]]}
-            self.assertEqual(F.lease_notices(c_one, legacy_sts, now, hosts=[e_a], boots={}), [])
-            self.assertEqual(legacy_sts["a"]["started"], round(new_started))
-            self.assertEqual(legacy_sts["a"]["warned"], [])
-            self.assertNotIn("guard_repair_at", legacy_sts["a"])
-            # 推进到新一期到期前 12 小时，24h 提醒必须正常触发
-            next_msgs = F.lease_notices(c_one, legacy_sts, new_started + 6.5 * 86400, hosts=[e_a], boots={})
-            self.assertEqual(len(next_msgs), 1)
-            self.assertIn("AA", next_msgs[0])
+        # 6. 换期不吞新一期 24h 提醒：旧状态带 warned=[24] 且无 lease_end 键时，经新鲜 worker 推进须同步清 warned 与 guard_*
+        legacy_sts = {"a": {"started": old_started, "warned": [24], "guard_repair_at": round(old_started)}}
+        c_one = {**c, "servers": [c["servers"][0]]}
+        self.assertEqual(F.lease_notices(c_one, legacy_sts, now, hosts=[e_a], boots={}), [])
+        self.assertEqual(legacy_sts["a"]["started"], round(new_started))
+        self.assertEqual(legacy_sts["a"]["warned"], [])
+        self.assertNotIn("guard_repair_at", legacy_sts["a"])
+        # 推进到新一期到期前 12 小时，24h 提醒必须正常触发
+        next_msgs = F.lease_notices(c_one, legacy_sts, new_started + 6.5 * 86400, hosts=[e_a], boots={})
+        self.assertEqual(len(next_msgs), 1)
+        self.assertIn("AA", next_msgs[0])
 
-            # 7. 非有限时间戳（inf / nan）安全拦截，不抛 OverflowError
-            self.assertIsNone(F.effective_started({"started": float("inf")}, started=float("nan")))
-            self.assertFalse(F.sync_started("a", float("inf")))
-            self.assertFalse(F.sync_started("a", float("nan")))
-        finally:
-            os.environ["LABMON_HOSTS"] = old_hosts_env if old_hosts_env is not None else NO_HOSTS
+    def _assert_lease_fallback(self, c, build_entry, now, e_a_stale, e_b_stale, e_b):
+        old_started = T0
+        new_started = now - 60
+        # 3. 视图层在 worker 过期 / lan_off / 掉线且无更新 boot.json 时回退探针 st['started']
+        # 重新把 state.json 恢复为旧容器探针，测试只读回退边界
+        raw_sts = F._load_state()
+        raw_sts["a"]["started"] = old_started
+        raw_sts["b"]["started"] = old_started
+        save_json(F.state_dir() / "state.json", raw_sts)
+        e_b_lan = build_entry("b", st_started=new_started, st_t=now - 10, lan_off=True)
+        for bad_b in (e_b_stale, e_b_lan):
+            self.assertFalse(F.worker_fresh(bad_b))
+            vb = {x["id"]: x for x in FV.view([e_a_stale, bad_b], now, c)["servers"]}["b"]
+            self.assertEqual(vb["started"], old_started)
+            self.assertEqual(vb["lease_end"], old_started + 7 * 86400)
 
+        # 4. worker 过期但 boot.json 有更晚未关机 created 时，回退并采用 boot.json created
+        boot_new_ts = now - 120
+        save_json(F.state_file("boot.json"), {
+            "a": {"created": K.fmt_time(boot_new_ts, year=True), "dropped": {"t": round(now)}},
+            "b": {"created": K.fmt_time(boot_new_ts, year=True)},
+        })
+        v_boot = {x["id"]: x for x in FV.view([e_a_stale, e_b_stale], now, c)["servers"]}
+        self.assertAlmostEqual(v_boot["b"]["started"], boot_new_ts, delta=60)
+        self.assertAlmostEqual(v_boot["b"]["lease_end"], boot_new_ts + 7 * 86400, delta=60)
+        # dropped 的 boot.json 绝不采信，仍回退探针 old_started
+        self.assertEqual(v_boot["a"]["started"], old_started)
+        self.assertEqual(v_boot["a"]["lease_end"], old_started + 7 * 86400)
+
+        # 5. 单调与防抖护栏：旧 boot.json / 滞后旧快照绝不倒退覆盖新容器；同容器时钟快 120s 的 boot.json 不覆盖真实容器 started
+        save_json(F.state_file("boot.json"), {
+            "a": {"created": K.fmt_time(old_started, year=True)},
+            "b": {"created": K.fmt_time(new_started + 120, year=True)},
+        })
+        raw_sts["a"]["started"] = new_started
+        raw_sts["b"]["started"] = new_started
+        save_json(F.state_dir() / "state.json", raw_sts)
+        e_a_old_snap = build_entry("a", st_started=old_started, st_t=now - 10)
+        v_mono = {x["id"]: x for x in FV.view([e_a_old_snap, e_b], now, c)["servers"]}
+        self.assertEqual(v_mono["a"]["started"], new_started)
+        self.assertEqual(v_mono["b"]["started"], new_started)
+
+    def test_nonfinite_started_is_rejected(self):
+        # 7. 非有限时间戳（inf / nan）安全拦截，不抛 OverflowError
+        self.assertIsNone(F.effective_started({"started": float("inf")}, started=float("nan")))
+        self.assertFalse(F.sync_started("a", float("inf")))
+        self.assertFalse(F.sync_started("a", float("nan")))
 
 
 IDLE = probe_out(used=0, util=(0, 0))
@@ -996,7 +989,7 @@ def guarded(raw, t, until, *more):
     return raw + f"@@ guard\nstart {t} 9 {until} 守护 100100\n" + "".join(m + "\n" for m in more)
 
 
-class LocalWritesTest(unittest.TestCase):
+class LocalWritesTest(SmallTest):
     """本地盘开机以来的新写入（#149）：探针的根盘与 /dev/shm 两行、scan 段的解析、要不要顺带扫（scan_due）、扫出的存进状态（record）、
     local_writes 与 lw_text、组内页的 lw；探针的 scan 段在假根盘上真跑（要 GNU find：CI 的 Linux 上有，macOS 自带的 BSD find 没有，跳过）。"""
 
@@ -1004,11 +997,7 @@ class LocalWritesTest(unittest.TestCase):
     SCAN = ["total 3145728 120 40", "2097152 100 1799990000 /root/.cache/hf", "1048576 20 1799991000 /root/.", "rc 0"]
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        isolated(self, lan="on")
 
     def test_parse(self):
         s = F.parse(probe_out(root_gb=5, rootfs=self.ROOTFS, shm="shm 2097152", scan=self.SCAN))
@@ -1091,9 +1080,17 @@ class LocalWritesTest(unittest.TestCase):
         self.assertEqual(F.lw_text(F.local_writes(dict(root, ok=False), None)), "")
         self.assertIsNone(F.local_writes(None, None))
 
-    @unittest.skipUnless(sys.platform != "win32" and b"GNU" in subprocess.run(["find", "--version"], capture_output=True).stdout, "要 GNU find（服务器与 CI 的 Linux 上有；macOS 自带的是 BSD find）")
+
+class LocalProbeTest(LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
+
+    def setUp(self):
+        isolated(self, lan="on")
+
     def test_probe_scan_on_fake_root(self):
         """探针的 scan 段真跑（LABMON_SCAN_ROOT 指到假根盘）：开机以前的目录整棵不进、/proc 不进，按前三级目录汇总，与 worker 的 LocalDisk 同一规则。"""
+        if not shutil.which("find") or b"GNU" not in subprocess.run(["find", "--version"], capture_output=True).stdout:
+            self.skipTest("需要 GNU find")
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
 
@@ -1102,9 +1099,14 @@ class LocalWritesTest(unittest.TestCase):
                 f.parent.mkdir(parents=True, exist_ok=True)
                 f.write_bytes(b"x" * n)
             put("usr/lib/big.so", 400 * 1024)
-            time.sleep(1.1)
-            boot = int(time.time())
-            time.sleep(1.1)
+            # find -newerct 比较 ctime，utime 不能回拨。等假根目录的 ctime 越过开机秒再建新文件。
+            boot = int((r / "usr/lib/big.so").stat().st_ctime) + 1
+
+            def after_boot():
+                os.utime(r, None)
+                return r.stat().st_ctime > boot
+
+            self.assertTrue(wait_until(after_boot), "假根盘的 ctime 未越过开机时刻")
             for rel, n in (("root/.cache/hf/model.bin", 400 * 1024), ("root/.cache/pip/x.whl", 40 * 1024), ("root/notes.txt", 4096),
                            ("data/out/run1/a/b/ckpt.pt", 800 * 1024), ("tmp/other.bin", 4096), ("proc/self/junk", 4096), ("work/new/x.bin", 8192)):
                 put(rel, n)
@@ -1132,9 +1134,10 @@ class LocalWritesTest(unittest.TestCase):
             out = subprocess.run(["bash", "-s", "--", *ka], input=F.PROBE.read_text(), capture_output=True, text=True, timeout=60, env=env).stdout
             return out if full else out.split("@@ scan\n", 1)[-1], F.parse(out)["scan"]
 
-    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_scan_while_job_runs(self):
         """GPU 上有不是保活的进程（对方在跑实验、容器里对不上的宿主机 PID）照样扫（维护者 11-10 定，#155；以前写 busy 不扫）。"""
+        if reason := check_requires({"sh"}):
+            self.skipTest(reason)
         for apps in (["999999"], []):
             raw, sc = self.probe_scan(apps, "keep_alive.py")
             self.assertNotIn("busy", raw)
@@ -1143,45 +1146,29 @@ class LocalWritesTest(unittest.TestCase):
     @unittest.skipUnless(os.path.isdir("/proc/self") and shutil.which("realpath"), "要真的 /proc（Linux）")
     def test_probe_relative_keepalive(self):
         """探针按同一口径认保活（#29）：相对路径起的保活，字样写完整路径也读它的 PSS、报它的进程组（真跑 fleet_probe.sh 与一个真进程）。"""
+        if reason := check_requires({"sh", "python"}):
+            self.skipTest(reason)
         with tempfile.TemporaryDirectory() as td:
             ka = Path(td) / "ka"
             ka.mkdir()
-            (ka / "occupy_gpu.py").write_text("import time\ntime.sleep(30)\n")
-            p = subprocess.Popen([sys.executable, "./occupy_gpu.py"], cwd=ka, start_new_session=True)
-            try:
-                time.sleep(0.3)
+            (ka / "occupy_gpu.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
+            with subprocess.Popen([sys.executable, "./occupy_gpu.py"], cwd=ka, start_new_session=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+                self.assertEqual(p.stdout.readline().strip(), "ready")
                 raw, _ = self.probe_scan([str(p.pid)], str(Path(os.path.realpath(ka)) / "occupy_gpu.py"), full=True)
-            finally:
-                p.kill()
-                p.wait()
             smp = F.parse(raw)
             self.assertIn(p.pid, smp["pss"])
             self.assertEqual(smp["ka_groups"][p.pid][0], p.pid)
 
 
-@skip_on_windows("fleet_guard.sh 为 POSIX bash/flock 脚本")
-class GuardTest(unittest.TestCase):
+class _GuardFixture:
     """保活守护：空闲满一小时开保活、没开成隔一阵再试、盯的时间过了由探测让出。只用 b（公用池，缺省开守护）。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
+        self.d = isolated(self, lan="on")
         self.c = cfg()
         self.c["servers"] = [self.c["servers"][1]]
         self.raw, self.reply, self.calls, self.remote = IDLE, "ok start 9", [], []
-
-        if not shutil.which("flock"):
-            # macOS 自带的命令里没有 flock，测试仍在脚本继承的 fd 上拿真实文件锁。
-            lock = Path(self.tmp.name) / "flock"
-            lock.write_text(f"#!{sys.executable}\nimport fcntl, sys\nfcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX)\n")
-            lock.chmod(0o755)
-
-    def shell_env(self, d):
-        return {**os.environ, "PATH": f"{d / 'bin'}:{d}:{os.environ['PATH']}", "GUARD_STATE": str(d / "guard.state"),
-                "GUARD_PROC": str(d / "proc"), "GUARD_READY_S": "0"}
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def fetch(self, s):
         self.calls.append(s["id"])
@@ -1199,6 +1186,25 @@ class GuardTest(unittest.TestCase):
     def guard(self, t):
         return FV.view([], t, self.c)["servers"][0]["guard"]
 
+
+class GuardBusyTest(_GuardFixture, MediumTest):
+    def test_off_busy_and_gap(self):
+        self.c["servers"][0]["guard"] = False
+        for k in range(8):
+            self.tick(T0 + k * 600)
+        self.assertEqual((self.remote, self.guard(T0 + 4200)["status"]), ([], "off"))
+        del self.c["servers"][0]["guard"]
+        with fake_op(["b"]):                                                                  # 在做平台操作：不动
+            self.tick(T0 + 8 * 600)
+            self.assertEqual((self.remote, self.guard(T0 + 4800)["status"]), ([], "busy"))
+        self.tick(T0 + 8 * 600 + 1600)                                                        # 隔太久没探：从这次重新计时
+        self.assertEqual(self.remote, [])
+        self.assertEqual(self.guard(T0 + 6500)["since"], T0 + 8 * 600 + 1600)
+        self.c["servers"][0]["pool"] = "P"                                                    # 专用池缺省不开
+        self.assertFalse(F.guard_on(self.c["servers"][0], self.c))
+
+
+class GuardTest(_GuardFixture, SmallTest):
     def test_start_after_idle_hour(self):
         for k in range(6):
             self.tick(T0 + k * 600)
@@ -1227,21 +1233,6 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.calls[-2:], ["b", "b"])
         self.assertEqual(F._load_state()["b"]["sample"]["state"], "keepalive")
         self.assertEqual(records(cat="keepalive"), [])
-
-    def test_off_busy_and_gap(self):
-        self.c["servers"][0]["guard"] = False
-        for k in range(8):
-            self.tick(T0 + k * 600)
-        self.assertEqual((self.remote, self.guard(T0 + 4200)["status"]), ([], "off"))
-        del self.c["servers"][0]["guard"]
-        with fake_op(["b"]):                                                                  # 在做平台操作：不动
-            self.tick(T0 + 8 * 600)
-            self.assertEqual((self.remote, self.guard(T0 + 4800)["status"]), ([], "busy"))
-        self.tick(T0 + 8 * 600 + 1600)                                                        # 隔太久没探：从这次重新计时
-        self.assertEqual(self.remote, [])
-        self.assertEqual(self.guard(T0 + 6500)["since"], T0 + 8 * 600 + 1600)
-        self.c["servers"][0]["pool"] = "P"                                                    # 专用池缺省不开
-        self.assertFalse(F.guard_on(self.c["servers"][0], self.c))
 
     def test_fail_retry_and_notify_once(self):
         self.reply = "fail 保活没起来"
@@ -1571,11 +1562,51 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.tick(T0 + 1200), [])
         self.assertEqual(len(self.remote), 2)
 
+    def test_set_guard(self):
+        hf = self.d / "hosts.toml"
+        hf.write_text('[fleet]\ninterval = 600\nprivate_pools = ["P"]\n\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@h"\nport = 1\npool = "P"\n\n'
+                      '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@h"\nport = 2\npool = "Q"\n')
+        on = lambda c: {x["id"]: F.guard_on(x, c) for x in c["servers"]}
+        self.assertEqual(on(F.conf()), {"a": False, "b": True})
+        F.set_guard("a", True)
+        F.set_guard(idle_min=90, watch_min=3)
+        self.assertIn('id = "a"\nguard = true\nholder = "AA"', hf.read_text())
+        c = F.conf()
+        self.assertEqual((on(c)["a"], F.guard_conf(c)), (True, {"idle_min": 90, "watch_min": 3}))
+        with self.assertRaises(ConfigError):
+            F.set_guard(idle_min=5)                                                          # 比探测间隔还短
+        self.assertEqual([(e["msg"], e.get("host")) for e in records(cat="config")], [("改保活守护的时间", None), ("打开 AA（a）的保活守护", "a")])
+        self.assertEqual(records(host="a", q="guard = true")[0]["msg"], "打开 AA（a）的保活守护")           # 按服务器筛得到；细节里的字也搜得到
+
+
+class _GuardScriptFixture:
+    """用假 /proc 与真文件锁运行守护脚本，假 setsid 在看门狗退出后才写完成标记。"""
+
+    SETSID = '"$@"; echo done >> "$GUARD_STATE.done"'
+
+    def setUp(self):
+        self.d = isolated(self, lan="on")
+        if not shutil.which("flock"):
+            if reason := check_requires({"python"}):
+                self.skipTest(reason)
+            # macOS 自带的命令里没有 flock，测试仍在脚本继承的 fd 上拿真实文件锁。
+            lock = self.d / "flock"
+            lock.write_text(f"#!{sys.executable}\nimport fcntl, sys\nfcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX)\n")
+            lock.chmod(0o755)
+
+    def shell_env(self, d):
+        return {**os.environ, "PATH": f"{d / 'bin'}:{d}:{os.environ['PATH']}", "GUARD_STATE": str(d / "guard.state"),
+                "GUARD_PROC": str(d / "proc"), "GUARD_READY_S": "0"}
+
+
+class GuardScriptTest(_GuardScriptFixture, LargeTest):
+    REQUIRES = frozenset({"posix", "bash"})
+
     def test_script_adopt(self):
         """fleet_guard.sh 的 adopt（#102）：不动进程，只在核对过身份后写登记。没有保活、不是借用期间起来的回 no；
         事件日志里没有这台 worker 拉起它的记录、worker 记下的身份对不上回 unsure；GPU 上有别的进程回 busy；本来就是看板登记的回 ok registered。"""
         import datetime
-        d = Path(self.tmp.name)
+        d = self.d
         g = os.getpid()                                     # 登记的进程组要活着（guard_owner 用 kill -0 核）
         tck = int(subprocess.run(["getconf", "CLK_TCK"], capture_output=True, text=True).stdout)
         btime, born = T0 - 86400, 3600 * tck                # 组长在开机后 1 小时起来：T0 − 82800
@@ -1585,7 +1616,12 @@ class GuardTest(unittest.TestCase):
         (d / "proc" / str(g) / "stat").write_text(f"{g} (python) S 1 {g} {g} 0 " + "0 " * 14 + f"{born} 0 0\n")
         (d / "proc" / str(g) / "sched").write_text("python (x) (5000, #threads: 1)\n")
         (d / "bin").mkdir()
-        for name, body in {"nvidia-smi": 'cat "$NV"', "timeout": 'shift 3; exec "$@"'}.items():
+        commands = {"nvidia-smi": 'cat "$NV"', "timeout": 'shift 3; exec "$@"'}
+        if sys.platform == "darwin":
+            # macOS 的 date 用 -j -f 解析时间，时区偏移须写成 +0800。
+            commands["date"] = ('if [ "$1" = -d ]; then exec /bin/date -j -f "%Y-%m-%dT%H:%M:%S%z" "${2%:*}${2##*:}" "$3"; fi\n'
+                                'exec /bin/date "$@"')
+        for name, body in commands.items():
             (d / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
             (d / "bin" / name).chmod(0o755)
         (d / "ka.sh").write_text('case "$1" in running) [ -s "$PID" ] || exit 1; cat "$PID" ;; esac\n')
@@ -1626,7 +1662,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(run(t0 - 3600, t0 + 3600, g, born), f"ok adopt {g}")                 # worker 记下的身份（keepalive.mine）：对得上就认
 
     def test_script_checks_gpu_before_reporting_success(self):
-        d = Path(self.tmp.name)
+        d = self.d
         proc = d / "proc" / "11"
         proc.mkdir(parents=True)
         (proc / "sched").write_text("python (x) (5000, #threads: 1)\n")
@@ -1671,12 +1707,12 @@ class GuardTest(unittest.TestCase):
     def test_kacheck(self):
         """借用前的只读核对（#29）：逐个 GPU 进程看进程组在不在 ka.sh running 列出的里面；一个不在就 noka（原来只看退出码，一个认出就放行）；
         没有在跑的保活不是出错（全部 noka）；ka.sh 跑不起来写明退出码与原因（原来吞掉）；不拿锁、不写文件。"""
-        d = Path(self.tmp.name)
+        d = self.d
         for pid, pgid in ((11, 9), (12, 9), (13, 30)):
             (d / "proc" / str(pid)).mkdir(parents=True)
             (d / "proc" / str(pid) / "stat").write_text(f"{pid} (python (x)) S 1 {pgid} {pgid} 0\n")
         (d / "ka.sh").write_text('echo x >> "$CALLS"\ncase "$1" in running) [ -s "$PID" ] || exit 1; cat "$PID" ;; esac\n')
-        env = {**self.shell_env(d), "PID": str(d / "pid"), "CALLS": str(d / "calls")}
+        env = {**self.shell_env(d), "PID": str(d / "pid"), "CALLS": str(d / "calls"), "LC_ALL": "C"}
         self.err = ""
 
         def run(ka, *pids):
@@ -1702,11 +1738,11 @@ class GuardTest(unittest.TestCase):
         self.assertEqual((d / "calls").read_text(), "x\n")                   # 只读一次（经 running_groups），不另跑一遍取原因（PR #34 审查）
         self.assertFalse((d / "guard.state.lock").exists())                  # 只读：不拿锁、不建锁文件
 
-    def test_script(self):
-        """fleet_guard.sh 本身：用假的 nvidia-smi（给宿主机 PID）、/proc（sched 对回容器 PID、stat 带进程组）、ka.sh、setsid 跑。"""
-        d = Path(self.tmp.name)
+    def _single_gpu_stub(self):
+        d = self.d
         (d / "bin").mkdir()
-        for name, body in {"nvidia-smi": 'cat "$NV"', "setsid": 'exec "$@"', "timeout": 'shift 3; exec "$@"'}.items():
+        for name, body in {"nvidia-smi": 'cat "$NV"; echo poll >> "$GUARD_STATE.checks"',
+                           "setsid": self.SETSID, "timeout": 'shift 3; exec "$@"'}.items():
             (d / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
             (d / "bin" / name).chmod(0o755)
         (d / "ka.sh").write_text('P=$KA_PIDF\nup() { [ -s "$P" ] && kill -0 "$(cat "$P")" 2>/dev/null; }\n'
@@ -1726,12 +1762,18 @@ class GuardTest(unittest.TestCase):
         def run(*args):
             r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
             return r.stdout.strip().splitlines()[-1]
+        return env, ka, gpu, proc, run
+
+    def test_script(self):
+        """真跑 fleet_guard.sh，模拟单卡保活、实验让路、登记变更与归属复核。"""
+        d = self.d
+        env, ka, gpu, proc, run = self._single_gpu_stub()
         try:
             gpu(9000)
             self.assertEqual(run("start", ka, "2", "守护"), "busy 1")                          # GPU 上有进程（容器里对不上的也算）：不开
             gpu()
             proc(11, 5000, 0)
-            out = run("start", ka, "2", "守护")
+            out = run("start", ka, "10", "守护")
             pid = (d / "ka.pid").read_text().strip()
             self.assertEqual(out, f"ok start {pid}")
             self.assertTrue((d / "guard.state").read_text().startswith("start "))
@@ -1739,28 +1781,29 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(run("start", ka, "2", "守护"), f"ok already {pid}")               # 已在跑：不重开
             proc(12, 5001, pid)
             gpu(5000, 5001, 5001)                                                            # 保活自己占两个进程、一个跨两张卡：不让
-            threading.Event().wait(0.8)
+            checks = d / "guard.state.checks"
+            checks.write_text("")
+            self.assertTrue(wait_until(lambda: len(checks.read_text().splitlines()) >= 2), "看门狗未复查 GPU 进程")
             self.assertNotIn("yield", (d / "guard.state").read_text())
             proc(13, 5002, 13)
             gpu(5000, 5001, 5002)                                                            # 有实验上来：盯着的那段时间里让出
-            for _ in range(50):
-                if "yield" in (d / "guard.state").read_text():
-                    break
-                threading.Event().wait(0.1)
+            wait_until(lambda: "yield" in (d / "guard.state").read_text())
             self.assertIn("\nyield ", (d / "guard.state").read_text())
             self.assertFalse((d / "ka.pid").exists())
+            self.assertTrue(wait_until((d / "guard.state.done").exists))
             self.assertEqual(run("stop", ka, "x"), "ok gone")
             gpu()
             run("start", ka, "0", "看板")                                                       # 盯 0 秒：不留后台
             self.assertEqual(run("stop", ka, "train.py"), "ok stopped")
             self.assertIn("\nstop ", (d / "guard.state").read_text())
             gpu()
-            run("start", ka, "3", "守护")
+            run("start", ka, "10", "守护")
             marker = (d / "guard.state").read_text().split()
             marker[1] = str(int(marker[1]) + 1)                         # PID 不变，旧看门狗看到的是另一份登记
             (d / "guard.state").write_text(" ".join(marker) + "\n")
             gpu(5000, 5002)
-            threading.Event().wait(0.7)
+            self.assertTrue(wait_until(lambda: (d / "guard.state.done").read_text().count("done") == 2),
+                            "旧看门狗未退出")
             self.assertTrue((d / "ka.pid").exists())
             self.assertNotIn("yield", (d / "guard.state").read_text())
             self.assertEqual(run("stop", ka, "测试结束"), "ok stopped")
@@ -1771,7 +1814,7 @@ class GuardTest(unittest.TestCase):
             subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
 
     def test_repair_script_checks_live_identity_all_cards_and_processes(self):
-        d = Path(self.tmp.name)
+        d = self.d
         pid = os.getpid()  # 只用于脚本里的 kill -0；所有真实开停都由假 ka.sh 写入文件
         for p, birth in ((1, 2000), (pid, 2345), (11, 2400)):
             proc = d / "proc" / str(p)
@@ -1808,21 +1851,34 @@ class GuardTest(unittest.TestCase):
         self.assertIn("别的进程", run())
         self.assertFalse((d / "ACTIONS").exists())
         (d / "NV_APPS").write_text("5011\n")
+        self._assert_repair_serialized(d, env, pid)
+        self._assert_manual_repair(d, env, pid, run)
+
+    def _assert_repair_serialized(self, d, env, pid):
         # 模拟另一项保活操作占锁；重开不能越过它。锁释放后一次完整的停、开。
         args = ["repair", f"bash {d / 'ka.sh'}", "0", "守护", "2000", str(T0), str(pid), "2345", "2"]
+        # 在实际申请文件锁前发出信号，避免子进程尚未启动也通过了阻塞断言。
+        wrapper = d / "lock-bin" / "flock"
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/bash\ntouch "$GUARD_STATE.waiting"\nexec "$REAL_FLOCK" "$@"\n')
+        wrapper.chmod(0o755)
+        racing_env = dict(env, PATH=f"{wrapper.parent}:{env['PATH']}", REAL_FLOCK=shutil.which("flock", path=env["PATH"]))
         with (d / "guard.state.lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            with subprocess.Popen(["bash", "-s", "--", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as racing:
-                racing.stdin.write(F.GUARD.read_text())
-                racing.stdin.close()
-                threading.Event().wait(0.2)
-                self.assertIsNone(racing.poll())
-                self.assertFalse((d / "ACTIONS").exists())
-                fcntl.flock(held, fcntl.LOCK_UN)
+            with subprocess.Popen(["bash", "-s", "--", *args], env=racing_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as racing:
+                try:
+                    racing.stdin.write(F.GUARD.read_text())
+                    racing.stdin.close()
+                    self.assertTrue(wait_until((d / "guard.state.waiting").exists))
+                    self.assertIsNone(racing.poll())
+                    self.assertFalse((d / "ACTIONS").exists())
+                finally:
+                    fcntl.flock(held, fcntl.LOCK_UN)
                 self.assertEqual(racing.wait(timeout=10), 0)
                 self.assertEqual(racing.stdout.read().strip(), f"ok start {pid}")
         self.assertEqual((d / "ACTIONS").read_text(), "stop\nstart\n")
 
+    def _assert_manual_repair(self, d, env, pid, run):
         # 自行启动时不靠看板标记。配置命令若返回另一组、多组或格式不明，不能调用 stop。
         self.assertIn("看板已登记", run(marked="manual"))
         (d / "guard.state").unlink()
@@ -1856,36 +1912,10 @@ class GuardTest(unittest.TestCase):
         self.assertEqual((d / "ACTIONS").read_text(), "stop\nstart\n" * 2)
 
 
-    def test_set_guard(self):
-        hf = Path(self.tmp.name) / "hosts.toml"
-        hf.write_text('[fleet]\ninterval = 600\nprivate_pools = ["P"]\n\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@h"\nport = 1\npool = "P"\n\n'
-                      '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@h"\nport = 2\npool = "Q"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            on = lambda c: {x["id"]: F.guard_on(x, c) for x in c["servers"]}
-            self.assertEqual(on(F.conf()), {"a": False, "b": True})
-            F.set_guard("a", True)
-            F.set_guard(idle_min=90, watch_min=3)
-            self.assertIn('id = "a"\nguard = true\nholder = "AA"', hf.read_text())
-            c = F.conf()
-            self.assertEqual((on(c)["a"], F.guard_conf(c)), (True, {"idle_min": 90, "watch_min": 3}))
-            with self.assertRaises(ConfigError):
-                F.set_guard(idle_min=5)                                                          # 比探测间隔还短
-            self.assertEqual([(e["msg"], e.get("host")) for e in records(cat="config")], [("改保活守护的时间", None), ("打开 AA（a）的保活守护", "a")])
-            self.assertEqual(records(host="a", q="guard = true")[0]["msg"], "打开 AA（a）的保活守护")           # 按服务器筛得到；细节里的字也搜得到
-        finally:
-            os.environ["LABMON_HOSTS"] = NO_HOSTS
 
-
-class OwnerTest(unittest.TestCase):
+class OwnerTest(SmallTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        os.environ["LABMON_STATE"] = str(self.d / "state")
-
-    def tearDown(self):
-        os.environ["LABMON_HOSTS"] = NO_HOSTS
-        self.tmp.cleanup()
+        self.d = isolated(self, lan="on")
 
     def test_whose(self):
         from labmon import disk as DK
@@ -1904,7 +1934,6 @@ class OwnerTest(unittest.TestCase):
         hf = self.d / "hosts.toml"
         hf.write_text('[fleet]\ninterval = 600\nkeepalive = ["keep_alive"]   # 只看自己的命令行\n\n'
                       '[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@h"\nport = 1\npool = "P"\n')
-        os.environ["LABMON_HOSTS"] = str(hf)
         raw = probe_out(apps=[(500, 6748)], maps=[(9, 500, "/root/x")],
                         ps=[(1, 0, "/bin/bash"), (9, 1, "/opt/py/bin/python /root/x/occupy_gpu.py --mb 6000", 100.0, 1024)])
         a = F.analyze(F.parse(raw), F.conf())
@@ -1931,14 +1960,10 @@ class OwnerTest(unittest.TestCase):
             F.mark_keepalive("a", 12345)
 
 
-class RecordsTest(unittest.TestCase):
+class RecordsTest(SmallTest):
     """记录：一个文件、按时间修剪；worker 的 hostlog 一起读；按服务器、人、分类、正文筛；主机清单改了哪些行。"""
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        isolated(self, lan="on")
 
     def test_filters_and_keep(self):
         log_events([{"kind": "fleet_down", "host": "a", "who": "AA", "msg": "AA（a）掉线"}], T0)
@@ -1997,7 +2022,10 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual([e["msg"] for e in records()][::-1], ["工作台采集出错：ValueError: 坏了", "工作台采集恢复"])
 
 
-class ConfTest(unittest.TestCase):
+class ConfTest(SmallTest):
+    def setUp(self):
+        isolated(self, lan="on")
+
     def conf(self, text):
         with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
             f.write(text)
@@ -2019,45 +2047,27 @@ class ConfTest(unittest.TestCase):
             self.conf('[fleet]\n[[fleet.rules]]\nmatch = "a"\nkind = "other"\n')
 
 
-class ServeTest(unittest.TestCase):
+class ServeTest(MediumTest):
     def setUp(self):
-        self._old_lan = os.environ.get("LABMON_LAN")
-        os.environ["LABMON_LAN"] = "on"
-        self.tmp = tempfile.TemporaryDirectory()
-        d = Path(self.tmp.name)
-        os.environ["LABMON_STATE"] = str(d / "state")
+        d = isolated(self, lan="on")
         (d / "hosts.toml").write_text('[fleet]\n[[fleet.servers]]\nid = "s1"\nholder = "H"\nssh = "root@h"\nport = 1\npool = "P"\n')
-        os.environ["LABMON_HOSTS"] = str(d / "hosts.toml")
-        self.fetch, F.fetch = F.fetch, lambda s, timeout=60: (KA, None)
+        self.enterContext(unittest.mock.patch.object(F, "fetch", lambda s, timeout=60: (KA, None)))
         from labmon.serve import Server
         self.srv = Server(("127.0.0.1", 0), [])
+        self.addCleanup(self.srv.server_close)
         login(self)
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()   # shutdown 不用等缺省 0.5 秒的轮询
+        self.addCleanup(self.srv.shutdown)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-
-    def tearDown(self):
-        F.fetch = self.fetch
-        os.environ["LABMON_HOSTS"] = NO_HOSTS
-        if self._old_lan is None:
-            os.environ.pop("LABMON_LAN", None)
-        else:
-            os.environ["LABMON_LAN"] = self._old_lan
-        self.srv.shutdown()
-        self.srv.server_close()
-        self.tmp.cleanup()
 
     def test_borrow_past_until(self):
         """借来用：已经过去的约定在 HTTP 层就回 409（后台借用开始之前），不开平台操作（PR #10 审查）。"""
-        old, os.environ["LABMON_LAN"] = os.environ.get("LABMON_LAN"), "on"
-        try:
-            body = json.dumps({"id": "s1", "until": time.time() - 60, "ok": True}).encode()
-            with self.assertRaises(urllib.error.HTTPError) as e:
-                urllib.request.urlopen(post_req(self.base + "/fleet/op/borrow", body), timeout=10)
-            self.assertEqual(e.exception.code, 409)
-            self.assertIn("约定时间", json.loads(e.exception.read())["error"])
-            self.assertFalse((FO.view().get("op") or {}).get("active"))
-        finally:
-            os.environ.pop("LABMON_LAN", None) if old is None else os.environ.update(LABMON_LAN=old)
+        body = json.dumps({"id": "s1", "until": time.time() - 60, "ok": True}).encode()
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(post_req(self.base + "/fleet/op/borrow", body), timeout=10)
+        self.assertEqual(e.exception.code, 409)
+        self.assertIn("约定时间", json.loads(e.exception.read())["error"])
+        self.assertFalse((FO.view().get("op") or {}).get("active"))
 
     def test_probe_and_series(self):
         r = urllib.request.urlopen(post_req(self.base + "/fleet/probe/s1"), timeout=30)
@@ -2069,7 +2079,6 @@ class ServeTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as e:
                 urllib.request.urlopen(post_req(url) if kw is None else url, timeout=10)
             self.assertEqual(e.exception.code, 404)
-        from labmon import fleetops as FO
         FO.logout()
         v = json.loads(urllib.request.urlopen(self.base + "/fleet/op.json", timeout=10).read())
         self.assertEqual((v["boot"], v["session"]["logged_in"]), ({}, False))
@@ -2101,20 +2110,11 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(urllib.request.urlopen(self.base + "/favicon.ico", timeout=10).status, 204)
 
 
-class FleetViewCacheAndPersonBucketTest(unittest.TestCase):
+class FleetViewCacheAndPersonBucketTest(SmallTest):
     """#518：fleetview.detail 复用 state.cached_rows 与 fleetview.person 单遍定向分桶等价性。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self._old_state = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = self.tmp.name
-
-    def tearDown(self):
-        if self._old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self._old_state
-        self.tmp.cleanup()
+        isolated(self, lan="on")
 
     def test_detail_uses_cached_rows_and_person_single_pass_equivalence(self):
         from unittest import mock
@@ -2156,20 +2156,10 @@ class FleetViewCacheAndPersonBucketTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "fleet_guard.sh 多卡实测依赖 Linux bash/flock/proc")
-class MultiGpuGuardTest(unittest.TestCase):
-    """#889 P0：多卡组内服务器 fleet_guard.sh 与 fleet.analyze/record/guard_state/guard_act 逐卡保活守护测试。"""
+class MultiGpuGuardTest(_GuardScriptFixture, LargeTest):
+    """#889 真跑 fleet_guard.sh，验证逐卡保活守护。"""
 
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self._old_state = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = self.tmp.name
-
-    def tearDown(self):
-        if self._old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self._old_state
-        self.tmp.cleanup()
+    REQUIRES = frozenset({"posix", "bash"})
 
     def _mk_multi_stub(self, d: Path):
         (d / "bin").mkdir(exist_ok=True)
@@ -2185,11 +2175,11 @@ class MultiGpuGuardTest(unittest.TestCase):
             '  *) exit 1 ;;\n'
             'esac\n'
         )
-        for name, body in {"nvidia-smi": nv_sh, "setsid": "#!/bin/bash\nexec \"$@\"\n", "timeout": "#!/bin/bash\nshift 3; exec \"$@\"\n"}.items():
+        for name, body in {"nvidia-smi": nv_sh, "setsid": "#!/bin/bash\n" + self.SETSID + "\n", "timeout": "#!/bin/bash\nshift 3; exec \"$@\"\n"}.items():
             p = d / "bin" / name
             p.write_text(body)
             p.chmod(0o755)
-        # 支持逐卡 status / running / start <gpus...> / stop [gpus...] 的假 ka.sh（支持 KA_FAIL_START_GPUS 模拟部分卡启动失败）
+        # 支持逐卡 status / running / start <gpus...> / stop [gpus...] 的假 ka.sh（支持 KA_FAIL_START_FILE 模拟部分卡启动失败）
         ka_sh = (
             "#!/bin/bash\n"
             'MAP="$KA_MAP"; CALLS="$KA_CALLS"; act=$1; shift || true\n'
@@ -2222,28 +2212,20 @@ class MultiGpuGuardTest(unittest.TestCase):
             '  stop)\n'
             '    gpus=("$@")\n'
             '    [ -s "$MAP" ] || exit 0\n'
-            '    if [ "${#gpus[@]}" -eq 0 ]; then\n'
-            '      while read -r gi pg; do\n'
+            # 每张卡复用同一个宿主 PID。停卡时同步撤销假 /proc 映射，否则旧 sched 可能覆盖新进程。
+            '    tmp="$MAP.tmp"; : > "$tmp"\n'
+            '    while read -r gi pg; do\n'
+            '      if [ "${#gpus[@]}" -eq 0 ] || [[ " ${gpus[*]} " == *" $gi "* ]]; then\n'
             '        kill "$pg" 2>/dev/null || true\n'
+            '        rm -f "$GUARD_PROC/$pg/sched" "$GUARD_PROC/$pg/stat"\n'
+            '        rmdir "$GUARD_PROC/$pg"\n'
             '        grep -v -E "^$((5100 + gi))," "$NV_APPS" > "$NV_APPS.tmp" 2>/dev/null || true\n'
             '        mv -f "$NV_APPS.tmp" "$NV_APPS"\n'
-            '      done < "$MAP"\n'
-            '      : > "$MAP"\n'
-            '    else\n'
-            '      tmp="$MAP.tmp"; : > "$tmp"\n'
-            '      while read -r gi pg; do\n'
-            '        drop=0\n'
-            '        for g in "${gpus[@]}"; do [ "$gi" = "$g" ] && drop=1; done\n'
-            '        if [ "$drop" -eq 1 ]; then\n'
-            '          kill "$pg" 2>/dev/null || true\n'
-            '          grep -v -E "^$((5100 + gi))," "$NV_APPS" > "$NV_APPS.tmp" 2>/dev/null || true\n'
-            '          mv -f "$NV_APPS.tmp" "$NV_APPS"\n'
-            '        else\n'
-            '          printf "%s %s\\n" "$gi" "$pg" >> "$tmp"\n'
-            '        fi\n'
-            '      done < "$MAP"\n'
-            '      mv -f "$tmp" "$MAP"\n'
-            '    fi\n'
+            '      else\n'
+            '        printf "%s %s\\n" "$gi" "$pg" >> "$tmp"\n'
+            '      fi\n'
+            '    done < "$MAP"\n'
+            '    mv -f "$tmp" "$MAP"\n'
             '    exit 0 ;;\n'
             'esac\n'
         )
@@ -2252,10 +2234,7 @@ class MultiGpuGuardTest(unittest.TestCase):
         (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n2, GPU-m2\n3, GPU-m3\n")
         (d / "nv_apps").write_text("")
         env = {
-            **os.environ,
-            "PATH": f"{d / 'bin'}:{os.environ.get('PATH', '')}",
-            "GUARD_STATE": str(d / "guard.state"),
-            "GUARD_PROC": str(d / "proc"),
+            **self.shell_env(d),
             "GUARD_POLL": "0.2",
             "GUARD_READY_S": "3",
             "NV_CARDS": str(d / "nv_cards"),
@@ -2269,7 +2248,7 @@ class MultiGpuGuardTest(unittest.TestCase):
 
     def test_script_multi_gpu_start_partial_yield_and_stop(self):
         """4 卡 1 忙 3 闲：start 仅保 3 张闲卡；watch 中某闲卡上来实验仅停该卡让路、保留其余 2 张闲卡；stop 指定卡不动其余卡。"""
-        d = Path(self.tmp.name)
+        d = self.d
         env, ka = self._mk_multi_stub(d)
 
         def run(*args):
@@ -2289,7 +2268,7 @@ class MultiGpuGuardTest(unittest.TestCase):
             self.assertEqual(run("start", ka, "3", "守护"), "busy 1")
             self.assertEqual((d / "ka.map").read_text().strip() if (d / "ka.map").exists() else "", "")
             # 经看板长时观测确认后显式指定目标闲卡 1,2,3：仅保卡 1/2/3
-            out = run("start", ka, "3", "守护", "1,2,3")
+            out = run("start", ka, "10", "守护", "1,2,3")
             self.assertTrue(out.startswith("ok start "), out)
             ka_map = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
             self.assertEqual(set(ka_map), {"1", "2", "3"})
@@ -2299,10 +2278,7 @@ class MultiGpuGuardTest(unittest.TestCase):
             self.assertIn("3:" + ka_map["3"], state_line)
             # 卡 1 上新出现实验进程：后台 watch_multi 仅停卡 1，卡 2/3 保持保活
             add_ext(71, 9001, 1)
-            for _ in range(40):
-                if "yield_card " in (d / "guard.state").read_text():
-                    break
-                time.sleep(0.1)
+            wait_until(lambda: "yield_card " in (d / "guard.state").read_text())
             self.assertIn("yield_card ", (d / "guard.state").read_text())
             ka_map2 = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
             self.assertEqual(set(ka_map2), {"2", "3"})
@@ -2319,7 +2295,7 @@ class MultiGpuGuardTest(unittest.TestCase):
 
     def test_script_multi_gpu_adopt(self):
         """多卡借用归还：adopt multi 核对每张卡进程组与出生时钟后一次性登记，不动原进程，重调回 ok registered。"""
-        d = Path(self.tmp.name)
+        d = self.d
         env, ka = self._mk_multi_stub(d)
         tck = int(subprocess.run(["getconf", "CLK_TCK"], capture_output=True, text=True).stdout)
         btime = T0 - 86400
@@ -2341,6 +2317,153 @@ class MultiGpuGuardTest(unittest.TestCase):
             self.assertEqual(r2.stdout.strip().splitlines()[-1], f"ok registered {km['1']},{km['2']}")
         finally:
             subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+    def test_script_multi_gpu_yield_and_stop_refuse_unregistered_same_card_ka(self):
+        """回归（P1-1）：同卡混有用户自启的同脚本未登记保活（或未限卡 * 进程）时，watch 让路与 stop 均保持只读绝不误杀，其余干净卡照常让路。"""
+        d = self.d
+        env, ka = self._mk_multi_stub(d)
+        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
+
+        def run(*args):
+            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            return r.stdout.strip().splitlines()[-1]
+
+        user_proc = subprocess.Popen(["sleep", "60"])
+        try:
+            out = run("start", ka, "10", "守护")
+            self.assertTrue(out.startswith("ok start "), out)
+            (d / "ka.calls").write_text("")
+            # 用户在卡 0 上另用同一脚本起了未登记保活进程 user_proc（既在 ka.map 又在 nv_apps）
+            up = user_proc.pid
+            (d / "proc" / str(up)).mkdir(parents=True, exist_ok=True)
+            (d / "proc" / str(up) / "sched").write_text(f"python (x) ({8800}, #threads: 1)\n")
+            (d / "proc" / str(up) / "stat").write_text(f"{up} (python) S 1 {up} {up} " + "0 " * 15 + "2000 0 0\n")
+            with open(d / "ka.map", "a") as f:
+                f.write(f"0 {up}\n")
+            with open(d / "nv_apps", "a") as f:
+                f.write("8800, GPU-m0\n")
+            # 等后台 watch_multi 至少走过两轮轮询：绝不可对卡 0 调 ka.sh stop，用户自启保活必须存活
+            self.assertTrue(wait_until(lambda: (d / "ka.calls").read_text().splitlines().count("status") >= 2),
+                            "看门狗未进行两轮归属核对")
+            self.assertIsNone(user_proc.poll())
+            calls = (d / "ka.calls").read_text().splitlines()
+            self.assertFalse(any(c.startswith("stop") for c in calls), calls)
+            # 在卡 1 上起真实实验：watch_multi 精准仅让出干净的卡 1，卡 0 依旧保持只读不误杀
+            (d / "proc" / "72").mkdir(parents=True, exist_ok=True)
+            (d / "proc" / "72" / "sched").write_text("python (x) (9002, #threads: 1)\n")
+            (d / "proc" / "72" / "stat").write_text("72 (python) S 1 72 72 0\n")
+            with open(d / "nv_apps", "a") as f:
+                f.write("9002, GPU-m1\n")
+            wait_until(lambda: "yield_card " in (d / "guard.state").read_text())
+            self.assertIn("yield_card ", (d / "guard.state").read_text())
+            self.assertIsNone(user_proc.poll())
+            calls2 = [c for c in (d / "ka.calls").read_text().splitlines() if c.startswith("stop")]
+            self.assertEqual(calls2, ["stop 1"])
+            # 显式调 fleet_guard.sh stop 停卡 0：因混有未登记保活返回 ok notours 且绝不调 ka.sh stop 0
+            self.assertEqual(run("stop", ka, "test", "0"), "ok notours")
+            self.assertIsNone(user_proc.poll())
+            self.assertEqual([c for c in (d / "ka.calls").read_text().splitlines() if c.startswith("stop")], ["stop 1"])
+        finally:
+            user_proc.terminate()
+            try:
+                user_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                user_proc.kill()
+            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+    def test_script_multi_gpu_partial_start_registers_started_cards(self):
+        """回归（P2-3）：多卡批量启动部分卡成功、另一卡失败返回非零时，仍登记已成功启动的卡并拉起让路看门狗，绝不留未登记孤儿。"""
+        d = self.d
+        env, ka = self._mk_multi_stub(d)
+        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
+
+        def run(*args):
+            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            return r.stdout.strip().splitlines()[-1]
+
+        try:
+            # 模拟卡 1 启动失败，卡 0 启动成功（ka.sh start 返回 1 但保留卡 0 进程）
+            (d / "ka.fail_start").write_text("1\n")
+            out = run("start", ka, "10", "守护")
+            self.assertTrue(out.startswith("fail "), out)
+            # 卡 0 必须已被写入 guard.state 并拉起后台 watch_multi，不是孤儿！
+            self.assertTrue((d / "guard.state").exists())
+            st_line = (d / "guard.state").read_text().splitlines()[0]
+            km = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(km), {"0"})
+            self.assertIn(f"0:{km['0']}:1000", st_line)
+            # 此时用户直接在卡 0 启动实验：看门狗自动让出卡 0，绝不滞留
+            (d / "proc" / "75").mkdir(parents=True, exist_ok=True)
+            (d / "proc" / "75" / "sched").write_text("python (x) (9075, #threads: 1)\n")
+            (d / "proc" / "75" / "stat").write_text("75 (python) S 1 75 75 0\n")
+            with open(d / "nv_apps", "a") as f:
+                f.write("9075, GPU-m0\n")
+            self.assertTrue(wait_until((d / "guard.state.done").exists), "让路看门狗未退出")
+            self.assertIn("\nyield ", (d / "guard.state").read_text())
+            self.assertEqual((d / "ka.map").read_text().strip(), "")
+            self.assertFalse((d / "proc" / km["0"]).exists())
+            self.assertEqual((d / "nv_apps").read_text().splitlines(), ["9075, GPU-m0"])
+            # 场景 B：卡 1 恢复正常后重试 start，合并已登记卡 0 与新起卡 1
+            (d / "nv_apps").write_text("")
+            (d / "guard.state").unlink()
+            (d / "ka.fail_start").write_text("1\n")
+            self.assertTrue(run("start", ka, "0", "守护").startswith("fail "))
+            retry_pid = (d / "ka.map").read_text().split()[1]
+            self.assertIn(f"0:{retry_pid}:1000", (d / "guard.state").read_text())
+            (d / "ka.fail_start").write_text("")
+            out2 = run("start", ka, "0", "守护")
+            self.assertTrue(out2.startswith("ok start "), out2)
+            st2 = (d / "guard.state").read_text().splitlines()[0]
+            km2 = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(km2), {"0", "1"})
+            self.assertEqual(km2["0"], retry_pid)
+            self.assertIn(f"0:{km2['0']}:1000", st2)
+            self.assertIn(f"1:{km2['1']}:1001", st2)
+        finally:
+            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+    def test_multi_gpu_repair_checks_registered_groups(self):
+        # 端到端实测 fleet_guard.sh repair 多组身份复核 + 重开 + 混入未登记组拒修
+        d = self.d
+        env, ka = self._mk_multi_stub(d)
+        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
+        (d / "nv_util").write_text("0, 0\n1, 0\n0, 0\n1, 0\n")
+        (d / "proc" / "1").mkdir(parents=True, exist_ok=True)
+        (d / "proc" / "1" / "stat").write_text("1 (init) S 0 1 1 " + "0 " * 15 + "500 0 0\n")
+
+        def run(*args):
+            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            return r.stdout.strip().splitlines()[-1]
+
+        extra_user = subprocess.Popen(["sleep", "60"])
+        try:
+            self.assertTrue(run("start", ka, "0", "守护").startswith("ok start "))
+            st0 = (d / "guard.state").read_text().splitlines()[0].split()
+            r_t, r_pgs, r_brs = st0[1], st0[2], st0[5]
+            # 先验证：混入额外未登记保活组时 repair 拒绝动手（保持只读）
+            with open(d / "ka.map", "a") as f:
+                f.write(f"0 {extra_user.pid}\n")
+            self.assertTrue(run("repair", ka, "0", "守护", "500", r_t, r_pgs, r_brs, "2").startswith("busy "))
+            # 移除未登记组后，多组身份复核通过：停旧并重新拉起两张卡保活
+            lines = [ln for ln in (d / "ka.map").read_text().splitlines() if not ln.endswith(f" {extra_user.pid}")]
+            (d / "ka.map").write_text("\n".join(lines) + "\n")
+            out_rep = run("repair", ka, "0", "守护", "500", r_t, r_pgs, r_brs, "2")
+            self.assertTrue(out_rep.startswith("ok start "), out_rep)
+            km_new = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(km_new), {"0", "1"})
+            self.assertNotEqual(f"{km_new['0']},{km_new['1']}", r_pgs)
+        finally:
+            extra_user.terminate()
+            try:
+                extra_user.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                extra_user.kill()
+            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+
+class MultiGpuAnalysisTest(SmallTest):
+    def setUp(self):
+        isolated(self, lan="on")
 
     def test_fleet_analyze_record_and_guard_act_multi_gpu(self):
         """fleet.parse/analyze/record/guard_state/guard_act 多卡端到端：1 忙 3 闲满时仅保 3 闲卡，单卡来实验仅停该卡让路。"""
@@ -2403,112 +2526,8 @@ class MultiGpuGuardTest(unittest.TestCase):
         self.assertIn(" stop ", cmds[0])
         self.assertTrue(cmds[0].endswith(" 1") or "'1'" in cmds[0])
 
-    def test_script_multi_gpu_yield_and_stop_refuse_unregistered_same_card_ka(self):
-        """回归（P1-1）：同卡混有用户自启的同脚本未登记保活（或未限卡 * 进程）时，watch 让路与 stop 均保持只读绝不误杀，其余干净卡照常让路。"""
-        d = Path(self.tmp.name)
-        env, ka = self._mk_multi_stub(d)
-        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
-
-        def run(*args):
-            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
-            return r.stdout.strip().splitlines()[-1]
-
-        user_proc = subprocess.Popen(["sleep", "60"])
-        try:
-            out = run("start", ka, "4", "守护")
-            self.assertTrue(out.startswith("ok start "), out)
-            (d / "ka.calls").write_text("")
-            # 用户在卡 0 上另用同一脚本起了未登记保活进程 user_proc（既在 ka.map 又在 nv_apps）
-            up = user_proc.pid
-            (d / "proc" / str(up)).mkdir(parents=True, exist_ok=True)
-            (d / "proc" / str(up) / "sched").write_text(f"python (x) ({8800}, #threads: 1)\n")
-            (d / "proc" / str(up) / "stat").write_text(f"{up} (python) S 1 {up} {up} " + "0 " * 15 + "2000 0 0\n")
-            with open(d / "ka.map", "a") as f:
-                f.write(f"0 {up}\n")
-            with open(d / "nv_apps", "a") as f:
-                f.write("8800, GPU-m0\n")
-            # 等后台 watch_multi 至少走过两轮轮询：绝不可对卡 0 调 ka.sh stop，用户自启保活必须存活
-            time.sleep(0.8)
-            self.assertIsNone(user_proc.poll())
-            calls = (d / "ka.calls").read_text().splitlines()
-            self.assertFalse(any(c.startswith("stop") for c in calls), calls)
-            # 在卡 1 上起真实实验：watch_multi 精准仅让出干净的卡 1，卡 0 依旧保持只读不误杀
-            (d / "proc" / "72").mkdir(parents=True, exist_ok=True)
-            (d / "proc" / "72" / "sched").write_text("python (x) (9002, #threads: 1)\n")
-            (d / "proc" / "72" / "stat").write_text("72 (python) S 1 72 72 0\n")
-            with open(d / "nv_apps", "a") as f:
-                f.write("9002, GPU-m1\n")
-            for _ in range(40):
-                if "yield_card " in (d / "guard.state").read_text():
-                    break
-                time.sleep(0.1)
-            self.assertIn("yield_card ", (d / "guard.state").read_text())
-            self.assertIsNone(user_proc.poll())
-            calls2 = [c for c in (d / "ka.calls").read_text().splitlines() if c.startswith("stop")]
-            self.assertEqual(calls2, ["stop 1"])
-            # 显式调 fleet_guard.sh stop 停卡 0：因混有未登记保活返回 ok notours 且绝不调 ka.sh stop 0
-            self.assertEqual(run("stop", ka, "test", "0"), "ok notours")
-            self.assertIsNone(user_proc.poll())
-            self.assertEqual([c for c in (d / "ka.calls").read_text().splitlines() if c.startswith("stop")], ["stop 1"])
-        finally:
-            user_proc.terminate()
-            try:
-                user_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                user_proc.kill()
-            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
-
-    def test_script_multi_gpu_partial_start_registers_started_cards(self):
-        """回归（P2-3）：多卡批量启动部分卡成功、另一卡失败返回非零时，仍登记已成功启动的卡并拉起让路看门狗，绝不留未登记孤儿。"""
-        d = Path(self.tmp.name)
-        env, ka = self._mk_multi_stub(d)
-        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
-
-        def run(*args):
-            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
-            return r.stdout.strip().splitlines()[-1]
-
-        try:
-            # 模拟卡 1 启动失败，卡 0 启动成功（ka.sh start 返回 1 但保留卡 0 进程）
-            (d / "ka.fail_start").write_text("1\n")
-            out = run("start", ka, "4", "守护")
-            self.assertTrue(out.startswith("fail "), out)
-            # 卡 0 必须已被写入 guard.state 并拉起后台 watch_multi，不是孤儿！
-            self.assertTrue((d / "guard.state").exists())
-            st_line = (d / "guard.state").read_text().splitlines()[0]
-            km = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
-            self.assertEqual(set(km), {"0"})
-            self.assertIn(f"0:{km['0']}:1000", st_line)
-            # 此时用户直接在卡 0 启动实验：看门狗自动让出卡 0，绝不滞留
-            (d / "proc" / "75").mkdir(parents=True, exist_ok=True)
-            (d / "proc" / "75" / "sched").write_text("python (x) (9075, #threads: 1)\n")
-            (d / "proc" / "75" / "stat").write_text("75 (python) S 1 75 75 0\n")
-            with open(d / "nv_apps", "a") as f:
-                f.write("9075, GPU-m0\n")
-            for _ in range(40):
-                if "\nyield " in (d / "guard.state").read_text():
-                    break
-                time.sleep(0.1)
-            self.assertIn("\nyield ", (d / "guard.state").read_text())
-            self.assertEqual((d / "ka.map").read_text().strip(), "")
-            # 场景 B：卡 1 恢复正常后重试 start，合并已登记卡 0 与新起卡 1
-            (d / "nv_apps").write_text("")
-            (d / "guard.state").unlink()
-            (d / "ka.fail_start").write_text("1\n")
-            self.assertTrue(run("start", ka, "0", "守护").startswith("fail "))
-            (d / "ka.fail_start").write_text("")
-            out2 = run("start", ka, "0", "守护")
-            self.assertTrue(out2.startswith("ok start "), out2)
-            st2 = (d / "guard.state").read_text().splitlines()[0]
-            km2 = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
-            self.assertEqual(set(km2), {"0", "1"})
-            self.assertIn(f"0:{km2['0']}:1000", st2)
-            self.assertIn(f"1:{km2['1']}:1001", st2)
-        finally:
-            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
-
     def test_multi_gpu_zero_util_stall_track_and_repair(self):
-        """回归（P2-4）：多卡多进程组登记持续全零利用率时，完整生成多组 identity、触发 zero_cards/_guard_stall/_guard_repair 并经 fleet_guard.sh repair 现场复核重开。"""
+        """回归（P2-4）：多卡多进程组登记持续全零利用率时，完整生成多组 identity、触发 zero_cards/_guard_stall/_guard_repair 。"""
         cfg = {"interval": 600, "lease_days": 7, "private_pools": [], "keepalive": ["keep_alive"],
                "keepalive_cmd": "bash /x/ka.sh", "guard_idle_min": 60, "guard_watch_min": 5,
                "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3}, "rules": [], "servers": []}
@@ -2552,42 +2571,6 @@ class MultiGpuGuardTest(unittest.TestCase):
         self.assertNotIn("identity", a_bad["guard"])
         self.assertNotIn("zero_cards", a_bad["guard"])
         self.assertIsNone(F._guard_stall(a_bad))
-        # 端到端实测 fleet_guard.sh repair 多组身份复核 + 重开 + 混入未登记组拒修
-        d = Path(self.tmp.name)
-        env, ka = self._mk_multi_stub(d)
-        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n")
-        (d / "nv_util").write_text("0, 0\n1, 0\n0, 0\n1, 0\n")
-        (d / "proc" / "1").mkdir(parents=True, exist_ok=True)
-        (d / "proc" / "1" / "stat").write_text("1 (init) S 0 1 1 " + "0 " * 15 + "500 0 0\n")
-
-        def run(*args):
-            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
-            return r.stdout.strip().splitlines()[-1]
-
-        extra_user = subprocess.Popen(["sleep", "60"])
-        try:
-            self.assertTrue(run("start", ka, "0", "守护").startswith("ok start "))
-            st0 = (d / "guard.state").read_text().splitlines()[0].split()
-            r_t, r_pgs, r_brs = st0[1], st0[2], st0[5]
-            # 先验证：混入额外未登记保活组时 repair 拒绝动手（保持只读）
-            with open(d / "ka.map", "a") as f:
-                f.write(f"0 {extra_user.pid}\n")
-            self.assertTrue(run("repair", ka, "0", "守护", "500", r_t, r_pgs, r_brs, "2").startswith("busy "))
-            # 移除未登记组后，多组身份复核通过：停旧并重新拉起两张卡保活
-            lines = [ln for ln in (d / "ka.map").read_text().splitlines() if not ln.endswith(f" {extra_user.pid}")]
-            (d / "ka.map").write_text("\n".join(lines) + "\n")
-            out_rep = run("repair", ka, "0", "守护", "500", r_t, r_pgs, r_brs, "2")
-            self.assertTrue(out_rep.startswith("ok start "), out_rep)
-            km_new = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
-            self.assertEqual(set(km_new), {"0", "1"})
-            self.assertNotEqual(f"{km_new['0']},{km_new['1']}", r_pgs)
-        finally:
-            extra_user.terminate()
-            try:
-                extra_user.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                extra_user.kill()
-            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
 
     def test_per_card_keepalive_flag_analyze_and_from_worker(self):
         """#889 PR3：多卡混合保活（1 忙 2 保活 1 空）下 analyze() 与 from_worker() 精准只给保活卡打 ka=True。"""
@@ -2646,24 +2629,12 @@ class MultiGpuGuardTest(unittest.TestCase):
         self.assertEqual([bool(g.get("ka")) for g in fw["gpus"]], [False, True, True, False])
 
 
-class FleetGpuQuotaTest(unittest.TestCase):
+class FleetGpuQuotaTest(SmallTest):
     """#903：平台服务器专用/公用池配额按 GPU 卡数核算、离线回退 boot.json 与池余量唯一实现单测。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.old_env = {k: os.environ.get(k) for k in ("LABMON_STATE", "LABMON_HOSTS")}
-        os.environ["LABMON_STATE"] = self.tmp.name
-        self.hf = Path(self.tmp.name) / "hosts.toml"
+        self.hf = isolated(self, lan="on") / "hosts.toml"
         self.hf.write_text("", encoding="utf-8")
-        os.environ["LABMON_HOSTS"] = str(self.hf)
-
-    def tearDown(self):
-        for k, v in self.old_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        self.tmp.cleanup()
 
     def _raw_ngpu(self, n: int) -> str:
         lines = [
@@ -2677,12 +2648,9 @@ class FleetGpuQuotaTest(unittest.TestCase):
         lines += ["@@ util"] + [f"{i}, 20" for i in range(n)] + ["@@ cpu", "0 0 5000000000 5000000000", "@@ apps", "@@ map", "@@ ps"]
         return "\n".join(lines) + "\n"
 
-    def test_4gpu_fills_private_max_and_offline_boot_fallback(self):
-        from labmon import fleetboot as FB
-        from tests.fixtures import fleet_cfg
-
+    def test_4gpu_fills_private_max(self):
         # 1) 1 台 4 卡容器实时采集占满 private_max=4
-        c4 = fleet_cfg(private_pools=["P"], private_max=4, public_max=2,
+        c4 = cfg(private_pools=["P"], private_max=4, public_max=2,
                        servers=[{"id": "s4", "holder": "AA", "job": "AA", "ssh": "root@198.51.100.29", "port": 15001, "pool": "P"}])
         F.tick(T0, lambda s, scan=None: (self._raw_ngpu(4), None), c4, force="s4")
         v4 = FV.view([], T0, c4)
@@ -2690,8 +2658,9 @@ class FleetGpuQuotaTest(unittest.TestCase):
         self.assertEqual(v4["quota"], {"private": 4, "private_servers": 1, "private_max": 4,
                                        "public": 0, "public_servers": 0, "public_max": 2, "private_pools": ["P"]})
 
+    def test_offline_boot_fallback(self):
         # 2) 离线/尚未探到时回退 boot.json 中 clone 的 allocatedQuantity 汇总（含多 role 汇总、boot.gpu 二级回退与缺省 1）
-        c_mix = fleet_cfg(private_pools=["P"], private_max=4, public_max=4,
+        c_mix = cfg(private_pools=["P"], private_max=4, public_max=4,
                           servers=[
                               {"id": "off4", "holder": "AA", "job": "AA", "ssh": "root@198.51.100.29", "port": 15001, "pool": "P"},
                               {"id": "off_multi", "holder": "BB", "job": "BB", "ssh": "root@198.51.100.27", "port": 15002, "pool": "PUB"},
@@ -2714,12 +2683,13 @@ class FleetGpuQuotaTest(unittest.TestCase):
         self.assertEqual(v_off["quota"]["public"], 6)
         self.assertEqual(v_off["quota"]["public_servers"], 3)
 
+    def test_quota_combines_fleet_and_mine(self):
         # 3) 1 台 2 卡组内机 + 1 台 1 卡自用机 → 共 3 卡 2 台
         self.hf.write_text(
             '[[hosts]]\nid = "m1"\nlabel = "自用1卡"\nssh = "root@198.51.100.29"\nport = 15155\n'
             'platform_job = "ME"\nplatform_pool = "P"\n', encoding="utf-8"
         )
-        c2 = fleet_cfg(private_pools=["P"], private_max=4, public_max=2,
+        c2 = cfg(private_pools=["P"], private_max=4, public_max=2,
                        servers=[{"id": "s2", "holder": "AA", "job": "AA", "ssh": "root@198.51.100.29", "port": 15001, "pool": "P"}])
         F.tick(T0, lambda s, scan=None: (self._raw_ngpu(2), None), c2, force="s2")
         mine_host = [{"id": "m1", "label": "自用1卡", "worker_up": True, "age": 5, "lan_off": False,
@@ -2728,6 +2698,7 @@ class FleetGpuQuotaTest(unittest.TestCase):
         self.assertEqual((v2["quota"]["private"], v2["quota"]["private_servers"]), (3, 2))
         self.assertEqual((v2["servers"][0]["gpus"], v2["mine"][0]["gpus"]), (2, 1))
 
+    def test_pool_avail_gpus(self):
         # 4) pool_avail_gpus 唯一实现边界
         self.assertEqual(FB.pool_avail_gpus([], None), (None, False))
         self.assertEqual(FB.pool_avail_gpus([], T0), (0, True))
@@ -2736,6 +2707,7 @@ class FleetGpuQuotaTest(unittest.TestCase):
                                              {"specificationId": "b", "quantityAvailable": 0}], T0), (2, False))
         self.assertEqual(FB.pool_avail_gpus([{"specificationId": "a", "quantityAvailable": None}], T0), (None, False))
 
+    def test_stale_mine_quota_falls_back_to_boot(self):
         # 5) 回归（#903 预审项 1）：离线/过期或 lan_off 自用主机必须回退 boot.json（4 卡），不读取过期快照残留的旧 1 卡；
         #    无 boot.json 时才下沉回退过期快照卡数；quota_usage 遇到未预填 gpus 的入参且 boots=None 时自动加载 boot.json
         self.hf.write_text(
@@ -2744,7 +2716,7 @@ class FleetGpuQuotaTest(unittest.TestCase):
             '[[hosts]]\nid = "m_noboot"\nlabel = "自用无boot"\nssh = "root@198.51.100.29"\nport = 15157\n'
             'platform_job = "ME2"\nplatform_pool = "PUB"\n', encoding="utf-8"
         )
-        c_stale = fleet_cfg(private_pools=["P"], private_max=4, public_max=4, servers=[])
+        c_stale = cfg(private_pools=["P"], private_max=4, public_max=4, servers=[])
         save_json(F.state_file("boot.json"), {
             "m4": {"pool": "P", "clone": {"cloneTaskRoleVOList": [{"allocatedQuantity": 4}]}},
         })
@@ -2766,6 +2738,7 @@ class FleetGpuQuotaTest(unittest.TestCase):
         q_lazy = FB.quota_usage(c_stale, hosts=stale_hosts, servers=[], mine_rows=[{"id": "m4", "pool": "P"}])
         self.assertEqual(q_lazy["private"], 4)
 
+    def test_clone_quota_counts_all_roles(self):
         # 6) 回归（#903 预审项 4）：多 role 克隆配置显式 0 卡辅助 role 不误加 1 卡，且 fleetboot.check() 汇总全 role 卡数
         self.assertEqual(FB.gpus_of_clone({"cloneTaskRoleVOList": [{"allocatedQuantity": 4}, {"allocatedQuantity": 0}]}), 4)
         self.assertEqual(FB.gpus_of_clone({"cloneTaskRoleVOList": [{"allocatedQuantity": 2}, {"allocatedQuantity": 2}]}), 4)
@@ -2805,13 +2778,8 @@ class FleetGpuQuotaTest(unittest.TestCase):
         chk_0_0 = FB.check(fake_cli, c_0_0)
         self.assertTrue(any(x["item"] == "GPU 卡数" and x["ok"] is False for x in chk_0_0))
 
-    def test_multi_gpu_role_not_overridden_by_single_container_probe(self):
-        """#903 终审 P2 回归：多 GPU role 作业在线探测单容器卡数时，绝不压低总卡数（覆盖 server_gpus/view/quota_usage/preview/自用主机）。"""
-        from labmon import fleetboot as FB
-        from labmon import fleetops as FO
-        from tests.fixtures import fake_status, fleet_cfg
-
-        clone_2x2 = {
+    def _clone_2x2(self):
+        return {
             "taskName": "AA", "poolId": "p1", "machineAmount": 1, "envMap": {},
             "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
             "cloneTaskRoleVOList": [
@@ -2821,6 +2789,10 @@ class FleetGpuQuotaTest(unittest.TestCase):
                  "runCmd": "sleep infinity", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15002"}]},
             ],
         }
+
+    def test_multi_gpu_role_not_overridden_by_single_container_probe(self):
+        """#903 单容器探测值不能压低多角色作业的卡数。"""
+        clone_2x2 = self._clone_2x2()
         clone_1pos_1zero = {
             "taskName": "BB", "poolId": "p1",
             "cloneTaskRoleVOList": [{"allocatedQuantity": 4}, {"allocatedQuantity": 0}],
@@ -2844,6 +2816,8 @@ class FleetGpuQuotaTest(unittest.TestCase):
         self.assertEqual(FB.server_gpus(boot_rec={"clone": clone_zero_only, "gpu": 3}), 3)
         self.assertIsNone(FB.server_gpus(boot_rec={"clone": clone_zero_only}, default=None))
 
+    def test_multi_gpu_role_in_view_and_quota(self):
+        clone_2x2 = self._clone_2x2()
         # 2) 端到端集成：组内服务器（探针 sample 2 卡）与自用主机（新鲜 worker 快照 2 卡）均为 2x2 多 role 作业
         self.hf.write_text(
             '[fleet]\nprivate_pools = ["P"]\nprivate_max = 4\npublic_max = 4\n'
@@ -2852,7 +2826,7 @@ class FleetGpuQuotaTest(unittest.TestCase):
             'platform_pool = "U"\nplatform_job = "ME"\n',
             encoding="utf-8",
         )
-        c_cfg = fleet_cfg(
+        c_cfg = cfg(
             private_pools=["P"], private_max=4, public_max=4,
             servers=[{"id": "s2x2", "holder": "AA", "job": "AA", "ssh": "root@198.51.100.29", "port": 15001, "pool": "P"}],
         )
@@ -2884,6 +2858,10 @@ class FleetGpuQuotaTest(unittest.TestCase):
         self.assertFalse(q_item["ok"], q_item)
         self.assertIn("开完 6 卡（上限 4 卡）", q_item["note"])
 
+        self._assert_pool_running_gpus(c_cfg, clone_2x2, snap_hosts)
+
+    def _assert_pool_running_gpus(self, c_cfg, clone_2x2, snap_hosts):
+        live_2_sample = {"gpus": [{"i": 0}, {"i": 1}]}
         # fleetops._job_gpus 与 _pool_running_gpus 消费同一 server_gpus 口径，同样按 4 卡核算
         self.assertEqual(
             FO._job_gpus({"id": "j_s2x2", "taskName": "AA", "poolName": "P"},
