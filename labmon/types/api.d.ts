@@ -173,6 +173,7 @@ export type FleetView =
   | {error: string; servers: readonly []; mine: readonly []}
   | {
       scope?: "self";
+      ops?: {boot?: Readonly<Record<string, {needs_ka?: boolean}>>} | null;
       servers: readonly FleetServer[];
       mine: readonly FleetServer[];
       holders: readonly {holder: string; servers: readonly string[]}[];

@@ -836,7 +836,7 @@ const canEditExt = h => !!(h?.standalone && LIVE && ME && !isOtherPersonalStanda
 const canCtrlOwnExtWorker = h => !!(h && !isEphemeralHost(h) && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
 // 主机页手动拉起 worker（POST /api/worker/start，#445、#483、#481）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !isEphemeralHost(h) && hostSupports(h, "worker_ctrl").ok && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
+const canStartWorker = h => !!(h && !isEphemeralHost(h) && !needsKa(srvForHost(h)) && hostSupports(h, "worker_ctrl").ok && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));

@@ -274,10 +274,14 @@ function srvBtns(x) {
   const move = specs.length === 1 ? "" : `<button class="btn" data-fop="wiz" data-kind="move" data-id="${esc(x.id)}" ${dis || !specs.length ? "disabled" : ""} ${tip(!specs.length ? poolEmptyText(fops().pools_t) : x.mine ? "同人同池停旧后立刻按新规格（物理节点）开新的，旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令")}>${icon("server")}换节点</button>`;
   const off = `<span class="vsep"></span>` + opPop("off", x, `<button class="btn danger" data-fop="offpick" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "在平台上停掉你这台的作业，自用主机标成已归还（看板不再连它）。点了先出确认" : "在平台上停掉这台的作业，并从清单删掉这台的登记（开机参数、事件与用量留着；要用就在池里「+ 开新的」）。点了先出确认")}>${icon("power")}关机</button>`,
     () => offAsk(x), () => offGo(x));
-  if (x.mine) { const h = hostForSrv(x); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
-  if (isPromotedSrv(x)) { const h = hostForSrv(x); return (h ? renewBtns(h) : (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x)) + (x.state === "down" ? "" : swap + move) + off; }
+  if (isManagedScmSrv(x)) {
+    const h = hostForSrv(x);
+    const renew = needsKa(x) ? workerRecovery(x) : h ? renewBtns(h) : x.mine ? ""
+      : (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
+    return renew + (x.state === "down" ? "" : swap + move) + off;
+  }
   const probe = `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
-  if (borrowOf(x)) return probe + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
+  if (borrowOf(x)) return probe + workerRecovery(x) + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
   return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
     x.state === "idle" || /主机密钥/.test(x.error || "") ? `<button class="btn" data-fop="ka" data-id="${esc(x.id)}" ${dis} ${tip(`ssh 上去开保活，已在跑就不重开，不碰平台。\n先探一次，在跑实验就不开；开后盯 ${fops().guard?.watch_min ?? 5} 分钟，有实验或这人自己的保活上来就让出。\n主机密钥变了的先清掉旧密钥`)}>${icon("zap")}开保活</button>` : "",
     x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "",

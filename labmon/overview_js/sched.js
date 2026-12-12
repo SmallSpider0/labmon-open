@@ -2295,6 +2295,7 @@ function renewChip(h, {skipIncluded = true} = {}) {
     const lbl = run.auto_mode ? "自动续租中" : "续租中";
     return `<span class="badge b-warn" ${tip(run.auto_mode === "force" ? "临期自动强续保卡进行中" : run.auto_mode === "gentle" ? "优雅自动续租进行中" : "平台续租进行中")}>${lbl}</span>`;
   }
+  if (needsKa(sx)) return `<span class="badge b-warn">worker 待恢复</span>`;
   if (run?.error) return `<span class="badge b-bad">续租停下</span>`;
   if (skipIncluded) {
     const skb = skipBadge(sx) || skipBadge(h);
@@ -2324,7 +2325,7 @@ function renewChip(h, {skipIncluded = true} = {}) {
 }
 const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开（无有效会话时自动无感登录平台）";
 // 续租一台（主机页与组内服务器抽屉共用）：点了先在按钮旁确认，会中断在跑的要勾上。会中断是红框，可以续租了（primary）是主色
-const goRenew = (x, primary = false) => !x ? "" : opPop("renew", x,
+const goRenew = (x, primary = false) => !x || needsKa(x) ? "" : opPop("renew", x,
   `<button class="btn ${FRISKY(x) ? "danger" : primary ? "pri" : ""}" data-fop="renewone" data-id="${esc(x.id)}" ${fops().op?.active ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
   () => renewAsk(x),
   () => `<button class="btn pri${FRISKY(x) ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>${FBUSY(x) ? "中断并续租" : "续租"}</button>`);
@@ -2342,6 +2343,7 @@ function renewBtns(h) {
   if (!hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";
   if (!canOps()) return opsNote();
   const r = h.renew, id = esc(h.id), dis = fops().op?.active ? "disabled" : "", sx = srvForHost(h);
+  if (needsKa(sx)) return "";  // 主机页与主机抽屉统一在续租卡里恢复，避免重复按钮。
   const rb = (act, cls, ic, text, hint = "") => `<button class="btn ${cls}" data-renew="${act}" data-host="${id}" ${dis} ${hint ? tip(hint) : ""}>${ic ? icon(ic) : ""}${text}</button>`;
   const pb = (k, cls, ic, text, hint) => `<button class="btn ${cls}" data-fop="rpop" data-kind="${k}" data-id="${id}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
   if (r?.state === "held") return rb("cancel", "pri", "play", "恢复放行", `${r.why ? r.why + "\n" : ""}撤掉 drain，worker 照常放行排队任务`);
@@ -2360,15 +2362,25 @@ function renewBtns(h) {
     : rb("cancel", "undo", "undo", "取消预备", "撤掉预备时下的指令，恢复放行新任务");
   return undo + goRenew(sx, r.state === "ready") + skipRenewBtn(sx || h) + skipRecoverBtn(sx || h);
 }
-// 续租卡：只在续租进行中或停下时出现（进度与「继续」）；按钮都在概况条里
+// 新作业已运行后，能否继续恢复只看当前登记的标记。操作回执可随时收起或被覆盖。
+const needsKa = x => !!(x && fops().boot?.[x.id]?.needs_ka);
+function workerRecovery(x) {
+  if (!needsKa(x)) return "";
+  const op = fops().op;
+  if (op?.active && op.ids?.includes(x.id)) return "";
+  const lent = rpBorrowed(x);
+  const msg = lent ? "借用中的 worker 待恢复，等待看板采集。" : "新作业已运行，worker 待恢复。";
+  const go = !lent && isManagedScmSrv(x) && canOps()
+    ? `<button type="button" class="btn pri" data-fop="ka" data-id="${esc(x.id)}" ${op?.active ? "disabled" : ""} ${tip("只等 ssh、拉起 worker 并处理续租预备，不会重开作业")}>${icon("renew")}继续恢复</button>` : "";
+  return `<span class="sm">${msg}</span>${go}`;
+}
 function renewCard(h) {
-  const sx = srvForHost(h), sid = sx?.id || h.id, lent = h.borrow && !h.borrow.swap && LIVE && sx;
-  if ((!h.platform && !lent) || !hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";
-  const run = renewOpForHost(h), P = fPanel(sx || {id: h.id});
-  if (!P.h) return "";
+  const sx = srvForHost(h), lent = h.borrow && !h.borrow.swap && LIVE && sx;
+  if ((!h.platform && !lent && !needsKa(sx)) || !hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";
+  const P = fPanel(sx || {id: h.id}), recovery = workerRecovery(sx);
+  if (!P.h && !recovery) return "";
   const lease = h.lease_end ? `${ts(h.lease_end)} 到期（${leaseRem(h.lease_end)}）` : "租期未知";
-  const k = P.h.lastIndexOf('<div class="rn">'), go = `<button class="btn pri" data-fop="ka" data-id="${esc(sid)}" ${tip("只等 ssh、拉起 worker，不碰平台")}>${icon("renew")}继续</button>`;
-  const body = !lent && run?.error && run.servers?.[sid]?.up && k >= 0 ? P.h.slice(0, k + 16) + go + P.h.slice(k + 16) : P.h;     // 「继续」放在「知道了」前面
+  const body = (recovery ? `<div class="rn">${recovery}</div>` : "") + P.h;
   return `<div class="card"><div class="chd"><b style="display:inline-flex;align-items:center;gap:6px">${icon("cloud")}平台续租</b>${helpTip("scm_renew")}<span class="sm mut">${lease}</span></div>${body}</div>`;
 }
 async function renewAct(act, id) {               // 预备续租、取消预备（续租本身走组内操作）

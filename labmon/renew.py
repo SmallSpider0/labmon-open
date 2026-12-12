@@ -391,6 +391,10 @@ class _RenewRound:
         )
         e["auto_res"] = {"at": round(at), "off": off} if at else None
         is_busy = hid in self.busy_set or (bool(fid) and fid in self.busy_set)
+        # 新租期已可见，但 worker 还没恢复时，不能按换租期撤掉旧排空或提前唤醒。
+        if slot_obj and self.FO._pending_service(slot_obj, self.boot.get(slot_obj["id"], {})):
+            e["renew"] = st["res"].get(hid)
+            return
         # 复用唯一实现 fleetops.slot_auto_renew_enabled 判定自动续租开关与归属算力池（#908）
         if slot_obj is not None and fcfg:
             auto_en, pid = self.FO.slot_auto_renew_enabled(slot_obj, fcfg, pool_map=self.pool_map, hosts_cfg=self.cfg)
@@ -602,27 +606,29 @@ def after(hid: str, label: str, lease_end: float | None,
     loss = (state()["renewing"].get(hid) or {}).get("loss") or {}
     notes = []
     if loss.get("fatal"):                     # 先挡住再拉 worker：这些任务要的本地文件已随容器重启清空
-        ovr("add", "drain", hid, lease_end + EXTRA_S if lease_end else None)
+        if ovr("add", "drain", hid, lease_end + EXTRA_S if lease_end else None):
+            raise P.PlatformError("无法下发 drain，暂不拉起 worker，请检查不可自愈的本地依赖")
         why = (f"{_names(loss['fatal'])} 要用的本地文件（{'、'.join(loss['dirs'])}）已随容器重启清空，worker 保持不放行；"
                "补好文件或改好清单后点「恢复放行」")
         _update(lambda st: st["res"].__setitem__(hid, {"t": round(time.time()), "auto": False, "mode": "drain", "state": "held",
                                                         "why": why, "loss": loss}))
     rc, out = start_worker(hid)
-    notes.append("worker 已拉起" if rc == 0 else f"worker 拉起失败（退出码 {rc}）")
-    was_res = hid in state()["res"]
+    if rc:
+        raise P.PlatformError(f"worker 拉起失败（退出码 {rc}）")
+    notes.append("worker 已拉起")
     drop_res = False
     if loss.get("fatal"):
         notes.append(f"保持不放行：{_names(loss['fatal'])} 要用的本地文件已清空，处理后点「恢复放行」")
-    elif was_res:
-        rc2 = _release(hid, ovr)
-        notes.append("已恢复放行" if rc2 == 0 else f"解除预备失败（退出码 {rc2}）")
-        drop_res = rc2 == 0
-    if rc:
-        if drop_res:
-            _update(lambda st: st["res"].pop(hid, None))
-        raise P.PlatformError("；".join(notes))
+    elif (reservation := state()["res"].get(hid)) is not None:
+        if reservation.get("state") == "held":
+            raise P.PlatformError("启动期间主机进入保持不放行状态，请核对本地依赖后继续恢复")
+        rc = _release(hid, ovr)
+        if rc:
+            raise P.PlatformError(f"worker 已拉起，解除预备失败（退出码 {rc}）")
+        notes.append("已恢复放行")
+        drop_res = True
     now = round(t if t is not None else time.time())
-    ready_wake = not loss.get("fatal") and (not was_res or drop_res)
+    ready_wake = not loss.get("fatal")
     wake_msg = (f"{label} 续租已完成" + (f"（新租期约到 {fmt_time(lease_end)}）" if lease_end else "")
                 + "，预备已解除、worker 已恢复可用，可恢复安排任务")
 

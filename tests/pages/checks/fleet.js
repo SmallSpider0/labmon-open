@@ -399,6 +399,53 @@ module.exports = function register(ctx) {
     ok(run(C, "POSTS.length === 1 && !GDDRAFT.busy && GDDRAFT.err === '测试保存失败'"), "重复提交或丢了失败提示");
     has(run(C, "autoOpsDrawer()"), 'value="0"', "保存失败后丢草稿");
   });
+  ta("overview", "待恢复入口独立于操作回执，点击只请求该机的 ka", async () => {
+    const C = accCtx(OV, ADMIN_ME, "#/host/srv-a"), sent = [];
+    run(C, `pollOps = () => {};
+      D.fleet.ops = {...fops(), op: {}, boot: {"srv-a": {needs_ka: true}, "srv-b": {needs_ka: true}}};
+      HKA = D.hosts.find(h => h.id === "srv-a");`);
+    const card = () => run(C, "renewCard(HKA)");
+    has(card(), "待恢复");
+    has(card(), "继续恢复");
+    has(run(C, 'srvBtns(srvById("srv-a"))'), 'data-fop="ka"');
+    ok(!run(C, 'srvBtns(srvById("srv-b"))').includes('data-fop="ka"'), "借用中不能手动开保活");
+    run(C, 'D.fleet.ops.op = {kind: "renew", ids: ["srv-d"], steps: [], error: "失败"}');
+    const btn = card().match(/data-fop="(ka)" data-id="([^"]+)"/);
+    ok(btn && btn[2] === "srv-a", "操作结果覆盖后恢复目标有误");
+    run(C, 'D.fleet.ops.op.active = true');
+    ok(!/data-fop="ka"[^>]*>/.test(card()) || /data-fop="ka"[^>]*disabled/.test(card()), "在途操作时不可重复提交");
+    run(C, 'D.fleet.ops.op.active = false');
+    C.fetch = async (url, opts) => {
+      sent.push([url, opts.method, JSON.parse(opts.body)]);
+      return {ok: true, json: async () => ({})};
+    };
+    clickOn(C, "[data-fop]", {fop: btn[1], id: btn[2]}, "button");
+    await Promise.resolve();
+    ok(JSON.stringify(sent) === '[["fleet/op/ka","POST",{"ids":["srv-a"]}]]', "恢复请求有误：" + JSON.stringify(sent));
+  });
+  t("overview", "异名升格机待恢复时按平台编号操作，批量续租和普通启动不绕过善后", () => {
+    const C = accCtx(OV, ADMIN_ME, "#/host/resident");
+    run(C, `HKA = D.hosts.find(h => h.id === "srv-a");
+      Object.assign(HKA, {id: "resident", worker_up: false, platform: {fleet_id: "srv-d"}});
+      Object.assign(srvById("srv-d"), {promoted: true, host_id: "resident"});
+      D.fleet.ops = {...fops(), op: null, boot: {"srv-d": {needs_ka: true}}};`);
+    for (const width of [375, 1440]) {
+      C.innerWidth = width;
+      const body = page(C, "#/host/resident");
+      has(body, 'data-fop="ka" data-id="srv-d"');
+      ok((body.match(/data-fop="ka"/g) || []).length === 1, "主机页出现了重复的恢复按钮");
+      ok(!body.includes('data-wstart="resident"'), "普通启动绕过了续租保护");
+    }
+    has(run(C, 'srvBtns(srvById("srv-d"))'), 'data-fop="ka" data-id="srv-d"');
+    ok(/data-rsel="srv-d"\s+disabled/.test(run(C, 'renewDrawer("srv-d")')), "待恢复机仍可勾选");
+    ok(!run(C, "rpBody(RPICK).ids.length"), "待恢复机仍会被批量续租");
+    run(C, 'D.fleet.ops.op = {kind: "ka", ids: ["srv-d"], active: true, steps: [], t0: D.generated}');
+    ok(!run(C, "renewCard(HKA)").includes('data-fop="ka"'), "恢复中不应重复操作");
+    run(C, "D.fleet.ops.op = null; ME.ops = false");
+    ok(!run(C, "renewCard(HKA)").includes('data-fop="ka"'), "无平台操作权限不应显示按钮");
+    run(C, 'ME.ops = true; D.fleet.ops.boot["srv-d"].needs_ka = false');
+    ok(!run(C, "renewCard(HKA)"), "恢复完成后仍显示待恢复卡片");
+  });
   ta("overview", "批量续租与与平台核对（#917）：未登录时直接发起操作，零 captcha 请求与零验证码弹窗", async () => {
     const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/renew/srv-d");
     run(C, `render(true); OPS = {...fops(), session: {logged_in: false, state: "none"}}; RPICK.ack.add("srv-d");
