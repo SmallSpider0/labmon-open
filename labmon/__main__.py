@@ -89,7 +89,7 @@ from . import projects as PJ
 from . import projsync as PS
 from . import service as S
 from . import users as U
-from .api import OVR, WORKER_ACTS, borrow_text
+from .api import OVR, WORKER_ACTS, borrow_text, lease_text
 from .config import PORT, ConfigError, brief, check_future, fmt_time, parse_time, stale_limit
 from .platform import PlatformError
 from .serve import serve
@@ -204,11 +204,7 @@ def _cmd_host_list(rest: list[str]) -> int:
     for h in hosts_list:
         st_parts = [str(h.get("state_text") or (f"已归还 {h['returned']}" if h.get("returned") else "在用"))]
         if not h.get("returned"):
-            bt = borrow_text(h.get("borrow"))
-            if bt:
-                st_parts.append(bt)
-            if h.get("lease_end"):
-                st_parts.append(f"租期到 {fmt_time(h['lease_end'])}")
+            st_parts.extend(part for part in (borrow_text(h.get("borrow")), lease_text(h)) if part)
         table_rows.append((
             str(h["id"]),
             " · ".join(st_parts),

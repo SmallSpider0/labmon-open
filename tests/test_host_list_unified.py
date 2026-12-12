@@ -198,6 +198,8 @@ class UnifiedHostListIntegrationTest(MediumTest):
             # 让 ext-pub 模拟 worker 未运行
             alive = hid != "ext-pub"
             e = O._host_entry(h, _agent_raw(rt_st, t=self.now, alive=alive), None, False, None, sd, self.now, pool_map=pm)
+            if hid in ("srv-self", "srv-swap"):
+                e["lease_end"] = self.now + 86400
             e["worker_up"] = bool(e["status"] and (self.now - float(e["status"].get("t") or 0)) < CF.STALE_S)
             snap_hosts.append(e)
         # 离线主机
@@ -275,10 +277,15 @@ class UnifiedHostListIntegrationTest(MediumTest):
         self.assertIn("srv-self", by_key)
         self.assertIn("在线", by_key["srv-self"])
         self.assertIn("1×A6000", by_key["srv-self"])
+        when = CF.fmt_time(self.now + 86400)
+        self.assertIn(f"租期到 {when}（续租重启容器，非收回）", by_key["srv-self"])
 
         self.assertIn("srv-swap", by_key)
         self.assertIn("借自 Dave", by_key["srv-swap"])
         self.assertIn("限时归还", by_key["srv-swap"])
+        self.assertIn("换给自己借来的，约定 12-20 18:00 还", by_key["srv-swap"])
+        self.assertIn(f"主机租期到 {when}", by_key["srv-swap"])
+        self.assertNotIn("续租重启", by_key["srv-swap"])
 
         self.assertIn("ext-pub", by_key)
         self.assertIn("worker 未运行", by_key["ext-pub"])
@@ -291,6 +298,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
 
         self.assertIn("rent-a", by_key)
         self.assertIn("外租限时", by_key["rent-a"])
+        self.assertIn("外租到期 12-20 18:00", by_key["rent-a"])
         self.assertIn("1×RTX 4090", by_key["rent-a"])
 
         self.assertIn("srv-off", by_key)
