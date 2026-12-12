@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any, Mapping, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -544,7 +545,7 @@ def clear_sent(hid: str) -> None:
             DB.delete_host_cursors(hid)
 
 
-def _series(h: dict, st: dict, t: float) -> list[dict]:
+def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
     """主机曲线（series/<主机>.jsonl，7 天）记这一轮一行，返回近 SHOW_S 的全部行（页面上的点由 _thin 抽稀，gpu_busy 的 24 小时平均用全部行）。"""
     info = st["info"]
     f = state_dir() / "series" / f"{h['id']}.jsonl"
@@ -1097,10 +1098,10 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     return prog, for_host
 
 
-def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
+def _carry_dep_last(e: CP.HostEntry, prev: Mapping[str, Any] | None, t: float) -> None:
     """主机本轮超时或 status.json 暂不可读时，沿用 prev 中宽限期（DEP_STALE_S）内最后有效的 todo 与时钟偏差，
     防止跨轮采集与下发路径退回 SQLite 历史旧 done 提前放行跨主机下游（#731）；由 users._clean_host 剥离，绝不暴露到 HTTP 视图。"""
-    if not isinstance(prev, dict):
+    if not isinstance(prev, Mapping):
         return
     if e.get("clock_skew") is None and isinstance(prev.get("clock_skew"), (int, float)) and not isinstance(prev.get("clock_skew"), bool):
         e["clock_skew"] = prev["clock_skew"]
@@ -1118,8 +1119,9 @@ def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
     e["dep_last"] = dl_entry
 
 
-def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float,
-                *, pool_map: dict[str, dict] | None = None) -> dict:
+def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, lan_off: bool,
+                prev: Mapping[str, Any] | None, sd: Path, t: float,
+                *, pool_map: dict[str, dict] | None = None) -> CP.HostEntry:
     """一台主机这轮采到的：拆 fetch 读回的几段（或 Agent 同步的结构化字典），事件与用量存进本机记录。
     error 是连不上（进掉线判定）；status_error 是连上了但 status.json 读不出（半行、坏文件），页面另标，不算掉线；
     lan_off 是这轮没连（远程主机、本机不在内网），error 里是给页面看的那句话，状态沿用上一次采到的 prev。"""
@@ -1133,21 +1135,24 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         if pk == "scm" and (h.get("platform") or fsrv)
         else None
     )
-    e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
+    borrow = h.get("borrow")
+    e: CP.HostEntry = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
          "host_kind": host_kind(h), "shared_count": len(host_shared_users(h)),
          "owner": h.get("owner"), "data_root": h.get("data_root"), "worker_home": h.get("worker_home"),
-         "borrow": dict(h["borrow"]) if isinstance(h.get("borrow"), dict) else None,
+         "borrow": dict(borrow) if isinstance(borrow, dict) else None,
          "lease_until": h.get("lease_until"), "lease_days": h.get("lease_days"),
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
-         **({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
-             "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))} if standalone else {}),
          "platform": plat_meta}
+    if standalone:
+        e.update({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
+                  "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))})
     if lan_off and prev:
-        e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")})
+        carried = {k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")}
+        e = cast(CP.HostEntry, {**e, **carried})
     if raw is None:
         e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), is_member=is_ma)
         _carry_dep_last(e, prev, t)
@@ -1167,7 +1172,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e["stopped"] = (raw.get("stopped") or "").strip() or None
         e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
         _keep_log(sd, h["id"], [r for r in (raw.get("events") or []) if isinstance(r, dict)], t)
-        _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
+        _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e.get("status") or {}).get("info") or {}).get("gpus") or []})
         e["done"] = e["done"][-60:]
         _carry_dep_last(e, prev, t)
         CP.attach_caps(e, h, pool_map=pool_map)
@@ -1179,9 +1184,11 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e["status_error"] = "status.json 解析不了"
     e["log"] = [l for l in (parts[1] if len(parts) > 1 else "").splitlines() if l.strip()]
     e["done"] = parse_rows(parts[2] if len(parts) > 2 else "")
-    e["clock"], e["worker_alive"] = _clock_alive(parts[3] if len(parts) > 3 else "")
-    if e["clock"]:
-        e["clock_skew"] = e["clock"] - round(t)
+    clock, alive = _clock_alive(parts[3] if len(parts) > 3 else "")
+    e["clock"] = clock
+    e["worker_alive"] = alive
+    if clock:
+        e["clock_skew"] = clock - round(t)
         _CLOCK[h["id"]] = e["clock_skew"]
     e["stopped"] = (parts[5] if len(parts) > 5 else "").strip() or None   # 停用标记：是否阻断自动拉起统一由 stopped_blocks_relaunch 判定
     e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
@@ -1189,14 +1196,14 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         DK.absorb(parts[6], t)
     if not err and not lan_off and len(parts) == 9:
         _keep_ssh_events(sd, h["id"], parts[4], t)
-    _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
+    _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e.get("status") or {}).get("info") or {}).get("gpus") or []})
     e["done"] = e["done"][-60:]
     _carry_dep_last(e, prev, t)
     CP.attach_caps(e, h, pool_map=pool_map)
     return e
 
 
-def worker_slow(e: dict) -> bool:
+def worker_slow(e: Mapping[str, Any]) -> bool:
     """worker 慢的唯一判定（#599）：状态不新鲜（或还没有状态），但这一轮采集核实 worker 进程还在（worker_alive，fetch 的 _alive_sh 或 Agent 的 ls）。
     连不上、状态读不出、本机不在内网（沿用旧数据，没核实进程）都不算。worker_up 仍只表示状态新鲜（调度判断照旧不信旧状态）；
     慢的不自动拉起（config.relaunch_state 的 slow），页面写「worker 慢」不写「worker 不在」。"""
@@ -1204,21 +1211,21 @@ def worker_slow(e: dict) -> bool:
             and not e.get("status_error") and not e.get("lan_off"))
 
 
-def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, t: float) -> None:
+def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict], prog: dict, colors: dict, t: float) -> None:
     """按 worker 状态补页面要的：状态新旧（按主机自己的时钟）、任务链到项目页与配色、运行中任务的进度、资源曲线、本地盘开机以来的新写入（lw）。"""
-    st = e["status"]
+    st = e.get("status")
     if not st:
         e["worker_slow"] = worker_slow(e)
         return
     sg = st.get("storage") or {}
     e["lw"] = None if host_caps(h).home[0] != "shared" else F.local_writes((st.get("info") or {}).get("rootfs"), sg.get("wrote"), sg.get("own"))   # 借来的主机上 scan 只数借来以后的（归还确认列它）
-    e["work_disk"] = DK.host_work_disk(e, h, t) if e.get("standalone") else None
+    e["work_disk"] = DK.host_work_disk(dict(e), dict(h), t) if e.get("standalone") else None
     now = e.get("clock") or t
     e["age"] = now - st.get("t", 0)
     e["worker_up"] = e["age"] < STALE_S
     e["worker_slow"] = worker_slow(e)
     ids = {p["id"] for p in projects}
-    for j in st["running"] + st["external"] + st["waiting"] + e["done"]:
+    for j in st["running"] + st["external"] + st["waiting"] + (e.get("done") or []):
         if j.get("project"):                  # worker 写的项目 id（就是看板的）：看板上有这个项目就链到项目页
             j["link"] = j["project"] if j["project"] in ids else None
             pick_color(colors, j["project"])
@@ -1238,7 +1245,7 @@ def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, 
     sg = st.get("storage") or {}
     for p in list((sg.get("projects") or {}).values()) + list(sg.get("local") or {}):
         pick_color(colors, p)
-    if st.get("info") and not e["lan_off"]:   # 离线时沿用的旧状态不写进曲线，也不出平均利用率
+    if st.get("info") and not e.get("lan_off"):   # 离线时沿用的旧状态不写进曲线，也不出平均利用率
         # worker 不在（状态过期，与 worker_up 同一门槛）：状态里的平均值是停机前的，不记进曲线、不出 busy（页面与 gpu_idle 退回探针此刻值，#54 审查）
         rows = _series(h, st if e["worker_up"] else dict(st, gpu_busy={}), t)
         e["series"] = _thin(rows)

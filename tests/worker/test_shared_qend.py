@@ -362,7 +362,8 @@ process.stdout.write(JSON.stringify(why));
         from labmon import serve as SV
         from labmon import users as U
 
-        isolated(self, primary=True, reset_overview=True)
+        tmp = isolated(self, primary=True, reset_overview=True)
+        (tmp / "hosts.toml").write_text('[[hosts]]\nid = "t"\nssh = "t.invalid"\nusers = ["demo"]\n[[hosts]]\nid = "o"\nssh = "o.invalid"\nusers = ["demo"]\n', encoding="utf-8")
         q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
         self.w.tick(self.w.registry(), True)
         self.assertEqual(len(self.w.running), 1)

@@ -942,7 +942,7 @@ class Fleet:
             log("组内服务器：" + m)
 
 
-def proj_events(proj: Project, days: int | float = 30) -> dict:
+def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = None) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
     它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。
@@ -982,7 +982,8 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
         }
     else:
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
-    return {"events": project_host_events(proj.id, ev_hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    ev = {"events": project_host_events(proj.id, ev_hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    return U.project_events_view(who, ev, ov, ps.get("hosts", [])) if who is not None else ev
 
 
 def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
@@ -2632,32 +2633,7 @@ class Handler(BaseHTTPRequestHandler):
         def _build(u: U.Ident) -> _Packed:
             if u.role != "admin" and not U.owns(u, proj.id):
                 raise U.Denied(403, f"项目 {proj.id} 不是你的")
-            ev = proj_events(proj, days=days)
-            is_admin = u.role == "admin"
-            if is_admin:
-                snap_cur = snapshot()
-                own_projs, vis_hosts, _, _, _ = U._view_scope(u, snap_cur)
-                keep_occ: bool | set[str] = U._admin_detail_hosts(u, snap_cur, vis_hosts)
-                see = U.visible(u)
-            else:
-                acc = U.access(u)
-                own_projs = acc.projects
-                keep_occ = False
-                see = U.visible(u, acc)
-            out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
-            ev_v = U.event_view(u)
-            color_projs = set(own_projs)
-            if is_admin:
-                for rows in out_occ.values():
-                    if isinstance(rows, list):
-                        for row in rows:
-                            if isinstance(row, dict) and row.get("p"):
-                                color_projs.add(str(row["p"]))
-            out_ev = {
-                "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
-                "occ": out_occ,
-                "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
-            }
+            out_ev = proj_events(proj, days=days, who=u)
             raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             return _pack_response(raw)
 

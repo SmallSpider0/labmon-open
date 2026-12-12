@@ -7,13 +7,13 @@
 - `FEATURE_NEEDS` 与 `supports(caps, feature)` 集中登记每个主机功能所需能力及不支持时的自然中文原因；
 - `host_tags(caps)` 服务端一处生成展示标签（至多 4 个，固定顺序：归属 → 期限 → 盘 → 连通 → 系统，
   常见默认“共享盘常驻自用机”返回空列表）；
-- `CAP_PROFILES` 覆盖全部 10 类正交主机档案（含换人借用），供矩阵元测试与真实上游集成断言复用。
+- `CAP_PROFILES` 覆盖全部 11 类正交主机档案（含换人借用），供矩阵元测试与真实上游集成断言复用。
 """
 from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable, Mapping, TypedDict
 
 from . import config as CF
 
@@ -74,6 +74,131 @@ PUSH_OPS: frozenset[str] = frozenset({"stop"})
 EPHEMERAL_AGENT_OPS: frozenset[str] = AGENT_OPS | PUSH_OPS
 
 
+class _HostId(TypedDict):
+    id: str
+
+
+class _HostTraits(_HostId, total=False):
+    """允许展示的静态字段。连接参数只能放在 HostConfig，内部字段只能放在 HostEntry。"""
+    label: str
+    transport: str
+    platform_kind: str
+    standalone: bool
+    share: str
+    owner: str | None
+    member_account: str | None
+    member_holder: str | None
+    data_root: str | None
+    borrow: dict | None
+    lease_until: str | None
+    lease_days: float | None
+    allow_outside_root: bool
+    disk_warn_gb: float | None
+    disk_stop_gb: float | None
+    disk_quota_gb: float | None
+    cpu_quota: float | None
+    mem_quota_gb: float | None
+    vram_quota_gb: float | None
+    mps_vram_gb: float | None
+    allow_shared_gpu: bool
+    ephemeral: bool
+    mode: str
+    project: str
+    instance_id: str | None
+    started_at: float | None
+    ttl_end: float | None
+    accel: str | None
+    spec: str
+    cu_rate: float | None
+    storage: list[dict]
+
+
+class HostConfig(_HostTraits, total=False):
+    """user_hosts / host_defaults 和临时 Agent 宿主配置。连接与授权字段仅限配置态。"""
+    worker_home: str | None
+    ssh: str | None
+    port: int
+    ssh_key: str
+    known_hosts: str
+    users: list[str]
+    member_auto: bool
+    member_restrict: bool
+    platform: str
+    platform_job: str
+    platform_pool: str
+    platform_holder: str
+    fleet_server: str
+    worker: str
+    python: str
+    ka_bin: str
+    local_dir: str
+    user_root_prefix: str
+    shared: list
+    mounts: list
+    checks: list
+    returned: str | float | None  # user_hosts 保留时间原文，项目配置解析后为时间戳。
+    borrow_from: str
+    borrow_until: str
+    borrow_returned: str
+    artifact_dir: str | None
+    pushed_by: str | None
+
+
+class HostDisplayFields(_HostTraits, total=False):
+    """允许投影的快照字段，任务、借用与状态等复合字段仍须由 users._clean_host 裁剪。"""
+    host_kind: str
+    shared_count: int
+    pool_id: str
+    pool_label: str
+    pool_exclusive: bool
+    caps: dict
+    tags: list[dict]
+    unsupported: dict[str, str]
+    status: dict | None
+    status_error: str | None
+    error: str | None
+    log: list[str]
+    done: list[dict]
+    lan_off: bool
+    auto: bool
+    worker_alive: bool | None
+    worker_slow: bool
+    worker_up: bool
+    stopped: str | None
+    stopped_blocks: bool
+    clock: int | None
+    age: float
+    series: list
+    busy: list[dict]
+    lw: dict | None
+    work_disk: dict | None
+    platform: dict | None
+    lease_end: float | None
+    health: dict
+    op_kind: str
+    op_label: str
+    auto_res: dict | None
+    renew: dict | None
+    released: bool
+    release_reason: str | None
+    grace_until: float | None
+    handover_until: float | None
+    phase: str | None
+    want_stop: bool
+    stop_by: str | None
+    stop_at: float | None
+
+
+class HostEntry(HostDisplayFields, total=False):
+    """常驻与临时机快照。这里新增的内部字段不会自动进入用户视图。"""
+    worker_home: str | None
+    dep_last: dict
+    clock_skew: int
+    home: str
+    down_at: float | None
+    lost_jobs: list
+
+
 @dataclass(frozen=True)
 class HostCaps:
     """主机静态能力结构（冻结不可变，配置态与快照态严格等价）。"""
@@ -120,7 +245,7 @@ def caps_to_dict(caps: HostCaps) -> dict:
     }
 
 
-def caps_from_dict(d: dict) -> HostCaps:
+def caps_from_dict(d: Mapping[str, Any]) -> HostCaps:
     """从 caps_to_dict 产出的字典还原冻结 HostCaps。"""
     raw_home = d["home"]
     if not isinstance(raw_home, (list, tuple)) or len(raw_home) != 2:
@@ -150,18 +275,31 @@ def norm_shared_home_path(path: str | None) -> str | None:
     return CF._norm_win_path(path.strip()).rstrip("/")
 
 
-def _norm_shared_home(h: dict) -> str:
+def _shared_home_path(raw_home: object) -> str | None:
+    """只接收共享域二元组，独立机和临时机的第二项是主机名。"""
+    if isinstance(raw_home, (list, tuple)) and len(raw_home) == 2 and raw_home[0] == "shared":
+        return norm_shared_home_path(raw_home[1])
+    return None
+
+
+def _norm_shared_home(h: Mapping[str, Any]) -> str:
     wh = norm_shared_home_path(h.get("worker_home"))
     if wh:
         return wh
+    # 用户投影不带连接配置，重算池归属时沿用原有共享域。
+    caps = h.get("caps")
+    if isinstance(caps, Mapping):
+        home = _shared_home_path(caps.get("home"))
+        if home:
+            return home
     dr = norm_shared_home_path(h.get("data_root"))
     if dr:
         return dr + "/labmon"
     return "/data/labmon/labmon"
 
 
-def _resolve_pool_id(hid: str, h: dict, pool_map: dict[str, dict] | None) -> str | None:
-    raw_pid = h.get("pool_id")
+def _resolve_pool_id(hid: str, h: Mapping[str, object], pool_map: dict[str, dict] | None) -> str | None:
+    raw_pid = h.get("pool_id") if pool_map is None else None
     if isinstance(raw_pid, str) and raw_pid.strip():
         return raw_pid.strip()
     if not hid:
@@ -176,14 +314,17 @@ def _resolve_pool_id(hid: str, h: dict, pool_map: dict[str, dict] | None) -> str
     return str(hp["id"]) if hp else None
 
 
-def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] | None = None) -> HostCaps:
-    h = h or {}
+def is_ephemeral_agent(rec: Mapping[str, object] | None) -> bool:
+    """临时实例记录、宿主配置与快照对 Agent 模式的唯一判定。"""
+    return isinstance(rec, Mapping) and any(str(rec.get(k) or "").strip().lower() == "agent" for k in ("transport", "mode"))
+
+
+def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dict[str, dict] | None = None) -> HostCaps:
+    if h is None:
+        h = HostConfig(id="")
     hid = str(h.get("id") or h.get("host_id") or "")
     if h.get("ephemeral"):
-        is_eph_agent = (
-            str(h.get("transport") or "").strip().lower() == "agent"
-            or str(h.get("mode") or "").strip().lower() == "agent"
-        )
+        is_eph_agent = is_ephemeral_agent(h)
         return HostCaps(
             source="ephemeral",
             link="agent" if is_eph_agent else "push",
@@ -201,10 +342,11 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
             pool=None,
         )
 
-    borrow = h.get("borrow") if isinstance(h.get("borrow"), dict) else None
+    borrow = h.get("borrow")
+    if not isinstance(borrow, dict):
+        borrow = None
     direct_borrow = bool(borrow and not borrow.get("swap"))
-    raw_caps = h.get("caps") if isinstance(h.get("caps"), dict) else None
-    is_ma = bool(h.get("member_auto")) or bool(from_entry and raw_caps and raw_caps.get("source") == "member")
+    is_ma = CF._is_member_host(h)
     source = "member" if is_ma else "guest" if direct_borrow else "hosts"
 
     tr = CF.host_transport(h)
@@ -263,24 +405,26 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
     )
 
 
-def host_caps(h: dict | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
+def host_caps(h: Mapping[str, Any] | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
     """从主机配置字典（host_defaults 后或原始配置，以及临时主机条目）推出冻结静态能力结构（唯一实现）。"""
+    # config 的原始 TOML 和推模式心跳仍为动态字典，进入推导后按配置字段读取。
     return _derive_caps(h, from_entry=False, pool_map=pool_map)
 
 
-_CAPS_DICT_KEYS = frozenset({
+CAPS_DICT_KEYS = frozenset({
     "source", "link", "ops", "runner", "home", "disk_scan", "claim",
     "lifetime", "deadline", "billing", "platform_ops", "tenancy", "keepalive", "pool",
 })
 
 
-def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
+def caps_of_entry(entry: Mapping[str, Any] | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
     """从快照主机条目（overview._host_entry / ephemeral.overview_hosts）推出等价静态能力结构（唯一实现）。
     若条目已携带结构化 caps 且未显式指定 pool_map（且未出现后补写的 pool_id 与 caps.pool 不一致），直接还原；
     否则按统一规则推导，保证与 host_caps(cfg) 严格等价。"""
-    entry = entry or {}
+    if entry is None:
+        entry = HostEntry(id="")
     raw_caps = entry.get("caps")
-    if isinstance(raw_caps, dict) and pool_map is None and _CAPS_DICT_KEYS.issubset(raw_caps):
+    if isinstance(raw_caps, Mapping) and pool_map is None and raw_caps.get("source") and CAPS_DICT_KEYS.issubset(raw_caps):
         raw_pid = entry.get("pool_id")
         pid = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
         if pid is None or raw_caps.get("pool") == pid:
@@ -288,20 +432,20 @@ def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
 
 
-def shared_home_of_entry(entry: dict | None) -> str | None:
+def shared_home_of_entry(entry: Mapping[str, Any] | None) -> str | None:
     """从主机快照条目提取共享盘域路径（非共享盘或无共享盘元数据返回 None，唯一实现）。
     优先复用 caps_of_entry(entry).home；若快照仅含精简 caps.home 同样按共享盘口径规整，
     不向缺少 caps/worker_home/data_root 的空条目伪造默认路径。"""
-    if not isinstance(entry, dict) or not entry:
+    if not isinstance(entry, Mapping) or not entry:
         return None
     raw_caps = entry.get("caps")
-    if isinstance(raw_caps, dict):
-        if _CAPS_DICT_KEYS.issubset(raw_caps):
+    if isinstance(raw_caps, Mapping):
+        if CAPS_DICT_KEYS.issubset(raw_caps):
             home = caps_of_entry(entry).home
             return home[1] if home[0] == "shared" and home[1] else None
         raw_home = raw_caps.get("home")
-        if isinstance(raw_home, (list, tuple)) and len(raw_home) >= 2:
-            return norm_shared_home_path(str(raw_home[1])) if raw_home[0] == "shared" else None
+        if isinstance(raw_home, (list, tuple)) and len(raw_home) == 2:
+            return _shared_home_path(raw_home)
     if not any(entry.get(k) for k in ("worker_home", "data_root")):
         return None
     home = caps_of_entry(entry).home
@@ -320,7 +464,7 @@ ENV_PATH_KEYS: frozenset[str] = frozenset({
 
 
 def host_env(
-    h: dict | None,
+    h: Mapping[str, Any] | None,
     *,
     user_fence: str | None = None,
     user_fence_child: bool = False,
@@ -370,7 +514,7 @@ def host_env(
 
 
 def host_env_sh(
-    h: dict | None,
+    h: Mapping[str, Any] | None,
     *,
     user_fence: str | None = None,
     user_fence_child: bool = False,
@@ -384,12 +528,13 @@ def host_env_sh(
     )
 
 
-def host_runtime(entry: dict | None) -> HostRuntime:
+def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
     """从快照主机条目提取运行时特征（os / accel），与静态 HostCaps 严格解耦。"""
-    if not isinstance(entry, dict):
+    if not isinstance(entry, Mapping):
         return HostRuntime()
-    st = entry.get("status") if isinstance(entry.get("status"), dict) else {}
-    info = st.get("info") if isinstance(st.get("info"), dict) else {}
+    st = entry.get("status")
+    raw_info = st.get("info") if isinstance(st, dict) else None
+    info = raw_info if isinstance(raw_info, dict) else {}
 
     os_name: str | None = None
     raw_os = info.get("os")
@@ -557,7 +702,7 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
     return tags[:MAX_HOST_TAGS]
 
 
-def attach_caps(entry: dict, src: dict | None = None, *,
+def attach_caps(entry: HostEntry | dict, src: Mapping[str, Any] | None = None, *,
                 pool_map: dict[str, dict] | None = None,
                 pool_label: str | None = None,
                 holder: str | None = None) -> HostCaps:
@@ -956,7 +1101,7 @@ def feature_meta() -> list[dict]:
     ]
 
 
-# 10 类正交主机档案在文档能力矩阵表头中的短名（顺序与 CAP_PROFILES 严格一致）
+# 11 类正交主机档案在文档能力矩阵表头中的短名（顺序与 CAP_PROFILES 严格一致）
 CAP_PROFILE_SHORT: dict[str, str] = {
     "scm_self": "自用集群机",
     "member_auto": "组员自动机",
@@ -1003,7 +1148,7 @@ class CapProfile:
     """正交主机能力档案（供矩阵元测试与真实上游集成断言复用）。"""
     name: str
     label: str
-    cfg: dict
+    cfg: HostConfig
     pool_map: dict[str, dict] | None = None
     runtime_status: dict | None = None
     pool_label: str | None = None

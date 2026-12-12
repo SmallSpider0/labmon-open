@@ -25,8 +25,10 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Mapping
 
 from . import caps as CP
+from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
@@ -354,9 +356,9 @@ def artifact_vol_text(artifact_dir: str | None, storage: list[dict] | None = Non
     return f"{raw}（{info['label']}，{info['hint']}）"
 
 
-def rec_mem_gb(rec: dict) -> float | None:
+def rec_mem_gb(rec: Mapping[str, Any]) -> float | None:
     """临时主机记录里的实例内存上限（GiB），没报或为 0 时为 None。"""
-    mem = rec.get("mem") if isinstance(rec, dict) else None
+    mem = rec.get("mem") if isinstance(rec, Mapping) else None
     lim = mem.get("limit_gb") if isinstance(mem, dict) else None
     if isinstance(lim, bool) or not isinstance(lim, (int, float)) or not math.isfinite(float(lim)) or lim <= 0:
         return None
@@ -372,7 +374,7 @@ def spec_of(accel, mem_gb=None) -> str:
     return a
 
 
-def rec_accel(rec: dict) -> str:
+def rec_accel(rec: Mapping[str, Any]) -> str:
     """一条临时主机记录的加速器型号（唯一入口）：上报的 accel，旧客户端没报时取首卡型号；都没有为空串。
     规格（rec_spec）、实时用量与终态用量行（_record_usage）都经它取，实例结束后仍归同一规格。"""
     accel = str(rec.get("accel") or "").strip()
@@ -382,7 +384,7 @@ def rec_accel(rec: dict) -> str:
     return accel
 
 
-def rec_spec(rec: dict) -> str:
+def rec_spec(rec: Mapping[str, Any]) -> str:
     """一条临时主机记录的规格名（spec_of 的记录入口）。"""
     return spec_of(rec_accel(rec), rec_mem_gb(rec))
 
@@ -653,7 +655,7 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
     return out
 
 
-def _gpu_idx_map(rec: dict) -> tuple[dict[str, int], dict[int, str], dict[int, float]]:
+def _gpu_idx_map(rec: Mapping[str, Any]) -> tuple[dict[str, int], dict[int, str], dict[int, float]]:
     """从记录中取出 uuid→index、index→uuid、index→util 映射。"""
     hid = rec["host_id"]
     u2i, i2u, i2util = {}, {}, {}
@@ -861,14 +863,7 @@ def _unlink_ephemeral_state(hid: str) -> None:
         pass
 
 
-def _is_agent_rec(rec: dict | None) -> bool:
-    """判断临时主机记录是否以统一 worker 临时 Agent 模式运行（#690 C4 / #739）。"""
-    if not isinstance(rec, dict):
-        return False
-    return str(rec.get("mode") or "").lower() == "agent" or str(rec.get("transport") or "").lower() == "agent"
-
-
-def _agent_host_cfg(rec: dict) -> dict:
+def _agent_host_cfg(rec: Mapping[str, Any]) -> CP.HostConfig:
     """将临时 Agent 记录转为标准主机配置字典（绝不写入 hosts.toml，供 agent / workerctl / queuectl / overview / collect 共用）。"""
     hid = str(rec["host_id"])
     dr = str(rec.get("data_root") or f"/tmp/labmon/{hid}")
@@ -914,7 +909,7 @@ def active_agent_hosts(t: float | None = None) -> list[dict]:
             continue
         if t > _online_deadline(rec, started):
             continue
-        out.append(_agent_host_cfg(rec))
+        out.append(dict(_agent_host_cfg(rec)))
     return out
 
 
@@ -929,7 +924,7 @@ def active_agent_host(hid: str, t: float | None = None) -> dict | None:
     started = float(DP.RUNNING.get("started") or 0)
     if t > _online_deadline(rec, started):
         return None
-    return _agent_host_cfg(rec)
+    return dict(_agent_host_cfg(rec))
 
 
 def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
@@ -945,7 +940,7 @@ def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
         return None
     if instance_id and rec.get("instance_id") != instance_id:
         return None
-    return _agent_host_cfg(rec)
+    return dict(_agent_host_cfg(rec))
 
 
 def _clean_abs_dir(raw, label: str, default: str) -> str:
@@ -960,22 +955,8 @@ def _clean_abs_dir(raw, label: str, default: str) -> str:
     return val.rstrip("/") or "/"
 
 
-def register_agent(
-    body: dict,
-    *,
-    who: str | None = None,
-    who_role: str = "admin",
-    t: float | None = None,
-) -> tuple[dict, bool]:
-    """处理 POST /api/ephemeral/register：注册临时 Colab Agent 主机并颁发绑定 (host_id, instance_id, project) 的临时 Agent 令牌（#690 C4 / #739）。
-
-    - 严格过主备租约、项目存在/归档、host_id 命名与防重名/跨项目抢占、单项目活跃配额（MAX_ACTIVE_PER_PROJECT）；
-    - 状态仅落盘在 ephemeral/<host_id>.json（mode='agent'），绝不写入 hosts.toml；
-    - 预置初始 sched.json（allowed_projects=[pid]、standalone=True、lease_deadline=ttl_end），
-      确保远端统一 worker 首轮即受项目隔离与 24h TTL 截止准入约束。"""
-    from . import agent as AG
-    LS.need("注册临时 Agent 主机")
-    t = time.time() if t is None else float(t)
+def _agent_registration_ids(body: dict, who_role: str) -> tuple[str, str, str]:
+    """校验注册请求中的项目、主机与实例标识。"""
     if not isinstance(body, dict):
         raise EphemeralError(400, "请求体须为 JSON 对象")
 
@@ -1001,7 +982,84 @@ def register_agent(
     assert iid is not None
     if not INSTANCE_ID_RE.fullmatch(iid):
         raise EphemeralError(400, f"instance_id {iid!r} 不合法")
+    return pid, hid, iid
 
+
+def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str,
+                                     t: float, AG) -> tuple[dict | None, bool]:
+    """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
+    recs = _expire_unlocked(t)
+    old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
+    if old and old["host_id"] != hid:
+        if old.get("project") != pid:
+            if who_role != "admin":
+                from . import users as U
+                if U.owner_of(old["project"]) != who:
+                    raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
+            elif old.get("state") == "online":
+                raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名注册")
+        raise EphemeralError(409, f"临时主机标识 {hid} 与已有主机 {old['host_id']} 仅大小写不同，请保持一致或换一个标识")
+
+    raw_old = old
+    if old and old.get("project") != pid:
+        if who_role != "admin":
+            from . import users as U
+            if U.owner_of(old["project"]) != who:
+                raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
+        if old.get("state") == "online":
+            raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
+        old = None
+
+    active_same = [r for r in recs if r.get("project") == pid and r.get("state") == "online" and r["host_id"].lower() != hid.lower()]
+    if len(active_same) >= MAX_ACTIVE_PER_PROJECT:
+        raise EphemeralError(429, f"项目 {pid} 活跃临时主机已达上限 {MAX_ACTIVE_PER_PROJECT} 台，请等待旧实例退出或离线后再接入")
+
+    same_inst = bool(old and old.get("instance_id") == iid)
+    if old and not same_inst:
+        old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
+        if old_running:
+            finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
+                              fail_reason="同名临时主机已被新实例接替") for j in old_running]
+            _record_usage(old, finalized, t, replace=True)
+    # 只要不是同项目同实例重连（含跨项目接替已离线同名 host_id），一律无条件清理旧通道与旧状态文件，
+    # 防止旧项目的状态、日志、pending 指令、probe_specs 或在途 poll 跨实例/跨项目残留（#739）
+    if not same_inst:
+        if raw_old is not None or AG.token_info(hid) is not None:
+            AG.revoke_token(hid)
+        AG.clear_host(hid)
+    return old, same_inst
+
+
+def _init_agent_channel_unlocked(hid: str, pid: str, iid: str, who: str | None, t: float, AG) -> tuple[str, dict]:
+    """为注册的实例颁发令牌并重置通道。"""
+    raw_tok, tok_sum = AG.issue_ephemeral_token(
+        hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
+    )
+    ch = AG._chan(hid)
+    with ch.cond:
+        ch.instance_id = iid
+        ch.closed = False
+        ch.stop_requested = False
+    return raw_tok, tok_sum
+
+
+def register_agent(
+    body: dict,
+    *,
+    who: str | None = None,
+    who_role: str = "admin",
+    t: float | None = None,
+) -> tuple[dict, bool]:
+    """处理 POST /api/ephemeral/register：注册临时 Colab Agent 主机并颁发绑定 (host_id, instance_id, project) 的临时 Agent 令牌（#690 C4 / #739）。
+
+    - 严格过主备租约、项目存在/归档、host_id 命名与防重名/跨项目抢占、单项目活跃配额（MAX_ACTIVE_PER_PROJECT）；
+    - 状态仅落盘在 ephemeral/<host_id>.json（mode='agent'），绝不写入 hosts.toml；
+    - 预置初始 sched.json（allowed_projects=[pid]、standalone=True、lease_deadline=ttl_end），
+      确保远端统一 worker 首轮即受项目隔离与 24h TTL 截止准入约束。"""
+    from . import agent as AG
+    LS.need("注册临时 Agent 主机")
+    t = time.time() if t is None else float(t)
+    pid, hid, iid = _agent_registration_ids(body, who_role)
     label = _clean_text(body.get("label"), "label", LABEL_MAX, truncate=True) or hid
     ttl_raw = _num(body.get("ttl_s"), "ttl_s")
     ttl_s = int(max(TTL_MIN, min(TTL_MAX, round(ttl_raw)))) if ttl_raw is not None else TTL_DEFAULT
@@ -1023,45 +1081,7 @@ def register_agent(
     raw_phase = normalize_phase(body.get("phase"))
 
     with _locked():
-        recs = _expire_unlocked(t)
-        old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
-        if old and old["host_id"] != hid:
-            if old.get("project") != pid:
-                if who_role != "admin":
-                    from . import users as U
-                    if U.owner_of(old["project"]) != who:
-                        raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
-                elif old.get("state") == "online":
-                    raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名注册")
-            raise EphemeralError(409, f"临时主机标识 {hid} 与已有主机 {old['host_id']} 仅大小写不同，请保持一致或换一个标识")
-
-        raw_old = old
-        if old and old.get("project") != pid:
-            if who_role != "admin":
-                from . import users as U
-                if U.owner_of(old["project"]) != who:
-                    raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
-            if old.get("state") == "online":
-                raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
-            old = None
-
-        active_same = [r for r in recs if r.get("project") == pid and r.get("state") == "online" and r["host_id"].lower() != hid.lower()]
-        if len(active_same) >= MAX_ACTIVE_PER_PROJECT:
-            raise EphemeralError(429, f"项目 {pid} 活跃临时主机已达上限 {MAX_ACTIVE_PER_PROJECT} 台，请等待旧实例退出或离线后再接入")
-
-        same_inst = bool(old and old.get("instance_id") == iid)
-        if old and not same_inst:
-            old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
-            if old_running:
-                finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
-                                  fail_reason="同名临时主机已被新实例接替") for j in old_running]
-                _record_usage(old, finalized, t, replace=True)
-        # 只要不是同项目同实例重连（含跨项目接替已离线同名 host_id），一律无条件清理旧通道与旧状态文件，
-        # 防止旧项目的状态、日志、pending 指令、probe_specs 或在途 poll 跨实例/跨项目残留（#739）
-        if not same_inst:
-            if raw_old is not None or AG.token_info(hid) is not None:
-                AG.revoke_token(hid)
-            AG.clear_host(hid)
+        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
 
         first_seen = old.get("first_seen", round(t, 3)) if same_inst else round(t, 3)
         if same_inst and old.get("started_at") is not None:
@@ -1114,21 +1134,14 @@ def register_agent(
         save_json(_file(hid), rec)
         # 令牌颁发、通道停止标志重置与初始 sched.json 置于同一 ephemeral 锁临界区内，
         # 防止并发注册同一 host_id 时旧请求在锁外覆盖新实例的令牌与通道配置（#739）
-        raw_tok, tok_sum = AG.issue_ephemeral_token(
-            hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
-        )
-        ch = AG._chan(hid)
-        with ch.cond:
-            ch.instance_id = iid
-            ch.closed = False
-            ch.stop_requested = False
+        raw_tok, tok_sum = _init_agent_channel_unlocked(hid, pid, iid, who, t, AG)
         end_ts = ttl_end(eff_started_at)
         from . import overview as OV
         # 复用唯一 _build_sched_ctx + _to_worker 生成完整初始调度/历史载荷（含项目 pause/focus/weight/allowed_projects/lease_deadline/hist_shared），
         # 确保新临时实例在 worker 启动首轮 tick 前即遵守全局暂停与跨机历史修正（#739）
         sw, pm_init, fcfg_init, _ = OV._build_sched_ctx([], t)
         _, for_host = OV._to_worker([], t, sw, {}, pool_map=pm_init, fcfg=fcfg_init)
-        init_put = for_host(_agent_host_cfg(rec))
+        init_put = for_host(dict(_agent_host_cfg(rec)))
         AG.set_put(hid, init_put)
 
     log_events([{
@@ -1975,7 +1988,7 @@ def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None =
     return max(t + 600.0, s0 + 600.0)
 
 
-def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
+def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
     """一条临时主机记录里跑完（done/failed）的任务，做成工作台「最近跑完」的行（在线主机条目与结束记录共用，最多 60 条）。"""
     hid, pid = rec["host_id"], rec["project"]
     _, i2u, _ = _gpu_idx_map(rec)
@@ -1998,16 +2011,15 @@ def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
     return out[-60:]
 
 
-def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
+def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
     from . import caps as CP
 
     released = bool(rec.get("released"))
     # 字段名与项目快照的临时主机条目（collect 的 ephemeral 分支）一致，页面的 hostState / ephemeralUptime / ephemeralSpec 直接复用
-    entry = {
+    entry: CP.HostEntry = {
         "id": rec["host_id"], "label": rec.get("label") or rec["host_id"], "project": rec["project"], "ephemeral": True,
-        **({"transport": "agent", "mode": "agent"} if _is_agent_rec(rec) else {}),
         "spec": rec_spec(rec), "accel": rec.get("accel"), "instance_id": rec.get("instance_id"),
         "started_at": rec.get("started_at") or rec.get("first_seen"),
         "down_at": rec.get("down_at") or rec.get("last_seen"),
@@ -2018,6 +2030,8 @@ def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
         "cu_rate": rec.get("cu_rate"),
         "done": _done_rows(rec, proj_ids),
     }
+    if _is_agent_rec(rec):
+        entry.update({"transport": "agent", "mode": "agent"})
     CP.attach_caps(entry)
     return entry
 
@@ -2050,6 +2064,78 @@ def _single_job_use(
     }
 
 
+def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_phase: str | None,
+                 gpus: list, prog: dict, proj_ids: set[str], t: float) -> dict:
+    """构造推模式主机的精简状态与任务推演。"""
+    _, i2u, _ = _gpu_idx_map(rec)
+    mem = rec.get("mem")
+    cpu_pct = rec.get("cpu_pct")
+    nproc = rec.get("cpu_count")
+    cpu_used = round(cpu_pct / 100.0 * (nproc or 1), 2) if cpu_pct is not None else None
+    info = {
+        "gpus": [{
+            "i": g["index"], "uuid": g["uuid"], "name": g["name"],
+            "total": g["mem_total"], "used": g["mem_used"],
+            "free": max(0.0, g["mem_total"] - g["mem_used"]), "util": g["util"],
+        } for g in gpus],
+        "nproc": nproc,
+        "mem": {"used": mem["used_gb"], "limit": mem["limit_gb"], "anon": mem["used_gb"], "src": "ephemeral"} if mem else None,
+        "cpu_quota": float(nproc) if nproc else None,
+        "cpu_used": cpu_used,
+        "started": started_at,
+        "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
+    }
+    root = _root_for(hid)
+    running_rows = []
+    plan_jobs = []
+    prep = False
+    clean_jobs = _strip_legacy_queued(rec.get("jobs"))
+    for j in clean_jobs:
+        if j["status"] == "running":
+            jph = job_phase(j, eff_phase)
+            prep = prep or not is_running_phase(jph)
+            eta_ts = _job_eta(j, prog, pid, t, phase=jph)
+            pj = prog.get((pid, j["id"]))
+            g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
+            sh_host, sh_gpu = _legacy_shared_flags(j, clean_jobs, rec["last_seen"])
+            use = _single_job_use(
+                j, gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"],
+                shared_host=sh_host, shared_gpu=sh_gpu,
+            )
+            running_rows.append({
+                "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
+                "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
+                "stop": None, "cmd": None, "est": None, "acct": None, "log": None,
+                "tail": [j["last_line"]] if j.get("last_line") else [],
+                "est_min": j.get("est_min"), "excl": None, "wait": 0.0,
+                "link": pid if pid in proj_ids else None,
+                "t0": j.get("start_ts") or rec["last_seen"],
+                "artifact_dir": j.get("artifact_dir"),
+                "phase": jph,
+                "use": use,
+                **({"prog": {k: v for k, v in pj.items() if k != "id"}} if pj else {}),
+            })
+            plan_jobs.append({
+                "name": j["id"], "t0": round(j.get("start_ts") or rec["last_seen"]),
+                "t1": round(eta_ts), "gpus": list(j.get("gpus") or []), "run": True,
+            })
+    st = {
+        "t": rec["last_seen"], "pid": 0, "host": hid, "ephemeral": True,
+        "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
+        "running": running_rows,
+        "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": (not running_rows), "ephemeral": True}],
+        "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
+                                                   "stuck": None, "stuck_dep": None, "jobs": plan_jobs,
+                                                   "prep": prep}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
+        "gpu_busy": {
+            g["uuid"]: {"now": g["util"], "m10": g.get("m10"), "h1": g.get("h1"), "cov": int(g.get("cov") or 0)}
+            for g in gpus if g.get("util") is not None
+        },
+        "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
+    }
+    return st
+
+
 def overview_hosts(
     projects: list[dict],
     prog: dict,
@@ -2079,7 +2165,7 @@ def overview_hosts(
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
             if t - down_t < limit:
                 pick_color(colors, pid)
-                ended.append(_ended_entry(rec, proj_ids))
+                ended.append(dict(_ended_entry(rec, proj_ids)))
             continue
         pick_color(colors, pid)
         started_at = rec.get("started_at") or rec.get("first_seen")
@@ -2087,7 +2173,7 @@ def overview_hosts(
         want_stop = bool(rec.get("want_stop"))
 
         if _is_agent_rec(rec):
-            h_cfg = _agent_host_cfg(rec)
+            h_cfg: dict[str, Any] = dict(_agent_host_cfg(rec))
             put_map = put_fn(h_cfg) if put_fn is not None else None
             raw_ag, err_ag = AG.fetch_overview(h_cfg, put=put_map, t=t)
             entry = O._host_entry(h_cfg, raw_ag, err_ag, False, None, sd, t)
@@ -2118,7 +2204,7 @@ def overview_hosts(
             CP.attach_caps(entry, h_cfg)
             if out_regs is not None:
                 q_rows: list[dict] = []
-                st_cur = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                st_cur = entry.get("status") or {}
                 for q in st_cur.get("queues") or []:
                     if isinstance(q, dict) and q.get("root") and q.get("jobs"):
                         q_rows.append({
@@ -2149,76 +2235,11 @@ def overview_hosts(
                         "ephemeral": True,
                         "queues": q_rows,
                     })
-            out.append(entry)
+            out.append(dict(entry))
             continue
 
         gpus = rec.get("gpus") or []
-        _, i2u, _ = _gpu_idx_map(rec)
-        mem = rec.get("mem")
-        cpu_pct = rec.get("cpu_pct")
-        nproc = rec.get("cpu_count")
-        cpu_used = round(cpu_pct / 100.0 * (nproc or 1), 2) if cpu_pct is not None else None
-        info = {
-            "gpus": [{
-                "i": g["index"], "uuid": g["uuid"], "name": g["name"],
-                "total": g["mem_total"], "used": g["mem_used"],
-                "free": max(0.0, g["mem_total"] - g["mem_used"]), "util": g["util"],
-            } for g in gpus],
-            "nproc": nproc,
-            "mem": {"used": mem["used_gb"], "limit": mem["limit_gb"], "anon": mem["used_gb"], "src": "ephemeral"} if mem else None,
-            "cpu_quota": float(nproc) if nproc else None,
-            "cpu_used": cpu_used,
-            "started": started_at,
-            "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
-        }
-        root = _root_for(hid)
-        running_rows = []
-        plan_jobs = []
-        prep = False
-        clean_jobs = _strip_legacy_queued(rec.get("jobs"))
-        for j in clean_jobs:
-            if j["status"] == "running":
-                jph = job_phase(j, eff_phase)
-                prep = prep or not is_running_phase(jph)
-                eta_ts = _job_eta(j, prog, pid, t, phase=jph)
-                pj = prog.get((pid, j["id"]))
-                g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
-                sh_host, sh_gpu = _legacy_shared_flags(j, clean_jobs, rec["last_seen"])
-                use = _single_job_use(
-                    j, gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"],
-                    shared_host=sh_host, shared_gpu=sh_gpu,
-                )
-                running_rows.append({
-                    "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
-                    "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
-                    "stop": None, "cmd": None, "est": None, "acct": None, "log": None,
-                    "tail": [j["last_line"]] if j.get("last_line") else [],
-                    "est_min": j.get("est_min"), "excl": None, "wait": 0.0,
-                    "link": pid if pid in proj_ids else None,
-                    "t0": j.get("start_ts") or rec["last_seen"],
-                    "artifact_dir": j.get("artifact_dir"),
-                    "phase": jph,
-                    "use": use,
-                    **({"prog": {k: v for k, v in pj.items() if k != "id"}} if pj else {}),
-                })
-                plan_jobs.append({
-                    "name": j["id"], "t0": round(j.get("start_ts") or rec["last_seen"]),
-                    "t1": round(eta_ts), "gpus": list(j.get("gpus") or []), "run": True,
-                })
-        st = {
-            "t": rec["last_seen"], "pid": 0, "host": hid, "ephemeral": True,
-            "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
-            "running": running_rows,
-            "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": (not running_rows), "ephemeral": True}],
-            "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
-                                                       "stuck": None, "stuck_dep": None, "jobs": plan_jobs,
-                                                       "prep": prep}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
-            "gpu_busy": {
-                g["uuid"]: {"now": g["util"], "m10": g.get("m10"), "h1": g.get("h1"), "cov": int(g.get("cov") or 0)}
-                for g in gpus if g.get("util") is not None
-            },
-            "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
-        }
+        st = _push_status(rec, hid, pid, started_at, eff_phase, gpus, prog, proj_ids, t)
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
@@ -2404,7 +2425,7 @@ def _has_colab_data(d: dict) -> bool:
     )
 
 
-def _is_colab_rec(rec: dict) -> bool:
+def _is_colab_rec(rec: Mapping[str, Any]) -> bool:
     """判断临时主机记录是否为 Colab 实例（供服务端个人 Colab 视图归集）。"""
     hid = str(rec.get("host_id") or rec.get("id") or "")     # 项目快照的主机条目用 id
     label = str(rec.get("label") or "")

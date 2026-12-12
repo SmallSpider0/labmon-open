@@ -114,7 +114,7 @@ class SshEventCursorTest(MediumTest):
                 self.assertEqual([r["kind"] for r in rows], ["event_gap"])
                 self.assertIn("截短", rows[0]["msg"])
         self.assertFalse(self.rows(view="key", see=U.visible(member, U.Access(set(), set(), set()))))
-        with mock.patch.object(U, "_admin_hidden_hosts", return_value={"t"}):
+        with mock.patch.object(U, "_host_visibility", return_value=({"t"}, set())):
             self.assertFalse(self.rows(view="key", see=U.visible(admin)))
 
     def test_real_worker_start_replaces_4001_lines_with_last_2000(self):
