@@ -30,27 +30,18 @@ from labmon import pool as PO
 from labmon import renew as R
 from labmon import users as U
 from labmon.state import save_json
+from tests.fixtures import isolated
+from tests.sizes import MediumTest
 from tests.test_fleetops import FleetPlat, PRIV, PUB
 
 
-class PromotedScmChainTest(unittest.TestCase):
+class PromotedScmChainTest(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
+        self.d = isolated(self, lan="on")
         self.hosts_path = self.d / "hosts.toml"
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_HOSTS": str(self.hosts_path),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-            "LABMON_LAN": "on",
-        })
-        self.env.start()
         self.plat = FleetPlat(lag=0)
         self.addCleanup(self.plat.srv.server_close)
         self.addCleanup(self.plat.srv.shutdown)
-        self.addCleanup(self.env.stop)
-        self.addCleanup(self.tmp.cleanup)
         self.plat.jobs = [
             {"id": "j_new", "taskName": "AA", "poolName": PRIV, "createTime": "2026-11-05 10:00:00", "runningCount": 1, "port": "15001", "image": "reg/ubuntu:aa"},
             {"id": "j_old", "taskName": "BB", "poolName": PUB, "createTime": "2026-11-05 10:00:00", "runningCount": 1, "port": "15002", "image": "reg/ubuntu:bb"},
@@ -260,6 +251,10 @@ pool = "{PUB}"
             self.assertEqual(entry["platform"].get("fleet_id"), exp_fid)
             self.assertEqual(CP.host_caps(CF.host_defaults(dict(raw_by_id[hid]))), cfg_caps)
 
+        self._assert_control_hosts(active, now)
+        self._assert_fleet_slots(active, fcfg)
+
+    def _assert_control_hosts(self, active, now):
         # 对照组严格隔离：member_auto、直接借用 guest、外租 other、自有 none
         for hid, exp_src, exp_ops in (
             ("fsrv_ma", "member", "scm"),
@@ -276,6 +271,7 @@ pool = "{PUB}"
             self.assertFalse(CF.is_scm_managed_host(entry), hid)
             self.assertIsNone(entry["platform"], hid)
 
+    def _assert_fleet_slots(self, active, fcfg):
         # 普通组内他人机 fsrv_plain 不在 active_hosts，且 fleet 判定严格返回 False
         self.assertNotIn("fsrv_plain", active)
         srvs = {s["id"]: s for s in fcfg["servers"]}
@@ -360,20 +356,7 @@ pool = "{PUB}"
         }
         save_json(F.state_file("state.json"), stale_fleet)
 
-        hosts_snap = []
-        hosts_down_by_id = {}
-        for hid in ("fsrv_new", "fsrv_old", "h_legacy_addr"):
-            hosts_snap.append({
-                "id": hid, "label": hid, "worker_up": True, "age": 5.0, "lan_off": False, "error": None,
-                "lease_end": started + 10 * 86400,
-                "health": {"state": "ok", "fails": 0, "since": None, "why": None},
-                "lw": {"ok": True, "risk": False, "user": 0.1, "shm": 0.0, "used": 0.1},
-                "status": self._worker_status(t=now, started=started, running=[]),
-            })
-            hosts_down_by_id[hid] = {
-                "id": hid, "label": hid, "worker_up": False, "lan_off": False, "error": "timeout",
-                "health": {"state": "down", "fails": 3, "since": now - 900, "why": "连接失败"},
-            }
+        hosts_snap, hosts_down_by_id = self._worker_snapshots(now, started)
         hosts_by_id = {e["id"]: e for e in hosts_snap}
         srvs = {s["id"]: s for s in fcfg["servers"]}
 
@@ -414,6 +397,23 @@ pool = "{PUB}"
         self.assertFalse(fv_by_id["fsrv_plain"].get("promoted", False))
         self.assertEqual(fv_by_id["fsrv_plain"]["state"], "job")
 
+    def _worker_snapshots(self, now, started):
+        hosts_snap = []
+        hosts_down_by_id = {}
+        for hid in ("fsrv_new", "fsrv_old", "h_legacy_addr"):
+            hosts_snap.append({
+                "id": hid, "label": hid, "worker_up": True, "age": 5.0, "lan_off": False, "error": None,
+                "lease_end": started + 10 * 86400,
+                "health": {"state": "ok", "fails": 0, "since": None, "why": None},
+                "lw": {"ok": True, "risk": False, "user": 0.1, "shm": 0.0, "used": 0.1},
+                "status": self._worker_status(t=now, started=started, running=[]),
+            })
+            hosts_down_by_id[hid] = {
+                "id": hid, "label": hid, "worker_up": False, "lan_off": False, "error": "timeout",
+                "health": {"state": "down", "fails": 3, "since": now - 900, "why": "连接失败"},
+            }
+        return hosts_snap, hosts_down_by_id
+
     def test_run_renew_recover_ka_full_chain_with_fake_platform(self):
         """模拟平台端到端：升格机续租/自动拉起/继续走 R.begin + mine_up/R.after（含 loss.fatal 与 renew_ready）；未入池他人机走 keepalive；借用机零回归。"""
         self._write_base_hosts()
@@ -422,6 +422,73 @@ pool = "{PUB}"
         cli = P.Client(self.plat.url)
         cli.login("u", "pw", cli.captcha())
         now = time.time()
+        run, fake_ovr, started_workers, ka_calls = self._operation_runner(fcfg, cli, now)
+
+        # 1. 升格新主机 fsrv_new 无 fatal 本地依赖：续租走 R.begin + mine_up/R.after，写 renew_ready 唤醒，绝不调 keepalive
+        run("renew", "fsrv_new", t=now, probe_mine=lambda hid, **kw: ("idle", ""))
+        op = FO.op()
+        self.assertIsNone(op.get("error"), op)
+        self.assertEqual(started_workers, ["fsrv_new"])
+        self.assertEqual(ka_calls, [])
+        # R.after 已写 done 与 renew_ready 唤醒事件
+        self.assertIn("fsrv_new", R.state()["done"])
+        wakes = R.wakes(now + 10)
+        self.assertTrue(any(w["key"].startswith("renew_ready:fsrv_new:") for w in wakes), wakes)
+
+        # 2. 旧配置异名同地址 fsrv_addr（对应 [[hosts]] h_legacy_addr）带不可自愈本地依赖 loss.fatal：
+        #    续租前 R.begin 冻结记录，R.after 拉起 worker 后保持 state="held"（不解除 drain）
+        self._prepare_fatal_loss(now, fake_ovr)
+        run("renew", "fsrv_addr", t=now + 60, probe_mine=lambda hid, **kw: ("idle", ""))
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        self.assertEqual(started_workers, ["h_legacy_addr"])
+        self.assertEqual(ka_calls, [])
+        res_addr = R.state()["res"].get("h_legacy_addr")
+        self.assertIsNotNone(res_addr)
+        self.assertEqual(res_addr["state"], "held")
+
+        # 3. 升格主机续租停在最后一步后点「继续」（run_ka）与异常停机自动拉起（run_recover）均走 mine_up 而非 keepalive
+        run("ka", "fsrv_old")
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        self.assertEqual(started_workers, ["fsrv_old"])
+        self.assertEqual(ka_calls, [])
+
+        # 为 fsrv_new 跑一次 run_recover（boot.json 已在步骤 1 写入有效 clone）
+        run("recover", "fsrv_new", t=now + 120, down_since=int(now + 100))
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        self.assertEqual(started_workers, ["fsrv_new"])
+        self.assertEqual(ka_calls, [])
+
+        # 4. 红线回归：未入池、未借用的普通组内他人机 fsrv_plain 续租走 keepalive，绝不调 R.begin / start_worker
+        with mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
+            run("renew", "fsrv_plain", t=now + 180, probe=lambda sid: ("idle", ""))
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        self.assertEqual(ka_calls, ["fsrv_plain"])
+        self.assertEqual(started_workers, [])
+        self.assertEqual(m_begin.call_count, 0)
+
+        # 5. 借用中组内机 fsrv_br 续租仍走 mine_up，不调 R.begin（保持借用原逻辑）
+        with mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
+            run("renew", "fsrv_br", t=now + 240, probe_mine=lambda hid, **kw: ("idle", ""))
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        self.assertEqual(started_workers, ["fsrv_br"])
+        self.assertEqual(ka_calls, [])
+        self.assertEqual(m_begin.call_count, 0)
+
+    def _prepare_fatal_loss(self, now, fake_ovr):
+        active = {h["id"]: h for h in CF.active_hosts()}
+        e_addr = O._host_entry(active["h_legacy_addr"], {
+            "status": self._worker_status(
+                t=now, started=now - 5 * 86400,
+                local_jobs=[{"project": "p1", "job": "j_fatal", "heal": False, "bytes": 2048, "files": ["/tmp/f.bin"]}],
+            ),
+            "clock": int(now),
+        }, None, False, None, self.d, now)
+        e_addr["lease_end"] = now + 5 * 86400
+        R.check([e_addr], active, now, ovr=fake_ovr, busy=())
+        self.assertTrue(R.state()["loss"]["h_legacy_addr"]["fatal"])
+
+    def _operation_runner(self, fcfg, cli, now):
+        """各阶段共用同一模拟平台与落盘状态，每次只清空本次操作的调用记录。"""
         drains: list[tuple[str, str, str]] = []
         started_workers: list[str] = []
         ka_calls: list[str] = []
@@ -438,146 +505,30 @@ pool = "{PUB}"
             ka_calls.append(s["id"])
             return "ssh 已连上，保活已开"
 
-        def init_op(kind: str, ids: list[str]):
+        def run(kind, sid, **kwargs):
+            started_workers.clear()
+            ka_calls.clear()
+            ids = [sid]
             save_json(F.state_file("op.json"), {
                 "kind": kind, "t0": round(now), "active": True, "error": None, "ids": ids,
                 "steps": [{"name": n, "state": "wait"} for n in FO.steps_of(kind, fcfg, ids)],
                 "servers": {},
             })
+            action = {"renew": FO.run_renew, "ka": FO.run_ka, "recover": FO.run_recover}[kind]
+            if kind != "ka":
+                kwargs.update(password=lambda u: "pw", pace=0, poll=0, wait_s=5)
+            with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
+                action(
+                    fcfg, cli, ids, ssh_poll=0, ssh_wait_s=5,
+                    ssh_fn=lambda s, cmd, timeout=60: (0, ""),
+                    forget_fn=lambda s: None,
+                    start_worker=fake_start_worker, ovr=fake_ovr, **kwargs,
+                )
 
-        # 1. 升格新主机 fsrv_new 无 fatal 本地依赖：续租走 R.begin + mine_up/R.after，写 renew_ready 唤醒，绝不调 keepalive
-        init_op("renew", ["fsrv_new"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
-            FO.run_renew(
-                fcfg, cli, ["fsrv_new"], password=lambda u: "pw",
-                pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
-                probe_mine=lambda hid, **kw: ("idle", ""),
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-                t=now,
-            )
-        op = FO.op()
-        self.assertIsNone(op.get("error"), op)
-        self.assertEqual(started_workers, ["fsrv_new"])
-        self.assertEqual(ka_calls, [])
-        # R.after 已写 done 与 renew_ready 唤醒事件
-        self.assertIn("fsrv_new", R.state()["done"])
-        wakes = R.wakes(now + 10)
-        self.assertTrue(any(w["key"].startswith("renew_ready:fsrv_new:") for w in wakes), wakes)
-
-        # 2. 旧配置异名同地址 fsrv_addr（对应 [[hosts]] h_legacy_addr）带不可自愈本地依赖 loss.fatal：
-        #    续租前 R.begin 冻结记录，R.after 拉起 worker 后保持 state="held"（不解除 drain）
-        active = {h["id"]: h for h in CF.active_hosts()}
-        e_addr = O._host_entry(active["h_legacy_addr"], {
-            "status": self._worker_status(
-                t=now, started=now - 5 * 86400,
-                local_jobs=[{"project": "p1", "job": "j_fatal", "heal": False, "bytes": 2048, "files": ["/tmp/f.bin"]}],
-            ),
-            "clock": int(now),
-        }, None, False, None, self.d, now)
-        e_addr["lease_end"] = now + 5 * 86400
-        R.check([e_addr], active, now, ovr=fake_ovr, busy=())
-        self.assertTrue(R.state()["loss"]["h_legacy_addr"]["fatal"])
-        started_workers.clear()
-        init_op("renew", ["fsrv_addr"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
-            FO.run_renew(
-                fcfg, cli, ["fsrv_addr"], password=lambda u: "pw",
-                pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
-                probe_mine=lambda hid, **kw: ("idle", ""),
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-                t=now + 60,
-            )
-        self.assertIsNone(FO.op().get("error"), FO.op())
-        self.assertEqual(started_workers, ["h_legacy_addr"])
-        self.assertEqual(ka_calls, [])
-        res_addr = R.state()["res"].get("h_legacy_addr")
-        self.assertIsNotNone(res_addr)
-        self.assertEqual(res_addr["state"], "held")
-
-        # 3. 升格主机续租停在最后一步后点「继续」（run_ka）与异常停机自动拉起（run_recover）均走 mine_up 而非 keepalive
-        started_workers.clear()
-        init_op("ka", ["fsrv_old"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
-            FO.run_ka(
-                fcfg, cli, ["fsrv_old"], ssh_poll=0, ssh_wait_s=5,
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-            )
-        self.assertIsNone(FO.op().get("error"), FO.op())
-        self.assertEqual(started_workers, ["fsrv_old"])
-        self.assertEqual(ka_calls, [])
-
-        # 为 fsrv_new 跑一次 run_recover（boot.json 已在步骤 1 写入有效 clone）
-        started_workers.clear()
-        init_op("recover", ["fsrv_new"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
-            FO.run_recover(
-                fcfg, cli, ["fsrv_new"], password=lambda u: "pw",
-                pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-                t=now + 120,
-                down_since=int(now + 100),
-            )
-        self.assertIsNone(FO.op().get("error"), FO.op())
-        self.assertEqual(started_workers, ["fsrv_new"])
-        self.assertEqual(ka_calls, [])
-
-        # 4. 红线回归：未入池、未借用的普通组内他人机 fsrv_plain 续租走 keepalive，绝不调 R.begin / start_worker
-        started_workers.clear()
-        ka_calls.clear()
-        init_op("renew", ["fsrv_plain"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka), \
-             mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
-            FO.run_renew(
-                fcfg, cli, ["fsrv_plain"], password=lambda u: "pw",
-                pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
-                probe=lambda sid: ("idle", ""),
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-                t=now + 180,
-            )
-        self.assertIsNone(FO.op().get("error"), FO.op())
-        self.assertEqual(ka_calls, ["fsrv_plain"])
-        self.assertEqual(started_workers, [])
-        self.assertEqual(m_begin.call_count, 0)
-
-        # 5. 借用中组内机 fsrv_br 续租仍走 mine_up，不调 R.begin（保持借用原逻辑）
-        started_workers.clear()
-        ka_calls.clear()
-        init_op("renew", ["fsrv_br"])
-        with mock.patch.object(FO, "keepalive", side_effect=fake_ka), \
-             mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
-            FO.run_renew(
-                fcfg, cli, ["fsrv_br"], password=lambda u: "pw",
-                pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
-                probe_mine=lambda hid, **kw: ("idle", ""),
-                ssh_fn=lambda s, cmd, timeout=60: (0, ""),
-                forget_fn=lambda s: None,
-                start_worker=fake_start_worker,
-                ovr=fake_ovr,
-                t=now + 240,
-            )
-        self.assertIsNone(FO.op().get("error"), FO.op())
-        self.assertEqual(started_workers, ["fsrv_br"])
-        self.assertEqual(ka_calls, [])
-        self.assertEqual(m_begin.call_count, 0)
+        return run, fake_ovr, started_workers, ka_calls
 
     def test_pre_review_regression_probes(self):
-        """对抗预审回归：覆盖 health(fleet_ids) 平台探测、默认 lease_days=7 自动预备、host_platform(fleet_ids)、
-        renew.check 异 ID busy 拦截、public_fixed 去重、holder_notify_accounts、quota_usage/_pool_running_gpus、_old_job 与 _guard_track。"""
+        """异名升格机按地址识别，掉线时探测平台，忙碌时拦截预备，统计与通知不重复。"""
         self._write_base_hosts()
         # 为 CC 绑定普通用户 carol，测试已入池异 ID 升格机 fsrv_addr（h_legacy_addr）绝不误推给普通持有人
         with mock.patch.object(U, "_check_bind"):
@@ -630,6 +581,10 @@ pool = "{PUB}"
         # 4a. holder_notify_accounts 对已入池的异 ID 升格机 fsrv_addr 返回 []（不打扰普通持有人 carol）
         self.assertEqual(F.holder_notify_accounts(srvs["fsrv_addr"]), [])
 
+        self._assert_legacy_gpu_usage(fcfg, now)
+        self._assert_promoted_probe_and_guard(srvs, fcfg, now)
+
+    def _assert_legacy_gpu_usage(self, fcfg, now):
         # 4b. quota_usage 与 _pool_running_gpus 对异 ID 升格机 h_legacy_addr 的 4 卡实时 worker 快照均准确记 4 卡
         gpus4 = [{"i": k, "name": "A100", "total": 80000, "used": 2000, "util": 0, "uuid": f"GPU-{k}"} for k in range(4)]
         st4 = self._worker_status(t=now, started=now - 3600)
@@ -649,6 +604,7 @@ pool = "{PUB}"
         self.assertEqual(by_jid["j_addr"], 4)
         self.assertEqual(tot, 4)
 
+    def _assert_promoted_probe_and_guard(self, srvs, fcfg, now):
         # 4c. _old_job 对升格机 fsrv_new 调用 probe_mine(hid) 而非 probe(sid)
         called_probe: list[tuple[str, str]] = []
         cli = P.Client(self.plat.url)
@@ -666,37 +622,37 @@ pool = "{PUB}"
         self.assertNotIn("guard_gap", gst)
         self.assertNotIn("guard_zero", gst)
 
-        # 1b. [fleet] 与模板均未显式写 lease_days（走默认 7 天）时，新升格机仍能算出 lease_end 并触发自动预备
-        with tempfile.TemporaryDirectory() as td2:
-            hf2 = Path(td2) / "hosts.toml"
-            hf2.write_text(
-                f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\n'
-                f'[[fleet.servers]]\nid = "fsrv_def7"\nholder = "GG"\njob = "GG"\n'
-                f'ssh = "root@198.51.100.27"\nport = 15007\npool = "{PRIV}"\n'
-                f'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n',
-                encoding="utf-8",
-            )
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(td2) / "st"), "LABMON_HOSTS": str(hf2), "LABMON_LAN": "on"}):
-                with mock.patch.object(LS, "primary", return_value=True):
-                    PO.promote_fleet_server("fsrv_def7", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
-                raw2 = CF._read_toml(hf2)
-                self.assertEqual(raw2["hosts"][0].get("lease_days"), F.DEFAULT_LEASE_DAYS)
-                act2 = {h["id"]: h for h in CF.active_hosts()}
-                e7 = O._host_entry(act2["fsrv_def7"], {
-                    "status": self._worker_status(t=now, started=now - 6.5 * 86400),
-                    "clock": int(now),
-                }, None, False, None, Path(td2), now)
-                O.health([e7], act2, now, fleet_ids={"fsrv_def7"})
-                self.assertIsNotNone(e7.get("lease_end"))
-                res7: list[str] = []
-                R.check(
-                    [e7], act2, now,
-                    reserve_fn=lambda hid, end, auto=False: res7.append(hid) or R.reserve(hid, end, auto=auto, ovr=lambda *a, **k: 0),
-                    ovr=lambda *a, **k: 0,
-                    busy=(),
-                )
-                self.assertEqual(res7, ["fsrv_def7"])
-                self.assertIsNotNone(e7.get("auto_res"))
+    def test_default_lease_days_triggers_auto_reserve(self):
+        """未配置 lease_days 时按默认 7 天计算到期时间并触发自动预备。"""
+        now = time.time()
+        hf2 = self.hosts_path
+        hf2.write_text(
+            f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\n'
+            f'[[fleet.servers]]\nid = "fsrv_def7"\nholder = "GG"\njob = "GG"\n'
+            f'ssh = "root@198.51.100.27"\nport = 15007\npool = "{PRIV}"\n'
+            f'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(LS, "primary", return_value=True):
+            PO.promote_fleet_server("fsrv_def7", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
+        raw2 = CF._read_toml(hf2)
+        self.assertEqual(raw2["hosts"][0].get("lease_days"), F.DEFAULT_LEASE_DAYS)
+        act2 = {h["id"]: h for h in CF.active_hosts()}
+        e7 = O._host_entry(act2["fsrv_def7"], {
+            "status": self._worker_status(t=now, started=now - 6.5 * 86400),
+            "clock": int(now),
+        }, None, False, None, self.d, now)
+        O.health([e7], act2, now, fleet_ids={"fsrv_def7"})
+        self.assertIsNotNone(e7.get("lease_end"))
+        res7: list[str] = []
+        R.check(
+            [e7], act2, now,
+            reserve_fn=lambda hid, end, auto=False: res7.append(hid) or R.reserve(hid, end, auto=auto, ovr=lambda *a, **k: 0),
+            ovr=lambda *a, **k: 0,
+            busy=(),
+        )
+        self.assertEqual(res7, ["fsrv_def7"])
+        self.assertIsNotNone(e7.get("auto_res"))
 
     def test_unified_host_fleet_matching_equivalence(self):
         """#907 P1 唯一实现回归：底层关联函数 host_for_fleet_server 在 include_returned=True/False 下
@@ -722,20 +678,7 @@ pool = "{PUB}"
         raw_hosts = [h_same_act, h_same_ret, h_addr_act, h_addr_ret, h_ptr, h_ephem, h_ma, h_guest]
         links = {"u1": ("甲", None), "u2": ("乙", None), "u3": ("丙", None), "u4": ("丁", None), "u5": ("戊", None), "u6": ("己", None)}
 
-        # 同 id 在用：include_returned=True/False 均命中，hosted=True，promoted 命中，反查命中
-        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=True), h_same_act)
-        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=False), h_same_act)
-        self.assertIs(CF.promoted_fleet_host(s_same_act, raw_hosts), h_same_act)
-        self.assertTrue(CF.member_manage_state(s_same_act, raw_hosts, links=links)["hosted"])
-        self.assertIs(CF.fleet_server_for_host(h_same_act, srvs), s_same_act)
-
-        # 同 id 已归还：include_returned=True 与 member_manage_state.hosted=True 保留 id 占位，但 promoted / include_returned=False 返回 None
-        self.assertIs(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=True), h_same_ret)
-        self.assertIsNone(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=False))
-        self.assertIsNone(CF.promoted_fleet_host(s_same_ret, raw_hosts))
-        self.assertTrue(CF.member_manage_state(s_same_ret, raw_hosts, links=links)["hosted"])
-        self.assertIs(CF.fleet_server_for_host(h_same_ret, srvs), s_same_ret)
-        self.assertIsNone(CF.fleet_server_for_host(h_same_ret, srvs, include_returned=False))
+        self._assert_same_id_matches(srvs, raw_hosts, links, s_same_act, s_same_ret, h_same_act, h_same_ret)
 
         # 异名同 (ssh, port) 在用：include_returned=True/False 均命中，hosted=True，promoted 命中，反查命中
         self.assertIs(CF.host_for_fleet_server(s_addr_act, raw_hosts, include_returned=True), h_addr_act)
@@ -761,6 +704,22 @@ pool = "{PUB}"
         self.assertFalse(CF.member_manage_state(s_none, raw_hosts, links=links)["hosted"])
         for vh in (h_ephem, h_ma, h_guest):
             self.assertIsNone(CF.fleet_server_for_host(vh, srvs))
+
+    def _assert_same_id_matches(self, srvs, raw_hosts, links, s_same_act, s_same_ret, h_same_act, h_same_ret):
+        # 同 id 在用：include_returned=True/False 均命中，hosted=True，promoted 命中，反查命中
+        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=True), h_same_act)
+        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=False), h_same_act)
+        self.assertIs(CF.promoted_fleet_host(s_same_act, raw_hosts), h_same_act)
+        self.assertTrue(CF.member_manage_state(s_same_act, raw_hosts, links=links)["hosted"])
+        self.assertIs(CF.fleet_server_for_host(h_same_act, srvs), s_same_act)
+
+        # 同 id 已归还：include_returned=True 与 member_manage_state.hosted=True 保留 id 占位，但 promoted / include_returned=False 返回 None
+        self.assertIs(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=True), h_same_ret)
+        self.assertIsNone(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=False))
+        self.assertIsNone(CF.promoted_fleet_host(s_same_ret, raw_hosts))
+        self.assertTrue(CF.member_manage_state(s_same_ret, raw_hosts, links=links)["hosted"])
+        self.assertIs(CF.fleet_server_for_host(h_same_ret, srvs), s_same_ret)
+        self.assertIsNone(CF.fleet_server_for_host(h_same_ret, srvs, include_returned=False))
 
     def test_legacy_renamed_host_with_explicit_platform_preserves_fleet_id(self):
         """#907 P2 回归：历史异名升格主机即使已显式配置 platform 地址，_host_entry() 仍稳定在 platform 中保留 fleet_id。"""

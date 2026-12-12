@@ -8,19 +8,14 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, make_token, post_req  # noqa: E402
+from fixtures import NO_HOSTS, board, isolated, make_token, post_req, probe_out  # noqa: E402
 from test_fleetops import FleetPlat, PRIV, PUB, cfg as plat_fleet_cfg  # noqa: E402
-
-os.environ["LABMON_LAN"] = "on"
-os.environ["LABMON_HOSTS"] = NO_HOSTS
-os.environ["LABMON_NO_NOTIFY"] = "1"
-os.environ["LABMON_NO_KEYCHAIN"] = "1"
+from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import config as C  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -67,24 +62,13 @@ def _clone_cfg(job_name: str, port: int, pool_id: str = "p1") -> dict:
     }
 
 
-class AutoRecoverTest(unittest.TestCase):
+class AutoRecoverTest(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_SECRETS": str(self.d / "secrets")}))
         self.plat = FleetPlat(lag=0)
-        self.addCleanup(self.plat.srv.shutdown)
         self.addCleanup(self.plat.srv.server_close)
-        self.addCleanup(self.tmp.cleanup)
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_SECRETS": str(self.d / "secrets"),
-            "LABMON_HOSTS": NO_HOSTS,
-            "LABMON_LAN": "on",
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self.env.start()
-        self.addCleanup(self.env.stop)
+        self.addCleanup(self.plat.srv.shutdown)
         FO.SESS.update(cli=None, at=None, user=None, tried=True)
         self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
@@ -476,7 +460,6 @@ pool = "{PRIV}"
     def test_probe_suppress_up_keeps_other_host_lease_and_fleet_ops(self):
         """#808：_probe(suppress_up=True) 仅抑制当前主机的恢复连接推送，仍记 fleet_up 并清 down，且不吞掉其他主机的租期提醒与保活异常。"""
         from labmon import records as RC
-        from test_fleet import probe_out
         now = 1_800_000_000.0
         cfg = self._cfg()
         # a 此前已掉线；b 正常在线但刚进入 6h 租期提醒窗

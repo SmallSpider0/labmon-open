@@ -54,20 +54,14 @@
     },
     "manual_env_state": {
       "tests/pages/preview.py": 2,
-      "tests/test_auto_recover.py": 1,
-      "tests/test_auto_renew.py": 1,
       "tests/test_client.py": 2,
       "tests/test_fleet.py": 38,
       "tests/test_fleetops.py": 26,
       "tests/test_member_onboard.py": 9,
-      "tests/test_pages.py": 1,
       "tests/test_queue_api.py": 13,
       "tests/test_serve.py": 34
     },
     "long_test_methods": {
-      "tests/test_auto_renew.py::AutoRenewTest.test_ignore_mine_lw_safety_boundary": 63,
-      "tests/test_auto_renew.py::AutoRenewTest.test_pooled_server_skips_member_notify_and_admin_holder_dedup": 73,
-      "tests/test_auto_renew.py::AutoRenewTest.test_session_notices_without_due_and_auto_modes": 68,
       "tests/test_fleet.py::FleetGpuQuotaTest.test_4gpu_fills_private_max_and_offline_boot_fallback": 127,
       "tests/test_fleet.py::FleetGpuQuotaTest.test_multi_gpu_role_not_overridden_by_single_container_probe": 97,
       "tests/test_fleet.py::GuardTest.test_repair_script_checks_live_identity_all_cards_and_processes": 84,
@@ -91,19 +85,6 @@
       "tests/test_fleetops.py::FleetOpsTest.test_sync_and_adopt_enforce_platform_user_id_without_username": 86,
       "tests/test_fleetops.py::FleetOpsTest.test_sync_populates_own_unlisted_only_and_adopt_unlisted": 69,
       "tests/test_fleetops.py::FleetOpsTest.test_unknown_unlisted_job_quota_enforced_across_renew_recover_open": 144,
-      "tests/test_pages.py::PagesTest.test_colab_subscription_upstream_to_frontend_e2e": 64,
-      "tests/test_pages.py::PagesTest.test_drive_only_colab_upstream_to_frontend_e2e": 67,
-      "tests/test_pages.py::PagesTest.test_fleet_demote_upstream_to_frontend_e2e": 96,
-      "tests/test_pages.py::PagesTest.test_fleet_gpu_quota_upstream_to_frontend_e2e": 91,
-      "tests/test_pages.py::PagesTest.test_help_source_contract": 96,
-      "tests/test_pages.py::PagesTest.test_pool_graceful_autorenew_upstream_to_frontend_e2e": 93,
-      "tests/test_pages.py::PagesTest.test_promoted_scm_host_upstream_to_frontend_e2e": 100,
-      "tests/test_pages.py::PagesTest.test_shared_claimers_upstream_returned_host_e2e": 75,
-      "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_fleetops_realtime_worker_state_guard_and_fleetview": 72,
-      "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_pre_review_regression_probes": 122,
-      "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_promote_and_legacy_hosts_caps_equivalence": 76,
-      "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_run_renew_recover_ka_full_chain_with_fake_platform": 160,
-      "tests/test_promoted_scm_chain.py::PromotedScmChainTest.test_unified_host_fleet_matching_equivalence": 63,
       "tests/test_serve.py::AuthTest.test_cli_version_response_headers_and_hint": 136,
       "tests/test_serve.py::AuthTest.test_issue444_cli_echo_and_fit_isolation": 101,
       "tests/test_serve.py::AuthTest.test_issue535_diff_no_leak_and_pool_worker_clean": 90,
@@ -142,12 +123,8 @@
       "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80
     },
     "unclassified_test_files": [
-      "tests/test_auto_recover.py",
-      "tests/test_auto_renew.py",
       "tests/test_fleet.py",
       "tests/test_fleetops.py",
-      "tests/test_pages.py",
-      "tests/test_promoted_scm_chain.py",
       "tests/test_serve.py"
     ],
     "board_time_time": {
