@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from contextlib import closing
 import io
 import json
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -30,10 +32,11 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures  # noqa: E402
 
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from labmon import lease as LS, util  # noqa: E402
 from labmon import backup as BK  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import config as CF  # noqa: E402
-from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import queuectl as Q  # noqa: E402
 from labmon import records as RC  # noqa: E402
@@ -165,6 +168,465 @@ class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase):
             self.assertEqual([r["msg"] for r in rows_fast], [r["msg"] for r in rows_with_cats])
             self.assertEqual(RC.records(cat="queue"), [], "重分类为 disk 后不得在 queue 分类残留")
             self.assertEqual(RC.records(cat="no_such_cat"), [])
+
+
+def _create_v1(path):
+    """沿用升级前的完整建表语句，构造带有原表数据和代号的旧库。"""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        for stmt in DB._DDL:
+            conn.execute(stmt)
+        conn.execute("INSERT INTO store_meta VALUES ('schema_version', '1')")
+        conn.executemany("INSERT INTO store_meta VALUES (?, '7')", [(f"gen_{table}",) for table in DB._TABLES])
+        DB._insert_event_row(conn, {"t": 1, "host": "h1", "msg": "原记录"})
+        conn.execute(DB._HOSTLOG_INSERT, DB._hostlog_params("h1", {"t": 2, "msg": "原日志"}))
+        conn.execute(DB._USAGE_INSERT, DB._usage_params("h1", {"s": 1, "t": 2, "n": "任务"}))
+        conn.execute(DB._HISTORY_INSERT, DB._history_params("p1", {"t": 2, "host": "h1"}))
+
+
+def _schema_state(path):
+    with closing(sqlite3.connect(path)) as conn:
+        version = conn.execute("SELECT val FROM store_meta WHERE key='schema_version'").fetchone()
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_cursors'").fetchone()
+        return version[0] if version else None, bool(table)
+
+
+class SchemaUpgradeTest(SmallTest):
+    def setUp(self):
+        self.tmp = fixtures.isolated(self)
+        self.path = DB.db_path()
+
+    def test_new_upgrade_missing_version_and_reopen(self):
+        with mock.patch.object(DB, "backup_to", side_effect=AssertionError("初始化不得递归冷备")):
+            for case in ("新库", "旧库", "缺版本行"):
+                with self.subTest(case=case):
+                    path = self.tmp / case
+                    if case != "新库":
+                        _create_v1(path)
+                        if case == "缺版本行":
+                            with closing(sqlite3.connect(path)) as c, c:
+                                c.execute("DELETE FROM store_meta WHERE key='schema_version'")
+                    for _ in range(2):
+                        DB._ensure_db(path)
+                        DB.close_all(path)
+                        self.assertEqual(_schema_state(path), ("2", True))
+                    with closing(sqlite3.connect(path)) as c:
+                        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        self.assertTrue(set(DB._TABLES) | {"event_hosts", "store_meta"} <= tables)
+                        self.assertEqual(DB._get_gens(c, DB._TABLES), (0 if case == "新库" else 7,) * 4)
+                        c.execute("INSERT INTO host_cursors(host,stream) VALUES ('h1','events')")
+                        self.assertEqual(c.execute("SELECT * FROM host_cursors").fetchone(), ("h1", "events", "", 0, 0., "{}"))
+
+    def test_v1_reader_keeps_all_audits_after_code_rollback(self):
+        _create_v1(self.path)
+        schema = "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name != 'host_cursors' ORDER BY name"
+        with closing(sqlite3.connect(self.path)) as c:
+            before = c.execute(schema).fetchall()
+        events = [{"t": 10 + i, "kind": "config", "hosts": ["h1", "h2"], "msg": f"审计{i}"} for i in range(20)]
+        logs = [{"t": 40 + i, "kind": "wait", "msg": f"日志{i}"} for i in range(20)]
+        DB.append_events(events)
+        DB.keep_hostlog("h1", logs, t=60)
+        DB.close_all()
+        self.assertEqual(_schema_state(self.path), ("2", True))
+        # 模拟切回旧程序，只按原表和倒排索引查，既不恢复快照也不清游标表。
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as c:
+            self.assertEqual(c.execute(schema).fetchall(), before)
+            for table, expected in (("events", [{"t": 1, "host": "h1", "msg": "原记录"}, *events]),
+                                    ("hostlog", [{"t": 2, "msg": "原日志"}, *logs])):
+                self.assertEqual([json.loads(r[0]) for r in c.execute(f"SELECT payload FROM {table} ORDER BY id")], expected)
+            self.assertEqual(c.execute("SELECT count(*) FROM event_hosts WHERE host='h2'").fetchone(), (len(events),))
+            self.assertEqual(c.execute("SELECT host,n FROM usage").fetchall(), [("h1", "任务")])
+            self.assertEqual(c.execute("SELECT project,host FROM history").fetchall(), [("p1", "h1")])
+
+    def test_readonly_v1_and_future_version_never_initialize(self):
+        _create_v1(self.path)
+        for version in ("1", "12"):
+            with closing(sqlite3.connect(self.path)) as c, c:
+                c.execute("UPDATE store_meta SET val=? WHERE key='schema_version'", (version,))
+            with mock.patch.object(DB, "_ensure_db", side_effect=AssertionError("只读不能初始化")):
+                with DB._read_conn(self.path) as c:
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("PRAGMA query_only=OFF")
+                        c.execute("DELETE FROM events")
+                    c.execute("PRAGMA query_only=ON")
+                self.assertEqual(len(RC.records()), 2)
+                self.assertTrue(DB.has_usage("h1"))
+                self.assertEqual(len(DB.read_history("p1")), 1)
+                self.assertIsNone(DB.get_cursor("h1", "events"))
+                self.assertTrue(DB.backup_to(self.tmp / f"copy-{version}.db"))
+            DB.close_all()
+            self.assertEqual(_schema_state(self.path), (version, False))
+        DB._ensure_db(self.path)
+        self.assertEqual(_schema_state(self.path), ("12", False))
+
+    def test_readonly_database_with_pending_legacy_file(self):
+        _create_v1(self.path)
+        pending = ST.state_dir() / "events.jsonl"
+        _write_jsonl(pending, [{"t": 10, "msg": "待迁入"}])
+        self.path.chmod(0o400)
+        try:
+            # 特权 CI 进程可写 0400 文件，显式模拟其余进程看到的访问权限。
+            with mock.patch.object(os, "access", return_value=False), \
+                    mock.patch.object(DB, "_ensure_db", side_effect=AssertionError("只读文件不得升级")):
+                self.assertEqual(len(RC.records()), 2)
+                self.assertTrue(pending.exists())
+                self.assertTrue(DB.backup_to(self.tmp / "copy.db"))
+        finally:
+            self.path.chmod(0o600)
+        self.assertEqual(_schema_state(self.path), ("1", False))
+
+    @unittest.skipIf(os.name == "nt", "Windows 的 chmod 无法设置只读目录")
+    def test_readonly_directory_without_wal_sidecars(self):
+        _create_v1(self.path)
+        root = self.path.parent
+        before = self.path.read_bytes()
+        self.assertEqual(list(root.iterdir()), [self.path])
+        self.path.chmod(0o400)
+        root.chmod(0o500)
+        try:
+            if os.access(root, os.W_OK):
+                self.skipTest("当前用户仍有目录写权限")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "只读.*WAL"):
+                DB.records_sig()
+            self.assertEqual(list(root.iterdir()), [self.path])
+            self.assertEqual(self.path.read_bytes(), before)
+        finally:
+            root.chmod(0o700)
+            self.path.chmod(0o600)
+        self.assertEqual(len(RC.records()), 2)
+
+    def test_standby_audit_then_takeover(self):
+        _create_v1(self.path)
+        LS.set_marker(False, "备用")
+        self.assertTrue(any(r["kind"] == "server" for r in RC.records()))
+        with self.assertRaises(CF.ConfigError):
+            DB.set_cursor("h1", "events", offset=10)
+        self.assertEqual(_schema_state(self.path), ("1", False))
+        LS.set_marker(True, "接管")
+        self.assertEqual(_schema_state(self.path), ("2", True))
+        LS.set_marker(False, "再次转备")
+        with self.assertRaises(CF.ConfigError):
+            DB.delete_host_cursors("h1")
+
+    def test_standby_restores_v1_and_defers_legacy_import_until_takeover(self):
+        src = self.tmp / "archive.db"
+        _create_v1(src)
+        DB.restore_from(src)
+        self.assertEqual(_schema_state(self.path), ("1", False))
+        LS.set_marker(False, "恢复")
+        old = ST.state_dir() / "usage" / "h2.jsonl"
+        _write_jsonl(old, [{"s": 1, "t": 2, "n": "待迁入"}])
+        with mock.patch.object(DB, "_write_tx", side_effect=AssertionError("备用查询不得写库")):
+            self.assertTrue(DB.has_usage("h1"))
+            self.assertFalse(DB.has_usage("h2"))
+        self.assertTrue(old.exists())
+        self.assertEqual(_schema_state(self.path), ("1", False))
+        LS.set_marker(True, "接管")
+        self.assertTrue(DB.has_usage("h2"))
+        self.assertFalse(old.exists())
+        self.assertEqual(_schema_state(self.path), ("2", True))
+
+    def test_empty_file_left_by_failed_creation_does_not_break_queries(self):
+        self.path.touch()
+        self.assertEqual(RC.records(), [])
+        self.assertEqual(DB.query_usage(), [])
+        self.assertEqual(DB.read_history("p1"), [])
+        self.assertIsNone(DB.get_cursor("h1", "events"))
+        self.assertEqual(self.path.stat().st_size, 0)
+        DB.append_events([{"t": 1, "kind": "config", "msg": "重试"}])
+        self.assertEqual(len(RC.records()), 1)
+
+    def test_full_disk_rolls_back_ddl_and_allows_retry(self):
+        _create_v1(self.path)
+        real = DB._open_conn
+
+        def full(path, **kwargs):
+            conn = real(path, **kwargs)
+            pages = conn.execute("PRAGMA page_count").fetchone()[0]
+            conn.execute(f"PRAGMA max_page_count={pages}")
+            return conn
+
+        with mock.patch.object(DB, "_open_conn", full), self.assertRaises(sqlite3.OperationalError) as cm:
+            DB._ensure_db(self.path)
+        self.assertEqual(cm.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        self.assertEqual(_schema_state(self.path), ("1", False))
+        DB._ensure_db(self.path)
+        self.assertEqual(_schema_state(self.path), ("2", True))
+
+    def test_ignored_version_write_rolls_back_new_table(self):
+        _create_v1(self.path)
+        with closing(sqlite3.connect(self.path)) as c:
+            c.execute("CREATE TRIGGER skip_version BEFORE UPDATE ON store_meta WHEN old.key='schema_version' "
+                      "BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(RuntimeError):
+            DB._ensure_db(self.path)
+        self.assertEqual(_schema_state(self.path), ("1", False))
+
+    def test_cursor_key_update_and_delete(self):
+        self.assertIsNone(DB.get_cursor("h1", "events"))
+        self.assertFalse(self.path.exists())
+        with util.freeze_clock(123.5):
+            DB.set_cursor("h1", "events", inode="3:8", offset=11, meta={"轮次": 2})
+        self.assertEqual(DB.get_cursor("h1", "events"),
+                         {"inode": "3:8", "offset": 11, "updated_at": 123.5, "meta": {"轮次": 2}})
+        DB.set_cursor("h1", "events", inode="4", offset=1)
+        DB.set_cursor("h1", "usage", offset=5)
+        DB.set_cursor("h2", "events", offset=6)
+        self.assertEqual(DB.get_cursor("h1", "events")["offset"], 1)
+        self.assertEqual(DB.delete_host_cursors("h1"), 2)
+        self.assertIsNone(DB.get_cursor("h1", "usage"))
+        self.assertEqual(DB.delete_host_cursors("h1"), 0)
+        self.assertEqual(DB.get_cursor("h2", "events")["offset"], 6)
+
+    def test_external_connection_must_have_an_active_transaction(self):
+        DB._ensure_db(self.path)
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
+            with self.assertRaises(ValueError):
+                DB.set_cursor("h1", "events", offset=1, conn=conn)
+            conn.execute("BEGIN IMMEDIATE")
+            DB.set_cursor("h1", "events", offset=2, conn=conn)
+            self.assertTrue(conn.in_transaction)
+            conn.execute("ROLLBACK")
+        self.assertIsNone(DB.get_cursor("h1", "events"))
+
+    def test_transaction_commits_and_rolls_back_events_and_cursor_together(self):
+        row = {"t": 1, "kind": "wait", "host": "h1", "msg": "同一批"}
+        DB.set_cursor("h1", "events", offset=1)
+        sig = DB.records_sig()
+
+        def write_batch(conn):
+            self.assertEqual(DB.append_events([row], conn=conn), 1)
+            self.assertEqual(DB.keep_hostlog("h1", [row], t=1, conn=conn), 1)
+            DB.set_cursor("h1", "events", offset=2, conn=conn)
+            self.assertEqual(DB.get_cursor("h1", "events", conn=conn)["offset"], 2)
+            self.assertEqual(DB.get_cursor("h1", "events")["offset"], 1)
+            self.assertEqual(RC.records(), [])
+
+        with self.assertRaisesRegex(ValueError, "中断"), DB.write_transaction() as conn:
+            write_batch(conn)
+            self.assertEqual(DB.delete_host_cursors("h1", conn=conn), 1)
+            raise ValueError("中断")
+        self.assertEqual(DB.records_sig(), sig)
+        self.assertEqual(DB.get_cursor("h1", "events")["offset"], 1)
+        self.assertEqual(RC.records(), [])
+        with DB.write_transaction() as conn:
+            write_batch(conn)
+        self.assertEqual(DB.get_cursor("h1", "events")["offset"], 2)
+        self.assertEqual(len(RC.records(host="h1")), 2)
+        self.assertEqual(DB.records_sig()[-2:], (1, 1))
+
+
+class WriteTransactionTest(SmallTest):
+    def setUp(self):
+        fixtures.isolated(self)
+        self.path = DB.db_path()
+        DB.set_cursor("h1", "events", offset=1)
+        self.row = {"t": 1, "kind": "wait", "host": "h1"}
+
+    def test_caught_batch_error_forces_rollback_including_cursor(self):
+        sig = DB.records_sig()
+        with self.assertRaisesRegex(RuntimeError, "回滚"), DB.write_transaction() as conn:
+            with self.assertRaises(TypeError):
+                DB.append_events([self.row, {"msg": object()}], conn=conn)
+            DB.set_cursor("h1", "events", offset=2, conn=conn)
+        self.assertEqual(DB.records_sig(), sig)
+        self.assertEqual(DB.get_cursor("h1", "events")["offset"], 1)
+        self.assertEqual(RC.records(), [])
+        with DB.write_transaction() as conn:
+            DB.append_events([self.row], conn=conn)
+        self.assertEqual(DB.records_sig()[-2:], (1, 0))
+
+    def test_caught_log_or_cursor_encoding_error_rolls_back_previous_writes(self):
+        for write in (lambda c: DB.keep_hostlog("h1", [{"msg": object()}], t=1, conn=c),
+                      lambda c: DB.set_cursor("h1", "events", meta={"值": object()}, conn=c)):
+            with self.assertRaisesRegex(RuntimeError, "回滚"), DB.write_transaction() as conn:
+                DB.append_events([self.row], conn=conn)
+                with self.assertRaises(TypeError):
+                    write(conn)
+            self.assertEqual(RC.records(), [])
+
+    def test_external_failed_batches_leave_other_writes_committable(self):
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("CREATE TEMP TRIGGER stop_log BEFORE INSERT ON hostlog WHEN NEW.t=2 "
+                         "BEGIN SELECT RAISE(ABORT, '中断'); END")
+            conn.execute("BEGIN")
+            DB.set_cursor("h2", "events", offset=3, conn=conn)
+            with self.assertRaises(TypeError):
+                DB.append_events([self.row, {"msg": object()}], conn=conn)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "中断"):
+                DB.keep_hostlog("h1", [self.row, {"t": 2}], t=2, conn=conn)
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(conn.execute("SELECT * FROM event_hosts").fetchall(), [])
+            conn.execute("COMMIT")
+        self.assertEqual(DB.get_cursor("h2", "events")["offset"], 3)
+        self.assertEqual(DB.records_sig()[-2:], (0, 0))
+        self.assertEqual(RC.records(), [])
+
+    def test_external_sqlite_rollback_keeps_original_error(self):
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON events WHEN NEW.t=2 "
+                         "BEGIN SELECT RAISE(ROLLBACK, '已终止整笔事务'); END")
+            conn.execute("BEGIN")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "已终止整笔事务"):
+                DB.append_events([self.row, {"t": 2}], conn=conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(RC.records(), [])
+
+    def test_external_hostlog_ignores_and_invalidates_previous_batch(self):
+        self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1), 1)
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
+            conn.execute("BEGIN")
+            conn.execute("DELETE FROM hostlog WHERE host='h1'")
+            with mock.patch.object(DB, "_recent_split", side_effect=AssertionError("外部事务不能读备忘")):
+                self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1, conn=conn), 1)
+                self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1, conn=conn), 0)
+            conn.execute("DELETE FROM hostlog WHERE host='h1'")
+            conn.execute("COMMIT")
+        self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1), 1)
+        self.assertEqual(len(RC.records(host="h1")), 1)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DELETE FROM hostlog WHERE host='h1'")
+            self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1, skip_kinds={"wait"}, conn=conn), 0)
+        self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1), 1)
+
+    def test_external_retention_requires_foreign_keys_and_cascades(self):
+        DB.append_events([self.row])
+        new = {"t": 10, "host": "h2", "kind": "wait"}
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("BEGIN")
+            for opts in ({"keep_s": 5}, {"kind_keep_s": ((("wait",), 5),)}):
+                with self.assertRaisesRegex(RuntimeError, "PRAGMA foreign_keys=ON"):
+                    DB.append_events([new], t=10, conn=conn, **opts)
+            self.assertEqual(conn.execute("SELECT host FROM events").fetchall(), [("h1",)])
+            conn.execute("COMMIT")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN")
+            DB.append_events([new], keep_s=5, t=10, conn=conn)
+            conn.execute("COMMIT")
+            self.assertEqual(conn.execute("SELECT host FROM event_hosts").fetchall(), [("h2",)])
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_failed_rollback_discards_writer_and_preserves_business_error(self):
+        def intercept_rollback(action, arg, *unused):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "ROLLBACK":
+                return decision
+            return sqlite3.SQLITE_OK
+
+        pool = DB._pool(self.path)
+        # 拒绝会抛异常，忽略则让 ROLLBACK 看似成功但事务仍在。
+        for decision in (sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE):
+            with self.subTest(decision=decision):
+                with self.assertRaisesRegex(ValueError, "业务中断"), DB.write_transaction() as conn:
+                    DB.append_events([self.row], conn=conn)
+                    conn.set_authorizer(intercept_rollback)
+                    raise ValueError("业务中断")
+                self.assertIsNone(pool.writer)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
+        DB.append_events([{"t": 2, "host": "h2"}])
+        self.assertIsNot(pool.writer, conn)
+        self.assertEqual([r["host"] for r in RC.records()], ["h2"])
+
+    def test_nested_begin_failure_does_not_close_outer_writer(self):
+        with DB.write_transaction() as outer:
+            with self.assertRaises(sqlite3.OperationalError), DB.write_transaction():
+                self.fail("不允许嵌套开启事务")
+            self.assertTrue(outer.in_transaction)
+            DB.append_events([self.row], conn=outer)
+        self.assertEqual(len(RC.records()), 1)
+
+
+class SchemaLockTest(MediumTest):
+    def test_busy_timeout_does_not_advance_or_cache_version(self):
+        fixtures.isolated(self)
+        path = DB.db_path()
+        _create_v1(path)
+        with closing(sqlite3.connect(path)) as holder, mock.patch.object(DB, "_BUSY_TIMEOUT_MS", 30):
+            holder.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(sqlite3.OperationalError) as cm:
+                DB._ensure_db(path)
+            self.assertEqual(cm.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            self.assertEqual(_schema_state(path), ("1", False))
+            self.assertTrue(DB.has_usage("h1"))
+        DB._ensure_db(path)
+        self.assertEqual(_schema_state(path), ("2", True))
+
+
+def _crash_before_commit():
+    real = DB._open_conn
+
+    def interrupted(path, **kwargs):
+        conn = real(path, **kwargs)
+        conn.set_trace_callback(lambda sql: os._exit(23) if sql == "COMMIT" else None)
+        return conn
+
+    with mock.patch.object(DB, "_open_conn", interrupted):
+        DB._ensure_db(DB.db_path())
+
+
+def _race_upgrade(barrier, number):
+    real = DB._open_conn
+
+    def open_together(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        barrier.wait(timeout=10)
+        return conn
+
+    with mock.patch.object(DB, "_open_conn", open_together):
+        DB._ensure_db(DB.db_path())
+    DB.append_events([{"t": 3, "kind": "config", "msg": str(number)}])
+    DB.close_all()
+
+
+class SchemaProcessTest(LargeTest):
+    def test_crash_before_commit_leaves_exact_v1(self):
+        fixtures.isolated(self)
+        path = DB.db_path()
+        _create_v1(path)
+        worker = multiprocessing.get_context("spawn").Process(target=_crash_before_commit)
+        worker.start()
+        worker.join(15)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+        self.assertEqual(worker.exitcode, 23)
+        self.assertEqual(_schema_state(path), ("1", False))
+        self.assertEqual(len(RC.records()), 2)
+        DB._ensure_db(path)
+        self.assertEqual(_schema_state(path), ("2", True))
+
+    def test_two_processes_upgrade_same_v1(self):
+        for mode in ("wal", "delete"):
+            with self.subTest(mode=mode):
+                fixtures.isolated(self)
+                path = DB.db_path()
+                _create_v1(path)
+                with closing(sqlite3.connect(path)) as c:
+                    self.assertEqual(c.execute(f"PRAGMA journal_mode={mode}").fetchone(), (mode,))
+                self._race()
+                self.assertEqual(_schema_state(path), ("2", True))
+                self.assertEqual(DB.stats()["journal_mode"], "wal")
+                self.assertCountEqual([r["msg"] for r in RC.records()], ["原记录", "原日志", "0", "1"])
+
+    def _race(self):
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        workers = [ctx.Process(target=_race_upgrade, args=(barrier, n)) for n in range(2)]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(15)
+                self.assertEqual(worker.exitcode, 0)
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
 
 
 class StoreMigrationTest(_IsolatedStoreCase):
@@ -663,12 +1125,17 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
             d3 = Path(td3)
             with mock.patch.dict(os.environ, {"LABMON_STATE": str(d3 / "state"), "LABMON_HOSTS": str(d3 / "hosts.toml")}):
                 try:
+                    me = LS.ident()
                     BK.restore(legacy_arc)
+                    self.assertEqual((LS.ident(), LS.primary()), (me, False))
+                    self.assertEqual(_schema_state(DB.db_path()), ("1", False))
                     self.assertTrue(DB.db_path().is_file())
                     msgs = [e["msg"] for e in RC.records()]
                     self.assertIn("旧冷备事件", msgs)
                     self.assertIn("旧冷备hostlog", msgs)
                     self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["old_j"])
+                    LS.set_marker(True, "接管")
+                    self.assertEqual(_schema_state(DB.db_path()), ("2", True))
                 finally:
                     DB.close_all()
 

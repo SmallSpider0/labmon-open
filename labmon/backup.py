@@ -51,7 +51,7 @@ UNIT_DIR = Path("~/.config/systemd/user").expanduser()
 
 
 def _skip(p: Path) -> bool:
-    """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、活库 SQLite（单走 sqlite3.backup()）、迁移留档 *.migrated、非普通文件。"""
+    """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、SQLite 活库、附属文件与升级快照（仅打包在线导出的单文件）、迁移留档 *.migrated、非普通文件。"""
     n = p.name
     return (
         n in SKIP
@@ -74,15 +74,20 @@ def _manifest(t: float, files: int, *, has_db: bool = False) -> dict:
 
 def _write(fh, t: float) -> int:
     """把包写进 fh：state/… 是状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出为 state/labmon.db），hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。
-    打包前先把还没迁的旧 JSONL 迁进库（DB.migrate_all），旧文件就不再进包：一份历史在包里只有库这一种表示，
+    主节点打包前先把还没迁的旧 JSONL 迁进库（DB.migrate_all），备用遇到待迁文件时拒绝打包。一份历史在包里只有库这一种表示，
     不会先打进旧文件、库里又带着刚迁进去的同一批行（恢复后旧文件 inode 变了会再迁一遍，#625）。"""
     root, n, has_db = state_root(), 0, False
-    if root.is_dir():
+    primary = LS.primary()
+    if primary and root.is_dir():
         DB.migrate_all()                          # 可删（#511 迁移，2027-01-15 后可删）
     with tarfile.open(fileobj=fh, mode="w:gz") as tf:
         if root.is_dir():
             for p in sorted(root.rglob("*")):
-                if _skip(p) or DB.is_legacy_file(root, p):
+                if _skip(p):
+                    continue
+                if DB.is_legacy_file(root, p):
+                    if not primary:
+                        raise ConfigError("备用节点仍有待迁移的 JSONL，请在主节点打包或等本机接管后再试")
                     continue
                 n += _add(tf, p, f"state/{p.relative_to(root).as_posix()}")
             if DB.db_path(root).is_file():
@@ -145,9 +150,12 @@ def make(out: str | None = None, t: float | None = None) -> Path:
     if dest.is_dir():
         dest = dest / name_of(t)
     tmp = dest.with_name(dest.name + ".tmp")
-    with _create(tmp) as fh:
-        _write(fh, t)
-    os.replace(tmp, dest)
+    try:
+        with _create(tmp) as fh:
+            _write(fh, t)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest
 
 
@@ -336,11 +344,12 @@ def restore(archive: str, t: float | None = None) -> str:
                 os.utime(dest, (m.mtime, m.mtime))
         if staged_db is not None:
             DB.restore_from(staged_db, DB.db_path(root))
-        else:
-            DB.migrate_all()                         # 兼容恢复旧版纯 JSONL 冷备包：自动一次性无损导入 SQLite
     if keep is not None:
         (root / "server.json").write_bytes(keep)
     LS.set_marker(False, f"从备份恢复（{src.name}，{man.get('host')} 上 {fmt_time(man.get('t'))} 打的）")
+    if staged_db is None:
+        # 纯 JSONL 冷备只导入备用所需的 v1 基线，接管后首次写入再升级。
+        DB.migrate_all()
     had = hosts is not None and MINE.strip("[]") in tomllib.loads(hosts)
     return (f"恢复了 {src.name}（{man.get('host')} 上 {fmt_time(man.get('t'))} 打的，{man.get('files')} 个文件）；这台是 {me}"
             + (f"；主机清单的 {MINE} 留的是这台原来的" if had else f"；这台原来没有 {MINE}，备份里的没带进来（那是打包那台的入口）")
