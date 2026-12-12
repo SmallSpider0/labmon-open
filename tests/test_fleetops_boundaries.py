@@ -7,6 +7,7 @@ from unittest import mock
 from labmon import fleet as F
 from labmon import fleetops as FO
 from labmon import lease as LS
+from labmon import overview as O
 from labmon import platform as P
 from labmon import users as U
 from tests import fixtures
@@ -70,14 +71,17 @@ class FleetOpsBoundaries(MediumTest):
         self.enterContext(mock.patch.object(F, "conf", side_effect=lambda: self.cfg))
         self.enterContext(mock.patch.dict(FO.SESS, cli=self.cli, user="demo", tried=True, at=time.time(), gen=1, manual_out_dir=None))
         self.enterContext(mock.patch.object(FO, "notify"))
+        self.forget = self.enterContext(mock.patch.object(F, "forget"))
+        self.enterContext(mock.patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}))
         self.enterContext(mock.patch.object(P, "save_session"))
         self.enterContext(mock.patch.object(P, "drop_session"))
         self.enterContext(mock.patch.object(FO, "keepalive", return_value="已开保活"))
 
     def run_op(self, kind="renew", ids=("a",), **kw):
-        opts = dict(pace=0)
-        if kind != "sync":
-            opts.update(poll=0, wait_s=0, forget_fn=lambda s: None, probe=lambda sid: ("idle", ""))
+        opts = {} if kind == "ka" else dict(pace=0)
+        if kind in ("renew", "recover"):
+            opts.update(poll=0, wait_s=0, probe=lambda sid: ("idle", ""), ssh_fn=lambda *a, **kw: (0, "", ""),
+                        start_worker=lambda _: (0, ""))
         FO.start(kind, self.cfg, list(ids), **{**opts, **kw})
         for th in threading.enumerate():
             if th.name == "fleet-" + kind:
@@ -269,12 +273,164 @@ class FleetOpsBoundaries(MediumTest):
         with mock.patch.object(self.cli, "roles", return_value=[{"portMap": {"22": "15002"}}]):
             self.assertTrue(self.run_op()["error"])
         self.assertEqual(FO.boot()["a"]["job_id"], "old")
-        with mock.patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}):
-            self.assertIsNone(self.run_op("sync", ids=())["error"])
+        self.assertIsNone(self.run_op("sync", ids=())["error"])
         self.assertEqual(self.cli.calls[cut:], ["list"] * 3)
         self.assertEqual(FO.boot()["a"]["clone_job"], "new")
         self.assertNotIn("pending_submit", FO.boot()["a"])
         self.assertIn("started", F._load_state()["a"])
+        self.forget.assert_called_once_with(self.cfg["servers"][0])
+
+    def mine_host(self):
+        self.cfg["servers"] = []
+        FO.C.hosts_file().write_text(
+            '[[hosts]]\nid = "a"\nlabel = "AA"\nssh = "root@h"\nport = 15001\n'
+            'platform_job = "AA"\nplatform_pool = "P"\nplatform = "https://example.invalid"\n',
+            encoding="utf-8")
+        return FO.active_hosts()[0]
+
+    def collect_health(self, host, t, error="连接超时", lan_off=False):
+        entry = O._host_entry(host, None, error, lan_off, None, O.state_dir(), t)
+        O.health([entry], {"a": host}, t, probe=lambda _: True, fleet_cfg=self.cfg)
+        O.save_json(O.state_dir() / "snapshot.json", {"hosts": [entry]})
+        return entry
+
+    def test_recover_rechecks_masked_health_before_submit(self):
+        host = self.mine_host()
+        self.down_event()
+        self.collect_health(host, self.since)
+        down = self.collect_health(host, self.since + 200)
+        self.assertEqual(down["health"]["fails"], 2)
+        FO._mark_recover_try("a", self.since, time.time())
+        jobs, samples = self.cli.jobs, []
+
+        def refresh(name):
+            if not samples:
+                samples.append(self.collect_health(host, time.time()))
+            return jobs(name)
+
+        with mock.patch.object(self.cli, "jobs", side_effect=refresh):
+            op = self.run_op("recover", down_since=self.since)
+        self.assertIsNone(op["error"])
+        self.assertEqual(samples[0]["op_kind"], "recover")
+        health = samples[0]["health"]
+        self.assertEqual((health["state"], health["fails"], health["since"]), ("renew", 0, None))
+        self.assertEqual(self.cli.calls.count("submit"), 1)
+        self.assertTrue(FO.auto_recover_state()["tried"]["a"]["ok"])
+        self.assertEqual(FO.boot()["a"]["job_id"], "new")
+        self.forget.assert_called_once_with(FO.FB.slots(self.cfg)[0])
+
+    def test_recover_rejects_mask_after_reconnection_or_lan_loss(self):
+        host = self.mine_host()
+        self.down_event()
+        jobs = self.cli.jobs
+        for lan_off in (True, False):
+            self.collect_health(host, self.since)
+            self.collect_health(host, self.since + 200)
+            FO._mark_recover_try("a", self.since, time.time())
+
+            def refresh(name):
+                if not lan_off:
+                    self.collect_health(host, time.time(), error=None)
+                self.collect_health(host, time.time(), lan_off=lan_off)
+                return jobs(name)
+
+            with self.subTest(lan_off=lan_off), mock.patch.object(self.cli, "jobs", side_effect=refresh):
+                op = self.run_op("recover", down_since=self.since)
+                self.assertIsNone(op["error"])
+                self.assertNotIn("submit", self.cli.calls)
+                self.assertNotIn("a", FO.auto_recover_state()["tried"])
+        self.assertEqual(self.cli.calls, ["list", "list"])
+
+    def test_recover_mask_preserves_new_event_at_reservation(self):
+        host = self.mine_host()
+        self.down_event()
+        later = self.since + 100
+        self.collect_health(host, later)
+        self.collect_health(host, later + 200)
+        FO._mark_recover_try("a", later, time.time())
+        start = threading.Thread.start
+
+        def refresh(th):
+            entry = self.collect_health(host, time.time())
+            self.assertEqual(entry["health"]["state"], "renew")
+            start(th)
+
+        with mock.patch.object(threading.Thread, "start", refresh):
+            self.run_op("recover", down_since=self.since)
+        self.assertEqual(self.cli.calls, [])
+        self.assertEqual(FO.auto_recover_state()["tried"]["a"]["since"], later)
+
+    def test_sync_resumes_submit_beyond_first_fifty(self):
+        self.cfg["servers"] = self.cfg["servers"][:1]
+        self.lose_receipt()
+        # 首页只见已停的旧作业，其余位置均被无关作业占用。
+        self.cli.rows.insert(0, self.cli.rows.pop())
+        self.cli.rows[1:1] = [dict(self.cli.job(str(i)), taskName="XX", runningCount=0) for i in range(49)]
+        jobs = self.cli.jobs
+        with mock.patch.object(self.cli, "jobs", side_effect=lambda name="": jobs(name)[:50]) as query:
+            op = self.run_op("sync", ids=())
+        self.assertIsNone(op["error"])
+        self.assertEqual(query.call_args_list, [mock.call(), mock.call("AA")])
+        self.assertEqual(FO.boot()["a"]["clone_job"], "new")
+        self.assertNotIn("pending_submit", FO.boot()["a"])
+        self.assertEqual(self.cli.calls.count("submit"), 1)
+
+    def test_sync_named_lookup_cannot_bypass_owner_or_repeat(self):
+        self.cfg["servers"] = self.cfg["servers"][:1]
+        pending = self.lose_receipt()
+        self.cli.rows[0]["userId"] = "u2"
+        jobs = self.cli.jobs
+        with mock.patch.object(self.cli, "jobs", side_effect=lambda name="": jobs(name) if name else []) as query:
+            self.assertIsNone(self.run_op("sync", ids=())["error"])
+        self.assertEqual(query.call_args_list, [mock.call(), mock.call("AA")])
+        self.assertEqual(FO.boot()["a"]["pending_submit"], pending)
+        self.forget.assert_not_called()
+
+    def test_sync_demotion_before_ssh_cleanup_keeps_pending(self):
+        self.cfg["servers"] = self.cfg["servers"][:1]
+        pending = self.lose_receipt()
+        clone = self.cli.clone
+
+        def demote(jid):
+            LS.set_marker(False, "demo")
+            return clone(jid)
+
+        with mock.patch.object(self.cli, "clone", side_effect=demote):
+            self.assertTrue(self.run_op("sync", ids=())["error"])
+        self.forget.assert_not_called()
+        self.assertEqual(FO.boot()["a"]["pending_submit"], pending)
+
+    def test_sync_cleanup_interruption_retries_only_cleanup(self):
+        self.cfg["servers"] = self.cfg["servers"][:1]
+        pending = self.lose_receipt()
+        self.forget.side_effect = [TimeoutError("清理超时"), None]
+        self.assertIn("清理超时", self.run_op("sync", ids=())["error"])
+        self.assertEqual(FO.boot()["a"]["pending_submit"], pending)
+        self.assertIsNone(self.run_op("sync", ids=())["error"])
+        self.assertNotIn("pending_submit", FO.boot()["a"])
+        self.assertEqual(self.forget.call_count, 2)
+        self.assertEqual(self.cli.calls.count("submit"), 1)
+
+    def test_sync_clears_old_ssh_before_continue(self):
+        self.mine_host()
+        self.lose_receipt(probe_mine=lambda _: ("idle", ""))
+        slot = FO.FB.slots(self.cfg)[0]
+        forget = mock.Mock()
+        self.assertIsNone(self.run_op("sync", ids=(), forget_fn=forget)["error"])
+        self.assertNotIn("pending_submit", FO.boot()["a"])
+        self.assertEqual(FO.boot()["a"]["job_id"], "new")
+        forget.assert_called_once_with(slot)
+
+        def ssh(s, cmd, timeout):
+            return (0 if forget.called else 255, "", "")
+
+        start_worker = mock.Mock(return_value=(0, ""))
+        op = self.run_op("ka", ssh_fn=ssh, ssh_wait_s=0, start_worker=start_worker, forget_fn=forget)
+        self.assertIsNone(op["error"])
+        start_worker.assert_called_once_with("a")
+        self.assertIsNone(self.run_op("sync", ids=(), forget_fn=forget)["error"])
+        forget.assert_called_once_with(slot)
+        self.assertEqual(self.cli.calls.count("submit"), 1)
 
     def test_busy_relogin_preserves_both_renew_modes_and_down_event(self):
         now = time.time()
@@ -342,7 +498,7 @@ class FleetOpsBoundaries(MediumTest):
         F.edit_state("state.json", lambda d: d.update(a={"fails": 3, "down": True, "since": self.since}))
         F.edit_state("boot.json", lambda d: d.update(a={"clone": self.cli.clone("old"), "job_id": "old"}))
 
-    def lose_receipt(self):
+    def lose_receipt(self, **kw):
         send = self.cli.submit
 
         def timeout(c):
@@ -350,7 +506,7 @@ class FleetOpsBoundaries(MediumTest):
             raise TimeoutError("回执丢失")
 
         with mock.patch.object(self.cli, "submit", side_effect=timeout):
-            self.assertIn("回执丢失", self.run_op()["error"])
+            self.assertIn("回执丢失", self.run_op(**kw)["error"])
         return FO.boot()["a"]["pending_submit"]
 
     def test_logout_during_probe(self):
@@ -492,8 +648,7 @@ class FleetOpsBoundaries(MediumTest):
             with self.subTest(port=port):
                 F.edit_state("boot.json", lambda b: b["a"]["pending_submit"].update(port=port))
                 self.assertTrue(self.run_op()["error"])
-                with mock.patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}):
-                    self.run_op("sync", ids=())
+                self.run_op("sync", ids=())
                 self.assertIn("pending_submit", FO.boot()["a"])
                 self.assertNotIn("job_id", FO.boot()["a"])
         self.assertEqual(self.cli.calls.count("submit"), 1)
@@ -567,8 +722,7 @@ class FleetOpsBoundaries(MediumTest):
                 entered.wait(3)
                 raise RuntimeError("通知失败")
 
-        with mock.patch.object(FO, "notify", side_effect=notify), mock.patch.object(self.cli, "jobs", side_effect=block), \
-             mock.patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}):
+        with mock.patch.object(FO, "notify", side_effect=notify), mock.patch.object(self.cli, "jobs", side_effect=block):
             try:
                 FO.start("renew", self.cfg, ids=["a"], pace=0, poll=0, probe=lambda _: ("idle", ""), forget_fn=lambda _: None)
                 self.assertTrue(entered.wait(3))
@@ -697,11 +851,11 @@ class FleetOpsBoundaries(MediumTest):
             self.assertTrue(self.run_op()["error"])
         self.cfg["servers"] = self.cfg["servers"][:1]
         cut = len(self.cli.calls)
-        with mock.patch.object(FO.FB, "read_pools", return_value={"pools": [], "volumes": [], "images": {}}):
-            self.run_op("sync", ids=())
+        self.run_op("sync", ids=())
         self.assertEqual(self.cli.calls[cut:], ["list"])
         self.assertIn("pending_submit", FO.boot()["a"])
         self.assertNotIn("job_id", FO.boot()["a"])
+        self.forget.assert_not_called()
         FO.keepalive.assert_not_called()
 
     def test_stopped_reopen_reuses_last_list_to_prevent_duplicate(self):

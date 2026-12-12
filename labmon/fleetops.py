@@ -54,7 +54,7 @@ from .config import active_hosts, fmt_time, parse_time
 from .health import lease_end
 from .records import log_events
 from .service import log, notify
-from .state import load_json, save_json, snapshot
+from .state import load_json, save_json, snapshot, state_dir
 from .users import can_ops, person_of, recheck
 from .worker import osutil as _WOS
 from .workerctl import clear_overrides
@@ -1412,12 +1412,12 @@ def _sync_clones(r, cli, sl, found, issues, t):
 
 def _sync_job(r, cli, jobs, s, e):
     if e.get("pending_submit"):
-        return _resume_submit(r, cli, jobs, s, e)
+        return _resume_submit(r, cli, jobs, s, e, unfiltered=True)
     return _find_job(cli, jobs, s, r.human)
 
 
 def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float = 3, t: float | None = None,
-             account: str | None = None, client_factory=None, _run=None) -> None:
+             account: str | None = None, client_factory=None, _run=None, *, forget_fn=None) -> None:
     r = _run or _Run(pace)
     try:
         url, user = platform_conf(cfg)
@@ -1446,7 +1446,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
                 running.append(j)
 
             if e.get("pending_submit"):
-                _record_running(r, s, j, "平台核对", t, detail=d)
+                _record_running(r, s, j, "平台核对", t, forget_fn, detail=d)
                 continue
 
             def upd(b, s=s, j=j, d=d):
@@ -2141,14 +2141,19 @@ def _owner_conflict(row, p):
     return bool(reason)
 
 
-def _submitted_job(r, cli, rows, p):
-    """正常轮询与恢复共用。只消费传入的列表，证据不全或有竞争作业时不认领。"""
+def _submitted_job(r, cli, rows, p, *, unfiltered=False):
+    """正常轮询与恢复共用。仅核对未过滤的首页时允许按名补查，证据不全或有竞争作业时不认领。"""
     if p.get("state") != "submitted" or p.get("user") != r.user:
         return None
     uid = FB.norm_platform_uid(getattr(cli, "user_id", None))
     if p.get("user_id") and p["user_id"] != uid:
         return None
     same = _same_jobs(rows, p["job"], p["pool"])
+    # 首页没有同名同池作业，或只看到提交前已停的旧作业。不能用第二份列表覆盖冲突、排队或新作业终态。
+    if unfiltered and all(str(j.get("id")) in p["before"] and not _job_active(j) for j in same):
+        r.human()
+        r.check("按名核对新作业", cli)
+        same = _same_jobs(cli.jobs(p["job"]), p["job"], p["pool"])
     active = [j for j in same if _job_active(j)]
     if len(active) > 1:
         return None
@@ -2196,14 +2201,14 @@ def _submitted_job(r, cli, rows, p):
     return j, roles, clone
 
 
-def _resume_submit(r, cli, rows, s, e):
+def _resume_submit(r, cli, rows, s, e, *, unfiltered=False):
     p = e["pending_submit"]
     if (p.get("registration") != _registration(s) or not p.get("registration_id")
             or p.get("sid") != s["id"] or any(p.get(k) != s[k] for k in ("job", "pool", "port"))
             or p["registration_id"] != e.get("registration_id") or e.get("dropped")
             or p.get("registration_created") != e.get("created")):
         return None, [], "上次提交与当前登记不符，请人工核对", False
-    verified = _submitted_job(r, cli, rows, p)
+    verified = _submitted_job(r, cli, rows, p, unfiltered=unfiltered)
     if not verified:
         return None, [], _pending_notice(p), False
     j, roles, clone = verified
@@ -2504,10 +2509,14 @@ def _replace_job(r, cli, cfg, s, j, c, stopped, wait_s, poll):
     return submit_job(r, cli, sid, c, name, s["pool"], wait_s, poll, slot=s, old_id=j.get("id"))
 
 
-def _record_running(r, s, new, source, t, *, detail=None):
-    """平台已经确认运行。只在写入作业身份和克隆的同一次本地更新中清掉待核对记录。"""
+def _record_running(r, s, new, source, t, forget_fn, *, detail=None):
+    """新作业已确认运行。先清旧连接和主机密钥，成功后随作业身份和克隆一起结清待核对记录。"""
     sid = s["id"]
     pending, _, c = r.verified[sid]
+    # 清理在文件锁外执行。失去主租约或清理中断时仍可核对同一笔提交。
+    _require_pending(boot().get(sid, {}), pending)
+    r.check("清理新作业的旧连接和主机密钥")
+    (forget_fn or F.forget)(s)
 
     def record(b):
         e = b.setdefault(sid, {})
@@ -2523,12 +2532,10 @@ def _record_running(r, s, new, source, t, *, detail=None):
     _clear_stopped(sid)
 
 
-def _after_running(r, cfg, s, forget_fn, ssh_fn, poll, wait_s, start_worker, ovr, probe):
+def _after_running(r, cfg, s, ssh_fn, poll, wait_s, start_worker, ovr, probe):
     """已确认受理的本地记账先完成。随后每次写远端前重新核主。"""
     from . import overview as O
     sid = s["id"]
-    r.check("新作业善后")
-    forget_fn(s)
     r.check("恢复远端服务")
     if C.is_fleet_worker_managed(s):
         hid = C.fleet_host_id(s) or sid
@@ -2555,7 +2562,6 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack=(), password=
     ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326/#908）。
     自用主机与借用中组内服务器的最后一步是等 ssh、拉起 worker、解除预备（不开保活：保活归 worker 管，借用状态保持不归还）。出错停在那一步，不往下做，也不自动重试。"""
     ssh_fn = ssh_fn or F.ssh
-    forget_fn = forget_fn or F.forget
     srv = {x["id"]: x for x in FB.slots(cfg)}
     r = _run or _Run(pace)
     cur, done = None, []
@@ -2573,10 +2579,10 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack=(), password=
             else:
                 new = _replace_job(r, cli, cfg, s, j, c, stopped, wait_s, poll)
             t1 = time.time() if t is None else t
-            _record_running(r, s, new, "续租", t1)
+            _record_running(r, s, new, "续租", t1, forget_fn)
             F._event("fleet_renew", sid, f"{s['holder']}（{sid}）续租：新作业 {_created(new)} 创建", t1, s["holder"])
             r.step(f"{_created(new)} 创建")
-            note = _after_running(r, cfg, s, forget_fn, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, probe)
+            note = _after_running(r, cfg, s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, probe)
             done.append(s["label"] if s.get("mine") else s["holder"])
             if auto_mode:
                 _finish_auto_try(sid, auto_end, auto_mode, ok=True, err=None, t=t1)
@@ -2627,7 +2633,6 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password=P.pass
     """后台线程：平台异常停机自动按 boot.json 克隆配置重新开机并善后（#321）。
     严格复用 submit_job、mine_up、keepalive 唯一实现；任一步失败即熔断并推送紧急告警转人工，绝不重试。"""
     ssh_fn = ssh_fn or F.ssh
-    forget_fn = forget_fn or F.forget
     srv = {x["id"]: x for x in FB.slots(cfg)}
     sid = ids[0]
     s = srv[sid]
@@ -2655,11 +2660,11 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password=P.pass
         r.human()
         new = submit_job(r, cli, sid, c, s["job"], s["pool"], wait_s, poll, slot=s)
         t1 = time.time() if t is None else t
-        _record_running(r, s, new, "自动拉起", t1)
+        _record_running(r, s, new, "自动拉起", t1, forget_fn)
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"),
                      "msg": f"平台异常停机自动拉起：{label} 已重新提交，新作业 {_created(new)} 创建"}])
         r.step(f"{_created(new)} 创建")
-        note = _after_running(r, cfg, s, forget_fn, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, probe)
+        note = _after_running(r, cfg, s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, probe)
         _finish_recover_try(sid, down_since, ok=True, err=None, t=t1)
         r.done(note)
         ok_msg = f"{label} 自动拉起完成：{note}"
@@ -3938,7 +3943,7 @@ def _revalidate_auto(cfg, kw, expected):
         mode = kw.get("auto_mode")
         if not mode:
             ar = auto_recover_state()
-            online, fails, since = _host_down_info(s, hosts, states)
+            online, fails, since = _host_down_info(s, hosts, states, rechecking=True)
             if (not latest.get("auto_recover") or sid in ar["skip"] or online or fails < 2
                     or not _same_down({"since": kw.get("down_since")}, since)
                     or now - since < float(latest.get("auto_recover_min", 3)) * 60
@@ -4255,7 +4260,8 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
     return view(cfg)
 
 
-def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[bool, int, float | None]:
+def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict], *,
+                    rechecking: bool = False) -> tuple[bool, int, float | None]:
     """返回一台受管主机的 (是否在线, 连续失败次数 fails, 本次掉线首次失败时刻 since)。复用 health.link_step 写入的状态。"""
     sid = s["id"]
     worker_side = C.is_fleet_worker_managed(s)
@@ -4264,10 +4270,15 @@ def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, 
     if e and isinstance(e.get("health"), dict):
         hl = e["health"]
         st = hl.get("state")
-        if st in ("lan", "renew"):
-            return False, 0, None
         if st == "ok":
             return True, 0, None
+        if st == "lan" or e.get("lan_off"):
+            return False, 0, None
+        if st == "renew":
+            if not rechecking or e.get("op_kind") != "recover" or not e.get("error"):
+                return False, 0, None
+            # overview.health 在操作中只屏蔽快照，连通记录仍按主机编号保留。期间连上过则失败计数已清零。
+            hl = load_json(state_dir() / "health.json", {}).get(hid) or {}
         return False, int(hl.get("fails") or 0), hl.get("since")
     if s.get("mine"):
         return False, 0, None
