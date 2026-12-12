@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.sizes import LargeTest, MediumTest
 from labmon import agent as AG
 from labmon import caps as CP
 from labmon import ephemeral as EP
@@ -98,7 +99,7 @@ def _make_agent(host_id: str, wh: Path, dr: Path) -> LA.LabmonAgent:
     )
 
 
-class SshAgentOpsParityTest(unittest.TestCase):
+class SshAgentOpsParityTest(LargeTest):
     """验证 SSH（SSHLink.op）与 Agent（LabmonAgent.execute_op）在全部 12 个操作上严格等价。"""
 
     def setUp(self):
@@ -133,7 +134,25 @@ class SshAgentOpsParityTest(unittest.TestCase):
 
     def test_all_12_ops_parity_between_ssh_and_agent(self):
         (ssh_lk, s_wh, s_dr, s_root, s_st), (ag, a_wh, a_dr, a_root, a_st) = self._pair(deploy_ssh=False)
+        self._assert_list_and_add(ssh_lk, ag, s_root, a_root)
+        self._assert_extract_reorder_remove_and_par(ssh_lk, ag, s_root, a_root)
+        self._assert_retry(ssh_lk, ag, s_root, a_root, s_st, a_st)
+        self._assert_env_reads(ssh_lk, ag, s_root, a_root, s_dr, a_dr)
+        self._assert_create_and_rollback(ssh_lk, ag, s_dr, a_dr)
+        self._assert_kill_and_log(ssh_lk, ag, s_wh, a_wh, s_root, a_root)
+        # Agent 端禁止共享清单专属参数 cut / restore
+        r_cut = ag.execute_op("queue_extract", {"root": str(a_root), "jobs": "q.txt", "names": ["j_wait1"], "cut": True})
+        self.assertFalse(r_cut["ok"])
+        self.assertEqual(r_cut["data"]["code"], 400)
+        r_res = ag.execute_op(
+            "queue_add",
+            {"root": str(a_root), "jobs": "q.txt", "project": "pa",
+             "items": [{"name": "j_x", "line": "j_x|echo x"}], "restore": True},
+        )
+        self.assertFalse(r_res["ok"])
+        self.assertEqual(r_res["data"]["code"], 400)
 
+    def _assert_list_and_add(self, ssh_lk, ag, s_root, a_root):
         # 1. queue_ls
         s_ls, a_ls = self._run_both(
             ssh_lk, ag, "queue_ls",
@@ -169,6 +188,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual(s_add2, a_add2)
         self.assertEqual(s_add2["added"], [])
 
+    def _assert_extract_reorder_remove_and_par(self, ssh_lk, ag, s_root, a_root):
         # 3. queue_extract（只读提取）
         s_ext, a_ext = self._run_both(
             ssh_lk, ag, "queue_extract",
@@ -208,6 +228,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual((s_par["old_par"], s_par["par"]), (1, 3))
         self.assertEqual((s_root / "q.txt").read_text("utf-8"), (a_root / "q.txt").read_text("utf-8"))
 
+    def _assert_retry(self, ssh_lk, ag, s_root, a_root, s_st, a_st):
         # 7. queue_retry（单任务清 .verify + all_failed 清 .failed）
         s_rt1, a_rt1 = self._run_both(
             ssh_lk, ag, "queue_retry",
@@ -227,6 +248,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual(s_rt2, a_rt2)
         self.assertEqual(s_rt2["retried"], ["j_fail"])
 
+    def _assert_env_reads(self, ssh_lk, ag, s_root, a_root, s_dr, a_dr):
         # 8. queue_read_env（常规 + strict_env/围栏/符号链接越界两端严格等价，#887）
         s_env, a_env = self._run_both(
             ssh_lk, ag, "queue_read_env",
@@ -301,6 +323,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
             (400, 400),
         )
 
+    def _assert_create_and_rollback(self, ssh_lk, ag, s_dr, a_dr):
         # 9. queue_new（外部源码仓原地建清单 + 外置运行目录展开）
         s_repo = self.tmp / "ssh" / "ext_repo"
         a_repo = self.tmp / "agent" / "ext_repo"
@@ -337,6 +360,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertFalse((s_repo / "sub" / "n.env").exists())
         self.assertFalse((a_repo / "sub" / "n.env").exists())
 
+    def _assert_kill_and_log(self, ssh_lk, ag, s_wh, a_wh, s_root, a_root):
         # 11. queue_kill（含去重）
         s_k1, a_k1 = self._run_both(
             ssh_lk, ag, "queue_kill",
@@ -364,17 +388,6 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual(s_lg["truncated"], a_lg["truncated"])
         self.assertIn("PROGRESS 1/2", s_lg["lines"])
 
-        # Agent 端禁止共享清单专属参数 cut / restore
-        r_cut = ag.execute_op("queue_extract", {"root": str(a_root), "jobs": "q.txt", "names": ["j_wait1"], "cut": True})
-        self.assertFalse(r_cut["ok"])
-        self.assertEqual(r_cut["data"]["code"], 400)
-        r_res = ag.execute_op(
-            "queue_add",
-            {"root": str(a_root), "jobs": "q.txt", "project": "pa",
-             "items": [{"name": "j_x", "line": "j_x|echo x"}], "restore": True},
-        )
-        self.assertFalse(r_res["ok"])
-        self.assertEqual(r_res["data"]["code"], 400)
 
     def test_ssh_uses_deployed_worker_ops_when_sha_matches(self):
         """远端 worker_home/worker/{pure,osutil,ops}.py 摘要一致时，无需解压 bundle 即可直接执行。"""
@@ -411,7 +424,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual(before_files, after_files)
 
 
-class LinkProfilesMatrixTest(unittest.TestCase):
+class LinkProfilesMatrixTest(MediumTest):
     """覆盖 CAP_PROFILES 全 10 类主机档案及真实上游构造器的 link_for / needs_lan / UnsupportedOpError 契约。"""
 
     def setUp(self):
@@ -524,7 +537,7 @@ class LinkProfilesMatrixTest(unittest.TestCase):
             m_chk.assert_called_once_with(t=123.0, force=False)
 
 
-class SingleImplementationGuardTest(unittest.TestCase):
+class SingleImplementationGuardTest(LargeTest):
     """静态防回退：确认旧平行实现已彻底删除且 worker/ops.py 不耦合上层包。"""
 
     def test_no_parallel_remote_queue_implementations(self):
@@ -570,6 +583,17 @@ class SingleImplementationGuardTest(unittest.TestCase):
         )
         self.assertEqual(os.path.basename(lock_path), "q.txt.lock")
 
+        self._assert_worker_lock_contention(link_q, lock_path, actual)
+
+        r_ok = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "names": ["j2"]})
+        self.assertTrue(r_ok["ok"], r_ok)
+        self.assertTrue(link_q.is_symlink(), "原子写回不得破坏符号链接本身")
+        self.assertNotIn("j2", actual.read_text("utf-8"))
+        self.assertIn("j1", actual.read_text("utf-8"))
+        self.assertTrue(os.path.samefile(lock_path, str(link_q) + ".lock"))
+        self.assertFalse(os.path.exists(str(actual) + ".lock"))
+
+    def _assert_worker_lock_contention(self, link_q, lock_path, actual):
         # 启动独立子进程经 worker.queue.list_lock 持锁，在持锁期间以非阻塞校验锁冲突，且释放后 queue_rm 正常落盘并保留符号链接
         worker_dir = str(_WORKER_DIR.parent)
         with subprocess.Popen(
@@ -604,14 +628,6 @@ class SingleImplementationGuardTest(unittest.TestCase):
                 if holder.poll() is None:
                     holder.kill()
                     holder.wait(timeout=5)
-
-        r_ok = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "names": ["j2"]})
-        self.assertTrue(r_ok["ok"], r_ok)
-        self.assertTrue(link_q.is_symlink(), "原子写回不得破坏符号链接本身")
-        self.assertNotIn("j2", actual.read_text("utf-8"))
-        self.assertIn("j1", actual.read_text("utf-8"))
-        self.assertTrue(os.path.samefile(lock_path, str(link_q) + ".lock"))
-        self.assertFalse(os.path.exists(str(actual) + ".lock"))
 
     def test_queuectl_delegates_cycle_and_par_to_worker_ops(self):
         text = "a|echo a # after=b\nb|echo b # after=a\n"
@@ -652,71 +668,9 @@ class SingleImplementationGuardTest(unittest.TestCase):
             (st_dir / "j_v.a2.rc").write_text("1\n", encoding="utf-8")
             (st_dir / "j_indep.failed").write_text("1\n", encoding="utf-8")
 
-            # 1. 未传 cascade_after 时拦截漏删下游（仅报未完成 after= 传递下游，不含 afterany=/.done/跨项目）
-            r_blk = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "project": "pa", "names": ["j_fail"]})
-            self.assertFalse(r_blk["ok"])
-            self.assertEqual(r_blk["code"], 409)
-            self.assertIn("j_v", r_blk["error"])
-            self.assertIn("j_w2", r_blk["error"])
-            self.assertIn("--cascade-after", r_blk["error"])
-            self.assertNotIn("j_any", r_blk["error"])
-            self.assertNotIn("j_done_child", r_blk["error"])
-            self.assertNotIn("j_other_proj", r_blk["error"])
-            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
-
-            # 2. --cascade-after --dry-run（共享队列）：完整预览移除列表与待清理标记，不写盘不删状态
-            r_dry = WOPS.run_op("queue_rm", {
-                "root": str(root), "jobs": "q.txt", "project": "pa",
-                "names": ["j_fail"], "cascade_after": True, "dry_run": True, "shared": True,
-            })
-            self.assertTrue(r_dry["ok"], r_dry)
-            self.assertTrue(r_dry["dry_run"])
-            self.assertEqual(r_dry["removed"], ["j_fail", "j_v", "j_w2"])
-            self.assertEqual(r_dry["cascaded"], ["j_v", "j_w2"])
-            self.assertEqual(
-                sorted(r_dry["cleaned_marks"]),
-                sorted(["j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"]),
-            )
-            self.assertEqual(r_dry["remaining"], 6)
-            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
-            self.assertTrue((st_dir / "j_fail.failed").exists())
-            self.assertTrue((st_dir / "j_v.verify").exists())
-
-            # 3. 级联展开命中 running 任务时原子拒绝 409，清单与状态目录一字未动
-            cur_f = st_dir / "current"
-            cur_f.write_text("j_w2 123 1700000000 0 h2 a1\n", encoding="utf-8")
-            r_run = WOPS.run_op("queue_rm", {
-                "root": str(root), "jobs": "q.txt", "project": "pa",
-                "names": ["j_fail"], "cascade_after": True, "shared": True,
-            })
-            self.assertFalse(r_run["ok"])
-            self.assertEqual(r_run["code"], 409)
-            self.assertIn("j_w2", r_run["error"])
-            self.assertIn("级联展开命中", r_run["error"])
-            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
-            self.assertTrue((st_dir / "j_fail.failed").exists())
-            cur_f.unlink()
-
-            # 4. 真实执行 --cascade-after（共享队列）：移除 j_fail/j_v/j_w2，清理对应残留标记，绝不动 .done 与未删行标记
-            r_go = WOPS.run_op("queue_rm", {
-                "root": str(root), "jobs": "q.txt", "project": "pa",
-                "names": ["j_fail"], "cascade_after": True, "shared": True,
-            })
-            self.assertTrue(r_go["ok"], r_go)
-            self.assertFalse(r_go["dry_run"])
-            self.assertEqual(r_go["removed"], ["j_fail", "j_v", "j_w2"])
-            self.assertEqual(r_go["cascaded"], ["j_v", "j_w2"])
-            self.assertEqual(r_go["remaining"], 6)
-            after_txt = q_file.read_text(encoding="utf-8")
-            for gone_nm in ("j_fail", "j_v", "j_w2"):
-                self.assertNotIn(f"{gone_nm} |", after_txt)
-            for keep_nm in ("j_done", "j_any", "j_any_child", "j_done_child", "j_indep", "j_other_proj"):
-                self.assertIn(f"{keep_nm} |", after_txt)
-            for dead_mark in ("j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"):
-                self.assertFalse((st_dir / dead_mark).exists(), dead_mark)
-            self.assertTrue((st_dir / "j_done.done").exists())
-            self.assertTrue((st_dir / "j_done_child.done").exists())
-            self.assertTrue((st_dir / "j_indep.failed").exists())
+            self._assert_cascade_preview(root, q_file, orig_txt, st_dir)
+            self._assert_cascade_running_guard(st_dir, root, q_file, orig_txt)
+            self._assert_cascade_cleanup(root, q_file, st_dir)
 
             # 5. 带 expect（move_jobs 跨清单挪行删源）不被同清单 after= 误拦
             r_mv = WOPS.run_op("queue_rm", {
@@ -726,6 +680,75 @@ class SingleImplementationGuardTest(unittest.TestCase):
             self.assertTrue(r_mv["ok"], r_mv)
             self.assertEqual(r_mv["removed"], ["j_any"])
             self.assertIn("j_any_child |", q_file.read_text(encoding="utf-8"))
+
+    def _assert_cascade_preview(self, root, q_file, orig_txt, st_dir):
+        # 1. 未传 cascade_after 时拦截漏删下游（仅报未完成 after= 传递下游，不含 afterany=/.done/跨项目）
+        r_blk = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "project": "pa", "names": ["j_fail"]})
+        self.assertFalse(r_blk["ok"])
+        self.assertEqual(r_blk["code"], 409)
+        self.assertIn("j_v", r_blk["error"])
+        self.assertIn("j_w2", r_blk["error"])
+        self.assertIn("--cascade-after", r_blk["error"])
+        self.assertNotIn("j_any", r_blk["error"])
+        self.assertNotIn("j_done_child", r_blk["error"])
+        self.assertNotIn("j_other_proj", r_blk["error"])
+        self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+
+        # 2. --cascade-after --dry-run（共享队列）：完整预览移除列表与待清理标记，不写盘不删状态
+        r_dry = WOPS.run_op("queue_rm", {
+            "root": str(root), "jobs": "q.txt", "project": "pa",
+            "names": ["j_fail"], "cascade_after": True, "dry_run": True, "shared": True,
+        })
+        self.assertTrue(r_dry["ok"], r_dry)
+        self.assertTrue(r_dry["dry_run"])
+        self.assertEqual(r_dry["removed"], ["j_fail", "j_v", "j_w2"])
+        self.assertEqual(r_dry["cascaded"], ["j_v", "j_w2"])
+        self.assertEqual(
+            sorted(r_dry["cleaned_marks"]),
+            sorted(["j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"]),
+        )
+        self.assertEqual(r_dry["remaining"], 6)
+        self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+        self.assertTrue((st_dir / "j_fail.failed").exists())
+        self.assertTrue((st_dir / "j_v.verify").exists())
+
+    def _assert_cascade_running_guard(self, st_dir, root, q_file, orig_txt):
+        # 3. 级联展开命中 running 任务时原子拒绝 409，清单与状态目录一字未动
+        cur_f = st_dir / "current"
+        cur_f.write_text("j_w2 123 1700000000 0 h2 a1\n", encoding="utf-8")
+        r_run = WOPS.run_op("queue_rm", {
+            "root": str(root), "jobs": "q.txt", "project": "pa",
+            "names": ["j_fail"], "cascade_after": True, "shared": True,
+        })
+        self.assertFalse(r_run["ok"])
+        self.assertEqual(r_run["code"], 409)
+        self.assertIn("j_w2", r_run["error"])
+        self.assertIn("级联展开命中", r_run["error"])
+        self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+        self.assertTrue((st_dir / "j_fail.failed").exists())
+        cur_f.unlink()
+
+    def _assert_cascade_cleanup(self, root, q_file, st_dir):
+        # 4. 真实执行 --cascade-after（共享队列）：移除 j_fail/j_v/j_w2，清理对应残留标记，绝不动 .done 与未删行标记
+        r_go = WOPS.run_op("queue_rm", {
+            "root": str(root), "jobs": "q.txt", "project": "pa",
+            "names": ["j_fail"], "cascade_after": True, "shared": True,
+        })
+        self.assertTrue(r_go["ok"], r_go)
+        self.assertFalse(r_go["dry_run"])
+        self.assertEqual(r_go["removed"], ["j_fail", "j_v", "j_w2"])
+        self.assertEqual(r_go["cascaded"], ["j_v", "j_w2"])
+        self.assertEqual(r_go["remaining"], 6)
+        after_txt = q_file.read_text(encoding="utf-8")
+        for gone_nm in ("j_fail", "j_v", "j_w2"):
+            self.assertNotIn(f"{gone_nm} |", after_txt)
+        for keep_nm in ("j_done", "j_any", "j_any_child", "j_done_child", "j_indep", "j_other_proj"):
+            self.assertIn(f"{keep_nm} |", after_txt)
+        for dead_mark in ("j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"):
+            self.assertFalse((st_dir / dead_mark).exists(), dead_mark)
+        self.assertTrue((st_dir / "j_done.done").exists())
+        self.assertTrue((st_dir / "j_done_child.done").exists())
+        self.assertTrue((st_dir / "j_indep.failed").exists())
 
     def test_queue_rm_and_retry_do_not_delete_sibling_dot_a1_rc(self):
         """回归 #871 Codex P2：普通与共享清单同时含 train 与 train.a1 时，删/重跑 train 绝不误删 train.a1.rc。"""

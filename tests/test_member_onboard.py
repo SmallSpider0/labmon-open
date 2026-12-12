@@ -16,6 +16,7 @@ from fixtures import bearer_opener, load_worker, no_git_env, no_host, post_req  
 
 os.environ["LABMON_LAN"] = "on"
 
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
 from labmon import borrow as B  # noqa: E402
 from labmon import config as C  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -80,7 +81,7 @@ pool = "pool-private"
 """
 
 
-class MemberAutoOnboardTest(unittest.TestCase):
+class MemberAutoOnboardTest(LargeTest):
     """自动接入、单台退出/重接、容器重启、删账号、换人、借还、权限与安全护栏。"""
 
     def setUp(self):
@@ -247,6 +248,10 @@ class MemberAutoOnboardTest(unittest.TestCase):
         O.relaunch(snap_manual, start=lambda hid: (calls.append(hid) or (0, "worker：运行中")))
         self.assertEqual(calls, [])
 
+        snap_auto = self._assert_relaunch_state(snap, calls)
+        self._assert_deploy_if_missing(snap_auto)
+
+    def _assert_relaunch_state(self, snap, calls):
         # 拉起失败（非 0 退出码）时，relaunch.json 记录失败原因，member_manage_state / fleetview.view 精确反馈而非死写“等待自动拉起”
         O.clear_relaunch("srv-alice")
         O.relaunch(snap, start=lambda hid: (3, "worker 未运行\n---- worker.log 末尾\nPermissionError: /data"))
@@ -276,7 +281,9 @@ class MemberAutoOnboardTest(unittest.TestCase):
         snap_auto = {"hosts": [{**snap["hosts"][0], "stopped": "auto:account_removed 2026-11-27 12:00:00"}]}
         O.relaunch(snap_auto, start=lambda hid: (calls.append(hid) or (0, "worker：运行中")))
         self.assertEqual(calls, ["srv-alice"])
+        return snap_auto
 
+    def _assert_deploy_if_missing(self, snap_auto):
         # 默认 start 路径对 member_auto 走 deploy="if_missing"，不覆盖共享盘已有代码、不 --replace
         O.clear_relaunch("srv-alice")
         with mock.patch.object(O, "run_out", return_value=(0, "worker：运行中")) as m_run:
@@ -334,6 +341,10 @@ class MemberAutoOnboardTest(unittest.TestCase):
         with self.assertRaises(C.ConfigError):
             F.set_member_manage("srv-alice", False, "alice")
 
+        self._assert_borrow_return(qdir, fake_home)
+        self._assert_account_reactivation(fake_home)
+
+    def _assert_borrow_return(self, qdir, fake_home):
         # 借用在线归还：实际跑远程清理子句，验证借用方队列与旧 sched.json 被删、持有人队列保留、stopped 写成 auto:borrow_return
         import subprocess
         save_json(state_dir() / "relaunch.json", {"srv-alice": time.time()})
@@ -360,6 +371,9 @@ class MemberAutoOnboardTest(unittest.TestCase):
         self.assertFalse((fake_home / "hosts" / "srv-alice" / "sched.json").exists())
         stopped_txt = (fake_home / "hosts" / "srv-alice" / "stopped").read_text().strip()
         self.assertTrue(stopped_txt.startswith("auto:borrow_return "), stopped_txt)
+
+    def _assert_account_reactivation(self, fake_home):
+        import subprocess
 
         # 删账号（在线 worker）：写入 auto:account_removed 标记并撤出受管列表；重新开通同人账号后清冷却且 relaunch 可自动恢复
         save_json(state_dir() / "snapshot.json", {"hosts": [{"id": "srv-alice", "worker_up": True}]})
@@ -445,18 +459,7 @@ class MemberAutoOnboardTest(unittest.TestCase):
                 self.assertEqual(m_clear.call_count, 1)
                 self.assertIn("srv-alice", {h["id"] for h in C.active_hosts()})
 
-                # 3. 管理员从公网无 public_ops 许可 → 403；开启 public_ops 后公网允许（仍不触发代码部署）；内网管理员 → 200
-                op_adm = bearer_opener(self.adm_tok)
-                code, _ = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
-                self.assertEqual(code, 403)
-                U.set_public_ops("admin", True, "admin")
-                code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
-                self.assertEqual(code, 200)
-                self.assertFalse(data["on"])
-                code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": True}, op_adm)
-                self.assertEqual(code, 200)
-                self.assertTrue(data["on"])
-
+                self._assert_admin_manage_access(_post, pub_url)
                 # 4. 备用服务 → 409 standby
                 LS.set_marker(False, "测试备用")
                 code, data = _post(f"{lan_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_alice)
@@ -468,8 +471,21 @@ class MemberAutoOnboardTest(unittest.TestCase):
             srv.server_close()
             pub.server_close()
 
+    def _assert_admin_manage_access(self, _post, pub_url):
+        # 3. 管理员从公网无 public_ops 许可 → 403；开启 public_ops 后公网允许（仍不触发代码部署）；内网管理员 → 200
+        op_adm = bearer_opener(self.adm_tok)
+        code, _ = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
+        self.assertEqual(code, 403)
+        U.set_public_ops("admin", True, "admin")
+        code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
+        self.assertEqual(code, 200)
+        self.assertFalse(data["on"])
+        code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": True}, op_adm)
+        self.assertEqual(code, 200)
+        self.assertTrue(data["on"])
 
-class WorkerNoKeepaliveGuardTest(unittest.TestCase):
+
+class WorkerNoKeepaliveGuardTest(MediumTest):
     """安全护栏：LABMON_NO_KA=1 时不动用户自开保活，已有实验与用户保活识别为占用不强行抢卡。"""
 
     def test_no_ka_never_touches_ka_sh_and_marks_all_external_as_other(self):
@@ -516,30 +532,33 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
                 self.assertEqual([g["owner"] for g in gp], ["other", "other"])
                 self.assertEqual([g["ka"] for g in gp], [False, False])
 
-                # 准入 place()：独占卡请求面对用户已有实验或用户自开保活均识别为被占用、不抢卡
-                S_snap = {
-                    "cards": [
-                        {"i": 0, "uuid": "GPU-0", "total": 24000.0, "free": 12000.0, "keep": 0.0, "other": 12000.0, "ka": False},
-                        {"i": 1, "uuid": "GPU-1", "total": 24000.0, "free": 20000.0, "keep": 0.0, "other": 4000.0, "ka": False},
-                    ],
-                    "ngpus": 2, "limit": 64.0, "room": 50.0, "margin": 8.0, "cpu_cap": 8, "cpu_room": 8.0,
-                    "jobs": [], "ext": [], "gp": gp, "cpu": 0.5, "holds": {}, "tags": {}, "owner": set(),
-                    "who": "labmon 之外的进程", "kept": False, "cut": None, "brief": False,
-                    "gholds": {}, "gangs": {}, "gfirst": {},
-                }
-                req = {
-                    "key": "q1", "lane": "q1", "project": "p1", "name": "j1", "ngpu": 1, "vram": 4.0, "ram": 4.0,
-                    "cpus": 2, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值",
-                    "excl": "gpu", "tag": None, "hold": False, "allowed": None, "dur": 10.0, "cards": None,
-                }
-                cards, why, _ = wm.place(req, S_snap, time.time())
-                self.assertIsNone(cards)
-                self.assertIn("在用卡", why or "")
+                self._assert_occupied_cards_block_exclusive(gp, wm)
             finally:
                 if old_no_ka is None:
                     os.environ.pop("LABMON_NO_KA", None)
                 else:
                     os.environ["LABMON_NO_KA"] = old_no_ka
+
+    def _assert_occupied_cards_block_exclusive(self, gp, wm):
+        # 准入 place()：独占卡请求面对用户已有实验或用户自开保活均识别为被占用、不抢卡
+        S_snap = {
+            "cards": [
+                {"i": 0, "uuid": "GPU-0", "total": 24000.0, "free": 12000.0, "keep": 0.0, "other": 12000.0, "ka": False},
+                {"i": 1, "uuid": "GPU-1", "total": 24000.0, "free": 20000.0, "keep": 0.0, "other": 4000.0, "ka": False},
+            ],
+            "ngpus": 2, "limit": 64.0, "room": 50.0, "margin": 8.0, "cpu_cap": 8, "cpu_room": 8.0,
+            "jobs": [], "ext": [], "gp": gp, "cpu": 0.5, "holds": {}, "tags": {}, "owner": set(),
+            "who": "labmon 之外的进程", "kept": False, "cut": None, "brief": False,
+            "gholds": {}, "gangs": {}, "gfirst": {},
+        }
+        req = {
+            "key": "q1", "lane": "q1", "project": "p1", "name": "j1", "ngpu": 1, "vram": 4.0, "ram": 4.0,
+            "cpus": 2, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值",
+            "excl": "gpu", "tag": None, "hold": False, "allowed": None, "dur": 10.0, "cards": None,
+        }
+        cards, why, _ = wm.place(req, S_snap, time.time())
+        self.assertIsNone(cards)
+        self.assertIn("在用卡", why or "")
 
     def test_worker_restrict_projects_blocks_foreign_queues_and_slots(self):
         """Worker 侧硬隔离：LABMON_RESTRICT_PROJECTS=1 在未收到 sched.json 前 fail-closed，收到 allowed_projects 后仅放行持有人项目、跳过借用方遗留队列并拦截越权 slot。"""
@@ -583,7 +602,7 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
                     os.environ["LABMON_RESTRICT_PROJECTS"] = old_rp
 
 
-class MemberAutoIsolationAndStoppedTest(unittest.TestCase):
+class MemberAutoIsolationAndStoppedTest(LargeTest):
     """Issue #236：彻底隔离他人 member_auto 主机（视图/HTTP/API/CLI/assign/reg_move）及历史 stopped 清理回归测试。"""
 
     def setUp(self):
@@ -634,7 +653,6 @@ pool = "pool-public"
 
     def test_admin_isolation_across_config_view_api_assign_reg_move(self):
         """管理员默认隔离他人 member_auto（srv-alice），保留管理员本人 member_auto（srv-admin-ma）与自用机（fixed-a）；组员本人照常可见可用。"""
-        from labmon import api as A
 
         # 1. config 唯一判定：member_owner / is_other_member_auto / own_hosts / home_host 优先非 member_auto
         hs = {h["id"]: h for h in C.active_hosts()}
@@ -677,6 +695,11 @@ pool = "pool-public"
         self.assertEqual([h["id"] for h in uv["hosts"]], ["srv-alice"])
         self.assertEqual(sorted(uv["occ"]), ["srv-alice"])
 
+        self._assert_admin_host_actions()
+
+    def _assert_admin_host_actions(self):
+        from labmon import api as A
+
         # 3. api.hosts / home_text / fit --list / worker add / override / set_compute / reg_move
         ah = A.hosts(who=self.admin_id)
         self.assertEqual([h["id"] for h in ah["hosts"]], ["fixed-a", "srv-admin-ma"])
@@ -710,7 +733,6 @@ pool = "pool-public"
 
     def test_http_endpoints_isolate_other_member_auto_and_clear_stopped_on_manage(self):
         """HTTP GET /、/overview.json、/api/hosts、POST /collect 对管理员排除他人 member_auto；workerctl stop 写 manual: 且 clear_stopped 实际删文件。"""
-        import subprocess
         from labmon import collect as CO
 
         # 构造真实磁盘快照与 index.html（含 srv-alice）
@@ -760,6 +782,11 @@ pool = "pool-public"
             srv.shutdown()
             srv.server_close()
 
+        self._assert_manual_stop_cleanup()
+
+    def _assert_manual_stop_cleanup(self):
+        import subprocess
+
         # 实测 workerctl.run_out("stop", ...) 写 manual:<ts> 且 workerctl.clear_stopped 删掉它
         sf = self.fake_home / "hosts" / "srv-alice" / "stopped"
         def _local_run(h, cmd, stdin="", timeout=None):
@@ -803,7 +830,6 @@ pool = "pool-public"
 
     def test_project_excludes_other_member_auto_and_keeps_owner_project(self):
         """Issue #244：历史借用机归还并变为他人 member_auto 后，原项目不将其当在用主机采集实时状态或进 KPI；归属人本人项目照常可用。"""
-        from labmon import collect as CO
         from labmon import projects as PJ
 
         # 给 srv-alice 写上历史借用并已归还的记录，再由 alice 账号自动接入（member_auto=True）
@@ -825,6 +851,24 @@ pool = "pool-public"
         self.assertFalse(h_adm.get("member_auto"))
         # 绝不把他人 member_auto 选成代读主机
         self.assertNotEqual(cfg_adm["queues"][0]["read_via"], "srv-alice")
+
+        self._assert_returned_host_collection()
+
+        # 3. 归属人本人项目 p-alice 引用 srv-alice：照常作为在用主机保留 ssh 与 member_auto
+        (PJ.cfg_file("p-alice")).write_text(
+            'id = "p-alice"\ntitle = "p-alice"\n'
+            '[[hosts]]\nid = "srv-alice"\n'
+        )
+        cfg_alice = PJ.load_cfg("p-alice")
+        h_alice = next(h for h in cfg_alice["hosts"] if h["id"] == "srv-alice")
+        self.assertIsNone(h_alice["returned"])
+        self.assertTrue(h_alice.get("member_auto"))
+        self.assertEqual(h_alice.get("ssh"), "root@192.0.2.10")
+
+        self._assert_returned_time_and_transfer()
+
+    def _assert_returned_host_collection(self):
+        from labmon import collect as CO
 
         # 2. 通过 collect.lanes_cfg（历史 reg_lanes / glob_snap.regs）与 collect.collect 采集：不连 srv-alice，快照中按已归还展示、不含实时 GPU/CPU
         (PJ.cfg_file("p-admin")).write_text('id = "p-admin"\ntitle = "p-admin"\n')
@@ -849,17 +893,7 @@ pool = "pool-public"
         # #417：不在本项目可用算力范围内且无活跃任务的他人 member_auto 主机直接从项目快照移除，不留僵尸卡片
         self.assertNotIn("srv-alice", [h["id"] for h in snap["hosts"]])
 
-        # 3. 归属人本人项目 p-alice 引用 srv-alice：照常作为在用主机保留 ssh 与 member_auto
-        (PJ.cfg_file("p-alice")).write_text(
-            'id = "p-alice"\ntitle = "p-alice"\n'
-            '[[hosts]]\nid = "srv-alice"\n'
-        )
-        cfg_alice = PJ.load_cfg("p-alice")
-        h_alice = next(h for h in cfg_alice["hosts"] if h["id"] == "srv-alice")
-        self.assertIsNone(h_alice["returned"])
-        self.assertTrue(h_alice.get("member_auto"))
-        self.assertEqual(h_alice.get("ssh"), "root@192.0.2.10")
-
+    def _assert_returned_time_and_transfer(self):
         # 4. 无 borrow_returned 历史借用记录且在 UTC 时区下，归还占位时间戳仍严格大于 0（不误判为在用主机）
         C.set_fleet_keys({"borrow_since": None, "borrow_returned": None}, "清借用记录", sid="srv-alice")
         (PJ.cfg_file("p-admin")).write_text(

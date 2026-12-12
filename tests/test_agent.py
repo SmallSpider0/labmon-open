@@ -13,8 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.sizes import LargeTest, MediumTest
 from labmon import agent as AG
-from labmon import api as A
 from labmon import collect as C
 from labmon import config as CF
 from labmon import exthost as EH
@@ -22,18 +22,16 @@ from labmon import labmon_agent as LA
 from labmon import lease as LS
 from labmon import overview as O
 from labmon import projects as PJ
-from labmon import queuectl as QCTL
 from labmon import serve as SV
-from labmon import state as ST
 from labmon.state import write_atomic
 from labmon import users as U
 from labmon import workerctl as W
-from labmon.worker.core import Worker
 from tests import fixtures
 
 
 def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
     """为单个用例创建独立临时状态目录与 hosts.toml，并隔离环境变量。"""
+    # 清理阶段也会通过 ps 查找残留子进程，使用此夹具的测试归入 LargeTest。
     tmp = fixtures.mkdtemp(case, prefix="labmon-agent-test-", procs=True)
     state = tmp / "state"
     state.mkdir(parents=True, exist_ok=True)
@@ -52,7 +50,7 @@ def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
     return tmp, hosts
 
 
-class AgentConfigAndPermTest(unittest.TestCase):
+class AgentConfigAndPermTest(LargeTest):
     """配置字段、公共固定服务器 vs 私人个人机双形态权限隔离与 lease 仲裁排除。"""
 
     def setUp(self):
@@ -127,6 +125,9 @@ class AgentConfigAndPermTest(unittest.TestCase):
         # lease.homes() 排除所有 Agent 主机，不参与共享盘 SSH 租约仲裁
         self.assertEqual(LS.homes(), {})
 
+        self._assert_agent_token_storage_and_revocation(pub_res, priv_res)
+
+    def _assert_agent_token_storage_and_revocation(self, pub_res, priv_res):
         # 3. agent_tokens.json 仅存 SHA-256 哈希，0600 权限，绝不含明文
         tp = AG.token_path()
         self.assertTrue(tp.is_file())
@@ -194,6 +195,9 @@ class AgentConfigAndPermTest(unittest.TestCase):
         snap_tight = w.snapshot({"tags": {}})
         self.assertAlmostEqual(snap_tight["room"] - snap_tight["margin"], 2.0, places=1)
 
+        self._assert_vram_quota_rejects_oversized_job(w, wm)
+
+    def _assert_vram_quota_rejects_oversized_job(self, w, wm):
         # P1 回归：24 GiB 物理卡配 vram_quota_gb=8，显式声明 vram=12 时，真实 place 与推演快照均判 nofit_vram（res=False，不成屏障）
         w.info["mem"] = {"limit": 64.0, "used": 8.0, "anon": 4.0}
         snap_vq = w.snapshot({"tags": {}})
@@ -223,7 +227,7 @@ class AgentConfigAndPermTest(unittest.TestCase):
         self.assertIsNone(err)
 
 
-class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
+class AgentSecurityAndProtocolE2ETest(LargeTest):
     """临时看板 + 真实 LabmonAgent 端到端闭环：鉴权隔离、白名单防注入、长轮询控制、队列/日志/同步。"""
 
     def setUp(self):
@@ -288,13 +292,19 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
                 return e.code, raw
 
     def _start_poll(self):
-        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-        self._poll_thread.start()
-        # 等待长轮询挂起就绪
-        for _ in range(30):
-            if AG.is_online("ag-node"):
-                return
-            time.sleep(0.05)
+        # 最近一次同步也会令 is_online 为真。等本机服务端登记轮询并真正进入等待，再发下一条指令。
+        cond = AG._chan("ag-node").cond
+        wait = cond.wait
+        ready = threading.Event()
+
+        def wait_for_command(timeout=None):
+            ready.set()
+            return wait(timeout)
+
+        with mock.patch.object(cond, "wait", wait_for_command):
+            self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+            self._poll_thread.start()
+            self.assertTrue(ready.wait(5), "服务端未挂起 Agent 长轮询")
 
     def test_token_isolation_and_standby_gate(self):
         # Agent 令牌绝不能访问普通看板接口
@@ -384,106 +394,114 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             self.assertTrue(ok and code == 200)
             self._start_poll()
 
-            # 1. overview.collect 无需 SSH、离网照常采集并生成 sched.json 等 put 下发
-            snap = O.collect([], use_ssh=False)
-            self.assertIsNotNone(snap)
-            he = next(x for x in snap["hosts"] if x["id"] == "ag-node")
-            self.assertEqual(he["transport"], "agent")
-            self.assertTrue(he["worker_up"])
-            self.assertFalse(he["lan_off"])
-            self.assertIsNone(he["error"])
+            snap = self._assert_overview_and_control(hdir)
+            self._assert_agent_queue_operations(hdir, proj_root, snap)
+            self._assert_agent_project_snapshot(now, proj_root, log_dir)
 
-            # 再次 sync 将 sched.json / eta.json / returned.json 落盘到 Agent 本地
+    def _assert_overview_and_control(self, hdir):
+        # 1. overview.collect 无需 SSH、离网照常采集并生成 sched.json 等 put 下发
+        snap = O.collect([], use_ssh=False)
+        self.assertIsNotNone(snap)
+        he = next(x for x in snap["hosts"] if x["id"] == "ag-node")
+        self.assertEqual(he["transport"], "agent")
+        self.assertTrue(he["worker_up"])
+        self.assertFalse(he["lan_off"])
+        self.assertIsNone(he["error"])
+
+        # 再次 sync 将 sched.json / eta.json / returned.json 落盘到 Agent 本地
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        self.assertTrue((hdir / "sched.json").is_file())
+        sched_written = json.loads((hdir / "sched.json").read_text(encoding="utf-8"))
+        self.assertEqual(sched_written.get("cpu_quota"), 4)
+        self.assertEqual(sched_written.get("mem_quota_gb"), 16)
+
+        # 2. 经长轮询实时测试连通（exthost.test_external）
+        code, tr = self._req("POST", "/api/hosts/external/ag-node/test", {}, token=self.admin_tok)
+        self.assertEqual(code, 200, tr)
+        self.assertTrue(tr["ok"], tr)
+        self.assertIn("连通正常", tr["msg"])
+
+        # 3. 经长轮询执行 project_init
+        rc, out = W.project_init("ag-node", "proj-b")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue((self.work_dir / "projects" / "proj-b" / "queues").is_dir())
+        return snap
+
+    def _assert_agent_queue_operations(self, hdir, proj_root, snap):
+        # 4. 受控队列 API（ls / add / par / rm / kill / job_log）全部经 Agent 白名单通道闭环
+        code, ls_r = self._req("GET", "/api/queue/ls?project=proj-a&host=ag-node&jobs=gpu.txt", token=self.admin_tok)
+        self.assertEqual(code, 200, ls_r)
+        self.assertEqual(ls_r["queues"][0]["rows"][0]["name"], "exp1")
+
+        code, add_r = self._req("POST", "/api/queue/add", {
+            "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
+            "lines": ["exp2 | echo step2 # after=exp1"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, add_r)
+        self.assertEqual(add_r["added"], ["exp2"])
+
+        # 成环依赖必须被 Agent 本地锁内拒绝
+        code, bad_r = self._req("POST", "/api/queue/add", {
+            "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
+            "lines": ["exp3 | echo loop # after=exp3"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 400, bad_r)
+
+        code, par_r = self._req("POST", "/api/queue/par", {
+            "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "par": 2,
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, par_r)
+        self.assertEqual(par_r["par"], 2)
+
+        code, rm_r = self._req("POST", "/api/queue/rm", {
+            "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "names": ["exp2"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, rm_r)
+        self.assertEqual(rm_r["removed"], ["exp2"])
+
+        # 读取受限任务日志尾部
+        code, log_r = self._req("GET", "/api/queue/log?project=proj-a&host=ag-node&jobs=gpu.txt&job=exp1&lines=2", token=self.admin_tok)
+        self.assertEqual(code, 200, log_r)
+        self.assertEqual(log_r["lines"], ["PROGRESS 3/10", "line3"])
+
+        # reset_hist 经 Agent 写 hist_reset.json
+        rs = W.reset_hist([CF.host_defaults({"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)})], "proj-a", tag="train")
+        self.assertEqual(rs[0]["rc"], 0, rs)
+        self.assertTrue((self.wh_dir / "hist_reset.json").is_file())
+
+        # check_project_idle 经 project_worker_state 实时核验（此时无队列登记文件时应放行，有登记时阻断）
+        qdir = hdir / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        write_atomic(qdir / "q1.json", json.dumps({"project": "proj-a", "root": str(proj_root), "jobs": "gpu.txt"}))
+        with self.assertRaises(CF.ConfigError) as ctx:
+            O.check_project_idle("proj-a", {"regs": []}, {"hosts": [{"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)}]}, {}, snap)
+        self.assertIn("队列登记", str(ctx.exception))
+
+    def _assert_agent_project_snapshot(self, now, proj_root, log_dir):
+        # 5. collect.collect 复用 Agent 探针数据产出项目快照（离网也不误过滤在线 Agent 机）
+        probe_stub = {
+            "t": now, "host": "ag-node", "errors": [],
+            "gpu": [{"index": 0, "name": "RTX 4090", "util": 12.0, "mem_used": 1000.0, "mem_total": 24576.0, "temp": 45.0, "power": 50.0, "power_limit": 450.0}],
+            "gpu_procs": [], "cgroup": {}, "loadavg": [0.5, 0.4, 0.3], "mounts": {}, "checks": [],
+            "queues": {
+                "queues/gpu.txt": {
+                    "_key": f"{proj_root}|gpu.txt",
+                    "jobs": [{"name": "exp1", "est_min": 10.0, "cmd": "echo hi"}],
+                    "marks": {}, "state_dir": str(proj_root / "results/_queue"),
+                    "logs_dir": str(log_dir), "worker": {"wait": None, "par": 2, "dur": {}, "plan": {}},
+                    "lock_pid": None, "lock_alive": False, "paused": None, "activity": now,
+                    "current": [], "log_tail": [],
+                }
+            },
+        }
+        with mock.patch.object(self.agent, "_run_probe_spec", return_value=probe_stub):
+            self.agent._probe_spec = {"host": "ag-node", "queues": [{"id": "queues/gpu.txt", "root": str(proj_root), "jobs": "gpu.txt"}]}
             ok, _ = self.agent.sync_once()
             self.assertTrue(ok)
-            self.assertTrue((hdir / "sched.json").is_file())
-            sched_written = json.loads((hdir / "sched.json").read_text(encoding="utf-8"))
-            self.assertEqual(sched_written.get("cpu_quota"), 4)
-            self.assertEqual(sched_written.get("mem_quota_gb"), 16)
-
-            # 2. 经长轮询实时测试连通（exthost.test_external）
-            code, tr = self._req("POST", "/api/hosts/external/ag-node/test", {}, token=self.admin_tok)
-            self.assertEqual(code, 200, tr)
-            self.assertTrue(tr["ok"], tr)
-            self.assertIn("连通正常", tr["msg"])
-
-            # 3. 经长轮询执行 project_init
-            rc, out = W.project_init("ag-node", "proj-b")
-            self.assertEqual(rc, 0, out)
-            self.assertTrue((self.work_dir / "projects" / "proj-b" / "queues").is_dir())
-
-            # 4. 受控队列 API（ls / add / par / rm / kill / job_log）全部经 Agent 白名单通道闭环
-            code, ls_r = self._req("GET", "/api/queue/ls?project=proj-a&host=ag-node&jobs=gpu.txt", token=self.admin_tok)
-            self.assertEqual(code, 200, ls_r)
-            self.assertEqual(ls_r["queues"][0]["rows"][0]["name"], "exp1")
-
-            code, add_r = self._req("POST", "/api/queue/add", {
-                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
-                "lines": ["exp2 | echo step2 # after=exp1"],
-            }, token=self.admin_tok)
-            self.assertEqual(code, 200, add_r)
-            self.assertEqual(add_r["added"], ["exp2"])
-
-            # 成环依赖必须被 Agent 本地锁内拒绝
-            code, bad_r = self._req("POST", "/api/queue/add", {
-                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
-                "lines": ["exp3 | echo loop # after=exp3"],
-            }, token=self.admin_tok)
-            self.assertEqual(code, 400, bad_r)
-
-            code, par_r = self._req("POST", "/api/queue/par", {
-                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "par": 2,
-            }, token=self.admin_tok)
-            self.assertEqual(code, 200, par_r)
-            self.assertEqual(par_r["par"], 2)
-
-            code, rm_r = self._req("POST", "/api/queue/rm", {
-                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "names": ["exp2"],
-            }, token=self.admin_tok)
-            self.assertEqual(code, 200, rm_r)
-            self.assertEqual(rm_r["removed"], ["exp2"])
-
-            # 读取受限任务日志尾部
-            code, log_r = self._req("GET", "/api/queue/log?project=proj-a&host=ag-node&jobs=gpu.txt&job=exp1&lines=2", token=self.admin_tok)
-            self.assertEqual(code, 200, log_r)
-            self.assertEqual(log_r["lines"], ["PROGRESS 3/10", "line3"])
-
-            # reset_hist 经 Agent 写 hist_reset.json
-            rs = W.reset_hist([CF.host_defaults({"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)})], "proj-a", tag="train")
-            self.assertEqual(rs[0]["rc"], 0, rs)
-            self.assertTrue((self.wh_dir / "hist_reset.json").is_file())
-
-            # check_project_idle 经 project_worker_state 实时核验（此时无队列登记文件时应放行，有登记时阻断）
-            qdir = hdir / "queues"
-            qdir.mkdir(parents=True, exist_ok=True)
-            write_atomic(qdir / "q1.json", json.dumps({"project": "proj-a", "root": str(proj_root), "jobs": "gpu.txt"}))
-            with self.assertRaises(CF.ConfigError) as ctx:
-                O.check_project_idle("proj-a", {"regs": []}, {"hosts": [{"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)}]}, {}, snap)
-            self.assertIn("队列登记", str(ctx.exception))
-
-            # 5. collect.collect 复用 Agent 探针数据产出项目快照（离网也不误过滤在线 Agent 机）
-            probe_stub = {
-                "t": now, "host": "ag-node", "errors": [],
-                "gpu": [{"index": 0, "name": "RTX 4090", "util": 12.0, "mem_used": 1000.0, "mem_total": 24576.0, "temp": 45.0, "power": 50.0, "power_limit": 450.0}],
-                "gpu_procs": [], "cgroup": {}, "loadavg": [0.5, 0.4, 0.3], "mounts": {}, "checks": [],
-                "queues": {
-                    f"queues/gpu.txt": {
-                        "_key": f"{proj_root}|gpu.txt",
-                        "jobs": [{"name": "exp1", "est_min": 10.0, "cmd": "echo hi"}],
-                        "marks": {}, "state_dir": str(proj_root / "results/_queue"),
-                        "logs_dir": str(log_dir), "worker": {"wait": None, "par": 2, "dur": {}, "plan": {}},
-                        "lock_pid": None, "lock_alive": False, "paused": None, "activity": now,
-                        "current": [], "log_tail": [],
-                    }
-                },
-            }
-            with mock.patch.object(self.agent, "_run_probe_spec", return_value=probe_stub):
-                self.agent._probe_spec = {"host": "ag-node", "queues": [{"id": "queues/gpu.txt", "root": str(proj_root), "jobs": "gpu.txt"}]}
-                ok, _ = self.agent.sync_once()
-                self.assertTrue(ok)
-                psnap = C.collect(PJ.load_cfg("proj-a"), PJ.out_dir("proj-a"), use_ssh=False)
-                self.assertTrue(any(h["id"] == "ag-node" and h["ok"] for h in psnap["hosts"]))
-                self.assertTrue(any(j["id"] == "exp1" for j in psnap["jobs"]))
+            psnap = C.collect(PJ.load_cfg("proj-a"), PJ.out_dir("proj-a"), use_ssh=False)
+            self.assertTrue(any(h["id"] == "ag-node" and h["ok"] for h in psnap["hosts"]))
+            self.assertTrue(any(j["id"] == "exp1" for j in psnap["jobs"]))
 
     def test_token_rotate_bundle_update_worker_ops_and_offline(self):
         """验证令牌轮换吊销旧令牌、worker bundle 热更新、workerctl 控制指令以及掉线超时判定。"""
@@ -495,9 +513,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue((self.wh_dir / "probe.py").is_file())
 
         # 2. 启动后台 poll 线程，验证 workerctl 各类控制指令走白名单闭环
-        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-        self._poll_thread.start()
-        time.sleep(0.15)
+        self._start_poll()
 
         hcfg = next(h for h in CF.user_hosts() if h["id"] == "ag-node")
         # 写 override（临时指令）与清空 override
@@ -572,9 +588,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)
-        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-        self._poll_thread.start()
-        time.sleep(0.15)
+        self._start_poll()
         # alice 能经 /api/queue/log 读自己项目的日志，bob 被 403 拒绝
         c_ok, d_ok = self._req("GET", f"/api/queue/log?project=proj-alice&jobs=queues/gpu.txt&job=a1&host=ag-node&root={proj_root}", token=alice_tok)
         self.assertEqual(c_ok, 200, d_ok)
@@ -734,9 +748,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)
-        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-        self._poll_thread.start()
-        time.sleep(0.15)
+        self._start_poll()
 
         # b 尚未完成，将 a（after=b）插到 c 前面必须被 400 拒绝且不改盘
         code_blk, res_blk = self._req("POST", "/api/queue/move", {
@@ -932,6 +944,9 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         })
         self.assertFalse(qn_bad["ok"])
 
+        self._assert_queue_user_root_fence()
+
+    def _assert_queue_user_root_fence(self):
         # 显式主机级 user_root_prefix 同步在 queue_new 中放行并拦截越界
         urp_tmpl = str(self.work_dir / "team" / "{user}")
         custom_proj = self.work_dir / "team" / "alice" / "projects" / "exp-c"
@@ -1050,23 +1065,26 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         # 服务端更新 put，但此时不跑 sync_once，只跑 _poll_loop
         AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": True}}})
         poll_calls = []
+        excessive = threading.Event()
         orig_req = self.agent.http.request
 
         def spy_poll(method, path, body=None, timeout=30.0):
             if path.startswith("/api/agent/poll"):
                 poll_calls.append(path)
+                if len(poll_calls) > 3:
+                    excessive.set()
             return orig_req(method, path, body=body, timeout=timeout)
 
         with mock.patch.object(self.agent.http, "request", side_effect=spy_poll):
-            self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-            self._poll_thread.start()
-            time.sleep(0.35)
+            self._start_poll()
+            # 第二次请求应带上新签名并阻塞。保留原来的 0.35 秒观测窗，出现第 4 次请求立即结束。
+            excessive.wait(0.35)
+            self.assertTrue(self.agent._wake_sync.is_set())
             self.agent.stop()
             self._poll_thread.join(timeout=3)
+            self.assertFalse(self._poll_thread.is_alive())
             self._poll_thread = None
-        # 首次立即收到 has_put=True 唤醒 sync，第二次携带已获知 put_sig 阻塞等待（poll_timeout=1s），0.35s 内最多 2 次请求
         self.assertLessEqual(len(poll_calls), 3, f"长轮询疑似退化为紧密循环：{len(poll_calls)} 次")
-        self.assertTrue(self.agent._wake_sync.is_set())
 
     def test_job_log_rejects_cross_project_job_sharing_queue_logs_dir(self):
         """P1 回归：同 root 共用 QUEUE_LOGS 时，alice 持自己清单读 bob 项目的任务日志必须被 403 拒绝（Agent 与 SSH 同口径）。"""
@@ -1101,9 +1119,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)
-        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
-        self._poll_thread.start()
-        time.sleep(0.15)
+        self._start_poll()
 
         # Agent 路径：alice 读自己清单的 a1 允许，读同目录 bob 的 b1 必须 403 拒绝
         c_ok, d_ok = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=a1&host=ag-node&root={shared_root}", token=alice_tok)
@@ -1645,7 +1661,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertEqual(len(DB.query_usage(hosts=["ag-node"])), 3600)
 
 
-class AgentMultiHostIsolationTest(unittest.TestCase):
+class AgentMultiHostIsolationTest(LargeTest):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""
 
     def setUp(self):
@@ -1680,7 +1696,7 @@ class AgentMultiHostIsolationTest(unittest.TestCase):
         self.assertEqual(pub_projs, {"proj-boss", "proj-alice"})
 
 
-class AgentWindowsPathValidationTest(unittest.TestCase):
+class AgentWindowsPathValidationTest(LargeTest):
     """Issue #413：出站 Agent 外部主机支持合法 Windows 盘符 data_root 与 python 路径，同时守住安全与 SSH 边界。"""
 
     def setUp(self):
@@ -1806,7 +1822,7 @@ class AgentWindowsPathValidationTest(unittest.TestCase):
         self.assertEqual(ok["host"]["transport"], "ssh")
 
 
-class AgentTlsServerNameTest(unittest.TestCase):
+class AgentTlsServerNameTest(LargeTest):
     """Issue #416：Agent --tls-server-name / LABMON_TLS_SERVER_NAME 支持与严格 TLS 校验回归测试。"""
 
     def test_validate_tls_server_name(self):
@@ -1846,7 +1862,6 @@ class AgentTlsServerNameTest(unittest.TestCase):
         import http.server
         import shutil
         import ssl
-        import subprocess
         import urllib.error
 
         openssl = shutil.which("openssl")
@@ -1854,59 +1869,7 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.skipTest("当前环境缺少 openssl，跳过真实 TLS 握手端到端测试")
 
         with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            ca_key = d / "ca.key"
-            ca_crt = d / "ca.crt"
-            srv_key = d / "srv.key"
-            srv_csr = d / "srv.csr"
-            srv_crt = d / "srv.crt"
-            ca_cnf = d / "ca.cnf"
-            ca_cnf.write_text(
-                "[req]\n"
-                "distinguished_name=dn\n"
-                "x509_extensions=v3_ca\n"
-                "prompt=no\n"
-                "[dn]\n"
-                "CN=labmon-test-ca\n"
-                "[v3_ca]\n"
-                "basicConstraints=critical,CA:TRUE\n"
-                "keyUsage=critical,keyCertSign,cRLSign\n"
-                "subjectKeyIdentifier=hash\n",
-                encoding="utf-8",
-            )
-            ext = d / "ext.cnf"
-            ext.write_text(
-                "basicConstraints=CA:FALSE\n"
-                "keyUsage=digitalSignature,keyEncipherment\n"
-                "extendedKeyUsage=serverAuth\n"
-                "subjectAltName=IP:192.0.2.10\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
-                 "-config", str(ca_cnf), "-extensions", "v3_ca"],
-                check=True, capture_output=True,
-            )
-            srv_cnf = d / "srv.cnf"
-            srv_cnf.write_text(
-                "[req]\n"
-                "distinguished_name=dn\n"
-                "prompt=no\n"
-                "[dn]\n"
-                "CN=192.0.2.10\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [openssl, "req", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
-                check=True, capture_output=True,
-            )
-            subprocess.run(
-                [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
-                 "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(ext)],
-                check=True, capture_output=True,
-            )
+            ca_crt, srv_crt, srv_key = self._issue_test_certificate(td, openssl)
 
             class _OkHandler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
@@ -1948,11 +1911,66 @@ class AgentTlsServerNameTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def _issue_test_certificate(self, td, openssl):
+        import subprocess
+
+        d = Path(td)
+        ca_key = d / "ca.key"
+        ca_crt = d / "ca.crt"
+        srv_key = d / "srv.key"
+        srv_csr = d / "srv.csr"
+        srv_crt = d / "srv.crt"
+        ca_cnf = d / "ca.cnf"
+        ca_cnf.write_text(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "x509_extensions=v3_ca\n"
+            "prompt=no\n"
+            "[dn]\n"
+            "CN=labmon-test-ca\n"
+            "[v3_ca]\n"
+            "basicConstraints=critical,CA:TRUE\n"
+            "keyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n",
+            encoding="utf-8",
+        )
+        ext = d / "ext.cnf"
+        ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:192.0.2.10\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
+             "-config", str(ca_cnf), "-extensions", "v3_ca"],
+            check=True, capture_output=True,
+        )
+        srv_cnf = d / "srv.cnf"
+        srv_cnf.write_text(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "prompt=no\n"
+            "[dn]\n"
+            "CN=192.0.2.10\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [openssl, "req", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(ext)],
+            check=True, capture_output=True,
+        )
+        return ca_crt, srv_crt, srv_key
+
     def test_cli_env_and_install_forward_tls_server_name(self):
         """验证 CLI --tls-server-name / LABMON_TLS_SERVER_NAME 解析与 launchd/systemd 安装透传。"""
-        import argparse
-        import plistlib
-        import subprocess
 
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -1981,34 +1999,41 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.assertEqual(captured[0]["tls_server_name"], "192.0.2.10")
             self.assertEqual(captured[1]["tls_server_name"], "192.0.2.20")
 
-            # 2. Linux systemd install 透传 --tls-server-name
-            linux_home = d / "linux_home"
-            linux_home.mkdir()
-            args = argparse.Namespace(
-                url="https://127.0.0.1:8443", host="ag-tls", token="lma_demo", token_file=None,
-                ca=None, tls_server_name="192.0.2.10", data_root=str(d / "work"),
-                worker_home=None, python=None, interval=15,
-            )
-            with mock.patch.object(LA.sys, "platform", "linux"), \
-                    mock.patch.dict(os.environ, {"HOME": str(linux_home)}), \
-                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                self.assertEqual(LA._install_service(args), 0)
-            unit_txt = (linux_home / ".config" / "systemd" / "user" / "labmon-agent-ag-tls.service").read_text(encoding="utf-8")
-            self.assertIn('"--tls-server-name" "192.0.2.10"', unit_txt)
+            self._assert_installed_tls_server_name(d)
 
-            # 3. macOS launchd install 透传 --tls-server-name
-            mac_home = d / "mac_home"
-            mac_home.mkdir()
-            with mock.patch.object(LA.sys, "platform", "darwin"), \
-                    mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
-                    mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
-                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                self.assertEqual(LA._install_service(args), 0)
-            plist_path = mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.ag-tls.plist"
-            plist_obj = plistlib.loads(plist_path.read_bytes())
-            prog_args = plist_obj["ProgramArguments"]
-            self.assertIn("--tls-server-name", prog_args)
-            self.assertEqual(prog_args[prog_args.index("--tls-server-name") + 1], "192.0.2.10")
+    def _assert_installed_tls_server_name(self, d):
+        import argparse
+        import plistlib
+        import subprocess
+
+        # 2. Linux systemd install 透传 --tls-server-name
+        linux_home = d / "linux_home"
+        linux_home.mkdir()
+        args = argparse.Namespace(
+            url="https://127.0.0.1:8443", host="ag-tls", token="lma_demo", token_file=None,
+            ca=None, tls_server_name="192.0.2.10", data_root=str(d / "work"),
+            worker_home=None, python=None, interval=15,
+        )
+        with mock.patch.object(LA.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"HOME": str(linux_home)}), \
+                mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertEqual(LA._install_service(args), 0)
+        unit_txt = (linux_home / ".config" / "systemd" / "user" / "labmon-agent-ag-tls.service").read_text(encoding="utf-8")
+        self.assertIn('"--tls-server-name" "192.0.2.10"', unit_txt)
+
+        # 3. macOS launchd install 透传 --tls-server-name
+        mac_home = d / "mac_home"
+        mac_home.mkdir()
+        with mock.patch.object(LA.sys, "platform", "darwin"), \
+                mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
+                mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
+                mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertEqual(LA._install_service(args), 0)
+        plist_path = mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.ag-tls.plist"
+        plist_obj = plistlib.loads(plist_path.read_bytes())
+        prog_args = plist_obj["ProgramArguments"]
+        self.assertIn("--tls-server-name", prog_args)
+        self.assertEqual(prog_args[prog_args.index("--tls-server-name") + 1], "192.0.2.10")
 
     def test_agent_queue_new_external_runs_and_job_log_fence(self):
         """#422：Agent 端 _op_queue_new 严格复用 worker.pure.sensitive_root_reason（缺失时 fail-closed）、展开 external_runs，且 _op_job_log 严守项目+清单级外置围栏。"""
@@ -2061,48 +2086,51 @@ class AgentTlsServerNameTest(unittest.TestCase):
             Path(exp_logs).mkdir(parents=True, exist_ok=True)
             (Path(exp_logs) / "j1.log").write_text("agent log ok\n", encoding="utf-8")
 
-            # 3. job_log 仅在匹配 ext_run_rel 时放行本清单外置目录
-            r_log = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
-            self.assertTrue(r_log["ok"], r_log)
-            self.assertEqual(r_log["data"]["lines"], ["agent log ok"])
+            self._assert_external_log_fence(ag, repo, dr, d)
 
-            # 4. 跨项目越权：将空清单指向另一项目 runs/pb/other_999999，即使同在 data_root/runs/ 下也被 403 拒绝
-            pb_st = dr / "runs" / "pb" / "other_999999" / "state"
-            pb_lg = dr / "runs" / "pb" / "other_999999" / "logs"
-            pb_st.mkdir(parents=True)
-            pb_lg.mkdir(parents=True)
-            (pb_st / "other_j.done").write_text("", encoding="utf-8")
-            (pb_lg / "other_j.log").write_text("secret\n", encoding="utf-8")
-            (repo / "q.txt").write_text("", encoding="utf-8")
-            (repo / "q.env").write_text(f"QUEUE_STATE={pb_st}\nQUEUE_LOGS={pb_lg}\n", encoding="utf-8")
-            r_cross = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "other_j", "ext_run_rel": "runs/pa/q_123456"})
-            self.assertFalse(r_cross["ok"])
-            self.assertEqual(r_cross["data"]["code"], 403)
+    def _assert_external_log_fence(self, ag, repo, dr, d):
+        # 3. job_log 仅在匹配 ext_run_rel 时放行本清单外置目录
+        r_log = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+        self.assertTrue(r_log["ok"], r_log)
+        self.assertEqual(r_log["data"]["lines"], ["agent log ok"])
 
-            # 5. 篡改 QUEUE_LOGS 到 data_root/runs 之外时 403 拒绝
-            (repo / "q.txt").write_text("j1 | echo ok\n", encoding="utf-8")
-            evil = d / "evil"
-            evil.mkdir()
-            (evil / "j1.log").write_text("nope\n", encoding="utf-8")
-            (repo / "q.env").write_text(f"QUEUE_STATE={dr}/runs/pa/q_123456/state\nQUEUE_LOGS={evil}\n", encoding="utf-8")
-            r_deny = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
-            self.assertFalse(r_deny["ok"])
-            self.assertEqual(r_deny["data"]["code"], 403)
+        # 4. 跨项目越权：将空清单指向另一项目 runs/pb/other_999999，即使同在 data_root/runs/ 下也被 403 拒绝
+        pb_st = dr / "runs" / "pb" / "other_999999" / "state"
+        pb_lg = dr / "runs" / "pb" / "other_999999" / "logs"
+        pb_st.mkdir(parents=True)
+        pb_lg.mkdir(parents=True)
+        (pb_st / "other_j.done").write_text("", encoding="utf-8")
+        (pb_lg / "other_j.log").write_text("secret\n", encoding="utf-8")
+        (repo / "q.txt").write_text("", encoding="utf-8")
+        (repo / "q.env").write_text(f"QUEUE_STATE={pb_st}\nQUEUE_LOGS={pb_lg}\n", encoding="utf-8")
+        r_cross = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "other_j", "ext_run_rel": "runs/pa/q_123456"})
+        self.assertFalse(r_cross["ok"])
+        self.assertEqual(r_cross["data"]["code"], 403)
 
-            # 6. Windows 含空格反斜杠路径经唯一 rewrite_queue_env 序列化为正斜杠，osutil.parse_dotenv 还原不触发 \r/\t 转义
-            from labmon.worker import osutil as WOS, pure as WP
-            win_st = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\state"
-            win_lg = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\logs"
-            env_txt, norm_st, norm_lg = WP.rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg)
-            self.assertEqual(norm_st, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/state")
-            self.assertEqual(norm_lg, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/logs")
-            parsed = WOS.parse_dotenv(env_txt)
-            self.assertEqual(parsed["QUEUE_STATE"], norm_st)
-            self.assertEqual(parsed["QUEUE_LOGS"], norm_lg)
-            self.assertEqual(parsed["FOO"], "bar")
+        # 5. 篡改 QUEUE_LOGS 到 data_root/runs 之外时 403 拒绝
+        (repo / "q.txt").write_text("j1 | echo ok\n", encoding="utf-8")
+        evil = d / "evil"
+        evil.mkdir()
+        (evil / "j1.log").write_text("nope\n", encoding="utf-8")
+        (repo / "q.env").write_text(f"QUEUE_STATE={dr}/runs/pa/q_123456/state\nQUEUE_LOGS={evil}\n", encoding="utf-8")
+        r_deny = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+        self.assertFalse(r_deny["ok"])
+        self.assertEqual(r_deny["data"]["code"], 403)
+
+        # 6. Windows 含空格反斜杠路径经唯一 rewrite_queue_env 序列化为正斜杠，osutil.parse_dotenv 还原不触发 \r/\t 转义
+        from labmon.worker import osutil as WOS, pure as WP
+        win_st = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\state"
+        win_lg = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\logs"
+        env_txt, norm_st, norm_lg = WP.rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg)
+        self.assertEqual(norm_st, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/state")
+        self.assertEqual(norm_lg, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/logs")
+        parsed = WOS.parse_dotenv(env_txt)
+        self.assertEqual(parsed["QUEUE_STATE"], norm_st)
+        self.assertEqual(parsed["QUEUE_LOGS"], norm_lg)
+        self.assertEqual(parsed["FOO"], "bar")
 
 
-class AgentAutoRelaunchTest(unittest.TestCase):
+class AgentAutoRelaunchTest(LargeTest):
     """出站 Agent 主机默认 worker=auto、重启后自动拉起 worker、冷却防抖与尊重 stopped/manual 标记（#445）。"""
 
     def setUp(self):
@@ -2239,7 +2267,7 @@ class AgentAutoRelaunchTest(unittest.TestCase):
         self.assertTrue(sf.read_text(encoding="utf-8").strip().startswith("manual:"))
 
 
-class AgentWindowsNoWindowTest(unittest.TestCase):
+class AgentWindowsNoWindowTest(MediumTest):
     """Issue #480：Agent Windows 静默子进程与 pythonw.exe 无 stderr 防护测试。"""
 
     def test_no_window_kwargs_and_log_without_stderr(self):
@@ -2322,7 +2350,7 @@ class AgentWindowsNoWindowTest(unittest.TestCase):
                 self.assertEqual(kw.get("creationflags"), 0x08000000, f"未传 CREATE_NO_WINDOW：{cmd}")
 
 
-class AgentWorkerHandoffTest(unittest.TestCase):
+class AgentWorkerHandoffTest(MediumTest):
     """#686：--replace 拉起时新 worker 等旧的做完这一轮、退出后才写 worker.pid；核对按 pid 文件换成新 PID 为准，与 workerctl 同一口径。"""
 
     def _start(self, td: str, handoff_after: int | None) -> tuple[dict, int]:
@@ -2372,7 +2400,7 @@ class AgentWorkerHandoffTest(unittest.TestCase):
         self.assertEqual(n, LA.START_WAIT_S + 1)        # 每秒看一次 pid 文件，等满后再隔 START_CHECK_S 看 ls
 
 
-class AgentSyncWakePrecisionTest(unittest.TestCase):
+class AgentSyncWakePrecisionTest(LargeTest):
     """Issue #542：Agent 周期 sync 仅在状态跃迁时精确唤醒 overview 与对应项目，例行心跳不触发全量唤醒。"""
 
     def setUp(self):
@@ -2540,56 +2568,59 @@ class AgentSyncWakePrecisionTest(unittest.TestCase):
             self.assertTrue(w_ov)
             self.assertEqual(w_ps, {"proj-b"})
 
-            # 6. status.queues 长度不变但 proj-b 队列 paused 变化：唤醒 overview 与 proj-b
-            t += 15
-            st_qpause = self._base_status(t, running=st_swap["running"], queues=[
-                {"project": "proj-a", "root": str(self.root_a), "jobs": "queues/train.txt", "empty": False, "sleeping": False},
-                {"project": "proj-b", "root": str(self.root_b), "jobs": "queues/train.txt", "paused": "manual", "empty": True, "sleeping": False},
-            ])
-            _, w_ov, w_ps = AG.sync("ag-wake", {
-                "clock": int(t), "status": st_qpause, "probe": self._base_probe(t),
-            }, t=t)
-            self.assertTrue(w_ov)
-            self.assertEqual(w_ps, {"proj-b"})
+            self._assert_queue_and_probe_wakes(t, st_swap)
 
-            # 7. probe 中 proj-a 队列非指标状态跃迁（done 标记新增、paused、通配符新清单）均只唤醒 proj-a
-            t += 15
-            p_done = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}})
-            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_done}, t=t)
-            self.assertFalse(w_ov)
-            self.assertEqual(w_ps, {"proj-a"})
+    def _assert_queue_and_probe_wakes(self, t, st_swap):
+        # 6. status.queues 长度不变但 proj-b 队列 paused 变化：唤醒 overview 与 proj-b
+        t += 15
+        st_qpause = self._base_status(t, running=st_swap["running"], queues=[
+            {"project": "proj-a", "root": str(self.root_a), "jobs": "queues/train.txt", "empty": False, "sleeping": False},
+            {"project": "proj-b", "root": str(self.root_b), "jobs": "queues/train.txt", "paused": "manual", "empty": True, "sleeping": False},
+        ])
+        _, w_ov, w_ps = AG.sync("ag-wake", {
+            "clock": int(t), "status": st_qpause, "probe": self._base_probe(t),
+        }, t=t)
+        self.assertTrue(w_ov)
+        self.assertEqual(w_ps, {"proj-b"})
 
-            t += 15
-            p_glob = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
-                f"{self.qa_glob_mid}:auto_1": {
-                    "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
-                    "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
-                },
-            })
-            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_glob}, t=t)
-            self.assertFalse(w_ov)
-            self.assertEqual(w_ps, {"proj-a"})
+        # 7. probe 中 proj-a 队列非指标状态跃迁（done 标记新增、paused、通配符新清单）均只唤醒 proj-a
+        t += 15
+        p_done = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}})
+        _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_done}, t=t)
+        self.assertFalse(w_ov)
+        self.assertEqual(w_ps, {"proj-a"})
 
-            # 8. probe 中 proj-b 自定义检查 state 跃迁（ok -> fail）：只唤醒 proj-b
-            t += 15
-            p_chk = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
-                f"{self.qa_glob_mid}:auto_1": {
-                    "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
-                    "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
-                },
-            }, cb_state="fail")
-            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
-            self.assertFalse(w_ov)
-            self.assertEqual(w_ps, {"proj-b"})
+        t += 15
+        p_glob = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
+            f"{self.qa_glob_mid}:auto_1": {
+                "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
+                "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+            },
+        })
+        _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_glob}, t=t)
+        self.assertFalse(w_ov)
+        self.assertEqual(w_ps, {"proj-a"})
 
-            # 9. 离线恢复（超过 AGENT_STALE_S 后再次 sync）：唤醒 overview 与全部项目
-            t += AG.AGENT_STALE_S + 20
-            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
-            self.assertTrue(w_ov)
-            self.assertEqual(w_ps, {"proj-a", "proj-b"})
+        # 8. probe 中 proj-b 自定义检查 state 跃迁（ok -> fail）：只唤醒 proj-b
+        t += 15
+        p_chk = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
+            f"{self.qa_glob_mid}:auto_1": {
+                "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
+                "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+            },
+        }, cb_state="fail")
+        _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
+        self.assertFalse(w_ov)
+        self.assertEqual(w_ps, {"proj-b"})
+
+        # 9. 离线恢复（超过 AGENT_STALE_S 后再次 sync）：唤醒 overview 与全部项目
+        t += AG.AGENT_STALE_S + 20
+        _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
+        self.assertTrue(w_ov)
+        self.assertEqual(w_ps, {"proj-a", "proj-b"})
 
 
-class AgentSyncPayloadAndGzipTest(unittest.TestCase):
+class AgentSyncPayloadAndGzipTest(LargeTest):
     """Issue #571：放宽 sync 上限至 16 MiB、支持安全限额 gzip 解压、Agent 自动压缩与防永久 413 死锁。"""
 
     def setUp(self):
@@ -2681,8 +2712,6 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
         self.assertEqual(code, 400, resp)
 
     def test_agent_client_auto_gzip_and_fallback_to_plain(self):
-        import gzip as _gzip
-        from http.server import BaseHTTPRequestHandler, HTTPServer
 
         # 1. 对新服务端：超过 64 KiB 自动发 gzip，小载荷明文发送
         seen_enc: list[str | None] = []
@@ -2702,6 +2731,11 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             )
             self.assertEqual(c_big, 200)
         self.assertEqual(seen_enc, [None, "gzip"])
+
+        self._assert_legacy_gzip_fallback()
+
+    def _assert_legacy_gzip_fallback(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
         # 2. 对不支持 gzip 的旧服务端（收到 gzip 回 400 或 415）：自动禁用 gzip 并明文重试成功
         for reject_code in (400, 415):
@@ -2794,6 +2828,9 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             self.assertFalse(ag._skip_probe_once)
             self.assertFalse(ag._minimal_sync_once)
 
+        self._assert_minimal_heartbeat(sent_bodies, ag)
+
+    def _assert_minimal_heartbeat(self, sent_bodies, ag):
         # 场景 2：连完整 status 都超限时，再退化为精简心跳保在线
         sent_bodies.clear()
 
@@ -2840,7 +2877,7 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             self.assertTrue(entry["worker_up"])
 
 
-class AgentSyncIncrementalHashTest(unittest.TestCase):
+class AgentSyncIncrementalHashTest(LargeTest):
     """Issue #572：POST /api/agent/sync 两级哈希跳过、清单级增量合并、异常自愈回补与新旧双向兼容。"""
 
     def setUp(self):
@@ -3017,58 +3054,65 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertEqual(sent[1].get("probe_t"), now + 15.0)
             self.assertEqual(save_calls, [], f"纯心跳零变化 45s 内不应重复写盘，实际写了：{save_calls}")
 
-            # 真实上游消费集成断言：overview._host_entry 与 probe_for_project / collect.collect 拿到完整数据与最新 probe.t
-            h = next(x for x in CF.active_hosts() if x["id"] == "ag-inc")
-            raw, err = AG.fetch_overview(h, t=now + 16.0)
-            self.assertIsNone(err)
-            self.assertEqual(raw["status"]["pid"], 23456)
-            self.assertAlmostEqual(raw["probe"]["t"], now + 15.0, places=2)
-            entry = O._host_entry(h, raw, err, False, None, O.state_dir(), now + 16.0)
-            O._annotate(entry, h, [], {}, {}, now + 16.0)
-            self.assertTrue(entry["worker_up"])
-            pa, ea = AG.probe_for_project(self.cfg_a, self.host_a, now=now + 16.0)
-            self.assertIsNone(ea)
-            self.assertEqual(set(pa["queues"].keys()), {"q1", "q2"})
-            self.assertAlmostEqual(pa["t"], now + 15.0, places=2)
+            self._assert_heartbeat_overlay(now)
+            self._assert_heartbeat_flush(save_calls, spy_save, sent, meta_fixed)
+            self._assert_changed_status_resent(now, sent)
 
-            # 外部改写磁盘 _state_file 后 file_sig 变化，进程内纯心跳叠加层必须立即失效（绝不掩盖磁盘更新）
-            sf = AG._state_file("ag-inc")
-            disk_saved = json.loads(sf.read_text(encoding="utf-8"))
-            disk_saved["last_sync"] = now - (AG.AGENT_STALE_S + 20)
-            sf.write_text(json.dumps(disk_saved), encoding="utf-8")
-            self.assertFalse(AG.is_online("ag-inc", t=now + 16.0))
-            # 恢复磁盘时间戳以继续测试节流刷盘
-            disk_saved["last_sync"] = round(now, 3)
-            sf.write_text(json.dumps(disk_saved), encoding="utf-8")
-            with AG._chan("ag-inc").cond:
-                AG._chan("ag-inc").hb_sig = None
+    def _assert_heartbeat_overlay(self, now):
+        # 真实上游消费集成断言：overview._host_entry 与 probe_for_project / collect.collect 拿到完整数据与最新 probe.t
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-inc")
+        raw, err = AG.fetch_overview(h, t=now + 16.0)
+        self.assertIsNone(err)
+        self.assertEqual(raw["status"]["pid"], 23456)
+        self.assertAlmostEqual(raw["probe"]["t"], now + 15.0, places=2)
+        entry = O._host_entry(h, raw, err, False, None, O.state_dir(), now + 16.0)
+        O._annotate(entry, h, [], {}, {}, now + 16.0)
+        self.assertTrue(entry["worker_up"])
+        pa, ea = AG.probe_for_project(self.cfg_a, self.host_a, now=now + 16.0)
+        self.assertIsNone(ea)
+        self.assertEqual(set(pa["queues"].keys()), {"q1", "q2"})
+        self.assertAlmostEqual(pa["t"], now + 15.0, places=2)
 
-            # 超过 HEARTBEAT_PERSIST_S（45s）后的纯心跳必刷盘一次，确保重启不离线
-            save_calls.clear()
-            t_flush = time.time() + AG.HEARTBEAT_PERSIST_S + 2.0
-            with mock.patch.object(AG, "write_atomic", side_effect=spy_save):
-                r_flush, w_ov, w_ps = AG.sync("ag-inc", {
-                    "clock": round(t_flush),
-                    "status_unchanged": True, "status_sha": sent[1]["status_sha"],
-                    "probe_unchanged": True, "probe_sha": sent[1]["probe_sha"], "probe_t": t_flush,
-                    "meta": meta_fixed,
-                }, t=t_flush)
-            self.assertFalse(r_flush["need_full_status"])
-            self.assertFalse(r_flush["need_full_probe"])
-            self.assertFalse(w_ov)
-            self.assertEqual(w_ps, set())
-            self.assertIn("ag-inc.json", save_calls, "超过 HEARTBEAT_PERSIST_S 必须刷盘更新磁盘 last_sync")
+        # 外部改写磁盘 _state_file 后 file_sig 变化，进程内纯心跳叠加层必须立即失效（绝不掩盖磁盘更新）
+        sf = AG._state_file("ag-inc")
+        disk_saved = json.loads(sf.read_text(encoding="utf-8"))
+        disk_saved["last_sync"] = now - (AG.AGENT_STALE_S + 20)
+        sf.write_text(json.dumps(disk_saved), encoding="utf-8")
+        self.assertFalse(AG.is_online("ag-inc", t=now + 16.0))
+        # 恢复磁盘时间戳以继续测试节流刷盘
+        disk_saved["last_sync"] = round(now, 3)
+        sf.write_text(json.dumps(disk_saved), encoding="utf-8")
+        with AG._chan("ag-inc").cond:
+            AG._chan("ag-inc").hb_sig = None
 
-            # status.t 变化 1 秒 -> 必须重新全量发送 status（防止 STALE_S 假掉线）
-            st2 = self._status_doc(now + 20.0)
-            write_atomic(self.hdir / "status.json", json.dumps(st2))
-            with mock.patch.object(self.agent, "_run_probe_spec", return_value=self._probe_doc(now + 20.0)):
-                ok3, c3 = self.agent.sync_once()
-            self.assertEqual((ok3, c3), (True, 200))
-            self.assertIn("status", sent[2])
-            self.assertNotIn("status_unchanged", sent[2])
-            self.assertTrue(sent[2].get("probe_unchanged"))
-            self.assertNotIn("probe", sent[2])
+    def _assert_heartbeat_flush(self, save_calls, spy_save, sent, meta_fixed):
+        # 超过 HEARTBEAT_PERSIST_S（45s）后的纯心跳必刷盘一次，确保重启不离线
+        save_calls.clear()
+        t_flush = time.time() + AG.HEARTBEAT_PERSIST_S + 2.0
+        with mock.patch.object(AG, "write_atomic", side_effect=spy_save):
+            r_flush, w_ov, w_ps = AG.sync("ag-inc", {
+                "clock": round(t_flush),
+                "status_unchanged": True, "status_sha": sent[1]["status_sha"],
+                "probe_unchanged": True, "probe_sha": sent[1]["probe_sha"], "probe_t": t_flush,
+                "meta": meta_fixed,
+            }, t=t_flush)
+        self.assertFalse(r_flush["need_full_status"])
+        self.assertFalse(r_flush["need_full_probe"])
+        self.assertFalse(w_ov)
+        self.assertEqual(w_ps, set())
+        self.assertIn("ag-inc.json", save_calls, "超过 HEARTBEAT_PERSIST_S 必须刷盘更新磁盘 last_sync")
+
+    def _assert_changed_status_resent(self, now, sent):
+        # status.t 变化 1 秒 -> 必须重新全量发送 status（防止 STALE_S 假掉线）
+        st2 = self._status_doc(now + 20.0)
+        write_atomic(self.hdir / "status.json", json.dumps(st2))
+        with mock.patch.object(self.agent, "_run_probe_spec", return_value=self._probe_doc(now + 20.0)):
+            ok3, c3 = self.agent.sync_once()
+        self.assertEqual((ok3, c3), (True, 200))
+        self.assertIn("status", sent[2])
+        self.assertNotIn("status_unchanged", sent[2])
+        self.assertTrue(sent[2].get("probe_unchanged"))
+        self.assertNotIn("probe", sent[2])
 
     def test_e2e_level2_probe_queue_delta_add_modify_delete_and_wake(self):
         """端到端：清单级增量上报（单清单变更、新增与删除清单、仅顶层指标变动）及精确项目唤醒。"""
@@ -3118,31 +3162,34 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertEqual(saved3, p_add_del)
             self.assertNotIn(self.q2_mid, saved3["queues"])
 
-            # 第 4 轮：仅顶层 gpu.util 变化，全部 3 条清单未变 -> queues 传空 dict，零清单正文传输
-            p_top_only = self._probe_doc(now + 45.0, util=88.5, q1_done=True, include_q2=False, include_q4=True)
-            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p_top_only):
-                ok4, _ = self.agent.sync_once()
-            self.assertTrue(ok4)
-            b4 = sent[3]
-            self.assertTrue(b4.get("probe_delta"))
-            self.assertEqual(b4["probe"]["queues"], {})
-            self.assertEqual(set(b4["probe_unchanged_queues"].keys()), {self.q1_mid, self.q3_mid, "q:extra4"})
-            self.assertEqual(AG._load_state("ag-inc")["probe"], p_top_only)
+            self._assert_top_level_probe_delta_and_wakes(now, sent)
 
-            # 验证增量合并后 sync_wakes 精确只唤醒变动清单所属项目
-            p_wake = self._probe_doc(now + 60.0, util=88.5, q1_done=False, include_q2=False, include_q4=True)
-            from labmon.worker import pure as WP
-            d_wake, u_wake, is_d = WP.build_probe_delta(p_wake, AG._load_state("ag-inc")["probe_queue_shas"])
-            self.assertTrue(is_d)
-            r_w, w_ov, w_ps = AG.sync("ag-inc", {
-                "clock": round(now + 60.0),
-                "status_unchanged": True, "status_sha": AG._load_state("ag-inc")["status_sha"],
-                "probe_delta": True, "probe": d_wake, "probe_unchanged_queues": u_wake,
-                "probe_sha": WP.probe_hashes(p_wake)[0],
-            }, t=now + 60.0)
-            self.assertFalse(r_w["need_full_probe"])
-            self.assertFalse(w_ov)
-            self.assertEqual(w_ps, {"proj-inc-a"})
+    def _assert_top_level_probe_delta_and_wakes(self, now, sent):
+        # 第 4 轮：仅顶层 gpu.util 变化，全部 3 条清单未变 -> queues 传空 dict，零清单正文传输
+        p_top_only = self._probe_doc(now + 45.0, util=88.5, q1_done=True, include_q2=False, include_q4=True)
+        with mock.patch.object(self.agent, "_run_probe_spec", return_value=p_top_only):
+            ok4, _ = self.agent.sync_once()
+        self.assertTrue(ok4)
+        b4 = sent[3]
+        self.assertTrue(b4.get("probe_delta"))
+        self.assertEqual(b4["probe"]["queues"], {})
+        self.assertEqual(set(b4["probe_unchanged_queues"].keys()), {self.q1_mid, self.q3_mid, "q:extra4"})
+        self.assertEqual(AG._load_state("ag-inc")["probe"], p_top_only)
+
+        # 验证增量合并后 sync_wakes 精确只唤醒变动清单所属项目
+        p_wake = self._probe_doc(now + 60.0, util=88.5, q1_done=False, include_q2=False, include_q4=True)
+        from labmon.worker import pure as WP
+        d_wake, u_wake, is_d = WP.build_probe_delta(p_wake, AG._load_state("ag-inc")["probe_queue_shas"])
+        self.assertTrue(is_d)
+        r_w, w_ov, w_ps = AG.sync("ag-inc", {
+            "clock": round(now + 60.0),
+            "status_unchanged": True, "status_sha": AG._load_state("ag-inc")["status_sha"],
+            "probe_delta": True, "probe": d_wake, "probe_unchanged_queues": u_wake,
+            "probe_sha": WP.probe_hashes(p_wake)[0],
+        }, t=now + 60.0)
+        self.assertFalse(r_w["need_full_probe"])
+        self.assertFalse(w_ov)
+        self.assertEqual(w_ps, {"proj-inc-a"})
 
     def test_e2e_recovery_on_server_restart_missing_file_and_hash_mismatch(self):
         """端到端异常自愈：服务端重启、落盘缺失、哈希失配与清单基线缺失均要求下一轮全量补发且零漂移。"""
@@ -3199,50 +3246,53 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertFalse(resps[-1]["need_full_status"])
             self.assertFalse(resps[-1]["need_full_probe"])
 
-            # 场景 B：模拟服务端落盘状态文件被删/缺失
-            AG._state_file("ag-inc").unlink()
-            self.agent._wake_sync.clear()
-            ok_m1, _ = self.agent.sync_once()
-            self.assertTrue(ok_m1)
-            self.assertTrue(resps[-1]["need_full_status"])
-            self.assertTrue(resps[-1]["need_full_probe"])
-            self.assertTrue(self.agent._wake_sync.is_set())
+            self._assert_disk_recovery(resps, sent, p_cur)
 
-            ok_m2, _ = self.agent.sync_once()
-            self.assertTrue(ok_m2)
-            self.assertIn("status", sent[-1])
-            self.assertIn("probe", sent[-1])
-            self.assertFalse(resps[-1]["need_full_status"])
-            self.assertFalse(resps[-1]["need_full_probe"])
-            self.assertEqual(AG._load_state("ag-inc")["probe"], p_cur)
+    def _assert_disk_recovery(self, resps, sent, p_cur):
+        # 场景 B：模拟服务端落盘状态文件被删/缺失
+        AG._state_file("ag-inc").unlink()
+        self.agent._wake_sync.clear()
+        ok_m1, _ = self.agent.sync_once()
+        self.assertTrue(ok_m1)
+        self.assertTrue(resps[-1]["need_full_status"])
+        self.assertTrue(resps[-1]["need_full_probe"])
+        self.assertTrue(self.agent._wake_sync.is_set())
 
-            # 场景 C：模拟落盘被篡改/哈希失配 -> 服务端拒收增量并强制下一轮全量补发自愈
-            sf = AG._state_file("ag-inc")
-            tampered = json.loads(sf.read_text(encoding="utf-8"))
-            tampered["status"]["pid"] = 99999
-            tampered["status_sha"] = "0" * 64
-            tampered["probe"]["queues"][self.q3_mid]["log_tail"] = ["corrupted"]
-            tampered["probe_sha"] = "0" * 64
-            tampered["probe_queue_shas"][self.q3_mid] = "0" * 64
-            sf.write_text(json.dumps(tampered), encoding="utf-8")
+        ok_m2, _ = self.agent.sync_once()
+        self.assertTrue(ok_m2)
+        self.assertIn("status", sent[-1])
+        self.assertIn("probe", sent[-1])
+        self.assertFalse(resps[-1]["need_full_status"])
+        self.assertFalse(resps[-1]["need_full_probe"])
+        self.assertEqual(AG._load_state("ag-inc")["probe"], p_cur)
 
-            ok_t1, _ = self.agent.sync_once()
-            self.assertTrue(ok_t1)
-            self.assertTrue(resps[-1]["need_full_status"])
-            self.assertTrue(resps[-1]["need_full_probe"])
+        # 场景 C：模拟落盘被篡改/哈希失配 -> 服务端拒收增量并强制下一轮全量补发自愈
+        sf = AG._state_file("ag-inc")
+        tampered = json.loads(sf.read_text(encoding="utf-8"))
+        tampered["status"]["pid"] = 99999
+        tampered["status_sha"] = "0" * 64
+        tampered["probe"]["queues"][self.q3_mid]["log_tail"] = ["corrupted"]
+        tampered["probe_sha"] = "0" * 64
+        tampered["probe_queue_shas"][self.q3_mid] = "0" * 64
+        sf.write_text(json.dumps(tampered), encoding="utf-8")
 
-            ok_t2, _ = self.agent.sync_once()
-            self.assertTrue(ok_t2)
-            self.assertFalse(resps[-1]["need_full_status"])
-            self.assertFalse(resps[-1]["need_full_probe"])
-            repaired = AG._load_state("ag-inc")
-            self.assertEqual(repaired["status"]["pid"], 23456)
-            self.assertEqual(repaired["probe"], p_cur)
+        ok_t1, _ = self.agent.sync_once()
+        self.assertTrue(ok_t1)
+        self.assertTrue(resps[-1]["need_full_status"])
+        self.assertTrue(resps[-1]["need_full_probe"])
 
-            # 场景 D：probe_unchanged 与 probe_delta 同时为真返回 400
-            with self.assertRaises(U.Denied) as ctx400:
-                AG.sync("ag-inc", {"probe_unchanged": True, "probe_delta": True})
-            self.assertEqual(ctx400.exception.code, 400)
+        ok_t2, _ = self.agent.sync_once()
+        self.assertTrue(ok_t2)
+        self.assertFalse(resps[-1]["need_full_status"])
+        self.assertFalse(resps[-1]["need_full_probe"])
+        repaired = AG._load_state("ag-inc")
+        self.assertEqual(repaired["status"]["pid"], 23456)
+        self.assertEqual(repaired["probe"], p_cur)
+
+        # 场景 D：probe_unchanged 与 probe_delta 同时为真返回 400
+        with self.assertRaises(U.Denied) as ctx400:
+            AG.sync("ag-inc", {"probe_unchanged": True, "probe_delta": True})
+        self.assertEqual(ctx400.exception.code, 400)
 
     def test_backward_compat_legacy_agent_and_legacy_server(self):
         """双向兼容：旧 Agent 全量请求在新服务端完全正常；新 Agent 连旧服务端自动保持全量发送。"""
@@ -3412,8 +3462,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
 
     def test_p3_standby_rotate_clears_ack_and_sends_full_to_fallback_server(self):
         """P3-1 回归：多看板入口发生 409 standby 轮转时，绝不把旧入口的增量包发给新入口（含旧版服务端），必须清基线改发全量。"""
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        from labmon.worker import pure as WP
+        from http.server import HTTPServer
 
         now = time.time()
         st = self._status_doc(now)
@@ -3424,46 +3473,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         s2_calls: list[dict] = []
         s1_standby = {"flag": False}
 
-        class _PrimaryThenStandby(BaseHTTPRequestHandler):
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n).decode("utf-8"))
-                s1_calls.append(body)
-                if s1_standby["flag"]:
-                    out = json.dumps({"error": "standby", "standby": True}).encode("utf-8")
-                    self.send_response(409)
-                else:
-                    out = json.dumps({
-                        "ok": True, "server_time": now, "sync_interval": 15,
-                        "status_sha": WP.sync_content_hash(st),
-                        "probe_sha": WP.probe_hashes(pr)[0],
-                        "probe_queue_shas": WP.probe_queue_hashes(pr),
-                        "need_full_status": False, "need_full_probe": False,
-                    }).encode("utf-8")
-                    self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-            def log_message(self, fmt, *args):
-                pass
-
-        class _LegacyFallback(BaseHTTPRequestHandler):
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n).decode("utf-8"))
-                s2_calls.append(body)
-                # 模拟部署交接中的旧版服务端（不返回 status_sha/probe_sha）
-                out = json.dumps({"ok": True, "server_time": now, "sync_interval": 15}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-            def log_message(self, fmt, *args):
-                pass
+        _PrimaryThenStandby, _LegacyFallback = self._standby_handlers(s1_calls, s1_standby, now, st, pr, s2_calls)
 
         srv1 = HTTPServer(("127.0.0.1", 0), _PrimaryThenStandby)
         srv2 = HTTPServer(("127.0.0.1", 0), _LegacyFallback)
@@ -3510,10 +3520,55 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             t1.join(timeout=3)
             t2.join(timeout=3)
 
+    def _standby_handlers(self, s1_calls, s1_standby, now, st, pr, s2_calls):
+        from http.server import BaseHTTPRequestHandler
+        from labmon.worker import pure as WP
+
+        class _PrimaryThenStandby(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                s1_calls.append(body)
+                if s1_standby["flag"]:
+                    out = json.dumps({"error": "standby", "standby": True}).encode("utf-8")
+                    self.send_response(409)
+                else:
+                    out = json.dumps({
+                        "ok": True, "server_time": now, "sync_interval": 15,
+                        "status_sha": WP.sync_content_hash(st),
+                        "probe_sha": WP.probe_hashes(pr)[0],
+                        "probe_queue_shas": WP.probe_queue_hashes(pr),
+                        "need_full_status": False, "need_full_probe": False,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        class _LegacyFallback(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                s2_calls.append(body)
+                # 模拟部署交接中的旧版服务端（不返回 status_sha/probe_sha）
+                out = json.dumps({"ok": True, "server_time": now, "sync_interval": 15}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, fmt, *args):
+                pass
+        return _PrimaryThenStandby, _LegacyFallback
+
     def test_inc_sync_rotates_and_falls_back_to_full_on_502_or_404(self):
         """#863 同模式回归：增量 sync 锁定 _ack_url 遇到 502/404 时立即轮转并清基线改发全量至健康备入口。"""
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        from labmon.worker import pure as WP
+        from http.server import HTTPServer
 
         now = time.time()
         st = self._status_doc(now)
@@ -3523,6 +3578,47 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         s1_calls: list[dict] = []
         s2_calls: list[dict] = []
         s1_code = {"code": 200}
+
+        _S1, _S2 = self._gateway_handlers(s1_calls, s1_code, now, st, pr, s2_calls)
+
+        srv1 = HTTPServer(("127.0.0.1", 0), _S1)
+        srv2 = HTTPServer(("127.0.0.1", 0), _S2)
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            u1 = f"http://127.0.0.1:{srv1.server_address[1]}"
+            u2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+            ag = LA.LabmonAgent(
+                [u1, u2], "ag-rot", self.agent_tok,
+                data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
+            )
+            ag._probe_spec = {"host": "ag-rot", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(ag._ack_url, u1)
+                self.assertEqual((len(s1_calls), len(s2_calls)), (1, 0))
+
+                # u1 变 502：增量 sync 失败后立即轮转，全量直接发往 u2（不再二次撞 u1）
+                s1_code["code"] = 502
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(len(s1_calls), 2)
+                self.assertEqual(len(s2_calls), 1)
+                self.assertIn("status", s2_calls[0])
+                self.assertIn("probe", s2_calls[0])
+                self.assertEqual(ag.http.current_url(), u2)
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+            srv2.shutdown()
+            srv2.server_close()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
+    def _gateway_handlers(self, s1_calls, s1_code, now, st, pr, s2_calls):
+        from http.server import BaseHTTPRequestHandler
+        from labmon.worker import pure as WP
 
         class _S1(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -3561,41 +3657,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
 
             def log_message(self, *_args):
                 pass
-
-        srv1 = HTTPServer(("127.0.0.1", 0), _S1)
-        srv2 = HTTPServer(("127.0.0.1", 0), _S2)
-        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
-        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
-        t1.start()
-        t2.start()
-        try:
-            u1 = f"http://127.0.0.1:{srv1.server_address[1]}"
-            u2 = f"http://127.0.0.1:{srv2.server_address[1]}"
-            ag = LA.LabmonAgent(
-                [u1, u2], "ag-rot", self.agent_tok,
-                data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
-            )
-            ag._probe_spec = {"host": "ag-rot", "queues": []}
-            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
-                self.assertEqual(ag.sync_once(), (True, 200))
-                self.assertEqual(ag._ack_url, u1)
-                self.assertEqual((len(s1_calls), len(s2_calls)), (1, 0))
-
-                # u1 变 502：增量 sync 失败后立即轮转，全量直接发往 u2（不再二次撞 u1）
-                s1_code["code"] = 502
-                self.assertEqual(ag.sync_once(), (True, 200))
-                self.assertEqual(len(s1_calls), 2)
-                self.assertEqual(len(s2_calls), 1)
-                self.assertIn("status", s2_calls[0])
-                self.assertIn("probe", s2_calls[0])
-                self.assertEqual(ag.http.current_url(), u2)
-        finally:
-            srv1.shutdown()
-            srv1.server_close()
-            srv2.shutdown()
-            srv2.server_close()
-            t1.join(timeout=3)
-            t2.join(timeout=3)
+        return _S1, _S2
 
     @staticmethod
     def _hash_meter(*mods):
@@ -3714,8 +3776,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
 
     def test_ack_binds_to_responding_entry_when_poll_rotates_mid_request(self):
         """#572 审查：Sync 等入口 A 的响应时 Poll 线程把入口轮转到 B，确认基线仍记在 A；下一轮增量体只发 A，B（可能是旧版）收不到残缺增量。"""
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        from labmon.worker import pure as WP
+        from http.server import HTTPServer
 
         now = time.time()
         st = self._status_doc(now)
@@ -3724,6 +3785,38 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         a_calls: list[dict] = []
         b_calls: list[dict] = []
         hook = {"rotate": None}
+
+        _A, _B = self._rotating_handlers(hook, now, st, pr, a_calls, b_calls)
+
+        srv_a, srv_b = HTTPServer(("127.0.0.1", 0), _A), HTTPServer(("127.0.0.1", 0), _B)
+        ths = [threading.Thread(target=s.serve_forever, daemon=True) for s in (srv_a, srv_b)]
+        for th in ths:
+            th.start()
+        try:
+            ua, ub = f"http://127.0.0.1:{srv_a.server_address[1]}", f"http://127.0.0.1:{srv_b.server_address[1]}"
+            ag = LA.LabmonAgent([ua, ub], "ag-inc", self.agent_tok, data_root=self.work_dir.as_posix(),
+                                worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1)
+            ag._probe_spec = {"host": "ag-inc", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                hook["rotate"] = ag.http._rotate
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(ag.http.current_url(), ub)
+                self.assertEqual(ag._ack_url, ua)
+                self.assertEqual(ag.sync_once(), (True, 200))
+            self.assertEqual(len(a_calls), 2)
+            self.assertTrue(a_calls[1].get("status_unchanged"))
+            self.assertTrue(a_calls[1].get("probe_unchanged"))
+            self.assertEqual(b_calls, [])
+        finally:
+            for s in (srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+            for th in ths:
+                th.join(timeout=3)
+
+    def _rotating_handlers(self, hook, now, st, pr, a_calls, b_calls):
+        from http.server import BaseHTTPRequestHandler
+        from labmon.worker import pure as WP
 
         def reply(handler, calls, with_sha):
             n = int(handler.headers.get("Content-Length") or 0)
@@ -3755,32 +3848,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
 
             def log_message(self, fmt, *args):
                 pass
-
-        srv_a, srv_b = HTTPServer(("127.0.0.1", 0), _A), HTTPServer(("127.0.0.1", 0), _B)
-        ths = [threading.Thread(target=s.serve_forever, daemon=True) for s in (srv_a, srv_b)]
-        for th in ths:
-            th.start()
-        try:
-            ua, ub = f"http://127.0.0.1:{srv_a.server_address[1]}", f"http://127.0.0.1:{srv_b.server_address[1]}"
-            ag = LA.LabmonAgent([ua, ub], "ag-inc", self.agent_tok, data_root=self.work_dir.as_posix(),
-                                worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1)
-            ag._probe_spec = {"host": "ag-inc", "queues": []}
-            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
-                hook["rotate"] = ag.http._rotate
-                self.assertEqual(ag.sync_once(), (True, 200))
-                self.assertEqual(ag.http.current_url(), ub)
-                self.assertEqual(ag._ack_url, ua)
-                self.assertEqual(ag.sync_once(), (True, 200))
-            self.assertEqual(len(a_calls), 2)
-            self.assertTrue(a_calls[1].get("status_unchanged"))
-            self.assertTrue(a_calls[1].get("probe_unchanged"))
-            self.assertEqual(b_calls, [])
-        finally:
-            for s in (srv_a, srv_b):
-                s.shutdown()
-                s.server_close()
-            for th in ths:
-                th.join(timeout=3)
+        return _A, _B
 
     def test_externally_rewritten_state_is_reverified(self):
         """#572 审查：状态文件被外部改写（正文变了、摘要字段没变）后，不再信任落盘摘要，按正文重算后要求全量补发。"""
@@ -3884,7 +3952,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertTrue(seen[1][2].get("all_tags"))
 
 
-class TestWindowsAgentInstallAndLog(unittest.TestCase):
+class TestWindowsAgentInstallAndLog(LargeTest):
     """Issue #828：原生 Windows Task Scheduler 无弹窗安装/卸载、跨 labmon update 稳定入口、全平台 --python/--worker-home 透传与 --log-file 轮转。"""
 
     def test_all_platforms_install_passes_python_and_worker_home(self):
@@ -3892,7 +3960,6 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
         import argparse
         import plistlib
         import subprocess
-        import xml.etree.ElementTree as ET
 
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
@@ -3941,38 +4008,45 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertIn('"--python" "python3.11"', unit_txt)
             self.assertNotIn("lma_secret_tok_828", unit_txt)
 
-            # 3. Windows Task Scheduler
-            win_home = d / "win_home"
-            win_local = d / "win_local"
-            win_home.mkdir()
-            win_local.mkdir()
-            captured_xml = []
-
-            def fake_win_run(argv, **kw):
-                if argv[:2] == ["whoami", "/user"]:
-                    return subprocess.CompletedProcess(argv, 0, '"WINPC\\alice","S-1-5-21-1001"\n', "")
-                if argv[:2] == ["schtasks", "/Create"]:
-                    xml_p = argv[argv.index("/XML") + 1]
-                    captured_xml.append(Path(xml_p).read_text(encoding="utf-16"))
-                return subprocess.CompletedProcess(argv, 0, "", "")
-
-            with mock.patch.object(LA.sys, "platform", "win32"), \
-                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
-                self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
-            self.assertEqual(len(captured_xml), 1)
-            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
-            root = ET.fromstring(captured_xml[0])
-            args_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
-            self.assertIn("--worker-home", args_txt)
-            self.assertIn(str(wh), args_txt)
-            self.assertIn("--python", args_txt)
-            self.assertIn(str(py_abs), args_txt)
-            self.assertNotIn("lma_secret_tok_828", captured_xml[0])
+            self._assert_windows_worker_options(d, base_args, wh, py_abs)
 
             # 4. 非法 host_id 拒绝
             with self.assertRaises(ValueError):
                 LA._install_service(argparse.Namespace(**dict(base_args, host="../bad host")))
+
+    def _assert_windows_worker_options(self, d, base_args, wh, py_abs):
+        import argparse
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        # 3. Windows Task Scheduler
+        win_home = d / "win_home"
+        win_local = d / "win_local"
+        win_home.mkdir()
+        win_local.mkdir()
+        captured_xml = []
+
+        def fake_win_run(argv, **kw):
+            if argv[:2] == ["whoami", "/user"]:
+                return subprocess.CompletedProcess(argv, 0, '"WINPC\\alice","S-1-5-21-1001"\n', "")
+            if argv[:2] == ["schtasks", "/Create"]:
+                xml_p = argv[argv.index("/XML") + 1]
+                captured_xml.append(Path(xml_p).read_text(encoding="utf-16"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(LA.sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+            self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
+        self.assertEqual(len(captured_xml), 1)
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        root = ET.fromstring(captured_xml[0])
+        args_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+        self.assertIn("--worker-home", args_txt)
+        self.assertIn(str(wh), args_txt)
+        self.assertIn("--python", args_txt)
+        self.assertIn(str(py_abs), args_txt)
+        self.assertNotIn("lma_secret_tok_828", captured_xml[0])
 
     def test_log_file_when_stderr_none_and_rotation(self):
         """pythonw.exe 无窗启动（sys.stderr is None）通过 --log-file 完整落盘，超上限自动轮转到 .1。"""
@@ -4011,37 +4085,12 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
         """Windows install 默认免提权 AtLogOn、--at-startup S4U、icacls 收紧 ACL、pythonw.exe 优先与回退、XML 全部稳定性配置。"""
         import argparse
         import io
-        import subprocess
         import xml.etree.ElementTree as ET
         from contextlib import redirect_stdout
 
         with tempfile.TemporaryDirectory() as td:
-            d = Path(td).resolve()
-            win_home = d / "home"
-            win_local = d / "local"
-            py_dir = d / "py311"
-            win_home.mkdir()
-            win_local.mkdir()
-            py_dir.mkdir()
-            py_exe = py_dir / "python.exe"
-            pyw_exe = py_dir / "pythonw.exe"
-            py_exe.write_text("", encoding="utf-8")
-            pyw_exe.write_text("", encoding="utf-8")
-            src_script = d / "Downloads" / "labmon_agent.py"
-            src_script.parent.mkdir()
-            src_script.write_text("# standalone agent copy\n", encoding="utf-8")
-
-            calls = []
-            xmls = []
-
-            def fake_run(argv, **kw):
-                calls.append(list(argv))
-                if argv[:2] == ["whoami", "/user"]:
-                    return subprocess.CompletedProcess(argv, 0, '"DESK\\bob","S-1-5-21-999"\n', "")
-                if argv[:2] == ["schtasks", "/Create"]:
-                    xml_p = argv[argv.index("/XML") + 1]
-                    xmls.append(Path(xml_p).read_text(encoding="utf-16"))
-                return subprocess.CompletedProcess(argv, 0, "", "")
+            d, win_home, win_local, py_exe, pyw_exe, src_script = self._windows_install_paths(td)
+            calls, xmls, fake_run = self._capture_task_install()
 
             ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
             args = argparse.Namespace(
@@ -4059,42 +4108,7 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
                     redirect_stdout(buf):
                 self.assertEqual(LA._install_service(args), 0)
 
-            out_txt = buf.getvalue()
-            self.assertIn("--at-startup", out_txt)
-            # 独立单文件应落位稳定 ~/.local/share/labmon/labmon_agent.py
-            stable_agent = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
-            self.assertTrue(stable_agent.is_file())
-            self.assertEqual(stable_agent.read_text(encoding="utf-8"), "# standalone agent copy\n")
-
-            # icacls 收紧 token 文件权限
-            tok_file = win_home / ".config" / "labmon" / "agent-win-pc.token"
-            icacls_calls = [c for c in calls if c and c[0] == "icacls"]
-            self.assertEqual(len(icacls_calls), 1)
-            self.assertEqual(icacls_calls[0], ["icacls", str(tok_file), "/inheritance:r", "/grant:r", "*S-1-5-21-999:(F)"])
-
-            # 校验默认 AtLogOn XML 字段
-            root = ET.fromstring(xmls[-1])
-            self.assertIsNotNone(root.find(".//t:Triggers/t:LogonTrigger", ns))
-            self.assertIsNone(root.find(".//t:Triggers/t:BootTrigger", ns))
-            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:LogonType", namespaces=ns), "InteractiveToken")
-            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:RunLevel", namespaces=ns), "LeastPrivilege")
-            self.assertEqual(root.findtext(".//t:Settings/t:ExecutionTimeLimit", namespaces=ns), "PT0S")
-            self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Count", namespaces=ns), "999")
-            self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Interval", namespaces=ns), "PT1M")
-            self.assertEqual(root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns), "false")
-            self.assertEqual(root.findtext(".//t:Settings/t:StopIfGoingOnBatteries", namespaces=ns), "false")
-            self.assertEqual(root.findtext(".//t:Settings/t:MultipleInstancesPolicy", namespaces=ns), "IgnoreNew")
-            cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
-            arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
-            self.assertEqual(cmd_txt, str(pyw_exe))
-            self.assertNotIn(".vbs", cmd_txt.lower() + arg_txt.lower())
-            self.assertNotIn("wscript", cmd_txt.lower() + arg_txt.lower())
-            self.assertIn(str(stable_agent), arg_txt)
-            self.assertIn("--log-file", arg_txt)
-            self.assertNotIn("lma_win_secret_1", xmls[-1])
-            self.assertIn(["schtasks", "/Run", "/TN", "labmon-agent-win-pc"], calls)
-            # 临时 XML 已清理
-            self.assertEqual(list((win_home / ".local" / "state" / "labmon").glob(".task-*.xml")), [])
+            self._assert_logon_task(buf, win_home, calls, xmls, ns, pyw_exe)
 
             # 场景 2：--at-startup 模式（S4U + BootTrigger + HighestAvailable）且无 pythonw.exe 时回退 python.exe
             pyw_exe.unlink()
@@ -4115,24 +4129,95 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertEqual(root2.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns), str(py_exe))
             self.assertNotIn("--at-startup", buf2.getvalue())
 
-            # 场景 3：LabmonAgent 在 pythonw.exe 下未传 --python 时自动用同目录 python.exe 跑子进程
-            pyw_exe.write_text("", encoding="utf-8")
-            with mock.patch.object(LA.sys, "platform", "win32"), \
-                    mock.patch.object(LA.sys, "executable", str(pyw_exe)), \
-                    mock.patch.object(LA, "_HttpClient", return_value=mock.MagicMock()):
-                self.assertEqual(LA._prefer_console_python(str(pyw_exe)), str(py_exe))
-                ag_auto = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"))
-                self.assertEqual(ag_auto.python_bin, str(py_exe))
-                ag_explicit = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"), python_bin=str(pyw_exe))
-                self.assertEqual(ag_explicit.python_bin, str(pyw_exe))
+            self._assert_console_python(pyw_exe, py_exe, d)
+
+    def _assert_logon_task(self, buf, win_home, calls, xmls, ns, pyw_exe):
+        import xml.etree.ElementTree as ET
+
+        out_txt = buf.getvalue()
+        self.assertIn("--at-startup", out_txt)
+        # 独立单文件应落位稳定 ~/.local/share/labmon/labmon_agent.py
+        stable_agent = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
+        self.assertTrue(stable_agent.is_file())
+        self.assertEqual(stable_agent.read_text(encoding="utf-8"), "# standalone agent copy\n")
+
+        # icacls 收紧 token 文件权限
+        tok_file = win_home / ".config" / "labmon" / "agent-win-pc.token"
+        icacls_calls = [c for c in calls if c and c[0] == "icacls"]
+        self.assertEqual(len(icacls_calls), 1)
+        self.assertEqual(icacls_calls[0], ["icacls", str(tok_file), "/inheritance:r", "/grant:r", "*S-1-5-21-999:(F)"])
+
+        # 校验默认 AtLogOn XML 字段
+        root = ET.fromstring(xmls[-1])
+        self.assertIsNotNone(root.find(".//t:Triggers/t:LogonTrigger", ns))
+        self.assertIsNone(root.find(".//t:Triggers/t:BootTrigger", ns))
+        self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:LogonType", namespaces=ns), "InteractiveToken")
+        self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:RunLevel", namespaces=ns), "LeastPrivilege")
+        self.assertEqual(root.findtext(".//t:Settings/t:ExecutionTimeLimit", namespaces=ns), "PT0S")
+        self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Count", namespaces=ns), "999")
+        self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Interval", namespaces=ns), "PT1M")
+        self.assertEqual(root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns), "false")
+        self.assertEqual(root.findtext(".//t:Settings/t:StopIfGoingOnBatteries", namespaces=ns), "false")
+        self.assertEqual(root.findtext(".//t:Settings/t:MultipleInstancesPolicy", namespaces=ns), "IgnoreNew")
+        cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
+        arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+        self.assertEqual(cmd_txt, str(pyw_exe))
+        self.assertNotIn(".vbs", cmd_txt.lower() + arg_txt.lower())
+        self.assertNotIn("wscript", cmd_txt.lower() + arg_txt.lower())
+        self.assertIn(str(stable_agent), arg_txt)
+        self.assertIn("--log-file", arg_txt)
+        self.assertNotIn("lma_win_secret_1", xmls[-1])
+        self.assertIn(["schtasks", "/Run", "/TN", "labmon-agent-win-pc"], calls)
+        # 临时 XML 已清理
+        self.assertEqual(list((win_home / ".local" / "state" / "labmon").glob(".task-*.xml")), [])
+
+    def _assert_console_python(self, pyw_exe, py_exe, d):
+        # 场景 3：LabmonAgent 在 pythonw.exe 下未传 --python 时自动用同目录 python.exe 跑子进程
+        pyw_exe.write_text("", encoding="utf-8")
+        with mock.patch.object(LA.sys, "platform", "win32"), \
+                mock.patch.object(LA.sys, "executable", str(pyw_exe)), \
+                mock.patch.object(LA, "_HttpClient", return_value=mock.MagicMock()):
+            self.assertEqual(LA._prefer_console_python(str(pyw_exe)), str(py_exe))
+            ag_auto = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"))
+            self.assertEqual(ag_auto.python_bin, str(py_exe))
+            ag_explicit = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"), python_bin=str(pyw_exe))
+            self.assertEqual(ag_explicit.python_bin, str(pyw_exe))
+
+    def _windows_install_paths(self, td):
+        d = Path(td).resolve()
+        win_home = d / "home"
+        win_local = d / "local"
+        py_dir = d / "py311"
+        win_home.mkdir()
+        win_local.mkdir()
+        py_dir.mkdir()
+        py_exe = py_dir / "python.exe"
+        pyw_exe = py_dir / "pythonw.exe"
+        py_exe.write_text("", encoding="utf-8")
+        pyw_exe.write_text("", encoding="utf-8")
+        src_script = d / "Downloads" / "labmon_agent.py"
+        src_script.parent.mkdir()
+        src_script.write_text("# standalone agent copy\n", encoding="utf-8")
+        return d, win_home, win_local, py_exe, pyw_exe, src_script
+
+    def _capture_task_install(self):
+        import subprocess
+
+        calls = []
+        xmls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            if argv[:2] == ["whoami", "/user"]:
+                return subprocess.CompletedProcess(argv, 0, '"DESK\\bob","S-1-5-21-999"\n', "")
+            if argv[:2] == ["schtasks", "/Create"]:
+                xml_p = argv[argv.index("/XML") + 1]
+                xmls.append(Path(xml_p).read_text(encoding="utf-16"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return calls, xmls, fake_run
 
     def test_win_install_dist_launcher_survives_labmon_update_and_matches_dist_resolve_fixed(self):
         """真实上游集成断言：客户端 versions/<commit> 场景生成极薄稳定启动器，与 dist.resolve_fixed 同口径，跨 labmon update 删旧版后照常运行。"""
-        import argparse
-        import shutil
-        import subprocess
-        import sys
-        import xml.etree.ElementTree as ET
         from labmon import dist as DS
 
         with tempfile.TemporaryDirectory() as td:
@@ -4174,79 +4259,92 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertEqual(DS.resolve_fixed(fixed_exe), v1_cmd.resolve())
             self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v1_agent.resolve())
 
-            captured_xml = []
-
-            def fake_run(argv, **kw):
-                if argv[:2] == ["whoami", "/user"]:
-                    return subprocess.CompletedProcess(argv, 0, b'"DESK\\alice","S-1-5-21-555"\r\n', b"")
-                if argv[:2] == ["schtasks", "/Create"]:
-                    captured_xml.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
-                return subprocess.CompletedProcess(argv, 0, b"", b"")
-
-            args = argparse.Namespace(
-                url="https://board.example.com", host="win-upd", token="lma_upd_tok",
-                token_file=None, ca=None, tls_server_name=None,
-                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
-                log_file=None, at_startup=False,
-            )
-            with mock.patch.object(LA.sys, "platform", "win32"), \
-                    mock.patch.object(LA.sys, "executable", str(v1_py)), \
-                    mock.patch.object(LA.sys, "base_prefix", str(base_py_dir)), \
-                    mock.patch.object(LA, "__file__", str(v1_agent)), \
-                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
-                self.assertEqual(LA._install_service(args), 0)
-
-            launcher = dist_root / "agent-launcher-win-upd.py"
-            self.assertTrue(launcher.is_file())
-            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
-            root = ET.fromstring(captured_xml[0])
-            # Command 指向稳定 base_prefix 的 pythonw.exe，绝不指向 versions/1111111；UserId 优先写纯 ASCII SID
-            cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
-            arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
-            self.assertEqual(cmd_txt, str(base_pyw))
-            self.assertNotIn("1111111", cmd_txt + arg_txt)
-            self.assertIn(str(launcher), arg_txt)
-            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-555")
-
+            launcher = self._install_dist_launcher(d, v1_py, base_pyw, v1_agent, win_home, win_local)
             # 模拟 labmon update（原生 .exe + .labmon-target）：切换到 v2 并彻底删除 v1 目录
             target_mark.write_text(f"{v2_cmd}\n", encoding="utf-8")
             shutil.rmtree(v1_dir)
             self.assertEqual(DS.resolve_fixed(fixed_exe), v2_cmd.resolve())
+            self._assert_launcher_after_update(target_mark, v2_cmd, fixed_exe, launcher, v2_agent, win_home)
 
-            # 直接执行极薄稳定启动器：自动动态解析 .labmon-target 并运行 v2，且透传参数
-            r_exec = subprocess.run(
-                [sys.executable, str(launcher), "run", "--host", "win-upd"],
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
-            self.assertIn("VER=v2 ARGS=run --host win-upd", r_exec.stdout)
+    def _install_dist_launcher(self, d, v1_py, base_pyw, v1_agent, win_home, win_local):
+        import argparse
+        import subprocess
+        import xml.etree.ElementTree as ET
 
-            # 2. 兼容历史/回退 bin/labmon.cmd：移除 .exe/.labmon-target 改为 labmon.cmd 仍能解析运行 v2
-            fixed_exe.unlink()
-            target_mark.unlink()
-            fixed_cmd = bin_dir / "labmon.cmd"
-            fixed_cmd.write_text(DS._win_cmd_content(v2_cmd), encoding="utf-8")
-            self.assertEqual(DS.resolve_fixed(fixed_cmd), v2_cmd.resolve())
-            self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v2_agent.resolve())
-            r_cmd = subprocess.run(
-                [sys.executable, str(launcher), "run", "--host", "win-upd"],
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
-            self.assertIn("VER=v2 ARGS=run --host win-upd", r_cmd.stdout)
+        captured_xml = []
 
-            # 3. 固定入口全部丢失时回退到稳定副本 ~/.local/share/labmon/labmon_agent.py
-            fixed_cmd.unlink()
-            fb = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
-            fb.parent.mkdir(parents=True, exist_ok=True)
-            fb.write_text('import sys; print("VER=fallback ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
-            r_fb = subprocess.run(
-                [sys.executable, str(launcher), "run", "--host", "win-upd"],
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
-            self.assertIn("VER=fallback ARGS=run --host win-upd", r_fb.stdout)
+        def fake_run(argv, **kw):
+            if argv[:2] == ["whoami", "/user"]:
+                return subprocess.CompletedProcess(argv, 0, b'"DESK\\alice","S-1-5-21-555"\r\n', b"")
+            if argv[:2] == ["schtasks", "/Create"]:
+                captured_xml.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        args = argparse.Namespace(
+            url="https://board.example.com", host="win-upd", token="lma_upd_tok",
+            token_file=None, ca=None, tls_server_name=None,
+            data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+            log_file=None, at_startup=False,
+        )
+        with mock.patch.object(LA.sys, "platform", "win32"), \
+                mock.patch.object(LA.sys, "executable", str(v1_py)), \
+                mock.patch.object(LA.sys, "base_prefix", str(base_pyw.parent)), \
+                mock.patch.object(LA, "__file__", str(v1_agent)), \
+                mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(LA._install_service(args), 0)
+
+        launcher = win_local / "labmon" / "agent-launcher-win-upd.py"
+        self.assertTrue(launcher.is_file())
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        root = ET.fromstring(captured_xml[0])
+        # Command 指向稳定 base_prefix 的 pythonw.exe，绝不指向 versions/1111111；UserId 优先写纯 ASCII SID
+        cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
+        arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+        self.assertEqual(cmd_txt, str(base_pyw))
+        self.assertNotIn("1111111", cmd_txt + arg_txt)
+        self.assertIn(str(launcher), arg_txt)
+        self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-555")
+        return launcher
+
+    def _assert_launcher_after_update(self, target_mark, v2_cmd, fixed_exe, launcher, v2_agent, win_home):
+        import subprocess
+        from labmon import dist as DS
+
+        bin_dir = fixed_exe.parent
+        # 直接执行极薄稳定启动器：自动动态解析 .labmon-target 并运行 v2，且透传参数
+        r_exec = subprocess.run(
+            [sys.executable, str(launcher), "run", "--host", "win-upd"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+        self.assertIn("VER=v2 ARGS=run --host win-upd", r_exec.stdout)
+
+        # 2. 兼容历史/回退 bin/labmon.cmd：移除 .exe/.labmon-target 改为 labmon.cmd 仍能解析运行 v2
+        fixed_exe.unlink()
+        target_mark.unlink()
+        fixed_cmd = bin_dir / "labmon.cmd"
+        fixed_cmd.write_text(DS._win_cmd_content(v2_cmd), encoding="utf-8")
+        self.assertEqual(DS.resolve_fixed(fixed_cmd), v2_cmd.resolve())
+        self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v2_agent.resolve())
+        r_cmd = subprocess.run(
+            [sys.executable, str(launcher), "run", "--host", "win-upd"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
+        self.assertIn("VER=v2 ARGS=run --host win-upd", r_cmd.stdout)
+
+        # 3. 固定入口全部丢失时回退到稳定副本 ~/.local/share/labmon/labmon_agent.py
+        fixed_cmd.unlink()
+        fb = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
+        fb.parent.mkdir(parents=True, exist_ok=True)
+        fb.write_text('import sys; print("VER=fallback ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
+        r_fb = subprocess.run(
+            [sys.executable, str(launcher), "run", "--host", "win-upd"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        self.assertIn("VER=fallback ARGS=run --host win-upd", r_fb.stdout)
 
     def test_win_current_user_cp936_chinese_name_uses_ascii_sid_without_corruption(self):
         """P2 回归：非 UTF-8 代码页（CP936）含中文用户名时，_win_current_user 完整解码或安全丢弃损坏名，Task XML UserId 优先写纯 ASCII SID。"""
@@ -4316,20 +4414,7 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             win_home.mkdir()
             win_local.mkdir()
 
-            st_dir = win_home / ".local" / "state" / "labmon"
-            st_dir.mkdir(parents=True)
-            pid_file = st_dir / "agent-win-rm.pid"
-            rec_start = 1700000100
-            pid_file.write_text(
-                json.dumps({"pid": 43210, "host": "win-rm", "t": float(rec_start + 1), "proc_start": rec_start}),
-                encoding="utf-8",
-            )
-            tok_file = win_home / ".config" / "labmon" / "agent-win-rm.token"
-            tok_file.parent.mkdir(parents=True)
-            tok_file.write_text("lma_old\n", encoding="utf-8")
-            launcher = win_local / "labmon" / "agent-launcher-win-rm.py"
-            launcher.parent.mkdir(parents=True)
-            launcher.write_text("# launcher\n", encoding="utf-8")
+            pid_file, tok_file, launcher, rec_start = self._prepare_uninstall_files(win_home, win_local)
 
             calls = []
 
@@ -4362,22 +4447,40 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertFalse(pid_file.exists())
             self.assertTrue((data_root / "projects" / "p1" / "keep.txt").is_file(), "卸载绝不能删除实验数据目录")
 
+        self._assert_graceful_stop()
+
+    def _prepare_uninstall_files(self, win_home, win_local):
+        st_dir = win_home / ".local" / "state" / "labmon"
+        st_dir.mkdir(parents=True)
+        pid_file = st_dir / "agent-win-rm.pid"
+        rec_start = 1700000100
+        pid_file.write_text(
+            json.dumps({"pid": 43210, "host": "win-rm", "t": float(rec_start + 1), "proc_start": rec_start}),
+            encoding="utf-8",
+        )
+        tok_file = win_home / ".config" / "labmon" / "agent-win-rm.token"
+        tok_file.parent.mkdir(parents=True)
+        tok_file.write_text("lma_old\n", encoding="utf-8")
+        launcher = win_local / "labmon" / "agent-launcher-win-rm.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("# launcher\n", encoding="utf-8")
+        return pid_file, tok_file, launcher, rec_start
+
+    def _assert_graceful_stop(self):
         # 额外验证 run_forever 在收到匹配当前 PID 的 .stop 信号文件后优雅退出并清理 .pid/.stop
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
             ag = LA.LabmonAgent(["https://board.example.com"], "win-grace", "lma_t", data_root=str(d / "work"), interval=30)
-            ag.sync_once = lambda: (True, 200)
             ag._poll_loop = lambda: None
 
-            def trigger_stop():
-                time.sleep(0.15)
+            def sync_and_request_stop():
+                # 首轮同步时已写入本次启动的 PID，停止信号由真实等待逻辑消费。
                 LA._write_atomic(LA._stop_file_path("win-grace"), json.dumps({"pid": os.getpid(), "t": time.time()}))
+                return True, 200
 
+            ag.sync_once = sync_and_request_stop
             with mock.patch.dict(os.environ, {"HOME": str(d), "USERPROFILE": str(d)}):
-                t = threading.Thread(target=trigger_stop, daemon=True)
-                t.start()
                 rc = ag.run_forever()
-                t.join(timeout=2.0)
                 self.assertEqual(rc, 0)
                 self.assertFalse(os.path.exists(LA._pid_file_path("win-grace")))
                 self.assertFalse(os.path.exists(LA._stop_file_path("win-grace")))
@@ -4503,40 +4606,11 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
 
     def test_http_client_rotates_on_gateway_and_404_and_preserves_401_403(self):
         """#863：多入口遇 404/502/503/504 自动轮转自愈，不因瞬断切到失效副入口永久卡死；401/403 与单入口绝不误轮转或死循环。"""
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-
-        def _start_srv(mode: dict):
-            hits: list[str] = []
-
-            class _H(BaseHTTPRequestHandler):
-                def _handle(self):
-                    hits.append(self.path)
-                    st = mode["status"]
-                    if st == "drop":
-                        self.connection.close()
-                        return
-                    body = json.dumps({"ok": st == 200, "from": mode["tag"], "error": f"status {st}"}).encode("utf-8")
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                do_GET = _handle
-                do_POST = _handle
-
-                def log_message(self, *_args):
-                    pass
-
-            srv = HTTPServer(("127.0.0.1", 0), _H)
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
-            return srv, th, f"http://127.0.0.1:{srv.server_address[1]}", hits
 
         m1 = {"status": 404, "tag": "s1"}
         m2 = {"status": 200, "tag": "s2"}
-        s1, t1, u1, h1 = _start_srv(m1)
-        s2, t2, u2, h2 = _start_srv(m2)
+        s1, t1, u1, h1 = self._start_rotation_server(m1)
+        s2, t2, u2, h2 = self._start_rotation_server(m2)
         try:
             # 1. 多入口主地址返回 404/502/503/504：单次调用即轮转至健康副入口返回 200
             for err_code in (404, 502, 503, 504):
@@ -4567,54 +4641,7 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertEqual(resp2.get("from"), "s1")
             self.assertEqual(hc2.current_url(), u1)
 
-            # 3. 全入口均返回 503：各试一次即返回，绝不死循环
-            h1.clear()
-            h2.clear()
-            m1["status"] = 503
-            m2["status"] = 503
-            hc_all_bad = LA._HttpClient([u1, u2], "lma_test")
-            code_bad, _ = hc_all_bad.request("GET", "/api/agent/poll", timeout=5.0)
-            self.assertEqual(code_bad, 503)
-            self.assertEqual((len(h1), len(h2)), (1, 1))
-
-            # 4. 单入口遇 404/502/503/504：只请求 1 次直接返回，绝不死循环
-            for err_code in (404, 502, 503, 504):
-                h1.clear()
-                m1["status"] = err_code
-                hc_one = LA._HttpClient([u1], "lma_test")
-                code_one, _ = hc_one.request("GET", "/api/agent/poll", timeout=5.0)
-                self.assertEqual(code_one, err_code)
-                self.assertEqual(len(h1), 1)
-
-            # 5. 真鉴权失败 401 / 403：绝不轮转到备用入口，也不误吞错误码
-            for auth_code in (401, 403):
-                h1.clear()
-                h2.clear()
-                m1["status"] = auth_code
-                m2["status"] = 200
-                hc_auth = LA._HttpClient([u1, u2], "lma_test")
-                code_auth, _ = hc_auth.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0)
-                self.assertEqual(code_auth, auth_code)
-                self.assertEqual(len(h1), 1)
-                self.assertEqual(len(h2), 0, f"HTTP {auth_code} 不应轮转到第二个入口")
-
-            # 6. 显式锁定 base_url 时遇 502/404 不轮转
-            h1.clear()
-            h2.clear()
-            m1["status"] = 502
-            m2["status"] = 200
-            hc_pin = LA._HttpClient([u1, u2], "lma_test")
-            code_pin, _ = hc_pin.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0, base_url=u1)
-            self.assertEqual(code_pin, 502)
-            self.assertEqual((len(h1), len(h2)), (1, 0))
-            self.assertEqual(hc_pin.current_url(), u1)
-
-            # 7. Compare-And-Rotate：若指针已由另一线程切到健康入口 u2，旧线程以 failed_base=u1 调用 _rotate 绝不拨回坏入口 u1
-            hc_cas = LA._HttpClient([u1, u2], "lma_test")
-            hc_cas._rotate(u1)
-            self.assertEqual(hc_cas.current_url(), u2)
-            hc_cas._rotate(u1)
-            self.assertEqual(hc_cas.current_url(), u2)
+            self._assert_http_rotation_limits(h1, h2, m1, m2, u1, u2)
         finally:
             s1.shutdown()
             s1.server_close()
@@ -4622,6 +4649,88 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             s2.server_close()
             t1.join(timeout=3)
             t2.join(timeout=3)
+
+    def _start_rotation_server(self, mode: dict):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits: list[str] = []
+
+        class _H(BaseHTTPRequestHandler):
+            def _handle(self):
+                hits.append(self.path)
+                # 先读完请求体，避免测试服务提前关连接让客户端在发送途中失败。
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                st = mode["status"]
+                if st == "drop":
+                    self.connection.close()
+                    return
+                body = json.dumps({"ok": st == 200, "from": mode["tag"], "error": f"status {st}"}).encode("utf-8")
+                self.send_response(st)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, *_args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, th, f"http://127.0.0.1:{srv.server_address[1]}", hits
+
+    def _assert_http_rotation_limits(self, h1, h2, m1, m2, u1, u2):
+        # 3. 全入口均返回 503：各试一次即返回，绝不死循环
+        h1.clear()
+        h2.clear()
+        m1["status"] = 503
+        m2["status"] = 503
+        hc_all_bad = LA._HttpClient([u1, u2], "lma_test")
+        code_bad, _ = hc_all_bad.request("GET", "/api/agent/poll", timeout=5.0)
+        self.assertEqual(code_bad, 503)
+        self.assertEqual((len(h1), len(h2)), (1, 1))
+
+        # 4. 单入口遇 404/502/503/504：只请求 1 次直接返回，绝不死循环
+        for err_code in (404, 502, 503, 504):
+            h1.clear()
+            m1["status"] = err_code
+            hc_one = LA._HttpClient([u1], "lma_test")
+            code_one, _ = hc_one.request("GET", "/api/agent/poll", timeout=5.0)
+            self.assertEqual(code_one, err_code)
+            self.assertEqual(len(h1), 1)
+
+        # 5. 真鉴权失败 401 / 403：绝不轮转到备用入口，也不误吞错误码
+        for auth_code in (401, 403):
+            h1.clear()
+            h2.clear()
+            m1["status"] = auth_code
+            m2["status"] = 200
+            hc_auth = LA._HttpClient([u1, u2], "lma_test")
+            code_auth, _ = hc_auth.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0)
+            self.assertEqual(code_auth, auth_code)
+            self.assertEqual(len(h1), 1)
+            self.assertEqual(len(h2), 0, f"HTTP {auth_code} 不应轮转到第二个入口")
+
+        # 6. 显式锁定 base_url 时遇 502/404 不轮转
+        h1.clear()
+        h2.clear()
+        m1["status"] = 502
+        m2["status"] = 200
+        hc_pin = LA._HttpClient([u1, u2], "lma_test")
+        code_pin, _ = hc_pin.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0, base_url=u1)
+        self.assertEqual(code_pin, 502)
+        self.assertEqual((len(h1), len(h2)), (1, 0))
+        self.assertEqual(hc_pin.current_url(), u1)
+
+        # 7. Compare-And-Rotate：若指针已由另一线程切到健康入口 u2，旧线程以 failed_base=u1 调用 _rotate 绝不拨回坏入口 u1
+        hc_cas = LA._HttpClient([u1, u2], "lma_test")
+        hc_cas._rotate(u1)
+        self.assertEqual(hc_cas.current_url(), u2)
+        hc_cas._rotate(u1)
+        self.assertEqual(hc_cas.current_url(), u2)
 
 
 if __name__ == "__main__":

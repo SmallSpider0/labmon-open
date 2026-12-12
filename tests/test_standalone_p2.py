@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -27,6 +29,7 @@ os.environ.setdefault("LABMON_NO_KEYCHAIN", "1")
 os.environ.setdefault("LABMON_LAN", "off")
 
 from fixtures import add_account, bearer_opener, make_token, worker_module  # noqa: E402
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import disk as DK  # noqa: E402
@@ -56,7 +59,7 @@ def _http_json(opener, method: str, url: str, body: dict | None = None) -> tuple
         return e.code, json.loads(raw) if raw else {}
 
 
-class StandaloneHistAndCrossHostTest(unittest.TestCase):
+class StandaloneHistAndCrossHostTest(LargeTest):
     """独立机历史转送、语义隔离、跨机依赖/成组阻断与 overview.fetch stdin 下发。"""
 
     def test_hist_shared_feeds_estimate_and_isolates_share_deps_disk(self):
@@ -240,7 +243,7 @@ class StandaloneHistAndCrossHostTest(unittest.TestCase):
                 self.assertNotIn("v_back", rows["cpu_s0"])
 
 
-class DiskGateWorkDiskCleanTest(unittest.TestCase):
+class DiskGateWorkDiskCleanTest(MediumTest):
     """本地工作盘 disk_gate、WorkDisk、host_work_disk 可回收、api.disk 与 clean_local 测试。"""
 
     def test_disk_gate_hysteresis_and_place_blocking_without_killing_running(self):
@@ -286,45 +289,48 @@ class DiskGateWorkDiskCleanTest(unittest.TestCase):
             w.disk_events(info_ok, pol_small)
             self.assertFalse(w.disk_gate["on"])
 
-            # 5. place() 的 pre() 在闸门开启时拦截新任务，但不终止在跑任务
-            # 顺便验证 cpu_quota 配置经 apply_cpu_quota 接入 worker 有效容量（无 cgroup 限额与大于配额均受限）
-            info_nocg = {"nproc": 16, "cpu_quota": None}
-            w.apply_cpu_quota(info_nocg, {"cpu_quota": 2.0})
-            self.assertEqual(info_nocg["cpu_quota"], 2.0)
-            info_bigcg = {"nproc": 16, "cpu_quota": 8.0}
-            w.apply_cpu_quota(info_bigcg, {"cpu_quota": 2.0})
-            self.assertEqual(info_bigcg["cpu_quota"], 2.0)
-            w.info = {"nproc": 16, "cpu_quota": 2.0, "mem": {"limit": 64.0, "anon": 1.0, "used": 1.0}, "gpus": []}
-            snap_cq = w.snapshot({})
-            self.assertEqual(snap_cq["cpu_cap"], 2)
-            # 回归：启动环境含 LABMON_CPU_QUOTA=2，看板下发 sched.json 显式清除 cpu_quota: null 后不再回退旧值
-            Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(Path(w.p.sched), json.dumps({"standalone": True, "cpu_quota": None}))
-            with mock.patch.dict(os.environ, {"LABMON_CPU_QUOTA": "2"}):
-                self.assertNotIn("cpu_quota", w.policy())
-            w.disk_gate = {"on": True, "why": "本地盘空间不足：剩 8.0 GiB", "free_gb": 8.0, "stop_gb": 10.0, "recover_gb": 12.0}
-            S = {"now": time.time(), "cards": [], "jobs": [{"name": "already_running", "project": "p1", "gpus": [], "vram": {}, "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False}],
-                 "room": 64.0, "margin": 8.0, "limit": 64.0, "cpu_room": 8.0, "cpu_cap": 8, "tags": {}, "holds": {}, "owner": set(), "who": "对方", "kept": False,
-                 "cut": None, "brief": False, "ext": [], "gp": [], "cpu": 0.0, "gangs": {}, "gholds": {}}
-            req = {"key": "k1", "lane": "k1", "kind": "queue", "project": "p1", "name": "new_job",
-                   "ngpu": 0, "excl": None, "tag": None, "hold": False, "allowed": None, "gpus": None, "dur": 10,
-                   "deps": [], "deps_any": [], "q": {"key": "k1", "par": 1, "gpus": None},
-                   "est": {"vram": 0, "src": "提示值", "ram": 1, "ram_src": "提示值", "cpus": 1, "cpu_src": "提示值"}}
-            got = w.place(req, S)
-            self.assertIsNotNone(got)
-            self.assertIn("本地盘空间不足", got[0])
-            self.assertEqual(len(S["jobs"]), 1)
-            # 回归：磁盘闸门开启时，带 needs= 依赖拷贝的任务也必须先被闸门拦截，绝不启动 stage_bg 拷贝写爆盘
-            src_f = d / "master.bin"
-            src_f.write_bytes(b"m" * 1024)
-            dst_f = local / "cache" / "p1" / "master.bin"
-            req_needs = dict(req, needs=[f"{dst_f}<{src_f}"], cmd="echo hi",
-                             q={"key": "k1", "par": 1, "gpus": None, "root": str(data_root / "projects/p1"), "project": "p1", "env": None})
-            with mock.patch.object(w, "stage_bg", side_effect=AssertionError("disk_gate 开启时不该启动 stage_bg")):
-                got_n = w.place(req_needs, S)
-            self.assertIsNotNone(got_n)
-            self.assertIn("本地盘空间不足", got_n[0])
-            self.assertFalse(dst_f.exists())
+            self._assert_disk_gate_admission(w, d, local, data_root)
+
+    def _assert_disk_gate_admission(self, w, d, local, data_root):
+        # 5. place() 的 pre() 在闸门开启时拦截新任务，但不终止在跑任务
+        # 顺便验证 cpu_quota 配置经 apply_cpu_quota 接入 worker 有效容量（无 cgroup 限额与大于配额均受限）
+        info_nocg = {"nproc": 16, "cpu_quota": None}
+        w.apply_cpu_quota(info_nocg, {"cpu_quota": 2.0})
+        self.assertEqual(info_nocg["cpu_quota"], 2.0)
+        info_bigcg = {"nproc": 16, "cpu_quota": 8.0}
+        w.apply_cpu_quota(info_bigcg, {"cpu_quota": 2.0})
+        self.assertEqual(info_bigcg["cpu_quota"], 2.0)
+        w.info = {"nproc": 16, "cpu_quota": 2.0, "mem": {"limit": 64.0, "anon": 1.0, "used": 1.0}, "gpus": []}
+        snap_cq = w.snapshot({})
+        self.assertEqual(snap_cq["cpu_cap"], 2)
+        # 回归：启动环境含 LABMON_CPU_QUOTA=2，看板下发 sched.json 显式清除 cpu_quota: null 后不再回退旧值
+        Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(Path(w.p.sched), json.dumps({"standalone": True, "cpu_quota": None}))
+        with mock.patch.dict(os.environ, {"LABMON_CPU_QUOTA": "2"}):
+            self.assertNotIn("cpu_quota", w.policy())
+        w.disk_gate = {"on": True, "why": "本地盘空间不足：剩 8.0 GiB", "free_gb": 8.0, "stop_gb": 10.0, "recover_gb": 12.0}
+        S = {"now": time.time(), "cards": [], "jobs": [{"name": "already_running", "project": "p1", "gpus": [], "vram": {}, "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False}],
+             "room": 64.0, "margin": 8.0, "limit": 64.0, "cpu_room": 8.0, "cpu_cap": 8, "tags": {}, "holds": {}, "owner": set(), "who": "对方", "kept": False,
+             "cut": None, "brief": False, "ext": [], "gp": [], "cpu": 0.0, "gangs": {}, "gholds": {}}
+        req = {"key": "k1", "lane": "k1", "kind": "queue", "project": "p1", "name": "new_job",
+               "ngpu": 0, "excl": None, "tag": None, "hold": False, "allowed": None, "gpus": None, "dur": 10,
+               "deps": [], "deps_any": [], "q": {"key": "k1", "par": 1, "gpus": None},
+               "est": {"vram": 0, "src": "提示值", "ram": 1, "ram_src": "提示值", "cpus": 1, "cpu_src": "提示值"}}
+        got = w.place(req, S)
+        self.assertIsNotNone(got)
+        self.assertIn("本地盘空间不足", got[0])
+        self.assertEqual(len(S["jobs"]), 1)
+        # 回归：磁盘闸门开启时，带 needs= 依赖拷贝的任务也必须先被闸门拦截，绝不启动 stage_bg 拷贝写爆盘
+        src_f = d / "master.bin"
+        src_f.write_bytes(b"m" * 1024)
+        dst_f = local / "cache" / "p1" / "master.bin"
+        req_needs = dict(req, needs=[f"{dst_f}<{src_f}"], cmd="echo hi",
+                         q={"key": "k1", "par": 1, "gpus": None, "root": str(data_root / "projects/p1"), "project": "p1", "env": None})
+        with mock.patch.object(w, "stage_bg", side_effect=AssertionError("disk_gate 开启时不该启动 stage_bg")):
+            got_n = w.place(req_needs, S)
+        self.assertIsNotNone(got_n)
+        self.assertIn("本地盘空间不足", got_n[0])
+        self.assertFalse(dst_f.exists())
 
     def test_workdisk_no_symlink_escape_and_reclaimable_and_clean_local(self):
         with tempfile.TemporaryDirectory() as td:
@@ -352,159 +358,168 @@ class DiskGateWorkDiskCleanTest(unittest.TestCase):
                 p.mkdir(parents=True)
                 (p / "tmp.dat").write_bytes(b"x" * 2048)
 
-            m = worker_module(d, LABMON_LOCAL=str(local), LABMON_DATA_ROOT=str(data_root), LABMON_STANDALONE="1")
-            # 1. WorkDisk 不跟随软链，绝不把 outside 2 MiB 计入 proj-a
-            wd = m.WorkDisk("ext-1", str(data_root))
-            now = time.time()
-            pace = m.Pace(1e9)
-            units = wd.lister({str(data_root / "projects")}, pace)
-            self.assertIn(str(proj_a), units)
-            b_pa = wd.scanner(str(proj_a), now, pace)["b"]
-            self.assertLess(b_pa, 100_000)
-            # 1b. WorkDisk.summary(proj_map) 按登记项目 ID 归属（目录名与 --project 不一致时不归到虚构目录名）
-            wd.ix = {
-                "t": now,
-                "units": {
-                    str(data_root / "projects/."): {"b": 4096, "m": now - 20 * 86400, "t": now},
-                    str(data_root / "projects/folder-name/code"): {"b": 3 * m.GIB, "m": now - 20 * 86400, "t": now},
-                },
-            }
-            wk_mapped, _ = wd.summary({str(data_root / "projects/folder-name/code"): "proj-a"})
-            self.assertIn("proj-a", wk_mapped["projects"])
-            self.assertNotIn("folder-name", wk_mapped["projects"])
-            self.assertEqual(wk_mapped["projects"]["proj-a"]["b"], 3 * m.GIB)
-            # projects/. 平层单位绝不能覆盖 projects/folder-name/code，避免整个 projects/ 被标成可回收
-            self.assertEqual(wk_mapped["projects"]["proj-a"]["dir"], "projects/folder-name/code")
-            # host_work_disk 生成可回收路径必须使用真实目录 dir，绝不拿项目 ID 反推成 projects/proj-a
-            e_mapped = {
-                "id": "ext-1", "label": "ext-1", "standalone": True, "data_root": str(data_root),
-                "status": {
-                    "info": {"disk": [{"path": str(data_root), "free": 50.0, "total": 200.0, "kind": "local"}]},
-                    "queues": [], "running": [],
-                    "storage": {"work": wk_mapped, "local": {}, "projects": {str(data_root / "projects/folder-name/code"): "proj-a"}},
-                },
-            }
-            hw_mapped = DK.host_work_disk(e_mapped, CF.host_defaults({"id": "ext-1", "standalone": True, "data_root": str(data_root)}), now)
-            self.assertEqual(hw_mapped["reclaimable"][0]["u"], "projects/folder-name/code")
-            self.assertEqual(hw_mapped["reclaimable"][0]["path"], str(data_root / "projects/folder-name/code"))
+            m, now = self._scan_workdisk(d, local, data_root, proj_a)
+            self._assert_storage_summary(now, data_root)
+            p_obj = self._assert_clean_preview_and_apply(m, cache_a, job_done, job_run, cache_b, proj_a)
+            self._assert_scratch_protection(p_obj, local, m, job_run)
 
-            # 2. host_work_disk 计算 14 天闲置可回收候选 & project_storage / api.disk 区分共享盘与本地工作盘
-            old_t = now - 20 * 86400
-            e = {
-                "id": "ext-1",
-                "label": "ext-1",
-                "standalone": True,
-                "data_root": str(data_root),
-                "status": {
-                    "info": {"disk": [{"path": str(data_root), "free": 15.0, "total": 200.0, "kind": "local"}]},
-                    "disk_gate": {"on": False},
-                    "queues": [{"project": "proj-a", "empty": False}],
-                    "running": [],
-                    "storage": {
-                        "work": {
-                            "root": str(data_root), "b": 5 * DK.GIB, "t": now, "pending": 0,
-                            "projects": {
-                                "proj-a": {"b": 2 * DK.GIB, "d24": 0, "m": now - 60, "top": []},
-                                "proj-old": {"b": 3 * DK.GIB, "d24": 0, "m": old_t, "top": []},
-                            },
-                            "common": {"envs": 0, "datasets": 0, "weights": 0, "labmon": 0, "archive": 0, "tmp": 512 * 1024**2, "other": 0},
+    def _scan_workdisk(self, d, local, data_root, proj_a):
+        m = worker_module(d, LABMON_LOCAL=str(local), LABMON_DATA_ROOT=str(data_root), LABMON_STANDALONE="1")
+        # 1. WorkDisk 不跟随软链，绝不把 outside 2 MiB 计入 proj-a
+        wd = m.WorkDisk("ext-1", str(data_root))
+        now = time.time()
+        pace = m.Pace(1e9)
+        units = wd.lister({str(data_root / "projects")}, pace)
+        self.assertIn(str(proj_a), units)
+        b_pa = wd.scanner(str(proj_a), now, pace)["b"]
+        self.assertLess(b_pa, 100_000)
+        # 1b. WorkDisk.summary(proj_map) 按登记项目 ID 归属（目录名与 --project 不一致时不归到虚构目录名）
+        wd.ix = {
+            "t": now,
+            "units": {
+                str(data_root / "projects/."): {"b": 4096, "m": now - 20 * 86400, "t": now},
+                str(data_root / "projects/folder-name/code"): {"b": 3 * m.GIB, "m": now - 20 * 86400, "t": now},
+            },
+        }
+        wk_mapped, _ = wd.summary({str(data_root / "projects/folder-name/code"): "proj-a"})
+        self.assertIn("proj-a", wk_mapped["projects"])
+        self.assertNotIn("folder-name", wk_mapped["projects"])
+        self.assertEqual(wk_mapped["projects"]["proj-a"]["b"], 3 * m.GIB)
+        # projects/. 平层单位绝不能覆盖 projects/folder-name/code，避免整个 projects/ 被标成可回收
+        self.assertEqual(wk_mapped["projects"]["proj-a"]["dir"], "projects/folder-name/code")
+        # host_work_disk 生成可回收路径必须使用真实目录 dir，绝不拿项目 ID 反推成 projects/proj-a
+        e_mapped = {
+            "id": "ext-1", "label": "ext-1", "standalone": True, "data_root": str(data_root),
+            "status": {
+                "info": {"disk": [{"path": str(data_root), "free": 50.0, "total": 200.0, "kind": "local"}]},
+                "queues": [], "running": [],
+                "storage": {"work": wk_mapped, "local": {}, "projects": {str(data_root / "projects/folder-name/code"): "proj-a"}},
+            },
+        }
+        hw_mapped = DK.host_work_disk(e_mapped, CF.host_defaults({"id": "ext-1", "standalone": True, "data_root": str(data_root)}), now)
+        self.assertEqual(hw_mapped["reclaimable"][0]["u"], "projects/folder-name/code")
+        self.assertEqual(hw_mapped["reclaimable"][0]["path"], str(data_root / "projects/folder-name/code"))
+        return m, now
+
+    def _assert_storage_summary(self, now, data_root):
+        # 2. host_work_disk 计算 14 天闲置可回收候选 & project_storage / api.disk 区分共享盘与本地工作盘
+        old_t = now - 20 * 86400
+        e = {
+            "id": "ext-1",
+            "label": "ext-1",
+            "standalone": True,
+            "data_root": str(data_root),
+            "status": {
+                "info": {"disk": [{"path": str(data_root), "free": 15.0, "total": 200.0, "kind": "local"}]},
+                "disk_gate": {"on": False},
+                "queues": [{"project": "proj-a", "empty": False}],
+                "running": [],
+                "storage": {
+                    "work": {
+                        "root": str(data_root), "b": 5 * DK.GIB, "t": now, "pending": 0,
+                        "projects": {
+                            "proj-a": {"b": 2 * DK.GIB, "d24": 0, "m": now - 60, "top": []},
+                            "proj-old": {"b": 3 * DK.GIB, "d24": 0, "m": old_t, "top": []},
                         },
-                        "local": {"proj-a": {"cache": 512 * 1024**2, "scratch": 0}, "proj-old": {"cache": 512 * 1024**2, "scratch": 0}},
+                        "common": {"envs": 0, "datasets": 0, "weights": 0, "labmon": 0, "archive": 0, "tmp": 512 * 1024**2, "other": 0},
                     },
+                    "local": {"proj-a": {"cache": 512 * 1024**2, "scratch": 0}, "proj-old": {"cache": 512 * 1024**2, "scratch": 0}},
                 },
-            }
-            hcfg = CF.host_defaults({"id": "ext-1", "standalone": True, "data_root": str(data_root), "disk_warn_gb": 20, "disk_stop_gb": 10})
-            hw = DK.host_work_disk(e, hcfg, now)
-            self.assertIsNotNone(hw)
-            self.assertLess(hw["free"] / DK.GIB, hw["warn_gb"])
-            self.assertEqual([x["project"] for x in hw["reclaimable"]], ["proj-old"])
-            self.assertTrue(hw["projects"]["proj-old"]["reclaimable"])
-            self.assertFalse(hw["projects"]["proj-a"]["reclaimable"])
+            },
+        }
+        hcfg = CF.host_defaults({"id": "ext-1", "standalone": True, "data_root": str(data_root), "disk_warn_gb": 20, "disk_stop_gb": 10})
+        hw = DK.host_work_disk(e, hcfg, now)
+        self.assertIsNotNone(hw)
+        self.assertLess(hw["free"] / DK.GIB, hw["warn_gb"])
+        self.assertEqual([x["project"] for x in hw["reclaimable"]], ["proj-old"])
+        self.assertTrue(hw["projects"]["proj-old"]["reclaimable"])
+        self.assertFalse(hw["projects"]["proj-a"]["reclaimable"])
 
-            # 经真实 DK.project_storage 生成 psnap，验证 api.disk 对纯独立机项目不报“共享盘的总量与剩余还没读到”
-            e["work_disk"] = hw
-            psg = DK.project_storage("proj-old", snap={"generated": now, "hosts": [e], "disk": {}})
-            self.assertIn("ext-1", psg["standalone"])
-            psnap = {"storage": psg, "hosts": [{"id": "ext-1", "label": "ext-1", "standalone": True}]}
-            res = A.disk("proj-old", psnap=psnap)
-            self.assertNotIn("共享盘的总量与剩余还没读到", res["out"])
-            self.assertIn("独立主机本地工作盘", res["out"])
-            self.assertIn("可回收", res["out"])
-            self.assertIn("labmon worker clean ext-1", res["out"])
+        # 经真实 DK.project_storage 生成 psnap，验证 api.disk 对纯独立机项目不报“共享盘的总量与剩余还没读到”
+        e["work_disk"] = hw
+        psg = DK.project_storage("proj-old", snap={"generated": now, "hosts": [e], "disk": {}})
+        self.assertIn("ext-1", psg["standalone"])
+        psnap = {"storage": psg, "hosts": [{"id": "ext-1", "label": "ext-1", "standalone": True}]}
+        res = A.disk("proj-old", psnap=psnap)
+        self.assertNotIn("共享盘的总量与剩余还没读到", res["out"])
+        self.assertIn("独立主机本地工作盘", res["out"])
+        self.assertIn("可回收", res["out"])
+        self.assertIn("labmon worker clean ext-1", res["out"])
 
-            # 3. clean_local：默认 dry-run 不删；--yes 仅删指定项目且跳过运行中 scratch，绝不删 projects/
-            p_obj = m.Paths("ext-1")
-            Path(p_obj.status).parent.mkdir(parents=True, exist_ok=True)
-            Path(p_obj.pid).write_text(str(os.getpid()), encoding="utf-8")
-            Path(p_obj.status).write_text(json.dumps({
-                "running": [{"project": "proj-a", "name": "running_job"}],
-            }), encoding="utf-8")
-            import contextlib
-            import io
-            with mock.patch.object(m.clean_local.__globals__["_C"], "alive", return_value=True):
-                buf1 = io.StringIO()
-                with contextlib.redirect_stdout(buf1):
-                    rc_dry = m.clean_local(p_obj, project="proj-a", yes=False)
-                self.assertEqual(rc_dry, 0)
-                self.assertIn("预览模式未删除", buf1.getvalue())
-                self.assertIn("已跳过 1 个在跑任务", buf1.getvalue())
-                self.assertTrue(cache_a.exists())
-                self.assertTrue(job_done.exists())
+    def _assert_clean_preview_and_apply(self, m, cache_a, job_done, job_run, cache_b, proj_a):
+        # 3. clean_local：默认 dry-run 不删；--yes 仅删指定项目且跳过运行中 scratch，绝不删 projects/
+        p_obj = m.Paths("ext-1")
+        Path(p_obj.status).parent.mkdir(parents=True, exist_ok=True)
+        Path(p_obj.pid).write_text(str(os.getpid()), encoding="utf-8")
+        Path(p_obj.status).write_text(json.dumps({
+            "running": [{"project": "proj-a", "name": "running_job"}],
+        }), encoding="utf-8")
+        with mock.patch.object(m.clean_local.__globals__["_C"], "alive", return_value=True):
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                rc_dry = m.clean_local(p_obj, project="proj-a", yes=False)
+            self.assertEqual(rc_dry, 0)
+            self.assertIn("预览模式未删除", buf1.getvalue())
+            self.assertIn("已跳过 1 个在跑任务", buf1.getvalue())
+            self.assertTrue(cache_a.exists())
+            self.assertTrue(job_done.exists())
 
-                buf2 = io.StringIO()
-                with contextlib.redirect_stdout(buf2):
-                    rc_yes = m.clean_local(p_obj, project="proj-a", yes=True)
-                self.assertEqual(rc_yes, 0)
-                self.assertIn("已清理 2 项", buf2.getvalue())
-                self.assertFalse(cache_a.exists())
-                self.assertFalse(job_done.exists())
-                self.assertTrue(job_run.exists())       # 运行中 scratch 受保护
-                self.assertTrue(cache_b.exists())       # 别的项目缓存不受影响
-                self.assertTrue((proj_a / "result.bin").exists())  # projects/ 产物绝对不动
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_yes = m.clean_local(p_obj, project="proj-a", yes=True)
+            self.assertEqual(rc_yes, 0)
+            self.assertIn("已清理 2 项", buf2.getvalue())
+            self.assertFalse(cache_a.exists())
+            self.assertFalse(job_done.exists())
+            self.assertTrue(job_run.exists())       # 运行中 scratch 受保护
+            self.assertTrue(cache_b.exists())       # 别的项目缓存不受影响
+            self.assertTrue((proj_a / "result.bin").exists())  # projects/ 产物绝对不动
+        return p_obj
 
-            # 3b. worker 已停止（pid 文件删除）但任务自身进程仍在跑时，clean --scratch --yes 仍须保护该任务目录
-            Path(p_obj.pid).unlink(missing_ok=True)
-            job_dead = local / "jobs" / "proj-a" / "dead_job"
-            job_dead.mkdir(parents=True, exist_ok=True)
-            (job_dead / "tmp.dat").write_bytes(b"z" * 1024)
-            Path(p_obj.status).write_text(json.dumps({
-                "running": [
-                    {"project": "proj-a", "name": "running_job", "pid": os.getpid()},
-                    {"project": "proj-a", "name": "dead_job", "pid": 999_999_999},
-                ],
-            }), encoding="utf-8")
-            with mock.patch.object(m.clean_local.__globals__["_C"], "alive", return_value=False):
-                buf3 = io.StringIO()
-                with contextlib.redirect_stdout(buf3):
-                    rc_stop = m.clean_local(p_obj, project="proj-a", scratch=True, yes=True)
-                self.assertEqual(rc_stop, 0)
-                self.assertTrue(job_run.exists())       # worker 停止后，仍在跑的任务 scratch 绝不被误删
-                self.assertFalse(job_dead.exists())     # 已退出任务的 scratch 正常清理
+    def _assert_scratch_protection(self, p_obj, local, m, job_run):
+        # 3b. worker 已停止（pid 文件删除）但任务自身进程仍在跑时，clean --scratch --yes 仍须保护该任务目录
+        Path(p_obj.pid).unlink(missing_ok=True)
+        job_dead = local / "jobs" / "proj-a" / "dead_job"
+        job_dead.mkdir(parents=True, exist_ok=True)
+        (job_dead / "tmp.dat").write_bytes(b"z" * 1024)
+        Path(p_obj.status).write_text(json.dumps({
+            "running": [
+                {"project": "proj-a", "name": "running_job", "pid": os.getpid()},
+                {"project": "proj-a", "name": "dead_job", "pid": 999_999_999},
+            ],
+        }), encoding="utf-8")
+        with mock.patch.object(m.clean_local.__globals__["_C"], "alive", return_value=False):
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc_stop = m.clean_local(p_obj, project="proj-a", scratch=True, yes=True)
+            self.assertEqual(rc_stop, 0)
+            self.assertTrue(job_run.exists())       # worker 停止后，仍在跑的任务 scratch 绝不被误删
+            self.assertFalse(job_dead.exists())     # 已退出任务的 scratch 正常清理
 
-            # 3c. 回归：扫描阶段到删除阶段之间任务被新启动（写入 active_scratch.json）→ 锁内复核必须跳过、绝不误删
-            job_racy = local / "jobs" / "proj-a" / "racy_job"
-            job_racy.mkdir(parents=True, exist_ok=True)
-            (job_racy / "live.bin").write_bytes(b"r" * 1024)
-            Path(p_obj.status).write_text(json.dumps({"running": []}), encoding="utf-8")
-            Path(p_obj.active_scratch).unlink(missing_ok=True)
-            orig_scan = m.clean_local.__globals__["_D"].scan_unit
+        # 3c. 回归：扫描阶段到删除阶段之间任务被新启动（写入 active_scratch.json）→ 锁内复核必须跳过、绝不误删
+        job_racy = local / "jobs" / "proj-a" / "racy_job"
+        job_racy.mkdir(parents=True, exist_ok=True)
+        (job_racy / "live.bin").write_bytes(b"r" * 1024)
+        Path(p_obj.status).write_text(json.dumps({"running": []}), encoding="utf-8")
+        Path(p_obj.active_scratch).unlink(missing_ok=True)
+        orig_scan = m.clean_local.__globals__["_D"].scan_unit
 
-            def _scan_and_launch(*args, **kwargs):
-                res = orig_scan(*args, **kwargs)
-                # 模拟扫描期间 Worker.start 放行了 racy_job（写入 active_scratch.json）
-                Path(p_obj.active_scratch).write_text(json.dumps({"proj-a/racy_job": os.getpid()}), encoding="utf-8")
-                return res
+        def _scan_and_launch(*args, **kwargs):
+            res = orig_scan(*args, **kwargs)
+            # 模拟扫描期间 Worker.start 放行了 racy_job（写入 active_scratch.json）
+            Path(p_obj.active_scratch).write_text(json.dumps({"proj-a/racy_job": os.getpid()}), encoding="utf-8")
+            return res
 
-            with mock.patch.object(m.clean_local.__globals__["_D"], "scan_unit", side_effect=_scan_and_launch):
-                buf4 = io.StringIO()
-                with contextlib.redirect_stdout(buf4):
-                    rc_racy = m.clean_local(p_obj, project="proj-a", scratch=True, yes=True)
-                self.assertEqual(rc_racy, 0)
-                self.assertTrue(job_racy.exists())      # 扫描期间新起任务的 scratch 必须受锁内复核保护
-                self.assertTrue((job_racy / "live.bin").exists())
+        with mock.patch.object(m.clean_local.__globals__["_D"], "scan_unit", side_effect=_scan_and_launch):
+            buf4 = io.StringIO()
+            with contextlib.redirect_stdout(buf4):
+                rc_racy = m.clean_local(p_obj, project="proj-a", scratch=True, yes=True)
+            self.assertEqual(rc_racy, 0)
+            self.assertTrue(job_racy.exists())      # 扫描期间新起任务的 scratch 必须受锁内复核保护
+            self.assertTrue((job_racy / "live.bin").exists())
 
 
-class ExternalHostDualEntrySecurityTest(unittest.TestCase):
+class ExternalHostDualEntrySecurityTest(LargeTest):
     """外部主机 REST API + CLI 双入口、零私钥上传与多用户安全防线。"""
 
     def setUp(self):
@@ -590,6 +605,9 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
             EH.add_external({"id": "ext-4", "ssh": "u@203.0.113.14"}, self.amy)
         self.assertEqual(cm.exception.code, 409)
 
+        self._assert_host_isolation_and_removal(r1, priv)
+
+    def _assert_host_isolation_and_removal(self, r1, priv):
         # 5. 他人（bob）完全不可见且不可改删测
         self.assertNotIn("ext-1", U.access(self.bob, {}).allowed)
         self.assertIn("ext-1", U.access(self.amy, {}).allowed)
@@ -678,6 +696,14 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         self.assertIn("cpu_quota", for_host2(h_py2)["sched.json"])
         self.assertIsNone(for_host2(h_py2)["sched.json"]["cpu_quota"])
 
+        self._assert_private_host_ownership()
+
+        # 6. 回归：切换外部主机 data_root 后 overview._SENT 缓存失效，新目录能完整收到 sched.json
+        O._SENT[("ext-py", "sched.json")] = {"standalone": True}
+        EH.edit_external("ext-py", {"data_root": str(self.root / "dr_new")}, self.boss)
+        self.assertNotIn(("ext-py", "sched.json"), O._SENT)
+
+    def _assert_private_host_ownership(self):
         # 5. 回归（#479）：他人个人私有外部主机仅归本人独占管理（管理员 403 硬拦截），管理员本人私有机仍可清空 owner 转为公共机
         EH.add_external({"id": "ext-own", "ssh": "u@203.0.113.91", "owner": "amy"}, self.boss)
         self.assertIn("ext-own", U.access(self.amy, {}).allowed)
@@ -693,11 +719,6 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         EH.add_external({"id": "ext-boss", "ssh": "u@203.0.113.92", "owner": "boss"}, self.boss)
         r_clr = EH.edit_external("ext-boss", {"owner": ""}, self.boss)
         self.assertIsNone(r_clr["host"]["owner"])
-
-        # 6. 回归：切换外部主机 data_root 后 overview._SENT 缓存失效，新目录能完整收到 sched.json
-        O._SENT[("ext-py", "sched.json")] = {"standalone": True}
-        EH.edit_external("ext-py", {"data_root": str(self.root / "dr_new")}, self.boss)
-        self.assertNotIn(("ext-py", "sched.json"), O._SENT)
 
     def test_allow_outside_root_config_permissions_and_cli(self):
         """#422：allow_outside_root 开关在 exthost / api.hosts / CLI 的权限边界与公共主机复位。"""
