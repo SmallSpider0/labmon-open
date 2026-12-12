@@ -100,7 +100,7 @@ class TestRemoteEntries(LargeTest):
             c2 = CR.exec_remote(run, "colab", "launch_check", {"pid": pid, "starttime": res["starttime"], "log": log,
                                                                "inode": c1["inode"], "offset": c1["offset"]})
             self.assertFalse(c2["online"])                    # 增量读：标记只认一次
-            _wait_detached(lambda: not LE._is_target_alive(pid, None), 15.0)
+            _wait_detached(lambda: not LE._is_target_alive(pid, res["starttime"]), 15.0)
             self.assertFalse(CR.exec_remote(run, "colab", "launch_check", {"pid": pid, "starttime": res["starttime"]})["alive"])
             bad = CR.exec_remote(run, "colab", "launch_detached", {"argv": ["run"], "log": log, "client_path": str(Path(td) / "none.py")})
             self.assertIn("远端没有 labmon 客户端", bad["error"])
