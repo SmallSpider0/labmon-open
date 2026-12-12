@@ -15,6 +15,7 @@ import labmon.__main__ as M
 import labmon.collect as CL
 import labmon.config as K
 import labmon.projsync as PS
+from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests import _repo_scan as SCAN
 
 
@@ -74,7 +75,7 @@ def _is_binary_mode(node: ast.Call, is_builtin_open: bool) -> bool:
     return False
 
 
-class TestUtf8EncodingGuard(unittest.TestCase):
+class TestUtf8EncodingGuard(MediumTest):
     """全仓 AST 静态守卫：禁止 labmon/ 下新增未显式指定 encoding 的文本文件读写。"""
 
     def test_labmon_no_unencoded_text_io(self) -> None:
@@ -139,7 +140,7 @@ def _force_gbk_default_encoding():
         yield
 
 
-class TestNonUtf8DefaultLocale(unittest.TestCase):
+class _GbkSamples:
     """在模拟 Windows GBK 默认编码下，验证读取含 UTF-8 中文的 monitor.toml 与 done_when 不会触发 UnicodeDecodeError。"""
 
     SAMPLE_TOML = (
@@ -155,6 +156,8 @@ class TestNonUtf8DefaultLocale(unittest.TestCase):
     )
     SAMPLE_DONE = "# 状态记录：本轮训练完成（中文 UTF-8 内容）\n"
 
+
+class TestNonUtf8DefaultLocale(_GbkSamples, SmallTest):
     def test_sample_triggers_gbk_decode_error_without_utf8(self) -> None:
         """先确认测试夹具本身在裸 GBK 解码下必抛 UnicodeDecodeError，确保回归测试有效。"""
         with self.assertRaises(UnicodeDecodeError):
@@ -162,6 +165,8 @@ class TestNonUtf8DefaultLocale(unittest.TestCase):
         with self.assertRaises(UnicodeDecodeError):
             self.SAMPLE_DONE.encode("utf-8").decode("gbk")
 
+
+class TestGbkProjectSync(_GbkSamples, LargeTest):
     def test_projsync_and_cmd_check_read_utf8_under_gbk_default(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -217,7 +222,7 @@ class TestNonUtf8DefaultLocale(unittest.TestCase):
                 self.assertEqual(snap["groups"][0]["status"], "完成")
 
 
-class TestParseTimeDayEndAndReportAt(unittest.TestCase):
+class TestParseTimeDayEndAndReportAt(SmallTest):
     """验证 parse_time(..., day_end=...) 与 labmon report --at 纯日期解析语义（#854）。"""
 
     def test_parse_time_day_end_true_and_false(self) -> None:

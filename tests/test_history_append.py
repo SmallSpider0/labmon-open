@@ -1,7 +1,6 @@
 """state.append_rows（纯 JSONL 通用追加）与 collect.build() SQLite history 增量追加及定期裁剪测试（#512/#511）。"""
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 import threading
@@ -10,7 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS  # noqa: E402
+from fixtures import Clock, NO_HOSTS, isolated  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import state as ST  # noqa: E402
@@ -30,7 +30,7 @@ def _make_probe(util: float, mem_used: float = 1024, cpu_ns: int = 1_000_000_000
     }
 
 
-class AppendRowsTest(unittest.TestCase):
+class AppendRowsTest(SmallTest):
     def test_empty_rows_does_not_create_file(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "sub" / "history.jsonl"
@@ -117,6 +117,8 @@ class AppendRowsTest(unittest.TestCase):
             self.assertEqual(p_none.stat().st_ino, ino)
             self.assertEqual([r["v"] for r in ST.load_rows(p_none)], ["a", "b"])
 
+
+class ConcurrentAppendTest(MediumTest):
     def test_concurrent_append_rows_no_lost_writes(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "concurrent.jsonl"
@@ -139,26 +141,17 @@ class AppendRowsTest(unittest.TestCase):
             self.assertEqual(len(ST.load_rows(p)), 6 * 10 * 3)
 
 
-class CollectHistoryAppendIntegrationTest(unittest.TestCase):
+class _HistoryFixture:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(
-            os.environ,
-            {
-                "LABMON_STATE": str(self.d / "state"),
-                "LABMON_HOSTS": NO_HOSTS,
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-                "LABMON_LAN": "off",
-            },
-        )
-        self.env.start()
+        self.d = isolated(self, hosts_toml=NO_HOSTS)
 
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+    def _build_at(self, t, cfg, probes, out_dir, glob_snap):
+        # collect.build 直接读模块时钟，仅在本轮采样期间替换，避免影响其它模块。
+        with mock.patch.object(C, "time", Clock(fixed=t)):
+            return C.build(cfg, probes, out_dir, glob_snap=glob_snap)
 
+
+class CollectHistoryAppendIntegrationTest(_HistoryFixture, MediumTest):
     def _load_cfg(self, history_hours: int = 2) -> dict:
         cfg_path = self.d / "monitor.toml"
         cfg_path.write_text(
@@ -197,13 +190,11 @@ label = "主机二"
         }
 
         # 第 1 轮：写入 2 条到 SQLite history 表（不再生成 history.jsonl）
-        with mock.patch.object(C.time, "time", return_value=t0):
-            snap1 = C.build(
-                cfg,
-                {"h1": (_make_probe(40.0, t=t0), None), "h2": (_make_probe(60.0, t=t0), None)},
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap1 = self._build_at(
+            t0, cfg,
+            {"h1": (_make_probe(40.0, t=t0), None), "h2": (_make_probe(60.0, t=t0), None)},
+            out_dir, glob_snap,
+        )
         self.assertFalse(hist_path.exists())
         self.assertTrue(DB.db_path().is_file())
         self.assertEqual(len(DB.read_history("demo-hist")), 2)
@@ -214,37 +205,34 @@ label = "主机二"
 
         # 第 2、3 轮（窗口内）：行数单调递增
         t1 = t0 + 300.0
-        with mock.patch.object(C.time, "time", return_value=t1):
-            snap2 = C.build(
-                cfg,
-                {"h1": (_make_probe(50.0, cpu_ns=2_000_000_000, t=t1), None), "h2": (_make_probe(70.0, cpu_ns=2_000_000_000, t=t1), None)},
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap2 = self._build_at(
+            t1, cfg,
+            {"h1": (_make_probe(50.0, cpu_ns=2_000_000_000, t=t1), None), "h2": (_make_probe(70.0, cpu_ns=2_000_000_000, t=t1), None)},
+            out_dir, glob_snap,
+        )
         self.assertEqual(len(DB.read_history("demo-hist")), 4)
         self.assertEqual(len(snap2["history"]), 4)
         self.assertEqual(snap2["spans"], [[round(t0), round(t1)]])
 
         t2 = t0 + 3600.0
-        with mock.patch.object(C.time, "time", return_value=t2):
-            snap3 = C.build(
-                cfg,
-                {"h1": (_make_probe(80.0, cpu_ns=3_000_000_000, t=t2), None), "h2": (_make_probe(20.0, cpu_ns=3_000_000_000, t=t2), None)},
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap3 = self._build_at(
+            t2, cfg,
+            {"h1": (_make_probe(80.0, cpu_ns=3_000_000_000, t=t2), None), "h2": (_make_probe(20.0, cpu_ns=3_000_000_000, t=t2), None)},
+            out_dir, glob_snap,
+        )
         self.assertEqual(len(DB.read_history("demo-hist")), 6)
         self.assertEqual(len(snap3["history"]), 6)
 
+        self._assert_pruned(cfg, out_dir, glob_snap, t0)
+
+    def _assert_pruned(self, cfg, out_dir, glob_snap, t0):
         # 推进到超过 history_hours(7200s)，触发索引裁剪
         t3 = t0 + 10860.0
-        with mock.patch.object(C.time, "time", return_value=t3):
-            snap4 = C.build(
-                cfg,
-                {"h1": (_make_probe(90.0, cpu_ns=4_000_000_000, t=t3), None), "h2": (_make_probe(10.0, cpu_ns=4_000_000_000, t=t3), None)},
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap4 = self._build_at(
+            t3, cfg,
+            {"h1": (_make_probe(90.0, cpu_ns=4_000_000_000, t=t3), None), "h2": (_make_probe(10.0, cpu_ns=4_000_000_000, t=t3), None)},
+            out_dir, glob_snap,
+        )
         # 裁剪门槛 t3 - 7200 = t0 + 3660，早于该时刻的 t0/t1/t2 共 6 条被裁掉，仅保留本轮 t3 的 2 条
         db_rows = DB.read_history("demo-hist")
         self.assertEqual(len(db_rows), 2)
@@ -277,14 +265,12 @@ returned = "2026-11-01"
         out_dir = self.d / "out_empty"
         hist_path = out_dir / ".labmon" / "history.jsonl"
         t0 = 1700000000.0
-        with mock.patch.object(C.time, "time", return_value=t0):
-            snap = C.build(cfg, {"h-ret": (None, None)}, out_dir, glob_snap={"hosts": [], "pool": {"lists": {}}, "wake": []})
+        snap = self._build_at(t0, cfg, {"h-ret": (None, None)}, out_dir, glob_snap={"hosts": [], "pool": {"lists": {}}, "wake": []})
         self.assertFalse(hist_path.exists())
         self.assertEqual(DB.read_history("demo-empty"), [])
         self.assertEqual(snap["history"], [])
 
-    def test_build_history_debounce_preserves_memory_long_term_cpu_diff_and_ok_flip(self):
-        """Issue #542/#511：高频 build() 按最小间隔防抖落库，ok 翻转立即落库，内存 hist / _long_term / cpu_ns 差分均不受损。"""
+    def _debounce_cfg(self):
         cfg_path = self.d / "monitor_debounce.toml"
         cfg_path.write_text(
             """
@@ -303,36 +289,36 @@ label = "主机二"
 """,
             encoding="utf-8",
         )
-        cfg = CF.load(cfg_path)
+        return CF.load(cfg_path)
+
+    def test_build_history_debounce_preserves_memory_long_term_cpu_diff_and_ok_flip(self):
+        """Issue #542/#511：高频 build() 按最小间隔防抖落库，ok 翻转立即落库，内存 hist / _long_term / cpu_ns 差分均不受损。"""
+        cfg = self._debounce_cfg()
         out_dir = self.d / "out_debounce"
         glob_snap = {"hosts": [], "pool": {"lists": {}}, "wake": []}
         t0 = 1700000000.0
 
         # 第 1 轮 t0：首次采样，两台均落库
-        with mock.patch.object(C.time, "time", return_value=t0):
-            C.build(
-                cfg,
-                {
-                    "h1": (_make_probe(40.0, cpu_ns=10_000_000_000, t=t0), None),
-                    "h2": (_make_probe(50.0, cpu_ns=20_000_000_000, t=t0), None),
-                },
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        self._build_at(
+            t0, cfg,
+            {
+                "h1": (_make_probe(40.0, cpu_ns=10_000_000_000, t=t0), None),
+                "h2": (_make_probe(50.0, cpu_ns=20_000_000_000, t=t0), None),
+            },
+            out_dir, glob_snap,
+        )
         self.assertEqual(len(DB.read_history("demo-debounce")), 2)
 
         # 第 2 轮 t0+10（< 30s 且 ok 状态未变）：不追加写库，但快照内存 hist、cpu 差分与 cpu_hourly 正常计算
         t1 = t0 + 10.0
-        with mock.patch.object(C.time, "time", return_value=t1):
-            snap1 = C.build(
-                cfg,
-                {
-                    "h1": (_make_probe(45.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 20s CPU -> 2.0 核 / 4 核 = 50%
-                    "h2": (_make_probe(55.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 10s CPU -> 1.0 核 / 4 核 = 25%
-                },
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap1 = self._build_at(
+            t1, cfg,
+            {
+                "h1": (_make_probe(45.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 20s CPU -> 2.0 核 / 4 核 = 50%
+                "h2": (_make_probe(55.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 10s CPU -> 1.0 核 / 4 核 = 25%
+            },
+            out_dir, glob_snap,
+        )
         self.assertEqual(len(DB.read_history("demo-debounce")), 2)
         h1_s1 = next(x for x in snap1["hosts"] if x["id"] == "h1")
         self.assertAlmostEqual(h1_s1["cpu"]["used"], 2.0, places=2)
@@ -340,43 +326,41 @@ label = "主机二"
         self.assertTrue(any(r["host"] == "h1" and r["t"] == t1 for r in snap1["history"]))
         self.assertTrue(snap1["cpu_hourly"].get("h1"))
 
+        self._assert_status_flips(cfg, out_dir, glob_snap, t0)
+
+    def _assert_status_flips(self, cfg, out_dir, glob_snap, t0):
         # 第 3 轮 t0+15（< 30s，但 h1 ok 翻转为 False）：h1 立即落库，h2 仍防抖跳过
         t2 = t0 + 15.0
-        with mock.patch.object(C.time, "time", return_value=t2):
-            C.build(
-                cfg,
-                {
-                    "h1": (None, "连接超时"),
-                    "h2": (_make_probe(56.0, cpu_ns=35_000_000_000, t=t2), None),
-                },
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        self._build_at(
+            t2, cfg,
+            {
+                "h1": (None, "连接超时"),
+                "h2": (_make_probe(56.0, cpu_ns=35_000_000_000, t=t2), None),
+            },
+            out_dir, glob_snap,
+        )
         rows2 = DB.read_history("demo-debounce")
         self.assertEqual(len(rows2), 3)
         self.assertEqual((rows2[-1]["host"], rows2[-1]["ok"], rows2[-1]["t"]), ("h1", False, t2))
 
         # 第 4 轮 t0+35（h2 距上次落库 t0 已满 35s >= 30s；h1 ok 翻转回 True）：两台均落库且 h2 cpu_ns 差分以 t0 为基准
         t3 = t0 + 35.0
-        with mock.patch.object(C.time, "time", return_value=t3):
-            snap3 = C.build(
-                cfg,
-                {
-                    "h1": (_make_probe(42.0, cpu_ns=45_000_000_000, t=t3), None),
-                    "h2": (_make_probe(52.0, cpu_ns=55_000_000_000, t=t3), None),  # 35s 增量 35s CPU -> 1.0 核
-                },
-                out_dir,
-                glob_snap=glob_snap,
-            )
+        snap3 = self._build_at(
+            t3, cfg,
+            {
+                "h1": (_make_probe(42.0, cpu_ns=45_000_000_000, t=t3), None),
+                "h2": (_make_probe(52.0, cpu_ns=55_000_000_000, t=t3), None),  # 35s 增量 35s CPU -> 1.0 核
+            },
+            out_dir, glob_snap,
+        )
         rows3 = DB.read_history("demo-debounce")
         self.assertEqual(len(rows3), 5)
         h2_s3 = next(x for x in snap3["hosts"] if x["id"] == "h2")
         self.assertAlmostEqual(h2_s3["cpu"]["used"], 1.0, places=2)
 
-    def test_build_compacts_overdense_history_preserving_fidelity_gpu_idle_and_cpu_diff(self):
-        """Issue #542/#511：存量超密 history.jsonl 首轮自动迁入 SQLite 并保真压实，不破坏 24h 曲线、ok 翻转、gpu_idle 告警与 cpu_ns 差分，次轮不重压。"""
-        import json as _json
 
+class DenseHistoryTest(_HistoryFixture, LargeTest):
+    def _compact_cfg(self):
         cfg_path = self.d / "monitor_compact.toml"
         cfg_path.write_text(
             """
@@ -401,13 +385,14 @@ jobs = "q.txt"
 """,
             encoding="utf-8",
         )
-        cfg = CF.load(cfg_path)
-        out_dir = self.d / "out_compact"
+        return CF.load(cfg_path)
+
+    def _seed_dense_history(self, out_dir, t_now):
+        import json
         sd = out_dir / ".labmon"
         sd.mkdir(parents=True, exist_ok=True)
         hist_path = sd / "history.jsonl"
 
-        t_now = 1700086400.0
         # 写入旧版 24h 内高密 history.jsonl（每 10 秒 1 条，共 2 * 8640 = 17280 行），含 ok 翻转点与完整 cpu_ns
         flip_t_down = t_now - 3600.0
         flip_t_up = t_now - 3540.0
@@ -427,10 +412,12 @@ jobs = "q.txt"
                 "cpu_ns": (idx + 1) * 5_000_000_000, "cpu_quota": 4.0, "cpu_pct": 12.5,
                 "ram": 512 * 1024 * 1024, "disk": {"/data": 200.0},
             }
-            lines.append(_json.dumps(r1, ensure_ascii=False) + "\n")
-            lines.append(_json.dumps(r2, ensure_ascii=False) + "\n")
+            lines.append(json.dumps(r1, ensure_ascii=False) + "\n")
+            lines.append(json.dumps(r2, ensure_ascii=False) + "\n")
         hist_path.write_text("".join(lines), encoding="utf-8")
+        return hist_path, flip_t_down, flip_t_up
 
+    def _compact_probes(self, t_now):
         # 准备本轮探针：h2 有一条未完成要卡任务且持续低利用率，验证压实后 gpu_idle 告警照常触发
         p_h1 = _make_probe(60.0, cpu_ns=8642 * 10_000_000_000, t=t_now)
         p_h2 = _make_probe(1.0, cpu_ns=8642 * 5_000_000_000, t=t_now)
@@ -450,9 +437,16 @@ jobs = "q.txt"
             ],
             "pool": {"lists": {}}, "wake": [],
         }
+        return p_h1, p_h2, glob_snap
 
-        with mock.patch.object(C.time, "time", return_value=t_now):
-            snap1 = C.build(cfg, {"h1": (p_h1, None), "h2": (p_h2, None)}, out_dir, glob_snap=glob_snap)
+    def test_build_compacts_overdense_history_preserving_fidelity_gpu_idle_and_cpu_diff(self):
+        """Issue #542/#511：存量超密 history.jsonl 首轮自动迁入 SQLite 并保真压实，不破坏 24h 曲线、ok 翻转、gpu_idle 告警与 cpu_ns 差分，次轮不重压。"""
+        cfg = self._compact_cfg()
+        t_now = 1700086400.0
+        out_dir = self.d / "out_compact"
+        hist_path, flip_t_down, flip_t_up = self._seed_dense_history(out_dir, t_now)
+        p_h1, p_h2, glob_snap = self._compact_probes(t_now)
+        snap1 = self._build_at(t_now, cfg, {"h1": (p_h1, None), "h2": (p_h2, None)}, out_dir, glob_snap=glob_snap)
 
         # 旧 history.jsonl 已自动迁入 SQLite 并归档为 .migrated
         self.assertFalse(hist_path.exists())
@@ -480,9 +474,8 @@ jobs = "q.txt"
         p_h1_n = _make_probe(65.0, cpu_ns=8642 * 10_000_000_000 + 240_000_000_000, t=t_next)  # 120s 增 240s -> 2.0 核
         p_h2_n = _make_probe(1.0, cpu_ns=8642 * 5_000_000_000 + 60_000_000_000, t=t_next)     # 120s 增 60s -> 0.5 核
         p_h2_n["queues"] = p_h2["queues"]
-        with mock.patch.object(DB, "replace_history", wraps=DB.replace_history) as spy_rep, \
-             mock.patch.object(C.time, "time", return_value=t_next):
-            snap2 = C.build(cfg, {"h1": (p_h1_n, None), "h2": (p_h2_n, None)}, out_dir, glob_snap=glob_snap)
+        with mock.patch.object(DB, "replace_history", wraps=DB.replace_history) as spy_rep:
+            snap2 = self._build_at(t_next, cfg, {"h1": (p_h1_n, None), "h2": (p_h2_n, None)}, out_dir, glob_snap=glob_snap)
         self.assertEqual(spy_rep.call_count, 0)
         rows_next = DB.read_history("demo-compact")
         # 新采样点落库，且超 24h 的旧点已由索引实时裁剪
@@ -495,6 +488,8 @@ jobs = "q.txt"
         self.assertAlmostEqual(h1_s2["cpu"]["used"], 2.0, places=2)
         self.assertAlmostEqual(h2_s2["cpu"]["used"], 0.5, places=2)
 
+
+class HistoryUsageAndIdleTest(_HistoryFixture, MediumTest):
     def test_gpu_mine_and_attempts_query_sqlite_usage_index(self):
         """Issue #542/#511：gpu_mine() 与 _attempts() 经 SQLite usage 复合索引查询，追加后立即可见。"""
         t_now = 1700086400.0
@@ -523,8 +518,7 @@ jobs = "q.txt"
         self.assertEqual(gm3["n"], 3)
         self.assertEqual(len(att3), 2)
 
-    def test_debounce_and_compact_preserve_gpu_active_samples_preventing_false_gpu_idle(self):
-        """PR #543 Codex P2-1 回归：防抖与压实均保留跨过 gpu_idle_util 阈值的活跃样本，不误报 gpu_idle。"""
+    def _idle_pulse_cfg(self):
         cfg_path = self.d / "monitor_idle_pulse.toml"
         cfg_path.write_text(
             """
@@ -549,7 +543,11 @@ jobs = "q.txt"
 """,
             encoding="utf-8",
         )
-        cfg = CF.load(cfg_path)
+        return CF.load(cfg_path)
+
+    def test_debounce_and_compact_preserve_gpu_active_samples_preventing_false_gpu_idle(self):
+        """PR #543 Codex P2-1 回归：防抖与压实均保留跨过 gpu_idle_util 阈值的活跃样本，不误报 gpu_idle。"""
+        cfg = self._idle_pulse_cfg()
         out_dir = self.d / "out_idle_pulse"
         sd = out_dir / ".labmon"
         sd.mkdir(parents=True, exist_ok=True)
@@ -578,16 +576,14 @@ jobs = "q.txt"
 
         # 第 1 轮（最后落库后第 10s，不足 30s 防抖门槛）：采到 100% 利用率 -> 跨阈值必须落库，且不报 gpu_idle
         t1 = t0 + 10.0
-        with mock.patch.object(C.time, "time", return_value=t1):
-            snap1 = C.build(cfg, {"h1": (_probe_with_job(100.0, t1), None)}, out_dir, glob_snap=glob_snap)
+        snap1 = self._build_at(t1, cfg, {"h1": (_probe_with_job(100.0, t1), None)}, out_dir, glob_snap=glob_snap)
         self.assertFalse(any(a["key"].startswith("gpu_idle:") for a in snap1["alerts"]), snap1["alerts"])
         db_rows = DB.read_history("demo-idle-pulse")
         self.assertTrue(any(r["t"] == t1 and r.get("util") == [100.0] for r in db_rows), "跨阈值活跃样本必须落库")
 
         # 第 2 轮（第 20s）：采到 0% 利用率 -> 从 SQLite 读回仍可见 10s 前的 100% 活跃点，绝不误报 gpu_idle
         t2 = t0 + 20.0
-        with mock.patch.object(C.time, "time", return_value=t2):
-            snap2 = C.build(cfg, {"h1": (_probe_with_job(0.0, t2), None)}, out_dir, glob_snap=glob_snap)
+        snap2 = self._build_at(t2, cfg, {"h1": (_probe_with_job(0.0, t2), None)}, out_dir, glob_snap=glob_snap)
         self.assertFalse(any(a["key"].startswith("gpu_idle:") for a in snap2["alerts"]), snap2["alerts"])
 
         # 同时验证 _compact_history_rows：同 60s 桶内先活跃（100%）后空转（0%），压实必须保留该桶的活跃样本

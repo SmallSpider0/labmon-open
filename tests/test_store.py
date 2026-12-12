@@ -60,33 +60,27 @@ def _explain(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> str:
     return " | ".join(str(r[3]) for r in rows)
 
 
-class _IsolatedStoreCase(unittest.TestCase):
+class _IsolatedStoreCase:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
+        # 保留严格的目录清理，Windows 上 SQLite 句柄泄漏应直接报错。
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.hosts_file = self.d / "hosts.toml"
         self.hosts_file.write_text(
             '[[hosts]]\nid = "h1"\nlabel = "主机一"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
             '[[hosts]]\nid = "h2"\nlabel = "主机二"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n',
             encoding="utf-8",
         )
-        self._env = mock.patch.dict(os.environ, {
+        self.enterContext(mock.patch.dict(os.environ, {
             "LABMON_STATE": str(self.d / "state"),
             "LABMON_HOSTS": str(self.hosts_file),
             "LABMON_NO_NOTIFY": "1",
             "LABMON_NO_KEYCHAIN": "1",
             "LABMON_LAN": "off",
-        })
-        self._env.start()
-
-    def tearDown(self):
-        DB.close_all()
-        self._env.stop()
-        # 严检 Windows 环境下 SQLite 连接已彻底关闭，零句柄残留可干净清理临时目录
-        self.tmp.cleanup()
+        }))
+        self.addCleanup(DB.close_all)
 
 
-class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase):
+class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase, MediumTest):
     """Schema、WAL 模式、复合索引命中（EXPLAIN QUERY PLAN）与空目录零建库。"""
 
     def test_empty_state_does_not_create_db_and_stats_clean(self):
@@ -192,7 +186,7 @@ def _schema_state(path):
         return version[0] if version else None, bool(table)
 
 
-class SchemaUpgradeTest(SmallTest):
+class SchemaUpgradeTest(MediumTest):
     def setUp(self):
         self.tmp = fixtures.isolated(self)
         self.path = DB.db_path()
@@ -418,7 +412,7 @@ class SchemaUpgradeTest(SmallTest):
         self.assertEqual(DB.records_sig()[-2:], (1, 1))
 
 
-class WriteTransactionTest(SmallTest):
+class WriteTransactionTest(MediumTest):
     def setUp(self):
         fixtures.isolated(self)
         self.path = DB.db_path()
@@ -728,7 +722,7 @@ class SchemaProcessTest(LargeTest):
                     worker.join()
 
 
-class StoreMigrationTest(_IsolatedStoreCase):
+class StoreMigrationTest(_IsolatedStoreCase, MediumTest):
     """一次性历史 JSONL 自动无损迁移、坏行容忍、崩溃幂等与 .migrated 回退副本。"""
 
     def test_migrate_all_four_tables_lossless_with_broken_lines_and_idempotency(self):
@@ -788,6 +782,9 @@ class StoreMigrationTest(_IsolatedStoreCase):
         # 幂等复跑：再次调用返回 0
         self.assertEqual(DB.migrate_all(), {"events": 0, "hostlog": 0, "usage": 0, "history": 0})
 
+        self._assert_resume_before_rename(ev_file)
+
+    def _assert_resume_before_rename(self, ev_file):
         # 崩溃恢复幂等模拟：假设事务已 COMMIT 但进程在 rename 前崩溃（原文件仍留在原位、同 sig）
         mig_ev = Path(str(ev_file) + ".migrated")
         ev_file.write_bytes(mig_ev.read_bytes())
@@ -803,7 +800,7 @@ class StoreMigrationTest(_IsolatedStoreCase):
         self.assertEqual(DB.stats()["rows"]["events"], 3)
 
 
-class StoreConcurrencyAndDedupTest(_IsolatedStoreCase):
+class StoreConcurrencyAndDedupTest(_IsolatedStoreCase, MediumTest):
     """WAL 多线程高并发读写无 SQLITE_BUSY、无丢写、唯一键防重与原子 replace_keys。"""
 
     def test_concurrent_wal_reads_and_writes_no_busy_no_loss(self):
@@ -875,7 +872,7 @@ class StoreConcurrencyAndDedupTest(_IsolatedStoreCase):
         self.assertEqual((rows[0]["st"], rows[0]["rc"]), ("done", "0"))
 
 
-class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
+class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase, MediumTest):
     """流式 2 路归并、occupancy 批量索引查询与多用户双序（admin->user / user->admin）防串缓存真实集成。"""
 
     def test_streaming_merge_tiebreak_and_early_stop(self):
@@ -1011,6 +1008,9 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
             spy_qu.assert_called_once()
             self.assertEqual(spy_qu.call_args.kwargs.get("projects"), ["pa"])
 
+        self._assert_move_blocked(snap)
+
+    def _assert_move_blocked(self, snap):
         # 未完成依赖必须仍被 --before 护栏 400 拦截
         def fake_remote_blocked(hid, home, op, spec, *, ssh_fn=None, who=None):
             if op == "queue_extract":
@@ -1075,7 +1075,7 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
         self.assertEqual([e["msg"] for e in RC.records()], ["活库原数据"])
 
 
-class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
+class StoreOnlineBackupRestoreTest(_IsolatedStoreCase, LargeTest):
     """sqlite3.backup() 在线一致性冷备、坏库拦截与旧版纯 JSONL 冷备恢复自动迁移。"""
 
     def test_online_backup_during_concurrent_wal_writes_and_restore(self):
@@ -1088,7 +1088,13 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
         ST.state_dir().mkdir(parents=True, exist_ok=True)
         (ST.state_dir() / "events.jsonl.migrated").write_text('{"t": 1}\n', encoding="utf-8")
 
-        # 后台线程持续 WAL 写入，同时前台并发打包在线冷备
+        arc = self._backup_while_writing(now)
+        self._assert_backup_contents(arc)
+        self._assert_restored(arc)
+
+    def _backup_while_writing(self, now):
+        # 首条写入提交后才开始备份，写线程持续运行到打包完成。
+        committed = threading.Event()
         stop_w = threading.Event()
         write_errs: list[Exception] = []
 
@@ -1098,14 +1104,15 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
                 while not stop_w.is_set():
                     RC.log_events([{"kind": "lease", "host": "h1", "msg": f"并发写-{i}"}], t=now + i)
                     i += 1
-                    time.sleep(0.002)
+                    if i == 1:
+                        committed.set()
             except Exception as exc:  # noqa: BLE001
                 write_errs.append(exc)
 
         wt = threading.Thread(target=spam_writer)
         wt.start()
         try:
-            time.sleep(0.02)
+            self.assertTrue(committed.wait(5), f"未完成首次并发写入：{write_errs}")
             arc = self.d / "online_backup.tar.gz"
             BK.make(arc)
         finally:
@@ -1113,6 +1120,9 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
             wt.join()
         self.assertEqual(write_errs, [])
 
+        return arc
+
+    def _assert_backup_contents(self, arc):
         # 检查 tar 内容：含 state/labmon.db，绝不含 -wal/-shm/*.migrated；manifest 带 storage="sqlite-wal"
         with tarfile.open(arc, "r:gz") as tf:
             names = tf.getnames()
@@ -1131,6 +1141,7 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
             finally:
                 conn.close()
 
+    def _assert_restored(self, arc):
         # 恢复到全新目录，验证四表完整恢复且恢复后为 WAL 模式
         with tempfile.TemporaryDirectory() as td2:
             d2 = Path(td2)
@@ -1141,6 +1152,7 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
                     self.assertTrue(DB.db_path().is_file())
                     self.assertEqual(DB.stats()["journal_mode"], "wal")
                     self.assertTrue(any(e["msg"] == "初始事件" for e in RC.records()))
+                    self.assertTrue(any(e["msg"] == "并发写-0" for e in RC.records()))
                     self.assertTrue(any(e["msg"] == "初始hostlog" for e in RC.records(host="h1")))
                     self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["j0"])
                     self.assertEqual(DB.read_history("p1")[0]["util"], [42.0])
@@ -1239,7 +1251,7 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
                     DB.close_all()
 
 
-class StorePoolPerf639Test(_IsolatedStoreCase):
+class StorePoolPerf639Test(_IsolatedStoreCase, MediumTest):
     """#639：按库常驻连接（不再每次读写开关连接、最后一个连接关闭时 checkpoint + fsync），换库与 close_all 关净，多线程共用。"""
 
     def _wal(self) -> Path:
@@ -1314,7 +1326,7 @@ class StorePoolPerf639Test(_IsolatedStoreCase):
         self.assertEqual(DB.stats()["rows"]["hostlog"], 8 * 25)
 
 
-class StoreRecentBatch639Test(_IsolatedStoreCase):
+class StoreRecentBatch639Test(_IsolatedStoreCase, MediumTest):
     """#639：worker 每轮带回的事件、用量绝大多数上一轮写过，跳过不再编码与插入，结果与每次都插一遍（INSERT OR IGNORE）相同。"""
 
     def test_repeat_hostlog_batch_encodes_only_new_events(self):
@@ -1393,7 +1405,7 @@ class _Rec(dict):
         return super().values()
 
 
-class RecordCats639Test(_IsolatedStoreCase):
+class RecordCats639Test(_IsolatedStoreCase, MediumTest):
     """#639：记录页分类计数按投影增量累加，与逐行扫一遍逐类相同；只解析新行与行数变了的那几天。"""
 
     EVENTS = [
@@ -1478,7 +1490,7 @@ class RecordCats639Test(_IsolatedStoreCase):
         self.assertEqual(sum(parsed), 1)                   # 只解析这一条新行
 
 
-class ProjectEvents639Test(_IsolatedStoreCase):
+class ProjectEvents639Test(_IsolatedStoreCase, MediumTest):
     """#639：项目页事件在 SQL 里先筛掉别的项目与报告；窗口前只按 (kind, t) 索引取要带过来的几类。"""
 
     def test_hostlog_carry_and_prefilter(self):
@@ -1506,7 +1518,7 @@ class ProjectEvents639Test(_IsolatedStoreCase):
             conn.close()
 
 
-class StorePy38CompatTest(unittest.TestCase):
+class StorePy38CompatTest(SmallTest):
     """Python 3.8 兼容红线：worker-py38 编译目标与 state.py 零顶层依赖 store.py。"""
 
     def test_worker_py38_targets_parse_and_state_does_not_import_store(self):

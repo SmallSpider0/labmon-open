@@ -16,22 +16,21 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import WORKER, gate, register, release, skip_on_windows, worker_env  # noqa: E402
-os.environ["LABMON_LAN"] = "on"                       # 本机主机不经 ssh：别判成不在内网
+from fixtures import WORKER, gate, isolated, register, release, skip_on_windows, worker_env  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
+from tests.worker.helpers import wait_until  # noqa: E402
 
 from labmon import collect as C  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import STALE_S, load  # noqa: E402
-from labmon.state import load_rows, state_dir  # noqa: E402
+from labmon.state import state_dir  # noqa: E402
 from labmon.serve import Overview, Project  # noqa: E402
 
 NUM = (int, float)
@@ -48,18 +47,14 @@ def text_times(x, path="") -> list[str]:
 
 
 @skip_on_windows("依赖 POSIX bash 任务与 os.killpg 进程组信号")
-class ContractTest(unittest.TestCase):
+class ContractTest(LargeTest):
     """两个项目各一条队列：pa 的 a0（不用卡）跑完、a1 等卡，pb 的 b1 占着卡在跑；卡只放得下一个 30 GiB 的任务。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
+        self.d = isolated(self, lan="on", reset_overview=True).resolve()
         self.env = worker_env(self.d)
         self.home = self.d / "home" / "hosts" / "t"
         (self.d / "hosts.toml").write_text(f'[[hosts]]\nid = "t"\nworker_home = "{self.d / "home"}"\n')
-        self.old = {k: os.environ.get(k) for k in ("LABMON_HOSTS", "LABMON_STATE")}
-        os.environ.update(LABMON_HOSTS=str(self.d / "hosts.toml"), LABMON_STATE=str(self.d / "state"))
-        O._SENT.clear()
         # 第一轮 a0（不用卡）与 b1 一起放行，a0 立刻跑完；第二轮 a1 要的显存 b1 占着：等。看板读的那几秒 worker 被 SIGSTOP 冻住、状态不变，
         # b1 停在闸门上一直跑着（不靠它睡得久：CI 慢时会在看板读完之前跑完）
         self.roots = {"pa": self.queue("pa", ["a0|true   # gpus=0 est_min=1", "a1|sleep 0.5   # vram=30 est_min=1"]),
@@ -74,9 +69,6 @@ class ContractTest(unittest.TestCase):
             pass
         self.worker.terminate()
         self.worker.wait()
-        for k, v in self.old.items():
-            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
-        self.tmp.cleanup()
 
     def queue(self, pid, lines):
         root = self.d / pid
@@ -102,14 +94,6 @@ class ContractTest(unittest.TestCase):
         except (OSError, ValueError):
             return {}
 
-    def until(self, cond, timeout=20):
-        t = time.time()
-        while time.time() - t < timeout:
-            if cond():
-                return
-            time.sleep(0.1)
-        self.fail("等待超时")
-
     def chain(self):
         """看板读一遍：项目看板各采集一次 → 工作台采集（含 sched_view、occupancy）；返回 (各项目快照, proj_info, 工作台快照)。"""
         snaps = {pid: C.collect(load(cfg)) for pid, cfg in self.cfgs.items()}
@@ -129,7 +113,7 @@ class ContractTest(unittest.TestCase):
 
     def test_fields_flow_through(self):
         ready = lambda s: s.get("running") and s.get("waiting") and (self.home / "usage.jsonl").exists()   # noqa: E731
-        self.until(lambda: ready(self.status()))
+        self.assertTrue(wait_until(lambda: ready(self.status()), timeout=20), "未同时观察到运行、等卡和用量记录")
         os.kill(self.worker.pid, signal.SIGSTOP)              # 冻住 worker：读的这几秒状态不变（任务进程照跑）
         try:
             st0 = self.status()
@@ -139,6 +123,14 @@ class ContractTest(unittest.TestCase):
         run, wait = st0["running"][0], st0["waiting"][0]
         self.assertEqual({run["project"], wait["project"]}, {"pa", "pb"})
 
+        w = self._assert_host(snap, run, wait)
+        self._assert_plan(snap, run, wait, w)
+        self._assert_schedule(snap, run, wait)
+        self._assert_projects(snaps, info, snap, run, wait, w)
+        self._assert_pages()
+        self._assert_finished(run, wait)
+
+    def _assert_host(self, snap, run, wait):
         # ---- 工作台快照里这台主机：worker 写的字段原样到页面，项目 id 就是登记的 ----
         h = snap["hosts"][0]
         self.assertEqual((h["id"], h["worker_up"], h["status_error"], h["error"]), ("t", True, None, None))
@@ -184,6 +176,10 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(set(st["storage"]), {"t", "local", "own", "wrote", "projects"})                  # 本地盘（LocalDisk.summary）：测不准时只扫 labmon 目录，wrote 为 None
         self.assertIsNone(st["storage"]["wrote"])
         self.assertEqual(text_times(st) + text_times(d), [])                                              # 状态里没有文字时刻
+        return w
+
+    def _assert_plan(self, snap, run, wait, w):
+        st = snap["hosts"][0]["status"]
         # 队列与推演：lanes 带 root / queue / project，jobs 的 t0 / t1 是 epoch 秒、gpus 是卡序号；等着的写明等谁
         self.assertEqual({q["project"] for q in st["queues"]}, {"pa", "pb"})
         for q in st["queues"]:
@@ -213,6 +209,7 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("offers", st)                                                                    # 挪法已删（#671 PR4b）：状态里没有 offers、快照里没有 rebalance
         self.assertNotIn("rebalance", snap)
 
+    def _assert_schedule(self, snap, run, wait):
         # ---- 调度卡：各项目一行、键齐全 ----
         S = snap["sched"]
         self.assertIsInstance(S["cap_min"], NUM)
@@ -237,6 +234,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual((occ["a0"]["st"], occ[run["name"]]["st"], occ[wait["name"]]["st"], occ[wait["name"]]["after"]), ("done", "run", "plan", [[run["project"], run["name"]]]))
         self.assertEqual(text_times(snap["occ"]) + text_times(S), [])
 
+    def _assert_projects(self, snaps, info, snap, run, wait, w):
         # ---- 项目看板：worker_view 认出它在管的队列，快照里排队任务的预计时间只取推演 ----
         key = lambda pid: os.path.normpath(str(self.roots[pid] / "jobs" / "q.txt"))   # noqa: E731
         wv = P.worker_view(str(self.home / "status.json"), STALE_S)
@@ -276,6 +274,7 @@ class ContractTest(unittest.TestCase):
         pi = {p["id"]: p for p in Overview([Project(pid) for pid in self.cfgs]).proj_info()}
         self.assertEqual((pi["pa"]["alerts"], pi["pa"]["alert_msgs"]), (0, []))
 
+    def _assert_pages(self):
         # ---- 两个页面渲染出来脚本仍合法，数据按 epoch 内联 ----
         ov = state_dir() / "index.html"
         self.assertIn('"t0":', ov.read_text())
@@ -283,9 +282,15 @@ class ContractTest(unittest.TestCase):
         self.check_js(ov)
         self.check_js(PJ.out_dir("pa") / "index.html")
 
+    def _assert_finished(self, run, wait):
         # ---- 都跑完以后：done 三行、占用条按本机存的用量记录画（带卡序号 gi），没有在跑的 ----
         release(self.d)
-        self.until(lambda: all((self.roots[p] / "state" / f"{n}.done").exists() for p, n in (("pa", "a1"), ("pb", "b1"))) and not self.status().get("running"), 40)
+
+        def finished():
+            done = all((self.roots[p] / "state" / f"{n}.done").exists() for p, n in (("pa", "a1"), ("pb", "b1")))
+            return done and self.status().get("running") == []
+
+        self.assertTrue(wait_until(finished, timeout=40), "任务未全部完成")
         snaps, info, snap = self.chain()
         h = snap["hosts"][0]
         self.assertEqual(sorted((r["name"], r["project"]) for r in h["done"]), [("a0", "pa"), ("a1", "pa"), ("b1", "pb")])
@@ -312,6 +317,8 @@ class ContractTest(unittest.TestCase):
             self.assertEqual((a["key"], a["to"]), (f"no_work:{round(s['no_work_since'])}", "agent"))
             self.assertIn("没有活了", a["msg"])
 
+
+class RamContractTest(SmallTest):
     def test_live_ram_shrink_fields_have_no_text_times(self):
         """#873 契约校验：room.ram_shrink_off、running[].ram_shrunk/ram_fit、waiting[].pos.starve_hold 均不含文字时刻。"""
         st = {
@@ -325,7 +332,8 @@ class ContractTest(unittest.TestCase):
         }
         self.assertEqual(text_times(st), [])
 
-class P2aEtaContractTest(unittest.TestCase):
+
+class P2aEtaContractTest(SmallTest):
     """#920 P2a 跨平台契约校验（无 POSIX 子进程依赖，Windows 与 Linux 均执行）。"""
 
     def test_p2a_ext_reg_and_eta_hi_contract_no_text_times(self):

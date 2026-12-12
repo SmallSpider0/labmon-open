@@ -317,9 +317,15 @@ def isolated(
     """隔离临时 LABMON_STATE / LABMON_HOSTS 并注册 LIFO 自动清理（#897 T3 唯一隔离入口）。
     返回临时根目录 tmp（其中 tmp/'state' 为 LABMON_STATE，tmp/'hosts.toml' 为默认 LABMON_HOSTS）。"""
     from unittest import mock
+    from labmon import lan as _lan
     from labmon import lease as _lease
     from labmon import overview as _ov
     from labmon import store as _store
+
+    def _reset_lan() -> None:
+        with _lan._lock:
+            _lan._cache.update(t=0.0, v=None)
+            _lan._ssh.update(ok=0.0, fail=0.0)
 
     tmp = mkdtemp(case, prefix="labmon-iso-")
     state_dir = tmp / "state"
@@ -337,6 +343,8 @@ def isolated(
     p = mock.patch.dict(os.environ, env)
     p.start()
     case.addCleanup(p.stop)
+    _reset_lan()
+    case.addCleanup(_reset_lan)
     if close_db:
         _store.close_all()
         case.addCleanup(_store.close_all)

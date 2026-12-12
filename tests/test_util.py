@@ -4,16 +4,15 @@
 """
 from __future__ import annotations
 
-import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import fake_status, worker_module  # noqa: E402
+from fixtures import fake_status, isolated, worker_module  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import overview as O  # noqa: E402
@@ -21,22 +20,12 @@ from labmon import store as DB  # noqa: E402
 from labmon.state import append_row  # noqa: E402
 
 
-class Tmp(unittest.TestCase):
+class Tmp:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.old = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = str(self.d / "state")
-
-    def tearDown(self):
-        if self.old is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self.old
-        self.tmp.cleanup()
+        self.d = isolated(self).resolve()
 
 
-class WorkerWindowTest(Tmp):
+class WorkerWindowTest(Tmp, SmallTest):
     """worker 的两个窗口：「在用时多高」（util10，fit 用）保活在的那几轮不记；「吃满程度」（gpu_busy，页面用）只有保活时记 0。"""
 
     def setUp(self):
@@ -80,7 +69,7 @@ class WorkerWindowTest(Tmp):
         self.assertGreater(b["h1"], b["m10"])
 
 
-class GpuBusyTest(Tmp):
+class GpuBusyTest(Tmp, SmallTest):
     def test_overview_d1_and_series(self):
         """看板：series 卡元组多记吃满程度 m10；主机项的 busy 带上近 24 小时平均 d1，旧行（没有第 4 项）不算。"""
         st = fake_status(info={"gpus": [{"i": 0, "uuid": "GPU-a", "used": 1, "total": 2, "util": 99}]},
@@ -95,7 +84,7 @@ class GpuBusyTest(Tmp):
         self.assertEqual(O.gpu_busy(st, rows), [{"i": 0, "now": 0, "m10": 10.0, "h1": 20.0, "cov": 3600, "ka": 99, "d1": 20.0, "d1cov": 3600}])
 
 
-class StaleWorkerTest(Tmp):
+class StaleWorkerTest(Tmp, SmallTest):
     def test_stale_status_no_busy(self):
         """worker 停了、状态还读得到（Codex 在 #54 指出）：停机前的平均值不出 busy、不记进曲线，页面与 gpu_idle 退回探针此刻值。"""
         t = time.time()
@@ -109,7 +98,7 @@ class StaleWorkerTest(Tmp):
             self.assertEqual(e["series"][-1]["gpu"][0][3], 50.0 if up else None)
 
 
-class CollectTest(Tmp):
+class CollectTest(Tmp, SmallTest):
     def cfg(self):
         return {"id": "p", "alerts": {"gpu_idle_util": 5.0, "gpu_idle_min": 15}, "hosts": [{"id": "h", "checks": []}]}
 
@@ -136,7 +125,7 @@ class CollectTest(Tmp):
         """#129：gpu_idle: 的 key 带这一段空转的起点：门槛两侧短暂来回（不空转不到 gpu_idle_min）仍是同一段，labmon wait 不重复叫醒；
         GPU 真用起来满 gpu_idle_min 再空转是新的一段，6 小时内也叫醒（旧 key 只带主机，被压掉）。"""
         from labmon.waits import _new_alerts
-        state, sf, t0 = {}, Path(self.tmp.name) / "w.json", 1_800_000_000.0
+        state, sf, t0 = {}, self.d / "w.json", 1_800_000_000.0
 
         def step(k, busy):                                  # 第 k 轮（每轮 5 分钟）：近 15 分钟的采样都是 busy
             t = t0 + 300 * k
@@ -157,7 +146,7 @@ class CollectTest(Tmp):
         """Codex 审 #133：滑动窗口里只有一个超线样本（6%，其余 0%）时，窗口条件会假上 gpu_idle_min 分钟，但 GPU 并没真用起来：
         仍是同一段、同一个 key，不重复叫醒（旧做法拿条件的否定计时，第 20 分钟就换了 key）。"""
         from labmon.waits import _new_alerts
-        state, sf, t0, hist, woke = {}, Path(self.tmp.name) / "w2.json", 1_800_000_000.0, [], []
+        state, sf, t0, hist, woke = {}, self.d / "w2.json", 1_800_000_000.0, [], []
         for i in range(-8, 40):                             # 每两分钟一个采样
             t = t0 + 120 * i
             hist.append({"t": t, "host": "h", "ok": True, "busy": [6.0 if i == 1 else 0.0]})
@@ -228,6 +217,8 @@ class CollectTest(Tmp):
                       busy=[{"i": 0, "now": 50.0, "m10": 2.0}, {"i": 1, "now": 0.0, "m10": 0.0, "ka": 98.0}])
         self.assertEqual(a, [])
 
+
+class UsageTest(Tmp, MediumTest):
     def test_gpu_mine(self):
         """本项目近 24 小时的平均利用率：跑完的取用量记录的 u、在跑的取 use.util_mean，按 卡数 × 落在窗口里的秒数 加权；别的项目、窗口外、没有 u 的不算。"""
         t = time.time()
@@ -274,6 +265,8 @@ class CollectTest(Tmp):
         O._keep_usage(self.d, "k2", rows, now, {})
         self.assertEqual([r["queue"] for _, r in DB.query_usage(hosts=["k2"])], ["A.txt", "B.txt"])
 
+
+class HostCpuTest(Tmp, SmallTest):
     def test_host_cpu_and_hourly(self):
         """#208：项目快照 hosts[].cpu 优先复用新鲜 worker 的 cpu_used/cpu_quota/nproc/press.thr/throttle，
         无配额按可用核数换算并封顶 100%，worker 过期回退探针 cgroup 差分；_long_term 同步记 cpu_hourly。"""
@@ -324,7 +317,7 @@ class CollectTest(Tmp):
             self.assertEqual(C._host_cpu(cg_h4, prev_h4, t, bad_w), {"used": 1.0, "quota": 4.0, "cpus": None, "pct": 25.0})
 
 
-class FleetMineTest(unittest.TestCase):
+class FleetMineTest(SmallTest):
     def test_from_worker_carries_busy(self):
         """自用主机的样本各卡带 worker 的吃满程度：组内页卡片与抽屉的利用率按它（页面 fUtil、fCardU）。"""
         st = fake_status(info={"gpus": [{"i": 0, "uuid": "GPU-a", "used": 1, "total": 2, "util": 99}]}, gpu_busy={"GPU-a": {"now": 0, "h1": 12.0}})
