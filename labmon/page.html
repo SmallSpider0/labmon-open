@@ -570,7 +570,13 @@ function cpuView(h) {
 
 /* ---------- 折线小图与悬停收敛：悬停显示十字线与数值 ---------- */
 const CH = {};
-let chN = 0;
+// 三处小图独立编号。即使路径舍入后没变，悬停仍用这轮的原始采样和时间窗。
+let chN = 0, chPrefix = "";
+const chartIds = new Set();
+function chartSection(prefix, build) {
+  chPrefix = prefix; chN = 0;
+  return build();
+}
 // 超长悬停收敛（#259）：超 8 项按关注度排序，超 12 行截断并提示其余见下方资源区
 const TIP_SORT_N = 8, TIP_MAX_N = 12;
 function clipTipLines(items, {sortKey = null, unit = "项", max = TIP_MAX_N} = {}) {
@@ -581,7 +587,7 @@ function clipTipLines(items, {sortKey = null, unit = "项", max = TIP_MAX_N} = {
 const histStep = () => Math.max(D.interval || 120, D.history_step || 0);
 // 单条曲线的面积用渐变：贴着曲线最深、往下淡到透明（数据平稳时不会成一块实心方块）；底部一条淡的基线；mean 画这段的平均虚线；band 画多机最小/最大半透明包络带
 function chart({series, t0, t1, ymax, ymin = 0, fmt = v => f1(v), H = 46, thr = null, area = true, mean = false, band = null, hoverSeries = null}) {
-  const W = 300, id = "ch" + chN++, gap = histStep() * 3.5;
+  const W = 300, id = "ch" + chPrefix + chN++, gap = histStep() * 3.5;
   ymax = Math.max(ymax ?? 0, ...series.flatMap(s => s.pts.map(p => p[1])), ...(band?.pts || []).map(p => p[2]), thr ?? 0, ymin + 1e-9);
   const X = t => (t - t0) / (t1 - t0) * W, Y = v => H - 2 - (H - 6) * (v - ymin) / (ymax - ymin);
   let s = "";
@@ -615,6 +621,7 @@ function chart({series, t0, t1, ymax, ymin = 0, fmt = v => f1(v), H = 46, thr = 
   if (area && series.length === 1) s = `<defs><linearGradient id="${id}g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:${series[0].color};stop-opacity:.28"/>`
     + `<stop offset="1" style="stop-color:${series[0].color};stop-opacity:0"/></linearGradient></defs>` + s;
   if (thr != null) s += `<line x1="0" x2="${W}" y1="${Y(thr)}" y2="${Y(thr)}" stroke="var(--bad)" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/>`;
+  chartIds.add(id);
   CH[id] = {series: hoverSeries || series, band, t0, t1, fmt};
   return `<svg class="ch" id="${id}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px">${s}
     <line class="xh" x1="0" x2="0" y1="0" y2="${H}" stroke="var(--muted)" vector-effect="non-scaling-stroke" visibility="hidden"/></svg>`;
@@ -648,6 +655,7 @@ function summaryChart(allSeries, {t0, t1, ymax = 100, H = 22, fmt = v => f1(v, 0
 }
 function chartHover(svg, e) {
   const c = CH[svg.id]; if (!c) return null;
+  svg._chAt = {clientX: e.clientX, clientY: e.clientY};
   const r = svg.getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), t = c.t0 + f * (c.t1 - c.t0);
   const xh = svg.querySelector(".xh"); xh.setAttribute("x1", f * 300); xh.setAttribute("x2", f * 300); xh.setAttribute("visibility", "visible");
   const tol = (c.t1 - c.t0) / 40, hits = [];
@@ -1531,9 +1539,9 @@ function tlItems(c) {
     expiryLegend()];
 }
 function timelineCard() {
-  return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span>${helpTip("p_tl")}<span class="sm mut" id="tllegend"></span><span class="sp"></span>
-    <span id="tlbar" class="row" style="gap:6px"></span></div>
-    <div id="tlbox" style="margin-top:6px"></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}"></div></div>`;
+  return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span>${helpTip("p_tl")}<span class="sm mut" id="tllegend" data-own></span><span class="sp"></span>
+    <span id="tlbar" data-own class="row" style="gap:6px"></span></div>
+    <div id="tlbox" data-own style="margin-top:6px"></div><div id="tlkey" data-own class="tlkey"></div></div>`;
 }
 let TLH = {};      // 时间线主机表头折线的悬停采样数据（hostRow 填充，tlHostHover 读）
 const OC_LAST = new Map(), OC_LK = new Map();     // 「别的项目」行拖动期间的分道锁（#247）：保留已见任务道号与最大道数，松手后按可见任务收紧
@@ -1566,11 +1574,12 @@ function ocPack(hid, visOc) {
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
+  const box = document.getElementById("tlbox"); if (!D || !box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
   TLH = {};
   if (!TL.lk) OC_LK.clear();
   tlBind(box); tlFrame();
-  DEPH.ch = depChain(DEPH.id); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
+  const edges = depEdges();
+  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
   const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
@@ -1630,7 +1639,6 @@ function drawTimeline() {
   const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), barT1(j))));
   const multi = tlLockFlag("multi", new Set(shown.flatMap(([, vis]) => vis.flatMap(gsOf))).size > 1);
   const pks = new Map();
-  const packOf = l => { const k = (l.away || l.host) + "\0" + l.id; if (!pks.has(k)) pks.set(k, parPack(l, rowJobs(l, l.away || l.host))); return pks.get(k); };
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
   for (const [h, vis] of shown) {
     const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
@@ -1643,8 +1651,12 @@ function drawTimeline() {
       rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, bufOc, ocLay, y, hh, c), lab: (y, hh, c) => othersLab(h, visOc, allOc, y, hh, c)});
     }
     vis.forEach(l => {
-      const pk = packOf(l);
-      rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h, draw: (y, hh, c) => laneRow(l, hb, y, hh, c, used, pk), lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
+      const js = rowJobs(l, l.away || l.host, mode), pk = parPack(l, js);
+      pks.set(l, pk);
+      rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h,
+        measure: (y, hh, c, visible) => laneMeasure(js, pk, y, hh, c, used, visible),
+        draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout),
+        lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
     });
   }
   const hiddenDone = hiddenDoneIds.size;
@@ -1655,35 +1667,35 @@ function drawTimeline() {
   // 左栏要多宽（#108）：主机短名（入池主机留出角标宽、共享清单伪主机含池外提示）、车道名（从 x=18 起，右边留计划项圆点）都写得下；tlSvg 再按上限截
   const lw = Math.max(0, ...shown.flatMap(([h, vis]) => [textW(h.pool ? poolHeadText(h) : hostShort(h)) + (h.pool_label ? POOL_BADGE_W + 4 : 0) + 8,
     ...vis.map(l => {
-      const two = packOf(l).n > 1 && !!parTag(l);
+      const two = pks.get(l).n > 1 && !!parTag(l);
       return 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + Math.max(textW(laneLabel(l) + laneTail(l, two)), two ? textW(parTag(l)) * 0.85 : 0);
     })]));
-  tlShow(box, rows, {markers: D.markers, more, under: depLines, lw, items: () => tlItems(gcolor([...used][0]))});
-  const bar = document.getElementById("tlbar");
-  if (bar) {
-    let pre = "";
-    if (hasShared) {
-      pre += `<div class="seg" role="group" aria-label="时间线视图">`
-        + `<button data-tlmode="lane" class="${mode === "lane" ? "on" : ""}" ${tip("按逻辑车道展示（默认）：共享清单合并在共享池行下，保留空档与推演排队")}>按车道</button>`
-        + `<button data-tlmode="host" class="${mode === "host" ? "on" : ""}" ${tip("按物理主机展开：将共享清单已认领任务归入实际执行物理机行，查看整机 GPU/CPU 曲线与单机排布")}>按主机</button>`
-        + `</div>`;
-    }
-    if (hostFilterOn) {
-      const runN = allShown.filter(hostRunning).length, selHost = hf.startsWith("h:") ? hf.slice(2) : "";
-      const opts = `<option value="all"${!selHost ? " selected" : ""}>按主机…</option>`
-        + allShown.map(([h]) => `<option value="h:${esc(h.id)}"${selHost === h.id ? " selected" : ""}>${esc(hostShort(h))}</option>`).join("");
-      pre += `<div class="seg"><button data-tlhf="all" class="${hf === "all" ? "on" : ""}">全部 ${allShown.length}</button><button data-tlhf="run" class="${hf === "run" ? "on" : ""}">仅运行中 ${runN}</button></div>`
-        + `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
-    }
-    if (depEdges().length) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
-    if (pre) bar.innerHTML = pre + bar.innerHTML;
-  }
+  const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
+  tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]))});
   const lg = document.getElementById("tllegend");
   if (lg) { const h = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;"); if (lg._tlh !== h) lg.innerHTML = lg._tlh = h; }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
 }
+function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges}) {
+  let pre = "";
+  if (hasShared) {
+    pre += `<div class="seg" role="group" aria-label="时间线视图">`
+      + `<button data-tlmode="lane" class="${mode === "lane" ? "on" : ""}" ${tip("按逻辑车道展示（默认）：共享清单合并在共享池行下，保留空档与推演排队")}>按车道</button>`
+      + `<button data-tlmode="host" class="${mode === "host" ? "on" : ""}" ${tip("按物理主机展开：将共享清单已认领任务归入实际执行物理机行，查看整机 GPU/CPU 曲线与单机排布")}>按主机</button>`
+      + `</div>`;
+  }
+  if (hostFilterOn) {
+    const runN = allShown.filter(hostRunning).length, selHost = hf.startsWith("h:") ? hf.slice(2) : "";
+    const opts = `<option value="all"${!selHost ? " selected" : ""}>按主机…</option>`
+      + allShown.map(([h]) => `<option value="h:${esc(h.id)}"${selHost === h.id ? " selected" : ""}>${esc(hostShort(h))}</option>`).join("");
+    pre += `<div class="seg"><button data-tlhf="all" class="${hf === "all" ? "on" : ""}">全部 ${allShown.length}</button><button data-tlhf="run" class="${hf === "run" ? "on" : ""}">仅运行中 ${runN}</button></div>`
+      + `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
+  }
+  if (edges.length) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
+  return pre;
+}
 // 依赖连线（#111）：任务写了 after= / afterany=（worker 推演的 deps）、等的是本项目图上画出来的任务时连线；等别的项目的、等的不在图上的只写在悬停里，
-// 早于依赖结束就开始的不连（改成依赖之前起的占位任务，自己在等）。条的位置、行号 r 与行的上下沿 yt、yb 是 laneRow 记进 c.pos 的。
+// 早于依赖结束就开始的不连（改成依赖之前起的占位任务，自己在等）。条的位置、行号 r 与行的上下沿 yt、yb 是 laneMeasure 记进 c.pos 的。
 // 平时只画关键的（类 k）：同一行的不画（车道里清单顺序已说明先后；并行清单等依赖的行同样占窗口里的一格），能经别的依赖或车道顺序推出来的（传递边）不画；
 // 悬停一格（触屏点一下，depHover）时它的整条上下游（depChain）上的条与线高亮（类 on，#tlbox 加 dh），链上在依赖里也是传递边的（类 t）仍不画。
 // 线压在条下面（tlSvg 的 under），直角折线：从结束处往右一点竖到等它的那格靠这边的行缝，沿行缝横走，从那格开头的上沿（或下沿）进去；
@@ -1693,9 +1705,9 @@ const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮�
 const depEdges = () => D.jobs.flatMap(j => (j.deps || []).filter(([p]) => p === D.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
-function depChain(id) {
+function depChain(id, edges) {
   if (!id) return null;
-  const es = depEdges(), out = new Set([id]);
+  const es = edges || depEdges(), out = new Set([id]);
   for (const g of [depNext(es.map(([a, b]) => [b, a])), depNext(es)]) {
     const st = [id];
     while (st.length) for (const x of g.get(st.pop()) || []) if (!out.has(x)) { out.add(x); st.push(x); }
@@ -1717,16 +1729,15 @@ function depPts(A, B, mid) {
   return {pts: [[A.x1, A.y], [sx, A.y], [sx, cy], [ex, cy], [ex, ey]], up};
 }
 // 一条线怎么走：[折线, 箭头]
-function depRoute(A, B, mid) {
-  const g = depPts(A, B, mid);
+function depRoute(A, B, g) {
   if (g.right) return [`M${A.x1},${A.y}H${B.x0}`, `M${B.x0 - 4},${B.y - 3}L${B.x0},${B.y}L${B.x0 - 4},${B.y + 3}Z`];
   const [, [sx], , [ex, cy], [, ey]] = g.pts, k = g.up ? 4 : -4;
   return [`M${A.x1},${A.y}H${sx}V${cy}H${ex}V${ey}`, `M${ex - 3},${ey + k}L${ex},${ey}L${ex + 3},${ey + k}Z`];
 }
-function depLines(c) {
+function depLines(c, band, edges) {
   const P = c.pos || {}, key = new Set();
   DEPH.pos = P; DEPH.edges = [];
-  const E = depEdges().filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 2 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
+  const E = edges.filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 2 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
   if (E.some(([a, b]) => P[a].vis && P[b].vis)) c.seen.add("dep");
   const rows = {};
@@ -1735,10 +1746,15 @@ function depLines(c) {
   const gE = depNext(E), gEL = depNext([...E, ...lane]);
   let s = "";
   for (const [a, b] of E) {
-    const A = P[a], B = P[b], t = depVia(gE, a, b), k = A.r !== B.r && !depVia(gEL, a, b);
+    const A = P[a], B = P[b];
     const mid = A.r === B.r && rows[A.r].some(([x]) => x > A.x0 && x < B.x0);      // 同一行、中间隔着别的格：走这一行下沿的行缝
-    const [d, ar] = depRoute(A, B, mid);
-    DEPH.edges.push({a, b, t, pts: depPts(A, B, mid).pts});
+    const route = depPts(A, B, mid);
+    // 折线从 A 中心高度出发，箭头停在 B 边缘。两端中心、行缝及箭头都在带外同侧才跳过。
+    if (band && ((B.y < band[0] && route.pts.every(([, y]) => y + 4 < band[0]))
+      || (B.y > band[1] && route.pts.every(([, y]) => y - 4 > band[1])))) continue;
+    const t = depVia(gE, a, b), k = A.r !== B.r && !depVia(gEL, a, b);
+    const [d, ar] = depRoute(A, B, route);
+    DEPH.edges.push({a, b, t, pts: route.pts});
     s += `<g class="dl${k ? " k" : ""}${t ? " t" : ""}${depOn(DEPH.ch, a, b, t) ? " on" : ""}" data-a="${esc(a)}" data-b="${esc(b)}"><path d="${d}"/><path class="ar" d="${ar}"/></g>`;
   }
   return `<g style="pointer-events:none">${s}</g>`;     // 裁剪与平移由 tlSvg 的 un 层统一套
@@ -1958,12 +1974,24 @@ function laneLab(l, gs, y, h, c, pk) {
   for (const j of js) { const e0 = barT1(j); if (e0 != null && e0 > c.t1 && j.status !== "done" && jobT0(j) != null) beyond = Math.max(beyond || 0, e0); }
   return beyond ? s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>` : s;
 }
-function laneRow(l, hb, y, h, c, used, pk) {
-  let s = "";
-  const r = c.nrow = (c.nrow || 0) + 1;     // 行号：依赖连线认同一行（depLines）
-  const js = rowJobs(l, l.away || l.host);
-  pk ||= parPack(l, js);
+// 依赖线用未横向截短的端点；溢出簇的每一格都落在最后一道。带外不分簇、不拼提示。
+function laneMeasure(js, pk, y, h, c, used, visible) {
+  const r = c.nrow = (c.nrow || 0) + 1, pos = c.pos ||= Object.create(null);
   const th = (h - 6) / pk.n, bh = Math.max(4, th - (pk.n > 1 ? 1.5 : 0));
+  const bars = [], over = [];
+  for (const j of js) {
+    const t0 = jobT0(j), t1 = barT1(j);
+    if (t0 == null || t1 == null || t1 < c.t0 || t0 > c.t1) continue;
+    if (t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
+    const k = pk.n === 1 ? 0 : Math.min(pk.n - 1, pk.k.get(parKey(j)) || 0), yy = y + 3 + th * k;
+    const vis = t1 >= c.vt0 && t0 <= c.vt1;
+    pos[j.id] = {x0: c.X(t0), x1: c.X(t1), y: yy + bh / 2, yt: y, yb: y + h, r, vis};
+    if (visible) (pk.over && k === pk.n - 1 ? over : bars).push({j, t0, t1, yy, vis});
+  }
+  return {js, th, bh, bars, over};
+}
+function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}) {
+  let s = "";
   // 空档：中线虚线＋原因（最可能的一条），悬停列出全部
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
@@ -1978,7 +2006,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
     }
     s += `<rect x="${xa}" y="${y + 4}" width="${Math.max(4, gw)}" height="${h - 8}" fill="transparent" ${tip(gapTip(g))}/>`;
   }
-  const drawJob = (j, a0, e0, k) => {
+  const drawJob = ({j, t0: a0, t1: e0, yy, vis}) => {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
     const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
@@ -1994,8 +2022,6 @@ function laneRow(l, hb, y, h, c, used, pk) {
       + (l.eph_spec ? `\n实例：${l.inst.get(j.lane) || j.lane}（已关闭）` : "")
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
-    const yy = y + 3 + th * k, vis = e0 >= c.vt0 && a0 <= c.vt1;
-    (c.pos ||= {})[j.id] = {x0: c.X(a0), x1: c.X(e0), y: yy + bh / 2, yt: y, yb: y + h, r, vis};     // 依赖连线（depLines）从这里取
     if (vis) c.seen.add(j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status);
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
     let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(j.status, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
@@ -2006,24 +2032,13 @@ function laneRow(l, hb, y, h, c, used, pk) {
     }
     return out + "</g>";
   };
-  const over = [];
-  for (const j of js) {
-    const a0 = jobT0(j), e0 = barT1(j);
-    if (a0 == null || e0 == null) continue;
-    if (e0 < c.t0 || a0 > c.t1) continue;
-    if (e0 > c.vt0 && a0 < c.vt1) used.add(j.group);     // 计划项图例只算看得见的窗口（拖着平移时左右多画的不算）
-    const k = pk.k.get(parKey(j)) || 0;
-    if (pk.over && k >= pk.n - 1) over.push({j, t0: a0, t1: e0});
-    else s += drawJob(j, a0, e0, k);
-  }
+  for (const bar of bars) s += drawJob(bar);
   if (over.length) {
-    const yy = y + 3 + th * (pk.n - 1);
     for (const m of tlOverflow(over, c, 1.5)) {
-      if (m.items.length === 1) { const it = m.items[0]; s += drawJob(it.j, it.t0, it.t1, pk.n - 1); }
+      if (m.items.length === 1) s += drawJob(m.items[0]);
       else {
         const w = Math.max(1.5, m.xe - m.xa);
-        s += tlMoreBar(m.xa, yy, w, bh, m.items.map(it => `${it.j.id}（${stOf(it.j)[0]} · ${tsHM(it.t0)}→${tsHM(it.t1)}）`));
-        for (const it of m.items) (c.pos ||= {})[it.j.id] = {x0: c.X(it.t0), x1: c.X(it.t1), y: yy + bh / 2, yt: y, yb: y + h, r, vis: it.t1 >= c.vt0 && it.t0 <= c.vt1};
+        s += tlMoreBar(m.xa, m.items[0].yy, w, bh, m.items.map(it => `${it.j.id}（${stOf(it.j)[0]} · ${tsHM(it.t0)}→${tsHM(it.t1)}）`));
       }
     }
   }
@@ -2107,12 +2122,12 @@ function groupsCard() {
 /* ---------- 运行中 ---------- */
 function runningCard() {
   // 一条车道里在跑的每一条都列（并行清单、同一临时实例上同时跑的几条，#674）
-  const items = D.lanes.map(l => {
+  const run = D.jobs.filter(j => j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
+  const items = compact ? "" : D.lanes.map(l => {
     const rs = jobsOf(l.id).filter(x => x.status === "running");
     if (!rs.length) return l.unfinished ? `<div class="job sm" style="color:${l.paused ? "var(--warn)" : l.alive || l.managed || l.started === false ? "var(--muted)" : "var(--bad)"}">${esc(laneName(l, D.hosts))}：${l.paused ? "⏸ " + esc(laneState(l)) : l.alive ? "等待下一个任务" : esc(laneState(l))}</div>` : "";
     return rs.map(j => runItem(j, l)).join("");
   }).join("");
-  const run = D.jobs.filter(j => j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
   const sw = many ? `<div class="seg">${[["compact", "紧凑"], ["full", "详细"]].map(([k, v]) => `<button data-rv="${k}" class="${(compact ? "compact" : "full") === k ? "on" : ""}">${v}</button>`).join("")}</div>` : "";
   return `<div class="card"><div class="row"><span class="hd">运行中</span>${helpTip("p_running")}${many ? `<span class="sm mut">${run.length} 个</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">进度 · 速度</span>`}</div>
     ${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">没有正在运行的任务</div>`}</div>`;
@@ -2384,7 +2399,7 @@ function jobOutCell(j) {
   }
   return {txt: j.last_line || "", tip: j.last_line || "", cls: "mut"};
 }
-function jobDetailsBody(filt, gf, q) {
+function jobDetailsBody(filt, gf, q, tables) {
   const opened = SS.get("open", null), more = SS.get("more", {});
   const filterLane = l => {
     const js = jobsOf(l.id).filter(j => matchJob(j, filt, gf, q));
@@ -2395,8 +2410,7 @@ function jobDetailsBody(filt, gf, q) {
     const lim = Math.max(JDET_INIT, Number(more[l.id]) || JDET_INIT), hidden = Math.max(0, js.length - lim);
     const nextBatch = Math.min(hidden, JDET_STEP), canFold = lim > JDET_INIT && js.length > JDET_INIT;
     const pager = hidden || canFold ? `<tr class="m-empty"><td colspan="7">${hidden ? `<span class="more" data-more="${esc(l.id)}">再显示 ${nextBatch} 个（剩余 ${hidden}）</span>` : ""}${hidden && canFold ? " · " : ""}${canFold ? `<span class="more" data-less="${esc(l.id)}">收起</span>` : ""}</td></tr>` : "";
-    return `<details class="lane" data-lane="${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join(""))}完成 ${l.done ?? 0}/${l.total ?? 0}</span></summary>
-      <div class="scroll"><table class="jdet"><tr class="m-hd"><th>任务</th><th>状态</th><th class="r">预计时长</th><th class="r">已用 / 实际</th><th class="r hide-sm">开始</th><th class="r">结束 / 预计</th><th class="hide-sm">最近输出</th></tr>
+    const table = `<table class="jdet"><tr class="m-hd"><th>任务</th><th>状态</th><th class="r">预计时长</th><th class="r">已用 / 实际</th><th class="r hide-sm">开始</th><th class="r">结束 / 预计</th><th class="hide-sm">最近输出</th></tr>
       ${js.slice(0, lim).map(j => {
         const est = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
           ? `<span style="border-bottom:1px dotted var(--muted)" ${tip((j.est_min != null ? "清单估时 " + dur(j.est_min * 60) + "，" : "清单没写估时，") + "预计按" + j.dur_src)}>${dur(j.dur_min * 60)}</span>` : dur(j.est_min * 60);
@@ -2410,7 +2424,10 @@ function jobDetailsBody(filt, gf, q) {
         return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
-      ${pager}</table></div></details>`;
+      ${pager}</table>`;
+    if (tables) tables.set(l.id, table);
+    return `<details class="lane" data-lane="${esc(l.id)}" data-mk="lane:${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join(""))}完成 ${l.done ?? 0}/${l.total ?? 0}</span></summary>
+      <div class="scroll"${tables ? " data-own" : ""}>${tables ? "" : table}</div></details>`;
   };
   const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
   const foldDone = doneL.length && (actL.length || doneL.length > 3);
@@ -2425,10 +2442,19 @@ function jobDetailsBody(filt, gf, q) {
   let s = shownTop.map(([l, js]) => laneBlock(l, js)).join("");
   if (shownDone.length) {
     const doneCnt = sum(shownDone.map(([, js]) => js.length));
-    s += `<details class="dlane-more" ${SS.get("dlaneOpen", false) ? "open" : ""} style="margin-top:6px"><summary class="sm mut" style="cursor:pointer;padding:4px 0">另有 ${shownDone.length} 条已跑完的车道（${doneCnt} 个任务）</summary>${shownDone.map(([l, js]) => laneBlock(l, js)).join("")}</details>`;
+    s += `<details class="dlane-more" ${SS.get("dlaneOpen", false) ? "open" : ""} data-mk="done" style="margin-top:6px"><summary class="sm mut" style="cursor:pointer;padding:4px 0">另有 ${shownDone.length} 条已跑完的车道（${doneCnt} 个任务）</summary>${shownDone.map(([l, js]) => laneBlock(l, js)).join("")}</details>`;
   }
   if (hiddenLanes > 0) s += `<div class="sm mut jdet-hide-note">另有 ${hiddenLanes} 条车道无匹配</div>`;
   return s;
+}
+// 车道表格独立比对，单个任务进度变化时其余表格不进模板解析和节点遍历。
+function patchJobTables(body, tables) {
+  if (!body || !tables?.size) return;
+  for (const lane of body.querySelectorAll("details.lane")) {
+    const box = lane.querySelector(".scroll"), html = tables.get(lane.dataset.lane);
+    if (!box || html == null) continue;
+    if (box._table !== html) { morphHtml(box, html); box._table = html; }
+  }
 }
 function patchJobDetails() {
   const body = document.getElementById("jdet-body"); if (!body) return;
@@ -2442,22 +2468,25 @@ function patchJobDetails() {
   for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
   const clr = document.querySelector("[data-jq-clear]");
   if (clr) clr.style.display = jq ? "" : "none";
-  body.innerHTML = jobDetailsBody(filt, gf, q);
+  const tables = MORPH_OK ? new Map() : null;
+  morphHtml(body, jobDetailsBody(filt, gf, q, tables));
+  patchJobTables(body, tables);
+  invalidateSection(body);
   tipCheck();
 }
-function jobDetailsInner() {
+function jobDetailsInner(tables) {
   const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
   const cnt = jobDetailsCounts(gf, q);
   return `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", `未完成 (${cnt.open})`], ["all", `全部 (${cnt.all})`], ["failed", `失败 (${cnt.failed})`]].map(([k, v]) =>
     `<button data-f="${k}" class="${k === filt ? "on" : ""}">${v}</button>`).join("")}</div>
     <div class="jsearch"><input type="search" data-jq value="${esc(jq)}" placeholder="搜任务 / 目录 / 输出" aria-label="搜索任务明细"><button type="button" class="jsearch-x" data-jq-clear title="清空搜索" aria-label="清空搜索" style="${jq ? "" : "display:none"}">×</button></div>
     ${D.groups.length ? `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>` : ""}</div>
-    <div id="jdet-body">${jobDetailsBody(filt, gf, q)}</div>`;
+    <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
-function jobDetails() {
+function jobDetails(tables) {
   if (!D.jobs.length) return "";
   const open = !!SS.get("jobsOpen", false);
-  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>任务明细（${D.jobs.length}）</summary><div class="lazy-body">${open ? jobDetailsInner() : ""}</div></details>`;
+  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>任务明细（${D.jobs.length}）</summary><div class="lazy-body">${open ? jobDetailsInner(tables) : ""}</div></details>`;
 }
 function hydrateLazy(det) {
   const kind = det?.dataset?.lazy;
@@ -2465,9 +2494,14 @@ function hydrateLazy(det) {
   det.removeAttribute?.("data-lazy");
   const box = det.querySelector?.(".gdl, .lazy-body");
   if (!box) return false;
+  invalidateSection(det);
   if (kind === "gdone") box.innerHTML = groupsDoneRowsHtml();
-  else if (kind === "res") box.innerHTML = resourcesCardInner();
-  else if (kind === "jobs") box.innerHTML = jobDetailsInner();
+  else if (kind === "res") box.innerHTML = chartSection("res", resourcesCardInner);
+  else if (kind === "jobs") {
+    const tables = MORPH_OK ? new Map() : null;
+    box.innerHTML = jobDetailsInner(tables);
+    patchJobTables(box, tables);
+  }
   return true;
 }
 
@@ -2481,20 +2515,93 @@ function colsStack() {
   return visG <= 2 && runN >= 4;
 }
 const EMBED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
+// 分区直接沿用原来的根节点，顶栏还可能带告警与会话提示。只缓存每区上次写入的 HTML。
+const sections = new Map();
+function invalidateSection(el) {
+  const sec = sections.get(el.closest?.("[data-sec]")?.dataset.sec);
+  if (sec) sec.html = null;     // 懒展开、搜任务等直接修改了区内内容，下次不能按旧串跳过
+}
+function patchSections(app, parts) {
+  if (!MORPH_OK) { morphHtml(app, Object.values(parts).join("")); return; }
+  if (!sections.size) app.textContent = "";
+  let last = null;
+  for (const [name, html] of Object.entries(parts)) {
+    const prev = sections.get(name);
+    if (prev?.html === html) {
+      if (prev.nodes.length) last = prev.nodes[prev.nodes.length - 1];
+      continue;
+    }
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    // 组与卡片可增减、重排。按业务键对齐，避免把旧焦点和滚动位置交给另一组。
+    if (name === "cols") {
+      const cards = t.content.querySelectorAll(".cols > .card");
+      cards.forEach((card, i) => { card.dataset.mk = !i && D.groups.length ? "groups" : "running"; });
+      for (const d of t.content.querySelectorAll("details.rgrp")) d.dataset.mk = "rg:" + d.dataset.rg;
+      for (const d of t.content.querySelectorAll("details.gdone")) d.dataset.mk = "gdone";
+    }
+    if (name === "kpi") for (const k of t.content.querySelectorAll("[data-kpi]")) k.dataset.mk = k.dataset.kpi;
+    const nodes = [], old = prev ? [...prev.nodes] : [];
+    for (const fresh of [...t.content.children]) {
+      fresh.dataset.sec = name;
+      // 顶栏中间的告警框可增减，后面的会话提示仍沿用原 details。
+      const index = old.findIndex(n => n.nodeName === fresh.nodeName);
+      const expect = last ? last.nextSibling : app.firstChild;
+      if (index >= 0) {
+        const [node] = old.splice(index, 1);
+        if (node !== expect) app.insertBefore(node, expect);
+        morphNode(node, fresh);
+        last = node;
+      } else {
+        app.insertBefore(fresh, expect);
+        last = fresh;
+      }
+      nodes.push(last);
+    }
+    for (const node of old) node.remove();
+    sections.set(name, {html, nodes});
+  }
+}
+// 保留下来的图表节点可能已换采样或时间窗，按原悬停点重新显示十字线和读数。
+function refreshProjectTip() {
+  tipCheck();
+  const el = TIPS.el;
+  if (el?._chAt && !TIPS.pin) {
+    const text = chartHover(el, el._chAt);
+    if (text) showTip(el._chAt, text, el);
+    else hideTip();
+  } else if (el?.dataset?.tip != null && el.dataset.tip !== TIPS.txt) hideTip();
+}
 function render() {
   const app = document.getElementById("app");
-  if (!D) { app.textContent = "没有数据"; return; }
-  chN = 0;
-  for (const k of Object.keys(CH)) delete CH[k];
-  let h = topline() + kpis();
-  if (D.lanes.length) h += timelineCard();
-  if (D.groups.length || D.lanes.length) h += `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${D.lanes.length ? runningCard() : ""}</div>`;
-  h += resourcesCard() + jobDetails();
-  h += `<p class="sm mut" style="margin-top:14px">${LIVE ? "每 15 秒取新数据" : `每 ${D.refresh} 秒刷新`} · 采集间隔 ${D.interval} 秒 · labmon</p>`;
-  app.innerHTML = h;
-  tipCheck();
+  chartIds.clear();
+  if (!D?.lanes.length) {
+    TL.box = null; TL.pb = null; TLH = {};
+    DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+  }
+  if (!D) {
+    sections.clear();
+    if (KPI_OPEN) closeKpi();
+    hideTip();
+    for (const id of Object.keys(CH)) delete CH[id];
+    app.textContent = "没有数据";
+    return;
+  }
+  const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
+  patchSections(app, {
+    top: topline(),
+    kpi: chartSection("", kpis),
+    tl: lanes ? timelineCard() : "",
+    cols: D.groups.length || lanes ? `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
+    res: chartSection("res", resourcesCard),
+    jobs: jobDetails(tables),
+    foot: `<p class="sm mut" style="margin-top:14px">${LIVE ? "每 15 秒取新数据" : `每 ${D.refresh} 秒刷新`} · 采集间隔 ${D.interval} 秒 · labmon</p>`,
+  });
+  if (tables?.size) patchJobTables(document.getElementById("jdet-body"), tables);
+  for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
   if (KPI_OPEN) renderKpiModal(true);
-  drawTimeline();
+  if (lanes) drawTimeline();
+  refreshProjectTip();
 }
 
 /* ---------- 交互 ---------- */
