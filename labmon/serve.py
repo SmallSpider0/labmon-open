@@ -110,7 +110,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import agent as AG
@@ -140,7 +140,7 @@ from . import renew as R
 from . import users as U
 from . import waits as WT
 from . import workerctl as W
-from .worker import DOMAIN, queue_stop_path
+from .worker import DOMAIN, queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]  worker 门面按 _EXPORTS 动态导出
 from . import api as A
 from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
@@ -155,6 +155,29 @@ from .state import cached_json, file_sig, snapshot, state_dir
 from . import store as DB
 from .store import usage_sig
 from .util import now as _now
+
+if TYPE_CHECKING:
+    from _socket import _RetAddress
+    from socketserver import _RequestType
+    from types import FrameType
+
+    _K = TypeVar("_K")
+    _V = TypeVar("_V")
+    _Scope = str | tuple[str, ...]
+
+    class _Guard(Protocol):
+        def __call__(self, host: str | None = None) -> None: ...
+
+    class _Filters(TypedDict):
+        host: str | None
+        who: str | None
+        q: str | None
+        since: float
+        view: str | None
+        to: str | None
+        ncat: str | None
+        nres: str | None
+        see: Callable[[dict], bool]
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
@@ -214,7 +237,7 @@ def _intro_html_packed() -> _Packed | None:
     return packed
 
 
-def _lru_get(cache: OrderedDict, key):
+def _lru_get(cache: OrderedDict[_K, _V], key: _K) -> _V | None:
     with _RESP_CACHE_LOCK:
         val = cache.get(key)
         if val is not None:
@@ -222,7 +245,7 @@ def _lru_get(cache: OrderedDict, key):
         return val
 
 
-def _lru_put(cache: OrderedDict, key, val, limit: int) -> None:
+def _lru_put(cache: OrderedDict[_K, _V], key: _K, val: _V, limit: int) -> None:
     with _RESP_CACHE_LOCK:
         cache[key] = val
         cache.move_to_end(key)
@@ -230,7 +253,7 @@ def _lru_put(cache: OrderedDict, key, val, limit: int) -> None:
             cache.popitem(last=False)
 
 
-def _ver_cache_get(cache: OrderedDict, key, ver_sig):
+def _ver_cache_get(cache: OrderedDict[_K, tuple[tuple, _V]], key: _K, ver_sig: tuple) -> _V | None:
     """按稳定逻辑键与版本签名读取响应缓存（唯一实现，#530）：仅当版本签名一致时命中，避免易变签名进入 dict key。"""
     with _RESP_CACHE_LOCK:
         hit = cache.get(key)
@@ -240,7 +263,7 @@ def _ver_cache_get(cache: OrderedDict, key, ver_sig):
         return None
 
 
-def _ver_cache_put(cache: OrderedDict, key, ver_sig, val, limit: int) -> None:
+def _ver_cache_put(cache: OrderedDict[_K, tuple[tuple, _V]], key: _K, ver_sig: tuple, val: _V, limit: int) -> None:
     """按稳定逻辑键原地覆写 (ver_sig, val) 并维护 LRU 上限（唯一实现，#530）。"""
     with _RESP_CACHE_LOCK:
         cache[key] = (ver_sig, val)
@@ -322,13 +345,13 @@ def _perm_sig(hf: Path | None = None) -> tuple:
 
 
 def _ver_cache_load(
-    cache: OrderedDict,
+    cache: OrderedDict[tuple, tuple[tuple, _Packed]],
     limit: int,
     who: U.Ident,
     parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None],
     build_fn: Callable[[U.Ident], _Packed | None],
     *,
-    need=None,
+    need: _Scope | None = None,
     admin: bool = False,
 ) -> tuple[_Packed | None, U.Ident]:
     """带完整版本签名写回复核与请求中途撤权保护的响应缓存加载器（唯一实现，#968）。
@@ -366,7 +389,7 @@ def _ver_cache_load(
     return None, cur
 
 
-def _overview_packed_with_ident(who: U.Ident, *, need="read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
+def _overview_packed_with_ident(who: U.Ident, *, need: _Scope = "read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
     """获取 /overview.json 轻量化预计算响应缓存及复核后的最新身份（供 _overview_packed 与首屏 / 复用，#968）。"""
     f = state_dir() / "snapshot.json"
 
@@ -381,7 +404,7 @@ def _overview_packed_with_ident(who: U.Ident, *, need="read", admin: bool = Fals
     return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin)
 
 
-def _overview_packed(who: U.Ident, *, need="read", admin: bool = False) -> _Packed | None:
+def _overview_packed(who: U.Ident, *, need: _Scope = "read", admin: bool = False) -> _Packed | None:
     """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530/#968）。"""
     return _overview_packed_with_ident(who, need=need, admin=admin)[0]
 
@@ -495,7 +518,9 @@ class _Collector:
     """定时采集的线程骨架：每轮 once()，轮与轮之间等 interval 秒；collect_now 叫醒它并等这一轮做完。"""
     TIMEOUT = COLLECT_HTTP_TIMEOUT
 
-    def __init__(self):
+    interval: int
+
+    def __init__(self) -> None:
         self.wake = threading.Event()
         self.cond = threading.Condition()
         self.started = 0             # 已开始的采集轮数
@@ -620,7 +645,7 @@ class Project(_Collector):
     """一个登记了的项目（projects.py）：自己的采集线程，配置与输出目录都在登记目录里。"""
     TIMEOUT = COLLECT_HTTP_TIMEOUT
 
-    def __init__(self, pid: str, interval: int | None = None):
+    def __init__(self, pid: str, interval: int | None = None) -> None:
         super().__init__()
         self.id = pid
         self.cfg_path = str(PJ.cfg_file(pid))
@@ -734,11 +759,11 @@ def start_migrate() -> threading.Thread | None:
 class Overview(_Collector):
     """全局调度页：一个线程定时读各在用主机的 worker 状态。"""
 
-    def __init__(self, projects: list[Project], interval: int = 60):
+    def __init__(self, projects: list[Project], interval: int = 60) -> None:
         super().__init__()
         self.projects = projects
         self.interval = interval
-        self.sync = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
+        self.sync: Callable[[], list[str]] | None = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
         self.regs_seen: dict | None = None   # 上一轮各项目的登记在哪（collect.reg_sig）：变了的项目当场叫醒（wake_moved）
         self._last_html = 0.0        # 上次写入离线 overview/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，避免每分钟渲染 2MB HTML 占满 GIL，#518）
 
@@ -964,7 +989,7 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
 class Fleet:
     """组内服务器：一个线程每分钟最多只读探一台（见 fleet.py），与全局页的采集分开，免得 ssh 慢拖住全局页。"""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.lock = threading.Lock()
 
     def loop(self) -> None:
@@ -1069,7 +1094,7 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 64
     entry = "lan"
 
-    def __init__(self, addr, projects: list[Project] = (), interval: int | None = None, conf: dict | None = None):
+    def __init__(self, addr: tuple[str, int], projects: Sequence[Project] = (), interval: int | None = None, conf: dict | None = None) -> None:
         super().__init__(addr, Handler)
         conf = conf or {}
         self.board = self
@@ -1086,7 +1111,7 @@ class Server(ThreadingHTTPServer):
         self.fleet = Fleet()
         self.held: set[str] = set()          # 登记了、因归档没在采集的项目（启动时跳过的、运行中摘下的）；恢复后 sync 加回
         self.leaving: dict[str, Project] = {}   # 运行中摘下的：id → 那个 Project（它的线程也许还在做最后一轮；恢复时先看它退出没有）
-        self.bad: dict[str, float] = {}      # 配置加载不了的项目：id → 当时配置文件的修改时刻（文件改了再试，没改不重复报）
+        self.bad: dict[str, tuple[int, int, int] | None] = {}      # 配置加载不了的项目：id → 当时配置文件的签名（文件改了再试，没改不重复报）
         self.interval = interval             # serve --interval（加上的项目同样按它）
         self.lock = threading.Lock()
         self.shutdown_ev = threading.Event() # 停机/重启信号：置位后立即唤醒在途长轮询并关闭 Keep-Alive（#526）
@@ -1158,7 +1183,7 @@ class Server(ThreadingHTTPServer):
 
     def delete_project(self, pid: str, revision: str, who: str) -> str:
         """同 sync 互斥；已经摘下的线程也要等它退出，避免最后一轮重建目录。"""
-        def check_collector():
+        def check_collector() -> None:
             if pid in self.projects:
                 raise ConfigError("项目采集正在停止，请稍后重试")
             if old := self.leaving.get(pid):
@@ -1175,7 +1200,7 @@ class Server(ThreadingHTTPServer):
         self.overview.wake.set()
         return msg
 
-    def handle_error(self, request, client_address):
+    def handle_error(self, request: _RequestType, client_address: _RetAddress) -> None:
         """浏览器关页面、刷新时断开连接不算出错，不往日志里写 traceback；TLS 入口上用 http 打来的、握手失败与超时的同样不写（#165）；别的照常写。"""
         if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ssl.SSLError, TimeoutError)):
             super().handle_error(request, client_address)
@@ -1191,12 +1216,13 @@ class Listener(ThreadingHTTPServer):
     secure = True
     dport = 443
 
-    def __init__(self, addr, board: Server, hosts: list[str] | None = None):
+    def __init__(self, addr: tuple[str, int], board: Server, hosts: list[str] | None = None) -> None:
         super().__init__(addr, Handler)
         self.board = board
         self.hosts = allowed_hosts(self.server_address[1], hosts, self.dport)
 
-    handle_error = Server.handle_error
+    # 存量问题：Listener 并非 Server 子类，进入该方法的 super() 分支时接收者不匹配。
+    handle_error = Server.handle_error  # pyright: ignore[reportGeneralTypeIssues]
 
 
 _GZIP_MAX_MEMBERS = 4
@@ -1262,7 +1288,7 @@ class Handler(BaseHTTPRequestHandler):
     def entry(self) -> str:
         return self.server.entry
 
-    def setup(self):
+    def setup(self) -> None:
         """有 TLS 的入口（#165）：握手在这个处理线程里做、限时 HANDSHAKE_S（tls_wrap 不让 accept 握手：一个不说话的连接会挡住所有请求）。
         握手失败抛出去，Server.handle_error 不记；握手完成后 super().setup() 会设置 KEEP_ALIVE_TIMEOUT。"""
         if isinstance(self.request, ssl.SSLSocket):
@@ -1271,7 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
             self.request.settimeout(None)
         super().setup()
 
-    def handle_one_request(self):
+    def handle_one_request(self) -> None:
         """每轮 Keep-Alive 读新请求前恢复空闲超时（上一轮长轮询或采集可能放宽了超时，#518）。"""
         if self.timeout is not None:
             try:
@@ -1280,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         super().handle_one_request()
 
-    def log_message(self, fmt, *args):  # 只记出错的请求，带上回给页面的原因（请求行里没有口令与令牌：令牌只走 Authorization 头，登录走请求体）
+    def log_message(self, fmt: str, *args: object) -> None:  # 只记出错的请求，带上回给页面的原因（请求行里没有口令与令牌：令牌只走 Authorization 头，登录走请求体）
         if len(args) >= 2 and str(args[1])[:1] in "45":
             log(f"{self.entry} {self.client_address[0]} {fmt % args}" + (f"：{self.why}" if getattr(self, "why", None) else ""))
 
@@ -1295,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
         etag: bool = False,
         gz_body: bytes | None = None,
         etag_val: str | None = None,
-    ):
+    ) -> None:
         if isinstance(body, str):
             body = body.encode()
         self.why = None
@@ -1375,19 +1401,19 @@ class Handler(BaseHTTPRequestHandler):
         cache: str = "private, no-cache",
         extra: dict | None = None,
         etag: bool = True,
-    ):
+    ) -> None:
         """发送预计算好的 (raw_or_none, gz_or_none, etag_raw, etag_gz)：
         命中 If-None-Match 零解压/零压缩/零哈希秒回 304；gzip 客户端 200 零解压直发 gz；非 gzip 客户端 200 按需解压（#518/#530）。"""
         _, gz, etag_raw, etag_gz = packed
         use_gz = gz is not None and _compressible(ctype) and _accepts_gzip(self.headers.get("Accept-Encoding"))
         tag = (etag_gz if (use_gz and etag_gz) else etag_raw) if etag else None
-        if use_gz or (etag and self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag)):
+        if use_gz or (etag and self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), cast(str, tag))):
             raw_body = b""
         else:
             raw_body = _packed_raw(packed)
         return self._send(200, raw_body, ctype, extra=extra, cache=cache, etag=etag, gz_body=gz, etag_val=tag)
 
-    def _json(self, code: int, obj, *, cache: str = "no-store", etag: bool = False):
+    def _json(self, code: int, obj: object, *, cache: str = "no-store", etag: bool = False) -> None:
         return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
 
     def _gate(self) -> bool:
@@ -1426,7 +1452,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(x.code, {"error": x.msg})
 
     # ---------- 鉴权（#160） ----------
-    def _allow(self, path: str) -> U.Ident | None | bool:
+    def _allow(self, path: str) -> U.Ident | AG.AgentIdent | None | Literal[False]:
         """按路由表 ROUTES 鉴权：返回 Ident（登录了、有权限）、None（不要登录的路由）或 False（已回了错，请求不进路由）。
         只在内网入口的路由在公网入口上回 404（视同没注册）；没登录的页面 302 到登录页，别的回 401；没权限 403。"""
         m = "GET" if self.command == "HEAD" else self.command
@@ -1664,7 +1690,7 @@ class Handler(BaseHTTPRequestHandler):
         m = PATH_PID.fullmatch(path)
         pid, new = unquote(m[1]) if m else "", r.own == "new"
 
-        def guard(host=None):
+        def guard(host: str | None = None) -> None:
             U.need_project(who, pid, new_ok=new)
             if new and r.method == "PUT":                # 第一次推就登记（#161）：名下项目的名额（#18）
                 U.need_room(who, pid)
@@ -1800,7 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         pid, pause = _str_field(body, "project"), path in ("/sched/pause", "/sched/resume")
 
-        def guard(host=None):
+        def guard(host: str | None = None) -> None:
             U.need_project(who, pid)
             if pause:
                 U.need_pause(who, pid)
@@ -1869,7 +1895,7 @@ class Handler(BaseHTTPRequestHandler):
             if h not in draining_hosts:
                 U.need_host(who, h)
 
-        def guard(host=None):
+        def guard(host: str | None = None) -> None:
             U.need_project(who, pid)
             if pause:
                 U.need_pause(who, pid, host)
@@ -1926,6 +1952,7 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return False
         sub = path.rsplit("/", 1)[-1]
+        # _worker_args 已保证 add、rm、fit --list 恰有 ROOT、JOBS 两个位置参数。
         args = _worker_args(sub, body)
         hid = _str_field(body, "host")
         p, rm_checked = None, False
@@ -1941,9 +1968,9 @@ class Handler(BaseHTTPRequestHandler):
                 res_err = e
             if sub == "rm" and p is None and len(args) == 2:
                 # 命名池已被强制删除时，允许普通用户经 need_reg 撤回自己项目在该池的残留登记
-                target_h = PO.locate(*args, pid=pool_id_of(hid))
-                if PO.reg_home(target_h, *args) or not is_pool_id(target_h):
-                    body["project"] = U.need_reg(who, target_h, *args)
+                target_h = PO.locate(*cast(tuple[str, str], args), pid=pool_id_of(hid))
+                if PO.reg_home(target_h, *cast(tuple[str, str], args)) or not is_pool_id(target_h):
+                    body["project"] = U.need_reg(who, target_h, *cast(tuple[str, str], args))
                     rm_checked = True
                 elif res_err is not None:
                     raise U.Denied(400, str(res_err)) from res_err
@@ -1958,11 +1985,11 @@ class Handler(BaseHTTPRequestHandler):
         if sub == "add":
             pid_a = _str_field(body, "project")
             U.need_project(who, pid_a)
-            U.need_list(who, *args, pid_a)
+            U.need_list(who, *cast(tuple[str, str], args), pid_a)
         elif sub == "rm":                              # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
             if not rm_checked:
-                target_h = PO.locate(*args, pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
-                body["project"] = U.need_reg(who, target_h, *args)
+                target_h = PO.locate(*cast(tuple[str, str], args), pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
+                body["project"] = U.need_reg(who, target_h, *cast(tuple[str, str], args))
         elif sub == "clean":
             pid_c = _str_field(body, "project").strip()
             if not pid_c:
@@ -1974,7 +2001,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise U.Denied(403, "普通用户运行 worker fit 必须通过 --project 指定自己的项目")
             U.need_project(who, pid_f)
             if body.get("list"):         # fit --list 读这条清单：别的项目名下的清单不给看
-                U.need_list(who, *args, pid_f)
+                U.need_list(who, *cast(tuple[str, str], args), pid_f)
         elif sub == "reset-hist":
             U.need_project(who, _str_field(body, "project"))
         elif body.get("project"):
@@ -2062,7 +2089,7 @@ class Handler(BaseHTTPRequestHandler):
             body["home"] = None   # 代办目录由这台主机的现行清单决定（域按项目的域盘，reg_rm 里定）
         return True
 
-    def _guard(self, fn, hosts=()) -> None:
+    def _guard(self, fn: _Guard, hosts: Iterable[str] = ()) -> None:
         """_own 定下的对象检查：当场核一次（给了 hosts 就逐台核，否则按项目级核），记成 self.guard 交给要在锁里再核的业务函数。"""
         for h in hosts or (None,):
             fn(h)
@@ -2123,7 +2150,7 @@ class Handler(BaseHTTPRequestHandler):
         self._b = body
         return body
 
-    def _redirect(self, to: str):
+    def _redirect(self, to: str) -> None:
         self._send(302, "", extra={"Location": to})
 
     def _route(self) -> tuple[str, Project | None, str]:
@@ -2184,13 +2211,13 @@ class Handler(BaseHTTPRequestHandler):
         q = urlsplit(self.path).query
         return bool(q) and "_ui" in parse_qs(q, keep_blank_values=True)
 
-    def _page(self, html: str | bytes, who: U.Ident):
+    def _page(self, html: str | bytes, who: U.Ident) -> None:
         """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮），下发 private, no-cache + ETag（#460）；带 _ui 时强制 no-store（#823）。"""
         html = html.decode() if isinstance(html, bytes) else html
         bust = self._is_ui_bust()
         return self._send(200, C.fill(html, "ME", self._me(who)), cache="no-store" if bust else "private, no-cache", etag=not bust)
 
-    def _login_page(self):
+    def _login_page(self) -> None:
         """登录页：已登录的直接回 next；还没有任何账号时页面上写怎么在本机建第一个管理员。"""
         nxt = safe_next(parse_qs(urlsplit(self.path).query).get("next", [""])[0])
         try:
@@ -2202,10 +2229,10 @@ class Handler(BaseHTTPRequestHandler):
                                                             "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}))
 
     # ---------- 请求 ----------
-    def do_HEAD(self):
+    def do_HEAD(self) -> None:
         self.do_GET()
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         if not self._gate():
             return
         path = urlsplit(self.path).path
@@ -2220,20 +2247,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_denied(x, path, "GET")
         return self._get_not_found(path)
 
-    def _get_not_found(self, path: str):
+    def _get_not_found(self, path: str) -> None:
         return self._send(404, f"<meta charset=utf-8><p>没有这个项目。<a href='{root_rel(path)}'>返回</a>")
 
-    def _get_login(self, who: U.Ident | None, path: str):
+    def _get_login(self, who: U.Ident | None, path: str) -> None:
         return self._login_page()
 
-    def _get_favicon(self, who: U.Ident | None, path: str):
+    def _get_favicon(self, who: U.Ident | None, path: str) -> None:
         # 页面自带图标；浏览器照样来要，回个空的，不进日志
         return self._send(204, b"", "image/x-icon")
 
-    def _get_healthz(self, who: U.Ident | None, path: str):
+    def _get_healthz(self, who: U.Ident | None, path: str) -> None:
         return self._json(200, health())
 
-    def _get_asset(self, who: U.Ident, path: str):
+    def _get_asset(self, who: U.Ident, path: str) -> None:
         # 带内容哈希的静态资源（#460/#518）：只查内存白名单，直接复用文件名 12 位哈希作 ETag 免重算 sha256
         name = path[len("/assets/"):]
         if "/" in name:
@@ -2251,13 +2278,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_packed(packed, ctype, cache="private, max-age=31536000, immutable")
         return self._send(200, raw, ctype, cache="private, max-age=31536000, immutable", etag=True, gz_body=gz)
 
-    def _get_api_reports(self, who: U.Ident, path: str):
+    def _get_api_reports(self, who: U.Ident, path: str) -> None:
         return self._json(200, {"reports": report_headers()})
 
-    def _get_api_me(self, who: U.Ident, path: str):
+    def _get_api_me(self, who: U.Ident, path: str) -> None:
         return self._json(200, self._me(who))
 
-    def _get_avatar(self, who: U.Ident, path: str):
+    def _get_avatar(self, who: U.Ident, path: str) -> None:
         am = AVATAR_PATH.fullmatch(path)
         if not am:
             return self._get_not_found(path)
@@ -2276,10 +2303,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "头像不存在"})
         return self._send(200, data, mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
 
-    def _get_ephemeral_colab(self, who: U.Ident, path: str):
+    def _get_ephemeral_colab(self, who: U.Ident, path: str) -> None:
         return self._json(200, EP.get_colab(who.name))
 
-    def _get_ephemeral_usage(self, who: U.Ident, path: str):
+    def _get_ephemeral_usage(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         raw_days = (qs.get("days") or "7").strip()
         try:
@@ -2291,7 +2318,7 @@ class Handler(BaseHTTPRequestHandler):
         except EP.EphemeralError as x:
             return self._json(x.code, {"error": x.msg})
 
-    def _get_api_users(self, who: U.Ident, path: str):
+    def _get_api_users(self, who: U.Ident, path: str) -> None:
         got = U.listing(directory=True)
         for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
             self._client_tokens(u["tokens"])
@@ -2302,26 +2329,26 @@ class Handler(BaseHTTPRequestHandler):
             got["board"] = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
         return self._json(200, got)
 
-    def _get_pools_options(self, who: U.Ident, path: str):
+    def _get_pools_options(self, who: U.Ident, path: str) -> None:
         try:
             return self._json(200, PO.manage_data(snapshot(), who=who))
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
 
-    def _get_admin_deploy(self, who: U.Ident, path: str):
+    def _get_admin_deploy(self, who: U.Ident, path: str) -> None:
         qs = parse_qs(urlsplit(self.path).query)
         out = DP.status()
         if (qs.get("diag") or [""])[0].strip() == "1":
             out = {**out, "diag": DP.diag()}
         return self._json(200, out)
 
-    def _get_admin_backup(self, who: U.Ident, path: str):
+    def _get_admin_backup(self, who: U.Ident, path: str) -> None:
         # 冷备（#163）：状态根与主机清单打一个包，不含秘密（backup.make）
         name, data = BK.make_bytes()
         log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
         return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
 
-    def _get_agent_poll(self, who, path: str):
+    def _get_agent_poll(self, who: AG.AgentIdent, path: str) -> None:
         if self.board.shutdown_ev.is_set():
             return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
         try:
@@ -2349,20 +2376,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
         return self._json(200, out)
 
-    def _get_agent_bundle(self, who, path: str):
+    def _get_agent_bundle(self, who: AG.AgentIdent, path: str) -> None:
         try:
             out = AG.bundle()
         except Exception as x:  # noqa: BLE001
             return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
         return self._json(200, out)
 
-    def _get_client(self, who: U.Ident, path: str):
+    def _get_client(self, who: U.Ident, path: str) -> None:
         return self._client(path.rsplit("/", 1)[-1])
 
-    def _get_external_candidates(self, who: U.Ident, path: str):
+    def _get_external_candidates(self, who: U.Ident, path: str) -> None:
         return self._json(200, U.share_candidates())
 
-    def _get_api_hosts(self, who: U.Ident, path: str):
+    def _get_api_hosts(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         pid = (qs.get("project") or "").strip() or None
         if pid:
@@ -2383,10 +2410,10 @@ class Handler(BaseHTTPRequestHandler):
             got["pools"] = [p for p in got.get("pools") or [] if p.get("id") in my_pids]
         return self._json(200, got, cache="private, no-cache", etag=True)
 
-    def _get_api_disk(self, who: U.Ident, path: str):
+    def _get_api_disk(self, who: U.Ident, path: str) -> None:
         return self._json(200, A.my_disk(who, snapshot()))
 
-    def _get_disk_detail(self, who: U.Ident, path: str):
+    def _get_disk_detail(self, who: U.Ident, path: str) -> None:
         f = state_dir() / "snapshot.json"
         r = self._matched_route
 
@@ -2408,7 +2435,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_overview_occ(self, who: U.Ident, path: str):
+    def _get_overview_occ(self, who: U.Ident, path: str) -> None:
         f = state_dir() / "snapshot.json"
         r = self._matched_route
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -2441,7 +2468,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_host_series(self, who: U.Ident, path: str):
+    def _get_host_series(self, who: U.Ident, path: str) -> None:
         hm = HOST_SERIES_PATH.fullmatch(path)
         if not hm:
             return self._get_not_found(path)
@@ -2478,7 +2505,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "没有这台主机或无权查看"})
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_queue_ls(self, who: U.Ident, path: str):
+    def _get_queue_ls(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
             out = QCTL.ls_queues(
@@ -2492,7 +2519,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         return self._json(200, out)
 
-    def _get_queue_log(self, who: U.Ident, path: str):
+    def _get_queue_log(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         raw_lines = (qs.get("lines") or "200").strip()
         try:
@@ -2513,7 +2540,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         return self._json(200, out)
 
-    def _get_project_config(self, who: U.Ident, path: str):
+    def _get_project_config(self, who: U.Ident, path: str) -> None:
         m = PROJECT_CONFIG_PATH.fullmatch(path)
         if not m:
             return self._get_not_found(path)
@@ -2523,19 +2550,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         return self._send(200, json.dumps(got, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
 
-    def _get_project_read(self, who: U.Ident, path: str):
+    def _get_project_read(self, who: U.Ident, path: str) -> None:
         m = PROJECT_READ_PATH.fullmatch(path)
         if not m:
             return self._get_not_found(path)
         return self._project_read(unquote(m[1]), m[2], who)
 
-    def _get_intro_html(self, who: U.Ident, path: str):
+    def _get_intro_html(self, who: U.Ident, path: str) -> None:
         packed = _intro_html_packed()
         if packed is None:
             return self._send(404, "not found", "text/plain; charset=utf-8")
         return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
 
-    def _get_overview_page(self, who: U.Ident, path: str):
+    def _get_overview_page(self, who: U.Ident, path: str) -> None:
         r = self._matched_route
         packed, who = _overview_packed_with_ident(who, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
@@ -2553,7 +2580,7 @@ class Handler(BaseHTTPRequestHandler):
         bust = self._is_ui_bust()
         return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
 
-    def _get_records_json(self, who: U.Ident, path: str):
+    def _get_records_json(self, who: U.Ident, path: str) -> None:
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
             n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
@@ -2589,8 +2616,8 @@ class Handler(BaseHTTPRequestHandler):
             return rkey, (records_sig(), vis_ver)
 
         def _build(u: U.Ident) -> _Packed:
-            f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                     to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(u))
+            f = cast("_Filters", dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
+                     to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(u)))
             cats = Counter() if has_cats else None
             views = Counter() if has_cats else None
             rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
@@ -2614,20 +2641,20 @@ class Handler(BaseHTTPRequestHandler):
         assert packed is not None
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_overview_json(self, who: U.Ident, path: str):
+    def _get_overview_json(self, who: U.Ident, path: str) -> None:
         r = self._matched_route
         packed = _overview_packed(who, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None:
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_fleet_op(self, who: U.Ident, path: str):
+    def _get_fleet_op(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.view())
 
-    def _get_fleet_pools(self, who: U.Ident, path: str):
+    def _get_fleet_pools(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.pools_view())
 
-    def _get_fleet_plan(self, who: U.Ident, path: str):
+    def _get_fleet_plan(self, who: U.Ident, path: str) -> None:
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
             cfg = F.conf()
@@ -2639,13 +2666,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"error": str(x)})
         return self._json(200, out)
 
-    def _get_fleet_person(self, who: U.Ident, path: str):
+    def _get_fleet_person(self, who: U.Ident, path: str) -> None:
         name = unquote(path[len("/fleet/person/"):-len(".json")])
         if not PF.NAME_RE.match(name):
             return self._send(404, "{}", "application/json")
         return self._json(200, FV.person(name), cache="private, no-cache", etag=True)
 
-    def _get_fleet_detail(self, who: U.Ident, path: str):
+    def _get_fleet_detail(self, who: U.Ident, path: str) -> None:
         sid = unquote(path[len("/fleet/"):-len(".json")])
         try:
             ok = FV.known(sid, F.conf())
@@ -2655,12 +2682,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, "{}", "application/json")
         return self._json(200, FV.detail(sid), cache="private, no-cache", etag=True)
 
-    def _get_fleet_fallback(self, who: U.Ident, path: str):
+    def _get_fleet_fallback(self, who: U.Ident, path: str) -> None:
         if path.endswith(".json"):
             return self._get_fleet_detail(who, path)
         return self._get_not_found(path)
 
-    def _get_project_events(self, who: U.Ident, proj: Project):
+    def _get_project_events(self, who: U.Ident, proj: Project) -> None:
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         days: int | float = 30
         if "days" in q:
@@ -2698,7 +2725,7 @@ class Handler(BaseHTTPRequestHandler):
         assert packed is not None
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
-    def _get_project_page(self, who: U.Ident, path: str):
+    def _get_project_page(self, who: U.Ident, path: str) -> None:
         _, proj, rest = self._route()
         if proj is None:
             return self._get_not_found(path)
@@ -2733,7 +2760,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_project_events(who, proj)
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
-    def _project_read(self, pid: str, what: str, who: U.Ident):
+    def _project_read(self, pid: str, what: str, who: U.Ident) -> None:
         """GET /api/project/<id>/(status|disk|records)（#52，api.status、api.disk、api.records）：回 {rc, out, err, data}；没登记 404。
         项目主人已由 _own 核过；status 的 CPU 取看的人能看的全局快照（users.view），records 按 users.visible 筛。"""
         try:
@@ -2757,7 +2784,7 @@ class Handler(BaseHTTPRequestHandler):
         命令行的接口（#162：wait、check、worker、pause 等，与读的 CLI_READS：主机列表、项目配置）同样过这道：client.toml 里几个地址时客户端认 standby 接着试下一个。"""
         if LS.primary() or standby_ok(path):
             return False
-        handler = self._matched_route.handler
+        handler = cast(Route, self._matched_route).handler
         if handler == "_get_collect_status" or (handler == "_post_collect" and self._collect_options()[0]):
             msg = "当前为备用看板，暂不可采集"
         else:
@@ -2765,7 +2792,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(409, {"error": msg, "standby": True})
         return True
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         if not self._gate():
             return
         path = urlsplit(self.path).path
@@ -2795,7 +2822,7 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         return query.get("async") == ["1"], "fresh" in query
 
-    def _async_collect(self, path: str, who: U.Ident, collector: _Collector | None, *, status: dict | None = None, fresh: bool = False):
+    def _async_collect(self, path: str, who: U.Ident, collector: _Collector | None, *, status: dict | None = None, fresh: bool = False) -> None:
         """查询先取轮次结果，再与提交共用最后一次鉴权。锁序同删除项目，回包前释放锁。"""
         with ExitStack() as locks:
             if isinstance(collector, Project):
@@ -2803,7 +2830,7 @@ class Handler(BaseHTTPRequestHandler):
                 locks.enter_context(PJ._reg_locked())
                 if self.board.projects.get(collector.id) is not collector or A.unknown_project(collector.id, require=True):
                     collector = None
-            r = self._matched_route
+            r = cast(Route, self._matched_route)
             current = U.recheck(who, need=r.scope, admin=r.admin)
             if not self._own(r, path, current):
                 return
@@ -2812,9 +2839,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data = status if status is not None else collector.collect_async(fresh)
         code = 200 if status is not None else 202
-        return self._json(404 if data["state"] == "removed" else code, data)
+        return self._json(404 if data["state"] == "removed" else code, data)  # pyright: ignore[reportUnboundVariable]  锁与登记上下文均不抑制异常，正常返回的两条路径均已赋值
 
-    def _get_collect_status(self, who: U.Ident, path: str):
+    def _get_collect_status(self, who: U.Ident, path: str) -> None:
         collector = self._collect_source(path)
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         runs, generations = query.get("target_run", []), query.get("generation", [])
@@ -2824,7 +2851,7 @@ class Handler(BaseHTTPRequestHandler):
         status = collector.collect_status(generations[0], int(runs[0])) if collector else _Collector.removed()
         return self._async_collect(path, who, collector, status=status)
 
-    def _post_collect(self, path: str, who: U.Ident):
+    def _post_collect(self, path: str, who: U.Ident) -> None:
         collector = self._collect_source(path)
         is_async, is_fresh = self._collect_options()
         if is_async:
@@ -2856,25 +2883,25 @@ class Handler(BaseHTTPRequestHandler):
         use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
         return self._send(200, b"" if use_gz else _packed_raw(packed), "application/json", cache="no-store", gz_body=packed[1])
 
-    def _post_renew(self, path: str, who: U.Ident):
+    def _post_renew(self, path: str, who: U.Ident) -> None:
         return self._renew(path)
 
-    def _post_fleet_probe(self, path: str, who: U.Ident):
+    def _post_fleet_probe(self, path: str, who: U.Ident) -> None:
         return self._probe(path[len("/fleet/probe/"):])
 
-    def _post_fleet_pools_refresh(self, path: str, who: U.Ident):
+    def _post_fleet_pools_refresh(self, path: str, who: U.Ident) -> None:
         return self._fleet_pools_refresh(who)
 
-    def _post_fleet_op(self, path: str, who: U.Ident):
+    def _post_fleet_op(self, path: str, who: U.Ident) -> None:
         return self._fleet_op(path[len("/fleet/op/"):], who)
 
-    def _post_sched(self, path: str, who: U.Ident):
+    def _post_sched(self, path: str, who: U.Ident) -> None:
         return self._sched(path[len("/sched/"):], who)
 
-    def _post_project(self, path: str, who: U.Ident):
+    def _post_project(self, path: str, who: U.Ident) -> None:
         return self._project(path[len("/project/"):], who)
 
-    def _post_reg(self, path: str, who: U.Ident):
+    def _post_reg(self, path: str, who: U.Ident) -> None:
         return self._reg(path[len("/reg/"):], who)
 
     def _req_base_url(self) -> str | None:
@@ -2906,7 +2933,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, out)
         return True
 
-    def _dispatch_matched(self):
+    def _dispatch_matched(self) -> None:
         if not self._gate():
             return
         path = urlsplit(self.path).path
@@ -2918,25 +2945,25 @@ class Handler(BaseHTTPRequestHandler):
             return getattr(self, r.handler)(path, who)
         return self._json(404, {"error": "没有这个接口"})
 
-    def do_PATCH(self):
+    def do_PATCH(self) -> None:
         """局部修改外部主机配置与共享成员（PATCH /api/hosts/external/<id>）。"""
         return self._dispatch_matched()
 
-    def do_PUT(self):
+    def do_PUT(self) -> None:
         """推项目配置（PUT /api/project/<id>/config）与修改外部主机（PUT /api/hosts/external/<id>）。"""
         return self._dispatch_matched()
 
-    def do_DELETE(self):
+    def do_DELETE(self) -> None:
         """删除外部主机（DELETE /api/hosts/external/<id>）或清除本人自定义头像（DELETE /api/account/avatar）。"""
         return self._dispatch_matched()
 
-    def _put_external_host(self, path: str, who: U.Ident):
+    def _put_external_host(self, path: str, who: U.Ident) -> None:
         self._edit_external_req(path, who)
 
-    def _patch_external_host(self, path: str, who: U.Ident):
+    def _patch_external_host(self, path: str, who: U.Ident) -> None:
         self._edit_external_req(path, who)
 
-    def _put_project_config(self, path: str, who: U.Ident):
+    def _put_project_config(self, path: str, who: U.Ident) -> None:
         m = PROJECT_CONFIG_PATH.fullmatch(path)
         if not m:
             return self._json(404, {"error": "没有这个接口"})
@@ -2963,7 +2990,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"项目：{msg}（{who.name}）")
         return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{r["ver"]}"'})
 
-    def _delete_account_avatar(self, path: str, who: U.Ident):
+    def _delete_account_avatar(self, path: str, who: U.Ident) -> None:
         if self._body() is None:
             return
         try:
@@ -2974,7 +3001,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"error": str(x)})
         return self._json(200, out)
 
-    def _delete_external_host(self, path: str, who: U.Ident):
+    def _delete_external_host(self, path: str, who: U.Ident) -> None:
         em = EXT_HOST_PATH.fullmatch(path)
         if not em:
             return self._json(404, {"error": "没有这个接口"})
@@ -2992,7 +3019,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"外部主机：{who.name} 删除了 {hid}")
         return self._json(200, out)
 
-    def _api(self, act: str, who: U.Ident | None):
+    def _api(self, act: str, who: U.Ident | AG.AgentIdent | None) -> None:
         """POST /api/* 单源表驱动分派（#160、#897 7b）：权限与目标方法均由 ROUTES 声明，复用 _allow 阶段命中的 _matched_route。
         口令、设置码、令牌原文只在请求体与这一次回话里，不进日志。"""
         body = self._body()
@@ -3014,32 +3041,32 @@ class Handler(BaseHTTPRequestHandler):
         except (DP.Refused, ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
 
-    def _cli_done(self, who: U.Ident, what: str, res: dict, *, silent: bool = False):
+    def _cli_done(self, who: U.Ident, what: str, res: dict, *, silent: bool = False) -> None:
         if not silent:
             log(f"命令行（{who.name}）：{what.strip()}：退出码 {res['rc']}")
         return self._json(200, res)
 
-    def _api_login(self, act: str, body: dict, who: U.Ident | None):
+    def _api_login(self, act: str, body: dict, who: U.Ident | None) -> None:
         ua = (self.headers.get("User-Agent") or "")[:160]
         raw, name = U.login(_str_field(body, "name"), _str_field(body, "password"), self.entry, ua)
         self.cookies.append(self._cookie(raw))
         return self._json(200, {"name": name, "msg": "已登录"})
 
-    def _api_setup(self, act: str, body: dict, who: U.Ident | None):
+    def _api_setup(self, act: str, body: dict, who: U.Ident | None) -> None:
         ua = (self.headers.get("User-Agent") or "")[:160]
         raw, name = U.setup(_str_field(body, "name"), _str_field(body, "code"), _str_field(body, "password"), self.entry, ua)
         self.cookies.append(self._cookie(raw))
         return self._json(200, {"name": name, "msg": "口令设好了，已登录"})
 
-    def _api_logout(self, act: str, body: dict, who: U.Ident | None):
+    def _api_logout(self, act: str, body: dict, who: U.Ident | None) -> None:
         U.logout(self.headers)
         self.cookies.append(self._cookie(None))
         return self._json(200, {"msg": "已退出"})
 
-    def _api_password(self, act: str, body: dict, who: U.Ident):
+    def _api_password(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": U.change_pw(who, _str_field(body, "old"), _str_field(body, "new"))})
 
-    def _api_account_avatar(self, act: str, body: dict, who: U.Ident):
+    def _api_account_avatar(self, act: str, body: dict, who: U.Ident) -> None:
         raw_data = body.get("data")
         if not isinstance(raw_data, str) or not raw_data.strip():
             return self._json(400, {"error": "请提供头像图片数据"})
@@ -3054,61 +3081,61 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "头像数据不是有效的 Base64 编码"})
         return self._json(200, U.set_avatar(who.name, raw))
 
-    def _api_tokens_add(self, act: str, body: dict, who: U.Ident):
-        raw, tok = U.token_add(who.name, _str_field(body, "name"), body.get("scopes") if isinstance(body.get("scopes"), list) else [])
+    def _api_tokens_add(self, act: str, body: dict, who: U.Ident) -> None:
+        raw, tok = U.token_add(who.name, _str_field(body, "name"), cast(list, body.get("scopes")) if isinstance(body.get("scopes"), list) else [])
         return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
 
-    def _api_revoke(self, act: str, body: dict, who: U.Ident):
+    def _api_revoke(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": U.revoke(who.name, who.name, ids=[_str_field(body, "id")])})
 
-    def _api_push(self, act: str, body: dict, who: U.Ident):
+    def _api_push(self, act: str, body: dict, who: U.Ident) -> None:
         # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传 mute 保留原密钥
         msg = S.set_user_push(who.name, body)
         removed = not body or ("push" in body and body.get("push") in (None, ""))
         log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")
         return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin")})
 
-    def _api_push_test(self, act: str, body: dict, who: U.Ident):
+    def _api_push_test(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": S.user_push_test(who.name)})
 
-    def _api_users_add(self, act: str, body: dict, who: U.Ident):
+    def _api_users_add(self, act: str, body: dict, who: U.Ident) -> None:
         role = "admin" if body.get("admin") else "user"
         name = _str_field(body, "name")
-        code = U.add(name, role, who.name, person=body.get("person"), ssh_setup=body.get("ssh_setup", False))
+        code = U.add(name, role, who.name, person=body.get("person"), ssh_setup=body.get("ssh_setup", False))  # pyright: ignore[reportGeneralTypeIssues]  缺少 person 时由 users.add 统一拒绝
         self.board.overview.wake.set()
         return self._json(200, {"code": code,
                                 "msg": f"加了 {name}：把设置码交给这人，24 小时内在登录页「用设置码激活」设口令"})
 
-    def _api_users_public_ops(self, act: str, body: dict, who: U.Ident):
-        return self._json(200, {"msg": U.set_public_ops(_str_field(body, "name"), body.get("enabled"), who.name)})
+    def _api_users_public_ops(self, act: str, body: dict, who: U.Ident) -> None:
+        return self._json(200, {"msg": U.set_public_ops(_str_field(body, "name"), body.get("enabled"), who.name)})  # pyright: ignore[reportGeneralTypeIssues]  缺少 enabled 时由 set_public_ops 校验
 
-    def _api_users_ssh_setup(self, act: str, body: dict, who: U.Ident):
-        return self._json(200, {"msg": U.set_ssh_setup(_str_field(body, "name"), body.get("enabled"), who.name)})
+    def _api_users_ssh_setup(self, act: str, body: dict, who: U.Ident) -> None:
+        return self._json(200, {"msg": U.set_ssh_setup(_str_field(body, "name"), body.get("enabled"), who.name)})  # pyright: ignore[reportGeneralTypeIssues]  缺少 enabled 时由 set_ssh_setup 校验
 
-    def _api_users_role(self, act: str, body: dict, who: U.Ident):
+    def _api_users_role(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": U.set_role(_str_field(body, "name"), "admin" if body.get("admin") else "user", who.name)})
 
-    def _api_users_reset(self, act: str, body: dict, who: U.Ident):
+    def _api_users_reset(self, act: str, body: dict, who: U.Ident) -> None:
         name = _str_field(body, "name")
         return self._json(200, {"code": U.reset(name, who.name),
                                 "msg": f"重置了 {name} 的口令：这人已登录的浏览器都要重新登录，令牌一并吊销（命令行与实验会话要重新 labmon login）"})
 
-    def _api_users_revoke(self, act: str, body: dict, who: U.Ident):
+    def _api_users_revoke(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": U.revoke(_str_field(body, "name"), who.name, ids=[_str_field(body, "id")] if body.get("id") else None)})
 
-    def _api_users_remove(self, act: str, body: dict, who: U.Ident):
+    def _api_users_remove(self, act: str, body: dict, who: U.Ident) -> None:
         msg = U.remove(_str_field(body, "name"), who.name)
         self.board.overview.wake.set()
         return self._json(200, {"msg": msg})
 
-    def _api_fleet_manage(self, act: str, body: dict, who: U.Ident):
+    def _api_fleet_manage(self, act: str, body: dict, who: U.Ident) -> None:
         # 组员名下服务器一键切换接入本人调度 / 仅监控（#224）
-        out = F.set_member_manage(_str_field(body, "id"), body.get("on"), who.name)
+        out = F.set_member_manage(_str_field(body, "id"), body.get("on"), who.name)  # pyright: ignore[reportGeneralTypeIssues]  缺少 on 时由 set_member_manage 校验
         self.board.overview.wake.set()
         log(f"组内服务器：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
-    def _api_users_hosts(self, act: str, body: dict, who: U.Ident):
+    def _api_users_hosts(self, act: str, body: dict, who: U.Ident) -> None:
         # 给普通用户开主机（#167）：改主机清单各主机项的 users
         name = _str_field(body, "name")
         a = U.account(name)
@@ -3121,7 +3148,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"账号：{msg}（{who.name}）")
         return self._json(200, {"msg": msg})
 
-    def _api_pools_save(self, act: str, body: dict, who: U.Ident):
+    def _api_pools_save(self, act: str, body: dict, who: U.Ident) -> None:
         # 新建/编辑共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
         LS.need("修改共有算力池配置")
         pid = _str_field(body, "id").strip()
@@ -3167,7 +3194,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
-    def _api_pools_remove(self, act: str, body: dict, who: U.Ident):
+    def _api_pools_remove(self, act: str, body: dict, who: U.Ident) -> None:
         # 删除共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
         LS.need("删除共有算力池")
         pid = _str_field(body, "id").strip()
@@ -3187,7 +3214,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{msg}（{who.name}）")
         return self._json(200, {"msg": msg})
 
-    def _api_fleet_promote(self, act: str, body: dict, who: U.Ident):
+    def _api_fleet_promote(self, act: str, body: dict, who: U.Ident) -> None:
         # 组内服务器一键登记为常驻主机（#434）：仅内网管理员，严格 admin=True, lan=True
         sid = _str_field(body, "id").strip()
         confirmed = body.get("confirmed", False)
@@ -3198,7 +3225,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
-    def _api_fleet_demote(self, act: str, body: dict, who: U.Ident):
+    def _api_fleet_demote(self, act: str, body: dict, who: U.Ident) -> None:
         # 撤回源自组内服务器的常驻主机登记（#434）：仅内网管理员，严格 admin=True, lan=True
         sid = _str_field(body, "id").strip()
         out = PO.demote_fleet_server(sid, by=who.name, snap=snapshot())
@@ -3206,7 +3233,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
-    def _api_fleet_adopt(self, act: str, body: dict, who: U.Ident):
+    def _api_fleet_adopt(self, act: str, body: dict, who: U.Ident) -> None:
         # 一键纳管自有未登记运行中 SCM 作业（#890）：仅内网管理员，严格 admin=True, lan=True
         raw_jid = body.get("job_id")
         if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
@@ -3225,7 +3252,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"平台纳管：{out['id']}（作业 {out['job']}，{out['ssh']}:{out['port']}，操作人 {who.name}）")
         return self._json(200, out)
 
-    def _api_agent_sync(self, act: str, body: dict, who):
+    def _api_agent_sync(self, act: str, body: dict, who: AG.AgentIdent) -> None:
         res, wake_ov, wake_ps = AG.sync(
             who.host_id,
             body,
@@ -3239,16 +3266,16 @@ class Handler(BaseHTTPRequestHandler):
                 p.wake.set()
         return self._json(200, res)
 
-    def _api_agent_ack(self, act: str, body: dict, who):
+    def _api_agent_ack(self, act: str, body: dict, who: AG.AgentIdent) -> None:
         return self._json(200, AG.ack(who.host_id, body, instance_id=who.instance_id))
 
-    def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident):
+    def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident) -> None:
         out = EH.add_external(body, who, base_url=self._req_base_url())
         self.board.overview.wake.set()
         log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
         return self._json(201, out)
 
-    def _api_hosts_external_act(self, act: str, body: dict, who: U.Ident):
+    def _api_hosts_external_act(self, act: str, body: dict, who: U.Ident) -> None:
         em = EXT_HOST_ACT.fullmatch("/api/" + act)
         if not em:
             return self._json(404, {"error": f"不认识的动作 {act}"})
@@ -3265,12 +3292,12 @@ class Handler(BaseHTTPRequestHandler):
             log(f"外部主机：{who.name} 轮换了 {hid} 的专用密钥")
         return self._json(200, out)
 
-    def _api_admin_deploy(self, act: str, body: dict, who: U.Ident):
-        out = DP.apply(body.get("bundle"))
+    def _api_admin_deploy(self, act: str, body: dict, who: U.Ident) -> None:
+        out = DP.apply(body.get("bundle"))  # pyright: ignore[reportGeneralTypeIssues]  缺少 bundle 时由 deploy.apply 拒绝
         log(f"部署由 {who.name} 发起：{out['msg']}")
         return self._json(200, out)
 
-    def _api_deploy_tell(self, act: str, body: dict, who: U.Ident):
+    def _api_deploy_tell(self, act: str, body: dict, who: U.Ident) -> None:
         commit = body.get("commit")
         if not isinstance(commit, str) or not commit.strip() or len(commit.strip()) > 64 or "\x00" in commit:
             raise U.Denied(400, "commit 要是 1 到 64 字的非空字符串")
@@ -3287,7 +3314,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"部署通知（{who.name}）：{out['msg']}")
         return self._json(200, out)
 
-    def _api_ephemeral_push(self, act: str, body: dict, who: U.Ident):
+    def _api_ephemeral_push(self, act: str, body: dict, who: U.Ident) -> None:
         res, wake = EP.push(body, who=who.name, who_role=who.role)
         pid = res.pop("project", None)
         if wake:
@@ -3296,7 +3323,7 @@ class Handler(BaseHTTPRequestHandler):
             self.board.overview.wake.set()
         return self._json(200, res)
 
-    def _api_ephemeral_register(self, act: str, body: dict, who: U.Ident):
+    def _api_ephemeral_register(self, act: str, body: dict, who: U.Ident) -> None:
         res, wake = EP.register_agent(body, who=who.name, who_role=who.role)
         pid = res.get("project")
         if wake:
@@ -3305,7 +3332,7 @@ class Handler(BaseHTTPRequestHandler):
             self.board.overview.wake.set()
         return self._json(200, res)
 
-    def _api_ephemeral_colab(self, act: str, body: dict, who: U.Ident):
+    def _api_ephemeral_colab(self, act: str, body: dict, who: U.Ident) -> None:
         wake: list[str] = []
         colab = EP.save_colab(who.name, body, wake=wake)
         if wake:
@@ -3315,7 +3342,7 @@ class Handler(BaseHTTPRequestHandler):
             self.board.overview.wake.set()
         return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
 
-    def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident):
+    def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident) -> None:
         owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
         res = EP.cleanup(
             host_id=body.get("host_id"),
@@ -3332,7 +3359,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"临时主机：{who.name} 清理已结束记录 {','.join(res['removed'])}")
         return self._json(200, res)
 
-    def _api_ephemeral_stop(self, act: str, body: dict, who: U.Ident):
+    def _api_ephemeral_stop(self, act: str, body: dict, who: U.Ident) -> None:
         esm = EPHEMERAL_STOP_PATH.fullmatch("/api/" + act)
         if not esm:
             return self._json(404, {"error": f"不认识的动作 {act}"})
@@ -3345,27 +3372,27 @@ class Handler(BaseHTTPRequestHandler):
         log(f"临时主机：{who.name} 下发远程停止 {hid}")
         return self._json(200, res)
 
-    def _api_queue_add(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_add(self, act: str, body: dict, who: U.Ident) -> None:
         lines = body.get("lines")
         if isinstance(body.get("line"), str) and lines is None:
             lines = [body["line"]]
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.add_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            lines, root=_str_field(body, "root").strip() or None, before=_str_field(body, "before").strip() or None, snap=snapshot(),
+            lines, root=_str_field(body, "root").strip() or None, before=_str_field(body, "before").strip() or None, snap=snapshot(),  # pyright: ignore[reportGeneralTypeIssues]  缺少任务行时由 add_jobs 校验
         )
         self.board.overview.wake.set()
         log(f"队列 API（{who.name}）：add {proj} {host}:{jobs} +{len(res.get('added') or [])}")
         return self._json(200, res)
 
-    def _api_queue_rm(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_rm(self, act: str, body: dict, who: U.Ident) -> None:
         jnames = _queue_job_names(body)
         cascade_after = bool(body.get("cascade_after"))
         dry_run = bool(body.get("dry_run"))
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.rm_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, cascade_after=cascade_after, dry_run=dry_run,
+            jnames, cascade_after=cascade_after, dry_run=dry_run,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
             root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         if not dry_run:
@@ -3374,13 +3401,13 @@ class Handler(BaseHTTPRequestHandler):
         log(f"队列 API（{who.name}）：{tag} {proj} {host}:{jobs} -{len(res.get('removed') or [])}")
         return self._json(200, res)
 
-    def _api_queue_move(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_move(self, act: str, body: dict, who: U.Ident) -> None:
         jnames = _queue_job_names(body)
         proj = _str_field(body, "project")
         fh, fj = _str_field(body, "from_host"), _str_field(body, "from_jobs")
         th, tj = _str_field(body, "to_host"), _str_field(body, "to_jobs")
         res = QCTL.move_jobs(
-            who, proj.strip(), fh.strip(), fj.strip(), th.strip(), tj.strip(), jnames,
+            who, proj.strip(), fh.strip(), fj.strip(), th.strip(), tj.strip(), jnames,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 move_jobs 校验
             from_root=_str_field(body, "from_root").strip() or None,
             to_root=_str_field(body, "to_root").strip() or None,
             before=_str_field(body, "before").strip() or None,
@@ -3390,17 +3417,17 @@ class Handler(BaseHTTPRequestHandler):
         log(f"队列 API（{who.name}）：move {proj} {fh}:{fj} -> {th}:{tj} ({len(res.get('moved') or [])})")
         return self._json(200, res)
 
-    def _api_queue_par(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_par(self, act: str, body: dict, who: U.Ident) -> None:
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.set_par(
             who, proj.strip(), host.strip(), jobs.strip(),
-            body.get("par"), root=_str_field(body, "root").strip() or None, snap=snapshot(),
+            body.get("par"), root=_str_field(body, "root").strip() or None, snap=snapshot(),  # pyright: ignore[reportGeneralTypeIssues]  缺少 par 时由 validate_par 校验
         )
         self.board.overview.wake.set()
         log(f"队列 API（{who.name}）：par {proj} {host}:{jobs} {res.get('old_par')}->{res.get('par')}")
         return self._json(200, res)
 
-    def _api_queue_new(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_new(self, act: str, body: dict, who: U.Ident) -> None:
         raw_par = body.get("par")
         proj = _str_field(body, "project")
         env_from = _str_field(body, "env_from")
@@ -3416,7 +3443,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"队列 API（{who.name}）：new {proj} {res.get('host')}:{res.get('jobs')} par={res.get('par')}")
         return self._json(200, res)
 
-    def _api_queue_kill(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_kill(self, act: str, body: dict, who: U.Ident) -> None:
         proj = _str_field(body, "project")
         res = QCTL.kill_job(
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "job").strip(),
@@ -3428,7 +3455,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"队列 API（{who.name}）：kill {proj} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
         return self._json(200, res)
 
-    def _api_queue_retry(self, act: str, body: dict, who: U.Ident):
+    def _api_queue_retry(self, act: str, body: dict, who: U.Ident) -> None:
         jnames = _queue_job_names(body)
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.retry_jobs(
@@ -3441,7 +3468,7 @@ class Handler(BaseHTTPRequestHandler):
             + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
         return self._json(200, res)
 
-    def _api_notify_send(self, act: str, body: dict, who: U.Ident):
+    def _api_notify_send(self, act: str, body: dict, who: U.Ident) -> None:
         pid = _report_text(body, "project", "项目", 64, required=True)
         msg = _report_text(body, "message", "消息", 1000, required=True)
         title = _report_text(body, "title", "标题", 80)
@@ -3454,7 +3481,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"会话推送（{who.name} / {pid}）：code={res.get('code')} sent={res.get('sent')} suppressed={res.get('suppressed')}")
         return self._json(200, res)
 
-    def _api_report(self, act: str, body: dict, who: U.Ident):
+    def _api_report(self, act: str, body: dict, who: U.Ident) -> None:
         title = _report_text(body, "title", "现象", 200, required=True)
         evidence = _report_text(body, "evidence", "证据", 12000, required=True)
         pid = _report_text(body, "project", "项目", 128)
@@ -3473,7 +3500,7 @@ class Handler(BaseHTTPRequestHandler):
             raise U.Denied(429, str(x)) from x
         return self._json(201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid})
 
-    def _api_report_triage(self, act: str, body: dict, who: U.Ident):
+    def _api_report_triage(self, act: str, body: dict, who: U.Ident) -> None:
         LS.need("标记问题报告处置状态")
         if body.get("report_ids") is not None:              # 一次标多份（#657：labmon report triage 给多个编号）
             rids = [x.strip() for x in _strings(body, "report_ids")]
@@ -3499,7 +3526,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
                                 "report_id": rids[0], "report_ids": rids, "triage": tr})
 
-    def _api_report_advance(self, act: str, body: dict, who: U.Ident):
+    def _api_report_advance(self, act: str, body: dict, who: U.Ident) -> None:
         # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
         # deployed 由部署脚本核对通过后调（deploy 作用域、只在内网入口）；只回条数，不回报告编号
         to = act.split("/")[1]
@@ -3511,7 +3538,7 @@ class Handler(BaseHTTPRequestHandler):
             res = advance_reports("fixed", by=who.name, issues=issues)
         else:
             before = body.get("before")
-            if type(before) not in (int, float) or not 0 < before <= time.time() + 300:
+            if type(before) not in (int, float) or not 0 < cast(float, before) <= time.time() + 300:
                 raise U.Denied(400, "before 要是已过去的时刻（epoch 秒）")
             res = advance_reports("deployed", by=who.name, before=before)
         n = len(res["advanced"])
@@ -3520,7 +3547,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
                                 "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"})
 
-    def _api_wait(self, act: str, body: dict, who: U.Ident):
+    def _api_wait(self, act: str, body: dict, who: U.Ident) -> None:
         try:
             self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
         except OSError:
@@ -3550,7 +3577,7 @@ class Handler(BaseHTTPRequestHandler):
         pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
         return self._json(200, {**r, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
 
-    def _api_project_check(self, act: str, body: dict, who: U.Ident):
+    def _api_project_check(self, act: str, body: dict, who: U.Ident) -> None:
         m = PROJECT_CHECK_PATH.fullmatch("/api/" + act)
         if not m:
             return self._json(404, {"error": f"不认识的动作 {act}"})
@@ -3559,7 +3586,7 @@ class Handler(BaseHTTPRequestHandler):
         extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
         return self._json(200, {**A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill})   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
 
-    def _api_worker(self, act: str, body: dict, who: U.Ident):
+    def _api_worker(self, act: str, body: dict, who: U.Ident) -> None:
         sub = act[len("worker/"):]
         args = _worker_args(sub, body)
         host = _str_field(body, "host")
@@ -3582,7 +3609,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake_dirty()
         return self._cli_done(who, what, r, silent=act in ("worker/status", "worker/fit"))
 
-    def _api_override(self, act: str, body: dict, who: U.Ident):
+    def _api_override(self, act: str, body: dict, who: U.Ident) -> None:
         verb = act[len("override/"):]
         now = body.get("now", False)
         if not isinstance(now, bool):
@@ -3607,7 +3634,7 @@ class Handler(BaseHTTPRequestHandler):
                        by=who.name, check=self.guard, own=who.role != "admin", who=who)
         return self._cli_done(who, f"{verb} {target}", r)
 
-    def _api_project_init(self, act: str, body: dict, who: U.Ident):
+    def _api_project_init(self, act: str, body: dict, who: U.Ident) -> None:
         name = body.get("name") or None
         if name is not None and (not isinstance(name, str) or "/" in name or name in (".", "..") or "\x00" in name):
             raise U.Denied(400, "项目目录名称要是单个目录名")
@@ -3615,12 +3642,12 @@ class Handler(BaseHTTPRequestHandler):
         r = A.project_init(host, name, who=who)
         return self._cli_done(who, f"project init {host} {_str_field(body, 'name')}", r)
 
-    def _api_borrow(self, act: str, body: dict, who: U.Ident):
+    def _api_borrow(self, act: str, body: dict, who: U.Ident) -> None:
         sid = _str_field(body, "id")
         r = A.borrow(sid, _number(body, "until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name)
         return self._cli_done(who, f"borrow {sid}", r)
 
-    def _api_host(self, act: str, body: dict, who: U.Ident):
+    def _api_host(self, act: str, body: dict, who: U.Ident) -> None:
         sub = act[len("host/"):]
         hid = _str_field(body, "id")
         if hid:
@@ -3628,7 +3655,7 @@ class Handler(BaseHTTPRequestHandler):
         r = A.host(sub, hid, _number(body, "at"), bool(body.get("now")), who=who)
         return self._cli_done(who, f"host {sub} {hid}", r)
 
-    def _client(self, what: str):
+    def _client(self, what: str) -> None:
         """由看板发客户端（#167，dist.py）：install.sh?base=<看板根地址> 一个装好命令行的 sh 脚本（嵌着 wheel、填好地址的 client.toml、[server] ca_cert 的 CA），
         wheel 只要包（labmon update）。base 是页面自己的地址（含反代的路径前缀）：要是 http(s) 地址、主机在这个入口认的 Host 里，才写进 client.toml。"""
         try:
@@ -3682,7 +3709,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"error": f"发不了客户端：{e}"})
         return self._send(200, sh, "text/plain; charset=utf-8", extra={"Content-Disposition": f'attachment; filename="{name}"'})
 
-    def _probe(self, sid: str):
+    def _probe(self, sid: str) -> None:
         try:
             cfg = F.conf()
         except ConfigError as x:
@@ -3695,7 +3722,7 @@ class Handler(BaseHTTPRequestHandler):
         snap = snapshot()
         return self._json(200, FV.view(snap.get("hosts") or [], cfg=cfg))
 
-    def _fleet_pools_refresh(self, who: U.Ident):
+    def _fleet_pools_refresh(self, who: U.Ident) -> None:
         if self.entry != "lan" and not U.can_ops(who, self.entry):
             return self._json(403, {"error": "公网刷新平台资源池余量需开启账号的公网平台操作许可（命令行需 admin 令牌）"})
         if not L.check(force=True)["ok"]:
@@ -3706,7 +3733,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"error": str(x)})
         return self._json(200, out)
 
-    def _fleet_op(self, act: str, who: U.Ident):
+    def _fleet_op(self, act: str, who: U.Ident) -> None:
         body = self._body()
         if body is None:
             return
@@ -3811,7 +3838,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"组内服务器平台操作：{act}" + (f" {'、'.join(what)}" if what else ""))
         return self._json(200, FO.view())
 
-    def _renew(self, path: str):
+    def _renew(self, path: str) -> None:
         parts = [x for x in path.split("/") if x]
         if len(parts) != 3:
             return self._json(404, {"error": "not found"})
@@ -3836,7 +3863,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"msg": msg})
 
 
-    def _sched(self, act: str, who: U.Ident):
+    def _sched(self, act: str, who: U.Ident) -> None:
         """调度卡：改项目的权重（主机清单的 [sched.weight]）、加撤优先与暂停（[sched.focus]、[sched.pause]，所有主机，含之后加入的，#96）；
         都只改主机清单，看板下一轮随 sched.json 写给各 worker。权重只给管理员（路由表）；优先与暂停给项目主人和管理员（#535），暂停记谁下的，普通用户只动自己下的（users.need_pause，#16）。"""
         body = self._body()
@@ -3871,7 +3898,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"msg": msg})
 
 
-    def _project(self, act: str, who: U.Ident):
+    def _project(self, act: str, who: U.Ident) -> None:
         """项目的归档与恢复（#97，projects.archive / restore，命令行 labmon project archive|restore 同一处）：做完当场对齐看板服务里的项目（Server.sync）。
         归档后 labmon wait 每次都报“已归档”（记着是页面上还是命令行归档的）；页面上恢复的告诉实验会话一次（records.tell，#121；命令行做的是会话自己，不用告诉）。
         config：改看板上这个项目的 monitor.toml（#122，projects.set_config），当场重读这个项目的配置、叫它的采集线程下一轮就采，告诉实验会话一次
@@ -3946,7 +3973,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"项目：{msg}")
         return self._json(200, {"msg": msg})
 
-    def _reg(self, act: str, who: U.Ident):
+    def _reg(self, act: str, who: U.Ident) -> None:
         """搬、移除队列登记（#95；#121 起页面上按主机成批）：搬是在目标主机上 worker add（把别的主机上同一条清单的登记删掉、写到这台），移除是 worker rm
         （已归还、主机清单里没有的主机经 worker_home 相同的在用主机代办）。每条记一条配置改动，按项目告诉实验会话一次（records.tell）；页面随后立即采集。"""
         body = self._body()
@@ -3976,6 +4003,14 @@ def _strings(body: dict, key: str) -> list[str]:
     if not isinstance(xs, list) or any(not isinstance(x, str) or "\x00" in x for x in xs):
         raise U.Denied(400, f"{key} 要是字符串列表")
     return xs
+
+
+@overload
+def _report_text(body: dict, key: str, label: str, limit: int, *, required: Literal[True]) -> str: ...
+
+
+@overload
+def _report_text(body: dict, key: str, label: str, limit: int, *, required: Literal[False] = False) -> str | None: ...
 
 
 def _report_text(body: dict, key: str, label: str, limit: int, *, required: bool = False) -> str | None:
@@ -4225,7 +4260,7 @@ HANDSHAKE_S = 10                    # TLS 握手限时（秒）
 def allowed_hosts(port: int, extra: list[str] | None, dport: int) -> set[tuple[str, int]]:
     """一个入口认的 Host（#158、#165）：127.0.0.1、localhost 加这个入口自己的端口，加上 [server] 里这个入口另认的（config.server 已校验过写法）；
     都换成 (主机, 端口)，没写端口的按 dport（有 TLS 的与公网入口 443，没 TLS 的 80）。"""
-    return {(n, port) for n in LOCAL_NAMES} | {host_pair(x, dport) for x in extra or []}
+    return {(n, port) for n in LOCAL_NAMES} | {cast(tuple[str, int], host_pair(x, dport)) for x in extra or []}
 
 
 def host_ok(h: str, dport: int, allowed: set[tuple[str, int]]) -> bool:
@@ -4286,7 +4321,7 @@ def _str_field(body: dict, key: str) -> str:
     return str(body.get(key) or "")
 
 
-def _queue_job_names(body: dict):
+def _queue_job_names(body: dict) -> list[str] | None:
     jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
     if jnames is None and body.get("job") is not None:
         jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
@@ -4305,7 +4340,7 @@ class _AdminOwnCtx:
     """管理员对象鉴权请求内惰性缓存（#479、#481、#897 7c）：避免单次请求重复读取 hosts.toml 与 admin_projects。"""
     __slots__ = ("who", "_projs", "_hosts")
 
-    def __init__(self, who: U.Ident):
+    def __init__(self, who: U.Ident) -> None:
         self.who = who
         self._projs: set[str] | None = None
         self._hosts: dict[str, dict] | None = None
@@ -4342,7 +4377,7 @@ class Route(NamedTuple):
     普通用户走到没写 own 的写路由一律 403：新写路由忘了写时从严）、以及分派方法名 handler（Handler 上的方法名，#897 7a/7b/7c）。"""
     method: str
     path: re.Pattern
-    scope: str | tuple
+    scope: _Scope
     admin: bool = False
     lan: bool = False
     own: str | None = None
@@ -4507,7 +4542,7 @@ def route_of(method: str, path: str) -> Route:
 PATH_PID = re.compile(r"/(?:p|api/project)/([^/]+)(?:/.*)?")      # own="path"、"new"：地址里的项目 id
 
 
-def _NO_GUARD(host=None) -> None:
+def _NO_GUARD(host: str | None = None) -> None:
     """管理员、不用按对象核的请求：Handler.guard 什么都不核（#19）。"""
 
 
@@ -4560,7 +4595,7 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
     rotate_log()
     stopping = threading.Event()
 
-    def bye(signum, _frame):
+    def bye(signum: int, _frame: FrameType | None) -> None:
         """停服务（systemd stop、launchd unload、kill）：等这一轮采集做完、释放服务租约，备用的那台下一轮就接管，不用等 ttl（#163）。
         不放在 ExecStop：那时服务还在采集，释放后这一轮又续上。"""
         if stopping.is_set():

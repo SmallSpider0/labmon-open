@@ -27,7 +27,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -58,9 +58,39 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
 from .service import log
-from .worker import RATIO_N, base_name, normalize_hist_resets
+from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
 from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
+
+if TYPE_CHECKING:
+    # 两个执行器均以文本模式运行，额外选项只有 input 或 stdin。
+    class _TextRun(Protocol):
+        def __call__(self, cmd: list[str], /, *, capture_output: bool, text: Literal[True],
+                     timeout: int, **kw: str | int) -> subprocess.CompletedProcess[str]: ...
+
+    _Readings = dict[str, tuple[str | dict | None, str | None]]
+    _Cursor = tuple[list[str | int], list[str | int]]
+
+    class _Flag(TypedDict):
+        until: float | None
+        hosts: list[str] | None
+        by: NotRequired[str | dict[str, str | None] | None]
+
+    class _Tag(TypedDict):
+        label: str
+        state: Literal["pool", "returned", "unlisted"]
+        pool_id: NotRequired[str | None]
+        standalone: bool
+        returned: float | None
+
+    class _SSH(Protocol):
+        def __call__(self, host: dict, remote: str, /, *, stdin: str) -> tuple[int, str]: ...
+
+    _Put = Callable[[dict], dict[str, dict]]
+    _HistKey = tuple[str | None, str | None, str, str | None]
+    _HistFlat = list[tuple[float, int, _HistKey]]
+    _HistIndex = tuple[dict[tuple[str, _HistKey], list[tuple[float, int]]],
+                       dict[tuple[str, str | None], _HistFlat], dict[str, float]]
 
 KEEP_S = 7 * 86400
 SHOW_S = 24 * 3600
@@ -114,7 +144,7 @@ with open(path, "rb", buffering=0) as f:
 """
 
 
-def _event_position(cur: dict | None) -> list:
+def _event_position(cur: DB.HostCursor | None) -> list[str | int]:
     """已确认行末与超长行扫描位置各验前 64 字节。缺少指纹的旧位置按失配重读。"""
     if cur is None:
         return ["", 0, 0, "", ""]
@@ -186,7 +216,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
         cmd = ["bash", "-c", remote]
     try:
         kw = {"input": stdin_data} if stdin_data is not None else {"stdin": subprocess.DEVNULL}
-        r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+        r = cast("_TextRun", L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         return None, "ssh 超时"
     if r.returncode != 0:
@@ -215,7 +245,7 @@ def _clock_alive(seg: str) -> tuple[int | None, bool | None]:
     return clock, (None if pl is None else pl[4:].isdigit())
 
 
-def lease_part(raw: str | None) -> dict | None:
+def lease_part(raw: str | None) -> LS.LeaseReading | None:
     """fetch 读回的原文里服务租约那一段（第 9 段）→ lease.parse 的结果；这一轮没读到为 None。"""
     parts = raw.split(SEP + "\n") if raw else []
     return LS.parse(parts[8]) if len(parts) > 8 else None
@@ -347,7 +377,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     p_by_hid = {p["host_id"]: p for p in pm.values()}
     # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的；
     # 域 domain 下的是同一共享盘上几台一起领的共享清单（#671 B4），同样标 pool，pool_id 是 DOMAIN
-    def tag(hid):
+    def tag(hid: str) -> _Tag:
         if hid == DOMAIN:
             return {"label": DOMAIN_LABEL, "state": "pool", "pool_id": DOMAIN, "returned": None, "standalone": False}
         if is_pool_id(hid):
@@ -360,7 +390,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs}
             for k, (home, qs) in files.items() for hid in [k.partition("\t")[0]] if hid not in act]
     seen = {reg_key(x["host"], x["home"]) for x in rest}
-    def _prev_key(hid: str, x: dict) -> tuple:
+    def _prev_key(hid: str, x: dict) -> tuple[str, ...]:
         wh = str(x.get("home") or "").rstrip("/")
         st_flag = x.get("standalone") if "standalone" in x else (host_caps(known[hid]).home[0] == "local" if hid in known else False)
         return ("host", hid, wh) if st_flag else ("shared", wh)
@@ -483,10 +513,10 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
         home = key[-1]
         if err or not isinstance(data, dict):
             raise ConfigError(f"未能核实 Agent 主机 {h['id']}（{home}）的任务和登记（{err or '读不到状态'}），请恢复连接后重试")
-        regs_list = data.get("regs") if isinstance(data.get("regs"), list) else []
+        regs_list = cast(list, data.get("regs")) if isinstance(data.get("regs"), list) else []
         if any(isinstance(q, dict) and q.get("project") == pid for q in regs_list):
             raise ConfigError("项目仍有队列登记，请先移除登记")
-        ovrs = data.get("overrides") if isinstance(data.get("overrides"), list) else []
+        ovrs = cast(list, data.get("overrides")) if isinstance(data.get("overrides"), list) else []
         if any(isinstance(o, dict) and o.get("target") == pid and o.get("kind") in {"pause", "focus"}
                and (not o.get("until") or o["until"] > time.time()) for o in ovrs):
             raise ConfigError("项目仍有主机上的暂停或优先设置，请先撤销")
@@ -581,7 +611,7 @@ def gpu_busy(st: dict, rows: list[dict]) -> list[dict]:
     return out
 
 
-_EXPIRE_ERR = [None]
+_EXPIRE_ERR: list[str | None] = [None]
 
 
 def _expire(t: float) -> None:
@@ -692,12 +722,12 @@ def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: fl
 
 
 HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
-def _hist_key(r: dict) -> tuple:
+def _hist_key(r: dict) -> _HistKey:
     """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
     return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
 
 
-def _hist_add(idx: tuple, rows: list) -> None:
+def _hist_add(idx: _HistIndex, rows: list[tuple[int, str, dict]]) -> None:
     """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat, meta)。
     groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好；
     meta {"pruned": 上次按保留期淘汰的时刻}（_hist_prune）。"""
@@ -715,7 +745,7 @@ def _hist_add(idx: tuple, rows: list) -> None:
     _hist_flat(idx, {(key[0], key[1][0]) for key in touched})
 
 
-def _hist_flat(idx: tuple, pairs: set) -> None:
+def _hist_flat(idx: _HistIndex, pairs: set[tuple[str, str | None]]) -> None:
     """按 groups 重排这几个 (来源主机, 项目) 的 flat；一类都不剩的去掉。"""
     groups, flat, _ = idx
     for src, p in pairs:
@@ -729,7 +759,7 @@ def _hist_flat(idx: tuple, pairs: set) -> None:
 HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表里按保留期删最旧的行不让 usage_index 重建，不淘汰的话过期的类会一直留在内存里
 
 
-def _hist_prune(idx: tuple, cut: float, t: float) -> None:
+def _hist_prune(idx: _HistIndex, cut: float, t: float) -> None:
     """把结束时刻早于 cut（保留期外）的项从转送索引里去掉，一类都不剩的整类删掉；每 HIST_PRUNE_S 秒至多一次。"""
     groups, _, meta = idx
     if t - meta.get("pruned", 0.0) < HIST_PRUNE_S:
@@ -748,25 +778,25 @@ def _hist_prune(idx: tuple, cut: float, t: float) -> None:
     _hist_flat(idx, pairs)
 
 
-def _hist_stream(flat: list, src: str):
+def _hist_stream(flat: _HistFlat, src: str) -> Iterator[tuple[float, str, int, _HistKey]]:
     """归并用：给一台的 flat 每条带上来源主机，惰性地出（只走到挑够为止）。"""
     for nt, rid, key in flat:
         yield nt, src, rid, key
 
 
-def _hist_pick(hid: str, target_pids: set, t: float) -> list[tuple[str, dict]]:
+def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dict]]:
     """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
     各来源的 flat 按（结束时刻从新到旧、主机名、行 id）归并着走，挑够就停，只取回被选中的那几行（store.usage_rows_by_id）；
     挑法与逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。取回时行已被删（替换、修剪）就重建索引再挑一次。"""
     cut = t - USAGE_KEEP_S
     for attempt in (0, 1):
         with DB.USAGE_INDEX_LOCK:
-            idx = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
+            idx: _HistIndex | None = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
             if idx is None:
                 return []
             _hist_prune(idx, cut, t)
             flat = idx[1]
-            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat) if src != hid and p in target_pids and flat[(src, p)]]
+            streams = [_hist_stream(flat[(src, p)], src) for src, p in cast(list[tuple[str, str | None]], sorted(flat)) if src != hid and p in target_pids and flat[(src, p)]]
             counts: dict[tuple, int] = {}
             chosen = []
             for nt, src, rid, key in heapq.merge(*streams):
@@ -850,7 +880,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
 
 def _deps_board_payload(
     h: dict,
-    board_deps: dict | None,
+    board_deps: Mapping[str, Any] | None,
     projects: list[dict],
     t: float,
     snap: dict | None = None,
@@ -988,7 +1018,7 @@ def _worker_sched_limits(h: dict, sh: dict, *, standalone: bool, is_eph: bool) -
 
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
-               board_deps: dict | None = None):
+               board_deps: WA.DependencySnapshot | None = None) -> tuple[dict[tuple[str, str], dict], _Put]:
     """给 worker 的文件（eta.json、sched.json、returned.json；独立机另带 hist_shared.json；overview.fetch 变了才写）：运行中任务的预计结束（项目看板按日志进度算的）给 worker 推演，
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
@@ -1081,7 +1111,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                     if pw_by_pool.get(claim_pids[0]):
                         sh["person_weight"] = dict(pw_by_pool[claim_pids[0]])
                 elif len(claim_pids) > 1 and any(pw_by_pool.get(pid) for pid in claim_pids):
-                    sub_pm = {pid: pool_map[pid] for pid in claim_pids}
+                    sub_pm = {pid: cast(dict, pool_map)[pid] for pid in claim_pids}
                     eff = _sched_person_weights((snap or {}).get("hosts") or [], sub_pm, fcfg, None)
                     pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
                     if pw_eff:
@@ -1324,7 +1354,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
              groups: dict[str, list[str]] | None = None,
              per_user: dict[str, list[str]] | None = None,
              user_groups: dict[str, dict[str, list[str]]] | None = None,
-             host_active: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
+             host_active: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict | None, dict | None, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。
@@ -1390,7 +1420,7 @@ def _build_sched_ctx(projects: list[dict], t: float) -> tuple[dict, dict, dict, 
     return sw, pm_init, fcfg, people
 
 
-def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, str]:
+def push_host_sched(h: dict, *, ssh_fn: _SSH | None = None, timeout: int = 20) -> tuple[bool, str]:
     """立即计算并将单台主机的最新 sched.json（含 allowed_projects / owner_projects）同步落盘到目标机（#481）：
     确保撤回共享/授权并勾选强停时，worker 在处理 kills.json 之前已读到新白名单，绝不因释放槽位误放行被撤回者的后续排队任务。"""
     t = time.time()
@@ -1429,14 +1459,14 @@ def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, s
         return False, str(e)
 
 
-def _gather_hosts(hcfg: dict, put, use_ssh: bool, old: dict, t: float) -> tuple[dict, dict, dict, dict] | None:
+def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> tuple[dict[str, dict], dict[str, dict], L._LanState, _Readings] | None:
     """先采集参与租约仲裁的主机。仅主节点继续采集其他主机并补读共享域登记。"""
     homes = LS.homes(list(hcfg.values()))
     lease_ids = {h["id"] for g in homes.values() for h in g}
     by = {}
     for h in hcfg.values():
         in_lease = h["id"] in lease_ids
-        item = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}))
+        item: dict[str, Any] = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}))
         if not use_ssh:
             item["ssh"] = None
         by[h["id"]] = item
@@ -1454,8 +1484,9 @@ def _gather_hosts(hcfg: dict, put, use_ssh: bool, old: dict, t: float) -> tuple[
     by_lease = {k: v for k, v in by.items() if k in lease_ids}
     by_other_ssh = {k: v for k, v in by.items() if k not in lease_ids and host_caps(v).link != "agent"}
     by_other_agent = {k: v for k, v in by.items() if k not in lease_ids and host_caps(v).link == "agent"}
-    lan, got = L.gather(by_lease, fetch, lambda k: LK.needs_lan(by_lease[k]), t) if by_lease else ({"ok": True, "since": None}, {})
-    readings = {home: [lease_part(got[h["id"]][0]) for h in g] for home, g in homes.items()}
+    # 首轮只读 SSH 文本，随后还会往同一字典填入 Agent 的结构化回包。
+    lan, got = cast("tuple[L._LanState, _Readings]", L.gather(by_lease, fetch, lambda k: LK.needs_lan(by_lease[k]), t) if by_lease else ({"ok": True, "since": None}, {}))
+    readings = {home: [lease_part(cast(str | None, got[h["id"]][0])) for h in g] for home, g in homes.items()}
     if LS.decide(readings, list(homes), t) != "primary":   # 租约在别人手里（#163）：这一轮到此为止，先确认主租约再碰不参与仲裁的独立主机
         reset_sent()
         return None
@@ -1603,7 +1634,7 @@ WAIT_WINDOW_S = 86400
 
 
 def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, fcfg: dict | None,
-                          sh_pw: dict | None, *, by_pool_pw: dict[str, dict] | None = None) -> dict[str, float]:
+                          sh_pw: dict | None, *, by_pool_pw: Mapping[str, dict | None] | None = None) -> dict[str, float]:
     """计算全局调度卡展示用的一致人员权重 {pk: pw}（#455、#800）：
     优先读取 hosts.toml 的 [pools.*].member_weights（保存后立即所见即所得）；
     同一人员在全局调度卡所有项目中统一使用其跨参与聚合的算力池按在线 GPU 数（无在线按主机数）加权折算的唯一权重
@@ -1729,17 +1760,17 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     cfg_w = (sw.get("weight") or {}) if (not sw_given or "weight" in sw) else None
     by = pause_by()
     people = F.project_people(ids) if people is None else people
-    def flag(kind, pid):
+    def flag(kind: Literal["pause", "focus"], pid: str) -> _Flag | None:
         if pid in (sw.get(kind) or {}):
-            return {"until": sw[kind][pid], "hosts": None, **({"by": by.get(pid)} if kind == "pause" else {})}
+            return cast("_Flag", {"until": sw[kind][pid], "hosts": None, **({"by": by.get(pid)} if kind == "pause" else {})})
         on = [(h["id"], o) for h in hosts for o in (h.get("status") or {}).get("overrides") or []
               if o["kind"] == kind and o.get("target") == pid and not o.get("global")]
         if not on:
             return None
-        return {"until": max((o.get("until") for _, o in on), key=lambda u: u or float("inf")), "hosts": sorted({h for h, _ in on}),
-                **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})}
+        return cast("_Flag", {"until": max((o.get("until") for _, o in on), key=lambda u: u or float("inf")), "hosts": sorted({h for h, _ in on}),
+                              **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})})
     keys = {p: F.share_key(n) for p, n in people.items() if n}
-    cuse_raw = sh.get("cuse") if isinstance(sh.get("cuse"), dict) else sh["use"]
+    cuse_raw = cast(dict, sh.get("cuse")) if isinstance(sh.get("cuse"), dict) else sh["use"]
     puse = person_use({"own": keys}, cuse_raw)
     by_pool_pw = {pid: s.get("person_weight") for pid, s in sh_by_pool.items()} if sh_by_pool else None
     eff_pw = _sched_person_weights(scope_hosts, eff_pool_map, fcfg, sh.get("person_weight"), by_pool_pw=by_pool_pw)
@@ -1827,7 +1858,7 @@ def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool,
     return miss
 
 
-def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
+def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] = platform_ok, per_host: dict | None = None,
            fleet_ids: set[str] | frozenset[str] | None = None,
            fleet_cfg: dict | None = None,
            per_user: dict[str, list[str]] | None = None,
@@ -1955,7 +1986,7 @@ def _relaunch_err(text: str) -> str:
     return (lines[-1][:120] if lines else "")
 
 
-def relaunch(snap: dict, start=None) -> list[str]:
+def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) -> list[str]:
     """主机清单里标了 worker = "auto" 的主机：能连上而 worker 不在（多半是容器重启），就拉起 worker（10 分钟内最多一次）。
     是否允许拉起与 config.member_manage_state 共用唯一判定 config.relaunch_state：
     - 手动 labmon worker stop 写下的 manual:* 标记不自动拉起，status.json 读不出的也不拉（worker 多半还在）；
@@ -1974,7 +2005,7 @@ def relaunch(snap: dict, start=None) -> list[str]:
     for h in snap["hosts"]:
         rs = relaunch_state(h)
         if rs["code"] == "slow":                     # 进程在、这一轮慢（#599）：不替换；同一次慢（按状态时刻认）只记一条
-            rec = last.get(h["id"]) if isinstance(last.get(h["id"]), dict) else {}
+            rec = cast(dict, last.get(h["id"])) if isinstance(last.get(h["id"]), dict) else {}
             key = (h.get("status") or {}).get("t") or 0
             if rec.get("slow") != key:
                 last[h["id"]] = {**rec, "slow": key}
@@ -2039,7 +2070,7 @@ def _event_batch(data: bytes, offset: int, scan: int, size: int) -> tuple[list[d
     return rows, scan + end, scan + end, reason
 
 
-def _event_reply(segment: str) -> tuple:
+def _event_reply(segment: str) -> tuple[int, list[dict], str, _Cursor]:
     """还原远端读窗，前缀只用于对齐首行和计算新位置指纹，不作为事件解析。"""
     (epoch, old), ino, size, reset, encoded = json.loads(segment)
     inode, offset, scan, fp, _ = old
@@ -2092,7 +2123,7 @@ def _keep_ssh_events(sd: Path, hid: str, segment: str, t: float) -> None:
     _keep_log(sd, hid, rows, t, epoch=epoch, cursor=cursor)
 
 
-def _keep_log(sd: Path, hid: str, events: list[dict], t: float, *, epoch: int | None = None, cursor: tuple | None = None) -> None:
+def _keep_log(sd: Path, hid: str, events: list[dict], t: float, *, epoch: int | None = None, cursor: _Cursor | None = None) -> None:
     """归还与回包提交互斥。即使采集时还没有游标，归还前的回包也不能写回。"""
     with _KEEP_LOCK:
         if epoch is None:
@@ -2109,8 +2140,8 @@ def _keep_log(sd: Path, hid: str, events: list[dict], t: float, *, epoch: int | 
                 return
             DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP, conn=conn)
             if changed:
-                ino, offset, scan, fp, scan_fp = cursor[1]
-                meta = {"fp": fp}
+                ino, offset, scan, fp, scan_fp = cast(tuple[str, int, int, str, str], cast("_Cursor", cursor)[1])
+                meta: dict[str, str | int] = {"fp": fp}
                 if scan > offset:
                     meta.update(scan=scan, scan_fp=scan_fp)
                 DB.set_cursor(hid, "events", inode=ino, offset=offset, updated_at=t, meta=meta, conn=conn)
