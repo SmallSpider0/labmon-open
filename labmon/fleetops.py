@@ -1120,45 +1120,85 @@ def _clear_stopped(sid: str) -> None:
 class _TruncatedJobs(P.PlatformError):
     """不能凭部分结果确认作业身份。"""
 
+    def __init__(self, name: str) -> None:
+        super().__init__(f"{name} 的作业列表截断，无法确认作业身份或运行状态")
+
 
 def _named_jobs(cli: P.Client, name: str) -> list[dict]:
     """按名查询仍有下一页时，既不能认定作业已停，也不能认定是新作业。"""
     rows = cli.jobs(name)
     if P.jobs_truncated(rows):
-        raise _TruncatedJobs(f"{name} 的作业列表截断，无法确认作业身份或运行状态")
-    return rows
+        raise _TruncatedJobs(name)
+    return P.unique_jobs(rows)
 
 
 def _find_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], None]) -> tuple[dict | None, list[dict], str | None, bool]:
-    """平台上这一台运行中的作业：作业名（s["job"]）、资源池对、端口 22→port。返回 (作业, 角色, 对不上的原因, 作业是否确实不在运行)。
-    第一页截断或没有匹配项就按名字查一次。"""
+    """返回 (作业, 角色, 对不上的原因, 作业是否确实不在运行)。"""
+    try:
+        return _lookup_job(cli, jobs, s, human, {})
+    except _TruncatedJobs as exc:
+        return None, [], str(exc), False
+
+
+def _lookup_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], None],
+                roles_by_id: dict[str, list[dict]]) -> tuple[dict | None, list[dict], str | None, bool]:
+    """核对先认已有的端口命中。按名首页仍可能漏项时，最多补读一页找正向证据。"""
     def cands(js: list[dict]) -> list[dict]:
-        return [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"] and _running(j)]
-    cs = [] if P.jobs_truncated(jobs) else cands(jobs)
-    if not cs:
+        return [j for j in P.unique_jobs(js) if _slot_job_key(j) == (s["job"], s["pool"]) and _running(j)]
+
+    cs = cands(jobs)
+    match = _match_job(cli, cs, s, human, roles_by_id=roles_by_id)
+    if match[0] is not None or (cs and not P.jobs_truncated(jobs)):
+        return match
+    human()
+    named = cli.jobs(s["job"])
+    partial = P.jobs_truncated(named)
+    observed = [*jobs, *named] if partial else named
+    cs = cands(observed)
+    match = _match_job(cli, cs, s, human, roles_by_id=roles_by_id)
+    if match[0] is not None or not partial:
+        return match
+    if len(named) == P.JOB_PAGE_SIZE:
         human()
-        try:
-            cs = cands(_named_jobs(cli, s["job"]))
-        except _TruncatedJobs as exc:
-            return None, [], str(exc), False
-    return _match_job(cli, cs, s, human)
+        extra = cli.jobs(s["job"], page_num=2)
+        match = _match_job(cli, cands([*observed, *extra]), s, human, roles_by_id=roles_by_id)
+        if match[0] is not None:
+            return match
+    # 平台没有跨页一致性保证，补页只用来找能验明端口的作业。
+    raise _TruncatedJobs(s["job"])
 
 
-def _match_job(cli: P.Client, cs: list[dict], s: dict, human: Callable[[], None]) -> tuple[dict | None, list[dict], str | None, bool]:
-    """只接收已核过分页的同名、同池运行中候选，过滤后的行数不代表页长。"""
+def _read_job_roles(cli: P.Client, jid: str | int, human: Callable[[], None],
+                    roles_by_id: dict[str, list[dict]]) -> list[dict]:
+    key = str(jid)
+    if key not in roles_by_id:
+        human()
+        roles_by_id[key] = cli.roles(jid)
+    return roles_by_id[key]
+
+
+def _match_job(cli: P.Client, cs: list[dict], s: dict, human: Callable[[], None], *,
+               roles_by_id: dict[str, list[dict]] | None = None) -> tuple[dict | None, list[dict], str | None, bool]:
+    """核对同名同池运行中的候选，由调用方判断列表是否足以确认停机。"""
     if not cs:
         return None, [], f"平台上没有运行中的 {s['job']}（{s['pool']}）", True
+    cache = {} if roles_by_id is None else roles_by_id
     missing_id = False
+    matched = None
+    matched_roles = []
     for j in cs:
-        if j.get("id") in (None, ""):
+        if P.job_id(j) is None:
             missing_id = True
             continue
-        human()
-        roles = cli.roles(j["id"])
+        roles = _read_job_roles(cli, j["id"], human, cache)
         if P.roles_port_ok(roles, s["port"]):
-            return j, roles, None, False
+            if matched is not None:
+                return None, [], f"运行中的 {s['job']} 有多个作业映射到 22→{s['port']}，无法确认作业身份", False
+            matched, matched_roles = j, roles
     if missing_id:
         return None, [], f"运行中的 {s['job']} 缺少作业 id，没法核对端口", False
+    if matched is not None:
+        return matched, matched_roles, None, False
     return None, [], f"运行中的 {s['job']} 端口映射都不是 22→{s['port']}", False
 
 
@@ -1224,21 +1264,37 @@ def _quota_context(cfg: dict) -> dict:
             by_jid[str(jid)] = (sid if sid in active_ids else None, e)
     plat_gpu: dict[str, int] = {}
     for row in (platform_state().get("running") or []):
-        if isinstance(row, dict) and row.get("id"):
+        if isinstance(row, dict) and (jid := P.job_id(row)) is not None:
             g = FB._pos_gpus(row.get("gpu"))
             if g is not None:
-                plat_gpu[str(row["id"])] = g
+                plat_gpu[jid] = g
     return {"boots": boots, "sts": sts, "hosts": hosts_by_id, "host_id_by_sid": host_id_by_sid,
             "by_jid": by_jid, "by_name_pool": by_name_pool, "plat_gpu": plat_gpu}
 
 
+def _slot_job_key(j: dict) -> tuple[str | None, str | None]:
+    return j.get("taskName"), j.get("poolName")
+
+
+def _truncated_slot_job(j: dict, pending: dict[tuple[str | None, str | None], set[str]],
+                        roles_by_id: dict[str, list[dict]]) -> bool:
+    """按同名同池圈定待确认作业，已读到的端口能排除不相干的作业。"""
+    ports = pending.get(_slot_job_key(j))
+    if not ports:
+        return False
+    actual = P.roles_ssh_ports(roles_by_id.get(P.job_id(j) or "", []))
+    return not actual or not ports.isdisjoint(actual)
+
+
 def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict,
-              unlisted_meta: dict[str | int | None, dict] | None = None) -> _Reconciliation:
+              unlisted_meta: dict[str | int | None, dict] | None = None, *,
+              pending: dict[tuple[str | None, str | None], set[str]] | None = None,
+              roles_by_id: dict[str, list[dict]] | None = None, partial: bool = False) -> _Reconciliation:
     """与平台核对的比对（纯函数，不连平台）。running：平台上运行中的作业；found：各台（sl 里的）找到的作业与详情 {id: (作业, from_detail 的字段)}；
     old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
     unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
-    返回 changes [(id, 规格变了的说明)]（镜像、CPU、内存、硬盘、IP 与上次存的不同）、rows（平台上运行中的作业，带登记到的 sid，
-    自用主机写“自用 <id>”，没登记的 None）、pools（各池运行中 GPU 卡数）、public（公用池 GPU 卡数）、issues（没登记的作业、公用池超全组上限）。"""
+    返回 changes（规格变动）、rows（已查到且可分类的运行中作业）、pools（各池已查到的 GPU 卡数）、public（公用池卡数）、issues（核对提示）。
+    截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
     changes = []
     for s in sl:
         if s["id"] not in found:
@@ -1248,14 +1304,19 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
             if o.get(k) is not None and d.get(k) is not None and o[k] != d[k]:
                 changes.append((s["id"], f"{s['holder']}（{s['id']}）的{name}由 {o[k]} 变为 {d[k]}"))
     mine = {s["id"] for s in sl if s.get("mine")}
-    by_id = {j.get("id"): (f"自用 {sid}" if sid in mine else sid) for sid, (j, _) in found.items()}
-    raw_sid_by_jid = {j.get("id"): sid for sid, (j, _) in found.items()}
+    raw_sid_by_jid = {P.job_id(j): sid for sid, (j, _) in found.items()}
     meta_map = unlisted_meta or {}
+    pending, roles_by_id = pending or {}, roles_by_id or {}
     rows, pools, issues = [], {}, []
-    for j in running:
+    if partial:
+        issues.append("平台作业首页未列全，未登记作业与运行中 GPU 卡数统计可能不全")
+    for j in P.unique_jobs(running):
         jid = j.get("id")
-        sid = by_id.get(jid) or (f"自用 {own[j.get('taskName')]}" if j.get("taskName") in own else None)
-        raw_sid = raw_sid_by_jid.get(jid) or (own.get(j.get("taskName")) if j.get("taskName") in own else None)
+        found_sid = raw_sid_by_jid.get(P.job_id(j))
+        own_sid = own.get(j.get("taskName"))
+        unconfirmed = found_sid is None and _truncated_slot_job(j, pending, roles_by_id)
+        raw_sid = found_sid or own_sid
+        sid = f"自用 {raw_sid}" if raw_sid and (found_sid in mine or found_sid is None) else raw_sid
         row = {"id": jid, "name": j.get("taskName"), "pool": j.get("poolName"), "created": j.get("createTime"),
                "left": j.get("unusedTime"), "sid": sid}
         if sid is None:
@@ -1272,14 +1333,17 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
         jg_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, default=None)
         if jg_known is not None and row.get("gpu") is None:
             row["gpu"] = jg_known
-        rows.append(row)
         jg = jg_known or 1
         pools[j.get("poolName")] = pools.get(j.get("poolName"), 0) + jg
+        if unconfirmed:
+            continue
+        rows.append(row)
         if sid is None:
             issues.append(f"平台上运行中、看板没登记：{j.get('taskName')}（{j.get('poolName')}，{_created(j)} 创建）")
     pub = sum(n for p, n in pools.items() if p not in cfg["private_pools"])
     if cfg.get("public_max") is not None and pub > cfg["public_max"]:
-        issues.append(f"公用池运行中 {pub} 卡，超过全组上限 {cfg['public_max']} 卡")
+        prefix = "已查到" if partial else ""
+        issues.append(f"{prefix}公用池运行中 {pub} 卡，超过全组上限 {cfg['public_max']} 卡")
     return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues}
 
 
@@ -1307,13 +1371,20 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
         r.human()
         jobs = cli.jobs()
-        running = [j for j in jobs if _running(j)]
+        running = [j for j in P.unique_jobs(jobs) if _running(j)]
         r.step(f"第一页 {len(jobs)} 条，运行中 {len(running)} 个")
         t = time.time() if t is None else t
         issues, found, stopped = [], {}, []
+        pending: dict[tuple[str | None, str | None], set[str]] = {}
+        roles_by_id: dict[str, list[dict]] = {}
         old, sl = boot(), FB.slots(cfg)                 # 组内服务器加自用主机（自用的克隆配置给“我”开新的时用）
         for s in sl:
-            j, roles, why, is_stopped = _find_job(cli, jobs, s, r.human)
+            try:
+                j, roles, why, is_stopped = _lookup_job(cli, jobs, s, r.human, roles_by_id)
+            except _TruncatedJobs as exc:
+                pending.setdefault((s["job"], s["pool"]), set()).add(str(s["port"]))
+                issues.append(f"{s['holder']}（{s['id']}）：{exc}")
+                continue
             if j is None:
                 issues.append(f"{s['holder']}（{s['id']}）：{why}")
                 if is_stopped:
@@ -1323,9 +1394,6 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             found[s["id"]] = (j, d)
             if C.is_scm_slot(s):
                 R.confirm_running(C.fleet_host_id(s) or s["id"], j)
-            if j not in running:
-                running.append(j)
-
             def upd(b: dict[str, Any], s: dict[str, Any] = s, j: dict[str, Any] = j, d: dict[str, Any] = d) -> None:
                 e = b.setdefault(s["id"], {})
                 if e.get("clone") and (e.get("clone_job") != j.get("id")
@@ -1334,6 +1402,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                         e.pop(k, None)
                 e.update(d, holder=s["holder"], job=j.get("taskName"), job_id=j.get("id"), src="平台核对", t=round(t))
             F.edit_state("boot.json", upd)
+        running = P.unique_jobs([*running, *(j for j, _ in found.values())])
         r.step(f"对上 {len(found)} / {len(sl)} 台")
         _sync_clones(r, cli, sl, found, issues, t)
         try:
@@ -1346,7 +1415,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             r.step(f"没读成：{x}")
         own = {h.get("platform_job"): h["id"] for h in active_hosts() if h.get("platform_job")}
         unlisted_meta: dict[str | int | None, dict] = {}
-        found_ids = {j.get("id") for j, _ in found.values()}
+        found_ids = {P.job_id(j) for j, _ in found.values()}
         own_cands = FB.own_candidate_people(cfg, account)
         all_ppl = FB.known_people_names(cfg)
         all_hs = C.all_hosts()
@@ -1355,7 +1424,8 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None))
         for j in running:
             jid = j.get("id")
-            if jid is None or jid == "" or jid in found_ids or j.get("taskName") in own:
+            key = P.job_id(j)
+            if key is None or key in found_ids or j.get("taskName") in own or _truncated_slot_job(j, pending, roles_by_id):
                 continue
             row_user = FB.job_platform_user(j)
             row_uid = FB.job_platform_user_id(j)
@@ -1380,8 +1450,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             if row_uid:
                 meta["platform_user_id"] = row_uid
             try:
-                r.human()
-                roles = cli.roles(jid)
+                roles = _read_job_roles(cli, jid, r.human, roles_by_id)
                 d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
                 ip = d.get("ip")
                 p22 = (d.get("ports") or {}).get("22")
@@ -1404,7 +1473,8 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             except Exception as x:  # noqa: BLE001 — 单条自有未登记作业详情失败不阻断核对
                 issues.append(f"读取未登记作业 {j.get('taskName')} 详情没成功：{x}")
             unlisted_meta[jid] = meta
-        rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta)
+        rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta,
+                        pending=pending, roles_by_id=roles_by_id, partial=P.jobs_truncated(jobs))
         issues += rec["issues"]
         res = {"t": round(t), "user": user, **({"user_id": cli_uid} if cli_uid else {}),
                "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]]}
@@ -1412,7 +1482,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         save_json(F.state_file("platform.json"), res)
         for sid, m in rec["changes"]:
             F._event("boot", sid, m, t)
-        r.done(f"{len(issues)} 处对不上" if issues else "都对得上")
+        r.done(f"{len(issues)} 条核对提示" if issues else "都对得上")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面显示原因
         r.fail(x)
 
@@ -1836,7 +1906,7 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
                 R.abort(hid, created)
             _srv(key, stop_sent=False)
         raise
-    _until(lambda: not any(x.get("id") == j["id"] and _running(x) for x in _named_jobs(cli, name)), "停下", wait_s, poll)
+    _until(lambda: not any(P.job_id(x) == P.job_id(j) and _running(x) for x in _named_jobs(cli, name)), "停下", wait_s, poll)
     _srv(key, stopped=True)
 
 
@@ -1896,7 +1966,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     命中立即抛 PlatformError 停止等待（绝不自动重试；活跃/等待态不额外调 cli.roles）。
     续租与换人、开机共用。进度：submit_sent（已提交）→ up（已运行，带新作业 id）。
     平台明确没收的（Refused）把 submit_sent 清掉再抛：什么都没提交，再点一次会克隆重开。返回平台上新作业那一行。"""
-    before = {x.get("id") for x in _named_jobs(cli, name)}
+    before = {P.job_id(x) for x in _named_jobs(cli, name)}
     _srv(key, submit_sent=True)
     try:
         cli.submit(c)
@@ -1905,7 +1975,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         raise
 
     def _poll_new() -> dict | None:
-        cands = [x for x in _named_jobs(cli, name) if x.get("id") not in before and x.get("taskName") == name and x.get("poolName") == pool]
+        cands = [x for x in _named_jobs(cli, name) if P.job_id(x) not in before and _slot_job_key(x) == (name, pool)]
         for x in cands:
             if _running(x):
                 if x.get("id") in (None, ""):
@@ -1978,10 +2048,10 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
     total = 0
     by_jid: dict[str, int] = {}
     unknown: list[dict] = []
-    for j in jobs:
+    for j in P.unique_jobs(jobs):
         if not _running(j) or FB.is_private(cfg, j.get("poolName") or "") != priv:
             continue
-        jid = str(j.get("id") or "")
+        jid = P.job_id(j) or ""
         sid, boot_rec = ctx["by_jid"].get(jid, (None, None))
         if sid is None:
             sid = ctx["by_name_pool"].get((str(j.get("taskName") or ""), str(j.get("poolName") or "")))
@@ -2013,7 +2083,7 @@ def _resolve_unknown_job_gpus(cli: P.Client, unknown: list[dict], *,
     unresolved: list[dict] = []
     skipped = skip_ids or set()
     for j in unknown:
-        jid = str(j.get("id") or "")
+        jid = P.job_id(j)
         if not jid or jid in skipped:
             unresolved.append(j)
             continue
@@ -2066,7 +2136,7 @@ def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
     after = max(0, n - old_gpus) + add_gpus
     if after > lim:
         _raise_over(n, after)
-    todo = [j for j in unknown if not (old_key and str(j.get("id") or "") == old_key)]
+    todo = [j for j in unknown if not (old_key and P.job_id(j) == old_key)]
     if not todo:
         return n, lim, priv
     resolved, unresolved = _resolve_unknown_job_gpus(cli, todo, human=human, skip_ids=probed_ids)
@@ -2530,9 +2600,9 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human: Callable[
     """平台上运行中、看板没登记的作业占的端口（各取一次详情，每次隔几秒）：挑端口时避开。note(文字)：进度写给页面看。
     gpus_out：可选 dict，顺带写入各未登记作业从 roles 读到的 GPU 卡数汇总（零额外平台请求，供 _new_job 复核多卡配额）；
     probed_out：可选 set，记录已调用过 cli.roles 的作业 ID，避免配额复核阶段重复查询同一作业。"""
-    known = {e["job_id"] for e in boot().values() if e.get("job_id") not in (None, "")}
+    known = {str(e["job_id"]) for e in boot().values() if e.get("job_id") not in (None, "")}
     own = {h.get("platform_job") for h in active_hosts() if h.get("platform_job")}
-    todo = [j for j in jobs if _running(j) and j.get("id") not in known and j.get("taskName") not in own]
+    todo = [j for j in P.unique_jobs(jobs) if _running(j) and P.job_id(j) not in known and j.get("taskName") not in own]
     out = []
     for k, j in enumerate(todo, 1):
         if j.get("id") in (None, ""):
@@ -2544,7 +2614,7 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human: Callable[
             d = from_detail({"workTaskRoleVOList": [role]})
             node = FB.ext_host(d.get("ip"), cfg)
             out += [(node, int(v)) for v in (d.get("ports") or {}).values() if node and str(v).isdigit()]
-        jid = str(j.get("id") or "")
+        jid = P.job_id(j)
         if probed_out is not None and jid:
             probed_out.add(jid)
         g_sum = _roles_gpu_total(roles)
@@ -2607,11 +2677,11 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
     final_gpus = FB.gpus_of_clone(FB.compose(base, "tmp", None, None, P.PORTS[0], spec=target_spec,
                                              gpus=req_gpus if kind == "open" else None))
     n, lim, priv, by_jid = _quota(jobs, cfg, pl, return_map=True)
-    old_gpus = (by_jid.get(str(oj.get("id") or "")) if oj else None) or (orig_gpus if old else 0)
+    old_gpus = (by_jid.get(P.job_id(oj) or "") if oj else None) or (orig_gpus if old else 0)
     after = max(0, n - (old_gpus if old else 0)) + final_gpus
     if lim is not None and after > lim:
         raise P.PlatformError(f"{'专用' if priv else '公用'}池运行中 {n} 卡（上限 {lim} 卡），再开 {final_gpus} 卡会超（开完 {after} 卡）；什么都没动")
-    running = [j["taskName"] for j in jobs if j.get("taskName") and _running(j) and (not oj or j.get("id") != oj.get("id"))]
+    running = [j["taskName"] for j in P.unique_jobs(jobs) if j.get("taskName") and _running(j) and (not oj or P.job_id(j) != P.job_id(oj))]
     job = FB.job_name(name, FB.taken_jobs(cfg, old["job"] if old else None, running))
     nodes = FB.pool_nodes(cfg, pl)
     unlisted_gpus: dict[str, int] = {}
@@ -2648,7 +2718,7 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
     sid = old["id"]
     # 上次核对存的运行中作业里删掉它：预览（taken_jobs）不再当它的名字占着。停了的按作业 id；平台上已没有它（oj 为空）的，
     # _old_job 刚读的列表里这个池已没有这个名字在运行，存着的同名同池的行都是过时的
-    gone = (lambda x: x.get("id") == oj.get("id")) if oj else (lambda x: x.get("name") == old["job"] and x.get("pool") == old["pool"])
+    gone = (lambda x: P.job_id(x) == P.job_id(oj)) if oj else (lambda x: x.get("name") == old["job"] and x.get("pool") == old["pool"])
     F.edit_state("platform.json", lambda d: d.get("running") is not None and d.update(running=[x for x in d["running"] if not gone(x)]))
     if old.get("mine"):
         hosts["return_mine"](sid)
