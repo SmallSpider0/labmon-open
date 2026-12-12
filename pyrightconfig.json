@@ -29,7 +29,17 @@
     "labmon/agent.py",
     "labmon/ephemeral.py",
     "labmon/client.py",
-    "labmon/lan.py"
+    "labmon/lan.py",
+    "labmon/api.py",
+    "labmon/borrow.py",
+    "labmon/colab_launch.py",
+    "labmon/colab_relay.py",
+    "labmon/depchain.py",
+    "labmon/deploy.py",
+    "labmon/dist.py",
+    "labmon/hostcheck.py",
+    "labmon/link.py",
+    "labmon/maint.py"
   ],
   "reportMissingImports": "error",
   "reportMissingTypeStubs": "none"

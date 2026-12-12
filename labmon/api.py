@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import nullcontext
+from typing import TYPE_CHECKING, Callable, TypedDict, Unpack, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -27,10 +28,30 @@ from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tag
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
-from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
+
+if TYPE_CHECKING:
+    # worker 门面动态填入导出名，按本模块使用的签名声明，保留运行时门面与打桩路径。
+    def base_name(name: str) -> str: ...
+    def cpu_line(st: dict) -> str | None: ...
+    def ka_lines(st: dict) -> list[str]: ...
+    def unacct_lines(st: dict) -> list[str]: ...
+    def format_status(st: dict, *, up: bool, projects: set[str], now: float | None) -> str: ...
+else:
+    from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
+
 from .worker.pure import DOMAIN, is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
 from .records import EVENT_KINDS, log_events, project_rows
 from .state import load_json, snapshot
+
+if TYPE_CHECKING:
+    _May = Callable[[str], bool]
+
+    class _ExtraOutput(TypedDict, total=False):
+        data: dict | list[dict] | None
+        after: list[str]
+
+    class _HostPools(TypedDict, total=False):
+        host_pools: dict[str, str]
 
 OVR = {"pause": ("add", "pause"), "resume": ("rm", "pause"), "focus": ("add", "focus"), "unfocus": ("rm", "focus"),
        "drain": ("add", "drain"), "undrain": ("rm", "drain")}
@@ -40,7 +61,10 @@ WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", 
 class Out:
     """一条命令的输出：p 打到标准输出、err 打到标准错误，done 收成回话。"""
 
-    def __init__(self):
+    o: list[str]
+    e: list[str]
+
+    def __init__(self) -> None:
         self.o, self.e = [], []
 
     def p(self, s: str = "") -> None:
@@ -49,7 +73,7 @@ class Out:
     def err(self, s: str) -> None:
         self.e.append(s + "\n")
 
-    def done(self, rc: int, **kw) -> dict:
+    def done(self, rc: int, **kw: Unpack[_ExtraOutput]) -> dict:
         return {"rc": rc, "out": "".join(self.o), "err": "".join(self.e), **kw}
 
 
@@ -129,7 +153,7 @@ def _host_state_text(raw: dict, se: dict | None) -> str:
         return "离线"
     if not worker_on(se):
         return "worker 未运行"
-    st = se.get("status") if isinstance(se.get("status"), dict) else {}
+    st = cast(dict, se.get("status")) if isinstance(se.get("status"), dict) else {}
     if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (st.get("overrides") or ())):
         return "排空中"
     return "在线"
@@ -142,7 +166,7 @@ def _ephemeral_state_text(e: dict) -> str:
     if ec.runner == "worker":
         if not worker_on(e):
             return "在线 · worker 未运行"
-        st = e.get("status") if isinstance(e.get("status"), dict) else {}
+        st = cast(dict, e.get("status")) if isinstance(e.get("status"), dict) else {}
         if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (st.get("overrides") or ())):
             return "在线 · 排空中"
     ph = str(e.get("phase") or "").strip().lower()
@@ -337,7 +361,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out}
     if scope is not None:
         res["project"] = project
-        res["compute_scope"] = PJ.compute_view(project, who=who, hosts=act_all, pool_map=pm)
+        res["compute_scope"] = PJ.compute_view(cast(str, project), who=who, hosts=act_all, pool_map=pm)
     return res
 
 
@@ -414,7 +438,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
     return format_status(e.get("status") or {}, up=worker_on(e), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
 
 
-def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may=None) -> list[dict]:
+def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may: _May | None = None) -> list[dict]:
     """返回 who 可对项目 project 下发即时控制或历史水印的全部活跃主机（常驻 own_hosts + 该项目在线临时 Agent，唯一实现，#739）。"""
     from . import ephemeral as EP
     own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
@@ -437,7 +461,7 @@ def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may=Non
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
-             by: str | None = None, check=None, own: bool = False, who: U.Ident | None = None) -> dict:
+             by: str | None = None, check: Callable[[str | None], None] | None = None, own: bool = False, who: U.Ident | None = None) -> dict:
     """labmon pause|resume|focus|unfocus|drain|undrain：项目的不带 --host 记在主机清单（所有主机，含之后加入的，#96），带 --host 的、drain 与 --now
     经 workerctl.override_each 下给那几台。每台一行：worker 打印的“生效中：…”，或 ssh 连不上的原因。
     by：谁下的（项目级暂停记进主机清单 [sched.pause_by]，#16；带 --host 的暂停、优先记进那几台指令的 by，#27）。
@@ -489,7 +513,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
             if kind != "drain" and not host_ids:      # 项目级设置随 sched.json 发给各主机
                 if check is not None:
                     check(None)
-                o.p("[labmon] " + set_sched_ovr(kind, tgt, action == "add", until if action == "add" else None, by=by))
+                o.p("[labmon] " + set_sched_ovr(kind, cast(str, tgt), action == "add", until if action == "add" else None, by=by))
                 if not (now and kind == "pause" and action == "add"):
                     return o.done(0)
                 imm = hs if immediate_hosts is None else ([x for x in immediate_hosts if x in set(hs)] if who is not None else immediate_hosts)
@@ -500,7 +524,11 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                         check(h)
                 rs = W.override_each(action, kind, tgt, hs, until, now, by=by if kind in ("pause", "focus") else None,
                                      expect_by=by if own and kind == "pause" else None,
-                                     **({"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {}))
+                                     # 仅 pause 分支读取 pool_map，该分支已在上面初始化。
+                                     **cast(
+                                         "_HostPools",
+                                         {"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {},  # pyright: ignore[reportPossiblyUnboundVariable, reportUnboundVariable]
+                                     ))
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
@@ -527,7 +555,7 @@ def _worker_domain_home(sub: str, rest: list[str], project: str | None) -> str:
     return P.domain_home(pj, new=sub == "add", root=rest[0], jobs=rest[1], snap=sn)
 
 
-def _worker_pool_clean(pcfg: dict, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may, *,
+def _worker_pool_clean(pcfg: dict, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may: _May | None, *,
                        cache: bool, scratch: bool, dry_run: bool, yes: bool) -> dict:
     if rest:
         return usage("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
@@ -598,7 +626,7 @@ def _worker_pool_fit(pcfg: dict, rest: list[str], project: str | None, lst: bool
     return {"rc": rc, "out": out, "err": ""}
 
 
-def _worker_pool(sub: str, hid: str, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may, lst: bool, *,
+def _worker_pool(sub: str, hid: str, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may: _May | None, lst: bool, *,
                  cache: bool, scratch: bool, dry_run: bool, yes: bool) -> dict | tuple[str, str | None]:
     """池内直接处理的动作返回响应，登记与撤登记返回目标主机和代办目录。"""
     rm_home = None
@@ -718,8 +746,8 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
 
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
-           lst: bool = False, may=None, who: U.Ident | None = None, *,
-           par=None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
+           lst: bool = False, may: _May | None = None, who: U.Ident | None = None, *,
+           par: str | float | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
     hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
@@ -817,7 +845,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
 
 
 def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str | None = None, *,
-               all_tags: bool = False, may=None, who: U.Ident | None = None) -> dict:
+               all_tags: bool = False, may: _May | None = None, who: U.Ident | None = None) -> dict:
     """labmon worker reset-hist <主机|pool|pool:<id>|all> --project <项目> (--tag <tag> | --name <任务名或前缀> | --all-tags)（#300/#784）：
     向目标主机所在的 worker_home 写入轻量历史峰值水印（绝不删 usage.jsonl、不影响时间线与 share.use），
     同一共享盘只写一次，同步记入看板本机副本与操作日志并返回中文回执。"""
@@ -899,7 +927,7 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
     return o.done(rc)
 
 
-def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
+def home_text(hid: str, may: _May | None = None, *, who: U.Ident | None = None) -> str:
     """worker status 末尾那一行：独立/临时主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
     act = active_hosts()
     me = next((h for h in act if str(h["id"]) == hid), None)
@@ -928,7 +956,7 @@ def project_init(hid: str, name: str | None, *, who: U.Ident | None = None) -> d
     return {"rc": rc, "out": out, "err": ""}
 
 
-def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
+def check(pid: str, text: str, may: _May | None = None, *, probe: bool = False) -> dict:
     """labmon check：按看板这边的用户级主机清单整套校验项目目录里那份（还没推上来的也行）。
     默认输出紧凑校验摘要（几台主机、几条清单通过校验）；probe=True（--probe）时打出各主机的完整探针规格 JSON（带上全局快照里本项目的登记）。
     may(主机 id)：看的人能不能用这台（普通用户经 users.may_host，#16）：不能用的只打一行，不打连接信息与探针规格（主机清单里有没有这台都一样）；None 全打。
@@ -1016,7 +1044,7 @@ def _delta(b: float | None) -> str:
 
 def _card(g: dict) -> str:
     """一张卡的一句：利用率、显存（MiB 换 GiB）；MPS 逻辑卡标 (MPS) 不显示“?%”；其余探针读不到的（nvidia-smi 回 N/A，记 None）写“?”。"""
-    def v(x, f):
+    def v(x: float | None, f: str) -> str:
         return "?" if x is None else format(x / 1024, f)
     if g.get("backend") == "mps":
         return f"卡 {g['index']} (MPS) {v(g.get('mem_used'), '.1f')}/{v(g.get('mem_total'), '.1f')} GiB"
@@ -1198,9 +1226,9 @@ def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: di
         if h is not None and caps_of_entry(h).home[0] == "ephemeral":
             t_art = EP.artifact_vol_text(j["artifact_dir"], h.get("mounts"))
             if t_art:
-                eph_done_arts.setdefault(hid, [])
-                if t_art not in eph_done_arts[hid]:
-                    eph_done_arts[hid].append(t_art)
+                eph_done_arts.setdefault(cast(str, hid), [])
+                if t_art not in eph_done_arts[cast(str, hid)]:
+                    eph_done_arts[cast(str, hid)].append(t_art)
 
     run = [j for j in jobs if j.get("status") == "running"]
     if run:
@@ -1449,7 +1477,8 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
     return o.done(0, data=d)
 
 
-def records(pid: str, host: str | None = None, cat: str | None = None, q: str | None = None, limit: int = 30, see=None, *, who: U.Ident | None = None) -> dict:
+def records(pid: str, host: str | None = None, cat: str | None = None, q: str | None = None, limit: int = 30,
+            see: Callable[[dict], bool] | None = None, *, who: U.Ident | None = None) -> dict:
     """labmon records（#52）：本项目所用主机（含 compute_scope 可用共有池入口）上算它的记录（records.project_rows，与项目页时间线的事件同一规则），新的在前，最多 limit 条。
     see：看的人能看哪些（users.visible）。data 是记录行。"""
     o = Out()
@@ -1474,12 +1503,13 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
         elif host not in hosts:
             o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
             return o.done(3, data=[])
-    ev_v = U.event_view(who)
+    # event_view 明确支持本机直调的 None，users.py 的签名尚未标可空。
+    ev_v = U.event_view(who)  # pyright: ignore[reportArgumentType, reportGeneralTypeIssues]
     rows = [ev_v(e) for e in project_rows(pid, hosts, host_filter, cat, q, limit, see)]
     if not rows:
         o.p("[labmon] 没有符合的记录")
     for e in rows:
-        name = EVENT_KINDS.get(e.get("kind"), (e.get("kind") or "",))[0]
+        name = EVENT_KINDS.get(cast(str, e.get("kind")), (e.get("kind") or "",))[0]
         on = e.get("host") or "、".join(e.get("hosts") or []) or "全部主机"
         o.p(f"{fmt_time(e['t'])} [{on}] {name}：{e.get('msg') or ''}")
         if e.get("detail"):

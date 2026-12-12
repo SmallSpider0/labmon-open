@@ -35,7 +35,7 @@ import time
 import tomllib
 import zipfile
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, BinaryIO, Iterator, Literal, NamedTuple, cast, overload
 from urllib.parse import quote, unquote, urlsplit
 
 from .config import COMMIT_RE, ConfigError, _blocks, _set_keys, _toml_val, fmt_time, host_pair
@@ -80,7 +80,15 @@ def short(c: str | None) -> str:
     return (c or "?")[:7]
 
 
-def _git(*args: str, binary: bool = False, cwd: str | None = None):
+if TYPE_CHECKING:
+    @overload
+    def _git(*args: str, binary: Literal[False] = False, cwd: str | None = None) -> str: ...
+
+    @overload
+    def _git(*args: str, binary: Literal[True], cwd: str | None = None) -> bytes: ...
+
+
+def _git(*args: str, binary: bool = False, cwd: str | None = None) -> str | bytes:
     try:
         r = subprocess.run(["git", "-C", cwd or str(HERE), *args], capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
@@ -142,7 +150,7 @@ def _hash(data: bytes) -> str:
 
 def _tar_files(tar: bytes) -> list[tuple[str, bytes]]:
     with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
-        return [(f"{NAME}/{m.name.removeprefix('./')}", tf.extractfile(m).read())
+        return [(f"{NAME}/{m.name.removeprefix('./')}", cast(BinaryIO, tf.extractfile(m)).read())
                 for m in tf.getmembers() if m.isfile() and "__pycache__" not in m.name]
 
 
@@ -313,7 +321,7 @@ def skill_of(pkg: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _install_lock(root: Path):
+def _install_lock(root: Path) -> Iterator[None]:
     with osutil.file_lock(root / "install.lock"):
         yield
 
@@ -512,7 +520,17 @@ def _os_err(err: OSError) -> str:
     return err.strerror or str(err)
 
 
-def _probe(path: Path, attr: str):
+if TYPE_CHECKING:
+    _PathTest = Literal["exists", "is_dir", "is_file", "is_symlink"]
+
+    @overload
+    def _probe(path: Path, attr: _PathTest) -> tuple[bool, None] | tuple[None, OSError]: ...
+
+    @overload
+    def _probe(path: Path, attr: Literal["readlink"]) -> tuple[Path, None] | tuple[None, OSError]: ...
+
+
+def _probe(path: Path, attr: _PathTest | Literal["readlink"]) -> tuple[bool | Path, None] | tuple[None, OSError]:
     """安全调用 Path 探测方法（exists/is_dir/is_file/is_symlink/readlink），捕获 Windows WinError 448/1920 或 EACCES 等 OSError。"""
     try:
         return getattr(path, attr)(), None
@@ -520,7 +538,7 @@ def _probe(path: Path, attr: str):
         return None, err
 
 
-def _path_is(path: Path, attr: str) -> bool:
+def _path_is(path: Path, attr: _PathTest) -> bool:
     return bool(_probe(path, attr)[0])
 
 
@@ -874,7 +892,7 @@ def hold_version() -> None:
     _HOLD = (fh, tok)
 
 
-def _prune(versions: Path, keep: set) -> None:
+def _prune(versions: Path, keep: set[str | None]) -> None:
     """删掉 versions/ 下的旧版本目录（#18：每装一版留一个 venv，以前从不删）；持 install.lock 调。
     keep：这次装的、切换前命令入口指着的、skill 入口指着的、当前进程这版；此外有进程持着 ready 共享锁的（hold_version：还在跑的旧 wait）也留着，
     试着加排它锁加上了才删（删的时候持着，起来的进程加不上共享锁）。没有 ready 的是装到一半断了的，一并删。"""
@@ -1183,7 +1201,7 @@ def _clip_summary_line(text: str, limit: int, *, focus_pos: int | None = None) -
     return f"…{mid}…" if mid else text[: limit - 1].rstrip() + "…"
 
 
-def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tuple[str, str]]:
+def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tuple[Literal["+"], str] | tuple[Literal["-"], str]]:
     """提取单节/单文件的精简变动行：先用未截断规范化内容比对，展示时再截断；优先新增/修改后的新行 (+)，其后纯删除行 (-)。"""
     old_raw = old_text.splitlines()
     new_raw = new_text.splitlines()
@@ -1209,7 +1227,7 @@ def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tupl
                 for c in added:
                     focus = None
                     if removed:
-                        ref = max(removed, key=lambda o: _first_diff_pos(o, c))
+                        ref = max(removed, key=lambda o: _first_diff_pos(o, cast(str, c)))
                         pos = _first_diff_pos(ref, c)
                         if pos > 0:
                             focus = pos
@@ -1394,7 +1412,7 @@ def _skill_diff_cached(old_commit: str, new_commit: str, repo_key: str) -> tuple
                             continue
                         dest = d / rel
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(tf.extractfile(m).read())
+                        dest.write_bytes(cast(BinaryIO, tf.extractfile(m)).read())
             except Unavailable:
                 pass
             dirs.append(d)
@@ -1439,7 +1457,7 @@ trap 'rm -rf "$D"' EXIT
 """
     if ca_name:
         sh += f"""{dec} "$D/{ca_name}" <<'LABMON_CA'
-{_heredoc("LABMON_CA", ca_pem)}"""
+{_heredoc("LABMON_CA", cast(bytes, ca_pem))}"""
     sh += f"""\"$PY\" -I - "$D/{name}" "{commit}" "{ca_name or ''}" <<'LABMON_INSTALL'
 import fcntl
 import subprocess
@@ -1485,7 +1503,7 @@ echo "[labmon] 安装完成（提交 {short(commit)}）。下一步：labmon log
     return "labmon-install.sh", sh
 
 
-def _upgrade_client_server_url(old_text: str, old_servers: list, pub: str, target_idx: int, path: Path) -> str | None:
+def _upgrade_client_server_url(old_text: str, old_servers: list[dict], pub: str, target_idx: int, path: Path) -> str | None:
     """在保留目标块其他字段、行尾注释、原换行风格与其他 [[servers]] 条目的前提下，将 target_idx 对应块的 url 原地升级为 pub。"""
     lines = old_text.splitlines(keepends=True)
     blocks = _blocks(lines, "[[servers]]")
@@ -1515,7 +1533,7 @@ def _upgrade_client_server_url(old_text: str, old_servers: list, pub: str, targe
     return "".join(lines[:s + 1] + updated_body + lines[end:])
 
 
-def _client_toml_intact(old_parsed: dict, new_text: str, expected_servers: list) -> bool:
+def _client_toml_intact(old_parsed: dict, new_text: str, expected_servers: list[dict]) -> bool:
     """写盘前双重校验：确保新文本经 tomllib.loads 合法解析，且顶层非 servers 键与全部 [[servers]] 条目严格符合预期。"""
     try:
         new_parsed = tomllib.loads(new_text)

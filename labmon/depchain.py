@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from typing import Callable
+
 from . import caps as CP
 from .config import ConfigError, active_hosts, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
@@ -36,7 +38,7 @@ def _pool_maps(hosts: list[dict], pool_map: dict[str, dict] | None = None) -> tu
     return pm, host_pool_id, excl_hosts, pool_target
 
 
-def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
+def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn: Callable[[str], str | None] | None) -> bool:
     """个人主机（含已共享的个人独立主机与 member_auto）是否允许项目 proj 参与依赖链唤醒建议（#236/#479/#481）。"""
     if not is_personal_host(cfg_h):
         return True
@@ -47,7 +49,7 @@ def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
 
 
 def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h: list[dict],
-                         scope_known: set[str], pm: dict[str, dict], owner_fn,
+                         scope_known: set[str], pm: dict[str, dict], owner_fn: Callable[[str], str | None] | None,
                          scope_cache: dict[str, dict]) -> bool:
     """主机 e 是否允许项目 proj 使用（唯一口径，dep_chain_wakes 用，#545）：
     依次核对个人主机隔离、projects.compute_scope（含算力池成员与资源白名单）、以及非配置态借用主机的 borrow.for。"""

@@ -23,7 +23,8 @@ import threading
 import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from types import ModuleType
+from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, cast
 
 from . import caps as CP
 from . import lan as L
@@ -31,6 +32,28 @@ from . import lease as LS
 from .worker import ops as WOPS
 from .worker import osutil as WOS
 from .worker import pure as WP
+
+if TYPE_CHECKING:
+    # 沿 caps 已有的配置引用复用注入回调。只有默认的 workerctl.ssh 接收 timeout。
+    _SSH = CP.CF.SshRunner
+
+    class _FetchOptions(TypedDict, total=False):
+        timeout: int
+        put: dict | None
+        t: float | None
+
+    class _PutOptions(TypedDict, total=False):
+        now: bool
+        timeout: int
+        ssh_fn: _SSH | None
+
+    class _OpOptions(TypedDict, total=False):
+        timeout: float | None
+        need_primary: bool | None
+        ssh_fn: _SSH | None
+
+    class _TimedSSH(Protocol):
+        def __call__(self, host: dict, remote: str, /, *, stdin: str, timeout: float) -> tuple[int, str]: ...
 
 _PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _READONLY_OPS = frozenset({"queue_ls", "queue_read_env", "job_log", "ping", "probe_now", "project_worker_state"})
@@ -73,10 +96,10 @@ _SSH_OPS_BOOTSTRAP = (
 )
 
 _BUNDLE_LOCK = threading.Lock()
-_BUNDLE_CACHE: tuple[Any, str, str] | None = None
+_BUNDLE_CACHE: tuple[tuple[tuple[int, int, int] | None, ...], str, str] | None = None
 
 
-def _mod_source_bytes(mod) -> bytes:
+def _mod_source_bytes(mod: ModuleType) -> bytes:
     fp = getattr(mod, "__file__", None)
     if fp and Path(fp).is_file():
         return Path(fp).read_bytes()
@@ -136,7 +159,7 @@ def build_ssh_ops_invocation(
 class LinkError(Exception):
     """传输层统一操作失败异常：code 为 HTTP 风格状态码，msg 为自然中文原因。"""
 
-    def __init__(self, code: int, msg: str, *, maybe: bool = False):
+    def __init__(self, code: int, msg: str, *, maybe: bool = False) -> None:
         super().__init__(msg)
         self.code = int(code)
         self.msg = str(msg)
@@ -146,7 +169,7 @@ class LinkError(Exception):
 class UnsupportedOpError(LinkError):
     """主机当前连通方式不支持该操作（msg 严格来自 caps.supports(caps, f'queue_ops:{op}')）。"""
 
-    def __init__(self, op: str, msg: str):
+    def __init__(self, op: str, msg: str) -> None:
         super().__init__(400, msg)
         self.op = str(op)
 
@@ -154,14 +177,14 @@ class UnsupportedOpError(LinkError):
 class LinkTransportError(LinkError):
     """底层连通失败（SSH 255、Agent 离线或超时），供多候选代办主机故障转移使用。"""
 
-    def __init__(self, msg: str):
+    def __init__(self, msg: str) -> None:
         super().__init__(502, msg)
 
 
 class Link(ABC):
     """主机传输适配抽象基类（fetch / put / op / ops / needs_lan）。"""
 
-    def __init__(self, host: dict, caps: CP.HostCaps):
+    def __init__(self, host: dict, caps: CP.HostCaps) -> None:
         self.host = host
         self.caps = caps
 
@@ -188,15 +211,15 @@ class Link(ABC):
             raise UnsupportedOpError(name, why)
 
     @abstractmethod
-    def fetch(self, **kw) -> tuple[Any, str | None]:
+    def fetch(self, **kw: Unpack[_FetchOptions]) -> tuple[str | dict | None, str | None]:
         """拉取或读取主机状态快照。"""
 
     @abstractmethod
-    def put(self, files: dict[str, dict], **kw) -> tuple[bool, str]:
+    def put(self, files: dict[str, dict], **kw: Unpack[_PutOptions]) -> tuple[bool, str]:
         """下发控制文件（如 sched.json / eta.json / returned.json）。"""
 
     @abstractmethod
-    def op(self, name: str, payload: dict | None = None, **kw) -> dict:
+    def op(self, name: str, payload: dict | None = None, **kw: Unpack[_OpOptions]) -> dict:
         """执行一项结构化远端操作；操作不受支持时统一抛 UnsupportedOpError。"""
 
 
@@ -209,12 +232,12 @@ class SSHLink(Link):
             return bool(self.host.get("ssh"))
         return True
 
-    def fetch(self, *, timeout: int = 60, **_kw) -> tuple[str | None, str | None]:
+    def fetch(self, *, timeout: int = 60, **_kw: object) -> tuple[str | None, str | None]:
         self._require_op("fetch")
         from . import overview as OV
         return OV.fetch(self.host, timeout=timeout)
 
-    def put(self, files: dict[str, dict], *, now: bool = True, timeout: int = 20, ssh_fn=None, **_kw) -> tuple[bool, str]:
+    def put(self, files: dict[str, dict], *, now: bool = True, timeout: int = 20, ssh_fn: _SSH | None = None, **_kw: object) -> tuple[bool, str]:
         self._require_op("put")
         LS.need("下发主机控制文件")
         from . import config as CF
@@ -243,14 +266,14 @@ class SSHLink(Link):
         )
         run = ssh_fn or W.ssh
         if ssh_fn is None:
-            rc, out = run(self.host, remote, stdin=stdin_data, timeout=timeout)
+            rc, out = cast("_TimedSSH", run)(self.host, remote, stdin=stdin_data, timeout=timeout)
         else:
             rc, out = run(self.host, remote, stdin=stdin_data)
         if rc == 0:
             return True, ""
         return False, (out or "").strip() or f"SSH 写入控制文件失败（退出码 {rc}）"
 
-    def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None, ssh_fn=None, **_kw) -> dict:
+    def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None, ssh_fn: _SSH | None = None, **_kw: object) -> dict:
         self._require_op(name)
         spec = payload or {}
         if name in WOPS.OPS_NAMES:
@@ -258,7 +281,7 @@ class SSHLink(Link):
             cmd, stdin_data = build_ssh_ops_invocation(self.host, name, spec, allow_shared=True)
             run = ssh_fn or W.ssh
             if ssh_fn is None and timeout is not None:
-                rc, out = run(self.host, cmd, stdin=stdin_data, timeout=timeout)
+                rc, out = cast("_TimedSSH", run)(self.host, cmd, stdin=stdin_data, timeout=timeout)
             else:
                 rc, out = run(self.host, cmd, stdin=stdin_data)
             if rc == 255:
@@ -349,12 +372,12 @@ class AgentLink(Link):
     def needs_lan(self) -> bool:
         return False
 
-    def fetch(self, *, put: dict | None = None, t: float | None = None, **_kw) -> tuple[dict | None, str | None]:
+    def fetch(self, *, put: dict | None = None, t: float | None = None, **_kw: object) -> tuple[dict | None, str | None]:
         self._require_op("fetch")
         from . import agent as AG
         return AG.fetch_overview(self.host, put=put, t=t)
 
-    def put(self, files: dict[str, dict], *, now: bool = False, timeout: float = 15.0, **_kw) -> tuple[bool, str]:
+    def put(self, files: dict[str, dict], *, now: bool = False, timeout: float = 15.0, **_kw: object) -> tuple[bool, str]:
         self._require_op("put")
         LS.need("下发主机控制文件")
         from . import agent as AG
@@ -364,7 +387,7 @@ class AgentLink(Link):
         return True, ""
 
     def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None,
-           need_primary: bool | None = None, **_kw) -> dict:
+           need_primary: bool | None = None, **_kw: object) -> dict:
         self._require_op(name)
         if name == "stop" and self.caps.source == "ephemeral":
             from . import ephemeral as EP
@@ -398,7 +421,7 @@ class AgentLink(Link):
         if name in WOPS.OPS_NAMES:
             if res.get("ok") and isinstance(res.get("data"), dict):
                 return res["data"]
-            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            data = cast(dict, res.get("data")) if isinstance(res.get("data"), dict) else {}
             err = data.get("error") or res.get("error") or res.get("out") or f"Agent 主机 {hid} 执行 {name} 失败"
             if res.get("rc") == 255 and not data.get("code"):
                 raise LinkTransportError(str(err))
@@ -414,15 +437,15 @@ class PushLink(Link):
     def needs_lan(self) -> bool:
         return False
 
-    def fetch(self, **_kw) -> tuple[Any, str | None]:
+    def fetch(self, **_kw: object) -> tuple[None, None]:
         self._require_op("fetch")
         return None, None  # pragma: no cover
 
-    def put(self, files: dict[str, dict], **_kw) -> tuple[bool, str]:
+    def put(self, files: dict[str, dict], **_kw: object) -> tuple[bool, str]:
         self._require_op("put")
         return False, ""  # pragma: no cover
 
-    def op(self, name: str, payload: dict | None = None, **_kw) -> dict:
+    def op(self, name: str, payload: dict | None = None, **_kw: object) -> dict:
         self._require_op(name)
         if name == "stop":
             from . import ephemeral as EP
@@ -462,7 +485,7 @@ def needs_lan(h: dict | None, *, caps: CP.HostCaps | None = None) -> bool:
 
 
 def ensure_lan(h: dict | None, *, t: float | None = None, force: bool = False,
-               caps: CP.HostCaps | None = None) -> dict:
+               caps: CP.HostCaps | None = None) -> L._LanState:
     """仅当主机链路依赖内网（link.needs_lan）时调用 lan.check；Agent / Push / 本地桩直接放行。"""
     if not needs_lan(h, caps=caps):
         return {"ok": True, "since": None}

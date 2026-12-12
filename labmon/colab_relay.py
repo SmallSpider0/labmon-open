@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 import types
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Required, Sequence, Tuple, TypedDict, Unpack, cast
 
 from . import client
 from . import ephemeral as EP
@@ -47,12 +47,50 @@ _REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check")      # �
 
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 
+if TYPE_CHECKING:
+    class _TrackerArgs(TypedDict, total=False):
+        """中继代填采样、释放与启动信息，其余参数透传给 EphemeralTracker。"""
+        url: Required[str | Sequence[str]]
+        token: Required[str]
+        project: Required[str]
+        job: str | None
+        host_id: str | None
+        instance_id: str | None
+        label: str | None
+        est_min: float | None
+        gpus: list[int] | None
+        sample_interval: float
+        artifact_dir: str | None
+        local_paths: list[str] | None
+        ca: str | None
+        unassign: bool
+        unassign_delay: float
+        fail_grace: float
+        phase: str | None
+        cu_rate: float | None
+        push_timeout: float
+        finish_timeout: float
+        finish_budget: float
+        finish_lock_wait: float
+        degraded_timeout: float
+        degraded_budget: float
+        degraded_lock_wait: float
+        on_stop: Callable[[], None] | None
+        poster: Callable[[str, str, dict[str, Any]], tuple[int, dict[str, Any]]] | None
+
+    class _TrackerOptions(_TrackerArgs, total=False):
+        accel: str | None
+        ttl_s: int | None
+
+    class _ResolvedTrackerArgs(_TrackerArgs):
+        ttl_s: int
+
 
 class ProbeError(RuntimeError):
     """这一轮 colab exec 没拿到结果（连不上、超时、输出不全）。"""
 
 
-def _code_names(code: types.CodeType) -> List[str]:
+def _code_names(code: types.CodeType) -> list[str]:
     out = list(code.co_names)
     for c in code.co_consts:
         if isinstance(c, types.CodeType):
@@ -60,7 +98,7 @@ def _code_names(code: types.CodeType) -> List[str]:
     return out
 
 
-def _default_names(src: str) -> List[str]:
+def _default_names(src: str) -> list[str]:
     """参数缺省值里引用的名字（如 block=ATTACH_LOG_READ_CHUNK）：它们在定义时求值，不在函数体的 co_names 里。"""
     fn = ast.parse(src).body[0]
     assert isinstance(fn, ast.FunctionDef)
@@ -75,21 +113,21 @@ def _strip_docstrings(src: str) -> str:
         body = getattr(node, "body", None)
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and body and isinstance(body[0], ast.Expr) \
                 and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
-            node.body = body[1:] or [ast.Pass()]
+            node.body = body[1:] or cast(list[ast.stmt], [ast.Pass()])
     return ast.unparse(tree)
 
 
 @functools.lru_cache(maxsize=None)
-def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
+def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
     """送到远端的源码：从 entries（缺省 relay_probe / relay_signal）出发，按引用自动收齐 labmon_ephemeral 里用到的函数、常量与模块。
 
     直接用 inspect.getsource 取现成实现，不另写一份；Python 3.8+ 标准库。
     """
-    funcs: Dict[str, str] = {}
-    consts: Dict[str, Any] = {}
-    mods: set = set()
+    funcs: dict[str, str] = {}
+    consts: dict[str, bool | int | float | str | re.Pattern] = {}
+    mods: set[str] = set()
 
-    def visit(name: str, *, prefer_mod: Any = None) -> None:
+    def visit(name: str, *, prefer_mod: types.ModuleType | None = None) -> None:
         if name in funcs or name in consts or name in mods:
             return
         if name in ("detect_started_at", "parse_phase"):
@@ -127,7 +165,7 @@ def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
     return "\n".join(head) + "\n\n\n" + "\n\n".join(funcs[k] for k in sorted(funcs))
 
 
-def build_remote_py_source(entry: str, args: Dict[str, Any]) -> str:
+def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
     """一次 colab exec 的 stdin：在私有命名空间里加载 entry 用到的那部分 remote_source 并调 entry(args)，结果夹在标记之间打印。
 
     全是 ASCII（非 ASCII 字符一律转义），不用 sys.argv，跑完删掉临时函数，不留在 kernel 的全局变量里。
@@ -152,10 +190,10 @@ def build_colab_argv(
     colab_bin: str,
     subcmd: str,
     *,
-    colab_config: Optional[str] = None,
-    server: Optional[str] = None,
-    extra_args: Optional[Sequence[str]] = None,
-) -> List[str]:
+    colab_config: str | None = None,
+    server: str | None = None,
+    extra_args: Sequence[str] | None = None,
+) -> list[str]:
     """google-colab-cli 的参数：--config 是全局选项放子命令前，-s 是子命令选项放子命令后；不经 shell。"""
     argv = [colab_bin]
     if colab_config:
@@ -168,7 +206,7 @@ def build_colab_argv(
     return argv
 
 
-def parse_marked_json(text: str) -> Dict[str, Any]:
+def parse_marked_json(text: str) -> dict[str, Any]:
     """从 colab exec 输出里去掉 ANSI 与前后杂音，取标记之间的 JSON 对象。"""
     clean = _ANSI_RE.sub("", text or "")
     s_idx = clean.rfind(_BEGIN_MARK)
@@ -186,7 +224,7 @@ def parse_marked_json(text: str) -> Dict[str, Any]:
     return obj
 
 
-def _default_runner(argv: Sequence[str], timeout: float, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
+def _default_runner(argv: Sequence[str], timeout: float, stdin_text: str | None = None) -> tuple[int, str, str]:
     """在本机跑 colab CLI：去掉 LABMON_TOKEN / LABMON_AGENT_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
     env = {k: v for k, v in os.environ.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -208,12 +246,12 @@ def exec_remote(
     runner: Runner,
     colab_bin: str,
     entry: str,
-    args: Dict[str, Any],
+    args: dict[str, Any],
     *,
-    colab_config: Optional[str] = None,
-    server: Optional[str] = None,
+    colab_config: str | None = None,
+    server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
     argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
     try:
@@ -226,7 +264,7 @@ def exec_remote(
     return parse_marked_json(combined)
 
 
-def post_via_client(url: str, token: str, payload: Dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> Tuple[int, Dict[str, Any]]:
+def post_via_client(url: str, token: str, payload: dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> tuple[int, dict[str, Any]]:
     """EphemeralTracker 的 poster：经 client.call 内网直连 POST /api/ephemeral/push。
 
     url 是 tracker 轮到的那个 client.toml 入口（只发这一个，换入口与墙钟上限由 EphemeralTracker.heartbeat 管）；
@@ -243,33 +281,33 @@ def post_via_client(url: str, token: str, payload: Dict[str, Any], timeout: floa
 class _RemoteSampler:
     """按 LocalSampler 的接口交出最近一次远端探测的结果；CPU 占用仍用 _CpuSampler 按远端单调时钟差分。"""
 
-    def __init__(self, data: Dict[str, Any]) -> None:
-        self._data: Dict[str, Any] = data
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data: dict[str, Any] = data
         self._cpu = LE._CpuSampler(raw=data.get("cpu") or {}, now_mono=data.get("mono"))
-        self._cpu_pct: Optional[float] = None
+        self._cpu_pct: float | None = None
 
-    def update(self, data: Dict[str, Any]) -> None:
+    def update(self, data: dict[str, Any]) -> None:
         self._data = data
         self._cpu_pct = self._cpu.sample(now_mono=data.get("mono"), raw=data.get("cpu") or {})
 
-    def gpus(self) -> List[Dict[str, Any]]:
+    def gpus(self) -> list[dict[str, Any]]:
         return [dict(g) for g in self._data.get("gpus") or [] if isinstance(g, dict)]
 
-    def cpu_pct(self) -> Optional[float]:
+    def cpu_pct(self) -> float | None:
         return self._cpu_pct
 
-    def cpu_count(self) -> Optional[float]:
+    def cpu_count(self) -> float | None:
         return self._data.get("cpu_count")
 
-    def mem(self) -> Optional[Dict[str, float]]:
+    def mem(self) -> dict[str, float] | None:
         m = self._data.get("mem")
         return dict(m) if isinstance(m, dict) else None
 
-    def storage(self, drive_root: Optional[str], local_paths: Optional[List[str]]) -> List[Dict[str, Any]]:
+    def storage(self, drive_root: str | None, local_paths: list[str] | None) -> list[dict[str, Any]]:
         return [dict(s) for s in self._data.get("storage") or [] if isinstance(s, dict)]
 
 
-def _log_result(data: Dict[str, Any]) -> Optional[Tuple[Tuple[int, int], int, bytes, bool]]:
+def _log_result(data: dict[str, Any]) -> tuple[tuple[int, int], int, bytes, bool] | None:
     import base64
     raw = data.get("log")
     if not isinstance(raw, list) or len(raw) != 4:
@@ -278,7 +316,7 @@ def _log_result(data: Dict[str, Any]) -> Optional[Tuple[Tuple[int, int], int, by
     return (int(inode[0]), int(inode[1])), int(off), base64.b64decode(b64 or ""), bool(reset)
 
 
-def resolve_ttl_s(interval: float, probe_timeout: float, ttl_s: Optional[int] = None) -> int:
+def resolve_ttl_s(interval: float, probe_timeout: float, ttl_s: int | None = None) -> int:
     """计算 relay 实际生效的 ttl_s（唯一实现）：显式传入时尊重用户值，缺省按 interval 与 probe_timeout 自动保底（上限 TTL_MAX）。"""
     if ttl_s is not None:
         return int(ttl_s)
@@ -295,16 +333,16 @@ class ColabRelay:
         self,
         *,
         colab_bin: str = "colab",
-        colab_config: Optional[str] = None,
-        server: Optional[str] = None,
-        pid: Optional[int] = None,
-        log_path: Optional[str] = None,
-        drive_root: Optional[str] = None,
+        colab_config: str | None = None,
+        server: str | None = None,
+        pid: int | None = None,
+        log_path: str | None = None,
+        drive_root: str | None = None,
         interval: float = LE.DEFAULT_INTERVAL,
         grace_s: float = LE.DEFAULT_GRACE,
         probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
         max_probe_fails: int = DEFAULT_MAX_PROBE_FAILS,
-        runner: Optional[Runner] = None,
+        runner: Runner | None = None,
     ) -> None:
         if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
             raise ValueError("--pid 必须为正整数")
@@ -321,20 +359,20 @@ class ColabRelay:
         self.probe_timeout = max(1.0, float(probe_timeout))
         self.max_probe_fails = max_probe_fails
         self._runner: Runner = _default_runner if runner is None else runner
-        self.starttime: Optional[int] = None
+        self.starttime: int | None = None
         self.tailer = LE._LogTailer(log_path) if log_path else None
         self.wake = threading.Event()
         self.local_sig = 0
         self.sync = EP.PeriodicSync(colab_bin)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
-    def call_remote(self, entry: str, args: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
+    def call_remote(self, entry: str, args: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         eff = self.probe_timeout if timeout is None else max(1.0, float(timeout))
         return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config, server=self.server,
                            timeout=eff)
 
-    def probe(self, *, first: bool = False, pgid: Optional[int] = None) -> Dict[str, Any]:
-        args: Dict[str, Any] = {"first": first, "drive_root": self.drive_root, "pid": self.pid,
+    def probe(self, *, first: bool = False, pgid: int | None = None) -> dict[str, Any]:
+        args: dict[str, Any] = {"first": first, "drive_root": self.drive_root, "pid": self.pid,
                                 "starttime": self.starttime, "pgid": pgid}
         if self.tailer is not None:
             args["log"] = self.log_path
@@ -362,7 +400,7 @@ class ColabRelay:
         self.wake.wait(timeout=sec)
         self.wake.clear()
 
-    def _ingest(self, tracker: LE.EphemeralTracker, sampler: _RemoteSampler, data: Dict[str, Any]) -> bool:
+    def _ingest(self, tracker: LE.EphemeralTracker, sampler: _RemoteSampler, data: dict[str, Any]) -> bool:
         """吃进一轮探测：日志行交给 tracker；目标还在跑才采样（退出后的 0% 不进运行期均值）。返回目标是否还在。"""
         if self.tailer is not None:
             self.tailer.apply(_log_result(data), tracker)
@@ -372,7 +410,7 @@ class ColabRelay:
             tracker._sample_once()
         return alive
 
-    def _pull_log(self, tracker: LE.EphemeralTracker, pgid: Optional[int] = None) -> None:
+    def _pull_log(self, tracker: LE.EphemeralTracker, pgid: int | None = None) -> None:
         """收尾前补拉一次远端日志增量再冲掉半行：停止期间（含 --grace 0）写出的进度与尾行不丢。"""
         if self.tailer is None:
             return
@@ -385,7 +423,7 @@ class ColabRelay:
     def _stop_target(self, tracker: LE.EphemeralTracker) -> int:
         """看板远程 stop：与 attach 同序，先 SIGTERM，等 grace 秒，还在就 SIGKILL（对进程组只清残留），补拉日志后收尾释放。"""
         force = False
-        pgid: Optional[int] = None
+        pgid: int | None = None
         if self.pid is not None:
             print("[labmon-colab-relay] 收到看板远程停止，向远端 PID {} 发 SIGTERM（宽限 {:g} 秒）".format(self.pid, self.grace_s),
                   file=sys.stderr, flush=True)
@@ -421,12 +459,12 @@ class ColabRelay:
         print("[labmon-colab-relay] 收到本机中断，已脱离中继（未停远端进程，也未释放实例）", file=sys.stderr, flush=True)
         return 128 + abs(self.local_sig)
 
-    def run(self, **tracker_kw: Any) -> int:
+    def run(self, **tracker_kw: Unpack[_TrackerOptions]) -> int:
         """首轮探测并建 tracker，之后每 interval 秒探测一次并上报，直到目标退出、远程 stop、本机中断或连续探测失败。
 
         本机 SIGINT/SIGTERM 只脱离：任何会停远端进程或释放实例的分支之前都先看一眼（同 attach，停止已发出后不再脱离）。
         """
-        def _on_sig(signum: int, _frame: Any) -> None:
+        def _on_sig(signum: int, _frame: types.FrameType | None) -> None:
             self.local_sig = signum
             self.wake.set()
 
@@ -486,14 +524,14 @@ class ColabRelay:
                 signal.signal(signal.SIGINT, prev[1])
 
 
-def start(relay: ColabRelay, **tracker_kw: Any) -> Tuple[LE.EphemeralTracker, _RemoteSampler, Dict[str, Any]]:
+def start(relay: ColabRelay, **tracker_kw: Unpack[_TrackerOptions]) -> tuple[LE.EphemeralTracker, _RemoteSampler, dict[str, Any]]:
     """首轮探测（核对云盘挂载、目标进程，取实例启动时刻与硬件），再按远端结果建 EphemeralTracker。
 
     首轮遇到瞬时 ProbeError 按短退避重试（不重试远端明确返回的 error，如目标不存在/云盘未挂）。
     远端核对不过抛 RuntimeError（同 attach），colab exec 连续不通抛 ProbeError。
     """
     attempts = 1 + max(0, int(FIRST_PROBE_RETRIES))
-    first: Optional[Dict[str, Any]] = None
+    first: dict[str, Any] | None = None
     for idx in range(attempts):
         try:
             first = relay.probe(first=True)
@@ -536,7 +574,8 @@ def start(relay: ColabRelay, **tracker_kw: Any) -> Tuple[LE.EphemeralTracker, _R
         started_at=float(first["started_at"]) + offset if first.get("started_at") is not None else None,
         start_wait=0.0,
         accel=accel,
-        **tracker_kw,
+        # accel 已弹出，ttl_s 已由 resolve_ttl_s 补齐。
+        **cast("_ResolvedTrackerArgs", tracker_kw),
     )
     return tracker, sampler, first
 
@@ -545,28 +584,28 @@ def relay_cli(
     *,
     project: str,
     job: str,
-    pid: Optional[int] = None,
-    log_path: Optional[str] = None,
-    host_id: Optional[str] = None,
-    instance_id: Optional[str] = None,
-    label: Optional[str] = None,
-    est_min: Optional[float] = None,
-    gpus: Optional[str] = None,
+    pid: int | None = None,
+    log_path: str | None = None,
+    host_id: str | None = None,
+    instance_id: str | None = None,
+    label: str | None = None,
+    est_min: float | None = None,
+    gpus: str | None = None,
     interval: float = LE.DEFAULT_INTERVAL,
-    ttl_s: Optional[int] = None,
+    ttl_s: int | None = None,
     grace_s: float = LE.DEFAULT_GRACE,
-    drive_root: Optional[str] = None,
-    artifact_dir: Optional[str] = None,
-    accel: Optional[str] = None,
-    cu_rate: Optional[float] = None,
-    phase: Optional[str] = None,
-    colab_bin: Optional[str] = None,
-    colab_config: Optional[str] = None,
-    server: Optional[str] = None,
+    drive_root: str | None = None,
+    artifact_dir: str | None = None,
+    accel: str | None = None,
+    cu_rate: float | None = None,
+    phase: str | None = None,
+    colab_bin: str | None = None,
+    colab_config: str | None = None,
+    server: str | None = None,
     stop_vm: bool = False,
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
     max_probe_fails: int = DEFAULT_MAX_PROBE_FAILS,
-    runner: Optional[Runner] = None,
+    runner: Runner | None = None,
 ) -> int:
     """`labmon colab relay` 入口。退出码：0 目标退出已收尾；143/137 远程停止；2 参数或远端核对不过；3 连不上远端或看板拒收；130/143 本机中断脱离。"""
     try:
