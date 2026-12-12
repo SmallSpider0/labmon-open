@@ -60,13 +60,103 @@ function toPanel() {
   if (h && !(d && DH[d.k](d.id) === h)) nav(h);
 }
 // 平台操作：确认后直接发起，无有效会话时后端第一步自动无感登录（#917 起全链路无验证码）
+const FOP_WIZ_ACTS = new Set(["wiz", "wizcancel", "wizadv", "wiznew", "wizgo"]);
+const FOP_PERSON_ACTS = new Set(["pgive", "padd", "pedit", "pdef", "pdel", "dklim", "person-pop-save", "pcancel", "psave"]);
+async function fopWizAct(act, body, panel) {
+  if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开新的：选了池（关了机的服务器已删掉登记，#632）
+    const x = body.ids ? srvById(body.ids[0]) : null, move = body.kind === "move";
+    await panel();
+    FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
+            person: move ? x?.holder || null : body.name || null,
+            spec: null, gpus: body.kind === "open" ? 1 : null, ack: false, newp: "", adv: false};
+    wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
+    return 1;
+  }
+  if (act === "wizcancel") { FWIZ = null; return 1; }
+  if (act === "wizadv") { FWIZ.adv = !FWIZ.adv; return 1; }
+  if (act === "wiznew") {
+    const n = FWIZ.newp.trim();
+    if (!NAME_RE.test(n)) { FWIZ.err = "名字也是平台作业名：只能用字母、数字、_ ~ -，最多 32 个"; render(false); return 2; }
+    FWIZ = {...FWIZ, person: n, newp: "", err: null}; wizPreview();
+    return 1;
+  }
+  if (act === "wizgo") {
+    const W = FWIZ;
+    const gpusVal = W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "" ? Number(W.gpus) : null;
+    await startOp(W.kind, {ids: W.sid ? [W.sid] : [], ...(W.kind === "move" ? {} : {person: W.person}), pool: W.pool,
+      ...(W.spec ? {spec: W.spec} : {}), ...(gpusVal != null ? {gpus: gpusVal} : {}), ack: W.ack && W.sid ? [W.sid] : []});
+    return 1;
+  }
+  return 0;
+}
+async function fopPersonAct(act, body) {
+  if (act === "pgive") {
+    if (popIs("pgive", body.name) && POP.place !== body.place) popClose();
+    popToggle("pgive", body.name, {route: location.hash, place: body.place, trigger: personTrigger(act, body.name, body.place)});
+    return 1;
+  }
+  if (act === "padd") {
+    const d = fops().defaults || {};
+    FPED = {name: "", image: d.image || "", run_cmd: d.run_cmd || "", note: "", isNew: true};
+    nav(DH.person("+"));
+    return 1;
+  }
+  if (act === "pedit" || act === "pdef" || act === "pdel") {
+    const n = body?.name || "", p = act === "pdef" ? fops().defaults || {} : fops().people?.[n] || {};
+    if (popIs(act, n) && POP.place !== body?.place) popClose();
+    popToggle(act, n, {route: location.hash, place: body?.place, trigger: personTrigger(act, n, body?.place),
+      draft: {name: n, image: p.image || "", run_cmd: p.run_cmd || "", note: p.note || ""}});
+    if (POP && act !== "pdel") FFOCUS = "fpimg";
+    return 1;
+  }
+  if (act === "dklim") {                      // 共享盘提醒线：在这人的抽屉里改，空着就是不设
+    const v = (document.getElementById("dklim")?.value || "").trim(), n = route().drw?.id;
+    if (v && !(+v > 0)) throw new Error("提醒线要写一个正数（GiB），不设就空着");
+    await diskSet({name: n, limit: v ? +v : null});
+    return 2;
+  }
+  if (act === "person-pop-save") {
+    const pop = POP;
+    if (!pop || !["pedit", "pdef", "pdel"].includes(pop.k) || pop.busy) return 2;
+    const {name, image, run_cmd, note} = pop.draft;
+    const defaults = pop.k === "pdef", remove = pop.k === "pdel";
+    document.activeElement?.blur();
+    pop.busy = true; pop.err = null; render(false);
+    try {
+      OPS = await fleetPost(defaults ? "defaults" : "person", defaults ? {image, run_cmd}
+        : remove ? {name, remove} : {name, image, run_cmd, note, create: false});
+      if (POP === pop) {
+        FFOCUS = pop.trigger; popClose();
+        if (remove) closeDrw();
+      }
+    } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
+    pop.busy = false;
+    return 1;
+  }
+  if (act === "pcancel") { const nw = FPED?.isNew; FPED = null; if (nw) closeDrw(); return 1; }
+  if (act === "psave") {                      // 新的人存好后，抽屉换成这人的
+    const nw = FPED.isNew, name = FPED.name.trim(), editing = FPED;
+    OPS = await fleetPost("person", {name, image: FPED.image, run_cmd: FPED.run_cmd, note: FPED.note, create: nw});
+    if (FPED !== editing) return 2;
+    FPED = null;
+    if (nw) { nav(DH.person(name)); if (ME?.scopes.includes("admin")) accLoad("users"); }
+    return 1;
+  }
+  return 0;
+}
 async function fopAct(act, body) {
   FERR = null;
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
   try {
-    if (act === "sync") {
+    if (FOP_WIZ_ACTS.has(act)) {
+      if (await fopWizAct(act, body, panel) === 2) return;
+    }
+    else if (FOP_PERSON_ACTS.has(act)) {
+      if (await fopPersonAct(act, body) === 2) return;
+    }
+    else if (act === "sync") {
       popToggle("sync", "", {route: location.hash, trigger: "fleet-sync"});
       const pop = POP;
       if (pop) {
@@ -131,66 +221,6 @@ async function fopAct(act, body) {
     }
     else if (act === "offpick") popToggle("off", body.ids[0]);
     else if (act === "offgo") { await dismissDone(); await startOp("off", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
-    else if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开新的：选了池（关了机的服务器已删掉登记，#632）
-      const x = body.ids ? srvById(body.ids[0]) : null, move = body.kind === "move";
-      await panel();
-      FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
-              person: move ? x?.holder || null : body.name || null,
-              spec: null, gpus: body.kind === "open" ? 1 : null, ack: false, newp: "", adv: false};
-      wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
-    } else if (act === "wizcancel") FWIZ = null;
-    else if (act === "wizadv") FWIZ.adv = !FWIZ.adv;
-    else if (act === "wiznew") {
-      const n = FWIZ.newp.trim();
-      if (!NAME_RE.test(n)) { FWIZ.err = "名字也是平台作业名：只能用字母、数字、_ ~ -，最多 32 个"; return render(false); }
-      FWIZ = {...FWIZ, person: n, newp: "", err: null}; wizPreview();
-    } else if (act === "wizgo") {
-      const W = FWIZ;
-      const gpusVal = W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "" ? Number(W.gpus) : null;
-      await startOp(W.kind, {ids: W.sid ? [W.sid] : [], ...(W.kind === "move" ? {} : {person: W.person}), pool: W.pool,
-        ...(W.spec ? {spec: W.spec} : {}), ...(gpusVal != null ? {gpus: gpusVal} : {}), ack: W.ack && W.sid ? [W.sid] : []});
-    } else if (act === "pgive") {
-      if (popIs("pgive", body.name) && POP.place !== body.place) popClose();
-      popToggle("pgive", body.name, {route: location.hash, place: body.place, trigger: personTrigger(act, body.name, body.place)});
-    }
-    else if (act === "padd") { const d = fops().defaults || {}; FPED = {name: "", image: d.image || "", run_cmd: d.run_cmd || "", note: "", isNew: true}; nav(DH.person("+")); }
-    else if (act === "pedit" || act === "pdef" || act === "pdel") {
-      const n = body?.name || "", p = act === "pdef" ? fops().defaults || {} : fops().people?.[n] || {};
-      if (popIs(act, n) && POP.place !== body?.place) popClose();
-      popToggle(act, n, {route: location.hash, place: body?.place, trigger: personTrigger(act, n, body?.place),
-        draft: {name: n, image: p.image || "", run_cmd: p.run_cmd || "", note: p.note || ""}});
-      if (POP && act !== "pdel") FFOCUS = "fpimg";
-    }
-    else if (act === "dklim") {                      // 共享盘提醒线：在这人的抽屉里改，空着就是不设
-      const v = (document.getElementById("dklim")?.value || "").trim(), n = route().drw?.id;
-      if (v && !(+v > 0)) throw new Error("提醒线要写一个正数（GiB），不设就空着");
-      return diskSet({name: n, limit: v ? +v : null});
-    }
-    else if (act === "person-pop-save") {
-      const pop = POP;
-      if (!pop || !["pedit", "pdef", "pdel"].includes(pop.k) || pop.busy) return;
-      const {name, image, run_cmd, note} = pop.draft;
-      const defaults = pop.k === "pdef", remove = pop.k === "pdel";
-      document.activeElement?.blur();
-      pop.busy = true; pop.err = null; render(false);
-      try {
-        OPS = await fleetPost(defaults ? "defaults" : "person", defaults ? {image, run_cmd}
-          : remove ? {name, remove} : {name, image, run_cmd, note, create: false});
-        if (POP === pop) {
-          FFOCUS = pop.trigger; popClose();
-          if (remove) closeDrw();
-        }
-      } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
-      pop.busy = false;
-    }
-    else if (act === "pcancel") { const nw = FPED?.isNew; FPED = null; if (nw) closeDrw(); }
-    else if (act === "psave") {                      // 新的人存好后，抽屉换成这人的
-      const nw = FPED.isNew, name = FPED.name.trim(), editing = FPED;
-      OPS = await fleetPost("person", {name, image: FPED.image, run_cmd: FPED.run_cmd, note: FPED.note, create: nw});
-      if (FPED !== editing) return;
-      FPED = null;
-      if (nw) { nav(DH.person(name)); if (ME?.scopes.includes("admin")) accLoad("users"); }
-    }
     else if (act === "ka") await startOp("ka", body);
     else if (BACTS.has(act)) await borrowAct(act, body?.ids?.[0] || POP?.id);
     else if (act === "kamark") popToggle("kamark", `${body.ids[0]}:${body.name}`, {busy: false, err: null});
