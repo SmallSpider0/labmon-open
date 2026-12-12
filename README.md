@@ -1,11 +1,11 @@
 # labmon
 
-本机各科研项目在实验室 GPU 服务器上跑实验的统一工具，四块：
+labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.html)可下载后离线打开，登录看板也能从「使用说明」展开。
 
-- **项目看板**（`/p/<id>/`）：本机定时经 ssh 在服务器上跑只读探针，汇成统一快照，渲染成一张数据内联的页面；一个项目一份 `monitor.toml`，服务器上不用装任何东西。
-- **工作台**（`/`）：各主机的资源、每个任务的用量、跨项目的放行顺序与推演、租期与续租、记录。
-- **服务器端 worker**（`labmon/worker/` 与入口 `labmon_worker.py`，只用 Python 3.8 标准库）：每台主机一个，统一调度这台上各项目的队列：准入、公平份额、独占、临时指令、保活。
-- **组内服务器管理**：组里别人的服务器只读轮探，平台续租、开关机、换人，借来用与归还，共享盘按人统计。
+- **项目看板**（`#/p/<id>`）按项目展示时间线、进度、等待原因和预计完成时间。
+- **工作台**（`#/`）汇总告警、项目与调度。点「主机」「算力池」「共享盘」或「记录」看明细。
+- **服务器端 worker**（`labmon/worker/`）按主机调度各项目的队列，负责资源检查、公平分配和保活。
+- **组内服务器管理**按权限提供监控、平台续租和借还功能。开通账号的组员机默认接入本人调度，可切回「仅监控」。
 
 看板服务可常驻在 Linux（含 WSL2，systemd 用户单元）或 macOS（launchd）。命令行通过看板接口工作；远端部署、HTTPS、公网反代及冷备见 [部署文档](docs/deploy.md)。仓库中的主机、人员、地址和项目均为示例。
 
@@ -24,7 +24,7 @@
 | 组内服务器：配置、探测与归类、保活守护、平台操作（核对、续租、开关机、换人）、借用、共享盘 | [docs/fleet.md](docs/fleet.md) |
 | 快照与状态文件的字段 | [docs/schema.md](docs/schema.md) |
 | 看板的登录、账号与令牌、两个入口、各路由要的权限与账号接口 | [docs/api.md](docs/api.md) |
-| 看板服务所在机：装服务、平台密码、部署（远端模式）、体检、两个入口的证书、TX 公网入口与看门狗、计划维护、主与备用、冷备与恢复 | [docs/deploy.md](docs/deploy.md) |
+| 看板服务所在机：装服务、平台密码、部署（远端模式）、体检、内网 CA、TX 公网入口与看门狗、计划维护、主与备用、冷备与恢复 | [docs/deploy.md](docs/deploy.md) |
 | SCM 平台的接口记录 | [docs/platform_scm.md](docs/platform_scm.md) |
 | 配置逐项说明 | [examples/monitor.toml](examples/monitor.toml)、[examples/hosts.toml](examples/hosts.toml) |
 | 参与开发（合作开发者指南：Fork/分支提 PR、本地离线校验、5 条红线、过 Codex 审查与自带 AI 提示） | [CONTRIBUTING.md](CONTRIBUTING.md) |
@@ -38,16 +38,19 @@
 
 本机需要 Python ≥ 3.11（用到内置的 `tomllib`），没有第三方依赖。服务器端只需要系统自带的 `python3`（≥ 3.8）。
 
-在一台只用命令行的新机器上，先向管理员要齐三样：看板网址、登录名和一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录（尚未配好本机 SSH 时，由管理员开启「配本机 SSH」并私下发固定私钥；已配好直接沿用即可）。拿设置码在登录页「用设置码激活」设个人口令并登录。浏览器使用内网自签 HTTPS 入口时按需信任看板 CA 证书；公网入口经随机路径前缀 + HTTPS + 账号登录直连，无需客户端证书（见 [docs/onboarding.md](docs/onboarding.md)）。
+新组员向管理员领取看板网址、登录名和一次性设置码，确认可用主机或算力池。在登录页选「用设置码激活」，设置个人口令。[新组员接入指南](docs/onboarding.md)有完整步骤。
 
-1. 打开「我的 → 账号与安装」，点「复制给 AI 的上手指令」粘贴给 AI 助手，由它安装（推荐，见 [新组员接入与 AI 一键上手指南](docs/onboarding.md)）；或选操作系统，复制一键安装命令到终端运行。没有 GitHub 的环境展开「无 GitHub / 离线环境备用」，下载 `labmon-install.sh` 后运行：
+- 上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。只告诉 AI 文件路径，别让 AI 读取私钥。
+- 公网入口用 HTTPS 和账号直接登录，无需客户端证书。内网使用自签 HTTPS 时按提示信任看板 CA。
+
+1. 在「我的账号 → 账号与安装」点「复制给 AI 的上手指令」，交给 AI 安装。也可选操作系统，复制一键安装命令。无法访问 GitHub 时，展开「无 GitHub / 离线环境备用」。例如在 macOS 或 Linux 上下载脚本后运行
 
    ```bash
    sh ~/Downloads/labmon-install.sh
    ```
 
-   脚本用下载包离线创建命令行的虚拟环境，并生成 `~/.config/labmon/client.toml`。当服务端 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论从内网还是公网下载，都会自动把内网入口排前、公网入口排后写入两条 `[[servers]]`（内网 HTTPS 配有 `[server].ca_cert` 时自动附带并绑定 CA 公钥，公网项不钉内网自签 CA）；仅配单入口时只写当前入口。已有配置时另存为 `client.toml.new`。内网使用私有 CA 而包里未附时，按脚本提示向看板管理员领取 CA 公钥，保存后启用该入口的 `ca`，再登录。公网入口零客户端证书直连，无需另配 `cert` 和 `key`。
-2. 本人在终端跑 `labmon login`（用 AI 安装时也由自己跑，口令、设置码、令牌不发给 AI），输入看板账号和口令，给这台机器创建一个 `project` 令牌。随后用 `labmon host list` 检查能否连接。普通用户的列表由管理员给这人开放的主机决定。
+   脚本创建独立环境并生成 `~/.config/labmon/client.toml`。双入口优先内网，已有配置时另存为 `client.toml.new`。包里没带内网 CA 时，按提示向管理员领取。
+2. 本人在终端运行 `labmon login`，再用 `labmon host list` 核对权限。口令、设置码和令牌不要发给 AI。
 3. 看到版本提示时跑 `labmon update`，从看板取新版。
 
 安装与更新会一并装好配套 skill（见下面「配套 skill」）。
@@ -81,23 +84,23 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 
 ```bash
 labmon update                           # 从看板下载当前版本并更新命令行
-labmon login                            # 命令行经看板接口做事（#162）：输口令换一个 project 令牌（--admin：1 小时的 admin 令牌）；连哪个看板写在 ~/.config/labmon/client.toml（docs/api.md「命令行」）
+labmon login                            # 登录并为本机签发项目令牌。--admin 申请 1 小时的管理员令牌
 labmon check   -c monitor.toml [--probe]   # 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）
-labmon status | disk | records          # 只读（#52，项目缺省取当前目录的 monitor.toml）：项目现状（车道、运行中、排队的预计开始、失败、告警）/ 项目的磁盘（共享盘各目录与增量、几天满、本地盘缓存）/ 项目的记录；--json 打原始数据
-labmon collect -c monitor.toml          # 让看板立即采集这个项目一次，打出结果与链接
+labmon status | disk | records          # 分别查项目进度、磁盘和记录。加 --json 输出原始数据
+labmon collect -c monitor.toml          # 命令行等待采集结果。网页「立即采集」在后台运行，完成后自动刷新
 labmon render  -c monitor.toml          # 看板那台机器上：只用上次的 snapshot.json 重新渲染页面（改页面时用）
 labmon project push -c monitor.toml     # 登记到看板上（第一次推就是登记）/ 推上改动；看板上改过的先 labmon project pull；改了 [[hosts]]、[[queues]] 的加 --admin（docs/workbench.md「项目登记与配置」）
-labmon service install                  # 装上常驻的看板服务（macOS launchd、Linux systemd）：缺省 http://127.0.0.1:8765/（dashboard-host 上是 --port 8443，docs/deploy.md），项目页 /p/<id>/；要登录，第一次先 labmon user person <人员名>，再 labmon user add <账号> --person <人员名> --admin
+labmon service install                  # 安装常驻看板服务，首次自建见上文
 labmon wait    -c monitor.toml          # 每轮先与看板同步配置，再问看板等告警（长轮询）：出现新告警或采集停了即退出（退出码 1），用来唤醒会话
 labmon wait    -c monitor.toml --job 任务   # 同时等任务跑完（问看板、不连服务器）：都有结果时退出，全成功 0、其余 4（>5 个任务时打汇总并仅列变动/异常项）
 labmon wait    -c monitor.toml --take   # 一个项目只让一个会话等：别的会话已在等时 wait 以 3 退出；--take 改由本会话等（那边下一轮退出）
 
-labmon worker start 29                 # 服务器端 worker：部署 main 上已提交的版本并拉起（已在跑则无缝替换；start、stop、limit 要 admin 令牌）
-labmon worker add 29 ROOT JOBS --project <id>   # 登记一条队列；之后改清单即可
+labmon worker start srv-a               # 部署并启动 worker。本人私有独立机可自助操作，集群主机需要管理员令牌
+labmon worker add srv-a ROOT JOBS --project <id>   # 登记一条队列；之后改清单即可
 labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 交给共有型算力池（单池写 pool，docs/fleet.md「算力池」）
-labmon worker status 29 | fit 29 任务名… | fit 29 ROOT JOBS --list --project P | limit 29 heavy=2 | rm 29 ROOT JOBS | stop 29   # 看板项目「管理」里能按主机把清单换到别的主机、不用一台，新主机页能接上上一台的
-labmon pause <项目> [--until 11-10] [--now] [--host 29] | resume | focus <项目> --until … | unfocus | drain 29 | undrain 29   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
-labmon project init 29 [项目]           # 按共享盘目录规范建目录
+labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a   # 查状态、试排、限流、移除登记或停止
+labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
+labmon project init srv-a [项目]           # 按共享盘目录规范建目录
 labmon project archive|restore <项目 id>  # 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回
 
 labmon host list | return <id> [--now] | restore <id>    # 主机清单：在用 / 借来的 / 已归还，共用共享盘的几台
@@ -127,8 +130,9 @@ labmon/caps.py          唯一主机能力模型（host_caps / caps_of_entry / h
                         服务端统一展示标签生成（host_tags）与标准能力档案夹具（CAP_PROFILES）
 labmon/link.py          统一主机传输适配层（Link / SSHLink / AgentLink / PushLink / link_for / needs_lan / ensure_lan），
                         消费 caps.host_caps(h).link 分发拉取、推送与受控队列操作（调用 worker/ops.py）
-labmon/state.py         本机状态目录与纯文件状态的底层读写：JSON（load_json / save_json，write_atomic 整文件覆盖）、低频 JSONL（parse_rows / load_rows / iter_rows / read_rows_since / cached_rows / append_rows）、全局快照 snapshot()；状态根目录 state_root 与状态目录 state_dir（保持 Python 3.8 兼容）
-labmon/store.py         内置 SQLite（WAL）混合存储层（零第三方依赖，#511）：统一承载服务端高频热表 events / hostlog / usage / history 的索引读写、去重裁剪、流式 2 路归并、旧 JSONL 一次性无损迁移与 sqlite3.backup() 在线一致冷备/恢复
+labmon/util.py          看板统一取时与离线测试时钟
+labmon/state.py         状态目录、JSON 与 JSONL 文件读写和全局快照
+labmon/store.py         SQLite 事件、主机日志、用量与历史数据的索引、查询和备份
 labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records，底层走 store.py 索引与归并）；事件种类表 EVENT_KINDS / EVENT_CATS；页面改动给会话的消息 tell / told（tell.jsonl）
 labmon/health.py        连通与租期的判定，工作台主机、组内服务器与项目页共用：掉线与恢复 link_step、换容器 container_step、到期时刻 lease_end、提醒档 lease_due
 labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在不在内网”；按主机并行探测 gather
@@ -138,8 +142,12 @@ labmon/page.html        项目页模板，样式和脚本在 page.css、page.js�
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
                         写给各主机 worker 的 eta.json、sched.json 与 returned.json；渲染 overview.html
 labmon/overview.html    工作台模板，样式在 overview.css，离线导出为单文件
-labmon/overview_js/     工作台脚本模块（按 overview.html 中的顺序合并）：core（路由/告警/租期/导航）/ account（我的账号）/ home（记录/总览/表格/主机资源卡）/ sched（临时指令/调度卡/记录卡/自用续租）/ storage（共享盘/本地盘/主机页）/ fleet（组内卡片墙/借用/弹窗与时刻选择）/ fleetops（平台操作/批量续租/人员）/ project（项目管理抽屉/登记搬移/项目配置/归档）/ help（问号微提示/角色感知 #/help 抽屉/原地按需图文展开）/ app（顶层渲染/保活守护抽屉/抽屉分发/全局事件与轮询）
-labmon/common.js        页面共用的脚本（转义、悬停提示、本机存的设置、时刻与时长的文字、借用的说明与小标签、主机短名与车道名、时间线引擎与占用条），HTTP 模式两页复用同一份资源
+labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理渲染与事件，account 管账号与安装
+                        home 和 sched 展示总览、记录与调度，project 管项目，storage 管磁盘与主机详情
+                        fleet 和 fleetops 管组内服务器、平台操作和人员
+labmon/overview_js/help.js  问号微提示和使用说明抽屉，按需加载 docs/intro.html 的图文
+labmon/types/           接口与页面的类型声明
+labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
 labmon/serve.py         看板服务：各项目、工作台、组内服务器的采集线程与 HTTP（路由全表见文件头部注释）；内网与公网两个入口，路由表 ROUTES 定每条要的权限（docs/api.md）；
                         只认 JSON 类型与同源的 POST、校验 Host（防跨站，docs/workbench.md「防跨站请求」）
 labmon/users.py         看板的账号、会话与令牌：口令哈希、登录限速、作用域、普通用户看到的快照与记录（docs/api.md）
@@ -165,7 +173,7 @@ labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注�
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
-labmon/renew.py         自用主机的预备续租，以及续租后拉起 worker、放行；运行中任务的预计结束 eta_of（续租与借用的截止判断共用）
+labmon/renew.py         平台主机预备续租、自动续租与续租后的恢复放行
 labmon/depchain.py      下游依赖链空等的提醒（dep_blocked:）：上游滞留在受阻车道、项目能用的别的主机空着时，建议拆进共享清单（池或同盘域 domain）
 labmon/borrow.py        借用组内服务器：借来拉起 worker、按对方历史用量推荐给这人留的量、约定时间准入、跑完自动归还；给 labmon wait 的全局消息
 labmon/pool.py          共有型算力池：多池配置与权限隔离、共享队列统计与失联冻结（池内各台逐行认领）、池状态摘要与命令行排版（docs/fleet.md「算力池」）
@@ -201,7 +209,7 @@ ETA、时间线、计划项和告警都不用改。
 ## 测试
 
 ```bash
-LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python -m unittest discover -s tests -v    # 离线
+LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3.11 tests/run.py --size all
 ```
 
 测试的结构见 [docs/workbench.md「测试」](docs/workbench.md#测试)，改代码的规则见 [AGENTS.md](AGENTS.md)；PR 上由 CI 在 Linux 上跑同样的测试。
