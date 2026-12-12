@@ -1515,8 +1515,7 @@ def keep_hostlog(
     with _write_tx(path, conn=conn) as tx:
         if conn is not None:
             try:
-                if not items:
-                    return 0
+                # 游标空闲时也按保留期裁剪，删除仍由同一批写入口推进版本。
                 return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
             finally:
                 # 延迟事务在首条写语句前仍可能有普通批次提交，须在写后作废备忘。

@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import Hosts  # noqa: E402
+from fixtures import Hosts, add_account, isolated  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 from sizes import LargeTest, SmallTest  # noqa: E402
 
@@ -242,7 +242,7 @@ class SharedQendUnitTest(SmallTest):
 
 
 class SharedQendE2ETest(LargeTest):
-    """端到端归因链路：真 worker 共享清单跑空 -> overview._keep_log -> serve.project_host_events -> page.html gapWhy()。"""
+    """端到端归因链路：真 worker 共享清单跑空 -> overview.fetch -> serve.proj_events -> page.html gapWhy()。"""
 
     REQUIRES = ("bash", "node")
 
@@ -334,32 +334,73 @@ process.stdout.write(JSON.stringify(why));
         self.assertEqual(res.returncode, 0, res.stderr[-2000:])
         return json.loads(res.stdout)
 
-    def test_worker_shared_qend_flows_to_page_gapwhy(self):
+    def _pull(self, hid):
+        """在本机执行原样 SSH 命令，保留续租、条件写与每轮一次连接的约束。"""
         from labmon import overview as O
-        from labmon import serve as SV
-        from labmon import store as ST
+        from labmon import store as DB
 
+        h = dict(id=hid, worker_home=str(self.hosts.home), ssh="demo.invalid", python=sys.executable,
+                 lease="renew", put={"eta.json": {"jobs": {}}})
+        path = self.hosts.home / "hosts" / hid / "events.jsonl"
+        with mock.patch.object(O.L, "host_ssh_argv", return_value=["bash", "-c"]), \
+                mock.patch.object(O.L, "ssh_run", side_effect=subprocess.run) as ssh:
+            for i in range(10):
+                raw, err = O.fetch(h)
+                self.assertIsNone(err)
+                self.assertEqual(ssh.call_count, i + 1)
+                self.assertEqual(O.lease_part(raw)["lease"]["holder"], O.LS.ident())
+                self.assertEqual(len(raw.split(O.SEP + "\n")), 9)
+                O._host_entry(h, raw, err, False, None, O.state_dir(), self.hosts.now())
+                if (DB.get_cursor(hid, "events") or {}).get("offset") == path.stat().st_size:
+                    break
+            self.assertTrue((path.parent / "eta.json").is_file())
+            self.assertEqual(sum("input" in call.kwargs for call in ssh.call_args_list), 1)
+            self.assertEqual(DB.get_cursor(hid, "events")["offset"], path.stat().st_size)
+            return i + 1
+
+    def test_worker_shared_qend_flows_to_page_gapwhy(self):
+        from labmon import serve as SV
+        from labmon import users as U
+
+        isolated(self, primary=True, reset_overview=True)
         q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
         self.w.tick(self.w.registry(), True)
         self.assertEqual(len(self.w.running), 1)
-        pid = next(iter(self.w.running.values()))["pid"]
-        self._wait_gone(pid)
+        self._wait_gone(next(iter(self.w.running.values()))["pid"])
+        for i in range(1000):
+            self.w.event("wait", f"等待 {i}", project="pb")
         self.w.tick(self.w.registry(), False)
         evs = _read_events(self.w, "qend")
         self.assertEqual(len(evs), 1)
         t_qend = evs[0]["t"]
-        sd = self.d / "board_state"
-        sd.mkdir(parents=True, exist_ok=True)
-        with mock.patch.dict(os.environ, {"LABMON_STATE": str(sd)}):
-            ST.close_all()
-            try:
-                O._keep_log(sd, "t", _read_events(self.w), t_qend + 5)
-                ev_map = SV.project_host_events("pa", ["pool:a100", "t", "o"], t_qend - 3600)
-            finally:
-                ST.close_all()
-        self.assertTrue(any(e.get("kind") == "qend" for e in ev_map.get("t", [])))
-        why = self._eval_gap_why(q["root"], "jobs/q.txt", ev_map, t_qend - 5, t_qend + 1200)
-        self.assertTrue(any(x.get("short") == "队列空" and "t确认" in (x.get("text") or "") for x in why), f"实际归因：{why}")
+        for i in range(120):
+            self.w.event("wait", f"另一个项目等待 {i}", project="pb")
+        self.assertNotIn(evs[0], _read_events(self.w)[-100:])
+        rounds = self._pull("t")
+        add_account("boss", "admin")
+        add_account("demo", "user")
+        SV.PJ.put_config("pa", 'id = "pa"\n[[hosts]]\nid = "t"\n', owner="demo", by="demo")
+        proj = SV.Project("pa")
+        snap = {"hosts": [{"id": "pool:a100"}], "lanes": [{"consumers": ["t", "o"]}]}
+        write_atomic(proj.out / "snapshot.json", json.dumps(snap))
+        user = U.Ident("demo", "user", frozenset({"read"}), "token", "")
+        handler = mock.Mock(path="/p/pa/events.json", _matched_route=None)
+        with self.assertRaises(U.Denied):
+            SV.Handler._get_project_events(handler, U.Ident("other", "user", user.scopes, "token", ""), proj)
+        for n in (1, 2):
+            if n == 2:
+                other = self.hosts.worker("o")
+                other.active.add(q["key"])
+                other._emit_qend(q)
+                self._pull("o")
+            SV.Handler._get_project_events(handler, user, proj)
+            ev_map = json.loads(SV._packed_raw(handler._send_packed.call_args.args[0]))["events"]
+            self.assertEqual([e["kind"] for e in ev_map["t"] if e["kind"] in ("qend", "wait")], ["qend"])
+            why = self._eval_gap_why(q["root"], "jobs/q.txt", ev_map, t_qend - 5, t_qend + 1200)
+            empty = [x["text"] for x in why if x.get("short") == "队列空"]
+            self.assertEqual(len(empty), 1, why)
+            self.assertIn("t确认" if n == 1 else "t、o确认", empty[0])
+        self.assertEqual(rounds, 1)
 
 
 if __name__ == "__main__":

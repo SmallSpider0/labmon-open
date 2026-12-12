@@ -15,6 +15,8 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import heapq
 import json
 import os
@@ -67,8 +69,83 @@ HIST_SHARED_MAX = 300                # 转送给独立主机 hist_shared.json �
 _PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+# 第五段仍只占一段。与 worker.pure.scan_jsonl 一样按打开的文件判轮转；
+# 远端不要求安装看板模块，且不能像本地 read_jsonl_from 那样无界读到 EOF。
+_EVENT_BYTES = 64 * 1024
+_EVENT_INODE = re.compile(r"[0-9]{1,20}")
+_EVENT_EPOCH: dict[str, int] = {}
+_EVENT_PRUNED: dict[str, float] = {}
+_EVENT_PY = r"""
+import base64, hashlib, json, os, sys
+path, saved, limit = sys.argv[1:]
+request = json.loads(saved)
+inode, offset, scan, fp, scan_fp = request[1]
+limit = int(limit)
+
+def preceding(pos):
+    n = min(pos, 64)
+    f.seek(pos - n)
+    return f.read(n)
+
+def fingerprint(data):
+    return hashlib.sha256(data).hexdigest()[:16] if data else ""
+
+with open(path, "rb", buffering=0) as f:
+    st = os.fstat(f.fileno())
+    ino, size = str(st.st_ino), st.st_size
+    if not inode:
+        start = max(0, size - limit)
+        prefix = preceding(start)
+        reset = False
+    elif (ino == inode and size >= scan
+          and (scan == offset or fingerprint(preceding(offset)) == fp)):
+        start = scan
+        prefix = preceding(start)
+        reset = fingerprint(prefix) != scan_fp
+    else:
+        reset = True
+    if reset:
+        start = 0
+        prefix = preceding(0)
+    data = f.read(min(limit, size - start))
+    if os.fstat(f.fileno()).st_size >= size:
+        print(json.dumps([request, ino, size, reset, base64.b64encode(prefix + data).decode("ascii")]))
+"""
+
+
+def _event_position(cur: dict | None) -> list:
+    """已确认行末与超长行扫描位置各验前 64 字节。缺少指纹的旧位置按失配重读。"""
+    if cur is None:
+        return ["", 0, 0, "", ""]
+    ino, offset, meta = cur["inode"], cur["offset"], cur["meta"]
+    if isinstance(meta, dict):
+        scan = meta.get("scan", offset)
+        fp = meta.get("fp", "")
+        scan_fp = meta.get("scan_fp", "") if scan != offset else fp
+        if (isinstance(ino, str) and _EVENT_INODE.fullmatch(ino)
+                and type(offset) is int and type(scan) is int and 0 <= offset <= scan < 2**63
+                and (offset == scan or scan - offset >= _EVENT_BYTES)
+                and all(isinstance(v, str) and (re.fullmatch("[0-9a-f]{16}", v) if pos else not v)
+                        for pos, v in ((offset, fp), (scan, scan_fp)))):
+            return [ino, offset, scan, fp, scan_fp]
+    return ["invalid", 0, 0, "", ""]
+
+
+def _event_sh(h: dict, d: str) -> str:
+    """第五段带回发起时的主机代号。两种读法都用 Base64 隔离半个汉字和分段符。"""
+    hid = h["id"]
+    with _KEEP_LOCK:
+        epoch = _EVENT_EPOCH.get(hid, 0)
+        saved = json.dumps([epoch, _event_position(DB.get_cursor(hid, "events"))])
+    py = shlex.quote(h.get("python") or "python3")
+    path = f"{d}/events.jsonl"
+    return (f"if command -v {py} >/dev/null 2>&1; then "
+            f"{py} -c {shlex.quote(_EVENT_PY)} {path} {shlex.quote(saved)} {_EVENT_BYTES} 2>/dev/null; "
+            f"else echo 'FALLBACK {epoch}'; tail -n 100 {path} 2>/dev/null | base64; echo; fi; ")
+
+
 def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
-    """一次 ssh 读回状态、日志尾、用量历史尾，以及共享盘扫描索引（服务器上的修改时刻变了才传）；返回 (原文, 错误)。
+    """一次 ssh 读回状态、日志尾、用量历史尾、增量事件，以及共享盘扫描索引（服务器上的修改时刻变了才传）；返回 (原文, 错误)。
     h["put"] 是给 worker 的文件 {文件名: 内容}（eta.json、sched.json、returned.json），与上次写的不同（不看写的时刻 t）才顺带写进这台的目录；
     目录还没有（worker 没 start 过）就写不进去，远端把真写成的文件名回显在输出末尾，只有这些才记成已发（_SENT），下一轮再写。
     本机还没存这台的占用记录时多取些用量历史补上。没有 ssh 的主机（测试）在本机读。
@@ -76,6 +153,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     h["lease"]（collect 给的 "renew"）：先在这台的 worker_home 上续服务租约（lease.remote_sh），租约这一刻是这台看板服务的才写 put（#163）；
     读回的租约是倒数第二段（lease_part 取）。没给的（测试直接调）照旧写。"""
     d = shell_path(h["worker_home"].rstrip("/") + "/hosts/" + h["id"])
+    events = _event_sh(h, d)
     ix = shell_path(h["worker_home"].rstrip("/") + "/disk/index.json")
     new = {n: v for n, v in (h.get("put") or {}).items()
            if _PUT_NAME_RE.fullmatch(str(n)) and _sig(v) != _SENT.get((h["id"], n))}
@@ -96,7 +174,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
     remote = (f"{lz}put=; {put}cat {d}/status.json 2>/dev/null; echo; echo {SEP}; tail -n 40 {d}/worker.log 2>/dev/null; "
               f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; {_alive_sh(d)}"
-              f"echo {SEP}; tail -n 100 {d}/events.jsonl 2>/dev/null; echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
+              f"echo {SEP}; {events}echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
               f"echo {SEP}; {ix_cmd}echo; echo {SEP}; {_reg_cmd(h)}echo {SEP}; echo \"$lease\"; echo {SEP}; echo \"$put\"")
     if h.get("ssh"):
         try:
@@ -110,7 +188,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
         r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         return None, "ssh 超时"
-    if r.returncode != 0 and SEP not in r.stdout:
+    if r.returncode != 0:
         return None, (r.stderr.strip().splitlines() or ["ssh 失败（退出码 %d）" % r.returncode])[-1]
     out, _, written = r.stdout.rpartition(SEP + "\n")                   # 末尾一段：这次真写成的文件名
     for n in written.split():
@@ -455,10 +533,15 @@ _CLOCK: dict = {}                    # 主机 → 它的时钟比本机快多少
 
 
 def clear_sent(hid: str) -> None:
-    """清除主机 hid 的已下发缓存与时钟差（外部主机修改 SSH 目标或 data_root/worker_home 或删机时调用，确保新位置收到完整 sched.json 等）。"""
+    """清除主机 hid 的已下发缓存、时钟差与采集游标（外部主机修改 SSH 目标或 data_root/worker_home 或删机时调用，确保新位置收到完整 sched.json 等）。"""
     for k in [k for k in _SENT if k[0] == hid]:
         _SENT.pop(k, None)
     _CLOCK.pop(hid, None)
+    with _KEEP_LOCK:
+        _EVENT_EPOCH[hid] = _EVENT_EPOCH.get(hid, 0) + 1
+        _EVENT_PRUNED.pop(hid, None)
+        if LS.primary():
+            DB.delete_host_cursors(hid)
 
 
 def _series(h: dict, st: dict, t: float) -> list[dict]:
@@ -1104,7 +1187,8 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
     if len(parts) > 6 and not standalone:
         DK.absorb(parts[6], t)
-    _keep_log(sd, h["id"], parse_rows(parts[4] if len(parts) > 4 else ""), t)    # worker 的事件进记录（页面经 records 读）
+    if not err and not lan_off and len(parts) == 9:
+        _keep_ssh_events(sd, h["id"], parts[4], t)
     _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
     e["done"] = e["done"][-60:]
     _carry_dep_last(e, prev, t)
@@ -1898,13 +1982,111 @@ LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照
 _KEEP_LOCK = threading.Lock()                            # Agent sync 线程与 overview 采集线程并发写 hostlog/usage 时的互斥锁
 
 
-def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
-    """把 worker 事件去重写入内置 SQLite hostlog 表，存 30 天：
-    worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
-    if not events:
+def _event_batch(data: bytes, offset: int, scan: int, size: int) -> tuple[list[dict], int, int, str]:
+    """只解码 LF 闭合的行。超长行分块找第一个 LF，丢弃整行，后面的完整事件仍在本轮入库。"""
+    end = data.rfind(b"\n") + 1
+    if not end:
+        # 还可能写完的普通半行留在原位。只有确定超限才单独保存扫描进度。
+        if scan > offset or size - offset > _EVENT_BYTES:
+            return [], offset, scan + len(data), "将跳过超长事件行" if scan == offset else ""
+        return [], offset, scan, ""
+    start = data.index(b"\n") + 1 if scan > offset else 0
+    reason = ""
+    rows = []
+    for line in data[start:end].split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line.decode("utf-8"))
+            # 时间按 Unix 秒存储，限定在 1970 至 2100 年之间，排除非有限值和溢出。
+            if (not isinstance(row, dict) or not isinstance(row.get("kind"), str)
+                    or type(row.get("t")) not in (int, float) or not 0 < float(row["t"]) < 4102444800):
+                raise ValueError("无效事件")
+            # 转义的孤立代理码能通过 JSON 解析，却无法写入 UTF-8 文本列。
+            json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+        except (ValueError, OverflowError, RecursionError):
+            reason = "已跳过损坏的事件行"
+            continue
+        rows.append(row)
+    return rows, scan + end, scan + end, reason
+
+
+def _event_reply(segment: str) -> tuple:
+    """还原远端读窗，前缀只用于对齐首行和计算新位置指纹，不作为事件解析。"""
+    (epoch, old), ino, size, reset, encoded = json.loads(segment)
+    inode, offset, scan, fp, _ = old
+    if (type(epoch) is not int or not isinstance(ino, str) or not _EVENT_INODE.fullmatch(ino)
+            or type(size) is not int or not 0 <= size < 2**63 or type(reset) is not bool
+            or type(offset) is not int or type(scan) is not int or not 0 <= offset <= scan):
+        raise ValueError("无效事件位置")
+    if reset:
+        offset = scan = 0
+        fp = ""
+    elif not inode:
+        scan = max(0, size - _EVENT_BYTES)
+    elif ino != inode or size < scan:
+        raise ValueError("事件文件已变化")
+    block = base64.b64decode(encoded, validate=True)
+    prefix = min(scan, 64)
+    if len(block) != prefix + min(_EVENT_BYTES, size - scan):
+        raise ValueError("事件块不完整")
+    if not inode and scan and block[:prefix].endswith(b"\n"):
+        offset = scan
+    # 首窗落在行中间时与超长行续扫共用跳过首个 LF 的逻辑。
+    rows, confirmed, end, reason = _event_batch(block[prefix:], offset, scan, size)
+    if not inode and scan and not confirmed:
+        reason = "将跳过超长事件行"
+    if reset:
+        reason = "事件文件已轮转、截短或重写，已从保留内容开头重读" + ("，" + reason if reason else "")
+    right = prefix + end - scan
+    scan_fp = hashlib.sha256(block[max(0, right - 64):right]).hexdigest()[:16] if end else ""
+    new = [ino, confirmed, end, scan_fp if confirmed == end else fp, scan_fp]
+    return epoch, rows, reason, (old, new)
+
+
+def _keep_ssh_events(sd: Path, hid: str, segment: str, t: float) -> None:
+    """缺文件、读取失败或传输残缺留到下轮重试。降级读尾只入库，不改变增量位置。"""
+    if not segment.strip():
         return
+    try:
+        if segment.startswith("FALLBACK "):
+            header, encoded = segment.split("\n", 1)
+            epoch = int(header.split(" ", 1)[1])
+            data = base64.b64decode("".join(encoded.split()), validate=True)
+            rows, _, _, reason = _event_batch(data, 0, 0, len(data))
+            cursor = None
+        else:
+            epoch, rows, reason, cursor = _event_reply(segment)
+    except (ValueError, TypeError, RecursionError):
+        return
+    if reason:
+        rows.append({"kind": "event_gap", "t": t, "msg": f"事件缺口：{reason}，部分记录可能缺失"})
+    _keep_log(sd, hid, rows, t, epoch=epoch, cursor=cursor)
+
+
+def _keep_log(sd: Path, hid: str, events: list[dict], t: float, *, epoch: int | None = None, cursor: tuple | None = None) -> None:
+    """归还与回包提交互斥。即使采集时还没有游标，归还前的回包也不能写回。"""
     with _KEEP_LOCK:
-        DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP)
+        if epoch is None:
+            if events:
+                DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP)
+            return
+        if epoch != _EVENT_EPOCH.get(hid, 0):
+            return
+        changed = cursor and cursor[0] != cursor[1]
+        if not changed and not events and hid in _EVENT_PRUNED and 0 <= t - _EVENT_PRUNED[hid] < 3600:
+            return
+        with DB.write_transaction() as conn:
+            if cursor and _event_position(DB.get_cursor(hid, "events", conn=conn)) != cursor[0]:
+                return
+            DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP, conn=conn)
+            if changed:
+                ino, offset, scan, fp, scan_fp = cursor[1]
+                meta = {"fp": fp}
+                if scan > offset:
+                    meta.update(scan=scan, scan_fp=scan_fp)
+                DB.set_cursor(hid, "events", inode=ino, offset=offset, updated_at=t, meta=meta, conn=conn)
+        _EVENT_PRUNED[hid] = t
 
 
 def _keep_usage(
