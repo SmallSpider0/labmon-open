@@ -17,6 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import WORKER, running_job, usage_row, worker_module  # noqa: E402
 from helpers import WorkerBase, UnitBase  # noqa: E402
+from tests.scenario import _fake_launch_for  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
@@ -892,8 +893,12 @@ class AdmissionUnitTest(UnitBase):
         qr["project"], qbig["project"], ql["project"] = "bp", "a", "bp"
         self.hosts.register("t", "L", "bp")
         os.environ["LABMON_GPUS"] = "GPU-aaa:40000:40000,GPU-bbb:40000:40000"
+        # 只模拟进程启动和存活，避免沙箱读不到 ps，把占卡任务提前收尾。
+        self.w.launch = _fake_launch_for(self.w, self.hosts.clock, [], live_pid=False)
         self.w.tick([qr], True)                                       # r1 先占上一张卡
         self.assertEqual([j["name"] for j in self.w.running.values()], ["r1"])
+        live_pid = self.w.running[qr["key"]]["pid"]
+        self.w.alive_job = lambda j: j.get("pid") == live_pid
         self.w.wsince = {qbig["key"]: ("big1", now - wait_min * 60, False)}
         self.w.tick([qr, qbig], False)
         return [qr, qbig], ql

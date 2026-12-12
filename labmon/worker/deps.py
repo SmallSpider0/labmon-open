@@ -319,6 +319,9 @@ def dead_dep_closure(
 
 
 class DepsMixin:
+    def lane(self, k):
+        """这条清单（队列 key）此刻在跑的任务（并行清单有几个，#147），按开跑先后。"""
+        return sorted((j for j in self.running.values() if _C.lane_key(j) == k), key=lambda j: j["t0"])
 
     def list_state(self, queues, reqs=()):
         """本机各清单此刻的状态（依赖按它认，也写进状态的 todo 给别的主机）：标完的 self.marks {(项目, 任务): done|failed}
@@ -351,8 +354,8 @@ class DepsMixin:
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
-                  "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
-                                                           or self.override_hit({"project": q["project"]}, ("drain",)) or [None])[0]}
+                  "held": "paused" if "paused" in ms else (_P.override_hit(self.ovr, q["project"], None, kinds=("pause",))
+                                                           or _P.override_hit(self.ovr, q["project"], None, kinds=("drain",)) or {}).get("kind")}
             m_done, m_failed, _ = _P.list_dep_marks(
                 [n for n, _ in c[1]],
                 {f[:-5] for f in ms if f.endswith(".done")},

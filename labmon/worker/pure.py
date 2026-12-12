@@ -15,6 +15,8 @@ import time
 
 # ---------- 共用常量 ----------
 GIB = 2 ** 30                  # 容量单位（字节 → GiB）
+DUR_MARGIN = 1.2         # 回填与截止前（续租、约定归还）的准入：预计时长再乘这么多（估时偏一点是常事，跑不完这一格就白跑）；截止另与同类最长的一次取大（with_cut）
+CONC_MAX = 12           # 按同卡并行数挑同类记录（duration 的 k）时封顶到这么多（推演里查表、缓存用）
 STALE_S = 180                  # status.json 这么久没更新（按里面的 t）就算那台 worker 不在
 DEP_STALE_S = 86400            # 别的主机 worker 不在（状态没更新、也没 worker stop）这么久以内，它清单里没跑完的照样算还会跑：续租、重启时等它的不误报找不到
 DEPS_BOARD_STALE_S = 900       # 看板中转依赖状态 deps_board.json 超过 15 分钟未刷新即判陈旧（fail-closed 不放行跨主机依赖，#731）
@@ -1168,6 +1170,13 @@ def is_hold(name):
     return bool(HOLD_RE.search(name or ""))
 
 
+def normalize_hold(name, h):
+    """占位只等条件。接管时旧状态和单元回执里的卡与独占也不能带回来。"""
+    if not is_hold(name):
+        return h
+    return dict(h, ngpu=0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
+
+
 def job_key(name, project):
     """任务名（可带 项目/ 前缀）→ (项目, 任务)；不带前缀的是 project。
     清单 after= / afterany=（dep_keys）与看板 labmon wait --job 共用。"""
@@ -1307,6 +1316,137 @@ def effective_excl(ngpu, excl=None, share_gpu=False):
     if excl in ("gpu", "host"):
         return excl
     return "gpu" if (ngpu is not None and int(ngpu) >= 2) else None
+
+
+def card_share(ngpu, vram, excl, card, ncards):
+    """一个任务占几张卡（公平份额按它记 GPU 用量）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
+    占卡总显存（card，GiB；不知道卡显存或未写 vram= 导致 vram<=0 时算整卡，#889）的比例；不用卡的为 0。"""
+    if excl == "host":
+        return float(max(ngpu, ncards))
+    if not ngpu:
+        return 0.0
+    return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
+
+
+def gpu_model(info):
+    return (info.get("gpus") or [{}])[0].get("name")
+
+
+def k_now(cards, jobs):
+    """准入前按最空的卡估同卡并行数，fit 还计入本次假设开的车道。"""
+    return min((1 + sum(c["uuid"] in (j.get("gpus") or ()) for j in jobs if not is_hold(j["name"])) for c in cards), default=1)
+
+
+def host_cards(info, ngpu, vram_gib, excl):
+    gs = info.get("gpus") or []
+    return card_share(ngpu, vram_gib, excl, min((g.get("total") or 0) for g in gs) / 1024 if gs else None, len(gs))
+
+
+def _fin(v):
+    """严格判断有限非布尔数值。"""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _norm_cr_spec(raw):
+    """规范化参考并发度规格（唯一实现，支持标量或按并发档映射，#962）：
+    全档为 1.0 返回 None；全档恒定 >1.05 返回标量 float；各档存在差异返回紧凑 {int_k: float}（缺失档按键 1 或 1.0）。"""
+    if isinstance(raw, dict):
+        v1 = raw.get(1) if 1 in raw else raw.get("1", 1.0)
+        cr1 = round(min(float(CONC_MAX), float(v1)), 2) if (_fin(v1) and float(v1) > 1.05) else 1.0
+        out = {}
+        for rk, rv in raw.items():
+            if not (isinstance(rk, int) and not isinstance(rk, bool) or (isinstance(rk, str) and rk.isdigit())):
+                continue
+            ki = int(rk)
+            if not (2 <= ki <= CONC_MAX) or not _fin(rv):
+                continue
+            vf = round(min(float(CONC_MAX), float(rv)), 2) if float(rv) > 1.05 else 1.0
+            if abs(vf - cr1) > 1e-6:
+                out[ki] = vf
+        if not out:
+            return cr1 if cr1 > 1.05 else None
+        if cr1 > 1.05:
+            out[1] = cr1
+        return out
+    return round(min(float(CONC_MAX), float(raw)), 2) if (_fin(raw) and float(raw) > 1.05) else None
+
+
+def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
+    """构造准入核心 place 认的任务规格 dict（as_job 与推演队列共用，含 dur/durk/cut/util/c_ref/v_tail/deps/gang）。"""
+    hold = is_hold(n)
+    if hold:
+        h = normalize_hold(n, h)
+    share_gpu = bool(h.get("share_gpu") or h.get("excl") == "none")
+    excl = effective_excl(h["ngpu"], h.get("excl"), share_gpu)
+    u_val = est.get("util") if h["ngpu"] > 0 else None
+    cr_val = _norm_cr_spec(c_ref) if h["ngpu"] > 0 else None
+    return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+            "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
+            "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": h.get("gang"),
+            **({"util": u_val} if _fin(u_val) and u_val > 0 else {}),
+            **({"c_ref": cr_val} if cr_val is not None else {}),
+            **({"v_tail": v_tail} if (not excl and h["ngpu"] == 1 and _fin(v_tail)) else {}),
+            "cards": 0.0 if hold else host_cards(info, h["ngpu"], est["vram"], excl)}
+
+
+def fits_before(t, dur_min, until, m=DUR_MARGIN):
+    """回填与截止：从 t 起跑、预计 dur_min 分钟（再乘 m）能在 until 前跑完。不知道时长或 until 的不算。
+    回填按预计时长 × DUR_MARGIN；截止前的准入传已含余量的 cut（duration 的 cut，cut_min）、m=1（#139）。"""
+    return until is not None and dur_min is not None and t + dur_min * m * 60 <= until
+
+
+def allowed_projects(pol, restricted):
+    """受限主机未收到名单时拒绝全部项目，显式下发空值表示管理员不限。"""
+    ap = pol.get("allowed_projects", [] if restricted else None)
+    return set(ap) if isinstance(ap, list) else None
+
+
+def project_hit(allowed, project):
+    if allowed is not None and project not in allowed:
+        return "owner", "项目 %s 不在当前持有人允许范围内，拒绝放行" % (project or "?")
+
+
+def _deadline(o):
+    return o["at"], o.get("target") in ("borrow", "lease")
+
+
+def cutoff(overrides):
+    """最早截止时刻；只有所有截止都允许无估时任务时才放。"""
+    ds = [_deadline(o) for o in overrides if o.get("kind") == "deadline" and o.get("at")]
+    return (min(ds)[0], all(allow for _, allow in ds)) if ds else None
+
+
+def cut_block(t, cut, minutes):
+    """截止用的分钟数已含余量；恰好跑完允许，已到截止时刻不再启动。"""
+    at, allow = cut
+    return t >= at or (not allow if minutes is None else not fits_before(t, minutes, at, 1))
+
+
+def override_hit(overrides, project, now, minutes=None, *, kinds=None, guest_block=None):
+    """返回首条阻挡指令。保留不同指令间的位置，截止之间按时刻、严格者优先；now=None 跳过截止（占位）。"""
+    if now is not None:
+        overrides = tuple(overrides)  # 截止排序与逐条判定要读同一组指令
+    deadlines = None
+    for o in overrides:
+        k = o.get("kind")
+        if kinds and k not in kinds:
+            continue
+        if k == "drain" or (k == "pause" and o.get("target") == project):
+            return o
+        if k == "guest":
+            ps = guest_projects(o)
+            if guest_block or (ps and project not in ps):
+                return o
+        if k == "deadline" and now is not None and o.get("at"):
+            if deadlines is None:
+                deadlines = iter(sorted((x for x in overrides if x.get("kind") == k and x.get("at")), key=_deadline))
+            dl = next(deadlines)
+            if cut_block(now, _deadline(dl), minutes):
+                return dl
+
+
+def guest_projects(o):
+    return [x for x in (o.get("target") or "").split(",") if x]
 
 
 SHM_MIN_GIB = 2.0
@@ -1607,7 +1747,7 @@ def after_closure(parsed, project, roots, done=()):
 
 
 def _num(v):
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    return float(v) if _fin(v) else None
 
 
 # 混版期冻结 shared_room.jobs 的列顺序和线上的值类型，旧 worker 按位置解包。
@@ -2969,12 +3109,12 @@ def clean_eta_reasons(items, limit=3):
             continue
         rec = {"k": k}
         n = x.get("n")
-        if isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) and n > 0:
+        if _fin(n) and n > 0:
             ni = int(round(n))
             if ni >= 1:
                 rec["n"] = ni
         at = x.get("at")
-        if k == "host_cut" and isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and at > 0:
+        if k == "host_cut" and _fin(at) and at > 0:
             ai = int(round(at))
             if ai >= 1:
                 rec["at"] = ai
@@ -3013,11 +3153,10 @@ def merge_eta_reasons(groups, limit=3):
 
 def clean_eta_hi(v, base_ts=None):
     """校验推演保守上界 eta_hi（#920）：正有限数转整且严格晚于 base_ts。"""
-    ok = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-    if not ok(v) or v <= 0:
+    if not _fin(v) or v <= 0:
         return None
     hi = int(round(v))
-    if hi < 1 or (base_ts is not None and (not ok(base_ts) or hi <= int(round(base_ts)))):
+    if hi < 1 or (base_ts is not None and (not _fin(base_ts) or hi <= int(round(base_ts)))):
         return None
     return hi
 

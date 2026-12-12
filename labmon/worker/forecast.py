@@ -1,7 +1,6 @@
 """worker 推演（sim_snapshot / simulate / forecast；算力池共享清单的积压 shared_room / backlog_sched）。"""
 import bisect
 import json
-import math
 import re
 import time as _time
 
@@ -9,6 +8,7 @@ from . import common as _C
 from . import keepalive as _K
 from . import measure as _M
 from . import pure as _P
+from .pure import _fin, _norm_cr_spec
 from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
@@ -309,11 +309,6 @@ def _util_gate_mode(r, jobs):
 
 def _iint(v):
     return isinstance(v, int) and not isinstance(v, bool)
-
-
-def _fin(v):
-    """严格判断有限非布尔数值。"""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _rel_t1(y):
@@ -623,9 +618,8 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
     rx_t, hit_bar, last_why, last_res = rx, False, None, False
     while cs is not None:
         d_t, c_t = _dur_cut_on(rx_t, S, cs, model=model, cache=cache)
-        bad_cut = bool(cut_u and (
-            (c_t is None and not cut_u[1])
-            or (c_t is not None and not _S.fits_before(t, c_t, cut_u[0], 1))
+        bad_cut = bool(cut_u and not rx_t["hold"] and (
+            _P.cut_block(t, cut_u, c_t)
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], model=model, cache=cache)
         ))
         bad_bar = bool(not bad_cut and bar_u is not None and (
@@ -1820,30 +1814,6 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=
         y["_agpu"][2] = new_t1
 
 
-def _norm_cr_spec(raw):
-    """规范化参考并发度规格（唯一实现，支持标量或按并发档映射，#962）：
-    全档为 1.0 返回 None；全档恒定 >1.05 返回标量 float；各档存在差异返回紧凑 {int_k: float}（缺失档按键 1 或 1.0）。"""
-    if isinstance(raw, dict):
-        v1 = raw.get(1) if 1 in raw else raw.get("1", 1.0)
-        cr1 = round(min(float(_C.CONC_MAX), float(v1)), 2) if (_fin(v1) and float(v1) > 1.05) else 1.0
-        out = {}
-        for rk, rv in raw.items():
-            if not (isinstance(rk, int) and not isinstance(rk, bool) or (isinstance(rk, str) and rk.isdigit())):
-                continue
-            ki = int(rk)
-            if not (2 <= ki <= _C.CONC_MAX) or not _fin(rv):
-                continue
-            vf = round(min(float(_C.CONC_MAX), float(rv)), 2) if float(rv) > 1.05 else 1.0
-            if abs(vf - cr1) > 1e-6:
-                out[ki] = vf
-        if not out:
-            return cr1 if cr1 > 1.05 else None
-        if cr1 > 1.05:
-            out[1] = cr1
-        return out
-    return round(min(float(_C.CONC_MAX), float(raw)), 2) if (_fin(raw) and float(raw) > 1.05) else None
-
-
 def _cr_wire(cr_spec):
     """将规范化 c_ref 规格编码为 JSON 线格式（None / float / {str_k: float}，#962）。"""
     ns = _norm_cr_spec(cr_spec)
@@ -2727,11 +2697,12 @@ class _RoomHost:
             if self.ext_t is not None and t < self.ext_t <= end_lim:
                 evs_set.add(self.ext_t)
             evs_set.update(u for u in self.cap_until.values() if _fin(u) and t < u <= end_lim)
-            evs = sorted(evs_set)
-            cut_u = self.S.get("cut")
+            # 这里只裁去已经到点的事件，实际时长留给选卡时复核。
+            cut_u = None if xh["hold"] else self.S.get("cut")
+            if cut_u and _P.cut_block(t, cut_u, 0):
+                return None
+            evs = sorted(ev for ev in evs_set if not cut_u or not _P.cut_block(ev, cut_u, 0))
             for ev_t in evs:
-                if cut_u and ev_t >= cut_u[0]:
-                    break
                 if self.place(xh, ev_t, _spec_done=True, cache=cache) is not None:
                     return (0, float(ev_t - t))
             unk = [y for y in live if _rel_t1(y) is None and not y.get("hold") and not _C.idle_job(y)]
@@ -2741,8 +2712,6 @@ class _RoomHost:
                 hold_ext = [ex for ex in (self.S.get("ext") or ()) if not (isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex))]
                 unk_n = len(unk) + len(unk_ext)
                 for ev_t in [t] + evs:
-                    if cut_u and ev_t >= cut_u[0]:
-                        break
                     if self.ext_reg and self.ext_reg[4] and ev_t < self.ext_t:
                         continue
                     S0 = dict(self._base_snap(ev_t), ext=hold_ext)
@@ -2793,34 +2762,19 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     if (st.get("guest") or {}).get("block"):
         return False
     raw_t = now if now is not None else st.get("t")
-    t_ref = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) else 0.0
-    for o in st.get("overrides") or ():
-        if not isinstance(o, dict):
-            continue
-        k = o.get("kind")
-        if k == "drain":
+    t_ref = float(raw_t) if _fin(raw_t) and raw_t > 0 else 0.0
+    overrides = [o for o in st.get("overrides") or () if isinstance(o, dict)]
+    if _P.override_hit(overrides, project, None):
+        return False
+    cut = _P.cutoff(o for o in overrides if _fin(o.get("at")) and o["at"] > 0)
+    if cut:
+        # 未传时长只核截止是否已到；明确传 None 表示无估时，须看所有截止的许可。
+        if dur_min is not _UNSET and dur_min is not None and not _fin(dur_min):
             return False
-        if k == "deadline":
-            raw_at = o.get("at")
-            if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(raw_at) and raw_at > 0:
-                dl_at = float(raw_at)
-                if t_ref > 0 and t_ref >= dl_at:
-                    return False
-                if dur_min is not _UNSET:
-                    if dur_min is None:
-                        if o.get("target") not in ("borrow", "lease"):
-                            return False
-                    elif isinstance(dur_min, (int, float)) and not isinstance(dur_min, bool) and math.isfinite(dur_min):
-                        if t_ref > 0 and not _S.fits_before(t_ref, float(dur_min), dl_at, 1):
-                            return False
-                    else:
-                        return False
-        if k == "pause" and o.get("target") == project:
+        if dur_min is _UNSET or (not t_ref and dur_min is not None):
+            dur_min = 0
+        if _P.cut_block(t_ref, cut, dur_min):
             return False
-        if k == "guest":
-            ps = [x for x in (o.get("target") or "").split(",") if x]
-            if ps and project not in ps:
-                return False
     if list_pk:
         for sl in st.get("shared_lists") or ():
             if isinstance(sl, dict) and sl.get("pool") == pid and _P.path_key(_P.list_path(sl.get("root"), sl.get("jobs"))) == list_pk:
@@ -4451,19 +4405,7 @@ class ForecastMixin:
 
     # ---- 推演 ----
     def job_spec(self, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
-        """构造准入核心 place 认的任务规格 dict（as_job 与推演队列共用，含 dur/durk/cut/util/c_ref/v_tail/deps/gang）。"""
-        hold = _C.is_hold(n)
-        share_gpu = False if hold else bool(h.get("share_gpu") or h.get("excl") == "none")
-        excl = None if hold else _P.effective_excl(h["ngpu"], h.get("excl"), share_gpu)
-        u_val = None if (hold or h["ngpu"] <= 0) else est.get("util")
-        cr_val = _norm_cr_spec(c_ref) if (not hold and h["ngpu"] > 0) else None
-        return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
-                "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
-                "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * _C.DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": None if hold else h.get("gang"),
-                **({"util": u_val} if _fin(u_val) and u_val > 0 else {}),
-                **({"c_ref": cr_val} if cr_val is not None else {}),
-                **({"v_tail": v_tail} if (not hold and not excl and h["ngpu"] == 1 and _fin(v_tail)) else {}),
-                "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], excl)}
+        return _P.job_spec(self.info, n, h, est, dur, durk, cut, v_tail, c_ref)
 
     def as_job(self, r):
         """补全过的请求（prep）→ place 认的任务：job_spec 加 key、project 与能用的卡（清单登记的 --gpus）。"""
@@ -4481,10 +4423,7 @@ class ForecastMixin:
     def cutoff(self):
         """推演里的截止：最早的 deadline 指令时刻与是否允许无估时任务 (时刻, 没估时的放不放)；没有为 None。
         多条 deadline 共存时，时刻取最早者，无估时许可仅在所有生效 deadline 均允许时为 True（与 override_hit 逐条校验一致）。"""
-        ds = [o for o in self.ovr if o["kind"] == "deadline" and o.get("at")]
-        if not ds:
-            return None
-        return (min(o["at"] for o in ds), all(o.get("target") in ("borrow", "lease") for o in ds))
+        return _P.cutoff(self.ovr)
 
     def shadow(self, r, now, pol, focus, limits, gpus=None, gp=()):
         """屏障（等满 wait_cap 还卡在资源上的请求）预计最早何时放行：只排它一个，在跑的按预计结束腾出资源（simulate）；推不出为 None。
@@ -4550,7 +4489,7 @@ class ForecastMixin:
         if not nrun:
             return v
         et = {}
-        pm = v.get("model") or ((((self.peer_st.get(h) or {}).get("info") or {}).get("gpus") or [{}])[0]).get("name")
+        pm = v.get("model") or _P.gpu_model((self.peer_st.get(h) or {}).get("info") or {})
         for idx, r in _P.decode_room_jobs(v.get("jobs"), nrun):
             if r["t1"] is None and not r["hold"]:
                 t_est = _S.fallback_run_end(r, now, self.hist, host=h, model=pm, pol=pol)
@@ -4562,10 +4501,8 @@ class ForecastMixin:
 
     def _peer_reg_ok(self, h, proj):
         st = self.peer_st.get(h) or {}
-        return not ((st.get("disk_gate") or {}).get("on") or (st.get("gate") or {}).get("on") or any(
-            isinstance(o, dict) and (o.get("kind") == "drain" or (o.get("kind") == "pause" and o.get("target") == proj)
-                                     or (o.get("kind") == "guest" and o.get("target") and proj not in o["target"].split(",")))
-            for o in st.get("overrides") or ()))
+        return not ((st.get("disk_gate") or {}).get("on") or (st.get("gate") or {}).get("on")
+                    or _P.override_hit((o for o in st.get("overrides") or () if isinstance(o, dict)), proj, None))
 
     def _make_room(self, sb, book, now, cut, oe, wait, er, lmap=None, priv_qs=None, priv_refs=None, card_cap=None, card_cap_until=None, live_ram=None):
         S = sim_snapshot(sb, cut, owner_extra=oe)
@@ -4955,15 +4892,14 @@ class ForecastMixin:
                     if _C.is_hold(c[0]):
                         ec = 0.0
                     else:
-                        pgs = (pst.get("info") or {}).get("gpus") or ()
-                        card_gb = min((g.get("total") or 0) for g in pgs) / 1024 if pgs else None
+                        peer_info = pst.get("info") or {}
                         ng_p = len(pj.get("gpus") or ())
                         vram_p = (pj.get("est") or {}).get("vram")
                         if vram_p is None:
                             vram_p = pj.get("vram")
                         has_vram = isinstance(vram_p, (int, float)) and not isinstance(vram_p, bool)
                         if has_vram or pj.get("excl") or ng_p == 0:
-                            ec = _S.card_share(ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"), card_gb, len(pgs))
+                            ec = _P.host_cards(peer_info, ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"))
                         if pend_c is None:
                             pr_rm = pst.get("shared_room") or {}
                             pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
@@ -4984,7 +4920,7 @@ class ForecastMixin:
                             if len(cand_et) == 1:
                                 pend_c = cand_et[0]
                             if pend_c is None:
-                                pm = pr_rm.get("model") or (pgs[0].get("name") if pgs else None)
+                                pm = pr_rm.get("model") or _P.gpu_model(peer_info)
                                 pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol)
                             if pend_c is not None:
                                 est_c = True
@@ -5014,7 +4950,7 @@ class ForecastMixin:
                 continue
             cur = [] if is_prx else lanes.get(k, [])
             cl = _Q.claims(q, cur)
-            qrows = [(n, _Q.hints(c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
+            qrows = [(n, _Q.row_hints(n, c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
             if is_prx and not q.get("_jobs_ok"):
                 continue
             marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)

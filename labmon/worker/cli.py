@@ -306,7 +306,7 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
             elif okind in ("pause", "focus") and o.get("target") in projs:
                 lines.append("  临时指令 " + _C.ovr_text(o))
             elif okind == "guest":
-                tgts = [x for x in (o.get("target") or "").split(",") if x]
+                tgts = _P.guest_projects(o)
                 if not tgts or any(x in projs for x in tgts):
                     lines.append("  临时指令 借来的主机")
     if not scoped and isinstance(wd, dict):
