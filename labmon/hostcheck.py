@@ -23,6 +23,7 @@ import subprocess
 import time
 import traceback
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from . import lease as LS
 from . import maint as MT
@@ -30,6 +31,29 @@ from .config import fmt_dur, fmt_time
 from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, state_dir
+
+if TYPE_CHECKING:
+    class _Update(TypedDict):
+        id: str
+        title: str
+        kb: str
+        sec: bool
+        driver: bool
+
+    class _Updates(TypedDict):
+        list: list[_Update] | None
+        src: str
+        at: float
+        err: str | None
+
+    class _WSL(TypedDict, total=False):
+        avail_mb: float | None
+        total_mb: float | None
+        oom_kill: int | None
+        rss_mb: float | None
+        tunnel: str
+        tunnel_err: str | None
+        err: str | None
 
 INTEROP = (Path("/proc/sys/fs/binfmt_misc/WSLInterop"), Path("/proc/sys/fs/binfmt_misc/WSLInterop-late"))   # 开了 systemd 的新版 WSL 注册的是后者
 PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"     # 全路径：wsl.conf 设了 appendWindowsPath=false
@@ -127,14 +151,14 @@ def read_win() -> dict:
     return run_ps(WIN_PS, timeout=60)
 
 
-def _upd_list(x) -> list[dict]:
+def _upd_list(x: object) -> list[_Update]:
     """PowerShell 5.1 偶尔把只有一项的数组写成对象：统一成列表，只留认得的字段。"""
     xs = x if isinstance(x, list) else [x] if isinstance(x, dict) else []
     return [{"id": str(u.get("id") or u.get("title") or "?"), "title": str(u.get("title") or ""), "kb": str(u.get("kb") or ""),
              "sec": bool(u.get("sec")), "driver": bool(u.get("driver"))} for u in xs if isinstance(u, dict)]
 
 
-def read_updates(t: float) -> dict:
+def read_updates(t: float) -> _Updates:
     """待装更新：{"list", "src"（task 计划任务写的 / search 自己搜的）, "at"（结果是何时的）, "err"}；读不出时 list 为 None。
     计划任务的 wu.json 新（TASK_FRESH_S 内）就用它；否则自己跑 labmon-wu.ps1（服务账号做不了离线搜索时会报权限错，那就要装计划任务）。"""
     task = load_json(WU_TASK, None)
@@ -177,9 +201,9 @@ def unit_state(unit: str) -> tuple[str, str | None]:
     return ("active" if kv.get("ActiveState") == "active" else "down"), None
 
 
-def read_wsl() -> dict:
+def read_wsl() -> _WSL:
     """WSL 侧：可用内存与上限（MiB）、oom_kill 计数、本进程（labmon serve）的 RSS（MiB）、隧道单元的状态；读不了的项为 None，原因放 err。"""
-    out, errs = {"avail_mb": None, "total_mb": None, "oom_kill": None, "rss_mb": None}, []
+    out, errs = cast("_WSL", {"avail_mb": None, "total_mb": None, "oom_kill": None, "rss_mb": None}), []
     try:
         m = _kv(MEMINFO)
         out["avail_mb"], out["total_mb"] = m["MemAvailable"] / 1024, m["MemTotal"] / 1024
@@ -208,7 +232,7 @@ def _since(st: dict, key: str, on: bool, t: float) -> None:
         s.pop(key, None)
 
 
-def sample(st: dict, t: float, win: dict, wsl: dict, upd: dict | None) -> None:
+def sample(st: dict, t: float, win: dict, wsl: _WSL, upd: _Updates | None) -> None:
     """把这一轮读到的并进状态：各项“从何时起”、OOM 计数、各条更新第一次看到的时刻。读不了的项沿用上一次的值、另记原因。"""
     st["t"] = t
     err = st.setdefault("err", {})
@@ -224,7 +248,7 @@ def sample(st: dict, t: float, win: dict, wsl: dict, upd: dict | None) -> None:
     st["wsl"] = {k: wsl.get(k) for k in ("avail_mb", "total_mb", "rss_mb", "tunnel")}
     err["wsl"] = wsl.get("err") or wsl.get("tunnel_err")
     a, tot = wsl.get("avail_mb"), wsl.get("total_mb")
-    _since(st, "wsl_mem", a is not None and bool(tot) and a < LIM["wsl_frac"] * tot, t)
+    _since(st, "wsl_mem", a is not None and bool(tot) and a < LIM["wsl_frac"] * cast(float, tot), t)
     _since(st, "tunnel", wsl.get("tunnel") == "down", t)
     n, oom = wsl.get("oom_kill"), st.setdefault("oom", {"n": None, "hits": []})
     if n is not None:
@@ -376,7 +400,7 @@ def cli(t: float | None = None) -> int:
         return 1
     t = time.time() if t is None else t
     tick(t, push=False, force_updates=True, serve=False)
-    v = view(t)
+    v = cast(dict, view(t))  # 入口已核对 enabled()，只有未启用时才没有视图。
     na = lambda x, f: "读不了" if x is None else f(x)  # noqa: E731
     u = v["updates"]
     ul = u["list"]

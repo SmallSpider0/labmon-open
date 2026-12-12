@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from . import util
 from .config import ConfigError, fmt_dur, fmt_time
 from .records import log_events
@@ -18,7 +20,7 @@ from .state import load_json, save_json, state_dir
 MAX_S = 86400                       # 最长开一天：忘了关的不至于一直不报
 
 
-def _file():
+def _file() -> Path:
     return state_dir() / "maint.json"
 
 

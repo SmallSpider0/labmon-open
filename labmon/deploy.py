@@ -21,6 +21,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import FrameType
+from typing import Callable, Sequence, cast
 
 from . import service as S
 
@@ -117,7 +119,7 @@ def tell_text(commit: str, commits: list[str], files: list[str], *,
     return base
 
 
-def tell_sessions(commit: str, commits: list[str] = (), files: list[str] = (), *,
+def tell_sessions(commit: str, commits: Sequence[str] = (), files: Sequence[str] = (), *,
                   restart: bool | None = None, worker: bool | None = None,
                   projects: list[str] | None = None) -> dict:
     """部署验收通过后经 records.tell 通知未归档的活跃实验会话（#275）：仅主服务可写，可选 projects 定向过滤。"""
@@ -219,14 +221,14 @@ _TRIM_STATE: dict = {
 }
 
 
-def _get_malloc_trim():
+def _get_malloc_trim() -> Callable[[int], int] | None:
     """懒加载并缓存 Linux glibc libc.so.6 的 malloc_trim(size_t) -> int；非 Linux、musl 或缺符号返回 None。"""
     global _TRIM_FN
     if not sys.platform.startswith("linux"):
         return None
     with _TRIM_LOCK:
         if _TRIM_FN is not _TRIM_UNSET:
-            return _TRIM_FN
+            return cast(Callable[[int], int] | None, _TRIM_FN)
         fn = None
         try:
             libc = ctypes.CDLL("libc.so.6")
@@ -495,7 +497,7 @@ def _thread_cpu_s(native_id: int | None, task_dir: Path = Path("/proc/self/task"
     return round(ticks / clk_tck, 2)
 
 
-def _stack_frames(frame, depth: int = DIAG_STACK_DEPTH) -> list[str]:
+def _stack_frames(frame: FrameType | None, depth: int = DIAG_STACK_DEPTH) -> list[str]:
     """提取栈顶最多 depth 帧（仅 basename:lineno funcname，绝不含局部变量或参数值）。"""
     out: list[str] = []
     cur = frame
@@ -546,7 +548,7 @@ def _rel_cache_name(key: str, root: Path) -> str:
         return p.name or key
 
 
-def _packed_bytes(entry) -> int:
+def _packed_bytes(entry: object) -> int:
     if not isinstance(entry, tuple) or len(entry) < 2:
         return 0
     packed = entry[1]
@@ -593,7 +595,7 @@ def _diag_caches(root: Path) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    sqlite_info: dict = {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {}}
+    sqlite_info: DB.StoreStats = {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {}}
     try:
         sqlite_info = DB.stats(root)
     except Exception:  # noqa: BLE001
@@ -757,12 +759,12 @@ def restarting() -> bool:
     return bool(at) and time.time() - at < RESTART_HOLD_S
 
 
-def _claim() -> dict:
+def _claim() -> dict[str, str | None]:
     """在 op.json 的锁里（与 fleetops.start 开新操作互斥）：平台操作没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
     from . import fleet as F
     from . import fleetops as FO
 
-    def f(st):
+    def f(st: dict) -> dict[str, str | None]:
         if st.get("active") and FO._live(st):
             return {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
         RESTART["at"] = time.time()
@@ -770,7 +772,7 @@ def _claim() -> dict:
     return F.edit_state("op.json", f)
 
 
-def _restart(sleep=time.sleep, now=time.time) -> None:
+def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time) -> None:
     """部署后重启：平台操作在做就等它做完（最多 IDLE_MAX_S）；没在做就在同一把锁里记下要重启（之后不再开新的平台操作，
     免得被 restart_later 的那几秒延迟后的重启杀在半路），再交给服务管理重启（service.restart_later）。"""
     t0 = now()

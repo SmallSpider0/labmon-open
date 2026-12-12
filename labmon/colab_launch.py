@@ -23,7 +23,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
 
 from . import caps as CP
 from . import client
@@ -47,8 +47,20 @@ STOP_TIMEOUT_S = 60.0
 
 Sleep = Callable[[float], None]
 
+if TYPE_CHECKING:
+    class _PreRegistration(TypedDict):
+        host_id: str
+        project: str
+        instance_id: str
+        agent_token: str
+        cancel_unsynced: bool
 
-def colab_flags(colab_config: Optional[str], server: Optional[str]) -> str:
+    class _RemoteOptions(TypedDict):
+        colab_config: str | None
+        server: str | None
+
+
+def colab_flags(colab_config: str | None, server: str | None) -> str:
     """提示里要带的 colab 会话参数（多实例时各写各的），已按 shell 转义。"""
     out = ""
     if colab_config:
@@ -58,7 +70,7 @@ def colab_flags(colab_config: Optional[str], server: Optional[str]) -> str:
     return out
 
 
-def stop_hint(colab_config: Optional[str], server: Optional[str]) -> str:
+def stop_hint(colab_config: str | None, server: str | None) -> str:
     return "labmon colab stop" + colab_flags(colab_config, server)
 
 
@@ -84,7 +96,7 @@ def launch_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def split_launch_argv(argv: List[str]) -> Tuple[List[str], Optional[str], List[str]]:
+def split_launch_argv(argv: list[str]) -> tuple[list[str], str | None, list[str]]:
     """launch 自己的参数 | 远端子命令（worker/attach，裸启动为 None）| 交给远端的其余参数。
     哪些选项要吃掉下一个值直接从 launch_parser() 读（含 --session、--server 等别名），不另列一份。"""
     valued = {o for act in launch_parser()._actions if act.nargs != 0 for o in act.option_strings}
@@ -126,7 +138,7 @@ def _print_tail(tail: str, log: str) -> None:
         print("    " + ln, file=sys.stderr)
 
 
-def _subparser_of(ap: argparse.ArgumentParser, name: str) -> Optional[argparse.ArgumentParser]:
+def _subparser_of(ap: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser | None:
     """从含 subparsers 的 ArgumentParser 中取指定子命令解析器（供 _strip_secret_opts 核对可接受缩写）。"""
     for act in getattr(ap, "_actions", ()):
         if isinstance(act, argparse._SubParsersAction):
@@ -137,17 +149,17 @@ def _subparser_of(ap: argparse.ArgumentParser, name: str) -> Optional[argparse.A
 
 
 def _strip_secret_opts(
-    argv: List[str],
-    opts: Tuple[str, ...],
+    argv: list[str],
+    opts: tuple[str, ...],
     *,
-    parser: Optional[argparse.ArgumentParser] = None,
-) -> List[str]:
+    parser: argparse.ArgumentParser | None = None,
+) -> list[str]:
     """从透传给远端的命令行参数中剥离显式令牌选项（含解析器允许的无歧义前缀缩写与 --opt=val 写法），
     确保明文令牌绝不会出现在远端进程命令行中。"""
-    out: List[str] = []
+    out: list[str] = []
     opt_set = set(opts)
     allow_abbrev = bool(parser is not None and getattr(parser, "allow_abbrev", True))
-    all_long_opts: Tuple[str, ...] = ()
+    all_long_opts: tuple[str, ...] = ()
     if allow_abbrev and parser is not None:
         all_long_opts = tuple(
             o for act in getattr(parser, "_actions", ())
@@ -180,7 +192,7 @@ def _strip_secret_opts(
     return out
 
 
-def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+def _remote_env(ns: argparse.Namespace, *, sub: str | None = None) -> tuple[dict[str, str], None] | tuple[None, str]:
     """远端子进程要的 LABMON_TOKEN / LABMON_AGENT_TOKEN / LABMON_URL（#739、#851）：
     - worker 子命令：
       1) 若显式提供 --agent-token / LABMON_AGENT_TOKEN，仅下发 LABMON_AGENT_TOKEN；
@@ -190,7 +202,7 @@ def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[O
          （此处绝不把长期 client.token 放入 env）；未登录则返回明确报错。
     - attach 兜底子命令：仍仅认显式 --token / LABMON_TOKEN，绝不静默外传长期 client.token。
     - 令牌一律放进远端子进程环境变量；地址取参数、本机环境或 client.url_info() 合并后的公网入口。"""
-    env: Dict[str, str] = {}
+    env: dict[str, str] = {}
     if sub == "worker":
         ag_tok = (getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()
         if ag_tok:
@@ -229,11 +241,11 @@ def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[O
     return env, None
 
 
-def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def _preregister_worker(ns: argparse.Namespace) -> tuple[_PreRegistration, None] | tuple[None, str]:
     """本机经 client.token() 调用 POST /api/ephemeral/register 预换绑定 (host_id, instance_id, project) 的临时受限 agent_token（#851）。
     长期 client.token 全程不离开本机；返回 ({host_id, project, instance_id, agent_token, cancel_unsynced}, err)。"""
     iid = (getattr(ns, "instance_id", None) or f"inst-{secrets.token_hex(5)}").strip()
-    body: Dict[str, Any] = {
+    body: dict[str, Any] = {
         "project": ns.project,
         "host_id": ns.host_id,
         "instance_id": iid,
@@ -275,7 +287,7 @@ def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]
     }, None
 
 
-def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str, cancel_if_unsynced: bool = True) -> bool:
+def _rollback_pre_reg(pre_reg: _PreRegistration | None, *, reason: str, cancel_if_unsynced: bool = True) -> bool:
     """远端拉起失败或未上线超时时，用本次绑定的临时 agent_token 原子下线并吊销令牌，随后清理幽灵记录（#851）。
     - cancel_if_unsynced=True（默认）：由服务端在 ephemeral 互斥锁内原子校验，仅当远端从未完成首次同步（绝未拉起本地 worker）时才下线吊销；
       若远端已完成首次同步并可能已启动 worker（服务端返回 409），绝不吊销令牌或清理记录，保留远端重试与看板控制能力；
@@ -286,7 +298,7 @@ def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str, cancel_
     hid = str(pre_reg["host_id"])
     pid = str(pre_reg["project"])
     ag_tok = str(pre_reg["agent_token"])
-    meta: Dict[str, Any] = {
+    meta: dict[str, Any] = {
         "closing": True,
         "released": False,
         "release_reason": reason,
@@ -342,16 +354,16 @@ def _wait_launch_online(
     exe: str,
     ns: argparse.Namespace,
     pid: int,
-    st: Any,
+    st: int | None,
     log: str,
     wait_s: float,
-    pre_reg: Optional[Dict[str, Any]],
+    pre_reg: _PreRegistration | None,
     hint: str,
-    kw: Dict[str, Any],
+    kw: _RemoteOptions,
     sleep: Sleep,
 ) -> bool:
     """轮询远端 `launch_check` 直到进程上线、提前退出或超时；上线返回 True，失败已打印提示并视情回滚预注册后返回 False。"""
-    check: Dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True}
+    check: dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True}
     deadline = time.monotonic() + max(0.0, float(wait_s))
     gap, res, last_err = FIRST_CHECK_S, {}, None
     while True:
@@ -399,7 +411,7 @@ def _wait_launch_online(
             return False
 
 
-def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sleep = time.sleep) -> int:
+def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep = time.sleep) -> int:
     """`labmon colab launch`。退出码：0 已上线（裸启动：已拉起）；2 参数不对；3 远端起不来、没上线或连不上远端。"""
     own, sub, rest = split_launch_argv(list(argv))
     ap = launch_parser()
@@ -408,8 +420,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     bare = sub is None
     if bare and not rest:
         ap.error("要写远端子命令 worker / attach 及其参数，或用 -- 接要裸启动的命令")
-    ns: Optional[argparse.Namespace] = None
-    sub_parser: Optional[argparse.ArgumentParser] = None
+    ns: argparse.Namespace | None = None
+    sub_parser: argparse.ArgumentParser | None = None
     if not bare:
         if sub == "worker":
             sub_parser = LA.build_ephemeral_parser()
@@ -427,8 +439,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     except FileNotFoundError as e:
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
-    remote: Dict[str, Any] = {"cwd": a.cwd}
-    pre_reg: Optional[Dict[str, Any]] = None
+    remote: dict[str, Any] = {"cwd": a.cwd}
+    pre_reg: _PreRegistration | None = None
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
     else:
@@ -436,20 +448,21 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         if err:
             print("[labmon] {}".format(err), file=sys.stderr)
             return 2
+        # _remote_env 仅在带回错误时返回空环境，解包后需显式收窄。
         if sub == "worker":
             clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
             zipapp_b64 = None if a.client else _worker_zipapp_blob()
             local_tok = None
-            if not env.get("LABMON_AGENT_TOKEN") and not env.get("LABMON_TOKEN"):
+            if not cast(dict[str, str], env).get("LABMON_AGENT_TOKEN") and not cast(dict[str, str], env).get("LABMON_TOKEN"):
                 local_tok = client.token()
                 pre_reg, reg_err = _preregister_worker(ns)
                 if reg_err or pre_reg is None:
                     print("[labmon] {}".format(reg_err or "本机预注册临时 Agent 主机失败"), file=sys.stderr)
                     return 3
-                env["LABMON_AGENT_TOKEN"] = pre_reg["agent_token"]
+                cast(dict[str, str], env)["LABMON_AGENT_TOKEN"] = pre_reg["agent_token"]
                 if not getattr(ns, "instance_id", None):
                     clean_rest = [*clean_rest, "--instance-id", pre_reg["instance_id"]]
-            secrets_to_hide = [v for v in (env.get("LABMON_AGENT_TOKEN"), env.get("LABMON_TOKEN"), local_tok) if v]
+            secrets_to_hide = [v for v in (cast(dict[str, str], env).get("LABMON_AGENT_TOKEN"), cast(dict[str, str], env).get("LABMON_TOKEN"), local_tok) if v]
             if any(s in arg for s in secrets_to_hide for arg in clean_rest):
                 _rollback_pre_reg(pre_reg, reason="检测到明文令牌残留在远端参数中，已拒绝启动并撤销预注册")
                 print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --agent-token / --token 完整选项名或环境变量", file=sys.stderr)
@@ -463,7 +476,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             )
         else:
             clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
-            tok_secret = env.get("LABMON_TOKEN") or ""
+            tok_secret = cast(dict[str, str], env).get("LABMON_TOKEN") or ""
             if tok_secret and any(tok_secret in arg for arg in clean_rest):
                 print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --token 完整选项名或环境变量 LABMON_TOKEN", file=sys.stderr)
                 return 2
@@ -473,7 +486,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
                           client_z=None if a.client else _client_blob(),
                           pure_z=None if a.client else _pure_blob())
     hint = stop_hint(a.colab_config, a.server)
-    kw = dict(colab_config=a.colab_config, server=a.server)
+    kw = cast("_RemoteOptions", dict(colab_config=a.colab_config, server=a.server))
     try:
         started = CR.exec_remote(run, exe, "launch_detached", remote, timeout=SPAWN_TIMEOUT_S, **kw)
     except CR.ProbeError as e:
@@ -519,7 +532,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     return 0
 
 
-def board_host_state(project: Optional[str], host_id: Optional[str]) -> Optional[str]:
+def board_host_state(project: str | None, host_id: str | None) -> str | None:
     """看板快照里这台临时主机此刻的状态："released" / "online" / "down"；没写项目与主机、查不到或连不上为 None。"""
     if not project or not host_id:
         return None
@@ -537,14 +550,14 @@ def board_host_state(project: Optional[str], host_id: Optional[str]) -> Optional
 def keepalive_cli(
     *,
     pid: int,
-    project: Optional[str] = None,
-    host_id: Optional[str] = None,
+    project: str | None = None,
+    host_id: str | None = None,
     every: float = DEFAULT_KEEPALIVE_S,
     max_fails: int = KEEPALIVE_MAX_FAILS,
-    colab_bin: Optional[str] = None,
-    colab_config: Optional[str] = None,
-    server: Optional[str] = None,
-    runner: Optional[CR.Runner] = None,
+    colab_bin: str | None = None,
+    colab_config: str | None = None,
+    server: str | None = None,
+    runner: CR.Runner | None = None,
     sleep: Sleep = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
@@ -564,7 +577,7 @@ def keepalive_cli(
     run = CR._default_runner if runner is None else runner
     every = max(MIN_KEEPALIVE_S, float(every))
     hint = stop_hint(colab_config, server)
-    check: Dict[str, Any] = {"pid": pid, "starttime": None}
+    check: dict[str, Any] = {"pid": pid, "starttime": None}
     fails, first = 0, True
     syncer = EP.PeriodicSync(exe, clock=clock)
     try:
@@ -602,8 +615,8 @@ def keepalive_cli(
         return 130
 
 
-def stop_cli(*, colab_bin: Optional[str] = None, colab_config: Optional[str] = None, server: Optional[str] = None,
-             runner: Optional[CR.Runner] = None) -> int:
+def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, server: str | None = None,
+             runner: CR.Runner | None = None) -> int:
     """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板。退出码：0 已停且同步了；3 colab stop 或同步没成。"""
     try:
         exe = EP.find_colab_bin(colab_bin)
