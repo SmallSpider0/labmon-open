@@ -6,7 +6,7 @@
 3. 独立/Agent worker（standalone=True）清空外层残留 LABMON_SHARED 且兼容 bash set -u；
 4. Windows 环境（LABMON_OS=windows）Worker.start 构造 job_env 大小写规范化；
 5. Worker.grant + slot_main 单元放行同步注入；
-6. Colab labmon_ephemeral.py 的 run 与 batch --jobs（串行与并行）带/不带 --drive-root 注入。
+6. Colab 临时 Agent 带/不带 --drive-root 时的环境变量注入。
 """
 from __future__ import annotations
 
@@ -15,15 +15,13 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-os.environ.setdefault("LABMON_NO_NOTIFY", "1")
-os.environ.setdefault("LABMON_NO_KEYCHAIN", "1")
+from tests.sizes import LargeTest, SmallTest
+from tests.worker.helpers import wait_until
 
-from labmon import labmon_ephemeral as LE  # noqa: E402
 from labmon.worker import pure as P  # noqa: E402
 from labmon.worker import common as WC  # noqa: E402
 from labmon.worker import core as WCore  # noqa: E402
@@ -96,15 +94,12 @@ def _make_queue(tmp: Path, root: Path, *, project: str = "demo", env_text: str =
 
 
 def _wait_for_file(path: Path, timeout: float = 5.0) -> str:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.is_file() and path.stat().st_size > 0:
-            return path.read_text(encoding="utf-8")
-        time.sleep(0.05)
-    raise AssertionError(f"等待文件超时：{path}")
+    if not wait_until(lambda: path.is_file() and path.stat().st_size > 0, timeout):
+        raise AssertionError(f"等待文件超时：{path}")
+    return path.read_text(encoding="utf-8")
 
 
-class TaskEnvPureTest(unittest.TestCase):
+class TaskEnvPureTest(SmallTest):
     def test_task_env_posix_and_empty_shared(self):
         with tempfile.TemporaryDirectory() as td:
             proj = os.path.join(td, "projects", "demo", ".")
@@ -139,7 +134,7 @@ class TaskEnvPureTest(unittest.TestCase):
         self.assertEqual(env["PATH"], "/usr/bin")
 
 
-class WorkerTaskEnvTest(unittest.TestCase):
+class WorkerTaskEnvTest(LargeTest):
     @unittest.skipUnless(os.name == "posix", "需要 POSIX bash 执行队列命令")
     def test_shared_worker_start_injects_proj_and_shared_for_job_and_dotenv(self):
         with tempfile.TemporaryDirectory() as td:
@@ -236,6 +231,8 @@ class WorkerTaskEnvTest(unittest.TestCase):
                 self.assertEqual(env_sa["LABMON_SHARED"], "")
                 self.assertIsNone(w_sa.missing(req_sa))
 
+
+class WorkerTaskEnvMockTest(SmallTest):
     def test_windows_worker_start_injects_case_normalized_task_env(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -268,6 +265,8 @@ class WorkerTaskEnvTest(unittest.TestCase):
             else:
                 self.assertEqual(env["LABMON_PROJ"], "D:/labmon/projects/demo")
 
+
+class SlotTaskEnvTest(LargeTest):
     def test_slot_grant_and_slot_main_inject_task_env(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -319,7 +318,7 @@ class WorkerTaskEnvTest(unittest.TestCase):
             self.assertEqual(seen_env["LABMON_SHARED"], "")
 
 
-class EphemeralTaskEnvTest(unittest.TestCase):
+class EphemeralTaskEnvTest(SmallTest):
     """#690 C4+C5：Colab 经统一 worker 临时 Agent（labmon_agent.EphemeralAgent）透传 --drive-root → LABMON_SHARED_ROOT，
     由 worker.core.Worker.shared_root() + worker.pure.apply_task_env 唯一入口注入 $LABMON_PROJ / $LABMON_SHARED；
     薄推模式（Notebook track / attach）不再拉起子进程，caps.FEATURE_NEEDS['task_env'] 对推模式返回 False。"""

@@ -7,12 +7,12 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import service as S  # noqa: E402
 
 _MGR = mock.patch.object(S, "MANAGER", "launchd")      # 下面 RestartTest 按 launchd 测（CI 在 Linux 上缺省是 systemd）
@@ -26,7 +26,7 @@ def tearDownModule():
     _MGR.stop()
 
 
-class RestartTest(unittest.TestCase):
+class RestartTest(SmallTest):
     def run_with(self, bootstrap_rcs: list[int]) -> list[list[str]]:
         calls, rcs = [], iter(bootstrap_rcs)
 
@@ -74,7 +74,7 @@ class RestartTest(unittest.TestCase):
             self.assertNotIn("MALLOC_ARENA_MAX", env)
 
 
-class SystemdTest(unittest.TestCase):
+class _SystemdFixture:
     """Linux 上用 systemd 用户单元托管（#164）：写单元、daemon-reload、enable、restart；参数原样读回；停掉删单元。"""
 
     def setUp(self):
@@ -97,6 +97,8 @@ class SystemdTest(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+
+class SystemdTest(_SystemdFixture, SmallTest):
     def test_unit_round_trip(self):
         """端口不写死：--port 8443 与公网端口写进 ExecStart= 再读回；项目不在参数里（#161）。
         ExecStart= 里含空格、%、$ 的参数按 systemd 规则转义并原样读回。"""
@@ -194,6 +196,8 @@ class SystemdTest(unittest.TestCase):
         self.assertTrue(S._unit_has_arena_limit())
         self.assertNotIn("MALLOC_ARENA_MAX", _run_status())
 
+
+class SystemdCliTest(_SystemdFixture, LargeTest):
     def test_install_updates_port_and_serve_rejects_config_flag(self):
         """#161 迁移已清理：service.install 直接按登记加载并更新端口；labmon serve -c 明确报错。"""
         import io
@@ -211,7 +215,7 @@ class SystemdTest(unittest.TestCase):
         self.assertIn("serve 不再带 -c", err.getvalue())
 
 
-class RestartLaterLaunchdTest(unittest.TestCase):
+class RestartLaterLaunchdTest(SmallTest):
     def test_detached_kickstart(self):
         """macOS：脱离本进程组的 sleep + kickstart -k（launchd 停服务只杀它的进程组）。"""
         with mock.patch.object(S.subprocess, "Popen") as po:

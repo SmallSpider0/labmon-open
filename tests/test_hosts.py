@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fixtures  # noqa: E402, F401 — 设测试环境
+import fixtures  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import config as K  # noqa: E402
 from labmon import state as ST  # noqa: E402
 from labmon.config import ConfigError, load, sources  # noqa: E402
@@ -38,32 +38,20 @@ ssh = "root@192.0.2.2"
 """
 
 
-class HostsTest(unittest.TestCase):
+class _HostsFixture:
     def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.d = Path(self.td.name).resolve()
+        self.d = fixtures.isolated(self).resolve()
+        # macOS 临时目录含符号链接，两个配置源都使用解析后的绝对路径。
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.d / "hosts.toml")}))
         (self.d / "hosts.toml").write_text(USER)
-        self.old = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(self.d / "hosts.toml")
-        self.old_state = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = str(self.d / "state")              # 改主机清单会记进记录：别写进真的状态目录
-
-    def tearDown(self):
-        if self.old is None:
-            os.environ.pop("LABMON_HOSTS", None)
-        else:
-            os.environ["LABMON_HOSTS"] = self.old
-        if self.old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self.old_state
-        self.td.cleanup()
 
     def cfg(self, text: str) -> dict:
         p = self.d / "monitor.toml"
         p.write_text(text)
         return load(p)
 
+
+class HostsCliTest(_HostsFixture, LargeTest):
     def test_returned_absolute(self):
         """returned 落盘的是绝对时刻：命令行 host return --at 认相对写法（18:40、明天 9:00），写进清单前换成带年份的；
         手写成相对写法的读清单时照旧报认不出，不会每天读成当天（PR #10 审查）。"""
@@ -83,6 +71,8 @@ class HostsTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self.cfg('[[hosts]]\nid = "x"\nreturned = "18:40"\n[[queues]]\nid = "q"\nhost = "x"\n')
 
+
+class HostsTest(_HostsFixture, SmallTest):
     def test_project_extends_user_host(self):
         c = self.cfg("""
 [[hosts]]
@@ -153,10 +143,17 @@ host = "g1"
         self.assertIn("改成 [sched.weight] 段", str(e.exception))
         self.assertEqual(hf.read_text(), '[sched]\nweight = { a1 = 2 }\n')                   # 没写入
 
+    def test_no_user_file(self):
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.d / "missing.toml")}):
+            c = self.cfg('[[queues]]\nid = "q"\n')
+        self.assertEqual([h["id"] for h in c["hosts"]], ["local"])
+        self.assertNotIn("hosts_file", c)
+
+
+class HostsConcurrentTest(_HostsFixture, MediumTest):
     def test_sched_pause_focus_global(self):
         # #96：项目级的暂停、优先记在主机清单 [sched.pause] / [sched.focus]（所有主机，含之后加入的），随 sched.json 下发；
         # 增、撤、到期各记一条 override 记录（没有 host，项目页时间线据此画区间）；到期的不下发，expire_sched 删掉那行
-        import json
         import time
         hf = self.d / "hosts.toml"
         now = time.time()
@@ -217,41 +214,55 @@ host = "g1"
             t.join()
         self.assertEqual(len(ST.load_rows(f)), 400)
 
+
+class HostsProcessTest(_HostsFixture, LargeTest):
     def test_edits_exclusive_across_processes(self):
-        # 本机命令行（另一个进程）与看板服务同时改主机清单：读 → 改 → 写整段跨进程互斥（#18）。另一个进程读完、写之前停 1.5 秒，
-        # 这边这时也改：只有线程锁时这边读到旧文本、先写，那边随后写回自己的那份，这边的改动就丢了
+        # 子进程读完后持锁等放行。父进程必须在文件锁上阻塞，不能先写再被子进程覆盖（#18）。
         import subprocess
+        import threading
         import time
+        from concurrent.futures import ThreadPoolExecutor
+
         hf = self.d / "hosts.toml"
         hf.write_text('[[hosts]]\nid = "g1"\n')
-        code = ("import sys, time\nfrom labmon import config as K\norig = K._write_checked\n"
-                "def slow(*a, **k):\n    print('ready', flush=True)\n    time.sleep(1.5)\n    return orig(*a, **k)\n"
-                "K._write_checked = slow\nK.set_weight('child', 2)\n")
+        code = ("import sys\nfrom labmon import config as K\norig = K._write_checked\n"
+                "def gated(*a, **k):\n    print('ready', flush=True)\n    sys.stdin.readline()\n    return orig(*a, **k)\n"
+                "K._write_checked = gated\nK.set_weight('child', 2)\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         root = str(Path(__file__).resolve().parent.parent)
-        p = subprocess.Popen([sys.executable, "-c", code], cwd=root, env=dict(env, PYTHONPATH=root), stdout=subprocess.PIPE, text=True)
-        try:
-            self.assertEqual(p.stdout.readline().strip(), "ready")
+        started = threading.Event()
+        lock_file = K.lock_file
+
+        def acquire(fh):
+            started.set()
+            return lock_file(fh)
+
+        def edit():
             t0 = time.monotonic()
             K.set_weight("parent", 3)
-            self.assertGreater(time.monotonic() - t0, 0.5)                 # 等那边写完才读
-        finally:
-            p.stdout.close()
-            self.assertEqual(p.wait(timeout=30), 0)
+            self.assertGreater(time.monotonic() - t0, 0.5)
+
+        with subprocess.Popen([sys.executable, "-c", code], cwd=root, env=dict(env, PYTHONPATH=root),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+            with mock.patch.object(K, "lock_file", acquire), ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    self.assertEqual(p.stdout.readline().strip(), "ready")
+                    pending = pool.submit(edit)
+                    self.assertTrue(started.wait(5), "父进程未开始请求文件锁")
+                    with self.assertRaises(TimeoutError):
+                        pending.result(timeout=0.6)
+                finally:
+                    p.stdin.close()
+                    self.assertEqual(p.wait(timeout=30), 0)
+                pending.result(timeout=5)
         self.assertEqual(K.sched()["weight"], {"child": 2, "parent": 3})
         self.assertEqual(K.HOSTS_LOCK._depth, 0)                          # 最外层退出时放掉了文件锁
         with K.HOSTS_LOCK, K.HOSTS_LOCK:                                   # 同一线程可重入（_hosts_edit 的函数互相调用）
             K.set_weight("again", 4)
         self.assertEqual(K.sched()["weight"]["again"], 4)
 
-    def test_no_user_file(self):
-        os.environ["LABMON_HOSTS"] = str(self.d / "missing.toml")
-        c = self.cfg('[[queues]]\nid = "q"\n')
-        self.assertEqual([h["id"] for h in c["hosts"]], ["local"])
-        self.assertNotIn("hosts_file", c)
 
-
-class TimeTest(unittest.TestCase):
+class TimeTest(SmallTest):
     def test_fmt_and_parse(self):
         import datetime as dt
         t = dt.datetime(2026, 11, 7, 9, 5, 3).timestamp()

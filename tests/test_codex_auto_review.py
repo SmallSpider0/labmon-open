@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 from urllib import error as urlerror
 
+from tests.sizes import SmallTest
 import tools.codex_auto_review as CAR
 
 REPO = Path(__file__).resolve().parent.parent
@@ -147,7 +148,7 @@ def _make_pr(
     }
 
 
-class TestAutoReviewLogic(unittest.TestCase):
+class TestAutoReviewLogic(SmallTest):
     """覆盖过滤、同仓/fork PR 匹配、权限边界、去重、复审与竞态复核。"""
 
     def test_no_pat_skips_without_api_calls(self) -> None:
@@ -605,7 +606,7 @@ class TestAutoReviewLogic(unittest.TestCase):
         self.assertTrue(dec.should_comment)
 
 
-class TestClientAndCli(unittest.TestCase):
+class TestClientAndCli(SmallTest):
     """覆盖评论正文严格单行、发评前复核、分页同源校验、无 PAT 退出码 0、runs 分页与错误脱敏。"""
 
     def test_parse_next_link_enforces_same_origin(self) -> None:
@@ -905,7 +906,7 @@ class TestClientAndCli(unittest.TestCase):
         self.assertNotIn(secret, stderr_text)
 
 
-class TestWorkflowAndDocsContract(unittest.TestCase):
+class TestWorkflowAndDocsContract(SmallTest):
     """校验 workflow YAML 安全结构、AGENTS.md 字节上限与四份文档口径一致。"""
 
     def test_workflow_yaml_structure_and_security_guards(self) -> None:

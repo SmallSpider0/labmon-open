@@ -23,6 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import ROOT  # noqa: E402,F401
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import push as P  # noqa: E402
 from labmon import service as S  # noqa: E402
@@ -47,18 +48,19 @@ class _Resp:
         return False
 
 
-class NotifyBase(unittest.TestCase):
+class NotifyBase:
     """推送配置写在临时目录；去掉 LABMON_NO_NOTIFY；弹窗与推送请求打桩，记下发了什么。"""
 
     REAL_USERS = False
 
     def setUp(self):
         from labmon import store as DB, users as U
-        self.tmp = tempfile.TemporaryDirectory()
-        self.conf = Path(self.tmp.name) / "notify.toml"
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.conf = self.d / "notify.toml"
         env = {k: v for k, v in os.environ.items() if k != "LABMON_NO_NOTIFY"}
         env["LABMON_NOTIFY_CONF"] = str(self.conf)
-        env["LABMON_STATE"] = str(Path(self.tmp.name) / "state")
+        env["LABMON_HOSTS"] = str(self.d / "hosts.toml")
+        env["LABMON_STATE"] = str(self.d / "state")
         self.popups, self.reqs, self.logs = [], [], []
         self.resp = lambda req, timeout: _Resp()
         opener = mock.Mock()
@@ -77,10 +79,8 @@ class NotifyBase(unittest.TestCase):
         self.build_opener = self._op_patch.start()
         self.addCleanup(self._op_patch.stop)
         for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+            self.enterContext(p)
         self.addCleanup(DB.close_all)
-        self.addCleanup(self.tmp.cleanup)
 
     def _urlopen(self, req, timeout=None):
         self.reqs.append((req, timeout))
@@ -100,7 +100,7 @@ class NotifyBase(unittest.TestCase):
         return th
 
 
-class NotifyTest(NotifyBase):
+class NotifyTest(NotifyBase, MediumTest):
     def test_no_config_only_popup(self):
         # 管理员没配个人推送：只弹窗，不推
         self.assertIsNone(self.send(["a 掉线"]))
@@ -116,7 +116,7 @@ class NotifyTest(NotifyBase):
         self.assertEqual(self.reqs, [])
 
     def test_notify_dir_env_override(self):
-        alt = Path(self.tmp.name) / "alt_cfg"
+        alt = self.d / "alt_cfg"
         with mock.patch.dict(os.environ, {"LABMON_NOTIFY_DIR": str(alt)}):
             self.assertEqual(S.user_push_file("Boss"), alt / "notify.d" / "boss.toml")
             self.assertEqual(S.cn_holidays_file(), alt / "cn_holidays.toml")
@@ -156,6 +156,8 @@ class NotifyTest(NotifyBase):
         self.send(["x"])
         self.assertEqual(self.reqs[0][0].full_url, "https://bark.example.org/push")
 
+
+class EncryptedNotifyTest(NotifyBase, LargeTest):
     def test_bark_encrypted(self):
         # 推送加密：AES-128-CBC 加密参数 JSON，base64 后以表单 ciphertext + iv POST 到 /<设备 key>；用 openssl 解回来核对
         self.write(f'push = "bark"\n[bark]\nkey = "DEVKEY"\nencrypt_key = "{ENC_KEY}"\n')
@@ -220,6 +222,28 @@ class NotifyTest(NotifyBase):
         self.assertEqual(P.body("短的 \n"), "短的")                      # 不长的原样（只去首尾空白）
         self.assertEqual(P.body(P.body(long)), P.body(long))             # 截过的再过一遍不变
 
+
+    def test_split_notice_and_batch_dedup(self):
+        """#808：split_notice 按首个中文冒号拆锁屏标题与正文，不拆 ASCII 冒号；单批重复消息只推 1 次。"""
+        self.assertEqual(P.split_notice("h1 掉线：10:12 起连不上，租期已到"), ("h1 掉线", "10:12 起连不上，租期已到"))
+        self.assertEqual(P.split_notice("10:30 访问 https://example.com 失败"), ("labmon", "10:30 访问 https://example.com 失败"))
+        self.assertEqual(P.split_notice("超" * 40 + "：正文"), ("labmon", "超" * 40 + "：正文"))
+        self.assertEqual(P.split_notice("第一行\n第二行：正文"), ("labmon", "第一行\n第二行：正文"))
+        self.assertEqual(P.split_notice("h1 掉线："), ("labmon", "h1 掉线："))
+        self.assertEqual(P.split_notice("   "), ("labmon", ""))
+        # 端到端验证 Bark 与 ntfy 均拆出短标题，且同批重复消息去重只发 1 次
+        S.set_user_push("amy", {"push": "bark", "bark": {"key": "K1", "encrypt_key": ENC_KEY}})
+        S.notify(["h1 掉线：10:12 起连不上", "h1 掉线：10:12 起连不上", ""], to=["amy"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        form = urllib.parse.parse_qs(self.reqs[0][0].data.decode())
+        self.assertEqual((form["title"], form["body"]), (["labmon"], [P.SEALED]))  # 加密外层不泄露标题与正文
+        plain = subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", ENC_KEY.encode().hex(),
+                                "-iv", form["iv"][0].encode().hex()],
+                               input=base64.b64decode(form["ciphertext"][0]), capture_output=True, check=True).stdout
+        self.assertEqual(json.loads(plain), {"title": "h1 掉线", "body": "10:12 起连不上", "group": "labmon"})
+
+
+class NotifyDeliveryTest(NotifyBase, MediumTest):
     def test_ntfy(self):
         self.write('push = "ntfy"\n[ntfy]\ntopic = "labmon-abc"\ntoken = "tk_test"\n')
         self.send(["共享盘快满"])
@@ -291,7 +315,7 @@ class NotifyTest(NotifyBase):
         self.assertEqual(json.loads(self.reqs[0][0].data)["topic"], "alice-topic")
 
 
-class PersonalNotifyTest(NotifyBase):
+class PersonalNotifyTest(NotifyBase, MediumTest):
     def test_personal_push_rejects_unknown_server_and_malformed_kind(self):
         for who in ("amy", "boss"):
             for form in ({"push": {"bad": "secret"}},
@@ -507,27 +531,7 @@ class PersonalNotifyTest(NotifyBase):
         self.assertEqual(payload["title"], "labmon 试推")
         self.assertIn("已连通", payload["message"])
 
-    def test_split_notice_and_batch_dedup(self):
-        """#808：split_notice 按首个中文冒号拆锁屏标题与正文，不拆 ASCII 冒号；单批重复消息只推 1 次。"""
-        self.assertEqual(P.split_notice("h1 掉线：10:12 起连不上，租期已到"), ("h1 掉线", "10:12 起连不上，租期已到"))
-        self.assertEqual(P.split_notice("10:30 访问 https://example.com 失败"), ("labmon", "10:30 访问 https://example.com 失败"))
-        self.assertEqual(P.split_notice("超" * 40 + "：正文"), ("labmon", "超" * 40 + "：正文"))
-        self.assertEqual(P.split_notice("第一行\n第二行：正文"), ("labmon", "第一行\n第二行：正文"))
-        self.assertEqual(P.split_notice("h1 掉线："), ("labmon", "h1 掉线："))
-        self.assertEqual(P.split_notice("   "), ("labmon", ""))
-        # 端到端验证 Bark 与 ntfy 均拆出短标题，且同批重复消息去重只发 1 次
-        S.set_user_push("amy", {"push": "bark", "bark": {"key": "K1", "encrypt_key": ENC_KEY}})
-        S.notify(["h1 掉线：10:12 起连不上", "h1 掉线：10:12 起连不上", ""], to=["amy"], cat="host_lease").join(5)
-        self.assertEqual(len(self.reqs), 1)
-        form = urllib.parse.parse_qs(self.reqs[0][0].data.decode())
-        self.assertEqual((form["title"], form["body"]), (["labmon"], [P.SEALED]))  # 加密外层不泄露标题与正文
-        plain = subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", ENC_KEY.encode().hex(),
-                                "-iv", form["iv"][0].encode().hex()],
-                               input=base64.b64decode(form["ciphertext"][0]), capture_output=True, check=True).stdout
-        self.assertEqual(json.loads(plain), {"title": "h1 掉线", "body": "10:12 起连不上", "group": "labmon"})
-
-
-class AudienceTest(NotifyBase):
+class AudienceTest(NotifyBase, MediumTest):
     """只推给用户的那份（#142）：工作台一轮的 notices 推，只给实验会话的 wake 不推。"""
 
     def test_overview_once(self):
@@ -550,7 +554,7 @@ class AudienceTest(NotifyBase):
         self.assertEqual([json.loads(r.data)["body"] for r, _ in self.reqs], ["srv-a 掉线"])
 
 
-class NotifyTestCommand(NotifyBase):
+class NotifyTestCommand(NotifyBase, LargeTest):
     """labmon notify test [--user 账号] [文字]：测试指定账号（缺省为唯一管理员）的个人推送配置。"""
 
     def run_cli(self, *args):
@@ -654,7 +658,7 @@ def _cn_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> float
     return datetime(year, month, day, hour, minute, tzinfo=timezone(timedelta(hours=8))).timestamp()
 
 
-class SessionPushRuleTest(NotifyBase):
+class SessionPushRuleTest(NotifyBase, SmallTest):
     """Issue #370：实验会话主动推送规则解析、跨午夜、中国节假日/调休/跨年退化与局部保密钥更新。"""
 
     def test_session_parse_dump_roundtrip_and_validation(self):
@@ -754,6 +758,9 @@ class SessionPushRuleTest(NotifyBase):
         conf_wd_only = {**conf, "session": {**conf["session"], "windows": [{"days": [1, 2, 3, 4, 5], "start": "22:00", "end": "06:00"}]}}
         self.assertFalse(P.allow_session(conf_wd_only, "proj-a", now=_cn_ts(2026, 5, 6, 2, 0))["allowed"])
 
+        self._assert_holiday_expiry_and_override(conf)
+
+    def _assert_holiday_expiry_and_override(self, conf):
         # 5b. 2027 年国务院放假表校验（国办发明电〔2026〕10号）：春节含 2/13、1/31 补班、端午仅 6/9、中秋仅 9/15
         conf_hol_only = {**conf, "session": {**conf["session"], "windows": []}}
         self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 2, 13, 12, 0))["allowed"])
@@ -773,7 +780,7 @@ class SessionPushRuleTest(NotifyBase):
         self.assertIn("2028", r_exp["holiday_status"]["warning"])
 
         # 7. 本地 cn_holidays.toml 覆写 2028 年（把 2028-10-01 设为调休补班，把 2028-03-01 周三设为节假日）
-        ov = Path(self.tmp.name) / "cn_holidays.toml"
+        ov = self.d / "cn_holidays.toml"
         ov.write_text('[2028]\nholidays = ["2028-03-01..2028-03-02"]\nworkdays = ["2028-10-01"]\n')
         r_ov_hol = P.allow_session(conf, "proj-a", now=_cn_ts(2028, 3, 1, 14, 0), holiday_file=ov)
         self.assertTrue(r_ov_hol["allowed"])
@@ -815,7 +822,7 @@ class SessionPushRuleTest(NotifyBase):
         self.assertNotIn("new-topic-secret", str(view))
 
 
-class SessionNotifyAPITest(NotifyBase):
+class _SessionFixture(NotifyBase):
     """Issue #370：POST /api/notify/send、NotifyQuota 限流、接收对象路由、主备拦截、审计隔离与 labmon notify send CLI。"""
 
     REAL_USERS = True
@@ -823,11 +830,8 @@ class SessionNotifyAPITest(NotifyBase):
     def setUp(self):
         super().setUp()
         from labmon import projects as PJ, records as RC, state as ST, users as U
-        self.root = Path(self.tmp.name) / "state"
+        self.root = self.d / "state"
         self.root.mkdir()
-        p_st = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.root)})
-        p_st.start()
-        self.addCleanup(p_st.stop)
         RC._NOTIFY_INFLIGHT.clear()
         self.addCleanup(RC._NOTIFY_INFLIGHT.clear)
         # 初始化账号：管理员 boss1、boss2，普通用户 amy、bob
@@ -851,6 +855,8 @@ class SessionNotifyAPITest(NotifyBase):
         a = self.U.account(name)
         return self.U.Ident(name, name.lower(), a["role"], frozenset({"project", "read"}), "token")
 
+
+class SessionNotifyAPITest(_SessionFixture, MediumTest):
     def test_recipient_routing_admin_does_not_broadcast_and_user_goes_to_owner(self):
         S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "boss1-topic"}, "session": self.always_sess})
         S.set_user_push("boss2", {"push": "ntfy", "ntfy": {"topic": "boss2-topic"}, "session": self.always_sess})
@@ -923,6 +929,8 @@ class SessionNotifyAPITest(NotifyBase):
             self.RC.reserve_session_notify("boss1", "pa-101", admin=True, now=t0 + 2000)
         self.assertIn("100", str(cm3.exception))
 
+
+class SessionNotifyCliTest(_SessionFixture, LargeTest):
     def test_http_api_and_cli_notify_send(self):
         import urllib.request
         from labmon import serve as SV
@@ -953,62 +961,71 @@ class SessionNotifyAPITest(NotifyBase):
 
             sent_calls = []
             with mock.patch.object(P, "one", side_effect=lambda c, m, title="labmon": sent_calls.append((c["topic"], title, m))):
-                # 1. 普通用户跨项目越权 -> 403
-                code, js = post("/api/notify/send", {"project": "proj-bob", "message": "hi"}, tok_amy)
-                self.assertEqual(code, 403)
-                # 2. 管理员调用未登记项目 -> 404
-                code, js = post("/api/notify/send", {"project": "no-such-proj", "message": "hi"}, tok_boss)
-                self.assertEqual(code, 404)
-                # 3. amy 未配推送 -> 200 + suppressed: true
-                code, js = post("/api/notify/send", {"project": "proj-amy", "message": "需要登录"}, tok_amy)
-                self.assertEqual(code, 200)
-                self.assertEqual(js["rc"], 0)
-                self.assertTrue(js["suppressed"])
-                self.assertEqual(sent_calls, [])
-                # 4. 配好推送并开启白名单 -> 200 + sent: true
-                S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-live"}, "session": self.always_sess})
-                code, js = post("/api/notify/send", {"project": "proj-amy", "message": "请确认重跑", "title": "需拍板"}, tok_amy)
-                self.assertEqual(code, 200)
-                self.assertTrue(js["sent"])
-                self.assertEqual(sent_calls, [("amy-live", "需拍板", "请确认重跑")])
-                # 5. 同项目 10 分钟内再发 -> 429
-                code, js = post("/api/notify/send", {"project": "proj-amy", "message": "再发一条"}, tok_amy)
-                self.assertEqual(code, 429)
-                self.assertIn("10 分钟", js["error"])
-                # 6. 备用看板节点 -> 409 standby
-                with mock.patch.object(LS, "primary", return_value=False):
-                    code, js = post("/api/notify/send", {"project": "proj-amy", "message": "备用机"}, tok_amy)
-                    self.assertEqual(code, 409)
-                    self.assertTrue(js.get("standby"))
-                # 7. CLI labmon notify send：从 monitor.toml 读项目 id 并走看板接口
-                cdir = Path(self.tmp.name) / "cli_proj"
-                cdir.mkdir()
-                (cdir / "monitor.toml").write_text('title = "A"\nid = "proj-amy"\n')
-                cconf = Path(self.tmp.name) / "client.toml"
-                cconf.write_text(f'[[servers]]\nurl = "{base}"\n')
-                # 关闭 amy 的项目白名单验证 CLI 返回 rc 0 并打出拦截原因
-                S.set_user_push("amy", {"session": {**self.always_sess, "projects": []}})
-                out = io.StringIO()
-                with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cconf), "LABMON_TOKEN": tok_amy}), \
-                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                    rc = main(["notify", "send", "请确认数据路径", "-c", str(cdir / "monitor.toml")])
-                self.assertEqual(rc, 0, out.getvalue())
-                self.assertIn("已按规则拦截", out.getvalue())
-                # 8. 通道发送失败 -> HTTP 200 + rc=1（不触发 client 重试，不耗配额）
-                S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "boss1-fail"}, "session": self.always_sess})
-                with mock.patch.object(P, "one", side_effect=OSError("boom")):
-                    code, js = post("/api/notify/send", {"project": "proj-adm", "message": "失败测试"}, tok_boss)
-                self.assertEqual(code, 200)
-                self.assertEqual(js["rc"], 1)
-                self.assertFalse(js["sent"])
-                self.assertFalse(js["suppressed"])
-                # 刚才发送失败未消耗冷却配额，立刻重发成功
-                code, js = post("/api/notify/send", {"project": "proj-adm", "message": "恢复发送"}, tok_boss)
-                self.assertEqual(code, 200)
-                self.assertTrue(js["sent"])
+                self._assert_send_responses(post, tok_amy, tok_boss, sent_calls)
+                self._assert_cli_suppressed(base, tok_amy)
+                self._assert_send_retry(post, tok_boss)
+
+    def _assert_send_responses(self, post, tok_amy, tok_boss, sent_calls):
+        # 1. 普通用户跨项目越权 -> 403
+        code, js = post("/api/notify/send", {"project": "proj-bob", "message": "hi"}, tok_amy)
+        self.assertEqual(code, 403)
+        # 2. 管理员调用未登记项目 -> 404
+        code, js = post("/api/notify/send", {"project": "no-such-proj", "message": "hi"}, tok_boss)
+        self.assertEqual(code, 404)
+        # 3. amy 未配推送 -> 200 + suppressed: true
+        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "需要登录"}, tok_amy)
+        self.assertEqual(code, 200)
+        self.assertEqual(js["rc"], 0)
+        self.assertTrue(js["suppressed"])
+        self.assertEqual(sent_calls, [])
+        # 4. 配好推送并开启白名单 -> 200 + sent: true
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-live"}, "session": self.always_sess})
+        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "请确认重跑", "title": "需拍板"}, tok_amy)
+        self.assertEqual(code, 200)
+        self.assertTrue(js["sent"])
+        self.assertEqual(sent_calls, [("amy-live", "需拍板", "请确认重跑")])
+        # 5. 同项目 10 分钟内再发 -> 429
+        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "再发一条"}, tok_amy)
+        self.assertEqual(code, 429)
+        self.assertIn("10 分钟", js["error"])
+        # 6. 备用看板节点 -> 409 standby
+        with mock.patch.object(LS, "primary", return_value=False):
+            code, js = post("/api/notify/send", {"project": "proj-amy", "message": "备用机"}, tok_amy)
+            self.assertEqual(code, 409)
+            self.assertTrue(js.get("standby"))
+
+    def _assert_cli_suppressed(self, base, tok_amy):
+        # 7. CLI labmon notify send：从 monitor.toml 读项目 id 并走看板接口
+        cdir = self.d / "cli_proj"
+        cdir.mkdir()
+        (cdir / "monitor.toml").write_text('title = "A"\nid = "proj-amy"\n')
+        cconf = self.d / "client.toml"
+        cconf.write_text(f'[[servers]]\nurl = "{base}"\n')
+        # 关闭 amy 的项目白名单验证 CLI 返回 rc 0 并打出拦截原因
+        S.set_user_push("amy", {"session": {**self.always_sess, "projects": []}})
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cconf), "LABMON_TOKEN": tok_amy}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = main(["notify", "send", "请确认数据路径", "-c", str(cdir / "monitor.toml")])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("已按规则拦截", out.getvalue())
+
+    def _assert_send_retry(self, post, tok_boss):
+        # 8. 通道发送失败 -> HTTP 200 + rc=1（不触发 client 重试，不耗配额）
+        S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "boss1-fail"}, "session": self.always_sess})
+        with mock.patch.object(P, "one", side_effect=OSError("boom")):
+            code, js = post("/api/notify/send", {"project": "proj-adm", "message": "失败测试"}, tok_boss)
+        self.assertEqual(code, 200)
+        self.assertEqual(js["rc"], 1)
+        self.assertFalse(js["sent"])
+        self.assertFalse(js["suppressed"])
+        # 刚才发送失败未消耗冷却配额，立刻重发成功
+        code, js = post("/api/notify/send", {"project": "proj-adm", "message": "恢复发送"}, tok_boss)
+        self.assertEqual(code, 200)
+        self.assertTrue(js["sent"])
 
 
-class NotifyMatrixIntegrationTest(NotifyBase):
+class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
     """Issue #489：普通成员与管理员全站推送矩阵端到端集成测试（真实上游 fleet.tick / disk.update / overview._notices / serve 入口）。"""
 
     REAL_USERS = True
@@ -1016,12 +1033,9 @@ class NotifyMatrixIntegrationTest(NotifyBase):
     def setUp(self):
         super().setUp()
         from labmon import projects as PJ, users as U
-        self.root = Path(self.tmp.name) / "state"
+        self.root = self.d / "state"
         self.root.mkdir()
-        self.hf = Path(self.tmp.name) / "hosts.toml"
-        p_env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.root), "LABMON_HOSTS": str(self.hf)})
-        p_env.start()
-        self.addCleanup(p_env.stop)
+        self.hf = self.d / "hosts.toml"
         self.U, self.PJ = U, PJ
         with mock.patch("labmon.fleet.registered_people", return_value={"BOSS1": {}, "BOSS2": {}, "AMY": {}, "BOB": {}}):
             for name, role, by, person in (
@@ -1043,8 +1057,7 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         return out
 
     def test_unpooled_fleet_lease_and_link_dedup_and_guard_category(self):
-        from labmon import fleet as F, serve as SV
-        from fixtures import KA_PROBE, probe_out
+        from labmon import fleet as F
         t0 = 1_800_000_000
         # 4 台组内服务器：
         # s_off_mgr: AMY 未入池且 manage=false（不在 active_hosts）
@@ -1078,6 +1091,13 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         self.assertIn("s_auto", per_user["bob"][0])
         self.assertNotIn("boss1", per_user)
 
+        self._assert_link_notices(cfg, started, t0)
+        self._assert_guard_notices(cfg, started, t0)
+
+    def _assert_link_notices(self, cfg, started, t0):
+        from labmon import fleet as F
+        from fixtures import KA_PROBE
+
         # 2. 掉线与恢复去重：
         #    - s_off_mgr（未入池 manage=false）：fleet.tick 推给管理员 + 定向推给 amy
         #    - s_auto（未入池 member_auto）：fleet.tick 只推管理员，不进 per_user（避免与 overview.health 重复）
@@ -1102,6 +1122,10 @@ class NotifyMatrixIntegrationTest(NotifyBase):
                 self.assertIn("恢复连接", u_up[want_user][0])
             else:
                 self.assertEqual(u_up, {})
+
+    def _assert_guard_notices(self, cfg, started, t0):
+        from labmon import fleet as F, serve as SV
+        from fixtures import probe_out
 
         # 3. 保活守护失败拆回 fleet_ops，不再归在 host_lease
         idle_raw = probe_out(clock=t0 + 5000, started=started)
@@ -1144,7 +1168,7 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         self.assertIn(("amy-topic", "未入池租期测试"), sent)
 
     def test_shared_disk_personal_over_and_burst_alerts(self):
-        from labmon import disk as DK, overview as O, serve as SV
+        from labmon import disk as DK
         from labmon.state import save_json
         G = 2 ** 30
         t0 = 1_800_000_000
@@ -1198,6 +1222,11 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         pu5: dict[str, list[str]] = {}
         DK.update(hosts(200, t5), t5, cfg, per_user=pu5)
         self.assertEqual(list(pu5), ["amy"])
+
+        self._assert_disk_burst(ix0, u, hosts, t5)
+
+    def _assert_disk_burst(self, ix0, u, hosts, t5):
+        from labmon import disk as DK, overview as O, serve as SV
 
         # 4. burst 集成（经 overview._notices -> user_notice_groups -> serve.push_host_users）：
         #    AMY 与 BOSS1 24h 各暴涨 +60 GiB（剩余 100 GiB）：管理员在 fleet_ops 收到两条，amy 在 project_alert 收到本人 1 条，boss1 不重复
@@ -1274,6 +1303,11 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), list(msgs), cat))):
             SV.push_host_users({"pub1": ["公共机 恢复连接"], "pool1": ["池物理机 恢复连接"]}, snap=snap_up)
         self.assertEqual(pushed, [(("bob",), ["池物理机 恢复连接"], "host_lease")])
+
+        self._assert_slot_disconnect(pushed)
+
+    def _assert_slot_disconnect(self, pushed):
+        from labmon import serve as SV
 
         # 场景 C（Codex P2 回归）：仅通过 labmon_worker.py slot 运行实验（无 regs 登记、无项目清单车道），
         # 主机连续多轮失联触发掉线时 hosts[].status=None，经 health.json -> host_active_projects 仍精准推给该成员，且 users.view() 不外泄
@@ -1395,7 +1429,7 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         )
 
 
-class NotifyAuditAndTagGuardTest(NotifyBase):
+class _AuditFixture(NotifyBase):
     """#812：全仓推送类别强制校验与 AST 守卫、全量轻量审计入库（含 429 限流与 30 天保留）、角色隐私隔离与 /records.json 筛选。"""
 
     REAL_USERS = True
@@ -1405,12 +1439,9 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         import fixtures
         from labmon import fleetboot as FB, projects as PJ, records as RC, serve as SV, users as U
         self.U, self.RC, self.PJ, self.SV = U, RC, PJ, SV
-        U.ITER = 1000
-        self.hfile = Path(self.tmp.name) / "hosts.toml"
+        self.enterContext(mock.patch.object(U, "ITER", 1000))
+        self.hfile = self.d / "hosts.toml"
         self.hfile.write_text('[[hosts]]\nid = "g1"\nlabel = "G1"\nworker_home = "/tmp/labmon"\nusers = ["amy", "bob"]\n')
-        ep = mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.hfile)})
-        ep.start()
-        self.addCleanup(ep.stop)
         for name, role, person in (("boss", "admin", "BOSS"), ("amy", "user", "AMY"), ("bob", "user", "BOB")):
             FB.set_person(person, create=True, roster_only=True)
             fixtures.add_account(name, role, "test", person=person)
@@ -1423,6 +1454,8 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         role = acc["role"]
         return self.U.Ident(acc["name"], role, self.U.ROLE_SCOPES[role], "session", "k-" + name)
 
+
+class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
     def test_mandatory_category_validation_and_no_escape(self):
         # 缺 cat 直接 TypeError；空串、None、野字符串、非业务类 test 即使在 LABMON_NO_NOTIFY=1 或空消息列表下也立即 ValueError
         with self.assertRaises(TypeError):
@@ -1475,44 +1508,6 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         ov_src = (pkg / "overview.py").read_text(encoding="utf-8")
         for m in re.finditer(r"(?:notice_groups|user_groups|groups)\.setdefault\(\s*['\"]([^'\"]+)['\"]", ov_src):
             self.assertIn(m.group(1), P.EVENT_CAT_IDS, f"overview.py 写入未知推送类别 {m.group(1)!r}")
-
-    def test_system_push_audit_sent_muted_failed_bad_config_and_test_push_zero_secrets(self):
-        import urllib.error
-        S.set_user_push("boss", {"push": "bark", "bark": {"key": "BARK-SECRET-KEY-999", "encrypt_key": ENC_KEY}})
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "AMY-SECRET-TOPIC", "token": "AMY-SECRET-TOKEN"}, "mute": ["host_lease"]})
-        S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "BOB-SECRET-TOPIC", "token": "BOB-SECRET-TOKEN"}})
-        # 1. boss 推送成功（Bark）
-        S.notify(["srv-a 掉线：10:12 起连不上"], to=["boss"], cat="host_lease").join(5)
-        # 2. amy 静音 host_lease -> notify 返回 None，但写入 suppressed/muted 审计
-        self.assertIsNone(S.notify(["srv-a 掉线：10:12 起连不上"], to=["amy"], cat="host_lease"))
-        # 3. bob 推送失败（模拟 HTTP 500）
-        def fail_http(req, timeout):
-            raise urllib.error.HTTPError(req.full_url, 500, "err", {}, None)
-        self.resp = fail_http
-        S.notify(["项目异常：磁盘空间不足"], to=["bob"], cat="project_alert").join(5)
-        # 4. user_push_test 失败 + 恢复后成功，均记 category="test"
-        with self.assertRaises(ConfigError):
-            S.user_push_test("boss")
-        self.resp = lambda req, timeout: _Resp()
-        S.user_push_test("boss")
-        # 5. 直接调 _push_all 传已静音配置也记录 suppressed/muted
-        S._push_all([("amy", S.user_push("amy"))], ["直调静音测试"], "host_lease")
-
-        rows = self.RC.records(cat="notify")
-        self.assertGreaterEqual(len(rows), 6)
-        # 零密钥校验
-        blob = json.dumps(rows, ensure_ascii=False)
-        for sec in ("BARK-SECRET-KEY-999", ENC_KEY, "AMY-SECRET-TOPIC", "AMY-SECRET-TOKEN", "BOB-SECRET-TOPIC", "BOB-SECRET-TOKEN"):
-            self.assertNotIn(sec, blob)
-        by_key = {(r["to"], r["category"], r["result"], r.get("code")): r for r in rows}
-        self.assertIn(("boss", "host_lease", "sent", "ok"), by_key)
-        self.assertEqual(by_key[("boss", "host_lease", "sent", "ok")]["channel"], "bark")
-        self.assertIn(("amy", "host_lease", "suppressed", "muted"), by_key)
-        self.assertEqual(by_key[("amy", "host_lease", "suppressed", "muted")]["channel"], "ntfy")
-        self.assertIn(("bob", "project_alert", "failed", "send_failed"), by_key)
-        self.assertEqual(by_key[("bob", "project_alert", "failed", "send_failed")]["error"], "HTTP 500")
-        self.assertIn(("boss", "test", "sent", "ok"), by_key)
-        self.assertIn(("boss", "test", "failed", "send_failed"), by_key)
 
     def test_429_notify_quota_logged_and_does_not_consume_quota(self):
         from labmon import serve as SV
@@ -1573,7 +1568,6 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
 
     def test_role_visibility_privacy_isolation_and_http_filters(self):
         from collections import Counter
-        from labmon import serve as SV
         now = time.time()
         self.RC.log_events([{"kind": "host_down", "host": "g1", "msg": "g1 掉线"}], t=now - 50)
         self.RC.log_notify("boss", "fleet_ops", result="sent", channel="bark", code="ok", title="续租完成", text="boss 运维消息", now=now - 40)
@@ -1610,6 +1604,11 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         self.assertEqual(len(boss_bob), 1)
         self.assertEqual(boss_bob[0]["to"], "bob")
         self.assertEqual(boss_bob_cats["link"], 1)  # 推送子筛选不影响顶栏其它分类计数
+
+        self._assert_record_filters_and_accounts(now)
+
+    def _assert_record_filters_and_accounts(self, now):
+        from labmon import serve as SV
 
         # 3. 真实 HTTP /records.json 缓存键隔离与 accounts 下发边界
         import http.client
@@ -1749,6 +1748,46 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         filtered = self.RC.records(cat="notify", to="amy", ncat="project_alert", nres="suppressed")
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0]["nid"], r["nid"])
+
+
+class EncryptedAuditTest(_AuditFixture, LargeTest):
+    def test_system_push_audit_sent_muted_failed_bad_config_and_test_push_zero_secrets(self):
+        import urllib.error
+        S.set_user_push("boss", {"push": "bark", "bark": {"key": "BARK-SECRET-KEY-999", "encrypt_key": ENC_KEY}})
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "AMY-SECRET-TOPIC", "token": "AMY-SECRET-TOKEN"}, "mute": ["host_lease"]})
+        S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "BOB-SECRET-TOPIC", "token": "BOB-SECRET-TOKEN"}})
+        # 1. boss 推送成功（Bark）
+        S.notify(["srv-a 掉线：10:12 起连不上"], to=["boss"], cat="host_lease").join(5)
+        # 2. amy 静音 host_lease -> notify 返回 None，但写入 suppressed/muted 审计
+        self.assertIsNone(S.notify(["srv-a 掉线：10:12 起连不上"], to=["amy"], cat="host_lease"))
+        # 3. bob 推送失败（模拟 HTTP 500）
+        def fail_http(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 500, "err", {}, None)
+        self.resp = fail_http
+        S.notify(["项目异常：磁盘空间不足"], to=["bob"], cat="project_alert").join(5)
+        # 4. user_push_test 失败 + 恢复后成功，均记 category="test"
+        with self.assertRaises(ConfigError):
+            S.user_push_test("boss")
+        self.resp = lambda req, timeout: _Resp()
+        S.user_push_test("boss")
+        # 5. 直接调 _push_all 传已静音配置也记录 suppressed/muted
+        S._push_all([("amy", S.user_push("amy"))], ["直调静音测试"], "host_lease")
+
+        rows = self.RC.records(cat="notify")
+        self.assertGreaterEqual(len(rows), 6)
+        # 零密钥校验
+        blob = json.dumps(rows, ensure_ascii=False)
+        for sec in ("BARK-SECRET-KEY-999", ENC_KEY, "AMY-SECRET-TOPIC", "AMY-SECRET-TOKEN", "BOB-SECRET-TOPIC", "BOB-SECRET-TOKEN"):
+            self.assertNotIn(sec, blob)
+        by_key = {(r["to"], r["category"], r["result"], r.get("code")): r for r in rows}
+        self.assertIn(("boss", "host_lease", "sent", "ok"), by_key)
+        self.assertEqual(by_key[("boss", "host_lease", "sent", "ok")]["channel"], "bark")
+        self.assertIn(("amy", "host_lease", "suppressed", "muted"), by_key)
+        self.assertEqual(by_key[("amy", "host_lease", "suppressed", "muted")]["channel"], "ntfy")
+        self.assertIn(("bob", "project_alert", "failed", "send_failed"), by_key)
+        self.assertEqual(by_key[("bob", "project_alert", "failed", "send_failed")]["error"], "HTTP 500")
+        self.assertIn(("boss", "test", "sent", "ok"), by_key)
+        self.assertIn(("boss", "test", "failed", "send_failed"), by_key)
 
 
 if __name__ == "__main__":

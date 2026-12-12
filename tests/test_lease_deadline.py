@@ -25,11 +25,8 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-os.environ.setdefault("LABMON_NO_NOTIFY", "1")
-os.environ.setdefault("LABMON_NO_KEYCHAIN", "1")
-os.environ.setdefault("LABMON_LAN", "off")
-
-from fixtures import worker_module  # noqa: E402
+from tests.sizes import SmallTest  # noqa: E402
+from fixtures import Clock, worker_module  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import health as H  # noqa: E402
 from labmon import overview as O  # noqa: E402
@@ -37,7 +34,7 @@ from labmon import pool as PO  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class LeaseDeadlineHealthAndOverviewTest(unittest.TestCase):
+class LeaseDeadlineHealthAndOverviewTest(SmallTest):
     def test_lease_deadline_margin(self):
         ts_str = "2026-12-10 18:00"
         end = H.lease_end(None, None, ts_str)
@@ -89,13 +86,14 @@ class LeaseDeadlineHealthAndOverviewTest(unittest.TestCase):
         self.assertTrue(PO._has_override(st_scm, "deadline", t, skip_target=("borrow", "lease")))
 
 
-class WorkerLeaseDeadlineAdmissionTest(unittest.TestCase):
+class WorkerLeaseDeadlineAdmissionTest(SmallTest):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.W = worker_module(Path(self.td.name))
         self.w = self.W.Worker("rent1", standalone=True)
         Path(self.w.p.dir).mkdir(parents=True, exist_ok=True)
         self.now = 1796900000.0
+        self.W.time = Clock(fixed=self.now)
         self.lease_end = self.now + 3600.0                     # 60 分钟后退租
         self.lease_dl = round(self.lease_end - H.LEASE_DEADLINE_MARGIN_S)  # 45 分钟后截止
 
@@ -144,90 +142,86 @@ class WorkerLeaseDeadlineAdmissionTest(unittest.TestCase):
 
     def test_blocks_long_job_allows_short_and_hold_and_blocks_all_in_margin(self):
         self._write_sched({"lease_deadline": self.lease_dl})
-        with mock.patch.object(self.W.time, "time", return_value=self.now):
-            self.w.ovr = self.w.load_overrides()
-            # 长任务（est_min=60，含清单余量 1.5 → 90 分钟 > 剩余 45 分钟）被拦
-            hit_long = self.w.override_hit(self._req("train_long", est_min=60))
-            self.assertIsNotNone(hit_long)
-            self.assertEqual(hit_long[0], "deadline")
-            self.assertIn("租期截止", hit_long[1])
-            self.assertIn("跑不完", hit_long[1])
-            # 短任务（est_min=15，含清单余量 1.5 → 22.5 分钟 <= 剩余 45 分钟）放行
-            self.assertIsNone(self.w.override_hit(self._req("eval_short", est_min=15)))
-            # 无估时任务在截止前照常放行
-            self.assertIsNone(self.w.override_hit(self._req("first_run", est_min=None)))
-            # 占位任务不受 deadline 阻挡
-            self.assertIsNone(self.w.override_hit(self._req("hold_wait", est_min=600)))
-            # 推演 cutoff 与真放行一致
-            self.assertEqual(self.w.cutoff(), (float(self.lease_dl), True))
+        self.w.ovr = self.w.load_overrides()
+        # 长任务（est_min=60，含清单余量 1.5 → 90 分钟 > 剩余 45 分钟）被拦
+        hit_long = self.w.override_hit(self._req("train_long", est_min=60))
+        self.assertIsNotNone(hit_long)
+        self.assertEqual(hit_long[0], "deadline")
+        self.assertIn("租期截止", hit_long[1])
+        self.assertIn("跑不完", hit_long[1])
+        # 短任务（est_min=15，含清单余量 1.5 → 22.5 分钟 <= 剩余 45 分钟）放行
+        self.assertIsNone(self.w.override_hit(self._req("eval_short", est_min=15)))
+        # 无估时任务在截止前照常放行
+        self.assertIsNone(self.w.override_hit(self._req("first_run", est_min=None)))
+        # 占位任务不受 deadline 阻挡
+        self.assertIsNone(self.w.override_hit(self._req("hold_wait", est_min=600)))
+        # 推演 cutoff 与真放行一致
+        self.assertEqual(self.w.cutoff(), (float(self.lease_dl), True))
 
         # 进入退租前 15 分钟缓冲期（now >= lease_dl）：短任务与无估时任务一律拦截
         in_margin = self.lease_dl + 60.0
-        with mock.patch.object(self.W.time, "time", return_value=in_margin):
-            hit_short = self.w.override_hit(self._req("eval_short", est_min=5))
-            self.assertIsNotNone(hit_short)
-            self.assertEqual(hit_short[0], "deadline")
-            self.assertIn("已到，不再放行", hit_short[1])
-            hit_unk = self.w.override_hit(self._req("first_run", est_min=None))
-            self.assertIsNotNone(hit_unk)
-            self.assertEqual(hit_unk[0], "deadline")
-            self.assertIn("已到，不再放行", hit_unk[1])
+        self.W.time.set(in_margin)
+        hit_short = self.w.override_hit(self._req("eval_short", est_min=5))
+        self.assertIsNotNone(hit_short)
+        self.assertEqual(hit_short[0], "deadline")
+        self.assertIn("已到，不再放行", hit_short[1])
+        hit_unk = self.w.override_hit(self._req("first_run", est_min=None))
+        self.assertIsNotNone(hit_unk)
+        self.assertEqual(hit_unk[0], "deadline")
+        self.assertIn("已到，不再放行", hit_unk[1])
 
     def test_respects_earlier_manual_deadline_without_overwriting(self):
         self._write_sched({"lease_deadline": self.lease_dl})
         manual_earlier = self.now + 1200.0  # 20 分钟后（早于 45 分钟后的 lease_dl）
         self._write_overrides([{"kind": "deadline", "target": None, "at": manual_earlier, "until": None}])
-        with mock.patch.object(self.W.time, "time", return_value=self.now):
-            self.w.ovr = self.w.load_overrides()
-            # 显式 overrides.json 未被覆盖
-            saved = json.loads(Path(self.w.p.overrides).read_text(encoding="utf-8"))
-            self.assertEqual(len(saved), 1)
-            self.assertEqual(saved[0]["at"], manual_earlier)
-            # 20 分钟的任务（含余量 30 分钟 > 20 分钟，但 <= 45 分钟）被更早的手动 deadline 拦截
-            hit = self.w.override_hit(self._req("mid_job", est_min=20))
-            self.assertIsNotNone(hit)
-            self.assertEqual(hit[0], "deadline")
-            self.assertIn("续租截止", hit[1])
-            # 无估时任务被更早的手动 deadline 拦截
-            hit_unk = self.w.override_hit(self._req("no_est", est_min=None))
-            self.assertIsNotNone(hit_unk)
-            self.assertEqual(hit_unk[0], "deadline")
-            self.assertIn("没有估时", hit_unk[1])
-            # 推演 cutoff 也取更早的手动 deadline
-            self.assertEqual(self.w.cutoff(), (manual_earlier, False))
+        self.w.ovr = self.w.load_overrides()
+        # 显式 overrides.json 未被覆盖
+        saved = json.loads(Path(self.w.p.overrides).read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["at"], manual_earlier)
+        # 20 分钟的任务（含余量 30 分钟 > 20 分钟，但 <= 45 分钟）被更早的手动 deadline 拦截
+        hit = self.w.override_hit(self._req("mid_job", est_min=20))
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], "deadline")
+        self.assertIn("续租截止", hit[1])
+        # 无估时任务被更早的手动 deadline 拦截
+        hit_unk = self.w.override_hit(self._req("no_est", est_min=None))
+        self.assertIsNotNone(hit_unk)
+        self.assertEqual(hit_unk[0], "deadline")
+        self.assertIn("没有估时", hit_unk[1])
+        # 推演 cutoff 也取更早的手动 deadline
+        self.assertEqual(self.w.cutoff(), (manual_earlier, False))
 
     def test_lease_deadline_still_protects_when_manual_deadline_is_later(self):
         self._write_sched({"lease_deadline": self.lease_dl})
         manual_later = self.lease_dl + 7200.0  # 比 lease_dl 晚 2 小时
         self._write_overrides([{"kind": "deadline", "target": None, "at": manual_later, "until": None}])
-        with mock.patch.object(self.W.time, "time", return_value=self.now):
-            self.w.ovr = self.w.load_overrides()
-            # 60 分钟任务（含余量 90 分钟 > 45 分钟，但 < 165 分钟）仍被更早的 lease_deadline 拦截
-            hit = self.w.override_hit(self._req("train_long", est_min=60))
-            self.assertIsNotNone(hit)
-            self.assertEqual(hit[0], "deadline")
-            self.assertIn("租期截止", hit[1])
-            # 无估时任务被更晚但严格的手动 deadline 拦截，推演 cutoff() 合并无估时限制后同样为 False
-            hit_unk = self.w.override_hit(self._req("no_est", est_min=None))
-            self.assertIsNotNone(hit_unk)
-            self.assertEqual(hit_unk[0], "deadline")
-            self.assertIn("没有估时", hit_unk[1])
-            self.assertEqual(self.w.cutoff(), (float(self.lease_dl), False))
+        self.w.ovr = self.w.load_overrides()
+        # 60 分钟任务（含余量 90 分钟 > 45 分钟，但 < 165 分钟）仍被更早的 lease_deadline 拦截
+        hit = self.w.override_hit(self._req("train_long", est_min=60))
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], "deadline")
+        self.assertIn("租期截止", hit[1])
+        # 无估时任务被更晚但严格的手动 deadline 拦截，推演 cutoff() 合并无估时限制后同样为 False
+        hit_unk = self.w.override_hit(self._req("no_est", est_min=None))
+        self.assertIsNotNone(hit_unk)
+        self.assertEqual(hit_unk[0], "deadline")
+        self.assertIn("没有估时", hit_unk[1])
+        self.assertEqual(self.w.cutoff(), (float(self.lease_dl), False))
 
     def test_lease_deadline_emits_override_events_for_timeline(self):
-        with mock.patch.object(self.W.time, "time", return_value=self.now):
-            # 1. 首次下发 lease_deadline → 记 add 事件
-            self._write_sched({"lease_deadline": self.lease_dl})
-            self.w.load_overrides()
-            # 2. 不变重读 → 不重复记事件
-            self.w.load_overrides()
-            # 3. 续租延后 lease_deadline → 记新 add 事件
-            new_dl = self.lease_dl + 7200
-            self._write_sched({"lease_deadline": new_dl})
-            self.w.load_overrides()
-            # 4. 清除 lease_deadline → 记 rm 事件
-            self._write_sched({})
-            self.w.load_overrides()
+        # 1. 首次下发 lease_deadline → 记 add 事件
+        self._write_sched({"lease_deadline": self.lease_dl})
+        self.w.load_overrides()
+        # 2. 不变重读 → 不重复记事件
+        self.w.load_overrides()
+        # 3. 续租延后 lease_deadline → 记新 add 事件
+        new_dl = self.lease_dl + 7200
+        self._write_sched({"lease_deadline": new_dl})
+        self.w.load_overrides()
+        # 4. 清除 lease_deadline → 记 rm 事件
+        self._write_sched({})
+        self.w.load_overrides()
         rows = [json.loads(line) for line in Path(self.w.p.events).read_text(encoding="utf-8").splitlines() if line.strip()]
         ovr_rows = [r for r in rows if r.get("kind") == "override" and r.get("okind") == "deadline" and r.get("target") == "lease"]
         self.assertEqual([(r["act"], r["at"]) for r in ovr_rows], [

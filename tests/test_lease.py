@@ -13,7 +13,6 @@ import json
 import os
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 import tomllib
@@ -24,7 +23,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fixtures  # noqa: E402, F401 — 设测试环境
+import fixtures  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from fixtures import login, make_token, post_req  # noqa: E402
 from labmon import backup as BK  # noqa: E402
 from labmon import config  # noqa: E402
@@ -39,30 +39,22 @@ from labmon.config import ConfigError  # noqa: E402
 from labmon.records import records  # noqa: E402
 
 
-class Base(unittest.TestCase):
+class Base(LargeTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
+        self.d = fixtures.isolated(self)
         self.wh = self.d / "wh"
         (self.wh / "hosts" / "h1").mkdir(parents=True)
         self.hosts = self.d / "hosts.toml"
         self.hosts.write_text(f'[[hosts]]\nid = "h1"\nssh = "root@192.0.2.9"\nworker_home = "{self.wh}"\npython = "{sys.executable}"\n')
-        self.env = mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.hosts)})
-        self.env.start()
-        self.addCleanup(self.env.stop)
         ah = mock.patch.object(LS, "active_hosts", lambda: [self.h()])     # 备用时的 tick、释放、--take 读的在用主机：本机跑（主机清单里的带 ssh）
-        ah.start()
-        self.addCleanup(ah.stop)
+        self.enterContext(ah)
         for n, i in (("a", "a-1"), ("b", "b-1")):              # 两台的身份写死，比大小可预期（实际是机器名 + 随机串）
             (self.d / n).mkdir()
             (self.d / n / "server.json").write_text(json.dumps({"id": i}))
         self.use("a")
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def use(self, n: str) -> None:
-        os.environ["LABMON_STATE"] = str(self.d / n)
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / n)}))
         O.reset_sent()
 
     def h(self, wh: Path | None = None) -> dict:
@@ -175,8 +167,7 @@ class TwoServersTest(Base):
         hp.parent.mkdir(parents=True)
         hp.write_text(json.dumps({"t": time.time(), "host": "h1", "util": 50}) + "\n")
         ov, self.ths, self._real_start = SV.Overview([]), [], SV.start_migrate
-        mock.patch.dict(SV._MIGRATE, {"started": False}).start()
-        self.addCleanup(mock.patch.stopall)
+        self.enterContext(mock.patch.dict(SV._MIGRATE, {"started": False}))
         with mock.patch.object(SV.DB, "migrate_all", wraps=SV.DB.migrate_all) as ma, \
                 mock.patch.object(SV, "start_migrate", side_effect=self._spy_migrate) as sm, \
                 mock.patch.object(O, "collect", return_value=None):
@@ -195,8 +186,7 @@ class TwoServersTest(Base):
 
     def test_migrate_error_does_not_block(self):
         # #641：迁移出错只记日志，这一轮采集照常、服务不受影响
-        mock.patch.dict(SV._MIGRATE, {"started": False}).start()
-        self.addCleanup(mock.patch.stopall)
+        self.enterContext(mock.patch.dict(SV._MIGRATE, {"started": False}))
         ov, self.ths, self._real_start = SV.Overview([]), [], SV.start_migrate
         with mock.patch.object(SV.DB, "migrate_all", side_effect=RuntimeError("坏库")), \
                 mock.patch.object(SV, "log") as lg, \
@@ -266,8 +256,8 @@ class GatesTest(Base):
 
     def test_notify_quiet(self):
         # 备用不发系统通知（主那台发）；租约自己的那条 force 照发
-        with mock.patch.dict(os.environ), mock.patch.object(S, "_popup") as pop, mock.patch.object(S, "user_push", return_value=None):
-            os.environ.pop("LABMON_NO_NOTIFY", None)
+        env = {k: v for k, v in os.environ.items() if k != "LABMON_NO_NOTIFY"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(S, "_popup") as pop, mock.patch.object(S, "user_push", return_value=None):
             S.notify(["x 掉线"], cat="host_lease")
             self.assertFalse(pop.called)
             S.notify(["转为备用"], force=True, cat="service")
@@ -360,7 +350,30 @@ class GatesTest(Base):
         self.assertFalse(LS.primary())
 
 
-class BackupTest(Base):
+class _ServerSections:
+    SRV_A = '# 打包那台的内网入口\n[server]\nlan_bind = "0.0.0.0"\ntls_cert = "tls/a.crt"\ntls_key = "tls/a.key"\n'
+    SRV_B = '# 这台的内网入口\n[server]   # dashboard-host\nlan_bind = "0.0.0.0"\ntls_cert = "tls/b.crt"\ntls_key = "tls/b.key"\nlan_hosts = ["b.lab:8443"]\n'
+
+
+class ServerSectionTest(_ServerSections, SmallTest):
+    def test_keep_section(self):
+        # 纯函数：new 里的那一段换成 old 里的（连同紧贴表头上方的注释）；old 没有就删、new 没有就接在末尾；别的段不动
+        h2 = '[[hosts]]\nid = "h2"\n'
+        new = f'top = 1\n\n{self.SRV_A}\n{h2}'
+        got = config.keep_section(new, f'{self.SRV_B}\n[[hosts]]\nid = "old"\n')
+        self.assertEqual(tomllib.loads(got)["server"]["tls_cert"], "tls/b.crt")
+        self.assertEqual(tomllib.loads(got)["hosts"], [{"id": "h2"}])
+        self.assertIn("# 这台的内网入口", got)
+        self.assertNotIn("打包那台", got)
+        self.assertNotIn("server", tomllib.loads(config.keep_section(new, h2)))
+        self.assertTrue(config.keep_section(new, "").startswith("top = 1\n"))
+        self.assertEqual(tomllib.loads(config.keep_section(h2, self.SRV_B))["server"]["lan_hosts"], ["b.lab:8443"])
+        self.assertEqual(config.keep_section(h2, ""), h2)
+        with self.assertRaises(ConfigError):
+            config.keep_section(new, "[server]\nlan_bind = \n")
+
+
+class BackupTest(_ServerSections, Base):
     def setUp(self):
         super().setUp()
         self.root = self.d / "a"
@@ -441,25 +454,6 @@ class BackupTest(Base):
         with mock.patch.object(S, "install", return_value=0) as ins:        # 接着装服务：项目登记在状态根里（#161），不用再给 -c
             self.assertEqual(BK.install_service(8765, None), 0)
         ins.assert_called_once_with(8765, None, None)
-
-    SRV_A = '# 打包那台的内网入口\n[server]\nlan_bind = "0.0.0.0"\ntls_cert = "tls/a.crt"\ntls_key = "tls/a.key"\n'
-    SRV_B = '# 这台的内网入口\n[server]   # dashboard-host\nlan_bind = "0.0.0.0"\ntls_cert = "tls/b.crt"\ntls_key = "tls/b.key"\nlan_hosts = ["b.lab:8443"]\n'
-
-    def test_keep_section(self):
-        # 纯函数：new 里的那一段换成 old 里的（连同紧贴表头上方的注释）；old 没有就删、new 没有就接在末尾；别的段不动
-        h2 = '[[hosts]]\nid = "h2"\n'
-        new = f'top = 1\n\n{self.SRV_A}\n{h2}'
-        got = config.keep_section(new, f'{self.SRV_B}\n[[hosts]]\nid = "old"\n')
-        self.assertEqual(tomllib.loads(got)["server"]["tls_cert"], "tls/b.crt")
-        self.assertEqual(tomllib.loads(got)["hosts"], [{"id": "h2"}])
-        self.assertIn("# 这台的内网入口", got)
-        self.assertNotIn("打包那台", got)
-        self.assertNotIn("server", tomllib.loads(config.keep_section(new, h2)))
-        self.assertTrue(config.keep_section(new, "").startswith("top = 1\n"))
-        self.assertEqual(tomllib.loads(config.keep_section(h2, self.SRV_B))["server"]["lan_hosts"], ["b.lab:8443"])
-        self.assertEqual(config.keep_section(h2, ""), h2)
-        with self.assertRaises(ConfigError):
-            config.keep_section(new, "[server]\nlan_bind = \n")
 
     def test_restore_keeps_own_server(self):
         # 恢复时主机清单的 [server] 是这台自己的（#197）：备份里的换成这台原来的；这台原来没有（或没有主机清单）就不带备份里的；其余段照备份

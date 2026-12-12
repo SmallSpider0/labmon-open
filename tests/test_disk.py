@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import re
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +14,8 @@ from labmon import queuectl as QCTL
 from labmon import users as U
 from labmon import workerctl as W
 from labmon.state import save_json
-from tests.sizes import SmallTest
+from tests.fixtures import isolated
+from tests.sizes import LargeTest, MediumTest, SmallTest
 
 
 GIB = 2 ** 30
@@ -26,26 +25,16 @@ def _unit(gb: float, t: int) -> dict:
     return {"b": int(gb * GIB), "n": 4, "m": t, "age": [int(gb * GIB), 0, 0, 0, 0], "t": t, "s": 2}
 
 
-class DiskPublicDirsTest(unittest.TestCase):
+class _DiskFixture:
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory()
-        self.td = Path(self._td.name)
-        self.hf = self.td / "hosts.toml"
-        self.env_patch = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.td),
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-            "LABMON_LAN": "off",
-        })
-        self.env_patch.start()
+        root = isolated(self)
+        self.td = root / "state"
+        self.hf = root / "hosts.toml"
         (self.td / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
         save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}, "BOB": {}})
 
-    def tearDown(self):
-        self.env_patch.stop()
-        self._td.cleanup()
 
+class WorkerPublicDirsTest(_DiskFixture, LargeTest):
     def test_public_res_dirs_constant_and_workerctl_reuse(self):
         self.assertEqual(DK.PUBLIC_RES_DIRS, ("envs", "datasets", "weights"))
         self.assertEqual(DK.DEFAULT_WORKER_HOME_DIR, "labmon")
@@ -66,6 +55,8 @@ class DiskPublicDirsTest(unittest.TestCase):
         for d in DK.PUBLIC_RES_DIRS:
             self.assertIn(d, seen_cmds[0])
 
+
+class DiskPublicDirsTest(_DiskFixture, SmallTest):
     def test_default_public_dirs_dynamic_worker_home_extraction(self):
         self.hf.write_text(
             '[[hosts]]\n'
@@ -112,7 +103,24 @@ class DiskPublicDirsTest(unittest.TestCase):
         self.assertNotIn("local_wk", pubs)
         self.assertNotIn("other_wk", pubs)
 
-    def test_default_public_classification_and_explicit_override_priority(self):
+    def test_default_public_dirs_entry_standalone_and_order_independence(self):
+        """回归 #912 预审 B2：独立主机快照条目合并配置态不串台，且 root=None 不依赖遍历顺序。"""
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n\n'
+            '[[hosts]]\nid = "loc1"\nssh = "u@192.0.2.12"\nstandalone = true\ndata_root = "/r/local_only"\nworker_home = "/r/loc_wk"\n',
+            encoding="utf-8",
+        )
+        # 1. 传入缺 caps 的独立主机快照条目，必须合并 hosts.toml 配置态判定为独立机，绝不串入 loc_wk
+        pubs_fixed = DK.default_public_dirs("/r", [{"id": "loc1", "status": {}, "worker_home": "/r/loc_wk"}])
+        self.assertNotIn("loc_wk", pubs_fixed)
+        # 2. root=None 且参数 hosts 在前（无 shared 字段）、hosts.toml 在后（含 shared=["/r"]），不因遍历顺序漏提 wk_from_arg
+        pubs_none = DK.default_public_dirs(None, [{"id": "hx", "worker_home": "/r/wk_from_arg"}])
+        self.assertIn("wk_from_arg", pubs_none)
+        self.assertNotIn("loc_wk", pubs_none)
+
+
+class DiskOwnerTest(_DiskFixture, MediumTest):
+    def _seed_public_dirs(self):
         self.hf.write_text(
             '[[hosts]]\n'
             'id = "h1"\n'
@@ -140,6 +148,10 @@ class DiskPublicDirsTest(unittest.TestCase):
         hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
         cfg = {"servers": [], "disk": {}}
 
+        return hosts, t0, cfg
+
+    def test_default_public_classification_and_explicit_override_priority(self):
+        hosts, t0, cfg = self._seed_public_dirs()
         # 1. 默认情况下 weights/datasets/envs/labmon/sys_wk/. 全部归入公共；不占成员配色
         v, _ = DK.update(hosts, t0, cfg)
         by = {o["name"]: o for o in v["owners"]}
@@ -214,7 +226,6 @@ class DiskPublicDirsTest(unittest.TestCase):
             'user_root_prefix = "/r/{disk_dir}"\n',
             encoding="utf-8",
         )
-        t0 = 1_800_000_000
         snap = {
             "disk": {
                 "root": "/r",
@@ -297,39 +308,14 @@ class DiskPublicDirsTest(unittest.TestCase):
         ps_asg = DK.person_storage("ENVS", {"disk": v_asg}, user="charlie")
         self.assertEqual(ps_asg["owners"][0]["dirs"], ["envs"])
 
-    def test_default_public_dirs_entry_standalone_and_order_independence(self):
-        """回归 #912 预审 B2：独立主机快照条目合并配置态不串台，且 root=None 不依赖遍历顺序。"""
-        self.hf.write_text(
-            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n\n'
-            '[[hosts]]\nid = "loc1"\nssh = "u@192.0.2.12"\nstandalone = true\ndata_root = "/r/local_only"\nworker_home = "/r/loc_wk"\n',
-            encoding="utf-8",
-        )
-        # 1. 传入缺 caps 的独立主机快照条目，必须合并 hosts.toml 配置态判定为独立机，绝不串入 loc_wk
-        pubs_fixed = DK.default_public_dirs("/r", [{"id": "loc1", "status": {}, "worker_home": "/r/loc_wk"}])
-        self.assertNotIn("loc_wk", pubs_fixed)
-        # 2. root=None 且参数 hosts 在前（无 shared 字段）、hosts.toml 在后（含 shared=["/r"]），不因遍历顺序漏提 wk_from_arg
-        pubs_none = DK.default_public_dirs(None, [{"id": "hx", "worker_home": "/r/wk_from_arg"}])
-        self.assertIn("wk_from_arg", pubs_none)
-        self.assertNotIn("loc_wk", pubs_none)
-
-
-class DiskPublicReadonlyProjectionTest(SmallTest):
+class DiskPublicReadonlyProjectionTest(_DiskFixture, MediumTest):
     """#938 普通用户共享盘公共资源白名单只读投影、worker_home 折叠脱敏与 lite/CLI 兼容单测。"""
 
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory()
-        self.td = Path(self._td.name)
-        self.hf = self.td / "hosts.toml"
+        super().setUp()
         self.hf.write_text("", encoding="utf-8")
-        self._env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.td), "LABMON_HOSTS": str(self.hf)})
-        self._env.start()
-        (self.td / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
         DK._VIEW_CACHE.clear()
-
-    def tearDown(self):
-        DK._VIEW_CACHE.clear()
-        self._env.stop()
-        self._td.cleanup()
+        self.addCleanup(DK._VIEW_CACHE.clear)
 
     def _build_public_privacy_snap(self, t0: int) -> tuple[list[dict], dict, dict]:
         save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}, "BOB": {}})

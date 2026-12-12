@@ -10,14 +10,14 @@ import io
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, kill_procs, make_queue, queue_procs, register, write_config  # noqa: E402
+from fixtures import NO_HOSTS, board, isolated, kill_procs, make_queue, queue_procs, register, write_config  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
 from labmon import collect as C  # noqa: E402
@@ -42,7 +42,7 @@ def psnap(jobs, lanes, gen=None, **kw):
             "lanes": lanes, "jobs": jobs, **kw}
 
 
-class JobStateTest(unittest.TestCase):
+class JobStateTest(SmallTest):
     """job_state：按名字认快照里的任务（几条车道、几台主机都有同名的时还会跑的优先），不会再跑的认定，结果与位置一句话，快照里没有的看用量记录。"""
 
     def test_states(self):
@@ -101,28 +101,20 @@ class JobStateTest(unittest.TestCase):
         self.assertEqual(W.job_key("p2/x", "p1"), ("p2", "x"))
 
 
-class _Base(unittest.TestCase):
+class _Base:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "on"})
-        self.env.start()
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS)
         (self.d / "m.toml").write_text('id = "p1"\n')
         self.cfg, self.out = load(self.d / "m.toml"), self.d / "p1"
         self.out.mkdir()
         self.ov = self.d / "ov.json"
         save_json(self.ov, {"wake": []})
 
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
-
     def put(self, jobs, gen=None, **kw):
         save_json(self.out / "snapshot.json", psnap(jobs, [lane("a", "29")], gen, **kw))
 
 
-
-class JobWatchTest(_Base):
+class JobWatchTest(_Base, MediumTest):
     def test_seen_running_then_done_is_immediate(self):
         self.put([job("x", "a", "running")])
         w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
@@ -304,7 +296,7 @@ class JobWatchTest(_Base):
         self.assertTrue(any(k.startswith("cycle:29:/r/p9/q.txt:") for k in w.stale), w.stale)
 
 
-class CmdWaitJobTest(_Base):
+class CmdWaitJobTest(_Base, LargeTest):
     """cmd_wait 带 jobs（经临时看板服务的 /api/wait，#162）：告警照常唤醒（退出 1，另列还在等的任务）；任务都有结果时退出，全成功 0、其余 4；
     等的任务的 void: 只在任务那段写；等的任务的确认状态（watch）每轮带回看板。"""
 
@@ -324,6 +316,58 @@ class CmdWaitJobTest(_Base):
         with mock.patch.object(M, "HOLD_MAX", 0), mock.patch.object(M, "time", cli_time), contextlib.redirect_stdout(buf):
             rc = M.cmd_wait(str(self.d / "m.toml"), jobs)
         return rc, buf.getvalue()
+
+    def test_confirm_state_carried_across_requests(self):
+        # 开始等之前就跑完的：要两份开始等之后写的快照；“见过几份”在命令行带回的 watch 里，看板不记会话（#162）
+        self.put([job("x", "a", "done", end_ts=time.time() - 60)], gen=time.time() - 30)
+        gens = iter([time.time() + 1, time.time() + 2])
+        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "done", end_ts=time.time() - 60)], gen=next(gens))] * 2)
+        self.assertEqual(rc, 0)
+        self.assertIn("  - x：还在确认", text)
+        self.assertIn("等的任务都有结果了：\n  - x：成功", text)
+
+    def test_done_ok_and_failed(self):
+        self.put([job("x", "a", "running"), job("y", "a", "queued")])
+        rc, text = self.run_wait(["x", "y"], [lambda: self.put([job("x", "a", "done", end_ts=time.time()), job("y", "a", "running")]),
+                                          lambda: self.put([job("x", "a", "done", end_ts=time.time()), job("y", "a", "done", end_ts=time.time())])])
+        self.assertEqual(rc, 0)
+        self.assertIn("同时等 2 个任务跑完", text)
+        self.assertIn("等的任务都有结果了", text)
+        self.assertIn("  - y：成功", text)
+        self.put([job("x", "a", "running")])
+        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "failed", end_ts=time.time())])])
+        self.assertEqual(rc, M.JOB_BAD_RC)
+        self.assertIn("  - x：失败", text)
+
+    def test_alert_first_lists_jobs(self):
+        self.put([job("x", "a", "running")], alerts=[{"key": "gpu_idle:29", "msg": "GPU 空着"}])
+        rc, text = self.run_wait(["x"], [])
+        self.assertEqual(rc, 1)
+        self.assertIn("[gpu_idle:29] GPU 空着", text)
+        self.assertIn("等的任务：\n  - x：在 29（A6000） 车道 a 上跑", text)
+
+    def test_alert_and_done_same_round_returns_1(self):
+        # 同一轮既有新告警、任务也都跑完：照旧退出 1（告警已记成报过，退出码不能让人以为不用处理）
+        self.put([job("x", "a", "running")])
+        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "done", end_ts=time.time())], alerts=[{"key": "failed:z", "msg": "z 失败"}])])
+        self.assertEqual(rc, 1)
+        self.assertIn("[failed:z] z 失败", text)
+        self.assertIn("等的任务都有结果了", text)
+
+    def test_void_of_watched_job_not_listed_as_alert(self):
+        self.put([job("x", "a", "running"), job("y", "a", "queued")])
+        new = O._voided([{"id": "29", "label": "29", "status": {"voided": [{"t": time.time(), "name": "x", "project": "p1", "why": "被打扰", "how": "void"}]}}], time.time())
+
+        def void():
+            save_json(state_dir() / "snapshot.json", {"wake": new})
+        rc, text = self.run_wait(["x", "y"], [void, lambda: self.put([job("x", "a", "queued"), job("y", "a", "done", end_ts=time.time())])])
+        self.assertEqual(rc, M.JOB_BAD_RC)
+        self.assertNotIn("新告警", text)                                         # 作废只在任务那段写一次，也不先单独唤醒
+        self.assertIn("  - x：作废：", text)
+
+
+class CmdWaitClientTest(_Base, LargeTest):
+    """已打桩看板调用的命令行用例，仍会经版本与会话识别调用 git 或 ps。"""
 
     def test_update_resumes_watch_without_replaying_first_poll(self):
         watch = {"t0": 12, "live": ["p1/x"]}
@@ -479,54 +523,6 @@ class CmdWaitJobTest(_Base):
         update.assert_not_called()
         self.assertEqual(err.getvalue().count("认不出这个命令行的版本"), 1)
 
-    def test_confirm_state_carried_across_requests(self):
-        # 开始等之前就跑完的：要两份开始等之后写的快照；“见过几份”在命令行带回的 watch 里，看板不记会话（#162）
-        self.put([job("x", "a", "done", end_ts=time.time() - 60)], gen=time.time() - 30)
-        gens = iter([time.time() + 1, time.time() + 2])
-        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "done", end_ts=time.time() - 60)], gen=next(gens))] * 2)
-        self.assertEqual(rc, 0)
-        self.assertIn("  - x：还在确认", text)
-        self.assertIn("等的任务都有结果了：\n  - x：成功", text)
-
-    def test_done_ok_and_failed(self):
-        self.put([job("x", "a", "running"), job("y", "a", "queued")])
-        rc, text = self.run_wait(["x", "y"], [lambda: self.put([job("x", "a", "done", end_ts=time.time()), job("y", "a", "running")]),
-                                          lambda: self.put([job("x", "a", "done", end_ts=time.time()), job("y", "a", "done", end_ts=time.time())])])
-        self.assertEqual(rc, 0)
-        self.assertIn("同时等 2 个任务跑完", text)
-        self.assertIn("等的任务都有结果了", text)
-        self.assertIn("  - y：成功", text)
-        self.put([job("x", "a", "running")])
-        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "failed", end_ts=time.time())])])
-        self.assertEqual(rc, M.JOB_BAD_RC)
-        self.assertIn("  - x：失败", text)
-
-    def test_alert_first_lists_jobs(self):
-        self.put([job("x", "a", "running")], alerts=[{"key": "gpu_idle:29", "msg": "GPU 空着"}])
-        rc, text = self.run_wait(["x"], [])
-        self.assertEqual(rc, 1)
-        self.assertIn("[gpu_idle:29] GPU 空着", text)
-        self.assertIn("等的任务：\n  - x：在 29（A6000） 车道 a 上跑", text)
-
-    def test_alert_and_done_same_round_returns_1(self):
-        # 同一轮既有新告警、任务也都跑完：照旧退出 1（告警已记成报过，退出码不能让人以为不用处理）
-        self.put([job("x", "a", "running")])
-        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "done", end_ts=time.time())], alerts=[{"key": "failed:z", "msg": "z 失败"}])])
-        self.assertEqual(rc, 1)
-        self.assertIn("[failed:z] z 失败", text)
-        self.assertIn("等的任务都有结果了", text)
-
-    def test_void_of_watched_job_not_listed_as_alert(self):
-        self.put([job("x", "a", "running"), job("y", "a", "queued")])
-        new = O._voided([{"id": "29", "label": "29", "status": {"voided": [{"t": time.time(), "name": "x", "project": "p1", "why": "被打扰", "how": "void"}]}}], time.time())
-
-        def void():
-            save_json(state_dir() / "snapshot.json", {"wake": new})
-        rc, text = self.run_wait(["x", "y"], [void, lambda: self.put([job("x", "a", "queued"), job("y", "a", "done", end_ts=time.time())])])
-        self.assertEqual(rc, M.JOB_BAD_RC)
-        self.assertNotIn("新告警", text)                                         # 作废只在任务那段写一次，也不先单独唤醒
-        self.assertIn("  - x：作废：", text)
-
     def test_session_and_take(self):
         # 每轮带会话标识（#142）；--take 只在第一轮带上；别的会话在等（409）时以 3 退出、打出看板的说法
         polls = [{"new": {}, "board_urls": {}}, {"new": {"a": "一"}, "board_urls": {}}]
@@ -657,20 +653,15 @@ class CmdWaitJobTest(_Base):
         self.assertNotIn("  - j1：", out_bad)
 
 
-class CollectLogsDirTest(unittest.TestCase):
+class CollectLogsDirTest(LargeTest):
     """探针把清单 .env 的 QUEUE_LOGS 解析出的日志目录带到车道的 logs_dir；真采集一轮后 wait --job 的结果写出日志位置。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "on"})
-        self.env.start()
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS)
         self.lock, self.cur = queue_procs()
 
     def tearDown(self):
         kill_procs(self.lock, self.cur)
-        self.env.stop()
-        self.tmp.cleanup()
 
     def test_logs_dir_and_result(self):
         root, out = self.d / "proj", PJ.out_dir("out")
@@ -689,6 +680,11 @@ class CollectLogsDirTest(unittest.TestCase):
         self.assertFalse(st[("out", "a_done")]["final"])                         # 开始等之前就跑完的：再要一份新快照
         C.collect(cfg)
         self.assertTrue(w.check()[("out", "a_done")]["final"])
+
+
+class UsageFallbackTest(MediumTest):
+    def setUp(self):
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS)
 
     def test_usage_fallback(self):
         # 车道收起后快照里没有：看工作台存的用量记录

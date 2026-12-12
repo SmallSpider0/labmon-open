@@ -22,14 +22,14 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import kill_procs, queue_procs, write_config  # noqa: E402
+from fixtures import Clock, isolated, kill_procs, queue_procs, write_config  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import agent as AG  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import config as K  # noqa: E402
@@ -48,18 +48,12 @@ PROBE_PY = REPO / "labmon" / "probe.py"
 @contextlib.contextmanager
 def _tz(name: str):
     """临时切换当前进程 TZ 并调用 time.tzset()，退出时精确恢复。"""
-    had = "TZ" in os.environ
-    old = os.environ.get("TZ")
-    os.environ["TZ"] = name
-    if hasattr(time, "tzset"):
-        time.tzset()
     try:
-        yield
+        with mock.patch.dict(os.environ, {"TZ": name}):
+            if hasattr(time, "tzset"):
+                time.tzset()
+            yield
     finally:
-        if had and old is not None:
-            os.environ["TZ"] = old
-        else:
-            os.environ.pop("TZ", None)
         if hasattr(time, "tzset"):
             time.tzset()
 
@@ -75,7 +69,7 @@ def _run_probe_subprocess(spec: dict, tz_name: str) -> dict:
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-class ParseTimeTimezoneTest(unittest.TestCase):
+class ParseTimeTimezoneTest(SmallTest):
     """根因 B：config.parse_time、worker.pure.parse_iso_time 与 keepalive.ka_log_time 跨时区解析。"""
 
     def test_explicit_offsets_independent_of_local_tz(self):
@@ -157,20 +151,13 @@ class ParseTimeTimezoneTest(unittest.TestCase):
             self.assertEqual(K.parse_time(s_win), t_winter)
 
 
-class CrossTimezoneEndToEndTest(unittest.TestCase):
+class CrossTimezoneEndToEndTest(LargeTest):
     """根因 A/C/D 真实上游集成测试：UTC-5 主机写入/探针采集 → UTC+8 看板解析与告警。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "board_state")})
-        self.env.start()
+        self.d = isolated(self)
         self.lock, self.cur = queue_procs()
-
-    def tearDown(self):
-        kill_procs(self.lock, self.cur)
-        self.env.stop()
-        self.tmp.cleanup()
+        self.addCleanup(kill_procs, self.lock, self.cur)
 
     def _make_project(self, root: Path):
         for sub in ("jobs", "state", "logs"):
@@ -392,9 +379,7 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
             old_home, old_time = W.HOME, W.time
             try:
                 W.HOME = str(wh)
-                fake_time = mock.Mock(wraps=time)
-                fake_time.time.return_value = float(t_add)
-                W.time = fake_time
+                W.time = Clock(fixed=t_add)
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = W.main(["--host", "h_west", "add", str(proj), "jobs/q.txt", "--project", "p1"])
                 self.assertEqual(rc, 0)
@@ -436,36 +421,39 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
             self.assertEqual(ag_regs[reg_files[0].stem]["added_t"], t_add)
             self.assertEqual(ag_regs["legacy"]["added_t"], 1700000456)
 
-            # 3) collect.reg_queues：两台已归还主机跨时区登记同一清单，按真实 epoch 排新旧而非字典序
-            cfg = K.load(write_config(self.d, proj, PJ.out_dir("p_reg_rank")))
-            cfg["id"] = "p1"
-            t_east = int(dt.datetime(2026, 12, 7, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp())  # 18:00+08:00（较早）
-            t_west = int(dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp())  # 07:00-05:00（较晚）
-            # 场景 3a：仅有带时区的 added 字符串（无 added_t）——旧代码字典序 "18:00" > "07:00" 会选错 h_east
-            regs_str_only = [
-                {"host": "h_east", "state": "returned", "queues": [
-                    {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 18:00:00+08:00"},
-                ]},
-                {"host": "h_west", "state": "returned", "queues": [
-                    {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 07:00:00-05:00"},
-                ]},
-            ]
-            qs_a, _ = C.reg_queues(cfg, regs_str_only, {}, float(t_west + 60))
-            lane_a = next(q for q in qs_a if q["root"] == "/shared/p1")
-            self.assertEqual(lane_a["host"], "h_west")
+            self._assert_reg_ranking(proj)
 
-            # 场景 3b：带 added_t 时直接按 epoch 数值胜出
-            regs_with_t = [
-                {"host": "h_east", "state": "returned", "queues": [
-                    {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 18:00:00+08:00", "added_t": t_east},
-                ]},
-                {"host": "h_west", "state": "returned", "queues": [
-                    {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 07:00:00-05:00", "added_t": t_west},
-                ]},
-            ]
-            qs_b, _ = C.reg_queues(cfg, regs_with_t, {}, float(t_west + 60))
-            lane_b = next(q for q in qs_b if q["root"] == "/shared/p1")
-            self.assertEqual(lane_b["host"], "h_west")
+    def _assert_reg_ranking(self, proj):
+        # 3) collect.reg_queues：两台已归还主机跨时区登记同一清单，按真实 epoch 排新旧而非字典序
+        cfg = K.load(write_config(self.d, proj, PJ.out_dir("p_reg_rank")))
+        cfg["id"] = "p1"
+        t_east = int(dt.datetime(2026, 12, 7, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp())  # 18:00+08:00（较早）
+        t_west = int(dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp())  # 07:00-05:00（较晚）
+        # 场景 3a：仅有带时区的 added 字符串（无 added_t）——旧代码字典序 "18:00" > "07:00" 会选错 h_east
+        regs_str_only = [
+            {"host": "h_east", "state": "returned", "queues": [
+                {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 18:00:00+08:00"},
+            ]},
+            {"host": "h_west", "state": "returned", "queues": [
+                {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 07:00:00-05:00"},
+            ]},
+        ]
+        qs_a, _ = C.reg_queues(cfg, regs_str_only, {}, float(t_west + 60))
+        lane_a = next(q for q in qs_a if q["root"] == "/shared/p1")
+        self.assertEqual(lane_a["host"], "h_west")
+
+        # 场景 3b：带 added_t 时直接按 epoch 数值胜出
+        regs_with_t = [
+            {"host": "h_east", "state": "returned", "queues": [
+                {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 18:00:00+08:00", "added_t": t_east},
+            ]},
+            {"host": "h_west", "state": "returned", "queues": [
+                {"project": "p1", "root": "/shared/p1", "jobs": "jobs/q.txt", "added": "2026-12-07 07:00:00-05:00", "added_t": t_west},
+            ]},
+        ]
+        qs_b, _ = C.reg_queues(cfg, regs_with_t, {}, float(t_west + 60))
+        lane_b = next(q for q in qs_b if q["root"] == "/shared/p1")
+        self.assertEqual(lane_b["host"], "h_west")
 
     def test_agent_probe_for_project_preserves_tz_offset(self):
         """出站 Agent 主机：probe_for_project 映射单项目队列时保留顶层 tz_offset，供看板解析旧 naive log_tail。"""
@@ -499,7 +487,7 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         self.assertEqual(got["tz_offset"], -18000)
 
 
-class Py38PurityGuardTest(unittest.TestCase):
+class Py38PurityGuardTest(SmallTest):
     """Python 3.8 AST 与零本包依赖静态守门（worker/* 与 probe.py）。"""
 
     def test_worker_and_probe_py38_ast_and_no_labmon_imports(self):
