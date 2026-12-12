@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from . import caps as CP
 from . import deploy as DP
@@ -27,6 +29,86 @@ from .state import cached_json, file_sig, load_json, save_json, snapshot, state_
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP
 from .worker.pure import DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
+
+_JobKey = tuple[str, str]
+_JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing"]
+_UsageRow = tuple[str, DB.JsonRow]
+_Alerts = dict[str, str]
+
+
+class _Refusal(TypedDict):
+    a: str | None
+    t: float
+
+
+class _JobCore(TypedDict):
+    st: _JobStatus
+    host: str | None
+    t1: float | None
+    eta: float | None
+    job: DB.JsonRow | None
+    lane: DB.JsonRow | None
+    row: _UsageRow | None
+    blocked_why: str | None
+    returned: bool
+
+
+class JobState(TypedDict):
+    st: _JobStatus | Literal["voided"]
+    text: str
+
+
+class _WatchedJob(JobState):
+    final: bool
+
+
+class _NamedJob(_WatchedJob):
+    name: str
+
+
+class WatchState(TypedDict):
+    t0: float
+    live: list[str]
+    live_g: dict[str, float]
+    streak: dict[str, list[str | list[float]]]
+    final: dict[str, JobState]
+    voids0: list[str] | None
+    void_keys: list[str]
+
+
+class WaitResult(TypedDict):
+    new: _Alerts
+    jobs: list[_NamedJob]
+    watch: WatchState | None
+    done: bool
+
+
+class _LiveWorker(TypedDict):
+    age: float
+    st_t: float
+    stale: bool
+    plan_ends: dict[_JobKey, float | None]
+    todo: list[DB.JsonRow]
+    home: tuple[str, str]
+    deps_typed: bool
+
+
+class _Dependency(TypedDict):
+    st: Literal["pending", "done", "failed"]
+    host: str
+    home: tuple[str, str]
+    t1: float | None
+    eta: float | None
+    held: str | None
+    st_t: float | None
+    from_snap: bool
+
+
+class DependencySnapshot(TypedDict):
+    t: float
+    jobs: dict[_JobKey, _Dependency]
+    lanes: list[DB.JsonRow]
+
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -46,7 +128,7 @@ DUP_SHOW_S = 3600             # 别的会话被拦下后，这么久内给用户
 OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧实例标识最多留这么多条（#165）
 
 
-def _new_alerts(sf: Path, current: dict, t: float | None = None) -> list[str]:
+def _new_alerts(sf: Path, current: _Alerts, t: float | None = None) -> list[str]:
     """与已报的告警比，返回新出现的 key 并记账（wait_state.json：reported 是此刻还在、报过的；last 是报过的各 key 最后一次在场的时刻）。
     条件消失的告警从 reported 去掉，REWAKE_S 内再出现（last 里还在）不再报、照样记成报过；过了 REWAKE_S 再出现才再报（#88）。EACH_TIME 的消失再出现照报。"""
     t = util.now() if t is None else t
@@ -140,7 +222,7 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
                                     **(took or {k: h[k] for k in ("from",) if same and k in h}), **w_info}})
 
 
-def dup_refused(out: Path, t: float | None = None) -> dict | None:
+def dup_refused(out: Path, t: float | None = None) -> _Refusal | None:
     """别的会话想挂 wait 被拦下了（#142，_claim 记的 refused）：DUP_SHOW_S 内、holder 还在时返回 {a: 被拦的账号, t: 时刻}，否则 None。"""
     t = util.now() if t is None else t
     st = load_json(state_file(out), {})
@@ -150,14 +232,14 @@ def dup_refused(out: Path, t: float | None = None) -> dict | None:
     return r
 
 
-def _wakes(pid: str, hosts: set | None, overview: Path | None = None) -> dict:
+def _wakes(pid: str, hosts: set[str] | None, overview: Path | None = None) -> _Alerts:
     """全局快照 wake 里给这个项目的 {key: msg}。projects：只报给这些项目（None 为都报）；host：只报给项目快照里有这台主机的项目（要还、已还、对方在用），
     hosts 为 None 时只取不带 host 的。overview：测试换一份全局快照用。"""
     return {w["key"]: w["msg"] for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []
             if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ()))}
 
 
-def check_told(cfg: dict, sf: Path, overview: Path | None = None, *, remember: bool = True) -> list[str]:
+def check_told(cfg: DB.JsonRow, sf: Path, overview: Path | None = None, *, remember: bool = True) -> list[str]:
     """labmon check 末尾列的：项目已归档的那句，与 wait 还没报过的页面上的改动（wake 里 page: 开头的，records.tell 写的，#121）。
     列出的记进 wait 的已报列表（只加不删，别的告警的记账不动），之后 wait 不重报。"""
     gone = PJ.archived_msg(cfg["id"])
@@ -170,7 +252,7 @@ def check_told(cfg: dict, sf: Path, overview: Path | None = None, *, remember: b
     return ([gone] if gone else []) + list(new.values())
 
 
-def collector_stale(cfg: dict, snap: dict | None, out: Path) -> str | None:
+def collector_stale(cfg: DB.JsonRow, snap: DB.JsonRow | None, out: Path) -> str | None:
     """项目的采集停了的那句（快照超过 max(3×interval, stale_min) + 1 分钟没更新（config.stale_limit），或没有快照），没停为 None。
     wait 报本项目的 collector_stale、wait --job 报被等的别的项目的 collector_stale:<项目> 都经它。"""
     age = util.now() - snap["generated"] if snap else None
@@ -180,7 +262,7 @@ def collector_stale(cfg: dict, snap: dict | None, out: Path) -> str | None:
             if age is not None else f"看板上还没有 {cfg['id']} 的快照：看板服务可能没在跑，告诉用户（看板那台机器上 labmon service status）")
 
 
-def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
+def _lane_cycle_alerts(snap: DB.JsonRow | None) -> tuple[dict[str, str], set[str]]:
     """从项目快照 lanes 提取所有 dep == "cycle" 车道的规范告警 {cycle_wake_key: msg} 及车道 id 集合（#334）。
     与 overview._cycle_wakes 共用 cycle_wake_key，确保无论 overview/collect 谁先写快照都只唤醒一次。"""
     if not snap:
@@ -211,7 +293,7 @@ def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
     return out, lids
 
 
-def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, extra: dict | None = None) -> dict:
+def wait_check(cfg: DB.JsonRow, out: Path, sf: Path, overview: Path | None = None, extra: _Alerts | None = None) -> _Alerts:
     """读一次快照，返回新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。快照太旧（采集停了）也算一条告警。
     全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
     extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。"""
@@ -238,7 +320,7 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
     return {k: current[k] for k in _new_alerts(sf, current)}
 
 
-def _fresh_live(snap: dict | None, name: str) -> bool:
+def _fresh_live(snap: DB.JsonRow | None, name: str) -> bool:
     """快照里 name 还在跑或排队，是这一轮真采到的（#614）：不是不在内网时的旧快照（lan），所在车道也不是探针失败沿用上一次的（stale）。"""
     snap = snap or {}
     if snap.get("lan"):
@@ -248,13 +330,13 @@ def _fresh_live(snap: dict | None, name: str) -> bool:
 
 
 def _job_state_core(
-    snap: dict | None,
+    snap: DB.JsonRow | None,
     name: str,
-    rows: list[tuple[str, dict]],
+    rows: list[_UsageRow],
     *,
-    lanes: dict[str, dict] | None = None,
+    lanes: dict[str, DB.JsonRow] | None = None,
     labels: dict[str, str] | None = None,
-) -> dict:
+) -> _JobCore:
     """看板侧判定单个任务此刻状态的唯一纯核心（job_state 与 board_deps_snapshot 共用）。
     返回 {st, host, t1, eta, job, lane, row, blocked_why, returned}。"""
     snap = snap or {}
@@ -263,7 +345,7 @@ def _job_state_core(
     where = lambda ln: f"{labels.get(ln.get('host'), ln.get('host'))} {ln.get('label') or ln.get('id')}"
     js = [j for j in snap.get("jobs", []) if j["id"] == name]
 
-    def stuck(j):
+    def stuck(j: DB.JsonRow) -> tuple[str | None, bool]:
         ln = lanes.get(j["lane"], {})
         if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
             if name in (ln.get("bad") or {}):
@@ -333,7 +415,7 @@ def _job_state_core(
     }
 
 
-def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dict:
+def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow]) -> JobState:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
     这个项目这个任务的行 [(主机, 行)]（SQLite usage 表，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
     - running / queued：快照 jobs[] 里还会跑的（几条车道都有同名的：在跑的优先，再取排队里不卡住的；与 worker 的依赖判定“还会跑的盖过以前的结果”一致）；
@@ -349,20 +431,28 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
     st = core["st"]
     if st == "running":
         run, ln = core["job"], core["lane"]
+        if TYPE_CHECKING:
+            assert run is not None
         eta = f"，预计 {fmt_time(run['eta_ts'])} 跑完" if run.get("eta_ts") else ""
         if run.get("host"):                  # 清单搬走前那台放的、在那台跑完这一格（#100）：车道已跟着登记走
             return {"st": "running", "text": f"在 {labels.get(run['host'], run['host'])} 上跑{eta}（清单已搬到 {where(ln)}，这一格在原主机跑完）"}
         return {"st": "running", "text": f"在 {where(ln)} 上跑{eta}"}
     if st == "blocked":
+        if TYPE_CHECKING:
+            assert core["blocked_why"] is not None
         return {"st": "blocked", "text": core["blocked_why"]}
     if st == "queued":
         j, ln = core["job"], core["lane"]
+        if TYPE_CHECKING:
+            assert j is not None and ln is not None
         head = next((x for x in snap.get("jobs", []) if x["lane"] == j["lane"] and x["status"] == "queued"), None) is j
         why = f"（{ln['waiting']}）" if head and ln.get("waiting") else ""
         start = f"，预计 {fmt_time(j['plan_start_ts'])} 开始" if j.get("plan_start_ts") else ""
         return {"st": "queued", "text": f"在 {where(ln)} 排队{start}{why}"}
     if st in ("done", "failed") and core["job"] is not None:
         j, ln = core["job"], core["lane"]
+        if TYPE_CHECKING:
+            assert j is not None and ln is not None
         took = f"，用时 {fmt_dur(j['actual_min'] * 60)}" if j.get("actual_min") else ""
         at = f"，{fmt_time(j['end_ts'])} 跑完" if j.get("end_ts") else ""
         log = f"；日志 {ln.get('host')}:{ln['logs_dir']}/{name}.log" if ln.get("logs_dir") else ""
@@ -416,9 +506,9 @@ def _to_board_ts(ts: float | None, hid: str | None, skews: dict[str, float], eph
 
 
 def _dep_homes_skews(
-    snap_hosts: list[dict],
-    prev_hosts_map: dict[str, dict],
-    eph_recs: list[dict],
+    snap_hosts: list[DB.JsonRow],
+    prev_hosts_map: dict[str, DB.JsonRow],
+    eph_recs: list[DB.JsonRow],
     *,
     snap_gen: float,
     prev_gen: float = 0.0,
@@ -455,18 +545,18 @@ def _dep_homes_skews(
 
 
 def _live_worker_todos(
-    snap_hosts: list[dict],
-    prev_hosts_map: dict[str, dict],
+    snap_hosts: list[DB.JsonRow],
+    prev_hosts_map: dict[str, DB.JsonRow],
     homes: dict[str, tuple[str, str]],
     skews: dict[str, float],
     ret_ids: set[str],
     *,
     t: float,
     prev_gen: float = 0.0,
-) -> tuple[dict[str, dict], dict[str, tuple[float, set[tuple[str, str]]]]]:
+) -> tuple[dict[str, _LiveWorker], dict[str, tuple[float, set[_JobKey]]]]:
     """解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）。"""
-    live_worker: dict[str, dict] = {}
-    fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]] = {}
+    live_worker: dict[str, _LiveWorker] = {}
+    fresh_worker_todos: dict[str, tuple[float, set[_JobKey]]] = {}
     for e in snap_hosts:
         caps = CP.caps_of_entry(e)
         if caps.runner != "worker":
@@ -518,9 +608,9 @@ def _usage_by_proj(
     since_t: float | None,
     skews: dict[str, float],
     eph_ids: set[str],
-) -> dict[str, dict[str, list[tuple[str, dict]]]]:
+) -> dict[str, dict[str, list[_UsageRow]]]:
     """查询 SQLite usage（单次按项目索引查询，并将结束时刻 t 统一归一化到看板时钟），按 project -> name 分组。"""
-    usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
+    usage_by_proj: dict[str, dict[str, list[_UsageRow]]] = {}
     usage_rows = (
         DB.query_usage(projects=sorted(proj_filter), since_t=since_t)
         if proj_filter is not None
@@ -539,16 +629,16 @@ def _usage_by_proj(
 
 def _baseline_jobs(
     proj_filter: set[str] | None,
-    usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]],
-    live_worker: dict[str, dict],
-    fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]],
-    eph_recs: list[dict],
-    prog: dict,
+    usage_by_proj: dict[str, dict[str, list[_UsageRow]]],
+    live_worker: dict[str, _LiveWorker],
+    fresh_worker_todos: dict[str, tuple[float, set[_JobKey]]],
+    eph_recs: list[DB.JsonRow],
+    prog: dict[_JobKey, DB.JsonRow],
     ret_ids: set[str],
     homes: dict[str, tuple[str, str]],
     skews: dict[str, float],
     eph_ids: set[str],
-) -> dict[tuple[str, str], dict]:
+) -> dict[_JobKey, _Dependency]:
     """按 _job_state_core 汇总项目快照 + usage 基线，并处理新鲜 worker 已移出 todo 时的终态防滞留。"""
     reg_pids = set(PJ.registered())
     if proj_filter is not None:
@@ -562,7 +652,7 @@ def _baseline_jobs(
             if rec.get("project"):
                 proj_ids.add(str(rec["project"]))
 
-    jobs_out: dict[tuple[str, str], dict] = {}
+    jobs_out: dict[_JobKey, _Dependency] = {}
     for pid in sorted(proj_ids):
         psnap = cached_json(PJ.out_dir(pid) / "snapshot.json", None) if pid in reg_pids else None
         psnap_gen = float((psnap or {}).get("generated") or 0.0)
@@ -618,11 +708,11 @@ def _baseline_jobs(
 
 
 def _overlay_ephemeral(
-    jobs_out: dict[tuple[str, str], dict],
-    eph_recs: list[dict],
-    live_worker: dict[str, dict],
+    jobs_out: dict[_JobKey, _Dependency],
+    eph_recs: list[DB.JsonRow],
+    live_worker: dict[str, _LiveWorker],
     proj_filter: set[str] | None,
-    prog: dict,
+    prog: dict[_JobKey, DB.JsonRow],
     homes: dict[str, tuple[str, str]],
     *,
     t: float,
@@ -650,7 +740,8 @@ def _overlay_ephemeral(
                     continue
                 eta_v = None
                 if jst == "running":
-                    ph = EP.job_phase(rec, j)
+                    # #1018 仅补注解，保留既有调用。上游第二参要求实例阶段，此处实传作业字典，需另修 ETA。
+                    ph = EP.job_phase(rec, j)  # pyright: ignore[reportArgumentType]
                     if EP.is_running_phase(ph):
                         eta_v = EP._job_eta(j, prog, pid, t, phase=ph)
                 elif cur and cur["st"] == "pending" and cur.get("host") == hid:
@@ -665,7 +756,7 @@ def _overlay_ephemeral(
                 t1_f = float(t1_v) if isinstance(t1_v, (int, float)) else None
                 if cur and cur["st"] == "pending" and cur.get("host") != hid:
                     continue
-                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cur["t1"] >= t1_f:
+                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cast(float, cur["t1"]) >= t1_f:
                     continue
                 jobs_out[k] = {
                     "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
@@ -674,11 +765,11 @@ def _overlay_ephemeral(
 
 
 def _overlay_worker_todo(
-    jobs_out: dict[tuple[str, str], dict],
-    live_worker: dict[str, dict],
+    jobs_out: dict[_JobKey, _Dependency],
+    live_worker: dict[str, _LiveWorker],
     proj_filter: set[str] | None,
-    prog: dict,
-) -> list[dict]:
+    prog: dict[_JobKey, DB.JsonRow],
+) -> list[DB.JsonRow]:
     """叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑），并返回去重后的车道列表。
     同盘共享物理清单（经 pure.lane_file_key / dedup_lane_replicas）跨机归组并按新鲜度选唯一有拓扑副本；
     容器本地盘私有清单与独立主机的各台各列，互不合并（#870/#897）。"""
@@ -742,18 +833,18 @@ def _overlay_worker_todo(
 
 
 def board_deps_snapshot(
-    snap: dict | None = None,
+    snap: DB.JsonRow | None = None,
     *,
-    prev_snap: dict | None = None,
-    ephemeral_recs: list[dict] | tuple[dict, ...] | None = None,
-    prog: dict | None = None,
+    prev_snap: DB.JsonRow | None = None,
+    ephemeral_recs: list[DB.JsonRow] | tuple[DB.JsonRow, ...] | None = None,
+    prog: dict[_JobKey, DB.JsonRow] | None = None,
     projects: set[str] | list[str] | tuple[str, ...] | None = None,
     t: float | None = None,
     since_t: float | None = None,
     returned_ids: set[str] | None = None,
     host_homes: dict[str, tuple[str, str]] | None = None,
     host_skews: dict[str, float] | None = None,
-) -> dict:
+) -> DependencySnapshot:
     """看板侧跨主机依赖状态聚合的唯一实现（#690 X1 / #731）：
     复用 _job_state_core（项目快照 + SQLite usage）并叠加实时临时实例与在线/宽限期内 worker todo/plan，
     供 overview._to_worker 下发 deps_board.json 与 queuectl._dep_status_context 共用。
@@ -800,7 +891,7 @@ def board_deps_snapshot(
     return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
 
-def _k(k: tuple[str, str]) -> str:
+def _k(k: _JobKey) -> str:
     return f"{k[0]}/{k[1]}"
 
 
@@ -816,22 +907,29 @@ class JobWatch:
     被等的别的项目采集停了（collector_stale）记进 self.stale {collector_stale:<项目>: 那句}，wait 并进 wait_check 当告警报（本项目的 wait_check 自己报）。
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""
 
-    def __init__(self, cfg: dict, out: Path, names: list[str], overview: Path | None = None):
-        self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, util.now()
-        self.keys = list(dict.fromkeys(job_key(n, self.pid) for n in names))
-        self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
-        self.live_g: dict = {}          # 最后一次见到它在跑或排队的那份快照的 generated
+    live: set[_JobKey]
+    streak: dict[_JobKey, tuple[str, set[float]]]
+    final: dict[_JobKey, JobState]
+    voids0: set[str] | None
+    void_keys: set[str]
+    stale: _Alerts
 
-    def state(self) -> dict:
+    def __init__(self, cfg: DB.JsonRow, out: Path, names: list[str], overview: Path | None = None) -> None:
+        self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, util.now()
+        self.keys: list[_JobKey] = list(dict.fromkeys(job_key(n, self.pid) for n in names))
+        self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
+        self.live_g: dict[_JobKey, float] = {}          # 最后一次见到它在跑或排队的那份快照的 generated
+
+    def state(self) -> WatchState:
         """要交给客户端带回的内部状态（JSON）。"""
         return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "live_g": {_k(k): g for k, g in sorted(self.live_g.items())}, "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
                 "final": {_k(k): v for k, v in self.final.items()}, "voids0": None if self.voids0 is None else sorted(self.voids0),
                 "void_keys": sorted(self.void_keys)}
 
-    def restore(self, st: dict | None) -> "JobWatch":
+    def restore(self, st: Mapping[str, Any] | None) -> "JobWatch":
         """接着上一次请求的状态等（st 是上一次 state() 的，客户端原样带回；没有是刚开始等）。"""
         if st:
-            key = lambda s: tuple(s.split("/", 1))     # noqa: E731
+            key = lambda s: cast(_JobKey, tuple(s.split("/", 1)))     # noqa: E731
             self.t0 = float(st.get("t0") or self.t0)
             self.live = {key(s) for s in st.get("live") or []}
             self.live_g = {key(s): float(g) for s, g in (st.get("live_g") or {}).items()}
@@ -841,10 +939,10 @@ class JobWatch:
             self.void_keys = set(st.get("void_keys") or [])
         return self
 
-    def name(self, k: tuple[str, str]) -> str:
+    def name(self, k: _JobKey) -> str:
         return k[1] if k[0] == self.pid else f"{k[0]}/{k[1]}"
 
-    def _snap(self, p: str) -> tuple[dict | None, str | None]:
+    def _snap(self, p: str) -> tuple[DB.JsonRow | None, str | None]:
         """项目 p 的快照，或它不在看板上的那句。本项目取 wait 的 out；别的项目取看板上登记的输出目录（projects.out_dir）。"""
         if p == self.pid:
             return load_json(self.out / "snapshot.json", None), None
@@ -866,12 +964,14 @@ class JobWatch:
             self.stale[ck] = f"等的任务所在的项目 {p}：{cm}"
         return snap, None
 
-    def check(self) -> dict:
+    def check(self) -> dict[_JobKey, _WatchedJob]:
         glob = (load_json(self.ov, None) if self.ov else snapshot()) or {}
         keys = set(self.keys)
         voids = {w["key"]: w for w in glob.get("wake") or [] if tuple(w.get("job") or ()) in keys}
         if self.voids0 is None:
             self.voids0 = set(voids)
+        cur: dict[_JobKey, JobState]
+        rows: list[_UsageRow] | None
         rows, cur, self.stale = None, {}, {}
         for k in self.keys:
             if k in self.final:
@@ -908,8 +1008,8 @@ class JobWatch:
             if len(seen) >= JOB_CONFIRM:
                 self.final[k] = st
             else:
-                cur[k] = dict(st, text="还在确认（快照里已是这样，等下一轮采集）：" + st["text"])
-        return {k: dict(self.final[k], final=True) if k in self.final else dict(cur[k], final=False) for k in self.keys}
+                cur[k] = cast(JobState, dict(st, text="还在确认（快照里已是这样，等下一轮采集）：" + st["text"]))
+        return {k: cast(_WatchedJob, dict(self.final[k], final=True) if k in self.final else dict(cur[k], final=False)) for k in self.keys}
 
 
 class Busy(Exception):
@@ -922,21 +1022,21 @@ class AccountBusy(Busy):
 
 _SLOTS = threading.BoundedSemaphore(SLOTS)
 _HELD: dict[str, int] = {}                     # 账号 → 此刻挂着几个（只记限了数的普通账号）
-_RIDS: dict[str, tuple[float, dict]] = {}      # 请求号 → (回话的时刻, 回话)
+_RIDS: dict[str, tuple[float, WaitResult]] = {}      # 请求号 → (回话的时刻, 回话)
 _RID_LOCK = threading.Lock()
 
 
-def _sig(out: Path, w: JobWatch | None) -> tuple:
+def _sig(out: Path, w: JobWatch | None) -> tuple[tuple[int, int, int] | None, ...]:
     """判告警要读的文件的修改时刻：项目快照、全局快照（wake、页面上的改动）、projects.json（归档）、被等的别的项目的快照。变了才再判。"""
     others = sorted({k[0] for k in w.keys if k[0] != w.pid}) if w else []
     return tuple(file_sig(p) for p in [out / "snapshot.json", state_dir() / "snapshot.json", state_dir() / "projects.json"]
                  + [PJ.out_dir(p) / "snapshot.json" for p in others if PJ.ID_RE.fullmatch(p)])
 
 
-def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, hold: float = 0, extra: dict | None = None,
+def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | None = None, hold: float = 0, extra: _Alerts | None = None,
          rid: str | None = None, overview: Path | None = None, account: str | None = None,
          session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
-         stop_ev: threading.Event | None = None) -> dict:
+         stop_ev: threading.Event | None = None) -> WaitResult:
     """POST /api/wait（#162）：判一次，有新告警或等的任务都有结果就回，否则挂着（最多 hold 秒，不超过 HOLD_MAX）等相关文件变了再判。
     回 {new: {key: msg}, jobs: [{name, st, text, final}]（按等的顺序）, watch: JobWatch 的状态（客户端下次带回）, done: 等的任务是不是都有了结果}。
     session：会话标识（client.session_id 的哈希），who：账号名，take：labmon wait --take（_claim：一个项目只让一个会话等，别的会话来抛 Refused(409)），
@@ -974,9 +1074,9 @@ def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, ho
     return r
 
 
-def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: dict, overview: Path | None,
+def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: float, extra: _Alerts, overview: Path | None,
           session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
-          stop_ev: threading.Event | None = None) -> dict:
+          stop_ev: threading.Event | None = None) -> WaitResult:
     with PJ._reg_locked():
         PJ.require(pid)
         cfg = PJ.load_cfg(pid)
@@ -995,7 +1095,7 @@ def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: di
         if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
             sig, last_mono = s, mono_now
             now = util.now()
-            st = w.check() if w else {}
+            st: dict[_JobKey, _WatchedJob] = w.check() if w else {}
             with PJ._reg_locked():
                 PJ.require(pid)
                 if PJ.meta(pid) != registration:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
+from collections.abc import Generator, Iterable, Sequence
 import contextlib
 from functools import wraps
 import hashlib
@@ -31,9 +32,41 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+import typing
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, TypedDict, TypeVar, Union, cast, overload
 
 from . import util
 from .state import file_sig, iter_rows, state_dir, state_root
+
+# issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
+# payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
+JsonRow = Dict[str, Any]
+DbIdent = Tuple[str, int, int]
+CacheSignature = Tuple[Union[str, int], ...]
+_RecordDays = Dict[str, Tuple[int, Dict[int, int]]]
+_RecordQuery = Tuple[str, List[Union[str, float]]]
+_EventRow = Tuple[float, int, str]
+_HostRow = Tuple[float, str, int, str]
+_MergeItem = Tuple[float, int, str, int, JsonRow]
+_Recent = Dict[Tuple[object, ...], List[JsonRow]]
+_Index = TypeVar("_Index")
+_WriteFunc = TypeVar("_WriteFunc", bound=Callable[..., object])
+
+
+class HostCursor(TypedDict):
+    inode: str
+    offset: int
+    updated_at: float
+    meta: JsonRow
+
+
+class StoreStats(TypedDict):
+    exists: bool
+    db_bytes: int
+    wal_bytes: int
+    journal_mode: str | None
+    rows: dict[str, int]
+
 
 SCHEMA_VERSION = 2
 DB_NAME = "labmon.db"
@@ -169,13 +202,13 @@ def _view_kind_filter(view: str, col: str) -> tuple[str | None, list[str], bool]
     return f"{col} IN ({qs})", kinds, True
 
 
-def _num_ts(val, default: float = 0.0) -> float:
+def _num_ts(val: object, default: float = 0.0) -> float:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return default
 
 
-def _json_dumps(obj: dict, *, sort_keys: bool = False) -> str:
+def _json_dumps(obj: JsonRow, *, sort_keys: bool = False) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
 
 
@@ -210,7 +243,7 @@ class _Writer(sqlite3.Connection):
     rollback_only: bool | None = None
 
 
-def _managed(conn: sqlite3.Connection | None) -> bool:
+def _managed(conn: sqlite3.Connection | None) -> typing.TypeGuard[_Writer]:
     return isinstance(conn, _Writer) and conn.rollback_only is not None
 
 
@@ -414,7 +447,7 @@ def _is_initialized(path: Path) -> bool:
 
 
 @contextlib.contextmanager
-def _immediate(conn: sqlite3.Connection, *, pool: _Pool | None = None):
+def _immediate(conn: sqlite3.Connection, *, pool: _Pool | None = None) -> Iterator[sqlite3.Connection]:
     """迁移与普通写入共用。BEGIN 失败不能回滚调用方事务，磁盘满时 SQLite 可能已自行回滚。"""
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -483,7 +516,7 @@ class _Pool:
     closed 之后借出去的只读连接还回来时直接关掉。"""
     __slots__ = ("path", "ino", "writer", "idle", "closed", "recent", "readable")
 
-    def __init__(self, path: Path, ino: tuple[int, int]):
+    def __init__(self, path: Path, ino: tuple[int, int]) -> None:
         self.path = path
         self.ino = ino
         self.writer: sqlite3.Connection | None = None
@@ -491,7 +524,7 @@ class _Pool:
         self.closed = False
         self.readable = False  # 只缓存读侧已见到的原表，不能据此跳过写侧升级
         # (表, 主机) -> (保留期界, {预键: [上一批已落库的行的拷贝]})：keep_hostlog / keep_usage 跳过上一批已写过的行，见 _recent_split
-        self.recent: dict[tuple[str, str], tuple[float, dict]] = {}
+        self.recent: dict[tuple[str, str], tuple[float, _Recent]] = {}
 
 
 _POOLS: dict[str, _Pool] = {}
@@ -533,7 +566,7 @@ def _pool(path: Path) -> _Pool:
 
 
 @contextlib.contextmanager
-def _write_tx(path: Path, *, conn: sqlite3.Connection | None = None):
+def _write_tx(path: Path, *, conn: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
     """受管事务已先取按库写锁，由外层统一回滚。外部连接可能已持 SQLite 写锁，
     只能用保存点撤销本批，不能反向申请按库写锁或初始化连接池。"""
     if conn is not None:
@@ -568,7 +601,7 @@ def _write_tx(path: Path, *, conn: sqlite3.Connection | None = None):
 
 
 @contextlib.contextmanager
-def _read_conn(path: Path):
+def _read_conn(path: Path) -> Iterator[sqlite3.Connection]:
     pool = _pool(path)
     with _LOCKS_GUARD:
         conn = pool.idle.pop() if pool.idle else None
@@ -688,7 +721,7 @@ def _save_migrated_meta(conn: sqlite3.Connection, meta_key: str, sig: tuple[int,
     )
 
 
-def _insert_event_row(conn: sqlite3.Connection, ev: dict) -> None:
+def _insert_event_row(conn: sqlite3.Connection, ev: JsonRow) -> None:
     t_val = _num_ts(ev.get("t"))
     kind = str(ev.get("kind") or "")
     eh = ev.get("host")
@@ -723,7 +756,7 @@ def _insert_event_row(conn: sqlite3.Connection, ev: dict) -> None:
         )
 
 
-def _hostlog_params(hid: str, ev: dict) -> tuple:
+def _hostlog_params(hid: str, ev: JsonRow) -> tuple[str, float, str, str | None, str | None, str | None, str, str]:
     canon = _json_dumps(ev, sort_keys=True)
     dedup = hashlib.sha256(canon.encode("utf-8")).hexdigest()
     t_val = _num_ts(ev.get("t"))
@@ -744,12 +777,12 @@ _USAGE_INSERT = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st,
 _HISTORY_INSERT = "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)"   # 参数由 _history_params 生成
 
 
-def _history_params(project: str, row: dict) -> tuple:
+def _history_params(project: str, row: JsonRow) -> tuple[str, str, float, int, str]:
     """history 表一行的参数（唯一实现：迁移、追加与压实替换共用）。"""
     return (project, "" if row.get("host") is None else str(row.get("host")), _num_ts(row.get("t")), 1 if row.get("ok") else 0, _json_dumps(row))
 
 
-def _usage_params(hid: str, row: dict) -> tuple | None:
+def _usage_params(hid: str, row: JsonRow) -> tuple[str, float, float, str, str, str, str, str, float | None, float | None, int, str, str, str] | None:
     s_raw = row.get("s") if row.get("s") is not None else row.get("t0")
     t_raw = row.get("t") if row.get("t") is not None else row.get("t1")
     if isinstance(s_raw, bool) or isinstance(t_raw, bool):
@@ -981,7 +1014,7 @@ def migrate_all() -> dict[str, int]:
 # 版本签名（O(1) 替代整目录 file_sig 扫描，供 HTTP 响应缓存与 disk/colab 失效使用）
 # ==============================================================================
 
-def _table_gen(*tables: str) -> tuple:
+def _table_gen(*tables: str) -> CacheSignature:
     path = db_path()
     if not _readable_db(path):
         return (str(path),) + (0,) * len(tables)
@@ -989,14 +1022,14 @@ def _table_gen(*tables: str) -> tuple:
         return (str(path),) + _get_gens(conn, tables)
 
 
-def records_sig() -> tuple:
+def records_sig() -> CacheSignature:
     """events 与 hostlog 的轻量单调版本签名（唯一实现），供 /records.json 与 /p/<id>/events.json 缓存失效。"""
     migrate_events()
     migrate_hostlogs()
     return (str(state_dir()),) + _table_gen("events", "hostlog")
 
 
-def usage_sig() -> tuple:
+def usage_sig() -> CacheSignature:
     """usage 的轻量单调版本签名（唯一实现），供 /p/<id>/events.json、disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
     migrate_usage()
     return (str(state_dir()),) + _table_gen("usage")
@@ -1007,13 +1040,16 @@ def usage_sig() -> tuple:
 # ==============================================================================
 
 @contextlib.contextmanager
-def write_transaction():
+def write_transaction() -> Iterator[sqlite3.Connection]:
     """主节点将事件和游标放入同一写事务，用 conn= 传递连接。旧文件先独立导入，避免嵌套事务。"""
     from . import lease
     lease.need("写入主机事件与游标")
     migrate_events()
     migrate_hostlogs()
     with _write_tx(db_path()) as conn:
+        if TYPE_CHECKING:
+            # 未传外部连接时，_write_tx 从连接池借出的总是 _Writer。
+            assert isinstance(conn, _Writer)
         conn.rollback_only = False
         try:
             yield conn
@@ -1023,10 +1059,10 @@ def write_transaction():
             conn.rollback_only = None
 
 
-def _guard_write(func):
+def _guard_write(func: _WriteFunc) -> _WriteFunc:
     """覆盖写接口的整个调用，包括进入 SQL 前的租约检查、筛选和编码。"""
     @wraps(func)
-    def guarded(*args, conn=None, **kwargs):
+    def guarded(*args: object, conn: sqlite3.Connection | None = None, **kwargs: object) -> object:
         try:
             return func(*args, conn=conn, **kwargs)
         except BaseException:
@@ -1034,10 +1070,10 @@ def _guard_write(func):
                 conn.rollback_only = True
             raise
 
-    return guarded
+    return cast(_WriteFunc, guarded)
 
 
-def get_cursor(host: str, stream: str, *, conn: sqlite3.Connection | None = None) -> dict | None:
+def get_cursor(host: str, stream: str, *, conn: sqlite3.Connection | None = None) -> HostCursor | None:
     """读主机指定流的游标。未建库、尚未升级或从未采集均返回 None。"""
     if conn is None:
         path = db_path()
@@ -1056,7 +1092,7 @@ def get_cursor(host: str, stream: str, *, conn: sqlite3.Connection | None = None
 
 @_guard_write
 def set_cursor(host: str, stream: str, *, inode: str = "", offset: int = 0, updated_at: float | None = None,
-               meta: dict | None = None, conn: sqlite3.Connection | None = None) -> None:
+               meta: JsonRow | None = None, conn: sqlite3.Connection | None = None) -> None:
     """按主机和流替换整条游标。偏移按字节计，文件轮转时允许回到零。"""
     from . import lease
     lease.need("写入主机游标")
@@ -1082,7 +1118,7 @@ def delete_host_cursors(host: str, *, conn: sqlite3.Connection | None = None) ->
 
 
 @_guard_write
-def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | None = None,
+def append_events(rows: list[JsonRow], *, keep_s: float | None = None, t: float | None = None,
                   kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None,
                   conn: sqlite3.Connection | None = None) -> int:
     """批量写入看板事件（events + event_hosts），并按全局保留期与可选按 kind 保留期（如推送审计 30 天）索引裁剪过期行。"""
@@ -1109,7 +1145,7 @@ def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | N
     return len(rows)
 
 
-def find_report(report_id: str) -> dict | None:
+def find_report(report_id: str) -> JsonRow | None:
     """按 report_id 索引定位最新一条 kind='report' 记录（triage_report 专用）。"""
     migrate_events()
     path = db_path()
@@ -1129,7 +1165,7 @@ def find_report(report_id: str) -> dict | None:
         return None
 
 
-def latest_report_triage() -> dict[str, dict]:
+def latest_report_triage() -> dict[str, JsonRow]:
     """经 idx_events_kind_t 索引读取 report_triage，复用 records._collect_triage 唯一聚合每条 report_id 的最新回执。"""
     migrate_events()
     path = db_path()
@@ -1139,7 +1175,7 @@ def latest_report_triage() -> dict[str, dict]:
         rows = conn.execute(
             "SELECT payload FROM events WHERE kind = 'report_triage' AND report_id IS NOT NULL ORDER BY id ASC"
         ).fetchall()
-    evs: list[dict] = []
+    evs: list[JsonRow] = []
     for (raw,) in rows:
         try:
             e = json.loads(raw)
@@ -1151,7 +1187,7 @@ def latest_report_triage() -> dict[str, dict]:
     return _collect_triage(evs)
 
 
-def query_session_notify(to_user: str, since: float) -> list[dict]:
+def query_session_notify(to_user: str, since: float) -> list[JsonRow]:
     """按 (kind='session_notify', to_user, t) 复合索引读取 24h 内已发出的会话推送事件。"""
     migrate_events()
     path = db_path()
@@ -1163,7 +1199,7 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
             "SELECT payload FROM events WHERE kind = 'session_notify' AND to_user = ? AND t >= ? ORDER BY id ASC",
             (to_k, since),
         ).fetchall()
-    out: list[dict] = []
+    out: list[JsonRow] = []
     for (raw,) in rows:
         try:
             e = json.loads(raw)
@@ -1174,14 +1210,25 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
     return out
 
 
+# 不指定分类、视图时不会命中“不可能匹配”的分支，按日统计可直接解包。
+@overload
+def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+              cat: None = None, view: None = None, who: str | None = None, to: str | None = None) -> _RecordQuery: ...
+
+
+@overload
+def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+              cat: str | None = None, view: str | None = None, who: str | None = None, to: str | None = None) -> _RecordQuery | None: ...
+
+
 def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
               cat: str | None = None, view: str | None = None, who: str | None = None,
-              to: str | None = None) -> tuple[str, list] | None:
+              to: str | None = None) -> _RecordQuery | None:
     """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
     时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat / view 按当前 EVENT_KINDS 译成 kind 条件；
     who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）；to 对 events 按 to_user 索引预筛。events 上当前无匹配 kind 时返回 None。"""
     clauses = ["e.t > 0", "e.t >= ?"]
-    params: list = [since]
+    params: list[str | float] = [since]
     if before is not None:
         clauses.append("e.t < ?")
         params.append(before)
@@ -1230,7 +1277,7 @@ def iter_records_merged(
     to: str | None = None,
     include_hostlog: bool = True,
     chunk_size: int = 256,
-):
+) -> Generator[tuple[float, str | None, JsonRow], None, None]:
     """按严格倒序流式归并 hostlog 与 events（唯一实现，O(chunk) 内存，支持调用方命中 limit 后立即早停并关闭游标）。
     产出 (t, host_stem_or_none, event_dict)（hostlog 行第 2 项为非 None 主机名，events 行第 2 项为 None）：
     同秒排序与原实现逐条等价：hostlog（按 host DESC, id DESC）优先于 events（按 id DESC）。"""
@@ -1247,7 +1294,7 @@ def iter_records_merged(
     ev_sql = f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"
     ev_params = ev[1]
     hl_sql = ""
-    hl_params: list = []
+    hl_params: list[str | float] = []
     if include_hostlog:
         hl = _rec_from("hostlog", since=since, before=before, host=host, cat=cat, view=view, who=who)
         if hl is None:
@@ -1256,7 +1303,7 @@ def iter_records_merged(
             hl_sql = f"SELECT e.t, e.host, e.id, e.payload {hl[0]} ORDER BY e.t DESC, e.host DESC, e.id DESC"
             hl_params = hl[1]
 
-    def _chunk_iter(cur: sqlite3.Cursor):
+    def _chunk_iter(cur: sqlite3.Cursor) -> Iterator[_EventRow | _HostRow]:
         while True:
             batch = cur.fetchmany(chunk_size)
             if not batch:
@@ -1266,11 +1313,11 @@ def iter_records_merged(
 
     with _read_conn(path) as conn:
         ev_cur = conn.execute(ev_sql, ev_params)
-        ev_it = _chunk_iter(ev_cur)
+        ev_it = cast(Iterator[_EventRow], _chunk_iter(ev_cur))
         hl_cur = conn.execute(hl_sql, hl_params) if include_hostlog else None
-        hl_it = _chunk_iter(hl_cur) if hl_cur is not None else iter(())
+        hl_it = cast(Iterator[_HostRow], _chunk_iter(hl_cur)) if hl_cur is not None else iter(())
 
-        def _next_ev():
+        def _next_ev() -> _MergeItem | None:
             for et, eid, raw in ev_it:
                 try:
                     e = json.loads(raw)
@@ -1280,7 +1327,7 @@ def iter_records_merged(
                     return (float(et), 0, "", int(eid), e)
             return None
 
-        def _next_hl():
+        def _next_hl() -> _MergeItem | None:
             for et, h, eid, raw in hl_it:
                 try:
                     e = json.loads(raw)
@@ -1298,6 +1345,8 @@ def iter_records_merged(
                     yield cur_hl[0], cur_hl[2], cur_hl[4]
                     cur_hl = _next_hl()
                 else:
+                    if TYPE_CHECKING:
+                        assert cur_ev is not None  # 归并循环至少还有一行，且未选中主机行
                     yield cur_ev[0], None, cur_ev[4]
                     cur_ev = _next_ev()
         finally:
@@ -1310,7 +1359,7 @@ _DAY_SQL = "CAST(e.t / 86400 AS INTEGER)"     # 记录按 UTC 日分桶（record
 REC_TABLES = ("events", "hostlog")
 
 
-def db_ident() -> tuple | None:
+def db_ident() -> DbIdent | None:
     """当前库的身份（路径、设备号、inode），库还没建时 None：换了库（恢复、删库重建、换状态目录）身份就变，行 id 从头算。"""
     path = db_path()
     try:
@@ -1320,7 +1369,7 @@ def db_ident() -> tuple | None:
     return (str(path), st.st_dev, st.st_ino)
 
 
-def record_days(*, since: float = 0.0, host: str | None = None, who: str | None = None) -> tuple[tuple | None, dict]:
+def record_days(*, since: float = 0.0, host: str | None = None, who: str | None = None) -> tuple[DbIdent | None, _RecordDays]:
     """分类计数的增量依据（records 的分类统计，#639）：同一个读事务里取 (库身份, {表: (最大 id, {日: 行数})})，
     行数只数 id 不超过那个最大 id、过了 _rec_from 预筛的行；走 (t)、(host, t) 覆盖索引，不读 payload。库还没建时 (None, {})。"""
     migrate_events()
@@ -1328,7 +1377,7 @@ def record_days(*, since: float = 0.0, host: str | None = None, who: str | None 
     path = db_path()
     if not _readable_db(path):
         return None, {}
-    out: dict = {}
+    out: _RecordDays = {}
     with _read_conn(path) as conn:
         conn.execute("BEGIN")
         try:
@@ -1344,7 +1393,7 @@ def record_days(*, since: float = 0.0, host: str | None = None, who: str | None 
 
 
 def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who: str | None = None,
-                after: int = 0, upto: int, day: int | None = None) -> list[tuple[int, str | None, dict | None]]:
+                after: int = 0, upto: int, day: int | None = None) -> list[tuple[int, str | None, JsonRow | None]]:
     """record_days 那几类行里 id 在 (after, upto] 的（给了 day 只取这一 UTC 日）：[(日, hostlog 的主机或 None, 行)]，
     解析不了的行给 None（record_days 也数它）。"""
     path = db_path()
@@ -1359,7 +1408,7 @@ def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who:
     stem = "e.host" if table == "hostlog" else "NULL"
     with _read_conn(path) as conn:
         rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload {fw}", params).fetchall()
-    out: list[tuple[int, str | None, dict | None]] = []
+    out: list[tuple[int, str | None, JsonRow | None]] = []
     for d, h, raw in rows:
         try:
             e = json.loads(raw)
@@ -1381,7 +1430,7 @@ def query_project_events(
     *,
     carry_since: float | None = None,
     carry_kinds: frozenset[str] | set[str] = frozenset(),
-) -> tuple[dict[str, list[dict]], list[dict], dict[str, list[dict]]]:
+) -> tuple[dict[str, list[JsonRow]], list[JsonRow], dict[str, list[JsonRow]]]:
     """按复合索引定向读取项目页时间线所需的 (events_by_host, global_overrides, hostlog_by_host)，绝不扫无关主机。
     各主机上的行在 SQL 里先按 records.project_mine 的前两条筛（不是问题报告与处置审计、没带别的项目），只解析可能算本项目的行（#639）；
     project 列与 payload 的 project 同值（非空字符串，否则 NULL），调用方仍按 project_mine 逐条判定。
@@ -1390,9 +1439,9 @@ def query_project_events(
     migrate_events()
     migrate_hostlogs()
     uniq_hosts = list(dict.fromkeys(h for h in hosts if Path(h).name == h))
-    ev_by_host: dict[str, list[dict]] = {h: [] for h in uniq_hosts}
-    glob_rows: list[dict] = []
-    hl_by_host: dict[str, list[dict]] = {h: [] for h in uniq_hosts}
+    ev_by_host: dict[str, list[JsonRow]] = {h: [] for h in uniq_hosts}
+    glob_rows: list[JsonRow] = []
+    hl_by_host: dict[str, list[JsonRow]] = {h: [] for h in uniq_hosts}
     path = db_path()
     if not _readable_db(path):
         return ev_by_host, glob_rows, hl_by_host
@@ -1412,7 +1461,7 @@ def query_project_events(
                 if isinstance(e, dict) and h in ev_by_host:
                     ev_by_host[h].append(e)
             hl_sql = f"SELECT id, host, payload FROM hostlog WHERE host IN ({qs}) AND t >= ? AND {_MINE_SQL.format(p='')}"
-            hl_params: list = [*uniq_hosts, since, pid]
+            hl_params: list[str | float] = [*uniq_hosts, since, pid]
             if lo < since and carry_kinds:
                 ks = sorted(carry_kinds)
                 hl_sql += (f" UNION ALL SELECT id, host, payload FROM hostlog WHERE +host IN ({qs}) AND t >= ? AND t < ? "
@@ -1444,14 +1493,14 @@ def query_project_events(
 # hostlog 读写与检索
 # ==============================================================================
 
-def _recent_split(pool: _Pool, table: str, hid: str, items: list[tuple]) -> tuple[list[dict], dict]:
+def _recent_split(pool: _Pool, table: str, hid: str, items: Sequence[tuple[tuple[object, ...], JsonRow, float]]) -> tuple[list[JsonRow], _Recent]:
     """worker 每轮带回最后 100 条事件、60 条用量，绝大多数上一轮已写过（#639，同 #609 旧版的「上一批」）：
     items 是 [(预键, 行, t)]，返回 (要写的行, 本批的备忘)。和上一批里同预键的一行内容相同、且 t 不早于上一批那次保留期界的，
     写上一批时已插入或已有同键行，此刻仍在表里（hostlog 只按保留期删旧行；usage 按键删行时备忘作废；换库时连接池连同备忘一起换掉），
     不再编码、不再插入，结果与再插一遍（INSERT OR IGNORE）相同。持按库写锁调用。"""
     floor, prev = pool.recent.get((table, hid), (float("inf"), {}))
-    todo: list[dict] = []
-    memo: dict = {}
+    todo: list[JsonRow] = []
+    memo: _Recent = {}
     for pk, row, t in items:
         memo.setdefault(pk, []).append(dict(row))
         if t >= floor and row in prev.get(pk, ()):
@@ -1460,12 +1509,12 @@ def _recent_split(pool: _Pool, table: str, hid: str, items: list[tuple]) -> tupl
     return todo, memo
 
 
-def _recent_save(pool: _Pool, table: str, hid: str, memo: dict, cutoff: float | None) -> None:
+def _recent_save(pool: _Pool, table: str, hid: str, memo: _Recent, cutoff: float | None) -> None:
     """持按库写锁记下本批，下一批只跳过不早于这次保留期界的行。"""
     pool.recent[(table, hid)] = (float("-inf") if cutoff is None else cutoff, memo)
 
 
-def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[dict], cutoff: float | None) -> int:
+def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], cutoff: float | None) -> int:
     """在当前事务内按去重键合批，插入和裁剪共用一次版本推进。"""
     batch: list[tuple] = []
     seen_dedup: set[str] = set()
@@ -1493,7 +1542,7 @@ def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[dict], cut
 @_guard_write
 def keep_hostlog(
     hid: str,
-    events: list[dict],
+    events: list[JsonRow],
     *,
     t: float,
     keep_s: float | None = None,
@@ -1543,7 +1592,7 @@ def keep_hostlog(
 
 def keep_usage(
     hid: str,
-    rows: list[dict],
+    rows: list[JsonRow],
     *,
     t: float,
     keep_s: float | None = None,
@@ -1657,14 +1706,14 @@ def query_usage(
     require_wait: bool = False,
     st_in: list[str] | set[str] | tuple[str, ...] | None = None,
     order_by: str = "id ASC",
-) -> list[tuple[str, dict]]:
+) -> list[tuple[str, JsonRow]]:
     """usage 表统一复合索引查询入口（occupancy / sched_view / gpu_mine / _attempts / _hist_payload / disk / waits / ephemeral / queuectl 共用）。"""
     migrate_usage()
     path = db_path()
     if not _readable_db(path):
         return []
     clauses: list[str] = []
-    params: list = []
+    params: list[str | float] = []
     if host is not None:
         clauses.append("host = ?")
         params.append(host)
@@ -1725,7 +1774,7 @@ def query_usage(
     sql = f"SELECT host, payload FROM usage{where} ORDER BY {ob}"
     with _read_conn(path) as conn:
         rows = conn.execute(sql, params).fetchall()
-    out: list[tuple[str, dict]] = []
+    out: list[tuple[str, JsonRow]] = []
     for h, raw in rows:
         try:
             r = json.loads(raw)
@@ -1739,11 +1788,11 @@ def query_usage(
     return out
 
 
-_UIDX: dict[str, tuple] = {}          # usage_index：索引名 → ((库路径, inode, usage_del 代号), 已读到的最大 id, 调用方的索引对象)
+_UIDX: dict[str, tuple[CacheSignature, int, object]] = {}          # usage_index：索引名 → ((库路径, inode, usage_del 代号), 已读到的最大 id, 调用方的索引对象)
 USAGE_INDEX_LOCK = threading.RLock()    # 读 usage_index 返回的索引对象时持着它：下一次增量会原地改同一个对象
 
 
-def usage_index(name: str, new, add):
+def usage_index(name: str, new: Callable[[], _Index], add: Callable[[_Index, list[tuple[int, str, JsonRow]]], None]) -> _Index | None:
     """usage 表的增量索引（唯一实现，#609 的按文件索引搬到 SQLite 上）：按 name 缓存调用方自己的索引对象，只存定位（行 id）不存整行。
     表只插入时只把 id 比上次大的新行 [(id, 主机, 行)] 交给 add(idx, rows)（AUTOINCREMENT 的 id 单调，写事务串行，提交次序即 id 次序）；
     换了库（恢复、测试换状态目录）或按键删过中间的行（usage_del 代号变了：替换、重连修正）就 idx = new() 从头 add。
@@ -1763,11 +1812,11 @@ def usage_index(name: str, new, add):
             ver = (str(path), ino) + _get_gens(conn, ("usage_del",))
             hit = _UIDX.get(name)
             if hit is not None and hit[0] == ver:
-                last, idx = hit[1], hit[2]
+                last, idx = hit[1], cast(_Index, hit[2])
             else:
                 last, idx = 0, new()
             cur = conn.execute("SELECT id, host, payload FROM usage WHERE id > ? ORDER BY id", (last,))
-            rows = []
+            rows: list[tuple[int, str, JsonRow]] = []
             for rid, h, raw in cur:
                 last = rid
                 try:
@@ -1788,13 +1837,13 @@ def usage_index_drop(name: str) -> None:
         _UIDX.pop(name, None)
 
 
-def usage_rows_by_id(ids) -> dict[int, tuple[str, dict]]:
+def usage_rows_by_id(ids: Iterable[int | str]) -> dict[int, tuple[str, JsonRow]]:
     """按行 id 取回用量行：{id: (主机, 行)}，已删掉的不在里面（usage_index 挑出的行只取回这几行）。"""
     ids = sorted({int(i) for i in ids})
     path = db_path()
     if not ids or not _readable_db(path):
         return {}
-    out: dict[int, tuple[str, dict]] = {}
+    out: dict[int, tuple[str, JsonRow]] = {}
     with _read_conn(path) as conn:
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
@@ -1843,7 +1892,7 @@ def colab_usage_projects(ephemeral_queue: str) -> set[str]:
 # history 读写、原子替换与清理
 # ==============================================================================
 
-def read_history(project: str, *, since: float = 0.0, legacy_path: Path | None = None) -> list[dict]:
+def read_history(project: str, *, since: float = 0.0, legacy_path: Path | None = None) -> list[JsonRow]:
     """按 (project, t ASC, id ASC) 复合索引读取项目采样历史（若存在旧 history.jsonl 则先自动一次性无损导入）。"""
     migrate_history(project, legacy_path=legacy_path)
     path = db_path()
@@ -1854,7 +1903,7 @@ def read_history(project: str, *, since: float = 0.0, legacy_path: Path | None =
             "SELECT payload FROM history WHERE project = ? AND t >= ? ORDER BY t ASC, id ASC",
             (project, since),
         ).fetchall()
-    out: list[dict] = []
+    out: list[JsonRow] = []
     for (raw,) in rows:
         try:
             r = json.loads(raw)
@@ -1867,7 +1916,7 @@ def read_history(project: str, *, since: float = 0.0, legacy_path: Path | None =
 
 def append_history(
     project: str,
-    rows: list[dict],
+    rows: list[JsonRow],
     *,
     keep_s: float | None = None,
     t: float = 0.0,
@@ -1896,7 +1945,7 @@ def append_history(
     return len(batch)
 
 
-def replace_history(project: str, rows: list[dict]) -> int:
+def replace_history(project: str, rows: list[JsonRow]) -> int:
     """单事务原子替换指定项目的 history 行（供 collect._maybe_compact_history 保真压实使用）。"""
     batch: list[tuple] = []
     for r in rows:
@@ -1993,7 +2042,7 @@ def restore_from(src: Path, dest: Path | None = None) -> None:
     _chmod_private(target)
 
 
-def stats(root: Path | None = None) -> dict:
+def stats(root: Path | None = None) -> StoreStats:
     """只读返回 SQLite 混合存储诊断摘要（供 deploy._diag_caches，绝不暴露任何业务正文或凭据）。"""
     path = db_path(root)
     if not path.is_file():

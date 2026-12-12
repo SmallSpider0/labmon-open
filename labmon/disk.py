@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import bisect
 from collections import OrderedDict
+from collections.abc import Callable, Container, Iterable, Sequence
 import copy
 import json
 import math
 import re
 import threading
 import time
+from pathlib import Path
+from typing import Literal, TypedDict, cast
 
 from . import caps as CP
 from . import fleet as F
@@ -29,10 +32,94 @@ from .config import GIB, active_hosts, all_hosts, hosts_file, pick_color
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot
 
+_Series = list[tuple[float, float]]
+_Running = tuple[str, str | None, str | None, float | None]
+_WriteResult = tuple[float, list[tuple[str, float]], float | None, float | None, int, tuple[tuple[str, float, float], ...]]
+
+
+class DiskSettings(TypedDict):
+    owners: dict[str, str]
+    limits: dict[str, float]
+
+
+class _Capacity(TypedDict):
+    total: float
+    free: float
+    used: float
+    t: float
+
+
+class _Reclaimable(TypedDict):
+    u: str
+    path: str
+    project: str
+    kind: Literal["project", "cache", "scratch"]
+    b: int
+    idle_days: int
+    m: float | None
+
+
+class _WorkProject(TypedDict):
+    b: int
+    m: float | None
+    d24: float
+    top: list[list[str | float | None]]
+    dir: str
+    cache: int
+    scratch: int
+    active: bool
+    idle_days: int
+    reclaimable: bool
+
+
+class WorkDisk(TypedDict):
+    host: str | None
+    label: str | None
+    root: str
+    total: float | None
+    free: float | None
+    used: float | None
+    work_b: int | None
+    t: float | None
+    pending: int
+    warn_gb: float | None
+    stop_gb: float | None
+    quota_gb: float | None
+    low: bool
+    quota_warn: bool
+    disk_gate: DB.JsonRow | None
+    dirs: list[DB.JsonRow]
+    projects: dict[str, _WorkProject]
+    common: dict[str, int]
+    reclaimable: list[_Reclaimable]
+
+
+class ProjectStorage(TypedDict):
+    roots: list[str]
+    b: float
+    d24: float | None
+    d7: float | None
+    pending: int
+    burst: bool
+    dirs: list[DB.JsonRow]
+    gone: list[DB.JsonRow]
+    jobs: list[DB.JsonRow]
+    at: float | None
+    free: float | None
+    total: float | None
+    eta: float | None
+    eta7: float | None
+    warn_gb: float | None
+    burst_gb: float | None
+    bigwrite_gb: float | None
+    local: dict[str, DB.JsonRow]
+    standalone: dict[str, DB.JsonRow]
+
+
 _VIEW_CACHE_LOCK = threading.Lock()
 _VIEW_CACHE_MAX = 4
 # disk_dir -> (ver_sig, aggregated_view_dict)：仅缓存轻量聚合结果，不把 35 天 scans.jsonl 钉进 _ROWS_CACHE（#530）
-_VIEW_CACHE: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
+_VIEW_CACHE: OrderedDict[str, tuple[tuple[object, ...], DB.JsonRow]] = OrderedDict()
 
 WARN_GB = 30            # 剩余低于这么多 GiB 告警（[fleet.disk] warn_gb 可改）
 BIGWRITE_GB = 5         # 一个任务跑的期间它的项目目录在共享盘上净增超过这么多 GiB，给实验会话提示（bigwrite_gb，#53）
@@ -78,11 +165,11 @@ def _worker_home_top_dir(worker_home: str | None, root: str | None, *, allow_nes
 
 
 def _shared_roots_and_worker_homes(root: str | None = None,
-                                   hosts: list[dict] | None = None) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+                                   hosts: list[DB.JsonRow] | None = None) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
     """汇齐共享盘根目录集合，以及配置态/快照态共享盘主机与算力池的实际 worker_home（唯一实现，排除独立机与遍历顺序依赖）。"""
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
     roots: list[str] = [fixed_root] if fixed_root else []
-    cfg_hosts: list[dict] = []
+    cfg_hosts: list[DB.JsonRow] = []
     try:
         cfg_hosts = list(all_hosts())
     except Exception:
@@ -136,7 +223,7 @@ def _is_split_public(top: str, owner: str | None, pub_cf: set[str], known_names:
     return o_clean not in (known_names or ())
 
 
-def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None) -> tuple[str, ...]:
+def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = None) -> tuple[str, ...]:
     """共享盘默认归入「公共」的一级目录名集合（唯一实现）：
     包含 PUBLIC_RES_DIRS（envs/datasets/weights）、DEFAULT_WORKER_HOME_DIR（labmon），
     以及当前配置共享盘主机与算力池直接位于共享盘根下一级的 worker_home 目录名。"""
@@ -160,7 +247,7 @@ def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None
     return tuple(dirs)
 
 
-def _worker_home_dirs(root: str | None = None, hosts: list[dict] | None = None, *,
+def _worker_home_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = None, *,
                       snap_wh_dirs: tuple[str, ...] | list[str] | set[str] | None = None,
                       public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> set[str]:
     """提取需要折叠脱敏的系统 worker_home 一级目录根集合（小写，唯一实现，#938）：
@@ -197,8 +284,8 @@ def _worker_home_dirs(root: str | None = None, hosts: list[dict] | None = None, 
     return out
 
 
-def _sanitize_public_owner(entry: dict, wh_dirs_cf: set[str],
-                           explicit_owners: dict[str, str] | None = None) -> dict | None:
+def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
+                           explicit_owners: dict[str, str] | None = None) -> DB.JsonRow | None:
     """将共享盘「公共」分组裁剪脱敏为普通用户只读投影（唯一实现，绝不原地修改共享快照，#938）：
     1. 排除 owners.json 在快照刷新前已改归他人或单独拆出的非公共目录；
     2. 系统 worker_home（labmon 及配置的一级 worker_home）折叠为单条一级汇总单位并剥离全部子路径与 top，防泄露主机名或他人项目标识；
@@ -233,11 +320,11 @@ def _sanitize_public_owner(entry: dict, wh_dirs_cf: set[str],
     }
 
     if isinstance(entry.get("units"), list):
-        kept_units: list[dict] = []
-        wh_groups: dict[str, list[dict]] = {}
+        kept_units: list[DB.JsonRow] = []
+        wh_groups: dict[str, list[DB.JsonRow]] = {}
         raw_pending = 0
-        raw_done_units: list[dict] = []
-        raw_all_units: list[dict] = []
+        raw_done_units: list[DB.JsonRow] = []
+        raw_all_units: list[DB.JsonRow] = []
         for u in entry["units"]:
             if not isinstance(u, dict):
                 continue
@@ -303,11 +390,11 @@ def _sanitize_public_owner(entry: dict, wh_dirs_cf: set[str],
     return out
 
 
-def _f(name: str):
+def _f(name: str) -> Path:
     return F.state_file("disk/" + name)
 
 
-def _rows(name: str) -> list[dict]:
+def _rows(name: str) -> list[DB.JsonRow]:
     """scans.jsonl、hours.jsonl：流式 iter_rows 读取，不把长保留期原始扫描行钉进 _ROWS_CACHE（#530）。"""
     return list(iter_rows(_f(name)))
 
@@ -357,7 +444,7 @@ def absorb(part: str, t: float) -> None:
     save_json(_f("state.json"), st)
 
 
-def _at(ser: list, t: float) -> float:
+def _at(ser: _Series, t: float) -> float:
     """[(t, b)] 按时刻排好：t 时的占用（两次之间线性插值，第一次以前按第一次，最后一次以后按最后一次）。"""
     k = bisect.bisect_left(ser, (t, -1))
     if k == 0:
@@ -368,8 +455,8 @@ def _at(ser: list, t: float) -> float:
     return b0 + (b1 - b0) * (t - t0) / (t1 - t0) if t1 > t0 else b1
 
 
-def _series() -> dict:
-    by: dict = {}
+def _series() -> dict[str, _Series]:
+    by: dict[str, _Series] = {}
     for r in iter_rows(_f("scans.jsonl")):
         by.setdefault(r["u"], []).append((r["t"], r["b"]))
     return {u: sorted(v) for u, v in by.items()}
@@ -380,12 +467,12 @@ def owners_sig() -> tuple[int, int, int] | None:
     return file_sig(_f("owners.json"))
 
 
-def settings() -> dict:
+def settings() -> DiskSettings:
     s = load_json(_f("owners.json"), {})
     return {"owners": s.get("owners") or {}, "limits": s.get("limits") or {}}
 
 
-def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None = None) -> str:
+def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | None = None) -> str:
     """解析账号在共享盘上对应的一级目录名（供 user_root_prefix 的 {disk_dir} 占位符使用，不新增扫盘或 SSH）：
     - 候选来源：① owners.json 中归属等于 person（若有）或 user（不分大小写）的一级目录名；
       ② 全局快照 disk.owners 中非公共且 name 匹配 person（或 user，不分大小写）条目的 dirs；
@@ -397,7 +484,7 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
     p_low = p_clean.lower()
     want_owners = {x for x in (p_low, u_low) if x}
 
-    def _valid_seg(seg) -> str | None:
+    def _valid_seg(seg: object) -> str | None:
         if not isinstance(seg, str):
             return None
         s = seg.strip()
@@ -408,7 +495,7 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
     cands: list[str] = []
     seen: set[str] = set()
 
-    def _add(seg) -> None:
+    def _add(seg: object) -> None:
         s = _valid_seg(seg)
         if s and s not in seen:
             seen.add(s)
@@ -475,14 +562,14 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
     return sorted(cands)[0]
 
 
-def set_owner(top: str, owner: str | None) -> dict:
+def set_owner(top: str, owner: str | None) -> DiskSettings:
     """一级目录归给谁（人名、「公共」或目录名本身以拆出独立目录）；owner 为空就回到缺省（默认公共目录归「公共」，其余与名字对得上的人，否则目录名本身）。"""
     top = (top or "").strip().strip("/")
     if not top or "/" in top:
         raise ValueError(f"要写共享盘根下的一级目录名：{top or '（空）'}")
     s = settings()
     was = s["owners"].get(top)
-    s["owners"].pop(top, None) if not (owner or "").strip() else s["owners"].__setitem__(top, owner.strip())
+    s["owners"].pop(top, None) if not (owner or "").strip() else s["owners"].__setitem__(top, cast(str, owner).strip())
     save_json(_f("owners.json"), s)
     now = s["owners"].get(top)
     if now != was:
@@ -490,7 +577,7 @@ def set_owner(top: str, owner: str | None) -> dict:
     return s
 
 
-def set_limit(name: str, gb) -> dict:
+def set_limit(name: str, gb: str | float | None) -> DiskSettings:
     """这人的提醒线（GiB）：超过时标红、记事件，并定向提醒本人非管理员账号（带冷却去重，#489）；gb 为空就去掉。"""
     s = settings()
     was = s["limits"].get(name)
@@ -502,7 +589,7 @@ def set_limit(name: str, gb) -> dict:
     return s
 
 
-def _names(cfg: dict | None) -> list[str]:
+def _names(cfg: DB.JsonRow | None) -> list[str]:
     """人员名单里的名字（一级目录名与它不分大小写对上就归这人）。"""
     names = set(F.registered_people()) | {s["holder"] for s in (cfg or {}).get("servers", [])}
     names.update(F.host_holder(h, cfg) for h in all_hosts() if h.get("platform_job"))
@@ -510,7 +597,7 @@ def _names(cfg: dict | None) -> list[str]:
     return sorted(names - {None})
 
 
-def owner_of(top: str, owners: dict, names: list[str],
+def owner_of(top: str, owners: dict[str, str], names: list[str],
              public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> str:
     if top in owners:
         return owners[top]
@@ -522,7 +609,7 @@ def owner_of(top: str, owners: dict, names: list[str],
     return {n.lower(): n for n in names}.get(top.lower(), top)
 
 
-def whose(cfg: dict | None, hosts: list[dict]):
+def whose(cfg: DB.JsonRow | None, hosts: list[DB.JsonRow]) -> Callable[[Iterable[str | None]], str | None]:
     """按路径归人的函数（组内服务器的 GPU 负载用）：依次看给的工作目录与命令行，第一个落在共享盘一级目录下、
     且这个目录归到名单里的人的，就是这人；都对不上返回 None。hosts：主机清单里的主机（取共享盘挂载点）。"""
     root = next((h["shared"][0] for h in hosts if h.get("shared")), None)
@@ -532,7 +619,7 @@ def whose(cfg: dict | None, hosts: list[dict]):
     pub_dirs = default_public_dirs(root, hosts)
     pat = re.compile(re.escape(root.rstrip("/")) + r"/([^/\s'\"]+)")
 
-    def f(texts: list[str | None]) -> str | None:
+    def f(texts: Iterable[str | None]) -> str | None:
         for x in texts:
             for top in pat.findall(x or ""):
                 o = owner_of(top, owners, names, pub_dirs)
@@ -542,12 +629,12 @@ def whose(cfg: dict | None, hosts: list[dict]):
     return f
 
 
-def _is_local_host(e: dict | None, hcfg: dict | None = None) -> bool:
+def _is_local_host(e: DB.JsonRow | None, hcfg: DB.JsonRow | None = None) -> bool:
     """按唯一能力模型判定主机是否使用常驻本机工作盘（home[0] == 'local'，配置态与快照态合并兜底）。"""
     return (bool(e) and CP.caps_of_entry(e).home[0] == "local") or (bool(hcfg) and CP.host_caps(hcfg).home[0] == "local")
 
 
-def _is_shared_host(e: dict | None, hcfg: dict | None = None) -> bool:
+def _is_shared_host(e: DB.JsonRow | None, hcfg: DB.JsonRow | None = None) -> bool:
     """按唯一能力模型判定主机是否挂载共享集群盘（仅 home[0] == 'shared'，同时排除独立本机盘与临时实例盘，#739）。"""
     if e and CP.caps_of_entry(e).home[0] != "shared":
         return False
@@ -556,15 +643,15 @@ def _is_shared_host(e: dict | None, hcfg: dict | None = None) -> bool:
     return bool(e or hcfg)
 
 
-def _shared_hosts(hosts: list[dict], hc: dict | None = None) -> list[dict]:
+def _shared_hosts(hosts: list[DB.JsonRow], hc: dict[str, DB.JsonRow] | None = None) -> list[DB.JsonRow]:
     """筛出共享集群盘主机，防止独立本机盘与临时实例盘混入集群「共享盘」容量与历史曲线。"""
     hc = {h["id"]: h for h in active_hosts()} if hc is None else hc
     return [e for e in hosts if _is_shared_host(e, hc.get(e.get("id")))]
 
 
-def _df(hosts: list[dict], ix: dict) -> dict | None:
+def _df(hosts: list[DB.JsonRow], ix: DB.JsonRow) -> _Capacity | None:
     """总量与剩余（字节）：最新的一台非独立自用主机读的 statvfs；都没有就用索引里扫描者记的。"""
-    best = None
+    best: _Capacity | None = None
     for e in _shared_hosts(hosts):
         st = e.get("status") or {}
         d = next(iter((st.get("info") or {}).get("disk") or []), None)
@@ -573,7 +660,7 @@ def _df(hosts: list[dict], ix: dict) -> dict | None:
     return best or ix.get("df")
 
 
-def _eta(rows: list[dict], df: dict, since: float) -> float | None:
+def _eta(rows: list[DB.JsonRow], df: _Capacity, since: float) -> float | None:
     """按 since 以来 df 已用的增长速度（最小二乘斜率），剩余还够几天；不涨就是 None。"""
     pts = [(r["t"] / 86400, r["used"]) for r in rows if r["t"] >= since] + [(df["t"] / 86400, df["used"])]
     if len(pts) < 6 or pts[-1][0] - pts[0][0] < 0.25:
@@ -583,7 +670,7 @@ def _eta(rows: list[dict], df: dict, since: float) -> float | None:
     return round(df["free"] / slope, 1) if slope > 0.05 * GIB else None
 
 
-def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
+def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity) -> tuple[object, ...]:
     """构造 disk.view() 轻量聚合缓存的版本签名，覆盖全部输入文件与宿主参数（#530）。"""
     sh = _shared_hosts(hosts)
     dc = cfg.get("disk") or {}
@@ -625,15 +712,15 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
     )
 
 
-def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict, persist_hours: bool) -> dict:
+def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.JsonRow, df: _Capacity, persist_hours: bool) -> DB.JsonRow:
     """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     pub_dirs = default_public_dirs(root, hosts)
     wh_dirs = sorted(_worker_home_dirs(root, hosts))
     ser, now = _series(), t
     by: dict = {}
-    grow: dict = {}                                # 各单位近 24 小时、7 天的增量（按人与按项目共用）
-    dead: dict = {}                                # 删掉的单位：最后一次是 0，增量里算负的
+    grow: dict[str, tuple[float, ...]] = {}                                # 各单位近 24 小时、7 天的增量（按人与按项目共用）
+    dead: dict[str, tuple[float, float]] = {}                                # 删掉的单位：最后一次是 0，增量里算负的
     for u, r in units.items():
         rel = u[len(root):].lstrip("/") if u.startswith(root) else u
         top = rel.split("/", 1)[0] or "."
@@ -674,7 +761,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
     scanned = sum(o["b"] for o in out)
     dc = cfg.get("disk") or {}
     scan = next((e["status"]["disk"] for e in _shared_hosts(hosts) if ((e.get("status") or {}).get("disk") or {}).get("mine")), None) or {}   # 拿着租约在扫的那台
-    v = {"root": root, "scanner": ix.get("host"), "at": ix.get("t"), "df": df, "owners": out,
+    v: DB.JsonRow = {"root": root, "scanner": ix.get("host"), "at": ix.get("t"), "df": df, "owners": out,
          "eta": _eta(hrs, df, t - 86400), "eta7": _eta(hrs, df, t - 7 * 86400),
          "units": len(units), "pending": sum(o["pending"] for o in out), "unscanned": max(0, df["used"] - scanned),
          "d24": sum(g[0] for g in grow.values()) + sum(g[0] for g in dead.values()),
@@ -688,7 +775,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
     return v
 
 
-def view(hosts: list[dict], t: float | None = None, cfg: dict | None = None) -> dict | None:
+def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None) -> DB.JsonRow | None:
     """只读共享盘聚合视图（无副作用）：按逻辑键（状态目录）+ 输入文件 file_sig 缓存轻量聚合结果 dict，返回深拷贝防调用方污染（#530）。"""
     t = time.time() if t is None else t
     cfg = cfg if cfg is not None else (F.conf() or {})
@@ -715,8 +802,8 @@ def view(hosts: list[dict], t: float | None = None, cfg: dict | None = None) -> 
     return copy.deepcopy(v)
 
 
-def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
-           per_user: dict[str, list[str]] | None = None) -> tuple[dict | None, list[str]]:
+def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
+           per_user: dict[str, list[str]] | None = None) -> tuple[DB.JsonRow | None, list[str]]:
     """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
     per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
@@ -738,7 +825,8 @@ def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
     return v, msgs
 
 
-def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: float, v: dict) -> dict | None:
+def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, _Series], grow: dict[str, tuple[float, ...]],
+          gone: dict[str, tuple[float, float]], t: float, v: DB.JsonRow) -> DB.JsonRow | None:
     """自己的目录（自用主机的 data_root）下各单位，按 worker 记的项目目录（状态的 storage.projects）分到项目：主机页的共享盘条、项目页的占用。
     dirs 每项带近 24 小时、7 天的增量（grow）；projects 是各项目的合计（含删掉的单位 gone）、还没扫到的单位数、涨得快不快（_burst），
     以及近来结束的任务的写入量（_job_writes），#53。worker 把登记了清单的项目根拆开扫（Disk.want），项目根下的一级目录各是一个单位。"""
@@ -747,10 +835,10 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
     base = next((hc[e["id"]]["data_root"].rstrip("/") for e in sh if e["id"] in hc), None)
     if not base:
         return None
-    projects: dict = {}
+    projects: dict[str, str] = {}
     for e in sh:
         projects.update(((e.get("status") or {}).get("storage") or {}).get("projects") or {})
-    roots: dict = {}
+    roots: dict[str, set[str]] = {}
     for d, p in projects.items():
         roots.setdefault(p, set()).add(d.rstrip("/"))
     of = lambda u: next((p for d, p in projects.items() if u == d.rstrip("/") or u.startswith(d.rstrip("/") + "/")), None)   # noqa: E731
@@ -787,12 +875,12 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
     return {"base": base, "dirs": sorted(dirs, key=lambda x: -x["b"]), "projects": out}
 
 
-def _burst(d24: float, v: dict) -> bool:
+def _burst(d24: float, v: DB.JsonRow) -> bool:
     """近 24 小时涨得太快（按人的 burst: 与按项目的 disk: 告警同一条线）：超过 burst_gb，且超过剩余的 BURST_FREE。"""
     return d24 > v["burst_gb"] * GIB and d24 > BURST_FREE * v["df"]["free"]
 
 
-def _write(sers: list, s: float, e: float, live=()) -> tuple:
+def _write(sers: Sequence[tuple[str, _Series]], s: float, e: float, live: Container[str] = ()) -> _WriteResult:
     """[s, e] 这段时间项目目录的净增：每个单位取开跑前最后一次扫描到结束后第一次扫描之差，加起来。
     开跑前还没有的单位只在它从 0 算起（看板记了新建，absorb 的 born）时按 0 起算；拆出来的、结束以后才建的算不了，跳过；
     结束以后还没重扫的记进 pend（最后一次是 0 的只有已不在索引里（不在 live）才算删掉了、之后一直是 0）。返回 (净增, [(单位, 增量)], 最早用到的扫描时刻, 最晚的, pend, 用到的那组扫描)。时刻都是 worker 写的（索引与用量行同一口径）。"""
@@ -821,7 +909,8 @@ def _write(sers: list, s: float, e: float, live=()) -> tuple:
     return tot, parts, lo, hi, pend, tuple(sorted(used))
 
 
-def _job_writes(p: str, roots: list[str], ser: dict, units: dict, rows: list[dict], running: list, t: float, big_gb: float) -> list[dict]:
+def _job_writes(p: str, roots: list[str], ser: dict[str, _Series], units: Container[str], rows: list[DB.JsonRow],
+                running: Sequence[_Running], t: float, big_gb: float) -> list[DB.JsonRow]:
     """项目 p 近 JOBS_S 内结束的任务各写了多少（_write：项目根下各单位开跑前与跑完那次重扫之差；worker 在任务跑完时提前重扫，Worker.disk_ends）。
     rows 是工作台存的用量记录（_keep_usage 的行加 host），running 是各主机在跑的 (主机, 项目, 任务, 开跑)。
     同一段时间本项目别的任务写的也在里面，with 记同期还有几个本项目任务（用量记录与在跑的）。还有单位没重扫的标 pending，等满 JOB_WAIT_S 就按已有的算；
@@ -846,11 +935,11 @@ def _job_writes(p: str, roots: list[str], ser: dict, units: dict, rows: list[dic
     return sorted(out, key=lambda x: -x["t1"])[:30]
 
 
-def _alerts(v: dict, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
+def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
     """快满、某人暴涨弹管理员通知；超过提醒线记事件。burst:<人> 与 over:<人> 首次触发时经 users.person_notify_accounts 定向提醒本人非管理员账号
     （带 USER_ALERT_COOL_S 冷却防阈值边界抖动轰炸，同一人不重复，#489）。都记进组内事件，同一件事恢复以前不重报。v["alerts"] 是此刻还成立的。"""
     df, free = v["df"], v["df"]["free"]
-    cur = {}
+    cur: dict[str, tuple[str, bool]] = {}
     if free < v["warn_gb"] * GIB:
         cur["low"] = (f"共享盘告急：只剩 {free / GIB:.0f} GiB（低于 {v['warn_gb']} GiB）", True)
     if v["eta"] is not None and v["eta"] < v["soon_days"] and free < SOON_FREE * df["total"]:
@@ -892,7 +981,7 @@ def _alerts(v: dict, t: float, per_user: dict[str, list[str]] | None = None) -> 
     return [m for k, (m, n) in cur.items() if n and k not in was]
 
 
-def host_work_disk(e: dict, hcfg: dict | None = None, t: float | None = None) -> dict | None:
+def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | None = None) -> WorkDisk | None:
     """独立主机本地工作盘汇总（唯一实现，overview._annotate、disk.project_storage、页面与 labmon disk 共用，#114）：
     区分共享盘与独立机本地工作盘；计算各项目占用、公共目录占用、磁盘闸门与 14 天闲置可回收候选（>= 1 GiB 且无活跃队列），绝不自动删 projects/ 产物。"""
     if not _is_local_host(e, hcfg):
@@ -915,8 +1004,8 @@ def host_work_disk(e: dict, hcfg: dict | None = None, t: float | None = None) ->
     quota_gb = (hcfg or {}).get("disk_quota_gb") if hcfg and hcfg.get("disk_quota_gb") is not None else e.get("disk_quota_gb")
     active_p = {j.get("project") for k in ("running", "waiting") for j in st.get(k) or [] if j.get("project")}
     active_p.update(q.get("project") for q in st.get("queues") or [] if q.get("project") and not q.get("empty") and not q.get("sleeping"))
-    projects = {}
-    reclaimable = []
+    projects: dict[str, _WorkProject] = {}
+    reclaimable: list[_Reclaimable] = []
     wprojs = wk.get("projects") or {}
     # 从 storage.projects（{物理路径: 项目 id}）建反向索引，避免仅凭项目 ID 猜测目录名
     reg_dir_by_pid = {}
@@ -957,7 +1046,7 @@ def host_work_disk(e: dict, hcfg: dict | None = None, t: float | None = None) ->
         }
     reclaimable.sort(key=lambda x: -x["b"])
     common = wk.get("common") or {}
-    dirs = [
+    dirs: list[DB.JsonRow] = [
         {"u": v["dir"], "name": pid, "p": pid, "b": v["b"], "d24": v["d24"], "m": v["m"]}
         for pid, v in projects.items() if v["b"] > 0
     ] + [
@@ -980,7 +1069,7 @@ def host_work_disk(e: dict, hcfg: dict | None = None, t: float | None = None) ->
     }
 
 
-def project_storage(pid: str, snap: dict | None = None) -> dict:
+def project_storage(pid: str, snap: DB.JsonRow | None = None) -> ProjectStorage:
     """项目 pid 的存储（项目快照的 storage：项目页「本项目占用」、labmon disk 读它，#53；字段见 docs/schema.md）。都是字节与 epoch 秒：
     共享盘上的项目根 roots、合计 b、近 24 小时 d24 与 7 天 d7（含删掉的）、还没扫到的单位数 pending、涨得快不快 burst（disk: 告警），
     项目根下各一级目录 dirs（name 是相对项目根的路径：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录）、删掉的 gone、
@@ -995,7 +1084,7 @@ def project_storage(pid: str, snap: dict | None = None) -> dict:
     dirs = [{"path": d["u"], "name": rel(d["u"]), **{k: d.get(k) for k in ("b", "d24", "d7", "n", "m", "t", "top")}}
             for d in ours.get("dirs") or [] if d["p"] == pid]
     local = {h["id"]: loc for h in (snap or {}).get("hosts") or [] for loc in [(((h.get("status") or {}).get("storage") or {}).get("local") or {}).get(pid)] if loc}
-    standalone = {}
+    standalone: dict[str, DB.JsonRow] = {}
     hc = {h["id"]: h for h in active_hosts()}
     t = (snap or {}).get("generated") or time.time()
     for h in (snap or {}).get("hosts") or []:
@@ -1036,7 +1125,7 @@ VIEW_DISK = ("root", "df", "eta", "eta7", "hist", "warn_gb", "soon_days", "burst
 VIEW_DISK_ALERTS = ("low", "soon")
 
 
-def _merge_owner_entries(entries: list[dict], display_name: str) -> dict:
+def _merge_owner_entries(entries: list[DB.JsonRow], display_name: str) -> DB.JsonRow:
     """将归属同一用户的多个 owners 条目（如 fleet_person 目录与账号同名目录）合并为单条汇总（返回新对象，绝不原地修改共享快照）。"""
     if len(entries) == 1:
         e0 = dict(entries[0])
@@ -1086,7 +1175,7 @@ def _merge_owner_entries(entries: list[dict], display_name: str) -> dict:
     return out
 
 
-def person_storage(person: str | None, snap: dict | None = None, *, user: str | None = None) -> dict | None:
+def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: str | None = None) -> DB.JsonRow | None:
     """共享盘按人投影（#211、#549、#938，users.view / users.view_disk 与 api.my_disk 共用唯一实现）：
     保留总盘白名单字段（VIEW_DISK）与总盘告警（low、soon），本人名下 owners 条目、本人颜色与本人告警（burst:<人>、over:<人>），
     并按严格白名单额外投影唯一公共分组（o.get("public") is True 且归属 PUBLIC，经 _sanitize_public_owner 脱敏：
@@ -1146,8 +1235,8 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
             return cur_own == PUBLIC or cur_own.casefold() not in want_cf
         return seg.casefold() in pub_cf
 
-    by_person: list[dict] = []
-    by_user: list[dict] = []
+    by_person: list[DB.JsonRow] = []
+    by_user: list[DB.JsonRow] = []
     pub_entry: dict | None = None
     for o in dk.get("owners") or []:
         if not isinstance(o, dict) or not isinstance(o.get("name"), str):
@@ -1184,7 +1273,7 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
     names = {o["name"] for o in mine}
     if p_clean:
         names.add(p_clean)
-    owners_out: list[dict] = []
+    owners_out: list[DB.JsonRow] = []
     if mine:
         display = by_person[0]["name"] if by_person else mine[0]["name"]
         d["person"] = display

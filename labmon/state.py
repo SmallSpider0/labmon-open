@@ -13,20 +13,26 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator
 import json
 import os
 import secrets
 import sys
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, OrderedDict as OrderedDictType, Tuple, Union
 
 from .worker.pure import file_sig, parse_jsonl as parse_rows, read_jsonl_from as _read_jsonl_from  # noqa: F401 — 与 worker 共用唯一实现
+
+# JSONL 各类事件与快照字段由调用方定义。类型别名在远端 3.8 导入时也会求值。
+_JsonRow = Dict[str, Any]
+_FileSig = Tuple[int, int, int]
+_Rows = Tuple[_JsonRow, ...]
+_RowCache = Tuple[_FileSig, int, _Rows, _Rows]
 
 _SNAP_CACHE_LOCK = threading.Lock()
 _SNAP_CACHE_MAX = 16
 # path -> (sig, parsed_dict)
-_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
+_SNAP_CACHE: OrderedDictType[str, Tuple[_FileSig, _JsonRow]] = OrderedDict()
 
 _ROWS_CACHE_LOCK = threading.Lock()
 _ROWS_CACHE_MAX = 48
@@ -34,7 +40,7 @@ _ROWS_CACHE_MAX_BYTES = 16 * 1024 * 1024     # _ROWS_CACHE 原始文件总字节
 _TAIL_CHUNK_BYTES = 64 * 1024                # read_rows_since 逆向按块扫描块大小（64 KiB，#530）
 # path -> (sig, offset, base_rows, all_rows)
 # offset 恒落在最后一个 b"\n" 之后（或 0），base_rows 为 [0, offset) 完整行，all_rows 另含末尾未换行残片（若有）
-_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
+_ROWS_CACHE: OrderedDictType[str, _RowCache] = OrderedDict()
 
 
 def state_root() -> Path:
@@ -46,7 +52,7 @@ def state_dir() -> Path:
     return state_root() / "overview"
 
 
-def load_json(path: Path, default):
+def load_json(path: Path, default: object) -> Any:
     """读状态文件；没有或坏了返回 default。"""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -54,7 +60,7 @@ def load_json(path: Path, default):
         return default
 
 
-def cached_json(path: Path, default=None):
+def cached_json(path: Path, default: Optional[_JsonRow] = None) -> Optional[_JsonRow]:
     """按完整路径与 file_sig 做进程内只读缓存的 JSON 字典读取（全局快照 snapshot() 与项目快照 Project.snapshot() 共用，#526）。
     返回顶层浅拷贝防止调用方顶层赋值污染缓存；文件不存在、损坏或顶层非 dict 时返回 default（且不缓存）。"""
     key = str(path)
@@ -80,14 +86,14 @@ def cached_json(path: Path, default=None):
     return dict(raw)
 
 
-def snapshot() -> dict:
+def snapshot() -> _JsonRow:
     """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。
     按完整路径与 file_sig 做进程内只读缓存，返回顶层浅拷贝防止 live_snapshot() 等调用方顶层赋值污染缓存。"""
     got = cached_json(state_dir() / "snapshot.json", None)
     return got if isinstance(got, dict) else {}
 
 
-def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None:
+def write_atomic(path: Path, text: Union[str, bytes, bytearray], mode: Optional[int] = None) -> None:
     """整文件覆盖写（状态文件、JSONL 修剪、主机清单、页面、头像等二进制文件）：先写临时文件再改名，读的一方不会读到半截，
     进程被杀在半途也不会丢整个文件。目录没有就建。mode：临时文件一建出来就是这个权限（账号文件 users.json、头像写 0o600，
     不先以缺省权限落盘再改）。临时文件名带随机串、以点开头：不占同目录里别的文件的名字（推上来的 done_when 文件可以叫 x.tmp，#161），
@@ -110,12 +116,12 @@ def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None
     os.replace(tmp, path)
 
 
-def save_json(path: Path, obj) -> None:
+def save_json(path: Path, obj: object) -> None:
     """写状态文件（紧凑 JSON + 原子写入，见 write_atomic）。"""
     write_atomic(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
 
-_LOCKS: dict[str, threading.Lock] = {}          # 续写 JSONL 的进程内锁，按路径（看板的几个线程会同时记事件）
+_LOCKS: Dict[str, threading.Lock] = {}          # 续写 JSONL 的进程内锁，按路径（看板的几个线程会同时记事件）
 _LOCKS_GUARD = threading.Lock()
 
 
@@ -124,11 +130,11 @@ def _lock(path: Path) -> threading.Lock:
         return _LOCKS.setdefault(str(path), threading.Lock())
 
 
-def load_rows(path: Path) -> list[dict]:
+def load_rows(path: Path) -> List[_JsonRow]:
     return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
-def iter_rows(path: Path) -> Iterator[dict]:
+def iter_rows(path: Path) -> Iterator[_JsonRow]:
     """流式逐行读取 JSONL（唯一实现，不驻留内存，跳过坏行，与 parse_rows 行为一致，#530）。"""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -141,14 +147,14 @@ def iter_rows(path: Path) -> Iterator[dict]:
         return
 
 
-def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> list[dict]:
+def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> List[_JsonRow]:
     """仅适用于按 ts_key 基本单调追加的 JSONL 尾部窗口读取（唯一实现，#530）：
     - 小文件（<= 64 KiB）直接顺读；
     - 大文件从末尾按 64 KiB 块字节级逆向扫描，按 b"\\n" 对齐拼接跨块残片（不切断多字节 UTF-8 与半行），
       遇到有效数值时间戳 < since - slack 后停止继续往前读块；
     - 最终仅返回 ts_key >= since 的字典行，并严格保持文件中的正序；坏行与非字典行安全跳过。
     注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停。"""
-    def _row_ts(r) -> float | None:
+    def _row_ts(r: object) -> Optional[float]:
         if not isinstance(r, dict):
             return None
         v = r.get(ts_key)
@@ -163,7 +169,7 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
                 return []
             if size <= _TAIL_CHUNK_BYTES:
                 data = fh.read()
-                out: list[dict] = []
+                out: List[_JsonRow] = []
                 for r in parse_rows(data.decode("utf-8", errors="replace")):
                     if not isinstance(r, dict):
                         continue
@@ -174,7 +180,7 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
             cutoff_stop = since - slack
             pos = size
             carry = b""
-            blocks: list[list[dict]] = []
+            blocks: List[List[_JsonRow]] = []
             while pos > 0:
                 start = max(0, pos - _TAIL_CHUNK_BYTES)
                 fh.seek(start)
@@ -192,7 +198,7 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
                     chunk = buf
                 if not chunk:
                     continue
-                block: list[dict] = []
+                block: List[_JsonRow] = []
                 hit_older = False
                 for raw_line in chunk.split(b"\n"):
                     if not raw_line:
@@ -220,7 +226,7 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
     return out
 
 
-def _intern_rows(rows: list) -> tuple[dict, ...]:
+def _intern_rows(rows: List[_JsonRow]) -> _Rows:
     """对进入 _ROWS_CACHE 的字典行顶层字符串键做 sys.intern()，减少大量重复字段名对象开销（#530）。"""
     return tuple(
         {sys.intern(k) if isinstance(k, str) else k: v for k, v in r.items()}
@@ -229,7 +235,7 @@ def _intern_rows(rows: list) -> tuple[dict, ...]:
     )
 
 
-def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...], tuple[dict, ...]]:
+def _parse_jsonl_chunk(chunk: bytes, offset: int) -> Tuple[int, _Rows, _Rows]:
     """解析从字节偏移 offset 起读到的 JSONL 块，返回 (new_offset, complete_rows, tail_rows)。
     半行保护：若尾部不以 b"\\n" 结尾，new_offset 仅推进到最后一个 b"\\n" 之后，绝不越过半行；
     末尾残片仅临时解析进 tail_rows 参与本次返回，下轮追读仍从 new_offset 重读。"""
@@ -248,7 +254,7 @@ def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...]
     return new_offset, complete, tail
 
 
-def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
+def cached_rows_state(path: Path) -> Tuple[Optional[_FileSig], _Rows, _Rows, bool]:
     """JSONL 增量追读缓存唯一实现（#509/#518）：按路径与 file_sig 缓存已解析行，同 inode 尾部追加时经 seek(offset) 增量追读。
     返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。
     注意：返回元组中的字典为只读共享视图，调用方绝不可原地修改。"""
@@ -273,6 +279,8 @@ def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[di
         and hit[1] <= sig[2]
     )
     if can_inc:
+        if TYPE_CHECKING:
+            assert hit is not None
         sig_now, chunk, stable = _read_jsonl_from(path, hit[1], expect_ino=hit[0][0])
         if sig_now is None:
             with _ROWS_CACHE_LOCK:
@@ -309,13 +317,13 @@ def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[di
     return sig_now, new_base, new_all, cacheable
 
 
-def cached_rows(path: Path) -> tuple[dict, ...]:
+def cached_rows(path: Path) -> _Rows:
     """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、支持尾部增量追读、文件改写/替换/删除立即失效）。
     返回只读元组，调用方不得原地修改其中元素。"""
     return cached_rows_state(path)[2]
 
 
-def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
+def append_rows(path: Path, rows: List[_JsonRow], keep: Optional[float] = None, t: float = 0, slack: float = 86400) -> None:
     """批量续写多行；rows 为空时直接返回。文件末尾有写到一半的半行时先补换行，半行留作坏行（读时跳过、整理时丢掉）。
     keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
     同一文件的续写与整理在进程内按路径互斥：整理是“读全文 → 修剪 → 覆盖”，不锁的话别的线程同时追加的行会丢。"""
@@ -340,6 +348,6 @@ def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: floa
             write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept))
 
 
-def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
+def append_row(path: Path, row: _JsonRow, keep: Optional[float] = None, t: float = 0, slack: float = 86400) -> None:
     """续写一行（委托 append_rows）。"""
     append_rows(path, [row], keep=keep, t=t, slack=slack)

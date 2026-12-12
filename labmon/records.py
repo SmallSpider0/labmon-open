@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 import json
 import math
 import re
 import threading
 import time
+import typing
 import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Optional, Pattern, Protocol, TypedDict, cast
 
 from . import store as DB
 from .state import (
@@ -21,7 +25,38 @@ from .state import (
 )
 
 
-def _copy_event(e: dict) -> dict:
+_Event = DB.JsonRow
+_See = Callable[[_Event], bool]
+
+
+class _ProjectedFilter(Protocol):
+    """带投影字段的可见性筛选器，只有这一类筛选器可以复用增量计数。"""
+    fields: tuple[str, ...]
+
+    def __call__(self, event: _Event, /) -> bool: ...
+
+
+# issue_watch 也在 3.8 导入本模块，新版 typing 符号只用于延迟求值的注解。
+class _ScanRange(TypedDict):
+    after: int
+    upto: int
+    day: typing.NotRequired[int]
+
+
+class _ReportHeader(TypedDict):
+    report_id: str
+    reporter: str
+    t: float
+    status: str
+
+
+class _AdvanceResult(TypedDict):
+    advanced: list[str]
+    pending: int
+    stale: int
+
+
+def _copy_event(e: _Event) -> _Event:
     """浅拷贝事件字典（同时拷贝嵌套的 triage 字典与 hosts 列表），防止调用方原地修改。"""
     out = dict(e)
     if isinstance(out.get("triage"), dict):
@@ -87,7 +122,7 @@ EVENT_KINDS = {
 RAW_DETAIL_KINDS = frozenset({"relaunch"})
 
 
-def log_events(evs: list[dict], t: float | None = None, *,
+def log_events(evs: list[_Event], t: float | None = None, *,
                kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None) -> None:
     """记一条或几条记录（自用主机、组内服务器、平台操作、配置改动都记入 SQLite events 表，保留一年）。
     每条 {"kind", "msg"}，可带 "host"（主机或服务器 id）、"hosts"（一次动了几台）、"who"（与哪个人有关）、"detail"（细节，页面上写在正文下面）；
@@ -148,7 +183,7 @@ def report(name: str, title: str, evidence: str, project: str | None, host: str 
     return rid
 
 
-def _triage_event(rid: str, reporter, status: str, by: str, note: str | None, issue: int | None) -> dict:
+def _triage_event(rid: str, reporter: str | None, status: str, by: str, note: str | None, issue: int | None) -> _Event:
     """一条 report_triage 审计事件（triage_report 与 advance_reports 共用）。"""
     parts = [f"{rid} · {by} 标为{REPORT_TRIAGE_LABELS[status]}"]
     if issue is not None:
@@ -159,7 +194,7 @@ def _triage_event(rid: str, reporter, status: str, by: str, note: str | None, is
             "status": status, "note": note, "issue": issue, "by": by, "msg": "".join(parts)}
 
 
-def triage_report(report_ids: str | list[str], status: str, *, by: str, note: str | None = None, issue: int | None = None) -> dict:
+def triage_report(report_ids: str | list[str], status: str, *, by: str, note: str | None = None, issue: int | None = None) -> _Event:
     """管理员标定问题报告的处置回执状态（#379；#657 起一次可标多份，最多 REPORT_BATCH）：仅主节点可写（lease.need），
     在 _REPORT_LOCK 内先核对每份报告都在（缺一份抛 LookupError、一份不写），再各追加一条 kind=report_triage 审计事件，返回最新回执对象。"""
     from . import lease as LS
@@ -174,9 +209,12 @@ def triage_report(report_ids: str | list[str], status: str, *, by: str, note: st
         missing = [rid for rid, o in origs.items() if o is None]
         if missing:
             raise LookupError(f"找不到问题报告 {'、'.join(missing)}")
+        if TYPE_CHECKING:
+            # missing 已排除所有空值，保持原字典与报告顺序。
+            origs = cast(dict[str, _Event], origs)
         t = time.time()
         log_events([_triage_event(rid, o.get("reporter"), status, by, note, issue) for rid, o in origs.items()], t)
-    out: dict = {"status": status, "by": by, "t": round(t)}
+    out: _Event = {"status": status, "by": by, "t": round(t)}
     if note:
         out["note"] = note
     if issue is not None:
@@ -184,12 +222,12 @@ def triage_report(report_ids: str | list[str], status: str, *, by: str, note: st
     return out
 
 
-def _report_title(e: dict) -> str:
+def _report_title(e: _Event) -> str:
     """报告的一句话现象（report 写的 msg 是「<编号> · <报告人>：<现象>」）。"""
     return (e.get("msg") or "").partition("：")[2].strip() or e.get("report_id") or ""
 
 
-def advance_reports(to: str, *, by: str, issues=None, before: float | None = None, t: float | None = None) -> dict:
+def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = None, before: float | None = None, t: float | None = None) -> _AdvanceResult:
     """问题报告回执的自动推进（#657，唯一实现），只往前推、不回退，重复调用不重复写；仅主节点（lease.need）。
     - to="fixed"：最新回执在 REPORT_FIXED_FROM、关联单号在 issues（已关闭且为 completed 的公开单号）里的推进为已修复
       （总控等待经 POST /api/report/fixed；匹配只在看板里做，调用方拿不到报告编号）；
@@ -210,7 +248,7 @@ def advance_reports(to: str, *, by: str, issues=None, before: float | None = Non
         if to == "fixed":
             hit = [rid for rid, tr in latest.items() if tr["status"] in REPORT_FIXED_FROM and tr.get("issue") in want]
         else:
-            hit = [rid for rid, tr in latest.items() if tr["status"] == "fixed" and (tr.get("t") or 0) <= before]
+            hit = [rid for rid, tr in latest.items() if tr["status"] == "fixed" and (tr.get("t") or 0) <= cast(float, before)]
         origs = {rid: o for rid in hit if (o := DB.find_report(rid)) is not None}    # 报告本身过了保留期的不再推进
         log_events([_triage_event(rid, o.get("reporter"), to, by, note, latest[rid].get("issue")) for rid, o in origs.items()], now)
     if to == "deployed" and origs:
@@ -219,7 +257,7 @@ def advance_reports(to: str, *, by: str, issues=None, before: float | None = Non
     return {"advanced": list(origs), "pending": len(pend), "stale": sum(now - x > REPORT_STALE_S for x in pend)}
 
 
-def _tell_deployed(origs: dict[str, dict], latest: dict[str, dict]) -> None:
+def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
     """已部署的报告告诉报告人：项目还登记着的经 tell 给实验会话，报告人本人经个人推送（推送失败只记日志，不影响状态）。"""
     from . import projects as PJ
     from .service import notify
@@ -239,12 +277,12 @@ def _tell_deployed(origs: dict[str, dict], latest: dict[str, dict]) -> None:
         notify([f"问题报告已部署：{'；'.join(lines)}"], to=[name], cat="project_alert")
 
 
-def _collect_triage(events) -> dict[str, dict]:
+def _collect_triage(events: Iterable[_Event]) -> dict[str, _Event]:
     """提取 events 中每条 report_id 最新的 report_triage 回执映射（唯一实现，供 store.latest_report_triage 复用）。"""
-    latest: dict[str, dict] = {}
+    latest: dict[str, _Event] = {}
     for e in events:
         if e.get("kind") == "report_triage" and e.get("report_id") and e.get("status") in REPORT_TRIAGE_LABELS:
-            tr: dict = {"status": e["status"], "by": e.get("by"), "t": e.get("t")}
+            tr: _Event = {"status": e["status"], "by": e.get("by"), "t": e.get("t")}
             if e.get("note"):
                 tr["note"] = e["note"]
             if e.get("issue") is not None:
@@ -253,9 +291,9 @@ def _collect_triage(events) -> dict[str, dict]:
     return latest
 
 
-def report_headers() -> list[dict]:
+def report_headers() -> list[_ReportHeader]:
     """等待只读报告编号、报告人、提交时间和无敏感信息的处置状态枚举（空串表示待处理）。原文与处置备注从记录页查看。"""
-    out = []
+    out: list[_ReportHeader] = []
     for e in records(cat="report", since=time.time() - EVENT_KEEP_S):
         if e.get("kind") == "report" and e.get("report_id") and e.get("reporter"):
             st = (e.get("triage") or {}).get("status")
@@ -278,12 +316,12 @@ _NOTIFY_INFLIGHT: dict[str, tuple[str, str, float]] = {}
 class NotifyQuota(Exception):
     """实验会话主动推送命中冷却或 24 小时配额上限：接口回 429。"""
 
-    def __init__(self, msg: str, *, code: str = "quota"):
+    def __init__(self, msg: str, *, code: str = "quota") -> None:
         super().__init__(msg)
         self.code = code
 
 
-def notify_category(e: dict) -> str:
+def notify_category(e: _Event) -> str:
     """推送审计记录的规范类别 tag（唯一实现，#812）：兼容历史未写 category 的 session_notify 旧记录。"""
     c = e.get("category")
     if isinstance(c, str) and c:
@@ -291,7 +329,7 @@ def notify_category(e: dict) -> str:
     return "session_action" if e.get("kind") == "session_notify" else ""
 
 
-def notify_result(e: dict) -> str:
+def notify_result(e: _Event) -> str:
     """推送审计记录的规范投递结果（sent / suppressed / failed，唯一实现，#812）：兼容历史未写 result 的旧记录。"""
     r = e.get("result")
     if r in NOTIFY_RESULTS:
@@ -379,7 +417,7 @@ def _session_notify_window_ts(to_user: str, project: str | None = None, *, now: 
     return day_ts, proj_ts, t
 
 
-def session_notify_usage(to_user: str, *, admin: bool = False, now: float | None = None) -> dict:
+def session_notify_usage(to_user: str, *, admin: bool = False, now: float | None = None) -> dict[str, int]:
     """返回该账号过去 24 小时实验会话主动推送已用量与上限（与 reserve_session_notify 同口径，#811）。"""
     with _NOTIFY_LOCK:
         day_ts, _, _ = _session_notify_window_ts(to_user, None, now=now)
@@ -451,7 +489,7 @@ def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: boo
         }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
 
 
-def schedule_project(e: dict) -> str | None:
+def schedule_project(e: _Event) -> str | None:
     """暂停与优先记录（含已落盘的全局指令）用 target 存项目 id。"""
     target = e.get("target")
     if e.get("kind") == "override" and e.get("okind") in ("pause", "focus") and isinstance(target, str):
@@ -459,7 +497,7 @@ def schedule_project(e: dict) -> str | None:
     return None
 
 
-def project_mine(e: dict, pid: str) -> bool:
+def project_mine(e: _Event, pid: str) -> bool:
     """项目 pid 所用主机上的一条记录算不算它的：问题报告与处置审计不算；带了别的项目的不算（同机别的项目的作废、被挤掉、对它的暂停与优先）；
     暂停与优先只认对 pid 下的。项目页时间线的事件（serve.proj_events）与 labmon records（project_rows）共用。"""
     if e.get("kind") in ("report", "report_triage") or (e.get("project") and e["project"] != pid):
@@ -467,8 +505,8 @@ def project_mine(e: dict, pid: str) -> bool:
     return schedule_project(e) in (None, pid)
 
 
-def project_rows(pid: str, hosts, host: str | set[str] | list[str] | tuple[str, ...] | None = None, cat: str | None = None, q: str | None = None,
-                 limit: int | None = None, see=None) -> list[dict]:
+def project_rows(pid: str, hosts: Iterable[str], host: str | set[str] | list[str] | tuple[str, ...] | None = None, cat: str | None = None, q: str | None = None,
+                 limit: int | None = None, see: _See | None = None) -> list[_Event]:
     """labmon records（#52）：项目 pid 的记录，新的在前。hosts 是它所用的主机（项目快照里的，含可用共有池入口）；给了 host 只看命中它的（不是它用的就没有）。
     取 hosts 上算它的（project_mine），加上对它下的项目级暂停与优先（记录里没有主机）。see 同 records。"""
     if isinstance(host, (set, list, tuple)):
@@ -476,7 +514,7 @@ def project_rows(pid: str, hosts, host: str | set[str] | list[str] | tuple[str, 
     else:
         hs = {host} & set(hosts) if host else set(hosts)
 
-    def keep(e):
+    def keep(e: _Event) -> bool:
         on = {e.get("host"), *(e.get("hosts") or [])} - {None}
         if not on:
             return not host and (schedule_project(e) == pid or (e.get("kind") == "session_notify" and e.get("project") == pid))
@@ -487,12 +525,12 @@ def project_rows(pid: str, hosts, host: str | set[str] | list[str] | tuple[str, 
 
 def cat_of(kind: str | None) -> str:
     """记录的分类（EVENT_CATS 里的键）；不认识的 kind 算队列（worker 新加的事件）。"""
-    return EVENT_KINDS.get(kind, ("", "", "queue"))[2]
+    return EVENT_KINDS.get(cast(str, kind), ("", "", "queue"))[2]
 
 
 def tone_of(kind: str | None) -> str:
     """记录的色调（ok / warn / bad / mute）；不认识的 kind 算 mute。"""
-    return EVENT_KINDS.get(kind, ("", "mute", "queue"))[1]
+    return EVENT_KINDS.get(cast(str, kind), ("", "mute", "queue"))[1]
 
 
 def view_matches(kind: str | None, view: str | None) -> bool:
@@ -515,13 +553,13 @@ def view_matches(kind: str | None, view: str | None) -> bool:
 _CARRY_KINDS = frozenset({"host_down", "host_up", "ephemeral_closed", "override", "borrow_return", "borrow"})
 
 
-def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
+def _carry_open_events(pre_events: list[_Event], since: float) -> list[_Event]:
     """从 [carry_since, since) 的状态事件中提取到 since 时刻仍未闭合/未过期的区间起点（#509、#816），
     确保按小窗口拉取 events.json 时 hostBands() 仍能正确绘制跨窗口的掉线、临时主机关机空窗、暂停、drain、约定归还与租期截止区间。"""
-    down: dict | None = None
-    closed: dict | None = None
-    open_ovr: dict[tuple[str, str, bool], dict] = {}
-    ret_asks: list[dict] = []
+    down: _Event | None = None
+    closed: _Event | None = None
+    open_ovr: dict[tuple[str, str, bool], _Event] = {}
+    ret_asks: list[_Event] = []
     for e in sorted(pre_events, key=lambda x: x["t"]):
         kind = e.get("kind")
         if kind == "host_down":
@@ -552,7 +590,7 @@ def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
                     open_ovr.pop(key, None)
             else:
                 open_ovr.pop(key, None)
-    out: list[dict] = []
+    out: list[_Event] = []
     if down is not None:
         out.append(down)
     if closed is not None:
@@ -569,18 +607,18 @@ def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
     return out
 
 
-def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[dict]]:
+def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[_Event]]:
     """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：经 SQLite 复合索引定向查询
     event_hosts(host, t)、全局指令部分索引与 hostlog(host, t)，绝不扫描无关主机。
     收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。
     若给定 carry_since < since，额外保留 [carry_since, since) 内到 since 仍未闭合/未过期的掉线与临时指令起点。"""
     host_list = list(hosts)
-    by_host: dict[str, list[dict]] = {h: [] for h in host_list}
-    glob: list[dict] = []
+    by_host: dict[str, list[_Event]] = {h: [] for h in host_list}
+    glob: list[_Event] = []
     do_carry = carry_since is not None and carry_since < since
-    scan_since = carry_since if do_carry else since
-    pre_by_host: dict[str, list[dict]] = {h: [] for h in host_list} if do_carry else {}
-    pre_glob: list[dict] = []
+    scan_since = cast(float, carry_since) if do_carry else since
+    pre_by_host: dict[str, list[_Event]] = {h: [] for h in host_list} if do_carry else {}
+    pre_glob: list[_Event] = []
     ev_by_host, glob_raw, hl_by_host = DB.query_project_events(pid, host_list, since, carry_since=scan_since, carry_kinds=_CARRY_KINDS)
     for e in glob_raw:
         et = e.get("t")
@@ -612,7 +650,7 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
             ev = _copy_event(e)
             ev["host"] = h
             (pre_by_host[h] if is_pre else by_host[h]).append(ev)
-    out: dict[str, list[dict]] = {}
+    out: dict[str, list[_Event]] = {}
     for h in host_list:
         items = list(by_host[h])
         if glob:
@@ -625,7 +663,7 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
     return out
 
 
-def records_sig() -> tuple:
+def records_sig() -> DB.CacheSignature:
     """events 与 hostlog 的轻量单调版本签名（唯一实现），供 /records.json 与 events.json 缓存失效（#511）。"""
     return DB.records_sig()
 
@@ -636,14 +674,14 @@ class _CatAcc:
     total 是各天之和，proj 是投影解出来的字典。新行（id 比上次大）逐条加进它那天；某天的行数和库里对不上（保留期删了旧行等）就重算那一天。"""
     __slots__ = ("ident", "upto", "days", "total", "proj")
 
-    def __init__(self, ident):
+    def __init__(self, ident: DB.DbIdent | None) -> None:
         self.ident = ident
         self.upto: dict[str, int] = {}
         self.days: dict[str, dict[int, list]] = {}
         self.total: dict[str, int] = {}
-        self.proj: dict[str, dict] = {}
+        self.proj: dict[str, _Event] = {}
 
-    def add(self, sigs: Counter, sign: int) -> None:
+    def add(self, sigs: Counter[str], sign: int) -> None:
         for sig, n in sigs.items():
             left = self.total.get(sig, 0) + sign * n
             if left > 0:
@@ -658,15 +696,15 @@ _CAT_ACC_MAX = 8
 _CAT_LOCK = threading.Lock()
 
 
-def _cat_counts(host: str | None, who: str | None, name, since: float, see,
-                view: str | None = None) -> tuple[Counter, Counter]:
+def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str | None, since: float, see: _ProjectedFilter | None,
+                view: str | None = None) -> tuple[Counter[str], Counter[str]]:
     """records(out_cats=… / out_views=…) 不带 q 时的分类与主视图增量计数（#639、#939）：
     结果与逐行扫一遍完全相同，且分类与主视图计数共用同一可见性函数 see(e)，严禁泄露不可见主机或项目条数。
     返回 (cats_counter, views_counter)：cats 按当前 view 统计各分类条数，views 统计各主视图总条数。"""
     keys = tuple(dict.fromkeys(("kind", *see.fields))) if see is not None else ("kind",)
     akey = (host, who, since, keys)
-    out_c: Counter = Counter()
-    out_v: Counter = Counter()
+    out_c: Counter[str] = Counter()
+    out_v: Counter[str] = Counter()
     with _CAT_LOCK:                                       # 取库里各天行数与更新累加在同一把锁里：两个请求不会拿新旧两份快照交叉改同一份累加
         ident, tabs = DB.record_days(since=since, host=host, who=who)
         acc = _CAT_ACC.pop(akey, None)
@@ -676,12 +714,12 @@ def _cat_counts(host: str | None, who: str | None, name, since: float, see,
         while len(_CAT_ACC) > _CAT_ACC_MAX:
             _CAT_ACC.pop(next(iter(_CAT_ACC)))
 
-        def scan(table: str, **kw) -> dict[int, list]:
+        def scan(table: str, **kw: typing.Unpack[_ScanRange]) -> dict[int, list]:
             got: dict[int, list] = {}
             for d, stem, e in DB.record_rows(table, since=since, host=host, who=who, **kw):
                 b = got.setdefault(d, [0, Counter()])
                 b[0] += 1
-                if e is None or (who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or ""))):
+                if e is None or (who and e.get("who") != who and (e.get("who") or not cast(Pattern[str], name).search(e.get("msg") or ""))):
                     continue
                 ev = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
                 pv = [ev.get(k) for k in keys]
@@ -725,9 +763,9 @@ def _cat_counts(host: str | None, who: str | None, name, since: float, see,
 
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
-            since: float = 0, before: float | None = None, limit: int | None = None, see=None,
-            out_cats: Counter | None = None, *, to: str | None = None, ncat: str | None = None,
-            nres: str | None = None, view: str | None = None, out_views: Counter | None = None) -> list[dict]:
+            since: float = 0, before: float | None = None, limit: int | None = None, see: _See | None = None,
+            out_cats: Counter[str] | None = None, *, to: str | None = None, ncat: str | None = None,
+            nres: str | None = None, view: str | None = None, out_views: Counter[str] | None = None) -> list[_Event]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更，#939）；
@@ -743,9 +781,9 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     ncat_v = ncat.strip() if isinstance(ncat, str) and ncat.strip() else None
     nres_v = nres.strip() if isinstance(nres, str) and nres.strip() else None
     lim = limit if (limit and limit > 0) else 0
-    latest_triage: dict[str, dict] | None = None
+    latest_triage: dict[str, _Event] | None = None
 
-    def _triage_of(e: dict, stem: str | None) -> dict | None:
+    def _triage_of(e: _Event, stem: str | None) -> _Event | None:
         nonlocal latest_triage
         if stem is None and e.get("kind") == "report":
             rid = e.get("report_id")
@@ -757,7 +795,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         tr = e.get("triage")
         return tr if isinstance(tr, dict) else None
 
-    def _hay(e: dict, stem: str | None) -> str:
+    def _hay(e: _Event, stem: str | None) -> str:
         tr = _triage_of(e, stem)
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
         det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
@@ -770,7 +808,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
 
     need_facets = out_cats is not None or out_views is not None
     if need_facets and not words and (see is None or getattr(see, "fields", None)):
-        c_cnt, v_cnt = _cat_counts(host, who, name, since, see, view=view)   # 分类与主视图计数增量算，下面只取这一页（#639、#939）
+        c_cnt, v_cnt = _cat_counts(host, who, name, since, cast(Optional[_ProjectedFilter], see), view=view)   # 分类与主视图计数增量算，下面只取这一页（#639、#939）
         if out_cats is not None:
             out_cats.update(c_cnt)
             out_cats = None
@@ -789,7 +827,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         to=to_low if (not need_facets and cat == "notify") else None,
         include_hostlog=include_hl,
     )
-    out: list[dict] = []
+    out: list[_Event] = []
     try:
         for et, stem, e in stream:
             if not et or et < since:
@@ -802,7 +840,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                     continue
                 if cat and cat_of(ev_kind) != cat:
                     continue
-            if who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or "")):
+            if who and e.get("who") != who and (e.get("who") or not cast(Pattern[str], name).search(e.get("msg") or "")):
                 continue
             if words:
                 hay = _hay(e, stem)
@@ -854,7 +892,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
 TELL_KEEP_S = 7 * 86400
 
 
-def _tell_file():
+def _tell_file() -> Path:
     return state_dir() / "tell.jsonl"
 
 
@@ -869,7 +907,7 @@ def tell(project: str, what: str, text: str, t: float | None = None, src: str = 
     return msg
 
 
-def told(t: float | None = None) -> list[dict]:
+def told(t: float | None = None) -> list[_Event]:
     """TELL_KEEP_S 内页面上的改动，给全局快照的 wake：{key "page:<what>:<项目>:<毫秒>", projects [项目], msg}。
     不带 host：搬走、移除后那台可能已不在项目快照里，按主机定向会漏掉。"""
     t = time.time() if t is None else t
