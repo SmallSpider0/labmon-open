@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -15,6 +13,8 @@ from labmon import deploy as DP  # noqa: E402
 from labmon import ephemeral as EP  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import store as DB  # noqa: E402
+from tests.sizes import MediumTest  # noqa: E402
+from tests.fixtures import isolated  # noqa: E402
 
 T0 = 1_800_000_000.0
 HID = "colab-single"
@@ -24,18 +24,9 @@ def _rows() -> dict[str, dict]:
     return {r["n"]: r for _, r in DB.query_usage(hosts=[HID])}
 
 
-class SingleJobUseTest(unittest.TestCase):
+class SingleJobUseTest(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        hosts = Path(self.tmp.name) / "hosts.toml"
-        hosts.write_text("")
-        env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(Path(self.tmp.name) / "state"), "LABMON_HOSTS": str(hosts),
-            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
-        })
-        env.start()
-        self.addCleanup(env.stop)
+        (isolated(self) / "hosts.toml").write_text("")
         p = mock.patch.dict(DP.RUNNING, {"started": 0})
         p.start()
         self.addCleanup(p.stop)

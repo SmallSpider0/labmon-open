@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
-import tempfile
 import threading
 import time
 import tomllib
@@ -18,7 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import bearer_opener, make_token, post_req  # noqa: E402
+from fixtures import isolated, bearer_opener, make_token, post_req  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import config as K  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -60,20 +59,9 @@ pool = "pool-private"
 """
 
 
-class TestSetFleetAuto(unittest.TestCase):
+class TestSetFleetAuto(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(Path(self.tmp.name) / "state"),
-            "LABMON_HOSTS": str(Path(self.tmp.name) / "hosts.toml"),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+        isolated(self)
 
     def test_in_place_insert_and_preserve_comments(self):
         """已有键原地替换并保留行尾注释，缺键插入 [fleet] 顶层，其余段与注释原样保留。"""
@@ -131,6 +119,11 @@ class TestSetFleetAuto(unittest.TestCase):
         self.assertEqual(parsed["fleet"]["auto_renew"], True)
         self.assertEqual(parsed["fleet"]["auto_renew_h"], 18)
 
+
+class TestFleetAutoValidation(SmallTest):
+    def setUp(self):
+        isolated(self)
+
     def test_validation_rejects_invalid_values(self):
         """非法类型、越界值、未知键、空更新及 force_renew_min > force_warn_min 均抛 ConfigError。"""
         hf = K.hosts_file()
@@ -164,35 +157,22 @@ class TestSetFleetAuto(unittest.TestCase):
         self.assertEqual(hf.read_text(), SAMPLE_HOSTS)
 
 
-class TestAutoConfigEndpoint(unittest.TestCase):
+class TestAutoConfigEndpoint(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(Path(self.tmp.name) / "state"),
-            "LABMON_HOSTS": str(Path(self.tmp.name) / "hosts.toml"),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self.env.start()
-        self.iters = mock.patch.object(U, "ITER", 1000)
-        self.iters.start()
-        U._GHOST.clear()
+        isolated(self)
+        self.enterContext(mock.patch.object(U, "ITER", 1000))
+        self.enterContext(mock.patch.dict(U._GHOST, clear=True))
         K.hosts_file().write_text(SAMPLE_HOSTS)
         save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "projects": [], "colors": {}, "lan": {"ok": True}})
         self.srv = Server(("127.0.0.1", 0), [])
+        self.addCleanup(self.srv.server_close)
         self.pub = Listener(("127.0.0.1", 0), self.srv)
+        self.addCleanup(self.pub.server_close)
         for s in (self.srv, self.pub):
             threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(s.shutdown)
         self.lan = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.wan = f"http://127.0.0.1:{self.pub.server_address[1]}"
-
-    def tearDown(self):
-        for s in (self.srv, self.pub):
-            s.shutdown()
-            s.server_close()
-        self.iters.stop()
-        self.env.stop()
-        self.tmp.cleanup()
 
     def post(self, base: str, body: dict, tok: str | None = None):
         req = post_req(f"{base}/fleet/op/auto_config", json.dumps(body).encode())
@@ -218,29 +198,7 @@ class TestAutoConfigEndpoint(unittest.TestCase):
             "auto_recover_cool_min": 45,
         }
 
-        # 未登录 401
-        code, _ = self.post(self.lan, payload)
-        self.assertEqual(code, 401)
-        # 普通用户 403
-        code, _ = self.post(self.lan, payload, tok=user_tok)
-        self.assertEqual(code, 403)
-        # 公网管理员默认无 public_ops 权限 -> 403
-        code, _ = self.post(self.wan, payload, tok=admin_tok)
-        self.assertEqual(code, 403)
-
-        # 非法参数 -> 400
-        code, err = self.post(self.lan, {**payload, "force_warn_min": 20, "force_renew_min": 30}, tok=admin_tok)
-        self.assertEqual(code, 400)
-        self.assertIn("不能大于", err.get("error", ""))
-        code, err = self.post(self.lan, {"auto_renew_h": 99}, tok=admin_tok)
-        self.assertEqual(code, 400)
-        self.assertIn("1–72", err.get("error", ""))
-
-        # 备用节点写盘 -> 409，不落盘
-        with mock.patch.object(LS, "primary", return_value=False):
-            code, _ = self.post(self.lan, payload, tok=admin_tok)
-            self.assertEqual(code, 409)
-        self.assertFalse(F.conf()["auto_renew"])
+        self._assert_rejected_changes(payload, user_tok, admin_tok)
 
         # 内网管理员正常提交 -> 200，返回最新 config 与完整摘要
         code, res = self.post(self.lan, payload, tok=admin_tok)
@@ -277,6 +235,31 @@ class TestAutoConfigEndpoint(unittest.TestCase):
         self.assertEqual(m_rn.call_args.args[0]["auto_renew_h"], 16)
         self.assertTrue(m_rc.call_args.args[0]["auto_recover"])
         self.assertEqual(m_rc.call_args.args[0]["auto_recover_min"], 4)
+
+    def _assert_rejected_changes(self, payload, user_tok, admin_tok):
+        # 未登录 401
+        code, _ = self.post(self.lan, payload)
+        self.assertEqual(code, 401)
+        # 普通用户 403
+        code, _ = self.post(self.lan, payload, tok=user_tok)
+        self.assertEqual(code, 403)
+        # 公网管理员默认无 public_ops 权限 -> 403
+        code, _ = self.post(self.wan, payload, tok=admin_tok)
+        self.assertEqual(code, 403)
+
+        # 非法参数 -> 400
+        code, err = self.post(self.lan, {**payload, "force_warn_min": 20, "force_renew_min": 30}, tok=admin_tok)
+        self.assertEqual(code, 400)
+        self.assertIn("不能大于", err.get("error", ""))
+        code, err = self.post(self.lan, {"auto_renew_h": 99}, tok=admin_tok)
+        self.assertEqual(code, 400)
+        self.assertIn("1–72", err.get("error", ""))
+
+        # 备用节点写盘 -> 409，不落盘
+        with mock.patch.object(LS, "primary", return_value=False):
+            code, _ = self.post(self.lan, payload, tok=admin_tok)
+            self.assertEqual(code, 409)
+        self.assertFalse(F.conf()["auto_renew"])
 
 
 if __name__ == "__main__":

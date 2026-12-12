@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
-import os
 import re
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -28,6 +26,8 @@ from labmon import projects as PJ
 from labmon import queuectl as QCTL
 from labmon import state as ST
 from labmon import users as U
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
+from tests.fixtures import isolated  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,33 +48,8 @@ def _agent_raw(status_dict: dict, *, t: float, alive: bool = True) -> dict:
     }
 
 
-class UnifiedHostListIntegrationTest(unittest.TestCase):
-    """基于真实 overview._host_entry + ephemeral.overview_hosts + CAP_PROFILES 的端到端集成测试。"""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.state_root = self.d / "state"
-        self.state_root.mkdir(parents=True)
-        self.hf = self.d / "hosts.toml"
-        self.now = time.time()
-        self.env = {
-            "LABMON_STATE": str(self.state_root),
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-            "LABMON_LAN": "on",
-        }
-        self.patcher = mock.patch.dict(os.environ, self.env, clear=False)
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.lease_patch = mock.patch("labmon.lease.primary", return_value=True)
-        self.lease_patch.start()
-        self.addCleanup(self.lease_patch.stop)
-
-        # 写入覆盖 CAP_PROFILES 全谱系的 hosts.toml（含共有池、自用、借用、独立 SSH/Agent、外租、离线、已归还）
-        self.hf.write_text(
-            """
+# 覆盖共有池、自用、借用、独立 SSH/Agent、外租、离线、已归还各类主机。
+_HOSTS_TOML = """
 [pools.main]
 label = "公共池"
 hosts = ["srv-pool-1"]
@@ -171,9 +146,22 @@ platform_kind = "scm"
 returned = "2026-11-01 10:00"
 data_root = "/data/labmon"
 worker_home = "/data/labmon/labmon"
-""".strip() + "\n",
-            encoding="utf-8",
-        )
+""".strip() + "\n"
+
+
+class UnifiedHostListIntegrationTest(MediumTest):
+    """基于真实 overview._host_entry + ephemeral.overview_hosts + CAP_PROFILES 的端到端集成测试。"""
+
+    def setUp(self):
+        self.d = isolated(self, lan="on", reset_overview=True)
+        self.state_root = self.d / "state"
+        self.hf = self.d / "hosts.toml"
+        self.now = time.time()
+        self.lease_patch = mock.patch("labmon.lease.primary", return_value=True)
+        self.lease_patch.start()
+        self.addCleanup(self.lease_patch.stop)
+
+        self.hf.write_text(_HOSTS_TOML, encoding="utf-8")
 
         # 注册管理员 boss 与普通用户 bob
         for p in ("BOSS", "BOB"):
@@ -187,6 +175,9 @@ worker_home = "/data/labmon/labmon"
         PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目A"\n', owner="boss")
         PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目B"\n', owner="bob")
 
+        self._write_snapshot()
+
+    def _write_snapshot(self):
         # 通过真实 overview._host_entry() 构造各常驻主机快照条目
         pm = CF.pools()
         sd = ST.state_dir()
@@ -244,9 +235,6 @@ worker_home = "/data/labmon/labmon"
         snap_hosts.extend(eph_hosts)
         ST.save_json(sd / "snapshot.json", {"generated": self.now, "hosts": snap_hosts})
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def test_unified_single_table_admin_and_project_scope(self):
         """管理员视角与 --project 过滤：单表统一展示 pool:<id>、各类主机、离线/未运行/已归还与本人项目在线临时实例。"""
         r_admin = A.hosts(who=self.boss)
@@ -270,6 +258,13 @@ worker_home = "/data/labmon/labmon"
         self.assertIn("状态", lines[0])
         self.assertIn("卡", lines[0])
         self.assertIn("标签", lines[0])
+        self._assert_admin_rows(lines)
+
+        # 3. 传 --project proj-a 时仅留该项目范围主机、池及 proj-a 的在线临时实例
+        r_proj = A.hosts(who=self.boss, project="proj-a")
+        self.assertEqual([e["id"] for e in r_proj["ephemeral_hosts"]], ["colab-l4-boss"])
+
+    def _assert_admin_rows(self, lines):
         # 2. 池、常驻、共享独立、外租、借用、离线、已归还与在线临时实例全部在同一张表
         by_key = {ln.strip().split()[0]: ln for ln in lines[2:] if "|" in ln}
         self.assertIn("pool:main", by_key)
@@ -309,10 +304,6 @@ worker_home = "/data/labmon/labmon"
         self.assertIn("临时实例", by_key["colab-l4-boss"])
         self.assertIn("推模式", by_key["colab-l4-boss"])
         self.assertNotIn("colab-t4-bob", by_key)
-
-        # 3. 传 --project proj-a 时仅留该项目范围主机、池及 proj-a 的在线临时实例
-        r_proj = A.hosts(who=self.boss, project="proj-a")
-        self.assertEqual([e["id"] for e in r_proj["ephemeral_hosts"]], ["colab-l4-boss"])
 
     def test_unified_host_list_normal_user_isolation(self):
         """普通用户视角：只看自己项目的在线临时实例与自己的个人 Mac（MPS 标签），绝不看管理员临时实例。"""
@@ -458,7 +449,7 @@ worker_home = "/data/labmon/labmon"
         self.assertNotIn("当前账号暂无可用主机或共有算力池", buf2.getvalue())
 
 
-class SkillRewriteConsistencyTest(unittest.TestCase):
+class SkillRewriteConsistencyTest(SmallTest):
     """校验 skills/lab-experiments/ 通盘换血后的一致性与 S6 称呼统一。"""
 
     def test_skill_unified_flow_and_tag_table(self):

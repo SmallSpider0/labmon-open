@@ -10,17 +10,17 @@ import os
 import signal
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import Hosts, gate, load_worker, release  # noqa: E402
+from fixtures import Hosts, gate, load_worker, release, run_with_timeout  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class GangPureTest(unittest.TestCase):
+class GangPureTest(SmallTest):
     """不起 worker：写法解析、place 的留资源与回填、两组互相留着时的让法、推演里一起开跑。"""
 
     NOW = 1_000_000.0
@@ -140,9 +140,11 @@ class GangPureTest(unittest.TestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
-class GangHostsTest(unittest.TestCase):
+class GangHostsTest(LargeTest):
     """两台 worker（t、o）共享一个 HOME（fixtures.Hosts）：各自清单里一个成员，经共享盘上的 status.json（todo）与 gang.json 认组、一起开跑、一起停。
     任务停在闸门上（fixtures.gate），看完再放行；不要卡（gpus=0），不碰本机 GPU。"""
+
+    REQUIRES = frozenset({"bash", "posix"})
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -180,9 +182,14 @@ class GangHostsTest(unittest.TestCase):
         return [e for e in (json.loads(l) for l in f.read_text().splitlines()) if e["kind"] == kind] if f.exists() else []
 
     def ended(self, w, j, limit=10.0):
-        t = time.time()
-        while w.alive_job(j) and time.time() - t < limit:
-            time.sleep(0.05)
+        # 真任务由当前进程启动，等内核报告退出。worker 也可能已经回收了它。
+        def wait_for_job():
+            try:
+                os.waitpid(j["pid"], 0)
+            except ChildProcessError:
+                pass
+
+        run_with_timeout(self, wait_for_job, timeout=limit, label=f"等任务 {j['name']} 退出")
         self.assertFalse(w.alive_job(j))
 
     def start_both(self, qa, qb):

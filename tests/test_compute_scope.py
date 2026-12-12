@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -12,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import __main__ as CLI
+from labmon import agent as AG, collect as CO, ephemeral as EP
 from labmon import api as A
 from labmon import config as C
 from labmon import fleetboot as FB
@@ -23,6 +23,7 @@ from labmon import workerctl as W
 from labmon.records import told
 from labmon.state import save_json, state_dir, write_atomic
 from tests import fixtures as FX
+from tests.sizes import MediumTest  # noqa: E402
 
 
 _PINNED_NS = 1_700_000_000 * 10**9
@@ -35,39 +36,7 @@ def _write_hosts(hf: Path, text: str) -> None:
     os.utime(hf, ns=(_PINNED_NS, _PINNED_NS))
 
 
-class ComputeScopeTest(unittest.TestCase):
-    def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.addCleanup(self.td.cleanup)
-        self.root = Path(self.td.name)
-        self.hf = self.root / "hosts.toml"
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.root / "state"),
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self.env.start()
-        self.addCleanup(self.env.stop)
-        self.lease_patch = mock.patch("labmon.lease.primary", return_value=True)
-        self.lease_patch.start()
-        self.addCleanup(self.lease_patch.stop)
-        for p in ("BOSS", "AMY", "BOB"):
-            FB.set_person(p, create=True, roster_only=True)
-        U.add("boss", "admin", "test", person="BOSS")
-        U.add("amy", "user", "test", person="AMY")
-        U.add("bob", "user", "test", person="BOB")
-        self.admin_id = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "")
-        self.amy_id = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "")
-        self.bob_id = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "")
-        PJ.put_config("p1", 'id = "p1"\ntitle = "项目一"\n', owner="amy")
-        PJ.put_config("p2", 'id = "p2"\ntitle = "项目二"\n', owner="boss")
-
-    def tearDown(self):
-        pass
-
-    def _base_hosts_toml(self, *, pool_hosts: str = '["p-1", "p-2"]', borrow_extra: str = "", extra_hosts: str = "") -> str:
-        return f"""
+_BASE_HOSTS = """
 [[hosts]]
 id = "srv-a"
 ssh = "u@192.0.2.1"
@@ -135,6 +104,93 @@ borrow_since = "2026-12-01 08:00"
 borrow_for = ["p2"]
 """
 
+_PAGE_HOSTS = """
+[[hosts]]
+id = "srv-a"
+label = "A 机"
+ssh = "u@192.0.2.1"
+users = ["amy"]
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "srv-b"
+label = "B 机"
+ssh = "u@192.0.2.2"
+users = ["amy"]
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "srv-c"
+label = "C 机（管理员私有）"
+ssh = "u@192.0.2.3"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "pool-1"
+label = "池机 1"
+ssh = "u@192.0.2.4"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "ag-1"
+label = "Agent 机"
+transport = "agent"
+users = ["amy"]
+standalone = true
+data_root = "/work"
+
+[[hosts]]
+id = "srv-old"
+label = "历史已归还机"
+ssh = "u@192.0.2.9"
+returned = "2026-11-20 10:00"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[pools.gpu]
+label = "GPU 池"
+hosts = ["pool-1"]
+members = ["amy"]
+exclusive = true
+
+[fleet]
+interval = 60
+
+[[fleet.servers]]
+id = "bor-1"
+holder = "CARL"
+ssh = "u@192.0.2.5"
+port = 22
+borrow_since = "2026-11-29 10:00"
+borrow_for = ["p2"]
+"""
+
+
+class ComputeScopeTest(MediumTest):
+    def setUp(self):
+        self.root = FX.isolated(self, reset_overview=True)
+        self.hf = self.root / "hosts.toml"
+        self.lease_patch = mock.patch("labmon.lease.primary", return_value=True)
+        self.lease_patch.start()
+        self.addCleanup(self.lease_patch.stop)
+        for p in ("BOSS", "AMY", "BOB"):
+            FB.set_person(p, create=True, roster_only=True)
+        U.add("boss", "admin", "test", person="BOSS")
+        U.add("amy", "user", "test", person="AMY")
+        U.add("bob", "user", "test", person="BOB")
+        self.admin_id = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "")
+        self.amy_id = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "")
+        self.bob_id = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "")
+        PJ.put_config("p1", 'id = "p1"\ntitle = "项目一"\n', owner="amy")
+        PJ.put_config("p2", 'id = "p2"\ntitle = "项目二"\n', owner="boss")
+
+    def _base_hosts_toml(self, *, pool_hosts: str = '["p-1", "p-2"]', borrow_extra: str = "", extra_hosts: str = "") -> str:
+        return _BASE_HOSTS.format(extra_hosts=extra_hosts, pool_hosts=pool_hosts, borrow_extra=borrow_extra)
+
     def test_three_layer_dynamic_evaluation_and_zero_zombie(self):
         # 1. 默认 compute=None（不限）：继承账号全部静态主机、共有池与命中本项目的借用机（排除限定他人的借用机）
         _write_hosts(self.hf, self._base_hosts_toml())
@@ -167,6 +223,9 @@ borrow_for = ["p2"]
         self.assertNotIn("p-1", sc_scaled["hosts"])
         self.assertIn("p-3", sc_scaled["hosts"])
 
+        self._assert_returned_and_stale()
+
+    def _assert_returned_and_stale(self):
         # 4. 借用机归还即消（零僵尸），静态机归还与删池自动忽略放入 stale 不报错
         _write_hosts(self.hf, """
 [[hosts]]
@@ -392,75 +451,9 @@ port = 22
 
     def test_project_page_hosts_follow_compute_scope(self):
         """#417：项目页服务器列表统一按项目可用算力范围展示，彻底移除历史使用/僵尸主机，范围外活跃任务标 out_of_scope，兼容池/借用/Agent/临时主机。"""
-        from labmon import agent as AG, collect as CO, ephemeral as EP
-        lan_on = mock.patch.dict(os.environ, {"LABMON_LAN": "on"})
-        lan_on.start()
-        self.addCleanup(lan_on.stop)
+        self.enterContext(mock.patch.dict(os.environ, LABMON_LAN="on"))
         now = time.time()
-        _write_hosts(self.hf, """
-[[hosts]]
-id = "srv-a"
-label = "A 机"
-ssh = "u@192.0.2.1"
-users = ["amy"]
-worker_home = "/data/labmon"
-shared = ["/data"]
-
-[[hosts]]
-id = "srv-b"
-label = "B 机"
-ssh = "u@192.0.2.2"
-users = ["amy"]
-worker_home = "/data/labmon"
-shared = ["/data"]
-
-[[hosts]]
-id = "srv-c"
-label = "C 机（管理员私有）"
-ssh = "u@192.0.2.3"
-worker_home = "/data/labmon"
-shared = ["/data"]
-
-[[hosts]]
-id = "pool-1"
-label = "池机 1"
-ssh = "u@192.0.2.4"
-worker_home = "/data/labmon"
-shared = ["/data"]
-
-[[hosts]]
-id = "ag-1"
-label = "Agent 机"
-transport = "agent"
-users = ["amy"]
-standalone = true
-data_root = "/work"
-
-[[hosts]]
-id = "srv-old"
-label = "历史已归还机"
-ssh = "u@192.0.2.9"
-returned = "2026-11-20 10:00"
-worker_home = "/data/labmon"
-shared = ["/data"]
-
-[pools.gpu]
-label = "GPU 池"
-hosts = ["pool-1"]
-members = ["amy"]
-exclusive = true
-
-[fleet]
-interval = 60
-
-[[fleet.servers]]
-id = "bor-1"
-holder = "CARL"
-ssh = "u@192.0.2.5"
-port = 22
-borrow_since = "2026-11-29 10:00"
-borrow_for = ["p2"]
-""")
+        _write_hosts(self.hf, _PAGE_HOSTS)
         # 模拟 monitor.toml 历史遗留了 srv-a 与 srv-old，但尚未提交任何队列
         (PJ.cfg_file("p1")).write_text(
             'id = "p1"\ntitle = "项目一"\n'
@@ -473,6 +466,28 @@ borrow_for = ["p2"]
         def _fake_probe(cfg, h):
             return (dict(ok_probe), None)
 
+        self._assert_initial_scope(_fake_probe, ok_probe)
+        self._assert_running_then_finished(now, ok_probe)
+        self._assert_missing_probe(now, ok_probe)
+        self._assert_moved_queue(now, ok_probe)
+        self._assert_active_slot(now, _fake_probe, ok_probe)
+        # 5. 清空可用算力范围（compute=[]）且无活跃静态任务时，临时主机仍正常展示且不标 out_of_scope
+        PJ.set_compute("p1", [], "amy", who=self.amy_id)
+        rl_f = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
+        if rl_f.exists():
+            rl_f.unlink()
+        save_json(state_dir() / "snapshot.json", {"generated": now, "hosts": [], "regs": []})
+        EP.push({
+            "host_id": "colab-1", "label": "Colab T4", "instance_id": "i1", "project": "p1",
+            "ttl_s": 180, "client_t": now, "gpus": [], "jobs": [{"id": "c1", "status": "running", "start_ts": now - 10}],
+        }, who="amy", t=now)
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
+                mock.patch.object(CO.time, "time", return_value=now):
+            snap_eph = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_eph["hosts"]], ["colab-1"])
+        self.assertTrue(all(not h.get("out_of_scope") for h in snap_eph["hosts"]))
+
+    def _assert_initial_scope(self, _fake_probe, ok_probe):
         # 1. 不限模式：按项目主人 amy 权限展开 srv-a、srv-b、ag-1、pool-1；不含管理员私有 srv-c、未授权借用机 bor-1 与历史已归还 srv-old
         with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
                 mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
@@ -497,6 +512,7 @@ borrow_for = ["p2"]
         self.assertNotIn("srv-a", probed)
         self.assertNotIn("srv-old", probed)
 
+    def _assert_running_then_finished(self, now, ok_probe):
         # 3. 范围外主机 srv-a 当前仍有在跑任务：保留在 snap["hosts"] 且标 out_of_scope=True
         save_json(state_dir() / "snapshot.json", {
             "generated": now, "hosts": [],
@@ -534,6 +550,7 @@ borrow_for = ["p2"]
         self.assertEqual([h["id"] for h in snap_clean["hosts"]], ["srv-b", "ag-1", "pool-1"])
         self.assertFalse(any("srv-a" in a["key"] for a in snap_clean["alerts"]))
 
+    def _assert_missing_probe(self, now, ok_probe):
         # 4b. 范围外在用主机 srv-a 仍有活跃登记但尚无缓存探针且连续探测失败（missing=True）：不得误判已完成，须保留主机与 host_down 告警
         lp_a = PJ.out_dir("p1") / ".labmon" / "last_probe_srv-a.json"
         if lp_a.exists():
@@ -564,6 +581,7 @@ borrow_for = ["p2"]
         self.assertTrue(by_miss["srv-a"].get("out_of_scope"))
         self.assertIn("host_down:srv-a", {a["key"] for a in snap_miss["alerts"]})
 
+    def _assert_moved_queue(self, now, ok_probe):
         # 4c. 登记已从范围外主机 srv-a 搬到范围内主机 srv-b，但原主机 srv-a 上仍有本项目跨机在跑任务（current.host == "srv-a"）：
         #     须将 srv-a 纳入候选探测并以 out_of_scope=True 保留至该跨机任务结束
         save_json(state_dir() / "snapshot.json", {
@@ -590,6 +608,7 @@ borrow_for = ["p2"]
         self.assertIn("srv-a", by_away)
         self.assertTrue(by_away["srv-a"].get("out_of_scope"))
 
+    def _assert_active_slot(self, now, _fake_probe, ok_probe):
         # 4d. 范围外主机 srv-a 上无队列车道但有单元申请（kind="slot"）在跑：须保留在 snap["hosts"] 并标 out_of_scope=True
         save_json(state_dir() / "snapshot.json", {
             "generated": now + 340,
@@ -606,23 +625,6 @@ borrow_for = ["p2"]
         self.assertIn("srv-a", by_slot)
         self.assertTrue(by_slot["srv-a"].get("out_of_scope"))
 
-        # 5. 清空可用算力范围（compute=[]）且无活跃静态任务时，临时主机仍正常展示且不标 out_of_scope
-        PJ.set_compute("p1", [], "amy", who=self.amy_id)
-        rl_f = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
-        if rl_f.exists():
-            rl_f.unlink()
-        save_json(state_dir() / "snapshot.json", {"generated": now, "hosts": [], "regs": []})
-        EP.push({
-            "host_id": "colab-1", "label": "Colab T4", "instance_id": "i1", "project": "p1",
-            "ttl_s": 180, "client_t": now, "gpus": [], "jobs": [{"id": "c1", "status": "running", "start_ts": now - 10}],
-        }, who="amy", t=now)
-        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
-                mock.patch.object(EP.time, "time", return_value=now), \
-                mock.patch.object(CO.time, "time", return_value=now):
-            snap_eph = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
-        self.assertEqual([h["id"] for h in snap_eph["hosts"]], ["colab-1"])
-        self.assertTrue(all(not h.get("out_of_scope") for h in snap_eph["hosts"]))
-
     def test_post_project_compute_wakes_project_collector(self):
         """#417：POST /project/compute 与 POST /project/owner 保存后同步唤醒对应项目采集线程。"""
         _write_hosts(self.hf, """
@@ -633,7 +635,8 @@ users = ["amy"]
 """)
         srv = FX.board(self, scopes=("admin",), name="boss", role="admin")
         srv.sync()
-        tok = os.environ["LABMON_TOKEN"]
+        tok = os.getenv("LABMON_TOKEN")
+        self.assertTrue(tok)
         op = FX.bearer_opener(tok)
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         srv.projects["p1"].wake.clear()

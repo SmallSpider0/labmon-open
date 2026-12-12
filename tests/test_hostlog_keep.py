@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import fixtures  # noqa: F401  （测试环境）
+import fixtures
+from tests.sizes import LargeTest  # noqa: E402
 from labmon import overview as O
 from labmon import state as ST
 from labmon import store as DB
@@ -74,15 +73,9 @@ class Count:
             p.stop()
 
 
-class HostlogKeepTest(unittest.TestCase):
+class HostlogKeepTest(LargeTest):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        env = mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(td.name) / "state")})
-        env.start()
-        self.addCleanup(env.stop)
-        DB.close_all()
-        self.addCleanup(DB.close_all)
+        fixtures.isolated(self)
         self.sd = ST.state_dir()
         self.f = self.sd / "hostlog" / "h1.jsonl"
         self.f.parent.mkdir(parents=True)

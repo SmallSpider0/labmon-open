@@ -6,14 +6,14 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import KA_PROBE as KA, NO_HOSTS, T0, fake_status, fleet_cfg as cfg  # noqa: E402
-os.environ["LABMON_HOSTS"] = NO_HOSTS
+from fixtures import KA_PROBE as KA, T0, fake_status, fleet_cfg as cfg, isolated  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import fleet as F  # noqa: E402
 from labmon import lan as L  # noqa: E402
@@ -22,19 +22,12 @@ from labmon.records import records  # noqa: E402
 from labmon.state import state_dir  # noqa: E402
 
 
-class LanTest(unittest.TestCase):
+class _LanFixture:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
-        L._cache.update(t=0.0, v=None)
-        L._ssh.update(ok=0.0, fail=0.0)
-        self.env = os.environ.get("LABMON_LAN")
+        self.d = isolated(self, reset_overview=True)
 
-    def tearDown(self):
-        os.environ.pop("LABMON_LAN", None) if self.env is None else os.environ.update(LABMON_LAN=self.env)
-        L._cache.update(t=0.0, v=None)
-        self.tmp.cleanup()
 
+class SshGuardTest(_LanFixture, LargeTest):
     def test_ssh_guard(self):
         """测试里的 ssh 是 tests/bin 下的假程序（fixtures 放到 PATH 最前面）：漏了桩的用例立刻按连不上返回，不真连、不等连接超时（#60：
         test_until_minutes 曾经真连 198.51.100.27、等满 20 秒）。"""
@@ -44,24 +37,24 @@ class LanTest(unittest.TestCase):
         self.assertIn("测试不连 ssh", r.stderr)
         self.assertLess(time.time() - t, 5)
 
+
+class LanTest(_LanFixture, MediumTest):
     def test_since_kept(self):
-        os.environ["LABMON_LAN"] = "off"
         self.assertEqual(L.check(T0), {"ok": False, "since": T0, "checked": T0})
         self.assertEqual(L.check(T0 + 600)["since"], T0)              # 接着上次离线的起点
         L._cache.update(t=0.0, v=None)
         self.assertEqual(L.state()["since"], T0)                       # 服务重启后从 lan.json 读
-        os.environ["LABMON_LAN"] = "on"
-        self.assertEqual(L.check(T0 + 1200)["since"], None)
+        with mock.patch.dict(os.environ, LABMON_LAN="on"):
+            self.assertEqual(L.check(T0 + 1200)["since"], None)
         self.assertEqual([e["msg"] for e in records()], ["本机回到内网（离开了约 20 分钟）"])       # 第一次判定不记
 
     def test_few_connects(self):
         """ssh 长连接最近连上过就不试连；有连不上才试，先试平台网页，连上了就不碰各台 sshd。"""
-        os.environ.pop("LABMON_LAN", None)
+        env = {k: v for k, v in os.environ.items() if k != "LABMON_LAN"}
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         tried, up = [], {("plat", 80)}
-        real = (L._reach, L.targets)
-        L._reach = lambda hp: tried.append(hp) or hp in up
-        L.targets = lambda: ([("plat", 80)], [("a", 22), ("b", 22)])
-        try:
+        with mock.patch.object(L, "_reach", side_effect=lambda hp: tried.append(hp) or hp in up), \
+                mock.patch.object(L, "targets", return_value=([("plat", 80)], [("a", 22), ("b", 22)])):
             L.note(True, T0)
             self.assertTrue(L.check(T0 + 10)["ok"])
             self.assertTrue(L.check(T0 + 100, force=True)["ok"])
@@ -78,28 +71,62 @@ class LanTest(unittest.TestCase):
             L.note(True, T0 + 300)                                       # 回到内网：ssh 一连上就算在
             self.assertTrue(L.check(T0 + 300)["ok"])
             self.assertEqual(len(tried), 4)
-        finally:
-            L._reach, L.targets = real
 
     def test_fleet_skips_probe(self):
         c, calls = cfg(), []
-        real = F.fetch
-        F.fetch = lambda s: calls.append(s["id"]) or (None, "连不上")
-        try:
-            os.environ["LABMON_LAN"] = "off"
+        with mock.patch.object(F, "fetch", side_effect=lambda s: calls.append(s["id"]) or (None, "连不上")):
             for k in range(5):
                 self.assertEqual(F.tick(T0 + k * 600, None, c), [])
             self.assertEqual(calls, [])
             self.assertFalse((F.state_dir() / "series").exists())      # 统计里算没有数据，不是掉线
-        finally:
-            F.fetch = real
         F.tick(T0 + 3000, lambda s: (KA, None), c)                     # 回到内网：照常探，不报恢复
         self.assertNotIn("fleet_down", [e["kind"] for e in records()])
 
+    def test_gather_parallel(self):
+        """各台并行探：一台卡住（超时）不拖慢别的；有远程的连不上再查一次，刚离开内网就都记成 ERR。"""
+        import threading
+        import time as tm
+        seen = set()
+
+        both_in = threading.Barrier(2)
+
+        def fetch(h):
+            seen.add(threading.get_ident())
+            if h["slow"]:
+                both_in.wait(timeout=3.0)
+            return (None, "超时") if h["slow"] else ("ok", None)
+        items = {"a": {"slow": True}, "b": {"slow": False}, "c": {"slow": True}, "d": {"slow": False}}
+        with mock.patch.dict(os.environ, LABMON_LAN="on"):
+            t0 = tm.monotonic()
+            lan, got = L.gather(items, fetch, lambda k: True, T0)
+        self.assertLess(tm.monotonic() - t0, 2.0)                        # 真并行：a/c 在屏障汇合，串行会卡超时失败
+        self.assertGreater(len(seen), 1)
+        self.assertEqual((lan["ok"], got["a"], got["b"]), (True, (None, "超时"), ("ok", None)))
+        # 探完发现刚离开内网：这轮都不算连不上
+        L._cache.update(t=0.0, v=None)
+        lan, got = L.gather(items, fetch, lambda k: True, T0 + 100)
+        self.assertEqual((lan["ok"], set(got.values())), (False, {(None, L.ERR)}))
+
+    def test_overview_keeps_last(self):
+        """全局页：离线时不连 ssh，主机沿用上一次采到的状态，不往曲线里写。"""
+        import json
+        hf = self.d / "hosts.toml"
+        hf.write_text('[[hosts]]\nid = "h"\nssh = "root@192.0.2.1"\n')
+        sd = state_dir()
+        sd.mkdir(parents=True)
+        st = fake_status(t=T0 - 100, running=[{"name": "j"}])
+        (sd / "snapshot.json").write_text(json.dumps({"hosts": [{"id": "h", "status": st, "clock": T0 - 90}]}))
+        snap = O.collect([], use_ssh=True)
+        h = snap["hosts"][0]
+        self.assertEqual((h["error"], h["health"]["state"], h["status"]["running"][0]["name"]), (L.ERR, "lan", "j"))
+        self.assertEqual((snap["lan"]["ok"], snap["notices"]), (False, []))
+        self.assertFalse((sd / "series" / "h.jsonl").exists())
+
+
+class OfflineHealthTest(_LanFixture, SmallTest):
     def test_fleet_leaving_not_counted(self):
         """探的那一下刚好离开内网：这次连不上不记。"""
         c = cfg()
-        os.environ["LABMON_LAN"] = "off"
         F._tick(T0, lambda s: (None, "连不上"), c, None, True, True)
         self.assertFalse(any(v.get("fails") for v in F._load_state().values()))
 
@@ -114,53 +141,6 @@ class LanTest(unittest.TestCase):
         h = e(error="连不上")
         self.assertEqual(O.health([h], cf, T0 + 700), [])              # 回来后重新计：第一次连不上不报
         self.assertEqual(h["health"]["state"], "suspect")
-
-    def test_gather_parallel(self):
-        """各台并行探：一台卡住（超时）不拖慢别的；有远程的连不上再查一次，刚离开内网就都记成 ERR。"""
-        import threading
-        import time as tm
-        os.environ["LABMON_LAN"] = "on"
-        seen = set()
-
-        both_in = threading.Barrier(2)
-
-        def fetch(h):
-            seen.add(threading.get_ident())
-            if h["slow"]:
-                both_in.wait(timeout=3.0)
-            return (None, "超时") if h["slow"] else ("ok", None)
-        items = {"a": {"slow": True}, "b": {"slow": False}, "c": {"slow": True}, "d": {"slow": False}}
-        t0 = tm.monotonic()
-        lan, got = L.gather(items, fetch, lambda k: True, T0)
-        self.assertLess(tm.monotonic() - t0, 2.0)                        # 真并行：a/c 在屏障汇合，串行会卡超时失败
-        self.assertGreater(len(seen), 1)
-        self.assertEqual((lan["ok"], got["a"], got["b"]), (True, (None, "超时"), ("ok", None)))
-        os.environ["LABMON_LAN"] = "off"                                 # 探完发现刚离开内网：这轮都不算连不上
-        L._cache.update(t=0.0, v=None)
-        lan, got = L.gather(items, fetch, lambda k: True, T0 + 100)
-        self.assertEqual((lan["ok"], set(got.values())), (False, {(None, L.ERR)}))
-
-    def test_overview_keeps_last(self):
-        """全局页：离线时不连 ssh，主机沿用上一次采到的状态，不往曲线里写。"""
-        import json
-        hf = Path(self.tmp.name) / "hosts.toml"
-        hf.write_text('[[hosts]]\nid = "h"\nssh = "root@192.0.2.1"\n')
-        old = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            sd = state_dir()
-            sd.mkdir(parents=True)
-            st = fake_status(t=T0 - 100, running=[{"name": "j"}])
-            (sd / "snapshot.json").write_text(json.dumps({"hosts": [{"id": "h", "status": st, "clock": T0 - 90}]}))
-            os.environ["LABMON_LAN"] = "off"
-            snap = O.collect([], use_ssh=True)
-            h = snap["hosts"][0]
-            self.assertEqual((h["error"], h["health"]["state"], h["status"]["running"][0]["name"]), (L.ERR, "lan", "j"))
-            self.assertEqual((snap["lan"]["ok"], snap["notices"]), (False, []))
-            self.assertFalse((sd / "series" / "h.jsonl").exists())
-        finally:
-            os.environ["LABMON_HOSTS"] = old
-
 
 
 if __name__ == "__main__":

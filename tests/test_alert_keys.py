@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import re
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -32,26 +31,16 @@ from labmon import serve as SV  # noqa: E402
 from labmon.health import DOWN_S  # noqa: E402
 from labmon.state import save_json, state_dir  # noqa: E402
 from tests import _repo_scan as SCAN  # noqa: E402
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
+from tests.fixtures import isolated  # noqa: E402
 
 
-class AlertKeysUnificationTest(unittest.TestCase):
+class AlertKeysUnificationTest(MediumTest):
     """U8 + S3 事件语义告警键归并、能力驱动文案与全链路边界回归测试。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self._env = mock.patch.dict("os.environ", {
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_HOSTS": str(self.d / "hosts.toml"),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self._env.start()
+        self.d = isolated(self, reset_overview=True).resolve()
         (self.d / "hosts.toml").write_text("", encoding="utf-8")
-
-    def tearDown(self):
-        self._env.stop()
-        self.tmp.cleanup()
 
     def _proj_cfg(self, hosts: list[dict], queues: list[dict] | None = None, pid: str = "p-u8") -> dict:
         return {
@@ -177,11 +166,9 @@ class AlertKeysUnificationTest(unittest.TestCase):
              "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"},
         ])
         with mock.patch.object(C.time, "time", return_value=t0), \
-                mock.patch.object(EP.time, "time", return_value=t0), \
                 mock.patch.object(C.L, "gather", return_value=({"ok": True, "since": None}, {"srv-ssh": (None, "ssh 超时")})):
             C.collect(cfg, out_dir=out_dir, use_ssh=True, write_html=False)
         with mock.patch.object(C.time, "time", return_value=t0 + 200), \
-                mock.patch.object(EP.time, "time", return_value=t0 + 200), \
                 mock.patch.object(C.L, "gather", return_value=({"ok": True, "since": None}, {"srv-ssh": (None, "ssh 超时")})):
             snap_nw = C.collect(cfg, out_dir=out_dir, use_ssh=True, write_html=False)
         self.assertIsNotNone(snap_nw["no_work_since"])
@@ -189,6 +176,9 @@ class AlertKeysUnificationTest(unittest.TestCase):
         self.assertIn("host_down:colab-lost:i-lost", keys_nw)
         self.assertNotIn("host_down:srv-ssh", keys_nw)
 
+        self._assert_lan_off_alerts(t0)
+
+    def _assert_lan_off_alerts(self, t0):
         # 4) lan_off：离开内网仅滤 SSH 主机 host_down，保留 Agent 与推模式 host_down
         out_lan = self.d / "out_lan"
         cfg_lan = self._proj_cfg([
@@ -202,12 +192,10 @@ class AlertKeysUnificationTest(unittest.TestCase):
             {"id": "h-ag", "status": {"waiting": [{"project": "p-u8", "name": "j2"}]}},
         ]})
         with mock.patch.object(C.time, "time", return_value=t0), \
-                mock.patch.object(EP.time, "time", return_value=t0), \
                 mock.patch.object(C.L, "gather", return_value=({"ok": True, "since": None}, {"h-ssh": (None, "ssh 超时")})), \
                 mock.patch.object(C.AG, "probe_for_project", return_value=(None, "Agent 心跳超时")):
             C.collect(cfg_lan, out_dir=out_lan, use_ssh=True, write_html=False)
         with mock.patch.object(C.time, "time", return_value=t0 + 200), \
-                mock.patch.object(EP.time, "time", return_value=t0 + 200), \
                 mock.patch.object(C.L, "gather", return_value=({"ok": True, "since": None}, {"h-ssh": (None, "ssh 超时")})), \
                 mock.patch.object(C.AG, "probe_for_project", return_value=(None, "Agent 心跳超时")):
             snap_in = C.collect(cfg_lan, out_dir=out_lan, use_ssh=True, write_html=False)
@@ -216,7 +204,6 @@ class AlertKeysUnificationTest(unittest.TestCase):
 
         # 本机离开内网后：SSH 主机 host_down 滤除，Agent 与推模式 host_down 照留
         with mock.patch.object(C.time, "time", return_value=t0 + 260), \
-                mock.patch.object(EP.time, "time", return_value=t0 + 260), \
                 mock.patch.object(C.L, "gather", return_value=({"ok": False, "since": t0 + 260}, {"h-ssh": (None, "本机不在内网")})), \
                 mock.patch.object(C.AG, "probe_for_project", return_value=(None, "Agent 心跳超时")):
             snap_off = C.collect(cfg_lan, out_dir=out_lan, use_ssh=True, write_html=False)
@@ -259,6 +246,9 @@ class AlertKeysUnificationTest(unittest.TestCase):
             with mock.patch.object(C.time, "time", return_value=t0):
                 return C.build(cfg, {"ext-1": probe}, out_dir, {"ok": True, "since": None}, glob)
 
+        self._assert_lease_windows(run_case, lease_far, lease_24, lease_6)
+
+    def _assert_lease_windows(self, run_case, lease_far, lease_24, lease_6):
         # 距到期 > 24h：不报 host_expiring
         s_far = run_case(lease_far)
         self.assertFalse(any(a["key"].startswith("host_expiring:") for a in s_far["alerts"]))
@@ -322,18 +312,6 @@ class AlertKeysUnificationTest(unittest.TestCase):
         self.assertIn("disk_low:cl-1:/data", by_key)
         self.assertIn("组内服务器页「共享盘」", by_key["disk_low:cl-1:/data"]["msg"])
 
-    def test_no_legacy_alert_keys_in_labmon_source(self):
-        """静态防回退扫描：labmon/ 非注释代码行不得残留任何旧告警键发射或双兼容判断（Q12）。"""
-        legacy_rx = re.compile(
-            r"\b(?:ssh_fail|ephemeral_down|ephemeral_ttl_warn|ephemeral_disk_low|borrow_cut)\b|borrow_due:"
-        )
-        hits: list[str] = []
-        for _p, rel in SCAN.iter_files(ROOT, "labmon", (".py", ".js", ".html")):
-            for ln in SCAN.code_lines(ROOT, rel):
-                if legacy_rx.search(ln):
-                    hits.append(f"{rel}: {ln.strip()}")
-        self.assertEqual(hits, [], "检测到残留旧告警键代码行（违反 #690 Q12 / #715）：\n  - " + "\n  - ".join(hits))
-
     def test_ram_high_alert_agent_only_and_cross_host_merge(self):
         """#873：ram_high:<by>:<cls> 跨主机合并、严格 to='agent'（不进 user_alerts 与工作台红点）、无关项目不混入。"""
         out_dir = self.d / "out_ram_high"
@@ -393,33 +371,7 @@ class AlertKeysUnificationTest(unittest.TestCase):
               "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
         h2 = {"id": "h2", "label": "成员机 2", "ssh": "u@192.0.2.32", "transport": "ssh", "returned": None,
               "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
-        glob = {"hosts": [
-            {"id": "h1", "label": "成员机 1", "worker_up": True, "status": {
-                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
-                "running": [{
-                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
-                    "name": "exp_s1", "cpus": 8,
-                    "ram_fit": {"peak": 2.0, "ram": 24.0, "sug": 4, "by": "tag", "cls": "pool_big"},
-                    "cpu_fit": {"how": "high", "avg": 1.0, "peak": 1.2, "give": 8, "sug": 2, "by": "tag", "cls": "pool_big"},
-                }],
-            }},
-            {"id": "h2", "label": "成员机 2", "worker_up": True, "status": {
-                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
-                "running": [{
-                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
-                    "name": "exp_s2", "cpus": 8,
-                    "ram_fit": {"peak": 2.6, "ram": 24.0, "sug": 5, "by": "tag", "cls": "pool_big"},
-                }],
-            }},
-            {"id": "h3", "label": "离线成员机 3", "worker_up": False, "status": {
-                "t": t0 - 3600, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
-                "running": [{
-                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
-                    "name": "exp_stale", "cpus": 8,
-                    "ram_fit": {"peak": 1.0, "ram": 32.0, "sug": 3, "by": "tag", "cls": "stale_only"},
-                }],
-            }},
-        ]}
+        glob = self._pool_snapshot(t0)
         probe_h1 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {"l_pool": raw_q}}
         probe_h2 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {}}
 
@@ -449,6 +401,50 @@ class AlertKeysUnificationTest(unittest.TestCase):
         self.assertIn("exp_s2", by2["ram_high:tag:pool_big"]["msg"])
         self.assertIn("cpu_high:tag:pool_big", by2)
         self.assertNotIn("ram_high:tag:stale_only", by2)
+
+    def _pool_snapshot(self, t0):
+        glob = {"hosts": [
+            {"id": "h1", "label": "成员机 1", "worker_up": True, "status": {
+                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_s1", "cpus": 8,
+                    "ram_fit": {"peak": 2.0, "ram": 24.0, "sug": 4, "by": "tag", "cls": "pool_big"},
+                    "cpu_fit": {"how": "high", "avg": 1.0, "peak": 1.2, "give": 8, "sug": 2, "by": "tag", "cls": "pool_big"},
+                }],
+            }},
+            {"id": "h2", "label": "成员机 2", "worker_up": True, "status": {
+                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_s2", "cpus": 8,
+                    "ram_fit": {"peak": 2.6, "ram": 24.0, "sug": 5, "by": "tag", "cls": "pool_big"},
+                }],
+            }},
+            {"id": "h3", "label": "离线成员机 3", "worker_up": False, "status": {
+                "t": t0 - 3600, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_stale", "cpus": 8,
+                    "ram_fit": {"peak": 1.0, "ram": 32.0, "sug": 3, "by": "tag", "cls": "stale_only"},
+                }],
+            }},
+        ]}
+        return glob
+
+
+class AlertSourceTest(LargeTest):
+    def test_no_legacy_alert_keys_in_labmon_source(self):
+        """静态防回退扫描：labmon/ 非注释代码行不得残留任何旧告警键发射或双兼容判断（Q12）。"""
+        legacy_rx = re.compile(
+            r"\b(?:ssh_fail|ephemeral_down|ephemeral_ttl_warn|ephemeral_disk_low|borrow_cut)\b|borrow_due:"
+        )
+        hits: list[str] = []
+        for _p, rel in SCAN.iter_files(ROOT, "labmon", (".py", ".js", ".html")):
+            for ln in SCAN.code_lines(ROOT, rel):
+                if legacy_rx.search(ln):
+                    hits.append(f"{rel}: {ln.strip()}")
+        self.assertEqual(hits, [], "检测到残留旧告警键代码行（违反 #690 Q12 / #715）：\n  - " + "\n  - ".join(hits))
 
 
 if __name__ == "__main__":
