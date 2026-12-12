@@ -829,168 +829,7 @@ module.exports = function register(ctx) {
     }
   });
 
-  ta("overview", "#481 PR2 独立主机四态徽章、可视化带头像选人 UI、被共享管理员零管理权与撤回共享确认框", async () => {
-    const S = JSON.parse(JSON.stringify(OV));
-    const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
-    const pubH = {...baseH, id: "pub-fix", label: "公共机", standalone: true, transport: "agent", platform_kind: "none",
-      owner: null, host_kind: "public", shared_count: 0, worker_up: true,
-      caps: {...baseH.caps, link: "agent", home: ["local", "pub-fix"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
-      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
-    const privH = {...baseH, id: "bob-priv", label: "Bob私有", standalone: true, transport: "agent", platform_kind: "none",
-      owner: "bob", host_kind: "personal", shared_count: 0, worker_up: true,
-      caps: {...baseH.caps, link: "agent", home: ["local", "bob-priv"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
-      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
-    const shH = {...baseH, id: "bob-sh", label: "Bob共享", standalone: true, transport: "agent", platform_kind: "none",
-      owner: "bob", host_kind: "owner_shared", shared_count: 2, worker_up: true,
-      caps: {...baseH.caps, link: "agent", home: ["local", "bob-sh"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "owner_shared", keepalive: "none", pool: null},
-      tags: [{k: "tenancy", text: "个人·共享", tip: "个人共享主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
-    // 机主优先排位解释（rankTip owner_prio）
-    shH.status = {
-      ...shH.status,
-      waiting: [
-        {project: "proj-a", name: "own_w1", since: NOW - 60, why: "显存不够", pos: {n: 1, puse: 8.0, owner_prio: true, focus: false, ratio: 8.0}},
-        {project: "proj-b", name: "guest_w1", since: NOW - 300, why: "显存不够", pos: {n: 2, puse: 0.2, focus: false, ratio: 0.2}},
-      ],
-    };
-    S.hosts = [pubH, privH, shH];
-    S.avatars = {users: {alice: "v1"}, people: {}};
-    const cands = [
-      {name: "alice", person: "爱丽丝", avatar_v: "v1"},
-      {name: "bob", person: "鲍勃", avatar_v: null},
-      {name: "boss", person: "管理员", avatar_v: null},
-      {name: "carol", person: "卡罗尔", avatar_v: null},
-    ];
-    const reqLog = [];
-    const mkFetch = (apiHosts) => async (u, o = {}) => {
-      const m = o.method || "GET";
-      const body = o.body ? JSON.parse(o.body) : null;
-      reqLog.push([m, u, body]);
-      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: cands})};
-      if (u === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: apiHosts})};
-      if (u.startsWith("api/hosts/external/") && m === "PATCH") {
-        const usersOut = ["bob", ...(body?.users || [])];
-        return {ok: true, status: 200, json: async () => ({
-          host: {id: "bob-sh", label: "Bob共享", transport: "agent", owner: "bob", users: usersOut, host_kind: usersOut.length > 1 ? "owner_shared" : "personal", shared_count: usersOut.length - 1},
-          msg: body?.force_stop_revoked ? "已撤回 alice 的共享并向 1 个在跑任务发送受控终止请求" : "已撤回 alice 的共享（温和收尾）",
-        })};
-      }
-      if (u.startsWith("api/hosts/external/bob-sh/token")) return {ok: true, status: 200, json: async () => ({token_info: {prefix: "lma_test"}, agent_guide: {}})};
-      if (u.startsWith("collect") || u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
-      return {ok: true, status: 200, json: async () => ({ok: true})};
-    };
-
-    // 1. 机主（bob）视角：看到「实验室公共机」「个人私有」「已共享 2 人」，并看到快捷「共享给…」入口
-    const bobMe = {...USER_ME, name: "bob", write: true, hosts: ["pub-fix", "bob-priv", "bob-sh"]};
-    const bobApiHosts = [
-      {id: "pub-fix", standalone: true, transport: "agent", owner: null, host_kind: "public", shared_count: 0},
-      {id: "bob-priv", standalone: true, transport: "agent", owner: "bob", host_kind: "personal", shared_count: 0, users: ["bob"]},
-      {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2, users: ["bob", "alice", "boss"],
-       user_activity: {alice: {running: 1, queued: 1, queues: 1}, boss: {running: 0, queued: 2, queues: 1}}},
-    ];
-    const B = mkCtx(ctx.ovSrc, S, {hash: "#/", filename: "overview.js", me: bobMe, fetch: mkFetch(bobApiHosts)});
-    B.RR = RR;
-    const bobHome = page(B, "#/");
-    clean(bobHome, "#481 机主总览统一标签");
-    has(bobHome, ">本机盘</span>");
-    has(bobHome, ">个人</span>");
-    has(bobHome, ">个人·共享</span>");
-    // rankTip 解释机主非抢占优先
-    const rTip1 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[0], ws); })()');
-    const rTip2 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[1], ws); })()');
-    has(rTip1, "机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行");
-    has(rTip2, "属于本机机主，个人共享机有空资源时机主优先放行");
-
-    // 2. 被共享管理员（boss）视角：总览主机墙看到统一标签，且对他人共享机 bob-sh 绝无编辑/共享/启停按钮
-    const bossMe = {...ADMIN_ME, name: "boss", scopes: ["read", "project", "admin", "deploy"]};
-    const SAdm = JSON.parse(JSON.stringify(S));
-    SAdm.hosts = [pubH, shH];
-    const A = mkCtx(ctx.ovSrc, SAdm, {hash: "#/", filename: "overview.js", me: bossMe, fetch: mkFetch([
-      {id: "pub-fix", standalone: true, transport: "agent", owner: null, host_kind: "public", shared_count: 0, users: ["alice"]},
-      {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2},
-    ])});
-    A.RR = RR;
-    page(A, "#/hosts");
-    await new Promise(r => setTimeout(r, 10));
-    const admStand = el(A, "view").innerHTML;
-    clean(admStand, "#481 被共享管理员主机页");
-    has(admStand, ">本机盘</span>");
-    has(admStand, ">个人·共享</span>");
-    has(admStand, 'data-drw="#/ext/pub-fix"', "管理员可编辑实验室公共机");
-    ok(!admStand.includes('data-drw="#/ext/bob-sh"') && !admStand.includes('data-drw="#/ext/share/bob-sh"'), "被共享管理员对他人共享机绝不能显示编辑或共享按钮");
-    ok(!admStand.includes('data-swk="open-stop" data-id="bob-sh"'), "被共享管理员对他人共享机绝不能显示停止 worker 按钮");
-    // 管理员新增外部机抽屉：展示公共/私有二选一分段开关 + 带头像选人芯片，彻底无手输文本框
-    page(A, "#/ext/new");
-    await new Promise(r => setTimeout(r, 10));
-    const admNew = el(A, "drwp").innerHTML;
-    clean(admNew, "#481 管理员新增外部机抽屉");
-    has(admNew, 'data-extseg="host_mode" data-val="public"');
-    has(admNew, 'data-extseg="host_mode" data-val="personal"');
-    has(admNew, "实验室公共固定机");
-    has(admNew, "个人私有主机");
-    has(admNew, 'data-upick="users"');
-    has(admNew, "api/avatar/alice?v=v1", "已设自定义头像的候选人芯片应渲染头像图片");
-    ok(!admNew.includes('data-extf="owner"') && !admNew.includes('data-extf="users"'), "彻底删除手输 owner/users 文本框");
-    // 切到个人私有主机模式：出现单选机主芯片选择器，多选共享芯片自动排除所选机主
-    run(A, 'extSegAct("host_mode", "personal")');
-    const admPers = el(A, "drwp").innerHTML;
-    has(admPers, 'data-upick="owner"');
-    ok(!admPers.includes('data-upick="users" data-upick-mode="multi" data-u="boss"'), "个人私有模式下共享芯片应排除当前机主 boss");
-
-    // 3. 机主（bob）打开快捷共享抽屉 #/ext/share/bob-sh：自动排除 bob 自己，取消勾选有在跑任务的 alice 弹出撤回确认框并支持可选强停
-    reqLog.length = 0;
-    page(B, "#/ext/share/bob-sh");
-    await new Promise(r => setTimeout(r, 10));
-    const shDrw = el(B, "drwp").innerHTML;
-    clean(shDrw, "#481 快捷共享抽屉");
-    has(shDrw, "共享主机 · bob-sh");
-    has(shDrw, 'data-upick="users" data-upick-mode="multi" data-u="alice"');
-    has(shDrw, 'data-upick="users" data-upick-mode="multi" data-u="boss"');
-    ok(!shDrw.includes('data-upick="users" data-upick-mode="multi" data-u="bob"'), "机主自身不应出现在共享多选芯片中");
-    // 取消勾选 alice（在跑 1 个，待跑 1 个）并点保存 → 弹出撤回确认框（含强停勾选框），暂不发 PATCH
-    run(B, 'userPickerToggle("users", "alice", "multi"); extAct("save")');
-    const revHtml = el(B, "drwp").innerHTML;
-    clean(revHtml, "#481 撤回共享确认框（有在跑）");
-    has(revHtml, "确认撤回 alice 的共享授权？");
-    has(revHtml, 'data-extf="forceStopRevoked"', "被撤回者有在跑任务时应展示强停勾选框");
-    ok(!reqLog.some(([m]) => m === "PATCH"), "未确认前不应发出 PATCH 请求");
-    // 勾选强停并确认保存 → 发出 PATCH 并携带 force_stop_revoked: true
-    run(B, 'extInput({dataset: {extf: "forceStopRevoked"}, type: "checkbox", checked: true}, "change")');
-    await run(B, 'extAct("save-confirm")');
-    const patchCall = reqLog.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/bob-sh");
-    ok(!!patchCall, "确认撤回后应发送 PATCH api/hosts/external/bob-sh");
-    ok(patchCall[2]?.force_stop_revoked === true, "勾选强停后应传 force_stop_revoked: true");
-    ok(JSON.stringify(patchCall[2]?.users) === '["boss"]', "保留未撤回的 boss：" + JSON.stringify(patchCall[2]?.users));
-    // 仅撤回只有待跑队列没有在跑任务的 boss → 弹出确认框但不展示强停勾选框
-    reqLog.length = 0;
-    run(B, 'userPickerToggle("users", "boss", "multi"); extAct("save")');
-    const revQueueOnly = el(B, "drwp").innerHTML;
-    has(revQueueOnly, "确认撤回 boss 的共享授权？");
-    ok(!revQueueOnly.includes('data-extf="forceStopRevoked"'), "被撤回者无在跑任务时不应显示强停勾选框");
-    await run(B, 'extAct("save-confirm")');
-    const patchCall2 = reqLog.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/bob-sh");
-    ok(!!patchCall2 && !patchCall2[2]?.force_stop_revoked, "温和收尾确认不应传 force_stop_revoked");
-
-    // 4. Codex 审查回归（P2）：候选账号接口返回 503 时必须停止自动重发（不因 render(false) 死循环），仅点击「重试」时再发
-    let failCandHits = 0;
-    const failFetch = async url => {
-      if (url === "api/hosts/external/candidates") {
-        failCandHits++;
-        return {ok: false, status: 503, json: async () => ({error: "服务暂时不可用"})};
-      }
-      return {ok: true, status: 200, json: async () => ({hosts: []})};
-    };
-    const F = mkCtx(ctx.ovSrc, SAdm, {hash: "#/ext/new", filename: "overview.js", me: bossMe, fetch: failFetch});
-    F.RR = RR;
-    page(F, "#/ext/new");
-    await new Promise(r => setTimeout(r, 30));
-    ok(failCandHits === 1, "候选账号接口 503 失败后不应在渲染中循环重试，实际请求次数：" + failCandHits);
-    has(el(F, "drwp").innerHTML, "加载成员列表失败");
-    has(el(F, "drwp").innerHTML, 'data-upick-act="reload"');
-    // 手动点击重试按钮才再次请求
-    await run(F, 'userPickerAct("reload", "users")');
-    await new Promise(r => setTimeout(r, 15));
-    ok(failCandHits === 2, "用户点击重试按钮应触发第 2 次请求，实际：" + failCandHits);
-  });
+  registerHostSharing(ctx, makeHostSharingSetup(ctx));
 
   ta("overview", "#780 统一主机抽屉交互、可点击面包屑、抽屉功能补强与 Colab 选项卡主次重构", async () => {
     const S = JSON.parse(JSON.stringify(OV));
@@ -1274,3 +1113,177 @@ module.exports = function register(ctx) {
     ok(!hUser.includes("撤回常驻") && !hUser.includes("data-dem"), "普通用户 hostDrawer 绝不可见撤回常驻");
   });
 };
+
+function makeHostSharingSetup(ctx) {
+  const {OV, NOW} = ctx;
+  return () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
+    const pubH = {...baseH, id: "pub-fix", label: "公共机", standalone: true, transport: "agent", platform_kind: "none",
+      owner: null, host_kind: "public", shared_count: 0, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "pub-fix"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
+    const privH = {...baseH, id: "bob-priv", label: "Bob私有", standalone: true, transport: "agent", platform_kind: "none",
+      owner: "bob", host_kind: "personal", shared_count: 0, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "bob-priv"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
+    const shH = {...baseH, id: "bob-sh", label: "Bob共享", standalone: true, transport: "agent", platform_kind: "none",
+      owner: "bob", host_kind: "owner_shared", shared_count: 2, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "bob-sh"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "owner_shared", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人·共享", tip: "个人共享主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
+    // 机主优先排位解释（rankTip owner_prio）
+    shH.status = {
+      ...shH.status,
+      waiting: [
+        {project: "proj-a", name: "own_w1", since: NOW - 60, why: "显存不够", pos: {n: 1, puse: 8.0, owner_prio: true, focus: false, ratio: 8.0}},
+        {project: "proj-b", name: "guest_w1", since: NOW - 300, why: "显存不够", pos: {n: 2, puse: 0.2, focus: false, ratio: 0.2}},
+      ],
+    };
+    S.hosts = [pubH, privH, shH];
+    S.avatars = {users: {alice: "v1"}, people: {}};
+    const cands = [
+      {name: "alice", person: "爱丽丝", avatar_v: "v1"},
+      {name: "bob", person: "鲍勃", avatar_v: null},
+      {name: "boss", person: "管理员", avatar_v: null},
+      {name: "carol", person: "卡罗尔", avatar_v: null},
+    ];
+    const reqLog = [];
+    const mkFetch = (apiHosts) => async (u, o = {}) => {
+      const m = o.method || "GET";
+      const body = o.body ? JSON.parse(o.body) : null;
+      reqLog.push([m, u, body]);
+      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: cands})};
+      if (u === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: apiHosts})};
+      if (u.startsWith("api/hosts/external/") && m === "PATCH") {
+        const usersOut = ["bob", ...(body?.users || [])];
+        return {ok: true, status: 200, json: async () => ({
+          host: {id: "bob-sh", label: "Bob共享", transport: "agent", owner: "bob", users: usersOut, host_kind: usersOut.length > 1 ? "owner_shared" : "personal", shared_count: usersOut.length - 1},
+          msg: body?.force_stop_revoked ? "已撤回 alice 的共享并向 1 个在跑任务发送受控终止请求" : "已撤回 alice 的共享（温和收尾）",
+        })};
+      }
+      if (u.startsWith("api/hosts/external/bob-sh/token")) return {ok: true, status: 200, json: async () => ({token_info: {prefix: "lma_test"}, agent_guide: {}})};
+      if (u.startsWith("collect") || u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+
+    return {S, pubH, shH, reqLog, mkFetch};
+  };
+}
+
+function registerHostSharing(ctx, setup) {
+  const {ok, ta, clean, has, ADMIN_ME, USER_ME, RR, mkCtx, run, el, page} = ctx;
+  ta("overview", "#481 PR2 独立主机四态徽章、可视化带头像选人 UI、被共享管理员零管理权与撤回共享确认框", async () => {
+    const {S, pubH, shH, reqLog, mkFetch} = setup();
+    // 1. 机主（bob）视角：看到「实验室公共机」「个人私有」「已共享 2 人」，并看到快捷「共享给…」入口
+    const bobMe = {...USER_ME, name: "bob", write: true, hosts: ["pub-fix", "bob-priv", "bob-sh"]};
+    const bobApiHosts = [
+      {id: "pub-fix", standalone: true, transport: "agent", owner: null, host_kind: "public", shared_count: 0},
+      {id: "bob-priv", standalone: true, transport: "agent", owner: "bob", host_kind: "personal", shared_count: 0, users: ["bob"]},
+      {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2, users: ["bob", "alice", "boss"],
+       user_activity: {alice: {running: 1, queued: 1, queues: 1}, boss: {running: 0, queued: 2, queues: 1}}},
+    ];
+    const B = mkCtx(ctx.ovSrc, S, {hash: "#/", filename: "overview.js", me: bobMe, fetch: mkFetch(bobApiHosts)});
+    B.RR = RR;
+    const bobHome = page(B, "#/");
+    clean(bobHome, "#481 机主总览统一标签");
+    has(bobHome, ">本机盘</span>");
+    has(bobHome, ">个人</span>");
+    has(bobHome, ">个人·共享</span>");
+    // rankTip 解释机主非抢占优先
+    const rTip1 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[0], ws); })()');
+    const rTip2 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[1], ws); })()');
+    has(rTip1, "机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行");
+    has(rTip2, "属于本机机主，个人共享机有空资源时机主优先放行");
+
+    // 2. 被共享管理员（boss）视角：总览主机墙看到统一标签，且对他人共享机 bob-sh 绝无编辑/共享/启停按钮
+    const bossMe = {...ADMIN_ME, name: "boss", scopes: ["read", "project", "admin", "deploy"]};
+    const SAdm = JSON.parse(JSON.stringify(S));
+    SAdm.hosts = [pubH, shH];
+    const A = mkCtx(ctx.ovSrc, SAdm, {hash: "#/", filename: "overview.js", me: bossMe, fetch: mkFetch([
+      {id: "pub-fix", standalone: true, transport: "agent", owner: null, host_kind: "public", shared_count: 0, users: ["alice"]},
+      {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2},
+    ])});
+    A.RR = RR;
+    page(A, "#/hosts");
+    await new Promise(r => setTimeout(r, 10));
+    const admStand = el(A, "view").innerHTML;
+    clean(admStand, "#481 被共享管理员主机页");
+    has(admStand, ">本机盘</span>");
+    has(admStand, ">个人·共享</span>");
+    has(admStand, 'data-drw="#/ext/pub-fix"', "管理员可编辑实验室公共机");
+    ok(!admStand.includes('data-drw="#/ext/bob-sh"') && !admStand.includes('data-drw="#/ext/share/bob-sh"'), "被共享管理员对他人共享机绝不能显示编辑或共享按钮");
+    ok(!admStand.includes('data-swk="open-stop" data-id="bob-sh"'), "被共享管理员对他人共享机绝不能显示停止 worker 按钮");
+    // 管理员新增外部机抽屉：展示公共/私有二选一分段开关 + 带头像选人芯片，彻底无手输文本框
+    page(A, "#/ext/new");
+    await new Promise(r => setTimeout(r, 10));
+    const admNew = el(A, "drwp").innerHTML;
+    clean(admNew, "#481 管理员新增外部机抽屉");
+    has(admNew, 'data-extseg="host_mode" data-val="public"');
+    has(admNew, 'data-extseg="host_mode" data-val="personal"');
+    has(admNew, "实验室公共固定机");
+    has(admNew, "个人私有主机");
+    has(admNew, 'data-upick="users"');
+    has(admNew, "api/avatar/alice?v=v1", "已设自定义头像的候选人芯片应渲染头像图片");
+    ok(!admNew.includes('data-extf="owner"') && !admNew.includes('data-extf="users"'), "彻底删除手输 owner/users 文本框");
+    // 切到个人私有主机模式：出现单选机主芯片选择器，多选共享芯片自动排除所选机主
+    run(A, 'extSegAct("host_mode", "personal")');
+    const admPers = el(A, "drwp").innerHTML;
+    has(admPers, 'data-upick="owner"');
+    ok(!admPers.includes('data-upick="users" data-upick-mode="multi" data-u="boss"'), "个人私有模式下共享芯片应排除当前机主 boss");
+
+    // 3. 机主（bob）打开快捷共享抽屉 #/ext/share/bob-sh：自动排除 bob 自己，取消勾选有在跑任务的 alice 弹出撤回确认框并支持可选强停
+    reqLog.length = 0;
+    page(B, "#/ext/share/bob-sh");
+    await new Promise(r => setTimeout(r, 10));
+    const shDrw = el(B, "drwp").innerHTML;
+    clean(shDrw, "#481 快捷共享抽屉");
+    has(shDrw, "共享主机 · bob-sh");
+    has(shDrw, 'data-upick="users" data-upick-mode="multi" data-u="alice"');
+    has(shDrw, 'data-upick="users" data-upick-mode="multi" data-u="boss"');
+    ok(!shDrw.includes('data-upick="users" data-upick-mode="multi" data-u="bob"'), "机主自身不应出现在共享多选芯片中");
+    // 取消勾选 alice（在跑 1 个，待跑 1 个）并点保存 → 弹出撤回确认框（含强停勾选框），暂不发 PATCH
+    run(B, 'userPickerToggle("users", "alice", "multi"); extAct("save")');
+    const revHtml = el(B, "drwp").innerHTML;
+    clean(revHtml, "#481 撤回共享确认框（有在跑）");
+    has(revHtml, "确认撤回 alice 的共享授权？");
+    has(revHtml, 'data-extf="forceStopRevoked"', "被撤回者有在跑任务时应展示强停勾选框");
+    ok(!reqLog.some(([m]) => m === "PATCH"), "未确认前不应发出 PATCH 请求");
+    // 勾选强停并确认保存 → 发出 PATCH 并携带 force_stop_revoked: true
+    run(B, 'extInput({dataset: {extf: "forceStopRevoked"}, type: "checkbox", checked: true}, "change")');
+    await run(B, 'extAct("save-confirm")');
+    const patchCall = reqLog.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/bob-sh");
+    ok(!!patchCall, "确认撤回后应发送 PATCH api/hosts/external/bob-sh");
+    ok(patchCall[2]?.force_stop_revoked === true, "勾选强停后应传 force_stop_revoked: true");
+    ok(JSON.stringify(patchCall[2]?.users) === '["boss"]', "保留未撤回的 boss：" + JSON.stringify(patchCall[2]?.users));
+    // 仅撤回只有待跑队列没有在跑任务的 boss → 弹出确认框但不展示强停勾选框
+    reqLog.length = 0;
+    run(B, 'userPickerToggle("users", "boss", "multi"); extAct("save")');
+    const revQueueOnly = el(B, "drwp").innerHTML;
+    has(revQueueOnly, "确认撤回 boss 的共享授权？");
+    ok(!revQueueOnly.includes('data-extf="forceStopRevoked"'), "被撤回者无在跑任务时不应显示强停勾选框");
+    await run(B, 'extAct("save-confirm")');
+    const patchCall2 = reqLog.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/bob-sh");
+    ok(!!patchCall2 && !patchCall2[2]?.force_stop_revoked, "温和收尾确认不应传 force_stop_revoked");
+
+    // 4. Codex 审查回归（P2）：候选账号接口返回 503 时必须停止自动重发（不因 render(false) 死循环），仅点击「重试」时再发
+    let failCandHits = 0;
+    const failFetch = async url => {
+      if (url === "api/hosts/external/candidates") {
+        failCandHits++;
+        return {ok: false, status: 503, json: async () => ({error: "服务暂时不可用"})};
+      }
+      return {ok: true, status: 200, json: async () => ({hosts: []})};
+    };
+    const F = mkCtx(ctx.ovSrc, SAdm, {hash: "#/ext/new", filename: "overview.js", me: bossMe, fetch: failFetch});
+    F.RR = RR;
+    page(F, "#/ext/new");
+    await new Promise(r => setTimeout(r, 30));
+    ok(failCandHits === 1, "候选账号接口 503 失败后不应在渲染中循环重试，实际请求次数：" + failCandHits);
+    has(el(F, "drwp").innerHTML, "加载成员列表失败");
+    has(el(F, "drwp").innerHTML, 'data-upick-act="reload"');
+    // 手动点击重试按钮才再次请求
+    await run(F, 'userPickerAct("reload", "users")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(failCandHits === 2, "用户点击重试按钮应触发第 2 次请求，实际：" + failCandHits);
+  });
+}

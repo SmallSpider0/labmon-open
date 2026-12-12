@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, EVN, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
@@ -319,183 +319,9 @@ module.exports = function register(ctx) {
     ok(run(O, "SF.at(-1)[1].weight") === 2.5, "内联输入防抖后应提交 2.5");
   });
 
-  t("overview", "写请求经 postJSON：带 JSON 类型与 JSON 请求体，看板只认 application/json 的 POST（#158）；原来没带类型的立即采集（两页）、续租预备、探测也经它", () => {
-    const O2 = ovCtx(OV, RR), P2 = mkCtx(pgSrc, PJ, {filename: "page.js"});
-    const spy = `SF = []; fetch = (u, o) => { SF.push([u, o.method, o.headers?.["Content-Type"], o.body]); return new Promise(() => {}); };`;
-    run(O2, spy + `collectNow(); collectNow(true); renewAct("reserve", "srv-a"); probeNow("srv-a")`);
-    run(P2, spy + `collectNow()`);
-    const got = C => run(C, "JSON.stringify(SF)");
-    ok(got(O2) === JSON.stringify([["collect", "POST", "application/json", "{}"], ["collect?fresh=1", "POST", "application/json", "{}"],
-      ["renew/srv-a/reserve", "POST", "application/json", "{}"], ["fleet/probe/srv-a", "POST", "application/json", "{}"]]), "工作台：" + got(O2));
-    ok(got(P2) === JSON.stringify([["collect", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
-  });
+  registerPostAndNetworkRetries(ctx);
 
-  // 看板服务重启的那几秒（#177）：fetch 抛 TypeError（Safari「Load failed」）。页面上不露原始报错，说人话；
-  // 定时取数只在顶栏标连不上、提早再试，连上自动恢复；立即采集与读数据自动重试；会改状态的写请求只发一次、提示再点
-  const NETFAIL = `fetch = (u, o) => { SF.push(u); return Promise.reject(new TypeError("Load failed")); }`;
-  const NETTIMERS = `T = []; setTimeout = (f, ms) => { T.push(ms); if (ms < 15000 && !NOT) Promise.resolve().then(f); return 0; }; NOT = false;`;
-  ta("overview", "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发", async () => {
-    const O = ovCtx(OV, RR);
-    run(O, `N = 0; ${NETTIMERS}
-      fetch = () => {
-        if (++N === 1) return Promise.reject(new TypeError("Load failed"));
-        return Promise.resolve({ok: true, json: async () => D.fleet});
-      };`);
-    await run(O, 'probeNow("srv-a")');
-    ok(run(O, 'N === 2 && !PERR["srv-a"] && !PROBING'), "收响应前断开后没有自动恢复");
-    run(O, `N = 0; R = 0; fetch = u => {
-      if (u === "overview.json") { R++; return Promise.resolve({ok: true, json: async () => D}); }
-      N++; return Promise.resolve({ok: true, json: async () => { throw new TypeError("Load failed"); }});
-    };`);
-    await run(O, 'probeNow("srv-a")');
-    ok(run(O, 'N === 1 && R === 1 && PERR["srv-a"] === "探测失败：" + netText("write")'), "读响应体断开后没有刷新概览，重发了探测或露出原始错误");
-    run(O, `N = 0; fetch = () => { N++; return Promise.resolve({ok: false, status: 409, json: async () => ({error: "回到内网再操作"})}); };`);
-    await run(O, 'probeNow("srv-a")');
-    ok(run(O, 'N === 1 && PERR["srv-a"] === "探测失败：回到内网再操作"'), "HTTP 拒绝应直接显示服务端原因");
-  });
-  ta("overview", "看板服务连不上（#177）：顶栏一句人话、提早重试、连上恢复；立即采集与读数自动重试；会改状态的写请求不重发", async () => {
-    const O = ovCtx(OV, RR);
-    run(O, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
-    await run(O, "poll()");
-    const off = run(O, "OFFLINE");
-    ok(off === run(O, 'netText("poll")') && !/Load failed/.test(off), "定时取数连不上：" + off);
-    run(O, "render(true)"); const top = el(O, "top").innerHTML;
-    has(top, run(O, 'netText("poll")'), "顶栏"); ok(!/Load failed/.test(top), "顶栏露了浏览器的原始报错");
-    ok(run(O, "T.some(ms => ms < 15000)"), "连不上时没有提早再取：" + run(O, "JSON.stringify(T)"));
-    run(O, `fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
-    await run(O, "poll()"); ok(run(O, "OFFLINE") === null, "连上了还标着连不上");
-    // 立即采集：连不上两次后连上，自动重试到成
-    run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
-    await run(O, "collectNow()");
-    ok(run(O, "SF.filter(u => u === 'collect').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
-    // 一直连不上：重试完说一句，不露原始报错
-    run(O, `SF = []; ${NETFAIL}`); await run(O, "collectNow()");
-    ok(run(O, "SF.length") === run(O, "NET_WAIT.length") + 1, "立即采集重试次数：" + run(O, "SF.length"));
-    ok(run(O, "OFFLINE") === "立即采集失败：" + run(O, 'netText("gave")'), "重试完的说法：" + run(O, "OFFLINE"));
-    // 读数据（记录）：连不上一次后连上
-    run(O, `SF = []; N = 0; fetch = u => { SF.push(u); return ++N <= 1 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve({rows: [], more: false})}); }`);
-    await run(O, `loadRecs("host=srv-a")`); ok(run(O, "SF.length") === 2 && !run(O, 'RECS["host=srv-a"].err'), "读记录没自动重试：" + run(O, "JSON.stringify(RECS)"));
-    // 会改状态的写请求：只发一次，说法是 netText("write")
-    const W = run(O, 'netText("write")');
-    run(O, `SF = []; POP = null; ${NETFAIL}`);
-    await run(O, `schedAct("wu", "proj-a")`);
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "SF.filter(u => u.startsWith('sched/')).length") === 1, "改权重连不上时重发了：" + run(O, "JSON.stringify(SF)"));
-    ok(run(O, "SMSG") === "改权重没成：" + W, "改权重的提示：" + run(O, "SMSG"));
-    await run(O, `renewAct("reserve", "srv-a")`);
-    ok(run(O, "SF.filter(u => u.startsWith('renew/')).length") === 1, "预备续租连不上时重发了");
-    ok(run(O, 'RERR["srv-a"]') === W, "预备续租的提示：" + run(O, 'RERR["srv-a"]'));
-    let err = null; try { await run(O, `regPost("rm", {items: []})`); } catch (e) { err = e; }
-    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('reg/')).length") === 1, "移除登记连不上时重发了或说法不对");
-    err = null; try { await run(O, `fleetPost("renew", {})`); } catch (e) { err = e; }
-    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('fleet/op/')).length") === 1, "平台操作连不上时重发了或说法不对");
-  });
-  ta("project", "项目页：看板服务连不上（#177）时顶栏一句人话、提早重试、连上恢复；立即采集自动重试", async () => {
-    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
-    run(P, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
-    await run(P, "poll()");
-    ok(run(P, "OFFLINE") === run(P, 'netText("poll")'), "项目页定时取数连不上：" + run(P, "OFFLINE"));
-    run(P, "render()"); const app = P.document.getElementById("app").innerHTML;
-    has(app, run(P, 'netText("poll")'), "项目页顶栏"); ok(!/Load failed/.test(app), "项目页露了浏览器的原始报错");
-    ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
-    run(P, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed"))
-      : Promise.resolve({ok: true, json: () => Promise.resolve(u === "collect" ? JSON.parse(JSON.stringify(D)) : {})}); }`);
-    await run(P, "collectNow()");
-    ok(run(P, "SF.filter(u => u === 'collect').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
-  });
-  ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
-    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来
-    run(P, `SF = []; EV_PROM = null; EV_INFLIGHT = 0; ${NETFAIL}; DONE = false; loadEvents().then(() => { DONE = true; })`);
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-    ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
-    run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
-    await run(P, "poll()");
-    await run(P, "EV_PROM");
-    ok(run(P, "SF.some(u => u.startsWith('events.json?days='))") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
-  });
-
-  t("common", "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）", () => {
-    for (const fn of ["etagFetch", "etagClear", "visPoll"]) once(fn);
-  });
-
-  ta("overview", "工作台 ETag/304 跳过解析与重绘、collectNow 清 ETag、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
-    const O = ovCtx(OV, RR);
-    run(O, `
-      CALLS = []; RENDERS = 0;
-      const _render0 = render;
-      render = how => { RENDERS++; return _render0(how); };
-      fetch = (u, o) => {
-        CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
-        if (CALLS.length === 1) {
-          return Promise.resolve({
-            ok: true, status: 200,
-            headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
-            json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10}),
-          });
-        }
-        return Promise.resolve({
-          ok: false, status: 304,
-          headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
-          json: async () => { throw new Error("304 不应调用 json()"); },
-        });
-      };
-    `);
-    await run(O, "poll()");
-    ok(run(O, "RENDERS") === 1 && run(O, 'ETAGS["overview.json"]') === '"ov-v1"', "首次 200 应记录 ETag 并重画");
-    await run(O, "poll()");
-    ok(run(O, "RENDERS") === 1, "304 不应触发重绘：" + run(O, "RENDERS"));
-    ok(run(O, "CALLS[1][1]") === '"ov-v1"', "第二次轮询应带 If-None-Match：" + run(O, "JSON.stringify(CALLS)"));
-    // 离线后收到 304 应清除 OFFLINE 并重画一次
-    run(O, 'OFFLINE = "暂时连不上"');
-    await run(O, "poll()");
-    ok(run(O, "OFFLINE") === null && run(O, "RENDERS") === 2, "离线恢复收到 304 应清除离线状态并重画");
-    // visibilitychange 后台暂停与切回前台立即补拉（带当前 ETag）
-    run(O, `
-      IVS = new Map(); NID = 0; CLEARED = [];
-      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
-      clearInterval = id => { CLEARED.push(id); IVS.delete(id); };
-      CALLS = [];
-      document.hidden = true;
-    `);
-    fire(O, "visibilitychange", O.document);
-    ok(run(O, "IVS.size") === 0, "切后台不应存在活跃轮询定时器");
-    run(O, "document.hidden = false");
-    fire(O, "visibilitychange", O.document);
-    await new Promise(r => setImmediate(r));
-    ok(run(O, "CALLS.length") === 1 && run(O, "CALLS[0][0]") === "overview.json" && run(O, "CALLS[0][1]") === '"ov-v1"',
-      "切回前台应立即带 If-None-Match 补拉一次：" + run(O, "JSON.stringify(CALLS)"));
-    ok(run(O, "IVS.size") === 1 && [...O.IVS.values()][0].ms === 15000, "切回前台应恢复 15s 定时器");
-    run(O, "document.hidden = true");
-    fire(O, "visibilitychange", O.document);
-    ok(run(O, "IVS.size") === 0 && run(O, "CLEARED.length") >= 1, "再次切后台应暂停轮询定时器");
-    // 手动立即采集成功后清除旧 ETag
-    run(O, `fetch = (u, o) => {
-      CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
-      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(D))});
-    }`);
-    await run(O, "collectNow()");
-    ok(!run(O, 'ETAGS["overview.json"]'), "collectNow 成功后应清除旧 ETag");
-    // 响应体读取/解析失败时不得提前写入 ETag（Codex P2）
-    run(O, `
-      ETAGS["overview.json"] = '"ov-old"';
-      fetch = () => Promise.resolve({
-        ok: true, status: 200,
-        headers: {get: k => k.toLowerCase() === "etag" ? '"ov-broken"' : null},
-        json: async () => { throw new TypeError("Load failed"); },
-      });
-    `);
-    await run(O, "poll()");
-    ok(run(O, 'ETAGS["overview.json"]') === '"ov-old"', "响应体读取失败不应写入新 ETag：" + run(O, 'ETAGS["overview.json"]'));
-    // 后台状态下在途请求断连失败时不得重新安排 pollNet 重试定时器（Codex P2）
-    run(O, `
-      RETRY_T = [];
-      setTimeout = (fn, ms) => { RETRY_T.push(ms); return 1; };
-      document.hidden = true;
-      fetch = () => Promise.reject(new TypeError("Load failed"));
-    `);
-    await run(O, "poll()");
-    ok(run(O, "RETRY_T.length") === 0, "隐藏页断连失败不应启动重试定时器：" + run(O, "JSON.stringify(RETRY_T)"));
-  });
+  registerOverviewPolling(ctx);
 
   ta("project", "项目页 ETag/304 跳过解析与重绘、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
@@ -542,37 +368,7 @@ module.exports = function register(ctx) {
     ok(run(P, "IVS.size") === 0, "项目页再次切后台应暂停轮询");
   });
 
-  ta("project", "#519 隐藏项目 iframe 暂停 15s 轮询、切回超 15s 立即补拉、poll/collectNow 异步刷新 events 不阻塞 UI", async () => {
-    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
-    run(P, `
-      IVS = new Map(); NID = 0; CALLS = []; REDRAWS = 0; EVOK = true;
-      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
-      clearInterval = id => { IVS.delete(id); };
-      const _rd0 = redraw; redraw = () => { REDRAWS++; return _rd0(); };
-      let evResolve;
-      globalThis._evPending = new Promise(r => { evResolve = r; });
-      globalThis._evResolve = evResolve;
-      fetch = (u, o) => {
-        CALLS.push(u);
-        if (u.startsWith("events.json")) return globalThis._evPending;
-        if (u === "collect") return Promise.resolve({ok: true, status: 200, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 20})});
-        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10})});
-      };
-      POLL_CTL = visPoll(poll, 15000, frameVisible);
-    `);
-    ok(run(P, "IVS.size") === 1, "可见 iframe 应开启轮询");
-    run(P, "window.setActive(false)");
-    ok(run(P, "IVS.size") === 0, "隐藏 iframe 应暂停 15s 轮询");
-    await run(P, "poll()");
-    ok(run(P, "CALLS.length") === 0, "隐藏态直接调 poll() 不应发请求");
-    run(P, "lastPollOk = Date.now() - 20000; window.setActive(true)");
-    await new Promise(r => setImmediate(r));
-    ok(run(P, "IVS.size") === 1 && run(P, "CALLS.includes('snapshot.json')") && run(P, "REDRAWS >= 1"),
-      "切回可见且超 15s 应立即补拉并完成 redraw（不死等挂起的 events.json）");
-    // collectNow 拿到新快照后立即解除 BUSY，不死等 events.json
-    await run(P, "collectNow()");
-    ok(run(P, "BUSY === false"), "collectNow 收到快照后应立即解除 BUSY，不等待 events.json");
-  });
+  registerProjectFramePolling(ctx);
 
   ta("overview", "#519 折叠记录卡不偷跑 /records.json、记录页 etagFetch 304 跳过重绘与顶栏/侧栏 diff 防回流", async () => {
     const reqs = [];
@@ -1183,3 +979,222 @@ module.exports = function register(ctx) {
     ok(dBig === "" && dNeg === "" && run(P, `etaRangeText(1e15, null)`) === "—", `越界/负值与 etaRangeText 应一致过滤：${dBig} / ${dNeg}`);
   });
 };
+
+function registerPostAndNetworkRetries(ctx) {
+  const {ok, t, ta, has, pgSrc, OV, PJ, RR, EVN, mkCtx, run, ovCtx, el} = ctx;
+  t("overview", "写请求经 postJSON：带 JSON 类型与 JSON 请求体，看板只认 application/json 的 POST（#158）；原来没带类型的立即采集（两页）、续租预备、探测也经它", () => {
+    const O2 = ovCtx(OV, RR), P2 = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    const spy = `SF = []; fetch = (u, o) => { SF.push([u, o.method, o.headers?.["Content-Type"], o.body]); return new Promise(() => {}); };`;
+    run(O2, spy + `collectNow(); collectNow(true); renewAct("reserve", "srv-a"); probeNow("srv-a")`);
+    run(P2, spy + `collectNow()`);
+    const got = C => run(C, "JSON.stringify(SF)");
+    ok(got(O2) === JSON.stringify([["collect", "POST", "application/json", "{}"], ["collect?fresh=1", "POST", "application/json", "{}"],
+      ["renew/srv-a/reserve", "POST", "application/json", "{}"], ["fleet/probe/srv-a", "POST", "application/json", "{}"]]), "工作台：" + got(O2));
+    ok(got(P2) === JSON.stringify([["collect", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
+  });
+
+  // 看板服务重启的那几秒（#177）：fetch 抛 TypeError（Safari「Load failed」）。页面上不露原始报错，说人话；
+  // 定时取数只在顶栏标连不上、提早再试，连上自动恢复；立即采集与读数据自动重试；会改状态的写请求只发一次、提示再点
+  const NETFAIL = `fetch = (u, o) => { SF.push(u); return Promise.reject(new TypeError("Load failed")); }`;
+  const NETTIMERS = `T = []; setTimeout = (f, ms) => { T.push(ms); if (ms < 15000 && !NOT) Promise.resolve().then(f); return 0; }; NOT = false;`;
+  ta("overview", "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `N = 0; ${NETTIMERS}
+      fetch = () => {
+        if (++N === 1) return Promise.reject(new TypeError("Load failed"));
+        return Promise.resolve({ok: true, json: async () => D.fleet});
+      };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 2 && !PERR["srv-a"] && !PROBING'), "收响应前断开后没有自动恢复");
+    run(O, `N = 0; R = 0; fetch = u => {
+      if (u === "overview.json") { R++; return Promise.resolve({ok: true, json: async () => D}); }
+      N++; return Promise.resolve({ok: true, json: async () => { throw new TypeError("Load failed"); }});
+    };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 1 && R === 1 && PERR["srv-a"] === "探测失败：" + netText("write")'), "读响应体断开后没有刷新概览，重发了探测或露出原始错误");
+    run(O, `N = 0; fetch = () => { N++; return Promise.resolve({ok: false, status: 409, json: async () => ({error: "回到内网再操作"})}); };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 1 && PERR["srv-a"] === "探测失败：回到内网再操作"'), "HTTP 拒绝应直接显示服务端原因");
+  });
+  ta("overview", "看板服务连不上（#177）：顶栏一句人话、提早重试、连上恢复；立即采集与读数自动重试；会改状态的写请求不重发", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
+    await run(O, "poll()");
+    const off = run(O, "OFFLINE");
+    ok(off === run(O, 'netText("poll")') && !/Load failed/.test(off), "定时取数连不上：" + off);
+    run(O, "render(true)"); const top = el(O, "top").innerHTML;
+    has(top, run(O, 'netText("poll")'), "顶栏"); ok(!/Load failed/.test(top), "顶栏露了浏览器的原始报错");
+    ok(run(O, "T.some(ms => ms < 15000)"), "连不上时没有提早再取：" + run(O, "JSON.stringify(T)"));
+    run(O, `fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
+    await run(O, "poll()"); ok(run(O, "OFFLINE") === null, "连上了还标着连不上");
+    // 立即采集：连不上两次后连上，自动重试到成
+    run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
+    await run(O, "collectNow()");
+    ok(run(O, "SF.filter(u => u === 'collect').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
+    // 一直连不上：重试完说一句，不露原始报错
+    run(O, `SF = []; ${NETFAIL}`); await run(O, "collectNow()");
+    ok(run(O, "SF.length") === run(O, "NET_WAIT.length") + 1, "立即采集重试次数：" + run(O, "SF.length"));
+    ok(run(O, "OFFLINE") === "立即采集失败：" + run(O, 'netText("gave")'), "重试完的说法：" + run(O, "OFFLINE"));
+    // 读数据（记录）：连不上一次后连上
+    run(O, `SF = []; N = 0; fetch = u => { SF.push(u); return ++N <= 1 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve({rows: [], more: false})}); }`);
+    await run(O, `loadRecs("host=srv-a")`); ok(run(O, "SF.length") === 2 && !run(O, 'RECS["host=srv-a"].err'), "读记录没自动重试：" + run(O, "JSON.stringify(RECS)"));
+    // 会改状态的写请求：只发一次，说法是 netText("write")
+    const W = run(O, 'netText("write")');
+    run(O, `SF = []; POP = null; ${NETFAIL}`);
+    await run(O, `schedAct("wu", "proj-a")`);
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "SF.filter(u => u.startsWith('sched/')).length") === 1, "改权重连不上时重发了：" + run(O, "JSON.stringify(SF)"));
+    ok(run(O, "SMSG") === "改权重没成：" + W, "改权重的提示：" + run(O, "SMSG"));
+    await run(O, `renewAct("reserve", "srv-a")`);
+    ok(run(O, "SF.filter(u => u.startsWith('renew/')).length") === 1, "预备续租连不上时重发了");
+    ok(run(O, 'RERR["srv-a"]') === W, "预备续租的提示：" + run(O, 'RERR["srv-a"]'));
+    let err = null; try { await run(O, `regPost("rm", {items: []})`); } catch (e) { err = e; }
+    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('reg/')).length") === 1, "移除登记连不上时重发了或说法不对");
+    err = null; try { await run(O, `fleetPost("renew", {})`); } catch (e) { err = e; }
+    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('fleet/op/')).length") === 1, "平台操作连不上时重发了或说法不对");
+  });
+  ta("project", "项目页：看板服务连不上（#177）时顶栏一句人话、提早重试、连上恢复；立即采集自动重试", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
+    await run(P, "poll()");
+    ok(run(P, "OFFLINE") === run(P, 'netText("poll")'), "项目页定时取数连不上：" + run(P, "OFFLINE"));
+    run(P, "render()"); const app = P.document.getElementById("app").innerHTML;
+    has(app, run(P, 'netText("poll")'), "项目页顶栏"); ok(!/Load failed/.test(app), "项目页露了浏览器的原始报错");
+    ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
+    run(P, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed"))
+      : Promise.resolve({ok: true, json: () => Promise.resolve(u === "collect" ? JSON.parse(JSON.stringify(D)) : {})}); }`);
+    await run(P, "collectNow()");
+    ok(run(P, "SF.filter(u => u === 'collect').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
+  });
+  ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来
+    run(P, `SF = []; EV_PROM = null; EV_INFLIGHT = 0; ${NETFAIL}; DONE = false; loadEvents().then(() => { DONE = true; })`);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
+    run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
+    await run(P, "poll()");
+    await run(P, "EV_PROM");
+    ok(run(P, "SF.some(u => u.startsWith('events.json?days='))") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
+  });
+}
+
+function registerOverviewPolling(ctx) {
+  const {ok, t, ta, OV, RR, run, fire, ovCtx, once} = ctx;
+  t("common", "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）", () => {
+    for (const fn of ["etagFetch", "etagClear", "visPoll"]) once(fn);
+  });
+
+  ta("overview", "工作台 ETag/304 跳过解析与重绘、collectNow 清 ETag、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `
+      CALLS = []; RENDERS = 0;
+      const _render0 = render;
+      render = how => { RENDERS++; return _render0(how); };
+      fetch = (u, o) => {
+        CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+        if (CALLS.length === 1) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
+            json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10}),
+          });
+        }
+        return Promise.resolve({
+          ok: false, status: 304,
+          headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
+          json: async () => { throw new Error("304 不应调用 json()"); },
+        });
+      };
+    `);
+    await run(O, "poll()");
+    ok(run(O, "RENDERS") === 1 && run(O, 'ETAGS["overview.json"]') === '"ov-v1"', "首次 200 应记录 ETag 并重画");
+    await run(O, "poll()");
+    ok(run(O, "RENDERS") === 1, "304 不应触发重绘：" + run(O, "RENDERS"));
+    ok(run(O, "CALLS[1][1]") === '"ov-v1"', "第二次轮询应带 If-None-Match：" + run(O, "JSON.stringify(CALLS)"));
+    // 离线后收到 304 应清除 OFFLINE 并重画一次
+    run(O, 'OFFLINE = "暂时连不上"');
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "RENDERS") === 2, "离线恢复收到 304 应清除离线状态并重画");
+    // visibilitychange 后台暂停与切回前台立即补拉（带当前 ETag）
+    run(O, `
+      IVS = new Map(); NID = 0; CLEARED = [];
+      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
+      clearInterval = id => { CLEARED.push(id); IVS.delete(id); };
+      CALLS = [];
+      document.hidden = true;
+    `);
+    fire(O, "visibilitychange", O.document);
+    ok(run(O, "IVS.size") === 0, "切后台不应存在活跃轮询定时器");
+    run(O, "document.hidden = false");
+    fire(O, "visibilitychange", O.document);
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "CALLS.length") === 1 && run(O, "CALLS[0][0]") === "overview.json" && run(O, "CALLS[0][1]") === '"ov-v1"',
+      "切回前台应立即带 If-None-Match 补拉一次：" + run(O, "JSON.stringify(CALLS)"));
+    ok(run(O, "IVS.size") === 1 && [...O.IVS.values()][0].ms === 15000, "切回前台应恢复 15s 定时器");
+    run(O, "document.hidden = true");
+    fire(O, "visibilitychange", O.document);
+    ok(run(O, "IVS.size") === 0 && run(O, "CLEARED.length") >= 1, "再次切后台应暂停轮询定时器");
+    // 手动立即采集成功后清除旧 ETag
+    run(O, `fetch = (u, o) => {
+      CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(D))});
+    }`);
+    await run(O, "collectNow()");
+    ok(!run(O, 'ETAGS["overview.json"]'), "collectNow 成功后应清除旧 ETag");
+    // 响应体读取/解析失败时不得提前写入 ETag（Codex P2）
+    run(O, `
+      ETAGS["overview.json"] = '"ov-old"';
+      fetch = () => Promise.resolve({
+        ok: true, status: 200,
+        headers: {get: k => k.toLowerCase() === "etag" ? '"ov-broken"' : null},
+        json: async () => { throw new TypeError("Load failed"); },
+      });
+    `);
+    await run(O, "poll()");
+    ok(run(O, 'ETAGS["overview.json"]') === '"ov-old"', "响应体读取失败不应写入新 ETag：" + run(O, 'ETAGS["overview.json"]'));
+    // 后台状态下在途请求断连失败时不得重新安排 pollNet 重试定时器（Codex P2）
+    run(O, `
+      RETRY_T = [];
+      setTimeout = (fn, ms) => { RETRY_T.push(ms); return 1; };
+      document.hidden = true;
+      fetch = () => Promise.reject(new TypeError("Load failed"));
+    `);
+    await run(O, "poll()");
+    ok(run(O, "RETRY_T.length") === 0, "隐藏页断连失败不应启动重试定时器：" + run(O, "JSON.stringify(RETRY_T)"));
+  });
+}
+
+function registerProjectFramePolling(ctx) {
+  const {ok, ta, pgSrc, PJ, mkCtx, run} = ctx;
+  ta("project", "#519 隐藏项目 iframe 暂停 15s 轮询、切回超 15s 立即补拉、poll/collectNow 异步刷新 events 不阻塞 UI", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `
+      IVS = new Map(); NID = 0; CALLS = []; REDRAWS = 0; EVOK = true;
+      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
+      clearInterval = id => { IVS.delete(id); };
+      const _rd0 = redraw; redraw = () => { REDRAWS++; return _rd0(); };
+      let evResolve;
+      globalThis._evPending = new Promise(r => { evResolve = r; });
+      globalThis._evResolve = evResolve;
+      fetch = (u, o) => {
+        CALLS.push(u);
+        if (u.startsWith("events.json")) return globalThis._evPending;
+        if (u === "collect") return Promise.resolve({ok: true, status: 200, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 20})});
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10})});
+      };
+      POLL_CTL = visPoll(poll, 15000, frameVisible);
+    `);
+    ok(run(P, "IVS.size") === 1, "可见 iframe 应开启轮询");
+    run(P, "window.setActive(false)");
+    ok(run(P, "IVS.size") === 0, "隐藏 iframe 应暂停 15s 轮询");
+    await run(P, "poll()");
+    ok(run(P, "CALLS.length") === 0, "隐藏态直接调 poll() 不应发请求");
+    run(P, "lastPollOk = Date.now() - 20000; window.setActive(true)");
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "IVS.size") === 1 && run(P, "CALLS.includes('snapshot.json')") && run(P, "REDRAWS >= 1"),
+      "切回可见且超 15s 应立即补拉并完成 redraw（不死等挂起的 events.json）");
+    // collectNow 拿到新快照后立即解除 BUSY，不死等 events.json
+    await run(P, "collectNow()");
+    ok(run(P, "BUSY === false"), "collectNow 收到快照后应立即解除 BUSY，不等待 events.json");
+  });
+}
