@@ -10,11 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.sizes import LargeTest, SmallTest
 from labmon import collect, config, fleet, overview, state, users, waits, worker
 from labmon.worker import pure as P
 
 
-class PureBehaviorTest(unittest.TestCase):
+class PureBehaviorTest(SmallTest):
     def test_file_sig_strict_and_change(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "a.txt"
@@ -132,7 +133,7 @@ class PureBehaviorTest(unittest.TestCase):
         )
 
 
-class SingleSourceIdentityTest(unittest.TestCase):
+class SingleSourceIdentityTest(SmallTest):
     def test_board_and_worker_share_identical_objects(self):
         """看板与 worker 均直接复用 labmon.worker.pure 的唯一实现。"""
         self.assertIs(state.file_sig, P.file_sig)
@@ -228,17 +229,8 @@ class SingleSourceIdentityTest(unittest.TestCase):
         # 落盘的清单哈希与正文不符时（没缓存命中）按正文重算核对
         self.assertIsNotNone(P.merge_probe_delta(dict(p1, queues=dict(p1["queues"], **{"q:a": {"jobs": []}})), delta, unchanged)[3])
 
-    def test_other_load_supports_project_set_and_cli_fit_isolation(self):
-        """#444：other_load 支持项目集合；worker fit 带 project 脱敏他人任务；worker override 带 --expect-by 仅回显目标项目。"""
-        import io
-        import json
-        import tempfile
+    def _shared_status(self):
         import time
-        from contextlib import redirect_stdout
-        from unittest import mock
-        from labmon.worker import cli as WC
-        from labmon.worker import common as WCM
-        from labmon.worker import fit as WFT
 
         now = time.time()
         st = {
@@ -260,6 +252,20 @@ class SingleSourceIdentityTest(unittest.TestCase):
             ],
             "plan": {"lanes": [{"project": "p_other", "jobs": [{"name": "secret_wait", "run": False, "t1": now + 600}]}]},
         }
+        return now, st
+
+    def test_other_load_supports_project_set_and_cli_fit_isolation(self):
+        """#444：other_load 支持项目集合；worker fit 带 project 脱敏他人任务；worker override 带 --expect-by 仅回显目标项目。"""
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from labmon.worker import cli as WC
+        from labmon.worker import common as WCM
+        from labmon.worker import fit as WFT
+
+        now, st = self._shared_status()
         ld = P.other_load(st, {"p1", "p2"})
         self.assertEqual((ld["running"], ld["queued"]), (1, 1))
         self.assertEqual(ld["until"], now + 600)
@@ -294,49 +300,36 @@ class SingleSourceIdentityTest(unittest.TestCase):
             self.assertEqual(rc_a, 0)
             self.assertIn("p_other", buf_a.getvalue())
 
-            # 共用 format_status：全量与按 projects 集合脱敏同一份实现
-            st_full = dict(st, running=[
-                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"], "vrel": now - 5},
-                {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
-            ])
-            full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
-            scoped_txt = WC.format_status(st_full, up=True, pid=999, projects={"p1"}, now=now)
-            self.assertIn("PID 999", full_txt)
-            self.assertIn("secret_run", full_txt)
-            self.assertNotIn("PID 999", scoped_txt)
-            self.assertNotIn("secret_run", scoped_txt)
-            self.assertIn("my_a", scoped_txt)
-            self.assertIn("GPU GPU-0，显存已让出（GPU 段 %s 结束））" % WCM.now_str(now - 5)[11:16], scoped_txt)   # #582
-            self.assertIn("其他项目负载：", scoped_txt)
-            st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,   # #586
-                                      "pos": {"n": 1, "starve": 240, "barrier": True}, "start": None}])
-            self.assertIn("（排第 1，等满 240 分钟排到最前，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
-            # 推演里写了依赖的行（#587）：前置都满足了（worker 不带 wait）不写“依赖 … 等 X”，只有还没满足的才写
-            lane = {"project": "p1", "queue": "q1", "jobs": [
-                {"name": "x_met", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"]]},
-                {"name": "x_left", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"], ["p1", "prep2", "any"]], "wait": [["p1", "prep2", "any"]]}]}
-            txt = WC.format_status(dict(st, running=[], waiting=[], plan={"t": now, "lanes": [lane]}), up=True, pid=999, now=now)
-            self.assertNotIn("x_met", txt)
-            self.assertNotIn("prep_job 跑成功", txt)
-            self.assertIn("依赖 q1 的 x_left：等 prep2 跑完，预计", txt)
+    def test_format_status_project_visibility_and_dependencies(self):
+        from labmon.worker import common as WCM
+        from labmon.worker import cli as WC
 
-    def test_standalone_worker_import_has_no_labmon_dependency(self):
-        """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""
-        pkg_dir = Path(__file__).resolve().parent.parent / "labmon"
-        code = (
-            "import sys; "
-            f"sys.path.insert(0, {str(pkg_dir)!r}); "
-            "import labmon_worker, worker, worker.pure as p; "
-            "assert 'labmon' not in sys.modules; "
-            "assert labmon_worker.overrun_left is p.overrun_left; "
-            "assert worker.person_use is p.person_use; "
-            "assert worker.parse_jobs is p.parse_jobs; "
-            "assert worker.body is p.job_body; "
-            "assert worker.hints is p.job_hints; "
-            "assert worker.PAR_RE is p.PAR_RE"
-        )
-        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        now, st = self._shared_status()
+        # 共用 format_status：全量与按 projects 集合脱敏同一份实现
+        st_full = dict(st, running=[
+            {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"], "vrel": now - 5},
+            {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
+        ])
+        full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
+        scoped_txt = WC.format_status(st_full, up=True, pid=999, projects={"p1"}, now=now)
+        self.assertIn("PID 999", full_txt)
+        self.assertIn("secret_run", full_txt)
+        self.assertNotIn("PID 999", scoped_txt)
+        self.assertNotIn("secret_run", scoped_txt)
+        self.assertIn("my_a", scoped_txt)
+        self.assertIn("GPU GPU-0，显存已让出（GPU 段 %s 结束））" % WCM.now_str(now - 5)[11:16], scoped_txt)   # #582
+        self.assertIn("其他项目负载：", scoped_txt)
+        st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,   # #586
+                                  "pos": {"n": 1, "starve": 240, "barrier": True}, "start": None}])
+        self.assertIn("（排第 1，等满 240 分钟排到最前，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
+        # 推演里写了依赖的行（#587）：前置都满足了（worker 不带 wait）不写“依赖 … 等 X”，只有还没满足的才写
+        lane = {"project": "p1", "queue": "q1", "jobs": [
+            {"name": "x_met", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"]]},
+            {"name": "x_left", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"], ["p1", "prep2", "any"]], "wait": [["p1", "prep2", "any"]]}]}
+        txt = WC.format_status(dict(st, running=[], waiting=[], plan={"t": now, "lanes": [lane]}), up=True, pid=999, now=now)
+        self.assertNotIn("x_met", txt)
+        self.assertNotIn("prep_job 跑成功", txt)
+        self.assertIn("依赖 q1 的 x_left：等 prep2 跑完，预计", txt)
 
     def test_pure_list_parsing_matches_worker_and_ephemeral(self):
         """#706：清单解析唯一实现收口到 worker.pure，worker.queue 与 labmon_ephemeral 共用。"""
@@ -357,10 +350,8 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertEqual((h["ngpu"], h["est_min"], h["vram"], h["deps"]), (1, 30.0, 8.0, ["p0"]))
         self.assertIs(LE._load_worker_pure(), P)
 
-    def test_phase_unique_parse_read_and_aggregate(self):
-        """#786：唯一 PHASE 解析、逆向日志读取与多路汇总由 worker/pure.py 统一实现。"""
-        import tempfile
-        from pathlib import Path
+    def test_phase_parsing_single_source(self):
+        """#786：PHASE 解析由 worker/pure.py 统一实现。"""
         from labmon import colab_relay as CR
         from labmon import ephemeral as EP
         from labmon import labmon_ephemeral as LE
@@ -385,6 +376,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertIn("def parse_phase(", src)
         self.assertIn("postprocess", src)
 
+    def test_read_log_phase_across_retries_and_long_lines(self):
         # read_log_phase：支持长日志逆向回溯、\\r 进度条、忽略 grace、不串上一次重试分隔行前的旧 PHASE
         with tempfile.TemporaryDirectory() as td:
             lf = Path(td) / "exp1.log"
@@ -414,6 +406,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
                 fh.write("\nPHASE running resume gpu\n")
             self.assertEqual(P.read_log_phase(str(lf), block_bytes=256), "running")
 
+    def test_aggregate_phases(self):
         # aggregate_phases：多路混排含 running 必返回 running；全非 running 且含 postprocess 返回 postprocess
         self.assertEqual(P.aggregate_phases([]), "running")
         self.assertEqual(P.aggregate_phases(["postprocess"]), "postprocess")
@@ -460,6 +453,10 @@ class SingleSourceIdentityTest(unittest.TestCase):
             ph5, ent5 = P.read_log_phase_cached(str(lf), ent4)
             self.assertEqual(ph5, "staging")
 
+    def test_phase_cache_partial_and_long_lines(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
             # #786 审查回归（P2）：首次建立缓存时恰好停在半行 `PHASE run`，随后追加 `ning\ntraining\n` 必须正确切到 running
             lf2 = Path(td) / "split_init.log"
             lf2.write_text("PHASE staging\nPHASE run", encoding="utf-8")
@@ -539,6 +536,28 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertEqual(P.waiting_gpu_n({"est": {"vram": 0}}), 0)
         self.assertEqual(P.waiting_gpu_n({"excl": "gpu"}), 1)
         self.assertIsNone(P.waiting_gpu_n({"why": "无信息"}))
+
+
+class StandaloneImportTest(LargeTest):
+    REQUIRES = frozenset({"python"})
+
+    def test_standalone_worker_import_has_no_labmon_dependency(self):
+        """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""
+        pkg_dir = Path(__file__).resolve().parent.parent / "labmon"
+        code = (
+            "import sys; "
+            f"sys.path.insert(0, {str(pkg_dir)!r}); "
+            "import labmon_worker, worker, worker.pure as p; "
+            "assert 'labmon' not in sys.modules; "
+            "assert labmon_worker.overrun_left is p.overrun_left; "
+            "assert worker.person_use is p.person_use; "
+            "assert worker.parse_jobs is p.parse_jobs; "
+            "assert worker.body is p.job_body; "
+            "assert worker.hints is p.job_hints; "
+            "assert worker.PAR_RE is p.PAR_RE"
+        )
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

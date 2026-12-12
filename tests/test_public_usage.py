@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.sizes import SmallTest
 from labmon import caps as CP
 from labmon import config as CF
 from labmon import fleet as F
@@ -65,7 +66,7 @@ def _worker_status(t: float, *, jobs: list[tuple[str, str]] = (), external_jobs:
     }
 
 
-class PublicFixedUsageTest(unittest.TestCase):
+class PublicFixedUsageTest(SmallTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -204,10 +205,7 @@ data_root = "D:/labmon"
         })
         return entries
 
-    def test_public_fixed_ssh_and_agent_recorded_while_personal_isolated(self):
-        cfg = F.conf()
-        self.assertIsNotNone(cfg)
-
+    def _record_busy_hosts(self, cfg):
         # 1. 核对 host_caps 与 FEATURE_NEEDS["fleet_usage"]
         by_id = {h["id"]: h for h in CF.active_hosts()}
         self.assertTrue(CP.supports(CP.host_caps(by_id["pub-ssh"]), "fleet_usage")[0])
@@ -244,6 +242,11 @@ data_root = "D:/labmon"
         self.assertEqual(pub_ag_row["by"], ["BOB"])
 
         F.record_mine(usage_rows, t1, cfg)
+
+    def test_public_fixed_ssh_and_agent_recorded_while_personal_isolated(self):
+        cfg = F.conf()
+        self.assertIsNotNone(cfg)
+        self._record_busy_hosts(cfg)
 
         # 3. 第 2 轮（H0 + 120）：pub-ssh 与 pub-agent 空闲（绝不应把空闲时间算给 ADMIN）
         t2 = H0 + 120

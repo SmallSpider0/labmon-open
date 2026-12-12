@@ -18,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, make_token, register  # noqa: E402
+from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -36,8 +37,9 @@ def run(argv) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
-class ReadsTest(unittest.TestCase):
+class ReadsTest(MediumTest):
     def setUp(self):
+        self.enterContext(mock.patch("labmon.dist.version", return_value="dev"))
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()
         self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "on",
@@ -316,7 +318,6 @@ class ReadsTest(unittest.TestCase):
     def test_lease_end_expose_hosts_collect_and_status(self):
         """#272：GET /api/hosts、collect._hosts 项目快照、labmon host list 与 labmon status 暴露平台租期到期时间，无租期机不显示。"""
         from labmon import api as A
-        from labmon import collect as CL
         from labmon.config import fmt_time
 
         hosts_toml = self.d / "hosts_lease.toml"
@@ -353,52 +354,57 @@ class ReadsTest(unittest.TestCase):
             self.assertNotIn("租期到", lines["ext1"])
             self.assertNotIn("租期到", lines["ret1"])
 
-            # 3. collect._hosts 透传 lease_end 到项目快照 snap["hosts"]，无租期机缺省
-            cfg = {
-                "id": "p1",
-                "hosts": [
-                    {"id": "h1", "label": "自用机1", "ssh": None, "returned": None, "mounts": [], "checks": []},
-                    {"id": "ext1", "label": "自有外部机", "ssh": None, "returned": None, "mounts": [], "checks": []},
-                ],
-                "queues": [],
-            }
-            probes = {
-                "h1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-                "ext1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
-            }
-            psnap: dict = {"hosts": [], "alerts": []}
-            sd = self.d / "sd_lease"
-            sd.mkdir()
-            CL._hosts(cfg, probes, False, load_json(state_dir() / "snapshot.json", {}), psnap, {}, [], sd, self.now)
-            ph = {h["id"]: h for h in psnap["hosts"]}
-            self.assertEqual(ph["h1"].get("lease_end"), le1)
-            self.assertNotIn("lease_end", ph["ext1"])
+            self._check_lease_snapshot(le1)
+            self._check_lease_status(le1)
 
-            # 4. labmon status 文本与 --json 展示 lease_end（无租期机不显示）
-            self.snap(hosts=[
-                {"id": "h1", "label": "h1（A6000）", "ok": True, "lease_end": le1,
-                 "gpus": [{"index": 0, "util": 50, "mem_used": 10240, "mem_total": 46068}]},
-                {"id": "ext1", "label": "自有外部机", "ok": True,
-                 "gpus": [{"index": 0, "util": 10, "mem_used": 2048, "mem_total": 24576}]},
-            ])
-            rc, out, err = run(["status", "p1"])
-            self.assertEqual(rc, 0, err)
-            h1_line = next(ln for ln in out.splitlines() if "h1（A6000）" in ln)
-            ext1_line = next(ln for ln in out.splitlines() if "自有外部机" in ln)
-            self.assertIn(f"租期到 {fmt_time(le1)}", h1_line)
-            self.assertNotIn("租期到", ext1_line)
-
-            rc, jout, err = run(["status", "p1", "--json"])
-            self.assertEqual(rc, 0, err)
-            jhosts = {h["id"]: h for h in json.loads(jout)["hosts"]}
-            self.assertEqual(jhosts["h1"]["lease_end"], le1)
-            self.assertNotIn("lease_end", jhosts["ext1"])
-
-    def test_status_shared_pool_and_orphan_pool_host_and_cpu_from_real_collect(self):
-        """#902：经真实 collect.collect 上游快照验证正常共享池与已删孤儿池（管理员与无单机权限普通用户）的宿主机 id、实时 CPU 核数与孤儿池提示。"""
+    def _check_lease_snapshot(self, le1):
         from labmon import collect as CL
-        from labmon import probe as PR
 
+        # 3. collect._hosts 透传 lease_end 到项目快照 snap["hosts"]，无租期机缺省
+        cfg = {
+            "id": "p1",
+            "hosts": [
+                {"id": "h1", "label": "自用机1", "ssh": None, "returned": None, "mounts": [], "checks": []},
+                {"id": "ext1", "label": "自有外部机", "ssh": None, "returned": None, "mounts": [], "checks": []},
+            ],
+            "queues": [],
+        }
+        probes = {
+            "h1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
+            "ext1": ({"t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {}}, None),
+        }
+        psnap: dict = {"hosts": [], "alerts": []}
+        sd = self.d / "sd_lease"
+        sd.mkdir()
+        CL._hosts(cfg, probes, False, load_json(state_dir() / "snapshot.json", {}), psnap, {}, [], sd, self.now)
+        ph = {h["id"]: h for h in psnap["hosts"]}
+        self.assertEqual(ph["h1"].get("lease_end"), le1)
+        self.assertNotIn("lease_end", ph["ext1"])
+
+    def _check_lease_status(self, le1):
+        from labmon.config import fmt_time
+
+        # 4. labmon status 文本与 --json 展示 lease_end（无租期机不显示）
+        self.snap(hosts=[
+            {"id": "h1", "label": "h1（A6000）", "ok": True, "lease_end": le1,
+             "gpus": [{"index": 0, "util": 50, "mem_used": 10240, "mem_total": 46068}]},
+            {"id": "ext1", "label": "自有外部机", "ok": True,
+             "gpus": [{"index": 0, "util": 10, "mem_used": 2048, "mem_total": 24576}]},
+        ])
+        rc, out, err = run(["status", "p1"])
+        self.assertEqual(rc, 0, err)
+        h1_line = next(ln for ln in out.splitlines() if "h1（A6000）" in ln)
+        ext1_line = next(ln for ln in out.splitlines() if "自有外部机" in ln)
+        self.assertIn(f"租期到 {fmt_time(le1)}", h1_line)
+        self.assertNotIn("租期到", ext1_line)
+
+        rc, jout, err = run(["status", "p1", "--json"])
+        self.assertEqual(rc, 0, err)
+        jhosts = {h["id"]: h for h in json.loads(jout)["hosts"]}
+        self.assertEqual(jhosts["h1"]["lease_end"], le1)
+        self.assertNotIn("lease_end", jhosts["ext1"])
+
+    def _shared_pool_snapshot(self):
         wh = self.d / "shared_wh"
         (wh / "hosts" / "h1").mkdir(parents=True)
         (wh / "hosts" / "h2").mkdir(parents=True)
@@ -453,6 +459,14 @@ class ReadsTest(unittest.TestCase):
                 },
             ],
         }
+        return hosts_toml, hosts_base, g_snap
+
+    def test_status_shared_pool_and_orphan_pool_host_and_cpu_from_real_collect(self):
+        """#902：经真实 collect.collect 上游快照验证正常共享池与已删孤儿池（管理员与无单机权限普通用户）的宿主机 id、实时 CPU 核数与孤儿池提示。"""
+        from labmon import collect as CL
+        from labmon import probe as PR
+
+        hosts_toml, hosts_base, g_snap = self._shared_pool_snapshot()
 
         def fake_run_probe(cfg_arg, h_arg):
             spec = CL.probe_spec(cfg_arg, h_arg)

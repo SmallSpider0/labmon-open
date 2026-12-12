@@ -18,7 +18,6 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import fake_host, running_job  # noqa: E402
+from tests.sizes import MediumTest  # noqa: E402
 from test_fleetops import FleetPlat, PRIV, PUB  # noqa: E402
 
 from labmon import config as CF  # noqa: E402
@@ -35,7 +35,6 @@ from labmon import lease as LS  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
 from labmon import users as U  # noqa: E402
-from labmon.state import save_json  # noqa: E402
 from labmon.worker import common as WC  # noqa: E402
 from labmon.worker import core as WK  # noqa: E402
 from labmon.worker import forecast as FC  # noqa: E402
@@ -48,14 +47,11 @@ def _jwt_with_exp(exp: float) -> str:
     return f"{hdr}.{pay}.sig"
 
 
-class PoolGracefulAutoRenewTest(unittest.TestCase):
+class PoolGracefulAutoRenewTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()
         self.hosts_path = self.d / "hosts.toml"
-        self.plat = FleetPlat(lag=0)
-        self.addCleanup(self.plat.srv.server_close)
-        self.addCleanup(self.plat.srv.shutdown)
         self.addCleanup(self.tmp.cleanup)
         self.env = mock.patch.dict(os.environ, {
             "LABMON_STATE": str(self.d / "state"),
@@ -67,8 +63,10 @@ class PoolGracefulAutoRenewTest(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        FO.SESS.update(cli=None, at=None, user=None, tried=True)
-        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
+        self.plat = FleetPlat(lag=0)
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.plat.srv.shutdown)
+        self.enterContext(mock.patch.dict(FO.SESS, cli=None, at=None, user=None, tried=True))
 
     def _write_pool_hosts(self, *, fleet_extra: str = "", pool_extra: str = "", host1_extra: str = ""):
         self.hosts_path.write_text(f"""
@@ -191,6 +189,15 @@ borrow_by = "ME"
         F._save_state(sts)
 
     # ---------- 验收 1：开关解耦 + 池级/单机显式关闭 ----------
+    def _tick_renewal(self, cfg, hosts, now):
+        called, ovrs = [], []
+        FO.auto_renew_tick(
+            cfg, hosts=hosts, t=now,
+            start_fn=lambda *a, **kw: called.append(kw),
+            ovr_fn=lambda act, kind, hid, until=None, at=None: ovrs.append((act, kind, hid)) or 0,
+        )
+        return called, ovrs
+
     def test_pool_auto_renew_decoupled_default_on_and_overrides(self):
         """pool_auto_renew 默认 True 且与 [fleet].auto_renew=False 解耦；池级/单机 auto_renew=false 可关闭；他人机不受影响。"""
         now = 1_800_000_000.0
@@ -207,15 +214,7 @@ borrow_by = "ME"
         h_m1 = self._mk_host("m1", end=end, now=now)
         h_p2 = self._mk_host("p2", end=end + 4 * 3600, now=now)
 
-        ovrs = []
-        called = []
-        FO.auto_renew_tick(
-            cfg,
-            hosts=[h_m1, h_p2],
-            t=now,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda act, kind, hid, until=None, at=None: ovrs.append((act, kind, hid)) or 0,
-        )
+        called, ovrs = self._tick_renewal(cfg, [h_m1, h_p2], now)
         # 仅池内 SCM 主机 m1 触发温和自动续租（先锁 drain 再续租），未入池他人机 other1（虽剩 20 分钟）绝不触发
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["ids"], ["m1"])
@@ -226,15 +225,9 @@ borrow_by = "ME"
         # 池级显式关闭 [pools.shared_pool] auto_renew = false → 同池两台都不自动续租
         self._write_pool_hosts(pool_extra="auto_renew = false")
         cfg_pool_off = F.conf()
-        called.clear()
-        ovrs.clear()
-        FO.auto_renew_tick(
-            cfg_pool_off,
-            hosts=[self._mk_host("m1", end=end + 86400 * 7, now=now), self._mk_host("p2", end=end + 86400 * 7, now=now)],
-            t=now,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda act, kind, hid, until=None, at=None: ovrs.append((act, kind, hid)) or 0,
-        )
+        called, ovrs = self._tick_renewal(cfg_pool_off, [
+            self._mk_host("m1", end=end + 86400 * 7, now=now), self._mk_host("p2", end=end + 86400 * 7, now=now),
+        ], now)
         self.assertEqual(called, [])
         self.assertEqual(ovrs, [])
 
@@ -242,17 +235,11 @@ borrow_by = "ME"
         R.cancel("m1", ovr=lambda *a, **kw: 0)
         self._write_pool_hosts(host1_extra="auto_renew = false")
         cfg_h1_off = F.conf()
-        called.clear()
-        ovrs.clear()
         t_next = now + 86400 * 14
         self._login(t_next)
-        FO.auto_renew_tick(
-            cfg_h1_off,
-            hosts=[self._mk_host("m1", end=t_next + 10 * 3600, now=t_next), self._mk_host("p2", end=t_next + 11 * 3600, now=t_next)],
-            t=t_next,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda act, kind, hid, until=None, at=None: ovrs.append((act, kind, hid)) or 0,
-        )
+        called, ovrs = self._tick_renewal(cfg_h1_off, [
+            self._mk_host("m1", end=t_next + 10 * 3600, now=t_next), self._mk_host("p2", end=t_next + 11 * 3600, now=t_next),
+        ], t_next)
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["ids"], ["p2"])
 
@@ -401,22 +388,21 @@ borrow_by = "ME"
         # 未入池组内他人机也处于 T-38m 跑着任务：绝不能收到优雅停
         self._set_fleet_other("other1", end, state="job")
 
-        stopped_jobs = []
-        called = []
-        ovrs = []
+        stopped_jobs, called, ovrs = [], [], []
+
+        def tick(host, t):
+            return FO.auto_renew_tick(
+                cfg, hosts=[host], t=t,
+                start_fn=lambda *a, **kw: called.append(kw),
+                ovr_fn=lambda act, kind, hid, *a, **kw: ovrs.append((act, kind, hid)) or 0,
+                grace_stop_fn=fake_grace_stop,
+            )
 
         def fake_grace_stop(hid, job, **kw):
             stopped_jobs.append((hid, job["name"], job.get("stop")))
             return {"ok": True, "host": hid, "job": job["name"]}
 
-        msgs = FO.auto_renew_tick(
-            cfg,
-            hosts=[h_m1],
-            t=now,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda act, kind, hid, *a, **kw: ovrs.append((act, kind, hid)) or 0,
-            grace_stop_fn=fake_grace_stop,
-        )
+        msgs = tick(h_m1, now)
         self.assertEqual(called, [])
         self.assertEqual([(x[0], x[1]) for x in stopped_jobs], [("m1", "exp_term"), ("m1", "exp_file")])
         self.assertFalse(any(x[1] == "exp_bnd" for x in stopped_jobs))
@@ -425,26 +411,12 @@ borrow_by = "ME"
 
         # 同 lease_end 期号幂等防重：下一分钟再次 tick 不重复发优雅停
         stopped_jobs.clear()
-        FO.auto_renew_tick(
-            cfg,
-            hosts=[h_m1],
-            t=now + 60,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda *a, **kw: 0,
-            grace_stop_fn=fake_grace_stop,
-        )
+        tick(h_m1, now + 60)
         self.assertEqual(stopped_jobs, [])
 
         # 若在宽限期内全部优雅退出（主机变空闲）→ 立即转为 S3 温和自动续租（ack=[]）
         h_m1_empty = self._mk_host("m1", end=end, now=now + 180, running=[], overrides=[{"kind": "drain"}])
-        FO.auto_renew_tick(
-            cfg,
-            hosts=[h_m1_empty],
-            t=now + 180,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda *a, **kw: 0,
-            grace_stop_fn=fake_grace_stop,
-        )
+        tick(h_m1_empty, now + 180)
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["auto_mode"], "gentle")
         self.assertEqual(called[0]["ack"], [])
@@ -453,14 +425,7 @@ borrow_by = "ME"
         end2 = now + 25 * 60
         h_p2_bnd = self._mk_host("p2", end=end2, now=now + 200, running=[j_bnd], overrides=[{"kind": "drain"}])
         called.clear()
-        FO.auto_renew_tick(
-            cfg,
-            hosts=[h_p2_bnd],
-            t=now + 200,
-            start_fn=lambda *a, **kw: called.append(kw),
-            ovr_fn=lambda *a, **kw: 0,
-            grace_stop_fn=fake_grace_stop,
-        )
+        tick(h_p2_bnd, now + 200)
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["ids"], ["p2"])
         self.assertEqual(called[0]["auto_mode"], "force")
@@ -643,21 +608,11 @@ borrow_by = "ME"
         self.assertLess(elapsed, 2.0, f"32 台池机 R.check + 1000 次 host_can_hold 耗时过长: {elapsed:.3f}s")
 
     # ---------- 预审清盘回归：人工 ready=True 保留、fail-closed、异 ID 错峰、解挂与配置/推演边界 ----------
-    def test_audit_regressions_manual_ready_fail_closed_unlock_hetero_id_and_bounds(self):
-        """回归覆盖 7 项预审缺陷：
-        1) 关闭自动续租/未登录主机在 t>=dl 与 late 保留人工 ready=True 提醒；
-        2) queuectl.graceful_stop_job 缺 gstop1 或 caps=None 统一 fail-closed；
-        3) S4-b lock_drain 失败不发优雅停、全 boundary 不误展 stage=grace_stop、瞬时异常不写死幂等键；
-        4) run_renew 异常与 renew.check 遇 gentle 熔断/关开关时在 t<dl 自动解挂 idle_fast drain；
-        5) 异 ID 升格池机（hid != fleet_server）命中 pool_draining_hosts 与 renew.check max_draining=1；
-        6) fleet.conf() 拒绝显式 auto_renew_drain_h > auto_renew_h；
-        7) host_can_hold 面对非法 overrides/dur_min 安全返回不崩溃。"""
-        from labmon import queuectl as QCTL
-
+    def test_manual_ready_when_pool_auto_renew_disabled(self):
         now = 1_800_000_000.0
         # 1) 关闭自动续租的池机与非池自用机在 t >= dl 与 late 保留人工 ready=True 通知
         self._write_pool_hosts(fleet_extra="pool_auto_renew = false\n")
-        cfg = F.conf()
+        F.conf()
         hcfg = {h["id"]: h for h in CF.active_hosts()}
         end_dl = now + 3600  # 剩 1h < drain_h=2h
         R.reserve("m1", end_dl, auto=True, ovr=lambda *a, **kw: 0, drain_s=7200)
@@ -665,6 +620,9 @@ borrow_by = "ME"
         msgs = R.check([e_m1], hcfg, now, ovr=lambda *a, **kw: 0)
         self.assertEqual(e_m1["renew"]["state"], "ready")
         self.assertTrue(any("可以续租了" in m for m in msgs))
+
+    def test_grace_stop_rejects_missing_capability(self):
+        from labmon import queuectl as QCTL
 
         # 2) queuectl.graceful_stop_job 对 caps=None 与缺 gstop1 的旧 worker（term / file:）一律 fail-closed
         for smode in ("term", "file:.stop"):
@@ -676,6 +634,8 @@ borrow_by = "ME"
                 self.assertFalse(res["ok"])
                 self.assertEqual(res.get("skipped"), "old_worker")
 
+    def test_grace_stop_retries_after_failure_and_skips_boundary(self):
+        now = 1_800_000_000.0
         # 3) S4-b：lock_drain 失败直接跳过不发优雅停；全 boundary 不误展 stage=grace_stop；瞬时错误不写死幂等键
         self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
         cfg = F.conf()
@@ -721,8 +681,13 @@ borrow_by = "ME"
         R.check([h_only_bnd], hcfg, now, ovr=lambda *a, **kw: 0)
         self.assertEqual(h_only_bnd["renew"]["stage"], "draining")
 
+    def test_unlock_idle_fast_after_failure_skip_or_disable(self):
+        now = 1_800_000_000.0
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
+        cfg = F.conf()
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        self._login(now)
         # 4) gentle 失败熔断后 renew.check 在 t < dl 自动解挂 idle_fast drain 回 deadline
-        R.cancel("p2", ovr=lambda *a, **kw: 0)
         end_far = now + 10 * 3600
         R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
         FO._finish_auto_try("m1", round(end_far), "gentle", ok=False, err="boom", t=now)
@@ -765,19 +730,22 @@ borrow_by = "ME"
                        ovr=lambda act, kind, hid, *a, **kw: ovrs_b2.append((act, kind, hid)) or 0)
         self.assertEqual(ovrs_b2, [])
         self.assertEqual(m_b2, [])
-        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
 
+    def test_pool_draining_matches_fleet_server_id(self):
         # 5) 异 ID 升格池机（hid="h_promo", fleet_server="srv_99"）在 busy_ids={"srv_99"} 命中 pool_draining_hosts
         pm = {"p_x": {"hosts": ["h_promo", "m1"]}}
         hc_map = {"h_promo": {"id": "h_promo", "fleet_server": "srv_99"}, "m1": {"id": "m1"}}
         dr_list = FO.pool_draining_hosts("p_x", renew_st={"res": {}}, busy_ids={"srv_99"}, pool_map=pm, hosts_cfg=hc_map)
         self.assertEqual(dr_list, ["h_promo"])
 
+    def test_drain_window_must_fit_renew_window(self):
         # 6) fleet.conf() 校验显式 auto_renew_drain_h > auto_renew_h
         self._write_pool_hosts(fleet_extra="auto_renew_h = 4\nauto_renew_drain_h = 6\n")
         with self.assertRaises(CF.ConfigError):
             F.conf()
 
+    def test_host_can_hold_invalid_deadlines_and_duration(self):
+        now = 1_800_000_000.0
         # 7) host_can_hold 面对非法 overrides/dur_min 安全返回不崩溃
         st_bad = {
             "t": "bad_t", "caps": list(WC.CAPS), "shared_pools": ["shared_pool"],
@@ -794,10 +762,7 @@ borrow_by = "ME"
         self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=float("nan")))
         self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=True))
 
-    def test_manual_kill_overrides_file_stopping_and_partial_grace_stop_retries_only_failed(self):
-        """终审 P2 双回归：
-        1) --stop file:<path> 任务已置 stopping=True 等待文件停机时，重复 grace_stop 幂等跳过，但普通人工 queue kill 仍正常进入 begin_kill()；
-        2) 同机双可中断任务一成一败（瞬时异常）后，下一轮仅向失败任务补发，绝不对已成功任务重复发、也不打断 boundary。"""
+    def test_manual_kill_overrides_file_stopping(self):
         # 1) worker load_kills：file: 置 stopping=True 后，重复 grace_stop 去重，但普通人工 kill 必走 begin_kill()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "proj"
@@ -835,6 +800,7 @@ borrow_by = "ME"
                     json.dumps([{**base_req, "id": "r3", "requeue": False, "by": "alice"}]),
                     encoding="utf-8",
                 )
+                self.enterContext(mock.patch.object(WC, "pstart", return_value=now - 10))  # 合成 PID 不查询本机进程
                 with mock.patch.object(w, "alive_job", return_value=True), \
                      mock.patch.object(w, "send_signal", side_effect=lambda j, sig: sigs.append((j["name"], sig))):
                     self.assertTrue(w.load_kills(now=now + 10))
@@ -842,6 +808,7 @@ borrow_by = "ME"
                 self.assertEqual(sigs[0][0], "j_file")
                 self.assertTrue(w.running["k_file"].get("killing"))
 
+    def test_partial_grace_stop_retries_only_failed(self):
         # 2) auto_renew_tick S4-b：同机两可中断任务一成一败后，下轮仅补发失败任务，不重发已成功任务
         now2 = 1_800_000_000.0
         self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
@@ -885,12 +852,7 @@ borrow_by = "ME"
         self.assertEqual(attempts, [])
         self.assertEqual(msgs3, [])
 
-    def test_host_override_authoritative_view_and_grace_stop_bounded_by_window(self):
-        """终审第 2 轮 P2 双回归：
-        1) 全局 + 池级均关闭但单机 [[hosts]].auto_renew=true 时，FO.view() 下发权威 enabled_by_id / any_enabled 且 session_notices 生效；
-           全局 + 池级开启但单机 auto_renew=false 时 enabled_by_id 准确为 False；
-        2) grace_stop_min > auto_renew_h * 60 在 set_fleet_auto / fleet.conf 均抛 ConfigError，历史缺键安全钳位；
-           运行期 auto_renew_tick 对绕过校验的 grace_stop_min 同样夹紧到 win_s，绝不在温和续租窗口外提前锁 drain 空烧。"""
+    def test_host_override_authoritative_view_and_session_notices(self):
         now = 1_800_000_000.0
         # 1a) 全局关 + 池关 + 单机 m1 显式 auto_renew = true（关闭自动续登时校验 session_notices 识别单机覆盖）
         self._write_pool_hosts(
@@ -919,6 +881,9 @@ borrow_by = "ME"
         self.assertFalse(v_b["enabled_by_id"].get("m1"))
         self.assertTrue(v_b["enabled_by_id"].get("p2"))
 
+    def test_grace_stop_bounded_by_window(self):
+        now = 1_800_000_000.0
+        self._write_pool_hosts()
         # 2a) 配置校验：set_fleet_auto 与 fleet.conf 均拒绝 grace_stop_min > auto_renew_h * 60
         with self.assertRaises(CF.ConfigError):
             CF.set_fleet_auto({"auto_renew_h": 1, "auto_renew_drain_h": 0.5, "force_warn_min": 360, "grace_stop_min": 300, "force_renew_min": 30})
@@ -1006,6 +971,9 @@ borrow_by = "ME"
         self.assertEqual(R.state()["res"]["p2"]["mode"], "deadline")
         self.assertEqual(FO.auto_renew_state()["grace_stop"]["p2"]["jobs"], [])
 
+        self._check_stale_and_manual_drain(now, end_4h, j_term)
+
+    def _check_stale_and_manual_drain(self, now, end_4h, j_term):
         # 场景 3：崩溃残留（gs_rec is None）或上一租期旧 grace_stop 记录下，R.check() 自动解挂 grace_stop 回 deadline（零乒乓）
         F.save_json(F.state_file("auto_renew.json"), {
             "grace_stop": {"m1": {"lease_end": round(end_4h - 7 * 86400), "jobs": ["old_job"], "sent_keys": ["k0"]}},

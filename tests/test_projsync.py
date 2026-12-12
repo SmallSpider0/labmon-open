@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fixtures import NO_HOSTS, bearer_opener, board, make_token  # noqa: E402
+from tests.sizes import MediumTest  # noqa: E402
 from labmon import __main__ as M  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -42,7 +43,7 @@ pattern = '^- \[x\] A'
 """
 
 
-class _Base(unittest.TestCase):
+class _Base(MediumTest):
     """项目目录 d/proj：monitor.toml（计划项 A 的 done_when 指 notes/done.md）；状态根在 d/state。"""
 
     def setUp(self):
@@ -50,16 +51,15 @@ class _Base(unittest.TestCase):
         self.d = Path(self.tmp.name).resolve()
         self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": NO_HOSTS, "LABMON_LAN": "off"})
         self.env.start()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.env.stop)
+        self.enterContext(mock.patch("labmon.dist.version", return_value="dev"))
         self.proj = self.d / "proj"
         (self.proj / "notes").mkdir(parents=True)
         (self.proj / "notes" / "done.md").write_text("- [ ] A\n")
         self.cfg = self.proj / "monitor.toml"
         self.cfg.write_text(CFG)
         self.board = board(self, scopes=("admin",))
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
     def srv_text(self) -> str:
         return PJ.get_config("pz")["text"]
@@ -334,6 +334,7 @@ class WaitSyncTest(_Base):
 
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_SESSION": "test-wait"}))
         save_json(PJ.out_dir("pz") / "snapshot.json", {"id": "pz", "generated": time.time() + 3600, "alerts": [], "hosts": []})
 
     def run_wait(self, steps):

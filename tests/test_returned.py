@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 import time
 import tomllib
 import unittest
@@ -16,34 +15,26 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import fake_status, kill_procs, make_queue, queue_procs, running_job, waiting_job, write_config  # noqa: E402
+from fixtures import fake_status, isolated, kill_procs, make_queue, queue_procs, running_job, waiting_job, write_config  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import load, parse_time, set_returned  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class Base(unittest.TestCase):
+class _Isolated:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.lock, self.cur = queue_procs()
-        self.old = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(self.d / "hosts.toml")
-        self.old_state = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = str(self.d / "state")              # 改主机清单会记进记录：别写进真的状态目录
+        self.d = isolated(self).resolve()
 
-    def tearDown(self):
-        kill_procs(self.lock, self.cur)
-        if self.old is None:
-            os.environ.pop("LABMON_HOSTS", None)
-        else:
-            os.environ["LABMON_HOSTS"] = self.old
-        if self.old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self.old_state
-        self.tmp.cleanup()
+
+class Base(_Isolated, LargeTest):
+    REQUIRES = frozenset({"posix", "python"})
+
+    def setUp(self):
+        super().setUp()
+        self.lock, self.cur = queue_procs()
+        self.addCleanup(kill_procs, self.lock, self.cur)
 
 
 class ReturnedTest(Base):
@@ -165,11 +156,7 @@ class OverrunAndSkewTest(Base):
         self.assertEqual(gs["A"], "运行中")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class AudienceTest(unittest.TestCase):
+class AudienceTest(SmallTest):
     """告警给谁看（#142）：受众随告警一起定（collect.alert，写错直接报错），页面上显眼列的只取给用户的（collect.user_alerts）。"""
 
     def test_alert_needs_audience(self):
@@ -180,7 +167,7 @@ class AudienceTest(unittest.TestCase):
         self.assertEqual(al[1], {"key": "b:1", "to": "user", "msg": "用户看"})
 
 
-class IdleCheckTest(Base):
+class IdleCheckTest(_Isolated, SmallTest):
     """保活不在、本项目没有车道在跑：卡上有别的进程时不报空闲关机风险。"""
 
     def snap(self, gpu_procs: list, disk_gb: float | None = None):
@@ -263,9 +250,8 @@ class WaitGoneTest(IdleCheckTest):
     def setUp(self):
         super().setUp()
         from labmon import deploy as DP
-        self.running = dict(DP.RUNNING)
-        DP.RUNNING["started"] = round(time.time()) - 86400        # 看板服务一天前起来的
-        self.addCleanup(lambda: DP.RUNNING.update(self.running))
+        # 看板服务一天前起来的，用例结束后恢复原来的启动记录。
+        self.enterContext(unittest.mock.patch.dict(DP.RUNNING, started=round(time.time()) - 86400))
 
     def waited(self, ago: float):
         from labmon import waits as WT
@@ -322,7 +308,7 @@ class WaitGoneTest(IdleCheckTest):
         self.assertEqual(self.gone(self.snap([])), [])                          # 只跑过 labmon check（记账的 t，不是 wait 来过）：不报
 
 
-class ProbeDownTest(Base):
+class ProbeDownTest(_Isolated, SmallTest):
     """项目页的掉线判定与工作台同一处（health.link_step）：探针连不上要连续至少 2 次、持续 DOWN_S 秒才报 host_down；
     本机不在内网那轮不计；连上了就清掉。"""
 
@@ -831,9 +817,7 @@ class RegLanesTest(Base):
         sd = PJ.out_dir("p1") / ".labmon"
 
         # 准备已超期的 wait_state，使有未完成任务时会触发 wait_gone
-        prev_started = DP.RUNNING.get("started")
-        DP.RUNNING["started"] = round(now) - 86400
-        try:
+        with unittest.mock.patch.dict(DP.RUNNING, started=round(now) - 86400):
             WT.state_file(PJ.out_dir("p1")).parent.mkdir(parents=True, exist_ok=True)
             WT.state_file(PJ.out_dir("p1")).write_text(json.dumps({"wait_t": now - WT.WAIT_GONE_S - 120, "t": now - WT.WAIT_GONE_S - 120}))
 
@@ -867,22 +851,25 @@ class RegLanesTest(Base):
             alert_kinds = {a["key"].split(":")[0] for a in snap2["alerts"]}
             self.assertFalse(alert_kinds & {"lock_dead", "gpu_idle", "wait_gone"})
 
-            # 4) 边界：已归还主机上登记记录仍在（state == "returned"，reg_live == True）且有未完成任务：仍保留展示并照常报 returned_unfinished
-            (self.d / "hosts.toml").write_text(
-                f'[[hosts]]\nid = "here"\ndata_root = "{self.d / "data"}"\nshared = ["{self.d}"]\n\n'
-                f'[[hosts]]\nid = "gone"\nssh = "nobody@invalid.example"\nreturned = "2026-11-04 18:40"\nshared = ["{self.d}"]\n'
-            )
-            ret_root = self.done_list("retq", 0, jobs=1, done=False)
-            save_json(state_dir() / "snapshot.json", {"regs": [
-                {"host": "here", "state": "active", "stale": False, "t": 0, "queues": []},
-                {"host": "gone", "state": "returned", "stale": False, "t": 0,
-                 "queues": [{"root": str(ret_root), "jobs": "jobs/retq.txt", "project": "p1", "added": "2026-11-01 10:00"}]},
-            ]})
-            snap_ret = C.collect(self.cfg())
-            self.assertEqual([ln["id"] for ln in snap_ret["lanes"]], ["retq/jobs/retq.txt"])
-            self.assertTrue(any(a["key"].startswith("returned_unfinished:retq/jobs/retq.txt:gone:") for a in snap_ret["alerts"]))
-        finally:
-            DP.RUNNING["started"] = prev_started
+            self._check_returned_unfinished()
+
+    def _check_returned_unfinished(self):
+        from labmon.state import save_json, state_dir
+
+        # 4) 边界：已归还主机上登记记录仍在（state == "returned"，reg_live == True）且有未完成任务：仍保留展示并照常报 returned_unfinished
+        (self.d / "hosts.toml").write_text(
+            f'[[hosts]]\nid = "here"\ndata_root = "{self.d / "data"}"\nshared = ["{self.d}"]\n\n'
+            f'[[hosts]]\nid = "gone"\nssh = "nobody@invalid.example"\nreturned = "2026-11-04 18:40"\nshared = ["{self.d}"]\n'
+        )
+        ret_root = self.done_list("retq", 0, jobs=1, done=False)
+        save_json(state_dir() / "snapshot.json", {"regs": [
+            {"host": "here", "state": "active", "stale": False, "t": 0, "queues": []},
+            {"host": "gone", "state": "returned", "stale": False, "t": 0,
+             "queues": [{"root": str(ret_root), "jobs": "jobs/retq.txt", "project": "p1", "added": "2026-11-01 10:00"}]},
+        ]})
+        snap_ret = C.collect(self.cfg())
+        self.assertEqual([ln["id"] for ln in snap_ret["lanes"]], ["retq/jobs/retq.txt"])
+        self.assertTrue(any(a["key"].startswith("returned_unfinished:retq/jobs/retq.txt:gone:") for a in snap_ret["alerts"]))
 
     def test_prune_out_of_scope_hosts_drops_orphan_lanes(self):
         """#431：_prune_out_of_scope_hosts 删除范围外无活跃任务主机时，同步过滤 snap['lanes'] 消除孤儿车道。"""
@@ -903,3 +890,7 @@ class RegLanesTest(Base):
         self.assertEqual([h["id"] for h in snap["hosts"]], ["srv-in"])
         self.assertEqual([ln["id"] for ln in snap["lanes"]], ["in/q.txt"])
         self.assertEqual([x["host"] for x in snap["history"]], ["srv-in"])
+
+
+if __name__ == "__main__":
+    unittest.main()

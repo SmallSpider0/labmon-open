@@ -13,11 +13,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from fixtures import no_git_env, skip_on_windows  # noqa: E402
+from fixtures import no_git_env  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 
 
-class SettingsTest(unittest.TestCase):
-    @skip_on_windows("SessionStart hook 为 POSIX shell 命令")
+class SessionHookTest(LargeTest):
+    REQUIRES = frozenset({"posix"})
+
     def test_session_start_hook(self):
         d = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
         (entry,) = [e for e in d["hooks"]["SessionStart"] if not any("wait_hint.sh" in h["command"] for h in e["hooks"])]   # 查等待的那条见 test_issue_watch（#658）
@@ -26,6 +28,10 @@ class SettingsTest(unittest.TestCase):
         out = subprocess.run(hook["command"], shell=True, capture_output=True, text=True, check=True, cwd=ROOT).stdout
         self.assertIn("中文", out)
         self.assertIn("worktree", out)       # worktree 里另起的会话也收到：角色要分开写，不能只写“只做总控”
+
+
+class SettingsTest(LargeTest):
+    REQUIRES = frozenset({"git"})
 
     @unittest.skipUnless(shutil.which("git") and (ROOT / ".git").exists(), "不在 git 检出里")
     def test_not_ignored(self):

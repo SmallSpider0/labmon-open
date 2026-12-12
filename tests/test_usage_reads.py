@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import fixtures  # noqa: F401  （测试环境）
+from tests.sizes import MediumTest  # noqa: E402
 from labmon import ephemeral as EP
 from labmon import overview as O
 from labmon import config as CF
@@ -120,7 +121,7 @@ def ref_pick(hid: str, target: set, t: float, rows: list[tuple[str, dict]] | Non
     return out
 
 
-class UsageReadsTest(unittest.TestCase):
+class UsageReadsTest(MediumTest):
     NC, NS, NR = 9, 3, 1500
 
     @classmethod

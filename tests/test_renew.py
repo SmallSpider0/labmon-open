@@ -4,20 +4,19 @@
 """
 from __future__ import annotations
 
-import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import KEY, fake_host, rsa_decrypt, running_job  # noqa: E402
+from fixtures import KEY, fake_host, isolated, rsa_decrypt, running_job  # noqa: E402
+from tests.sizes import SmallTest  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
 
 
-class RsaTest(unittest.TestCase):
+class RsaTest(SmallTest):
     def test_rsa_roundtrip(self):
         key = P.rsa_public_key(KEY[0])
         self.assertEqual(key[0], KEY[1])
@@ -25,15 +24,10 @@ class RsaTest(unittest.TestCase):
             self.assertEqual(rsa_decrypt(KEY[1], KEY[2], P.rsa_encrypt(key, pw)), pw)
 
 
-class ReserveTest(unittest.TestCase):
+class ReserveTest(SmallTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        os.environ["LABMON_STATE"] = self.tmp.name
+        isolated(self)
         self.drains = []
-
-    def tearDown(self):
-        os.environ.pop("LABMON_STATE", None)
-        self.tmp.cleanup()
 
     def host(self, running, end):
         """主机 29，租期 end 到期；running 是 [(任务名, 项目看板算的预计结束)]。"""

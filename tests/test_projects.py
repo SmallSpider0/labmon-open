@@ -9,8 +9,6 @@ import contextlib
 import io
 import json
 import os
-import plistlib
-import shutil
 import sys
 import tempfile
 import threading
@@ -23,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, copy_worker, fake_status, login, post_req, register, running_job, waiting_job, write_config  # noqa: E402
+from tests.sizes import LargeTest, check_requires  # noqa: E402
 
 from labmon import config as K  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -31,7 +30,13 @@ from labmon.records import records  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
-class ArchiveTest(unittest.TestCase):
+def _require(case, *resources):
+    reason = check_requires(resources)
+    if reason:
+        case.skipTest(reason)
+
+
+class ArchiveTest(LargeTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.d = Path(self.tmp.name).resolve()
@@ -42,12 +47,10 @@ class ArchiveTest(unittest.TestCase):
         self.hosts_toml()
         self.env = mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.hf), "LABMON_STATE": str(d / "state"), "LABMON_LAN": "on"})
         self.env.start()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.env.stop)
         self.cfg = write_config(d, d / "q1", d / "p1")           # id 取 out_dir 的目录名：p1
         register(self.cfg)
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
     def hosts_toml(self, b_python: str | None = None, sched: str = '[sched.weight]\np1 = 2\np2 = 3\n\n[sched.pause]\np1 = true\n'):
         py = sys.executable
@@ -111,6 +114,7 @@ class ArchiveTest(unittest.TestCase):
     def test_user_archive_keeps_admin_host_overrides(self):
         """普通用户归档（#27、#535）：只给某几台下的暂停只撤他自己下的；有权主机上的单机优先一并撤，无权主机上的优先与管理员在 b 上下的暂停留着。
         快照晚了、那台上其实已换成管理员的暂停：worker 在锁里核（--expect-by），不撤、归档报没做完。管理员归档全撤。"""
+        _require(self, "bash", "posix", "python")
         from labmon import users as U
         amy = U.Ident("amy", "user", frozenset({"project"}), "token", "k")
         ova, ovb = (self.wh / "hosts" / h / "overrides.json" for h in "ab")
@@ -141,6 +145,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual((json.loads(ova.read_text()), json.loads(ovb.read_text())), ([], []))
 
     def test_archive_multi_host(self):
+        _require(self, "bash", "posix", "python")
         # 两台在用 + 一台已归还共用 worker_home：三处 p1 的登记都移除（已归还的 c 经 a 代办，不连 c）；p2 的不动；
         # 主机清单里已没有、又没有共用 worker_home 的在用主机的 z 跳过并写明；按主机下的暂停只撤 p1 的；[sched] 里 p1 的权重与暂停撤掉
         r = {k: self.reg(h, k, p) for h, k, p in [("a", "q1", "p1"), ("a", "q2", "p2"), ("b", "q3", "p1"), ("c", "q4", "p1")]}
@@ -173,6 +178,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("已经归档了", str(x.exception))
 
     def test_one_failure_stops(self):
+        _require(self, "bash", "posix", "python")
         # b 上的 worker rm 失败：a 的照样移除了，但调度不撤、不记归档；报回已移除的与失败的。b 好了再归档一次接着做（a 上的回“没登记过”，无害）
         bad = self.d / "badpy"
         bad.write_text("#!/bin/sh\necho 'worker 目录写不了' >&2\nexit 1\n")
@@ -201,6 +207,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertIn("没有要移除的登记", PJ.archive("p2", self.psnap(), self.glob()))
 
     def test_worker_rm_returned_host_via_active(self):
+        _require(self, "bash", "posix", "python")
         # labmon worker rm 对已归还的主机经共用 worker_home 的在用主机代办（以前 host_conf 直接拒绝）；add 照旧只认在用的
         from labmon import workerctl as W
         self.reg("c", "q4", "p1")
@@ -214,6 +221,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("没有与它共用 worker 目录", str(e.exception))
 
     def test_permanent_delete_checks_worker_and_preserves_other_data(self):
+        _require(self, "bash", "posix")
         from labmon import overview, store as DB
         from labmon.records import log_events
         from labmon.state import save_json, state_dir
@@ -271,6 +279,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertTrue(PJ.put_config("p1", self.cfg.read_text())["created"])
 
     def test_delete_checks_project_worker_home_override(self):
+        _require(self, "bash", "posix")
         from labmon.state import save_json
         self.hosts_toml(sched="")
         custom = self.d / "custom-worker"
@@ -287,6 +296,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertFalse(PJ.cfg_file("p1").exists())
 
     def test_permanent_delete_rejects_symlink(self):
+        _require(self, "posix")
         self.hosts_toml(sched="")
         PJ._save({"p1": {"id": "p1", "t": 10}})
         project = PJ.cfg_file("p1").parent
@@ -322,6 +332,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(len([x for x in records(cat="config") if x.get("kind") == "project"]), 4)     # 两次登记、归档、恢复
 
     def test_cross_process_lock(self):
+        _require(self, "python")
         # Codex #118：两个进程同时改 projects.json（这里是两个命令行各恢复一个项目），读 → 改 → 写要跨进程互斥，不然后写的把先删的那条又写回去
         import subprocess
         from labmon.state import save_json, state_dir
@@ -339,6 +350,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(PJ.archived(), {})
 
     def test_cli(self):
+        self.enterContext(mock.patch("labmon.dist.version", return_value="dev"))
         # labmon project archive|restore <id>：经看板接口（POST /project/archive|restore，#162），按登记找项目，快照取登记的输出目录；记着是谁经命令行做的
         from labmon import __main__ as M
         from labmon.state import save_json, state_dir
@@ -360,7 +372,7 @@ def load_cfg(p):
     return K.load(p)
 
 
-class ServeSyncTest(unittest.TestCase):
+class ServeSyncTest(LargeTest):
     """看板服务里的摘下与加回：启动时跳过已归档的；运行中 sync 停掉它的采集线程、从项目表拿掉，恢复后加回、起线程；页面路由。"""
 
     def setUp(self):
@@ -381,6 +393,7 @@ class ServeSyncTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_startup_skip_and_sync(self):
+        _require(self, "python")
         from labmon import serve as SV
         from labmon.state import save_json
         save_json(self.d / "state" / "overview" / "projects.json", {"archived": {"p1": {"id": "p1", "title": "测试", "t": time.time()}}})
@@ -402,6 +415,7 @@ class ServeSyncTest(unittest.TestCase):
         self.assertEqual((srv.projects, srv.overview.projects, srv.held), ({}, [], {"p1"}))
 
     def test_sync_new_and_bad(self):
+        _require(self, "python")
         # #161：命令行新登记的下一次对齐就加上、起线程；配置加载不了的只跳过它、记一条，配置文件没改不重复报，改好了再加上
         from labmon import serve as SV
         srv = SV.Server(("127.0.0.1", 0), interval=3600)
@@ -454,6 +468,7 @@ class ServeSyncTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
 
     def test_delete_refuses_collector_that_has_not_exited(self):
+        _require(self, "bash", "posix")
         from labmon import serve as SV
         p = SV.Project("p1", interval=3600)
         srv = SV.Server(("127.0.0.1", 0), [p])
@@ -478,6 +493,7 @@ class ServeSyncTest(unittest.TestCase):
         self.assertNotIn("p1", srv.leaving)
 
     def test_delete_route_permissions_and_immediate_listing(self):
+        _require(self, "bash", "posix")
         from fixtures import bearer_opener, make_token
         from labmon import serve as SV
         from labmon.state import save_json, state_dir
@@ -510,6 +526,7 @@ class ServeSyncTest(unittest.TestCase):
             self.assertEqual([e["id"] for e in json.load(response)["archived"]], ["owner"])
 
     def test_stale_move_and_worker_add_after_last_project_deleted(self):
+        _require(self, "bash", "posix")
         from labmon import api, serve as SV
         PJ._save({"p1": {"id": "p1", "t": 10}})
         PJ.delete("p1", "10", "admin", lambda: None)

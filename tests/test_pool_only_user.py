@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -28,6 +29,7 @@ from unittest import mock
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import add_account, board, make_token  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, check_requires  # noqa: E402
 
 from labmon import __main__ as CLI
 from labmon import api as A
@@ -51,7 +53,7 @@ def _req(base: str, method: str, path: str, tok: str, body: dict | None = None):
     return urllib.request.Request(base + path, data=data, method=method, headers=headers)
 
 
-class PoolOnlyUserBackendTest(unittest.TestCase):
+class _PoolFixture:
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
@@ -157,6 +159,8 @@ exclusive = true
 {extra}
 """)
 
+
+class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
     # ---------- 1. resolve_pool(..., who=who) 与权限不泄露 ----------
     def test_resolve_pool_scoped_by_user_and_no_leak(self):
         # bob 在全站 4 池中仅属 h800 与 empty；若把 empty 去掉则 bob 仅属 1 池 h800，裸 pool 自动解析为 h800
@@ -240,106 +244,6 @@ exclusive = true
         self.assertEqual(QCTL.user_root_prefix_for(self.alice, pool_cfg=pcfg_plain)[0], "/data/users/ALICE")
         # 管理员不受限
         self.assertIsNone(QCTL.user_root_prefix_for(self.boss, pool_cfg=pcfg_disk)[0])
-
-    # ---------- 2. project_init pool[:<id>] + 围栏 + SSH 255 回退 + HTTP 路由 ----------
-    def test_project_init_pool_fence_fallback_and_http(self):
-        ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
-        # 让 h1 离线、h2 在线健康，验证优先选 h2；以及 h2 返 255 时回退 h1
-        ST.save_json(ST.state_dir() / "snapshot.json", {
-            "hosts": [
-                {"id": "h1", "worker_up": False, "error": "timeout"},
-                {"id": "h2", "worker_up": True, "error": None},
-                {"id": "h3", "worker_up": True, "error": None},
-            ],
-        })
-
-        # 真实本地 bash 模拟 SSH 执行（去掉 h["ssh"] 走本机 bash，记录选中的主机顺序）
-        real_ssh = W.ssh
-        picked = []
-
-        def fake_ssh(h, remote, stdin="", timeout=None):
-            picked.append(h["id"])
-            if len(picked) == 1 and h["id"] == "h2":
-                # 第一次模拟 h2 SSH 255，验证回退到 h1
-                return 255, "ssh: connect to host failed"
-            h_local = {**h, "ssh": None}
-            return real_ssh(h_local, remote, stdin=stdin, timeout=timeout)
-
-        # 普通用户 ALICE 初始化 pool:a100 -> 应先试 h2（在线），255 后回退 h1，并建到 /shared/alice_work/projects/exp1，不覆写公共 README.md
-        with mock.patch.object(W, "ssh", side_effect=fake_ssh):
-            rc, out = W.project_init("pool:a100", "exp1", who=self.alice)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(picked, ["h2", "h1"])
-        expected_dir = self.shared / "alice_work" / "projects" / "exp1"
-        self.assertTrue(expected_dir.is_dir())
-        self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
-        self.assertIn(str(expected_dir), out)
-        self.assertIn("envs/：pt24", out)
-        self.assertIn("共享盘同池各机互通", out)
-        self.assertIn("本次经 h1 执行", out)
-
-        # 传池内物理机 h2 同样命中围栏（经 host_pool 识别 pcfg）
-        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
-            rc_h, out_h = W.project_init("h2", "exp2", who=self.alice)
-        self.assertEqual(rc_h, 0, out_h)
-        self.assertTrue((self.shared / "alice_work" / "projects" / "exp2").is_dir())
-        self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
-
-        # 管理员初始化 pool:a100 -> 不受围栏限制，建到 <data_root>/projects/adm_p 并更新 README.md
-        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
-            rc_a, out_a = W.project_init("pool:a100", "adm_p", who=self.boss)
-        self.assertEqual(rc_a, 0, out_a)
-        self.assertTrue((self.shared / "admin" / "projects" / "adm_p").is_dir())
-        self.assertIn(f"{self.shared / 'admin'}/projects/adm_p/", out_a)
-        self.assertIn("共享盘同池各机互通", out_a)
-
-        # 共享盘根（shared[0]）配齐公共资源目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
-        (self.shared / "envs" / "pub-pt26").mkdir(parents=True)
-        (self.shared / "weights" / "hf").mkdir(parents=True)
-        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
-            rc_pub_u, out_pub_u = W.project_init("pool:a100", "exp_pub", who=self.alice)
-            rc_pub_a, out_pub_a = W.project_init("pool:a100", "adm_pub", who=self.boss)
-        self.assertEqual(rc_pub_u, 0, out_pub_u)
-        self.assertIn("envs/：pub-pt26", out_pub_u)
-        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_u)
-        self.assertNotIn(f"共用资源位于 {self.shared / 'admin'}", out_pub_u)
-        self.assertEqual(rc_pub_a, 0, out_pub_a)
-        self.assertIn("envs/：pub-pt26", out_pub_a)
-        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_a)
-
-        # 端到端 HTTP POST /api/project/init：单池自动解析、多池 400、非池成员 403、空池 rc=3
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
-        tok_bob = make_token("bob", role="user", scopes=("read", "project"))
-
-        # 非池成员 bob 访问 pool:secret -> 403
-        with self.assertRaises(urllib.error.HTTPError) as e403:
-            self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:secret", "name": "p1"}))
-        self.assertEqual(e403.exception.code, 403)
-
-        # 多池用户 ALICE 传裸 pool -> 400 且仅列有权池
-        with self.assertRaises(urllib.error.HTTPError) as e400:
-            self.opener.open(_req(base, "POST", "/api/project/init", tok_alice, {"host": "pool", "name": "p1"}))
-        self.assertEqual(e400.exception.code, 400)
-        body400 = json.loads(e400.exception.read())["error"]
-        self.assertIn("pool:a100", body400)
-        self.assertIn("pool:h800", body400)
-        self.assertNotIn("pool:secret", body400)
-
-        # 空池 pool:empty -> rc=3 清晰提示
-        with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:empty", "name": "p1"})) as resp:
-            d_emp = json.loads(resp.read())
-        self.assertEqual(d_emp["rc"], 3)
-        self.assertIn("目前没有在用主机", d_emp["err"])
-
-        # 去掉 empty 池后 bob 仅属 h800，传裸 pool 端到端 200 成功
-        self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
-        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
-            with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "bob_p"})) as resp:
-                d_ok = json.loads(resp.read())
-        self.assertEqual(d_ok["rc"], 0, d_ok)
-        self.assertIn("bob_p", d_ok["out"])
 
     # ---------- 3. api.hosts & labmon host list 展示 data_root 与 user_root ----------
     def test_api_hosts_and_cli_host_list_show_pool_dirs(self):
@@ -433,6 +337,12 @@ exclusive = true
 
     # ---------- 5. 队列与 worker 健壮性 ----------
     def test_queue_and_worker_robustness(self):
+        self._check_fallback_and_target()
+        self._check_new_queue_root()
+        self._check_fit_fallback()
+        self._check_status_privacy()
+
+    def _check_fallback_and_target(self):
         # 5a. via_candidates(fallback_peers=True)：共享盘主机首位为自己，其余同 worker_home 在线机排前；独立机不回退
         ST.save_json(ST.state_dir() / "snapshot.json", {
             "hosts": [
@@ -468,6 +378,7 @@ exclusive = true
             QCTL.parse_queue_target("pool:a100")
         self.assertIn("pool:<id>:<清单文件名>", str(ve.exception))
 
+    def _check_new_queue_root(self):
         # 5d. new_queue 未传 --root 且无已有登记目录时：
         #     - 规范目录尚未初始化（远端 404）时转 400 并提示示例 --root 与 project init 命令；
         #     - 规范目录已存在且无歧义时自动推导 --root 直接创建并登记（#825）。
@@ -509,6 +420,7 @@ exclusive = true
         self.assertTrue((pa_dir / "q1.env").is_file())
         self.assertEqual(len(w_calls), 1)
 
+    def _check_fit_fallback(self):
         # 5e. api.worker fit 仅在 rc == 255 时回退下一台，遇业务错（rc == 2）立即返回
         alice_root = f"{self.shared / 'alice_work'}/projects/pa"
         fit_calls = []
@@ -528,6 +440,7 @@ exclusive = true
         self.assertEqual(rf2["rc"], 0)
         self.assertEqual(len(fit_calls2), 2)
 
+    def _check_status_privacy(self):
         # 5f. pool.status_text 对普通用户也展示他人共享清单纯数字聚合，且不泄露他人项目名
         pcfg = CF.resolve_pool("pool:a100", who=self.alice)
         now = time.time()
@@ -549,9 +462,8 @@ exclusive = true
         self.assertNotIn("secret_other", txt_only_other)
 
     # ---------- 6. disk._ours、records、config 校验、put_config、check、users.listing ----------
-    def test_disk_ours_records_config_check_and_users_listing(self):
+    def _check_pool_disk_projection(self, t):
         # 6a. disk._ours 收录位于 user_root_prefix（非首台机 data_root）的池项目，并经 project_storage / users.view 端到端投影
-        t = time.time()
         alice_proj = str(self.shared / "alice_work" / "projects" / "pa")
         unit_path = f"{alice_proj}/runs"
         ix = {
@@ -584,6 +496,10 @@ exclusive = true
         add_account("bob", "user")
         view_alice = U.view(self.alice, snap)
         self.assertEqual([d["p"] for d in view_alice["disk"]["ours"]["dirs"]], ["pa"])
+
+    def test_disk_ours_records_config_check_and_users_listing(self):
+        t = time.time()
+        self._check_pool_disk_projection(t)
 
         # 6b. api.records 将 compute_scope pool_host_ids 并入允许主机集合（快照只有池内物理机 h1 时仍支持 --host pool / pool:a100）
         self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
@@ -629,10 +545,7 @@ exclusive = true
         self.assertEqual(by_u["boss"]["pools"], ["a100", "h800", "secret"])
 
     # ---------- 7. Codex 审查回归：私有主机回退隔离 + 独立主机新占位符全链路 ----------
-    def test_codex_regression_private_fallback_and_standalone_placeholders(self):
-        import subprocess
-        from labmon.worker import pure as WP
-
+    def test_private_fallback_respects_permissions(self):
         # 7a. 同 worker_home 下存在他人 member_auto 私有服务器时，via_candidates 与 _run_remote 绝不回退到他人私有机或普通用户无权机
         wh = str(self.shared / "labmon")
         dr = str(self.shared / "admin")
@@ -675,6 +588,214 @@ users = ["carol"]
         self.assertNotIn("srv-carol", touched)
         self.assertNotIn("h4", touched)
 
+    def _person_storage_snapshot(self):
+        from labmon.config import GIB
+
+        t0 = 1_780_000_000.0
+        # 绑定 fleet_person 的账号与未绑人纯池账号（模拟真实账号库），Bob 作为组内服务器持有人进入 disk.names
+        add_account("boss", "admin", "boss", person="Boss", t=t0)
+        add_account("alicedev", "user", "boss", person="AliceP", t=t0)
+        add_account("realdave", "user", "boss", person="Dave", t=t0)
+        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
+            add_account(uname, "user", "boss", person=f"tmp_{uname}", t=t0)
+        udata = U._read()
+        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
+            udata["users"][uname]["fleet_person"] = None
+        ST.save_json(U.path(), udata)
+
+        # 用真实 disk.absorb + disk.update 构造共享盘视图（非手写简化 mock）
+        ix = {
+            "t": int(t0), "listed": int(t0), "host": "h1", "root": "/root/data1",
+            "df": {"total": 1000 * GIB, "used": 400 * GIB, "free": 600 * GIB, "t": int(t0)},
+            "units": {
+                "/root/data1/poolcarol/exp1": {"t": int(t0), "b": 40 * GIB, "n": 120, "m": int(t0) - 3600, "age": [0, 0, 0, 5 * GIB]},
+                "/root/data1/AliceP/proj1": {"t": int(t0), "b": 30 * GIB, "n": 80, "m": int(t0) - 7200, "age": [0, 0, 0, 2 * GIB]},
+                "/root/data1/alicedev/proj2": {"t": int(t0), "b": 25 * GIB, "n": 50, "m": int(t0) - 1800, "age": [0, 0, 0, 3 * GIB]},
+                "/root/data1/Bob/secret": {"t": int(t0), "b": 90 * GIB, "n": 300, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/dave/private": {"t": int(t0), "b": 50 * GIB, "n": 90, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/erin/shared": {"t": int(t0), "b": 20 * GIB, "n": 10, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/datasets": {"t": int(t0), "b": 100 * GIB, "n": 1000, "m": int(t0) - 86400, "age": [0, 0, 0, 0]},
+            },
+        }
+        DK.set_owner("datasets", DK.PUBLIC)
+        DK.set_limit("poolcarol", 30)   # 触发 over:poolcarol
+        DK.absorb(f"{int(t0)}\n{json.dumps(ix)}", t0)
+        dk_view, _ = DK.update([], t=t0, cfg={"servers": [{"holder": "Bob"}]})
+        self.assertIsNotNone(dk_view)
+        return {"generated": t0, "lan": {"ok": True}, "hosts": [], "projects": [], "disk": dk_view}
+
+    def test_person_storage_user_match_and_security(self):
+        """#549：个人共享盘投影兼顾账号名匹配、双目录合并、防撞名越权，以及 users.view / view_disk / api.my_disk 真实上游集成。"""
+        from labmon.config import GIB
+
+        snap = self._person_storage_snapshot()
+        # 1. fleet_person=None 但账号名 poolcarol 命中本人目录：users.view / users.view_disk / api.my_disk 一致返回本人与只读公共分组
+        my_only = lambda d: [o for o in d["owners"] if not o.get("public")]
+        carol_id = U.Ident("poolcarol", "user", frozenset({"read"}), "session", "k")
+        v_full = U.view(carol_id, snap, U.Access(set(), set(), set()), lite=False)
+        v_det = U.view_disk(carol_id, snap, U.Access(set(), set(), set()), lite=False)
+        res_cli = A.my_disk(carol_id, snap)
+        for dv in (v_full["disk"], v_det, res_cli["data"]):
+            self.assertEqual((dv["person"], [o["name"] for o in dv["owners"]]), ("poolcarol", ["poolcarol", DK.PUBLIC]))
+            self.assertEqual(my_only(dv)[0]["b"], 40 * GIB)
+            self.assertTrue(any(a["key"] == "over:poolcarol" for a in dv["alerts"]))
+            self.assertTrue("names" not in dv and "owners_set" not in dv)
+        self.assertIn("本人（poolcarol）在共享盘上", res_cli["out"])
+        self.assertIn("poolcarol/exp1", res_cli["out"])
+        self.assertIn("公共资源（只读）", res_cli["out"])
+        self.assertNotIn("尚未关联组内人员", res_cli["out"])
+        self.assertNotIn("Bob", res_cli["out"])
+
+        # 2. fleet_person 与账号名不同时（AliceP + alicedev）：合并为单条个人汇总，公共条目独立标记 public=True
+        alice_id = U.Ident("alicedev", "user", frozenset({"read"}), "session", "k")
+        my_ad = my_only(U.view_disk(alice_id, snap, U.Access(set(), set(), set()), lite=False))
+        self.assertEqual((len(my_ad), my_ad[0]["name"], my_ad[0]["dirs"]), (1, "AliceP", ["AliceP", "alicedev"]))
+        self.assertEqual((my_ad[0]["b"], my_ad[0]["n"], len(my_ad[0]["units"])), (55 * GIB, 130, 2))
+
+        # 3. 安全边界 A：账号 bob（未绑人）不得越权看到已登记人员 Bob；B：账号 dave 与 realdave.fleet_person 撞名拦截
+        for uname in ("bob", "dave"):
+            uid = U.Ident(uname, "user", frozenset({"read"}), "session", "k")
+            self.assertEqual(my_only(U.view_disk(uid, snap, U.Access(set(), set(), set()), lite=False)), [])
+            u_cli = A.my_disk(uid, snap)
+            self.assertEqual(my_only(u_cli["data"]), [])
+            self.assertNotIn("Bob/secret", u_cli["out"])
+
+        # 4. 安全边界 C：快照刷新前管理员已将 erin 目录在 owners.json 显式改归给 Bob 或公共，严格拦截
+        erin_id = U.Ident("erin", "user", frozenset({"read"}), "session", "k")
+        for target in ("Bob", DK.PUBLIC):
+            DK.set_owner("erin", target)
+            self.assertEqual(my_only(U.view_disk(erin_id, snap, U.Access(set(), set(), set()), lite=False)), [])
+
+        # 5. 无目录且未绑人的用户：CLI 明确提示无匹配目录，不误把公共当作本人
+        no_id = U.Ident("nouser", "user", frozenset({"read"}), "session", "k")
+        n_cli = A.my_disk(no_id, snap)
+        self.assertEqual(my_only(n_cli["data"]), [])
+        self.assertIn("暂无与账号 nouser 匹配的目录", n_cli["out"])
+        self.assertNotIn("本人（公共）", n_cli["out"])
+        self.assertIn("公共资源（只读）", n_cli["out"])
+
+
+class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
+    REQUIRES = frozenset({"bash", "posix"})
+
+    # ---------- 2. project_init pool[:<id>] + 围栏 + SSH 255 回退 + HTTP 路由 ----------
+    def test_project_init_pool_fence_fallback_and_http(self):
+        # 管理员初始化会通过 workerctl.committed 读取已提交的共享盘说明。
+        reason = check_requires(("git",))
+        if reason:
+            self.skipTest(reason)
+        if not shutil.which("git"):
+            self.skipTest("读取项目说明需要 Git")
+        ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
+        # 让 h1 离线、h2 在线健康，验证优先选 h2；以及 h2 返 255 时回退 h1
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "hosts": [
+                {"id": "h1", "worker_up": False, "error": "timeout"},
+                {"id": "h2", "worker_up": True, "error": None},
+                {"id": "h3", "worker_up": True, "error": None},
+            ],
+        })
+
+        # 真实本地 bash 模拟 SSH 执行（去掉 h["ssh"] 走本机 bash，记录选中的主机顺序）
+        real_ssh = W.ssh
+        picked = []
+
+        def fake_ssh(h, remote, stdin="", timeout=None):
+            picked.append(h["id"])
+            if len(picked) == 1 and h["id"] == "h2":
+                # 第一次模拟 h2 SSH 255，验证回退到 h1
+                return 255, "ssh: connect to host failed"
+            h_local = {**h, "ssh": None}
+            return real_ssh(h_local, remote, stdin=stdin, timeout=timeout)
+
+        # 普通用户 ALICE 初始化 pool:a100 -> 应先试 h2（在线），255 后回退 h1，并建到 /shared/alice_work/projects/exp1，不覆写公共 README.md
+        with mock.patch.object(W, "ssh", side_effect=fake_ssh):
+            rc, out = W.project_init("pool:a100", "exp1", who=self.alice)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(picked, ["h2", "h1"])
+        expected_dir = self.shared / "alice_work" / "projects" / "exp1"
+        self.assertTrue(expected_dir.is_dir())
+        self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
+        self.assertIn(str(expected_dir), out)
+        self.assertIn("envs/：pt24", out)
+        self.assertIn("共享盘同池各机互通", out)
+        self.assertIn("本次经 h1 执行", out)
+
+        # 传池内物理机 h2 同样命中围栏（经 host_pool 识别 pcfg）
+        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
+            rc_h, out_h = W.project_init("h2", "exp2", who=self.alice)
+        self.assertEqual(rc_h, 0, out_h)
+        self.assertTrue((self.shared / "alice_work" / "projects" / "exp2").is_dir())
+        self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
+
+        self._check_admin_and_shared_roots(real_ssh)
+        self._check_init_http(real_ssh)
+
+    def _check_admin_and_shared_roots(self, real_ssh):
+        # 管理员初始化 pool:a100 -> 不受围栏限制，建到 <data_root>/projects/adm_p 并更新 README.md
+        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
+            rc_a, out_a = W.project_init("pool:a100", "adm_p", who=self.boss)
+        self.assertEqual(rc_a, 0, out_a)
+        self.assertTrue((self.shared / "admin" / "projects" / "adm_p").is_dir())
+        self.assertIn(f"{self.shared / 'admin'}/projects/adm_p/", out_a)
+        self.assertIn("共享盘同池各机互通", out_a)
+
+        # 共享盘根（shared[0]）配齐公共资源目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
+        (self.shared / "envs" / "pub-pt26").mkdir(parents=True)
+        (self.shared / "weights" / "hf").mkdir(parents=True)
+        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
+            rc_pub_u, out_pub_u = W.project_init("pool:a100", "exp_pub", who=self.alice)
+            rc_pub_a, out_pub_a = W.project_init("pool:a100", "adm_pub", who=self.boss)
+        self.assertEqual(rc_pub_u, 0, out_pub_u)
+        self.assertIn("envs/：pub-pt26", out_pub_u)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_u)
+        self.assertNotIn(f"共用资源位于 {self.shared / 'admin'}", out_pub_u)
+        self.assertEqual(rc_pub_a, 0, out_pub_a)
+        self.assertIn("envs/：pub-pt26", out_pub_a)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_a)
+
+    def _check_init_http(self, real_ssh):
+        # 端到端 HTTP POST /api/project/init：单池自动解析、多池 400、非池成员 403、空池 rc=3
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
+        tok_bob = make_token("bob", role="user", scopes=("read", "project"))
+
+        # 非池成员 bob 访问 pool:secret -> 403
+        with self.assertRaises(urllib.error.HTTPError) as e403:
+            self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:secret", "name": "p1"}))
+        self.assertEqual(e403.exception.code, 403)
+
+        # 多池用户 ALICE 传裸 pool -> 400 且仅列有权池
+        with self.assertRaises(urllib.error.HTTPError) as e400:
+            self.opener.open(_req(base, "POST", "/api/project/init", tok_alice, {"host": "pool", "name": "p1"}))
+        self.assertEqual(e400.exception.code, 400)
+        body400 = json.loads(e400.exception.read())["error"]
+        self.assertIn("pool:a100", body400)
+        self.assertIn("pool:h800", body400)
+        self.assertNotIn("pool:secret", body400)
+
+        # 空池 pool:empty -> rc=3 清晰提示
+        with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:empty", "name": "p1"})) as resp:
+            d_emp = json.loads(resp.read())
+        self.assertEqual(d_emp["rc"], 3)
+        self.assertIn("目前没有在用主机", d_emp["err"])
+
+        # 去掉 empty 池后 bob 仅属 h800，传裸 pool 端到端 200 成功
+        self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
+        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
+            with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "bob_p"})) as resp:
+                d_ok = json.loads(resp.read())
+        self.assertEqual(d_ok["rc"], 0, d_ok)
+        self.assertIn("bob_p", d_ok["out"])
+
+    def test_standalone_placeholders(self):
+        reason = check_requires(("python",))
+        if reason:
+            self.skipTest(reason)
+        import subprocess
+        from labmon.worker import pure as WP
+
         # 7b. 公共独立主机配置 {user_lower} / {disk_dir} 位于 data_root 之外时，pure / _check_standalone_root / _REMOTE_NEW 均一致放行
         team_dir = self.d / "ext_team" / "alice" / "projects" / "pa"
         team_dir.mkdir(parents=True)
@@ -711,90 +832,6 @@ users = ["carol"]
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(json.loads(proc.stdout.strip())["ok"])
         self.assertTrue((team_dir / "q1.txt").is_file())
-
-    def test_person_storage_user_match_and_security(self):
-        """#549：个人共享盘投影兼顾账号名匹配、双目录合并、防撞名越权，以及 users.view / view_disk / api.my_disk 真实上游集成。"""
-        from labmon import api as API
-        from labmon import disk as DK
-        from labmon.config import GIB
-
-        t0 = 1_780_000_000.0
-        # 绑定 fleet_person 的账号与未绑人纯池账号（模拟真实账号库），Bob 作为组内服务器持有人进入 disk.names
-        add_account("boss", "admin", "boss", person="Boss", t=t0)
-        add_account("alicedev", "user", "boss", person="AliceP", t=t0)
-        add_account("realdave", "user", "boss", person="Dave", t=t0)
-        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
-            add_account(uname, "user", "boss", person=f"tmp_{uname}", t=t0)
-        udata = U._read()
-        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
-            udata["users"][uname]["fleet_person"] = None
-        ST.save_json(U.path(), udata)
-
-        # 用真实 disk.absorb + disk.update 构造共享盘视图（非手写简化 mock）
-        ix = {
-            "t": int(t0), "listed": int(t0), "host": "h1", "root": "/root/data1",
-            "df": {"total": 1000 * GIB, "used": 400 * GIB, "free": 600 * GIB, "t": int(t0)},
-            "units": {
-                "/root/data1/poolcarol/exp1": {"t": int(t0), "b": 40 * GIB, "n": 120, "m": int(t0) - 3600, "age": [0, 0, 0, 5 * GIB]},
-                "/root/data1/AliceP/proj1": {"t": int(t0), "b": 30 * GIB, "n": 80, "m": int(t0) - 7200, "age": [0, 0, 0, 2 * GIB]},
-                "/root/data1/alicedev/proj2": {"t": int(t0), "b": 25 * GIB, "n": 50, "m": int(t0) - 1800, "age": [0, 0, 0, 3 * GIB]},
-                "/root/data1/Bob/secret": {"t": int(t0), "b": 90 * GIB, "n": 300, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
-                "/root/data1/dave/private": {"t": int(t0), "b": 50 * GIB, "n": 90, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
-                "/root/data1/erin/shared": {"t": int(t0), "b": 20 * GIB, "n": 10, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
-                "/root/data1/datasets": {"t": int(t0), "b": 100 * GIB, "n": 1000, "m": int(t0) - 86400, "age": [0, 0, 0, 0]},
-            },
-        }
-        DK.set_owner("datasets", DK.PUBLIC)
-        DK.set_limit("poolcarol", 30)   # 触发 over:poolcarol
-        DK.absorb(f"{int(t0)}\n{json.dumps(ix)}", t0)
-        dk_view, _ = DK.update([], t=t0, cfg={"servers": [{"holder": "Bob"}]})
-        self.assertIsNotNone(dk_view)
-        snap = {"generated": t0, "lan": {"ok": True}, "hosts": [], "projects": [], "disk": dk_view}
-
-        # 1. fleet_person=None 但账号名 poolcarol 命中本人目录：users.view / users.view_disk / api.my_disk 一致返回本人与只读公共分组
-        my_only = lambda d: [o for o in d["owners"] if not o.get("public")]
-        carol_id = U.Ident("poolcarol", "user", frozenset({"read"}), "session", "k")
-        v_full = U.view(carol_id, snap, U.Access(set(), set(), set()), lite=False)
-        v_det = U.view_disk(carol_id, snap, U.Access(set(), set(), set()), lite=False)
-        res_cli = API.my_disk(carol_id, snap)
-        for dv in (v_full["disk"], v_det, res_cli["data"]):
-            self.assertEqual((dv["person"], [o["name"] for o in dv["owners"]]), ("poolcarol", ["poolcarol", DK.PUBLIC]))
-            self.assertEqual(my_only(dv)[0]["b"], 40 * GIB)
-            self.assertTrue(any(a["key"] == "over:poolcarol" for a in dv["alerts"]))
-            self.assertTrue("names" not in dv and "owners_set" not in dv)
-        self.assertIn("本人（poolcarol）在共享盘上", res_cli["out"])
-        self.assertIn("poolcarol/exp1", res_cli["out"])
-        self.assertIn("公共资源（只读）", res_cli["out"])
-        self.assertNotIn("尚未关联组内人员", res_cli["out"])
-        self.assertNotIn("Bob", res_cli["out"])
-
-        # 2. fleet_person 与账号名不同时（AliceP + alicedev）：合并为单条个人汇总，公共条目独立标记 public=True
-        alice_id = U.Ident("alicedev", "user", frozenset({"read"}), "session", "k")
-        my_ad = my_only(U.view_disk(alice_id, snap, U.Access(set(), set(), set()), lite=False))
-        self.assertEqual((len(my_ad), my_ad[0]["name"], my_ad[0]["dirs"]), (1, "AliceP", ["AliceP", "alicedev"]))
-        self.assertEqual((my_ad[0]["b"], my_ad[0]["n"], len(my_ad[0]["units"])), (55 * GIB, 130, 2))
-
-        # 3. 安全边界 A：账号 bob（未绑人）不得越权看到已登记人员 Bob；B：账号 dave 与 realdave.fleet_person 撞名拦截
-        for uname in ("bob", "dave"):
-            uid = U.Ident(uname, "user", frozenset({"read"}), "session", "k")
-            self.assertEqual(my_only(U.view_disk(uid, snap, U.Access(set(), set(), set()), lite=False)), [])
-            u_cli = API.my_disk(uid, snap)
-            self.assertEqual(my_only(u_cli["data"]), [])
-            self.assertNotIn("Bob/secret", u_cli["out"])
-
-        # 4. 安全边界 C：快照刷新前管理员已将 erin 目录在 owners.json 显式改归给 Bob 或公共，严格拦截
-        erin_id = U.Ident("erin", "user", frozenset({"read"}), "session", "k")
-        for target in ("Bob", DK.PUBLIC):
-            DK.set_owner("erin", target)
-            self.assertEqual(my_only(U.view_disk(erin_id, snap, U.Access(set(), set(), set()), lite=False)), [])
-
-        # 5. 无目录且未绑人的用户：CLI 明确提示无匹配目录，不误把公共当作本人
-        no_id = U.Ident("nouser", "user", frozenset({"read"}), "session", "k")
-        n_cli = API.my_disk(no_id, snap)
-        self.assertEqual(my_only(n_cli["data"]), [])
-        self.assertIn("暂无与账号 nouser 匹配的目录", n_cli["out"])
-        self.assertNotIn("本人（公共）", n_cli["out"])
-        self.assertIn("公共资源（只读）", n_cli["out"])
 
 
 if __name__ == "__main__":
