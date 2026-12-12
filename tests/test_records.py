@@ -16,6 +16,8 @@ os.environ.setdefault("LABMON_LAN", "off")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from tests import fixtures as FX  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -29,21 +31,19 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     ST.write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
 
 
-class RecordsCacheAndBucketTest(unittest.TestCase):
+class _RecordsState:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self._old_state = os.environ.get("LABMON_STATE")
-        os.environ["LABMON_STATE"] = self.tmp.name
+        self.root = FX.isolated(self)
+        self._clear_rows()
+        self.addCleanup(self._clear_rows)
+
+    @staticmethod
+    def _clear_rows():
         with ST._ROWS_CACHE_LOCK:
             ST._ROWS_CACHE.clear()
 
-    def tearDown(self):
-        if self._old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self._old_state
-        self.tmp.cleanup()
 
+class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
     def test_cache_hit_invalidation_and_no_mutation_pollution(self):
         """旧 events.jsonl/hostlog/*.jsonl 一次性无损迁入 SQLite；修改返回 dict/triage/hosts 不污染后续读取；追加后立即可见。"""
         t0 = 1700000000
@@ -128,6 +128,31 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.assertEqual(rows2[-1]["msg"], "改配置")
         self.assertEqual(seen_chunks, [(init_size, len(line3_b))])
 
+        self._check_partial_lines(tell_file, t0)
+
+        self._check_triage_index(t0)
+
+        # 4. 同大小原地改写（ino 不变、size 不变、mtime_ns 变化）→ 触发全量重读
+        raw_bytes = tell_file.read_bytes()
+        replaced = raw_bytes.replace("租期提示".encode("utf-8"), "原地改写".encode("utf-8"))
+        self.assertEqual(len(replaced), len(raw_bytes))
+        old_mtime = tell_file.stat().st_mtime_ns
+        with open(tell_file, "r+b") as f:
+            f.seek(0)
+            f.write(replaced)
+        os.utime(tell_file, ns=(old_mtime, old_mtime + 1_000_000))
+        rows_rw = ST.cached_rows(tell_file)
+        self.assertTrue(any(r.get("msg") == "原地改写" for r in rows_rw))
+        self.assertFalse(any(r.get("msg") == "租期提示" for r in rows_rw))
+
+        # 5. 文件截断（size < cached_size）→ 触发全量重读
+        with open(tell_file, "r+b") as f:
+            f.truncate(len(line1.encode("utf-8")))
+        rows_tr = ST.cached_rows(tell_file)
+        self.assertEqual(len(rows_tr), 1)
+        self.assertEqual(rows_tr[0]["report_id"], "R-10")
+
+    def _check_partial_lines(self, tell_file, t0):
         # 2. 半行保护：写入不带 \n 的半截 JSON，offset 必须停在最后一个 \n 处；补齐后完整解析且不重复
         size_before_half = tell_file.stat().st_size
         full_line4 = json.dumps({"t": t0 + 3, "kind": "lease", "host": "h2", "msg": "半行测试"}, ensure_ascii=False) + "\n"
@@ -162,6 +187,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.assertEqual([r["msg"] for r in rows_after_nonl[-2:]], ["无换行合法行", "紧接下一行"])
         self.assertEqual(len(rows_after_nonl), 6)
 
+    def _check_triage_index(self, t0):
         # 3. SQLite events 的 report_triage 索引挂载
         RC.log_events([
             {"kind": "report", "report_id": "R-10", "reporter": "amy", "msg": "R-10 · amy：卡顿"},
@@ -176,26 +202,6 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         ev2 = RC.records(cat="report")
         self.assertEqual(ev2[0]["triage"]["status"], "accepted")
         self.assertEqual(ev2[0]["triage"]["issue"], 509)
-
-        # 4. 同大小原地改写（ino 不变、size 不变、mtime_ns 变化）→ 触发全量重读
-        raw_bytes = tell_file.read_bytes()
-        replaced = raw_bytes.replace("租期提示".encode("utf-8"), "原地改写".encode("utf-8"))
-        self.assertEqual(len(replaced), len(raw_bytes))
-        old_mtime = tell_file.stat().st_mtime_ns
-        with open(tell_file, "r+b") as f:
-            f.seek(0)
-            f.write(replaced)
-        os.utime(tell_file, ns=(old_mtime, old_mtime + 1_000_000))
-        rows_rw = ST.cached_rows(tell_file)
-        self.assertTrue(any(r.get("msg") == "原地改写" for r in rows_rw))
-        self.assertFalse(any(r.get("msg") == "租期提示" for r in rows_rw))
-
-        # 5. 文件截断（size < cached_size）→ 触发全量重读
-        with open(tell_file, "r+b") as f:
-            f.truncate(len(line1.encode("utf-8")))
-        rows_tr = ST.cached_rows(tell_file)
-        self.assertEqual(len(rows_tr), 1)
-        self.assertEqual(rows_tr[0]["report_id"], "R-10")
 
     def test_unstable_read_not_cached_in_rows_cache(self):
         """#509：f.read() 后、二次 fstat() 前发生并发追加（stable=False）时，cached_rows 不得缓存不完整结果。"""
@@ -274,34 +280,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
     def test_project_host_events_equivalence_and_skips_unrelated_hostlogs(self):
         """project_host_events 与旧 N+1 逻辑逐条等价（含 glob、多机、跨项目过滤与同秒顺序），且不读无关主机 hostlog。"""
         t0 = 1700001000
-        ev_file = ST.state_dir() / "events.jsonl"
-        _write_jsonl(ev_file, [
-            # 早于 since 的应被过滤
-            {"t": t0 - 100, "kind": "host_down", "host": "h1", "msg": "旧掉线"},
-            # 全局暂停（目标为 p1 / p2）
-            {"t": t0 + 10, "kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "暂停 p1"},
-            {"t": t0 + 10, "kind": "override", "okind": "pause", "target": "p2", "act": "add", "msg": "暂停 p2"},
-            # 同秒（t0 + 10）主机事件与多机事件
-            {"t": t0 + 10, "kind": "host_down", "host": "h1", "msg": "h1 掉线"},
-            {"t": t0 + 10, "kind": "config", "hosts": ["h1", "h2"], "msg": "双机改配置"},
-            # 属于其他项目的事件与问题报告应被 project_mine 过滤
-            {"t": t0 + 11, "kind": "void", "host": "h1", "project": "p2", "msg": "p2 作废"},
-            {"t": t0 + 12, "kind": "report", "host": "h1", "report_id": "R-9", "reporter": "amy", "msg": "问题报告"},
-            # 单机定向暂停（带 host，不是 glob）
-            {"t": t0 + 15, "kind": "override", "okind": "pause", "target": "p1", "host": "h2", "act": "add", "msg": "h2 暂停 p1"},
-            {"t": t0 + 16, "kind": "override", "okind": "pause", "target": "p2", "host": "h2", "act": "add", "msg": "h2 暂停 p2"},
-        ])
-        _write_jsonl(ST.state_dir() / "hostlog" / "h1.jsonl", [
-            {"t": t0 + 10, "kind": "start", "project": "p1", "msg": "h1 开跑 p1"},
-            {"t": t0 + 10, "kind": "start", "project": "p2", "msg": "h1 开跑 p2"},
-            {"t": t0 + 20, "kind": "done", "project": "p1", "msg": "h1 完成 p1"},
-        ])
-        _write_jsonl(ST.state_dir() / "hostlog" / "h2.jsonl", [
-            {"t": t0 + 14, "kind": "wait", "project": "p1", "msg": "h2 等待 p1"},
-        ])
-        _write_jsonl(ST.state_dir() / "hostlog" / "unrelated.jsonl", [
-            {"t": t0 + 10, "kind": "start", "project": "p1", "msg": "无关主机"},
-        ])
+        self._write_project_events(t0)
 
         hosts = ["h1", "h2"]
         since = t0
@@ -335,6 +314,36 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         got2 = RC.project_host_events("p1", hosts, since)
         self.assertEqual(got2, expected)
 
+    def _write_project_events(self, t0):
+        ev_file = ST.state_dir() / "events.jsonl"
+        _write_jsonl(ev_file, [
+            # 早于 since 的应被过滤
+            {"t": t0 - 100, "kind": "host_down", "host": "h1", "msg": "旧掉线"},
+            # 全局暂停（目标为 p1 / p2）
+            {"t": t0 + 10, "kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "暂停 p1"},
+            {"t": t0 + 10, "kind": "override", "okind": "pause", "target": "p2", "act": "add", "msg": "暂停 p2"},
+            # 同秒（t0 + 10）主机事件与多机事件
+            {"t": t0 + 10, "kind": "host_down", "host": "h1", "msg": "h1 掉线"},
+            {"t": t0 + 10, "kind": "config", "hosts": ["h1", "h2"], "msg": "双机改配置"},
+            # 属于其他项目的事件与问题报告应被 project_mine 过滤
+            {"t": t0 + 11, "kind": "void", "host": "h1", "project": "p2", "msg": "p2 作废"},
+            {"t": t0 + 12, "kind": "report", "host": "h1", "report_id": "R-9", "reporter": "amy", "msg": "问题报告"},
+            # 单机定向暂停（带 host，不是 glob）
+            {"t": t0 + 15, "kind": "override", "okind": "pause", "target": "p1", "host": "h2", "act": "add", "msg": "h2 暂停 p1"},
+            {"t": t0 + 16, "kind": "override", "okind": "pause", "target": "p2", "host": "h2", "act": "add", "msg": "h2 暂停 p2"},
+        ])
+        _write_jsonl(ST.state_dir() / "hostlog" / "h1.jsonl", [
+            {"t": t0 + 10, "kind": "start", "project": "p1", "msg": "h1 开跑 p1"},
+            {"t": t0 + 10, "kind": "start", "project": "p2", "msg": "h1 开跑 p2"},
+            {"t": t0 + 20, "kind": "done", "project": "p1", "msg": "h1 完成 p1"},
+        ])
+        _write_jsonl(ST.state_dir() / "hostlog" / "h2.jsonl", [
+            {"t": t0 + 14, "kind": "wait", "project": "p1", "msg": "h2 等待 p1"},
+        ])
+        _write_jsonl(ST.state_dir() / "hostlog" / "unrelated.jsonl", [
+            {"t": t0 + 10, "kind": "start", "project": "p1", "msg": "无关主机"},
+        ])
+
     def test_serve_proj_events_integration(self):
         """serve.proj_events() 真实调用 project_host_events() 并返回 events/occ/colors。"""
         now = time.time()
@@ -356,7 +365,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.assertTrue(res["events"]["h1"][1].get("glob"))
 
 
-class HistoryDownsampleTest(unittest.TestCase):
+class HistoryDownsampleTest(SmallTest):
     def test_under_limit_passthrough(self):
         """所有主机 24h 内点数 <= max_pts 时原样保留且 step=None。"""
         t_now = 1700086400
@@ -375,6 +384,42 @@ class HistoryDownsampleTest(unittest.TestCase):
         """超限时按步长保真降采样：点数受控、均值准确、全掉线桶保留 ok=False、每机最新 1 条原始点保留。"""
         # 24h 窗口、max_pts=360 → step=240s；base 对齐 240 边界
         base = (1700000000 // 240 + 1) * 240
+        rows = self._history_samples(base)
+
+        t_now = base + 499 * 30
+        out, step = C._downsample_history(rows, t_now, window_s=24 * 3600, max_pts=360)
+        self.assertEqual(step, 240)
+
+        h1_out = [x for x in out if x["host"] == "h1"]
+        h2_out = [x for x in out if x["host"] == "h2"]
+        self.assertEqual(len(h2_out), 5)  # 未超限主机原样保留
+        self.assertLessEqual(len(h1_out), 362)
+
+        # 挑一个完整落在单桶的区间核对：按实际桶键分组比对首个完整 ok 桶
+        first_b = int(rows[0]["t"] // 240)
+        b0_pts = [p for p in rows[:8] if int(p["t"] // 240) == first_b]
+        agg0 = h1_out[0]
+        self.assertEqual(agg0["t"], b0_pts[-1]["t"])
+        self.assertTrue(agg0["ok"])
+        self.assertEqual(agg0["util"], [
+            round(sum(p["util"][0] for p in b0_pts) / len(b0_pts), 1),
+            round(sum(p["util"][1] for p in b0_pts) / len(b0_pts), 1),
+        ])
+        self.assertEqual(agg0["cpu_pct"], round(sum(p["cpu_pct"] for p in b0_pts) / len(b0_pts), 1))
+        self.assertEqual(agg0["ram"], int(round(sum(p["ram"] for p in b0_pts) / len(b0_pts))))
+        self.assertEqual(agg0["disk"]["/tmp"], round(sum(p["disk"]["/tmp"] for p in b0_pts) / len(b0_pts), 1))
+
+        # 验证全掉线桶保留了 ok=False 断档点
+        down_pts = [x for x in h1_out if x.get("ok") is False]
+        self.assertTrue(len(down_pts) >= 1)
+        self.assertEqual(set(down_pts[0].keys()), {"t", "host", "ok"})
+
+        # 验证最新 1 条原始采样精确保留在末尾
+        self.assertEqual(h1_out[-1]["t"], t_now)
+        self.assertEqual(h1_out[-1]["util"], [99.9, 88.8])
+        self.assertEqual(h1_out[-1]["ram"], 12345)
+
+    def _history_samples(self, base):
         # 制造 30s 间隔共 500 个点（超过 360）：
         # 桶 0（[base, base+240)）：8 个正常点，验证 util/busy/mem/cpu_pct/ram/disk 均值
         # 桶 1（[base+240, base+480)）：全 ok=False，验证断档保留
@@ -409,41 +454,10 @@ class HistoryDownsampleTest(unittest.TestCase):
         # 再混入一台低频主机 h2（仅 5 个点），不应被降采样
         for j in range(5):
             rows.append({"t": base + j * 100, "host": "h2", "ok": True, "util": [33.0 + j]})
+        return rows
 
-        t_now = base + 499 * 30
-        out, step = C._downsample_history(rows, t_now, window_s=24 * 3600, max_pts=360)
-        self.assertEqual(step, 240)
 
-        h1_out = [x for x in out if x["host"] == "h1"]
-        h2_out = [x for x in out if x["host"] == "h2"]
-        self.assertEqual(len(h2_out), 5)  # 未超限主机原样保留
-        self.assertLessEqual(len(h1_out), 362)
-
-        # 验证桶 0 均值（base = 1700000000, 1700000000 % 240 == 80，前 5 个点落在桶 7083333，后 3 个点落在下一桶）
-        # 挑一个完整落在单桶的区间核对：按实际桶键分组比对首个完整 ok 桶
-        first_b = int(rows[0]["t"] // 240)
-        b0_pts = [p for p in rows[:8] if int(p["t"] // 240) == first_b]
-        agg0 = h1_out[0]
-        self.assertEqual(agg0["t"], b0_pts[-1]["t"])
-        self.assertTrue(agg0["ok"])
-        self.assertEqual(agg0["util"], [
-            round(sum(p["util"][0] for p in b0_pts) / len(b0_pts), 1),
-            round(sum(p["util"][1] for p in b0_pts) / len(b0_pts), 1),
-        ])
-        self.assertEqual(agg0["cpu_pct"], round(sum(p["cpu_pct"] for p in b0_pts) / len(b0_pts), 1))
-        self.assertEqual(agg0["ram"], int(round(sum(p["ram"] for p in b0_pts) / len(b0_pts))))
-        self.assertEqual(agg0["disk"]["/tmp"], round(sum(p["disk"]["/tmp"] for p in b0_pts) / len(b0_pts), 1))
-
-        # 验证全掉线桶保留了 ok=False 断档点
-        down_pts = [x for x in h1_out if x.get("ok") is False]
-        self.assertTrue(len(down_pts) >= 1)
-        self.assertEqual(set(down_pts[0].keys()), {"t", "host", "ok"})
-
-        # 验证最新 1 条原始采样精确保留在末尾
-        self.assertEqual(h1_out[-1]["t"], t_now)
-        self.assertEqual(h1_out[-1]["util"], [99.9, 88.8])
-        self.assertEqual(h1_out[-1]["ram"], 12345)
-
+class HistoryStorageTest(MediumTest):
     def test_history_keeps_raw_disk_file_and_writes_history_step(self):
         """_history() 保持 SQLite history 原库点数不变，同时在 snap 中写入降采样结果与 history_step。"""
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td}):
@@ -466,28 +480,8 @@ class HistoryDownsampleTest(unittest.TestCase):
             self.assertEqual(snap["history"][-1]["t"], t_now)
 
 
-class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
+class SinglePassRecordsAndLayerCachesTest(_RecordsState, MediumTest):
     """#518：单遍 records(out_cats=...) 等价性、top-K 排序稳定性与 state/config/projects 热文件缓存回归。"""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self._old_state = os.environ.get("LABMON_STATE")
-        self._old_hosts = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_STATE"] = self.tmp.name
-        os.environ["LABMON_HOSTS"] = str(Path(self.tmp.name) / "hosts.toml")
-        with ST._ROWS_CACHE_LOCK:
-            ST._ROWS_CACHE.clear()
-
-    def tearDown(self):
-        if self._old_state is None:
-            os.environ.pop("LABMON_STATE", None)
-        else:
-            os.environ["LABMON_STATE"] = self._old_state
-        if self._old_hosts is None:
-            os.environ.pop("LABMON_HOSTS", None)
-        else:
-            os.environ["LABMON_HOSTS"] = self._old_hosts
-        self.tmp.cleanup()
 
     def test_records_single_pass_out_cats_and_topk_stability(self):
         t0 = 1700010000
@@ -524,7 +518,7 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
         self.assertNotIn(": ", snap_path.read_text(encoding="utf-8"))  # 紧凑 JSON
         with mock.patch.object(ST, "load_json", wraps=ST.load_json) as spy_load:
             s1 = ST.snapshot()
-            s2 = ST.snapshot()
+            self.assertEqual(ST.snapshot(), s1)
             self.assertEqual(spy_load.call_count, 1)
             s1["archived"] = [{"id": "polluted"}]
             self.assertNotIn("archived", ST.snapshot())
@@ -533,7 +527,7 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
             self.assertEqual(spy_load.call_count, 2)
 
         # 2) config._read_toml() 与 pools() 缓存命中、深克隆防污染与更新失效
-        hf = Path(os.environ["LABMON_HOSTS"])
+        hf = self.root / "hosts.toml"
         ST.write_atomic(hf, '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
                             '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice"]\n')
         d1 = CF._read_toml(hf)
@@ -596,30 +590,12 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
             self.assertNotEqual(RC.records_sig(), s3)
 
 
-class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
+class StateCacheBudgetAndRecordsTriage530Test(_RecordsState, MediumTest):
     """#530：state.iter_rows / read_rows_since、_ROWS_CACHE 字节预算与 key intern、records 轻量 triage 增量等价性回归。"""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self._env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": self.tmp.name,
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-            "LABMON_LAN": "off",
-        })
-        self._env.start()
-        with ST._ROWS_CACHE_LOCK:
-            ST._ROWS_CACHE.clear()
-
-    def tearDown(self):
-        with ST._ROWS_CACHE_LOCK:
-            ST._ROWS_CACHE.clear()
-        self._env.stop()
-        self.tmp.cleanup()
 
     def test_iter_rows_and_read_rows_since_boundaries(self):
         """iter_rows 与 read_rows_since：空/缺失文件、小文件、跨 64 KiB 块与中文多字节 UTF-8、超长单行、半行、坏行、乱序缓冲与早停。"""
-        base = Path(self.tmp.name)
+        base = self.root
         missing = base / "missing.jsonl"
         self.assertEqual(list(ST.iter_rows(missing)), [])
         self.assertEqual(ST.read_rows_since(missing, 0), [])
@@ -639,6 +615,20 @@ class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
         self.assertEqual([r["t"] for r in ST.iter_rows(small)], [100, 200])
         self.assertEqual([r["msg"] for r in ST.read_rows_since(small, 150)], ["新中文"])
 
+        self._check_multiblock_reads(base)
+
+        # 自定义 ts_key="h" + 单行超 64 KiB 拼接
+        long_line_file = base / "hours_long.jsonl"
+        big_payload = "汉" * 30000  # 约 90 KiB 单行
+        long_line_file.write_bytes(
+            (json.dumps({"h": 1000, "v": "old"}) + "\n"
+             + json.dumps({"h": 5000, "v": big_payload}, ensure_ascii=False) + "\n").encode("utf-8")
+        )
+        got_long = ST.read_rows_since(long_line_file, 4000, ts_key="h", slack=500.0)
+        self.assertEqual(len(got_long), 1)
+        self.assertEqual(got_long[0]["v"], big_payload)
+
+    def _check_multiblock_reads(self, base):
         # 大文件（> 200 KiB，跨越多个 64 KiB 块）：含多字节中文、中间坏行、乱序窗口与末尾半截坏行
         big = base / "big.jsonl"
         lines: list[bytes] = []
@@ -675,17 +665,6 @@ class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
         got_early = ST.read_rows_since(early_check, t0 + 19000, ts_key="t", slack=300.0)
         self.assertEqual([r["msg"] for r in got_early], ["尾部新行"])
 
-        # 自定义 ts_key="h" + 单行超 64 KiB 拼接
-        long_line_file = base / "hours_long.jsonl"
-        big_payload = "汉" * 30000  # 约 90 KiB 单行
-        long_line_file.write_bytes(
-            (json.dumps({"h": 1000, "v": "old"}) + "\n"
-             + json.dumps({"h": 5000, "v": big_payload}, ensure_ascii=False) + "\n").encode("utf-8")
-        )
-        got_long = ST.read_rows_since(long_line_file, 4000, ts_key="h", slack=500.0)
-        self.assertEqual(len(got_long), 1)
-        self.assertEqual(got_long[0]["v"], big_payload)
-
     def test_rows_cache_byte_budget_eviction_and_key_intern(self):
         """#530：_ROWS_CACHE 严格受原始文件字节预算约束（单文件超预算不入缓存、多文件超总预算 LRU 淘汰），且顶层 key 经 sys.intern。"""
         import sys
@@ -694,7 +673,7 @@ class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
         self.assertEqual(ST._ROWS_CACHE_MAX, 48)
         self.assertEqual(ST._ROWS_CACHE_MAX_BYTES, 16 * 1024 * 1024)
 
-        base = Path(self.tmp.name)
+        base = self.root
         f1 = base / "f1.jsonl"
         f2 = base / "f2.jsonl"
         f3 = base / "f3.jsonl"
