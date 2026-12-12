@@ -278,9 +278,9 @@ def cancel(hid: str, lease_end: float | None = None, ovr: Override = _ovr, t: fl
     return _remove(hid, lease_end, ovr, t, held=False)
 
 
-def release(hid: str, expected: object, ovr: Override = _ovr, t: float | None = None) -> str:
-    """仅解除用户核对过的那次续租保护。"""
-    return _remove(hid, None, ovr, t, held=True, expected=expected)
+def release(hid: str, expected: object, lease_end: float | None = None, ovr: Override = _ovr, t: float | None = None) -> str:
+    """仅解除用户核对过的那次续租保护，自动预备时段内放行的本期不再自动预备。"""
+    return _remove(hid, lease_end, ovr, t, held=True, expected=expected)
 
 
 @_serialized
@@ -456,13 +456,15 @@ class _RenewRound:
             if fsrv is not None:
                 fid = str(fsrv["id"])
         auto_h = c.get("lease_reserve_h", AUTO_H)
+        b_rec: dict[str, Any] = {}
+        boot_end: float | None = None
         if scm:
             b_rec = self.boot.get(hid) or (self.boot.get(fid) if fid else None) or {}
             b_created = b_rec.get("created")
             days = c.get("lease_days")
             if days is None and fcfg:
                 days = fcfg.get("lease_days")
-            boot_end = H.lease_end(parse_time(b_created), days, c.get("lease_until")) if b_created else None
+            boot_end = H.lease_end(parse_time(b_created), days, c.get("lease_until")) if (b_created or c.get("lease_until")) else None
             if boot_end and (end is None or boot_end > end):
                 end = boot_end
                 e["lease_end"] = boot_end
@@ -471,10 +473,13 @@ class _RenewRound:
         done_rec = st["done"].get(hid)
         e["auto_res"] = {"at": round(at), "off": off} if at else None
         e["renew"] = st["res"].get(hid)
-        # boot 的新租期能校正显示，不能把旧容器的采样变成新容器的依赖。
-        if not same_container or (done_rec and (
+        # boot 的新租期能校正显示，不能把旧容器的采样变成新容器的依赖；调短 lease_days 时以最新配置算出的 boot_end 为准。
+        ref_end = boot_end if boot_end else (done_rec.get("end") if done_rec else None)
+        plat_jid = (e.get("platform") or {}).get("job_id")
+        stale_job = bool(b_rec.get("job_id") and plat_jid and plat_jid != b_rec["job_id"])
+        if not same_container or stale_job or (done_rec and (
                 round(t) < done_rec["t"] or
-                (sampled_end and done_rec.get("end") and sampled_end < done_rec["end"] - 600))):
+                (sampled_end and ref_end and sampled_end < ref_end - 600))):
             return
         if scm and e.get("status") is not None and not e.get("lan_off") and self.initial["loss"].get(hid) == st["loss"].get(hid):
             st["loss"][hid] = loss_of(e["status"])
@@ -518,7 +523,7 @@ class _RenewRound:
             return
         r_margin = float(r.get("drain_s") or self.margin_s)
         old_end = r.get("end") or (r["deadline"] + r_margin if r.get("deadline") else None)
-        if end and old_end and end < old_end - 600:
+        if not boot_end and end and old_end and end < old_end - 600:
             return
         if end and old_end and end > old_end + 600:  # 已换新租期（如网页手动续租或历史竞态残留）：自动解除旧预备/drain 并唤醒实验会话
             if _release(hid, self.ovr) == 0:
@@ -699,8 +704,7 @@ def begin(hid: str, job: dict | None = None) -> dict | None:
     def put(st: dict) -> dict | None:
         prior = st["renewing"].get(hid)
         if prior:
-            if job and _same_job(prior, job):
-                prior["loss"] = _protected_loss(prior.get("loss"), st["loss"].get(hid))
+            prior["loss"] = _protected_loss(prior.get("loss"), st["loss"].get(hid))
             return None
         rec = {"t": time.time(), "loss": st["loss"].get(hid)}
         if job:

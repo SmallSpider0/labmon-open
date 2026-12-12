@@ -239,6 +239,58 @@ class RoundTest(SmallTest):
         self.assertEqual(post("release")[0], 409)
         self.assertEqual(len(R.wakes()), 1)
 
+    def test_timeout_then_replaced_job_merges_current_fatal_loss(self):
+        old_job = {"id": "j1", "createTime": "2026-12-10 10:00:00"}
+        new_job = {"id": "j2", "createTime": "2026-12-11 10:00:00"}
+        R.begin("29", old_job)
+        self.assertIsNone(R.state()["renewing"]["29"]["loss"])
+        collect(host())
+        self.assertIsNone(R.begin("29", new_job))
+        self.assertEqual(R.state()["renewing"]["29"]["job_id"], "j1")
+        self.assertEqual(R.state()["renewing"]["29"]["loss"]["fatal"], ["train"])
+        finish()
+        self.assertEqual(R.state()["res"]["29"]["state"], "held")
+
+    def test_release_records_kept_to_prevent_immediate_re_reserve(self):
+        now = time.time()
+        end = now + 10 * 3600
+        collect(host(end=end))
+        R.begin("29")
+        R.after("29", "主机", end, start_worker=lambda h: (0, ""), ovr=lambda *a: 0, t=now)
+        held_t = R.state()["res"]["29"]["t"]
+        handler = object.__new__(serve.Handler)
+        handler._json = lambda code, data: (code, data)
+        handler._body = lambda: {"t": held_t}
+        self.enterContext(mock.patch.object(serve, "active_hosts", return_value=[{"id": "29"}]))
+        self.enterContext(mock.patch.object(serve.LK, "ensure_lan", return_value={"ok": True}))
+        self.enterContext(mock.patch.object(serve, "snapshot", return_value={"hosts": [{"id": "29", "lease_end": end}]}))
+        self.enterContext(mock.patch.object(serve, "log"))
+        self.enterContext(mock.patch.object(R, "log"))
+        self.enterContext(mock.patch.object(R, "override_each", return_value=[{"rc": 0, "out": ""}]))
+        self.assertEqual(handler._renew("/renew/29/release")[0], 200)
+        self.assertIn("29", R.state()["kept"])
+        called = []
+        ovr = lambda *args: (called.append(args), 0)[1]  # noqa: E731
+        R.check([host(end=end, fatal=False)], {"29": host(end=end, fatal=False)}, now + 120, ovr=ovr)
+        self.assertNotIn("29", R.state()["res"])
+        self.assertEqual(called, [])
+
+    def test_shortened_lease_days_not_blocked_by_historical_done_end(self):
+        now = time.time()
+        created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 3600))
+        F.edit_state("boot.json", lambda b: b.__setitem__("29", {"created": created, "job_id": "j2"}))
+        old_7d = now - 3600 + 7 * 86400
+        short_3d = now - 3600 + 3 * 86400
+        ovr = lambda *args: 0  # noqa: E731
+        R.after("29", "主机", old_7d, start_worker=lambda h: (0, ""), ovr=ovr, t=now - 1800)
+        R.reserve("29", short_3d, auto=False, ovr=ovr)
+        h_cfg = {"29": {"id": "29", "platform": LOCAL_URL, "lease_days": 3, "lease_reserve_h": 24}}
+        e = host(end=short_3d, fatal=True)
+        e["platform"] = {"job_id": "j2"}
+        R.check([e], h_cfg, now, ovr=ovr)
+        self.assertEqual(R.state()["loss"]["29"]["fatal"], ["train"])
+        self.assertEqual(R.state()["res"]["29"]["state"], "ready")
+
 
 class ConcurrentTest(MediumTest):
     def test_cancel_during_drain(self):

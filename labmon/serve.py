@@ -3857,7 +3857,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body()
                 if body is None:
                     return
-                msg = R.release(hid, body.get("t"))
+                msg = R.release(hid, body.get("t"), e.get("lease_end"))
             else:
                 return self._json(404, {"error": f"不认识的动作 {act}"})
         except PF.PlatformError as x:
