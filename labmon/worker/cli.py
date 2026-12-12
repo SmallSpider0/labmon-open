@@ -424,6 +424,190 @@ def unready(h, pid, project):
     return None
 
 
+def _change_registration(a, p, root):
+    # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
+    shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
+    with _Q.reg_lock(required=bool(a.expect_project) or shared):
+        dirs = _Q.reg_dirs()
+        # 共享清单入口的只认它的共享登记目录（#581），别的主机认自己的登记目录；rm、重登记就地改
+        own = ([dirs[_P.shared_key(a.host)]] if _P.shared_key(a.host) in dirs else []) if shared else [p.queues]
+        old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
+        if a.expect_project:
+            matches = list(old_regs)
+            if a.cmd == "add":
+                for d in dirs.values():
+                    matches.extend(_Q.matching_regs(d, root, a.args[1], aliases=True))
+            if any(r.get("project") != a.expect_project for _, r in matches) or (a.cmd == "add" and a.project != a.expect_project):
+                print("登记归属已变：请刷新后重试，或找管理员", file=sys.stderr)
+                return 2
+        old = [f for f, _ in old_regs]
+        if a.cmd == "rm":
+            if a.expect_project and not old:
+                print("这条登记已不存在：请刷新后重试", file=sys.stderr)
+                return 2
+            for f, reg in old_regs:
+                os.remove(f)
+                print("已移除 %s %s" % (reg.get("root"), reg.get("jobs")))
+            if not old:
+                print("没登记过 %s/%s" % (root, a.args[1]))
+            return 0
+        if not a.project:
+            print("add 必须写 --project <看板项目 id>（monitor.toml 的 id）", file=sys.stderr)
+            return 2
+        # 同 worker_home 下同一规整清单只允许归属一个项目，禁止跨项目覆盖登记（#304）
+        other_projs = []
+        for h_dir in dirs.values():
+            for _, r_old in _Q.matching_regs(h_dir, root, a.args[1], by_file=True, aliases=True):
+                rp = r_old.get("project")
+                if rp and rp != a.project and rp not in other_projs:
+                    other_projs.append(rp)
+        if other_projs:
+            print("清单 %s/%s 已登记在项目 %s 名下，禁止跨项目登记同一清单（请先用 worker rm 移除原项目登记）" % (
+                root, a.args[1], "、".join(other_projs)), file=sys.stderr)
+            return 2
+        if not os.path.exists(os.path.join(root, a.args[1])):
+            print("清单不存在：%s/%s" % (root, a.args[1]), file=sys.stderr)
+            return 2
+        if shared:
+            bad = _Q.pool_refuse(os.path.join(root, a.args[1]), a.stop, a.gpus)
+            if bad:
+                print(bad, file=sys.stderr)
+                return 2
+        guest = next((o for o in json.loads(_C.read(p.overrides, "[]") or "[]") if o.get("kind") == "guest" and o.get("target")), None)
+        if guest and a.project not in guest["target"].split(","):
+            print("主机 %s 是借来的，只给 %s 用（这条队列的项目是 %s）" % (a.host, "、".join(guest["target"].split(",")), a.project), file=sys.stderr)
+            return 2
+        # 共享清单入口（池只用共享队列，#671 PR4a；域同样）：登记写进 hosts/<入口>/shared，领它的各台逐行认领
+        qd = os.path.join(_C.HOME, "hosts", a.host, _P.SHARED_SUB) if shared else p.queues
+        os.makedirs(qd, exist_ok=True)
+        f = next((x for x in old if os.path.dirname(x) == qd), os.path.join(qd, _Q.qslug(root, a.args[1]) + ".json"))
+        if a.expect_project and not old and os.path.lexists(f):
+            print("登记文件名已被占用：请找管理员", file=sys.stderr)
+            return 2
+        now_t = _C.time.time()
+        # 保留 added 为旧版 YYYY-MM-DD HH:MM:SS 确保共享盘滚动升级期间旧 worker reg_added() 仍可读，新读写方统一优先使用整型 epoch added_t（#843）
+        reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(now_t), "added_t": int(now_t), "project": a.project}
+        if a.gpus:
+            reg["gpus"] = [int(x) for x in a.gpus.split(",")]
+        if a.stop:
+            reg["stop"] = a.stop
+        # 两条队列共用状态目录：current、lock、完成标记会互相覆盖。各主机共用同一块盘，别的主机上登记的也算（#314）
+        q_new = _Q.load_queue(dict(reg, _slug="new"))
+        st = q_new["state"]
+        if a.idle and os.path.exists(os.path.join(st, "current")):
+            print("清单正在运行或结果待核对，不能更换资源", file=sys.stderr)
+            return 2
+        conflict = _Q.queue_state_conflict(q_new, a.host, dirs)
+        if conflict:
+            print(conflict, file=sys.stderr)
+            return 2
+        if shared:
+            # 在跑的行要由领这个池（或域）这个项目、能按共享规矩收尾的主机跑：别的主机收尾时不加锁改 current，会和认领的行打架（#671 PR4a）
+            gone = _gone_hosts()
+            try:
+                hs = sorted({c[3] for c in _Q.read_current(st, strict=True) if c[3]} - gone)
+            except OSError as e:
+                print("清单的状态目录读不了（%s）：在跑的行在哪几台说不准，先不登记到池" % e, file=sys.stderr)
+                return 2
+            bad = [(h, why) for h in hs for why in [unready(h, _P.source_of(a.host), a.project)] if why]
+            if bad:
+                print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记成共享清单"
+                      % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
+                return 2
+        for x in old:
+            if x != f:
+                os.remove(x)
+        _C.write(f, json.dumps(reg, ensure_ascii=False))
+        # 同一条清单只登记在一台（#95）：别的主机（含已归还的、主机清单里已没有的，那边的 worker 删不了）上的登记搬过来，否则两台轮流放这条清单。
+        # 那台手上正在跑的照样跑完，这台等它跑完再接着放（requests 里 run_elsewhere 挡着）。
+        # 只删比这次登记旧的（共享盘修改时间，一样新按主机 id，同 Worker.registry 的认法）：两个会话同时登记到两台时只留晚的那份，不会互相删光
+        mine, moving, newer = (os.stat(f).st_mtime, a.host), {}, []
+        for h, d in dirs.items():
+            for x in (_Q.reg_files(d, root, a.args[1]) if a.host not in (h, _P.shared_host_of(h)) else []):
+                try:
+                    later = (os.stat(x).st_mtime, h) > mine
+                except OSError:
+                    continue
+                if later:
+                    newer.append(h)
+                else:
+                    moving.setdefault(h, []).append(x)
+        if newer:
+            os.remove(f)
+            print("主机 %s 上刚登记了这条清单（比这次晚），以那边为准，没有登记到 %s" % ("、".join(newer), a.host), file=sys.stderr)
+            return 2
+        moved = sorted(moving)
+        try:
+            gone = set(json.loads(_C.read(p.returned, "{}") or "{}").get("hosts") or [])
+        except (ValueError, AttributeError, TypeError):
+            gone = set()
+        away = [(c[0], h) for c in _Q.read_current(st) for h in [_Q.run_elsewhere(a.host, {"state": st, "root": root, "jobs": a.args[1]}, c, gone)] if h]
+        busy = away[0][1] if away else None
+        for h in moved:
+            for x in moving[h]:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(x)
+            ev = os.path.join(os.path.dirname(dirs[h]), "events.jsonl")
+            with _C.flock(ev):
+                _C.append_jsonl(ev, {"t": round(_C.time.time()), "kind": "worker", "msg": "登记搬到主机 %s：%s/%s，这台不再跑它" % (a.host, root, a.args[1]),
+                                  "project": a.project, "root": root, "queue": a.args[1]})
+        if moved:
+            os.makedirs(p.dir, exist_ok=True)
+            with _C.flock(p.events):
+                _C.append_jsonl(p.events, {"t": round(_C.time.time()), "kind": "worker", "msg": "登记从主机 %s 搬来：%s/%s" % ("、".join(moved), root, a.args[1]),
+                                        "project": a.project, "root": root, "queue": a.args[1]})
+    print("已登记 %s/%s → 主机 %s" % (root, a.args[1], a.host)
+          + ("（从主机 %s 搬过来，那边不再跑它%s）" % ("、".join(moved), "；主机 %s 上正在跑的 %s 跑完后这台接着跑" % (busy, "、".join(n for n, _ in away)) if busy else "") if moved else ""))
+    if a.par is not None:
+        res = _OPS.op_queue_par({"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
+        if not res.get("ok"):
+            print("清单已登记，但设置 --par %d 失败（原清单未修改）：%s" % (a.par, res.get("error") or "未知错误"), file=sys.stderr)
+            return 2
+        print("已将清单 %s 并行数调整为 par=%d（原 par=%d）" % (a.args[1], int(res.get("par") or a.par), int(res.get("old_par") or 1)))
+    return 0
+
+
+def _override_cmd(a, p, ap):
+    if a.args[:1] in (["add"], ["rm"]):
+        if len(a.args) < 2 or a.args[1] not in ("pause", "focus", "drain", "deadline", "guest"):
+            ap.error("override add|rm pause|focus|drain|deadline|guest [目标]")
+        kind, target = a.args[1], (a.args[2] if len(a.args) > 2 else None)
+        with _C.flock(p.overrides):              # worker 同时在改（到期清理、pause --now 记 applied）
+            cur = json.loads(_C.read(p.overrides, "[]") or "[]")
+            # 看板按快照核过谁能动（users.need_pause）；快照可能晚一轮，这里在锁里再核一次现状（同 --expect-project）
+            if a.expect_by is not None and not a.once and any(
+                    o["kind"] == kind and o.get("target") == target and not o.get("once")
+                    and (o.get("by") or "").lower() != a.expect_by.lower() for o in cur):
+                print("这台上 %s 的%s不是你下的（管理员下的，或没记是谁）：刷新后再试，或找管理员"
+                      % (target or "", {"pause": "暂停", "focus": "优先"}.get(kind, "指令")), file=sys.stderr)
+                return 2
+            # 同种同目标的换成新的；“只停一次”（once）与这台单独下的各管各的：全局的 pause --now 不替掉这台已有的暂停（Codex 审查）
+            ovr = [o for o in cur
+                   if not (o["kind"] == kind and o.get("target") == target and (a.args[0] == "rm" or bool(o.get("once")) == a.once))]
+            if a.args[0] == "add":
+                ovr.append({"kind": kind, "target": target, "until": a.until, "now": a.now, "t": _C.time.time(),
+                            **({"at": a.at} if a.at else {}), **({"keep": a.keep} if a.keep else {}), **({"once": True} if a.once else {}),
+                            **({"by": a.by} if a.by else {}),
+                            **({"pool": a.pool} if (a.pool and kind == "pause" and not a.once) else {})})
+            _C.write(p.overrides, json.dumps(ovr, ensure_ascii=False))
+        if a.once:                            # 只停一次：暂停的记录由看板记（全局的那条），停下的任务 worker 各记一条 stop
+            print("下一轮按停法停下 %s 正在跑的" % target)
+            return 0
+        if a.args[0] == "add":
+            msg, kw = "临时指令：" + _C.ovr_text(ovr[-1]), _C.ovr_fields(ovr[-1], "add")
+        else:
+            msg, kw = "撤销临时指令：%s %s" % (kind, target or ""), _C.ovr_fields({"kind": kind, "target": target}, "rm")
+        with _C.flock(p.events):
+            _C.append_jsonl(p.events, dict(kw, t=round(_C.time.time()), kind="override", msg=msg))
+    else:
+        ovr = json.loads(_C.read(p.overrides, "[]") or "[]")
+    ovr = [o for o in ovr if not o.get("once")] + _C.sched_ovr(p.sched)
+    if a.expect_by is not None and a.args[:1] in (["add"], ["rm"]):
+        ovr = [o for o in ovr if o.get("target") == target and o.get("kind") in ("pause", "focus")]
+    print("生效中：" + ("；".join(_C.ovr_text(o) for o in ovr) or "无"))
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["slot"]:
@@ -516,146 +700,7 @@ def main(argv=None):
             except (OSError, ValueError) as e:
                 print(str(e), file=sys.stderr)
                 return 2
-        # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
-        shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
-        with _Q.reg_lock(required=bool(a.expect_project) or shared):
-            dirs = _Q.reg_dirs()
-            # 共享清单入口的只认它的共享登记目录（#581），别的主机认自己的登记目录；rm、重登记就地改
-            own = ([dirs[_P.shared_key(a.host)]] if _P.shared_key(a.host) in dirs else []) if shared else [p.queues]
-            old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
-            if a.expect_project:
-                matches = list(old_regs)
-                if a.cmd == "add":
-                    for d in dirs.values():
-                        matches.extend(_Q.matching_regs(d, root, a.args[1], aliases=True))
-                if any(r.get("project") != a.expect_project for _, r in matches) or (a.cmd == "add" and a.project != a.expect_project):
-                    print("登记归属已变：请刷新后重试，或找管理员", file=sys.stderr)
-                    return 2
-            old = [f for f, _ in old_regs]
-            if a.cmd == "rm":
-                if a.expect_project and not old:
-                    print("这条登记已不存在：请刷新后重试", file=sys.stderr)
-                    return 2
-                for f, reg in old_regs:
-                    os.remove(f)
-                    print("已移除 %s %s" % (reg.get("root"), reg.get("jobs")))
-                if not old:
-                    print("没登记过 %s/%s" % (root, a.args[1]))
-                return 0
-            if not a.project:
-                print("add 必须写 --project <看板项目 id>（monitor.toml 的 id）", file=sys.stderr)
-                return 2
-            # 同 worker_home 下同一规整清单只允许归属一个项目，禁止跨项目覆盖登记（#304）
-            other_projs = []
-            for h_dir in dirs.values():
-                for _, r_old in _Q.matching_regs(h_dir, root, a.args[1], by_file=True, aliases=True):
-                    rp = r_old.get("project")
-                    if rp and rp != a.project and rp not in other_projs:
-                        other_projs.append(rp)
-            if other_projs:
-                print("清单 %s/%s 已登记在项目 %s 名下，禁止跨项目登记同一清单（请先用 worker rm 移除原项目登记）" % (
-                    root, a.args[1], "、".join(other_projs)), file=sys.stderr)
-                return 2
-            if not os.path.exists(os.path.join(root, a.args[1])):
-                print("清单不存在：%s/%s" % (root, a.args[1]), file=sys.stderr)
-                return 2
-            if shared:
-                bad = _Q.pool_refuse(os.path.join(root, a.args[1]), a.stop, a.gpus)
-                if bad:
-                    print(bad, file=sys.stderr)
-                    return 2
-            guest = next((o for o in json.loads(_C.read(p.overrides, "[]") or "[]") if o.get("kind") == "guest" and o.get("target")), None)
-            if guest and a.project not in guest["target"].split(","):
-                print("主机 %s 是借来的，只给 %s 用（这条队列的项目是 %s）" % (a.host, "、".join(guest["target"].split(",")), a.project), file=sys.stderr)
-                return 2
-            # 共享清单入口（池只用共享队列，#671 PR4a；域同样）：登记写进 hosts/<入口>/shared，领它的各台逐行认领
-            qd = os.path.join(_C.HOME, "hosts", a.host, _P.SHARED_SUB) if shared else p.queues
-            os.makedirs(qd, exist_ok=True)
-            f = next((x for x in old if os.path.dirname(x) == qd), os.path.join(qd, _Q.qslug(root, a.args[1]) + ".json"))
-            if a.expect_project and not old and os.path.lexists(f):
-                print("登记文件名已被占用：请找管理员", file=sys.stderr)
-                return 2
-            now_t = _C.time.time()
-            # 保留 added 为旧版 YYYY-MM-DD HH:MM:SS 确保共享盘滚动升级期间旧 worker reg_added() 仍可读，新读写方统一优先使用整型 epoch added_t（#843）
-            reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(now_t), "added_t": int(now_t), "project": a.project}
-            if a.gpus:
-                reg["gpus"] = [int(x) for x in a.gpus.split(",")]
-            if a.stop:
-                reg["stop"] = a.stop
-            # 两条队列共用状态目录：current、lock、完成标记会互相覆盖。各主机共用同一块盘，别的主机上登记的也算（#314）
-            q_new = _Q.load_queue(dict(reg, _slug="new"))
-            st = q_new["state"]
-            if a.idle and os.path.exists(os.path.join(st, "current")):
-                print("清单正在运行或结果待核对，不能更换资源", file=sys.stderr)
-                return 2
-            conflict = _Q.queue_state_conflict(q_new, a.host, dirs)
-            if conflict:
-                print(conflict, file=sys.stderr)
-                return 2
-            if shared:
-                # 在跑的行要由领这个池（或域）这个项目、能按共享规矩收尾的主机跑：别的主机收尾时不加锁改 current，会和认领的行打架（#671 PR4a）
-                gone = _gone_hosts()
-                try:
-                    hs = sorted({c[3] for c in _Q.read_current(st, strict=True) if c[3]} - gone)
-                except OSError as e:
-                    print("清单的状态目录读不了（%s）：在跑的行在哪几台说不准，先不登记到池" % e, file=sys.stderr)
-                    return 2
-                bad = [(h, why) for h in hs for why in [unready(h, _P.source_of(a.host), a.project)] if why]
-                if bad:
-                    print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记成共享清单"
-                          % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
-                    return 2
-            for x in old:
-                if x != f:
-                    os.remove(x)
-            _C.write(f, json.dumps(reg, ensure_ascii=False))
-            # 同一条清单只登记在一台（#95）：别的主机（含已归还的、主机清单里已没有的，那边的 worker 删不了）上的登记搬过来，否则两台轮流放这条清单。
-            # 那台手上正在跑的照样跑完，这台等它跑完再接着放（requests 里 run_elsewhere 挡着）。
-            # 只删比这次登记旧的（共享盘修改时间，一样新按主机 id，同 Worker.registry 的认法）：两个会话同时登记到两台时只留晚的那份，不会互相删光
-            mine, moving, newer = (os.stat(f).st_mtime, a.host), {}, []
-            for h, d in dirs.items():
-                for x in (_Q.reg_files(d, root, a.args[1]) if a.host not in (h, _P.shared_host_of(h)) else []):
-                    try:
-                        later = (os.stat(x).st_mtime, h) > mine
-                    except OSError:
-                        continue
-                    if later:
-                        newer.append(h)
-                    else:
-                        moving.setdefault(h, []).append(x)
-            if newer:
-                os.remove(f)
-                print("主机 %s 上刚登记了这条清单（比这次晚），以那边为准，没有登记到 %s" % ("、".join(newer), a.host), file=sys.stderr)
-                return 2
-            moved = sorted(moving)
-            try:
-                gone = set(json.loads(_C.read(p.returned, "{}") or "{}").get("hosts") or [])
-            except (ValueError, AttributeError, TypeError):
-                gone = set()
-            away = [(c[0], h) for c in _Q.read_current(st) for h in [_Q.run_elsewhere(a.host, {"state": st, "root": root, "jobs": a.args[1]}, c, gone)] if h]
-            busy = away[0][1] if away else None
-            for h in moved:
-                for x in moving[h]:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(x)
-                ev = os.path.join(os.path.dirname(dirs[h]), "events.jsonl")
-                with _C.flock(ev):
-                    _C.append_jsonl(ev, {"t": round(_C.time.time()), "kind": "worker", "msg": "登记搬到主机 %s：%s/%s，这台不再跑它" % (a.host, root, a.args[1]),
-                                      "project": a.project, "root": root, "queue": a.args[1]})
-            if moved:
-                os.makedirs(p.dir, exist_ok=True)
-                with _C.flock(p.events):
-                    _C.append_jsonl(p.events, {"t": round(_C.time.time()), "kind": "worker", "msg": "登记从主机 %s 搬来：%s/%s" % ("、".join(moved), root, a.args[1]),
-                                            "project": a.project, "root": root, "queue": a.args[1]})
-        print("已登记 %s/%s → 主机 %s" % (root, a.args[1], a.host)
-              + ("（从主机 %s 搬过来，那边不再跑它%s）" % ("、".join(moved), "；主机 %s 上正在跑的 %s 跑完后这台接着跑" % (busy, "、".join(n for n, _ in away)) if busy else "") if moved else ""))
-        if a.par is not None:
-            res = _OPS.op_queue_par({"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
-            if not res.get("ok"):
-                print("清单已登记，但设置 --par %d 失败（原清单未修改）：%s" % (a.par, res.get("error") or "未知错误"), file=sys.stderr)
-                return 2
-            print("已将清单 %s 并行数调整为 par=%d（原 par=%d）" % (a.args[1], int(res.get("par") or a.par), int(res.get("old_par") or 1)))
-        return 0
+        return _change_registration(a, p, root)
     os.makedirs(p.dir, exist_ok=True)
     if a.cmd == "thaw":                           # 还卡时（borrow.finish）恢复暂停的看门狗
         print(_K.thaw(p) or "没有暂停的看门狗")
@@ -674,44 +719,7 @@ def main(argv=None):
         print("tag 限额：" + ("，".join("%s=%d" % kv_ for kv_ in sorted(tags.items())) or "无"))
         return 0
     if a.cmd == "override":
-        if a.args[:1] in (["add"], ["rm"]):
-            if len(a.args) < 2 or a.args[1] not in ("pause", "focus", "drain", "deadline", "guest"):
-                ap.error("override add|rm pause|focus|drain|deadline|guest [目标]")
-            kind, target = a.args[1], (a.args[2] if len(a.args) > 2 else None)
-            with _C.flock(p.overrides):              # worker 同时在改（到期清理、pause --now 记 applied）
-                cur = json.loads(_C.read(p.overrides, "[]") or "[]")
-                # 看板按快照核过谁能动（users.need_pause）；快照可能晚一轮，这里在锁里再核一次现状（同 --expect-project）
-                if a.expect_by is not None and not a.once and any(
-                        o["kind"] == kind and o.get("target") == target and not o.get("once")
-                        and (o.get("by") or "").lower() != a.expect_by.lower() for o in cur):
-                    print("这台上 %s 的%s不是你下的（管理员下的，或没记是谁）：刷新后再试，或找管理员"
-                          % (target or "", {"pause": "暂停", "focus": "优先"}.get(kind, "指令")), file=sys.stderr)
-                    return 2
-                # 同种同目标的换成新的；“只停一次”（once）与这台单独下的各管各的：全局的 pause --now 不替掉这台已有的暂停（Codex 审查）
-                ovr = [o for o in cur
-                       if not (o["kind"] == kind and o.get("target") == target and (a.args[0] == "rm" or bool(o.get("once")) == a.once))]
-                if a.args[0] == "add":
-                    ovr.append({"kind": kind, "target": target, "until": a.until, "now": a.now, "t": _C.time.time(),
-                                **({"at": a.at} if a.at else {}), **({"keep": a.keep} if a.keep else {}), **({"once": True} if a.once else {}),
-                                **({"by": a.by} if a.by else {}),
-                                **({"pool": a.pool} if (a.pool and kind == "pause" and not a.once) else {})})
-                _C.write(p.overrides, json.dumps(ovr, ensure_ascii=False))
-            if a.once:                            # 只停一次：暂停的记录由看板记（全局的那条），停下的任务 worker 各记一条 stop
-                print("下一轮按停法停下 %s 正在跑的" % target)
-                return 0
-            if a.args[0] == "add":
-                msg, kw = "临时指令：" + _C.ovr_text(ovr[-1]), _C.ovr_fields(ovr[-1], "add")
-            else:
-                msg, kw = "撤销临时指令：%s %s" % (kind, target or ""), _C.ovr_fields({"kind": kind, "target": target}, "rm")
-            with _C.flock(p.events):
-                _C.append_jsonl(p.events, dict(kw, t=round(_C.time.time()), kind="override", msg=msg))
-        else:
-            ovr = json.loads(_C.read(p.overrides, "[]") or "[]")
-        ovr = [o for o in ovr if not o.get("once")] + _C.sched_ovr(p.sched)
-        if a.expect_by is not None and a.args[:1] in (["add"], ["rm"]):
-            ovr = [o for o in ovr if o.get("target") == target and o.get("kind") in ("pause", "focus")]
-        print("生效中：" + ("；".join(_C.ovr_text(o) for o in ovr) or "无"))
-        return 0
+        return _override_cmd(a, p, ap)
     pid = _C.read_pid(p.pid)
     up = _C.alive(pid, ("labmon_worker",))
     if a.cmd == "stop":
