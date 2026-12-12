@@ -21,6 +21,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path, PurePosixPath
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .records import log_events
@@ -143,17 +144,20 @@ def shell_path(p: str) -> str:
     return shlex.quote(s)
 
 
-def _is_member_host(h: dict | None) -> bool:
-    """配置态（member_auto=True）与快照态（caps.source == 'member'）统一判是否为组员自动接入主机。"""
+def _is_member_host(h: Mapping[str, Any] | None) -> bool:
+    """统一识别组员自动接入机。旧快照缺少能力来源时，仍保留组员归属字段。"""
     if not h:
         return False
-    if h.get("member_auto"):
+    if h.get("member_auto") or h.get("host_kind") == "member":
         return True
     c = h.get("caps")
-    return isinstance(c, dict) and c.get("source") == "member"
+    if isinstance(c, Mapping) and (c.get("source") == "member" or c.get("tenancy") == "member_auto"):
+        return True
+    # 新快照的 host_kind 为 personal，公共主机也有两个值为 None 的归属键。
+    return any(isinstance(v, str) and v.strip() for v in (h.get("member_account"), h.get("member_holder")))
 
 
-def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None = None,
+def host_platform(h: Mapping[str, Any] | None, *, fleet_ids: set[str] | frozenset[str] | None = None,
                   fleet_servers: list[dict] | None = None) -> str:
     """主机的平台分类（唯一实现）：scm（SCM 平台）/ other（外平台租用，只做租期提醒不做平台操作）/ none（自有机器）。
     显式写了 platform_kind 时校验合法值；未写时按已有字段与组内服务器归属（member_auto、fleet_server、fleet_ids 或 [[fleet.servers]] 同 id / 未归还同 ssh:port）
@@ -181,7 +185,7 @@ def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None
     return "none"
 
 
-def host_transport(h: dict | None) -> str:
+def host_transport(h: Mapping[str, Any] | None) -> str:
     """主机的传输通道（唯一实现，#402）：ssh（入站 SSH，缺省）或 agent（出站 HTTPS Agent，免入站 SSH）。"""
     h = h or {}
     v = h.get("transport")
@@ -192,12 +196,12 @@ def host_transport(h: dict | None) -> str:
     return v
 
 
-def is_agent(h: dict | None) -> bool:
+def is_agent(h: Mapping[str, Any] | None) -> bool:
     """主机是否经出站 HTTPS Agent 通道接入（唯一实现，#402）。"""
     return host_transport(h) == "agent"
 
 
-def is_standalone(h: dict | None) -> bool:
+def is_standalone(h: Mapping[str, Any] | None) -> bool:
     """这台主机是不是独立主机（不共享集群 worker_home，唯一实现）。
     显式写了 standalone 时直接按它；未写时：声明了 shared 共享盘的不是独立机，否则显式标了 transport=agent、
     platform_kind=other|none、写了外平台 lease_until（且无 SCM 字段）、归属 owner 或托管密钥 ssh_key=managed 的判为独立机；旧式集群配置缺省 False。"""
@@ -221,7 +225,7 @@ def is_standalone(h: dict | None) -> bool:
     return False
 
 
-def host_share(h: dict | None) -> str:
+def host_share(h: Mapping[str, Any] | None) -> str:
     """主机的共享分类（唯一实现）：pool（可入池）/ borrow（仅手动借用）/ private（仅自用）。
     缺省：SCM 集群共享盘且允许普通用户（share_host）的为 pool，其余（独立主机、外平台、自有机、本机回环）强制缺省 private。"""
     h = h or {}
@@ -472,7 +476,7 @@ def check_fleet_manage(hf: Path, item: dict) -> None:
         raise ConfigError(f"{hf} 里 {item.get('id')} 的 manage 只能写 true 或 false，写的是 {item['manage']!r}")
 
 
-def _ssh_port_pair(h: dict) -> tuple[str, int] | None:
+def _ssh_port_pair(h: Mapping[str, Any]) -> tuple[str, int] | None:
     ssh = str(h.get("ssh") or "").strip().lower()
     if not ssh:
         return None
@@ -483,14 +487,14 @@ def _ssh_port_pair(h: dict) -> tuple[str, int] | None:
     return ssh, port
 
 
-def _host_fleet_match_kind(h: dict | None, s: dict | None, *, include_returned: bool = False) -> int:
+def _host_fleet_match_kind(h: Mapping[str, Any] | None, s: dict | None, *, include_returned: bool = False) -> int:
     """判断 [[hosts]] 条目 h 与 [[fleet.servers]] 条目 s 是否关联（唯一核心规则，#907）：
     返回匹配优先级：3=显式 fleet_server 指向 s['id']，2=同 id，1=同 (ssh, port)，0=不匹配。
     - 严格排除虚拟/借用条目（ephemeral / member_auto / 直接借用 guest）与自用槽位（mine）；
     - include_returned=False（在用升格判定）：已归还主机一律返回 0；
     - include_returned=True（清单占位与历史归属判定）：已归还主机仍按 fleet_server / 同 id 匹配，
       但绝不按 (ssh, port) 匹配（旧机归还后同地址可由新机复用）。"""
-    if not isinstance(h, dict) or not isinstance(s, dict) or s.get("mine"):
+    if not isinstance(h, Mapping) or not isinstance(s, dict) or s.get("mine"):
         return 0
     if h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
         return 0
@@ -510,9 +514,9 @@ def _host_fleet_match_kind(h: dict | None, s: dict | None, *, include_returned: 
     return 0
 
 
-def _is_direct_borrow_host(h: dict | None) -> bool:
+def _is_direct_borrow_host(h: Mapping[str, Any] | None) -> bool:
     """是否直接借用的组内主机条目（guest_host，排除换人借用的自用主机 swap）。"""
-    b = h.get("borrow") if isinstance(h, dict) else None
+    b = h.get("borrow") if isinstance(h, Mapping) else None
     return isinstance(b, dict) and not b.get("swap")
 
 
@@ -558,11 +562,11 @@ def host_for_fleet_server(s: dict | None, raw_hosts: list[dict] | None = None, *
     return best
 
 
-def fleet_server_for_host(h: dict | None, servers: list[dict] | None = None, *, include_returned: bool = True) -> dict | None:
+def fleet_server_for_host(h: Mapping[str, Any] | None, servers: list[dict] | None = None, *, include_returned: bool = True) -> dict | None:
     """给定 [[hosts]] 主机条目，复用唯一核心关联规则反查关联的 [[fleet.servers]] 条目（唯一实现，#907）：
     - 优先级：显式 fleet_server > 同 id > 在用同 (ssh, port)（兼容历史未写 platform_kind 的旧配置，全部旧清单补齐后可删）；
     - 默认 include_returned=True：已归还主机仍按 fleet_server / 同 id 保留平台归属，绝不按 (ssh, port) 匹配。"""
-    if not isinstance(h, dict):
+    if not isinstance(h, Mapping):
         return None
     srvs = _read_fleet_servers_raw() if servers is None else [s for s in servers if isinstance(s, dict) and s.get("id")]
     best, best_rank = None, 0
@@ -615,11 +619,11 @@ def is_fleet_worker_managed(s: dict | None, raw_hosts: list[dict] | None = None)
     return is_promoted_fleet(s, raw_hosts=raw_hosts)
 
 
-def is_scm_managed_host(h: dict | None, *, fleet_servers: list[dict] | None = None) -> bool:
+def is_scm_managed_host(h: Mapping[str, Any] | None, *, fleet_servers: list[dict] | None = None) -> bool:
     """判断主机是否为受管 SCM 常驻主机（配置态与快照态严格等价，唯一实现，#907）：
     - 覆盖自用 SCM 主机与升格入池的组内 SCM 常驻主机（含历史旧配置兼容识别）；
     - 严格排除临时主机（ephemeral）、组员自动接入（member_auto）、直接借用（guest）、外租（other）与自有（none）。"""
-    if not isinstance(h, dict) or h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
+    if not isinstance(h, Mapping) or h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
         return False
     c = h.get("caps")
     if isinstance(c, dict):
@@ -637,7 +641,7 @@ def _member_account(holder: str | None, links: dict[str, tuple[str | None, str |
     return None
 
 
-def member_owner(h: dict | None) -> str | None:
+def member_owner(h: Mapping[str, Any] | None) -> str | None:
     """自动接入组员服务器（member_auto，#224/#236）的归属账号名（小写）；非 member_auto 返回 None。"""
     if not _is_member_host(h):
         return None
@@ -650,7 +654,7 @@ def member_owner(h: dict | None) -> str | None:
     return None
 
 
-def is_other_member_auto(h: dict | None, who=None) -> bool:
+def is_other_member_auto(h: Mapping[str, Any] | None, who=None) -> bool:
     """判断主机 h 是否属于他人（非 who 本人）的自动接入组员服务器（唯一实现，#236）：
     - 非 member_auto 主机一律返回 False；
     - who 为 None 时（不针对特定本人，即全局管理员自用视角），所有 member_auto 均视为他人私有返回 True；
@@ -664,7 +668,7 @@ def is_other_member_auto(h: dict | None, who=None) -> bool:
     return not owner or owner != name
 
 
-def host_owner(h: dict | None) -> str | None:
+def host_owner(h: Mapping[str, Any] | None) -> str | None:
     """主机归属账号（小写，唯一实现，#481）：
     - 自动接入组员服务器（member_auto）：复用 member_owner(h)；
     - 非借用独立主机（is_standalone）：取 h["owner"]（小写）；
@@ -679,16 +683,20 @@ def host_owner(h: dict | None) -> str | None:
     return None
 
 
-def is_personal_host(h: dict | None) -> bool:
+def is_personal_host(h: Mapping[str, Any] | None) -> bool:
     """判断主机 h 是否属于个人主机（所有权与管理权的唯一判定，#481）：
     自动接入组员服务器（member_auto）或填了 owner 的非借用独立主机（不含临时主机 ephemeral）。
     配置态与 overview._host_entry() 快照态 100% 等价（不依赖 users 或 user_root_prefix）。"""
     if not h or h.get("ephemeral"):
         return False
+    # 已归还的项目主机可能只剩能力快照。缺少机主信息不能让个人机变成公共机。
+    caps = h.get("caps")
+    if "owner" not in h and isinstance(caps, Mapping) and caps.get("tenancy") in ("personal", "owner_shared"):
+        return True
     return _is_member_host(h) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
 
 
-def host_shared_users(h: dict | None) -> list[str]:
+def host_shared_users(h: Mapping[str, Any] | None) -> list[str]:
     """个人独立主机已显式共享的他人账号列表（小写去重，不含机主本人，唯一实现，#481）。
     仅对非 member_auto 的个人独立主机返回 [u for u in host_users(h) if u != host_owner(h)]，其余返回 []。"""
     if not h or _is_member_host(h) or not is_personal_host(h):
@@ -697,7 +705,7 @@ def host_shared_users(h: dict | None) -> list[str]:
     return [u for u in host_users(h) if u != owner]
 
 
-def host_kind(h: dict | None) -> str:
+def host_kind(h: Mapping[str, Any] | None) -> str:
     """主机三态分类标签（唯一实现，#481）："public" | "personal" | "owner_shared"。
     - 非个人主机（公共固定独立机、集群机、借用机）："public"；
     - 个人主机未共享（含 member_auto）："personal"；
@@ -714,7 +722,7 @@ def host_kind(h: dict | None) -> str:
     return "personal"
 
 
-def is_other_private_host(h: dict | None, who=None) -> bool:
+def is_other_private_host(h: Mapping[str, Any] | None, who=None) -> bool:
     """判断主机 h 对 who 而言是否属于他人不可见的个人私有主机（唯一实现，#479/#481）：
     - who 为 None（全局/非本人视角）：等价于 is_personal_host(h)；
     - 给了 who 时：
@@ -1021,7 +1029,7 @@ def home_peers(hid: str, hosts: list[dict] | None = None) -> list[str]:
     return [str(h["id"]) for h in act if home_key(h) == key]
 
 
-def share_host(h: dict | None) -> bool:
+def share_host(h: Mapping[str, Any] | None) -> bool:
     """普通用户的清单由主机上的系统账号执行。看板本机和回环 SSH 只给管理员；
     出站 HTTPS Agent 主机（transport=agent，#402）走独立主机令牌与受限控制面，支持管理员经 users 分配公共固定机或普通用户绑定本人私有个人机。"""
     if is_agent(h):
@@ -1030,7 +1038,7 @@ def share_host(h: dict | None) -> bool:
     return bool(ssh and not ssh.startswith("127.") and ssh not in {"localhost", "::1", "0.0.0.0", "::"})
 
 
-def host_users(h: dict | None) -> list[str]:
+def host_users(h: Mapping[str, Any] | None) -> list[str]:
     """主机清单里一台主机允许哪些普通用户用（主机项的 users = [...]，#167；外部机 owner 天然包含；管理员不用列）：账号名，小写去重；没写、写错类型的是空（只有管理员）。"""
     if not share_host(h):
         return []

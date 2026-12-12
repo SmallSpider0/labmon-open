@@ -25,8 +25,10 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Mapping
 
 from . import caps as CP
+from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
@@ -354,9 +356,9 @@ def artifact_vol_text(artifact_dir: str | None, storage: list[dict] | None = Non
     return f"{raw}（{info['label']}，{info['hint']}）"
 
 
-def rec_mem_gb(rec: dict) -> float | None:
+def rec_mem_gb(rec: Mapping[str, Any]) -> float | None:
     """临时主机记录里的实例内存上限（GiB），没报或为 0 时为 None。"""
-    mem = rec.get("mem") if isinstance(rec, dict) else None
+    mem = rec.get("mem") if isinstance(rec, Mapping) else None
     lim = mem.get("limit_gb") if isinstance(mem, dict) else None
     if isinstance(lim, bool) or not isinstance(lim, (int, float)) or not math.isfinite(float(lim)) or lim <= 0:
         return None
@@ -372,7 +374,7 @@ def spec_of(accel, mem_gb=None) -> str:
     return a
 
 
-def rec_accel(rec: dict) -> str:
+def rec_accel(rec: Mapping[str, Any]) -> str:
     """一条临时主机记录的加速器型号（唯一入口）：上报的 accel，旧客户端没报时取首卡型号；都没有为空串。
     规格（rec_spec）、实时用量与终态用量行（_record_usage）都经它取，实例结束后仍归同一规格。"""
     accel = str(rec.get("accel") or "").strip()
@@ -382,7 +384,7 @@ def rec_accel(rec: dict) -> str:
     return accel
 
 
-def rec_spec(rec: dict) -> str:
+def rec_spec(rec: Mapping[str, Any]) -> str:
     """一条临时主机记录的规格名（spec_of 的记录入口）。"""
     return spec_of(rec_accel(rec), rec_mem_gb(rec))
 
@@ -653,7 +655,7 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
     return out
 
 
-def _gpu_idx_map(rec: dict) -> tuple[dict[str, int], dict[int, str], dict[int, float]]:
+def _gpu_idx_map(rec: Mapping[str, Any]) -> tuple[dict[str, int], dict[int, str], dict[int, float]]:
     """从记录中取出 uuid→index、index→uuid、index→util 映射。"""
     hid = rec["host_id"]
     u2i, i2u, i2util = {}, {}, {}
@@ -861,14 +863,7 @@ def _unlink_ephemeral_state(hid: str) -> None:
         pass
 
 
-def _is_agent_rec(rec: dict | None) -> bool:
-    """判断临时主机记录是否以统一 worker 临时 Agent 模式运行（#690 C4 / #739）。"""
-    if not isinstance(rec, dict):
-        return False
-    return str(rec.get("mode") or "").lower() == "agent" or str(rec.get("transport") or "").lower() == "agent"
-
-
-def _agent_host_cfg(rec: dict) -> dict:
+def _agent_host_cfg(rec: Mapping[str, Any]) -> CP.HostConfig:
     """将临时 Agent 记录转为标准主机配置字典（绝不写入 hosts.toml，供 agent / workerctl / queuectl / overview / collect 共用）。"""
     hid = str(rec["host_id"])
     dr = str(rec.get("data_root") or f"/tmp/labmon/{hid}")
@@ -914,7 +909,7 @@ def active_agent_hosts(t: float | None = None) -> list[dict]:
             continue
         if t > _online_deadline(rec, started):
             continue
-        out.append(_agent_host_cfg(rec))
+        out.append(dict(_agent_host_cfg(rec)))
     return out
 
 
@@ -929,7 +924,7 @@ def active_agent_host(hid: str, t: float | None = None) -> dict | None:
     started = float(DP.RUNNING.get("started") or 0)
     if t > _online_deadline(rec, started):
         return None
-    return _agent_host_cfg(rec)
+    return dict(_agent_host_cfg(rec))
 
 
 def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
@@ -945,7 +940,7 @@ def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
         return None
     if instance_id and rec.get("instance_id") != instance_id:
         return None
-    return _agent_host_cfg(rec)
+    return dict(_agent_host_cfg(rec))
 
 
 def _clean_abs_dir(raw, label: str, default: str) -> str:
@@ -1146,7 +1141,7 @@ def register_agent(
         # 确保新临时实例在 worker 启动首轮 tick 前即遵守全局暂停与跨机历史修正（#739）
         sw, pm_init, fcfg_init, _ = OV._build_sched_ctx([], t)
         _, for_host = OV._to_worker([], t, sw, {}, pool_map=pm_init, fcfg=fcfg_init)
-        init_put = for_host(_agent_host_cfg(rec))
+        init_put = for_host(dict(_agent_host_cfg(rec)))
         AG.set_put(hid, init_put)
 
     log_events([{
@@ -1993,7 +1988,7 @@ def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None =
     return max(t + 600.0, s0 + 600.0)
 
 
-def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
+def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
     """一条临时主机记录里跑完（done/failed）的任务，做成工作台「最近跑完」的行（在线主机条目与结束记录共用，最多 60 条）。"""
     hid, pid = rec["host_id"], rec["project"]
     _, i2u, _ = _gpu_idx_map(rec)
@@ -2016,16 +2011,15 @@ def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
     return out[-60:]
 
 
-def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
+def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
     from . import caps as CP
 
     released = bool(rec.get("released"))
     # 字段名与项目快照的临时主机条目（collect 的 ephemeral 分支）一致，页面的 hostState / ephemeralUptime / ephemeralSpec 直接复用
-    entry = {
+    entry: CP.HostEntry = {
         "id": rec["host_id"], "label": rec.get("label") or rec["host_id"], "project": rec["project"], "ephemeral": True,
-        **({"transport": "agent", "mode": "agent"} if _is_agent_rec(rec) else {}),
         "spec": rec_spec(rec), "accel": rec.get("accel"), "instance_id": rec.get("instance_id"),
         "started_at": rec.get("started_at") or rec.get("first_seen"),
         "down_at": rec.get("down_at") or rec.get("last_seen"),
@@ -2036,6 +2030,8 @@ def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
         "cu_rate": rec.get("cu_rate"),
         "done": _done_rows(rec, proj_ids),
     }
+    if _is_agent_rec(rec):
+        entry.update({"transport": "agent", "mode": "agent"})
     CP.attach_caps(entry)
     return entry
 
@@ -2169,7 +2165,7 @@ def overview_hosts(
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
             if t - down_t < limit:
                 pick_color(colors, pid)
-                ended.append(_ended_entry(rec, proj_ids))
+                ended.append(dict(_ended_entry(rec, proj_ids)))
             continue
         pick_color(colors, pid)
         started_at = rec.get("started_at") or rec.get("first_seen")
@@ -2177,7 +2173,7 @@ def overview_hosts(
         want_stop = bool(rec.get("want_stop"))
 
         if _is_agent_rec(rec):
-            h_cfg = _agent_host_cfg(rec)
+            h_cfg: dict[str, Any] = dict(_agent_host_cfg(rec))
             put_map = put_fn(h_cfg) if put_fn is not None else None
             raw_ag, err_ag = AG.fetch_overview(h_cfg, put=put_map, t=t)
             entry = O._host_entry(h_cfg, raw_ag, err_ag, False, None, sd, t)
@@ -2208,7 +2204,7 @@ def overview_hosts(
             CP.attach_caps(entry, h_cfg)
             if out_regs is not None:
                 q_rows: list[dict] = []
-                st_cur = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                st_cur = entry.get("status") or {}
                 for q in st_cur.get("queues") or []:
                     if isinstance(q, dict) and q.get("root") and q.get("jobs"):
                         q_rows.append({
@@ -2239,7 +2235,7 @@ def overview_hosts(
                         "ephemeral": True,
                         "queues": q_rows,
                     })
-            out.append(entry)
+            out.append(dict(entry))
             continue
 
         gpus = rec.get("gpus") or []
@@ -2429,7 +2425,7 @@ def _has_colab_data(d: dict) -> bool:
     )
 
 
-def _is_colab_rec(rec: dict) -> bool:
+def _is_colab_rec(rec: Mapping[str, Any]) -> bool:
     """判断临时主机记录是否为 Colab 实例（供服务端个人 Colab 视图归集）。"""
     hid = str(rec.get("host_id") or rec.get("id") or "")     # 项目快照的主机条目用 id
     label = str(rec.get("label") or "")

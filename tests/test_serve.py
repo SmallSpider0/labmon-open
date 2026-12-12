@@ -6871,7 +6871,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                 srv.server_close()
 
     def test_pool_holds_stripped_in_both_view_orders(self):
-        """#798：status.pool_holds 属内部预约协调字段，管理员与普通用户双序视图均经 VIEW_INTERNAL 剥离、零外泄且不污染共享 snap。"""
+        """#798：status.pool_holds 属内部预约协调字段，不在 users._STATUS_KEYS 白名单中。两种角色按任意顺序查看都拿不到该字段，共享快照保持不变。"""
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
             "LABMON_STATE": td + "/state",
             "LABMON_HOSTS": td + "/hosts.toml",
