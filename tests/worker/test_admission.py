@@ -3015,5 +3015,87 @@ class LiveRamShrinkTest(UnitBase, SmallTest):
         self.w.ovr = []
 
 
+class ExclHoldWorkerIntegrationTest(UnitBase, SmallTest):
+    """真实 Worker 上游链路（prep/gpu_state/snapshot/tick/write_status）与 fit_snapshot/FitHost 端到端集成回归。"""
+
+    def test_tick_excl_hold_barrier_progress_and_fit_snapshot(self):
+        """真实 Worker 形成独占留卡后，在跑结束时达 cap 屏障请求破环放行，状态与 FitHost.queue_block 一致。"""
+        now = self.hosts.now()
+        self.hosts.queues({"qa": ["e1|sleep 10   # exclusive=gpu gpus=1 vram=10 est_min=30"]}, project="pa")
+        self.hosts.queues({"qb": ["b1|sleep 10   # gpus=1 vram=10 est_min=40"]}, project="pb")
+        self.hosts.queues({"qc": ["n1|sleep 10   # gpus=1 vram=10 est_min=20"]}, project="pc")
+        for qn, p in (("qa", "pa"), ("qb", "pb")):
+            self.hosts.register("t", qn, p)
+        w = self.w
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 38000.0}],
+                  "mem": {"limit": 128.0, "anon": 4.0}, "cpu_quota": 16.0}
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub", "pc": "uc"})
+        # 1) 阶段 1：卡上有运行中任务 r0，pa 用量低先建立 excl_hold，pb 满 cap 但被真占卡挡住形成 barrier 并清后排旧预约
+        w.running["run:r0"] = {"key": "run:r0", "kind": "slot", "project": "px", "name": "r0", "pid": 12345, "t0": now - 60,
+                               "est_min": 10.0, "gpus": ["GPU-a"], "est": {"vram": 32.0, "ram": 2.0, "cpus": 1},
+                               "use": {}, "tag": None, "excl": None}
+        qs = w.registry()
+        w.queue_durs(qs)
+        _, reqs = w.requests(qs, False, pol=pol)
+        for r in reqs:
+            w.prep(r, now, {})
+            r["since"] = now - (1900.0 if r["project"] == "pb" else 60.0)
+        e_key = next(r["key"] for r in reqs if r["project"] == "pa")
+        w.excl_hold[e_key] = {"cards": ["GPU-a"], "until": now + 600}
+        gpus = [(0, "GPU-a", 38000.0)]
+        admit_out = self.m.admit(reqs, set(), pol, {"pa": 5.0, "pb": 0.0}, now,
+                                 lambda r: w.place(r, w.snapshot({}, gpus, [])), lambda r: now + 600,
+                                 holds=w.excl_hold)
+        self.assertNotIn(e_key, w.excl_hold)
+        b_item = next((r, why, pos) for r, why, pos in admit_out if r["project"] == "pb")
+        self.assertTrue(b_item[2].get("barrier"))
+        # 写状态 -> fit_snapshot -> FitHost.queue_block 验证真实上游契约
+        w.write_status(qs, [dict(r, why=why, pos=pos) for r, why, pos in admit_out], {}, pol, {"pa": 5.0, "pb": 0.0}, now)
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertFalse(st["room"].get("holds"))
+        fh = self.m.FitHost("t", st, [], {})
+        r_new, _, x_new = fh.req({"key": "qc", "project": "pc", "root": str(self.hosts.d), "jobs": "jobs/qc.txt"}, "n1",
+                                 "sleep 10   # gpus=1 vram=10 est_min=20", None)
+        self.assertIsNotNone(fh.queue_block(r_new, x_new, now))
+        # 2) 阶段 2：r0 退出卡空，即使仍残留旧预约，b1 立刻放行
+        w.running.clear()
+        w.excl_hold[e_key] = {"cards": ["GPU-a"], "until": None}
+        started = []
+        def _launch(rr, cs):
+            started.append((rr["name"], [c["uuid"] for c in cs]))
+            w.running[rr["key"]] = {"key": rr["key"], "kind": "queue", "project": rr["project"], "name": rr["name"],
+                                    "pid": 20000 + len(started), "t0": now, "est_min": 40.0, "gpus": [c["uuid"] for c in cs],
+                                    "est": rr["est"], "use": {}, "tag": None, "excl": rr.get("excl")}
+        self.m.admit(reqs, set(), pol, {"pa": 5.0, "pb": 0.0}, now,
+                     lambda r: w.place(r, w.snapshot({}, gpus, []), launch=_launch), holds=w.excl_hold)
+        self.assertEqual(started, [("b1", ["GPU-a"])])
+
+    def test_exclusive_reservation_keeps_external_and_owner_guards(self):
+        """满 cap 请求协调旧独占预约后，借用机 owner 退让与外部占卡仍严格拦截。"""
+        now = self.hosts.now()
+        self.hosts.queues({"qa": ["e1|sleep 10   # exclusive=gpu gpus=1 vram=10 est_min=30"]}, project="pa")
+        self.hosts.queues({"qb": ["b1|sleep 10   # gpus=1 vram=10 est_min=40"]}, project="pb")
+        for qn, p in (("qa", "pa"), ("qb", "pb")):
+            self.hosts.register("t", qn, p)
+        w = self.w
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 38000.0}],
+                  "mem": {"limit": 128.0, "anon": 4.0}, "cpu_quota": 16.0}
+        w.back_last = {"GPU-a": now}
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        qs = w.registry()
+        w.queue_durs(qs)
+        _, reqs = w.requests(qs, False, pol=pol)
+        for r in reqs:
+            w.prep(r, now, {})
+            r["since"] = now - (2000.0 if r["project"] == "pb" else 60.0)
+        e_key = next(r["key"] for r in reqs if r["project"] == "pa")
+        w.excl_hold[e_key] = {"cards": ["GPU-a"], "until": None}
+        started = []
+        self.m.admit(reqs, set(), pol, {"pa": 5.0, "pb": 0.0}, now,
+                     lambda r: w.place(r, w.snapshot({}, [(0, "GPU-a", 38000.0)], []), launch=lambda rr, cs: started.append(rr["name"]) and None),
+                     holds=w.excl_hold)
+        self.assertEqual(started, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -165,7 +165,7 @@ class PoolSingleHoldTest(MediumTest):
         ar = w.active_gpu_runs(now, pol) if active_runs is True else active_runs
         out = self.m.admit(
             admit_reqs, set(), pol, dict(use or {}), now, _place, eta_fn or (lambda r: None),
-            cuse=dict(cuse or {}), contended=True, active_runs=ar,
+            cuse=dict(cuse or {}), contended=True, active_runs=ar, holds=w.excl_hold,
         )
         return launched, out
 
@@ -735,6 +735,36 @@ class PoolSingleHoldTest(MediumTest):
                 blk = fh_n.queue_block(r_, x_, now)
                 self.assertIsNotNone(blk, label)
                 self.assertIn("排到最前", blk, label)
+
+    def test_pool_holder_barrier_releases_old_reservation_and_non_holder_keeps_peer(self):
+        """共享算力池：承接机满 cap 屏障放行并清除旧独占预约；非承接机 no_hold 不建屏障、不撤预约且空卡可直接抢跑。"""
+        now = self.hosts.now()
+        w1, p1 = self._pool_worker("h1", ["h1", "h2", "h3"], ngpus=1)
+        w2, p2 = self._pool_worker("h2", ["h1", "h2", "h3"], ngpus=1)
+        self.hosts.share("p1", "q_excl", ["e1|sleep 10   # exclusive=gpu gpus=1 vram=10 est_min=30"], "pa")
+        self.hosts.share("p1", "q_wait", ["b1|sleep 10   # gpus=1 vram=10 est_min=40"], "pb")
+        # 1) 承接机 h1：e1 残留旧预约，b1 等满 cap 且用量更低排在前面，卡空后 b1 破环放行
+        qs1 = w1.registry()
+        _, reqs1 = w1.requests(qs1, False, pol=p1)
+        e_key1 = next(r["key"] for r in reqs1 if r["name"] == "e1")
+        w1.excl_hold[e_key1] = {"cards": ["GPU-h1-0"], "until": None}
+        l1, _ = self._admit_step(
+            w1, p1, now, use={"pa": 5.0, "pb": 0.0}, cuse={"pa": 5.0, "pb": 0.0},
+            assign_holds=False, track_s_jobs=True,
+            prep_hook=lambda r: r.__setitem__("since", now - (1900.0 if r["name"] == "b1" else 60.0)),
+        )
+        self.assertEqual(l1, ["b1"])
+        # 2) 非承接机 h2：标记 no_hold="h1" 且有在跑占卡时，满 cap 不建屏障且保留本地无关预约；卡空时仍可直接抢跑
+        self._put_run(w2, "bg_h2", "pc", ["GPU-h2-0"], t0=now - 60, est_min=20.0)
+        w2.excl_hold["other_local"] = {"cards": ["GPU-h2-0"], "until": now + 600}
+        l2, out2 = self._admit_step(
+            w2, p2, now, use={"pa": 5.0, "pb": 0.0}, cuse={"pa": 5.0, "pb": 0.0},
+            assign_holds=False,
+            prep_hook=lambda r: r.update({"since": now - 1900.0, "no_hold": "h1"}),
+        )
+        self.assertEqual(l2, [])
+        self.assertFalse(any(pos.get("barrier") for _, _, pos in out2))
+        self.assertIn("other_local", w2.excl_hold)
 
 
 if __name__ == "__main__":

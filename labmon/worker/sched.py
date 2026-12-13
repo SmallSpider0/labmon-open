@@ -1084,7 +1084,8 @@ def _place_ext_detail(cs):
 
 
 def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
-    """检查整机独占（excl == 'host'）的前置打扰与留机；通过返回 None，拦截返回 (None, 原因, res)。"""
+    """检查整机独占（excl == 'host'）的前置打扰与留机；通过返回 None，拦截返回 (None, 原因, res)。
+    建立或刷新预约时总是写入新字典对象，供 admit 识别本轮是否重新确认预约。"""
     ours, theirs = _C.intruders("host", (), all_jobs, S["gp"], S["cpu"], unacct=unacct_info, ext_busy=S.get("ext_theirs"))
     if theirs:
         S["holds"].pop(x["key"], None)
@@ -1100,7 +1101,7 @@ def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
 
 
 def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, w):
-    """卡级独占（excl == 'gpu' 且 ngpu > 0）选卡与留卡。"""
+    """卡级独占（excl == 'gpu' 且 ngpu > 0）选卡与留卡；建立或刷新预约时总是写入新字典对象，供 admit 识别本轮是否重新确认预约。"""
     if not mine:
         if x.get("no_hold"):
             S["holds"].pop(x["key"], None)
@@ -1585,9 +1586,10 @@ def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_
     return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
 
 
-def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, active_runs=None, ram_snap=None, live_peaks=None):
+def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, active_runs=None, ram_snap=None, live_peaks=None, holds=None):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
+    pending = dict(holds or {})
     hold = _is_hold_req
     if cuse is None:
         cuse_map, charge_c = dict(use), True
@@ -1654,11 +1656,22 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue
             r["_bar_until"] = until
+        mine = pending.pop(r["key"], None) if pending else None
+        can_bar = not barrier and now - r["since"] >= pol["cap"] and not r.get("no_hold") and not hold(r)
+        defer = pending if can_bar else {}
+        if mine and pending and not can_bar:
+            cards = set(mine["cards"])
+            defer = {hk: hv for hk, hv in pending.items()
+                     if "*" in cards or "*" in hv["cards"] or not cards.isdisjoint(hv["cards"])}
         if before is not None:
             before(r, left)
         try:
+            for hk in defer:
+                holds.pop(hk, None)
             res = place(r)
         finally:
+            if defer:
+                holds.update(defer)
             if bar_act:
                 r.pop("_bar_until", None)
         if bar_act and res is not None and r.get("code") == "bar_ps":
@@ -1696,6 +1709,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if res is None:
             continue
         why, is_res = res
+        if mine and is_res and holds.get(r["key"]) is mine:
+            holds.pop(r["key"])
         if r.get("no_hold"):
             pos["hold_host"] = r["no_hold"]
             if r_starve:
@@ -1705,7 +1720,10 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                     why = "%s；已等满 %d 分钟排最前，本机此刻放不下且已由主机 %s 预约排空%s，本机不陪等" % (why, round(sv / 60), r["no_hold"], r.get("hold_eta") or "")
             elif is_res and r.get("code") != "pool_hold_other":
                 why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
-        if is_res and now - r["since"] >= pol["cap"] and not barrier and not r.get("no_hold"):
+        if is_res and can_bar:
+            for hk in pending:
+                holds.pop(hk, None)
+            pending.clear()
             barrier, pos["barrier"], bpos = r, True, pos
         out.append((r, why, pos))
     return out

@@ -2605,5 +2605,256 @@ class ContendedRamStarveHoldTest(UnitBase, MediumTest):
         self.assertLess(dt, 2.0, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
 
 
+class ExclHoldBarrierTest(SmallTest):
+    """独占预约与等待屏障协调、双独占重叠裁决、未刷新释放、非资源回滚与动态让核回归。"""
+
+    NOW = 1_000_000.0
+
+    def setUp(self):
+        self.m = load_worker({})
+
+    def _card(self, i, total=40000.0, free=None, keep=0.0):
+        return {"i": i, "uuid": f"GPU-{i}", "total": total, "free": total if free is None else free,
+                "keep": keep, "other": 0.0, "ka": False}
+
+    def _snap(self, n_cards=1, jobs=(), holds=None, **kw):
+        return dict({"cards": [self._card(i) for i in range(n_cards)], "ngpus": n_cards, "limit": 128.0,
+                     "room": 120.0, "margin": 8.0, "cpu_cap": 16.0, "cpu_room": 16.0, "jobs": list(jobs),
+                     "ext": [], "gp": [], "cpu": None, "holds": {} if holds is None else holds,
+                     "gholds": {}, "gfirst": {}, "tags": {}, "owner": set(), "who": "外部",
+                     "kept": False, "cut": None, "brief": False}, **kw)
+
+    def _req(self, key, project, wait_s, *, excl=None, ngpu=1, dur=30.0, vram=10.0, cpus=1.0, **kw):
+        return dict({"key": key, "kind": "queue", "project": project, "name": key, "since": self.NOW - wait_s,
+                     "ngpu": ngpu, "vram": vram, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+                     "cpus": cpus, "cpu_src": "提示值", "excl": excl, "tag": None, "dur": dur, "hold": False,
+                     "cards": float(ngpu), "allowed": None, "charge": 0.5 * ngpu}, **kw)
+
+    def _place_fn(self, S, launched, calls=None):
+        def _pl(r):
+            if calls is not None:
+                calls[r["key"]] = calls.get(r["key"], 0) + 1
+            cs, why, is_res = self.m.place(r, S, self.NOW)
+            if cs is None:
+                return why, is_res
+            launched.append((r["key"], [c["uuid"] for c in cs]))
+            S["jobs"].append(self.m.acct_job(r, cs, self.NOW, self.NOW + (r["dur"] or 30) * 60, S["cpu_cap"], S["ngpus"]))
+            return None
+        return _pl
+
+    def test_cap_barrier_releases_lower_excl_hold(self):
+        """1799s 仍尊重旧预约，1800s 达 cap 无需 starve 即协调破环（含 until=None/过期），no_hold 不撤销。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 0.0, "pb": 5.0}
+        for until_v in (None, self.NOW - 60.0):
+            # 1) 1799s 未满 cap：普通请求受旧预约阻挡，短任务可合法回填（仅当 until 未来时）
+            S1 = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": until_v}})
+            ran1 = []
+            r_wait = self._req("b1", "pa", 1799, dur=40.0)
+            r_excl = self._req("e1", "pb", 60, excl="gpu", dur=30.0)
+            self.m.admit([r_wait, r_excl], set(), pol, use, self.NOW, self._place_fn(S1, ran1), holds=S1["holds"])
+            self.assertEqual([k for k, _ in ran1], ["e1"])
+            # 2) 1800s 满 cap：空卡时 b1 协调后排旧预约直接放行
+            S2 = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": until_v}})
+            ran2 = []
+            r_cap = self._req("b1", "pa", 1800, dur=40.0)
+            self.m.admit([r_cap, r_excl], set(), pol, use, self.NOW, self._place_fn(S2, ran2), holds=S2["holds"])
+            self.assertEqual([k for k, _ in ran2], ["b1"])
+            # 3) 真实在跑占卡时：b1 建 barrier 并清后排旧预约；no_hold 不建屏障也不清预约
+            busy = {"key": "r0", "project": "px", "name": "r0", "t0": self.NOW - 60, "t1": self.NOW + 600,
+                    "gpus": ["GPU-0"], "vram": {"GPU-0": 35000.0}, "ram": 1.0, "cpu": 1.0,
+                    "excl": None, "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1.0}
+            S3 = self._snap(1, jobs=[busy], holds={"e1": {"cards": ["GPU-0"], "until": until_v}})
+            out3 = self.m.admit([self._req("b1", "pa", 1800, dur=40.0), r_excl], set(), pol, use, self.NOW,
+                                self._place_fn(S3, []), lambda r: self.NOW + 600, holds=S3["holds"])
+            self.assertTrue(out3[0][2].get("barrier"))
+            self.assertNotIn("e1", S3["holds"])
+            S4 = self._snap(1, jobs=[busy], holds={"e1": {"cards": ["GPU-0"], "until": self.NOW + 600}})
+            out4 = self.m.admit([self._req("b1", "pa", 1800, dur=40.0, no_hold="h2")], set(), pol, use, self.NOW,
+                                self._place_fn(S4, []), holds=S4["holds"])
+            self.assertNotIn("barrier", out4[0][2])
+            self.assertIn("e1", S4["holds"])
+
+    def test_starving_shared_precedes_old_excl_hold(self):
+        """4h 防饿死提权反超独占旧预约；自定义大 cap 时 starve_s 跟随；SKIP/SKIP_ACTIVE 名额不变。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 50.0, "pb": 0.0}
+        S = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}})
+        ran = []
+        r_st = self._req("b1", "pa", 14400, dur=40.0)
+        r_ex = self._req("e1", "pb", 60, excl="gpu", dur=30.0)
+        out = self.m.admit([r_st, r_ex], set(), pol, use, self.NOW, self._place_fn(S, ran), holds=S["holds"])
+        self.assertEqual([k for k, _ in ran], ["b1"])
+        self.assertEqual(len(out), 1)
+        # 自定义 cap > 4h：starve_s 跟随较大值，5h 未达 6h 门槛时不反超
+        pol_big = dict(pol, cap=6 * 3600.0)
+        S_big = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}})
+        ran_big = []
+        self.m.admit([self._req("b1", "pa", 5 * 3600, dur=40.0), r_ex], set(), pol_big, use, self.NOW,
+                     self._place_fn(S_big, ran_big), holds=S_big["holds"])
+        self.assertEqual([k for k, _ in ran_big], ["e1"])
+        # SKIP 与 SKIP_ACTIVE 不误扣或准确扣保底名额
+        for tok, expect_first in ((self.m.SKIP, "b2"), (self.m.SKIP_ACTIVE, "e1")):
+            order = []
+            def _pl(r, tok=tok, order=order):
+                if r["key"] == "b1":
+                    return tok
+                order.append(r["key"])
+                return None
+            reqs = [self._req("b1", "pa", 15000), self._req("b2", "pa", 14800), r_ex]
+            self.m.admit(reqs, set(), pol, use, self.NOW, _pl, holds={"e1": {"cards": ["GPU-0"], "until": None}})
+            self.assertEqual(order[0], expect_first)
+
+    def test_old_host_hold_cannot_block_cpu_barrier(self):
+        """整机预约 ['*'] 不可永久阻挡满 cap 的纯 CPU 请求；真实在跑整机独占绝不被绕过。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 0.0, "pb": 5.0}
+        r_cpu_short = self._req("c1", "pa", 1799, ngpu=0, vram=0.0, dur=40.0, cpus=2.0)
+        r_cpu_cap = self._req("c1", "pa", 1800, ngpu=0, vram=0.0, dur=40.0, cpus=2.0)
+        r_host = self._req("eh", "pb", 60, excl="host", dur=30.0)
+        # 未满 cap：纯 CPU 仍尊重整机预约
+        S1 = self._snap(1, holds={"eh": {"cards": ["*"], "until": None}})
+        ran1 = []
+        self.m.admit([r_cpu_short, r_host], set(), pol, use, self.NOW, self._place_fn(S1, ran1), holds=S1["holds"])
+        self.assertEqual([k for k, _ in ran1], ["eh"])
+        # 满 cap：纯 CPU 越过旧整机预约放行
+        S2 = self._snap(1, holds={"eh": {"cards": ["*"], "until": None}})
+        ran2 = []
+        self.m.admit([r_cpu_cap, r_host], set(), pol, use, self.NOW, self._place_fn(S2, ran2), holds=S2["holds"])
+        self.assertEqual([k for k, _ in ran2], ["c1"])
+        # 真实在跑整机独占：绝不绕过，纯 CPU 建立资源屏障并释放后排旧预约
+        xh_run = {"key": "r_xh", "project": "px", "name": "r_xh", "t0": self.NOW - 60, "t1": self.NOW + 600,
+                  "gpus": ["GPU-0"], "vram": {"GPU-0": 8000.0}, "ram": 1.0, "cpu": 1.0,
+                  "excl": "host", "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1.0}
+        S3 = self._snap(1, jobs=[xh_run], holds={"eh": {"cards": ["*"], "until": None}})
+        ran3 = []
+        out3 = self.m.admit([r_cpu_cap, r_host], set(), pol, use, self.NOW, self._place_fn(S3, ran3), holds=S3["holds"])
+        self.assertEqual(ran3, [])
+        self.assertTrue(out3[0][2].get("barrier"))
+        self.assertNotIn("eh", S3["holds"])
+
+    def test_overlapping_exclusive_holds_follow_admit_order(self):
+        """未满 cap 的重叠双独占预约按 admit 顺序裁决（单卡与双卡部分交集，GPU/host 4 种组合）。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 1.0, "pb": 5.0}
+        for ex1, ex2 in (("gpu", "gpu"), ("gpu", "host"), ("host", "gpu"), ("host", "host")):
+            c1 = ["*"] if ex1 == "host" else ["GPU-0", "GPU-1"]
+            c2 = ["*"] if ex2 == "host" else ["GPU-1", "GPU-2"]
+            S = self._snap(3, holds={"e1": {"cards": c1, "until": self.NOW - 10}, "e2": {"cards": c2, "until": self.NOW - 10}})
+            ran = []
+            reqs = [self._req("e1", "pa", 120, ngpu=2, excl=ex1, dur=30.0),
+                    self._req("e2", "pb", 60, ngpu=2, excl=ex2, dur=5.0)]
+            self.m.admit(reqs, set(), pol, use, self.NOW, self._place_fn(S, ran), holds=S["holds"])
+            self.assertEqual([k for k, _ in ran], ["e1"], f"{ex1}/{ex2}")
+
+    def test_disjoint_exclusive_holds_keep_card_preference_and_guards(self):
+        """无重叠卡集的独立预约保持原卡偏好；外部占卡、owner 预留与在跑独占绝不被绕过。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 1.0, "pb": 2.0}
+        S = self._snap(2, holds={"e1": {"cards": ["GPU-0"], "until": None}, "e2": {"cards": ["GPU-1"], "until": None}})
+        ran = []
+        reqs = [self._req("e1", "pa", 120, excl="gpu", dur=30.0), self._req("e2", "pb", 60, excl="gpu", dur=30.0)]
+        self.m.admit(reqs, set(), pol, use, self.NOW, self._place_fn(S, ran), holds=S["holds"])
+        self.assertEqual(ran, [("e1", ["GPU-0"]), ("e2", ["GPU-1"])])
+        # 外部占卡 / 借用 owner / 在跑独占绝不被满 cap 屏障绕过
+        for field, val in (("owner", {"GPU-0"}), ("unacct", {"GPU-0"})):
+            Sg = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}}, **{field: val})
+            rang = []
+            self.m.admit([self._req("b1", "pa", 3600, dur=30.0)], set(), pol, use, self.NOW,
+                         self._place_fn(Sg, rang), holds=Sg["holds"])
+            self.assertEqual(rang, [], field)
+
+    def test_unrenewed_exclusive_hold_and_identity_contract(self):
+        """预约刷新必写新 dict 对象契约；资源受阻但未刷新时释放旧预约，已刷新新预约绝不误删。"""
+        busy = {"key": "r0", "project": "px", "name": "r0", "t0": self.NOW - 60, "t1": self.NOW + 600,
+                "gpus": ["GPU-0"], "vram": {"GPU-0": 8000.0}, "ram": 1.0, "cpu": 1.0,
+                "excl": None, "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1.0}
+        # 1) 验证 _place_pick_excl_gpu 与 _place_check_host_excl 刷新预约时均写入新 dict 对象
+        for ex, init_cards in (("gpu", ["GPU-0"]), ("host", ["*"])):
+            old_obj = {"cards": list(init_cards), "until": self.NOW + 100}
+            S = self._snap(1, jobs=[busy], holds={"e1": old_obj})
+            self.m.place(self._req("e1", "pa", 60, excl=ex), S, self.NOW)
+            self.assertIn("e1", S["holds"])
+            self.assertIsNot(S["holds"]["e1"], old_obj, f"excl={ex} 刷新必须写入新 dict 对象")
+        # 2) 资源受阻（RAM 不足）未刷新旧预约 -> admit 释放失效旧预约
+        old_h = {"cards": ["GPU-0"], "until": None}
+        S2 = self._snap(1, room=2.0, margin=1.0, holds={"e1": old_h})
+        self.m.admit([self._req("e1", "pa", 60, excl="gpu", ram=5.0)], set(), self.m.POLICY, {}, self.NOW,
+                     self._place_fn(S2, []), holds=S2["holds"])
+        self.assertNotIn("e1", S2["holds"])
+        # 3) 正式刷新了新预约 -> admit 保留新预约
+        old_h2 = {"cards": ["GPU-0"], "until": self.NOW - 10}
+        S3 = self._snap(1, jobs=[busy], holds={"e1": old_h2})
+        self.m.admit([self._req("e1", "pa", 60, excl="gpu")], set(), self.m.POLICY, {}, self.NOW,
+                     self._place_fn(S3, []), holds=S3["holds"])
+        self.assertIn("e1", S3["holds"])
+        self.assertIsNot(S3["holds"]["e1"], old_h2)
+
+    def test_non_resource_failure_and_exception_restore_pending_holds(self):
+        """缺文件/截止/tag 等非资源失败与 place 异常均完整恢复临时摘除的后排旧预约且不建屏障。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        use = {"pa": 0.0, "pb": 5.0}
+        cases = [
+            ("miss", self._req("b1", "pa", 3600, miss="缺本地文件"), {}),
+            ("cut", self._req("b1", "pa", 3600, dur=60.0), {"cut": (self.NOW + 600, False)}),
+            ("tag", self._req("b1", "pa", 3600, tag="t1"), {"tags": {"t1": 0}}),
+        ]
+        for label, req_bad, skw in cases:
+            orig = {"cards": ["GPU-0"], "until": self.NOW + 600}
+            S = self._snap(1, holds={"e1": orig}, **skw)
+            out = self.m.admit([req_bad], set(), pol, use, self.NOW, self._place_fn(S, []), holds=S["holds"])
+            self.assertNotIn("barrier", out[0][2], label)
+            self.assertIs(S["holds"].get("e1"), orig, label)
+        # place 抛异常时 finally 必须恢复临时移出的预约
+        orig_exc = {"cards": ["GPU-0"], "until": self.NOW + 600}
+        holds = {"e1": orig_exc}
+        with self.assertRaises(RuntimeError):
+            self.m.admit([self._req("b1", "pa", 3600)], set(), pol, use, self.NOW,
+                         lambda r: (_ for _ in ()).throw(RuntimeError("boom")), holds=holds)
+        self.assertIs(holds.get("e1"), orig_exc)
+
+    def test_dynamic_cpu_yield_with_exclusive_holds(self):
+        """纯 CPU 满 cap 遇后排整机预约 + 待跑 GPU 动态让核：核不够时 gpu_yield 不误建屏障，后排整机或满 cap GPU 均能推进；核足时纯 CPU 放行。"""
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub", "pc": "uc"})
+        use = {"pa": 0.0, "pb": 2.0, "pc": 5.0}
+        def _run_case(cpu_room, c_cpus, g_wait):
+            S = self._snap(1, cpu_cap=cpu_room, cpu_room=cpu_room, holds={"eh": {"cards": ["*"], "until": None}})
+            ran, rest_box = [], [()]
+            def _pl(r):
+                S["gpu_cpu_dyn"] = self.m.gpu_dyn_reserve(S, rest_box[0], self.NOW) if self.m.job_ngpu(r) == 0 else 0.0
+                return self._place_fn(S, ran)(r)
+            reqs = [self._req("c1", "pa", 2000, ngpu=0, vram=0.0, cpus=c_cpus, dur=30.0),
+                    self._req("g1", "pb", g_wait, ngpu=1, vram=10.0, cpus=2.0, dur=30.0),
+                    self._req("eh", "pc", 60, excl="host", dur=30.0)]
+            out = self.m.admit(reqs, set(), pol, use, self.NOW, _pl, before=lambda r, rest: rest_box.__setitem__(0, rest), holds=S["holds"])
+            return [k for k, _ in ran], out
+        # 1) 核不足、g1 未满 cap：c1 gpu_yield 不误建屏障，恢复的整机预约 eh 顺利放行（无死锁）
+        ran1, out1 = _run_case(4.0, 3.0, 60)
+        self.assertEqual(ran1, ["eh"])
+        self.assertFalse(any(pos.get("barrier") for _, _, pos in out1))
+        # 2) 核不足、g1 亦满 cap：c1 gpu_yield 不误建屏障，g1 协调旧整机预约放行
+        ran2, out2 = _run_case(4.0, 3.0, 1900)
+        self.assertEqual(ran2, ["g1"])
+        self.assertFalse(any(pos.get("barrier") for _, _, pos in out2))
+        # 3) 核足：c1 突破旧整机预约直接放行，g1 仍受未满 cap 保护让位或满 cap 放行
+        ran3, _ = _run_case(8.0, 2.0, 1900)
+        self.assertEqual(ran3, ["c1", "g1"])
+
+    def test_worst_scale_overlapping_holds_perf_and_single_place(self):
+        """64 个候选均持有重叠旧预约的退化压力回归：每候选 place 至多 1 次、首候选放行且总耗时充裕。"""
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {f"p{i}": f"u{i}" for i in range(10)}, "pw": {}}
+        use = {f"p{i}": float(i) for i in range(10)}
+        holds = {f"e{i}": {"cards": ["GPU-0"], "until": self.NOW - 10} for i in range(64)}
+        S = self._snap(8, holds=holds)
+        reqs = [self._req(f"e{i}", f"p{i % 10}", 120 - (i % 60), excl="gpu", dur=30.0) for i in range(64)]
+        ran, calls = [], {}
+        t0 = time.process_time()
+        self.m.admit(reqs, set(), pol, use, self.NOW, self._place_fn(S, ran, calls), holds=S["holds"])
+        dt = time.process_time() - t0
+        self.assertGreaterEqual(len(ran), 8)
+        self.assertTrue(all(v <= 1 for v in calls.values()), "不得因修复对同一候选重复执行 place")
+        self.assertLess(dt, 1.0, f"64 重叠旧预约退化规模耗时过长：{dt:.3f}s")
+
+
 if __name__ == "__main__":
     unittest.main()

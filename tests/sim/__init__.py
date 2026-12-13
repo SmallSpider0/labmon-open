@@ -16,6 +16,7 @@ from tests.sim.invariants import (
     check_invariants,
     check_plan_dep_block_consistent,
     check_queue_row_conservation,
+    check_reservation_progress,
     check_shared_claim_exclusive,
 )
 from tests.sim.runner import (
@@ -41,6 +42,7 @@ __all__ = [
     "check_invariants",
     "check_plan_dep_block_consistent",
     "check_queue_row_conservation",
+    "check_reservation_progress",
     "check_shared_claim_exclusive",
     "format_repro_cmd",
     "run_seed",

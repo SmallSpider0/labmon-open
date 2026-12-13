@@ -505,6 +505,27 @@ class GangHostsTest(LargeTest):
         self.assertEqual((dep, why), ("cycle", "一起开跑成环，谁也轮不到：A 与 A2 成组（要一起开跑），A2 排在 A 后面。同组的成员放在不同的清单里、互不 after=，改后下一轮生效"))
         self.assertEqual(self.t.running, {})
 
+    def test_excl_hold_and_gang_hold_barrier_progress(self):
+        """独占预约与成组预约 gholds 并存：屏障释放后排独占预约时不误删 gholds，且让位的成组预约经 gang_recheck 正确释放。"""
+        qa, qb = self.lists(["A|true   # gpus=0 gang=ddp:2 est_min=10"], ["B|true   # gpus=0 gang=ddp:2 est_min=10"])
+        self.t.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 38000.0}],
+                       "mem": {"limit": 128.0, "anon": 4.0}, "cpu_quota": 16.0}
+        now = self.hosts.now()
+        self.t.excl_hold["q_excl"] = {"cards": ["GPU-a"], "until": None}
+        self.t.gang_hold["q_gang"] = {"key": "q_gang", "name": "A", "seen": now - 60, "cards": [], "x": {"hold": False}}
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
+        r_bar = {"key": "q_bar", "kind": "queue", "project": "pb", "name": "b1", "since": now - 2000, "dur": 40.0, "charge": 0.5}
+        r_ex = {"key": "q_excl", "kind": "queue", "project": "pa", "name": "e1", "since": now - 60, "dur": 30.0, "charge": 0.5}
+        out = self.m.admit([r_bar, r_ex], set(), pol, {"pb": 0.0, "pa": 5.0}, now,
+                           lambda r: ("显存不够", True), lambda r: now + 600, holds=self.t.excl_hold)
+        self.assertTrue(out[0][2].get("barrier"))
+        self.assertNotIn("q_excl", self.t.excl_hold)
+        self.assertIn("q_gang", self.t.gang_hold)
+        # gang_recheck 释放未在本轮刷新的旧 gang_hold，且不会恢复已释放的独占预约
+        self.t.gang_recheck({}, [(0, "GPU-a", 38000.0)], [], now)
+        self.assertEqual(self.t.gang_hold, {})
+        self.assertNotIn("q_excl", self.t.excl_hold)
+
 
 if __name__ == "__main__":
     unittest.main()

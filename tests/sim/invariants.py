@@ -8,7 +8,8 @@
 5. alert_key_unique：告警键唯一（活跃告警键全局唯一、单车道至多一条 dep: 告警、成环与失败/缺失键不混用）；
 6. clock_skew：跨机依赖的时间只换算一次；
 7. stale_peer：陈旧状态只保留待办，不贡献排期、份额或认领资格；
-8. borrow_reclaim：机主回卡时保留在跑任务，冷却期不再放入新任务。
+8. borrow_reclaim：机主回卡时保留在跑任务，冷却期不再放入新任务；
+9. reservation_progress：屏障让位后的独占请求不残留有效预约，资源腾空后不陷入旧预约互锁。
 """
 from __future__ import annotations
 
@@ -527,6 +528,83 @@ def check_borrow_reclaim(sim: Any) -> list[tuple[str, str]]:
     return errors
 
 
+def check_reservation_progress(sim: Any) -> list[tuple[str, str]]:
+    """不变量 9：屏障与独占预约一致且无旧预约互锁——被屏障跳过的独占请求不得残留有效预约，空卡后不得持续互相等待。"""
+    violations: list[tuple[str, str]] = []
+    launched_hosts = {rec.get("host") for rec in (getattr(sim, "last_launched", ()) or ())}
+    stalls = getattr(sim, "_rsv_stalls", None)
+    if stalls is None:
+        stalls = {}
+        setattr(sim, "_rsv_stalls", stalls)
+
+    for h in _iter_hosts(sim):
+        if getattr(h, "_offline_err", None):
+            stalls.pop(h.id, None)
+            continue
+        w = getattr(h, "_w", None)
+        st = h.status_dict() if hasattr(h, "status_dict") else None
+        if w is None or not isinstance(st, dict):
+            continue
+        live_holds = dict(getattr(w, "excl_hold", None) or {})
+        room = st.get("room") or {}
+        pub_holds = dict(room.get("holds") or {})
+        waiting = st.get("waiting") or []
+
+        # 1) 本轮被屏障直接跳过的等待项（带 pos.behind），绝不得继续持有活体或已发布的独占预约
+        behind_keys: set[str] = set()
+        barrier_items: list[tuple[str, str]] = []
+        for wt in waiting:
+            if not isinstance(wt, dict):
+                continue
+            pos = wt.get("pos") or {}
+            wk = wt.get("key")
+            if pos.get("barrier"):
+                barrier_items.append((str(wt.get("project") or ""), str(wt.get("name") or "")))
+            if pos.get("behind") and wk:
+                behind_keys.add(str(wk))
+        stale_behind = sorted((set(live_holds) | set(pub_holds)) & behind_keys)
+        if stale_behind:
+            violations.append((
+                "reservation_progress",
+                f"主机 {h.id} 已被屏障跳过的独占请求仍残留有效预约：{stale_behind}（barrier={barrier_items}）",
+            ))
+
+        # 2) 已发布的 room.holds 不得包含 live_holds 已撤销的旧预约
+        ghost_pub = sorted(set(pub_holds) - set(live_holds))
+        if ghost_pub:
+            violations.append((
+                "reservation_progress",
+                f"主机 {h.id} 发布状态 room.holds 残留已撤销的旧预约：{ghost_pub}",
+            ))
+
+        # 3) 空卡无外部阻挡时，不得连续多步卡在「屏障×旧预约」或「重叠旧预约」零进展互锁
+        has_runs = bool(_running_entries(h))
+        has_ext = bool(room.get("owner") or room.get("unacct") or st.get("external") or st.get("gpu_procs"))
+        has_ovr = any(o.get("kind") in ("pause", "drain") for o in (st.get("overrides") or ()))
+        hold_vals = list(live_holds.values())
+        has_overlap = False
+        for idx, hv in enumerate(hold_vals):
+            cs1 = set(hv.get("cards") or ())
+            for hv2 in hold_vals[idx + 1:]:
+                cs2 = set(hv2.get("cards") or ())
+                if "*" in cs1 or "*" in cs2 or not cs1.isdisjoint(cs2):
+                    has_overlap = True
+                    break
+            if has_overlap:
+                break
+        if not has_runs and not has_ext and not has_ovr and h.id not in launched_hosts and live_holds and (barrier_items or has_overlap):
+            sig = (tuple(sorted(live_holds.keys())), tuple(sorted(barrier_items)))
+            if stalls.get(h.id) == sig:
+                violations.append((
+                    "reservation_progress",
+                    f"主机 {h.id} 空卡无外部阻挡却连续两步停滞在旧预约互锁：holds={sorted(live_holds)} barrier={barrier_items}",
+                ))
+            stalls[h.id] = sig
+        else:
+            stalls.pop(h.id, None)
+    return violations
+
+
 ALL_CHECKS = (
     check_shared_claim_exclusive,
     check_dep_order_guard,
@@ -536,6 +614,7 @@ ALL_CHECKS = (
     check_clock_skew,
     check_stale_peer,
     check_borrow_reclaim,
+    check_reservation_progress,
 )
 
 
