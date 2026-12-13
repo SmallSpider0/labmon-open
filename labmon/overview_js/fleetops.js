@@ -729,6 +729,7 @@ function givePicker(n) {
 // 服务器卡标题行上的一段：上次与平台核对的时间与结果、平台登录与自动续登状态（可退出 / 一键无验证码重连）
 function syncLine() {
   const o = fops(), pf = o.platform, ss = o.session || {}, bad = (pf?.issues || []).length;
+  const partial = !!pf?.partial;
   const dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
   const rl = reloginState(ss);
   let sessHtml = "";
@@ -741,7 +742,10 @@ function syncLine() {
     else sessHtml = ` · 未登录平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
   }
   const pfTs = safeTs(pf?.t), poolsTs = safeTs(o.pools_t);
-  return `<span class="sm mut">${pf && pfTs ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的` : "")}>${pfTs} 核对</span>${bad ? ` · <span style="color:var(--bad)">${bad} 条核对提示</span>` : " · 都对得上"}` : "还没与平台核对过"}${sessHtml}</span>`;
+  const result = bad ? ` · <span style="color:var(--bad)">${bad} 条核对提示</span>` : (partial ? "" : " · 都对得上");
+  const scope = partial ? ` · <span${bad ? "" : ' style="color:var(--warn)"'} ${tip((bad ? "" : "已登记主机均已核对；") +
+    "平台作业总表超过单页上限仅核对首页，未登记作业与运行中 GPU 卡数统计可能不全")}>仅核对首页（统计可能不全）</span>` : "";
+  return `<span class="sm mut">${pf && pfTs ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的` : "")}>${pfTs} 核对</span>${result}${scope}` : "还没与平台核对过"}${sessHtml}</span>`;
 }
 // 组内统一「自动运维」模块（#338）：整合保活守护（POST /fleet/op/guard）、自动续租与平台异常停机自动拉起（POST /fleet/op/auto_config）
 let GDERR = null, GDPEND = {}, GDDRAFT = null;           // GDPEND：拨了还没存好的开关（id → 开或关）；GDDRAFT：守护时间草稿 {idle_min, watch_min, busy, err, msg}
@@ -1031,7 +1035,7 @@ function autoOpsDrawer() {
         <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联达门槛后逐台只读核对。作业仍活跃时标记故障待修，冷却到期继续核对，确认停机后尝试拉起保卡")}
+        ${acSw("auto_recover", "平台异常停机自动拉起", "关闭时仍会识别故障待修，标记后停止巡检。开启且单台未豁免时，按冷却间隔巡检，确认停机后按克隆配置拉起保卡")}
         <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
       </section>
     </div>

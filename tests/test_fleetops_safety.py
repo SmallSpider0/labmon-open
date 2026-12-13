@@ -213,10 +213,52 @@ class FleetSafetyTest(SmallTest):
         self.assertEqual([x["id"] for x in plat["running"]], ["extra", "job-c"])
         self.assertTrue(any("（b）" in x and "截断" in x for x in plat["issues"]))
         self.assertEqual(sum("看板没登记" in x for x in plat["issues"]), 2)
-        self.assertTrue(any("统计可能不全" in x for x in plat["issues"]))
+        self.assertTrue(plat["partial"])
+        self.assertFalse(any("统计可能不全" in x for x in plat["issues"]))
         self.assertNotIn("b", plat["stopped"])
         self.assertNotIn("b", FO.boot())
         self.assertEqual(sum(c.args == ("job-b",) for c in roles.call_args_list), 1)
+
+    def test_sync_keeps_partial_regardless_of_job_order(self) -> None:
+        live = {"id": "job-b", "taskName": "BB", "poolName": "P", "runningCount": 1, "gpuTotal": 2}
+        other = dict(live, id="job-a", taskName="AA", gpuTotal=1)
+        stopped = {"id": "past", "status": "stopped"}
+        self.cfg.update(public_max=1, private_pools=[])
+        for rows, total, pending in (
+            ([live, stopped], 51, False),
+            ([stopped, live, dict(stopped, id="past-2"), other], 51, False),
+            ([], 51, False),
+            ([live, stopped], 2, True),
+            ([live, stopped], 2, False),
+        ):
+            with self.subTest(rows=rows, total=total, pending=pending):
+                first = {"workManageVOList": rows, "total": total}
+                named_a = ({"workManageVOList": [], "total": 51} if pending else
+                           {"workManageVOList": [other]})
+                pages = {"": first, "AA": named_a, "BB": {"workManageVOList": [live]}}
+                self.call.side_effect = lambda method, path, body: pages[body["taskName"]]
+                with patch.object(self.cli, "roles", side_effect=lambda jid: [
+                        {"portMap": {"22": 15155 if jid == "job-a" else 15002}}]), \
+                        patch.object(FO, "_sync_clones"):
+                    plat = self._sync()
+                risk = total > len(rows) or pending
+                self.assertIs(plat["partial"], risk)
+                self.assertFalse(any("统计可能不全" in x for x in plat["issues"]))
+                quota = [x for x in plat["issues"] if "超过全组上限" in x]
+                self.assertEqual(quota, [f"{'已查到' if risk else ''}公用池运行中 {2 if pending else 3} 卡，超过全组上限 1 卡"])
+                self.assertEqual(any("截断" in x for x in plat["issues"]), pending)
+
+    def test_reconcile_keeps_partial_risk_without_full_page(self) -> None:
+        self.cfg.update(public_max=1, private_pools=[])
+        for details in ({"partial": True}, {"pending": {("alice", "pool-pub"): {"15001"}}}, {}):
+            with self.subTest(details=details):
+                rec = FO.reconcile(self.cfg, [], [], {}, {}, {}, **details)
+                self.assertIs(rec["partial"], bool(details))
+                self.assertEqual(rec["issues"], [])
+                row = {"id": "job-a", "taskName": "alice", "poolName": "pool-pub", "gpuTotal": 2}
+                rec = FO.reconcile(self.cfg, [], [row], {}, {}, {"alice": "srv-a"}, **details)
+                prefix = "已查到" if details else ""
+                self.assertEqual(rec["issues"], [f"{prefix}公用池运行中 2 卡，超过全组上限 1 卡"])
 
     def test_sync_reports_port_mismatch_and_one_row_per_job(self) -> None:
         self.cfg.update(public_max=2, private_pools=[])

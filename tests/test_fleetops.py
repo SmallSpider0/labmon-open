@@ -314,7 +314,8 @@ class FleetLogicTest(_FleetFixture, SmallTest):
         found["29"] = (running[2], {})
         r = FO.reconcile(c, sl, running, found, old, {})
         self.assertEqual(next(x["sid"] for x in r["rows"] if x["name"] == "ALICE"), "自用 29")   # 核对时找到的自用主机也写“自用”
-        self.assertEqual(FO.reconcile(dict(c, public_max=None), sl, [], {}, {}, {}), {"changes": [], "rows": [], "pools": {}, "public": 0, "issues": []})
+        self.assertEqual(FO.reconcile(dict(c, public_max=None), sl, [], {}, {}, {}),
+                         {"changes": [], "rows": [], "pools": {}, "public": 0, "issues": [], "partial": False})
 
     def test_note(self):
         """出错时这一台此刻的状态只有一处文案（_note）：按 op.json 里记的进度标记，续租与换人、关机、开机各写各的下一步。"""

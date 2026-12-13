@@ -709,7 +709,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>主机 <code>#/hosts</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="主机页可切换类型或接入主机，示例双卡主机一张在跑、一张空闲，下方是能力和续租状态">
+    <svg viewBox="0 0 328 184" role="img" aria-label="主机页可切换类型或接入主机，示例展示逐卡状态、续租状态与平台核对范围">
       <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部　平台服务器　独立主机　Colab</text>
       <path class="fit" d="M44 34h28"/>
       <rect class="node-k" x="175" y="44" width="136" height="30" rx="6"/>
@@ -720,9 +720,10 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <rect class="f-run" x="92" y="93" width="46" height="14" rx="3"/><rect class="node" x="143" y="93" width="46" height="14" rx="3"/>
       <text x="207" y="105">这台能做什么</text>
       <text class="pin" x="16" y="145">④</text><text x="44" y="143">平台续租</text><text class="lbl-b" x="206" y="143">待恢复放行</text>
+      <text x="18" y="169">平台核对</text><text class="s" x="124" y="169">仅核对首页（统计可能不全）</text>
     </svg>
     <figcaption><ol>
-      <li>按类型切换主机。到「Colab」看个人额度和在线实例。</li>
+      <li>按类型切换主机。平台核对范围见平台服务器页，具体异常见总览。</li>
       <li>点「+ 接入主机」，选个人电脑或外部服务器，把指令交给 AI。</li>
       <li>点主机卡查看逐卡显存和「这台能做什么」。</li>
       <li>续租后若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</li>
@@ -1693,7 +1694,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">续租会重启容器并清空本地盘，先把重要文件存到共享盘。池内受管平台主机默认自动续租，临近到期可能中断任务。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 310" role="img" aria-label="上排为算力池平台主机四阶段自动续租时间线：T-24h S1 软截止控流，T-2h 或自然空闲 S2 先锁 drain，空闲后 S3 温和续租，临期进入 S4 T-60m 预警、T-40m 尝试停可中断任务、T-30m 强续保卡；下排为 5 步平台续租流程：无感自动续登、探测核对、停旧作业、提交克隆、等 ssh 开保活拉 worker。故障待修时后台照常核对，停机则拉起保卡">
+        <svg viewBox="0 0 760 310" role="img" aria-label="上排为算力池平台主机四阶段自动续租时间线：T-24h S1 软截止控流，T-2h 或自然空闲 S2 先锁 drain，空闲后 S3 温和续租，临期进入 S4 T-60m 预警、T-40m 尝试停可中断任务、T-30m 强续保卡；下排为 5 步平台续租流程：无感自动续登、探测核对、停旧作业、提交克隆、等 SSH 开保活拉 worker。平台在线时只读识别故障，允许自动拉起的主机继续巡检，确认停机后尝试开机保卡">
           <defs><marker id="a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
           <text class="m" x="20" y="20">池内受管平台主机默认自动续租，通常同池错峰排空</text>
           <line class="axis" x1="36" y1="68" x2="726" y2="68"/>
@@ -1741,7 +1742,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <path class="edge" d="M148,187 H166" marker-end="url(#a11)"/><path class="edge" d="M306,187 H324" marker-end="url(#a11)"/><path class="edge" d="M454,187 H472" marker-end="url(#a11)"/><path class="edge" d="M602,187 H620" marker-end="url(#a11)"/>
           <text class="lbl-b" x="20" y="250">新作业已运行但 worker 未恢复时，自用与升格常驻主机可点「继续恢复」。</text>
           <text class="s" x="20" y="270">若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</text>
-          <text class="s" x="20" y="292">故障待修：单机巡检照常 → 确认作业已停则尝试拉起 → SSH 恢复后解除。</text>
+          <text class="s" x="20" y="292">只读识别故障待修 → 允许自动拉起的主机继续巡检，确认停机后尝试保卡。</text>
         </svg>
       </div>
       <figcaption>管理员手动续租前要确认中断影响和本地盘能否清空。操作组员正在跑实验的机器前，先与机主说好。</figcaption>
@@ -1752,7 +1753,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>默认提前 2 小时排空，控流期间自然空闲可提前排空。距到期 60 分钟时预警，剩 40 分钟时尝试停止可中断任务，剩 30 分钟时强续可能中断其他任务。</li>
         <li>新作业已运行但 worker 没起来时，自用与升格常驻主机可点「继续恢复」，不会重开作业。收起回执后仍可操作。借用机等采集恢复。</li>
         <li>显示「待恢复放行」时，先补齐本地文件或改清单，再点「恢复放行」。「取消预备」不能解除保护。</li>
-        <li>管理员可为单台选「本期不续」。组内非池主机的自动续租与异常停机自动拉起须单独开启。内网管理员可在服务器详情里标记或解除「故障待修」。</li>
+        <li>非池主机自动续租需单独开启，管理员可为单台选「本期不续」。关闭自动拉起或单台豁免时，标为故障待修后停止巡检。SSH 恢复后自动解除，内网管理员也可在详情里解除。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#平台续租">workbench.md「平台续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#续租">fleet.md「续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#平台登录态低频探活与无感自动续登">「平台登录态低频探活与无感自动续登」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#关机开机换人与换节点">「关机、开机、换人与换节点」</a></p>
     </div></details>
