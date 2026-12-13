@@ -2121,6 +2121,62 @@ def project_multigpu() -> dict:
     return d
 
 
+def overview_pool_timeline() -> dict:
+    """#1081：总览时间线共享清单未来排队块（物理行 pool_plan + 池待领泳道）、多机共享清单去重计数与 stuck 提示（管理员视角）。"""
+    d = copy.deepcopy(overview_shared())
+    d["hosts"][0]["pool_id"] = "shared"
+    d["hosts"][0]["pool_label"] = "共有池"
+    d["hosts"][0]["status"]["queues"] = []
+    d["hosts"][1]["status"]["queues"] = []
+    sl = [{"pool": "shared", "project": "proj-a", "root": "/data/me/proj-a/ps", "jobs": "jobs/s.txt", "empty": False},
+          {"pool": "shared", "project": "proj-b", "root": "/data/other/proj-b/ps", "jobs": "jobs/s.txt", "empty": False}]
+    d["hosts"][0]["status"]["shared_lists"] = copy.deepcopy(sl)
+    d["hosts"][1]["status"]["shared_lists"] = copy.deepcopy(sl)
+    d["hosts"][0]["status"].setdefault("plan", {})["lanes"] = [
+        {"kind": "queue", "project": "proj-a", "root": "/data/me/proj-a/ps", "queue": "jobs/s.txt",
+         "shared": "shared", "jobs": [], "stuck": "缺少估时", "stuck_dep": None},
+    ]
+    for p in d["pool"]["pools"]:
+        p["queue"]["lists"] = 2
+        p["queue"]["items"].append(
+            {"kind": "queue", "project": "proj-b", "name": "pool_stuck_s3", "root": "/data/other/proj-b/ps", "queue": "jobs/s.txt",
+             "host": None, "est_host": None, "shared": p["id"], "backlog": True, "gpu_n": 1, "excl": None,
+             "state": "dep", "why": "等待前置依赖", "since": None, "start": None, "stuck": "等待依赖任务", "pool_rank": 3},
+        )
+    d["occ"]["srv-a"] = list(d["occ"].get("srv-a") or []) + [
+        {"p": "proj-a", "n": "pool_host_plan", "lane": "共享队列", "t0": NOW + 30 * 60, "t1": NOW + 90 * 60,
+         "g": [0], "st": "plan", "pool_plan": True},
+    ]
+    d["occ"]["pool"] = [
+        {"p": "proj-a", "n": "pool_wait_2g", "lane": "共享队列", "t0": NOW + 40 * 60, "t1": NOW + 130 * 60,
+         "g": [], "st": "plan", "pool_plan": True, "gpu_n": 2},
+        {"p": "proj-b", "n": "pool_wait_cpu", "lane": None, "t0": NOW + 50 * 60, "t1": NOW + 110 * 60,
+         "g": [], "st": "plan", "pool_plan": True, "gpu_n": 0},
+        {"p": "proj-a", "n": "pool_wait_unk", "lane": None, "t0": NOW + 60 * 60, "t1": NOW + 140 * 60,
+         "g": [], "st": "plan", "pool_plan": True},
+    ]
+    return d
+
+
+def overview_pool_timeline_user() -> dict:
+    """#1081：普通用户视角的总览共享清单时间线（他人池预计匿名斜纹、shared_lists 仅本人但队列数取池级去重、他人 stuck 零泄露）。"""
+    d = copy.deepcopy(overview_pool_timeline())
+    d["hosts"][0]["status"]["shared_lists"] = []
+    d["hosts"][1]["status"]["shared_lists"] = []
+    d["pool"]["pools"][0]["queue"]["items"] = [
+        d["pool"]["pools"][0]["queue"]["items"][0],
+        {"kind": "queue", "project": None, "name": None, "other": True, "shared": "shared", "backlog": True,
+         "gpu_n": 2, "state": "backlog", "why": "排队中", "start": None, "stuck": "SECRET_OTHER_STUCK", "pool_rank": 2},
+    ]
+    d["occ"]["pool"] = [
+        {"p": "proj-a", "n": "pool_wait_2g", "lane": "共享队列", "t0": NOW + 40 * 60, "t1": NOW + 130 * 60,
+         "g": [], "st": "plan", "pool_plan": True, "gpu_n": 2},
+        {"p": None, "n": "他人占用", "lane": None, "t0": NOW + 50 * 60, "t1": NOW + 120 * 60,
+         "g": [], "st": "plan", "pool_plan": True, "gpu_n": 2, "other": True},
+    ]
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -2128,4 +2184,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_profiles": overview_profiles,
-         "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu}
+         "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
+         "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user}

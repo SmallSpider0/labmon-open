@@ -59,7 +59,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -2218,7 +2218,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
     排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
-    车道名取登记它的项目看板定的（projects 的 lanes），单元申请没有。"""
+    总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
+    pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
     names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects for ln in p.get("lanes") or []}
     out = {}
@@ -2300,7 +2301,9 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     continue
                 if j.get("run") and has_live_running:
                     continue
-                if pool_backlog(ln, j.get("run")):   # 共享清单的积压由池内哪台认领还不定，主机上只画本机在跑的（#581）
+                if pool_backlog(ln, j.get("run")):
+                    if skip is None and ln["shared"] != DOMAIN and is_source(ln["shared"]):
+                        pools.add(ln["shared"])
                     continue
                 if not j.get("t1"):
                     continue
@@ -2311,4 +2314,29 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                         continue
                 rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"], "t1": j["t1"], "g": g, "st": "run" if j.get("run") else "plan", **({"after": j["after"]} if j.get("after") else {})})
         out[h["id"]] = rows
+    if pools:
+        _pool_occupancy(out, hosts, pools, names, include_cpu)
     return out
+
+
+def _pool_occupancy(out, hosts, pools, names, include_cpu):
+    """共享推演只投影一次。当前 worker 给卡数但不报卡号，不能把空 gpus 当作纯 CPU。"""
+    by_host = {h["id"]: h for h in hosts}
+    cards = {hid: {g["i"] for g in ((h.get("status") or {}).get("info") or {}).get("gpus") or []}
+             for hid, h in by_host.items()}
+    for pid in sorted(pools):
+        slot = source_host(pid)
+        for p, n, v in PO.timeline_plan(pid, by_host):
+            hid, count, g = v["est_host"], v["gpu_n"], v["gpus"] or []
+            cpu = count == 0 and not g
+            if cpu and not include_cpu:
+                continue
+            valid_cards = (bool(g) and count in (None, len(g))
+                           and all(type(i) is int and i in cards.get(hid, ()) for i in g)
+                           and len(set(g)) == len(g))
+            placed = hid in cards and (cpu or valid_cards)
+            row = {"p": p, "n": n, "lane": names.get((slot, v["root"], v["queue"])),
+                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True}
+            if not placed and count is not None:
+                row["gpu_n"] = count
+            out.setdefault(hid if placed else slot, []).append(row)

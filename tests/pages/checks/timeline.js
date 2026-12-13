@@ -587,4 +587,50 @@ module.exports = function register(ctx) {
     run(C, "TL.d = null; TL.lk = null; drawTimeline()");
     ok(run(C, "TL.pb.k") === 0 && el(C, "tlkey").innerHTML === key0, "松手后图例应与静止/拖动帧一致");
   });
+  t("timeline", "#1081 总览共享清单时间线（管理员）：物理行池预计、池待领泳道、池筛选显隐、去重队列数与 stuck 提示", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    const viewHtml = el(C, "view").innerHTML;
+    const svg = el(C, "tlbox").innerHTML;
+    const key = el(C, "tlkey").innerHTML;
+    const stuck = el(C, "tlstuck").innerHTML;
+    has(viewHtml, "队列 2 条", "多机共享清单去重后标题栏应计为队列 2 条（非 0 条或翻倍）");
+    has(svg, "pool_host_plan", "物理主机行应渲染 pool_plan 未来块");
+    has(svg, "算力池预计落机", "物理主机行 pool_plan 块 tooltip 应注明算力池预计落机");
+    has(svg, 'stroke-dasharray="3 2"', "pool_plan 块应使用虚线边框区分");
+    has(svg, "池待领", "非空池应追加「<池名> · 池待领」泳道");
+    has(svg, "pool_wait_2g", "池待领行应展示 2 卡任务");
+    has(svg, "2 卡", "池待领行 gpu_n=2 应注明 2 卡");
+    has(svg, "纯 CPU", "池待领行 gpu_n=0 应注明纯 CPU");
+    has(svg, "卡位待定", "池待领行无 gpu_n 应注明卡位待定");
+    ok(!svg.includes("pool CPU"), "池待领行 g=[] 绝不能误判为物理机 CPU 行");
+    has(key, "池预计", "视野内含 pool_plan 时图例应出现「池预计」");
+    has(stuck, "缺少估时", "时间线区应露出受阻车道原因");
+    has(stuck, "等待依赖任务", "时间线区应露出池等待项受阻原因");
+    ok(!/NaN|undefined|null/.test(viewHtml + svg + stuck), "管理员视图不应出现 NaN/undefined/null");
+    // 池筛选切到「其他主机」时池待领行跟随隐藏；切到该池或「全部」重新显示
+    run(C, `TL_POOL = "__other__"; drawTimeline()`);
+    ok(!el(C, "tlbox").innerHTML.includes("池待领"), "切到非池筛选时池待领泳道应跟随隐藏");
+    run(C, `TL_POOL = "shared"; drawTimeline()`);
+    has(el(C, "tlbox").innerHTML, "池待领", "切到对应池筛选时池待领泳道应显示");
+    run(C, `TL_POOL = ""; drawTimeline()`);
+    has(el(C, "tlbox").innerHTML, "池待领", "切回全部时池待领泳道应重新显示");
+  });
+  t("timeline", "#1081 总览共享清单时间线（普通用户）：他人匿名斜纹虚线、队列数口径与零隐私泄露", () => {
+    const D0 = clone(J("overview_pool_timeline_user.json"));
+    const C = ovCtx(D0, RR, "#/");
+    run(C, 'ME = {name: "amy", role: "user"}; render(true); drawTimeline()');
+    const viewHtml = el(C, "view").innerHTML;
+    const svg = el(C, "tlbox").innerHTML;
+    const stuck = el(C, "tlstuck").innerHTML;
+    has(viewHtml, "队列 2 条", "普通用户 shared_lists 为空但 pool.queue.lists=2 时仍应显示队列 2 条");
+    has(svg, "池待领", "普通用户所属池非空时应显示池待领泳道");
+    has(svg, "pool_wait_2g", "普通用户本人池预计块应保留明细");
+    has(svg, "他人占用", "普通用户视角他人池预计块应显示为他人占用");
+    has(svg, 'fill="url(#hatch)"', "普通用户视角他人池预计块应使用斜纹匿名样式");
+    ok(!svg.includes("SECRET_OTHER_STUCK") && !stuck.includes("SECRET_OTHER_STUCK") && !viewHtml.includes("SECRET_OTHER_STUCK"),
+       "普通用户视角绝不能泄露他人匿名 stuck 原因");
+    ok(!/NaN|undefined|null/.test(viewHtml + svg + stuck), "普通用户视图不应出现 NaN/undefined/null");
+  });
 };

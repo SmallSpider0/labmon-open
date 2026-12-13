@@ -386,11 +386,17 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .tl-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 6px; }
 .tl-ctl:empty { display: none; }
 .tl-ctl .seg { margin-left: 0; }
+.tl-stuck { display: flex; align-items: baseline; gap: 5px; margin: 0 0 6px; padding: 4px 8px; border-radius: 6px;
+            background: color-mix(in srgb, var(--warn) 10%, transparent); border-left: 2px solid var(--warn);
+            color: var(--warn); font-size: 12px; line-height: 1.45; }
+.tl-stuck:empty { display: none; }
+.tl-stuck-ico { flex: none; }
 #tllegend { margin: -2px 0 2px; }
 #tlbox .tl-hbg { fill: transparent; transition: fill .12s ease; }
 #tlbox .tl-hgrp.alt .tl-hbg { fill: var(--tl-alt); }
 #tlbox .tl-hind { fill: var(--tl-ind); transition: fill .12s ease, opacity .12s ease; }
 #tlbox .tl-hgrp.off .tl-hind { opacity: .45; }
+#tlbox .tl-hgrp.pool-wait .tl-hind { fill: var(--accent); opacity: .65; }
 #tlbox text.tl-lbl { font-size: 10.5px; }
 #tlbox .tl-hn { fill: var(--fg); font-weight: 600; }
 #tlbox .tl-hn-sub { fill: var(--muted); font-weight: 500; opacity: .78; }

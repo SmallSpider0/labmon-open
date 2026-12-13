@@ -1842,13 +1842,14 @@ function tlShow(box, rows, o = {}) {
   return seen;
 }
 const tlSw = (svg, w = 22) => `<svg width="${w}" height="12" viewBox="0 0 ${w} 12">${svg}</svg>`;     // 图例里的小样例
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / failed；hold 占位任务画斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed；hold 占位或匿名池预计画斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
 function jobBar(st, hold, x, y, w, h, c, frac, a = "") {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
-    stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" ? "3 2" : "none"}" ${a}/>`;
+    stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
   if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".28"/>
     <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>
     <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="1.3" ${a}/>`;
+  if (st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".14" stroke="${c}" stroke-opacity=".8" stroke-dasharray="3 2" ${a}/>`;
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${st === "queued" ? .2 : .85}" ${st === "queued" ? `stroke="${c}" stroke-opacity=".55"` : ""} ${a}/>`;
 }
 // 重叠的条分到几道（先开始的先占道；同起点按结束时间与名字稳定排序），各条写上道号 k；返回道数。按全部任务调用，道号不随视图平移跳动（#143）
@@ -1906,8 +1907,13 @@ function tlMoreBar(xa, y, w, h, lines) {
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
 const OCC_BAR = {done: "done", failed: "failed", stop: "failed", run: "running", plan: "queued"};
 const OCC_ST = {done: "完成", failed: "失败", stop: "停下重排", run: "在跑（预计结束）", plan: "预计（推演）"};
-// 临时主机准备阶段的在跑条（ph，#576）：结束只画到现在，悬停写阶段，不写“预计结束”
-const occState = x => { const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null; return ph && ph.key !== "running" ? `在跑 · ${ph.label}（暂不推演结束，画到现在）` : OCC_ST[x.st]; };
+// 临时主机准备阶段的在跑条（ph，#576）：结束只画到现在，悬停写阶段，不写“预计结束”；共享清单推演块（pool_plan）注明算力池预计落机
+const occState = x => {
+  const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null;
+  if (ph && ph.key !== "running") return `在跑 · ${ph.label}（暂不推演结束，画到现在）`;
+  if (x.st === "plan" && x.pool_plan) return "算力池预计落机";
+  return OCC_ST[x.st];
+};
 // 名字列表去重截断（超过上限只保留前 max 项并标注总数，afterText 与等待原因共用）
 function clipNames(names, max = 3, unit = "个前置") {
   const uniq = [...new Set(names.filter(Boolean))];
@@ -1995,15 +2001,19 @@ const occItems = (c, pre = "") => [
   ["occ_done", pre + "已跑", tlSw(jobBar("done", false, 0, 1, 22, 10, c))],
   ["occ_run", pre + "在跑", tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45)), pre + "在跑（填色到现在，右端是预计结束）"],
   ["occ_plan", pre + "排队", tlSw(jobBar("queued", false, 0, 1, 22, 10, c)), pre + "排队（worker 按放行规则推演，同机各项目一起排）"],
+  ["occ_pool_plan", pre + "池预计", tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, c)), pre + "池预计（共享清单推演的预计排队时段，落机或卡位可能随认领变化）"],
   ["occ_failed", pre + "失败", tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
   ["occ_stop", pre + "停下重排", tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--warn)"))]];
 function occBars(items, y, h, c, o) {
   const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
   const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
   const drawOne = (x, k) => {
-    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(x.t1) - xa - 1), yy = y + pad / 2 + k * th, st = OCC_BAR[x.st] || "done";
-    if (c.vwin(x.t0, x.t1)) c.seen.add("occ_" + x.st);
-    let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
+    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(x.t1) - xa - 1), yy = y + pad / 2 + k * th;
+    const isPoolPlan = x.st === "plan" && !!x.pool_plan;
+    const isOther = !!(x.other || !x.p);
+    const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
+    if (c.vwin(x.t0, x.t1)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+    let r = jobBar(st, isPoolPlan && isOther, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
       st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)));
     if (w > 56 && th >= 11.5) r += `<text x="${xa + 4}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - 8, o.pre ? o.pre(x) : true))}</text>`;
     return r;

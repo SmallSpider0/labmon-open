@@ -44,7 +44,7 @@ from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, is_hold, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -2841,7 +2841,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
 
 
 def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
-              keep_others: bool | set[str] | frozenset[str] = False) -> dict:
+              keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None) -> dict:
     """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
       将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
@@ -2866,7 +2866,7 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
                 if st not in ("run", "plan") and t1 is not None:
                     if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and t1 >= since):
                         continue
-            if keep_this:
+            if keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
                 cleaned.append(dict(r))
             elif r.get("p") in own:
                 cleaned.append({**r, "after": _clean_after(r["after"], own)} if r.get("after") else r)
@@ -2879,6 +2879,8 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
                     "t1": r.get("t1"),
                     "g": list(r.get("g") or []),
                     "st": r.get("st"),
+                    **({"pool_plan": True} if r.get("pool_plan") else {}),
+                    **({"gpu_n": r["gpu_n"]} if r.get("pool_plan") and type(r.get("gpu_n")) is int else {}),
                     "other": True,
                 })
         out[hid] = cleaned
@@ -3069,7 +3071,7 @@ def _admin_private_projects(snap: dict | None, own_projects: set[str], detail_ho
             continue
         target = pub_projs if str(hid) in detail_hosts else priv_projs
         for r in rows:
-            if isinstance(r, dict) and r.get("p"):
+            if isinstance(r, dict) and not r.get("pool_plan") and r.get("p"):
                 target.add(str(r["p"]))
     for x in snap.get("regs") or []:
         if not isinstance(x, dict):
@@ -3312,6 +3314,18 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
     return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
 
 
+def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None):
+    """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
+    raw = snap.get("occ")
+    if not isinstance(raw, dict):
+        return {}
+    slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
+             if is_pool_id(p.get("host_id")) and (detail is not None or p.get("id") in (pools or ()))}
+    visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
+    return clean_occ(visible, own, since=since, keep_others=detail | slots if detail is not None else False,
+                     exclude_projs=exclude)
+
+
 def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None) -> dict:
     """总览时间线占用按需投影（GET /api/overview/occ.json?days=N，#528/#550）：
     days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影（管理员仅对公共/算力池/本人主机保留他人项目明细，他人个人共享机与普通用户脱敏）。"""
@@ -3326,10 +3340,18 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     if not snap:
         return {"occ": {}, "days": days_out, "generated": None}
     own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
-    raw_occ = snap.get("occ")
-    keep_others: bool | set[str] = _admin_detail_hosts(who, snap, vis_hosts) if who.role == "admin" else False
-    cleaned = clean_occ({k: v for k, v in raw_occ.items() if str(k) in occ_hosts}, own_projs,
-                        since=_occ_since(snap, d), keep_others=keep_others) if isinstance(raw_occ, dict) else {}
+    since = _occ_since(snap, d)
+    if who.role == "admin":
+        detail = _admin_detail_hosts(who, snap, vis_hosts)
+        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, detail=detail,
+                                exclude=_admin_private_projects(snap, own_projs, detail))
+    else:
+        from . import pool as PO
+        try:
+            pools = PO.user_pools(who) if snap.get("pool") else {}
+        except ConfigError:
+            pools = {}
+        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, pools=pools)
     return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
 
 
@@ -3457,8 +3479,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     raw_detail_occ: dict | None = None
     if isinstance(snap.get("occ"), dict):
         raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts}
-        out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs,
-                               since=occ_since, keep_others=detail_hosts)
+        out["occ"] = _overview_occ(snap, adm_projs, vis_hosts, occ_since, detail=detail_hosts, exclude=exclude_projs)
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
             _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
@@ -3468,7 +3489,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
                                     exclude_projs=exclude_projs)
     if "pool" in snap:
         out["pool"] = pool_view
-    vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ)
+    vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ) - exclude_projs
     if isinstance(snap.get("colors"), dict):
         out["colors"] = {k: v for k, v in snap["colors"].items() if k in vis_projs}
     out["proj_meta"] = _admin_proj_meta(snap, vis_projs)
@@ -3550,7 +3571,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]
     occ = snap.get("occ")
     if isinstance(occ, dict):
-        out["occ"] = clean_occ({k: v for k, v in occ.items() if str(k) in acc.hosts}, acc.projects, since=occ_since)
+        out["occ"] = _overview_occ(snap, acc.projects, acc.hosts, occ_since, pools=my_pool_ids)
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
             _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])

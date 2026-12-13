@@ -47,7 +47,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "scale": ("overview_scale", "project_scale", "records", "project_events"),     # #650：时间线性能基准（40 台 × 8 卡约 2.4 万条占用、项目页 40 条车道）
          "lite": ("overview_lite", "project", "records", "project_events"),     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
          "profiles": ("overview_profiles", "project", "records", "project_events"),     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
-         "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events")}     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
+         "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events"),     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
+         "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events")}     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来

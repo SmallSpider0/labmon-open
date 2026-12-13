@@ -305,7 +305,7 @@ html { scroll-behavior: smooth; }
   </figure>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心蓝块为已完成，青色块为运行中，红竖线为现在时刻，淡蓝块为推演排队，琥珀斜纹为外部或占位，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心蓝块为已完成，青色块为运行中，红竖线为现在时刻，淡蓝实线块为单机排队，淡蓝虚线块为共享清单池预计，琥珀斜纹为外部或占位，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
         <defs>
           <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="6" height="6" class="f-oth2"/><line x1="0" y1="0" x2="0" y2="6" class="s-oth"/>
@@ -321,8 +321,10 @@ html { scroll-behavior: smooth; }
         <line class="now" x1="252" y1="22" x2="252" y2="82"/>
         <text class="lbl-b" x="240" y="16">现在</text>
 
-        <rect class="f-lab2" x="324" y="38" width="154" height="28" rx="4"/>
-        <text x="366" y="56">推演排队</text>
+        <rect class="f-lab2" x="324" y="38" width="74" height="28" rx="4"/>
+        <text x="348" y="56">排队</text>
+        <rect class="f-lab2" x="404" y="38" width="74" height="28" rx="4" stroke="var(--lab)" stroke-dasharray="3 2"/>
+        <text x="422" y="56">池预计</text>
 
         <rect fill="url(#qhat)" stroke="var(--oth)" stroke-width="1" x="488" y="38" width="122" height="28" rx="4"/>
         <text x="514" y="56">占位/外部</text>
@@ -337,11 +339,11 @@ html { scroll-behavior: smooth; }
 
         <text class="s" x="28" y="102">实心 = 已跑完</text>
         <text class="s" x="164" y="102">青色 = 正在跑</text>
-        <text class="s" x="324" y="102">淡色 = 预计何时排到</text>
+        <text class="s" x="324" y="102">淡色 = 排队，虚线 = 池预计</text>
         <text class="s" x="488" y="102">斜纹 = 占位或外部任务</text>
       </svg>
     </div>
-    <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、排队中以及到期红线。</figcaption>
+    <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、单机排队、虚线池预计以及到期红线。</figcaption>
   </figure>
 </section>
 
