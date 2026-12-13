@@ -19,7 +19,7 @@
    - 登录后在首页 4 步上手卡点「复制给 AI 开始上手」，或进入「我的 → 账号与安装」点「复制给 AI 的上手指令」，粘贴给 AI 编码助手（Claude Code、Codex、Antigravity 等）。
    - AI 会按当前操作系统装好 `labmon` 与配套 skill，停下来提示你本人在终端运行 `labmon login` 登录（命令行会自己建令牌，不用去「令牌」页新建）。
    - **AI 交互式安全配本机 SSH（仅当管理员开启「配本机 SSH」且账号下有实验室 SSH 主机时自动附带）**：AI 会先查推荐别名或本机现有 SSH 配置是否已能免密连通（若已有可用别名/连接方式则直接沿用并跳过私钥配置）；未配置时只向你询问管理员私下发来的固定 SSH 私钥文件在本机的保存路径（**红线：绝不生成新密钥，严禁粘贴私钥内容，也严禁让 AI 读取或打印私钥文件内容**），保留已有私钥原路径（绝不移动 `~/.ssh/` 下已有密钥，仅下载/临时目录中的专用固定私钥才移入 `~/.ssh/`），按当前操作系统设权（macOS/Linux 用 `chmod 700/600`；原生 Windows PowerShell 用 `icacls` 去继承且仅本人只读）、写入 `~/.ssh/config`（macOS/Linux 开启 `ControlMaster` 复用；原生 Windows 严禁写 `ControlMaster`/`ControlPath`/`ControlPersist`），最后跑 `ssh <别名> "echo ok"` 验通（若服务器续租换容器报 HostKey 变更，顺手用 `ssh-keygen -R` 清理旧指纹）。若管理员设为「不要（已配好）」，提示词会省略配 SSH 步骤，直接沿用本机已配好的 SSH 连接。
-   - 最后 AI 按 [skills/lab-experiments/SKILL.md](../skills/lab-experiments/SKILL.md) 接入当前项目。
+   - 一篇论文 / 一个研究课题对应一个项目。AI 按 [lab-experiments Skill](../skills/lab-experiments/SKILL.md#首次使用与接入项目) 先查已有项目，同课题后续实验直接加到原项目。
 3. **不用 AI 时手动安装与配 SSH**：在「我的 → 账号与安装」选操作系统，复制一键安装命令到终端运行（配置了双入口时会自动补齐 `--public-url` / `-PublicUrl`；内网自签 HTTPS 时先点击前置的「下载内网 CA 证书（ca.crt）」按钮，再运行下方已带 `--ca-file` / `-CaFile` 的现成命令；仅当管理员开启「配本机 SSH」且账号下有实验室 SSH 主机时，可展开「手动配置 SSH 命令（不用 AI 时展开）」一键复制对应平台的固定私钥设权与 `~/.ssh/config` 命令；没有 GitHub 的环境展开「无 GitHub / 离线环境备用」，macOS / Linux 用离线脚本 `labmon-install.sh`，Windows 用本地 `powershell -ExecutionPolicy Bypass -File .\install.ps1 ...`）；装完运行 `labmon login`，后续新装 AI 客户端（含 Cursor）运行 `labmon skill sync`。
 4. **配置手机推送（可选）**：进入「我的 → 推送」，点击「设置推送」：
    - **Bark（iOS）**：在 App Store 下载 Bark App，打开后只填推送地址域名后的那段设备 key（不要填整条链接）；可选填 16 / 24 / 32 位 AES 加密密钥（需与 App「推送加密」一致）。
@@ -41,11 +41,11 @@
 看板「复制给 AI 的上手指令」按钮复制的正是下面这段文本（`overview_js/account.js` 的 `aiOnboardPrompt`，不含任何口令、设置码或令牌；内网入口还会提一句按需配置本地 CA 公钥证书）：
 
 ```text
-请帮我在这台电脑上安装 labmon，并用它接入当前项目（看板地址：<你的看板地址>）：
+请帮我在这台电脑上安装 labmon，并用它接入当前课题（看板地址：<你的看板地址>）：
 
 1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。
 2. 停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何 SSH 私钥内容，我也不会把私钥内容发给你。
-3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）。向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。
+3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前课题。一篇论文 / 一个研究课题对应一个项目。不要每个实验单独建项目。请先确认我是否已有同课题项目，已有就直接用 `--project <已有id>` 复用。代码怎么上传、任务交到哪里都以 skill 为准；上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）。向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。
 4. 以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。
 ```
 

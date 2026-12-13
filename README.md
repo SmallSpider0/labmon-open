@@ -80,7 +80,7 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 ## 用法
 
 主机写在用户级主机清单 `~/.config/labmon/hosts.toml`（各项目共用，示例见 [examples/hosts.toml](examples/hosts.toml)；环境变量 `LABMON_HOSTS` 可改路径）。
-项目里放一份 `monitor.toml`（逐项说明见 [examples/monitor.toml](examples/monitor.toml)）；项目页的车道按 `labmon worker add --project <id>` 的登记生成，`[[queues]]` 可选（写了的 `host` 直接写主机 id，登记过的以登记为准）；项目特有的主机设置写在 `[[hosts]] id = "…"` 下，与主机清单合并：标量字段由项目覆盖，`mounts` 按 `path`、`checks` 按 `id` 合并（同 id 的检查字段覆盖、`detail` 拼接）。也可以照旧把主机写全在 `monitor.toml` 里。
+一篇论文 / 一个研究课题建一个项目，同课题的实验追加到原项目。课题代码根目录放一份 `monitor.toml`（逐项说明见 [examples/monitor.toml](examples/monitor.toml)）；项目页的车道按 `labmon worker add --project <id>` 的登记生成，`[[queues]]` 可选（写了的 `host` 直接写主机 id，登记过的以登记为准）；项目特有的主机设置写在 `[[hosts]] id = "…"` 下，与主机清单合并：标量字段由项目覆盖，`mounts` 按 `path`、`checks` 按 `id` 合并（同 id 的检查字段覆盖、`detail` 拼接）。也可以照旧把主机写全在 `monitor.toml` 里。
 
 ```bash
 labmon update                           # 从看板下载当前版本并更新命令行

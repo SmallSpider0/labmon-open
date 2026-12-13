@@ -7,6 +7,9 @@ const ONBOARD = {
   account: "看板网址、登录名和一次性设置码（设置码不是登录口令，24 小时有效、用一次作废，需先在登录页「用设置码激活」设个人口令）",
   hosts: "给你开通能用的服务器，或把你加入共有算力池",
   ssh: "上传代码用的 SSH 登录（尚未配好本机 SSH 时，由管理员开启「配本机 SSH」并私下发固定私钥；已配好本机 SSH 的直接沿用即可）",
+  projectRule: "一篇论文 / 一个研究课题对应一个项目。",
+  projectReuse: "同课题的新实验直接追加到原项目。",
+  projectGroups: "用 main_、abl_ 等任务名前缀，看板默认按前缀分计划项。",
   ai: [
     "在首页点「复制给 AI 开始上手」，或去「我的账号 → 账号与安装」复制上手指令，交给 AI 安装 labmon 和 skill",
     "AI 提示时，本人在终端运行 labmon login 登录",
@@ -43,11 +46,12 @@ const HELP_SECTIONS = [
     intro: "你和 AI 管代码与数据，labmon 管排队、分卡和盯进度。",
     blocks: [
       {h: "1. 准备账号和算力", items: [ONBOARD.account, ONBOARD.hosts, ONBOARD.ssh]},
-      {h: "2. 让 AI 帮接项目", items: [...ONBOARD.ai, ONBOARD.never, ONBOARD.manual]},
+      {h: "2. 让 AI 帮接项目", items: [...ONBOARD.ai, ONBOARD.projectRule + ONBOARD.projectReuse, ONBOARD.never, ONBOARD.manual]},
       {
         h: "3. 看进度与加项目",
         items: [
-          "在总览看告警，点项目看时间线。点「+ 新项目」可复制接入指令给 AI。",
+          "在总览看告警，点项目看时间线。新课题可点「+ 新项目」复制接入指令。",
+          ONBOARD.projectGroups,
           "用「主机 → + 接入主机」添加电脑或外部机，点主机卡看「这台能做什么」。",
         ],
       },
@@ -376,6 +380,7 @@ const HELP_TIPS = {
     title: "怎样让 AI 帮忙接入",
     def: "复制指令交给 AI，本人按提示在终端运行 labmon login。",
     pts: [
+      "按论文或课题建一个项目，同课题新实验直接追加到原项目。",
       "口令、设置码、令牌和私钥内容别贴给 AI。配 SSH 只提供私钥文件路径。",
     ],
     sec: "quickstart",

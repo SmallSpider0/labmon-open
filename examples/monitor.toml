@@ -2,8 +2,8 @@
 # 写好后 labmon check -c monitor.toml 校验，labmon project push -c monitor.toml 登记到看板上（之后看板上那份为准，这份是工作副本，
 # labmon wait 每轮同步；见 docs/workbench.md「项目登记与配置」）。
 
-title = "我的实验监控"          # 页面标题
-id = "myexp"                   # 项目 id：看板地址 /p/<id>/，也是 worker add --project 与 pause/focus 用的名字；各项目不同；字母、数字与 _ . -，登记后改不了
+title = "示例论文课题"           # 页面标题
+id = "demo-paper"              # 一篇论文 / 一个研究课题一个 id；用于 /p/<id>/、--project、pause/focus；字母、数字与 _ . -，登记后改不了
                                # 输出目录固定在看板的登记目录里（~/.local/state/labmon/projects/<id>/out/），out_dir 不再生效
 interval = 120                 # 看板服务（serve）的采集间隔（秒）
 refresh = 60                   # 页面自刷新间隔（秒）
@@ -47,7 +47,7 @@ id = "main"                    # 必填，唯一；命令与记录里用它，�
 # label = "训练方"             # 可选的用途：只写实验之外的角色，最多 4 个字，显示成“车道 1 训练方”；不写实验名、主机名
 host = "gpu1"                  # 缺省取第一台主机；这条清单登记在别的主机上时以登记为准
 type = "gpu_queue"             # 目前支持 gpu_queue（文件标记式队列，见 docs/worker.md「清单与状态」）
-root = "/data/me/proj"         # 必填：队列的工作目录
+root = "/data/demo/projects/demo-paper"  # 必填：队列的工作目录
 jobs = "jobs/main.txt"         # 必填：任务清单（相对 root）；同名 .env 可给出 QUEUE_STATE / QUEUE_LOGS
 # state = "results/_queue"     # .env 里没写时的状态目录（相对 root）
 # logs = "results/_logs"       # .env 里没写时的日志目录
@@ -60,7 +60,7 @@ jobs = "jobs/main.txt"         # 必填：任务清单（相对 root）；同名
 [[queues]]
 id = "auto"
 host = "gpu1"
-root = "/data/me/proj_*"       # 每轮实验一个目录也能跟上；匹配到多个目录时清单名前加目录名
+root = "/data/demo/projects/demo-paper/legacy-*"  # 发现同课题子目录内的旧清单；匹配多个目录时清单名前加目录名
 jobs = "jobs/*.txt"             # 自动发现的车道排在显式登记的后面编号，悬停显示清单名
 # hide_done_hours = 24         # 没有在跑与排队的任务、队列进程不在且这么久没有活动（日志、锁、完成标记）就不再显示；不写取顶层的
 

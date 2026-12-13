@@ -567,6 +567,7 @@ function setupGuideText(name, base, opts = {}) {
       `3. 安全提醒：${ONBOARD.never}`,
     );
   }
+  lines.push(`4. ${ONBOARD.projectRule}不要每个实验单独建项目。`);
   return lines.join("\n");
 }
 // 只显示这一次的令牌原文、设置码：复制、知道了；设置码面板附精简「复制接入指引」（#822、#861、#865）
@@ -1036,14 +1037,15 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
     ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
   const kind = opts?.kind || "setup";
+  const projectScope = ONBOARD.projectRule + "不要每个实验单独建项目。请先确认我是否已有同课题项目，已有就直接用 `--project <已有id>` 复用。";
 
   if (kind === "project") {
     return [
-      `请帮我把当前目录的科研项目接入 labmon 看板${urlPart}：`,
+      `请帮我把当前课题接入 labmon 看板${urlPart}：`,
       "",
       "1. 检查客户端：确认本机已安装并登录 `labmon`（未安装先装好并提示我本人运行 `labmon login`，绝不要向我索要口令、设置码、令牌或私钥）；读已安装的 `lab-experiments` skill（SKILL.md）。",
-      `2. 查看可用算力：运行 \`labmon host list\` 查看我可用的服务器、共有算力池与个人主机，按项目需求与我确认目标算力及目录位置。${AI_QA_TOOL_HINT}`,
-      "3. 登记项目：按 skill 为当前项目生成并同步配置与任务清单（由命令行登记到看板，不在网页手动建项目），随后运行 `labmon check` 校验配置、主机与盘路径无误。",
+      `2. 核对项目与算力：${projectScope}运行 \`labmon host list\` 查看我可用的服务器、共有算力池与个人主机，按项目需求与我确认目标算力及目录位置。${AI_QA_TOOL_HINT}`,
+      "3. 首次登记：课题尚未登记时，按 skill 生成配置，运行 `labmon check` 校验，再由命令行登记到看板，不在网页手动建项目。",
       "4. 规范跑实验：后续实验全部按 skill 经 labmon 排队并用 `labmon wait` 盯进度，不再绕过 labmon 直接上卡。",
     ].join("\n");
   }
@@ -1096,11 +1098,11 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     );
   }
   steps.push(
-    `接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}${AI_QA_TOOL_HINT}`,
+    `接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前课题。${projectScope}代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}${AI_QA_TOOL_HINT}`,
     "以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。",
   );
   return [
-    `请帮我在这台电脑上安装 labmon，并用它接入当前项目${urlPart}：`,
+    `请帮我在这台电脑上安装 labmon，并用它接入当前课题${urlPart}：`,
     "",
     ...steps.map((s, i) => `${i + 1}. ${s}`),
   ].join("\n");
@@ -2176,17 +2178,16 @@ function newProjectDrawer() {
   const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
   const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "project", hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
   const steps = `<ol class="onboard-list sm">
-    <li>在本地项目代码根目录打开 AI 编码助手（如 Claude Code、Codex），粘贴上方提示词。</li>
-    <li>AI 会按 <code>lab-experiments</code> skill 查看可用算力、生成 <code>monitor.toml</code> 并经命令行登记到看板。</li>
+    <li>AI 会先查同课题是否已登记，再按 <code>lab-experiments</code> skill 复用项目或登记新项目。</li>
     <li>登记完成后项目会自动出现在总览与侧边栏，无需在网页手动填写表单。</li>
   </ol>`;
   const manual = `<details class="dfold" style="margin-top:8px"><summary class="sm mut">不用 AI，手动在项目目录命令行登记</summary>
-    <div class="sm mut" style="margin-top:6px;line-height:1.6">按顺序执行：<code>labmon host list</code> 查看可用算力 → <code>labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;</code> 初始化远端项目目录 → 在本地项目根目录编写 <code>monitor.toml</code> → <code>labmon check -c monitor.toml</code> 校验 → <code>labmon project push -c monitor.toml</code> 正式登记到看板。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
-  return dHead(`<span class="fav">${icon("plus")}</span>`, "新项目", "由 AI 助手在项目目录按 skill 登记，不从网页直接创建项目")
+    <div class="sm mut" style="margin-top:6px;line-height:1.6">先确认看板上还没有同课题项目，再按顺序执行：<code>labmon host list</code> 查看可用算力 → <code>labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;</code> 初始化远端项目目录 → 在本地项目根目录编写 <code>monitor.toml</code> → <code>labmon check -c monitor.toml</code> 校验 → <code>labmon project push -c monitor.toml</code> 正式登记到看板。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
+  return dHead(`<span class="fav">${icon("plus")}</span>`, "新项目", ONBOARD.projectRule + ONBOARD.projectReuse)
     + `<div class="db">${dSec("让 AI 帮你登记新项目（推荐）", aiPromptBox({
         prompt,
         copyLabel: "复制给 AI 的登记项目提示词",
-        desc: "在你的实验代码仓库里发给 AI 助手，它会自动完成项目登记与校验。",
+        desc: "在课题 / 论文代码根目录打开 AI 编码助手，粘贴这段提示词。",
         previewOpen: true,
         extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">快速上手</a>`,
       }) + steps + manual, `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`)}</div>`
