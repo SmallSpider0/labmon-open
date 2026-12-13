@@ -2263,7 +2263,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
                                  cuse=cuse, contended=contended,
                                  active_runs=self.active_gpu_runs(now, pol),
-                                 ram_snap=_cur_ram_snap, live_peaks=live_ram)
+                                 ram_snap=_cur_ram_snap, live_peaks=live_ram, holds=self.excl_hold)
             pool_holds = []
             seen_ph = set()
             for r, why, pos in admit_out:

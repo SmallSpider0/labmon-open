@@ -2732,5 +2732,108 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
         self.assertLessEqual(peak, 64.0 + 1e-6)
 
 
+class SimulateExclHoldBarrierTest(SmallTest):
+    """单机 simulate 跨事件形成独占预约后，防饿死反超、双独占重叠、整机与纯 CPU 屏障、离开并行窗口清旧预约等回归。"""
+
+    def setUp(self):
+        self.m = load_worker({})
+        self.now = 1_000_000.0
+
+    def _job(self, name, **kw):
+        return dict({"name": name, "ngpu": 1, "vram": 10.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+                     "excl": None, "tag": None, "dur": 30.0, "hold": False, "cpus": 1.0, "cpu_src": "缺省 1 核",
+                     "cards": 0.25}, **kw)
+
+    def _snap(self, n_cards=1, jobs=(), **kw):
+        cards = [{"i": i, "uuid": f"GPU-{i}", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}
+                 for i in range(n_cards)]
+        return dict({"cards": cards, "ngpus": n_cards, "limit": 128.0, "room": 120.0, "margin": 8.0,
+                     "cpu_cap": 16.0, "cpu_room": 16.0, "jobs": list(jobs), "ext": [], "gp": [], "cpu": None,
+                     "holds": {}, "gholds": {}, "gfirst": {}, "tags": {}, "owner": set(), "who": "外部",
+                     "kept": False, "cut": None, "brief": False}, **kw)
+
+    def _ran(self, key, name, dur_min, gpus=("GPU-0",), **kw):
+        return dict({"key": key, "lane": key, "project": "pr", "name": name, "t0": self.now - 60.0,
+                     "t1": self.now + dur_min * 60.0, "gpus": list(gpus), "vram": {u: 8192.0 for u in gpus},
+                     "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False, "ngpu": len(gpus),
+                     "use": {}, "cards": 0.25 * len(gpus)}, **kw)
+
+    def _q(self, key, project, jobs, wait_s=0.0, par=1):
+        return {"key": key, "kind": "queue", "project": project, "allowed": None, "par": par,
+                "since": self.now - wait_s, "jobs": jobs}
+
+    def test_simulate_exclusive_hold_starve_overtake(self):
+        """t=0 在跑任务 10m 结束，独占 E 先留卡，共享 B 在 t=10m 达 4h 防饿死门槛反超：B 须在 10m 启动、E 在 50m 启动且无卡死。"""
+        pol = dict(self.m.POLICY, own={"pr": "ur", "pe": "ue", "pb": "ub"})
+        use = {"pr": 0.0, "pe": 0.0, "pb": 20.0}
+        run = [self._ran("qr", "r0", 10.0)]
+        qs = [
+            self._q("qe", "pe", [self._job("e1", excl="gpu", dur=30.0)], wait_s=60.0),
+            self._q("qb", "pb", [self._job("b1", excl=None, dur=40.0)], wait_s=14300.0),
+        ]
+        for with_cuse in (False, True):
+            kw = {"cuse": dict(use)} if with_cuse else {}
+            out, stuck = self.m.simulate(self.now, self._snap(1, run), qs, set(), pol=pol, use=dict(use), **kw)
+            by = {e["name"]: round((e["t0"] - self.now) / 60.0, 2) for e in out}
+            self.assertEqual(stuck, {}, f"with_cuse={with_cuse}")
+            self.assertEqual(by, {"b1": 10.0, "e1": 50.0}, f"with_cuse={with_cuse}")
+
+    def test_simulate_two_exclusives_overlapping_reservations(self):
+        """未满 cap 的两独占任务在合法回填窗内形成重叠预约：全部 4 种独占组合（单卡/双卡）均须在 10m 与 40m 顺序排完。"""
+        pol = dict(self.m.POLICY, own={"pr": "ur", "p1": "u1", "p2": "u2"})
+        use = {"pr": 0.0, "p1": 1.0, "p2": 5.0}
+        for n_cards in (1, 2):
+            for ex1, ex2 in (("gpu", "gpu"), ("gpu", "host"), ("host", "gpu"), ("host", "host")):
+                run = [self._ran("qr", "r0", 10.0, gpus=tuple(f"GPU-{i}" for i in range(n_cards)))]
+                qs = [
+                    self._q("q1", "p1", [self._job("e1", ngpu=n_cards, excl=ex1, dur=30.0)], wait_s=120.0),
+                    self._q("q2", "p2", [self._job("e2", ngpu=n_cards, excl=ex2, dur=5.0)], wait_s=60.0),
+                ]
+                out, stuck = self.m.simulate(self.now, self._snap(n_cards, run), qs, set(), pol=pol, use=dict(use))
+                by = {e["name"]: round((e["t0"] - self.now) / 60.0, 2) for e in out}
+                self.assertEqual(stuck, {}, f"n={n_cards} {ex1}/{ex2}")
+                self.assertEqual(by, {"e1": 10.0, "e2": 40.0}, f"n={n_cards} {ex1}/{ex2}")
+
+    def test_simulate_host_hold_cpu_barrier_progress(self):
+        """单机推演中整机独占先留机，纯 CPU 等满 cap 反超并在任务结束后不死锁启动。"""
+        pol = dict(self.m.POLICY, own={"pr": "ur", "pe": "ue", "pc": "uc"})
+        use = {"pr": 0.0, "pe": 0.0, "pc": 10.0}
+        run = [self._ran("qr", "r0", 10.0)]
+        qs = [
+            self._q("qe", "pe", [self._job("eh", excl="host", dur=30.0)], wait_s=60.0),
+            self._q("qc", "pc", [self._job("c1", ngpu=0, vram=0.0, cpus=2.0, cards=0.0, dur=20.0)], wait_s=14300.0),
+        ]
+        out, stuck = self.m.simulate(self.now, self._snap(1, run), qs, set(), pol=pol, use=dict(use))
+        by = {e["name"]: round((e["t0"] - self.now) / 60.0, 2) for e in out}
+        self.assertEqual(stuck, {})
+        self.assertEqual(by["c1"], 10.0)
+        self.assertEqual(by["eh"], 30.0)
+
+    def test_simulate_drops_hold_outside_parallel_window_and_reuse(self):
+        """离开候选窗口的旧预约在 _tick 清理，且 RESERVE_REUSE 开关与未知时长下均无死锁且一致。"""
+        pol = dict(self.m.POLICY, own={"pr": "ur", "pe": "ue", "pb": "ub"})
+        use = {"pr": 0.0, "pe": 0.0, "pb": 20.0}
+        run = [self._ran("qr", "r0", 10.0)]
+        # 1) RESERVE_REUSE True/False 等价性 + 未知时长 dur=None
+        F = self.m.forecast
+        res_pair = []
+        for reuse in (True, False):
+            qs = [
+                self._q("qe", "pe", [self._job("e1", excl="gpu", dur=None)], wait_s=60.0),
+                self._q("qb", "pb", [self._job("b1", excl=None, dur=40.0)], wait_s=14300.0),
+            ]
+            with mock.patch.object(F, "RESERVE_REUSE", reuse):
+                out, stuck = self.m.simulate(self.now, self._snap(1, run), qs, set(), pol=pol, use=dict(use))
+            self.assertEqual(stuck, {}, f"reuse={reuse}")
+            res_pair.append({e["name"]: round((e["t0"] - self.now) / 60.0, 2) for e in out})
+        self.assertEqual(res_pair[0], res_pair[1])
+        self.assertEqual(res_pair[0]["b1"], 10.0)
+        # 2) 初始快照携带已离开当前候选窗口的幽灵预约 key：_tick 立即清理，不阻挡当前请求
+        S_ghost = self._snap(1, holds={"ghost_gone": {"cards": ["GPU-0"], "until": None}})
+        out2, stuck2 = self.m.simulate(self.now, S_ghost, [self._q("qb", "pb", [self._job("b1", dur=20.0)])], set(), pol=pol)
+        self.assertEqual(stuck2, {})
+        self.assertEqual(round((out2[0]["t0"] - self.now) / 60.0, 2), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

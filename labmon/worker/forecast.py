@@ -1263,6 +1263,9 @@ class _SimRunner:
         S, t = self.S, self.t
         while True:
             reqs = self._collect_reqs(push)
+            if S["holds"]:
+                for k in S["holds"].keys() - {r["key"] for r in reqs if not r.get("no_hold")}:
+                    del S["holds"][k]
             sim_active = list(S["jobs"]) + self.pruns
             if self.sruns:
                 for x in self.sruns:
@@ -1274,11 +1277,11 @@ class _SimRunner:
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
                                before=lambda r, rest: setattr(self, "rest", rest),
                                cuse=self._cused(cur_contended), contended=cur_contended, active_runs=sim_active,
-                               ram_snap=S, live_peaks=self.sim_live_ram)
+                               ram_snap=S, live_peaks=self.sim_live_ram, holds=S["holds"])
             else:
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
                                before=lambda r, rest: setattr(self, "rest", rest),
-                               active_runs=sim_active, ram_snap=S, live_peaks=self.sim_live_ram)
+                               active_runs=sim_active, ram_snap=S, live_peaks=self.sim_live_ram, holds=S["holds"])
             self.last.update({r["lane"]: why for r, why, _ in rej})
             if self.reasons is not None and rej:
                 cont_r = cur_contended if self.cuse0 is not None else self._is_contended_at(t, reqs)

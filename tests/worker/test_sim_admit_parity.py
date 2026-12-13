@@ -908,6 +908,59 @@ class SimAdmitMultiHostParityTest(MediumTest):
         r["est"]["util"] = 95.0
         self.assertIsNone(w.shadow(r, NOW, pol, set(), {"tags": {}}))
 
+    def test_live_and_sim_exclusive_hold_barrier_and_overlap_parity(self):
+        """真放行 admit(..., holds=...) 与 simulate 在防饿死反超旧预约及双独占重叠下同序同卡启动。"""
+        pol = dict(self.m.POLICY, own={"pr": "ur", "pa": "ua", "pb": "ub"})
+        use = {"pr": 0.0, "pa": 1.0, "pb": 20.0}
+        # 1) 双独占重叠预约：t=now 卡空，两预约指向同卡 -> 真放行与推演均由排前的 e1 立刻启动
+        holds_ov = {"q1": {"cards": ["G0"], "until": NOW - 10}, "q2": {"cards": ["G0"], "until": NOW - 10}}
+        s_live = _snap([_card(0)], holds=dict(holds_ov))
+        reqs_ov = [
+            dict(_spec("e1", key="q1", project="pa", excl="gpu", dur=30.0), since=NOW - 120.0, charge=0.5),
+            dict(_spec("e2", key="q2", project="pb", excl="gpu", dur=5.0), since=NOW - 60.0, charge=0.5),
+        ]
+        live_ran = []
+        def _pl(r):
+            cs, why, is_res = self.m.place(r, s_live, NOW)
+            if cs is None:
+                return why, is_res
+            live_ran.append(r["name"])
+            s_live["jobs"].append(self.m.acct_job(r, cs, NOW, NOW + r["dur"] * 60, s_live["cpu_cap"], 1))
+            return None
+        self.m.admit(reqs_ov, set(), pol, dict(use), NOW, _pl, holds=s_live["holds"])
+        qs_ov = [
+            {"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW - 120.0, "jobs": [dict(reqs_ov[0])]},
+            {"key": "q2", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": NOW - 60.0, "jobs": [dict(reqs_ov[1])]},
+        ]
+        out_sim, stuck_sim = self.m.simulate(NOW, _snap([_card(0)], holds=dict(holds_ov)), qs_ov, set(), pol=pol, use=dict(use))
+        self.assertEqual(stuck_sim, {})
+        self.assertEqual(live_ran, ["e1"])
+        self.assertEqual([e["name"] for e in out_sim if e["t0"] <= NOW + 1e-6], ["e1"])
+        # 2) 防饿死反超旧预约：t=now 卡空，pb 等满 4h，pa 持有旧预约 -> 真放行与推演均放行 b1
+        s_live2 = _snap([_card(0)], holds={"qe": {"cards": ["G0"], "until": None}})
+        reqs_st = [
+            dict(_spec("e1", key="qe", project="pa", excl="gpu", dur=30.0), since=NOW - 60.0, charge=0.5),
+            dict(_spec("b1", key="qb", project="pb", excl=None, dur=40.0), since=NOW - 14400.0, charge=0.5),
+        ]
+        live_ran2 = []
+        def _pl2(r):
+            cs, why, is_res = self.m.place(r, s_live2, NOW)
+            if cs is None:
+                return why, is_res
+            live_ran2.append(r["name"])
+            s_live2["jobs"].append(self.m.acct_job(r, cs, NOW, NOW + r["dur"] * 60, s_live2["cpu_cap"], 1))
+            return None
+        self.m.admit(reqs_st, set(), pol, dict(use), NOW, _pl2, holds=s_live2["holds"])
+        qs_st = [
+            {"key": "qe", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW - 60.0, "jobs": [dict(reqs_st[0])]},
+            {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": NOW - 14400.0, "jobs": [dict(reqs_st[1])]},
+        ]
+        out_sim2, stuck_sim2 = self.m.simulate(NOW, _snap([_card(0)], holds={"qe": {"cards": ["G0"], "until": None}}),
+                                               qs_st, set(), pol=pol, use=dict(use))
+        self.assertEqual(stuck_sim2, {})
+        self.assertEqual(live_ran2, ["b1"])
+        self.assertEqual([e["name"] for e in out_sim2 if e["t0"] <= NOW + 1e-6], ["b1"])
+
 
 class SimplificationWhitelistRatchetTest(SmallTest):
     """校验 ② 类刻意简化白名单纯度及与文档 1:1 双向同步。"""

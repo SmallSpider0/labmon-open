@@ -966,7 +966,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">多人争卡时，先比较每人用掉的卡·时除以权重，再排同一人的项目。排在前面的大任务暂时放不下，短任务可以利用空档。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时屏障 proj-a 的大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务会越过屏障，让位">
+        <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时屏障 proj-a 的大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
           <defs>
             <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-b" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -993,7 +993,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="20" y="184">第 3 · proj-c</text><text class="s" x="120" y="184">长任务 3 小时</text>
           <rect class="node-b" x="380" y="170" width="350" height="22" rx="3"/>
           <path class="edge-b" d="M700,181 H738" marker-end="url(#a3)"/>
-          <text class="lbl-b" x="390" y="185">会越过屏障 → 让位</text>
+          <text class="lbl-b" x="390" y="185">会越过屏障 → 让位，旧独占留卡让路</text>
 
           <text class="s" x="20" y="246">排队顺序：</text>
           <rect class="node" x="92" y="230" width="130" height="24" rx="12"/><text x="157" y="247" text-anchor="middle">按人比用量 ÷ 权重</text>
@@ -1010,7 +1010,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li>两人以上同时在跑或等卡才计入个人竞争用量。单独使用不影响下一次轮流用卡，多开项目也不会多分一份。</li>
         <li>同一人的项目先看「优先」，再比各项目累计用量与权重。暂停只拦新任务。</li>
-        <li>轮到大任务却放不下时，后面的短任务要留出两成时间余量，确认赶在大任务之前跑完才能回填。</li>
+        <li>轮到大任务却放不下时，后面的短任务要留出两成时间余量，确认赶在大任务之前跑完才能回填；排在前面且等满等待上限的请求不被后排尚未启动的独占留卡反向挡住，互相重叠的旧留卡也按本轮先后次序让路。</li>
         <li>默认等满 4 小时且这人在全池没有任务占卡时，可优先放行一条。疑似内存申请虚高造成的等待会暂缓这项优先。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与回填、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>

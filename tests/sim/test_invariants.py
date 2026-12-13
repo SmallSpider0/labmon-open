@@ -281,5 +281,71 @@ class SimRunnerCliTest(MediumTest):
         )
 
 
+class SimReservationProgressTest(MediumTest):
+    """独占预约 × 屏障破环与双独占重叠互锁的不变量自证及确定性多机真实 tick 回归。"""
+
+    def test_reservation_progress_catches_stale_behind_and_stall(self) -> None:
+        """故障注入：被屏障跳过的残留预约或空卡连续两步互锁必触发 reservation_progress 违例。"""
+        sim, s1, _s2, _qh = _minimal_sim(self, seed=201)
+        st_path = Path(s1.worker.p.status)
+        base_st = {
+            "t": sim.world.now, "running": [], "room": {"holds": {"qe": {"cards": ["GPU-srv-1-0"], "until": None}}},
+            "waiting": [
+                {"key": "qb", "project": "p1", "name": "b1", "pos": {"n": 1, "barrier": True}},
+                {"key": "qe", "project": "p1", "name": "e1", "pos": {"n": 2, "behind": ["p1", "b1"]}},
+            ],
+        }
+        s1.worker.excl_hold["qe"] = {"cards": ["GPU-srv-1-0"], "until": None}
+        touch_changed(st_path, json.dumps(base_st))
+        with self.assertRaisesRegex(InvariantViolation, "reservation_progress"):
+            assert_invariants(sim)
+        # 去掉 behind 但保持空卡两重叠旧预约连续两步无进展 -> 第 2 步触发停滞违例
+        s1.worker.excl_hold["qe2"] = {"cards": ["GPU-srv-1-0"], "until": None}
+        stall_st = dict(base_st, waiting=[], room={"holds": dict(s1.worker.excl_hold)})
+        touch_changed(st_path, json.dumps(stall_st))
+        assert_invariants(sim)
+        with self.assertRaisesRegex(InvariantViolation, "reservation_progress"):
+            assert_invariants(sim)
+
+    def test_deterministic_multi_host_excl_hold_barrier_and_overlap(self) -> None:
+        """确定性多机真实 tick：跨机共享清单下普通/防饿死屏障反超独占留卡与双独占重叠均无死锁且过全部不变量。"""
+        sim = SimContext(202, steps=6, case=self)
+        sim.world.project("pa", owner="ua")
+        sim.world.project("pb", owner="ub")
+        sim.world.project("pc", owner="uc")
+        h1 = sim.world.host("h1").shared().gpus(1)
+        h2 = sim.world.host("h2").shared().gpus(1)
+        sim.hosts = {"h1": h1, "h2": h2}
+        sim.shared_hosts = [h1, h2]
+        cfg = {"claim": [{"pool": WP.DOMAIN, "projects": ["pa", "pb", "pc"]}],
+               "owner": {"pa": "ua", "pb": "ub", "pc": "uc"}}
+        h1.sched(cfg)
+        h2.sched(cfg)
+        q_bg = sim.world.queue("pc", "q_bg", ["bg0|echo bg # gpus=1 vram=8 est_min=5"], on=h1)
+        q_ex1 = sim.world.queue("pa", "q_ex1", ["e1|echo e1 # exclusive=gpu gpus=1 vram=8 est_min=20"], on=h1, pool=WP.DOMAIN)
+        q_ex2 = sim.world.queue("pb", "q_ex2", ["e2|echo e2 # exclusive=gpu gpus=1 vram=8 est_min=3"], on=h1, pool=WP.DOMAIN)
+        q_bar = sim.world.queue("pc", "q_bar", ["b1|echo b1 # gpus=1 vram=8 est_min=15"], on=h1)
+        sim.queues = [q_bg, q_ex1, q_ex2, q_bar]
+        sim.queue_specs = ["excl_hold_barrier_overlap"]
+        sim._install_worker_stubs(h1)
+        sim._install_worker_stubs(h2)
+        # Step 1: 仅 h1 在跑 bg0（先在 h1 形成独占留卡与重叠预约），h2 同样参与共享竞争
+        sim.step = 1
+        sim._tick_host(h1)
+        assert_invariants(sim)
+        # Step 2: 推进 40 分钟（跨过 bg0 5m 结束 + cap 30m 门槛），结算 bg0 后 h1/h2 逐轮推进，全部任务完成且无互锁
+        for step_idx in range(2, 7):
+            sim.step = step_idx
+            sim.last_launched = []
+            sim.last_blocks = {}
+            sim.world.advance(2400.0 if step_idx == 2 else 1800.0)
+            sim._finish_due_virtual_jobs()
+            for h in (h1, h2):
+                sim._tick_host(h)
+            assert_invariants(sim)
+        for qh, name in ((q_bg, "bg0"), (q_ex1, "e1"), (q_ex2, "e2"), (q_bar, "b1")):
+            self.assertTrue((qh.state / f"{name}.done").exists(), f"{name} 未完成")
+
+
 if __name__ == "__main__":
     unittest.main()
