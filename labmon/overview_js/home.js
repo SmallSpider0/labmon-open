@@ -1200,6 +1200,84 @@ const stuckWhy = x => x?.h ? planLanes(x.h).find(l => l.kind === "slot" ? x.kind
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
+// 规范化共享清单路径键（队列统计、等待去重与受阻去重共用，唯一实现）
+function normQueueListKey(root, q) {
+  if (!root || !q) return "";
+  const r = String(root).replace(/\/+$/, "");
+  const f = String(q).replace(/^\/+/, "");
+  return f.startsWith(r + "/") ? f : `${r}/${f}`;
+}
+// 任务卡标题栏队列数统计：单机 queues 加上池级去重共享清单（总览优先用后端 pool.queue.lists，避免多机重复计数及普通用户缺省归零；其余共享清单按规范路径去重）
+function countTaskQueues(hs, showHost) {
+  const qs = (hs || []).flatMap(h => h.status?.queues || []);
+  let active = qs.filter(q => !q.empty).length;
+  let empty = qs.length - active;
+  const countedPools = new Set();
+  if (showHost) {
+    for (const p of D.pool?.pools || []) {
+      if (typeof p?.queue?.lists === "number" && Number.isFinite(p.queue.lists)) {
+        active += Math.max(0, p.queue.lists);
+        countedPools.add(p.id);
+      }
+    }
+  }
+  const seenShared = new Map();
+  for (const h of hs || []) {
+    for (const sl of h.status?.shared_lists || []) {
+      if (sl.pool && countedPools.has(sl.pool)) continue;
+      const lk = normQueueListKey(sl.root, sl.jobs || sl.queue);
+      const k = `${sl.pool || ""}|${sl.project || ""}|${lk || sl.jobs || sl.queue || ""}`;
+      const isActive = !sl.empty && !sl.sleeping;
+      if (!seenShared.has(k) || isActive) seenShared.set(k, isActive);
+    }
+  }
+  for (const isActive of seenShared.values()) {
+    if (isActive) active++;
+    else empty++;
+  }
+  return {active, empty};
+}
+// 汇总当前可见范围内推演排不上的车道与池等待受阻原因（按共享清单/车道去重；匿名项不泄露他人原始原因）
+function collectTimelineStuck(hs, pools = []) {
+  const seen = new Set(), items = [];
+  const add = (key, label, reason) => {
+    if (!reason || seen.has(key)) return;
+    seen.add(key);
+    items.push({label, reason, tipLine: `${label}：${reason}`});
+  };
+  for (const h of hs || []) {
+    for (const l of planLanes(h)) {
+      if (l.other || !l.project) continue;
+      const reason = l.stuck ? String(l.stuck)
+        : (typeof l.stuck_dep === "string" && l.stuck_dep) ? l.stuck_dep
+        : l.stuck_dep ? "前置依赖未就绪" : "";
+      if (!reason) continue;
+      const lk = normQueueListKey(l.root, l.queue);
+      const key = l.shared
+        ? `sh|${l.shared}|${l.project}|${lk}|${reason}`
+        : `h|${h.id}|${l.project}|${lk || l.kind || ""}|${reason}`;
+      const label = `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}`;
+      add(key, label, reason);
+    }
+  }
+  for (const p of pools || []) {
+    for (const x of p?.queue?.items || []) {
+      if (x.other || !x.project || x.start || !x.stuck) continue;
+      const reason = String(x.stuck);
+      const lk = normQueueListKey(x.root, x.queue);
+      const key = `sh|${p.id}|${x.project}|${lk}|${reason}`;
+      const label = `${projName(x.project, {always: true, plain: true})}（${p.label || p.id}）`;
+      add(key, label, reason);
+    }
+  }
+  return items;
+}
+function tlStuckBarHtml(items) {
+  if (!items.length) return "";
+  const shown = items.slice(0, 2).map(x => `${esc(x.label)}（${esc(x.reason)}）`).join("；");
+  const tail = items.length > 2 ? ` 等 ${items.length} 条` : "";
+  return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span>部分未来排队暂未排上：${shown}${tail}</span>`;
+}
 // 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；总览支持时间线与任务列表分别独立开关并按端形态记忆（#789、#836）
 function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
@@ -1208,31 +1286,33 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     TLH = null;
     return "";
   }
-  // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
-  const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
+  // 队列只数有待办的（含算力池去重共享清单）；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
+  const {active: qn, empty: qe} = countTaskQueues(hs, showHost);
   const waits = allw.filter(isWaitTask);
   const waitMeta = opts.waitMeta || null;
   const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
   const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
-  const stuck = hs.flatMap(h => planLanes(h).filter(l => l.stuck).map(l => `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}：${l.stuck}`));
+  const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
+  const stuckItems = collectTimelineStuck(hs, visPoolsAll);
   const head = [`运行 ${jobs.length}`, `等待 ${waitTotal}${waitOmitted ? `（仅显示前 ${waits.length}）` : ""}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
-    stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
-  const hasTl = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
+    stuckItems.length ? `<span style="color:var(--warn)" ${tip(stuckItems.map(x => x.tipLine).join("\n"))}>${stuckItems.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
+  const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
+  const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
   const tlToggleBtn = showHost && hasTl
     ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tl-toggle" aria-expanded="${tlOpen}">${tlOpen ? "收起时间线 ▴" : "展开时间线 ▾"}</button>` : "";
   const listToggleBtn = showHost
     ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tasklist-toggle" aria-expanded="${listOpen}">${listOpen ? "收起列表 ▴" : "展开列表 ▾"}</button>` : "";
-  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
+  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
     ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">等待</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">当前没有可展示的占用时间线。</div>` : "");
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
-      <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
+      <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，共享清单未定位的未来排队展示在对应算力池「池待领」泳道，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
       ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${tlToggleBtn}${listToggleBtn}</div>
     ${tlHtml}${listHtml}</div>`;
 }
@@ -1326,10 +1406,27 @@ function ensureOverviewOcc() {
     if ((changed || OCC_FULL.err) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
   });
 }
+function tlVisiblePools(poolFilter = "") {
+  if (poolFilter === "__other__") return [];
+  return (D.pool?.pools || []).filter(p => p?.host_id && (!poolFilter || p.id === poolFilter) && occOf(p.host_id).length > 0);
+}
+function tlOccItems(tlh) {
+  if (!tlh) return [];
+  const hOcc = (tlh.hs || []).flatMap(h => occOf(h.id));
+  if (!tlh.showHost) return hOcc;
+  return [...hOcc, ...tlVisiblePools(TL_POOL).flatMap(p => occOf(p.host_id))];
+}
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
-  all: () => { const hs = TLH?.hs || [], xs = hs.flatMap(h => occOf(h.id));     // 「全部」也包住主机到期截止线（租期、借用、外租与临时 24h 上限）
+  all: () => { const hs = TLH?.hs || [], xs = tlOccItems(TLH);     // 「全部」也包住主机到期截止线与池待领未来排队时段
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean)]); },
-  near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
+  near: () => tlOccItems(TLH).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
+function tlPoolWaitRowObj(p, sep, grp, inWin) {
+  const {xs, lay} = occPoolRows(occOf(p.host_id));
+  inWin(xs);
+  return {key: `pool:${p.id}`, h: lay.h, gap: 0, sep, grp: grp ? `pool:${p.id}` : "", grpCls: "pool-wait",
+    draw: (y, hh, c) => poolWaitRow(p, xs, lay, y, hh, c),
+    lab: (y, hh, c) => poolWaitLab(p, xs, y, hh, c)};
+}
 function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
@@ -1339,6 +1436,11 @@ function drawTimeline() {
   const grpKey = g => g.pool ? g.id : "__other__";
   if (!showPoolFilter || (TL_POOL && !pGroups.some(g => grpKey(g) === TL_POOL))) TL_POOL = "";
   const visHs = !showPoolFilter || !TL_POOL ? TLH.hs : (pGroups.find(g => grpKey(g) === TL_POOL)?.hosts || TLH.hs);
+  const visPools = TLH.showHost ? tlVisiblePools(showPoolFilter ? TL_POOL : "") : [];
+  const poolById = new Map(visPools.map(p => [p.id, p]));
+  const placedPools = new Set();
+  const lastIdxByPool = new Map();
+  visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const {t0, t1} = tlRange(), rows = [], used = new Set();
   const hostRows = visHs.map(h => {
     const oc = occRows(occOf(h.id)), gs = h.status?.info?.gpus || [];
@@ -1349,8 +1451,8 @@ function drawTimeline() {
   const canHideIdle = totalRows > 12, hideIdle = canHideIdle && ST.get("tlIdle", true);
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
-  const sep = visHs.length > 1;     // 多台主机时每台第一行上面画淡分隔线
-  for (const {h, oc, gs, cpu} of hostRows) {
+  const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
+  hostRows.forEach(({h, oc, gs, cpu}, idx) => {
     let first = true;
     const hGrp = grp ? h.id : "", hCls = h.online === false ? "off" : "";
     for (const g of gs) {
@@ -1369,6 +1471,14 @@ function drawTimeline() {
       const lay = oc.cpuLay, isFirst = first;
       rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c), lab: (y, hh, c) => cardLab(h, null, y, hh, c, isFirst)});
     }
+    if (h.pool_id && lastIdxByPool.get(h.pool_id) === idx && poolById.has(h.pool_id)) {
+      const p = poolById.get(h.pool_id);
+      rows.push(tlPoolWaitRowObj(p, sep, grp, inWin));
+      placedPools.add(p.id);
+    }
+  });
+  for (const p of visPools) {
+    if (!placedPools.has(p.id)) rows.push(tlPoolWaitRowObj(p, sep && rows.length > 0, grp, inWin));
   }
   const ctl = document.getElementById("tlctl");
   if (ctl) {
@@ -1382,6 +1492,21 @@ function drawTimeline() {
       : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>` : "";
     const h = pflt + idleBtn + occHint;
     if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
+  }
+  const stuckEl = document.getElementById("tlstuck");
+  if (stuckEl) {
+    const stuckPools = TLH.showHost
+      ? (D.pool?.pools || []).filter(p => !showPoolFilter || !TL_POOL || (TL_POOL !== "__other__" && p.id === TL_POOL))
+      : [];
+    const stuckItems = collectTimelineStuck(visHs, stuckPools);
+    const sh = tlStuckBarHtml(stuckItems);
+    const stTip = stuckItems.map(x => x.tipLine).join("\n");
+    if (stuckEl._tlh !== sh || stuckEl._tlt !== stTip) {
+      stuckEl.innerHTML = stuckEl._tlh = sh;
+      stuckEl._tlt = stTip;
+      if (stTip) stuckEl.setAttribute("data-tip", stTip);
+      else stuckEl.removeAttribute("data-tip");
+    }
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
@@ -1400,6 +1525,7 @@ function drawTimeline() {
 }
 // 一台主机的占用按卡拆好、各自分道（#650）：只随数据（occOf 给的数组）变，拖动、缩放每帧不再重拆重排。分道按全部任务排，不随视图变（#143）
 const OCC_ROWS = new WeakMap();
+const OCC_POOL_ROWS = new WeakMap();
 function occRows(oc) {
   let r = OCC_ROWS.get(oc);
   if (r) return r;
@@ -1408,6 +1534,36 @@ function occRows(oc) {
     card: i => { if (!cards.has(i)) { const xs = oc.filter(x => x.g?.includes(i)).map(x => ({...x})); cards.set(i, {xs, lay: tlRowLayout(tlPack(xs), OCC_CARD_LAY)}); } return cards.get(i); }};
   OCC_ROWS.set(oc, r);
   return r;
+}
+// 算力池待领泳道：g=[] 表示未定位具体卡号/落机，绝不走物理机 CPU 行判定；多条重叠时段按 OCC_OTHER_LAY 错行分道
+function occPoolRows(oc) {
+  let r = OCC_POOL_ROWS.get(oc);
+  if (r) return r;
+  const xs = oc.map(x => ({...x}));
+  r = {xs, lay: tlRowLayout(tlPack(xs), OCC_OTHER_LAY)};
+  OCC_POOL_ROWS.set(oc, r);
+  return r;
+}
+function poolWaitLab(p, xs, y, hh, c) {
+  const name = p.label || p.id || "算力池";
+  const suf = "· 池待领", fullLab = `${name} ${suf}`, tx = 9;
+  const rowTip = `${name} 池待领：${xs.length} 个共享清单预计时段（尚未定具体落机或卡位，实际随认领变化）`;
+  const fitName = fit(name, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
+  return `<text class="tl-lbl tl-plbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn">${esc(fitName)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
+}
+function poolWaitGpuDesc(x) {
+  if (typeof x.gpu_n === "number" && Number.isInteger(x.gpu_n) && x.gpu_n >= 0) {
+    return x.gpu_n > 0 ? `${x.gpu_n} 卡` : "纯 CPU";
+  }
+  return "卡位待定";
+}
+function poolWaitRow(p, xs, lay, y, hh, c) {
+  let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
+  s += occBars(xs, y, hh, c, {layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
+    label: x => x.other || !x.p ? "他人占用" : (x.n || ""),
+    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
+      + `\n算力池待领（预计） · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${poolWaitGpuDesc(x)}`});
+  return s;
 }
 // 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
 function cardLab(h, g, y, hh, c, isFirst = true) {
@@ -1423,8 +1579,8 @@ function cardLab(h, g, y, hh, c, isFirst = true) {
 // 一张卡一行的绘图区：中线、占用条、租期到期线、临时主机参考释放线（时间线的 draw；c 可能是左右多画的范围，#650）
 function cardRow(h, g, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : x.n,
-    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n}`)
+  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : (x.n || ""),
+    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after)} 跑完才轮到` : "")});
   s += expiryLine(h, y, hh, c, D.generated);
@@ -1567,12 +1723,7 @@ function homeWaitingData(hs) {
   const managedSharedLists = new Set();
   const truncatedPools = [];
   let omitted = 0;
-  const normListKey = (root, q) => {
-    if (!root || !q) return "";
-    const r = String(root).replace(/\/+$/, "");
-    const f = String(q).replace(/^\/+/, "");
-    return f.startsWith(r + "/") ? f : `${r}/${f}`;
-  };
+  const normListKey = normQueueListKey;
   const out = [];
   for (const p of pools) {
     const pHids = (p.hosts || []).map(x => x.id).filter(Boolean);

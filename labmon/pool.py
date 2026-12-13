@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import heapq
 import posixpath
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, cast
@@ -657,7 +658,7 @@ class _PoolQueueIndex:
     def __init__(self, pid: str, pcfg: dict, regs: list[dict], by_host: _Hosts) -> None:
         self.pid = pid
         self.pool_hosts = [str(h) for h in pcfg.get("hosts") or []]
-        self.known_links = _pool_known_links(by_host)
+        self.known_links: set[str] = set()
         self.shared_pks: set[str] = set()
         self.other_shared_pks: set[str] = set()
         self._registrations(pid, pcfg, regs)
@@ -886,6 +887,8 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                 plan_seq += 1
                 plan_shared[dk] = {
                     "t0": _num_or_none(j.get("t0")),
+                    "t1": _num_or_none(j.get("t1")),
+                    "gpus": j.get("gpus"),
                     "est_host": str(j["host"]) if j.get("host") else None,
                     "gpu_n": waiting_gpu_n(j),
                     "excl": j.get("excl"),
@@ -895,6 +898,17 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                     "order": plan_seq,
                 }
     return ordered_consumers, plan_shared, lane_stuck, plan_seq
+
+
+def timeline_plan(pid: str, by_host: _Hosts):
+    """与池队列共用选主、去重和已认领过滤。只取最近一批有效时段，避免万行清单撑大总览。"""
+    index = _PoolQueueIndex(pid, {}, [], by_host)
+    _, plan, _, _ = _pool_queue_plan(index, by_host)
+    rows = ((v["t0"], v["order"], p, n, v) for (p, pk, n), v in plan.items()
+            if v["t0"] is not None and v["t1"] is not None and v["t1"] > v["t0"]
+            and not is_hold(n) and not index._is_skipped(p, pk, n) and not index._pool_lane_held(p, pk))
+    for _, _, p, n, v in heapq.nsmallest(POOL_QUEUE_ITEMS_MAX, rows):
+        yield p, n, v
 
 
 def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _Rows) -> tuple[dict[_JobKey, _Rows], list[dict]]:
@@ -1202,6 +1216,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     - 按「已排位（屏障优先 → pos.n）→ 有推演时刻的积压 → 其余积压/等待 → 被阻塞/异常/暂停项」稳定排序，
       为正常排队项编池级顺位 pool_rank，并在超 POOL_QUEUE_ITEMS_MAX 时截留返回 (items, total_n)。"""
     index = _PoolQueueIndex(pid, pcfg, regs, by_host)
+    index.known_links = _pool_known_links(by_host)
     classify = _pool_gpu_classifier(index, by_host, hviews, now)
     ordered_consumers, plan_shared, lane_stuck, plan_seq = _pool_queue_plan(index, by_host)
     shared_cands, direct_items = _pool_waiting(index, by_host, ordered_consumers)

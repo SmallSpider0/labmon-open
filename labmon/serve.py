@@ -1054,7 +1054,7 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
         occ = {
             h["id"]: [
                 r for r in ov_occ[h["id"]]
-                if isinstance(r, dict) and r.get("p") != proj.id and (r.get("st") in ("run", "plan") or (r.get("t1") or 0) >= since)
+                if isinstance(r, dict) and not r.get("pool_plan") and r.get("p") != proj.id and (r.get("st") in ("run", "plan") or (r.get("t1") or 0) >= since)
             ]
             for h in vis_hosts
         }

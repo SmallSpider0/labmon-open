@@ -17,7 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import Hosts, gate, release, usage_row  # noqa: E402
+from fixtures import Hosts, gate, isolated, release, usage_row  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from helpers import UnitBase, wait_until  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
@@ -43,6 +43,89 @@ def view(*cards, cpu=None, cap=None, jobs=(), cut=None, tags=None, mps=(), mem=N
     return {"cards": [[i, g * 1024, g * 1024, "m" if i in mps else ""] for i, (_, g) in enumerate(cards)], "ng": len(cards),
             "cap": cap, "cpu": cpu, "mem": mem, "tags": tags or {}, "os": None, "jobs": rows,
             **({"cut": [m(cut[0]), cut[1]]} if cut else {})}
+
+
+class PoolTimelineTest(UnitBase, SmallTest):
+    """从积压推演、状态车道与主机快照走到时间线。"""
+
+    def setUp(self):
+        super().setUp()
+        isolated(self)
+
+    def entries(self, jobs, ids=("a", "b")):
+        from labmon import overview as O
+        views = {h: view((0, 40), cpu=8) for h in ids}
+        spec = {"key": "q", "project": "private", "par": 3, "since": T, "run": [], "hosts": list(ids), "jobs": jobs}
+        out, stuck = self.m.backlog_sched(T, [spec], views)
+        info = {"project": "private", "shared": "a100", "root": "/secret/path", "queue": "list.txt", "kind": "queue"}
+        self.w.info = {"gpus": [{"i": 0, "uuid": "card"}]}
+        lanes = self.w.plan_lanes([], out, stuck, {"q": info}, {})
+        entries = []
+        for hid in ids:
+            h = {"id": hid, "ssh": "node", "worker_home": "/data/lab/labmon"}
+            st = {"t": T, "info": self.w.info, "shared_pools": ["a100"], "running": [], "external": [], "waiting": [],
+                  "shared_lists": [{"pool": "a100", "fc": hid == ids[-1], "root": info["root"], "jobs": info["queue"]}],
+                  "plan": {"t": T, "lanes": lanes}}
+            e = O._host_entry(h, {"status": st, "clock": T}, None, False, None, self.d, T, pool_map={})
+            O._annotate(e, h, [], {}, {}, T)
+            entries.append(e)
+        return entries
+
+    def test_shared_cpu_and_unassigned_gpu(self):
+        from labmon import overview as O
+        for ids in (("a",), ("a", "b")):
+            hs = self.entries([row("secret", 10), row("cpu", 5, ngpu=0, vram=0)], ids)
+            occ = O.occupancy(hs, [], T)
+            self.assertEqual([x["n"] for x in occ["pool:a100"]], ["secret"])
+            cpu = next(x for x in hs[0]["status"]["plan"]["lanes"][0]["jobs"] if x["name"] == "cpu")
+            self.assertEqual([(hid, r["g"]) for hid in ids for r in occ[hid] if r["pool_plan"]], [(cpu["host"], [])])
+
+    def test_slots_and_missing_target(self):
+        from labmon import overview as O
+        hs = self.entries([row("one", 10), row("two", 10)])
+        for h in hs:
+            jobs = h["status"]["plan"]["lanes"][0]["jobs"]
+            jobs[0].update(host="b", gpus=[0])
+            jobs[1].pop("host", None)
+        occ = O.occupancy(hs, [], T)
+        self.assertEqual([(r["n"], r["g"]) for r in occ["b"]], [("one", [0])])
+        self.assertEqual([r["n"] for r in occ["pool:a100"]], ["two"])
+        self.assertFalse(occ["a"])
+        self.assertFalse(any(O.occupancy(hs, [], T, skip="other", cpu=True).values()))
+
+    def test_single_host_cards_and_unknown_count(self):
+        from labmon import overview as O
+        hs = self.entries([row("placed", 10), row("unknown", 10)], ("a",))
+        jobs = hs[0]["status"]["plan"]["lanes"][0]["jobs"]
+        jobs[0]["gpus"] = [0]
+        jobs[1].pop("gpu_n")
+        occ = O.occupancy(hs, [], T)
+        self.assertEqual([(r["n"], r["g"]) for r in occ["a"]], [("placed", [0])])
+        self.assertEqual([r["n"] for r in occ["pool:a100"]], ["unknown"])
+        self.assertNotIn("gpu_n", occ["pool:a100"][0])
+
+    def test_active_claim_and_missing_end(self):
+        from labmon import overview as O
+        hs = self.entries([row("claimed", 10), row("unknown", None)])
+        hs[1]["status"]["running"].append({"name": "claimed", "project": "private", "root": "/secret/path",
+                                            "queue": "list.txt", "gpus": ["card"], "t0": T})
+        occ = O.occupancy(hs, [], T)
+        self.assertEqual([(r["n"], r["st"]) for rows in occ.values() for r in rows], [("claimed", "run")])
+
+    def test_bounded_earliest_intervals(self):
+        from labmon import overview as O, pool
+        hs = self.entries([row("seed", 10)])
+        lane = hs[0]["status"]["plan"]["lanes"][0]
+        seed = lane["jobs"][0]
+        lane["jobs"] = [dict(seed, name=f"job_{i}", t0=T+i, t1=T+i+600) for i in reversed(range(3000))]
+        occ = O.occupancy(hs, [], T)
+        self.assertEqual([r["n"] for r in occ["pool:a100"]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+
+    def test_no_eta_preserves_stuck(self):
+        from labmon import overview as O
+        hs = self.entries([row("too_big", 10, ngpu=4)])
+        self.assertFalse(any(O.occupancy(hs, [], T).values()))
+        self.assertTrue(hs[0]["status"]["plan"]["lanes"][0]["stuck"])
 
 
 class BacklogSchedTest(UnitBase, SmallTest):

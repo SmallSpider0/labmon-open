@@ -2264,6 +2264,50 @@ borrow_for = ["pc"]
         # blocked_1 排在末尾、无 pool_rank、状态为 dep_fail
         self.assertEqual((items[4]["state"], items[4]["pool_rank"]), ("dep_fail", None))
 
+    def test_pool_timeline_views(self):
+        from labmon import overview as O
+        now = 1_760_000_000.0
+        with (self.d / "hosts.toml").open("a") as fh:
+            fh.write('[pools.a100]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n')
+        pm, mk = self._queue_entry_builder(now)
+        entries, _, _ = self._backlog_entries(now, lambda h, st: mk(h, st) if h in pm["a100"]["hosts"] else None)
+        hs = entries[:2]
+        lane = hs[1]["status"]["plan"]["lanes"][0]
+        lane["jobs"][0]["gpus"] = [0, 1]
+        # 换主时旧副本还在 h1，时间更早也不能覆盖 h2 的推演。
+        hs[0]["status"]["plan"]["lanes"] = [dict(lane, jobs=[dict(lane["jobs"][0], t0=now, host="h2")])]
+        lane["jobs"].extend(dict(lane["jobs"][1], name=n) for n in ("s_frozen", "s_verify"))
+        snap = {"hosts": hs, "generated": now, "occ": O.occupancy(hs, [], now),
+                "pool": P.tick(hs, [], now, pool_map=pm)}
+        self.assertEqual([r["n"] for r in snap["occ"]["pool:a100"]], ["s_b1"])
+        self.assertFalse(snap["occ"]["h2"])
+        self.assertEqual(snap["occ"]["h1"][0]["t0"], now + 600)
+        for name in ("alice", "bob", "boss"):
+            role = "admin" if name == "boss" else "user"
+            who = U.Ident(name, role, frozenset({"read"}), "session", "")
+            acc = U.Access(set(), set(), {"h1", "h2"})
+            projected = U.view(who, snap, acc, lite=True)
+            if role != "admin":
+                for secret in ('"pa"', "s_head", "s_b1", "/data/alice/pa", "jobs/s.txt"):
+                    self.assertNotIn(secret, json.dumps(projected))
+            occ = projected["occ"]
+            self.assertEqual(occ, U.view_occ(who, snap, acc=acc)["occ"])
+            self.assertEqual("pool:a100" in occ, name != "bob")
+            if name == "boss":
+                self.assertEqual(occ["h1"][0]["n"], "s_head")
+                self.assertEqual(occ["pool:a100"][0]["p"], "pa")
+            else:
+                for rows in occ.values():
+                    for r in rows:
+                        self.assertTrue(r["other"] and r["pool_plan"])
+                        self.assertEqual((r["p"], r["n"], r["lane"]), (None, "他人占用", None))
+                        self.assertFalse(set(r) - {"p", "n", "lane", "t0", "t1", "g", "st", "pool_plan", "other", "gpu_n"})
+        owner = U.Ident("alice", "user", frozenset({"read"}), "session", "")
+        mine = U.view_occ(owner, snap, acc=U.Access({"pa"}, set(), {"h1", "h2"}))["occ"]
+        self.assertEqual(mine, snap["occ"])
+        hidden = U.clean_occ(snap["occ"], set(), keep_others=True, exclude_projs={"pa"})
+        self.assertTrue(hidden["pool:a100"][0]["other"] and hidden["h1"][0]["other"])
+
     def test_pool_queue_items_dedup_backlog_and_perf(self):
         """#859：4 台池成员机共享清单队头去重只留 1 行、融合积压推演机 fc、排除 running/frozen/verify、混排直投单机及最坏规模性能截断。"""
         import time

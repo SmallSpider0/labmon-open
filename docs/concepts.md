@@ -121,7 +121,7 @@
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes`（`_host_allows_project`、`_pool_maps`；`overview` 每轮调） |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left`（`OVER_FRAC`、`OVER_MIN_S`，worker `run_end` 与看板 `collect._job_times` / `_segment_eta` 共用） |
-| 115 | 各卡与纯 CPU 占用时间线归并 | `overview._keep_usage`、`overview.occupancy` |
+| 115 | 各卡与纯 CPU 占用时间线归并 | `overview._keep_usage`、`overview.occupancy`、`overview._pool_occupancy`、`pool.timeline_plan`、`users._overview_occ`、`users.clean_occ` |
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id`；`overview._hist_payload`（`_hist_pick`、`_hist_add`、`_hist_prune`、`HIST_ROW_KEYS`）；`collect._attempts` |
 | 117 | 等待原因结构化字段 | worker 等待项 `miss`（`place`）、`local[].how`（看板按结构字段识别，不解析 `why` 文本） |
 | 118 | 容量单位常量 | `worker.pure.GIB`（`config.GIB` 与 worker 共用）；页面 `GIB`（common.js） |
@@ -368,7 +368,7 @@
 112. **依赖链空等唤醒**：上游推演卡在依赖（`stuck_dep`）致下游空等且集群存在项目可用空闲机时，发 `dep_blocked:` 仅唤醒实验会话，建议拆分至共享清单（池或同盘域 `domain`）由空闲机认领。
 113. **工作台在跑任务预计结束**：按「项目看板进度估算 → plan run 条 → worker 队列 `dur` → 清单估时」顺序回退取值。
 114. **超时任务剩余时长兜底估计**：超估时或无有效进度时按「已用 × 20%，至少 10 分钟」兜底，worker `run_end` 与看板 `collect` 共用 `overrun_left`。
-115. **各卡与纯 CPU 占用时间线归并**：合并本机历史用量、实时 `status.running` 与 `status.plan` 排队预测；总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
+115. **各卡与纯 CPU 占用时间线归并**：合并本机历史用量、实时 `status.running`、`status.plan` 排队预测与算力池共享清单预计块（`overview._pool_occupancy`、`pool.timeline_plan`），经 `users._overview_occ` / `users.clean_occ` 统一可见性与脱敏；总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
 116. **工作台用量记录查询与独立机历史转送索引**：统一读写内置 SQLite `usage` 表（保留 30 天）；独立机历史转送在表上维护增量索引 `usage_index`，只扫新增行并按保留期定期淘汰，结果与全扫严格等价。
 117. **等待原因结构化字段**：缺本地文件（`miss`）与本地依赖补法（`local[].how`）均由结构化字段透传，看板绝不解析中文 `why` 文本。
 118. **容量单位常量**：全仓统一 `GIB = 2**30`（GiB），用于磁盘、内存与挂载点换算。
