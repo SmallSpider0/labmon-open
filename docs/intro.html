@@ -1470,13 +1470,13 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li>同盘常驻主机才能入池，一台最多加入一个池。内网管理员可登记常驻，移出池且空闲后可「撤回常驻」。</li>
         <li>池内不能指定物理卡号或成组起跑。独占任务只预约一台适合的主机等它腾空，其余主机继续接任务。</li>
-        <li>认领主机失联满 10 分钟会冻结相应任务。结果未知时先核验，确认需要重跑后再用 <code>labmon queue retry</code>。</li>
+        <li>认领主机失联满 10 分钟会冻结任务。核对结果后，重跑用 <code>labmon queue retry --force</code>，无需重跑用 <code>labmon queue rm --force</code> 作废并移除。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#算力池">fleet.md「算力池」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次（最早放得下的领下一行）；认领它的主机失联时那一行冻结，结果未知的行待核验，都等项目方 labmon queue retry">
+        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次（最早放得下的领下一行）；认领主机失联时任务冻结，项目方核对结果后可用 queue retry --force 重跑，或用 queue rm --force 作废并移除">
           <defs>
             <marker id="ash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1495,11 +1495,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <path class="edge" d="M216,62 H288" marker-end="url(#ash)"/>
           <path class="edge" d="M216,124 H288" marker-end="url(#ash)"/>
           <rect class="band" x="520" y="30" width="224" height="126" rx="6"/>
-          <text class="t" x="532" y="54">异常不自动重跑</text>
+          <text class="t" x="532" y="54">项目方核对异常结果</text>
           <text class="s" x="532" y="76">认领主机失联：冻结</text>
           <text class="s" x="532" y="96">结果未知：待核验</text>
-          <text class="s" x="532" y="116">项目方核对后</text>
-          <text class="m" x="532" y="136">labmon queue retry</text>
+          <text class="m" x="532" y="116">重跑冻结行：retry --force</text>
+          <text class="m" x="532" y="136">移除冻结行：rm --force</text>
           <text class="s" x="16" y="186">按主机算的负载与租期只算本机认领在跑的；同共享盘借来的主机按借用项目一起认领</text>
         </svg>
       </div>

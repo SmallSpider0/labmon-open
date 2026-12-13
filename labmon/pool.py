@@ -4,7 +4,7 @@
 - 配置来自 hosts.toml 的 [pools.<id>]（config.pools，热读取免重启），支持多池、同 worker_home 与单机单池互斥强校验，出站 Agent 主机不能入池；
 - 池里的清单只登记在共享队列（hosts/<池>/shared，#581、#671），池内成员与同共享盘借来的主机由 worker 逐行认领，去哪台由开跑那一刻的真放行定，
   看板不落机、不搬清单（claim_sources 定谁领、tick 记失联与迁移、出池卡统计）；
-- 主机掉线或 worker 失联满 POOL_DOWN_S：它认领着的行冻结（claim_view），queue retry --force 收得回；
+- 主机掉线或 worker 失联满 POOL_DOWN_S：它认领着的行冻结（claim_view），可强制收回重跑或作废移除；
 - 权限与隐私隔离：管理员可见所有池与明细，普通池成员仅见所属池聚合概况，非池成员不可见池概况。
 """
 from __future__ import annotations
@@ -53,7 +53,7 @@ def state_file() -> Path:
 
 def live_hosts() -> set[str]:
     """看板眼里还可能在跑任务的主机：主机清单里没归还的，去掉可能认领共享清单的主机里掉线或 worker 失联满 POOL_DOWN_S 的（tick 记的 down_state）。
-    queue retry --force 收回共享清单的认领行只认不在这里面的主机（#581）：那台在线时行可能还在跑，要停先 queue kill。"""
+    queue retry 与 queue rm 的 --force 只作废不在这里面的主机认领的共享行：那台在线时行可能还在跑，要停先 queue kill。"""
     return claim_view()["live"]
 
 
@@ -67,7 +67,7 @@ def claim_view() -> dict[str, set[str]]:
 
 def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bool:
     """看板口径下这台认领着的共享清单行是不是冻结（#581）：不在 live_hosts（认领它的主机掉线或 worker 失联满 POOL_DOWN_S、已从主机清单删掉）且没标归还
-    （归还的由池内各台代收，不冻结）。项目页的「冻结」与 queue retry --force 的门槛同一口径：页面标冻结的，--force 就收得回；
+    （归还的由池内各台代收，不冻结）。项目页的「冻结」与重试、移除的 --force 共用 live_hosts；
     探针一轮出错、worker 刚停一会儿、主机刚出池都不算（worker 自己按读到的 peers 判，见 deps.list_state，只用于推演）。"""
     if not hid:
         return False
@@ -1310,7 +1310,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
     down_state: dict[str, dict] = {k: dict(v) for k, v in (pst.get("down_state") or {}).items() if isinstance(v, dict)}
 
     # 可能认领共享清单行的主机（池内、借来的，以及同盘域 domain 的自用主机，#671：口径同 claim_sources 的 may_claim）连续失联状态
-    # （复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结、queue retry --force 收得回。
+    # （复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结，可以强制作废认领。
     # 多记几台不认领的无妨：冻结只作用于它认领着的行
     all_pool_hids = {hid for p in pool_map.values() for hid in p["hosts"]} | {
         hid for hid, h in all_h.items() if not h.get("returned") and (may_claim(h) or PJ._is_direct_borrow(h))}

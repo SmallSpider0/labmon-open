@@ -223,7 +223,7 @@ function poolHeadText(host) {
   if (ext.length === 1) return `${hostShort(host)} +${hostShort(ext[0].host)}`;
   return `${hostShort(host)} +${ext.length}外部`;
 }
-// 共享车道（#581）的运行行写认领它的那台；那台失联（frozen）时所有权冻结，确认它不在跑后由项目方 queue retry --force
+// 共享车道（#581）的运行行写认领它的那台；那台失联（frozen）时所有权冻结，项目方可强制收回重跑或作废移除
 const awayText = j => !j.host ? "" : D.lanes.find(l => l.id === j.lane)?.shared
   ? `由 ${hostShort(hostOf(j.host))} 认领` + (j.frozen ? "（所在主机失联，所有权冻结）" : "") : `在 ${hostShort(hostOf(j.host))} 上跑完`;
 const jobLane = (j, l) => laneName(l, D.hosts) + (j.host ? `（${awayText(j)}）` : "");

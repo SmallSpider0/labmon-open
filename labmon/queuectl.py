@@ -1354,10 +1354,26 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
     }
 
 
+def _force_queue_args(target: dict, force: bool) -> dict:
+    if not force:
+        return {}
+    if not target.get("shared"):
+        raise QueueError(409, f"--force 只用于算力池共享清单里所在主机失联或已归还的行；{target['jobs']} 不是共享清单")
+    return {"force": True, "alive": sorted(PO.live_hosts())}
+
+
+def _forced_details(forced: list[dict]) -> str:
+    return "、".join(
+        f"{f.get('name')}（{f.get('host') or '?'}，{f.get('attempt') or '旧行'}"
+        + (f"，留下退出码 {f['rc']}" if f.get("rc") else "") + "）"
+        for f in forced
+    )
+
+
 def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: list[str], *,
-            cascade_after: bool = False, dry_run: bool = False,
+            cascade_after: bool = False, dry_run: bool = False, force: bool = False,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
-    """从已登记队列原子移除尚未运行的任务行（运行中硬拒 409），可选 --cascade-after 级联移除 after= 下游、--dry-run 预览并同步清理 .failed/.verify/.rc + 审计日志（#871）。"""
+    """在清单锁内移除任务，可级联、预览或作废共享清单的失联认领。"""
     if not dry_run:
         try:
             LS.need("修改队列清单")
@@ -1371,13 +1387,15 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 
     snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)
-    snap_run = _snap_running_names(
-        snap, target["root"], target["jobs"],
-        host=target["host"], home=target["home"], standalone=target.get("standalone", False),
-    )
-    busy = [n for n in clean_names if n in snap_run]
-    if busy:
-        raise QueueError(409, f"任务正在运行中，禁止删除：{'、'.join(busy)}")
+    force_args = _force_queue_args(target, force)
+    if not force:
+        snap_run = _snap_running_names(
+            snap, target["root"], target["jobs"],
+            host=target["host"], home=target["home"], standalone=target.get("standalone", False),
+        )
+        busy = [n for n in clean_names if n in snap_run]
+        if busy:
+            raise QueueError(409, f"任务正在运行中，禁止删除：{'、'.join(busy)}")
 
     res = _run_remote(target["host"], target["home"], "queue_rm", {
         "root": target["root"], "jobs": target["jobs"], "project": project,
@@ -1385,6 +1403,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
         **({"shared": True} if target.get("shared") else {}),
         **({"cascade_after": True} if cascade_after else {}),
         **({"dry_run": True} if dry_run else {}),
+        **force_args,
     }, ssh_fn=ssh_fn, who=who)
     if dry_run and res.get("dry_run") is not True:
         raise QueueError(502, "远端未确认 --dry-run 预览模式，请先升级远端 worker 包后重试")
@@ -1392,12 +1411,16 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     removed = list(res.get("removed") or clean_names)
     cascaded = list(res.get("cascaded") or [])
     cleaned_marks = list(res.get("cleaned_marks") or [])
+    forced = [f for f in res.get("forced") or [] if isinstance(f, dict)]
     actor = who.name if who else "system"
     extra = []
     if cascaded:
         extra.append(f"含级联展开 {len(cascaded)} 条：{'、'.join(cascaded[:5])}" + (f" 等 {len(cascaded)} 条" if len(cascaded) > 5 else ""))
     if cleaned_marks:
         extra.append(f"{'将清理' if dry_run else '已清理'} {len(cleaned_marks)} 个状态标记：{'、'.join(cleaned_marks[:5])}" + (f" 等 {len(cleaned_marks)} 个" if len(cleaned_marks) > 5 else ""))
+    if forced:
+        action = "将强制作废认领并移除" if dry_run else "已强制作废认领并移除"
+        extra.append(f"{action}：{_forced_details(forced)}")
     tail = f"（{'；'.join(extra)}）" if extra else ""
     if dry_run:
         msg = (f"[dry-run] 将从 {target['host']} 的 {target['jobs']} 移除 {len(removed)} 条任务："
@@ -1408,8 +1431,9 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
                f"{'、'.join(removed[:5])}" + (f" 等 {len(removed)} 条" if len(removed) > 5 else "") + tail)
         log_events([{
             "kind": "queue_edit", "host": target["host"], "project": project,
-            "action": "rm", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
+            "action": "rm_force" if forced else "rm", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
             "jobs": removed, "msg": msg,
+            **({"forced": forced} if forced else {}),
             **({"cascaded": cascaded} if cascaded else {}),
             **({"cleaned_marks": cleaned_marks} if cleaned_marks else {}),
         }])
@@ -1417,7 +1441,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
         "ok": True, "dry_run": bool(dry_run),
         "host": target["host"], "root": target["root"], "jobs": target["jobs"],
         "project": project, "removed": removed, "cascaded": cascaded,
-        "cleaned_marks": cleaned_marks, "remaining": res.get("remaining"),
+        "cleaned_marks": cleaned_marks, "forced": forced, "remaining": res.get("remaining"),
         "out": f"[labmon] {msg}\n",
     }
 
@@ -1452,8 +1476,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
 
     snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
-    if force and not target.get("shared"):
-        raise QueueError(409, f"--force 只用于算力池共享清单里所在主机失联的行；{target['jobs']} 不是共享清单")
+    force_args = _force_queue_args(target, force)
     if clean_names and not force:              # --force 收回的行在失联主机的旧状态里还显示在跑：只按远端锁内的 current 与 live_hosts 判
         snap_run = _snap_running_names(
             snap, target["root"], target["jobs"],
@@ -1467,7 +1490,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "names": clean_names, "all_failed": bool(all_failed),
         **({"shared": True} if target.get("shared") else {}),
-        **({"force": True, "alive": sorted(PO.live_hosts())} if force else {}),
+        **force_args,
     }, ssh_fn=ssh_fn, who=who)
 
     retried = list(res.get("retried") or [])
@@ -1483,9 +1506,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
     msg = (f"{actor} 重跑 {target['host']} 的 {target['jobs']} 中 {len(retried)} 条失败任务：{'、'.join(retried[:5])}"
            + (f" 等 {len(retried)} 条" if len(retried) > 5 else ""))
     if forced:                                 # 收回的认领行另写清楚从哪台、第几次认领收回，那台留没留下退出码
-        msg += "；其中收回失联主机上的认领行：" + "、".join(
-            f"{f.get('name')}（{f.get('host') or '?'}，{f.get('attempt') or '旧行'}" + (f"，留下退出码 {f['rc']}" if f.get("rc") else "") + "）"
-            for f in forced)
+        msg += "；其中收回失联主机上的认领行：" + _forced_details(forced)
     log_events([{
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "retry_force" if forced else "retry", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
