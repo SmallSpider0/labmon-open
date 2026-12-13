@@ -13,7 +13,7 @@
 | 档 | 适用（本仓库的例子） | 步骤 | 谁做 | 兜底 |
 |---|---|---|---|---|
 | **0 急修** | 维护者在场明说“这里修、不走工作流”（69a0541：“请立即在这里修复 不走工作流子代理 修完直接应用”）；多是[严重 bug](#部署到本机看板完整步骤) | 当前会话在 worktree 里改 → 先写一个在旧代码上会失败的测试 → 跑整套测试 → 推 `origin main` → 当场按[部署步骤](#部署到本机看板完整步骤)部署 → 事后在相关 Issue 记一笔：提交号、改了什么、为什么急（没有相关 Issue 就开一条带 `hotfix` 标签的，记完关掉） | 和维护者对话的那个会话（“总控不改代码、不部署”的明确例外，见[谁做什么](#谁做什么子-agent-怎么派)） | 测试与部署核对；**事后补审**：下一个动到同一块代码的 PR 在正文里列出这几个急修提交，审查一并看；下一批里没有这样的 PR 时，记急修的人在那条 Issue 下请 Codex 看这几个提交（Codex 没审成时请总控派兜底审查） |
-| **1 直接提交 main** | 文档措辞、补测试、明显的单点小修（错字、一处判断写反、漏了转义）；维护者在对话里直接提的纯视觉小调整：措辞、间距、配色、对齐（59e5a65、49ee1ef、#68 的第 1、2 条） | 在 worktree 里改 → 跑测试（纯视觉的跑 `tests.test_pages`，再用[离线预览](#怎么测与离线预览)在内置浏览器里核对）→ 推 `origin main` → 随下一批部署落到主 checkout | 一个实现者，按[角色表](#角色与模型强度表)选模型 | 测试、离线预览。改了显示什么数据或交互行为的不算这一档 |
+| **1 直接提交 main** | 文档措辞、补测试、明显的单点小修（错字、一处判断写反、漏了转义）；维护者在对话里直接提的纯视觉小调整：措辞、间距、配色、对齐（59e5a65、49ee1ef、#68 的第 1、2 条） | 在 worktree 里改 → 跑测试（纯视觉的跑 `tests.test_pages`，再由总控安排[离线预览](#怎么测与离线预览)）→ 推 `origin main` → 随下一批部署落到主 checkout | 一个实现者，按[角色表](#角色与模型强度表)选模型 | 测试、离线预览。改了显示什么数据或交互行为的不算这一档 |
 | **2 小改** | 页面显示或交互的局部 bug、告警文字；不改数据契约，不碰准入、推演、保活、借用、平台操作的逻辑；每个 Issue 预计改动不到 100 行（#11、#28、#33、#40、#66、#72）。日常来的单个 Issue 走它；攒下来的同类几个合成一批（小改批） | 逐个核实（复现，或查代码、状态、日志）→ 每个 Issue 写一条“根因 + 改法”评论，自己定的与按推荐先做的都不等 → 每个 Issue 一个提交 → 一个 PR → [审查](#完整审查清单与兜底审查流程) → 通过就合并 → 进下一批部署 | 一个实现者，按[角色表](#角色与模型强度表)选模型 | `tests.test_pages`、离线预览；要升档的拆出去 |
 | **3 标准** | 改行为但局限在一两个模块，或页面新功能（显示的数据变了）（#43、#49、#52、#56、#58、#61、#68 的第 3 条） | 核实 → 设计说明贴 Issue（影响清单只展开涉及的维度，其余一行写“无关：维度号 + 理由”）→ 没有“必须等”的问题就不停，直接实现 → PR → 审查 → 修 → 合并 → 进下一批部署 | 同一个 agent 从设计做到实现 | 设计说明照样贴在 Issue 上，维护者随时能改；审查对照影响清单 |
 | **4 核心** | 调度（准入、放行顺序、推演、估计、CPU 与内存记账）、保活、借用、平台操作、跨主机逻辑、数据契约；新功能方向与页面布局（#20、#25、#29–#31、#37、#38、#65、#67、#69） | 设计说明（17 维逐个写）→ 只有“必须等”的那几项等维护者定，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 修复复核（只在兜底审查、且修复动到核心逻辑时，见[审查](#完整审查清单与兜底审查流程)）→ 合并 → 进下一批部署 | 按[角色表](#角色与模型强度表)选设计者，定了由它接着实现，不中途换人；同一区域的几个 Issue 可由一个设计 agent 一起调研，PR 仍然一个 Issue 一个 | 全部防线 |
@@ -184,11 +184,11 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - 实际模型与强度（使用环境默认或回退时注明）；“用中文回复与汇报，先读 AGENTS.md「沟通与主动推进」，追查连带影响并做到验收，核查是否重复平台化实验会话职责”。
   - **2 轮返工熔断标配**：“同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按优先级四选一复核或拆单，再推送。”
   - **测试防膨胀与巨型函数随改随拆标配**（#897）：日常用 `tests/run.py --size small,medium`、提交前跑全量与 `tests/run.py sim`；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能。
-  - 总控已知、已排除的东西（有才写）。
-  - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；安排页面验收时，提醒[用内置浏览器并清理本任务开的标签](#怎么测与离线预览)；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
+  - **浏览器验收红线标配**。编码子代理与 CLI 代理严禁调用宿主机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。前端视觉验收由总控通过 Antigravity 的 `browser` 子代理或 Claude 桌面内置浏览器完成，也可交人工核验。
+  - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
   - Issue 号、PR 号、提交号从 `gh` 的输出复制，不凭记忆写（#57 的 brief 把号写成了 56）；子 agent 用到 PR 号、提交号时自己用 `gh` 查，不照抄 brief。
   - 唯一实现表在 `docs/concepts.md`（不随 `AGENTS.md` 自动加载），动手前在里面搜要动的概念。
-  - 其余照 `AGENTS.md`（已自动加载）与 Issue 原文：brief 不复述 Issue 内容、不加实现方案。
+  - 补充总控已知或已排除的情况。其余照 `AGENTS.md` 与 Issue 原文，brief 不复述 Issue 内容、不加实现方案。
 - **负责部署的 agent 不在 worktree 里派**（派工工具不启用独立 worktree 隔离，如 Agent 工具不加 `isolation: worktree`，直接在主 checkout 派工）：worktree 里的 agent 对主 checkout 执行不了 git，拉不了代码、重启不了看板（11-08 介绍页与 #28 措辞两次卡在这里）。直接提交 main 的改动同理：在 worktree 里改完推到 `origin main`，由在主 checkout 的部署 agent 收尾（2026-11-08 维护者定）。
 - **兜底审查用全新的子 agent**，只给 PR 号与档位（PR 正文里有 Issue 与影响清单），不给实现者的结论，免得被带着走。
 - **交接**：一个子 agent 停在检查点（设计写完、实现与测试过了、PR 开了），交接写在 Issue 评论里，按「沟通与主动推进」附当前目标、最新决定、已验证证据与剩余工作。交接预算按当前会话的上下文预算与窗口上限判断；需要交接时做到下一个检查点，不在调试或比较方案做到一半时交接。
@@ -285,13 +285,12 @@ python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度模拟
   3. `tests`（轻量汇总门控，产出与分支保护 100% 兼容的 check 名 `tests (3.11)` / `tests (3.12)` / `tests (3.13)`，分支保护当前必填项为 `tests (3.11)`、`tests (3.12)`、`worker-py38`）：调用 `tools/ci_summary.py` 校验两路均未取消、单测与 `flake8`/`ruff`/`pkg`/`sim` 门控全通过、分片并行健康与集合守恒（任一分片崩溃/超时/非零退出或集合不守恒均阻断标红）、且两路用例总数满足零漏跑零重叠断言，将按尺寸耗时表、并行分片摘要与全局最慢 20 项写入 Job Summary；在 `pull_request`（Python 3.11）下额外展示 `git diff --numstat` 的测试/源码新增行数比（纯展示不阻断 CI，> 2 时提示在 PR 正文说明理由）。同一份 diff 按源码路径生成「帮助文档核对提醒」，只列出未触碰的文档及对应锚点或图示。无基准或 Git 不可用时跳过提醒，结果不影响门控，也不能代替人工核对。
   4. `worker-py38`：在 Python 3.8 容器编译、导入并经 `tools/py38_smoke.py` 真实执行服务器端脚本（worker / probe / agent / ephemeral）与 `tools/issue_watch.py` 无副作用核心入口。
   测试不依赖宿主机：worker 测试经 `fixtures.no_host` 不读本机 `/proc` 与 cgroup，launchctl/systemctl/钥匙串/通知均打桩；确实只能在 macOS 上跑的个别用例用 `skipUnless(sys.platform == "darwin")` 并注明原因。
-- **Windows 宿主机本地校验边界**：Windows 开发者**无需**借道 WSL `/mnt/<盘符>`（9P 跨盘访问高开销且易慢/锁文件）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `tests.test_pages` 与 `preview.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。若确需在 WSL2 本地复现 Linux 专用用例，须将仓库工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`），不要在 `/mnt/c` 等跨盘挂载路径下直接运行全量测试。
+- **Windows 宿主机本地校验边界**：Windows 开发者**无需**借道 WSL `/mnt/<盘符>`（9P 跨盘访问高开销且易慢/锁文件）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `tests.test_pages`），Linux 全量回归统一交由 GitHub Actions CI 兜底。若确需在 WSL2 本地复现 Linux 专用用例，须将仓库工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`），不要在 `/mnt/c` 等跨盘挂载路径下直接运行全量测试。
 - **跨主机与公共夹具**：多机调度/跨主机依赖场景优先复用 `tests/scenario.py` 的链式 `World`（共享 HOME 用 `.shared()`、独立主机用 `.standalone()`，内部走真实上游构造器）或 `tests/fixtures.Hosts`（例子见 `tests/worker/test_crosshost.py` 的 `CrossHostTest` 与 `tests/test_cross_host_deps.py`）；大段结构回归用 `tests/golden.py` 的 `assert_golden`（更新基线用 `LABMON_UPDATE_GOLDEN=1`）。
-- 改了页面：`tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题补在 `tests/pages/checks/` 对应模块（统一入口为 `tests/pages/check.js`）。然后在各客户端对应的浏览器工具核对离线预览（`#/`、`#/hosts`、`#/hosts/scm`、`#/hosts/custom`、`#/hosts/colab`、`#/disk`、`#/people`、`#/host/srv-a`、`#/p/proj-a`、抽屉），宽屏与窄屏各看一次（截图不进分支，PR 正文按模板用文字写看了哪些路由、各看到了什么），确认控制台没有报错；改了按身份收起的按钮、账号自助与人员管理或登录页的，`--as` 的三种身份都看。预览怎么起（`tests/pages/preview.py`、worktree 里不能按名字起的情况）、窄屏、读控制台与它放了哪些数据（只该有 404、501 两类报错），见 [tests/pages/README.md](../tests/pages/README.md)。
-- 页面人工验收方式按客户端并列：
-  1. **Antigravity**：使用 `browser` 子代理（`Model: "flash"`）核验离线预览页面与控制台报错；Swarm worker 若环境无内置浏览器工具，可回退本机无头浏览器脚本核对，或交总控调 `browser` 验收；
-  2. **Claude 桌面应用**：使用内置浏览器（Browser 面板，`mcp__Claude_Browser__*`）；缺省参数在 `.claude/launch.json` 登记为 `labmon-preview`，worktree 子 agent 后台跑 `preview.py` 并用 `preview_start` 传 url 检验；
-  3. **Codex / CLI 等无原生内置浏览器环境**：后台启动 `preview.py` 后，用无头浏览器脚本（或测试桩）做 DOM / 接口核对，或交总控/人工核验。
+- 改了页面：`tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题补在 `tests/pages/checks/` 对应模块（统一入口为 `tests/pages/check.js`）。总控通过内置浏览器或安排人工核对离线预览（`#/`、`#/hosts`、`#/hosts/scm`、`#/hosts/custom`、`#/hosts/colab`、`#/disk`、`#/people`、`#/host/srv-a`、`#/p/proj-a`、抽屉），宽屏与窄屏各看一次（截图不进分支，PR 正文按模板用文字写看了哪些路由、各看到了什么），确认控制台没有报错；改了按身份收起的按钮、账号自助与人员管理或登录页的，`--as` 的三种身份都看。预览怎么起（`tests/pages/preview.py`、worktree 里不能按名字起的情况）、窄屏、读控制台与它放了哪些数据（只该有 404、501 两类报错），见 [tests/pages/README.md](../tests/pages/README.md)。
+- **Antigravity**。总控调用 `browser` 子代理，使用 `Model: "flash"` 检查离线预览和控制台。Swarm worker 缺少内置浏览器工具时，页面校验只跑 `tests/run.py tests/test_pages.py`（Node DOM 桩），视觉验收交总控调用 `browser`。
+- **Claude 桌面应用**。总控使用 Browser 面板的内置浏览器。默认通过 `preview_start` 按 `labmon-preview` 启动，预览 worktree 时用 `preview.py` 起服务，再向 `preview_start` 传 URL。
+- **Codex、CLI 等无原生内置浏览器的环境**。页面校验只跑 `tests/run.py tests/test_pages.py`（Node DOM 桩）和静态检查。宽屏与 375 像素窄屏的视觉验收交总控通过内置浏览器或人工核验。严禁在终端或沙箱内启动本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器，避免沙箱内浏览器因 `SIGABRT` 崩溃弹窗。
 - **验收用完立即清理标签与进程**（#224）。开本任务专用的标签与服务，用完立即关闭打开的标签并停掉预览服务（如 `tabs_close`、`preview_stop` 或结束后台 `preview.py` 进程），失败或中断也清理；只关确认由本任务开的标签。先关预览标签，再停预览服务。验收结果写明是否已确认清理完毕。中断时有残留就记在交接里，写清可识别的标签或没停的预览服务，便于接手清理。
 - Bash 里的 `grep` 是 shell 函数，要计数或要可靠结果时用 `/usr/bin/grep`。
 

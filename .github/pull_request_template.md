@@ -44,7 +44,7 @@ Closes #
 - [ ] 跨主机的逻辑：多主机用例（`tests/scenario.py` 的 `World` 或 `tests/fixtures.Hosts`）
 - [ ] 涉及热路径或推演：按真实最坏规模的性能回归用例（断言调用次数或耗时上限），并写出同一输入改前、改后的基准耗时（达不到余量不合并）；无关写“无关”
 - [ ] 改了页面：首屏与轮询的渲染耗时或载荷大小的改前、改后数字（`tests.test_pages` 的 node DOM 桩里计时，载荷按 JSON 字节数）；无关写“无关”
-- [ ] 改了页面：`tests/pages` 补了快照与断言，在内置浏览器里用离线预览（`tests/pages/preview.py`，见 AGENTS.md「怎么测」与 tests/pages/README.md）逐个路由核对，`read_console_messages` 没有报错；看过桌面与窄屏（`resize_window` 的 mobile，375 宽）两档：写明路由、结果及本任务开的标签与预览服务是否已清理（`gh` 传不了图片，不把截图提交进分支；只允许提交合成离线预览截图，提交前核对画面不含私人信息）
+- [ ] 改了页面：在 `tests/pages` 补了快照与断言。总控通过内置浏览器或安排人工验收合成离线预览，逐个核对路由的桌面宽屏、375 像素窄屏和控制台。写明路由、结果及标签与预览服务的清理状态。预览步骤见 [tests/pages/README.md](../tests/pages/README.md)。截图仅用合成数据，不提交进分支。
 
 **测试增量与重构红线**（#897；不涉及写“无关”）
 - [ ] 新测试继承 `SmallTest` / `MediumTest` / `LargeTest`，单个 `def test_*` ≤ 60 行，已通过 `tests/test_suite_ratchet.py`（7 项棘轮只降不升），并优先复用 `World` / `golden` / `sim` 与表驱动 `subTest`

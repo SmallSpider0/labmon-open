@@ -323,7 +323,7 @@ html { scroll-behavior: smooth; }
       <thead><tr><th>档</th><th>适用</th><th>怎么走</th><th>谁做</th></tr></thead>
       <tbody>
         <tr><td class="lvl">0 急修</td><td>维护者在场明说“这里修、不走工作流”；多是严重 bug（定义见按批部署那一步）</td><td>当前会话在 worktree 里改 → 先写失败的测试 → 整套测试 → 推 main → 当场部署 → 事后在 Issue 记一笔（没有就开一条 <code>hotfix</code>，记完关掉）。下一个动到同一块代码的 PR 一并审这几个提交；下一批里没有这样的 PR，就在那条 Issue 下请 Codex（没审成时兜底审查）看一眼</td><td>和维护者对话的那个会话（“总控不改代码”的例外）</td></tr>
-        <tr><td class="lvl">1 直接提交 main</td><td>文档措辞、补测试、单点小修（错字、一处判断写反、漏了转义）；维护者点名的纯视觉调整</td><td>worktree 里改 → 测试（视觉的跑 <code>tests.test_pages</code> 加内置浏览器离线预览，验收标签用完即关）→ 推 main → 随下一批部署</td><td>按<a href="#roles">角色表</a>选实现者</td></tr>
+        <tr><td class="lvl">1 直接提交 main</td><td>文档措辞、补测试、单点小修（错字、一处判断写反、漏了转义）；维护者点名的纯视觉调整</td><td>worktree 里改 → 测试（视觉的跑 <code>tests.test_pages</code> 加总控安排的离线预览，验收标签用完即关）→ 推 main → 随下一批部署</td><td>按<a href="#roles">角色表</a>选实现者</td></tr>
         <tr><td class="lvl">2 小改</td><td>页面显示或交互的局部 bug、告警文字；不改数据契约，不碰准入、推演、保活、借用、平台操作；每个 Issue 不到约 100 行</td><td>核实 → “根因 + 改法”评论（不等）→ 每个 Issue 一个提交 → 一个 PR → 审查 → 合并 → 进部署批。日常单个 Issue 不为凑批而等；同一块代码有没合并的 PR 就并进去；攒下来的一批最多 4 个、约 300 行</td><td>按<a href="#roles">角色表</a>选实现者</td></tr>
         <tr><td class="lvl">3 标准</td><td>改行为但局限在一两个模块；页面新功能（显示的数据变了）</td><td>核实 → 设计说明（只展开涉及的维度）→ 没有“必须等”的就不停 → 实现 → PR → 审查 → 合并 → 进部署批</td><td>同一个 agent 从设计做到实现</td></tr>
         <tr><td class="lvl">4 核心</td><td>调度（准入、放行顺序、推演、估计、CPU 与内存记账）、保活、借用、平台操作、跨主机、数据契约；新功能方向、页面布局</td><td>设计说明（17 维逐个写）→ 只等“必须等”的，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 修复复核（只在兜底审查、且修复动到核心逻辑时）→ 合并 → 进部署批。一个 Issue 一个 PR；跨多个正交切面的核心改动优先按“底层唯一分类/权限 → 上层投影/界面”拆成串联小 PR</td><td>按<a href="#roles">角色表</a>选设计者，定了接着实现</td></tr>
@@ -371,14 +371,15 @@ html { scroll-behavior: smooth; }
     <li>实际模型与强度（默认或回退时注明）；“用中文回复与汇报”。总控已知、已排除的东西（有才写）。</li>
     <li><b>2 轮返工熔断标配</b>：写明“连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按<a href="#review-options">优先级四选一</a>复核或拆单，再推送”。</li>
     <li><b>测试防膨胀与随改随拆标配</b>（#897）：日常用 <code>tests/run.py --size small,medium</code>、提交前跑全量与 <code>tests/run.py sim</code>；新测试继承三尺寸基类、单方法 ≤ 60 行、过 <code>tests/test_suite_ratchet.py</code>；触碰 &gt;150 行旧函数先做纯拆分提交再改功能。</li>
-    <li>一句事先同意的事（子 agent 不再请示）；安排页面验收时提醒用内置浏览器并清理本任务开的标签；<code>gh issue create</code> 后紧接着 <code>issue_watch.py mark N</code>。</li>
+    <li><b>浏览器验收红线标配。</b>编码子代理与 CLI 代理严禁调用本机或无头浏览器。视觉验收由总控通过内置浏览器或安排人工完成。</li>
+    <li>一句事先同意的事（子 agent 不再请示）；<code>gh issue create</code> 后紧接着 <code>issue_watch.py mark N</code>。</li>
     <li>号从 <code>gh</code> 的输出复制，不凭记忆写；子 agent 用到 PR 号、提交号时自己查，不照抄 brief。</li>
     <li>其余照 AGENTS.md 与 Issue 原文：brief 不复述 Issue、不加实现方案。</li>
   </ul>
   <ul class="prose" style="margin-top:12px">
     <li><b>兜底审查用全新的子 agent</b>，只给 PR 号与档位，不给实现者的结论，免得被带着走；先读 diff 和改动函数的调用点，不通读整个模块。发现影响清单缺一维，在审查评论里提，由实现者补进 <code>docs/interactions.md</code>。</li>
     <li><b>页面二级操作：短的用按钮旁浮窗，长的用抽屉。</b>小菜单、短确认与短表单沿用同一浮窗组件，按钮写完整动作名，开合保持原布局；多行列表、多项选择用抽屉。确认里的风险按“结论 → 要勾的 → 折叠细节”分层。验收覆盖键盘、焦点、桌面定位和窄屏贴底。</li>
-    <li><b>页面验收按客户端并列。</b>Antigravity 环境改用 <code>browser</code> 子代理（<code>flash</code>），Swarm worker 无浏览器工具时可回退本机无头浏览器脚本或交总控调 <code>browser</code> 验收；Claude 桌面应用使用内置浏览器（Browser 面板，<code>mcp__Claude_Browser__*</code>）配合 <code>.claude/launch.json</code> 或后台 <code>preview.py</code> 传 url 检验；Codex/无内置浏览器环境使用无头浏览器脚本核验或由总控核对。窄屏按 375 宽检验，控制台确认无报错。尽量复用一个本任务专用标签或实例，用完立即清理标签并停止预览服务（如 <code>tabs_close</code>、结束后台命令），失败或中断也清理。报告确认是否清理完毕，有残留的在交接里说明。<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#怎么测">完整规则</a>，预览的具体做法见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/tests/pages/README.md">tests/pages/README.md</a></li>
+    <li><b>页面验收。</b>编码代理严禁拉起本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。无内置浏览器的环境只跑 <code>tests/run.py tests/test_pages.py</code> 的 Node DOM 桩和静态检查。视觉验收由总控调用 Antigravity 的 <code>browser</code> 子代理（<code>Model: "flash"</code>）、使用 Claude 桌面内置浏览器或安排人工完成。检查桌面宽屏、375 像素窄屏与控制台。验收结束或中断时关掉本任务的标签并停掉预览服务，在结果中确认清理状态，有残留就在交接里说明。<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#怎么测与离线预览">完整规则</a>，预览步骤见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/tests/pages/README.md">tests/pages/README.md</a>。</li>
     <li><b>验收写入隔离，测试项目用完直接删除。</b>默认用临时 <code>LABMON_STATE</code>、测试主机清单、测试看板和日志。
       获准的真机验收另用独立测试登记、清单、状态、日志与用量，先核与生产 worker 在设备上互斥，且测试记录不会进生产历史。不能隔离时，生产只做获准的只读核验，写入在隔离环境测。
       任务收尾、撤掉临时登记并停止测试实例后，直接删除本轮且归属明确的隔离测试项目、状态和产物，不走归档；报告清理结果，有残留写进交接。
