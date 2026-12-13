@@ -1796,6 +1796,10 @@ module.exports = function register(ctx) {
     const wbarM = admPool.match(/<div class="bar pool-wbar[^"]*"[^>]*>[\s\S]*?<\/div>/);
     ok(wbarM && !wbarM[0].includes("<span>"),
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
+    const legM = admPool.match(/<div class="pw-leg">([\s\S]*?)<\/div>/);
+    const legTxt = legM ? legM[1].replace(/<[^>]+>/g, "") : "";
+    ok(legM && legTxt.includes("×2") && !legTxt.includes("（") && !legTxt.includes("约 "),
+       "成员调度份额图例应仅保留成员名与权重，不再展示括号百分比或折算卡数");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
     // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行（pool.queue_text 同一说法）
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
