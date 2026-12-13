@@ -17,7 +17,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 - **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue`（或 Colab 的 `labmon colab launch worker`）排队、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。只有秒级短命令（单测、lint、快速调试）可直接本地跑。排队/调度/告警异常不私自绕开；若遇工具缺陷或被迫手动绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
 - **不逃 CPU 记账**：耗核任务不写 `cpus=0`（只给几乎不占核的监督/等待脚本）。代码按 `$LABMON_CPUS` 限制线程与多进程数，带 GPU 主机自动预留保底核，纯 CPU 任务自动封顶、降优先级。
 - **不 SSH kill 任务、不碰 GPU 空载保活**：中止卡死或跑偏的在跑任务只用 `labmon queue kill`；绝不自行 `ka.sh start/stop` 或 kill **GPU 空载保活**进程，由 worker 与看板管。
-- **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败一律走 `labmon queue new / par / add / rm / retry`，不 SSH 改 `.txt` / `.env`，不手删 `.failed`（[lists.md「命令」](lists.md#命令)；`queue move` 与手动 `worker add` 归入进阶/附录）。
+- **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败一律走 `labmon queue new / par / add / rm / retry`，不 SSH 改 `.txt` / `.env`，不手删 `.failed`（[lists.md「命令」](lists.md#命令)；`queue move` 与手动 `worker add` 归入进阶/附录）。共享清单的冻结认领核对结果后，需要重跑用 `labmon queue retry --force`，无需重跑用 `labmon queue rm --force` 直接作废并移除。
 - **不绕开估计与告警**：被 OOM、旧峰值或告警挡住时，不改任务名、不换 tag、不拆清单绕开，按 [alerts.md](alerts.md) 处理（确实代码瘦身后用 `labmon worker reset-hist` 写水印）。
 - **进度行要真**：每个任务打印随真实步数推进的 `PROGRESS k/N`（`k > 0` 才算有效进度），严禁外层 shell 打 `0/1`、`1/1` 假壳（[lists.md「进度行」](lists.md#进度行必须)）。
 - **一个项目只一个会话挂 `labmon wait`**，不经管道过滤输出（不写 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。

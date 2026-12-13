@@ -1240,7 +1240,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--before", help="插在指定未跑任务名之前")
     p_add.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑/失败任务行并清理 .failed/.verify/.rc（禁删运行中，支持 --cascade-after 与 --dry-run）")
+    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑/失败任务行并清理 .failed/.verify/.rc（禁删在线运行任务，可级联移除或预览）")
     p_rm.add_argument("host", help="目标主机 id 或共有池入口")
     p_rm.add_argument("jobs", help="清单文件名（相对 root）")
     p_rm.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1248,6 +1248,8 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--job", action="append", dest="job_names", required=True, help="要移除的任务名（可多次指定）")
     p_rm.add_argument("--cascade-after", action="store_true", dest="cascade_after", help="在远端锁内级联移除同清单未完成的 after= 传递下游（不含 afterany= 与已完成 .done）")
     p_rm.add_argument("--dry-run", action="store_true", dest="dry_run", help="仅预览将移除的任务与状态标记，不写盘、不记审计")
+    p_rm.add_argument("--force", action="store_true",
+                      help="强制移除共享清单中由失联满 10 分钟或已归还的主机认领的行；在线运行中的任务仍拒删")
     p_rm.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_rm.add_argument("--json", action="store_true", help="输出原始 JSON")
 
@@ -1362,6 +1364,7 @@ def cmd_queue(argv: list[str]) -> int:
             "project": pid, "host": a.host, "jobs": a.jobs, "names": a.job_names,
             **({"cascade_after": True} if a.cascade_after else {}),
             **({"dry_run": True} if a.dry_run else {}),
+            **({"force": True} if a.force else {}),
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/rm", body)

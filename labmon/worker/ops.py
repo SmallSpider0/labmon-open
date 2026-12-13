@@ -482,6 +482,44 @@ def _remove_marks(st_dir, mark_files):
             pass
 
 
+def _is_shared_claim(claim, shared):
+    host, attempt = claim
+    return bool(attempt or (shared and host))
+
+
+def _force_claims(st_dir, busy, claims, shared, alive, act_hint):
+    not_claim = [n for n in busy if not _is_shared_claim(claims.get(n, ("", "")), shared)]
+    if not_claim:
+        raise _OpError(409, "--force 只用于共享清单认领行：%s" % "、".join(not_claim))
+    live = ["%s（主机 %s）" % (n, claims[n][0]) for n in busy if claims[n][0] in alive]
+    if live:
+        raise _OpError(409, "所在主机还在线，不能 --force %s：%s；要停先用 labmon queue kill" % (act_hint, "、".join(live)))
+    forced = []
+    for n in busy:
+        host, attempt = claims[n]
+        item = {"name": n, "host": host, "attempt": attempt}
+        try:
+            with open(os.path.join(st_dir, "%s.%s.rc" % (n, attempt)), encoding="utf-8", errors="replace") as fh:
+                item["rc"] = fh.read().strip()
+        except OSError:
+            pass
+        forced.append(item)
+    return forced
+
+
+def _drop_current(st_dir, drop_names):
+    """调用方持清单锁，只移除指定认领行。"""
+    if not drop_names:
+        return
+    cf = os.path.join(st_dir, "current")
+    with open(cf, encoding="utf-8", errors="replace") as fh:
+        keep = [line for line in fh.read().splitlines() if line.split() and line.split()[0] not in drop_names]
+    if keep:
+        _write_atomic(cf, "\n".join(keep) + "\n")
+    else:
+        os.remove(cf)
+
+
 def op_queue_rm(cfg, **_ctx):
     root, jobs = cfg["root"], cfg["jobs"]
     project = cfg.get("project") or ""
@@ -489,6 +527,9 @@ def op_queue_rm(cfg, **_ctx):
     cascade_after = bool(cfg.get("cascade_after"))
     dry_run = bool(cfg.get("dry_run"))
     shared = bool(cfg.get("shared"))
+    force = bool(cfg.get("force"))
+    if force and not shared:
+        return _err(409, "--force 只用于共享清单")
     expect = cfg.get("expect")
     want = set(names)
     paths = _safe_list_paths(root, jobs)
@@ -499,16 +540,17 @@ def op_queue_rm(cfg, **_ctx):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-        cur, done, _failed, _cl, _vf = _locked_state(st_dir)
+        cur, done, _failed, claims, _vf = _locked_state(st_dir)
         direct_busy = [n for n in names if n in cur]
-        if direct_busy and not cascade_after:
+        if not force and direct_busy and not cascade_after:
             return _err(409, "任务正在运行中，禁止删除：%s" % "、".join(direct_busy))
         parsed = _P.parse_job_lines(txt)
         present = {nm for _, nm, _, _ in parsed}
         gone = []
         cascaded = []
+        downstream = []
         if expect is not None:
-            if direct_busy:
+            if not force and direct_busy:
                 return _err(409, "任务正在运行中，禁止删除：%s" % "、".join(direct_busy))
             have = {}
             for _, nm, _, raw in parsed:
@@ -529,7 +571,7 @@ def op_queue_rm(cfg, **_ctx):
                 want = want | set(cascaded)
                 removed = list(names) + [n for n in cascaded if n not in set(names)]
                 cascade_busy = [n for n in cascaded if n in cur]
-                if direct_busy or cascade_busy:
+                if not force and (direct_busy or cascade_busy):
                     parts = []
                     if direct_busy:
                         parts.append("、".join(direct_busy))
@@ -537,15 +579,18 @@ def op_queue_rm(cfg, **_ctx):
                         parts.append("级联展开命中：%s" % "、".join(cascade_busy))
                     return _err(409, "任务正在运行中，禁止删除（%s）" % "；".join(parts))
             else:
-                if downstream:
-                    return _err(
-                        409,
-                        "清单内仍有未完成任务通过 after= 依赖待删任务，禁止漏删下游：%s（如需一并移除失败任务及全部 after= 下游，请加 --cascade-after）"
-                        % "、".join(downstream),
-                    )
                 removed = list(names)
+        forced = _force_claims(st_dir, [n for n in removed if n in cur], claims, shared,
+                               set(cfg.get("alive") or ()), "删除") if force else []
+        if downstream and not cascade_after:
+            return _err(
+                409,
+                "清单内仍有未完成任务通过 after= 依赖待删任务，禁止漏删下游：%s（如需一并移除失败任务及全部 after= 下游，请加 --cascade-after）"
+                % "、".join(downstream),
+            )
+        forced_names = {f["name"] for f in forced}
         cleaned_marks = (
-            _list_removable_marks(st_dir, want, shared=shared, keep_names=present - want, cur=cur)
+            _list_removable_marks(st_dir, want, shared=shared, keep_names=present - want, cur=cur - forced_names)
             if expect is None else []
         )
         drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
@@ -554,6 +599,7 @@ def op_queue_rm(cfg, **_ctx):
         new_txt = "\n".join(kept) + ("\n" if kept else "")
         if not dry_run:
             _write_atomic(jp, new_txt)
+            _drop_current(st_dir, forced_names)
             if cleaned_marks:
                 _remove_marks(st_dir, cleaned_marks)
     return {
@@ -561,6 +607,7 @@ def op_queue_rm(cfg, **_ctx):
         "dry_run": dry_run,
         "removed": removed,
         "cascaded": cascaded,
+        "forced": forced,
         "cleaned_marks": cleaned_marks,
         "gone": gone,
         "remaining": len(_P.parse_job_lines(new_txt)),
@@ -600,16 +647,11 @@ def op_queue_retry(cfg, **_ctx):
                 held = [
                     "%s（主机 %s）" % (n, claims[n][0])
                     for n in busy
-                    if claims.get(n, ("", ""))[1] or (shared and claims.get(n, ("", ""))[0])
+                    if _is_shared_claim(claims.get(n, ("", "")), shared)
                 ]
                 tip = "；共享清单的行所在主机失联、确认那台不在跑了，可加 --force 收回：%s" % "、".join(held) if held else ""
                 return _err(409, "任务正在运行中，禁止重跑：%s%s" % ("、".join(busy), tip))
-            not_claim = [n for n in busy if not (claims.get(n, ("", ""))[1] or (shared and claims.get(n, ("", ""))[0]))]
-            if not_claim:
-                return _err(409, "--force 只用于共享清单里所在主机失联的行，这些行不是共享认领的：%s" % "、".join(not_claim))
-            live = ["%s（主机 %s）" % (n, claims[n][0]) for n in busy if claims[n][0] in alive]
-            if live:
-                return _err(409, "所在主机还在线，这些行可能还在跑，不能 --force：%s；要停先用 labmon queue kill" % "、".join(live))
+            forced = _force_claims(st_dir, busy, claims, shared, alive, "重跑")
             already_done = [n for n in names if n in done]
             if already_done:
                 return _err(409, "任务已完成（.done），不能用 queue retry 重跑：%s" % "、".join(already_done))
@@ -617,30 +659,12 @@ def op_queue_retry(cfg, **_ctx):
             if not_failed:
                 return _err(409, "任务不在失败或待核验状态（缺少 .failed / .verify）：%s" % "、".join(not_failed))
             targets = names
-            forced = [{"name": n, "host": claims[n][0], "attempt": claims[n][1]} for n in busy]
-            for f in forced:
-                try:
-                    with open(os.path.join(st_dir, "%s.%s.rc" % (f["name"], f["attempt"])), "r", encoding="utf-8", errors="replace") as rfh:
-                        f["rc"] = rfh.read().strip()
-                except OSError:
-                    pass
         new_failed = failed - set(targets)
         cur_after = cur - {f["name"] for f in forced}
         cyc = check_cycle(txt, project, done, new_failed, cur_after)
         if cyc:
             return _err(400, "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc)
-        if forced:
-            cf = os.path.join(st_dir, "current")
-            gone = {f["name"] for f in forced}
-            with open(cf, "r", encoding="utf-8", errors="replace") as cfh:
-                keep = [line for line in cfh.read().splitlines() if line.split() and line.split()[0] not in gone]
-            if keep:
-                _write_atomic(cf, "\n".join(keep) + "\n")
-            else:
-                try:
-                    os.remove(cf)
-                except FileNotFoundError:
-                    pass
+        _drop_current(st_dir, cur - cur_after)
         _remove_marks(
             st_dir,
             _list_removable_marks(st_dir, targets, shared=shared, keep_names=present - set(targets), cur=cur_after),

@@ -3386,12 +3386,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_queue_rm(self, act: str, body: dict, who: U.Ident) -> None:
         jnames = _queue_job_names(body)
-        cascade_after = bool(body.get("cascade_after"))
-        dry_run = bool(body.get("dry_run"))
+        force = _queue_bool(body, "force")
+        cascade_after = _queue_bool(body, "cascade_after")
+        dry_run = _queue_bool(body, "dry_run")
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.rm_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, cascade_after=cascade_after, dry_run=dry_run,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
+            jnames, cascade_after=cascade_after, dry_run=dry_run, force=force,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
             root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         if not dry_run:
@@ -3459,7 +3460,7 @@ class Handler(BaseHTTPRequestHandler):
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.retry_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, all_failed=bool(body.get("all_failed")), force=body.get("force") is True,
+            jnames, all_failed=bool(body.get("all_failed")), force=_queue_bool(body, "force"),
             root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         self.board.overview.wake.set()
@@ -4330,6 +4331,13 @@ AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                
 
 def _str_field(body: dict, key: str) -> str:
     return str(body.get(key) or "")
+
+
+def _queue_bool(body: dict, key: str) -> bool:
+    value = body.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise U.Denied(400, f"{key} 必须是布尔值")
+    return value is True
 
 
 def _queue_job_names(body: dict) -> list[str] | None:
