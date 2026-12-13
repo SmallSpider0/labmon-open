@@ -18,6 +18,7 @@ const MODULES = [
   "./checks/home.js",
   "./checks/host.js",
   "./checks/fleet.js",
+  "./checks/fleet_sync.js",
   "./checks/manage.js",
   "./checks/project.js",
   "./checks/timeline.js",

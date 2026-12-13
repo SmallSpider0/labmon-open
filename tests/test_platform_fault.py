@@ -29,13 +29,106 @@ class PlatformFaultTest(SmallTest):
     def tick(self, now, start):
         fleetops.auto_recover_tick(self.cfg, hosts=[], t=now, start_fn=start, notify_fn=mock.Mock())
 
-    def test_faults_take_turns_and_stopped_job_starts_at_cooldown_expiry(self):
-        self.cfg["auto_recover_cool_min"] = 5
-        cool_s = 5 * 60
+    def _save_clone(self, *, known_id=None):
         clone = {"taskName": "job-a", "cloneTaskRoleVOList": [
             {"cloneTaskHostPortDTOList": [{"hostPort": 15001, "containerPort": 22}]}
         ]}
-        save_json(fleet.state_file("boot.json"), {"srv-a": {"job_id": "job-id-a", "clone": clone}})
+        save_json(fleet.state_file("boot.json"), {"srv-a": {"job_id": known_id, "clone": clone}})
+
+    def _job_page(self, *active):
+        history = [{"id": f"past-{i}", "taskName": "job-a", "poolName": "pool-pub", "status": "stopped"}
+                   for i in range(platform_api.JOB_PAGE_SIZE - len(active))]
+        return platform_api.JobPage({"workManageVOList": [*active, *history], "total": 80})
+
+    def test_truncated_named_page_only_uses_positive_evidence(self):
+        self.cfg["servers"] = self.slots[:1]
+        start = mock.Mock()
+        a = {"id": "job-id-a", "taskName": "job-a", "poolName": "pool-pub", "status": "waiting"}
+        other = dict(a, id="job-id-other")
+        for known_id, visible, fault, cool in (
+            ("job-id-a", [a, other], True, 1800),
+            (None, [a, a], True, 1800),
+            (None, [a, other], False, 1800),
+            ("job-id-other", [a], False, 1800),
+            ("job-id-a", [dict(a, poolName="pool-private")], False, fleetops.RECOVER_ERR_COOL_S),
+            ("job-id-a", [], False, fleetops.RECOVER_ERR_COOL_S),
+        ):
+            with self.subTest(known_id=known_id, visible=visible):
+                save_json(fleet.state_file("auto_recover.json"), {})
+                self._save_clone(known_id=known_id)
+                self.cli.jobs.reset_mock(return_value=True)
+                self.cli.jobs.return_value = self._job_page(*visible)
+                with mock.patch.object(fleetops, "log") as log:
+                    self.tick(self.now, start)
+                self.cli.jobs.assert_called_once_with("job-a")
+                self.assertEqual(bool(fleetops.host_fault("srv-a")), fault)
+                cd = fleetops.auto_recover_state()["cooldown"]["srv-a"]
+                self.assertEqual(cd["until"], self.now + cool)
+                if cool == fleetops.RECOVER_ERR_COOL_S:
+                    self.assertIn("截断", cd["reason"])
+                    self.assertIn("截断", log.call_args.args[0])
+        start.assert_not_called()
+
+    def test_read_only_marks_once_until_ssh_recovers(self):
+        self.cfg["servers"] = self.slots[:1]
+        self._save_clone()
+        a = {"id": "job-id-a", "taskName": "job-a", "poolName": "pool-pub", "runningCount": 1}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.cfg["auto_recover"] = enabled
+                save_json(fleet.state_file("auto_recover.json"), {"skip": {"srv-a": True} if enabled else {}})
+                fleet._save_state({"srv-a": {"fails": 3, "since": self.now - 300}})
+                self.cli.jobs.reset_mock()
+                self.cli.jobs.side_effect = [[], self._job_page(), self._job_page(a)]
+                start = mock.Mock()
+                self.tick(self.now, start)
+                self.assertIsNone(fleetops.host_fault("srv-a"))
+                self.tick(self.now + 1799, start)
+                self.cli.jobs.assert_called_once_with("job-a")
+                self.tick(self.now + 1800, start)
+                retry_at = self.now + 1800 + fleetops.RECOVER_ERR_COOL_S
+                self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-a"]["until"], retry_at)
+                self.assertIsNone(fleetops.host_fault("srv-a"))
+                self.tick(retry_at, start)
+                self.assertIsNotNone(fleetops.host_fault("srv-a"))
+                self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-a"]["until"], retry_at + 1800)
+                self.tick(retry_at + 1800, start)
+                self.assertEqual(self.cli.jobs.call_args_list, [mock.call("job-a")] * 3)
+                fleet._save_state({"srv-a": {"fails": 0, "last": retry_at + 1800}})
+                self.tick(retry_at + 1801, start)
+                self.assertIsNone(fleetops.host_fault("srv-a"))
+                start.assert_not_called()
+
+    def test_read_only_auth_loss_never_warns(self):
+        self.cfg["servers"] = self.slots[:1]
+        self._save_clone()
+        start, notify = mock.Mock(), mock.Mock()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.cfg["auto_recover"] = enabled
+                save_json(fleet.state_file("auto_recover.json"), {"skip": {"srv-a": True} if enabled else {}})
+                self.cli.jobs.reset_mock()
+                self.cli.jobs.side_effect = platform_api.AuthError("会话已失效")
+                with mock.patch.object(fleetops, "session", return_value={"logged_in": False, "state": "expired"}):
+                    self.assertEqual(fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now,
+                                                               start_fn=start, notify_fn=notify), [])
+                with mock.patch.dict(fleetops.SESS, {"cli": None}):
+                    self.assertEqual(fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now,
+                                                               start_fn=start, notify_fn=notify), [])
+                self.cli.jobs.assert_not_called()
+                with mock.patch.object(fleetops, "logout") as logout:
+                    self.assertEqual(fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now,
+                                                               start_fn=start, notify_fn=notify), [])
+                self.cli.jobs.assert_called_once_with("job-a")
+                logout.assert_called_once()
+                self.assertEqual(fleetops.auto_recover_state()["warned"], {})
+        start.assert_not_called()
+        notify.assert_not_called()
+
+    def test_faults_take_turns_and_stopped_job_starts_at_cooldown_expiry(self):
+        self.cfg["auto_recover_cool_min"] = 5
+        cool_s = 5 * 60
+        self._save_clone(known_id="job-id-a")
         a = {"id": "job-id-a", "taskName": "job-a", "poolName": "pool-pub", "status": "pending"}
         b = {"id": "job-id-b", "taskName": "job-b", "poolName": "pool-pub", "runningCount": 1}
         self.cli.jobs.side_effect = lambda name: {"job-a": [a], "job-b": [b]}[name]

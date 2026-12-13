@@ -136,7 +136,7 @@ PRE_RENEW_MIN_GAP_S = 1800       # 提前预探距上次登录/探活至少隔 3
 SESSION_NOTIFY_DUE_S = 24 * 3600 # 提醒附带的临期主机窗口（≤ 24h）；未开自动运维且已失效时仅在此窗口有主机才推送
 LEASE_PERIOD_TOL_S = 600         # 同一租期期号 lease_end 的判定容差（秒，与 renew.py 的 kept 一致）
 RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容差（秒，#321）
-RECOVER_ERR_COOL_S = 300         # 核对平台遇临时网络/5xx 错误时的短冷却（秒），避免每分钟刷故障平台
+RECOVER_ERR_COOL_S = 300         # 查询失败或列表截断无法确认停机时的短冷却（秒）
 _ACTIVE_COUNT_KEYS = ("waitingCount", "pendingCount", "queueCount", "startingCount", "creatingCount")
 _ACTIVE_STATUS = frozenset({"0", "1", "6",
                             "running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
@@ -1295,7 +1295,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
     unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
     返回 changes（规格变动）、rows（已查到且可分类的运行中作业）、pools（各池已查到的 GPU 卡数）、public（公用池卡数）、issues（核对提示）。
-    截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
+    partial 表示首页可能漏掉运行中作业；截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
     changes = []
     for s in sl:
         if s["id"] not in found:
@@ -1308,8 +1308,9 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     raw_sid_by_jid = {P.job_id(j): sid for sid, (j, _) in found.items()}
     meta_map = unlisted_meta or {}
     pending, roles_by_id = pending or {}, roles_by_id or {}
+    partial_risk = partial or bool(pending)
     rows, pools, issues = [], {}, []
-    if partial:
+    if partial_risk:
         issues.append("平台作业首页未列全，未登记作业与运行中 GPU 卡数统计可能不全")
     for j in P.unique_jobs(running):
         jid = j.get("id")
@@ -1343,7 +1344,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
             issues.append(f"平台上运行中、看板没登记：{j.get('taskName')}（{j.get('poolName')}，{_created(j)} 创建）")
     pub = sum(n for p, n in pools.items() if p not in cfg["private_pools"])
     if cfg.get("public_max") is not None and pub > cfg["public_max"]:
-        prefix = "已查到" if partial else ""
+        prefix = "已查到" if partial_risk else ""
         issues.append(f"{prefix}公用池运行中 {pub} 卡，超过全组上限 {cfg['public_max']} 卡")
     return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues}
 
@@ -1480,11 +1481,15 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             except Exception as x:  # noqa: BLE001 — 单条自有未登记作业详情失败不阻断核对
                 issues.append(f"读取未登记作业 {j.get('taskName')} 详情没成功：{x}")
             unlisted_meta[jid] = meta
+        truncated = P.jobs_truncated(jobs)
+        # 按首页原始顺序判断是否已进入历史区段，排队和等待中的作业也算活跃。
+        partial_history = truncated and bool(jobs) and not _job_active(jobs[-1])
         rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta,
-                        pending=pending, roles_by_id=roles_by_id, partial=P.jobs_truncated(jobs))
+                        pending=pending, roles_by_id=roles_by_id, partial=truncated and not partial_history)
         issues += rec["issues"]
         res = {"t": round(t), "user": user, **({"user_id": cli_uid} if cli_uid else {}),
-               "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]]}
+               "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]],
+               "partial_history": partial_history and not pending}
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), res)
         for sid, m in rec["changes"]:
@@ -4129,8 +4134,8 @@ def _confirmed_down_since(info: tuple[bool, int, float | None], now: float, down
 
 
 def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, ar: dict,
-                        boots: dict, now: float, down_s: float) -> list[tuple[float, dict]]:
-    """清除已恢复主机的记录，按失联起点排列本轮可核对的主机。"""
+                        boots: dict, now: float, down_s: float, auto_recover: bool) -> list[tuple[float, dict, bool]]:
+    """清除已恢复主机的记录，按失联起点排列候选，并标明是否开启拉起。"""
     cands = []
     for s in slots:
         sid = s["id"]
@@ -4142,14 +4147,17 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
         since = _confirmed_down_since(info, now, down_s)
         if since is None:
             continue
-        if sid in ar["skip"] or not s.get("job") or _pending_service(s, boots.get(sid, {})):
+        if not s.get("job") or _pending_service(s, boots.get(sid, {})):
             continue
         cd = ar["cooldown"].get(sid)
         if isinstance(cd, dict) and now < float(cd.get("until") or 0):
             continue
-        if _same_down(ar["tried"].get(sid), since):
+        restart_enabled = auto_recover and sid not in ar["skip"]
+        if restart_enabled and _same_down(ar["tried"].get(sid), since):
             continue
-        cands.append((since, s))
+        if not restart_enabled and host_fault(sid, ar["platform_fault"]):
+            continue
+        cands.append((since, s, restart_enabled))
     cands.sort(key=lambda x: x[0])
     return cands
 
@@ -4159,20 +4167,24 @@ def _can_auto_restart(s: dict, boots: dict) -> bool:
     return clone.get("taskName") == s["job"] and P.clone_port_ok(clone, s["port"])
 
 
+def _cool_recover(sid: str, now: float, seconds: float, reason: str) -> None:
+    F.edit_state("auto_recover.json", lambda d: d.setdefault("cooldown", {}).__setitem__(
+        sid, {"until": round(now + seconds), "t": round(now), "reason": reason}))
+
+
 def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
                       start_fn: _Start | None = None, notify_fn: _Notify | None = None) -> list[str]:
-    """平台异常停机自动核对并重新开机保卡（#321，默认关闭）：
-    - 仅主租约节点、开启 [fleet] auto_recover、无在途平台操作、服务未准备重启时执行；
-    - 仅核对仍在登记的作业；实际拉起仍须未豁免且有有效克隆配置；
+    """自动核对平台故障，按配置拉起已停机的作业保卡：
+    - 仅主租约节点、无在途平台操作、服务未准备重启时执行；
     - 触发条件：SSH 连续失联满门槛（fails >= 2 且持续 >= auto_recover_min 分钟，排除单次瞬断）；
-    - 登录态失效时按掉线事件去重推紧急告警（登录恢复交由 auto_relogin_tick 或管理员重连）；
-    - 每轮最多只读核对一台主机的同名作业：确认归属且仍活跃则标为故障待修，冷却到期继续核对；
-    - 确认已停机且有有效克隆配置则按原流程拉起，查询出错时进入短冷却；
+    - 每轮最多按名只读核对一台仍在登记的主机，确认归属且仍活跃则标为故障待修；
+    - 全局关闭拉起或单台豁免时，未登录则静默跳过，标为待修后停止巡检；
+    - 开启拉起、未豁免且克隆有效时，登录失效告警按掉线事件去重，确认停机后按原流程拉起；
     - 同一次掉线事件最多自动尝试开机 1 次，失败即熔断转人工绝不重试，主机恢复在线后自动解锁下一轮。"""
     if not LS.primary():
         return []
     cfg = cfg if cfg is not None else F.conf()
-    if not cfg or not cfg.get("auto_recover"):
+    if not cfg:
         return []
     if op().get("active") or DP.restarting():
         return []
@@ -4182,6 +4194,9 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     ar = auto_recover_state()
     boots = boot()
+    cands = _recover_candidates(slots, hosts_by_id, fleet_sts, ar, boots, now, down_s, bool(cfg.get("auto_recover")))
+    if not cands:
+        return []
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cli = SESS.get("cli") if logged_in else None
@@ -4212,12 +4227,10 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": msg}])
         _alert_holder_and_admin(s, msg, holder_msg)
 
-    cands = _recover_candidates(slots, hosts_by_id, fleet_sts, ar, boots, now, down_s)
-
-    for since, s in cands:
+    for since, s, restart_enabled in cands:
         sid = s["id"]
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
-        can_restart = _can_auto_restart(s, boots)
+        can_restart = restart_enabled and _can_auto_restart(s, boots)
         if not logged_in or cli is None:
             if can_restart:
                 _warn_auth_lost(s, since)
@@ -4233,30 +4246,35 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
             if cur_until is not None and cur_until - now <= 600:
                 break
             try:
-                js = _named_jobs(cur_cli, s["job"])
+                js = cur_cli.jobs(s["job"])
             except P.AuthError as x:
                 err = str(x)
-                logout(f"自动拉起核对时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
+                logout(f"平台故障核对时登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
                 if can_restart:
                     _warn_auth_lost(s, since, err)
                 break
             except (P.PlatformError, OSError) as x:
                 err = str(x)
-                F.edit_state("auto_recover.json", lambda d, sid=sid, err=err: d.setdefault("cooldown", {}).__setitem__(
-                    sid, {"until": round(now + RECOVER_ERR_COOL_S), "t": round(now), "reason": f"平台查询失败：{err}"}))
-                log(f"自动拉起核对 {sid} 平台查询失败：{err}")
+                _cool_recover(sid, now, RECOVER_ERR_COOL_S, f"平台查询失败：{err}")
+                log(f"平台故障核对 {sid} 查询失败：{err}")
                 break
-        same = [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"]]
-        active = [j for j in same if _job_active(j)]
-        if active or not can_restart:
-            reason = "平台作业仍在运行/排队中" if active else "平台作业已停，缺少有效克隆配置"
-            F.edit_state("auto_recover.json", lambda d: d.setdefault("cooldown", {}).__setitem__(
-                sid, {"until": round(now + cool_s), "t": round(now), "reason": reason}))
-            if active:
-                known_id = P.job_id({"id": (boots.get(sid) or {}).get("job_id")})
-                if (any(P.job_id(j) == known_id for j in active) if known_id else
-                        len(active) == 1 and sum(x["job"] == s["job"] and x["pool"] == s["pool"] for x in slots) == 1):
-                    _mark_host_fault(sid, since, now)
+        key = (s["job"], s["pool"])
+        active = [j for j in P.unique_jobs(js) if _slot_job_key(j) == key and _job_active(j)]
+        if active:
+            _cool_recover(sid, now, cool_s, "平台作业仍在运行/排队中")
+            known_id = P.job_id({"id": (boots.get(sid) or {}).get("job_id")})
+            if (any(P.job_id(j) == known_id for j in active) if known_id else
+                    len(active) == 1 and sum((x["job"], x["pool"]) == key for x in slots) == 1):
+                _mark_host_fault(sid, since, now)
+            break
+        if P.jobs_truncated(js):
+            reason = "平台作业列表截断，无法确认是否已停机"
+            _cool_recover(sid, now, RECOVER_ERR_COOL_S, reason)
+            log(f"平台故障核对 {sid}：{reason}")
+            break
+        if not can_restart:
+            reason = "缺少有效克隆配置" if restart_enabled else "自动拉起已关闭"
+            _cool_recover(sid, now, cool_s, f"平台作业已停，{reason}")
             break
         _mark_recover_try(sid, round(since), now)
         audit_msg = f"{label} 自动拉起中：平台作业已停，正按克隆配置重开"
@@ -4280,7 +4298,7 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
 
 
 def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | None = None) -> list[str]:
-    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 异常停机自动拉起。"""
+    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 平台故障核对与拉起。"""
     if not LS.primary():
         return []
     if snap and not (snap.get("lan") or {}).get("ok", True):
@@ -4313,7 +4331,7 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
     try:
         out += auto_recover_tick(cfg, hosts=hosts, t=now)
     except Exception as x:  # noqa: BLE001
-        log(f"异常停机自动拉起调度出错：{x}")
+        log(f"平台故障核对与拉起调度出错：{x}")
     return out
 
 
