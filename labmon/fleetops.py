@@ -79,6 +79,7 @@ if TYPE_CHECKING:
         pools: dict[str | None, int]
         public: int
         issues: list[str]
+        partial: bool
 
     class _ClearTarget(TypedDict, total=False):
         skip: set[str]
@@ -1295,7 +1296,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
     unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
     返回 changes（规格变动）、rows（已查到且可分类的运行中作业）、pools（各池已查到的 GPU 卡数）、public（公用池卡数）、issues（核对提示）。
-    partial 表示首页可能漏掉运行中作业；截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
+    partial 表示总表首页截断或有待确认槽位；截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
     changes = []
     for s in sl:
         if s["id"] not in found:
@@ -1308,10 +1309,8 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     raw_sid_by_jid = {P.job_id(j): sid for sid, (j, _) in found.items()}
     meta_map = unlisted_meta or {}
     pending, roles_by_id = pending or {}, roles_by_id or {}
-    partial_risk = partial or bool(pending)
+    partial_risk = bool(partial) or bool(pending)
     rows, pools, issues = [], {}, []
-    if partial_risk:
-        issues.append("平台作业首页未列全，未登记作业与运行中 GPU 卡数统计可能不全")
     for j in P.unique_jobs(running):
         jid = j.get("id")
         found_sid = raw_sid_by_jid.get(P.job_id(j))
@@ -1346,7 +1345,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     if cfg.get("public_max") is not None and pub > cfg["public_max"]:
         prefix = "已查到" if partial_risk else ""
         issues.append(f"{prefix}公用池运行中 {pub} 卡，超过全组上限 {cfg['public_max']} 卡")
-    return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues}
+    return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues, "partial": partial_risk}
 
 
 def _sync_clones(r: _Run, cli: P.Client, sl: list[dict], found: dict[str, tuple[dict, dict]], issues: list[str], t: float) -> None:
@@ -1481,20 +1480,18 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
             except Exception as x:  # noqa: BLE001 — 单条自有未登记作业详情失败不阻断核对
                 issues.append(f"读取未登记作业 {j.get('taskName')} 详情没成功：{x}")
             unlisted_meta[jid] = meta
-        truncated = P.jobs_truncated(jobs)
-        # 按首页原始顺序判断是否已进入历史区段，排队和等待中的作业也算活跃。
-        partial_history = truncated and bool(jobs) and not _job_active(jobs[-1])
         rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta,
-                        pending=pending, roles_by_id=roles_by_id, partial=truncated and not partial_history)
+                        pending=pending, roles_by_id=roles_by_id, partial=P.jobs_truncated(jobs))
         issues += rec["issues"]
         res = {"t": round(t), "user": user, **({"user_id": cli_uid} if cli_uid else {}),
                "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]],
-               "partial_history": partial_history and not pending}
+               "partial": bool(rec["partial"])}
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), res)
         for sid, m in rec["changes"]:
             F._event("boot", sid, m, t)
-        r.done(f"{len(issues)} 条核对提示" if issues else "都对得上")
+        summary = "仅核对首页（统计可能不全）" if res["partial"] else "都对得上"
+        r.done(f"{len(issues)} 条核对提示" if issues else summary)
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面显示原因
         r.fail(x)
 
@@ -4172,6 +4169,19 @@ def _cool_recover(sid: str, now: float, seconds: float, reason: str) -> None:
         sid, {"until": round(now + seconds), "t": round(now), "reason": reason}))
 
 
+def _match_active_fault_job(cli: P.Client, s: dict, slots: list[dict], active: list[dict],
+                            known_id: str | None, truncated: bool) -> bool:
+    """按已知 ID 确认归属。缺少 ID 时，截断页须核对 SSH 端口。"""
+    if known_id is not None:
+        return any(P.job_id(j) == known_id for j in active)
+    if not truncated:
+        key = (s["job"], s["pool"])
+        return len(active) == 1 and sum((x["job"], x["pool"]) == key for x in slots) == 1
+    if not 1 <= len(active) <= 3:
+        return False
+    return sum(P.roles_port_ok(cli.roles(jid), s["port"]) for j in active if (jid := P.job_id(j)) is not None) == 1
+
+
 def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
                       start_fn: _Start | None = None, notify_fn: _Notify | None = None) -> list[str]:
     """自动核对平台故障，按配置拉起已停机的作业保卡：
@@ -4247,6 +4257,11 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 break
             try:
                 js = cur_cli.jobs(s["job"])
+                truncated = P.jobs_truncated(js)
+                key = (s["job"], s["pool"])
+                active = [j for j in P.unique_jobs(js) if _slot_job_key(j) == key and _job_active(j)]
+                known_id = P.job_id({"id": (boots.get(sid) or {}).get("job_id")})
+                fault_confirmed = _match_active_fault_job(cur_cli, s, slots, active, known_id, truncated)
             except P.AuthError as x:
                 err = str(x)
                 logout(f"平台故障核对时登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
@@ -4258,17 +4273,13 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 _cool_recover(sid, now, RECOVER_ERR_COOL_S, f"平台查询失败：{err}")
                 log(f"平台故障核对 {sid} 查询失败：{err}")
                 break
-        key = (s["job"], s["pool"])
-        active = [j for j in P.unique_jobs(js) if _slot_job_key(j) == key and _job_active(j)]
-        if active:
+        if fault_confirmed or (not truncated and active):
             _cool_recover(sid, now, cool_s, "平台作业仍在运行/排队中")
-            known_id = P.job_id({"id": (boots.get(sid) or {}).get("job_id")})
-            if (any(P.job_id(j) == known_id for j in active) if known_id else
-                    len(active) == 1 and sum((x["job"], x["pool"]) == key for x in slots) == 1):
+            if fault_confirmed:
                 _mark_host_fault(sid, since, now)
             break
-        if P.jobs_truncated(js):
-            reason = "平台作业列表截断，无法确认是否已停机"
+        if truncated:
+            reason = "平台作业列表截断，无法确认作业归属或是否已停机"
             _cool_recover(sid, now, RECOVER_ERR_COOL_S, reason)
             log(f"平台故障核对 {sid}：{reason}")
             break
