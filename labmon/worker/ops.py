@@ -647,7 +647,7 @@ def op_queue_retry(cfg, **_ctx):
                 held = [
                     "%s（主机 %s）" % (n, claims[n][0])
                     for n in busy
-                    if claims.get(n, ("", ""))[1] or (shared and claims.get(n, ("", ""))[0])
+                    if _is_shared_claim(claims.get(n, ("", "")), shared)
                 ]
                 tip = "；共享清单的行所在主机失联、确认那台不在跑了，可加 --force 收回：%s" % "、".join(held) if held else ""
                 return _err(409, "任务正在运行中，禁止重跑：%s%s" % ("、".join(busy), tip))
