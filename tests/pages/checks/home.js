@@ -142,35 +142,24 @@ module.exports = function register(ctx) {
     has(w[1], "排第 3"); has(w[2], "被临时指令挡住，不参与排队"); has(w[3], "已等 —"); has(w[4], "依赖还没满足，不参与排队");
     has(h, "等的 beta_prep 跑失败了", "等待表写依赖原因");
     ok(!leak(w.join("\n")), "rankTip 漏 NaN/undefined");
-    // #586 防饿死：等满门槛排到最前的屏障，与排在它后面、原本更优先的
-    const sv = run(O, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h}));
-      ws[0] = {...ws[0], pos: {...ws[0].pos, starve: 240}}; return [rankTip(ws[0], ws), rankTip(ws[1], ws)]; })()`);
-    has(sv[0], "等满 4.0 小时，排到所有没等这么久的前面（防饿死）"); has(sv[0], "成了屏障：前后的都只放它放行前跑得完的");
-    has(sv[1], "前面的 alpha_train_s2 已等满 4.0 小时，排到最前（防饿死）");
-    ok(!leak(sv.join("\n")), "防饿死 rankTip 漏 NaN/undefined");
-    // #876 非 holder 机真饿死不陪等，以及个人共享机机主优先排在访客防饿死之前
-    const sv876 = run(O, `(() => { const h = D.hosts[0];
-      const w_nh = {project: "proj-a", name: "big_sh", h, since: D.generated - 5 * 3600, why: "显存不够；已等满 240 分钟排最前，本机此刻放不下且已由主机 srv-01 预约排空，本机不陪等",
-        pos: {n: 1, puse: 12.0, focus: false, ratio: 12.0, barrier: false, starve: 240, hold_host: "srv-01"}};
+    // 非预约机不陪等、机主优先排位以及等待表动态文本 XSS 转义
+    const sv = run(O, `(() => { const h = D.hosts[0];
+      const w_nh = {project: "proj-a", name: "big_sh", h, since: D.generated - 5 * 3600, why: "显存不够；已由主机 srv-01 预约排空，本机不陪等",
+        pos: {n: 1, puse: 12.0, focus: false, ratio: 12.0, barrier: false, hold_host: "srv-01"}};
       const w_own = {project: "proj-a", name: "own_j", h, since: D.generated - 60, why: "显存不够",
         pos: {n: 1, puse: 20.0, owner_prio: true, focus: false, ratio: 20.0, barrier: false}};
-      const w_gst = {project: "proj-b", name: "gst_starve", h, since: D.generated - 5 * 3600, why: "显存不够",
-        pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0, barrier: false, starve: 240}};
-      return [rankTip(w_nh, [w_nh]), rankTip(w_gst, [w_own, w_gst])]; })()`);
-    has(sv876[0], "等满 4.0 小时排到最前（防饿死），本机此刻放不下且已由主机 srv-01 预约排空，本机不陪等（不设屏障）");
-    ok(!sv876[0].includes("成了屏障"), "非 holder 机真饿死不得误显示成了屏障");
-    has(sv876[1], "属于本机机主，个人共享机有空资源时机主优先放行");
-    ok(!leak(sv876.join("\n")), "#876 rankTip 漏 NaN/undefined");
-    // #873 竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超的 rankTip 展示与整表 XSS 转义
-    const sv873 = run(O, `(() => { const h = D.hosts[0];
-      const w_sh = {project: "proj-b", name: "ram_hold_j", h, since: D.generated - 5 * 3600, code: "ram_est", state: "ram",
-        why: "内存不够：实际物理内存充裕", pos: {n: 2, puse: 12.0, focus: false, ratio: 12.0, barrier: false, starve_hold: "在跑手写 ram= 记账虚高（假性等内存）"}};
-      const w_xss = {...w_sh, name: "ram_xss", pos: {...w_sh.pos, starve_hold: ${JSON.stringify(BAD)}}};
-      return [rankTip(w_sh, [w_sh]), waitingTable([w_xss], false)]; })()`);
-    has(sv873[0], "竞争期疑似虚高 ram= 提示（在跑手写 ram= 记账虚高（假性等内存）），暂不越过公平份额更优成员（建议核实清单 ram=）");
-    ok(!leak(sv873[0]), "#873 rankTip 漏 NaN/undefined");
-    clean(sv873[1], "#873 starve_hold XSS 转义");
-    has(sv873[1], BADESC);
+      const w_gst = {project: "proj-b", name: "gst_wait", h, since: D.generated - 5 * 3600, why: "显存不够",
+        pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0, barrier: false}};
+      const w_xss = {project: "proj-b", name: "ram_xss", h, since: D.generated - 3600, code: "ram_est", state: "ram",
+        why: ${JSON.stringify(BAD)}, pos: {n: 2, puse: 12.0, focus: false, ratio: 12.0, barrier: false, hold_host: ${JSON.stringify(BAD)}}};
+      return [rankTip(w_nh, [w_nh]), rankTip(w_gst, [w_own, w_gst]), waitingTable([w_xss], false)]; })()`);
+    has(sv[0], "已由主机 srv-01 预约排空，本机不陪等");
+    ok(!sv[0].includes("成了屏障"), "非预约机不得误显示成了屏障");
+    ok(!sv[0].includes("防饿死") && !sv[0].includes("排到最前"), "rankTip 不得残留防饿死文案");
+    has(sv[1], "属于本机机主，个人共享机有空资源时机主优先放行");
+    ok(!leak(sv[0] + sv[1]), "rankTip 漏 NaN/undefined");
+    clean(sv[2], "waitingTable 动态字段 XSS 转义");
+    has(sv[2], BADESC);
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const h = run(O, "schedCard()"); clean(h, "调度卡");

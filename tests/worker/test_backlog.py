@@ -806,7 +806,7 @@ class RoomRowsTest(UnitBase, SmallTest):
 
 
 class BacklogFairShareTest(UnitBase, SmallTest):
-    """#799：backlog_sched 接入与 admit/simulate 同源的两层公平份额、按人合并（share_key）、人员权重、竞争期 cuse 与防饿死。"""
+    """backlog_sched 接入与 admit/simulate 同源的两层公平份额、按人合并（share_key）、人员权重、竞争期 cuse 与屏障。"""
 
     def pol(self, own=None, pw=None, w=None, hl=86400.0, cap=1800.0):
         return {"hl": hl, "cap": cap, "w": dict(w or {}), "own": dict(own or {}), "pw": dict(pw or {})}
@@ -969,14 +969,12 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         self.assertEqual(got, {"a1": (120, 180), "c1": (180, 240)})
         self.assertIn("qb_paused", stuck)
 
-    def test_satisfied_dep_preserves_since_for_starve_promotion(self):
-        # Codex P2 回归：带已满足依赖（ends=0）的积压行保留原排队起点 s["since"]，不被 dep_end 截断到当前时刻 t；
-        # Bob 已等满 starve_s(pol) 且 cuse=20，加了已满足的 after=pre 后仍应触发防饿死排在 Alice 前面
-        pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 4.0, "bob": 1.0})
-        sv = self.m.starve_s(pol)
+    def test_satisfied_dep_preserves_since_for_fair_tiebreak(self):
+        # 带已满足依赖（ends=0）的积压行保留原排队起点 s["since"]，不被 dep_end 截断到当前时刻 t
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
         lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
-                 {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
-        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0},
+                 {"key": "qb", "project": "pb", "since": T - 3600, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
+        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 0.0}, cuse={"pa": 0.0, "pb": 0.0},
                             ends={("pb", "pre"): 0})
         self.assertEqual(got, {"b1": (0, 60), "a1": (60, 120)})
 
@@ -1012,42 +1010,24 @@ class BacklogFairShareTest(UnitBase, SmallTest):
                             use={"pa1": 2.0, "pa2": 2.0, "pb": 0.0}, cuse={"pa1": 2.0, "pa2": 2.0, "pb": 0.0})
         self.assertEqual(got, {"b1": (0, 60), "a2": (60, 120), "a1": (120, 180)})
 
-    def test_starve_threshold_promotes_long_waiting_row(self):
-        # Bob 历史用量高且权重低，但已等满 starve_s(pol)（4 小时）：防饿死排到 Alice 前面
-        pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 4.0, "bob": 1.0})
-        sv = self.m.starve_s(pol)
-        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
-                 {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0)]}]
-        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
-        self.assertEqual(got, {"b1": (0, 60), "a1": (60, 120)})
-
-    def test_backlog_starve_scenario_a_and_b(self):
-        # #876 场景 A + 场景 B（backlog_sched 与真放行 100% 同口径，旧代码必失败）：
+    def test_long_waiting_row_keeps_fair_share_order(self):
+        # Bob 历史用量高且权重低，即使等满 5 小时也不反超低欠账高权重 Alice（单机与多机 par=4 池均一致）
         pol = self.pol(own={"pa": "alice", "pb": "bob", "pb2": "bob"}, pw={"alice": 4.0, "bob": 1.0})
-        sv = self.m.starve_s(pol)
-
-        # 场景 A：Bob 已有在跑 GPU 任务（peer_runs，剩 60 分钟），另有一条等满 4h；Alice 零占用高权重排队 → t=0 先排 Alice
         lists_a = [{"key": "qa", "project": "pa", "since": T - 60, "jobs": [row("a1", 60, vram=30.0)]},
-                   {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0)]}]
+                   {"key": "qb", "project": "pb", "since": T - 5 * 3600, "jobs": [row("b1", 60, vram=30.0)]}]
         got_a, _ = self.sched(lists_a, {"h1": view((0, 40))}, pol=pol,
-                              use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0},
-                              peer_runs=[("pb2", 1.0, T - 600, T + 3600, [])])
+                              use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
         self.assertEqual(got_a, {"a1": (0, 60), "b1": (60, 120)})
 
-        # 场景 B：Bob 0 卡在跑，par=4 共享清单 4 行（另加同人另一清单 pb2 也等满 4h）在 2 台 × 2 卡（共 4 卡）池竞争，Alice 有 par=4 排队 →
-        # 全池最多只保底放行 Bob 1 条，其余 3 张空卡全部给高权重 Alice，绝不允许 4 行连环压死 Alice！
         views_2x2 = {"h1": view((0, 40), (0, 40)), "h2": view((0, 40), (0, 40))}
         lists_b = [
             {"key": "qa", "project": "pa", "par": 4, "since": T - 60, "jobs": [row("a%d" % i, 60, vram=30.0) for i in range(1, 5)]},
-            {"key": "qb", "project": "pb", "par": 4, "since": T - sv - 120, "jobs": [row("b%d" % i, 60, vram=30.0) for i in range(1, 5)]},
-            {"key": "qb2", "project": "pb2", "par": 2, "since": T - sv - 60, "jobs": [row("b2_%d" % i, 60, vram=30.0) for i in range(1, 3)]},
+            {"key": "qb", "project": "pb", "par": 4, "since": T - 5 * 3600 - 120, "jobs": [row("b%d" % i, 60, vram=30.0) for i in range(1, 5)]},
+            {"key": "qb2", "project": "pb2", "par": 2, "since": T - 5 * 3600 - 60, "jobs": [row("b2_%d" % i, 60, vram=30.0) for i in range(1, 3)]},
         ]
         got_b, _ = self.sched(lists_b, views_2x2, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
         at0 = sorted(n for n, (t0, _) in got_b.items() if t0 == 0)
-        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 1, (at0, got_b))
-        self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 3, (at0, got_b))
-        # t=60m 4 张卡空出：Bob 至多再获 1 条保底，随即进入 act_owners，Alice 第 4 行 a4 同刻立即放行不被连环压后
-        self.assertEqual(got_b["a4"][0], 60, got_b)
+        self.assertEqual(at0, ["a1", "a2", "a3", "a4"], (at0, got_b))
 
     def test_same_project_multi_par_lanes_balanced_no_eta_jump(self):
         # 修复 2（旧代码必失败）：4 卡池同项目 pa 下两条 par=4 清单 L1（12 行×30m）与 L2（12 行×120m），
@@ -1451,9 +1431,8 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         self.assertEqual(stuck, {})
         self.assertLess(took, 5.0, "400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
 
-    def test_starve_worst_case_perf_and_quota(self):
-        # #876 性能回归：6 台 × 8 卡、20 条清单 × 20 行（400 行），其中低权重用户 u4 有 4 条 par=4 清单全部等满 5h：
-        # 既保证首刻 u4 至多仅获 1 条防饿死保底，又保证全量推演耗时远低于预算（调用次数与耗时双约束）
+    def test_multi_user_worst_case_perf_and_fair_order(self):
+        # 6 台 × 8 卡、20 条清单 × 20 行（400 行）：高欠账低权重 u4 虽等满 5h，首刻 8 空卡仍全归高权重零占用用户，且全量推演耗时充裕
         people = ["u%d" % i for i in range(5)]
         own = {"p%d" % i: people[i % len(people)] for i in range(20)}
         pw = {"u0": 4.0, "u1": 2.0, "u2": 1.0, "u3": 1.0, "u4": 0.5}
@@ -1469,79 +1448,49 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         self.assertEqual(len(out), 400)
         self.assertEqual(stuck, {})
         at0_u4 = [e for e in out if e["t0"] == T and own[e["project"]] == "u4"]
-        # h0 在 t=0 有 8 张空卡，u4 虽有 16 行窗口内任务全部满 5h，但在 t=0 最多仅获 1 条保底（其余 7 卡归高权重）
-        self.assertEqual(len(at0_u4), 1, at0_u4)
-        self.assertLess(took, 5.0, "含防饿死 400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
+        self.assertEqual(len(at0_u4), 0, at0_u4)
+        self.assertLess(took, 5.0, "400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
 
-    def test_backlog_starve_runs_zero_vram_and_plan_runs_release(self):
-        # #876 复审 P2 回归（旧代码必失败）：
-        # 1) backlog_sched 通过 starve_runs 接收同伴 ngpu>0、vram=0 在跑任务（cards=0 不进用量积分）：
-        #    - t=0 < t1（剩 15m）：取消 u_lo 防饿死，高权重 u_hi 先排；
-        #    - 若消费机被占到 t=20m 而同伴 vram=0 任务在 t=15m 结束：t=20m 自动释放活跃态，u_lo 恢复防饿死先排；
-        # 2) shared_room 对未来 ngpu>0、vram=0 GPU 计划行上报 cards=0.0 的 plan_runs，backlog_sched 在其 [t0, t1) 区间取消防饿死且不污染用量。
+    def test_backlog_zero_vram_plan_runs_keeps_fair_order(self):
+        # shared_room 对未来 ngpu>0、vram=0 GPU 计划行上报 cards=0.0 的 plan_runs，不污染公平份额记账
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"lo": "u_lo", "lo_peer": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
         lists = [
             {"key": "q_lo", "project": "lo", "par": 1, "since": T - 5 * 3600, "run": [], "hosts": ["h1"], "jobs": [row("lo1", 30, vram=30.0)]},
             {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"], "jobs": [row("hi1", 30, vram=30.0)]},
         ]
-        zero_peer_share = [("lo_peer", 0.0, T - 600, T + 900, [])]
-        zero_peer_starve = [{"project": "lo_peer", "ngpu": 1, "hold": False, "t0": T - 600, "t1": T + 900}]
-        # 1a) 空机 t=0：取消 u_lo 防饿死 → 先排 hi1 (0m)，再排 lo1 (30m)
-        out1, _ = self.m.backlog_sched(
-            T, lists, {"h1": view((0, 40))}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
-            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
-        )
-        m1 = {e["name"]: (e["t0"] - T) / 60 for e in out1}
-        self.assertEqual((m1["hi1"], m1["lo1"]), (0.0, 30.0))
-
-        # 1b) 消费机卡被占到 t=20m，同伴 vram=0 任务在 t=15m 结束 → t=20m 释放后 u_lo 恢复防饿死先排
-        out2, _ = self.m.backlog_sched(
-            T, lists, {"h1": view((20, 40))}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
-            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
-        )
-        m2 = {e["name"]: (e["t0"] - T) / 60 for e in out2}
-        self.assertEqual((m2["lo1"], m2["hi1"]), (20.0, 50.0))
-
-        # 2) shared_room 上报未来 vram=0、ngpu=1 GPU 计划行（cards=0.0）→ plan_runs 在 [t=10m, t=40m) 内取消 u_lo 防饿死
         w = self.w
         w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 40960.0, "free": 40960.0}], "mem": {}, "cpu_quota": None}
-        raw_snap = w.snapshot({})
         book_zero = [{"key": "z1", "lane": "z1", "name": "z1", "project": "lo_peer", "t0": T + 600, "t1": T + 2400,
                       "gpus": ["GPU-0"], "vram": {"GPU-0": 0.0}, "ram": 1.0, "cpu": 1.0, "ngpu": 1, "excl": None,
                       "tag": None, "hold": False, "cards": 0.0, "use": {}}]
-        sr_peer = self.m.shared_room(self.m.sim_snapshot(raw_snap, None), book_zero, T, nrun=0)
+        sr_peer = self.m.shared_room(self.m.sim_snapshot(w.snapshot({}), None), book_zero, T, nrun=0)
         self.assertEqual(sr_peer.get("plan_runs"), [["lo_peer", 0.0, T + 600, T + 2400]])
-        out3, _ = self.m.backlog_sched(
+        out, _ = self.m.backlog_sched(
             T, lists, {"h1": view((20, 40)), "h_peer": sr_peer}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
         )
-        m3 = {e["name"]: (e["t0"] - T) / 60 for e in out3}
-        # t=20m 时 h_peer 上 z1（[10m, 40m)）正在跑 → 取消 u_lo 防饿死，先排 hi1 (20m) 再排 lo1 (50m)
-        self.assertEqual((m3["hi1"], m3["lo1"]), (20.0, 50.0))
+        m = {e["name"]: (e["t0"] - T) / 60 for e in out}
+        self.assertEqual((m["hi1"], m["lo1"]), (20.0, 50.0))
 
     def test_backlog_parallel_window_preserves_unlaunched_row_since(self):
-        # #876 熔断清盘 P2-2 回归（backlog_sched 与 simulate / admit 100% 同口径，旧代码必失败）：
-        # par=2 混合共享清单：cpu_a（ngpu=0, 120m）与 gpu_b（ngpu=1, 30m）均在初始窗口等满 5h，窗口外还有 gpu_c（ngpu=1, 30m）；
-        # h1 单卡被背景任务占到 t=10m，高权重零占用 hi_gpu/hi_gpu2（各 60m）刚等 1m：
-        # - t=0：cpu_a 开跑，不重置 gpu_b 的等待起点；
-        # - t=10m：腾卡时 gpu_b 保留 5h since 且 u_lo 0 卡在跑 → gpu_b 先于 hi_gpu 在 t=10m 开跑（旧代码推到 70m 必败）；
-        # - t=40m：gpu_c 首次滑入窗口建新起点 40m，不误享 5h 防饿死，hi_gpu（40m）与 hi_gpu2（100m）均先于 gpu_c（160m）。
-        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        # par=2 混合共享清单：cpu_a 开跑不重置同窗口 gpu_b 的等待起点；同等份额下 gpu_b 凭旧 since 先于 hi_gpu，
+        # 随后按充电公平份额交替推进（gpu_b 跑 30m 后 hi_gpu 跑 60m，t=100m 时 lo 用量更低先跑 gpu_c）
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 1.0, "u_lo": 1.0}}
         lists = [
-            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 5 * 3600, "run": [], "hosts": ["h1"],
+            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 3600, "run": [], "hosts": ["h1"],
              "jobs": [row("cpu_a", 120, ngpu=0, vram=0.0), row("gpu_b", 30, vram=30.0), row("gpu_c", 30, vram=30.0)]},
             {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"],
              "jobs": [row("hi_gpu", 60, vram=30.0), row("hi_gpu2", 60, vram=30.0)]},
         ]
         out, _ = self.m.backlog_sched(
             T, lists, {"h1": view((10, 40), cpu=8.0, cap=8.0)},
-            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            pol=pol, use={"lo": 0.0, "hi": 0.0}, cuse={"lo": 0.0, "hi": 0.0},
         )
         m = {e["name"]: (e["t0"] - T) / 60 for e in out}
-        self.assertEqual((m["cpu_a"], m["gpu_b"], m["hi_gpu"], m["hi_gpu2"], m["gpu_c"]), (0.0, 10.0, 40.0, 100.0, 160.0))
+        self.assertEqual((m["cpu_a"], m["gpu_b"], m["hi_gpu"], m["gpu_c"], m["hi_gpu2"]), (0.0, 10.0, 40.0, 100.0, 130.0))
 
-        # 同时验证 #870 固有死依赖跳格与行级 row_since 兼容：首行 dead_row 跳过占格，cpu_a 与 gpu_b 正常建立行级起点且保留
+        # 同时验证固有死依赖跳格与行级 row_since 兼容：首行 dead_row 跳过占格，cpu_a 与 gpu_b 正常建立行级起点且保留
         lists_dead = [
-            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 5 * 3600, "run": [], "hosts": ["h1"],
+            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 3600, "run": [], "hosts": ["h1"],
              "jobs": [row("dead_row", 30, vram=30.0, deps=["failed_pre"]),
                       row("cpu_a", 120, ngpu=0, vram=0.0), row("gpu_b", 30, vram=30.0)]},
             {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"],
@@ -1549,7 +1498,7 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         ]
         out_d, _ = self.m.backlog_sched(
             T, lists_dead, {"h1": view((10, 40), cpu=8.0, cap=8.0)},
-            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            pol=pol, use={"lo": 0.0, "hi": 0.0}, cuse={"lo": 0.0, "hi": 0.0},
             dead={("lo", "failed_pre")},
         )
         md = {e["name"]: (e["t0"] - T) / 60 for e in out_d}
@@ -1572,16 +1521,16 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         self.assertEqual((me["job_a"], me["job_b"]), (0.0, 10.0))
 
         # 预审 P2 回归：backlog_sched 中清单初始 run 占满 par（t=0 时 win=[]），1m 后结束腾出窗口，
-        # 显式 row_since 中已等 5h 的 lo_wait 仍准确读出 5h 等待起点（不被 init_done 门控抹平），抢先于 hi_new 开跑！
+        # 显式 row_since 中已等 1h 的 lo_wait 仍准确读出等待起点（不被 init_done 门控抹平），同等份额下先于 hi_new 开跑！
         lists_rs = [
             {"key": "q_lo", "project": "lo", "par": 1, "since": T, "run": [["lo", "prev_run", T + 60]], "hosts": ["h1"],
-             "row_since": {"lo_wait": T - 5 * 3600}, "jobs": [row("lo_wait", 30, vram=30.0)]},
+             "row_since": {"lo_wait": T - 3600}, "jobs": [row("lo_wait", 30, vram=30.0)]},
             {"key": "q_hi", "project": "hi", "par": 1, "since": T - 30, "run": [], "hosts": ["h1"],
              "jobs": [row("hi_new", 30, vram=30.0)]},
         ]
         out_r, _ = self.m.backlog_sched(
             T, lists_rs, {"h1": view((1, 40))},
-            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            pol=pol, use={"lo": 0.0, "hi": 0.0}, cuse={"lo": 0.0, "hi": 0.0},
         )
         mr = {e["name"]: (e["t0"] - T) / 60 for e in out_r}
         self.assertEqual((mr["lo_wait"], mr["hi_new"]), (1.0, 31.0))
@@ -2780,11 +2729,11 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         o_hi, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 50.0, "pb": 0.0}, cuse={"pa": 50.0, "pb": 0.0})
         self.assertEqual((len(o_hi), round((o_hi[0]["t0"] - now) / 60, 1)), (1, 0.0))
         # 3) 反向：pa 低 cuse、pb 略高 cuse -> pa 私有队列先排 1 格（60m），pa 充电超 pb 后 pb_0 在 60m 开跑；
-        #    pb 极高 cuse 时 pa 连续排满 4 格直到 pb 等满 4 小时（240m）触发零在跑防饿死反超
+        #    pb 极高 cuse 时 pa 连续排完 5 格，pb_0 在 300m 开跑（不触发 4 小时硬反超）
         o_lo, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 0.0, "pb": 0.5}, cuse={"pa": 0.0, "pb": 0.5})
         self.assertEqual(round((o_lo[0]["t0"] - now) / 60, 1), 60.0)
-        o_st, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 0.0, "pb": 50.0}, cuse={"pa": 0.0, "pb": 50.0})
-        self.assertEqual(round((o_st[0]["t0"] - now) / 60, 1), 240.0)
+        o_hi_debt, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 0.0, "pb": 50.0}, cuse={"pa": 0.0, "pb": 50.0})
+        self.assertEqual(round((o_hi_debt[0]["t0"] - now) / 60, 1), 300.0)
 
     def test_p2b_priv_folding_deps_allowed_room_key_and_798_compat(self):
         # 同质行 count 折叠 + after= / ref_names 不误折叠 + 过期 ends 剥离 + allowed 保留 + room_key 粗化 + #798 零回归
@@ -3115,8 +3064,8 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         self.assertLess(time.process_time() - t0, 3.0)
 
     def test_p2b_review_4869640865_priv_wpar_gpar_until_and_row_since_parity(self):
-        # Round 2 P2 (4869640865) + 熔断清盘：私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
-        # 下游共享依赖延至 +31m，且 wpar 放行后 row_since 原等待起点不丢失（5h 饿死仍抢先新共享任务）
+        # 私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
+        # 下游共享依赖延至 +31m；wpar 放行后严格按公平份额竞争（低用量高权重共享行先跑），同等份额时保留 row_since 原起点
         now = T
         v0 = view((30, 48))
         v0["nrun"] = 1
@@ -3132,13 +3081,18 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         self.assertEqual((st, round((po[(0, 0)]["t0"] - now) / 60, 1), round((o[0]["t0"] - now) / 60, 1)), ({}, 1.0, 31.0))
         out_loc = self.m.forecast._apply_priv_out([{"key": "qp|p2", "lane": "qp", "name": "p2", "project": "pa", "t0": now + 60, "t1": now + 1860, "gpus": ["G0"]}], {}, pne, po, {0: "G0"})
         self.assertEqual(round((out_loc[0]["t0"] - now) / 60, 1), 1.0)
-        # wpar=1 在 t=0 令 win=[] 后，+1m 恢复时 row_since 5h 饿死仍优先于高权重低用量共享行
+        # wpar=1 在 t=0 令 win=[] 后，+1m 恢复时高权重低用量共享行优先于高欠账私有行
         v1 = dict(view((1, 48)), nrun=1, priv=pv)
         pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {"ub": 4.0, "ua": 1.0}}
         po2 = {}
         o2, _ = self.m.backlog_sched(now, [{"key": "qnew", "project": "pb", "par": 1, "since": now + 30, "run": [], "hosts": ["h0"],
                                             "jobs": [row("s_hi", 30.0, vram=40.0)]}], {"h0": v1}, pol=pol, use={"pa": 20.0}, cuse={"pa": 20.0}, priv_out=po2, priv_host="h0")
-        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o2[0]["t0"] - now) / 60, 1)), (1.0, 31.0))
+        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o2[0]["t0"] - now) / 60, 1)), (31.0, 1.0))
+        # 同等份额下，保留 row_since 使先等私有行仍先于后到共享行
+        po3 = {}
+        o3, _ = self.m.backlog_sched(now, [{"key": "qnew", "project": "pb", "par": 1, "since": now + 30, "run": [], "hosts": ["h0"],
+                                            "jobs": [row("s_eq", 30.0, vram=40.0)]}], {"h0": v1}, pol=pol, use={}, cuse={}, priv_out=po3, priv_host="h0")
+        self.assertEqual((round((po3[(0, 0)]["t0"] - now) / 60, 1), round((o3[0]["t0"] - now) / 60, 1)), (1.0, 31.0))
 
     def test_p2b_priv_gpar_empty_ext_busy_gpar_par_lvl_cap_new_and_room_key(self):
         # 熔断全字段清盘：1) gpar_empty 动态纯空卡豁免（CPU 行与被 ext_busy/在跑占用的非纯空卡均拦至 gpar_until，纯空卡 0m 放行且不留陈旧 memo）；
@@ -3394,7 +3348,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
                   "qb": {"t": shq["qb"], "h2": {"take": True, "fc": False}, "h3": {"take": False, "fc": False}}}
         base = wt.snapshot({}, now=now)
         o_bl, _ = wt.shared_backlog(now, shl, shq, speers, base, [], set(), {}, {}, {},
-                                    pol=pol, focus=set(), use=hu0, cuse=hc0, peer_runs=pr0, peer_wait=set(), starve_runs=[])
+                                    pol=pol, focus=set(), use=hu0, cuse=hc0, peer_runs=pr0, peer_wait=set())
         by_nm = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_bl}
         self.assertEqual((by_nm["a1"], by_nm["b1"]), (0.0, 30.0))
         self.assertEqual(wt.blin[3]["pol"]["pool_hosts"], ["h2", "h3", "t"])
@@ -3696,8 +3650,8 @@ class EtaP2cHybridFluidTest(UnitBase, MediumTest):
         self.assertEqual(max(e["t1"] for e in o_h2 if e["project"] == "pg"),
                          max(e["t1"] for e in o_r2 if e["project"] == "pg"))
 
-    def test_backlog_init_pq_no_over_par_permit_rebalance_and_no_own_starve(self):
-        # 复审回归（#715 #1/#2/#4）：init_pq 不误弹守 par<=5、permits 整数规整同步重算 raw_h（<=2%）与 own={} 14400s 唤醒
+    def test_backlog_init_pq_no_over_par_permit_rebalance_and_no_own(self):
+        # init_pq 不误弹守 par<=5、permits 整数规整同步重算 raw_h（<=2%）与 own={} 公平份额与流体一致
         views = {f"h{i}": self._bl_view(2) for i in range(2)}
         mk_l = lambda: [
             {"key": "lg", "project": "pg", "par": 3, "since": T, "run": [], "hosts": ["h0", "h1"],
@@ -3715,12 +3669,12 @@ class EtaP2cHybridFluidTest(UnitBase, MediumTest):
                 peak = max(peak, cur)
             self.assertLessEqual(peak, plim)
         pol_no = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {}, "pw": {}}
-        l_no = [{"key": "q1", "project": "p1", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"a{i}", 10.0, vram=30.0) for i in range(200)]},
-                {"key": "q2", "project": "p2", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"b{i}", 10.0, vram=30.0) for i in range(200)]}]
+        l_no = lambda: [{"key": "q1", "project": "p1", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"a{i}", 10.0, vram=30.0) for i in range(200)]},
+                        {"key": "q2", "project": "p2", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"b{i}", 10.0, vram=30.0) for i in range(200)]}]
         u0 = {"p1": 0.0, "p2": 100.0}
-        o_no, st_no = self.m.backlog_sched(T, l_no, {"h0": views["h0"]}, pol=pol_no, use=u0, cuse=u0, horizon=86400 * 5)
-        self.assertEqual((len(o_no), st_no), (400, {}))
-        self.assertEqual(min(e["t0"] for e in o_no if e["project"] == "p2") - T, 14400.0)
+        o_no_d, o_no = self._cmp(l_no, lambda: {"h0": views["h0"]}, tol=0.02, pol=pol_no, use=u0, cuse=u0, horizon=86400 * 5)
+        self.assertEqual((len(o_no), len(o_no_d)), (400, 400))
+        self.assertEqual(min(e["t0"] for e in o_no if e["project"] == "p2"), min(e["t0"] for e in o_no_d if e["project"] == "p2"))
 
 
 class EtaP2cFluidPerfTest(UnitBase, MediumTest):

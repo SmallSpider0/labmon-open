@@ -99,8 +99,8 @@ class _FitView(_S.SchedMixin):
 class FitHost:
     """从状态还原资源，假设开的车道按 acct_job 记入快照后再判下一行。"""
 
-    def __init__(self, host, st, hist, eta, resets=None, lists=None):
-        self.host, self.st, self.hist, self.eta, self.resets, self.lists = host, st, hist, eta, resets, lists
+    def __init__(self, host, st, hist, eta, resets=None):
+        self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
         self.info, self.ovr = st.get("info") or {}, st.get("overrides") or []
         self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
         self.pol = self.view.policy()
@@ -199,13 +199,13 @@ class FitHost:
         return None
 
     def queue_block(self, r, x, t):
-        """这一行此刻资源放得下，按这台真放行的排队规则会不会让位：与真放行同一个 admit（公平份额、防饿死 STARVE_S、屏障与回填）排一遍，
-        会让位返回原因，不会为 None（#592：算力池以前只按资源说“立刻可放行”，搬过去被屏障挡住，下一轮又搬走）。
+        """这一行此刻资源放得下，按这台真放行的排队规则会不会让位：与真放行同一个 admit（公平份额、屏障与回填）排一遍，
+        会让位返回原因，不会为 None（算力池以前只按资源说“立刻可放行”，搬过去被屏障挡住，下一轮又搬走）。
         这台在等的请求取状态里有排位（pos）的那些（被临时指令、依赖挡住的不参与排队，同真放行），各自照上一轮的结论：没放行，
         卡在资源上的只有当时的屏障（pos.barrier），它预计何时放行取 pos.until（worker 记的 shadow；推不出为 None，一律让位）。
         这一行当新来的加进去：开始等的时刻为此刻（搬来的清单在那台 worker 上从头计时）；这台本来就在等的同一行（同清单同名）沿用它的 since、不重复算。
         调度设置读这台的 sched.json（Worker.policy，同真放行），用量取状态的 share.use，优先取它的 focus 临时指令。
-        原因里别的项目只说“他项任务”，不写项目与任务名（#197）。"""
+        原因里别的项目只说“他项任务”，不写项目与任务名。"""
         if _P.barrier_of(self.st) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
@@ -239,15 +239,8 @@ class FitHost:
         sc_set = None if sc is None else set(sc)
         peer_runs = w.peer if sc_set is None else [row for h, rows in w.peer_by.items() if h in sc_set for row in rows]
         all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
-        sc_claims = () if w.local_home() else _Q.scan_shared_claims(self.host, gone=w.gone, peer_st=w.peer_st, lists=self.lists)
-        base_run = list(self.st.get("running") or ())
-        added_run = list(self.S["jobs"][len(base_run):])
-        active_runs = (base_run + added_run
-                       + [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4]
-                       + _S.peer_starve_runs(pol, peer_by=w.peer_by, peer_st=w.peer_st, peer_ends=w.peer_ends, now=t,
-                                             shared_claims=sc_claims, self_host=self.host, peer_all=w.peer, gone=w.gone))
         if cuse is not None:
-            # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段（#797）
+            # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)
                           else _S.wait_gpu_projs(wt for wt in (self.st.get("waiting") or ()) if isinstance(wt, dict) and isinstance(wt.get("pos"), dict)))
             wait_projs |= w.peer_wait_projs(pol) | _S.wait_gpu_projs([me])
@@ -259,29 +252,19 @@ class FitHost:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
         focus = {o.get("target") for o in self.ovr if o.get("kind") == "focus"}
-        st_t = _P._num(self.st.get("t"))
-        live_ram = _S.live_ram_peaks(
-            self.st.get("running") or (), w.peer_st, pol, now=st_t,
-            mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
-            skip_local=bool(self.S.get("ram_oom_cool")) or _S.ram_in_oom_cool(self.st.get("room"), st_t),
-        )
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
-                       cuse=cuse, contended=contended, active_runs=active_runs,
-                       ram_snap=self.S, live_peaks=live_ram)
+                       cuse=cuse, contended=contended)
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None
         bp, bn = (hit[1].get("behind") or [None, None])[:2]
-        b_item = next(((q, pos) for q, _, pos in out if q is not me and q["_bar"] and q["project"] == bp and q["name"] == bn), None)
-        if b_item is None:
+        b = next((q for q, _, _ in out if q is not me and q["_bar"] and q["project"] == bp and q["name"] == bn), None)
+        if b is None:
             return hit[0]
-        b, b_pos = b_item
-        sv = _S.starve_s(pol)
-        return "这台%s已等 %d 分钟（%s），%s → 排在它后面，此刻不放" % (
+        return "这台%s已等 %d 分钟（等了 %d 分钟以上的不再被越过），%s → 排在它后面，此刻不放" % (
             " %s 的 %s " % (bp, bn) if bp == x["project"] else "他项任务",
-            (t - b["since"]) / 60,
-            "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if b_pos.get("starve") else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
+            (t - b["since"]) / 60, pol["cap"] / 60,
             "它预计 %s 能放行，这一行%s跑不完" % (_C.now_str(b["_until"])[5:16], "预计 %d 分钟、那之前" % x["dur"] if x["dur"] is not None else "不知道要跑多久、算作那之前")
             if b["_until"] else "它何时能放行推不出，后面的一律让位")
 
@@ -343,7 +326,7 @@ class FitHost:
                 "没有实测的只放空卡、不与别的任务同卡：卡上都有任务在跑" if gpu else "没有实测的只在这台没有 labmon 任务在跑时开",
                 "；名字各异的同类任务写同一个 tag= 就认得出" if row and not r["tag"] else "")
         why = self.queue_block(r, x, t)
-        if why:                                           # 资源放得下，排队规则下仍要让位（屏障、防饿死），同真放行不放（#592）
+        if why:                                           # 资源放得下，排队规则下仍要让位（屏障），同真放行不放
             return None, why
         rneed, rsrc = _S.ram_need(x, S)
         need, csrc = _S.cpu_need(x, S)
@@ -429,7 +412,6 @@ def fit(p, names, project=None):
     for x in fh.card_lines(project):
         print(x)
     lists = known_lists(p)
-    fh.lists = lists
     for n in names:
         row = list_row(lists, n, project)
         if row:
@@ -492,7 +474,7 @@ def fit_list(p, root, jobs, project, hosts):
             skip[h] = why
             continue
         running |= {j["name"] for j in st.get("running") or [] if os.path.normpath(os.path.join(j.get("root") or "", j.get("queue") or "")) == path}
-        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets, lists=lists)
+        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
         hit = fh.project_hit(q["project"])
         if hit or not fh.cards:
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")

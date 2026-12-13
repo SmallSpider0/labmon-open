@@ -50,7 +50,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
         self.pool_holds = []  # 本机当前承接预约排空（excl_hold 或 barrier）的共享任务规范键 [[list_pk, name], ...]（#798）
-        self.shared_claims_active = []  # 本轮从共享清单 current 实时读到的别处认领在跑非占位 GPU 行 [(project, host, t0, name)]（#876）
         self.wsince = {}      # 请求 key → (在等的任务, 开始等的时刻, 上一轮是不是被临时指令挡着)
         self.prev_since = {}  # 重启接管时上一个 worker 状态里清单行开始等的时刻 {(root, 清单, 任务): 时刻}（load_prev；prep 第一次见时沿用，#586）
         self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：这一轮 sample 认过归属的 GPU 进程（带任务引用）
@@ -676,32 +675,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if q.get("file") and not os.path.exists(q["file"]):
             return None, ("这条清单的登记刚搬到别的主机或被移除，这次不放", False)
         att = None
-        if q.get("shared"):                      # 共享清单（#581）：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
-            raced_gpu = []
-            now_t = _C.time.time()
+        if q.get("shared"):                      # 共享清单：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
             try:
-                att, why, raced = _Q.claim_try(q, job["name"], self.host, now_t, raced_gpu=raced_gpu)
+                att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time())
             except OSError as e:
                 return None, ("清单锁不上或状态读不了（%s），这次不放" % e, False)
-            if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件（#798/#876）
+            if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件
                 self.excl_hold.pop(job["key"], None)
-                sc = (getattr(self, "_tick_pol", None) or {}).get("pool_hosts")
-                sc_set = None if sc is None else set(sc)
-                gone = getattr(self, "gone", None) or ()
-                seen_sc = {(x[0], x[1], x[3] if len(x) >= 4 else None) for x in self.shared_claims_active}
-                has_active_gpu = False
-                for cname, cwho, ct0 in raced_gpu:
-                    if not _S.shared_claim_fresh(cwho, ct0, now_t, peer_st=self.peer_st, sc_set=sc_set, gone=gone, self_host=self.host, allow_self=True):
-                        continue
-                    if cwho and cwho != self.host and _Q.is_orphan_claim(self.host, q, (cname, 0, ct0, cwho, None), self.peer_st):
-                        continue
-                    has_active_gpu = True
-                    if cwho and cwho != self.host and q.get("project"):
-                        ck = (q["project"], cwho, cname)
-                        if ck not in seen_sc:
-                            seen_sc.add(ck)
-                            self.shared_claims_active.append((q["project"], cwho, ct0, cname))
-                return None, _S.SKIP_ACTIVE if has_active_gpu else _S.SKIP
+                return None, _S.SKIP
             if why:
                 return None, (why, False)
         else:
@@ -1332,7 +1313,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             fresh = _C.time.time() - (old.get("t") or 0) <= _C.STATUS_STALE_S
             if fresh:                             # 停得不久（升级、重启接管）：找不到的起算时刻沿用；停久了别处的清单可能早变了，从头计时
                 self.dep_miss = {(p, n): t for p, n, t in old.get("dep_miss") or []}
-                # 清单行开始等的时刻同样沿用：不然每次部署重启都从头计时，屏障与防饿死门槛（STARVE_S）永远等不满（#586）；被挡着的本来就从解除时起算，不沿用
+                # 清单行开始等的时刻同样沿用：不然每次部署重启都从头计时，屏障门槛永远等不满；被挡着的本来就从解除时起算，不沿用
                 self.prev_since = {(w.get("root"), w.get("queue"), w["name"]): float(w["since"]) for w in old.get("waiting") or []
                                    if w.get("kind", "queue") == "queue" and w.get("name") and isinstance(w.get("since"), (int, float))
                                    and not w.get("held") and not w.get("dep")}
@@ -2238,32 +2219,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.io_suspect(now)                      # 只记录：已跑过同类历史 1.5 倍、共享盘又慢的任务记一条事件（用 share 里 peers 读的同机任务）
         waiting += [dict(r, why=(r["held"] or r["dep"])[1]) for r in reqs if r["held"] or r["dep"]]     # 被临时指令、依赖挡住的不参与排队（没有排位）
         rest_box = [()]
-        live_ram = self.live_ram_peaks(pol, now=now) if (contended and admit_reqs) else {}
-        snap_box = [None]
-
-        def _cur_ram_snap():
-            if snap_box[0] is None:
-                snap_box[0] = self.snapshot(limits, gpus, apps, reclaim_ka=True)
-            return snap_box[0]
 
         def place_tick(r):
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
-            res = self.place(r, S)
-            if res is None or r.get("code") == "gang_hold":
-                snap_box[0] = None
-            return res
+            return self.place(r, S)
 
-        self._tick_pol = pol
         self._tick_ka_buf = (gpus, apps)
         try:
             admit_out = _S.admit(admit_reqs, focus, pol, use, now,
                                  place_tick, lambda r: self.shadow(r, now, pol, focus, limits, gpus=gpus, gp=apps),
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
-                                 cuse=cuse, contended=contended,
-                                 active_runs=self.active_gpu_runs(now, pol),
-                                 ram_snap=_cur_ram_snap, live_peaks=live_ram, holds=self.excl_hold)
+                                 cuse=cuse, contended=contended, holds=self.excl_hold)
             pool_holds = []
             seen_ph = set()
             for r, why, pos in admit_out:
@@ -2405,7 +2373,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         别的主机放行的（run_elsewhere）不动、进等待表，其余接管（adopt：第一轮是上一个 worker 留下的；之后是那台被看板标成已归还以后留下的）。返回 (等待表, 请求)。"""
         waiting, reqs = [], []
         self._par_ctx = {}
-        self.shared_claims_active = []
         now = _C.time.time()
         self.peers(now, every=self.peer_every(pol))  # 第一轮也要知道看板说哪些主机已归还（gone）；池内按 15s 刷新
         elsewhere = {}
@@ -2565,8 +2532,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             else:
                 if self.adopt(q, c) is False:
                     pending_settle = True
-        if others:
-            self.shared_claims_active.extend(_Q.active_shared_claims(q, rows, others, self.host, gone=self.gone))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
             if not run:

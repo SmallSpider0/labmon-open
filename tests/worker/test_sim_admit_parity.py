@@ -322,7 +322,7 @@ class SimAdmitParityMatrixTest(SmallTest):
                                                   card_cap={"G0": 1}, cap_init_lanes={"G0": {"q1"}})
         self.assertIsNone(probe)
 
-    def test_barrier_backfill_no_hold_fair_share_and_starve_parity(self):
+    def test_barrier_backfill_no_hold_and_fair_share_parity(self):
         # 1) 屏障等满 wait_cap：大任务阻塞在 G0（在跑剩余 30m），短任务(10m)回填放行，长任务(60m)让位
         r0 = _run_job("r0", ["G0"], t0=NOW - 600, t1=NOW + 1800, vram_mb=12288.0, project="px")
         s_bar = _snap([_card(0, total=24576)], jobs=[r0])
@@ -909,7 +909,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
         self.assertIsNone(w.shadow(r, NOW, pol, set(), {"tags": {}}))
 
     def test_live_and_sim_exclusive_hold_barrier_and_overlap_parity(self):
-        """真放行 admit(..., holds=...) 与 simulate 在防饿死反超旧预约及双独占重叠下同序同卡启动。"""
+        """真放行 admit(..., holds=...) 与 simulate 在机主优先反超旧预约及双独占重叠下同序同卡启动。"""
         pol = dict(self.m.POLICY, own={"pr": "ur", "pa": "ua", "pb": "ub"})
         use = {"pr": 0.0, "pa": 1.0, "pb": 20.0}
         # 1) 双独占重叠预约：t=now 卡空，两预约指向同卡 -> 真放行与推演均由排前的 e1 立刻启动
@@ -936,11 +936,12 @@ class SimAdmitMultiHostParityTest(MediumTest):
         self.assertEqual(stuck_sim, {})
         self.assertEqual(live_ran, ["e1"])
         self.assertEqual([e["name"] for e in out_sim if e["t0"] <= NOW + 1e-6], ["e1"])
-        # 2) 防饿死反超旧预约：t=now 卡空，pb 等满 4h，pa 持有旧预约 -> 真放行与推演均放行 b1
+        # 2) 机主优先满 cap 反超旧预约：t=now 卡空，pb 为机主且等满 30m，pa 持有旧预约 -> 真放行与推演均放行 b1
+        pol_own = dict(pol, owner_projects=["pb"])
         s_live2 = _snap([_card(0)], holds={"qe": {"cards": ["G0"], "until": None}})
         reqs_st = [
             dict(_spec("e1", key="qe", project="pa", excl="gpu", dur=30.0), since=NOW - 60.0, charge=0.5),
-            dict(_spec("b1", key="qb", project="pb", excl=None, dur=40.0), since=NOW - 14400.0, charge=0.5),
+            dict(_spec("b1", key="qb", project="pb", excl=None, dur=40.0), since=NOW - 1800.0, charge=0.5),
         ]
         live_ran2 = []
         def _pl2(r):
@@ -950,13 +951,13 @@ class SimAdmitMultiHostParityTest(MediumTest):
             live_ran2.append(r["name"])
             s_live2["jobs"].append(self.m.acct_job(r, cs, NOW, NOW + r["dur"] * 60, s_live2["cpu_cap"], 1))
             return None
-        self.m.admit(reqs_st, set(), pol, dict(use), NOW, _pl2, holds=s_live2["holds"])
+        self.m.admit(reqs_st, set(), pol_own, dict(use), NOW, _pl2, holds=s_live2["holds"])
         qs_st = [
             {"key": "qe", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW - 60.0, "jobs": [dict(reqs_st[0])]},
-            {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": NOW - 14400.0, "jobs": [dict(reqs_st[1])]},
+            {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": NOW - 1800.0, "jobs": [dict(reqs_st[1])]},
         ]
         out_sim2, stuck_sim2 = self.m.simulate(NOW, _snap([_card(0)], holds={"qe": {"cards": ["G0"], "until": None}}),
-                                               qs_st, set(), pol=pol, use=dict(use))
+                                               qs_st, set(), pol=pol_own, use=dict(use))
         self.assertEqual(stuck_sim2, {})
         self.assertEqual(live_ran2, ["b1"])
         self.assertEqual([e["name"] for e in out_sim2 if e["t0"] <= NOW + 1e-6], ["b1"])

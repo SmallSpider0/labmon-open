@@ -1,4 +1,4 @@
-"""Worker 准入控制（3b 记账放行、历史估计、tag 限额、内存闸门与防饿死）测试。"""
+"""Worker 准入控制（3b 记账放行、历史估计、tag 限额、内存闸门与公平份额/屏障）测试。"""
 from __future__ import annotations
 
 import json
@@ -942,77 +942,32 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
-    def test_fit_respects_starving_barrier(self):
-        # 防饿死（#586）：a 用得多，但 big1 已等 5 小时，排到最前、谁都不再越过它：fit 判让位，真放行也让位
-        try:
-            qs, ql = self.barrier_on_t(300, a_use=50.0)
-            self.assertIn("这台他项任务已等 300 分钟（等了 240 分钟以上的排到最前、谁都不再越过它）", self.ask_fit())
-            self.w.tick(qs + [ql], False)
-            st = json.loads(Path(self.w.p.status).read_text())
-            self.assertIn("等了 240 分钟以上的排到最前", next(w for w in st["waiting"] if w["name"] == "s1")["why"])
-            self.assertNotIn("s1", [j["name"] for j in self.w.running.values()])
-        finally:
-            os.environ.pop("LABMON_GPUS", None)
-
-    def test_fit_queue_block_suppresses_starve_when_user_running(self):
-        # #876 场景 A（fit 与真放行同口径，旧代码必失败）：
-        # 低权重高欠账用户 u_low（项目 a）的 big1 已等满 5 小时成屏障，但 u_low 名下项目 a_run 正在同伴机 o 上跑 GPU 任务：
-        # 1) 高权重零占用 u_high（项目 bp）的 s1 按 fair_key 排在 big1 前面，fit 与真放行 tick 均直接放行 s1；
-        # 2) 若 s1 确实排在 big1 后面让位（如 bp 欠账更高），fit 必须依据屏障 pos.starve 报“等了 30 分钟以上的不再被越过”，
-        #    不再凭手写 t - since >= sv 误报“等了 240 分钟以上的排到最前”。
+    def test_fit_respects_fair_order_and_barrier_after_long_wait(self):
+        # 即使等满 5 小时，高欠账项目也不反超低欠账项目；仅按公平份额排在前面且满 cap 的请求成屏障
         try:
             now = self.hosts.now()
             write_atomic(Path(self.w.p.sched), json.dumps({
-                "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
+                "owner": {"a": "u_low", "bp": "u_high"},
                 "person_weight": {"u_high": 4.0, "u_low": 1.0},
             }))
-            self.hosts.status("o", age=1.0, share={"run": [["a_run", 1.0, now - 600, now + 3600, []]]})
-            self.w.peer_t = 0
             qs, ql = self.barrier_on_t(300, a_use=50.0)
             st = json.loads(Path(self.w.p.status).read_text())
             big = next(w for w in st["waiting"] if w["name"] == "big1")
             self.assertTrue(big["pos"].get("barrier"))
             self.assertNotIn("starve", big["pos"])
-            # 1) 高权重 bp（0 欠账）排在 big1 前面 → fit 说可开，真 tick 也放行 s1
+            # 1) 零欠账高权重 bp 排在 big1 前面 → fit 与真放行均直接放行 s1
             self.assertIn("s1 ← 卡", self.ask_fit())
-            # 2) 给 bp 记 500 卡·时欠账使 s1 排在 big1 后面让位 → fit 文案不得误报“等了 240 分钟以上的排到最前”
+            # 2) bp 欠账更高（排在 big1 后面）→ fit 与真放行均按 30 分钟屏障让位
             self.hosts.usage("o", [usage_row("old_bp", "bp", now - 7200, now - 3600, cards=500.0)])
             self.w.reload_hist()
             self.w.tick(qs, False)
             out_behind = self.ask_fit()
             self.assertIn("等了 30 分钟以上的不再被越过", out_behind)
-            self.assertNotIn("等了 240 分钟以上的排到最前", out_behind)
-            # 3) 恢复低欠账后真放行 s1（验证 tick 与 fit 一致）
-            self.hosts.usage("o", [usage_row("old_a2", "a", now - 7200, now - 3600, cards=1000.0)])
-            self.w.reload_hist()
+            self.assertNotIn("排到最前", out_behind)
             self.w.tick(qs + [ql], False)
-            self.assertIn("s1", [j["name"] for j in self.w.running.values()])
-        finally:
-            os.environ.pop("LABMON_GPUS", None)
-
-    def test_fit_queue_block_suppresses_starve_when_peer_zero_vram_gpu_running(self):
-        # #876 复审 P2 回归（旧代码必失败）：同伴机 o 上 u_low 仅跑着 ngpu=1、vram=0 的非占位 GPU 任务（share.run 折算 cards=0.0），
-        # FitHost.queue_block 与真放行 tick 经唯一 peer_starve_runs 同样正确取消 u_low 防饿死，高权重零占用 s1 照常排在 big1 前面可放行
-        try:
-            now = self.hosts.now()
-            write_atomic(Path(self.w.p.sched), json.dumps({
-                "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
-                "person_weight": {"u_high": 4.0, "u_low": 1.0},
-            }))
-            self.hosts.status(
-                "o", age=1.0,
-                share={"run": [["a_run", 0.0, now - 600, now + 3600, []]]},
-                running=[{"project": "a_run", "name": "zero_vram", "gpus": ["GPU-o-0"], "vram": 0.0, "t0": now - 600, "est_min": 70.0, "hold": False}],
-            )
-            self.w.peer_t = 0
-            qs0, ql0 = self.barrier_on_t(300, a_use=50.0)
-            st0 = json.loads(Path(self.w.p.status).read_text())
-            big0 = next(w for w in st0["waiting"] if w["name"] == "big1")
-            self.assertTrue(big0["pos"].get("barrier"))
-            self.assertNotIn("starve", big0["pos"])
-            self.assertIn("s1 ← 卡", self.ask_fit())
-            self.w.tick(qs0 + [ql0], False)
-            self.assertIn("s1", [j["name"] for j in self.w.running.values()])
+            st2 = json.loads(Path(self.w.p.status).read_text())
+            self.assertIn("等了 30 分钟以上的不再被越过", next(w for w in st2["waiting"] if w["name"] == "s1")["why"])
+            self.assertNotIn("s1", [j["name"] for j in self.w.running.values()])
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
@@ -2816,17 +2771,18 @@ class LiveRamShrinkTest(UnitBase, SmallTest):
         w2 = self.m.Worker("t")
         self.assertTrue(w2.ram_shrink_hi)
         self.assertEqual(w2.ram_oom_until, round(now + 3600))
-        # 写入 ram_shrunk 后的 status.json + starve_hold 在 cli.format_status 清晰渲染
+        # 写入 ram_shrunk 后的 status.json 在 cli.format_status 清晰渲染且不输出旧反超文案
         self.w.ram_shrink_hi = False
         self.w.ram_oom_until = 0.0
         self.w.info["mem"] = {"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}
-        self.w.write_status([], [dict(w1, since=now - 15000, pos={"n": 2, "starve_hold": "在跑手写 ram= 记账虚高（假性等内存）"})],
+        self.w.write_status([], [dict(w1, since=now - 15000, pos={"n": 2, "barrier": False})],
                             {}, self.m.POLICY, {}, now)
         st = json.loads(Path(self.w.p.status).read_text())
         self.assertEqual(st["running"][0]["ram_shrunk"], {"from": 24.0, "to": 6.0, "peak": 2.0})
         txt = self.m.format_status(st, up=True, pid=100, now=now)
         self.assertIn("内存已按实测收缩为 6 GiB（原 24，峰 2）", txt)
-        self.assertIn("暂缓防饿死反超", txt)
+        self.assertIn("排第 2", txt)
+        self.assertNotIn("防饿死", txt)
         # 过期 status.json（如停机 5 分钟 > STATUS_STALE_S）：短期物理水位熔断不沿用（首拍重采），
         # 但长达 6 小时的容器 OOM 冷却独立按截止时间保留，绝不因停机超 3 分钟绕过 OOM 安全冷却（#873 复审 P1）
         t_cool = round(now + self.m.RAM_OOM_COOL_S - 300)

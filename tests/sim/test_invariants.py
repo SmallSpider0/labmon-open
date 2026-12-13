@@ -201,7 +201,7 @@ class SimFaultTest(MediumTest):
         with self.assertRaisesRegex(InvariantViolation, "stale_peer"):
             assert_invariants(sim)
         del reader.worker.peer_st[owner.id]
-        reader.worker.shared_claims_active.clear()
+        Path(sim.queues[0].q["state"], "current").unlink()
         with self.assertRaisesRegex(InvariantViolation, "shared_claim_exclusive"):
             assert_invariants(sim)
 
@@ -308,7 +308,7 @@ class SimReservationProgressTest(MediumTest):
             assert_invariants(sim)
 
     def test_deterministic_multi_host_excl_hold_barrier_and_overlap(self) -> None:
-        """确定性多机真实 tick：跨机共享清单下普通/防饿死屏障反超独占留卡与双独占重叠均无死锁且过全部不变量。"""
+        """确定性多机真实 tick：跨机共享清单下普通与高优屏障反超独占留卡与双独占重叠均无死锁且过全部不变量。"""
         sim = SimContext(202, steps=6, case=self)
         sim.world.project("pa", owner="ua")
         sim.world.project("pb", owner="ub")

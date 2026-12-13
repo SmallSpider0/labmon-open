@@ -164,8 +164,7 @@ class SimContext:
             att = None
             with m.queue.reg_lock():
                 if q.get("shared"):
-                    raced_gpu: list[Any] = []
-                    att, why, raced = m.queue.claim_try(q, r["name"], w.host, now, raced_gpu=raced_gpu)
+                    att, why, raced = m.queue.claim_try(q, r["name"], w.host, now)
                     if raced:
                         w.excl_hold.pop(r["key"], None)
                         return m.sched.SKIP

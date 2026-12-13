@@ -319,9 +319,9 @@ class SingleSourceIdentityTest(SmallTest):
         self.assertIn("my_a", scoped_txt)
         self.assertIn("GPU GPU-0，显存已让出（GPU 段 %s 结束））" % WCM.now_str(now - 5)[11:16], scoped_txt)   # #582
         self.assertIn("其他项目负载：", scoped_txt)
-        st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,   # #586
-                                  "pos": {"n": 1, "starve": 240, "barrier": True}, "start": None}])
-        self.assertIn("（排第 1，等满 240 分钟排到最前，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
+        st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,
+                                  "pos": {"n": 1, "barrier": True}, "start": None}])
+        self.assertIn("（排第 1，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
         # 推演里写了依赖的行（#587）：前置都满足了（worker 不带 wait）不写“依赖 … 等 X”，只有还没满足的才写
         lane = {"project": "p1", "queue": "q1", "jobs": [
             {"name": "x_met", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"]]},

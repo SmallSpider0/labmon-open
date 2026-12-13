@@ -554,7 +554,7 @@ def _fluid_round_ints(raw_map, cap_total):
 
 
 def _fluid_buckets(meta, eq_band):
-    """按 admit_key 口径将流体车道按 (owner_prio, 人员) 与同人项目分桶（#920）。"""
+    """按 fair_key 口径将流体车道按 (owner_prio, 人员) 与同人项目分桶。"""
     by_ow = {}
     for m in meta:
         by_ow.setdefault((m["op"], m["ow"]), []).append(m)
@@ -672,12 +672,12 @@ def _fluid_catchup_t(t, t_jump, pol, eq_band, ow_buckets, by_ow, ow_cr, proj_cr)
     return t_jump
 
 
-def fluid_plan(lanes, host_t0, t, t_mile, pol, use, cuse=None, *, starve_s=14400.0, min_jobs=16, steps=32):
-    """远景批聚合/流体混合推演速率与步长规划的唯一纯核心（Python 3.8，simulate 与 backlog_sched 共用，#920）。
+def fluid_plan(lanes, host_t0, t, t_mile, pol, use, cuse=None, *, min_jobs=16, steps=32):
+    """远景批聚合/流体混合推演速率与步长规划的唯一纯核心（Python 3.8，simulate 与 backlog_sched 共用）。
 
-    按 admit_key 同口径（机主优先 › 人员竞争期 cuse/pw 领先组 › 同人 focus 与项目 use/w）按资源域独立加权注水，
-    在外部里程碑 t_mile、最短车道排空、公平份额追平拐点 t_catch 与 4h 防饿死唤醒点（starve_at / starve_free）中取最小步长 t_jump，
-    输出各车道在各虚拟资源域上的目标推进任务数与跨机 par 并发许可（sum(permit) <= par）。不满足最小推进收益或已触及防饿死门槛时返回 None。"""
+    按 fair_key 同口径（机主优先 › 人员竞争期 cuse/pw 领先组 › 同人 focus 与项目 use/w）按资源域独立加权注水，
+    在外部里程碑 t_mile、最短车道排空与公平份额追平拐点 t_catch 中取最小步长 t_jump，
+    输出各车道在各虚拟资源域上的目标推进任务数与跨机 par 并发许可（sum(permit) <= par）。不满足最小推进收益时返回 None。"""
     if not lanes or t_mile is None or t_mile <= t + 60.0:
         return None
     own_map, pw_map, w_map = (pol.get("own") or {}), (pol.get("pw") or {}), (pol.get("w") or {})
@@ -706,7 +706,7 @@ def fluid_plan(lanes, host_t0, t, t_mile, pol, use, cuse=None, *, starve_s=14400
     by_ow, proj_bkt, ow_buckets = _fluid_buckets(meta, eq_band)
     alloc = _fluid_waterfill(meta, by_ow, proj_bkt, ow_buckets, rem_h, host_deg, steps)
 
-    rates, card_rates, ow_cr, proj_cr, ow_gpu_r = {}, {}, {}, {}, {}
+    rates, card_rates, ow_cr, proj_cr = {}, {}, {}, {}
     t_jump = float(t_mile)
     for m in meta:
         lid, hmap, al_h = m["id"], m["L"]["hosts"], alloc[m["id"]]
@@ -723,29 +723,10 @@ def fluid_plan(lanes, host_t0, t, t_mile, pol, use, cuse=None, *, starve_s=14400
         k_ow = (m["op"], m["ow"])
         ow_cr[k_ow] = ow_cr.get(k_ow, 0.0) + c_tot
         proj_cr[(k_ow, m["p"])] = proj_cr.get((k_ow, m["p"]), 0.0) + c_tot
-        st_ow = ("p", m["ow"]) if m["ow"] else (("j", m["p"]) if m["p"] else None)
-        if m["dom"] == "gpu" and st_ow is not None:
-            ow_gpu_r[st_ow] = ow_gpu_r.get(st_ow, 0.0) + r_tot
         if r_tot > 1e-9:
             t_drain = (wt_t0 / r_tot) + float(m["avail"]) / r_tot
             if t_drain < t_jump:
                 t_jump = t_drain
-
-    # 防饿死唤醒拐点（与 sched.is_starving 同口径：跨 tick 仅认活跃 GPU 主体，无 pol["own"] 时按项目独立）
-    if starve_s and float(starve_s) > 0.0:
-        for m in meta:
-            st_ow = ("p", m["ow"]) if m["ow"] else (("j", m["p"]) if m["p"] else None)
-            if rates[m["id"]] > 1e-9 or (st_ow is not None and ow_gpu_r.get(st_ow, 0.0) > 1e-9):
-                continue
-            sa = m["L"].get("starve_at")
-            if sa is None and m["L"].get("starve_free"):
-                sa = t
-            if sa is not None:
-                t_st = max(float(sa), float(m["L"].get("since", t)) + float(starve_s))
-                if t_st <= t + 1e-6:
-                    return None
-                if t_st < t_jump:
-                    t_jump = t_st
 
     t_jump = _fluid_catchup_t(t, t_jump, pol, eq_band, ow_buckets, by_ow, ow_cr, proj_cr)
     if t_jump <= t + 60.0:
@@ -2453,7 +2434,7 @@ def other_load(st, project):
 
 
 def barrier_of(st):
-    """一台主机的状态 st（status.json）里此刻的屏障：上一轮 admit 里卡在资源上又等满 wait_cap（或等满防饿死门槛排到最前）的那一格（waiting 里 pos.barrier），
+    """一台主机的状态 st（status.json）里此刻的屏障：上一轮 admit 里卡在资源上又等满 wait_cap 的那一格（waiting 里 pos.barrier），
     没有为 None。它在等的资源是为它腾的：新来的（算力池搬来的、挪来的）只有预计在它放行前（pos.until）跑完的才放，
     所以看板侧数“这台有空卡可接”时不把有屏障的主机算进去，能不能回填由 fit（FitHost.queue_block，同真放行的 admit）判（#592）。"""
     for w in (st or {}).get("waiting") or []:

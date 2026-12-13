@@ -431,7 +431,7 @@ def ram_acct(j, mem=None, now=None, *, allow_shrink=True):
 
 
 def ram_held(S, room_gib, req_gib):
-    """内存记账不够时识别假性等内存（#873，place 与 ram_starve_hold_why 共用）：返回 (code, held 说明)。
+    """内存记账不够时识别假性等内存（place 用）：返回 (code, held 说明)。
     物理水位 < RAM_SHRINK_STOP 且未禁缩时，加回在跑尚未收缩且具备收缩资格（ram_job_can_shrink）手写 ram= 的潜在水分即可放行返 ram_est，否则 ram。"""
     if S.get("ram_shrink_off"):
         return "ram", ""
@@ -462,7 +462,7 @@ def ram_held(S, room_gib, req_gib):
 
 def live_ram_peaks(running, peer_st=None, pol=None, now=None, *, mem=None, skip_local=False):
     """提取本机与同份额口径新鲜同伴状态中满稳定观察期任务的实测内存峰值 {变体键: 最大峰值 GiB}（#873）。
-    自动排除因容器 OOM 永久禁缩的单任务（ram_job_oom_locked）及正处于 OOM 冷却期的主机，防止失真峰值误伤同变体防饿死资格。"""
+    自动排除因容器 OOM 永久禁缩的单任务（ram_job_oom_locked）及正处于 OOM 冷却期的主机，防止失真峰值误导内存回收预测。"""
     out = {}
 
     def _collect(jobs, t_ref, m_ref):
@@ -492,54 +492,6 @@ def live_ram_peaks(running, peer_st=None, pol=None, now=None, *, mem=None, skip_
             pmem = (st.get("info") or {}).get("mem") if isinstance(st.get("info"), dict) else None
             _collect(st.get("running"), None, pmem)
     return out
-
-
-def ram_starve_hold_why(r, snap=None, *, contended=False, live_peaks=None, code=None):
-    """竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超唯一判定（admit/simulate/backlog_sched/fit 共用，#873）：
-    仅在多人竞争态、非占位、is_hint_src(ram_src)、此刻因 ram/ram_est 受阻且命中客观虚高证据时返回中文短语，否则 None。"""
-    if not contended or not isinstance(r, dict) or _is_hold_req(r):
-        return None
-    e = r.get("est") if isinstance(r.get("est"), dict) else {}
-    ram_val = float(e["ram"]) if e.get("ram") is not None else float(r.get("ram") or 0.0)
-    ram_src = e.get("ram_src") if "ram_src" in e else r.get("ram_src")
-    if ram_val <= 0.0 or not is_hint_src(ram_src):
-        return None
-    is_blocked, is_est = False, False
-    c = r.get("_code") if code is None else code
-    if c is not None:
-        is_blocked = c in _C.RAM_CODES
-        is_est = (c == "ram_est")
-    elif snap is not None:
-        snaps = snap if isinstance(snap, (list, tuple)) else (snap,)
-        checked, blocked_n = 0, 0
-        for S in snaps:
-            if not isinstance(S, dict):
-                continue
-            rg = ram_free(S)
-            if rg is None:
-                continue
-            need = ram_val + float(S.get("margin") or 0.0)
-            room = S.get("room")
-            if room is not None and need > float(room):
-                continue
-            checked += 1
-            if need > rg + 1e-6:
-                blocked_n += 1
-                if not is_est and ram_held(S, rg, need)[0] == "ram_est":
-                    is_est = True
-        is_blocked = checked > 0 and blocked_n == checked
-    if not is_blocked:
-        return None
-    if is_est:
-        return "在跑手写 ram= 记账虚高（假性等内存）"
-    if is_ram_hint_guard(ram_src):
-        return "手写 ram= 远高于同类历史（触发保守保护）"
-    if live_peaks and r.get("project") and r.get("name"):
-        vk = _C.hist_key(r, "tag_name" if r.get("tag") else "name")
-        pk = live_peaks.get(vk)
-        if pk is not None and pk < ram_val * _C.RAM_HIGH_FRAC - 1e-9:
-            return "同变体稳定在跑峰值 %.1f GiB 远低于声明 %.0f GiB" % (pk, ram_val)
-    return None
 
 
 def ram_fit(j, now=None, *, hist_peak=None, mem=None, oom_cool=False):
@@ -945,8 +897,7 @@ WHY = {
     "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(left)s%(held)s%(ka)s%(owner)s%(note)s"),
 }
 
-SKIP = object()         # 共享清单多机并发跳过哨兵（行已删/刚标完/无同口径活跃 GPU 认领）：静默跳过，不充电、不写入 waiting、不消耗防饿死名额（#798/#876）
-SKIP_ACTIVE = object()  # 共享清单多机并发撞车且锁内确认存在同口径活跃非占位 GPU 认领时的静默跳过哨兵：同步将该主体加入活跃集合，防同轮连抢（#876）
+SKIP = object()         # 共享清单多机并发撞车静默跳过哨兵：不充电、不写入 waiting、继续看下一行
 
 
 def why_text(code, brief, **kw):
@@ -1301,15 +1252,10 @@ def fair_key(r, focus, pol, use, tot=None):
     return (not_owner, mine / pw, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
 
 
-def starve_s(pol):
-    """防饿死门槛（秒）：STARVE_S，不少于屏障门槛 pol["cap"]。admit 用它排序，命中的写进 pos.starve（分钟）给看板与 worker status 解释。"""
-    return max(_C.STARVE_S, pol["cap"])
-
-
-def starve_owner(pol, project):
-    """防饿死保底按人归属的唯一主体键（#876）：
-    - 已配置人员归属（pol["own"][project] 非空）时按人员归并 ("p", pk)，同人多项目共享 0 卡在跑门槛与单条保底名额；
-    - 未配置人员归属（单人池 / 旧配置 / 未绑定项目）时按项目键 ("j", project) 兼容，避免不同无主项目互相误挡；
+def reason_owner(pol, project):
+    """ETA 等待原因归因按主体归并的唯一键：
+    - 已配置人员归属（pol["own"][project] 非空）时按人员归并 ("p", pk)；
+    - 未配置人员归属（单人池 / 旧配置 / 未绑定项目）时按项目键 ("j", project) 独立区分；
     - project 为空时返回 None。"""
     if not project:
         return None
@@ -1318,7 +1264,7 @@ def starve_owner(pol, project):
 
 
 def _is_hold_req(r):
-    """请求或任务是否为占位任务（不占卡、不触发防饿死也不占保底名额）。"""
+    """请求或任务是否为占位任务（不占卡、不建屏障）。"""
     if not isinstance(r, dict):
         return False
     if r.get("hold"):
@@ -1342,33 +1288,8 @@ def _is_gpu_req(r):
     return job_ngpu(r) > 0
 
 
-def _peer_run_end(j, host_ends=None, now=None):
-    """解析同伴 running 条目预计结束时刻，返回 (end, has_info, is_overrun)（#876）：
-    优先 peer_ends[(project, name)] → 显式 t1 → t0 + est_min*60；超时在跑按 overrun_left 估剩余并标 is_overrun。"""
-    proj, name = j.get("project"), j.get("name")
-    t0 = j.get("t0")
-    t0_num = float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
-    from_explicit_t1 = False
-    if isinstance(host_ends, dict) and (proj, name) in host_ends:
-        end, has_info = host_ends[(proj, name)], True
-    elif "t1" in j:
-        end, has_info, from_explicit_t1 = j.get("t1"), True, True
-    else:
-        em = j.get("est_min")
-        if t0_num is not None and isinstance(em, (int, float)) and not isinstance(em, bool) and em >= 0:
-            end, has_info = t0_num + float(em) * 60.0, True
-        else:
-            end, has_info = None, False
-    if end is not None and now is not None and end <= now:
-        if from_explicit_t1:
-            return end, has_info, False
-        elapsed = max(0.0, now - t0_num) if t0_num is not None else 0.0
-        return now + _C.overrun_left(elapsed), has_info, True
-    return end, has_info, False
-
-
 def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_host=None, allow_self=False):
-    """共享清单 current 认领行是否在当前份额口径内且未过期（peer_starve_runs 与 Worker.start 共用，#876）。"""
+    """共享清单 current 认领行是否在当前份额口径内且未过期（独立新鲜度与作用域判定）。"""
     if who and who in (gone or ()):
         return False
     if self_host and who == self_host:
@@ -1379,93 +1300,6 @@ def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_h
         if not (ct0 and now is not None and now - ct0 <= _C.STATUS_STALE_S):
             return False
     return True
-
-
-def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, shared_claims=None, self_host=None, peer_all=None, gone=None):
-    """同伴活跃非占位 GPU 任务唯一提取器（tick/simulate/backlog_sched/plan_key/fit 共用，#876）：
-    按份额口径汇总 peer_by、新鲜 peer_st.running（含 vram=0 与 excl=host，补齐 t1）及未过期 shared_claims。"""
-    sc = (pol or {}).get("pool_hosts")
-    sc_set = None if sc is None else set(sc)
-    out = []
-    by_proj_with_end = {}
-    if peer_by:
-        for h, rows in peer_by.items():
-            if sc_set is not None and h not in sc_set:
-                continue
-            ps = by_proj_with_end.setdefault(h, set())
-            for row in rows or ():
-                if not (isinstance(row, (list, tuple)) and len(row) >= 2):
-                    continue
-                p, cards = row[0], row[1]
-                if not p or not cards or cards <= 0:
-                    continue
-                t0 = row[2] if len(row) >= 3 else None
-                end = row[3] if len(row) >= 4 else None
-                if now is not None and end is not None and end <= now:
-                    continue
-                if end is not None:
-                    ps.add(p)
-                t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
-                out.append({"project": p, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end})
-    elif sc_set is None and peer_all:
-        for row in peer_all:
-            if not (isinstance(row, (list, tuple)) and len(row) >= 2):
-                continue
-            p, cards = row[0], row[1]
-            if not p or not cards or cards <= 0:
-                continue
-            t0 = row[2] if len(row) >= 3 else None
-            end = row[3] if len(row) >= 4 else None
-            if now is not None and end is not None and end <= now:
-                continue
-            t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
-            out.append({"project": p, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end})
-    seen_running = set()
-    for h, st in (peer_st or {}).items():
-        if sc_set is not None and h not in sc_set:
-            continue
-        hends = (peer_ends or {}).get(h)
-        covered = by_proj_with_end.get(h, ())
-        for j in (st or {}).get("running") or ():
-            if not isinstance(j, dict) or not _is_gpu_req(j):
-                continue
-            proj = j.get("project")
-            if not proj:
-                continue
-            name = j.get("name")
-            if name:
-                seen_running.add((h, proj, name))
-            end, has_info, is_overrun = _peer_run_end(j, hends, now)
-            if not has_info and proj in covered and j.get("vram") not in (0, 0.0):
-                # 无 plan/est_min 的简化状态且同机 share.run 已有带明确 end 的项目行时，沿用 share.run 避免把已知结束任务误升格为 t1=None
-                continue
-            if now is not None and end is not None and end <= now:
-                continue
-            t0 = j.get("t0")
-            t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
-            out.append({"project": proj, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end,
-                        **({"_overrun": True} if is_overrun else {})})
-    for item in shared_claims or ():
-        if not isinstance(item, (list, tuple)) or len(item) < 3:
-            continue
-        proj, who, ct0 = item[0], item[1], item[2]
-        cname = item[3] if len(item) >= 4 else None
-        if not proj or not who:
-            continue
-        if not shared_claim_fresh(who, ct0, now, peer_st=peer_st, sc_set=sc_set, gone=gone, self_host=self_host, allow_self=False):
-            continue
-        if cname and (who, proj, cname) in seen_running:
-            continue
-        hends = (peer_ends or {}).get(who)
-        end = hends.get((proj, cname)) if (cname and isinstance(hends, dict)) else None
-        is_overrun = False
-        if end is not None and now is not None and end <= now:
-            elapsed = max(0.0, now - float(ct0)) if isinstance(ct0, (int, float)) and not isinstance(ct0, bool) else 0.0
-            end, is_overrun = now + _C.overrun_left(elapsed), True
-        t0_c = min(float(ct0), now) if (now is not None and isinstance(ct0, (int, float)) and not isinstance(ct0, bool)) else ct0
-        out.append({"project": proj, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end,
-                    **({"_overrun": True} if is_overrun else {})})
-    return out
 
 
 def peer_runs_plan_key(peer_runs):
@@ -1484,109 +1318,7 @@ def peer_runs_plan_key(peer_runs):
     return tuple(items)
 
 
-def starve_plan_key(pol, runs=(), now=None):
-    """供 Worker.forecast 缓存键 plan_key 使用的防饿死活跃签名（#876）：
-    按主体归并：若某主体存在任一未知时长（t1=None，含本机运行项）或超时滚动（_overrun）活跃任务，则该主体记 None
-    （吞掉同主体在 peer_by 中每分钟滚动的合成 now+1800，防打穿缓存）；仅当该主体全部活跃行均有稳定有限预计结束时才保留按分取整集合，
-    确保同伴 ngpu > 0、vram = 0 任务的新增、消失或预计结束变化当轮立刻重推。"""
-    by_owner = {}
-    for row in runs or ():
-        proj, end = None, None
-        if isinstance(row, str):
-            proj = row
-        elif isinstance(row, dict):
-            if _is_hold_req(row) or not _is_gpu_req(row):
-                continue
-            t1 = row.get("t1")
-            if now is not None and t1 is not None and t1 <= now:
-                continue
-            proj = row.get("project")
-            end = None if (t1 is None or row.get("_overrun")) else round(t1 / 60)
-        elif isinstance(row, (list, tuple)) and len(row) >= 2:
-            p, cards = row[0], row[1]
-            if not p or not cards or cards <= 0:
-                continue
-            t1 = row[3] if len(row) >= 4 else None
-            if now is not None and t1 is not None and t1 <= now:
-                continue
-            proj = p
-            end = None if t1 is None else round(t1 / 60)
-        ok = starve_owner(pol, proj)
-        if ok is None:
-            continue
-        if end is None:
-            by_owner[ok] = None
-        elif ok not in by_owner:
-            by_owner[ok] = {end}
-        elif by_owner[ok] is not None:
-            by_owner[ok].add(end)
-    return tuple((ok, None if ends is None else tuple(sorted(ends))) for ok, ends in sorted(by_owner.items()))
-
-
-def starve_active_owners(pol, runs=(), now=None):
-    """提取活跃非占位 GPU 主体键集合（支持 tuple/list、dict 及项目名 str；tick/simulate/backlog_sched/fit 共用，#876）。"""
-    out = set()
-    for row in runs or ():
-        proj = None
-        if isinstance(row, str):
-            proj = row
-        elif isinstance(row, dict):
-            if _is_hold_req(row):
-                continue
-            if now is not None and row.get("t1") is not None and row["t1"] <= now:
-                continue
-            if not _is_gpu_req(row):
-                continue
-            proj = row.get("project")
-        elif isinstance(row, (list, tuple)) and len(row) >= 2:
-            p, cards = row[0], row[1]
-            if not p or not cards or cards <= 0:
-                continue
-            if now is not None and len(row) >= 4 and row[3] is not None and row[3] <= now:
-                continue
-            proj = p
-        ok = starve_owner(pol, proj)
-        if ok is not None:
-            out.add(ok)
-    return out
-
-
-def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False):
-    """防饿死提权唯一判定（admit/simulate/backlog_sched/fit 共用，#586/#876/#873）：
-    非占位且等满 starve_s(pol)、所属主体全池 0 在跑非占位 GPU（不因 no_hold 屏蔽）；
-    竞争期疑似虚高 ram= 命中 starve_hold 时暂缓反超；gang_hold 仅放行同组剩余成员；纯 CPU 保底仅抑制同轮纯 CPU 连环插队。"""
-    if starve_hold or _is_hold_req(r):
-        return False
-    since = r.get("since")
-    if since is None:
-        return False
-    thr = starve_s(pol) if sv is None else sv
-    if now - since < thr:
-        return False
-    ok = starve_owner(pol, r.get("project")) if (active_owners or active_cpu_owners or active_gangs or active_cpu_gangs) else None
-    if ok is not None:
-        if active_owners and ok in active_owners:
-            return False
-        rk_gang = (r.get("project"), r.get("gang")) if r.get("gang") else None
-        if active_gangs and ok in active_gangs and rk_gang != active_gangs[ok]:
-            return False
-        if not _is_gpu_req(r):
-            if active_cpu_owners and ok in active_cpu_owners:
-                return False
-            if active_cpu_gangs and ok in active_cpu_gangs and rk_gang != active_cpu_gangs[ok]:
-                return False
-    return True
-
-
-def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False):
-    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876/#873）：(not_owner, not starved, fair_k[1:])。"""
-    fk = fair_key(r, focus, pol, use, tot)
-    st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners,
-                     active_gangs=active_gangs, active_cpu_gangs=active_cpu_gangs, starve_hold=starve_hold)
-    return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
-
-
-def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, active_runs=None, ram_snap=None, live_peaks=None, holds=None):
+def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     pending = dict(holds or {})
@@ -1599,39 +1331,16 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             charge_c = contended_from(pol, (), wait_gpu_projs(reqs))
         else:
             charge_c = bool(contended)
-    is_cont = bool(contended) if contended is not None else contended_from(pol, active_runs or (), wait_gpu_projs(reqs), now=now)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
-    sv = starve_s(pol)
-    act_owners = starve_active_owners(pol, active_runs, now=now)
-    act_cpu_owners = set()
-    act_gang_owners = {}
-    act_cpu_gang_owners = {}
-    k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下、SKIP_ACTIVE）时重算（#598/#876）
-    kmeta = None
+    keys = None                                    # 各请求的 fair_key 排序键：只在用量变化（放行、成组留资源）时重算
     while left:
-        if k0s is None:
+        if keys is None:
             tot = person_use(pol, cuse_map)
-            cur_snap, snap_ready = None, False
-            k0s, kmeta = [], []
-            for x in left:
-                st_raw = is_starving(x, now, pol, active_owners=act_owners, sv=sv, active_cpu_owners=act_cpu_owners,
-                                     active_gangs=act_gang_owners, active_cpu_gangs=act_cpu_gang_owners)
-                sh_why = None
-                if st_raw and is_cont:
-                    if not snap_ready:
-                        cur_snap = ram_snap() if callable(ram_snap) else ram_snap
-                        snap_ready = True
-                    sh_why = ram_starve_hold_why(x, cur_snap, contended=True, live_peaks=live_peaks)
-                sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv,
-                                       act_cpu_owners, act_gang_owners, act_cpu_gang_owners, starve_hold=bool(sh_why))
-                k0s.append(sk)
-                kmeta.append((fk, st, sh_why))
-        i = min(range(len(left)), key=k0s.__getitem__)
+            keys = [fair_key(x, focus, pol, use, tot) for x in left]
+        i = min(range(len(left)), key=keys.__getitem__)
         r = left.pop(i)
-        k0s.pop(i)
-        k, r_starve, r_sh_why = kmeta.pop(i)
-        not_owner, puse, not_focus, ratio, _ = k
+        not_owner, puse, not_focus, ratio, _ = keys.pop(i)
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
         pos = {"n": len(out) + 1, "puse": round(puse, 3), "focus": not not_focus, "ratio": round(ratio, 3)}
@@ -1639,19 +1348,14 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pos["owner_prio"] = True
         if abs(pw - 1.0) >= 1e-9:
             pos["pw"] = round(pw, 3)
-        if r_starve:
-            pos["starve"] = round(sv / 60)
-        elif r_sh_why:
-            pos["starve_hold"] = r_sh_why
         bar_act = bool(barrier and not hold(r))
         if bar_act:
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
                 bpos["until"] = until and round(until)
             if not fits_before(now, r.get("dur"), until):
-                out.append((r, "让位：%s 的 %s 已等 %d 分钟（%s%s）" % (
-                    barrier["project"], barrier["name"], (now - barrier["since"]) / 60,
-                    "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if bpos.get("starve") else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
+                out.append((r, "让位：%s 的 %s 已等 %d 分钟（等了 %d 分钟以上的不再被越过%s）" % (
+                    barrier["project"], barrier["name"], (now - barrier["since"]) / 60, pol["cap"] / 60,
                     "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue
@@ -1677,35 +1381,14 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if bar_act and res is not None and r.get("code") == "bar_ps":
             out.append((r, res[0], dict(pos, behind=[barrier["project"], barrier["name"]])))
             continue
-        if res is SKIP or res is SKIP_ACTIVE:
-            # 仅在锁内确认存在同口径活跃非占位 GPU 认领（SKIP_ACTIVE）时更新活跃主体；行已删/刚标完/无 GPU 认领（SKIP）绝不误扣防饿死名额（#876）
-            if res is SKIP_ACTIVE:
-                ok = starve_owner(pol, r.get("project"))
-                if ok is not None and ok not in act_owners:
-                    act_owners.add(ok)
-                    k0s = None
+        if res is SKIP:
             continue
         if res is None or r.get("code") == "gang_hold":
             ch = r.get("charge") or 0.0
             use[r["project"]] = use.get(r["project"], 0.0) + ch
             if charge_c:
                 cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
-            ok = starve_owner(pol, r.get("project"))
-            if ok is not None:
-                if res is None:
-                    if _is_gpu_req(r):
-                        act_owners.add(ok)
-                    elif r_starve:
-                        act_cpu_owners.add(ok)
-                elif r.get("gang"):
-                    # 成组成员仅留好资源（gang_hold）尚未真正开跑：只允许同组其余成员保留防饿死提权凑齐启动，
-                    # 同时阻断同人其他成组或非成组普通请求连环反超（#876）
-                    gk = (r.get("project"), r["gang"])
-                    if _is_gpu_req(r):
-                        act_gang_owners.setdefault(ok, gk)
-                    elif r_starve:
-                        act_cpu_gang_owners.setdefault(ok, gk)
-            k0s = None
+            keys = None
         if res is None:
             continue
         why, is_res = res
@@ -1713,12 +1396,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             holds.pop(r["key"])
         if r.get("no_hold"):
             pos["hold_host"] = r["no_hold"]
-            if r_starve:
-                if r.get("code") == "pool_hold_other":
-                    why = "已等满 %d 分钟排最前，本机此刻放不下且已由主机 %s 预约排空%s，本机不陪等" % (round(sv / 60), r["no_hold"], r.get("hold_eta") or "")
-                elif is_res:
-                    why = "%s；已等满 %d 分钟排最前，本机此刻放不下且已由主机 %s 预约排空%s，本机不陪等" % (why, round(sv / 60), r["no_hold"], r.get("hold_eta") or "")
-            elif is_res and r.get("code") != "pool_hold_other":
+            if is_res and r.get("code") != "pool_hold_other":
                 why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
         if is_res and can_bar:
             for hk in pending:
@@ -3384,20 +3062,6 @@ class SchedMixin:
             else:
                 out |= wait_gpu_projs(st.get("waiting"))
         return out
-
-    def peer_gpu_runs(self, now, pol):
-        """同份额考察口径下同伴活跃非占位 GPU 任务列表（含 ngpu > 0、vram = 0 与实时共享认领，带预计结束 t1；#876）：
-        委托唯一纯函数 peer_starve_runs，真放行 active_gpu_runs 与推演 simulate / backlog_sched / plan_key 同源共用。"""
-        return peer_starve_runs(
-            pol, peer_by=self.peer_by, peer_st=self.peer_st, peer_ends=getattr(self, "peer_ends", None),
-            now=now, shared_claims=getattr(self, "shared_claims_active", None), self_host=self.host,
-            peer_all=self.peer, gone=getattr(self, "gone", None),
-        )
-
-    def active_gpu_runs(self, now, pol):
-        """防饿死零在跑判定用的全池（同份额考察口径）活跃非占位 GPU 任务列表（#876）：
-        汇总本机 running 与同源 peer_gpu_runs（peer_by + 新鲜 peer_st.running + 共享清单 current 实时认领）。"""
-        return list(self.running.values()) + self.peer_gpu_runs(now, pol)
 
     def is_contended(self, now, pol, reqs=()):
         """全池（份额考察范围：池成员按 pol["pool_hosts"]，池外共享盘按同 worker_home 在用主机，独立机按本机）此刻是否处于竞争态（#797）：

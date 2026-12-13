@@ -2925,7 +2925,7 @@ def _ram_fit_alerts(ram_fits: _RamFits) -> list[dict]:
         sug = max(x[1]["sug"] for x in xs)
         out.append(alert(f"ram_high:{by}:{cls}", "agent",
                          f"{subj}手写 ram={rams} GiB，稳定运行满 30 分钟实测峰值仅 {pk_s} GiB：提示偏高。"
-                         f"建议将未开跑同类清单下调为 ram={sug} 或删 ram=（避免影响同机排队或竞争期防饿死资格），在跑任务不必停（见 alerts.md）"))
+                         f"建议将未开跑同类清单下调为 ram={sug} 或删 ram=（避免影响同机排队），在跑任务不必停（见 alerts.md）"))
     return out
 
 
