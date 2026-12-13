@@ -38,49 +38,28 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 
 本机需要 Python ≥ 3.11（用到内置的 `tomllib`），没有第三方依赖。服务器端只需要系统自带的 `python3`（≥ 3.8）。
 
-新组员向管理员领取看板网址、登录名和一次性设置码，确认可用主机或算力池。在登录页选「用设置码激活」，设置个人口令。[新组员接入指南](docs/onboarding.md)有完整步骤。
+新组员的完整首次接入流程（领账号与一次性设置码、AI 一键安装、可选配本机 SSH 与手机推送）见 [新组员接入指南](docs/onboarding.md)。公网入口默认零客户端证书直连，内网自签 HTTPS 按提示信任看板 CA；客户端版本管理与 `labmon update` / `labmon skill sync` 见 [api.md「客户端分发」](docs/api.md#客户端分发)。
 
-- 上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。只告诉 AI 文件路径，别让 AI 读取私钥。
-- 公网入口用 HTTPS 和账号直接登录，无需客户端证书。内网使用自签 HTTPS 时按提示信任看板 CA。
-
-1. 在「我的账号 → 账号与安装」点「复制给 AI 的上手指令」，交给 AI 安装。也可选操作系统，复制一键安装命令。无法访问 GitHub 时，展开「无 GitHub / 离线环境备用」。例如在 macOS 或 Linux 上下载脚本后运行
-
-   ```bash
-   sh ~/Downloads/labmon-install.sh
-   ```
-
-   脚本创建独立环境并生成 `~/.config/labmon/client.toml`。双入口优先内网，已有配置时另存为 `client.toml.new`。包里没带内网 CA 时，按提示向管理员领取。
-2. 本人在终端运行 `labmon login`，再用 `labmon host list` 核对权限。口令、设置码和令牌不要发给 AI。
-3. 看到版本提示时跑 `labmon update`，从看板取新版。
-
-安装与更新会一并装好配套 skill（见下面「配套 skill」）。
-
-安装默认提供 `~/.local/bin/labmon`。如果那里已有其他安装，脚本会提示新命令的固定路径，默认是 `~/.local/share/labmon/bin/labmon`，也可移开旧命令后重新运行安装脚本。各版本的虚拟环境默认在 `~/.local/share/labmon/versions/` 下（设置 `XDG_DATA_HOME` 时改用它）。每次更新切换入口后自动删掉入口已不再指向的旧环境，只留新版、切换前那版与还有命令在跑的版本（[api.md「客户端分发」](docs/api.md#客户端分发)）。
-
-维护者要在本机运行看板服务或开发时，可在仓库里运行 `python3 -m pip install -e .`。
+快速安装：登录后在「我的账号 → 账号与安装」复制 AI 上手指令或对应平台的一键安装命令（离线环境展开「无 GitHub / 离线环境备用」）；装完由本人在终端运行 `labmon login`，再用 `labmon host list` 核对权限。看到版本提示时运行 `labmon update`。维护者开发本机看板可在仓库里运行 `python3 -m pip install -e .`。
 
 **配套 skill**：[skills/lab-experiments](skills/lab-experiments/SKILL.md) 是给编码智能体的统一操作规程。
 
-- **用安装脚本装的**：skill 随命令行一起装，一起更新。包里带着 skill，以及它链接到的 `README.md`、`docs/*.md` 和 `examples/`。固定入口 `~/.local/share/labmon/skills/lab-experiments`（设了 `XDG_DATA_HOME` 时在它下面）指向当前版本里的那份，随命令一起切换。
-  有 `~/.claude` 的，安装时建 `~/.claude/skills/lab-experiments`；有 `~/.agents` 或 `~/.codex` 的，建 `~/.agents/skills/lab-experiments`。已有 `~/.codex/skills/lab-experiments` 的，只认那一个。这些入口都指向固定入口，只建一次。
-  已有同名目录、或软链指向别处（比如仓库）的，不覆盖，只提示一句；要改用随命令行更新的那份，先把它移开，再跑 `labmon update`。
-  `labmon wait` 换版本时，如果两版之间 skill 有改动，会叫醒会话一次（`skill_updated`），展开具体待重读文件路径、附精简变更摘要并提醒继续操作前先重读核对（`labmon update` 同口径）。
-- **从仓库直接跑的**：用软链安装，仓库更新即生效：
+- **安装脚本安装**：随命令行一同安装并随 `labmon update` 同步更新（覆盖 Claude Code、Codex、Antigravity、Cursor 入口，已有自定义目录或软链不覆盖；新装 AI 客户端后跑 `labmon skill sync` 补齐；细节见 [api.md「客户端分发」](docs/api.md#客户端分发)）。`labmon wait` 检测到 skill 更新时会唤醒会话一次（`skill_updated`）提示重读。
+- **从仓库直接软链**：
 
 ```bash
-# 按使用的客户端选择；同一份skill，无需复制内容
 mkdir -p ~/.agents/skills    # Codex
 ln -s /path/to/labmon/skills/lab-experiments ~/.agents/skills/lab-experiments
 mkdir -p ~/.claude/skills    # Claude Code
 ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 ```
 
-已有同名目录或链接时，先检查它指向哪里，不覆盖用户的修改。当前安装如果已经从 `~/.codex/skills` 发现了这个技能，就继续用那个入口，避免重复安装。新会话确认技能列表中出现 `lab-experiments`，Codex 可用 `$lab-experiments` 显式调用；未发现时先直接读取上述 `SKILL.md` 并检查安装目录。持续监听方式见 [sessions.md](skills/lab-experiments/sessions.md)。
+新会话确认技能列表出现 `lab-experiments`（Codex 可用 `$lab-experiments` 调用），持续监听见 [sessions.md](skills/lab-experiments/sessions.md)。
 
 ## 用法
 
 主机写在用户级主机清单 `~/.config/labmon/hosts.toml`（各项目共用，示例见 [examples/hosts.toml](examples/hosts.toml)；环境变量 `LABMON_HOSTS` 可改路径）。
-一篇论文 / 一个研究课题建一个项目，同课题的实验追加到原项目。课题代码根目录放一份 `monitor.toml`（逐项说明见 [examples/monitor.toml](examples/monitor.toml)）；项目页的车道按 `labmon worker add --project <id>` 的登记生成，`[[queues]]` 可选（写了的 `host` 直接写主机 id，登记过的以登记为准）；项目特有的主机设置写在 `[[hosts]] id = "…"` 下，与主机清单合并：标量字段由项目覆盖，`mounts` 按 `path`、`checks` 按 `id` 合并（同 id 的检查字段覆盖、`detail` 拼接）。也可以照旧把主机写全在 `monitor.toml` 里。
+一篇论文 / 一个研究课题建一个项目，同课题的实验追加到原项目。课题代码根目录放一份 `monitor.toml`（逐项说明见 [examples/monitor.toml](examples/monitor.toml)）；项目页的车道按 `labmon worker add --project <id>`（或 `labmon queue new`）动态登记生成；项目特有的主机覆盖项写在 `[[hosts]] id = "…"` 下与主机清单合并（标量覆盖、`mounts` 按 `path`、`checks` 按 `id` 合并）。
 
 ```bash
 labmon update                           # 从看板下载当前版本并更新命令行
@@ -203,8 +182,7 @@ tools/deploy.py         部署到看板并核对（本机模式 pull；远端模
 
 ETA、时间线、计划项和告警都不用改。
 
-**现有队列类型 `gpu_queue`**：文件标记式队列，labmon worker 与原来的 `gpu_queue.sh` 都按它写状态：清单每行 `名称|命令`，行内 `est_min=N` 是估时；同名 `.env` 里的 `QUEUE_STATE` / `QUEUE_LOGS` 给出状态目录和日志目录；状态目录里有 `lock`、`current`、`<名称>.done|.failed` 和 `queue.log`；日志里有 `PROGRESS i/N` 形式的进度行。
-`[[queues]]` 静态配置里的 `est_re`、`progress_re`、`lock_match` 仅针对管理员手写静态队列块的旧式用法（只影响看板怎么读清单与日志，worker 认资源提示的规则写死）；现行经 `worker add` / `labmon queue` 动态登记的队列与普通用户均直接按标准 `PROGRESS k/N`（须有 `k > 0` 有效步进）输出（见 [docs/worker.md](docs/worker.md#进度行)）。
+**现有队列类型 `gpu_queue`**：文件标记式队列（清单每行 `名称|命令`，行内 `est_min=N` 估时；状态目录含 `lock`、`current`、`<名称>.done|.failed` 和 `queue.log`；日志输出标准 `PROGRESS k/N` 进度行，见 [docs/worker.md](docs/worker.md#进度行)）。
 
 ## 测试
 
