@@ -1,9 +1,11 @@
 # 页面测试与离线预览
 
-改了页面时怎么测，规则见 [AGENTS.md「怎么测」](../../AGENTS.md#怎么测)；这里写具体做法。
+改了页面时怎么测，规则见 [开发流程「怎么测与离线预览」](../../docs/dev-workflow.md#怎么测与离线预览)。
 
 - `tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩（`dom.js`）里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。
   快照在 `snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题分在 `checks/`（统一入口 `check.js`）。部署脚本的冒烟检查 `smoke.js` 与它共用 `dom.js` 的 `leak`。
+
+编码代理与 CLI 代理严禁启动本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。没有内置浏览器的环境只跑 `python3.11 tests/run.py tests/test_pages.py`（Node DOM 桩）和静态检查，宽屏与窄屏的视觉验收交总控通过内置浏览器或安排人工完成。
 
 ## 离线预览
 
@@ -11,11 +13,9 @@
 python3.11 tests/pages/preview.py --port 8799 [--kind normal|evil|sparse] [--as admin|public|user] [--prefix /pfx]   # --prefix 照反代挂在路径前缀下（#165）
 ```
 
-- **打开与验收（按客户端并列）**：
-  - **Antigravity**：使用 `browser` 子代理（`Model: "flash"`）核验离线预览页面与控制台报错；Swarm worker 若环境无内置浏览器工具，可回退本机无头浏览器脚本核对，或交总控调用 `browser` 子代理核验。
-  - **Claude 桌面应用**：缺省参数在 `.claude/launch.json` 登记为 `labmon-preview`，`preview_start` 按名字起服务并开一个标签。worktree 子 agent 或需带 `--kind`、`--as`、`--prefix` 时，在自己的 worktree 里后台跑上面那条命令，再 `preview_start` 传 `url: http://localhost:8799/` 开标签。
-  - **Codex / CLI 等无原生内置浏览器环境**：在 worktree 启动 `preview.py` 后，使用无头脚本（如 headless Playwright / curl 桩）抓取核对，或交总控核验。
-- **窄屏**：按 375 宽（如 mobile 预设或无头浏览器窗口预设）核对响应式布局，窄屏贴底与抽屉显示正常。
+- **Antigravity**。总控调用 `browser` 子代理，使用 `Model: "flash"` 检查页面与控制台。
+- **Claude 桌面应用**。总控用 `preview_start` 按 `.claude/launch.json` 登记的 `labmon-preview` 启动服务并打开内置浏览器标签。预览 worktree 或需要指定 `--kind`、`--as`、`--prefix` 时，在对应 worktree 起服务，再把 `http://localhost:8799/` 传给 `preview_start`。
+- **宽屏与窄屏**。检查桌面宽屏和 375 像素窄屏的响应式布局，确认窄屏贴底元素和抽屉显示正常。
 - **控制台**：确认无异常报错（控制台日志里只该有 404 与 501 两类预期返回，别的报错都是页面的问题）；页面文本与版面结构正常。
 - **身份**：`--as` 定“我是谁”（缺省从内网入口来的管理员；`public` 是从公网入口来的管理员，`user` 是普通用户），改了按身份收起的按钮、账号自助与人员管理（`#/me`、`#/people`）或登录页（`/login`）的三种都看。
   项目页按身份不同：管理员只看本人与无主项目（#479），预览里是 `#/p/proj-b`；`user`（amy）是 `#/p/proj-a`；`empty` 没有项目。启动时打印的路由按身份列出。
@@ -24,4 +24,4 @@ python3.11 tests/pages/preview.py --port 8799 [--kind normal|evil|sparse] [--as 
   项目页的 `snapshot.json`、`events.json` 都放了同一份快照；组内服务器详情（`/fleet/<id>.json` 等）返回 404、所有 POST（立即采集、平台操作）返回 501，
   控制台里只该有这两类，别的报错都是页面的问题。看真数据的效果只在部署后由部署 agent 在真看板上看。
 - 更多参数（`--kind` 的全部取值等）见 `preview.py` 开头的说明。`--kind scale` 是时间线性能基准用的真实规模数据（40 台 × 8 卡、24 小时内约 3800 条占用，项目页约 1900 个任务，#650）：改时间线的画法后在它上面拖、缩放，看每帧耗时。
-- 用完按 [AGENTS.md「怎么测」](../../AGENTS.md#怎么测)的清理规则关掉自己开的标签、停掉预览服务。
+- 用完按 [开发流程](../../docs/dev-workflow.md#怎么测与离线预览)的清理规则关掉自己开的标签、停掉预览服务。

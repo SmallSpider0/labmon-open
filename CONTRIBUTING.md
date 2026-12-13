@@ -46,7 +46,7 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
 
 ### Windows 宿主机本地校验边界
 
-- **原生优先、无需借道 WSL `/mnt/<盘符>`**：在 Windows 上开发时，不必通过 WSL 访问 `/mnt/c`（9P 跨盘 I/O 开销高、易慢且偶发文件锁异常）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `python tests/run.py tests/test_pages.py` 与 `python tests/pages/preview.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。
+- **原生优先、无需借道 WSL `/mnt/<盘符>`**：在 Windows 上开发时，不必通过 WSL 访问 `/mnt/c`（9P 跨盘 I/O 开销高、易慢且偶发文件锁异常）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `python tests/run.py tests/test_pages.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。
 - **确需在 WSL2 本地复现 Linux 用例时**：请将仓库克隆/工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`）中运行，避免在 `/mnt/<盘符>` 跨盘路径下跑全量测试。
 
 改动对应区域时补充以下校验：
@@ -61,8 +61,8 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
   ```
 
 - **改动页面模板或前端脚本（`labmon/overview.html`、`labmon/page.html`、`labmon/common.js`、`labmon/overview_js/`）**：
-  - 单跑页面测试：`LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3 -m unittest tests.test_pages -v`
-  - 离线预览核对：`python3 tests/pages/preview.py`（用合成快照起本地预览，在浏览器检查桌面宽屏与 375px 窄屏以及控制台零报错；路由列表与 `--as` 身份切换见 [`tests/pages/README.md`](tests/pages/README.md)）。
+  - 页面测试用 `python3 tests/run.py tests/test_pages.py`，由 Node DOM 桩渲染并检查页面。
+  - 编码代理严禁启动本机或无头浏览器。桌面宽屏、375 像素窄屏和控制台由总控通过内置浏览器或安排人工核验。合成数据预览步骤见 [`tests/pages/README.md`](tests/pages/README.md)。
 
 ---
 
