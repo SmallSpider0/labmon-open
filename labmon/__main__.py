@@ -38,8 +38,8 @@
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
-    labmon project init <主机|pool|pool:<id>> [项目名]      按共享盘/算力池/独立机目录规范建目录（给了项目名连项目目录一起建），列出可共用的环境与数据集
-    labmon project push|pull [-c monitor.toml]               把项目目录里的配置推到看板上（第一次推就是登记）/ 拉回看板上的（页面上改的；见 projsync.py）
+    labmon project init <主机|pool|pool:<id>> [项目名]      按论文或课题初始化远端项目目录，列出共享资源（省略项目名时只列资源）
+    labmon project push|pull [-c monitor.toml]               推送配置到看板（首次登记，每篇论文或每个研究课题一个项目）/ 拉回看板配置
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
     labmon colab launch|keepalive|stop|sync|cleanup|relay [...]  个人 Colab 自助命令：脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
@@ -1501,7 +1501,7 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
-                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import）")
+                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore，每篇论文或每个研究课题一个项目），fleet 的动作（status/probe/boot/import）")
     ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
     ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
     ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")

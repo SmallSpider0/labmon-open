@@ -6,7 +6,7 @@
 
 ```jsonc
 {
-  "schema": 2, "id": "a1", "title": "A1 实验监控", "generated": 1793776260.1,
+  "schema": 2, "id": "demo-paper", "title": "示例论文课题", "generated": 1793776260.1,
   "refresh": 60, "interval": 120,
   "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计；有临时主机车道还在准备（lanes[].prep）时为 null，#576）；只在项目页快照，工作台的 projects[] 没有它
   "eta_hi": 1793985191,                        // 可选（#920）：项目「全部完成」保守上界（纯整型 Unix 秒，取未暂停未完成车道 max(eta_hi or eta_ts)，仅当存在有效车道 eta_hi 且严格大于 all_done_ts 时输出）
@@ -15,7 +15,7 @@
                                                // 这时本项目不报主机的事（常驻主机 host_down、外租 host_expiring、disk_low、idle），往清单里加任务就接着跑
   "lan": {"ok": false, "since": 1793776000, "checked": 1793776260},   // 只在本机不在内网时有（lan.check）：这轮没连 ssh，数据是离开前的，
                                                // SSH 主机 host_down、log_silent、noprogress、gpu_idle 这几条告警不报；页面顶上据此写说明
-  "quiet": [{"host": "29", "root": "/root/data1/alice/projects/a1", "queue": "jobs/old.txt", "last": 1793500000, "sleeping": true}],
+  "quiet": [{"host": "29", "root": "/data/demo/projects/demo-paper", "queue": "jobs/old.txt", "last": 1793500000, "sleeping": true}],
                                                // 这一轮收起的只在登记里有的车道（跑完久了/已休眠/空清单/已归还跑完/已摘登记，collect._quiet，#117、#164）；last 最后一次活动（epoch 秒，没有为 0）；
                                                // sleeping：空满 IDLE_REG_S（2 天）已由 worker 转休眠（不再扫状态目录与 .env，清单文件变动自动唤醒）；
                                                // 工作台 projects[] 带上，项目「管理」抽屉的逐条清单不列它们（#121），悬停写其中几条已休眠
@@ -151,15 +151,15 @@
   "thresholds": {"stale_s": 420},               // 页面据此标“N 分钟未更新”：config.stale_limit 算的秒数，与 labmon wait 的 collector_stale 同一门槛（#141）
 
   "storage": {                                 // 本项目的存储（#53，disk.project_storage，取上一轮全局快照的 disk）：项目页「本项目占用」、labmon disk 读它。容量都是字节，时刻 epoch 秒
-    "roots": ["/root/data1/alice/projects/a1"],  // 共享盘上本项目的项目根（各台 worker 按登记的清单记的 storage.projects）
+    "roots": ["/data/demo/projects/demo-paper"],  // 共享盘上本项目的项目根（各台 worker 按登记的清单记的 storage.projects）
     "b": 61203283968, "d24": 35433480192, "d7": 44023414784,   // 合计占用、近 24 小时与 7 天的增量（含删掉的目录，按扫描记录插值）
     "pending": 0,                              // 项目根下还没扫到的单位数（刚拆开时），合计只算扫过的
     "burst": true,                             // 近 24 小时涨得快（同按人的 burst:：超过 burst_gb 且超过剩余的 10%），出 disk:<项目> 告警
-    "dirs": [{"path": "/root/data1/alice/projects/a1/cache", "name": "cache",   // 项目根下的一级目录（扫描单位）：name 相对项目根，「.」是项目根本层的文件，
+    "dirs": [{"path": "/data/demo/projects/demo-paper/cache", "name": "cache",   // 项目根下的一级目录（扫描单位）：name 相对项目根，「.」是项目根本层的文件，
               "b": 45097156608, "d24": 33285996544, "d7": 41875931136,        // 空串是旧 worker 没拆开时的整个项目目录
               "n": 1203, "m": 1793776000, "t": 1793775000,                      // 文件数、最新修改、扫描时刻
               "top": [["feats", 42949672960, 1793776000]]}],                    // 直接子项里最大的几个 [名字, 占用, 最新修改]（最多 5 个）
-    "gone": [{"path": "…/a1/tmp_old", "name": "tmp_old", "d24": 0, "d7": -5368709120}],   // 7 天内删掉的目录（增量为负）
+    "gone": [{"path": "…/demo-paper/tmp_old", "name": "tmp_old", "d24": 0, "d7": -5368709120}],   // 7 天内删掉的目录（增量为负）
     "jobs": [{"name": "x4_s146_seed0", "host": "29", "t0": 1793770000, "t1": 1793774000, "st": "done",   // 近 7 天结束的清单任务的写入量（近的在前，最多 30 个；
               "b": 7408566272,                 // 只留净增 64 MiB 以上或还在等重扫的）：b 是开跑前最后一次扫描到跑完那次重扫，项目根下各单位之差的和（同期本项目别的任务写的也在内）
               "top": [["cache", 6979321856]],  // 增量最大的几个目录 [name, 增量]（最多 3 个）

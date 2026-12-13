@@ -27,10 +27,14 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 ## 首次使用与接入项目
 
+**一篇论文 / 一个研究课题 = 一个项目（`id`）。** 主实验、消融、复现、调参都复用同一课题项目，例如统一用 `paper-foo`，别把 `exp1`、`abl-lr` 各建成项目。
+
 先查 `command -v labmon`（Windows PowerShell 用 `Get-Command labmon`）与 `labmon host list`（未配置退 2，未登录退 3），缺命令请用户从看板「我的 → 账号与安装」运行安装脚本（Python ≥ 3.11），连不上核对 `client.toml` 与证书，未登录请用户 `labmon login`。
 
+**先查已有项目。** 在看板核对同课题项目，确认不了就问用户。已有则用 `--project <已有id>` 在原项目追加任务，跳过下方新项目登记；不要按实验重复建项目或到处复制 `monitor.toml`。
+
 **第 0 步：一次问清。** 先跑 `labmon host list` 与 `labmon project init <算力>`（不带项目名时只列出共享资源），在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
-1. 看板标题与 id（推荐标题为项目名，id 为小写短名）；
+1. 看板标题与 id（推荐标题为课题名，id 为小写短名）；
 2. 用哪些算力（参考 `labmon host list` 单表，借卡与否由用户定）；
 3. 截止与里程碑（换算北京时间 = AoE + 20h）；
 4. 本机取回路径（推荐项目内按日期建目录）；
@@ -38,11 +42,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 *显存、内存、时长、依赖、进度行、cpus、tag 等由会话自己定，不问用户。*
 
 **接入步骤**：
-1. `labmon project init <主机|pool[:<id>]> <项目>` 建规范目录并列出可共用的 `envs/datasets/weights`。
+1. `labmon project init <主机|pool[:<id>]> <课题>` 建远端 `projects/<课题>/` 并列出可共用的 `envs/datasets/weights`。
 2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`）：普通用户 5 行最小模板如下，不写 `out_dir`、**不写 `[[hosts]]`、`[[queues]]`**（写了 `project push` 会 403；车道由 `queue new` 自动生成）：
    ```toml
-   id = "my-proj"
-   title = "项目名称"
+   id = "demo-paper"
+   title = "示例论文课题"
    [[markers]]
    label = "阶段截止"
    date = "2026-12-20 20:00"   # 北京时间
@@ -53,6 +57,10 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
    labmon queue new <pool[:<id>]|主机> jobs.txt --root <项目目录> --project <id>
    labmon queue add <pool[:<id>]|主机> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
    ```
+
+**同项目组织多组实验。** 远端清单与产物统一放在 `projects/<课题>/` 下。任务名用 `main_`、`abl_` 等前缀，默认开启的 `auto_groups` 会在看板自动分计划项；也可在同一项目按资源类维护多条长期清单。
+
+**误建过细项目。** 等在跑任务结束、清完待跑任务后，用 `labmon project archive <id>` 收起误建项目。需清除看板记录时，请管理员在「已归档」点「永久删除」。
 
 **已接入老项目体检**：接手时清理已登记进 worker 的 `[[queues]]`、过时主机检查、旧 **GPU 空载保活**段与已归还 `[[hosts]]`；清理项目 `AGENTS.md` 中的旧脚本与轮询说法，顺手清掉指向容器本地盘（如 `/root/miniconda3`）的旧 `.venv` 或激活脚本；确认缓存走 `$LABMON_CACHE`、截止为北京时间、任务打真实 `PROGRESS k/N`，再用 `labmon check` 核验。
 

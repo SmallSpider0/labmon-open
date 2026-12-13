@@ -501,7 +501,7 @@ class SkillRewriteConsistencyTest(SmallTest):
         self.assertIsNotNone(m_toml, "SKILL.md 缺少最小 monitor.toml 模板代码块")
         tmpl = "\n".join(ln.lstrip() for ln in m_toml.group(1).splitlines()) + "\n"
         cfg = CF.load(Path("/tmp/skill_min_monitor.toml"), text=tmpl)
-        self.assertEqual(cfg["id"], "my-proj")
+        self.assertEqual(cfg["id"], "demo-paper")
         self.assertEqual(len(cfg["markers"]), 1)
 
     def test_lists_three_column_storage_table(self):

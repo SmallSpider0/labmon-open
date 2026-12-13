@@ -4,10 +4,10 @@
 
 ## 命令
 
-主流程默认用 `labmon queue new` 自动建清单、配 `.env` 并登记（同共享盘多机首选 `pool[:<池id>]` 或 `domain` 共享清单自动认领），不再手动 `worker add` 或跨机 `queue move`：
+一个课题用一个项目，同一项目按资源类建长期清单。默认用 `labmon queue new` 自动建清单、配 `.env` 并登记（同共享盘多机首选 `pool[:<池id>]` 或 `domain` 共享清单自动认领）：
 
 ```bash
-labmon project init <pool[:<池id>]|主机> <项目>                # 按目录规范建目录并列出共享资源
+labmon project init <pool[:<池id>]|主机> <课题>                # 按课题建目录并列出共享资源
 labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（--env-from 优先匹配已登记清单，restore / worker rm 后自动受控回退读同项目目录围栏内磁盘 .env 并隔离 QUEUE_STATE/QUEUE_LOGS；磁盘不存在明确报 404）并自动完成登记
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
 labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
@@ -107,7 +107,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 
 ## 排到哪台、开不开并行
 
-- **建立长期清单**：按资源类建立长期清单（同共享盘多机优先放 `pool[:<id>]` 或 `domain` 共享清单自动认领），新任务追加末尾。跑空满 2 天自动休眠，追加自动唤醒；废弃清单用 `labmon worker rm` 摘除。
+- **沿用长期清单**：新任务追加到同项目对应资源类的清单末尾。用 `main_`、`abl_` 等任务名前缀在看板分计划项。跑空满 2 天自动休眠，追加自动唤醒；废弃清单用 `labmon worker rm` 摘除。
 - **并发与窗口（`# labmon: par=N`）**：互不依赖的任务用 `labmon queue par` 调并行数，不拆清单。
 - **扩车道评估（`fit --list`）**：
   1. 新批次汇总在共享清单（`pool[:<id>]` / `domain`）或目标机清单，执行 `labmon worker fit <pool[:<id>]|主机> <目录> <清单> --list --project <id>`；
@@ -134,7 +134,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 ## 单元申请
 
 由外部监督进程动态拉起的短任务，可通过 slot 向 worker 申请资源执行：
-`python3 /data/labmon/labmon/labmon_worker.py slot --host srv-1 --project proj-a --name <名> --ram 30 --vram 4 [--tag heavy] [--est-min 20] -- <命令>`（详见 [docs/worker.md](../../docs/worker.md#单元申请)）。
+`python3 /data/labmon/labmon/labmon_worker.py slot --host srv-1 --project demo-paper --name <名> --ram 30 --vram 4 [--tag heavy] [--est-min 20] -- <命令>`（详见 [docs/worker.md](../../docs/worker.md#单元申请)）。
 
 ## 进阶与附录
 

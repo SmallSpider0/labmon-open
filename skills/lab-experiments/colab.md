@@ -18,6 +18,7 @@
 首选官方 `google-colab-cli`（`colab` 命令）搭配 `labmon colab launch worker`（临时出站 Agent 模式运行统一 `labmon/worker/`）；浏览器 Notebook 只作兜底（[附录 B](#附录-b浏览器-notebook-兜底接入)）：
 
 0. **首次接入一次问清与准备**：
+   - 沿用同课题已有的 `--project <id>`，在该项目内维护 Colab 清单。
    - 未经用户同意绝不静默安装本机软件、写系统定时任务或触碰 OAuth 凭据。首次接入 Colab 时，在**一条消息**里一次问清用户（提问方式同 [SKILL.md](SKILL.md)「一次问清」：优先调用客户端可点击选择题工具，推荐项放第一位），**默认推荐顺带配齐** `google-colab-cli`、`rclone`（用于 Drive 免弹窗高速同步）与空闲 15 分钟定时 `labmon colab sync`（按当前系统配置定时刷新余额，见附录 A）。
    - 获用户一次性同意后，由实验会话按当前操作系统自动完成安装与定时任务配置，仅把浏览器 OAuth 登录/授权环节留给用户本人完成。
 
@@ -38,19 +39,19 @@
    ```bash
    # 主力：脱离 kernel 启动统一 labmon/worker/ 临时 Agent（支持初始 --jobs 清单与 --par N，自动注入 $LABMON_PROJ 与 $LABMON_SHARED）
    labmon colab launch -s session-1 --cwd /content/work worker \
-     --project proj-a --host-id colab-l4-01 \
+     --project demo-paper --host-id colab-l4-01 \
      --root /content/work --jobs /content/work/jobs.txt \
      --drive-root /content/drive/MyDrive/labmon \
-     --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
+     --artifact-dir /content/drive/MyDrive/labmon/projects/demo-paper/runs/exp1_s0 \
      --unassign
 
    # 上线后与常驻机完全同一套队列命令（可先不带 --jobs 启动空 worker 再 queue new/add）
-   labmon queue ls --project proj-a --host colab-l4-01
-   labmon queue add colab-l4-01 jobs.txt --project proj-a --line 'exp1_s1 | python3 "$LABMON_PROJ/src/train.py" --seed 1  # est_min=90'
+   labmon queue ls --project demo-paper --host colab-l4-01
+   labmon queue add colab-l4-01 jobs.txt --project demo-paper --line 'exp1_s1 | python3 "$LABMON_PROJ/src/train.py" --seed 1  # est_min=90'
 
    # 上线后独立放后台两条（不嵌套）：会话/连接保活 + wait
-   labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project proj-a --host-id colab-l4-01
-   labmon wait --project proj-a --job exp1_s0
+   labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project demo-paper --host-id colab-l4-01
+   labmon wait --project demo-paper --job exp1_s0
    ```
    - **为什么必须跑会话/连接保活**：脱离 kernel 启动后若约 20 分钟无 `colab exec`，即使 GPU 满载 Colab 仍会判 kernel 闲置回收。`labmon colab keepalive` 默认每 5 分钟发一次短 exec 保活并每 15 分钟顺带 `labmon colab sync`，远端进程结束即退出 0；任务结束或 `wait` 返回后确认其已退出。
    - **统一 worker 常用参数与能力**：

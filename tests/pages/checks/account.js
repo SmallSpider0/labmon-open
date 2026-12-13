@@ -279,6 +279,24 @@ module.exports = function register(ctx) {
     for (const inner of ["入口机", "pool[:", "共享盘"]) ok(!qs.includes(inner), "帮助快速上手不应写内部细节：" + inner);
   });
 
+  t("auth", "安装和新建项目都按课题接入，先复用已有项目", () => {
+    const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: []});
+    const rule = "一篇论文 / 一个研究课题对应一个项目。";
+    for (const kind of ["setup", "project"]) {
+      const prompt = run(U, `aiOnboardPrompt("https://board.example/", "public", {kind: "${kind}"})`);
+      has(prompt, rule);
+      has(prompt, "不要每个实验单独建项目");
+      has(prompt, "请先确认我是否已有同课题项目，已有就直接用 `--project <已有id>` 复用");
+    }
+    has(run(U, 'setupGuideText("demo-user", "https://board.example/")'), rule);
+    const drawer = drw(U, "#/project/new");
+    const heading = drawer.split("</header>")[0];
+    has(heading, rule);
+    has(heading, "同课题的新实验直接追加到原项目");
+    has(drawer, "课题 / 论文代码根目录");
+    has(page(U, "#/"), "按论文或课题登记首个项目");
+  });
+
   ta("auth", "同一轮概览刷新更新项目和主机权限", async () => {
     const U = accCtx(OVU, OWNER_ME);
     run(U, `fetch = () => Promise.resolve({ok: true, json: async () => ({...D,

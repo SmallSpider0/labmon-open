@@ -226,7 +226,7 @@ html { scroll-behavior: smooth; }
       <h2><span class="layer-tag">面向使用者</span>3 分钟看懂怎么用</h2>
     </div>
     <ul class="quick-grid">
-      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的账号 → 账号与安装」复制上手指令交给 AI 助手，按提示在终端运行 <code>labmon login</code>，AI 会帮你配好项目和任务清单。</li>
+      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的账号 → 账号与安装」复制上手指令交给 AI，按提示运行 <code>labmon login</code>。一篇论文 / 一个研究课题对应一个项目，同课题的实验追加到原项目。</li>
       <li><b>2. 在总览与项目页盯进度</b>先看告警和排队原因，点项目看时间线与预计完成时间。</li>
       <li><b>3. 随时加自己的算力</b>点侧栏「接入主机」可把个人电脑或外租服务器加进来一起排队；Google Colab 在实验会话里按需自动调用，余额与用量仅本人可见。</li>
     </ul>
@@ -271,7 +271,7 @@ html { scroll-behavior: smooth; }
   <h2><span class="layer-tag">一看就懂</span>AI 3 步上手与时间线色块图例</h2>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：第 1 步登录看板拿上手指令，第 2 步交给 AI 安装并本人在终端 labmon login，第 3 步 AI 写清单排队、看板自动跟踪进度并发告警">
+      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：登录看板拿指令，交给 AI 安装后本人运行 labmon login，每篇论文或每个课题登记一个项目，同课题实验在原项目排队">
         <defs>
           <marker id="aq1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
         </defs>
@@ -296,9 +296,9 @@ html { scroll-behavior: smooth; }
         <rect class="node-r" x="582" y="18" width="244" height="102" rx="8"/>
         <circle cx="608" cy="44" r="13" class="f-run"/>
         <text class="t-on" x="604" y="49">3</text>
-        <text class="t" x="630" y="49">写清单排队、看板盯盘</text>
-        <text class="s" x="598" y="76">AI 按 skill 提交清单与挂 wait</text>
-        <text class="s" x="598" y="98">在总览与项目页看进度、收提醒</text>
+        <text class="t" x="630" y="49">按课题接入项目</text>
+        <text class="s" x="598" y="76">一篇论文 / 一个课题 = 一个项目</text>
+        <text class="s" x="598" y="98">同课题实验在原项目排队</text>
       </svg>
     </div>
     <figcaption>日常只需把上手指令粘贴给 AI，口令、设置码、令牌和 SSH 私钥内容永远只留在自己手里（配 SSH 时仅可告知本机私钥文件路径，勿让 AI 读取私钥内容）。</figcaption>
@@ -646,7 +646,7 @@ html { scroll-behavior: smooth; }
   <ol class="steps prose">
     <li><div><b>激活账号。</b>向管理员领看板网址、登录名、一次性设置码和算力权限。在登录页选「用设置码激活」，设好个人口令。</div></li>
     <li><div><b>准备本机。</b>按<a href="#quick-visuals">上手图</a>安装并登录。上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。</div></li>
-    <li><div><b>登记项目。</b>在项目根目录写好 <code>monitor.toml</code>，运行 <code>labmon project push -c monitor.toml</code>。</div></li>
+    <li><div><b>登记项目。</b>先查同课题项目是否已登记。首次接入在课题代码根目录写好 <code>monitor.toml</code>，运行 <code>labmon project push -c monitor.toml</code>。</div></li>
     <li><div><b>提交清单。</b>每行写一个任务。下例先训练，成功后再评估。
 <pre><code>train|$PY train.py  # est_min=300 vram=20 ram=30
 eval|$PY eval.py    # est_min=30 after=train</code></pre>
@@ -685,7 +685,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>项目 <code>#/p/&lt;id&gt;</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="项目时间线中训练正在运行，评估依赖训练，预计全项目在下午四点到五点间完成">
+    <svg viewBox="0 0 328 176" role="img" aria-label="项目时间线中训练正在运行，评估依赖训练，预计全项目在下午四点到五点间完成。同课题的主实验和消融按 main_、abl_ 前缀分成两个计划项">
       <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部完成　16:00 ~ 17:00</text>
       <path class="axis" d="M12 39H316 M12 121H316"/>
       <text class="pin" x="16" y="69">②</text><text x="44" y="67">GPU 0</text>
@@ -695,15 +695,16 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <text class="pin" x="16" y="102">③</text><text x="44" y="100">GPU 1</text>
       <path class="edge" d="M221 62h9v33h11m-5 -5 5 5 -5 5"/>
       <rect class="f-lab2" x="246" y="84" width="64" height="22" rx="3"/><text x="264" y="100">评估</text>
-      <text class="pin" x="16" y="148">④</text><text x="44" y="146">计划项</text>
-      <rect class="band" x="102" y="135" width="114" height="12" rx="4"/><rect class="f-run" x="102" y="135" width="76" height="12" rx="4"/>
-      <text x="245" y="146">任务明细</text>
+      <text class="pin" x="16" y="150">④</text><text x="44" y="148">计划项</text>
+      <text class="m" x="102" y="142">main_*</text><text class="m" x="228" y="142">abl_*</text>
+      <rect class="band" x="102" y="151" width="114" height="10" rx="4"/><rect class="f-run" x="102" y="151" width="76" height="10" rx="4"/>
+      <rect class="band" x="228" y="151" width="88" height="10" rx="4"/><rect class="f-lab2" x="228" y="151" width="54" height="10" rx="4"/>
     </svg>
     <figcaption><ol>
       <li>点「全部完成」看预计区间，找出拖慢进度的任务。</li>
       <li>红线是现在。蓝块已完成，青块在跑，淡蓝块是预计排到的时间。</li>
       <li>沿连线找前置任务。图里要等训练成功，评估才能开始。</li>
-      <li>按计划项筛选任务明细。想看最新进度就点「立即采集」，完成后自动刷新。</li>
+      <li>任务用 <code>main_</code>、<code>abl_</code> 前缀自动分计划项，点计划项可筛选明细。</li>
     </ol></figcaption>
   </figure>
 
