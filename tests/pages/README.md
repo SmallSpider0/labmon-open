@@ -13,8 +13,7 @@
 python3.11 tests/pages/preview.py --port 8799 [--kind normal|evil|sparse] [--as admin|public|user] [--prefix /pfx]   # --prefix 照反代挂在路径前缀下（#165）
 ```
 
-- **Antigravity**。总控调用 `browser` 子代理，使用 `Model: "flash"` 检查页面与控制台。
-- **Claude 桌面应用**。总控用 `preview_start` 按 `.claude/launch.json` 登记的 `labmon-preview` 启动服务并打开内置浏览器标签。预览 worktree 或需要指定 `--kind`、`--as`、`--prefix` 时，在对应 worktree 起服务，再把 `http://localhost:8799/` 传给 `preview_start`。
+- **内置浏览器或人工预览**：在目标工作区运行上面的 `preview.py` 启动本地静态预览服务后，由总控通过客户端内置浏览器（或内置浏览器子代理）或人工打开 `http://localhost:8799/` 检查页面与控制台。
 - **宽屏与窄屏**。检查桌面宽屏和 375 像素窄屏的响应式布局，确认窄屏贴底元素和抽屉显示正常。
 - **控制台**：确认无异常报错（控制台日志里只该有 404 与 501 两类预期返回，别的报错都是页面的问题）；页面文本与版面结构正常。
 - **身份**：`--as` 定“我是谁”（缺省从内网入口来的管理员；`public` 是从公网入口来的管理员，`user` 是普通用户），改了按身份收起的按钮、账号自助与人员管理（`#/me`、`#/people`）或登录页（`/login`）的三种都看。
