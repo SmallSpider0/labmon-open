@@ -1,153 +1,116 @@
 # 清单写法细则
 
-[SKILL.md](SKILL.md)「一套统一实验流程」的展开说明。详细机制见 labmon 仓库 [docs/worker.md](../../docs/worker.md)。
+[SKILL.md](SKILL.md)「一套统一实验流程」的展开说明。底层算法与调度机制见 [docs/worker.md](../../docs/worker.md)。
 
 ## 命令
 
-一个课题用一个项目，同一项目按资源类建长期清单。默认用 `labmon queue new` 自动建清单、配 `.env` 并登记（同共享盘多机首选 `pool[:<池id>]` 或 `domain` 共享清单自动认领）：
+一个课题用一个项目，同项目按资源类建长期清单。默认用 `labmon queue new` 自动建清单、配隔离 `.env` 并登记（同共享盘多机首选 `pool[:<池id>]` 或 `domain`）：
 
 ```bash
-labmon project init <pool[:<池id>]|主机> <课题>                # 按课题建目录并列出共享资源
-labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（--env-from 优先匹配已登记清单，restore / worker rm 后自动受控回退读同项目目录围栏内磁盘 .env 并隔离 QUEUE_STATE/QUEUE_LOGS；磁盘不存在明确报 404）并自动完成登记
-labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
-labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
-labmon queue add <pool[:<池id>]|domain|主机> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
-labmon queue rm <pool[:<池id>]|domain|主机> <清单> --project <id> --job <任务名> [--cascade-after] [--dry-run] [--force]   # 受控移除并清理残留标记；--force 可作废共享清单的冻结认领
-labmon queue kill <pool[:<池id>]|主机> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
-labmon queue retry <pool[:<池id>]|domain|主机> <清单> --project <id> (--job <任务名> [...] [--force] | --all-failed)  # 受控重跑失败任务或收回冻结认领
-labmon queue log <pool[:<池id>]|主机> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池、仅出站 Agent 或 Colab worker 同样支持）
-labmon worker status <pool[:<池id>]|主机>                      # 查看队列状态、余量与运行中/排队任务详情
-labmon worker fit <pool[:<池id>]|主机> <目录> <清单> --list --project <id>   # 评估该清单在同盘各机上可新开几条车道
-labmon worker fit <主机> <任务名>…                             # 单独评估具体任务在本主机是否放得下
+labmon project init <pool[:<池id>]|主机> <课题>                 # 建项目目录并列出共享资源
+labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]
+labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]
+labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]
+labmon queue add <pool[:<池id>]|domain|主机> <清单> --project <id> --line "名 | 命令" [--before <任务名>]
+labmon queue rm <pool[:<池id>]|domain|主机> <清单> --project <id> --job <任务名> [--cascade-after] [--dry-run] [--force]
+labmon queue kill <pool[:<池id>]|主机> <任务名> [--project <id>] [--requeue]
+labmon queue retry <pool[:<池id>]|domain|主机> <清单> --project <id> (--job <任务名> [...] [--force] | --all-failed)
+labmon queue log <pool[:<池id>]|主机> <清单> <任务名> --project <id>
+labmon worker status <pool[:<池id>]|主机>
+labmon worker fit <pool[:<池id>]|主机> <目录> <清单> --list --project <id>   # 评估可开几条车道
+labmon worker fit <主机> <任务名>…                                           # 评估单任务能否放下
 labmon worker start <主机> / labmon worker stop <主机> / labmon worker limit <主机> heavy=2
-labmon worker clean ext-4090 [--project <id>] [--cache|--scratch] [--yes]   # 仅清理自管缓存与已结束单格临时（默认 --dry-run 预览，绝不动 projects/）
-labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除废弃清单登记
+labmon worker clean <主机> [--project <id>] [--cache|--scratch] [--yes]     # 默认 --dry-run，只清自管缓存
+labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                          # 摘除废弃登记
 ```
 
-- **队列操作一律走 `labmon queue new / par / add / rm / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。项目 `restore` 或 `worker rm` 摘除旧清单后，可直接用 `labmon queue new ... --env-from <pool[:<id>]:|domain:|主机:|><旧清单.txt>` 受控回退复用同项目目录围栏内磁盘 `.env`（自动隔离 `QUEUE_STATE`/`QUEUE_LOGS`；磁盘亦不存在时明确返 404，绝不静默建空 `.env`），无需临时 `worker add` 旧清单再摘除。
-- **同共享盘多机默认走共享清单**：交给 `pool[:<id>]` 或同盘域 `domain` 由各机自动认领，不必跨机手工拆表或挪行；同盘借用机无特殊硬件/多卡要求时亦不另建单机直投清单，直接重跑 `fit --list` 并调大已有池清单 `par`（归还时剩余任务自然留池继续跑）。
-- 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry` 受控重跑并自动唤醒休眠清单；若已拆分到新清单或确认作废不再重跑，执行 `labmon queue rm ... --cascade-after`（可先 `--dry-run` 预览）一次性移除失败任务及同清单全部未完成 `after=` 传递下游并清理残留 `.failed`/`.verify`/`.rc`（保留 `.done` 与 `afterany=` 行，未加 `--cascade-after` 时若漏删 `after=` 下游会写前拦截）。
-- 共享清单的认领主机失联满 10 分钟或已归还时，先核对结果。需要重跑用 `labmon queue retry --force`，无需重跑用 `labmon queue rm --force` 直接作废并移除，无需暂停再重跑再删除。强删可配合 `--cascade-after` 与 `--dry-run`，在线认领须先用 `labmon queue kill` 停止。
-- 同清单 `--before` 插队重排、旧单机清单跨机迁移（`labmon queue move`）与单独手动登记已有清单（`labmon worker add`）见文末[「进阶与附录」](#进阶与附录)。
+- **队列改动全走 `labmon queue *`**：内置语法/重名/成环/窗口死锁校验、目录围栏、休眠唤醒与锁内原子操作；不手改 `.txt`/`.env`、不手删 `.failed`。项目 `restore` 或 `worker rm` 摘除旧清单后，`queue new --env-from <源>:<旧清单.txt>` 会自动复用同项目围栏内磁盘 `.env` 并隔离 `QUEUE_STATE`/`QUEUE_LOGS`（不存在则报 404）。
+- **失败与废弃行处置**：失败留 `.failed` 并跳过，修好后用 `labmon queue retry` 重跑；确认不再重跑且有 `after=` 下游时，用 `labmon queue rm ... --cascade-after`（可先 `--dry-run` 预览）连同传递下游与残留标记一起清理（保留 `.done` 与 `afterany=` 行）。
+- **共享清单冻结认领（失联/已归还主机）**：核对结果后，要重跑用 `labmon queue retry --force`，不重跑直接 `labmon queue rm --force`（可配 `--cascade-after`/`--dry-run`）；在线认领须先 `labmon queue kill`。
+- 同清单插队重排、旧单机清单迁移（`queue move`）与手动补登（`worker add`）见文末[「进阶与附录」](#进阶与附录)。
 
 ## 文件放哪
 
-按**存储盘形态**统一分为 3 列（不按主机品种分叉），先看 `labmon host list` 标签列确认目标盘形态：
+按**存储盘形态**统一分为 3 列（对照 `labmon host list` 标签列）：
 
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
-| 代码、队列与长期产物 | 共享盘 `projects/<项目>/`（池配 `user_root_prefix` 时统一落 `<个人根>/projects/<项目>/`，不散放或直接挂在个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志自动外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
-| 共用环境、数据集、权重 | 共享盘公共 `envs/`、`datasets/`、`weights/`（已有只读共用；`datasets/`·`weights/` 查重无副本可 `.tmp` 防嵌套原子改名，`envs/` 须直接按最终路径新建；不跨人硬依赖他人个人目录） | `<data_root>/{envs,datasets,weights}`（已有只读共用；`datasets/`·`weights/` 可 `.tmp` 安全改名，`envs/` 直接按最终路径新建） | Drive 共享层 `{datasets,weights,envs}`（已有只读，查重无副本可新增），加载前拷到热盘 `/content/work/` |
+| 代码、队列与长期产物 | `projects/<项目>/`（配 `user_root_prefix` 时落 `<个人根>/projects/<项目>/`，不挂个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
+| 共用环境、数据集、权重 | 公共 `envs/`、`datasets/`、`weights/`（按下方安全落盘规范共用/新增） | `<data_root>/{envs,datasets,weights}`（同下方安全落盘规范） | Drive 共享层 `{datasets,weights,envs}`，用前拷到热盘 `/content/work/`（详见 [colab.md](colab.md)） |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
 | 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
 
-- **一套脚本跨所有算力**：所有统一 worker 执行端（共享盘、独立机与 Colab `launch worker`）启动任务时统一注入只读环境变量 `$LABMON_PROJ` 与 `$LABMON_SHARED`（无共享盘时为空字符串 `""`，兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）。脚本与清单优先写 `--out "$LABMON_PROJ/runs/exp1"`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 定位数据集/权重，不硬编码绝对路径。
-- **共享盘防 IO 抖动原则（重要）**：最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=` 复用）**，不把高吞吐随机读直接压在共享盘上，避免拖慢整组共享盘引发 `nfs` / `io_suspect` 抖动。
-- **本机盘隔离与环境速装**：`labmon project init <主机> <项目>` 自动建好对应隔离目录（不写脏源码开发仓；WSL2 须放 Linux ext4 禁 `/mnt/c`）。环境优先复用 `envs/` 已有环境，新建须先 `mkdir envs/<名称>` 占位后直接在最终路径用 `uv venv` + `uv pip install` 创建（禁先建 `.tmp` 再改名），缓存指到 `$LABMON_CACHE`。
-- **共享盘共用、去重与目录隔离**：
-  - **禁止跨人硬依赖他人个人目录**：优先复用 `labmon project init` 列出的公共 `envs/`、`datasets/`、`weights/`，不要直接硬编码引用他人个人目录下的 conda 环境、脚本或权重（避免原主人整理清理时炸掉实验）；新建队列与产物统一落在 `<个人根>/projects/<项目>/`（`--root` 不挂个人根目录，避免代码/清单/结果混堆）。
-  - **公共目录「已有只读、新增可安全建独立子目录」**：`envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**，禁止普通用户与实验会话原地修改、覆盖或删除他人或已有公共内容；下载公开资源或新建环境前先查重（`labmon project init` 或检查对应公共目录），确认公共区尚无副本时按两类资源分别安全新增（不要重复下载到个人目录挤占共享盘；如遇共享盘 OS 层被锁只读再联系管理员）：
-    - **`datasets/`、`weights/`（可搬移静态资源）**：先写入同级临时目录（如 `<名称>.tmp`），校验完整后再以**目标已存在即拒绝、绝不嵌套移入已有目录**的方式同盘原子改名为带来源/版本等标识的规范名——Linux 服务器用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 禁止把已存在目标当作容器目录嵌套移入，`-n` 禁止覆盖已有目标含空目录，紧接 `test ! -e <名称>.tmp` 确保即便 GNU coreutils ≥9.3 下 `-n` 静默返回 0 也能立刻暴露冲突并失败退出；遇目标已存在即中止并保留 `.tmp` 待排查/清理，绝不覆盖已有目录；macOS 无 `-T` 时先确认目标不存在再改名，绝不嵌套移入已有目录）。
-    - **`envs/`（含绝对安装前缀的 Python/conda 环境）**：**禁止**先建在 `.tmp` 后直接改名（venv/pip/console script 的 shebang 与绝对前缀会写死 `.tmp` 路径致改名后失效）；查重后先原子占位 `mkdir envs/<名称>`（若目录已存在立刻报错退出，保证绝不覆盖已有目录），直接在该**最终路径**创建并安装（如 `python3 -m venv envs/<名称>`、`uv venv envs/<名称>` 或在占位目录内初始化），完成后实测关键入口可用（如 `<env>/bin/python -m pip --version` 与核心包导入）；若安装中途失败须整目录清理 `rm -rf envs/<名称>`（使用 `conda-pack` 等打包迁移时，解压至最终路径后执行 `conda-unpack` 并验证）。
-- **压缩包与大体量共享盘中转用完即删**：任何传到共享盘的 `.tar`/`.zip` 包在解压并校验通过后立即删除原包（不限于大文件）；> 20 GiB 暂存投前用 `labmon disk` 核对余量，优先流式或逐格消费，确需暂存共享盘时在同一清单补一条收尾行（`after=<下游>`，`gpus=0`）用完即删，避免触发 `disk:` / `bigwrite:`。
-
-> **重要提醒（共享清单天然跨容器盘，本地依赖勿漏守卫）**：
-> 1. 提交到共享清单（`pool[:<id>]` / `domain`）时，相邻任务可能被**不同物理机**认领；续租或换容器也会清空容器本地盘，但共享盘上的 `<prep>.done` 仍在，worker 会直接放行下游导致秒挂。
-> 2. 凡依赖容器本地盘文件或跨任务复用的 `$LABMON_CACHE` 缓存，**务必在行尾声明 `needs=<本地><共享盘主副本>`（或无主副本时在命令开头写 `[ -f 路径 ] || 重新生成` 自愈守卫）**，切勿只写 `after=<prep>` 而不写本地依赖守卫。
-> 3. **强绑单机独有本地文件且不打算重算的任务，直接挂单机清单，不要放进共享池 / `domain` 共享清单。**
+- **一套脚本跨算力与防 IO 抖动**：所有统一 worker 启动任务时注入 `$LABMON_PROJ` 与 `$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`），脚本优先写 `$LABMON_PROJ/runs/...`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 找共享资产。最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
+- **本机盘隔离**：用 `labmon project init <主机> <项目>` 建隔离目录（WSL2 须放 Linux ext4 禁 `/mnt/c`），缓存指到 `$LABMON_CACHE`。
+- **公共资源「已有只读、查重后按类型安全新增」（唯一细则）**：不跨人硬依赖他人个人目录；新建队列与产物落 `<个人根>/projects/<项目>/`。公共 `envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**（禁原地修改、删除，绝不覆盖已有目录）；新增前先查重（如 `labmon project init`），确认无副本时按两类分别落盘（如遇共享盘 OS 层只读再联系管理员）：
+  - **`datasets/`、`weights/`（静态资产）**：先写同级 `<名称>.tmp`，校验完整后同盘防嵌套原子改名——Linux 用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 防嵌套移入已有目录，`-n` 防覆盖，接 `test ! -e` 确保目标已存在时立刻报错并保留 `.tmp` 待清理；macOS 无 `-T` 时先确认目标不存在再改名）。
+  - **`envs/`（含绝对安装前缀的环境）**：**禁止**先建 `.tmp` 再改名（shebang 与绝对路径会写死 `.tmp`）。查重后先 `mkdir envs/<名称>` 原子占位（已存在即失败），直接在该最终路径创建（如 `uv venv envs/<名称>` / `python3 -m venv`）并验证核心入口可用；中途失败即 `rm -rf envs/<名称>`（`conda-pack` 解压至最终路径后执行 `conda-unpack`）。
+- **压缩包与大暂存用完即删**：传到共享盘的 `.tar`/`.zip` 解压校验后立刻删原包；> 20 GiB 暂存先用 `labmon disk` 核余量，必要时在同清单补一条 `after=<下游>`、`gpus=0` 的清理行。
+- **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时相邻任务可能落在不同物理机（续租也会清空容器本地盘，但共享盘 `.done` 仍在）。凡依赖容器本地盘或 `$LABMON_CACHE`，**必在行尾写 `needs=<本地><共享盘主副本>` 或命令开头写 `[ -f 路径 ] || 重新生成`**；强绑单机独有本地文件且不重算的任务直接挂单机清单。
 
 ## 清单行
 
-- 格式为 `名称|命令`，`#` 开头为注释；资源提示写在行尾 ` # ` 之后（路径优先用 `$LABMON_PROJ` / `$LABMON_SHARED` / `$LABMON_CACHE`）：
+- 格式 `名称|命令`，`#` 注释，资源提示写在行尾 ` # ` 后：
   `x4_s20|{ [ -f $LABMON_CACHE/w0.pt ] || $PY $LABMON_PROJ/cap.py --out $LABMON_CACHE/w0.pt; } && $PY $LABMON_PROJ/e4.py --w0 $LABMON_CACHE/w0.pt --out $LABMON_PROJ/runs/x4_s20   # est_min=216 vram=20 ram=30 tag=x4 needs=$LABMON_CACHE/w0.pt`
-- 提示键：
-  - `gpus=`：显卡数（默认 1，`gpus=0` 不用卡；未写 `gpus=` 但写 `vram=0` 同样按不用卡处理）。
-  - `vram=` / `ram=` / `est_min=` / `tag=` / `cpus=`：单卡显存（GiB）、内存（GiB）、单卡预估时长（分钟）、同类标识、核数提示。
-  - `needs=`：本地缓存依赖路径（`needs=本地` 或 `needs=本地<主副本`）。
-  - `after=` / `afterany=`：任务依赖（逗号分隔；跨清单/跨项目写 `项目/任务名`）。
-  - `gang=组名:人数`：成组协同启动（多机 DDP）。
-  - `exclusive=gpu|host|none`：独占模式（`gpus >= 2` 默认等效 `exclusive=gpu` 整卡独占防拼卡并自动预约排空，确需拼卡显式写 `exclusive=none`）；`io=heavy|light`：IO 标记。
-- 同名 `.env` 声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS` 与 `PYTHONPATH`（worker 启动清空外层 PYTHONPATH）；不同清单的 `QUEUE_STATE` 必须隔离。
-- **Windows 标签主机清单写法**：默认由 PowerShell 执行（不切 WSL2；可设 `LABMON_WIN_SHELL=cmd` 切 `cmd.exe`）。环境变量写 `$env:PY`（`cmd` 下 `%PY%`），不用 bash 语法；**PowerShell 5.1 不支持 `&&` / `||`**，多步命令拆成带 `after=` 的独立行、封装进 Python 脚本或用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。设 `PY=<路径>\python.exe` 时 worker 自动前置注入同级 `Scripts`、`Library\bin` 到 `Path`（无需 `conda activate`）；共用目录优先在 `.env` 设 `DATA_DIR`/`WEIGHTS_DIR`/`HF_HOME` 等环境变量替代 `mklink`。
-
-- **单容器多卡模型并行写法（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：
-  - 行尾直接写 `gpus=2` 或 `gpus=4`（默认按整卡独占保护防单卡拼入，自动走预约排空；确需拼卡才写 `exclusive=none`），同时如实填写单卡最高显存 `vram=` 与整任务核数 `cpus=`。
-  - worker 自动导出 `LABMON_NGPUS`（分配卡数）与空闲通信端口 `LABMON_MASTER_PORT`（不覆盖显式设置的 `MASTER_PORT`/`LABMON_MASTER_PORT`），并将未显式设置的 `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`NUMEXPR_NUM_THREADS` 按 `max(1, LABMON_CPUS // LABMON_NGPUS)` 自动分摊防线程爆炸（`LABMON_CPUS` 仍保持整任务核数）。
-  - `torchrun` / DeepSpeed 推荐写法：`torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`。
-  - **严禁使用 `deepspeed --include localhost:0,1`**：该参数会覆盖 worker 注入的 UUID 版 `CUDA_VISIBLE_DEVICES`，导致进程跑歪到别的物理卡引发独占作废或互踩 OOM；请直接让 DeepSpeed 继承 `CUDA_VISIBLE_DEVICES`（或用 `torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT` 启动）。
-  - 容器 `/dev/shm` 若小于 2 GiB，多卡 NCCL/DataLoader 易触发 `SIGBUS`（worker 与看板会自动发中文提示），按提示调大 `--shm-size` 或临时设 `NCCL_SHM_DISABLE=1`。
+- 常用提示键：
+  - `gpus=`：卡数（默认 1，`gpus=0` 或未写 `gpus=` 但写 `vram=0` 为不用卡）。
+  - `vram=` / `ram=` / `est_min=` / `tag=` / `cpus=`：单卡显存（GiB）、内存（GiB）、单卡预估时长（分）、同类标识、核数。
+  - `needs=`：本地缓存依赖（`needs=本地` 或 `needs=本地<主副本`）；`after=` / `afterany=`：任务依赖（跨清单/跨项目写 `项目/任务名`）；`gang=组名:人数`：多机 DDP 成组。
+  - `exclusive=gpu|host|none`：独占模式（`gpus >= 2` 默认等效 `exclusive=gpu` 整卡独占，确需拼卡显式写 `exclusive=none`）；`io=heavy|light`：IO 标记。
+- 同名 `.env` 声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS`、`PYTHONPATH`（不同清单 `QUEUE_STATE` 必须隔离）。
+- **Windows 标签主机**：原生 PowerShell 执行（不切 WSL2；可设 `LABMON_WIN_SHELL=cmd`），变量写 `$env:PY`；**PowerShell 5.1 不支持 `&&`/`||`**，多步命令拆成带 `after=` 的独立行、封装进 Python 或用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。设 `PY=<路径>\python.exe` 自动前置同级 `Scripts`/`Library\bin` 到 `Path`。
+- **单容器多卡模型并行（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：
+  - 行尾写 `gpus=2`/`gpus=4` 并如实填单卡最高 `vram=` 与整任务 `cpus=`；worker 自动导出 `LABMON_NGPUS`、`LABMON_MASTER_PORT`（不覆盖已有 `MASTER_PORT`）并按卡分摊未显式设置的 BLAS/OMP 线程数（`$LABMON_CPUS` 保持整任务核数）。
+  - 推荐写法：`torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`。
+  - **严禁 `deepspeed --include localhost:0,1`**（会覆盖 worker 注入的 UUID 版 `CUDA_VISIBLE_DEVICES` 致跑歪卡互踩）；直接让 DeepSpeed 继承 `CUDA_VISIBLE_DEVICES` 或改用 `torchrun`。
+  - 容器 `/dev/shm < 2 GiB` 易引发多卡 `SIGBUS`，按提示调大 `--shm-size` 或临时设 `NCCL_SHM_DISABLE=1`。
 
 ## 进度行（必须）
 
-每个任务须输出随真实进度推进的规范进度行 `PROGRESS k/N`（至少每 epoch 或阶段一行，单阶段超 10 分钟按 step 打印；flush 到 stdout/stderr，worker 默认导出 `PYTHONUNBUFFERED=1`）。看板仅在出现**有效步进（`k > 0`）**后才认定有进度：
+每个任务须在代码内打印随真实步数推进的 `PROGRESS k/N`（至少每 epoch 或阶段一行，超 10 分钟按 step 打；flush 到 stdout/stderr；不用静态 `[[queues]].progress_re`）。看板仅在出现 `k > 0` 后认定有进度：
 
-- **严禁外层 shell 假壳进度**：禁止 `echo "PROGRESS 0/1" && python train.py && echo "PROGRESS 1/1"`，否则既无 ETA 仍会触发 `noprogress:` 及 `1h / 2h / 4h / 8h` 阶梯唤醒。
-- **不用静态 `[[queues]].progress_re`**：统一在任务代码内打印标准 `PROGRESS k/N`。
+- **严禁外层 shell 假壳进度**（如 `echo "PROGRESS 0/1" && train && echo "PROGRESS 1/1"`），否则既无 ETA 仍会反复触发 `noprogress:`。
 - **主流框架回调**：
-  - 纯 PyTorch：`print(f"PROGRESS {epoch}/{epochs} loss={loss:.4f}", flush=True)`（`epoch` 从 1 起计）；
+  - 纯 PyTorch：`print(f"PROGRESS {epoch}/{epochs} loss={loss:.4f}", flush=True)`（`epoch` 从 1 起）；
   - Ultralytics：`model.add_callback("on_train_epoch_end", lambda t: print(f"PROGRESS {t.epoch + 1}/{t.epochs}", flush=True))`；
-  - PyTorch Lightning：在 `Callback.on_train_epoch_end`（或长 epoch 的 `on_train_batch_end`）打印 `PROGRESS {trainer.current_epoch + 1}/{trainer.max_epochs}`；
-  - HuggingFace `Trainer`：在 `TrainerCallback` 仅主进程（`state.is_world_process_zero`）打印 `PROGRESS {state.global_step}/{state.max_steps}`。
-- **多折 / 多阶段**：优先拆成多行并用 `after=` 串联；单任务串联时采用贯穿全程、只增不减的累计进度（如 `PROGRESS 120/196 [fold=3]`），不得每阶段归 1。
-- **多阶段刻度须与墙钟耗时大致同权**：看板按线性速度外推到总分母 `N`，若把耗时极短的轻量收尾/验证/导出/打包阶段按步数 1:1 计入总分母，会在重训练尾声把仅剩几分钟的任务错误外推成还剩 ~1 小时并拖偏整条队列排期（且连续触发 `progress_skew:` 提醒）。轻量收尾/验证/导出阶段应折叠为 **1–2 个刻度**，禁止与重训练 1:1 等权拼接：
-  - 正例：90 epoch 重训练（占 ~97% 墙钟）+ 90 个文件轻量导出/验证（占 ~1% 墙钟）→ 设 `tot = 92`，训练打印 `PROGRESS 1/92` … `90/92`，验证完打印 `91/92`，导出完打印 `92/92`；
-  - 反例：直接把 90 步训练与 90 步轻量导出等权拼成 `tot = 182`（训练跑完 78 分钟才到 `90/182`，或直接停在 `90/182` 退出、尾部 2 分钟瞬跳到 `182/182`）。
+  - PyTorch Lightning：在 `on_train_epoch_end`（或长 epoch 的 `on_train_batch_end`）打 `PROGRESS {trainer.current_epoch + 1}/{trainer.max_epochs}`；
+  - HuggingFace `Trainer`：仅主进程（`state.is_world_process_zero`）打 `PROGRESS {state.global_step}/{state.max_steps}`。
+- **多折 / 多阶段**：优先拆成多行用 `after=` 串联；单任务串联须用贯穿全程、单调递增的累计进度（如 `PROGRESS 120/196 [fold=3]`），不得每阶段归 1。
+- **刻度须与墙钟耗时大致同权**：看板按线性速度外推到分母 `N`，轻量验证/导出/打包阶段应折叠为 **1–2 步**，禁止与重训练 1:1 拼接（否则尾部 ETA 严重高估并触发 `progress_skew:`）：
+  - 正例：90 epoch 重训练 + 90 文件轻量导出 → `tot = 92`（训练 `1/92..90/92`，验证 `91/92`，导出 `92/92`）；
+  - 反例：等权拼成 `tot = 182`（训练跑完仅 `90/182`，尾部 2 分钟瞬跳 `182/182`）。
 
 ## 估计：会话自行设定
 
-- `est_min`：按独占单卡耗时评估（worker 参考同类实测自动折算；不写估时在公平份额放行时会按保守 30 分钟预记且无法回填，仍建议填写合理估时）；调整直接改清单，不改任务名或 tag。
-- `vram=` / `ram=`：初次按实际需求如实给估值（切勿随手虚写过大 `ram=`），有自身历史后优先按实测；跨模型复用旧 `tag` 且尚无自身实测前，如实填大 `vram=` / `ram=`（显著高于旧历史时 worker 自动按提示值保守保护，跑出首条自身实测后自动切回，无需换 `tag` 绕开）；在跑手写 `ram=` 稳定满 30 分钟且整机物理水位充裕时 worker 会按实测峰值保守收缩（突发或水位偏高立即撤销），但多人竞争期疑似虚高 `ram=` 等内存的请求会被暂缓 4 小时防饿死反超，收到 `ram_high:` 提醒应及时下调未开跑同类 `ram=`；OOM 时 worker 自动抬高同类估计封顶，确认非程序 bug 后直接 `labmon queue retry` 重跑，无需改名或换 tag。
-- `cpus=`：
-  - 配额以 `labmon worker status <主机>` 为准，不看宿主机 `nproc`；多线程/DataLoader 首次务必声明 `cpus=`（建议配额 ÷ 计划并发数），缺省无历史仅按 1 核记账。
-  - 代码务必读取 `$LABMON_CPUS` 限制线程与多进程池（`multiprocessing`/`joblib` 等），防容器 CFS 限流；macOS 默认留 2 核给桌面。
-  - 加速后端环境变量统一导出：`LABMON_ACCEL=cuda|mps|cpu`（CUDA 同时设 `CUDA_VISIBLE_DEVICES=<UUID>`，MPS/CPU 设空串），脚本优先按 `$LABMON_ACCEL` 选设备。
-  - 带 GPU 主机自动为 GPU 任务预留保底核（每卡 2 核、至多配额 `1/4`）；纯 CPU（`gpus=0`）超上限自动封顶并降优先级（`nice +10`），严禁填 `cpus=0` 绕开。
-  - 跑满 3 次实测峰值不到一半时 worker 自动收敛记账。
+- `est_min`：按独占单卡耗时如实填写（worker 结合历史自动折算；不写估时无法回填）；调整直接改清单，不改任务名或 tag。
+- `vram=` / `ram=`：按实际需求如实估值，切勿虚写过大 `ram=`；跨模型复用旧 `tag` 时如实填大提示值即可（worker 会保守保护，无需换 `tag` 绕开）；收到 `ram_high:` 及时下调未开跑同类 `ram=`；OOM 时 worker 自动抬高同类估计，确认非程序 bug 后直接 `labmon queue retry`。
+- `cpus=`：配额以 `labmon worker status <主机>` 为准（不看宿主机 `nproc`）；多线程/DataLoader 首次务必声明 `cpus=`，代码读取 `$LABMON_CPUS` 限线程防限流；脚本优先按 `$LABMON_ACCEL`（`cuda|mps|cpu`）选设备；纯 CPU 任务自动封顶并降优先级，严禁写 `cpus=0` 逃记账。
 
 ## 排到哪台、开不开并行
 
-- **沿用长期清单**：新任务追加到同项目对应资源类的清单末尾。用 `main_`、`abl_` 等任务名前缀在看板分计划项。跑空满 2 天自动休眠，追加自动唤醒；废弃清单用 `labmon worker rm` 摘除。
-- **并发与窗口（`# labmon: par=N`）**：互不依赖的任务用 `labmon queue par` 调并行数，不拆清单。
-- **扩车道评估（`fit --list`）**：
-  1. 新批次汇总在共享清单（`pool[:<id>]` / `domain`）或目标机清单，执行 `labmon worker fit <pool[:<id>]|主机> <目录> <清单> --list --project <id>`；
-  2. 共享清单直接调大 `labmon queue par` 即可由空闲机（含同盘借用机）自动认领（单机清单亦调 `par`；强绑单机独有本地文件、独有硬件或需 `gang=`/`--gpus` 的任务保留在单机清单，不进共享池）；
-  3. 遇到同盘借来新机时，直接重跑 `fit --list` 并调大已有池清单 `par`，不另建借用机单机直投清单（归还时剩余任务自然留池继续跑）；主机仅剩 **GPU 空载保活**或同机资源释放时同样重跑 `fit --list` 评估调大 `par`；
-  4. 窗口占满、卡还有空时看板发 `par:` 提示，直接照提示命令调大 `par`（[alerts.md](alerts.md#并行与多台一起跑)）。
-- **核对瓶颈**：卡吃不满且提示跑满分配核数时调大 `cpus=`；提示容器被限流时减少代码线程/进程数。
+- **沿用长期清单**：新任务追加到同项目对应资源类清单末尾，用 `main_`、`abl_` 等前缀分计划项；废弃清单用 `labmon worker rm` 摘除。
+- **并发与扩车道**：互不依赖的任务用 `labmon queue par` 调并行数，不拆清单；新批次先 `labmon worker fit <算力> <目录> <清单> --list --project <id>` 评估。同盘有借用机或资源释放时直接重跑 `fit --list` 并调大已有共享清单 `par`（不另建借用机单机直投清单）；收到 `par:` 提示直接按提示调大 `par`。
+- **核对瓶颈**：卡吃不满且提示核跑满则调大 `cpus=`；提示被限流则减少代码线程/进程数。
 
-## 依赖
+## 依赖、成组与占位
 
-- 行尾写 `after=前置任务`（前置成功放行）或 `afterany=前置任务`（前置结束放行）。**所有运行 worker 的常驻主机（含共享盘主机与本机盘独立 SSH / Agent 主机）均经看板中转支持跨主机 `after=`/`afterany=`**（跨清单/跨项目写 `项目/任务名`，推模式临时实例可作为上游；看板失联超 15 分钟时外部依赖自动 fail-closed 保护）。在并行清单（`par > 1`，含共享并行清单）中，上游仍在运行/排队的正常 `wait` 仍按序占窗口格；若遇不可自愈死依赖（直接或跨多波次 `after=` 传递的 `failed` / 满 2 分钟 `missing` / 固有显式环 `cycle`；`afterany=` 上游失败视为已满足），会自动跳过窗口占格放行后续无依赖任务，同时保留 `dep:` 告警待 `labmon queue retry` 或改清单处理。
-- 禁止同清单成环或窗口死锁；需重排时用 `labmon queue move`（`--from` 与 `--to` 写同一清单：省 `--before` 置尾，指定 `--before` 插前，落盘前自动检环与窗口死锁）。
-- 禁止在 GPU 命令里 sleep 轮询前置条件，拆为 `after=` 依赖行或 `gpus=0` 任务。
-
-## 成组（多机 DDP 一起开跑）
-
-- 共享盘多机分布式任务在各自清单行尾写相同的 `gang=组名:人数`（如 `gang=ddp_a:2`），各自放不同清单且登记时带 `--stop term`。
-- 本机盘与共有算力池不支持 `gang=`；rendezvous 由项目脚本自建；任一成员失败则其余成员联动终止并记 `.failed`，修好后用 `labmon queue retry` 重跑。
-
-## 占位任务（等待外部条件）
-
-- 等待人工确认或外部数据时插入按词含 `hold` 或 `pause` 的占位行（如 `hold_x`、`pause-1`），行尾写 `est_min=`；不占 GPU 与独占锁但按序阻挡后续行，满足条件正常退出即可，不手动 kill。
-
-## 单元申请
-
-由外部监督进程动态拉起的短任务，可通过 slot 向 worker 申请资源执行：
-`python3 /data/labmon/labmon/labmon_worker.py slot --host srv-1 --project demo-paper --name <名> --ram 30 --vram 4 [--tag heavy] [--est-min 20] -- <命令>`（详见 [docs/worker.md](../../docs/worker.md#单元申请)）。
+- **依赖**：行尾写 `after=前置`（成功放行）或 `afterany=前置`（结束放行），跨清单/跨项目写 `项目/任务名`；所有运行 worker 的主机（含独立 SSH/Agent 与 Colab worker）均经看板中转支持跨主机依赖，推模式临时实例可作上游。并行清单遇不可自愈死依赖时会自动跳过窗口放行后续无依赖行，同时留 `dep:` 告警待修。禁止成环、窗口死锁或在 GPU 命令里 sleep 轮询。
+- **成组（多机 DDP）**：共享盘多机各自清单行尾写 `gang=组名:人数` 并带 `--stop term` 登记（本机盘与共有算力池不支持 `gang=`）；任一成员失败则整组联动标 `.failed`，修好后 `queue retry`。
+- **占位任务**：等待人工或外部数据时插按词含 `hold`/`pause` 的行（写 `est_min=`），满足条件正常退出，不手动 kill。
+- **单元申请**：外部监督进程动态拉起短任务时可走 `labmon_worker.py slot` 申请资源（详见 [docs/worker.md「单元申请」](../../docs/worker.md#单元申请)）。
 
 ## 进阶与附录
 
-以下操作不走主流程，仅在特定兜底场景使用：
+以下仅在特定兜底场景使用：
 
 - **同清单插队重排 / 旧单机清单迁移（`labmon queue move`）**：
   ```bash
-  # 同清单内单锁原子重排（--from 与 --to 写同一清单：省 --before 置尾，指定 --before 插前，自动检环与窗口死锁）
   labmon queue move --project <id> --from <pool|主机>:<清单> --to <pool|主机>:<清单> --job <任务名> [--before <目标任务>]
   ```
-  同共享盘多机场景默认直接提交到 `pool[:<id>]` / `domain` 共享清单自动认领，仅在同清单插队重排或迁移历史单机清单时使用 `queue move`。
+  `--from` 与 `--to` 写同一清单即单锁原子重排（省 `--before` 置尾，指定 `--before` 插前，自动检环与窗口死锁）。
 - **手动登记已有清单（`labmon worker add`）**：
   ```bash
   labmon worker add <pool[:<池id>]|domain|主机> <目录> <清单> --project <id> [--stop term] [--par N]
   ```
-  日常新建队列统一用 `labmon queue new --par N`（自动生成隔离 `.env` 并完成登记）；仅当仓库/目录里已有手写或外部生成的清单文件需补登，或需变更 `--stop` 选项时使用。需要并发时可顺带传 `--par N`（登记后自动经唯一 `op_queue_par` 写入清单头 `# labmon: par=N`，含清单锁与窗口死锁校验；事后也可随时用 `labmon queue par` 调整）。**labmon 绝不读取 `.env` 中的 `PAR`**（并发度唯一真相源始终是清单头 `# labmon: par=N`）。注意：**一条非共享清单只归一台**，将已有单机清单 `worker add` 到新主机等于从原主机搬走。
+  仅在补登已有清单或变更 `--stop` 时使用；**labmon 绝不读取 `.env` 中的 `PAR`**（并发度唯一真相源是清单头 `# labmon: par=N`）；一条非共享清单只归一台，向新主机 `worker add` 等于从原主机搬走。

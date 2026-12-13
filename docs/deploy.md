@@ -152,43 +152,47 @@ public_url = "https://board.example.com/prefix"   # 可选：完整公网访问�
 # ephemeral_urls = ["https://edge.example.com"]   # 可选：海外推模式边缘入口（#435），经 /api/me 下发给 labmon url 自动拼接 Colab LABMON_URL
 ```
 
-内网入口的证书与下面 TX 的客户端证书用同一个小 CA 签（维护者的机器上做，CA 私钥不离开那台）：
+内网入口的服务器证书用小 CA 签（维护者的机器上做，CA 私钥不离开那台）；**公网入口现行主流程为零客户端证书直连**（随机路径前缀 + HTTPS + 账号口令/令牌登录，公网平台操作按管理员账号 `public_ops` 开关控制），不再需要给新成员签发客户端证书：
 
 ```bash
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=labmon CA" -keyout ca.key -out ca.crt
 # dashboard-host 内网入口的服务器证书（IP 写进 subjectAltName，浏览器按它核对）
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=dashboard-host" -keyout dashboard-host.key -out dashboard-host.csr
 openssl x509 -req -in dashboard-host.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out dashboard-host.crt -extfile <(printf "subjectAltName=IP:<dashboard-host 内网 IP>\nextendedKeyUsage=serverAuth")
-# 每台要从公网用的设备一张客户端证书（p12 带口令，导进手机与浏览器）
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=<设备名>" -keyout dev.key -out dev.csr
-openssl x509 -req -in dev.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out dev.crt -extfile <(printf "extendedKeyUsage=clientAuth")
-openssl pkcs12 -export -inkey dev.key -in dev.crt -certfile ca.crt -out dev.p12
 ```
 
-`ca.crt` 装进各设备的信任列表（内网入口的 HTTPS 才不报警）并拷到 TX 的 `/etc/nginx/labmon-ca.crt`；`dashboard-host.crt`、`dashboard-host.key` 放到 dashboard-host 上 `[server]` 指的位置（私钥 600、属服务账号）。
+`ca.crt` 装进各设备的信任列表（内网入口的 HTTPS 才不报警）；`dashboard-host.crt`、`dashboard-host.key` 放到 dashboard-host 上 `[server]` 指的位置（私钥 600、属服务账号）。仅在公网反代启用下方可选 mTLS 加固时，才需要把 `ca.crt` 同步拷到 TX 的 `/etc/nginx/labmon-ca.crt`。
 
 dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` 指定的位置，确保看板服务用户可读。相对路径以运行用户的主机清单目录为准。安装下载接口每次请求都读取该项，只补这项及其文件无需重启。CA 私钥仍只留在签发机器上。当 `[server]` 同时配置了 `lan_hosts` 与 `public_url`（或 `public_hosts`）时，无论组员从内网还是公网访问，全站 AI 接入提示词、手动一键安装命令与离线 `labmon-install.sh` 都会自动把内网入口（带 `ca`）排前、完整公网入口（含路径前缀、不钉内网自签 CA）排后写入 `client.toml`（新组员接入与 AI 一键上手见 [onboarding.md](onboarding.md)）。
 
 核对时从生产内网「我的 → 账号与安装」重新下载安装脚本，在干净的用户目录运行。确认生成的 `client.toml` 已填 `ca`，对应文件与现有 CA 公钥一致，再用这次安装的命令运行 `labmon login` 和 `labmon host list`。可以先用未登录的 `labmon host list` 验证能收到看板的登录提示，随后使用获授权的验收账号验证成功。浏览器信任与命令行信任分别核对。
 
-### 给新用户签客户端证书
+### 可选加固：公网 mTLS 客户端证书
 
-管理员在保存 CA 的机器上按上面的客户端命令为每台设备签发 `clientAuth` 证书，CN 可用看板账号和设备名（例如 `alice-laptop`）。通过可信渠道交付带口令的 `p12`，供浏览器或手机导入。命令行从 TX 访问时，`client.toml` 对应入口的 `cert` 和 `key` 填这台设备的 PEM 证书和私钥路径。私钥权限设为 600。
+公网入口默认零客户端证书直连（见 [onboarding.md](onboarding.md#3-管理员要做的)）。仅当团队需要在公网 nginx 网关层叠加双向证书（mTLS）加固时，再按以下方式用同一小 CA 为设备签发 `clientAuth` 证书：
+
+```bash
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=<设备名>" -keyout dev.key -out dev.csr
+openssl x509 -req -in dev.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out dev.crt -extfile <(printf "extendedKeyUsage=clientAuth")
+openssl pkcs12 -export -inkey dev.key -in dev.crt -certfile ca.crt -out dev.p12
+```
+
+CN 可用看板账号和设备名（例如 `alice-laptop`），通过可信渠道交付带口令的 `p12` 供浏览器或手机导入；命令行访问启用了 mTLS 的公网入口时，再在 `client.toml` 对应公网条目的 `cert` 和 `key` 填入 PEM 证书与权限 600 的私钥路径。
 
 要撤销某张证书，若 CA 维护了签发数据库，用原 CA 配置执行 `openssl ca -config <CA配置> -revoke <客户端证书.pem>`，再用 `openssl ca -config <CA配置> -gencrl -out labmon-ca.crl` 生成吊销清单。把清单放到 TX，在对应 nginx 的 `server` 块加 `ssl_crl /etc/nginx/labmon-ca.crl;`，通过 `nginx -t` 后 reload。若原先只用上面的 `openssl x509 -req` 签发且没有 CA 数据库，可更换 CA，并为仍获准的设备和内网入口重新签发证书。
 
 ## TX：公网入口与看门狗
 
-公网访问走 `https://<TX>/<前缀>/` → TX 的 nginx（mTLS、限速）→ TX 本机 `127.0.0.1:LABMON_PORT` → 反向隧道 → dashboard-host 公网入口 `127.0.0.1:LABMON_PORT`。
+公网访问走 `https://<TX>/<前缀>/` → TX 的 nginx（随机路径前缀 + HTTPS + 限速；默认零客户端证书直连，由看板核验账号口令/令牌，公网平台操作按管理员账号 `public_ops` 开关控制）→ TX 本机 `127.0.0.1:LABMON_PORT` → 反向隧道 → dashboard-host 公网入口 `127.0.0.1:LABMON_PORT`。
 模板都在仓库里，装的时候把占位 sed 换掉：`LABMON_PREFIX`（随机前缀，`openssl rand -hex 12`）、`LABMON_PORT`、`LABMON_TUNNEL_USER`（TX 上的隧道账号）、`TX_HOST`。
 隧道两头必须是同一个端口：看门狗探 `/healthz` 带的 `Host` 是 `127.0.0.1:<TX 那头的端口>`，公网入口只认自己的端口。
 
 1. **隧道账号**（TX）：`useradd -m -s /usr/sbin/nologin LABMON_TUNNEL_USER`，不设口令；`tools/tx/sshd-labmon.conf` 放进 `/etc/ssh/sshd_config.d/labmon.conf`，`authorized_keys` 照它注释里那行写（`restrict,port-forwarding,permitlisten=…`），`sshd -t` 后 reload。
 2. **隧道单元**（dashboard-host 的 WSL，服务账号）：`ssh-keygen -t ed25519 -N '' -f ~/.ssh/labmon-tunnel`，公钥给第 1 步；`ssh-keyscan TX_HOST > ~/.ssh/labmon-tunnel.known_hosts` 后核对指纹；
    `tools/wsl/labmon-tunnel.service` 拷到 `~/.config/systemd/user/`，`systemctl --user enable --now labmon-tunnel`（要 `loginctl enable-linger` 才开机即起）。名字不要改：体检按它看隧道断没断（总览「看板服务」小卡的“隧道”一格）。
-3. **nginx**（TX）：`tools/tx/nginx-labmon.conf` 分三段放：http 级的两个 `limit_req_zone`；现有 443 `server` 块里加 `ssl_client_certificate`、`ssl_verify_client optional` 两行（nginx 只认 server 级）；同一个 `server` 块 `include` 各 `location`（限速返回码 `limit_req_status 429` 写在 labmon 的 `location` 里，不放 http 级：那会改到同一台上别的站）。
-   `nginx -t` 后 reload。浏览器开 `https://<TX>/<前缀>`：没有客户端证书 403，有证书跳到登录页。`[server]` 的 `public_hosts` 写 TX 的 IP 或域名（nginx 原样传 `Host`）。
-   - **Colab 临时实例与出站 Agent 接入及 mTLS 边界（#281、#863）**：若公网反代启用了客户端证书（mTLS），**绝不要把客户端私钥上传到 Colab 或 Google Drive**。模板已默认在 nginx 仅对推模式 3 条精确路径（`/<前缀>/api/ephemeral/push`、`/<前缀>/api/ephemeral/colab`、`/<前缀>/api/client/ephemeral.py`）与 C4 统一 worker 模式 / 出站 Agent 5 条精确路径（`/<前缀>/api/ephemeral/register`、`/<前缀>/api/agent/sync`、`/<前缀>/api/agent/poll`、`/<前缀>/api/agent/ack`、`/<前缀>/api/agent/bundle`，其中 `/api/agent/sync` 放宽 `client_max_body_size 16m` 对齐服务端 `SYNC_MAX_BYTES`）放开 mTLS 校验（`location =` 块内跳过 `$ssl_client_verify != SUCCESS` 的 403 拦截，仍保留限速；不需要对应接入时可按需注释删去），仅凭 `Authorization: Bearer <令牌>` 由看板鉴权（`/api/agent/*` 绑定单台 `host_id` 受限令牌），确保客户端私钥始终不离开本机；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
+3. **nginx**（TX）：`tools/tx/nginx-labmon.conf` 包含限速区（http 级 `limit_req_zone`）、可选 mTLS 段与各 `location` 片段（`limit_req_status 429` 写在 labmon 的 `location` 里，不放 http 级以免影响同机其他站点）。
+   - **默认零客户端证书部署（主流程）**：配置 http 级限速区并在 443 `server` 块 `include` 去掉 `$ssl_client_verify` 403 判断的 `location` 片段，无需在 `server` 块添加 `ssl_client_certificate` / `ssl_verify_client`。`nginx -t` 后 reload，浏览器打开 `https://<TX>/<前缀>/` 直接进入登录页。`[server]` 的 `public_hosts` 写 TX 的 IP 或域名（nginx 原样传 `Host`），并推荐配置 `public_url = "https://<TX>/<前缀>"` 供安装脚本与接入指引自动下发。
+   - **可选 mTLS 加固与 Colab / Agent 边界（#281、#863）**：若需要网关层双向证书加固，按模板在 443 `server` 块保留 `ssl_client_certificate`、`ssl_verify_client optional` 与 `location` 内的 `$ssl_client_verify != SUCCESS`（此时无客户端证书回 403，有证书跳登录页）。启用 mTLS 时**绝不要把客户端私钥上传到 Colab 或 Google Drive**；模板已默认对推模式 3 条精确路径（`/<前缀>/api/ephemeral/push`、`/<前缀>/api/ephemeral/colab`、`/<前缀>/api/client/ephemeral.py`）与 C4 统一 worker 模式 / 出站 Agent 5 条精确路径（`/<前缀>/api/ephemeral/register`、`/<前缀>/api/agent/sync`、`/<前缀>/api/agent/poll`、`/<前缀>/api/agent/ack`、`/<前缀>/api/agent/bundle`，其中 `/api/agent/sync` 放宽 `client_max_body_size 16m` 对齐服务端 `SYNC_MAX_BYTES`）放开 mTLS 校验（`location =` 块内跳过 403 拦截，仍保留限速；不需要对应接入时可按需注释删去），仅凭 `Authorization: Bearer <令牌>` 由看板鉴权（`/api/agent/*` 绑定单台 `host_id` 受限令牌），确保客户端私钥始终不离开本机；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
    - **可选：海外边缘反代 / Cloudflare Tunnel（仅放行临时实例与出站 Agent 精确路径，#427、#863）**：当海外临时实例（如 Colab）直连国内 TX 公网入口存在跨境丢包或连接超时时，可另配一个海外 443 边缘反代或 Cloudflare Tunnel 指向看板公网入口（回源 `http://127.0.0.1:LABMON_PORT`），并在客户端传入多 `--url`（或逗号分隔 `LABMON_URL`）实现“边缘入口优先、原公网入口兜底”的主备自动回退。配置时必须严守以下安全边界，**绝不扩大看板管理面暴露**：
      1. **精准路径白名单，其余一律拦截**：边缘入口只放行推模式 `/api/ephemeral/push`、`/api/ephemeral/colab`、`/api/client/ephemeral.py` 与统一 worker 模式 `/api/ephemeral/register`、`/api/agent/sync`、`/api/agent/poll`、`/api/agent/ack`、`/api/agent/bundle`（带前缀时为 `/<前缀>/...` 精确匹配），其余一切路径（网页 `/`、登录 `/api/login`、设口令 `/api/setup`、平台操作 `/fleet/*`、管理/部署 `/api/admin/*`、`/api/worker/*` 等）必须在边缘层直接返回 `404` 或 `403`，禁止透传到看板；
      2. **不削弱鉴权与 Host 校验**：上述精确路径仍由看板服务端强制校验 `Authorization: Bearer <令牌>`（`project`/`read` 或绑定单台 `host_id` 的 `agent` 作用域）与 `[server].public_hosts`（需将边缘域名加入 `public_hosts`，或由反代改写 `Host` 头为已登记的公网主机名），并保留速率限制；同样绝不将 mTLS 客户端私钥上传到临时实例。
