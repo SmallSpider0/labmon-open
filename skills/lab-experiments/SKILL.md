@@ -21,7 +21,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 - **不绕开估计与告警**：被 OOM、旧峰值或告警挡住时，不改任务名、不换 tag、不拆清单绕开，按 [alerts.md](alerts.md) 处理（代码瘦身后用 `labmon worker reset-hist` 写水印）。
 - **进度行要真**：每个任务打印随真实步数推进的 `PROGRESS k/N`（`k > 0` 才算有效进度），严禁外层 shell 打 `0/1`、`1/1` 假壳（[lists.md「进度行」](lists.md#进度行必须)）。
 - **一个项目只一个会话挂 `labmon wait`**，严禁管道过滤输出（如 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。
-- **守目录隔离与共享盘安全写入**：队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`；不跨人硬依赖他人个人目录；公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，新增前先查重并按 [lists.md「文件放哪」](lists.md#文件放哪) 安全落盘（`datasets/`/`weights/` 用 `.tmp` + `mv -Tn` 防嵌套原子改名，`envs/` 须先 `mkdir` 占位原地创建）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`），不轮询 SSH，多文件传输打 tar 单包。
+- **守目录隔离与共享盘安全写入**：队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`；不跨人硬依赖他人个人目录；公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，新增前先查重并按 [lists.md「文件放哪」](lists.md#文件放哪) 安全落盘（`datasets/`/`weights/` 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名、绝不覆盖已有目录；`envs/` 先 `mkdir envs/<名称>` 占位后在最终路径原地创建，失败即 `rm -rf envs/<名称>`）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`），不轮询 SSH，多文件传输打 tar 单包。
 - **平台、租期、借卡、权重与优先由用户定**：会话不碰平台、不自行借卡、不改 `[sched]`。重启即容器重置：标了 `worker = "auto"` 的由看板拉起，否则 `labmon worker start <主机>`。
 - **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Drive/rclone 授权等，对话里说的同时发 `labmon notify send`；首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送。
 

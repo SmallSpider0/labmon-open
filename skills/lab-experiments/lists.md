@@ -43,7 +43,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 
 - **一套脚本跨算力与防 IO 抖动**：所有统一 worker 启动任务时注入 `$LABMON_PROJ` 与 `$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`），脚本优先写 `$LABMON_PROJ/runs/...`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 找共享资产。最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
 - **本机盘隔离**：用 `labmon project init <主机> <项目>` 建隔离目录（WSL2 须放 Linux ext4 禁 `/mnt/c`），缓存指到 `$LABMON_CACHE`。
-- **公共资源「已有只读、查重后按类型安全新增」（唯一细则）**：不跨人硬依赖他人个人目录；新建队列与产物落 `<个人根>/projects/<项目>/`。公共 `envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**（禁原地修改、覆盖或删除）；新增前先查重（如 `labmon project init`），确认无副本时按两类分别落盘（如遇共享盘 OS 层只读再联系管理员）：
+- **公共资源「已有只读、查重后按类型安全新增」（唯一细则）**：不跨人硬依赖他人个人目录；新建队列与产物落 `<个人根>/projects/<项目>/`。公共 `envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**（禁原地修改、删除，绝不覆盖已有目录）；新增前先查重（如 `labmon project init`），确认无副本时按两类分别落盘（如遇共享盘 OS 层只读再联系管理员）：
   - **`datasets/`、`weights/`（静态资产）**：先写同级 `<名称>.tmp`，校验完整后同盘防嵌套原子改名——Linux 用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 防嵌套移入已有目录，`-n` 防覆盖，接 `test ! -e` 确保目标已存在时立刻报错并保留 `.tmp` 待清理；macOS 无 `-T` 时先确认目标不存在再改名）。
   - **`envs/`（含绝对安装前缀的环境）**：**禁止**先建 `.tmp` 再改名（shebang 与绝对路径会写死 `.tmp`）。查重后先 `mkdir envs/<名称>` 原子占位（已存在即失败），直接在该最终路径创建（如 `uv venv envs/<名称>` / `python3 -m venv`）并验证核心入口可用；中途失败即 `rm -rf envs/<名称>`（`conda-pack` 解压至最终路径后执行 `conda-unpack`）。
 - **压缩包与大暂存用完即删**：传到共享盘的 `.tar`/`.zip` 解压校验后立刻删原包；> 20 GiB 暂存先用 `labmon disk` 核余量，必要时在同清单补一条 `after=<下游>`、`gpus=0` 的清理行。
