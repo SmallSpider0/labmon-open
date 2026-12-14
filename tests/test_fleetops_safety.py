@@ -629,6 +629,26 @@ platform_pool = "P"
         self.assertEqual(FO.boot()["20-15160"]["src"], "平台登记")
         forget.assert_called_once()
 
+    def test_register_unlisted_set_person_log_failure_rolls_back_roster(self) -> None:
+        """#1100 P2 回归：set_person 写完 people.json 后在 log_events 抛错时，名册与 hosts.toml 必须完整回滚。"""
+        row = self._unlisted()
+        forget = Mock()
+        before_boot = FO.boot()
+        before_people = F.registered_people()
+
+        def fail_after_roster(*_a, **_kw) -> None:
+            self.assertIn("NEWMEM2", F.registered_people())
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch.object(FO.FB, "log_events", side_effect=fail_after_roster):
+            with self.assertRaises(sqlite3.OperationalError):
+                FO.register_unlisted_server("extra", "aa", holder="NEWMEM2", server_id="20-15161", forget_fn=forget)
+        self.assertEqual(self.path.read_bytes(), HOSTS.encode())
+        self.assertEqual(F.registered_people(), before_people)
+        self.assertEqual(FO.boot(), before_boot)
+        self.assertEqual(FO.platform_state()["running"], [row])
+        forget.assert_not_called()
+
 
 class ScmEvidenceUnitTest(SmallTest):
     """#1096 PR 1 离线单测：分页去重防重复首页、多角色状态严格转换、反例防护、_roles_gpu_total 与 _job_gpus。"""

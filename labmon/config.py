@@ -2288,7 +2288,7 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
 
 @_hosts_edit
 def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job: str | None = None,
-                     *, gpus: int | None = None, comment: str | None = None) -> Path:
+                     *, gpus: int | None = None, manage: bool | None = None, comment: str | None = None) -> Path:
     """看板开了新服务器或平台一键登记：在用户级主机清单最后一个 [[fleet.servers]] 块后面加一块（没有就加在文件末尾），其余原样保留。"""
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
@@ -2299,6 +2299,8 @@ def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job:
     extra = [f"job = {json.dumps(job, ensure_ascii=False)}\n"] if job and job != holder else []
     if gpus is not None and not isinstance(gpus, bool) and int(gpus) > 1:
         extra.append(f"gpus = {int(gpus)}\n")
+    if manage is not None:
+        extra.append(f"manage = {'true' if manage else 'false'}\n")
     new = [
         f"[[fleet.servers]]\nid = {json.dumps(sid, ensure_ascii=False)}\n"
         f"holder = {json.dumps(holder, ensure_ascii=False)}   # {tag}\n"

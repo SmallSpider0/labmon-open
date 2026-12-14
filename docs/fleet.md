@@ -341,7 +341,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   最后再读资源池与规格（各规格还空几张卡）、挂载卷，以及人员用到的镜像仓库里有哪些标签，存进 `pools.json`，
   供向导在不连平台时预先核对；这一步没读成只记一条“没读成”，不算核对失败。
   核对后，内网管理员可在平台服务器页卡片墙下方的「平台未登记运行中作业」列表对任意未登记运行中作业执行两个操作（均仅限内网管理员 `admin=True, lan=True`、过 `lease.need` 与 `_platform_slot()` 互斥、共用未登记作业复核/防重/记盘 helper，热登录态实时复核运行态与端口并尽力只读补全 `clone`，离线时回退权威核对缓存）：
-  - **登记为组内服务器**（`POST /api/fleet/register`）：确认 `holder`（预填 `suggested_holder`，可选已有组员或手填新名并自动加入人员名册）与服务器 ID 后，原子写入 `hosts.toml` 的 `[[fleet.servers]]`（含 `job` 与多卡 `gpus`）及 `boot.json`，清旧主机密钥、更新 `platform.json` 并消除该条未登记告警，**不安装、不拉起 worker**，随即唤醒看板采集探活（任一步失败完整回滚）。
+  - **登记为组内服务器**（`POST /api/fleet/register`）：确认 `holder`（预填 `suggested_holder`，可选已有组员或手填新名并自动加入人员名册）与服务器 ID 后，原子写入 `hosts.toml` 的 `[[fleet.servers]]`（含 `job`、多卡 `gpus` 并显式写入 `manage = false` 保持仅监控）及 `boot.json`，清旧主机密钥、更新 `platform.json` 并消除该条未登记告警，**不安装、不拉起 worker**，随即唤醒看板采集探活（任一步失败完整回滚）。
   - **纳管为自用主机**（`POST /api/fleet/adopt`）：要求当前管理员账号已绑定人员（`users.person_of`）并在弹窗二次确认非组员独用机后，复用 `config.add_mine_host`（同 `(ssh, port)` 已归还自用机自动恢复）、`fleet.forget` 清理旧主机密钥、`workerctl.clear_overrides` 清理共享盘同 ID 遗留借用指令（复用曾关机删登记主机 ID 时整份删除旧 `overrides.json`）及本机旧状态，由下一轮采集自动拉起 worker。
 - **导入网页上的 Json 文件**：作业详情里“Json 文件”复制下来存成文件，`labmon fleet import <id> <文件>`（核对端口与资源池，对不上不存）。
   它没有启动命令与挂载卷，要与平台核对一次才补齐。

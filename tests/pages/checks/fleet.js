@@ -2017,6 +2017,7 @@ module.exports = function register(ctx) {
     has(regPopHtml, 'value="PERSON3"');
     has(regPopHtml, 'id="freg-id"');
     has(regPopHtml, 'value="2-15162"');
+    has(regPopHtml, '<div class="freg-fld">');
     has(regPopHtml, '<datalist id="freg-people-j_member_unlisted">');
     ok(!/<div class="adopt-pop">[\s\S]*?<form\b/.test(regPopHtml), "登记浮窗不得新增 <form> 标签");
     run(A, `POP.draft.holder = "PERSON3"; POP.draft.id = "2-15162";

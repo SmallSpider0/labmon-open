@@ -1216,10 +1216,12 @@ function registerPop(row) {
     <div class="rn-note">将写入组内服务器清单（<code>[[fleet.servers]]</code>）与开机参数，不安装、不拉起 worker；看板随后自动采集探活。</div>
     <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${unlistedConnHtml(row)}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
     <div class="pform">
-      <label for="freg-holder">持有人</label>
-      <input id="freg-holder" class="fld-in wide" list="${listId}" data-pop-field="holder" value="${esc(dr.holder || "")}" placeholder="填写或选择组员名（如 ALICE）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
-      <datalist id="${listId}">${ppl.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>
-      <div class="sm mut">已有组员可下拉选择，新名字将自动加入人员名册</div>
+      <label class="freg-lbl" for="freg-holder">持有人</label>
+      <div class="freg-fld">
+        <input id="freg-holder" class="fld-in wide" list="${listId}" data-pop-field="holder" value="${esc(dr.holder || "")}" placeholder="填写或选择组员名（如 ALICE）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+        <datalist id="${listId}">${ppl.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>
+        <div class="sm mut">已有组员可下拉选择，新名字将自动加入人员名册</div>
+      </div>
       <label for="freg-id">服务器 ID</label>
       <input id="freg-id" class="fld-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
     </div>

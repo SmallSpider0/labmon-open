@@ -2065,10 +2065,13 @@ def _register_unlisted_server(job_id: str, account: str | None, holder: str | No
     with R._host_lock(target_id), C.HOSTS_LOCK:
         path = C.hosts_file()
         original = path.read_bytes() if path.exists() else None
+        # 锁内复核名册归属，先锁定回滚目标名再调用 set_person，避免写完 people.json 后在审计日志阶段抛错漏回滚。
+        need_add_person = not any(n.casefold() == final_holder.casefold() for n in F.registered_people())
+        rollback_person = final_holder if need_add_person else None
         try:
             C.add_fleet_server(
                 target_id, final_holder, ssh, port, pool,
-                job=job_name, gpus=gpus if (gpus and gpus > 1) else None, comment="平台登记时加的",
+                job=job_name, gpus=gpus if (gpus and gpus > 1) else None, manage=False, comment="平台登记时加的",
             )
             if need_add_person:
                 FB.set_person(final_holder, create=True, roster_only=True, cfg=F.conf() or cfg, t=now)
@@ -2078,10 +2081,12 @@ def _register_unlisted_server(job_id: str, account: str | None, holder: str | No
                 plat_sid=target_id, src="平台登记",
             )
         except Exception:
-            if added_person:
-                F.edit_state("people.json", lambda d: d.pop(final_holder, None))
+            if rollback_person is not None:
+                F.edit_state("people.json", lambda d: d.pop(rollback_person, None))
             if original is not None and path.exists() and path.read_bytes() != original:
                 write_atomic(path, original)
+            elif original is None and path.exists():
+                path.unlink(missing_ok=True)
             raise
 
     (forget_fn or F.forget)({"id": target_id, "ssh": ssh, "port": port})

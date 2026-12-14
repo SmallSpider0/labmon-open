@@ -2628,7 +2628,8 @@ class FleetOpsTest(_FleetPlatform, MediumTest):
         self.assertEqual((forgot, len(wakes)), ([("27-15163", 15163)], 1))
         cfg2 = F.conf()
         srv = next(s for s in cfg2["servers"] if s["id"] == "27-15163")
-        self.assertEqual((srv["holder"], srv["job"], srv["port"], srv["pool"], srv.get("gpus")), ("CAROL", "CAROL-2", 15163, PUB, 2))
+        self.assertEqual((srv["holder"], srv["job"], srv["port"], srv["pool"], srv.get("gpus"), srv.get("manage")),
+                         ("CAROL", "CAROL-2", 15163, PUB, 2, False))
         self.assertNotIn("27-15163", {h["id"] for h in C.all_hosts()})
         self.assertIn("CAROL", F.registered_people())
         be = FO.boot()["27-15163"]
@@ -2908,6 +2909,13 @@ class FleetOpsTest(_FleetPlatform, MediumTest):
         FO.logout()
         reg = FO.register_unlisted_server("j_carol", "alice", holder="carol", forget_fn=lambda s: None)
         self.assertEqual((reg["id"], reg["holder"], reg["person_added"]), ("29-15169", "CAROL", False))
+        # P1 回归：已绑定看板账号的组员机显式落盘 manage = false，绝不自动接入调度或生成 worker="auto"
+        self.assertIn("manage = false", self.hf.read_text(encoding="utf-8"))
+        srv_c = next(s for s in F.conf()["servers"] if s["id"] == "29-15169")
+        self.assertIs(srv_c.get("manage"), False)
+        st_c = C.member_manage_state(srv_c, C.all_hosts())
+        self.assertEqual((st_c["on"], st_c["opt_out"], st_c["state"]), (False, True, "opt_out"))
+        self.assertNotIn("29-15169", {h["id"] for h in C.active_hosts()})
         res = FO.adopt_unlisted("j_bob_4gpu", "bob_adm", forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
         self.assertEqual((res["id"], res["holder"], res["gpu"]), ("29-15168", "BOB", 4))
 
