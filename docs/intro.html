@@ -1744,7 +1744,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <path class="edge" d="M148,187 H166" marker-end="url(#a11)"/><path class="edge" d="M306,187 H324" marker-end="url(#a11)"/><path class="edge" d="M454,187 H472" marker-end="url(#a11)"/><path class="edge" d="M602,187 H620" marker-end="url(#a11)"/>
           <text class="lbl-b" x="20" y="250">新作业已运行但 worker 未恢复时，自用与升格常驻主机可点「继续恢复」。</text>
           <text class="s" x="20" y="270">若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</text>
-          <text class="s" x="20" y="292">只读识别故障待修 → 允许自动拉起的主机继续巡检，确认停机后尝试保卡。</text>
+          <text class="s" x="20" y="292">故障待修约每 1 分钟轻巡检（公用池优先）→ 停机后提交前退避/满卡候补，提交后硬熔断防重提。</text>
         </svg>
       </div>
       <figcaption>管理员手动续租前要确认中断影响和本地盘能否清空。操作组员正在跑实验的机器前，先与机主说好。</figcaption>
@@ -1755,7 +1755,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>默认提前 2 小时排空，控流期间自然空闲可提前排空。距到期 60 分钟时预警，剩 40 分钟时尝试停止可中断任务，剩 30 分钟时强续可能中断其他任务。</li>
         <li>新作业已运行但 worker 没起来时，自用与升格常驻主机可点「继续恢复」，不会重开作业。收起回执后仍可操作。借用机等采集恢复。</li>
         <li>显示「待恢复放行」时，先补齐本地文件或改清单，再点「恢复放行」。「取消预备」不能解除保护。</li>
-        <li>非池主机自动续租需单独开启，管理员可为单台选「本期不续」。关闭自动拉起或单台豁免时，标为故障待修后停止巡检。SSH 恢复后自动解除，内网管理员也可在详情里解除。</li>
+        <li>非池主机自动续租需单独开启，管理员可为单台选「本期不续」。允许自动拉起的主机在标为故障待修后约每 1 分钟轻巡检，确认停机后按克隆配置拉起，提交前遇瞬态故障可有限退避、公用池满卡可候补 30 分钟，提交已发出后硬熔断绝不重提；关闭自动拉起或单台豁免时标为待修后停止巡检。SSH 恢复后自动解除，内网管理员也可在详情里解除并立即唤醒复检。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#平台续租">workbench.md「平台续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#续租">fleet.md「续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#平台登录态低频探活与无感自动续登">「平台登录态低频探活与无感自动续登」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#关机开机换人与换节点">「关机、开机、换人与换节点」</a></p>
     </div></details>

@@ -86,6 +86,17 @@ BACK_NOTIFY_COOL_S = 4 * 3600    # 对方来用/快撞上限推送与事件按�
 BUMP_X, BUMP_MAX = 1.2, 3.0      # 借用中对方被挤到一次，这次借用的预留乘 BUMP_X，最多 BUMP_MAX 倍
 
 
+def state() -> _State:
+    """只读读取 borrow.json 全部借用状态（唯一实现，#1096）。"""
+    return load_json(state_dir() / "borrow.json", {}) or {}
+
+
+def is_returning(hid: str, *, sts: _State | None = None) -> bool:
+    """判断借用机是否已进入归还流程（borrow.json 的 returning 标记，唯一实现，#1096）。"""
+    rec = (state() if sts is None else sts).get(hid)
+    return bool(isinstance(rec, dict) and rec.get("returning"))
+
+
 def _update(fn: Callable[[_State], _T]) -> _T:
     """改 borrow.json（看板线程与命令行共用，加文件锁）。"""
     sd = state_dir()
@@ -717,7 +728,9 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         defer = (
             not st.get("returning")
             and (cut is None or t < cut)
-            and FO.recover_defer_borrow_return(hid, cfg=cfg, t=t, down_since=hl.get("since"), boots=boots, ar=ar)
+            and FO.recover_defer_borrow_return(hid, cfg=cfg, t=t, down_since=hl.get("since"),
+                                               boots=boots, ar=ar, cutoff_at=cut,
+                                               returning=bool(st.get("returning")))
         )
         if not defer:
             try:

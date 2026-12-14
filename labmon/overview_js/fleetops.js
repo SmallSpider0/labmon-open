@@ -312,13 +312,33 @@ function platformFaultBtn(x) {
   const id = esc(x.id), open = popIs("platform-fault-pop", x.id);
   const btn = `<button class="btn" data-fop="platform-fault-pop" data-id="${id}">${title}</button>`;
   if (!open) return popConfirm(btn, false);
-  const why = mark ? "暂停普通掉线提醒。已启用的自动拉起照常巡检，SSH 恢复后自动解除。"
-    : "恢复普通掉线提醒。后续仍符合自动识别条件时会再次标记。";
+  const why = mark ? "暂停普通掉线提醒。已启用的自动拉起将按约 1 分钟轻巡检，SSH 恢复后自动解除。"
+    : "恢复普通掉线提醒，并立即清冷却唤醒复检（保留已发送提交的硬熔断）。后续仍符合条件时会再次识别。";
   const go = `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP.busy ? "disabled" : ""}>${title}</button>`;
   return popConfirm(btn, true, `<div>${why}</div>${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`, go, false);
 }
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
+function autoRecoverStatusText(x) {
+  if (!x) return "";
+  const rec = fops().auto_recover || {}, id = x.id, now = D.generated || 0;
+  const rt = rec.retry?.[id], tr = rec.tried?.[id], cd = rec.cooldown?.[id];
+  if (rt) {
+    const nextTxt = rt.next_at && rt.next_at > now ? `，约 ${tsHM(rt.next_at)} 复查` : "";
+    if (rt.kind === "pool_full") return `公用池暂满，自动候补中（第 ${rt.pool_attempts || 1}/6 次${nextTxt}）`;
+    return `提交前检查暂未成功，第 ${rt.attempts || 1}/3 次退避重试${nextTxt}`;
+  }
+  if (tr && tr.ok === false) {
+    if (tr.submit_sent) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+    return `自动拉起已停止：${tr.err || "需人工核对"}`;
+  }
+  if (tr && tr.submit_sent && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
+  if (cd && cd.until > now && cd.reason && (x.down || x.platform_fault)) {
+    const left = Math.max(1, Math.round((cd.until - now) / 60));
+    return `${cd.reason}（约 ${left} 分钟后复检）`;
+  }
+  return "";
+}
 function skipRecoverBtn(x) {
   if (!canOps() || !x) return "";
   const sk = skipRecoverInfo(x), rec = fops().auto_recover;
@@ -1035,7 +1055,7 @@ function autoOpsDrawer() {
         <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "关闭时仍会识别故障待修，标记后停止巡检。开启且单台未豁免时，按冷却间隔巡检，确认停机后按克隆配置拉起保卡")}
+        ${acSw("auto_recover", "平台异常停机自动拉起", "关闭时仍会识别故障待修，标记后停止巡检。开启且单台未豁免时，故障待修约每 1 分钟轻巡检（公用池优先、单轮最多 2 台），确认停机后按克隆配置拉起；提交前支持有限退避与公用池满卡候补，发出提交后硬熔断绝不重提")}
         <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
       </section>
     </div>

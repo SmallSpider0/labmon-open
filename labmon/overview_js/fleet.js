@@ -353,6 +353,7 @@ function fleetCard(x) {
   if (srb) tags.push(srb);
   const lease = !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
   const arBlk = autoRenewBlockText(x);
+  const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id), mixKa = fleetMixedKaNote(gs, x.state);
   const num = `<div class="fc-gpu">${fleetGpuTiles(gs, x.state)}
       <div class="fc-num" ${tip(U.tip)}><b>${U.big}</b><span class="sm mut">GPU${mixKa ? " · " + esc(mixKa) : (U.ka || U.span ? " · " + esc(U.ka || U.span) : "")}</span></div>
@@ -363,6 +364,7 @@ function fleetCard(x) {
       <div class="fc-st">${fBusy(x) || fBadge(x)}</div>${icon("chev")}</div>
     ${num}<div class="fc-what sm">${fWhat(x)}</div>
     ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
+    ${rcNote ? `<div class="fc-ar sm" ${tip(rcNote)}>${esc(rcNote)}</div>` : ""}
     <div class="fc-hs">${hourStrip(x, false)}</div>
     <div class="fc-ft sm">${lease}${tags.join("")}</div></div>`;
 }
@@ -1451,8 +1453,10 @@ function srvDrawer(id) {
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
   const arBlk = autoRenewBlockText(x);
+  const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   kv.push(["租期", x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—"]);
   if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
+  if (rcNote) kv.push(["自动拉起", `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
     ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span ${x.platform_fault ? 'class="mut"' : 'style="color:var(--bad)"'}>${esc(x.error)}</span>` : ""}` : "还没探过"],

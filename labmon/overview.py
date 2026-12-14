@@ -1054,8 +1054,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
 
     def returning(hid: str) -> bool:
         if not borrow_st:
-            borrow_st.append(load_json(state_dir() / "borrow.json", {}) or {})
-        return bool((borrow_st[0].get(hid) or {}).get("returning"))
+            borrow_st.append(B.state())
+        return B.is_returning(hid, sts=borrow_st[0])
 
     def scope(p: str) -> dict:
         if p not in scopes:
