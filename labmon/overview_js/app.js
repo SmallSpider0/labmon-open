@@ -232,6 +232,13 @@ function drawNav(r = route(), nm = navModel(r)) {
   document.body.classList.toggle("more-open", MORE);
   if (MORE) { document.getElementById("morep").innerHTML = morePanel(r, nm); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
 }
+// 统一收起窄屏专属弹层（#projpop 与 #more），并清理编辑态、body.more-open 与 aria-expanded（#1125）
+function closeMobileNav() {
+  if (!PROJ_POP && !MORE) return false;
+  PROJ_POP = false; MORE = false; MORE_EDIT = false; MORE_ERR = "";
+  drawNav();
+  return true;
+}
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
 function renewLeave() { RPICK = null; }     // 离开续租抽屉：清掉勾选
 function clearNewWizIfLeaving(nextDrw) {
@@ -509,8 +516,8 @@ document.addEventListener("click", e => {
     e.preventDefault();
     if (tbp.dataset.tbproj === "close") { PROJ_POP = false; return drawNav(); }
     const ps = D.projects || [];
-    if (ps.length === 1) { PROJ_POP = false; MORE = false; MORE_EDIT = false; drawNav(); return nav(`#/p/${encodeURIComponent(ps[0].id)}`, true); }
-    MORE = false; MORE_EDIT = false; PROJ_POP = !PROJ_POP; return drawNav();
+    if (ps.length === 1) { closeMobileNav(); return nav(`#/p/${encodeURIComponent(ps[0].id)}`, true); }
+    MORE = false; MORE_EDIT = false; MORE_ERR = ""; PROJ_POP = !PROJ_POP; return drawNav();
   }
   if (PROJ_POP && e.target.closest?.("#projpop a")) { PROJ_POP = false; drawNav(); }
   if (e.target.closest?.("[data-mhosts]")) { e.preventDefault(); MORE_HOSTS_ALL = !MORE_HOSTS_ALL; return drawNav(); }
@@ -868,8 +875,12 @@ window.addEventListener("resize", () => {
   if (HTIP) helpTipPlace();
   syncTopHeight(); frameFit(); tlResize();
   const vp = homeViewportKind();
-  if (vp !== LAST_VP) { LAST_VP = vp; if (route().kind === "home") render(false); }
-});     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高与总览端形态默认折叠跟着变（#660、#789）
+  if (vp !== LAST_VP) {
+    LAST_VP = vp;
+    if (vp === "d") closeMobileNav();
+    if (route().kind === "home") render(false);
+  }
+});     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高、移动端专属弹层收口与总览端形态默认折叠跟着变（#660、#789、#1125）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 document.addEventListener("toggle", e => { if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target); }, true);
 // 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）

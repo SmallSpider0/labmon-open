@@ -1195,6 +1195,46 @@ pool = "pool-pub"
         self.assertIn("64px minmax(140px, max-content)", src)
         self.assertIn("64px minmax(136px, max-content)", src)
 
+    def test_mobile_nav_closes_on_desktop_resize(self):
+        """#1125：窄屏内 resize 不误关移动端弹层，横屏跨过 860px 断点时自动关闭 #projpop 与 #more 并清状态。"""
+        ov = S.overview()
+        if len(ov.get("projects") or []) < 2:
+            ov["projects"] = [{"id": "p1", "title": "项目一"}, {"id": "p2", "title": "项目二"}]
+        src = C.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const {html, ov}=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const check=(hash, sel=false)=>{\n"
+            "  const w=mkCtx(m[1], ov, {hash, filename:'overview.js'});\n"
+            "  if (sel) w.getSelection=()=>({isCollapsed:false, anchorNode:w.document.getElementById('view')});\n"
+            "  const fireResize=()=>{(w.winOn.resize||[]).forEach(fn=>fn());};\n"
+            "  w.innerWidth=390; fireResize();\n"
+            "  run(w, 'PROJ_POP=true; drawNav();');\n"
+            "  const openPp=!w.document.getElementById('projpop').hidden && w.document.getElementById('tabbar').innerHTML.includes('aria-expanded=\"true\"');\n"
+            "  w.innerHeight=520; fireResize();\n"
+            "  const stayPp=run(w,'PROJ_POP') && !w.document.getElementById('projpop').hidden;\n"
+            "  w.innerWidth=932; fireResize();\n"
+            "  const closedPp=!run(w,'PROJ_POP') && w.document.getElementById('projpop').hidden && !w.document.getElementById('tabbar').innerHTML.includes('aria-expanded=\"true\"');\n"
+            "  w.innerWidth=390; fireResize();\n"
+            "  const backStayClosed=!run(w,'PROJ_POP') && w.document.getElementById('projpop').hidden;\n"
+            "  run(w, 'MORE=true; MORE_EDIT=true; MORE_ERR=\"err\"; drawNav();');\n"
+            "  const openMore=!w.document.getElementById('more').hidden && w.document.body.classList.contains('more-open');\n"
+            "  w.innerWidth=414; fireResize();\n"
+            "  const stayMore=run(w,'MORE') && !w.document.getElementById('more').hidden;\n"
+            "  w.innerWidth=932; fireResize();\n"
+            "  const closedMore=!run(w,'MORE') && !run(w,'MORE_EDIT') && run(w,'MORE_ERR')==='' && w.document.getElementById('more').hidden && !w.document.body.classList.contains('more-open') && !w.document.getElementById('tabbar').innerHTML.includes('aria-expanded=\"true\"');\n"
+            "  return {openPp, stayPp, closedPp, backStayClosed, openMore, stayMore, closedMore};\n"
+            "};\n"
+            "console.log(JSON.stringify({home: check('#/'), homeSel: check('#/', true), hosts: check('#/hosts')}));\n"
+        )
+        r = self._run_node(js, {"html": src, "ov": ov})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip())
+        for route_name, flags in out.items():
+            for k, v in flags.items():
+                self.assertTrue(v, f"#1125 {route_name}.{k} 断言失败: {out}")
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)
@@ -1368,6 +1408,39 @@ class BarAlignCssTest(SmallTest):
         self.assertRegex(storage_js, r'\bbar-val w-dk(?=["\s])')
         self.assertGreaterEqual(len(re.findall(r'\bbar-val w-prog(?=["\s])', home_js)), 2)
         self.assertIn('bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}', home_js)
+
+
+class MobileTextAdjustTest(SmallTest):
+    """#1125：全仓入口 HTML/CSS 统一设置 text-size-adjust: 100%，对齐 viewport-fit=cover 与跨断点弹层收口。"""
+
+    ENTRY_STYLES = (
+        "labmon/overview.css",
+        "labmon/page.css",
+        "labmon/login.html",
+        "docs/intro.html",
+        "docs/workflow.html",
+    )
+
+    def test_all_entry_pages_set_text_size_adjust_100(self):
+        root = Path(ROOT)
+        html_rule = re.compile(
+            r"html\s*\{[^}]*-webkit-text-size-adjust\s*:\s*100%[^}]*text-size-adjust\s*:\s*100%[^}]*\}",
+            re.S,
+        )
+        for rel in self.ENTRY_STYLES:
+            text = (root / rel).read_text(encoding="utf-8")
+            with self.subTest(rel):
+                self.assertRegex(text, html_rule, f"{rel} 缺少 html 根规则 100% text-size-adjust")
+                self.assertNotRegex(text, r"text-size-adjust\s*:\s*none", f"{rel} 不得使用 none 禁用无障碍缩放")
+        for rel in ("labmon/overview.html", "labmon/page.html", "labmon/login.html"):
+            text = (root / rel).read_text(encoding="utf-8")
+            with self.subTest(rel):
+                self.assertIn("viewport-fit=cover", text, f"{rel} 缺少 viewport-fit=cover")
+
+    def test_app_js_desktop_breakpoint_closes_mobile_nav(self):
+        app_js = (Path(ROOT) / "labmon/overview_js/app.js").read_text(encoding="utf-8")
+        self.assertIn("function closeMobileNav()", app_js)
+        self.assertIn('if (vp === "d") closeMobileNav();', app_js)
 
 
 if __name__ == "__main__":
