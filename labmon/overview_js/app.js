@@ -56,16 +56,16 @@ function sessionBar() {
   }
   return `<div class="${cls}" id="sessbar">${msg}<span class="sp"></span>${act}${FERR ? `<div class="rn-err" role="alert" style="flex-basis:100%">${esc(FERR)}</div>` : ""}</div>`;
 }
-// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917/#934）：正常在线静默展示，退避态标黄，异常且顶部条未展开时提供一键无感重连
+// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917/#934/#1111）：下方 #sessbar 展开时隐藏防双份重复；正常在线窄屏隐藏防顶栏折行
 function homeSessionPill() {
   const m = sessionMeta();
-  if (!m) return "";
+  if (!m || m.barOn) return "";
   const {s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, barOn} = m;
   const bo = backoff ? reloginBackoffInfo(s) : null;
   const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
   const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
   const cls = tripped || (!backoff && (st === "expired" || (st === "none" && !manualOut && !cool))) ? " bad"
-    : backoff || cool || manualOut || st === "expiring" ? " warn" : "";
+    : backoff || cool || manualOut || st === "expiring" ? " warn" : " psess-ok";
   const txt = tripped ? "平台续登 · 已熔断"
     : backoff ? (bo ? `平台续登 · 退避中 ${bo.attempts}/${bo.max}` : "平台续登 · 退避中")
     : cool ? "平台续登 · 冷却中"
@@ -165,6 +165,7 @@ function render(how) {
   RKEY = rkey(r); BG = baseRoute(r);
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
+  if (r.kind !== "log" && LG_FILT_OPEN) LG_FILT_OPEN = false;
   accLeave(r);
   standaloneLeave(r);
   const nm = navModel(r);
@@ -246,6 +247,7 @@ function drawer(r) {
     if (!DKEY) return;
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
+    if (k.startsWith("new:") && FWIZ?.kind === "open") FWIZ = null;
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
     if (k.startsWith("grab:")) grabLeave();
@@ -263,6 +265,7 @@ function drawer(r) {
   }
   const key = `${d.k}:${d.id}`;
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
+  if (DKEY?.startsWith("new:") && d.k !== "new" && FWIZ?.kind === "open") FWIZ = null;
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
@@ -432,6 +435,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
   if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
+  if (e.key === "Escape" && LG_FILT_OPEN) { e.preventDefault(); LG_FILT_OPEN = false; return render("keep"); }
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
@@ -461,6 +465,7 @@ document.addEventListener("click", e => {
   const hrt = e.target.closest?.("[data-help-deep-retry]");
   if (hrt) { e.preventDefault(); return helpDeepLoad(hrt.closest?.("details.help-deep"), {retry: true}); }
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
+  if (LG_FILT_OPEN && !e.target.closest?.(".lgbar-wrap")) { LG_FILT_OPEN = false; render("keep"); }
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
   if (tz) return tlClick(tz);
@@ -497,18 +502,29 @@ document.addEventListener("click", e => {
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
   const lg = e.target.closest?.("button[data-lg]");
-  if (lg) {                                      // 记录页：切换视图、去掉一个筛选、全部清除、加载更早
+  if (lg) {                                      // 记录页：切换视图、展开/收起筛选、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
+    if (k === "filt") { LG_FILT_OPEN = !LG_FILT_OPEN; return render("keep"); }
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") { LGQ = null; LG_FILT_OPEN = false; const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
+  const dks = e.target.closest?.("[data-dksort]");
+  if (dks) {
+    const col = dks.dataset.dksort;
+    if (col) {
+      DK_SORT = DK_SORT.col === col ? {col, dir: -DK_SORT.dir} : {col, dir: -1};
+      return render("keep");
+    }
+  }
+  const dkm = e.target.closest?.("[data-dkmanage]");
+  if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
   const rtr = e.target.closest?.("[data-rtriage]");
   if (rtr) { if (!rtr.disabled) reportTriageAct(rtr.dataset.rtriage, rtr.dataset.rid); return; }
   const rx = e.target.closest?.("[data-rexp]");

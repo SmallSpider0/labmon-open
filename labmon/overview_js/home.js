@@ -10,7 +10,7 @@ const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
   : f.since ? (+f.since || 0)
   : f.days ? Math.max(0, Math.floor(Date.now() / 60000) * 60 - (+f.days || 0) * 86400)
   : 0;
-let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
+let LOG = null, LGQ = null, LGT = null, LG_FILT_OPEN = false; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时；LG_FILT_OPEN：筛选面板开合
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
@@ -140,7 +140,7 @@ function logPage(f) {
   if (f.days && !daysOpts.some(x => x[0] === f.days)) daysOpts.push([f.days, `近 ${f.days} 天`]);
   const daysSel = sel("days", "clock", "全部时间", daysOpts.map(([v, nm]) => opt(v, nm, f.days === v)).join(""));
   const daysLabel = v => daysOpts.find(x => x[0] === v)?.[1] || `近 ${v} 天`;
-  let filtersHtml = "", on = [];
+  let subFiltersHtml = "", subCnt = 0, on = [];
   if (isNotify) {
     const rawAccs = (D.accounts || (ACC?.users?.users || []).map(u => ({name: u.name, person: u.fleet_person})))
       .filter(a => a && a.name);
@@ -150,10 +150,11 @@ function logPage(f) {
     const ncats = pushCatsFor(!!ME?.admin, {includeExtra: true}).map(c => [c.id, c.label]);
     if (f.ncat && !ncats.some(x => x[0] === f.ncat)) ncats.push([f.ncat, pushCatLabel(f.ncat)]);
     const nresOpts = Object.entries(NOTIFY_RES_LABELS);
-    filtersHtml = catSel + daysSel
+    subFiltersHtml = catSel
       + (ME?.admin && accs.length ? sel("to", "users", "全部成员", accs.map(([id, nm]) => opt(id, nm, f.to === id)).join("")) : "")
       + sel("ncat", "bell", "全部推送类别", ncats.map(([id, nm]) => opt(id, nm, f.ncat === id)).join(""))
       + sel("nres", "sliders", "全部状态", nresOpts.map(([id, nm]) => opt(id, nm, f.nres === id)).join(""));
+    subCnt = [f.cat, f.to, f.ncat, f.nres].filter(Boolean).length;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
       f.days && chip("days", "clock", daysLabel(f.days)),
@@ -168,9 +169,10 @@ function logPage(f) {
     if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
     const people = Object.keys(fops().people || {}).sort(byName);
     if (f.who && !people.includes(f.who)) people.push(f.who);
-    filtersHtml = catSel + daysSel
+    subFiltersHtml = catSel
       + sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))
       + (people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : "");
+    subCnt = [f.cat, f.host, f.who].filter(Boolean).length;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
       f.days && chip("days", "clock", daysLabel(f.days)),
@@ -184,10 +186,14 @@ function logPage(f) {
     : f.cat ? (L.cats ? L.cats[f.cat] || 0 : null)
     : (L.views ? L.views[effView] || 0 : (L.cats ? Object.values(L.cats).reduce((a, b) => a + b, 0) : null));
   const hiddenWaits = !f.cat && L.views ? Math.max(0, (L.views.all || 0) - (L.views.key || 0)) : 0;
-  let s = `<div class="lgbar">
+  const filtBtn = `<button type="button" class="btn lgfilt-btn${subCnt ? " on" : ""}" data-lg="filt" aria-expanded="${LG_FILT_OPEN}" aria-controls="lgfilt-panel">${icon("sliders")}<span>筛选</span>${subCnt ? `<span class="badge b-ok lgfilt-cnt">${subCnt}</span>` : ""}<span class="pm-caret" aria-hidden="true">${LG_FILT_OPEN ? "▴" : "▾"}</span></button>`;
+  const filtPanel = LG_FILT_OPEN
+    ? `<div class="lgfilt-panel" id="lgfilt-panel" role="region" aria-label="更多筛选条件">${subFiltersHtml}</div>`
+    : "";
+  let s = `<div class="lgbar-wrap"><div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${isNotify ? "搜索推送正文、类别或原因" : "搜索记录里的文字"}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
-    ${filtersHtml}
-    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>`;
+    ${daysSel}${filtBtn}
+    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>${filtPanel}</div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
   if (hiddenWaits > 0 && !L.stale && (effView === "key" || effView === "all")) {
     s += effView === "key"
@@ -574,7 +580,17 @@ function sortPinnedFirst(list, pinnedIds, keyFn = x => x.id) {
   for (const x of list) (set.has(keyFn(x)) ? hi : lo).push(x);
   return hi.length ? [...hi, ...lo] : list;
 }
+function showPinSlot(kind) {
+  const pins = homePins();
+  if (kind === "project") {
+    const ps = D.projects || [];
+    return ps.length >= 3 || pins.projects.some(id => ps.some(p => p.id === id));
+  }
+  const hs = D.hosts || [];
+  return hs.length > 4 || pins.hosts.some(id => hs.some(h => h.id === id));
+}
 function pinBtn(kind, id, label, pinned) {
+  if (!pinned && !showPinSlot(kind)) return "";
   const what = kind === "project" ? "项目" : "主机";
   const tipTxt = pinned ? `已置顶${what}（点击取消置顶）` : `置顶${what}到列表最前${kind === "host" ? "（手机端折叠时优先露出）" : ""}`;
   return `<button type="button" class="pin-btn${pinned ? " on" : ""}" data-hpin="${kind}" data-pin-id="${esc(id)}" aria-pressed="${pinned}" aria-label="${pinned ? "取消置顶" : "置顶"}${what} ${esc(label)}" ${tip(tipTxt)}>${icon(pinned ? "starf" : "star")}</button>`;
@@ -879,21 +895,26 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
     : `可选推荐：配置 Bark（iOS）或 ntfy（安卓 / 多端），实验出错或需你确认时第一时间提醒。`;
   const s3Acts = `<a class="btn ${sessOff ? "pri " : ""}mini-btn" href="#/me/push">设置手机推送</a>`;
 
-  // 步骤 4：首个项目已登记
+  // 步骤 4：首个项目已登记（步骤 2 未完成时置灰提示，避免同卡出现两个同名主按钮）
+  const s4Locked = !step4Ok && !step2Ok;
   const s4Desc = step4Ok
     ? `已登记 ${projN} 个项目。${ONBOARD.projectReuse}`
+    : s4Locked
+    ? `完成步骤 2 后，复制给 AI 的上手指令按论文或课题登记首个项目。${ONBOARD.projectReuse}`
     : `复制给 AI 的上手指令，让 AI 按论文或课题登记首个项目。${ONBOARD.projectReuse}${prefSsh ? "AI 也会按需配置本机 SSH。" : ""}`;
   const s4Acts = step4Ok
     ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
-    : `<button type="button" class="btn ${step2Ok ? "pri " : ""}mini-btn" data-copy="${esc(step2Ok ? projPrompt : setupPrompt)}">复制给 AI 开始上手</button>${step2Ok ? `<a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>` : ""}`;
+    : s4Locked
+    ? `<span class="sm mut ob-wait">完成步骤 2 后继续</span>`
+    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(projPrompt)}">复制给 AI 开始上手</button><a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>`;
 
   const steps = [
     {n: 1, ok: step1Ok, title: "算力已分配", desc: s1Desc, acts: s1Acts},
     {n: 2, ok: step2Ok, title: "命令行已登录", desc: s2Desc, acts: s2Acts},
     {n: 3, ok: step3Ok, title: "手机推送已配置", desc: s3Desc, acts: s3Acts},
-    {n: 4, ok: step4Ok, title: "首个项目已登记", desc: s4Desc, acts: s4Acts},
+    {n: 4, ok: step4Ok, locked: s4Locked, title: "首个项目已登记", desc: s4Desc, acts: s4Acts},
   ];
-  const rowsHtml = steps.map(s => `<div class="ob-step${s.ok ? " done" : ""}">
+  const rowsHtml = steps.map(s => `<div class="ob-step${s.ok ? " done" : ""}${s.locked ? " locked" : ""}">
     <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
     <div class="ob-body">
       <div class="ob-title"><b>${esc(s.title)}</b><span class="badge ${s.ok ? "b-ok" : "b-mute"}">${s.ok ? "已完成" : "待完成"}</span></div>

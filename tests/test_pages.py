@@ -646,7 +646,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "const w=mkCtx(m[1], payload.ov, {hash: '#/disk', filename: 'overview.js'});\n"
             "const out=w.document.getElementById('view').innerHTML;\n"
             "const bar=run(w, 'diskBar(D.disk)');\n"
-            "const drw=run(w, 'diskOwner(\"公共\", true)');\n"
+            "const drw=run(w, 'FDK={manage:true}; diskOwner(\"公共\", true)');\n"
             "console.log(JSON.stringify({\n"
             "  hasBadge: out.includes('class=\"badge b-pub nw\"') && out.includes('>公共资源</span>'),\n"
             "  hasSysWk: out.includes('sys_wk/'),\n"

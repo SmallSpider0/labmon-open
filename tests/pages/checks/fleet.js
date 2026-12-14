@@ -80,13 +80,18 @@ module.exports = function register(ctx) {
     const barHtml = run(C, "diskBar(D.disk)");
     ok(/style="[^"]*background:var\(--pub\)[^"]*"[^>]*>公共</.test(barHtml) || /background:var\(--pub\)[\s\S]*?公共/.test(barHtml), "diskBar 色块应包含公共与 var(--pub)");
     ok(/<i class="dot\s*" style="background:var\(--pub\)"><\/i>公共 /.test(barHtml), "diskBar 图例应与色块一致使用 var(--pub)");
-    // 点开公共行抽屉：保留各子目录独立占用、增量与归属调整下拉框（含「默认（公共）」与「单独列出」）
-    const pd = drw(C, "#/people/%E5%85%AC%E5%85%B1");
-    clean(pd, "#912 公共抽屉");
+    // 点开公共行抽屉：默认只读展示目录名与占用，右上角「管理归属与提醒线」点击展开归属调整下拉框（含「默认（公共）」与「单独列出」）
+    const pdClosed = drw(C, "#/people/%E5%85%AC%E5%85%B1");
+    clean(pdClosed, "#912 公共抽屉（默认只读态）");
+    has(pdClosed, 'data-dkmanage="1"', "公共抽屉应提供「管理归属与提醒线」切换按钮");
+    ok(!pdClosed.includes('data-dkown='), "默认只读态不应直接铺开归属下拉框");
     for (const u of ["weights/llama-8b", "datasets/imagenet", "envs/pt24", "labmon/hosts"]) {
-      has(pd, u.replace("/", "/<wbr>"), "公共抽屉应列出子目录 " + u);
+      has(pdClosed, u.replace("/", "/<wbr>"), "公共抽屉应列出子目录 " + u);
     }
-    has(pd, 'data-dkown="weights"', "公共抽屉应为 weights 提供归属调整下拉框");
+    run(C, "FDK.manage = true; render(false)");
+    const pd = el(C, "drwp").innerHTML;
+    clean(pd, "#912 公共抽屉（展开管理态）");
+    has(pd, 'data-dkown="weights"', "公共抽屉展开管理后应为 weights 提供归属调整下拉框");
     has(pd, '<option value="">默认（公共）</option>', "默认公共目录缺省选项应标明默认（公共）");
     has(pd, '<option value="weights">单独列出（weights/）</option>', "默认公共目录应提供单独拆出选项");
     // 回归 #912 预审 F1：前端不硬编码 DEFAULT_PUBLIC_DIRS，严格消费后端 K.public_dirs
@@ -95,7 +100,9 @@ module.exports = function register(ctx) {
     S1.disk.owners.find(o => o.public).dirs = ["custom_pub", "weights", "."];
     S1.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C1 = ovCtx(S1, RR);
-    const pd1 = drw(C1, "#/people/%E5%85%AC%E5%85%B1");
+    drw(C1, "#/people/%E5%85%AC%E5%85%B1");
+    run(C1, "FDK.manage = true; render(false)");
+    const pd1 = el(C1, "drwp").innerHTML;
     clean(pd1, "#912 公共抽屉自定义 public_dirs 与覆盖态");
     has(pd1, 'data-dkown="custom_pub" aria-label="custom_pub/ 归给谁"><option value="">默认（公共）</option><option value="custom_pub">单独列出（custom_pub/）</option>', "仅后端 K.public_dirs 中的目录显示默认（公共）与单独列出");
     has(pd1, 'data-dkown="weights" aria-label="weights/ 归给谁"><option value="">按名字（缺省）</option>', "不在 K.public_dirs 中的 weights 不得被前端硬编码误判为默认公共目录");
@@ -106,7 +113,9 @@ module.exports = function register(ctx) {
     const S2 = JSON.parse(JSON.stringify(OV));
     S2.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C2 = ovCtx(S2, RR);
-    const pd2 = drw(C2, "#/people/%E5%85%AC%E5%85%B1");
+    drw(C2, "#/people/%E5%85%AC%E5%85%B1");
+    run(C2, "FDK.manage = true; render(false)");
+    const pd2 = el(C2, "drwp").innerHTML;
     has(pd2, '<option value="weights">单独列出（weights/）</option><option value="LEGACY_GROUP" selected>LEGACY_GROUP</option>', "默认公共目录被覆写为非名单名时应同时保留单独列出与已选覆盖项");
     // 自定义 worker_home 目录名与 XSS 防护验证
     const SX = JSON.parse(JSON.stringify(OV));
@@ -342,7 +351,11 @@ module.exports = function register(ctx) {
     ok(!leak(g.join("\n")), JSON.stringify(g));
     ok(!leak(run(O, "D.fleet.servers.map(gdIcon).join('')")));
   });
-  t("overview", "人员抽屉：共享盘提醒线输入框，重画后填回还没保存的值", () => {
+  t("overview", "人员抽屉：共享盘默认只读目录胶囊，展开「管理归属与提醒线」后显示输入框并保留未保存值", () => {
+    let h0 = run(O, 'FDK = {}; diskOwner("ME")');
+    has(h0, 'data-dkmanage="1"'); ok(!h0.includes('id="dklim"'), "默认只读态不展开提醒线输入框");
+    has(h0, "提醒线 100 GiB", "默认只读态摘要应保留已设提醒线");
+    run(O, 'FDK = {manage: true}');
     let h = run(O, 'diskOwner("ME")'); has(h, 'id="dklim"'); has(h, 'value="100"');
     run(O, 'FDK.limit = "12"'); h = run(O, 'diskOwner("ME")'); has(h, 'value="12"');
     ok(run(O, 'FIN.dklim[0] === "K" && finOf(FIN.dklim) === FDK'), "dklim 的值没记在 FDK");
@@ -363,8 +376,13 @@ module.exports = function register(ctx) {
     has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "按人表窄屏 3 列带标签网格行");
     const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
     ok(hd.length > 20, "按人表没有 dkp");
-    for (const c of ["7 天", "近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
-    for (const c of ["24 小时", "90 天没改", "统计于"]) has(hd, `<th class="r">${c}</th>`, "窄屏留着 " + c);
+    for (const c of ["近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
+    has(hd, 'hide-sm" aria-sort=', "7 天列应在窄屏收起并支持排序");
+    has(hd, 'data-dksort="b"', "占用列应支持表头排序");
+    has(hd, 'data-dksort="d24"', "24 小时列应支持表头排序");
+    has(hd, 'data-dksort="d7"', "7 天列应支持表头排序");
+    has(hd, 'data-dksort="cold"', "90 天没改列应支持表头排序");
+    has(hd, '<th class="r">统计于</th>', "窄屏留着 统计于");
     ok(!/<td class="nw"><i class="dot"/.test(hd), "按人表第一列不该 nowrap：长目录名会把右边几列挤出去");
     // #179：只剩已删除单位、没有现存单位（t0 为空且 pending 为 0）的行不出现在「按人」表里，不出现「还没扫（0 个」
     ok(!hd.includes("EXPORT_GONE"), "只剩已删除单位的行不该出现在按人表里");
@@ -951,7 +969,7 @@ module.exports = function register(ctx) {
     ok(!hOk.includes("home-plogin") && !hOk.includes("fcapin") && !hOk.includes("cap-code"), "正常态全页不得残留 plogin / fcapin / cap-code");
     ok(count(hOk, 'id="home-reconnect"') === 0, "正常在线态不应渲染重连按钮");
 
-    // 2. 自动续登熔断（tripped=true）：#sessbar 标红并转义 XSS、顶栏胶囊标红，全页仅 1 处无验证码 #home-reconnect
+    // 2. 自动续登熔断（tripped=true）：#sessbar 标红并转义 XSS，顶栏不再渲染重复 homeSessionPill，全页仅 1 处无验证码 #home-reconnect
     const OV_TRIP = structuredClone(OV_OK);
     OV_TRIP.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "tripped", tripped: true, tripped_at: OV.generated - 120, tripped_why: '密码错误<img src=x onerror=alert(1)>', tripped_kind: "error"};
     const OT = ovCtx(OV_TRIP, RR, "#/");
@@ -961,11 +979,10 @@ module.exports = function register(ctx) {
     has(viewTrip, 'class="lanbar bad" id="sessbar"', "熔断态应渲染红色 #sessbar");
     has(viewTrip, "平台自动续登已熔断", "熔断条应显示明确标题");
     ok(!hTrip.includes("<img src=x"), "熔断原因必须经 esc 转义防 XSS");
-    has(topTrip, 'class="psess bad" id="home-psess"', "熔断态胶囊应标红");
-    has(topTrip, "平台续登 · 已熔断", "熔断态胶囊文字应明确");
+    ok(!topTrip.includes('id="home-psess"'), "#sessbar 展开时顶栏应隐藏重复 homeSessionPill");
     ok(count(hTrip, 'id="home-reconnect"') === 1, "熔断态全页只能有 1 处 #home-reconnect（不重复）");
 
-    // 3. 防异地互踢冷却（relogin_state="cooldown"）：#sessbar 标橙展示冷却时间与原因，胶囊标橙，唯一重连按钮
+    // 3. 防异地互踢冷却（relogin_state="cooldown"）：#sessbar 标橙展示冷却时间与原因，顶栏不重复显示胶囊，唯一重连按钮
     const OV_COOL = structuredClone(OV_OK);
     OV_COOL.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "cooldown", cooldown_until: OV.generated + 1800, cooldown_why: "短时间内再次被异地登录踢下线"};
     const OCL = ovCtx(OV_COOL, RR, "#/");
@@ -974,7 +991,7 @@ module.exports = function register(ctx) {
     clean(hCool, "#917 cooldown");
     has(el(OCL, "view").innerHTML, 'class="lanbar" id="sessbar"', "冷却态应渲染橙色提示条");
     has(el(OCL, "view").innerHTML, "平台自动续登冷却中", "冷却条文案应明确");
-    has(el(OCL, "top").innerHTML, "平台续登 · 冷却中", "冷却态胶囊文案应明确");
+    ok(!el(OCL, "top").innerHTML.includes('id="home-psess"'), "#sessbar 冷却条展开时顶栏不应重复显示胶囊");
     ok(count(hCool, 'id="home-reconnect"') === 1, "冷却态全页只能有 1 处 #home-reconnect");
 
     // 4. 关闭自动续登且 none、自动运维全关：无 #sessbar，胶囊标红并带唯一无验证码重连按钮
@@ -1066,10 +1083,10 @@ module.exports = function register(ctx) {
     run(OBO, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const topBo = el(OBO, "top").innerHTML, viewBo = el(OBO, "view").innerHTML, hBo = topBo + viewBo;
     clean(hBo, "#934 backoff home");
-    has(topBo, 'class="psess warn" id="home-psess"', "退避态胶囊即使 state=expired 也应保持黄色 .warn 而非红 .bad");
-    has(topBo, "平台续登 · 退避中 2/3", "退避态胶囊应展示当前尝试次数 2/3");
+    ok(!topBo.includes('id="home-psess"'), "退避态 #sessbar 展开时顶栏应隐藏重复平台胶囊");
     has(viewBo, 'class="lanbar" id="sessbar"', "退避态顶部提示条应为黄色 .lanbar");
     has(viewBo, "平台自动续登退避中", "退避态提示条标题应明确");
+    has(viewBo, "2/3", "退避态提示条应展示当前尝试次数 2/3");
     has(viewBo, run(OBO, `ts(${OV_BO.fleet.ops.session.backoff.next_retry_at})`), "退避态提示条应以 ts() 格式化下次自动重试时刻");
     ok(!hBo.includes("<img src=x"), "退避原因必须经 esc 转义防 XSS");
     ok(count(hBo, 'id="home-reconnect"') === 1, "退避态全页仅 1 处 #home-reconnect");

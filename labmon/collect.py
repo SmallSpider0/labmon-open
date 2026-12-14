@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -20,10 +21,12 @@ import posixpath
 import re
 import shlex
 import statistics
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, Sequence, TypedDict, cast, overload
 
@@ -3978,6 +3981,56 @@ def static_assets() -> dict[str, tuple[bytes, bytes, str]]:
 def ui_version() -> str:
     """返回覆盖全部静态资源与页面模板内容的 12 位前端版本指纹（唯一实现，#559）。"""
     return _asset_bundle()[2]
+
+
+@functools.lru_cache(maxsize=4)
+def pwa_icon_png(size: int = 192) -> bytes:
+    """纯标准库生成与 favicon 同款的 labmon PNG 图标（供 apple-touch-icon 与 Web App Manifest 共用，#1111）。"""
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xffffffff)
+
+    def in_rrect(x: float, y: float, rx: float, ry: float, rw: float, rh: float, r: float) -> bool:
+        if x < rx or x > rx + rw or y < ry or y > ry + rh:
+            return False
+        dx = max(rx + r - x, 0.0, x - (rx + rw - r))
+        dy = max(ry + r - y, 0.0, y - (ry + rh - r))
+        return dx * dx + dy * dy <= r * r
+
+    bg = (0x37, 0x8A, 0xDD)
+    fg = (0xFF, 0xFF, 0xFF)
+    dim = (0x93, 0xBF, 0xEE)  # #fff 55% 叠加在 #378ADD 上
+    dot = (0x5D, 0xCA, 0xA5)
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        y = (py + 0.5) * 32.0 / size
+        for px in range(size):
+            x = (px + 0.5) * 32.0 / size
+            if (x - 22.75) ** 2 + (y - 10.0) ** 2 <= 2.6 * 2.6:
+                rows.extend(dot)
+            elif in_rrect(x, y, 7.0, 15.0, 4.5, 10.0, 1.5) or in_rrect(x, y, 13.75, 10.0, 4.5, 15.0, 1.5):
+                rows.extend(fg)
+            elif in_rrect(x, y, 20.5, 18.0, 4.5, 7.0, 1.5):
+                rows.extend(dim)
+            else:
+                rows.extend(bg)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+@functools.lru_cache(maxsize=1)
+def pwa_manifest() -> bytes:
+    """轻量 Web App Manifest 字节（与 serve.py / 离线预览共用，相对路径兼容反代前缀，#1111）。"""
+    return json.dumps({
+        "name": "labmon 工作台",
+        "short_name": "labmon",
+        "start_url": "./",
+        "scope": "./",
+        "display": "standalone",
+        "background_color": "#f4f5f7",
+        "theme_color": "#378ADD",
+        "icons": [{"src": "apple-touch-icon.png", "sizes": "192x192", "type": "image/png", "purpose": "any"}],
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _inline_template(tpl: str) -> str:

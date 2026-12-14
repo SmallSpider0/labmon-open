@@ -89,6 +89,35 @@ class PageAssetsTest(SmallTest):
             with mock.patch.object(C, "HERE", (Path(tmp) / "labmon").resolve()):
                 self.assertEqual(set(C._build_static_assets()[0]), expected)
 
+    def test_pwa_manifest_icon_and_head_tags(self):
+        """#1111 PWA 清单、PNG 图标、OPEN 路由与两页模板头标签。"""
+        manifest = json.loads(C.pwa_manifest().decode("utf-8"))
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["start_url"], "./")
+        self.assertEqual(manifest["icons"][0]["src"], "apple-touch-icon.png")
+        png = C.pwa_icon_png()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        for tpl in ("overview.html", "login.html"):
+            html = C.render_page(tpl, {})
+            for kw in ('apple-mobile-web-app-capable', 'apple-mobile-web-app-status-bar-style',
+                       'apple-mobile-web-app-title', 'prefers-color-scheme: light',
+                       'prefers-color-scheme: dark', 'href="manifest.webmanifest"', 'href="apple-touch-icon.png"'):
+                self.assertIn(kw, html, f"{tpl} 缺少 {kw}")
+        for path, ctype in (("/manifest.webmanifest", "application/manifest+json"), ("/apple-touch-icon.png", "image/png")):
+            req = object.__new__(serve.Handler)
+            board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
+            req.server = SimpleNamespace(entry="public", dport=80, hosts={("localhost", 80)}, board=board)
+            req.command, req.path, req.request_version = "GET", path, "HTTP/1.1"
+            req.headers = {"Host": "localhost"}
+            req.requestline = f"GET {path} HTTP/1.1"
+            req.wfile = io.BytesIO()
+            req.do_GET()
+            req.wfile.seek(0)
+            self.assertEqual(int(req.wfile.readline().split()[1]), 200, path)
+            hdrs = parse_headers(req.wfile)
+            self.assertIn(ctype, hdrs["Content-Type"])
+            self.assertGreater(len(req.wfile.read()), 64)
+
 
 class PageVersionTest(MediumTest):
     def test_changed_sources_refresh_both_caches_and_header(self):
