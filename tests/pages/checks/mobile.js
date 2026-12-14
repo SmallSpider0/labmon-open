@@ -118,31 +118,49 @@ module.exports = function register(ctx) {
     }
   });
 
-  t("mobile", "#448/#775 手机端 4 主 + 1 窄更多底栏（默认统一：总览·项目·主机·我的）、项目浮层与可编辑底栏持久化及越权过滤", () => {
-    const {ovSrc, OV, OVU, ADMIN_ME, OWNER_ME, accCtx} = ctx;
+  t("mobile", "#448/#775/#1121 手机端按角色精简底栏（管理员 4+更多、普通用户 3+更多）、项目浮层与可编辑底栏持久化及越权过滤", () => {
+    const {ovSrc, OV, OVU, OVUP, ADMIN_ME, OWNER_ME, accCtx} = ctx;
     has(ovHtml, ".tb.tb-more", "overview.html 须为稍窄「更多」定义 .tb.tb-more");
     has(ovHtml, 'id="projpop"', "overview.html 须包含底栏多项目浮层容器 #projpop");
 
-    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / 主机 / 我的 + 更多（#775）
+    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / 主机 / 算力池 + 更多（#1121 去掉「我的」）
     const A = accCtx(OV, ADMIN_ME, "#/");
     page(A, "#/");
     const aBar = el(A, "tabbar").innerHTML;
-    clean(aBar, "#448/#775 管理员手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>我的</span>", "<span>更多</span>"]) {
+    clean(aBar, "#448/#775/#1121 管理员手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>算力池</span>", "<span>更多</span>"]) {
       has(aBar, lbl, `管理员默认底栏应包含 ${lbl}`);
     }
+    ok(!aBar.includes("<span>我的</span>") && !aBar.includes("<span>共享盘</span>"), "管理员默认底栏不应包含「我的」或「共享盘」");
     has(aBar, 'class="tb tb-more"', "最右「更多」应使用稍窄样式 .tb-more");
     ok((aBar.match(/class="tb\b/g) || []).length === 5, "管理员默认底栏应为 4 主 + 1 更多共 5 格");
 
-    // 2. 普通用户默认 4 主 + 1 窄更多同样统一为：总览 / 项目 / 主机 / 我的 + 更多（#775）
+    // 2. 普通用户默认 3 主 + 1 窄更多：有池为 总览 / 项目 / 算力池 + 更多（去掉共享盘与我的），无池回退 总览 / 项目 / 主机 + 更多
+    const UP = accCtx(OVUP, {...OWNER_ME, pools: ["pool"], pool_member: true}, "#/");
+    page(UP, "#/");
+    const upBar = el(UP, "tabbar").innerHTML;
+    clean(upBar, "#1121 普通用户有池手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>算力池</span>", "<span>更多</span>"]) {
+      has(upBar, lbl, `普通用户有池默认底栏应包含 ${lbl}`);
+    }
+    ok(!upBar.includes("<span>共享盘</span>") && !upBar.includes("<span>我的</span>") && !upBar.includes("<span>主机</span>"),
+      "普通用户有池默认底栏应仅 3+更多且去掉共享盘、我的与主机");
+    ok((upBar.match(/class="tb\b/g) || []).length === 4, "普通用户有池默认底栏应为 3 主 + 1 更多共 4 格");
+    const upMore = run(UP, "morePanel(route())");
+    has(upMore, 'href="#/disk"', "普通用户「更多」快捷格应直达共享盘");
+    has(upMore, 'href="#/me"', "普通用户「更多」快捷格应直达我的账号");
+    has(upMore, 'href="#/hosts"', "普通用户「更多」快捷格应直达主机");
+
     const U = accCtx(OVU, OWNER_ME, "#/");
     page(U, "#/");
     const uBar = el(U, "tabbar").innerHTML;
-    clean(uBar, "#448/#775 普通用户手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>我的</span>", "<span>更多</span>"]) {
-      has(uBar, lbl, `普通用户默认底栏应包含 ${lbl}`);
+    clean(uBar, "#448/#775/#1121 普通用户无池手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>更多</span>"]) {
+      has(uBar, lbl, `普通用户无池默认底栏应回退包含 ${lbl}`);
     }
-    ok(!uBar.includes("人员"), "普通用户底栏不得出现人员与账号");
+    ok(!uBar.includes("<span>共享盘</span>") && !uBar.includes("<span>我的</span>") && !uBar.includes("人员"),
+      "普通用户无池默认底栏不得出现共享盘、我的与人员");
+    ok((uBar.match(/class="tb\b/g) || []).length === 4, "普通用户无池默认底栏应为 3 主 + 1 更多共 4 格");
 
     // 3. 「项目」多项目浮层（管理员有 2 个项目，含底部 + 新项目）与单项目直达（普通用户有 1 个项目）
     run(A, `PROJ_POP = true; drawNav();`);
@@ -151,7 +169,7 @@ module.exports = function register(ctx) {
     has(pp, "选择项目"); has(pp, 'href="#/p/proj-a"'); has(pp, 'href="#/p/proj-b"'); has(pp, 'href="#/project/new"');
     ok(run(U, `tabbarCatalog(route()).find(x => x.id === "projects").href`) === "#/p/proj-a", "单可见项目时「项目」槽位应直达该项目");
 
-    // 4. 编辑底栏：进入编辑态、增删（保留用户自定义换上共享盘）、满 4 提示、调序、持久化、恢复默认
+    // 4. 编辑底栏：进入编辑态、增删（保留用户自定义换上共享盘）、满 4 提示、普通用户允许保持 3 项或增至 4 项、调序、持久化、恢复默认
     run(A, `tabbarEditAct("edit")`);
     const ed0 = el(A, "morep").innerHTML;
     clean(ed0, "#448 底栏编辑态");
@@ -159,8 +177,8 @@ module.exports = function register(ctx) {
     // 满 4 个时再加入应提示
     run(A, `tabbarEditAct("toggle", "disk")`);
     has(el(A, "morep").innerHTML, "底栏最多放 4 项");
-    // 移出 me，加入共享盘（disk），左移 disk 调序
-    run(A, `tabbarEditAct("rm", "me")`);
+    // 移出 pool，加入共享盘（disk），左移 disk 调序
+    run(A, `tabbarEditAct("rm", "pool")`);
     run(A, `tabbarEditAct("toggle", "disk")`);
     run(A, `tabbarEditAct("left", "disk")`);
     const saved = run(A, `ST.get(tabbarKey())`);
@@ -169,12 +187,19 @@ module.exports = function register(ctx) {
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
     ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
-    has(el(A, "tabbar").innerHTML, "<span>我的</span>");
+    has(el(A, "tabbar").innerHTML, "<span>算力池</span>");
+    // 普通用户默认 3 项时可直接加第 4 项，也可恢复默认回 3 项（不硬逼凑满 4 项）
+    run(UP, `tabbarEditAct("edit"); tabbarEditAct("toggle", "disk")`);
+    ok(JSON.stringify(run(UP, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool", "disk"]),
+      "普通用户自定义器应支持从 3 项增至 4 项");
+    run(UP, `tabbarEditAct("reset")`);
+    ok(JSON.stringify(run(UP, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool"]),
+      "普通用户恢复默认应还原 3 项 home/projects/pool");
 
     // 5. 越权/失效槽位自动过滤：普通用户若本地存了 people 与已删除项目，渲染时自动剔除；全失效则回退默认
-    run(U, `ST.set(tabbarKey(), ["people", "p:deleted-proj", "host:gone"])`);
-    const uFallback = run(U, `tabbarSlots(route()).ids`);
-    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "hosts", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+    run(UP, `ST.set(tabbarKey(), ["people", "p:deleted-proj", "host:gone"])`);
+    const uFallback = run(UP, `tabbarSlots(route()).ids`);
+    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "pool"]), "失效或越权槽位应自动过滤并回退角色默认：" + JSON.stringify(uFallback));
 
     // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
     const SLan = JSON.parse(JSON.stringify(OV));
@@ -339,19 +364,19 @@ module.exports = function register(ctx) {
     ok(mqMatch && mqMatch[1].indexOf('href="#/disk"') >= 0 && mqMatch[1].indexOf('href="#/disk"') < mqMatch[1].indexOf('href="#/help"'),
       "右下「更多」第一排应首位直达共享盘");
 
-    // 3. 手机默认底栏全部场景统一固定为 4 格：总览 · 项目 · 主机 · 我的
+    // 3. 手机默认底栏按角色精简（#1121）：管理员 4 格（总览·项目·主机·算力池），普通用户 3 格（有池：总览·项目·算力池；无池：总览·项目·主机）
     const ANoPool = accCtx(OVS, ADMIN_ME, "#/");
-    ok(JSON.stringify(run(ANoPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "管理员无池默认底栏应为 home/projects/hosts/me");
+    ok(JSON.stringify(run(ANoPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "pool"]), "管理员无池默认底栏仍为 4 格 home/projects/hosts/pool");
     const uColabSnap = clone(OVU);
     uColabSnap.my_colab = {balance: 42.5, updated: NOW};
     const UColab = accCtx(uColabSnap, OWNER_ME, "#/");
-    ok(JSON.stringify(run(UColab, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户有 Colab 默认底栏仍统一为 home/projects/hosts/me");
+    ok(JSON.stringify(run(UColab, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts"]), "普通用户有 Colab 无池默认底栏为 3 格 home/projects/hosts");
     const UPool = accCtx(OVUP, {...OWNER_ME, pools: ["pool"], pool_member: true}, "#/");
-    ok(JSON.stringify(run(UPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户有池默认底栏仍统一为 home/projects/hosts/me");
+    ok(JSON.stringify(run(UPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool"]), "普通用户有池默认底栏为 3 格 home/projects/pool");
     const uMinSnap = clone(OVU);
     uMinSnap.disk = null;
     const UMin = accCtx(uMinSnap, OWNER_ME, "#/");
-    ok(JSON.stringify(run(UMin, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户无共享盘默认底栏仍为 4 格 home/projects/hosts/me");
+    ok(JSON.stringify(run(UMin, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts"]), "普通用户无共享盘无池默认底栏为 3 格 home/projects/hosts");
 
     // 4. 手机「更多」菜单顶部紧凑横栏 + 主机超过 4 台折叠与原地展开/收起（末尾保留 + 接入主机）
     const multiSnap = clone(OV);
@@ -361,18 +386,19 @@ module.exports = function register(ctx) {
     page(AM, "#/");
     run(AM, `MORE = true; drawNav();`);
     const m0 = el(AM, "morep").innerHTML;
-    clean(m0, "#766/#775 手机更多面板（折叠态）");
+    clean(m0, "#766/#775/#1121 手机更多面板（折叠态）");
     has(m0, 'class="mquick"', "「更多」菜单顶部应渲染紧凑横栏 .mquick");
     has(m0, 'href="#/disk"');
+    has(m0, 'href="#/me"', "管理员默认底栏去掉「我的」后应在「更多」顶部快捷网格直达");
     has(m0, 'href="#/people"', "不在底栏的「人员与账号」应直达顶部快捷网格");
     has(m0, 'href="#/log"', "不在底栏的「记录」应直达顶部快捷网格");
     has(m0, 'href="#/help"');
-    ok(!m0.includes('class="mgrp">工作台<'), "默认底栏已放总览与主机时「更多」面板应自动去重省略「工作台」分组");
-    ok(!m0.includes('href="#/me"'), "默认底栏已放「我的」时「更多」面板不应重复占位");
+    ok(!m0.includes('class="mgrp">工作台<'), "默认底栏已放总览/主机/算力池且共享盘进快捷网格时「更多」面板应自动省略「工作台」分组");
+    ok(!m0.includes('href="#/pool"'), "默认底栏已放「算力池」时「更多」面板不应重复占位");
     ok((m0.match(/href="#\/help"/g) || []).length === 1, "「使用说明」在「更多」面板中不应底部重复");
     // 自定义移出底栏的入口应自动回填至「更多」顶部快捷网格
-    run(AM, 'tabbarEditAct("rm", "me"); MORE = true; drawNav();');
-    has(el(AM, "morep").innerHTML, 'href="#/me"', "将「我的」移出底栏后应自动出现在「更多」顶部快捷网格");
+    run(AM, 'tabbarEditAct("rm", "pool"); MORE = true; drawNav();');
+    has(el(AM, "morep").innerHTML, 'href="#/pool"', "将「算力池」移出底栏后应自动出现在「更多」顶部快捷网格");
     run(AM, 'tabbarEditAct("reset"); MORE = true; drawNav();');
     has(m0, "主机 M4");
     ok(!m0.includes("主机 M5"), "超过 4 台主机时默认只展示前 4 台");
@@ -524,18 +550,19 @@ module.exports = function register(ctx) {
     has(mh, "展开其余 ", "窄屏超过 3 条告警应提供展开按钮");
     has(ovHtml, ".alerts:not(.al-open) .al-dsk { display: none; }", "窄屏 CSS 应默认折叠第 4 条起的告警");
 
-    // 2. 手机端时间线默认保留展开（#790 维护者反馈），经「显示 ▾」菜单一键折叠并按手机端 m 独立记忆，不污染桌面端
+    // 2. 手机端默认折叠横屏时间线、先展任务列表（#1121），经「显示 ▾」菜单一键展开/折叠并按手机端 m 独立记忆，不污染桌面端
     has(mh, 'data-popmenu="home-tasks-disp"', "任务卡顶栏应提供轻量「显示 ▾」菜单");
     const dispMenuHtml = () => run(M, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
-    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "375px 手机端空 localStorage 默认应保留展开时间线");
-    ok(run(M, "!!TLH") && mh.includes('id="tlbox"'), "手机端默认展开时间线应构建 TLH 并渲染时间线绘图区");
+    has(dispMenuHtml(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "375px 手机端空 localStorage 默认应折叠时间线");
+    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tasklist-toggle"', "375px 手机端默认应展开任务列表");
+    ok(run(M, "!TLH") && !mh.includes('id="tlbox"'), "手机端默认折叠时间线不应构建 TLH 或渲染时间线绘图区");
     clickOn(M, "[data-hact]", {hact: "tl-toggle"});
-    has(dispMenuHtml(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "点击收起后手机端应切换为折叠态");
-    ok(run(M, "!TLH") && !el(M, "view").innerHTML.includes('id="tlbox"'), "折叠后不应渲染时间线绘图区");
-    ok(run(M, 'ST.get(homePrefsKey("m")).tlOpen === false && ST.get(homePrefsKey("d"), null) === null'), "手机端时间线折叠态应记在 homePrefsKey(m)，不污染桌面端");
+    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "点击展开后手机端应切换为展开态");
+    ok(run(M, "!!TLH") && el(M, "view").innerHTML.includes('id="tlbox"'), "展开后应构建 TLH 并渲染时间线绘图区");
+    ok(run(M, 'ST.get(homePrefsKey("m")).tlOpen === true && ST.get(homePrefsKey("d"), null) === null'), "手机端时间线展开态应记在 homePrefsKey(m)，不污染桌面端");
     clickOn(M, "[data-hact]", {hact: "tl-toggle"});
-    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "再次点击应重新展开时间线");
-    ok(run(M, "!!TLH") && run(M, 'ST.get(homePrefsKey("m")).tlOpen === true'), "再次点击展开后手机端应记住 tlOpen=true");
+    has(dispMenuHtml(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "再次点击应重新折叠时间线");
+    ok(run(M, "!TLH") && run(M, 'ST.get(homePrefsKey("m")).tlOpen === false'), "再次点击折叠后手机端应记住 tlOpen=false");
 
     // 3. 超过 4 台主机时默认露前 4 台，且优先展示：掉线异常 > 快到期 > 在跑 > 空闲1；空闲2/空闲3 折起
     const shownIds = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
@@ -569,13 +596,15 @@ module.exports = function register(ctx) {
       "同时临期且有其他异常的主机须排在仅临期主机之前，不得被挤出前 4：" + JSON.stringify(mixRes.picked));
   });
 
-  t("mobile", "#790 375px 手机端置顶主机始终优先露出（含超 4 台置顶）、PC/手机独立布局与触屏防粘滞悬停", () => {
+  t("mobile", "#790/#1121 375px 手机端置顶主机始终优先露出（含超 4 台置顶）、PC/手机独立布局与触屏防粘滞悬停", () => {
     const {ovSrc, ADMIN_ME} = ctx;
-    // 1. 悬停高亮全部限定在精确指针媒体查询内，防止移动端粘滞高亮
-    for (const sel of [".pin-btn:hover", ".hcust-pre:hover", ".hcust-hd[data-hsort]:hover", ".hcust-x:hover"]) {
+    // 1. 悬停高亮全部限定在精确指针媒体查询内，防止移动端粘滞高亮；废弃的 .hcust-pre / .hcust-dens 已删净
+    for (const sel of [".pin-btn:hover", ".hcust-hd[data-hsort]:hover", ".hcust-x:hover"]) {
       ok(new RegExp(`@media\\s*\\(hover:\\s*hover\\)\\s*and\\s*\\(pointer:\\s*fine\\)\\s*\\{[\\s\\S]*?${sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(ovHtml),
         `${sel} 须限定在 @media (hover: hover) and (pointer: fine) 内`);
     }
+    ok(!ovHtml.includes(".hcust-presets") && !ovHtml.includes(".hcust-pre") && !ovHtml.includes(".hcust-dens"),
+      "已彻底删除场景预设与独立展示密度补丁 CSS");
 
     const S = clone(OV);
     const base = clone(OV.hosts[0]);
@@ -611,9 +640,9 @@ module.exports = function register(ctx) {
       "置顶 5 台主机时折叠态须全部露出这 5 台：" + JSON.stringify(p5));
     has(el(M, "view").innerHTML, "展开其余 1 台主机");
 
-    // 4. 手机端切「极简盯屏」预设只影响 m 端，切回桌面 1200px 仍保持桌面 d 端独立默认布局
-    run(M, 'homeCustomAct("preset", {id: "minimal"})');
-    ok(!el(M, "view").innerHTML.includes('id="hmod-hosts"'), "手机端切极简盯屏应隐藏 hosts");
+    // 4. 手机端隐藏 hosts 只影响 m 端，切回桌面 1200px 仍保持桌面 d 端独立默认布局
+    run(M, 'homeCustomAct("vis", {id: "hosts", on: false})');
+    ok(!el(M, "view").innerHTML.includes('id="hmod-hosts"'), "手机端隐藏 hosts 后应生效");
     M.innerWidth = 1200;
     run(M, 'render(false)');
     has(el(M, "view").innerHTML, 'id="hmod-hosts"', "切回桌面端仍应保持桌面端独立布局（hosts 可见）");

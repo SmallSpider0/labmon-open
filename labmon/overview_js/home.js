@@ -461,7 +461,7 @@ function hostCard(h, opts = {}) {
     + `<div class="hc-meta">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}</div></div>`
     + `${body}</div>${actsHtml}${fb ? `<div class="hc-fb">${fb}</div>` : ""}</article>`;
 }
-// 总览标准模块列表、场景预设与按端形态独立偏好存储（#789、#790）
+// 总览标准模块列表与按「端形态 × 角色」独立偏好存储（#789、#790、#1121）
 const HOME_MOD_IDS = ["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"];
 const HOME_MOD_META = {
   kpi: {id: "kpi", name: "顶部 KPI 指标", desc: "运行/等待、显存、最早到期、预计完成与告警数"},
@@ -469,7 +469,7 @@ const HOME_MOD_META = {
   tasks: {id: "tasks", name: "任务与时间线", desc: "占用时间线、运行中与等待中任务列表"},
   hosts: {id: "hosts", name: "主机概况", desc: "算力池水位条与主机状态列表"},
   colab: {id: "colab", name: "我的 Colab", desc: "个人 Colab 余额、费率与实例摘要", avail: () => !!D.my_colab},
-  svc: {id: "svc", name: "看板服务", desc: "宿主机 Windows + WSL 体检与维护状态", avail: () => !!D.hostcheck, note: "隐藏后有异常提醒仍自动露出提醒条"},
+  svc: {id: "svc", name: "看板服务", desc: "宿主机 Windows + WSL 体检与维护状态", adminOnly: true, avail: () => !!D.hostcheck, note: "隐藏后有异常提醒仍自动露出提醒条"},
   rec: {id: "rec", name: "记录", desc: "最近跑完、事件与临时指令折叠卡"},
 };
 const HOME_PREFS_VER = 1;
@@ -480,26 +480,27 @@ const homeScopeKey = () => LIVE && ME ? `${ME.admin ? "admin" : "user"}:${ME.nam
 const homePrefsKey = (vp = homeViewportKind()) => `homePrefs:${homeScopeKey()}:${vp}`;
 const homePinsKey = () => `homePins:${homeScopeKey()}`;
 let HOME_HOSTS_ALL = false;            // 窄屏主机超过 4 台时是否临时展开全部
-function defaultHomePrefs(vp = homeViewportKind()) {
-  return {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: true, taskListOpen: true};
+const homeCustModIds = order => order.filter(id => {
+  const m = HOME_MOD_META[id];
+  return m && (!m.adminOnly || isAdminView() || m.avail?.());
+});
+function defaultHomePrefs(vp = homeViewportKind(), adm = isAdminView()) {
+  const mobile = vp === "m";
+  const hidden = mobile ? (adm ? ["svc", "rec"] : ["hosts", "svc", "rec"]) : ["rec"];
+  return {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden, hostMode: "compact", tlOpen: !mobile, taskListOpen: true};
 }
-const HOME_PRESETS = [
-  {id: "focus", name: "实验聚焦", desc: "项目与任务优先，日常跑实验默认",
-    build: vp => defaultHomePrefs(vp)},
-  {id: "ops", name: "全局运维", desc: "主机概况前置、卡片展示，适合盯机运维",
-    build: vp => ({...defaultHomePrefs(vp), order: ["kpi", "hosts", "tasks", "projects", "svc", "rec", "colab"], hostMode: "card", tlOpen: true, taskListOpen: true})},
-  {id: "minimal", name: "极简盯屏", desc: "仅留指标、项目与任务，折叠时间线与低频区",
-    build: vp => ({...defaultHomePrefs(vp), hidden: ["hosts", "colab", "svc", "rec"], tlOpen: false, taskListOpen: true})},
-];
 function normHomePrefs(raw, vp = homeViewportKind()) {
   const def = defaultHomePrefs(vp);
   if (!raw || typeof raw !== "object") return def;
   const rawOrd = Array.isArray(raw.order) ? raw.order.filter(id => HOME_MOD_IDS.includes(id)) : [];
   const order = [...new Set([...rawOrd, ...HOME_MOD_IDS])];
-  const hidden = [...new Set((Array.isArray(raw.hidden) ? raw.hidden : []).filter(id => HOME_MOD_IDS.includes(id)))];
+  const hidden = Array.isArray(raw.hidden)
+    ? [...new Set(raw.hidden.filter(id => HOME_MOD_IDS.includes(id)))]
+    : [...def.hidden];
   const hostMode = raw.hostMode === "card" || raw.hostMode === "compact" ? raw.hostMode : def.hostMode;
   const tlOpen = typeof raw.tlOpen === "boolean" ? raw.tlOpen : def.tlOpen;
   const taskListOpen = typeof raw.taskListOpen === "boolean" ? raw.taskListOpen : def.taskListOpen;
+  if (!tlOpen && !taskListOpen && !hidden.includes("tasks")) hidden.push("tasks");
   return {v: HOME_PREFS_VER, order, hidden, hostMode, tlOpen, taskListOpen};
 }
 function sameHomePrefs(a, b) {
@@ -544,16 +545,21 @@ function resetHomePrefs(vp = homeViewportKind()) {
   ST.del(homePrefsKey(vp));
   return defaultHomePrefs(vp);
 }
+function setHomeTaskSub(field, on, vp = homeViewportKind()) {
+  const p = homePrefs(vp), nextVal = !!on;
+  const next = {...p, [field]: nextVal};
+  const hid = new Set(p.hidden);
+  if (nextVal) hid.delete("tasks");
+  else if (!next.tlOpen && !next.taskListOpen) hid.add("tasks");
+  next.hidden = [...hid];
+  return saveHomePrefs(next, vp);
+}
 const homeHostMode = (vp = homeViewportKind()) => homePrefs(vp).hostMode;
 const homeTlOpen = (vp = homeViewportKind()) => homePrefs(vp).tlOpen;
 const homeTaskListOpen = (vp = homeViewportKind()) => homePrefs(vp).taskListOpen;
 const setHomeHostMode = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), hostMode: v === "card" ? "card" : "compact"}, vp);
-const setHomeTlOpen = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), tlOpen: !!v}, vp);
-const setHomeTaskListOpen = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), taskListOpen: !!v}, vp);
-function matchHomePreset(prefs, vp = homeViewportKind()) {
-  const hit = HOME_PRESETS.find(p => sameHomePrefs(prefs, p.build(vp)));
-  return hit ? hit.id : "";
-}
+const setHomeTlOpen = (v, vp = homeViewportKind()) => setHomeTaskSub("tlOpen", v, vp);
+const setHomeTaskListOpen = (v, vp = homeViewportKind()) => setHomeTaskSub("taskListOpen", v, vp);
 const isDefaultHomePrefs = (prefs, vp = homeViewportKind()) => sameHomePrefs(prefs, defaultHomePrefs(vp));
 // 关注置顶（星标，不区分桌面与手机端，按账号隔离；#790）
 function normHomePins(raw) {
@@ -723,17 +729,18 @@ function projectsSchedCard() {
         ? `<span class="prow-wt sm mut nw" ${sp.wait_n ? tip(`近 1 天开始的 ${sp.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>平均等 ${dur(sp.wait_avg * 60)}</span>` : "";
       const needShare = showShare(sp);
       const ctlHtml = sp ? schedRowControls(sp) : "";
-      const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw" ${tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）")}>名下份额</span>${shareBar(sp)}</div>` : "";
+      const shareTip = tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）");
+      const shareHtml = needShare ? `<div class="prow-share" ${shareTip}><span class="sm mut nw dsk">名下份额</span>${shareBar(sp)}</div>` : "";
       return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
-        + `<div class="prow-main"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
-        + `<div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div></div>`
+        + `<div class="prow-top"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
         + (ctlHtml ? `<div class="prow-side">${ctlHtml}</div>` : "")
-        + shareHtml
+        + `</div>`
+        + `<div class="prow-bot"><div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div>${shareHtml}</div>`
         + `</div>`;
     }).join("") + `</div>`;
   const hdSub = hasSched
-    ? `<span class="sm mut prow-rule" ${tip(meta.how)}>${meta.rule}${hid ? ` <a href="#/pool">全部项目 →</a>` : ""}</span>`
-    : hid ? `<span class="sm mut"><a href="#/pool">全部项目调度 →</a></span>` : "";
+    ? `<span class="sm mut prow-rule" ${tip(meta.how)}>${meta.rule}${hid ? ` <a class="nw" href="#/pool">全部项目 →</a>` : ""}</span>`
+    : hid ? `<span class="sm mut"><a class="nw" href="#/pool">全部项目调度 →</a></span>` : "";
   const myCompHtml = hasSched ? myPersonShareStrip(matchedSched) : "";
   return `<div class="card"><div class="chd wrap"><b>${hasSched ? "项目与调度" : "项目"}</b>${hasSched ? helpTip("sched") : ""}${hdSub}<span class="sp"></span>${newProjBtn}</div>`
     + (SMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(SMSG)}</div>` : "")
@@ -1043,39 +1050,39 @@ function svcHiddenAlertBar() {
   ];
   return `<div class="alerts svc-hidden-bar" id="home-svc-alert" role="alert"><div class="al-it svc-hb-row"><span class="svc-hb-msg">⚠ <b>看板服务提醒</b>：${parts.join("；")}</span><button type="button" class="btn mini-btn" data-hact="svc-show">显示看板服务</button></div></div>`;
 }
-// 总览页轻量自定义抽屉（#/home/custom，#790）：3 档场景预设、2 个展示密度开关、7 个标准模块显隐与 sortBind 拖拽/上下按钮调序、关注置顶管理与恢复本端默认
+// 总览页轻量自定义抽屉（#/home/custom，#790、#1121）：模块显隐、排序与内嵌子选项（tasks 时间线/列表开关、hosts 紧凑/卡片切换）、关注置顶管理与恢复本端默认
 function homeCustomDrawer() {
   const vp = homeViewportKind(), vpLabel = vp === "m" ? "手机端（≤860px）" : "桌面端（>860px）";
   const prefs = homePrefs(vp), hid = new Set(prefs.hidden);
-  const curPreset = matchHomePreset(prefs, vp), isDef = isDefaultHomePrefs(prefs, vp);
+  const isDef = isDefaultHomePrefs(prefs, vp);
   const pins = homePins();
-  const presetsHtml = `<div class="hcust-presets" role="group" aria-label="场景预设">${HOME_PRESETS.map(p => {
-    const on = curPreset === p.id;
-    return `<button type="button" class="hcust-pre${on ? " on" : ""}" data-hcm="preset" data-id="${p.id}" aria-pressed="${on}"><b>${esc(p.name)}</b><span class="sm mut">${esc(p.desc)}</span></button>`;
-  }).join("")}</div>`;
-  const densityHtml = `<div class="hcust-dens">`
-    + `<div class="hcust-drow"><div class="hcust-dl"><b>主机概况展示</b><span class="sm mut">与总览主机卡右上角切换同步</span></div>`
-    + `<div class="seg" role="group" aria-label="主机概况展示模式"><button type="button" data-hcm="host-mode" data-v="compact" class="${prefs.hostMode === "compact" ? "on" : ""}" aria-pressed="${prefs.hostMode === "compact"}">紧凑</button><button type="button" data-hcm="host-mode" data-v="card" class="${prefs.hostMode === "card" ? "on" : ""}" aria-pressed="${prefs.hostMode === "card"}">卡片</button></div></div>`
-    + `<label class="hcust-drow hcust-dsw"><div class="hcust-dl"><b>占用时间线</b><span class="sm mut">与任务卡「展开/收起时间线」同步</span></div>`
-    + `<span class="sw"><input type="checkbox" data-hcm="tl" ${prefs.tlOpen ? "checked" : ""} aria-label="显示占用时间线"><i></i></span></label>`
-    + `<label class="hcust-drow hcust-dsw"><div class="hcust-dl"><b>任务列表（在跑/等待）</b><span class="sm mut">与任务卡「展开/收起列表」同步；两项均关时自动隐藏任务卡</span></div>`
-    + `<span class="sw"><input type="checkbox" data-hcm="task-list" ${prefs.taskListOpen ? "checked" : ""} aria-label="显示任务列表（在跑/等待）"><i></i></span></label>`
-    + `</div>`;
   const lockedRow = `<div class="hcust-lock">${icon("lock")}<div class="hcust-info"><b>告警与系统横幅</b><span class="sm mut">固定置顶 · 不可隐藏</span></div><span class="badge b-mute">安全保护</span></div>`;
-  const n = prefs.order.length;
-  const modRows = prefs.order.map((id, i) => {
+  const visMods = homeCustModIds(prefs.order);
+  const n = visMods.length;
+  const showHostModeSub = isAdminView() || (D.hosts || []).length > 0;
+  const modRows = visMods.map((id, i) => {
     const m = HOME_MOD_META[id], on = !hid.has(id), hasData = !m.avail || m.avail();
-    const bothTasksOff = id === "tasks" && on && !prefs.tlOpen && !prefs.taskListOpen;
     const note = !hasData ? `<span class="badge b-mute tag-sm">当前无数据</span>`
-      : bothTasksOff ? `<span class="badge b-mute tag-sm">时间线与列表均已关</span>`
       : m.note ? `<span class="sm mut hcust-note">${esc(m.note)}</span>` : "";
+    let subHtml = "";
+    if (id === "tasks" && on) {
+      subHtml = `<div class="hcust-sub" role="group" aria-label="任务与时间线显示项">`
+        + `<label class="hcust-sub-sw"><span>占用时间线</span><span class="sw sw-sm"><input type="checkbox" data-hcm="tl" ${prefs.tlOpen ? "checked" : ""} aria-label="显示占用时间线"><i></i></span></label>`
+        + `<label class="hcust-sub-sw"><span>任务列表</span><span class="sw sw-sm"><input type="checkbox" data-hcm="task-list" ${prefs.taskListOpen ? "checked" : ""} aria-label="显示任务列表"><i></i></span></label>`
+        + `</div>`;
+    } else if (id === "hosts" && on && showHostModeSub) {
+      subHtml = `<div class="hcust-sub hcust-sub-seg"><span class="sm mut">展示模式</span>`
+        + `<div class="seg" role="group" aria-label="主机概况展示模式"><button type="button" data-hcm="host-mode" data-v="compact" class="${prefs.hostMode === "compact" ? "on" : ""}" aria-pressed="${prefs.hostMode === "compact"}">紧凑</button><button type="button" data-hcm="host-mode" data-v="card" class="${prefs.hostMode === "card" ? "on" : ""}" aria-pressed="${prefs.hostMode === "card"}">卡片</button></div>`
+        + `</div>`;
+    }
     return `<div class="hcust-row${on ? "" : " off"}" data-hmod-row="${id}" data-mk="hcm:${id}">`
+      + `<div class="hcust-row-hd">`
       + `<span class="gp-hd hcust-hd" data-hsort ${tip("按住拖动调顺序")} aria-hidden="true">⋮⋮</span>`
       + `<div class="hcust-info"><div class="hcust-nm"><b>${esc(m.name)}</b>${note}</div><span class="sm mut">${esc(m.desc)}</span></div>`
       + `<span class="hcust-ud"><button type="button" class="ib" data-hcm="up" data-id="${id}" ${i === 0 ? "disabled" : ""} aria-label="上移 ${esc(m.name)}" ${tip("上移")}>↑</button>`
       + `<button type="button" class="ib" data-hcm="down" data-id="${id}" ${i === n - 1 ? "disabled" : ""} aria-label="下移 ${esc(m.name)}" ${tip("下移")}>↓</button></span>`
       + `<label class="sw" ${tip(on ? "隐藏此模块" : "显示此模块")}><input type="checkbox" data-hcm="vis" data-id="${id}" ${on ? "checked" : ""} aria-label="显示${esc(m.name)}"><i></i></label>`
-      + `</div>`;
+      + `</div>${subHtml}</div>`;
   }).join("");
   const visProjById = new Map((D.projects || []).map(p => [p.id, p]));
   const visHostById = new Map((D.hosts || []).map(h => [h.id, h]));
@@ -1095,8 +1102,6 @@ function homeCustomDrawer() {
   const clearPinsBtn = pinChips.length ? `<button type="button" class="lnk sm" data-hcm="clear-pins">清空置顶</button>` : "";
   return dHead(`<span class="hico hcust-ico">${icon("sliders")}</span>`, "自定义总览", `当前编辑：${vpLabel} · 实时预览，关闭即生效`)
     + `<div class="db hcust-body">`
-    + dSec("场景预设", presetsHtml, curPreset ? "" : `<span class="sm mut">当前：自定义</span>`)
-    + dSec("展示密度", densityHtml)
     + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list">${modRows}</div>`, `<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
     + dSec("关注置顶", pinsBody, clearPinsBtn)
     + `</div>`
@@ -1106,12 +1111,6 @@ function homeCustomDrawer() {
 }
 function homeCustomAct(act, d = {}) {
   const vp = homeViewportKind(), p = homePrefs(vp);
-  if (act === "preset") {
-    const pre = HOME_PRESETS.find(x => x.id === d.id);
-    if (!pre) return;
-    saveHomePrefs(pre.build(vp), vp);
-    return render("keep");
-  }
   if (act === "host-mode") {
     const v = d.v === "card" ? "card" : "compact";
     if (p.hostMode === v) return;
@@ -1119,10 +1118,7 @@ function homeCustomAct(act, d = {}) {
     return render("keep");
   }
   if (act === "tl" || act === "task-list") {
-    const field = act === "tl" ? "tlOpen" : "taskListOpen";
-    const on = !!d.on;
-    const hidden = on ? p.hidden.filter(x => x !== "tasks") : p.hidden;
-    saveHomePrefs({...p, [field]: on, hidden}, vp);
+    setHomeTaskSub(act === "tl" ? "tlOpen" : "taskListOpen", !!d.on, vp);
     return render("keep");
   }
   if (act === "vis" && HOME_MOD_IDS.includes(d.id)) {
@@ -1130,15 +1126,17 @@ function homeCustomAct(act, d = {}) {
     if (d.on) hid.delete(d.id); else hid.add(d.id);
     const next = {...p, hidden: [...hid]};
     if (d.id === "tasks" && d.on && !next.tlOpen && !next.taskListOpen) {
-      next.tlOpen = true;
-      next.taskListOpen = true;
+      const def = defaultHomePrefs(vp);
+      next.tlOpen = def.tlOpen;
+      next.taskListOpen = def.taskListOpen || !def.tlOpen;
     }
     saveHomePrefs(next, vp);
     return render("keep");
   }
   if ((act === "up" || act === "down") && HOME_MOD_IDS.includes(d.id)) {
-    const ord = [...p.order], i = ord.indexOf(d.id), j = i + (act === "up" ? -1 : 1);
-    if (i >= 0 && j >= 0 && j < ord.length) {
+    const vis = homeCustModIds(p.order), vi = vis.indexOf(d.id), vj = vi + (act === "up" ? -1 : 1);
+    if (vi >= 0 && vj >= 0 && vj < vis.length) {
+      const ord = [...p.order], i = ord.indexOf(vis[vi]), j = ord.indexOf(vis[vj]);
       [ord[i], ord[j]] = [ord[j], ord[i]];
       saveHomePrefs({...p, order: ord}, vp);
       return render("keep");
@@ -1157,10 +1155,13 @@ function homeCustomAct(act, d = {}) {
 }
 sortBind({handle: ".hcust-hd[data-hsort]", row: ".hcust-row[data-hmod-row]", cover: ".dft", drop(row, from, to) {
   if (from !== to) {
-    const vp = homeViewportKind(), p = homePrefs(vp), ord = [...p.order];
-    if (from >= 0 && from < ord.length && to >= 0 && to < ord.length) {
-      const [x] = ord.splice(from, 1);
-      ord.splice(to, 0, x);
+    const vp = homeViewportKind(), p = homePrefs(vp), vis = homeCustModIds(p.order);
+    if (from >= 0 && from < vis.length && to >= 0 && to < vis.length) {
+      const ord = [...p.order], movedId = vis[from], targetId = vis[to];
+      const fromIdx = ord.indexOf(movedId);
+      ord.splice(fromIdx, 1);
+      const toIdx = ord.indexOf(targetId);
+      ord.splice(from < to ? toIdx + 1 : toIdx, 0, movedId);
       saveHomePrefs({...p, order: ord}, vp);
     }
   }

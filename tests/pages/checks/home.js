@@ -40,7 +40,11 @@ module.exports = function register(ctx) {
   });
   for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
     O.RTAB = tab;
-    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }
+    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) {
+      const h = r === "#/" ? run(O, 'home({hidden: []})') : page(O, r);
+      clean(h, r + " " + tab);
+      if (tab === "events") has(h, 'class="rl', r);
+    }
     O.RTAB = "done";
   });
   t("overview", "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均", () => {
@@ -65,11 +69,11 @@ module.exports = function register(ctx) {
     has(h, `预计 ${want} 全部跑完`, "任务卡标题");
   });
   t("overview", "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式", () => {
-    const h = page(O, "#/");
+    const h = page(O, "#/"), hAll = run(O, 'home({hidden: []})');
     has(h, `预计 ${run(O, `ts(${NOW + 8 * H})`)}</span>`, "proj-a 预计全部跑完");
     has(h, `投稿截止 ${run(O, `tsMD(${NOW + 3 * 86400})`)} <span class="mut">（3.0 天后）</span>`, "里程碑");
-    has(h, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
-    has(h, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
+    has(hAll, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
+    has(hAll, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
     has(h, `<td class="r">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
     has(h, "4<small> / 7 个任务</small>", "运行 / 等待");   // srv-b 上多一条约定归还挡住的
     has(h, "1 条队列受阻"); has(h, "1 个独占在等"); has(h, `<span class="badge b-warn w-cap">独占</span>`, "等待表的独占");
@@ -317,7 +321,7 @@ module.exports = function register(ctx) {
     run(O, `POP = null; SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; ovrUndoAct("open", {kind: "focus", host: "srv-a", target: "proj-b"}); ovrUndoAct("go", {kind: "focus", host: "srv-a", target: "proj-b"})`);
     ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["api/override/unfocus", {target: "proj-b", hosts: ["srv-a"]}]]), "单机 focus 撤销应调用 api/override/unfocus：" + JSON.stringify(run(O, "SF")));
     run(O, "POP = null");
-    has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home(); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
+    has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home({hidden: []}); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
   });
   t("overview", "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N", () => {
     const h = page(O, "#/log");
@@ -1362,19 +1366,23 @@ module.exports = function register(ctx) {
     const h = page(C, "#/");
     clean(h, "#789 重构总览（PC 宽屏）");
 
-    // 1. 标准 7 模块 ID 与默认首屏顺序：kpi -> #home-alerts -> projects -> tasks -> hosts -> colab -> svc -> rec
+    // 1. 标准 7 模块 ID 与桌面管理员默认首屏顺序：默认隐藏低频 rec，全部开启时按 kpi -> #home-alerts -> projects -> tasks -> hosts -> colab -> svc -> rec
     const modOrder = [...h.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
-      "总览 7 个标准模块顺序不符：" + JSON.stringify(modOrder));
+    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc"]),
+      "桌面管理员默认总览模块顺序不符（默认隐藏 rec）：" + JSON.stringify(modOrder));
+    const hAll = run(C, 'home({hidden: []})');
+    const allOrder = [...hAll.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(allOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
+      "总览 7 个标准模块顺序不符：" + JSON.stringify(allOrder));
     ok(!h.includes('class="home-sbar"'), "不应再渲染独立整行 .home-sbar 状态微条");
-    const idxKpi = h.indexOf('id="hmod-kpi"');
-    const idxAl = h.indexOf('id="home-alerts"');
-    const idxProj = h.indexOf('id="hmod-projects"');
-    const idxTasks = h.indexOf('id="hmod-tasks"');
-    const idxHosts = h.indexOf('id="hmod-hosts"');
-    const idxColab = h.indexOf('id="hmod-colab"');
-    const idxSvc = h.indexOf('id="hmod-svc"');
-    const idxRec = h.indexOf('id="hmod-rec"');
+    const idxKpi = hAll.indexOf('id="hmod-kpi"');
+    const idxAl = hAll.indexOf('id="home-alerts"');
+    const idxProj = hAll.indexOf('id="hmod-projects"');
+    const idxTasks = hAll.indexOf('id="hmod-tasks"');
+    const idxHosts = hAll.indexOf('id="hmod-hosts"');
+    const idxColab = hAll.indexOf('id="hmod-colab"');
+    const idxSvc = hAll.indexOf('id="hmod-svc"');
+    const idxRec = hAll.indexOf('id="hmod-rec"');
     ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxColab && idxColab < idxSvc && idxSvc < idxRec,
       "总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < Colab < 看板服务 < 记录");
 
@@ -1504,49 +1512,88 @@ module.exports = function register(ctx) {
     checkHostRowCss(ok);
   });
 
-  t("overview", "#790 总览页轻量自定义：抽屉入口、3 档预设、模块显隐调序与 sortBind、安全硬保护、密度同源、旧键迁移与关注置顶", () => {
+  t("overview", "#790/#1121 总览自定义精简与端×角色默认布局：删场景预设与独立密度区、行内嵌子控件、安全硬保护、排序、置顶与兼容", () => {
     const S = clone(OV);
     S.my_colab = {balance: 66.0, rate: 1.96, active: 1, updated: NOW - 120, expire_at: "2026-12-20"};
     const C = accCtx(S, ADMIN_ME, "#/");
     page(C, "#/");
 
-    // 1. 总览顶栏右侧「自定义」入口与抽屉实时渲染
+    // 1. 总览顶栏右侧「自定义」入口与抽屉实时渲染（无场景预设、无独立展示密度区，子开关直接内嵌 tasks/hosts 行内）
     const topHtml = el(C, "top").innerHTML;
     has(topHtml, 'data-drw="#/home/custom"', "总览顶栏应包含自定义抽屉入口");
     has(topHtml, ">自定义</span>", "桌面端按钮应含「自定义」文案");
     const d0 = drw(C, "#/home/custom");
-    clean(d0, "#790 自定义总览抽屉");
+    clean(d0, "#790/#1121 自定义总览抽屉");
     has(d0, "自定义总览");
     has(d0, "PC 与手机端布局独立保存");
     has(d0, "恢复本端默认");
-    for (const pre of ["实验聚焦", "全局运维", "极简盯屏"]) has(d0, pre, `缺少场景预设：${pre}`);
+    for (const dead of ["场景预设", "实验聚焦", "全局运维", "极简盯屏", "展示密度", 'data-hcm="preset"']) {
+      ok(!d0.includes(dead), `自定义抽屉不应再包含已删除元素：${dead}`);
+    }
+    ok(run(C, 'typeof HOME_PRESETS === "undefined" && typeof matchHomePreset === "undefined"'),
+      "HOME_PRESETS 与 matchHomePreset 应同提交删净");
     has(d0, "告警与系统横幅", "抽屉应展示不可隐藏的安全保护行");
     has(d0, "固定置顶 · 不可隐藏");
     has(d0, 'data-hsort', "模块行应接入 sortBind 拖拽把手");
     const rowMods = [...d0.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
     ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
-      "抽屉默认模块顺序应与 HOME_MOD_IDS 一致：" + JSON.stringify(rowMods));
-    ok(run(C, 'matchHomePreset(homePrefs()) === "focus" && isDefaultHomePrefs(homePrefs())'), "默认应命中「实验聚焦」预设");
+      "管理员抽屉默认模块顺序应与 HOME_MOD_IDS 一致：" + JSON.stringify(rowMods));
+    ok(run(C, 'isDefaultHomePrefs(homePrefs())'), "初始状态应命中默认偏好");
+    // tasks 行内嵌时间线与任务列表开关；hosts 行内嵌紧凑/卡片切换
+    const tasksRow = d0.slice(d0.indexOf('data-hmod-row="tasks"'), d0.indexOf('data-hmod-row="hosts"'));
+    has(tasksRow, 'data-hcm="tl"', "tasks 模块行内应直接内嵌占用时间线开关");
+    has(tasksRow, 'data-hcm="task-list"', "tasks 模块行内应直接内嵌任务列表开关");
+    const hostsRow = d0.slice(d0.indexOf('data-hmod-row="hosts"'), d0.indexOf('data-hmod-row="colab"'));
+    has(hostsRow, 'data-hcm="host-mode" data-v="compact"', "hosts 模块行内应直接内嵌紧凑模式切换");
+    has(hostsRow, 'data-hcm="host-mode" data-v="card"', "hosts 模块行内应直接内嵌卡片模式切换");
 
-    // 2. 切换「全局运维」预设：主机概况前置、卡片模式、展开时间线，背后总览实时预览生效
-    run(C, 'homeCustomAct("preset", {id: "ops"})');
-    const vOps = el(C, "view").innerHTML;
-    ok(vOps.indexOf('id="hmod-hosts"') < vOps.indexOf('id="hmod-projects"'), "全局运维预设应把主机概况前置到项目与调度之前");
-    has(vOps, 'data-hcard="wall"', "全局运维预设应切为主机卡片模式");
-    ok(run(C, "homeTlOpen() === true && !!TLH"), "全局运维预设应展开时间线");
-    const savedOps = run(C, 'ST.get(homePrefsKey("d"))');
-    ok(savedOps.v === 1 && savedOps.hostMode === "card" && savedOps.tlOpen === true && savedOps.order[1] === "hosts",
-      "预设偏好应按 v:1 schema 存入桌面端键：" + JSON.stringify(savedOps));
+    // 2. 4 种「端形态 × 角色」默认布局核对（桌面/手机 × 管理员/普通用户）
+    const dAdm = run(C, 'defaultHomePrefs("d", true)');
+    const dUsr = run(C, 'defaultHomePrefs("d", false)');
+    const mAdm = run(C, 'defaultHomePrefs("m", true)');
+    const mUsr = run(C, 'defaultHomePrefs("m", false)');
+    ok(JSON.stringify(dAdm.hidden) === JSON.stringify(["rec"]) && dAdm.tlOpen === true && dAdm.taskListOpen === true && dAdm.hostMode === "compact",
+      "桌面管理员默认布局不符：" + JSON.stringify(dAdm));
+    ok(JSON.stringify(dUsr.hidden) === JSON.stringify(["rec"]) && dUsr.tlOpen === true && dUsr.taskListOpen === true && dUsr.hostMode === "compact",
+      "桌面普通用户默认布局不符：" + JSON.stringify(dUsr));
+    ok(JSON.stringify(mAdm.hidden) === JSON.stringify(["svc", "rec"]) && mAdm.tlOpen === false && mAdm.taskListOpen === true && mAdm.hostMode === "compact",
+      "手机管理员默认布局不符：" + JSON.stringify(mAdm));
+    ok(JSON.stringify(mUsr.hidden) === JSON.stringify(["hosts", "svc", "rec"]) && mUsr.tlOpen === false && mUsr.taskListOpen === true && mUsr.hostMode === "compact",
+      "手机普通用户默认布局不符：" + JSON.stringify(mUsr));
+    // 普通用户桌面抽屉隐藏纯管理员 svc 模块且页面无空块；手机默认隐藏 hosts/svc/rec 且折叠时间线
+    const U = accCtx(ctx.OVU, ctx.OWNER_ME, "#/");
+    page(U, "#/");
+    const uDeskDrw = drw(U, "#/home/custom");
+    ok(!uDeskDrw.includes('data-hmod-row="svc"'), "普通用户自定义抽屉不应出现纯管理员的看板服务模块");
+    ok(!el(U, "view").innerHTML.includes('id="hmod-rec"'), "普通用户桌面默认应隐藏 rec");
+    ok(el(U, "view").innerHTML.includes('id="hmod-hosts"'), "普通用户桌面默认应展示 hosts");
+    U.innerWidth = 375;
+    run(U, 'render("keep")');
+    const uMobView = el(U, "view").innerHTML;
+    ok(!uMobView.includes('id="hmod-hosts"') && !uMobView.includes('id="hmod-rec"') && !uMobView.includes('id="tlbox"'),
+      "普通用户手机默认应隐藏 hosts/rec 并折叠时间线");
+    has(uMobView, 'id="hmod-tasks"', "普通用户手机默认应先展任务列表");
+    const uMobDrw = drw(U, "#/home/custom");
+    ok(!uMobDrw.includes('data-hcm="host-mode"'), "hosts 关闭时其行内视图切换应隐藏");
+    // 已有 localStorage 自定义配置的用户平滑兼容不强覆；恢复默认回到当前端形态×角色默认
+    run(U, 'ST.set(homePrefsKey("m"), {v: 1, order: [...HOME_MOD_IDS], hidden: [], hostMode: "card", tlOpen: true, taskListOpen: true}); render("keep")');
+    ok(run(U, 'homePrefs("m").hidden.length === 0 && homePrefs("m").hostMode === "card" && homePrefs("m").tlOpen === true'),
+      "已有 localStorage 自定义配置必须平滑兼容不得被新默认值强覆");
+    run(U, 'homeCustomAct("reset")');
+    ok(run(U, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", false))'),
+      "普通用户手机端点击恢复默认应还原手机普通用户默认布局");
+    U.innerWidth = 1200;
 
-    // 3. 切换「极简盯屏」预设：隐藏 hosts/colab/svc/rec、折叠时间线；安全硬保护确保 #home-alerts 与隐藏 svc 异常提醒条自动露出
-    run(C, 'homeCustomAct("preset", {id: "minimal"})');
+    // 3. 隐藏低频与主机模块时：安全硬保护确保 #home-alerts 与隐藏 svc 异常提醒条自动露出，且隐藏模块时内嵌子设置隐藏
+    run(C, 'homeCustomAct("vis", {id: "hosts", on: false}); homeCustomAct("vis", {id: "svc", on: false}); homeCustomAct("tl", {on: false})');
     const vMin = el(C, "view").innerHTML;
     ok(!vMin.includes('id="hmod-hosts"') && !vMin.includes('id="hmod-svc"') && !vMin.includes('id="hmod-rec"'),
-      "极简盯屏预设应隐藏低频与主机模块");
-    has(vMin, 'id="home-alerts"', "极简盯屏仍必须保留安全告警红框");
+      "隐藏 hosts/svc 后视图不应渲染这些模块");
+    has(vMin, 'id="home-alerts"', "隐藏模块时仍必须保留安全告警红框");
     has(vMin, 'id="home-svc-alert"', "OV 默认含 hostcheck 异常提醒，隐藏 svc 后必须自动露出看板服务异常提醒条");
     has(vMin, 'data-hact="svc-show"', "看板服务异常提醒条应附「显示看板服务」恢复按钮");
-    ok(run(C, "homeTlOpen() === false && !TLH"), "极简盯屏应默认折叠时间线");
+    ok(run(C, "homeTlOpen() === false && !TLH"), "关闭时间线后 TLH 必须为空");
+    ok(!el(C, "drwp").innerHTML.includes('data-hcm="host-mode"'), "关闭 hosts 模块时其内嵌紧凑/卡片切换应隐藏");
 
     // 点「显示看板服务」一键取消隐藏，恢复显示 svc 卡且隐藏提醒条消失
     clickOn(C, "[data-hact]", {hact: "svc-show"});
@@ -1586,12 +1633,12 @@ module.exports = function register(ctx) {
     run(C, 'SORTS.find(x => x.handle === ".hcust-hd[data-hsort]").drop({}, 2, 0)');
     ok(run(C, "homePrefs().order[0] === 'hosts'"), "sortBind 拖拽 drop 应立刻更新模块顺序并重绘");
 
-    // 6. 密度开关双向同步且与总览卡片共享同一份键
+    // 6. 密度与内嵌子开关双向同步且与总览卡片共享同一份键
     run(C, 'homeCustomAct("host-mode", {v: "card"}); homeCustomAct("tl", {on: false})');
-    ok(run(C, 'homeHostMode() === "card" && homeTlOpen() === false'), "抽屉修改密度应同步反映在 homeHostMode/homeTlOpen");
+    ok(run(C, 'homeHostMode() === "card" && homeTlOpen() === false'), "抽屉修改内嵌控件应同步反映在 homeHostMode/homeTlOpen");
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
     ok(run(C, 'homePrefs().tlOpen === true') && el(C, "drwp").innerHTML.includes('data-hcm="tl" checked'),
-      "点击任务卡按钮应与自定义抽屉实时双向同步");
+      "点击任务卡按钮应与自定义抽屉内嵌开关实时双向同步");
 
     // 7. 关注置顶（星标）：项目与主机均排最前，点击星标不误触跳转，抽屉展示并可取消/清空；不区分桌面与手机端
     run(C, 'homeCustomAct("reset")');
@@ -1630,18 +1677,12 @@ module.exports = function register(ctx) {
     ok(run(M, 'ST.get("homeHostMode", null) === null && ST.get("homeTlOpen", null) === null'), "迁移完成后必须清除 #789 临时单键，杜绝双键");
 
     // 9. 账号隔离（管理员与普通用户键名独立）与恶意快照零 XSS
-    const U = accCtx(ctx.OVU, ctx.OWNER_ME, "#/");
     ok(run(U, 'homePrefsKey("d")') !== run(C, 'homePrefsKey("d")'), "不同角色/账号偏好键必须隔离");
     const E = ovCtx(OVE, RRE, "#/");
     clean(drw(E, "#/home/custom"), "#790 恶意快照自定义抽屉");
 
-    // 10. Codex 复审回归：
-    // (a) P1：默认场景预设「实验聚焦」必须复用 defaultHomePrefs，不得维护双份默认定义
-    ok(run(C, '(() => { let hits = 0; const orig = defaultHomePrefs; defaultHomePrefs = vp => { hits++; return orig(vp); }; const r = HOME_PRESETS.find(p => p.id === "focus").build("d"); defaultHomePrefs = orig; return hits === 1 && sameHomePrefs(r, defaultHomePrefs("d")); })()'),
-      "实验聚焦预设 build 必须调用 defaultHomePrefs 唯一生成入口");
-
-    // (b) P2：隐藏 tasks / projects 时，点击指向隐藏模块的 KPI 应先自动恢复模块再定位，悬停提示同步说明
-    run(C, 'saveHomePrefs({...defaultHomePrefs("d"), hidden: ["tasks", "projects"]}); render("keep")');
+    // 10. 隐藏 tasks / projects 时，点击指向隐藏模块的 KPI 应先自动恢复模块再定位，悬停提示同步说明
+    run(C, 'saveHomePrefs({...defaultHomePrefs("d"), hidden: ["tasks", "projects", "rec"]}); render("keep")');
     const vHidKpi = el(C, "view").innerHTML;
     ok(!vHidKpi.includes('id="hmod-tasks"') && !vHidKpi.includes('id="hmod-projects"'), "隐藏后不应渲染 tasks 与 projects");
     has(vHidKpi, "点击显示并定位到任务列表", "tasks 隐藏时 KPI 悬停应提示点击显示并定位");
@@ -1653,7 +1694,7 @@ module.exports = function register(ctx) {
         `点击指向隐藏模块 ${mod} 的 KPI 应自动恢复显示该模块`);
     }
 
-    // (c) P2：可置顶重排列表项（.prow / .hrow / .hc / .hpool / .hcust-chip）均须带基于实体 ID 的稳定 data-mk，morphKids 重排保持节点与焦点实体一致
+    // 11. 可置顶重排列表项（.prow / .hrow / .hc / .hpool / .hcust-chip）均须带基于实体 ID 的稳定 data-mk，morphKids 重排保持节点与焦点实体一致
     run(C, 'homeCustomAct("reset"); toggleHomePin("project", "proj-b"); toggleHomePin("host", "srv-b");');
     const vMk = el(C, "view").innerHTML;
     has(vMk, 'data-pid="proj-b" data-mk="p:proj-b"', "项目行须带稳定 data-mk");
@@ -1698,13 +1739,13 @@ module.exports = function register(ctx) {
     ok(movedOk, "morphKids 置顶重排后，原焦点按钮节点必须随 proj-b 移动到首位且保持 data-pin-id=proj-b");
   });
 
-  t("overview", "#836 总览「任务」模块：占用时间线与任务列表独立开关（四组合、向后兼容、抽屉/卡头双向同步、KPI 恢复与主机页隔离）", () => {
+  t("overview", "#836/#1121 总览「任务」模块：时间线与任务列表内嵌双开关（四组合、两关自动关模块、按端恢复、双向同步与主机页隔离）", () => {
     const S = clone(OV);
     const C = accCtx(S, ADMIN_ME, "#/");
     page(C, "#/");
 
-    // 1. 组合一（默认两开）：时间线与运行/等待任务列表同时渲染，卡头「显示 ▾」收纳双开关
-    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true"), "默认偏好应同时开启 tlOpen 与 taskListOpen");
+    // 1. 组合一（桌面默认两开）：时间线与运行/等待任务列表同时渲染，卡头「显示 ▾」收纳双开关
+    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true"), "桌面默认偏好应同时开启 tlOpen 与 taskListOpen");
     const dispM = () => run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
     const vBoth = el(C, "view").innerHTML;
     has(vBoth, 'id="hmod-tasks"', "两开态应渲染任务模块");
@@ -1729,24 +1770,22 @@ module.exports = function register(ctx) {
       "仅时间线态应持久化在唯一 homePrefsKey(d)");
     has(vTlOnly, "点击定位到任务时间线", "仅开时间线时 KPI 悬停提示应准确指向任务时间线");
 
-    // 3. 组合四（两项均关）：自动隐藏任务卡防空框，TLH 清空，抽屉同步反映状态
+    // 3. 组合四（两项均关）：自动关闭 tasks 模块并隐藏其内嵌子开关，TLH 清空
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
     const vNone = el(C, "view").innerHTML;
     ok(!vNone.includes('id="hmod-tasks"') && !vNone.includes('id="tlbox"') && !vNone.includes('data-job="'),
       "时间线与列表均关闭时应自动隐藏任务卡防空框");
-    ok(run(C, "!TLH && homeTlOpen() === false && homeTaskListOpen() === false"), "两关态 TLH 必须为空且偏好双 false");
+    ok(run(C, '!TLH && homeTlOpen() === false && homeTaskListOpen() === false && homePrefs().hidden.includes("tasks")'),
+      "两关态 TLH 必须为空、偏好双 false 且自动把 tasks 加入 hidden");
     has(vNone, "点击显示并定位到任务列表", "两子项全关时 KPI 悬停应提示点击显示并定位");
 
-    // 打开自定义抽屉：确认独立双开关与任务模块行「时间线与列表均已关」标注
+    // 打开自定义抽屉：tasks 模块处于关闭态，不渲染其内嵌子开关
     const dNone = drw(C, "#/home/custom");
-    clean(dNone, "#836 自定义总览抽屉两关态");
-    has(dNone, 'data-hcm="tl"', "抽屉应提供占用时间线开关");
-    has(dNone, 'data-hcm="task-list"', "抽屉应提供任务列表（在跑/等待）开关");
-    has(dNone, "时间线与列表均已关", "两子项全关且任务模块未隐藏时应在模块行给出提示");
-    ok(!dNone.includes('data-hcm="tl" checked') && !dNone.includes('data-hcm="task-list" checked'),
-      "两关态抽屉两个开关均应处于关闭状态");
+    clean(dNone, "#836/#1121 自定义总览抽屉两关态");
+    ok(!dNone.includes('data-hcm="tl"') && !dNone.includes('data-hcm="task-list"'),
+      "tasks 模块关闭时应隐藏其内嵌时间线/任务列表子开关");
 
-    // 4. 组合三（仅开任务列表、关闭时间线）：抽屉打开 task-list，实时预览仅渲染列表并跳过时间线 DOM/TLH
+    // 4. 组合三（仅开任务列表、关闭时间线）：开启 task-list 自动取消隐藏 tasks，仅渲染列表并跳过时间线 DOM/TLH
     run(C, 'homeCustomAct("task-list", {on: true})');
     const vListOnly = el(C, "view").innerHTML;
     has(vListOnly, 'id="hmod-tasks"', "仅列表态应渲染任务模块");
@@ -1755,11 +1794,13 @@ module.exports = function register(ctx) {
     has(vListOnly, '<div class="sub">等待</div>', "仅列表态应渲染等待中任务表");
     has(dispM(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "仅列表态显示菜单应为未勾选时间线");
     has(dispM(), 'class="pm-item on" role="menuitem" data-hact="tasklist-toggle"', "仅列表态显示菜单应为勾选列表");
-    has(el(C, "drwp").innerHTML, 'data-hcm="task-list" checked', "抽屉任务列表开关应同步为勾选");
+    has(el(C, "drwp").innerHTML, 'data-hcm="task-list" checked', "抽屉内嵌任务列表开关应同步为勾选");
+    ok(!el(C, "drwp").innerHTML.includes('data-hcm="tl" checked'), "抽屉内嵌时间线开关应保持未勾选");
 
-    // 5. KPI 点击恢复：两子项全关时点运行/等待 KPI 应经唯一 homeCustomAct("vis") 自动恢复两项并重新渲染 #hmod-tasks
+    // 5. KPI 点击恢复：在抽屉关掉最后一个子开关后自动关闭 tasks，再点运行/等待 KPI 经唯一 homeCustomAct("vis") 自动恢复
     run(C, 'homeCustomAct("task-list", {on: false})');
-    ok(!el(C, "view").innerHTML.includes('id="hmod-tasks"'), "再次两关后应隐藏任务卡");
+    ok(!el(C, "view").innerHTML.includes('id="hmod-tasks"') && run(C, 'homePrefs().hidden.includes("tasks")'),
+      "在抽屉关闭最后一个子开关后应自动关闭 tasks 模块");
     run(C, 'globalThis.__hcmVis836 = []; const _hcmOrig = homeCustomAct; homeCustomAct = (a, d) => { globalThis.__hcmVis836.push([a, d]); return _hcmOrig(a, d); };');
     const fakeKpi = {dataset: {hjump: "hmod-tasks"}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
     fire(C, "click", fakeKpi);
@@ -1767,31 +1808,23 @@ module.exports = function register(ctx) {
     ok(visCalls.length === 1 && visCalls[0][0] === "vis" && visCalls[0][1]?.id === "tasks" && visCalls[0][1]?.on === true,
       "KPI 恢复任务卡必须复用唯一 homeCustomAct(\"vis\", {id: \"tasks\", on: true})：" + JSON.stringify(visCalls));
     ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true") && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
-      "两子项全关时点击运行/等待 KPI 应自动恢复显示任务卡");
+      "桌面端重新打开 tasks 时应自动恢复双开防空框");
 
-    // 6. 模块联动：隐藏 tasks 后打开任一子开关应自动取消隐藏；或两关+隐藏后点开 tasks 模块应恢复两项
-    run(C, 'homeCustomAct("vis", {id: "tasks", on: false})');
-    ok(run(C, 'homePrefs().hidden.includes("tasks")'), "tasks 应进入 hidden");
-    run(C, 'homeCustomAct("task-list", {on: true})');
-    ok(!run(C, 'homePrefs().hidden.includes("tasks")') && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
-      "在抽屉开启任务列表开关时应自动取消 tasks 隐藏以实时预览");
-    run(C, 'saveHomePrefs({...homePrefs(), hidden: ["tasks"], tlOpen: false, taskListOpen: false}); render("keep")');
+    // 6. 手机端两关后重新打开 tasks 模块：仅恢复任务列表（tlOpen=false, taskListOpen=true），避免打开空卡也不误铺横屏时间线
+    C.innerWidth = 375;
+    run(C, 'homeCustomAct("task-list", {on: false})');
+    ok(run(C, 'homePrefs("m").hidden.includes("tasks")'), "手机端关闭列表且时间线默认关闭时应自动关闭 tasks 模块");
     run(C, 'homeCustomAct("vis", {id: "tasks", on: true})');
-    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true") && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
-      "重新打开 tasks 模块且两子项全关时应自动恢复双开防空框");
+    ok(run(C, '!homePrefs("m").hidden.includes("tasks") && homePrefs("m").tlOpen === false && homePrefs("m").taskListOpen === true'),
+      "手机端重新打开 tasks 模块应恢复合理可用项（tlOpen=false, taskListOpen=true）");
+    C.innerWidth = 1200;
 
-    // 7. 3 档预设与「恢复本端默认」均同步覆盖 taskListOpen
+    // 7. 恢复本端默认同步覆盖 taskListOpen 与 tlOpen
     run(C, 'homeCustomAct("task-list", {on: false})');
-    ok(run(C, 'matchHomePreset(homePrefs()) === ""'), "关闭任务列表后不应再命中默认预设");
-    run(C, 'homeCustomAct("preset", {id: "ops"})');
-    ok(run(C, 'homePrefs().taskListOpen === true && homePrefs().tlOpen === true'), "全局运维预设应同步恢复 taskListOpen=true");
-    run(C, 'homeCustomAct("task-list", {on: false})');
-    run(C, 'homeCustomAct("preset", {id: "minimal"})');
-    ok(run(C, 'homePrefs().taskListOpen === true && homePrefs().tlOpen === false'), "极简盯屏预设应同步恢复 taskListOpen=true 且 tlOpen=false");
-    run(C, 'homeCustomAct("task-list", {on: false})');
+    ok(run(C, '!isDefaultHomePrefs(homePrefs())'), "关闭任务列表后不应再命中默认布局");
     run(C, 'homeCustomAct("reset")');
     ok(run(C, 'isDefaultHomePrefs(homePrefs()) && homePrefs().taskListOpen === true && homePrefs().tlOpen === true'),
-      "恢复本端默认应同步恢复 taskListOpen=true");
+      "恢复本端默认应同步恢复桌面默认 tlOpen=true 与 taskListOpen=true");
 
     // 8. 向后兼容缺 taskListOpen 的存量 localStorage，且 PC/手机端按 860px 断点独立保存
     run(C, 'ST.set(homePrefsKey("d"), {v: 1, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: false});');
@@ -1809,6 +1842,32 @@ module.exports = function register(ctx) {
     has(hostHtml, 'id="tlbox"', "主机详情页不受总览 tlOpen=false 影响，应始终展示时间线");
     has(hostHtml, 'data-job="', "主机详情页不受总览 taskListOpen=false 影响，应始终展示任务列表");
     ok(!hostHtml.includes('data-hact="tasklist-toggle"'), "主机详情页不应渲染总览专属收起列表按钮");
+  });
+
+  t("overview", "#1121 手机端总览「项目与调度」高密度排版：防断字、压缩竞争期份额条与紧凑 2 行结构（调度菜单同行右对齐）", () => {
+    const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.css"), "utf8");
+    // 1. 「全部项目 →」加 .nw 与 .prow-rule a { white-space: nowrap } 杜绝断字
+    ok(/\.prow-rule\s+a\s*\{[^}]*white-space:\s*nowrap/.test(ovCss), ".prow-rule a 须声明 white-space: nowrap 杜绝「全部项目 →」断字");
+    const S = clone(OV);
+    S.sched.projects.push({id: "other-p", person: "李四", pk: "k2", pw: 1, w: 1, use: 10, puse: 10, cards: 1, queued: 0, waiting: 0});
+    const C = accCtx(S, ADMIN_ME, "#/");
+    const card = run(C, "projectsSchedCard()");
+    clean(card, "#1121 项目与调度融合卡");
+    has(card, '<a class="nw" href="#/pool">全部项目 →</a>', "副标题「全部项目 →」链接须带 .nw 防止窄屏断字");
+
+    // 2. 项目行采用 .prow-top（左 .prow-hd + 右 .prow-side）+ .prow-bot（左 .prow-meta + 右 .prow-share）紧凑 2 行结构
+    has(card, '<div class="prow-top"><div class="prow-hd">', "项目行首行应为 .prow-top 包裹标题与操作");
+    has(card, '</div><div class="prow-side"><div class="prow-ctl">', "调度菜单 .prow-side 须与标题同处 .prow-top 同行右对齐");
+    has(card, '<div class="prow-bot"><div class="prow-meta">', "项目行次行应为 .prow-bot 紧凑排布状态胶囊与份额条");
+    has(card, '<span class="sm mut nw dsk">名下份额</span>', "窄屏隐藏「名下份额」前缀标签以压缩高度，桌面保留并保留 tooltip");
+    ok(!card.includes('class="prow-main"'), "旧 4 行竖排结构 .prow-main 应已清理");
+
+    // 3. 窄屏 CSS：.prow-top 不折行、.prow-side flex-shrink: 0 绝不独占整行、压缩 .my-cshare 内边距与进度条宽度
+    const mobCss = ovCss.slice(ovCss.indexOf("@media (max-width: 860px)"));
+    ok(/\.prow-hd\s*\{[^}]*flex-wrap:\s*nowrap/.test(mobCss), "窄屏 .prow-hd 须 nowrap 防长名顶破首行");
+    ok(/\.prow-side\s*\{[^}]*flex-shrink:\s*0/.test(mobCss), "窄屏 .prow-side 须 flex-shrink: 0 保持与标题同行右对齐");
+    ok(!/\.prow\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(mobCss), "窄屏不得再将 .prow 改为单列网格让调度按钮独占整行");
+    ok(/\.my-cshare\s*\{[^}]*padding:\s*5px\s+8px/.test(mobCss), "窄屏须收紧「我的竞争期份额」卡内边距");
   });
 
   t("overview", "#859 算力池页与总览页统一 6 列排队表：池级去重、管理员/普通用户双视角、匿名他人排队零泄露、默认前 8 条折叠展开", () => {
