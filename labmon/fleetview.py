@@ -13,6 +13,7 @@ from . import caps as CAP
 from . import disk as DK
 from . import fleet as F
 from . import fleetboot as FB
+from . import fleetgrab as FG
 from . import fleetops as FO
 from . import lease as LS
 from . import users as U
@@ -164,9 +165,11 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         return None
     t = time.time() if t is None else t
     sts, busy, accs = F._load_state(), FO.busy(), F.accs()
-    boots = FO.boot()
+    boots, plat = FO.boot(), FO.platform_state()
+    grab_state = FG.load_state(strict=False)
     hf = hosts_file()
-    hosts_raw = [dict(h) for h in (_read_toml(hf).get("hosts") or [])] if hf.exists() else []
+    raw_toml = _read_toml(hf) if hf.exists() else {}
+    hosts_raw = [dict(h) for h in (raw_toml.get("hosts") or []) if isinstance(h, dict)]
     links = U.people_of()
     relaunch_map = load_json(state_dir() / "relaunch.json", {})
     if not isinstance(relaunch_map, dict):
@@ -208,16 +211,27 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                fallback_sample=st.get("sample"),
                                fallback_host=snap_e)
         fault = FO.host_fault(s["id"], faults)
-        servers.append({**({"platform_fault": fault} if fault else {}), **{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
+        state_val = b_state if use_wp else smp["state"] if live else "down" if st.get("down") else smp.get("state")
+        down_val = None if live else st.get("down")
+        since_val = None if live else st.get("since")
+        plat_stopped = FO.is_platform_stopped(s["id"], state=state_val, down=down_val, since=since_val, fault=fault, plat=plat, boots=boots)
+        removable = bool(plat_stopped and not FO.drop_pending(boots.get(s["id"]))
+                         and FO.can_remove_stopped(s, raw_toml=raw_toml, raw_hosts=hosts_raw,
+                                                   fleet_sts=sts, hosts_by_id=snap, plat=plat, boots=boots,
+                                                   grab_state=grab_state)[0])
+        servers.append({**({"platform_fault": fault} if fault else {}),
+                        **({"platform_stopped": True} if plat_stopped else {}),
+                        **({"can_remove": True} if removable else {}),
+                        **{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         **({"promoted": True} if is_hosted else {}),
                         **({"host_id": hid} if is_hosted and hid != s["id"] else {}),
                         "gpus": g_cnt,
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
-                        "down": None if live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if live else st.get("since"),
+                        "down": down_val, "fails": 0 if live else st.get("fails", 0), "since": since_val,
                         "started": started,
                         "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0],   # lease_cut：借用最晚截止到它（借来用的表单提示）
                         "last_job": st.get("last_job"),
-                        "state": b_state if use_wp else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
+                        "state": state_val,
                         **({"work": b_work} if use_wp else {}),
                         "sample": smp or None,
                         # 本地盘开机以来的新写入（#149）：借用中或升格入池常驻优先取快照 worker 侧 lw（与 fleetops._lw 对齐，#316、#907），回退探针记录
@@ -240,9 +254,12 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                 boot_rec=boots.get(x["id"]),
                                 host=snap_e if fresh else None,
                                 fallback_host=snap_e)
-        mine.append({**x, "gpus": mg_cnt, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
+        m_stopped = FO.is_platform_stopped(x["id"], state=x.get("state"), down=x.get("down"),
+                                           since=x.get("since"), fault=x.get("platform_fault"), plat=plat, boots=boots)
+        mine.append({**x, **({"platform_stopped": True} if m_stopped else {}),
+                     "gpus": mg_cnt, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
-    q_all = FB.quota_usage(cfg, hosts=hosts, sts=sts, boots=boots, servers=servers, mine_rows=mine)
+    q_all = FB.quota_usage(cfg, hosts=hosts, sts=sts, boots=boots, servers=servers, mine_rows=mine, plat=plat)
     quota = {k: v for k, v in q_all.items() if k != "by_id"}
     unknown = [{"id": x["id"], "holder": x["holder"], **w} for x in servers for w in (x["sample"] or {}).get("work", []) if w["kind"] == "unknown"]
     holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k} | set(v)),

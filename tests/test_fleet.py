@@ -429,8 +429,8 @@ class TickTest(SmallTest):
         self.assertEqual((a["state"], b["state"]), ("keepalive", "job"))
         self.assertEqual(b["sample"]["work"][0]["owner"], "BB")     # 路径对不上人：算使用人
         self.assertNotIn("owner", a["sample"]["work"][0])            # 保活不归人
-        self.assertEqual(v["quota"], {"private": 1, "private_servers": 1, "private_max": 4,
-                                      "public": 1, "public_servers": 1, "public_max": 2, "private_pools": ["P"]})
+        self.assertEqual(v["quota"], {"private": 1, "private_servers": 1, "private_stopped": 0, "private_max": 4,
+                                      "public": 1, "public_servers": 1, "public_stopped": 0, "public_max": 2, "private_pools": ["P"]})
         self.assertEqual((a["gpus"], b["gpus"]), (1, 1))
         self.assertEqual(len(a["strip"]), 168)
         self.assertEqual(a["strip"][-1][0], "keepalive")
@@ -2655,8 +2655,8 @@ class FleetGpuQuotaTest(SmallTest):
         F.tick(T0, lambda s, scan=None: (self._raw_ngpu(4), None), c4, force="s4")
         v4 = FV.view([], T0, c4)
         self.assertEqual(v4["servers"][0]["gpus"], 4)
-        self.assertEqual(v4["quota"], {"private": 4, "private_servers": 1, "private_max": 4,
-                                       "public": 0, "public_servers": 0, "public_max": 2, "private_pools": ["P"]})
+        self.assertEqual(v4["quota"], {"private": 4, "private_servers": 1, "private_stopped": 0, "private_max": 4,
+                                       "public": 0, "public_servers": 0, "public_stopped": 0, "public_max": 2, "private_pools": ["P"]})
 
     def test_offline_boot_fallback(self):
         # 2) 离线/尚未探到时回退 boot.json 中 clone 的 allocatedQuantity 汇总（含多 role 汇总、boot.gpu 二级回退与缺省 1）

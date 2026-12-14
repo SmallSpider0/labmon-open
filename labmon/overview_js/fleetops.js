@@ -158,6 +158,23 @@ async function fopPlatformFaultSave(body) {
     pop.err = e.message || String(e);
   }
 }
+async function fopRemoveStopped(id) {
+  const pop = POP;
+  if (!pop || pop.k !== "rmstopped" || pop.busy) return;
+  pop.busy = true; pop.err = null;
+  render(false);
+  try {
+    OPS = await fleetPost("remove", {id});
+    if (POP === pop) popClose();
+    if (D.fleet?.servers) D.fleet = {...D.fleet, servers: D.fleet.servers.filter(s => s.id !== id)};
+    if (route().drw?.k === "srv" && route().drw?.id === id) closeDrw();
+    render(false);
+    await collectNow(true);
+  } catch (e) {
+    if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); }
+    else FERR = e.message || String(e);
+  }
+}
 async function fopAct(act, body) {
   FERR = null;
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
@@ -195,6 +212,8 @@ async function fopAct(act, body) {
     }
     else if (act === "platform-fault-pop") popToggle(act, body.ids[0]);
     else if (act === "platform-fault-save") await fopPlatformFaultSave(body);
+    else if (act === "rmstopped-pick") popToggle("rmstopped", `${body?.place || "drw"}:${body?.ids?.[0] || ""}`, {busy: false, err: null});
+    else if (act === "rmstopped-go") await fopRemoveStopped(body?.ids?.[0] || "");
     else if (act === "skiprecover") {
       OPS = await fleetPost("skip_recover", {id: body.ids[0], skip: body.kind === "1"});
     }
@@ -331,22 +350,58 @@ function platformFaultBtn(x) {
   const go = `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP.busy ? "disabled" : ""}>${title}</button>`;
   return popConfirm(btn, true, `<div>${why}</div>${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`, go, false);
 }
+const canRemoveStopped = x => !!(canOps() && x && !x.mine && x.can_remove);
+function removeStoppedPop(x, where = "drw") {
+  if (!canRemoveStopped(x)) return "";
+  const id = esc(x.id), key = `${where}:${x.id}`, open = popIs("rmstopped", key);
+  const dis = fops().op?.active ? "disabled" : "";
+  const mini = where === "al" ? " mini-btn" : "";
+  const btn = `<button type="button" class="btn danger${mini}" data-fop="rmstopped-pick" data-id="${id}" data-place="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线")}>${where === "al" ? "" : icon("x")}移除登记</button>`;
+  if (!open) return popConfirm(btn, false);
+  const body = `<b>移除 ${esc(x.holder)}（${id}）的登记？</b>`
+    + `<div class="rn-note">仅删除 <code>hosts.toml</code> 中的服务器登记与失联卡片，不向平台发停机请求；保留 <code>boot.json</code> 开机模板与历史用量曲线，之后可在对应资源池点「+ 开新的」重新开机。</div>`
+    + (POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+  const go = `<button type="button" class="btn pri dz" data-fop="rmstopped-go" data-id="${id}" ${POP.busy || fops().op?.active ? "disabled" : ""}>${POP.busy ? "移除中…" : "确认移除登记"}</button>`;
+  return popConfirm(btn, true, body, go, false);
+}
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
+// 与后端 fleetops._is_submit_hard_tripped 同源的硬熔断判定（唯一实现，#1102）：
+// 优先使用后端下发的 hard_tripped；离线或旧快照缺该字段时按同一保守口径判定（含缺 submit_sent 的旧格式 ok=false）。
+const RECOVER_HARD_PHASES = new Set(["submitting", "submitted", "uncertain", "restoring", "succeeded"]);
+function isRecoverHardTripped(tr) {
+  if (!tr || typeof tr !== "object") return false;
+  if (typeof tr.hard_tripped === "boolean") return tr.hard_tripped;
+  if (tr.submit_sent === true) return true;
+  if (RECOVER_HARD_PHASES.has(tr.phase)) return true;
+  if (tr.ok == null && tr.submit_sent !== false) return true;
+  if (!Object.prototype.hasOwnProperty.call(tr, "submit_sent") && tr.ok === false) return true;
+  return false;
+}
 function autoRecoverStatusText(x) {
   if (!x) return "";
   const rec = fops().auto_recover || {}, id = x.id, now = D.generated || 0;
   const rt = rec.retry?.[id], tr = rec.tried?.[id], cd = rec.cooldown?.[id];
+  const skipped = !!skipRecoverInfo(x), hardTripped = isRecoverHardTripped(tr);
+  // 已手动设「不自动拉起」，或平台已停且全局未开自动拉起时，隐藏过期提交前失败/退避/冷却提示；
+  // 严格保留与后端 _is_submit_hard_tripped 同口径的硬熔断提醒（含旧格式缺 submit_sent 的 ok=false 记录，#1102）
+  if (skipped || (x.platform_stopped && !rec.enabled)) {
+    if (hardTripped) {
+      if (tr.ok === false) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+      if (tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
+    }
+    return "";
+  }
   if (rt) {
     const nextTxt = rt.next_at && rt.next_at > now ? `，约 ${tsHM(rt.next_at)} 复查` : "";
     if (rt.kind === "pool_full") return `公用池暂满，自动候补中（第 ${rt.pool_attempts || 1}/6 次${nextTxt}）`;
     return `提交前检查暂未成功，第 ${rt.attempts || 1}/3 次退避重试${nextTxt}`;
   }
   if (tr && tr.ok === false) {
-    if (tr.submit_sent) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+    if (hardTripped) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
     return `自动拉起已停止：${tr.err || "需人工核对"}`;
   }
-  if (tr && tr.submit_sent && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
+  if (tr && hardTripped && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
   if (cd && cd.until > now && cd.reason && (x.down || x.platform_fault)) {
     const left = Math.max(1, Math.round((cd.until - now) / 60));
     return `${cd.reason}（约 ${left} 分钟后复检）`;

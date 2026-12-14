@@ -258,12 +258,14 @@ def _alive(pid: object) -> bool:
 
 
 def _live(st: dict) -> bool:
-    """记录的进程还在，本进程的操作还需有正在启动或存活的同名线程。
+    """记录的进程还在，本进程的操作还需有正在启动或存活的同名线程（同步占位 sync_op 以 _platform_busy 判活）。
     线程在收尾里再出错退出了（没来得及把 active 清掉），不算在做，否则 op.json 永远“正在操作”。"""
     if not _alive(st.get("pid")):
         return False
     if int(st["pid"]) != os.getpid():
         return True
+    if st.get("sync_op"):
+        return _platform_busy()
     name = f"fleet-{st.get('kind')}"
     with LOCK:
         if any(t.name == name for t in _STARTING):
@@ -1156,10 +1158,13 @@ def _job_active(j: dict) -> bool:
 SYNC_GRACE_S = 300               # 平台核对时刻允许早于 link_step 首次连不上时刻这么多秒（作业刚停用户就点核对、看板随后首次探失败）
 
 
-def job_stopped(sid: str, *, after: float | None = None, down_since: float | None = None, plat: dict | None = None) -> tuple[bool, float | None]:
+def job_stopped(sid: str, *, after: float | None = None, down_since: float | None = None,
+                plat: dict | None = None, boots: dict | None = None,
+                require_evidence: bool = False) -> tuple[bool, float | None]:
     """最近一次与平台核对（platform.json）是否确认 sid 的作业不在运行（不含端口映射不对）。
     after：至少在这个时刻之后核对过（借用取 borrow_since）；down_since：本次掉线首次连不上的时刻（核对不早于它前 SYNC_GRACE_S 秒）。
-    若 stopped_evidence 绑定了旧 job_id 而 boot.json 已换为新 job_id，视作旧停机证据已失效。
+    若 stopped_evidence 显式 identity_ok 为假，或绑定了旧 job_id 而 boot.json 已换为新 job_id（或核对后 boot.json 已写入新 job_id），视作旧停机证据已失效。
+    require_evidence=True 时要求存在 stopped_evidence 且 identity_ok 为真（移除登记防误删门禁）。
     返回 (是否确认不在运行, 核对时刻)。"""
     plat = platform_state() if plat is None else plat
     pt = plat.get("t")
@@ -1170,11 +1175,152 @@ def job_stopped(sid: str, *, after: float | None = None, down_since: float | Non
     if down_since is not None and pt < down_since - SYNC_GRACE_S:
         return False, None
     ev = (plat.get("stopped_evidence") or {}).get(sid)
+    if require_evidence:
+        if not isinstance(ev, dict) or not ev.get("identity_ok"):
+            return False, None
+    elif isinstance(ev, dict) and ev.get("identity_ok") is False:
+        return False, None
+    b_rec = (boot() if boots is None else boots).get(sid) or {}
+    cur_jid = P.job_id({"id": b_rec.get("job_id")})
     if isinstance(ev, dict) and ev.get("job_id") not in (None, ""):
-        cur_jid = P.job_id({"id": (boot().get(sid) or {}).get("job_id")})
         if cur_jid is not None and cur_jid != str(ev["job_id"]):
             return False, None
+    elif cur_jid is not None:
+        ev_t = ev.get("confirmed_at") if isinstance(ev, dict) and ev.get("confirmed_at") else pt
+        if (b_rec.get("t") or 0) > ev_t:
+            return False, None
     return True, pt
+
+
+def is_platform_stopped(sid: str, *, state: str | None = None, down: Any = None,
+                        since: float | None = None, fault: Any = None,
+                        plat: dict | None = None, boots: dict | None = None) -> bool:
+    """判定一台服务器是否处于「掉线且平台核对已确认停机」状态的唯一实现（fleetview.view / fleetboot.quota_usage 共用，#1102）。"""
+    if fault or (state != "down" and not down):
+        return False
+    return job_stopped(sid, down_since=since, plat=plat, boots=boots)[0]
+
+
+def _pooled_host_ids(raw_toml: dict | None) -> set[str]:
+    """从原始 hosts.toml 提取所有算力池成员主机 ID（含配置异常时的安全回退）。"""
+    raw = raw_toml or {}
+    try:
+        pm = C.pools(raw)
+    except C.ConfigError:
+        raw_pools = cast(dict, raw.get("pools")) if isinstance(raw.get("pools"), dict) else {}
+        pm = {
+            str(pid): {"hosts": [str(x) for x in pval["hosts"]]}
+            for pid, pval in raw_pools.items()
+            if isinstance(pval, dict) and isinstance(pval.get("hosts"), list)
+        }
+    return {hid for pcfg in pm.values() for hid in pcfg.get("hosts") or ()}
+
+
+def can_remove_stopped(s: dict, *, raw_toml: dict | None = None, raw_hosts: list[dict] | None = None,
+                       fleet_sts: dict | None = None, hosts_by_id: dict[str, dict] | None = None,
+                       plat: dict | None = None, boots: dict | None = None,
+                       grab_state: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+    """判断已登记的组内服务器是否满足一键「移除登记」的全部前置条件（唯一实现，#1102）：
+    1) 非自用主机、非托管常驻/非算力池成员、非借用中且非归还中、无活跃/待善后自动抢卡任务；
+    2) 当前掉线（未连通、worker 非新鲜在线）；
+    3) 具备有效平台停机核对证据（job_stopped(..., require_evidence=True)）。
+    返回 (是否可移除, 不可移除原因)。"""
+    from . import borrow as B
+    sid = str(s.get("id") or "")
+    if not sid:
+        return False, "缺少服务器 ID"
+    if s.get("mine"):
+        return False, "自用主机请用「关机」标成已归还，不支持直接移除登记"
+    if F.borrowed(s) or B.is_returning(sid):
+        return False, f"{sid} 正处于借用或归还中，请先完成归还再移除登记"
+    gt = FG.grab_active_for(sid, state=grab_state)
+    if gt is not None:
+        return False, f"{sid} 有进行中或待善后的自动抢卡任务（{gt.get('id')}），请先取消或处理该任务再移除登记"
+    if raw_toml is None:
+        hf = C.hosts_file()
+        raw_toml = C._read_toml(hf) if hf.exists() else {}
+    if raw_hosts is None:
+        raw_hosts = [dict(h) for h in (raw_toml.get("hosts") or []) if isinstance(h, dict)]
+    if C.is_fleet_worker_managed(s, raw_hosts) or C.member_manage_state(s, raw_hosts).get("hosted"):
+        return False, f"{sid} 已登记为常驻主机 [[hosts]]：请先移出算力池并撤回常驻登记，再移除"
+    hid = C.fleet_host_id(s, raw_hosts)
+    pooled = _pooled_host_ids(raw_toml)
+    if sid in pooled or (hid and hid in pooled):
+        return False, f"{sid} 仍在算力池中：请先移出算力池再移除登记"
+    sts_map = F._load_state() if fleet_sts is None else fleet_sts
+    if hosts_by_id is None:
+        hosts_by_id = {e["id"]: e for e in (snapshot() or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+    snap_e = hosts_by_id.get(hid) or hosts_by_id.get(sid)
+    if snap_e and F.worker_fresh(snap_e):
+        return False, f"{sid} 当前在线（worker 有新鲜状态），不能直接移除登记"
+    fst = sts_map.get(sid) or {}
+    online, _, since = _host_down_info(s, hosts_by_id, sts_map)
+    if online:
+        return False, f"{sid} 当前在线，请先确认后再操作"
+    if not fst.get("down"):
+        return False, f"{sid} 当前并非掉线状态，请先探测确认后再操作"
+    if host_fault(sid):
+        return False, f"{sid} 当前标为平台故障待修，请先解除并核对后再移除登记"
+    ok_stopped, _ = job_stopped(sid, down_since=since, plat=plat, boots=boots, require_evidence=True)
+    if not ok_stopped:
+        return False, f"{sid} 缺少有效的平台停机核对证据（或已被新作业覆盖），请先点「与平台核对」确认"
+    return True, None
+
+
+def remove_stopped_server(sid: str, *, cfg: dict | None = None, hosts: list[dict] | None = None,
+                          account: str | None = None, t: float | None = None) -> dict:
+    """一键移除已确认平台停机的组内服务器登记（唯一实现，#1102）：
+    - 校验主服务租约，通过 _platform_slot() 与 op.json 原子占位（sync_op）互斥保护，杜绝与 recover/平台操作交错；
+    - 占位后复核 can_remove_stopped（含活跃自动抢卡任务拦截）并复用唯一删登记链路 _drop（保留 boot.json 开机模板与历史曲线，删除 hosts.toml 块，清理 auto_renew/auto_recover/renew/platform.stopped/issues）；
+    - 不向 SCM 平台发送额外停机请求，写审计事件后返回最新 fleetops.view。"""
+    LS.need("移除已停机服务器登记")
+    sid = str(sid or "").strip()
+    if not sid:
+        raise P.PlatformError("要指定要移除登记的服务器 ID")
+    hosts_by_id = ({e["id"]: e for e in hosts if isinstance(e, dict) and e.get("id")}
+                   if hosts is not None else None)
+    now = time.time() if t is None else t
+    s: dict[str, Any] | None = None
+    with _platform_slot() as claimed:
+        if not claimed:
+            raise TransientBusyError("正在操作或续登平台，请稍候重试")
+        if op().get("active"):
+            raise P.PlatformError("正在做平台操作，等它做完再移除登记")
+
+        def _claim_op(st: dict[str, Any]) -> dict[str, Any]:
+            if st.get("active") and _live(st):
+                raise P.PlatformError("正在做平台操作，等它做完再移除登记")
+            if DP.restarting():
+                raise P.PlatformError("看板服务马上要重启（刚部署了新代码），等它起来再试")
+            prev = json.loads(json.dumps(st))
+            st.clear()
+            st.update(active=True, kind="remove", pid=os.getpid(), ids=[sid], sync_op=True, t0=round(now))
+            return prev
+
+        prev_op = F.edit_state("op.json", _claim_op)
+        try:
+            cur_cfg = cfg if cfg is not None else F.conf()
+            if not cur_cfg:
+                raise P.PlatformError("主机清单里没有 [fleet] 段")
+            s = next((x for x in cur_cfg.get("servers") or [] if x["id"] == sid), None)
+            if s is None:
+                if any(x["id"] == sid for x in FB.mine(cur_cfg, hosts or [])):
+                    raise P.PlatformError("自用主机请用「关机」标成已归还，不支持直接移除登记")
+                raise P.PlatformError(f"组内服务器里没有 {sid}")
+            ok_rm, why = can_remove_stopped(s, hosts_by_id=hosts_by_id)
+            if not ok_rm:
+                raise P.PlatformError(why or f"{sid} 不满足移除登记条件")
+            _drop({"remove": C.remove_fleet_server}, s, {"t": round(now), "holder": s["holder"], "reason": "platform_stopped"})
+        finally:
+            def _release_op(st: dict[str, Any]) -> None:
+                if st.get("sync_op") and st.get("pid") == os.getpid():
+                    st.clear()
+                    st.update(prev_op)
+            F.edit_state("op.json", _release_op)
+    assert s is not None
+    F._event("fleet_off", sid, f"{s['holder']}（{sid}）已确认平台停机，移除登记（保留开机模板与历史曲线）", now, account or s["holder"])
+    _trigger_wake()
+    return view(F.conf())
 
 
 def _clear_stopped(sid: str) -> None:
@@ -5185,6 +5331,13 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
         sk = d.setdefault("skip", {})
         if skip:
             sk[sid] = {"by": account, "t": now}
+            # 手动关闭自动拉起时同步清理过期提交前失败/候补/冷却记录（严格保留 submit_sent 硬熔断，#1102）
+            tr = (d.get("tried") or {}).get(sid)
+            if isinstance(tr, dict) and not _is_submit_hard_tripped(tr):
+                d["tried"].pop(sid, None)
+            for k in ("retry", "cooldown", "wake", "checked"):
+                if isinstance(d.get(k), dict):
+                    d[k].pop(sid, None)
         else:
             sk.pop(sid, None)
     F.edit_state("auto_recover.json", f)
@@ -7114,9 +7267,13 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                   "ignore_mine_lw": bool((cfg or {}).get("auto_renew_ignore_mine_lw")),
                   "skip": ar["skip"], "tried": ar["tried"], "grace_stop": ar["grace_stop"], "blocked": blocked}
     rec = auto_recover_state()
+    tried_view = {
+        sid: ({**tr, "hard_tripped": _is_submit_hard_tripped(tr)} if isinstance(tr, dict) else tr)
+        for sid, tr in rec["tried"].items()
+    }
     auto_recover = {"enabled": bool((cfg or {}).get("auto_recover")), "down_min": (cfg or {}).get("auto_recover_min", 3),
                     "cool_min": (cfg or {}).get("auto_recover_cool_min", 30), "fault_recheck_s": FAULT_RECHECK_S,
-                    "skip": rec["skip"], "tried": rec["tried"], "retry": rec["retry"], "cooldown": rec["cooldown"]}
+                    "skip": rec["skip"], "tried": tried_view, "retry": rec["retry"], "cooldown": rec["cooldown"]}
     return {"t": round(now, 1), "boot": b, "platform": platform_state() or None, "op": cur_op, "session": sess, "names": OP_NAMES,
             "guard": F.guard_conf(cfg), "auto_relogin": auto_relogin, "auto_renew": auto_renew, "auto_recover": auto_recover,
             "people": FB.people(cfg) if cfg else {}, "defaults": FB.defaults(), "pools": pools, "pools_t": info.get("t"), "volumes": info.get("volumes"),

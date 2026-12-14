@@ -217,7 +217,7 @@ module.exports = function register(ctx) {
     const me = card("ME"), ow = card("OWNER");
     has(me, "实验 88%"); has(me, "+1 台"); has(page(O, "#/people/ME"), "借 OWNER · 15105"); has(me, "借 OWNER 的 15105 16 小时");
     has(ow, "借出 16 小时（35%）"); has(ow, "借给 ME 16 小时（15105）"); ok(!ow.includes("实验时利用率"), "借出不算进主人的利用率");
-    has(page(O, "#/hosts/scm"), "fc-hs", "卡片墙"); ok((page(O, "#/hosts/scm").match(/class="fc-hs"/g) || []).length === 6, "自用主机的卡也有逐小时条（关机的那台没有）");
+    has(page(O, "#/hosts/scm"), "fc-hs", "卡片墙"); ok((page(O, "#/hosts/scm").match(/class="fc-hs"/g) || []).length === 7, "自用主机的卡也有逐小时条（关机的那台没有）");
     const sa = page(O, "#/hosts/scm/srv/srv-a"); has(sa, "近 7 天"); has(sa, "近 30 天");
     has(run(O, 'hourStrip(D.fleet.servers[0], true)'), "借给 ME");
     const hsCard = run(O, 'hourStrip(D.fleet.servers[0], false)');
@@ -291,7 +291,7 @@ module.exports = function register(ctx) {
     // 人员抽屉里的那一行与抽屉标题同一句池类型（fKind）：以前写成“自用 srv-a 专用”
     const pm = page(O, "#/people/ME"), r0 = pm.indexOf('class="drow" data-drw="#/hosts/scm/srv/srv-a"'), row = pm.slice(r0, pm.indexOf("</div>", r0));
     ok(r0 >= 0, "人员抽屉里没有 srv-a 那一行"); has(row, "自用"); ok(!row.includes("专用"), "人员抽屉把自用主机写成专用：" + row);
-    ok(run(O, "D.fleet.servers.concat(D.fleet.mine).map(fKind).join()") === "公用,公用,公用,专用,公用,自用");
+    ok(run(O, "D.fleet.servers.concat(D.fleet.mine).map(fKind).join()") === "公用,公用,公用,专用,公用,公用,自用");
     // 掉线的自用主机：红点、提醒条有它（以前 fleetAlerts 只看组内服务器）；租期快到的也提醒
     const dn = run(O, `(() => { const m = D.fleet.mine[0], o = {...m}; Object.assign(m, {state: "down", down: "连不上", since: ${NOW - 600}, sample: null, lease_end: ${NOW + 3 * H}});
       const r = [fDot(m), fleetAlerts().filter(a => a.startsWith("ME（srv-a）")), fleetDue().map(x => x.id)]; Object.assign(m, o); return r; })()`);
@@ -1781,6 +1781,84 @@ module.exports = function register(ctx) {
     clean(hNo, "#662 无内存数据");
     has(hNo, "暂无内存数据", "没有内存数据时内存行写暂无");
     ok(!hNo.includes('<span class="prc-cpu-lbl">内存</span>'), "没有内存数据时机架卡不画内存栏");
+  });
+
+  ta("overview", "#1102 平台已停状态标识、池配额不假满、一键移除登记与清理过期拉起报错", async () => {
+    // 1. 默认合成快照含已停组内机 srv-i：卡片标「平台已停」、池头注「不含已停 1 台」、告警条与抽屉均提供「移除登记」
+    const calls = [];
+    const mkFetch = () => (u, opt) => {
+      if (u === "fleet/op/remove") {
+        const b = JSON.parse(opt.body);
+        calls.push([u, b]);
+        return Promise.resolve({ok: true, json: async () => ({
+          ...OV.fleet.ops, t: NOW + 10,
+          platform: {...OV.fleet.ops.platform, stopped: [], stopped_evidence: {}, issues: ["PERSON4 的作业在平台上找不到"]},
+        })});
+      }
+      return Promise.resolve({ok: true, json: async () => ({})});
+    };
+    const A = mkCtx(ovSrc, OV, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    run(A, 'collectNow = async () => { render(false); };');
+    const hScm = page(A, "#/hosts/scm");
+    clean(hScm, "#1102 scm page");
+    has(hScm, ">平台已停</span>", "已停机卡片应展示「平台已停」标签");
+    has(hScm, "不含已停 1 台", "池分组标题应注明不含已停台数");
+    has(hScm, 'data-fop="rmstopped-pick" data-id="srv-i" data-place="al"', "告警条应提供「移除登记」按钮");
+    ok(!run(A, 'fleetAlerts().some(m => m.includes("srv-i") && m.includes("掉线"))'), "已确认平台停机不重复报普通掉线告警");
+
+    // 2. 详情抽屉提供「移除登记」而非逼点「关机」，点确认后调用 POST fleet/op/remove 并立即移除卡片关闭抽屉
+    const hDrw = drw(A, "#/hosts/scm/srv/srv-i");
+    clean(hDrw, "#1102 srv-i drawer");
+    has(hDrw, 'data-fop="rmstopped-pick" data-id="srv-i" data-place="drw"', "详情抽屉应显示「移除登记」按钮");
+    ok(!hDrw.includes('data-fop="offpick" data-id="srv-i"'), "可移除的已停机抽屉不逼用户点「关机」");
+    await run(A, 'fopAct("rmstopped-pick", {ids: ["srv-i"], place: "drw"})');
+    const hPop = el(A, "drwp").innerHTML;
+    has(hPop, "确认移除登记");
+    has(hPop, "开机模板");
+    has(hPop, "历史用量曲线");
+    await run(A, 'fopAct("rmstopped-go", {ids: ["srv-i"]})');
+    ok(calls.some(([u, b]) => u === "fleet/op/remove" && b?.id === "srv-i"), "应提交 POST fleet/op/remove");
+    ok(!run(A, 'D.fleet.servers.some(s => s.id === "srv-i")'), "移除后 srv-i 应立即从视图消失");
+    ok(!run(A, "DKEY"), "移除当前查看的服务器后应自动收起抽屉");
+
+    // 3. 公用池上限 2 卡、1 台在跑 + 2 台已停 -> 不应误标「已满」，「+ 开新的」可用
+    const OV_Q = structuredClone(OV);
+    OV_Q.fleet.quota = {...OV.fleet.quota, public: 1, public_servers: 1, public_stopped: 2, public_max: 2};
+    const AQ = accCtx(OV_Q, ADMIN_ME, "#/hosts/scm");
+    const hQ = page(AQ, "#/hosts/scm");
+    has(hQ, "公用池已占 1 / 2 卡（1 台，全组，不含已停 2 台）");
+    has(hQ, "还能开 1 卡；端口自动挑", "公用池因排除已停旧登记应可继续开新");
+
+    // 4. 非管理员与无 ops 公网管理员不得看到「移除登记」
+    const PUB = accCtx(OV, {...ADMIN_ME, ops: false, entry: "public"}, "#/hosts/scm");
+    ok(!page(PUB, "#/hosts/scm").includes("rmstopped-pick"), "无 ops 许可管理员不得看到「移除登记」");
+    ok(!drw(PUB, "#/hosts/scm/srv/srv-i").includes("rmstopped-pick"), "无 ops 许可管理员抽屉不得看到「移除登记」");
+
+    // 5. 自动拉起过期报错清理：手动 skip 或「平台已停且未开自动拉起」隐藏提交前失败，
+    // 但与后端 _is_submit_hard_tripped 同源的硬熔断（含 submit_sent=true 与缺 submit_sent 的旧格式 ok=false）必须保留提醒
+    const OV_AR = structuredClone(OV);
+    OV_AR.fleet.ops.auto_recover = {
+      enabled: false, down_min: 3, cool_min: 30,
+      skip: {"srv-e": {by: "boss", t: NOW}, "srv-d": {by: "boss", t: NOW}, "srv-g": {by: "boss", t: NOW}},
+      tried: {
+        "srv-e": {ok: false, submit_sent: false, hard_tripped: false, err: "平台作业列表截断"},
+        "srv-i": {ok: false, submit_sent: false, hard_tripped: false, err: "公用池已占满"},
+        "srv-d": {ok: false, submit_sent: true, hard_tripped: true, phase: "uncertain", err: "轮询超时"},
+        "srv-g": {ok: false, err: "旧格式未确认故障"},
+        "srv-h": {ok: false, submit_sent: false, err: "活跃失败需提醒"},
+      },
+      retry: {"srv-e": {kind: "pool_full", pool_attempts: 2, next_at: NOW + 120}},
+      cooldown: {"srv-e": {until: NOW + 300, reason: "冷却中"}},
+    };
+    const AR = accCtx(OV_AR, ADMIN_ME, "#/hosts/scm");
+    ok(run(AR, 'autoRecoverStatusText(srvById("srv-e")) === ""'), "手动不自动拉起应隐藏提交前失败与候补提示");
+    ok(run(AR, 'autoRecoverStatusText(srvById("srv-i")) === ""'), "平台已停且未开自动拉起应隐藏提交前失败提示");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-d"))'), "已硬熔断阻止重复开机", "真 submit_sent 硬熔断在 skip 下仍应提醒");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-g"))'), "已硬熔断阻止重复开机", "旧格式缺 submit_sent 的 ok=false 在 skip 下应按保守硬熔断提醒");
+    // 平台已停 + 未开自动拉起 + 旧格式缺 submit_sent 的 ok=false 也应保留硬熔断提醒
+    run(AR, 'D.fleet.ops.auto_recover.tried["srv-i"] = {ok: false, err: "旧格式未确认"};');
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-i"))'), "已硬熔断阻止重复开机", "平台已停且遇旧格式缺 submit_sent 的 ok=false 应保留硬熔断提醒");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-h"))'), "自动拉起已停止：活跃失败需提醒", "未 skip 的活跃失败仍应展示");
   });
 
   registerStandaloneHosts(ctx, makeStandaloneHostsSetup(ctx));
