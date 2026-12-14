@@ -498,10 +498,11 @@ function side(r, nm = navModel(r)) {
   s += `<div class="sfoot">${me ? item(me) : ""}${item(helpItem)}</div>`;
   return s;
 }
-// 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义、项目浮层与长按编辑
+// 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义（TABBAR_VER=2 存量旧布局一次性切回新默认）、项目浮层与长按编辑
 let MORE = false, MORE_EDIT = false, MORE_ERR = "", MORE_HOSTS_ALL = false, PROJ_POP = false;
-const TABBAR_MAX = 4, MORE_HOST_LIMIT = 4;
+const TABBAR_MAX = 4, MORE_HOST_LIMIT = 4, TABBAR_VER = 2;
 const tabbarKey = () => `tabbar:${LIVE && ME ? `${ME.admin ? "admin" : "user"}:${ME.name}` : "static"}`;
+const saveTabbarIds = ids => ST.set(tabbarKey(), {v: TABBAR_VER, ids});
 function tabbarDefaults(byId = null) {
   if (isAdminView()) return ["home", "projects", "hosts", "pool"];
   if (byId && !byId.has("pool") && byId.has("hosts")) return ["home", "projects", "hosts"];
@@ -542,7 +543,13 @@ function tabbarCatalog(r, nm = navModel(r)) {
 }
 function tabbarSlots(r, nm = navModel(r)) {
   const cat = tabbarCatalog(r, nm), byId = new Map(cat.map(x => [x.id, x]));
-  const saved = ST.get(tabbarKey(), null);
+  const k = tabbarKey(), raw = ST.get(k, null);
+  let saved = null;
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.v === TABBAR_VER && Array.isArray(raw.ids)) {
+    saved = raw.ids;
+  } else if (raw !== null) {
+    ST.del(k);
+  }
   let ids = Array.isArray(saved) ? saved.filter((id, i, arr) => typeof id === "string" && arr.indexOf(id) === i && byId.has(id)).slice(0, TABBAR_MAX) : [];
   if (!ids.length) ids = tabbarDefaults(byId).filter(id => byId.has(id)).slice(0, TABBAR_MAX);
   if (!ids.length && byId.has("home")) ids = ["home"];
@@ -553,18 +560,18 @@ function tabbarEditAct(act, id) {
   MORE_ERR = "";
   if (act === "edit") { MORE = true; MORE_EDIT = true; PROJ_POP = false; return drawNav(r); }
   if (act === "done") { MORE_EDIT = false; return drawNav(r); }
-  if (act === "reset") { ST.set(tabbarKey(), null); return drawNav(r); }
+  if (act === "reset") { ST.del(tabbarKey()); return drawNav(r); }
   const cur = [...ids];
   if (act === "rm") {
     if (cur.length <= 1) { MORE_ERR = "底栏至少保留 1 项"; return drawNav(r); }
-    ST.set(tabbarKey(), cur.filter(x => x !== id));
+    saveTabbarIds(cur.filter(x => x !== id));
     return drawNav(r);
   }
   if (act === "left" || act === "right") {
     const i = cur.indexOf(id), j = i + (act === "left" ? -1 : 1);
     if (i >= 0 && j >= 0 && j < cur.length) {
       [cur[i], cur[j]] = [cur[j], cur[i]];
-      ST.set(tabbarKey(), cur);
+      saveTabbarIds(cur);
     }
     return drawNav(r);
   }
@@ -572,10 +579,10 @@ function tabbarEditAct(act, id) {
     if (!byId.has(id)) return;
     if (cur.includes(id)) {
       if (cur.length <= 1) { MORE_ERR = "底栏至少保留 1 项"; return drawNav(r); }
-      ST.set(tabbarKey(), cur.filter(x => x !== id));
+      saveTabbarIds(cur.filter(x => x !== id));
     } else {
       if (cur.length >= TABBAR_MAX) { MORE_ERR = `底栏最多放 ${TABBAR_MAX} 项，请先移出一项`; return drawNav(r); }
-      ST.set(tabbarKey(), [...cur, id]);
+      saveTabbarIds([...cur, id]);
     }
     return drawNav(r);
   }

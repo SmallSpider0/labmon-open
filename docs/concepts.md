@@ -241,7 +241,7 @@
 - 2026-12-18 `boot.json` 旧 `off` 迁 `dropped` 迁移（`fleetops.migrate_off` 与 `serve.Fleet.tick` 调用行）：主看板组内探测跑过一轮即完成，最晚 2026-12-18 删除。
 - 2026-12-18 worker 状态旧字段 `shared_pool` 与缺 `shared_scope` 回退（`worker.pure.consumes` 两处分支）：各台 worker 升级重拉起写过一轮状态即不再产生，2026-12-18 后可删。
 - 2026-12-18 `sched.json` 缺 `claim` 时按 `pool` 领自己池共享清单（`Worker.shared_sources` 的 `"claim" not in pol` 分支）：看板写过一轮新 `sched.json` 即不再产生，2026-12-18 后可删。
-- 2026-12-21 总览 `localStorage` 旧键平滑迁移（`overview_js/home.js` `migrateLegacyHomePrefs` 将 `homeHostMode` / `homeTlOpen` 迁入 `homePrefs:<role>:<name>:<d|m>` 后删旧键）：2026-12-21 后可删。
+- 2026-12-21 总览 `localStorage` 旧单键清理（`overview_js/home.js` `clearLegacyHomePrefs` 清除 `homeHostMode` / `homeTlOpen`）：2026-12-21 后可删。
 - 2026-12-20 临时主机历史状态只读兼容（`ephemeral._strip_legacy_queued`、`_legacy_shared_flags` 与 `_norm_jobs` 保留历史 `with_host`/`with_gpu` 标志）：滤除旧并行记录残留 `queued` 行并屏蔽共享峰值，满 `PURGE_S`（7 天）清理后于 2026-12-20 后可删。
 - 2027-01-15 服务端历史 JSONL 自动无损迁入 SQLite（`store.migrate_events` / `migrate_hostlogs` / `migrate_usage` / `migrate_history` / `migrate_all`、`serve.start_migrate`、`backup.restore` 自动迁移与 `backup._write`/`store.is_legacy_file` 跳旧文件）：全节点迁移归档为 `*.migrated` 并过冷备保留期后于 2027-01-15 后可删。
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `c_spans` 自然衰减兼容（`worker/sched.py` `hist_share`/`usage_cuse` 回退 `[t0, t1]`，以及 `overview.sched_view`/`sched.js` 回退 `share.use`/`use_sum`）：旧行滑出 30 天窗口且 worker 升级后于 2027-01-10 后可删。

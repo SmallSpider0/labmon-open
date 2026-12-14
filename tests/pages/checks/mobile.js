@@ -181,12 +181,13 @@ module.exports = function register(ctx) {
     run(A, `tabbarEditAct("rm", "pool")`);
     run(A, `tabbarEditAct("toggle", "disk")`);
     run(A, `tabbarEditAct("left", "disk")`);
-    const saved = run(A, `ST.get(tabbarKey())`);
-    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "disk", "hosts"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
+    const saved = run(A, `ST.get(tabbarKey(), null)`);
+    ok(saved && saved.v === 2 && JSON.stringify(saved.ids) === JSON.stringify(["home", "projects", "disk", "hosts"]),
+      "调序与增删结果应按 v:2 持久化进 ST：" + JSON.stringify(saved));
     has(el(A, "tabbar").innerHTML, "<span>共享盘</span>");
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
-    ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
+    ok(run(A, `ST.get(tabbarKey(), null)`) === null, "恢复默认应清除自定义槽位键");
     has(el(A, "tabbar").innerHTML, "<span>算力池</span>");
     // 普通用户默认 3 项时可直接加第 4 项，也可恢复默认回 3 项（不硬逼凑满 4 项）
     run(UP, `tabbarEditAct("edit"); tabbarEditAct("toggle", "disk")`);
@@ -196,8 +197,25 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(run(UP, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool"]),
       "普通用户恢复默认应还原 3 项 home/projects/pool");
 
-    // 5. 越权/失效槽位自动过滤：普通用户若本地存了 people 与已删除项目，渲染时自动剔除；全失效则回退默认
-    run(UP, `ST.set(tabbarKey(), ["people", "p:deleted-proj", "host:gone"])`);
+    // 5. 存量旧版底栏（旧裸数组含共享盘与我的 / 旧 v:1 包装）一次性自动切至新默认并清除旧 key，随后用户再次自定义按 v:2 持久化
+    run(UP, `ST.set(tabbarKey(), ["home", "projects", "disk", "me"])`);
+    const upMigrated = run(UP, `tabbarSlots(route()).ids`);
+    ok(JSON.stringify(upMigrated) === JSON.stringify(["home", "projects", "pool"]) && run(UP, `ST.get(tabbarKey(), null) === null`),
+      "普通用户旧版 4 项含共享盘底栏应自动切回 3+更多新默认并清除旧 key：" + JSON.stringify(upMigrated));
+    run(A, `ST.set(tabbarKey(), ["home", "projects", "hosts", "me"])`);
+    const aMigrated = run(A, `tabbarSlots(route()).ids`);
+    ok(JSON.stringify(aMigrated) === JSON.stringify(["home", "projects", "hosts", "pool"]) && run(A, `ST.get(tabbarKey(), null) === null`),
+      "管理员旧版底栏应自动切回 4+更多新默认并清除旧 key：" + JSON.stringify(aMigrated));
+    run(UP, `ST.set(tabbarKey(), {v: 1, ids: ["home", "disk"]})`);
+    ok(JSON.stringify(run(UP, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool"]) && run(UP, `ST.get(tabbarKey(), null) === null`),
+      "旧 v:1 底栏配置应自动切回新默认并清除旧 key");
+    run(UP, `tabbarEditAct("toggle", "disk")`);
+    ok(run(UP, `ST.get(tabbarKey(), null)?.v === 2`) && JSON.stringify(run(UP, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool", "disk"]),
+      "切默认后用户再次自定义底栏应按 v:2 正常持久化");
+    run(UP, `tabbarEditAct("reset")`);
+
+    // 6. 越权/失效槽位自动过滤：普通用户若本地存了 people 与已删除项目，渲染时自动剔除；全失效则回退默认
+    run(UP, `ST.set(tabbarKey(), {v: TABBAR_VER, ids: ["people", "p:deleted-proj", "host:gone"]})`);
     const uFallback = run(UP, `tabbarSlots(route()).ids`);
     ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "pool"]), "失效或越权槽位应自动过滤并回退角色默认：" + JSON.stringify(uFallback));
 

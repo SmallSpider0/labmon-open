@@ -472,7 +472,7 @@ const HOME_MOD_META = {
   svc: {id: "svc", name: "看板服务", desc: "宿主机 Windows + WSL 体检与维护状态", adminOnly: true, avail: () => !!D.hostcheck, note: "隐藏后有异常提醒仍自动露出提醒条"},
   rec: {id: "rec", name: "记录", desc: "最近跑完、事件与临时指令折叠卡"},
 };
-const HOME_PREFS_VER = 1;
+const HOME_PREFS_VER = 2, HOME_PINS_VER = 1;
 const HOME_MOBILE_HOST_LIMIT = 4;
 const isNarrowView = () => (typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 1200) <= 860;
 const homeViewportKind = () => (isNarrowView() ? "m" : "d");
@@ -503,7 +503,7 @@ function defaultHomePrefs(vp = homeViewportKind(), adm = isAdminView()) {
 }
 function normHomePrefs(raw, vp = homeViewportKind()) {
   const def = defaultHomePrefs(vp), allowed = new Set(def.order);
-  if (!raw || typeof raw !== "object") return def;
+  if (!raw || typeof raw !== "object" || (raw.v != null && raw.v !== HOME_PREFS_VER)) return def;
   const rawOrd = Array.isArray(raw.order) ? raw.order.filter(id => allowed.has(id)) : [];
   const order = [...new Set([...rawOrd, ...def.order])];
   const hidden = Array.isArray(raw.hidden)
@@ -522,38 +522,28 @@ function sameHomePrefs(a, b) {
   const ha = new Set(a.hidden), hb = new Set(b.hidden);
   return ha.size === hb.size && [...ha].every(x => hb.has(x));
 }
-// 一次性平滑迁移并清理 #789 临时单键（homeHostMode / homeTlOpen → homePrefs:<role>:<name>:<d|m>），上线后可删
-function migrateLegacyHomePrefs() {
-  const oldHm = ST.get("homeHostMode", null), oldTl = ST.get("homeTlOpen", null);
-  const hasHm = oldHm && typeof oldHm === "object", hasTl = oldTl && typeof oldTl === "object";
-  if (!hasHm && !hasTl) return;
-  for (const vp of ["d", "m"]) {
-    const k = homePrefsKey(vp);
-    if (ST.get(k, null)) continue;
-    const hm = hasHm && (oldHm[vp] === "card" || oldHm[vp] === "compact") ? oldHm[vp] : null;
-    const tl = hasTl && typeof oldTl[vp] === "boolean" ? oldTl[vp] : null;
-    if (hm !== null || tl !== null) {
-      const base = defaultHomePrefs(vp);
-      if (hm !== null) base.hostMode = hm;
-      if (tl !== null) base.tlOpen = tl;
-      ST.set(k, base);
-    }
-  }
-  ST.del("homeHostMode");
-  ST.del("homeTlOpen");
+// 清理历史 #789 临时单键（homeHostMode / homeTlOpen），#1121 升级 v2 统一重置为新默认，不再迁入覆写，2026-12-21 后可删
+function clearLegacyHomePrefs() {
+  if (ST.get("homeHostMode", null) !== null) ST.del("homeHostMode");
+  if (ST.get("homeTlOpen", null) !== null) ST.del("homeTlOpen");
 }
 function homePrefs(vp = homeViewportKind()) {
-  migrateLegacyHomePrefs();
-  return normHomePrefs(ST.get(homePrefsKey(vp), null), vp);
+  clearLegacyHomePrefs();
+  const k = homePrefsKey(vp), raw = ST.get(k, null);
+  if (!raw || typeof raw !== "object" || raw.v !== HOME_PREFS_VER) {
+    if (raw !== null) ST.del(k);
+    return defaultHomePrefs(vp);
+  }
+  return normHomePrefs(raw, vp);
 }
 function saveHomePrefs(next, vp = homeViewportKind()) {
-  migrateLegacyHomePrefs();
-  const norm = normHomePrefs(next, vp);
+  clearLegacyHomePrefs();
+  const norm = normHomePrefs(next && typeof next === "object" ? {...next, v: HOME_PREFS_VER} : null, vp);
   ST.set(homePrefsKey(vp), norm);
   return norm;
 }
 function resetHomePrefs(vp = homeViewportKind()) {
-  migrateLegacyHomePrefs();
+  clearLegacyHomePrefs();
   ST.del(homePrefsKey(vp));
   return defaultHomePrefs(vp);
 }
@@ -576,7 +566,7 @@ const isDefaultHomePrefs = (prefs, vp = homeViewportKind()) => sameHomePrefs(pre
 // 关注置顶（星标，不区分桌面与手机端，按账号隔离；#790）
 function normHomePins(raw) {
   const cleanArr = xs => [...new Set((Array.isArray(xs) ? xs : []).filter(x => typeof x === "string" && x))];
-  return {v: HOME_PREFS_VER, projects: cleanArr(raw?.projects), hosts: cleanArr(raw?.hosts)};
+  return {v: HOME_PINS_VER, projects: cleanArr(raw?.projects), hosts: cleanArr(raw?.hosts)};
 }
 const homePins = () => normHomePins(ST.get(homePinsKey(), null));
 function saveHomePins(next) {

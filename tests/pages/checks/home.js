@@ -1602,11 +1602,17 @@ module.exports = function register(ctx) {
       "手机普通用户默认折叠时间线且不露出管理员服务提醒条");
     const uMobDrw = drw(U, "#/home/custom");
     ok(!uMobDrw.includes('data-hcm="host-mode"'), "hosts 关闭时其行内视图切换应隐藏");
-    // 已有 localStorage 自定义顺序与配置的用户平滑兼容不强覆；恢复默认回到当前端形态×角色默认
+    // 存量旧版布局（v: 1 或无 v）一次性自动切回新默认并清除旧 key；切换后用户再次自定义（v: 2）正常持久化保留；恢复默认还原当前端形态×角色默认
     run(U, 'ST.set(homePrefsKey("m"), {v: 1, order: ["hosts", "projects", "kpi", "tasks", "colab", "rec"], hidden: [], hostMode: "card", tlOpen: true, taskListOpen: true}); render("keep")');
-    ok(JSON.stringify(run(U, 'homePrefs("m").order.slice(0, 3)')) === JSON.stringify(["hosts", "projects", "kpi"])
-      && run(U, 'homePrefs("m").hidden.length === 0 && homePrefs("m").hostMode === "card" && homePrefs("m").tlOpen === true'),
-      "已有 localStorage 自定义顺序与配置必须平滑兼容不得被新默认值强覆");
+    ok(run(U, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", false))') && run(U, 'ST.get(homePrefsKey("m"), null) === null'),
+      "旧版 v1 总览布局应一次性自动切至新默认并清除旧 key");
+    run(U, 'ST.set(homePrefsKey("m"), {order: ["hosts", "projects"], hidden: [], hostMode: "card", tlOpen: true});');
+    ok(run(U, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", false))') && run(U, 'ST.get(homePrefsKey("m"), null) === null'),
+      "缺版本号的旧总览布局也应一次性切至新默认并清除旧 key");
+    // 切换后用户手动自定义按 v: 2 持久化保留
+    run(U, 'homeCustomAct("vis", {id: "hosts", on: true}); homeCustomAct("host-mode", {v: "card"}); homeCustomAct("up", {id: "hosts"});');
+    ok(run(U, 'ST.get(homePrefsKey("m")).v === 2 && !homePrefs("m").hidden.includes("hosts") && homePrefs("m").hostMode === "card"'),
+      "切换默认后用户再次自定义必须按 v:2 正常持久化保留");
     run(U, 'homeCustomAct("reset")');
     ok(run(U, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", false))'),
       "普通用户手机端点击恢复默认应还原手机普通用户默认布局");
@@ -1706,13 +1712,13 @@ module.exports = function register(ctx) {
     ok(run(C, 'ST.get(homePinsKey(), null) === null'), "清空置顶应删除 homePins 存储键");
     C.innerWidth = 1200;
 
-    // 8. 一次性平滑迁移 #789 临时单键（homeHostMode / homeTlOpen）并清盘旧键
+    // 8. 清理历史 #789 临时单键（homeHostMode / homeTlOpen），升级 v2 后不覆写新默认
     const M = accCtx(S, ADMIN_ME, "#/");
     run(M, 'ST.set("homeHostMode", {d: "card", m: "compact"}); ST.set("homeTlOpen", {d: false, m: true});');
     const migD = run(M, 'homePrefs("d")'), migM = run(M, 'homePrefs("m")');
-    ok(migD.v === 1 && migD.hostMode === "card" && migD.tlOpen === false, "桌面端应无损迁入旧键：" + JSON.stringify(migD));
-    ok(migM.v === 1 && migM.hostMode === "compact" && migM.tlOpen === true, "手机端应无损迁入旧键：" + JSON.stringify(migM));
-    ok(run(M, 'ST.get("homeHostMode", null) === null && ST.get("homeTlOpen", null) === null'), "迁移完成后必须清除 #789 临时单键，杜绝双键");
+    ok(run(M, 'sameHomePrefs(homePrefs("d"), defaultHomePrefs("d", true))') && migD.v === 2, "桌面端清理旧单键后应直接切回新默认：" + JSON.stringify(migD));
+    ok(run(M, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", true))') && migM.v === 2, "手机端清理旧单键后应直接切回新默认：" + JSON.stringify(migM));
+    ok(run(M, 'ST.get("homeHostMode", null) === null && ST.get("homeTlOpen", null) === null'), "必须清除历史 #789 临时单键，杜绝残留垃圾");
 
     // 9. 账号隔离（管理员与普通用户键名独立）与恶意快照零 XSS
     ok(run(U, 'homePrefsKey("d")') !== run(C, 'homePrefsKey("d")'), "不同角色/账号偏好键必须隔离");
@@ -1864,10 +1870,10 @@ module.exports = function register(ctx) {
     ok(run(C, 'isDefaultHomePrefs(homePrefs()) && homePrefs().taskListOpen === true && homePrefs().tlOpen === true'),
       "恢复本端默认应同步恢复桌面默认 tlOpen=true 与 taskListOpen=true");
 
-    // 8. 向后兼容缺 taskListOpen 的存量 localStorage，且 PC/手机端按 860px 断点独立保存
-    run(C, 'ST.set(homePrefsKey("d"), {v: 1, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: false});');
+    // 8. 新版 v2 缺 taskListOpen 时回落为 true，且 PC/手机端按 860px 断点独立保存
+    run(C, 'ST.set(homePrefsKey("d"), {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: false});');
     ok(run(C, 'homePrefs("d").tlOpen === false && homePrefs("d").taskListOpen === true'),
-      "旧 localStorage 缺 taskListOpen 时必须缺省回落为 true");
+      "v2 localStorage 缺 taskListOpen 时必须缺省回落为 true");
     C.innerWidth = 375;
     run(C, 'setHomeTaskListOpen(false); render("keep")');
     ok(run(C, 'homePrefs("m").taskListOpen === false && homePrefs("d").taskListOpen === true'),
