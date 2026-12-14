@@ -84,6 +84,7 @@ def _blank_state() -> dict[str, Any]:
         "next_check_at": None,
         "last_check": None,
         "pool_cool": {},
+        "pool_probed_at": {},
         "error_streak": 0,
         "tasks": [],
     }
@@ -237,6 +238,7 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     st["next_check_at"] = raw.get("next_check_at")
     st["last_check"] = raw.get("last_check") if isinstance(raw.get("last_check"), dict) else None
     st["pool_cool"] = dict(raw.get("pool_cool") or {}) if isinstance(raw.get("pool_cool"), dict) else {}
+    st["pool_probed_at"] = dict(raw.get("pool_probed_at") or {}) if isinstance(raw.get("pool_probed_at"), dict) else {}
     st["error_streak"] = int(raw.get("error_streak") or 0)
     tasks = raw.get("tasks")
     st["tasks"] = [_normalize_task(t) for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []

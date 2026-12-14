@@ -1369,6 +1369,72 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t4["id"])
         self.assertIn("本轮预算已满（下轮续查）", cur["last_reason"])
 
+    def _setup_four_pools_1gpu_free_2gpu_queued(self, *, pool_d_2gpu_free: bool = True) -> None:
+        pinfo = FB.pools_info()
+        pinfo["t"] = round(T0)
+        for pn, pid, ip in [(POOL_A, "p-pub-a", "192.0.2.23"), (POOL_PRIV, "p-priv", "192.0.2.21"),
+                            ("pool-c", "p-ex-3", "192.0.2.26"), ("pool-d", "p-ex-4", "192.0.2.27")]:
+            self.plat.pool_map[pn] = pid
+            self.plat.pool_ip[pn] = ip
+            q2 = 0 if (pn == "pool-d" and pool_d_2gpu_free) else 1
+            self.plat.specs[pid] = [
+                {"specificationId": f"{pid}-2", "specificationName": "2 卡", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": q2},
+                {"specificationId": f"{pid}-1", "specificationName": "1 卡", "quantityAvailable": 1, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+            ]
+            pinfo["pools"][pn] = {"id": pid, "hosts": [ip], "specs": self.plat.specs[pid]}
+        save_json(F.state_file("pools.json"), pinfo)
+
+    def test_lru_specs_budget_prevents_tier4_starvation_and_keeps_tier1_priority(self):
+        cfg = self._cfg(public_max=8, private_max=8)
+        cli = self._login(T0)
+        self._setup_four_pools_1gpu_free_2gpu_queued(pool_d_2gpu_free=True)
+        t4, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [
+            {"pool": POOL_A}, {"pool": POOL_PRIV}, {"pool": "pool-c"}, {"pool": "pool-d"}]}, account="boss", t=T0)
+        picked: list[dict] = []
+        # 第 1 轮：精查前 3 档（均 1 卡空闲不冷却、2 卡排队），第 4 档本轮预算已满
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(picked, [])
+        self.assertEqual(FG.load_state()["pool_cool"], {})
+        self.assertIn("本轮预算已满（下轮续查）", next(x for x in FG.load_state()["tasks"] if x["id"] == t4["id"])["last_reason"])
+        # 第 2 轮：LRU 优先纳入未查的第 4 档 pool-d → 命中第 4 档，不饥饿
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 600)))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 600, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(2))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), ("pool-d", 4))
+        # 验证高档优先不被破坏：若第 1 档同时恢复可用，即便第 4 档在 LRU 预算内也严格先命中第 1 档且立即停查
+        FG.update_task(t4["id"], lambda x: (x.update(status="waiting", attempt=None), FG.reset_unsubmitted_match(x)), now=T0 + 700)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 800), pool_probed_at={POOL_A: T0 + 400, POOL_PRIV: T0 + 400, "pool-c": T0 + 400}))
+        self.plat.specs["p-pub-a"][0]["queueNum"] = 0
+        self.plat.calls.clear()
+        picked.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 800, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(3))
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_A, 1))
+        self.assertEqual([c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")],
+                         ["/submitWork/getResourceSpecification/p-pub-a"])
+
+    def test_lru_specs_budget_prevents_second_task_starvation(self):
+        cfg = self._cfg(public_max=8, private_max=8)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        self._setup_four_pools_1gpu_free_2gpu_queued(pool_d_2gpu_free=True)
+        # 给 pool-d 种 BOB 的可用模板，使 open 任务 2 合法通过本地校验
+        b = FO.boot()
+        b["27-tpl"] = {"holder": "BOB", "job": "BOB", "pool": "pool-d", "clone": _clone("BOB", 15167, "p-ex-4", gpus=2, spec="p-ex-4-2")}
+        save_json(F.state_file("boot.json"), b)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [
+            {"pool": POOL_A}, {"pool": POOL_PRIV}, {"pool": "pool-c"}], "priority": 1}, account="boss", t=T0)
+        t2, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": "pool-d"}], "gpus": 2, "priority": 2}, account="boss", t=T0 + 1)
+        picked: list[dict] = []
+        # 第 1 轮：任务 1 占满 3 池预算，任务 2 的 pool-d 提示预算已满
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(picked, [])
+        self.assertIn("本轮预算已满（下轮续查）", next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])["last_reason"])
+        # 第 2 轮：LRU 公平将 pool-d 纳入预算 → 任务 2 成功命中 pool-d，不被任务 1 永久饿死
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 600)))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 600, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(2))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t2["id"], "pool-d"))
+
 
 if __name__ == "__main__":
     import unittest

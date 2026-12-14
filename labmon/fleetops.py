@@ -6791,17 +6791,25 @@ def _try_grab_before_recover(
     specs_cache: dict[str, list[dict]] = {}
     specs_err_pools: dict[str, str] = {}
     inspected_pools: list[str] = []
+    pool_cool = dict(st_all.get("pool_cool") or {})
+    pool_probed_at = dict(st_all.get("pool_probed_at") or {})
     running_att_id: str | None = None
     try:
         human()
         raw_rows = cli.pools()
         rows = raw_rows if isinstance(raw_rows, list) else []
+        allowed_pools = _grab_select_probe_pools(
+            cfg, rows, [task], st_all, now=now, boots=boots, pool_cool=pool_cool,
+            q_usage=q_usage, res_pair=res_pair, pool_probed_at=pool_probed_at,
+            max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+        )
         matched, _, _, _, auth_lost = _grab_probe_task_tiers(
             cfg, cli, rows, task, st_all, now=now, next_at=None, boots=boots,
-            pool_cool=dict(st_all.get("pool_cool") or {}), q_usage=q_usage, res_pair=res_pair,
+            pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
             specs_cache=specs_cache, specs_err_pools=specs_err_pools,
             inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
             human_fn=human, max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+            allowed_pools=allowed_pools, pool_probed_at=pool_probed_at,
         )
         if rows or extra_specs:
             FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
@@ -6837,6 +6845,78 @@ def _try_grab_before_recover(
         return False
 
 
+def _grab_tier_local_check(
+    cfg: dict, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
+    tier: int, item: dict[str, str], *, now: float, boots: dict,
+    pool_cool: dict[str, Any], q_usage: dict[str, Any], res_pair: tuple[int, int],
+) -> tuple[object | None, str | None, bool]:
+    """单档纯本地（零网络）前置校验（候选池预算分配与逐档探测共用唯一实现）：
+    通过返回 (pid, None, False)；未通过返回 (None, reason, effective_probed)。"""
+    need_gpus = int(task.get("gpus") or 1)
+    sid = task.get("sid")
+    src_clone = (boots.get(sid) or {}).get("clone") if (task.get("mode") == "migrate" and sid) else None
+    tpool = item["pool"]
+    tspec = item["spec"] or None
+    prefix = f"第{tier}档 {tpool}"
+    if FG.has_pending_cleanup(cfg, tpool, state=st) is not None:
+        return None, f"{prefix} 同类池待善后", False
+    cool_until = pool_cool.get(tpool)
+    if isinstance(cool_until, (int, float)) and now < float(cool_until):
+        return None, f"{prefix} 冷却中", False
+    pid = FB.pool_id_of(tpool, pool_rows=rows)
+    if pid in (None, ""):
+        return None, f"{prefix} 缺池ID", False
+    if not _pool_rows_has_capacity(rows, tpool, pid, need_gpus):
+        return None, f"{prefix} 满卡", True
+    q_chk = FG.quota_preview_for_pool(
+        cfg, tpool, mode=str(task.get("mode") or "open"), sid=sid,
+        source_pool=task.get("source_pool"), gpus=need_gpus, state=st,
+        q=q_usage, reserved_pair=res_pair,
+    )
+    if not q_chk["ok"]:
+        return None, f"{prefix} 配额满", True
+    base, _, _ = FB.resolve_target_base(
+        cfg, target_pool=tpool, target_pool_id=pid,
+        source_clone=src_clone if isinstance(src_clone, dict) else None,
+        holder=str(task.get("holder") or ""), target_spec=tspec, pool_rows=rows,
+    )
+    if base is None:
+        return None, f"{prefix} 无模板", True
+    return pid, None, False
+
+
+def _grab_select_probe_pools(
+    cfg: dict, rows: list[dict], tasks: list[dict[str, Any]], st: dict[str, Any],
+    *, now: float, boots: dict, pool_cool: dict[str, Any],
+    q_usage: dict[str, Any], res_pair: tuple[int, int],
+    pool_probed_at: dict[str, Any], max_specs_probes: int,
+) -> set[str]:
+    """按池最近精查时间戳（LRU）分配本轮最多 max_specs_probes 个 specs() 精查池配额：
+    未查过或最久未查的候选池优先，同时间戳按任务优先级与档位顺序打破平局，
+    彻底避免 4–5 档任务后续档位与多任务池永久饥饿，且保持选档仍严格按高档优先。"""
+    cand_pools: list[str] = []
+    seen: set[str] = set()
+    for task in tasks:
+        for tier, item in enumerate(FG.task_targets(task), 1):
+            tpool = item["pool"]
+            if tpool in seen:
+                continue
+            pid, _, _ = _grab_tier_local_check(
+                cfg, rows, task, st, tier, item, now=now, boots=boots,
+                pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
+            )
+            if pid is not None:
+                seen.add(tpool)
+                cand_pools.append(tpool)
+    if max_specs_probes <= 0 or len(cand_pools) <= max_specs_probes:
+        return set(cand_pools)
+    ranked = sorted(
+        enumerate(cand_pools),
+        key=lambda pair: (float(pool_probed_at.get(pair[1]) or 0), pair[0]),
+    )
+    return {p for _, p in ranked[:max_specs_probes]}
+
+
 def _grab_probe_task_tiers(
     cfg: dict, cli: P.Client, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
     *, now: float, next_at: int | None, boots: dict, pool_cool: dict[str, Any],
@@ -6844,12 +6924,11 @@ def _grab_probe_task_tiers(
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     human_fn: Callable[[], None], max_specs_probes: int = FG.MAX_SPECS_PROBES_PER_TICK,
+    allowed_pools: set[str] | None = None, pool_probed_at: dict[str, Any] | None = None,
 ) -> tuple[tuple[str, str, int, list[dict]] | None, list[str], str | None, bool, bool]:
-    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，严守单轮池预算，不逐池写盘）。
+    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，严守单轮 LRU 池预算，不逐池写盘）。
     返回 (matched=(pool, spec_id, tier, specs) | None, tier_reasons, spec_err_msg | None, effective_probed, auth_lost)。"""
     need_gpus = int(task.get("gpus") or 1)
-    sid = task.get("sid")
-    src_clone = (boots.get(sid) or {}).get("clone") if (task.get("mode") == "migrate" and sid) else None
     reasons: list[str] = []
     spec_err: str | None = None
     effective_probed = False
@@ -6858,38 +6937,15 @@ def _grab_probe_task_tiers(
         tpool = item["pool"]
         tspec = item["spec"] or None
         prefix = f"第{tier}档 {tpool}"
-        if FG.has_pending_cleanup(cfg, tpool, state=st) is not None:
-            reasons.append(f"{prefix} 同类池待善后")
-            continue
-        cool_until = pool_cool.get(tpool)
-        if isinstance(cool_until, (int, float)) and now < float(cool_until):
-            reasons.append(f"{prefix} 冷却中")
-            continue
-        pid = FB.pool_id_of(tpool, pool_rows=rows)
-        if pid in (None, ""):
-            reasons.append(f"{prefix} 缺池ID")
-            continue
-        if not _pool_rows_has_capacity(rows, tpool, pid, need_gpus):
-            effective_probed = True
-            reasons.append(f"{prefix} 满卡")
-            continue
-        q_chk = FG.quota_preview_for_pool(
-            cfg, tpool, mode=str(task.get("mode") or "open"), sid=sid,
-            source_pool=task.get("source_pool"), gpus=need_gpus, state=st,
-            q=q_usage, reserved_pair=res_pair,
+        pid, local_reason, local_probed = _grab_tier_local_check(
+            cfg, rows, task, st, tier, item, now=now, boots=boots,
+            pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
         )
-        if not q_chk["ok"]:
-            effective_probed = True
-            reasons.append(f"{prefix} 配额满")
-            continue
-        base, _, _ = FB.resolve_target_base(
-            cfg, target_pool=tpool, target_pool_id=pid,
-            source_clone=src_clone if isinstance(src_clone, dict) else None,
-            holder=str(task.get("holder") or ""), target_spec=tspec, pool_rows=rows,
-        )
-        if base is None:
-            effective_probed = True
-            reasons.append(f"{prefix} 无模板")
+        if pid is None:
+            if local_probed:
+                effective_probed = True
+            if local_reason:
+                reasons.append(local_reason)
             continue
         if tpool in specs_err_pools:
             spec_err = spec_err or specs_err_pools[tpool]
@@ -6898,7 +6954,11 @@ def _grab_probe_task_tiers(
         if tpool in specs_cache:
             specs = specs_cache[tpool]
         else:
-            if max_specs_probes > 0 and len(inspected_pools) >= max_specs_probes:
+            over_budget = (
+                (allowed_pools is not None and tpool not in allowed_pools)
+                or (max_specs_probes > 0 and len(inspected_pools) >= max_specs_probes)
+            )
+            if over_budget:
                 reasons.append(f"{prefix} 本轮预算已满（下轮续查）")
                 continue
             inspected_pools.append(tpool)
@@ -6911,11 +6971,15 @@ def _grab_probe_task_tiers(
                     FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
                 return None, reasons, None, False, True
             except (P.PlatformError, OSError) as exc:
+                if pool_probed_at is not None:
+                    pool_probed_at[tpool] = round(now, 3)
                 err = f"查询目标池 {tpool} 规格失败：{exc}"
                 specs_err_pools[tpool] = err
                 spec_err = spec_err or err
                 reasons.append(f"{prefix} 规格查询失败")
                 continue
+            if pool_probed_at is not None:
+                pool_probed_at[tpool] = round(now, 3)
             specs_cache[tpool] = specs
             if FB._has_spec_id(specs) or specs == []:
                 extra_specs[tpool] = specs
@@ -6933,10 +6997,11 @@ def _grab_pick_from_pools(
     *, now: float, next_at: int, force_s: float, slot_map: dict[str, dict], hosts_by_id: dict[str, dict],
     fleet_sts: dict[str, dict], boots: dict, busy_ids: set[str], human_fn: Callable[[], None],
     notify_fn: _Notify | None = None, out: list[str] | None = None,
-) -> tuple[dict[str, Any] | None, str | None, str | None, int | None, list[dict] | None, str | None, str, dict[str, Any], dict[str, str], set[str], bool]:
-    """从单次 pools() 结果按序逐档探测待抢任务（复用池规格快照、单轮池预算、整轮汇总写回一次 pools.json、仅整池无空位才冷却）。
-    返回 (task, pool, spec, tier, specs, inspected_pool, result, pool_cool, task_reasons, clean_probed_ids, auth_lost)。"""
+) -> tuple[dict[str, Any] | None, str | None, str | None, int | None, list[dict] | None, str | None, str, dict[str, Any], dict[str, Any], dict[str, str], set[str], bool]:
+    """从单次 pools() 结果按序逐档探测待抢任务（复用池规格快照、LRU 跨轮池预算防饥饿、整轮汇总写回一次 pools.json、仅整池无空位才冷却）。
+    返回 (task, pool, spec, tier, specs, inspected_pool, result, pool_cool, pool_probed_at, task_reasons, clean_probed_ids, auth_lost)。"""
     pool_cool = dict(st.get("pool_cool") or {})
+    pool_probed_at = dict(st.get("pool_probed_at") or {})
     q_usage = FB.quota_usage(cfg)
     res_pair = FG.reserved_gpus_by_class(cfg, state=st)
     specs_cache: dict[str, list[dict]] = {}
@@ -6947,13 +7012,7 @@ def _grab_pick_from_pools(
     task_reasons: dict[str, str] = {}
     clean_probed_ids: set[str] = set()
 
-    selected_task: dict[str, Any] | None = None
-    selected_pool: str | None = None
-    selected_spec: str | None = None
-    selected_tier: int | None = None
-    selected_specs_list: list[dict] | None = None
-    had_spec_err = False
-
+    eligible_tasks: list[dict[str, Any]] = []
     for task in ready_cands:
         sid = task.get("sid")
         if sid:
@@ -6964,18 +7023,36 @@ def _grab_pick_from_pools(
                 end, _, _, _, _ = _host_lease_and_state(s_obj, cfg, hosts_by_id, fleet_sts, boots=boots)
                 if end and 0 < end - now <= force_s:
                     continue
+        eligible_tasks.append(task)
+
+    allowed_pools = _grab_select_probe_pools(
+        cfg, rows, eligible_tasks, st, now=now, boots=boots, pool_cool=pool_cool,
+        q_usage=q_usage, res_pair=res_pair, pool_probed_at=pool_probed_at,
+        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+    )
+
+    selected_task: dict[str, Any] | None = None
+    selected_pool: str | None = None
+    selected_spec: str | None = None
+    selected_tier: int | None = None
+    selected_specs_list: list[dict] | None = None
+    had_spec_err = False
+
+    for task in eligible_tasks:
+        sid = task.get("sid")
         matched, reasons, spec_err, effective_probed, auth_lost = _grab_probe_task_tiers(
             cfg, cli, rows, task, st, now=now, next_at=next_at, boots=boots,
             pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
             specs_cache=specs_cache, specs_err_pools=specs_err_pools,
             inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
             human_fn=human_fn, max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+            allowed_pools=allowed_pools, pool_probed_at=pool_probed_at,
         )
         if auth_lost:
             if rows or extra_specs:
                 FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
             last_pool = inspected_pools[-1] if inspected_pools else None
-            return None, None, None, None, None, last_pool, "auth_failed", pool_cool, task_reasons, clean_probed_ids, True
+            return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
         if matched is not None:
             selected_task = task
             selected_pool, selected_spec, selected_tier, selected_specs_list = matched
@@ -7016,7 +7093,7 @@ def _grab_pick_from_pools(
     )
     return (
         selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
-        inspected_pool, check_res, pool_cool, task_reasons, clean_probed_ids, False,
+        inspected_pool, check_res, pool_cool, pool_probed_at, task_reasons, clean_probed_ids, False,
     )
 
 
@@ -7198,7 +7275,7 @@ def auto_grab_tick(
 
         (
             selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
-            inspected_pool, check_res, pool_cool, task_reasons, clean_probed_ids, auth_lost,
+            inspected_pool, check_res, pool_cool, pool_probed_at, task_reasons, clean_probed_ids, auth_lost,
         ) = _grab_pick_from_pools(
             cfg, cli, rows if isinstance(rows, list) else [], ready_cands, st,
             now=now, next_at=next_at, force_s=force_s, slot_map=slot_map, hosts_by_id=hosts_by_id,
@@ -7212,6 +7289,16 @@ def auto_grab_tick(
             d["error_streak"] = 0
             d["next_check_at"] = next_at
             d["pool_cool"] = {k: v for k, v in pool_cool.items() if isinstance(v, (int, float)) and float(v) > now}
+            active_pools = {
+                item["pool"]
+                for t_item in d["tasks"]
+                if t_item.get("status") not in FG.TERMINAL_STATUSES
+                for item in FG.task_targets(t_item)
+            }
+            d["pool_probed_at"] = {
+                k: v for k, v in pool_probed_at.items()
+                if k in active_pools and isinstance(v, (int, float))
+            }
             d["last_check"] = {
                 "t": round(now), "result": check_res, "inspected_pool": inspected_pool,
                 "matched_task": selected_task["id"] if selected_task else None,
