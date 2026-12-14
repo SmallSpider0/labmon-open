@@ -198,6 +198,39 @@ class ProjectTotalsStoreTest(MediumTest):
         DB.keep_usage("h1", [r_keep], t=now + 60, keep_s=30 * 86400)
         self.assertEqual(DB.project_totals(["p1"])["p1"]["gpu_h"], 3.0)
 
+    def test_settled_skipped_row_delete_and_pruned_since_preserved(self):
+        now = 1795100000.0
+        # 1) 时钟回拨早于裁剪水位插入（settled=2），随后 replace_keys / drop_usage_rows 绝不反向错扣
+        s_old, t_old = now - 35 * 86400, now - 34 * 86400
+        r_old = {"s": s_old, "t": t_old, "n": "old_r", "p": "p1", "root": "/r", "queue": "q",
+                 "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0}
+        DB.keep_usage("h1", [r_old], t=t_old + 60, keep_s=30 * 86400)
+        r_cur = {"s": now - 1000, "t": now - 500, "n": "cur_r", "p": "p1", "root": "/r", "queue": "q",
+                 "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0}
+        DB.keep_usage("h1", [r_cur], t=now, keep_s=30 * 86400)   # 裁剪 r_old 并推进水位到 now-30d
+        self.assertEqual(DB.project_totals(["p1"])["p1"]["gpu_h"], 2.0)
+        # 时钟回拨后 r_old 重入库 -> settled=2，随后 replace_keys 与 drop_usage_rows 均不反向错扣
+        DB.keep_usage("h1", [r_old], t=now - 10 * 86400, keep_s=30 * 86400)
+        with closing(sqlite3.connect(self.path)) as conn:
+            st_val = conn.execute("SELECT settled FROM usage WHERE n='old_r'").fetchone()[0]
+        self.assertEqual(st_val, 2)
+        k_old = (round(s_old), "old_r", "/r", "q")
+        DB.keep_usage("h1", [r_old], t=now - 10 * 86400, keep_s=30 * 86400, replace_keys={k_old})
+        self.assertEqual(DB.project_totals(["p1"])["p1"]["gpu_h"], 2.0)
+        DB.drop_usage_rows("h1", {k_old})
+        self.assertEqual(DB.project_totals(["p1"])["p1"]["gpu_h"], 2.0)
+
+        # 2) 已裁剪早期行（s_old）存在时，再删掉更早未裁剪行（s_mid）仍保留保守起点，不误推至 s_late
+        s_mid = s_old - 3600
+        r_mid = {"s": s_mid, "t": now - 100, "n": "mid_r", "p": "p1", "root": "/r", "queue": "q",
+                 "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0}
+        DB.keep_usage("h1", [r_mid], t=now, keep_s=30 * 86400)
+        self.assertEqual(DB.project_totals(["p1"])["p1"]["gpu_since"], int(s_mid))
+        DB.drop_usage_rows("h1", {(round(s_mid), "mid_r", "/r", "q")})
+        tot_after = DB.project_totals(["p1"])["p1"]
+        self.assertEqual((tot_after["gpu_h"], tot_after["jobs"]), (2.0, 2))
+        self.assertLessEqual(tot_after["gpu_since"], int(s_old))
+
     def test_standby_readonly_v2_db_never_upgrades_and_falls_back(self):
         now = 1795100000.0
         _create_v2_with_usage(self.path, [

@@ -661,32 +661,36 @@ def _apply_project_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas
 
 
 def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _TotalsDeltas) -> None:
-    """删除/替换行命中当前最早起点或把 cpu_h 扣零后，按现存 usage 行重校准 gpu_since / cpu_since（#1128）。"""
+    """删除/替换行命中当前最早起点或把 cpu_h 扣零后，按现存 settled=1 的 usage 行重校准 gpu_since / cpu_since（#1128）。
+    若 live_jobs < cur_jobs（存在已裁剪出 30 天窗口的历史行），保留保守起点，绝不误推至较晚任务时间。"""
     if not removed or not _has_table(conn, "project_totals"):
         return
-    need_by_proj: dict[str, dict[str, tuple[float, float, float | None, float | None, bool, bool]]] = {}
+    need_by_proj: dict[str, dict[str, tuple[float, float, int, float | None, float | None, bool, bool]]] = {}
     for (project, gpu), b in removed.items():
         row = conn.execute(
-            "SELECT gpu_h, cpu_h, gpu_since, cpu_since FROM project_totals WHERE project = ? AND gpu = ?",
+            "SELECT gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM project_totals WHERE project = ? AND gpu = ?",
             (project, gpu),
         ).fetchone()
         if row is None:
             continue
-        cur_gh, cur_ch = float(row[0] or 0.0), float(row[1] or 0.0)
-        cur_gs = float(row[2]) if row[2] is not None else None
-        cur_cs = float(row[3]) if row[3] is not None else None
+        cur_gh, cur_ch, cur_jobs = float(row[0] or 0.0), float(row[1] or 0.0), int(row[2] or 0)
+        cur_gs = float(row[3]) if row[3] is not None else None
+        cur_cs = float(row[4]) if row[4] is not None else None
         rem_gs: float | None = b[3]
         rem_cs: float | None = b[4]
         need_gs = (cur_gs is not None and rem_gs is not None and rem_gs <= cur_gs + 1e-6) or (cur_gh <= 1e-9 and cur_gs is not None)
         need_cs = (cur_cs is not None and rem_cs is not None and rem_cs <= cur_cs + 1e-6) or (cur_ch <= 1e-9 and cur_cs is not None)
         if need_gs or need_cs:
-            need_by_proj.setdefault(project, {})[gpu] = (cur_gh, cur_ch, cur_gs, cur_cs, need_gs, need_cs)
+            need_by_proj.setdefault(project, {})[gpu] = (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs)
     if not need_by_proj:
         return
+    has_settled = _has_usage_settled(conn)
+    sql = "SELECT payload FROM usage WHERE p = ? AND settled = 1" if has_settled else "SELECT payload FROM usage WHERE p = ?"
     for project, targets in need_by_proj.items():
+        live_jobs: dict[str, int] = {}
         found_gs: dict[str, float | None] = {}
         found_cs: dict[str, float | None] = {}
-        for (raw,) in conn.execute("SELECT payload FROM usage WHERE p = ?", (project,)).fetchall():
+        for (raw,) in conn.execute(sql, (project,)).fetchall():
             try:
                 u = json.loads(raw)
             except ValueError:
@@ -697,20 +701,29 @@ def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _Totals
             if item is None or item[1] not in targets:
                 continue
             g = item[1]
+            live_jobs[g] = live_jobs.get(g, 0) + item[4]
             if item[5] is not None:
                 found_gs[g] = _min_ts(found_gs.get(g), item[5])
             if item[6] is not None:
                 found_cs[g] = _min_ts(found_cs.get(g), item[6])
-        for gpu, (cur_gh, cur_ch, cur_gs, cur_cs, need_gs, need_cs) in targets.items():
+        for gpu, (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs) in targets.items():
+            all_live = live_jobs.get(gpu, 0) >= cur_jobs
             new_gs = cur_gs
             if need_gs:
-                new_gs = None if cur_gh <= 1e-9 else (found_gs[gpu] if found_gs.get(gpu) is not None else cur_gs)
+                if cur_gh <= 1e-9:
+                    new_gs = None
+                elif all_live:
+                    new_gs = found_gs.get(gpu)
+                else:
+                    new_gs = cur_gs if cur_gs is not None else found_gs.get(gpu)
             new_cs = cur_cs
             if need_cs:
                 if cur_ch <= 1e-9:
+                    new_cs = None
+                elif all_live:
                     new_cs = found_cs.get(gpu)
                 else:
-                    new_cs = found_cs[gpu] if found_cs.get(gpu) is not None else cur_cs
+                    new_cs = cur_cs if cur_cs is not None else found_cs.get(gpu)
             conn.execute(
                 "UPDATE project_totals SET gpu_since = ?, cpu_since = ? WHERE project = ? AND gpu = ?",
                 (new_gs, new_cs, project, gpu),
@@ -756,7 +769,8 @@ def _advance_pruned_t(conn: sqlite3.Connection, hid: str, cutoff: float) -> None
 
 
 def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
-    """将 usage 表中尚未结算（settled = 0）的行在事务内统一结算进 project_totals 并置 settled = 1。
+    """将 usage 表中尚未结算（settled = 0）的行在事务内统一结算进 project_totals：
+    正常结算置 settled = 1，早于主机裁剪水位的跳过并置 settled = 2（删除时不反向扣减）。
     v2→v3 首次迁移与旧版代码回退写入再升回 v3 共用同一幂等路径，绝不漏算也不双算。"""
     if not _has_table(conn, "project_totals") or not _has_usage_settled(conn):
         return 0
@@ -765,12 +779,14 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
         return 0
     pruned_map = _load_pruned_map(conn)
     deltas: _TotalsDeltas = {}
-    mark_ids: list[int] = []
+    mark_settled: list[int] = []
+    mark_skipped: list[int] = []
     for rid, hid, t_val, raw in rows:
-        mark_ids.append(int(rid))
         pt = pruned_map.get(str(hid))
         if pt is not None and float(t_val) < pt:
+            mark_skipped.append(int(rid))
             continue
+        mark_settled.append(int(rid))
         try:
             row = json.loads(raw)
         except ValueError:
@@ -779,11 +795,12 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
             _add_totals_item(deltas, usage_row_totals(row))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
-    for i in range(0, len(mark_ids), 500):
-        part = mark_ids[i:i + 500]
-        qs = ",".join("?" for _ in part)
-        conn.execute(f"UPDATE usage SET settled = 1 WHERE id IN ({qs})", part)
-    return len(mark_ids)
+    for status, ids in ((1, mark_settled), (2, mark_skipped)):
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            conn.execute(f"UPDATE usage SET settled = ? WHERE id IN ({qs})", [status, *part])
+    return len(mark_settled) + len(mark_skipped)
 
 
 def _upgrade_schema(conn: sqlite3.Connection) -> bool:
@@ -1170,7 +1187,7 @@ _HOSTLOG_INSERT = ("INSERT OR IGNORE INTO hostlog(host, t, kind, project, target
 _USAGE_INSERT = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")   # 参数由 _usage_params 生成
 _USAGE_INSERT_SETTLED = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload, settled) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)")   # v3 写入已结算行（#1128）
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")   # v3 写入三态 settled（1=已结算，2=早于裁剪水位已跳过，#1128）
 _HISTORY_INSERT = "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)"   # 参数由 _history_params 生成
 
 
@@ -1985,15 +2002,19 @@ def _insert_usage_rows_in_tx(
     *,
     pruned_t: float | None = None,
 ) -> int:
-    """在当前事务内去重插入 usage（v3 置 settled=1），仅对实际新增且不早于裁剪水位的行累加 project_totals。"""
+    """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。"""
     inserted = 0
     deltas: _TotalsDeltas = {}
-    sql = _USAGE_INSERT_SETTLED if _has_usage_settled(conn) else _USAGE_INSERT
+    has_settled = _has_usage_settled(conn)
     for params, row in batch:
-        cur = conn.execute(sql, params)
+        skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
+        if has_settled:
+            cur = conn.execute(_USAGE_INSERT_SETTLED, (*params, 2 if skip_pruned else 1))
+        else:
+            cur = conn.execute(_USAGE_INSERT, params)
         if cur.rowcount > 0:
             inserted += cur.rowcount
-            if pruned_t is None or float(params[2]) >= pruned_t:
+            if not skip_pruned:
                 _add_totals_item(deltas, usage_row_totals(row))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
@@ -2071,7 +2092,7 @@ def _delete_usage_keys_in_tx(
         if matched:
             ids = [row[0] for row in matched]
             for _, _, row_t, raw, row_settled in matched:
-                if not row_settled or (cutoff is not None and float(row_t) < cutoff):
+                if int(row_settled or 0) != 1 or (cutoff is not None and float(row_t) < cutoff):
                     continue
                 try:
                     old_row = json.loads(raw)
