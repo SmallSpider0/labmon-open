@@ -7116,6 +7116,7 @@ def _grab_pick_from_pools(
     selected_tier: int | None = None
     selected_specs_list: list[dict] | None = None
     had_spec_err = False
+    auth_lost_any = False
     budget_skipped_tasks: list[tuple[dict[str, Any], list[tuple[int, str, str | None, object]]]] = []
     task_outcomes: dict[str, dict[str, Any]] = {}
 
@@ -7132,10 +7133,8 @@ def _grab_pick_from_pools(
             skipped_out=task_skipped, tier_reasons_out=tier_reasons,
         )
         if auth_lost:
-            if rows or extra_specs:
-                FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
-            last_pool = inspected_pools[-1] if inspected_pools else None
-            return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
+            auth_lost_any = True
+            break
         if matched is not None:
             # 拟启动低优任务前，先按高优任务顺序补查前面仅因预算未查的更高优先级任务，绝不让低优任务越权抢卡
             for hi_task, hi_skipped in budget_skipped_tasks:
@@ -7146,10 +7145,8 @@ def _grab_pick_from_pools(
                     pool_probed_at=pool_probed_at, human_fn=human_fn,
                 )
                 if hi_auth_lost:
-                    if rows or extra_specs:
-                        FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
-                    last_pool = inspected_pools[-1] if inspected_pools else None
-                    return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
+                    auth_lost_any = True
+                    break
                 if hi_match is not None:
                     selected_task = hi_task
                     selected_pool, selected_spec, selected_tier, selected_specs_list = hi_match
@@ -7161,7 +7158,7 @@ def _grab_pick_from_pools(
                         hi_out["spec_err"] = hi_out["spec_err"] or hi_err
                     if hi_probed:
                         hi_out["effective_probed"] = True
-            if selected_task is None:
+            if not auth_lost_any and selected_task is None:
                 selected_task = task
                 selected_pool, selected_spec, selected_tier, selected_specs_list = matched
             break
@@ -7172,7 +7169,7 @@ def _grab_pick_from_pools(
         if task_skipped:
             budget_skipped_tasks.append((task, task_skipped))
 
-    # 统一在整轮探测与补查完全结束后结算未选中任务：防高优任务提前记错递增 rev 阻断补查命中，也防补查错被漏计并误清 err_count
+    # 统一在整轮探测与补查结束后结算未选中任务：防提前记错增 rev 阻断补查命中、防补查错漏计，也防后续 AuthError 吞掉前序已确认的普通错误
     selected_id = selected_task["id"] if selected_task is not None else None
     for tid, rec in task_outcomes.items():
         if tid == selected_id:
@@ -7189,7 +7186,7 @@ def _grab_pick_from_pools(
             )
             if tripped and out is not None:
                 out.append(f"自动抢卡任务 {tid} 连续 {cnt} 次出错已自动熔断暂停：{rec['spec_err']}")
-        else:
+        elif not auth_lost_any:
             if rec["effective_probed"]:
                 clean_probed_ids.add(tid)
             if reason_txt:
@@ -7197,6 +7194,10 @@ def _grab_pick_from_pools(
 
     if rows or extra_specs:
         FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
+
+    if auth_lost_any:
+        last_pool = inspected_pools[-1] if inspected_pools else None
+        return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
 
     # 仅当确认整池无任何 1 卡零排队可用空位时才置池级冷却，绝不因单任务指定规格/大卡数不匹配误伤整池（#1108 红队 P2）
     for tpool, sp_list in specs_cache.items():

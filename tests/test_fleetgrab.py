@@ -1514,6 +1514,18 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         self.assertIn(f"第1档 {POOL_A} 规格查询失败", hi_after["last_reason"])
         self.assertNotIn("本轮预算已满", hi_after["last_reason"])
 
+        # 场景 3：前序任务遇普通 502 错后，后续任务触发 AuthError → 前序任务普通错仍须如实结算（不漏记 err_count/last_reason）
+        FG.update_task(t_hi["id"], lambda x: x.update(status="waiting", err_count=0, last_reason=None, next_retry_at=None), now=T0 + 700)
+        FG.update_task(t_lo["id"], lambda x: (x.update(status="waiting", attempt=None, next_retry_at=None), FG.reset_unsubmitted_match(x)), now=T0 + 700)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 800), pool_probed_at={}, pool_cool={}))
+        orig_specs = cli.specs
+        cli.specs = lambda pid: (_ for _ in ()).throw(P.AuthError("401")) if pid == "p-ex-3" else orig_specs(pid)
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 800, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None, rng=random.Random(3))
+        cli.specs = orig_specs
+        hi_auth = next(x for x in FG.load_state()["tasks"] if x["id"] == t_hi["id"])
+        self.assertEqual(hi_auth["err_count"], 1)
+        self.assertIn(f"第1档 {POOL_A} 规格查询失败", hi_auth["last_reason"])
+
 
 if __name__ == "__main__":
     import unittest
