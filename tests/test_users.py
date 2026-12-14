@@ -2411,9 +2411,9 @@ worker_home = "/data/lab/labmon"
         self.assertIs(w_u[1]["shared"], True)
         self.assertNotIn("secret-pool-id", json.dumps(cleaned_u, ensure_ascii=False))
 
-        # 6. #876：_clean_waiting_row 裁剪不可见 pos.hold_host，保留可见 hold_host，且绝不原地污染原快照（双序零污染）
-        raw_w = {"kind": "queue", "project": "alice-proj", "name": "a_starve", "why": "显存不够", "since": T0 - 5 * 3600,
-                 "pos": {"n": 1, "starve": 240, "barrier": False, "hold_host": "secret-hold-host"}}
+        # 6. _clean_waiting_row 裁剪不可见 pos.hold_host，保留可见 hold_host，且绝不原地污染原快照（双序零污染）
+        raw_w = {"kind": "queue", "project": "alice-proj", "name": "a_wait", "why": "显存不够", "since": T0 - 5 * 3600,
+                 "pos": {"n": 1, "barrier": False, "hold_host": "secret-hold-host"}}
         c_user = U._clean_waiting_row(raw_w, {"alice-proj"}, vis_hosts={"h1", "h2"})
         self.assertNotIn("hold_host", c_user["pos"])
         self.assertEqual(raw_w["pos"]["hold_host"], "secret-hold-host")
@@ -2454,22 +2454,22 @@ worker_home = "/data/lab/labmon"
                         "root": "/data/bob/sec", "queue": "jobs/b.txt", "gpu_n": 1, "code": "ram_est",
                         "why": "内存不够：要 24.0 GiB（提示值）+ 余量 8.0 GiB；实际物理内存充裕，是在跑的 1 个手写 ram= 任务记账共 30 GiB",
                         "since": T0 - 16000, "start": T0 + 600,
-                        "pos": {"n": 1, "barrier": True, "starve_hold": "同变体稳定在跑峰值 2.0 GiB 远低于声明 24 GiB"},
+                        "pos": {"n": 1, "barrier": True, "hold_host": "h1"},
                     },
                     {
                         "kind": "queue", "project": "alice-proj", "name": "alice_wait_1", "tag": "alice_tag",
                         "root": "/data/alice/p", "queue": "jobs/a.txt", "gpu_n": 1, "code": "ram_est",
                         "why": "内存不够：要 20.0 GiB（提示值）+ 余量 8.0 GiB；实际物理内存充裕",
                         "since": T0 - 15000, "start": T0 + 900,
-                        "pos": {"n": 2, "barrier": False, "starve_hold": "在跑手写 ram= 记账虚高（假性等内存）"},
+                        "pos": {"n": 2, "barrier": False, "hold_host": "h1"},
                     },
                 ],
             },
         }
 
-    def test_live_ram_shrink_and_starve_hold_dual_order_isolation(self):
-        """#873：同进程「先管理员后普通用户 / 先普通用户后管理员」双序投影零污染；
-        他人运行中 ram_shrunk / ram_fit / use.ram_pk0 与等待中 ram_est 原文 / pos.starve_hold / tag 彻底剥离，
+    def test_live_ram_shrink_and_waiting_dual_order_isolation(self):
+        """同进程「先管理员后普通用户 / 先普通用户后管理员」双序投影零污染；
+        他人运行中 ram_shrunk / ram_fit / use.ram_pk0 与等待中 ram_est 原文 / tag 彻底剥离，
         本人条目完整保留，room.ram_oom_until 在视图层剥离且原快照零原地篡改。"""
         T0 = 1_795_120_000
         raw_host = self._ram_shrink_host(T0)
@@ -2504,16 +2504,15 @@ worker_home = "/data/lab/labmon"
             self.assertEqual((w_other["other"], w_other["state"], w_other["why"], w_other["pos"]),
                              (True, "ram", "等待可用内存", {"n": 1, "barrier": True}))
             self.assertNotIn("tag", w_other)
-            self.assertNotIn("starve_hold", w_other["pos"])
-            self.assertEqual((w_own["state"], w_own["pos"]["starve_hold"]),
-                             ("ram", "在跑手写 ram= 记账虚高（假性等内存）"))
+            self.assertNotIn("hold_host", w_other["pos"])
+            self.assertEqual((w_own["state"], w_own["pos"]["hold_host"]), ("ram", "h1"))
 
         for va in (va1, va2):
             self.assertNotIn("ram_oom_until", va["status"]["room"])
             self.assertEqual(va["status"]["room"]["ram_shrink_off"], "物理内存水位偏高")
             self.assertEqual(va["status"]["running"][0]["ram_shrunk"], {"from": 32.0, "to": 8.0, "peak": 2.0})
             self.assertEqual(va["status"]["waiting"][0]["state"], "ram")
-            self.assertIn("starve_hold", va["status"]["waiting"][0]["pos"])
+            self.assertEqual(va["status"]["waiting"][0]["pos"]["hold_host"], "h1")
 
     def _room_hold_host(self, T0, bob_slug, alice_slug):
         return {

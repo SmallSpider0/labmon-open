@@ -1,4 +1,4 @@
-"""共有算力池多机单点预约排空（exclusive=host/gpu、防饿死屏障与共享认领撞车静默跳过）测试。
+"""共有算力池多机单点预约排空（exclusive=host/gpu、30 分钟屏障与共享认领撞车静默跳过）测试。
 
 已迁至 SmallTest / MediumTest + Hosts.sched/share + gpu_info/running_entry + subTest 表驱动，所有测试方法 <= 60 行。
 """
@@ -133,7 +133,7 @@ class PoolSingleHoldTest(MediumTest):
         w.gpu_now = lambda: []
         w.keepalive = ka_fn or (lambda need: None)
 
-    def _admit_step(self, w, pol, now, *, prep_hook=None, assign_holds=True, use=None, cuse=None, active_runs=None, eta_fn=None, raw_gpus=None, launch_fn=None, track_s_jobs=False):
+    def _admit_step(self, w, pol, now, *, prep_hook=None, assign_holds=True, use=None, cuse=None, eta_fn=None, raw_gpus=None, launch_fn=None, track_s_jobs=False):
         w.peer_t = 0
         w.peers(now, every=0)
         qs = w.registry()
@@ -162,10 +162,9 @@ class PoolSingleHoldTest(MediumTest):
                 return None
             return w.place(r, S, launch=_rec)
 
-        ar = w.active_gpu_runs(now, pol) if active_runs is True else active_runs
         out = self.m.admit(
             admit_reqs, set(), pol, dict(use or {}), now, _place, eta_fn or (lambda r: None),
-            cuse=dict(cuse or {}), contended=True, active_runs=ar, holds=w.excl_hold,
+            cuse=dict(cuse or {}), contended=True, holds=w.excl_hold,
         )
         return launched, out
 
@@ -232,20 +231,21 @@ class PoolSingleHoldTest(MediumTest):
         for hid, rem_s in (("h1", 600), ("h2", 3000)):
             self._peer_status(hid, 1, rem_s=rem_s, vram_mb=30720.0, free_mb=51200.0, share={"run": [["pb", 0.375, now - 600, now + rem_s, []]]})
         hook = lambda r: r.__setitem__("since", now - 5 * 3600) if r["name"] == "big_vram" else None  # noqa: E731
-        l1, out1 = self._admit_step(w1, p1, now, prep_hook=hook, active_runs=True, eta_fn=lambda r: now + 600)
+        l1, out1 = self._admit_step(w1, p1, now, prep_hook=hook, eta_fn=lambda r: now + 600)
         self.assertNotIn("norm_job", l1)
         big1 = next(pos for r, _, pos in out1 if r["name"] == "big_vram")
-        self.assertEqual((bool(big1.get("barrier")), big1.get("starve")), (True, 240))
+        self.assertEqual((bool(big1.get("barrier")), "starve" in big1), (True, False))
 
-        l2, out2 = self._admit_step(w2, p2, now, prep_hook=hook, active_runs=True, eta_fn=lambda r: now + 600)
+        l2, out2 = self._admit_step(w2, p2, now, prep_hook=hook, eta_fn=lambda r: now + 600)
         self.assertIn("norm_job", l2)
         why2, pos2 = next((why, pos) for r, why, pos in out2 if r["name"] == "big_vram")
-        self.assertEqual((bool(pos2.get("barrier")), pos2.get("starve"), pos2.get("hold_host")), (False, 240, "h1"))
-        self.assertIn("已等满 240 分钟排最前，本机此刻放不下且已由主机 h1 预约排空", why2)
+        self.assertEqual((bool(pos2.get("barrier")), "starve" in pos2, pos2.get("hold_host")), (False, False, "h1"))
+        self.assertIn("已由主机 h1 预约排空", why2)
         self.assertIn("本机不陪等", why2)
+        self.assertNotIn("排最前", why2)
         cli = self.m.format_status({"t": now, "waiting": [{"queue": "q.txt", "project": "pa", "name": "big_vram", "why": why2, "pos": pos2, "start": None}]}, up=True, now=now)
-        self.assertIn("等满 240 分钟排到最前（已由主机 h1 预约排空，本机不陪等）", cli)
         self.assertNotIn("，屏障", cli)
+        self.assertNotIn("排到最前", cli)
 
     def test_failover_on_offline_disk_gate_drain_and_theirs(self):
         now = self.hosts.freeze()
@@ -406,16 +406,15 @@ class PoolSingleHoldTest(MediumTest):
             self.assertFalse(self.m.host_can_hold(dict(base_st, waiting=[{"kind": "queue", "root": q["root"], "queue": q["jobs"], **bad_w}]), "p1", "pa", pk_q, "plain_ex"), bad_w)
         self.assertTrue(self.m.host_can_hold(dict(base_st, waiting=[{"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "miss": False, "held": None, "dep": None}]), "p1", "pa", pk_q, "plain_ex"))
 
-    def test_starve_scenario_a_already_running_user_never_beats_high_weight(self):
+    def test_fair_order_across_pool_ignores_long_wait_override(self):
         now = self.hosts.now()
-        own = {"p_low": "u_low", "p_low2": "u_low", "p_hi": "u_high"}
+        own = {"p_low": "u_low", "p_hi": "u_high"}
         pw = {"u_high": 4.0, "u_low": 1.0}
         w1, p1 = self._pool_worker("h1", ["h1", "h2"], ngpus=1, own=own, pw=pw)
         w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=1, own=own, pw=pw)
         self.hosts.share("p1", "q_low", ["low_wait|sleep 10   # gpus=1 vram=50 est_min=30"], "p_low")
         self.hosts.share("p1", "q_hi", ["hi_new|sleep 10   # gpus=1 vram=50 est_min=30"], "p_hi")
-        self._put_run(w1, "low_bg", "p_low2", ["GPU-h1-0"], t0=now - 600, est_min=30.0, vram=10.0)
-        self._peer_status("h1", 1, rem_s=1200, share={"run": [["p_low2", 0.125, now - 600, now + 1200, []]]}, running=[{"project": "p_low2", "name": "low_bg", "gpus": ["GPU-h1-0"], "hold": False}])
+        self._peer_status("h1", 1, share={"run": []}, running=[])
         self._peer_status("h2", 1, share={"run": []}, running=[])
 
         for label, w, pol, mark_no_hold, raw_free in (("holder_h1", w1, p1, False, 66560.0), ("non_holder_h2", w2, p2, True, 56320.0)):
@@ -423,137 +422,80 @@ class PoolSingleHoldTest(MediumTest):
                 r["since"] = now - 5 * 3600 if r["name"] == "low_wait" else now - 60
                 if mark_no_hold and r["name"] == "low_wait":
                     r["no_hold"] = "h1"
-            launched, out = self._admit_step(w, pol, now, prep_hook=_hook, assign_holds=False, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, active_runs=True, raw_gpus=[(0, f"GPU-{w.host}-0", raw_free)], track_s_jobs=True)
+            launched, out = self._admit_step(w, pol, now, prep_hook=_hook, assign_holds=False,
+                                             use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0},
+                                             raw_gpus=[(0, f"GPU-{w.host}-0", raw_free)], track_s_jobs=True)
             self.assertEqual(launched, ["hi_new"], label)
             self.assertNotIn("starve", next(pos for r, _, pos in out if r["name"] == "low_wait"), label)
 
-        w2.running.clear()
-        self._put_run(w2, "low_cpu", "p_low2", [], t0=now - 600, est_min=30.0, vram=0.0, cpus=2)
-        self._put_run(w2, "hold_low", "p_low2", [], t0=now - 600, est_min=30.0, vram=0.0, cpus=0)
-        self._peer_status("h1", 1, share={"run": []}, running=[])
-        w2.peer_t = 0
-        w2.peers(now, every=0)
-        self.assertEqual(self.m.starve_active_owners(p2, w2.active_gpu_runs(now, p2), now=now), set())
-
-    def test_starve_scenario_b_par4_single_quota_across_pool_and_race_skip(self):
+    def test_shared_claim_race_returns_skip_and_keeps_uniqueness(self):
         now = self.hosts.now()
-        own, pw = {"p_low": "u_low", "p_hi": "u_high"}, {"u_high": 4.0, "u_low": 1.0}
-        w1, p1 = self._pool_worker("h1", ["h1", "h2"], ngpus=2, own=own, pw=pw)
-        w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=2, own=own, pw=pw)
-        q_low = self.hosts.share("p1", "q_low", ["# labmon: par=4"] + [f"low_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)], "p_low")
-        self.hosts.share("p1", "q_hi", ["# labmon: par=4"] + [f"hi_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)], "p_hi")
-        self._peer_status("h1", 2, share={"run": []}, running=[])
-        self._peer_status("h2", 2, share={"run": []}, running=[])
-
-        def _claim_launch(w):
-            def _fn(r, cs, launched, _S):
-                att, why, raced = self.m.claim_try(r["q"], r["name"], w.host, now)
-                if att is None:
-                    return self.m.SKIP if raced else (why or "认领失败", False)
-                self.m.confirm_claim(r["q"], r["name"], w.host, att, 30000 + len(launched))
-                self._put_run(w, r["name"], r["project"], [c["uuid"] for c in cs], t0=now, est_min=30.0, vram=50.0, pid=30000 + len(launched))
-                launched.append(r["name"])
-                return None
-            return _fn
-
-        hook = lambda r: r.__setitem__("since", now - 5 * 3600 if r["project"] == "p_low" else now - 60)  # noqa: E731
-        l1, out1 = self._admit_step(w1, p1, now, prep_hook=hook, assign_holds=False, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, active_runs=True, launch_fn=_claim_launch(w1))
-        self.assertEqual(l1, ["low_1", "hi_1"])
-        self.assertTrue(all("starve" not in pos for r, _, pos in out1 if r["project"] == "p_low"))
-
-        w2.peer_t = now
-        qs2 = w2.registry()
-        w2.queue_durs(qs2)
-        _, reqs2 = w2.requests(qs2, False, pol=p2)
-        for r in reqs2:
-            w2.prep(r, now, {"tags": {}})
-            hook(r)
-        l2 = []
-        out2 = self.m.admit(reqs2, set(), p2, {"p_low": 20.0, "p_hi": 0.0}, now, lambda r: w2.place(r, w2.snapshot({"tags": {}}, [(g["i"], g["uuid"], g["free"]) for g in w2.info["gpus"]], []), launch=lambda rr, cs: _claim_launch(w2)(rr, cs, l2, None)), lambda r: None, cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=w2.active_gpu_runs(now, p2))
-        self.assertEqual(l2, ["hi_2", "hi_3"])
-        self.assertTrue(all("starve" not in pos for r, _, pos in out2 if r["project"] == "p_low"))
-
-        r_l1, r_l2, r_hi = ({"key": k, "kind": "queue", "project": pr, "name": nm, "since": s, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
-                            for k, pr, nm, s in (("k1", "p_low", "low_1", now - 5 * 3600), ("k2", "p_low", "low_2", now - 5 * 3600), ("kh", "p_hi", "hi_1", now - 60)))
-        for skip_tok, expect in ((self.m.SKIP_ACTIVE, ["hi_1", "low_2"]), (self.m.SKIP, ["low_2", "hi_1"])):
-            picked = []
-            self.m.admit([r_l1, r_l2, r_hi], set(), p2, {"p_low": 20.0, "p_hi": 0.0}, now, lambda r: skip_tok if r["name"] == "low_1" else (picked.append(r["name"]) and None), cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=[])
-            self.assertEqual(picked, expect)
-        self.assertTrue(os.path.exists(os.path.join(q_low["state"], "current")))
-
-    def _run_skip_quota_case(self, w2, p2, now, tag, q_a_lines, mutate, expect_first):
-        q_a = self.hosts.share("p1", f"qa_{tag}", q_a_lines, "p_low1")
-        q_b = self.hosts.share("p1", f"qb_{tag}", [f"keep_{tag}|sleep 10   # gpus=1 vram=50 est_min=30"], "p_low2")
-        q_h = self.hosts.share("p1", f"qh_{tag}", [f"hi_{tag}|sleep 10   # gpus=1 vram=50 est_min=30"], "p_hi")
-        qs = [q_a, q_b, q_h]
-        w2.running.clear()
-        w2.shared_claims_active = []
-        w2.queue_durs(qs)
-        _, reqs = w2.requests(qs, False, pol=p2)
-        for r in reqs:
-            w2.prep(r, now, {"tags": {}})
-            r["since"] = now - 5 * 3600 - 120 if r["project"] == "p_low1" else (now - 5 * 3600 if r["project"] == "p_low2" else now - 60)
-        mutate(q_a)
-        launched = []
-        s_box = [w2.snapshot({"tags": {}}, [(0, "GPU-h2-0", 81920.0)], [])]
-        def _pl(r):
-            if r["q"] is q_a:
-                return w2.start(r["q"], r, [])
-            return w2.place(r, s_box[0], launch=lambda rr, cs: (launched.append(rr["name"]), s_box[0]["jobs"].append(self.m.acct_job(w2.as_job(rr), cs, now, None, s_box[0]["cpu_cap"], 1))) and None)
-        self.m.admit(reqs, set(), p2, {"p_low1": 20.0, "p_low2": 20.0, "p_hi": 0.0}, now, _pl, lambda r: None, cuse={"p_low1": 20.0, "p_low2": 20.0, "p_hi": 0.0}, contended=True, active_runs=[])
-        self.assertEqual(launched, [expect_first], tag)
-
-    def test_skip_deleted_and_done_rows_never_consume_starve_quota(self):
-        now = self.hosts.now()
-        w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=1, own={"p_low1": "u_low", "p_low2": "u_low", "p_hi": "u_high"}, pw={"u_high": 4.0, "u_low": 1.0})
-        w2._tick_pol = p2
+        w1, p1 = self._pool_worker("h1", ["h1", "h2"], ngpus=2, own={"p_a": "ua", "p_b": "ub"})
+        w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=2, own={"p_a": "ua", "p_b": "ub"})
         cases = [
-            ("del", ["gone_del|sleep 10   # gpus=1 vram=50 est_min=30"], lambda q: Path(q["jobs_path"]).write_text("# empty\n", encoding="utf-8"), "keep_del"),
-            ("done", ["done_row|sleep 10   # gpus=1 vram=50 est_min=30"], lambda q: (Path(q["state"]) / "done_row.done").write_text("", encoding="utf-8"), "keep_done"),
-            ("cpu", ["cpu_row|sleep 10   # gpus=0 cpus=2 est_min=30"], lambda q: self.m.claim_try(q, "cpu_row", "h1", now), "keep_cpu"),
-            ("gpu", ["gpu_row|sleep 10   # gpus=1 vram=50 est_min=30"], lambda q: self.m.claim_try(q, "gpu_row", "h1", now), "hi_gpu"),
+            ("claimed", ["r1|sleep 10   # gpus=1 vram=20 est_min=30"], lambda q: self.m.claim_try(q, "r1", "h1", now)),
+            ("full_par", ["# labmon: par=1", "r1|sleep 10   # gpus=1 vram=20 est_min=30", "r2|sleep 10   # gpus=1 vram=20 est_min=30"],
+             lambda q: self.m.claim_try(q, "r2", "h1", now)),
+            ("deleted", ["r1|sleep 10   # gpus=1 vram=20 est_min=30"], lambda q: Path(q["jobs_path"]).write_text("# empty\n", encoding="utf-8")),
+            ("done", ["r1|sleep 10   # gpus=1 vram=20 est_min=30"], lambda q: (Path(q["state"]) / "r1.done").write_text("", encoding="utf-8")),
         ]
-        for tag, lines, fn, exp in cases:
+        for tag, lines, mutate in cases:
             with self.subTest(case=tag):
-                self._run_skip_quota_case(w2, p2, now, tag, lines, fn, exp)
-        self.assertTrue(any(x[0] == "p_low1" and x[1] == "h1" and x[3] == "gpu_row" for x in w2.shared_claims_active))
+                q_a = self.hosts.share("p1", f"qa_{tag}", lines, "p_a")
+                q_b = self.hosts.share("p1", f"qb_{tag}", [f"next_{tag}|sleep 10   # gpus=1 vram=20 est_min=30"], "p_b")
+                w2.queue_durs([q_a, q_b])
+                _, reqs = w2.requests([q_a, q_b], False, pol=p2)
+                for r in reqs:
+                    w2.prep(r, now, {"tags": {}})
+                mutate(q_a)
+                r_first = next(r for r in reqs if r["name"] == "r1")
+                w2.excl_hold[r_first["key"]] = {"cards": ["GPU-h2-0"], "until": None}
+                res = w2.start(q_a, r_first, [])
+                self.assertIs(res, self.m.SKIP)
+                self.assertNotIn(r_first["key"], w2.excl_hold)
+        # 真实读失败（非撞车）返回原因而非 SKIP
+        q_bad = self.hosts.share("p1", "q_bad", ["b1|sleep 10   # gpus=1 vram=20 est_min=30"], "p_a")
+        Path(q_bad["jobs_path"]).unlink()
+        att, why, raced = self.m.claim_try(q_bad, "b1", w1.host, now)
+        self.assertEqual((att, raced), (None, False))
+        self.assertIn("清单读不到", why)
 
-        p2["pool_hosts"] = ["h1", "h2", "h3", "h_dead"]
-        w2._tick_pol = p2
-        self.hosts.status("h1", age=1.0, share={"run": []}, running=[])
-        self.hosts.status("h3", age=1.0, share={"run": []}, running=[])
-        self.hosts.status("h_dead", age=3600.0, share={"run": []}, running=[])
-        w2.peer_t = 0
-        w2.peers(now, every=0)
-        self.assertEqual(("h3" in w2.peer_st, "h_dead" in w2.peer_st), (True, False))
-        self._run_skip_quota_case(w2, p2, now, "stale", ["# labmon: par=2", "wait_gpu|sleep 10   # gpus=1 vram=50 est_min=30", "frozen_gpu|sleep 10   # gpus=1 vram=50 est_min=30", "live_cpu|sleep 10   # gpus=0 cpus=2 est_min=30"],
-                                  lambda q: (self.m.claim_try(q, "frozen_gpu", "h_dead", now - 3600), self.m.claim_try(q, "live_cpu", "h3", now)), "keep_stale")
-        self.assertEqual((w2.shared_claims_active, w2.peer_gpu_runs(now, p2)), ([], []))
+    def test_shared_claim_fresh_scope_and_expiry(self):
+        now = self.hosts.now()
+        f = self.m.shared_claim_fresh
+        peers = {"h1": {"t": now - 10}}
+        self.assertTrue(f("h1", now - 5, now, peer_st=peers, sc_set={"h1", "h2"}, gone=(), self_host="h2"))
+        self.assertFalse(f("h1", now - 5, now, peer_st=peers, sc_set={"h1", "h2"}, gone=("h1",), self_host="h2"))
+        self.assertFalse(f("h2", now - 5, now, peer_st=peers, sc_set={"h1", "h2"}, self_host="h2", allow_self=False))
+        self.assertTrue(f("h2", now - 5, now, peer_st=peers, sc_set={"h1", "h2"}, self_host="h2", allow_self=True))
+        self.assertFalse(f("h_out", now - 5, now, peer_st={"h_out": {"t": now}}, sc_set={"h1", "h2"}, self_host="h2"))
+        self.assertTrue(f("h_new", now - 30, now, peer_st={}, sc_set=None, self_host="h2"))
+        self.assertFalse(f("h_dead", now - self.m.STATUS_STALE_S - 10, now, peer_st={}, sc_set=None, self_host="h2"))
 
-    def test_starve_scenario_c_non_holder_preempts_when_fits_and_releases_holder(self):
+    def test_non_holder_preempts_when_fits_and_releases_holder(self):
         now = self.hosts.now()
         own, pw = {"p_low": "u_low", "p_hi": "u_high"}, {"u_high": 4.0, "u_low": 1.0}
         w1, p1 = self._pool_worker("h1", ["h1", "h2"], ngpus=1, own=own, pw=pw)
         w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=1, own=own, pw=pw)
         self._stub_tick_worker(w1)
         self._stub_tick_worker(w2)
-        q_starve = self.hosts.share("p1", "q_starve", ["big_starve|sleep 30   # gpus=1 vram=50 est_min=30"], "p_low")
+        q_big = self.hosts.share("p1", "q_big_sh", ["big_sh|sleep 30   # gpus=1 vram=50 est_min=30"], "p_low")
         self.hosts.share("p1", "q_hi", ["hi_new|sleep 30   # gpus=1 vram=50 est_min=30"], "p_hi")
         self._put_run(w1, "bg1", "p_other", ["GPU-h1-0"], t0=now - 600, est_min=20.0, vram=40.0)
         self._peer_status("h2", 1, rem_s=3000, vram_mb=40960.0, share={"run": []}, running=[])
 
         qs1 = w1.registry()
-        w1.wsince = {next(q["key"] for q in qs1 if q["root"] == q_starve["root"]): ("big_starve", now - 5 * 3600, False)}
+        w1.wsince = {next(q["key"] for q in qs1 if q["root"] == q_big["root"]): ("big_sh", now - 5 * 3600, False)}
         with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h1-0", 40960.0)]):
             w1.peer_t = 0
             w1.tick(qs1, False)
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
-        self.assertTrue(any(p[1] == "big_starve" for p in (st1.get("pool_holds") or ())))
+        self.assertTrue(any(p[1] == "big_sh" for p in (st1.get("pool_holds") or ())))
 
         self._peer_status("h1", 1, rem_s=600, vram_mb=40960.0, pool_holds=st1.get("pool_holds") or [], share={"run": []}, running=[])
         def _hook(r):
-            r["since"] = now - 5 * 3600 if r["name"] == "big_starve" else now - 60
-            if r["name"] == "big_starve":
+            r["since"] = now - 5 * 3600 if r["name"] == "big_sh" else now - 60
+            if r["name"] == "big_sh":
                 r["no_hold"], r["hold_eta"] = "h1", "（预计约 10 分钟后腾空）"
         def _launch_h2(r, cs, launched, _S):
             att, why, raced = self.m.claim_try(r["q"], r["name"], w2.host, now)
@@ -563,14 +505,14 @@ class PoolSingleHoldTest(MediumTest):
             self._put_run(w2, r["name"], r["project"], [c["uuid"] for c in cs], t0=now, est_min=30.0, vram=50.0, pid=40001)
             launched.append(r["name"])
             return None
-        l2, _ = self._admit_step(w2, p2, now, prep_hook=_hook, assign_holds=False, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, active_runs=True, launch_fn=_launch_h2)
-        self.assertEqual(l2, ["big_starve"])
+        l2, _ = self._admit_step(w2, p2, now, prep_hook=_hook, assign_holds=False, use={"p_low": 0.0, "p_hi": 20.0}, cuse={"p_low": 0.0, "p_hi": 20.0}, launch_fn=_launch_h2)
+        self.assertEqual(l2, ["big_sh"])
         with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h1-0", 40960.0)]):
             w1.peer_t = 0
             w1.tick(w1.registry(), False)
-        self.assertFalse(any(p[1] == "big_starve" for p in (json.loads(Path(w1.p.status).read_text(encoding="utf-8")).get("pool_holds") or ())))
+        self.assertFalse(any(p[1] == "big_sh" for p in (json.loads(Path(w1.p.status).read_text(encoding="utf-8")).get("pool_holds") or ())))
 
-        q_ex = self.hosts.share("p1", "q_ex_s", ["ex_starve|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20"], "p_low")
+        q_ex = self.hosts.share("p1", "q_ex_s", ["ex_sh|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20"], "p_low")
         w2.running.clear()
         self._put_run(w2, "bg_ex", "p_other", ["GPU-h2-0"], t0=now - 600, est_min=40.0, vram=10.0)
         w2.queue_durs([q_ex])
@@ -578,15 +520,9 @@ class PoolSingleHoldTest(MediumTest):
         for r in reqs_ex:
             w2.prep(r, now, {"tags": {}})
             r.update(since=now - 5 * 3600, no_hold="h1", hold_eta="（预计约 10 分钟后腾空）")
-        out_ex = self.m.admit(reqs_ex, set(), p2, {}, now, lambda r: w2.place(r, w2.snapshot({"tags": {}}, [(0, "GPU-h2-0", 70000.0)], [])), lambda r: None, cuse={}, contended=True, active_runs=[])
-        self.assertEqual((w2.excl_hold, len(out_ex), bool(out_ex[0][2].get("barrier")), out_ex[0][2].get("starve"), out_ex[0][2].get("hold_host")), ({}, 1, False, 240, "h1"))
-        self.assertEqual(out_ex[0][1], "已等满 240 分钟排最前，本机此刻放不下且已由主机 h1 预约排空（预计约 10 分钟后腾空），本机不陪等")
-
-    def _put_h1_zero_vram(self, w1, now, t1_val, est_min=25.0, running_on=True):
-        running = [{"project": "p_low_zero", "name": "z_gpu", "gpus": ["GPU-h1-0"], "vram": 0.0, "t0": now - 600, "est_min": est_min, "hold": False}] if running_on else []
-        plan = {"t": now, "lanes": [{"project": "p_low_zero", "kind": "queue", "jobs": [{"name": "z_gpu", "run": True, "t0": round(now - 600), "t1": None if t1_val is None else round(t1_val), "gpus": [0]}]}]} if running_on else {"t": now, "lanes": []}
-        sh_run = [["p_low_zero", 0.0, now - 600, round(t1_val) if t1_val is not None else now + 1800, []]] if running_on else []
-        self.hosts.status("h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=_peer_room(1), info=w1.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[], share={"run": sh_run}, running=running, plan=plan)
+        out_ex = self.m.admit(reqs_ex, set(), p2, {}, now, lambda r: w2.place(r, w2.snapshot({"tags": {}}, [(0, "GPU-h2-0", 70000.0)], [])), lambda r: None, cuse={}, contended=True)
+        self.assertEqual((w2.excl_hold, len(out_ex), bool(out_ex[0][2].get("barrier")), "starve" in out_ex[0][2], out_ex[0][2].get("hold_host")), ({}, 1, False, False, "h1"))
+        self.assertIn("由主机 h1 预约排空", out_ex[0][1])
 
     def _add_local_q(self, w, name, project, line):
         rdir = self.d / name
@@ -596,82 +532,14 @@ class PoolSingleHoldTest(MediumTest):
         touch_changed(Path(w.p.queues) / f"{name}.json", json.dumps({"root": str(rdir), "jobs": "jobs/q.txt", "project": project, "gpus": None}))
         return rdir
 
-    def _run_backlog_starve(self, w2, p2, now):
-        bl_starve = w2.peer_gpu_runs(now, p2)
-        est = {"vram": 50.0, "ram": 4.0, "cpus": 2, "src": "hint", "ram_src": "hint", "cpu_src": "hint"}
-        h_sp = {"ngpu": 1, "vram": 50.0, "ram": 4.0, "cpus": 2, "excl": None, "tag": None, "deps": [], "deps_any": [], "gang": None, "gn": None, "needs": []}
-        bl_lists = [
-            {"key": "bl_lo", "project": "p_low", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["h2"], "jobs": [w2.job_spec("low_bl", h_sp, est, 30.0, None, 36.0)]},
-            {"key": "bl_hi", "project": "p_hi", "par": 1, "since": now - 60, "run": [], "hosts": ["h2"], "jobs": [w2.job_spec("hi_bl", h_sp, est, 30.0, None, 36.0)]},
-        ]
-        bl0, _ = self.m.backlog_sched(now, bl_lists, {"h2": _peer_room(1)}, pol=p2, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, peer_runs=w2.share_parts(now, p2)[0], starve_runs=bl_starve)
-        bl20, _ = self.m.backlog_sched(now, bl_lists, {"h2": _peer_room(1, jobs=[[now, now + 1200, "bg_h2", [0], [51200.0], 4.0, 2.0, 1, None, None, 0, 0, []]])}, pol=p2, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, peer_runs=w2.share_parts(now, p2)[0], starve_runs=bl_starve)
-        return ({e["name"]: round((e["t0"] - now) / 60) for e in bl0}, {e["name"]: round((e["t0"] - now) / 60) for e in bl20})
-
-    def test_peer_zero_vram_gpu_run_consistent_across_admit_forecast_backlog_fit(self):
+    def test_fit_queue_block_matches_tick_on_shared_pool_barrier(self):
         now = self.hosts.now()
-        own, pw = {"p_low": "u_low", "p_low_zero": "u_low", "p_hi": "u_high"}, {"u_high": 4.0, "u_low": 1.0}
-        w1, _ = self._pool_worker("h1", ["h1", "h2"], ngpus=1, own=own, pw=pw)
-        w2, p2 = self._pool_worker("h2", ["h1", "h2"], ngpus=1, own=own, pw=pw)
-        self.hosts.usage("h1", [usage_row("past_lo", "p_low", now - 7200, now - 3600, cards=20.0, c_spans=[[now - 7200, now - 3600]])])
-        w2.reload_hist()
-        r_lo = self._add_local_q(w2, "loc_lo", "p_low", "low_wait|sleep 10   # gpus=1 vram=50 est_min=30")
-        self._add_local_q(w2, "loc_hi", "p_hi", "hi_new|sleep 10   # gpus=1 vram=50 est_min=30")
-        self._put_h1_zero_vram(w1, now, now + 900)
-
-        qs2 = w2.registry()
-        w2.wsince = {next(q["key"] for q in qs2 if q["root"] == str(r_lo)): ("low_wait", now - 5 * 3600, False)}
-        hook = lambda r: r.__setitem__("since", now - 5 * 3600 if r["name"] == "low_wait" else now - 60)  # noqa: E731
-        launched, out_a = self._admit_step(w2, p2, now, prep_hook=hook, assign_holds=False, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0}, active_runs=True, track_s_jobs=True)
-        self.assertEqual(launched, ["hi_new"])
-        self.assertNotIn("starve", next(pos for r, _, pos in out_a if r["name"] == "low_wait"))
-
-        _, reqs2 = w2.requests(qs2, False, pol=p2)
-        for r in reqs2:
-            w2.prep(r, now, {"tags": {}})
-            hook(r)
-        plan_m = lambda base: {j["name"]: round((j["t0"] - base) / 60) for ln in w2.plan["lanes"] for j in ln["jobs"] if not j.get("run")}  # noqa: E731
-        w2.forecast(qs2, reqs2, {"tags": {}}, now, p2)
-        self.assertEqual((plan_m(now)["hi_new"], plan_m(now)["low_wait"]), (0, 30))
-
-        t_prev = w2.plan["t"]
-        self._put_h1_zero_vram(w1, now, now + 2700, est_min=55.0)
-        w2.peer_t = 0; w2.peers(now + 5, every=0); w2.forecast(qs2, reqs2, {"tags": {}}, now + 5, p2)
-        self.assertNotEqual(w2.plan["t"], t_prev)
-        self._put_h1_zero_vram(w1, now, None, running_on=False)
-        w2.peer_t = 0; w2.peers(now + 10, every=0); w2.forecast(qs2, reqs2, {"tags": {}}, now + 10, p2)
-        self.assertEqual((plan_m(now + 10)["low_wait"], plan_m(now + 10)["hi_new"]), (0, 30))
-
-        self._put_h1_zero_vram(w1, now, now - 60, est_min=5.0)
-        w2.peer_t = 0; w2.peers(now + 15, every=0); w2.forecast(qs2, reqs2, {"tags": {}}, now + 15, p2)
-        t_over = w2.plan["t"]
-        self.assertEqual((plan_m(now + 15)["hi_new"], plan_m(now + 15)["low_wait"]), (0, 30))
-        w2.peer_t = 0; w2.peers(now + 80, every=0); w2.forecast(qs2, reqs2, {"tags": {}}, now + 80, p2)
-        self.assertEqual(w2.plan["t"], t_over)
-
-        t_unk = None
-        for dt_s in (20, 100):
-            self.hosts.status("h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=_peer_room(1), info=w1.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[], share={"run": [["p_low_zero", 0.5, now - 600, now + dt_s + 1800, []]]}, running=[{"project": "p_low_zero", "name": "unk_gpu", "gpus": ["GPU-h1-0"], "vram": 10.0, "t0": now - 600, "est_min": None, "hold": False}], plan={"t": now + dt_s, "lanes": [{"project": "p_low_zero", "kind": "queue", "jobs": [{"name": "unk_gpu", "run": True, "t0": round(now - 600), "t1": None, "gpus": [0]}]}]})
-            w2.peer_t = 0; w2.peers(now + dt_s, every=0); w2.forecast(qs2, reqs2, {"tags": {}}, now + dt_s, p2)
-            if dt_s == 20:
-                t_unk = w2.plan["t"]
-            else:
-                self.assertEqual(w2.plan["t"], t_unk)
-
-        self._put_h1_zero_vram(w1, now, now + 900)
-        self._put_run(w2, "bg_h2", "p_other", ["GPU-h2-0"], t0=now, est_min=20.0, vram=50.0)
-        w2.peer_t = 0; w2.peers(now, every=0); w2.plan_key = None; w2.forecast(qs2, reqs2, {"tags": {}}, now, p2)
-        self.assertEqual((plan_m(now)["low_wait"], plan_m(now)["hi_new"]), (20, 50))
-        self.assertEqual(self._run_backlog_starve(w2, p2, now), ({"hi_bl": 0, "low_bl": 30}, {"low_bl": 20, "hi_bl": 50}))
-
-    def _setup_fit_starve_env(self, now):
-        own = {"p_a1": "u_alice", "p_a2": "u_alice", "p_b": "u_bob"}
+        own = {"p_a1": "u_alice", "p_b": "u_bob"}
         w1, _ = self._pool_worker("h1", ["h1", "h2"], ngpus=1, own=own)
         w2, _ = self._pool_worker("h2", ["h1", "h2"], ngpus=1, own=own)
         cfg = {"wait_cap_min": 30, "half_life_h": 24, "weight": {}, "owner": own, "person_weight": {"u_bob": 4.0, "u_alice": 1.0}, "pool": "p1", "pool_hosts": ["h1", "h2"], "claim": [{"pool": "p1", "projects": None}]}
         self.hosts.sched("h1", cfg)
         self.hosts.sched("h2", cfg)
-        q_sh = self.hosts.share("p1", "sh_a2", ["a_run|sleep 10   # gpus=1 vram=20 est_min=30", "a_cpu|sleep 10   # gpus=0 ram=1 cpus=1 est_min=30"], "p_a2")
         r_a1 = self._add_local_q(w1, "loc_a1", "p_a1", "big1|sleep 10   # gpus=1 vram=60 est_min=60")
         r_b = self.d / "loc_b"
         (r_b / "jobs").mkdir(parents=True, exist_ok=True)
@@ -681,60 +549,27 @@ class PoolSingleHoldTest(MediumTest):
             "t": now, "host": "h1", "info": w1.info, "running": [], "overrides": [], "external": [], "gpu_procs": [],
             "room": {"gpus": {"GPU-h1-0": 81920.0}, "ram": 120.0, "margin": 8.0, "cpu_cap": 16, "cpu": 16.0, "other_cpu": 0.0, "owner": []},
             "share": {"use": {"p_a1": 20.0, "p_b": 0.0}, "cuse": {"p_a1": 20.0, "p_b": 0.0}, "contended": True, "run": [], "wait": ["p_a1"]},
-            "waiting": [{"kind": "queue", "project": "p_a1", "name": "big1", "root": str(r_a1), "queue": "jobs/q.txt", "since": now - 5 * 3600, "gpu_n": 1, "why": "显存不够", "pos": {"n": 1, "barrier": True, "starve": 240, "until": round(now + 1800)}}],
+            "waiting": [{"kind": "queue", "project": "p_a1", "name": "big1", "root": str(r_a1), "queue": "jobs/q.txt", "since": now - 5 * 3600, "gpu_n": 1, "why": "显存不够", "pos": {"n": 1, "barrier": True, "until": round(now + 1800)}}],
         }
         self.hosts.status("h1", age=0.0, **{k: v for k, v in st1.items() if k not in ("host", "t")})
         self.hosts.status("h2", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[])
         q_b = self.m.load_queue({"_slug": self.m.qslug(str(r_b), "jobs/q.txt"), "root": str(r_b), "jobs": "jobs/q.txt", "project": "p_b"})
-        return w1, w2, q_sh, r_b, q_b, st1
-
-    def test_fit_queue_block_reads_live_shared_claims_consistent_with_tick(self):
-        now = self.hosts.now()
-        w1, w2, q_sh, r_b, q_b, st1 = self._setup_fit_starve_env(now)
-        pol1 = w1.policy()
-        cur_p = Path(q_sh["state"]) / "current"
-        cur_p.write_text(self.m.cur_line("a_run", 12345, now - 5, "h2", 1) + "\n", encoding="utf-8")
-
         fh = self.m.FitHost("h1", st1, [], {})
         r_s1, e_s1, x_s1 = fh.req(q_b, "s1", "sleep 10   # gpus=1 vram=10 est_min=30", None)
         self.assertIsNone(fh.queue_block(r_s1, x_s1, now))
-        say, why = fh.open(r_s1, e_s1, x_s1, now)
-        self.assertEqual((say is not None, why), (True, None))
-
+        self.assertEqual(fh.open(r_s1, e_s1, x_s1, now)[1], None)
         buf, _ = io.StringIO(), self.hosts.clock.set(now)
         with redirect_stdout(buf):
             self.assertEqual(self.m.fit_list(w1.p, str(r_b), "jobs/q.txt", "p_b", ["h1"]), 0)
         self.assertIn("合计可再开 1 条车道", buf.getvalue())
-
-        w1.peer_t = 0
-        qs1 = w1.registry()
-        w1.queue_durs(qs1)
-        _, reqs1 = w1.requests(qs1, False, pol=pol1)
-        req_big = next(r for r in reqs1 if r["name"] == "big1")
-        req_s1 = self.m.queue_req(q_b, self.m.job_of("s1", "sleep 10   # gpus=1 vram=10 est_min=30"))
-        for r in (req_big, req_s1):
-            w1.prep(r, now, {"tags": {}})
-        req_big["since"], req_s1["since"] = now - 5 * 3600, now - 30
-        launched = []
-        out_tick = self.m.admit([req_big, req_s1], set(), pol1, {"p_a1": 20.0, "p_b": 0.0}, now, lambda r: (launched.append(r["name"]) and None) if r["name"] == "s1" else ("显存不够", True), lambda r: now + 1800, cuse={"p_a1": 20.0, "p_b": 0.0}, contended=True, active_runs=w1.active_gpu_runs(now, pol1))
-        self.assertEqual(launched, ["s1"])
-        self.assertNotIn("starve", next(pos for r, _, pos in out_tick if r["name"] == "big1"))
-
-        neg_cases = [
-            ("cpu_only", lambda: cur_p.write_text(self.m.cur_line("a_cpu", 12346, now - 5, "h2", 2) + "\n", encoding="utf-8")),
-            ("stale_dead", lambda: cur_p.write_text(self.m.cur_line("a_run", 12347, now - 3600, "h_dead", 3) + "\n", encoding="utf-8")),
-            ("returned", lambda: (write_atomic(Path(w1.p.returned), json.dumps({"hosts": ["h2"]})), cur_p.write_text(self.m.cur_line("a_run", 12348, now - 5, "h2", 4) + "\n", encoding="utf-8"))),
-            ("orphan", lambda: (write_atomic(Path(w1.p.returned), json.dumps({"hosts": []})), self.hosts.status("h2", age=0.0, caps=list(self.m.CAPS), shared_pools=[], shared_scope={}, info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[]), cur_p.write_text(self.m.cur_line("a_run", 12349, now - 120, "h2", 5) + "\n", encoding="utf-8"))),
-            ("out_of_pool", lambda: (self.hosts.status("h_out", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[]), cur_p.write_text(self.m.cur_line("a_run", 12350, now - 5, "h_out", 6) + "\n", encoding="utf-8"))),
-        ]
-        for label, setup_fn in neg_cases:
-            with self.subTest(case=label):
-                setup_fn()
-                fh_n = self.m.FitHost("h1", st1, [], {})
-                r_, _, x_ = fh_n.req(q_b, "s1", "sleep 10   # gpus=1 vram=10 est_min=30", None)
-                blk = fh_n.queue_block(r_, x_, now)
-                self.assertIsNotNone(blk, label)
-                self.assertIn("排到最前", blk, label)
+        # 当 p_a1 份额更优且成屏障时，p_b 在 fit 中被 30 分钟屏障挡住
+        st2 = json.loads(json.dumps(st1))
+        st2["share"]["use"] = {"p_a1": 0.0, "p_b": 200.0}
+        st2["share"]["cuse"] = {"p_a1": 0.0, "p_b": 200.0}
+        blk = self.m.FitHost("h1", st2, [], {}).queue_block(r_s1, x_s1, now)
+        self.assertIsNotNone(blk)
+        self.assertIn("等了 30 分钟以上的不再被越过", blk)
+        self.assertNotIn("排到最前", blk)
 
     def test_pool_holder_barrier_releases_old_reservation_and_non_holder_keeps_peer(self):
         """共享算力池：承接机满 cap 屏障放行并清除旧独占预约；非承接机 no_hold 不建屏障、不撤预约且空卡可直接抢跑。"""

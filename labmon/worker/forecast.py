@@ -31,7 +31,7 @@ SIM_ADMIT_SIMPLIFICATIONS = (
 )
 
 
-_SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_agpu", "_cc_init", "_live_i")
+_SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_cc_init", "_live_i")
 
 
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner=False):
@@ -728,57 +728,6 @@ def _fluid_slot_ready(probe, retiring_jobs, t, sample_x):
     return [(t_clear, ds, cs) for cs, ds, _db, _fp in slots], t_clear
 
 
-def _fluid_starve_at_map(pol, runs, t):
-    """统计每个防饿死主体最早变为 0 在跑活跃 GPU 的时刻（与 sched.is_starving 同口径，simulate 与 backlog_sched 共用，#920）。"""
-    gpu_free = {}
-
-    def _upd(ok, t1_v):
-        if ok not in gpu_free:
-            gpu_free[ok] = None if t1_v is None else float(t1_v)
-        elif gpu_free[ok] is None or t1_v is None:
-            gpu_free[ok] = None
-        elif float(t1_v) > gpu_free[ok]:
-            gpu_free[ok] = float(t1_v)
-
-    for row in runs or ():
-        proj, is_gpu, t1_v = None, True, None
-        if isinstance(row, str):
-            proj, is_gpu, t1_v = row, True, None
-        elif isinstance(row, dict):
-            if row.get("hold") or _C.is_hold(row.get("name")):
-                continue
-            t0_r, t1_r = row.get("t0"), _rel_t1(row)
-            if (t0_r is not None and t0_r > t) or (t1_r is not None and t1_r <= t):
-                continue
-            proj = row.get("project")
-            is_gpu = bool(row.get("gpus") or (row.get("ngpu") or 0) > 0 or row.get("excl") == "host")
-            t1_v = t1_r
-        elif isinstance(row, (list, tuple)) and len(row) >= 2:
-            p, cards = row[0], row[1]
-            if not p or not cards or cards <= 0:
-                continue
-            if len(row) >= 4:
-                t0_r, t1_r = row[2], row[3]
-                if (t0_r is not None and t0_r > t) or (t1_r is not None and t1_r <= t):
-                    continue
-                t1_v = t1_r
-            proj, is_gpu = p, True
-        if not is_gpu:
-            continue
-        ok = _S.starve_owner(pol, proj) if proj else None
-        if ok is not None:
-            _upd(ok, t1_v)
-    return gpu_free
-
-
-def _fluid_lane_starve_at(pol, proj, gpu_free, t):
-    """按唯一口径计算单条车道所属主体最早变为 0 活跃 GPU 的时刻（#920）。"""
-    ok = _S.starve_owner(pol, proj) if proj else None
-    if ok is None:
-        return None
-    return float(t) if ok not in gpu_free else gpu_free[ok]
-
-
 def _fluid_probe_host_domains(h_key, S_base, persist_h, retiring_h, spec_reqs, t, *, model=None, card_cap=None,
                               cap_until=None, cap_init_lanes=None, ps_cache=None, hw_vram=None):
     """单机流体多规格正交性探测与稳态槽位构建的唯一纯实现（simulate 与 backlog_sched 共用，#920）。
@@ -894,7 +843,7 @@ class _SimRunner:
 
     def __init__(self, now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(),
                  on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None,
-                 peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None,
+                 peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
                  card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False):
         self.now, self.snap, self.queues, self.focus, self.cut = now, snap, queues, focus, cut
         self.horizon = _C.FORECAST_S if horizon is None else horizon
@@ -903,7 +852,7 @@ class _SimRunner:
         self.on_dep, self.gangs, self.first = on_dep, gangs or {}, first
         self.card_cap, self.owner_extra, self.keep_owner, self.book = card_cap, owner_extra, keep_owner, book
         self.cuse0 = None if cuse is None else dict(cuse)
-        self.pruns, self.sruns, self.pwait = list(peer_runs or ()), list(starve_runs or ()), set(peer_wait or ())
+        self.pruns, self.pwait = list(peer_runs or ()), set(peer_wait or ())
         self.reasons, self.live_out, self._ext_adj = reasons, live_out, _ext_adj
         S = self.S = sim_snapshot(snap, cut, self.gangs, first, owner_extra=owner_extra, keep_owner=keep_owner)
         if ext_reg is not None:
@@ -983,14 +932,6 @@ class _SimRunner:
 
     def _cur_active_runs(self):
         return [(y["project"], y["cards"]) for y in self.S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0] + self.pruns
-
-    def _cur_starve_spans(self, cur_t):
-        spans = list(self.S["jobs"]) + self.pruns
-        for x in self.sruns:
-            t0_x = x.get("t0") if isinstance(x, dict) else (x[2] if isinstance(x, (list, tuple)) and len(x) >= 3 else None)
-            if t0_x is None or t0_x <= cur_t:
-                spans.append(x)
-        return spans
 
     def _is_contended_at(self, cur_t, cur_reqs):
         wp = _S.wait_gpu_projs(cur_reqs)
@@ -1266,22 +1207,14 @@ class _SimRunner:
             if S["holds"]:
                 for k in S["holds"].keys() - {r["key"] for r in reqs if not r.get("no_hold")}:
                     del S["holds"][k]
-            sim_active = list(S["jobs"]) + self.pruns
-            if self.sruns:
-                for x in self.sruns:
-                    t0_x = x.get("t0") if isinstance(x, dict) else (x[2] if isinstance(x, (list, tuple)) and len(x) >= 3 else None)
-                    if t0_x is None or t0_x <= t:
-                        sim_active.append(x)
             if self.cuse0 is not None:
                 cur_contended = self._is_contended_at(t, reqs)
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
                                before=lambda r, rest: setattr(self, "rest", rest),
-                               cuse=self._cused(cur_contended), contended=cur_contended, active_runs=sim_active,
-                               ram_snap=S, live_peaks=self.sim_live_ram, holds=S["holds"])
+                               cuse=self._cused(cur_contended), contended=cur_contended, holds=S["holds"])
             else:
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
-                               before=lambda r, rest: setattr(self, "rest", rest),
-                               active_runs=sim_active, ram_snap=S, live_peaks=self.sim_live_ram, holds=S["holds"])
+                               before=lambda r, rest: setattr(self, "rest", rest), holds=S["holds"])
             self.last.update({r["lane"]: why for r, why, _ in rej})
             if self.reasons is not None and rej:
                 cont_r = cur_contended if self.cuse0 is not None else self._is_contended_at(t, reqs)
@@ -1337,12 +1270,6 @@ class _SimRunner:
         for row in self.pruns:
             if len(row) >= 4 and row[3] is not None and row[3] > t:
                 t_mile = min(t_mile, float(row[3]))
-        for row in self.sruns:
-            t0_r = row.get("t0") if isinstance(row, dict) else (row[2] if isinstance(row, (list, tuple)) and len(row) >= 4 else None)
-            t1_r = row.get("t1") if isinstance(row, dict) else (row[3] if isinstance(row, (list, tuple)) and len(row) >= 4 else None)
-            for ts_r in (t0_r, t1_r):
-                if ts_r is not None and ts_r > t:
-                    t_mile = min(t_mile, float(ts_r))
         bar_reqs = [r for r, _, _ in rej_list if not r.get("hold") and self.stuck_res.get(r["lane"], False) and t - r["since"] >= pol["cap"]]
         fl_rem, fl_spec = {}, {}
         for q in self.queues:
@@ -1542,7 +1469,6 @@ class _SimRunner:
             return None
         self.fl_fail = None
         own_projs = set(pol.get("owner_projects") or ())
-        gpu_free = _fluid_starve_at_map(pol, self._cur_starve_spans(t), t)
         fl_lanes, host_t0, dom_slots, dom_meta, dom_cut_s, ret_by_lane = [], {}, {}, {}, {}, {}
         max_cut_s = 0.0
         for k, fl_par_k in fl_par_map.items():
@@ -1557,11 +1483,10 @@ class _SimRunner:
             ret_by_lane[k] = [(vh, float(_rel_t1(y))) for y in retiring if (y.get("lane") or y["key"]) == k]
             if pr["cut_s"] > max_cut_s:
                 max_cut_s = pr["cut_s"]
-            st_at = _fluid_lane_starve_at(pol, q["project"], gpu_free, t)
             fl_lanes.append({"id": k, "project": q["project"], "owner_prio": bool(q["project"] in own_projs),
                              "focus": bool(q["project"] in self.focus), "par": fl_par_k, "avail": len(fl_rem[k]),
                              "domain": dom, "hosts": {vh: (pr["n"], pr["dur_eff"], pr["cards"])},
-                             "since": self.row_since[k].get(fl_rem[k][0], q["since"]), "starve_at": st_at})
+                             "since": self.row_since[k].get(fl_rem[k][0], q["since"])})
         if not fl_lanes:
             return None
         cut_u = S.get("cut")
@@ -1572,7 +1497,7 @@ class _SimRunner:
         cur_u = self._used()
         fl_cont = _S.contended_from(pol, self._cur_active_runs() + [(L["project"], 1.0) for L in fl_lanes if L["project"]], (), now=t)
         cur_cu = self._cused(fl_cont) if self.cuse0 is not None else None
-        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, pol, cur_u, cur_cu, starve_s=_S.starve_s(pol))
+        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, pol, cur_u, cur_cu)
         if not plan:
             return None
         t_jump = plan["t_jump"]
@@ -1603,17 +1528,6 @@ class _SimRunner:
             ev0.append(S["_ext_reg"][0])
         if self.pruns:
             ev0 += [row[3] for row in self.pruns if len(row) >= 4 and row[3] is not None and now < row[3] < now + horizon]
-        for row in self.sruns:
-            if isinstance(row, dict):
-                t0_r, t1_r = row.get("t0"), row.get("t1")
-            elif isinstance(row, (list, tuple)) and len(row) >= 4:
-                t0_r, t1_r = row[2], row[3]
-            else:
-                t0_r, t1_r = None, None
-            if t0_r is not None and now < t0_r < now + horizon:
-                ev0.append(t0_r)
-            if t1_r is not None and now < t1_r < now + horizon:
-                ev0.append(t1_r)
         return ev0
 
     def _build_result(self, hit_end):
@@ -1662,12 +1576,12 @@ class _SimRunner:
         return self._build_result(hit_end)
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False):
     """单机离散事件推演：按 admit / place 规则从 now 推进至排完或 now+horizon（含 PS 拼卡动态加减速、UTIL_FULL 吃满门控、外部占用统计回归与稳态资源回收事件，详述见 docs/scheduler.md）。
     返回 (排上列表, 排不上原因字典)。"""
     return _SimRunner(now, snap, queues, focus, cut=cut, horizon=horizon, pol=pol, use=use, ends=ends, dead=dead,
                       on_dep=on_dep, gangs=gangs, first=first, card_cap=card_cap, owner_extra=owner_extra, book=book,
-                      cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps, starve_runs=starve_runs,
+                      cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                       live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, live_out=live_out,
                       _ext_adj=_ext_adj, ext_reg=ext_reg, keep_owner=keep_owner).run()
 
@@ -1813,8 +1727,6 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=
         ends_at[y["_ea_i"]] = new_t1
     if y.get("_asim") is not None:
         y["_asim"][3] = new_t1
-    if y.get("_agpu") is not None:
-        y["_agpu"][2] = new_t1
 
 
 def _cr_wire(cr_spec):
@@ -2923,7 +2835,7 @@ class _BacklogRunner:
     """算力池共享清单与私有队列统一堆多机推演状态机（backlog_sched 的纯结构拆分，行为严格等价，#920）。"""
 
     def __init__(self, now, lists, views, ends=None, dead=(), horizon=None, on_dep=None, pol=None, focus=None,
-                 use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None,
+                 use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
                  reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None):
         self.now, self.lists, self.views, self.dead = now, lists, views, dead
         self.horizon = _C.FORECAST_S if horizon is None else horizon
@@ -2932,19 +2844,19 @@ class _BacklogRunner:
         self.cuse0 = None if cuse is None else dict(cuse)
         self.sim_uacc = _S.DecayAcc(self.pol["hl"], now)
         self.sim_cacc = _S.DecayAcc(self.pol["hl"], now) if self.cuse0 is not None else None
-        self.pwait, self.sv = set(peer_wait or ()), _S.starve_s(self.pol)
+        self.pwait = set(peer_wait or ())
         self.live_ram, self.reasons, self.live_out = live_ram, reasons, live_out
         self.use_priv, self.priv_out, self.priv_host = use_priv, priv_out, priv_host
         self.ends, self.out = dict(ends or {}), []
-        self.active_peer, self.active_starve_ext = [], []
-        self.active_sim, self.active_sim_gpu = [], []
+        self.active_peer = []
+        self.active_sim = []
         self.first_tick, self.init_done = True, False
         self.prev_t, self.prev_contended = now, False
         self.launched_n, self.fluid_from = 0, None
         self.prev_hold, self.rmemo, self.ps_cache = {}, {}, {}
         self.fl_sig_memo, self.fl_fail = {}, None
         self.ev = []
-        all_lists = self._init_peers_and_priv(peer_runs, starve_runs)
+        all_lists = self._init_peers_and_priv(peer_runs)
         self.dep_targets = _fluid_dep_targets(all_lists)
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
         self._init_lanes(all_lists, init_holds)
@@ -2959,7 +2871,7 @@ class _BacklogRunner:
             return gu, None, None, False
         return gu, L.get("wpar"), L.get("gpar"), bool(L.get("gpar_empty"))
 
-    def _init_peers_and_priv(self, peer_runs, starve_runs):
+    def _init_peers_and_priv(self, peer_runs):
         now, views, pol = self.now, self.views, self.pol
         sc = pol.get("pool_hosts")
         sc_set = None if sc is None else set(sc)
@@ -2969,33 +2881,8 @@ class _BacklogRunner:
             if not v or h in has_priv or (sc_set is not None and h not in sc_set):
                 continue
             for row in v.get("plan_runs") or ():
-                if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
-                    continue
-                if row[1] and row[1] > 0:
+                if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
                     all_peer.append((row[0], row[1], row[2], row[3], []))
-                elif row[3] is None or row[3] > now:
-                    self.active_starve_ext.append((row[0], row[2], row[3]))
-        for row in starve_runs or ():
-            if isinstance(row, str):
-                if row:
-                    self.active_starve_ext.append((row, now, None))
-            elif isinstance(row, dict):
-                if not _S._is_gpu_req(row) or not row.get("project"):
-                    continue
-                t1_r = row.get("t1")
-                if t1_r is not None and t1_r <= now:
-                    continue
-                t0_r = row.get("t0")
-                self.active_starve_ext.append((row["project"], now if t0_r is None else t0_r, t1_r))
-            elif isinstance(row, (list, tuple)) and len(row) >= 2:
-                p, cards = row[0], row[1]
-                if not p or not cards or cards <= 0:
-                    continue
-                t0_r = row[2] if len(row) >= 3 else now
-                t1_r = row[3] if len(row) >= 4 else None
-                if t1_r is not None and t1_r <= now:
-                    continue
-                self.active_starve_ext.append((p, now if t0_r is None else t0_r, t1_r))
         for row in all_peer:
             if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] > 0):
                 continue
@@ -3018,8 +2905,8 @@ class _BacklogRunner:
                         continue
                     gs = y.get("gpus") or ()
                     rc = _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), Vh.hw_vram, ng_h)
-                    (self.active_peer if rc > 0 else self.active_starve_ext).append(
-                        (y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []) if rc > 0 else (y["project"], now if y.get("t0") is None else y["t0"], t1_y))
+                    if rc > 0:
+                        self.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
         for L in priv_lists:
             for nm in L.get("_priv_nms") or ():
                 self.ends.pop((L["project"], nm), None)
@@ -3035,8 +2922,6 @@ class _BacklogRunner:
         ev += [y["t0"] for x in H.values() for y in x.own if y.get("t0") is not None and now < y["t0"] < now + horizon]
         ev += [row[2] for row in self.active_peer if row[2] is not None and now < row[2] < now + horizon]
         ev += [row[3] for row in self.active_peer if row[3] is not None and now < row[3] < now + horizon]
-        ev += [row[1] for row in self.active_starve_ext if row[1] is not None and now < row[1] < now + horizon]
-        ev += [row[2] for row in self.active_starve_ext if row[2] is not None and now < row[2] < now + horizon]
         self.st = []
         for L in sorted(all_lists, key=lambda L: (L["since"], L["key"])):
             j_sample = L["jobs"] or [b[1] for b in (L.get("_chunks") or ())]
@@ -3165,23 +3050,6 @@ class _BacklogRunner:
         return ([(p, n) for p, n, a, b in self.active_sim if a <= cur_t and (b is None or b > cur_t)]
                 + [(row[0], row[1]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
 
-    def _cur_starve_runs(self, cur_t):
-        runs = self._cur_active_runs(cur_t)
-        for p, a, b in self.active_sim_gpu:
-            if a <= cur_t and (b is None or b > cur_t):
-                runs.append(p)
-        for p, a, b in self.active_starve_ext:
-            if (a is None or a <= cur_t) and (b is None or b > cur_t):
-                runs.append(p)
-        return runs
-
-    def _cur_starve_spans(self, cur_t):
-        spans = [(p, n, a, b) for p, n, a, b in self.active_sim if a <= cur_t and (b is None or b > cur_t)]
-        spans += [(row[0], row[1], row[2], row[3]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)]
-        spans += [(p, 1.0, a, b) for p, a, b in self.active_sim_gpu if a <= cur_t and (b is None or b > cur_t)]
-        spans += [(p, 1.0, a, b) for p, a, b in self.active_starve_ext if (a is None or a <= cur_t) and (b is None or b > cur_t)]
-        return spans
-
     def _is_contended_at(self, cur_t, cur_cands):
         wp = _S.wait_gpu_projs(cur_cands)
         if cur_t <= self.now + 1e-6 and self.pwait:
@@ -3255,7 +3123,7 @@ class _BacklogRunner:
                     if res_hosts is not None and (m[2] or m[3] == "tag"):
                         res_hosts.append(h)
                     continue
-                if bar_hits is not None and b[1] and bar_own is not None and _S.starve_owner(pol, b[1]) != bar_own:
+                if bar_hits is not None and b[1] and bar_own is not None and _S.reason_owner(pol, b[1]) != bar_own:
                     if V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn) is not None:
                         bar_hits.add(b[1])
                         if res_hosts is not None:
@@ -3502,8 +3370,6 @@ class _BacklogRunner:
                 else:
                     keep_sim.append(row)
             self.active_sim[:] = keep_sim
-            self.active_sim_gpu[:] = [row for row in self.active_sim_gpu if row[2] is None or row[2] > t]
-            self.active_starve_ext[:] = [row for row in self.active_starve_ext if row[2] is None or row[2] > t]
             keep_peer = []
             for row in self.active_peer:
                 p, n, a, b = row[:4]
@@ -3597,7 +3463,7 @@ class _BacklogRunner:
             cu = None
         return u, cu, cur_contended
 
-    def _commit_launch(self, t, push, best, x, got, best_starve, act_load, act_owners, act_cpu_owners, u, cu, cur_contended):
+    def _commit_launch(self, t, push, best, x, got, act_load, u, cu, cur_contended):
         s, i, r = best["s"], best["i"], best["r"]
         L = s["L"]
         h_id, V, S, cs, t1 = got
@@ -3644,16 +3510,6 @@ class _BacklogRunner:
             dm_l = _C.DEFAULT_CHARGE_MIN if t1 is None else max(0.0, (t1 - t) / 60.0)
             s["vuse"] += _S.charge_hours(cards_on, dm_l) if cards_on > 0 else (dm_l / 60.0)
         s["left"].remove(i)
-        is_gpu_row = (not r["hold"]) and (cards_on > 0 or r.get("ngpu", 0) > 0 or r.get("excl") == "host")
-        ok = _S.starve_owner(self.pol, L["project"])
-        if ok is not None:
-            if is_gpu_row:
-                act_owners.add(ok)
-            elif best_starve:
-                act_cpu_owners.add(ok)
-        if is_gpu_row and L["project"] and cards_on <= 0 and (t1 is None or t1 > t):
-            yj["_agpu"] = [L["project"], t, t1]
-            self.active_sim_gpu.append(yj["_agpu"])
         tot_dirty = False
         if not r["hold"] and L["project"] and cards_on > 0:
             d_min = None if t1 is None else max(0.0, (t1 - t) / 60.0)
@@ -3672,11 +3528,9 @@ class _BacklogRunner:
         return t1, tot_dirty
 
     def _tick_dispatch(self, t, cands, u, cu, cur_contended, push):
-        pol, focus, sv, H, reasons = self.pol, self.focus, self.sv, self.H, self.reasons
+        pol, focus, reasons = self.pol, self.focus, self.reasons
         tried, cpu_yielded, barriers, bar_fair, placed_owners = set(), set(), {}, set(), set()
-        cont_placed, tot, ckeys = False, None, None
-        act_owners = _S.starve_active_owners(pol, self._cur_starve_runs(t), now=t)
-        act_cpu_owners, act_load = set(), {}
+        cont_placed, tot, ckeys, act_load = False, None, None, {}
         for s in self.st:
             ac, ar = 0.0, 0
             for x in s["run"]:
@@ -3691,37 +3545,27 @@ class _BacklogRunner:
             if tot is None or ckeys is None:
                 if tot is None:
                     tot = _P.person_use(pol, cu if cu is not None else u)
-                ckeys = {}
-                for c in avail:
-                    st_raw = _S.is_starving(c, t, pol, active_owners=act_owners, sv=sv, active_cpu_owners=act_cpu_owners)
-                    sh_why = None
-                    if st_raw and cur_contended:
-                        x_chk = dict(c["r"], project=c["project"], **({"name": c["r"]["_bn"]} if c["r"].get("_bn") else {}))
-                        end_chk = (max(t, c["d"]) if (x_chk.get("hold") and c["dk"])
-                                   else (None if x_chk.get("dur") is None else t + x_chk["dur"] * 60))
-                        sh_why = _S.ram_starve_hold_why(x_chk, [H[h].at(t, end_chk, x_chk) for h in c["s"]["hosts"]], contended=True, live_peaks=self.live_ram)
-                    ckeys[(c["lkey"], c["i"])] = _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv, act_cpu_owners, starve_hold=bool(sh_why))
-            w0 = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
-            win_proj, win_tier = w0["project"], ckeys[(w0["lkey"], w0["i"])][0][:2]
+                ckeys = {(c["lkey"], c["i"]): _S.fair_key(c, focus, pol, u, tot) for c in avail}
+            w0 = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])], c["lkey"], c["i"]))
+            win_proj = w0["project"]
             if win_proj:
-                same_p = [c for c in avail if c["project"] == win_proj and ckeys[(c["lkey"], c["i"])][0][:2] == win_tier]
+                same_p = [c for c in avail if c["project"] == win_proj]
                 best = min(same_p, key=lambda c: (
                     (round(act_load[c["lkey"]][0], 4), act_load[c["lkey"]][1], round(c["s"]["vuse"], 4)),
-                    ckeys[(c["lkey"], c["i"])][0][5], 0 if c["s"]["L"].get("_priv") else len(c["s"]["hosts"]), c["lkey"], c["i"],
+                    ckeys[(c["lkey"], c["i"])][4], 0 if c["s"]["L"].get("_priv") else len(c["s"]["hosts"]), c["lkey"], c["i"],
                 ))
             else:
                 best = w0
-            best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
             x = self._cand_job(s, r, t)
             eff_excl_x = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
             can_bar = not r["hold"] and (t - best["since"] >= pol["cap"] or eff_excl_x in ("gpu", "host"))
             res_hs = [] if can_bar else None
-            own_c = _S.starve_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
+            own_c = _S.reason_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
             bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and L["key"] not in bar_fair) else None
             dyn_cs = (sorted((c for c in avail if c is not best and not c["hold"] and c["ngpu"] > 0),
-                             key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
+                             key=lambda c: (ckeys[(c["lkey"], c["i"])], c["lkey"], c["i"]))
                       if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
             y_box = [False] if dyn_cs else None
             got = self._fit(s, x, t, s["sk"][i], max(t, d) if r["hold"] and dk else None,
@@ -3729,7 +3573,7 @@ class _BacklogRunner:
             if got is None:
                 if reasons is not None:
                     s["r_wait"] = True
-                    if bhits and own_c is not None and any(_S.starve_owner(pol, bp) != own_c for bp in bhits if bp):
+                    if bhits and own_c is not None and any(_S.reason_owner(pol, bp) != own_c for bp in bhits if bp):
                         bar_fair.add(L["key"])
                 if can_bar and res_hs:
                     self._pick_barrier(x, t, s["sk"][i], res_hs, (best["lkey"], i), barriers)
@@ -3744,11 +3588,11 @@ class _BacklogRunner:
                 if t > best["since"]:
                     s["r_wait"] = True
                 if cur_contended and L["project"]:
-                    own_p = _S.starve_owner(pol, L["project"])
+                    own_p = _S.reason_owner(pol, L["project"])
                     if own_p is not None:
                         placed_owners.add(own_p)
                         cont_placed = True
-            t1, tot_dirty = self._commit_launch(t, push, best, x, got, best_starve, act_load, act_owners, act_cpu_owners, u, cu, cur_contended)
+            t1, tot_dirty = self._commit_launch(t, push, best, x, got, act_load, u, cu, cur_contended)
             if tot_dirty:
                 tot = None
             ckeys = None
@@ -3769,7 +3613,7 @@ class _BacklogRunner:
             for c in cands:
                 if (c["lkey"], c["i"]) not in tried or c["lkey"] in bumped or not c["project"]:
                     continue
-                own_c = _S.starve_owner(pol, c["project"])
+                own_c = _S.reason_owner(pol, c["project"])
                 if c["lkey"] in bar_fair or (cont_placed and own_c is not None and any(po != own_c for po in placed_owners)):
                     c["s"]["r_fair"] += 1
                     bumped.add(c["lkey"])
@@ -3947,10 +3791,6 @@ class _BacklogRunner:
             for ts_p in (row[2], row[3]):
                 if ts_p is not None and ts_p > t:
                     t_mile = min(t_mile, float(ts_p))
-        for row in self.active_starve_ext:
-            for ts_p in (row[1], row[2]):
-                if ts_p is not None and ts_p > t:
-                    t_mile = min(t_mile, float(ts_p))
         if t_mile <= t + 60.0:
             return None
         cand_lkeys = {c["lkey"] for c in cands}
@@ -4042,7 +3882,6 @@ class _BacklogRunner:
                 return None
             host_doms[h] = res_d
         own_projs = set(self.pol.get("owner_projects") or ())
-        gpu_free = _fluid_starve_at_map(self.pol, self._cur_starve_spans(t), t)
         fl_lanes, host_t0, dom_slots, dom_meta, dom_cut_s, ret_by_lane, host_max_cut = [], {}, {}, {}, {}, {}, {}
         for lk, fl_par_l in fl_par_map.items():
             s, sp, r0, _ep, avail_n, head_i = fl_info[lk]
@@ -4066,10 +3905,9 @@ class _BacklogRunner:
             ret_by_lane[lk] = [((x[5], dom_l) if (len(x) >= 6 and x[5] is not None) else None, float(x[2]))
                                for x in s["run"] if x[2] is not None and t < x[2] <= t_mile]
             rs_head = s["row_since"].get(head_i, s["since"]) if head_i is not None else s["since"]
-            st_at = _fluid_lane_starve_at(self.pol, L["project"], gpu_free, t)
             fl_lanes.append({"id": lk, "project": L["project"], "owner_prio": bool(L["project"] in own_projs),
                              "focus": bool(L["project"] in self.focus), "par": fl_par_l, "avail": avail_n,
-                             "domain": dom_l, "hosts": hmap, "since": rs_head, "starve_at": st_at})
+                             "domain": dom_l, "hosts": hmap, "since": rs_head})
         if not fl_lanes:
             return None
         for h, mc in host_max_cut.items():
@@ -4091,8 +3929,6 @@ class _BacklogRunner:
             else:
                 keep_sim.append(row)
         self.active_sim[:] = keep_sim
-        self.active_sim_gpu[:] = [row for row in self.active_sim_gpu if row[2] is None or row[2] > t_jump]
-        self.active_starve_ext[:] = [row for row in self.active_starve_ext if row[2] is None or row[2] > t_jump]
         keep_peer = []
         for row in self.active_peer:
             p, n, a, b = row[:4]
@@ -4176,9 +4012,6 @@ class _BacklogRunner:
                     self.active_sim.append(yj["_asim"])
                     if self.cuse0 is not None and fl_cont and t_jump > max(t, t0_j):
                         self.sim_cacc.add(L_l["project"], c_on, max(t, t0_j), t_jump, t_jump)
-                elif L_l["project"] and (r_j.get("ngpu", 0) > 0 or r_j.get("excl") == "host"):
-                    yj["_agpu"] = [L_l["project"], t0_j, t1_j]
-                    self.active_sim_gpu.append(yj["_agpu"])
                 if self.reasons is not None and t0_j > s_l["since"]:
                     s_l["r_wait"] = True
         for h_id in touched_h:
@@ -4217,7 +4050,7 @@ class _BacklogRunner:
         self.fl_fail = None
         t_mile, fl_lanes, fl_par_map, host_t0, host_doms, dom_slots, dom_meta, dom_cut_s, ret_by_lane = probed
         fl_cont = _S.contended_from(self.pol, self._cur_active_runs(t) + [(L["project"], 1.0) for L in fl_lanes if L["project"]], (), now=t)
-        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, self.pol, cur_u, cur_cu if self.cuse0 is not None else None, starve_s=self.sv)
+        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, self.pol, cur_u, cur_cu if self.cuse0 is not None else None)
         if not plan:
             return None
         t_jump = plan["t_jump"]
@@ -4312,11 +4145,11 @@ class _BacklogRunner:
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
                           use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
-                          starve_runs=starve_runs, live_ram=live_ram, reasons=reasons, init_holds=init_holds,
+                          live_ram=live_ram, reasons=reasons, init_holds=init_holds,
                           live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host).run()
 
 
@@ -4537,7 +4370,7 @@ class ForecastMixin:
             self.hacc, self.hcacc, self.hacc_at, self.hacc_hosts = sv
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
-                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, live_out=None, ext_reg=None, reg_lanes=(), priv_qs=None, priv_out=None, card_cap=None, card_cap_until=None):
+                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, live_out=None, ext_reg=None, reg_lanes=(), priv_qs=None, priv_out=None, card_cap=None, card_cap_until=None):
         """算力池共享清单积压快照与推演（#671/#920）。"""
         cut = self.cutoff()
         blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
@@ -4595,7 +4428,7 @@ class ForecastMixin:
                    for y in own_run] + list(x["ext"] or ())
             run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
             lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
-        bl_pol, bl_use, bl_cuse, bl_pr, bl_pw, bl_sr = pol, use, cuse, peer_runs, peer_wait, starve_runs
+        bl_pol, bl_use, bl_cuse, bl_pr, bl_pw = pol, use, cuse, peer_runs, peer_wait
         if isinstance(pol, dict) and pol.get("pool_hosts") is not None:
             orig_ph = set(pol["pool_hosts"])
             extra_h = [h for h in views if h != self.host and h not in orig_ph]
@@ -4614,9 +4447,7 @@ class ForecastMixin:
                     bl_cuse = _S.usage_cuse(bl_pr, now, bl_pol["hl"], bl_hc, contended=False)
                 if peer_wait is not None:
                     bl_pw = set(peer_wait) | self.peer_wait_projs(bl_pol)
-                if starve_runs is not None:
-                    bl_sr = self.peer_gpu_runs(now, bl_pol) + [dict(y, t1=_rel_t1(y)) for y in base["jobs"] if _S._is_gpu_req(y)]
-        bl_kw = {"pol": bl_pol, "focus": focus, "use": bl_use, "cuse": bl_cuse, "peer_runs": bl_pr, "peer_wait": bl_pw, "dead_deps": dead_deps, "starve_runs": bl_sr, "live_ram": live_ram, "init_holds": init_holds or None}
+        bl_kw = {"pol": bl_pol, "focus": focus, "use": bl_use, "cuse": bl_cuse, "peer_runs": bl_pr, "peer_wait": bl_pw, "dead_deps": dead_deps, "live_ram": live_ram, "init_holds": init_holds or None}
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
         self._bl_wait = wait
         self._bl_priv_refs = priv_refs
@@ -4794,8 +4625,6 @@ class ForecastMixin:
         g_whole, g_gpus, _ = self.guest_stuck(now)
         peer_wait = self.peer_wait_projs(pol)
         contended_now = self.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
-        peer_starve = self.peer_gpu_runs(now, pol)
-        starve_act_key = _S.starve_plan_key(pol, list(self.running.values()) + peer_starve, now=now)
         peer_runs, hist_use, hist_cuse = self.share_parts(now, pol)
         peer_runs_key = _S.peer_runs_plan_key(peer_runs)
         hist_share_key = (self.hacc.sig() if getattr(self, "hacc", None) is not None else (),
@@ -4811,8 +4640,7 @@ class ForecastMixin:
                 bl_extra_key = (tuple(extra_h), _S.peer_runs_plan_key(bp_r),
                                 bh[0].sig() if bh and bh[0] is not None else (),
                                 bh[1].sig() if bh and bh[1] is not None else (),
-                                tuple(sorted(self.peer_wait_projs(bl_pol0))),
-                                _S.starve_plan_key(bl_pol0, list(self.running.values()) + self.peer_gpu_runs(now, bl_pol0), now=now))
+                                tuple(sorted(self.peer_wait_projs(bl_pol0))))
         stale_cap_cards = self._forecast_stale_cap_cards(now, shut, throttled)
         ext_prof = self.ext_reg_profile(now) if hasattr(self, "ext_reg_profile") else None
         ext_prof_key = (ext_prof["dwell"] // 600, tuple(sorted((k, v // 256) for k, v in (ext_prof.get("v") or {}).items())),
@@ -4834,7 +4662,7 @@ class ForecastMixin:
         key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool((getattr(self, "disk_gate", None) or {}).get("on")), bool(getattr(self, "gate", False)),
                 ext_gp_u, ext_leg_u, ka_stuck_u, ext_cpu_busy,
-                bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, bl_extra_key, stale_cap_cards, ext_prof_key,
+                bool(contended_now), tuple(sorted(peer_wait)), peer_runs_key, hist_share_key, bl_extra_key, stale_cap_cards, ext_prof_key,
                 tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
                        (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
@@ -4844,7 +4672,7 @@ class ForecastMixin:
                       for q in all_sh_qs))
         ctx = {"fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
                "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "spare": spare, "lvl": lvl,
-               "g_whole": g_whole, "g_gpus": g_gpus, "peer_wait": peer_wait, "peer_starve": peer_starve,
+               "g_whole": g_whole, "g_gpus": g_gpus, "peer_wait": peer_wait,
                "peer_runs": peer_runs, "hist_use": hist_use, "hist_cuse": hist_cuse,
                "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof}
         return key, ctx
@@ -5094,7 +4922,7 @@ class ForecastMixin:
         self.plan_key = key
         speers, cards, shut, throttled = ctx["speers"], ctx["cards"], ctx["shut"], ctx["throttled"]
         spare, g_whole, g_gpus = ctx["spare"], ctx["g_whole"], ctx["g_gpus"]
-        peer_wait, peer_starve, peer_runs = ctx["peer_wait"], ctx["peer_starve"], ctx["peer_runs"]
+        peer_wait, peer_runs = ctx["peer_wait"], ctx["peer_runs"]
         hist_use, hist_cuse, stale_cap_cards, ext_prof = ctx["hist_use"], ctx["hist_cuse"], ctx["stale_cap_cards"], ctx["ext_prof"]
         held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
                 if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
@@ -5131,7 +4959,7 @@ class ForecastMixin:
         reasons = {}
         sim_run = sim_base
         sim_kw = dict(pol=pol, use=use, dead=self.dead, card_cap=card_cap, owner_extra=g_gpus, cuse=cuse,
-                      peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd, starve_runs=peer_starve,
+                      peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd,
                       live_ram=live_ram, card_cap_until=card_cap_until)
         for i in range(max_pass):
             ends_in = dict(base_ends)
@@ -5151,10 +4979,9 @@ class ForecastMixin:
                 own_r = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
                          for y in sim_run["jobs"] if not y["hold"] and y["cards"] > 0]
                 bl_runs_r = list(peer_runs) + own_r
-                bl_starve_r = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_run["jobs"] if _S._is_gpu_req(y)]
                 bl_adj, bl_priv = {}, {}
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv, card_cap=card_cap, card_cap_until=card_cap_until)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv, card_cap=card_cap, card_cap_until=card_cap_until)
                 if bl_adj:
                     sim_run, next_bl_ext = self._forecast_apply_bl_adj(sim_run, out, bl_adj)
                 if bl_priv:

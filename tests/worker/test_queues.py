@@ -1390,7 +1390,7 @@ class SharedBacklogTest(UnitBase, LargeTest):
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class SharedScaleTest(UnitBase, LargeTest):
-    """共享模式的真实规模（#598）：4 台池主机 × 20 条共享清单 × 每条 8 行（百余行积压）、全池几千行用量历史、等满防饿死门槛的屏障。
+    """共享模式的真实规模：4 台池主机 × 20 条共享清单 × 每条 8 行（百余行积压）、全池几千行用量历史、等满屏障门槛的屏障。
     以前每台每轮按整份历史逐行扫（每个请求的资源估计、每个任务每种同卡并行数的时长、在跑任务的核数历史），加上屏障在推演每一步重推，
     一轮 tick 在生产上要近 5 分钟，看板 3 分钟不见新状态就当 worker 不在、反复拉起替换。现在历史按同类建一次索引，屏障的预约在只有回填时沿用。"""
 
@@ -1475,12 +1475,12 @@ class SharedScaleTest(UnitBase, LargeTest):
             self.assertLessEqual((hs, hb), (1, 1), w.host)
 
     def measure(self, rounds=2):
-        """各台认领、等满防饿死门槛后，每台每轮都重推（plan_key、durs_key 清掉），逐台给出 (Worker, 状态, 秒数, simulate 次数, 同类名次数, 积压事件堆操作次数, place 次数)。
-        事件堆按它所在的模块数（#671 PR2 起在 pure.event_sched，之前在 forecast），同一份用例在改前的代码上也能跑出对比数字。"""
+        """各台认领、等满屏障门槛后，每台每轮都重推（plan_key、durs_key 清掉），逐台给出 (Worker, 状态, 秒数, simulate 次数, 同类名次数, 积压事件堆操作次数, place 次数)。
+        事件堆按它所在的模块数（之前在 forecast），同一份用例在改前的代码上也能跑出对比数字。"""
         for _ in range(2):                              # 各台认领、互相读到对方报的积压推演机与空位
             for w in self.ws:
                 self.tick(w)
-        self.hosts.advance(5 * 3600)                    # 都等了 5 小时：等满防饿死门槛，推演里每一步都有屏障
+        self.hosts.advance(5 * 3600)                    # 都等了 5 小时：等满屏障门槛，推演里每一步都有屏障
         cnt = {"sim": 0, "bn": 0, "heap": 0, "place": 0, "bs": 0, "hint": 0, "hsim": 0, "hbs": 0}
         hm = next((m for m in (self.m.pure, self.m.forecast) if getattr(m, "heapq", None)), None)   # #671 PR2 之前没有事件堆
         real_sim, real_bn, real_pl = self.m.forecast.simulate, self.m.common.base_name, self.m.sched.place

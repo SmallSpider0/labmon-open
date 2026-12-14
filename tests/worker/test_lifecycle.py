@@ -475,7 +475,7 @@ class LocalDepsTest(WorkerBase, LargeTest):
 
 
 class SinceRestartTest(UnitBase, SmallTest):
-    """#586：worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障与防饿死门槛不因每次部署重启从头计时；
+    """worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障门槛不因每次部署重启从头计时；
     被临时指令、依赖挡着的照旧从解除时起算；状态过期了从头计时。"""
 
     def test_since_survives_restart(self):

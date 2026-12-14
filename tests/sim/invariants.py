@@ -504,7 +504,8 @@ def check_stale_peer(sim: Any) -> list[tuple[str, str]]:
         errors.append(("stale_peer", f"{hid} 的 {name} 在待办宽限期内丢失"))
     if any(j.get("host") == hid or j["name"] == name for lane in w.plan["lanes"] for j in lane["jobs"]):
         errors.append(("stale_peer", f"{reader.id} 向陈旧主机排期或重排了在跑的 {name}"))
-    if att is not None or not raced or not any(host == hid and n == name for _, host, _, n in w.shared_claims_active):
+    cur = reader.m.queue.read_current(q["state"])
+    if att is not None or not raced or not any(c[0] == name and c[3] == hid for c in cur):
         errors.append(("shared_claim_exclusive", f"{reader.id} 未认出 {hid} 对 {name} 的在跑认领"))
     return errors
 

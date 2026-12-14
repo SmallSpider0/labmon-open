@@ -219,140 +219,69 @@ class AdmitTest(UnitBase, SmallTest):
         out = self.m.admit([big, self.rq("slow", "c", 30, dur=60)], set(), self.m.POLICY, {}, self.NOW, place2)
         self.assertEqual([r["key"] for r, _, _ in out], ["big"])
 
-    def test_starving_request_goes_first(self):
-        # #586：公平份额更优先的 lo 每轮先放，腾出的显存总被它用掉，等了 19 小时的 geo 永远凑不够；
-        # 等满防饿死门槛（STARVE_S）后 geo 排到最前：放得下就先放，lo 的大行再看剩下的
-        room = [20.0]
-        need = {"geo": 19.0, "lo1": 16.0, "lo2": 4.6, "lo_short": 1.0}
+    def test_long_waiting_keeps_fair_order_and_barrier(self):
+        # 跨 4 小时边界仍严格遵守公平份额，不因等待时长反超低用量方；排在前面的资源等待者满 cap 成屏障
+        for wait_s in (1799, 1800, 14399, 14400, 14401, 18000):
+            order = []
+            reqs = [self.rq("hi_debt", "g", wait_s, dur=60), self.rq("lo_new", "lo", 60, dur=60)]
+            self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW,
+                         lambda r, order=order: order.append(r["key"]) and None)
+            self.assertEqual(order, ["lo_new", "hi_debt"], f"wait_s={wait_s}")
+        # 自定义 cap（10 / 30 / 360 分钟）：排在前面的高优大任务满 cap 立屏障，边界 10m*1.2=12m 回填、11m 与未知估时让位
+        for cap_min in (10, 30, 360):
+            pol = dict(self.m.POLICY, cap=cap_min * 60)
+            ran = []
+            def place_bar(r, ran=ran):
+                if r["key"] == "big":
+                    return "没有可用显存", True
+                ran.append(r["key"])
+                return None
+            reqs_pre = [self.rq("big", "lo", cap_min * 60 - 1, dur=60), self.rq("s11", "g", 60, dur=11)]
+            out_pre = self.m.admit(reqs_pre, set(), pol, {"lo": 1.0, "g": 40.0}, self.NOW, place_bar, lambda r: self.NOW + 720)
+            self.assertEqual((ran, out_pre[0][2].get("barrier")), (["s11"], None))
+            ran.clear()
+            reqs_at = [self.rq("big", "lo", cap_min * 60, dur=60), self.rq("s10", "g", 60, dur=10),
+                       self.rq("s11", "g", 50, dur=11), self.rq("unk", "g", 40, dur=None)]
+            out_at = self.m.admit(reqs_at, set(), pol, {"lo": 1.0, "g": 40.0}, self.NOW, place_bar, lambda r: self.NOW + 720)
+            self.assertEqual(ran, ["s10"])
+            self.assertTrue(out_at[0][2].get("barrier"))
+            self.assertNotIn("starve", out_at[0][2])
+            self.assertNotIn("starve_hold", out_at[0][2])
+            self.assertEqual([r["key"] for r, _, _ in out_at[1:]], ["s11", "unk"])
 
-        def place(r):
-            if need[r["key"]] > room[0]:
-                return "没有可用显存", True
-            room[0] -= need[r["key"]]
-        reqs = [self.rq("geo", "g", 19 * 3600, dur=60), self.rq("lo1", "lo", 29 * 60, dur=92), self.rq("lo2", "lo", 60, dur=60)]
-        out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place, lambda r: self.NOW + 1800)
-        self.assertEqual([r["key"] for r, _, _ in out], ["lo1", "lo2"])                    # geo 先放（20 ≥ 19），lo 的两行剩 1 GiB 放不下
-        self.assertNotIn("starve", out[0][2])
-        # geo 自己也放不下时成屏障，前面的 lo 也只许回填：lo1 92 分钟跑不完让位，lo_short 10 分钟回填
-        room[0], need["geo"] = 18.0, 30.0
-        reqs = [self.rq("geo", "g", 19 * 3600, dur=60), self.rq("lo1", "lo", 29 * 60, dur=92), self.rq("lo_short", "lo", 60, dur=10)]
-        out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place, lambda r: self.NOW + 1800)
-        self.assertEqual([(r["key"], pos["n"]) for r, _, pos in out], [("geo", 1), ("lo1", 2)])
-        self.assertEqual((out[0][2]["barrier"], out[0][2]["starve"]), (True, 240))
-        self.assertEqual(out[1][2]["behind"], ["g", "geo"])
-        self.assertEqual(out[1][1], "让位：g 的 geo 已等 1140 分钟（等了 240 分钟以上的排到最前、谁都不再越过它；它预计 %s 能放行，这之前跑得完的才放）"
-                         % self.m.now_str(self.NOW + 1800)[5:16])
-        self.assertEqual(room[0], 17.0)
-
-    def test_starving_keeps_fair_order_and_skips_non_resource(self):
-        # 都等满门槛时之间仍按公平份额排；等满的不是卡在资源上（缺本地文件之类）不成屏障、不挡人；没等满的照旧按公平份额
+    def test_fair_order_weights_non_resource_and_kinds(self):
+        # 不同人员权重、同人多项目、own={}、非资源阻塞不成屏障以及纯 CPU/占位/成组/独占均走统一公平排序
         order = []
-        place = lambda r: ("缺本地文件", False) if r["key"] == "g2" else order.append(r["key"])
-        reqs = [self.rq("g1", "g", 5 * 3600), self.rq("l1", "lo", 5 * 3600), self.rq("g2", "g", 6 * 3600), self.rq("l2", "lo", 60)]
+        place = lambda r: ("缺本地文件", False) if r["key"] == "miss_hi" else order.append(r["key"])
+        reqs = [self.rq("g1", "g", 5 * 3600), self.rq("l1", "lo", 5 * 3600),
+                self.rq("miss_hi", "lo", 6 * 3600), self.rq("l2", "lo", 60)]
         out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place)
-        self.assertEqual(order, ["l1", "g1", "l2"])                                         # 等满的里 lo 用得少先；g 里先来的 g2 先轮到（不是资源，不挡）
-        self.assertEqual([(r["key"], pos.get("barrier")) for r, _, pos in out], [("g2", None)])
-        order.clear()
-        reqs = [self.rq("g1", "g", 3 * 3600), self.rq("l2", "lo", 60)]
-        self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place)
-        self.assertEqual(order, ["l2", "g1"])                                               # 不到门槛：照旧按公平份额
-        pol = dict(self.m.POLICY, cap=6 * 3600)                                             # 屏障门槛比 4 小时还长时，防饿死门槛跟着它
-        order.clear()
-        self.m.admit([self.rq("g1", "g", 5 * 3600), self.rq("l2", "lo", 60)], set(), pol, {"lo": 1.0, "g": 40.0}, self.NOW, place)
-        self.assertEqual((order, self.m.starve_s(pol)), (["l2", "g1"], 6 * 3600))
-
-    def test_starve_zero_running_and_single_quota_and_multi_project(self):
-        # #876 场景 A + 场景 B（admit 唯一判定，旧代码必失败）：
+        self.assertEqual(order, ["l1", "l2", "g1"])
+        self.assertEqual([(r["key"], pos.get("barrier")) for r, _, pos in out], [("miss_hi", None)])
+        # 人员权重 + 同人多项目：低用量/高权重人员优先，同人内再比项目用量；纯 CPU、占位、独占不因长等待反超
         pol = dict(self.m.POLICY, own={"lo1": "u_lo", "lo2": "u_lo", "hi": "u_hi"}, pw={"u_hi": 4.0, "u_lo": 1.0})
-        use = {"lo1": 20.0, "lo2": 10.0, "hi": 0.0}
-
-        # 场景 A：低权重高欠账用户 u_lo 已有另一项目 lo2 在跑非占位 GPU 任务 → lo1 虽等满 5h 也不触发 starve，高权重 hi 优先放行且 lo1 不标 starve
-        order = []
-        room = [1]
-
-        def place_one(r):
-            if room[0] <= 0:
-                return "显存不够", True
-            room[0] -= 1
-            order.append(r["key"])
-            return None
-
-        reqs_a = [self.rq("lo_wait", "lo1", 5 * 3600, dur=30, charge=0.5), self.rq("hi_new", "hi", 60, dur=30, charge=0.5)]
-        out_a = self.m.admit(reqs_a, set(), pol, use, self.NOW, place_one, cuse=use, contended=True,
-                             active_runs=[("lo2", 1.0, self.NOW - 600, self.NOW + 1200)])
-        self.assertEqual(order, ["hi_new"])
-        self.assertEqual(len(out_a), 1)
-        self.assertNotIn("starve", out_a[0][2])
-
-        # 边界：在跑列表中仅含占位任务、纯 CPU 任务或已结束任务时，不阻塞 u_lo 的真饿死保底
-        order.clear()
-        room[0] = 1
-        non_blocking_runs = [
-            {"project": "lo2", "name": "hold_wait", "gpus": [], "ngpu": 0, "hold": True, "t1": self.NOW + 1200},
-            {"project": "lo2", "name": "cpu_only", "gpus": [], "ngpu": 0, "hold": False, "excl": None, "t1": self.NOW + 1200},
-            ("lo2", 1.0, self.NOW - 3600, self.NOW - 10),   # 已结束
-        ]
-        self.m.admit(reqs_a, set(), pol, use, self.NOW, place_one, cuse=use, contended=True, active_runs=non_blocking_runs)
-        self.assertEqual(order, ["lo_wait"])
-
-        # 场景 B：u_lo 0 卡在跑，有 4 行（跨 lo1/lo2 多项目与并行行）同时等满 5h，高权重 hi 有 3 行排队 →
-        # 同人多项目里先挑人内用量更低的 lo2（use=10 < lo1 的 20）的 lo_3 保底放行 1 条，随后 u_lo 其余 3 行全部失去 starve 退回 fair_key 让 hi_1..hi_3 先跑
-        order.clear()
-        reqs_b = [
-            self.rq("lo_1", "lo1", 5 * 3600 + 30, dur=30, charge=0.5),
-            self.rq("lo_2", "lo1", 5 * 3600 + 20, dur=30, charge=0.5),
-            self.rq("lo_3", "lo2", 5 * 3600 + 10, dur=30, charge=0.5),
-            self.rq("lo_4", "lo2", 5 * 3600, dur=30, charge=0.5),
-            self.rq("hi_1", "hi", 90, dur=30, charge=0.5),
-            self.rq("hi_2", "hi", 60, dur=30, charge=0.5),
-            self.rq("hi_3", "hi", 30, dur=30, charge=0.5),
-        ]
-        self.m.admit(reqs_b, set(), pol, use, self.NOW, lambda r: order.append(r["key"]) and None,
-                     cuse=use, contended=True, active_runs=[])
-        self.assertEqual(order[:4], ["lo_3", "hi_1", "hi_2", "hi_3"])
-
-        self._assert_starve_project_and_cpu_quota(order, pol, use)
-
-    def _assert_starve_project_and_cpu_quota(self, order, pol, use):
-        # 无 own 配置兼容（按项目键归并）：不同项目不互相误挡，但同项目仍限单条保底
-        order.clear()
-        reqs_no_own = [
-            self.rq("g1", "g", 5 * 3600 + 10, dur=30, charge=0.5),
-            self.rq("g2", "g", 5 * 3600, dur=30, charge=0.5),
-            self.rq("l1", "lo", 60, dur=30, charge=0.5),
-        ]
-        self.m.admit(reqs_no_own, set(), self.m.POLICY, {"lo": 0.0, "g": 40.0}, self.NOW,
-                     lambda r: order.append(r["key"]) and None,
-                     active_runs=[("other_proj", 1.0, self.NOW - 600, self.NOW + 1200)])
-        self.assertEqual(order, ["g1", "l1", "g2"])
-
-        # 同轮放行纯 CPU 防饿死行后：抑制同轮第 2 条纯 CPU 行连环插队（让高权重 hi_cpu 先跑），但绝不误剥夺同轮该人 0 卡 GPU 行的防饿死保底
+        use = {"lo1": 20.0, "lo2": 10.0, "hi": 12.0}   # u_lo: 30/1=30 > u_hi: 12/4=3
         order.clear()
         reqs_mix = [
-            dict(self.rq("lo_cpu1", "lo1", 5 * 3600 + 30, dur=30, charge=0.0), ngpu=0),
-            dict(self.rq("lo_cpu2", "lo1", 5 * 3600 + 20, dur=30, charge=0.0), ngpu=0),
-            dict(self.rq("lo_gpu1", "lo1", 5 * 3600 + 10, dur=30, charge=0.5), ngpu=1),
-            dict(self.rq("lo_gpu2", "lo1", 5 * 3600, dur=30, charge=0.5), ngpu=1),
-            dict(self.rq("hi_cpu", "hi", 90, dur=30, charge=0.0), ngpu=0),
+            dict(self.rq("lo_gpu", "lo1", 5 * 3600, dur=30, charge=0.5), ngpu=1),
+            dict(self.rq("lo_cpu", "lo2", 5 * 3600, dur=30, charge=0.0), ngpu=0),
+            dict(self.rq("lo_excl", "lo2", 5 * 3600, dur=30, charge=0.5), ngpu=1, excl="host"),
             dict(self.rq("hi_gpu", "hi", 60, dur=30, charge=0.5), ngpu=1),
+            dict(self.rq("hi_hold", "hi", 30, dur=10, charge=0.0), ngpu=0, hold=True),
         ]
-        self.m.admit(reqs_mix, set(), pol, use, self.NOW, lambda r: order.append(r["key"]) and None,
-                     cuse=use, contended=True, active_runs=[])
-        self.assertEqual(order[:4], ["lo_cpu1", "lo_gpu1", "hi_cpu", "hi_gpu"])
+        self.m.admit(reqs_mix, set(), pol, use, self.NOW, lambda r: order.append(r["key"]) and None, cuse=use, contended=True)
+        self.assertEqual(order[:2], ["hi_gpu", "hi_hold"])
+        self.assertEqual(order[2], "lo_cpu")   # lo2(10) < lo1(20)
 
-    def test_owner_priority_beats_guest_starving(self):
-        # #876 + #481：个人共享独立机上，机主非抢占优先位（not_owner）严格先于访客防饿死，防访客借 STARVE_S 反超机主或用屏障挡机主；
-        # 机主无排队时，访客之间的真饿死保底照常生效。
+    def test_owner_priority_beats_guest_even_after_long_wait(self):
+        # 个人共享独立机上，机主非抢占优先位严格先于访客；访客之间按公平份额排（admit 与 simulate 一致）
         pol = dict(self.m.POLICY, own={"own_p": "k_owner", "g1": "k_g1", "g2": "k_g2"}, owner_projects=["own_p"])
         use = {"own_p": 30.0, "g1": 20.0, "g2": 0.0}
-        # 1. admit：g1 0 卡在跑且等满 5h，仍排在机主 own_p 后面；机主放不下成屏障时，访客也被机主屏障约束
         order = []
         reqs = [self.rq("g1_old", "g1", 5 * 3600, dur=30, charge=0.5), self.rq("g2_new", "g2", 60, dur=30, charge=0.5),
                 self.rq("own_new", "own_p", 10, dur=30, charge=0.5)]
         self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: order.append(r["key"]) and None, cuse=use, contended=True)
-        self.assertEqual(order, ["own_new", "g1_old", "g2_new"])
-
-        # 2. simulate 推演一致：单卡上 g1 等满 5h、own_p 刚来 → 先跑 own_new，再跑 g1_old，最后 g2_new
+        self.assertEqual(order, ["own_new", "g2_new", "g1_old"])
         snap = {"cards": [{"i": 0, "uuid": "GPU-0", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}],
                 "room": None, "margin": 8.0, "limit": None, "cpu_cap": None, "cpu_room": None,
                 "jobs": [], "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
@@ -369,105 +298,40 @@ class AdmitTest(UnitBase, SmallTest):
             set(), pol=pol, use=use, cuse=use,
         )
         t0s = {j["name"]: j["t0"] for j in sim_out}
-        self.assertLess(t0s["own_new"], t0s["g1_old"])
-        self.assertLess(t0s["g1_old"], t0s["g2_new"])
+        self.assertLess(t0s["own_new"], t0s["g2_new"])
+        self.assertLess(t0s["g2_new"], t0s["g1_old"])
 
-    def test_starve_gang_hold_keeps_same_gang_and_blocks_other_gang_or_plain(self):
-        # #876 第 3 轮 P2-2 回归（旧代码必失败）：
-        # 成组成员仅 gang_hold 预约留资源（尚未真正开跑）时，绝不提前将主体加入 act_owners 取消同组其余成员防饿死保底；
-        # 同时通过 active_gangs 仅放行同组剩余成员，阻断同人另一成组或非成组普通请求连环反超高权重用户。
+    def test_gang_hold_charges_and_follows_fair_order(self):
+        # 成组留资源（gang_hold）正常预记份额并触发重排，不因等满 4 小时越过公平份额更优成员
         pol = dict(self.m.POLICY, own={"lo": "u_lo", "hi": "u_hi"}, pw={"u_hi": 4.0, "u_lo": 1.0})
         use = {"lo": 20.0, "hi": 0.0}
-
-        # 1) 同组两成员等满 5h + 2 张空卡 + 2 个低欠账普通任务 → 两组员均优先留卡，普通任务拿不到卡
-        free = [2]
-        held_gang, launched = [], []
-
+        free, held_gang, launched = [2], [], []
         def place_g(r):
-            if r.get("gang"):
-                if free[0] <= 0:
-                    r["code"] = "vram"
-                    return "显存不够", True
-                free[0] -= 1
-                r["code"] = "gang_hold"
-                held_gang.append(r["key"])
-                return "成组留资源", False
             if free[0] <= 0:
                 r["code"] = "vram"
                 return "显存不够", True
             free[0] -= 1
+            if r.get("gang"):
+                r["code"] = "gang_hold"
+                held_gang.append(r["key"])
+                return "成组留资源", False
             launched.append(r["key"])
             return None
-
-        reqs1 = [
+        reqs = [
             dict(self.rq("m1", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
             dict(self.rq("m2", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
             dict(self.rq("b1", "hi", 60, charge=1.0), ngpu=1),
             dict(self.rq("b2", "hi", 30, charge=1.0), ngpu=1),
         ]
-        out1 = self.m.admit(reqs1, set(), pol, use, self.NOW, place_g, cuse=use, contended=True, active_runs=[])
-        self.assertEqual(held_gang, ["m1", "m2"])
-        self.assertEqual(launched, [])
-        pos1 = {r["key"]: pos for r, _, pos in out1}
-        self.assertEqual((pos1["m1"].get("starve"), pos1["m2"].get("starve")), (240, 240))
-
-        self._assert_gang_quota_blocks_competitors(free, held_gang, launched, pol, use, place_g)
-        # 4) 纯 CPU 成组 g_cpu 预约留资源不压制同人 0-GPU 防饿死，且拦住同人另一纯 CPU 请求连环插队
-        order4 = []
-
-        def place_cpu_mix(r):
-            order4.append(r["key"])
-            if r.get("gang"):
-                r["code"] = "gang_hold"
-                return "成组留资源", False
-            return None
-
-        reqs4 = [
-            dict(self.rq("cg1", "lo", 5 * 3600 + 30, charge=0.0), ngpu=0, gang="g_cpu"),
-            dict(self.rq("cg2", "lo", 5 * 3600 + 20, charge=0.0), ngpu=0, gang="g_cpu"),
-            dict(self.rq("c_other", "lo", 5 * 3600 + 10, charge=0.0), ngpu=0),
-            dict(self.rq("g_gpu", "lo", 5 * 3600, charge=1.0), ngpu=1),
-            dict(self.rq("hi_cpu", "hi", 60, charge=0.0), ngpu=0),
-        ]
-        self.m.admit(reqs4, set(), pol, use, self.NOW, place_cpu_mix, cuse=use, contended=True, active_runs=[])
-        self.assertEqual(order4, ["cg1", "cg2", "g_gpu", "hi_cpu", "c_other"])
-
-    def _assert_gang_quota_blocks_competitors(self, free, held_gang, launched, pol, use, place_g):
-        # 2) 4 张空卡：u_lo 有两个不同成组 g1(2) + g2(2) 全等满 5h，高权重 u_hi 有 b1, b2 →
-        #    仅 g1 保底留 2 卡，g2 退回 fair_key，高权重 b1、b2 抢先拿走剩余 2 卡
-        free[0] = 4
+        out = self.m.admit(reqs, set(), pol, use, self.NOW, place_g, cuse=use, contended=True)
+        self.assertEqual((launched, held_gang), (["b1", "b2"], []))
+        self.assertFalse(any("starve" in pos for _, _, pos in out))
+        # 当成组方本身公平份额更优时，正常先留好整组资源
+        free[0] = 2
         held_gang.clear()
         launched.clear()
-        reqs2 = [
-            dict(self.rq("g1_1", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
-            dict(self.rq("g1_2", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
-            dict(self.rq("g2_1", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g2"),
-            dict(self.rq("g2_2", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g2"),
-            dict(self.rq("b1", "hi", 60, charge=1.0), ngpu=1),
-            dict(self.rq("b2", "hi", 30, charge=1.0), ngpu=1),
-        ]
-        out2 = self.m.admit(reqs2, set(), pol, use, self.NOW, place_g, cuse=use, contended=True, active_runs=[])
-        self.assertEqual(held_gang, ["g1_1", "g1_2"])
-        self.assertEqual(launched, ["b1", "b2"])
-        pos2 = {r["key"]: pos for r, _, pos in out2}
-        self.assertNotIn("starve", pos2["g2_1"])
-        self.assertNotIn("starve", pos2["g2_2"])
-
-        # 3) 3 张空卡：u_lo 有成组 g1(2) + 普通 a_plain 全等满 5h，高权重 u_hi 有 b1 →
-        #    g1 留 2 卡后 a_plain 立即退回 fair_key，b1 拿第 3 张卡
-        free[0] = 3
-        held_gang.clear()
-        launched.clear()
-        reqs3 = [
-            dict(self.rq("g1_1", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
-            dict(self.rq("g1_2", "lo", 5 * 3600, charge=1.0), ngpu=1, gang="g1"),
-            dict(self.rq("a_plain", "lo", 5 * 3600 - 10, charge=1.0), ngpu=1),
-            dict(self.rq("b1", "hi", 60, charge=1.0), ngpu=1),
-        ]
-        out3 = self.m.admit(reqs3, set(), pol, use, self.NOW, place_g, cuse=use, contended=True, active_runs=[])
-        self.assertEqual(held_gang, ["g1_1", "g1_2"])
-        self.assertEqual(launched, ["b1"])
-        self.assertNotIn("starve", next(pos for r, _, pos in out3 if r["key"] == "a_plain"))
+        self.m.admit(reqs, set(), pol, {"lo": 0.0, "hi": 40.0}, self.NOW, place_g, cuse={"lo": 0.0, "hi": 40.0}, contended=True)
+        self.assertEqual((held_gang, launched), (["m1", "m2"], []))
 
     def test_fits_before(self):
         f = self.m.fits_before
@@ -2388,8 +2252,8 @@ class ContendedShortJobTest(UnitBase, LargeTest):
         self.assertEqual(rec_solo["c_spans"], [])
 
 
-class ContendedRamStarveHoldTest(UnitBase, MediumTest):
-    """#873：竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超、不误伤合理大内存与单人独用、FitHost 同口径及最坏规模性能回归。"""
+class RamEstAndAdmitPerfTest(UnitBase, MediumTest):
+    """假性等内存 ram_est、OOM 禁缩、FitHost 公平份额/屏障一致性及最坏规模 admit 性能回归。"""
 
     NOW = 1_500_000.0
 
@@ -2413,90 +2277,29 @@ class ContendedRamStarveHoldTest(UnitBase, MediumTest):
             "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {},
         }
 
-    def test_three_objective_evidences_hold_starve_without_hurting_legit_or_solo(self):
-        pol = self._pol()
-        use = {"pa": 1.0, "pb": 12.0}   # Alice 公平份额明显更优，Bob 欠账高但等满 4 小时
-        r_a = self._req("qa", "pa", "a1", 60, ram=8.0)
-
-        # 证据 1：命中假性等内存 ram_est（在跑手写 ram=30 未收缩、实测仅 2 GiB）
+    def test_ram_held_est_and_oom_lock_with_barrier(self):
+        # 在跑手写 ram=30 实测仅 2 GiB 时 ram_held 识别 ram_est；OOM 永久禁缩时回归普通 ram 阻塞
         j_over = {"key": "r0", "name": "bg", "project": "pc", "ram": 30.0, "ram_src": "提示值", "ram_shrunk": None,
                   "hold": False, "use": {"ram": 2.0, "ram_peak": 2.0}}
         S_est = self._snap(room=48.0, margin=8.0, limit=48.0, anon=4.0, jobs=[j_over])
-        r_b1 = self._req("qb1", "pb", "b_est", 5 * 3600, ram=16.0, ram_src="提示值")
-        order = []
-        out1 = self.m.admit([r_b1, r_a], set(), pol, use, self.NOW,
-                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
-                            cuse=use, contended=True, active_runs=(), ram_snap=S_est)
-        self.assertEqual(order, ["qa", "qb1"])
-        pos_b1 = dict((r["key"], pos) for r, _, pos in out1)["qb1"]
-        self.assertNotIn("starve", pos_b1)
-        self.assertIn("假性等内存", pos_b1.get("starve_hold", ""))
-
-        # 证据 2：触发 HINT_GUARD（ram_src="提示值（高于旧历史 4.0 GiB）"）；room=48 装得下 24+8，当前被历史估在跑任务占掉 30 GiB 剩 18 GiB（真 ram 阻塞，非 nofit_ram）
-        j_hist_bg = {"key": "r_h", "name": "bg_h", "project": "pc", "ram": 30.0, "ram_src": "同名 近 3 次峰值 ×1.1",
-                     "ram_shrunk": None, "hold": False, "use": {"ram": 28.0, "ram_peak": 28.0}}
-        S_plain = self._snap(room=48.0, margin=8.0, limit=48.0, anon=30.0, jobs=[j_hist_bg])
-        r_b2 = self._req("qb2", "pb", "b_guard", 5 * 3600, ram=24.0, ram_src="提示值（高于旧历史 4.0 GiB）")
-        order.clear()
-        out2 = self.m.admit([r_b2, r_a], set(), pol, use, self.NOW,
-                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
-                            cuse=use, contended=True, active_runs=(), ram_snap=S_plain)
-        self.assertEqual(order, ["qa", "qb2"])
-        pos_b2 = dict((r["key"], pos) for r, _, pos in out2)["qb2"]
-        self.assertIn("保守保护", pos_b2.get("starve_hold", ""))
-
-        # 证据 3：同机或同池已有同变体稳定在跑峰值 < 0.5 * ram
-        r_b3 = self._req("qb3", "pb", "b_var_s2", 5 * 3600, ram=24.0, ram_src="提示值", tag="t_v")
-        vk = self.m.hist_key(r_b3, "tag_name")
-        order.clear()
-        out3 = self.m.admit([r_b3, r_a], set(), pol, use, self.NOW,
-                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
-                            cuse=use, contended=True, active_runs=(), ram_snap=S_plain, live_peaks={vk: 3.0})
-        self.assertEqual(order, ["qa", "qb3"])
-        pos_b3 = dict((r["key"], pos) for r, _, pos in out3)["qb3"]
-        self.assertIn("同变体稳定在跑峰值", pos_b3.get("starve_hold", ""))
-
-        self._assert_starve_hold_exceptions(order, r_a, pol, use, S_plain, r_b2)
-
-    def _assert_starve_hold_exceptions(self, order, r_a, pol, use, S_plain, r_b2):
-        # 反例 1（合理无历史大内存绝不误伤）：无 ram_est、无 HINT_GUARD、无低峰同变体在跑 → 正常触发 starve 反超并建屏障
-        r_legit = self._req("qb_ok", "pb", "big_model_s1", 5 * 3600, ram=24.0, ram_src="提示值")
-        order.clear()
-        out_ok = self.m.admit([r_legit, r_a], set(), pol, use, self.NOW,
-                              lambda r: (order.append(r["key"]), ("内存不够", True))[1],
-                              cuse=use, contended=True, active_runs=(), ram_snap=S_plain, live_peaks={})
-        self.assertEqual(order[0], "qb_ok")
-        pos_map_ok = dict((r["key"], pos) for r, _, pos in out_ok)
-        self.assertEqual(pos_map_ok["qb_ok"].get("starve"), 240)
-        self.assertTrue(pos_map_ok["qb_ok"].get("barrier"))
-        self.assertNotIn("starve_hold", pos_map_ok["qb_ok"])
-        self.assertEqual(pos_map_ok["qa"].get("behind"), ["pb", "big_model_s1"])
-
-        # 反例 2（单人独用不触发 starve_hold）
-        order.clear()
-        out_solo = self.m.admit([r_b2], set(), pol, use, self.NOW,
-                                lambda r: (order.append(r["key"]), ("内存不够", True))[1],
-                                cuse=use, contended=False, active_runs=(), ram_snap=S_plain)
-        self.assertEqual(out_solo[0][2].get("starve"), 240)
-        self.assertNotIn("starve_hold", out_solo[0][2])
-
-        # 反例 3（30 分钟 WAIT_CAP_S 屏障语义完整保留：Bob 排前且已满 35m 时仍建屏障）
-        r_b_bar = self._req("qb_bar", "pb", "b_guard", 35 * 60, ram=24.0, ram_src="提示值（高于旧历史 4.0 GiB）")
-        out_bar = self.m.admit([r_b_bar, r_a], set(), pol, {"pa": 20.0, "pb": 1.0}, self.NOW,
-                               lambda r: ("内存不够", True), cuse={"pa": 20.0, "pb": 1.0},
-                               contended=True, active_runs=(), ram_snap=S_plain)
+        code1, note1 = self.m.ram_held(S_est, self.m.ram_free(S_est), 24.0)
+        self.assertEqual(code1, "ram_est")
+        self.assertIn("手写 ram=", note1)
+        j_oom = dict(j_over, ram_no_shrink=True)
+        S_oom = self._snap(room=48.0, margin=8.0, limit=48.0, anon=4.0, jobs=[j_oom])
+        code2, _ = self.m.ram_held(S_oom, self.m.ram_free(S_oom), 24.0)
+        self.assertEqual(code2, "ram")
+        # 30 分钟屏障语义：排前且满 cap 时正常立屏障，不含旧 starve 字段
+        pol = self._pol()
+        r_b = self._req("qb_bar", "pb", "b_bar", 35 * 60, ram=24.0)
+        r_a = self._req("qa", "pa", "a1", 60, ram=8.0)
+        out_bar = self.m.admit([r_b, r_a], set(), pol, {"pa": 20.0, "pb": 1.0}, self.NOW,
+                               lambda r: ("内存不够", True), cuse={"pa": 20.0, "pb": 1.0}, contended=True)
         self.assertTrue(out_bar[0][2].get("barrier"))
+        self.assertNotIn("starve", out_bar[0][2])
+        self.assertNotIn("starve_hold", out_bar[0][2])
 
-        # 反例 4（因显存而非内存受阻时即使手写虚高 ram= 也不触发 starve_hold）
-        S_mem_ok = self._snap(room=40.0, margin=8.0, limit=48.0, anon=4.0, jobs=[])
-        order.clear()
-        out_vram = self.m.admit([r_b2, r_a], set(), pol, use, self.NOW,
-                                lambda r: (order.append(r["key"]), ("显存不够", True))[1],
-                                cuse=use, contended=True, active_runs=(), ram_snap=S_mem_ok)
-        self.assertEqual(order[0], "qb2")
-        self.assertEqual(out_vram[0][2].get("starve"), 240)
-
-    def test_fit_queue_block_matches_admit_starve_hold(self):
+    def test_fit_queue_block_follows_fair_share_and_barrier(self):
         now = self.hosts.now()
         Path(self.w.p.sched).parent.mkdir(parents=True, exist_ok=True)
         write_atomic(Path(self.w.p.sched), json.dumps({
@@ -2508,14 +2311,9 @@ class ContendedRamStarveHoldTest(UnitBase, MediumTest):
             "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 49152.0, "free": 40000.0}],
                      "mem": {"limit": 48.0, "anon": 5.0}, "cpu_quota": 16.0},
             "room": {"ram": 18.0, "margin": 8.0, "gpus": {"GPU-0": 40000.0}, "cpu": 14.0, "cpu_cap": 16},
-            "running": [{
-                "project": "pb", "name": "b_var_s1", "tag": "t_v", "gpus": [], "t0": now - 2200, "hold": False,
-                "est": {"ram": 24.0, "ram_src": "提示值", "vram": 0.0, "src": "提示值", "cpus": 1, "cpu_src": "提示值"},
-                "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0},
-            }],
-            "external": [], "overrides": [], "limits": {"tags": {}}, "gpu_procs": [],
+            "running": [], "external": [], "overrides": [], "limits": {"tags": {}}, "gpu_procs": [],
             "waiting": [{
-                "kind": "queue", "project": "pb", "name": "b_var_s2", "tag": "t_v", "root": "/rb", "queue": "b.txt",
+                "kind": "queue", "project": "pb", "name": "b_wait", "root": "/rb", "queue": "b.txt",
                 "since": now - 5 * 3600, "ngpu": 1, "code": "ram", "why": "内存不够",
                 "est": {"ram": 24.0, "ram_src": "提示值", "vram": 8.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
                 "pos": {"n": 1, "puse": 12.0, "focus": False, "ratio": 12.0, "barrier": True, "until": now + 7200},
@@ -2526,82 +2324,28 @@ class ContendedRamStarveHoldTest(UnitBase, MediumTest):
                 "contended": True, "wait": ["pb"], "run": [],
             },
         }
-        fh = self.m.FitHost("t", st, [], {})
         r_a = {"project": "pa", "name": "a_new", "root": "/ra", "queue": "a.txt"}
         x_a = {"key": "fit:a_new", "project": "pa", "name": "a_new", "ngpu": 1, "excl": None, "dur": 180.0, "cards": 1.0,
                "ram": 6.0, "ram_src": "提示值"}
-        # Bob 虽等满 5 小时但同变体在跑峰值仅 2 GiB << 24 GiB，被暂缓反超；Alice 份额更优，排在 Bob 屏障之前直接放行
-        self.assertIsNone(fh.queue_block(r_a, x_a, now))
-        # 对照：若 Bob 是无历史大内存（改名 b_legit，无同变体在跑），则正常获 4 小时防饿死排在 Alice 前成屏障拦住 Alice
+        # Alice 公平份额更优（1 < 12），即使 Bob 已等 5 小时也不反超，Alice 直接放行
+        self.assertIsNone(self.m.FitHost("t", st, [], {}).queue_block(r_a, x_a, now))
+        # 对照：Bob 份额更优（1 < 12）且已满 30m 成屏障，Alice 预计 180m 跑不完被挡住
         st2 = json.loads(json.dumps(st))
-        st2["waiting"][0]["name"] = "b_legit"
-        fh2 = self.m.FitHost("t", st2, [], {})
-        self.assertIsNotNone(fh2.queue_block(r_a, x_a, now))
+        st2["share"]["use"] = {"pa": 12.0, "pb": 1.0}
+        st2["share"]["cuse"] = {"pa": 12.0, "pb": 1.0}
+        blk = self.m.FitHost("t", st2, [], {}).queue_block(r_a, x_a, now)
+        self.assertIsNotNone(blk)
+        self.assertNotIn("排到最前", blk)
 
-        self._assert_fit_remote_clock_and_capacity(st, now, r_a, x_a)
-        self._assert_fit_after_oom()
-
-    def _assert_fit_remote_clock_and_capacity(self, st, now, r_a, x_a):
-        # 熔断终核回归（跨机时钟偏移）：远程主机 B 时钟慢 30 分钟（st["t"] = now - 1800），在跑任务仅跑 60s（未满 30 分钟）
-        # 且 B 为 OOM 冷却中借用机（ram_oom_until = st_t + 600）：FitHost.queue_block 必须用目标主机自钟，绝不误判满 30 分钟或漏判 OOM 冷却
-        st_skew = json.loads(json.dumps(st))
-        st_b_t = now - 1800.0
-        st_skew["t"] = st_b_t
-        st_skew["room"]["ram_shrink_off"] = "借来的主机禁缩"
-        st_skew["room"]["ram_oom_until"] = round(st_b_t + 600.0)
-        st_skew["running"][0]["t0"] = st_b_t - 60.0
-        st_skew["running"][0]["use"] = {"t": st_b_t, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": st_b_t - 60.0, "ram_peak_t": st_b_t - 30.0, "ram_peak_ref": 2.0}
-        fh_skew = self.m.FitHost("t", st_skew, [], {})
-        self.assertIsNotNone(fh_skew.queue_block(r_a, x_a, now))
-        # 即使移除 OOM 冷却，仅因时钟慢 30 分钟而任务实跑仅 60s，仍不可误判为稳定满 30 分钟
-        st_skew2 = json.loads(json.dumps(st_skew))
-        st_skew2["room"].pop("ram_shrink_off", None)
-        st_skew2["room"].pop("ram_oom_until", None)
-        fh_skew2 = self.m.FitHost("t", st_skew2, [], {})
-        self.assertIsNotNone(fh_skew2.queue_block(r_a, x_a, now))
-
-        # P1-4：nofit_ram（ram + margin > room）不属于 RAM_CODES，admit（无 code 查 snap）与 FitHost（带 _code="nofit_ram"）双路径均返回 None
-        S_nofit = self._snap(room=30.0, margin=8.0, limit=32.0, anon=2.0, jobs=[])
-        r_nf = self._req("qnf", "pb", "b_nf", 5 * 3600, ram=32.0, ram_src="提示值（高于旧历史 4.0 GiB）")
-        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, S_nofit, contended=True))
-        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, S_nofit, contended=True, code="nofit_ram"))
-        # 多机快照：跳过 nofit_ram 机后，剩余可装下主机全部受 RAM_CODES 挡住仍准确识别
-        S_ram_blk = self._snap(room=64.0, margin=8.0, limit=64.0, anon=20.0, jobs=[{"ram": 40.0, "hold": False}])
-        self.assertIsNotNone(self.m.ram_starve_hold_why(r_nf, [S_nofit, S_ram_blk], contended=True))
-        S_ram_ok = self._snap(room=64.0, margin=8.0, limit=64.0, anon=10.0, jobs=[])
-        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, [S_nofit, S_ram_blk, S_ram_ok], contended=True))
-
-    def _assert_fit_after_oom(self):
-        # 切面 B 回归：在跑手写任务因 oom_kill > oom0 永久禁缩时，不计入 ram_held 假性余量，
-        # 等待中的 18 GiB 5 小时请求正常触发 4h 防饿死排在前面，不被误标 starve_hold
-        j_oom_lock = {"key": "r_oom", "name": "bg_oom", "project": "pc", "ram": 24.0, "ram_src": "提示值",
-                      "ram_shrunk": None, "ram_no_shrink": True, "hold": False, "use": {"ram": 2.0, "ram_peak": 2.0}}
-        S_oom_lock = self._snap(room=48.0, margin=8.0, limit=48.0, anon=4.0, jobs=[j_oom_lock])
-        r_wait18 = self._req("qw18", "pb", "legit_18g", 5 * 3600, ram=18.0, ram_src="提示值")
-        r_alice = self._req("qa18", "pa", "a_s1", 60, ram=4.0, ram_src="提示值")
-        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
-        order_oom = []
-        out_oom = self.m.admit([r_wait18, r_alice], set(), pol, {"pa": 1.0, "pb": 12.0}, self.NOW,
-                               lambda r: (order_oom.append(r["key"]), ("内存不够", True))[1],
-                               cuse={"pa": 1.0, "pb": 12.0}, contended=True, active_runs=(), ram_snap=S_oom_lock)
-        self.assertEqual(order_oom[0], "qw18")
-        pos_w18 = dict((r["key"], pos) for r, _, pos in out_oom)["qw18"]
-        self.assertEqual(pos_w18.get("starve"), 240)
-        self.assertNotIn("starve_hold", pos_w18)
-
-    def test_worst_scale_admit_perf_and_lazy_ram_snap(self):
-        """J=32 在跑、R=64 排队、M=10 用户最坏规模回归：常规轮次零多余 ram_snap 调用且单轮耗时充裕。"""
+    def test_worst_scale_admit_perf(self):
+        """R=64 排队、M=10 用户最坏规模 admit 耗时回归。"""
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {f"p{i}": f"u{i}" for i in range(10)}, "pw": {}}
         use = {f"p{i}": float(i) for i in range(10)}
         reqs = [self._req(f"q{i}", f"p{i % 10}", f"j{i}", 60 + i, ram=16.0) for i in range(64)]
-        calls = [0]
-        S = self._snap(room=64.0, margin=8.0, limit=128.0, anon=20.0)
         t0 = time.process_time()
-        self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: ("显存不够", True),
-                     cuse=use, contended=True, active_runs=(),
-                     ram_snap=lambda: (calls.__setitem__(0, calls[0] + 1) or S))
+        out = self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: ("显存不够", True), cuse=use, contended=True)
         dt = time.process_time() - t0
-        self.assertEqual(calls[0], 0, "无等满 4 小时请求时不得额外构造 ram_snap")
+        self.assertEqual(len(out), 64)
         self.assertLess(dt, 2.0, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
 
 
@@ -2675,35 +2419,41 @@ class ExclHoldBarrierTest(SmallTest):
             self.assertNotIn("barrier", out4[0][2])
             self.assertIn("e1", S4["holds"])
 
-    def test_starving_shared_precedes_old_excl_hold(self):
-        """4h 防饿死提权反超独占旧预约；自定义大 cap 时 starve_s 跟随；SKIP/SKIP_ACTIVE 名额不变。"""
-        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"})
-        use = {"pa": 50.0, "pb": 0.0}
+    def test_owner_focus_and_skip_coordinate_old_excl_hold(self):
+        """机主优先与同人 focus 反超独占旧预约（满 cap 即破环）；未满自定义大 cap 不破环；SKIP 静默跳过不充电。"""
+        # 1) 机主优先反超客方独占旧预约（满 cap）
+        pol_own = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"}, owner_projects=["pa"])
+        use_hi = {"pa": 50.0, "pb": 0.0}
         S = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}})
         ran = []
-        r_st = self._req("b1", "pa", 14400, dur=40.0)
+        r_b = self._req("b1", "pa", 1800, dur=40.0)
         r_ex = self._req("e1", "pb", 60, excl="gpu", dur=30.0)
-        out = self.m.admit([r_st, r_ex], set(), pol, use, self.NOW, self._place_fn(S, ran), holds=S["holds"])
-        self.assertEqual([k for k, _ in ran], ["b1"])
-        self.assertEqual(len(out), 1)
-        # 自定义 cap > 4h：starve_s 跟随较大值，5h 未达 6h 门槛时不反超
-        pol_big = dict(pol, cap=6 * 3600.0)
+        out = self.m.admit([r_b, r_ex], set(), pol_own, use_hi, self.NOW, self._place_fn(S, ran), holds=S["holds"])
+        self.assertEqual(([k for k, _ in ran], len(out)), (["b1"], 1))
+        # 2) 同人 focus 反超同人另一项目独占旧预约（满 cap），但未满自定义大 cap（6h）时不破环
+        pol_same = dict(self.m.POLICY, own={"pa": "ua", "pb": "ua"})
+        S_f = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}})
+        ran_f = []
+        self.m.admit([self._req("b1", "pa", 1800, dur=40.0), r_ex], {"pa"}, pol_same, use_hi, self.NOW,
+                     self._place_fn(S_f, ran_f), holds=S_f["holds"])
+        self.assertEqual([k for k, _ in ran_f], ["b1"])
+        pol_big = dict(pol_same, cap=6 * 3600.0)
         S_big = self._snap(1, holds={"e1": {"cards": ["GPU-0"], "until": None}})
         ran_big = []
-        self.m.admit([self._req("b1", "pa", 5 * 3600, dur=40.0), r_ex], set(), pol_big, use, self.NOW,
+        self.m.admit([self._req("b1", "pa", 5 * 3600, dur=40.0), r_ex], {"pa"}, pol_big, use_hi, self.NOW,
                      self._place_fn(S_big, ran_big), holds=S_big["holds"])
         self.assertEqual([k for k, _ in ran_big], ["e1"])
-        # SKIP 与 SKIP_ACTIVE 不误扣或准确扣保底名额
-        for tok, expect_first in ((self.m.SKIP, "b2"), (self.m.SKIP_ACTIVE, "e1")):
-            order = []
-            def _pl(r, tok=tok, order=order):
-                if r["key"] == "b1":
-                    return tok
-                order.append(r["key"])
-                return None
-            reqs = [self._req("b1", "pa", 15000), self._req("b2", "pa", 14800), r_ex]
-            self.m.admit(reqs, set(), pol, use, self.NOW, _pl, holds={"e1": {"cards": ["GPU-0"], "until": None}})
-            self.assertEqual(order[0], expect_first)
+        # 3) SKIP 静默跳过不充电且后续同人满 cap 行正常推进
+        order = []
+        def _pl_skip(r):
+            if r["key"] == "b1":
+                return self.m.SKIP
+            order.append(r["key"])
+            return None
+        reqs = [self._req("b1", "pa", 3600, charge=50.0), self._req("b2", "pa", 3000), r_ex]
+        self.m.admit(reqs, set(), self.m.POLICY, {"pa": 0.0, "pb": 10.0}, self.NOW, _pl_skip,
+                     holds={"e1": {"cards": ["GPU-0"], "until": None}})
+        self.assertEqual(order[0], "b2")
 
     def test_old_host_hold_cannot_block_cpu_barrier(self):
         """整机预约 ['*'] 不可永久阻挡满 cap 的纯 CPU 请求；真实在跑整机独占绝不被绕过。"""
