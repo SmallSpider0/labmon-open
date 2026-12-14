@@ -199,7 +199,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     else:
         stdin_data = None
         put = ""
-    n = 60 if DB.has_usage(h["id"]) else 3000
+    n = 3000 if (h.get("usage_catchup") or not DB.has_usage(h["id"])) else 60
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
@@ -1493,13 +1493,16 @@ def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> 
     homes = LS.homes(list(hcfg.values()))
     lease_ids = {h["id"] for g in homes.values() for h in g}
     by = {}
+    old_hosts = {x["id"]: x for x in old.get("hosts", [])}
     for h in hcfg.values():
         in_lease = h["id"] in lease_ids
-        item: dict[str, Any] = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}))
+        prev = old_hosts.get(h["id"])
+        was_down = bool(prev and (prev.get("error") or (prev.get("health") or {}).get("state") == "offline"))
+        item: dict[str, Any] = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}),
+                                    **({"usage_catchup": True} if was_down else {}))
         if not use_ssh:
             item["ssh"] = None
         by[h["id"]] = item
-    old_hosts = {x["id"]: x for x in old.get("hosts", [])}
     by_key: dict[tuple, list[dict]] = {}
     for h in by.values():
         by_key.setdefault(home_key(h), []).append(h)
@@ -2225,11 +2228,16 @@ def _keep_usage(
         return
     cutoff = t - USAGE_KEEP_S
     formatted: list[dict] = []
+    expired_keys: set[tuple[int, str, str, str]] = set()
     for r in rows:
         if not isinstance(r, dict):
             continue
         s0, e = r.get("t0"), r.get("t1")
-        if s0 is None or e is None or e < cutoff:
+        if s0 is None or e is None:
+            continue
+        if e < cutoff:
+            if replace_keys and isinstance(s0, (int, float)) and not isinstance(s0, bool):
+                expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or "")))
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue
@@ -2244,8 +2252,9 @@ def _keep_usage(
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
         formatted.append(row)
+    eff_replace = (replace_keys - expired_keys) if (replace_keys and expired_keys) else replace_keys
     with _KEEP_LOCK:
-        DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=replace_keys)
+        DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=eff_replace or None)
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:

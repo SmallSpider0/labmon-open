@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, Ty
 
 from . import util
 from .state import file_sig, iter_rows, state_dir, state_root
-from .worker.pure import gpu_model, host_cards, is_hold
+from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_models
 
 # issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
 # payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
@@ -430,8 +430,16 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def _fin_num(val: object) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+def _has_usage_settled(conn: sqlite3.Connection) -> bool:
+    return any(str(r[1]) == "settled" for r in conn.execute("PRAGMA table_info(usage)").fetchall())
+
+
+def _as_num(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if math.isfinite(f):
+            return f
+    return None
 
 
 def empty_project_totals() -> ProjectTotals:
@@ -443,7 +451,8 @@ def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, in
     """计算单条已完成用量记录的 (project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since)（唯一口径，#1128）。
 
     - 跳过占位保活（is_hold）与 proxy=True 代收记录；
-    - 有效时长优先取 min / 60.0（已扣 SIGSTOP 挂起），缺失或 <= 0 时回退 max(0, t1 - t0) / 3600.0；<= 0 跳过；
+    - 有效时长：若显式提供非负 min（含 0.0），直接取 min / 60.0（0.0 即跳过，不回退未扣挂起的墙钟）；
+      仅缺 min 时回退 max(0, (t1 - t0) - sus) / 3600.0；时长 <= 0 跳过；
     - 拼卡卡·时（方案 A）优先取 cards（worker.pure.card_share 显存占比），老历史行无 cards 时若有 ngpu > 0，
       conc > 1 按 ngpu / conc 兜底，否则按 ngpu；
     - CPU 核·时优先取 cpu_s / 3600.0，其次 cores_mean * hours；老历史行缺两者记 0.0 且 cpu_since=None（绝不拿 cores_peak 伪造）；
@@ -458,51 +467,54 @@ def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, in
     name_raw = row.get("n") if row.get("n") is not None else row.get("name")
     if name_raw is not None and is_hold(str(name_raw)):
         return None
-    s_raw = row.get("s") if row.get("s") is not None else row.get("t0")
-    t_raw = row.get("t") if row.get("t") is not None else row.get("t1")
-    s_val = float(s_raw) if _fin_num(s_raw) else None
-    t_val = float(t_raw) if _fin_num(t_raw) else None
-    min_raw = row.get("min")
-    if _fin_num(min_raw) and float(min_raw) > 0.0:
-        hours = float(min_raw) / 60.0
+    s_val = _as_num(row.get("s") if row.get("s") is not None else row.get("t0"))
+    t_val = _as_num(row.get("t") if row.get("t") is not None else row.get("t1"))
+    min_val = _as_num(row.get("min"))
+    if min_val is not None and min_val >= 0.0:
+        hours = min_val / 60.0
     elif s_val is not None and t_val is not None:
-        hours = max(0.0, t_val - s_val) / 3600.0
+        sus_val = _as_num(row.get("sus"))
+        sus_s = max(0.0, sus_val) if sus_val is not None else 0.0
+        hours = max(0.0, (t_val - s_val) - sus_s) / 3600.0
     else:
         return None
     if hours <= 0.0:
         return None
-    cards_raw = row.get("cards")
-    if _fin_num(cards_raw) and float(cards_raw) >= 0.0:
-        eff_cards = float(cards_raw)
+    cards_val = _as_num(row.get("cards"))
+    if cards_val is not None and cards_val >= 0.0:
+        eff_cards = cards_val
     else:
-        ngpu_raw = row.get("ngpu")
-        if _fin_num(ngpu_raw) and float(ngpu_raw) > 0.0:
-            ngpu = float(ngpu_raw)
-        elif isinstance(row.get("gpus"), (list, tuple)) and row["gpus"]:
-            ngpu = float(len(row["gpus"]))
-        elif isinstance(row.get("g"), (list, tuple)) and row["g"]:
-            ngpu = float(len(row["g"]))
-        elif isinstance(row.get("gi"), (list, tuple)) and row["gi"]:
-            ngpu = float(len(row["gi"]))
+        ngpu_val = _as_num(row.get("ngpu"))
+        gpus_raw = row.get("gpus")
+        g_raw = row.get("g")
+        gi_raw = row.get("gi")
+        if ngpu_val is not None and ngpu_val > 0.0:
+            ngpu = ngpu_val
+        elif isinstance(gpus_raw, (list, tuple)) and gpus_raw:
+            ngpu = float(len(gpus_raw))
+        elif isinstance(g_raw, (list, tuple)) and g_raw:
+            ngpu = float(len(g_raw))
+        elif isinstance(gi_raw, (list, tuple)) and gi_raw:
+            ngpu = float(len(gi_raw))
         else:
             ngpu = 0.0
-        conc_raw = row.get("conc")
-        if ngpu > 0.0 and _fin_num(conc_raw) and float(conc_raw) > 1.0:
-            eff_cards = ngpu / float(conc_raw)
+        conc_val = _as_num(row.get("conc"))
+        if ngpu > 0.0 and conc_val is not None and conc_val > 1.0:
+            eff_cards = ngpu / conc_val
         else:
             eff_cards = ngpu
     gpu_h = eff_cards * hours
-    cpu_s_raw = row.get("cpu_s")
-    cm_raw = row.get("cores_mean")
-    if _fin_num(cpu_s_raw) and float(cpu_s_raw) >= 0.0:
-        cpu_h, has_cpu = float(cpu_s_raw) / 3600.0, True
-    elif _fin_num(cm_raw) and float(cm_raw) >= 0.0:
-        cpu_h, has_cpu = float(cm_raw) * hours, True
+    cpu_s_val = _as_num(row.get("cpu_s"))
+    cm_val = _as_num(row.get("cores_mean"))
+    if cpu_s_val is not None and cpu_s_val >= 0.0:
+        cpu_h, has_cpu = cpu_s_val / 3600.0, True
+    elif cm_val is not None and cm_val >= 0.0:
+        cpu_h, has_cpu = cm_val * hours, True
     else:
         cpu_h, has_cpu = 0.0, False
     if gpu_h > 0.0:
         raw_gpu = row.get("gpu") or row.get("accel")
-        gpu = str(raw_gpu).strip() if isinstance(raw_gpu, str) and str(raw_gpu).strip() else UNKNOWN_GPU_LABEL
+        gpu = raw_gpu.strip() if isinstance(raw_gpu, str) and raw_gpu.strip() else UNKNOWN_GPU_LABEL
     else:
         gpu = ""
     ts_since = s_val if (s_val is not None and s_val > 0.0) else (t_val if (t_val is not None and t_val > 0.0) else None)
@@ -510,20 +522,20 @@ def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, in
 
 
 def _running_gpu_model(job: Mapping[str, Any], info: Mapping[str, Any], accel: str | None) -> str:
-    gpus_info = info.get("gpus") if isinstance(info.get("gpus"), list) else []
-    job_gpus = job.get("gpus") if isinstance(job.get("gpus"), (list, tuple)) else ()
-    if gpus_info and job_gpus:
-        by_uuid = {str(g.get("uuid")): str(g.get("name") or "").strip() for g in gpus_info if isinstance(g, Mapping) and g.get("uuid")}
-        by_idx = {g.get("i"): str(g.get("name") or "").strip() for g in gpus_info if isinstance(g, Mapping) and g.get("i") is not None}
-        for g in job_gpus:
-            nm = by_idx.get(g) if isinstance(g, int) and not isinstance(g, bool) else by_uuid.get(str(g))
-            if nm:
-                return nm
+    """复用 worker.pure.job_gpu_models 按任务所用 GPU 映射卡型，混型号主机与 usage_rec 保持一致。"""
+    gpus_info = info.get("gpus")
+    raw_gpus = job.get("gpus")
+    if isinstance(gpus_info, list) and isinstance(raw_gpus, list) and raw_gpus:
+        models = job_gpu_models(gpus_info, raw_gpus)
+        if models:
+            first = str(models[0]).strip()
+            if first:
+                return first
     gm = gpu_model(info) if info else None
     if isinstance(gm, str) and gm.strip():
         return gm.strip()
     raw = job.get("gpu") or accel
-    return str(raw).strip() if isinstance(raw, str) and str(raw).strip() else UNKNOWN_GPU_LABEL
+    return raw.strip() if isinstance(raw, str) and raw.strip() else UNKNOWN_GPU_LABEL
 
 
 def running_job_totals(
@@ -543,40 +555,42 @@ def running_job_totals(
     project = str(proj_raw).strip() if proj_raw is not None else ""
     if not project:
         return None
-    t0_raw = job.get("t0")
-    if not _fin_num(t0_raw):
+    t0 = _as_num(job.get("t0"))
+    if t0 is None:
         return None
-    t0 = float(t0_raw)
     wall = max(0.0, float(now) - t0)
-    use = job.get("use") if isinstance(job.get("use"), Mapping) else {}
-    sus_raw = job.get("sus_s") if job.get("sus_s") is not None else use.get("sus_s")
-    sus_s = min(wall, max(0.0, float(sus_raw))) if _fin_num(sus_raw) else 0.0
+    use_raw = job.get("use")
+    use: Mapping[str, Any] = use_raw if isinstance(use_raw, Mapping) else {}
+    sus_val = _as_num(job.get("sus_s") if job.get("sus_s") is not None else use.get("sus_s"))
+    sus_s = min(wall, max(0.0, sus_val)) if sus_val is not None else 0.0
     hours = max(0.0, wall - sus_s) / 3600.0
     if hours <= 0.0:
         return None
-    info = host_info if isinstance(host_info, Mapping) else {}
-    cards_raw = job.get("cards")
-    if _fin_num(cards_raw) and float(cards_raw) >= 0.0:
-        eff_cards = float(cards_raw)
+    info: Mapping[str, Any] = host_info if isinstance(host_info, Mapping) else {}
+    cards_val = _as_num(job.get("cards"))
+    if cards_val is not None and cards_val >= 0.0:
+        eff_cards = cards_val
     else:
         gpus_raw = job.get("gpus")
+        gpu_n_val = _as_num(job.get("gpu_n"))
         if isinstance(gpus_raw, (list, tuple)):
             ngpu = len(gpus_raw)
-        elif _fin_num(job.get("gpu_n")) and float(job["gpu_n"]) > 0.0:
-            ngpu = int(float(job["gpu_n"]))
+        elif gpu_n_val is not None and gpu_n_val > 0.0:
+            ngpu = int(gpu_n_val)
         else:
             ngpu = 0
-        est = job.get("est") if isinstance(job.get("est"), Mapping) else {}
-        vram_raw = est.get("vram") if est.get("vram") is not None else job.get("vram")
-        vram_gib = float(vram_raw) if _fin_num(vram_raw) else 0.0
+        est_raw = job.get("est")
+        est: Mapping[str, Any] = est_raw if isinstance(est_raw, Mapping) else {}
+        vram_val = _as_num(est.get("vram") if est.get("vram") is not None else job.get("vram"))
+        vram_gib = vram_val if vram_val is not None else 0.0
         eff_cards = host_cards(info, ngpu, vram_gib, job.get("excl"))
     gpu_h = eff_cards * hours
-    cpu_s_raw = job.get("cpu_s") if job.get("cpu_s") is not None else use.get("cpu_s")
-    cm_raw = job.get("cores_mean") if job.get("cores_mean") is not None else use.get("cores_mean")
-    if _fin_num(cpu_s_raw) and float(cpu_s_raw) >= 0.0:
-        cpu_h, has_cpu = float(cpu_s_raw) / 3600.0, True
-    elif _fin_num(cm_raw) and float(cm_raw) >= 0.0:
-        cpu_h, has_cpu = float(cm_raw) * hours, True
+    cpu_s_val = _as_num(job.get("cpu_s") if job.get("cpu_s") is not None else use.get("cpu_s"))
+    cm_val = _as_num(job.get("cores_mean") if job.get("cores_mean") is not None else use.get("cores_mean"))
+    if cpu_s_val is not None and cpu_s_val >= 0.0:
+        cpu_h, has_cpu = cpu_s_val / 3600.0, True
+    elif cm_val is not None and cm_val >= 0.0:
+        cpu_h, has_cpu = cm_val * hours, True
     else:
         cpu_h, has_cpu = 0.0, False
     gpu = _running_gpu_model(job, info, accel) if gpu_h > 0.0 else ""
@@ -646,29 +660,130 @@ def _apply_project_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas
     )
 
 
-def _backfill_project_totals(conn: sqlite3.Connection) -> None:
-    """v2 → v3 首次迁移在同一事务内从现有 usage 表幂等回填 project_totals（store_meta 标记防重复加倍）。"""
-    done = conn.execute("SELECT val FROM store_meta WHERE key='project_totals_backfilled'").fetchone()
-    if done and done[0] == "1":
+def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _TotalsDeltas) -> None:
+    """删除/替换行命中当前最早起点或把 cpu_h 扣零后，按现存 usage 行重校准 gpu_since / cpu_since（#1128）。"""
+    if not removed or not _has_table(conn, "project_totals"):
         return
-    deltas: _TotalsDeltas = {}
-    cur = conn.execute("SELECT payload FROM usage")
-    while True:
-        chunk = cur.fetchmany(_MIGRATE_BATCH)
-        if not chunk:
-            break
-        for (raw,) in chunk:
+    need_by_proj: dict[str, dict[str, tuple[float, float, float | None, float | None, bool, bool]]] = {}
+    for (project, gpu), b in removed.items():
+        row = conn.execute(
+            "SELECT gpu_h, cpu_h, gpu_since, cpu_since FROM project_totals WHERE project = ? AND gpu = ?",
+            (project, gpu),
+        ).fetchone()
+        if row is None:
+            continue
+        cur_gh, cur_ch = float(row[0] or 0.0), float(row[1] or 0.0)
+        cur_gs = float(row[2]) if row[2] is not None else None
+        cur_cs = float(row[3]) if row[3] is not None else None
+        rem_gs: float | None = b[3]
+        rem_cs: float | None = b[4]
+        need_gs = (cur_gs is not None and rem_gs is not None and rem_gs <= cur_gs + 1e-6) or (cur_gh <= 1e-9 and cur_gs is not None)
+        need_cs = (cur_cs is not None and rem_cs is not None and rem_cs <= cur_cs + 1e-6) or (cur_ch <= 1e-9 and cur_cs is not None)
+        if need_gs or need_cs:
+            need_by_proj.setdefault(project, {})[gpu] = (cur_gh, cur_ch, cur_gs, cur_cs, need_gs, need_cs)
+    if not need_by_proj:
+        return
+    for project, targets in need_by_proj.items():
+        found_gs: dict[str, float | None] = {}
+        found_cs: dict[str, float | None] = {}
+        for (raw,) in conn.execute("SELECT payload FROM usage WHERE p = ?", (project,)).fetchall():
             try:
-                row = json.loads(raw)
+                u = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(row, dict):
-                _add_totals_item(deltas, usage_row_totals(row))
-    _apply_project_totals_deltas(conn, deltas, sign=1)
+            if not isinstance(u, dict):
+                continue
+            item = usage_row_totals(u)
+            if item is None or item[1] not in targets:
+                continue
+            g = item[1]
+            if item[5] is not None:
+                found_gs[g] = _min_ts(found_gs.get(g), item[5])
+            if item[6] is not None:
+                found_cs[g] = _min_ts(found_cs.get(g), item[6])
+        for gpu, (cur_gh, cur_ch, cur_gs, cur_cs, need_gs, need_cs) in targets.items():
+            new_gs = cur_gs
+            if need_gs:
+                new_gs = None if cur_gh <= 1e-9 else (found_gs[gpu] if found_gs.get(gpu) is not None else cur_gs)
+            new_cs = cur_cs
+            if need_cs:
+                if cur_ch <= 1e-9:
+                    new_cs = found_cs.get(gpu)
+                else:
+                    new_cs = found_cs[gpu] if found_cs.get(gpu) is not None else cur_cs
+            conn.execute(
+                "UPDATE project_totals SET gpu_since = ?, cpu_since = ? WHERE project = ? AND gpu = ?",
+                (new_gs, new_cs, project, gpu),
+            )
+
+
+def _get_pruned_t(conn: sqlite3.Connection, hid: str) -> float | None:
+    row = conn.execute("SELECT val FROM store_meta WHERE key = ?", (f"usage_pruned_t:{hid}",)).fetchone()
+    if not row:
+        return None
+    try:
+        v = float(row[0])
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _load_pruned_map(conn: sqlite3.Connection) -> dict[str, float]:
+    out: dict[str, float] = {}
+    prefix = "usage_pruned_t:"
+    for k, v in conn.execute("SELECT key, val FROM store_meta WHERE key LIKE 'usage_pruned_t:%'").fetchall():
+        if isinstance(k, str) and k.startswith(prefix):
+            try:
+                fv = float(v)
+                if math.isfinite(fv):
+                    out[k[len(prefix):]] = fv
+            except ValueError:
+                continue
+    return out
+
+
+def _advance_pruned_t(conn: sqlite3.Connection, hid: str, cutoff: float) -> None:
+    """单调推进主机 usage 裁剪水位，防止系统时钟回拨后老记录被重新结算进 project_totals。"""
+    if not math.isfinite(cutoff) or cutoff <= 0.0:
+        return
+    old = _get_pruned_t(conn, hid)
+    new_v = cutoff if old is None else max(old, cutoff)
     conn.execute(
-        "INSERT INTO store_meta(key, val) VALUES ('project_totals_backfilled', '1') "
-        "ON CONFLICT(key) DO UPDATE SET val = '1'"
+        "INSERT INTO store_meta(key, val) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+        (f"usage_pruned_t:{hid}", repr(float(new_v))),
     )
+
+
+def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
+    """将 usage 表中尚未结算（settled = 0）的行在事务内统一结算进 project_totals 并置 settled = 1。
+    v2→v3 首次迁移与旧版代码回退写入再升回 v3 共用同一幂等路径，绝不漏算也不双算。"""
+    if not _has_table(conn, "project_totals") or not _has_usage_settled(conn):
+        return 0
+    rows = conn.execute("SELECT id, host, t, payload FROM usage WHERE settled = 0").fetchall()
+    if not rows:
+        return 0
+    pruned_map = _load_pruned_map(conn)
+    deltas: _TotalsDeltas = {}
+    mark_ids: list[int] = []
+    for rid, hid, t_val, raw in rows:
+        mark_ids.append(int(rid))
+        pt = pruned_map.get(str(hid))
+        if pt is not None and float(t_val) < pt:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            _add_totals_item(deltas, usage_row_totals(row))
+    if deltas:
+        _apply_project_totals_deltas(conn, deltas, sign=1)
+    for i in range(0, len(mark_ids), 500):
+        part = mark_ids[i:i + 500]
+        qs = ",".join("?" for _ in part)
+        conn.execute(f"UPDATE usage SET settled = 1 WHERE id IN ({qs})", part)
+    return len(mark_ids)
 
 
 def _upgrade_schema(conn: sqlite3.Connection) -> bool:
@@ -694,7 +809,10 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         for stmt in _SCHEMA_STEPS[step]:
             conn.execute(stmt)
     if version < 3 <= target:
-        _backfill_project_totals(conn)
+        if not _has_usage_settled(conn):
+            conn.execute("ALTER TABLE usage ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_unsettled ON usage(id) WHERE settled = 0")
+        _settle_pending_usage_in_tx(conn)
     if version == 0:
         conn.executemany("INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
                          [(f"gen_{tb}",) for tb in _TABLES])
@@ -1051,6 +1169,8 @@ _HOSTLOG_INSERT = ("INSERT OR IGNORE INTO hostlog(host, t, kind, project, target
                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")              # 参数由 _hostlog_params 生成
 _USAGE_INSERT = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")   # 参数由 _usage_params 生成
+_USAGE_INSERT_SETTLED = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload, settled) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)")   # v3 写入已结算行（#1128）
 _HISTORY_INSERT = "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)"   # 参数由 _history_params 生成
 
 
@@ -1186,6 +1306,7 @@ def migrate_usage(*, explicit: bool = False) -> int:
     total = 0
     done_files: list[Path] = []
     with _write_tx(path) as conn:
+        _settle_pending_usage_in_tx(conn)
         for f in files:
             sig = file_sig(f)
             if sig is None:
@@ -1193,6 +1314,7 @@ def migrate_usage(*, explicit: bool = False) -> int:
             hid = f.stem
             meta_key = f"migrated:overview/usage/{f.name}"
             if not _already_migrated_sig(conn, meta_key, sig):
+                pruned_t = _get_pruned_t(conn, hid)
                 batch: list[tuple[tuple, JsonRow]] = []
                 cnt = 0
                 for row in iter_rows(f):
@@ -1203,10 +1325,10 @@ def migrate_usage(*, explicit: bool = False) -> int:
                         continue
                     batch.append((params, row))
                     if len(batch) >= _MIGRATE_BATCH:
-                        cnt += _insert_usage_rows_in_tx(conn, batch)
+                        cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
                         batch.clear()
                 if batch:
-                    cnt += _insert_usage_rows_in_tx(conn, batch)
+                    cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
                 _save_migrated_meta(conn, meta_key, sig, cnt)
                 total += cnt
             done_files.append(f)
@@ -1857,15 +1979,22 @@ def keep_hostlog(
 # usage 读写、删除与复合索引检索
 # ==============================================================================
 
-def _insert_usage_rows_in_tx(conn: sqlite3.Connection, batch: Sequence[tuple[tuple, JsonRow]]) -> int:
-    """在当前事务内去重插入 usage，并仅对实际新增行同步累加 project_totals（保证幂等不重复累加）。"""
+def _insert_usage_rows_in_tx(
+    conn: sqlite3.Connection,
+    batch: Sequence[tuple[tuple, JsonRow]],
+    *,
+    pruned_t: float | None = None,
+) -> int:
+    """在当前事务内去重插入 usage（v3 置 settled=1），仅对实际新增且不早于裁剪水位的行累加 project_totals。"""
     inserted = 0
     deltas: _TotalsDeltas = {}
+    sql = _USAGE_INSERT_SETTLED if _has_usage_settled(conn) else _USAGE_INSERT
     for params, row in batch:
-        cur = conn.execute(_USAGE_INSERT, params)
+        cur = conn.execute(sql, params)
         if cur.rowcount > 0:
             inserted += cur.rowcount
-            _add_totals_item(deltas, usage_row_totals(row))
+            if pruned_t is None or float(params[2]) >= pruned_t:
+                _add_totals_item(deltas, usage_row_totals(row))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
     return inserted
@@ -1881,7 +2010,7 @@ def keep_usage(
 ) -> int:
     """将已格式化的用量行去重写入 usage（UNIQUE(host, s, n, root, queue)）并裁剪保留期前旧行（keep_s=None 时不裁剪）。
     replace_keys 非空时在同一事务内先删同 (round(s), n, root, queue) 旧行再写入，保证原子替换，并同步维护 project_totals 差量。
-    按保留期裁剪旧行时只删 usage，绝不扣减 project_totals。
+    按保留期裁剪旧行时只删 usage 并单调推进主机裁剪水位，绝不扣减 project_totals；过期行经 replace_keys 传入也不扣减。
     上一批已写过的行不再编码与插入（_recent_split）；按键删过行（replace_keys、drop_usage_rows）后备忘作废。"""
     if not rows and not replace_keys:
         return 0
@@ -1906,13 +2035,16 @@ def keep_usage(
         pool.recent.pop(("usage", hid), None)            # 写失败时不留半截备忘
         changed = 0
         with _write_tx(path) as conn:
+            _settle_pending_usage_in_tx(conn)
+            pruned_t = _get_pruned_t(conn, hid)
             if replace_keys:
-                changed += _delete_usage_keys_in_tx(conn, hid, replace_keys)
+                changed += _delete_usage_keys_in_tx(conn, hid, replace_keys, cutoff=cutoff)
             if batch:
-                changed += _insert_usage_rows_in_tx(conn, batch)
+                changed += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
             if cutoff is not None:
                 del_cur = conn.execute("DELETE FROM usage WHERE host = ? AND t < ?", (hid, cutoff))
                 changed += max(0, del_cur.rowcount)
+                _advance_pruned_t(conn, hid, cutoff)
             if changed > 0:
                 _bump_gen(conn, "usage")
         _recent_save(pool, "usage", hid, memo, cutoff)
@@ -1923,18 +2055,24 @@ def _delete_usage_keys_in_tx(
     conn: sqlite3.Connection,
     hid: str,
     keys: set[tuple[int, str, str, str]],
+    *,
+    cutoff: float | None = None,
 ) -> int:
     deleted = 0
     removed: _TotalsDeltas = {}
+    has_settled = _has_usage_settled(conn)
+    sel = "SELECT id, s, t, payload, settled FROM usage" if has_settled else "SELECT id, s, t, payload, 1 FROM usage"
     for s_i, name, root, queue in keys:
         cands = conn.execute(
-            "SELECT id, s, payload FROM usage WHERE host = ? AND n = ? AND root = ? AND queue = ?",
+            f"{sel} WHERE host = ? AND n = ? AND root = ? AND queue = ?",
             (hid, str(name or ""), str(root or ""), str(queue or "")),
         ).fetchall()
-        matched = [(row_id, raw) for row_id, row_s, raw in cands if round(float(row_s)) == int(s_i)]
+        matched = [row for row in cands if round(float(row[1])) == int(s_i)]
         if matched:
-            ids = [row_id for row_id, _ in matched]
-            for _, raw in matched:
+            ids = [row[0] for row in matched]
+            for _, _, row_t, raw, row_settled in matched:
+                if not row_settled or (cutoff is not None and float(row_t) < cutoff):
+                    continue
                 try:
                     old_row = json.loads(raw)
                 except ValueError:
@@ -1946,6 +2084,7 @@ def _delete_usage_keys_in_tx(
             deleted += max(0, cur.rowcount)
     if removed:
         _apply_project_totals_deltas(conn, removed, sign=-1)
+        _recalibrate_project_totals_since(conn, removed)
     if deleted:
         _bump_gen(conn, "usage_del")      # 按键删了中间的行：usage_index 的增量索引要从头建（只按保留期删最旧的不算，见 usage_index）
     return deleted
@@ -1994,7 +2133,7 @@ def _finalize_project_totals(buckets: _TotalsDeltas) -> dict[str, ProjectTotals]
 def _read_project_totals_buckets(
     projects: Iterable[str] | None = None,
 ) -> _TotalsDeltas:
-    """只读读取各项目持久化累计桶；未升级的 v1/v2 只读库优雅回退按当前 usage 表聚合，绝不建表或抛 OperationalError。"""
+    """只读读取各项目持久化累计桶（叠加旧版回退写入的 settled=0 未结算行）；未升级的 v1/v2 只读库优雅回退按 usage 聚合，绝不建表或抛错。"""
     migrate_usage()
     path = db_path()
     if not _readable_db(path):
@@ -2022,6 +2161,27 @@ def _read_project_totals_buckets(
                     (str(proj), str(gpu or ""), float(gh or 0.0), float(ch or 0.0), int(jobs or 0),
                      float(gs) if gs is not None else None, float(cs) if cs is not None else None),
                 )
+            if _has_usage_settled(conn):
+                if plist is not None:
+                    qs = ",".join("?" for _ in plist)
+                    unsettled = conn.execute(
+                        f"SELECT host, t, payload FROM usage WHERE settled = 0 AND p IN ({qs})",
+                        plist,
+                    ).fetchall()
+                else:
+                    unsettled = conn.execute("SELECT host, t, payload FROM usage WHERE settled = 0").fetchall()
+                if unsettled:
+                    pruned_map = _load_pruned_map(conn)
+                    for hid, t_val, raw in unsettled:
+                        pt = pruned_map.get(str(hid))
+                        if pt is not None and float(t_val) < pt:
+                            continue
+                        try:
+                            r = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict):
+                            _add_totals_item(buckets, usage_row_totals(r))
             return buckets
         if plist is not None:
             qs = ",".join("?" for _ in plist)
@@ -2043,19 +2203,56 @@ def project_totals(projects: Iterable[str] | None = None) -> dict[str, ProjectTo
     return _finalize_project_totals(_read_project_totals_buckets(projects))
 
 
+def _finished_run_index(
+    host_ids: Sequence[str],
+    min_s: float,
+) -> dict[tuple[str, str, str, str], list[float]]:
+    """查询近期已落库 usage 的 (host, root, queue, name) -> [s, ...] 索引，供 running 增量去重防双算（同 collect.gpu_mine，#1128）。"""
+    path = db_path()
+    if not host_ids or not _readable_db(path):
+        return {}
+    uniq = list(dict.fromkeys(host_ids))
+    qs = ",".join("?" for _ in uniq)
+    out: dict[tuple[str, str, str, str], list[float]] = {}
+    with _read_conn(path) as conn:
+        for h, s, n, root, queue in conn.execute(
+            f"SELECT host, s, n, root, queue FROM usage WHERE host IN ({qs}) AND s >= ?",
+            [*uniq, min_s],
+        ).fetchall():
+            out.setdefault((str(h), str(root or ""), str(queue or ""), str(n or "")), []).append(float(s))
+    return out
+
+
+def _is_finished_run(
+    done_idx: Mapping[tuple[str, str, str, str], list[float]],
+    hid: str,
+    job: Mapping[str, Any],
+) -> bool:
+    if not done_idx or not hid:
+        return False
+    t0 = _as_num(job.get("t0"))
+    if t0 is None:
+        return False
+    key = (hid, str(job.get("root") or ""), str(job.get("queue") or ""), str(job.get("name") or ""))
+    starts = done_idx.get(key)
+    return bool(starts and any(abs(s - t0) <= 1.5 for s in starts))
+
+
 def project_usage_totals(
     *,
     projects: Iterable[str] | None = None,
     hosts: Iterable[Mapping[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, ProjectTotals]:
-    """项目累计用量唯一导出入口（永久已完成累计 + 在线主机运行中实时增量，#1128）。"""
+    """项目累计用量唯一导出入口（永久已完成累计 + 在线主机运行中实时增量，自动按已落库 usage 去重防双算，#1128）。"""
     proj_set = {str(p) for p in projects if p} if projects is not None else None
     if proj_set is not None and not proj_set:
         return {}
     buckets = _read_project_totals_buckets(proj_set)
     if hosts is not None:
         fallback_now = util.now() if now is None else float(now)
+        cands: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, float, str | None]] = []
+        min_t0: float | None = None
         for h in hosts:
             if not isinstance(h, Mapping) or h.get("returned") or h.get("error"):
                 continue
@@ -2067,18 +2264,28 @@ def project_usage_totals(
             running = st.get("running")
             if not isinstance(running, list) or not running:
                 continue
-            info = st.get("info") if isinstance(st.get("info"), Mapping) else None
-            st_t = st.get("t")
-            host_now = float(st_t) if _fin_num(st_t) else fallback_now
+            hid = str(h.get("id") or "")
+            info_raw = st.get("info")
+            info: Mapping[str, Any] | None = info_raw if isinstance(info_raw, Mapping) else None
+            st_t = _as_num(st.get("t"))
+            host_now = st_t if st_t is not None else fallback_now
             accel_raw = h.get("accel")
-            accel = str(accel_raw) if isinstance(accel_raw, str) and accel_raw else None
+            accel = accel_raw if isinstance(accel_raw, str) and accel_raw else None
             for job in running:
                 if not isinstance(job, Mapping):
                     continue
                 jp = job.get("project")
                 if proj_set is not None and (not jp or str(jp) not in proj_set):
                     continue
-                _add_totals_item(buckets, running_job_totals(job, info, host_now, accel=accel))
+                t0 = _as_num(job.get("t0"))
+                if t0 is not None:
+                    min_t0 = t0 if min_t0 is None else min(min_t0, t0)
+                cands.append((hid, job, info, host_now, accel))
+        done_idx = _finished_run_index([c[0] for c in cands if c[0]], min_t0 - 2.0) if (cands and min_t0 is not None) else {}
+        for hid, job, info, host_now, accel in cands:
+            if _is_finished_run(done_idx, hid, job):
+                continue
+            _add_totals_item(buckets, running_job_totals(job, info, host_now, accel=accel))
     return _finalize_project_totals(buckets)
 
 
@@ -2102,6 +2309,7 @@ def drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> int:
     if not path.is_file():
         return 0
     with _write_tx(path) as conn:
+        _settle_pending_usage_in_tx(conn)
         _pool(path).recent.pop(("usage", hid), None)    # 按键删了行：上一批的备忘不再可信
         deleted = _delete_usage_keys_in_tx(conn, hid, keys)
         if deleted > 0:
