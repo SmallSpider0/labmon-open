@@ -15,6 +15,7 @@ import getpass
 import hashlib
 import http.client
 import http.cookiejar
+import inspect
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -377,19 +379,39 @@ JOB_PAGE_SIZE = 50
 class JobPage(list[dict]):
     """保留分页证据。单独的后续页永远不能作为完整列表。"""
 
-    def __init__(self, data: dict, page_num: int = 1) -> None:
+    def __init__(self, data: dict, page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> None:
         page = data.get("page")
         nested = page if isinstance(page, dict) else {}
         rows = data.get("workManageVOList", data.get("list", nested.get("workManageVOList", nested.get("list"))))
         super().__init__(rows if isinstance(rows, list) else [])
+        self.page_num = page_num
+        self.page_size = page_size
+        self.total: int | None = None
+        self.pages: int | None = None
+        self.response_page_num: int | None = None
+        self.meta_conflict = not isinstance(rows, list)
+        eff_size = max(1, min(page_size, JOB_PAGE_SIZE))
         try:
             totals = _page_values("total", data, nested)
             pages = _page_values("pages", data, nested)
             numbers = _page_values("pageNum", data, nested)
-            self.truncated = (page_num != 1 or not isinstance(rows, list) or bool(numbers - {1})
-                              or bool(totals - {len(self)}) or bool(pages - ({1} if self else {0, 1}))
-                              or (not totals and len(self) >= JOB_PAGE_SIZE))
+            if len(totals) > 1 or len(pages) > 1 or len(numbers) > 1:
+                self.meta_conflict = True
+            if len(totals) == 1:
+                self.total = next(iter(totals))
+            if len(pages) == 1:
+                self.pages = next(iter(pages))
+            if len(numbers) == 1:
+                self.response_page_num = next(iter(numbers))
+                if self.response_page_num != page_num:
+                    self.meta_conflict = True
+            self.truncated = (
+                page_num != 1 or not isinstance(rows, list) or bool(numbers - {1})
+                or bool(totals - {len(self)}) or bool(pages - ({1} if self else {0, 1}))
+                or (not totals and len(self) >= eff_size)
+            )
         except (ValueError, TypeError, OverflowError):
+            self.meta_conflict = True
             self.truncated = True
 
 
@@ -408,9 +430,199 @@ def job_id(row: dict) -> str | None:
     return None if jid in (None, "") else str(jid)
 
 
+_SUBMIT_ID_KEYS = ("id", "workTaskId", "taskId", "jobId")
+_SUBMIT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+_SUBMIT_ID_NOISE = frozenset({"ok", "success", "true", "false", "null", "none"})
+
+
+def submitted_job_id(resp: Any) -> str | None:
+    """从 addWorkTask 返回的 data 提取可验证的新作业 id；无明确 id 时返回 None。"""
+    if isinstance(resp, dict):
+        for k in _SUBMIT_ID_KEYS:
+            v = resp.get(k)
+            if v not in (None, "") and not isinstance(v, bool):
+                s = str(v).strip()
+                if s:
+                    return s
+        return None
+    if isinstance(resp, int) and not isinstance(resp, bool):
+        return str(resp) if resp > 0 else None
+    if isinstance(resp, str):
+        s = resp.strip()
+        if s and _SUBMIT_ID_RE.match(s) and s.lower() not in _SUBMIT_ID_NOISE:
+            return s
+    return None
+
+
 def unique_jobs(rows: Iterable[dict]) -> list[dict]:
     """同一作业保留最后读到的一行，缺 id 的行各自保留。"""
     return list({job_id(row) or i: row for i, row in enumerate(rows)}.values())
+
+
+@dataclass
+class JobInventory:
+    """受控多页查询的唯一聚合结果（全账号/单池/按名范围互不冒充）。"""
+
+    rows: list[dict]
+    history_complete: bool
+    pages_read: int
+    total: int | None = None
+    reason: str | None = None
+    task_name: str = ""
+    pool_name: str = ""
+
+    def exact(self, *, task_name: str | None = None, pool_name: str | None = None) -> list[dict]:
+        """在结果侧严格按作业名与资源池精确过滤（防平台子串模糊匹配或忽略 poolName）。"""
+        want_name = self.task_name if task_name is None else task_name
+        want_pool = self.pool_name if pool_name is None else pool_name
+        return [
+            r for r in self.rows
+            if (not want_name or r.get("taskName") == want_name)
+            and (not want_pool or r.get("poolName") == want_pool)
+        ]
+
+
+def _jobs_supported_kwargs(fn: Any) -> set[str] | None:
+    """返回 cli.jobs 支持的关键字集合；含 **kwargs 或无法解析签名时返回 None。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return None
+    return set(sig.parameters)
+
+
+def _call_jobs(cli: Any, task_name: str = "", *, pool_name: str = "",
+               page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> list[dict]:
+    """兼容真实 Client.jobs 与旧签名 stub 客户端（如 jobs(task_name="", page_num=1)）。"""
+    fn = cli.jobs
+    supported = _jobs_supported_kwargs(fn)
+    kw: dict[str, Any] = {}
+    if pool_name and (supported is None or "pool_name" in supported):
+        kw["pool_name"] = pool_name
+    if page_num != 1:
+        if supported is not None and "page_num" not in supported:
+            raise TypeError("stub jobs 不支持 page_num")
+        kw["page_num"] = page_num
+    if page_size != JOB_PAGE_SIZE and (supported is None or "page_size" in supported):
+        kw["page_size"] = page_size
+    args = (task_name,) if task_name else ()
+    try:
+        return fn(*args, **kw)
+    except TypeError:
+        # 仅在 Mock.side_effect 签名窄于 spec 时回退可安全省略的可选过滤参数；绝不静默丢弃 page_num > 1
+        if "page_size" in kw:
+            kw.pop("page_size")
+            try:
+                return fn(*args, **kw)
+            except TypeError:
+                pass
+        if "pool_name" in kw:
+            kw.pop("pool_name")
+            return fn(*args, **kw)
+        raise
+
+
+def _page_meta(page: list[dict], page_size: int) -> tuple[int | None, int | None, int | None, bool, bool]:
+    if isinstance(page, JobPage):
+        return page.total, page.pages, page.response_page_num, page.meta_conflict, page.truncated
+    return None, None, None, False, jobs_truncated(page)
+
+
+def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
+                  max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
+                  human: Callable[[], None] | None = None,
+                  stop_if: Callable[[list[dict]], bool] | None = None) -> JobInventory:
+    """受控读取最多 max_pages 页作业并去重合并（唯一多页聚合入口）。
+    防服务端重复返回首页或翻页期间元数据冲突；不把未读完的历史伪装成完整集合。
+    stop_if：可选早停断言，每页合并去重后若返回 True 则不再继续翻页（保留 history_complete=False）。"""
+    limit = max(1, int(max_pages))
+    eff_size = max(1, min(page_size, JOB_PAGE_SIZE))
+    all_rows: list[dict] = []
+    seen_ids: set[str] = set()
+    prev_ids: set[str] = set()
+    pages_read = 0
+    total: int | None = None
+    pages: int | None = None
+    anomaly: str | None = None
+    reached_end = False
+
+    for page_num in range(1, limit + 1):
+        if page_num > 1 and human is not None:
+            human()
+        try:
+            page = _call_jobs(cli, task_name, pool_name=pool_name, page_num=page_num, page_size=page_size)
+        except TypeError:
+            anomaly = "客户端不支持分页查询"
+            break
+        if not isinstance(page, list):
+            anomaly = "作业列表返回格式异常"
+            break
+        pages_read += 1
+        p_total, p_pages, p_resp_num, p_conflict, p_trunc = _page_meta(page, page_size)
+        cur_ids = {jid for r in page if isinstance(r, dict) and (jid := job_id(r)) is not None}
+
+        if page_num == 1:
+            total, pages = p_total, p_pages
+            all_rows.extend(r for r in page if isinstance(r, dict))
+            seen_ids |= cur_ids
+            prev_ids = cur_ids
+            if not p_trunc:
+                rows = unique_jobs(all_rows)
+                return JobInventory(rows=rows, history_complete=True, pages_read=1,
+                                    total=total if total is not None else len(rows),
+                                    reason=None, task_name=task_name, pool_name=pool_name)
+            if p_conflict:
+                anomaly = "分页元数据异常或冲突"
+                break
+            if not page:
+                anomaly = "首页为空但分页元数据指示仍有后续页"
+                break
+            if stop_if is not None and stop_if(unique_jobs(all_rows)):
+                rows = unique_jobs(all_rows)
+                return JobInventory(rows=rows, history_complete=False, pages_read=1,
+                                    total=total, reason="已命中目标，停止继续翻页",
+                                    task_name=task_name, pool_name=pool_name)
+            continue
+
+        if p_conflict or (p_resp_num is not None and p_resp_num != page_num):
+            anomaly = "服务端返回重复或异常页码"
+            break
+        if page and cur_ids and (cur_ids == prev_ids or (len(cur_ids) == len(page) and cur_ids <= seen_ids)):
+            anomaly = "服务端翻页返回重复数据"
+            break
+        if total is not None and p_total is not None and p_total != total:
+            anomaly = "翻页期间作业总数变化"
+        elif total is None and p_total is not None:
+            total = p_total
+        if pages is None and p_pages is not None:
+            pages = p_pages
+
+        all_rows.extend(r for r in page if isinstance(r, dict))
+        seen_ids |= cur_ids
+        prev_ids = cur_ids
+        if not page or len(page) < eff_size or (pages is not None and page_num >= pages):
+            reached_end = True
+            break
+        if total is not None and len(unique_jobs(all_rows)) >= total:
+            reached_end = True
+            break
+        if stop_if is not None and stop_if(unique_jobs(all_rows)):
+            break
+
+    rows = unique_jobs(all_rows)
+    if anomaly is not None:
+        return JobInventory(rows=rows, history_complete=False, pages_read=pages_read,
+                            total=total, reason=anomaly, task_name=task_name, pool_name=pool_name)
+    complete = (
+        reached_end
+        and (total is None or len(rows) == total)
+        and (pages is None or pages_read >= pages)
+    )
+    reason = None if complete else f"历史记录超过单次读取上限（已读 {pages_read} 页）"
+    return JobInventory(rows=rows, history_complete=complete, pages_read=pages_read,
+                        total=total, reason=reason, task_name=task_name, pool_name=pool_name)
 
 
 class Client:
@@ -483,11 +695,16 @@ class Client:
         if not self.token:
             raise PlatformError("登录返回里没有令牌")
 
-    def jobs(self, task_name: str = "", *, page_num: int = 1) -> JobPage:
-        """按页查作业，每页 50 条。需要补页的调用方负责控制请求间隔。"""
-        d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": page_num, "pageSize": JOB_PAGE_SIZE},
-                                                "poolName": "", "taskName": task_name})
-        return JobPage(d or {}, page_num)
+    def jobs(self, task_name: str = "", *, pool_name: str = "", page_num: int = 1,
+             page_size: int = JOB_PAGE_SIZE) -> JobPage:
+        """按页查作业，默认每页 50 条。需要补页的调用方负责控制请求间隔。"""
+        d = self.call("POST", "/workManage/list", {
+            "adminFlag": 1,
+            "pageReq": {"pageNum": page_num, "pageSize": page_size},
+            "poolName": pool_name,
+            "taskName": task_name,
+        })
+        return JobPage(d or {}, page_num, page_size)
 
     def roles(self, jid: str | int) -> list[dict]:
         return (self.call("GET", f"/workManage/getWorkTaskInfo/{jid}") or {}).get("workTaskRoleVOList") or []
@@ -498,8 +715,8 @@ class Client:
     def clone(self, jid: str | int) -> dict:
         return self.call("POST", f"/workManage/clone?id={jid}")
 
-    def submit(self, clone: dict) -> None:
-        self.call("POST", "/submitWork/addWorkTask", submit_body(clone))
+    def submit(self, clone: dict) -> Any:
+        return self.call("POST", "/submitWork/addWorkTask", submit_body(clone))
 
     # 提交向导里填下拉框用的只读接口（字段取自平台前端，见 docs/platform_scm.md）
     def pools(self) -> list[dict]:
