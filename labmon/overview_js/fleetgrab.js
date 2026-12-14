@@ -25,9 +25,12 @@ const GRAB_TPL_LABEL = {
   holder_rebuild: "持有人历史克隆重建",
 };
 
+const GRAB_FAIL_BACKOFF_MS = 15000;
+
 let GRAB = {
   data: null,
   at: 0,
+  retryAfter: 0,
   offset: 0,
   loading: false,
   busy: false,
@@ -180,14 +183,21 @@ function grabApplyView(data) {
   if (!data || typeof data !== "object") return;
   GRAB.data = data;
   GRAB.at = Date.now();
+  GRAB.retryAfter = 0;
   if (typeof data.server_time === "number" && Number.isFinite(data.server_time)) {
     GRAB.offset = data.server_time - Date.now() / 1000;
+  }
+  if (GWIZ?.open && !GWIZ.waitTouched) {
+    const defH = grabCurSettings().default_wait_h;
+    GWIZ.wait_h = defH === 0 ? 48 : defH;
+    GWIZ.infinite = defH === 0;
   }
 }
 
 async function grabLoad(force = false) {
   if (!LIVE || !ME?.admin || GRAB.loading) return;
-  if (!force && GRAB.at && Date.now() - GRAB.at < 25000) return;
+  const nowMs = Date.now();
+  if (!force && ((GRAB.retryAfter && nowMs < GRAB.retryAfter) || (GRAB.at && nowMs - GRAB.at < 25000))) return;
   GRAB.loading = true;
   let changed = false;
   try {
@@ -197,9 +207,13 @@ async function grabLoad(force = false) {
       changed = true;
     } else {
       GRAB.at = Date.now();
+      GRAB.retryAfter = 0;
     }
     GRAB.err = null;
   } catch (e) {
+    const failAt = Date.now();
+    GRAB.at = failAt;
+    GRAB.retryAfter = failAt + GRAB_FAIL_BACKOFF_MS;
     GRAB.err = "读取自动抢卡状态失败：" + (e.message || e);
     changed = true;
   }
@@ -210,6 +224,8 @@ async function grabLoad(force = false) {
 
 function grabPollIfDue() {
   if (!LIVE || !ME?.admin || !D.fleet || D.fleet.error) return;
+  const nowMs = Date.now();
+  if (GRAB.retryAfter && nowMs < GRAB.retryAfter) return;
   const inDrw = !!DKEY?.startsWith("grab:");
   const snapCounts = fops().grab?.counts;
   if (GRAB.data && snapCounts && JSON.stringify(snapCounts) !== JSON.stringify(GRAB.data.summary)) {
@@ -218,7 +234,7 @@ function grabPollIfDue() {
   const sum = grabSummary().counts;
   const hasAny = (sum.waiting || 0) + (sum.running || 0) + (sum.attention || 0) > 0;
   if (!inDrw && !(onFleetPage() && hasAny)) return;
-  if (!GRAB.at || Date.now() - GRAB.at >= 30000) grabLoad(false);
+  if (!GRAB.at || nowMs - GRAB.at >= 30000) grabLoad(false);
 }
 
 function grabLeave() {
@@ -399,6 +415,7 @@ function grabInitWizard(opts = {}) {
     gpus: 1,
     wait_h: defH === 0 ? 48 : defH,
     infinite: defH === 0,
+    waitTouched: false,
     priority: 50,
     force_ack: false,
     request_id: grabGenReqId(),
@@ -484,7 +501,13 @@ async function grabRunPreview() {
 
 function grabWizMutate(patch, {preview = true} = {}) {
   if (!GWIZ) return;
-  Object.assign(GWIZ, patch, {err: null, request_id: grabGenReqId()});
+  const next = {...patch};
+  if (("sid" in next && next.sid !== GWIZ.sid) || ("mode" in next && next.mode !== GWIZ.mode)) {
+    next.force_ack = false;
+    next.pv = null;
+    next.pvErr = null;
+  }
+  Object.assign(GWIZ, next, {err: null, request_id: grabGenReqId()});
   if (preview && LIVE && canOps()) grabRunPreview();
   else render(false);
 }
@@ -513,8 +536,8 @@ async function grabAct(act, d = {}) {
   }
   if (act === "wiz-wait") {
     if (!GWIZ) return;
-    if (d.val === "inf") grabWizMutate({infinite: true}, {preview: false});
-    else grabWizMutate({infinite: false, wait_h: Number(d.val) || 48}, {preview: false});
+    if (d.val === "inf") grabWizMutate({infinite: true, waitTouched: true}, {preview: false});
+    else grabWizMutate({infinite: false, wait_h: Number(d.val) || 48, waitTouched: true}, {preview: false});
     return;
   }
   if (act === "wiz-gpu") {
@@ -661,7 +684,7 @@ function grabInput(el, evType) {
   const k = d.gw;
   if (k === "sid") {
     const s = srvById(el.value);
-    const patch = {sid: el.value, holder: s?.holder || ""};
+    const patch = {sid: el.value, holder: s?.holder || "", force_ack: false, pv: null, pvErr: null};
     if (s && GWIZ.target_pool === s.pool) {
       const alt = grabKnownPools().find(([p]) => p !== s.pool);
       patch.target_pool = alt ? alt[0] : "";
@@ -673,8 +696,8 @@ function grabInput(el, evType) {
   if (k === "target_spec") return grabWizMutate({target_spec: el.value});
   if (k === "holder") return grabWizMutate({holder: el.value}, {preview: evType === "change"});
   if (k === "gpus") return grabWizMutate({gpus: el.value}, {preview: evType === "change"});
-  if (k === "wait_h") { GWIZ.wait_h = el.value; GWIZ.infinite = false; GWIZ.err = null; if (evType === "change") render(false); return; }
-  if (k === "infinite") return grabWizMutate({infinite: el.checked}, {preview: false});
+  if (k === "wait_h") { GWIZ.wait_h = el.value; GWIZ.infinite = false; GWIZ.waitTouched = true; GWIZ.err = null; if (evType === "change") render(false); return; }
+  if (k === "infinite") return grabWizMutate({infinite: el.checked, waitTouched: true}, {preview: false});
   if (k === "priority") { GWIZ.priority = el.value; GWIZ.err = null; if (evType === "change") render(false); return; }
   if (k === "force_ack") return grabWizMutate({force_ack: el.checked});
 }
@@ -950,7 +973,7 @@ function grabTaskCard(t, {isAttention = false, isHistory = false} = {}) {
 function grabDrawer(sub = "") {
   const F = D.fleet;
   if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
-  if (LIVE && !GRAB.at && !GRAB.loading) setTimeout(() => grabLoad(true));
+  if (LIVE && !GRAB.at && !GRAB.loading && Date.now() >= (GRAB.retryAfter || 0)) setTimeout(() => grabLoad(false));
   if (sub && GRAB.routeInit !== sub) {
     GRAB.routeInit = sub;
     if (canOps()) {

@@ -2996,6 +2996,63 @@ function registerFleetGrab(ctx) {
     has(pv501Html, "离线预览模式跳过实时预检", "静态预览 HTTP 501 应显示温和离线预览提示");
     ok(!pv501Html.includes("HTTP 501"), "静态预览不得弹出红字 HTTP 501");
 
+    // 5c. 审查回归（P1 + 2 P2）：
+    // (1) P1：对源机 A 勾选 force_ack 后更换源机 B 或切换模式，必须立刻重置 force_ack=false 且不带旧确认
+    run(A, 'grabAct("wiz-open", {mode: "migrate", sid: "srv-g"})');
+    run(A, 'grabInput({dataset: {gw: "force_ack"}, checked: true}, "change")');
+    ok(run(A, "GWIZ.force_ack === true"), "勾选后 force_ack 应为 true");
+    const pvCallsBefore = calls.length;
+    run(A, 'grabInput({dataset: {gw: "sid"}, value: "srv-a"}, "change")');
+    ok(run(A, 'GWIZ.sid === "srv-a" && GWIZ.force_ack === false'), "切换源服务器必须立即将 force_ack 重置为 false");
+    const lastPv = calls.slice(pvCallsBefore).find(([u]) => u === "fleet/grab/preview");
+    ok(!lastPv || lastPv[2]?.force_ack === false, "切换源服务器后的预览请求严禁携带 force_ack: true");
+    run(A, 'grabInput({dataset: {gw: "force_ack"}, checked: true}, "change"); grabAct("wiz-mode", {mode: "open"}); grabAct("wiz-mode", {mode: "migrate"});');
+    ok(run(A, "GWIZ.force_ack === false"), "模式往返切换后 force_ack 必须保持 false");
+
+    // (2) P2：grabLoad 首次返回 HTTP 500 时记录退避时间，多次 render() 绝不零延时死循环重试；手动点击刷新仍可立即重试
+    let errFetchN = 0;
+    const S500 = JSON.parse(JSON.stringify(SG));
+    delete S500.fleet.ops.grab_view;
+    const E500 = mkCtx(ovSrc, S500, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+      if (String(u).includes("fleet/grab.json")) {
+        errFetchN++;
+        return {ok: false, status: 500, headers: {get: () => null}, json: async () => ({error: "boom"})};
+      }
+      return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({})};
+    }});
+    const e500Timers = [];
+    E500.setTimeout = fn => { e500Timers.push(fn); return e500Timers.length; };
+    drw(E500, "#/hosts/scm/grab");
+    for (let step = 0; step < 10 && e500Timers.length; step++) await e500Timers.shift()();
+    run(E500, "render(false); render(false); grabPollIfDue();");
+    for (let step = 0; step < 10 && e500Timers.length; step++) await e500Timers.shift()();
+    ok(errFetchN === 1, "grabLoad 首次 500 失败后多次 render/poll 不得零延时死循环重试，实际请求次数=" + errFetchN);
+    ok(run(E500, "GRAB.at > 0 && GRAB.retryAfter > Date.now()"), "失败后应记录 GRAB.at 与退避截止 GRAB.retryAfter");
+    await run(E500, 'grabAct("refresh")');
+    ok(errFetchN === 2, "人工点击刷新按钮必须允许立即重试，实际请求次数=" + errFetchN);
+
+    // (3) P2：快捷进入向导时尚未加载 GRAB.data，异步 grabLoad 返回真实 default_wait_h（null 无限 / 72h）自动同步且不覆盖用户手改值
+    const SSync = JSON.parse(JSON.stringify(SG));
+    delete SSync.fleet.ops.grab_view;
+    let respSettings = {min_min: 1, max_min: 5, default_wait_h: null};
+    const SyncCtx = mkCtx(ovSrc, SSync, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+      if (String(u).includes("fleet/grab.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({...gv, settings: respSettings})};
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({})};
+    }});
+    const syncTimers = [];
+    SyncCtx.setTimeout = fn => { syncTimers.push(fn); return syncTimers.length; };
+    drw(SyncCtx, "#/hosts/scm/grab/srv%3Asrv-g");
+    ok(run(SyncCtx, "GWIZ.infinite === false && Number(GWIZ.wait_h) === 48 && !GWIZ.waitTouched"), "异步数据未到达前向导先以缺省 48 小时打开");
+    for (let step = 0; step < 10 && syncTimers.length; step++) await syncTimers.shift()();
+    ok(run(SyncCtx, "GWIZ.infinite === true && !GWIZ.waitTouched"), "异步返回 default_wait_h=null 时未手改向导应同步为无限守候");
+    respSettings = {min_min: 1, max_min: 5, default_wait_h: 72};
+    await run(SyncCtx, "grabLoad(true)");
+    ok(run(SyncCtx, "GWIZ.infinite === false && Number(GWIZ.wait_h) === 72"), "异步返回 default_wait_h=72 时未手改向导应同步为 72 小时");
+    run(SyncCtx, 'grabAct("wiz-wait", {val: "24"})');
+    respSettings = {min_min: 1, max_min: 5, default_wait_h: 168};
+    await run(SyncCtx, "grabLoad(true)");
+    ok(run(SyncCtx, "GWIZ.waitTouched === true && Number(GWIZ.wait_h) === 24"), "用户手工修改守候时长后异步加载绝不得覆盖");
+
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};
     const P = mkCtx(ovSrc, SG, {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkGrabFetch()});
