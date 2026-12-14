@@ -1429,13 +1429,13 @@ module.exports = function register(ctx) {
     has(dkEmpty, "共享盘上暂无本人目录。");
     ok(!dkEmpty.includes("尚未关联组内人员"), "纯池用户共享盘空态不应误报尚未关联组内人员");
     // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「全部的人」下拉筛选框；带 ?who=xxx 时在筛选面板显示；管理员展开筛选面板正常显示
-    run(U, "LG_FILT_OPEN = true");
+    run(U, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const logU = page(U, "#/log"); clean(logU, "#549 普通用户记录页");
     ok(!logU.includes('data-lg="who"') && !logU.includes("全部的人"), "普通用户无人员列表时应隐藏空的「全部的人」筛选框");
     const logUWho = page(U, "#/log?who=pooluser"); clean(logUWho, "#549 带 who 参数记录页");
     has(logUWho, 'data-lg="who"');
     const AdmLog = accCtx(OV, ADMIN_ME);
-    run(AdmLog, "LG_FILT_OPEN = true");
+    run(AdmLog, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const logA = page(AdmLog, "#/log"); clean(logA, "#549 管理员记录页");
     has(logA, 'data-lg="who"'); has(logA, "全部的人");
     // 5. 主机页：非管理员隐藏恒空的「worker 日志」Tab；管理员正常显示

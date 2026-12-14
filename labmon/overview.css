@@ -577,7 +577,7 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rr-kids > .k { font-weight: 600; }
 .rr-kids > span:nth-child(3n) { color: var(--fg); overflow-wrap: anywhere; }
 /* 记录页：顶栏选项卡是分类；工具栏是搜索与两个下拉，选上的条件列成可去掉的小签 */
-.lgbar-wrap { position: relative; }
+.lgbar-wrap, .lgbar-wrap.popw { position: relative; display: block; width: 100%; }
 .lgbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .lgfilt-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 10px; border-radius: 8px; font-size: 12.5px; }
 .lgfilt-btn.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
@@ -588,10 +588,9 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .lgq, .lgsel { position: relative; display: inline-flex; align-items: center; min-height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); }
 .lgq { flex: 1 1 220px; max-width: 360px; }
 .lgq > .ico, .lgsel > .ico { position: absolute; left: 9px; width: 15px; height: 15px; pointer-events: none; }
-.lgsel > .ico + select + .ico { left: auto; right: 8px; width: 14px; height: 14px; }
 .lgq input { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 12.5px; color: var(--fg); padding: 6px 10px 6px 31px; outline: none; }
-.lgsel select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; font: inherit; font-size: 12.5px; color: var(--fg);
-                padding: 6px 28px 6px 31px; max-width: 220px; cursor: pointer; outline: none; }
+.lgsel select { border: 0; background: transparent; font: inherit; font-size: 12.5px; color: var(--fg); color-scheme: light dark;
+                padding: 6px 10px 6px 31px; max-width: 220px; cursor: pointer; outline: none; }
 .lgq:focus-within, .lgsel:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
 .lgsel.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
 .lgon { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }

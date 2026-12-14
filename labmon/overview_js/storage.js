@@ -711,7 +711,8 @@ function diskOwner(n, manage = true, opts = {}) {
     let sum = 0, hit = false;
     for (const u of o.units) {
       if (u.b == null) continue;
-      const matched = d === "." ? (u.u === "." || !String(u.u).includes("/")) : (u.u === d || String(u.u).startsWith(d + "/"));
+      const up = String(u.u ?? "");
+      const matched = d === "." ? (up === "." || up === "") : (up === d || up.startsWith(d + "/"));
       if (matched) { sum += u.b; hit = true; }
     }
     return hit ? sum : null;

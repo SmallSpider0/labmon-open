@@ -165,9 +165,10 @@ function render(how) {
   RKEY = rkey(r); BG = baseRoute(r);
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
-  if (r.kind !== "log" && LG_FILT_OPEN) LG_FILT_OPEN = false;
+  if (r.kind !== "log" && POP?.k === "menu:lgfilt") popClose();
   accLeave(r);
   standaloneLeave(r);
+  clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -231,6 +232,9 @@ function drawNav(r = route(), nm = navModel(r)) {
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
 function renewLeave() { RPICK = null; }     // 离开续租抽屉：清掉勾选
+function clearNewWizIfLeaving(nextDrw) {
+  if (DKEY?.startsWith("new:") && (!nextDrw || nextDrw.k !== "new") && FWIZ?.kind === "open" && !FWIZ.sid) FWIZ = null;
+}
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
@@ -243,11 +247,11 @@ function canOpenDrawer(r) {
 }
 function drawer(r) {
   const el = document.getElementById("drw"), pane = document.getElementById("drwp"), d = canOpenDrawer(r) ? r.drw : null;
+  clearNewWizIfLeaving(d);
   if (!d) {
     if (!DKEY) return;
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
-    if (k.startsWith("new:") && FWIZ?.kind === "open") FWIZ = null;
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
     if (k.startsWith("grab:")) grabLeave();
@@ -265,7 +269,6 @@ function drawer(r) {
   }
   const key = `${d.k}:${d.id}`;
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
-  if (DKEY?.startsWith("new:") && d.k !== "new" && FWIZ?.kind === "open") FWIZ = null;
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
@@ -435,7 +438,6 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
   if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
-  if (e.key === "Escape" && LG_FILT_OPEN) { e.preventDefault(); LG_FILT_OPEN = false; return render("keep"); }
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
@@ -465,7 +467,6 @@ document.addEventListener("click", e => {
   const hrt = e.target.closest?.("[data-help-deep-retry]");
   if (hrt) { e.preventDefault(); return helpDeepLoad(hrt.closest?.("details.help-deep"), {retry: true}); }
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
-  if (LG_FILT_OPEN && !e.target.closest?.(".lgbar-wrap")) { LG_FILT_OPEN = false; render("keep"); }
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
   if (tz) return tlClick(tz);
@@ -505,13 +506,13 @@ document.addEventListener("click", e => {
   if (lg) {                                      // 记录页：切换视图、展开/收起筛选、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
-    if (k === "filt") { LG_FILT_OPEN = !LG_FILT_OPEN; return render("keep"); }
+    if (k === "filt") { popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"}); return render("keep"); }
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; LG_FILT_OPEN = false; const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") { LGQ = null; if (POP?.k === "menu:lgfilt") popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }

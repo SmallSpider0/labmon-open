@@ -688,7 +688,7 @@ module.exports = function register(ctx) {
   });
 
   t("mobile", "#1111 批 C：PWA 壳层、安全区、按人排序、Colab 横幅合并、星标阈值、单池精简、开机直达与细节打磨", () => {
-    const {OV, OVS, ADMIN_ME, accCtx, USERS} = ctx;
+    const {OV, OVS, ADMIN_ME, accCtx, USERS, clickOn, fire} = ctx;
     const css = ovHtml.replace(/\s+/g, " ");
     // 1. PWA 头标签、安全区与顶栏健康态窄屏隐藏、侧栏说明中性样式、帮助抽屉单行底栏
     for (const kw of ['apple-mobile-web-app-capable', 'apple-mobile-web-app-title', 'prefers-color-scheme: light',
@@ -761,7 +761,7 @@ module.exports = function register(ctx) {
     has(accH, 'data-acc="pdel" data-n="amy" data-p="old-p"', "折叠区内应保留永久删除按钮");
     ok(/<b>接入指引<\/b><span class="sp"><\/span><button[^>]*>复制接入指引<\/button>/.test(accH), "复制接入指引按钮应位于卡片标题右侧");
 
-    // 8. newDrawer：直达 #/hosts/scm/new/<pool> 可开且无在途操作时自动初始化 FWIZ 直接展示向导，取消关闭抽屉
+    // 8. newDrawer：直达 #/hosts/scm/new/<pool> 可开且无在途操作时自动初始化 FWIZ 直接展示向导，关闭按钮/Esc/切抽屉均在渲染背景前清理 FWIZ 不残留「开机向导开着」
     const AN = accCtx(OV, ADMIN_ME, "#/hosts/scm");
     run(AN, 'FWIZ = null; wizPreview = () => {}');
     const nd = drw(AN, "#/hosts/scm/new/pool-private");
@@ -770,5 +770,44 @@ module.exports = function register(ctx) {
     has(nd, 'id="fpanel"', "应直接展示向导面板，省掉多余「选人」空壳");
     run(AN, 'fopAct("wizcancel")');
     ok(run(AN, 'FWIZ === null && !route().drw'), "在 newDrawer 点取消应清空 FWIZ 并关闭抽屉");
+    // 8a. 点关闭按钮关闭 newDrawer：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    ok(run(AN, '!!FWIZ && DKEY === "new:pool-private"'), "重新打开 newDrawer 应再次初始化 FWIZ");
+    clickOn(AN, "[data-dclose]", {dclose: ""});
+    ok(run(AN, 'FWIZ === null && !route().drw'), "点关闭按钮应清理 FWIZ 并关抽屉");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "关闭按钮关掉 newDrawer 后背景页不得残留「开机向导开着」");
+    // 8b. 按 Esc 关闭 newDrawer：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    fire(AN, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
+    ok(run(AN, 'FWIZ === null && !route().drw'), "按 Esc 应清理 FWIZ 并关抽屉");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "按 Esc 关掉 newDrawer 后背景页不得残留「开机向导开着」");
+    // 8c. 从 newDrawer 直接切换到其他抽屉（如 #/hosts/scm/auto）：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    run(AN, 'nav("#/hosts/scm/auto")');
+    ok(run(AN, 'FWIZ === null && route().drw?.k === "auto"'), "从 newDrawer 切去其他抽屉应清理 FWIZ");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "从 newDrawer 切去其他抽屉后背景页不得残留「开机向导开着」");
+
+    // 9. P2-2 回归：diskOwner 根文件 "." 与未拆分一级目录共存时不重复计入根目录占用
+    const rootSnap = clone(OV);
+    const g = 1024 ** 3;
+    rootSnap.disk.owners = [
+      {name: "ROOTTEST", person: true, public: false, b: 12 * g, d24: 0, d7: 0, cold: 0, n: 2, m: NOW, t0: NOW, pending: 0,
+       dirs: [".", "alpha"], units: [{u: ".", b: 2 * g, d24: 0, cold: 0, m: NOW, t: NOW}, {u: "alpha", b: 10 * g, d24: 0, cold: 0, m: NOW, t: NOW}]},
+    ];
+    const AR = accCtx(rootSnap, ADMIN_ME, "#/disk");
+    const rootHtml = run(AR, 'FDK = {}; diskOwner("ROOTTEST", true)');
+    has(rootHtml, "（根目录下的文件）</code> <span class=\"mut num\">2.0 GiB</span>", "根目录仅汇总 . 与空路径，不得把未拆分一级目录 alpha 重复算入");
+    has(rootHtml, "alpha/</code> <span class=\"mut num\">10.0 GiB</span>", "未拆分一级目录 alpha 应独立显示 10.0 GiB");
+
+    // 10. P2-3 回归：记录页筛选面板走 POP 单例，Esc 关闭并回焦触发按钮 #lgfilt-btn
+    const AL = accCtx(OV, ADMIN_ME, "#/log");
+    run(AL, 'LOG = {key: "", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
+    clickOn(AL, "button[data-lg]", {lg: "filt"});
+    ok(run(AL, 'POP && POP.k === "menu:lgfilt" && POP.trigger === "lgfilt-btn"'), "点击筛选按钮应走 POP 单例并记录 trigger");
+    has(el(AL, "view").innerHTML, 'id="lgfilt-panel"', "展开态应渲染筛选面板");
+    run(AL, 'FOC_LOG = null; const btn = {focus() { FOC_LOG = "lgfilt-btn"; }}; const _origGet = document.getElementById; document.getElementById = id => id === "lgfilt-btn" ? btn : _origGet.call(document, id);');
+    fire(AL, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
+    ok(run(AL, 'POP === null'), "按 Esc 应关闭记录筛选 POP");
+    ok(run(AL, 'FOC_LOG === "lgfilt-btn"'), "按 Esc 关闭记录筛选后应回焦至 #lgfilt-btn，实际：" + run(AL, 'FOC_LOG'));
   });
 };

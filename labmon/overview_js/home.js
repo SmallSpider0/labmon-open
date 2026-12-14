@@ -10,7 +10,7 @@ const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
   : f.since ? (+f.since || 0)
   : f.days ? Math.max(0, Math.floor(Date.now() / 60000) * 60 - (+f.days || 0) * 86400)
   : 0;
-let LOG = null, LGQ = null, LGT = null, LG_FILT_OPEN = false; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时；LG_FILT_OPEN：筛选面板开合
+let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
@@ -131,7 +131,7 @@ function logPage(f) {
   else if (LOG.gen !== D.generated && !LOG.busy) logLoad(f, "new");
   const L = LOG, F = D.fleet, isNotify = f.cat === "notify", effView = logEffView(f);
   const opt = (v, name, on) => `<option value="${esc(v)}"${on ? " selected" : ""}>${esc(name)}</option>`;
-  const sel = (k, ico, all, opts) => `<label class="lgsel${f[k] ? " on" : ""}">${icon(ico)}<select data-lg="${k}" aria-label="${all}">${opt("", all)}${opts}</select>${icon("chev")}</label>`;
+  const sel = (k, ico, all, opts) => `<label class="lgsel${f[k] ? " on" : ""}">${icon(ico)}<select data-lg="${k}" aria-label="${all}">${opt("", all)}${opts}</select></label>`;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="去掉筛选：${esc(text)}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
   const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
   const catLabel = k => (D.event_cats || []).find(x => x[0] === k)?.[1] || k;
@@ -186,11 +186,12 @@ function logPage(f) {
     : f.cat ? (L.cats ? L.cats[f.cat] || 0 : null)
     : (L.views ? L.views[effView] || 0 : (L.cats ? Object.values(L.cats).reduce((a, b) => a + b, 0) : null));
   const hiddenWaits = !f.cat && L.views ? Math.max(0, (L.views.all || 0) - (L.views.key || 0)) : 0;
-  const filtBtn = `<button type="button" class="btn lgfilt-btn${subCnt ? " on" : ""}" data-lg="filt" aria-expanded="${LG_FILT_OPEN}" aria-controls="lgfilt-panel">${icon("sliders")}<span>筛选</span>${subCnt ? `<span class="badge b-ok lgfilt-cnt">${subCnt}</span>` : ""}<span class="pm-caret" aria-hidden="true">${LG_FILT_OPEN ? "▴" : "▾"}</span></button>`;
-  const filtPanel = LG_FILT_OPEN
+  const filtOpen = popIs("menu:lgfilt", "");
+  const filtBtn = `<button type="button" id="lgfilt-btn" class="btn lgfilt-btn${subCnt ? " on" : ""}" data-lg="filt" aria-expanded="${filtOpen}" aria-controls="lgfilt-panel">${icon("sliders")}<span>筛选</span>${subCnt ? `<span class="badge b-ok lgfilt-cnt">${subCnt}</span>` : ""}<span class="pm-caret" aria-hidden="true">${filtOpen ? "▴" : "▾"}</span></button>`;
+  const filtPanel = filtOpen
     ? `<div class="lgfilt-panel" id="lgfilt-panel" role="region" aria-label="更多筛选条件">${subFiltersHtml}</div>`
     : "";
-  let s = `<div class="lgbar-wrap"><div class="lgbar">
+  let s = `<div class="lgbar-wrap popw"><div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${isNotify ? "搜索推送正文、类别或原因" : "搜索记录里的文字"}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
     ${daysSel}${filtBtn}
     <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>${filtPanel}</div>`;
