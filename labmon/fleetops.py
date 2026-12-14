@@ -139,6 +139,7 @@ SESSION_NOTIFY_DUE_S = 24 * 3600 # 提醒附带的临期主机窗口（≤ 24h�
 LEASE_PERIOD_TOL_S = 600         # 同一租期期号 lease_end 的判定容差（秒，与 renew.py 的 kept 一致）
 RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容差（秒，#321）
 RECOVER_ERR_COOL_S = 300         # 查询失败或列表截断无法确认停机时的短冷却（秒）
+SUBMIT_CLOCK_SKEW_S = 300        # 历史截断无返回 ID 时识别新提交作业允许的服务端时钟偏差（秒）
 _ACTIVE_COUNT_KEYS = ("waitingCount", "pendingCount", "queueCount", "startingCount", "creatingCount")
 _ACTIVE_STATUS = frozenset({"0", "1", "6",
                             "running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
@@ -2358,8 +2359,13 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     if ret_id in before:
         ret_id = None
 
-    def _in_time_window(row: dict) -> bool:
+    def _in_time_window(row: dict, *, strict_mode: bool) -> bool:
         cts = parse_time(row.get("createTime"))
+        if strict_mode:
+            if cts is None:
+                return False
+            if cts < submit_t - SUBMIT_CLOCK_SKEW_S:
+                return False
         if max_before_ts is not None and cts is not None and cts < max_before_ts - 60:
             return False
         return True
@@ -2404,13 +2410,16 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         inv = P.job_inventory(
             cli, task_name=name, pool_name=pool, max_pages=2, human=r.human,
             stop_if=lambda rows: any(
-                P.job_id(x) not in before and _slot_job_key(x) == (name, pool) and _running(x) and _in_time_window(x)
+                P.job_id(x) not in before and _slot_job_key(x) == (name, pool)
+                and _running(x) and _in_time_window(x, strict_mode=not before_inv.history_complete)
                 for x in rows
             ),
         )
         strict = not (before_inv.history_complete and inv.history_complete)
+        if strict and target_port is None:
+            raise _TruncatedJobs(name)
         cands = [x for x in inv.exact(task_name=name, pool_name=pool)
-                 if P.job_id(x) not in before and _in_time_window(x)]
+                 if P.job_id(x) not in before and _in_time_window(x, strict_mode=strict)]
         run_cands = [x for x in cands if _running(x)]
         if run_cands:
             for x in run_cands:
@@ -2418,15 +2427,14 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
                     raise P.PlatformError(f"运行中的 {name} 缺少作业 id，没法确认新作业")
             if not strict and len(run_cands) == 1:
                 return run_cands[0]
-            if strict and target_port is None:
-                if not any(parse_time(x.get("createTime")) is not None and max_before_ts is not None for x in run_cands):
-                    raise _TruncatedJobs(name)
             matched_runs: list[dict] = []
             for x in run_cands:
-                if target_port is not None and hasattr(cli, "roles"):
+                if target_port is not None:
+                    if not hasattr(cli, "roles"):
+                        continue
                     r.human()
                     roles = cli.roles(x["id"])
-                    if isinstance(roles, list) and P.roles_ssh_ports(roles) and not P.roles_port_ok(roles, target_port):
+                    if not (isinstance(roles, list) and roles and P.roles_port_ok(roles, target_port)):
                         continue
                 matched_runs.append(x)
             if len(matched_runs) > 1:
@@ -2435,8 +2443,6 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
                 return matched_runs[0]
         for x in cands:
             if _job_active(x):
-                continue
-            if strict and max_before_ts is not None and parse_time(x.get("createTime")) is None:
                 continue
             why = _job_failed(x)
             if why:

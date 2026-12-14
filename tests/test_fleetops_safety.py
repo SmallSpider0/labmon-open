@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from unittest.mock import Mock, patch
 
-from labmon import config as C, fleet as F, fleetops as FO, overview as O, platform as P, renew as R
+from labmon import config as C, fleet as F, fleetops as FO, overview as O, platform as P, renew as R, util as UT
 from labmon.state import save_json, write_atomic
 from tests.fixtures import fake_status, host_entry, isolated
 from tests.sizes import MediumTest, SmallTest
@@ -707,12 +707,14 @@ class ScmEvidenceUnitTest(SmallTest):
             FO._enforce_pool_quota(cli, cfg, "pool-pub", 1, jobs=jobs)
 
     def test_human_pacing_on_submit_stop_and_recover_pagination(self) -> None:
+        now_s = C.fmt_time(UT.now(), year=True, sec=True)
         p1 = P.JobPage({"workManageVOList": [{"id": f"h-{i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(50)],
                         "total": 60, "pages": 2, "pageNum": 1}, page_num=1)
         p2 = P.JobPage({"workManageVOList": [{"id": f"h-{50 + i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(10)],
                         "total": 60, "pages": 2, "pageNum": 2}, page_num=2)
-        p_new = P.JobPage({"workManageVOList": [{"id": "j-new", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}],
-                           "total": 61, "pages": 2, "pageNum": 1}, page_num=1)
+        p_new = P.JobPage({"workManageVOList": [
+            {"id": "j-new", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": now_s}
+        ], "total": 61, "pages": 2, "pageNum": 1}, page_num=1)
         cli = Mock()
         cli.jobs.side_effect = [p1, p2, p_new]
         cli.submit.return_value = None
@@ -804,6 +806,37 @@ class ScmEvidenceUnitTest(SmallTest):
         self.assertFalse(stopped2)
         self.assertIn("暂不一致", why2 or "")
 
+    def test_truncated_submit_rejects_old_or_unmapped_candidate_and_waits(self) -> None:
+        # 复现 R1 反例：提交前截断基线仅含模糊历史（无精确同名行）、submit 不返 ID
+        submit_ts = C.parse_time("2026-11-06 10:00:00")
+        assert submit_ts is not None
+        self.enterContext(UT.freeze_clock(submit_ts))
+        fuzzy_p1 = P.JobPage({"workManageVOList": [{"id": f"fh-{i}", "taskName": f"AB-hist-{i}", "poolName": "pool-pub"} for i in range(50)],
+                              "total": 120, "pages": 3, "pageNum": 1}, page_num=1)
+        fuzzy_p2 = P.JobPage({"workManageVOList": [{"id": f"fh-{50 + i}", "taskName": f"AB-hist-{50 + i}", "poolName": "pool-pub"} for i in range(50)],
+                              "total": 120, "pages": 3, "pageNum": 2}, page_num=2)
+        ancient = {"id": "j-ancient", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": "2026-08-01 09:00:00"}
+        no_time = {"id": "j-notime", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}
+        fresh = {"id": "j-fresh", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": "2026-11-06 10:00:05"}
+        p_stale = P.JobPage({"workManageVOList": [ancient, no_time], "total": 122, "pages": 3, "pageNum": 1}, page_num=1)
+        p_fresh = P.JobPage({"workManageVOList": [fresh, ancient], "total": 123, "pages": 3, "pageNum": 1}, page_num=1)
+        cli = Mock()
+        cli.submit.return_value = None
+        # 1) 仅有数月前旧记录 + 缺 createTime 记录 → 绝不当作新作业返回
+        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_stale, fuzzy_p2]
+        cli.roles.return_value = []
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+            FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, old_jid="j-ab", port=15151)
+        # 2) 新建窗口内作业首轮 roles=[]、次轮缺 portMap、第三轮补齐 22→15151 → 前两轮跳过继续等，第三轮成功认领
+        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_fresh, p_fresh, p_fresh]
+        cli.roles.side_effect = [[], [{"status": "1", "portMap": {}}], [{"status": "1", "portMap": {"22": 15151}}]]
+        polls = iter([0, 1, 2])
+        with patch.object(FO, "_until", side_effect=lambda fn, what, ws, pl: next(v for _ in polls if (v := fn()))):
+            nj = FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 10, 0, old_jid="j-ab", port=15151)
+        self.assertEqual(nj["id"], "j-fresh")
+        self.assertEqual(cli.roles.call_count, 3)
+
 
 class ScmHistoryOver50E2ETest(MediumTest):
     """#1096 PR 1 端到端回归：>60 条历史 + 短名 AB 模糊匹配 + 选项 A 配额 + 全链路操作。"""
@@ -812,6 +845,9 @@ class ScmHistoryOver50E2ETest(MediumTest):
         from tests.test_fleetops import FleetPlat, IP, PID, PRIV, PUB, REG, RUN
         self.PRIV, self.PUB, self.REG, self.RUN = PRIV, PUB, REG, RUN
         self.d = isolated(self, lan="on", primary=True)
+        sim_now = C.parse_time("2026-11-06 01:00:00")
+        assert sim_now is not None
+        self.enterContext(UT.freeze_clock(sim_now))
         self.plat = FleetPlat(page=50, lag=0, fuzzy_name=True, pool_filter=True, real_paging=True)
         self.addCleanup(self.plat.srv.server_close)
         self.addCleanup(self.plat.srv.shutdown)
