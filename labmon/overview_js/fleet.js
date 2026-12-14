@@ -1575,17 +1575,33 @@ function whenNow() {                                                 // 现在�
   d.setMinutes(Math.ceil(m / 5) * 5, 0, 0);
   return d.getTime() / 1000;
 }
-const whenInit = t => t ? {until: dtLocal(t), wnow: false} : {until: dtLocal(whenNow()), wnow: true};   // 打开弹窗时：已有的约定照旧，没有的从现在起
+const whenInit = (t, {compact = false} = {}) => t ? {until: dtLocal(t), wnow: false, wcustom: false, wpreset: null}
+  : compact ? {until: "", wnow: false, wcustom: false, wpreset: 0}
+  : {until: dtLocal(whenNow()), wnow: true, wcustom: false, wpreset: null};   // 打开弹窗时：compact（优先/暂停）默认无期限，其余从现在起
 const WHEN_ADD = [["+1 小时", 1], ["+3 小时", 3], ["+1 天", 24], ["+3 天", 72]];   // 往后加的小签（小时）
+const WHEN_COMPACT_PRESETS = [["+2h", 2], ["+1天", 24]];
 function whenAdd(v, h) {                                             // 在当前的值上往后加 h 小时；空着、没填完、已经过去的从现在（下一个 5 分钟档）加
   const d = new Date(1000 * (whenPast(v) || !v ? whenNow() : whenT(v)));
   d.setHours(d.getHours() + h);
   return dtLocal(d.getTime() / 1000);
 }
 const whenBlur = () => { const a = document.activeElement; if (a?.closest?.(".when")) a.blur(); };   // 弹窗经回车或异步操作关掉后时刻控件失焦（点击的由 common.js 统一失焦）：焦点留在里面时 render(false) 被「正在操作」（editing）挡住
-function whenTap(k) {                                               // 点了小签（data-wq / data-add）：「现在」回到下一个 5 分钟档，+ 在当前的值上往后加（可连点），清空的是不约定 / 无期限（时刻控件已由 common.js 的点击处理失焦，好重画）
+function whenTap(k) {                                               // 点了小签（data-wq / data-add / data-preset）：支持简洁预设与自定义时刻累加
+  if (k.wq === "custom") {
+    POP.wcustom = true; POP.wpreset = null; POP.err = null;
+    if (!POP.until) { POP.until = dtLocal(whenNow()); POP.wnow = true; }
+    return;
+  }
+  if (k.preset) {
+    const h = +k.preset;
+    POP.until = whenAdd("", h); POP.wnow = false; POP.wcustom = false; POP.wpreset = h; POP.err = null;
+    return;
+  }
   POP.until = k.add ? whenAdd(POP.until, +k.add) : k.wq === "now" ? dtLocal(whenNow()) : "";
-  POP.wnow = k.wq === "now"; POP.err = null;
+  POP.wnow = k.wq === "now";
+  if (k.wq === "clr") { POP.wcustom = false; POP.wpreset = 0; }
+  else { POP.wcustom = true; POP.wpreset = null; }
+  POP.err = null;
 }
 function whenSay(v, none, o = {}) {
   const t = whenT(v), now = Date.now() / 1000;
@@ -1601,9 +1617,19 @@ function whenPick(id, label, v, empty, none, o = {}) {
   const sel = (sfx, vals, cur, name) => `<select id="${id}-${sfx}" class="when-in when-t" aria-label="${name}">${cur ? "" : `<option value="" selected>--</option>`}${
     vals.map(x => `<option${x === cur ? " selected" : ""}>${x}</option>`).join("")}</select>`;
   const chip = (text, attr, on, cls = "") => `<button type="button" class="wq${cls}${on ? " on" : ""}" data-when="${id}" ${attr}>${esc(text)}</button>`;
+  const rowHtml = `<div class="when-row"><input type="date" id="${id}" class="when-in when-d" min="${dtLocal(Date.now() / 1000).slice(0, 10)}" value="${esc(d)}">
+      ${sel("h", Array.from({length: 24}, (_, i) => pad(i)), h, "时")}<span class="mut">:</span>${sel("m", mins, m, "分")}</div>`;
+  if (o.compact) {
+    const customOpen = !!(o.customOpen || whenHalf(v) || whenPast(v) || o.fresh || (v && !o.preset));
+    const presetBar = `<div class="wqs">${chip(empty, `data-wq="clr"`, !v && !customOpen, " clr")}${WHEN_COMPACT_PRESETS.map(([text, n]) => chip(text, `data-preset="${n}"`, !customOpen && o.preset === n)).join("")}${chip("自定义时刻…", `data-wq="custom"`, customOpen)}</div>`;
+    const customArea = customOpen
+      ? `${rowHtml}<div class="wqs when-add-row">${chip("现在", `data-wq="now" ${tip("回到现在（下一个 5 分钟），再点 + 往后加")}`, o.fresh)}${WHEN_ADD.map(([text, n]) => chip(text, `data-add="${n}"`, false)).join("")}</div>`
+      : "";
+    return `<div class="when when-compact${whenBad(v, o) ? " bad" : ""}"><span class="sm">${label}</span>${presetBar}${customArea}
+      <div class="when-say" data-none="${esc(none)}" data-empty="${esc(empty)}" data-cap="${o.cap || ""}">${whenSay(v, none, o)}</div></div>`;
+  }
   return `<div class="when${whenBad(v, o) ? " bad" : ""}"><label class="sm" for="${id}">${label}</label>
-    <div class="when-row"><input type="date" id="${id}" class="when-in when-d" min="${dtLocal(Date.now() / 1000).slice(0, 10)}" value="${esc(d)}">
-      ${sel("h", Array.from({length: 24}, (_, i) => pad(i)), h, "时")}<span class="mut">:</span>${sel("m", mins, m, "分")}</div>
+    ${rowHtml}
     <div class="wqs">${chip("现在", `data-wq="now" ${tip("回到现在（下一个 5 分钟），再点 + 往后加")}`, o.fresh)}${WHEN_ADD.map(([text, n]) => chip(text, `data-add="${n}"`, false)).join("")}${chip(empty, `data-wq="clr"`, !v, " clr")}</div>
     <div class="when-say" data-none="${esc(none)}" data-empty="${esc(empty)}" data-cap="${o.cap || ""}">${whenSay(v, none, o)}</div></div>`;
 }

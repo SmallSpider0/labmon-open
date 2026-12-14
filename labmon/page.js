@@ -450,7 +450,7 @@ function topline() {
   const hosts = hostParts.length ? hostParts.join(" ")
     : `<span class="nw mut" ${tip("当前项目可用算力范围内暂无活跃主机，可在「管理 → 主机与队列 → 可用算力」配置")}>暂无可用主机</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
-  const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 全局调度</a>' : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
+  const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 总览</a>' : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
   const actions = LIVE ? `<div class="project-actions">${canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>立即采集</button>` : ""}
     <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a></div>` : "";
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${tsNear(NOW)} 更新${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
@@ -1405,11 +1405,11 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
       + `</div>`;
   }
   if (hostFilterOn) {
-    const runN = allShown.filter(hostRunning).length, selHost = hf.startsWith("h:") ? hf.slice(2) : "";
-    const opts = `<option value="all"${!selHost ? " selected" : ""}>按主机…</option>`
-      + allShown.map(([h]) => `<option value="h:${esc(h.id)}"${selHost === h.id ? " selected" : ""}>${esc(hostShort(h))}</option>`).join("");
-    pre += `<div class="seg"><button data-tlhf="all" class="${hf === "all" ? "on" : ""}">全部 ${allShown.length}</button><button data-tlhf="run" class="${hf === "run" ? "on" : ""}">仅运行中 ${runN}</button></div>`
-      + `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
+    const runN = allShown.filter(hostRunning).length;
+    const opts = `<option value="all"${hf === "all" ? " selected" : ""}>全部主机 (${allShown.length})</option>`
+      + `<option value="run"${hf === "run" ? " selected" : ""}>仅运行中 (${runN})</option>`
+      + allShown.map(([h]) => `<option value="h:${esc(h.id)}"${hf === `h:${h.id}` ? " selected" : ""}>${esc(hostShort(h))}</option>`).join("");
+    pre += `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
   }
   if (edges.length) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
   return pre;
@@ -1798,14 +1798,52 @@ function gsqClick(id) {
   return true;
 }
 function groupRowHtml(g) {
+  const gf = LS.get("gfilter", ""), active = gf === g.id;
   const gBar = segBar([[g.done, 1], [g.running, .5], [g.failed, 1, "var(--bad)"], [g.queued, .16]].map(([cnt, op, c]) => ({w: g.total ? cnt / g.total * 100 : 0, bg: c || g.color, op})), {cls: "meter", style: "margin:0;height:8px"});
   const st = g.status === "有失败" ? badge("有失败", "b-bad") : g.status === "跑完待汇总" ? badge("待汇总", "b-warn") : g.status === "完成" ? badge("完成", "b-ok")
     : g.status === "未排队" ? `<span class="mut sm">未排队</span>` : `<span class="sm num">${tsNear(g.eta_ts)}</span>`;
-  return `<div class="grow" data-gid="${esc(g.id)}" ${tip(`${g.label}\n完成 ${g.done} · 运行 ${g.running} · 排队 ${g.queued} · 失败 ${g.failed}` + (g.eta_ts ? `\n预计完成 ${ts(g.eta_ts)}` : "") + (g.ratios.length ? "\n实际 / 估时：\n" + g.ratios.map(ratioText).join("\n") : "")
-    + (g.status === "跑完待汇总" && g.done_when ? `\n任务都跑完了；汇总完在 ${g.done_when.file} 里勾上这一项（有一行匹配 ${g.done_when.pattern}）就记完成` : ""))}>
+  return `<div class="grow${active ? " on" : ""}" data-gid="${esc(g.id)}" role="button" tabindex="0" aria-pressed="${active ? "true" : "false"}" ${tip(`${g.label}\n完成 ${g.done} · 运行 ${g.running} · 排队 ${g.queued} · 失败 ${g.failed}` + (g.eta_ts ? `\n预计完成 ${ts(g.eta_ts)}` : "") + (g.ratios.length ? "\n实际 / 估时：\n" + g.ratios.map(ratioText).join("\n") : "")
+    + (g.status === "跑完待汇总" && g.done_when ? `\n任务都跑完了；汇总完在 ${g.done_when.file} 里勾上这一项（有一行匹配 ${g.done_when.pattern}）就记完成` : "") + `\n${active ? "再次点击取消下方明细筛选" : "点击筛选下方任务明细"}`)}>
     <span class="row" style="gap:6px"><span class="dot" style="background:${g.color}"></span><span class="ell">${esc(g.label)}</span></span>
     ${gBar}
     <span class="mono num nw" style="text-align:right">${g.done}/${g.total}</span><span class="nw" style="text-align:right">${st}</span></div>`;
+}
+let GF_AUTO_ALL = false;   // 点全已完成计划项时临时展示全部，不覆盖用户持久化「未完成」偏好
+function effectiveJobFilter(gf, q) {
+  const saved = LS.get("filter", "open");
+  if (GF_AUTO_ALL && gf && saved === "open" && jobDetailsCounts(gf, q).open === 0) return "all";
+  return saved;
+}
+function syncGroupRowState() {
+  const gf = LS.get("gfilter", "");
+  for (const r of document.querySelectorAll?.(".grow[data-gid]") || []) {
+    const on = (r.dataset.gid || "") === gf;
+    r.classList.toggle("on", on);
+    r.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+}
+function selectGroupFilter(gid) {
+  const cur = LS.get("gfilter", ""), next = cur === gid ? "" : gid;
+  LS.set("gfilter", next);
+  if (next) {
+    const q = SS.get("jq", "").trim().toLowerCase(), cnt = jobDetailsCounts(next, q);
+    // 依据实际 jobDetailsCounts().open（含失败任务）判断，仅在无未完成项且有任务时临时放开，不覆盖持久化偏好
+    GF_AUTO_ALL = LS.get("filter", "open") === "open" && cnt.open === 0 && cnt.all > 0;
+    const det = document.querySelector("details.jobs");
+    if (det) {
+      det.open = true;
+      SS.set("jobsOpen", true);
+      hydrateLazy(det);
+      patchJobDetails();
+      det.scrollIntoView?.({behavior: "smooth", block: "start"});
+    } else {
+      patchJobDetails();
+    }
+  } else {
+    GF_AUTO_ALL = false;
+    patchJobDetails();
+  }
+  syncGroupRowState();
 }
 function groupsDoneList() {
   const fin = g => Math.max(0, ...D.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
@@ -2178,7 +2216,8 @@ function patchJobTables(body, tables) {
 }
 function patchJobDetails() {
   const body = document.getElementById("jdet-body"); if (!body) return;
-  const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
   const labels = {open: `未完成 (${cnt.open})`, all: `全部 (${cnt.all})`, failed: `失败 (${cnt.failed})`};
   for (const [k, v] of Object.entries(labels)) {
@@ -2186,6 +2225,9 @@ function patchJobDetails() {
     if (b) { b.textContent = v; b.classList.toggle("on", k === filt); }
   }
   for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
+  const gsel = document.querySelector("[data-gsel]");
+  if (gsel) gsel.value = gf;
+  syncGroupRowState();
   const clr = document.querySelector("[data-jq-clear]");
   if (clr) clr.style.display = jq ? "" : "none";
   const tables = MORPH_OK ? new Map() : null;
@@ -2195,12 +2237,17 @@ function patchJobDetails() {
   tipCheck();
 }
 function jobDetailsInner(tables) {
-  const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
+  const gFiltHtml = !D.groups.length ? ""
+    : D.groups.length > 5
+      ? `<select class="btn gfilt-sel" data-gsel aria-label="按计划项筛选任务明细"><option value=""${!gf ? " selected" : ""}>全部计划项 (${D.groups.length})</option>${D.groups.map(g => `<option value="${esc(g.id)}"${gf === g.id ? " selected" : ""}>${esc(g.label)}</option>`).join("")}</select>`
+      : `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>`;
   return `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", `未完成 (${cnt.open})`], ["all", `全部 (${cnt.all})`], ["failed", `失败 (${cnt.failed})`]].map(([k, v]) =>
     `<button data-f="${k}" class="${k === filt ? "on" : ""}">${v}</button>`).join("")}</div>
     <div class="jsearch"><input type="search" data-jq value="${esc(jq)}" placeholder="搜任务 / 目录 / 输出" aria-label="搜索任务明细"><button type="button" class="jsearch-x" data-jq-clear title="清空搜索" aria-label="清空搜索" style="${jq ? "" : "display:none"}">×</button></div>
-    ${D.groups.length ? `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>` : ""}</div>
+    ${gFiltHtml}</div>
     <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
 function jobDetails(tables) {
@@ -2374,9 +2421,10 @@ document.addEventListener("click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
   const kpiEl = e.target.closest?.("[data-kpi]");
   if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
+  else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);
   else if (t.matches("[data-now]")) collectNow();
   else if (t.matches("[data-pool-jump]")) {
     const res = document.querySelector("details.res");
@@ -2392,8 +2440,8 @@ document.addEventListener("click", e => {
   else if (t.dataset.tlmode) { LS.set("tlmode", t.dataset.tlmode); drawTimeline(); }
   else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); rerender(); }
   else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
-  else if (t.dataset.f) { LS.set("filter", t.dataset.f); patchJobDetails(); }
-  else if (t.matches("[data-g]")) { LS.set("gfilter", t.dataset.g); patchJobDetails(); }
+  else if (t.dataset.f) { GF_AUTO_ALL = false; LS.set("filter", t.dataset.f); patchJobDetails(); }
+  else if (t.matches("[data-g]")) { GF_AUTO_ALL = false; LS.set("gfilter", t.dataset.g); patchJobDetails(); }
   else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
   else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
   else if (t.matches("[data-jq-clear]")) {
@@ -2407,6 +2455,7 @@ document.addEventListener("click", e => {
     const id = t.dataset.id, j = D.jobs.find(x => x.id === id); if (!j) return;
     if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
     if (j.status === "done" && LS.get("filter", "open") !== "all") LS.set("filter", "all");
+    GF_AUTO_ALL = false;
     LS.set("gfilter", "");
     SS.set("jq", "");
     const filt = LS.get("filter", "open");
@@ -2430,7 +2479,9 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const t = e.target.closest?.("[data-tlhsel]");
-  if (t) { LS.set("tlhost", t.value || "all"); drawTimeline(); }
+  if (t) { LS.set("tlhost", t.value || "all"); drawTimeline(); return; }
+  const g = e.target.closest?.("[data-gsel]");
+  if (g) { GF_AUTO_ALL = false; LS.set("gfilter", g.value || ""); patchJobDetails(); }
 });
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details")) {
@@ -2463,6 +2514,7 @@ document.addEventListener("keydown", e => {
     }
   }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
+  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
 window.addEventListener("beforeunload", () => { bindKpiViewport(false); saveView(); });
 window.addEventListener("pagehide", () => bindKpiViewport(false));

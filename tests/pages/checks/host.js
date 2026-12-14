@@ -405,8 +405,11 @@ module.exports = function register(ctx) {
     const bsa = run(O, `const k0 = D.hosts[1].borrow.keep; D.hosts[1].borrow.keep = {...k0, away: ${until}}; const r = borrowSec(D.fleet.servers.find(s => s.id === "srv-b")); D.hosts[1].borrow.keep = k0; r`);
     has(bsa, `说好不用</span><span>${run(O, `tsNear(${until})`)} 前不用，不给对方留余量`, "抽屉里说好不用的一行"); clean(bsa, "说好不用的借用抽屉");
     ok(run(O, 'whenT("") === null && !whenPast("") && whenPast("T15:25") && whenHalf("T15:25") && !whenHalf("") && !whenHalf(dtLocal(D.generated))'), "whenT / whenPast / whenHalf");
-    // 改优先的到期也是同一个控件：缺省现在，停在现在拦下，无期限照常
-    run(O, `POP = null; schedAct("f", "proj-b")`); ok(run(O, "POP.wnow") === true && run(O, "POP.until") === run(O, "dtLocal(whenNow())"), "优先的到期缺省该是现在");
+    // 改优先的到期也是同一个控件（compact 简洁模式）：默认无期限 + 快捷预设，点自定义时刻展开原生控件并拦截停在现在
+    run(O, `POP = null; schedAct("f", "proj-b")`); ok(run(O, "POP.until") === "" && run(O, "POP.wpreset") === 0, "优先的到期简洁模式缺省应是无期限");
+    const sc0 = run(O, "schedCard()");
+    has(sc0, 'data-preset="2"'); has(sc0, 'data-preset="24"'); has(sc0, 'data-wq="custom"'); ok(!sc0.includes(`id="schu"`), "未点自定义时刻时不展开原生控件");
+    run(O, `whenTap({wq: "custom"})`);
     const sc = run(O, "schedCard()");
     has(sc, `id="schu" class="when-in when-d"`); has(sc, `id="schu-h"`); has(sc, ">无期限<"); has(sc, "请选一个将来的时刻"); clean(sc, "优先的到期");
     run(O, `SF = 0; fetch = () => { SF++; return new Promise(() => {}); }; schedAct("fgo", "proj-b")`); ok(run(O, "SF") === 0, "优先停在「现在」还发了请求");
@@ -504,7 +507,7 @@ module.exports = function register(ctx) {
     const C = ovCtx(S, RR);
     const home = page(C, "#/");
     clean(home, "含本地工作盘与闸门的总览");
-    has(home, "接入主机");
+    has(el(C, "side").innerHTML, "接入主机");
     has(home, "暂停接新");
     has(home, "本地盘可用空间不足");
     C.RTAB = "lw";

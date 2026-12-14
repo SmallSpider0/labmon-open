@@ -88,13 +88,30 @@ module.exports = function register(ctx) {
     const sc = cfSec(drw(O, "#/p/proj-a/manage"));
     ok(!sc.includes('data-cfb="edit"'), "不该再有「修改」");
     has(sc, 'data-cf="title" data-p="proj-a" value="Alpha 实验" maxlength="60"');
-    has(sc, 'data-cf="interval" data-p="proj-a" value="120" min="30" max="3600" step="1"'); has(sc, 'data-cf="hide_done_hours" data-p="proj-a" value="24" min="1" max="720" step="any"');
-    ok(new RegExp(`class="cf-chip on" data-cfb="set:interval:120" data-p="proj-a"[^>]*>${run(O, `cfDur("interval", 120)`)}<span class="cf-dft">缺省</span>`).test(sc), "现值那档该亮、缺省那档标出");
-    has(sc, 'data-cfb="set:interval:30"'); has(sc, 'data-cfb="set:hide_done_hours:168"'); has(sc, 'class="rhy"');
+    has(sc, '<details class="dfold cf-adv" data-cfadv="proj-a">', "采集节奏与告警阈值默认折叠进高级配置");
+    has(sc, "采集 2 分钟 · 刷新 ", "高级配置折叠区动态回显采集与刷新摘要");
+    has(sc, "收起 24 小时", "高级配置折叠区动态回显收起时长摘要");
+    has(sc, 'data-cfsel="interval" data-p="proj-a"', "采集间隔改用常用档下拉框");
+    has(sc, 'data-cfsel="hide_done_hours" data-p="proj-a"', "收起已完改用常用档下拉框");
+    ok(/<option value="120" selected>[^<]*（缺省）<\/option>/.test(sc), "现值那档该选中且缺省那档标出");
+    has(sc, '<option value="30">'); has(sc, '<option value="168">'); has(sc, '<option value="__custom__">自定义…</option>'); has(sc, 'class="rhy"');
+    // 选自定义档时即使原 <select> 持焦点也会先失焦立即重绘露出数字输入框，范围与步长取 cfg.spec（P1 回归）
+    run(O, `(() => {
+      const sel = {tagName: "SELECT", dataset: {cfsel: "interval", p: "proj-a"}, value: "__custom__",
+        closest(q) { return /select/.test(q) ? this : null; },
+        blur() { document.activeElement = document.body; }};
+      document.activeElement = sel;
+      cfgSelChange(sel);
+    })()`);
+    ok(run(O, "document.activeElement === document.body && PENDING === false"), "选自定义前应主动失焦原 <select> 且不得被 selecting() 拦截重绘");
+    const scCus = cfSec(run(O, 'document.getElementById("drwp").innerHTML'));
+    has(scCus, 'data-cf="interval" data-p="proj-a" value="120" min="30" max="3600" step="1"', "切自定义后立即露出数字输入框");
+    run(O, `CF_CUSTOM.delete("proj-a:interval")`);
     // 取值范围、缺省取 cfg.spec（config.cfg_spec），页面不另抄一份
     run(O, "D.projects[0].cfg.spec.interval.lo = 45; D.projects[0].cfg.spec.interval.dft = 60");
-    const s2 = cfSec(drw(O, "#/p/proj-a/manage")); has(s2, 'value="120" min="45" max="3600"'); ok(/data-cfb="set:interval:60"[^>]*>[^<]*<span class="cf-dft">缺省/.test(s2), "缺省档没跟着 spec");
-    run(O, "D.projects[0].cfg.spec.interval.lo = 30; D.projects[0].cfg.spec.interval.dft = 120");
+    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "__custom__"})`);
+    const s2 = cfSec(drw(O, "#/p/proj-a/manage")); has(s2, 'value="120" min="45" max="3600"'); ok(/<option value="60">[^<]*（缺省）<\/option>/.test(s2), "缺省档没跟着 spec");
+    run(O, `CF_CUSTOM.delete("proj-a:interval"); D.projects[0].cfg.spec.interval.lo = 30; D.projects[0].cfg.spec.interval.dft = 120`);
     // #396：移除暴露宿主机路径的 .idg 卡片与 monitor.toml 路径复制框，保留简洁说明（项目 id 已在抽屉副标题展示）
     ok(!sc.includes('class="idg"'), "项目配置顶部不应再渲染暴露宿主机路径的 .idg 卡片");
     ok(!sc.includes("/Users/me/.local/state/labmon/projects/proj-a/monitor.toml"), "项目配置不应暴露宿主机配置路径");
@@ -112,7 +129,7 @@ module.exports = function register(ctx) {
     has(sc, '<div class="cf-save" data-cfv="save"></div>', "没改动时保存条该空着"); ok(!sc.includes("锁定了采集间隔"), "没定死间隔的不该提示");
     // 启动参数定了间隔的：那一行整排置灰、写明；日志静默开着
     const sb = cfSec(drw(O, "#/p/proj-b/manage"));
-    has(sb, "看板服务启动时锁定了采集间隔"); has(sb, 'class="fr off" data-f="interval"'); has(sb, 'data-cf="interval" data-p="proj-b" value="300" min="30" max="3600" step="1" aria-label="采集间隔（秒）" disabled');
+    has(sb, "看板服务启动时锁定了采集间隔"); has(sb, 'class="fr off" data-f="interval"'); has(sb, 'data-cfsel="interval" data-p="proj-b" aria-label="采集间隔常用档" disabled');
     ok(/data-cf="logon" data-p="proj-b" checked/.test(sb), "日志静默开着"); has(sb, 'data-cf="a:log_silent_min" data-p="proj-b" value="30"'); has(sb, 'data-cf="auto_groups" data-p="proj-b" >');
     has(sb, "还没有计划项");
     ok(/@media \(max-width: 600px\) \{[^}]*\.rg, \.fr \{ grid-template-columns: minmax\(0, 1fr\); \}/.test(ovHtml), "窄屏抽屉的行该上下排");
@@ -129,7 +146,7 @@ module.exports = function register(ctx) {
     run(O, "D.projects[0].cfg.stale.s = 999");                        // 没改草稿时直接用后端算好的
     has(al("proj-a"), "实际按 17 分钟"); run(O, "D.projects[0].cfg.stale.s = 420");
     cfIn(O, "a:stale_min", "10"); has(al("proj-a"), "实际按 11 分钟：填的 10 分钟加 1 分钟");
-    run(O, `cfgAct("set:interval:300", "proj-a")`); has(al("proj-a"), "实际按 16 分钟：至少等 3 次采集（每 5 分钟）加 1 分钟，填的 10 分钟不起作用");
+    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"})`); has(al("proj-a"), "实际按 16 分钟：至少等 3 次采集（每 5 分钟）加 1 分钟，填的 10 分钟不起作用");
     cfIn(O, "a:stale_min", "1", "proj-b"); has(al("proj-b"), "实际按 4 分钟：至少等 3 次采集（每 1 分钟）");
     run(O, "CFE = Object.create(null)");
   });
@@ -141,12 +158,12 @@ module.exports = function register(ctx) {
     ok(!cfSec(drw(O, "#/p/proj-b/manage")).includes("改了 <b>"), "草稿按项目各存一份");
     run(O, `cfgAct("undo:title", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage"));
     has(f, 'data-cf="title" data-p="proj-a" value="Alpha 实验"'); ok(!run(O, '"proj-a" in CFE'), "还原后没改动了，草稿该丢掉");
-    run(O, `cfgAct("set:interval:300", "proj-a")`); cfIn(O, "a:gpu_idle_min", "30"); cfIn(O, "g:1", "消融 B"); cfIn(O, "gc:0", "#112233", "proj-a", "change");
+    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"})`); cfIn(O, "a:gpu_idle_min", "30"); cfIn(O, "g:1", "消融 B"); cfIn(O, "gc:0", "#112233", "proj-a", "change");
     cfIn(O, "md:0", "2026-11-08"); run(O, `cfgInput({dataset: {cf: "auto_groups", p: "proj-a"}, checked: false}, "change")`);
     run(O, `cfgAct("down:0", "proj-a"); cfgAct("mdel:1", "proj-a"); cfgAct("madd", "proj-a")`); cfIn(O, "md:1", "2026-12-01"); cfIn(O, "mt:1", "18:30"); cfIn(O, "ml:1", "答辩");
     f = cfSec(drw(O, "#/p/proj-a/manage"));
     ok(f.indexOf('value="消融 B"') < f.indexOf('value="E1 主实验"'), "下移后顺序没变"); has(f, 'data-cf="ml:1" data-p="proj-a" value="答辩"'); has(f, 'data-cf="mt:1" data-p="proj-a" value="18:30"');
-    ok(/class="cf-chip on" data-cfb="set:interval:300"/.test(f), "点的那档没亮"); has(f, "改了 <b>5</b> 项");
+    ok(/<option value="300" selected>/.test(f), "选中的那档应选中"); has(f, '<details class="dfold cf-adv" data-cfadv="proj-a" open>', "有高级配置改动时应自动展开"); has(f, "改了 <b>5</b> 项");
     run(O, `cfgAct("diff", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage"));
     has(f, '<pre class="cf-diff">'); has(f, "- interval = 120"); ok(!f.includes("/Users/me/.local/state/labmon"), "改动预览不应暴露宿主机路径"); has(f, "+ interval = 300"); has(f, "[[groups]] id = &quot;E1&quot;"); has(f, "+ color = &quot;#112233&quot;"); has(f, "收起改动");
     run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; cfgAct("save", "proj-a")`);
@@ -276,7 +293,7 @@ module.exports = function register(ctx) {
     run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; cfgAct("save", "proj-a")`); ok(run(O, "SF.length") === 0, "有错还发了请求");
     cfIn(O, "interval", "90.5"); has(cfSec(drw(O, "#/p/proj-a/manage")), "采集间隔要填整数");
     cfIn(O, "g:0", ""); has(cfSec(drw(O, "#/p/proj-a/manage")), "名字不能空，最多 40 个字");
-    run(O, `cfgAct("reset", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage")); ok(!run(O, '"proj-a" in CFE'), "撤销后草稿该丢掉"); has(f, 'data-cf="interval" data-p="proj-a" value="120"');
+    run(O, `cfgAct("reset", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage")); ok(!run(O, '"proj-a" in CFE'), "撤销后草稿该丢掉"); ok(/<option value="120" selected>/.test(f), "撤销后采集间隔下拉应恢复 120");
     // 服务端校验不过：带 field 的标到那一行，不带的写在保存条里；草稿留着
     cfIn(O, "refresh", "20"); run(O, `Object.assign(CFE["proj-a"], {err: "页面刷新改不了", field: "refresh"})`);
     f = cfSec(drw(O, "#/p/proj-a/manage")); has(f, 'class="fr dirty err" data-f="refresh"'); has(f, '<span class="cf-err">页面刷新改不了</span>'); has(f, 'data-cf="refresh" data-p="proj-a" value="20"');
@@ -306,7 +323,7 @@ module.exports = function register(ctx) {
     run(F, "render(true)"); const fh = cfSec(run(F, 'document.getElementById("drwp").innerHTML'));
     const ins = [...fh.matchAll(/<input [^>]*data-cf="[^"]*"[^>]*>/g)].map(m => m[0]); ok(ins.length > 10 && ins.every(x => / disabled>$/.test(x)), "离线页的控件该全置灰：" + ins.find(x => !/ disabled>$/.test(x)));
     has(fh, "只读：离线页面不能保存修改，请在看板服务中调整"); ok(!fh.includes("保存配置"));
-    run(F, `cfgAct("set:interval:300", "proj-a"); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
+    run(F, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"}); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
   });
   t("manage", "调度（可改，与调度卡同一套按钮与同一个「已用 / 应得」条 shareBar）；没有配置、调度数据时各有说明", () => {
     const a = drw(O, "#/p/proj-a/manage"), sa = a.slice(a.indexOf("<b>调度</b>"), a.indexOf("<b>项目配置</b>"));
@@ -383,7 +400,8 @@ module.exports = function register(ctx) {
     ok(run(O, `regTo({...D.regs[0], home: "/别的盘"}, "proj-a").length`) === 0, "worker 目录不同的不该列");
     run(O, `POP = null; regAct("mv", {h: "srv-old2", p: "proj-b"})`);
     const p = drw(O, "#/p/proj-b/manage"), pop = p.slice(p.indexOf('role="dialog"'));
-    has(pop, 'type="radio" name="regto" data-regto="srv-a" checked'); has(pop, 'data-regto="srv-b"'); has(pop, "张卡"); ok(!pop.includes("<select"), "该是单选，不是下拉");
+    const popBody = pop.slice(0, pop.indexOf("pop-b"));
+    has(pop, 'type="radio" name="regto" data-regto="srv-a" checked'); has(pop, 'data-regto="srv-b"'); has(pop, "张卡"); ok(!popBody.includes("<select"), "该是单选，不是下拉");
     has(pop, "1 条原来限定了 srv-old2（借 X） 的卡号，换过去不限"); has(pop, "把 <b>Beta 实验</b> 在 <b>srv-old2（借 X）</b> 上的 1 条清单改到哪台跑："); has(pop, "实验会话会收到一条消息"); has(pop, "换过去");
     const pin = pop.slice(0, pop.indexOf("pop-b")); ok(!/登记|整台/.test(text(pin)), "确认弹窗不该写内部词：" + text(pin));
     ok(run(O, "POP.to") === "srv-a", "缺省该选第一台能去的：" + run(O, "POP.to"));

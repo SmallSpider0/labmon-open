@@ -1621,10 +1621,10 @@ function tlZoom(f, ta) {
 }
 function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
+// 缩放 [−][＋] 已撤出主顶栏，移至 #tlkey 下方次级区（支持滚轮/双指/双击，不挤占主顶栏）
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
   return (TL.v ? `<span class="sm mut nw hide-sm tl-rng">${ts(r.t0)} – ${ts(r.t1)}</span><button class="btn" data-tz="now">回到现在</button>` : "")
-    + `<div class="seg"><button data-tz="out" ${tip("缩小（看更长）")}>−</button><button data-tz="in" ${tip("放大")}>＋</button></div>`
     + `<div class="seg">${Object.entries(TL_WIN).map(([k, v]) => `<button data-tl="${k}" class="${!TL.v && k === mode ? "on" : ""}">${v[0]}</button>`).join("")}</div>`;
 }
 function tlClick(t) {
@@ -1832,8 +1832,9 @@ function tlShow(box, rows, o = {}) {
     ["now", "现在", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>`, 12)]];
   const key = document.getElementById("tlkey");
   if (key) {
-    const h = `<button class="btn tlkey-b" data-tlkey>${TL.key ? "收起图例" : "图例"}</button><div class="tlkey-l">${items.filter(([k]) => seen.has(k)).map(([, t, sw, h]) => `<span${h ? " " + tip(h) : ""}>${sw}${t}</span>`).join("")}
-      <span class="mut ops">拖动平移 · ⌘/Ctrl＋滚轮或双指捏合缩放 · 双击放大，Shift＋双击缩小</span></div>`;
+    const zoomSeg = `<div class="seg tl-zoom" role="group" aria-label="缩放时间线"><button type="button" data-tz="out" ${tip("缩小（看更长）")}>−</button><button type="button" data-tz="in" ${tip("放大")}>＋</button></div>`;
+    const h = `<div class="tlkey-row"><button class="btn tlkey-b" data-tlkey>${TL.key ? "收起图例" : "图例"}</button><div class="tlkey-l">${items.filter(([k]) => seen.has(k)).map(([, t, sw, h]) => `<span${h ? " " + tip(h) : ""}>${sw}${t}</span>`).join("")}
+      <span class="mut ops">拖动平移 · ⌘/Ctrl＋滚轮或双指捏合缩放 · 双击放大，Shift＋双击缩小</span></div>${zoomSeg}</div>`;
     if (key._tlh !== h) key.innerHTML = key._tlh = h;     // 拖着时每帧都调：没变不写
     key.classList.toggle("open", TL.key);
   }

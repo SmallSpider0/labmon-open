@@ -313,6 +313,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (t.classList?.contains("when-in")) return whenInput(t);      // 时刻的下拉：有的浏览器只发 change
   if ("dkown" in d) return diskSet({dir: d.dkown, owner: t.value || null});
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
+  if ("cfsel" in d) return cfgSelChange(t);                        // 项目配置表单：时长常用档下拉
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
   if ("gw" in d || "grabCfg" in d) return grabInput(t, "change");
@@ -373,7 +374,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
-  if (e.target.dataset?.sesstime) sessInput(e.target);
+  if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
   if (e.target.dataset?.colabSub && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[e.target.dataset.colabSub] = e.target.value; }
@@ -409,7 +410,19 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-gwadv]") && GWIZ) GWIZ.advOpen = e.target.open;
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
+  if (e.target.matches?.("details[data-extshare]") && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
+  if (e.target.matches?.("details[data-extkey]") && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
+  if (e.target.matches?.("details[data-plfold]") && PM) {
+    const k = e.target.dataset.plfold;
+    if (k === "adv") PM.advOpen = e.target.open;
+    else if (k === "fleet") PM.fleetOpen = e.target.open;
+  }
+  if (e.target.matches?.("details[data-cfadv]")) {
+    const pid = e.target.dataset.cfadv;
+    if (pid) { if (e.target.open) CF_ADV_OPEN.add(pid); else CF_ADV_OPEN.delete(pid); }
+  }
+  if (e.target.matches?.("details[data-sessfold]")) ACC.sessWinOpen = e.target.open;          // 实验会话主动推送时段折叠开合
   if (e.target.matches?.("details[data-tokfold]")) ACC.tokOpen = e.target.open;               // 「安全与令牌」手动脚本令牌区开合
   if (e.target.matches?.("details.fold")) {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
@@ -468,11 +481,11 @@ document.addEventListener("click", e => {
   if (hrt) { e.preventDefault(); return helpDeepLoad(hrt.closest?.("details.help-deep"), {retry: true}); }
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
   if (e.target.closest?.("[data-now]")) return collectNow();
-  const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
+  const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey], #tlkey [data-tz]");
   if (tz) return tlClick(tz);
-  if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); return drawTimeline(); }
+  if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
-  if (tp) { TL_POOL = tp.dataset.tlpool || ""; return drawTimeline(); }
+  if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
     const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
@@ -628,6 +641,7 @@ document.addEventListener("click", e => {
     if (act === "tl-toggle" || act === "tasklist-toggle") {
       const isTl = act === "tl-toggle";
       (isTl ? setHomeTlOpen : setHomeTaskListOpen)(!(isTl ? homeTlOpen() : homeTaskListOpen()));
+      if (POP?.k === "menu:home-tasks-disp") popClose();
       return render(false);
     }
     if (act === "host-mode") {

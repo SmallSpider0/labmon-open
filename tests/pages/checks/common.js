@@ -40,7 +40,7 @@ module.exports = function register(ctx) {
     ok(run(C, "BL === 1 && PENDING === false"), "保存后焦点还在输入框里、重画被挡住");
     has(run(C, 'document.getElementById("drwp").innerHTML'), "正在保存…", "保存时抽屉没重画");
     // 暂停的弹窗：焦点在到期的输入框里点「暂停」，弹窗当场换成「正在保存…」
-    run(C, `CFE = Object.create(null); location.hash = "#/"; render(true); schedAct("p", "proj-a"); whenTap({wq: "clr"}); render(false)`); has(el(C, "view").innerHTML, `id="schp"`, "暂停弹窗");
+    run(C, `CFE = Object.create(null); location.hash = "#/"; render(true); schedAct("p", "proj-a"); whenTap({wq: "custom"}); whenTap({add: "2"}); render(false)`); has(el(C, "view").innerHTML, `id="schp"`, "暂停弹窗展开自定义时刻");
     focusText(C, `id: "schp",`); clickOn(C, "[data-sch]", {sch: "pgo", p: "proj-a"});
     ok(run(C, "BL === 1 && PENDING === false"), "点暂停的确认后焦点还在输入框里、重画被挡住"); has(el(C, "view").innerHTML, "正在保存…", "点确认后弹窗没重画");
     // 勾选框（保活守护的开关）：点它的 click 先于 change，change 里的 render(false) 不被挡
@@ -689,7 +689,8 @@ module.exports = function register(ctx) {
     has(sideAdm, 'href="#/people"', "管理员侧栏底部应提供「人员与账号」入口");
     has(sideAdm, 'class="nav-tag"', "S1：侧栏借用机应显示借用徽标");
     has(homeH, "借自 ", "S1：总览借用主机卡应显示借用徽标");
-    has(homeH, 'data-drw="#/ext/new">接入主机</button>', "S2：总览加主机按钮应统一叫「接入主机」");
+    ok(!homeH.includes('data-drw="#/ext/new">接入主机</button>'), "总览主机卡顶栏不再重复平铺「接入主机」按钮（统一走侧栏与 #/hosts）");
+    has(homeH, 'href="#/hosts">全部主机 →</a>', "总览主机卡顶栏保留全部主机入口");
     ok(!homeH.includes("添加外部主机") && !sideAdm.includes("#/fleet"), "旧文案与旧 #/fleet 路由应彻底清除");
 
     // 6. S9 + Q13：项目「可用算力」列本项目在线临时实例只读行且注明不计入组内份额

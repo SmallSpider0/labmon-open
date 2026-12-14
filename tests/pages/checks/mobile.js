@@ -524,15 +524,17 @@ module.exports = function register(ctx) {
     has(mh, "展开其余 ", "窄屏超过 3 条告警应提供展开按钮");
     has(ovHtml, ".alerts:not(.al-open) .al-dsk { display: none; }", "窄屏 CSS 应默认折叠第 4 条起的告警");
 
-    // 2. 手机端时间线默认保留展开（#790 维护者反馈），点击可一键折叠并按手机端 m 独立记忆，不污染桌面端
-    has(mh, 'data-hact="tl-toggle" aria-expanded="true"', "375px 手机端空 localStorage 默认应保留展开时间线");
+    // 2. 手机端时间线默认保留展开（#790 维护者反馈），经「显示 ▾」菜单一键折叠并按手机端 m 独立记忆，不污染桌面端
+    has(mh, 'data-popmenu="home-tasks-disp"', "任务卡顶栏应提供轻量「显示 ▾」菜单");
+    const dispMenuHtml = () => run(M, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
+    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "375px 手机端空 localStorage 默认应保留展开时间线");
     ok(run(M, "!!TLH") && mh.includes('id="tlbox"'), "手机端默认展开时间线应构建 TLH 并渲染时间线绘图区");
     clickOn(M, "[data-hact]", {hact: "tl-toggle"});
-    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="false"', "点击收起后手机端应切换为折叠态");
+    has(dispMenuHtml(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "点击收起后手机端应切换为折叠态");
     ok(run(M, "!TLH") && !el(M, "view").innerHTML.includes('id="tlbox"'), "折叠后不应渲染时间线绘图区");
     ok(run(M, 'ST.get(homePrefsKey("m")).tlOpen === false && ST.get(homePrefsKey("d"), null) === null'), "手机端时间线折叠态应记在 homePrefsKey(m)，不污染桌面端");
     clickOn(M, "[data-hact]", {hact: "tl-toggle"});
-    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="true"', "再次点击应重新展开时间线");
+    has(dispMenuHtml(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "再次点击应重新展开时间线");
     ok(run(M, "!!TLH") && run(M, 'ST.get(homePrefsKey("m")).tlOpen === true'), "再次点击展开后手机端应记住 tlOpen=true");
 
     // 3. 超过 4 台主机时默认露前 4 台，且优先展示：掉线异常 > 快到期 > 在跑 > 空闲1；空闲2/空闲3 折起

@@ -299,8 +299,7 @@ function projComputeSec(p) {
         return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(hostShort(h))}</b></a>`
           + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
           + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
-      }).join("")}</div>`
-    : `<div class="cs-bor"><div class="sm mut">当前没有自动关联的借用主机（借给本项目或未限定项目的借用机将自动出现在此，归还即消）。</div></div>`;
+      }).join("")}</div>` : "";
   const ephHtml = ephs.length
     ? `<div class="cs-bor cs-eph"><div class="cs-glbl">本项目的临时实例（只读 · 个人付费算力，不计入组内份额）</div>${ephs.map(h => {
         const ex = expiryHtml(h), rt = ephemeralRateText(h);
@@ -308,8 +307,7 @@ function projComputeSec(p) {
         return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(h.label || h.id)}</b></a>`
           + `${hostStateBadge(h, D.generated, {compact: true})} ${hostTags(h, {compact: true})}`
           + `<span class="sm mut">${esc(ephemeralSpec(h))}${rt ? ` · ${esc(rt)}` : ""}${ex ? ` · ${ex}` : ""}</span></div>`;
-      }).join("")}</div>`
-    : `<div class="cs-bor cs-eph"><div class="sm mut">本项目的临时实例（只读）：当前没有在线实例（Colab 等临时实例为个人付费算力，不计入组内份额，上线后自动只读显示于此）。</div></div>`;
+      }).join("")}</div>` : "";
   const msgHtml = CSMSG?.pid === p.id ? `<div class="rn-state">${esc(CSMSG.msg)}</div>` : "";
   const saveHtml = write && (dirty || E?.err)
     ? `<div class="cs-save"><span class="sm mut">${mode === "all" ? "将切回「不限」" : `将保存 ${sel.size - stale.length} 项可用算力${stale.length ? `（含 ${stale.length} 项未清理失效项）` : ""}`}</span><span class="sp"></span>`
@@ -417,6 +415,8 @@ function projSchedSec(p) {
    没有改动了就丢掉（cfgCur），页面按草稿画、定时刷新不冲掉；只交草稿相对 base 改过的项（cfgDiff）：表单开着时别处改了 monitor.toml，没动的项不会被改回去（Codex 审查 #128）。
    打字时焦点在输入框里，整页重画被「正在操作」挡着：cfgPatch 只把同一份 HTML 里标了 data-cfv 的展示块与行的 class 就地换上（里面没有输入框），焦点离开后照常重画 */
 let CFE = Object.create(null), CFMSG = null;
+const CF_ADV_OPEN = new Set(), CF_CUSTOM = new Set();
+const CF_ADV_KEYS = ["interval", "refresh", "hide_done_hours", "gpu_idle_util", "gpu_idle_min", "stale_min", "log_silent_min"];
 const CF_PRESET = {interval: [30, 60, 120, 300, 600], refresh: [10, 30, 60, 120, 300], hide_done_hours: [6, 12, 24, 72, 168]};   // 常用档（秒；车道收起是小时）
 const cfDur = (k, x) => dur(k === "hide_done_hours" ? x * 3600 : +x).replace(".0 ", " ");      // 档位与「原 X」的文字：6 小时、3 天
 // 里程碑的日期框与时刻框的值：文件里的写法（不带年份的、写了秒的、原生日期）由 config.load 经 parse_time 解析成 ts，这里只把 ts 换成控件的格式
@@ -494,13 +494,30 @@ function cfRow(X, f, ks, name, ctl, {hint = "", was = "", cls = ""} = {}) {
     + `<span data-cfv="w:${f}">${d && was && X.write ? cfB(X, "undo:" + ks.join(","), `${was.startsWith("还原") ? "" : "原 "}${was} ↺`, `class="lnk cf-was" ${tip("还原成保存过的值")}`) : ""}</span>`
     + `<div class="cf-msg" data-cfv="e:${f}">${e ? `<span class="cf-err">${esc(e)}</span>` : hint}</div></div></div>`;
 }
-// 时长一项：常用档小签（缺省那档标出）+ 自定义框；off：启动参数定死了，整排置灰
+// 时长一项：精简为 <select> 常用档 + 按需自定义输入框（#1110）；off：启动参数定死了，整排置灰
 function cfDurRow(X, k, unit, hint, extra = "", off = false) {
-  const s = X.S[k] || {}, val = X.v[k], dis = off ? " disabled" : X.dis;
-  const chips = (CF_PRESET[k] || []).map(x => `<button class="cf-chip${+val === x && String(val).trim() !== "" ? " on" : ""}" data-cfb="set:${k}:${x}" ${X.da}${dis}>${cfDur(k, x)}${x === s.dft ? `<span class="cf-dft">缺省</span>` : ""}</button>`).join("");
-  return cfRow(X, k, [k], esc(s.name || k), `<div class="cf-ln"><span class="chips" data-cfv="ch:${k}">${chips}</span><span class="cf-own"><span class="sm mut">自定义</span>`
-    + `<input class="cf-num" type="number" inputmode="decimal" data-cf="${k}" ${X.da} value="${esc(val)}"${s.lo != null ? ` min="${s.lo}" max="${s.hi}"` : ""} step="${s.int ? 1 : "any"}" aria-label="${esc(s.name || k)}（${unit}）"${dis}><span class="sm mut">${unit}</span></span></div>${extra}`,
+  const s = X.S[k] || {}, val = X.v[k], dis = off ? " disabled" : X.dis, presets = CF_PRESET[k] || [];
+  const valStr = String(val ?? "").trim(), matched = valStr !== "" && presets.some(x => +valStr === x);
+  const customOn = !matched || CF_CUSTOM.has(`${X.p.id}:${k}`);
+  const opts = presets.map(x => `<option value="${x}"${!customOn && +valStr === x ? " selected" : ""}>${cfDur(k, x)}${x === s.dft ? "（缺省）" : ""}</option>`).join("")
+    + `<option value="__custom__"${customOn ? " selected" : ""}>自定义…</option>`;
+  const numInp = customOn
+    ? `<span class="cf-own"><input class="cf-num" type="number" inputmode="decimal" data-cf="${k}" ${X.da} value="${esc(val)}"${s.lo != null ? ` min="${s.lo}" max="${s.hi}"` : ""} step="${s.int ? 1 : "any"}" aria-label="${esc(s.name || k)}（${unit}）"${dis}><span class="sm mut">${unit}</span></span>`
+    : "";
+  return cfRow(X, k, [k], esc(s.name || k), `<div class="cf-ln"><select class="ain cf-sel" data-cfsel="${k}" ${X.da} aria-label="${esc(s.name || k)}常用档"${dis}>${opts}</select>${numInp}</div>${extra}`,
     {hint, was: cfDur(k, X.o[k]), cls: off ? "off" : ""});
+}
+function cfAdvSummary(X) {
+  const ok = (k, dft) => !X.errs[k] && +X.v[k] > 0 ? +X.v[k] : +X.o[k] || dft;
+  const iv = X.c.interval_fixed ? (+X.c.interval || 60) : ok("interval", 60);
+  const rf = ok("refresh", 30), hd = ok("hide_done_hours", 24);
+  const a = X.v.alerts || {}, oa = X.o.alerts || {};
+  const aOk = k => !X.errs[k] && String(a[k] ?? "").trim() !== "" && isFinite(+a[k]) ? +a[k] : +oa[k] || 0;
+  const parts = [`采集 ${cfDur("interval", iv)}`, `刷新 ${cfDur("refresh", rf)}`, `收起 ${cfDur("hide_done_hours", hd)}`];
+  if ("gpu_idle_util" in a && "gpu_idle_min" in a) parts.push(`空闲 <${aOk("gpu_idle_util")}%/${aOk("gpu_idle_min")}分`);
+  if ("stale_min" in a) parts.push(`过期 ${aOk("stale_min")}分`);
+  if ("log_silent_min" in a) { const ls = aOk("log_silent_min"); parts.push(ls > 0 ? `静默 ${ls}分` : "静默关"); }
+  return parts.join(" · ");
 }
 // 采集与刷新的节奏：看 10 分钟（采集间隔长时放宽到 4 个间隔），刻度用重复的渐变画
 function cfRhythm(X) {
@@ -615,12 +632,20 @@ function projCfgSec(p) {
   const title = cfRow(X, "title", ["title"], "", `<input class="ttl" data-cf="title" ${X.da} value="${esc(v.title)}" maxlength="${tmax}" aria-label="标题"${X.dis}>`, {was: `「${esc(X.o.title)}」`, cls: "wide"});
   const fixed = c.interval_fixed ? `<div class="sm cf-fix">看板服务启动时锁定了采集间隔（每 ${cfDur("", +c.interval || 0)} 一次），此处暂不可修改。</div>` : "";
   const h = (ic, t, s = "") => `<div class="cf-h">${icon(ic)}${t}<span class="sp"></span>${s ? `<span class="sm">${s}</span>` : ""}</div>`;
-  const body = (CFMSG ? `<div class="rn-state">${esc(CFMSG)}</div>` : "") + ids + title
-    + `<div class="cf-sec">${h("clock", "采集与显示")}${cfDurRow(X, "interval", "秒", "", fixed + cfRhythm(X), !!c.interval_fixed)}${cfDurRow(X, "refresh", "秒", "打开的项目页多久重画一次")}`
+  const advDirty = CF_ADV_KEYS.some(k => X.dirty.has(k));
+  const advErr = CF_ADV_KEYS.some(k => !!X.errs[k]);
+  const advOpen = !!(CF_ADV_OPEN.has(p.id) || advDirty || advErr);
+  const advHtml = `<details class="dfold cf-adv" data-cfadv="${esc(p.id)}"${advOpen ? " open" : ""}>
+      <summary><b>高级配置（采集节奏与告警阈值）</b><span class="sm mut cf-adv-sum" data-cfv="advsum">${esc(cfAdvSummary(X))}</span></summary>
+      <div class="cf-adv-body">
+        <div class="cf-sec">${h("clock", "采集与显示")}${cfDurRow(X, "interval", "秒", "", fixed + cfRhythm(X), !!c.interval_fixed)}${cfDurRow(X, "refresh", "秒", "打开的项目页多久重画一次")}`
     + `${cfDurRow(X, "hide_done_hours", "小时", "跑完这么久没动的车道自动收起（项目配置里单独指定的车道除外）")}</div>`
+    + `<div class="cf-sec">${h("zap", "告警阈值")}${cfAlerts(X)}</div>`
+    + `</div></details>`;
+  const body = (CFMSG ? `<div class="rn-state">${esc(CFMSG)}</div>` : "") + ids + title
     + `<div class="cf-sec">${h("flag", "里程碑", "项目页时间线上的竖线")}${cfMarkers(X)}</div>`
     + `<div class="cf-sec">${h("list", "计划项", "项目页「计划项」按这些组数完成数" + (X.write && v.groups.length ? "；按住 ⋮⋮ 拖动或 ↑↓ 排顺序，点名字直接改" : ""))}${cfGroups(X)}</div>`
-    + `<div class="cf-sec">${h("zap", "告警阈值")}${cfAlerts(X)}</div>`
+    + advHtml
     + (X.write ? "" : `<div class="sm mut cf-ft">${LIVE ? "只读：你的账号没有项目的写权限，要改找管理员。" : "只读：离线页面不能保存修改，请在看板服务中调整。"}</div>`)
     + `<div class="cf-save" data-cfv="save">${cfgSaveBar(X)}</div>`;
   return dSec("项目配置", body, `${helpTip("proj_config")}<span class="sm mut">${X.write ? "改完保存后立即生效并同步" : "只读"}</span>`, "cfgsec");
@@ -746,14 +771,14 @@ async function pjAct(act, pid) {
   }
   render(false);
 }
-// 项目配置的按钮（#122，#133）：档位 set:键:值、单项还原 undo:键[,键]、计划项上移下移、里程碑删加、看改动、撤销、保存。头一下就生成草稿（cfgEdit）
+// 项目配置的按钮（#122，#133）：单项还原 undo:键[,键]、计划项上移下移、里程碑删加、看改动、撤销、保存。头一下就生成草稿（cfgEdit）
 async function cfgAct(act, pid) {
   const p = D.projects.find(x => x.id === pid);
   if (!p?.cfg || !canWrite(p.id)) return;
-  const E = cfgEdit(p), v = E.v, [a, k, x] = act.split(":"), i = +k;
+  const E = cfgEdit(p), v = E.v, [a, k] = act.split(":"), i = +k;
   if (a !== "diff" && a !== "save") { E.err = E.field = null; CFMSG = null; }
-  if (a === "set") v[k] = x;
-  else if (a === "undo") for (const f of k.split(",")) {
+  if (a === "undo") for (const f of k.split(",")) {
+    CF_CUSTOM.delete(`${pid}:${f}`);
     if (f in v.alerts) v.alerts[f] = E.base.alerts[f];
     else v[f] = structuredClone(E.base[f]);
   }
@@ -761,7 +786,7 @@ async function cfgAct(act, pid) {
   else if (a === "mdel") v.markers.splice(i, 1);
   else if (a === "madd") { const d = new Date(1000 * (D.generated + 7 * 86400)); v.markers.push({date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, label: ""}); }
   else if (a === "diff") E.show = !E.show;
-  else if (a === "reset") delete CFE[pid];
+  else if (a === "reset") { delete CFE[pid]; for (const ck of [...CF_CUSTOM]) if (ck.startsWith(pid + ":")) CF_CUSTOM.delete(ck); }
   else if (a === "save") {
     const set = cfgDiff(E.base, v);
     if (!Object.keys(set).length || Object.keys(cfgErrs(p.cfg.spec || {}, set)).length) return render(false);
@@ -770,10 +795,29 @@ async function cfgAct(act, pid) {
       const r = await postJSON("project/config", {project: pid, set});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw Object.assign(new Error(j.error || "HTTP " + r.status), {field: j.field});
-      delete CFE[pid]; CFMSG = j.msg; setTimeout(() => { CFMSG = null; render(false); }, 60000);
+      delete CFE[pid]; for (const ck of [...CF_CUSTOM]) if (ck.startsWith(pid + ":")) CF_CUSTOM.delete(ck);
+      CFMSG = j.msg; setTimeout(() => { CFMSG = null; render(false); }, 60000);
       return collectNow(true);
     } catch (e) { if (CFE[pid]) Object.assign(CFE[pid], {busy: false, err: e.message || String(e), field: e.field || null}); }
   }
+  render(false);
+}
+function cfgSelChange(t) {
+  const pid = t.dataset.p, k = t.dataset.cfsel, p = D.projects.find(x => x.id === pid);
+  if (!p?.cfg || !k || !canWrite(p.id)) return;
+  const E = cfgEdit(p);
+  E.err = E.field = null; CFMSG = null;
+  // 原生 <select> 变更时仍为 activeElement，先主动失焦避免 selecting() 拦截 render(false) 导致自定义输入框或保存条不立即展开
+  if (document.activeElement === t) t.blur?.();
+  if (t.value === "__custom__") {
+    CF_CUSTOM.add(`${pid}:${k}`);
+    render(false);
+    const inp = document.querySelector?.(`#cfgsec input[data-cf="${CSS.escape ? CSS.escape(k) : k}"]`);
+    if (inp) { inp.focus?.(); inp.select?.(); }
+    return;
+  }
+  CF_CUSTOM.delete(`${pid}:${k}`);
+  E.v[k] = t.value;
   render(false);
 }
 // 控件的输入只记进草稿（data-cf：字段名；g:N / gc:N 计划项的名字与颜色，md:N / mt:N / ml:N 里程碑的日期、时刻、名字，a:键 告警阈值，logon 日志静默的开关）。

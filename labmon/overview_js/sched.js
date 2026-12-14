@@ -141,23 +141,89 @@ function schedW(p) {
   return `<span class="flag wcap"><span class="k" ${tip("同一人的几个项目之间：近期用量除以它再比，小的先放，所以权重大的能在这人的份额里多用（不改这人和别人之间的份额）。没写的项目为 1；调整后自动保存，各主机约 1 分钟内按新权重放行")}>权重</span>`
     + (canWeight() ? b("wd", -1, "−", "调低") : "") + mid + (canWeight() ? b("wu", 1, "+", "调高") : "") + `</span>`;
 }
-// 一个项目的优先或暂停按钮（k：focus / paused）与弹窗（调度卡每行末尾、项目「管理」抽屉的调度节）：项目级的有了就换成撤销、恢复；暂停、恢复会给实验会话一条消息。
+// 一个项目的优先或暂停唯一规格（schedFlag、schedBtns、总览「调度 ▾」菜单共用，绝不复制状态判定、权限或确认文案）：
 // 优先、撤销优先向项目主人与管理员开放（仅在同一人名下项目间排前，#535）；项目级暂停有了时，「恢复」只给管理员与下暂停的本人（pauseMine，#16）
+function schedFlagSpec(p, k) {
+  if (!p || !canWrite(p.id)) return null;
+  const glob = !!(p[k] && !p[k].hosts);
+  if (k === "paused" && glob && !canWeight() && !pauseMine(p[k])) return null;
+  const isFocus = k === "focus";
+  const act = isFocus ? (glob ? "uf" : "f") : (glob ? "ur" : "p");
+  const goAct = isFocus ? (glob ? "ufgo" : "fgo") : (glob ? "urgo" : "pgo");
+  const popKey = isFocus ? (glob ? "su" : "sf") : (glob ? "sr" : "sp");
+  const label = isFocus ? (glob ? "撤销优先" : "优先") : (glob ? "恢复" : "暂停");
+  const cls = glob ? "undo" : "";
+  const ico = isFocus ? (glob ? "undo" : "flag") : (glob ? "play" : "pause");
+  const hint = isFocus
+    ? (glob ? "各主机下一轮起按份额排" : "排到同一人不优先的项目前面（所有主机，含之后加入的），如截稿前；不越过别人的项目")
+    : (glob ? "各主机下一轮起照常放行它的任务" : "不再放行它的新任务（所有主机，含之后加入的）；正在跑的跑完");
+  const keep = !glob;
+  const open = popIs(popKey, p.id);
+  const body = () => {
+    if (isFocus) {
+      if (glob) return `撤销 ${esc(pname(p.id))} 的优先：各主机下一轮起在同一人的项目之间按份额排。${schErr()}`;
+      return `<div class="rn-note"><b>${esc(pname(p.id))} 优先</b>：在所有主机上（含之后加入的）排到同一人不优先的项目前面；份额按人算，不越过别人的项目。不停正在跑的，只影响之后放谁。</div>
+      ${whenPick("schu", "到期", POP.until, "无期限", "无期限：用完点「撤销优先」", {fresh: POP.wnow, compact: true, customOpen: !!POP.wcustom, preset: POP.wpreset})}${schErr()}`;
+    }
+    if (glob) return `恢复 ${esc(pname(p.id))}：各主机下一轮起照常放行它的任务。${schErr()}`;
+    return `<div class="rn-note"><b>暂停 ${esc(pname(p.id))}</b>：所有主机（含之后加入的）不再放行它的新任务，正在跑的自然跑完。如需立即中止在跑任务，请在实验会话中操作。</div>
+      ${whenPick("schp", "到期", POP.until, "无期限", "无期限：用完点「恢复」", {fresh: POP.wnow, compact: true, customOpen: !!POP.wcustom, preset: POP.wpreset})}${schErr()}`;
+  };
+  const go = () => schGo(p, goAct, label);
+  const btnHtml = schSb(p, act, cls, ico, label, hint);
+  const menuItem = {
+    label,
+    ico,
+    attrs: `data-sch="${act}" data-p="${esc(p.id)}"`,
+    tip: hint,
+  };
+  const subPop = {open, keep, body, go};
+  return {glob, act, goAct, popKey, label, cls, ico, tip: hint, keep, open, body, go, btnHtml, menuItem, subPop};
+}
 function schedFlag(p, k) {
-  const sb = (...a) => schSb(p, ...a), go = (...a) => schGo(p, ...a), err = schErr, glob = p[k] && !p[k].hosts;
-  if (k === "paused" && glob && !canWeight() && !pauseMine(p[k])) return "";
-  if (k === "focus") return glob ? popConfirm(sb("uf", "undo", "undo", "撤销优先", "各主机下一轮起按份额排"), popIs("su", p.id),
-      `撤销 ${esc(pname(p.id))} 的优先：各主机下一轮起在同一人的项目之间按份额排。${err()}`, go("ufgo", "撤销优先"))
-    : popConfirm(sb("f", "", "flag", "优先", "排到同一人不优先的项目前面（所有主机，含之后加入的），如截稿前；不越过别人的项目"), popIs("sf", p.id), !popIs("sf", p.id) ? "" :
-      `<div class="rn-note"><b>${esc(pname(p.id))} 优先</b>：在所有主机上（含之后加入的）排到同一人不优先的项目前面；份额按人算，不越过别人的项目。不停正在跑的，只影响之后放谁。</div>
-      ${whenPick("schu", "到期", POP.until, "无期限", "无期限：用完点「撤销优先」", {fresh: POP.wnow})}${err()}`, go("fgo", "优先"), true);
-  return glob ? popConfirm(sb("ur", "undo", "play", "恢复", "各主机下一轮起照常放行它的任务"), popIs("sr", p.id),
-      `恢复 ${esc(pname(p.id))}：各主机下一轮起照常放行它的任务。${err()}`, go("urgo", "恢复"))
-    : popConfirm(sb("p", "", "pause", "暂停", "不再放行它的新任务（所有主机，含之后加入的）；正在跑的跑完"), popIs("sp", p.id), !popIs("sp", p.id) ? "" :
-      `<div class="rn-note"><b>暂停 ${esc(pname(p.id))}</b>：所有主机（含之后加入的）不再放行它的新任务，正在跑的自然跑完。如需立即中止在跑任务，请在实验会话中操作。</div>
-      ${whenPick("schp", "到期", POP.until, "无期限", "无期限：用完点「恢复」", {fresh: POP.wnow})}${err()}`, go("pgo", "暂停"), true);
+  const sp = schedFlagSpec(p, k);
+  if (!sp) return "";
+  return popConfirm(sp.btnHtml, sp.open, sp.open ? sp.body() : "", sp.open ? sp.go() : "", sp.keep);
 }
 const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused")].filter(Boolean); return bs.length ? `<span class="sched-acts">${bs.join("")}</span>` : ""; };
+// 总览「项目与调度」行尾精简控制（#1110）：复用 schedFlagSpec 与 schedW 唯一实现；
+// 常态行收敛进单个「调度 ▾」菜单，已优先或已暂停时外露 1 个紧急解除按钮方便一键解除
+function schedRowControls(p) {
+  if (!p || !canWrite(p.id)) return "";
+  const fSpec = schedFlagSpec(p, "focus"), pSpec = schedFlagSpec(p, "paused");
+  const quickSpec = pSpec?.glob ? pSpec : fSpec?.glob ? fSpec : null;
+  const quickBtn = quickSpec
+    ? popConfirm(quickSpec.btnHtml, quickSpec.open, quickSpec.open ? quickSpec.body() : "", quickSpec.open ? quickSpec.go() : "", quickSpec.keep)
+    : "";
+  const wSub = canWeight() ? {
+    open: popIs("sw", p.id),
+    keep: true,
+    body: () => `<div class="rn-note"><b>${esc(pname(p.id))} 调度权重</b>：仅调整同一人名下项目之间的相对份额（不改跨人份额）。</div>
+      <div class="row wrap" style="margin-top:8px">${schedW(p)}</div>`,
+    go: `<button type="button" class="btn pri" data-fop="popx" data-pop-x>完成</button>`,
+  } : null;
+  const items = [];
+  const subPops = [];
+  if (canWeight()) {
+    items.push({
+      label: `调整权重（×${wtxt(swVal(p))}）`,
+      ico: "sliders",
+      attrs: `data-sch="wpop" data-p="${esc(p.id)}"`,
+      tip: "步进或直输本项目调度权重（0–1000）",
+    });
+    subPops.push(wSub);
+  }
+  if (fSpec && quickSpec !== fSpec) {
+    items.push(fSpec.menuItem);
+    subPops.push(fSpec.subPop);
+  }
+  if (pSpec && quickSpec !== pSpec) {
+    items.push(pSpec.menuItem);
+    subPops.push(pSpec.subPop);
+  }
+  const menu = popMenu("proj-sched", p.id, {label: "调度", cls: "mini-btn"}, items, {subPops});
+  return (quickBtn || menu) ? `<div class="prow-ctl">${quickBtn}${menu}</div>` : "";
+}
 // 份额（调度卡、总览「项目与调度」与项目「管理」抽屉共用；#23 按人，#455 池成员权重，#797/#832 人层竞争期与项目层本人内部分配解耦）：
 // - 全量活跃项目 on（用过卡、占着卡、排着队），全量活跃人数 n 与总权重 totW；
 // - 竞争期活跃项目 con（有竞争期用量 puse > 0.005，或当前 contended 态在跑/排队），竞争期活跃人数 cn 与总权重 ctotW（合并后端匿名 cpeople_n/cpeople_w）；
@@ -500,24 +566,14 @@ function poolEditBtn(pid) {
   return `<button class="btn mini-btn" type="button" disabled ${tip(POOL_LAN_TIP)}>${icon("pencil")}编辑</button>`;
 }
 
-// 算力池多用户调度权重可视化唯一实现（#455）：成员配色、分段份额预览条（算力池页卡片与抽屉共用）、滑块刻度与快捷档
+// 算力池多用户调度权重可视化唯一实现（#455、#1110）：成员配色与分段份额预览条（算力池页卡片与抽屉共用）
 const POOL_PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#0E8A9B"];
-const PW_SLIDER_MARKS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 6, 8, 10];
-const PW_QUICK = [0.5, 1, 2, 3];
 function poolMemColor(name, idx = 0) {
   const s = String(name || "");
   if (s && D.disk?.colors?.[s]) return D.disk.colors[s];
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return POOL_PALETTE[(s ? h : idx) % POOL_PALETTE.length];
-}
-function pwSliderIdx(w) {
-  let best = 0, dist = Infinity;
-  for (let i = 0; i < PW_SLIDER_MARKS.length; i++) {
-    const d = Math.abs(PW_SLIDER_MARKS[i] - w);
-    if (d < dist) { dist = d; best = i; }
-  }
-  return best;
 }
 function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "", id = ""} = {}) {
   if (!Array.isArray(rows) || !rows.length) return "";
@@ -1253,9 +1309,8 @@ function poolPage() {
       cpuByHost.set(h.id, poolCpuState(h, eh));
       memByHost.set(h.id, poolMemState(h, eh));
     }
-    const shareAct = canPoolManage() ? `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(p.id))}">调权重</button>` : "";
     const weightHtml = Array.isArray(p.shares) && p.shares.length
-      ? poolWeightBar(p.shares, p.gpus, {compact: true, meName: ME?.name || "", actionHtml: shareAct}) : "";
+      ? poolWeightBar(p.shares, p.gpus, {compact: true, meName: ME?.name || ""}) : "";
     const waterHtml = poolWaterBar(p, hostsById, cpuByHost, memByHost, showFull);
     const racksHtml = (p.hosts || []).length
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), showFull, now)).join("")}</div>`
@@ -1336,6 +1391,7 @@ function poolFillForm(st, p) {
     promAck: false,
   };
   st.origHosts = new Set(hs);
+  st.origAdv = {auto_renew: st.form.auto_renew, user_root_prefix: st.form.user_root_prefix};
 }
 function poolSelectedGpus(st) {
   const optMap = new Map((st.opts?.hosts || []).map(h => [h.id, h]));
@@ -1372,35 +1428,7 @@ function poolWeightItems(st) {
   for (const r of list) r.pct = tot > 0 ? +(100 * r.weight / tot).toFixed(1) : 0;
   return list;
 }
-function poolWeightSyncDom() {
-  if (!PM || typeof document === "undefined") return;
-  const rows = poolWeightItems(PM), gpus = poolSelectedGpus(PM), tot = rows.reduce((a, r) => a + r.weight, 0);
-  const wrap = document.getElementById("plwbar");
-  if (wrap) {
-    const html = poolWeightBar(rows, gpus, {id: "plwbar"});
-    wrap.outerHTML = html;
-  }
-  const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-9);
-  const rst = document.querySelector('[data-pl="pwreset"]');
-  if (rst) rst.disabled = !canPoolManage() || PM.busy || PM.loading || !anyCustom;
-  for (const r of rows) {
-    const pctTxt = tot > 0 ? `${Math.round(100 * r.weight / tot)}%` : "0%";
-    const est = gpus > 0 && tot > 0 ? ` · 约 ${(gpus * r.weight / tot).toFixed(1)} 卡` : "";
-    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.user) : r.user;
-    const sh = document.querySelector(`[data-pw-share="${escU}"]`);
-    if (sh) sh.textContent = pctTxt + est;
-    const valBtn = document.querySelector(`button[data-pl="pwe"][data-v="${escU}"]`);
-    if (valBtn) valBtn.textContent = `×${wtxt(r.weight)}`;
-    const dn = document.querySelector(`button[data-pl="pwd"][data-v="${escU}"]`);
-    if (dn) dn.disabled = !canPoolManage() || PM.busy || wStep(r.weight, -1) == null;
-    const up = document.querySelector(`button[data-pl="pwu"][data-v="${escU}"]`);
-    if (up) up.disabled = !canPoolManage() || PM.busy || wStep(r.weight, 1) == null;
-    for (const q of document.querySelectorAll(`button[data-pl="pwset"][data-v="${escU}"]`)) {
-      q.classList.toggle("on", Math.abs(Number(q.dataset.w) - r.weight) < 1e-9);
-    }
-  }
-}
-function poolWeightSet(user, w, {domOnly = false} = {}) {
+function poolWeightSet(user, w) {
   if (!PM) return;
   const low = String(user || "").toLowerCase(), n = +(Number(w).toFixed(3));
   if (!low || !Number.isFinite(n) || n <= 0 || n > 1000) return;
@@ -1408,8 +1436,7 @@ function poolWeightSet(user, w, {domOnly = false} = {}) {
   else PM.form.weights[low] = n;
   PM.dirty = true;
   PM.err = null;
-  if (domOnly) { PENDING = true; poolWeightSyncDom(); }
-  else render(false);
+  render(false);
 }
 function poolWCancel() {
   if (!PM?.form?.editW) return;
@@ -1447,6 +1474,11 @@ async function poolLoadOpts(st, quiet = false) {
   }
   if (PM === st && st.visit === visit) { st.loading = false; render(false); }
 }
+function poolUrpError(raw) {
+  const urp = String(raw || "").trim();
+  return urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))
+    ? "成员项目目录围栏须为绝对路径，且不能含 .. 或换行" : "";
+}
 function poolValidation(st) {
   const f = st.form, pid = f.id.trim();
   if (st.isNew) {
@@ -1457,18 +1489,21 @@ function poolValidation(st) {
     if ((st.opts?.hosts || []).some(h => h.id === pid)) return `池 ID 不能与主机 ${pid} 重名`;
   }
   if (f.label.trim().length > 40) return "显示名称最多 40 个字";
-  const urp = (f.user_root_prefix || "").trim();
-  if (urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))) {
-    return "成员项目目录围栏须为绝对路径，且不能含 .. 或换行";
-  }
+  const urpErr = poolUrpError(f.user_root_prefix);
+  if (urpErr) return urpErr;
   if (!f.hosts.size) return "至少选择一台同 worker_home 的常驻集群主机";
   return "";
+}
+function poolAdvSummary(f) {
+  const arTxt = f.auto_renew === true ? "显式开启" : f.auto_renew === false ? "显式关闭" : "跟随全局";
+  const urp = (f.user_root_prefix || "").trim();
+  return `自动续租：${arTxt} · 目录围栏：${urp || "不限制"}`;
 }
 function poolDrawer(id) {
   const isNew = !id;
   if (!PM || PM.isNew !== isNew || PM.id !== id) {
     const snapP = !isNew ? (D.pool?.pools || []).find(x => x.id === id) : null;
-    PM = {id, isNew, visit: Date.now(), loading: false, opts: null, optsErr: null, busy: false, err: null, note: null, dirty: false, form: null, origHosts: new Set()};
+    PM = {id, isNew, visit: Date.now(), loading: false, opts: null, optsErr: null, busy: false, err: null, note: null, dirty: false, form: null, origHosts: new Set(), advOpen: false, fleetOpen: false};
     poolFillForm(PM, snapP);
     if (canPoolManage()) poolLoadOpts(PM);
   }
@@ -1481,6 +1516,10 @@ function poolDrawer(id) {
   }
   const pidTrim = f.id.trim();
   const entryPreview = pidTrim ? (pidTrim === "pool" ? "pool" : `pool:${pidTrim}`) : "pool:<id>";
+  const urpVal = (f.user_root_prefix || "").trim();
+  const origAdv = st.origAdv || {auto_renew: null, user_root_prefix: ""};
+  const advDirty = f.auto_renew !== origAdv.auto_renew || urpVal !== (origAdv.user_root_prefix || "").trim();
+  const advOpen = !!(st.advOpen || advDirty || poolUrpError(urpVal));
   const basic = `<div class="aform">
       <label>算力池 ID<input class="ain" data-plf="id" value="${esc(f.id)}" placeholder="如 a100 或 pool" maxlength="32" autocomplete="off"${isNew ? dis : " readonly"}></label>
       <label>显示名称（可选）<input class="ain" data-plf="label" value="${esc(f.label)}" placeholder="如 A100 共有池（留空默认用池 ID）" maxlength="40" autocomplete="off"${dis}></label>
@@ -1496,26 +1535,31 @@ function poolDrawer(id) {
         ? "推荐：禁止对池内单台主机直接 <code>worker add</code>，所有任务统一经池入口公平调度。"
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
     </div>
-    <div style="margin-top:10px">
-      <div class="sm mut" style="margin-bottom:5px">池优雅自动续租（SCM 常驻主机）</div>
-      <div class="seg form-seg" role="radiogroup" aria-label="池优雅自动续租">
-        <button type="button" role="radio" aria-checked="${f.auto_renew === null}" class="${f.auto_renew === null ? "on" : ""}" data-pl="autorenew" data-v="auto"${dis}>跟随全局</button>
-        <button type="button" role="radio" aria-checked="${f.auto_renew === true}" class="${f.auto_renew === true ? "on" : ""}" data-pl="autorenew" data-v="1"${dis}>显式开启</button>
-        <button type="button" role="radio" aria-checked="${f.auto_renew === false}" class="${f.auto_renew === false ? "on" : ""}" data-pl="autorenew" data-v="0"${dis}>显式关闭</button>
+    <details class="dfold pl-adv" data-plfold="adv"${advOpen ? " open" : ""}>
+      <summary><b>高级设置</b><span class="sm mut" id="pladvsum">${esc(poolAdvSummary(f))}</span></summary>
+      <div class="pl-adv-body">
+        <div>
+          <div class="sm mut" style="margin-bottom:5px">池优雅自动续租（SCM 常驻主机）</div>
+          <div class="seg form-seg" role="radiogroup" aria-label="池优雅自动续租">
+            <button type="button" role="radio" aria-checked="${f.auto_renew === null}" class="${f.auto_renew === null ? "on" : ""}" data-pl="autorenew" data-v="auto"${dis}>跟随全局</button>
+            <button type="button" role="radio" aria-checked="${f.auto_renew === true}" class="${f.auto_renew === true ? "on" : ""}" data-pl="autorenew" data-v="1"${dis}>显式开启</button>
+            <button type="button" role="radio" aria-checked="${f.auto_renew === false}" class="${f.auto_renew === false ? "on" : ""}" data-pl="autorenew" data-v="0"${dis}>显式关闭</button>
+          </div>
+          <div class="sm mut" style="margin-top:5px">${f.auto_renew === false
+            ? "已关闭本池自动续租：池内主机仍可自动软截止预备或手动续租，不会自动触发平台续租。"
+            : f.auto_renew === true
+            ? "已显式开启本池四阶段优雅自动续租（即使全局池自动续租关闭也生效）。"
+            : `跟随「自动运维 → 算力池优雅自动续租」全局设置（当前默认${fops().auto_renew?.pool_enabled !== false ? "已开" : "已关"}）。`}</div>
+        </div>
+        <div style="margin-top:10px">
+          <label>成员项目目录围栏 <code>user_root_prefix</code>（多人池推荐）
+            <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user}、{person} 或 {disk_dir}（留空不限制）" autocomplete="off"${dis}>
+          </label>
+          <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按用户各自隔离。</div>
+          <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !urpVal ? "" : ";display:none"}">推荐多人共享盘算力池配置 <code>user_root_prefix</code>（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
+        </div>
       </div>
-      <div class="sm mut" style="margin-top:5px">${f.auto_renew === false
-        ? "已关闭本池自动续租：池内主机仍可自动软截止预备或手动续租，不会自动触发平台续租。"
-        : f.auto_renew === true
-        ? "已显式开启本池四阶段优雅自动续租（即使全局池自动续租关闭也生效）。"
-        : `跟随「自动运维 → 算力池优雅自动续租」全局设置（当前默认${fops().auto_renew?.pool_enabled !== false ? "已开" : "已关"}）。`}</div>
-    </div>
-    <div style="margin-top:10px">
-      <label>成员项目目录围栏 <code>user_root_prefix</code>（多人池推荐）
-        <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user}、{person} 或 {disk_dir}（留空不限制）" autocomplete="off"${dis}>
-      </label>
-      <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按用户各自隔离。</div>
-      <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : ";display:none"}">推荐多人共享盘算力池配置 <code>user_root_prefix</code>（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
-    </div>`;
+    </details>`;
 
   // 池内主机复选列表：按已选主机自动约束同域 worker_home，异域或已归属他池主机自动标灰说明原因；
   // 编辑已有池且仍有未完成清单时，保持锁定原池共享域（与后端 save_pool 一致，防误切域丢共享清单）
@@ -1572,9 +1616,15 @@ function poolDrawer(id) {
       <span class="sm mut">${esc(fs.why || "暂不可直接入池")}</span></span>
       <span class="pl-ops">${promPop}<a class="btn mini-btn" href="${esc(h)}" data-drw="${esc(h)}">去组内页</a></span></div>`;
   }).join("");
+  const fleetOpen = !!(st.fleetOpen || POP?.k === "pl-prom");
   const fleetSec = fleetSrvs.length
-    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>组内服务器（未登记为常驻 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/hosts/scm">打开平台服务器</a></div>
-       <div class="pl-list">${fleetRows}</div>` : "";
+    ? `<details class="dfold pl-fleet" data-plfold="fleet"${fleetOpen ? " open" : ""}>
+        <summary><b>从组内服务器登记常驻（${fleetSrvs.length} 台）</b></summary>
+        <div class="pl-fleet-body">
+          <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><span class="sm mut">先登记为常驻主机后即可在上方勾选入池</span><span class="sp"></span><a class="btn mini-btn" href="#/hosts/scm">打开平台服务器</a></div>
+          <div class="pl-list">${fleetRows}</div>
+        </div>
+      </details>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
   const homeIntro = `<div class="sm mut" style="margin-bottom:6px">池内调度元数据目录 <code>worker_home</code>（同池主机须共用；建议设为多用户公共路径如 <code>/root/data1/labmon</code>，各成员项目代码与数据目录由上方 <code>user_root_prefix</code> 按用户各自隔离）。</div>`;
   const hostsBody = st.loading ? `<div class="empty">正在读取主机清单…</div>`
@@ -1591,60 +1641,72 @@ function poolDrawer(id) {
     ? `<span class="sm mut">池调度目录 <code>worker_home</code>：<code>${esc(targetHome)}</code></span>`
     : `<span class="sm mut">同池主机须共用同一 <code>worker_home</code></span>`;
 
-  // 池成员复选列表：管理员默认有权，此处配置普通用户或 *
-  const users = st.opts?.users || [];
-  const extraMems = [...f.members].filter(m => !users.some(u => u.name.toLowerCase() === m));
-  const userItems = [...users, ...extraMems.map(name => ({name, fleet_person: null, unknown: true}))];
-  const memRows = userItems.map(u => {
-    const low = u.name.toLowerCase(), ck = f.allMembers || f.members.has(low), lock = !can || st.busy || f.allMembers;
-    return `<label class="pl-row${f.allMembers ? " mut" : ""}">
-      <input type="checkbox" data-plf="member" data-v="${esc(low)}"${ck ? " checked" : ""}${lock ? " disabled" : ""}>
-      <span class="pl-m"><span class="pl-t"><b>${esc(u.name)}</b>${u.fleet_person ? `<span class="sm mut">${esc(u.fleet_person)}</span>` : ""}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>`;
-  }).join("");
-  const memBody = st.loading ? `<div class="empty">正在读取账号列表…</div>`
-    : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
-    : `<div class="sm mut" style="margin-bottom:6px">管理员默认有权使用所有算力池，此处仅配置普通用户成员。</div>
-       <div class="pl-list">
-         <label class="pl-row"><input type="checkbox" data-plf="allMembers"${f.allMembers ? " checked" : ""}${dis}>
-           <span class="pl-m"><span class="pl-t"><b>全部普通用户（<code>*</code>）</b></span><span class="sm mut">允许所有已开通的普通用户经池入口提交任务</span></span></label>
-         ${memRows || `<div class="empty">还没有已开通的普通用户账号（可在「人员与账号」开通）。</div>`}
-       </div>`;
-
-  // 多用户调度权重可视化区（#455）：选好成员后实时预览彩色分段条，支持步进、点击直输、滑块、快捷档与一键恢复均分
+  // 池成员与调度权重合并为单一成员列表（#1110）：按小写账号去重并排除已升管理员的 extraMems，勾选成员后行尾展示紧凑唯一的 [−] ×1 [+] 步进/直输胶囊
+  const users = st.opts?.users || [], admins = st.opts?.admins || [];
+  const knownLow = new Set([...users, ...admins].map(u => u.name.toLowerCase()));
+  const seenUser = new Set();
+  const userItems = [];
+  for (const u of users) {
+    const low = u.name.toLowerCase();
+    if (!low || seenUser.has(low)) continue;
+    seenUser.add(low);
+    userItems.push(u);
+  }
+  for (const m of f.members) {
+    const low = String(m || "").toLowerCase();
+    if (!low || knownLow.has(low) || seenUser.has(low)) continue;
+    seenUser.add(low);
+    userItems.push({name: low, fleet_person: null, unknown: true});
+  }
   const wRows = !st.loading && can ? poolWeightItems(st) : [];
+  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
   const selGpus = poolSelectedGpus(st);
   const totW = wRows.reduce((a, r) => a + r.weight, 0);
   const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
-  const adminsLeft = (st.opts?.admins || []).filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
+  const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
   const admAddHtml = can && !st.loading && adminsLeft.length
     ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.fleet_person || a.name)} 设权重</button>`).join("")}</div>` : "";
-  const wListHtml = wRows.map((r, i) => {
-    const c = poolMemColor(r.name, i), w = r.weight, pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
+  const wCapHtml = r => {
+    const w = r.weight, pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
     const est = selGpus > 0 && totW > 0 ? ` · 约 ${(selGpus * w / totW).toFixed(1)} 卡` : "";
-    const avIn = avatarInner(r.raw || r.user);
-    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
-    const ed = f.editW?.user === r.user;
-    const dnTo = wStep(w, -1), upTo = wStep(w, 1);
+    const ed = f.editW?.user === r.user, dnTo = wStep(w, -1), upTo = wStep(w, 1);
     const mid = ed
       ? `<input type="text" inputmode="decimal" class="num win" data-plwin="${esc(r.user)}" value="${esc(f.editW.val)}" aria-label="${esc(r.name)} 的权重（0 到 1000）" autocomplete="off">`
       : `<button type="button" class="num wval" data-pl="pwe" data-v="${esc(r.user)}" aria-label="输入 ${esc(r.name)} 权重"${dis} ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
     const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" data-pl="pwd" data-v="${esc(r.user)}" aria-label="调低权重"${!can || st.busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? "已是最低一档" : `调低到 ×${wtxt(dnTo)}`)}>−</button>${mid}<button type="button" class="btn wb" data-pl="pwu" data-v="${esc(r.user)}" aria-label="调高权重"${!can || st.busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? "已是最高一档" : `调高到 ×${wtxt(upTo)}`)}>+</button></span>`;
-    const rng = `<input type="range" class="pw-rng" min="0" max="${PW_SLIDER_MARKS.length - 1}" step="1" value="${pwSliderIdx(w)}" data-plf="pwrange" data-v="${esc(r.user)}" aria-label="${esc(r.name)} 权重滑块"${dis}>`;
-    const qks = `<span class="pw-qks">${PW_QUICK.map(q => `<button type="button" class="pw-qk${Math.abs(w - q) < 1e-9 ? " on" : ""}" data-pl="pwset" data-v="${esc(r.user)}" data-w="${q}"${dis}>×${wtxt(q)}</button>`).join("")}</span>`;
-    const rmAdm = r.admin ? `<button type="button" class="btn mini-btn" data-pl="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button>` : "";
-    return `<div class="pw-row">
-      <div class="pw-top"><span class="pw-who">${av}<span class="pw-nm">${esc(r.name)}</span>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}${r.admin ? `<span class="badge b-mute">管理员</span>` : ""}</span>
-        <span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${rmAdm}</div>
-      <div class="pw-ctrl">${cap}${rng}${qks}</div></div>`;
+    return `<span class="pw-inline"><span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${cap}</span>`;
+  };
+  const memRows = userItems.map(u => {
+    const low = u.name.toLowerCase(), ck = f.allMembers || f.members.has(low), lock = !can || st.busy || f.allMembers;
+    const wr = ck ? wByUser.get(low) : null;
+    const avIn = avatarInner(u.name);
+    const c = wr ? poolMemColor(wr.name, wr.idx) : "var(--muted)";
+    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(u.fleet_person || u.name))}</span>`;
+    return `<div class="pl-row pl-mem-row${f.allMembers ? " all-on" : ""}">
+      <label class="pl-lbl${f.allMembers ? " mut" : ""}"><input type="checkbox" data-plf="member" data-v="${esc(low)}"${ck ? " checked" : ""}${lock ? " disabled" : ""}>
+      ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.fleet_person || u.name)}</b>${u.fleet_person && u.fleet_person !== u.name ? `<span class="sm mut">${esc(u.name)}</span>` : ""}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>
+      ${wr ? wCapHtml(wr) : ""}</div>`;
+  }).join("");
+  const admWeightRows = wRows.filter(r => r.admin).map((r, i) => {
+    const idx = wByUser.get(r.user)?.idx ?? i;
+    const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
+    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
+    return `<div class="pl-row pl-mem-row">
+      <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></span>
+      <span class="pw-inline">${wCapHtml(r)}<button type="button" class="btn mini-btn" data-pl="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button></span></div>`;
   }).join("");
   const weightResetBtn = can && !st.loading && wRows.length
     ? `<button type="button" class="btn mini-btn" data-pl="pwreset"${st.busy || !anyCustomW ? " disabled" : ""} ${tip(anyCustomW ? "把本池所有成员权重重置为 ×1（均分）" : "当前已全部均分")}>恢复均分</button>` : "";
-  const weightBody = st.loading ? `<div class="empty">正在读取成员列表…</div>`
+  const memWeightBody = st.loading ? `<div class="empty">正在读取账号列表…</div>`
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
-    : !wRows.length ? `<div class="sm mut">选择池成员后可按人配置调度权重（未设置或等于 1 默认均分）。</div>${admAddHtml}`
-    : `<div class="sm mut" style="margin-bottom:6px">仅对本算力池生效：按「近期用量 ÷ 权重」比较先后，权重越大分得卡时越多（省略或 1 为均分，范围 0–1000）。</div>`
-      + poolWeightBar(wRows, selGpus, {id: "plwbar"})
-      + `<div class="pw-list">${wListHtml}</div>`
+    : `<div class="sm mut" style="margin-bottom:6px">管理员默认有权使用所有算力池；勾选普通用户成员后可在行尾调整本池调度权重（省略或 ×1 为均分，按「竞争期用量 ÷ 权重」排序）。</div>`
+      + (wRows.length ? poolWeightBar(wRows, selGpus, {id: "plwbar"}) : "")
+      + `<div class="pl-list">
+          <label class="pl-row"><input type="checkbox" data-plf="allMembers"${f.allMembers ? " checked" : ""}${dis}>
+            <span class="pl-m"><span class="pl-t"><b>全部普通用户（<code>*</code>）</b></span><span class="sm mut">允许所有已开通的普通用户经池入口提交任务</span></span></label>
+          ${memRows || `<div class="empty">还没有已开通的普通用户账号（可在「人员与账号」开通）。</div>`}
+          ${admWeightRows}
+        </div>`
       + admAddHtml;
 
   // 固定底栏 + 编辑态 popConfirm 删除确认
@@ -1667,7 +1729,7 @@ function poolDrawer(id) {
     : `<div class="rn"><button class="btn" type="button" data-dclose>关闭</button><span class="sm mut">${POOL_LAN_TIP}</span></div>`;
   return dHead(`<span class="fav">${icon("zap")}</span>`, isNew ? "新建算力池" : `编辑算力池 · ${esc(curPool?.label || id)}`,
       isNew ? "组合同共享盘常驻集群主机，提供统一公平调度入口" : `${esc(entryPreview)} · 改完自动写入 hosts.toml 并唤醒采集`)
-    + `<div class="db">${dSec("基本设置", basic)}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员", memBody)}${dSec("多用户调度权重", weightBody, weightResetBtn)}</div>`
+    + `<div class="db">${dSec("基本设置", basic)}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员与调度权重", memWeightBody, weightResetBtn)}</div>`
     + `<footer class="dft">${foot}</footer>`;
 }
 function poolInput(t, how) {
@@ -1683,6 +1745,8 @@ function poolInput(t, how) {
       if (ve) ve.textContent = err;
       if (en && k === "id") { const p = f.id.trim(); en.textContent = p ? (p === "pool" ? "pool" : `pool:${p}`) : "pool:<id>"; }
       if (uw && k === "user_root_prefix") uw.style.display = (f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : "none";
+      const advSum = document.getElementById("pladvsum");
+      if (advSum && k === "user_root_prefix") advSum.textContent = poolAdvSummary(f);
       return;
     }
   } else if (k === "host") {
@@ -1696,10 +1760,6 @@ function poolInput(t, how) {
     const v = t.dataset.v;
     t.checked ? f.members.add(v) : f.members.delete(v);
     PM.dirty = true;
-  } else if (k === "pwrange") {
-    const v = t.dataset.v, idx = Number(t.value), val = PW_SLIDER_MARKS[idx];
-    if (v && val != null) poolWeightSet(v, val, {domOnly: how === "input"});
-    return;
   } else if (k === "forceDel") {
     f.forceDel = t.checked;
   } else if (k === "promAck") {
@@ -1734,11 +1794,6 @@ async function poolAct(act, d) {
     if (to != null) poolWeightSet(low, to);
     return;
   }
-  if (act === "pwset" && d.v && d.w != null) {
-    f.editW = null;
-    poolWeightSet(d.v, Number(d.w));
-    return;
-  }
   if (act === "pwreset") {
     f.editW = null;
     f.weights = {};
@@ -1753,6 +1808,7 @@ async function poolAct(act, d) {
   if (act === "pwrmadm" && d.v) {
     const low = String(d.v).toLowerCase();
     f.weightAdmins.delete(low);
+    f.members.delete(low);
     delete f.weights[low];
     if (f.editW?.user === low) f.editW = null;
     st.dirty = true;
@@ -1898,8 +1954,7 @@ function schedCard() {
     return `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b>${pwBadge} <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
       <td class="sm mut" colspan="${edit ? 3 : 2}">竞争期合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   };
-  return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
-      <span class="ii" ${tip(how)}>ⓘ</span></span></div>
+  return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut" ${tip(how)}>${rule}</span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${grouped ? "" : myPersonShareStrip(ps)}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("人行：竞争期用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
@@ -2000,9 +2055,15 @@ async function schedAct(act, pid) {
     if (to == null) return;
     return schedWeightSet(pid, to);
   }
-  if (act === "f") popToggle("sf", pid, whenInit());
+  if (act === "wpop") {
+    if (!canWeight()) return;
+    WED = null;
+    popToggle("sw", pid);
+    return render(false);
+  }
+  if (act === "f") popToggle("sf", pid, whenInit(null, {compact: true}));
   else if (act === "uf") popToggle("su", pid);
-  else if (act === "p") popToggle("sp", pid, whenInit());
+  else if (act === "p") popToggle("sp", pid, whenInit(null, {compact: true}));
   else if (act === "ur") popToggle("sr", pid);
   else {
     if (act === "fgo" && whenStop("schu", P.until, P.wnow)) return;
