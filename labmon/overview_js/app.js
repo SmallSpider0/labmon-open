@@ -162,7 +162,9 @@ function render(how) {
       return render(how);
     }
   }
+  const prevRKey = RKEY;
   RKEY = rkey(r); BG = baseRoute(r);
+  if (prevRKey && RKEY !== prevRKey) tlResetView();     // 切换主页面路由时复位时间线拖拽偏移，开关抽屉不触发（#1118）
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
   if (r.kind !== "log" && POP?.k === "menu:lgfilt") popClose();

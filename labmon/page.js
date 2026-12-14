@@ -2529,6 +2529,7 @@ window.setActive = function setActive(on) {
   if (FRAME_ACTIVE === next) return;
   FRAME_ACTIVE = next;
   if (!next) {
+    tlResetView();                                      // 切离项目页时复位时间线拖拽偏移，切回自动回到现在（#1118）
     stopAsyncCollect();
     POLL_CTL?.stop();
     hideTip();
