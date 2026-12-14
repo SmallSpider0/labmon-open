@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, Ty
 
 from . import util
 from .state import file_sig, iter_rows, state_dir, state_root
-from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_models
+from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_model_counts
 
 # issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
 # payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
@@ -51,6 +51,7 @@ _EventRow = Tuple[float, int, str]
 _HostRow = Tuple[float, str, int, str]
 _MergeItem = Tuple[float, int, str, int, JsonRow]
 _Recent = Dict[Tuple[object, ...], List[JsonRow]]
+_TotalsRow = Tuple[str, str, float, float, int, Union[float, None], Union[float, None]]
 _TotalsBucket = List[Any]   # [gpu_h, cpu_h, jobs, gpu_since, cpu_since]
 _TotalsDeltas = Dict[Tuple[str, str], _TotalsBucket]
 _Index = TypeVar("_Index")
@@ -447,26 +448,67 @@ def empty_project_totals() -> ProjectTotals:
     return {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0}
 
 
-def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, int, float | None, float | None] | None:
-    """计算单条已完成用量记录的 (project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since)（唯一口径，#1128）。
+def _gpu_model_shares(gpu_models: object, fallback_gpu: str) -> list[tuple[str, float]]:
+    """将 {model: count} 归一化为 [(model, ratio), ...]；无有效多卡型映射时回退单桶 [(fallback_gpu, 1.0)]。"""
+    if isinstance(gpu_models, Mapping):
+        pairs: list[tuple[str, float]] = []
+        for k, v in gpu_models.items():
+            nm = str(k).strip() if k is not None else ""
+            cnt = _as_num(v)
+            if nm and cnt is not None and cnt > 0.0:
+                pairs.append((nm, cnt))
+        if pairs:
+            total = sum(w for _, w in pairs)
+            if total > 0.0:
+                return [(nm, w / total) for nm, w in pairs]
+    return [(fallback_gpu, 1.0)]
 
-    - 跳过占位保活（is_hold）与 proxy=True 代收记录；
+
+def _make_totals_buckets(
+    project: str,
+    gpu_h: float,
+    cpu_h: float,
+    has_cpu: bool,
+    ts_since: float | None,
+    shares: Sequence[tuple[str, float]],
+) -> list[_TotalsRow]:
+    """按卡型占比构造单条任务的累计分桶：jobs=1 与 cpu_h/cpu_since 仅归主卡型桶，副卡型桶仅承接各自 gpu_h 与 gpu_since。"""
+    cs = ts_since if has_cpu else None
+    if gpu_h <= 0.0:
+        return [(project, "", 0.0, cpu_h, 1, None, cs)]
+    out: list[_TotalsRow] = []
+    for idx, (gpu, frac) in enumerate(shares):
+        part_gh = gpu_h * frac
+        if part_gh <= 0.0:
+            continue
+        if idx == 0:
+            out.append((project, gpu, part_gh, cpu_h, 1, ts_since, cs))
+        else:
+            out.append((project, gpu, part_gh, 0.0, 0, ts_since, None))
+    return out
+
+
+def usage_row_totals(row: Mapping[str, Any]) -> list[_TotalsRow]:
+    """计算单条已完成用量记录的累计分桶列表 [(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since), ...]（唯一口径，#1128）。
+
+    - 跳过占位保活（is_hold）与 proxy=True 代收记录，返回空列表；
     - 有效时长：若显式提供非负 min（含 0.0），直接取 min / 60.0（0.0 即跳过，不回退未扣挂起的墙钟）；
       仅缺 min 时回退 max(0, (t1 - t0) - sus) / 3600.0；时长 <= 0 跳过；
     - 拼卡卡·时（方案 A）优先取 cards（worker.pure.card_share 显存占比），老历史行无 cards 时若有 ngpu > 0，
       conc > 1 按 ngpu / conc 兜底，否则按 ngpu；
     - CPU 核·时优先取 cpu_s / 3600.0，其次 cores_mean * hours；老历史行缺两者记 0.0 且 cpu_since=None（绝不拿 cores_peak 伪造）；
-    - 有卡任务按 gpu（或临时主机 accel）归桶，缺失记「未知型号」；纯 CPU 任务 gpu='' 不计入 by_gpu 但计入 cpu_h 与 jobs。
+    - 有卡任务若带多卡型映射 gpu_models 按各型号张数占比拆分 gpu_h，jobs=1 与 cpu_h/cpu_since 仅记入主型号桶；
+      单型号按 gpu（或临时主机 accel）归桶，缺失记「未知型号」；纯 CPU 任务 gpu='' 不计入 by_gpu 但计入 cpu_h 与 jobs。
     """
     if not isinstance(row, Mapping) or row.get("proxy"):
-        return None
+        return []
     proj_raw = row.get("p") if row.get("p") is not None else row.get("project")
     project = str(proj_raw).strip() if proj_raw is not None else ""
     if not project:
-        return None
+        return []
     name_raw = row.get("n") if row.get("n") is not None else row.get("name")
     if name_raw is not None and is_hold(str(name_raw)):
-        return None
+        return []
     s_val = _as_num(row.get("s") if row.get("s") is not None else row.get("t0"))
     t_val = _as_num(row.get("t") if row.get("t") is not None else row.get("t1"))
     min_val = _as_num(row.get("min"))
@@ -477,9 +519,9 @@ def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, in
         sus_s = max(0.0, sus_val) if sus_val is not None else 0.0
         hours = max(0.0, (t_val - s_val) - sus_s) / 3600.0
     else:
-        return None
+        return []
     if hours <= 0.0:
-        return None
+        return []
     cards_val = _as_num(row.get("cards"))
     if cards_val is not None and cards_val >= 0.0:
         eff_cards = cards_val
@@ -512,30 +554,24 @@ def usage_row_totals(row: Mapping[str, Any]) -> tuple[str, str, float, float, in
         cpu_h, has_cpu = cm_val * hours, True
     else:
         cpu_h, has_cpu = 0.0, False
-    if gpu_h > 0.0:
-        raw_gpu = row.get("gpu") or row.get("accel")
-        gpu = raw_gpu.strip() if isinstance(raw_gpu, str) and raw_gpu.strip() else UNKNOWN_GPU_LABEL
-    else:
-        gpu = ""
     ts_since = s_val if (s_val is not None and s_val > 0.0) else (t_val if (t_val is not None and t_val > 0.0) else None)
-    return (project, gpu, gpu_h, cpu_h, 1, ts_since if gpu_h > 0.0 else None, ts_since if has_cpu else None)
+    raw_gpu = row.get("gpu") or row.get("accel")
+    fallback_gpu = raw_gpu.strip() if isinstance(raw_gpu, str) and raw_gpu.strip() else UNKNOWN_GPU_LABEL
+    shares = _gpu_model_shares(row.get("gpu_models"), fallback_gpu) if gpu_h > 0.0 else []
+    return _make_totals_buckets(project, gpu_h, cpu_h, has_cpu, ts_since, shares)
 
 
-def _running_gpu_model(job: Mapping[str, Any], info: Mapping[str, Any], accel: str | None) -> str:
-    """复用 worker.pure.job_gpu_models 按任务所用 GPU 映射卡型，混型号主机与 usage_rec 保持一致。"""
+def _running_gpu_shares(job: Mapping[str, Any], info: Mapping[str, Any], accel: str | None) -> list[tuple[str, float]]:
+    """复用 worker.pure.job_gpu_model_counts 按任务所用 GPU（含 excl='host'）计算各卡型占比，与 usage_rec 保持一致。"""
     gpus_info = info.get("gpus")
     raw_gpus = job.get("gpus")
-    if isinstance(gpus_info, list) and isinstance(raw_gpus, list) and raw_gpus:
-        models = job_gpu_models(gpus_info, raw_gpus)
-        if models:
-            first = str(models[0]).strip()
-            if first:
-                return first
+    counts = job_gpu_model_counts(gpus_info if isinstance(gpus_info, list) else (), raw_gpus if isinstance(raw_gpus, list) else (), job.get("excl"))
     gm = gpu_model(info) if info else None
-    if isinstance(gm, str) and gm.strip():
-        return gm.strip()
     raw = job.get("gpu") or accel
-    return raw.strip() if isinstance(raw, str) and raw.strip() else UNKNOWN_GPU_LABEL
+    fallback = (gm.strip() if isinstance(gm, str) and gm.strip()
+                else raw.strip() if isinstance(raw, str) and raw.strip()
+                else UNKNOWN_GPU_LABEL)
+    return _gpu_model_shares(counts, fallback)
 
 
 def running_job_totals(
@@ -544,20 +580,20 @@ def running_job_totals(
     now: float,
     *,
     accel: str | None = None,
-) -> tuple[str, str, float, float, int, float | None, float | None] | None:
-    """计算运行中任务的实时用量增量（与 usage_row_totals 同口径，唯一实现，#1128）。"""
+) -> list[_TotalsRow]:
+    """计算运行中任务的实时用量增量分桶列表（与 usage_row_totals 同口径，唯一实现，#1128）。"""
     if not isinstance(job, Mapping) or job.get("hold") or job.get("other"):
-        return None
+        return []
     name_raw = job.get("name")
     if name_raw is not None and is_hold(str(name_raw)):
-        return None
+        return []
     proj_raw = job.get("project")
     project = str(proj_raw).strip() if proj_raw is not None else ""
     if not project:
-        return None
+        return []
     t0 = _as_num(job.get("t0"))
     if t0 is None:
-        return None
+        return []
     wall = max(0.0, float(now) - t0)
     use_raw = job.get("use")
     use: Mapping[str, Any] = use_raw if isinstance(use_raw, Mapping) else {}
@@ -565,7 +601,7 @@ def running_job_totals(
     sus_s = min(wall, max(0.0, sus_val)) if sus_val is not None else 0.0
     hours = max(0.0, wall - sus_s) / 3600.0
     if hours <= 0.0:
-        return None
+        return []
     info: Mapping[str, Any] = host_info if isinstance(host_info, Mapping) else {}
     cards_val = _as_num(job.get("cards"))
     if cards_val is not None and cards_val >= 0.0:
@@ -593,9 +629,9 @@ def running_job_totals(
         cpu_h, has_cpu = cm_val * hours, True
     else:
         cpu_h, has_cpu = 0.0, False
-    gpu = _running_gpu_model(job, info, accel) if gpu_h > 0.0 else ""
+    shares = _running_gpu_shares(job, info, accel) if gpu_h > 0.0 else []
     ts_since = t0 if t0 > 0.0 else None
-    return (project, gpu, gpu_h, cpu_h, 1, ts_since if gpu_h > 0.0 else None, ts_since if has_cpu else None)
+    return _make_totals_buckets(project, gpu_h, cpu_h, has_cpu, ts_since, shares)
 
 
 def _min_ts(a: float | None, b: float | None) -> float | None:
@@ -606,10 +642,7 @@ def _min_ts(a: float | None, b: float | None) -> float | None:
     return a if a <= b else b
 
 
-def _add_totals_item(
-    deltas: _TotalsDeltas,
-    item: tuple[str, str, float, float, int, float | None, float | None] | None,
-) -> None:
+def _add_totals_item(deltas: _TotalsDeltas, item: _TotalsRow | None) -> None:
     if item is None:
         return
     project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since = item
@@ -623,6 +656,11 @@ def _add_totals_item(
         acc[2] += jobs
         acc[3] = _min_ts(acc[3], gpu_since)
         acc[4] = _min_ts(acc[4], cpu_since)
+
+
+def _add_totals_items(deltas: _TotalsDeltas, items: Iterable[_TotalsRow]) -> None:
+    for item in items:
+        _add_totals_item(deltas, item)
 
 
 def _apply_project_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas, *, sign: int) -> None:
@@ -688,6 +726,8 @@ def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _Totals
     sql = "SELECT payload FROM usage WHERE p = ? AND settled = 1" if has_settled else "SELECT payload FROM usage WHERE p = ?"
     for project, targets in need_by_proj.items():
         live_jobs: dict[str, int] = {}
+        live_gh: dict[str, float] = {}
+        live_ch: dict[str, float] = {}
         found_gs: dict[str, float | None] = {}
         found_cs: dict[str, float | None] = {}
         for (raw,) in conn.execute(sql, (project,)).fetchall():
@@ -697,17 +737,24 @@ def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _Totals
                 continue
             if not isinstance(u, dict):
                 continue
-            item = usage_row_totals(u)
-            if item is None or item[1] not in targets:
-                continue
-            g = item[1]
-            live_jobs[g] = live_jobs.get(g, 0) + item[4]
-            if item[5] is not None:
-                found_gs[g] = _min_ts(found_gs.get(g), item[5])
-            if item[6] is not None:
-                found_cs[g] = _min_ts(found_cs.get(g), item[6])
+            for item in usage_row_totals(u):
+                g = item[1]
+                if g not in targets:
+                    continue
+                live_jobs[g] = live_jobs.get(g, 0) + item[4]
+                live_gh[g] = live_gh.get(g, 0.0) + item[2]
+                live_ch[g] = live_ch.get(g, 0.0) + item[3]
+                if item[5] is not None:
+                    found_gs[g] = _min_ts(found_gs.get(g), item[5])
+                if item[6] is not None:
+                    found_cs[g] = _min_ts(found_cs.get(g), item[6])
         for gpu, (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs) in targets.items():
-            all_live = live_jobs.get(gpu, 0) >= cur_jobs
+            # 副卡型桶 jobs=0 但 gpu_h>0：同时核对 live_jobs、live_gh 与 live_ch，确保主/副卡型桶都能准确感知已裁剪历史行
+            all_live = (
+                live_jobs.get(gpu, 0) >= cur_jobs
+                and live_gh.get(gpu, 0.0) >= cur_gh - 1e-6
+                and live_ch.get(gpu, 0.0) >= cur_ch - 1e-6
+            )
             new_gs = cur_gs
             if need_gs:
                 if cur_gh <= 1e-9:
@@ -792,7 +839,7 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
         except ValueError:
             continue
         if isinstance(row, dict):
-            _add_totals_item(deltas, usage_row_totals(row))
+            _add_totals_items(deltas, usage_row_totals(row))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
     for status, ids in ((1, mark_settled), (2, mark_skipped)):
@@ -2015,7 +2062,7 @@ def _insert_usage_rows_in_tx(
         if cur.rowcount > 0:
             inserted += cur.rowcount
             if not skip_pruned:
-                _add_totals_item(deltas, usage_row_totals(row))
+                _add_totals_items(deltas, usage_row_totals(row))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
     return inserted
@@ -2099,7 +2146,7 @@ def _delete_usage_keys_in_tx(
                 except ValueError:
                     continue
                 if isinstance(old_row, dict):
-                    _add_totals_item(removed, usage_row_totals(old_row))
+                    _add_totals_items(removed, usage_row_totals(old_row))
             qs = ",".join("?" for _ in ids)
             cur = conn.execute(f"DELETE FROM usage WHERE id IN ({qs})", ids)
             deleted += max(0, cur.rowcount)
@@ -2202,7 +2249,7 @@ def _read_project_totals_buckets(
                         except ValueError:
                             continue
                         if isinstance(r, dict):
-                            _add_totals_item(buckets, usage_row_totals(r))
+                            _add_totals_items(buckets, usage_row_totals(r))
             return buckets
         if plist is not None:
             qs = ",".join("?" for _ in plist)
@@ -2215,7 +2262,7 @@ def _read_project_totals_buckets(
             except ValueError:
                 continue
             if isinstance(r, dict):
-                _add_totals_item(buckets, usage_row_totals(r))
+                _add_totals_items(buckets, usage_row_totals(r))
     return buckets
 
 
@@ -2306,7 +2353,7 @@ def project_usage_totals(
         for hid, job, info, host_now, accel in cands:
             if _is_finished_run(done_idx, hid, job):
                 continue
-            _add_totals_item(buckets, running_job_totals(job, info, host_now, accel=accel))
+            _add_totals_items(buckets, running_job_totals(job, info, host_now, accel=accel))
     return _finalize_project_totals(buckets)
 
 

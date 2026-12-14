@@ -48,8 +48,8 @@ class UsageRowTotalsCalcTest(SmallTest):
         r_new = {"p": "p1", "n": "train_a", "s": t0, "t": t1, "min": 90.0, "cards": 0.5,
                  "ngpu": 1, "gpu": "NVIDIA A100", "cpu_s": 7200.0, "cores_mean": 1.0}
         got = DB.usage_row_totals(r_new)
-        self.assertIsNotNone(got)
-        proj, gpu, gh, ch, jobs, gs, cs = got
+        self.assertEqual(len(got), 1)
+        proj, gpu, gh, ch, jobs, gs, cs = got[0]
         self.assertEqual((proj, gpu, jobs, gs, cs), ("p1", "NVIDIA A100", 1, t0, t0))
         self.assertAlmostEqual(gh, 0.75, places=6)
         self.assertAlmostEqual(ch, 2.0, places=6)
@@ -57,30 +57,30 @@ class UsageRowTotalsCalcTest(SmallTest):
         # 老历史行无 cards：ngpu/conc 兜底；缺 cpu_s 与 cores_mean 绝不拿 cores_peak 伪造
         r_old = {"p": "p1", "n": "old_job", "s": t0, "t": t1, "ngpu": 2, "conc": 4.0,
                  "cores_peak": 16.0, "gpu": ""}
-        proj, gpu, gh, ch, jobs, gs, cs = DB.usage_row_totals(r_old)
+        proj, gpu, gh, ch, jobs, gs, cs = DB.usage_row_totals(r_old)[0]
         self.assertEqual((proj, gpu, jobs, gs, cs), ("p1", DB.UNKNOWN_GPU_LABEL, 1, t0, None))
         self.assertAlmostEqual(gh, 1.0, places=6)
         self.assertEqual(ch, 0.0)
 
         # 纯 CPU 任务：不进 GPU 桶，计入 cpu_h（cores_mean * hours）与 jobs
         r_cpu = {"p": "p1", "n": "prep", "s": t0, "t": t1, "min": 60.0, "ngpu": 0, "cores_mean": 4.5}
-        proj, gpu, gh, ch, jobs, gs, cs = DB.usage_row_totals(r_cpu)
+        proj, gpu, gh, ch, jobs, gs, cs = DB.usage_row_totals(r_cpu)[0]
         self.assertEqual((proj, gpu, gh, jobs, gs, cs), ("p1", "", 0.0, 1, None, t0))
         self.assertAlmostEqual(ch, 4.5, places=6)
 
     def test_finished_row_skips_hold_proxy_and_nonpositive_duration(self):
         t0, t1 = 1795000000.0, 1795003600.0
-        self.assertIsNone(DB.usage_row_totals({"p": "p1", "n": "hold_gpu", "s": t0, "t": t1, "cards": 1.0}))
-        self.assertIsNone(DB.usage_row_totals({"p": "p1", "n": "pause_0", "s": t0, "t": t1, "cards": 1.0}))
-        self.assertIsNone(DB.usage_row_totals({"p": "p1", "n": "train_1", "s": t0, "t": t1, "cards": 1.0, "proxy": "h1"}))
-        self.assertIsNone(DB.usage_row_totals({"p": "p1", "n": "zero", "s": t0, "t": t0, "min": 0.0, "cards": 1.0}))
+        self.assertEqual(DB.usage_row_totals({"p": "p1", "n": "hold_gpu", "s": t0, "t": t1, "cards": 1.0}), [])
+        self.assertEqual(DB.usage_row_totals({"p": "p1", "n": "pause_0", "s": t0, "t": t1, "cards": 1.0}), [])
+        self.assertEqual(DB.usage_row_totals({"p": "p1", "n": "train_1", "s": t0, "t": t1, "cards": 1.0, "proxy": "h1"}), [])
+        self.assertEqual(DB.usage_row_totals({"p": "p1", "n": "zero", "s": t0, "t": t0, "min": 0.0, "cards": 1.0}), [])
         # 显式 min=0.0 时绝不回退到未扣挂起的 (t1 - t0)
-        self.assertIsNone(DB.usage_row_totals({"p": "p1", "n": "all_sus", "s": t0, "t": t1, "min": 0.0, "sus": 3600, "cards": 1.0}))
+        self.assertEqual(DB.usage_row_totals({"p": "p1", "n": "all_sus", "s": t0, "t": t1, "min": 0.0, "sus": 3600, "cards": 1.0}), [])
         # 缺 min 时回退 (t1 - t0 - sus) / 3600
         got = DB.usage_row_totals({"p": "p1", "n": "short", "s": t0, "t": t0 + 360.0, "sus": 180, "cards": 1.0, "accel": "T4"})
-        self.assertIsNotNone(got)
-        self.assertEqual(got[1], "T4")
-        self.assertAlmostEqual(got[2], 0.05, places=6)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1], "T4")
+        self.assertAlmostEqual(got[0][2], 0.05, places=6)
 
     def test_running_job_totals_cards_sus_and_cpu(self):
         now = 1795003600.0
@@ -89,19 +89,19 @@ class UsageRowTotalsCalcTest(SmallTest):
         # 优先 cards、扣 sus_s、取 cpu_s
         j1 = {"project": "p1", "name": "run_a", "t0": t0, "gpus": ["GPU-0"], "cards": 0.5,
               "use": {"sus_s": 1800.0, "cpu_s": 3600.0}}
-        proj, gpu, gh, ch, jobs, gs, cs = DB.running_job_totals(j1, info, now)
+        proj, gpu, gh, ch, jobs, gs, cs = DB.running_job_totals(j1, info, now)[0]
         self.assertEqual((proj, gpu, jobs, gs, cs), ("p1", "RTX 4090", 1, t0, t0))
         self.assertAlmostEqual(gh, 0.25, places=6)
         self.assertAlmostEqual(ch, 1.0, places=6)
         # 缺 cards 按 host_cards 兜底（vram=12 GiB / 24 GiB = 0.5）；缺 cpu_s 不伪造
         j2 = {"project": "p1", "name": "run_b", "t0": t0, "gpus": ["GPU-0"], "est": {"vram": 12.0}, "use": {}}
-        _, _, gh2, ch2, _, _, cs2 = DB.running_job_totals(j2, info, now)
+        _, _, gh2, ch2, _, _, cs2 = DB.running_job_totals(j2, info, now)[0]
         self.assertAlmostEqual(gh2, 0.5, places=6)
         self.assertEqual((ch2, cs2), (0.0, None))
         # 占位与脱敏他人任务跳过
-        self.assertIsNone(DB.running_job_totals({"project": "p1", "name": "hold_1", "t0": t0, "gpus": ["GPU-0"]}, info, now))
-        self.assertIsNone(DB.running_job_totals({"project": "p1", "name": "x", "hold": True, "t0": t0}, info, now))
-        self.assertIsNone(DB.running_job_totals({"project": "p1", "name": "x", "other": True, "t0": t0}, info, now))
+        self.assertEqual(DB.running_job_totals({"project": "p1", "name": "hold_1", "t0": t0, "gpus": ["GPU-0"]}, info, now), [])
+        self.assertEqual(DB.running_job_totals({"project": "p1", "name": "x", "hold": True, "t0": t0}, info, now), [])
+        self.assertEqual(DB.running_job_totals({"project": "p1", "name": "x", "other": True, "t0": t0}, info, now), [])
 
 
 class ProjectTotalsStoreTest(MediumTest):
@@ -285,9 +285,11 @@ class ProjectTotalsIntegrationTest(MediumTest):
              "name": "mix_job", "gpus": ["GPU-L"], "est": {"vram": 48.0}, "use": {"cpu_s": 3600.0, "wall_s": 3600.0}}
         rec = w.usage_rec(j, "0", None, False)
         self.assertEqual(rec["gpu"], "NVIDIA L40")
-        run_item = DB.running_job_totals({"project": "p-mix", "name": "mix_job", "t0": now - 3600.0,
-                                          "gpus": ["GPU-L"], "cards": 1.0}, w.info, now)
-        self.assertEqual(run_item[1], "NVIDIA L40")
+        self.assertNotIn("gpu_models", rec)
+        run_items = DB.running_job_totals({"project": "p-mix", "name": "mix_job", "t0": now - 3600.0,
+                                           "gpus": ["GPU-L"], "cards": 1.0}, w.info, now)
+        self.assertEqual(len(run_items), 1)
+        self.assertEqual(run_items[0][1], "NVIDIA L40")
 
         # 同一任务已落库 usage 又仍残留在 status.running 时，去重绝不双算
         OV._keep_usage(self.tmp / "overview", "h-mix", [rec], now, {"GPU-L": 1})
@@ -309,6 +311,92 @@ class ProjectTotalsIntegrationTest(MediumTest):
             OV.fetch({"id": "h-mix", "worker_home": "/w", "ssh": None, "usage_catchup": True})
         self.assertIn("tail -n 60 ", captured[0])
         self.assertIn("tail -n 3000 ", captured[1])
+
+    def test_mixed_gpu_multicard_split_lifecycle_and_prune(self):
+        now = round(time.time())
+        w = object.__new__(WC.Worker)
+        w.host = "h-mix2"
+        w.info = {"gpus": [
+            {"i": 0, "uuid": "GPU-A", "name": "NVIDIA A100", "total": 81920},
+            {"i": 1, "uuid": "GPU-L", "name": "NVIDIA L40", "total": 49152},
+        ]}
+        w.durs, w.model, w.cpus_for = {}, (lambda: "NVIDIA A100"), (lambda j: 8)
+        s1 = now - 7200.0
+        # 1) 运行中：1×A100 + 1×L40 跑 1h、cpu_s=14400 -> A100=1.0, L40=1.0, cpu_h=4.0, jobs=1
+        st = fixtures.fake_status(t=s1 + 3600.0)
+        st["info"] = w.info
+        st["running"] = [{"project": "p-mc", "name": "mc1", "root": "/r", "queue": "q.txt",
+                          "t0": s1, "gpus": ["GPU-A", "GPU-L"], "cards": 2.0, "cpu_s": 14400.0}]
+        he = fixtures.host_entry({"id": "h-mix2"}, st)
+        he["worker_up"] = True
+        tot_run = DB.project_usage_totals(projects=["p-mc"], hosts=[he], now=s1 + 3600.0)["p-mc"]
+        self.assertEqual((tot_run["gpu_h"], tot_run["cpu_h"], tot_run["jobs"]), (2.0, 4.0, 1))
+        self.assertEqual(tot_run["by_gpu"], [{"gpu": "NVIDIA A100", "gpu_h": 1.0}, {"gpu": "NVIDIA L40", "gpu_h": 1.0}])
+
+        # 2) 完成落库：usage_rec 产出 gpu_models，SQLite 副卡型桶 jobs=0 但保留 gpu_h=1.0
+        j1 = {"t0": s1, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p-mc",
+              "name": "mc1", "gpus": ["GPU-A", "GPU-L"], "excl": "gpu",
+              "use": {"cpu_s": 14400.0, "wall_s": 3600.0}}
+        rec1 = w.usage_rec(j1, "0", None, False)
+        rec1["t1"], rec1["min"] = s1 + 3600.0, 60.0
+        self.assertEqual(rec1["gpu"], "NVIDIA A100")
+        self.assertEqual(rec1["gpu_models"], {"NVIDIA A100": 1, "NVIDIA L40": 1})
+        OV._keep_usage(self.tmp / "overview", "h-mix2", [rec1], s1 + 3610.0, {"GPU-A": 0, "GPU-L": 1})
+        with closing(sqlite3.connect(DB.db_path())) as conn:
+            sec = conn.execute("SELECT gpu_h, cpu_h, jobs, gpu_since FROM project_totals WHERE project='p-mc' AND gpu='NVIDIA L40'").fetchone()
+        self.assertEqual(sec, (1.0, 0.0, 0, s1))
+
+        # 3) 第二条混卡任务 -> 替换更新与删行均精准扣减主/副卡型桶并重算 gpu_since；30 天裁剪不丢副桶
+        s2 = now - 3600.0
+        r2 = {"s": s2, "t": s2 + 1800.0, "n": "mc2", "p": "p-mc", "root": "/r", "queue": "q.txt",
+              "st": "done", "min": 30.0, "cards": 2.0, "gpu": "NVIDIA A100",
+              "gpu_models": {"NVIDIA A100": 1, "NVIDIA L40": 1}, "cpu_s": 3600.0}
+        DB.keep_usage("h-mix2", [r2], t=now, keep_s=30 * 86400)
+        k2 = (round(s2), "mc2", "/r", "q.txt")
+        DB.keep_usage("h-mix2", [{**r2, "min": 60.0}], t=now, keep_s=30 * 86400, replace_keys={k2})
+        self.assertEqual(DB.project_totals(["p-mc"])["p-mc"]["by_gpu"],
+                         [{"gpu": "NVIDIA A100", "gpu_h": 2.0}, {"gpu": "NVIDIA L40", "gpu_h": 2.0}])
+        DB.drop_usage_rows("h-mix2", {(round(s1), "mc1", "/r", "q.txt")})
+        after_drop = DB.project_totals(["p-mc"])["p-mc"]
+        self.assertEqual((after_drop["gpu_h"], after_drop["jobs"], after_drop["gpu_since"]), (2.0, 1, int(s2)))
+        self.assertEqual(after_drop["by_gpu"], [{"gpu": "NVIDIA A100", "gpu_h": 1.0}, {"gpu": "NVIDIA L40", "gpu_h": 1.0}])
+        # 30 天裁剪 r2 后，主/副卡型桶均不丢失
+        r_new = {"s": now + 35 * 86400 - 600, "t": now + 35 * 86400, "n": "other", "p": "p-other",
+                 "root": "/r", "queue": "q.txt", "st": "done", "min": 10.0, "cards": 1.0, "gpu": "NVIDIA A100"}
+        DB.keep_usage("h-mix2", [r_new], t=now + 35 * 86400, keep_s=30 * 86400)
+        self.assertEqual([r["n"] for _, r in DB.query_usage(host="h-mix2")], ["other"])
+        self.assertEqual(DB.project_totals(["p-mc"])["p-mc"]["by_gpu"],
+                         [{"gpu": "NVIDIA A100", "gpu_h": 1.0}, {"gpu": "NVIDIA L40", "gpu_h": 1.0}])
+
+    def test_mixed_gpu_excl_host_splits_all_host_cards(self):
+        now = 1795100000.0
+        w = object.__new__(WC.Worker)
+        w.host = "h-excl"
+        w.info = {"gpus": [
+            {"i": 0, "uuid": "G0", "name": "NVIDIA A100", "total": 81920},
+            {"i": 1, "uuid": "G1", "name": "NVIDIA A100", "total": 81920},
+            {"i": 2, "uuid": "G2", "name": "NVIDIA L40", "total": 49152},
+        ]}
+        w.durs, w.model, w.cpus_for = {}, (lambda: "NVIDIA A100"), (lambda j: 16)
+        # 运行中（缺 cards 时由 host_cards 兜底 3.0）：2×A100 + 1×L40 跑 1h -> A100=2.0, L40=1.0, jobs=1
+        run_b = DB.running_job_totals({"project": "p-eh", "name": "eh1", "t0": now - 3600.0,
+                                       "gpus": [], "excl": "host", "use": {"cpu_s": 7200.0}}, w.info, now)
+        self.assertEqual([(b[1], round(b[2], 6), b[3], b[4]) for b in run_b],
+                         [("NVIDIA A100", 2.0, 2.0, 1), ("NVIDIA L40", 1.0, 0.0, 0)])
+        # 完成落库：usage_rec 写出 gpu_models={"NVIDIA A100": 2, "NVIDIA L40": 1}
+        j = {"t0": now - 3600.0, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p-eh",
+             "name": "eh1", "gpus": [], "excl": "host", "use": {"cpu_s": 7200.0, "wall_s": 3600.0}}
+        rec = w.usage_rec(j, "0", None, False)
+        rec["t1"], rec["min"] = now, 60.0
+        self.assertEqual(rec["cards"], 3.0)
+        self.assertEqual(rec["gpu_models"], {"NVIDIA A100": 2, "NVIDIA L40": 1})
+        OV._keep_usage(self.tmp / "overview", "h-excl", [rec], now + 10, {"G0": 0, "G1": 1, "G2": 2})
+        tot = DB.project_totals(["p-eh"])["p-eh"]
+        self.assertEqual((tot["gpu_h"], tot["cpu_h"], tot["jobs"]), (3.0, 2.0, 1))
+        self.assertEqual(tot["by_gpu"], [{"gpu": "NVIDIA A100", "gpu_h": 2.0}, {"gpu": "NVIDIA L40", "gpu_h": 1.0}])
+        # 全量删除后主/副卡型桶同步清零，无残留空行
+        DB.drop_usage_rows("h-excl", {(round(now - 3600.0), "eh1", "/r", "q.txt")})
+        self.assertEqual(DB.project_totals(["p-eh"]), {})
 
     def test_overview_collect_live_snapshot_and_permission_isolation(self):
         now = 1795140000.0

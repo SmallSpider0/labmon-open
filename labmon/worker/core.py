@@ -1258,6 +1258,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpu_used = u.get("v_last") is not None or (u.get("vram_peak") or 0) > 0
         sus = round(_M.job_sus(j, now))
         cards = round(self.job_cards(j), 3)
+        gmc = _P.job_gpu_model_counts((self.info or {}).get("gpus"), j["gpus"], j.get("excl"))
+        gpu_main = next(iter(gmc), self.model() if (j["gpus"] or (j.get("excl") == "host" and cards > 0)) else None)
         c_spans = [list(s) for s in (u.get("c_spans") or ()) if isinstance(s, (list, tuple)) and len(s) == 2 and s[1] > s[0]]
         if cards > 0 and not _C.is_hold(j["name"]) and u.get("c_on"):
             c_t = u.get("c_t")
@@ -1287,7 +1289,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                # void 只记重排了的作废（成组的作废记失败，不带 void：依赖与看板据此认失败）
                "with_gpu": u.get("with_gpu", []), "with_host": u.get("with_host", []), "void": j.get("void") if requeue else None,
                # 估时与 GPU 型号给 duration 算 实际/估时；停下重排的（暂停、作废、被挤掉）只跑了一段，不进时长
-               "est_min": j.get("est_min"), "gpu": ((_P.job_gpu_models((self.info or {}).get("gpus"), j["gpus"]) or [self.model()])[0]) if j["gpus"] else None,
+               "est_min": j.get("est_min"), "gpu": gpu_main,
+               **({"gpu_models": gmc} if len(gmc) >= 2 else {}),
                "cards": cards,                         # 公平份额按它记用量
                "c_spans": c_spans if cards > 0 and not _C.is_hold(j["name"]) else [],   # 竞争期动态时间切片（#797；显式写 [] 区分无此字段的旧行）
                "wait": j.get("wait"),                 # 放行前等了多久（分钟，launch 记的；接管来的没有）
