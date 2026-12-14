@@ -144,6 +144,7 @@ SUBMIT_CLOCK_SKEW_S = 300        # 历史截断无返回 ID 时识别新提交�
 FAULT_RECHECK_S = 60             # 已确认 platform_fault 且允许自动拉起时的轻量巡检冷却（秒，约 1 分钟，#1096）
 FAULT_RECHECK_MAX_PER_TICK = 2   # 单轮对已标 platform_fault 主机最多轻检台数（#1096）
 RECOVER_RETRY_DELAYS_S = (120, 300, 600)                # 提交前瞬态错误有限次退避：2m → 5m → 10m（#1096）
+SYNC_UNLISTED_DETAIL_LIMIT = 20                         # 单次核对最多只读补查未登记作业详情条数（防极端情况连刷，#1100）
 RECOVER_WAIT_POOL_DELAYS_S = (120, 180, 300, 300, 300, 600)  # 公用池满卡只读候补间隔：2/3/5/5/5/10m（#1096）
 RECOVER_WAIT_POOL_MAX_S = 1800   # 公用池满卡候补最长等待时长（30 分钟，#1096）
 _WAKE_HOOK: Callable[[], None] | None = None
@@ -1612,9 +1613,9 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
               roles_by_id: dict[str, list[dict]] | None = None, partial: bool = False) -> _Reconciliation:
     """与平台核对的比对（纯函数，不连平台）。running：平台上运行中的作业；found：各台（sl 里的）找到的作业与详情 {id: (作业, from_detail 的字段)}；
     old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
-    unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
+    unlisted_meta：可选 {job_id: {...}}，为未登记运行中作业附带只读连接详情与默认登记/纳管元数据（#890/#1100）。
     返回 changes（规格变动）、rows（已查到且可分类的运行中作业）、pools（各池已查到的 GPU 卡数）、public（公用池卡数）、issues（核对提示）。
-    partial 表示总表首页截断或有待确认槽位；截断待确认的作业计卡，暂不写进供纳管的作业列表。"""
+    partial 表示总表首页截断或有待确认槽位；截断待确认的作业计卡，暂不写进供登记/纳管的作业列表。"""
     changes = []
     for s in sl:
         if s["id"] not in found:
@@ -1643,10 +1644,6 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
             for k, v in extra.items():
                 if k not in row and v is not None:
                     row[k] = v
-            if "platform_user" not in row and (pu := FB.job_platform_user(j)):
-                row["platform_user"] = pu
-            if "platform_user_id" not in row and (puid := FB.job_platform_user_id(j)):
-                row["platform_user_id"] = puid
         detail = found[cast(str, raw_sid)][1] if raw_sid in found else (meta_map.get(jid) if sid is None else None)
         boot_rec = old.get(raw_sid) if raw_sid else None
         jg_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, default=None)
@@ -1751,39 +1748,27 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         own = {h.get("platform_job"): h["id"] for h in active_hosts() if h.get("platform_job")}
         unlisted_meta: dict[str | int | None, dict] = {}
         found_ids = {P.job_id(j) for j, _ in found.values()}
-        own_cands = FB.own_candidate_people(cfg, account)
         all_ppl = FB.known_people_names(cfg)
         all_hs = C.all_hosts()
         fleet_ids = {str(s["id"]) for s in cfg.get("servers") or []}
         host_ids = {str(h["id"]) for h in all_hs}
-        cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None))
+        fetched_unlisted = 0
+        skipped_unlisted = 0
         for j in running:
             jid = j.get("id")
             key = P.job_id(j)
             if key is None or key in found_ids or j.get("taskName") in own or _truncated_slot_job(j, pending, roles_by_id):
                 continue
-            row_user = FB.job_platform_user(j)
-            row_uid = FB.job_platform_user_id(j)
-            is_other, deny_why = FB.platform_owner_check(row_user, row_uid, plat_user=user, plat_uid=cli_uid)
-            if deny_why:
-                m = cast(dict[str, Any], {})
-                if is_other:
-                    m["other_account"] = True
-                if row_user:
-                    m["platform_user"] = row_user
-                if row_uid:
-                    m["platform_user_id"] = row_uid
-                if m:
-                    unlisted_meta[jid] = m
+            meta: dict = {}
+            suggested_holder = FB.infer_job_holder(j.get("taskName"), all_ppl)
+            if suggested_holder:
+                meta["suggested_holder"] = suggested_holder
+            if fetched_unlisted >= SYNC_UNLISTED_DETAIL_LIMIT:
+                skipped_unlisted += 1
+                if meta:
+                    unlisted_meta[jid] = meta
                 continue
-            matched_owner = next((p for p in own_cands if FB.own_scm_job(j.get("taskName"), p, all_ppl)), None)
-            if not matched_owner:
-                continue
-            meta: dict = {"owner": matched_owner}
-            if row_user:
-                meta["platform_user"] = row_user
-            if row_uid:
-                meta["platform_user_id"] = row_uid
+            fetched_unlisted += 1
             try:
                 roles = _read_job_roles(cli, jid, r.human, roles_by_id)
                 d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
@@ -1797,21 +1782,23 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 auto_id = FB.sid_of(ssh, port) if ssh and port else None
                 if auto_id and (auto_id in fleet_ids or auto_id in host_ids):
                     auto_id = None
-                suggested = restore or auto_id
                 for k, v in (("ip", ip), ("ssh", ssh), ("port", port), ("gpu", d.get("gpu")), ("image", d.get("image")),
                              ("cpu", d.get("cpu")), ("memory", d.get("memory")), ("disk", d.get("disk")),
-                             ("suggested_id", suggested), ("restore_id", restore)):
+                             ("suggested_id", auto_id), ("restore_id", restore)):
                     if v is not None:
                         meta[k] = v
             except P.AuthError:
                 raise
-            except Exception as x:  # noqa: BLE001 — 单条自有未登记作业详情失败不阻断核对
+            except Exception as x:  # noqa: BLE001 — 单条未登记作业详情失败不阻断核对
                 issues.append(f"读取未登记作业 {j.get('taskName')} 详情没成功：{x}")
-            unlisted_meta[jid] = meta
+            if meta:
+                unlisted_meta[jid] = meta
+        if skipped_unlisted:
+            issues.append(f"未登记运行中作业超过 {SYNC_UNLISTED_DETAIL_LIMIT} 个，其余 {skipped_unlisted} 个暂未补查连接详情")
         rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta,
                         pending=pending, roles_by_id=roles_by_id, partial=P.jobs_truncated(jobs))
         issues += rec["issues"]
-        res = {"t": round(t), "user": user, **({"user_id": cli_uid} if cli_uid else {}),
+        res = {"t": round(t), "user": user,
                "running": rec["rows"], "stopped": stopped,
                **({"stopped_evidence": stopped_evidence} if stopped_evidence else {}),
                "issues": issues, "changes": [m for _, m in rec["changes"]],
@@ -1844,10 +1831,51 @@ def _clear_mine_overrides(hid: str, mine_h: dict, *, borrow_only: bool, ovr_fn: 
     return False, msg  # pyright: ignore[reportUnboundVariable]  固定先后尝试两种目标，失败时均有消息
 
 
-def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict, row: dict, plat_user: str,
-                     jid: str, job_name: str, pool: str, actor: str, U: _Users, *,
-                     human: Callable[[], None] | None = None) -> tuple[dict, dict | None, object]:
-    """纳管已占用共用账号，优先用热会话复核作业，无会话时沿用核对缓存。"""
+def _validate_unlisted_id(raw_id: str | None, U: _Users, *, what: str = "主机 id") -> str | None:
+    """校验未登记作业登记/纳管使用的主机或服务器 ID 格式与保留名（register_unlisted_server 与 adopt_unlisted 共用）。"""
+    from .worker.pure import POOL, is_pool_id
+    val = str(raw_id or "").strip() or None
+    if val is None:
+        return None
+    if not P.SSH_SEG_RE.fullmatch(val) or ".." in val:
+        raise U.Denied(400, f"{what} 格式不对（只能用字母、数字、. _ -，最多 64 个字符）：{val}")
+    if val == POOL or is_pool_id(val):
+        raise U.Denied(400, f"{what} 不能使用保留算力池名：{val}")
+    return val
+
+
+def _load_unlisted_row(cfg: dict | None, job_id: str, U: _Users, *, verb: str) -> tuple[dict, dict, str, str, str]:
+    """校验 [fleet] 配置、平台并发占位、作业在最近一次核对的未登记列表中且核对账号与当前配置一致（共用唯一实现）。"""
+    cfg = cfg if cfg is not None else F.conf()
+    if not cfg:
+        raise U.Denied(404, "主机清单里没有 [fleet] 段")
+    if op().get("active"):
+        raise P.PlatformError("正在操作平台，等它做完")
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise U.Denied(400, f"缺少要{verb}的平台作业 id")
+
+    plat = platform_state()
+    row = next((x for x in (plat.get("running") or []) if str(x.get("id")) == jid), None)
+    if row is None:
+        raise U.Denied(404, "在最近一次平台核对结果里找不到该运行中作业：请先「与平台核对」")
+    if row.get("sid"):
+        raise P.PlatformError(f"作业 {row.get('name')} 已在看板登记（{row['sid']}），不能重复{verb}")
+
+    job_name = str(row.get("name") or "").strip()
+    pool = str(row.get("pool") or "").strip()
+    if not job_name or not pool:
+        raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
+    _, plat_user = platform_conf(cfg)
+    plat_cached_user = cast(str, plat.get("user")).strip() if isinstance(plat.get("user"), str) and cast(str, plat.get("user")).strip() else None
+    if plat_cached_user and plat_cached_user != plat_user:
+        raise U.Denied(403, f"最近一次平台核对账号（{plat_cached_user}）与当前配置（{plat_user}）不一致，请重新「与平台核对」")
+    return cfg, row, jid, job_name, pool
+
+
+def _unlisted_detail(client: P.Client | None, now: float, row: dict, jid: str, job_name: str, pool: str, *,
+                     human: Callable[[], None] | None = None, verb: str = "登记") -> tuple[dict, dict | None, object]:
+    """未登记作业详情复核（登记组内服务器与纳管自用主机共用）：优先用热会话复核运行态、端口并只读补全 clone，无热态沿用核对缓存。"""
     _restore()
     with LOCK:
         cli = client if client is not None else SESS.get("cli")
@@ -1856,22 +1884,6 @@ def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict,
         until = P.token_exp(getattr(cli, "token", None), at)
         if until is not None and until - now <= 600:
             cli = None
-
-    cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None)) if cli is not None else None
-    cached_uid = FB.norm_platform_uid(plat.get("user_id"))
-    eff_uid = cli_uid or cached_uid
-    _, deny_why = FB.platform_owner_check(
-        row.get("platform_user"),
-        row.get("platform_user_id"),
-        plat_user=plat_user,
-        plat_uid=eff_uid,
-        other_account=bool(row.get("other_account")),
-    )
-    if deny_why:
-        raise U.Denied(403, f"作业 {job_name} {deny_why}")
-    all_ppl = FB.known_people_names(cfg)
-    if not FB.own_scm_job(job_name, actor, all_ppl):
-        raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
 
     detail: dict = {}
     clone_cfg: dict | None = None
@@ -1893,14 +1905,6 @@ def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict,
                         raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
                     raise P.PlatformError(f"作业 {job_name} 的列表未完整返回且未命中运行中作业 {jid}，请重新「与平台核对」")
                 raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
-            _, live_deny = FB.platform_owner_check(
-                FB.job_platform_user(live_j),
-                FB.job_platform_user_id(live_j),
-                plat_user=plat_user,
-                plat_uid=eff_uid,
-            )
-            if live_deny:
-                raise U.Denied(403, f"作业 {job_name} {live_deny}")
             created = live_j.get("createTime") or created
             human_fn()
             roles = cli.roles(jid)
@@ -1914,10 +1918,10 @@ def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict,
                         clone_cfg = c_raw
                 except P.AuthError:
                     raise
-                except Exception:  # noqa: BLE001 — 克隆只读补全失败不阻断纳管，后续核对可再补
+                except Exception:  # noqa: BLE001 — 克隆只读补全失败不阻断登记/纳管，后续核对可再补
                     clone_cfg = None
         except P.AuthError as x:
-            logout(f"纳管核对时平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now, expect_cli=cli)
+            logout(f"{verb}核对时平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now, expect_cli=cli)
             raise P.PlatformError(f"平台登录已失效，无法复核作业状态：{x}") from None
     else:
         for k in ("ip", "gpu", "image", "cpu", "memory", "disk"):
@@ -1932,8 +1936,9 @@ def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict,
 
 
 def _unlisted_target(cfg: dict, detail: dict, jid: str, job_name: str, pool: str,
-                     custom_id: str | None) -> tuple[str, int, list[dict], dict | None, str]:
-    """核对连接地址和作业是否已登记，按已归还主机或指定名称确定目标。"""
+                     custom_id: str | None, U: _Users, *, allow_restore: bool,
+                     verb: str, id_label: str) -> tuple[str, int, list[dict], dict | None, str]:
+    """核对连接地址、全量查重（[[fleet.servers]] / [[hosts]] / boot.json）并确定最终目标 ID（共用唯一实现）。"""
     ip = detail.get("ip")
     p22 = (detail.get("ports") or {}).get("22")
     if not ip or not p22 or not str(p22).isdigit():
@@ -1948,21 +1953,24 @@ def _unlisted_target(cfg: dict, detail: dict, jid: str, job_name: str, pool: str
     # 严格防重：不得覆盖在用 [[hosts]] 或 [[fleet.servers]]，也不得重复登记同一作业
     for s in cfg.get("servers") or []:
         if s.get("ssh") == ssh and int(s.get("port") or 0) == port:
-            raise P.PlatformError(f"{ssh}:{port} 已登记为组内服务器 {s['id']}（{s.get('holder')}），不能重复纳管")
+            raise P.PlatformError(f"{ssh}:{port} 已登记为组内服务器 {s['id']}（{s.get('holder')}），不能重复{verb}")
         if s.get("job") == job_name and s.get("pool") == pool:
-            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为组内服务器 {s['id']}，不能重复纳管")
+            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为组内服务器 {s['id']}，不能重复{verb}")
     for h in active_hosts():
         if h.get("ssh") == ssh and int(h.get("port") or 22) == port:
-            raise P.PlatformError(f"{ssh}:{port} 已登记为在用主机 {h['id']}，不能重复纳管")
+            raise P.PlatformError(f"{ssh}:{port} 已登记为在用主机 {h['id']}，不能重复{verb}")
         if h.get("platform_job") == job_name and h.get("platform_pool") == pool:
-            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为在用主机 {h['id']}，不能重复纳管")
+            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为在用主机 {h['id']}，不能重复{verb}")
     active_ids = {str(h["id"]) for h in active_hosts()} | {str(s["id"]) for s in cfg.get("servers") or []}
     for bid, be in boot().items():
         if bid in active_ids and str(be.get("job_id") or "") == jid:
-            raise P.PlatformError(f"平台作业 {jid} 已登记在主机 {bid} 上，不能重复纳管")
+            raise P.PlatformError(f"平台作业 {jid} 已登记在主机 {bid} 上，不能重复{verb}")
 
     all_hs = C.all_hosts()
-    restore_host = next((h for h in all_hs if h.get("returned") and h.get("ssh") == ssh and int(h.get("port") or 22) == port), None)
+    restore_host = (
+        next((h for h in all_hs if h.get("returned") and h.get("ssh") == ssh and int(h.get("port") or 22) == port), None)
+        if allow_restore else None
+    )
     if restore_host is not None:
         restore_id = str(restore_host["id"])
         if custom_id is not None and custom_id != restore_id:
@@ -1970,29 +1978,43 @@ def _unlisted_target(cfg: dict, detail: dict, jid: str, job_name: str, pool: str
         target_id = restore_id
     else:
         target_id = custom_id or FB.sid_of(ssh, port)
+
+    _validate_unlisted_id(target_id, U, what=id_label)
+    if any(str(s["id"]) == target_id for s in cfg.get("servers") or []):
+        if restore_host is not None:
+            raise P.PlatformError(f"待恢复主机 id {target_id} 与现存组内服务器重名，请先处理主机清单冲突")
+        if custom_id is None:
+            raise P.PlatformError(f"默认{id_label} {target_id} 已被组内服务器占用，请指定一个不冲突的{id_label}")
+        raise P.PlatformError(f"{id_label} {target_id} 已被组内服务器占用")
+    if any(str(h["id"]) == target_id and h is not restore_host for h in all_hs):
+        if custom_id is None:
+            raise P.PlatformError(f"默认{id_label} {target_id} 已在主机清单中存在，请指定一个不冲突的{id_label}")
+        raise P.PlatformError(f"主机清单里已有主机 id {target_id}，请换一个 id")
     return ssh, port, all_hs, restore_host, target_id
 
 
-def _record_adoption(hid: str, detail: dict, actor: str, job_name: str, jid: str, pool: str,
-                     port: int, now: float, created: object, clone_cfg: dict | None) -> None:
+def _record_unlisted(sid: str, detail: dict, holder: str, job_name: str, jid: str, pool: str,
+                     port: int, now: float, created: object, clone_cfg: dict | None, *,
+                     plat_sid: str, src: str) -> None:
+    """统一写入 boot.json、清理旧停机/故障状态、更新 platform.json 的 sid 并消除未登记告警（失败自动回滚 boot.json）。"""
     def upd_boot(b: dict[str, Any]) -> tuple[dict | None, dict]:
         # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
         e = {
             **detail,
-            "holder": actor,
+            "holder": holder,
             "job": job_name,
             "job_id": jid,
             "pool": pool,
             "ports": {"22": str(port), **(detail.get("ports") or {})},
-            "src": "平台纳管",
+            "src": src,
             "t": round(now),
         }
         if created:
             e["created"] = created
         if clone_cfg is not None:
             e.update(clone=clone_cfg, clone_job=jid, clone_t=round(now))
-        previous = b.get(hid)
-        b[hid] = e
+        previous = b.get(sid)
+        b[sid] = e
         return previous, e
 
     unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
@@ -2000,33 +2022,116 @@ def _record_adoption(hid: str, detail: dict, actor: str, job_name: str, jid: str
     def upd_plat(d: dict[str, Any]) -> None:
         for item in d.get("running") or []:
             if str(item.get("id")) == jid:
-                item["sid"] = f"自用 {hid}"
-                for k in ("suggested_id", "restore_id"):
+                item["sid"] = plat_sid
+                for k in ("suggested_id", "restore_id", "suggested_holder"):
                     item.pop(k, None)
         if d.get("issues"):
             d["issues"] = [m for m in d["issues"] if not str(m).startswith(unlisted_prefix)]
 
     previous, added = F.edit_state("boot.json", upd_boot)
     try:
-        _forget_id(hid)
+        _forget_id(sid)
         F.edit_state("platform.json", upd_plat)
     except Exception:
         def restore(b: dict[str, Any]) -> None:
-            if b.get(hid) == added:
+            if b.get(sid) == added:
                 if previous is None:
-                    b.pop(hid, None)
+                    b.pop(sid, None)
                 else:
-                    b[hid] = previous
+                    b[sid] = previous
         F.edit_state("boot.json", restore)
         raise
+
+
+def register_unlisted_server(job_id: str, account: str | None = None, *, holder: str | None = None,
+                             server_id: str | None = None, cfg: dict | None = None,
+                             client: P.Client | None = None, forget_fn: Callable[[dict], None] | None = None,
+                             t: float | None = None, pace: float = 1.0,
+                             human: Callable[[], None] | None = None) -> dict:
+    """将「与平台核对」发现的未登记运行中 SCM 作业一键登记为组内服务器（[[fleet.servers]]，唯一实现，#1100）：
+    - 强制过服务租约 LS.need()（备节点拒绝）与 _platform_slot() 互斥占位；
+    - 复核运行态/端口并尽力补拉克隆配置，严格防重后原子写 hosts.toml + boot.json + platform.json（不安装、不拉起 worker）；
+    - 若持有人尚未在人员名册中登记，同步补齐名册条目；任一步失败完整回滚，完成后清理旧主机密钥并唤醒看板采集。"""
+    LS.need("登记组内服务器")
+    with _platform_slot() as claimed:
+        if not claimed:
+            raise TransientBusyError("正在自动续登平台，请稍候重试")
+        return _register_unlisted_server(job_id, account, holder, server_id, cfg, client, forget_fn, t,
+                                         human=human if human is not None else _Run(pace).human)
+
+
+def _register_unlisted_server(job_id: str, account: str | None, holder: str | None, server_id: str | None,
+                              cfg: dict | None, client: P.Client | None,
+                              forget_fn: Callable[[dict], None] | None, t: float | None, *,
+                              human: Callable[[], None] | None = None) -> dict:
+    from . import users as U
+
+    cfg, row, jid, job_name, pool = _load_unlisted_row(cfg, job_id, U, verb="登记")
+    custom_id = _validate_unlisted_id(server_id, U, what="服务器 id")
+
+    raw_holder = str(holder or "").strip() or str(row.get("suggested_holder") or "").strip() or (
+        FB.infer_job_holder(job_name, FB.known_people_names(cfg)) or ""
+    )
+    if not raw_holder or not P.NAME_RE.match(raw_holder):
+        raise U.Denied(400, f"持有人名字格式不对（只能用字母、数字、_ ~ -，最多 32 个）：{raw_holder or '（空）'}")
+    registered = F.registered_people()
+    existing_person = next((n for n in registered if n.casefold() == raw_holder.casefold()), None)
+    final_holder = existing_person or raw_holder
+    need_add_person = existing_person is None
+
+    now = time.time() if t is None else t
+    detail, clone_cfg, created = _unlisted_detail(client, now, row, jid, job_name, pool, human=human, verb="登记")
+    ssh, port, _, _, target_id = _unlisted_target(
+        cfg, detail, jid, job_name, pool, custom_id, U, allow_restore=False, verb="登记", id_label="服务器 id",
+    )
+    gpus = FB.parse_gpus(detail.get("gpu"))
+
+    added_person = False
+    with R._host_lock(target_id), C.HOSTS_LOCK:
+        path = C.hosts_file()
+        original = path.read_bytes() if path.exists() else None
+        # 锁内复核名册归属，先锁定回滚目标名再调用 set_person，避免写完 people.json 后在审计日志阶段抛错漏回滚。
+        need_add_person = not any(n.casefold() == final_holder.casefold() for n in F.registered_people())
+        rollback_person = final_holder if need_add_person else None
+        try:
+            C.add_fleet_server(
+                target_id, final_holder, ssh, port, pool,
+                job=job_name, gpus=gpus if (gpus and gpus > 1) else None, manage=False, comment="平台登记时加的",
+            )
+            if need_add_person:
+                FB.set_person(final_holder, create=True, roster_only=True, cfg=F.conf() or cfg, t=now)
+                added_person = True
+            _record_unlisted(
+                target_id, detail, final_holder, job_name, jid, pool, port, now, created, clone_cfg,
+                plat_sid=target_id, src="平台登记",
+            )
+        except Exception:
+            if rollback_person is not None:
+                F.edit_state("people.json", lambda d: d.pop(rollback_person, None))
+            if original is not None and path.exists() and path.read_bytes() != original:
+                write_atomic(path, original)
+            elif original is None and path.exists():
+                path.unlink(missing_ok=True)
+            raise
+
+    (forget_fn or F.forget)({"id": target_id, "ssh": ssh, "port": port})
+    actor_person, actor_err = person_of(account) if account else (None, None)
+    who_log = (actor_person if actor_person and not actor_err else None) or account or final_holder
+    F._event("fleet_boot", target_id, f"{final_holder}（{target_id}）平台登记：登记运行中作业 {job_name}（{pool}，22→{port}）", now, who_log)
+    _trigger_wake()
+    person_note = f"，已自动加入人员名册（{final_holder}）" if added_person else ""
+    msg = (f"已登记为组内服务器 {target_id}（持有人 {final_holder}，{ssh}:{port}），已清理旧主机密钥{person_note}，不安装 worker，看板将自动探活"
+           + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
+    return {"id": target_id, "holder": final_holder, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
+            "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "person_added": added_person,
+            "msg": msg, "ops": view(F.conf() or cfg, t=now)}
 
 
 def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, label: str | None = None,
                    cfg: dict | None = None, client: P.Client | None = None, forget_fn: Callable[[dict], None] | None = None, clear_ovr: _Clear | None = None, ssh_fn: F.SSH | None = None,
                    t: float | None = None, pace: float = 1.0, human: Callable[[], None] | None = None) -> dict:
-    """将「与平台核对」发现的自有未登记运行中 SCM 作业一键纳管为当前管理员的自用主机（唯一实现，#890）：
-    - 强制过服务租约 LS.need()（备节点拒绝）；
-    - 强制经账号库 users.person_of(account) 与 fleetboot.platform_owner_check 二次校验本人归属与平台账号/userId 一致（绝不信前端传参，严禁纳管他人作业）；
+    """将「与平台核对」发现的未登记运行中 SCM 作业一键纳管为当前管理员的自用主机（唯一实现，#890/#1100）：
+    - 强制过服务租约 LS.need()（备节点拒绝）与 _platform_slot() 互斥占位；
     - 优先复用热登录态实时复核作业仍在运行并补拉克隆配置，无热态时回退 platform.json 核对缓存；
     - 严格防重后复用 config.add_mine_host 写回 hosts.toml，更新 boot.json / platform.json，清旧 host key、共享盘遗留借用指令与本机拉起冷却。"""
     LS.need("纳管平台作业")
@@ -2043,65 +2148,22 @@ def _adopt_unlisted(job_id: str, account: str, host_id: str | None, label: str |
                     ssh_fn: F.SSH | None, t: float | None, *, human: Callable[[], None] | None = None) -> dict:
     from . import overview as O
     from . import users as U
-    from .worker.pure import POOL, is_pool_id
 
-    cfg = cfg if cfg is not None else F.conf()
-    if not cfg:
-        raise U.Denied(404, "主机清单里没有 [fleet] 段")
-    if op().get("active"):
-        raise P.PlatformError("正在操作平台，等它做完")
-    jid = str(job_id or "").strip()
-    if not jid:
-        raise U.Denied(400, "缺少要纳管的平台作业 id")
+    cfg, row, jid, job_name, pool = _load_unlisted_row(cfg, job_id, U, verb="纳管")
     actor, err = person_of(account)
     if err or not actor:
-        raise U.Denied(403, err or "当前账号未绑定组内人员，无法确认自有作业归属")
-    custom_id = str(host_id or "").strip() or None
-    if custom_id is not None:
-        if not P.SSH_SEG_RE.fullmatch(custom_id) or ".." in custom_id:
-            raise U.Denied(400, f"主机 id 格式不对（只能用字母、数字、. _ -，最多 64 个字符）：{custom_id}")
-        if custom_id == POOL or is_pool_id(custom_id):
-            raise U.Denied(400, f"主机 id 不能使用保留算力池名：{custom_id}")
+        raise U.Denied(403, err or "当前账号未绑定组内人员，无法登记自用主机归属")
+    custom_id = _validate_unlisted_id(host_id, U, what="主机 id")
     custom_label = str(label or "").strip() or None
     if custom_label is not None:
         if len(custom_label) > C.TITLE_MAX or any(ch in custom_label for ch in ("\r", "\n")):
             raise U.Denied(400, f"显示标签不能换行，最多 {C.TITLE_MAX} 个字")
 
-    plat = platform_state()
-    row = next((x for x in (plat.get("running") or []) if str(x.get("id")) == jid), None)
-    if row is None:
-        raise U.Denied(404, "在最近一次平台核对结果里找不到该运行中作业：请先「与平台核对」")
-    if row.get("sid"):
-        raise P.PlatformError(f"作业 {row.get('name')} 已在看板登记（{row['sid']}），不能重复纳管")
-
-    job_name = str(row.get("name") or "").strip()
-    pool = str(row.get("pool") or "").strip()
-    if not job_name or not pool:
-        raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
-    _, plat_user = platform_conf(cfg)
-    plat_cached_user = cast(str, plat.get("user")).strip() if isinstance(plat.get("user"), str) and cast(str, plat.get("user")).strip() else None
-    if plat_cached_user and plat_cached_user != plat_user:
-        raise U.Denied(403, f"最近一次平台核对账号（{plat_cached_user}）与当前配置（{plat_user}）不一致，请重新「与平台核对」")
-
     now = time.time() if t is None else t
-    detail, clone_cfg, created = _unlisted_detail(cfg, client, now, plat, row, plat_user, jid, job_name, pool, actor, U, human=human)
-    ssh, port, all_hs, restore_host, target_id = _unlisted_target(cfg, detail, jid, job_name, pool, custom_id)
-
-    # 无论显式指定、恢复还是自动推导，均对最终主机 ID 强制校验合法性与全量防重（保护组内他人服务器与既有主机）
-    if not P.SSH_SEG_RE.fullmatch(target_id) or ".." in target_id:
-        raise U.Denied(400, f"主机 id 格式不对（只能用字母、数字、. _ -，最多 64 个字符）：{target_id}")
-    if target_id == POOL or is_pool_id(target_id):
-        raise U.Denied(400, f"主机 id 不能使用保留算力池名：{target_id}")
-    if any(str(s["id"]) == target_id for s in cfg.get("servers") or []):
-        if restore_host is not None:
-            raise P.PlatformError(f"待恢复主机 id {target_id} 与现存组内服务器重名，请先处理主机清单冲突")
-        if custom_id is None:
-            raise P.PlatformError(f"默认主机 id {target_id} 已被组内服务器占用，请指定一个不冲突的主机 id")
-        raise P.PlatformError(f"主机 id {target_id} 已被组内服务器占用")
-    if any(str(h["id"]) == target_id and h is not restore_host for h in all_hs):
-        if custom_id is None:
-            raise P.PlatformError(f"默认主机 id {target_id} 已在主机清单中存在，请指定一个不冲突的主机 id")
-        raise P.PlatformError(f"主机清单里已有主机 id {target_id}，请换一个 id")
+    detail, clone_cfg, created = _unlisted_detail(client, now, row, jid, job_name, pool, human=human, verb="纳管")
+    ssh, port, _, restore_host, target_id = _unlisted_target(
+        cfg, detail, jid, job_name, pool, custom_id, U, allow_restore=True, verb="纳管", id_label="主机 id",
+    )
 
     target_label = custom_label or f"{target_id}（自用）"
     # 新增与恢复旧条目都可能在替换文件后的审计写入阶段失败。锁内按原字节回滚，避免再次依赖审计库。
@@ -2115,7 +2177,10 @@ def _adopt_unlisted(job_id: str, account: str, host_id: str | None, label: str |
             final_label = str(saved_host.get("label") or target_label)
 
             was_dropped = bool((boot().get(hid) or {}).get("dropped"))
-            _record_adoption(hid, detail, actor, job_name, jid, pool, port, now, created, clone_cfg)
+            _record_unlisted(
+                hid, detail, actor, job_name, jid, pool, port, now, created, clone_cfg,
+                plat_sid=f"自用 {hid}", src="平台纳管",
+            )
         except Exception:
             if path.read_bytes() != original:
                 write_atomic(path, original)
@@ -2143,7 +2208,7 @@ def _adopt_unlisted(job_id: str, account: str, host_id: str | None, label: str |
            + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
     return {"id": hid, "label": final_label, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
             "holder": actor, "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "restored": bool(restore_host),
-            "msg": msg, "ops": view(cfg, t=now)}
+            "msg": msg, "ops": view(F.conf() or cfg, t=now)}
 
 
 # ---------- 续租、开保活 ----------

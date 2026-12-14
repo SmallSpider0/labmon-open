@@ -25,5 +25,10 @@ module.exports = function registerFleetSync({t, ok, has, accCtx, run, page, OV, 
     const home = page(C, "#/");
     has(home, issue);
     ok(!home.includes("统计可能不全"), "具体异常与分页说明分开显示");
+
+    // #1100：核对完成回执按所有可操作未登记运行中作业计数并提示登记/纳管入口
+    const L = accCtx(OV, {...ADMIN_ME, entry: "lan"}, "#/hosts/scm");
+    run(L, 'OPS = {...fops(), t: D.generated + 1, op: {kind: "sync", active: false, error: null, t0: D.generated - 5, steps: [{name: "核对", state: "ok", note: "完成"}]}}');
+    has(page(L, "#/hosts/scm"), "发现 2 个未登记运行中作业，可在下方「平台未登记运行中作业」一键登记为组内服务器或纳管为自用主机。");
   });
 };

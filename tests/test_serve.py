@@ -1491,7 +1491,7 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertEqual(self.call(self.lan + "/fleet/pools/refresh", {}, tok=read_tok)[0], 409)
 
     def test_fleet_open_gpus_and_adopt_routes_auth_matrix(self):
-        """#890：plan.json 与 /fleet/op/open 透传并校验 gpus；POST /api/fleet/adopt 严格内网管理员（admin=True, lan=True）、备节点 409 standby、拒绝他人作业。"""
+        """#890/#1100：plan.json 与 /fleet/op/open 透传并校验 gpus；POST /api/fleet/adopt 严格内网管理员（admin=True, lan=True）、备节点 409 standby。"""
         adm_tok = make_token("boss", scopes=("read", "project", "admin"))
         proj_tok = make_token("boss", scopes=("read", "project"))
         amy_tok = make_token("amy", role="user", scopes=("read", "project"))
@@ -1521,20 +1521,13 @@ class AuthTest(_AuthFixture, MediumTest):
         self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"})[0], 401)
         self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=amy_tok)[0], 403)
         self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=proj_tok)[0], 403)
-        # 即使管理员开启了 public_ops 且持 admin 令牌，公网入口必须严格 404（lan=True）
         self.assertEqual(self.call(self.wan + "/api/fleet/adopt", {"job_id": "j1"}, tok=adm_tok)[0], 404)
-        # 备用节点必须回 409 standby
         with mock.patch.object(S.LS, "primary", return_value=False):
             st, _, raw = self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=adm_tok)
             self.assertEqual(st, 409)
             self.assertTrue(json.loads(raw).get("standby"))
-        # 内网管理员：拒绝他人作业 403，非法入参 400，合法自有作业 200
         st, _, _ = self.call(self.lan + "/api/fleet/adopt", {"job_id": ["bad"]}, tok=adm_tok)
         self.assertEqual(st, 400)
-        with mock.patch.object(S.FO, "adopt_unlisted", side_effect=U.Denied(403, "严禁纳管他人作业")):
-            st, _, raw = self.call(self.lan + "/api/fleet/adopt", {"job_id": "j_other"}, tok=adm_tok)
-            self.assertEqual(st, 403)
-            self.assertIn("严禁纳管他人作业", json.loads(raw)["error"])
         fake_res = {"id": "29-15160", "label": "29-15160（自用）", "ssh": "root@198.51.100.29", "port": 15160,
                     "job": "boss-4gpu", "pool": "p1", "holder": "boss", "gpu": 4, "has_clone": True,
                     "restored": False, "msg": "已纳管", "ops": {"t": 1}}
@@ -1544,6 +1537,32 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertEqual(json.loads(raw)["id"], "29-15160")
             self.assertEqual(adopt.call_args.args, ("j_own", "boss"))
             self.assertEqual(adopt.call_args.kwargs, {"host_id": "my4", "label": "四卡机"})
+
+    def test_fleet_register_route_auth_matrix(self):
+        """#1100：POST /api/fleet/register 严格内网管理员（admin=True, lan=True）、备节点 409 standby、参数校验与透传。"""
+        adm_tok = make_token("boss", scopes=("read", "project", "admin"))
+        proj_tok = make_token("boss", scopes=("read", "project"))
+        amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+        U.set_public_ops("boss", True, "boss")
+
+        self.assertEqual(self.call(self.lan + "/api/fleet/register", {"job_id": "j1"})[0], 401)
+        self.assertEqual(self.call(self.lan + "/api/fleet/register", {"job_id": "j1"}, tok=amy_tok)[0], 403)
+        self.assertEqual(self.call(self.lan + "/api/fleet/register", {"job_id": "j1"}, tok=proj_tok)[0], 403)
+        self.assertEqual(self.call(self.wan + "/api/fleet/register", {"job_id": "j1"}, tok=adm_tok)[0], 404)
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            st, _, raw = self.call(self.lan + "/api/fleet/register", {"job_id": "j1"}, tok=adm_tok)
+            self.assertEqual(st, 409)
+            self.assertTrue(json.loads(raw).get("standby"))
+        self.assertEqual(self.call(self.lan + "/api/fleet/register", {"job_id": ["bad"]}, tok=adm_tok)[0], 400)
+        self.assertEqual(self.call(self.lan + "/api/fleet/register", {"job_id": "j1", "holder": 123}, tok=adm_tok)[0], 400)
+        fake_res = {"id": "20-15151", "holder": "ALICE", "ssh": "root@198.51.100.20", "port": 15151,
+                    "job": "ALICE", "pool": "pool-pub", "gpu": 1, "has_clone": True,
+                    "person_added": False, "msg": "已登记", "ops": {"t": 1}}
+        with mock.patch.object(S.FO, "register_unlisted_server", return_value=fake_res) as reg:
+            st, _, raw = self.call(self.lan + "/api/fleet/register", {"job_id": "j_alice", "holder": "ALICE", "id": "20-15151"}, tok=adm_tok)
+            self.assertEqual((st, json.loads(raw)["id"]), (200, "20-15151"))
+            self.assertEqual(reg.call_args.args, ("j_alice", "boss"))
+            self.assertEqual(reg.call_args.kwargs, {"holder": "ALICE", "server_id": "20-15151"})
 
     def test_account_people_conflicts_do_not_merge_or_change_access(self):
         """账号库里两个账号绑到同一人（手改出来的）：两边都不认这人，管理员照样能登录、管账号；再给这人开账号 409（#19：只认账号库的绑定）。"""

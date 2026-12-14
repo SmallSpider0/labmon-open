@@ -2287,14 +2287,26 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
 
 
 @_hosts_edit
-def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job: str | None = None) -> Path:
-    """看板开了新服务器：在用户级主机清单最后一个 [[fleet.servers]] 块后面加一块（没有就加在文件末尾），其余原样保留。"""
+def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job: str | None = None,
+                     *, gpus: int | None = None, manage: bool | None = None, comment: str | None = None) -> Path:
+    """看板开了新服务器或平台一键登记：在用户级主机清单最后一个 [[fleet.servers]] 块后面加一块（没有就加在文件末尾），其余原样保留。"""
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     blocks = _blocks(lines, "[[fleet.servers]]")
     if any(b[2] == sid for b in blocks):
         raise ConfigError(f"{p} 的 [[fleet.servers]] 里已有 {sid}")
-    new = [f'[[fleet.servers]]\nid = "{sid}"\nholder = "{holder}"   # 看板开新的时加的\n' + (f'job = "{job}"\n' if job and job != holder else "") + f'ssh = "{ssh}"\nport = {int(port)}\npool = "{pool}"\n']
+    tag = (comment or "看板开新的时加的").replace("\r", " ").replace("\n", " ").strip()
+    extra = [f"job = {json.dumps(job, ensure_ascii=False)}\n"] if job and job != holder else []
+    if gpus is not None and not isinstance(gpus, bool) and int(gpus) > 1:
+        extra.append(f"gpus = {int(gpus)}\n")
+    if manage is not None:
+        extra.append(f"manage = {'true' if manage else 'false'}\n")
+    new = [
+        f"[[fleet.servers]]\nid = {json.dumps(sid, ensure_ascii=False)}\n"
+        f"holder = {json.dumps(holder, ensure_ascii=False)}   # {tag}\n"
+        + "".join(extra)
+        + f"ssh = {json.dumps(ssh, ensure_ascii=False)}\nport = {int(port)}\npool = {json.dumps(pool, ensure_ascii=False)}\n"
+    ]
     at = blocks[-1][1] if blocks else len(lines)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
