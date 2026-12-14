@@ -399,6 +399,8 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
   if (e.target.matches?.("details[data-aofold]")) { const k = e.target.dataset.aofold; if (k) AO_FOLDS[k] = e.target.open; }
   if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
+  if (e.target.matches?.("details[data-grabcfgfold]")) GRAB.cfgOpen = e.target.open;
+  if (e.target.matches?.("details[data-gwadv]") && GWIZ) GWIZ.advOpen = e.target.open;
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合

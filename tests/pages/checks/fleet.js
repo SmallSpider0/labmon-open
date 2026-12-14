@@ -2925,9 +2925,11 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
 function registerFleetGrab(ctx) {
   const {fs, path, ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
   ta("overview", "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）", async () => {
-    // 0. 宽屏/窄屏向导下拉框与输入框占满列宽样式契约（防继承全局 .fld-in 120px 过窄折行）
+    // 0. 宽屏/窄屏向导下拉框与输入框占满列宽及窄屏节头防竖排样式契约
     const ovCss = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     has(ovCss, ".grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;", "向导下拉框与输入框必须铺满列宽防 120px 折行");
+    has(ovCss, "#fleet-grab-drawer .ao-sec-hd { flex-wrap: wrap; }", "抽屉节头必须允许换行防止窄屏右侧按钮挤扁标题");
+    has(ovCss, "#fleet-grab-drawer .ao-sec-hd > b { white-space: nowrap; flex-shrink: 0; }", "抽屉节头标题必须 nowrap + flex-shrink:0 防止中文竖排折字");
     const SG = JSON.parse(JSON.stringify(J("overview_grab.json")));
     const calls = [];
     const gv = SG.fleet.ops.grab_view;
@@ -2937,10 +2939,20 @@ function registerFleetGrab(ctx) {
       calls.push([u, opt.method || "GET", body]);
       if (u === "fleet/grab.json") return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
       if (u === "fleet/grab/preview") {
+        const tgts = Array.isArray(body?.targets) && body.targets.length ? body.targets : [{pool: body?.target_pool || "pool-private", spec: body?.target_spec || ""}];
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
-          ok: true, template_source: "source_rebuild", template_ok: true,
+          ok: true, can_create: true, block_reason: null,
+          template_source: "source_clone", template_ok: true,
+          targets: tgts,
+          target_checks: tgts.map((t, i) => ({
+            tier: i + 1, pool: t.pool, spec: t.spec || "", resolved_spec: i === 0 ? null : "s3a",
+            resolved_spec_name: i === 0 ? null : "bak-1GPU", template_ok: true,
+            free_gpus: i === 0 ? 0 : 1, exhausted: i === 0,
+            quota: {ok: true, note: "公用池当前 4 卡，同类别扣旧 1 卡，净增后 4 卡"},
+            ok: i > 0, reasons: i === 0 ? ["当前满卡（空 0 卡）"] : [],
+          })),
           quota: {ok: true, note: "公用池当前 4 卡，同类别扣旧 1 卡，净增后 4 卡"},
-          risks: ["目标池 pool-private 当前满卡（空 0 卡），创建后将进入守候队列"],
+          risks: ["第 1 档 pool-private：当前满卡（空 0 卡）"],
         })};
       }
       if (u === "fleet/grab/create") {
@@ -2969,7 +2981,9 @@ function registerFleetGrab(ctx) {
     clean(scmHtml, "#1098 平台服务器页");
     has(scmHtml, 'id="fleet-grab-btn"', "工具栏应渲染自动抢卡入口");
     has(scmHtml, '<span class="ct bad">3</span>', "存在待处理异常任务时工具栏应显示红点计数");
-    has(scmHtml, "抢卡守候中 → pool-private", "srv-d 卡片应展示轻量守候状态标签");
+    has(scmHtml, "抢卡守候中 → pool-private 等2池", "多档守候任务在主机卡应显示紧凑「等2池」标签");
+    has(scmHtml, "#1 pool-private → #2 pool-backup", "多档主机卡 tooltip 应列出完整目标池优先级顺序");
+    has(scmHtml, "阶梯升级中 → pool-private", "由次优档自动续挂的服务器卡片应显示「阶梯升级中」标签");
     has(scmHtml, "抢卡待善后", "srv-h 卡片应展示待善后标签");
     has(scmHtml, 'data-drw="#/hosts/scm/grab/pool%3Apool-public"', "目标池满卡时仍应渲染挂自动抢卡快捷入口");
 
@@ -2990,10 +3004,18 @@ function registerFleetGrab(ctx) {
     ok(run(A, "(() => { const s0 = D.fleet.ops.grab_view.settings.default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = null; const v = grabCurSettings().default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = s0; return v === 0; })()"), "default_wait_h=null 必须映射为 0（无限）而非回退 48");
     const gDrw = drw(A, "#/hosts/scm/grab");
     clean(gDrw, "#1098 自动抢卡抽屉");
+    has(gDrw, 'class="grab-status-bar"', "抽屉顶部应渲染 1 行紧凑状态条");
+    has(gDrw, "巡检节奏设置（1–5 分钟 · 默认 48h）", "巡检参数表单应默认收进折叠摘要栏");
+    ok(!/<details[^>]*data-grabcfgfold[^>]*\bopen\b/.test(gDrw), "巡检节奏设置折叠区默认必须处于关闭状态");
     has(gDrw, "P0", "优先级 0 任务必须展示为 P0 而非 P50");
+    has(gDrw, "pool-backup", "守候队列应展示多档位备选池");
+    has(gDrw, "第1档 pool-private 满卡；第2档 pool-backup 配额满", "守候队列应展示逐档紧凑未命中原因");
     has(gDrw, "守候中"); has(gDrw, "待善后（双机并存）"); has(gDrw, "已熔断暂停"); has(gDrw, "待核对");
     has(gDrw, "双机并存待善后"); has(gDrw, "核对恢复"); has(gDrw, "复核后重试停止旧机"); has(gDrw, "确认已手工善后并关闭");
     has(gDrw, "恢复守候"); has(gDrw, "最近已完成 / 取消 / 到期记录（1 条）");
+    has(gDrw, "阶梯升级中", "由次优档自动续挂的队列任务应显示「阶梯升级中」徽标");
+    has(gDrw, "已自动续挂更高档位", "命中次优档的历史完成记录应展示已自动续挂更高档位及承接任务编号");
+    has(gDrw, "命中 #2", "多档历史完成记录应明确标注实际命中档位 #2");
 
     // 4. 善后二次确认弹窗（popConfirm）并提交 POST /fleet/grab/resolve
     run(A, 'grabAct("resolve-pop", {id: "g_clean1", action: "retry_stop_old", rev: "5"})');
@@ -3002,18 +3024,39 @@ function registerFleetGrab(ctx) {
     await run(A, 'grabAct("resolve", {id: "g_clean1", action: "retry_stop_old", rev: "5"})');
     ok(calls.some(([u, m, b]) => u === "fleet/grab/resolve" && m === "POST" && b?.id === "g_clean1" && b?.action === "retry_stop_old"), "应调用 POST /fleet/grab/resolve");
 
-    // 5. 创建向导（跨池迁移 + 优先级 0 + 强停默认关闭 + 模式切换保留源机 + 幂等 request_id）
+    // 5. 创建向导（多档位添加/调序/删档、GPU 胶囊与输入同容器、高级选项默认折叠+动态摘要、逐档预检、优先级 0 + 幂等 request_id）
     const wDrw = drw(A, "#/hosts/scm/grab/srv%3Asrv-g");
-    clean(wDrw, "#1098 跨池迁移创建向导");
+    clean(wDrw, "#1108 跨池迁移创建向导");
     has(wDrw, "允许强停这台机上正在跑的实验（已沟通 / 自用）");
+    has(wDrw, "高级选项（自动选规格 · 守候 48h · P50）", "低频高级选项默认折叠且回显当前摘要");
+    ok(!/<details[^>]*data-gwadv[^>]*\bopen\b/.test(wDrw), "高级选项折叠区默认必须处于关闭状态");
     ok(run(A, "GWIZ.force_ack === false"), "强停授权勾选框默认必须关闭");
-    run(A, 'grabAct("wiz-mode", {mode: "open"}); grabAct("wiz-mode", {mode: "migrate"});');
+    run(A, 'grabAct("wiz-mode", {mode: "open"})');
+    const openWizHtml = el(A, "drwp").innerHTML;
+    ok(/class="grab-gpu-fld"[\s\S]*id="gw-gpus"[\s\S]*data-grab="wiz-gpu"/.test(openWizHtml), "GPU 卡数快捷胶囊必须与输入框绑在同一个 .grab-gpu-fld 容器内");
+    run(A, 'grabAct("wiz-mode", {mode: "migrate"})');
     ok(run(A, 'GWIZ.mode === "migrate" && GWIZ.sid === "srv-g"'), "跨池迁移 → 空位补开 → 跨池迁移切换必须保留已选源机 srv-g");
-    run(A, 'GWIZ.priority = 0; GWIZ.target_pool = "pool-public"; render(false)');
-    has(el(A, "drwp").innerHTML, 'value="0"', "优先级输入框应保留 0");
+    // 添加备选池并调序（srv-g 在 pool-private，只能选 pool-public 与 pool-backup）
+    run(A, 'grabAct("wiz-tier-add")');
+    await new Promise(r => setTimeout(r, 0));
+    const multiHtml = el(A, "drwp").innerHTML;
+    has(multiHtml, "#1 优先", "多于 1 档时应显示 #1 优先序号");
+    has(multiHtml, "#2 备选", "多于 1 档时应显示 #2 备选序号");
+    has(multiHtml, "抢到次优档后自动继续等更优档", "多于 1 档时应显示默认开启的阶梯升级勾选");
+    ok(run(A, "GWIZ.continue_upgrade === true"), "多档位默认应开启 continue_upgrade");
+    has(multiHtml, "满卡（守候）", "逐档预检应简洁展示第 1 档满卡守候");
+    has(multiHtml, "可直接开", "逐档预检应简洁展示第 2 档有空可直接开");
+    ok(run(A, 'GWIZ.targets.length === 2 && GWIZ.targets.every(t => t.pool !== "pool-private")'), "备选池必须自动过滤迁移源机所在池且不重复");
+    const firstBefore = run(A, "GWIZ.targets[0].pool");
+    run(A, 'grabAct("wiz-tier-up", {idx: "1"})');
+    ok(run(A, `GWIZ.targets[1].pool === ${JSON.stringify(firstBefore)}`), "点击 ↑ 应上移备选池优先级");
+    run(A, 'GWIZ.priority = 0; render(false)');
+    const p0Html = el(A, "drwp").innerHTML;
+    has(p0Html, 'value="0"', "优先级输入框应保留 0");
+    has(p0Html, "高级选项（自动选规格 · 守候 48h · P0）", "改优先级后高级选项折叠摘要应动态回显 P0");
     await run(A, 'grabAct("wiz-submit")');
     const crCall = calls.find(([u]) => u === "fleet/grab/create");
-    ok(!!crCall && crCall[2].priority === 0 && crCall[2].mode === "migrate" && crCall[2].sid === "srv-g" && /^req_/.test(crCall[2].request_id), "创建请求应严格保留 priority=0 并携带幂等 request_id");
+    ok(!!crCall && crCall[2].priority === 0 && crCall[2].continue_upgrade === true && crCall[2].mode === "migrate" && crCall[2].sid === "srv-g" && Array.isArray(crCall[2].targets) && crCall[2].targets.length === 2 && /^req_/.test(crCall[2].request_id), "创建请求应携带 targets 数组、continue_upgrade=true、严格保留 priority=0 与幂等 request_id");
 
     // 5b. 离线预览态（!LIVE 或静态预览服务返回 HTTP 501）跳过实时预检，不报红字 HTTP 501
     const PV501 = mkCtx(ovSrc, SG, {hash: "#/hosts/scm/grab/srv%3Asrv-g", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
@@ -3082,6 +3125,35 @@ function registerFleetGrab(ctx) {
     respSettings = {min_min: 1, max_min: 5, default_wait_h: 168};
     await run(SyncCtx, "grabLoad(true)");
     ok(run(SyncCtx, "GWIZ.waitTouched === true && Number(GWIZ.wait_h) === 24"), "用户手工修改守候时长后异步加载绝不得覆盖");
+
+    // (4) 红队回归：未知余量显示「余量待查（创建后巡检核对）」不误标「可直接开」；空池过滤与异步回填不造空第 1 档
+    const unkHtml = run(A, `grabPreviewHtml({pv: {
+      ok: false, can_create: true, block_reason: null, template_ok: true,
+      target_checks: [{tier: 1, pool: "pool-public", spec: "", resolved_spec: null, template_ok: true,
+        free_gpus: null, unknown_free: true, exhausted: false, quota: {ok: true, note: "公用池当前 2 卡"},
+        ok: false, reasons: ["余量待查（创建后巡检核对）"]}],
+      quota: {ok: true, note: "公用池当前 2 卡"}, risks: [],
+    }})`);
+    has(unkHtml, "余量待查（创建后巡检核对）", "未知余量预检应明确提示余量待查");
+    ok(!unkHtml.includes("可直接开"), "未知余量绝不可误标可直接开");
+    const SBlank = JSON.parse(JSON.stringify(SG));
+    SBlank.fleet.ops.pools = {"": {id: "", specs: []}, "   ": {id: "", specs: []}};
+    SBlank.fleet.servers.forEach(x => { x.pool = ""; });
+    SBlank.fleet.mine.forEach(x => { x.pool = ""; });
+    delete SBlank.fleet.ops.grab_view;
+    const BlankCtx = mkCtx(ovSrc, SBlank, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+      if (String(u).includes("fleet/grab.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({})};
+    }});
+    const bTimers = [];
+    BlankCtx.setTimeout = fn => { bTimers.push(fn); return bTimers.length; };
+    drw(BlankCtx, "#/hosts/scm/grab/new");
+    ok(run(BlankCtx, "grabKnownPools().every(([p]) => p.trim().length > 0)"), "grabKnownPools 必须过滤空池名");
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool === ""'), "初始无池时向导保留待填第 1 档");
+    for (let step = 0; step < 10 && bTimers.length; step++) await bTimers.shift()();
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool !== ""'), "grabApplyView 异步回包后应自动回填空档位");
+    run(BlankCtx, 'GWIZ.targets = [{pool: "", spec: ""}]; grabAct("wiz-tier-add");');
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool !== ""'), "点击 + 添加备选池遇空档应优先补齐而非造空第 1 档");
 
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};

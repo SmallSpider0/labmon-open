@@ -186,7 +186,10 @@ function fPools() {
   if (!F) return [];
   const pp = F.quota?.private_pools || [], m = new Map();
   for (const x of [...F.servers, ...F.mine]) if (!m.has(x.pool || "")) m.set(x.pool || "", F.quota ? pp.includes(x.pool) : !x.public);
-  for (const [p, v] of Object.entries(fops().pools || {})) if (!m.has(p) && v?.known !== false) m.set(p, !!v.private);
+  for (const [p, v] of Object.entries(fops().pools || {})) {
+    const pn = String(p || "").trim();
+    if (pn && !m.has(pn) && v?.known !== false) m.set(pn, !!v.private);
+  }
   return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
 }
 const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});
@@ -1739,7 +1742,8 @@ function srvDrawer(id) {
   const grbInfo = !selfView ? grabTaskForSrv(x.id) : null;
   if (grbInfo) {
     const gst = GRAB_STATUS[grbInfo.status] || {label: grbInfo.status, cls: "b-mute"};
-    kv.push(["自动抢卡", `<span class="badge ${gst.cls}">${esc(gst.label)}</span> → ${esc(grbInfo.target_pool || "—")} · <a href="${DH.grab()}" data-drw="${DH.grab()}">查看任务 ${esc(grbInfo.id)}</a>`]);
+    const grt = grabRouteSummary(grbInfo);
+    kv.push(["自动抢卡", `<span class="badge ${gst.cls}">${esc(gst.label)}</span> → <span ${grt.tipText ? tip(grt.tipText) : ""}>${grt.html}</span> · <a href="${DH.grab()}" data-drw="${DH.grab()}">查看任务 ${esc(grbInfo.id)}</a>`]);
   }
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
