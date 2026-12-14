@@ -304,17 +304,25 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
             (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
 
 
-def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C) -> list[str]:
+def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None) -> list[str]:
     """渲染各项目页 HTML、snapshot.json 与 events.json，返回项目 id 列表。"""
+    from labmon import users as U
+
     ids = []
+    colors = snap.get("colors") or {}
     for p in snap.get("projects") or []:
         d = out / "p" / p["id"]
         d.mkdir(parents=True, exist_ok=True)
         ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
+        if not ps.get("project_color") and colors.get(p["id"]):
+            ps["project_color"] = colors[p["id"]]
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
         fill(d / "index.html")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
-        (d / "events.json").write_text(json.dumps(ev(), ensure_ascii=False), encoding="utf-8")
+        ev_data = ev()
+        if own_projs is not None:
+            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs)}
+        (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
         ids.append(p["id"])
     return ids
 
@@ -346,7 +354,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     for r in rows:
         cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
     (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
-    return _write_project_pages(out, snap, pj, ev, fill, C)
+    own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
+    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
 
 
 class Handler(SimpleHTTPRequestHandler):

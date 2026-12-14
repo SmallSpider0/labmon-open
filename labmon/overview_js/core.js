@@ -728,7 +728,7 @@ function topbar(r) {
   const upd = `<span class="sm mut nw" style="${stale ? "color:var(--bad);font-weight:600" : ""}" ${tip(`${ts(gen)} 更新。每分钟采集一次，页面每 15 秒取一次`)}><span class="dsk">${tsMD(gen)} </span>${tsHM(gen)}<span class="dsk"> 更新</span>${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   if (r.kind === "p") {
     const writable = canWrite(r.id), busy = BUSY || fs?.busy;
-    return `<div class="project-title">${crumbHtml([{label: "总览", href: "#/"}])}<h1 ${tip(title)}>${esc(title)}</h1></div>
+    return `<div class="project-title">${crumbHtml([{label: "总览", href: "#/"}])}${projectColorDot(D.colors?.[r.id])}<h1 ${tip(title)}>${esc(title)}</h1></div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">立即采集</span></button>` : ""}
         ${LIVE ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="管理" ${tip("这个项目登记在哪几台主机、调度与配置")}>${icon("gear")}<span class="dsk">管理</span></button>` : ""}</div>

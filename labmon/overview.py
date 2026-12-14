@@ -27,7 +27,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -52,7 +52,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1246,6 +1246,34 @@ def worker_slow(e: Mapping[str, Any]) -> bool:
             and not e.get("status_error") and not e.get("lan_off"))
 
 
+def _active_color_list(colors: Mapping[str, str], active_ids: Iterable[str], exclude: str | None = None) -> list[str]:
+    """返回当前活跃项目已占用的非灰颜色列表（保留重复计数，供 pick_color 按活跃频次避撞色）。"""
+    out: list[str] = []
+    for pid in active_ids:
+        if pid == exclude:
+            continue
+        c = colors.get(pid)
+        if c and not is_legacy_gray(c):
+            out.append(c)
+    return out
+
+
+def _sync_project_colors(colors: dict[str, str], projects: list[dict]) -> list[str]:
+    """同步项目顶层自定义主色、迁出历史旧中性灰，并为当前活跃项目避撞色分配颜色。返回活跃项目 ID 列表。"""
+    active_ids = [p["id"] for p in projects if p.get("id")]
+    for p in projects:
+        pid, col = p.get("id"), p.get("color")
+        if pid and isinstance(col, str) and col and not is_legacy_gray(col):
+            colors[pid] = col
+    for pid in active_ids:
+        if pid not in colors or is_legacy_gray(colors.get(pid)):
+            pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
+    for pid in list(colors):
+        if is_legacy_gray(colors.get(pid)):
+            pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
+    return active_ids
+
+
 def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict], prog: dict, colors: dict, t: float) -> None:
     """按 worker 状态补页面要的：状态新旧（按主机自己的时钟）、任务链到项目页与配色、运行中任务的进度、资源曲线、本地盘开机以来的新写入（lw）。"""
     st = e.get("status")
@@ -1260,10 +1288,11 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
     e["worker_up"] = e["age"] < STALE_S
     e["worker_slow"] = worker_slow(e)
     ids = {p["id"] for p in projects}
+    active_ids = [p["id"] for p in projects if p.get("id")]
     for j in st["running"] + st["external"] + st["waiting"] + (e.get("done") or []):
         if j.get("project"):                  # worker 写的项目 id（就是看板的）：看板上有这个项目就链到项目页
             j["link"] = j["project"] if j["project"] in ids else None
-            pick_color(colors, j["project"])
+            pick_color(colors, j["project"], active=_active_color_list(colors, active_ids, exclude=j["project"]))
     # 等待/排队条目的状态短码与所需卡数统一由唯一实现 worker.pure.wait_state / waiting_gpu_n 在服务端补齐（#859），前端不做平行推断
     for w in st["waiting"]:
         if isinstance(w, dict):
@@ -1279,7 +1308,7 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
             j["prog"] = {k: v for k, v in pj.items() if k != "id"}
     sg = st.get("storage") or {}
     for p in list((sg.get("projects") or {}).values()) + list(sg.get("local") or {}):
-        pick_color(colors, p)
+        pick_color(colors, p, active=_active_color_list(colors, active_ids, exclude=p))
     if st.get("info") and not e.get("lan_off"):   # 离线时沿用的旧状态不写进曲线，也不出平均利用率
         # worker 不在（状态过期，与 worker_up 同一门槛）：状态里的平均值是停机前的，不记进曲线、不出 busy（页面与 gpu_idle 退回探针此刻值，#54 审查）
         rows = _series(h, st if e["worker_up"] else dict(st, gpu_busy={}), t)
@@ -1530,6 +1559,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)
     colors = load_json(sd / "colors.json", {})
+    active_ids = _sync_project_colors(colors, projects)
     # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
     sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
     old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
@@ -1546,8 +1576,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t)
         _annotate(e, h, projects, prog, colors, t)
         hosts.append(e)
-    for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（以前灰色，与“labmon 之外”分不开）
-        pick_color(colors, p["id"])
+    for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（按活跃已用色避撞色）
+        pick_color(colors, p["id"], active=_active_color_list(colors, active_ids, exclude=p["id"]))
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
     save_json(sd / "colors.json", colors)

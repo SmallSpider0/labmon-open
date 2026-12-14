@@ -146,7 +146,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
@@ -773,6 +773,7 @@ class Overview(_Collector):
         for p in self.projects:
             s = p.snapshot() or {}
             out.append({"id": p.id, "title": s.get("title") or p.cfg.get("title") or p.id,
+                        "color": p.cfg.get("color"),
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
                         # 给用户的告警（C.user_alerts：只给实验会话的不算，#142）；工作台总览列出、算进告警数，连不上工作台自己报，不重复
                         "alerts": len(C.user_alerts(s.get("alerts", []))),
@@ -797,7 +798,7 @@ class Overview(_Collector):
                         "ungrouped": sum(1 for j in s.get("jobs", []) if not j.get("hold") and not j.get("group")),
                         # 项目页收起的只在登记里有的车道（跑完/休眠/已归还/已摘登记/空清单，collect._quiet）：管理抽屉的逐条清单不列（#121、#164）
                         "quiet": s.get("quiet") or [],
-                        "cfg": self.cfg_info(p),
+                        "cfg": self.cfg_info(p, snap=s, glob=glob),
                         # 项目可用算力范围（#357）：唯一三层求值摘要，项目抽屉「主机与队列」上半区展示与校验用
                         "compute": PJ.compute_view(p.id),
                         # 能不能归档（null 能，否则一句原因）：项目「管理」抽屉的「归档」节照它置灰与写原因（#97）
@@ -805,15 +806,20 @@ class Overview(_Collector):
         return out
 
     @staticmethod
-    def cfg_info(p: Project) -> dict:
+    def cfg_info(p: Project, snap: dict | None = None, glob: dict | None = None) -> dict:
         """项目配置的摘要（项目「管理」抽屉的「项目配置」节）：看板上那份配置的路径（登记目录里，#161）、输出目录、标题、采集与刷新间隔、车道收起时长、计划项、里程碑、告警阈值。
         页面上能改的那几项经 POST /project/config 写回看板上的 monitor.toml（#122，projects.set_config）；推上来的下一轮自动重读（Project._reload），实验会话的 labmon wait 拉回项目目录。
         interval_fixed：服务启动参数定了采集间隔，monitor.toml 里的不生效。spec：能改的项的说法、单位、范围、缺省（config.cfg_spec，页面按它画档位、当场校验，#133）。
         stale：数据过期的实际门槛（config.stale_limit）：s 按已保存的配置算好的秒数，runs、pad 是它的系数（草稿改了采集间隔或这项时页面拿它们当场套），iv 是它用的采集间隔（monitor.toml 的，#141）。"""
         c = p.cfg
+        s = (p.snapshot() or {}) if snap is None else snap
+        g_snap = snapshot() if glob is None else glob
+        pcol = effective_project_color(c, (g_snap or {}).get("colors"), snap=s)
+        total_groups = group_count(c, s)
+        groups = [{"id": g.get("id"), "label": g.get("label"), "color": effective_group_color(g, total_groups, pcol)[0]} for g in c.get("groups", [])]
         return {"path": p.cfg_path, "out_dir": str(p.out), "title": c.get("title"), "interval": p.interval, "interval_fixed": bool(p.interval_arg), "spec": cfg_spec(),
                 "refresh": c.get("refresh"), "hide_done_hours": c.get("hide_done_hours"),
-                "groups": [{"id": g.get("id"), "label": g.get("label"), "color": g.get("color")} for g in c.get("groups", [])], "auto_groups": c.get("auto_groups"),
+                "groups": groups, "auto_groups": c.get("auto_groups"),
                 "markers": [{"date": m.get("date"), "label": m.get("label"), "ts": m.get("ts")} for m in c.get("markers", [])],   # ts：load 解析好的时刻，页面换成日期框的值（#136）
                 "alerts": {k: (c.get("alerts") or {}).get(k) for k in ALERT_KEYS},
                 "stale": {"s": stale_limit(c["interval"], c["alerts"]["stale_min"]), "runs": STALE_RUNS, "pad": STALE_PAD_S, "iv": c["interval"]}}
@@ -3933,7 +3939,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": f"看板服务里没有项目 {pid}"})
                 if not isinstance(body.get("set"), dict):
                     return self._json(400, {"error": "没说要改什么"})
-                said = PJ.set_config(pid, body["set"], check_owner=self.guard)
+                s = p.snapshot() or {}
+                glob = snapshot()
+                pcol = effective_project_color(p.cfg, (glob or {}).get("colors"), snap=s)
+                said = PJ.set_config(pid, body["set"], check_owner=self.guard, project_color=pcol, total_groups=group_count(p.cfg, s))
                 if not said:
                     return self._json(200, {"msg": "没有改动"})
                 p._reload()

@@ -67,8 +67,14 @@ if TYPE_CHECKING:
         code: str
         why: str
 
-# 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
-PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
+# 计划项（分组）、项目、共享盘上各人的配色顺序（12 色纯彩，中性灰保留给他人占用/外部任务）；配置里写 color 可覆盖
+PALETTE = [
+    "#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922",
+    "#0F9D9A", "#9B5DE5", "#2563EB", "#C89B14", "#E05A6D",
+]
+LEGACY_GRAY_COLOR = "#888780"  # 可删（2027-06-01 后可删）：旧 8 色调色板第 8 色中性灰，用于读取历史 colors.json 时自动迁出
+COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
+GRAY_CHROMA_MIN = 28           # RGB 极差（max - min）低于此值判为低饱和中性灰，保留给他人占用/外部任务
 PORT = 8765                    # 看板服务的缺省端口（labmon serve / service install --port）
 POOL_LABEL = "算力池"
 DOMAIN_LABEL = "同盘共享清单"   # 域 domain（#671 B4）在登记视图、项目页上的名字：同一共享盘上这个项目能用的几台一起逐行领
@@ -81,13 +87,89 @@ DISK_WARN_GB = 20                                  # 独立主机本地盘预警
 DISK_STOP_GB = 10                                  # 独立主机本地盘准入停止线（GiB，0 关闭）
 
 
-def pick_color(colors: dict[str, str], key: str, taken: Iterable[str] = ()) -> str:
-    """给 key 定一个颜色并记进 colors（调用方存盘），以后不随排序变：先挑调色板里还没人用的，用完了按个数轮。"""
-    if key not in colors:
-        used = set(colors.values()) | set(taken)
-        free = [c for c in PALETTE if c not in used]
-        colors[key] = free[0] if free else PALETTE[len(colors) % len(PALETTE)]
+def is_legacy_gray(val: object) -> bool:
+    """判断颜色值是否为历史旧中性灰（#888780，大小写不敏感）。"""
+    return isinstance(val, str) and val.strip().upper() == LEGACY_GRAY_COLOR
+
+
+def validate_project_color(val: object, field: str = "color") -> str:
+    """校验项目顶层主色（monitor.toml 的 color）：须为合法 6 位 #RRGGBB 且非低饱和中性灰（中性灰保留给他人占用/外部任务）。"""
+    s = str(val).strip() if isinstance(val, str) else ""
+    if not COLOR_RE.fullmatch(s):
+        raise ConfigError(f"项目颜色要写成 #rrggbb：{val!r}", field)
+    r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+    if max(r, g, b) - min(r, g, b) < GRAY_CHROMA_MIN:
+        raise ConfigError(f"项目颜色 {s} 过于接近中性灰（中性灰保留给他人占用/外部任务），请改用饱和彩色", field)
+    return s.upper()
+
+
+def pick_color(
+    colors: dict[str, str],
+    key: str,
+    taken: Iterable[str] = (),
+    active: Iterable[str] | Mapping[str, int] | None = None,
+) -> str:
+    """给 key 定一个颜色并记进 colors（调用方存盘），以后不随排序变：
+    - 若原色为历史旧中性灰（LEGACY_GRAY_COLOR），视为待重分自动迁出灰色；
+    - 优先挑 PALETTE 中既不在 colors 也不在 taken 中的未用色；
+    - 12 色均已用过时，优先挑 active（活跃项目已用色计数/集合）中出现次数最少的纯彩色（同次数按 PALETTE 顺序稳定选择）。"""
+    cur = colors.get(key)
+    if cur and not is_legacy_gray(cur):
+        return cur
+    used = {str(v).upper() for k, v in colors.items() if k != key and v and not is_legacy_gray(v)}
+    used |= {str(c).upper() for c in taken if c and not is_legacy_gray(c)}
+    free = [c for c in PALETTE if c.upper() not in used]
+    if free:
+        colors[key] = free[0]
+        return colors[key]
+    counts: dict[str, int] = {}
+    if active is not None:
+        if isinstance(active, Mapping):
+            counts = {str(k).upper(): int(v) for k, v in active.items() if k and not is_legacy_gray(k)}
+        else:
+            for c in active:
+                if c and not is_legacy_gray(c):
+                    cu = str(c).upper()
+                    counts[cu] = counts.get(cu, 0) + 1
+    else:
+        for k, v in colors.items():
+            if k != key and v and not is_legacy_gray(v):
+                vu = str(v).upper()
+                counts[vu] = counts.get(vu, 0) + 1
+    colors[key] = min(PALETTE, key=lambda c: counts.get(c.upper(), 0))
     return colors[key]
+
+
+def effective_project_color(
+    cfg: Mapping[str, Any],
+    glob_colors: Mapping[str, Any] | None = None,
+    snap: Mapping[str, Any] | None = None,
+) -> str | None:
+    """计算项目的有效全站主色：优先 monitor.toml 顶层 color，其次全局 colors 映射，最后回退项目快照的 project_color（均过滤历史旧灰）。"""
+    for cand in (cfg.get("color"), (glob_colors or {}).get(cfg.get("id", "")), (snap or {}).get("project_color")):
+        if isinstance(cand, str) and cand and not is_legacy_gray(cand):
+            return cand
+    return None
+
+
+def group_count(cfg: Mapping[str, Any], snap: Mapping[str, Any] | None = None) -> int:
+    """计算项目的全部计划项数（monitor.toml 写明组 + 快照里尚未写入配置的自动归组），供单组继承主色唯一判定。"""
+    cfg_groups = cfg.get("groups") or []
+    cfg_ids = {g.get("id") for g in cfg_groups}
+    extra_auto = sum(1 for g in (snap or {}).get("groups") or [] if g.get("auto") and g.get("id") not in cfg_ids)
+    return len(cfg_groups) + extra_auto
+
+
+def effective_group_color(
+    g: Mapping[str, Any],
+    total_groups: int,
+    project_color: str | None = None,
+) -> tuple[str, bool]:
+    """计算计划项的有效显示色与是否沿用了项目主色（(color, inherited)）。
+    仅当项目全部计划项（写明组 + 自动组）合计只有 1 个、且该组为自动组或未在 monitor.toml 显式写 color（_color_default）
+    且存在有效 project_color 时，沿用项目主色；否则返回组自身 color。"""
+    inherited = bool(project_color) and total_groups == 1 and bool(g.get("auto") or g.get("_color_default"))
+    return (str(project_color) if inherited else str(g["color"])), inherited
 
 
 def fmt_time(t: float, year: bool = False, sec: bool = False, date: bool = True) -> str:
@@ -2526,7 +2608,6 @@ def stale_limit(interval: float, stale_min: float) -> float:
     「项目配置」那一行的说法都按它（项目快照的 thresholds.stale_s、serve.cfg_info 的 stale）；interval 取 monitor.toml 的。"""
     return max(STALE_RUNS * interval, stale_min * 60) + STALE_PAD_S
 TITLE_MAX, LABEL_MAX = 60, 40          # 标题、计划项与里程碑名字的最多字数
-COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
 # 自动归组（auto_groups）：不属于任何 [[groups]] 的任务按名字前缀（第一个 _ 或 - 及之前，如 x5_）成组，组 id 就是这个前缀。
 # collect._group_of 按它归组；set_project 把自动组写成 [[groups]] 时按它认 id（#150）
 
@@ -2599,7 +2680,15 @@ def _move_groups(lines: list[str], order: list[str], colors: dict) -> list[str]:
 
 
 @_hosts_edit
-def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dict | None = None) -> list[str]:
+def set_project(
+    path: str | Path,
+    changes: dict,
+    why: str | None = None,
+    ev: dict | None = None,
+    *,
+    project_color: str | None = None,
+    total_groups: int | None = None,
+) -> list[str]:
     """页面上改项目的 monitor.toml（#122）：只改相关的行、保留注释，改完按 load 整套校验再原子写入，记一条配置改动。
     changes 可有 PROJ_KEYS 里的顶层键、alerts {ALERT_KEYS 里的}、groups [{id, label, color（可选，#rrggbb）}]（按新顺序；带 auto: true 与 color 的是自动归出的组，
     写成新的 [[groups]]：id 与 prefix 都是它的前缀，#150）、markers [{date, label}]（整组换掉）。
@@ -2647,6 +2736,8 @@ def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dic
     if "groups" in changes:
         gs = [(str(g.get("id")), str(g.get("label") or "").strip(), g.get("color"), bool(g.get("auto"))) for g in changes["groups"] or []]
         now, add = {g["id"]: g for g in cfg["groups"]}, []
+        pcol = effective_project_color(cfg, {cfg["id"]: project_color} if project_color else None)
+        ntotal = len(cfg["groups"]) if total_groups is None else total_groups
         for gid, label, color, auto in gs:
             if not label or len(label) > LABEL_MAX:
                 raise ConfigError(f"计划项的名字不能空，最多 {LABEL_MAX} 个字", "groups")
@@ -2661,8 +2752,9 @@ def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dic
                 continue
             if gid not in now:
                 raise ConfigError(f"monitor.toml 里没有计划项 {gid}（刚被改过？刷新页面再试）", "groups")
+            eff_old, _ = effective_group_color(now[gid], ntotal, pcol)
             kv = {"label": label} if label != now[gid]["label"] else {}
-            if color is not None and str(color).lower() != str(now[gid]["color"]).lower():
+            if color is not None and str(color).lower() != eff_old.lower():
                 kv["color"] = str(color)
             if kv:
                 s, end, _ = next(b for b in _blocks(lines, "[[groups]]") if b[2] == gid)
@@ -2670,7 +2762,7 @@ def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dic
                 if "label" in kv:
                     said.append(f"计划项 {gid} 改名 {now[gid]['label']} → {label}")
                 if "color" in kv:
-                    said.append(f"计划项 {label} 换色 {now[gid]['color']} → {kv['color']}")
+                    said.append(f"计划项 {label} 换色 {eff_old} → {kv['color']}")
         order = [gid for gid, _, _, _ in gs]
         # [[groups]] 的先后也是归组匹配的先后：写明组要是用 prefix、又以新组的前缀开头，新组排在它前面就会抢走它的任务（match 的判断不了，同写明组之间换顺序）
         pos = {gid: i for i, gid in enumerate(order)}
@@ -2682,7 +2774,7 @@ def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dic
             lines = _append_blocks(lines, "[[groups]]", add)
             said += [f"自动归出的计划项 {a['label']} 写成 [[groups]]（prefix = {a['prefix']}，颜色 {a['color']}）" for a in add]
         if order != [g["id"] for g in cfg["groups"]] + [a["id"] for a in add]:
-            lines = _move_groups(lines, order, {g["id"]: g["color"] for g in cfg["groups"]})
+            lines = _move_groups(lines, order, {g["id"]: effective_group_color(g, ntotal, pcol)[0] for g in cfg["groups"]})
             said.append("计划项顺序改成 " + "、".join(label for _, label, _, _ in gs))
     if "markers" in changes:
         ms = []
@@ -2914,6 +3006,10 @@ def load(path: str | Path, text: str | None = None, files: Path | None = None, o
     _resolve_hosts(cfg, owner=owner)
     for k in ("title", "interval", "refresh", "hide_done_hours", "auto_groups"):   # 缺省值都在 PROJ_KEYS、ALERT_KEYS（页面经 cfg_info 的 spec 取同一份）
         cfg.setdefault(k, PROJ_KEYS[k][4])
+    if "color" in cfg and cfg["color"] is not None:
+        cfg["color"] = validate_project_color(cfg["color"], "color")
+    else:
+        cfg.pop("color", None)
     cfg["ignored"] = [k for k in ("out_dir", "local") if k in cfg]
     cfg.pop("out_dir", None)
     cfg.pop("local", None)
@@ -2936,7 +3032,9 @@ def load(path: str | Path, text: str | None = None, files: Path | None = None, o
         if "id" not in g or not ("prefix" in g or "match" in g):
             raise ConfigError("[[groups]] 需要 id，以及 prefix 或 match（正则）之一")
         g.setdefault("label", g["id"])
-        g.setdefault("color", PALETTE[i % len(PALETTE)])
+        if not g.get("color"):
+            g["_color_default"] = True
+            g["color"] = PALETTE[i % len(PALETTE)]
         dw = g.get("done_when")
         if dw:
             if "file" not in dw or "pattern" not in dw:

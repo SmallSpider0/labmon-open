@@ -763,8 +763,8 @@ def project() -> dict:
               {"id": "probe_", "label": "probe_*", "color": "#D85A30", "status": "有失败", "auto": True, "done_when": None, "total": 2, "done": 0, "failed": 1, "running": 0, "queued": 1, "ratios": [], "eta_ts": None},
               {"id": "eval_", "label": "评估", "color": "#1D9E75", "status": "跑完待汇总", "auto": False, "done_when": {"file": "PLAN.md", "pattern": r"\[x\] 评估"}, "total": 2, "done": 1, "failed": 0, "running": 0, "queued": 1,
                "ratios": [{"cls": "alpha_eval", "k": 0.67, "src": "同类近 1 次 实际/估时 ×0.67", "open": False}], "eta_ts": None},
-              {"id": "old_", "label": "old_*", "color": "#888780", "status": "完成", "auto": True, "done_when": None, "total": 3, "done": 3, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None}]
-    return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "generated": NOW, "refresh": 60, "interval": 120,
+              {"id": "old_", "label": "old_*", "color": "#0F9D9A", "status": "完成", "auto": True, "done_when": None, "total": 3, "done": 3, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None}]
+    return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "project_color": "#7F77DD", "generated": NOW, "refresh": 60, "interval": 120,
             "hosts": hosts, "lanes": lanes, "jobs": jobs, "groups": groups,
             # 告警给谁看（collect.alert 的 to，#142）：失败、空转、调 par 提示只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
             "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请执行 labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9"},
@@ -1063,7 +1063,7 @@ def project_deps() -> dict:
     return d
 
 
-MANY_COLORS = ["#7F77DD", "#1D9E75", "#D85A30", "#D4537E", "#BA7517", "#639922", "#378ADD", "#888780"]
+MANY_COLORS = ["#7F77DD", "#1D9E75", "#D85A30", "#D4537E", "#BA7517", "#639922", "#378ADD", "#0F9D9A", "#9B5DE5", "#2563EB", "#C89B14", "#E05A6D"]
 
 
 def project_many() -> dict:
@@ -1430,7 +1430,7 @@ def project_ephemeral() -> dict:
 
 
 SCALE_PROJ = [f"proj-{c}" for c in "abcdefgh"]
-SCALE_COLORS = ["#7F77DD", "#D85A30", "#1D9E75", "#378ADD", "#BA7517", "#D4537E", "#639922", "#888780"]
+SCALE_COLORS = ["#7F77DD", "#D85A30", "#1D9E75", "#378ADD", "#BA7517", "#D4537E", "#639922", "#0F9D9A"]
 
 
 def _scale_runs(rnd, t_from: float, t_to: float, lo: float = 0.5, hi: float = 4.0) -> list[tuple[float, float, str]]:

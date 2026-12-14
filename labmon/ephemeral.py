@@ -2314,6 +2314,7 @@ def overview_hosts(
     from . import overview as O
 
     proj_ids = {p["id"] for p in projects}
+    active_ids = [p["id"] for p in projects if p.get("id")]
     out: list[dict] = []
     ended: list[dict] = []
     sd = state_dir()
@@ -2323,10 +2324,10 @@ def overview_hosts(
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
             if t - down_t < limit:
-                pick_color(colors, pid)
+                pick_color(colors, pid, active=O._active_color_list(colors, active_ids, exclude=pid))
                 ended.append(dict(_ended_entry(rec, proj_ids)))
             continue
-        pick_color(colors, pid)
+        pick_color(colors, pid, active=O._active_color_list(colors, active_ids, exclude=pid))
         started_at = rec.get("started_at") or rec.get("first_seen")
         eff_phase = effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until"))
         want_stop = bool(rec.get("want_stop"))
