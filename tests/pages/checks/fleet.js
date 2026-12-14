@@ -1992,6 +1992,22 @@ module.exports = function register(ctx) {
     await run(A, `poolAct("save", {})`);
     const req2 = run(A, "POSTED[0]");
     ok(req2 && JSON.stringify(req2[1].member_weights) === "{}", "恢复均分保存应提交空对象 {}：" + JSON.stringify(req2));
+    // P2 回归：1) members 含已升管理员账号时按小写唯一去重，不重复渲染「账号不存在」与两份权重控件；2) 高级设置 advDirty 与共享 poolUrpError 校验自动展开
+    page(A, "#/pool/edit/shared");
+    await new Promise(r => setTimeout(r, 0));
+    const p2Html = run(A, `(() => {
+      PM.form.members.add("boss");
+      PM.form.weightAdmins.add("boss");
+      return poolDrawer("shared");
+    })()`);
+    ok(!p2Html.includes("账号不存在"), "已升管理员的成员不应作为账号不存在重复出现在普通成员列表");
+    ok((p2Html.match(/data-pl="pwe" data-v="boss"/g) || []).length === 1, "已升管理员的成员只能渲染 1 份权重控件");
+    ok(!p2Html.includes('data-plfold="adv" open'), "高级设置未改且无错时应默认折叠");
+    run(A, `poolAct("autorenew", {v: "0"})`);
+    has(el(A, "drwp").innerHTML, 'data-plfold="adv" open', "修改池优雅自动续租后高级设置应因 advDirty 自动展开");
+    run(A, `poolAct("autorenew", {v: "auto"}); poolInput({dataset: {plf: "user_root_prefix"}, value: "rel/path"}, "change")`);
+    has(el(A, "drwp").innerHTML, 'data-plfold="adv" open', "目录围栏校验报错时高级设置应保持展开");
+    has(el(A, "drwp").innerHTML, "成员项目目录围栏须为绝对路径", "共享 poolUrpError 校验文案应显示在底栏");
 
     // 4. 调度卡加权应得份额：管理员多用户按 pw / totW 计算；普通用户按后端纯匿名 people_w 分母计算
     const SW = JSON.parse(JSON.stringify(OV));

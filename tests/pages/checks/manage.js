@@ -95,16 +95,23 @@ module.exports = function register(ctx) {
     has(sc, 'data-cfsel="hide_done_hours" data-p="proj-a"', "收起已完改用常用档下拉框");
     ok(/<option value="120" selected>[^<]*（缺省）<\/option>/.test(sc), "现值那档该选中且缺省那档标出");
     has(sc, '<option value="30">'); has(sc, '<option value="168">'); has(sc, '<option value="__custom__">自定义…</option>'); has(sc, 'class="rhy"');
-    // 选自定义档时才按需露出数字输入框，范围与步长取 cfg.spec
-    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "__custom__"})`);
-    const scCus = cfSec(drw(O, "#/p/proj-a/manage"));
-    has(scCus, 'data-cf="interval" data-p="proj-a" value="120" min="30" max="3600" step="1"', "切自定义后露出数字输入框");
-    run(O, `delete CF_CUSTOM["proj-a:interval"]`);
+    // 选自定义档时即使原 <select> 持焦点也会先失焦立即重绘露出数字输入框，范围与步长取 cfg.spec（P1 回归）
+    run(O, `(() => {
+      const sel = {tagName: "SELECT", dataset: {cfsel: "interval", p: "proj-a"}, value: "__custom__",
+        closest(q) { return /select/.test(q) ? this : null; },
+        blur() { document.activeElement = document.body; }};
+      document.activeElement = sel;
+      cfgSelChange(sel);
+    })()`);
+    ok(run(O, "document.activeElement === document.body && PENDING === false"), "选自定义前应主动失焦原 <select> 且不得被 selecting() 拦截重绘");
+    const scCus = cfSec(run(O, 'document.getElementById("drwp").innerHTML'));
+    has(scCus, 'data-cf="interval" data-p="proj-a" value="120" min="30" max="3600" step="1"', "切自定义后立即露出数字输入框");
+    run(O, `CF_CUSTOM.delete("proj-a:interval")`);
     // 取值范围、缺省取 cfg.spec（config.cfg_spec），页面不另抄一份
     run(O, "D.projects[0].cfg.spec.interval.lo = 45; D.projects[0].cfg.spec.interval.dft = 60");
     run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "__custom__"})`);
     const s2 = cfSec(drw(O, "#/p/proj-a/manage")); has(s2, 'value="120" min="45" max="3600"'); ok(/<option value="60">[^<]*（缺省）<\/option>/.test(s2), "缺省档没跟着 spec");
-    run(O, `delete CF_CUSTOM["proj-a:interval"]; D.projects[0].cfg.spec.interval.lo = 30; D.projects[0].cfg.spec.interval.dft = 120`);
+    run(O, `CF_CUSTOM.delete("proj-a:interval"); D.projects[0].cfg.spec.interval.lo = 30; D.projects[0].cfg.spec.interval.dft = 120`);
     // #396：移除暴露宿主机路径的 .idg 卡片与 monitor.toml 路径复制框，保留简洁说明（项目 id 已在抽屉副标题展示）
     ok(!sc.includes('class="idg"'), "项目配置顶部不应再渲染暴露宿主机路径的 .idg 卡片");
     ok(!sc.includes("/Users/me/.local/state/labmon/projects/proj-a/monitor.toml"), "项目配置不应暴露宿主机配置路径");
@@ -139,7 +146,7 @@ module.exports = function register(ctx) {
     run(O, "D.projects[0].cfg.stale.s = 999");                        // 没改草稿时直接用后端算好的
     has(al("proj-a"), "实际按 17 分钟"); run(O, "D.projects[0].cfg.stale.s = 420");
     cfIn(O, "a:stale_min", "10"); has(al("proj-a"), "实际按 11 分钟：填的 10 分钟加 1 分钟");
-    run(O, `cfgAct("set:interval:300", "proj-a")`); has(al("proj-a"), "实际按 16 分钟：至少等 3 次采集（每 5 分钟）加 1 分钟，填的 10 分钟不起作用");
+    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"})`); has(al("proj-a"), "实际按 16 分钟：至少等 3 次采集（每 5 分钟）加 1 分钟，填的 10 分钟不起作用");
     cfIn(O, "a:stale_min", "1", "proj-b"); has(al("proj-b"), "实际按 4 分钟：至少等 3 次采集（每 1 分钟）");
     run(O, "CFE = Object.create(null)");
   });
@@ -151,7 +158,7 @@ module.exports = function register(ctx) {
     ok(!cfSec(drw(O, "#/p/proj-b/manage")).includes("改了 <b>"), "草稿按项目各存一份");
     run(O, `cfgAct("undo:title", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage"));
     has(f, 'data-cf="title" data-p="proj-a" value="Alpha 实验"'); ok(!run(O, '"proj-a" in CFE'), "还原后没改动了，草稿该丢掉");
-    run(O, `cfgAct("set:interval:300", "proj-a")`); cfIn(O, "a:gpu_idle_min", "30"); cfIn(O, "g:1", "消融 B"); cfIn(O, "gc:0", "#112233", "proj-a", "change");
+    run(O, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"})`); cfIn(O, "a:gpu_idle_min", "30"); cfIn(O, "g:1", "消融 B"); cfIn(O, "gc:0", "#112233", "proj-a", "change");
     cfIn(O, "md:0", "2026-11-08"); run(O, `cfgInput({dataset: {cf: "auto_groups", p: "proj-a"}, checked: false}, "change")`);
     run(O, `cfgAct("down:0", "proj-a"); cfgAct("mdel:1", "proj-a"); cfgAct("madd", "proj-a")`); cfIn(O, "md:1", "2026-12-01"); cfIn(O, "mt:1", "18:30"); cfIn(O, "ml:1", "答辩");
     f = cfSec(drw(O, "#/p/proj-a/manage"));
@@ -316,7 +323,7 @@ module.exports = function register(ctx) {
     run(F, "render(true)"); const fh = cfSec(run(F, 'document.getElementById("drwp").innerHTML'));
     const ins = [...fh.matchAll(/<input [^>]*data-cf="[^"]*"[^>]*>/g)].map(m => m[0]); ok(ins.length > 10 && ins.every(x => / disabled>$/.test(x)), "离线页的控件该全置灰：" + ins.find(x => !/ disabled>$/.test(x)));
     has(fh, "只读：离线页面不能保存修改，请在看板服务中调整"); ok(!fh.includes("保存配置"));
-    run(F, `cfgAct("set:interval:300", "proj-a"); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
+    run(F, `cfgSelChange({dataset: {cfsel: "interval", p: "proj-a"}, value: "300"}); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
   });
   t("manage", "调度（可改，与调度卡同一套按钮与同一个「已用 / 应得」条 shareBar）；没有配置、调度数据时各有说明", () => {
     const a = drw(O, "#/p/proj-a/manage"), sa = a.slice(a.indexOf("<b>调度</b>"), a.indexOf("<b>项目配置</b>"));

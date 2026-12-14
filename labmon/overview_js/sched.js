@@ -1391,6 +1391,7 @@ function poolFillForm(st, p) {
     promAck: false,
   };
   st.origHosts = new Set(hs);
+  st.origAdv = {auto_renew: st.form.auto_renew, user_root_prefix: st.form.user_root_prefix};
 }
 function poolSelectedGpus(st) {
   const optMap = new Map((st.opts?.hosts || []).map(h => [h.id, h]));
@@ -1473,6 +1474,11 @@ async function poolLoadOpts(st, quiet = false) {
   }
   if (PM === st && st.visit === visit) { st.loading = false; render(false); }
 }
+function poolUrpError(raw) {
+  const urp = String(raw || "").trim();
+  return urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))
+    ? "成员项目目录围栏须为绝对路径，且不能含 .. 或换行" : "";
+}
 function poolValidation(st) {
   const f = st.form, pid = f.id.trim();
   if (st.isNew) {
@@ -1483,10 +1489,8 @@ function poolValidation(st) {
     if ((st.opts?.hosts || []).some(h => h.id === pid)) return `池 ID 不能与主机 ${pid} 重名`;
   }
   if (f.label.trim().length > 40) return "显示名称最多 40 个字";
-  const urp = (f.user_root_prefix || "").trim();
-  if (urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))) {
-    return "成员项目目录围栏须为绝对路径，且不能含 .. 或换行";
-  }
+  const urpErr = poolUrpError(f.user_root_prefix);
+  if (urpErr) return urpErr;
   if (!f.hosts.size) return "至少选择一台同 worker_home 的常驻集群主机";
   return "";
 }
@@ -1513,8 +1517,9 @@ function poolDrawer(id) {
   const pidTrim = f.id.trim();
   const entryPreview = pidTrim ? (pidTrim === "pool" ? "pool" : `pool:${pidTrim}`) : "pool:<id>";
   const urpVal = (f.user_root_prefix || "").trim();
-  const urpBad = !!(urpVal && (!urpVal.startsWith("/") || urpVal.split("/").includes("..") || /[\r\n\0]/.test(urpVal)));
-  const advOpen = !!(st.advOpen || urpBad);
+  const origAdv = st.origAdv || {auto_renew: null, user_root_prefix: ""};
+  const advDirty = f.auto_renew !== origAdv.auto_renew || urpVal !== (origAdv.user_root_prefix || "").trim();
+  const advOpen = !!(st.advOpen || advDirty || poolUrpError(urpVal));
   const basic = `<div class="aform">
       <label>算力池 ID<input class="ain" data-plf="id" value="${esc(f.id)}" placeholder="如 a100 或 pool" maxlength="32" autocomplete="off"${isNew ? dis : " readonly"}></label>
       <label>显示名称（可选）<input class="ain" data-plf="label" value="${esc(f.label)}" placeholder="如 A100 共有池（留空默认用池 ID）" maxlength="40" autocomplete="off"${dis}></label>
@@ -1636,16 +1641,29 @@ function poolDrawer(id) {
     ? `<span class="sm mut">池调度目录 <code>worker_home</code>：<code>${esc(targetHome)}</code></span>`
     : `<span class="sm mut">同池主机须共用同一 <code>worker_home</code></span>`;
 
-  // 池成员与调度权重合并为单一成员列表（#1110）：勾选成员后行尾展示紧凑唯一的 [−] ×1 [+] 步进/直输胶囊，删除冗余滑块与快捷档
-  const users = st.opts?.users || [];
-  const extraMems = [...f.members].filter(m => !users.some(u => u.name.toLowerCase() === m));
-  const userItems = [...users, ...extraMems.map(name => ({name, fleet_person: null, unknown: true}))];
+  // 池成员与调度权重合并为单一成员列表（#1110）：按小写账号去重并排除已升管理员的 extraMems，勾选成员后行尾展示紧凑唯一的 [−] ×1 [+] 步进/直输胶囊
+  const users = st.opts?.users || [], admins = st.opts?.admins || [];
+  const knownLow = new Set([...users, ...admins].map(u => u.name.toLowerCase()));
+  const seenUser = new Set();
+  const userItems = [];
+  for (const u of users) {
+    const low = u.name.toLowerCase();
+    if (!low || seenUser.has(low)) continue;
+    seenUser.add(low);
+    userItems.push(u);
+  }
+  for (const m of f.members) {
+    const low = String(m || "").toLowerCase();
+    if (!low || knownLow.has(low) || seenUser.has(low)) continue;
+    seenUser.add(low);
+    userItems.push({name: low, fleet_person: null, unknown: true});
+  }
   const wRows = !st.loading && can ? poolWeightItems(st) : [];
   const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
   const selGpus = poolSelectedGpus(st);
   const totW = wRows.reduce((a, r) => a + r.weight, 0);
   const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
-  const adminsLeft = (st.opts?.admins || []).filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
+  const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
   const admAddHtml = can && !st.loading && adminsLeft.length
     ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.fleet_person || a.name)} 设权重</button>`).join("")}</div>` : "";
   const wCapHtml = r => {
@@ -1670,7 +1688,8 @@ function poolDrawer(id) {
       ${wr ? wCapHtml(wr) : ""}</div>`;
   }).join("");
   const admWeightRows = wRows.filter(r => r.admin).map((r, i) => {
-    const c = poolMemColor(r.name, i), avIn = avatarInner(r.raw || r.user);
+    const idx = wByUser.get(r.user)?.idx ?? i;
+    const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
     const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
     return `<div class="pl-row pl-mem-row">
       <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></span>
@@ -1789,6 +1808,7 @@ async function poolAct(act, d) {
   if (act === "pwrmadm" && d.v) {
     const low = String(d.v).toLowerCase();
     f.weightAdmins.delete(low);
+    f.members.delete(low);
     delete f.weights[low];
     if (f.editW?.user === low) f.editW = null;
     st.dirty = true;

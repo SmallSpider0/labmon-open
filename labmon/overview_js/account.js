@@ -196,7 +196,7 @@ async function accAct(act, d = {}) {
     for (const k of Object.keys(RECS)) if (k.includes("cat=notify")) { delete RECS[k]; etagClear("recs:" + k); }
     render(false);
   });
-  if (act === "av-pick") { document.getElementById("acavfile")?.click(); return; }
+  if (act === "av-pick") { if (ACC.busy) return; if (POP?.k === "menu:acc-actions") popClose(); document.getElementById("acavfile")?.click(); return; }
   if (act === "av-cancel") { ACC.av = null; ACC.err = null; return render(false); }
   if (act === "av-save") {
     if (!ACC.av?.data) return;
@@ -822,11 +822,16 @@ function sessInput(el, how = "change") {
     const [i, field] = ds.sesstime.split(":"), w = d.windows[+i];
     if (!w || !["start", "end"].includes(field)) return;
     d.forceCustom = false;
+    const prevPreset = sessPresetOf(d);
     const raw = el.value || (field === "start" ? "00:00" : "24:00");
     w[field] = (field === "end" && raw === "00:00" && w.start !== "00:00") ? "24:00" : raw;
     const noteEl = el.closest?.(".sess-win")?.querySelector?.(".sess-note");
     if (noteEl) noteEl.innerHTML = sessWinNote(w);
-    if (how === "change") return render(false);
+    if (how === "change") {
+      // 同模式防护：时间输入完成若导致内置预设切换为自定义，先失焦避免 selecting() 阻断 render(false)
+      if (sessPresetOf(d) !== prevPreset && document.activeElement === el) el.blur?.();
+      return render(false);
+    }
     return;
   }
 }
@@ -2273,15 +2278,16 @@ function mePage(tab, r = null) {
     <p class="sm mut">修改后，其他浏览器需要重新登录。</p>`) : null;
   const avRmSub = M.account && M.avatar_v ? avatarRemoveSubPop(M) : null;
   const avInner = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
+  const accBusy = !!ACC.busy;
   const avEl = M.account
-    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="更换头像" ${tip("点击更换头像")} ${ACC.busy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">更换</span></button>`
+    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="更换头像" ${tip("点击更换头像")} ${accBusy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">更换</span></button>`
     : avInner;
   const avFileInp = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden>` : "";
-  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: "账号操作"}, [
+  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: "账号操作", disabled: accBusy}, [
     {label: "修改口令", ico: "lock", id: "open-pw", attrs: 'data-acc="open-pw"'},
-    {label: "更换头像", ico: "user", disabled: !!ACC.busy, attrs: 'data-acc="av-pick"'},
+    {label: "更换头像", ico: "user", disabled: accBusy, attrs: 'data-acc="av-pick"'},
     M.avatar_v ? {sep: true} : null,
-    M.avatar_v ? {label: "恢复默认头像", ico: "undo", danger: true, disabled: !!ACC.busy, attrs: 'data-acc="av-rm"'} : null,
+    M.avatar_v ? {label: "恢复默认头像", ico: "undo", danger: true, disabled: accBusy, attrs: 'data-acc="av-rm"'} : null,
   ], {subPops: [pwSub, avRmSub]}) : "";
   const avPrev = M.account && ACC.av ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>
       <span class="sm">已居中裁剪为 ${AV_SIZE}×${AV_SIZE}（约 ${Math.max(1, Math.round(ACC.av.bytes / 1024))} KiB），确认后生效</span><span class="sp"></span>

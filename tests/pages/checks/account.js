@@ -1922,7 +1922,7 @@ module.exports = function register(ctx) {
 };
 
 function registerAccountActions(ctx) {
-  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, OWNER_ME, USERS, accCtx} = ctx;
+  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, el, OWNER_ME, USERS, accCtx} = ctx;
   ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
     const U = accCtx(OVU, OWNER_ME, "#/me");
     run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
@@ -1958,10 +1958,22 @@ function registerAccountActions(ctx) {
     const p1 = page(U, "#/me/push"); clean(p1, "#1110 会话推送内置预设");
     has(p1, 'class="dfold sess-fold" data-sessfold>', "内置预设下具体时段应默认折叠");
     has(p1, "查看 / 微调具体时段", "应提供按需展开入口");
-    run(U, 'sessInput({dataset: {sesstime: "0:start"}, value: "20:00"}, "change")');
-    const p2 = page(U, "#/me/push");
+    run(U, `(() => {
+      const inp = {tagName: "INPUT", type: "time", dataset: {sesstime: "0:start"}, value: "20:00",
+        closest(q) { return /input/.test(q) ? this : null; },
+        blur() { document.activeElement = document.body; }};
+      document.activeElement = inp;
+      sessInput(inp, "change");
+    })()`);
+    ok(run(U, "document.activeElement === document.body && PENDING === false"), "改时段触发切入自定义时应先失焦时间框并立即重绘");
+    const p2 = el(U, "view").innerHTML;
     ok(!p2.includes('class="dfold sess-fold" data-sessfold>'), "改时段进入自定义后应自动展开明细区");
     has(p2, 'class="sess-wins"', "自定义态直接展示具体时段编辑区");
+    // 忙碌态下头像入口、账号操作触发按钮与头像菜单项一致禁用且不消失抖动
+    const busyMenu = run(U, '(() => { ACC.busy = true; POP = {k: "menu:acc-actions", id: ME.name}; const s = mePage(); POP = null; ACC.busy = false; return s; })()');
+    ok(/class="acc-av-btn"[^>]*disabled/.test(busyMenu), "忙碌态头像按钮应禁用");
+    ok(/data-popmenu="acc-actions"[^>]*disabled/.test(busyMenu), "忙碌态账号操作触发按钮应保持占位并禁用");
+    ok(/data-acc="av-pick"[^>]*disabled/.test(busyMenu), "忙碌态菜单内更换头像项应禁用");
 
     // 2. extHostDrawer（新建态）与 newProjectDrawer：aiPromptBox 主复制按钮在预览框上方且默认折叠预览
     const A = accCtx(OV, ADMIN_ME, "#/ext/new");

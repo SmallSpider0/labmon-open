@@ -1305,8 +1305,23 @@ function tlStuckBarHtml(items) {
   const tail = items.length > 2 ? ` 等 ${items.length} 条` : "";
   return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span>部分未来排队暂未排上：${shown}${tail}</span>`;
 }
-// 总览时间线总行数统计（tasksCard「显示 ▾」与 drawTimeline 共用，唯一判定）
-const tlTotalRows = hs => (hs || []).reduce((a, h) => a + (h.status?.info?.gpus?.length || 0) + (occRows(occOf(h.id)).cpu.length ? 1 : 0), 0);
+// 总览时间线可见主机与「隐藏空闲卡」唯一判定（tasksCard「显示 ▾」与 drawTimeline 共用，按池筛选后保持完全一致）
+function tlVisibleState(hs, showHost) {
+  const list = hs || [];
+  const pGroups = showHost ? groupHostsByPool(list) : [];
+  const showPoolFilter = !!(showHost && pGroups.some(g => g.pool) && pGroups.length > 1);
+  const grpKey = g => g.pool ? g.id : "__other__";
+  const pool = showPoolFilter && TL_POOL && pGroups.some(g => grpKey(g) === TL_POOL) ? TL_POOL : "";
+  const visHs = !showPoolFilter || !pool ? list : (pGroups.find(g => grpKey(g) === pool)?.hosts || list);
+  const hostRows = visHs.map(h => {
+    const oc = occRows(occOf(h.id)), gs = h.status?.info?.gpus || [];
+    return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
+  });
+  const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
+  const canHideIdle = totalRows > 12;
+  const hideIdle = canHideIdle && ST.get("tlIdle", true);
+  return {pGroups, showPoolFilter, grpKey, pool, visHs, hostRows, totalRows, canHideIdle, hideIdle};
+}
 // 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；
 // 总览顶栏收敛为：运行/等待精简计数 + 时间窗分段 .seg + 轻量「显示 ▾」（用 popMenu 收纳时间线/列表/隐藏空闲卡）
 function tasksCard(hs, jobs, allw, showHost, opts = {}) {
@@ -1341,8 +1356,9 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
   const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
-  const canHideIdle = !!(TLH && tlTotalRows(hs) > 12);
-  const hideIdle = canHideIdle && ST.get("tlIdle", true);
+  const tlVis = TLH ? tlVisibleState(hs, showHost) : null;
+  const canHideIdle = !!tlVis?.canHideIdle;
+  const hideIdle = !!tlVis?.hideIdle;
   const dispMenu = showHost ? popMenu("home-tasks-disp", "", {label: "显示", cls: "mini-btn"}, [
     hasTl ? {label: tlOpen ? "收起时间线" : "展开时间线", checked: tlOpen, attrs: 'data-hact="tl-toggle"'} : null,
     {label: listOpen ? "收起列表" : "展开列表", checked: listOpen, attrs: 'data-hact="tasklist-toggle"'},
@@ -1472,24 +1488,15 @@ function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
   ensureOverviewOcc();
-  const pGroups = TLH.showHost ? groupHostsByPool(TLH.hs) : [];
-  const showPoolFilter = TLH.showHost && pGroups.some(g => g.pool) && pGroups.length > 1;
-  const grpKey = g => g.pool ? g.id : "__other__";
-  if (!showPoolFilter || (TL_POOL && !pGroups.some(g => grpKey(g) === TL_POOL))) TL_POOL = "";
-  const visHs = !showPoolFilter || !TL_POOL ? TLH.hs : (pGroups.find(g => grpKey(g) === TL_POOL)?.hosts || TLH.hs);
+  const {pGroups, showPoolFilter, grpKey, pool, visHs, hostRows, canHideIdle, hideIdle} = tlVisibleState(TLH.hs, TLH.showHost);
+  TL_POOL = pool;
   const visPools = TLH.showHost ? tlVisiblePools(showPoolFilter ? TL_POOL : "") : [];
   const poolById = new Map(visPools.map(p => [p.id, p]));
   const placedPools = new Set();
   const lastIdxByPool = new Map();
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const {t0, t1} = tlRange(), rows = [], used = new Set();
-  const hostRows = visHs.map(h => {
-    const oc = occRows(occOf(h.id)), gs = h.status?.info?.gpus || [];
-    return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
-  });
   const inWin = xs => { let on = false; for (const x of xs) if (x.t1 > t0 && x.t0 < t1) { on = true; used.add(x.other || !x.p ? "__other__" : x.p); } return on; };
-  const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
-  const canHideIdle = totalRows > 12, hideIdle = canHideIdle && ST.get("tlIdle", true);
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
   const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线

@@ -771,14 +771,13 @@ async function pjAct(act, pid) {
   }
   render(false);
 }
-// 项目配置的按钮（#122，#133）：档位 set:键:值、单项还原 undo:键[,键]、计划项上移下移、里程碑删加、看改动、撤销、保存。头一下就生成草稿（cfgEdit）
+// 项目配置的按钮（#122，#133）：单项还原 undo:键[,键]、计划项上移下移、里程碑删加、看改动、撤销、保存。头一下就生成草稿（cfgEdit）
 async function cfgAct(act, pid) {
   const p = D.projects.find(x => x.id === pid);
   if (!p?.cfg || !canWrite(p.id)) return;
-  const E = cfgEdit(p), v = E.v, [a, k, x] = act.split(":"), i = +k;
+  const E = cfgEdit(p), v = E.v, [a, k] = act.split(":"), i = +k;
   if (a !== "diff" && a !== "save") { E.err = E.field = null; CFMSG = null; }
-  if (a === "set") { CF_CUSTOM.delete(`${pid}:${k}`); v[k] = x; }
-  else if (a === "undo") for (const f of k.split(",")) {
+  if (a === "undo") for (const f of k.split(",")) {
     CF_CUSTOM.delete(`${pid}:${f}`);
     if (f in v.alerts) v.alerts[f] = E.base.alerts[f];
     else v[f] = structuredClone(E.base[f]);
@@ -808,6 +807,8 @@ function cfgSelChange(t) {
   if (!p?.cfg || !k || !canWrite(p.id)) return;
   const E = cfgEdit(p);
   E.err = E.field = null; CFMSG = null;
+  // 原生 <select> 变更时仍为 activeElement，先主动失焦避免 selecting() 拦截 render(false) 导致自定义输入框或保存条不立即展开
+  if (document.activeElement === t) t.blur?.();
   if (t.value === "__custom__") {
     CF_CUSTOM.add(`${pid}:${k}`);
     render(false);

@@ -128,13 +128,30 @@ function registerProjectDetails(ctx) {
     const h5 = app(A5);
     has(h5, '<div class="gfilt">', "≤5 个计划项应使用 .gfilt 按钮组");
     has(h5, '<span class="dot" style="background:#2f6fdd"></span>', "按钮组应保留色点");
-    // 点击 groupsCard 里的计划项行可直接筛选下方任务明细（#1110 与 PAGE_HELP_TIPS.p_groups 一致）
+    // 点击 groupsCard 里的计划项行可直接筛选下方任务明细（#1110：含失败任务识别，且全已完成计划项临时展示不覆盖持久化「未完成」偏好）
     has(h5, 'data-gid="g_1_"', "各组进度行应支持点击筛选");
     const growEl = {dataset: {gid: "g_1_"}, matches: s => s.includes("[data-gid]"), closest(s) { return s.includes("[data-gid]") ? this : null; }};
     fire(A5, "click", growEl);
     ok(run(A5, 'LS.get("gfilter", "")') === "g_1_", "点击计划项行应写入 gfilter");
     has(el(A5, "jdet-body").innerHTML, 'id="job-j_1"', "点击计划项行应筛选出对应任务");
     ok(!el(A5, "jdet-body").innerHTML.includes('id="job-j_0"'), "其他计划项任务应被筛掉");
+    // P2 回归：只有失败任务的计划项停留在「未完成」并列出失败任务；全已完成的计划项仅临时展开且取消筛选后自动恢复「未完成」偏好
+    const SF = JSON.parse(JSON.stringify(S5));
+    SF.groups[2] = {id: "g_fail_", label: "仅失败组", color: "#e5534b", total: 1, done: 0, running: 0, failed: 1, queued: 0, ratios: []};
+    SF.groups[3] = {id: "g_done_", label: "全完成组", color: "#1D9E75", total: 1, done: 1, running: 0, failed: 0, queued: 0, ratios: []};
+    SF.jobs[2] = {id: "j_fail", est_min: 10, status: "failed", lane: SF.lanes[0].id, hold: false, group: "g_fail_", dur_min: 10};
+    SF.jobs[3] = {id: "j_done", est_min: 10, status: "done", lane: SF.lanes[0].id, hold: false, group: "g_done_", dur_min: 10};
+    const AF = pjCtx(SF, EVN);
+    run(AF, 'LS.set("filter", "open"); SS.set("jobsOpen", true); render()');
+    fire(AF, "click", {dataset: {gid: "g_fail_"}, matches: s => s.includes("[data-gid]"), closest(s) { return s.includes("[data-gid]") ? this : null; }});
+    ok(run(AF, 'LS.get("filter", "open") === "open" && GF_AUTO_ALL === false'), "仅有失败任务的计划项应留在未完成筛选");
+    has(el(AF, "jdet-body").innerHTML, 'id="job-j_fail"', "未完成筛选下应展示失败任务");
+    fire(AF, "click", {dataset: {gid: "g_done_"}, matches: s => s.includes("[data-gid]"), closest(s) { return s.includes("[data-gid]") ? this : null; }});
+    ok(run(AF, 'LS.get("filter", "open") === "open" && GF_AUTO_ALL === true'), "全已完成计划项应仅临时放开展示，不永久覆写持久化偏好");
+    has(el(AF, "jdet-body").innerHTML, 'id="job-j_done"', "全已完成计划项应临时列出已完成任务");
+    fire(AF, "click", {dataset: {gid: "g_done_"}, matches: s => s.includes("[data-gid]"), closest(s) { return s.includes("[data-gid]") ? this : null; }});
+    ok(run(AF, 'LS.get("gfilter", "") === "" && LS.get("filter", "open") === "open" && GF_AUTO_ALL === false'), "再次点击取消计划项筛选后应恢复未完成偏好");
+    ok(!el(AF, "jdet-body").innerHTML.includes('id="job-j_done"'), "恢复未完成偏好后不再列出已完成任务");
 
     // 2. >5 个计划项自动改为紧凑 <select data-gsel> 下拉筛选并转义标签
     const M = JSON.parse(JSON.stringify(PJ));

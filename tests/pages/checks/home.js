@@ -876,12 +876,17 @@ module.exports = function register(ctx) {
     const ctl2 = el(C, "tlctl").innerHTML, tl2 = el(C, "tlbox").innerHTML;
     ok(!ctl2.includes("已隐藏 16 张空闲卡"), "展开后不再显示已隐藏提示");
     has(tl2, "srv-p2 卡 0", "展开后显示空闲卡");
-    // 切回隐藏并按 beta 池筛选（beta 池仅 6 张卡 <= 12，不再触发隐藏空闲卡开关，只显示 beta 主机）
+    // 切回隐藏并按 beta 池筛选（beta 池仅 6 张卡 <= 12，菜单与时间线共用 tlVisibleState 均不再展示隐藏空闲卡开关）
     clickOn(C, "[data-tlidle]", {});
     clickOn(C, "[data-tlpool]", {tlpool: "beta"});
     const tlBeta = el(C, "tlbox").innerHTML;
     has(tlBeta, "srv-b1 卡 0", "beta 池主机保留");
     ok(!tlBeta.includes("srv-p1 卡 0"), "筛选 beta 池后不显示 alpha 主机");
+    const dispBeta = run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
+    ok(!dispBeta.includes("data-tlidle"), "按 beta 池筛选后总卡行 ≤ 12，「显示 ▾」菜单必须同步隐藏「隐藏空闲卡」项");
+    clickOn(C, "[data-tlpool]", {tlpool: ""});
+    const dispAll = run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
+    has(dispAll, "data-tlidle", "切回全部池后「显示 ▾」菜单应同步恢复「隐藏空闲卡」项");
 
     // 3. 侧边栏（#756）：拆除二级池折叠，全部主机平铺为一级列表（同池相邻在前、池外在后，组间 .nav-sep 分隔），池成员右侧带浅蓝 .nav-pool-tag 胶囊
     const side1 = el(C, "side").innerHTML;

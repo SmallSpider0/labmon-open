@@ -1808,6 +1808,12 @@ function groupRowHtml(g) {
     ${gBar}
     <span class="mono num nw" style="text-align:right">${g.done}/${g.total}</span><span class="nw" style="text-align:right">${st}</span></div>`;
 }
+let GF_AUTO_ALL = false;   // 点全已完成计划项时临时展示全部，不覆盖用户持久化「未完成」偏好
+function effectiveJobFilter(gf, q) {
+  const saved = LS.get("filter", "open");
+  if (GF_AUTO_ALL && gf && saved === "open" && jobDetailsCounts(gf, q).open === 0) return "all";
+  return saved;
+}
 function syncGroupRowState() {
   const gf = LS.get("gfilter", "");
   for (const r of document.querySelectorAll?.(".grow[data-gid]") || []) {
@@ -1820,8 +1826,9 @@ function selectGroupFilter(gid) {
   const cur = LS.get("gfilter", ""), next = cur === gid ? "" : gid;
   LS.set("gfilter", next);
   if (next) {
-    const g = GROUPS[next];
-    if (g && LS.get("filter", "open") === "open" && !g.running && !g.queued) LS.set("filter", "all");
+    const q = SS.get("jq", "").trim().toLowerCase(), cnt = jobDetailsCounts(next, q);
+    // 依据实际 jobDetailsCounts().open（含失败任务）判断，仅在无未完成项且有任务时临时放开，不覆盖持久化偏好
+    GF_AUTO_ALL = LS.get("filter", "open") === "open" && cnt.open === 0 && cnt.all > 0;
     const det = document.querySelector("details.jobs");
     if (det) {
       det.open = true;
@@ -1833,6 +1840,7 @@ function selectGroupFilter(gid) {
       patchJobDetails();
     }
   } else {
+    GF_AUTO_ALL = false;
     patchJobDetails();
   }
   syncGroupRowState();
@@ -2208,7 +2216,8 @@ function patchJobTables(body, tables) {
 }
 function patchJobDetails() {
   const body = document.getElementById("jdet-body"); if (!body) return;
-  const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
   const labels = {open: `未完成 (${cnt.open})`, all: `全部 (${cnt.all})`, failed: `失败 (${cnt.failed})`};
   for (const [k, v] of Object.entries(labels)) {
@@ -2228,7 +2237,8 @@ function patchJobDetails() {
   tipCheck();
 }
 function jobDetailsInner(tables) {
-  const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
+  const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
   const gFiltHtml = !D.groups.length ? ""
     : D.groups.length > 5
@@ -2430,8 +2440,8 @@ document.addEventListener("click", e => {
   else if (t.dataset.tlmode) { LS.set("tlmode", t.dataset.tlmode); drawTimeline(); }
   else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); rerender(); }
   else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
-  else if (t.dataset.f) { LS.set("filter", t.dataset.f); patchJobDetails(); }
-  else if (t.matches("[data-g]")) { LS.set("gfilter", t.dataset.g); patchJobDetails(); }
+  else if (t.dataset.f) { GF_AUTO_ALL = false; LS.set("filter", t.dataset.f); patchJobDetails(); }
+  else if (t.matches("[data-g]")) { GF_AUTO_ALL = false; LS.set("gfilter", t.dataset.g); patchJobDetails(); }
   else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
   else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
   else if (t.matches("[data-jq-clear]")) {
@@ -2445,6 +2455,7 @@ document.addEventListener("click", e => {
     const id = t.dataset.id, j = D.jobs.find(x => x.id === id); if (!j) return;
     if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
     if (j.status === "done" && LS.get("filter", "open") !== "all") LS.set("filter", "all");
+    GF_AUTO_ALL = false;
     LS.set("gfilter", "");
     SS.set("jq", "");
     const filt = LS.get("filter", "open");
@@ -2470,7 +2481,7 @@ document.addEventListener("change", e => {
   const t = e.target.closest?.("[data-tlhsel]");
   if (t) { LS.set("tlhost", t.value || "all"); drawTimeline(); return; }
   const g = e.target.closest?.("[data-gsel]");
-  if (g) { LS.set("gfilter", g.value || ""); patchJobDetails(); }
+  if (g) { GF_AUTO_ALL = false; LS.set("gfilter", g.value || ""); patchJobDetails(); }
 });
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details")) {

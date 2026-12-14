@@ -485,7 +485,7 @@ document.addEventListener("click", e => {
   if (tz) return tlClick(tz);
   if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
-  if (tp) { TL_POOL = tp.dataset.tlpool || ""; return drawTimeline(); }
+  if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
     const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
