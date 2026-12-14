@@ -893,6 +893,35 @@ class FleetGrabRouteAuthTest(MediumTest):
             self.assertEqual(_http_json(f"{pub_url}/fleet/grab/create", token=tok_admin,
                                         body={"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2})[0], 403)
 
+    def test_grab_summary_in_fleetops_view_and_corrupt_guard(self):
+        d = isolated(self, lan="on")
+        (d / "hosts.toml").write_text(
+            '[fleet]\nprivate_pools = ["pool-priv"]\npublic_max = 4\n'
+            'platform = "http://127.0.0.1:9/"\nplatform_user = "u"\n'
+            '[[fleet.servers]]\nid = "22-15151"\nholder = "ALICE"\nssh = "root@198.51.100.22"\nport = 15151\npool = "pool-pub-b"\n',
+            encoding="utf-8",
+        )
+        cfg = F.conf()
+        empty_sum = FG.summary()
+        self.assertLess(len(json.dumps(empty_sum, ensure_ascii=False).encode("utf-8")), 200)
+        self.assertEqual(FO.view(cfg)["grab"], empty_sum)
+        save_json(F.state_file("boot.json"), {"22-15151": {"holder": "ALICE", "job": "ALICE", "job_id": "j1", "pool": POOL_B, "ip": "192.0.2.22",
+                                                           "ports": {"22": "15151"}, "clone": _clone("ALICE", 15151, "p-pub-b")}})
+        save_json(F.state_file("pools.json"), {"t": round(T0), "pools": {
+            POOL_B: {"id": "p-pub-b", "hosts": ["192.0.2.22"], "specs": [{"specificationId": "s1", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+            POOL_A: {"id": "p-pub-a", "hosts": ["192.0.2.23"], "specs": [{"specificationId": "s2", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+        }})
+        task, created = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "priority": 0}, account="boss", t=T0)
+        self.assertTrue(created)
+        self.assertEqual(task["priority"], 0)
+        s = FO.view(cfg)["grab"]
+        self.assertEqual(s["counts"]["waiting"], 1)
+        self.assertEqual(s["by_sid"]["22-15151"]["id"], task["id"])
+        self.assertEqual(s["by_sid"]["22-15151"]["target_pool"], POOL_A)
+        F.state_file("grab.json").write_text("{broken json", encoding="utf-8")
+        corrupt = FG.summary()
+        self.assertIn("corrupt", corrupt)
+
 
 if __name__ == "__main__":
     import unittest

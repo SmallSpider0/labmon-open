@@ -58,6 +58,7 @@ function parseDrw(h) {
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
   if ((d = h.match(/^#\/pool\/edit\/([^/]+)$/))) return {drw: {k: "pool", id: dec(d[1])}, fallback: {kind: "pool"}};
   if (h === "#/hosts/scm/auto") return {drw: {k: "auto", id: ""}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/hosts\/scm\/grab(?:\/(.+))?$/))) return {drw: {k: "grab", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};

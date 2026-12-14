@@ -325,7 +325,8 @@ def _fleet(mine_host: dict) -> dict:
                                  "stopped_evidence": {"srv-i": {"source": "roles", "confirmed_at": NOW - 600, "job_id": "j_stopped_i", "identity_ok": True}},
                                  "issues": ["PERSON4 的作业在平台上找不到", "PERSON8（srv-i）：平台上没有运行中的 PERSON8（pool-public）"], "changes": []},
                     "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "auto_relogin": True, "relogin_state": "ok", "backoff": None, "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
-                    "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"},
+                    "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起",
+                              "grab": "自动抢卡", "grab_reconcile": "抢卡核对", "grab_resolve": "抢卡善后"},
                     "guard": {"idle_min": 60, "watch_min": 5},
                     "auto_renew": {"enabled": False, "pool_enabled": True, "window_h": 24, "drain_h": 2,
                                    "force_warn_min": 60, "grace_stop_min": 40, "force_renew_min": 30,
@@ -2188,6 +2189,105 @@ def overview_pool_timeline_user() -> dict:
     return d
 
 
+def overview_grab() -> dict:
+    """#1098：目标池自动抢卡离线合成快照（waiting P0 跨池迁移、cleanup_failed 双机并存、tripped 熔断、needs_reconcile 待核对、done 历史及服务器卡片标记）。"""
+    d = copy.deepcopy(overview())
+    pools_sum = {
+        "pool-private": {
+            "id": "p-priv", "private": True, "avail_gpus": 0, "exhausted": True, "has_template": True,
+            "specs": [{"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 1}],
+        },
+        "pool-public": {
+            "id": "p-pub", "private": False, "avail_gpus": 2, "exhausted": False, "has_template": True,
+            "specs": [
+                {"specificationId": "s2a", "specificationName": "nodeA-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+                {"specificationId": "s2b", "specificationName": "nodeB-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+            ],
+        },
+    }
+    tasks = [
+        {
+            "id": "g_wait0", "rev": 2, "mode": "migrate", "priority": 0, "status": "waiting",
+            "sid": "srv-d", "source_job_id": "j" * 8, "source_job": "PERSON3", "source_port": 15158, "source_mine": False,
+            "holder": "PERSON3", "source_pool": "pool-public", "target_pool": "pool-private", "target_spec": "s1", "gpus": 1,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
+            "created_at": NOW - 3 * H, "created_by": "boss", "updated_at": NOW - 120, "expires_at": NOW + 45 * H,
+            "err_count": 0, "next_retry_at": None, "last_note": "目标池 pool-private 暂满（排队 1），继续守候", "last_err": None,
+            "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
+        },
+        {
+            "id": "g_clean1", "rev": 5, "mode": "migrate", "priority": 10, "status": "cleanup_failed",
+            "sid": "srv-h", "source_job_id": "j_old_h", "source_job": "PERSON7", "source_port": 15162, "source_mine": False,
+            "holder": "PERSON7", "source_pool": "pool-public", "target_pool": "pool-private", "target_spec": "s1", "gpus": 1,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
+            "created_at": NOW - 5 * H, "created_by": "boss", "updated_at": NOW - 600, "expires_at": NOW + 40 * H,
+            "err_count": 0, "next_retry_at": None, "last_note": "新机已就绪，停旧前复核未通过，请人工善后",
+            "last_err": "停止旧作业前复核失败：旧机 srv-h 正在运行新实验且未勾选强停授权",
+            "attempt": {"id": "a_c1", "submit_sent": True, "new_job_id": "j_new_c1", "new_sid": "srv-new1",
+                        "new_registered": True, "service_ready": True, "old_stopped": False, "old_retired": False, "stage": "cleanup_failed"},
+            "actions": ["reconcile", "resolve"],
+            "resolve_options": [
+                {"action": "retry_stop_old", "label": "复核后重试停止旧机"},
+                {"action": "mark_cleaned", "label": "确认已手工善后并关闭"},
+            ],
+        },
+        {
+            "id": "g_trip2", "rev": 4, "mode": "open", "priority": 20, "status": "tripped",
+            "sid": None, "source_job_id": None, "source_job": None, "source_port": None, "source_mine": False,
+            "holder": "PERSON5", "source_pool": None, "target_pool": "pool-private", "target_spec": None, "gpus": 2,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
+            "created_at": NOW - 6 * H, "created_by": "boss", "updated_at": NOW - 900, "expires_at": NOW + 36 * H,
+            "err_count": 3, "next_retry_at": None, "last_note": "连续 3 次非满卡错误，已自动熔断暂停",
+            "last_err": "目标池 pool-private 缺少必需挂载卷 /nfs/lab",
+            "attempt": None, "actions": ["resume", "cancel"], "resolve_options": [],
+        },
+        {
+            "id": "g_rec3", "rev": 3, "mode": "open", "priority": 30, "status": "needs_reconcile",
+            "sid": None, "source_job_id": None, "source_job": None, "source_port": None, "source_mine": False,
+            "holder": "NEWBIE", "source_pool": None, "target_pool": "pool-public", "target_spec": "s2a", "gpus": 1,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
+            "created_at": NOW - 4 * H, "created_by": "boss", "updated_at": NOW - 300, "expires_at": NOW + 44 * H,
+            "err_count": 1, "next_retry_at": None, "last_note": "只读核对：平台完整核对未发现新作业，可选择重置守候或关闭",
+            "last_err": "提交响应超时（结果未知），已硬熔断防重提",
+            "attempt": {"id": "a_r3", "submit_sent": True, "reconcile_at": NOW - 180, "reconcile_new_state": "absent", "reconcile_no_new_job": True},
+            "actions": ["reconcile", "resolve"],
+            "resolve_options": [
+                {"action": "reset_waiting", "label": "已确认无新作业，重置回守候"},
+                {"action": "mark_cleaned", "label": "确认已手工处理并关闭"},
+            ],
+        },
+    ]
+    history = [
+        {
+            "id": "g_done9", "rev": 6, "mode": "migrate", "priority": 50, "status": "done",
+            "sid": "srv-old9", "holder": "PERSON6", "source_pool": "pool-public", "target_pool": "pool-private",
+            "target_spec": "s1", "gpus": 1, "force_ack": True, "force_ack_by": "boss", "force_ack_at": NOW - 20 * H,
+            "created_at": NOW - 20 * H, "created_by": "boss", "updated_at": NOW - 18 * H, "done_at": NOW - 18 * H,
+            "expires_at": NOW + 28 * H, "last_note": "抢卡成功：新机 srv-g（pool-private，22→15159）已就绪",
+            "attempt": {"id": "a_d9", "new_sid": "srv-g", "new_job_id": "j_done9", "old_stopped": True, "old_retired": True},
+            "actions": [], "resolve_options": [],
+        },
+    ]
+    grab_view = {
+        "schema": 1, "rev": 15, "server_time": NOW,
+        "settings": {"min_min": 1, "max_min": 5, "default_wait_h": 48},
+        "lease_owner": "lan-primary", "next_check_at": NOW + 185, "countdown_s": 185,
+        "last_check": {"t": NOW - 95, "result": "no_capacity", "note": "共享轻巡检：pool-private 暂满"},
+        "error_streak": 0,
+        "summary": {"waiting": 1, "running": 0, "paused": 0, "attention": 3},
+        "tasks": tasks, "history": history, "pools": pools_sum,
+    }
+    d["fleet"]["ops"]["grab"] = {
+        "counts": {"waiting": 1, "running": 0, "paused": 0, "attention": 3},
+        "by_sid": {
+            "srv-d": {"id": "g_wait0", "status": "waiting", "target_pool": "pool-private", "mode": "migrate"},
+            "srv-h": {"id": "g_clean1", "status": "cleanup_failed", "target_pool": "pool-private", "mode": "migrate"},
+        },
+    }
+    d["fleet"]["ops"]["grab_view"] = grab_view
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -2196,4 +2296,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
-         "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user}
+         "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
+         "overview_grab": overview_grab}

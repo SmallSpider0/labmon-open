@@ -147,6 +147,7 @@ function render(how) {
   if (!how && selecting()) {
     PENDING = true;
     if (DKEY === "auto:") { gdSyncSave(); autoSyncSave(); }
+    if (DKEY?.startsWith("grab:")) grabSyncCfgUi();
     return;
   }
   PENDING = false;
@@ -236,7 +237,7 @@ function canOpenDrawer(r) {
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
-  if (k === "auto" || k === "renew" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
+  if (k === "auto" || k === "grab" || k === "renew" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
   return false;
 }
 function drawer(r) {
@@ -247,6 +248,7 @@ function drawer(r) {
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
+    if (k.startsWith("grab:")) grabLeave();
     if (k.startsWith("ext:") || EXT) extLeave();
     if (k.startsWith("pool:") || PM) poolLeave();
     pane.querySelector(".secret")?.remove();
@@ -264,9 +266,10 @@ function drawer(r) {
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
+  if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab") grabLeave();
   if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
   if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
-  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
+  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
@@ -306,6 +309,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
+  if ("gw" in d || "grabCfg" in d) return grabInput(t, "change");
   if (d.lg === "cat") {
     const ch = {cat: t.value};
     if (t.value === "notify") { ch.host = ""; ch.who = ""; }
@@ -357,6 +361,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (o) o[f[1]] = e.target.value;
   if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; gdSyncSave(); }
   if (e.target.dataset?.acnum && canOps()) { autoEnsureDraft(); ACFG.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
+  if (e.target.dataset?.grabCfg || e.target.dataset?.gw || id === "grab-prio-in") grabInput(e.target, "input");
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
@@ -392,6 +397,7 @@ tipBind({
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details.agal")) ST.set("agal", e.target.open);        // 主机页「给实验会话的提示」的开合（common.js 的 alertBox）
   if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
+  if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
@@ -417,6 +423,8 @@ document.addEventListener("keydown", e => {
   }
   if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return gdSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
+  if (e.key === "Enter" && !e.isComposing && e.target.dataset?.grabCfg) { e.preventDefault(); return grabAct("cfg-save"); }
+  if (e.key === "Enter" && !e.isComposing && e.target.id === "grab-prio-in") { e.preventDefault(); return grabAct("prio-save"); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
@@ -653,6 +661,11 @@ document.addEventListener("click", e => {
     const d = fo.dataset, body = d.id || d.kind || d.pool || d.name || d.place ? {ids: d.id ? [d.id] : undefined, kind: d.kind, pool: d.pool, name: d.name, place: d.place} : undefined;
     fo.disabled = true; fopAct(d.fop, body); return;
   }
+  const gr = e.target.closest?.("[data-grab]");
+  if (gr && LANOFF() && ["wiz-submit", "cfg-save", "prio-save", "pause", "resume", "cancel", "reconcile", "resolve", "pause-all", "resume-all", "refresh"].includes(gr.dataset.grab)) {
+    return noNet(e, gr);
+  }
+  if (gr) { if (!gr.disabled) grabAct(gr.dataset.grab, gr.dataset); return; }
   const pb = e.target.closest?.("[data-probe]");
   if (pb && LANOFF()) return noNet(e, pb);
   if (pb) { if (!pb.disabled && !PROBING) probeNow(pb.dataset.probe); return; }
@@ -766,6 +779,7 @@ async function poll(signal) {
     }
   } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
   mePushRefreshIfDue();
+  grabPollIfDue();
   if (unchanged) {
     if (OFFLINE !== was || PENDING) render(false);
     return;

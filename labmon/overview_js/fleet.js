@@ -288,10 +288,10 @@ function srvBtns(x) {
     const h = hostForSrv(x);
     const renew = needsKa(x) ? workerRecovery(x) : h ? renewBtns(h) : x.mine ? ""
       : (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
-    return renew + (x.state === "down" ? "" : swap + move) + off;
+    return renew + (x.state === "down" ? "" : swap + move) + grabSrvBtn(x) + off;
   }
   const probe = `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
-  if (borrowOf(x)) return probe + workerRecovery(x) + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
+  if (borrowOf(x)) return probe + workerRecovery(x) + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x) + grabSrvBtn(x);
   const rm = canRemoveStopped(x) ? `<span class="vsep"></span>${removeStoppedPop(x, "drw")}` : "";
   return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
     x.state === "idle" || /主机密钥/.test(x.error || "") ? `<button class="btn" data-fop="ka" data-id="${esc(x.id)}" ${dis} ${tip(`ssh 上去开保活，已在跑就不重开，不碰平台。\n先探一次，在跑实验就不开；开后盯 ${fops().guard?.watch_min ?? 5} 分钟，有实验或这人自己的保活上来就让出。\n主机密钥变了的先清掉旧密钥`)}>${icon("zap")}开保活</button>` : "",
@@ -299,6 +299,7 @@ function srvBtns(x) {
     skipRecoverBtn(x),
     x.state !== "down" ? swap : "",
     x.state !== "down" ? move : "",
+    grabSrvBtn(x),
     rm || off].join("");
 }
 // 卡片上一行「在跑什么」：自用主机列顶层的 work（平台操作口径：worker 的任务，含只用 CPU 的，加 labmon 之外的进程），组内服务器列探到的各组负载
@@ -363,6 +364,8 @@ function fleetCard(x) {
   if (skb) tags.push(skb);
   const srb = skipRecoverBadge(x);
   if (srb) tags.push(srb);
+  const grb = grabCardTag(x);
+  if (grb) tags.push(grb);
   const lease = !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
   const arBlk = autoRenewBlockText(x);
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
@@ -403,7 +406,7 @@ function poolGroup([p, priv]) {
         <span class="plus">+</span><b>开新的</b><span class="sm mut">${sub}</span></button>`;
     }
   }
-  return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
+  return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span>${grabPoolBtn(p)}</div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
 // 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
@@ -1107,6 +1110,7 @@ function hostsScmTab() {
   s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
+    ${grabOpsLink()}
     ${autoOpsLink()}
     ${canOps() ? `${syncPop(`<button class="btn" data-fop="sync" id="fleet-sync" ${act} ${tip("读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业。对不上的进提醒条，改了的进事件")}>${icon("cloud")}与平台核对</button>`)}
       <button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}</div>
@@ -1175,6 +1179,7 @@ async function probeNow(id) {
 /* ---------- 详情抽屉：桌面从右侧滑出、窄屏从底部升起，背后的卡片墙不动。地址写在 hash 里
    （#/hosts/scm/srv/<id>、#/people/<名字>、#/hosts/scm/new/<池>、#/hosts/scm/auto、#/hosts/scm/renew，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
 const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
+  grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom", colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
@@ -1198,6 +1203,7 @@ function dBackLabel(hash) {
   if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
   if (d.k === "srv") return srvById(d.id)?.holder || d.id;
   if (d.k === "auto") return "自动运维";
+  if (d.k === "grab") return "自动抢卡";
   if (d.k === "renew") return "批量续租";
   if (d.k === "new") return "开新的";
   if (d.k === "colab") return "我的 Colab";
@@ -1479,6 +1485,11 @@ function srvDrawer(id) {
   kv.push(["租期", x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—"]);
   if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
   if (rcNote) kv.push(["自动拉起", `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
+  const grbInfo = !selfView ? grabTaskForSrv(x.id) : null;
+  if (grbInfo) {
+    const gst = GRAB_STATUS[grbInfo.status] || {label: grbInfo.status, cls: "b-mute"};
+    kv.push(["自动抢卡", `<span class="badge ${gst.cls}">${esc(gst.label)}</span> → ${esc(grbInfo.target_pool || "—")} · <a href="${DH.grab()}" data-drw="${DH.grab()}">查看任务 ${esc(grbInfo.id)}</a>`]);
+  }
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
     ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span ${x.platform_fault || x.platform_stopped ? 'class="mut"' : 'style="color:var(--bad)"'}>${esc(x.error)}</span>` : ""}` : "还没探过"],

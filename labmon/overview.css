@@ -689,6 +689,29 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .ao-dft > .rn-err, .ao-dft > .rn-state { margin: 0; }
 .ao-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .ao-foot-acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+/* 目标池自动抢卡抽屉、向导与服务器卡片标记（#1098） */
+.pg-grab-btn { margin-left: auto; }
+.grab-chip { cursor: pointer; font: inherit; border: 0; vertical-align: middle; }
+.grab-chip:hover { filter: brightness(.95); }
+.grab-list { display: flex; flex-direction: column; gap: 8px; }
+.grab-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 5px; }
+.grab-card.att { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 6%, var(--card)); }
+.grab-card.hist { opacity: .88; }
+.grab-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.grab-hd-l { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.grab-prio { font-variant-numeric: tabular-nums; font-weight: 600; }
+.grab-route { font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.grab-meta { line-height: 1.45; overflow-wrap: anywhere; }
+.grab-acts { margin-top: 4px; gap: 6px; flex-wrap: wrap; }
+.grab-fld { display: flex; flex-direction: column; gap: 4px; }
+.grab-fld label { font-size: 12px; color: var(--muted); }
+.grab-src-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.grab-wiz .seg { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; min-height: 34px; padding: 5px 10px; font-size: 13.5px; text-align: left; }
+.grab-risks { margin: 4px 0 0 16px; padding: 0; }
+.grab-prio-box { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--line); }
+.grab-prio-box .ao-in { width: 84px; min-height: 30px; }
+.grab-att-sec { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
 /* 平台操作确认的分层（#14，riskSay、riskNeed、riskMore）：一句结论 → 要勾才动的风险（琥珀框）→ 折起来的细节 */
 .rk-say { font-size: 13px; }
 .rk-need { margin-top: 8px; padding: 6px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
@@ -2133,6 +2156,11 @@ body.more-open { overflow: hidden; }
   .ao-foot-acts { width: 100%; margin-left: 0; gap: 8px; }
   .ao-foot-acts .btn { min-height: 40px; justify-content: center; }
   .ao-foot-acts [data-acsave] { flex: 1; }
+  .pg-grab-btn { margin-left: 0; }
+  .grab-card { padding: 10px; }
+  .grab-acts .btn { min-height: 36px; }
+  .grab-prio-box .ao-in { width: 100%; }
+  .grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { font-size: 16px; min-height: 40px; padding: 8px 12px; }
 }
 @media (max-width: 600px) {          /* 账号表单（#160）：按钮占满一行，输入框 16px（iOS 聚焦不放大） */
   .aform, .aform.ext-grid { grid-template-columns: minmax(0, 1fr); }

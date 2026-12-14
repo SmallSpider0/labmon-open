@@ -31,7 +31,7 @@ async function pollOps() {
   if (OPOLL) return;
   OPOLL = setInterval(async () => {
     try { const r = await api("fleet/op.json", {cache: "no-store"}); if (r.ok) OPS = await r.json(); } catch (e) {}     // 每 2 秒取一次：连不上就等下一次
-    if (!fops().op?.active) { clearInterval(OPOLL); OPOLL = null; return collectNow(true); }    // 做完了：立即采集，页面换成做完后的样子
+    if (!fops().op?.active) { clearInterval(OPOLL); OPOLL = null; if (typeof grabLoad === "function" && ME?.admin && (GRAB_OP_KINDS.has(fops().op?.kind) || DKEY?.startsWith("grab:"))) grabLoad(true); return collectNow(true); }    // 做完了：立即采集，页面换成做完后的样子
     render(false);
   }, 2000);
 }

@@ -30,7 +30,7 @@ const HELP_DEEP_SPECS = {
   quick: {label: "图文：AI 3 步上手与时间线色块图例", ids: ["quick-visuals"]},
   board: {label: "图文：看板上看到什么", ids: ["board"]},
   arch: {label: "图文：整体架构与各部分配合", ids: ["what", "parts"]},
-  algo: {label: "图文：调度与算法原理（19 节详解）", ids: ["algos"], algoToc: true},
+  algo: {label: "图文：调度与算法原理（20 节详解）", ids: ["algos"], algoToc: true},
   colab: {label: "图文：Google Colab 是什么、怎么配合用", ids: ["colab-guide"]},
   push: {label: "图文：手机推送怎么配（Bark / ntfy 手把手图解）", ids: ["push-guide"]},
   full: {label: "展开完整架构、算法与全套图文指南", full: true},
@@ -174,11 +174,12 @@ const HELP_SECTIONS = [
           "续租会清空容器本地盘。先保存结果，单台可选「本期不续」。",
           "新作业已运行但 worker 没起来时，自用与升格常驻主机点「继续恢复」。借用机等采集恢复。",
           "若显示「待恢复放行」，补好文件或改清单后点「恢复放行」。「取消预备」不能解除保护。",
+          "目标池满卡可点「自动抢卡」挂一次性跨池迁移或补开，先开后停，默认不中断在跑实验；异常熔断先核对再善后。",
         ],
       },
     ],
     deeps: ["board", "algo"],
-    links: [["平台服务器", "#/hosts/scm"], ["自动运维", "#/hosts/scm/auto"], ["批量续租", "#/hosts/scm/renew"], ["共享盘", "#/disk"]],
+    links: [["平台服务器", "#/hosts/scm"], ["自动抢卡", "#/hosts/scm/grab"], ["自动运维", "#/hosts/scm/auto"], ["批量续租", "#/hosts/scm/renew"], ["共享盘", "#/disk"]],
   },
   {
     id: "pool",
@@ -449,6 +450,15 @@ const HELP_TIPS = {
       "提交前可有限退避与公用池候补，已发提交硬熔断；解除待修或豁免即唤醒。",
     ],
     sec: "scm",
+  },
+  scm_grab: {
+    title: "目标池自动抢卡怎么工作",
+    def: "满卡时按优先级轮询空位，跨池先开后停，成功一次结束。",
+    pts: [
+      "默认不中断在跑实验；强停须逐任务勾选。提交异常熔断后先只读核对再善后。",
+    ],
+    sec: "scm",
+    deep: "algo",
   },
   acc_tokens: {
     title: "访问令牌什么时候需要手动创建",

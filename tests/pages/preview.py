@@ -48,7 +48,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "lite": ("overview_lite", "project", "records", "project_events"),     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
          "profiles": ("overview_profiles", "project", "records", "project_events"),     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
          "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events"),     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
-         "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events")}     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
+         "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
+         "grab": ("overview_grab", "project", "records", "project_events")}     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -340,6 +341,15 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         snap, me, acc = _write_who_assets(out, kind, snap, who, C, S)
     if not who or who[0].role == "admin":
         _write_fleet_people(out, snap)
+        gv = ((snap.get("fleet") or {}).get("ops") or {}).get("grab_view")
+        if gv is None:
+            gv = {"schema": 1, "rev": 0, "server_time": snap.get("generated"),
+                  "settings": {"min_min": 1, "max_min": 5, "default_wait_h": 48},
+                  "summary": {"waiting": 0, "running": 0, "paused": 0, "attention": 0},
+                  "tasks": [], "history": [], "pools": {}}
+        fdir = out / "fleet"
+        fdir.mkdir(parents=True, exist_ok=True)
+        (fdir / "grab.json").write_text(json.dumps(gv, ensure_ascii=False), encoding="utf-8")
     fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     C.write_page("overview.html", snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
