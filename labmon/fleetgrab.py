@@ -198,6 +198,17 @@ def _parse_priority(raw_val: object, default: int = 50) -> int:
     return _parse_int_strict(raw_val, "优先级", 0, 9999)
 
 
+def _task_priority(task: dict[str, Any]) -> int:
+    """读取任务优先级数值，严格保留 0（最高优先级），不以 falsy 逻辑吞掉 0。"""
+    raw = task.get("priority")
+    return 50 if raw is None else int(raw)
+
+
+def _task_sort_key(task: dict[str, Any]) -> tuple[int, float, str]:
+    """抢卡任务统一稳定排序键：(priority, created_at, id)。"""
+    return (_task_priority(task), float(task.get("created_at") or 0), str(task.get("id") or ""))
+
+
 def _normalize_mode(raw: object) -> str:
     m = str(raw or "").strip().lower()
     if m == "fill":
@@ -227,6 +238,9 @@ def check_source_eligible(cfg: dict, s: dict) -> tuple[bool, str | None]:
     """校验源机是否允许创建/执行跨池抢卡迁移（创建、预览与执行前共用唯一实现）。"""
     if F.borrowed(s):
         return False, "这台正在借用中。请先完成归还，再创建跨池抢卡任务"
+    from . import borrow as B
+    if B.is_returning(str(s["id"])):
+        return False, "这台正在归还借用中。请等归还完成后再执行跨池抢卡"
     raw_hosts, pm = _raw_hosts_and_pools()
     pooled_ids = {str(hid) for pcfg in pm.values() for hid in pcfg.get("hosts") or ()}
     sid = str(s["id"])
@@ -890,10 +904,61 @@ def expire_due_tasks(now: float) -> list[dict[str, Any]]:
     return expired
 
 
+def recover_orphaned_tasks(
+    now: float, *, active_op: dict[str, Any] | None = None, live_grab_thread: bool = False,
+) -> list[dict[str, Any]]:
+    """同节点进程崩溃/重启后恢复无人执行的在途抢卡任务（仅在主节点且确认无对应活跃 grab 线程时执行）：
+    - running 且未发提交（submit_sent 为假或已明确 refused）：安全退回 paused，绝不盲目自动重提；
+    - submitting / handoff / retiring（或 submit_sent=True 且未 refused）：冻结为 needs_reconcile，等待人工只读核对。"""
+    if live_grab_thread:
+        return []
+    op_active_grab = isinstance(active_op, dict) and bool(active_op.get("active")) and active_op.get("kind") == "grab"
+    active_task_id = str(active_op.get("task_id") or "").strip() if op_active_grab and isinstance(active_op, dict) else ""
+    if op_active_grab and not active_task_id:
+        return []
+
+    st = load_state(strict=True)
+    orphan_ids = [
+        str(t.get("id") or "")
+        for t in st["tasks"]
+        if t.get("status") in ACTIVE_EXEC_STATUSES and str(t.get("id") or "") != active_task_id
+    ]
+    if not orphan_ids:
+        return []
+
+    ts = round(now)
+    recovered: list[dict[str, Any]] = []
+
+    def _mutate(d: dict[str, Any]) -> None:
+        for task in d["tasks"]:
+            tid = str(task.get("id") or "")
+            status = task.get("status")
+            if tid == active_task_id or status not in ACTIVE_EXEC_STATUSES:
+                continue
+            att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
+            sent = bool(att and att.get("submit_sent") and not att.get("refused"))
+            if status == "running" and not sent:
+                task["status"] = "paused"
+                task.pop("pause_requested", None)
+                task["last_note"] = "检测到看板进程重启前任务停留在提交前阶段，已自动暂停，请核对后恢复"
+            else:
+                task["status"] = "needs_reconcile"
+                task.pop("pause_requested", None)
+                task["last_note"] = "检测到看板进程重启前任务处于提交/交接阶段，已冻结待核对（绝不自动重提）"
+                if isinstance(att, dict):
+                    att["stage"] = "needs_reconcile"
+            task["rev"] = int(task.get("rev") or 0) + 1
+            task["updated_at"] = ts
+            recovered.append(copy.deepcopy(task))
+
+    edit_state(_mutate)
+    return recovered
+
+
 def sorted_waiting(st: dict[str, Any]) -> list[dict[str, Any]]:
     """按 (priority, created_at, id) 稳定排序返回全部 waiting 任务。"""
     items = [t for t in st.get("tasks") or [] if t.get("status") == "waiting"]
-    items.sort(key=lambda x: (int(x.get("priority") or 50), float(x.get("created_at") or 0), str(x.get("id") or "")))
+    items.sort(key=_task_sort_key)
     return items
 
 
@@ -949,13 +1014,44 @@ def mark_running(task_id: str, *, now: float, target_spec: str | None = None) ->
     return edit_state(_mutate)
 
 
+def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
+    """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求与状态并持久化提交意图：
+    - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并返回 ('paused', task)；
+    - 若任务已不在 running（如被外部暂停/取消）：拒绝提交并返回 ('aborted', task)；
+    - 否则原子落盘 status='submitting' 与 attempt.submit_sent=True 并返回 ('submitting', task)。"""
+    ts = round(now)
+
+    def _mutate(st: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        task = _find_task(st, task_id)
+        if task.pop("pause_requested", False):
+            if task.get("status") == "running":
+                task["status"] = "paused"
+            task["last_note"] = "提交前收到暂停请求，已安全暂停，未向平台提交"
+            task["rev"] = int(task.get("rev") or 0) + 1
+            task["updated_at"] = ts
+            return "paused", copy.deepcopy(task)
+        if task.get("status") != "running":
+            return "aborted", copy.deepcopy(task)
+        task["status"] = "submitting"
+        task["last_note"] = "已持久化提交意图，正在向平台提交新作业"
+        att = task.setdefault("attempt", {})
+        if isinstance(att, dict):
+            att.update(submit_sent=True, submit_at=ts, stage="submitting")
+        task["rev"] = int(task.get("rev") or 0) + 1
+        task["updated_at"] = ts
+        return "submitting", copy.deepcopy(task)
+
+    return edit_state(_mutate)
+
+
 def record_task_error(task_id: str, err: str, *, now: float, count_error: bool = True) -> tuple[bool, int, dict[str, Any]]:
     """记录提交前非满卡错误：累计达到 MAX_ERR_STREAK（3）次自动转 tripped 并告警，否则进入短退避回到 waiting。
-    返回 (tripped, err_count, task_copy)。"""
+    返回 (newly_tripped, err_count, task_copy)。"""
     ts = round(now)
 
     def _mutate(st: dict[str, Any]) -> tuple[bool, int, dict[str, Any]]:
         task = _find_task(st, task_id)
+        was_tripped = task.get("status") == "tripped"
         cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
         task["err_count"] = cnt
         task["last_err"] = err
@@ -969,7 +1065,7 @@ def record_task_error(task_id: str, err: str, *, now: float, count_error: bool =
             task["status"] = "tripped"
             task["next_retry_at"] = None
             task["last_note"] = f"连续 {cnt} 次非满卡错误，已自动熔断暂停：{err}"
-            return True, cnt, copy.deepcopy(task)
+            return (not was_tripped), cnt, copy.deepcopy(task)
         delay = RETRY_BACKOFF_S[min(max(cnt - 1, 0), len(RETRY_BACKOFF_S) - 1)]
         task["status"] = "waiting"
         task["next_retry_at"] = ts + delay
@@ -1052,7 +1148,7 @@ def view(cfg: dict | None = None, *, t: float | None = None) -> dict[str, Any]:
             cfg = None
     tasks_raw = list(st["tasks"])
     active = [x for x in tasks_raw if x.get("status") not in TERMINAL_STATUSES]
-    active.sort(key=lambda x: (int(x.get("priority") or 50), float(x.get("created_at") or 0), str(x.get("id") or "")))
+    active.sort(key=_task_sort_key)
     history = [x for x in tasks_raw if x.get("status") in TERMINAL_STATUSES]
     history.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or x.get("created_at") or 0, reverse=True)
 

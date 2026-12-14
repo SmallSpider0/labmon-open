@@ -233,6 +233,24 @@ class _GrabBase(MediumTest):
             "steps": [{"name": n, "state": "wait", "note": None} for n in FO.steps_of(kind, cfg, ids or [])],
         })
 
+    def _fake_hosts(self, timeline: list[str], *, cfg: dict | None = None) -> tuple[dict, dict]:
+        state = {"added": [], "removed": [], "mine_added": [], "returned": []}
+
+        def _add(sid, holder, node, port, pool, job):
+            timeline.append(f"register:{sid}")
+            state["added"].append(sid)
+            if cfg is not None and not any(x["id"] == sid for x in cfg["servers"]):
+                cfg["servers"].append({"id": sid, "holder": holder, "job": job, "ssh": node, "port": port, "pool": pool})
+
+        hosts = {
+            "holder": lambda *a: None,
+            "add": _add,
+            "remove": lambda sid: (timeline.append(f"retire:{sid}"), state["removed"].append(sid)),
+            "add_mine": lambda sid, *a: (timeline.append(f"register_mine:{sid}"), state["mine_added"].append(sid), sid)[-1],
+            "return_mine": lambda sid: (timeline.append(f"return_mine:{sid}"), state["returned"].append(sid)),
+        }
+        return hosts, state
+
 
 class FleetGrabValidationTest(_GrabBase):
     """1. 创建、预览、幂等去重、设置边界与准入校验。"""
@@ -417,17 +435,6 @@ class FleetGrabTemplateAndQuotaTest(_GrabBase):
 class FleetGrabExecutionAndFaultTest(_GrabBase):
     """4/5/6. 先开后停完整闭环、实验风险保护与异常故障注入。"""
 
-    def _fake_hosts(self, timeline: list[str]) -> tuple[dict, dict]:
-        state = {"added": [], "removed": [], "mine_added": [], "returned": []}
-        hosts = {
-            "holder": lambda *a: None,
-            "add": lambda sid, *a: (timeline.append(f"register:{sid}"), state["added"].append(sid)),
-            "remove": lambda sid: (timeline.append(f"retire:{sid}"), state["removed"].append(sid)),
-            "add_mine": lambda sid, *a: (timeline.append(f"register_mine:{sid}"), state["mine_added"].append(sid), sid)[-1],
-            "return_mine": lambda sid: (timeline.append(f"return_mine:{sid}"), state["returned"].append(sid)),
-        }
-        return hosts, state
-
     def test_make_before_break_migrate_and_open_complete_order(self):
         cfg = self._cfg(public_max=2)
         cli = self._login(T0)
@@ -520,20 +527,23 @@ class FleetGrabExecutionAndFaultTest(_GrabBase):
 
         # 故障 B：停旧失败 → 进 cleanup_failed 保留双机，通过 resolve(retry_stop_old) 完成善后
         self.plat.fail["/workManage/stop"] = "平台停机接口报错"
+        hosts_b, hst_b = self._fake_hosts([], cfg=cfg)
         t2, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0 + 30)
         self._init_op(cfg, "grab", ["22-15151"])
         with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
             FO.run_grab(cfg, cli, t2["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
                         ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
-                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda msgs, **kw: None, t=T0 + 40)
+                        tcp=lambda n, p: False, hosts=hosts_b, notify_fn=lambda msgs, **kw: None, t=T0 + 40)
         st2 = next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])
         self.assertEqual(st2["status"], "cleanup_failed")
-        self.assertEqual(hst["removed"], [])
+        self.assertEqual(hst_b["removed"], [])
         self.plat.fail.pop("/workManage/stop")
         self._init_op(cfg, "grab_resolve", ["22-15151"])
-        FO.run_grab_resolve(cfg, cli, t2["id"], "retry_stop_old", pace=0, poll=0, hosts=hosts, t=T0 + 50)
+        FO.run_grab_resolve(cfg, cli, t2["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts_b, t=T0 + 50)
         self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])["status"], "done")
-        self.assertEqual(hst["removed"], ["22-15151"])
+        self.assertEqual(hst_b["removed"], ["22-15151"])
 
     def test_submit_response_lost_no_resubmit_and_recheck_busy_keeps_both(self):
         cfg = self._cfg(public_max=4)
@@ -612,6 +622,179 @@ class FleetGrabExecutionAndFaultTest(_GrabBase):
         bad_msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4020, notify_fn=lambda m, **kw: None)
         self.assertTrue(any("损坏" in m for m in bad_msgs))
         self.assertEqual(F.state_file(FG.STATE_FILE).read_text(encoding="utf-8"), "{corrupt")
+
+
+class FleetGrabReviewRegressionsTest(_GrabBase):
+    """8. PR #1101 首轮审查 6 项回归测试（P1×2 + P2×4）。"""
+
+    def test_retry_stop_old_enforces_full_safety_checks(self):
+        from labmon import borrow as B
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self.plat.fail["/workManage/stop"] = "停机接口临时报错"
+        task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": False}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 10)
+        self.plat.fail.pop("/workManage/stop")
+        stops = []
+        orig_stop = cli.stop
+        cli.stop = lambda jid: (stops.append(jid), orig_stop(jid))[-1]
+        # 1) 旧机此时正在跑实验且未授强停 → 阻断，保留 cleanup_failed，绝不调用 cli.stop
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("job", "train.py"), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 20)
+        self.assertEqual(stops, [])
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])["status"], "cleanup_failed")
+        # 2) 新机 SSH 不可达 → 阻断防双空
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (255, "", "down"),
+                            hosts=hosts, t=T0 + 25)
+        self.assertEqual(stops, [])
+        # 3) 源机进入归还借用中 → 阻断
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        with mock.patch.object(B, "is_returning", return_value=True):
+            FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                                probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                                hosts=hosts, t=T0 + 28)
+        self.assertEqual(stops, [])
+        # 4) 全部条件满足 → 正常停旧并闭环
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 30)
+        self.assertEqual(stops, ["j-alice"])
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])["status"], "done")
+        self.assertEqual(hst["removed"], ["22-15151"])
+
+    def test_same_node_crash_recovers_orphaned_tasks(self):
+        cfg = self._cfg(public_max=4)
+        self._login(T0)
+        # 两个同节点崩溃遗留任务：t_run 停在提交前 running；t_sub 已进入 submitting（均无 waiting 任务）
+        t_run, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        t_sub, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 1)
+        FG.mark_running(t_run["id"], now=T0 + 2)
+        FG.mark_running(t_sub["id"], now=T0 + 2)
+        FG.mark_submitting(t_sub["id"], now=T0 + 3)
+        # 模拟同节点重启前遗留死掉的 op.json（lease_owner 保持同一节点 ID）
+        save_json(F.state_file("op.json"), {"kind": "grab", "active": True, "pid": 999999, "ids": ["22-15151"],
+                                            "task_id": t_run["id"], "steps": [{"name": "抢卡", "state": "run", "note": None}]})
+        notes = []
+        msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 100, notify_fn=lambda m, **kw: notes.extend(m))
+        by_id = {x["id"]: x for x in FG.load_state()["tasks"]}
+        self.assertEqual(by_id[t_run["id"]]["status"], "paused")
+        self.assertEqual(by_id[t_sub["id"]]["status"], "needs_reconcile")
+        self.assertIsNone(FG.grab_active_for("22-15151"))
+        self.assertGreaterEqual(len(msgs), 2)
+        self.assertTrue(any("已冻结待核对" in m for m in notes))
+
+        # 验证经 FO.op() 清理死 grab op.json 也能立即恢复孤儿任务
+        t_hand, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 110)
+        FG.mark_running(t_hand["id"], now=T0 + 111)
+        FG.update_task(t_hand["id"], lambda x: (x.update(status="handoff"), x["attempt"].update(submit_sent=True)), now=T0 + 112)
+        save_json(F.state_file("op.json"), {"kind": "grab", "active": True, "pid": 999999, "ids": [],
+                                            "task_id": t_hand["id"], "steps": [{"name": "抢卡", "state": "run", "note": None}]})
+        FO.op()
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_hand["id"])["status"], "needs_reconcile")
+
+    def test_pause_requested_mid_preflight_blocks_submit_atomically(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, _ = self._fake_hosts([], cfg=cfg)
+        task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        submits = []
+        orig_submit, orig_clone = cli.submit, cli.clone
+
+        def _clone_and_pause(jid):
+            # 模拟预检中途管理员点击暂停
+            FG.pause_task(task["id"], account="boss", reason="手工紧急暂停", t=T0 + 5)
+            return orig_clone(jid)
+
+        cli.clone = _clone_and_pause
+        cli.submit = lambda c: (submits.append(c), orig_submit(c))[-1]
+        FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, probe=lambda sid, **kw: ("idle", ""),
+                    tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 10)
+        after = next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])
+        self.assertEqual(submits, [])
+        self.assertEqual(after["status"], "paused")
+        self.assertFalse(after["attempt"]["submit_sent"])
+        self.assertFalse(after.get("pause_requested", False))
+
+    def test_auto_grab_passes_created_by_for_self_open_to_me(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        U.add("boss", "admin", "init", person="ALICE")
+        b = FO.boot()
+        b["23-tpl"] = {"holder": "ALICE", "job": "ALICE", "pool": POOL_A, "clone": _clone("ALICE", 15160, "p-pub-a", gpus=2, spec="sp-a2")}
+        save_json(F.state_file("boot.json"), b)
+        task, _ = FG.create_task(cfg, {"mode": "open", "holder": "ALICE", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
+        started = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda kind, c, **kw: started.append((kind, kw)),
+                          notify_fn=lambda m, **kw: None, rng=random.Random(1), human=lambda: None)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][1].get("account"), "boss")
+        # 即使直接调 run_grab 未显式传 account，也能从 task.created_by 兜底判定 to_me=True 并登记自用主机
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self._init_op(cfg, "grab", [])
+        with mock.patch.object(FO, "_restore_worker", return_value="worker 已拉起"):
+            FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, ssh_poll=0,
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 410)
+        after = next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])
+        self.assertEqual(after["status"], "done")
+        self.assertEqual(len(hst["mine_added"]), 1)
+        self.assertEqual(hst["added"], [])
+
+    def test_priority_zero_ranks_highest_in_sorted_waiting_and_view(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        t10, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 10}, account="boss", t=T0)
+        t0, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 0}, account="boss", t=T0 + 1)
+        t50, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 50}, account="boss", t=T0 + 2)
+        st = FG.load_state()
+        self.assertEqual([x["id"] for x in FG.sorted_waiting(st)], [t0["id"], t10["id"], t50["id"]])
+        self.assertEqual([x["id"] for x in FG.view(cfg, t=T0 + 5)["tasks"]], [t0["id"], t10["id"], t50["id"]])
+        picked = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda kind, c, **kw: picked.append(kw["task_id"]),
+                          notify_fn=lambda m, **kw: None, rng=random.Random(1), human=lambda: None)
+        self.assertEqual(picked, [t0["id"]])
+
+    def test_specs_and_start_errors_notify_on_tripped(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        # 1) 目标池 specs() 连续 3 次失败触发 tripped 时发送告警通知
+        t_sp, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
+        self.plat.fail["/submitWork/getResourceSpecification/p-pub-a"] = "规格接口 502"
+        notes_sp = []
+        for i in range(3):
+            FG.edit_state(lambda d: d.update(next_check_at=T0 + i * 1000))
+            FG.update_task(t_sp["id"], lambda x: x.update(next_retry_at=None), now=T0 + i * 1000)
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + i * 1000 + 1, client=cli,
+                              notify_fn=lambda m, **kw: notes_sp.extend(m), rng=random.Random(i), human=lambda: None)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_sp["id"])["status"], "tripped")
+        self.assertTrue(any("已自动熔断暂停" in m and t_sp["id"] in m for m in notes_sp))
+        self.plat.fail.pop("/submitWork/getResourceSpecification/p-pub-a")
+
+        # 2) start_fn 连续 3 次非瞬态异常触发 tripped 同样发送告警通知
+        t_st, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 4000)
+        notes_st = []
+
+        def _boom(*a, **kw):
+            raise RuntimeError("非瞬态启动错误")
+
+        for i in range(3):
+            FG.edit_state(lambda d: d.update(next_check_at=T0 + 4500 + i * 1000))
+            FG.update_task(t_st["id"], lambda x: x.update(next_retry_at=None), now=T0 + 4500 + i * 1000)
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4500 + i * 1000 + 1, client=cli, start_fn=_boom,
+                              notify_fn=lambda m, **kw: notes_st.extend(m), rng=random.Random(i), human=lambda: None)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_st["id"])["status"], "tripped")
+        self.assertTrue(any("已自动熔断暂停" in m and t_st["id"] in m for m in notes_st))
 
 
 class FleetGrabConflictAndCapsTest(_GrabBase):

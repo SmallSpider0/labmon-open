@@ -270,7 +270,7 @@ def _live(st: dict) -> bool:
     return any(t.name == name and t.is_alive() for t in threading.enumerate())
 
 
-def op() -> dict:
+def op(*, _recover_grab: bool = True) -> dict:
     """当前（或上一次）操作的进度。做到一半看板服务重启了、或线程没了，就标成停在那一步。"""
     st = load_json(F.state_file("op.json"), {})
     if st.get("active") and not _live(st):
@@ -287,6 +287,11 @@ def op() -> dict:
         st = F.edit_state("op.json", f)
         if cut:
             _op_event("op_fail", st, f"停在「{cut[0] or '?'}」：{why}")
+            if _recover_grab and st.get("kind") == "grab" and LS.primary():
+                try:
+                    _recover_orphaned_grab(board_now(), active_op=st)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"恢复崩溃遗留抢卡任务出错：{exc}")
     return st
 
 
@@ -1036,7 +1041,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         st.clear()
         st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
                   person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
-                  auto_mode=kw.get("auto_mode"),
+                  auto_mode=kw.get("auto_mode"), task_id=kw.get("task_id"),
                   servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
         return reserved, st
 
@@ -5743,32 +5748,108 @@ def _grab_ready_new_service(
     return note
 
 
+def _grab_thread_alive() -> bool:
+    """检查当前进程是否存在活跃或正在启动中的 fleet-grab 后台线程。"""
+    with LOCK:
+        if any(t.name == "fleet-grab" for t in _STARTING):
+            return True
+    return any(t.name == "fleet-grab" and t.is_alive() for t in threading.enumerate())
+
+
+def _recover_orphaned_grab(
+    now: float, *, active_op: dict[str, Any] | None = None, notify_fn: _Notify | None = None,
+) -> list[str]:
+    """同节点崩溃重启后恢复无人执行的在途抢卡任务并写审计日志/发告警（唯一实现）。"""
+    recovered = FG.recover_orphaned_tasks(now, active_op=active_op, live_grab_thread=_grab_thread_alive())
+    msgs: list[str] = []
+    for task in recovered:
+        tid = str(task.get("id") or "")
+        st = str(task.get("status") or "")
+        note = str(task.get("last_note") or "")
+        if st == "needs_reconcile":
+            msg = f"【高优告警】同节点重启检测到在途抢卡任务 {tid}（{task.get('holder')} → {task.get('target_pool')}）已冻结待核对：{note}"
+        else:
+            msg = f"同节点重启检测到抢卡任务 {tid}（{task.get('holder')} → {task.get('target_pool')}）中断于提交前，已自动暂停：{note}"
+        log_events([{"kind": "grab", "host": task.get("sid"), "who": task.get("holder"), "msg": msg}], now)
+        _grab_notify(task, msg, notify_fn=notify_fn)
+        msgs.append(msg)
+    return msgs
+
+
+def _grab_record_error_and_notify(
+    task_id: str, err: str, *, now: float, s: dict | None = None,
+    notify_fn: _Notify | None = None, count_error: bool = True,
+) -> tuple[bool, int, dict[str, Any]]:
+    """记录抢卡任务非满卡错误；首次达到熔断阈值转 tripped 时统一写事件并通知管理员与持有人（唯一实现）。"""
+    tripped, cnt, t_after = FG.record_task_error(task_id, err, now=now, count_error=count_error)
+    if tripped:
+        msg = f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动熔断暂停：{err}"
+        log_events([{"kind": "grab", "host": t_after.get("sid"), "who": t_after.get("holder"), "msg": msg}], now)
+        _grab_notify(t_after, msg, s=s, notify_fn=notify_fn)
+    return tripped, cnt, t_after
+
+
+def _grab_verify_before_retire(
+    r: _Run, cli: P.Client, cfg: dict, task: dict[str, Any], old: dict, new_jid: str | None,
+    *, probe: _Probe, probe_mine: _Probe, ssh_fn: F.SSH | None = None,
+    check_new_health: bool = False, err_cls: type[Exception] = _GrabCleanupFailed,
+    now: float | None = None,
+) -> dict:
+    """停旧前完整安全复核（正常先开后停与 cleanup_failed 的 retry_stop_old 善后共用唯一实现）：
+    1. 主备租约仍为主节点；
+    2. 新作业在平台仍处于运行态（隔时善后额外核实新机仍在主机清单且 SSH/服务健康，防双空）；
+    3. 源机仍满足准入条件（非借用中/非归还中/非升格常驻/非算力池）；
+    4. 实时探测源机状态并校验在跑实验风险与 force_ack（未授权强停绝不停旧机）。"""
+    if not LS.primary():
+        raise err_cls("停旧前主备租约变更，已保留双机，请人工核对后善后")
+    njid = str(new_jid or "").strip()
+    if not njid:
+        raise err_cls("缺少新作业 ID，无法核实新机运行状态，已保留旧机以防双空")
+    r.human()
+    n_roles = cli.roles(njid)
+    if _roles_state(n_roles)[0] != "active":
+        raise err_cls(f"停旧前复核发现新作业 {njid} 未处于运行态，已保留旧机，请人工核对")
+    if check_new_health:
+        att = task.get("attempt") if isinstance(task.get("attempt"), dict) else {}
+        new_sid = str(att.get("new_sid") or "").strip()
+        new_srv = next((x for x in FB.slots(cfg) if x["id"] == new_sid), None) if new_sid else None
+        if new_srv is None:
+            raise err_cls(f"停旧前复核发现新机 {new_sid or '(未登记)'} 已不在主机清单中，已保留旧机以防双空")
+        ssh_chk = ssh_fn or F.ssh
+        rc, _out, _err = ssh_chk(new_srv, "true", timeout=60)
+        if rc != 0:
+            raise err_cls(f"停旧前复核发现新机 {new_sid} SSH 不可达（rc={rc}），已保留旧机以防双空")
+    cur_old = next((x for x in FB.slots(cfg) if x["id"] == old["id"]), None)
+    if cur_old is None:
+        raise err_cls(f"停旧前发现源机 {old['id']} 已不在主机清单中，请人工核对")
+    ok_src, src_why = FG.check_source_eligible(cfg, cur_old)
+    if not ok_src:
+        raise err_cls(f"停旧前源机状态变化（{src_why}），已保留双机请人工善后")
+    st, what, lw = _grab_probe_source(cur_old, probe, probe_mine)
+    if st is None:
+        raise err_cls(f"停旧前无法探测旧机 {old['id']} 状态，已保留双机请人工核对")
+    risk_why = _risk(cur_old, st, what, lw, kind="grab")
+    if risk_why:
+        if not task.get("force_ack"):
+            raise err_cls(f"停旧前复核发现旧机 {old['id']} {risk_why}，未授强停已保留双机，请人工善后")
+        log_events([{"kind": "grab_force_ack", "host": cur_old["id"],
+                     "who": task.get("force_ack_by") or task.get("created_by"),
+                     "msg": f"自动抢卡任务 {task['id']} 停旧复核已凭强停授权放行（旧机 {cur_old['id']} 当前{risk_why}）"}],
+                   now if now is not None else board_now())
+    return cur_old
+
+
 def _grab_recheck_and_retire_old(
     r: _Run, cli: P.Client, cfg: dict, task: dict[str, Any], old: dict, oj: dict, nj: dict,
     *, hosts: _HostEdits, probe: _Probe, probe_mine: _Probe, wait_s: float, poll: float,
     now_fn: Callable[[], float],
 ) -> None:
     """停旧前第二次复核 + 停止旧作业 + 两阶段配置提交第 2 阶段退役旧机。"""
-    if not LS.primary():
-        raise _GrabCleanupFailed("停旧前主备租约变更，已保留双机，请人工核对后善后")
-    # 核实新作业仍在运行
-    r.human()
-    n_roles = cli.roles(nj["id"])
-    if _roles_state(n_roles)[0] != "active":
-        raise _GrabCleanupFailed(f"停旧前复核发现新作业 {nj.get('id')} 未处于运行态，已保留旧机，请人工核对")
-    # 复核源机非借用且状态未生变
-    cur_old = next((x for x in FB.slots(cfg) if x["id"] == old["id"]), None)
-    if cur_old is None:
-        raise _GrabCleanupFailed(f"停旧前发现源机 {old['id']} 已不在主机清单中，请人工核对")
-    ok_src, src_why = FG.check_source_eligible(cfg, cur_old)
-    if not ok_src:
-        raise _GrabCleanupFailed(f"停旧前源机状态变化（{src_why}），已保留双机请人工善后")
-    st, what, lw = _grab_probe_source(cur_old, probe, probe_mine)
-    if st is None:
-        raise _GrabCleanupFailed(f"停旧前无法探测旧机 {old['id']} 状态，已保留双机请人工核对")
-    risk_why = _risk(cur_old, st, what, lw, kind="grab")
-    if risk_why and not task.get("force_ack"):
-        raise _GrabCleanupFailed(f"停旧前复核发现旧机 {old['id']} {risk_why}，未授强停已保留双机，请人工善后")
+    cur_old = _grab_verify_before_retire(
+        r, cli, cfg, task, old, str(nj.get("id") or ""),
+        probe=probe, probe_mine=probe_mine, check_new_health=False,
+        err_cls=_GrabCleanupFailed, now=now_fn(),
+    )
 
     FG.update_task(
         task["id"],
@@ -5776,18 +5857,18 @@ def _grab_recheck_and_retire_old(
                    (x.get("attempt") or {}).update(old_stop_sent=True, stage="retiring")),
         now=now_fn(),
     )
-    old_hid = C.fleet_host_id(old) or old["id"]
+    old_hid = C.fleet_host_id(cur_old) or cur_old["id"]
     try:
-        stop_job(r, cli, old["id"], oj, old["job"], wait_s, poll,
-                 hid=old_hid if C.is_scm_slot(old) else None, pool=old["pool"])
+        stop_job(r, cli, cur_old["id"], oj, cur_old["job"], wait_s, poll,
+                 hid=old_hid if C.is_scm_slot(cur_old) else None, pool=cur_old["pool"])
     except Exception as exc:  # noqa: BLE001 — 停旧失败一律进入 cleanup_failed 保留双机
         raise _GrabCleanupFailed(f"停止旧作业 {oj.get('id')} 失败：{exc}") from None
 
     FG.update_task(task["id"], lambda x: (x.get("attempt") or {}).update(old_stopped=True), now=now_fn())
     try:
-        _mark_off(hosts, old, oj, now_fn(), drop=True)
+        _mark_off(hosts, cur_old, oj, now_fn(), drop=True)
     except Exception as exc:  # noqa: BLE001 — 旧作业已停但清配置失败
-        raise _GrabCleanupFailed(f"旧作业已停但清理旧登记 {old['id']} 失败：{exc}") from None
+        raise _GrabCleanupFailed(f"旧作业已停但清理旧登记 {cur_old['id']} 失败：{exc}") from None
     FG.update_task(task["id"], lambda x: (x.get("attempt") or {}).update(old_retired=True), now=now_fn())
 
 
@@ -5820,14 +5901,11 @@ def _grab_submit_and_handoff(
 
     def _on_before_submit() -> None:
         nonlocal sent_local
-        FG.update_task(
-            task_id,
-            lambda x: (
-                x.update(status="submitting", last_note="已持久化提交意图，正在向平台提交新作业"),
-                (x.get("attempt") or {}).update(submit_sent=True, submit_at=round(now_fn()), stage="submitting"),
-            ),
-            now=now_fn(),
-        )
+        outcome, cur_t = FG.mark_submitting(task_id, now=now_fn())
+        if outcome == "paused":
+            raise _GrabPauseTask(cur_t.get("last_note") or "提交前收到暂停请求，已安全暂停，未向平台提交")
+        if outcome != "submitting":
+            raise _GrabPauseTask(f"提交前任务状态已变为 {cur_t.get('status')}，已中止提交")
         sent_local = True
         mark_sent(True)
 
@@ -5941,7 +6019,14 @@ def _grab_handle_failure(
     if isinstance(exc, _GrabPauseTask):
         _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
         msg = str(exc)
-        FG.update_task(task_id, lambda x: x.update(status="paused", last_note=msg), now=now)
+
+        def _mark_paused(x: dict[str, Any]) -> None:
+            x.pop("pause_requested", None)
+            if x.get("status") not in FG.TERMINAL_STATUSES and x.get("status") not in ("needs_reconcile", "cleanup_failed"):
+                x["status"] = "paused"
+                x["last_note"] = msg
+
+        FG.update_task(task_id, _mark_paused, now=now)
         r.done(msg)
         if task is not None:
             _grab_notify(task, f"自动抢卡任务 {task_id} 已自动暂停：{msg}", s=old, notify_fn=notify_fn)
@@ -5971,11 +6056,8 @@ def _grab_handle_failure(
     _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
     if isinstance(exc, P.AuthError) and cli is not None:
         logout(f"自动抢卡时平台登录失效，已退出：{exc}", mark_expired=True, lost_why=str(exc), t=now, expect_cli=cli)
-    tripped, cnt, t_after = FG.record_task_error(task_id, str(exc), now=now, count_error=True)
+    _, _, t_after = _grab_record_error_and_notify(task_id, str(exc), now=now, s=old, notify_fn=notify_fn, count_error=True)
     r.fail(exc, t_after.get("last_note"))
-    if tripped:
-        _grab_notify(t_after, f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动熔断暂停：{exc}",
-                     s=old, notify_fn=notify_fn)
 
 
 def run_grab(
@@ -6023,8 +6105,9 @@ def run_grab(
         if task.get("pause_requested"):
             raise _GrabPauseTask("收到暂停请求，已在提交前安全退出")
 
+        eff_account = account or task.get("created_by")
         platform_conf(cfg)
-        cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
+        cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=eff_account)
 
         oj: dict | None = None
         old_already_stopped = False
@@ -6061,7 +6144,7 @@ def run_grab(
 
         nj, new_srv, ep = _grab_submit_and_handoff(
             r, cli, cfg, task, old, oj, plan,
-            key=old["id"] if old else "new", account=account, wait_s=wait_s, poll=poll,
+            key=old["id"] if old else "new", account=eff_account, wait_s=wait_s, poll=poll,
             ssh_fn=ssh_fn, forget_fn=forget_fn, ssh_poll=ssh_poll, ssh_wait_s=ssh_wait_s,
             hosts=hosts, probe=probe, start_worker=start_worker, ovr=ovr,
             stop_old_worker=stop_old_worker, now_fn=now_fn, mark_sent=_set_sent,
@@ -6181,6 +6264,7 @@ def run_grab_resolve(
     cfg: dict, cli: P.Client | None, task_id: str, action: str, *, account: str | None = None,
     password: Callable[[str], str] = P.password, client_factory: Callable[[str], P.Client] | None = None,
     pace: float = 1.0, poll: float = 10, wait_s: float = 600,
+    probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None,
     hosts: _HostEdits | None = None, t: float | None = None,
 ) -> None:
     """对 cleanup_failed / needs_reconcile 任务执行显式人工善后（retry_stop_old / retire_old / mark_cleaned / reset_waiting）。"""
@@ -6268,10 +6352,24 @@ def run_grab_resolve(
             r.human()
             o_roles = cli.roles(old_jid)
             o_st, _ = _roles_state(o_roles)
+            cur_old = old
             oj_row = {"id": old_jid, "taskName": old["job"], "poolName": old["pool"]}
             if o_st != "terminal":
-                stop_job(r, cli, old["id"], oj_row, old["job"], wait_s, poll, pool=old["pool"])
-            _mark_off(hosts, old, oj_row, now_fn(), drop=True)
+                try:
+                    cur_old = _grab_verify_before_retire(
+                        r, cli, cfg, task, old, str(att.get("new_job_id") or ""),
+                        probe=probe, probe_mine=probe_mine, ssh_fn=ssh_fn or F.ssh,
+                        check_new_health=True, err_cls=P.PlatformError, now=now_fn(),
+                    )
+                except P.PlatformError as exc:
+                    err_msg = str(exc)
+                    FG.update_task(task_id, lambda x: x.update(last_err=err_msg, last_note=err_msg), now=now_fn())
+                    raise
+                oj_row = {"id": old_jid, "taskName": cur_old["job"], "poolName": cur_old["pool"]}
+                old_hid = C.fleet_host_id(cur_old) or cur_old["id"]
+                stop_job(r, cli, cur_old["id"], oj_row, cur_old["job"], wait_s, poll,
+                         hid=old_hid if C.is_scm_slot(cur_old) else None, pool=cur_old["pool"])
+            _mark_off(hosts, cur_old, oj_row, now_fn(), drop=True)
             FG.update_task(
                 task_id,
                 lambda x: (x.update(status="done", done_at=round(now_fn()), last_err=None,
@@ -6409,7 +6507,7 @@ def _try_grab_before_recover(
         spec_id = str(picked["specificationId"])
         FG.mark_running(task["id"], now=now, target_spec=spec_id)
         (start_fn or start)(
-            "grab", cfg, ids=[s["id"]], task_id=task["id"], auto_mode="grab",
+            "grab", cfg, ids=[s["id"]], account=task.get("created_by"), task_id=task["id"], auto_mode="grab",
             target_spec=spec_id, pool_rows=rows, pool_specs=specs,
         )
         return True
@@ -6426,6 +6524,7 @@ def _grab_pick_from_pools(
     cfg: dict, cli: P.Client, rows: list[dict], ready_cands: list[dict[str, Any]], st: dict[str, Any],
     *, now: float, next_at: int, force_s: float, slot_map: dict[str, dict], hosts_by_id: dict[str, dict],
     fleet_sts: dict[str, dict], boots: dict, busy_ids: set[str], human_fn: Callable[[], None],
+    notify_fn: _Notify | None = None, out: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, list[dict] | None, str | None, str, dict[str, Any], bool]:
     """从单次 pools() 结果中筛选至多 1 个有余量目标池并最多调 1 次 specs()，返回 (task, spec, specs, pool, result, pool_cool, auth_lost)。"""
     pool_cool = dict(st.get("pool_cool") or {})
@@ -6466,7 +6565,13 @@ def _grab_pick_from_pools(
             FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
             return None, None, None, inspected_pool, "auth_failed", pool_cool, True
         except (P.PlatformError, OSError) as exc:
-            FG.record_task_error(task["id"], f"查询目标池 {tpool} 规格失败：{exc}", now=now, count_error=True)
+            err = f"查询目标池 {tpool} 规格失败：{exc}"
+            tripped, cnt, _ = _grab_record_error_and_notify(
+                task["id"], err, now=now, s=slot_map.get(sid) if sid else None,
+                notify_fn=notify_fn, count_error=True,
+            )
+            if tripped and out is not None:
+                out.append(f"自动抢卡任务 {task['id']} 连续 {cnt} 次出错已自动熔断暂停：{err}")
             check_res = "spec_error"
             break
         if FB._has_spec_id(specs) or specs == []:
@@ -6505,7 +6610,8 @@ def auto_grab_tick(
     cfg = cfg if cfg is not None else F.conf()
     if not cfg:
         return []
-    if op().get("active") or DP.restarting():
+    cur_op = op(_recover_grab=False)
+    if cur_op.get("active") or DP.restarting():
         return []
     now = board_now() if t is None else t
     out: list[str] = []
@@ -6523,6 +6629,8 @@ def auto_grab_tick(
         else:
             notify([msg], cat="fleet_ops")
         return [msg]
+
+    out += _recover_orphaned_grab(now, active_op=cur_op, notify_fn=notify_fn)
 
     for exp_t in FG.expire_due_tasks(now):
         emsg = f"自动抢卡任务 {exp_t['id']}（{exp_t['holder']} → {exp_t['target_pool']}）守候到期，已自动结束"
@@ -6610,6 +6718,7 @@ def auto_grab_tick(
             cfg, cli, rows if isinstance(rows, list) else [], ready_cands, st,
             now=now, next_at=next_at, force_s=force_s, slot_map=slot_map, hosts_by_id=hosts_by_id,
             fleet_sts=fleet_sts, boots=boots, busy_ids=busy_ids, human_fn=human_fn,
+            notify_fn=notify_fn, out=out,
         )
         if auth_lost:
             return out
@@ -6631,6 +6740,7 @@ def auto_grab_tick(
             (start_fn or start)(
                 "grab", cfg,
                 ids=[selected_task["sid"]] if selected_task.get("sid") else [],
+                account=selected_task.get("created_by"),
                 task_id=selected_task["id"], auto_mode="grab",
                 target_spec=selected_spec, pool_rows=rows, pool_specs=selected_specs_list,
             )
@@ -6639,7 +6749,14 @@ def auto_grab_tick(
                 if _is_transient_start_busy(exc):
                     FG.update_task(selected_task["id"], lambda x: x.update(status="waiting", last_note="平台通道忙，下轮继续") if x.get("status") == "running" else None, now=now)
                 else:
-                    FG.record_task_error(selected_task["id"], str(exc), now=now, count_error=True)
+                    sid_sel = selected_task.get("sid")
+                    tripped, cnt, _ = _grab_record_error_and_notify(
+                        selected_task["id"], str(exc), now=now,
+                        s=slot_map.get(sid_sel) if sid_sel else None,
+                        notify_fn=notify_fn, count_error=True,
+                    )
+                    if tripped:
+                        out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动熔断暂停：{exc}")
             except Exception:  # noqa: BLE001
                 pass
     return out
