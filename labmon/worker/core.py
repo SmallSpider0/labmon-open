@@ -1276,6 +1276,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                "v_back": u.get("v_back", 0) if gpu_used else None,
                "v_tail": round(max(0.0, now - u["v_off"]) / 60, 1) if gpu_used and u.get("v_off") is not None else 0.0 if gpu_used else None,
                "cores_mean": round(u["cpu_s"] / u["wall_s"], 2) if u.get("wall_s") else None,
+               "cpu_s": round(u["cpu_s"], 1) if u.get("cpu_s") is not None else None,
                "conc": u.get("conc"),                  # 同卡平均几条 labmon 任务（含自己；不用卡的为 None）：duration 按它挑同类记录（#67）
                # 核数与读写的 1 分钟峰值（MiB/s）、累计读写字节（rchar / wchar，含共享盘与命中页缓存的），清单的 cpus=、io= 提示（cores_peak 是同类 CPU 估计的历史）
                "cores_peak": u.get("cores_peak"), "rd_peak": u.get("rd_peak"), "wr_peak": u.get("wr_peak"), "rd_b": u.get("rd_b"), "wr_b": u.get("wr_b"),
@@ -2892,6 +2893,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                       "run": self.own_runs(now),
                       **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
             "running": [dict(self.job_view(j, now=now), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
+                             cards=round(self.job_cards(j), 3),
+                             **({"cpu_s": round((j.get("use") or {})["cpu_s"], 1)} if (j.get("use") or {}).get("cpu_s") is not None else {}),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),
                              io_sus=j.get("io_sus"),   # 记过读写拥塞嫌疑的时刻（io_suspect；接管时找回，同一任务不重复记）
                              # 这一次运行判过的开跑核数给少、给多（cpu_hints，#46）：看板据此出只给实验会话的 cpu_low:、cpu_high:，按 cls 合并同类（#91）

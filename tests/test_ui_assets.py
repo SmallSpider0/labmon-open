@@ -170,6 +170,8 @@ class PageContractTest(LargeTest):
         self.assertNotIn("worker_home", view["hosts"][0])
         self.assertEqual(caps.host_caps(host), caps.caps_of_entry(view["hosts"][0]))
         self.assertTrue(view["projects"][0]["lanes"])
+        self.assertIn("totals", project)
+        self.assertIn("totals", view["projects"][0])
         token = fixtures.make_token()
         records.log_events([{"kind": "config", "msg": "示例变更"}])
 

@@ -2,6 +2,7 @@
 /** @typedef {import("./types/api").HostEntry} HostEntry */
 /** @typedef {import("./types/api").LaneSnap} LaneSnap */
 /** @typedef {import("./types/api").AsyncCollectResp} AsyncCollectResp */
+/** @typedef {import("./types/api").ProjectTotals} ProjectTotals */
 /* 项目页（page.html）与看板（overview.html）共用：渲染时内联进页面（file:// 打开也能用）。 */
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
@@ -2692,4 +2693,59 @@ function reloginBackoffText(ss, {short = false} = {}) {
   const nextPart = bo?.nextTs ? `下次自动重试 ${bo.nextTs}` : "即将自动重试";
   const errPart = bo?.err ? `：${bo.err}` : "";
   return `${head}${nextPart}${errPart}`;
+}
+
+// 项目累计用量（卡·时 / CPU 核·时）唯一格式化与悬停说明（#1128，项目页与项目管理/已归档抽屉共用）
+/** @param {unknown} v */
+function fmtUsageHrs(v) {
+  const n = finiteNum(v);
+  if (n == null || n <= 0) return "0";
+  if (n < 0.1) return "<0.1";
+  return n >= 1000 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, "");
+}
+/** @param {unknown} sec */
+function _fmtUsageDay(sec) {
+  const n = finiteNum(sec);
+  if (n == null || n <= 0) return "";
+  const d = new Date(n * 1000);
+  return Number.isFinite(d.getTime()) ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : "";
+}
+/** @param {ProjectTotals | null | undefined} tot */
+function projTotalsTip(tot) {
+  if (!tot || typeof tot !== "object") return "累计用量：暂无记录";
+  const gh = finiteNum(tot.gpu_h) ?? 0, ch = finiteNum(tot.cpu_h) ?? 0, jobs = Math.max(0, Math.round(finiteNum(tot.jobs) ?? 0));
+  const lines = [];
+  if (gh > 0 || ch > 0 || jobs > 0) {
+    lines.push(`累计用量：${fmtUsageHrs(gh)} 卡·时 · ${fmtUsageHrs(ch)} 核·时（共 ${jobs} 次任务）`);
+  } else {
+    lines.push("累计用量：暂无记录");
+  }
+  const byGpu = Array.isArray(tot.by_gpu) ? tot.by_gpu.filter(x => x && (finiteNum(x.gpu_h) ?? 0) > 0) : [];
+  if (byGpu.length) {
+    lines.push("按卡型拆分：" + byGpu.map(x => `${x.gpu || "未知型号"} ${fmtUsageHrs(x.gpu_h)} 卡·时`).join(" · "));
+  }
+  const gd = _fmtUsageDay(tot.gpu_since), cd = _fmtUsageDay(tot.cpu_since);
+  if (gd && cd) {
+    lines.push(gd === cd ? `统计起点：${gd} 起（卡·时与 CPU 核·时同步累计）` : `统计起点：卡·时自 ${gd} 起 · CPU 核·时自 ${cd} 起`);
+  } else if (gd) {
+    lines.push(`统计起点：卡·时自 ${gd} 起（尚未采到实测 CPU 核·时，历史旧行不按峰值伪造）`);
+  } else if (cd) {
+    lines.push(`统计起点：CPU 核·时自 ${cd} 起`);
+  }
+  lines.push("口径：永久累计（含在跑实时增量，不受 30 天明细淘汰影响）；拼卡按显存占比估算，跳过占位保活与代收记录");
+  return lines.join("\n");
+}
+/**
+ * @param {ProjectTotals | null | undefined} tot
+ * @param {{prefix?: string, sep?: string, cls?: string, empty?: string}} [opt]
+ */
+function projTotalsHtml(tot, {prefix = "", sep = " · ", cls = "proj-tot num", empty = ""} = {}) {
+  if (!tot || typeof tot !== "object") return empty ? `<span class="sm mut">${esc(empty)}</span>` : "";
+  const gh = finiteNum(tot.gpu_h) ?? 0, ch = finiteNum(tot.cpu_h) ?? 0, jobs = finiteNum(tot.jobs) ?? 0;
+  const tipAttr = tip(projTotalsTip(tot));
+  if (gh <= 0 && ch <= 0 && jobs <= 0) {
+    return empty ? `<span class="sm mut" ${tipAttr}>${esc(empty)}</span>` : "";
+  }
+  const txt = `${prefix}${fmtUsageHrs(gh)} 卡·时${sep}${fmtUsageHrs(ch)} 核·时`;
+  return `<span class="${esc(cls)}" ${tipAttr}>${esc(txt)}</span>`;
 }

@@ -33,6 +33,8 @@ interface WorkerJob {
   hold?: boolean;
   gpu_n?: number | null;
   gpus?: readonly string[];
+  cards?: number;
+  cpu_s?: number;
 }
 
 export interface HostEntry extends HostDisplay {
@@ -138,6 +140,26 @@ export interface PoolSnap {
   pools: readonly PoolItem[];
 }
 
+export interface ProjectTotals {
+  gpu_h: number;
+  cpu_h: number;
+  jobs: number;
+  gpu_since?: number;
+  cpu_since?: number;
+  by_gpu?: readonly {gpu: string; gpu_h: number}[];
+}
+
+export interface ArchivedProject {
+  id: string;
+  title?: string;
+  t: number;
+  revision?: string;
+  by?: string | null;
+  regs?: readonly {host: string; root: string; jobs: string}[];
+  skipped?: readonly string[];
+  totals?: ProjectTotals;
+}
+
 export interface OverviewSnap {
   generated: number;
   hosts: readonly HostEntry[];
@@ -148,7 +170,9 @@ export interface OverviewSnap {
     generated: number | null;
     alerts: number;
     lanes: readonly Pick<LaneSnap, "host" | "label" | "queue">[];
+    totals?: ProjectTotals;
   }[];
+  archived?: readonly ArchivedProject[];
   colors: Readonly<Record<string, string>>;
   notices: readonly string[];
   regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];
@@ -169,6 +193,7 @@ export interface ProjectSnap {
   jobs: readonly JobSnap[];
   groups: readonly {id: string; label: string; total: number; done: number; running: number; queued: number; failed: number}[];
   alerts: readonly {key: string; to: string; msg: string; page?: string}[];
+  totals?: ProjectTotals;
   thresholds: {stale_s: number};
 }
 

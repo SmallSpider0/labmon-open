@@ -670,7 +670,8 @@ function projOwnerSec(p) {
     </select></label></div>${accErr(ACC.loadError.users, false)}${accLine("load")}${pjErr()}`;
   const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, "保存");
   const edit = canWrite() && ME.account ? popConfirm(b, open, form, go, true) : "";
-  return dSec("项目归属", `${permissionRow("归属", label, edit)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
+  const totHtml = projTotalsHtml(p.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"});
+  return dSec("项目归属", `${permissionRow("归属", label, edit)}${permissionRow("累计用量", totHtml)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
 }
 function projDrawer(id) {
   const p = D.projects.find(x => x.id === id);
@@ -705,6 +706,7 @@ function archDrawer() {
   const card = e => {
     const rg = e.regs || [], sk = e.skipped || [];
     const kv = [["项目 id", `<code>${esc(e.id)}</code>`], ["归档于", esc(ts(e.t))],
+      ["累计用量", projTotalsHtml(e.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"})],
       ["移除的登记", rg.length ? `<details class="dfold"><summary class="sm">${rg.length} 条</summary>${rg.map(x => `<div class="sm"><code>${esc(nrm(x.root))}/<b>${esc(x.jobs)}</b></code> <span class="mut">${esc(x.host)}</span></div>`).join("")}</details>`
         : `<span class="mut">没有</span>`]];
     if (sk.length) kv.push(["没动", sk.map(x => `<div class="sm">${esc(x)}</div>`).join("")]);

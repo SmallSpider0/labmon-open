@@ -600,4 +600,20 @@ module.exports = function register(ctx) {
     const U = accCtx(OVU, {...OWNER_ME, pool_member: true}); ok(run(U, 'canUseHost("pool")'), "池成员该能用 pool");
     ok(!run(accCtx(OVU, OWNER_ME), 'canUseHost("pool")'), "不是池成员不该能用 pool");
   });
+  t("totals", "项目累计用量展示（#1128）：管理抽屉与已归档抽屉展示卡·时/核·时与悬停拆分，总览首页项目行不塞入", () => {
+    const ov = deep(OV);
+    ov.projects[0].totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 18, gpu_since: 1790000000, cpu_since: 1792000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 100.5}, {gpu: "RTX 4090", gpu_h: 42.0}]};
+    ov.archived[0].totals = {gpu_h: 36.2, cpu_h: 0.0, jobs: 5, gpu_since: 1789000000, by_gpu: [{gpu: "A100", gpu_h: 36.2}]};
+    const C = ovCtx(ov, RR);
+    const homeHtml = page(C, "#/");
+    ok(!homeHtml.includes("proj-tot"), "总览首页项目行不得塞入累计用量");
+    const mHtml = drw(C, "#/p/proj-a/manage");
+    has(mHtml, "累计用量"); has(mHtml, "142.5 卡·时 / 680 核·时");
+    const mTip = tips(mHtml).find(x => x.includes("按卡型拆分")) || "";
+    ok(mTip.includes("NVIDIA A100 100.5 卡·时") && mTip.includes("RTX 4090 42 卡·时") && mTip.includes("拼卡按显存占比"), "管理抽屉悬停应含卡型拆分与拼卡口径");
+    const aHtml = drw(C, "#/archived");
+    has(aHtml, "累计用量"); has(aHtml, "36.2 卡·时 / 0 核·时");
+    const aTip = tips(aHtml).find(x => x.includes("尚未采到实测 CPU 核·时")) || "";
+    ok(aTip.includes("A100 36.2 卡·时"), "已归档项目缺实测 CPU 时应诚实注明并展示卡型拆分");
+  });
 };

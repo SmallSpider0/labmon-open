@@ -710,6 +710,11 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
     _storage(cfg, snap, glob_snap, t)
     _wait_gone(cfg, snap, out_dir, t)
+    snap["totals"] = DB.project_usage_totals(
+        projects=[cfg["id"]],
+        hosts=(glob_snap or {}).get("hosts"),
+        now=t,
+    ).get(cfg["id"], DB.empty_project_totals())
     snap["thresholds"] = {"stale_s": stale_limit(cfg["interval"], cfg["alerts"]["stale_min"])}      # 页面据此标“数据过期”，与 labmon wait 同一门槛
     save_json(sd / "state.json", state)
     return snap

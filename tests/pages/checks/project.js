@@ -2306,6 +2306,17 @@ function registerProjectPlanCols(ctx) {
     ok(!rc.includes('style="width:92px;'), "运行中进度文本不应再写死 width:92px");
     has(rc, "min-width:92px;flex:none;text-align:right", "运行中进度文本应使用 min-width:92px;flex:none 自适应大步数");
   });
+  t("totals", "项目页顶栏累计用量胶囊与悬停拆分、零记录隐藏与转义（#1128）", () => {
+    const p1 = deep(PJ);
+    p1.totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 12, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: "A100<img src=x>", gpu_h: 142.5}]};
+    const A = pjCtx(p1, EVN), h = app(A); clean(h, "带累计用量的项目页");
+    has(h, "累计 142.5 卡·时 · 680 核·时");
+    const tt = tips(h).find(x => x.includes("按卡型拆分")) || "";
+    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "项目页悬停应展示任务数、统计起点与口径");
+    const p0 = deep(PJ);
+    p0.totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
+    ok(!app(pjCtx(p0, EVN)).includes("proj-tot"), "零记录项目页顶栏应隐藏累计用量胶囊");
+  });
 }
 
 module.exports = function register(ctx) {

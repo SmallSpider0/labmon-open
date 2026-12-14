@@ -4437,7 +4437,7 @@ def live_snapshot() -> dict:
     主服务现填归档列表；不回写快照文件：/healthz 的 last_collect 是它的修改时刻（#163）。"""
     snap = snapshot()
     if snap and LS.primary():
-        snap["archived"] = PJ.archived_rows()
+        snap["archived"] = DB.attach_archived_totals(PJ.archived_rows())
     elif snap:
         snap["server"] = LS.view()
     return snap
