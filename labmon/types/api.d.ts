@@ -32,7 +32,7 @@ interface WorkerJob {
   project?: string | null;
   hold?: boolean;
   gpu_n?: number | null;
-  gpus?: readonly number[];
+  gpus?: readonly string[];
 }
 
 export interface HostEntry extends HostDisplay {
@@ -46,6 +46,96 @@ export interface HostEntry extends HostDisplay {
     external?: readonly WorkerJob[];
     waiting?: readonly (WorkerJob & {state?: string; why?: string})[];
   } | null;
+}
+
+export interface PoolUserStat {
+  user: string;
+  name: string;
+  pk?: string;
+  gpus: number;
+  running: number;
+  queued: number;
+  weight: number;
+  deserved: number;
+  active?: boolean;
+  admin?: boolean;
+}
+
+export interface PoolMyStat {
+  gpus: number;
+  running: number;
+  queued: number;
+  weight: number;
+  deserved_all: number;
+  deserved_active: number;
+}
+
+export interface PoolItem {
+  id: string;
+  host_id: string;
+  label: string;
+  exclusive: boolean;
+  auto_renew?: boolean | null;
+  members?: readonly string[];
+  member_weights?: Readonly<Record<string, number>>;
+  shares?: readonly {user: string; name: string; weight: number; pct: number; admin?: boolean}[];
+  active_w?: number;
+  total_w?: number;
+  contended?: boolean;
+  user_stats?: readonly PoolUserStat[];
+  my_stat?: PoolMyStat;
+  hosts: readonly {
+    id: string;
+    label: string;
+    returned?: boolean;
+    online: boolean;
+    down?: boolean;
+    drain?: boolean;
+    deadline?: boolean;
+    lease_end?: number | null;
+    gpus: number;
+    free_gpus: number;
+    running: number;
+    queued: number;
+    until?: number | null;
+    util?: number | null;
+    vram_used_mb?: number;
+    vram_total_mb?: number;
+    gpu_names?: readonly string[];
+  }[];
+  online: number;
+  total: number;
+  gpus: number;
+  free_gpus: number;
+  sched_free_gpus?: number;
+  max_free_gpus?: number;
+  gpu_specs?: readonly {
+    gpus: number;
+    total: number;
+    online: number;
+    sched: number;
+    drain: number;
+    offline: number;
+    free_hosts: number;
+    max_free: number;
+  }[];
+  running: number;
+  queued: number;
+  queue?: {
+    lists: number;
+    claims: Readonly<Record<string, number>>;
+    backlog: number;
+    queued_total?: number;
+    aid?: {n: number; rows: number};
+    items?: readonly Record<string, unknown>[];
+    items_total?: number;
+    items_truncated?: boolean;
+  };
+}
+
+export interface PoolSnap {
+  error?: string;
+  pools: readonly PoolItem[];
 }
 
 export interface OverviewSnap {
@@ -64,6 +154,7 @@ export interface OverviewSnap {
   regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];
   lan: {ok: boolean; since: number | null};
   fleet: FleetView | null;
+  pool?: PoolSnap | null;
 }
 
 export interface ProjectSnap {

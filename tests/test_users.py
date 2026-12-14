@@ -1028,16 +1028,16 @@ class ViewTest(UsersBase, SmallTest):
         self.assertNotIn("proj_meta", vu)
         self.assertNotIn("proj_meta", vc)
         # 2. 本池普通成员 amy：调度卡带纯匿名 people_w=3.0、绝不含他人项目；主机 status.share 剥离 person_weight；
-        #    本池 pool 只读保留 shares、member_weights 与共享队列统计（只有数），剥离原始 members
+        #    #1120 本池 pool 白名单脱敏：剥离具名 members / shares / member_weights / user_stats，仅留本人 my_stat 与共享队列统计
         self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
         self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (2, 3.0))
         self.assertNotIn("secret-other", json.dumps(vu["sched"], ensure_ascii=False))
         self.assertNotIn("person_weight", vu["hosts"][0]["status"]["share"])
-        self.assertNotIn("members", vu["pool"]["pools"][0])
-        self.assertEqual(vu["pool"]["pools"][0]["member_weights"], {"amy": 2})
-        self.assertEqual([s["user"] for s in vu["pool"]["pools"][0]["shares"]], ["amy", "bob"])
+        for hidden_k in ("members", "shares", "member_weights", "user_stats", "my_stat"):
+            self.assertNotIn(hidden_k, vu["pool"]["pools"][0])
         self.assertEqual(vu["pool"]["pools"][0]["queue"], {"lists": 2, "claims": {"srv-a": 2}, "backlog": 1})
         self.assertNotIn("secret-other", json.dumps(vu["pool"], ensure_ascii=False))
+        self.assertNotIn("bob", json.dumps(vu["pool"], ensure_ascii=False).lower())
         # 3. 非池成员 carol：pool 严格为 None，彻底不可见池权重与成员
         self.assertIsNone(vc["pool"])
         self.assertEqual(vc["sched"]["people_w"], 3.0)
@@ -3236,6 +3236,56 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             lns = vu["hosts"][0]["status"]["plan"]["lanes"]
             self.assertEqual(len(lns), 1)
             self.assertEqual(lns[0]["jobs"][0]["after"], [[None, "他人任务"]])
+
+    def test_pool_user_stats_redaction_and_my_stat_projection(self):
+        """#1120：管理员得完整 user_stats；普通成员严格剥离 user_stats 仅留本人 my_stat 与匿名 active_w，零泄露他人单人占卡/排队。"""
+        from labmon import config as CF
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "kb")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
+        carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "kc")
+        outsider = U.Ident("dave", "user", frozenset({"read"}), "session", "kd")
+        pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["h1"], "active_hosts": ["h1"],
+                       "members": ["amy", "bob", "carol"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        snap = {
+            "generated": 1000.0, "hosts": [], "projects": [], "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None,
+            "pool": {"pools": [{
+                "id": "a100", "host_id": "pool:a100", "label": "A100 池", "exclusive": True,
+                "members": ["amy", "bob", "carol"], "member_weights": {"amy": 2},
+                "shares": [
+                    {"user": "amy", "name": "Amy", "weight": 2, "pct": 50.0, "admin": False},
+                    {"user": "bob", "name": "Bob", "weight": 1, "pct": 25.0, "admin": False},
+                    {"user": "carol", "name": "Carol", "weight": 1, "pct": 25.0, "admin": False},
+                ],
+                "active_w": 3.0,
+                "user_stats": [
+                    {"user": "bob", "name": "Bob", "gpus": 5.0, "running": 4, "queued": 7, "weight": 1, "deserved": 2.0, "active": True, "admin": False},
+                    {"user": "amy", "name": "Amy", "gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved": 4.0, "active": True, "admin": False},
+                    {"user": "carol", "name": "Carol", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 2.0, "active": False, "admin": False},
+                ],
+                "hosts": [], "online": 1, "total": 1, "gpus": 8, "free_gpus": 0, "running": 6, "queued": 8,
+                "queue": {"lists": 1, "claims": {}, "backlog": 0, "items": []},
+            }]},
+        }
+        with mock.patch.object(CF, "pools", return_value=pm):
+            va = U.view(boss, snap)
+            vu_amy = U.view(amy, snap, U.Access({"p-amy"}, {"h1"}, {"h1"}))
+            vu_carol = U.view(carol, snap, U.Access(set(), {"h1"}, {"h1"}))
+            vu_out = U.view(outsider, snap, U.Access(set(), set(), set()))
+        self.assertEqual(len(va["pool"]["pools"][0]["user_stats"]), 3)
+        self.assertEqual(va["pool"]["pools"][0]["active_w"], 3.0)
+        pa = vu_amy["pool"]["pools"][0]
+        for hidden_k in ("user_stats", "members", "shares", "member_weights"):
+            self.assertNotIn(hidden_k, pa)
+        self.assertEqual(pa["active_w"], 3.0)
+        self.assertEqual(pa["my_stat"], {"gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved_all": 4.0, "deserved_active": 5.3})
+        dumped_amy = json.dumps(pa, ensure_ascii=False)
+        for secret in ("Bob", "bob", "Carol", "carol"):
+            self.assertNotIn(secret, dumped_amy)
+        pc = vu_carol["pool"]["pools"][0]
+        for hidden_k in ("user_stats", "members", "shares", "member_weights"):
+            self.assertNotIn(hidden_k, pc)
+        self.assertEqual(pc["my_stat"], {"gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved_all": 2.0, "deserved_active": 2.0})
+        self.assertIsNone(vu_out["pool"])
 
 
 if __name__ == "__main__":

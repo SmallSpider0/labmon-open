@@ -166,9 +166,11 @@ module.exports = function register(ctx) {
     has(sv[2], BADESC);
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
-    const h = run(O, "schedCard()"); clean(h, "调度卡");
-    has(h, "按份额轮流（"); has(h, " 优先"); has(h, "暂停中");
-    ok(!text(h).includes("减半"), "「减半」出现在正文里"); ok(tips(h).includes("减半"), "ⓘ 里没有算法细节");
+    const hFold = run(O, "SCH_EXP.clear(); schedCard()"); clean(hFold, "调度卡（默认折叠）");
+    has(hFold, "按份额轮流（"); has(hFold, " 优先"); has(hFold, "暂停中");
+    ok(!text(hFold).includes("减半"), "「减半」出现在正文里"); ok(tips(hFold).includes("减半"), "ⓘ 里没有算法细节");
+    has(hFold, "展开 2 个项目 ▾", "#1120 管理员视角有归属人员时默认按人折叠子项目");
+    const h = run(O, 'SCH_EXP.add("5a1c0e7d9b2f"); const out = schedCard(); SCH_EXP.clear(); out'); clean(h, "调度卡（展开）");
     has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
     has(h, run(O, "dur(12.5 * 60)"), "平均等");
     // 权重（#143）：与管理抽屉同一个胶囊「权重 − ×1 +」，不弹窗；−、+ 在档间走，现值不在档上的走到最近的档，到头的禁用
@@ -224,7 +226,9 @@ module.exports = function register(ctx) {
     has(pb[3], "暂无竞争（独用免记账）", "cuse_sum == 0 时应显示暂无竞争（独用免记账）");
     ok(!pb[3].includes('class="due"'), "无竞争态不应画 0% / 50% 空条");
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
-    const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
+    const one = run(O, "SCH_EXP.clear(); schedCard()"); has(one, "按份额轮流（"); has(one, "sch-pp", "#1120 管理员视角即使仅 1 人有归属项目也按人分组默认折叠");
+    const oneUsr = run(accCtx(OV, {...ADMIN_ME, admin: false, own: ["proj-a", "proj-b"]}), "schedCard()");
+    ok(!oneUsr.includes("sch-pp"), "普通用户只有自己 1 组时不分组");
     // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
     const sc = run(O, `(() => { const S = D.sched, old = S.pool_only; S.pool_only = true; const a = schedCard(); S.pool_only = false; const b = schedCard(); S.pool_only = old; return [a, b]; })()`);
     has(tips(sc[0]), "只算算力池成员主机上的卡·时，借来的卡与池外主机不算"); has(tips(sc[1]), "是同一共享盘各主机上的卡·时");
@@ -250,7 +254,13 @@ module.exports = function register(ctx) {
     has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
-    has(pool, 'data-sch="wu" data-p="proj-x"', "算力池页的调度卡仍能改他人项目的权重"); has(pool, "<b>bob</b>");
+    has(pool, "<b>bob</b>", "sched.projects.person 已是展示名，绝不二次按登录账号映射");
+    has(pool, "展开 1 个项目 ▾", "管理员调度卡默认折叠各人名下子项目");
+    ok(!pool.includes('data-sch="wu" data-p="proj-x"'), "未展开成员行前不应平铺子项目权重控制");
+    run(A, 'schedGrpToggle("kb")');
+    const poolExp = el(A, "view").innerHTML; clean(poolExp, "展开 bob 子项目后");
+    has(poolExp, 'data-sch="wu" data-p="proj-x"', "展开成员行后算力池页调度卡仍能改他人项目的权重");
+    run(A, 'SCH_EXP.clear()');
     ok(!run(accCtx(OV, ADMIN_ME), "projectsSchedCard()").includes("全部项目 →</a>"), "没藏项目时不写入口");
     // #832：真实 /api/me 字段为 fleet_person（无 person）：管理员总览含排在前面的历史无主项目（归属另一默认管理员人员）时，
     // mySchedGroup 必须严格按 ME.fleet_person 匹配本人组，绝不冒用首组；无匹配本人项目时不渲染错误的「我的竞争期份额」
@@ -290,13 +300,14 @@ module.exports = function register(ctx) {
     ok(!leak(r.join("\n")), "漏 NaN/undefined");
   });
   t("overview", "#96 调度卡的暂停与恢复：项目级的（所有主机）按钮撤它，只在几台单独下的徽标写主机与带 --host 的撤销命令", () => {
-    const h = run(O, "POP = null; schedCard()"); clean(h, "调度卡");
+    const h = run(O, 'POP = null; SCH_EXP.add("5a1c0e7d9b2f"); schedCard()'); clean(h, "调度卡");
     has(h, `data-sch="uf" data-p="proj-a"`, "proj-a 项目级优先：撤销优先"); has(h, `data-sch="p" data-p="proj-a"`, "proj-a 没暂停：暂停按钮");
     has(h, `data-sch="f" data-p="proj-b"`); has(h, `data-sch="p" data-p="proj-b"`, "只在 srv-a 单独暂停的：按钮仍是项目级的暂停");
     has(h, "暂停中（部分主机）"); has(tips(h), "主机页的「临时指令」撤销"); ok(!tips(h).includes("labmon resume"), "调度卡悬停不应暴露裸 CLI"); has(h, `（只在 ${run(O, "hostShort(D.hosts[0])")}）`, "规则一句写只在哪台");
     ok(!tips(h).includes("[sched."), "调度卡说明不应暴露 [sched.*] 配置节名");
     const g = run(O, "(() => { const p1 = D.sched.projects[1].paused; D.sched.projects[1].paused = {until: null, hosts: null}; const r = schedCard(); D.sched.projects[1].paused = p1; return r; })()");
     has(g, `data-sch="ur" data-p="proj-b"`, "项目级暂停：恢复按钮"); ok(!g.includes("部分主机"), "项目级的不该写部分主机"); has(tips(g), "无期限，所有主机（含之后加入的）");
+    run(O, "SCH_EXP.clear()");
     run(O, `POP = null; schedAct("p", "proj-a")`); ok(run(O, "POP.k") === "sp" && run(O, "POP.until") === "" && run(O, "POP.wpreset") === 0, "暂停的弹窗默认简洁模式且无期限选中");
     const pp0 = run(O, "schedCard()"); has(pp0, 'data-wq="custom"', "暂停弹窗简洁模式提供自定义时刻入口"); ok(!pp0.includes(`id="schp"`), "未点自定义时刻时不展开原生日期控件"); ok(!pp0.includes("labmon pause"), "暂停弹窗不应再写裸 CLI"); clean(pp0, "暂停弹窗简洁模式");
     run(O, `whenTap({wq: "custom"})`);

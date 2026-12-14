@@ -735,26 +735,26 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="池内有两台双卡主机，各空一张卡，排队的双卡任务还要等一台腾出两张卡">
-      <text class="pin" x="16" y="28">①</text><text x="44" y="26">算力</text>
-      <rect class="band" x="90" y="15" width="110" height="12" rx="4"/><rect class="f-run" x="90" y="15" width="48" height="12" rx="4"/>
-      <text x="226" y="26">空卡 2 / 4</text>
-      <text class="pin" x="16" y="65">②</text><text x="44" y="63">单机最大空卡　1</text>
-      <rect class="f-run2" x="200" y="44" width="50" height="25" rx="4"/><text x="211" y="62">在跑</text>
-      <rect class="node" x="258" y="44" width="50" height="25" rx="4"/><text x="269" y="62">空闲</text>
-      <path class="axis" d="M12 78H316"/>
-      <text class="pin" x="16" y="106">③</text><text x="44" y="104">主机 A</text>
-      <rect class="f-run" x="96" y="89" width="30" height="20" rx="4"/><rect class="node" x="130" y="89" width="30" height="20" rx="4"/>
-      <text x="190" y="104">主机 B</text>
-      <rect class="f-run" x="242" y="89" width="30" height="20" rx="4"/><rect class="node" x="276" y="89" width="30" height="20" rx="4"/>
+    <svg viewBox="0 0 328 164" role="img" aria-label="顶部按人归属条或三色卡位条配一行实时水位摘要，中间为管理员成员用量保底线或普通成员可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
+      <text class="pin" x="16" y="25">①</text><text x="44" y="23">卡位与水位</text>
+      <rect class="band" x="120" y="13" width="194" height="11" rx="4"/><rect class="f-run" x="120" y="13" width="76" height="11" rx="4"/><rect class="f-oth" x="196" y="13" width="54" height="11" rx="4"/>
+      <text class="s" x="44" y="38">算力62% · 显存48% · CPU31% · 内存40% ▾</text>
+      <text class="pin" x="16" y="66">②</text><text x="44" y="64">成员用量 / 可用算力</text>
+      <rect class="band" x="178" y="53" width="136" height="12" rx="4"/><rect class="f-run2" x="178" y="53" width="84" height="12" rx="4"/><path class="cut" d="M240 50v18"/>
+      <text class="s" x="44" y="80">保底参考线 · 单机最大连空 · 突发上限</text>
+      <path class="axis" d="M12 88H316"/>
+      <text class="pin" x="16" y="110">③</text><text x="44" y="108">主机 A</text>
+      <rect class="f-run" x="96" y="95" width="30" height="18" rx="4"/><rect class="node" x="130" y="95" width="30" height="18" rx="4"/>
+      <text x="184" y="108">主机 B</text>
+      <rect class="f-run2" x="236" y="95" width="30" height="18" rx="4"/><rect class="node" x="270" y="95" width="30" height="18" rx="4"/>
       <rect class="f-oth2" x="12" y="122" width="304" height="32" rx="6"/>
-      <text class="pin" x="16" y="145">④</text><text x="44" y="143">排队中　　 双卡训练　　 等空卡</text>
+      <text class="pin" x="16" y="144">④</text><text x="44" y="142">排队顺位 · 调度卡（管理员按人折叠 ▾）</text>
     </svg>
     <figcaption><ol>
-      <li>先看全池算力、显存、CPU 和内存，判断哪项紧张。</li>
-      <li>双卡任务要看「单机最大空卡」。两台各空一卡，凑不出一台双卡机。</li>
-      <li>看每台的卡槽，分清同一任务占了几张卡、哪些卡在等排空。</li>
-      <li>在「排队中」查预计主机和开跑时间。其他成员的任务只显示匿名摘要。</li>
+      <li>顶部看全池卡位条与一行水位摘要，点明细可展四项进度条。</li>
+      <li>管理员看成员用量与保底线，成员看可立跑、单机连空与保底。</li>
+      <li>机架卡槽管理员按人配色，成员默认折叠，点开查每卡水位。</li>
+      <li>下方查排队顺位与调度卡，管理员按人折叠子项目，点行展开。</li>
     </ol></figcaption>
   </figure>
 

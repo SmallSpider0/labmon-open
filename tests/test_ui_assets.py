@@ -16,7 +16,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import caps, collect as C, deploy, dist, fleetview, overview, records, serve, users
+from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, users
 from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest
 
@@ -187,6 +187,48 @@ class PageContractTest(LargeTest):
         self.assertTrue(samples["RecordsResp"]["rows"])
         self.assertTrue(samples["FleetView"]["servers"])
         self.check_types(root, samples)
+
+    def test_pool_dual_views_match_declarations(self):
+        """#1120：真实 pool.tick → users.view 产出的管理员、普通成员、无池三组快照必须满足 api.d.ts 契约。"""
+        root = fixtures.isolated(self, primary=True, reset_overview=True)
+        now = 1795140000.0
+        st = fixtures.fake_status(t=now)
+        st["info"]["gpus"] = [{"i": 0, "uuid": "GPU-0", "name": "NVIDIA A100", "used": 20000, "total": 81920, "util": 80},
+                              {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "used": 100, "total": 81920, "util": 0}]
+        st["running"] = [{"project": "p-amy", "name": "train_0", "gpus": ["GPU-0"], "hold": False}]
+        st["waiting"] = [{"project": "p-bob", "name": "eval_1", "shared": "a100", "root": "/d/b", "queue": "q.txt", "pos": {"n": 1}, "gpu_n": 1}]
+        st["shared_pools"] = ["a100"]
+        st["shared_scope"] = {"a100": None}
+        h_cfg = {"id": "srv-p", "label": "srv-p", "worker_home": "/data/w"}
+        pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["srv-p"], "active_hosts": ["srv-p"],
+                       "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        entry = fixtures.host_entry(h_cfg, st)
+        overview._annotate(entry, h_cfg, [], {}, {}, now)
+        um = {"boss": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        owners = {"p-amy": "amy", "p-bob": "bob"}
+        with mock.patch.object(CF, "all_hosts", return_value=[h_cfg]), \
+                mock.patch.object(CF, "pools", return_value=pm), \
+                mock.patch.object(users, "_read", return_value={"users": um}), \
+                mock.patch.object(users, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+            pool_raw = PL.tick([entry], [], now, pool_map=pm)
+            snap = {"generated": now, "hosts": [entry], "projects": [], "colors": {}, "notices": [], "regs": [], "lan": {"ok": True, "since": None}, "fleet": None, "pool": pool_raw}
+            v_adm = users.view(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, lite=True)
+            v_usr = users.view(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}), lite=True)
+            v_out = users.view(users.Ident("carol", "user", frozenset({"read"}), "session", ""), snap, users.Access(set(), set(), set()), lite=True)
+        adm_p = v_adm["pool"]["pools"][0]
+        self.assertGreaterEqual(adm_p["online"], 1, "契约校验样本主机必须真实在线")
+        self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
+        self.assertTrue(any(r.get("active") is True and r["queued"] > 0 for r in adm_p["user_stats"]))
+        self.assertNotIn("shares", v_usr["pool"]["pools"][0])
+        self.assertNotIn("user_stats", v_usr["pool"]["pools"][0])
+        self.assertIn("my_stat", v_usr["pool"]["pools"][0])
+        self.assertIsNone(v_out["pool"])
+        self.check_types(root, {
+            "OverviewSnap": v_adm, "PoolSnap": v_adm["pool"],
+            "PoolItem": v_usr["pool"]["pools"][0], "PoolMyStat": v_usr["pool"]["pools"][0]["my_stat"],
+        })
+        self.check_types(root, {"OverviewSnap": v_usr})
+        self.check_types(root, {"OverviewSnap": v_out})
 
     def check_types(self, root, samples):
         shutil.copyfile(C.HERE / "types/api.d.ts", root / "api.d.ts")

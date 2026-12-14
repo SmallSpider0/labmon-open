@@ -1688,10 +1688,9 @@ module.exports = function register(ctx) {
     has(hAdmin, "系统与其他 <b class=\"num\">2.0</b><span class=\"mut\"> 核</span>", "CPU 行应展示剩余核数归入「系统与其他」2.0 核");
     has(hAdmin, "空闲 <b class=\"num\">16.0</b><span class=\"mut\"> / 32.0 核</span>", "CPU 行应展示空闲 16.0 / 32.0 核");
     ok(!hAdmin.includes("系统与 GPU 任务"), "不应残留旧的「系统与 GPU 任务」文案");
-    // 机架卡：同卡多项目卡槽展示全部可见项目 + +他人，且紧凑项目摘要行展示在跑/排队
+    // 机架卡：同卡多项目卡槽展示全部可见项目 + +他人，且已移除与卡槽重复的底部 .prc-projs 行（#1120）
     has(hAdmin, "+他人</span>", "同卡并跑他人任务时卡槽应标示 +他人");
-    has(hAdmin, 'class="prc-projs"', "机架卡应渲染紧凑项目摘要行");
-    has(hAdmin, '<span class="prc-pcnt num">1运·1等</span>', "机架卡项目摘要行应展示在跑与排队计数");
+    ok(!hAdmin.includes('class="prc-projs"'), "#1120 机架卡应移除与卡槽重复的底部项目摘要行");
 
     // 2. 普通池成员视角（仅 proj-a 可见，无 proj_meta）：proj-b 归入「他人占用」（显存 24+20=44.0 GiB，CPU 3+3=6.0 核），零泄露 proj-b
     const SU = JSON.parse(JSON.stringify(S));
@@ -1707,7 +1706,7 @@ module.exports = function register(ctx) {
     has(hUser, "16.0</b><span class=\"mut\"> GiB</span>", "普通成员应看到本人 proj-a 实测显存 16.0 GiB");
     has(hUser, "他人占用 <b class=\"num\">44.0</b><span class=\"mut\"> GiB</span>", "普通成员看他人项目显存应准确合并归入他人占用 44.0 GiB");
     has(hUser, "他人占用 <b class=\"num\">6.0</b><span class=\"mut\"> 核</span>", "普通成员看他人项目 CPU 核数应准确合并归入他人占用 6.0 核");
-    has(hUser, 'class="prc-projs"', "普通成员机架卡应仅展示本人项目摘要");
+    ok(!hUser.includes('class="prc-projs"'), "#1120 普通成员机架卡亦不渲染冗余项目摘要行");
     ok(!hUser.includes("proj-b") && !hUser.includes("beta_s0") && !hUser.includes("Bob"), "普通成员页面与悬停绝不得泄露他人项目名、任务名或归属人");
 
     // 3. 老版本 worker（gpu_procs 无 project 字段、仅含同名 job="train" 且子进程 pid 不等于任务根 pid）兼容回归：不得把两项目全算给第一个项目
@@ -1923,16 +1922,9 @@ module.exports = function register(ctx) {
       return Promise.resolve({ok: true, json: async () => ({msg: "已保存"})});
     };
     const admPool = page(A, "#/pool");
-    clean(admPool, "#455 管理员算力池页");
-    has(admPool, "成员调度份额"); has(admPool, "加权分配");
+    clean(admPool, "#455/#1120 管理员算力池页");
+    has(admPool, "全池卡位实时归属"); has(admPool, "成员实时用量");
     has(admPool, "OWNER"); has(admPool, "×2"); has(admPool, "PERSON3");
-    const wbarM = admPool.match(/<div class="bar pool-wbar[^"]*"[^>]*>[\s\S]*?<\/div>/);
-    ok(wbarM && !wbarM[0].includes("<span>"),
-       "成员调度份额分段条内不应再强塞 <span> 截断文字");
-    const legM = admPool.match(/<div class="pw-leg">([\s\S]*?)<\/div>/);
-    const legTxt = legM ? legM[1].replace(/<[^>]+>/g, "") : "";
-    ok(legM && legTxt.includes("×2") && !legTxt.includes("（") && !legTxt.includes("约 "),
-       "成员调度份额图例应仅保留成员名与权重，不再展示括号百分比或折算卡数");
     ok(!admPool.includes('data-drw="#/pool/edit/shared">调权重</button>'), "份额条右侧不再重复渲染与标题栏编辑打开同一抽屉的调权重按钮");
     ok(/data-drw="#\/pool\/edit\/shared"[^>]*>(?:<svg[\s\S]*?<\/svg>)?编辑<\/button>/.test(admPool), "池卡标题栏保留唯一编辑按钮");
     // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行（pool.queue_text 同一说法）
@@ -1942,13 +1934,15 @@ module.exports = function register(ctx) {
     ok(!smPool.includes("待迁") && !page(SM, "#/").includes("待迁"), "部署那次的迁移删了：池卡与总览不再写待迁");
     ok(!admPool.includes("调度方式"), "池卡没有调度方式");
 
-    // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
+    // 2. 本池普通成员（OVUP）算力池页：顶部 3 色实时卡位条 + 1 行资源水位摘要 + 3 格可用算力卡 + 折叠机架，无全员彩虹条、无编辑按钮、无他人明细
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
     const uPool = page(UM, "#/pool");
-    clean(uPool, "#455 普通池成员算力池页");
-    has(uPool, "成员调度份额"); has(uPool, "OWNER"); has(uPool, "×2"); has(uPool, ">你</span>");
+    clean(uPool, "#455/#1120 普通池成员算力池页");
+    has(uPool, "全池卡位实时状态"); has(uPool, "我的可用算力"); has(uPool, "查看每张卡实时水位");
+    has(uPool, "资源水位明细"); has(uPool, "×2");
+    ok(!uPool.includes("成员调度份额") && !uPool.includes("pool-wbar"), "普通池成员不渲染全员彩虹权重条");
     ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
-    ok(!uPool.includes("amy、bob"), "普通池成员仍不得看到成员名单");
+    ok(!uPool.includes("amy、bob") && !uPool.includes("PERSON3"), "普通池成员不得看到他人成员名单");
 
     // 3. 管理员打开编辑抽屉：单一合并的「池成员与调度权重」列表（步进、点击直输、管理员纳入、恢复均分与保存载荷；无重复滑块与快捷档按钮）
     page(A, "#/pool/edit/shared");
@@ -2514,7 +2508,7 @@ module.exports = function register(ctx) {
   });
   t("overview", "#907 升格入池的组内 SCM 常驻主机：预备续租、worker 节、续租确认 affects/lossNote 与保活分组；未入池他人机不误展", () => {
     const clone = x => JSON.parse(JSON.stringify(x));
-    const S = clone(OV);
+    const S = structuredClone(OV);
     // 将 srv-e 改造为升格入池的组内 SCM 常驻主机；保留 srv-d 作为未入池、未借用的普通组内他人机对照
     const sc = S.fleet.servers.find(x => x.id === "srv-e");
     const sd = S.fleet.servers.find(x => x.id === "srv-d");
@@ -3213,7 +3207,7 @@ function registerFleetGrab(ctx) {
 }
 
 function registerGuiSimplificationA(ctx) {
-  const {fs, path, ok, t, ta, clean, has, text, ovSrc, mkCtx, OV, RR, run, fire, ADMIN_ME, el, drw, page, accCtx} = ctx;
+  const {fs, path, ok, t, ta, clean, has, tips, text, ovSrc, mkCtx, OV, RR, run, fire, ADMIN_ME, OWNER_ME, el, drw, page, accCtx} = ctx;
 
   ta("overview", "#1109 批 A：popMenu 底座、#/hosts/scm 单排工具栏、抽屉收敛、卡片减噪与自动运维折叠", async () => {
     // 0. CSS 底座契约：.pop 桌面高度上限、显式 .pop-md/.pop-lg、.pop-menu 与 .form-grid
@@ -3488,5 +3482,225 @@ function registerGuiSimplificationA(ctx) {
     })()`);
     ok(renParity.lockedSame && renParity.ackSame && renParity.idleSame && renParity.dangerParity,
       "srvDrawer 菜单内续租与一级 goRenew() 必须 100% 共享风险判定、确认勾选门槛与提交按钮：" + JSON.stringify(renParity));
+  });
+
+  t("overview", "#1120 算力池页双视角重设计：管理员归属条/Run:ai 排行条/按人着色卡槽/默认折叠调度卡子项目；普通用户 3 色条/实时水位摘要/3 格可用算力卡/折叠每卡水位与脱敏；空载保活防溢出", () => {
+    const S = structuredClone(OV), NOW = S.generated;
+    const hNode = {
+      id: "srv-p8", label: "srv-p8（8卡）", pool_id: "a100", pool_label: "A100 池", worker_up: true, error: null, lease_end: NOW + 72 * 3600,
+      status: {
+        t: NOW - 3,
+        info: {
+          cpu_quota: 64, nproc: 64, cpu_used: 20.0,
+          mem: {limit: 256.0, used: 102.4, anon: 80.0, src: "cgroup"},
+          gpus: Array.from({length: 8}, (_, i) => ({
+            i, uuid: `G-${i}`, name: "NVIDIA A100-SXM4-80GB", total: 81920,
+            used: i < 5 ? 40960 : (i === 5 ? 1200 : 100), free: i < 5 ? 40960 : 80720, util: i < 5 ? 80 : 0,
+          })),
+        },
+        running: [
+          {project: "proj-a", name: "a_run", gpus: ["G-0", "G-1", "G-2", "G-3"], pid: 11, hold: false, t0: NOW - 1000, use: {cores: 12, ram: 48, vram: 163840}},
+          {project: "proj-b", name: "b_run", gpus: ["G-4"], pid: 12, hold: false, t0: NOW - 800, use: {cores: 6, ram: 20, vram: 40960}},
+        ],
+        external: [],
+        gpu_procs: [{uuid: "G-5", owner: "other", comm: "jupyter_ext", mb: 1200}],
+        waiting: [], overrides: [],
+      },
+      busy: Array.from({length: 8}, (_, i) => ({i, now: i < 5 ? 80 : 0, m10: i < 5 ? 80 : 0, h1: i < 5 ? 75 : 0, cov: 3600})),
+    };
+    S.hosts = [hNode];
+    S.proj_meta = {"proj-a": {title: "视觉训练", person: "Alice"}, "proj-b": {title: "语言评测", person: "Bob"}};
+    S.sched = {
+      ...OV.sched, use_sum: 20, cuse_sum: 20, contended: true, people_n: 2, cpeople_n: 2, cpeople_w: 3,
+      projects: [
+        {id: "proj-a", person: "Alice", pk: "k-a", puse: 14, pw: 2, w: 2, use: 14, cards: 4, queued: 1, waiting: 1, wait_avg: 5, wait_n: 2, focus: {until: null, hosts: null}, paused: null},
+        {id: "proj-b", person: "Bob", pk: "k-b", puse: 6, pw: 1, w: 1, use: 6, cards: 1, queued: 2, waiting: 1, wait_avg: 12, wait_n: 1, focus: null, paused: {until: null, hosts: null, by: "boss"}},
+      ],
+    };
+    const poolBase = {
+      id: "a100", host_id: "pool:a100", label: "A100 池", exclusive: true,
+      members: ["alice", "bob", "carol", "dave"], member_weights: {alice: 2},
+      shares: [
+        {user: "alice", name: "Alice", weight: 2, pct: 40, admin: false},
+        {user: "bob", name: "Bob", weight: 1, pct: 20, admin: false},
+        {user: "carol", name: "Carol", weight: 1, pct: 20, admin: false},
+        {user: "dave", name: "Dave", weight: 1, pct: 20, admin: false},
+      ],
+      active_w: 3.0, total_w: 5.0, contended: true,
+      user_stats: [
+        {user: "alice", name: "Alice", gpus: 4.0, running: 1, queued: 1, weight: 2, deserved: 3.2, admin: false},
+        {user: "bob", name: "Bob", gpus: 1.0, running: 1, queued: 2, weight: 1, deserved: 1.6, admin: false},
+        {user: "carol", name: "Carol", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 1.6, admin: false},
+        {user: "dave", name: "Dave", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 1.6, admin: false},
+      ],
+      hosts: [{id: "srv-p8", label: hNode.label, online: true, returned: false, drain: false, deadline: false, gpus: 8, free_gpus: 2, running: 2, queued: 3, until: null, lease_end: hNode.lease_end, util: 50, vram_used_mb: 206000, vram_total_mb: 655360}],
+      online: 1, total: 1, gpus: 8, free_gpus: 2, sched_free_gpus: 2, max_free_gpus: 2,
+      gpu_specs: [{gpus: 8, total: 1, online: 1, sched: 1, drain: 0, offline: 0, free_hosts: 1, max_free: 2}],
+      running: 2, queued: 3,
+      queue: {lists: 2, claims: {"srv-p8": 2}, backlog: 1, items: [], items_total: 3, queued_total: 3},
+    };
+    S.pool = {pools: [poolBase]};
+
+    // 1. 管理员视角（LIVE=true）：归属条、紧凑水位摘要+折叠明细、Run:ai 分段条+静默折叠、按人着色卡槽+外部进程提示、调度卡默认折叠子项目
+    const A = accCtx(S, ADMIN_ME);
+    const admHtml = page(A, "#/pool");
+    clean(admHtml, "#1120 管理员算力池页");
+    has(admHtml, "全池卡位实时归属"); has(admHtml, "在用 6 / 总 8 卡 · 空 2 卡 · 排队 3 个");
+    has(admHtml, "成员：Alice、Bob、Carol、Dave", "池卡副标题成员列表应映射为规范人名，与归属条/排行条一致");
+    has(admHtml, "资源水位明细"); has(admHtml, "算力 <b class=\"num\">50%</b>");
+    has(admHtml, "成员实时用量"); has(admHtml, 'class="pm-row"'); has(admHtml, "pm-over", "Alice 超出保底 3.2 卡应渲染超保底斜纹段");
+    has(admHtml, 'class="due pm-due"', "成员排行条应渲染保底参考竖线");
+    has(admHtml, ">超用</span>", "竞争期 Alice 超出保底应标超用");
+    has(admHtml, ">欠用</span>", "竞争期 Bob 低于保底且在排队应标欠用");
+    has(admHtml, "其余 2 人未占用（默认 ×1）", "静默默认权重成员 Carol/Dave 应默认折叠");
+    ok(!admHtml.includes('class="prc-projs"'), "机架卡不应再渲染冗余底部项目标签行");
+    has(tips(admHtml), "外部进程：jupyter_ext", "实时模式管理员应修复 showFull 正确展示外部进程提示");
+    const aliceColor = run(A, 'poolMemColor("Alice")');
+    has(admHtml, `style="--sc:${aliceColor}"`, "管理员机架卡槽应与顶部归属条统一使用 poolMemColor 按人着色");
+    has(admHtml, "展开 1 个项目 ▾", "管理员调度卡默认折叠各人子项目");
+    has(admHtml, ">优先</span>", "人头行应提醒名下有优先项目");
+    has(admHtml, ">暂停</span>", "人头行应提醒名下有暂停项目");
+    ok(!admHtml.includes('data-sch="wu" data-p="proj-a"'), "未展开人头行时不展示子项目权重胶囊");
+    run(A, 'schedGrpToggle("k-a")');
+    const admExp = el(A, "view").innerHTML;
+    has(admExp, 'data-sch="wu" data-p="proj-a"', "展开 Alice 后展示其子项目与权重控制");
+    has(admExp, 'class="sch-child"');
+    run(A, 'SCH_EXP.clear()');
+
+    // 2. 普通用户视角（Bob）：3 色卡位条 + 1 行资源水位摘要 + 折叠脱敏 4 行明细 + 3 格可用算力卡 + 默认折叠每卡实时水位，零泄露他人明细
+    const SU = structuredClone(S);
+    delete SU.proj_meta;
+    SU.projects = [{...OV.projects[1], id: "proj-b", title: "语言评测", owner: "bob"}];
+    SU.colors = {"proj-b": "#378ADD"};
+    SU.hosts[0].status.running = [
+      {other: true, project: null, name: null, gpus: ["G-0", "G-1", "G-2", "G-3"], hold: false},
+      {project: "proj-b", name: "b_run", gpus: ["G-4"], pid: 12, hold: false, t0: NOW - 800, use: {cores: 6, ram: 20, vram: 40960}},
+    ];
+    SU.hosts[0].status.gpu_procs = [];
+    SU.sched = {...SU.sched, projects: [SU.sched.projects[1]]};
+    const uPoolObj = {...poolBase};
+    delete uPoolObj.members;
+    delete uPoolObj.user_stats;
+    delete uPoolObj.shares;
+    delete uPoolObj.member_weights;
+    uPoolObj.my_stat = {gpus: 1.0, running: 1, queued: 2, weight: 1, deserved_all: 1.6, deserved_active: 2.7};
+    SU.pool = {pools: [uPoolObj]};
+    const U = accCtx(SU, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true});
+    const usrHtml = page(U, "#/pool");
+    clean(usrHtml, "#1120 普通用户算力池页");
+    has(usrHtml, "全池卡位实时状态"); has(usrHtml, "我的在用"); has(usrHtml, "他人占用"); has(usrHtml, "空闲可立跑");
+    has(usrHtml, "全池排队 3 个");
+    has(usrHtml, "资源水位明细"); has(usrHtml, "算力 <b class=\"num\">50%</b>");
+    has(usrHtml, "我的可用算力"); has(usrHtml, "在用 1 卡 · 排队 2 个");
+    has(usrHtml, "空 2 卡"); has(usrHtml, "提交即跑"); has(usrHtml, "单机最多连空 2 卡 · 全池排队 3 个");
+    has(usrHtml, "竞争保底约 1.6 卡"); has(usrHtml, "按当前活跃人约 2.7 卡"); has(usrHtml, "池闲时可突发用满 8 卡");
+    has(usrHtml, "查看每张卡实时水位"); has(usrHtml, 'class="dfold pool-racks-fold"');
+    ok(!usrHtml.includes("成员实时用量") && !usrHtml.includes("pool-wbar"), "普通用户不渲染管理员成员排行或全员彩虹条");
+    ok(!usrHtml.includes("Alice") && !usrHtml.includes("Carol") && !usrHtml.includes("Dave") && !usrHtml.includes("proj-a") && !usrHtml.includes("视觉训练"),
+      "普通用户算力池页及悬停绝不得泄露他人姓名或项目名");
+
+    // 3. 空载三组保活判定（P2 #8：无保活 / 部分保活 / 全部保活），仅全部有效卡均为保活时标「（仅保活）」
+    const mkKa = busy => {
+      const x = structuredClone(S);
+      x.hosts[0].status.running = []; x.hosts[0].status.gpu_procs = [];
+      x.hosts[0].busy = busy;
+      x.pool.pools[0].free_gpus = 8; x.pool.pools[0].sched_free_gpus = 8; x.pool.pools[0].running = 0; x.pool.pools[0].queued = 0;
+      x.pool.pools[0].queue.queued_total = 0; x.pool.pools[0].contended = false;
+      x.pool.pools[0].user_stats = x.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, weight: 1}));
+      return page(accCtx(x, ADMIN_ME), "#/pool");
+    };
+    const htmlAllKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600, ka: 90})));
+    clean(htmlAllKa, "#1120 全部保活态");
+    has(htmlAllKa, "全部 8 卡空闲"); has(htmlAllKa, "（仅保活）", "全部有效卡均为保活时才标（仅保活）");
+    has(htmlAllKa, "当前全池空闲，暂无成员占卡或排队");
+    const htmlPartKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600, ...(i < 4 ? {ka: 90} : {})})));
+    ok(!htmlPartKa.includes("（仅保活）"), "部分卡保活时绝不误标（仅保活）");
+    const htmlNoKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600})));
+    ok(!htmlNoKa.includes("（仅保活）"), "无保活空载绝不误标（仅保活）");
+
+    // 4. drain 排空空卡绝不承诺「提交即跑」（P1 #4）+ 单池 contended 不串用全局（P2 #5）+ 40 字长池名防溢出（P2 #11）
+    const SD = structuredClone(SU);
+    SD.pool.pools[0].label = "这是一个恰好四十个中文字符的合法算力池名称用来验证三百七十五像素窄屏绝不横向溢出";
+    SD.pool.pools[0].free_gpus = 4; SD.pool.pools[0].sched_free_gpus = 0; SD.pool.pools[0].max_free_gpus = 0;
+    SD.pool.pools[0].hosts[0].drain = true; SD.pool.pools[0].hosts[0].free_gpus = 4;
+    const drainUsrHtml = page(accCtx(SD, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool");
+    clean(drainUsrHtml, "#1120 drain 排空普通用户");
+    has(drainUsrHtml, "暂无可调度空卡（排空中）"); has(drainUsrHtml, "可调度 0 卡");
+    ok(!drainUsrHtml.includes("提交即跑"), "drain 主机空卡绝不能承诺提交即跑");
+    const SNC = structuredClone(S);
+    SNC.sched.contended = true;
+    SNC.pool.pools[0].contended = false;
+    const ncHtml = page(accCtx(SNC, ADMIN_ME), "#/pool");
+    has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
+    ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
+
+    // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID + 账号→人名映射且人员展示名重名不串人
+    const S1 = structuredClone(S);
+    S1.projects = [{...OV.projects[0], id: "proj-a", title: "视觉训练", owner: "alice"}];
+    delete S1.proj_meta["proj-a"]; // 仅靠 owner="alice" 经 poolAccountLabel 统一映射为 Alice
+    S1.sched.projects[0].person = "Alice";
+    const C1 = accCtx(S1, ADMIN_ME);
+    const h1a = page(C1, "#/pool");
+    has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolAccountLabel 映射为 Alice 保持顶部与机架同色");
+    has(tips(h1a), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 直接使用人员展示名 Alice");
+    // 重名防串人：账号 amy->Bob、账号 bob->Carol 时，已是人员展示名的 Bob 绝不二次映射到 Carol
+    const SCol = structuredClone(S);
+    SCol.accounts = [{name: "amy", person: "Bob"}, {name: "bob", person: "Carol"}];
+    SCol.proj_meta["proj-a"] = {title: "视觉训练", person: "Bob"};
+    SCol.sched.projects[0].person = "Bob";
+    SCol.pool.pools[0].members = ["amy", "bob"];
+    SCol.pool.pools[0].shares = [{user: "amy", name: "Bob", weight: 1, pct: 50}, {user: "bob", name: "Carol", weight: 1, pct: 50}];
+    SCol.pool.pools[0].user_stats = [
+      {user: "amy", name: "Bob", gpus: 4, running: 2, queued: 0, weight: 1, deserved: 4, active: true},
+      {user: "bob", name: "Carol", gpus: 0, running: 0, queued: 1, weight: 1, deserved: 4, active: true},
+    ];
+    const CCol = accCtx(SCol, ADMIN_ME);
+    const hCol = page(CCol, "#/pool");
+    has(hCol, "成员：Bob、Carol", "池卡副标题登录账号经 poolAccountLabel 映射为人员展示名");
+    ok(run(CCol, 'poolPersonOfProject("proj-a", D.pool.pools[0])') === "Bob", "proj_meta.person=Bob 绝不得被账号 bob->Carol 二次串人");
+    has(tips(hCol), "Bob 名下竞争期用量合计", "schedCard 的 who() 绝不得把人员名 Bob 二次串成 Carol");
+    run(C1, 'schedGrpToggle("k-b")');
+    has(el(C1, "view").innerHTML, "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
+    run(C1, 'SCH_EXP.clear(); schedGrpToggle("k-a")');
+    run(C1, 'D.sched.projects = [D.sched.projects[0]]; D.sched.people_n = 1; D.sched.cpeople_n = 1; render(false);');
+    const afterDrop = el(C1, "view").innerHTML;
+    has(afterDrop, 'class="sch-pp open"', "活跃人从 2 降到 1 后管理员仍按人分组且保持 k-a 展开态");
+    has(afterDrop, 'data-sch="wu" data-p="proj-a"');
+    run(C1, 'SCH_EXP.clear(); render(false);');
+    has(el(C1, "view").innerHTML, "展开 1 个项目 ▾", "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
+
+    // 6. 老快照降级 + active 严格判定欠用（纯 CPU/离线 stale/老快照缺 active 不误标欠用；0 卡在线 GPU 排队 active=true 正常标欠用）
+    const SStale = structuredClone(S);
+    SStale.pool.pools[0].user_stats[2] = {...SStale.pool.pools[0].user_stats[2], running: 1, queued: 1, active: false};
+    SStale.pool.pools[0].user_stats[3] = {...SStale.pool.pools[0].user_stats[3], gpus: 0, queued: 2, active: true};
+    const staleAdmHtml = page(accCtx(SStale, ADMIN_ME), "#/pool");
+    const carolRow = staleAdmHtml.split('<div class="pm-row">').find(s => s.includes(">Carol<")) || "";
+    const daveRow = staleAdmHtml.split('<div class="pm-row">').find(s => s.includes(">Dave<")) || "";
+    ok(carolRow.includes('排 <b class="num">1</b>') && !carolRow.includes(">欠用</span>"),
+      "纯 CPU 或离线 stale 排队成员（active=false）绝不得在竞争期误标欠用");
+    ok(daveRow.includes('排 <b class="num">2</b>') && daveRow.includes(">欠用</span>"),
+      "0 占卡但有在线未阻塞 GPU 排队的活跃成员（active=true）在竞争期应标欠用");
+    const SNoAct = structuredClone(S);
+    SNoAct.pool.pools[0].user_stats[2] = {user: "carol", name: "Carol", gpus: 0, running: 0, queued: 2, weight: 1, deserved: 1.6};
+    const noActRow = page(accCtx(SNoAct, ADMIN_ME), "#/pool").split('<div class="pm-row">').find(s => s.includes(">Carol<")) || "";
+    ok(!noActRow.includes(">欠用</span>"), "缺 active 的老快照回退保守只认 gpus>0，不把 queued>0 误标欠用");
+    // 7. 部分排空（8 物理空卡：4 可调度 + 4 排空）：双视角卡位条分画 .pseg-free 与 .pseg-drain，不误写「全部 8 卡空闲」
+    const SPart = structuredClone(S);
+    SPart.hosts[0].status.running = [];
+    SPart.pool.pools[0].gpus = 8; SPart.pool.pools[0].free_gpus = 8; SPart.pool.pools[0].sched_free_gpus = 4; SPart.pool.pools[0].max_free_gpus = 4;
+    SPart.pool.pools[0].user_stats = SPart.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, active: false}));
+    const partAdm = page(accCtx(SPart, ADMIN_ME), "#/pool");
+    has(partAdm, "pseg-free"); has(partAdm, "pseg-drain"); has(partAdm, "排空空卡 <b class=\"num\">4</b> 卡");
+    ok(!partAdm.includes("全部 8 卡空闲"), "部分排空时管理员卡位条绝不得写全部 8 卡空闲");
+    const SPartU = structuredClone(SU);
+    SPartU.pool.pools[0].gpus = 8; SPartU.pool.pools[0].free_gpus = 8; SPartU.pool.pools[0].sched_free_gpus = 4; SPartU.pool.pools[0].max_free_gpus = 4;
+    SPartU.pool.pools[0].my_stat = {gpus: 0, running: 0, queued: 0, weight: 1, deserved_all: 1.6, deserved_active: 8.0};
+    const partUsr = page(accCtx(SPartU, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool");
+    has(partUsr, "pseg-free"); has(partUsr, "pseg-drain"); has(partUsr, "排空空卡 <b class=\"num\">4</b> 卡");
+    ok(!partUsr.includes("全部 8 卡空闲"), "部分排空时普通用户卡位条绝不得写全部 8 卡空闲");
+    const SOldA = structuredClone(S); delete SOldA.pool.pools[0].user_stats;
+    has(page(accCtx(SOldA, ADMIN_ME), "#/pool"), "待下一轮采集刷新");
+    const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat;
+    has(page(accCtx(SOldU, {...OWNER_ME, name: "bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool"), "数据待刷新");
   });
 }

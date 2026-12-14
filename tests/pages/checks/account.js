@@ -12,7 +12,7 @@ module.exports = function register(ctx) {
     for (const word of ["运行资源", "池任务记录"]) ok(!html.includes(word), "项目管理抽屉不该再有" + word);
     has(html, ">共享队列</span>"); has(html, "从算力池撤回");
     const pp = page(O, "#/pool"); clean(pp, "管理员 #/pool");
-    has(pp, "共有算力池"); has(pp, "amy、bob"); has(pp, "共享清单 1 条；认领中 srv-a 2 行；积压 3 行");
+    has(pp, "共有算力池"); has(pp, "OWNER、PERSON3"); has(pp, "共享清单 1 条；认领中 srv-a 2 行；积压 3 行");
     // 无共有池的快照（sparse）：管理员侧栏常驻算力池入口并显示空态新建；普通用户非池成员严格隐藏
     const S = accCtx(OVS, ADMIN_ME);
     has(side(S), 'href="#/pool"', "管理员无共有池时侧栏应常驻算力池入口（#240）");
