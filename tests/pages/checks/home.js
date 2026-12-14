@@ -1037,8 +1037,9 @@ module.exports = function register(ctx) {
     ok(hostMetaCalls === 0, `集群机/算力池机打开抽屉不应请求独立主机 api/hosts，实际 ${hostMetaCalls} 次`);
     const drwA = el(C, "drwp").innerHTML;
     clean(drwA, "#474 算力池集群机抽屉");
-    has(drwA, 'href="#/host/srv-a"', "抽屉应含打开完整主机页链接");
-    has(drwA, "打开完整主机页");
+    const drwAMenu = run(C, '(() => { POP = {k: "menu:host-more", id: "srv-a"}; const s = hostDrawer("srv-a"); POP = null; return s; })()');
+    has(drwAMenu, 'href="#/host/srv-a"', "抽屉「更多 ▾」菜单应含打开完整主机页链接");
+    has(drwAMenu, "打开完整主机页");
     has(drwA, "公共池 A");
     has(drwA, "独占");
     has(drwA, 'class="rs"', "抽屉应复用 srvDrawer 的 .rs 资源条卡片");
@@ -1058,7 +1059,8 @@ module.exports = function register(ctx) {
     ok(hostMetaCalls === 0, "借用机打开抽屉不应请求独立主机 api/hosts");
     const drwB = el(C, "drwp").innerHTML;
     clean(drwB, "#474 借用机抽屉");
-    has(drwB, "归属与共享"); has(drwB, "借 OWNER"); has(drwB, 'href="#/host/srv-b"'); has(drwB, 'class="rs"');
+    has(drwB, "归属与共享"); has(drwB, "借 OWNER"); has(drwB, 'class="rs"');
+    has(run(C, '(() => { POP = {k: "menu:host-more", id: "srv-b"}; const s = hostDrawer("srv-b"); POP = null; return s; })()'), 'href="#/host/srv-b"');
     run(C, "closeDrw()");
 
     // 4. 普通用户看共有池机抽屉：不触发 SCM 曲线与他人详情，走脱敏任务卡片

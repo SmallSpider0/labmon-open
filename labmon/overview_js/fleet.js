@@ -277,30 +277,92 @@ function fleetGpuTiles(gs, st) {
 // 借来用、续租、关机点了先在按钮旁弹出确认；换人、开机步骤多，是抽屉里的向导
 const poolSpecs = p => fops().pools?.[p]?.specs || [];
 const specName = (p, id) => poolSpecs(p).find(s => s.specificationId === id)?.specificationName || id || "";
+// 服务器抽屉内「挂自动抢卡 / 查看抢卡任务」菜单项（复用 fleetgrab.js 唯一资格判定 grabSourceEligibility）
+function grabSrvMenuItem(x) {
+  if (!canOps() || !x || typeof grabSourceEligibility !== "function") return null;
+  const elg = grabSourceEligibility(x);
+  if (elg.existing) {
+    return {label: "查看抢卡任务", ico: "zap", drw: DH.grab(), tip: `${elg.reason}；点击前往自动抢卡抽屉管理`};
+  }
+  if (!elg.ok) {
+    return {label: "挂自动抢卡", ico: "zap", disabled: true, tip: elg.reason};
+  }
+  return {label: "挂自动抢卡", ico: "zap", drw: DH.grab("srv:" + x.id), tip: "为这台服务器挂一次性跨池自动抢卡：目标池有空卡时先开新机并验证就绪，再停止旧机"};
+}
+// 服务器详情抽屉概况底栏（#1109 收敛为单排 ≤3 个一级位 + popMenu「更多 ▾」；危险操作与故障待修保持原二次确认浮窗）
 function srvBtns(x) {
   if (!canOps()) return opsNote();
-  const dis = fops().op?.active ? "disabled" : "", specs = poolSpecs(x.pool);
-  const swap = `<button class="btn" data-fop="wiz" data-kind="swap" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "停掉这台的作业后立刻开新的：同一个池、沿用端口（可选换规格）；旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "停掉这台的作业后立刻给别人开（也可以换给自己、可选换规格）：同一个池、沿用端口，空档只有十几秒，这台不会被别人占走")}>${icon("users")}换人</button>`;
-  const move = specs.length === 1 ? "" : `<button class="btn" data-fop="wiz" data-kind="move" data-id="${esc(x.id)}" ${dis || !specs.length ? "disabled" : ""} ${tip(!specs.length ? poolEmptyText(fops().pools_t) : x.mine ? "同人同池停旧后立刻按新规格（物理节点）开新的，旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令")}>${icon("server")}换节点</button>`;
-  const off = `<span class="vsep"></span>` + opPop("off", x, `<button class="btn danger" data-fop="offpick" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "在平台上停掉你这台的作业，自用主机标成已归还（看板不再连它）。点了先出确认" : "在平台上停掉这台的作业，并从清单删掉这台的登记（开机参数、事件与用量留着；要用就在池里「+ 开新的」）。点了先出确认")}>${icon("power")}关机</button>`,
-    () => offAsk(x), () => offGo(x));
+  const dis = fops().op?.active ? "disabled" : "", specs = poolSpecs(x.pool), opBusy = !!fops().op?.active;
+  const swapItem = x.state === "down" ? null : {
+    label: "换人", ico: "users", disabled: opBusy,
+    attrs: `data-fop="wiz" data-kind="swap" data-id="${esc(x.id)}"`,
+    tip: x.mine ? "停掉这台的作业后立刻开新的：同一个池、沿用端口（可选换规格）；旧自用主机标成已归还"
+      : "停掉这台的作业后立刻给别人开（也可以换给自己、可选换规格）：同一个池、沿用端口，空档只有十几秒",
+  };
+  const moveItem = x.state === "down" || specs.length === 1 ? null : {
+    label: "换节点", ico: "server", disabled: opBusy || !specs.length,
+    attrs: `data-fop="wiz" data-kind="move" data-id="${esc(x.id)}"`,
+    tip: !specs.length ? poolEmptyText(fops().pools_t)
+      : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令",
+  };
+  const offItem = {
+    label: "关机", ico: "power", danger: true, disabled: opBusy,
+    attrs: `data-fop="offpick" data-id="${esc(x.id)}"`,
+    tip: x.mine ? "在平台上停掉你这台的作业，自用主机标成已归还（看板不再连它）。点了先出确认"
+      : "在平台上停掉这台的作业，并从清单删掉这台的登记（开机参数、事件与用量留着）。点了先出确认",
+  };
+  const offSub = {open: popIs("off", x.id), keep: false, body: () => offAsk(x), go: () => offGo(x)};
+  const faultItem = platformFaultItem(x), faultSub = platformFaultSubPop(x);
+  const exemptItems = [...skipExemptionItems(x), faultItem].filter(Boolean);
+  const grabItem = grabSrvMenuItem(x);
+
   if (isManagedScmSrv(x)) {
     const h = hostForSrv(x);
     const renew = needsKa(x) ? workerRecovery(x) : h ? renewBtns(h) : x.mine ? ""
-      : (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
-    return renew + (x.state === "down" ? "" : swap + move) + grabSrvBtn(x) + off;
+      : (x.state !== "down" ? goRenew(x) : "");
+    const menuItems = [
+      {group: "变更"},
+      swapItem, moveItem, grabItem,
+      {group: "豁免与状态"},
+      ...exemptItems,
+      {sep: true},
+      offItem,
+    ];
+    return renew + popMenu("srv-more", x.id, {label: "更多"}, menuItems, {subPops: [offSub, faultSub]});
   }
+
   const probe = `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
-  if (borrowOf(x)) return probe + workerRecovery(x) + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x) + grabSrvBtn(x);
-  const rm = canRemoveStopped(x) ? `<span class="vsep"></span>${removeStoppedPop(x, "drw")}` : "";
-  return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
-    x.state === "idle" || /主机密钥/.test(x.error || "") ? `<button class="btn" data-fop="ka" data-id="${esc(x.id)}" ${dis} ${tip(`ssh 上去开保活，已在跑就不重开，不碰平台。\n先探一次，在跑实验就不开；开后盯 ${fops().guard?.watch_min ?? 5} 分钟，有实验或这人自己的保活上来就让出。\n主机密钥变了的先清掉旧密钥`)}>${icon("zap")}开保活</button>` : "",
-    x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "",
-    skipRecoverBtn(x),
-    x.state !== "down" ? swap : "",
-    x.state !== "down" ? move : "",
-    grabSrvBtn(x),
-    rm || off].join("");
+  if (borrowOf(x)) {
+    const menuItems = [
+      {group: "变更"},
+      grabItem,
+      {group: "豁免与状态"},
+      ...exemptItems,
+    ];
+    return probe + workerRecovery(x) + (x.state !== "down" ? goRenew(x) : "")
+      + popMenu("srv-more", x.id, {label: "更多"}, menuItems, {subPops: [faultSub]});
+  }
+
+  const canBor = !!x.reserve;
+  const primary2 = canBor
+    ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`)
+    : (x.state !== "down" ? goRenew(x) : "");
+  const renSpec = canBor && x.state !== "down" ? goRenewSpec(x) : null;
+  const kaItem = (x.state === "idle" || /主机密钥/.test(x.error || "")) ? {
+    label: "开保活", ico: "zap", disabled: opBusy,
+    attrs: `data-fop="ka" data-id="${esc(x.id)}"`,
+    tip: `ssh 上去开保活，已在跑就不重开，不碰平台；开后盯 ${fops().guard?.watch_min ?? 5} 分钟`,
+  } : null;
+  const rmItem = removeStoppedItem(x, "drw"), rmSub = removeStoppedSubPop(x, "drw");
+  const menuItems = [
+    {group: "变更与操作"},
+    renSpec?.item || null, kaItem, swapItem, moveItem, grabItem,
+    {group: "豁免与状态"},
+    ...exemptItems,
+    {sep: true},
+    rmItem || offItem,
+  ];
+  return probe + primary2 + popMenu("srv-more", x.id, {label: "更多"}, menuItems, {subPops: [renSpec?.subPop, rmSub, offSub, faultSub]});
 }
 // 卡片上一行「在跑什么」：自用主机列顶层的 work（平台操作口径：worker 的任务，含只用 CPU 的，加 labmon 之外的进程），组内服务器列探到的各组负载
 const fWhat = x => { const a = x.sample || {}, work = (x.work || a.work || []).filter(w => w.kind !== "keepalive");
@@ -338,34 +400,43 @@ function gdIcon(x) {
   return `<span class="gd ${g.status}" ${tip("保活守护：" + guardText(x))}>${icon(g.status === "ours" ? "shieldck" : "shield")}${p ? `<span class="lv" style="--p:${p.toFixed(2)}">${icon("shield")}</span>` : ""}</span>`;
 }
 function fleetCard(x) {
-  const now = D.generated, op = fops().op, d = route().drw, a = x.sample || {}, tags = [];
+  const now = D.generated, d = route().drw, a = x.sample || {}, tagEntries = [];
+  const pushTag = (prio, html, text) => { if (html) tagEntries.push({prio, html, text: text || html.replace(/<[^>]+>/g, "").trim()}); };
   const gs = a.gpus || [], vr = [a.vram_real, a.vram_total];
   const selfView = D.fleet?.scope === "self";
-  if (x.mine) { tags.push(`<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`); }
-  else if (borrowOf(x)) {
-    const ngpus = (hostForSrv(x)?.status?.info?.gpus || gs).length || 1;
-    tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, ngpus, borrowDetail: !selfView, borrowSelf: selfView}));
-  }
-  else {
-    const mb = manageBadge(x);
-    if (mb) tags.push(mb);
-    if (fShare(x)) tags.push(fShare(x));
-    if (x.idle_h >= FREE_H) tags.push(`<span class="badge b-ok" ${tip(selfView ? `最近连着 ${x.idle_h} 小时只有保活或空闲` : `最近连着 ${x.idle_h} 小时只有保活或空闲：可以问问 ${x.holder} 还用不用，不用就换给别人`)}>闲置 · ${x.idle_h >= 48 ? Math.floor(x.idle_h / 24) + " 天" : x.idle_h + " 小时"}</span>`);
-    if (x.error && !x.down && !x.platform_fault) tags.push(`<span class="sm" style="color:var(--warn)" ${tip(x.error)}>上次没连上</span>`);
-    if (!selfView && !fops().boot?.[x.id]?.has_clone) tags.push(`<span class="sm" style="color:var(--warn)" ${tip("还没存平台克隆出的整份配置：开机、换人要用它。点「与平台核对」补存")}>开机参数不全</span>`);
-  }
-  if (x.lw?.risk) tags.push(heatTag(lwHeat(x.lw)));
+  const grb = grabCardTag(x);
+  if (grb) pushTag(10, grb);
   if (x.mine || isPromotedSrv(x)) {
     const h = hostForSrv(x);
     const rc = h ? renewChip(h, {skipIncluded: false}) : "";
-    if (rc) tags.push(rc);
+    if (rc) pushTag(20, rc);
+  }
+  if (x.lw?.risk) pushTag(30, heatTag(lwHeat(x.lw)));
+  if (x.mine) {
+    pushTag(70, `<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`);
+  } else if (borrowOf(x)) {
+    const ngpus = (hostForSrv(x)?.status?.info?.gpus || gs).length || 1;
+    pushTag(60, hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, ngpus, borrowDetail: !selfView, borrowSelf: selfView}));
+  } else {
+    const mb = manageBadge(x);
+    if (mb) pushTag(x.manage?.state === "relaunch_failed" || x.manage?.blocked ? 35 : 72, mb);
+    if (x.error && !x.down && !x.platform_fault) pushTag(38, `<span class="sm" style="color:var(--warn)" ${tip(x.error)}>上次没连上</span>`, "上次没连上");
+    if (!selfView && !fops().boot?.[x.id]?.has_clone) pushTag(42, `<span class="sm" style="color:var(--warn)" ${tip("还没存平台克隆出的整份配置：开机、换人要用它。点「与平台核对」补存")}>开机参数不全</span>`, "开机参数不全");
+    if (fShare(x)) pushTag(80, fShare(x), "可共享");
+    if (x.idle_h >= FREE_H) pushTag(85, `<span class="badge b-ok" ${tip(selfView ? `最近连着 ${x.idle_h} 小时只有保活或空闲` : `最近连着 ${x.idle_h} 小时只有保活或空闲：可以问问 ${x.holder} 还用不用，不用就换给别人`)}>闲置 · ${x.idle_h >= 48 ? Math.floor(x.idle_h / 24) + " 天" : x.idle_h + " 小时"}</span>`);
   }
   const skb = skipBadge(x);
-  if (skb) tags.push(skb);
+  if (skb) pushTag(48, skb, "本期不续");
   const srb = skipRecoverBadge(x);
-  if (srb) tags.push(srb);
-  const grb = grabCardTag(x);
-  if (grb) tags.push(grb);
+  if (srb) pushTag(50, srb, "不自动拉起");
+  // .fc-ft 底部标签按紧急度最多展示 3 个，超出折叠为 +N 胶囊保持卡片高度整齐（#1109）
+  tagEntries.sort((u, v) => u.prio - v.prio);
+  const shownTags = tagEntries.slice(0, 3).map(t => t.html);
+  if (tagEntries.length > 3) {
+    const hidden = tagEntries.slice(3), moreTxt = hidden.map(t => t.text).filter(Boolean).join(" · ");
+    const allTxt = tagEntries.map(t => t.text).filter(Boolean).join(" · ");
+    shownTags.push(`<span class="badge b-mute fc-more-tag" ${tip(`其余标签：${moreTxt}\n全部：${allTxt}`)}>+${hidden.length}</span>`);
+  }
   const lease = !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
   const arBlk = autoRenewBlockText(x);
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
@@ -381,7 +452,7 @@ function fleetCard(x) {
     ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
     ${rcNote ? `<div class="fc-ar sm" ${tip(rcNote)}>${esc(rcNote)}</div>` : ""}
     <div class="fc-hs">${hourStrip(x, false)}</div>
-    <div class="fc-ft sm">${lease}${tags.join("")}</div></div>`;
+    <div class="fc-ft sm">${lease}${shownTags.join("")}</div></div>`;
 }
 function poolGroup([p, priv]) {
   const info = fops().pools?.[p] || {}, op = fops().op;
@@ -395,10 +466,11 @@ function poolGroup([p, priv]) {
   const head = [(info.nodes || []).length ? `节点 ${esc(info.nodes.map(fNode).join("、"))}` : "", max != null ? `${priv ? "专用" : "公用"}池已占 ${n} / ${max} 卡${srvPart}${full ? `<span class="badge b-mute" style="margin-left:6px" ${tip("到上限了：要给别人用，在一台上点「换人」，或先关掉一台")}>已满</span>` : ""}` : "",
     spText].filter(Boolean).join(" · ");
   let add = "";
-  if (p && !full && canOps()) {
-    if (platFull) {
-      add = `<button type="button" class="fc add" disabled aria-disabled="true" ${tip(reason)}>
-        <span class="plus">+</span><b>开新的</b><span class="sm mut">${esc(reason)}</span></button>`;
+  if (p && canOps()) {
+    if (full || platFull) {
+      const subTxt = full ? "已达配额上限 · 可挂抢卡跨池迁移" : "当前满卡 · 点击挂自动抢卡守候空位";
+      add = `<button type="button" class="fc add add-grab" data-drw="${esc(DH.grab("pool:" + p))}" ${tip(`${reason}；点击以 ${p} 为目标池打开自动抢卡向导`)}>
+        <span class="plus">${icon("zap")}</span><b>满卡 · 挂自动抢卡</b><span class="sm mut">${esc(subTxt)}</span></button>`;
     } else {
       const sub = canCards == null ? "没写上限；端口自动挑" : `还能开 ${canCards} 卡；端口自动挑`;
       const openTip = !info.ref ? reason : (left != null && platAvail != null && platAvail < left ? `配额剩 ${left} 卡，平台当前空 ${platAvail} 卡` : "");
@@ -406,7 +478,7 @@ function poolGroup([p, priv]) {
         <span class="plus">+</span><b>开新的</b><span class="sm mut">${sub}</span></button>`;
     }
   }
-  return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span>${grabPoolBtn(p)}</div>
+  return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
 // 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
@@ -444,17 +516,40 @@ async function standaloneLoad() {
   STANDALONE_META.load = false;
   if (!unchanged) render(false);
 }
-// 独立主机 worker 启停（#448、#483、#481）：启动直接复用 storage.js 的唯一 workerStartBtn；停止严格排除他人个人主机
+// 独立主机 worker 启停（#448、#483、#481、#1109）：启动直接复用 storage.js 的唯一 workerStartBtn；停止严格排除他人个人主机，经 standaloneWkSubPop 供 popMenu 与独立按钮共用
 const canStopStandaloneWorker = h => !!(h && h.standalone && h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin || canCtrlOwnExtWorker(h)));
+function standaloneWkSubPop(h) {
+  if (!canStopStandaloneWorker(h)) return null;
+  return {
+    open: popIs("swk-stop", h.id),
+    keep: true,
+    body: () => `<b>停止 ${esc(h.label || h.id)} 的 worker？</b><div class="rn-note">将向该主机发送 <code>worker stop</code>，停止后不再自动拉起，运行中任务不受影响。</div>${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+    go: () => `<button type="button" class="btn pri dz" data-swk="go-stop" data-id="${esc(h.id)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "执行中…" : "确认停止"}</button>`,
+  };
+}
+function standaloneWkMenuItems(h) {
+  const items = [];
+  const wsItem = workerStartMenuItem(h);
+  if (wsItem) items.push(wsItem);
+  if (canStopStandaloneWorker(h)) {
+    items.push({sep: true}, {
+      label: "停止 worker",
+      ico: "power",
+      danger: true,
+      attrs: `data-swk="open-stop" data-id="${esc(h.id)}"`,
+      tip: "向该主机发送 worker stop，停止后不再自动拉起（运行中任务不受影响）",
+    });
+  }
+  return items;
+}
 function standaloneWkBtn(h) {
   if (!LIVE || !ME) return "";
   if (!h.worker_up) return workerStartBtn(h);
-  if (!canStopStandaloneWorker(h)) return "";
-  const open = popIs("swk-stop", h.id);
+  const sp = standaloneWkSubPop(h);
+  if (!sp) return "";
+  const open = sp.open;
   const btn = `<button type="button" class="btn mini-btn danger" data-swk="open-stop" data-id="${esc(h.id)}" aria-haspopup="dialog" aria-expanded="${open}">停止 worker</button>`;
-  const body = !open ? "" : `<b>停止 ${esc(h.label || h.id)} 的 worker？</b><div class="rn-note">将向该主机发送 <code>worker stop</code>，停止后不再自动拉起，运行中任务不受影响。</div>${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
-  const go = `<button type="button" class="btn pri dz" data-swk="go-stop" data-id="${esc(h.id)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "执行中…" : "确认停止"}</button>`;
-  return popConfirm(btn, open, body, go, true);
+  return popConfirm(btn, open, open ? sp.body() : "", open ? sp.go() : "", true);
 }
 async function standaloneWkAct(act, id) {
   const h = standaloneHosts().find(x => x.id === id);
@@ -777,9 +872,10 @@ function hostDrawer(id) {
   ].filter(Boolean).join(" · ");
   const tagsHtml = hostTags(h, {now});
   const ex = expiryOf(h, now);
+  const srBadge = !isEph ? skipRecoverBadge(srv || h) : "";
   const expiryVal = ex
-    ? `${expiryHtml(h, now)} <span class="sm mut">${ts(ex.t)} ${esc(ex.kindLabel)}</span>${!isEph && renewChip(h) ? " " + renewChip(h) : ""}`
-    : `<span class="mut">常驻（无固定租期）</span>`;
+    ? `${expiryHtml(h, now)} <span class="sm mut">${ts(ex.t)} ${esc(ex.kindLabel)}</span>${!isEph && renewChip(h) ? " " + renewChip(h) : ""}${srBadge ? " " + srBadge : ""}`
+    : `<span class="mut">常驻（无固定租期）</span>${srBadge ? " " + srBadge : ""}`;
   const dl = diskLine(h, {shared: (isEph || isLoc) ? null : sharedParts()});
   const diskVal = dl ? dl.html : `<span class="mut">—</span>`;
 
@@ -846,43 +942,92 @@ function hostDrawer(id) {
   }
   const detailFold = `<details class="dfold host-details" style="margin-top:8px"><summary class="sm mut">细节（接入方式、平台、上限与实例信息）</summary><div style="margin-top:6px">${kvHtml(detailKv)}</div></details>`;
 
-  // 3. 统一操作栏与回执（主运维操作优先，完整主机页作为按需深潜入口；平台专属关机/换人/保活收在 srvDrawer 内经 DSTACK 互跳）
+  // 3. 统一操作栏与回执（#1109 收敛为单排 ≤3 个一级位，低频/危险操作收进 popMenu「更多 ▾」）
   const acts = [];
   let feedback = "";
+  const fullPageHref = `#/host/${encodeURIComponent(h.id)}`;
+  const fullPageItem = {label: "打开完整主机页", ico: "server", href: fullPageHref};
   if (isEph) {
     const sp = ephStopPop(h, "host-drw");
     if (sp) acts.push(sp);
+    acts.push(`<a class="btn mini-btn" href="${fullPageHref}">打开完整主机页</a>`);
     if (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>`;
     if (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>`;
   } else {
     const lent = h.borrow && !h.borrow.swap && LIVE && srv;
     const scm = c.platform_ops === "scm" && h.platform;
+    const {items: demItems, subPop: demSubPop} = fleetDemoteMenuItems(h.id, "host");
+    const subPops = demSubPop ? [demSubPop] : [];
+    const wkStartItem = workerStartMenuItem(h);
+
     if (scm) {
       const rb = renewBtns(h);
       if (rb) acts.push(rb);
+      const exItems = skipExemptionItems(srv || h);
+      const menuItems = [
+        ...(exItems.length ? [{group: "豁免"}, ...exItems] : []),
+        {group: "管理与页面"},
+        wkStartItem,
+        canSrv ? {label: "平台与运维", ico: "server", drw: DH.srv(srv.id)} : null,
+        fullPageItem,
+        ...(demItems.length ? [{sep: true}, ...demItems] : []),
+      ];
+      const m = popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, menuItems, {subPops});
+      if (m) acts.push(m);
     } else if (lent) {
-      const bb = borrowBtns(lent);
-      if (bb) acts.push(bb);
-      if (canOps() && lent.state !== "down") { const gr = goRenew(lent); if (gr) acts.push(gr); }
+      if (canOps()) {
+        const ba = borrowActions(lent);
+        if (ba) {
+          const retBtn = ba.retBtn("mini-btn");
+          if (retBtn) acts.push(retBtn);
+        }
+        const canRen = lent.state !== "down" && !needsKa(lent);
+        if (canRen) { const gr = goRenew(lent); if (gr) acts.push(gr); }
+        const borMenu = [
+          ba?.editItem || null,
+          wkStartItem,
+          canSrv ? {label: "借用与平台", ico: "server", drw: DH.srv(srv.id)} : null,
+          fullPageItem,
+          ...(ba?.nowItem ? [{sep: true}, ba.nowItem] : []),
+        ];
+        acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, borMenu, {subPops: ba?.subPops || []}));
+      } else {
+        acts.push(opsNote());
+        if (canStartWorker(h)) acts.push(workerStartBtn(h));
+        if (canSrv) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(srv.id))}">${icon("server")}借用与平台</button>`);
+        acts.push(`<a class="btn mini-btn" href="${fullPageHref}">打开完整主机页</a>`);
+      }
+    } else if (isLoc) {
+      if (canEditExt(h)) {
+        if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
+        acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
+      }
+      const wkItems = standaloneWkMenuItems(h);
+      const swSub = standaloneWkSubPop(h);
+      if (wkItems.length) {
+        acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, [fullPageItem, ...wkItems], {subPops: [swSub]}));
+      } else {
+        acts.push(`<a class="btn mini-btn" href="${fullPageHref}">打开完整主机页</a>`);
+      }
+    } else {
+      const wb = workerStartBtn(h);
+      if (wb) acts.push(wb);
+      if (canSrv || demItems.length) {
+        acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, [
+          canSrv ? {label: "平台与运维", ico: "server", drw: DH.srv(srv.id)} : null,
+          fullPageItem,
+          ...(demItems.length ? [{sep: true}, ...demItems] : []),
+        ], {subPops}));
+      } else {
+        acts.push(`<a class="btn mini-btn" href="${fullPageHref}">打开完整主机页</a>`);
+      }
     }
-    const wb = isLoc ? standaloneWkBtn(h) : workerStartBtn(h);
-    if (wb) acts.push(wb);
-    if (isLoc && canEditExt(h)) {
-      if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
-    }
-    if (canSrv) {
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(srv.id))}">${icon("server")}${lent ? "借用与平台" : "平台与运维"}</button>`);
-    }
-    const demPop = fleetDemotePop(h.id, {where: "host", showPoolLink: true, showWhy: false});
-    if (demPop) acts.push(demPop);
     feedback += fleetDemoteHint(h.id) + fleetDemoteFeedback(h.id, "host");
     feedback += isLoc ? standaloneFeedback(h) : ((WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "")
       + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : ""));
     if (RERR[h.id]) feedback += `<div class="rn-err">${esc(RERR[h.id])}</div>`;
     else if (scm || h.borrow) feedback += fErr();
   }
-  acts.push(`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`);
 
   const canQ = !isEph && hostSupports(h, "queue").ok;
   const alHtml = alertBox(alertsOf(h), ST.get("agal", false));
@@ -957,8 +1102,8 @@ function hostsAllTab() {
     {k: "在用主机", v: `${upN} / ${mainHosts.length} 台在线`, tip: `按形态：${typeParts}`, warn: mainHosts.length > 0 && upN < mainHosts.length},
     {k: "GPU 显存", v: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? `共 ${gu.length} 张卡` : "暂无 GPU 采样"},
     {k: "运行 / 等待", v: `${runN} / ${waitN}`, tip: "当前全部可见主机上的运行中与等待中任务数"},
-    {k: "主机形态", v: esc(typeParts), tip: "可切上方选项卡按平台服务器、独立主机、Colab 分类管理"},
-    lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: leaseSoon(lease.lease_end)} : null,
+    lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: leaseSoon(lease.lease_end)}
+      : {k: "最早到期", v: "—", tip: "当前主机均无固定租期"},
   ]);
   if (al.length || fal.length) {
     const flLbl = hasScmTab() ? `<a href="#/hosts/scm">平台服务器</a>` : "平台服务器";
@@ -990,7 +1135,7 @@ function hostsAllTab() {
     canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "",
   ];
   const hdRight = homeSessionPill();
-  s += `<div class="card"><div class="chd wrap"><b>全部主机</b>${helpTip("home_hosts")}<span class="sm mut">点击卡片展开详情抽屉；右侧可快捷管理</span>${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
+  s += `<div class="card"><div class="chd wrap"><b>全部主机</b>${helpTip("home_hosts")}${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
     + (hostWallHtml || hostsEmptyState(
       endedEphs.length ? "当前没有在线主机" : "当前没有在用的主机",
       endedEphs.length ? "下方保留刚结束的临时实例记录。" : (selfView ? "可接入个人电脑/外部服务器，或联系管理员分配主机、加入共有算力池。" : "可点右上角「+ 接入主机」添加独立机，或在主机清单配置实验室服务器。"),
@@ -1019,8 +1164,7 @@ function hostsCustomTab() {
   const customAl = list.flatMap(h => forUser(alertsOf(h)));
   let s = list.length ? summaryStrip([
     {k: "独立主机", v: `${upN} / ${list.length} 台在线`, warn: upN < list.length},
-    {k: "接入方式", v: `主动连 ${agentN} · SSH ${sshN}`, tip: "个人电脑与内网机推荐使用出站 Agent（免开 SSH）"},
-    {k: "归属类型", v: `个人机 ${personalN} · 公共机 ${publicN}`},
+    {k: "接入 / 归属", v: `Agent ${agentN} · SSH ${sshN}`, tip: `个人机 ${personalN} · 公共机 ${publicN}（个人电脑推荐出站 Agent）`},
     {k: "运行 / 等待", v: `${runN} / ${waitN}`},
     diskItem,
   ]) : "";
@@ -1033,7 +1177,7 @@ function hostsCustomTab() {
       "支持接入个人电脑（推荐主动连 Agent，免开入站 SSH）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",
       canAddHost() ? [`<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>`] : []
     );
-  s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}<span class="sm mut">独立 SSH 服务器与个人电脑出站 Agent 集中视图；点击卡片展开详情抽屉</span></div>${wall}</div>`;
+  s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}</div>${wall}</div>`;
   return s;
 }
 const fleetOtherSummary = all => {
@@ -1060,11 +1204,9 @@ function hostsScmTab() {
     const pools = fPools();
     let s = summaryStrip([
       {k: "平台服务器", v: `${cnt("job")} / ${all.length} 台在跑`, tip: other || "其余没有异常"},
-      D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
-        tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
       {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", tip: lease ? `${lease.id} ${ts(lease.lease_end)} 到期` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
     ]) + fleetAlertBox(al, false) + platformFaultNotes(all);
-    s += `<div class="card"><div class="chd wrap"><b>平台服务器</b><span class="sm mut">按资源池分组，约 ${Math.round((F.interval || 600) / 60)} 分钟只读探一次；点卡片看详情与曲线</span></div>
+    s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}</div>
       ${pools.map(poolGroup).join("") || hostsEmptyState("你名下当前没有持有的服务器")} ${fLegend()}</div>`;
     if (F.unknown?.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到</span></div><div class="scroll"><table>
       <tr><th>服务器</th><th>负载</th><th class="r">显存</th><th>目录</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
@@ -1097,23 +1239,18 @@ function hostsScmTab() {
     {k: "公用池", v: `${pubQ.n} / ${pubQ.max ?? "—"} 卡${pubSrv != null && pubSrv !== pubQ.n ? `（${pubSrv} 台）` : ""}${pubFull && pubQ.n <= pubQ.max ? " · 已满" : ""}`,
       tip: pubQ.max == null ? `${pubSrv ?? pubQ.n} 台${pubStopNote} · 没写上限` : pubQ.n > pubQ.max ? `${pubSrv ?? pubQ.n} 台${pubStopNote} · 超过全组上限，可能被强制关机` : pubFull ? `${pubSrv ?? pubQ.n} 台${pubStopNote} · 到全组上限了，再开会被警告` : `${pubSrv ?? pubQ.n} 台${pubStopNote} · 全组还能开 ${pubQ.left} 卡`,
       bad: pubQ.max != null && pubQ.n > pubQ.max},
-    {k: "在跑实验", v: `${cnt("job")} / ${all.length} 台`, tip: other || "其余没有异常"},
-    {k: "可共享 · 闲置", v: `${sh.length} · ${free.length} 台`, tip: `可共享：${sh.map(x => x.holder).join("、") || "—"}\n闲置：${free.map(x => x.holder).join("、") || "—"}\n\n可共享：除保活外显存 < ${100 * F.share.vram}%、利用率 < ${F.share.util}%、CPU < ${100 * F.share.cpu}% 配额、内存 < ${100 * F.share.mem}% 上限\n闲置：最近连着 ${FREE_H} 小时以上只有保活或空闲`},
-    D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
-      tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
+    {k: "在跑 / 可共享", v: `${cnt("job")}/${all.length} 台 · ${sh.length} 可共享`,
+      tip: `${other || "其余没有异常"}\n可共享：${sh.map(x => x.holder).join("、") || "—"}\n闲置（≥${FREE_H}h）：${free.map(x => x.holder).join("、") || "—"}\n可共享阈值：除保活外显存 < ${100 * F.share.vram}%、利用率 < ${F.share.util}%、CPU < ${100 * F.share.cpu}% 配额、内存 < ${100 * F.share.mem}% 上限`},
     {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", tip: lease ? `${lease.holder} ${ts(lease.lease_end)} 到期${due.length ? `\n${due.map(x => x.holder).join("、")} 一天内到期，见提醒条` : ""}` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
   ]) + fleetAlertBox(al) + platformFaultNotes(all);
   const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
   if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
   if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
-  s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
-    ${syncLine()}
-    ${poolsPop()}
+  s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}${syncLine()}<span class="sp"></span>
+    ${canOps() ? `<button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}
     ${grabOpsLink()}
-    ${autoOpsLink()}
-    ${canOps() ? `${syncPop(`<button class="btn" data-fop="sync" id="fleet-sync" ${act} ${tip("读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业。对不上的进提醒条，改了的进事件")}>${icon("cloud")}与平台核对</button>`)}
-      <button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}</div>
+    ${scmMoreMenu()}</div>
     ${pools.map(poolGroup).join("") || hostsEmptyState("[fleet] 里还没有服务器")} ${fLegend()}</div>`;
   s += unlistedCard();
   if (F.unknown.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到（多半是同一宿主机上别的容器在用这张卡）</span></div><div class="scroll"><table>
@@ -1321,12 +1458,104 @@ function popTapUnlock(delay = 0, refit = true) {
   if (delay > 0) POP_LOCK_T = setTimeout(done, delay);
   else done();
 }
+let POP_MENU_TRIGGER = "";
 const popIs = (k, id) => POP?.k === k && POP.id === id;
 function popClose() { POP = null; popTapUnlock(0, false); }
-function popToggle(k, id, extra = {}) { const same = popIs(k, id); popClose(); if (!same) POP = {k, id, ack: false, ...extra}; }   // 再点一下收起
+function popToggle(k, id, extra = {}) {
+  const prevMenuTrig = POP?.k?.startsWith("menu:") ? (POP.trigger || "") : POP_MENU_TRIGGER;
+  POP_MENU_TRIGGER = "";
+  const same = popIs(k, id);
+  popClose();
+  if (typeof hideTip === "function") hideTip();
+  if (!same) POP = {k, id, ack: false, ...(prevMenuTrig && !extra.trigger ? {trigger: prevMenuTrig} : {}), ...extra};
+}   // 再点一下收起
 const popX = `<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>`;
-const popConfirm = (btn, open, body, go, keep = false) => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popX}</div>`}</div>` : ""}</div>`;
-const closePop = (all = true) => document.querySelector(`.pop${all ? "" : ":not(.keep)"} [data-pop-x]`)?.click();
+const popConfirm = (btn, open, body, go, keep = false, popCls = "") => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}${popCls ? " " + popCls : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popX}</div>`}</div>` : ""}</div>`;
+const closePop = (all = true) => {
+  const x = document.querySelector(`.pop${all ? "" : ":not(.keep)"} [data-pop-x]`);
+  if (x) return x.click();
+  if (POP && (String(POP.k || "").startsWith("menu:") || document.querySelector(`.pop.pop-menu${all ? "" : ":not(.keep)"}`))) {
+    if (POP.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
+    popClose();
+    render(false);
+  }
+};
+// 轻量动作菜单唯一实现（#1109，复用 POP 单例、fitPops 定位与窄屏贴底弹层）：
+// triggerOpts: {label, cls, id, ico, badge, dot, tip, disabled, noCaret, ariaLabel}
+// items: [{group} | {sep: true} | {label, sub, ico, checked, active, badge, dot, danger, disabled, tip, href, drw, id, attrs}]
+// opts.subPops: [{open, body, go, keep, popCls}] —— 允许菜单内危险项或复杂项原地切换为同锚点二次确认/内容浮窗，绝不降低安全门槛
+function _popMenuDotPrio(dot) {
+  if (!dot) return 0;
+  if (String(dot).includes("--bad")) return 3;
+  if (String(dot).includes("--warn")) return 2;
+  return 1;
+}
+function popMenu(menuKey, id, triggerOpts, items, opts = {}) {
+  const t = triggerOpts || {}, subPops = opts.subPops || [];
+  const clean = [];
+  let pendingGrp = null, hasEnabled = false;
+  for (const raw of items || []) {
+    if (!raw) continue;
+    if (raw.sep) {
+      if (clean.length && !clean[clean.length - 1].sep) clean.push({sep: true});
+      pendingGrp = null;
+      continue;
+    }
+    if (raw.group) {
+      pendingGrp = raw;
+      continue;
+    }
+    if (pendingGrp) {
+      if (clean.length && !clean[clean.length - 1].sep) clean.push({sep: true});
+      clean.push(pendingGrp);
+      pendingGrp = null;
+    }
+    clean.push(raw);
+    if (!raw.disabled) hasEnabled = true;
+  }
+  while (clean.length && clean[clean.length - 1].sep) clean.pop();
+  const activeSub = subPops.find(sp => sp && sp.open) || null;
+  if (!hasEnabled && !activeSub) return "";
+  const fullKey = "menu:" + menuKey, open = popIs(fullKey, id);
+  const triggerId = t.id || ("pm-" + String(menuKey).replace(/[^a-zA-Z0-9_-]/g, "_") + (id ? "-" + String(id).replace(/[^a-zA-Z0-9_-]/g, "_") : ""));
+  let dot = t.dot || "";
+  if (!dot) {
+    let bestP = 0;
+    for (const it of clean) {
+      const p = _popMenuDotPrio(it.dot);
+      if (p > bestP) { bestP = p; dot = it.dot; }
+    }
+  }
+  const hasCk = clean.some(it => typeof it.checked === "boolean");
+  const label = t.label ?? "更多";
+  const caret = t.noCaret ? "" : `<span class="pm-caret" aria-hidden="true">▾</span>`;
+  const expanded = open || !!activeSub;
+  const btn = `<button type="button" class="btn${t.cls ? " " + t.cls : ""}" id="${esc(triggerId)}" data-popmenu="${esc(menuKey)}" data-id="${esc(id)}" aria-haspopup="menu" aria-expanded="${expanded}"${t.ariaLabel ? ` aria-label="${esc(t.ariaLabel)}"` : ""}${t.disabled ? " disabled" : ""}${t.tip && !expanded ? " " + tip(t.tip) : ""}>${t.ico ? icon(t.ico) : ""}${esc(label)}${t.badge ? " " + t.badge : ""}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}${caret}</button>`;
+  let popHtml = "";
+  if (open) {
+    const body = clean.map(it => {
+      if (it.sep) return `<div class="pm-sep" role="separator"></div>`;
+      if (it.group) return `<div class="pm-grp">${esc(it.group)}</div>`;
+      const cls = `pm-item${it.active || it.checked ? " on" : ""}${it.danger ? " danger" : ""}`;
+      const ck = hasCk ? `<span class="pm-ck" aria-hidden="true">${it.checked ? "✓" : ""}</span>` : "";
+      const ic = it.ico ? `<span class="pm-ico" aria-hidden="true">${icon(it.ico)}</span>` : "";
+      const txt = `<span class="pm-txt"><span class="pm-lbl">${esc(it.label)}</span>${it.sub ? `<span class="pm-sub">${esc(it.sub)}</span>` : ""}</span>`;
+      const tail = (it.badge || it.dot) ? `<span class="pm-tail">${it.badge || ""}${it.dot ? `<span class="cdot" style="background:${it.dot}"></span>` : ""}</span>` : "";
+      const common = `${it.id ? ` id="${esc(it.id)}"` : ""}${it.drw ? ` data-drw="${esc(it.drw)}"` : ""}${it.attrs ? " " + it.attrs : ""}${it.tip ? " " + tip(it.tip) : ""}`;
+      if (it.href && !it.disabled) {
+        return `<a class="${cls}" href="${esc(it.href)}" role="menuitem"${common}>${ck}${ic}${txt}${tail}</a>`;
+      }
+      return `<button type="button" class="${cls}" role="menuitem"${common}${it.disabled ? " disabled" : ""}>${ck}${ic}${txt}${tail}</button>`;
+    }).join("");
+    popHtml = `<div class="pop pop-menu" role="menu">${body}</div>`;
+  } else if (activeSub) {
+    const bHtml = typeof activeSub.body === "function" ? activeSub.body() : (activeSub.body || "");
+    const gHtml = typeof activeSub.go === "function" ? activeSub.go() : activeSub.go;
+    const pCls = `pop${activeSub.keep ? " keep" : ""}${activeSub.popCls ? " " + activeSub.popCls : ""}`;
+    popHtml = `<div class="${pCls}" role="dialog">${bHtml}${gHtml == null ? "" : `<div class="pop-b">${gHtml}${popX}</div>`}</div>`;
+  }
+  return `<div class="popw">${btn}${popHtml}</div>`;
+}
 // 弹窗里选一个将来的时刻（借卡的约定、改约定、优先的到期都用它）：日期框（type=date）+ 时、分两个下拉（分按 5 分钟一档；已有的值不在档上时另加它那一分），
 // 下面一排小签：「现在」、往后加的相对量（在当前的值上累加，可连点）、清空（不约定、无期限）；再一句“到几点、还有多久”（tsNear、dur）。
 // 不用 datetime-local：有的浏览器只弹日期、时分要手打（Issue #26）。
@@ -1428,22 +1657,43 @@ function fitPops() {
 }
 // 这一台上 worker 在跑的任务（去掉占位）：借用节、自用主机的 worker 节、借用按钮的确认共用
 const hostRun = x => (hostForSrv(x)?.status?.running || []).filter(j => !j.hold);
-// 借用的操作按钮（组内服务器抽屉与主机页共用）：改约定（弹出表单）、跑完就还 ↔ 撤销还（原地换，还掉之前能撤）、现在停（不能撤）。
-// 跑完就还、现在停先在按钮旁确认；过了约定时间的撤不了（下一轮又会要还），要先改约定。正在停下的不出按钮
-function borrowBtns(x) {
-  if (!canOps()) return opsNote();
-  const b = hostBorrow(x), dis = fops().op?.active ? "disabled" : "", who = esc(x.holder);
+// 借用的唯一操作描述（组内服务器抽屉 borrowBtns、主机页与 hostDrawer 共同消费）：
+// 统一状态判定、确认文案与提交按钮：改约定（弹出表单）、跑完就还 ↔ 撤销还（还掉之前能撤）、现在停（不能撤）；正在停下时不出操作
+function borrowActions(x) {
+  if (!canOps() || !x) return null;
+  const b = hostBorrow(x);
+  if (b.now) return null;
+  const opBusy = !!fops().op?.active, dis = opBusy ? "disabled" : "", who = esc(x.holder);
   const run = hostRun(x), names = run.map(j => projName(j.project) + esc(j.name)).join("、"), past = b.cutoff && D.generated >= b.cutoff;
   const hh = D.hosts.find(e => e.id === x.id), aff = affects(hh), left = lwLeft(hh, x.holder);
-  const btn = (act, cls, ic, text, hint) => `<button class="btn ${cls}" data-fop="${act}" data-id="${esc(x.id)}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
+  const btn = (act, cls, ic, text, hint) => `<button class="btn${cls ? " " + cls : ""}" data-fop="${act}" data-id="${esc(x.id)}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
   const go = (now, text) => `<button class="btn pri${now ? " dz" : ""}" data-fop="bretgo" data-id="${esc(x.id)}" ${dis}>${text}</button>`;
-  if (b.now) return "";
-  const ret = !b.returning ? popConfirm(btn("bret", "", "flag", "跑完就还", "不再放新任务，正在跑的跑完后自动还回去、开保活；还掉之前可以撤销"), popIs("bret", x.id),
-      `不再放新任务，${run.length ? `${names} 跑完后` : "现在没有任务在跑，下一轮采集就"}还给 ${who}、开保活。还掉之前可以撤销。` + aff + left, go(false, "跑完就还"))
-    : btn("bkeep", "undo", "undo", "撤销还", past ? "已过约定时间：先改约定到更晚，再撤销" : "照常放新任务，不还了");
-  const now = popConfirm(btn("bnow", "danger", "stop", "现在停", "正在跑的按各自的停法停下，停完就还；不能撤销"), popIs("bnow", x.id),
-    `${run.length ? `${names} 按各自的停法停下，这格白跑` : "现在没有任务在跑"}，停完就还给 ${who}。不能撤销。` + aff + left, go(true, "停下并还"));
-  return borrowPop(x, btn("bedit", "", "pencil", "改约定", "改约定还的时间、给哪些项目用")) + ret + now;
+  const editHint = "改约定还的时间、给哪些项目用";
+  const retHint = "不再放新任务，正在跑的跑完后自动还回去、开保活；还掉之前可以撤销";
+  const keepHint = past ? "已过约定时间：先改约定到更晚，再撤销" : "照常放新任务，不还了";
+  const nowHint = "正在跑的按各自的停法停下，停完就还；不能撤销";
+  const retBody = () => `不再放新任务，${run.length ? `${names} 跑完后` : "现在没有任务在跑，下一轮采集就"}还给 ${who}、开保活。还掉之前可以撤销。` + aff + left;
+  const nowBody = () => `${run.length ? `${names} 按各自的停法停下，这格白跑` : "现在没有任务在跑"}，停完就还给 ${who}。不能撤销。` + aff + left;
+  const retGo = () => go(false, "跑完就还");
+  const nowGo = () => go(true, "停下并还");
+  return {
+    retBtn: (extraCls = "") => !b.returning
+      ? popConfirm(btn("bret", extraCls, "flag", "跑完就还", retHint), popIs("bret", x.id), retBody(), retGo())
+      : btn("bkeep", extraCls ? `${extraCls} undo` : "undo", "undo", "撤销还", keepHint),
+    editPop: () => borrowPop(x, btn("bedit", "", "pencil", "改约定", editHint)),
+    nowPop: () => popConfirm(btn("bnow", "danger", "stop", "现在停", nowHint), popIs("bnow", x.id), nowBody(), nowGo()),
+    editItem: {label: "改约定", ico: "pencil", disabled: opBusy, attrs: `data-fop="bedit" data-id="${esc(x.id)}"`, tip: editHint},
+    nowItem: {label: "现在停并归还", ico: "stop", danger: true, disabled: opBusy, attrs: `data-fop="bnow" data-id="${esc(x.id)}"`, tip: nowHint},
+    subPops: [
+      {open: popIs("bor", x.id), keep: true, body: () => borrowForm(x), go: () => borrowGo(x)},
+      {open: popIs("bnow", x.id), keep: false, body: nowBody, go: nowGo},
+    ],
+  };
+}
+function borrowBtns(x) {
+  if (!canOps()) return opsNote();
+  const ba = borrowActions(x);
+  return ba ? ba.editPop() + ba.retBtn("") + ba.nowPop() : "";
 }
 const BACTS = new Set(["bpick", "bedit", "bgo", "bret", "bnow", "bretgo", "bkeep"]);
 async function borrowAct(act, id) {
@@ -1482,7 +1732,8 @@ function srvDrawer(id) {
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
   const arBlk = autoRenewBlockText(x);
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
-  kv.push(["租期", x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—"]);
+  const srvSk = [skipBadge(x), skipRecoverBadge(x)].filter(Boolean).join(" ");
+  kv.push(["租期", (x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—") + (srvSk ? " " + srvSk : "")]);
   if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
   if (rcNote) kv.push(["自动拉起", `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
   const grbInfo = !selfView ? grabTaskForSrv(x.id) : null;
@@ -1499,7 +1750,7 @@ function srvDrawer(id) {
   const manNote = (MAN.id === id && MAN.where === "drw" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-drw", id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "")
     + fleetDemoteFeedback(id, "srv");
   const rhId = hostForSrv(x)?.id, rerr = RERR[id] || (rhId && rhId !== id ? RERR[rhId] : "");
-  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}${platformFaultBtn(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${rerr ? `<div class="rn-err">${esc(rerr)}</div>` : ""}` : "";
+  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${rerr ? `<div class="rn-err">${esc(rerr)}</div>` : ""}` : "";
   s += dSec("概况", kvHtml(kv) + manNote + btns) + borrowSec(x) + workerSec(x);
   s += srvNowSec(x) + srvWorkSec(x, {allowKaMark: true});
   const L = x.lw, hm = isManagedScmSrv(x) && hostForSrv(x);

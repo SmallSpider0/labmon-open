@@ -177,6 +177,10 @@ async function fopRemoveStopped(id) {
 }
 async function fopAct(act, body) {
   FERR = null;
+  if (POP?.k?.startsWith("menu:")) {
+    POP_MENU_TRIGGER = POP.trigger || "";
+    popClose();
+  }
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
@@ -188,7 +192,7 @@ async function fopAct(act, body) {
       if (await fopPersonAct(act, body) === 2) return;
     }
     else if (act === "sync") {
-      popToggle("sync", "", {route: location.hash, trigger: "fleet-sync"});
+      popToggle("sync", "", {route: location.hash, trigger: "fleet-more"});
       const pop = POP;
       if (pop) {
         try { await startOp(act, body, true); }
@@ -221,7 +225,7 @@ async function fopAct(act, body) {
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "rpop") popToggle(body.kind, body.ids[0]);          // 主机页的预备续租、取消预备
     else if (act === "pools") {
-      popToggle("pools", "", {route: location.hash, trigger: "fleet-pools"});
+      popToggle("pools", "", {route: location.hash, trigger: "fleet-more"});
     }
     else if (act === "pools-refresh") {
       await refreshPools();
@@ -286,6 +290,7 @@ async function fopAct(act, body) {
     else if (act === "dismiss" || act === "logout") OPS = await fleetPost(act);
     else await startOp(act, body);
   } catch (e) { const m = e.message || String(e); if (FPED) FPED.err = m; else FERR = m; }
+  finally { POP_MENU_TRIGGER = ""; }
   const ae = document.activeElement, fi = ae && FIN[ae.id];        // 表单已关（回车保存）：输入框失焦，免得重画一直被「正在输入」挡着
   if (fi && !finOf(fi)) ae.blur();
   if (!POP) whenBlur();                                            // 借来用、改约定的弹窗关了：时刻控件同样失焦
@@ -331,38 +336,75 @@ function autoRenewBlockText(x) {
   const fm = Number(fops().auto_renew?.force_renew_min ?? 30);
   return `暂未自动续租：${why}${fm > 0 ? `；将于到期前 ${fm} 分钟强续` : ""}`;
 }
-function skipRenewBtn(x) {
-  if (!canOps() || !x || !x.lease_end) return "";
+function skipRenewItem(x) {
+  if (!canOps() || !x || !x.lease_end) return null;
   const sk = skipInfo(x);
-  if (!slotAutoRenewOn(x) && !sk) return "";
-  const dis = fops().op?.active ? "disabled" : "";
-  return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
+  if (!slotAutoRenewOn(x) && !sk) return null;
+  return {
+    label: sk ? "恢复自动续租" : "本期不续",
+    sub: sk ? "当前已标本期不续，点击恢复" : "仅跳过本期自动续租与临期强续",
+    checked: !!sk,
+    disabled: !!fops().op?.active,
+    attrs: `data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
+    tip: sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）",
+  };
 }
-// 单台「不自动拉起」豁免（#321）：卡片、详情抽屉、主机页共用
-function platformFaultBtn(x) {
-  if (!canOps() || !ME?.admin || ME.entry !== "lan" || !(x.down || x.error || x.platform_fault)) return "";
+// 单台故障待修菜单项与二级确认浮窗（#321/#1109）：收进 srvDrawer「更多 ▾」菜单
+function platformFaultItem(x) {
+  if (!canOps() || !ME?.admin || ME.entry !== "lan" || !(x.down || x.error || x.platform_fault)) return null;
+  const mark = !x.platform_fault;
+  return {
+    label: mark ? "标为故障待修" : "解除故障待修",
+    checked: !!x.platform_fault,
+    attrs: `data-fop="platform-fault-pop" data-id="${esc(x.id)}"`,
+    tip: mark ? "暂停普通掉线提醒，已开自动拉起按 1 分钟轻巡检" : "恢复普通掉线提醒并立即唤醒复检",
+  };
+}
+function platformFaultSubPop(x) {
+  if (!canOps() || !ME?.admin || ME.entry !== "lan" || !x) return null;
   const mark = !x.platform_fault, title = mark ? "标为故障待修" : "解除故障待修";
-  const id = esc(x.id), open = popIs("platform-fault-pop", x.id);
-  const btn = `<button class="btn" data-fop="platform-fault-pop" data-id="${id}">${title}</button>`;
-  if (!open) return popConfirm(btn, false);
   const why = mark ? "暂停普通掉线提醒。已启用的自动拉起将按约 1 分钟轻巡检，SSH 恢复后自动解除。"
     : "恢复普通掉线提醒，并立即清冷却唤醒复检（保留已发送提交的硬熔断）。后续仍符合条件时会再次识别。";
-  const go = `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP.busy ? "disabled" : ""}>${title}</button>`;
-  return popConfirm(btn, true, `<div>${why}</div>${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`, go, false);
+  return {
+    open: popIs("platform-fault-pop", x.id),
+    keep: false,
+    body: () => `<div>${why}</div>${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+    go: () => `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP?.busy ? "disabled" : ""}>${title}</button>`,
+  };
 }
+const RMSTOPPED_TIP = "从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线";
 const canRemoveStopped = x => !!(canOps() && x && !x.mine && x.can_remove);
-function removeStoppedPop(x, where = "drw") {
+function removeStoppedSubPop(x, where = "drw") {
+  if (!canRemoveStopped(x)) return null;
+  const id = esc(x.id), key = `${where}:${x.id}`;
+  return {
+    open: popIs("rmstopped", key),
+    keep: false,
+    body: () => `<b>移除 ${esc(x.holder)}（${id}）的登记？</b>`
+      + `<div class="rn-note">仅删除 <code>hosts.toml</code> 中的服务器登记与失联卡片，不向平台发停机请求；保留 <code>boot.json</code> 开机模板与历史用量曲线，之后可在对应资源池点「+ 开新的」重新开机。</div>`
+      + (POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""),
+    go: () => `<button type="button" class="btn pri dz" data-fop="rmstopped-go" data-id="${id}" ${POP?.busy || fops().op?.active ? "disabled" : ""}>${POP?.busy ? "移除中…" : "确认移除登记"}</button>`,
+  };
+}
+function removeStoppedPop(x, where = "al") {
   if (!canRemoveStopped(x)) return "";
-  const id = esc(x.id), key = `${where}:${x.id}`, open = popIs("rmstopped", key);
+  const id = esc(x.id), sp = removeStoppedSubPop(x, where), open = !!sp?.open;
   const dis = fops().op?.active ? "disabled" : "";
   const mini = where === "al" ? " mini-btn" : "";
-  const btn = `<button type="button" class="btn danger${mini}" data-fop="rmstopped-pick" data-id="${id}" data-place="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线")}>${where === "al" ? "" : icon("x")}移除登记</button>`;
+  const btn = `<button type="button" class="btn danger${mini}" data-fop="rmstopped-pick" data-id="${id}" data-place="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip(RMSTOPPED_TIP)}>${where === "al" ? "" : icon("x")}移除登记</button>`;
   if (!open) return popConfirm(btn, false);
-  const body = `<b>移除 ${esc(x.holder)}（${id}）的登记？</b>`
-    + `<div class="rn-note">仅删除 <code>hosts.toml</code> 中的服务器登记与失联卡片，不向平台发停机请求；保留 <code>boot.json</code> 开机模板与历史用量曲线，之后可在对应资源池点「+ 开新的」重新开机。</div>`
-    + (POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
-  const go = `<button type="button" class="btn pri dz" data-fop="rmstopped-go" data-id="${id}" ${POP.busy || fops().op?.active ? "disabled" : ""}>${POP.busy ? "移除中…" : "确认移除登记"}</button>`;
-  return popConfirm(btn, true, body, go, false);
+  return popConfirm(btn, true, sp.body(), sp.go(), false);
+}
+function removeStoppedItem(x, where = "drw") {
+  if (!canRemoveStopped(x)) return null;
+  return {
+    label: "移除登记",
+    ico: "x",
+    danger: true,
+    disabled: !!fops().op?.active,
+    attrs: `data-fop="rmstopped-pick" data-id="${esc(x.id)}" data-place="${esc(where)}"`,
+    tip: RMSTOPPED_TIP,
+  };
 }
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
@@ -408,17 +450,20 @@ function autoRecoverStatusText(x) {
   }
   return "";
 }
-function skipRecoverBtn(x) {
-  if (!canOps() || !x) return "";
+function skipRecoverItem(x) {
+  if (!canOps() || !x) return null;
   const sk = skipRecoverInfo(x), rec = fops().auto_recover;
-  if (!rec?.enabled && !sk) return "";
-  const dis = fops().op?.active ? "disabled" : "";
-  return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprecover" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与平台异常停机自动拉起" : "标记这台不参与平台异常停机自动拉起（直到人工恢复）")}>${sk ? "恢复自动拉起" : "不自动拉起"}</button>`;
+  if (!rec?.enabled && !sk) return null;
+  return {
+    label: sk ? "恢复自动拉起" : "不自动拉起",
+    sub: sk ? "当前已标不自动拉起，点击恢复" : "异常停机时不自动重新开机",
+    checked: !!sk,
+    disabled: !!fops().op?.active,
+    attrs: `data-fop="skiprecover" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
+    tip: sk ? "恢复这台参与平台异常停机自动拉起" : "标记这台不参与平台异常停机自动拉起（直到人工恢复）",
+  };
 }
-function syncPop(btn) {
-  const open = popIs("sync", "") && !!POP?.err;
-  return popConfirm(btn, open, open ? `<div class="rn-err">${esc(POP.err)}</div>` : "", "", false);
-}
+const skipExemptionItems = x => [skipRenewItem(x), skipRecoverItem(x)].filter(Boolean);
 // 操作面板：操作进度与换人、开机向导，同一时间只有一个；x 给了就只看这一台的（详情页）。
 // 续租一台、关机的确认在按钮旁的弹窗里，批量续租在它的抽屉里，都不在面板里。
 // sid：组内服务器页把面板放进这一台的卡里；没有 sid 而有 pool：放在这个池「+ 开新的」那一台；都没有就另起一张卡
@@ -627,7 +672,7 @@ function renewDrawer(id) {
   const foot = !ops ? `<div class="rn">${opsNote()}</div>`
     : `<div class="rn"><button class="btn pri" data-fop="renewgo" ${!ids.length || need.length || R.busy || op?.active ? "disabled" : ""}>续租所选（${ids.length} 台）</button>
       <button class="btn" data-dclose>取消</button>${why ? `<span class="sm" style="color:${ids.length ? "var(--warn)" : "var(--muted)"}">${esc(why)}</span>` : ""}</div>`;
-  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用、算力池常驻与借用中服务器是拉起 worker）；一台续完再动下一台")
+  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "逐台停旧重开并恢复保活或 worker，一次登录顺序执行")
     + `<div class="db">${op?.steps && op.kind === "renew" ? `<div class="card">${opProgress(op)}</div>` : ""}
       ${dSec("服务器", sv.map(row).join("") || `<div class="empty">没有服务器。</div>`, `<span class="sm mut">开始前会再探一次各台，在跑实验或本地盘写得多而这里没确认的就停，哪台都不动。状态是 ${D.fleet.interval / 60 | 0} 分钟内探的</span>`)}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;
@@ -815,28 +860,30 @@ function givePicker(n) {
   return `<div class="wz-q">把哪一台分配给 ${esc(n)}？<span class="sm mut">点一台打开它的向导，${esc(n)} 已经选好；在跑实验的在向导里还要再确认</span></div>
     <div class="wz-pp">${rows || `<div class="sm mut">没有能分配的服务器。</div>`}</div>`;
 }
-// 服务器卡标题行上的一段：上次与平台核对的时间与结果、平台登录与自动续登状态（可退出 / 一键无验证码重连）
+// 服务器卡标题行上的一段（#1109 精简）：仅展示最近核对时间与平台在线/异常状态，重连与退出收进「更多 ▾」与「自动运维」
 function syncLine() {
   const o = fops(), pf = o.platform, ss = o.session || {}, bad = (pf?.issues || []).length;
-  const partial = !!pf?.partial;
-  const dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
-  const rl = reloginState(ss);
-  let sessHtml = "";
-  if (canOps()) {
-    if (rl === "tripped") sessHtml = ` · <span style="color:var(--bad)" ${tip(ss.tripped_why || "自动续登失败")}>自动续登已熔断</span> <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
-    else if (rl === "backoff") sessHtml = ` · <span style="color:var(--warn)" ${tip(reloginBackoffText(ss))}>${esc(reloginBackoffText(ss, {short: true}))}</span> <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
-    else if (rl === "cooldown") sessHtml = ` · <span style="color:var(--warn)" ${tip(ss.cooldown_why || "防异地互踢冷却中")}>自动续登冷却中</span> <button class="lnk" data-fop="reconnect" ${dis}>立即重连</button>`;
-    else if (ss.logged_in) sessHtml = ` · 已登录平台 <button class="lnk" data-fop="reconnect" ${dis} ${tip("强制刷新一次平台登录令牌（无验证码，不触发续租或关机）")}>${RCONN_BUSY ? "重连中…" : "重新连接"}</button> · <button class="lnk" data-fop="logout" ${tip("忘掉看板手里的平台令牌（钥匙串里存的也删掉，并暂停后台自动抢登直到重连）")}>退出</button>`;
-    else if (rl === "manual_logout") sessHtml = ` · 已退出平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
-    else sessHtml = ` · 未登录平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
-  }
+  const partial = !!pf?.partial, rl = reloginState(ss);
   const pfTs = safeTs(pf?.t), poolsTs = safeTs(o.pools_t);
-  const result = bad ? ` · <span style="color:var(--bad)">${bad} 条核对提示</span>` : (partial ? "" : " · 都对得上");
-  const scope = partial ? ` · <span${bad ? "" : ' style="color:var(--warn)"'} ${tip((bad ? "" : "已登记主机均已核对；") +
-    "平台作业总表超过单页上限仅核对首页，未登记作业与运行中 GPU 卡数统计可能不全")}>仅核对首页（统计可能不全）</span>` : "";
-  return `<span class="sm mut">${pf && pfTs ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的` : "")}>${pfTs} 核对</span>${result}${scope}` : "还没与平台核对过"}${sessHtml}</span>`;
+  const left = pf && pfTs
+    ? `<span ${tip(poolsTs ? `资源池与镜像 ${poolsTs} 读的${bad || partial ? "" : " · 全部对得上"}` : (bad || partial ? "" : "与平台全部对得上"))}>${pfTs} 核对</span>`
+    : "未核对";
+  const parts = [left];
+  if (bad) parts.push(`<span style="color:var(--bad)">${bad} 条核对提示</span>`);
+  if (partial) {
+    parts.push(`<span${bad ? "" : ' style="color:var(--warn)"'} ${tip((bad ? "" : "已登记主机均已核对；") + "平台作业总表超过单页上限仅核对首页，未登记作业与运行中 GPU 卡数统计可能不全")}>仅核对首页</span>`);
+  }
+  if (canOps()) {
+    if (rl === "tripped") parts.push(`<span style="color:var(--bad)" ${tip(ss.tripped_why || "自动续登失败")}>续登已熔断</span>`);
+    else if (rl === "backoff") parts.push(`<span style="color:var(--warn)" ${tip(reloginBackoffText(ss))}>${esc(reloginBackoffText(ss, {short: true}))}</span>`);
+    else if (rl === "cooldown") parts.push(`<span style="color:var(--warn)" ${tip(ss.cooldown_why || "防异地互踢冷却中")}>续登冷却中</span>`);
+    else if (ss.logged_in) parts.push("在线");
+    else if (rl === "manual_logout") parts.push(`<span style="color:var(--warn)">已退出</span>`);
+    else parts.push(`<span style="color:var(--warn)">未登录</span>`);
+  }
+  return `<span class="sm mut">${parts.join(" · ")}</span>`;
 }
-// 组内统一「自动运维」模块（#338）：整合保活守护（POST /fleet/op/guard）、自动续租与平台异常停机自动拉起（POST /fleet/op/auto_config）
+// 组内统一「自动运维」模块（#338/#1109）：整合保活守护（POST /fleet/op/guard）、自动续租与平台异常停机自动拉起（POST /fleet/op/auto_config）
 let GDERR = null, GDPEND = {}, GDDRAFT = null;           // GDPEND：拨了还没存好的开关（id → 开或关）；GDDRAFT：守护时间草稿 {idle_min, watch_min, busy, err, msg}
 const gdVal = k => GDDRAFT && k in GDDRAFT ? GDDRAFT[k] : fops().guard?.[k];
 const gdLimits = () => ({idle_min: [Math.floor((D.fleet?.interval || 600) / 60), 1440], watch_min: [0, 60]});
@@ -862,13 +909,14 @@ function gdCheck() {
   return {bad, body: !bad.length && changed ? body : null};
 }
 const gdHint = bad => bad.map(k => `${GD_IN[k][1]}填 ${gdLimits()[k][0]} 到 ${gdLimits()[k][1]} 的整数分钟`).join("；");
-const gdPayload = () => !GDDRAFT?.busy && canOps() ? gdCheck().body : null;
-function gdSyncSave() {
-  const {bad} = gdCheck(), hint = document.querySelector("[data-gdhint]");
-  document.querySelector("[data-gdsave]")?.toggleAttribute("disabled", !gdPayload());
-  if (hint) { hint.textContent = gdHint(bad); hint.hidden = !bad.length; }
-  for (const [k, [id]] of Object.entries(GD_IN)) document.getElementById(id)?.setAttribute("aria-invalid", String(bad.includes(k)));
-}
+const gdPayload = () => !GDDRAFT?.busy && !ACFG?.busy && canOps() ? gdCheck().body : null;
+const autoAnyBusy = () => !!(ACFG?.busy || GDDRAFT?.busy);
+const autoAnyDraft = () => !!(ACFG?.draft || (GDDRAFT && ("idle_min" in GDDRAFT || "watch_min" in GDDRAFT)));
+const autoAnyPayload = () => {
+  if (autoAnyBusy() || !canOps()) return false;
+  const ac = autoCheck(), gd = gdCheck();
+  return !ac.bad.length && !gd.bad.length && !!(ac.body || gd.body);
+};
 async function gdSet(body) {
   GDERR = null;
   if (body.id) { GDPEND[body.id] = body.on; render(false); }
@@ -877,26 +925,6 @@ async function gdSet(body) {
   delete GDPEND[body.id];
   render(false);
   if (body.id && document.activeElement === document.body) document.querySelector(`[data-gd="${CSS.escape(body.id)}"]`)?.focus({preventScroll: true});
-}
-async function gdSave() {
-  const body = gdPayload();
-  if (!body) {
-    const bad = !GDDRAFT?.busy ? gdCheck().bad : [];
-    if (bad.length) { gdSyncSave(); document.getElementById(GD_IN[bad[0]][0])?.focus({preventScroll: true}); }
-    return;
-  }
-  gdEnsureDraft();
-  const draft = GDDRAFT;
-  document.activeElement?.blur();
-  draft.busy = true; draft.err = null; draft.msg = null; render(false);
-  try {
-    OPS = await fleetPost("guard", body);
-    await collectNow(true);
-    if (GDDRAFT === draft) GDDRAFT = {busy: false, err: null, msg: "保活守护时间已保存"};
-  } catch (e) {
-    if (GDDRAFT === draft) { draft.err = e.message || String(e); draft.busy = false; }
-  }
-  render(false);
 }
 let ACFG = null;          // 自动续登、自动续租与异常停机自动拉起草稿 {draft, busy, err, msg}
 const AUTO_NUMS = {
@@ -980,56 +1008,152 @@ function autoCheck() {
   }
   return {bad, errs, body: !bad.length && changed ? body : null};
 }
-const autoPayload = () => !ACFG?.busy && canOps() ? autoCheck().body : null;
+const autoPayload = () => !ACFG?.busy && !GDDRAFT?.busy && canOps() ? autoCheck().body : null;
 function autoSyncSave() {
-  const {bad, errs} = autoCheck(), hint = document.querySelector("[data-achint]");
-  document.querySelector("[data-acsave]")?.toggleAttribute("disabled", !autoPayload());
-  document.querySelector("[data-acreset]")?.toggleAttribute("disabled", !ACFG?.draft || !!ACFG?.busy);
-  if (hint) { hint.textContent = errs.join("；"); hint.hidden = !errs.length; }
+  const {bad, errs} = autoCheck(), gd = gdCheck(), hint = document.querySelector("[data-achint]");
+  const allErrs = [...errs, ...(gd.bad.length ? [gdHint(gd.bad)] : [])];
+  document.querySelector("[data-acsave]")?.toggleAttribute("disabled", !autoAnyPayload());
+  document.querySelector("[data-acreset]")?.toggleAttribute("disabled", !autoAnyDraft() || autoAnyBusy());
+  if (hint) { hint.textContent = allErrs.join("；"); hint.hidden = !allErrs.length; }
   for (const [k, m] of Object.entries(AUTO_NUMS)) document.getElementById(m.id)?.setAttribute("aria-invalid", String(bad.includes(k)));
+  const gdh = document.querySelector("[data-gdhint]");
+  if (gdh) { gdh.textContent = gdHint(gd.bad); gdh.hidden = !gd.bad.length; }
+  for (const [k, [id]] of Object.entries(GD_IN)) document.getElementById(id)?.setAttribute("aria-invalid", String(gd.bad.includes(k)));
 }
 function autoReset() {
-  if (ACFG?.busy) return;
+  if (autoAnyBusy()) return;
   ACFG = null;
+  GDDRAFT = null;
   render(false);
 }
 async function autoSave() {
-  const body = autoPayload();
-  if (!body) {
-    const bad = !ACFG?.busy ? autoCheck().bad : [];
-    if (bad.length) { autoSyncSave(); document.getElementById(AUTO_NUMS[bad[0]].id)?.focus({preventScroll: true}); }
+  const ac = autoCheck(), gd = gdCheck();
+  if (ac.bad.length || gd.bad.length) {
+    autoSyncSave();
+    const firstId = ac.bad.length ? AUTO_NUMS[ac.bad[0]].id : GD_IN[gd.bad[0]][0];
+    document.getElementById(firstId)?.focus({preventScroll: true});
     return;
   }
+  const acBody = !autoAnyBusy() && canOps() ? ac.body : null;
+  const gdBody = !autoAnyBusy() && canOps() ? gd.body : null;
+  if (!acBody && !gdBody) return;
   autoEnsureDraft();
   const state = ACFG;
+  if (gdBody) { gdEnsureDraft(); GDDRAFT.busy = true; GDDRAFT.err = null; GDDRAFT.msg = null; }
   document.activeElement?.blur();
   state.busy = true; state.err = null; state.msg = null; render(false);
-  try {
-    OPS = await fleetPost("auto_config", body);
-    if (ACFG === state) ACFG = {draft: null, busy: false, err: null, msg: "自动运维设置已保存并热生效"};
-    await collectNow(true);
-  } catch (e) {
-    if (ACFG === state) { state.err = e.message || String(e); state.busy = false; }
+  let acOk = false, gdOk = false, acErr = null, gdErr = null;
+  if (acBody) {
+    try { OPS = await fleetPost("auto_config", acBody); acOk = true; }
+    catch (e) { acErr = e.message || String(e); }
   }
+  if (gdBody) {
+    try { OPS = await fleetPost("guard", gdBody); gdOk = true; }
+    catch (e) { gdErr = e.message || String(e); }
+  }
+  if (acOk && ACFG === state) state.draft = null;
+  if (gdOk && GDDRAFT) GDDRAFT = null;
+  if (ACFG === state) state.busy = false;
+  if (GDDRAFT) GDDRAFT.busy = false;
+  if (!acErr && !gdErr) {
+    if (ACFG === state) ACFG = {draft: null, busy: false, err: null, msg: "自动运维设置已保存并热生效"};
+  } else {
+    if (gdErr && GDDRAFT) GDDRAFT.err = gdErr;
+    if (ACFG === state) {
+      if (acOk && gdErr) { state.msg = "自动运维设置已保存并热生效"; state.err = `自动运维已保存，但保活守护保存失败：${gdErr}`; }
+      else if (gdOk && acErr) { state.msg = "保活守护时间已保存"; state.err = `保活守护已保存，但自动运维保存失败：${acErr}`; }
+      else if (acErr && gdErr) state.err = `自动运维保存失败：${acErr}；保活守护保存失败：${gdErr}`;
+      else state.err = acErr || gdErr;
+    }
+  }
+  if (acOk || gdOk) await collectNow(true);
   render(false);
 }
 let AO_REC_OPEN = false;
+let AO_FOLDS = {relogin: false, guard: false, renew: false, recover: false};
 function autoOpsLeave() {
   GDERR = null;
   FERR = null;
   AO_REC_OPEN = false;
+  AO_FOLDS = {relogin: false, guard: false, renew: false, recover: false};
   if (GDDRAFT && !GDDRAFT.busy) GDDRAFT = null;
   if (ACFG && !ACFG.busy) ACFG = null;
 }
-// 组内卡片墙标题行的简洁状态入口：直接打开右侧「自动运维」抽屉（唯一编辑表单在 autoOpsDrawer）
-function autoOpsLink() {
+// 平台服务器页顶栏「更多 ▾」动作菜单（#1109）：收纳与平台核对、池余量、自动运维与平台重连/退出；子项异常点自动透传到触发按钮
+function scmMoreMenu() {
   if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
-  const cur = autoCur(), ss = fops().session || {}, onCnt = (cur.auto_relogin ? 1 : 0) + (cur.pool_auto_renew ? 1 : 0) + (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
+  const o = fops(), ss = o.session || {}, cur = autoCur(), ops = canOps();
   const gdOn = (D.fleet.servers || []).filter(x => x.guard?.on).length;
   const rl = reloginState(ss, cur.auto_relogin);
-  const dotClr = rl === "tripped" ? "var(--bad)" : (rl === "backoff" || rl === "cooldown") ? "var(--warn)" : "var(--ok)";
-  const showDot = onCnt > 0 || rl === "tripped" || rl === "backoff" || rl === "cooldown";
-  return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理平台自动续登、保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${showDot ? `<span class="cdot" style="background:${dotClr}"></span>` : ""}</button>`;
+  const aoDot = rl === "tripped" ? "var(--bad)" : (rl === "backoff" || rl === "cooldown") ? "var(--warn)" : "";
+  const disOp = !!o.op?.active, disRconn = disOp || RCONN_BUSY;
+  const items = [];
+  if (ops) {
+    items.push({
+      id: "fleet-sync",
+      label: "与平台核对",
+      sub: "核对作业端口、补存克隆与镜像",
+      ico: "cloud",
+      disabled: disOp,
+      attrs: 'data-fop="sync"',
+      tip: "读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业",
+    });
+  }
+  items.push({
+    id: "fleet-pools",
+    label: "池余量",
+    sub: safeTs(o.pools_t) ? `${safeTs(o.pools_t)} 查询` : "查看各池规格实时空卡",
+    ico: "server",
+    attrs: 'data-fop="pools"',
+    tip: "查看平台各资源池规格与实时可用余量，支持只读刷新",
+  });
+  items.push({
+    id: "auto-ops-fleet",
+    label: "自动运维",
+    sub: `保活守护 ${gdOn} 台 · 续登/续租/拉起`,
+    ico: "shield",
+    drw: DH.auto(),
+    dot: aoDot,
+    tip: "打开「自动运维」抽屉：统一管理平台自动续登、保活守护、自动续租与平台异常停机自动拉起",
+  });
+  if (ops) {
+    items.push({sep: true});
+    const abnormal = rl === "tripped" || rl === "backoff" || rl === "cooldown" || rl === "manual_logout" || !ss.logged_in;
+    items.push({
+      label: RCONN_BUSY ? "重连中…" : abnormal ? "重新连接平台" : "刷新平台登录",
+      sub: abnormal ? (rl === "tripped" ? "清除熔断并重新连接" : "无验证码重连平台") : "刷新当前登录令牌",
+      ico: "renew",
+      dot: rl === "tripped" ? "var(--bad)" : abnormal ? "var(--warn)" : "",
+      disabled: disRconn,
+      attrs: 'data-fop="reconnect"',
+      tip: "强制刷新一次平台登录令牌（无验证码，不触发续租或关机）",
+    });
+    if (ss.logged_in) {
+      items.push({
+        label: "退出平台登录",
+        sub: "删除本地令牌并暂停自动续登",
+        ico: "power",
+        danger: true,
+        disabled: disOp,
+        attrs: 'data-fop="logout"',
+        tip: "忘掉看板手里的平台令牌（钥匙串里存的也删掉，并暂停后台自动抢登直到重连）",
+      });
+    }
+  }
+  const subPops = [
+    poolsPopSpec(),
+    {
+      open: popIs("sync", "") && !!POP?.err,
+      keep: false,
+      body: () => `<div class="rn-err">${esc(POP?.err || "")}</div>`,
+      go: "",
+    },
+  ];
+  return popMenu("scm-more", "", {
+    id: "fleet-more",
+    label: "更多",
+    ariaLabel: "更多平台操作（与平台核对、池余量、自动运维与平台登录）",
+  }, items, {subPops});
 }
 function autoOpsDrawer() {
   const F = D.fleet;
@@ -1037,26 +1161,40 @@ function autoOpsDrawer() {
   const ops = canOps(), dis = ops ? "" : "disabled", iv = Math.round((F.interval || 600) / 60);
   const cur = autoCur(), dr = autoDraft(), ss = fops().session || {};
   const gdOn = F.servers.filter(x => x.guard?.on).length;
-  const limits = gdLimits(), gdBad = gdCheck().bad;
-  const {bad: acBad, errs: acErrs} = autoCheck();
+  const limits = gdLimits(), gdRes = gdCheck(), gdBad = gdRes.bad;
+  const acRes = autoCheck(), acBad = acRes.bad, acErrs = acRes.errs;
+  const allErrs = [...acErrs, ...(gdBad.length ? [gdHint(gdBad)] : [])];
+  const anyDirty = k => {
+    const ks = {
+      relogin: ["auto_relogin_lead_h", "auto_relogin_cool_min"],
+      renew: ["auto_renew_h", "auto_renew_drain_h", "force_warn_min", "grace_stop_min", "force_renew_min"],
+      recover: ["auto_recover_min", "auto_recover_cool_min"],
+    }[k] || [];
+    if (k === "guard") return gdBad.length > 0 || !!gdRes.body || !!GDDRAFT?.err;
+    if (ks.some(x => acBad.includes(x) || String(dr[x]) !== String(cur[x]))) return true;
+    if (k === "renew" && !!dr.auto_renew_ignore_mine_lw !== !!cur.auto_renew_ignore_mine_lw) return true;
+    return false;
+  };
+  const foldOpen = k => !!(AO_FOLDS[k] || anyDirty(k));
   const gdNum = (id, name, k) => {
     const [lo, hi] = limits[k];
-    return `<label for="${id}">${name}<input id="${id}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" value="${esc(gdVal(k) ?? "")}" aria-invalid="${gdBad.includes(k)}" aria-describedby="gdhint"${!ops || GDDRAFT?.busy ? " disabled" : ""}></label>`;
+    return `<label for="${id}">${name}<input id="${id}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" value="${esc(gdVal(k) ?? "")}" aria-invalid="${gdBad.includes(k)}" aria-describedby="gdhint"${!ops || autoAnyBusy() ? " disabled" : ""}></label>`;
   };
   const acNum = k => {
     const m = AUTO_NUMS[k];
-    return `<label for="${m.id}">${m.label}（${m.unit}）<input id="${m.id}" class="fld-in ao-in" type="number" inputmode="decimal" min="${m.lo}" max="${m.hi}" step="${m.step}" data-acnum="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${acBad.includes(k)}" aria-describedby="achint"${!ops || ACFG?.busy ? " disabled" : ""}></label>`;
+    return `<label for="${m.id}">${m.label}（${m.unit}）<input id="${m.id}" class="fld-in ao-in" type="number" inputmode="decimal" min="${m.lo}" max="${m.hi}" step="${m.step}" data-acnum="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${acBad.includes(k)}" aria-describedby="achint"${!ops || autoAnyBusy() ? " disabled" : ""}></label>`;
   };
   const acSw = (k, title, sub) => `<div class="ao-sec-hd"><div><b>${title}</b><div class="sm mut">${sub}</div></div>
-    <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
+    <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${!ops || autoAnyBusy() ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
   const rlState = reloginState(ss, cur.auto_relogin);
   const rlTripped = rlState === "tripped", rlBackoff = rlState === "backoff", rlCool = rlState === "cooldown", rlManualOut = rlState === "manual_logout";
   const bo = rlBackoff ? reloginBackoffInfo(ss) : null;
   const rlOnline = !!(ss.logged_in && ss.state !== "expired" && !rlTripped && !rlBackoff && !rlCool && !rlManualOut);
-  const rlBadgeCls = rlTripped ? "b-bad" : rlBackoff || rlCool || rlManualOut ? "b-warn" : cur.auto_relogin ? "b-ok" : "b-mute";
+  const rlAbnormal = rlTripped || rlBackoff || rlCool || rlManualOut;
+  const rlBadgeCls = rlTripped ? "b-bad" : "b-warn";
   const rlBadgeTxt = rlTripped ? "自动续登 已熔断"
     : rlBackoff ? (bo ? `自动续登 退避中 ${bo.attempts}/${bo.max}` : "自动续登 退避中")
-    : rlCool ? "自动续登 冷却中" : rlManualOut ? "平台已手动退出" : cur.auto_relogin ? "自动续登 已开" : "自动续登 已关";
+    : rlCool ? "自动续登 冷却中" : "平台已手动退出";
   const untilN = finiteNum(ss.until), untilTs = safeTs(untilN);
   const reloginTs = safeTs(ss.relogin_at), probeTs = safeTs(ss.probe_t), coolTs = safeTs(ss.cooldown_until);
   const rTxt = reloginReasonText(ss.relogin_reason);
@@ -1080,7 +1218,7 @@ function autoOpsDrawer() {
       pri: rlTripped,
       id: "ao-reconnect",
       hint: rlOnline ? "强制刷新一次平台登录令牌（无验证码，不触发续租或关机）" : "清熔断/退避/冷却并单次无感重连平台，不触发续租或关机",
-    })}</div>` : "";
+    })}${ss.logged_in ? `<button type="button" class="btn mini-btn" data-fop="logout" ${fops().op?.active ? "disabled" : ""} ${tip("删除本地平台令牌并暂停后台自动续登直到手动重连")}>退出平台</button>` : ""}</div>` : "";
   const rlErr = FERR ? `<div class="rn-err" role="alert">${esc(FERR)}</div>` : "";
   const flow = `<ol class="gd-flow">
       <li><b>GPU 连着空 ${esc(fops().guard?.idle_min ?? "—")} 分钟</b><span class="sm mut">没有实验也没有保活才算空。约 ${iv} 分钟探一次，有一次没探到就重新计时</span></li>
@@ -1096,45 +1234,57 @@ function autoOpsDrawer() {
   const grp = (t, xs, f = gdRow) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
   const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
   const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("worker 托管保活", wkOwned, own);
-  return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置平台自动续登、保活守护、自动续租与平台异常停机自动拉起", "", helpTip("scm_auto"))
+  const reloginSum = `提前 ${dr.auto_relogin_lead_h} 小时续登 · 互踢冷却 ${dr.auto_relogin_cool_min} 分钟`;
+  const guardSum = `空闲 ${gdVal("idle_min") ?? "—"} 分钟开 · 开后盯 ${gdVal("watch_min") ?? "—"} 分钟`;
+  const renewSum = `温和窗口 ${dr.auto_renew_h}h · 硬排空 ${dr.auto_renew_drain_h}h · 预警 ${dr.force_warn_min}m · 优雅停 ${dr.grace_stop_min}m · 强续 ${dr.force_renew_min}m${dr.auto_renew_ignore_mine_lw ? " · 忽略自用本地盘写入" : ""}`;
+  const recoverSum = `连续失联 ${dr.auto_recover_min} 分钟核对 · 冷却 ${dr.auto_recover_cool_min} 分钟`;
+  return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "平台续登、保活守护、自动续租与异常拉起", "", helpTip("scm_auto"))
     + `<div class="db ao-body" id="fleet-auto-ops">
-      <div class="ao-tags"><span class="badge ${rlBadgeCls}">${rlBadgeTxt}</span><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.pool_auto_renew ? "b-ok" : "b-mute"}">池自动续租 ${cur.pool_auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">组内自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
+      ${rlAbnormal ? `<div class="ao-tags"><span class="badge ${rlBadgeCls}">${rlBadgeTxt}</span></div>` : ""}
       <section class="ao-sec" id="ao-relogin">
-        ${acSw("auto_relogin", "平台自动续登（默认开启）", "复用已存平台密码定期探活并在临期或掉线时自动无感续登；确定性认证错误立即熔断，瞬态网络/5xx 故障按 1h → 2h → 4h 最多自动重试 3 次，短时间异地互踢自动冷却并熔断")}
-        <div class="ao-grid">${acNum("auto_relogin_lead_h")}${acNum("auto_relogin_cool_min")}</div>
+        ${acSw("auto_relogin", "平台自动续登", "定期探活并在临期或掉线时无感续登，连续错误或互踢自动退避与熔断")}
+        <div class="ao-sum">${esc(reloginSum)}</div>
+        <details class="dfold ao-fold" data-aofold="relogin"${foldOpen("relogin") ? " open" : ""}><summary>参数阈值</summary>
+          <div class="ao-grid">${acNum("auto_relogin_lead_h")}${acNum("auto_relogin_cool_min")}</div>
+        </details>
         ${kvHtml(rlKv)}${rlAlert}${rlAct}${rlErr}
       </section>
       <section class="ao-sec" id="ao-guard">
-        <div class="ao-sec-hd"><div><b>保活守护</b><div class="sm mut">GPU 连着空闲就自动开保活，免得服务器因为没保活被平台释放；用户保活持续空转且归属核实后，切换为看板保活</div></div><span class="sm mut nw">已开 ${gdOn} 台</span></div>
-        <div class="ao-gd-bar">
+        <div class="ao-sec-hd"><div><b>保活守护</b><div class="sm mut">GPU 连着空闲时自动开保活防止被平台释放，有负载时自动让出</div></div><span class="sm mut nw">已开 ${gdOn} 台</span></div>
+        <div class="ao-sum">${esc(guardSum)}</div>
+        <details class="dfold ao-fold" data-aofold="guard"${foldOpen("guard") ? " open" : ""}><summary>参数阈值</summary>
           <div class="ao-grid">${gdNum("gdidle", "空闲多久开（分钟）", "idle_min")}${gdNum("gdwatch", "开后盯多久（分钟）", "watch_min")}</div>
-          ${ops ? `<div class="ao-gd-acts"><button class="btn pri" data-gdsave ${!gdPayload() ? "disabled" : ""}>${GDDRAFT?.busy ? "保存中…" : "保存守护时间"}</button></div>` : ""}
-        </div>
-        <div class="rn-err" id="gdhint" data-gdhint role="status"${gdBad.length ? "" : " hidden"}>${esc(gdHint(gdBad))}</div>
-        ${GDDRAFT?.err ? `<div class="rn-err" role="alert">${esc(GDDRAFT.err)}</div>` : ""}
+          <div class="rn-err" id="gdhint" data-gdhint role="status"${gdBad.length ? "" : " hidden"}>${esc(gdHint(gdBad))}</div>
+        </details>
+        ${GDDRAFT?.err && GDDRAFT.err !== ACFG?.err ? `<div class="rn-err" role="alert">${esc(GDDRAFT.err)}</div>` : ""}
         ${GDERR ? `<div class="rn-err" role="alert">${esc(GDERR)}</div>` : ""}
-        ${GDDRAFT?.msg ? `<div class="rn-state" role="status">${esc(GDDRAFT.msg)}</div>` : ""}
         <details class="rk-more" data-aorec ${AO_REC_OPEN ? "open" : ""}><summary>规则说明与最近记录</summary>${flow}${AO_REC_OPEN ? `<div style="margin-top:8px">${recSlice({cat: "keepalive"}, 10, "还没有开保活或让出的记录。")}</div>` : ""}</details>
         <div>${srvs}</div>
       </section>
       <section class="ao-sec" id="ao-renew">
-        ${acSw("pool_auto_renew", "算力池优雅自动续租（默认开启）", "对算力池受管 SCM 常驻主机自动执行软截止控流、先锁 drain 后续租、强续前优雅停与同池滚动错峰；无不可自愈本地依赖时忽略常规缓存写入")}
-        <div style="margin-top:10px">${acSw("auto_renew", "组内他人机自动续租（空闲温和 + 临期强续）", "与算力池开关解耦；开启后对未入池组内机与非池自用机在空闲窗口温和续租，临期未续按阈值预警并强续保卡")}</div>
-        <div class="ao-grid">${acNum("auto_renew_h")}${acNum("auto_renew_drain_h")}${acNum("force_warn_min")}${acNum("grace_stop_min")}${acNum("force_renew_min")}</div>
-        <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
+        ${acSw("pool_auto_renew", "算力池优雅自动续租", "算力池 SCM 常驻机按软截止控流、排空、优雅停与滚动错峰自动续租")}
+        <div style="margin-top:4px">${acSw("auto_renew", "组内他人机自动续租", "对未入池组内机与非池自用机执行空闲温和续租与临期强续保卡")}</div>
+        <div class="ao-sum">${esc(renewSum)}</div>
+        <details class="dfold ao-fold" data-aofold="renew"${foldOpen("renew") ? " open" : ""}><summary>参数阈值</summary>
+          <div class="ao-grid">${acNum("auto_renew_h")}${acNum("auto_renew_drain_h")}${acNum("force_warn_min")}${acNum("grace_stop_min")}${acNum("force_renew_min")}</div>
+          <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || autoAnyBusy() ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（组内他人机仍严格拦住本地盘大写入）</span></span></label>
+        </details>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "关闭时仍会识别故障待修，标记后停止巡检。开启且单台未豁免时，故障待修约每 1 分钟轻巡检（公用池优先、单轮最多 2 台），确认停机后按克隆配置拉起；提交前支持有限退避与公用池满卡候补，发出提交后硬熔断绝不重提")}
-        <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
+        ${acSw("auto_recover", "平台异常停机自动拉起", "故障待修约 1 分钟轻巡检，确认停机后按克隆配置拉起，提交发出后硬熔断防重")}
+        <div class="ao-sum">${esc(recoverSum)}</div>
+        <details class="dfold ao-fold" data-aofold="recover"${foldOpen("recover") ? " open" : ""}><summary>参数阈值</summary>
+          <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
+        </details>
       </section>
     </div>
     <footer class="dft ao-dft">
-      <div class="rn-err" id="achint" data-achint role="status"${acErrs.length ? "" : " hidden"}>${esc(acErrs.join("；"))}</div>
+      <div class="rn-err" id="achint" data-achint role="status"${allErrs.length ? "" : " hidden"}>${esc(allErrs.join("；"))}</div>
       ${ACFG?.err ? `<div class="rn-err" role="alert">${esc(ACFG.err)}</div>` : ""}
       ${ACFG?.msg ? `<div class="rn-state" role="status">${esc(ACFG.msg)}</div>` : ""}
       <div class="ao-foot">
-        <span class="sm mut">${ops ? "平台自动续登与算力池优雅自动续租默认开启，其余项默认关闭；保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
-        ${ops ? `<div class="ao-foot-acts"><button class="btn" data-acreset ${!ACFG?.draft || ACFG?.busy ? "disabled" : ""}>重置</button><button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>${ACFG?.busy ? "保存中…" : "保存自动运维设置"}</button></div>` : ""}
+        <span class="sm mut">${ops ? "保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
+        ${ops ? `<div class="ao-foot-acts"><button class="btn" data-acreset ${!autoAnyDraft() || autoAnyBusy() ? "disabled" : ""}>重置</button><button class="btn pri" data-acsave ${!autoAnyPayload() ? "disabled" : ""}>${autoAnyBusy() ? "保存中…" : "保存自动运维设置"}</button></div>` : ""}
       </div>
     </footer>`;
 }
@@ -1172,8 +1322,8 @@ async function refreshPools() {
   pop.busy = false;
   render(false);
 }
-function poolsPop() {
-  if (LIVE && ME && !ME.admin) return "";
+function poolsPopSpec() {
+  if (LIVE && ME && !ME.admin) return null;
   const open = popIs("pools", ""), o = fops(), ss = o.session || {};
   const canRef = !!(LIVE && (ME?.entry === "lan" || canOps()));
   const logged = !!(ss.logged_in && ss.state !== "expired");
@@ -1191,18 +1341,21 @@ function poolsPop() {
       : `<div class="sm mut">${esc(o.pools_t ? "暂无可用（可能已满）" : "尚未查询")}</div>`;
     return `<div class="pp-item"><div class="pp-hd"><b>${esc(name)}</b><span class="badge ${p?.private ? "b-ok" : "b-mute"}">${p?.private ? "专用" : "公用"}</span></div>${sub}</div>`;
   };
-  const btn = `<button class="btn" id="fleet-pools" data-fop="pools" aria-expanded="${open}" aria-haspopup="dialog" ${tip("查看平台各资源池规格与实时可用余量，支持只读刷新（无会话时自动无感登录）")}>${icon("server")}池余量</button>`;
-  const body = !open ? "" : `<div class="pools-pop">
-    <div class="sm mut">${safeTs(o.pools_t) ? `更新时间：${esc(safeTs(o.pools_t))}` : "尚未查询过平台余量"}</div>
-    ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已熔断（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>`
-      : reloginState(ss) === "backoff" ? `<div class="pop-w sm">平台自动续登退避中（${esc(reloginBackoffText(ss))}），点「刷新余量」将尝试单次重连并刷新。</div>`
-      : !logged ? `<div class="sm mut">当前无热登录态，点「刷新余量」将自动无感登录并刷新。</div>` : ""}
-    ${POP.note ? `<div class="sm mut" role="status">${esc(POP.note)}</div>` : ""}
-    ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
-    ${entries.length ? entries.map(poolCard).join("") : `<div class="sm mut">暂无资源池记录，请先点「刷新余量」或「与平台核对」。</div>`}
-  </div>`;
-  const go = canRef ? `<button class="btn pri" data-fop="pools-refresh" ${POP?.busy || o.op?.active ? "disabled" : ""} ${tip("从平台发一次只读查询刷新余量（无有效会话时自动无感登录；60 秒内重复点击返回缓存）")}>${POP?.busy ? "刷新中…" : "刷新余量"}</button>` : "";
-  return popConfirm(btn, open, body, go, true);
+  return {
+    open,
+    keep: true,
+    popCls: "pop-md",
+    body: () => `<div class="pools-pop">
+      <div class="sm mut">${safeTs(o.pools_t) ? `更新时间：${esc(safeTs(o.pools_t))}` : "尚未查询过平台余量"}</div>
+      ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已熔断（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>`
+        : reloginState(ss) === "backoff" ? `<div class="pop-w sm">平台自动续登退避中（${esc(reloginBackoffText(ss))}），点「刷新余量」将尝试单次重连并刷新。</div>`
+        : !logged ? `<div class="sm mut">当前无热登录态，点「刷新余量」将自动无感登录并刷新。</div>` : ""}
+      ${POP?.note ? `<div class="sm mut" role="status">${esc(POP.note)}</div>` : ""}
+      ${POP?.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
+      ${entries.length ? entries.map(poolCard).join("") : `<div class="sm mut">暂无资源池记录，请先点「刷新余量」或「与平台核对」。</div>`}
+    </div>`,
+    go: () => canRef ? `<button class="btn pri" data-fop="pools-refresh" ${POP?.busy || o.op?.active ? "disabled" : ""} ${tip("从平台发一次只读查询刷新余量（无有效会话时自动无感登录；60 秒内重复点击返回缓存）")}>${POP?.busy ? "刷新中…" : "刷新余量"}</button>` : "",
+  };
 }
 // 「与平台核对」未登记运行中作业一键登记为组内服务器或纳管为自用主机（仅限内网管理员，服务端 lan=True 强校验，#890/#1100）
 function unlistedEligibility(row) {
@@ -1261,7 +1414,7 @@ async function adoptUnlistedAct(jid) {
 }
 function registerPop(row) {
   const jid = String(row.id || ""), open = popIs("register", jid), dis = fops().op?.active ? "disabled" : "";
-  const btn = `<button type="button" class="btn mini-btn pri" id="freg-${esc(jid)}" data-fop="register-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业一键登记为组内服务器（写入 [[fleet.servers]] 与开机参数，不安装 worker）")}>登记为组内服务器</button>`;
+  const btn = `<button type="button" class="btn mini-btn pri" id="freg-${esc(jid)}" data-fop="register-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业一键登记为组内服务器（写入 [[fleet.servers]] 与开机参数，不安装 worker）")}>登记组内</button>`;
   if (!open) return popConfirm(btn, false);
   const dr = POP.draft || {holder: row.suggested_holder || "", id: row.suggested_id || ""};
   const ppl = Object.keys(fops().people || {}).sort(byName);
@@ -1287,7 +1440,7 @@ function registerPop(row) {
 }
 function adoptPop(row, elg) {
   const jid = String(row.id || ""), open = popIs("adopt", jid), dis = fops().op?.active ? "disabled" : "";
-  const btn = `<button type="button" class="btn mini-btn" id="fadopt-${esc(jid)}" data-fop="adopt-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业纳管为你的自用常驻调度主机，看板下一轮采集自动拉起 worker")}>纳管为自用主机</button>`;
+  const btn = `<button type="button" class="btn mini-btn" id="fadopt-${esc(jid)}" data-fop="adopt-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业纳管为你的自用常驻调度主机，看板下一轮采集自动拉起 worker")}>纳管自用</button>`;
   if (!open) return popConfirm(btn, false);
   const sid0 = row.restore_id || row.suggested_id || "";
   const dr = POP.draft || {id: sid0, label: sid0 ? `${sid0}（自用）` : ""};

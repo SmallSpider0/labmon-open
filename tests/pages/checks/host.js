@@ -905,9 +905,10 @@ module.exports = function register(ctx) {
     const drwA = el(C, "drwp").innerHTML;
     clean(drwA, "#780 srv-a 抽屉");
     has(drwA, 'data-dnav="-1"', "主机抽屉应带上一台/下一台切换按钮");
-    has(drwA, 'data-drw="#/hosts/scm/srv/srv-a"', "SCM 主机抽屉应提供压栈跳转平台与运维抽屉的按钮");
     has(drwA, 'data-fold="rec:host-drw"', "主机抽屉底部应复用默认折叠的 recCard 记录区");
-    has(drwA, "平台与运维");
+    const drwAMenu = run(C, '(() => { POP = {k: "menu:host-more", id: "srv-a"}; const s = hostDrawer("srv-a"); POP = null; return s; })()');
+    has(drwAMenu, 'data-drw="#/hosts/scm/srv/srv-a"', "SCM 主机抽屉「更多 ▾」应提供压栈跳转平台与运维抽屉的入口");
+    has(drwAMenu, "平台与运维");
     ok(!/运行\s+\d+\s*·\s*运行\s+\d+/.test(drwA), "主机抽屉状态行不得重复拼接「运行 N · 运行 N」");
     // 从 hostDrawer 跳 srvDrawer 并借 DSTACK 返回
     run(C, 'nav("#/hosts/scm/srv/srv-a")');
@@ -919,7 +920,7 @@ module.exports = function register(ctx) {
     // stepDrw(1) 应按 hostOrder 切到下一台主机而不是误落 peopleOrder
     run(C, "stepDrw(1)");
     ok(run(C, 'DKEY === "host:srv-b"'), "主机抽屉 stepDrw(1) 应切换到下一台主机 srv-b，实际：" + run(C, "DKEY"));
-    has(el(C, "drwp").innerHTML, "借用与平台", "借用机抽屉应提供「借用与平台」跳转");
+    has(run(C, '(() => { POP = {k: "menu:host-more", id: "srv-b"}; const s = hostDrawer("srv-b"); POP = null; return s; })()'), "借用与平台", "借用机抽屉「更多 ▾」应提供「借用与平台」跳转");
     // 非 SCM 独立机抽屉按需拉取 series.json 并触发重绘 + 展开折叠记录区
     timers.length = 0; serHits = 0; run(C, 'delete HSER["ext-m3"];');
     run(C, 'nav("#/host-drw/ext-m3")');
@@ -1068,9 +1069,10 @@ module.exports = function register(ctx) {
     };
     const hFree = drw(A, "#/host-drw/srv-hosted");
     clean(hFree, "#901 hostDrawer 可撤回常驻");
-    has(hFree, 'data-dem="ask" data-id="srv-hosted" data-where="host"');
+    const hFreeMenu = run(A, '(() => { POP = {k: "menu:host-more", id: "srv-hosted"}; const s = hostDrawer("srv-hosted"); POP = null; return s; })()');
+    has(hFreeMenu, 'data-dem="ask" data-id="srv-hosted" data-where="host"');
     // 非源自组内的普通主机不展示撤回常驻按钮
-    const hPlain = drw(A, "#/host-drw/srv-a");
+    const hPlain = run(A, '(() => { POP = {k: "menu:host-more", id: "srv-a"}; const s = hostDrawer("srv-a"); POP = null; return s; })()');
     ok(!hPlain.includes("撤回常驻"), "非源自组内的自用主机不应展示撤回常驻");
     // 回到 srv-hosted 触发二次确认与提交
     drw(A, "#/host-drw/srv-hosted");
@@ -1088,10 +1090,12 @@ module.exports = function register(ctx) {
       pool: {pools: [{id: "a100", label: "A100 池", hosts: [{id: "srv-hosted"}]}]},
       hostPool: {id: "a100", label: "A100 池"},
     });
-    const hPool = drw(accCtx(SPool, ADMIN_ME, "#/hosts"), "#/host-drw/srv-hosted");
+    const CP = accCtx(SPool, ADMIN_ME, "#/hosts");
+    const hPool = drw(CP, "#/host-drw/srv-hosted");
     clean(hPool, "#901 hostDrawer 仍在算力池中");
-    ok(!hPool.includes('data-dem="ask"'));
-    has(hPool, 'data-drw="#/pool/edit/a100"', "hostDrawer 仍在池中应附编辑算力池直达入口");
+    const hPoolMenu = run(CP, '(() => { POP = {k: "menu:host-more", id: "srv-hosted"}; const s = hostDrawer("srv-hosted"); POP = null; return s; })()');
+    ok(!hPoolMenu.includes('data-dem="ask"'));
+    has(hPoolMenu, 'data-drw="#/pool/edit/a100"', "hostDrawer 仍在池中「更多 ▾」应附编辑算力池直达入口");
     has(hPool, "仍在算力池「A100 池」中，请先移出算力池后再撤回常驻");
 
     // 3. 内网管理员 + 有在跑任务：置灰并给出明文原因
@@ -1172,7 +1176,7 @@ function makeHostSharingSetup(ctx) {
 }
 
 function registerHostSharing(ctx, setup) {
-  const {ok, ta, clean, has, ADMIN_ME, USER_ME, RR, mkCtx, run, el, page} = ctx;
+  const {ok, ta, clean, has, ADMIN_ME, USER_ME, RR, mkCtx, run, el, page, drw} = ctx;
   ta("overview", "#481 PR2 独立主机四态徽章、可视化带头像选人 UI、被共享管理员零管理权与撤回共享确认框", async () => {
     const {S, pubH, shH, reqLog, mkFetch} = setup();
     // 1. 机主（bob）视角：看到「实验室公共机」「个人私有」「已共享 2 人」，并看到快捷「共享给…」入口
@@ -1211,9 +1215,13 @@ function registerHostSharing(ctx, setup) {
     clean(admStand, "#481 被共享管理员主机页");
     has(admStand, ">本机盘</span>");
     has(admStand, ">个人·共享</span>");
-    has(admStand, 'data-drw="#/ext/pub-fix"', "管理员可编辑实验室公共机");
-    ok(!admStand.includes('data-drw="#/ext/bob-sh"') && !admStand.includes('data-drw="#/ext/share/bob-sh"'), "被共享管理员对他人共享机绝不能显示编辑或共享按钮");
-    ok(!admStand.includes('data-swk="open-stop" data-id="bob-sh"'), "被共享管理员对他人共享机绝不能显示停止 worker 按钮");
+    ok(!admStand.includes('data-drw="#/ext/pub-fix"') && !admStand.includes('data-swk="open-stop"'), "主机卡片墙不再平铺编辑/共享/停 worker 按钮");
+    const pubDrw = drw(A, "#/host-drw/pub-fix");
+    has(pubDrw, 'data-drw="#/ext/pub-fix"', "管理员在抽屉内可编辑实验室公共机");
+    const bobDrw = drw(A, "#/host-drw/bob-sh");
+    const bobMenu = run(A, '(() => { POP = {k: "menu:host-more", id: "bob-sh"}; const s = hostDrawer("bob-sh"); POP = null; return s; })()');
+    ok(!bobDrw.includes('data-drw="#/ext/bob-sh"') && !bobDrw.includes('data-drw="#/ext/share/bob-sh"'), "被共享管理员对他人共享机绝不能显示编辑或共享按钮");
+    ok(!bobMenu.includes('data-swk="open-stop" data-id="bob-sh"'), "被共享管理员对他人共享机绝不能显示停止 worker 按钮");
     // 管理员新增外部机抽屉：展示公共/私有二选一分段开关 + 带头像选人芯片，彻底无手输文本框
     page(A, "#/ext/new");
     await new Promise(r => setTimeout(r, 10));

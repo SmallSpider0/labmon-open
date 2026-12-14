@@ -416,7 +416,13 @@ module.exports = function register(ctx) {
     page(Adm, "#/hosts/scm");
     const topScm = el(Adm, "top").innerHTML;
     has(topScm, 'class="ftabs"'); has(topScm, ">全部<"); has(topScm, ">平台服务器<"); has(topScm, ">独立主机<"); has(topScm, ">Colab<");
-    has(topScm, 'data-drw="#/ext/new"', "主机页顶栏右上角应常驻 + 接入主机");
+    ok(!topScm.includes('data-drw="#/ext/new"'), "平台服务器子标签顶栏应隐藏 + 接入主机");
+    page(Adm, "#/hosts/colab");
+    ok(!el(Adm, "top").innerHTML.includes('data-drw="#/ext/new"'), "Colab 子标签顶栏应隐藏 + 接入主机");
+    for (const r of ["#/hosts", "#/hosts/custom"]) {
+      page(Adm, r);
+      has(el(Adm, "top").innerHTML, 'data-drw="#/ext/new"', `${r} 顶栏应显示 + 接入主机`);
+    }
     ok(!topScm.includes(">共享盘<") && !topScm.includes(">人员与账号<"), "主机页顶栏不应混入共享盘或人员选项卡");
     for (const [r, t] of [["#/disk", "共享盘"], ["#/people", "人员与账号"]]) {
       page(Adm, r);
@@ -467,7 +473,8 @@ module.exports = function register(ctx) {
     const admHostDrw = el(Adm, "drwp").innerHTML;
     clean(admHostDrw, "#453 管理员独立主机抽屉");
     has(admHostDrw, "公共固定机-1"); has(admHostDrw, "alice、bob");
-    has(admHostDrw, "打开完整主机页"); has(admHostDrw, "#/ext/ext-pub-1");
+    has(admHostDrw, "#/ext/ext-pub-1");
+    has(run(Adm, '(() => { POP = {k: "menu:host-more", id: "ext-pub-1"}; const s = hostDrawer("ext-pub-1"); POP = null; return s; })()'), "打开完整主机页");
     run(Adm, "closeDrw()");
     ok(Adm.location.hash === "#/", "关闭独立主机抽屉应留在 #/：" + Adm.location.hash);
     page(Usr, "#/");

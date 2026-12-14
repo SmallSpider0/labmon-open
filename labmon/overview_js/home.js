@@ -331,8 +331,7 @@ function hostCard(h, opts = {}) {
     const ownerTxt = c.tenancy === "personal" || c.tenancy === "owner_shared"
       ? `机主 ${h.owner || "本人"}${c.tenancy === "owner_shared" ? "（已共享）" : ""}`
       : "公共固定机";
-    const qTags = standaloneQuotaTags(h, meta).slice(0, 3).map(x => `<span class="chip">${esc(x)}</span>`).join("");
-    customExtra = `<div class="hc-custom-meta sm mut"><span>${esc(linkTxt)}</span><span>·</span><span>${esc(ownerTxt)}</span>${qTags ? `<span class="hc-qtags">${qTags}</span>` : ""}</div>`;
+    customExtra = `<div class="hc-custom-meta sm mut"><span>${esc(linkTxt)}</span><span>·</span><span>${esc(ownerTxt)}</span></div>`;
   }
   let body = "";
   if (isPage) {
@@ -372,27 +371,48 @@ function hostCard(h, opts = {}) {
   } else {
     body = `<div class="hc-off-msg sm">${offInner}</div>${customExtra}`;
   }
-  // 独立操作区（严格在 .hc-main 点击区之外，防误触）
+  // 独立操作区（严格在 .hc-main 点击区之外，防误触；#1109：卡片墙/全部/独立主机页去除平铺管理与停 worker 按钮，仅留离线拉起与临时实例止损）
   const safeActs = [], dangerActs = [];
   if (isPage) {
     if (isEph) {
       const sp = ephStopPop(h, where);
       if (sp) dangerActs.push(sp);
     } else {
-      const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);
+      const srv = !isLoc ? srvForHost(h) : null;
+      const lent = h.borrow && !h.borrow.swap && LIVE && srv;
       const scm = c.platform_ops === "scm" && h.platform;
-      if (scm) { const rb = renewBtns(h); if (rb) safeActs.push(rb); }
-      else if (lent) {
+      if (scm) {
+        const rb = renewBtns(h);
+        if (rb) safeActs.push(rb);
+        const ws = workerStartBtn(h);
+        if (ws) safeActs.push(ws);
+        const exItems = skipExemptionItems(srv || h);
+        const canSrv = !!(srv && (!(LIVE && ME && !ME.admin) || !h.pool_id));
+        const pageMenu = popMenu("host-page-more", h.id, {label: "更多", cls: "mini-btn"}, [
+          ...(exItems.length ? [{group: "豁免"}, ...exItems] : []),
+          canSrv ? {label: "平台与运维", ico: "server", drw: DH.srv(srv.id)} : null,
+        ]);
+        if (pageMenu) safeActs.push(pageMenu);
+      } else if (lent) {
         const bb = borrowBtns(lent);
         if (bb) dangerActs.push(bb);
         if (canOps() && lent.state !== "down") { const gr = goRenew(lent); if (gr) safeActs.push(gr); }
-      } else if (canEditExt(h)) {
-        if (isOwnStandalone(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
-        safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
-      }
-      if (isLoc && h.worker_up) {
-        const sw = standaloneWkBtn(h);
-        if (sw) dangerActs.push(sw);
+        const ws = workerStartBtn(h);
+        if (ws) safeActs.push(ws);
+      } else if (isLoc) {
+        if (canEditExt(h)) {
+          if (isOwnStandalone(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
+          safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
+        }
+        const wkItems = standaloneWkMenuItems(h), swSub = standaloneWkSubPop(h);
+        if (wkItems.length) {
+          if (safeActs.length) {
+            safeActs.push(popMenu("host-page-more", h.id, {label: "更多", cls: "mini-btn"}, wkItems, {subPops: [swSub]}));
+          } else {
+            const sw = standaloneWkBtn(h);
+            if (sw) (h.worker_up ? dangerActs : safeActs).push(sw);
+          }
+        }
       } else {
         const ws = workerStartBtn(h);
         if (ws) safeActs.push(ws);
@@ -401,29 +421,14 @@ function hostCard(h, opts = {}) {
   } else if (mode === "colab") {
     const sp = ephStopPop(h, where);
     if (sp) dangerActs.push(sp);
-  } else if (isHosts || isCustom) {
+  } else {
+    // 总览墙、#/hosts、#/hosts/custom：卡片仅保留紧急止损（临时实例停止）与离线拉起 worker，常规管理统一进 hostDrawer
     if (isEph) {
       const sp = ephStopPop(h, where);
       if (sp) dangerActs.push(sp);
-    } else if (isLoc && (canEditExt(h) || canStopStandaloneWorker(h) || canStartWorker(h))) {
-      if (canEditExt(h) && isOwnStandalone(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
-      if (canEditExt(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>`);
-      const sw = standaloneWkBtn(h);
-      if (sw) (h.worker_up ? dangerActs : safeActs).push(sw);
-    } else if (!isLoc && !h.worker_up) {
+    } else if (!h.worker_up) {
       const ws = workerStartBtn(h);
       if (ws) safeActs.push(ws);
-    }
-  } else {
-    // 总览墙：仅对临时实例与可管理独立主机在独立操作区放快捷操作，常规集群机点卡片看详情即可
-    if (isEph) {
-      const sp = ephStopPop(h, where);
-      if (sp) dangerActs.push(sp);
-    } else if (isLoc && (canEditExt(h) || canStopStandaloneWorker(h) || canStartWorker(h))) {
-      if (canEditExt(h) && isOwnStandalone(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
-      if (canEditExt(h)) safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>`);
-      const sw = standaloneWkBtn(h);
-      if (sw) (h.worker_up ? dangerActs : safeActs).push(sw);
     }
   }
   const fb = [

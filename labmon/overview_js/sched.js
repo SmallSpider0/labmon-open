@@ -338,6 +338,39 @@ function fleetDemoteState(id, optHost = null) {
   }
   return {id, label, poolId: null, poolLabel: null, canDemote: !why, why, opBusy};
 }
+function fleetDemoteSubPop(id, where = "host", optHost = null) {
+  if (!LIVE || !ME?.admin || !canPoolManage()) return null;
+  const st = fleetDemoteState(id, optHost);
+  if (!st || !st.canDemote) return null;
+  const popKey = `dem-${where}`, busy = DEM_ST.busy || (where === "pool" && !!PM?.busy);
+  return {
+    open: popIs(popKey, id),
+    keep: true,
+    body: () => `<div class="rk-say"><b>撤回常驻主机「${esc(st.label)}」（<code>${esc(id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
+      ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+    go: () => `<button class="btn pri dz" type="button" data-dem="go" data-id="${esc(id)}" data-where="${esc(where)}"${busy ? " disabled" : ""}>${busy ? "撤回中…" : "确认撤回"}</button>`,
+  };
+}
+function fleetDemoteMenuItems(id, where = "host", optHost = null) {
+  if (!LIVE || !ME?.admin) return {items: [], subPop: null};
+  const st = fleetDemoteState(id, optHost);
+  if (!st) return {items: [], subPop: null};
+  const can = canPoolManage(), busy = DEM_ST.busy || (where === "pool" && !!PM?.busy);
+  const items = [];
+  if (st.poolId && can) {
+    items.push({label: "编辑算力池", ico: "pencil", drw: DH.pool(st.poolId), tip: `打开「${st.poolLabel}」编辑抽屉以移出该主机`});
+  }
+  if (!can) {
+    items.push({label: "撤回常驻", disabled: true, tip: DEMOTE_LAN_TIP});
+    return {items, subPop: null};
+  }
+  if (st.canDemote) {
+    items.push({label: "撤回常驻", danger: true, disabled: busy, attrs: `data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}"`, tip: "从 [[hosts]] 撤回常驻，恢复按组内服务器管理"});
+    return {items, subPop: fleetDemoteSubPop(id, where, optHost)};
+  }
+  items.push({label: "撤回常驻", disabled: true, tip: st.why || "当前不可撤回常驻"});
+  return {items, subPop: null};
+}
 function fleetDemotePop(id, {where = "srv", optHost = null, showPoolLink = true, showWhy = false} = {}) {
   if (!LIVE || !ME?.admin) return "";
   const st = fleetDemoteState(id, optHost);
@@ -351,13 +384,12 @@ function fleetDemotePop(id, {where = "srv", optHost = null, showPoolLink = true,
     return btn + note;
   }
   if (st.canDemote) {
-    const popKey = `dem-${where}`, open = popIs(popKey, id);
+    const sp = fleetDemoteSubPop(id, where, optHost), open = !!sp?.open;
     return popConfirm(
       `<button class="btn mini-btn" type="button" data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}"${busy ? " disabled" : ""}>撤回常驻</button>`,
       open,
-      !open ? "" : `<div class="rk-say"><b>撤回常驻主机「${esc(st.label)}」（<code>${esc(id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
-        ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
-      `<button class="btn pri dz" type="button" data-dem="go" data-id="${esc(id)}" data-where="${esc(where)}"${busy ? " disabled" : ""}>${busy ? "撤回中…" : "确认撤回"}</button>`,
+      open ? sp.body() : "",
+      open ? sp.go() : "",
       true
     );
   }
@@ -2318,11 +2350,27 @@ function renewChip(h, {skipIncluded = true} = {}) {
   return `<span class="badge b-mute" ${tip(why)}>预备续租</span>`;
 }
 const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开（无有效会话时自动无感登录平台）";
+// 单台续租唯一操作描述（主机页、hostDrawer 与 srvDrawer 一级按钮 / popMenu 菜单项共用）：
+// 统一风险判定（FRISKY/FBUSY）、确认勾选门槛与提交按钮
+function goRenewSpec(x, {primary = false} = {}) {
+  if (!x || needsKa(x)) return null;
+  const risky = FRISKY(x), busy = FBUSY(x), opBusy = !!fops().op?.active;
+  const attrs = `data-fop="renewone" data-id="${esc(x.id)}"`;
+  const ask = () => renewAsk(x);
+  const go = () => `<button class="btn pri${risky ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${risky && !POP?.ack || opBusy ? "disabled" : ""}>${busy ? "中断并续租" : "续租"}</button>`;
+  return {
+    btn: `<button class="btn ${risky ? "danger" : primary ? "pri" : ""}" ${attrs} ${opBusy ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
+    item: {label: "续租", ico: "renew", danger: risky, disabled: opBusy, attrs, tip: RENEW_TIP},
+    ask,
+    go,
+    subPop: {open: popIs("renew", x.id), keep: false, body: ask, go},
+  };
+}
 // 续租一台（主机页与组内服务器抽屉共用）：点了先在按钮旁确认，会中断在跑的要勾上。会中断是红框，可以续租了（primary）是主色
-const goRenew = (x, primary = false) => !x || needsKa(x) ? "" : opPop("renew", x,
-  `<button class="btn ${FRISKY(x) ? "danger" : primary ? "pri" : ""}" data-fop="renewone" data-id="${esc(x.id)}" ${fops().op?.active ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
-  () => renewAsk(x),
-  () => `<button class="btn pri${FRISKY(x) ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>${FBUSY(x) ? "中断并续租" : "续租"}</button>`);
+function goRenew(x, primary = false) {
+  const sp = goRenewSpec(x, {primary});
+  return sp ? opPop("renew", x, sp.btn, sp.ask, sp.go) : "";
+}
 // 续租一台的确认（分层见 riskSay）：自用与升格常驻主机补不了的本地文件也进结论，明细（lossNote）与管整台主机的项目折在「细节」里
 function renewAsk(x) {
   const br = rpBorrowed(x), wk = isWorkerSideSrv(x), h = wk ? hostForSrv(x) : null, fatal = (h?.status?.local?.jobs || []).filter(r => !r.heal);
@@ -2331,8 +2379,8 @@ function renewAsk(x) {
     + riskMore(`<div>停旧作业 → 提交新作业、等运行 → ${wk ? "等 ssh、拉起 worker（ssh 断开约 2 分钟）" : "ssh 上去开保活"}。${br ? "续租后保持借用状态不归还。" : ""}开始前会再${wk ? "看" : "探"}一次，在跑而这里没确认的就不动。</div>`
       + renewWarn(x, {local: false, risk: false}).map(t => `<div class="pop-w">${esc(t)}</div>`).join("") + (h ? affects(h) + lossNote(h, {hold: !br}) : ""));
 }
-// 自用与升格常驻主机的续租按钮（概况条）：预备续租 ↔ 取消预备原地换，续租；续租完保持不放行时只有「恢复放行」。
-// 预备续租先在按钮旁确认；取消预备一点就生效，只有在自动预备的时段里（取消后这一期不再自动预备）才先确认
+// 自用与升格常驻主机的续租按钮（概况条，#1109 收敛为高频 ≤2 项）：预备续租 ↔ 取消预备原地换 + 续租；续租完保持不放行时只有「恢复放行」。
+// 低频豁免开关（本期不续 / 不自动拉起）已剥离为 skipExemptionItems(x)，由 popMenu「更多 ▾」统一收纳。
 function renewBtns(h) {
   if (!hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";
   if (!canOps()) return opsNote();
@@ -2348,13 +2396,13 @@ function renewBtns(h) {
       `<b>预备续租</b>：不再放新任务，${run.length ? "下面这些跑完后" : "现在没有任务在跑，"}开保活、通知你来续租；离到期不到 ${esc(dh)} 小时进入硬排空。可以取消。`
       + (run.length ? `<ul class="rn-jobs">${run.map(j => `<li>${jobLine(j)}</li>`).join("")}</ul>` : "") + affects(h) + lossNote(h)
       + (h.lw?.risk ? `<div class="pop-w">${esc(lwText(h.lw))}</div>` : ""),
-      rb("reserve", "pri", "", "预备续租")) + goRenew(sx) + skipRenewBtn(sx || h) + skipRecoverBtn(sx || h);
+      rb("reserve", "pri", "", "预备续租")) + goRenew(sx);
   }
   const late = h.auto_res && D.generated >= h.auto_res.at;
   const undo = late ? popConfirm(pb("cancel", "undo", "undo", "取消预备", "撤掉预备，恢复放行新任务"), popIs("cancel", h.id),
       `撤掉预备，恢复放行新任务。这一期不再自动预备：${h.lease_end ? ts(h.lease_end) + " " : ""}到期时还在跑的会随作业被平台停掉。`, rb("cancel", "pri", "", "取消预备"))
     : rb("cancel", "undo", "undo", "取消预备", "撤掉预备时下的指令，恢复放行新任务");
-  return undo + goRenew(sx, r.state === "ready") + skipRenewBtn(sx || h) + skipRecoverBtn(sx || h);
+  return undo + goRenew(sx, r.state === "ready");
 }
 // 新作业已运行后，能否继续恢复只看当前登记的标记。操作回执可随时收起或被覆盖。
 const needsKa = x => !!(x && fops().boot?.[x.id]?.needs_ka);

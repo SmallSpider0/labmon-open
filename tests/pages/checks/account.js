@@ -334,7 +334,10 @@ module.exports = function register(ctx) {
       ok(!/data-fop="(sync|renewgo|wiz|offpick|bpick|ka|padd|pgive|pdef|pedit|logout)"|data-gdsave|data-drw="#\/fleet\/renew/.test(h), r + "：公网入口还有平台操作按钮");
     }
     has(page(Pb, "#/hosts/scm"), "请从内网入口操作，或为此管理员开启公网平台操作"); has(page(Pb, "#/hosts/scm/srv/srv-a"), "请从内网入口操作，或为此管理员开启公网平台操作");
-    has(page(A, "#/hosts/scm"), 'data-fop="sync"', "内网入口的核对按钮");
+    page(A, "#/hosts/scm");
+    has(run(A, '(() => { POP = {k: "menu:scm-more", id: ""}; const s = scmMoreMenu(); POP = null; return s; })()'), 'data-fop="sync"', "内网入口「更多 ▾」菜单内应有核对按钮");
+    page(Pb, "#/hosts/scm");
+    ok(!run(Pb, '(() => { POP = {k: "menu:scm-more", id: ""}; const s = scmMoreMenu(); POP = null; return s; })()').includes('data-fop="sync"'), "公网入口「更多 ▾」菜单内不应有核对按钮");
     ok(!side(A).includes("#/admin/users"), "管理员侧栏仍有独立账号入口"); has(side(A), 'href="#/me"');
   });
 
