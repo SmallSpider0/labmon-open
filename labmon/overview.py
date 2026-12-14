@@ -1620,11 +1620,21 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
+    # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库并回填 totals，避免重复提取逻辑（#1131）
+    sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg)
+    all_pids = list(dict.fromkeys([
+        *(p["id"] for p in projects if p.get("id")),
+        *(sp["id"] for sp in ((sched_data or {}).get("projects") or []) if sp.get("id")),
+    ]))
     active_totals = DB.project_usage_totals(
-        projects=[p["id"] for p in projects if p.get("id")],
+        projects=all_pids,
         hosts=all_view_hosts,
         now=t,
     )
+    if isinstance(sched_data, dict):
+        for sp in sched_data.get("projects") or []:
+            if isinstance(sp, dict) and sp.get("id"):
+                sp["totals"] = DB.clone_project_totals(active_totals.get(sp["id"])) or DB.empty_project_totals()
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "host_active_projects": host_active,      # 各主机最近在线活跃项目（含 slot，供掉线当轮按需推送回退，#489）
@@ -1633,11 +1643,12 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
-            "sched": sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg),
+            "sched": sched_data,
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
-            # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128）
+            # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128/#1131）
             "projects": [{**{k: v for k, v in p.items() if k != "running"},
-                          "totals": active_totals.get(p["id"], DB.empty_project_totals())} for p in projects],
+                          "totals": DB.clone_project_totals(active_totals.get(p["id"])) or DB.empty_project_totals()}
+                         for p in projects],
             "archived": DB.attach_archived_totals(archived_rows()),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
@@ -1748,7 +1759,8 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
 
 
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
-               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
+               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
+               totals_map: Mapping[str, Any] | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
     有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（各池 pool_hosts 互斥不重复），
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
@@ -1822,13 +1834,18 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         w = cfg_w.get(pid, 1) if cfg_w is not None else sh["weight"].get(pid, 1)
         pw_v = eff_pw.get(pk, 1.0) if pk is not None else 1.0
         pw_out = int(round(pw_v)) if abs(pw_v - round(pw_v)) < 1e-9 else round(pw_v, 3)
-        out.append({"id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": sh["use"].get(pid, 0.0),
-                    "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
-                    "queued": sum(1 for st in allst for ln in (st.get("plan") or {}).get("lanes") or [] if ln.get("project") == pid
-                                  for j in ln["jobs"] if not j.get("run")),
-                    "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
-                    "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
-                    "focus": flag("focus", pid), "paused": flag("pause", pid)})
+        row: dict[str, Any] = {
+            "id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": sh["use"].get(pid, 0.0),
+            "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
+            "queued": sum(1 for st in allst for ln in (st.get("plan") or {}).get("lanes") or [] if ln.get("project") == pid
+                          for j in ln["jobs"] if not j.get("run")),
+            "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
+            "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
+            "focus": flag("focus", pid), "paused": flag("pause", pid),
+        }
+        if totals_map is not None:
+            row["totals"] = DB.clone_project_totals(totals_map.get(pid)) or DB.empty_project_totals()
+        out.append(row)
     return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3),
             "cuse_sum": round(sum(cuse_raw.values()), 3), "contended": bool(sh.get("contended")),
             "pool_only": bool(sh.get("pool")), "projects": out}

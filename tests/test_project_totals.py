@@ -445,3 +445,40 @@ class ProjectTotalsIntegrationTest(MediumTest):
         self.assertEqual([a["id"] for a in view_amy["archived"]], ["p-arch"])
         self.assertEqual(view_amy["archived"][0]["totals"]["gpu_h"], 3.0)
         self.assertNotIn("p-bob", json.dumps(view_amy, ensure_ascii=False))
+
+    def test_overview_collect_attaches_totals_to_sched_projects(self):
+        """#1131：overview.collect 单次查库同步附挂 totals 到 projects 与 sched.projects（含不在 projects 的活跃调度项目）。"""
+        now = time.time()
+        p_amy = _mk_project(self.tmp, "p-amy")
+        PJ.set_owner("p-amy", "amy", "admin")
+        OV._keep_usage(self.tmp / "overview", "h1", [
+            {"t0": now - 7200, "t1": now - 3600, "min": 60.0, "name": "a1", "project": "p-amy",
+             "root": "/r", "queue": "q", "gpus": ["GPU-0"], "rc": "0", "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0},
+            {"t0": now - 7200, "t1": now - 3600, "min": 60.0, "name": "x1", "project": "p-extra",
+             "root": "/rx", "queue": "qx", "gpus": ["GPU-0"], "rc": "0", "cards": 2.0, "gpu": "H100", "cpu_s": 7200.0},
+        ], now, {"GPU-0": 0})
+        st = fixtures.fake_status(t=now)
+        st["info"]["gpus"] = [{"i": 0, "uuid": "GPU-0", "name": "A100", "used": 10000, "total": 81920, "util": 50}]
+        st["share"] = {"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"p-amy": 1.0, "p-extra": 2.0}, "run": []}
+        st["running"] = [{"project": "p-extra", "name": "x_run", "t0": now - 1800, "gpus": ["GPU-0"],
+                          "cards": 1.0, "cpu_s": 1800.0, "use": {"sus_s": 0.0}}]
+        h_cfg = {"id": "h1", "label": "h1", "worker_home": "/w"}
+        raw_out = (OV.SEP + "\n").join([json.dumps(st), "", "", f"{int(now)}\n1", "", "", ""])
+        proj_amy = serve.Project(p_amy)
+        with mock.patch.object(OV, "active_hosts", return_value=[h_cfg]), \
+                mock.patch.object(OV, "user_hosts", return_value=[h_cfg]), \
+                mock.patch.object(OV, "fetch", return_value=(raw_out, "")), \
+                mock.patch.object(OV.LS, "decide", return_value="primary"):
+            snap = OV.collect(serve.Overview([proj_amy]).proj_info(), use_ssh=False, write_html=False)
+        self.assertIsNotNone(snap)
+        by_sched = {p["id"]: p for p in snap["sched"]["projects"]}
+        self.assertIn("p-amy", by_sched)
+        self.assertIn("p-extra", by_sched)
+        self.assertEqual(snap["projects"][0]["totals"]["gpu_h"], 1.0)
+        self.assertEqual(by_sched["p-amy"]["totals"]["gpu_h"], 1.0)
+        self.assertAlmostEqual(by_sched["p-extra"]["totals"]["gpu_h"], 2.5, places=2)
+        self.assertEqual(by_sched["p-extra"]["totals"]["jobs"], 2)
+        self.assertIsNot(snap["projects"][0]["totals"], by_sched["p-amy"]["totals"])
+        # 未传 totals_map 时 sched_view 保持向后兼容，不强加多余键
+        plain = OV.sched_view([fixtures.host_entry(h_cfg, st)], [{"id": "p-amy"}], now, {"weight": {}})
+        self.assertNotIn("totals", plain["projects"][0])

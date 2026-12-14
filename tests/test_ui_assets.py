@@ -199,6 +199,8 @@ class PageContractTest(LargeTest):
                               {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "used": 100, "total": 81920, "util": 0}]
         st["running"] = [{"project": "p-amy", "name": "train_0", "gpus": ["GPU-0"], "hold": False}]
         st["waiting"] = [{"project": "p-bob", "name": "eval_1", "shared": "a100", "root": "/d/b", "queue": "q.txt", "pos": {"n": 1}, "gpu_n": 1}]
+        st["share"] = {"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"p-amy": 1.5, "p-bob": 0.5},
+                       "cuse": {"p-amy": 1.5, "p-bob": 0.5}, "contended": True, "pool": "a100", "run": [["p-amy", 1.0, now, now + 600]]}
         st["shared_pools"] = ["a100"]
         st["shared_scope"] = {"a100": None}
         h_cfg = {"id": "srv-p", "label": "srv-p", "worker_home": "/data/w"}
@@ -208,26 +210,27 @@ class PageContractTest(LargeTest):
         overview._annotate(entry, h_cfg, [], {}, {}, now)
         um = {"boss": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
         owners = {"p-amy": "amy", "p-bob": "bob"}
-        with mock.patch.object(CF, "all_hosts", return_value=[h_cfg]), \
-                mock.patch.object(CF, "pools", return_value=pm), \
+        tmap = {"p-amy": {"gpu_h": 20.5, "cpu_h": 80.0, "jobs": 4, "by_gpu": [{"gpu": "NVIDIA A100", "gpu_h": 20.5}]},
+                "p-bob": {"gpu_h": 12.0, "cpu_h": 36.0, "jobs": 2, "by_gpu": [{"gpu": "NVIDIA A100", "gpu_h": 12.0}]}}
+        with mock.patch.object(CF, "all_hosts", return_value=[h_cfg]), mock.patch.object(CF, "pools", return_value=pm), \
                 mock.patch.object(users, "_read", return_value={"users": um}), \
                 mock.patch.object(users, "owner_of", side_effect=lambda p, *_: owners.get(p)):
             pool_raw = PL.tick([entry], [], now, pool_map=pm)
-            snap = {"generated": now, "hosts": [entry], "projects": [], "colors": {}, "notices": [], "regs": [], "lan": {"ok": True, "since": None}, "fleet": None, "pool": pool_raw}
+            sched_raw = overview.sched_view([entry], [], now, {"weight": {}}, {"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm, totals_map=tmap)
+            snap = {"generated": now, "hosts": [entry], "projects": [], "colors": {}, "notices": [], "regs": [], "lan": {"ok": True, "since": None}, "fleet": None, "pool": pool_raw, "sched": sched_raw}
             v_adm = users.view(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, lite=True)
             v_usr = users.view(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}), lite=True)
             v_out = users.view(users.Ident("carol", "user", frozenset({"read"}), "session", ""), snap, users.Access(set(), set(), set()), lite=True)
-        adm_p = v_adm["pool"]["pools"][0]
+        adm_p, usr_p = v_adm["pool"]["pools"][0], v_usr["pool"]["pools"][0]
         self.assertGreaterEqual(adm_p["online"], 1, "契约校验样本主机必须真实在线")
         self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
         self.assertTrue(any(r.get("active") is True and r["queued"] > 0 for r in adm_p["user_stats"]))
-        usr_p = v_usr["pool"]["pools"][0]
-        self.assertNotIn("shares", usr_p)
-        self.assertNotIn("members", usr_p)
-        self.assertNotIn("member_weights", usr_p)
+        self.assertEqual({p["id"]: p["totals"]["gpu_h"] for p in v_adm["sched"]["projects"]}, {"p-amy": 20.5, "p-bob": 12.0})
+        self.assertEqual([p["id"] for p in v_usr["sched"]["projects"]], ["p-amy"])
+        for k in ("shares", "members", "member_weights"):
+            self.assertNotIn(k, usr_p)
         self.assertIn("my_stat", usr_p)
-        self.assertEqual(usr_p.get("idle_other_count"), 0)
-        self.assertEqual(len(usr_p["user_stats"]), 2)
+        self.assertEqual((usr_p.get("idle_other_count"), len(usr_p["user_stats"])), (0, 2))
         self.assertTrue(any(r.get("self") is True and "pk" not in r and "admin" not in r for r in usr_p["user_stats"]))
         anon_rows = [r for r in usr_p["user_stats"] if r.get("anon") is True]
         self.assertEqual(len(anon_rows), 1)
@@ -235,9 +238,9 @@ class PageContractTest(LargeTest):
         self.assertNotIn("Bob", json.dumps(usr_p, ensure_ascii=False))
         self.assertIsNone(v_out["pool"])
         self.check_types(root, {
-            "OverviewSnap": v_adm, "PoolSnap": v_adm["pool"],
-            "PoolItem": usr_p, "PoolMyStat": usr_p["my_stat"],
-            "PoolUserStat": anon_rows[0],
+            "OverviewSnap": v_adm, "PoolSnap": v_adm["pool"], "SchedSnap": v_adm["sched"],
+            "SchedProject": v_adm["sched"]["projects"][0],
+            "PoolItem": usr_p, "PoolMyStat": usr_p["my_stat"], "PoolUserStat": anon_rows[0],
         })
         self.check_types(root, {"OverviewSnap": v_usr, "PoolUserStat": [r for r in usr_p["user_stats"] if r.get("self")][0]})
         self.check_types(root, {"OverviewSnap": v_out})

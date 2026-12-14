@@ -2261,7 +2261,8 @@ function schedCard() {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
     const titleTxt = esc(pname(p.id));
     const pj = D.projects.find(x => x.id === p.id);
-    const totHtml = pj?.totals ? projTotalsHtml(pj.totals, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
+    const tot = p.totals || pj?.totals;
+    const totHtml = tot ? projTotalsHtml(tot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
     return `<tr${child ? ' class="sch-child"' : ""}><td><span class="nw"><span class="dot" style="background:${color(p.id)}"></span> ${known(p) ? `<a href="#/p/${encodeURIComponent(p.id)}">${titleTxt}</a>` : titleTxt}</span>
         ${p.focus ? ` <span class="badge b-ok" ${tip(flagTip("focus", p))}>优先${p.focus.hosts ? "（部分主机）" : ""}</span>` : ""}${p.paused ? ` <span class="badge b-mute" ${tip(flagTip("paused", p))}>暂停中${p.paused.hosts ? "（部分主机）" : ""}</span>` : ""}</td>
       <td class="nw">${schedW(p)}</td><td style="min-width:170px">${shareBar(p)}</td><td class="sm">${now || `<span class="mut">—</span>`}</td>

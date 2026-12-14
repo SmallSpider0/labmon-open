@@ -729,6 +729,7 @@ function projectsSchedCard() {
         ? `<span class="prow-mk sm" ${tip(`下一个里程碑：${mk.label} ${ts(mk.ts)}`)}>${esc(mk.label)} ${tsMD(mk.ts)} <span class="mut">（${dur(mk.ts - now)}后）</span></span>` : "";
       const wtHtml = sp?.wait_avg != null
         ? `<span class="prow-wt sm mut nw" ${sp.wait_n ? tip(`近 1 天开始的 ${sp.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>平均等 ${dur(sp.wait_avg * 60)}</span>` : "";
+      const totHtml = projTotalsHtml(p.totals || sp?.totals, {prefix: "累计 ", sep: " · ", cls: "prow-tot sm mut nw num"});
       const needShare = showShare(sp);
       const ctlHtml = sp ? schedRowControls(sp) : "";
       const shareTip = tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）");
@@ -739,7 +740,7 @@ function projectsSchedCard() {
         + `<div class="prow-top"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a></div>`
         + (ctlHtml ? `<div class="prow-side">${ctlHtml}</div>` : "")
         + `</div>`
-        + `<div class="prow-bot"><div class="prow-meta">${badgesHtml}${actHtml}${etaHtml}${mkHtml}${wtHtml}</div>${shareHtml}</div>`
+        + `<div class="prow-bot"><div class="prow-meta">${badgesHtml}${actHtml}${etaHtml}${mkHtml}${wtHtml}${totHtml}</div>${shareHtml}</div>`
         + `</div>`;
     }).join("") + `</div>`;
   const hdSub = hasSched

@@ -448,6 +448,43 @@ def empty_project_totals() -> ProjectTotals:
     return {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0}
 
 
+def clone_project_totals(tot: object) -> dict[str, Any] | None:
+    """校验并深拷贝 ProjectTotals（唯一归一化复制入口，#1131）：
+    仅接受含合法数值字段（gpu_h / cpu_h / jobs 至少一项有效）的 Mapping，无效或空 dict 返回 None；
+    by_gpu 仅保留 gpu 为字符串且 gpu_h 为正数值的条目并复制，彻底切断嵌套列表与脏对象共享引用。"""
+    if not isinstance(tot, Mapping):
+        return None
+    gh = _as_num(tot.get("gpu_h"))
+    ch = _as_num(tot.get("cpu_h"))
+    jobs_num = _as_num(tot.get("jobs"))
+    if gh is None and ch is None and jobs_num is None:
+        return None
+    out: dict[str, Any] = {
+        "gpu_h": round(max(0.0, gh or 0.0), 3),
+        "cpu_h": round(max(0.0, ch or 0.0), 3),
+        "jobs": max(0, int(round(jobs_num or 0.0))),
+    }
+    gs = _as_num(tot.get("gpu_since"))
+    if gs is not None and gs > 0:
+        out["gpu_since"] = int(gs)
+    cs = _as_num(tot.get("cpu_since"))
+    if cs is not None and cs > 0:
+        out["cpu_since"] = int(cs)
+    raw_bg = tot.get("by_gpu")
+    if isinstance(raw_bg, list):
+        by_gpu: list[dict[str, Any]] = []
+        for item in raw_bg:
+            if not isinstance(item, Mapping):
+                continue
+            gname = item.get("gpu")
+            gval = _as_num(item.get("gpu_h"))
+            if isinstance(gname, str) and gval is not None and gval > 0.0:
+                by_gpu.append({"gpu": gname, "gpu_h": round(gval, 3)})
+        if by_gpu:
+            out["by_gpu"] = by_gpu
+    return out
+
+
 def _gpu_model_shares(gpu_models: object, fallback_gpu: str) -> list[tuple[str, float]]:
     """将 {model: count} 归一化为 [(model, ratio), ...]；无有效多卡型映射时回退单桶 [(fallback_gpu, 1.0)]。"""
     if isinstance(gpu_models, Mapping):

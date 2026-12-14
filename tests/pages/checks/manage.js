@@ -600,14 +600,39 @@ module.exports = function register(ctx) {
     const U = accCtx(OVU, {...OWNER_ME, pool_member: true}); ok(run(U, 'canUseHost("pool")'), "池成员该能用 pool");
     ok(!run(accCtx(OVU, OWNER_ME), 'canUseHost("pool")'), "不是池成员不该能用 pool");
   });
-  t("manage", "项目累计用量展示（#1128）：管理抽屉、已归档抽屉与算力池展开项目行展示卡·时/核·时与悬停拆分，总览首页项目行不塞入", () => {
+  t("manage", "项目累计用量展示（#1128/#1131）：总览项目卡展示且守住对齐基线、管理/已归档抽屉与算力池管理员调度表（含普通成员项目）完整展示", () => {
     const ov = structuredClone(OV);
     ov.projects[0].totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 18, gpu_since: 1790000000, cpu_since: 1792000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 100.5}, {gpu: "RTX 4090", gpu_h: 42.0}]};
-    ov.projects[1].totals = {gpu_h: 68.4, cpu_h: 312.5, jobs: 15, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: "RTX A6000", gpu_h: 68.4}]};
+    ov.projects[1].totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
     ov.archived[0].totals = {gpu_h: 36.2, cpu_h: 0.0, jobs: 5, gpu_since: 1789000000, by_gpu: [{gpu: "A100", gpu_h: 36.2}]};
+    // 管理员调度表：proj-a 仅挂在 D.projects 验老快照兜底，proj-member 仅在 D.sched.projects（不在 D.projects）验普通成员项目展示
+    delete ov.sched.projects[0].totals;
+    ov.sched.projects[1].totals = {gpu_h: 68.4, cpu_h: 312.5, jobs: 15, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: "RTX A6000", gpu_h: 68.4}]};
+    ov.colors["proj-member"] = "#1D9E75";
+    ov.proj_meta = {
+      "proj-a": {title: "Alpha 实验", person: "OWNER"},
+      "proj-b": {title: "Beta 实验", person: "OWNER"},
+      "proj-member": {title: "Gamma 成员实验", person: "PERSON3"},
+    };
+    ov.sched.projects.push({
+      id: "proj-member", person: "PERSON3", pk: "9c4d2a7e1f08", puse: 9.5, pw: 1, w: 1, use: 9.5,
+      cards: 1.0, queued: 1, waiting: 0, wait_avg: 8.0, wait_n: 2, focus: null, paused: null,
+      totals: {gpu_h: 96.8, cpu_h: 420.0, jobs: 16, gpu_since: 1790000000, cpu_since: 1791000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 96.8}]},
+    });
     const C = ovCtx(ov, RR);
-    const homeHtml = page(C, "#/");
-    ok(!homeHtml.includes("proj-tot"), "总览首页项目行不得塞入累计用量");
+    const homeHtml = page(C, "#/"); clean(homeHtml, "带累计用量的总览首页");
+    has(homeHtml, 'class="prow-tot sm mut nw num"');
+    has(homeHtml, "累计 142.5 卡·时 · 680 核·时");
+    // 零记录项目（proj-b）若 sched 有非零则回退 sp?.totals；设两者都为 0 时首页不渲染 prow-tot
+    const ov0 = structuredClone(ov);
+    ov0.projects[1].totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
+    ov0.sched.projects[1].totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
+    const h0 = page(ovCtx(ov0, RR), "#/");
+    const rowB = h0.slice(h0.indexOf('data-pid="proj-b"'));
+    ok(!rowB.slice(0, rowB.indexOf('class="card"')).includes("prow-tot"), "无记录项目在总览项目行不应渲染 prow-tot");
+    // CSS 守卫：.prow-meta 自适应折行、.prow-share 固定 260px 右对齐（守住 #1124 对齐基线）
+    ok(/\.prow-meta\s*\{[^}]*flex:\s*1 1 /.test(ovHtml), ".prow-meta 应支持弹性自适应折行防挤走右侧份额条");
+    ok(/\.prow-share\s*\{[^}]*width:\s*260px/.test(ovHtml), ".prow-share 应保持 260px 固定宽度对齐基线");
     const mHtml = drw(C, "#/p/proj-a/manage");
     has(mHtml, "累计用量"); has(mHtml, "142.5 卡·时 / 680 核·时");
     const mTip = tips(mHtml);
@@ -616,8 +641,12 @@ module.exports = function register(ctx) {
     has(aHtml, "累计用量"); has(aHtml, "36.2 卡·时 / 0 核·时");
     const aTip = tips(aHtml);
     ok(aTip.includes("尚未采到实测 CPU 核·时") && aTip.includes("A100 36.2 卡·时"), "已归档项目缺实测 CPU 时应诚实注明并展示卡型拆分");
-    run(C, 'SCH_EXP.add("5a1c0e7d9b2f")');
-    const pHtml = page(C, "#/pool");
-    has(pHtml, "累计用量"); has(pHtml, "142.5 卡·时 / 680 核·时"); has(pHtml, "68.4 卡·时 / 312.5 核·时");
+    run(C, 'SCH_EXP.add("5a1c0e7d9b2f"); SCH_EXP.add("9c4d2a7e1f08")');
+    const pHtml = page(C, "#/pool"); clean(pHtml, "算力池调度表含普通成员累计用量");
+    has(pHtml, "累计用量");
+    has(pHtml, "142.5 卡·时 / 680 核·时", "老快照兜底 D.projects[].totals 应生效");
+    has(pHtml, "68.4 卡·时 / 312.5 核·时");
+    has(pHtml, "Gamma 成员实验");
+    has(pHtml, "96.8 卡·时 / 420 核·时", "不在 D.projects 内的普通成员项目应经 p.totals 正常展示而非 —");
   });
 };
