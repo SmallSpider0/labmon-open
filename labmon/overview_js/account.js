@@ -518,7 +518,7 @@ function guideAccessSummary(u, L) {
   return {pools, hosts, rootPrefixes};
 }
 const setupLoginUrl = (baseUrl, name) => baseUrl ? `${baseUrl.replace(/\/+$/, "")}/login?setup&name=${encodeURIComponent(name)}` : "";
-// 管理员发给新成员的精简接入指引（~10 行，绝不含设置码与私钥；本机 SSH 与 AI 提示词收口至用户登录后看板按权限自动带出，#655、#822、#861）
+// 管理员发给新成员的精简接入指引（~10–12 行，绝不含设置码与私钥；本机 SSH 与 AI 提示词收口至用户登录后看板按权限自动带出，#655、#822、#861、#1105）
 function setupGuideText(name, base, opts = {}) {
   const urls = guideBoardUrls(base, opts);
   const u = opts.user || null;
@@ -526,14 +526,25 @@ function setupGuideText(name, base, opts = {}) {
   const sum = guideAccessSummary(u, L);
   const caBrowserNote = urls.hasCa ? "（首次打开若见自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
   const pubPrefixNote = urls.pubExact ? "" : "（如管理员另告知公网路径前缀，请补在域名后）";
+  const pwaTip = target => `   - 手机看进度建议：在手机浏览器中把${target}保存为网页 App（iOS Safari 点「分享 → 添加到主屏幕」，Android 浏览器点菜单「添加到主屏幕 / 安装应用」），外出随时看实验进度。`;
   const loginLines = [];
   if (urls.dual) {
-    loginLines.push(`   - 校内（内网）：${setupLoginUrl(urls.lanUrl, name)}${caBrowserNote}`);
-    loginLines.push(`   - 校外（公网）：${setupLoginUrl(urls.pubUrl, name)}${pubPrefixNote}`);
+    loginLines.push(`   - 内网入口（日常使用）：${setupLoginUrl(urls.lanUrl, name)} — 日常在实验室操作看板、首次激活登录与接入均使用此入口${caBrowserNote}`);
+    loginLines.push(`   - 公网入口（仅实验室外手机看进度）：${setupLoginUrl(urls.pubUrl, name)} — 仅在实验室外用手机等设备查看实验进度时使用${pubPrefixNote}`);
+    loginLines.push(pwaTip("公网入口"));
   } else if (urls.primary) {
+    const isPubOnly = urls.primary === urls.pubUrl && !urls.lanUrl;
+    const isLanOnly = urls.primary === urls.lanUrl && !urls.pubUrl;
     const needWarn = urls.hasCa && urls.primary.startsWith("https://") && urls.primary === urls.lanUrl;
     const needPubNote = !urls.pubExact && urls.primary === urls.pubUrl;
-    loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : needPubNote ? pubPrefixNote : ""}`);
+    if (isPubOnly) {
+      loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needPubNote ? pubPrefixNote : ""}`);
+      loginLines.push(pwaTip("此入口"));
+    } else if (isLanOnly) {
+      loginLines.push(`   - 内网入口（日常使用）：${setupLoginUrl(urls.primary, name)} — 日常在实验室操作看板、首次激活登录与接入均使用此入口${needWarn ? caBrowserNote : ""}`);
+    } else {
+      loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : needPubNote ? pubPrefixNote : ""}`);
+    }
   } else {
     loginLines.push(`   - 打开 看板网址/login?setup&name=${encodeURIComponent(name)}`);
   }
@@ -2356,7 +2367,7 @@ function accountSections(u, L) {
   const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
   const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board});
-  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">精简版新人激活指引：自动附看板双入口（直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及登录后一键复制给 AI 上手（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH 步骤"}）的引导；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
+  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">精简版新人激活指引：自动附看板双入口与使用范围（内网日常使用、公网仅实验室外手机看进度并建议存为网页 App，直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及登录后一键复制给 AI 上手（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH 步骤"}）的引导；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
     <div class="row wrap" style="margin-top:8px"><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button></div>
     <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`);
   return `${dSec("访问权限", access + created)}

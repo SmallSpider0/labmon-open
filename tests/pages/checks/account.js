@@ -1677,11 +1677,16 @@ module.exports = function register(ctx) {
     const amyOff = {...amyOn, ssh_setup: false};
     const guideOn = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyOn)}, listing: ACC.users, board: ACC.users.board})`);
     const guideOff = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyOff)}, listing: ACC.users, board: ACC.users.board})`);
-    ok(guideOn.split("\n").length <= 12 && guideOff.split("\n").length <= 12, "精简接入指引应控制在 ~10 行以内");
+    ok(guideOn.split("\n").length <= 12 && guideOff.split("\n").length <= 12, "精简接入指引应控制在 ~12 行以内");
     for (const kw of [
       "登录名：amy",
-      "https://192.0.2.10:8443/login?setup&name=amy",
-      "https://board.example/login?setup&name=amy",
+      "内网入口（日常使用）：https://192.0.2.10:8443/login?setup&name=amy",
+      "日常在实验室操作看板、首次激活登录与接入均使用此入口",
+      "公网入口（仅实验室外手机看进度）：https://board.example/login?setup&name=amy",
+      "仅在实验室外用手机等设备查看实验进度时使用",
+      "保存为网页 App",
+      "分享 → 添加到主屏幕",
+      "添加到主屏幕 / 安装应用",
       "自签 HTTPS 安全警告",
       "不是登录口令",
       "GPU 池（pool:gpu）",
@@ -1692,14 +1697,24 @@ module.exports = function register(ctx) {
       "固定 SSH 私钥文件",
       "仅告知文件路径，绝不粘贴私钥内容",
     ]) {
-      ok(guideOn.includes(kw), "#865 ssh_setup=true 接入指引缺少关键内容：" + kw);
+      ok(guideOn.includes(kw), "#865/#1105 ssh_setup=true 接入指引缺少关键内容：" + kw);
     }
     ok(!guideOff.includes("配置本机 SSH"), "#865 ssh_setup=false 接入指引应省略配 SSH 步骤");
     ok(!guideOff.includes("固定 SSH 私钥文件"), "#865 ssh_setup=false 接入指引不应提醒另存固定私钥");
     ok(guideOff.includes("它会帮你装好 labmon 并接入项目"), "#865 ssh_setup=false 接入指引第 2 条文案不对");
-    for (const removed of ["chmod 600", "icacls", "ControlMaster", "ssh-keygen -R", "请帮我在这台电脑上安装 labmon", "BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘", "公钥加到目标机"]) {
-      ok(!guideOn.includes(removed) && !guideOff.includes(removed), "#865 接入指引不应含过时或敏感词：" + removed);
+    for (const removed of ["校内（内网）", "校外（公网）", "chmod 600", "icacls", "ControlMaster", "ssh-keygen -R", "请帮我在这台电脑上安装 labmon", "BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘", "公钥加到目标机"]) {
+      ok(!guideOn.includes(removed) && !guideOff.includes(removed), "#865/#1105 接入指引不应含过时或敏感词：" + removed);
     }
+
+    // 2d-2. 单入口边界（#1105）：仅内网时不硬提公网网页 App；仅公网时顺带提手机添加到主屏幕建议
+    const guideLanOnly = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyOff)}, listing: ACC.users, board: {lan: "https://192.0.2.10:8443", public: "", has_ca: true}, me: {entry: "lan"}})`);
+    has(guideLanOnly, "内网入口（日常使用）：https://192.0.2.10:8443/login?setup&name=amy");
+    has(guideLanOnly, "自签 HTTPS 安全警告");
+    ok(!guideLanOnly.includes("公网入口") && !guideLanOnly.includes("网页 App"), "仅内网入口时不应硬提公网入口或网页 App");
+    const guidePubOnly = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyOff)}, listing: ACC.users, board: {lan: "", public: "https://board.example/pfx", public_exact: true, has_ca: false}, me: {entry: "public"}})`);
+    has(guidePubOnly, "打开 https://board.example/pfx/login?setup&name=amy");
+    has(guidePubOnly, "把此入口保存为网页 App");
+    ok(!guidePubOnly.includes("内网入口") && !guidePubOnly.includes("自签 HTTPS"), "仅公网入口时不应提内网入口或自签 HTTPS");
 
     // 设置码面板（accShow）：ssh_setup=true 提醒私下发固定私钥，ssh_setup=false 不提醒
     run(A, 'ACC.users.users.find(x => x.name === "amy").ssh_setup = true; ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-865"}');

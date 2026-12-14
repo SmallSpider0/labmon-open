@@ -637,7 +637,7 @@ html { scroll-behavior: smooth; }
     <div class="part"><h3>实验会话</h3><p>在项目里写 <code>monitor.toml</code> 和任务清单，用 <code>labmon wait</code> 等结果或告警。</p></div>
     <div class="part"><h3>看板服务</h3><p>主看板负责采集、下发指令和通知。备用看板接管前不会重复执行。</p></div>
     <div class="part"><h3>主机上的 worker</h3><p>按主机统一分配资源，推算排队时间。升级时在跑的任务继续执行。</p></div>
-    <div class="part"><h3>账号与权限</h3><p>浏览器用口令，命令行用令牌。公网入口无需客户端证书，账号和池管理限内网管理员。</p></div>
+    <div class="part"><h3>账号与权限</h3><p>日常在实验室用内网入口；公网入口仅实验室外手机看进度（可存为网页 App），免客户端证书；账号和池管理限内网管理员。</p></div>
     <div class="part"><h3>工作台</h3><p>跨项目看告警、主机与共享盘。点「使用说明」可就地展开图文。手机上从「更多」进入。</p></div>
     <div class="part"><h3>项目看板</h3><p>按时间线追踪每条清单。到「管理」选可用算力、改配置、搬清单或归档项目。</p></div>
   </div>
@@ -646,7 +646,7 @@ html { scroll-behavior: smooth; }
 <section id="daily">
   <h2>日常怎么用</h2>
   <ol class="steps prose">
-    <li><div><b>激活账号。</b>向管理员领看板网址、登录名、一次性设置码和算力权限。在登录页选「用设置码激活」，设好个人口令。</div></li>
+    <li><div><b>激活账号。</b>向管理员领看板网址、登录名、一次性设置码和算力权限。在登录页选「用设置码激活」，设好个人口令。日常在实验室用内网入口，公网入口留给外出手机看进度（可存为网页 App）。</div></li>
     <li><div><b>准备本机。</b>按<a href="#quick-visuals">上手图</a>安装并登录。上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。</div></li>
     <li><div><b>登记项目。</b>先查同课题项目是否已登记。首次接入在课题代码根目录写好 <code>monitor.toml</code>，运行 <code>labmon project push -c monitor.toml</code>。</div></li>
     <li><div><b>提交清单。</b>每行写一个任务。下例先训练，成功后再评估。
