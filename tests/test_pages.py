@@ -1310,5 +1310,65 @@ class PreviewTest(SmallTest):
                 self.assertFalse(os.path.exists(made[-1]), "临时目录没删")
 
 
+class BarAlignCssTest(SmallTest):
+    """#1124：横条右侧文字宽与弹性条解耦，防止同组进度条/保底竖线受文字长短挤压错位。"""
+
+    def test_pool_member_and_rack_bars_use_fixed_tracks(self):
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        # 成员实时用量：桌面端与中屏左右列均定宽（禁 auto 挤压中间条），窄屏 ≤680px 保持进度条占满整行
+        m_row = re.search(r"^\.pm-row\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_row)
+        self.assertRegex(m_row.group(1), r"grid-template-columns:\s*\d+px\s+minmax\(0,\s*1fr\)\s+\d+px\s*;")
+        self.assertNotIn("auto", m_row.group(1))
+        m_stat = re.search(r"^\.pm-stat\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_stat)
+        self.assertIn("min-width: 0", m_stat.group(1))
+        self.assertNotIn("white-space: nowrap", m_stat.group(1))
+        self.assertRegex(
+            css,
+            r"@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*681px\)\s*\{[^}]*\.pm-row\s*\{\s*grid-template-columns:\s*\d+px\s+minmax\(0,\s*1fr\)\s+\d+px;",
+        )
+        m_narrow = re.search(r"@media\s*\(max-width:\s*680px\)\s*\{([\s\S]*?)\n\}", css)
+        self.assertIsNotNone(m_narrow)
+        self.assertIn(".pm-bar-wrap { grid-column: 1 / -1; order: 3; }", m_narrow.group(1))
+        # 机架单卡槽「算/存」与机架 CPU/内存行：Grid 定宽右列，8 卡槽中列允许缩至 0 不裁掉右值
+        m_ps = re.search(r"^\.ps-brow\s*\{([^}]+)\}", css, re.M)
+        m_psc8 = re.search(r"^\.pslots\.c8\s+\.ps-brow\s*\{([^}]+)\}", css, re.M)
+        m_cpu = re.search(r"^\.prc-cpu-row\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_ps)
+        self.assertIsNotNone(m_psc8)
+        self.assertIsNotNone(m_cpu)
+        self.assertRegex(m_ps.group(1), r"grid-template-columns:\s*\d+px\s+minmax\(0,\s*1fr\)\s+\d+px\s*;")
+        self.assertRegex(m_psc8.group(1), r"grid-template-columns:\s*\d+px\s+minmax\(0,\s*1fr\)\s+\d+px\s*;")
+        m_cpu_w = re.search(r"grid-template-columns:\s*\d+px\s+minmax\(\d+px,\s*1fr\)\s+(\d+)px\s*;", m_cpu.group(1))
+        self.assertIsNotNone(m_cpu_w)
+        self.assertGreaterEqual(int(m_cpu_w.group(1)), 90)
+        # 移动端（≤860px）项目行份额条独占次行全宽，不受同行 prow-meta 长度挤压
+        m_mob = re.search(r"@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}", css)
+        self.assertIsNotNone(m_mob)
+        self.assertRegex(m_mob.group(1), r"\.prow-share\s*\{[^}]*flex:\s*0\s+0\s+100%")
+
+    def test_shared_bar_val_widths_used_across_modules(self):
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        m_base = re.search(r"^\.bar-val\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_base)
+        self.assertIn("flex: none", m_base.group(1))
+        self.assertIn("text-align: right", m_base.group(1))
+        for cls, min_em in (("w-share", 6.0), ("w-prog", 7.5), ("w-dk", 4.5), ("w-dkg", 6.5)):
+            m_w = re.search(rf"^\.bar-val\.{cls}\s*\{{([^}}]+)\}}", css, re.M)
+            self.assertIsNotNone(m_w, cls)
+            m_val = re.search(r"width:\s*([\d.]+)em\s*;", m_w.group(1))
+            self.assertIsNotNone(m_val, cls)
+            self.assertGreaterEqual(float(m_val.group(1)), min_em, cls)
+        sched_js = (C.HERE / "overview_js" / "sched.js").read_text(encoding="utf-8")
+        storage_js = (C.HERE / "overview_js" / "storage.js").read_text(encoding="utf-8")
+        home_js = (C.HERE / "overview_js" / "home.js").read_text(encoding="utf-8")
+        self.assertGreaterEqual(len(re.findall(r'\bbar-val w-share(?=["\s])', sched_js)), 2)
+        self.assertRegex(storage_js, r'\bbar-val w-dkg(?=["\s])')
+        self.assertRegex(storage_js, r'\bbar-val w-dk(?=["\s])')
+        self.assertGreaterEqual(len(re.findall(r'\bbar-val w-prog(?=["\s])', home_js)), 2)
+        self.assertIn('bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}', home_js)
+
+
 if __name__ == "__main__":
     unittest.main()

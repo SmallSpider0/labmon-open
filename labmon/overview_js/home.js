@@ -1703,8 +1703,8 @@ function jobsTable(rows, showHost, fold = false) {
       : j.src !== "worker" ? `<span class="badge b-mute" ${tip("旧 gpu_queue.sh 在跑：只统计用量，不归 worker 管")}>旧队列</span>`
       : j.kind === "slot" ? `<span class="badge b-mute" ${tip("项目自己的监督进程申请的单元（labmon_worker.py slot）")}>单元</span>` : "";
     const pr = anon ? null : j.prog?.progress, e = etaOf(j), barBg = anon ? "var(--faint)" : color(j.project);
-    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw">${pr[0]}/${pr[1]}</span></div>`
-      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
+    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}>${pr[0]}/${pr[1]}</span></div>`
+      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw bar-val w-prog">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
     const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
     const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）

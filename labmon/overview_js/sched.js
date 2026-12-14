@@ -277,7 +277,7 @@ function shareBar(p) {
     cls: "bar thin", style: "flex:1;min-width:90px",
     tip: `${who(p)} 名下全量用量 ${g1(p.use)} / ${g1(pu)} 卡·时，占本人 ${Math.round(u)}%；权重 ${wtxt(w)}，本人内应得 ${Math.round(d)}%（${wtxt(w)} ÷ ${wtxt(ws)}）\n同一人的项目之间比全量用量 ÷ 权重（${g1(p.use / w)}），小的先放；跨人份额看上方人层竞争期条\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
-    <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
+    <span class="sm num nw bar-val w-share">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
 // 一个人的「已用 / 应得」（人层竞争期份额唯一实现，#797/#832）：
 // 分子分母严格按竞争期用量（puse / cuse_sum），应得竖线分母仅计竞争期活跃人员（cn / ctotW）；
@@ -305,7 +305,7 @@ function personBar(ps) {
     cls: "bar thin", style: "flex:1;min-width:90px",
     tip: `${who(ps[0])} 名下竞争期用量合计 ${g1(use)} / ${g1(csu)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；${rule}\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
-    <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
+    <span class="sm num nw bar-val w-share">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
 function mySchedGroup(ps) {
   if (!ps?.length) return [];
@@ -1236,14 +1236,14 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       const opTip = `他人占用：${cpu.otherPureN} 个纯 CPU 任务`;
       tags.push(`<span class="prc-ctag other" ${tip(opTip)}>他人纯 CPU ×${cpu.otherPureN}</span>`);
     }
-    const cBar = segBar(cSegs, {cls: cpu.used != null ? "bar prc-cpu-bar" : "bar prc-cpu-bar empty-bar", tip: tipLines.join("\n")});
-    cpuRowHtml = `<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${cBar}<span class="prc-cpu-val num">${valTxt}</span></div>`;
+    const cBar = segBar(cSegs, {cls: cpu.used != null ? "bar prc-cpu-bar" : "bar prc-cpu-bar empty-bar"});
+    cpuRowHtml = `<div class="prc-cpu-row" ${tip(tipLines.join("\n"))}><span class="prc-cpu-lbl">CPU</span>${cBar}<span class="prc-cpu-val num">${valTxt}</span></div>`;
     if (tags.length) cpuTagsHtml = `<div class="prc-cpu-tags">${tags.join("")}</div>`;
   }
   // 单机内存栏（#662）：与 CPU 栏同框同高，分段同全池内存行
   if (mem) {
     const mTip = [`内存：${g1(mem.used)} / ${g1(mem.lim)} GiB（收不回 ${g1(mem.anon)}），空闲 ${g1(mem.free)} GiB`, ...poolMemDets(mem).map(x => `· ${x}`)];
-    memRowHtml = `<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar(poolMemSegs(mem), {cls: "bar prc-cpu-bar", tip: mTip.join("\n")})}<span class="prc-cpu-val num">${g1(mem.used)}/${g1(mem.lim)} G</span></div>`;
+    memRowHtml = `<div class="prc-cpu-row" ${tip(mTip.join("\n"))}><span class="prc-cpu-lbl">内存</span>${segBar(poolMemSegs(mem), {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(mem.used)}/${g1(mem.lim)} G</span></div>`;
   }
   const cpuHtml = cpuRowHtml || memRowHtml ? `<div class="prc-cpu">${cpuRowHtml}${memRowHtml}${cpuTagsHtml}</div>` : "";
   let footL = `<span class="sm mut">${esc(h.id)}</span>`;
@@ -1446,9 +1446,9 @@ function poolMemberRankings(p, info) {
     } else if (overQ > 0.25) {
       devBadge = `<span class="badge b-mute pm-dev" ${tip("本池当前无多人争卡，池闲突发借用空卡不计入人层竞争账")}>突发</span>`;
     }
-    const statParts = [`占 <b class="num">${gpuNum(r.gpus)}</b> 卡<span class="mut num">（${pctInt}%）</span>`];
-    if (r.queued > 0) statParts.push(`<span class="mut">·</span> 排 <b class="num">${r.queued}</b>`);
-    return `<div class="pm-row"><div class="pm-who">${av}<b class="pm-nm">${esc(r.name)}</b>${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join(" ")}${devBadge}</div></div>`;
+    const statParts = [`<span class="nw">占 <b class="num">${gpuNum(r.gpus)}</b> 卡<span class="mut num">（${pctInt}%）</span></span>`];
+    if (r.queued > 0) statParts.push(`<span class="nw"><span class="mut">·</span> 排 <b class="num">${r.queued}</b></span>`);
+    return `<div class="pm-row"><div class="pm-who">${av}<b class="pm-nm">${esc(r.name)}</b>${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
   };
   const activeHtml = active.length
     ? `<div class="pm-list">${active.map((r, i) => renderRow(r, i)).join("")}</div>`
