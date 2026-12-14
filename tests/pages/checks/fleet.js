@@ -751,7 +751,8 @@ module.exports = function register(ctx) {
     ok(!drwNew.includes("请先在 hosts.toml 登记为常驻"), "旧静态提示文案应已移除");
     has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}"); has(drwNew, "{disk_dir}");
     ok(/id="plurpwarn"[^>]*display:none/.test(drwNew), "#800：未选普通成员时不应显示多人池目录围栏提醒");
-    has(drwNew, "可选调度主机"); has(drwNew, "组内服务器（未登记为常驻 · 2 台）");
+    has(drwNew, "可选调度主机"); has(drwNew, 'class="dfold pl-fleet" data-plfold="fleet"'); has(drwNew, "<b>从组内服务器登记常驻（2 台）</b>");
+    has(drwNew, 'class="dfold pl-adv" data-plfold="adv"', "优雅自动续租与目录围栏应默认折叠进高级设置");
     has(drwNew, "借用中，不可入池"); ok(!drwNew.includes("已关机"), "入池候选里不该再有已关机的组内服务器（#632）");
     has(drwNew, 'data-pl="promask" data-v="srv-d"');
     ok(!drwNew.includes('data-pl="promask" data-v="srv-e"'), "借用中组内服务器不应出现登记为常驻按钮");
@@ -1932,7 +1933,8 @@ module.exports = function register(ctx) {
     const legTxt = legM ? legM[1].replace(/<[^>]+>/g, "") : "";
     ok(legM && legTxt.includes("×2") && !legTxt.includes("（") && !legTxt.includes("约 "),
        "成员调度份额图例应仅保留成员名与权重，不再展示括号百分比或折算卡数");
-    has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
+    ok(!admPool.includes('data-drw="#/pool/edit/shared">调权重</button>'), "份额条右侧不再重复渲染与标题栏编辑打开同一抽屉的调权重按钮");
+    ok(/data-drw="#\/pool\/edit\/shared"[^>]*>(?:<svg[\s\S]*?<\/svg>)?编辑<\/button>/.test(admPool), "池卡标题栏保留唯一编辑按钮");
     // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行（pool.queue_text 同一说法）
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
@@ -1948,31 +1950,32 @@ module.exports = function register(ctx) {
     ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
     ok(!uPool.includes("amy、bob"), "普通池成员仍不得看到成员名单");
 
-    // 3. 管理员打开编辑抽屉：多用户调度权重可视化区完整交互（快捷档、步进、滑块、点击直输、管理员纳入、恢复均分与保存载荷）
+    // 3. 管理员打开编辑抽屉：单一合并的「池成员与调度权重」列表（步进、点击直输、管理员纳入、恢复均分与保存载荷；无重复滑块与快捷档按钮）
     page(A, "#/pool/edit/shared");
     await new Promise(r => setTimeout(r, 0));
     const drw0 = el(A, "drwp").innerHTML;
-    clean(drw0, "#455 编辑抽屉权重区");
-    has(drw0, "多用户调度权重"); has(drw0, 'id="plwbar"'); has(drw0, "约 2.7 卡"); has(drw0, "约 1.3 卡");
+    clean(drw0, "#455/#1110 编辑抽屉合并成员与权重区");
+    has(drw0, "池成员与调度权重"); has(drw0, 'id="plwbar"'); has(drw0, "约 2.7 卡"); has(drw0, "约 1.3 卡");
+    ok(!drw0.includes('type="range"') && !drw0.includes("pw-qk") && !drw0.includes('data-pl="pwset"'), "抽屉已删除重复滑块与快捷档按钮，保留唯一紧凑步进胶囊");
     has(drw0, 'data-pl="pwreset"'); has(drw0, 'data-pl="pwaddadm" data-v="boss"');
     // 勾上 srv-c 变 8 卡，折算卡数即时联动（67% * 8 ≈ 5.3 卡）
     run(A, `poolInput({dataset: {plf: "host", v: "srv-c"}, checked: true}, "change")`);
     has(el(A, "drwp").innerHTML, "约 5.3 卡");
-    // 点击快捷档把 bob 设为 ×2（变 2:2 即 50% / 约 4.0 卡）
-    run(A, `poolAct("pwset", {v: "bob", w: "2"})`);
+    // 步进调高 bob 到 ×2（1 → 1.5 → 2，变 2:2 即 50% / 约 4.0 卡）
+    run(A, `poolAct("pwu", {v: "bob"}); poolAct("pwu", {v: "bob"})`);
     has(el(A, "drwp").innerHTML, "约 4.0 卡");
-    // 步进调高 amy（2 → 3），滑块调低 bob（下标 1 → ×0.5），点击直输 amy 为 4.5
+    // 步进调高 amy（2 → 3），直输调低 bob 到 0.5，点击直输 amy 为 4.5
     run(A, `poolAct("pwu", {v: "amy"})`);
     ok(run(A, `PM.form.weights.amy === 3`), "步进调高应从 2 到 3");
-    run(A, `poolInput({dataset: {plf: "pwrange", v: "bob"}, value: "1"}, "change")`);
-    ok(run(A, `PM.form.weights.bob === 0.5`), "滑块档位 1 应为 0.5");
+    run(A, `poolAct("pwe", {v: "bob"}); poolWCommit("bob", "0.5")`);
+    ok(run(A, `PM.form.weights.bob === 0.5`), "直输 0.5 应生效");
     run(A, `poolAct("pwe", {v: "amy"})`);
     has(el(A, "drwp").innerHTML, 'data-plwin="amy"');
     run(A, `poolWCommit("amy", "4.5")`);
     ok(run(A, `PM.form.weights.amy === 4.5`), "直输提交 4.5 应生效");
-    // 纳入管理员 boss 并设权重 ×2
+    // 纳入管理员 boss 并步进两次设权重 ×2（1 → 1.5 → 2）
     run(A, `poolAct("pwaddadm", {v: "boss"})`);
-    run(A, `poolAct("pwset", {v: "boss", w: "2"})`);
+    run(A, `poolAct("pwu", {v: "boss"}); poolAct("pwu", {v: "boss"})`);
     has(el(A, "drwp").innerHTML, "BOSS");
     // 提交保存：载荷含准确 member_weights
     await run(A, `poolAct("save", {})`);
@@ -2846,7 +2849,8 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     await new Promise(r => setTimeout(r, 0));
     const aHome = el(A, "view").innerHTML;
     clean(aHome, "#448/#723 管理员总览独立主机（卡片模式）");
-    has(aHome, "接入主机");
+    ok(!aHome.includes('data-drw="#/ext/new">接入主机</button>'), "总览主机卡顶栏不再重复平铺接入主机按钮");
+    has(el(A, "side").innerHTML, "接入主机");
     ok(!aHome.includes('data-swk="open-stop"') && !aHome.includes('data-drw="#/ext/mac-admin"'), "总览卡片墙不再平铺编辑/共享/停 worker 按钮");
     has(aHome, 'data-wstart="lab-fix-1"', "管理员对离线公共机应保留唯一启动 worker 按钮");
     // 统一主机抽屉「细节」折叠含接入方式、防卡顿上限与公共机授权名单，且一级位与「更多 ▾」提供编辑与停 worker

@@ -114,9 +114,29 @@ function registerProjectOverview(ctx) {
 
 function registerProjectDetails(ctx) {
   const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
-  t("project", "任务明细计划项筛选条多类别自动换行（#337）：使用 .gfilt 标签组、保留色点与点击筛选、转义标签", () => {
+  t("project", "任务明细计划项筛选条：≤5 个使用 .gfilt 标签组保留色点，>5 个自动切换为紧凑 <select> 并保留转义与筛选（#337/#1110）", () => {
     ok(/\.gfilt\s*\{[^}]*flex-wrap:\s*wrap[^}]*max-width:\s*100%/s.test(pgHtml), "page.html 应定义可换行的 .gfilt 样式");
     ok(/\.gfilt\s+button\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/s.test(pgHtml), ".gfilt button 应限制最大宽度并允许超长词断行");
+    // 1. ≤5 个计划项仍使用 .gfilt 标签按钮组与色点
+    const S5 = JSON.parse(JSON.stringify(PJ));
+    S5.groups = Array.from({length: 4}, (_, i) => ({
+      id: `g_${i}_`, label: `计划项 ${i + 1}`, color: i % 2 ? "#2f6fdd" : "#1D9E75", total: 1, done: 0, running: 0, failed: 0, queued: 1, ratios: [],
+    }));
+    S5.jobs = S5.groups.map((g, i) => ({id: `j_${i}`, est_min: 10, status: "queued", lane: S5.lanes[0].id, hold: false, group: g.id, dur_min: 10}));
+    const A5 = pjCtx(S5, EVN);
+    run(A5, 'SS.set("jobsOpen", true); render()');
+    const h5 = app(A5);
+    has(h5, '<div class="gfilt">', "≤5 个计划项应使用 .gfilt 按钮组");
+    has(h5, '<span class="dot" style="background:#2f6fdd"></span>', "按钮组应保留色点");
+    // 点击 groupsCard 里的计划项行可直接筛选下方任务明细（#1110 与 PAGE_HELP_TIPS.p_groups 一致）
+    has(h5, 'data-gid="g_1_"', "各组进度行应支持点击筛选");
+    const growEl = {dataset: {gid: "g_1_"}, matches: s => s.includes("[data-gid]"), closest(s) { return s.includes("[data-gid]") ? this : null; }};
+    fire(A5, "click", growEl);
+    ok(run(A5, 'LS.get("gfilter", "")') === "g_1_", "点击计划项行应写入 gfilter");
+    has(el(A5, "jdet-body").innerHTML, 'id="job-j_1"', "点击计划项行应筛选出对应任务");
+    ok(!el(A5, "jdet-body").innerHTML.includes('id="job-j_0"'), "其他计划项任务应被筛掉");
+
+    // 2. >5 个计划项自动改为紧凑 <select data-gsel> 下拉筛选并转义标签
     const M = JSON.parse(JSON.stringify(PJ));
     M.groups = Array.from({length: 24}, (_, i) => ({
       id: `plan_${i}_`, label: i === 23 ? `超长计划项<tag>&"${"x".repeat(40)}` : `计划项 ${i + 1}`,
@@ -128,28 +148,30 @@ function registerProjectDetails(ctx) {
     const A = pjCtx(M, EVN);
     run(A, 'SS.set("jobsOpen", true); render()');
     const h = app(A); clean(h, "多计划项任务明细");
-    const i0 = h.indexOf('<div class="gfilt">'), i1 = h.indexOf("</div>", i0);
-    ok(i0 >= 0 && i1 > i0, "计划项筛选条应使用 .gfilt 容器");
+    const i0 = h.indexOf('<select class="btn gfilt-sel" data-gsel'), i1 = h.indexOf("</select>", i0);
+    ok(i0 >= 0 && i1 > i0, ">5 个计划项筛选条应自动切换为 <select data-gsel>");
     const bar = h.slice(i0, i1);
-    has(bar, '<button data-g="" class="on">全部计划项</button>', "默认选中全部计划项");
-    const btns = [...bar.matchAll(/<button data-g="([^"]*)"/g)].map(m => m[1]);
-    ok(btns.length === 25, `应有 1 个全部 + 24 个计划项按钮，实际 ${btns.length}`);
-    has(bar, '<span class="dot" style="background:#2f6fdd"></span>', "应保留各组色点");
+    has(bar, '<option value="" selected>全部计划项 (24)</option>', "默认选中全部计划项");
+    const opts = [...bar.matchAll(/<option value="([^"]*)"/g)].map(m => m[1]);
+    ok(opts.length === 25, `应有 1 个全部 + 24 个计划项选项，实际 ${opts.length}`);
     has(bar, "超长计划项&lt;tag&gt;&amp;&quot;", "计划项标签应经 esc() 转义");
     ok(!bar.includes("<tag>"), "不能出现未转义标签");
-    // 点击筛选某个计划项（#519：走 patchJobDetails 局部刷新 #jdet-body，不整页 rerender）
-    const btn = {dataset: {g: "plan_5_"}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
-    fire(A, "click", btn);
+    // 切换下拉筛选某个计划项（#519：走 patchJobDetails 局部刷新 #jdet-body，不整页 rerender）
+    const sel = {dataset: {gsel: "1"}, value: "plan_5_", matches: s => s.includes("[data-gsel]"), closest(s) { return s.includes("[data-gsel]") ? this : null; }};
+    fire(A, "change", sel);
     const body2 = el(A, "jdet-body").innerHTML; clean(body2, "筛选单计划项");
-    ok(run(A, 'LS.get("gfilter", "")') === "plan_5_", "点击后应保存所选计划项筛选");
+    ok(run(A, 'LS.get("gfilter", "")') === "plan_5_", "选择后应保存所选计划项筛选");
     has(body2, 'id="job-job_5"', "应保留所选计划项的任务");
     ok(!body2.includes('id="job-job_0"'), "其他计划项任务应被筛掉");
-    // 点回全部计划项
-    const allBtn = {dataset: {g: ""}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
-    fire(A, "click", allBtn);
+    // 切回全部计划项
+    const selAll = {dataset: {gsel: "1"}, value: "", matches: s => s.includes("[data-gsel]"), closest(s) { return s.includes("[data-gsel]") ? this : null; }};
+    fire(A, "change", selAll);
     const body3 = el(A, "jdet-body").innerHTML;
-    ok(run(A, 'LS.get("gfilter", "")') === "", "点回后应清空计划项筛选");
+    ok(run(A, 'LS.get("gfilter", "")') === "", "切回后应清空计划项筛选");
     has(body3, 'id="job-job_0"', "恢复后应显示全部计划项任务");
+    // 独立页返回链接对齐为 ← 总览
+    has(h, "← 总览", "独立项目页返回链接应统一为 ← 总览");
+    ok(!h.includes("← 全局调度"), "不应再残留旧文案 ← 全局调度");
   });
   t("project", "已跑完的无编号车道（done_lane，#164）：KPI 标注已跑完数量、时间线默认折起可展开、任务明细折进 dlane-more", () => {
     const N = JSON.parse(JSON.stringify(PJ));
@@ -936,12 +958,13 @@ function registerProjectMultiHost259(ctx) {
     has(g2, 'background:#1D9E75"></span> node-2', "2 台模式 GPU 卡 node-2 用 CC[1]");
     has(c2, 'background:#1D9E75"></span> node-2', "2 台模式 CPU 卡 node-2 与 GPU 卡同色");
 
-    // 5. 时间线轻量主机筛选（≥ 6 台显示，全部 / 仅运行中 / 单台）
+    // 5. 时间线轻量主机筛选（≥ 6 台合并为单个 <select data-tlhsel>：全部 / 仅运行中 / 单台）
     run(A, "drawTimeline()");
     const bar0 = el(A, "tlbar").innerHTML;
-    has(bar0, 'data-tlhf="all" class="on">全部 8', "≥ 6 台时间线应显示全部筛选按钮");
-    has(bar0, 'data-tlhf="run" class="">仅运行中 3', "≥ 6 台时间线应显示仅运行中计数");
-    has(bar0, 'data-tlhsel', "≥ 6 台时间线应提供单台主机下拉筛选");
+    has(bar0, 'data-tlhsel', "≥ 6 台时间线应提供单个主机筛选下拉框");
+    has(bar0, '<option value="all" selected>全部主机 (8)</option>', "≥ 6 台时间线应含全部主机选项");
+    has(bar0, '<option value="run">仅运行中 (3)</option>', "≥ 6 台时间线应含仅运行中计数选项");
+    ok(!bar0.includes('data-tlhf='), "不再在下拉框旁重复平铺全部/仅运行中按钮组");
     run(A, 'LS.set("tlhost", "run"); drawTimeline()');
     const tlRun = el(A, "tlbox").innerHTML;
     has(tlRun, 'data-thost="node-1"', "仅运行中应保留运行中主机");
@@ -955,7 +978,7 @@ function registerProjectMultiHost259(ctx) {
     has(el(AI, "tlbox").innerHTML, 'data-tlhf="all"', "无运行中主机时应给出切回全部的提示");
     // < 6 台（S2）不显示主机筛选
     run(A2, "drawTimeline()");
-    ok(!el(A2, "tlbar").innerHTML.includes("data-tlhf"), "< 6 台不显示时间线主机筛选");
+    ok(!el(A2, "tlbar").innerHTML.includes("data-tlhsel"), "< 6 台不显示时间线主机筛选");
 
     // 6. HIST_MAP 预索引与 setData 重建
     ok(run(A, 'HIST("node-1").length === 12 && HIST("node-1") === HIST_MAP.get("node-1")'), "初始化应预建 HIST_MAP 并跳过 ok:false");

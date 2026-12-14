@@ -702,6 +702,7 @@ function projectsSchedCard() {
       const href = `#/p/${encodeURIComponent(p.id)}`;
       const badges = [
         p.alerts ? `<span class="badge b-bad">${p.alerts} 条告警</span>` : "",
+        sp && Math.abs(swVal(sp) - 1) > 1e-6 ? `<span class="badge b-mute num" ${tip("该项目当前调度权重（默认 ×1）")}>×${wtxt(swVal(sp))}</span>` : "",
         sp?.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", sp))}>优先${sp.focus.hosts ? "（部分主机）" : ""}</span>` : "",
         sp?.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", sp))}>暂停中${sp.paused.hosts ? "（部分主机）" : ""}</span>` : "",
       ].filter(Boolean).join("");
@@ -721,7 +722,7 @@ function projectsSchedCard() {
       const wtHtml = sp?.wait_avg != null
         ? `<span class="prow-wt sm mut nw" ${sp.wait_n ? tip(`近 1 天开始的 ${sp.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>平均等 ${dur(sp.wait_avg * 60)}</span>` : "";
       const needShare = showShare(sp);
-      const ctlHtml = sp ? `<div class="prow-ctl">${schedW(sp)}${canWrite(p.id) ? schedBtns(sp) : ""}</div>` : "";
+      const ctlHtml = sp ? schedRowControls(sp) : "";
       const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw" ${tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）")}>名下份额</span>${shareBar(sp)}</div>` : "";
       return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
         + `<div class="prow-main"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
@@ -731,7 +732,7 @@ function projectsSchedCard() {
         + `</div>`;
     }).join("") + `</div>`;
   const hdSub = hasSched
-    ? `<span class="sm mut prow-rule">${meta.rule} <span class="ii" ${tip(meta.how)}>ⓘ</span>${hid ? ` <a href="#/pool">全部项目 →</a>` : ""}</span>`
+    ? `<span class="sm mut prow-rule" ${tip(meta.how)}>${meta.rule}${hid ? ` <a href="#/pool">全部项目 →</a>` : ""}</span>`
     : hid ? `<span class="sm mut"><a href="#/pool">全部项目调度 →</a></span>` : "";
   const myCompHtml = hasSched ? myPersonShareStrip(matchedSched) : "";
   return `<div class="card"><div class="chd wrap"><b>${hasSched ? "项目与调度" : "项目"}</b>${hasSched ? helpTip("sched") : ""}${hdSub}<span class="sp"></span>${newProjBtn}</div>`
@@ -746,7 +747,6 @@ function homeHostsCard(opts = {}) {
   const myPoolList = D.pool?.pools || [], inAnyPool = !!(ME?.pools?.length || myPoolList.length);
   const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
   const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
-  const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
   const endedEphs = D.ephemeral_ended || [], rawHosts = D.hosts || [];
   const pins = homePins(), pinnedHostSet = new Set(pins.hosts);
   const mainHosts = sortPinnedFirst(rawHosts, pins.hosts);
@@ -804,7 +804,7 @@ function homeHostsCard(opts = {}) {
   const modeSeg = mainHosts.length
     ? `<div class="seg home-hseg" role="group" aria-label="主机展示密度"><button type="button" data-hact="host-mode" data-v="compact" class="${mode === "compact" ? "on" : ""}" aria-pressed="${mode === "compact"}">紧凑</button><button type="button" data-hact="host-mode" data-v="card" class="${mode === "card" ? "on" : ""}" aria-pressed="${mode === "card"}">卡片</button></div>` : "";
   const sumTxt = mainHosts.length ? `<span class="sm mut nw">在线 ${upN}/${mainHosts.length} 台</span>` : "";
-  return `<div class="card"><div class="chd wrap"><b>主机概况</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">全部主机 →</a>${addExtBtn}</div>`
+  return `<div class="card"><div class="chd wrap"><b>主机概况</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">全部主机 →</a></div>`
     + homePoolStrip() + bodyHtml + endedFold + `</div>`;
 }
 // 个人 Colab 紧凑摘要条（沉底至低频区，无 D.my_colab 时不渲染）
@@ -1305,7 +1305,10 @@ function tlStuckBarHtml(items) {
   const tail = items.length > 2 ? ` 等 ${items.length} 条` : "";
   return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span>部分未来排队暂未排上：${shown}${tail}</span>`;
 }
-// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；总览支持时间线与任务列表分别独立开关并按端形态记忆（#789、#836）
+// 总览时间线总行数统计（tasksCard「显示 ▾」与 drawTimeline 共用，唯一判定）
+const tlTotalRows = hs => (hs || []).reduce((a, h) => a + (h.status?.info?.gpus?.length || 0) + (occRows(occOf(h.id)).cpu.length ? 1 : 0), 0);
+// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；
+// 总览顶栏收敛为：运行/等待精简计数 + 时间窗分段 .seg + 轻量「显示 ▾」（用 popMenu 收纳时间线/列表/隐藏空闲卡）
 function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
   const listOpen = !showHost ? true : (opts.taskListOpen != null ? !!opts.taskListOpen : homeTaskListOpen());
@@ -1323,24 +1326,35 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
   const stuckItems = collectTimelineStuck(hs, visPoolsAll);
-  const head = [`运行 ${jobs.length}`, `等待 ${waitTotal}${waitOmitted ? `（仅显示前 ${waits.length}）` : ""}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
-    prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
-      : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
-    stuckItems.length ? `<span style="color:var(--warn)" ${tip(stuckItems.map(x => x.tipLine).join("\n"))}>${stuckItems.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
+  const queueTip = `队列 ${qn} 条${qe ? `（另有 ${qe} 条登记着但清单里没有待办，空着不占卡）` : ""}`;
+  const endTip = prep ? `全部跑完：${PREP_END}${late.length ? `（${late.map(hostShort).join("、")} 排到租期之后）` : ""}`
+    : end > D.generated ? `预计 ${ts(end)} 全部跑完${late.length ? `（${late.map(hostShort).join("、")} 排到租期之后，续租前跑不完）` : ""}` : "";
+  const sumTip = [queueTip, endTip].filter(Boolean).join("\n");
+  const head = [
+    `<span ${sumTip ? tip(sumTip) : ""}>运行 ${jobs.length} · 等待 ${waitTotal}${waitOmitted ? `（仅显示前 ${waits.length}）` : ""}</span>`,
+    !showHost ? `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>` : "",
+    !showHost && prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
+      : !showHost && end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>`
+      : showHost && late.length ? `<span style="color:var(--bad)" ${tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`)}>晚于租期</span>` : "",
+    stuckItems.length ? `<span style="color:var(--warn)" ${tip(stuckItems.map(x => x.tipLine).join("\n"))}>${stuckItems.length} 条排不上</span>` : "",
+  ].filter(Boolean).join(" · ");
   const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
   const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
-  const tlToggleBtn = showHost && hasTl
-    ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tl-toggle" aria-expanded="${tlOpen}">${tlOpen ? "收起时间线 ▴" : "展开时间线 ▾"}</button>` : "";
-  const listToggleBtn = showHost
-    ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tasklist-toggle" aria-expanded="${listOpen}">${listOpen ? "收起列表 ▴" : "展开列表 ▾"}</button>` : "";
+  const canHideIdle = !!(TLH && tlTotalRows(hs) > 12);
+  const hideIdle = canHideIdle && ST.get("tlIdle", true);
+  const dispMenu = showHost ? popMenu("home-tasks-disp", "", {label: "显示", cls: "mini-btn"}, [
+    hasTl ? {label: tlOpen ? "收起时间线" : "展开时间线", checked: tlOpen, attrs: 'data-hact="tl-toggle"'} : null,
+    {label: listOpen ? "收起列表" : "展开列表", checked: listOpen, attrs: 'data-hact="tasklist-toggle"'},
+    canHideIdle ? {sep: true} : null,
+    canHideIdle ? {label: "隐藏空闲卡", checked: hideIdle, attrs: "data-tlidle", tip: "总卡行超过 12 行时隐藏当前时间窗无任务的空闲卡"} : null,
+  ]) : "";
   const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
     ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">等待</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">当前没有可展示的占用时间线。</div>` : "");
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
-      <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，共享清单未定位的未来排队展示在对应算力池「池待领」泳道，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
-      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${tlToggleBtn}${listToggleBtn}</div>
+      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${dispMenu}</div>
     ${tlHtml}${listHtml}</div>`;
 }
 // 总览任务卡的行数上限（#605）：等待表每台主机先列排位最前的 TK_WAIT 条，在跑表超过 TK_RUN 行时先列前 TK_RUN 行（按主机顺序）；
@@ -1512,9 +1526,11 @@ function drawTimeline() {
     const pflt = showPoolFilter
       ? `<div class="seg" role="group" aria-label="按算力池筛选时间线"><button type="button" data-tlpool="" class="${!TL_POOL ? "on" : ""}">全部</button>`
         + pGroups.map(g => `<button type="button" data-tlpool="${esc(grpKey(g))}" class="${TL_POOL === grpKey(g) ? "on" : ""}">${esc(g.label)}</button>`).join("") + `</div>` : "";
-    const idleBtn = canHideIdle && idleCount > 0
+    const idleBtn = !TLH.showHost && canHideIdle && idleCount > 0
       ? (hideIdle ? `<button type="button" class="lnk sm" data-tlidle aria-pressed="true">已隐藏 ${hiddenIdle} 张空闲卡，点此展开</button>`
-        : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">隐藏空闲卡（${idleCount} 张）</button>`) : "";
+        : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">隐藏空闲卡（${idleCount} 张）</button>`)
+      : TLH.showHost && canHideIdle && hideIdle && hiddenIdle > 0
+      ? `<span class="sm mut">已隐藏 ${hiddenIdle} 张空闲卡（可在「显示 ▾」展开）</span>` : "";
     const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">加载 7 天历史中…</span>`
       : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>` : "";
     const h = pflt + idleBtn + occHint;

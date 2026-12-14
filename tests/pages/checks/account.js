@@ -393,7 +393,9 @@ module.exports = function register(ctx) {
     run(U, "ACC.at.me = 1");
     const h = page(U, "#/me"); clean(h, "#/me");
     has(h, "普通用户"); ok(!h.includes("从内网入口来"), "普通用户页头应隐藏入口徽章"); has(h, "他人服务器、人员管理与平台操作只有管理员看得到"); has(el(U, "top").innerHTML, "我的账号");
-    has(h, "发给 AI 自动装"); has(h, "手动安装"); has(h, "复制命令"); has(h, 'data-acc="open-pw"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
+    has(h, "发给 AI 自动装"); has(h, "手动安装"); has(h, "复制命令"); has(h, 'data-popmenu="acc-actions"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
+    const hMenu = run(U, '(() => { POP = {k: "menu:acc-actions", id: ME.name}; const s = mePage(); POP = null; return s; })()');
+    has(hMenu, 'data-acc="open-pw"', "账号操作菜单应含修改口令");
     let sec = page(U, "#/me/security"); has(sec, "Safari · macOS"); has(sec, "这个浏览器");
     has(sec, '<details class="dfold tok-fold" data-tokfold>', "普通用户安全与令牌页应默认收起手动脚本令牌");
     has(sec, "高级：手动创建脚本令牌");
@@ -1293,11 +1295,13 @@ module.exports = function register(ctx) {
     has(pwBar, 'src="api/avatar/XZC?v=xzc111"', "算力池成员调度份额图例应以小写 user 命中大写账号 XZC 头像");
     has(pwBar, 'src="api/avatar/DJT?v=djt222"', "算力池成员调度份额图例应显示他人共享头像 DJT");
 
-    // 2. #/me 卡片操作按钮：有头像时显示「更换头像」与「恢复默认」
+    // 2. #/me 卡片操作按钮：头像可直接点击更换；有头像时「账号操作 ▾」菜单内显示「更换头像」与「恢复默认头像」
     const hMe = page(A, "#/me");
     clean(hMe, "#/me with avatar");
-    has(hMe, 'data-acc="av-pick"', "应有更换头像按钮");
-    has(hMe, 'data-acc="av-rm"', "已有头像时应有恢复默认按钮");
+    has(hMe, 'class="acc-av-btn" data-acc="av-pick"', "头像应支持直接点击更换");
+    has(hMe, 'data-popmenu="acc-actions"', "页头应收敛为账号操作菜单");
+    const hMeMenu = run(A, '(() => { POP = {k: "menu:acc-actions", id: ME.name}; const s = mePage(); POP = null; return s; })()');
+    has(hMeMenu, 'data-acc="av-rm"', "已有头像时账号操作菜单应有恢复默认按钮");
     has(hMe, 'id="acavfile"', "应有隐藏文件选择器");
 
     // 3. 前端拦截 SVG、非图片与超大文件
@@ -1918,7 +1922,7 @@ module.exports = function register(ctx) {
 };
 
 function registerAccountActions(ctx) {
-  const {ok, ta, has, OV, OVU, run, ADMIN_ME, page, OWNER_ME, USERS, accCtx} = ctx;
+  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, OWNER_ME, USERS, accCtx} = ctx;
   ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
     const U = accCtx(OVU, OWNER_ME, "#/me");
     run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
@@ -1945,5 +1949,45 @@ function registerAccountActions(ctx) {
       ["api/users/hosts", {name: "amy", hosts: ["srv-a"]}],
       ["project/owner", {project: "proj-a", owner: "bob"}]
     ]), "授权接口写错：" + JSON.stringify(posts));
+  });
+
+  t("auth", "#1110 批 B 账号推送与接入抽屉瘦身：会话推送内置预设折叠时段、新建抽屉 AI 预览默认折叠且按钮置顶、编辑态基本信息置顶与折叠", () => {
+    // 1. sessionPushSec：内置预设（offwork）一句话摘要回显并默认折叠 .sess-wins；修改任一项自动切自定义并展开
+    const U = accCtx(OVU, {...USER_ME, push: {channel: "bark", set: true, cats: ["alert"], session: {projects: [], cn_holidays: true, windows: []}}}, "#/me/push");
+    run(U, 'ACC.at.me = 1; sessAct("mode", {val: "all"})');
+    const p1 = page(U, "#/me/push"); clean(p1, "#1110 会话推送内置预设");
+    has(p1, 'class="dfold sess-fold" data-sessfold>', "内置预设下具体时段应默认折叠");
+    has(p1, "查看 / 微调具体时段", "应提供按需展开入口");
+    run(U, 'sessInput({dataset: {sesstime: "0:start"}, value: "20:00"}, "change")');
+    const p2 = page(U, "#/me/push");
+    ok(!p2.includes('class="dfold sess-fold" data-sessfold>'), "改时段进入自定义后应自动展开明细区");
+    has(p2, 'class="sess-wins"', "自定义态直接展示具体时段编辑区");
+
+    // 2. extHostDrawer（新建态）与 newProjectDrawer：aiPromptBox 主复制按钮在预览框上方且默认折叠预览
+    const A = accCtx(OV, ADMIN_ME, "#/ext/new");
+    const dExtNew = drw(A, "#/ext/new"); clean(dExtNew, "#1110 接入主机新建态");
+    has(dExtNew, '<details class="dfold account-ai-preview">', "新建主机 AI 提示词预览应默认折叠（不带 open）");
+    ok(dExtNew.indexOf('data-copy="') < dExtNew.indexOf('<details class="dfold account-ai-preview">'), "主复制按钮应置于提示词预览折叠区上方");
+    const dProjNew = drw(A, "#/project/new"); clean(dProjNew, "#1110 新建项目抽屉");
+    has(dProjNew, '<details class="dfold account-ai-preview">', "新建项目 AI 提示词预览应默认折叠");
+    ok(dProjNew.indexOf('data-copy="') < dProjNew.indexOf('<details class="dfold account-ai-preview">'), "新建项目主复制按钮应置于预览区上方");
+
+    // 3. extHostDrawer（编辑态）：基本信息与连接置顶；已有安装命令与归属共享默认折叠；共享入口直接展开归属共享
+    const dExtEdit = run(A, `(() => {
+      EXT = {id: "mac-1", mode: "", isNew: false, origNew: false, loading: false, busy: false, testing: false, err: null, msg: null, test: null,
+        agentInfo: {prefix: "ag_123"}, agentGuide: {install_cmd: "curl ..."}, agentRT: {online: true}, pickQ: {users: "", owner: ""},
+        key: null, agentTok: null, keyFresh: false, keyOpen: false, shareOpen: false, advOpen: false, revokeConfirm: null, origShared: ["amy"], userActivity: {},
+        form: {id: "mac-1", label: "我的 Mac", transport: "agent", host_mode: "personal", platform_kind: "none", ssh: "", port: "22",
+          data_root: "~/.local/share/labmon/work", python: "python3", cpu_quota: "", mem_quota_gb: "", vram_quota_gb: "", mps_vram_gb: "",
+          allow_outside_root: false, lease_until: "", users: ["amy"], owner: "boss", disk_warn_gb: "20", disk_stop_gb: "10", disk_quota_gb: ""}};
+      return extHostDrawer("mac-1", "");
+    })()`);
+    clean(dExtEdit, "#1110 接入主机编辑态");
+    ok(dExtEdit.indexOf("基本信息与连接") < dExtEdit.indexOf('class="dfold ext-key-fold"'), "编辑态基本信息与连接应置顶于安装命令折叠区之前");
+    has(dExtEdit, 'class="dfold ext-key-fold" data-extkey>', "编辑态已有安装命令默认折叠");
+    has(dExtEdit, 'class="dfold ext-share-fold" data-extshare>', "编辑态归属与共享成员默认折叠");
+    has(dExtEdit, "已共享给 1 人", "共享折叠摘要应回显人数");
+    const dExtShare = run(A, `extHostDrawer("mac-1", "share")`);
+    ok(!dExtShare.includes('class="dfold ext-share-fold" data-extshare>'), "从共享入口打开时归属与共享成员应直接展开");
   });
 }

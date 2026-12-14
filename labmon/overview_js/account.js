@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false,
              colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
@@ -22,6 +22,7 @@ function accLeave(r) {
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
     ACC.tokOpen = false;
+    ACC.sessWinOpen = false;
     ACC.colabSubEdit = false;
     ACC.colabSubDraft = null;
     ACC.colabUsageAt = null;
@@ -705,6 +706,7 @@ function sessEnsure(M) {
   return ACC.sess;
 }
 function sessPresetOf(d) {
+  if (d?.forceCustom) return "custom";
   const sig = JSON.stringify({cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)});
   for (const k of ["offwork", "weekend", "always"]) {
     const p = SESS_PRESETS[k];
@@ -746,25 +748,32 @@ function sessAct(act, ds = {}) {
   if (act === "preset") {
     const k = ds.val;
     if (SESS_PRESETS[k]?.windows) {
+      d.forceCustom = false;
       d.cn_holidays = SESS_PRESETS[k].cn_holidays;
       d.windows = cloneWins(SESS_PRESETS[k].windows);
-    } else if (k === "custom" && !d.windows.length) {
-      d.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}];
+      ACC.sessWinOpen = false;
+    } else if (k === "custom") {
+      d.forceCustom = true;
+      ACC.sessWinOpen = true;
+      if (!d.windows.length) d.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}];
     }
     return render(false);
   }
   if (act === "day") {
     const w = d.windows[+ds.idx], day = +ds.day;
     if (!w || !day) return;
+    d.forceCustom = false;
     w.days = w.days.includes(day) ? w.days.filter(x => x !== day) : [...w.days, day].sort((a, b) => a - b);
     return render(false);
   }
   if (act === "add-win") {
     if (d.windows.length >= SESS_MAX_WIN) return;
+    d.forceCustom = false;
     d.windows.push({days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"});
     return render(false);
   }
   if (act === "rm-win") {
+    d.forceCustom = false;
     d.windows.splice(+ds.idx, 1);
     return render(false);
   }
@@ -773,8 +782,10 @@ function sessAct(act, ds = {}) {
     const pk = ds.preset === "always" ? "always" : "offwork";
     const pr = SESS_PRESETS[pk];
     d.mode = "all";
+    d.forceCustom = false;
     d.cn_holidays = pr.cn_holidays;
     d.windows = cloneWins(pr.windows);
+    ACC.sessWinOpen = false;
     return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
   }
   if (act === "save") {
@@ -792,16 +803,17 @@ function sessWinNote(w) {
   if (w.start === w.end) return '<span class="badge b-bad">起止时间不能相同</span>';
   return "";
 }
-function sessInput(el) {
+function sessInput(el, how = "change") {
   const M = ACC.me || ME;
   if (!M) return;
   const d = sessEnsure(M), ds = el.dataset || {};
   ACC.err = ACC.err?.k === "sess" ? null : ACC.err;
   if ("sessproj" in ds) { el.checked ? d.projects.add(ds.sessproj) : d.projects.delete(ds.sessproj); return render(false); }
-  if ("sesshol" in ds) { d.cn_holidays = !!el.checked; return render(false); }
+  if ("sesshol" in ds) { d.forceCustom = false; d.cn_holidays = !!el.checked; return render(false); }
   if ("sessall" in ds) {
     const w = d.windows[+ds.sessall];
     if (!w) return;
+    d.forceCustom = false;
     if (el.checked) { w.start = "00:00"; w.end = "24:00"; }
     else { w.start = "18:30"; w.end = "09:00"; }
     return render(false);
@@ -809,10 +821,12 @@ function sessInput(el) {
   if ("sesstime" in ds) {
     const [i, field] = ds.sesstime.split(":"), w = d.windows[+i];
     if (!w || !["start", "end"].includes(field)) return;
+    d.forceCustom = false;
     const raw = el.value || (field === "start" ? "00:00" : "24:00");
     w[field] = (field === "end" && raw === "00:00" && w.start !== "00:00") ? "24:00" : raw;
     const noteEl = el.closest?.(".sess-win")?.querySelector?.(".sess-note");
     if (noteEl) noteEl.innerHTML = sessWinNote(w);
+    if (how === "change") return render(false);
     return;
   }
 }
@@ -857,16 +871,24 @@ function sessionPushSec(M) {
       </div></div>`;
   }).join("");
   const yearsNote = hs.years?.length ? `已内置 ${hs.years.join("、")} 年中国法定节假日数据。` : "已内置中国法定节假日数据。";
-  const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
-      <div class="field"><span>推送时段预设</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="推送时段预设">${presetBtns}</div>
-        <div class="sm mut">${esc(SESS_PRESETS[preset].desc)}</div></div>
-      <div class="field"><span>自定义时段（最多 ${SESS_MAX_WIN} 条，时区 ${esc(d.tz)}）</span>
+  const winsDetail = `<div class="field"><span>自定义时段（最多 ${SESS_MAX_WIN} 条，时区 ${esc(d.tz)}）</span>
         <div class="sess-wins">${winRows || '<div class="sm mut">当前无自定义时段（仅法定节假日允许时可留空）。</div>'}</div>
         <div class="row wrap" style="gap:8px;align-items:center;margin-top:4px">
           <button type="button" class="btn mini-btn" data-sess="add-win" ${d.windows.length >= SESS_MAX_WIN || ACC.busy ? "disabled" : ""}>+ 添加时段</button>
           <span class="sm mut">${d.windows.length} / ${SESS_MAX_WIN} 条</span>
         </div></div>
-      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>跟随中国法定节假日与调休</b><div class="sm mut">法定节假日全天允许推送，调休补班日按工作日规则计算。${esc(yearsNote)}</div></span></label>
+      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>跟随中国法定节假日与调休</b><div class="sm mut">法定节假日全天允许推送，调休补班日按工作日规则计算。${esc(yearsNote)}</div></span></label>`;
+  const winFoldOpen = preset === "custom" || !!ACC.sessWinOpen || ACC.err?.k === "sess";
+  const winSection = preset === "custom"
+    ? winsDetail
+    : `<details class="dfold sess-fold" data-sessfold${winFoldOpen ? " open" : ""}>
+        <summary><span class="sm">查看 / 微调具体时段</span><span class="sm mut">（${d.windows.length} 条规则 · 时区 ${esc(d.tz)}；修改任意项自动切换为自定义）</span></summary>
+        <div class="sess-fold-body">${winsDetail}</div>
+      </details>`;
+  const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
+      <div class="field"><span>推送时段预设</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="推送时段预设">${presetBtns}</div>
+        <div class="sm mut sess-preset-sum">${esc(SESS_PRESETS[preset].desc)}${preset !== "custom" ? `（时区 ${esc(d.tz)}）` : ""}</div></div>
+      ${winSection}
     </div>`;
   const saveDis = !P.set || ACC.busy ? "disabled" : "";
   return dSec("实验会话主动推送", `${statusBar}${holWarn}
@@ -1137,7 +1159,7 @@ function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLa
     : `<details class="dfold account-ai-preview"><summary class="sm mut">${esc(previewLabel)}</summary><pre class="account-ai-pre">${esc(prompt)}</pre></details>`;
   const actsHtml = (showCopy || extraActs)
     ? `<div class="row wrap ai-acts">${showCopy ? `<button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">${esc(copyLabel)}</button>` : ""}${extraActs}</div>` : "";
-  return `<div class="ai-box">${sceneHtml}${subSceneHtml}${desc ? `<p class="sm mut ai-desc">${esc(desc)}</p>` : ""}${preHtml}${actsHtml}${showNever ? `<p class="sm mut ai-never">${esc(ONBOARD.never)}</p>` : ""}${footHtml}</div>`;
+  return `<div class="ai-box">${sceneHtml}${subSceneHtml}${desc ? `<p class="sm mut ai-desc">${esc(desc)}</p>` : ""}${actsHtml}${preHtml}${showNever ? `<p class="sm mut ai-never">${esc(ONBOARD.never)}</p>` : ""}${footHtml}</div>`;
 }
 function clientSec(M) {
   const norm = u => String(u || "").trim().replace(/\/+$/, "");
@@ -1528,11 +1550,27 @@ function meTabs(tab) {
   return `<nav class="ftabs" aria-label="账号设置">${ME_TABS.map(([k, label]) =>
     `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
 }
+function accountFormSubPop(k, name, label, fields) {
+  return {
+    open: popIs("acc-" + k, name),
+    keep: true,
+    body: () => `<form class="aform acc-pop-form" data-accf="${k}" method="post" autocomplete="on">
+    ${fields}${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>${label}</button>${popX}</div></form>`,
+    go: null,
+  };
+}
 function accountFormPop(k, name, label, fields) {
-  const open = popIs("acc-" + k, name), act = "open-" + k;
+  const sp = accountFormSubPop(k, name, label, fields), open = sp.open, act = "open-" + k;
   const btn = `<button class="btn" id="${act}" data-acc="${act}" aria-haspopup="dialog" aria-expanded="${open}">${label}</button>`;
-  return popConfirm(btn, open, open ? `<form class="aform acc-pop-form" data-accf="${k}" method="post" autocomplete="on">
-    ${fields}${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>${label}</button>${popX}</div></form>` : "", null, true);
+  return popConfirm(btn, open, open ? sp.body() : "", null, true);
+}
+function avatarRemoveSubPop(M) {
+  return {
+    open: popIs("acc-avrm", M.name),
+    keep: false,
+    body: () => `<b>恢复默认头像？</b><div class="rn-note">将删除当前自定义图片头像，改回文字缩写圆章。</div>${accLine("pop")}`,
+    go: () => `<button type="button" class="btn pri dz" data-acc="av-rmgo" ${ACC.busy ? "disabled" : ""}>确认恢复</button>`,
+  };
 }
 // 「我的账号」页头那句能做什么（#15）：浏览器登录的按角色说人话；令牌打开的按令牌的作用域说它能做的事（scope_info 的说明），不列作用域名
 function meCan(M, info) {
@@ -1911,8 +1949,8 @@ async function extAct(act, d = {}) {
         st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
         st.origShared = [...st.form.users];
       }
-      if (j.pubkey) st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd};
-      if (j.agent_token) st.agentTok = j.agent_token;
+      if (j.pubkey) { st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd}; st.keyFresh = true; }
+      if (j.agent_token) { st.agentTok = j.agent_token; st.keyFresh = true; }
       if (j.agent_token_info) st.agentInfo = j.agent_token_info;
       if (j.agent_guide) st.agentGuide = j.agent_guide;
       if (j.host?.agent) st.agentRT = j.host.agent;
@@ -1942,6 +1980,7 @@ async function extAct(act, d = {}) {
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (EXT === st && st.visit === visit) {
         st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd};
+        st.keyFresh = true;
         st.msg = j.msg || "已轮换专用密钥";
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
@@ -1958,6 +1997,7 @@ async function extAct(act, d = {}) {
         st.agentTok = j.agent_token || null;
         st.agentInfo = j.token_info || null;
         st.agentGuide = j.agent_guide || null;
+        st.keyFresh = true;
         st.msg = j.msg || "已轮换 Agent 令牌";
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
@@ -2009,7 +2049,7 @@ function extHostDrawer(id, mode = "") {
       form: initForm, origShared: [...initForm.users], userActivity: snapH?.user_activity || {}, revokeConfirm: null,
       pickQ: {owner: "", users: ""},
       key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
-      test: null, msg: null, err: null, forceDel: false, advOpen: false,
+      test: null, msg: null, err: null, forceDel: false, advOpen: false, shareOpen: false, keyOpen: false, keyFresh: false,
       aiGroup: "personal", aiServerType: "server_temp", manualOpen: false, formTouched: false};
     if (isNew) extSyncManualDefaults(EXT);
     if (!isNew && LIVE) extLoad(id);
@@ -2058,7 +2098,7 @@ function extHostDrawer(id, mode = "") {
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
     </div>`
     : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限 Agent 令牌与 macOS / Linux / Windows 常驻安装命令（无需开放入站 SSH，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
-  const keyCard = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
+  const keyCardRaw = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
       <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">复制授权命令</button>
@@ -2066,6 +2106,13 @@ function extHostDrawer(id, mode = "") {
       <div class="sm mut" style="margin:4px 0">将下面命令粘贴到目标机执行一次，授权看板公钥登录（私钥仅留看板本机隔离目录，绝不索要个人私钥）：</div>
       <code class="v" style="word-break:break-all">${esc(st.key.auth_cmd)}</code></div>`
     : `<div class="sm mut" style="margin-top:8px">${f.ssh_key === "system" ? "使用看板宿主机的默认 SSH 密钥（仅管理员可用）。" : "保存后将自动为这台主机生成专属 Ed25519 公钥与一行 authorized_keys 授权命令（零私钥上传）。"}</div>`);
+  const hasExistingCred = !st.isNew && ((isAg && !!(st.agentTok || st.agentInfo)) || (!isAg && !!st.key));
+  const credSummary = isAg
+    ? `安装命令与 Agent 令牌（${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${st.agentInfo.prefix}…` : "等待首次连接"}）`
+    : `看板专用公钥与授权命令（${st.key?.fingerprint || "已生成"}）`;
+  const keyCard = hasExistingCred && !st.agentTok && !st.keyFresh
+    ? `<details class="dfold ext-key-fold" data-extkey${st.keyOpen ? " open" : ""}><summary><span class="sm">查看 ${esc(credSummary)}</span></summary><div style="margin-top:8px">${keyCardRaw}</div></details>`
+    : keyCardRaw;
   const testRes = st.test ? (st.test.ok
     ? `<div class="rn-state">${esc(st.test.msg || "连通正常")}</div>`
     : `<div class="rn-err">${esc(st.test.error || "连通失败")}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">建议：${esc(st.test.hint)}</div>` : ""}</div>`) : "";
@@ -2090,6 +2137,14 @@ function extHostDrawer(id, mode = "") {
     </div>${keyCard}`;
   const shareSec = dSec(isPersonal ? "归属与共享成员" : "归属与授权成员", `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`,
     isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
+  const shareCnt = (f.users || []).length;
+  const shareSummary = isPersonal
+    ? `机主 ${effOwner || "本人"} · ${shareCnt ? `已共享给 ${shareCnt} 人` : "仅本人使用"}`
+    : `实验室公共固定机 · ${shareCnt ? `已授权 ${shareCnt} 人` : "仅管理员"}`;
+  const shareFoldSec = `<section class="card"><details class="dfold ext-share-fold" data-extshare${st.shareOpen || st.revokeConfirm ? " open" : ""}>
+      <summary><b>${isPersonal ? "归属与共享成员" : "归属与授权成员"}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
+      <div class="aform ext-grid" style="margin-top:8px">${ownerSec}${sharePickerHtml}</div>
+    </details></section>`;
   const quotaSec = dSec("资源上限（防卡顿）", `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
     <div class="aform ext-grid">
       ${inp("cpu_quota", "CPU 核数上限", "留空自动（Mac 留 2 核）", 'type="number" min="1"')}
@@ -2153,12 +2208,14 @@ function extHostDrawer(id, mode = "") {
       activeSubScene: st.aiServerType === "server_fixed" ? "server_fixed" : "server_temp",
       subSceneAttr: 'data-extseg="ai_server_type" data-val',
       subSceneLabel: "服务器类型",
-      previewOpen: true,
+      previewOpen: false,
       extraActs: `<a class="btn mini-btn" href="${esc(DH.help("standalone"))}">查看接入说明</a>`,
       footHtml: colabNote,
     }), `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`);
   })() : "";
-  const manualBody = `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>`;
+  const manualBody = st.isNew
+    ? `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>`
+    : `${revBox}${dSec("基本信息与连接", mainForm)}${shareFoldSec}${quotaSec}<section class="card">${adv}</section>`;
   const manualSaveRow = can
     ? `<div class="row wrap ext-manual-acts"><button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${saveTxt}</button></div>`
     : `<div class="ext-manual-acts">${opsNote()}</div>`;
@@ -2199,7 +2256,7 @@ function newProjectDrawer() {
         prompt,
         copyLabel: "复制给 AI 的登记项目提示词",
         desc: "在课题 / 论文代码根目录打开 AI 编码助手，粘贴这段提示词。",
-        previewOpen: true,
+        previewOpen: false,
         extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">快速上手</a>`,
       }) + steps + manual, `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`)}</div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
@@ -2208,19 +2265,24 @@ function mePage(tab, r = null) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;
   if (!ACC.at.me) accLoad("me");
   const M = ACC.me || ME, info = M.scope_info || {};
-  const pw = M.account ? accountFormPop("pw", M.name, "修改口令", `
+  const pwSub = M.account ? accountFormSubPop("pw", M.name, "修改口令", `
     <input type="text" name="username" autocomplete="username" value="${esc(M.name)}" hidden>
     <label>原口令<input class="ain" id="acpo" type="password" autocomplete="current-password" required></label>
     <label>新口令<input class="ain" id="acpn" type="password" autocomplete="new-password" required></label>
     <label>确认新口令<input class="ain" id="acpn2" type="password" autocomplete="new-password" required></label>
-    <p class="sm mut">修改后，其他浏览器需要重新登录。</p>`) : "";
-  const avEl = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
-  const avPick = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden><button type="button" class="btn" data-acc="av-pick" ${ACC.busy ? "disabled" : ""}>更换头像</button>` : "";
-  const avRm = M.account && M.avatar_v ? popConfirm(
-    `<button type="button" class="btn" data-acc="av-rm" ${ACC.busy ? "disabled" : ""}>恢复默认</button>`,
-    popIs("acc-avrm", M.name),
-    `<b>恢复默认头像？</b><div class="rn-note">将删除当前自定义图片头像，改回文字缩写圆章。</div>${accLine("pop")}`,
-    `<button type="button" class="btn pri dz" data-acc="av-rmgo" ${ACC.busy ? "disabled" : ""}>确认恢复</button>`) : "";
+    <p class="sm mut">修改后，其他浏览器需要重新登录。</p>`) : null;
+  const avRmSub = M.account && M.avatar_v ? avatarRemoveSubPop(M) : null;
+  const avInner = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
+  const avEl = M.account
+    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="更换头像" ${tip("点击更换头像")} ${ACC.busy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">更换</span></button>`
+    : avInner;
+  const avFileInp = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden>` : "";
+  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: "账号操作"}, [
+    {label: "修改口令", ico: "lock", id: "open-pw", attrs: 'data-acc="open-pw"'},
+    {label: "更换头像", ico: "user", disabled: !!ACC.busy, attrs: 'data-acc="av-pick"'},
+    M.avatar_v ? {sep: true} : null,
+    M.avatar_v ? {label: "恢复默认头像", ico: "undo", danger: true, disabled: !!ACC.busy, attrs: 'data-acc="av-rm"'} : null,
+  ], {subPops: [pwSub, avRmSub]}) : "";
   const avPrev = M.account && ACC.av ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>
       <span class="sm">已居中裁剪为 ${AV_SIZE}×${AV_SIZE}（约 ${Math.max(1, Math.round(ACC.av.bytes / 1024))} KiB），确认后生效</span><span class="sp"></span>
       <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${ACC.busy ? "上传中…" : "保存头像"}</button>
@@ -2233,10 +2295,10 @@ function mePage(tab, r = null) {
     poolN ? `${poolN} 个算力池` : "",
     projN ? `${projN} 个项目` : "",
   ].filter(Boolean);
-  const head = `<section class="card"><div class="acc-hd">${avEl}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
+  const head = `<section class="card"><div class="acc-hd">${avEl}${avFileInp}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
       <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(M.role_name)}</span>${M.admin ? `<span class="badge b-mute">从${esc(M.entry_name)}来</span>` : ""}</div>
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
-      ${M.account ? `<div class="acc-hd-actions">${avPick}${avRm}${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
+      ${M.account ? `<div class="acc-hd-actions">${accMenu}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
   if (tab === "push") return head + pushSec(M) + sessionPushSec(M) + recentPushSec(M);
   if (tab === "security") {

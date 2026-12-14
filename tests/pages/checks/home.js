@@ -234,7 +234,10 @@ module.exports = function register(ctx) {
     const A = accCtx(snap, ADMIN_ME);
     const home = page(A, "#/"); clean(home, "管理员总览");
     const card = run(A, "projectsSchedCard()");
-    has(card, 'href="#/p/proj-a"'); has(card, 'data-sch="wu" data-p="proj-b"', "本人项目照旧能改权重");
+    has(card, 'href="#/p/proj-a"'); has(card, 'data-popmenu="proj-sched" data-id="proj-b"', "本人项目常态行收敛为调度菜单");
+    const bMenu = run(A, '(() => { const old = POP; POP = {k: "menu:proj-sched", id: "proj-b"}; const s = projectsSchedCard(); POP = old; return s; })()');
+    has(bMenu, 'data-sch="wpop" data-p="proj-b"', "调度菜单内保留改权重入口");
+    has(card, "×2", "非默认权重保留为行徽标");
     ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览项目与调度融合卡不该出现他人项目或人名：" + card);
     ok(!home.includes('data-p="proj-x"') && !/<b>bob<\/b>/.test(home), "总览页面上不该有他人项目的调度行");
     has(card, 'href="#/pool">全部项目 →</a>', "藏了他人项目时给出去算力池页的入口");
@@ -290,8 +293,10 @@ module.exports = function register(ctx) {
     ok(!tips(h).includes("[sched."), "调度卡说明不应暴露 [sched.*] 配置节名");
     const g = run(O, "(() => { const p1 = D.sched.projects[1].paused; D.sched.projects[1].paused = {until: null, hosts: null}; const r = schedCard(); D.sched.projects[1].paused = p1; return r; })()");
     has(g, `data-sch="ur" data-p="proj-b"`, "项目级暂停：恢复按钮"); ok(!g.includes("部分主机"), "项目级的不该写部分主机"); has(tips(g), "无期限，所有主机（含之后加入的）");
-    run(O, `POP = null; schedAct("p", "proj-a")`); ok(run(O, "POP.k") === "sp" && run(O, "POP.wnow") === true, "暂停的弹窗与到期缺省");
-    const pp = run(O, "schedCard()"); has(pp, `id="schp"`); ok(!pp.includes("labmon pause"), "暂停弹窗不应再写裸 CLI"); clean(pp, "暂停弹窗");
+    run(O, `POP = null; schedAct("p", "proj-a")`); ok(run(O, "POP.k") === "sp" && run(O, "POP.until") === "" && run(O, "POP.wpreset") === 0, "暂停的弹窗默认简洁模式且无期限选中");
+    const pp0 = run(O, "schedCard()"); has(pp0, 'data-wq="custom"', "暂停弹窗简洁模式提供自定义时刻入口"); ok(!pp0.includes(`id="schp"`), "未点自定义时刻时不展开原生日期控件"); ok(!pp0.includes("labmon pause"), "暂停弹窗不应再写裸 CLI"); clean(pp0, "暂停弹窗简洁模式");
+    run(O, `whenTap({wq: "custom"})`);
+    const pp = run(O, "schedCard()"); has(pp, `id="schp"`, "点自定义时刻后展开原生控件"); clean(pp, "暂停弹窗展开自定义");
     run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; whenTap({wq: "clr"}); schedAct("pgo", "proj-a")`);
     ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["sched/pause", {project: "proj-a", until: null}]]), JSON.stringify(run(O, "SF")));
     run(O, `POP = null; SF = []; schedAct("ur", "proj-b"); schedAct("urgo", "proj-b")`);
@@ -856,9 +861,11 @@ module.exports = function register(ctx) {
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
     has(el(C, "view").innerHTML, 'data-go="#/host-drw/srv-p1"', "再次点击应重新展开");
 
-    // 2. 总览任务时间线：> 12 行默认隐藏空闲卡（16 张空闲卡）+ 按算力池筛选
+    // 2. 总览任务时间线：> 12 行默认隐藏空闲卡（16 张空闲卡，开关收进顶栏「显示 ▾」菜单）+ 按算力池筛选
     const ctl1 = el(C, "tlctl").innerHTML, tl1 = el(C, "tlbox").innerHTML;
-    has(ctl1, "已隐藏 16 张空闲卡，点此展开", "默认隐藏空闲卡提示");
+    has(ctl1, "已隐藏 16 张空闲卡（可在「显示 ▾」展开）", "默认隐藏空闲卡轻提示");
+    const dispMenu1 = run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
+    has(dispMenu1, 'class="pm-item on" role="menuitem" data-tlidle', "「显示 ▾」菜单含隐藏空闲卡勾选项");
     has(ctl1, 'data-tlpool="alpha"', "按池筛选按钮 alpha");
     has(ctl1, 'data-tlpool="beta"', "按池筛选按钮 beta");
     has(tl1, "srv-p1 卡 0", "活跃卡保留");
@@ -867,7 +874,7 @@ module.exports = function register(ctx) {
     // 点击展开空闲卡 -> 18 行全部显示，且高度 > 400 触发双刻度轴
     clickOn(C, "[data-tlidle]", {});
     const ctl2 = el(C, "tlctl").innerHTML, tl2 = el(C, "tlbox").innerHTML;
-    has(ctl2, "隐藏空闲卡（16 张）", "展开后切换为隐藏按钮");
+    ok(!ctl2.includes("已隐藏 16 张空闲卡"), "展开后不再显示已隐藏提示");
     has(tl2, "srv-p2 卡 0", "展开后显示空闲卡");
     // 切回隐藏并按 beta 池筛选（beta 池仅 6 张卡 <= 12，不再触发隐藏空闲卡开关，只显示 beta 主机）
     clickOn(C, "[data-tlidle]", {});
@@ -1401,16 +1408,19 @@ module.exports = function register(ctx) {
     clean(h1, "#789/#832 单项目收起项目条");
     ok(!h1.includes('class="prow-share"'), "本人仅 1 个活跃项目时应自动收起项目份额对比条");
     ok(!h1.includes('class="my-cshare"'), "单人无竞争时不露出冗余的我的竞争期份额条");
-    has(h1, 'data-sch="wu" data-p="proj-a"', "收起份额条后仍保留权重胶囊与优先/暂停按钮");
+    has(h1, 'data-popmenu="proj-sched" data-id="proj-a"', "收起份额条后仍保留「调度 ▾」入口（权重/优先/暂停）");
     S1.sched.projects[0].w = 2;
     const h1w = run(C, "(() => { const old = D; D = __S1; const r = home(); D = old; return r; })()");
     ok(!h1w.includes('class="prow-share"'), "本人仅 1 个活跃项目时即使权重 ×2 也无需内部分配条");
+    has(h1w, "×2", "非默认权重仍作为行徽标显示");
 
-    // 5. 任务卡时间线一键折叠并按端形态记忆（宽屏默认展开）
-    has(h, 'data-hact="tl-toggle" aria-expanded="true"', "宽屏时间线应默认展开");
+    // 5. 任务卡时间线经「显示 ▾」一键折叠并按端形态记忆（宽屏默认展开）
+    const dispOpen = () => run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
+    has(h, 'data-popmenu="home-tasks-disp"', "任务卡顶栏应提供轻量「显示 ▾」菜单");
+    has(dispOpen(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "宽屏时间线应默认展开");
     ok(run(C, "!!TLH"), "宽屏展开态应构建 TLH");
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
-    has(el(C, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="false"', "点击收起时间线后应切换为折叠态");
+    has(dispOpen(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "点击收起时间线后应切换为折叠态");
     ok(run(C, "!TLH") && !el(C, "view").innerHTML.includes('id="tlbox"'), "折叠态不应渲染时间线 DOM 或构建 TLH");
     ok(run(C, 'ST.get(homePrefsKey("d")).tlOpen === false && ST.get("homeTlOpen", null) === null'), "宽屏时间线折叠态应持久化在唯一 homePrefsKey(d)，不写旧键");
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
@@ -1518,7 +1528,7 @@ module.exports = function register(ctx) {
     const vOps = el(C, "view").innerHTML;
     ok(vOps.indexOf('id="hmod-hosts"') < vOps.indexOf('id="hmod-projects"'), "全局运维预设应把主机概况前置到项目与调度之前");
     has(vOps, 'data-hcard="wall"', "全局运维预设应切为主机卡片模式");
-    has(vOps, 'data-hact="tl-toggle" aria-expanded="true"', "全局运维预设应展开时间线");
+    ok(run(C, "homeTlOpen() === true && !!TLH"), "全局运维预设应展开时间线");
     const savedOps = run(C, 'ST.get(homePrefsKey("d"))');
     ok(savedOps.v === 1 && savedOps.hostMode === "card" && savedOps.tlOpen === true && savedOps.order[1] === "hosts",
       "预设偏好应按 v:1 schema 存入桌面端键：" + JSON.stringify(savedOps));
@@ -1531,7 +1541,7 @@ module.exports = function register(ctx) {
     has(vMin, 'id="home-alerts"', "极简盯屏仍必须保留安全告警红框");
     has(vMin, 'id="home-svc-alert"', "OV 默认含 hostcheck 异常提醒，隐藏 svc 后必须自动露出看板服务异常提醒条");
     has(vMin, 'data-hact="svc-show"', "看板服务异常提醒条应附「显示看板服务」恢复按钮");
-    has(vMin, 'data-hact="tl-toggle" aria-expanded="false"', "极简盯屏应默认折叠时间线");
+    ok(run(C, "homeTlOpen() === false && !TLH"), "极简盯屏应默认折叠时间线");
 
     // 点「显示看板服务」一键取消隐藏，恢复显示 svc 卡且隐藏提醒条消失
     clickOn(C, "[data-hact]", {hact: "svc-show"});
@@ -1688,24 +1698,26 @@ module.exports = function register(ctx) {
     const C = accCtx(S, ADMIN_ME, "#/");
     page(C, "#/");
 
-    // 1. 组合一（默认两开）：时间线与运行/等待任务列表同时渲染，卡头带双快捷按钮
+    // 1. 组合一（默认两开）：时间线与运行/等待任务列表同时渲染，卡头「显示 ▾」收纳双开关
     ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true"), "默认偏好应同时开启 tlOpen 与 taskListOpen");
+    const dispM = () => run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
     const vBoth = el(C, "view").innerHTML;
     has(vBoth, 'id="hmod-tasks"', "两开态应渲染任务模块");
     has(vBoth, 'id="tlbox"', "两开态应渲染时间线绘图区");
-    has(vBoth, 'data-hact="tl-toggle" aria-expanded="true"', "两开态应展示收起时间线按钮");
-    has(vBoth, 'data-hact="tasklist-toggle" aria-expanded="true"', "两开态应展示收起列表按钮");
+    has(vBoth, 'data-popmenu="home-tasks-disp"', "两开态卡头应渲染「显示 ▾」菜单");
+    has(dispM(), 'class="pm-item on" role="menuitem" data-hact="tl-toggle"', "两开态显示菜单应勾选时间线");
+    has(dispM(), 'class="pm-item on" role="menuitem" data-hact="tasklist-toggle"', "两开态显示菜单应勾选列表");
     has(vBoth, 'data-job="', "两开态应渲染运行中任务表");
     has(vBoth, '<div class="sub">等待</div>', "两开态应渲染等待中任务表");
     ok(run(C, "!!TLH"), "两开态应构建 TLH");
 
-    // 2. 组合二（仅开时间线、关闭任务列表）：不渲染运行/等待表，保留时间线与卡头快捷按钮，且仅写入唯一 homePrefsKey
+    // 2. 组合二（仅开时间线、关闭任务列表）：不渲染运行/等待表，保留时间线与卡头「显示 ▾」菜单，且仅写入唯一 homePrefsKey
     clickOn(C, "[data-hact]", {hact: "tasklist-toggle"});
     const vTlOnly = el(C, "view").innerHTML;
     has(vTlOnly, 'id="hmod-tasks"', "仅时间线态应保留任务模块");
     has(vTlOnly, 'id="tlbox"', "仅时间线态应渲染时间线绘图区");
     ok(run(C, "!!TLH"), "仅时间线态应构建 TLH");
-    has(vTlOnly, 'data-hact="tasklist-toggle" aria-expanded="false"', "仅时间线态按钮应切换为展开列表");
+    has(dispM(), 'class="pm-item" role="menuitem" data-hact="tasklist-toggle"', "仅时间线态显示菜单应切为未勾选列表");
     ok(!vTlOnly.includes('data-job="') && !vTlOnly.includes('<div class="sub">等待</div>'),
       "关闭任务列表后不得渲染运行中或等待中任务表");
     ok(run(C, 'ST.get(homePrefsKey("d")).taskListOpen === false && ST.get(homePrefsKey("d")).tlOpen === true'),
@@ -1736,8 +1748,8 @@ module.exports = function register(ctx) {
     ok(!vListOnly.includes('id="tlbox"') && run(C, "!TLH"), "仅列表态必须跳过时间线 DOM 与 TLH");
     has(vListOnly, 'data-job="', "仅列表态应渲染运行中任务表");
     has(vListOnly, '<div class="sub">等待</div>', "仅列表态应渲染等待中任务表");
-    has(vListOnly, 'data-hact="tl-toggle" aria-expanded="false"', "仅列表态应展示展开时间线按钮");
-    has(vListOnly, 'data-hact="tasklist-toggle" aria-expanded="true"', "仅列表态应展示收起列表按钮");
+    has(dispM(), 'class="pm-item" role="menuitem" data-hact="tl-toggle"', "仅列表态显示菜单应为未勾选时间线");
+    has(dispM(), 'class="pm-item on" role="menuitem" data-hact="tasklist-toggle"', "仅列表态显示菜单应为勾选列表");
     has(el(C, "drwp").innerHTML, 'data-hcm="task-list" checked', "抽屉任务列表开关应同步为勾选");
 
     // 5. KPI 点击恢复：两子项全关时点运行/等待 KPI 应经唯一 homeCustomAct("vis") 自动恢复两项并重新渲染 #hmod-tasks
@@ -2088,5 +2100,34 @@ module.exports = function register(ctx) {
     has(xhostVis.usrBlock, "4卡 · 空0", "普通用户脱敏视角下他人 excl=host 也必须显示 4卡 · 空0");
     has(xhostVis.usrNow, "他人整机独占锁定", "普通用户主机详情抽屉应显示他人整机独占锁定且零泄名");
     ok(!xhostVis.usrNow.includes("xhost_1g"), "普通用户抽屉不得泄露他人整机独占任务名");
+  });
+
+  t("overview", "#1110 批 B 瘦身契约：任务卡顶栏合并问号与移出缩放、项目与调度常态收敛菜单/紧急态外露、项目算力去空占位", () => {
+    const S = clone(OV);
+    S.sched.projects[0].person = "ME"; S.sched.projects[1].person = "ME";
+    S.sched.projects[0].focus = {until: NOW + 3600, hosts: null};
+    S.sched.projects[1].focus = null; S.sched.projects[1].paused = null; S.sched.projects[1].w = 2;
+    const C = accCtx(S, ADMIN_ME, "#/");
+    const h = page(C, "#/"); clean(h, "#1110 总览瘦身");
+    // 1. tasksCard 顶栏无重复 ⓘ，缩放按钮不在 #tlbar 中而在 #tlkey 中
+    const tCard = h.slice(h.indexOf('id="hmod-tasks"'), h.indexOf('id="hmod-hosts"'));
+    ok(!tCard.includes('class="hi"'), "任务卡标题栏不应再出现重复 ⓘ 图标");
+    has(tCard, 'data-help="home_tl"', "任务卡标题栏保留单一 ? 微提示");
+    ok(!el(C, "tlbar").innerHTML.includes("data-tz="), "缩放按钮应撤出主顶栏 #tlbar");
+    has(el(C, "tlkey").innerHTML, 'class="seg tl-zoom"', "缩放按钮应留在 #tlkey 下方次级区");
+    // 2. projectsSchedCard：常态行收敛进调度菜单并显示非默认权重徽标；优先/暂停态外露 1 个紧急解除按钮
+    const pCard = run(C, "projectsSchedCard()");
+    ok(!pCard.includes('class="hi"'), "项目与调度标题栏不应再出现重复 ⓘ");
+    has(pCard, 'data-sch="uf" data-p="proj-a"', "优先中项目行尾应外露一键撤销优先按钮");
+    has(pCard, 'data-popmenu="proj-sched" data-id="proj-b"', "常态行应收敛为单一「调度 ▾」菜单");
+    ok(!pCard.includes('data-sch="f" data-p="proj-b"') && !pCard.includes('data-sch="p" data-p="proj-b"'), "常态行不应平铺优先/暂停按钮");
+    const wPop = run(C, '(() => { const old = POP; schedAct("wpop", "proj-b"); const s = projectsSchedCard(); POP = old; return s; })()');
+    has(wPop, 'data-sch="wu" data-p="proj-b"', "调度菜单打开权重浮窗应复用唯一 schedW 控件");
+    // 3. projComputeSec：无借用机且无在线临时实例时不输出两块空态长文字占位块
+    const S0 = clone(OV);
+    S0.hosts = S0.hosts.filter(x => !x.borrow && !x.ephemeral);
+    const C0 = accCtx(S0, ADMIN_ME, "#/p/proj-a/manage");
+    const comp0 = run(C0, "projComputeSec(D.projects[0])");
+    ok(!comp0.includes("当前没有借用中的组内主机") && !comp0.includes("当前没有在线的临时实例"), "无借用机与临时实例时应移除占空间的空态占位块");
   });
 };
