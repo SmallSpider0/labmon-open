@@ -3388,6 +3388,52 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         u_view = P.summary(snap_pool, who_bob, acc=acc_bob, pool_map=pm)
         self.assertEqual(u_view["pools"][0]["my_stat"]["deserved_active"], 4.0)
 
+    def test_derive_my_stat_stale_only_member_uses_active_flag(self):
+        """12 卡 3 人同权，2 人在线活跃、本人仅离线机 stale 等待时：active=False，deserved_active=4.0 而非 6.0；本人在线排队时 active=True 且不重复加权。"""
+        t_now = 1795134000.0
+        um = {u: {"role": "user", "fleet_person": u.title()} for u in ("amy", "bob", "carol")}
+        pm = {"p12": {"id": "p12", "host_id": "pool:p12", "label": "12卡池", "hosts": ["h1", "h2", "h_off"],
+                      "members": ["amy", "bob", "carol"], "member_weights": {}, "exclusive": False, "worker_home": "/data/w"}}
+        mk_on = lambda hid, runs, waits=(): {
+            "id": hid, "label": hid, "worker_up": True, "error": None,
+            "status": {
+                "t": t_now, "shared_scope": {"p12": None},
+                "info": {"gpus": [{"i": i, "uuid": f"{hid}-G{i}", "name": "GPU"} for i in range(6)]},
+                "running": runs, "waiting": list(waits), "todo": [], "plan": {"lanes": []},
+            },
+        }
+        h_off = {
+            "id": "h_off", "label": "h_off", "worker_up": False, "error": "SSH 超时",
+            "status": {
+                "t": t_now - 900, "shared_scope": {"p12": None},
+                "info": {"gpus": [{"i": 0, "uuid": "OFF-G0", "name": "GPU"}]},
+                "running": [], "todo": [], "plan": {"lanes": []},
+                "waiting": [{"project": "p-carol", "name": "carol_stale", "root": "/d/c", "queue": "q.txt", "gpu_n": 1, "code": "vram", "why": "显存不够"}],
+            },
+        }
+        owners = {"p-amy": "amy", "p-bob": "bob", "p-carol": "carol"}
+        all_h = [{"id": hid, "worker_home": "/data/w"} for hid in ("h1", "h2", "h_off")]
+        who_c = U.Ident("carol", "user", frozenset(), "session", "k-carol")
+        acc_c = U.Access(projects={"p-carol"}, allowed={"h1", "h2", "h_off"}, hosts={"h1", "h2", "h_off"})
+        with mock.patch.object(P.CF, "all_hosts", return_value=all_h), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+            h1 = mk_on("h1", [{"project": "p-amy", "name": "a1", "gpus": ["h1-G0"]}])
+            h2 = mk_on("h2", [{"project": "p-bob", "name": "b1", "gpus": ["h2-G0"]}])
+            snap1 = P.tick([h1, h2, h_off], [], t_now, pool_map=pm)
+            by_u1 = {r["user"]: r for r in snap1["pools"][0]["user_stats"]}
+            self.assertEqual((snap1["pools"][0]["active_w"], by_u1["carol"]["active"], by_u1["carol"]["queued"]), (2.0, False, 1))
+            ms1 = P.summary(snap1, who_c, acc=acc_c, pool_map=pm)["pools"][0]["my_stat"]
+            self.assertEqual((ms1["queued"], ms1["deserved_active"]), (1, 4.0))
+            # 本人在在线主机也有非 stale 排队时：active=True、active_w=3.0、分母不重复加权仍为 4.0
+            h2_live = mk_on("h2", [{"project": "p-bob", "name": "b1", "gpus": ["h2-G0"]}],
+                            waits=[{"project": "p-carol", "name": "carol_live", "shared": "p12", "root": "/d/c", "queue": "q2.txt", "gpu_n": 1, "pos": {"n": 1}}])
+            snap2 = P.tick([h1, h2_live, h_off], [], t_now, pool_map=pm)
+            by_u2 = {r["user"]: r for r in snap2["pools"][0]["user_stats"]}
+            self.assertEqual((snap2["pools"][0]["active_w"], by_u2["carol"]["active"], by_u2["carol"]["queued"]), (3.0, True, 2))
+            ms2 = P.summary(snap2, who_c, acc=acc_c, pool_map=pm)["pools"][0]["my_stat"]
+            self.assertEqual((ms2["queued"], ms2["deserved_active"]), (2, 4.0))
+
 
 if __name__ == "__main__":
     unittest.main()

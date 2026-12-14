@@ -57,6 +57,7 @@ export interface PoolUserStat {
   queued: number;
   weight: number;
   deserved: number;
+  active?: boolean;
   admin?: boolean;
 }
 

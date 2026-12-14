@@ -1421,6 +1421,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             "queued": 0,
             "weight": _norm_weight_num(w_val),
             "deserved": 0.0,
+            "active": False,
             "admin": bool(s.get("admin")),
         }
 
@@ -1438,6 +1439,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
                 "queued": 0,
                 "weight": _norm_weight_num(w_val),
                 "deserved": 0.0,
+                "active": False,
                 "admin": is_adm,
             }
             rows_by_user[u] = row
@@ -1523,7 +1525,9 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         g_val = rounded_gpus.get(u, 0.0)
         r["gpus"] = g_val
         r["deserved"] = round(pool_gpus * float(r["weight"]) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
-        if g_val > 0 or r["running"] > 0 or u in live_queued_users:
+        is_active = g_val > 0 or int(r["running"]) > 0 or u in live_queued_users
+        r["active"] = is_active
+        if is_active:
             active_w += float(r["weight"])
         out_rows.append(r)
     out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), -int(r["running"]), -float(r["weight"]), str(r["user"])))
@@ -1562,8 +1566,11 @@ def _derive_my_stat(p: dict, who_low: str) -> dict:
     deserved_all = round(pool_gpus * my_w / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
     aw_obj = p.get("active_w")
     aw = float(aw_obj) if isinstance(aw_obj, (int, float)) and not isinstance(aw_obj, bool) and aw_obj > 0 else 0.0
-    me_active = my_gpus > 0 or my_run > 0 or my_q > 0
-    eff_aw = aw if me_active else (aw + my_w)
+    if me_row is not None and "active" in me_row:
+        me_active = bool(me_row.get("active"))
+    else:
+        me_active = my_gpus > 0 or my_run > 0 or my_q > 0
+    eff_aw = (aw if aw > 0 else my_w) if me_active else (aw + my_w)
     if tot_w > 0 and eff_aw > tot_w:
         eff_aw = tot_w
     deserved_active = round(min(pool_gpus, pool_gpus * my_w / eff_aw), 1) if pool_gpus > 0 and eff_aw > 0 else 0.0

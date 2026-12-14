@@ -3653,7 +3653,13 @@ function registerGuiSimplificationA(ctx) {
     run(C1, 'SCH_EXP.clear(); render(false);');
     has(el(C1, "view").innerHTML, "展开 1 个项目 ▾", "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
 
-    // 6. 老快照缺失 user_stats / my_stat 时优雅降级不重复推导（P2 #12）
+    // 6. 老快照缺失 user_stats / my_stat 时优雅降级不重复推导（P2 #12）+ 离线 stale 排队（active=false）不误标欠用
+    const SStale = structuredClone(S);
+    SStale.pool.pools[0].user_stats[2] = {...SStale.pool.pools[0].user_stats[2], queued: 1, active: false};
+    const staleAdmHtml = page(accCtx(SStale, ADMIN_ME), "#/pool");
+    const carolRow = staleAdmHtml.split('<div class="pm-row">').find(s => s.includes(">Carol<")) || "";
+    ok(carolRow.includes('排 <b class="num">1</b>') && !carolRow.includes(">欠用</span>"),
+      "离线 stale 排队成员（active=false）可展示排队数但绝不得在竞争期误标欠用");
     const SOldA = structuredClone(S); delete SOldA.pool.pools[0].user_stats;
     has(page(accCtx(SOldA, ADMIN_ME), "#/pool"), "待下一轮采集刷新");
     const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat;

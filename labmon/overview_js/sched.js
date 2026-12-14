@@ -1314,16 +1314,22 @@ function poolAdminViewData(p) {
   const usedGpus = Math.max(0, totalGpus - freeGpus);
   const poolQueued = poolQueuedTotal(p);
   const hasStats = Array.isArray(p.user_stats);
-  const stats = hasStats ? p.user_stats.map(r => ({
-    user: String(r.user || ""),
-    name: String(r.name || r.user || "?"),
-    gpus: Math.max(0, Number(r.gpus || 0)),
-    running: Math.max(0, Number(r.running || 0)),
-    queued: Math.max(0, Number(r.queued || 0)),
-    weight: Number(r.weight) > 0 ? Number(r.weight) : 1,
-    deserved: Math.max(0, Number(r.deserved || 0)),
-    admin: !!r.admin,
-  })) : [];
+  const stats = hasStats ? p.user_stats.map(r => {
+    const gpus = Math.max(0, Number(r.gpus || 0));
+    const running = Math.max(0, Number(r.running || 0));
+    const queued = Math.max(0, Number(r.queued || 0));
+    return {
+      user: String(r.user || ""),
+      name: String(r.name || r.user || "?"),
+      gpus,
+      running,
+      queued,
+      weight: Number(r.weight) > 0 ? Number(r.weight) : 1,
+      deserved: Math.max(0, Number(r.deserved || 0)),
+      active: typeof r.active === "boolean" ? r.active : (gpus > 0 || running > 0 || queued > 0),
+      admin: !!r.admin,
+    };
+  }) : [];
   const memberGpus = Math.min(usedGpus, stats.reduce((a, r) => a + r.gpus, 0));
   const extGpus = Math.max(0, +(usedGpus - memberGpus).toFixed(2));
   return {hasStats, stats, totalGpus, freeGpus, schedFreeGpus, usedGpus, memberGpus, extGpus, poolQueued, contended: !!p.contended};
@@ -1401,9 +1407,9 @@ function poolMemberRankings(p, info) {
     return `<div class="pm-sec"><div class="pm-hd"><span class="sub" style="margin:0">成员实时用量</span></div><div class="pm-idle-note sm mut">— · 成员用量待下一轮采集刷新</div></div>`;
   }
   if (!stats.length) return "";
-  const isActive = r => r.gpus > 0 || r.running > 0 || r.queued > 0 || Math.abs(r.weight - 1) > 1e-6;
-  const active = stats.filter(isActive);
-  const idle = stats.filter(r => !isActive(r));
+  const showInList = r => r.active || r.queued > 0 || Math.abs(r.weight - 1) > 1e-6;
+  const active = stats.filter(showInList);
+  const idle = stats.filter(r => !showInList(r));
   const renderRow = (r, i) => {
     const bg = poolMemColor(r.name || r.user, i);
     const avIn = avatarInner(r.user || r.name);
@@ -1428,7 +1434,7 @@ function poolMemberRankings(p, info) {
     if (contended && r.deserved > 0) {
       if (r.gpus > r.deserved + 0.25) {
         devBadge = `<span class="badge b-warn pm-dev" ${tip("本池多人争卡期间，当前占卡高于竞争保底参考：不抢占在跑任务，新任务排队时优先让给低用成员")}>超用</span>`;
-      } else if (r.gpus < r.deserved - 0.25 && (r.queued > 0 || r.gpus > 0)) {
+      } else if (r.gpus < r.deserved - 0.25 && r.active) {
         devBadge = `<span class="badge b-ok pm-dev" ${tip("本池多人争卡期间，当前占卡低于竞争保底参考：有空卡时将优先获得放行")}>欠用</span>`;
       } else if (r.gpus > 0) {
         devBadge = `<span class="badge b-mute pm-dev" ${tip("本池多人争卡期间，当前占卡处于竞争保底参考附近")}>正常</span>`;
