@@ -1479,6 +1479,41 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         self.assertEqual(len(picked), 1)
         self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t_hi["id"], POOL_A))
 
+    def test_deferred_error_settlement_on_recheck_hit_and_recheck_error(self):
+        cfg = self._cfg(public_max=8, private_max=8)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        self._setup_four_pools_1gpu_free_2gpu_queued(pool_d_2gpu_free=True)
+        for pid in ("p-pub-a", "p-ex-3", "p-ex-4"):
+            self.plat.specs[pid][0]["queueNum"] = 0
+        b = FO.boot()
+        for pn, pid, pt in [("pool-c", "p-ex-3", 15166), ("pool-d", "p-ex-4", 15167)]:
+            b[f"tpl-{pid}"] = {"holder": "BOB", "job": "BOB", "pool": pn, "clone": _clone("BOB", pt, pid, gpus=2, spec=f"{pid}-2")}
+        save_json(F.state_file("boot.json"), b)
+        # 场景 1：高优 hi=[A(预算跳过), B(502报错)] + 低优 lo=[C(可用), D] → 补查 hi 的 A 命中，不因 B 提前记错增 rev 导致启动失败
+        t_hi, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "priority": 0}, account="boss", t=T0)
+        t_lo, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": "pool-c"}, {"pool": "pool-d"}], "gpus": 2, "priority": 50}, account="boss", t=T0 + 1)
+        self.plat.fail["/submitWork/getResourceSpecification/p-priv"] = "502 B"
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 400), pool_probed_at={POOL_A: T0 + 100}))
+        picked: list[dict] = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), notify_fn=lambda m, **kw: None, human=lambda: None, rng=random.Random(1))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t_hi["id"], POOL_A))
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_hi["id"])["status"], "running")
+
+        # 场景 2：高优 hi=[A(预算跳过，补查502报错), B(排队)] 带 err_count=1；低优 lo 命中 C → hi 必须如实记错 err_count=2 且 last_reason 更新为规格查询失败（绝不清零）
+        self.plat.fail.pop("/submitWork/getResourceSpecification/p-priv")
+        self.plat.fail["/submitWork/getResourceSpecification/p-pub-a"] = "502 A"
+        FG.update_task(t_hi["id"], lambda x: (x.update(status="waiting", attempt=None, err_count=1), FG.reset_unsubmitted_match(x)), now=T0 + 500)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 600), pool_probed_at={POOL_A: T0 + 400}, pool_cool={}))
+        picked.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 600, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), notify_fn=lambda m, **kw: None, human=lambda: None, rng=random.Random(2))
+        self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t_lo["id"], "pool-c"))
+        hi_after = next(x for x in FG.load_state()["tasks"] if x["id"] == t_hi["id"])
+        self.assertEqual(hi_after["err_count"], 2)
+        self.assertIn(f"第1档 {POOL_A} 规格查询失败", hi_after["last_reason"])
+        self.assertNotIn("本轮预算已满", hi_after["last_reason"])
+
 
 if __name__ == "__main__":
     import unittest
