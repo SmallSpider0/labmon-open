@@ -366,14 +366,27 @@ function removeStoppedPop(x, where = "drw") {
 }
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
+// 与后端 fleetops._is_submit_hard_tripped 同源的硬熔断判定（唯一实现，#1102）：
+// 优先使用后端下发的 hard_tripped；离线或旧快照缺该字段时按同一保守口径判定（含缺 submit_sent 的旧格式 ok=false）。
+const RECOVER_HARD_PHASES = new Set(["submitting", "submitted", "uncertain", "restoring", "succeeded"]);
+function isRecoverHardTripped(tr) {
+  if (!tr || typeof tr !== "object") return false;
+  if (typeof tr.hard_tripped === "boolean") return tr.hard_tripped;
+  if (tr.submit_sent === true) return true;
+  if (RECOVER_HARD_PHASES.has(tr.phase)) return true;
+  if (tr.ok == null && tr.submit_sent !== false) return true;
+  if (!Object.prototype.hasOwnProperty.call(tr, "submit_sent") && tr.ok === false) return true;
+  return false;
+}
 function autoRecoverStatusText(x) {
   if (!x) return "";
   const rec = fops().auto_recover || {}, id = x.id, now = D.generated || 0;
   const rt = rec.retry?.[id], tr = rec.tried?.[id], cd = rec.cooldown?.[id];
-  const skipped = !!skipRecoverInfo(x);
-  // 已手动设「不自动拉起」，或平台已停且全局未开自动拉起时，不再展示过期提交前失败/退避/冷却提示；仅保留已明确发提交待人工核实的硬熔断提醒（#1102）
+  const skipped = !!skipRecoverInfo(x), hardTripped = isRecoverHardTripped(tr);
+  // 已手动设「不自动拉起」，或平台已停且全局未开自动拉起时，隐藏过期提交前失败/退避/冷却提示；
+  // 严格保留与后端 _is_submit_hard_tripped 同口径的硬熔断提醒（含旧格式缺 submit_sent 的 ok=false 记录，#1102）
   if (skipped || (x.platform_stopped && !rec.enabled)) {
-    if (tr && tr.submit_sent === true) {
+    if (hardTripped) {
       if (tr.ok === false) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
       if (tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
     }
@@ -385,10 +398,10 @@ function autoRecoverStatusText(x) {
     return `提交前检查暂未成功，第 ${rt.attempts || 1}/3 次退避重试${nextTxt}`;
   }
   if (tr && tr.ok === false) {
-    if (tr.submit_sent) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+    if (hardTripped) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
     return `自动拉起已停止：${tr.err || "需人工核对"}`;
   }
-  if (tr && tr.submit_sent && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
+  if (tr && hardTripped && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
   if (cd && cd.until > now && cd.reason && (x.down || x.platform_fault)) {
     const left = Math.max(1, Math.round((cd.until - now) / 60));
     return `${cd.reason}（约 ${left} 分钟后复检）`;

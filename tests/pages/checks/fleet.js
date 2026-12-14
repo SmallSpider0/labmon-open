@@ -1834,25 +1834,30 @@ module.exports = function register(ctx) {
     ok(!page(PUB, "#/hosts/scm").includes("rmstopped-pick"), "无 ops 许可管理员不得看到「移除登记」");
     ok(!drw(PUB, "#/hosts/scm/srv/srv-i").includes("rmstopped-pick"), "无 ops 许可管理员抽屉不得看到「移除登记」");
 
-    // 5. 自动拉起过期报错清理：手动 skip 或「平台已停且未开自动拉起」隐藏旧提交前失败，仅保留真 submit_sent 硬熔断
+    // 5. 自动拉起过期报错清理：手动 skip 或「平台已停且未开自动拉起」隐藏提交前失败，
+    // 但与后端 _is_submit_hard_tripped 同源的硬熔断（含 submit_sent=true 与缺 submit_sent 的旧格式 ok=false）必须保留提醒
     const OV_AR = structuredClone(OV);
     OV_AR.fleet.ops.auto_recover = {
       enabled: false, down_min: 3, cool_min: 30,
-      skip: {"srv-e": {by: "boss", t: NOW}},
+      skip: {"srv-e": {by: "boss", t: NOW}, "srv-d": {by: "boss", t: NOW}, "srv-g": {by: "boss", t: NOW}},
       tried: {
-        "srv-e": {ok: false, submit_sent: false, err: "平台作业列表截断"},
-        "srv-i": {ok: false, err: "旧格式公用池已占满"},
-        "srv-d": {ok: false, submit_sent: true, phase: "uncertain", err: "轮询超时"},
+        "srv-e": {ok: false, submit_sent: false, hard_tripped: false, err: "平台作业列表截断"},
+        "srv-i": {ok: false, submit_sent: false, hard_tripped: false, err: "公用池已占满"},
+        "srv-d": {ok: false, submit_sent: true, hard_tripped: true, phase: "uncertain", err: "轮询超时"},
+        "srv-g": {ok: false, err: "旧格式未确认故障"},
         "srv-h": {ok: false, submit_sent: false, err: "活跃失败需提醒"},
       },
       retry: {"srv-e": {kind: "pool_full", pool_attempts: 2, next_at: NOW + 120}},
       cooldown: {"srv-e": {until: NOW + 300, reason: "冷却中"}},
     };
-    OV_AR.fleet.ops.auto_recover.skip["srv-d"] = {by: "boss", t: NOW};
     const AR = accCtx(OV_AR, ADMIN_ME, "#/hosts/scm");
-    ok(run(AR, 'autoRecoverStatusText(srvById("srv-e")) === ""'), "手动不自动拉起应隐藏过期提交前失败与候补提示");
-    ok(run(AR, 'autoRecoverStatusText(srvById("srv-i")) === ""'), "平台已停且未开自动拉起应隐藏旧报错");
+    ok(run(AR, 'autoRecoverStatusText(srvById("srv-e")) === ""'), "手动不自动拉起应隐藏提交前失败与候补提示");
+    ok(run(AR, 'autoRecoverStatusText(srvById("srv-i")) === ""'), "平台已停且未开自动拉起应隐藏提交前失败提示");
     has(run(AR, 'autoRecoverStatusText(srvById("srv-d"))'), "已硬熔断阻止重复开机", "真 submit_sent 硬熔断在 skip 下仍应提醒");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-g"))'), "已硬熔断阻止重复开机", "旧格式缺 submit_sent 的 ok=false 在 skip 下应按保守硬熔断提醒");
+    // 平台已停 + 未开自动拉起 + 旧格式缺 submit_sent 的 ok=false 也应保留硬熔断提醒
+    run(AR, 'D.fleet.ops.auto_recover.tried["srv-i"] = {ok: false, err: "旧格式未确认"};');
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-i"))'), "已硬熔断阻止重复开机", "平台已停且遇旧格式缺 submit_sent 的 ok=false 应保留硬熔断提醒");
     has(run(AR, 'autoRecoverStatusText(srvById("srv-h"))'), "自动拉起已停止：活跃失败需提醒", "未 skip 的活跃失败仍应展示");
   });
 

@@ -13,6 +13,7 @@ from . import caps as CAP
 from . import disk as DK
 from . import fleet as F
 from . import fleetboot as FB
+from . import fleetgrab as FG
 from . import fleetops as FO
 from . import lease as LS
 from . import users as U
@@ -165,6 +166,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     t = time.time() if t is None else t
     sts, busy, accs = F._load_state(), FO.busy(), F.accs()
     boots, plat = FO.boot(), FO.platform_state()
+    grab_state = FG.load_state(strict=False)
     hf = hosts_file()
     raw_toml = _read_toml(hf) if hf.exists() else {}
     hosts_raw = [dict(h) for h in (raw_toml.get("hosts") or []) if isinstance(h, dict)]
@@ -215,7 +217,8 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         plat_stopped = FO.is_platform_stopped(s["id"], state=state_val, down=down_val, since=since_val, fault=fault, plat=plat, boots=boots)
         removable = bool(plat_stopped and not FO.drop_pending(boots.get(s["id"]))
                          and FO.can_remove_stopped(s, raw_toml=raw_toml, raw_hosts=hosts_raw,
-                                                   fleet_sts=sts, hosts_by_id=snap, plat=plat, boots=boots)[0])
+                                                   fleet_sts=sts, hosts_by_id=snap, plat=plat, boots=boots,
+                                                   grab_state=grab_state)[0])
         servers.append({**({"platform_fault": fault} if fault else {}),
                         **({"platform_stopped": True} if plat_stopped else {}),
                         **({"can_remove": True} if removable else {}),

@@ -16,6 +16,7 @@ from labmon import borrow as B  # noqa: E402
 from labmon import config as C  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import fleetboot as FB  # noqa: E402
+from labmon import fleetgrab as FG  # noqa: E402
 from labmon import fleetops as FO  # noqa: E402
 from labmon import fleetview as FV  # noqa: E402
 from labmon import lease as LS  # noqa: E402
@@ -271,6 +272,59 @@ hosts = ["srv-stop2"]
         self.assertTrue(ar2["tried"]["srv-stop2"]["submit_sent"])
         self.assertNotIn("srv-stop2", ar2["retry"])
         self.assertNotIn("srv-stop2", ar2["cooldown"])
+
+    def test_remove_stopped_mutex_platform_slot_op_json_and_active_grab(self):
+        _seed_stopped("srv-stop1", "BOB", "jid-stop1")
+        with mock.patch.object(C, "remove_fleet_server", wraps=C.remove_fleet_server) as rm_spy:
+            # 1) _platform_slot 被占用时立即拒绝且不删登记
+            with FO._platform_slot() as claimed:
+                self.assertTrue(claimed)
+                with self.assertRaises(FO.TransientBusyError):
+                    FO.remove_stopped_server("srv-stop1", t=NOW)
+            # 2) op.json 存在活跃操作时在锁内拦截且不删登记
+            save_json(F.state_file("op.json"), {"active": True, "kind": "recover", "pid": 999999, "ids": ["srv-stop1"]})
+            with mock.patch.object(FO, "_live", return_value=True):
+                with self.assertRaisesRegex(P.PlatformError, "正在做平台操作"):
+                    FO.remove_stopped_server("srv-stop1", t=NOW)
+            save_json(F.state_file("op.json"), {})
+            # 3) 存在活跃或待善后自动抢卡任务时，fleetview 与 remove_stopped_server 均拦截
+            save_json(F.state_file(FG.STATE_FILE), {"tasks": [{"id": "g-1", "sid": "srv-stop1", "status": "running"}]})
+            fv = FV.view(hosts=[], t=NOW, cfg=F.conf())
+            by_id = {x["id"]: x for x in fv["servers"]}
+            self.assertFalse(by_id["srv-stop1"].get("can_remove"))
+            with self.assertRaisesRegex(P.PlatformError, "自动抢卡任务"):
+                FO.remove_stopped_server("srv-stop1", t=NOW)
+            rm_spy.assert_not_called()
+        # 4) 执行移除期间 op.json 原子占位，结束后完整恢复原 op.json 回执
+        save_json(F.state_file(FG.STATE_FILE), {"tasks": []})
+        prev_receipt = {"kind": "sync", "active": False, "what": "核对完成"}
+        save_json(F.state_file("op.json"), prev_receipt)
+        seen_active = []
+        orig_rm = C.remove_fleet_server
+        def _spy_rm(sid):
+            seen_active.append(load_json(F.state_file("op.json"), {}).get("active"))
+            return orig_rm(sid)
+        with mock.patch.object(C, "remove_fleet_server", side_effect=_spy_rm):
+            FO.remove_stopped_server("srv-stop1", t=NOW)
+        self.assertEqual(seen_active, [True])
+        self.assertEqual(load_json(F.state_file("op.json"), {}), prev_receipt)
+
+    def test_view_marks_legacy_tried_without_submit_sent_as_hard_tripped(self):
+        _seed_stopped("srv-stop1", "BOB", "jid-stop1")
+        _seed_stopped("srv-stop2", "CAROL", "jid-stop2")
+        save_json(F.state_file("auto_recover.json"), {
+            "skip": {},
+            "tried": {
+                "srv-stop1": {"since": round(NOW - 3600), "ok": False, "err": "旧格式故障"},
+                "srv-stop2": {"since": round(NOW - 3600), "ok": False, "submit_sent": False, "err": "列表截断"},
+            },
+        })
+        v0 = FO.view(F.conf(), t=NOW)
+        self.assertIs(v0["auto_recover"]["tried"]["srv-stop1"]["hard_tripped"], True)
+        self.assertIs(v0["auto_recover"]["tried"]["srv-stop2"]["hard_tripped"], False)
+        v1 = FO.set_skip_recover("srv-stop1", True, account="boss", t=NOW)
+        self.assertIn("srv-stop1", v1["auto_recover"]["tried"])
+        self.assertIs(v1["auto_recover"]["tried"]["srv-stop1"]["hard_tripped"], True)
 
 
 class RemoveStoppedHttpRouteTest(MediumTest):
