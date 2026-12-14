@@ -806,7 +806,14 @@ def put_config(pid: str, text: str, files: ProjectFiles | None = None, base: str
         return cast("PushResult", dict(_store(pid, text, files, cfg, owner, by), archived=gone))
 
 
-def set_config(pid: str, changes: dict, check_owner: _Check | None = None) -> list[str]:
+def set_config(
+    pid: str,
+    changes: dict,
+    check_owner: _Check | None = None,
+    *,
+    project_color: str | None = None,
+    total_groups: int | None = None,
+) -> list[str]:
     """页面上改看板上这份配置（config.set_project）：与推在同一把锁里，谁也不盖掉谁；推的一方随后按版本对不上处理。"""
     # 和删账号同序：先主机配置锁，再项目登记锁。
     with HOSTS_LOCK, _reg_locked():
@@ -814,7 +821,10 @@ def set_config(pid: str, changes: dict, check_owner: _Check | None = None) -> li
             check_owner()
         if not cfg_file(pid).is_file():
             raise ConfigError(f"看板上没有项目 {pid}")
-        return set_project(cfg_file(pid), changes)
+        pcol = project_color
+        if pcol is None:
+            pcol = (snapshot().get("colors") or {}).get(pid) or load_json(state_dir() / "colors.json", {}).get(pid)
+        return set_project(cfg_file(pid), changes, project_color=pcol, total_groups=total_groups)
 
 
 def archive_block(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, t: float | None = None) -> str | None:

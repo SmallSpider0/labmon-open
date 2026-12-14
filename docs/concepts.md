@@ -173,7 +173,7 @@
 | 164 | 全卡利用率归零检测 | `fleet.parse`（`zero`）、`fleet.analyze`（`zero_cards`）、`fleet_guard.sh`（`gpu_zero`） |
 | 165 | 组内 GPU 负载归类与按路径归人 | `fleet.classify`、`fleet.mark_keepalive`、`disk.whose`（复用 `disk.owner_of`） |
 | 166 | 进程脚本解析、ka.sh 保活归属与借前核对 | `worker.pure.script_arg`（worker `script_of` / `ka_owned` 与 `fleet._abs_script` 共用）、`ka.sh` `ka_procs`、`fleet_probe.sh` `script_abs`、`fleet_guard.sh` `kacheck`、`borrow._ka_miss` |
-| 167 | 固定配色分配 | `config.pick_color` |
+| 167 | 固定配色分配与项目主色 | `config.PALETTE`、`config.validate_project_color`、`config.is_legacy_gray`、`config.pick_color`、`config.effective_project_color`、`config.group_count`、`config.effective_group_color`、`overview._sync_project_colors`；页面 `projectColorDot`（common.js） |
 | 168 | 页面渲染、数据注入与带哈希静态资源表 | `collect.render_page`（`_inline_template`）、`collect.static_assets`、`collect.write_page`、`collect.fill` / `fill_raw` |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，与第 214 条 `expiryOf`/`expiryHtml` 共用） |
 | 170 | 悬停提示与项目页 KPI 详情抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind`（common.js）；`KPI_MAP` / `openKpi` / `closeKpi` / `placeKpiModal` / `renderKpiModal`（page.js） |
@@ -249,6 +249,7 @@
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `vram_card_peak` 均摊回退（`worker/sched.py` `_peak_val`/`peak_rows` 回退 `vram_peak / max(1, len(gpus))`）：旧行滑出 30 天窗口后于 2027-01-10 后可删。
 - 2026-12-23 前端 `common.js:hostHoldSummary` 对缺 `status.room.hold_summary` 的旧/离线快照做只读脱敏规约兜底：旧静态快照滚出后于 2026-12-23 后可删。
 - 2027-03-01 历史未写 `platform_kind` 的旧升格入池 `hosts.toml` 兼容识别（`config._host_fleet_match_kind` 在未归还时按同 `(ssh, port)` 关联，`config.host_platform` 反查 `hosts.toml`）：存量已升格条目均补齐 `platform_kind = "scm"` 且同 `id` 后可删。
+- 2027-06-01 历史 8 色调色板中性灰 `#888780` 自动迁出兼容（`config.LEGACY_GRAY_COLOR` / `is_legacy_gray`、`pick_color` 与 `overview._sync_project_colors` 旧灰重分分支）：存量 `colors.json` 全部迁出旧灰并滚过冷备保留期后于 2027-06-01 后可删。
 
 ## 各概念的口径
 
@@ -420,7 +421,7 @@
 164. **全卡利用率归零检测**：要求每张卡至少两条明确零样本才判空转（缺失或少卡不算），远端开保活前再经 `gpu_zero` 复核。
 165. **组内 GPU 负载归类与按路径归人**：GPU 负载仅分保活与实验两类；按路径归人复用 `disk.owner_of` 与默认公共目录，绝不把公共目录误归个人。
 166. **进程脚本解析、ka.sh 保活归属与借前核对**：相对路径按进程 cwd 还原并解符号链接后核对 `AGRI_KA_DIR/AGRI_KA_SCRIPT`；worker、探针与 `ka.sh` 规则一致，借用前经 `kacheck` 严格核对。
-167. **固定配色分配**：项目、计划项与共享盘成员按稳定哈希经 `config.pick_color` 分配固定配色。
+167. **固定配色分配与项目主色**：12 色纯彩调色板（中性灰保留给他人占用/外部任务）；`config.validate_project_color` 校验 `monitor.toml` 顶层可选 `color`（须为 `#RRGGBB` 且 RGB 极差 ≥ 28，拒绝低饱和中性灰）；`config.pick_color` 自动迁出历史旧灰并在满额时按活跃项目已用色频次避撞色；`config.effective_project_color` / `group_count` / `effective_group_color` 统一求值项目主色与单组未显式配色继承色，供 `collect`、`serve.Overview.cfg_info` 与 `config.set_project` 共用（避免继承态与配置编辑脱节）；双页顶栏圆点统一走 `projectColorDot`（common.js）。
 168. **页面渲染、数据注入与带哈希静态资源表**：模板按 `/*__CSS__*/` 与 `/*__JS:<路径>__*/` 装配（HTTP 走外链带哈希静态表，离线导出单文件内联），注入 `DATA`/`ME` 时将 `<` 转义为 `\u003c`。`labmon/types/*.d.ts` 仅作类型声明与检查，不参与渲染与版本指纹计算。
 169. **页面租期文字与剩余时间格式化**：按页面当前时间统一算剩余秒数、24h 临期/已过状态与配色文本，与第 214 条 `expiryOf`/`expiryHtml` 共用。
 170. **悬停提示与项目页 KPI 详情抽屉**：悬停框支持纵向滚动；触屏轻点 `[data-tip]` 切为固定可滚动/可复制模式（`#tip.pin`），点外或 Esc 关闭。项目页顶部 KPI 卡片点击打开结构化详情抽屉 `#kpi-modal`（宽屏右侧、窄屏底部），锁定背景并管理焦点循环。

@@ -1,0 +1,172 @@
+"""时间线 12 色纯彩调色板、旧灰迁移、活跃防撞色与项目主色衔接单测。"""
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+
+from labmon import collect as C
+from labmon import config as K
+from labmon import overview as O
+from labmon import projects as PJ
+from labmon.serve import Overview, Project, Server
+from labmon.state import save_json, state_dir
+from tests import fixtures
+from tests.sizes import MediumTest, SmallTest
+
+
+class TestColors(SmallTest):
+    def test_palette_12_pure_colors_and_no_gray(self) -> None:
+        self.assertEqual(len(K.PALETTE), 12)
+        self.assertEqual(
+            K.PALETTE[:7],
+            ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922"],
+        )
+        self.assertNotIn(K.LEGACY_GRAY_COLOR, [c.upper() for c in K.PALETTE])
+        self.assertEqual(len({c.upper() for c in K.PALETTE}), 12)
+        for col in K.PALETTE:
+            self.assertEqual(K.validate_project_color(col), col.upper())
+
+    def test_validate_project_color_valid_and_reject_gray(self) -> None:
+        self.assertEqual(K.validate_project_color("#1d9e75"), "#1D9E75")
+        self.assertEqual(K.validate_project_color("  #2563eb "), "#2563EB")
+        for bad in ("", "red", "#fff", "#12345g", 123):
+            with self.assertRaises(K.ConfigError):
+                K.validate_project_color(bad)
+        for gray in ("#888780", "#808080", "#7a807d", "#909a95", "#222524"):
+            with self.assertRaises(K.ConfigError) as cm:
+                K.validate_project_color(gray)
+            self.assertIn("中性灰", str(cm.exception))
+
+    def test_pick_color_migrates_legacy_gray_and_avoids_active_collision(self) -> None:
+        colors = {"p_old": "#888780", "p_low": "#888780".lower(), "p_keep": "#1D9E75"}
+        c1 = K.pick_color(colors, "p_old")
+        self.assertNotEqual(c1.upper(), K.LEGACY_GRAY_COLOR)
+        self.assertEqual(colors["p_keep"], "#1D9E75")
+        c2 = K.pick_color(colors, "p_low")
+        self.assertNotEqual(c2.upper(), K.LEGACY_GRAY_COLOR)
+        self.assertNotEqual(c1, c2)
+        # 12 色全部被历史项目用过时，优先挑活跃集合中出现次数最少的色（同次数按 PALETTE 顺序）
+        hist = {f"h{i}": c for i, c in enumerate(K.PALETTE)}
+        active_list = list(K.PALETTE[:3]) + [K.PALETTE[0]]
+        picked = K.pick_color(hist, "p_new", active=active_list)
+        self.assertEqual(picked, K.PALETTE[3])
+        # 支持 Mapping 计数入参：除第 5 色计数为 0 外其余均 ≥ 1
+        counts = {c: 2 for c in K.PALETTE}
+        counts[K.PALETTE[5]] = 0
+        self.assertEqual(K.pick_color(hist, "p_map", active=counts), K.PALETTE[5])
+
+    def test_overview_sync_project_colors_custom_and_migrate(self) -> None:
+        colors = {f"arch{i}": c for i, c in enumerate(K.PALETTE)}
+        colors["p_gray"] = "#888780"
+        colors["arch_gray"] = "#888780"
+        projects = [
+            {"id": "p_custom", "color": "#E05A6D"},
+            {"id": "p_gray", "color": None},
+            {"id": "p_new", "color": None},
+        ]
+        active_ids = O._sync_project_colors(colors, projects)
+        self.assertEqual(active_ids, ["p_custom", "p_gray", "p_new"])
+        self.assertEqual(colors["p_custom"], "#E05A6D")
+        self.assertNotEqual(colors["p_gray"].upper(), K.LEGACY_GRAY_COLOR)
+        self.assertNotEqual(colors["arch_gray"].upper(), K.LEGACY_GRAY_COLOR)
+        # 三个活跃项目互不撞色
+        self.assertEqual(len({colors["p_custom"], colors["p_gray"], colors["p_new"]}), 3)
+
+    def test_collect_project_color_and_single_group_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "monitor.toml"
+            # 顶层中性灰应被 load 拦截
+            with self.assertRaises(K.ConfigError):
+                K.load(p, text='id = "demo"\ncolor = "#888780"\n')
+            # 单显式组未写 color → 沿用项目主色
+            cfg1 = K.load(p, text='id = "demo"\ncolor = "#0F9D9A"\n[[groups]]\nid = "g1"\nprefix = "g1_"\n')
+            snap1 = C.build(cfg1, {}, Path(td) / "out1", glob_snap={"colors": {"demo": "#378ADD"}})
+            self.assertEqual(snap1["project_color"], "#0F9D9A")
+            self.assertEqual(snap1["groups"][0]["color"], "#0F9D9A")
+            # 单显式组显式写了 color → 保留组色
+            cfg2 = K.load(p, text='id = "demo"\ncolor = "#0F9D9A"\n[[groups]]\nid = "g1"\nprefix = "g1_"\ncolor = "#D85A30"\n')
+            snap2 = C.build(cfg2, {}, Path(td) / "out2", glob_snap={})
+            self.assertEqual(snap2["groups"][0]["color"], "#D85A30")
+            # 未写顶层 color 时回退 glob_snap["colors"][pid]，且单自动组沿用项目主色
+            cfg3 = K.load(p, text='id = "demo"\n')
+            snap3 = {"jobs": [{"id": "a_1", "group": "a_", "status": "done"}], "groups": [], "project_color": "#2563EB"}
+            C._groups(cfg3, snap3, {}, {})
+            self.assertEqual(snap3["groups"][0]["color"], "#2563EB")
+            # 多组实验各自保留各自组色
+            cfg4 = K.load(p, text='id = "demo"\ncolor = "#0F9D9A"\n[[groups]]\nid = "g1"\nprefix = "g1_"\n[[groups]]\nid = "g2"\nprefix = "g2_"\n')
+            snap4 = C.build(cfg4, {}, Path(td) / "out4", glob_snap={})
+            self.assertEqual([g["color"] for g in snap4["groups"]], [K.PALETTE[0], K.PALETTE[1]])
+
+    def test_single_group_inherited_color_synced_and_explicit_purple(self) -> None:
+        fixtures.isolated(self, lan="on")
+        p = PJ.cfg_file("demo")
+        p.parent.mkdir(parents=True)
+        p.write_text('id = "demo"\ntitle = "示例"\ncolor = "#378ADD"\n[[groups]]\nid = "g1"\nlabel = "主实验"\nprefix = "g1_"\n', encoding="utf-8")
+        proj = Project("demo")
+        snap = C.build(proj.cfg, {}, p.parent / "out", glob_snap={})
+        info = Overview.cfg_info(proj, snap=snap, glob={})
+        self.assertEqual(snap["groups"][0]["color"], "#378ADD")
+        self.assertEqual(info["groups"][0]["color"], "#378ADD")
+        # 存在自动组共存（共 2 组）时，cfg_info 与快照一致不继承主色
+        snap_two = {**snap, "groups": [snap["groups"][0], {"id": "auto_", "label": "auto_*", "color": "#1D9E75", "auto": True}]}
+        self.assertEqual(Overview.cfg_info(proj, snap=snap_two, glob={})["groups"][0]["color"], K.PALETTE[0])
+        # 修改无关字段或提交与继承色相同的颜色时，不会把继承色误写入 monitor.toml
+        self.assertEqual(K.set_project(p, {"title": "新标题", "groups": [{"id": "g1", "label": "核心实验"}]}), ["标题 示例 → 新标题", "计划项 g1 改名 主实验 → 核心实验"])
+        self.assertNotIn('color = "#378ADD"\n\n', p.read_text(encoding="utf-8"))
+        self.assertTrue(K.load(p)["groups"][0].get("_color_default"))
+        self.assertEqual(K.set_project(p, {"groups": [{"id": "g1", "label": "核心实验", "color": "#378add"}]}), [])
+        self.assertTrue(K.load(p)["groups"][0].get("_color_default"))
+        # 显式改为默认紫 #7F77DD 时必须写入 monitor.toml，重读后不再回退继承主色
+        said = K.set_project(p, {"groups": [{"id": "g1", "label": "核心实验", "color": K.PALETTE[0]}]})
+        self.assertEqual(said, [f"计划项 核心实验 换色 #378ADD → {K.PALETTE[0]}"])
+        self.assertIn(f'color = "{K.PALETTE[0]}"', p.read_text(encoding="utf-8"))
+        proj._reload()
+        self.assertFalse(proj.cfg["groups"][0].get("_color_default"))
+        snap_after = C.build(proj.cfg, {}, p.parent / "out", glob_snap={})
+        self.assertEqual(snap_after["groups"][0]["color"], K.PALETTE[0])
+        self.assertEqual(Overview.cfg_info(proj, snap=snap_after, glob={})["groups"][0]["color"], K.PALETTE[0])
+
+    def test_set_project_compat_multi_group_and_auto_coexist(self) -> None:
+        fixtures.isolated(self, lan="on")
+        p = PJ.cfg_file("demo2")
+        p.parent.mkdir(parents=True)
+        # 1 个显式组 + 另有 1 个自动组（total_groups=2）时，该组当前色为 PALETTE[0]，可显式改成项目主色 #378ADD
+        p.write_text('id = "demo2"\ncolor = "#378ADD"\n[[groups]]\nid = "g1"\nlabel = "主实验"\nprefix = "g1_"\n', encoding="utf-8")
+        said = K.set_project(p, {"groups": [{"id": "g1", "label": "主实验", "color": "#378ADD"}]}, total_groups=2)
+        self.assertEqual(said, [f"计划项 主实验 换色 {K.PALETTE[0]} → #378ADD"])
+        self.assertFalse(K.load(p)["groups"][0].get("_color_default"))
+        # 单组且项目主色本身就是 #7F77DD 时，提交 #7F77DD 保持无改动、不误固化
+        p.write_text(f'id = "demo2"\ncolor = "{K.PALETTE[0]}"\n[[groups]]\nid = "g1"\nlabel = "主实验"\nprefix = "g1_"\n', encoding="utf-8")
+        self.assertEqual(K.set_project(p, {"groups": [{"id": "g1", "label": "主实验", "color": K.PALETTE[0]}]}), [])
+        self.assertTrue(K.load(p)["groups"][0].get("_color_default"))
+
+
+class TestColorsRoute(MediumTest):
+    def test_route_inherits_global_color_and_overrides_default_purple(self) -> None:
+        fixtures.isolated(self, lan="on")
+        p = PJ.cfg_file("pc_col")
+        p.parent.mkdir(parents=True)
+        p.write_text('id = "pc_col"\ntitle = "单组实验"\n[[groups]]\nid = "g1"\nlabel = "主实验"\nprefix = "g1_"\n', encoding="utf-8")
+        save_json(state_dir() / "snapshot.json", {"colors": {"pc_col": "#378ADD"}})
+        proj = Project("pc_col")
+        srv = Server(("127.0.0.1", 0), [proj])
+        fixtures.login(self)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        post = lambda b: json.loads(urllib.request.urlopen(fixtures.post_req(f"{base}/project/config", json.dumps(b).encode())).read())  # noqa: E731
+        try:
+            self.assertEqual(srv.overview.cfg_info(proj)["groups"][0]["color"], "#378ADD")
+            self.assertEqual(post({"project": "pc_col", "set": {"title": "改标题"}})["msg"], "改了 pc_col 的 monitor.toml：标题 单组实验 → 改标题")
+            self.assertTrue(K.load(p)["groups"][0].get("_color_default"))
+            res = post({"project": "pc_col", "set": {"groups": [{"id": "g1", "label": "主实验", "color": K.PALETTE[0]}]}})
+            self.assertIn(f"计划项 主实验 换色 #378ADD → {K.PALETTE[0]}", res["msg"])
+            self.assertIn(f'color = "{K.PALETTE[0]}"', p.read_text(encoding="utf-8"))
+            self.assertEqual(srv.overview.cfg_info(proj)["groups"][0]["color"], K.PALETTE[0])
+            snap = C.build(proj.cfg, {}, p.parent / "out", glob_snap={"colors": {"pc_col": "#378ADD"}})
+            self.assertEqual(snap["groups"][0]["color"], K.PALETTE[0])
+        finally:
+            srv.shutdown()
+            srv.server_close()

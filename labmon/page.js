@@ -53,7 +53,7 @@ const laneState = l => ({
   gone: () => "队列进程不在，排队任务没有预计时间",
   done: () => "已跑完"})[laneKind(l)]();
 let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));
-const gcolor = id => GROUPS[id]?.color || "#888780";
+const gcolor = id => GROUPS[id]?.color || D.project_color || "#7F77DD";
 const badge = (t, c) => `<span class="badge ${c}">${esc(t)}</span>`;
 let JOBS_BY_LANE = new Map(), ATT_BY_LANE = new Map();
 const byLane = xs => {
@@ -249,7 +249,7 @@ const runFrac = j => { const a = jobT0(j), e = jobT1(j); return a != null && e >
 // 各类任务的 实际/估时（worker 的 duration 给的依据；依据里没写比值的补上）
 const ratioText = x => `${x.cls}：${x.src}${x.src.includes("×") ? "" : `，约 ×${f1(x.k, 2)}`}`;
 // 多主机/多卡调色板（唯一实现，#259）：GPU、显存、CPU 与单机资源小图共用
-const CC = ["var(--accent)", "#1D9E75", "#D85A30", "#7F77DD", "#D4537E", "#BA7517", "#639922", "#888780"];
+const CC = ["var(--accent)", "#1D9E75", "#D85A30", "#7F77DD", "#D4537E", "#BA7517", "#639922", "#0F9D9A"];
 // 按 host 预建历史索引（#259）：初始化与 setData 时重建，消除重复全表扫描 D.history
 let HIST_MAP = new Map();
 function rebuildHist(d) {
@@ -450,7 +450,7 @@ function topline() {
   const hosts = hostParts.length ? hostParts.join(" ")
     : `<span class="nw mut" ${tip("当前项目可用算力范围内暂无活跃主机，可在「管理 → 主机与队列 → 可用算力」配置")}>暂无可用主机</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
-  const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 全局调度</a>' : ""}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
+  const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 全局调度</a>' : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
   const actions = LIVE ? `<div class="project-actions">${canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>立即采集</button>` : ""}
     <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a></div>` : "";
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${tsNear(NOW)} 更新${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;

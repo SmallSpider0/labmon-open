@@ -1519,7 +1519,7 @@ function drawTimeline() {
     items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"), expiryLegend()]});
   const lg = document.getElementById("tllegend");
   const lgh = [...used].map(p => p === "__other__"
-    ? `<span class="nw"><span class="dot" style="background:var(--faint)"></span> 他人占用</span>`
+    ? `<span class="nw tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))} 他人占用</span>`
     : projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
   if (lg && lg._tlh !== lgh) lg.innerHTML = lg._tlh = lgh;
 }

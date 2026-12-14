@@ -446,9 +446,10 @@ function cfgDiff(o, v) {
   for (const k of ["title", "interval", "refresh", "hide_done_hours", "auto_groups"]) if (String(v[k]).trim() !== String(o[k])) set[k] = typeof v[k] === "string" ? v[k].trim() : v[k];
   for (const k in v.alerts) if (String(v.alerts[k]).trim() !== o.alerts[k]) al[k] = v.alerts[k].trim();
   if (Object.keys(al).length) set.alerts = al;
-  const gs = g => g.map(x => [x.id, x.label.trim(), x.color].join("\u0000")).join("\u0001"), oc = Object.fromEntries(o.groups.map(x => [x.id, x.color]));
+  const normC = s => String(s || "").toLowerCase();
+  const gs = g => g.map(x => [x.id, x.label.trim(), normC(x.color)].join("\u0000")).join("\u0001"), oc = Object.fromEntries(o.groups.map(x => [x.id, normC(x.color)]));
   if (gs(v.groups) !== gs(o.groups)) set.groups = v.groups.slice(0, cfgKeep(o.groups, v.groups)).map(x => x.auto ? {id: x.id, label: x.label.trim(), color: x.color, auto: true}
-    : {id: x.id, label: x.label.trim(), ...(x.color !== oc[x.id] ? {color: x.color} : {})});
+    : {id: x.id, label: x.label.trim(), ...(normC(x.color) !== oc[x.id] ? {color: x.color} : {})});
   const ms = m => m.map(x => [x.date.trim(), x.label.trim()].join("\u0000")).join("\u0001");
   if (ms(v.markers) !== ms(o.markers)) set.markers = v.markers.map(x => ({date: x.date.trim(), label: x.label.trim()}));
   return set;

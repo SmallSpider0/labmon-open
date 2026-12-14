@@ -240,7 +240,34 @@ module.exports = function register(ctx) {
     // 保存后快照里已是写明的（cfg.groups 有了、项目快照还标 auto）：不重复列
     run(O, `CFE = Object.create(null); D.projects[0].cfg.groups.push({id: "zz_", label: "zz_", color: "#123123"})`);
     ok(run(O, `cfgDraft(D.projects[0].cfg, D.projects[0]).groups.map(g => g.id + (g.auto ? "*" : "")).join(",")`) === "E1,abl,zz_,ext_*,new_*", run(O, `cfgDraft(D.projects[0].cfg, D.projects[0]).groups.map(g => g.id).join(",")`));
-    run(O, `D.projects[0].cfg.groups.pop(); D.projects[0].groups = D.projects[0].groups.filter(g => !["zz_", "new_"].includes(g.id)); CFE = Object.create(null)`);
+    run(O, `CFE = Object.create(null); D.projects[0].cfg.groups.pop(); D.projects[0].groups = D.projects[0].groups.filter(g => !["zz_", "new_"].includes(g.id))`);
+  });
+  t("manage", "项目配置（#1091）：单组继承项目主色时抽屉色一致，选回同色不脏，改回默认紫 #7f77dd 正确识别并提交", () => {
+    const G0 = run(O, "JSON.stringify(D.projects[0].cfg.groups)");
+    const PG0 = run(O, "JSON.stringify(D.projects[0].groups)");
+    try {
+      run(O, `CFE = Object.create(null); CFMSG = null;
+        D.projects[0].cfg.groups = [{id: "E1", label: "主实验", color: "#378ADD"}];
+        D.projects[0].groups = [{id: "E1", label: "主实验", color: "#378ADD", auto: false, total: 3, done: 1, failed: 0, running: 1, queued: 1}]`);
+      const sc = cfSec(drw(O, "#/p/proj-a/manage"));
+      has(sc, 'type="color" data-cf="gc:0" data-p="proj-a" value="#378ADD"', "管理抽屉单组取色框应展示继承的项目主色");
+      // 选回小写同色不算改动，只改标题也不携带 groups
+      cfIn(O, "gc:0", "#378add", "proj-a", "change");
+      ok(!run(O, '"proj-a" in CFE'), "大小写同色回选不应产生脏草稿");
+      cfIn(O, "title", "只改标题不固化组色");
+      run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; cfgAct("save", "proj-a")`);
+      ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["project/config", {project: "proj-a", set: {title: "只改标题不固化组色"}}]]), run(O, "JSON.stringify(SF)"));
+      // 显式改选默认紫 #7f77dd：cfgDiff 必须检测到变更并在 set.groups 中带 color
+      run(O, "CFE = Object.create(null)");
+      cfIn(O, "gc:0", "#7f77dd", "proj-a", "change");
+      run(O, `cfgAct("diff", "proj-a")`);
+      const df = cfSec(drw(O, "#/p/proj-a/manage"));
+      has(df, '- color = &quot;#378ADD&quot;'); has(df, '+ color = &quot;#7f77dd&quot;');
+      run(O, `SF = []; cfgAct("save", "proj-a")`);
+      ok(JSON.stringify(run(O, "SF[0][1].set")) === JSON.stringify({groups: [{id: "E1", label: "主实验", color: "#7f77dd"}]}), JSON.stringify(run(O, "SF")));
+    } finally {
+      run(O, `CFE = Object.create(null); D.projects[0].cfg.groups = ${G0}; D.projects[0].groups = ${PG0}`);
+    }
   });
   t("manage", "项目配置（#133）：当场校验改了的项（说法与范围同 config），出错的行标红、不能保存；服务端按 field 报的标到那一行；撤销；保存只交改过的项（Codex 审查 #128）", () => {
     run(O, "CFE = Object.create(null); CFMSG = null");

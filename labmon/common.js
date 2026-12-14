@@ -1702,6 +1702,8 @@ function tlBind(box) {
 }
 const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>
+  <pattern id="hatch-run" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+  <rect width="6" height="6" fill="var(--muted)" fill-opacity=".22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.4" stroke-opacity=".75"/></pattern>
   <pattern id="hatchw" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--warn)" fill-opacity=".12"/><line x1="0" y1="0" x2="0" y2="5" stroke="var(--warn)" stroke-width="2" stroke-opacity=".6"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
 // c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
@@ -1842,10 +1844,27 @@ function tlShow(box, rows, o = {}) {
   return seen;
 }
 const tlSw = (svg, w = 22) => `<svg width="${w}" height="12" viewBox="0 0 ${w} 12">${svg}</svg>`;     // 图例里的小样例
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed；hold 占位或匿名池预计画斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
-function jobBar(st, hold, x, y, w, h, c, frac, a = "") {
+// 项目顶栏主色圆点（总览嵌入顶栏与项目独立页顶栏共用，#1091）：统一安全颜色校验/转义、提示文字与无障碍属性
+function projectColorDot(color) {
+  const c = typeof color === "string" ? color.trim() : "";
+  if (!c) return "";
+  const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
+  return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip("项目主色（与总览一致）")} aria-hidden="true"></span>` : "";
+}
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed；hold 占位任务画斜纹；other 他人占用/匿名任务全状态统一中性灰斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
+function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
+  if (other) {
+    if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".10"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>
+      <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-opacity=".72" stroke-width="1.3" ${a}/>`;
+    if (st === "queued" || st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".06"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="var(--muted)" stroke-opacity=".75" stroke-width="1" stroke-dasharray="3 2" ${a}/>`;
+    return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="var(--muted)" stroke-opacity=".55" stroke-width="1" ${a}/>`;
+  }
   if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".28"/>
     <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>
     <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="1.3" ${a}/>`;
@@ -2013,9 +2032,9 @@ function occBars(items, y, h, c, o) {
     const isOther = !!(x.other || !x.p);
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
     if (c.vwin(x.t0, x.t1)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
-    let r = jobBar(st, isPoolPlan && isOther, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
-      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)));
-    if (w > 56 && th >= 11.5) r += `<text x="${xa + 4}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - 8, o.pre ? o.pre(x) : true))}</text>`;
+    let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
+      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), isOther);
+    if (w > 56 && th >= 11.5) r += `<text x="${xa + 4}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!isOther && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - 8, o.pre ? o.pre(x) : true))}</text>`;
     return r;
   };
   let s = "";

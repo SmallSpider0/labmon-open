@@ -633,4 +633,44 @@ module.exports = function register(ctx) {
        "普通用户视角绝不能泄露他人匿名 stuck 原因");
     ok(!/NaN|undefined|null/.test(viewHtml + svg + stuck), "普通用户视图不应出现 NaN/undefined/null");
   });
+  t("timeline", "他人占用全状态中性灰斜纹隔离、图例斜纹样例与项目主色圆点", () => {
+    const D0 = clone(J("overview_pool_timeline_user.json"));
+    const now = D0.generated;
+    const h = D0.hosts.find(x => (D0.occ?.[x.id] || []).length) || D0.hosts[0];
+    D0.occ[h.id] = [
+      {p: null, other: true, n: null, st: "done", g: [0], t0: now - 7200, t1: now - 4200},
+      {p: null, other: true, n: null, st: "run", g: [0], t0: now - 3600, t1: now + 3600},
+      {p: null, other: true, n: null, st: "plan", g: [0], t0: now + 3800, t1: now + 7200},
+      {p: null, other: true, n: null, st: "plan", pool_plan: true, g: [0], t0: now + 7400, t1: now + 10800},
+    ];
+    const C = ovCtx(D0, RR, "#/");
+    run(C, 'ME = {name: "amy", role: "user"}; render(true); drawTimeline()');
+    const svg = el(C, "tlbox").innerHTML;
+    const leg = el(C, "tllegend").innerHTML;
+    has(svg, 'fill="url(#hatch)"', "他人占用已完成/排队/池预计应使用中性灰斜纹");
+    has(svg, 'fill="url(#hatch-run)"', "他人占用运行中已跑进度段应使用稍深灰斜纹");
+    has(svg, 'stroke-dasharray="3 2"', "他人占用排队/池预计应带虚线边框");
+    ok(!svg.includes('fill:#fff">他人占用'), "他人占用条文字应使用 var(--fg) 而非 #fff");
+    has(leg, "tl-oth-leg", "时间线图例他人占用应使用斜纹小样例容器");
+    has(leg, 'fill="url(#hatch)"', "时间线图例他人占用应复用灰斜纹样例而非实心圆点");
+    // 项目页独立标题与 othersRow：展示项目主色圆点且他人占用走统一灰斜纹
+    const PD = clone(J("project.json"));
+    const P = pjCtx(PD, {events: [], colors: {}, occ: {[PD.hosts[0].id]: [
+      {p: null, other: true, n: null, st: "done", g: [0], t0: PD.generated - 5400, t1: PD.generated - 1800},
+      {p: null, other: true, n: null, st: "run", g: [0], t0: PD.generated - 1200, t1: PD.generated + 2400},
+    ]}});
+    run(P, "render(true); drawTimeline()");
+    has(el(P, "app").innerHTML, "pcol-dot", "项目页标题旁应展示项目主色圆点");
+    has(el(P, "tlbox").innerHTML, 'fill="url(#hatch-run)"', "项目页 othersRow 运行中他人占用应使用灰斜纹进度段");
+    ok(!el(P, "tlbox").innerHTML.includes('fill:#fff">他人占用'), "项目页 othersRow 他人占用文字应使用 var(--fg)");
+    // 双页共用 projectColorDot：总览嵌入顶栏与项目独立页顶栏一致，非法色值安全过滤
+    const C2 = ovCtx(D0, RR, "#/p/" + D0.projects[0].id);
+    run(C2, "render(true)");
+    const dotFromOv = run(C2, `projectColorDot(D.colors[${JSON.stringify(D0.projects[0].id)}])`);
+    const dotFromPj = run(P, `projectColorDot(${JSON.stringify(D0.colors[D0.projects[0].id])})`);
+    ok(dotFromOv && dotFromOv === dotFromPj, "双页 projectColorDot 输出应完全一致");
+    has(el(C2, "top").innerHTML, dotFromOv, "总览嵌入项目顶栏应复用 projectColorDot");
+    ok(run(P, 'projectColorDot("red;background:url(x)")') === "", "非法 CSS 注入色值应被 projectColorDot 过滤");
+    ok(run(P, 'projectColorDot("\\"><script>alert(1)</script>")') === "", "XSS 载荷应被 projectColorDot 过滤");
+  });
 };

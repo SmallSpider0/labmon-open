@@ -120,203 +120,242 @@ def _accounts(U, who: str):
     return U.ident({"Cookie": f"{U.COOKIE}={raw['public' if who == 'public' else name]}"}), entry
 
 
+def _preview_ext_hosts(ident) -> list[dict]:
+    """构造离线预览 /api/hosts.json 的示例独立主机元数据（#481、#775）。"""
+    ext_demo = [
+        {"id": "pub-fixed", "label": "实验室公共 4090", "standalone": True, "transport": "agent",
+         "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "shared_count": 2,
+         "users": ["amy", "bob"] if ident.role == "admin" else [],
+         "user_activity": {"amy": {"running": 1, "queued": 2, "queues": 1}} if ident.role == "admin" else None,
+         "data_root": "/data/labmon", "cpu_quota": 16, "mem_quota_gb": 64, "vram_quota_gb": 24},
+        {"id": "amy-mac", "label": "Amy 的 Mac Studio", "standalone": True, "transport": "agent",
+         "platform_kind": "none", "share": "private", "owner": "amy", "host_kind": "owner_shared", "shared_count": 1,
+         "users": ["amy", "bob"] if ident.name == "amy" else [],
+         "user_activity": {"bob": {"running": 1, "queued": 1, "queues": 1}} if ident.name == "amy" else None,
+         "data_root": "~/.local/share/labmon/work", "cpu_quota": 10, "mps_vram_gb": 48},
+        {"id": "boss-box", "label": "Boss 的私有机", "standalone": True, "transport": "ssh",
+         "ssh": "boss@192.0.2.88", "platform_kind": "none", "share": "private", "owner": "boss",
+         "host_kind": "personal", "shared_count": 0, "users": ["boss"] if ident.name == "boss" else [],
+         "data_root": "~/.local/share/labmon/work", "ssh_key_mode": "managed", "ssh_key_fp": "SHA256:demo"},
+    ]
+    if ident.name == "amy":
+        return [x for x in ext_demo if x["id"] in ("pub-fixed", "amy-mac")]
+    if ident.name == "carol":
+        return []
+    return ext_demo
+
+
+def _preview_pool_options(kind: str, snap: dict, listing: dict) -> dict:
+    """构造内网管理员离线预览 /api/pools/options.json 的假数据（#240）。"""
+    p_list = (snap.get("pool") or {}).get("pools") or []
+    return {
+        "pools": [{"id": p["id"], "host_id": p["host_id"], "label": p["label"],
+                   "hosts": [h["id"] for h in p.get("hosts") or []], "members": list(p.get("members") or []),
+                   "member_weights": dict(p.get("member_weights") or {}),
+                   "exclusive": bool(p.get("exclusive")), "worker_home": "/root/data1/labmon",
+                   "user_root_prefix": "/root/data1/{user}",
+                   "lists": (p.get("queue") or {}).get("lists", 0)} for p in p_list],
+        "hosts": [
+            {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "gpu_names": ["NVIDIA RTX A6000", "NVIDIA RTX A6000"], "returned": False,
+             "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
+             "pool_id": p_list[0]["id"] if p_list else None, "pool_label": p_list[0]["label"] if p_list else None,
+             "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
+            {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA L40", "NVIDIA L40"], "returned": False,
+             "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
+             "pool_id": None, "pool_label": None,
+             "from_fleet": True, "fleet_holder": "OWNER", "can_demote": True, "demote_why": ""},
+            {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100"] * 4, "returned": False,
+             "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
+             "pool_id": None, "pool_label": None,
+             "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
+            {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "gpus": 1, "gpu_names": ["NVIDIA GeForce RTX 4090"], "returned": False,
+             "standalone": True, "borrow": False, "share_host": True, "eligible": False, "why": "独立主机不共享集群 worker_home，不可入池",
+             "pool_id": None, "pool_label": None,
+             "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
+        ] if kind != "multigpu" else [
+            {
+                "id": h["id"], "label": h.get("label") or h["id"], "worker_home": "/root/data1/labmon",
+                "gpus": len(((h.get("status") or {}).get("info") or {}).get("gpus") or []),
+                "gpu_names": [g.get("name") or "" for g in (((h.get("status") or {}).get("info") or {}).get("gpus") or []) if g.get("name")],
+                "returned": False, "standalone": False, "borrow": bool(h.get("borrow")),
+                "share_host": True, "eligible": not bool(h.get("borrow")),
+                "why": "借用主机不可入池" if h.get("borrow") else "",
+                "pool_id": h.get("pool_id"), "pool_label": h.get("pool_label"),
+                "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": "",
+            }
+            for h in (snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
+        ],
+        "fleet_servers": [
+            {"id": "srv-d", "label": "srv-d", "holder": "OWNER", "pool": "pool-public",
+             "state": "monitor_only", "status": "仅监控",
+             "why": "仅监控，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）", "can_manage": True, "can_promote": True},
+            {"id": "srv-e", "label": "srv-e", "holder": "PERSON2", "pool": "pool-public",
+             "state": "borrowed", "status": "借用中",
+             "why": "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）", "can_manage": False, "can_promote": False},
+        ],
+        "users": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") != "admin"],
+        "admins": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") == "admin"],
+        "error": None,
+    }
+
+
+def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
+    """按登录身份裁剪快照并写出 /api/*、/fleet/*.json 与 /login.html，返回 (snap, me, acc)。"""
+    from labmon import config as CF, fleet as F, push as P, users as U
+    from unittest.mock import patch
+
+    ident, entry = who
+    hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
+             {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"},
+             {"id": "srv-old2", "label": "旧主机", "ssh": "root@192.0.2.3", "port": 15157, "returned": True}]
+    if kind == "multigpu":
+        hosts = [
+            {"id": h["id"], "label": h.get("label") or h["id"], "ssh": f"root@192.0.2.{10 + idx}", "port": 15200 + idx,
+             "worker_home": "/root/data1/labmon", **({"users": ["amy"]} if h["id"] != "brw2-a" else {})}
+            for idx, h in enumerate(snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
+        ]
+    snap_pools = (snap.get("pool") or {}).get("pools") or []
+    pm_mock = {
+        p["id"]: {
+            "id": p["id"], "host_id": p["host_id"], "label": p["label"],
+            "hosts": [h["id"] for h in p.get("hosts") or []],
+            "active_hosts": [h["id"] for h in p.get("hosts") or [] if not h.get("returned")],
+            "members": list(p.get("members") or []),
+            "member_weights": dict(p.get("member_weights") or {}),
+            "exclusive": bool(p.get("exclusive")),
+            "worker_home": "/root/data1/labmon",
+        }
+        for p in snap_pools if isinstance(p, dict) and p.get("id")
+    }
+    with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
+        acc = U.access(ident, snap) if ident.role != "admin" else None
+        snap, me = U.view(ident, snap, acc), U.me(ident, entry)
+        listing = U.listing(directory=True) if ident.role == "admin" else None
+        if listing is not None:
+            listing["board"] = {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": True}
+    cats = P.event_cats(admin=ident.role == "admin")
+    if ident.name == "amy":
+        sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
+                "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
+                            {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
+                            {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
+        st = P.allow_session({"push": "bark", "server": "https://api.day.app", "key": "abc", "mute": [], "session": sess}, None)
+        push_obj = {"set": True, "kind": "bark", "target": "Bark · abc…xyz", "mute": [], "cats": cats,
+                    "session": sess, "session_status": st}
+    else:
+        st = P.allow_session(None, None)
+        push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
+    me.update(commit="a1b2c3d000000000000000000000000000000000", push=push_obj)
+    if ident.role != "admin" and isinstance(snap.get("fleet"), dict):
+        # 普通用户预览：为本人持有的服务器写假曲线，抽屉内图表可直接渲染不报 404（#211）
+        fdir = out / "fleet"
+        fdir.mkdir(exist_ok=True)
+        for s in (snap["fleet"].get("servers") or []) + (snap["fleet"].get("mine") or []):
+            (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False), encoding="utf-8")
+    (out / "api").mkdir(exist_ok=True)
+    (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
+    # 外部主机候选人列表与示例独立主机元数据（#481、#775，供离线预览 #/hosts/custom、#/ext/new、#/ext/share/<id> 零 404 渲染）
+    (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
+    (out / "api" / "hosts" / "external" / "candidates.json").write_text(
+        json.dumps(U.share_candidates(), ensure_ascii=False), encoding="utf-8")
+    (out / "api" / "hosts.json").write_text(json.dumps({"hosts": _preview_ext_hosts(ident), "pools": [], "missing": False}, ensure_ascii=False), encoding="utf-8")
+    av_dir = out / "api" / "avatar"
+    av_dir.mkdir(exist_ok=True)
+    for av_name in set(((snap.get("avatars") or {}).get("users") or {})) | {"boss", "amy", "bob", "carol"}:
+        got = U.read_avatar(av_name, viewer=ident)
+        if got:
+            (av_dir / f"{av_name}.png").write_bytes(got[0])
+    (out / "api" / "ephemeral").mkdir(exist_ok=True)
+    eph_usage = snap.get("ephemeral_usage") or {
+        "days": 7, "since": int(snap["generated"] - 6 * 86400), "until": int(snap["generated"]),
+        "total_gpu_hours": 0.0, "total_cu": 0.0, "unrated_hours": 0.0,
+        "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "total_hours": 0.0, "daily": [], "specs": [],
+    }
+    (out / "api" / "ephemeral" / "usage.json").write_text(json.dumps(eph_usage, ensure_ascii=False), encoding="utf-8")
+    if listing:
+        people = (snap.get("fleet") or {}).get("ops", {}).get("people", {})
+        registered = {**F.registered_people(), **people}
+        with patch.object(F, "registered_people", return_value=registered):
+            listing["person_choices"] = U.free_people({u["name"]: {"fleet_person": u["fleet_person"]} for u in listing["users"]})
+            listing["people"] = sorted(registered)
+        (out / "api" / "users.json").write_text(json.dumps(listing, ensure_ascii=False), encoding="utf-8")
+        if entry == "lan":
+            # 仅内网管理员离线预览提供 /api/pools/options 假数据，验证新建/编辑抽屉交互且零 404（#240）
+            (out / "api" / "pools").mkdir(parents=True, exist_ok=True)
+            (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
+    (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
+                                                                 "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
+    return snap, me, acc
+
+
+def _write_fleet_people(out: Path, snap: dict) -> None:
+    """为管理员或未鉴权预览写出组内人员详情 /fleet/person/*.json。"""
+    from labmon import fleetview as FV
+    from labmon.platform import NAME_RE
+
+    fleet = snap.get("fleet") or {}
+    people = set(fleet.get("ops", {}).get("people", {})) | {h["holder"] for h in fleet.get("holders", [])}
+    if not people:
+        return
+    details = out / "fleet" / "person"
+    details.mkdir(parents=True, exist_ok=True)
+    for n in people:
+        if NAME_RE.fullmatch(n):
+            (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
+
+
+def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None) -> list[str]:
+    """渲染各项目页 HTML、snapshot.json 与 events.json，返回项目 id 列表。"""
+    from labmon import users as U
+
+    ids = []
+    colors = snap.get("colors") or {}
+    for p in snap.get("projects") or []:
+        d = out / "p" / p["id"]
+        d.mkdir(parents=True, exist_ok=True)
+        ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
+        if not ps.get("project_color") and colors.get(p["id"]):
+            ps["project_color"] = colors[p["id"]]
+        C.write_page("page.html", ps, d / "index.html", title=ps["title"])
+        fill(d / "index.html")
+        (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
+        ev_data = ev()
+        if own_projs is not None:
+            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs)}
+        (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+        ids.append(p["id"])
+    return ids
+
+
 def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     """渲染到 out，返回项目 id。who：(Ident, 入口)，给了就照看板服务填 ME、给普通用户换成 users.view 的快照，另写 /api/me、/api/users 与登录页。"""
     from labmon import collect as C
     from pages import snapshots as S
+
     ov, pj, rec, ev = (getattr(S, n) for n in KINDS[kind])
     snap = ov()
     out.mkdir(parents=True, exist_ok=True)
-    me = None
+    me, acc = None, None
     if who:
-        from labmon import config as CF, fleet as F, users as U
-        ident, entry = who
-        from unittest.mock import patch
-        hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
-                 {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"},
-                 {"id": "srv-old2", "label": "旧主机", "ssh": "root@192.0.2.3", "port": 15157, "returned": True}]
-        if kind == "multigpu":
-            hosts = [
-                {"id": h["id"], "label": h.get("label") or h["id"], "ssh": f"root@192.0.2.{10 + idx}", "port": 15200 + idx,
-                 "worker_home": "/root/data1/labmon", **({"users": ["amy"]} if h["id"] != "brw2-a" else {})}
-                for idx, h in enumerate(snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
-            ]
-        snap_pools = (snap.get("pool") or {}).get("pools") or []
-        pm_mock = {
-            p["id"]: {
-                "id": p["id"], "host_id": p["host_id"], "label": p["label"],
-                "hosts": [h["id"] for h in p.get("hosts") or []],
-                "active_hosts": [h["id"] for h in p.get("hosts") or [] if not h.get("returned")],
-                "members": list(p.get("members") or []),
-                "member_weights": dict(p.get("member_weights") or {}),
-                "exclusive": bool(p.get("exclusive")),
-                "worker_home": "/root/data1/labmon",
-            }
-            for p in snap_pools if isinstance(p, dict) and p.get("id")
-        }
-        with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
-            acc = U.access(ident, snap) if ident.role != "admin" else None
-            snap, me = U.view(ident, snap, acc), U.me(ident, entry)
-            listing = U.listing(directory=True) if ident.role == "admin" else None
-            if listing is not None:
-                listing["board"] = {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": True}
-        from labmon import push as P
-        cats = P.event_cats(admin=ident.role == "admin")
-        if ident.name == "amy":
-            sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                    "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
-                                {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
-                                {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
-            st = P.allow_session({"push": "bark", "server": "https://api.day.app", "key": "abc", "mute": [], "session": sess}, None)
-            push_obj = {"set": True, "kind": "bark", "target": "Bark · abc…xyz", "mute": [], "cats": cats,
-                        "session": sess, "session_status": st}
-        else:
-            st = P.allow_session(None, None)
-            push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
-        me.update(commit="a1b2c3d000000000000000000000000000000000", push=push_obj)
-        if ident.role != "admin" and isinstance(snap.get("fleet"), dict):
-            # 普通用户预览：为本人持有的服务器写假曲线，抽屉内图表可直接渲染不报 404（#211）
-            fdir = out / "fleet"
-            fdir.mkdir(exist_ok=True)
-            for s in (snap["fleet"].get("servers") or []) + (snap["fleet"].get("mine") or []):
-                (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False), encoding="utf-8")
-        (out / "api").mkdir(exist_ok=True)
-        (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
-        # 外部主机候选人列表与示例独立主机元数据（#481、#775，供离线预览 #/hosts/custom、#/ext/new、#/ext/share/<id> 零 404 渲染）
-        (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
-        (out / "api" / "hosts" / "external" / "candidates.json").write_text(
-            json.dumps(U.share_candidates(), ensure_ascii=False), encoding="utf-8")
-        ext_demo = [
-            {"id": "pub-fixed", "label": "实验室公共 4090", "standalone": True, "transport": "agent",
-             "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "shared_count": 2,
-             "users": ["amy", "bob"] if ident.role == "admin" else [],
-             "user_activity": {"amy": {"running": 1, "queued": 2, "queues": 1}} if ident.role == "admin" else None,
-             "data_root": "/data/labmon", "cpu_quota": 16, "mem_quota_gb": 64, "vram_quota_gb": 24},
-            {"id": "amy-mac", "label": "Amy 的 Mac Studio", "standalone": True, "transport": "agent",
-             "platform_kind": "none", "share": "private", "owner": "amy", "host_kind": "owner_shared", "shared_count": 1,
-             "users": ["amy", "bob"] if ident.name == "amy" else [],
-             "user_activity": {"bob": {"running": 1, "queued": 1, "queues": 1}} if ident.name == "amy" else None,
-             "data_root": "~/.local/share/labmon/work", "cpu_quota": 10, "mps_vram_gb": 48},
-            {"id": "boss-box", "label": "Boss 的私有机", "standalone": True, "transport": "ssh",
-             "ssh": "boss@192.0.2.88", "platform_kind": "none", "share": "private", "owner": "boss",
-             "host_kind": "personal", "shared_count": 0, "users": ["boss"] if ident.name == "boss" else [],
-             "data_root": "~/.local/share/labmon/work", "ssh_key_mode": "managed", "ssh_key_fp": "SHA256:demo"},
-        ]
-        if ident.name == "amy":
-            ext_demo = [x for x in ext_demo if x["id"] in ("pub-fixed", "amy-mac")]
-        elif ident.name == "carol":
-            ext_demo = []
-        (out / "api" / "hosts.json").write_text(json.dumps({"hosts": ext_demo, "pools": [], "missing": False}, ensure_ascii=False), encoding="utf-8")
-        av_dir = out / "api" / "avatar"
-        av_dir.mkdir(exist_ok=True)
-        for av_name in set(((snap.get("avatars") or {}).get("users") or {})) | {"boss", "amy", "bob", "carol"}:
-            got = U.read_avatar(av_name, viewer=ident)
-            if got:
-                (av_dir / f"{av_name}.png").write_bytes(got[0])
-        (out / "api" / "ephemeral").mkdir(exist_ok=True)
-        eph_usage = snap.get("ephemeral_usage") or {
-            "days": 7, "since": int(snap["generated"] - 6 * 86400), "until": int(snap["generated"]),
-            "total_gpu_hours": 0.0, "total_cu": 0.0, "unrated_hours": 0.0,
-            "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "total_hours": 0.0, "daily": [], "specs": [],
-        }
-        (out / "api" / "ephemeral" / "usage.json").write_text(json.dumps(eph_usage, ensure_ascii=False), encoding="utf-8")
-        if listing:
-            people = (snap.get("fleet") or {}).get("ops", {}).get("people", {})
-            registered = {**F.registered_people(), **people}
-            with patch.object(F, "registered_people", return_value=registered):
-                listing["person_choices"] = U.free_people({u["name"]: {"fleet_person": u["fleet_person"]} for u in listing["users"]})
-                listing["people"] = sorted(registered)
-            (out / "api" / "users.json").write_text(json.dumps(listing, ensure_ascii=False), encoding="utf-8")
-            if entry == "lan":
-                # 仅内网管理员离线预览提供 /api/pools/options 假数据，验证新建/编辑抽屉交互且零 404（#240）
-                p_list = (snap.get("pool") or {}).get("pools") or []
-                pool_opts = {
-                    "pools": [{"id": p["id"], "host_id": p["host_id"], "label": p["label"],
-                               "hosts": [h["id"] for h in p.get("hosts") or []], "members": list(p.get("members") or []),
-                               "member_weights": dict(p.get("member_weights") or {}),
-                               "exclusive": bool(p.get("exclusive")), "worker_home": "/root/data1/labmon",
-                               "user_root_prefix": "/root/data1/{user}",
-                               "lists": (p.get("queue") or {}).get("lists", 0)} for p in p_list],
-                    "hosts": [
-                        {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "gpu_names": ["NVIDIA RTX A6000", "NVIDIA RTX A6000"], "returned": False,
-                         "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
-                         "pool_id": p_list[0]["id"] if p_list else None, "pool_label": p_list[0]["label"] if p_list else None,
-                         "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA L40", "NVIDIA L40"], "returned": False,
-                         "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
-                         "pool_id": None, "pool_label": None,
-                         "from_fleet": True, "fleet_holder": "OWNER", "can_demote": True, "demote_why": ""},
-                        {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100"] * 4, "returned": False,
-                         "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
-                         "pool_id": None, "pool_label": None,
-                         "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "gpus": 1, "gpu_names": ["NVIDIA GeForce RTX 4090"], "returned": False,
-                         "standalone": True, "borrow": False, "share_host": True, "eligible": False, "why": "独立主机不共享集群 worker_home，不可入池",
-                         "pool_id": None, "pool_label": None,
-                         "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                    ] if kind != "multigpu" else [
-                        {
-                            "id": h["id"], "label": h.get("label") or h["id"], "worker_home": "/root/data1/labmon",
-                            "gpus": len(((h.get("status") or {}).get("info") or {}).get("gpus") or []),
-                            "gpu_names": [g.get("name") or "" for g in (((h.get("status") or {}).get("info") or {}).get("gpus") or []) if g.get("name")],
-                            "returned": False, "standalone": False, "borrow": bool(h.get("borrow")),
-                            "share_host": True, "eligible": not bool(h.get("borrow")),
-                            "why": "借用主机不可入池" if h.get("borrow") else "",
-                            "pool_id": h.get("pool_id"), "pool_label": h.get("pool_label"),
-                            "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": "",
-                        }
-                        for h in (snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
-                    ],
-                    "fleet_servers": [
-                        {"id": "srv-d", "label": "srv-d", "holder": "OWNER", "pool": "pool-public",
-                         "state": "monitor_only", "status": "仅监控",
-                         "why": "仅监控，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）", "can_manage": True, "can_promote": True},
-                        {"id": "srv-e", "label": "srv-e", "holder": "PERSON2", "pool": "pool-public",
-                         "state": "borrowed", "status": "借用中",
-                         "why": "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）", "can_manage": False, "can_promote": False},
-                    ],
-                    "users": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") != "admin"],
-                    "admins": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") == "admin"],
-                    "error": None,
-                }
-                (out / "api" / "pools").mkdir(parents=True, exist_ok=True)
-                (out / "api" / "pools" / "options.json").write_text(json.dumps(pool_opts, ensure_ascii=False), encoding="utf-8")
-        (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
-                                                                     "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
-    if not who or ident.role == "admin":
-        from labmon import fleet as F, fleetview as FV
-        from labmon.platform import NAME_RE
-        fleet = snap.get("fleet") or {}
-        people = set(fleet.get("ops", {}).get("people", {})) | {h["holder"] for h in fleet.get("holders", [])}
-        if people:
-            details = out / "fleet" / "person"
-            details.mkdir(parents=True, exist_ok=True)
-            for n in people:
-                if NAME_RE.fullmatch(n):
-                    (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
+        snap, me, acc = _write_who_assets(out, kind, snap, who, C, S)
+    if not who or who[0].role == "admin":
+        _write_fleet_people(out, snap)
     fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     C.write_page("overview.html", snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
-    if who and (see := U.visible(ident, acc)):
-        rows = [r for r in rows if see(r)]
+    if who:
+        from labmon import users as U
+        if see := U.visible(who[0], acc):
+            rows = [r for r in rows if see(r)]
     cats: dict = {}
     for r in rows:
         cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
     (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
-    ids = []
-    for p in snap.get("projects") or []:
-        d = out / "p" / p["id"]
-        d.mkdir(parents=True, exist_ok=True)
-        ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
-        C.write_page("page.html", ps, d / "index.html", title=ps["title"])
-        fill(d / "index.html")
-        (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
-        (d / "events.json").write_text(json.dumps(ev(), ensure_ascii=False), encoding="utf-8")
-        ids.append(p["id"])
-    return ids
+    own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
+    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
 
 
 class Handler(SimpleHTTPRequestHandler):

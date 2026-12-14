@@ -40,7 +40,7 @@ from . import projects as PJ
 from . import store as DB
 from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
@@ -691,6 +691,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
                   "groups": [], "alerts": [], "markers": cfg["markers"]}
 
     glob_snap = snapshot() if glob_snap is None else glob_snap   # 工作台的全局快照（上一轮的）：借来的主机现在怎样（borrow.check 算好的）、同机别的项目在 worker 上跑什么
+    snap["project_color"] = effective_project_color(cfg, glob_snap.get("colors"))
     new_rows: list[dict] = []
     raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows)
     _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
@@ -2344,7 +2345,9 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
         if gid and gid not in ids:
             ids.add(gid)
             auto_groups.append({"id": gid, "label": gid + "*", "color": pick_color(colors, gid, fixed), "auto": True})
-    for g in groups + auto_groups:
+    all_groups = groups + auto_groups
+    pcol = snap.get("project_color")
+    for g in all_groups:
         js = [j for j in snap["jobs"] if j["group"] == g["id"]]
         st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued")}
         marked = False
@@ -2366,7 +2369,8 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
             status = "未排队"
         unfinished = [j for j in js if j["status"] in ("running", "queued")]
         ends = [j.get("eta_ts") for j in unfinished]
-        snap["groups"].append({"id": g["id"], "label": g["label"], "color": g["color"], "status": status, "auto": g.get("auto", False),
+        gcol, _ = effective_group_color(g, len(all_groups), pcol)
+        snap["groups"].append({"id": g["id"], "label": g["label"], "color": gcol, "status": status, "auto": g.get("auto", False),
                                "done_when": {"file": Path(dw["src"]).name, "pattern": dw["pattern"]} if dw else None,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
                                "total": len(js), **st, "ratios": sorted(ratios.get(g["id"], {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
                                "eta_ts": max(ends) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
