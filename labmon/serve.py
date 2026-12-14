@@ -3879,6 +3879,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not bool(body.get("skip")):
                     self.board.overview.wake.set()
                 return self._json(200, res)
+            if act == "remove":                            # 一键移除已确认平台停机的组内服务器登记（#1102）
+                res = FO.remove_stopped_server(str(body.get("id") or ""), cfg=cfg, account=who.name)
+                self.board.overview.wake.set()
+                log(f"组内服务器移除已停机登记：{body.get('id')}（{who.name}）")
+                return self._json(200, res)
             if act in FO.KINDS:
                 kw = {}
                 if act != "sync":
@@ -4665,6 +4670,7 @@ ROUTES = [
     _R("POST", r"/fleet/grab/resolve", "admin", admin=True, ops=True, handler="_post_fleet_grab_resolve"),
     _R("POST", r"/fleet/pools/refresh", "read", admin=True, handler="_post_fleet_pools_refresh"),     # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
     _R("POST", r"/fleet/op/platform_fault", "admin", admin=True, lan=True, ops=True, handler="_post_fleet_op"),
+    _R("POST", r"/fleet/op/remove", "admin", admin=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/.*", "admin", admin=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/probe/.*", "admin", admin=True, ops=True, handler="_post_fleet_probe"),
     _R("POST", r"/renew/.*", "admin", admin=True, ops=True, handler="_post_renew"),

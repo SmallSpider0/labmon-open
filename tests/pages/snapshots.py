@@ -281,7 +281,10 @@ def _fleet(mine_host: dict) -> dict:
                 platform_fault={"src": "auto", "since": NOW - H, "t": NOW - 900, "reason": "SSH 持续失联，平台作业仍在运行或排队"}, since=NOW - H, last=NOW - H, fails=3, lease_end=NOW + 2 * 86400, strip=[None] * 168,
                 guard={"on": True, "status": "fail", "fail": {"msg": "ssh 失败"}, "at": NOW + 600, "since": NOW - H}, reserve=None),
         _server("srv-g", "PERSON6", "idle", pool="pool-private", public=False, guard={"on": True, "status": "wait", "since": NOW - 30 * 60, "at": NOW + 30 * 60}),
-        _server("srv-h", "PERSON7", "job", guard={"on": False, "status": "off", "since": None}, reserve=None)]
+        _server("srv-h", "PERSON7", "job", guard={"on": False, "status": "off", "since": None}, reserve=None),
+        _server("srv-i", "PERSON8", "down", down="连不上：Connection refused", platform_stopped=True, can_remove=True,
+                since=NOW - 2 * H, last=NOW - 2 * H, fails=6, lease_end=None, strip=[None] * 168,
+                guard={"on": False, "status": "off", "since": None}, reserve=None)]
     # 自用主机（#58）：字段与组内服务器同名，sample 与探针的 analyze 同形（fleet.from_worker 由 worker 状态换出：按任务归组、不带 pid、没有保活进程树单独的量）
     info = mine_host["status"]["info"]
     mine = [{"id": "srv-a", "holder": "ME", "job": "ME", "label": mine_host["label"], "pool": "pool-private", "ssh": "root@192.0.2.1", "port": 15155, "mine": True, "public": False,
@@ -307,8 +310,9 @@ def _fleet(mine_host: dict) -> dict:
     holders[-1]["h"].update(lent=16.0)
     holders[-1]["util_job"] = None
     return {"ops": {"t": NOW, "boot": {"srv-b": {**boot("srv-b", "OWNER"), "spec": "s2a"}, "srv-d": {**boot("srv-d", "PERSON3"), "spec": "s2a"},
+                                       "srv-i": {**boot("srv-i", "PERSON8"), "job_id": "j_stopped_i", "spec": "s2a"},
                                        "srv-a": {**boot("srv-a", "ME"), "pool": "pool-private", "spec": "s1"}},
-                    "platform": {"t": NOW - 86400, "user": "lab", "running": [
+                    "platform": {"t": NOW - 600, "user": "lab", "running": [
                         {"id": "j" * 8, "name": "OWNER", "pool": "pool-public", "created": "2026-11-05 10:36:50", "left": "6d 11h", "sid": "srv-b"},
                         {"id": "j_own_4gpu", "name": "ME-4gpu", "pool": "pool-private", "created": "2026-11-06 09:00:00", "left": "5d 18h", "sid": None,
                          "ip": "192.0.2.1", "ssh": "root@192.0.2.1", "port": 15160, "gpu": 4,
@@ -317,7 +321,9 @@ def _fleet(mine_host: dict) -> dict:
                          "ip": "192.0.2.2", "ssh": "root@192.0.2.2", "port": 15162, "gpu": 1,
                          "image": "registry.local/lab/ubuntu:base", "suggested_id": "2-15162", "suggested_holder": "PERSON3"},
                     ],
-                                 "issues": ["PERSON4 的作业在平台上找不到"], "changes": []},
+                                 "stopped": ["srv-i"],
+                                 "stopped_evidence": {"srv-i": {"source": "roles", "confirmed_at": NOW - 600, "job_id": "j_stopped_i", "identity_ok": True}},
+                                 "issues": ["PERSON4 的作业在平台上找不到", "PERSON8（srv-i）：平台上没有运行中的 PERSON8（pool-public）"], "changes": []},
                     "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "auto_relogin": True, "relogin_state": "ok", "backoff": None, "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
                     "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"},
                     "guard": {"idle_min": 60, "watch_min": 5},
@@ -326,7 +332,7 @@ def _fleet(mine_host: dict) -> dict:
                                    "ignore_mine_lw": False, "skip": {}, "tried": {}, "grace_stop": {}, "blocked": {}},
                     "auto_recover": {"enabled": False, "down_min": 3, "skip": {}, "tried": {}, "cooldown": {}},
                     "people": {"ME": person(["srv-a"]), "OWNER": person(["srv-b"]), "PERSON3": person(["srv-d"]), "PERSON4": person(["srv-e"]),
-                               "PERSON5": person([]), "PERSON6": person(["srv-g"]), "NEWBIE": {**person([]), "src": "default", "note": "下个月来"}},
+                               "PERSON5": person([]), "PERSON6": person(["srv-g"]), "PERSON8": person(["srv-i"]), "NEWBIE": {**person([]), "src": "default", "note": "下个月来"}},
                     "defaults": {"image": "registry.local/lab/ubuntu:base", "run_cmd": "/etc/init.d/ssh restart && sleep infinity", "saved": True},
                     "pools": {"pool-private": {"private": True, "ref": "srv-a", "spec": "s1", "hosts": [],
                                                "specs": [{"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
@@ -340,7 +346,7 @@ def _fleet(mine_host: dict) -> dict:
                     "pools_t": NOW - 86400, "volumes": [{"path": "/nfs/lab", "name": "lab"}], "port_range": [15151, 15199]},
             "servers": servers, "mine": mine, "holders": holders,
             "unknown": [{"id": "srv-d", "holder": "PERSON3", "kind": "unknown", "label": "宿主机 PID 777（容器里找不到）", "mb": 5000, "cwd": None, "chain": [], "names": []}],
-            "quota": {"private": 3, "private_servers": 2, "private_max": 4, "public": 4, "public_servers": 4, "public_max": 2, "private_pools": ["pool-private"]},
+            "quota": {"private": 3, "private_servers": 2, "private_stopped": 0, "private_max": 4, "public": 4, "public_servers": 4, "public_stopped": 1, "public_max": 2, "private_pools": ["pool-private"]},
             "interval": 600, "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3},
             "names": {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}}
 

@@ -46,6 +46,8 @@ if TYPE_CHECKING:
         public: int
         private_servers: int
         public_servers: int
+        private_stopped: int
+        public_stopped: int
         private_max: int | None
         public_max: int | None
         private_pools: list[str]
@@ -709,11 +711,13 @@ def pool_avail_gpus(specs: list[dict] | None, checked_at: float | None) -> tuple
 
 def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 sts: dict | None = None, boots: dict | None = None,
-                servers: list[dict] | None = None, mine_rows: list[dict] | None = None) -> _Quota:
-    """看板口径专用/公用池 GPU 卡数与台数唯一汇总（fleetview.view 与 fleetboot.preview 共用，#903）：
-    - private / public 为已占 GPU 卡数（与 private_max / public_max 同口径，单卡时与台数完全相等）；
-    - private_servers / public_servers 为对应台数；
-    - by_id 给出每台服务器计入的卡数，供 preview 换人/换节点扣减 old_gpus 保持加减守恒。"""
+                servers: list[dict] | None = None, mine_rows: list[dict] | None = None,
+                plat: dict | None = None) -> _Quota:
+    """看板口径专用/公用池 GPU 卡数与台数唯一汇总（fleetview.view 与 fleetboot.preview 共用，#903/#1102）：
+    - private / public 为运行中已占 GPU 卡数（排除已确认 platform_stopped 的旧登记，与 private_max / public_max 同口径）；
+    - private_servers / public_servers 为对应台数，private_stopped / public_stopped 为排除的已停台数；
+    - by_id 给出每台服务器计入的卡数（platform_stopped 记 0），供 preview 换人/换节点扣减 old_gpus 保持加减守恒。"""
+    from . import fleetops as FO
     priv_pools = list(cfg.get("private_pools") or [])
     need_boots = (
         servers is None or mine_rows is None
@@ -725,14 +729,23 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
             hosts = (snapshot() or {}).get("hosts") or []
         snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
         sts = F._load_state() if sts is None else sts
+        if plat is None:
+            plat = FO.platform_state()
     else:
         snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
     if boots is None:
         boots = load_json(F.state_file("boot.json"), {}) if need_boots else {}
-    priv_gpus = pub_gpus = priv_n = pub_n = 0
+    priv_gpus = pub_gpus = priv_n = pub_n = priv_stopped = pub_stopped = 0
     by_id: dict[str, int] = {}
     if servers is not None:
         for x in servers:
+            if x.get("platform_stopped"):
+                by_id[x["id"]] = 0
+                if x.get("pool") in priv_pools:
+                    priv_stopped += 1
+                else:
+                    pub_stopped += 1
+                continue
             snap_e = snap_by_id.get(x.get("host_id") or x["id"]) or snap_by_id.get(fleet_host_id(x))
             live = F.worker_fresh(snap_e) if snap_e else False
             g = _pos_gpus(x.get("gpus")) or server_gpus(
@@ -750,11 +763,20 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 pub_gpus += g
                 pub_n += 1
     else:
+        faults = FO.auto_recover_state()["platform_fault"]
         for s in cfg.get("servers") or []:
             sid = s["id"]
             st = (sts or {}).get(sid) or {}
             snap_e = snap_by_id.get(fleet_host_id(s))
             live = F.worker_fresh(snap_e) if snap_e else False
+            if not live and FO.is_platform_stopped(sid, down=st.get("down"), since=st.get("since"),
+                                                   fault=FO.host_fault(sid, faults), plat=plat, boots=boots):
+                by_id[sid] = 0
+                if s.get("pool") in priv_pools:
+                    priv_stopped += 1
+                else:
+                    pub_stopped += 1
+                continue
             g = server_gpus(
                 sample=None if (st.get("down") and not live) else st.get("sample"),
                 boot_rec=(boots or {}).get(sid),
@@ -772,6 +794,17 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 pub_n += 1
     m_list = mine_rows if mine_rows is not None else mine(cfg, hosts or [])
     for x in m_list:
+        m_stopped = (bool(x.get("platform_stopped")) if mine_rows is not None
+                     else FO.is_platform_stopped(x["id"], state=x.get("state"), down=x.get("down"),
+                                                 since=x.get("since"), fault=x.get("platform_fault"),
+                                                 plat=plat, boots=boots))
+        if m_stopped:
+            by_id[x["id"]] = 0
+            if x.get("pool") in priv_pools:
+                priv_stopped += 1
+            else:
+                pub_stopped += 1
+            continue
         snap_e = snap_by_id.get(x["id"])
         fresh = F.worker_fresh(snap_e) if snap_e else False
         g = _pos_gpus(x.get("gpus")) or server_gpus(
@@ -791,9 +824,11 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
     return {
         "private": priv_gpus,
         "private_servers": priv_n,
+        "private_stopped": priv_stopped,
         "private_max": cfg.get("private_max"),
         "public": pub_gpus,
         "public_servers": pub_n,
+        "public_stopped": pub_stopped,
         "public_max": cfg.get("public_max"),
         "private_pools": priv_pools,
         "by_id": by_id,
@@ -1401,7 +1436,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     q = quota_usage(cfg)
     lim = q["private_max"] if priv else q["public_max"]
     used_gpus = q["private"] if priv else q["public"]
-    old_gpus = (q["by_id"].get(old["id"]) or orig_gpus) if stopping and old else 0
+    old_gpus = q["by_id"].get(old["id"], orig_gpus) if stopping and old else 0
     final_gpus = out.get("gpus") or 1
     after = max(0, used_gpus - old_gpus) + final_gpus
     items.append({"item": "配额", "ok": lim is None or after <= lim,
