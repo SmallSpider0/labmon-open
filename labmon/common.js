@@ -1467,23 +1467,34 @@ function fit(s, px, mid = false) {
 
 /* ---------- 时间线（项目页与工作台共用）：视图（预设窗口、拖动、缩放）、刻度、里程碑与现在线、任务条与占用条 ---------- */
 // 预设窗口：相对现在的小时数（近景按现在前后的任务定宽，见 tlFit；全部包住所有任务），每次重画按页面上的“现在”重算。
-// 拖动或缩放后视图记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；存在本机），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
+// 拖动或缩放后视图仅在内存记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；不存本机，刷新/切页/后台久置回前台自动归位），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
 // 点预设恢复按预设定视图，点“回到现在”回到近景视图
 const TL_WIN = {near: ["近景", null, null], day: ["24 小时", -6, 18], week: ["7 天", -6 * 24, 24], all: ["全部", null, null]};
-const TL_MIN = 1800, TL_MAX = 60 * 86400;
-// 每页调一次 tlInit：get、set 读写本机存的设置（视图 tlv、预设 tl），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
+const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_AWAY_MS = 5 * 60 * 1000;
+// 每页调一次 tlInit：get、set 读写本机存的预设（tl；刷新时清理旧 tlv 并把 all 复位回 near），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
 // key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）；
 // wh：滚轮平移缩放中，rz/rzt：窗口缩放中（tlResize）；raf：已排了下一帧；full：下一帧要重画（不只是挪）；seen：上次整张画时图上出现过的画法（只画看得见的行时图例照它）；
-// pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）
-const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
-  box: null, seen: null, pb: null, dx: 0, sc: 0, cv: null};
+// pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）；vis/hidAt：后台久置 5 分钟回前台自动归位（#1118）
+const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
+  box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null};
 function tlInit(cfg) {
   TL.cfg = cfg;
   clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null;
-  const v = cfg.get("tlv", null); TL.v = Number.isFinite(v?.a) && Number.isFinite(v?.b) ? v : null;
+  TL.v = null;
+  cfg.set("tlv", null);                                                  // 清理历史残留的拖拽偏移缓存，刷新/重开始终回到现在
+  if (cfg.get("tl", "near") === "all") cfg.set("tl", "near");            // 「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
   // 拖着、滚着时页面上下滚动（滚轮缩放后接着滚页面）：新滚进视口的行下一帧补画（tlShow 只画看得见的行）
   if (!TL.sc) { TL.sc = 1; document.addEventListener("scroll", () => { if (tlBusy()) tlReq(); }, {capture: true, passive: true}); }
+  // 页面退到后台 ≥5 分钟再切回前台且处于手动拖拽态时自动回到现在；短切出去不打断
+  if (!TL.vis) {
+    TL.vis = 1;
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) { TL.hidAt = Date.now(); return; }
+      const hidAt = TL.hidAt; TL.hidAt = 0;
+      if (hidAt && Date.now() - hidAt >= TL_AWAY_MS && TL.v != null) tlFollow();
+    });
+  }
 }
 // 排下一帧（#650）：同一帧里多次拖动、滚轮只处理一次。full 为假（tlView 平移、缩放）时，拖着平移且上次多画的还够用就只挪不画（tlTick）。
 // 页面在后台时 rAF 不触发，用定时器
@@ -1595,12 +1606,11 @@ function tlRange() {
   const t0 = Math.max(now - TL_MAX + 86400, Math.min(now - 1800, s ?? now)), t1 = Math.max(now + 1800, e ?? now), p = (t1 - t0) * .02;
   return {t0: t0 - p, t1: t1 + p};
 }
-function tlView(r, persist = true) {
+function tlView(r) {
   const now = TL.cfg.now();
   let span = Math.min(TL_MAX, Math.max(TL_MIN, r.t1 - r.t0)), t0 = r.t0 + (r.t1 - r.t0 - span) / 2;
   t0 = Math.min(now + 30 * 86400 - span, Math.max(now - TL_MAX, t0));     // 往前最多 60 天、往后 30 天
   TL.v = {a: t0 - now, b: t0 + span - now};
-  if (persist) { clearTimeout(TL.save); TL.save = setTimeout(() => TL.cfg.set("tlv", TL.v), 250); }
   tlReq(false);                                                         // 每帧最多处理一次，拖着、滚着时也是真实内容（#650，见 tlTick）
 }
 // 拖动、滚轮平移缩放、窗口缩放期间（#650）：每帧照新窗口画，只画视口里看得见的行（上下各多 TL_BAND 像素），其余行留着、停下（松手、滚轮停了 250ms，
@@ -1619,7 +1629,8 @@ function tlZoom(f, ta) {
   ta = ta ?? (r.t0 + r.t1) / 2;
   tlView({t0: ta - (ta - r.t0) * f, t1: ta + (r.t1 - ta) * f});
 }
-function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
+function tlResetView() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; }
+function tlFollow() { tlResetView(); TL.cfg?.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 // 缩放 [−][＋] 已撤出主顶栏，移至 #tlkey 下方次级区（支持滚轮/双指/双击，不挤占主顶栏）
 function tlBar() {

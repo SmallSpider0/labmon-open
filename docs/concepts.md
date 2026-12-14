@@ -125,7 +125,7 @@
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id`；`overview._hist_payload`（`_hist_pick`、`_hist_add`、`_hist_prune`、`HIST_ROW_KEYS`）；`collect._attempts` |
 | 117 | 等待原因结构化字段 | worker 等待项 `miss`（`place`）、`local[].how`（看板按结构字段识别，不解析 `why` 文本） |
 | 118 | 容量单位常量 | `worker.pure.GIB`（`config.GIB` 与 worker 共用）；页面 `GIB`（common.js） |
-| 119 | 时间线绘制、拖拽缩放与增量渲染 | `common.js` 的 `tlInit` / `tlRange` / `tlBind` / `tlSvg` / `tlTicks` / `tlShow` / `jobBar` / `tlPack` / `tlRowLayout` / `tlOverflow` / `tlMoreBar` / `occBars` / `occRows` / `tlFrame` / `tlLock` / `tlUnlock` / `tlReq` / `tlTick` / `tlPan` / `tlBuf` / `tlBand` / `tlResize` / `tlBusy` / `tlCover` / `tlAt` / `tlSpan` / `tlFit` / `afterText` |
+| 119 | 时间线绘制、拖拽缩放与增量渲染 | `common.js` 的 `tlInit` / `tlRange` / `tlView` / `tlResetView` / `tlFollow` / `tlBind` / `tlSvg` / `tlTicks` / `tlShow` / `jobBar` / `tlPack` / `tlRowLayout` / `tlOverflow` / `tlMoreBar` / `occBars` / `occRows` / `tlFrame` / `tlLock` / `tlUnlock` / `tlReq` / `tlTick` / `tlPan` / `tlBuf` / `tlBand` / `tlResize` / `tlBusy` / `tlCover` / `tlAt` / `tlSpan` / `tlFit` / `afterText` |
 | 120 | 项目页时间线依赖连线 | `depLines`（`depEdges`、`depPts`、`depRoute`、`depVia`）、`depChain`、`depOn`、`depHover`、`depAvoid`、`laneMeasure`（page.js） |
 | 121 | 触屏二次轻点确认 | `tapTwice`（page.js、`gsqClick`） |
 | 122 | 自动归组前缀正则 | `worker.pure.GROUP_RE`（`config.AUTO_GROUP_RE`、`collect._group_of`、`config.set_project`、worker `duration` 共用） |
@@ -376,7 +376,7 @@
 116. **工作台用量记录查询与独立机历史转送索引**：统一读写内置 SQLite `usage` 表（保留 30 天）；独立机历史转送在表上维护增量索引 `usage_index`，只扫新增行并按保留期定期淘汰，结果与全扫严格等价。
 117. **等待原因结构化字段**：缺本地文件（`miss`）与本地依赖补法（`local[].how`）均由结构化字段透传，看板绝不解析中文 `why` 文本。
 118. **容量单位常量**：全仓统一 `GIB = 2**30`（GiB），用于磁盘、内存与挂载点换算。
-119. **时间线绘制、拖拽缩放与增量渲染**：项目页与工作台共用 `common.js` 时间线引擎，支持稳定分道、超上限聚合条、拖拽缩放布局锁、按帧合并重画（`tlReq`/`tlTick`）、视口带裁剪（`tlBand`）与按块签名增量更新（保留 SVG 根节点），拖拽/滚轮实时跟手。
+119. **时间线绘制、拖拽缩放与增量渲染**：项目页与工作台共用 `common.js` 时间线引擎，支持稳定分道、超上限聚合条、拖拽缩放布局锁、按帧合并重画（`tlReq`/`tlTick`）、视口带裁剪（`tlBand`）与按块签名增量更新（保留 SVG 根节点），拖拽/滚轮实时跟手；手动拖拽偏移仅存内存，刷新、切页或后台久置 5 分钟回前台自动回到现在（开关抽屉与在线轮询不打断）。
 120. **项目页时间线依赖连线**：隐藏同车道与可传递推导的冗余边，悬停或轻点高亮完整上下游链并在全图口径下裁剪绘制，同时自适应避让悬停提示框。
 121. **触屏二次轻点确认**：触屏首次轻点仅显示悬停提示，3 秒内再次轻点同一元素才触发跳转或展开。
 122. **自动归组前缀正则**：未归属显式 `[[groups]]` 的任务按统一正则 `worker.pure.GROUP_RE` 提取前缀成组，页面固化分组与 worker 借比值估时共用。

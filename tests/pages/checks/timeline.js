@@ -88,7 +88,7 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(ws) === JSON.stringify([1, 1.5, 1.5, 1.5, 1]), JSON.stringify(ws));
   });
   t("timeline", "拖过以后刷新不改视图；点「回到现在」回到近景、按最新任务算", () => {
-    const A = pjCtx(PJD, EVN); run(A, `TL.fw = 0; tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}}, false)`);
+    const A = pjCtx(PJD, EVN); run(A, `TL.fw = 0; tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
     run(A, `D.jobs.push({id: "p1_late", status: "queued", lane: D.lanes[0].id, hold: false, group: "alpha_", plan_start_ts: ${NOW + H}, eta_ts: ${NOW + 2 * H}}); drawTimeline()`);
     const v = run(A, "tlRange()"); ok(v.t0 === NOW - 5 * H && v.t1 === NOW - 4 * H, JSON.stringify(v));
     run(A, 'tlClick({dataset: {tz: "now"}})'); ok(run(A, "TL.v") === null, "回到现在没清掉拖过的视图");
@@ -100,7 +100,7 @@ module.exports = function register(ctx) {
   t("timeline", "在 7 天或全部预设下拖动后点「回到现在」，切回近景且现在线回到左起 1/3", () => {
     for (const tl of ["week", "all"]) {
       const A = pjCtx(PJD, EVN);
-      run(A, `TL.fw = 0; tlClick({dataset: {tl: "${tl}"}}); tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}}, false)`);
+      run(A, `TL.fw = 0; tlClick({dataset: {tl: "${tl}"}}); tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
       run(A, 'tlClick({dataset: {tz: "now"}})');
       ok(run(A, 'TL.cfg.get("tl")') === "near", `${tl}：回到现在没切回 near`);
       ok(run(A, "TL.v") === null, `${tl}：回到现在没清掉拖过的视图`);
@@ -116,21 +116,60 @@ module.exports = function register(ctx) {
     }
   });
   t("timeline", "页面一直开着、拖过或缩放过：宽度不变、随现在平移，现在线停在原来的屏幕位置；两页同一处", () => {
-    const A = pjCtx(PJD, EVN); run(A, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW + H}}, false); drawTimeline()`); const a = nowAt(A);
+    const A = pjCtx(PJD, EVN); run(A, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW + H}}); drawTimeline()`); const a = nowAt(A);
     ok(near(a.at, 5 / 6), JSON.stringify(a));
     run(A, "setData({...D, generated: D.generated + 1800}); drawTimeline()"); const b = nowAt(A);
     ok(near(b.at, 5 / 6) && b.w === a.w && b.r.t0 === a.r.t0 + 1800, `刷新后现在线在 ${b.at.toFixed(3)} 处：${JSON.stringify(b)}`);
     run(A, `tlZoom(0.5, ${NOW + 1800})`); const c = nowAt(A);          // 以现在为中心放大一倍：之后照样随现在平移
     run(A, "setData({...D, generated: D.generated + 600}); drawTimeline()"); const d = nowAt(A);
     ok(near(c.at, d.at) && c.w === d.w, JSON.stringify([c, d]));
-    const O = ovCtx(OVD, RR); page(O, "#/"); run(O, `tlView({t0: ${NOW - 2 * H}, t1: ${NOW + 2 * H}}, false)`); const e = nowAt(O);
+    const O = ovCtx(OVD, RR); page(O, "#/"); run(O, `tlView({t0: ${NOW - 2 * H}, t1: ${NOW + 2 * H}})`); const e = nowAt(O);
     run(O, "D.generated += 3600; drawTimeline()"); const f = nowAt(O);
     ok(near(e.at, .5) && near(f.at, .5) && e.w === f.w, `工作台：${JSON.stringify([e, f])}`);
   });
-  t("timeline", "拖过的视图存本机的是相对现在的偏移，重开页面照样跟着现在；旧的绝对区间不认", () => {
+  t("timeline", "#1118 刷新自动回到现在：tlInit 忽略并清理旧 tlv、all 复位回 near（保留 day/week）、tlView 不写 tlv", () => {
     const A = pjCtx(PJD, EVN);
-    run(A, `TL.cfg.set("tlv", {a: ${-2 * H}, b: ${H}}); tlInit(TL.cfg)`); const a = nowAt(A); ok(near(a.at, 2 / 3) && a.w === 3 * H, JSON.stringify(a));
-    run(A, `TL.cfg.set("tlv", {t0: ${NOW - 30 * 86400}, t1: ${NOW - 29 * 86400}}); tlInit(TL.cfg)`); ok(run(A, "TL.v") === null, "旧的绝对区间还被当成拖过的视图");
+    run(A, `TL.cfg.set("tlv", {a: ${-2 * H}, b: ${H}}); TL.cfg.set("tl", "all"); tlInit(TL.cfg)`);
+    ok(run(A, "TL.v") === null, "tlInit 不应恢复旧 tlv");
+    ok(run(A, 'TL.cfg.get("tlv", null)') === null, "tlInit 应清理残留的 tlv 缓存");
+    ok(run(A, 'TL.cfg.get("tl", "near")') === "near", "tlInit 应将 all 预设复位回 near");
+    for (const keep of ["day", "week"]) {
+      run(A, `TL.cfg.set("tl", "${keep}"); tlInit(TL.cfg)`);
+      ok(run(A, 'TL.cfg.get("tl", "near")') === keep, `tlInit 应保留 ${keep} 预设`);
+    }
+    run(A, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
+    ok(run(A, "TL.v") !== null, "tlView 应保留内存态 TL.v");
+    ok(run(A, 'TL.cfg.get("tlv", null)') === null, "tlView 不应将 tlv 写入 localStorage");
+  });
+  t("timeline", "#1118 工作台切页自动归位、开关抽屉不打断；项目页切走也复位；后台久置 ≥5 分钟回前台归位", () => {
+    const O = ovCtx(OVD, RR); page(O, "#/");
+    run(O, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
+    ok(run(O, "TL.v") !== null, "总览拖动后应有内存 TL.v");
+    // 打开右侧抽屉（底页仍为 #/）不应复位时间线
+    run(O, 'nav("#/help")');
+    ok(run(O, "TL.v") !== null, "打开右侧抽屉不应复位总览 TL.v");
+    run(O, 'nav("#/")');
+    ok(run(O, "TL.v") !== null, "关闭抽屉回到同底页不应复位 TL.v");
+    // 切换到其他主页面路由再切回总览：应复位 TL.v
+    page(O, "#/hosts");
+    ok(run(O, "TL.v") === null, "切离总览路由应复位 TL.v");
+    page(O, "#/host/srv-a");
+    run(O, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
+    page(O, "#/host/srv-b");
+    ok(run(O, "TL.v") === null, "切换不同主机页应复位 TL.v");
+    // 项目页 iframe 切离（setActive(false)）应复位内存 TL.v
+    const A = pjCtx(PJD, EVN);
+    run(A, `tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
+    run(A, "window.setActive(false)");
+    ok(run(A, "TL.v") === null, "项目页切离时 setActive(false) 应复位 TL.v");
+    // 后台隐藏 <5 分钟切回不打断，≥5 分钟切回自动回到现在
+    run(A, `let _now = 1_700_000_000_000; Date.now = () => _now; tlView({t0: ${NOW - 5 * H}, t1: ${NOW - 4 * H}})`);
+    run(A, "document.hidden = true"); fire(A, "visibilitychange", A.document);
+    run(A, "_now += 4 * 60 * 1000; document.hidden = false"); fire(A, "visibilitychange", A.document);
+    ok(run(A, "TL.v") !== null, "后台隐藏不足 5 分钟不应复位 TL.v");
+    run(A, "document.hidden = true"); fire(A, "visibilitychange", A.document);
+    run(A, "_now += 5 * 60 * 1000; document.hidden = false"); fire(A, "visibilitychange", A.document);
+    ok(run(A, "TL.v") === null, "后台隐藏 ≥5 分钟切回前台应自动复位 TL.v");
   });
   t("timeline", "窄屏（343 宽）：近景同一比例，渲染不漏 NaN/undefined", () => {
     const A = pjCtx(PJD, EVN); el(A, "tlbox").clientWidth = 343; run(A, "TL.v = null; TL.fw = 0; drawTimeline()");
