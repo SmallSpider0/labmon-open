@@ -43,7 +43,7 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
   1. **文档五件套**：改可见行为/交互/权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`；改入口/部署/模块必核 `README.md`。
   2. **上游集成单测**：跨模块消费 `_host_entry()`、`collect()` 等须补真实上游构造器断言（含配置态与快照态等价性），不只用 mock dict。
   3. **全仓判定与能力棘轮**：概念判定变动须 `/usr/bin/grep` 清残余手写判断；主机新功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明并过 `tests/test_caps_ratchet.py`。
-  4. **测试防膨胀与巨型函数先拆**：新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能。
+  4. **测试防膨胀与巨型函数条件先拆**：新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；仅约束 `labmon/` 下业务/逻辑函数（排除 `tests/` 夹具、静态配置/路由表与纯数据装配），向 >200 行且高嵌套/多职责的核心逻辑函数新增实质逻辑（新增分支/状态或改动 ≥ 20 行）时先做纯拆分提交再改功能；≤ 20 行且不增嵌套的局部小修不强制先拆，拆分会明显增加透传参数与阅读跳转（平铺流程/紧耦合状态）时允许不拆并在 PR 正文写一句理由（审查不机械打 P1）。
 - **报问题与工作流改动**：实验会话用 `labmon report` 上报，不改 `main`、不绕开，开发先核实证据。改工作流文件打 `workflow` 标签。
 
 ## 审查要点
