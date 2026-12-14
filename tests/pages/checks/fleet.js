@@ -1987,78 +1987,106 @@ module.exports = function register(ctx) {
     ok(/data-fop="wizgo" disabled/.test(wOver), "超规格上限必须禁用提交");
   });
 
-  ta("overview", "#890 部分 B：「与平台核对」未登记作业一键纳管、权限隔离、XSS 转义与窄屏滚动保护", async () => {
-    // 1. 内网管理员：展示未登记作业表（包 .scroll），仅本人自有 ME-4gpu 出「纳管到本机」按钮，他人作业严格只读
+  ta("overview", "#890/#1100：「与平台核对」未登记作业一键登记为组内服务器与纳管为自用主机、权限隔离、XSS 转义与窄屏滚动保护", async () => {
+    // 1. 内网管理员：展示未登记作业表（包 .scroll），所有未登记作业均展示连接信息与双操作按钮（主：登记为组内服务器，次：纳管为自用主机）
     const A = accCtx(OV, {...ADMIN_ME, fleet_person: "ME", entry: "lan"}, "#/hosts/scm");
-    run(A, "ADOPT_CALLS = []; collectNow = () => {};");
+    run(A, "UNLISTED_CALLS = []; collectNow = () => {};");
     const fl = page(A, "#/hosts/scm");
-    clean(fl, "#890 内网管理员未登记作业表");
+    clean(fl, "#1100 内网管理员未登记作业表");
     has(fl, 'id="fleet-unlisted"');
     has(fl, '<div class="scroll"><table class="utbl">');
     has(fl, "ME-4gpu");
     has(fl, "4 卡");
+    has(fl, "PERSON3-2");
+    has(fl, 'data-fop="register-pick" data-id="j_member_unlisted"');
+    has(fl, 'data-fop="adopt-pick" data-id="j_member_unlisted"');
+    has(fl, 'data-fop="register-pick" data-id="j_own_4gpu"');
     has(fl, 'data-fop="adopt-pick" data-id="j_own_4gpu"');
-    has(fl, "OTHER_JOB");
-    has(fl, "他人作业（不可纳管）");
-    ok(!fl.includes('data-id="j_other_unlisted"'), "他人未登记作业绝不可渲染纳管按钮");
+    ok(!fl.includes("他人作业（不可纳管）"), "已移除冗余「他人作业（不可纳管）」提示");
+    ok(!fl.includes("非本人账号作业"), "已移除冗余「非本人账号作业」提示");
+    ok(fl.indexOf('data-fop="register-pick" data-id="j_member_unlisted"') < fl.indexOf('data-fop="adopt-pick" data-id="j_member_unlisted"'),
+      "主动作「登记为组内服务器」应在次动作「纳管为自用主机」之前");
 
-    // 2. 边界隔离检查：短名前缀撞名、他平台账号、他平台 userId、他人 owner 一律判定不可纳管
-    ok(run(A, 'adoptEligibility({id: "x1", name: "ME2", sid: null}).ok === false'), "无分隔符 ME2 不得算 ME 自有作业");
-    ok(run(A, 'adoptEligibility({id: "x2", name: "ME-ext", sid: null, other_account: true}).ok === false'), "other_account 必须拦截");
-    ok(run(A, 'adoptEligibility({id: "x2a", name: "ME-pu", sid: null, platform_user: "other_lab"}).ok === false'), "不同 platform_user 必须拦截");
-    ok(run(A, 'adoptEligibility({id: "x2b", name: "ME-uid", sid: null, platform_user_id: "u_other"}).ok === false'), "不同 platform_user_id 必须拦截");
-    ok(run(A, 'adoptEligibility({id: "x2c", name: "ME-uid-ok", sid: null, platform_user_id: "u1"}).ok === true'), "一致 platform_user_id 放行");
-    ok(run(A, 'adoptEligibility({id: "x3", name: "ME-x", sid: null, owner: "OWNER"}).ok === false'), "他人 owner 必须拦截");
+    // 2. 点击「登记为组内服务器」打开浮窗（预填 suggested_holder/suggested_id、datalist 组员列表、无 <form>），提交走 POST api/fleet/register
+    await run(A, 'fopAct("register-pick", {ids: ["j_member_unlisted"]})');
+    const regPopHtml = page(A, "#/hosts/scm");
+    clean(regPopHtml, "#1100 登记为组内服务器浮窗");
+    has(regPopHtml, "登记作业 PERSON3-2 为组内服务器？");
+    has(regPopHtml, "不安装、不拉起 worker");
+    has(regPopHtml, 'id="freg-holder"');
+    has(regPopHtml, 'value="PERSON3"');
+    has(regPopHtml, 'id="freg-id"');
+    has(regPopHtml, 'value="2-15162"');
+    has(regPopHtml, '<datalist id="freg-people-j_member_unlisted">');
+    ok(!/<div class="adopt-pop">[\s\S]*?<form\b/.test(regPopHtml), "登记浮窗不得新增 <form> 标签");
+    run(A, `POP.draft.holder = "PERSON3"; POP.draft.id = "2-15162";
+      fetch = async (u, o) => {
+        UNLISTED_CALLS.push([u, o?.method, o?.body ? JSON.parse(o.body) : null]);
+        if (UNLISTED_CALLS.length === 1) return {ok: false, status: 409, json: async () => ({error: "端口冲突"})};
+        const ops2 = JSON.parse(JSON.stringify(fops()));
+        ops2.platform.running = ops2.platform.running.map(r => r.id === "j_member_unlisted" ? {...r, sid: "2-15162"} : r);
+        return {ok: true, status: 200, json: async () => ({id: "2-15162", msg: "已登记为组内服务器 2-15162", ops: ops2})};
+      };`);
+    await run(A, 'fopAct("register-go", {ids: ["j_member_unlisted"]})');
+    has(page(A, "#/hosts/scm"), "端口冲突");
+    await run(A, 'fopAct("register-go", {ids: ["j_member_unlisted"]})');
+    const regDone = page(A, "#/hosts/scm");
+    clean(regDone, "#1100 登记组内服务器成功后视图");
+    has(regDone, "已登记为组内服务器 2-15162");
+    has(regDone, 'data-drw="#/hosts/scm/srv/2-15162"');
+    ok(!regDone.includes('data-id="j_member_unlisted"'), "已登记作业应从未登记列表移除");
+    const regCall = run(A, "UNLISTED_CALLS[1]");
+    ok(regCall && regCall[0] === "api/fleet/register" && regCall[1] === "POST"
+       && regCall[2]?.job_id === "j_member_unlisted" && regCall[2]?.holder === "PERSON3" && regCall[2]?.id === "2-15162",
+       "登记 POST 载荷不符：" + JSON.stringify(regCall));
 
-    // 3. 点击「纳管到本机」打开浮窗（预填 suggested_id / 标签，无 <form>），编辑后提交走 postJSON("api/fleet/adopt")
+    // 3. 点击「纳管为自用主机」打开浮窗（含非组员独用二次确认提示、预填 suggested_id/标签，无 <form>），提交走 POST api/fleet/adopt
     await run(A, 'fopAct("adopt-pick", {ids: ["j_own_4gpu"]})');
     const popHtml = page(A, "#/hosts/scm");
-    clean(popHtml, "#890 纳管确认浮窗");
-    has(popHtml, "纳管自有作业 ME-4gpu 为自用主机？");
+    clean(popHtml, "#1100 纳管为自用主机确认浮窗");
+    has(popHtml, "纳管作业 ME-4gpu 为自用主机？");
+    has(popHtml, "请确认这台机不是给其他组员独用的");
     has(popHtml, 'id="fadopt-id"');
     has(popHtml, 'value="1-15160"');
     has(popHtml, 'value="1-15160（自用）"');
     ok(!/<div class="adopt-pop">[\s\S]*?<form\b/.test(popHtml), "纳管浮窗不得新增 <form> 标签");
-    // 先测服务端 409/403 报错原样展示且保留浮窗
     run(A, `POP.draft.id = "my-4gpu"; POP.draft.label = "四卡主力";
       fetch = async (u, o) => {
-        ADOPT_CALLS.push([u, o?.method, o?.body ? JSON.parse(o.body) : null]);
-        if (ADOPT_CALLS.length === 1) return {ok: false, status: 403, json: async () => ({error: "严禁纳管他人作业"})};
+        UNLISTED_CALLS.push([u, o?.method, o?.body ? JSON.parse(o.body) : null]);
         const ops2 = JSON.parse(JSON.stringify(fops()));
-        ops2.platform.running = ops2.platform.running.map(r => r.id === "j_own_4gpu" ? {...r, sid: "my-4gpu"} : r);
+        ops2.platform.running = ops2.platform.running.map(r => r.id === "j_own_4gpu" ? {...r, sid: "自用 my-4gpu"} : r);
         return {ok: true, status: 200, json: async () => ({id: "my-4gpu", msg: "已纳管为自用主机 my-4gpu", ops: ops2})};
       };`);
     await run(A, 'fopAct("adopt-go", {ids: ["j_own_4gpu"]})');
-    has(page(A, "#/hosts/scm"), "严禁纳管他人作业");
-    // 再次提交成功：关闭浮窗、显示成功回执、ME-4gpu 从未登记表消失
-    await run(A, 'fopAct("adopt-go", {ids: ["j_own_4gpu"]})');
     const doneHtml = page(A, "#/hosts/scm");
-    clean(doneHtml, "#890 纳管成功后视图");
+    clean(doneHtml, "#1100 纳管成功后视图");
     has(doneHtml, "已纳管为自用主机 my-4gpu");
     has(doneHtml, 'data-drw="#/host-drw/my-4gpu"');
     ok(!doneHtml.includes('data-id="j_own_4gpu"'), "已纳管作业应从未登记列表移除");
-    const call2 = run(A, "ADOPT_CALLS[1]");
-    ok(call2 && call2[0] === "api/fleet/adopt" && call2[1] === "POST"
-       && call2[2]?.job_id === "j_own_4gpu" && call2[2]?.id === "my-4gpu" && call2[2]?.label === "四卡主力",
-       "纳管 POST 载荷不符：" + JSON.stringify(call2));
+    const adoptCall = run(A, "UNLISTED_CALLS[2]");
+    ok(adoptCall && adoptCall[0] === "api/fleet/adopt" && adoptCall[1] === "POST"
+       && adoptCall[2]?.job_id === "j_own_4gpu" && adoptCall[2]?.id === "my-4gpu" && adoptCall[2]?.label === "四卡主力",
+       "纳管 POST 载荷不符：" + JSON.stringify(adoptCall));
 
-    // 4. 公网入口管理员：只读提示「仅限内网入口纳管」，严禁露出纳管按钮
+    // 4. 公网入口管理员：只读提示「仅限内网入口登记/纳管」，严禁露出登记/纳管按钮
     const P = accCtx(OV, {...ADMIN_ME, fleet_person: "ME", entry: "public", public_ops: true}, "#/hosts/scm");
     const pubHtml = page(P, "#/hosts/scm");
-    has(pubHtml, "仅限内网入口纳管");
+    has(pubHtml, "仅限内网入口登记/纳管");
+    ok(!pubHtml.includes('data-fop="register-pick"'), "公网入口绝不能渲染登记按钮");
     ok(!pubHtml.includes('data-fop="adopt-pick"'), "公网入口绝不能渲染纳管按钮");
 
     // 5. 普通用户：绝不渲染平台未登记作业卡片
     const U = accCtx(OVU, OWNER_ME, "#/hosts/scm");
     ok(!page(U, "#/hosts/scm").includes("fleet-unlisted"), "普通用户绝不能看到平台未登记作业列表");
 
-    // 6. 恶意快照（OVE）XSS 转义（含列表与纳管浮窗）
+    // 6. 恶意快照（OVE）XSS 转义（含列表、登记浮窗与纳管浮窗）
     const E = ovCtx(OVE, RR, "#/hosts/scm");
-    const evilList = page(E, "#/hosts/scm");
-    clean(evilList, "#890 恶意未登记作业列表");
+    clean(page(E, "#/hosts/scm"), "#1100 恶意未登记作业列表");
     const badJid = run(E, 'fops().platform.running[1].id');
+    await run(E, `fopAct("register-pick", {ids: [${JSON.stringify(badJid)}]})`);
+    clean(page(E, "#/hosts/scm"), "#1100 恶意登记组内服务器浮窗");
     await run(E, `fopAct("adopt-pick", {ids: [${JSON.stringify(badJid)}]})`);
-    clean(page(E, "#/hosts/scm"), "#890 恶意纳管确认浮窗");
+    clean(page(E, "#/hosts/scm"), "#1100 恶意纳管确认浮窗");
   });
 
   t("overview", "#889 PR3 算力池异构混池/8卡机架/多卡编组/留卡槽位/nofit细分、池抽屉卡型、组内逐卡保活/借用受阻卡与隐私脱敏/XSS", () => {

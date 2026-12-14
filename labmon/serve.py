@@ -3240,8 +3240,27 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
+    def _api_fleet_register(self, act: str, body: dict, who: U.Ident) -> None:
+        # 一键登记未登记运行中 SCM 作业为组内服务器（#1100）：仅内网管理员，严格 admin=True, lan=True
+        raw_jid = body.get("job_id")
+        if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
+            raise U.Denied(400, "job_id 须为非空字符串或整数")
+        for k in ("holder", "id"):
+            v = body.get(k)
+            if v is not None and not isinstance(v, str):
+                raise U.Denied(400, f"{k} 要是字符串")
+        out = FO.register_unlisted_server(
+            str(raw_jid).strip(),
+            who.name,
+            holder=_str_field(body, "holder").strip() or None,
+            server_id=_str_field(body, "id").strip() or None,
+        )
+        self.board.overview.wake_dirty()
+        log(f"平台登记：{out['id']}（持有人 {out['holder']}，作业 {out['job']}，{out['ssh']}:{out['port']}，操作人 {who.name}）")
+        return self._json(200, out)
+
     def _api_fleet_adopt(self, act: str, body: dict, who: U.Ident) -> None:
-        # 一键纳管自有未登记运行中 SCM 作业（#890）：仅内网管理员，严格 admin=True, lan=True
+        # 一键纳管未登记运行中 SCM 作业为自用主机（#890/#1100）：仅内网管理员，严格 admin=True, lan=True
         raw_jid = body.get("job_id")
         if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
             raise U.Denied(400, "job_id 须为非空字符串或整数")
@@ -4538,7 +4557,8 @@ ROUTES = [
     _R("POST", r"/api/pools/remove", "admin", admin=True, lan=True, handler="_api_pools_remove"),
     _R("POST", r"/api/fleet/promote", "admin", admin=True, lan=True, handler="_api_fleet_promote"),  # 组内服务器一键登记常驻主机（#434），仅内网管理员
     _R("POST", r"/api/fleet/demote", "admin", admin=True, lan=True, handler="_api_fleet_demote"),    # 组内服务器撤回常驻主机（#434），仅内网管理员
-    _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True, handler="_api_fleet_adopt"),      # 一键纳管自有未登记运行中 SCM 作业（#890），仅内网管理员
+    _R("POST", r"/api/fleet/register", "admin", admin=True, lan=True, handler="_api_fleet_register"),  # 一键登记未登记运行中 SCM 作业为组内服务器（#1100），仅内网管理员
+    _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True, handler="_api_fleet_adopt"),      # 一键纳管未登记运行中 SCM 作业为自用主机（#890/#1100），仅内网管理员
     _R("GET", r"/assets/.*", "read", handler="_get_asset"),                     # 静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露；非法或未知路径由 _get_asset 回 404
     _R("GET", r"/intro\.html", "read", handler="_get_intro_html"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
     _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：普通用户只看到自己的（users.view）

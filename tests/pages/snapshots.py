@@ -308,12 +308,14 @@ def _fleet(mine_host: dict) -> dict:
     holders[-1]["util_job"] = None
     return {"ops": {"t": NOW, "boot": {"srv-b": {**boot("srv-b", "OWNER"), "spec": "s2a"}, "srv-d": {**boot("srv-d", "PERSON3"), "spec": "s2a"},
                                        "srv-a": {**boot("srv-a", "ME"), "pool": "pool-private", "spec": "s1"}},
-                    "platform": {"t": NOW - 86400, "user": "lab", "user_id": "u1", "running": [
+                    "platform": {"t": NOW - 86400, "user": "lab", "running": [
                         {"id": "j" * 8, "name": "OWNER", "pool": "pool-public", "created": "2026-11-05 10:36:50", "left": "6d 11h", "sid": "srv-b"},
                         {"id": "j_own_4gpu", "name": "ME-4gpu", "pool": "pool-private", "created": "2026-11-06 09:00:00", "left": "5d 18h", "sid": None,
-                         "owner": "ME", "platform_user": "lab", "platform_user_id": "u1", "ip": "192.0.2.1", "ssh": "root@192.0.2.1", "port": 15160, "gpu": 4,
-                         "image": "registry.local/lab/ubuntu:me", "suggested_id": "1-15160"},
-                        {"id": "j_other_unlisted", "name": "OTHER_JOB", "pool": "pool-public", "created": "2026-11-06 10:00:00", "left": "6d 2h", "sid": None},
+                         "ip": "192.0.2.1", "ssh": "root@192.0.2.1", "port": 15160, "gpu": 4,
+                         "image": "registry.local/lab/ubuntu:me", "suggested_id": "1-15160", "suggested_holder": "ME"},
+                        {"id": "j_member_unlisted", "name": "PERSON3-2", "pool": "pool-public", "created": "2026-11-06 10:00:00", "left": "6d 2h", "sid": None,
+                         "ip": "192.0.2.2", "ssh": "root@192.0.2.2", "port": 15162, "gpu": 1,
+                         "image": "registry.local/lab/ubuntu:base", "suggested_id": "2-15162", "suggested_holder": "PERSON3"},
                     ],
                                  "issues": ["PERSON4 的作业在平台上找不到"], "changes": []},
                     "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "auto_relogin": True, "relogin_state": "ok", "backoff": None, "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
@@ -614,9 +616,12 @@ def overview_evil() -> dict:
     F["ops"]["platform"]["issues"] = ["核对" + BAD]
     F["ops"]["platform"]["running"][1].update(
         id="j_bad_" + BAD, name="ME-" + BAD, pool="池" + BAD, created="建" + BAD, left="余" + BAD,
-        ssh="root@" + BAD, image="reg/" + BAD, suggested_id="id-" + BAD,
+        ssh="root@" + BAD, image="reg/" + BAD, suggested_id="id-" + BAD, suggested_holder="人" + BAD,
     )
-    F["ops"]["platform"]["running"][2].update(name="他" + BAD, pool="公" + BAD, created="时" + BAD, left="剩" + BAD)
+    F["ops"]["platform"]["running"][2].update(
+        name="他" + BAD, pool="公" + BAD, created="时" + BAD, left="剩" + BAD,
+        ssh="root@m" + BAD, suggested_id="m-" + BAD, suggested_holder="员" + BAD,
+    )
     F["ops"]["people"]["NEWBIE"]["note"] = "注" + BAD
     F["ops"]["boot"]["srv-b"].update(image="registry/" + BAD, run_cmd="sh " + BAD)
     d["disk"]["owners"][0].update(name="人" + BAD, dirs=["目" + BAD])

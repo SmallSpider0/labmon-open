@@ -118,7 +118,7 @@ class IsolatedInputTest(MediumTest):
         client = mock.Mock(user_id=None)
         client.jobs.return_value = [{"taskName": "alice", "poolName": "p", "runningCount": 1, "createTime": "2026-01-01"}]
         with mock.patch.object(fleetops, "login", return_value=client), mock.patch.object(fleetops, "_Run") as run, \
-                mock.patch.object(fleetboot, "own_candidate_people", return_value=["alice"]), mock.patch.object(fleetboot, "read_pools"):
+                mock.patch.object(fleetboot, "read_pools"):
             fleetops.run_sync(cfg, client)
         run.return_value.done.assert_called_once()
         client.roles.assert_not_called()

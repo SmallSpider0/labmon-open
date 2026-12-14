@@ -427,7 +427,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
   if (e.key === "Enter" && e.target.id === "fwnew" && FWIZ) { e.preventDefault(); return fopAct("wiznew"); }
   if (e.key === "Enter" && e.target.id === "fwgpus" && FWIZ) { e.preventDefault(); return /^\d+$/.test(e.target.value.trim()) && Number(e.target.value.trim()) >= 1 ? wizPreview() : render(false); }
-  if (e.key === "Enter" && !e.isComposing && POP?.k === "adopt" && e.target.dataset?.popField) { e.preventDefault(); return fopAct("adopt-go", {ids: [POP.id]}); }
+  if (e.key === "Enter" && !e.isComposing && (POP?.k === "adopt" || POP?.k === "register") && e.target.dataset?.popField) { e.preventDefault(); return fopAct(POP.k === "register" ? "register-go" : "adopt-go", {ids: [POP.id]}); }
   if (e.key === "Enter" && FIN[e.target.id]?.[0] === "P" && finOf(FIN[e.target.id])) {
     e.preventDefault(); return fopAct(["pedit", "pdef"].includes(POP?.k) ? "person-pop-save" : "psave");
   }

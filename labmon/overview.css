@@ -660,9 +660,10 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pop-ck { display: block; margin-top: 6px; }
 @media (min-width: 861px) { .pop:has(> .pform) { width: min(560px, calc(100vw - 32px)); max-width: none; } }   /* 人员设置（镜像、启动命令）：宽一些，输入框不截断（#15）；窄屏照常贴底 */
 @media (min-width: 861px) { .pop:has(> .pools-pop) { width: min(500px, calc(100vw - 32px)); max-width: none; } }   /* 资源池余量弹窗（#328） */
-@media (min-width: 861px) { .pop:has(> .adopt-pop) { width: min(460px, calc(100vw - 32px)); max-width: none; } }   /* 纳管自有平台作业浮窗（#890） */
+@media (min-width: 861px) { .pop:has(> .adopt-pop) { width: min(460px, calc(100vw - 32px)); max-width: none; } }   /* 未登记平台作业登记/纳管浮窗（#890/#1100） */
 .adopt-pop { display: flex; flex-direction: column; gap: 8px; }
 .utbl td { vertical-align: middle; }
+.u-acts { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 @media (min-width: 861px) { .pop:has(> .push-pop-form) { width: min(420px, calc(100vw - 32px)); max-width: none; max-height: 75vh; overflow-y: auto; overscroll-behavior: contain; } }   /* 推送配置弹窗（#811） */
 .pools-pop { display: flex; flex-direction: column; gap: 8px; max-height: min(65vh, 480px); overflow: auto; }
 .pp-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }

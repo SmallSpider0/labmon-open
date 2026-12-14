@@ -33,8 +33,6 @@ from .users import people_of, person_of
 PORT_RANGE = (15151, 15199)
 GPU_MAX = 64
 _JOB_SEPS = ("-", "_", "~")
-_PLAT_USER_KEYS = ("userName", "loginName", "createBy", "creatorName", "accountName")
-_PLAT_UID_KEYS = ("userId", "createUserId", "creatorId")
 OPEN_POOL_ONLY = "开机只选资源池开新的：关了机的服务器已从清单删掉（#632）"
 
 
@@ -628,6 +626,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 host=snap_e if live else None,
                 fallback_sample=st.get("sample"),
                 fallback_host=snap_e,
+                default=_pos_gpus(s.get("gpus")) or 1,
             )
             by_id[sid] = g
             if s.get("pool") in priv_pools:
@@ -670,25 +669,8 @@ def _matches_person_job(jn: str, pn: str) -> bool:
     return jn == pn or any(jn.startswith(pn + sep) for sep in _JOB_SEPS)
 
 
-def own_scm_job(job_name: str | None, person: str | None, other_people: Iterable[str] = ()) -> bool:
-    """判定未登记 SCM 作业名是否归属 person（唯一实现，#890）：
-    严格要求作业名精确等于 person（忽略大小写）或以 person + (-/_/~) 为边界前缀，
-    且不得命中名册/主机清单中的其他人员（避免短名误匹配他人作业）。"""
-    jn = str(job_name or "").strip().casefold()
-    pn = str(person or "").strip().casefold()
-    if not jn or not pn or not _matches_person_job(jn, pn):
-        return False
-    for raw in other_people or ():
-        op = str(raw or "").strip().casefold()
-        if not op or op == pn:
-            continue
-        if _matches_person_job(jn, op) and len(op) >= len(pn):
-            return False
-    return True
-
-
 def known_people_names(cfg: dict | None = None) -> set[str]:
-    """收集已知人员名（people.json、组内服务器与自用主机持有人、账号绑定人员），供自有作业归属互斥核验。"""
+    """收集已知人员名（people.json、组内服务器与自用主机持有人、账号绑定人员），供未登记作业默认持有人推断共用。"""
     names: set[str] = set(F.registered_people().keys())
     for s in slots(cfg):
         if s.get("holder"):
@@ -704,86 +686,29 @@ def known_people_names(cfg: dict | None = None) -> set[str]:
     return names
 
 
-def own_candidate_people(cfg: dict | None = None, account: str | None = None) -> list[str]:
-    """返回本次核对需要只读拉取未登记作业详情的自有人员列表：
-    包含发起账号绑定人员、已有自用主机持有人与管理员绑定人员（经 users.people_of() 唯一实现读取，去重保序），
-    确保多管理员场景下各自作业都能在核对后就绪。"""
-    out: list[str] = []
-    if account:
-        actor, err = person_of(account)
-        if actor and not err and actor not in out:
-            out.append(actor)
-    for h in all_hosts():
-        if h.get("platform_job"):
-            nm = F.host_holder(h, cfg)
-            if nm and str(nm) not in out:
-                out.append(str(nm))
-    from . import users as U
-    um = U._read().get("users") or {}
-    links = people_of(um)
-    for acct, rec in um.items():
-        if isinstance(rec, dict) and rec.get("role") == "admin":
-            nm, err = links.get(acct, (None, None))
-            if nm and not err and str(nm) not in out:
-                out.append(str(nm))
-    return out
-
-
-def job_platform_user(j: dict | None) -> str | None:
-    """若 SCM 作业行携带创建者平台账号字段，提取其去空白值；无则返回 None。"""
-    if not isinstance(j, dict):
+def infer_job_holder(job_name: str | None, known_people: Iterable[str] = ()) -> str | None:
+    """按未登记 SCM 作业名推断默认持有人（唯一实现，#1100）：
+    1) 优先匹配已知人员名（精确等于或以 -/_/~ 为边界前缀，多人命中时取最长名，保留名册原始大小写）；
+    2) 未命中已知人员时，去掉末尾 -数字 后缀（如 ALICE-2 → ALICE）并校验符合平台作业/人员名格式。"""
+    jn = str(job_name or "").strip()
+    if not jn:
         return None
-    for k in _PLAT_USER_KEYS:
-        v = j.get(k)
-        if isinstance(v, str) and v.strip():
-            return v.strip()
-    return None
-
-
-def norm_platform_uid(val: object) -> str | None:
-    """归一化 SCM 平台用户 ID（如 userId，兼容 int 与 str、排除 bool）：空或无效返回 None（唯一实现，#890）。"""
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, str)):
-        s = str(val).strip()
-        if s:
-            return s
-    return None
-
-
-def job_platform_user_id(j: dict | None) -> str | None:
-    """若 SCM 作业行携带创建者平台用户 ID（如 userId），归一化为非空字符串；无则返回 None（唯一实现，#890）。"""
-    if not isinstance(j, dict):
-        return None
-    for k in _PLAT_UID_KEYS:
-        uid = norm_platform_uid(j.get(k))
-        if uid is not None:
-            return uid
-    return None
-
-
-def platform_owner_check(row_user: str | None, row_uid: str | int | None, *, plat_user: str | None, plat_uid: str | int | None = None,
-                         other_account: bool = False) -> tuple[bool, str | None]:
-    """核验 SCM 作业或核对缓存行是否归属当前平台账号（run_sync 与 adopt_unlisted 热/离线态共用唯一实现，#890）：
-    返回 (is_other_account, deny_reason)：
-    - 严禁把缺失的 row_user 默认伪造为当前 plat_user；
-    - 任一非空身份标识（平台账号名 / 平台用户 ID）与当前账号不一致，或已标 other_account，一律返回 (True, 拒绝原因)；
-    - 行携带平台用户 ID（row_uid）但缺少当前平台账号 user_id（plat_uid 为空）时，fail-closed 返回 (False, 无法核验原因)，绝不放行。"""
-    ru = row_user.strip() if isinstance(row_user, str) and row_user.strip() else None
-    ruid = norm_platform_uid(row_uid)
-    pu = plat_user.strip() if isinstance(plat_user, str) and plat_user.strip() else None
-    puid = norm_platform_uid(plat_uid)
-    if other_account:
-        who = ru or (f"ID {ruid}" if ruid else "未知")
-        return True, f"属于其他平台账号（{who}），严禁纳管他人作业"
-    if ru and pu and ru != pu:
-        return True, f"属于其他平台账号（{ru}），严禁纳管他人作业"
-    if ruid:
-        if not puid:
-            return False, f"携带平台用户 ID（{ruid}），但缺少本账号平台用户 ID 无法核验归属，请先登录平台重新「与平台核对」"
-        if ruid != puid:
-            return True, f"属于其他平台用户（ID {ruid}），严禁纳管他人作业"
-    return False, None
+    jl = jn.casefold()
+    best: str | None = None
+    best_len = -1
+    for raw in known_people or ():
+        p = str(raw or "").strip()
+        pl = p.casefold()
+        if not p or not _matches_person_job(jl, pl):
+            continue
+        if len(pl) > best_len or (len(pl) == best_len and best is not None and p < best):
+            best, best_len = p, len(pl)
+    if best:
+        return best
+    cand = re.sub(r"-\d+$", "", jn).strip()
+    if cand and P.NAME_RE.match(cand):
+        return cand
+    return jn if P.NAME_RE.match(jn) else None
 
 
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,

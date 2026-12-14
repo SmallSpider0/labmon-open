@@ -109,7 +109,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /renew/<id>/reserve`、`/cancel`、`/release` | 同上。预备和取消预备传 `{}`。取消预备不能解除续租后的 `held` 保护。核对文件后用 `release`，传 `{"t": 1794000000.125}`，其中 `t` 原样取自当前按钮对应的 `hosts[].renew.t`。取消遇到保护、放行时保护不存在或标识不符均返回 409，请刷新后核对。 |
 | `POST /fleet/op/platform_fault`（`{"id":"srv-a","marked":true}`） | 仅内网管理员且持主服务租约。按平台登记 ID 标记或解除，成功返回 `{"ok":true}`；解除时同步清冷却与未提交失败标记并立即唤醒工作台复检（不清除已发提交硬熔断）。授权可见的主机和平台服务器快照以可选 `platform_fault` 对象提供 `since`、`t`（Unix 秒）、`src`（`auto` 或 `manual`）与 `reason`。 |
 | `POST /fleet/op/ka`（`{"ids":["srv-a"]}`） | 沿用平台操作权限。自用与升格常驻主机可[继续恢复](fleet.md#续租)，借用中禁止手动调用，普通组内机走保活脚本 |
-| `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的自有未登记运行中 SCM 作业） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，服务端经 `users.person_of` + `fleetboot.own_scm_job` + `fleetboot.platform_owner_check`（平台账号与 `userId` 热/离线同口径校验）严禁纳管他人作业或重复登记，写 `hosts.toml` + `boot.json` + 清旧主机密钥、共享盘遗留借用指令与本机旧状态并自动拉起 worker |
+| `POST /api/fleet/register`（一键将「与平台核对」发现的未登记运行中 SCM 作业登记为组内服务器） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "holder"?, "id"?}`，与 `/api/fleet/adopt` 共用未登记复核与全量防重校验，原子写 `[[fleet.servers]]`（含多卡 `gpus`）+ `boot.json` + 自动补齐人员名册 + 清旧主机密钥并消除未登记告警（不装 worker），随后唤醒看板采集探活 |
+| `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的未登记运行中 SCM 作业为自用主机） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，要求当前管理员已绑定人员（`users.person_of`）并通过热/离线复核与全量防重校验，写 `[[hosts]]` + `boot.json` + 清旧主机密钥、共享盘遗留借用指令与本机旧状态并自动拉起 worker |
 | `POST /sched/weight`（调度权重） | `project`，只给管理员 |
 | `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`、`GET /p/<id>/collect/status.json`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写） |
 | `POST /collect`、`GET /collect/status.json` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
@@ -447,7 +448,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 ### 管理员公网平台操作
 
-账号详情「公网平台操作」可按管理员开启或关闭，设置本身从内网入口修改（POST `/api/users/public-ops`，`name`、布尔 `enabled`）。本机也可执行 `labmon user public-ops <账号> on|off`。其余账号默认关闭；降为普通用户会清除此许可，再升管理员仍需重新开启。旧会话及令牌下一次请求生效，令牌仍需 admin 作用域。公网获准操作包括续租、探测、开关机、换人、保活、借还；代码部署、worker代码推送、池管理与未登记作业纳管（`POST /api/fleet/adopt`）仍沿原入口限制，只在内网入口开放。维护者部署时按生产实际账号启用，不在代码中按名字自动赋权。
+账号详情「公网平台操作」可按管理员开启或关闭，设置本身从内网入口修改（POST `/api/users/public-ops`，`name`、布尔 `enabled`）。本机也可执行 `labmon user public-ops <账号> on|off`。其余账号默认关闭；降为普通用户会清除此许可，再升管理员仍需重新开启。旧会话及令牌下一次请求生效，令牌仍需 admin 作用域。公网获准操作包括续租、探测、开关机、换人、保活、借还；代码部署、worker代码推送、池管理与未登记作业登记/纳管（`POST /api/fleet/register`、`POST /api/fleet/adopt`）仍沿原入口限制，只在内网入口开放。维护者部署时按生产实际账号启用，不在代码中按名字自动赋权。
 
 ### 账号「配本机 SSH」管理员开关
 

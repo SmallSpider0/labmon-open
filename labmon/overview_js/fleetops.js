@@ -4,7 +4,7 @@ let FSCROLL = null;        // 打开操作面板后，重画完把它滚到眼�
 let FFOCUS = null;         // 重画完把光标放进这个元素
 let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, gpus, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
 let FPED = null;           // 添加组内人员的独立抽屉草稿
-let ADOPT_ST = null;       // 一键纳管自有未登记 SCM 作业后的最近回执 {id, msg}
+let ADOPT_ST = null;       // 一键登记为组内服务器或纳管为自用主机后的最近回执 {id, kind, msg}
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
 const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 直接发起平台操作（无有效会话时后端第一步自动无感登录，不再弹验证码）
@@ -208,12 +208,26 @@ async function fopAct(act, body) {
       await refreshPools();
       return;
     }
+    else if (act === "register-pick") {
+      const jid = String(body?.ids?.[0] || "");
+      const row = (fops().platform?.running || []).find(r => String(r.id || "") === jid && !r.sid);
+      if (!row) return;
+      ADOPT_ST = null;
+      popToggle("register", jid, {
+        route: location.hash, trigger: "freg-" + jid, busy: false, err: null,
+        draft: {holder: row.suggested_holder || "", id: row.suggested_id || ""},
+      });
+    }
+    else if (act === "register-go") {
+      await registerUnlistedAct(String(body?.ids?.[0] || POP?.id || ""));
+      return;
+    }
     else if (act === "adopt-pick") {
       const jid = String(body?.ids?.[0] || "");
       const row = (fops().platform?.running || []).find(r => String(r.id || "") === jid && !r.sid);
       if (!row) return;
       ADOPT_ST = null;
-      const sid0 = row.suggested_id || "";
+      const sid0 = row.restore_id || row.suggested_id || "";
       popToggle("adopt", jid, {
         route: location.hash, trigger: "fadopt-" + jid, busy: false, err: null,
         draft: {id: sid0, label: sid0 ? `${sid0}（自用）` : ""},
@@ -514,12 +528,12 @@ function opProgress(op) {
   const what = opName(op.kind) + (op.person && ["swap", "open"].includes(op.kind) ? `（${op.kind === "swap" ? "→ " : ""}${op.person}${op.kind === "open" && op.gpus > 1 ? ` · ${op.gpus} 卡` : ""}）`
     : op.kind === "move" && (op.spec_name || op.spec) ? `（→ ${op.spec_name || op.spec}）` : "");
   const head = op.active ? `${what}进行中，可以关掉页面，服务在后台做完` : op.error ? `${what}停下了` : `${what}完成`;
-  const adoptableN = op.kind === "sync" && !op.active && !op.error
-    ? (fops().platform?.running || []).filter(r => !r.sid && adoptEligibility(r).ok).length : 0;
+  const unlistedN = op.kind === "sync" && !op.active && !op.error
+    ? (fops().platform?.running || []).filter(r => !r.sid && unlistedEligibility(r).ok).length : 0;
   return `<div class="rn-note">${esc(head)}<span class="sm mut">（${ts(op.t0)} 开始）</span></div>
     <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(x.note || "")}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
-    + (adoptableN ? `<div class="rn-state">发现 ${adoptableN} 个本人自有未登记运行中作业，可在下方「平台未登记运行中作业」一键纳管。</div>` : "")
+    + (unlistedN ? `<div class="rn-state">发现 ${unlistedN} 个未登记运行中作业，可在下方「平台未登记运行中作业」一键登记为组内服务器或纳管为自用主机。</div>` : "")
     + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">已接成 ${esc(op.conn.holder)} 的自用主机${op.conn.gpus > 1 ? `（${esc(op.conn.gpus)} 卡）` : ""}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">主机详情</a>（下一轮采集拉起 worker）${adoptHint(op.conn.sid)}</div>`
       : `<div class="rn-state">发给 ${esc(op.conn.holder)}${op.conn.gpus > 1 ? `（${esc(op.conn.gpus)} 卡）` : ""}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button></div>` : "")
     + (op.active ? "" : `<div class="rn">${fopBtn("dismiss", "知道了")}</div>`);
@@ -1135,44 +1149,40 @@ function poolsPop() {
   const go = canRef ? `<button class="btn pri" data-fop="pools-refresh" ${POP?.busy || o.op?.active ? "disabled" : ""} ${tip("从平台发一次只读查询刷新余量（无有效会话时自动无感登录；60 秒内重复点击返回缓存）")}>${POP?.busy ? "刷新中…" : "刷新余量"}</button>` : "";
   return popConfirm(btn, open, body, go, true);
 }
-// 「与平台核对」未登记运行中作业一键纳管（仅限内网管理员本人自有作业，服务端强制二次校验，#890）
-const ADOPT_SEPS = ["-", "_", "~"];
-function isOwnScmJobName(jobName, person, otherPeople = []) {
-  const jn = String(jobName || "").trim().toLowerCase(), pn = String(person || "").trim().toLowerCase();
-  const match = (s, p) => s === p || ADOPT_SEPS.some(sep => s.startsWith(p + sep));
-  if (!jn || !pn || !match(jn, pn)) return false;
-  for (const raw of otherPeople) {
-    const op = String(raw || "").trim().toLowerCase();
-    if (!op || op === pn) continue;
-    if (match(jn, op) && op.length >= pn.length) return false;
-  }
-  return true;
-}
-function adoptEligibility(row) {
+// 「与平台核对」未登记运行中作业一键登记为组内服务器或纳管为自用主机（仅限内网管理员，服务端 lan=True 强校验，#890/#1100）
+function unlistedEligibility(row) {
   if (!row || row.sid) return {ok: false, reason: "已登记", owner: null};
   if (LIVE && (!ME || !ME.admin)) return {ok: false, reason: "仅管理员可用", owner: null};
-  if (row.other_account) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
-  const ruser = row.platform_user != null ? String(row.platform_user).trim() : "";
-  const puser = fops().platform?.user != null ? String(fops().platform.user).trim() : "";
-  if (ruser && puser && ruser !== puser) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
-  const ruid = row.platform_user_id != null ? String(row.platform_user_id).trim() : "";
-  if (ruid) {
-    const puid = fops().platform?.user_id != null ? String(fops().platform.user_id).trim() : "";
-    if (!puid || ruid !== puid) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
+  if (LIVE && ME?.entry !== "lan") return {ok: false, reason: "仅限内网入口登记/纳管", owner: null};
+  if (row.ip && !row.ssh) return {ok: false, reason: "未能换算节点 SSH 地址", owner: null};
+  if (row.ip && !row.port) return {ok: false, reason: "缺少合法 22 端口映射", owner: null};
+  const owner = LIVE ? String(ME?.fleet_person || "").trim() : "ME";
+  return {ok: true, reason: "", owner: owner || null};
+}
+function unlistedConnHtml(row) {
+  return row.ssh && row.port ? `<code>ssh -p ${esc(row.port)} ${esc(row.ssh)}</code>`
+    : row.ip && row.port ? `${esc(row.ip)}:${esc(row.port)}` : "提交时由平台核对补全";
+}
+async function registerUnlistedAct(jid) {
+  if (!popIs("register", jid) || POP.busy) return;
+  const pop = POP;
+  const holder = String(pop.draft?.holder || "").trim(), sid = String(pop.draft?.id || "").trim();
+  if (!holder) { pop.err = "请填写或选择持有人"; render(false); return; }
+  document.activeElement?.blur();
+  pop.busy = true; pop.err = null; render(false);
+  try {
+    const r = await postJSON("api/fleet/register", {job_id: jid, holder, ...(sid ? {id: sid} : {})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (j.ops) OPS = j.ops;
+    if (POP === pop) { FFOCUS = pop.trigger; popClose(); }
+    ADOPT_ST = {id: j.id, kind: "server", msg: j.msg || `已登记为组内服务器 ${j.id}`};
+    render(false);
+    collectNow(true);
+  } catch (e) {
+    if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); }
+    render(false);
   }
-  const mePerson = LIVE ? String(ME?.fleet_person || "").trim() : "ME";
-  if (LIVE && !mePerson) return {ok: false, reason: ME?.fleet_person_error || "当前账号未绑定组内人员", owner: null};
-  if (row.owner && row.owner.toLowerCase() !== mePerson.toLowerCase()) return {ok: false, reason: "他人作业（不可纳管）", owner: null};
-  const others = [
-    ...Object.keys(fops().people || {}),
-    ...(D.fleet?.servers || []).map(s => s.holder),
-    ...(D.fleet?.mine || []).map(s => s.holder),
-  ];
-  if (!isOwnScmJobName(row.name, mePerson, others)) return {ok: false, reason: "他人作业（不可纳管）", owner: null};
-  if (LIVE && ME?.entry !== "lan") return {ok: false, reason: "仅限内网入口纳管", owner: mePerson};
-  if (row.ip && !row.ssh) return {ok: false, reason: "未能换算节点 SSH 地址", owner: mePerson};
-  if (row.ip && !row.port) return {ok: false, reason: "缺少合法 22 端口映射", owner: mePerson};
-  return {ok: true, reason: "", owner: mePerson};
 }
 async function adoptUnlistedAct(jid) {
   if (!popIs("adopt", jid) || POP.busy) return;
@@ -1186,7 +1196,7 @@ async function adoptUnlistedAct(jid) {
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     if (j.ops) OPS = j.ops;
     if (POP === pop) { FFOCUS = pop.trigger; popClose(); }
-    ADOPT_ST = {id: j.id, msg: j.msg || `已纳管为自用主机 ${j.id}`};
+    ADOPT_ST = {id: j.id, kind: "host", msg: j.msg || `已纳管为自用主机 ${j.id}`};
     render(false);
     collectNow(true);
   } catch (e) {
@@ -1194,38 +1204,68 @@ async function adoptUnlistedAct(jid) {
     render(false);
   }
 }
-function adoptPop(row, elg) {
-  const jid = String(row.id || ""), open = popIs("adopt", jid), dis = fops().op?.active ? "disabled" : "";
-  const btn = `<button type="button" class="btn mini-btn pri" id="fadopt-${esc(jid)}" data-fop="adopt-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该本人自有未登记运行中作业纳管为自用主机，清理旧主机密钥并自动拉起 worker")}>纳管到本机</button>`;
+function registerPop(row) {
+  const jid = String(row.id || ""), open = popIs("register", jid), dis = fops().op?.active ? "disabled" : "";
+  const btn = `<button type="button" class="btn mini-btn pri" id="freg-${esc(jid)}" data-fop="register-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业一键登记为组内服务器（写入 [[fleet.servers]] 与开机参数，不安装 worker）")}>登记为组内服务器</button>`;
   if (!open) return popConfirm(btn, false);
-  const dr = POP.draft || {id: row.suggested_id || "", label: row.suggested_id ? `${row.suggested_id}（自用）` : ""};
-  const conn = row.ssh && row.port ? `<code>ssh -p ${esc(row.port)} ${esc(row.ssh)}</code>` : row.ip && row.port ? `${esc(row.ip)}:${esc(row.port)}` : "提交时由平台核对补全";
+  const dr = POP.draft || {holder: row.suggested_holder || "", id: row.suggested_id || ""};
+  const ppl = Object.keys(fops().people || {}).sort(byName);
+  const listId = `freg-people-${esc(jid)}`;
   const body = `<div class="adopt-pop">
-    <b>纳管自有作业 ${esc(row.name)} 为自用主机？</b>
-    <div class="rn-note">将写入本机自用主机清单（归属 <b>${esc(elg.owner || "")}</b>），清理旧主机密钥并由下一轮采集自动拉起 worker。${row.restore_id ? `将恢复同地址端口已归还主机 <code>${esc(row.restore_id)}</code>。` : ""}</div>
-    <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${conn}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
+    <b>登记作业 ${esc(row.name)} 为组内服务器？</b>
+    <div class="rn-note">将写入组内服务器清单（<code>[[fleet.servers]]</code>）与开机参数，不安装、不拉起 worker；看板随后自动采集探活。</div>
+    <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${unlistedConnHtml(row)}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
     <div class="pform">
-      <label for="fadopt-id">主机 ID</label>
-      <input id="fadopt-id" class="fld-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}${row.restore_id ? " readonly" : ""}>
-      <label for="fadopt-label">显示标签</label>
-      <input id="fadopt-label" class="fld-in wide" data-pop-field="label" value="${esc(dr.label || "")}" placeholder="留空默认 主机ID（自用）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+      <label for="freg-holder">持有人</label>
+      <input id="freg-holder" class="fld-in wide" list="${listId}" data-pop-field="holder" value="${esc(dr.holder || "")}" placeholder="填写或选择组员名（如 ALICE）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+      <datalist id="${listId}">${ppl.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>
+      <div class="sm mut">已有组员可下拉选择，新名字将自动加入人员名册</div>
+      <label for="freg-id">服务器 ID</label>
+      <input id="freg-id" class="fld-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
     </div>
     ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
   </div>`;
-  const go = `<button type="button" class="btn pri" data-fop="adopt-go" data-id="${esc(jid)}" ${POP.busy || fops().op?.active ? "disabled" : ""}>${POP.busy ? "纳管中…" : "确认纳管"}</button>`;
+  const go = `<button type="button" class="btn pri" data-fop="register-go" data-id="${esc(jid)}" ${POP.busy || fops().op?.active ? "disabled" : ""}>${POP.busy ? "登记中…" : "确认登记"}</button>`;
+  return popConfirm(btn, true, body, go, true);
+}
+function adoptPop(row, elg) {
+  const jid = String(row.id || ""), open = popIs("adopt", jid), dis = fops().op?.active ? "disabled" : "";
+  const btn = `<button type="button" class="btn mini-btn" id="fadopt-${esc(jid)}" data-fop="adopt-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业纳管为你的自用常驻调度主机，看板下一轮采集自动拉起 worker")}>纳管为自用主机</button>`;
+  if (!open) return popConfirm(btn, false);
+  const sid0 = row.restore_id || row.suggested_id || "";
+  const dr = POP.draft || {id: sid0, label: sid0 ? `${sid0}（自用）` : ""};
+  const unbound = LIVE && !elg.owner;
+  const body = `<div class="adopt-pop">
+    <b>纳管作业 ${esc(row.name)} 为自用主机？</b>
+    <div class="rn-note">将登记为你的自用常驻调度主机${elg.owner ? `（归属 <b>${esc(elg.owner)}</b>）` : ""}，看板下一轮采集会在该机自动拉起 worker（请确认这台机不是给其他组员独用的）。${row.restore_id ? `将恢复同地址端口已归还主机 <code>${esc(row.restore_id)}</code>。` : ""}</div>
+    ${unbound ? `<div class="rn-err" role="alert">${esc(ME?.fleet_person_error || "当前账号未绑定组内人员，无法登记自用主机归属")}</div>` : ""}
+    <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${unlistedConnHtml(row)}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
+    <div class="pform">
+      <label for="fadopt-id">主机 ID</label>
+      <input id="fadopt-id" class="fld-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy || unbound ? " disabled" : ""}${row.restore_id ? " readonly" : ""}>
+      <label for="fadopt-label">显示标签</label>
+      <input id="fadopt-label" class="fld-in wide" data-pop-field="label" value="${esc(dr.label || "")}" placeholder="留空默认 主机ID（自用）" autocomplete="off" spellcheck="false"${POP.busy || unbound ? " disabled" : ""}>
+    </div>
+    ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
+  </div>`;
+  const go = `<button type="button" class="btn pri" data-fop="adopt-go" data-id="${esc(jid)}" ${POP.busy || unbound || fops().op?.active ? "disabled" : ""}>${POP.busy ? "纳管中…" : "确认纳管"}</button>`;
   return popConfirm(btn, true, body, go, true);
 }
 function unlistedCard() {
   if (LIVE && ME && !ME.admin) return "";
   const pf = fops().platform, rows = (pf?.running || []).filter(r => !r.sid);
-  const feedback = ADOPT_ST ? `<div class="rn-state" id="fleet-adopt-msg" role="status">${esc(ADOPT_ST.msg)}${ADOPT_ST.id ? ` · <a href="${esc(DH.host(ADOPT_ST.id))}" data-drw="${esc(DH.host(ADOPT_ST.id))}">查看主机详情</a>` : ""}</div>` : "";
+  const fbLink = ADOPT_ST?.id ? (ADOPT_ST.kind === "server"
+    ? ` · <a href="${esc(DH.srv(ADOPT_ST.id))}" data-drw="${esc(DH.srv(ADOPT_ST.id))}">查看服务器详情</a>`
+    : ` · <a href="${esc(DH.host(ADOPT_ST.id))}" data-drw="${esc(DH.host(ADOPT_ST.id))}">查看主机详情</a>`) : "";
+  const feedback = ADOPT_ST ? `<div class="rn-state" id="fleet-adopt-msg" role="status">${esc(ADOPT_ST.msg)}${fbLink}</div>` : "";
   if (!rows.length) return feedback ? `<div class="card" id="fleet-unlisted">${feedback}</div>` : "";
   const tr = r => {
-    const elg = adoptEligibility(r);
+    const elg = unlistedEligibility(r);
     const meta = [r.ssh && r.port ? `${fNode(r.ssh)}:${r.port}` : (r.ip && r.port ? `${r.ip}:${r.port}` : ""),
+      r.suggested_id ? `ID ${r.suggested_id}` : "",
       r.gpu ? `${r.gpu} 卡` : "", r.image ? String(r.image).split("/").pop() : ""].filter(Boolean).join(" · ");
-    const act = elg.ok ? adoptPop(r, elg)
-      : `<span class="sm mut" ${tip(elg.reason === "仅限内网入口纳管" ? "一键纳管仅限内网入口操作（服务端 lan=True 强校验）" : "仅本人自有未登记作业允许一键纳管，严禁纳管他人作业")}>${esc(elg.reason)}</span>`;
+    const act = elg.ok ? `<div class="u-acts">${registerPop(r)}${adoptPop(r, elg)}</div>`
+      : `<span class="sm mut" ${tip(elg.reason === "仅限内网入口登记/纳管" ? "登记组内服务器与纳管自用主机仅限内网入口操作（服务端 lan=True 强校验）" : elg.reason)}>${esc(elg.reason)}</span>`;
     return `<tr>
       <td class="nw"><b>${esc(r.name || "—")}</b><div class="sm mut">${r.created ? esc(fcr(r.created)) + " 创建" : ""}${r.left ? ` · 剩 ${esc(r.left)}` : ""}</div></td>
       <td class="sm nw">${esc(r.pool || "—")}</td>
@@ -1233,6 +1273,6 @@ function unlistedCard() {
       <td class="r nw">${act}</td>
     </tr>`;
   };
-  return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>平台未登记运行中作业</b><span class="sm mut">上次核对 ${pf?.t ? ts(pf.t) : "—"}，已查到 ${rows.length} 个未在看板登记；仅本人自有作业可一键纳管（限内网管理员）</span></div>
+  return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>平台未登记运行中作业</b><span class="sm mut">上次核对 ${pf?.t ? ts(pf.t) : "—"}，已查到 ${rows.length} 个未在看板登记；内网管理员可一键登记为组内服务器或纳管为自用主机</span></div>
     ${feedback}<div class="scroll"><table class="utbl"><tr><th>作业</th><th>资源池</th><th>连接与配置</th><th class="r">操作</th></tr>${rows.map(tr).join("")}</table></div></div>`;
 }

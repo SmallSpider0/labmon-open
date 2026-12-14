@@ -214,8 +214,7 @@ class FleetSafetyTest(SmallTest):
         pages = {"": first, "BB": named, "AA": {"workManageVOList": []}}
         self.call.side_effect = lambda method, path, body=None: (
             pages[body["taskName"]] if body["pageReq"]["pageNum"] == 1 else {"workManageVOList": [], "total": 101})
-        with patch.object(self.cli, "roles", return_value=[]) as roles, \
-                patch.object(FO.FB, "own_candidate_people", return_value=["BB"]):
+        with patch.object(self.cli, "roles", return_value=[]) as roles:
             plat = self._sync()
         self.assertEqual([x["id"] for x in plat["running"]], ["extra", "job-c"])
         self.assertTrue(any("（b）" in x and "截断" in x for x in plat["issues"]))
@@ -281,7 +280,8 @@ class FleetSafetyTest(SmallTest):
         self.assertTrue(any("端口映射" in x for x in plat["issues"]))
         self.assertEqual(sum("看板没登记" in x for x in plat["issues"]), 2)
         self.assertFalse(any("超" in x or "截断" in x for x in plat["issues"]))
-        roles.assert_called_once_with("job-b")
+        # job-b 查过 1 次后命中 roles_by_id 缓存不重复查，未登记的 extra 也会补查 1 次连接详情
+        self.assertEqual([c.args for c in roles.call_args_list], [("job-b",), ("extra",)])
 
     def test_reconcile_and_quota_count_latest_row_once(self) -> None:
         self.cfg.update(public_max=4, private_pools=[])
@@ -608,6 +608,26 @@ platform_pool = "P"
         result = FO.adopt_unlisted("extra", "aa", host_id="extra", forget_fn=forget, clear_ovr=clear)
         self.assertEqual(result["id"], "extra")
         self.assertEqual(FO.boot()["extra"]["job_id"], "extra")
+
+    def test_register_unlisted_failure_restores_hosts_boot_and_people(self) -> None:
+        """#1100：一键登记为组内服务器任一步失败须完整回滚 hosts.toml、boot.json、people.json 与 platform.json。"""
+        row = self._unlisted()
+        forget = Mock()
+        before_boot = FO.boot()
+        before_people = F.registered_people()
+        with patch.object(FO, "_forget_id", side_effect=OSError("清理失败")):
+            with self.assertRaisesRegex(OSError, "清理失败"):
+                FO.register_unlisted_server("extra", "aa", holder="NEWMEM", server_id="20-15160", forget_fn=forget)
+        self.assertEqual(self.path.read_bytes(), HOSTS.encode())
+        self.assertEqual(FO.boot(), before_boot)
+        self.assertEqual(F.registered_people(), before_people)
+        self.assertEqual(FO.platform_state()["running"], [row])
+        forget.assert_not_called()
+        out = FO.register_unlisted_server("extra", "aa", holder="NEWMEM", server_id="20-15160", forget_fn=forget)
+        self.assertEqual((out["id"], out["holder"], out["person_added"]), ("20-15160", "NEWMEM", True))
+        self.assertIn("NEWMEM", F.registered_people())
+        self.assertEqual(FO.boot()["20-15160"]["src"], "平台登记")
+        forget.assert_called_once()
 
 
 class ScmEvidenceUnitTest(SmallTest):
