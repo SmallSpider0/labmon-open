@@ -1444,6 +1444,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         return row
 
     raw_gpus: dict[str, float] = {u: 0.0 for u in rows_by_user}
+    live_queued_users: set[str] = set()
     proj_pk_map: dict[str, str] = {}
     gpu_run_projs: set[str] = set()
     gpu_wait_projs: set[str] = set()
@@ -1501,10 +1502,13 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             continue
         _ensure_row(info)["queued"] += 1
         raw_gpus.setdefault(info[0], 0.0)
+        is_stale = bool(item.get("stale"))
+        if not is_stale:
+            live_queued_users.add(info[0])
         if proj:
             proj_s = str(proj)
             proj_pk_map[proj_s] = info[2]
-            if not item.get("held") and not item.get("dep") and item.get("state") != "nofit":
+            if not is_stale and not item.get("held") and not item.get("dep") and item.get("state") != "nofit":
                 gn = item.get("gpu_n")
                 needs_gpu = item.get("excl") == "host" or gn is None or (isinstance(gn, (int, float)) and not isinstance(gn, bool) and gn > 0)
                 if needs_gpu:
@@ -1519,7 +1523,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         g_val = rounded_gpus.get(u, 0.0)
         r["gpus"] = g_val
         r["deserved"] = round(pool_gpus * float(r["weight"]) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
-        if g_val > 0 or r["running"] > 0 or r["queued"] > 0:
+        if g_val > 0 or r["running"] > 0 or u in live_queued_users:
             active_w += float(r["weight"])
         out_rows.append(r)
     out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), -int(r["running"]), -float(r["weight"]), str(r["user"])))

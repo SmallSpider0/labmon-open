@@ -3347,6 +3347,47 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         # 3 人共享 1 卡同样守恒 1.00
         self.assertEqual(round(sum(P._alloc_rounded_gpus({"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}).values()), 2), 1.0)
 
+    def test_stale_waiting_excluded_from_contended_and_active_w(self):
+        """离线成员机留存的 stale 直投 GPU 等待项继续保留在排队列表，但不计入实时 contended 与 active_w。"""
+        t_now = 1795133000.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h_on", "h_off"],
+                     "members": ["amy", "bob"], "member_weights": {}, "exclusive": False, "worker_home": "/data/w"}}
+        h_on = {
+            "id": "h_on", "label": "h_on", "worker_up": True, "error": None,
+            "status": {
+                "t": t_now, "shared_scope": {"p1": None},
+                "info": {"gpus": [{"i": i, "uuid": f"ON-G{i}", "name": "GPU"} for i in range(4)]},
+                "running": [{"project": "p-bob", "name": "b_run", "gpus": ["ON-G0"], "hold": False}],
+                "waiting": [], "todo": [], "plan": {"lanes": []},
+            },
+        }
+        h_off = {
+            "id": "h_off", "label": "h_off", "worker_up": False, "error": "SSH 超时",
+            "status": {
+                "t": t_now - 900, "shared_scope": {"p1": None},
+                "info": {"gpus": [{"i": 0, "uuid": "OFF-G0", "name": "GPU"}]},
+                "running": [], "todo": [], "plan": {"lanes": []},
+                "waiting": [{"project": "p-amy", "name": "amy_stale_q", "root": "/d/a", "queue": "q.txt", "gpu_n": 1, "code": "vram", "why": "显存不够"}],
+            },
+        }
+        owners = {"p-amy": "amy", "p-bob": "bob"}
+        all_h = [{"id": "h_on", "worker_home": "/data/w"}, {"id": "h_off", "worker_home": "/data/w"}]
+        with mock.patch.object(P.CF, "all_hosts", return_value=all_h), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+            snap_pool = P.tick([h_on, h_off], [], t_now, pool_map=pm)
+        p = snap_pool["pools"][0]
+        stale_items = [x for x in p["queue"]["items"] if x.get("name") == "amy_stale_q"]
+        self.assertEqual(len(stale_items), 1, "排队列表应继续保留离线直投等待项")
+        self.assertTrue(stale_items[0].get("stale"))
+        self.assertFalse(p["contended"], "离线主机 stale 等待项不得将在线单人独用误报为竞争态")
+        self.assertEqual(p["active_w"], 1.0, "离线主机 stale 等待项不得计入活跃竞争权重 active_w")
+        who_bob = U.Ident("bob", "user", frozenset(), "session", "k-bob")
+        acc_bob = U.Access(projects={"p-bob"}, allowed={"h_on", "h_off"}, hosts={"h_on", "h_off"})
+        u_view = P.summary(snap_pool, who_bob, acc=acc_bob, pool_map=pm)
+        self.assertEqual(u_view["pools"][0]["my_stat"]["deserved_active"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()
