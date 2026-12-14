@@ -72,7 +72,12 @@ async function fopWizAct(act, body, panel) {
     wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
     return 1;
   }
-  if (act === "wizcancel") { FWIZ = null; return 1; }
+  if (act === "wizcancel") {
+    const wasOpenNew = FWIZ?.kind === "open" && route().drw?.k === "new";
+    FWIZ = null;
+    if (wasOpenNew) { closeDrw(); return 2; }
+    return 1;
+  }
   if (act === "wizadv") { FWIZ.adv = !FWIZ.adv; return 1; }
   if (act === "wiznew") {
     const n = FWIZ.newp.trim();

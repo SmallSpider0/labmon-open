@@ -268,9 +268,10 @@ const HELP_TIPS = {
   },
   disk_overview: {
     title: "共享盘归属与暴涨怎么判定",
-    def: "共享盘按目录归属统计，公共资源单列。",
+    def: "一级目录按名归人，公共资源归「公共」，未匹配按目录名列。",
     pts: [
-      "「暴涨」按近一天增速和剩余空间判断。先找增量大的目录，把可重建的缓存移到本地盘。",
+      "「⇈暴涨」「↑在涨」取 24 小时与 7 天日均较大值，按 7 天/30 天占满剩余判定。",
+      "点一行查明细、改归属与提醒线；可重建缓存移到本地盘。",
     ],
     sec: "scm",
     userSec: "overview",
@@ -769,14 +770,13 @@ function helpDrawer(secId) {
   const idx = vis.findIndex(s => s.id === cur.id);
   const prev = idx > 0 ? vis[idx - 1] : null, next = idx >= 0 && idx < vis.length - 1 ? vis[idx + 1] : null;
   const pager = (prev || next)
-    ? `<div class="help-pager">${prev ? `<a class="btn mini-btn" href="${esc(DH.help(prev.id))}">← ${esc(prev.short || prev.title)}</a>` : "<span></span>"}${next ? `<a class="btn mini-btn" href="${esc(DH.help(next.id))}">${esc(next.short || next.title)} →</a>` : ""}</div>`
+    ? `<div class="help-pager">${prev ? `<a class="btn mini-btn" href="${esc(DH.help(prev.id))}">← ${esc(prev.short || prev.title)}</a>` : ""}${next ? `<a class="btn mini-btn" href="${esc(DH.help(next.id))}">${esc(next.short || next.title)} →</a>` : ""}</div>`
     : "";
-  const foot = `<div class="help-foot">${helpDeepBlock("full", {foot: true})}</div>`;
+  const foot = `<div class="help-foot">${helpDeepBlock("full", {foot: true})}${pager}</div>`;
   return dHead(`<span class="fav">${icon("help")}</span>`, "使用说明", adm ? "常用指南、算力池与平台运维" : "快速上手、排队状态与常见问题")
     + `<div class="db help-db" id="help-drawer" data-help-sec="${esc(cur.id)}">`
     + `<nav class="help-tabs" aria-label="使用说明目录">${tabs}</nav>`
     + `<div class="card help-card"><div class="help-chd"><h2>${esc(cur.title)}</h2><p class="sm mut">${esc(cur.intro)}</p></div>${blocks}${deeps}${links}</div>`
-    + pager
     + foot
     + `</div>`;
 }

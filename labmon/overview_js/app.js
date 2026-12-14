@@ -56,16 +56,16 @@ function sessionBar() {
   }
   return `<div class="${cls}" id="sessbar">${msg}<span class="sp"></span>${act}${FERR ? `<div class="rn-err" role="alert" style="flex-basis:100%">${esc(FERR)}</div>` : ""}</div>`;
 }
-// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917/#934）：正常在线静默展示，退避态标黄，异常且顶部条未展开时提供一键无感重连
+// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917/#934/#1111）：下方 #sessbar 展开时隐藏防双份重复；正常在线窄屏隐藏防顶栏折行
 function homeSessionPill() {
   const m = sessionMeta();
-  if (!m) return "";
+  if (!m || m.barOn) return "";
   const {s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, barOn} = m;
   const bo = backoff ? reloginBackoffInfo(s) : null;
   const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
   const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
   const cls = tripped || (!backoff && (st === "expired" || (st === "none" && !manualOut && !cool))) ? " bad"
-    : backoff || cool || manualOut || st === "expiring" ? " warn" : "";
+    : backoff || cool || manualOut || st === "expiring" ? " warn" : " psess-ok";
   const txt = tripped ? "平台续登 · 已熔断"
     : backoff ? (bo ? `平台续登 · 退避中 ${bo.attempts}/${bo.max}` : "平台续登 · 退避中")
     : cool ? "平台续登 · 冷却中"
@@ -165,8 +165,10 @@ function render(how) {
   RKEY = rkey(r); BG = baseRoute(r);
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
+  if (r.kind !== "log" && POP?.k === "menu:lgfilt") popClose();
   accLeave(r);
   standaloneLeave(r);
+  clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -230,6 +232,9 @@ function drawNav(r = route(), nm = navModel(r)) {
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
 function renewLeave() { RPICK = null; }     // 离开续租抽屉：清掉勾选
+function clearNewWizIfLeaving(nextDrw) {
+  if (DKEY?.startsWith("new:") && (!nextDrw || nextDrw.k !== "new") && FWIZ?.kind === "open" && !FWIZ.sid) FWIZ = null;
+}
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
@@ -242,6 +247,7 @@ function canOpenDrawer(r) {
 }
 function drawer(r) {
   const el = document.getElementById("drw"), pane = document.getElementById("drwp"), d = canOpenDrawer(r) ? r.drw : null;
+  clearNewWizIfLeaving(d);
   if (!d) {
     if (!DKEY) return;
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
@@ -497,18 +503,29 @@ document.addEventListener("click", e => {
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
   const lg = e.target.closest?.("button[data-lg]");
-  if (lg) {                                      // 记录页：切换视图、去掉一个筛选、全部清除、加载更早
+  if (lg) {                                      // 记录页：切换视图、展开/收起筛选、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
+    if (k === "filt") { popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"}); return render("keep"); }
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") { LGQ = null; if (POP?.k === "menu:lgfilt") popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
+  const dks = e.target.closest?.("[data-dksort]");
+  if (dks) {
+    const col = dks.dataset.dksort;
+    if (col) {
+      DK_SORT = DK_SORT.col === col ? {col, dir: -DK_SORT.dir} : {col, dir: -1};
+      return render("keep");
+    }
+  }
+  const dkm = e.target.closest?.("[data-dkmanage]");
+  if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
   const rtr = e.target.closest?.("[data-rtriage]");
   if (rtr) { if (!rtr.disabled) reportTriageAct(rtr.dataset.rtriage, rtr.dataset.rid); return; }
   const rx = e.target.closest?.("[data-rexp]");

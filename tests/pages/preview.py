@@ -353,6 +353,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     C.write_page("overview.html", snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
+    (out / "manifest.webmanifest").write_bytes(C.pwa_manifest())
+    (out / "apple-touch-icon.png").write_bytes(C.pwa_icon_png())
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）

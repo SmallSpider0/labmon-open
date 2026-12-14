@@ -1232,11 +1232,14 @@ function poolPage() {
   const totLists = ps.reduce((a, p) => a + (p.queue?.lists || 0), 0), totBacklog = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0);
   const maxSingleFree = ps.reduce((m, p) => Math.max(m, Number(p.max_free_gpus ?? 0)), 0);
   const hasMultiGpuPool = ps.some(p => (p.gpu_specs || []).some(x => x.gpus > 1) || (p.hosts || []).some(h => h.gpus > 1));
-  let s = msg + `<div class="kpis">
-    <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
-    <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
-    <div class="kpi"><div class="k">空闲 GPU</div><div class="v">${totFree}<small> / ${totGpus} 张</small></div><div class="s">${hasMultiGpuPool ? `单机最大空 ${maxSingleFree} 卡 · 空出即认领` : "池内各台空出卡就认领下一行"}</div></div>
-    <div class="kpi"><div class="k">共享清单</div><div class="v">${totLists}<small> 条</small></div><div class="s">积压 ${totBacklog} 行</div></div></div>`;
+  let s = msg;
+  if (ps.length > 1) {
+    s += `<div class="kpis">
+      <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
+      <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
+      <div class="kpi"><div class="k">空闲 GPU</div><div class="v">${totFree}<small> / ${totGpus} 张</small></div><div class="s">${hasMultiGpuPool ? `单机最大空 ${maxSingleFree} 卡 · 空出即认领` : "池内各台空出卡就认领下一行"}</div></div>
+      <div class="kpi"><div class="k">共享清单</div><div class="v">${totLists}<small> 条</small></div><div class="s">积压 ${totBacklog} 行</div></div></div>`;
+  }
   for (const p of ps) {
     const memTag = Array.isArray(p.members)
       ? `<span class="sm mut">成员：${p.members.includes("*") ? "全部用户（*）" : esc(p.members.join("、") || "仅管理员")}</span>` : "";
@@ -1291,11 +1294,10 @@ function poolPage() {
     const metaParts = [
       specChips ? `<span class="row wrap" style="gap:4px">${specChips}</span>` : "",
       memTag,
-      `<span class="sm mut">${esc(poolQueueText(p))}</span>`,
     ].filter(Boolean);
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡${esc(maxFreeTxt)}</span>${poolEditBtn(p.id)}</div>
-      <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
+      ${metaParts.length ? `<div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>` : ""}
       ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
   }
   return s + poolCandBar(admin) + schedCard();

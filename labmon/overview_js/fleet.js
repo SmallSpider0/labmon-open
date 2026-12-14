@@ -1791,12 +1791,19 @@ function workerSec(x) {
     ...al.length ? [["告警", `<a href="${esc(dh)}" data-drw="${esc(dh)}" style="color:var(--bad)" ${tip(al.join("\n"))}>${al.length} 条</a>`]] : []];
   return dSec("worker", kvHtml(kv) + `<div class="rn"><button type="button" class="btn" data-drw="${esc(dh)}">调度与任务详情</button><a class="btn" href="${hp}">完整主机页</a></div>`, `<span class="sm mut">任务、队列、资源曲线可在抽屉就地查看或展开完整页</span>`);
 }
-// 在一个池开新的：向导与进度放在这个抽屉里
+// 在一个池开新的：直达且可开无在途操作时自动初始化向导，省掉多余「选人」空壳（#1111）
 function newDrawer(pool) {
-  const o = fops(), op = o.op, P = fPanel(), info = o.pools?.[pool] || {};
+  const o = fops(), op = o.op, info = o.pools?.[pool] || {};
   const priv = (D.fleet?.quota?.private_pools || []).includes(pool) || !!info.private;
   const open = poolOpenState(pool, priv);
-  const h = P.h && !P.sid && P.pool === pool ? P.h : op?.steps && op.kind === "open" && op.pool === pool && !(op.ids || []).length ? opProgress(op) : "";
+  const opHere = !!(op?.steps && op.kind === "open" && op.pool === pool && !(op.ids || []).length);
+  if (canOps() && !LANOFF() && open.canOpen && !op?.active && !opHere
+      && (!FWIZ || (FWIZ.kind === "open" && !FWIZ.sid && FWIZ.pool !== pool))) {
+    FWIZ = {kind: "open", sid: null, pool, person: null, spec: null, gpus: 1, ack: false, newp: "", adv: false};
+    if (LIVE) wizPreview();
+  }
+  const P = fPanel();
+  const h = P.h && !P.sid && P.pool === pool ? P.h : opHere ? opProgress(op) : "";
   return dHead(`<span class="fav">+</span>`, "开新的", esc(pool)) + `<div class="db">${h ? `<div class="card" id="fpanel">${h}</div>${fErr()}`
     : `<div class="card"><div class="rn-note">${open.blocked ? esc(open.reason) : "在这个池开一台：选人、规格与 GPU 卡数，端口自动挑；提交前连平台再核一次。"}</div>
       <div class="rn">${canOps() ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-pool="${esc(pool)}" ${open.canOpen && !op?.active ? "" : "disabled"} ${open.reason ? tip(open.reason) : ""}>选人</button>` : opsNote()}</div>${fErr()}</div>`}</div>`;

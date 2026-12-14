@@ -259,6 +259,7 @@ function storageOverviewCard({
   const bannerHtml = (banners || []).filter(Boolean).map(b => {
     const kind = b.kind || "info";
     if (kind === "alerts") return `<div class="alerts" style="margin-top:8px">${b.html}</div>`;
+    if (kind === "note") return `<div class="storage-note sm">${b.html}</div>`;
     return `<div class="storage-banner sb-${esc(kind)} sm">${b.html}</div>`;
   }).join("");
   const bkHtml = breakdownRows.length
@@ -455,8 +456,8 @@ function colabDriveSec(dr, opts = {}) {
     }
     if (Math.abs(liveGap) >= 0.5) {
       scanDriftNote = liveGap > 0
-        ? `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布多 ${fmtGb(liveGap)} GiB（已以斜纹标出「未统计变动」），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`
-        : `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布少 ${fmtGb(-liveGap)} GiB（进度条按最新占比缩放），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`;
+        ? `当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布多 ${fmtGb(liveGap)} GiB（已斜纹标出「未统计变动」）`
+        : `当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布少 ${fmtGb(-liveGap)} GiB（进度条按最新占比缩放）`;
     }
 
     for (const [p, gb] of projs) {
@@ -504,26 +505,33 @@ function colabDriveSec(dr, opts = {}) {
     const tPct = total > 0 ? Math.round(100 * trash / total) : 0;
     banners.push({
       kind: high ? "bad" : "warn",
-      html: `回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：在 Google Drive 清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。${trashActsHtml}`,
+      html: `${high ? `总盘已用 <b>${usedPct}%</b>（超过 85% 预警线），` : ""}回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。${trashActsHtml}`,
     });
-  } else if (trashActsHtml) {
+  } else if (high) {
     banners.push({
-      kind: "info",
-      html: `回收站当前有 <b>${fmtGb(trash)} GiB</b> 内容，清空可释放空间。${trashActsHtml}`,
+      kind: usedPct >= 95 ? "bad" : "warn",
+      html: `总盘已用 <b>${usedPct}%</b>（超过 85% 预警线，仅剩 ${fmtGb(free)} GiB），建议清理旧产物或清空回收站。`,
     });
   }
-  if (scanDriftNote) {
-    banners.push({kind: "info", html: scanDriftNote});
+  const notes = [];
+  if (!trashAlert && trashActsHtml) {
+    notes.push(`回收站当前有 <b>${fmtGb(trash)} GiB</b> 可清理`);
   }
+  if (scanDriftNote) notes.push(scanDriftNote);
   if (scope === "labmon_only") {
-    banners.push({
-      kind: "info",
-      html: `当前分布为 <b>仅扫描 labmon/</b> 降级口径（全盘超时或条目过多，Drive 其他区域由总额反推）；需要完整分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
-    });
+    notes.push("当前为<b>仅扫描 labmon/</b>降级口径（Drive 其他按总额反推）");
   } else if (!sc) {
+    notes.push("尚未扫描按项占用分布（变动超 64 MiB 且满冷却自动扫）");
+  }
+  const needScanCmd = !!(scanDriftNote || scope === "labmon_only" || !sc);
+  const scanCmd = "labmon colab sync --scan-drive";
+  if (notes.length) {
+    const cmdLine = needScanCmd
+      ? `<div class="storage-note-cmd"><code>${scanCmd}</code><button type="button" class="btn mini-btn" data-copy="${scanCmd}">复制命令</button></div>`
+      : "";
     banners.push({
-      kind: "info",
-      html: `尚未扫描按项占用分布：容量变化超过 64 MiB 且满冷却时会自动扫描，或在本机终端运行 <code>labmon colab sync --scan-drive</code> 立即扫描。`,
+      kind: "note",
+      html: `<div>${notes.join("；")}。</div>${!trashAlert && trashActsHtml ? trashActsHtml : ""}${cmdLine}`,
     });
   }
 
@@ -571,6 +579,7 @@ function colabDriveSec(dr, opts = {}) {
   return wrapFold(inner, sumExtra, high || trashAlert);
 }
 
+let DK_SORT = {col: "b", dir: -1};
 function diskTab() {
   if (D.disk?.detail_omitted && LIVE) ensureDiskDetail();
   const K = diskDetailData();
@@ -626,17 +635,32 @@ function diskTab() {
     const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}`}>目录</span>`;
     return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}`;
   };
-  const rows = K.owners.filter(o => o.t0 != null || o.pending > 0).map(o => { const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name));
+  const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
+  const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
+  const visOwners = K.owners.filter(o => o.t0 != null || o.pending > 0).slice().sort((a, b) => {
+    const aNull = a.t0 == null ? 1 : 0, bNull = b.t0 == null ? 1 : 0;
+    if (aNull !== bNull) return aNull - bNull;
+    const diff = ((a[sortCol] || 0) - (b[sortCol] || 0)) * sortDir;
+    return diff || ((b.b || 0) - (a.b || 0));
+  });
+  const maxB = Math.max(1, ...visOwners.map(o => o.b || 0));
+  const sortTh = (col, lbl, cls = "") => {
+    const on = sortCol === col;
+    const aria = on ? (sortDir < 0 ? "descending" : "ascending") : "none";
+    const arr = on ? (sortDir < 0 ? "↓" : "↑") : "↕";
+    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${lbl}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
+  };
+  const rows = visOwners.map(o => { const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name));
     return o.t0 == null ? `<tr class="link" tabindex="0" data-drw="${esc(DH.person(o.name))}">
       <td>${diskOwnerCell(o, null)}</td>
       <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}" tabindex="0" data-drw="${esc(DH.person(o.name))}">
       <td>${diskOwnerCell(o, h)}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / (K.owners[0]?.b || 1), bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${GB(o.b)}</span></div></td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${GB(o.b)}</span></div></td>
       <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
       <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
       <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`; }).join("");
-  s += `<div class="card"><div class="chd wrap"><b>按人</b><span class="sm mut">共享盘根下的一级目录按名字归人（不分大小写），公共资源与系统目录默认归入「公共」，其余对不上的按目录名列出；点一行看各目录、改归属与提醒线。数字的单位是 GiB；「⇈暴涨」「↑在涨」：照最近的速度 ${HEAT_HI} 天、${HEAT_MID} 天内会占满剩余（悬停看怎么算的）</span></div>
-    <div class="scroll"><table class="dkp"><tr><th>人</th><th>占用</th><th class="r">24 小时</th><th class="r hide-sm">7 天</th><th class="hide-sm">近 30 天</th><th class="r">90 天没改</th><th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div></div>`;
+  s += `<div class="card"><div class="chd wrap"><b>按人</b>${helpTip("disk_overview")}<span class="sm mut">单位 GiB · 点表头可排序 · 点一行看目录明细与归属</span></div>
+    <div class="scroll"><table class="dkp"><tr><th>人</th>${sortTh("b", "占用")}${sortTh("d24", "24 小时", "r")}${sortTh("d7", "7 天", "r hide-sm")}<th class="hide-sm">近 30 天</th>${sortTh("cold", "90 天没改", "r")}<th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div></div>`;
   return s;
 }
 // 人员卡上的一行
@@ -648,19 +672,25 @@ function personDiskLine(n) {
   const alert = o.over ? '<span style="color:var(--bad)">超线</span>' : heatTag(diskHeat(o, burstOf(n)));
   return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}共享盘 ${total}</div>`;
 }
-// 人员抽屉里的「共享盘」：各目录（占用、增量、最近修改、多久重扫），一级目录归给谁，提醒线
+// 人员抽屉里的「共享盘」：默认只读展示各目录名与占用，右上角「管理归属与提醒线」展开下拉与提醒线输入（#1111）
 function diskOwner(n, manage = true, opts = {}) {
   if (D.disk?.detail_omitted && LIVE) ensureDiskDetail();
   const K = diskDetailData(), o = diskOf(n, K), edit = manage && canOps(), compactSummary = !!opts.compactSummary;
   if (!K?.df) return `<div class="empty">还没有共享盘数据。</div>`;
-  const lim = edit ? `<div class="row" style="gap:6px;margin-top:8px"><span class="sm mut">提醒线</span><input id="dklim" class="fld-in" style="width:80px" value="${esc(FDK.limit ?? o?.limit ?? "")}" placeholder="不设" inputmode="decimal" autocomplete="off">
-      <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : o?.limit ? `<div class="sm mut">提醒线 ${o.limit} GiB</div>` : "";
-  if (!o) return `<div class="empty">共享盘上没有归到 ${esc(n)} 的目录。</div>${lim}`;
+  const managing = edit && !!FDK.manage;
+  const manageBtn = edit
+    ? `<button type="button" class="btn mini-btn" data-dkmanage="1" aria-expanded="${managing}">${managing ? "收起管理" : "管理归属与提醒线"}</button>`
+    : "";
+  const lim = managing ? `<div class="row" style="gap:6px;margin-top:8px"><span class="sm mut">提醒线</span><input id="dklim" class="fld-in" style="width:80px" value="${esc(FDK.limit ?? o?.limit ?? "")}" placeholder="不设" inputmode="decimal" autocomplete="off">
+      <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : "";
+  if (!o) {
+    return `${edit ? `<div class="row wrap" style="margin-bottom:6px"><span class="sm mut">${o?.limit ? `提醒线 ${o.limit} GiB` : ""}</span><span class="sp"></span>${manageBtn}</div>` : ""}<div class="empty">共享盘上没有归到 ${esc(n)} 的目录。</div>${lim}${fErr()}`;
+  }
   const names = [...new Set([...(K.names || []), "公共"])];
   const pubSet = new Set((Array.isArray(K.public_dirs) ? K.public_dirs : []).map(x => String(x).toLowerCase()));
   const isDefPub = d => pubSet.has(String(d).toLowerCase());
   const own = d => {
-    if (!edit) return "";
+    if (!managing) return "";
     const cur = K.owners_set?.[d];
     const defLbl = isDefPub(d) ? "默认（公共）" : "按名字（缺省）";
     const opts = [`<option value="">${defLbl}</option>`];
@@ -676,6 +706,17 @@ function diskOwner(n, manage = true, opts = {}) {
     return `<select class="ain sm-sel" data-dkown="${esc(d)}" aria-label="${esc(d)}/ 归给谁">${opts.join("")}</select>`;
   };
   const hasUnits = Array.isArray(o.units);
+  const dirBytes = d => {
+    if (!hasUnits) return null;
+    let sum = 0, hit = false;
+    for (const u of o.units) {
+      if (u.b == null) continue;
+      const up = String(u.u ?? "");
+      const matched = d === "." ? (up === "." || up === "") : (up === d || up.startsWith(d + "/"));
+      if (matched) { sum += u.b; hit = true; }
+    }
+    return hit ? sum : null;
+  };
   const units = hasUnits ? o.units.map(u => { const h = u.b == null ? null : diskHeat(u);
     return `<tr${h ? ` class="heat-${h.lv}"` : ""}><td class="sm" ${tip([u.u, ...(u.top || []).map(([k, b]) => `${k}  ${GB(b)} GiB`)].join("\n"))}><code>${esc(u.u).replaceAll("/", "/<wbr>")}</code>${u.err ? ` <span style="color:var(--bad)" ${tip(u.err)}>出错</span>` : ""}${heatTag(h)}</td>
       ${u.b == null ? `<td class="r mut">还没扫</td><td></td><td></td><td></td>` : `<td class="r">${GB(u.b)}</td><td class="r">${heatNum(h, dGB(u.d24))}</td><td class="r">${GB(u.cold)}</td><td class="r sm">${ago(u.m)}</td>`}
@@ -689,12 +730,18 @@ function diskOwner(n, manage = true, opts = {}) {
     const pendLine = pendNote ? `<div class="sm" style="margin-bottom:4px">${pendNote}</div>` : "";
     return `${pendLine}${body}`;
   }
-  return `<div class="sm" style="margin-bottom:8px">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${pendNote}${heatTag(diskHeat(o, burstOf(n)))}</div>
-    ${o.dirs.map(d => `<div class="row sm" style="gap:6px;margin-bottom:4px"><code>${esc(d === "." ? "（根目录下的文件）" : d + "/")}</code>${d === "." || !edit ? "" : `<span class="mut">归给</span>${own(d)}`}</div>`).join("")}
-    ${body}${lim}${fErr()}`;
+  const limTag = o.limit && !managing ? ` · 提醒线 ${o.limit} GiB` : "";
+  const dirsHtml = managing
+    ? `<div class="dk-manage-box">${o.dirs.map(d => `<div class="row sm" style="gap:6px;margin-bottom:4px"><code>${esc(d === "." ? "（根目录下的文件）" : d + "/")}</code>${d === "." ? "" : `<span class="mut">归给</span>${own(d)}`}</div>`).join("")}${lim}</div>`
+    : `<div class="dk-dir-chips">${o.dirs.map(d => {
+      const b = dirBytes(d), lbl = d === "." ? "（根目录下的文件）" : d + "/";
+      return `<span class="chip"><code>${esc(lbl)}</code>${b != null ? ` <span class="mut num">${GB(b)} GiB</span>` : ""}</span>`;
+    }).join("")}</div>`;
+  return `<div class="row wrap dk-own-hd"><div class="sm">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${limTag}${pendNote}${heatTag(diskHeat(o, burstOf(n)))}</div>${manageBtn ? `<span class="sp"></span>${manageBtn}` : ""}</div>
+    ${dirsHtml}${body}${fErr()}`;
 }
 async function diskSet(body) {
-  try { await fleetPost("disk", body); FDK = {}; etagClear("disk:detail"); DISK_DET.gen = null; DISK_DET.errGen = null; await collectNow(true); } catch (e) { FERR = e.message || String(e); render(false); }
+  try { await fleetPost("disk", body); FDK = body.dir ? {manage: !!FDK.manage} : {}; etagClear("disk:detail"); DISK_DET.gen = null; DISK_DET.errGen = null; await collectNow(true); } catch (e) { FERR = e.message || String(e); render(false); }
 }
 // 独立主机的本地工作盘（#114）：h.work_disk（disk.host_work_disk 生成，唯一实现）。
 // 持久保存、不会随续租清空，且 labmon 绝不自动删除 projects/ 下的产物与日志；仅标出 14 天闲置可回收目录。

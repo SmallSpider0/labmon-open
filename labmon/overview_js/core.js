@@ -637,20 +637,35 @@ function morePanel(r, nm = navModel(r)) {
       ${groups.map(([g, xs]) => `<div class="mgrp">${esc(g)}</div><div class="mcard">${xs.map(candRow).join("")}</div>`).join("")}`;
   }
   const {top, secs, me} = nm;
+  const {ids: barIds} = tabbarSlots(r, nm), inBar = new Set(barIds);
   const row = x => `<a class="mrow${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
     ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}${icon("chevr")}</a>`;
   const grp = (name, rows) => rows.length ? `<div class="mgrp">${name}</div><div class="mcard">${rows.join("")}</div>` : "";
-  const quick = [], quickTopKeys = new Set();
+  const quick = [], quickKeys = new Set();
   const qItem = x => `<a class="mq-item${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b><span class="sm mut">${esc(x.sub || "")}</span></span>${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}</a>`;
-  // 右下「更多」第一排直达共享盘（#775）：有共享盘时排首位，随后算力池 / 我的账号 / 使用说明，并与下方「工作台」去重
-  const diskTop = top.find(x => x.k === "disk");
-  if (diskTop) { quick.push(qItem(diskTop)); quickTopKeys.add("disk"); }
-  const poolTop = top.find(x => x.k === "pool");
-  if (poolTop) { quick.push(qItem(poolTop)); quickTopKeys.add("pool"); }
-  if (me) quick.push(qItem({...me, sub: me.sub || "我的账号"}));
-  quick.push(qItem({href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"}));
+  const manageItems = secs.find(g => g.id === "manage")?.items || [];
+  // 右下「更多」顶部快捷网格优先放不在底栏的高频入口，并与底栏及下方分组自动去重（#775、#1111）
+  const quickCands = [
+    top.find(x => x.k === "disk"),
+    top.find(x => x.k === "pool"),
+    manageItems.find(x => x.k === "people"),
+    manageItems.find(x => x.k === "log"),
+    me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
+    top.find(x => x.k === "home"),
+    top.find(x => x.k === "hosts"),
+    {k: "help", href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"},
+  ];
+  for (const x of quickCands) {
+    if (!x || inBar.has(x.k) || quickKeys.has(x.k)) continue;
+    quick.push(qItem(x));
+    quickKeys.add(x.k);
+  }
   const quickBar = `<div class="mquick${quick.length === 1 ? " single" : ""}">${quick.join("")}</div>`;
   const renderSec = g => {
+    if (g.id === "manage") {
+      const rest = g.items.filter(x => !quickKeys.has(x.k) && !inBar.has(x.k));
+      return grp(g.name, rest.map(row));
+    }
     if (g.id === "host") {
       const real = g.items.filter(x => x.id), tail = g.items.filter(x => !x.id);
       if (real.length > MORE_HOST_LIMIT) {
@@ -664,7 +679,7 @@ function morePanel(r, nm = navModel(r)) {
     }
     return grp(g.name, g.items.flatMap(x => [row(x), ...(x.subs || []).map(([label, href, ico]) => row({label, href, ico, on: location.hash === href}))]));
   };
-  const restTop = top.filter(x => !quickTopKeys.has(x.k));
+  const restTop = top.filter(x => !quickKeys.has(x.k) && !inBar.has(x.k));
   return `<div class="mhd"><b>全部</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
     + quickBar
     + grp("工作台", restTop.map(row)) + secs.map(renderSec).join("");

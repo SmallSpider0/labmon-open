@@ -203,8 +203,14 @@ module.exports = function register(ctx) {
       has(page(lanU, "#/ext/new"), dualStr, "接入主机抽屉 AI 提示词应包含完整内网 + 公网双入口");
       has(page(lanU, "#/project/new"), dualStr, "新建项目抽屉 AI 提示词应包含完整内网 + 公网双入口");
       const home852 = page(lanU, "#/");
-      const m852 = home852.match(new RegExp(dualStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || [];
-      ok(m852.length >= 2, `首页新手 4 步卡的上手与登记项目两处提示词都应带双入口（命中 ${m852.length} 次）`);
+      has(home852, dualStr, "步骤 2 未完成时首页新手卡步骤 2 提示词应带双入口");
+      has(home852, "完成步骤 2 后继续", "步骤 2 未完成时步骤 4 应置灰提示避免出现两个同名主按钮");
+      ok((home852.match(/复制给 AI 开始上手/g) || []).length === 1, "步骤 2 未完成时首页新手卡只应出现 1 个「复制给 AI 开始上手」按钮");
+      run(lanU, 'ME = {...ME, tokens: [{id: "t1", name: "cli"}]}; ACC.me = ME;');
+      const home852s2 = page(lanU, "#/");
+      has(home852s2, dualStr, "步骤 2 完成后步骤 4 登记项目提示词应带双入口");
+      has(home852s2, "复制给 AI 开始上手", "步骤 2 完成后步骤 4 应展示登记项目主按钮");
+      run(lanU, 'ME = {...ME, tokens: []}; ACC.me = ME;');
       const exactGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "${pub852}", public_exact: true, has_ca: true}})`);
       has(exactGuide, `${lan852}/login?setup&name=amy`);
       has(exactGuide, `${pub852}/login?setup&name=amy`);
@@ -491,8 +497,18 @@ module.exports = function register(ctx) {
     ok(!h.includes('data-acc="rm"') && !h.includes('data-accf="add"'), "名单展开了添加表单或危险操作");
     const boss = page(A, "#/admin/users/boss");
     has(boss, 'data-acc="role" data-n="boss" disabled', "最后一个管理员的撤销该置灰");
-    ok(!boss.includes('data-acc="reset"') && !boss.includes('data-acc="rm"'), "自己不该有重置、删除");
-    has(page(A, "#/admin/users/amy"), 'data-acc="rm" data-n="amy"');
+    run(A, 'popToggle("menu:acc-ops", "boss")');
+    const bossMenu = page(A, "#/admin/users/boss");
+    ok(!bossMenu.includes('data-acc="reset"') && !bossMenu.includes('data-acc="rm"'), "自己不该有重置、删除");
+    run(A, 'popClose()');
+    const amyClosed = page(A, "#/admin/users/amy");
+    has(amyClosed, 'data-popmenu="acc-ops" data-id="amy"', "底部账号操作应收敛为 popMenu 触发器");
+    ok(!amyClosed.includes('data-acc="rm" data-n="amy"'), "未展开账号操作菜单时不应直接铺开删除按钮");
+    run(A, 'popToggle("menu:acc-ops", "amy")');
+    const amyOpen = page(A, "#/admin/users/amy");
+    has(amyOpen, 'data-acc="reset" data-n="amy"');
+    has(amyOpen, 'data-acc="urv" data-n="amy"');
+    has(amyOpen, 'data-acc="rm" data-n="amy"');
     run(A, `accAct("rm", {n: "amy"})`);
     const p = page(A, "#/admin/users/amy"); has(p, "删除账号 amy"); has(p, 'data-acc="rmgo" data-n="amy"');
     const U = accCtx(OVU, USER_ME, "#/admin/users");
@@ -1412,12 +1428,15 @@ module.exports = function register(ctx) {
     const dkEmpty = page(accCtx(emptyDiskSnap, P_ONLY), "#/disk"); clean(dkEmpty, "#549 无目录空态");
     has(dkEmpty, "共享盘上暂无本人目录。");
     ok(!dkEmpty.includes("尚未关联组内人员"), "纯池用户共享盘空态不应误报尚未关联组内人员");
-    // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「全部的人」下拉筛选框；带 ?who=xxx 时显示；管理员正常显示
+    // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「全部的人」下拉筛选框；带 ?who=xxx 时在筛选面板显示；管理员展开筛选面板正常显示
+    run(U, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const logU = page(U, "#/log"); clean(logU, "#549 普通用户记录页");
     ok(!logU.includes('data-lg="who"') && !logU.includes("全部的人"), "普通用户无人员列表时应隐藏空的「全部的人」筛选框");
     const logUWho = page(U, "#/log?who=pooluser"); clean(logUWho, "#549 带 who 参数记录页");
     has(logUWho, 'data-lg="who"');
-    const logA = page(accCtx(OV, ADMIN_ME), "#/log"); clean(logA, "#549 管理员记录页");
+    const AdmLog = accCtx(OV, ADMIN_ME);
+    run(AdmLog, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
+    const logA = page(AdmLog, "#/log"); clean(logA, "#549 管理员记录页");
     has(logA, 'data-lg="who"'); has(logA, "全部的人");
     // 5. 主机页：非管理员隐藏恒空的「worker 日志」Tab；管理员正常显示
     const hid = snap.hosts[0].id;
@@ -1835,9 +1854,9 @@ module.exports = function register(ctx) {
     has(h0, ">账号登录</button>");
     has(h0, ">用设置码激活</button>");
     has(h0, 'placeholder="你自设的口令（不是设置码）"');
-    has(h0, "首次使用或刚重置口令？");
-    has(h0, "用设置码设口令 →");
-    has(h0, "人员与账号");
+    has(h0, "首次使用或忘了口令？");
+    has(h0, "用设置码激活 →");
+    ok(!h0.includes('class="newbie"'), "登录页表单下不应再堆叠重复蓝底 .newbie 横条");
     ok(!h0.includes("组内服务器 → 人员"), "登录页不应残留过时路径「组内服务器 → 人员」");
     ok(el(L, "code-tip").hidden === true, "空口令时设置码提示应隐藏");
 

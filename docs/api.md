@@ -97,7 +97,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 | 路由 | 要什么 |
 |---|---|
-| `GET /login`、`GET /healthz`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
+| `GET /login`、`GET /healthz`、`GET /manifest.webmanifest`、`GET /apple-touch-icon.png`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
 | `GET /assets/<name>`（带内容哈希的静态 JS/CSS 白名单资源） | `read`（须登录，未登录回 401，不匿名暴露；仅查内存白名单，绝不访问任意文件系统路径） |
 | `GET /intro.html`（按需图文版架构与算法介绍） | `read`（须登录，未登录照常跳转 `/login`；供帮助抽屉按需原地拉取并以 Shadow DOM 隔离渲染，按需读取仓库 `docs/intro.html`，绝不内联进主页，文件缺失返回 404） |
 | `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/p/<id>/snapshot.json` 与 `/overview.json` 中推演瓶颈归因 `eta_reasons` 与可选保守完成上界 `eta_hi` 仅含纯枚举与数字且经 `clean_eta_reasons`/`clean_eta_hi` 白名单清洗，他人任务 `running[].prog_min` 由普通用户视图自动剥离，零隐私泄露；`/api/me` 另透出内网/公网双入口根地址 `board_urls: {"lan", "public", "public_exact"}`、`has_ca`（优先采用 `[server].public_url` 完整公网地址）、管理员二选一开关 `ssh_setup: bool`（缺省 `false` 表示已配好，无需额外配 SSH）与轻量实验室 SSH 入口 `ssh_hosts: [{"id", "label", "ssh", "port", "pool", "tier", "tag"}]`（仅当 `ssh_setup == true` 时经 `users.accessible_ssh_hosts` 下发本人有权使用的活跃实验室 SSH 主机，`ssh_setup == false` 时直接返回 `[]`；严格排除他人机、个人电脑/个人独立机、借用机、已归还机、出站 Agent 机、临时机与回环/本机，普通用户不泄露无权池名，绝不含私钥路径或凭据且未登录 401 零泄露）；`/api/disk` 返回总盘概况与本人共享盘目录；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`） |

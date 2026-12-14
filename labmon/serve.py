@@ -2265,6 +2265,12 @@ class Handler(BaseHTTPRequestHandler):
         # 页面自带图标；浏览器照样来要，回个空的，不进日志
         return self._send(204, b"", "image/x-icon")
 
+    def _get_manifest(self, who: U.Ident | None, path: str) -> None:
+        return self._send(200, C.pwa_manifest(), "application/manifest+json; charset=utf-8", cache="public, max-age=3600")
+
+    def _get_apple_touch_icon(self, who: U.Ident | None, path: str) -> None:
+        return self._send(200, C.pwa_icon_png(), "image/png", cache="public, max-age=86400")
+
     def _get_healthz(self, who: U.Ident | None, path: str) -> None:
         return self._json(200, health())
 
@@ -4556,6 +4562,8 @@ _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False, handler=No
 ROUTES = [
     _R("GET", r"/login", OPEN, handler="_get_login"),
     _R("GET", r"/favicon\.ico", OPEN, handler="_get_favicon"),
+    _R("GET", r"/manifest\.webmanifest", OPEN, handler="_get_manifest"),
+    _R("GET", r"/apple-touch-icon\.png", OPEN, handler="_get_apple_touch_icon"),
     _R("GET", r"/healthz", OPEN, handler="_get_healthz"),               # /healthz：TX 的看门狗探活，只回四项（health，#165）
     _R("POST", r"/api/login", OPEN, handler="_api_login"),
     _R("POST", r"/api/setup", OPEN, handler="_api_setup"),

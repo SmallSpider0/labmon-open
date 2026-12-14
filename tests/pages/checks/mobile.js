@@ -363,11 +363,17 @@ module.exports = function register(ctx) {
     const m0 = el(AM, "morep").innerHTML;
     clean(m0, "#766/#775 手机更多面板（折叠态）");
     has(m0, 'class="mquick"', "「更多」菜单顶部应渲染紧凑横栏 .mquick");
-    ok(m0.indexOf('class="mquick"') < m0.indexOf("工作台"), "顶部快捷横栏应位于工作台上方");
     has(m0, 'href="#/disk"');
-    has(m0, 'href="#/me"');
+    has(m0, 'href="#/people"', "不在底栏的「人员与账号」应直达顶部快捷网格");
+    has(m0, 'href="#/log"', "不在底栏的「记录」应直达顶部快捷网格");
     has(m0, 'href="#/help"');
+    ok(!m0.includes('class="mgrp">工作台<'), "默认底栏已放总览与主机时「更多」面板应自动去重省略「工作台」分组");
+    ok(!m0.includes('href="#/me"'), "默认底栏已放「我的」时「更多」面板不应重复占位");
     ok((m0.match(/href="#\/help"/g) || []).length === 1, "「使用说明」在「更多」面板中不应底部重复");
+    // 自定义移出底栏的入口应自动回填至「更多」顶部快捷网格
+    run(AM, 'tabbarEditAct("rm", "me"); MORE = true; drawNav();');
+    has(el(AM, "morep").innerHTML, 'href="#/me"', "将「我的」移出底栏后应自动出现在「更多」顶部快捷网格");
+    run(AM, 'tabbarEditAct("reset"); MORE = true; drawNav();');
     has(m0, "主机 M4");
     ok(!m0.includes("主机 M5"), "超过 4 台主机时默认只展示前 4 台");
     has(m0, 'data-mhosts="1"');
@@ -679,5 +685,129 @@ module.exports = function register(ctx) {
       clean(out, name);
       assertAllTablesInScroll(out, name);
     }
+  });
+
+  t("mobile", "#1111 批 C：PWA 壳层、安全区、按人排序、Colab 横幅合并、星标阈值、单池精简、开机直达与细节打磨", () => {
+    const {OV, OVS, ADMIN_ME, accCtx, USERS, clickOn, fire} = ctx;
+    const css = ovHtml.replace(/\s+/g, " ");
+    // 1. PWA 头标签、安全区与顶栏健康态窄屏隐藏、侧栏说明中性样式、帮助抽屉单行底栏
+    for (const kw of ['apple-mobile-web-app-capable', 'apple-mobile-web-app-title', 'prefers-color-scheme: light',
+                      'prefers-color-scheme: dark', 'href="manifest.webmanifest"', 'href="apple-touch-icon.png"']) {
+      has(ovHtml, kw, `overview.html 缺少 PWA 标签 ${kw}`);
+    }
+    has(css, "padding: calc(7px + env(safe-area-inset-top)) 12px 7px;", "窄屏顶栏应适配刘海屏顶部安全区");
+    has(css, ".bar-top .psess.psess-ok { display: none; }", "窄屏总览正常在线态应隐藏平台登录胶囊防折行");
+    ok(!css.includes(".sfoot .nav.help-nav {"), "侧栏底部「使用说明」应改为中性样式，不再保留高亮蓝框");
+    has(css, ".pin-btn:not(.on) { opacity: 0; }", "桌面端未置顶星标应悬停显现");
+
+    // 2. 帮助抽屉底部将完整图文指南与上一节/下一节收进同一 .help-foot 行
+    const A = accCtx(OV, ADMIN_ME, "#/help/overview");
+    const hlp = drw(A, "#/help/overview");
+    clean(hlp, "#1111 帮助抽屉底栏");
+    const footM = hlp.match(/<div class="help-foot">([\s\S]*?)<\/div><\/div>$/);
+    ok(footM && footM[1].includes("help-deep-foot") && footM[1].includes("help-pager"), "完整图文指南与翻页按钮应收在同一个 .help-foot 中");
+
+    // 3. 共享盘「按人」表头排序与长说明收进 helpTip
+    const dk0 = page(A, "#/disk");
+    clean(dk0, "#1111 共享盘排序前");
+    has(dk0, 'data-help="disk_overview"', "按人卡标题应复用 helpTip(disk_overview)");
+    ok(!dk0.includes("共享盘根下的一级目录按名字归人（不分大小写）"), "按人卡标题不应再残留 95 字长说明");
+    run(A, 'DK_SORT = {col: "d24", dir: -1}');
+    const dkD24 = page(A, "#/disk");
+    has(dkD24, 'class="dk-sort on r" aria-sort="descending"><button type="button" class="dk-th-btn" data-dksort="d24"', "按 24 小时降序应标箭头与 aria-sort");
+    run(A, 'DK_SORT = {col: "b", dir: -1}');
+
+    // 4. Colab Drive 多横幅合并：非高优提示合并为 1 条灰底 .storage-note 并附复制命令
+    const dLow = run(A, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}, scan: {scope: "labmon_only", at: ${NOW - 600}, projects: {"proj-a": 10}, shared: {}, other_drive_gb: 10, trashed_gb: 0.2}}, {card: true})`);
+    clean(dLow, "#1111 Colab Drive 非高优合并注记");
+    ok(!dLow.includes('class="storage-banner'), "非高优场景不应展示醒目彩色横幅");
+    ok((dLow.match(/class="storage-note /g) || []).length === 1, "多个非高优口径/漂移提示应合并为 1 条紧凑灰底注记");
+    has(dLow, 'data-copy="labmon colab sync --scan-drive"', "紧凑灰底注记应附单行刷新命令复制按钮");
+    const dHigh = run(A, `colabDriveSec({total_gb: 100, used_gb: 90, free_gb: 10, trash_gb: 0, at: ${NOW - 60}}, {card: true})`);
+    has(dHigh, 'class="storage-banner sb-warn', "超过 85% 预警线应保留醒目告警横幅");
+
+    // 5. 星标阈值：项目 <3 且无置顶、主机 ≤4 且无置顶时隐藏无意义常驻 ☆
+    const smallSnap = clone(OVS);
+    smallSnap.projects = smallSnap.projects.slice(0, 2);
+    smallSnap.hosts = smallSnap.hosts.slice(0, 2);
+    const AS = accCtx(smallSnap, ADMIN_ME, "#/");
+    const hSmall = page(AS, "#/");
+    ok(!hSmall.includes('data-hpin="project"'), "项目 <3 且无置顶时应隐藏置顶星标");
+    ok(!hSmall.includes('data-hpin="host"'), "主机 ≤4 且无置顶时应隐藏置顶星标");
+    const bigSnap = clone(OVS);
+    bigSnap.projects = Array.from({length: 3}, (_, i) => ({...clone(OVS.projects[0]), id: `p${i}`, title: `项目${i}`}));
+    bigSnap.hosts = Array.from({length: 5}, (_, i) => ({...clone(OVS.hosts[0]), id: `h${i}`, label: `主机${i}`}));
+    const AB = accCtx(bigSnap, ADMIN_ME, "#/");
+    const hBig = page(AB, "#/");
+    has(hBig, 'data-hpin="project"', "项目 ≥3 时应渲染置顶星标");
+    has(hBig, 'data-hpin="host"', "主机 >4 时应渲染置顶星标");
+
+    // 6. 算力池页：仅 1 个池时省略顶部 4 张汇总 KPI 卡，且池卡头不重复 poolQueueText
+    const onePoolSnap = clone(OV);
+    onePoolSnap.pool = {pools: [clone(OV.pool.pools[0])]};
+    const AP1 = accCtx(onePoolSnap, ADMIN_ME, "#/pool");
+    const pp1 = page(AP1, "#/pool");
+    clean(pp1, "#1111 单池算力池页");
+    ok(!pp1.includes('<div class="kpis">'), "仅 1 个算力池时应省略顶部重复的 4 张汇总 KPI 卡");
+    ok((pp1.match(/共享清单 \d+ 条/g) || []).length <= 1, "单池卡头部与排队区不应重复显示 poolQueueText");
+
+    // 7. 人员抽屉「账号与权限」：已归档项目默认折叠、接入指引压缩 1 句且复制按钮在标题右侧
+    const LArch = {...USERS, users: USERS.users.map(u => u.name === "amy" ? {...u, archived: [{id: "old-p", title: "旧课题", revision: "1"}]} : u)};
+    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(LArch)}`);
+    const accH = page(A, "#/admin/users/amy");
+    clean(accH, "#1111 账号抽屉折叠归档与精简指引");
+    has(accH, 'class="dfold acc-arch-fold"><summary class="sm mut">已归档项目（1）</summary>', "已归档项目应默认收进折叠区");
+    has(accH, 'data-acc="prestore" data-n="amy" data-p="old-p"', "折叠区内应保留恢复按钮");
+    has(accH, 'data-acc="pdel" data-n="amy" data-p="old-p"', "折叠区内应保留永久删除按钮");
+    ok(/<b>接入指引<\/b><span class="sp"><\/span><button[^>]*>复制接入指引<\/button>/.test(accH), "复制接入指引按钮应位于卡片标题右侧");
+
+    // 8. newDrawer：直达 #/hosts/scm/new/<pool> 可开且无在途操作时自动初始化 FWIZ 直接展示向导，关闭按钮/Esc/切抽屉均在渲染背景前清理 FWIZ 不残留「开机向导开着」
+    const AN = accCtx(OV, ADMIN_ME, "#/hosts/scm");
+    run(AN, 'FWIZ = null; wizPreview = () => {}');
+    const nd = drw(AN, "#/hosts/scm/new/pool-private");
+    clean(nd, "#1111 newDrawer 自动进入向导");
+    ok(run(AN, 'FWIZ && FWIZ.kind === "open" && FWIZ.pool === "pool-private"'), "直达可开池的 newDrawer 应自动初始化 FWIZ");
+    has(nd, 'id="fpanel"', "应直接展示向导面板，省掉多余「选人」空壳");
+    run(AN, 'fopAct("wizcancel")');
+    ok(run(AN, 'FWIZ === null && !route().drw'), "在 newDrawer 点取消应清空 FWIZ 并关闭抽屉");
+    // 8a. 点关闭按钮关闭 newDrawer：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    ok(run(AN, '!!FWIZ && DKEY === "new:pool-private"'), "重新打开 newDrawer 应再次初始化 FWIZ");
+    clickOn(AN, "[data-dclose]", {dclose: ""});
+    ok(run(AN, 'FWIZ === null && !route().drw'), "点关闭按钮应清理 FWIZ 并关抽屉");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "关闭按钮关掉 newDrawer 后背景页不得残留「开机向导开着」");
+    // 8b. 按 Esc 关闭 newDrawer：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    fire(AN, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
+    ok(run(AN, 'FWIZ === null && !route().drw'), "按 Esc 应清理 FWIZ 并关抽屉");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "按 Esc 关掉 newDrawer 后背景页不得残留「开机向导开着」");
+    // 8c. 从 newDrawer 直接切换到其他抽屉（如 #/hosts/scm/auto）：背景 #view 不残留「开机向导开着」
+    run(AN, 'nav("#/hosts/scm/new/pool-private")');
+    run(AN, 'nav("#/hosts/scm/auto")');
+    ok(run(AN, 'FWIZ === null && route().drw?.k === "auto"'), "从 newDrawer 切去其他抽屉应清理 FWIZ");
+    ok(!el(AN, "view").innerHTML.includes("开机向导开着"), "从 newDrawer 切去其他抽屉后背景页不得残留「开机向导开着」");
+
+    // 9. P2-2 回归：diskOwner 根文件 "." 与未拆分一级目录共存时不重复计入根目录占用
+    const rootSnap = clone(OV);
+    const g = 1024 ** 3;
+    rootSnap.disk.owners = [
+      {name: "ROOTTEST", person: true, public: false, b: 12 * g, d24: 0, d7: 0, cold: 0, n: 2, m: NOW, t0: NOW, pending: 0,
+       dirs: [".", "alpha"], units: [{u: ".", b: 2 * g, d24: 0, cold: 0, m: NOW, t: NOW}, {u: "alpha", b: 10 * g, d24: 0, cold: 0, m: NOW, t: NOW}]},
+    ];
+    const AR = accCtx(rootSnap, ADMIN_ME, "#/disk");
+    const rootHtml = run(AR, 'FDK = {}; diskOwner("ROOTTEST", true)');
+    has(rootHtml, "（根目录下的文件）</code> <span class=\"mut num\">2.0 GiB</span>", "根目录仅汇总 . 与空路径，不得把未拆分一级目录 alpha 重复算入");
+    has(rootHtml, "alpha/</code> <span class=\"mut num\">10.0 GiB</span>", "未拆分一级目录 alpha 应独立显示 10.0 GiB");
+
+    // 10. P2-3 回归：记录页筛选面板走 POP 单例，Esc 关闭并回焦触发按钮 #lgfilt-btn
+    const AL = accCtx(OV, ADMIN_ME, "#/log");
+    run(AL, 'LOG = {key: "", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
+    clickOn(AL, "button[data-lg]", {lg: "filt"});
+    ok(run(AL, 'POP && POP.k === "menu:lgfilt" && POP.trigger === "lgfilt-btn"'), "点击筛选按钮应走 POP 单例并记录 trigger");
+    has(el(AL, "view").innerHTML, 'id="lgfilt-panel"', "展开态应渲染筛选面板");
+    run(AL, 'FOC_LOG = null; const btn = {focus() { FOC_LOG = "lgfilt-btn"; }}; const _origGet = document.getElementById; document.getElementById = id => id === "lgfilt-btn" ? btn : _origGet.call(document, id);');
+    fire(AL, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
+    ok(run(AL, 'POP === null'), "按 Esc 应关闭记录筛选 POP");
+    ok(run(AL, 'FOC_LOG === "lgfilt-btn"'), "按 Esc 关闭记录筛选后应回焦至 #lgfilt-btn，实际：" + run(AL, 'FOC_LOG'));
   });
 };

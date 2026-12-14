@@ -174,7 +174,7 @@
 | 165 | 组内 GPU 负载归类与按路径归人 | `fleet.classify`、`fleet.mark_keepalive`、`disk.whose`（复用 `disk.owner_of`） |
 | 166 | 进程脚本解析、ka.sh 保活归属与借前核对 | `worker.pure.script_arg`（worker `script_of` / `ka_owned` 与 `fleet._abs_script` 共用）、`ka.sh` `ka_procs`、`fleet_probe.sh` `script_abs`、`fleet_guard.sh` `kacheck`、`borrow._ka_miss` |
 | 167 | 固定配色分配与项目主色 | `config.PALETTE`、`config.validate_project_color`、`config.is_legacy_gray`、`config.pick_color`、`config.effective_project_color`、`config.group_count`、`config.effective_group_color`、`overview._sync_project_colors`；页面 `projectColorDot`（common.js） |
-| 168 | 页面渲染、数据注入与带哈希静态资源表 | `collect.render_page`（`_inline_template`）、`collect.static_assets`、`collect.write_page`、`collect.fill` / `fill_raw` |
+| 168 | 页面渲染、数据注入、PWA 静态清单图标与带哈希静态资源表 | `collect.render_page`（`_inline_template`）、`collect.static_assets`、`collect.pwa_manifest`、`collect.pwa_icon_png`、`collect.write_page`、`collect.fill` / `fill_raw` |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，与第 214 条 `expiryOf`/`expiryHtml` 共用） |
 | 170 | 悬停提示与项目页 KPI 详情抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind`（common.js）；`KPI_MAP` / `openKpi` / `closeKpi` / `placeKpiModal` / `renderKpiModal`（page.js） |
 | 171 | 工作台导航、统一主机页与手机可编辑底栏 | `navModel` / `addHostItem` / `canAddHost` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop`（overview_js/core.js）；`hostsPage` / `hostsTabs` / `hasScmTab` / `hostsAllTab` / `hostsScmTab` / `hostsCustomTab` / `colabTab` / `diskPage` / `peoplePage` / `summaryStrip` / `hostsEmptyState` / `standaloneHosts` / `standaloneMetaNeed` / `standaloneFeedback` / `hostDrawer`（overview_js/fleet.js） |

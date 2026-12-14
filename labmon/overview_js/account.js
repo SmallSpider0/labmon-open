@@ -2318,12 +2318,25 @@ function accountSections(u, L) {
     accGo("sshsetupgo", u.name, "确认"));
   const sshSetupHint = u.ssh_setup && !u.has_lab_ssh
     ? `<div class="sm mut" style="flex-basis:100%">暂无已分配的实验室 SSH 主机，分配主机或加入共有池后生效</div>` : "";
-  const reset = self ? "" : popConfirm(b("reset", "", "重置口令"), pk("reset"),
-    `<b>重置 ${n} 的口令</b>：原口令立即失效，这人已登录的浏览器都要重新登录，${u.tokens.length ? `${u.tokens.length} 个令牌一并吊销（命令行与实验会话要重新 labmon login）` : "令牌也一并吊销"}。给一个新的设置码（24 小时有效），交给这人在登录页设新口令。${err}`, accGo("resetgo", u.name, "重置"));
-  const rv = popConfirm(b("urv", "", "吊销全部会话与令牌", !nk, nk ? "" : "没有会话与令牌"), pk("urv"),
-    `<b>吊销 ${n} 的全部会话与令牌</b>（${u.sessions.length} 个会话、${u.tokens.length} 个令牌）：下一次请求就失效，口令不变。${err}`, accGo("urvgo", u.name, "吊销"));
-  const rm = self ? "" : popConfirm(b("rm", "danger", "删除", last, last ? "最后一个管理员删不掉" : ""), pk("rm"),
-    `<b>删除账号 ${n}</b>：这人的会话、令牌与推送配置一并删除，名下项目归管理员。${err}`, accGo("rmgo", u.name, "删除", true));
+  const opsItems = [
+    !self ? {label: "重置口令", sub: "生成 24 小时设置码并吊销现有令牌", attrs: `data-acc="reset" data-n="${n}"`} : null,
+    {label: "吊销全部会话与令牌", sub: nk ? `${u.sessions.length} 个会话、${u.tokens.length} 个令牌` : "当前无会话与令牌", disabled: !nk, attrs: `data-acc="urv" data-n="${n}"`},
+    !self ? {sep: true} : null,
+    !self ? {label: "删除账号", sub: last ? "最后一个管理员删不掉" : "会话、令牌与推送一并删除", danger: true, disabled: last, attrs: `data-acc="rm" data-n="${n}"`} : null,
+  ];
+  const opsMenu = popMenu("acc-ops", u.name, {label: "账号操作", cls: "mini-btn", id: "acc-ops-" + u.name}, opsItems, {
+    subPops: [
+      {open: !self && pk("reset"),
+        body: `<b>重置 ${n} 的口令</b>：原口令立即失效，这人已登录的浏览器都要重新登录，${u.tokens.length ? `${u.tokens.length} 个令牌一并吊销（命令行与实验会话要重新 labmon login）` : "令牌也一并吊销"}。给一个新的设置码（24 小时有效），交给这人在登录页设新口令。${err}`,
+        go: accGo("resetgo", u.name, "重置")},
+      {open: pk("urv"),
+        body: `<b>吊销 ${n} 的全部会话与令牌</b>（${u.sessions.length} 个会话、${u.tokens.length} 个令牌）：下一次请求就失效，口令不变。${err}`,
+        go: accGo("urvgo", u.name, "吊销")},
+      {open: !self && pk("rm"),
+        body: `<b>删除账号 ${n}</b>：这人的会话、令牌与推送配置一并删除，名下项目归管理员。${err}`,
+        go: accGo("rmgo", u.name, "删除", true)},
+    ],
+  });
   const pick = L.hosts || [], open = pk("hosts");
   const hostHint = L.hosts_error ? "主机清单暂不可用" : "主机清单里没有可分配的主机";
   const edit = adm ? "" : popConfirm(b("hosts", "mini-btn", "分配主机", !pick.length, !pick.length ? hostHint : ""),
@@ -2340,15 +2353,20 @@ function accountSections(u, L) {
       `<button class="btn pri" data-acc="pownergo" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>确认移交</button>`);
     return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${lbl}${poPop}</span>`;
   }).join(" ") || "暂无直接归属项目";
-  const archRows = (u.archived || []).map(a => {
+  const archList = u.archived || [];
+  const archRows = archList.map(a => {
     const eid = esc(a.id), erev = esc(a.revision || ""), ttl = a.title && a.title !== a.id ? `${esc(a.title)}（<code>${eid}</code>）` : `<code>${eid}</code>`;
     const rBtn = `<button class="btn mini-btn" data-acc="prestore" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>恢复</button>`;
     const dOpen = popIs("acc-pdel", a.id);
     const dBtn = `<button class="btn mini-btn danger" data-acc="pdel" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>永久删除</button>`;
     const dPop = popConfirm(dBtn, dOpen, dOpen ? `<b>永久删除已归档项目 ${eid}</b><p class="sm mut">仅删除看板登记目录与归档记录，不动共享盘实验文件与用量日志；删完无法从已归档恢复。</p>${err}` : "",
       `<button class="btn pri dz" data-acc="pdelgo" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>确认删除</button>`);
-    return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${ttl}${rBtn}${dPop}</span>`;
-  }).join(" ");
+    return `<div class="acc-arch-row"><span class="acc-arch-ttl">${ttl}</span><span class="row" style="gap:4px;flex:none">${rBtn}${dPop}</span></div>`;
+  }).join("");
+  const archOpen = archList.some(a => popIs("acc-pdel", a.id));
+  const archSec = archList.length
+    ? `<details class="dfold acc-arch-fold"${archOpen ? " open" : ""}><summary class="sm mut">已归档项目（${archList.length}）</summary><div class="acc-arch-list">${archRows}</div></details>`
+    : "";
   const poolDisp = (u.pools || []).map(poolEntryHtml);
   const hasExtra = !!(u.member_hosts?.length || poolDisp.length);
   const hosts = adm ? "全部主机 · 管理员权限" : L.hosts_error ? hostHint
@@ -2361,20 +2379,23 @@ function accountSections(u, L) {
     + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>',
       `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>`)
     + permissionRow("直接归属项目", projects)
-    + (archRows ? permissionRow("已归档项目", archRows) : "")
     + permissionRow("主机使用权限", hosts, edit);
   const items = xs => xs.length ? `<div class="ulist">${xs.map(x => accItem(x, L.scope_info, u.name)).join("")}</div>` : '<div class="empty">没有。</div>';
   const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
   const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board});
-  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">精简版新人激活指引：自动附看板双入口与使用范围（内网日常使用、公网仅实验室外手机看进度并建议存为网页 App，直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及登录后一键复制给 AI 上手（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH 步骤"}）的引导；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
-    <div class="row wrap" style="margin-top:8px"><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button></div>
-    <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`);
-  return `${dSec("访问权限", access + created)}
+  const guideCopyBtn = `<span class="sp"></span><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button>`;
+  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">含看板双入口、已开通算力与 AI 上手引导（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH"}），<b>不含设置码与私钥</b>。</p>
+    <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`, guideCopyBtn);
+  const opsFeedback = accShow("code", "list", u.name) + accLine("list");
+  const opsSec = opsMenu || opsFeedback
+    ? dSec("账号操作", opsFeedback || `<p class="sm mut" style="margin:0">重置口令、吊销会话或删除账号均需二次确认。</p>`, opsMenu ? `<span class="sp"></span>${opsMenu}` : "")
+    : "";
+  return `${dSec("访问权限", access + archSec + created)}
     ${guideSec}
     ${dSec("登录的浏览器", items(u.sessions), `<span class="sm mut">${u.sessions.length} 个</span>`)}
     ${dSec("令牌", items(u.tokens), `<span class="sm mut">${u.tokens.length} 个</span>`)}
-    ${dSec("账号操作", `<div class="row wrap">${reset}${rv}${rm}</div>${accShow("code", "list", u.name)}${accLine("list")}`)}`;
+    ${opsSec}`;
 }
 function onboardPop(n) {
   const open = popIs("acc-onboard", n), draft = open ? POP.draft : {};

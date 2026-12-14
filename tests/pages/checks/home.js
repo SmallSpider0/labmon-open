@@ -494,8 +494,13 @@ module.exports = function register(ctx) {
     ok((tabsHtml.match(/<a class="ftab/g) || []).length === 4, "顶栏收敛为 4 个主视图");
     const out = run(ctx, 'logPage({})');
     clean(out, "#939 默认关键动态");
-    has(out, 'data-lg="cat"', "工具栏含分类下拉");
-    has(out, 'data-lg="days"', "工具栏含时间窗下拉");
+    has(out, 'data-lg="days"', "工具栏首行含时间窗下拉");
+    has(out, 'data-lg="filt"', "工具栏首行含「筛选 ▾」触发按钮");
+    ok(!out.includes('id="lgfilt-panel"'), "默认折叠态不铺开次级筛选面板");
+    const outOpen = run(ctx, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"}); logPage({})');
+    has(outOpen, 'data-lg="cat"', "展开筛选面板含分类下拉");
+    ok(!/<select data-lg="days"[^>]*>[\s\S]*?<\/select><svg/.test(outOpen), "记录页 select 不应叠放多余自定义下拉箭头");
+    run(ctx, 'popClose()');
     has(out, "已隐藏 50 条高频队列等待", "展示被过滤的高频等待数");
     has(out, 'data-lg="view" data-v="all"', "一键切换全部原始入口");
     const allOut = run(ctx, 'LOG.key = "view=all"; LOG.view = "all"; logPage({view: "all"})');
@@ -553,6 +558,10 @@ module.exports = function register(ctx) {
     const admSnap = {...clone(OV), accounts: [{name: "boss", person: "boss"}, {name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}]};
     const adm = ovCtx(admSnap, nRows);
     run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const aoutClosed = page(adm, "#/log?cat=notify");
+    has(aoutClosed, 'class="badge b-ok lgfilt-cnt">1<', "已选 1 项筛选时按钮应显示数量徽标");
+    has(aoutClosed, 'class="lgchip"', "已激活筛选应保留横向 .lgchip");
+    run(adm, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const aout = page(adm, "#/log?cat=notify");
     clean(aout, "#812 管理员推送记录页");
     has(aout, 'data-lg="to"', "管理员见成员筛选");
@@ -573,7 +582,7 @@ module.exports = function register(ctx) {
     ok(!aout.includes("×2"), "相邻推送行不得被 recGroup 折叠合并");
     // 普通用户视角：无「全部成员」下拉、无 data-rto 目标成员小签，保留类别与状态筛选
     const usr = ovCtx(clone(OV), nRows.filter(r => r.to === "amy"));
-    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}; popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const uout = page(usr, "#/log?cat=notify");
     clean(uout, "#812 普通用户推送记录页");
     ok(!uout.includes('data-lg="to"'), "普通用户不应出现成员筛选下拉");
