@@ -840,6 +840,20 @@ def _check_platform_renew(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
     return False, "自有主机不归属 SCM 平台，无需平台续租与开关机"
 
 
+def _check_platform_grab(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
+    if caps.platform_ops != "scm" or caps.link != "ssh":
+        if caps.platform_ops == "remind":
+            return False, "外平台租用主机不支持 SCM 目标池自动抢卡"
+        if caps.source == "ephemeral":
+            return False, "临时实例不支持 SCM 目标池自动抢卡"
+        return False, "仅 SCM 平台 SSH 主机支持目标池自动抢卡"
+    if caps.tenancy == "borrowed":
+        return False, "这台正在借用中，请先完成归还再创建跨池抢卡任务"
+    if caps.pool is not None:
+        return False, "共有算力池成员主机暂不支持跨池自动抢卡，请先移出算力池并撤回常驻登记"
+    return True, ""
+
+
 def _check_lease_remind(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.lifetime in ("leased", "ttl"):
         return True, ""
@@ -995,6 +1009,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "平台续租与开关机",
         "经看板对 SCM 平台服务器执行续租、开关机与换人",
         _check_platform_renew,
+    ),
+    "platform_grab": FeatureSpec(
+        "目标池自动抢卡",
+        "对 SCM 非借用、非共有算力池主机创建一次性跨池先开后停抢卡任务",
+        _check_platform_grab,
     ),
     "lease_remind": FeatureSpec(
         "租期 / 时长到期提醒",

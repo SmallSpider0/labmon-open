@@ -115,6 +115,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `deadline_admit` 到期前截止准入 | — | — | ✓ | ✓ | — | — | — | ✓ | — | — | ✓ |
 | `fair_share` 跨主机公平份额 | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — |
 | `platform_renew` 平台续租与开关机 | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — |
+| `platform_grab` 目标池自动抢卡 | ✓ | ✓ | — | — | — | — | — | — | — | — | — |
 | `lease_remind` 租期 / 时长到期提醒 | ✓ | ✓ | ✓ | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ |
 | `keepalive` worker 自动 GPU 保活 | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ | — | — |
 | `disk_scan_shared` 共享盘用量扫描 | ✓ | — | — | ✓ | — | — | — | — | ✓ | — | — |

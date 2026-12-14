@@ -124,6 +124,7 @@ from . import ephemeral as EP
 from . import exthost as EH
 from . import fleet as F
 from . import fleetboot as FB
+from . import fleetgrab as FG
 from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
@@ -2658,6 +2659,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_fleet_op(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.view())
 
+    def _get_fleet_grab(self, who: U.Ident, path: str) -> None:
+        return self._json(200, FG.view(), cache="private, no-cache", etag=True)
+
     def _get_fleet_pools(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.pools_view())
 
@@ -2901,6 +2905,82 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_fleet_op(self, path: str, who: U.Ident) -> None:
         return self._fleet_op(path[len("/fleet/op/"):], who)
+
+    def _fleet_grab_call(self, who: U.Ident, fn: Callable[[dict, dict], dict], *, wake: bool = False) -> None:
+        body = self._body()
+        if body is None:
+            return
+        try:
+            cfg = F.conf()
+            if not cfg:
+                return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
+            out = fn(cfg, body)
+        except FG.GrabError as x:
+            return self._json(x.code, {"error": str(x)})
+        except (ConfigError, PF.PlatformError) as x:
+            return self._json(409, {"error": str(x)})
+        if wake:
+            self.board.overview.wake.set()
+        return self._json(200, out)
+
+    def _post_fleet_grab_preview(self, path: str, who: U.Ident) -> None:
+        return self._fleet_grab_call(who, lambda cfg, body: FG.preview_task(cfg, body, account=who.name))
+
+    def _post_fleet_grab_create(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            task, created = FG.create_task(cfg, body, account=who.name)
+            return {"task": task, "created": created, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do, wake=True)
+
+    def _post_fleet_grab_settings(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            saved = FG.update_settings(body, account=who.name)
+            return {"settings": saved, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do, wake=True)
+
+    def _post_fleet_grab_priority(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            updated = FG.update_priority(body, account=who.name)
+            return {"updated": updated, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do)
+
+    def _post_fleet_grab_pause(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            tid = str(body.get("id") or body.get("task_id") or "")
+            task = FG.pause_task(tid, rev=body.get("rev"), account=who.name, reason=body.get("reason"))
+            return {"task": task, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do)
+
+    def _post_fleet_grab_resume(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            tid = str(body.get("id") or body.get("task_id") or "")
+            task = FG.resume_task(cfg, tid, rev=body.get("rev"), account=who.name)
+            return {"task": task, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do, wake=True)
+
+    def _post_fleet_grab_cancel(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            tid = str(body.get("id") or body.get("task_id") or "")
+            task = FG.cancel_task(tid, rev=body.get("rev"), account=who.name)
+            return {"task": task, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do)
+
+    def _post_fleet_grab_reconcile(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            if not L.check(force=True)["ok"]:
+                raise FG.GrabError(OFFLINE, code=409)
+            tid = str(body.get("id") or body.get("task_id") or "")
+            return {"grab": FO.start_grab_reconcile(cfg, tid, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg)}
+        return self._fleet_grab_call(who, _do)
+
+    def _post_fleet_grab_resolve(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            act = str(body.get("action") or "").strip()
+            if act == "retry_stop_old" and not L.check(force=True)["ok"]:
+                raise FG.GrabError(OFFLINE, code=409)
+            tid = str(body.get("id") or body.get("task_id") or "")
+            return {"grab": FO.start_grab_resolve(cfg, tid, act, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg)}
+        return self._fleet_grab_call(who, _do, wake=True)
 
     def _post_sched(self, path: str, who: U.Ident) -> None:
         return self._sched(path[len("/sched/"):], who)
@@ -4548,11 +4628,21 @@ ROUTES = [
     _R("GET", r"/p/[^/]+/collect/status\.json", "project", own="path", handler="_get_collect_status"),
     _R("GET", r"/p/.*", "read", own="path", handler="_get_project_page"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/op\.json", "read", admin=True, handler="_get_fleet_op"),   # 平台操作进度只给管理员
+    _R("GET", r"/fleet/grab\.json", "read", admin=True, handler="_get_fleet_grab"),  # 目标池自动抢卡队列与状态（#1098），只给管理员
     _R("GET", r"/fleet/pools\.json", "read", admin=True, handler="_get_fleet_pools"),   # 平台资源池余量只给管理员
     _R("GET", r"/fleet/plan\.json", "read", admin=True, handler="_get_fleet_plan"),   # 开机/换人/换节点向导预览只给管理员
     _R("GET", r"/fleet/person/.*\.json", "read", admin=True, handler="_get_fleet_person"),         # 人员详情只给管理员
     _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv", handler="_get_fleet_detail"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
     _R("GET", r"/fleet/.*", "read", admin=True, handler="_get_fleet_fallback"),                       # 兜底：其余组内路由只给管理员
+    _R("POST", r"/fleet/grab/preview", "admin", admin=True, ops=True, handler="_post_fleet_grab_preview"),
+    _R("POST", r"/fleet/grab/create", "admin", admin=True, ops=True, handler="_post_fleet_grab_create"),
+    _R("POST", r"/fleet/grab/settings", "admin", admin=True, ops=True, handler="_post_fleet_grab_settings"),
+    _R("POST", r"/fleet/grab/priority", "admin", admin=True, ops=True, handler="_post_fleet_grab_priority"),
+    _R("POST", r"/fleet/grab/pause", "admin", admin=True, ops=True, handler="_post_fleet_grab_pause"),
+    _R("POST", r"/fleet/grab/resume", "admin", admin=True, ops=True, handler="_post_fleet_grab_resume"),
+    _R("POST", r"/fleet/grab/cancel", "admin", admin=True, ops=True, handler="_post_fleet_grab_cancel"),
+    _R("POST", r"/fleet/grab/reconcile", "admin", admin=True, ops=True, handler="_post_fleet_grab_reconcile"),
+    _R("POST", r"/fleet/grab/resolve", "admin", admin=True, ops=True, handler="_post_fleet_grab_resolve"),
     _R("POST", r"/fleet/pools/refresh", "read", admin=True, handler="_post_fleet_pools_refresh"),     # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
     _R("POST", r"/fleet/op/platform_fault", "admin", admin=True, lan=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/.*", "admin", admin=True, ops=True, handler="_post_fleet_op"),

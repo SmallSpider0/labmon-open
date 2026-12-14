@@ -158,8 +158,9 @@ labmon/borrow.py        借用组内服务器：借来拉起 worker、按对方�
 labmon/pool.py          共有型算力池：多池配置与权限隔离、共享队列统计与失联冻结（池内各台逐行认领）、池状态摘要与命令行排版（docs/fleet.md「算力池」）
 labmon/fleet.py         组内服务器的探测、归类、保活守护（fleet_guard.sh）与状态文件
 labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线、按人）与命令行 labmon fleet status
-labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用的后台执行与进度
-labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、端口；自用主机当成组内的一台 mine
+labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用与目标池抢卡的后台执行与进度
+labmon/fleetgrab.py     目标池自动抢卡：任务持久化状态机（grab.json）、准入校验、主备切换暂停、在途预留与冲突判定
+labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、跨池模板装配、端口；自用主机当成组内的一台 mine
 labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）

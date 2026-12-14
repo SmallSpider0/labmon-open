@@ -392,6 +392,141 @@ def pool_names(cfg: dict) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
+def all_known_pools(cfg: dict | None, *, info: dict | None = None) -> list[str]:
+    """全部可作为目标池的池名（唯一实现，#1098）：包含 pool_names(cfg) 与 pools.json 中具备合法 poolId 的平台池。"""
+    names = pool_names(cfg) if cfg else []
+    pinfo = pools_info() if info is None else info
+    for pname, prec in (pinfo.get("pools") or {}).items():
+        if pname and isinstance(prec, dict) and prec.get("id") not in (None, ""):
+            names.append(str(pname))
+    return list(dict.fromkeys(names))
+
+
+def pool_id_of(pool_name: str | None, *, pool_rows: list[dict] | None = None,
+               info: dict | None = None) -> str | int | None:
+    """按池名唯一解析平台 poolId（优先本轮 pool_rows → pools.json → boot.json 模板）。"""
+    if not pool_name:
+        return None
+    if pool_rows:
+        ids = {
+            str(r["poolId"])
+            for r in pool_rows
+            if isinstance(r, dict) and r.get("poolName") == pool_name and r.get("poolId") not in (None, "")
+        }
+        if len(ids) == 1:
+            return next(
+                r["poolId"]
+                for r in pool_rows
+                if isinstance(r, dict) and r.get("poolName") == pool_name and r.get("poolId") not in (None, "")
+            )
+    pinfo = pools_info() if info is None else info
+    pid = ((pinfo.get("pools") or {}).get(pool_name) or {}).get("id")
+    if pid not in (None, ""):
+        return pid
+    _, base, _ = ref(pool_name)
+    if isinstance(base, dict) and base.get("poolId") not in (None, ""):
+        return base["poolId"]
+    return None
+
+
+def is_multi_role_clone(c: dict | None) -> bool:
+    """判断克隆配置是否为多角色模板（唯一实现，#1098）：存在多个容器角色时返回 True，防卡数放大或角色错配。"""
+    if not isinstance(c, dict):
+        return False
+    roles = [r for r in (c.get("cloneTaskRoleVOList") or []) if isinstance(r, dict)]
+    return len(roles) > 1
+
+
+def holder_last_clone(holder: str | None) -> tuple[str | None, dict | None]:
+    """查找持有人最近一份非多角色历史克隆配置，供无模板目标池空位补开重建参考。"""
+    if not holder:
+        return None, None
+    b = load_json(F.state_file("boot.json"), {})
+    cands = [
+        (e.get("clone_t") or e.get("t") or 0, k, e["clone"])
+        for k, e in b.items()
+        if isinstance(e, dict) and e.get("holder") == holder and isinstance(e.get("clone"), dict)
+        and e["clone"] and not is_multi_role_clone(e["clone"])
+    ]
+    if not cands:
+        return None, None
+    _, sid, clone = max(cands, key=lambda x: x[0])
+    return sid, clone
+
+
+def _strip_pool_binding(base: dict, target_pool_id: str | int, target_spec: str | None) -> dict:
+    """清理源作业的节点/实例绑定字段并写入目标池与可选目标规格。"""
+    c = copy.deepcopy(base)
+    c["poolId"] = target_pool_id
+    c["machineAmount"] = 1
+    for k in ("id", "taskId", "createTime", "status", "runningCount", "waitingCount", "nodeName", "hostName", "ipAddress"):
+        c.pop(k, None)
+    roles = [r for r in (c.get("cloneTaskRoleVOList") or []) if isinstance(r, dict)]
+    for role in roles:
+        for rk in ("id", "containerId", "ipAddress", "nodeName", "hostName", "status", "remark"):
+            role.pop(rk, None)
+        role["poolId"] = target_pool_id
+        if target_spec:
+            role["specificationId"] = target_spec
+    c["cloneTaskRoleVOList"] = roles
+    return c
+
+
+def resolve_target_base(cfg: dict, *, target_pool: str, target_pool_id: str | int | None = None,
+                        source_clone: dict | None = None, holder: str | None = None,
+                        target_spec: str | None = None,
+                        pool_rows: list[dict] | None = None) -> tuple[dict | None, str, str | None]:
+    """跨池目标作业基础克隆配置唯一装配入口（#1098）：
+    返回 (base_clone, template_source, error_msg)：
+    - 目标池已有 boot.json 模板时，取目标池资源结构（poolId/卷/默认规格），并用源机或持有人配置覆盖工作负载，
+      绝不继承目标池旧模板中其他人的镜像、启动命令或私有 envMap；
+    - 目标池无 boot.json 模板时，从已核实的源机克隆（或持有人历史克隆）重建，覆盖 poolId、清理节点绑定并保留挂载卷；
+    - 多角色模板或缺少有效模板/poolId 时返回明确中文错误，绝不写入 boot.json。"""
+    pid = target_pool_id if target_pool_id not in (None, "") else pool_id_of(target_pool, pool_rows=pool_rows)
+    if source_clone is not None and is_multi_role_clone(source_clone):
+        return None, "multi_role", "源机为多角色作业模板，首版抢卡暂不支持多角色自动装配"
+    _, target_ref, ref_sid = ref(target_pool)
+    if isinstance(target_ref, dict) and target_ref:
+        if is_multi_role_clone(target_ref):
+            return None, "multi_role", f"目标池 {target_pool} 模板包含多个容器角色，首版抢卡暂不支持自动装配"
+        eff_pid = pid if pid not in (None, "") else target_ref.get("poolId")
+        if eff_pid in (None, ""):
+            return None, "missing_pool_id", f"缺少目标池 {target_pool} 的平台 poolId，请先「与平台核对」获取池信息"
+        base = _strip_pool_binding(target_ref, eff_pid, target_spec)
+        ref_holder = (load_json(F.state_file("boot.json"), {}).get(ref_sid) or {}).get("holder") if ref_sid else None
+        if source_clone is not None:
+            # 迁移模式：目标池提供资源骨架，源机提供工作负载（镜像、启动命令、环境变量、卷）
+            src_role = ((source_clone.get("cloneTaskRoleVOList") or [{}])[0]) if isinstance(source_clone, dict) else {}
+            tgt_role = (base.get("cloneTaskRoleVOList") or [{}])[0]
+            if isinstance(src_role, dict) and isinstance(tgt_role, dict):
+                if src_role.get("imageName"):
+                    tgt_role["imageName"] = src_role["imageName"]
+                if src_role.get("runCmd"):
+                    tgt_role["runCmd"] = src_role["runCmd"]
+            base["envMap"] = copy.deepcopy(source_clone.get("envMap") or {})
+            src_vols = source_clone.get("cloneStorageVolumeVOList") or []
+            if src_vols and not (base.get("cloneStorageVolumeVOList") or []):
+                base["cloneStorageVolumeVOList"] = copy.deepcopy(src_vols)
+        elif ref_holder and holder and ref_holder != holder:
+            # 补开模式遇到他人模板：清空他人私有环境变量，镜像与启动命令交由 compose 按持有人设置覆盖
+            base["envMap"] = {}
+        return base, "target_pool", None
+
+    fallback_clone = source_clone
+    src_kind = "source_clone"
+    if fallback_clone is None and holder:
+        _, fallback_clone = holder_last_clone(holder)
+        src_kind = "holder_clone"
+    if not isinstance(fallback_clone, dict) or not fallback_clone:
+        return None, "missing", f"目标池 {target_pool} 暂无开机模板且缺少可复用的源机克隆配置，请先「与平台核对」获取池与卷信息"
+    if is_multi_role_clone(fallback_clone):
+        return None, "multi_role", "源模板包含多个容器角色，首版抢卡暂不支持自动装配"
+    if pid in (None, ""):
+        return None, "missing_pool_id", f"缺少目标池 {target_pool} 的平台 poolId，请先「与平台核对」获取池信息"
+    base = _strip_pool_binding(fallback_clone, pid, target_spec)
+    return base, src_kind, None
+
+
 def pools_info() -> dict:
     return load_json(F.state_file("pools.json"), {})
 
@@ -788,24 +923,27 @@ def platform_owner_check(row_user: str | None, row_uid: str | int | None, *, pla
 
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
                checked_at: float | None = None, gpus: int | None = None,
-               freed_gpus: int | None = None, strict: bool = False) -> tuple[bool | None, str]:
-    """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check、preview 与自动拉起共用，#890/#1096）。
-    freed：同池、同规格先停一台再开（缺省视为释放 1 卡；传入 freed_gpus 时按实际释放卡数计入）；改选别的规格或换节点时为 False。
+               freed_gpus: int | None = None, strict: bool = False,
+               require_zero_queue: bool = False) -> tuple[bool | None, str]:
+    """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check、preview、自动拉起与抢卡共用，#890/#1096/#1098）。
+    freed：同池、同规格先停一台再开（缺省视为释放 1 卡；传入 freed_gpus 时按实际释放卡数计入）；改选别的规格、换节点或跨池抢卡时为 False。
     gpus：请求的单容器 GPU 卡数（默认 1）；为避免排队，要求 specificationAmount >= gpus 且 quantityAvailable + freed_n >= gpus。
     cached：来自上次核对/查询的 pools.json；checked_at：pools.json 的更新时间。
-    strict：无人值守自动拉起严格模式——specs 为空、格式认不出、quantityAvailable 缺失、余量 < gpus 或 isSchedule 显式不可用均明确返回 False，绝不静默放行。"""
+    strict：无人值守严格模式——specs 为空、格式认不出、quantityAvailable 缺失、余量 < gpus 或 isSchedule 显式不可用均明确返回 False。
+    require_zero_queue：抢卡零排队严格模式——同时要求 isSchedule 语义可核实且合法、queueNum 明确存在且为 0，关键字段缺失或非零一律返回 False。"""
     try:
         need = parse_gpus(gpus) or 1
     except P.PlatformError as x:
         return False, str(x)
+    eff_strict = strict or require_zero_queue
     if not specs:
         if cached:
             msg = (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
                    if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
-            return (False if strict else None), msg
-        return (False if strict else None), "平台未返回该池的规格列表，没核对"
+            return (False if eff_strict else None), msg
+        return (False if eff_strict else None), "平台未返回该池的规格列表，没核对"
     if not _has_spec_id(specs):
-        return (False if strict else None), "规格列表格式认不出，没核对"
+        return (False if eff_strict else None), "规格列表格式认不出，没核对"
     sp = spec_of(specs, spec_id)
     if sp is None:
         return False, f"池里没有规格 {spec_id}"
@@ -818,12 +956,25 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
     raw_sched = sp.get("isSchedule")
     sched_disabled = raw_sched is False or (isinstance(raw_sched, str) and raw_sched.strip().lower() == "false")
-    q = "；不可排队" if str(raw_sched) == "0" or sched_disabled else f"；排队 {sp.get('queueNum')}" if sp.get("queueNum") else ""
+    sched_known_ok = (
+        raw_sched in (0, 1, True)
+        or (isinstance(raw_sched, str) and raw_sched.strip().lower() in ("0", "1", "true"))
+    )
+    raw_q = sp.get("queueNum")
+    q_n = _opt_int(raw_q)
+    q = "；不可排队" if str(raw_sched) == "0" or sched_disabled else f"；排队 {raw_q}" if raw_q else ""
     when = "上次核对时空" if cached else "空"
-    if strict and avail_n is None:
+    if eff_strict and avail_n is None:
         return False, f"{sp_name}，缺少可用余量信息{q}"
-    if strict and sched_disabled:
+    if eff_strict and sched_disabled:
         return False, f"{sp_name}，规格不可调度{q}"
+    if require_zero_queue:
+        if not sched_known_ok:
+            return False, f"{sp_name}，缺少或无法识别调度状态（isSchedule={raw_sched!r}）"
+        if q_n is None or q_n < 0:
+            return False, f"{sp_name}，缺少或无法识别排队人数（queueNum={raw_q!r}）"
+        if q_n > 0:
+            return False, f"{sp_name}，当前有 {q_n} 个作业排队中"
     ok = True if avail_n is None else (avail_n + freed_n) >= need
     if need == 1:
         return ok, f"{sp_name}，{when} {avail} / {amount}{q}"
@@ -833,29 +984,72 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     return False, f"{sp_name}，需要 {need} 卡，但{when} {avail} / {amount}{extra}{q}"
 
 
-def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None) -> list[dict]:
-    """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时回退 cli.pools；唯一实现，#1096）。"""
+def pick_target_spec(specs: list[dict], need_gpus: int, *, prefer_spec: str | None = None,
+                     require_zero_queue: bool = True) -> tuple[dict | None, str]:
+    """在目标池实时规格列表中按严格空位与零排队规则挑选唯一规格（#1098）：
+    - 指定 prefer_spec 时仅核对该规格；
+    - 未指定时筛选全部满足 check_spec(strict=True, require_zero_queue=...) 的规格，
+      按 (余量与申请卡数差值, 规格总卡数, specificationId) 稳定升序选出最贴合的一档。"""
+    if prefer_spec:
+        ok, note = check_spec(specs, prefer_spec, freed=False, gpus=need_gpus,
+                              strict=True, require_zero_queue=require_zero_queue)
+        return (spec_of(specs, prefer_spec), note) if ok is True else (None, note)
+    if not specs or not _has_spec_id(specs):
+        return None, "目标池暂无可核实的规格列表"
+    cands: list[tuple[tuple[int, int, str], dict, str]] = []
+    reasons: list[str] = []
+    for sp in specs:
+        if not isinstance(sp, dict):
+            continue
+        sid = sp.get("specificationId")
+        if sid in (None, ""):
+            continue
+        ok, note = check_spec(specs, str(sid), freed=False, gpus=need_gpus,
+                              strict=True, require_zero_queue=require_zero_queue)
+        if ok is True:
+            avail_n = _opt_int(sp.get("quantityAvailable")) or need_gpus
+            amt_n = _opt_int(sp.get("specificationAmount")) or 9999
+            cands.append(((max(0, avail_n - need_gpus), amt_n, str(sid)), sp, note))
+        else:
+            reasons.append(note)
+    if not cands:
+        return None, reasons[0] if reasons else f"目标池没有满足 {need_gpus} 卡且零排队的可用规格"
+    cands.sort(key=lambda x: x[0])
+    return cands[0][1], cands[0][2]
+
+
+def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
+                     pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
+    """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时优先用已有 pool_rows，否则按 allow_pool_refetch 回退 cli.pools；唯一实现，#1096/#1098）。"""
     if pool_id in (None, ""):
         return []
     human()
     specs = cli.specs(pool_id)
     if not _has_spec_id(specs):
-        human()
-        specs = specs_from_pools(cli.pools(), pool_id) or specs
+        if pool_rows is not None:
+            specs = specs_from_pools(pool_rows, pool_id) or specs
+        elif allow_pool_refetch:
+            human()
+            specs = specs_from_pools(cli.pools(), pool_id) or specs
     return specs
 
 
 def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int,
-            spec: str | None = None, gpus: int | None = None) -> dict:
+            spec: str | None = None, gpus: int | None = None, *,
+            pool_id: str | int | None = None) -> dict:
     """模板作业的克隆配置 → 要提交的配置：改作业名、镜像、启动命令、规格（spec 给了才换，否则沿用原规格），
     可选单容器 GPU 卡数 gpus（缺省沿用模板 allocatedQuantity；显式传入时写入 allocatedQuantity 且保持 machineAmount = 1，#890），
-    端口只留 22→port（别的映射在新服务器上可能撞）。"""
+    可选 pool_id 覆盖顶层与角色池 ID（#1098），端口只留 22→port（别的映射在新服务器上可能撞）。"""
     qty = parse_gpus(gpus)
     c = copy.deepcopy(base)
     c["taskName"] = name
+    if pool_id not in (None, ""):
+        c["poolId"] = pool_id
     if qty is not None:
         c["machineAmount"] = 1
     for role in c.get("cloneTaskRoleVOList") or []:
+        if pool_id not in (None, ""):
+            role["poolId"] = pool_id
         if image:
             role["imageName"] = image
         if run_cmd:
@@ -1011,7 +1205,9 @@ def find_image(cli: P.Client, image: str, human: Callable[[], None] = lambda: No
 
 
 def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, freed: bool = False,
-          freed_gpus: int | None = None) -> list[dict]:
+          freed_gpus: int | None = None, *, specs: list[dict] | None = None,
+          strict_spec: bool = False, require_zero_queue: bool = False,
+          pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
     """提交前逐项核对（只读）：[{"item", "ok": True/False/None, "note"}]。freed：同池同规格先停一台再开（按 freed_gpus 或默认 1 计入空出卡数）。"""
     s = summary(c)
     out = [{"item": "作业名", "ok": bool(P.NAME_RE.match(s["name"] or "")), "note": s["name"]},
@@ -1042,8 +1238,20 @@ def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, free
     if pool_id is None or pool_id == "":
         ok, note = False, "克隆配置缺少资源池 poolId"
     else:
-        specs = fetch_pool_specs(cli, pool_id, human)
-        ok, note = check_spec(specs, s["spec"], freed=freed, gpus=req_gpus, freed_gpus=freed_gpus)
+        use_specs = (
+            specs
+            if specs is not None
+            else fetch_pool_specs(cli, pool_id, human, pool_rows=pool_rows, allow_pool_refetch=allow_pool_refetch)
+        )
+        ok, note = check_spec(
+            use_specs,
+            s["spec"],
+            freed=freed,
+            gpus=req_gpus,
+            freed_gpus=freed_gpus,
+            strict=strict_spec,
+            require_zero_queue=require_zero_queue,
+        )
     out.append({"item": "规格", "ok": ok, "note": note})
     human()
     vols = cli.volumes()

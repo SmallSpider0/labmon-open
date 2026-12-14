@@ -71,7 +71,7 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 - **平台与验证**：SCM 平台像人操作（不连刷、共用账号留一登录，异常只在本地测）；验证页面不点真平台最后一步，用假数据看效果。
 - **SSH 与扫盘**：SSH 走共用长连接（防短时限流失联约 10 分钟），多文件单连接打包；能用 `statvfs` 不遍历，必须遍历的低 IO 优先级、内容变才重扫。
 - **容器与保活**：临时文件放 `/tmp`，共享盘 `/root/data1` 只写最终结果与日志；不直接 kill 保活（由 worker/`ka.sh` 停启）；服务器重启即容器重启，由看板拉起。
-- **组内他人服务器只读**：在跑实验须勾“已说好”才续租或关机；共用账号停作业前核对作业名、池与端口。仅 5 项授权例外（保活守护、借用 `borrow.py`、扫本地盘、临期强续、异常停机自动拉起），条件与熔断见 [`docs/dev-workflow.md`](docs/dev-workflow.md#组内服务器例外与权限完整条款)与 [`docs/fleet.md`](docs/fleet.md)。
+- **组内他人服务器只读**：在跑实验须勾“已说好”才续租或关机；共用账号停作业前核对作业名、池与端口。仅 6 项授权例外（保活守护、借用 `borrow.py`、扫本地盘、临期强续、异常停机自动拉起、一次性目标池自动抢卡），条件与熔断见 [`docs/dev-workflow.md`](docs/dev-workflow.md#组内服务器例外与权限完整条款)与 [`docs/fleet.md`](docs/fleet.md)。
 - **看板登录与权限**：一律登录，平台操作限管理员，公网还需 `public_ops` + `admin` 令牌（`users.can_ops`）；禁“本机即放行”；新路由入 `serve.ROUTES`；部署/推 worker/池管理限内网 `admin=True, lan=True`；凭据不落盘、不打印、不进 URL（令牌走 `Authorization` 头）。细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#组内服务器例外与权限完整条款)。
 - **主备租约与测试隔离**：双看板仅持租约主节点主动动作，新动作过 `lease.need`/`lease.primary`（[`docs/deploy.md`](docs/deploy.md#主与备用服务租约)），租约损坏不自动抢；测试一律带 `LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1`，内网用 `LABMON_LAN=on|off` 指定。
 

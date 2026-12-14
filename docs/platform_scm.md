@@ -68,7 +68,7 @@
 
 - `GET /api/submitWork/getResourcePool/1` → 资源池列表（`poolId`、`poolName`、所在节点）。
 - `GET /api/submitWork/getResourceSpecification/<poolId>` → 规格列表：`specificationId`、`specificationName`、
-  `specificationAmount`（总数）、`quantityAvailable`（空几张）、`isSchedule`（能否排队）、`queueNum`。看板不用排队。
+  `specificationAmount`（总数）、`quantityAvailable`（空几张）、`isSchedule`（能否排队，`0`/`1`/`true` 为可核实合法值，`false` 为不可调度）、`queueNum`（当前排队人数）。看板不用排队；目标池自动抢卡（#1098）启用 `check_spec(..., strict=True, require_zero_queue=True)`，严格要求 `quantityAvailable >= need_gpus`、`isSchedule` 可核实且未禁用、`queueNum == 0`（缺失或非零均视为不可提交），并通过 `fetch_pool_specs(..., pool_rows=rows, allow_pool_refetch=False)` 复用本轮 `getResourcePool/1` 结果避免重复请求。跨池重建提交体时，顶层 `poolId` 与 `taskRoleAddDTOList[].poolId` 均重写为目标池 `poolId` 并清理源节点绑定字段；发 `addWorkTask` 前持久化 `submit_sent=True` 并在返回后立即记录新作业 ID，响应丢失时仅只读核对绝不自动重提。
 - `POST /api/dataManage/volumeByUserList/<userId>`（`userId` 来自登录返回）→ 存储卷列表，`fullPath` 对应克隆配置里的 `storagePath`。
 - `POST /api/imageManage/queryArtifactsAndTags`：不带 `repositoriesId` 时列镜像仓库，带了列这个仓库的标签。
 - `POST /api/workManage/packagingContainer?id=<containerId>&url=<ipAddress>:<port>&repository=<项目/名字:标签>`：

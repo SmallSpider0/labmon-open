@@ -1,0 +1,899 @@
+"""Issue #1098 目标池自动抢卡（PR 1 后端状态机、共享轻巡检、先开后停与管理 API）离线测试。
+
+    LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=on python3.11 -m unittest tests.test_fleetgrab -v
+"""
+from __future__ import annotations
+
+import base64
+import json
+import random
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import fleet_cfg, isolated, make_token, post_req  # noqa: E402
+from test_fleetops import FleetPlat, REG, RUN  # noqa: E402
+from tests.sizes import MediumTest  # noqa: E402
+
+from labmon import caps as CAP  # noqa: E402
+from labmon import fleet as F  # noqa: E402
+from labmon import fleetboot as FB  # noqa: E402
+from labmon import fleetgrab as FG  # noqa: E402
+from labmon import fleetops as FO  # noqa: E402
+from labmon import overview as O  # noqa: E402
+from labmon import platform as P  # noqa: E402
+from labmon import serve as SV  # noqa: E402
+from labmon import users as U  # noqa: E402
+from labmon.records import records  # noqa: E402
+from labmon.state import save_json  # noqa: E402
+
+POOL_A = "pool-pub-a"
+POOL_B = "pool-pub-b"
+POOL_PRIV = "pool-priv"
+T0 = 1_800_000_000.0
+
+
+def _jwt_with_exp(exp: float) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+    pay = base64.urlsafe_b64encode(json.dumps({"exp": round(exp)}).encode()).decode().rstrip("=")
+    return f"{hdr}.{pay}.sig"
+
+
+def _clone(job: str, port: int, pool_id: str, *, gpus: int = 2, spec: str = "sp-2",
+           image: str = REG + "ubuntu:aa", cmd: str = RUN, env: dict | None = None,
+           multi_role: bool = False) -> dict:
+    role = {
+        "taskRoleName": "taskRole1", "specificationId": spec, "imageName": image,
+        "runCmd": cmd, "allocatedQuantity": gpus,
+        "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": str(port)}],
+    }
+    roles = [role, {**role, "taskRoleName": "taskRole2"}] if multi_role else [role]
+    return {
+        "taskName": job, "poolId": pool_id, "machineAmount": 1, "envMap": dict(env or {}),
+        "minFail": None, "minSuccess": None,
+        "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
+        "cloneTaskRoleVOList": roles,
+    }
+
+
+def _http_json(url: str, *, token: str, body: dict | None = None) -> tuple[int, dict]:
+    if body is None:
+        req = urllib.request.Request(url, method="GET")
+    else:
+        req = post_req(url, json.dumps(body).encode())
+    req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+class GrabPlat(FleetPlat):
+    """支持多公用池 + 专用池与故障注入的合成 SCM 平台。"""
+
+    def __init__(self, **kw):
+        self.pool_map = {POOL_PRIV: "p-priv", POOL_B: "p-pub-b", POOL_A: "p-pub-a"}
+        self.pool_ip = {POOL_PRIV: "192.0.2.21", POOL_B: "192.0.2.22", POOL_A: "192.0.2.23"}
+        super().__init__(lag=0, submit_return_id=True, **kw)
+        self.jobs = [
+            {"id": "j-alice", "taskName": "ALICE", "poolName": POOL_B, "createTime": "2026-11-05 10:00:00",
+             "runningCount": 1, "port": "15151", "image": REG + "ubuntu:aa", "spec": "sp-b2", "gpu": 2,
+             "ip": self.pool_ip[POOL_B]},
+            {"id": "j-priv", "taskName": "CAROL", "poolName": POOL_PRIV, "createTime": "2026-11-05 09:00:00",
+             "runningCount": 1, "port": "15152", "image": REG + "ubuntu:bb", "spec": "sp-p2", "gpu": 2,
+             "ip": self.pool_ip[POOL_PRIV]},
+        ]
+        self.specs = {
+            "p-priv": [{"specificationId": "sp-p2", "specificationName": "2 卡", "quantityAvailable": 2,
+                        "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+            "p-pub-b": [{"specificationId": "sp-b2", "specificationName": "2 卡", "quantityAvailable": 0,
+                         "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+            "p-pub-a": [{"specificationId": "sp-a2", "specificationName": "2 卡", "quantityAvailable": 2,
+                         "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+        }
+        self.submit_drop_resp = False
+
+    def api(self, method, path, q, body, hdr):
+        if path == "/submitWork/getResourcePool/1":
+            self.calls.append((path, q, body))
+            if path in self.fail:
+                return {"code": "-1", "msg": self.fail[path]}
+            if hdr.get("Authorization") not in self.tokens:
+                return {"code": "-2", "msg": "令牌失效"}
+            rows = []
+            for pname, pid in self.pool_map.items():
+                for sp in self.specs.get(pid, []):
+                    rows.append({**sp, "poolId": pid, "poolName": pname, "host": self.pool_ip[pname]})
+            return {"code": "0", "data": rows}
+        if path == "/submitWork/addWorkTask" and self.submit_drop_resp:
+            self.calls.append((path, q, body))
+            role = body["taskRoleAddDTOList"][0]
+            self.n_new += 1
+            pname = next(k for k, v in self.pool_map.items() if v == body["poolId"])
+            new = {"id": f"n{self.n_new}", "taskName": body["taskName"], "poolName": pname,
+                   "createTime": "2026-11-06 01:00:00", "runningCount": 1, "status": "1",
+                   "port": str(role["taskHostPortAddDTOList"][0]["hostPort"]), "image": role["imageName"],
+                   "spec": role.get("specificationId") or "sp-a2", "gpu": role.get("allocatedQuantity", 2),
+                   "ip": self.pool_ip[pname]}
+            self.jobs.insert(0, new)
+            return {"code": "-1", "msg": "网关响应超时"}
+        if path == "/submitWork/addWorkTask":
+            self.calls.append((path, q, body))
+            if path in self.fail:
+                return {"code": "-1", "msg": self.fail[path]}
+            if hdr.get("Authorization") not in self.tokens:
+                return {"code": "-2", "msg": "令牌失效"}
+            role = body["taskRoleAddDTOList"][0]
+            self.n_new += 1
+            pname = next(k for k, v in self.pool_map.items() if v == body["poolId"])
+            new = {"id": f"n{self.n_new}", "taskName": body["taskName"], "poolName": pname,
+                   "createTime": f"2026-11-06 0{self.n_new}:00:00", "runningCount": 0,
+                   "port": str(role["taskHostPortAddDTOList"][0]["hostPort"]), "image": role["imageName"],
+                   "spec": role.get("specificationId") or "sp-a2", "gpu": role.get("allocatedQuantity", 2),
+                   "ip": self.pool_ip[pname]}
+            self.jobs.insert(0, new)
+            self.pending.append([1, new, 1])
+            return {"code": "0", "data": {"id": new["id"]}}
+        if path == "/workManage/clone":
+            self.calls.append((path, q, body))
+            if hdr.get("Authorization") not in self.tokens:
+                return {"code": "-2", "msg": "令牌失效"}
+            j = next(x for x in self.jobs if x["id"] == q.get("id"))
+            return {"code": "0", "data": _clone(j["taskName"], int(j["port"]), self.pool_map[j["poolName"]],
+                                                gpus=j.get("gpu", 2), spec=j.get("spec", "sp-b2"), image=j["image"])}
+        if path.startswith("/workManage/getWorkTaskInfo/"):
+            self.calls.append((path, q, body))
+            if path in self.fail:
+                return {"code": "-1", "msg": self.fail[path]}
+            if hdr.get("Authorization") not in self.tokens:
+                return {"code": "-2", "msg": "令牌失效"}
+            self._advance_pending()
+            jid = path.rsplit("/", 1)[1]
+            j = next((x for x in self.jobs if x["id"] == jid), None)
+            if j is None:
+                return {"code": "0", "data": {"workTaskRoleVOList": []}}
+            st = j.get("status") or ("1" if int(j.get("runningCount") or 0) >= 1 else "5")
+            return {"code": "0", "data": {"workTaskRoleVOList": [{
+                "id": "r-" + j["id"], "imageName": j["image"], "ipAddress": j.get("ip") or self.pool_ip[j["poolName"]],
+                "portMap": {"22": str(j["port"])}, "port": "8081", "cpuCoreNumber": 16, "memory": 120,
+                "hardDisk": 500, "gpuTotal": j.get("gpu", 2), "status": st, "containerId": "c-" + j["id"],
+            }]}}
+        return super().api(method, path, q, body, hdr)
+
+
+class _GrabBase(MediumTest):
+    def setUp(self):
+        self.d = isolated(self, lan="on").resolve()
+        self.plat = GrabPlat()
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.plat.srv.shutdown)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
+        self._seed_local_state()
+
+    def _cfg(self, *, public_max: int | None = 2, private_max: int | None = 4, extra_servers: list[dict] | None = None) -> dict:
+        srvs = [
+            {"id": "22-15151", "holder": "ALICE", "job": "ALICE", "ssh": "root@198.51.100.22", "port": 15151, "pool": POOL_B},
+            {"id": "21-15152", "holder": "CAROL", "job": "CAROL", "ssh": "root@198.51.100.21", "port": 15152, "pool": POOL_PRIV},
+        ]
+        if extra_servers:
+            srvs.extend(extra_servers)
+        return fleet_cfg(
+            private_pools=[POOL_PRIV], public_max=public_max, private_max=private_max,
+            platform=self.plat.url, platform_user="u",
+            keepalive_cmd="KA_CALLER=labmon-fleet bash /x/ka.sh",
+            servers=srvs,
+        )
+
+    def _seed_local_state(self):
+        save_json(F.state_file("people.json"), {
+            "ALICE": {"image": REG + "ubuntu:aa", "run_cmd": RUN, "src": "manual"},
+            "BOB": {"image": REG + "ubuntu:bb", "run_cmd": RUN, "src": "manual"},
+            "CAROL": {"image": REG + "ubuntu:bb", "run_cmd": RUN, "src": "manual"},
+        })
+        save_json(F.state_file("boot.json"), {
+            "22-15151": {
+                "holder": "ALICE", "job": "ALICE", "job_id": "j-alice", "pool": POOL_B,
+                "ip": "192.0.2.22", "ports": {"22": "15151"}, "gpu": 2,
+                "clone": _clone("ALICE", 15151, "p-pub-b", gpus=2, spec="sp-b2"), "clone_job": "j-alice",
+            },
+            "21-15152": {
+                "holder": "CAROL", "job": "CAROL", "job_id": "j-priv", "pool": POOL_PRIV,
+                "ip": "192.0.2.21", "ports": {"22": "15152"}, "gpu": 2,
+                "clone": _clone("CAROL", 15152, "p-priv", gpus=2, spec="sp-p2"), "clone_job": "j-priv",
+            },
+        })
+        save_json(F.state_file("pools.json"), {
+            "t": round(T0),
+            "pools": {
+                POOL_PRIV: {"id": "p-priv", "hosts": ["192.0.2.21"], "specs": self.plat.specs["p-priv"]},
+                POOL_B: {"id": "p-pub-b", "hosts": ["192.0.2.22"], "specs": self.plat.specs["p-pub-b"]},
+                POOL_A: {"id": "p-pub-a", "hosts": ["192.0.2.23"], "specs": self.plat.specs["p-pub-a"]},
+            },
+            "volumes": [{"path": "/nfs/x", "name": "x"}],
+            "images": {"grp/ubuntu": [REG + "ubuntu:aa", REG + "ubuntu:bb"]},
+        })
+
+    def _login(self, now: float = T0) -> P.Client:
+        cli = P.Client(self.plat.url)
+        cli.token = _jwt_with_exp(now + 40 * 3600)
+        cli.user_id = "u1"
+        self.plat.tokens.add(cli.token)
+        FO.SESS.update(cli=cli, at=round(now), user="u", tried=True)
+        FO._mark_session_ok(now)
+        return cli
+
+    def _init_op(self, cfg: dict, kind: str = "grab", ids: list[str] | None = None):
+        save_json(F.state_file("op.json"), {
+            "kind": kind, "active": True, "ids": ids or [], "servers": {},
+            "steps": [{"name": n, "state": "wait", "note": None} for n in FO.steps_of(kind, cfg, ids or [])],
+        })
+
+    def _fake_hosts(self, timeline: list[str], *, cfg: dict | None = None) -> tuple[dict, dict]:
+        state = {"added": [], "removed": [], "mine_added": [], "returned": []}
+
+        def _add(sid, holder, node, port, pool, job):
+            timeline.append(f"register:{sid}")
+            state["added"].append(sid)
+            if cfg is not None and not any(x["id"] == sid for x in cfg["servers"]):
+                cfg["servers"].append({"id": sid, "holder": holder, "job": job, "ssh": node, "port": port, "pool": pool})
+
+        hosts = {
+            "holder": lambda *a: None,
+            "add": _add,
+            "remove": lambda sid: (timeline.append(f"retire:{sid}"), state["removed"].append(sid)),
+            "add_mine": lambda sid, *a: (timeline.append(f"register_mine:{sid}"), state["mine_added"].append(sid), sid)[-1],
+            "return_mine": lambda sid: (timeline.append(f"return_mine:{sid}"), state["returned"].append(sid)),
+        }
+        return hosts, state
+
+
+class FleetGrabValidationTest(_GrabBase):
+    """1. 创建、预览、幂等去重、设置边界与准入校验。"""
+
+    def test_settings_validation_and_create_when_pool_full(self):
+        cfg = self._cfg()
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        save_json(F.state_file("pools.json"), {
+            "t": round(T0),
+            "pools": {POOL_A: {"id": "p-pub-a", "hosts": ["192.0.2.23"], "specs": self.plat.specs["p-pub-a"]}},
+        })
+        task, created = FG.create_task(cfg, {"request_id": "req-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self.assertTrue(created)
+        self.assertEqual(task["status"], "waiting")
+        # 相同 request_id + 同意图幂等返回原任务；不同意图报 409
+        same, created2 = FG.create_task(cfg, {"request_id": "req-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0 + 5)
+        self.assertFalse(created2)
+        self.assertEqual(same["id"], task["id"])
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"request_id": "req-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_PRIV}, account="boss", t=T0 + 6)
+        # 设置边界校验
+        with self.assertRaises(FG.GrabError):
+            FG.update_settings({"min_min": 0, "max_min": 5}, t=T0)
+        with self.assertRaises(FG.GrabError):
+            FG.update_settings({"min_min": 10, "max_min": 5}, t=T0)
+        with self.assertRaises(FG.GrabError):
+            FG.update_settings({"min_min": True, "max_min": 5}, t=T0)
+        saved = FG.update_settings({"min_min": 2, "max_min": 6, "default_wait_h": 0}, account="boss", t=T0)
+        self.assertEqual(saved, {"min_min": 2, "max_min": 6, "default_wait_h": None})
+
+    def test_reject_ineligible_sources_and_multi_role_and_dup_sid(self):
+        cfg = self._cfg(extra_servers=[
+            {"id": "22-15159", "holder": "BOB", "job": "BOB", "ssh": "root@198.51.100.22", "port": 15159,
+             "pool": POOL_B, "borrow_since": "2026-11-05 10:00", "borrow_until": "2026-11-07 10:00"},
+        ])
+        # 同池拒绝
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_B}, t=T0)
+        # 借用中拒绝
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15159", "target_pool": POOL_A}, t=T0)
+        # 空位补开拒绝 force_ack
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "force_ack": True}, t=T0)
+        # 多角色模板拒绝
+        b = FO.boot()
+        b["22-15151"]["clone"] = _clone("ALICE", 15151, "p-pub-b", gpus=2, multi_role=True)
+        save_json(F.state_file("boot.json"), b)
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, t=T0)
+        # 恢复单角色后创建并拦截同 sid 重复挂起
+        b["22-15151"]["clone"] = _clone("ALICE", 15151, "p-pub-b", gpus=2, multi_role=False)
+        save_json(F.state_file("boot.json"), b)
+        FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, t=T0)
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_PRIV}, t=T0)
+
+    def test_reject_promoted_or_shared_pool_member_and_preview_quota(self):
+        (self.d / "hosts.toml").write_text(
+            '[[hosts]]\nid = "22-15151"\nssh = "root@198.51.100.22"\nport = 15151\nplatform_kind = "scm"\n'
+            'data_root = "/data/labmon"\nworker_home = "/data/labmon/labmon"\n\n'
+            '[pools.main]\nlabel = "共有池"\nhosts = ["22-15151"]\nmembers = ["*"]\n',
+            encoding="utf-8",
+        )
+        cfg = self._cfg()
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, t=T0)
+        # 普通专用机预览迁公用池：跨配额类别绝不扣旧
+        pv = FG.preview_task(cfg, {"mode": "migrate", "sid": "21-15152", "target_pool": POOL_A}, t=T0)
+        self.assertEqual(pv["quota"]["deduct"], 0)
+        self.assertFalse(pv["quota"]["ok"])
+        self.assertEqual(pv["template_source"], "source_clone")
+
+
+class FleetGrabPollAndSpecTest(_GrabBase):
+    """2. 共享随机轻巡检与严格零排队规格校验。"""
+
+    def test_zero_tasks_zero_calls_and_shared_single_pools_for_10_tasks(self):
+        cfg = self._cfg()
+        self._login(T0)
+        self.plat.calls.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=T0, human=lambda: None)
+        self.assertEqual(self.plat.calls, [])
+
+        # 创建 10 个 open 任务等待 POOL_A 与 POOL_B（都满卡）
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        for i in range(10):
+            FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A if i % 2 == 0 else POOL_B, "gpus": 2},
+                           t=T0, rng=random.Random(1))
+        st0 = FG.load_state()
+        due_t = float(st0["next_check_at"])
+        # 未到 next_check_at 时刷新/重跑绝不连刷
+        FO.auto_grab_tick(cfg, hosts=[], t=due_t - 5, human=lambda: None)
+        self.assertEqual(self.plat.calls, [])
+        # 到时仅发 1 次 pools()，0 次 specs()
+        FO.auto_grab_tick(cfg, hosts=[], t=due_t, human=lambda: None, rng=random.Random(2))
+        paths = [c[0] for c in self.plat.calls]
+        self.assertEqual(paths, ["/submitWork/getResourcePool/1"])
+        self.assertGreater(FG.load_state()["next_check_at"], due_t)
+
+    def test_strict_spec_queue_num_and_multi_spec_no_sum_and_no_refetch(self):
+        cfg = self._cfg()
+        self._login(T0)
+        # 两个规格各空 2 卡，申请 4 卡绝不提交
+        self.plat.specs["p-pub-a"] = [
+            {"specificationId": "s1", "specificationName": "2 卡 A", "quantityAvailable": 2, "specificationAmount": 2, "isSchedule": 0, "queueNum": 0},
+            {"specificationId": "s2", "specificationName": "2 卡 B", "quantityAvailable": 2, "specificationAmount": 2, "isSchedule": 0, "queueNum": 0},
+        ]
+        t4, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 4}, t=T0, rng=random.Random(1))
+        due = float(FG.load_state()["next_check_at"])
+        started = []
+        self.plat.calls.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=due, start_fn=lambda *a, **kw: started.append((a, kw)), human=lambda: None, rng=random.Random(3))
+        self.assertEqual(started, [])
+        self.assertEqual([c[0] for c in self.plat.calls], ["/submitWork/getResourcePool/1"])
+
+        # 单规格空 4 卡但 queueNum=1 或缺失 queueNum 或 isSchedule=False 均拒绝
+        for bad_sp in (
+            {"specificationId": "s4", "quantityAvailable": 4, "specificationAmount": 4, "isSchedule": 0, "queueNum": 1},
+            {"specificationId": "s4", "quantityAvailable": 4, "specificationAmount": 4, "isSchedule": 0},
+            {"specificationId": "s4", "quantityAvailable": 4, "specificationAmount": 4, "isSchedule": False, "queueNum": 0},
+        ):
+            ok, _ = FB.check_spec([bad_sp], "s4", gpus=4, strict=True, require_zero_queue=True)
+            self.assertFalse(ok)
+        # specs() 返回空列表时也不允许二次调 pools()
+        self.plat.specs["p-pub-a"] = [{"specificationId": "s4", "quantityAvailable": 4, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]
+        self.plat.specs_raw = []
+        self.plat.calls.clear()
+        FG.edit_state(lambda d: d.update(next_check_at=round(due + 100), pool_cool={}))
+        FO.auto_grab_tick(cfg, hosts=[], t=due + 100, start_fn=lambda *a, **kw: started.append((a, kw)), human=lambda: None)
+        self.assertEqual([c[0] for c in self.plat.calls].count("/submitWork/getResourcePool/1"), 1)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][1]["task_id"], t4["id"])
+
+
+class FleetGrabTemplateAndQuotaTest(_GrabBase):
+    """3. 跨池模板重建与配额净增量隔离。"""
+
+    def test_resolve_target_base_without_template_and_no_other_holder_leak(self):
+        cfg = self._cfg()
+        src = _clone("ALICE", 15151, "p-pub-b", gpus=2, spec="sp-b2", image=REG + "ubuntu:aa", env={"ALICE_KEY": "1"})
+        # 场景 A：目标池无 boot.json 模板，从源机重建并覆写 poolId
+        base, src_kind, err = FB.resolve_target_base(cfg, target_pool=POOL_A, target_pool_id="p-pub-a",
+                                                     source_clone=src, holder="ALICE", target_spec="sp-a2")
+        self.assertIsNone(err)
+        self.assertEqual(src_kind, "source_clone")
+        self.assertEqual(base["poolId"], "p-pub-a")
+        body = P.submit_body(FB.compose(base, "ALICE-2", REG + "ubuntu:aa", RUN, 15155, spec="sp-a2", gpus=2, pool_id="p-pub-a"))
+        self.assertEqual(body["poolId"], "p-pub-a")
+        self.assertEqual(body["taskRoleAddDTOList"][0]["poolId"], "p-pub-a")
+        self.assertEqual(body["taskRoleAddDTOList"][0]["allocatedQuantity"], 2)
+
+        # 场景 B：目标池已有 BOB 模板，迁移 ALICE 绝不继承 BOB 镜像与私有环境
+        b = FO.boot()
+        b["23-15160"] = {"holder": "BOB", "job": "BOB", "pool": POOL_A,
+                         "clone": _clone("BOB", 15160, "p-pub-a", gpus=1, spec="sp-a2", image=REG + "ubuntu:bb", env={"BOB_SECRET": "x"})}
+        save_json(F.state_file("boot.json"), b)
+        base2, src_kind2, err2 = FB.resolve_target_base(cfg, target_pool=POOL_A, target_pool_id="p-pub-a",
+                                                        source_clone=src, holder="ALICE", target_spec="sp-a2")
+        self.assertIsNone(err2)
+        self.assertEqual(src_kind2, "target_pool")
+        self.assertEqual(FB.image_of({"clone": base2}), REG + "ubuntu:aa")
+        self.assertEqual(base2.get("envMap"), {"ALICE_KEY": "1"})
+
+    def test_quota_net_delta_same_class_only_and_no_fallback_deduct(self):
+        cfg = self._cfg(public_max=2)
+        cli = self._login(T0)
+        inv = P.job_inventory(cli, max_pages=2)
+        # 同配额类别（POOL_B -> POOL_A，公用上限 2 卡，旧机 j-alice 占 2 卡）放行
+        FO._enforce_pool_quota(cli, cfg, POOL_A, 2, jobs=inv,
+                               replacement={"old_jid": "j-alice", "old_pool": POOL_B, "old_gpus": 2})
+        # 跨配额类别（POOL_PRIV -> POOL_A，公用上限已满 2 卡）绝不扣旧直接拒绝
+        with self.assertRaises(P.PlatformError):
+            FO._enforce_pool_quota(cli, cfg, POOL_A, 2, jobs=inv,
+                                   replacement={"old_jid": "j-priv", "old_pool": POOL_PRIV, "old_gpus": 2})
+        # 旧作业不在活跃集时绝不用兜底扣旧
+        with self.assertRaises(P.PlatformError):
+            FO._enforce_pool_quota(cli, cfg, POOL_A, 2, jobs=inv,
+                                   replacement={"old_jid": "j-missing", "old_pool": POOL_B, "old_gpus": 2})
+
+
+class FleetGrabExecutionAndFaultTest(_GrabBase):
+    """4/5/6. 先开后停完整闭环、实验风险保护与异常故障注入。"""
+
+    def test_make_before_break_migrate_and_open_complete_order(self):
+        cfg = self._cfg(public_max=2)
+        cli = self._login(T0)
+        task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        timeline: list[str] = []
+        hosts, hst = self._fake_hosts(timeline)
+        orig_submit, orig_stop = cli.submit, cli.stop
+        cli.submit = lambda c: (timeline.append("submit_new"), orig_submit(c))[-1]
+        cli.stop = lambda jid: (timeline.append(f"stop_old:{jid}"), orig_stop(jid))[-1]
+
+        def fake_ssh(s, cmd, **kw):
+            timeline.append(f"ssh:{s['id']}:{'ka' if 'ka' in cmd else 'ping'}")
+            return (0, "ok", "")
+
+        with mock.patch.object(F, "ka_start", side_effect=lambda s, *a: (timeline.append(f"service:{s['id']}"), ("ok", "started"))[-1]):
+            FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("keepalive", ""),
+                        ssh_fn=fake_ssh, forget_fn=lambda s: None, tcp=lambda n, p: False, hosts=hosts,
+                        notify_fn=lambda msgs, **kw: None, t=T0 + 60)
+
+        after = next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])
+        self.assertEqual(after["status"], "done")
+        self.assertEqual(hst["added"], ["23-15151"])
+        self.assertEqual(hst["removed"], ["22-15151"])
+        # 严格校验调用顺序：submit < ssh < register < service < stop_old < retire
+        idx = {k: next(i for i, v in enumerate(timeline) if v.startswith(k)) for k in ("submit_new", "ssh:23-15151", "register:23-15151", "service:23-15151", "stop_old:j-alice", "retire:22-15151")}
+        self.assertTrue(idx["submit_new"] < idx["ssh:23-15151"] < idx["register:23-15151"] < idx["service:23-15151"] < idx["stop_old:j-alice"] < idx["retire:22-15151"])
+        self.assertTrue((FO.boot().get("22-15151") or {}).get("dropped"))
+
+        # 空位补开模式闭环
+        cfg2 = self._cfg(public_max=6)
+        t_open, _ = FG.create_task(cfg2, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 100)
+        self._init_op(cfg2, "grab", [])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg2, cli, t_open["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=fake_ssh, forget_fn=lambda s: None, tcp=lambda n, p: False, hosts=hosts,
+                        notify_fn=lambda msgs, **kw: None, t=T0 + 120)
+        after_open = next(x for x in FG.load_state()["tasks"] if x["id"] == t_open["id"])
+        self.assertEqual(after_open["status"], "done")
+
+    def test_busy_experiment_skips_once_and_force_ack_audits_and_proceeds(self):
+        cfg = self._cfg(public_max=2)
+        cli = self._login(T0)
+        t_safe, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": False}, account="boss", t=T0)
+        notified: list[list[str]] = []
+        for step in range(2):
+            self._init_op(cfg, "grab", ["22-15151"])
+            FO.run_grab(cfg, cli, t_safe["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("job", "train.py"),
+                        tcp=lambda n, p: False, notify_fn=lambda msgs, **kw: notified.append(msgs), t=T0 + step * 60)
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t_safe["id"])
+        self.assertEqual(cur["status"], "waiting")
+        self.assertEqual(cur["err_count"], 0)
+        self.assertEqual(len(notified), 1)
+
+        # 取消后改用 force_ack=True 放行强停并写审计事件
+        FG.cancel_task(t_safe["id"], account="boss", t=T0 + 130)
+        t_force, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": True}, account="boss", t=T0 + 140)
+        self._init_op(cfg, "grab", ["22-15151"])
+        hosts, _ = self._fake_hosts([])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, t_force["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("job", "train.py"),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None, tcp=lambda n, p: False,
+                        hosts=hosts, notify_fn=lambda msgs, **kw: None, t=T0 + 150)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_force["id"])["status"], "done")
+        evs = records()
+        self.assertTrue(any(e.get("kind") == "grab_force_ack" for e in evs))
+
+    def test_fault_injection_ssh_fail_and_submit_lost_and_stop_old_fail_resolve(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, hst = self._fake_hosts([])
+
+        # 故障 A：新机 SSH 超时 → 绝不停旧，进 needs_reconcile 硬熔断，拒绝草率 cancel
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        FO.run_grab(cfg, cli, t1["id"], pace=0, poll=0, ssh_poll=0, ssh_wait_s=0, probe=lambda sid, **kw: ("idle", ""),
+                    ssh_fn=lambda s, cmd, **kw: (255, "", "refused"), forget_fn=lambda s: None,
+                    tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda msgs, **kw: None, t=T0 + 10)
+        st1 = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        self.assertEqual(st1["status"], "needs_reconcile")
+        self.assertEqual(hst["removed"], [])
+        self.assertEqual(next(j for j in self.plat.jobs if j["id"] == "j-alice")["runningCount"], 1)
+        with self.assertRaises(FG.GrabError):
+            FG.cancel_task(t1["id"], account="boss", t=T0 + 15)
+        # 只读核对并手工关闭
+        self._init_op(cfg, "grab_reconcile", ["22-15151"])
+        FO.run_grab_reconcile(cfg, cli, t1["id"], pace=0, t=T0 + 20)
+        FO.start_grab_resolve(cfg, t1["id"], "mark_cleaned", account="boss")
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])["status"], "cancelled")
+
+        # 故障 B：停旧失败 → 进 cleanup_failed 保留双机，通过 resolve(retry_stop_old) 完成善后
+        self.plat.fail["/workManage/stop"] = "平台停机接口报错"
+        hosts_b, hst_b = self._fake_hosts([], cfg=cfg)
+        t2, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0 + 30)
+        self._init_op(cfg, "grab", ["22-15151"])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, t2["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts_b, notify_fn=lambda msgs, **kw: None, t=T0 + 40)
+        st2 = next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])
+        self.assertEqual(st2["status"], "cleanup_failed")
+        self.assertEqual(hst_b["removed"], [])
+        self.plat.fail.pop("/workManage/stop")
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, t2["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts_b, t=T0 + 50)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])["status"], "done")
+        self.assertEqual(hst_b["removed"], ["22-15151"])
+
+    def test_submit_response_lost_no_resubmit_and_recheck_busy_keeps_both(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, hst = self._fake_hosts([])
+
+        # 故障 C：提交已发出但网络响应丢失 → submit_sent=True 进 needs_reconcile，再次调 run_grab 绝不重提
+        t_lost, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        orig_submit = cli.submit
+        submits = []
+
+        def _drop_submit(c):
+            submits.append(c)
+            orig_submit(c)
+            raise P.TransientError("响应丢失")
+
+        cli.submit = _drop_submit
+        FO.run_grab(cfg, cli, t_lost["id"], pace=0, poll=0, probe=lambda sid, **kw: ("idle", ""),
+                    tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 10)
+        st_lost = next(x for x in FG.load_state()["tasks"] if x["id"] == t_lost["id"])
+        self.assertEqual(st_lost["status"], "needs_reconcile")
+        self.assertTrue(st_lost["attempt"]["submit_sent"])
+        self._init_op(cfg, "grab", ["22-15151"])
+        FO.run_grab(cfg, cli, t_lost["id"], pace=0, poll=0, probe=lambda sid, **kw: ("idle", ""),
+                    tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 20)
+        self.assertEqual(len(submits), 1)
+        cli.submit = orig_submit
+        FO.start_grab_resolve(cfg, t_lost["id"], "mark_cleaned", account="boss")
+
+        # 故障 D：提交前旧机空闲，停旧前第二次复核发现旧机新跑起实验且无强停授权 → 绝不停旧，转 cleanup_failed
+        t_rc, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": False}, account="boss", t=T0 + 30)
+        self._init_op(cfg, "grab", ["22-15151"])
+        probe_seq = iter([("idle", ""), ("idle", ""), ("job", "new_exp.py")])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, t_rc["id"], pace=0, poll=0, ssh_poll=0,
+                        probe=lambda sid, **kw: next(probe_seq, ("job", "new_exp.py")),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 40)
+        st_rc = next(x for x in FG.load_state()["tasks"] if x["id"] == t_rc["id"])
+        self.assertEqual(st_rc["status"], "cleanup_failed")
+        self.assertEqual(hst["removed"], [])
+
+    def test_trip_after_3_errors_expire_and_lease_failover_pause(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        b = FO.boot()
+        b["23-tpl"] = {"holder": "BOB", "job": "BOB", "pool": POOL_A, "clone": _clone("BOB", 15160, "p-pub-a", gpus=2, spec="sp-a2")}
+        save_json(F.state_file("boot.json"), b)
+        # 连续 3 次非满卡 Refused 熔断为 tripped
+        self.plat.fail["/submitWork/addWorkTask"] = "临时拒绝"
+        t_err, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
+        for i in range(3):
+            self._init_op(cfg, "grab", [])
+            FO.run_grab(cfg, cli, t_err["id"], pace=0, poll=0, tcp=lambda n, p: False, notify_fn=lambda m, **kw: None, t=T0 + i * 10)
+        st_err = next(x for x in FG.load_state()["tasks"] if x["id"] == t_err["id"])
+        self.assertEqual(st_err["status"], "tripped")
+        self.assertEqual(st_err["err_count"], 3)
+        self.plat.fail.pop("/submitWork/addWorkTask")
+
+        # 守候超时自动置 expired
+        t_exp, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "wait_h": 1}, account="boss", t=T0)
+        msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 3601, notify_fn=lambda m, **kw: None)
+        self.assertTrue(any(t_exp["id"] in m for m in msgs))
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_exp["id"])["status"], "expired")
+
+        # 主备切换检测到 lease_owner 变更自动暂停活跃任务并告警
+        t_sw, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 4000)
+        FG.edit_state(lambda d: d.update(lease_owner="old-primary-node"))
+        sw_msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4010, notify_fn=lambda m, **kw: None)
+        self.assertTrue(any("主备切换" in m for m in sw_msgs))
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_sw["id"])["status"], "paused")
+
+        # grab.json 损坏时拒绝覆盖并停止巡检
+        F.state_file(FG.STATE_FILE).write_text("{corrupt", encoding="utf-8")
+        bad_msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4020, notify_fn=lambda m, **kw: None)
+        self.assertTrue(any("损坏" in m for m in bad_msgs))
+        self.assertEqual(F.state_file(FG.STATE_FILE).read_text(encoding="utf-8"), "{corrupt")
+
+
+class FleetGrabReviewRegressionsTest(_GrabBase):
+    """8. PR #1101 首轮审查 6 项回归测试（P1×2 + P2×4）。"""
+
+    def test_retry_stop_old_enforces_full_safety_checks(self):
+        from labmon import borrow as B
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self.plat.fail["/workManage/stop"] = "停机接口临时报错"
+        task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": False}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 10)
+        self.plat.fail.pop("/workManage/stop")
+        stops = []
+        orig_stop = cli.stop
+        cli.stop = lambda jid: (stops.append(jid), orig_stop(jid))[-1]
+        # 1) 旧机此时正在跑实验且未授强停 → 阻断，保留 cleanup_failed，绝不调用 cli.stop
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("job", "train.py"), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 20)
+        self.assertEqual(stops, [])
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])["status"], "cleanup_failed")
+        # 2) 新机 SSH 不可达 → 阻断防双空
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (255, "", "down"),
+                            hosts=hosts, t=T0 + 25)
+        self.assertEqual(stops, [])
+        # 3) 源机进入归还借用中 → 阻断
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        with mock.patch.object(B, "is_returning", return_value=True):
+            FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                                probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                                hosts=hosts, t=T0 + 28)
+        self.assertEqual(stops, [])
+        # 4) 全部条件满足 → 正常停旧并闭环
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, task["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 30)
+        self.assertEqual(stops, ["j-alice"])
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])["status"], "done")
+        self.assertEqual(hst["removed"], ["22-15151"])
+
+    def test_same_node_crash_recovers_orphaned_tasks(self):
+        cfg = self._cfg(public_max=4)
+        self._login(T0)
+        # 两个同节点崩溃遗留任务：t_run 停在提交前 running；t_sub 已进入 submitting（均无 waiting 任务）
+        t_run, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        t_sub, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 1)
+        FG.mark_running(t_run["id"], now=T0 + 2)
+        FG.mark_running(t_sub["id"], now=T0 + 2)
+        FG.mark_submitting(t_sub["id"], now=T0 + 3)
+        # 模拟同节点重启前遗留死掉的 op.json（lease_owner 保持同一节点 ID）
+        save_json(F.state_file("op.json"), {"kind": "grab", "active": True, "pid": 999999, "ids": ["22-15151"],
+                                            "task_id": t_run["id"], "steps": [{"name": "抢卡", "state": "run", "note": None}]})
+        notes = []
+        msgs = FO.auto_grab_tick(cfg, hosts=[], t=T0 + 100, notify_fn=lambda m, **kw: notes.extend(m))
+        by_id = {x["id"]: x for x in FG.load_state()["tasks"]}
+        self.assertEqual(by_id[t_run["id"]]["status"], "paused")
+        self.assertEqual(by_id[t_sub["id"]]["status"], "needs_reconcile")
+        self.assertIsNone(FG.grab_active_for("22-15151"))
+        self.assertGreaterEqual(len(msgs), 2)
+        self.assertTrue(any("已冻结待核对" in m for m in notes))
+
+        # 验证经 FO.op() 清理死 grab op.json 也能立即恢复孤儿任务
+        t_hand, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 110)
+        FG.mark_running(t_hand["id"], now=T0 + 111)
+        FG.update_task(t_hand["id"], lambda x: (x.update(status="handoff"), x["attempt"].update(submit_sent=True)), now=T0 + 112)
+        save_json(F.state_file("op.json"), {"kind": "grab", "active": True, "pid": 999999, "ids": [],
+                                            "task_id": t_hand["id"], "steps": [{"name": "抢卡", "state": "run", "note": None}]})
+        FO.op()
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_hand["id"])["status"], "needs_reconcile")
+
+    def test_pause_requested_mid_preflight_blocks_submit_atomically(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        hosts, _ = self._fake_hosts([], cfg=cfg)
+        task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self._init_op(cfg, "grab", ["22-15151"])
+        submits = []
+        orig_submit, orig_clone = cli.submit, cli.clone
+
+        def _clone_and_pause(jid):
+            # 模拟预检中途管理员点击暂停
+            FG.pause_task(task["id"], account="boss", reason="手工紧急暂停", t=T0 + 5)
+            return orig_clone(jid)
+
+        cli.clone = _clone_and_pause
+        cli.submit = lambda c: (submits.append(c), orig_submit(c))[-1]
+        FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, probe=lambda sid, **kw: ("idle", ""),
+                    tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 10)
+        after = next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])
+        self.assertEqual(submits, [])
+        self.assertEqual(after["status"], "paused")
+        self.assertFalse(after["attempt"]["submit_sent"])
+        self.assertFalse(after.get("pause_requested", False))
+
+    def test_auto_grab_passes_created_by_for_self_open_to_me(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        U.add("boss", "admin", "init", person="ALICE")
+        b = FO.boot()
+        b["23-tpl"] = {"holder": "ALICE", "job": "ALICE", "pool": POOL_A, "clone": _clone("ALICE", 15160, "p-pub-a", gpus=2, spec="sp-a2")}
+        save_json(F.state_file("boot.json"), b)
+        task, _ = FG.create_task(cfg, {"mode": "open", "holder": "ALICE", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
+        started = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda kind, c, **kw: started.append((kind, kw)),
+                          notify_fn=lambda m, **kw: None, rng=random.Random(1), human=lambda: None)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][1].get("account"), "boss")
+        # 即使直接调 run_grab 未显式传 account，也能从 task.created_by 兜底判定 to_me=True 并登记自用主机
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self._init_op(cfg, "grab", [])
+        with mock.patch.object(FO, "_restore_worker", return_value="worker 已拉起"):
+            FO.run_grab(cfg, cli, task["id"], pace=0, poll=0, ssh_poll=0,
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 410)
+        after = next(x for x in FG.load_state()["tasks"] if x["id"] == task["id"])
+        self.assertEqual(after["status"], "done")
+        self.assertEqual(len(hst["mine_added"]), 1)
+        self.assertEqual(hst["added"], [])
+
+    def test_priority_zero_ranks_highest_in_sorted_waiting_and_view(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        t10, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 10}, account="boss", t=T0)
+        t0, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 0}, account="boss", t=T0 + 1)
+        t50, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 50}, account="boss", t=T0 + 2)
+        st = FG.load_state()
+        self.assertEqual([x["id"] for x in FG.sorted_waiting(st)], [t0["id"], t10["id"], t50["id"]])
+        self.assertEqual([x["id"] for x in FG.view(cfg, t=T0 + 5)["tasks"]], [t0["id"], t10["id"], t50["id"]])
+        picked = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda kind, c, **kw: picked.append(kw["task_id"]),
+                          notify_fn=lambda m, **kw: None, rng=random.Random(1), human=lambda: None)
+        self.assertEqual(picked, [t0["id"]])
+
+    def test_specs_and_start_errors_notify_on_tripped(self):
+        cfg = self._cfg(public_max=4)
+        cli = self._login(T0)
+        # 1) 目标池 specs() 连续 3 次失败触发 tripped 时发送告警通知
+        t_sp, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
+        self.plat.fail["/submitWork/getResourceSpecification/p-pub-a"] = "规格接口 502"
+        notes_sp = []
+        for i in range(3):
+            FG.edit_state(lambda d: d.update(next_check_at=T0 + i * 1000))
+            FG.update_task(t_sp["id"], lambda x: x.update(next_retry_at=None), now=T0 + i * 1000)
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + i * 1000 + 1, client=cli,
+                              notify_fn=lambda m, **kw: notes_sp.extend(m), rng=random.Random(i), human=lambda: None)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_sp["id"])["status"], "tripped")
+        self.assertTrue(any("已自动熔断暂停" in m and t_sp["id"] in m for m in notes_sp))
+        self.plat.fail.pop("/submitWork/getResourceSpecification/p-pub-a")
+
+        # 2) start_fn 连续 3 次非瞬态异常触发 tripped 同样发送告警通知
+        t_st, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 4000)
+        notes_st = []
+
+        def _boom(*a, **kw):
+            raise RuntimeError("非瞬态启动错误")
+
+        for i in range(3):
+            FG.edit_state(lambda d: d.update(next_check_at=T0 + 4500 + i * 1000))
+            FG.update_task(t_st["id"], lambda x: x.update(next_retry_at=None), now=T0 + 4500 + i * 1000)
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4500 + i * 1000 + 1, client=cli, start_fn=_boom,
+                              notify_fn=lambda m, **kw: notes_st.extend(m), rng=random.Random(i), human=lambda: None)
+        self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_st["id"])["status"], "tripped")
+        self.assertTrue(any("已自动熔断暂停" in m and t_st["id"] in m for m in notes_st))
+
+
+class FleetGrabConflictAndCapsTest(_GrabBase):
+    """7a. 与 auto_recover / auto_renew 冲突避让及真实 _host_entry 能力等价断言。"""
+
+    def test_conflict_coordination_with_auto_renew_and_auto_recover(self):
+        cfg = self._cfg(public_max=4)
+        cfg.update(auto_recover=True, auto_recover_min=3, auto_renew=True, auto_renew_h=24)
+        self._login(T0)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        FG.mark_running(t1["id"], now=T0)
+        # 正在执行抢卡时 _check_start 拦截冲突操作，auto_renew 与 auto_recover 避让
+        with self.assertRaises(P.PlatformError):
+            FO._check_start("off", cfg, ["22-15151"], {})
+        save_json(F.state_file("state.json"), {
+            "22-15151": {"started": T0 - 6.8 * 86400, "last": T0 - 10, "fails": 0, "sample": {"state": "keepalive", "work": []}},
+        })
+        started = []
+        FO.auto_renew_tick(cfg, hosts=[], t=T0, start_fn=lambda *a, **kw: started.append((a, kw)))
+        self.assertEqual(started, [])
+
+        # waiting 状态源机异常停机时：目标池有卡优先抢目标池，无卡则交还 auto_recover 原池保卡
+        FG.update_task(t1["id"], lambda x: x.update(status="waiting", attempt=None), now=T0 + 10)
+        self.plat.jobs[0]["runningCount"] = 0
+        self.plat.jobs[0]["status"] = "5"
+        save_json(F.state_file("state.json"), {
+            "22-15151": {"started": T0 - 86400, "last": T0 - 600, "fails": 3, "since": T0 - 300, "down": "连不上"},
+        })
+        FO.auto_recover_tick(cfg, hosts=[], t=T0 + 20, start_fn=lambda kind, c, **kw: started.append((kind, kw)), human=lambda: None)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], "grab")
+
+    def test_host_entry_upstream_caps_equivalence_for_platform_grab(self):
+        from labmon import config as C
+        for pname, prof in CAP.CAP_PROFILES.items():
+            if prof.cfg.get("ephemeral"):
+                continue
+            h_cfg = C.host_defaults(dict(prof.cfg))
+            c_cfg = CAP.host_caps(h_cfg, pool_map=prof.pool_map)
+            entry = O._host_entry(h_cfg, None, None, False, None, self.d, T0, pool_map=prof.pool_map)
+            c_snap = CAP.caps_of_entry(entry, pool_map=prof.pool_map)
+            self.assertEqual(CAP.supports(c_cfg, "platform_grab"), CAP.supports(c_snap, "platform_grab"), pname)
+
+
+class FleetGrabRouteAuthTest(MediumTest):
+    """7b. HTTP 路由权限隔离（普通用户 403、只读令牌 403、公网无 public_ops 403、内网管理员放行）。"""
+
+    def _start_srv(self, entry: str = "lan") -> str:
+        import threading
+        srv = SV.Server(("127.0.0.1", 0))
+        srv.entry = entry
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_http_routes_permissions_and_crud(self):
+        d = isolated(self, lan="on")
+        (d / "hosts.toml").write_text(
+            '[fleet]\nprivate_pools = ["pool-priv"]\npublic_max = 4\n'
+            'platform = "http://127.0.0.1:9/"\nplatform_user = "u"\n'
+            '[[fleet.servers]]\nid = "22-15151"\nholder = "ALICE"\nssh = "root@198.51.100.22"\nport = 15151\npool = "pool-pub-b"\n',
+            encoding="utf-8",
+        )
+        save_json(F.state_file("people.json"), {"ALICE": {"image": REG + "ubuntu:aa", "run_cmd": RUN}, "BOB": {"image": REG + "ubuntu:bb", "run_cmd": RUN}})
+        save_json(F.state_file("boot.json"), {"22-15151": {"holder": "ALICE", "job": "ALICE", "job_id": "j1", "pool": POOL_B, "ip": "192.0.2.22",
+                                                           "ports": {"22": "15151"}, "clone": _clone("ALICE", 15151, "p-pub-b")}})
+        save_json(F.state_file("pools.json"), {"t": round(T0), "pools": {
+            POOL_B: {"id": "p-pub-b", "hosts": ["192.0.2.22"], "specs": [{"specificationId": "s1", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+            POOL_A: {"id": "p-pub-a", "hosts": ["192.0.2.23"], "specs": [{"specificationId": "s2", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+        }})
+        U.add("boss", "admin", "init", person="ALICE")
+        U.add("member", "user", by="boss", person="BOB")
+        tok_admin = make_token("boss", role="admin", scopes=["read", "admin"])
+        tok_read = make_token("boss", role="admin", scopes=["read"])
+        tok_user = make_token("member", role="user", scopes=["read", "project"])
+
+        with mock.patch.object(SV, "log", lambda msg: None):
+            url = self._start_srv("lan")
+            self.assertEqual(_http_json(f"{url}/fleet/grab.json", token=tok_user)[0], 403)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/create", token=tok_user, body={"mode": "open"})[0], 403)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/create", token=tok_read, body={"mode": "open"})[0], 403)
+            code, pv = _http_json(f"{url}/fleet/grab/preview", token=tok_admin, body={"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A})
+            self.assertEqual(code, 200)
+            self.assertEqual(pv["target_pool"], POOL_A)
+            code, cr = _http_json(f"{url}/fleet/grab/create", token=tok_admin, body={"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A})
+            self.assertEqual(code, 200)
+            tid, rev = cr["task"]["id"], cr["task"]["rev"]
+            self.assertEqual(_http_json(f"{url}/fleet/grab.json", token=tok_admin)[0], 200)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/pause", token=tok_admin, body={"id": tid, "rev": rev + 99})[0], 409)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/pause", token=tok_admin, body={"id": tid, "rev": rev})[0], 200)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/resume", token=tok_admin, body={"id": tid})[0], 200)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/cancel", token=tok_admin, body={"id": tid})[0], 200)
+
+            pub_url = self._start_srv("public")
+            self.assertEqual(_http_json(f"{pub_url}/fleet/grab/create", token=tok_admin,
+                                        body={"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2})[0], 403)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

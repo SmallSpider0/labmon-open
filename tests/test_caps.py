@@ -24,7 +24,7 @@ from tests.fixtures import isolated  # noqa: E402
 
 T0 = 1765000000.0
 
-# 显式能力矩阵期望：CAP_PROFILES 的 11 个档案 × FEATURE_NEEDS 全部 25 项功能。
+# 显式能力矩阵期望：CAP_PROFILES 的 11 个档案 × FEATURE_NEEDS 全部 26 项功能。
 # 元测试强制要求：新增 FEATURE_NEEDS 项或新增 CAP_PROFILES 档案都必须在此表补全期望，防遗漏。
 EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     "queue": {
@@ -111,6 +111,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
         "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
+    },
+    "platform_grab": {
+        "scm_self": True, "member_auto": True, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
+        "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False,
     },
     "lease_remind": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
