@@ -218,6 +218,12 @@ class _GrabBase(MediumTest):
             "images": {"grp/ubuntu": [REG + "ubuntu:aa", REG + "ubuntu:bb"]},
         })
 
+    def _seed_pool_a_tpl(self, holder: str = "BOB") -> None:
+        b = FO.boot()
+        b["23-tpl"] = {"holder": holder, "job": holder, "pool": POOL_A,
+                       "clone": _clone(holder, 15160, "p-pub-a", gpus=2, spec="sp-a2")}
+        save_json(F.state_file("boot.json"), b)
+
     def _login(self, now: float = T0) -> P.Client:
         cli = P.Client(self.plat.url)
         cli.token = _jwt_with_exp(now + 40 * 3600)
@@ -330,6 +336,7 @@ class FleetGrabPollAndSpecTest(_GrabBase):
 
     def test_zero_tasks_zero_calls_and_shared_single_pools_for_10_tasks(self):
         cfg = self._cfg()
+        self._seed_pool_a_tpl()
         self._login(T0)
         self.plat.calls.clear()
         FO.auto_grab_tick(cfg, hosts=[], t=T0, human=lambda: None)
@@ -352,7 +359,8 @@ class FleetGrabPollAndSpecTest(_GrabBase):
         self.assertGreater(FG.load_state()["next_check_at"], due_t)
 
     def test_strict_spec_queue_num_and_multi_spec_no_sum_and_no_refetch(self):
-        cfg = self._cfg()
+        cfg = self._cfg(public_max=6)
+        self._seed_pool_a_tpl()
         self._login(T0)
         # 两个规格各空 2 卡，申请 4 卡绝不提交
         self.plat.specs["p-pub-a"] = [
@@ -674,6 +682,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
 
     def test_same_node_crash_recovers_orphaned_tasks(self):
         cfg = self._cfg(public_max=4)
+        self._seed_pool_a_tpl()
         self._login(T0)
         # 两个同节点崩溃遗留任务：t_run 停在提交前 running；t_sub 已进入 submitting（均无 waiting 任务）
         t_run, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
@@ -753,6 +762,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
 
     def test_priority_zero_ranks_highest_in_sorted_waiting_and_view(self):
         cfg = self._cfg(public_max=4)
+        self._seed_pool_a_tpl()
         cli = self._login(T0)
         t10, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 10}, account="boss", t=T0)
         t0, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "priority": 0}, account="boss", t=T0 + 1)
@@ -767,6 +777,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
 
     def test_specs_and_start_errors_notify_on_tripped(self):
         cfg = self._cfg(public_max=4)
+        self._seed_pool_a_tpl()
         cli = self._login(T0)
         # 1) 目标池 specs() 连续 3 次失败触发 tripped 时发送告警通知
         t_sp, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0)
@@ -921,6 +932,267 @@ class FleetGrabRouteAuthTest(MediumTest):
         F.state_file("grab.json").write_text("{broken json", encoding="utf-8")
         corrupt = FG.summary()
         self.assertIn("corrupt", corrupt)
+
+
+class FleetGrabMultiTierTest(_GrabBase):
+    """9. Issue #1108 多档位优先级目标池（按序探测、首命中即抢、兼容与崩溃恢复）。"""
+
+    def test_validation_preview_and_compat_targets(self):
+        cfg = self._cfg(public_max=2, private_max=4)
+        # 1) 旧单池写法与单元素 targets 幂等等价
+        t1, c1 = FG.create_task(cfg, {"request_id": "mt-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        t2, c2 = FG.create_task(cfg, {"request_id": "mt-1", "mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A, "spec": ""}]}, account="boss", t=T0 + 1)
+        self.assertTrue(c1 and not c2)
+        self.assertEqual(t1["id"], t2["id"])
+        self.assertEqual(t1["targets"], [{"pool": POOL_A, "spec": ""}])
+        self.assertIsNone(t1["matched_target"])
+        # 2) 含源池拦截 / 重复池拦截 / 超 5 档拦截
+        with self.assertRaises(FG.GrabError):
+            FG.validate_task_spec(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_B}]})
+        with self.assertRaises(FG.GrabError):
+            FG.validate_task_spec(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_A}]})
+        with self.assertRaises(FG.GrabError):
+            FG.validate_task_spec(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": f"p{i}"} for i in range(6)]})
+        # 3) 全档缺模板拦截 vs 至少 1 档有模板放行 + 逐档 target_checks（含跨类别/同类别独立净配额）
+        pv_bad = FG.preview_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}], "gpus": 2}, t=T0)
+        self.assertFalse(pv_bad["can_create"])
+        self.assertFalse(pv_bad["target_checks"][0]["template_ok"])
+        with self.assertRaises(FG.GrabError):
+            FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}], "gpus": 2}, account="boss", t=T0)
+        pv_mix = FG.preview_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2}, t=T0)
+        self.assertTrue(pv_mix["can_create"])
+        self.assertEqual(len(pv_mix["target_checks"]), 2)
+        self.assertFalse(pv_mix["target_checks"][0]["template_ok"])
+        self.assertTrue(pv_mix["target_checks"][1]["template_ok"] and pv_mix["target_checks"][1]["ok"])
+        self.assertEqual(pv_mix["target_checks"][1]["resolved_spec"], "sp-p2")
+        # 4) 迁移模式逐档配额独立核算：22-15151(公用2卡) -> [POOL_A(同类别扣旧), POOL_PRIV(跨类别不扣旧)]
+        pv_mig = FG.preview_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}]}, t=T0)
+        self.assertEqual(pv_mig["target_checks"][0]["quota"]["deduct"], 2)
+        self.assertEqual(pv_mig["target_checks"][1]["quota"]["deduct"], 0)
+        self.assertTrue(pv_mig["target_checks"][0]["quota"]["ok"] and pv_mig["target_checks"][1]["quota"]["ok"])
+
+    def test_tier_order_first_hit_and_fallback_when_tier1_full(self):
+        cfg = self._cfg(public_max=2, private_max=4)
+        cli = self._login(T0)
+        # 两档均有空时严格命中第 1 档
+        t_first, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}]}, account="boss", t=T0)
+        picked = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_A, 1))
+        cur1 = next(x for x in FG.load_state()["tasks"] if x["id"] == t_first["id"])
+        self.assertEqual(cur1["matched_target"], {"pool": POOL_A, "spec": "sp-a2", "tier": 1})
+
+        # 第 1 档满卡 → 自动顺延命中第 2 档，执行完结后不再抢第 1 档
+        FG.update_task(t_first["id"], lambda x: (x.update(status="waiting", attempt=None), FG.reset_unsubmitted_match(x)), now=T0 + 410)
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        self.plat.calls.clear()
+        picked.clear()
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 420), pool_cool={}))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 420, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(2))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_PRIV, 2))
+        spec_calls = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
+        self.assertEqual(spec_calls, ["/submitWork/getResourceSpecification/p-priv"])
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self._init_op(cfg, "grab", ["22-15151"])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, t_first["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 430)
+        done_t = next(x for x in FG.load_state()["tasks"] if x["id"] == t_first["id"])
+        self.assertEqual(done_t["status"], "done")
+        self.assertEqual(done_t["matched_target"], {"pool": POOL_PRIV, "spec": "sp-p2", "tier": 2})
+        self.assertEqual(done_t["target_pool"], POOL_PRIV)
+        self.assertIn("命中 #2", done_t["last_note"])
+
+    def test_tier1_quota_exceeded_falls_back_to_tier2_and_all_blocked_summary(self):
+        cfg = self._cfg(public_max=2, private_max=4)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        # 场景 1：open BOB 配 [POOL_A(公用超配额), POOL_PRIV(专用有余量)] → 自动顺延命中第 2 档 POOL_PRIV
+        t_q, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2}, account="boss", t=T0)
+        picked = []
+        self.plat.calls.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_PRIV, 2))
+        spec_calls = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
+        self.assertEqual(spec_calls, ["/submitWork/getResourceSpecification/p-priv"])
+
+        # 场景 2：全档不可用（第 1 档满卡 + 第 2 档配额满）→ 汇总紧凑 last_reason
+        FG.update_task(t_q["id"], lambda x: x.update(status="cancelled"), now=T0 + 410)
+        self.plat.specs["p-pub-b"][0]["quantityAvailable"] = 0
+        t_all, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_B}, {"pool": POOL_A}], "gpus": 2}, account="boss", t=T0 + 420)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 430), pool_cool={}))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 430, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(2))
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t_all["id"])
+        self.assertEqual(cur["status"], "waiting")
+        self.assertIn(f"第1档 {POOL_B} 满卡", cur["last_reason"])
+        self.assertIn(f"第2档 {POOL_A} 配额满", cur["last_reason"])
+
+    def test_shared_specs_single_call_and_spec_error_counts_once_per_round(self):
+        cfg = self._cfg(public_max=6, private_max=6)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        # 1) 两任务共享 POOL_A（排队不可用），同轮 specs(p-pub-a) 仅查 1 次
+        self.plat.specs["p-pub-a"][0]["queueNum"] = 1
+        self.plat.specs["p-priv"][0]["quantityAvailable"] = 0
+        t1, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2}, account="boss", t=T0)
+        t2, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2}, account="boss", t=T0 + 1)
+        self.plat.calls.clear()
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 100), pool_cool={}))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 100, client=cli, human=lambda: None, rng=random.Random(1))
+        spec_calls = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
+        self.assertEqual(spec_calls, ["/submitWork/getResourceSpecification/p-pub-a"])
+        # 2) 两档 specs() 同轮均报错 → 每池只查 1 次，且每任务本轮 err_count 只加 1（绝不误熔断）
+        self.plat.specs["p-priv"][0]["quantityAvailable"] = 2
+        self.plat.fail["/submitWork/getResourceSpecification/p-pub-a"] = "502 A"
+        self.plat.fail["/submitWork/getResourceSpecification/p-priv"] = "502 P"
+        self.plat.calls.clear()
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 500), pool_cool={}))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 500, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None, rng=random.Random(2))
+        spec_calls2 = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
+        self.assertEqual(spec_calls2.count("/submitWork/getResourceSpecification/p-pub-a"), 1)
+        self.assertEqual(spec_calls2.count("/submitWork/getResourceSpecification/p-priv"), 1)
+        by_id = {x["id"]: x for x in FG.load_state()["tasks"]}
+        self.assertEqual(by_id[t1["id"]]["err_count"], 1)
+        self.assertEqual(by_id[t1["id"]]["status"], "waiting")
+        self.assertEqual(by_id[t2["id"]]["err_count"], 1)
+
+    def test_legacy_state_compat_and_crash_recovery_preserves_matched_target(self):
+        cfg = self._cfg(public_max=4, private_max=6)
+        cli = self._login(T0)
+        # 1) 旧格式 grab.json（缺 targets 仅有 target_pool）加载自动归一化
+        save_json(F.state_file(FG.STATE_FILE), {
+            "schema": 1, "rev": 3, "settings": {"min_min": 1, "max_min": 5, "default_wait_h": 48},
+            "tasks": [{
+                "id": "g_legacy", "rev": 1, "mode": "migrate", "priority": 10, "status": "waiting",
+                "sid": "22-15151", "holder": "ALICE", "source_pool": POOL_B,
+                "target_pool": POOL_A, "target_spec": "sp-a2", "gpus": 2, "created_at": round(T0),
+            }],
+        })
+        leg = FG.load_state(strict=True)["tasks"][0]
+        self.assertEqual(leg["targets"], [{"pool": POOL_A, "spec": "sp-a2"}])
+        self.assertIsNone(leg["matched_target"])
+        # 2) 多档任务提交前崩溃复原 matched_target=None；提交后崩溃严格保留 matched_target
+        t_pre, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "21-15152", "targets": [{"pool": POOL_A}, {"pool": POOL_B}]}, account="boss", t=T0 + 10)
+        FG.mark_running(t_pre["id"], now=T0 + 11, target_pool=POOL_B, target_spec="sp-b2", matched_tier=2)
+        FG.mark_running("g_legacy", now=T0 + 11, target_pool=POOL_A, target_spec="sp-a2", matched_tier=1)
+        FG.mark_submitting("g_legacy", now=T0 + 12)
+        FG.recover_orphaned_tasks(T0 + 20)
+        by_id = {x["id"]: x for x in FG.load_state()["tasks"]}
+        self.assertEqual((by_id[t_pre["id"]]["status"], by_id[t_pre["id"]]["matched_target"], by_id[t_pre["id"]]["target_pool"]), ("paused", None, POOL_A))
+        self.assertEqual((by_id["g_legacy"]["status"], by_id["g_legacy"]["matched_target"]), ("needs_reconcile", {"pool": POOL_A, "spec": "sp-a2", "tier": 1}))
+        # 3) cleanup_failed 的 retry_stop_old 严格沿用 matched_target（第 2 档 POOL_PRIV）
+        FG.cancel_task(t_pre["id"], account="boss", t=T0 + 25)
+        FO.start_grab_resolve(cfg, "g_legacy", "mark_cleaned", account="boss")
+        self.plat.fail["/workManage/stop"] = "停旧失败"
+        t_m, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}]}, account="boss", t=T0 + 30)
+        FG.mark_running(t_m["id"], now=T0 + 31, target_pool=POOL_PRIV, target_spec="sp-p2", matched_tier=2)
+        hosts, hst = self._fake_hosts([], cfg=cfg)
+        self._init_op(cfg, "grab", ["22-15151"])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, t_m["id"], pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=T0 + 35)
+        self.plat.fail.pop("/workManage/stop")
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, t_m["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 40)
+        fin = next(x for x in FG.load_state()["tasks"] if x["id"] == t_m["id"])
+        self.assertEqual((fin["status"], fin["matched_target"], hst["removed"]), ("done", {"pool": POOL_PRIV, "spec": "sp-p2", "tier": 2}, ["22-15151"]))
+
+    def _run_ok(self, cfg: dict, cli: P.Client, tid: str, hosts: dict, *, now: float) -> dict:
+        self._init_op(cfg, "grab", [])
+        with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_grab(cfg, cli, tid, pace=0, poll=0, ssh_poll=0, probe=lambda sid, **kw: ("idle", ""),
+                        ssh_fn=lambda s, cmd, **kw: (0, "ok", ""), forget_fn=lambda s: None,
+                        tcp=lambda n, p: False, hosts=hosts, notify_fn=lambda m, **kw: None, t=now)
+        return next(x for x in FG.load_state()["tasks"] if x["id"] == tid)
+
+    def test_continue_upgrade_tier1_none_and_tier2_migrate_open_idempotent(self):
+        cfg = self._cfg(public_max=6, private_max=6)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        hosts, _ = self._fake_hosts([], cfg=cfg)
+        # 1) 命中 #1 不续挂
+        t1, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2}, account="boss", t=T0)
+        FG.mark_running(t1["id"], now=T0 + 1, target_pool=POOL_A, target_spec="sp-a2", matched_tier=1)
+        d1 = self._run_ok(cfg, cli, t1["id"], hosts, now=T0 + 5)
+        self.assertEqual((d1["status"], d1["followup_task_id"]), ("done", None))
+        # 2) open 模式命中 #2 → 自动续挂 [#1] 且转为 migrate、force_ack=False、幂等不重建
+        t2, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "gpus": 2, "priority": 0, "wait_h": 24}, account="boss", t=T0 + 10)
+        FG.mark_running(t2["id"], now=T0 + 11, target_pool=POOL_PRIV, target_spec="sp-p2", matched_tier=2)
+        d2 = self._run_ok(cfg, cli, t2["id"], hosts, now=T0 + 15)
+        self.assertTrue(d2["followup_task_id"])
+        child = next(x for x in FG.load_state()["tasks"] if x["id"] == d2["followup_task_id"])
+        self.assertEqual((child["mode"], child["sid"], child["targets"], child["priority"], child["force_ack"], child["parent_task_id"]),
+                         ("migrate", d2["attempt"]["new_sid"], [{"pool": POOL_A, "spec": ""}], 0, False, t2["id"]))
+        self.assertEqual(child["expires_at"], d2["expires_at"])
+        # 幂等重入绝不新建第二条
+        again, _ = FG.spawn_upgrade_followup(cfg, t2["id"], now=T0 + 16)
+        self.assertIsNone(again)
+        # 3) migrate 模式带 force_ack=True 命中 #2 → 续挂继承 force_ack=True
+        FG.cancel_task(child["id"], account="boss", t=T0 + 18)
+        tm, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "force_ack": True, "priority": 7}, account="boss", t=T0 + 20)
+        FG.mark_running(tm["id"], now=T0 + 21, target_pool=POOL_PRIV, target_spec="sp-p2", matched_tier=2)
+        dm = self._run_ok(cfg, cli, tm["id"], hosts, now=T0 + 25)
+        cm = next(x for x in FG.load_state()["tasks"] if x["id"] == dm["followup_task_id"])
+        self.assertEqual((cm["mode"], cm["sid"], cm["force_ack"], cm["priority"], cm["targets"]),
+                         ("migrate", dm["attempt"]["new_sid"], True, 7, [{"pool": POOL_A, "spec": ""}]))
+
+    def test_continue_upgrade_waits_for_cleanup_and_chains_three_tiers(self):
+        # 扩展第 3 个池 POOL_C 测试 3 档阶梯：#3 -> #2 -> #1
+        pool_c = "pool-pub-c"
+        self.plat.pool_map[pool_c] = "p-pub-c"
+        self.plat.pool_ip[pool_c] = "192.0.2.24"
+        self.plat.specs["p-pub-c"] = [{"specificationId": "sp-c2", "specificationName": "2 卡", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]
+        pinfo = FB.pools_info()
+        pinfo["pools"][pool_c] = {"id": "p-pub-c", "hosts": ["192.0.2.24"], "specs": self.plat.specs["p-pub-c"]}
+        save_json(F.state_file("pools.json"), pinfo)
+        cfg = self._cfg(public_max=8, private_max=8)
+        cli = self._login(T0)
+        hosts, _ = self._fake_hosts([], cfg=cfg)
+        # 1) 命中 #3 且停旧失败进 cleanup_failed → 绝不续挂；retry_stop_old 成功后才续挂 [#1, #2]
+        self.plat.fail["/workManage/stop"] = "停旧临时故障"
+        t3, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}, {"pool": pool_c}]}, account="boss", t=T0)
+        FG.mark_running(t3["id"], now=T0 + 1, target_pool=pool_c, target_spec="sp-c2", matched_tier=3)
+        st_cf = self._run_ok(cfg, cli, t3["id"], hosts, now=T0 + 5)
+        self.assertEqual((st_cf["status"], st_cf["followup_task_id"]), ("cleanup_failed", None))
+        self.plat.fail.pop("/workManage/stop")
+        self._init_op(cfg, "grab_resolve", ["22-15151"])
+        FO.run_grab_resolve(cfg, cli, t3["id"], "retry_stop_old", pace=0, poll=0,
+                            probe=lambda sid, **kw: ("idle", ""), ssh_fn=lambda s, cmd, **kw: (0, "ok", ""),
+                            hosts=hosts, t=T0 + 10)
+        d3 = next(x for x in FG.load_state()["tasks"] if x["id"] == t3["id"])
+        c2 = next(x for x in FG.load_state()["tasks"] if x["id"] == d3["followup_task_id"])
+        self.assertEqual([x["pool"] for x in c2["targets"]], [POOL_A, POOL_PRIV])
+        # 2) c2 命中 #2 POOL_PRIV → 自动续挂 c1=[POOL_A]；c1 命中 #1 POOL_A → 完结不再续挂
+        FG.mark_running(c2["id"], now=T0 + 15, target_pool=POOL_PRIV, target_spec="sp-p2", matched_tier=2)
+        d2 = self._run_ok(cfg, cli, c2["id"], hosts, now=T0 + 20)
+        c1 = next(x for x in FG.load_state()["tasks"] if x["id"] == d2["followup_task_id"])
+        self.assertEqual(([x["pool"] for x in c1["targets"]], c1["parent_task_id"]), ([POOL_A], c2["id"]))
+        FG.mark_running(c1["id"], now=T0 + 25, target_pool=POOL_A, target_spec="sp-a2", matched_tier=1)
+        d1 = self._run_ok(cfg, cli, c1["id"], hosts, now=T0 + 30)
+        self.assertEqual((d1["status"], d1["followup_task_id"]), ("done", None))
+
+    def test_continue_upgrade_disabled_or_expired_skips_followup(self):
+        cfg = self._cfg(public_max=6, private_max=6)
+        cli = self._login(T0)
+        hosts, _ = self._fake_hosts([], cfg=cfg)
+        # 1) continue_upgrade=False 命中 #2 不续挂
+        t_off, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}, {"pool": POOL_PRIV}], "continue_upgrade": False}, account="boss", t=T0)
+        FG.mark_running(t_off["id"], now=T0 + 1, target_pool=POOL_PRIV, target_spec="sp-p2", matched_tier=2)
+        d_off = self._run_ok(cfg, cli, t_off["id"], hosts, now=T0 + 5)
+        self.assertEqual((d_off["status"], d_off["followup_task_id"]), ("done", None))
+        # 2) expires_at 已到期命中 #2 不续挂并写明原因
+        t_exp, _ = FG.create_task(cfg, {"mode": "migrate", "sid": d_off["attempt"]["new_sid"], "targets": [{"pool": POOL_B}, {"pool": POOL_A}], "wait_h": 1}, account="boss", t=T0 + 10)
+        FG.mark_running(t_exp["id"], now=T0 + 11, target_pool=POOL_A, target_spec="sp-a2", matched_tier=2)
+        d_exp = self._run_ok(cfg, cli, t_exp["id"], hosts, now=T0 + 4000)
+        self.assertEqual((d_exp["status"], d_exp["followup_task_id"]), ("done", None))
+        self.assertIn("守候期已满，未继续等更优档", d_exp["last_note"])
 
 
 if __name__ == "__main__":

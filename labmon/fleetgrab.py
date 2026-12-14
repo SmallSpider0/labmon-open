@@ -37,6 +37,7 @@ MAX_ERR_STREAK = 3
 RETRY_BACKOFF_S = (120, 300)
 POOL_COOL_S = 180
 MAX_HISTORY = 100
+MAX_TARGETS = 5
 
 TERMINAL_STATUSES = frozenset({"done", "cancelled", "expired"})
 ACTIVE_EXEC_STATUSES = frozenset({"running", "submitting", "handoff", "retiring"})
@@ -74,6 +75,137 @@ def _blank_state() -> dict[str, Any]:
     }
 
 
+def normalize_targets(
+    raw_targets: object = None,
+    *,
+    target_pool: object = None,
+    target_spec: object = None,
+    strict: bool = True,
+) -> list[dict[str, str]]:
+    """归一化并校验多档位目标池数组（唯一实现，#1108）：
+    - 同时兼容新字段 targets=[{"pool", "spec"}, ...] 与旧字段 target_pool + target_spec；
+    - strict=True 用于请求校验：同池不可重复（400）、至少 1 档、上限 MAX_TARGETS(5)；
+    - strict=False 用于历史落盘读取：去重保序，截断至上限。"""
+    items: list[tuple[str, str]] = []
+    if raw_targets is not None:
+        if not isinstance(raw_targets, list):
+            if strict:
+                raise GrabError("目标资源池列表 targets 须为数组", code=400)
+            return []
+        for idx, entry in enumerate(raw_targets, 1):
+            if not isinstance(entry, dict):
+                if strict:
+                    raise GrabError(f"第 {idx} 档目标配置格式无效", code=400)
+                continue
+            pool = str(entry.get("pool") or "").strip()
+            spec = str(entry.get("spec") or "").strip()
+            if not pool:
+                if strict:
+                    raise GrabError(f"第 {idx} 档缺少目标资源池 pool", code=400)
+                continue
+            items.append((pool, spec))
+    else:
+        pool = str(target_pool or "").strip()
+        spec = str(target_spec or "").strip()
+        if pool:
+            items.append((pool, spec))
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for pool, spec in items:
+        if pool in seen:
+            if strict:
+                raise GrabError(f"目标资源池列表不能包含重复池：{pool}", code=400)
+            continue
+        seen.add(pool)
+        out.append({"pool": pool, "spec": spec})
+
+    if strict and not out:
+        raise GrabError("请至少指定 1 个目标资源池", code=400)
+    if len(out) > MAX_TARGETS:
+        if strict:
+            raise GrabError(f"目标资源池最多配置 {MAX_TARGETS} 档（当前 {len(out)} 档）", code=400)
+        out = out[:MAX_TARGETS]
+    return out
+
+
+def task_targets(task: dict[str, Any]) -> list[dict[str, str]]:
+    """读取任务有序多档位目标池数组（兼容仅有 target_pool/target_spec 的历史记录）。"""
+    raw = task.get("targets")
+    if isinstance(raw, list) and raw:
+        res = normalize_targets(raw, strict=False)
+        if res:
+            return res
+    return normalize_targets(None, target_pool=task.get("target_pool"), target_spec=task.get("target_spec"), strict=False)
+
+
+def task_active_target(task: dict[str, Any]) -> dict[str, Any]:
+    """返回任务当前生效的目标池信息（已锁定 matched_target 时优先，否则为 targets[0]）。"""
+    mt = task.get("matched_target")
+    if isinstance(mt, dict) and mt.get("pool"):
+        return {
+            "pool": str(mt["pool"]),
+            "spec": str(mt.get("spec") or ""),
+            "tier": int(mt.get("tier") or 1),
+        }
+    targets = task_targets(task)
+    if targets:
+        return {"pool": targets[0]["pool"], "spec": targets[0]["spec"], "tier": 1}
+    return {"pool": str(task.get("target_pool") or ""), "spec": str(task.get("target_spec") or ""), "tier": 1}
+
+
+def reset_unsubmitted_match(task: dict[str, Any]) -> None:
+    """提交前中止/退回守候时清除未提交的 matched_target，并将顶层 target_pool/target_spec 复原为第 1 档。"""
+    targets = task_targets(task)
+    task["matched_target"] = None
+    if targets:
+        task["target_pool"] = targets[0]["pool"]
+        task["target_spec"] = targets[0]["spec"] or None
+
+
+def format_targets_route(task: dict[str, Any]) -> str:
+    """格式化任务目标池路径文案（供事件日志与通知使用）。"""
+    mt = task.get("matched_target")
+    targets = task_targets(task)
+    if isinstance(mt, dict) and mt.get("pool"):
+        if len(targets) > 1 and mt.get("tier"):
+            return f"第 {mt['tier']} 档 {mt['pool']}"
+        return str(mt["pool"])
+    if targets:
+        return " → ".join(t["pool"] for t in targets)
+    return str(task.get("target_pool") or "—")
+
+
+def _normalize_task(raw: dict[str, Any]) -> dict[str, Any]:
+    """加载单条落盘任务时归一化多档位字段（可删：历史单池任务全部结束并滚出 MAX_HISTORY 后移除）。"""
+    t = dict(raw)
+    targets = task_targets(t)
+    t["targets"] = targets
+    mt = t.get("matched_target")
+    if isinstance(mt, dict) and mt.get("pool"):
+        norm_mt = {
+            "pool": str(mt["pool"]),
+            "spec": str(mt.get("spec") or ""),
+            "tier": int(mt.get("tier") or 1),
+        }
+        t["matched_target"] = norm_mt
+        t["target_pool"] = norm_mt["pool"]
+        t["target_spec"] = norm_mt["spec"] or None
+    else:
+        t["matched_target"] = None
+        if targets:
+            t["target_pool"] = targets[0]["pool"]
+            t["target_spec"] = targets[0]["spec"] or None
+    if "continue_upgrade" not in t:
+        t["continue_upgrade"] = len(targets) > 1
+    else:
+        t["continue_upgrade"] = bool(t["continue_upgrade"])
+    t.setdefault("followup_task_id", None)
+    t.setdefault("parent_task_id", None)
+    t.setdefault("last_reason", None)
+    return t
+
+
 def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     st = _blank_state()
     if not isinstance(raw, dict) or not raw:
@@ -93,7 +225,7 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     st["pool_cool"] = dict(raw.get("pool_cool") or {}) if isinstance(raw.get("pool_cool"), dict) else {}
     st["error_streak"] = int(raw.get("error_streak") or 0)
     tasks = raw.get("tasks")
-    st["tasks"] = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+    st["tasks"] = [_normalize_task(t) for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
     return st
 
 
@@ -288,35 +420,80 @@ def _source_gpus(cfg: dict, s: dict, boots: dict) -> int:
 
 
 def _intent_fingerprint(spec: dict[str, Any]) -> dict[str, Any]:
+    targets = task_targets(spec)
+    raw_up = spec.get("continue_upgrade")
+    cont_up = (len(targets) > 1) if raw_up is None else bool(raw_up)
     return {
         "mode": spec["mode"],
         "sid": spec["sid"],
         "holder": spec["holder"],
-        "target_pool": spec["target_pool"],
-        "target_spec": spec["target_spec"],
+        "targets": [(t["pool"], t["spec"]) for t in targets],
         "gpus": spec["gpus"],
         "force_ack": bool(spec["force_ack"]),
+        "continue_upgrade": cont_up,
     }
 
 
-def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any] | None = None,
-                       account: str | None = None, check_duplicate: bool = True) -> dict[str, Any]:
-    """统一校验抢卡创建/预览请求（满卡时允许挂起，严守准入红线）。"""
-    mode = _normalize_mode(body.get("mode"))
-    target_pool = str(body.get("target_pool") or "").strip()
-    if not target_pool:
-        raise GrabError("请指定目标资源池 target_pool", code=400)
-    known_pools = FB.all_known_pools(cfg)
-    if target_pool not in known_pools:
-        raise GrabError(f"不认识目标资源池 {target_pool}：请先「与平台核对」刷新资源池列表", code=400)
-    target_spec = str(body.get("target_spec") or "").strip() or None
-    info = FB.pools_info()
-    target_pool_id = FB.pool_id_of(target_pool, info=info)
-    target_specs = ((info.get("pools") or {}).get(target_pool) or {}).get("specs") or []
-    if target_spec and target_specs and FB._has_spec_id(target_specs) and FB.spec_of(target_specs, target_spec) is None:
-        raise GrabError(f"目标池 {target_pool} 中不存在规格 {target_spec}", code=400)
+def _evaluate_targets(
+    cfg: dict,
+    targets: list[dict[str, str]],
+    *,
+    info: dict[str, Any],
+    source_pool: str | None,
+    src_clone: dict | None,
+    holder: str,
+    sid: str | None,
+) -> list[dict[str, Any]]:
+    """逐档校验目标池存在性、规格合法性、非源池约束与开机模板可用性。"""
+    known_pools = FB.all_known_pools(cfg, info=info)
+    evals: list[dict[str, Any]] = []
+    for tier, item in enumerate(targets, 1):
+        tpool = item["pool"]
+        tspec = item["spec"] or None
+        if tpool not in known_pools:
+            raise GrabError(f"不认识第 {tier} 档目标资源池 {tpool}：请先「与平台核对」刷新资源池列表", code=400)
+        if source_pool and tpool == source_pool:
+            raise GrabError(f"{sid} 当前就在 {tpool}：不能将源机所在池放入目标池列表（同池请用「换节点」）", code=400)
+        tpool_id = FB.pool_id_of(tpool, info=info)
+        tspecs = ((info.get("pools") or {}).get(tpool) or {}).get("specs") or []
+        if tspec and tspecs and FB._has_spec_id(tspecs) and FB.spec_of(tspecs, tspec) is None:
+            raise GrabError(f"第 {tier} 档目标池 {tpool} 中不存在规格 {tspec}", code=400)
+        base, tpl_src, tpl_err = FB.resolve_target_base(
+            cfg,
+            target_pool=tpool,
+            target_pool_id=tpool_id,
+            source_clone=src_clone,
+            holder=holder,
+            target_spec=tspec,
+        )
+        evals.append({
+            "tier": tier,
+            "pool": tpool,
+            "pool_id": tpool_id,
+            "spec": item["spec"],
+            "specs": tspecs,
+            "template_ok": base is not None,
+            "template_source": tpl_src,
+            "template_error": tpl_err,
+        })
+    return evals
 
+
+def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any] | None = None,
+                       account: str | None = None, check_duplicate: bool = True,
+                       require_template: bool = True) -> dict[str, Any]:
+    """统一校验抢卡创建/预览请求（支持多档位优先级目标池，满卡时允许挂起，严守准入红线）。"""
+    mode = _normalize_mode(body.get("mode"))
+    targets = normalize_targets(
+        body.get("targets"),
+        target_pool=body.get("target_pool"),
+        target_spec=body.get("target_spec"),
+        strict=True,
+    )
+    info = FB.pools_info()
     force_ack = bool(body.get("force_ack", False))
+    raw_up = body.get("continue_upgrade")
+    continue_upgrade = (len(targets) > 1) if raw_up is None else bool(raw_up)
     boots = load_json(F.state_file("boot.json"), {})
     st = state if state is not None else load_state(strict=True)
     default_wait_h = (st.get("settings") or {}).get("default_wait_h", DEFAULT_SETTINGS["default_wait_h"])
@@ -324,6 +501,7 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
     priority = _parse_priority(body.get("priority"), 50)
     request_id = str(body.get("request_id") or "").strip() or None
 
+    src_clone: dict | None = None
     if mode == "migrate":
         sid = str(body.get("sid") or "").strip()
         if not sid:
@@ -332,15 +510,14 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         old = srv_map.get(sid)
         if old is None:
             raise GrabError(f"找不到在用服务器 {sid}", code=404)
-        if old.get("pool") == target_pool:
-            raise GrabError(f"{sid} 当前就在 {target_pool}：同池原地换规格请使用「换节点」", code=400)
         ok_src, src_why = check_source_eligible(cfg, old)
         if not ok_src:
             raise GrabError(src_why or f"{sid} 不符合跨池抢卡条件", code=409)
         brec = boots.get(sid) if isinstance(boots, dict) else None
-        src_clone = brec.get("clone") if isinstance(brec, dict) else None
-        if isinstance(src_clone, dict) and FB.is_multi_role_clone(src_clone):
+        raw_clone = brec.get("clone") if isinstance(brec, dict) else None
+        if isinstance(raw_clone, dict) and FB.is_multi_role_clone(raw_clone):
             raise GrabError(f"{sid} 为多角色作业模板，首版暂不支持跨池自动抢卡", code=409)
+        src_clone = raw_clone if isinstance(raw_clone, dict) else None
         holder = str(old["holder"])
         gpus = _source_gpus(cfg, old, boots)
         source_pool = str(old["pool"])
@@ -360,14 +537,6 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
             )
             if dup is not None:
                 raise GrabError(f"{sid} 已有未结束的抢卡任务（{dup['id']}），不能重复挂起", code=409)
-        base, tpl_src, tpl_err = FB.resolve_target_base(
-            cfg,
-            target_pool=target_pool,
-            target_pool_id=target_pool_id,
-            source_clone=src_clone if isinstance(src_clone, dict) else None,
-            holder=holder,
-            target_spec=target_spec,
-        )
     else:
         if force_ack:
             raise GrabError("空位补开模式没有待停旧机，不接受强停授权 force_ack", code=400)
@@ -390,18 +559,21 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         source_job = None
         source_port = None
         source_mine = False
-        base, tpl_src, tpl_err = FB.resolve_target_base(
-            cfg,
-            target_pool=target_pool,
-            target_pool_id=target_pool_id,
-            source_clone=None,
-            holder=holder,
-            target_spec=target_spec,
-        )
 
-    if tpl_src == "multi_role":
-        raise GrabError(tpl_err or "目标池为多角色作业模板，首版暂不支持抢卡", code=409)
+    target_evals = _evaluate_targets(
+        cfg, targets, info=info, source_pool=source_pool,
+        src_clone=src_clone, holder=holder, sid=sid,
+    )
+    if len(target_evals) == 1 and target_evals[0]["template_source"] == "multi_role":
+        raise GrabError(target_evals[0]["template_error"] or "目标池为多角色作业模板，首版暂不支持抢卡", code=409)
+    has_any_template = any(e["template_ok"] for e in target_evals)
+    if require_template and not has_any_template:
+        if all(e["template_source"] == "multi_role" for e in target_evals):
+            raise GrabError(target_evals[0]["template_error"] or "目标池为多角色作业模板，首版暂不支持抢卡", code=409)
+        detail = target_evals[0]["template_error"] if len(target_evals) == 1 else "全部目标资源池均缺少可用开机模板，请先「与平台核对」或选择已有模板的资源池"
+        raise GrabError(detail or "全部目标资源池均缺少可用开机模板", code=400)
 
+    first = target_evals[0]
     return {
         "mode": mode,
         "request_id": request_id,
@@ -412,39 +584,55 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         "source_mine": source_mine,
         "holder": holder,
         "source_pool": source_pool,
-        "target_pool": target_pool,
-        "target_pool_id": target_pool_id,
-        "target_spec": target_spec,
+        "targets": targets,
+        "target_evals": target_evals,
+        "target_pool": first["pool"],
+        "target_pool_id": first["pool_id"],
+        "target_spec": first["spec"] or None,
         "gpus": int(gpus),
         "priority": priority,
         "wait_h": wait_h,
         "force_ack": force_ack,
-        "template_source": tpl_src,
-        "template_error": tpl_err,
-        "base_ok": base is not None,
+        "continue_upgrade": continue_upgrade,
+        "template_source": first["template_source"],
+        "template_error": first["template_error"],
+        "base_ok": first["template_ok"],
+        "has_any_template": has_any_template,
         "account": account,
     }
 
 
-def _quota_preview(cfg: dict, spec: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
-    q = FB.quota_usage(cfg)
-    tgt_priv = FB.is_private(cfg, spec["target_pool"])
-    used = q["private"] if tgt_priv else q["public"]
-    lim = q["private_max"] if tgt_priv else q["public_max"]
+def quota_preview_for_pool(
+    cfg: dict,
+    pool: str,
+    *,
+    mode: str,
+    sid: str | None,
+    source_pool: str | None,
+    gpus: int,
+    state: dict[str, Any],
+    q: dict[str, Any] | None = None,
+    reserved_pair: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """按单个目标池类别独立核算净增配额（同池类别迁移扣旧，跨类别绝不扣旧；预览与巡检共用唯一实现）。"""
+    usage = FB.quota_usage(cfg) if q is None else q
+    tgt_priv = FB.is_private(cfg, pool)
+    used = usage["private"] if tgt_priv else usage["public"]
+    lim = usage["private_max"] if tgt_priv else usage["public_max"]
     deduct = 0
-    if spec["mode"] == "migrate" and spec["source_pool"]:
-        src_priv = FB.is_private(cfg, spec["source_pool"])
+    if mode == "migrate" and source_pool:
+        src_priv = FB.is_private(cfg, source_pool)
         if src_priv == tgt_priv:
-            deduct = int(q["by_id"].get(spec["sid"]) or spec["gpus"])
-    res_priv, res_pub = reserved_gpus_by_class(cfg, state=st)
+            deduct = int((usage.get("by_id") or {}).get(sid) or gpus)
+    res_priv, res_pub = reserved_gpus_by_class(cfg, state=state) if reserved_pair is None else reserved_pair
     reserved = res_priv if tgt_priv else res_pub
-    after = max(0, used - deduct) + reserved + int(spec["gpus"])
+    after = max(0, used - deduct) + reserved + int(gpus)
     return {
         "private": tgt_priv,
         "used": used,
         "deduct": deduct,
         "reserved": reserved,
-        "add": int(spec["gpus"]),
+        "add": int(gpus),
         "after": after,
         "limit": lim,
         "ok": lim is None or after <= lim,
@@ -458,57 +646,130 @@ def _quota_preview(cfg: dict, spec: dict[str, Any], st: dict[str, Any]) -> dict[
     }
 
 
+def _check_single_target_preview(
+    cfg: dict,
+    ev: dict[str, Any],
+    spec: dict[str, Any],
+    st: dict[str, Any],
+    *,
+    checked_at: float | None,
+    q: dict[str, Any],
+    reserved_pair: tuple[int, int],
+) -> dict[str, Any]:
+    """生成 preview_task 单档预检对象 target_checks[i]。"""
+    pool = ev["pool"]
+    sp_pref = ev["spec"] or None
+    specs = ev["specs"]
+    avail_gpus, exhausted = FB.pool_avail_gpus(specs, checked_at)
+    picked, sp_note = FB.pick_target_spec(specs, spec["gpus"], prefer_spec=sp_pref, require_zero_queue=True)
+    resolved_spec = str(picked["specificationId"]) if picked is not None else sp_pref
+    quota = quota_preview_for_pool(
+        cfg, pool, mode=spec["mode"], sid=spec["sid"], source_pool=spec["source_pool"],
+        gpus=spec["gpus"], state=st, q=q, reserved_pair=reserved_pair,
+    )
+    pending = has_pending_cleanup(cfg, pool, state=st)
+    reasons: list[str] = []
+    if not ev["template_ok"]:
+        reasons.append(ev["template_error"] or "缺少可用开机模板")
+    if pending is not None:
+        reasons.append(f"同类池存在未善后任务 {pending['id']}（{pending['status']}）")
+    if not quota["ok"]:
+        reasons.append(f"配额暂满（{quota['note']}）")
+    if exhausted:
+        reasons.append("当前满卡（空 0 卡）")
+    elif checked_at is not None and picked is None:
+        reasons.append(sp_note or "当前无满足零排队的兼容规格")
+    tier_ok = bool(ev["template_ok"] and quota["ok"] and pending is None and not exhausted and (picked is not None or checked_at is None))
+    return {
+        "tier": ev["tier"],
+        "pool": pool,
+        "spec": ev["spec"],
+        "resolved_spec": resolved_spec,
+        "resolved_spec_name": FB.spec_name(specs, resolved_spec) if resolved_spec else None,
+        "template_ok": ev["template_ok"],
+        "template_source": ev["template_source"],
+        "template_error": ev["template_error"],
+        "free_gpus": avail_gpus,
+        "exhausted": exhausted,
+        "quota": quota,
+        "ok": tier_ok,
+        "reasons": reasons,
+    }
+
+
 def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None, t: float | None = None) -> dict[str, Any]:
-    """本地只读预览抢卡计划、模板来源、配额净增量与风险提示（不连真平台）。"""
+    """本地只读预览多档位抢卡计划、逐档模板/余量/净配额与风险提示（不连真平台）。"""
     now = board_now() if t is None else t
     st = load_state(strict=True)
-    spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=False)
+    spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=False, require_template=False)
     info = FB.pools_info()
-    p_rec = (info.get("pools") or {}).get(spec["target_pool"]) or {}
-    specs = p_rec.get("specs") or []
-    avail_gpus, exhausted = FB.pool_avail_gpus(specs, info.get("t"))
-    quota = _quota_preview(cfg, spec, st)
+    checked_at = info.get("t")
+    q = FB.quota_usage(cfg)
+    reserved_pair = reserved_gpus_by_class(cfg, state=st)
+    target_checks = [
+        _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair)
+        for ev in spec["target_evals"]
+    ]
+    first_chk = target_checks[0]
+    can_create = bool(spec["has_any_template"])
+    block_reason = (
+        None
+        if can_create
+        else (first_chk["template_error"] if len(target_checks) == 1 else "全部目标资源池均缺少可用开机模板，无法创建守候任务")
+    )
     risks: list[str] = []
-    if exhausted:
-        risks.append(f"目标池 {spec['target_pool']} 当前满卡（空 0 卡），创建后将进入守候队列，出现空位自动抢卡")
-    if not spec["base_ok"]:
-        risks.append(spec["template_error"] or "缺少可用开机模板")
-    if not quota["ok"]:
-        risks.append(f"按当前占用核算配额将超限（{quota['note']}）")
+    if not can_create and block_reason:
+        risks.append(block_reason)
+    elif len(target_checks) == 1:
+        if first_chk["exhausted"]:
+            risks.append(f"目标池 {first_chk['pool']} 当前满卡（空 0 卡），创建后将进入守候队列，出现空位自动抢卡")
+        if not first_chk["template_ok"]:
+            risks.append(first_chk["template_error"] or "缺少可用开机模板")
+        if not first_chk["quota"]["ok"]:
+            risks.append(f"按当前占用核算配额将超限（{first_chk['quota']['note']}）")
+        pending = has_pending_cleanup(cfg, first_chk["pool"], state=st)
+        if pending is not None:
+            risks.append(f"同类资源池存在未善后任务 {pending['id']}（{pending['status']}），完成善后前将暂停新提交")
+    else:
+        for tc in target_checks:
+            if tc["reasons"]:
+                risks.append(f"第 {tc['tier']} 档 {tc['pool']}：{'；'.join(tc['reasons'])}")
     if spec["mode"] == "migrate":
         if spec["force_ack"]:
             risks.append("已开启强停授权：抢到目标池且新机就绪后，即使旧机正在运行实验也会停止旧机")
         else:
             risks.append("默认不打断旧机在跑实验：若命中空位时旧机正在跑实验，将跳过本轮等待空闲")
-    pending = has_pending_cleanup(cfg, spec["target_pool"], state=st)
-    if pending is not None:
-        risks.append(f"同类资源池存在未善后任务 {pending['id']}（{pending['status']}），完成善后前将暂停新提交")
     return {
         "ok": True,
+        "can_create": can_create,
+        "block_reason": block_reason,
         "server_time": round(now),
         "mode": spec["mode"],
         "sid": spec["sid"],
         "holder": spec["holder"],
         "source_pool": spec["source_pool"],
+        "targets": spec["targets"],
+        "target_checks": target_checks,
         "target_pool": spec["target_pool"],
         "target_spec": spec["target_spec"],
         "gpus": spec["gpus"],
         "priority": spec["priority"],
         "wait_h": spec["wait_h"],
         "force_ack": spec["force_ack"],
+        "continue_upgrade": spec["continue_upgrade"],
         "template_source": spec["template_source"],
-        "template_ok": spec["base_ok"],
+        "template_ok": first_chk["template_ok"],
         "template_error": spec["template_error"],
-        "target_avail_gpus": avail_gpus,
-        "target_exhausted": exhausted,
-        "quota": quota,
+        "target_avail_gpus": first_chk["free_gpus"],
+        "target_exhausted": first_chk["exhausted"],
+        "quota": first_chk["quota"],
         "risks": risks,
     }
 
 
 def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
                 t: float | None = None, rng: random.Random | None = None) -> tuple[dict[str, Any], bool]:
-    """创建一次性抢卡任务（支持 request_id 幂等去重；返回 (task, created)）。"""
+    """创建一次性抢卡任务（支持多档位 targets 与 request_id 幂等去重；返回 (task, created)）。"""
     LS.need("创建自动抢卡任务")
     now = board_now() if t is None else t
     owner = LS.ident()
@@ -517,7 +778,7 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     def _mutate(st: dict[str, Any]) -> dict[str, Any]:
         nonlocal created_flag
         req_id = str(body.get("request_id") or "").strip() or None
-        spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=True)
+        spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=True, require_template=True)
         fp = _intent_fingerprint(spec)
         if req_id:
             existing = next((x for x in st["tasks"] if x.get("request_id") == req_id), None)
@@ -542,18 +803,24 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
             "source_mine": spec["source_mine"],
             "holder": spec["holder"],
             "source_pool": spec["source_pool"],
+            "targets": copy.deepcopy(spec["targets"]),
+            "matched_target": None,
             "target_pool": spec["target_pool"],
             "target_spec": spec["target_spec"],
             "gpus": spec["gpus"],
             "force_ack": bool(spec["force_ack"]),
             "force_ack_by": account if spec["force_ack"] else None,
             "force_ack_at": ts if spec["force_ack"] else None,
+            "continue_upgrade": bool(spec["continue_upgrade"]),
+            "parent_task_id": None,
+            "followup_task_id": None,
             "created_at": ts,
             "created_by": account,
             "updated_at": ts,
             "expires_at": exp,
             "err_count": 0,
             "next_retry_at": None,
+            "last_reason": None,
             "last_note": "已加入抢卡守候队列",
             "last_err": None,
             "warned": {},
@@ -569,7 +836,8 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
 
     task = edit_state(_mutate)
     if created_flag:
-        src_txt = f"{task['sid']}（{task['source_pool']} → {task['target_pool']}）" if task["mode"] == "migrate" else f"{task['holder']} 空位补开 → {task['target_pool']}"
+        route = format_targets_route(task)
+        src_txt = f"{task['sid']}（{task['source_pool']} → {route}）" if task["mode"] == "migrate" else f"{task['holder']} 空位补开 → {route}"
         ack_txt = "，已开启强停授权" if task.get("force_ack") else ""
         log_events([{"kind": "grab", "host": task.get("sid"), "who": account or task.get("holder"),
                      "msg": f"新建自动抢卡任务 {task['id']}：{src_txt}，{task['gpus']} 卡{ack_txt}"}], now)
@@ -705,7 +973,9 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
         task["err_count"] = 0
         task["next_retry_at"] = None
         task["last_err"] = None
+        task["last_reason"] = None
         task["last_note"] = "已人工核对并恢复守候"
+        reset_unsubmitted_match(task)
         task.pop("pause_requested", None)
         task["rev"] = int(task.get("rev") or 0) + 1
         task["updated_at"] = ts
@@ -788,7 +1058,7 @@ def has_pending_cleanup(cfg: dict, pool: str | None, *, state: dict[str, Any] | 
     want_priv = FB.is_private(cfg, pool)
     st = state if state is not None else load_state(strict=False)
     for task in st.get("tasks") or []:
-        if task.get("status") == "cleanup_failed" and FB.is_private(cfg, task.get("target_pool")) == want_priv:
+        if task.get("status") == "cleanup_failed" and FB.is_private(cfg, task_active_target(task)["pool"]) == want_priv:
             return task
     return None
 
@@ -822,7 +1092,7 @@ def reserved_gpus_by_class(cfg: dict, *, exclude_task_id: str | None = None,
         if new_jid and new_jid in active_job_ids:
             continue
         gpus = int(task.get("gpus") or 1)
-        if FB.is_private(cfg, task.get("target_pool")):
+        if FB.is_private(cfg, task_active_target(task)["pool"]):
             priv_r += gpus
         else:
             pub_r += gpus
@@ -862,6 +1132,7 @@ def check_lease_owner(owner_id: str, now: float) -> tuple[bool, list[dict[str, A
                 task["last_note"] = "检测到主备切换且存在在途提交记录，已冻结等待人工核对"
             elif status in ("waiting", "running"):
                 task["status"] = "paused"
+                reset_unsubmitted_match(task)
                 task["last_note"] = "检测到主备切换，已自动暂停，请人工核对后恢复"
             else:
                 continue
@@ -940,6 +1211,7 @@ def recover_orphaned_tasks(
             if status == "running" and not sent:
                 task["status"] = "paused"
                 task.pop("pause_requested", None)
+                reset_unsubmitted_match(task)
                 task["last_note"] = "检测到看板进程重启前任务停留在提交前阶段，已自动暂停，请核对后恢复"
             else:
                 task["status"] = "needs_reconcile"
@@ -978,20 +1250,41 @@ def update_task(task_id: str, updater: Callable[[dict[str, Any]], Any], *, now: 
     return edit_state(_mutate)
 
 
-def mark_running(task_id: str, *, now: float, target_spec: str | None = None) -> dict[str, Any]:
-    """原子将 waiting 任务切入 running，防止重复触发。"""
+def mark_running(
+    task_id: str,
+    *,
+    now: float,
+    target_pool: str | None = None,
+    target_spec: str | None = None,
+    matched_tier: int | None = None,
+) -> dict[str, Any]:
+    """原子将 waiting 任务切入 running 并记录本次命中的目标档位，防止重复触发。"""
     ts = round(now)
 
     def _mutate(st: dict[str, Any]) -> dict[str, Any]:
         task = _find_task(st, task_id)
         if task.get("status") != "waiting":
             raise GrabError(f"任务 {task_id} 当前状态为 {task.get('status')}，不再处于 waiting", code=409)
+        targets = task_targets(task)
+        eff_pool = str(target_pool or (targets[0]["pool"] if targets else task.get("target_pool") or "")).strip()
+        if matched_tier is not None:
+            tier = int(matched_tier)
+        else:
+            tier = next((i for i, item in enumerate(targets, 1) if item["pool"] == eff_pool), 1)
+        tier_default_spec = targets[tier - 1]["spec"] if 1 <= tier <= len(targets) else ""
+        eff_spec = str(target_spec if target_spec not in (None, "") else tier_default_spec).strip()
         task["status"] = "running"
-        task["last_note"] = "命中目标池空位，开始提交前校验"
+        task["matched_target"] = {"pool": eff_pool, "spec": eff_spec, "tier": tier}
+        task["target_pool"] = eff_pool
+        task["target_spec"] = eff_spec or None
+        tier_tag = f"第 {tier} 档 {eff_pool}" if len(targets) > 1 else eff_pool
+        task["last_note"] = f"命中目标池空位（{tier_tag}），开始提交前校验"
         task["attempt"] = {
             "id": f"a_{secrets.token_hex(4)}",
             "started_at": ts,
-            "target_spec": target_spec or task.get("target_spec"),
+            "tier": tier,
+            "target_pool": eff_pool,
+            "target_spec": eff_spec or None,
             "submit_sent": False,
             "refused": False,
             "new_job_id": None,
@@ -1016,9 +1309,9 @@ def mark_running(task_id: str, *, now: float, target_spec: str | None = None) ->
 
 def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
     """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求与状态并持久化提交意图：
-    - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并返回 ('paused', task)；
+    - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并复原未提交命中，返回 ('paused', task)；
     - 若任务已不在 running（如被外部暂停/取消）：拒绝提交并返回 ('aborted', task)；
-    - 否则原子落盘 status='submitting' 与 attempt.submit_sent=True 并返回 ('submitting', task)。"""
+    - 否则原子落盘 status='submitting'、锁定 matched_target 与 attempt.submit_sent=True 并返回 ('submitting', task)。"""
     ts = round(now)
 
     def _mutate(st: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -1026,6 +1319,7 @@ def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
         if task.pop("pause_requested", False):
             if task.get("status") == "running":
                 task["status"] = "paused"
+            reset_unsubmitted_match(task)
             task["last_note"] = "提交前收到暂停请求，已安全暂停，未向平台提交"
             task["rev"] = int(task.get("rev") or 0) + 1
             task["updated_at"] = ts
@@ -1037,6 +1331,12 @@ def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
         att = task.setdefault("attempt", {})
         if isinstance(att, dict):
             att.update(submit_sent=True, submit_at=ts, stage="submitting")
+            if not task.get("matched_target"):
+                act = task_active_target(task)
+                mt = {"pool": act["pool"], "spec": str(att.get("target_spec") or act["spec"] or ""), "tier": int(att.get("tier") or act["tier"])}
+                task["matched_target"] = mt
+                task["target_pool"] = mt["pool"]
+                task["target_spec"] = mt["spec"] or None
         task["rev"] = int(task.get("rev") or 0) + 1
         task["updated_at"] = ts
         return "submitting", copy.deepcopy(task)
@@ -1044,7 +1344,8 @@ def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
     return edit_state(_mutate)
 
 
-def record_task_error(task_id: str, err: str, *, now: float, count_error: bool = True) -> tuple[bool, int, dict[str, Any]]:
+def record_task_error(task_id: str, err: str, *, now: float, count_error: bool = True,
+                      last_reason: str | None = None) -> tuple[bool, int, dict[str, Any]]:
     """记录提交前非满卡错误：累计达到 MAX_ERR_STREAK（3）次自动转 tripped 并告警，否则进入短退避回到 waiting。
     返回 (newly_tripped, err_count, task_copy)。"""
     ts = round(now)
@@ -1055,6 +1356,9 @@ def record_task_error(task_id: str, err: str, *, now: float, count_error: bool =
         cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
         task["err_count"] = cnt
         task["last_err"] = err
+        if last_reason is not None:
+            task["last_reason"] = last_reason
+        reset_unsubmitted_match(task)
         task["updated_at"] = ts
         task["rev"] = int(task.get("rev") or 0) + 1
         if task.pop("pause_requested", False):
@@ -1073,6 +1377,148 @@ def record_task_error(task_id: str, err: str, *, now: float, count_error: bool =
         return False, cnt, copy.deepcopy(task)
 
     return edit_state(_mutate)
+
+
+def spawn_upgrade_followup(
+    cfg: dict,
+    parent_task_id: str,
+    *,
+    now: float | None = None,
+    new_srv: dict[str, Any] | None = None,
+    rng: random.Random | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """命中次优档位并彻底完结（done）后，原子创建承接的跨池迁移任务继续守候更优档位（唯一实现，#1108）。
+    - 仅在 status == 'done'、continue_upgrade=True、matched_index > 0、未生成 followup_task_id 时触发；
+    - 严禁在 cleanup_failed / needs_reconcile 时触发（防双机变三机）；
+    - open 模式转 migrate 强制 force_ack=False（保护新机可能刚跑起的实验）；migrate 继承原 force_ack/priority/expires_at。
+    返回 (child_task | None, reason_note | None)。"""
+    cur_now = board_now() if now is None else float(now)
+    ts = round(cur_now)
+    boots = load_json(F.state_file("boot.json"), {})
+    slots_by_id = {x["id"]: x for x in FB.slots(cfg)}
+    spawned_log: list[dict[str, Any]] = []
+
+    def _mutate(st: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        parent = _find_task(st, parent_task_id)
+        if parent.get("status") != "done":
+            return None, None
+        if parent.get("followup_task_id"):
+            return None, None
+        if not parent.get("continue_upgrade"):
+            return None, None
+        targets = task_targets(parent)
+        mt = parent.get("matched_target")
+        if not isinstance(mt, dict) or not mt.get("pool"):
+            return None, None
+        matched_tier = int(mt.get("tier") or 1)
+        matched_idx = matched_tier - 1
+        if matched_idx <= 0 or matched_idx >= len(targets):
+            return None, None
+        better_raw = targets[:matched_idx]
+        if not better_raw:
+            return None, None
+        exp = parent.get("expires_at")
+        if exp is not None and cur_now >= float(exp):
+            note = "守候期已满，未继续等更优档"
+            if note not in str(parent.get("last_note") or ""):
+                parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+                parent["rev"] = int(parent.get("rev") or 0) + 1
+                parent["updated_at"] = ts
+            return None, note
+        att = parent.get("attempt") if isinstance(parent.get("attempt"), dict) else {}
+        new_sid = str((new_srv or {}).get("id") or att.get("new_sid") or "").strip()
+        srv_obj = slots_by_id.get(new_sid) if new_sid else None
+        if srv_obj is None and isinstance(new_srv, dict) and new_srv.get("id"):
+            srv_obj = new_srv
+        if not new_sid or srv_obj is None:
+            note = "未找到有效新机登记，未自动续挂更优档"
+            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+            parent["rev"] = int(parent.get("rev") or 0) + 1
+            parent["updated_at"] = ts
+            return None, note
+        dup = next(
+            (x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES and x.get("sid") == new_sid),
+            None,
+        )
+        if dup is not None:
+            note = f"新机 {new_sid} 已有活跃抢卡任务（{dup['id']}），未重复续挂"
+            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+            parent["rev"] = int(parent.get("rev") or 0) + 1
+            parent["updated_at"] = ts
+            return None, note
+        ok_src, src_why = check_source_eligible(cfg, srv_obj)
+        if not ok_src:
+            note = f"新机 {new_sid} 不符合跨池迁移条件（{src_why}），未继续等更优档"
+            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+            parent["rev"] = int(parent.get("rev") or 0) + 1
+            parent["updated_at"] = ts
+            return None, note
+        cur_pool = str(srv_obj.get("pool") or mt["pool"])
+        better = [x for x in better_raw if x["pool"] != cur_pool]
+        if not better:
+            return None, None
+
+        is_from_migrate = parent.get("mode") == "migrate"
+        child_force = bool(parent.get("force_ack")) if is_from_migrate else False
+        brec = boots.get(new_sid) if isinstance(boots, dict) else None
+        new_jid = P.job_id({"id": att.get("new_job_id") or (brec.get("job_id") if isinstance(brec, dict) else None)})
+        cid = f"g_{secrets.token_hex(4)}"
+        better_route = " → ".join(x["pool"] for x in better)
+        child: dict[str, Any] = {
+            "id": cid,
+            "rev": 1,
+            "request_id": None,
+            "mode": "migrate",
+            "priority": _task_priority(parent),
+            "status": "waiting",
+            "sid": new_sid,
+            "source_job_id": new_jid,
+            "source_job": str(srv_obj.get("job") or parent.get("holder") or ""),
+            "source_port": int(srv_obj.get("port") or att.get("new_port") or 0),
+            "source_mine": bool(srv_obj.get("mine")),
+            "holder": str(srv_obj.get("holder") or parent.get("holder") or ""),
+            "source_pool": cur_pool,
+            "targets": copy.deepcopy(better),
+            "matched_target": None,
+            "target_pool": better[0]["pool"],
+            "target_spec": better[0]["spec"] or None,
+            "gpus": int(parent.get("gpus") or 1),
+            "force_ack": child_force,
+            "force_ack_by": parent.get("force_ack_by") if child_force else None,
+            "force_ack_at": parent.get("force_ack_at") if child_force else None,
+            "continue_upgrade": bool(parent.get("continue_upgrade")),
+            "parent_task_id": parent["id"],
+            "followup_task_id": None,
+            "created_at": ts,
+            "created_by": parent.get("created_by"),
+            "updated_at": ts,
+            "expires_at": exp,
+            "err_count": 0,
+            "next_retry_at": None,
+            "last_reason": None,
+            "last_note": f"由任务 {parent['id']}（命中 #{matched_tier} · {cur_pool}）自动续挂，继续守候更优档位",
+            "last_err": None,
+            "warned": {},
+            "attempt": None,
+        }
+        st["tasks"].append(child)
+        parent["followup_task_id"] = cid
+        up_note = f"已切到 #{matched_tier} {cur_pool}，已自动续挂更高档位 {better_route}（任务 {cid}）"
+        parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{up_note}"
+        parent["rev"] = int(parent.get("rev") or 0) + 1
+        parent["updated_at"] = ts
+        if st.get("next_check_at") is None:
+            st["next_check_at"] = next_random_check_at(cur_now, st["settings"], rng=rng)
+        spawned_log.append({
+            "kind": "grab", "host": new_sid, "who": parent.get("created_by") or child["holder"],
+            "msg": f"阶梯升级自动续挂任务 {cid}（父任务 {parent['id']}）：{new_sid}（{cur_pool} → {better_route}），{child['gpus']} 卡",
+        })
+        return copy.deepcopy(child), up_note
+
+    child, note = edit_state(_mutate)
+    if spawned_log:
+        log_events(spawned_log, cur_now)
+    return child, note
 
 
 def mark_warned(task_id: str, key: str, now: float) -> bool:
@@ -1158,6 +1604,10 @@ def summary() -> dict[str, Any]:
                 "id": x.get("id"),
                 "status": x.get("status"),
                 "target_pool": x.get("target_pool"),
+                "targets": task_targets(x),
+                "matched_target": copy.deepcopy(x.get("matched_target")),
+                "parent_task_id": x.get("parent_task_id"),
+                "continue_upgrade": bool(x.get("continue_upgrade")),
                 "mode": x.get("mode"),
             }
     return {"counts": counts, "by_sid": by_sid}

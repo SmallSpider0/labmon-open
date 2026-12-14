@@ -1739,7 +1739,8 @@ function srvDrawer(id) {
   const grbInfo = !selfView ? grabTaskForSrv(x.id) : null;
   if (grbInfo) {
     const gst = GRAB_STATUS[grbInfo.status] || {label: grbInfo.status, cls: "b-mute"};
-    kv.push(["自动抢卡", `<span class="badge ${gst.cls}">${esc(gst.label)}</span> → ${esc(grbInfo.target_pool || "—")} · <a href="${DH.grab()}" data-drw="${DH.grab()}">查看任务 ${esc(grbInfo.id)}</a>`]);
+    const grt = grabRouteSummary(grbInfo);
+    kv.push(["自动抢卡", `<span class="badge ${gst.cls}">${esc(gst.label)}</span> → <span ${grt.tipText ? tip(grt.tipText) : ""}>${grt.html}</span> · <a href="${DH.grab()}" data-drw="${DH.grab()}">查看任务 ${esc(grbInfo.id)}</a>`]);
   }
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
