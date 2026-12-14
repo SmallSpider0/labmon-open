@@ -389,7 +389,7 @@ function colabDriveSec(dr, opts = {}) {
     const barW = total > 0 ? Math.max(gb > 0 ? 1 : 0, Math.min(100, 100 * gb / total)) : 0;
     bkRows.push(`<tr>
       <td><i class="dot ${dotCls}" style="background:${dotColor}"></i> ${nameHtml}${kindTxt ? ` <span class="sm mut">${esc(kindTxt)}</span>` : ""}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotColor, cls: dotCls}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${fmtGb(gb)} GiB</span></div></td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotColor, cls: dotCls}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg" ${tip(`${fmtGb(gb)} GiB`)}>${fmtGb(gb)} GiB</span></div></td>
       <td class="r sm mut nw">${pctNum.toFixed(1)}%${note ? ` · ${esc(note)}` : ""}</td>
     </tr>`);
   };
@@ -655,7 +655,7 @@ function diskTab() {
       <td>${diskOwnerCell(o, null)}</td>
       <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}" tabindex="0" data-drw="${esc(DH.person(o.name))}">
       <td>${diskOwnerCell(o, h)}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${GB(o.b)}</span></div></td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(o.b)}</span></div></td>
       <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
       <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
       <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`; }).join("");
