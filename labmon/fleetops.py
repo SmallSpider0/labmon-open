@@ -6917,6 +6917,70 @@ def _grab_select_probe_pools(
     return {p for _, p in ranked[:max_specs_probes]}
 
 
+def _grab_fetch_pool_specs(
+    cli: P.Client, tpool: str, pid: object, rows: list[dict], *,
+    now: float, next_at: int | None,
+    specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
+    inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
+    pool_probed_at: dict[str, Any] | None, human_fn: Callable[[], None],
+) -> tuple[list[dict] | None, str | None, bool]:
+    """单池规格精查唯一实现（带同轮缓存、错误记录、LRU 时间戳更新与 AuthError 退出）。
+    返回 (specs | None, err_msg | None, auth_lost)。"""
+    if tpool in specs_err_pools:
+        return None, specs_err_pools[tpool], False
+    if tpool in specs_cache:
+        return specs_cache[tpool], None, False
+    inspected_pools.append(tpool)
+    try:
+        specs = FB.fetch_pool_specs(cli, pid, human_fn, pool_rows=rows, allow_pool_refetch=False)
+    except P.AuthError as exc:
+        err = str(exc)
+        logout(f"抢卡规格核查时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
+        if next_at is not None:
+            FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
+        return None, None, True
+    except (P.PlatformError, OSError) as exc:
+        if pool_probed_at is not None:
+            pool_probed_at[tpool] = round(now, 3)
+        err = f"查询目标池 {tpool} 规格失败：{exc}"
+        specs_err_pools[tpool] = err
+        return None, err, False
+    if pool_probed_at is not None:
+        pool_probed_at[tpool] = round(now, 3)
+    specs_cache[tpool] = specs
+    if FB._has_spec_id(specs) or specs == []:
+        extra_specs[tpool] = specs
+        extra_ids[tpool] = pid
+    return specs, None, False
+
+
+def _grab_recheck_skipped_tiers(
+    cli: P.Client, rows: list[dict], need_gpus: int,
+    skipped_tiers: list[tuple[int, str, str | None, object]], *,
+    now: float, next_at: int | None,
+    specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
+    inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
+    pool_probed_at: dict[str, Any] | None, human_fn: Callable[[], None],
+) -> tuple[tuple[str, str, int, list[dict]] | None, bool]:
+    """拟命中低档或低优任务前，按原顺序补查前面仅因预算跳过的更优档位（绝不跳过可用高档/高优任务）。
+    返回 (better_match | None, auth_lost)。"""
+    for tier, tpool, tspec, pid in skipped_tiers:
+        specs, err, auth_lost = _grab_fetch_pool_specs(
+            cli, tpool, pid, rows, now=now, next_at=next_at,
+            specs_cache=specs_cache, specs_err_pools=specs_err_pools,
+            inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+            pool_probed_at=pool_probed_at, human_fn=human_fn,
+        )
+        if auth_lost:
+            return None, True
+        if err is not None or specs is None:
+            continue
+        picked, _ = FB.pick_target_spec(specs, need_gpus, prefer_spec=tspec, require_zero_queue=True)
+        if picked is not None:
+            return (tpool, str(picked["specificationId"]), tier, specs), False
+    return None, False
+
+
 def _grab_probe_task_tiers(
     cfg: dict, cli: P.Client, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
     *, now: float, next_at: int | None, boots: dict, pool_cool: dict[str, Any],
@@ -6925,13 +6989,15 @@ def _grab_probe_task_tiers(
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     human_fn: Callable[[], None], max_specs_probes: int = FG.MAX_SPECS_PROBES_PER_TICK,
     allowed_pools: set[str] | None = None, pool_probed_at: dict[str, Any] | None = None,
+    skipped_out: list[tuple[int, str, str | None, object]] | None = None,
 ) -> tuple[tuple[str, str, int, list[dict]] | None, list[str], str | None, bool, bool]:
-    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，严守单轮 LRU 池预算，不逐池写盘）。
+    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，平时严守单轮 LRU 池预算，拟命中低档前先复核被预算跳过的更优档位）。
     返回 (matched=(pool, spec_id, tier, specs) | None, tier_reasons, spec_err_msg | None, effective_probed, auth_lost)。"""
     need_gpus = int(task.get("gpus") or 1)
     reasons: list[str] = []
     spec_err: str | None = None
     effective_probed = False
+    budget_skipped: list[tuple[int, str, str | None, object]] = []
 
     for tier, item in enumerate(FG.task_targets(task), 1):
         tpool = item["pool"]
@@ -6951,44 +7017,45 @@ def _grab_probe_task_tiers(
             spec_err = spec_err or specs_err_pools[tpool]
             reasons.append(f"{prefix} 规格查询失败")
             continue
-        if tpool in specs_cache:
-            specs = specs_cache[tpool]
-        else:
+        if tpool not in specs_cache:
             over_budget = (
                 (allowed_pools is not None and tpool not in allowed_pools)
                 or (max_specs_probes > 0 and len(inspected_pools) >= max_specs_probes)
             )
             if over_budget:
+                budget_skipped.append((tier, tpool, tspec, pid))
                 reasons.append(f"{prefix} 本轮预算已满（下轮续查）")
                 continue
-            inspected_pools.append(tpool)
-            try:
-                specs = FB.fetch_pool_specs(cli, pid, human_fn, pool_rows=rows, allow_pool_refetch=False)
-            except P.AuthError as exc:
-                err = str(exc)
-                logout(f"抢卡规格核查时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
-                if next_at is not None:
-                    FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
-                return None, reasons, None, False, True
-            except (P.PlatformError, OSError) as exc:
-                if pool_probed_at is not None:
-                    pool_probed_at[tpool] = round(now, 3)
-                err = f"查询目标池 {tpool} 规格失败：{exc}"
-                specs_err_pools[tpool] = err
-                spec_err = spec_err or err
-                reasons.append(f"{prefix} 规格查询失败")
-                continue
-            if pool_probed_at is not None:
-                pool_probed_at[tpool] = round(now, 3)
-            specs_cache[tpool] = specs
-            if FB._has_spec_id(specs) or specs == []:
-                extra_specs[tpool] = specs
-                extra_ids[tpool] = pid
+        specs, err, auth_lost = _grab_fetch_pool_specs(
+            cli, tpool, pid, rows, now=now, next_at=next_at,
+            specs_cache=specs_cache, specs_err_pools=specs_err_pools,
+            inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+            pool_probed_at=pool_probed_at, human_fn=human_fn,
+        )
+        if auth_lost:
+            return None, reasons, None, False, True
+        if err is not None or specs is None:
+            spec_err = spec_err or err
+            reasons.append(f"{prefix} 规格查询失败")
+            continue
         effective_probed = True
         picked, sp_note = FB.pick_target_spec(specs, need_gpus, prefer_spec=tspec, require_zero_queue=True)
         if picked is not None:
+            if budget_skipped:
+                better, recheck_auth_lost = _grab_recheck_skipped_tiers(
+                    cli, rows, need_gpus, budget_skipped, now=now, next_at=next_at,
+                    specs_cache=specs_cache, specs_err_pools=specs_err_pools,
+                    inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+                    pool_probed_at=pool_probed_at, human_fn=human_fn,
+                )
+                if recheck_auth_lost:
+                    return None, reasons, None, False, True
+                if better is not None:
+                    return better, reasons, None, True, False
             return (tpool, str(picked["specificationId"]), tier, specs), reasons, None, True, False
         reasons.append(f"{prefix} {_grab_short_spec_reason(sp_note)}")
+    if skipped_out is not None and budget_skipped:
+        skipped_out.extend(budget_skipped)
     return None, reasons, spec_err, effective_probed, False
 
 
@@ -6998,7 +7065,7 @@ def _grab_pick_from_pools(
     fleet_sts: dict[str, dict], boots: dict, busy_ids: set[str], human_fn: Callable[[], None],
     notify_fn: _Notify | None = None, out: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None, int | None, list[dict] | None, str | None, str, dict[str, Any], dict[str, Any], dict[str, str], set[str], bool]:
-    """从单次 pools() 结果按序逐档探测待抢任务（复用池规格快照、LRU 跨轮池预算防饥饿、整轮汇总写回一次 pools.json、仅整池无空位才冷却）。
+    """从单次 pools() 结果按序逐档探测待抢任务（复用池规格快照、LRU 跨轮池预算防饥饿、拟开卡前补查更优档/高优任务、整轮汇总写回一次 pools.json、仅整池无空位才冷却）。
     返回 (task, pool, spec, tier, specs, inspected_pool, result, pool_cool, pool_probed_at, task_reasons, clean_probed_ids, auth_lost)。"""
     pool_cool = dict(st.get("pool_cool") or {})
     pool_probed_at = dict(st.get("pool_probed_at") or {})
@@ -7037,9 +7104,11 @@ def _grab_pick_from_pools(
     selected_tier: int | None = None
     selected_specs_list: list[dict] | None = None
     had_spec_err = False
+    budget_skipped_tasks: list[tuple[dict[str, Any], list[tuple[int, str, str | None, object]]]] = []
 
     for task in eligible_tasks:
         sid = task.get("sid")
+        task_skipped: list[tuple[int, str, str | None, object]] = []
         matched, reasons, spec_err, effective_probed, auth_lost = _grab_probe_task_tiers(
             cfg, cli, rows, task, st, now=now, next_at=next_at, boots=boots,
             pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
@@ -7047,6 +7116,7 @@ def _grab_pick_from_pools(
             inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
             human_fn=human_fn, max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
             allowed_pools=allowed_pools, pool_probed_at=pool_probed_at,
+            skipped_out=task_skipped,
         )
         if auth_lost:
             if rows or extra_specs:
@@ -7054,9 +7124,29 @@ def _grab_pick_from_pools(
             last_pool = inspected_pools[-1] if inspected_pools else None
             return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
         if matched is not None:
-            selected_task = task
-            selected_pool, selected_spec, selected_tier, selected_specs_list = matched
+            # 拟启动低优任务前，先按高优任务顺序补查前面仅因预算未查的更高优先级任务，绝不让低优任务越权抢卡
+            for hi_task, hi_skipped in budget_skipped_tasks:
+                hi_match, hi_auth_lost = _grab_recheck_skipped_tiers(
+                    cli, rows, int(hi_task.get("gpus") or 1), hi_skipped, now=now, next_at=next_at,
+                    specs_cache=specs_cache, specs_err_pools=specs_err_pools,
+                    inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+                    pool_probed_at=pool_probed_at, human_fn=human_fn,
+                )
+                if hi_auth_lost:
+                    if rows or extra_specs:
+                        FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
+                    last_pool = inspected_pools[-1] if inspected_pools else None
+                    return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
+                if hi_match is not None:
+                    selected_task = hi_task
+                    selected_pool, selected_spec, selected_tier, selected_specs_list = hi_match
+                    break
+            if selected_task is None:
+                selected_task = task
+                selected_pool, selected_spec, selected_tier, selected_specs_list = matched
             break
+        if task_skipped:
+            budget_skipped_tasks.append((task, task_skipped))
         reason_txt = "；".join(reasons)
         if spec_err is not None:
             had_spec_err = True

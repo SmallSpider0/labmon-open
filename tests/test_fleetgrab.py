@@ -1435,6 +1435,50 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         self.assertEqual(len(picked), 1)
         self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t2["id"], "pool-d"))
 
+    def test_budget_skip_rechecks_higher_tier_before_committing_lower_tier(self):
+        cfg = self._cfg(public_max=8, private_max=8)
+        cli = self._login(T0)
+        self._setup_four_pools_1gpu_free_2gpu_queued(pool_d_2gpu_free=True)
+        for pid in ("p-pub-a", "p-priv", "p-ex-3", "p-ex-4"):
+            self.plat.specs[pid][0]["queueNum"] = 0
+        t4, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [
+            {"pool": POOL_A}, {"pool": POOL_PRIV}, {"pool": "pool-c"}, {"pool": "pool-d"}]}, account="boss", t=T0)
+        # 场景 A：仅第 1 档 POOL_A 上轮查过，本轮 LRU 将预算分给后 3 档，但拟命中 #2 前必须补查 #1 并改选 #1 POOL_A
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 400), pool_probed_at={POOL_A: T0 + 100}))
+        picked: list[dict] = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_A, 1))
+        # 场景 B：若 #1 POOL_A 实际 2 卡排队而 #2 POOL_PRIV 可用，补查 #1 后顺利放行命中 #2 POOL_PRIV
+        FG.update_task(t4["id"], lambda x: (x.update(status="waiting", attempt=None), FG.reset_unsubmitted_match(x)), now=T0 + 500)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 600), pool_probed_at={POOL_A: T0 + 400}))
+        self.plat.specs["p-pub-a"][0]["queueNum"] = 1
+        picked.clear()
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 600, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(2))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_PRIV, 2))
+
+    def test_budget_skip_rechecks_higher_priority_task_before_lower_task(self):
+        cfg = self._cfg(public_max=8, private_max=8)
+        self._seed_pool_a_tpl("BOB")
+        cli = self._login(T0)
+        self._setup_four_pools_1gpu_free_2gpu_queued(pool_d_2gpu_free=True)
+        for pid in ("p-pub-a", "p-priv", "p-ex-3", "p-ex-4"):
+            self.plat.specs[pid][0]["queueNum"] = 0
+        b = FO.boot()
+        for pn, pid, pt in [(POOL_PRIV, "p-priv", 15165), ("pool-c", "p-ex-3", 15166), ("pool-d", "p-ex-4", 15167)]:
+            b[f"tpl-{pid}"] = {"holder": "BOB", "job": "BOB", "pool": pn, "clone": _clone("BOB", pt, pid, gpus=2, spec=f"{pid}-2")}
+        save_json(F.state_file("boot.json"), b)
+        # P0 任务 1 目标 POOL_A（上轮已查，本轮不在 LRU 前 3）；P50 任务 2 目标后 3 池（均可用）
+        t_hi, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A}], "priority": 0}, account="boss", t=T0)
+        FG.create_task(cfg, {"mode": "open", "holder": "BOB", "targets": [
+            {"pool": POOL_PRIV}, {"pool": "pool-c"}, {"pool": "pool-d"}], "gpus": 2, "priority": 50}, account="boss", t=T0 + 1)
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 400), pool_probed_at={POOL_A: T0 + 100}))
+        picked: list[dict] = []
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 400, client=cli, start_fn=lambda k, c, **kw: picked.append(kw), human=lambda: None, rng=random.Random(1))
+        self.assertEqual(len(picked), 1)
+        self.assertEqual((picked[0]["task_id"], picked[0]["target_pool"]), (t_hi["id"], POOL_A))
+
 
 if __name__ == "__main__":
     import unittest
