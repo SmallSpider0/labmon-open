@@ -204,7 +204,7 @@ class SchemaUpgradeTest(MediumTest):
                     for _ in range(2):
                         DB._ensure_db(path)
                         DB.close_all(path)
-                        self.assertEqual(_schema_state(path), ("2", True))
+                        self.assertEqual(_schema_state(path), (str(DB.SCHEMA_VERSION), True))
                     with closing(sqlite3.connect(path)) as c:
                         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                         self.assertTrue(set(DB._TABLES) | {"event_hosts", "store_meta"} <= tables)
@@ -214,7 +214,7 @@ class SchemaUpgradeTest(MediumTest):
 
     def test_v1_reader_keeps_all_audits_after_code_rollback(self):
         _create_v1(self.path)
-        schema = "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name != 'host_cursors' ORDER BY name"
+        schema = "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name NOT IN ('host_cursors', 'project_totals', 'usage') ORDER BY name"
         with closing(sqlite3.connect(self.path)) as c:
             before = c.execute(schema).fetchall()
         events = [{"t": 10 + i, "kind": "config", "hosts": ["h1", "h2"], "msg": f"审计{i}"} for i in range(20)]
@@ -222,7 +222,7 @@ class SchemaUpgradeTest(MediumTest):
         DB.append_events(events)
         DB.keep_hostlog("h1", logs, t=60)
         DB.close_all()
-        self.assertEqual(_schema_state(self.path), ("2", True))
+        self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
         # 模拟切回旧程序，只按原表和倒排索引查，既不恢复快照也不清游标表。
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as c:
             self.assertEqual(c.execute(schema).fetchall(), before)
@@ -299,7 +299,7 @@ class SchemaUpgradeTest(MediumTest):
             DB.set_cursor("h1", "events", offset=10)
         self.assertEqual(_schema_state(self.path), ("1", False))
         LS.set_marker(True, "接管")
-        self.assertEqual(_schema_state(self.path), ("2", True))
+        self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
         LS.set_marker(False, "再次转备")
         with self.assertRaises(CF.ConfigError):
             DB.delete_host_cursors("h1")
@@ -320,7 +320,7 @@ class SchemaUpgradeTest(MediumTest):
         LS.set_marker(True, "接管")
         self.assertTrue(DB.has_usage("h2"))
         self.assertFalse(old.exists())
-        self.assertEqual(_schema_state(self.path), ("2", True))
+        self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
 
     def test_empty_file_left_by_failed_creation_does_not_break_queries(self):
         self.path.touch()
@@ -347,7 +347,7 @@ class SchemaUpgradeTest(MediumTest):
         self.assertEqual(cm.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
         self.assertEqual(_schema_state(self.path), ("1", False))
         DB._ensure_db(self.path)
-        self.assertEqual(_schema_state(self.path), ("2", True))
+        self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
 
     def test_ignored_version_write_rolls_back_new_table(self):
         _create_v1(self.path)
@@ -646,7 +646,7 @@ class SchemaLockTest(MediumTest):
             self.assertEqual(_schema_state(path), ("1", False))
             self.assertTrue(DB.has_usage("h1"))
         DB._ensure_db(path)
-        self.assertEqual(_schema_state(path), ("2", True))
+        self.assertEqual(_schema_state(path), (str(DB.SCHEMA_VERSION), True))
 
 
 def _crash_before_commit():
@@ -690,7 +690,7 @@ class SchemaProcessTest(LargeTest):
         self.assertEqual(_schema_state(path), ("1", False))
         self.assertEqual(len(RC.records()), 2)
         DB._ensure_db(path)
-        self.assertEqual(_schema_state(path), ("2", True))
+        self.assertEqual(_schema_state(path), (str(DB.SCHEMA_VERSION), True))
 
     def test_two_processes_upgrade_same_v1(self):
         for mode in ("wal", "delete"):
@@ -701,7 +701,7 @@ class SchemaProcessTest(LargeTest):
                 with closing(sqlite3.connect(path)) as c:
                     self.assertEqual(c.execute(f"PRAGMA journal_mode={mode}").fetchone(), (mode,))
                 self._race()
-                self.assertEqual(_schema_state(path), ("2", True))
+                self.assertEqual(_schema_state(path), (str(DB.SCHEMA_VERSION), True))
                 self.assertEqual(DB.stats()["journal_mode"], "wal")
                 self.assertCountEqual([r["msg"] for r in RC.records()], ["原记录", "原日志", "0", "1"])
 
@@ -1246,7 +1246,7 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase, LargeTest):
                     self.assertIn("旧冷备hostlog", msgs)
                     self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["old_j"])
                     LS.set_marker(True, "接管")
-                    self.assertEqual(_schema_state(DB.db_path()), ("2", True))
+                    self.assertEqual(_schema_state(DB.db_path()), (str(DB.SCHEMA_VERSION), True))
                 finally:
                     DB.close_all()
 

@@ -199,7 +199,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     else:
         stdin_data = None
         put = ""
-    n = 60 if DB.has_usage(h["id"]) else 3000
+    n = 3000 if (h.get("usage_catchup") or not DB.has_usage(h["id"])) else 60
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
@@ -1493,13 +1493,16 @@ def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> 
     homes = LS.homes(list(hcfg.values()))
     lease_ids = {h["id"] for g in homes.values() for h in g}
     by = {}
+    old_hosts = {x["id"]: x for x in old.get("hosts", [])}
     for h in hcfg.values():
         in_lease = h["id"] in lease_ids
-        item: dict[str, Any] = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}))
+        prev = old_hosts.get(h["id"])
+        was_down = bool(prev and (prev.get("error") or (prev.get("health") or {}).get("state") == "offline"))
+        item: dict[str, Any] = dict(h, put=put(h), **({"lease": "renew"} if in_lease else {}),
+                                    **({"usage_catchup": True} if was_down else {}))
         if not use_ssh:
             item["ssh"] = None
         by[h["id"]] = item
-    old_hosts = {x["id"]: x for x in old.get("hosts", [])}
     by_key: dict[tuple, list[dict]] = {}
     for h in by.values():
         by_key.setdefault(home_key(h), []).append(h)
@@ -1617,6 +1620,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
+    active_totals = DB.project_usage_totals(
+        projects=[p["id"] for p in projects if p.get("id")],
+        hosts=all_view_hosts,
+        now=t,
+    )
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "host_active_projects": host_active,      # 各主机最近在线活跃项目（含 slot，供掉线当轮按需推送回退，#489）
@@ -1627,9 +1635,10 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
             "sched": sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
-            # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）
-            "projects": [{k: v for k, v in p.items() if k != "running"} for p in projects],
-            "archived": archived_rows(),     # 已归档的项目（projects.json，新的在前）：侧栏「已归档」与它的抽屉
+            # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128）
+            "projects": [{**{k: v for k, v in p.items() if k != "running"},
+                          "totals": active_totals.get(p["id"], DB.empty_project_totals())} for p in projects],
+            "archived": DB.attach_archived_totals(archived_rows()),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
     snap_path = sd / "snapshot.json"
@@ -2219,11 +2228,16 @@ def _keep_usage(
         return
     cutoff = t - USAGE_KEEP_S
     formatted: list[dict] = []
+    expired_keys: set[tuple[int, str, str, str]] = set()
     for r in rows:
         if not isinstance(r, dict):
             continue
         s0, e = r.get("t0"), r.get("t1")
-        if s0 is None or e is None or e < cutoff:
+        if s0 is None or e is None:
+            continue
+        if e < cutoff:
+            if replace_keys and isinstance(s0, (int, float)) and not isinstance(s0, bool):
+                expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or "")))
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue
@@ -2232,14 +2246,15 @@ def _keep_usage(
         row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
                "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
-        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
-        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过）、累计用量口径字段（#1128），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
+        for k in ("min", "sus", "cards", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
         formatted.append(row)
+    eff_replace = (replace_keys - expired_keys) if (replace_keys and expired_keys) else replace_keys
     with _KEEP_LOCK:
-        DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=replace_keys)
+        DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=eff_replace or None)
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:

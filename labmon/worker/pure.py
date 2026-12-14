@@ -3198,6 +3198,20 @@ def job_gpu_models(host_gpus, raw_gpus):
     return out
 
 
+def job_gpu_model_counts(host_gpus, raw_gpus, excl=None):
+    """按任务所用 GPU 统计各卡型张数 {model: count}（唯一实现，看板与 worker 共用，#1128）。
+    excl == 'host' 时按主机全部物理卡统计；否则复用 job_gpu_models 按任务所用 GPU 统计。"""
+    if excl == "host":
+        models = [str(g["name"]).strip() for g in (host_gpus or ()) if isinstance(g, dict) and str(g.get("name") or "").strip()]
+    else:
+        raw = job_gpu_models(host_gpus, raw_gpus)
+        models = [str(m).strip() for m in (raw or ()) if str(m or "").strip()]
+    counts = {}
+    for m in models:
+        counts[m] = counts.get(m, 0) + 1
+    return counts
+
+
 def mixed_gpu_clamp_ok(host_gpus, raw_gpus, gpu_n, hist_gpu=None, hist_cpu=False):
     """核对混型号主机上的任务是否允许按 hist_gpu 或 hist_host(hist_cpu) 夹逼（唯一实现，看板与 worker 共用，#980）。
     同构单型号主机直接放行（若指定 hist_gpu 须等于唯一型号）；混型号主机有 hist_gpu 时须严格逐卡等于 hist_gpu，

@@ -638,6 +638,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .chip { background: var(--soft); border-radius: 6px; padding: 1px 7px; font-size: 11.5px; white-space: nowrap; }
+.proj-tot { display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; cursor: help; white-space: nowrap; max-width: 100%; }
 .btn { border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 12px; min-height: 32px; padding: 4px 12px; border-radius: 7px; cursor: pointer; }
 .btn:disabled { opacity: .6; cursor: default; }
 .btn:has(.ico) { display: inline-flex; align-items: center; gap: 6px; padding-left: 10px; }
@@ -2210,7 +2211,10 @@ body.more-open { overflow: hidden; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(5) { grid-column: 2; justify-self: end; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(5)::before { content: "平均等"; display: inline; margin-right: 4px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6) { grid-column: 1 / -1; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6)::before { content: "累计用量"; display: inline; margin-right: 6px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6):empty { display: none; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(7) { grid-column: 1 / -1; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(7):empty { display: none; }
 
   /* 运行中任务表 + 展开详情行（全宽，不随表格溢出）；4 项短资源指标（GPU/显存/内存/核）同行 4 列紧凑排布 */
   .jobtbl tr.job { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 6px; padding: 7px 2px 7px 14px; border-bottom: 1px solid var(--line); align-items: start; position: relative; }

@@ -2284,7 +2284,7 @@ function registerProjectBottleneck920(ctx) {
 }
 
 function registerProjectPlanCols(ctx) {
-  const {ok, t, clean, has, PJ, EVN, pjCtx, app} = ctx;
+  const {ok, t, clean, has, tips, raw, PJ, EVN, pjCtx, app} = ctx;
   t("project", "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）", () => {
     const big = JSON.parse(JSON.stringify(PJ));
     const etaCrossDay = big.now + 3 * 86400;
@@ -2305,6 +2305,18 @@ function registerProjectPlanCols(ctx) {
     const rc = cardOf(h, "运行中");
     ok(!rc.includes('style="width:92px;'), "运行中进度文本不应再写死 width:92px");
     has(rc, "min-width:92px;flex:none;text-align:right", "运行中进度文本应使用 min-width:92px;flex:none 自适应大步数");
+  });
+  t("project", "项目页顶栏累计用量胶囊与悬停拆分、零记录隐藏与转义（#1128）", () => {
+    const p1 = structuredClone(PJ);
+    p1.totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 12, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: 'A100<i id=x><script>alert(1)</script>', gpu_h: 142.5}]};
+    const A = pjCtx(p1, EVN), h = app(A); clean(h, "带累计用量的项目页");
+    has(h, "累计 142.5 卡·时 · 680 核·时");
+    const tt = tips(h);
+    ok(!raw(tt), "累计用量悬停中的卡型名必须转义");
+    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "项目页悬停应展示任务数、统计起点与口径");
+    const p0 = structuredClone(PJ);
+    p0.totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
+    ok(!app(pjCtx(p0, EVN)).includes("proj-tot"), "零记录项目页顶栏应隐藏累计用量胶囊");
   });
 }
 

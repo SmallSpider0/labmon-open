@@ -111,8 +111,8 @@ def _accounts(U, who: str):
         U.set_avatar("amy", _demo_avatar_png((93, 202, 165)))
     from labmon import projects as PJ
     from labmon.state import save_json
-    # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b 归 boss，--as admin/public 才有项目页可看
-    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-old", "amy")):
+    # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b / proj-older 归 boss，--as admin/public 才有项目页与已归档项目可看
+    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-old", "amy"), ("proj-older", "boss")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")
@@ -315,6 +315,8 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         d = out / "p" / p["id"]
         d.mkdir(parents=True, exist_ok=True)
         ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
+        if p.get("totals") is not None:
+            ps["totals"] = p["totals"]
         if not ps.get("project_color") and colors.get(p["id"]):
             ps["project_color"] = colors[p["id"]]
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
