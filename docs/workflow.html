@@ -487,7 +487,7 @@ html { scroll-behavior: smooth; }
     <li><b>临时文件放容器的 /tmp</b>共享盘 <code>/root/data1</code> 只写最终结果与日志。</li>
     <li><b>不直接 kill 保活进程</b>由 worker 或 <code>ka.sh</code> 停启。</li>
     <li><b>服务器重启就是容器重启</b>容器盘重置、容器内的开机自启无效，由看板拉起。</li>
-    <li><b>组内别人的服务器只读</b>仅 5 项经维护者授权的例外（保活守护、借用、扫本地盘、临期强制续租、异常停机自动拉起含故障待修轻巡检与提交前退避/公用池候补），完整条件见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#组内服务器例外与权限完整条款">docs/dev-workflow.md</a>；在跑实验的那台要用户勾“已说好”。</li>
+    <li><b>组内别人的服务器只读</b>仅 6 项经维护者授权的例外（保活守护、借用、扫本地盘、临期强制续租、异常停机自动拉起含故障待修轻巡检与提交前退避/公用池候补、一次性目标池自动抢卡含共享随机轻巡检与先开后停），完整条件见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#组内服务器例外与权限完整条款">docs/dev-workflow.md</a>；在跑实验的那台要用户勾“已说好”。</li>
     <li><b>测试不弹框、不发通知</b>带 <code>LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1</code>，内网状态用 <code>LABMON_LAN</code> 指定。</li>
     <li><b>只部署 main 上已提交的版本</b>主 checkout 只放 main；分支上没合并的、工作区没提交的都不会传上服务器。</li>
   </ul>
