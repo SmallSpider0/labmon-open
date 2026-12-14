@@ -351,6 +351,26 @@ function fleetDemoteSubPop(id, where = "host", optHost = null) {
     go: () => `<button class="btn pri dz" type="button" data-dem="go" data-id="${esc(id)}" data-where="${esc(where)}"${busy ? " disabled" : ""}>${busy ? "撤回中…" : "确认撤回"}</button>`,
   };
 }
+function fleetDemoteMenuItems(id, where = "host", optHost = null) {
+  if (!LIVE || !ME?.admin) return {items: [], subPop: null};
+  const st = fleetDemoteState(id, optHost);
+  if (!st) return {items: [], subPop: null};
+  const can = canPoolManage(), busy = DEM_ST.busy || (where === "pool" && !!PM?.busy);
+  const items = [];
+  if (st.poolId && can) {
+    items.push({label: "编辑算力池", ico: "pencil", drw: DH.pool(st.poolId), tip: `打开「${st.poolLabel}」编辑抽屉以移出该主机`});
+  }
+  if (!can) {
+    items.push({label: "撤回常驻", disabled: true, tip: DEMOTE_LAN_TIP});
+    return {items, subPop: null};
+  }
+  if (st.canDemote) {
+    items.push({label: "撤回常驻", danger: true, disabled: busy, attrs: `data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}"`, tip: "从 [[hosts]] 撤回常驻，恢复按组内服务器管理"});
+    return {items, subPop: fleetDemoteSubPop(id, where, optHost)};
+  }
+  items.push({label: "撤回常驻", disabled: true, tip: st.why || "当前不可撤回常驻"});
+  return {items, subPop: null};
+}
 function fleetDemotePop(id, {where = "srv", optHost = null, showPoolLink = true, showWhy = false} = {}) {
   if (!LIVE || !ME?.admin) return "";
   const st = fleetDemoteState(id, optHost);

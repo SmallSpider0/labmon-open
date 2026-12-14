@@ -840,12 +840,29 @@ const canStartWorker = h => !!(h && !isEphemeralHost(h) && !needsKa(srvForHost(h
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));
-function workerStartBtn(h) {
-  if (!canStartWorker(h)) return "";
+function workerStartSpec(h) {
+  if (!canStartWorker(h)) return null;
   const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);
-  const why = off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`)
+  const tipTxt = off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`)
     : "调用看板拉起这台主机的 labmon_worker（手动停用过也会恢复）";
-  return `<button type="button" class="btn mini-btn pri" data-wstart="${esc(h.id)}" ${busy || off ? "disabled" : ""} ${tip(why)}>${busy ? "启动中…" : "启动 worker"}</button>`;
+  return {
+    busy,
+    disabled: busy || off,
+    btnLabel: busy ? "启动中…" : "启动 worker",
+    menuLabel: busy ? "启动中…" : "拉起 worker",
+    attrs: `data-wstart="${esc(h.id)}"`,
+    tip: tipTxt,
+  };
+}
+function workerStartBtn(h) {
+  const sp = workerStartSpec(h);
+  if (!sp) return "";
+  return `<button type="button" class="btn mini-btn pri" ${sp.attrs} ${sp.disabled ? "disabled" : ""} ${tip(sp.tip)}>${sp.btnLabel}</button>`;
+}
+function workerStartMenuItem(h) {
+  const sp = workerStartSpec(h);
+  if (!sp) return null;
+  return {label: sp.menuLabel, ico: "play", disabled: sp.disabled, attrs: sp.attrs, tip: sp.tip};
 }
 async function startWorkerAct(hid) {
   const h = (D.hosts || []).find(x => x.id === hid);

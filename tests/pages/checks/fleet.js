@@ -3300,5 +3300,52 @@ function registerGuiSimplificationA(ctx) {
     run(C, `fleetPost = async (act, body) => { if (act === "auto_config") throw new Error("配置写入失败"); return {...fops(), guard: {...fops().guard, idle_min: body.idle_min}}; }; collectNow = async () => {};`);
     await run(C, "autoSave()");
     ok(run(C, 'GDDRAFT === null && String(ACFG?.draft?.auto_renew_h) === "18" && ACFG?.err === "保活守护已保存，但自动运维保存失败：配置写入失败"'), "guard 成功但 auto_config 失败时应清空 GDDRAFT 草稿、保留 ACFG 草稿并标明部分成功错误");
+
+    // 12. PR #1113 审查 P1：borrowActions / workerStartMenuItem / fleetDemoteMenuItems 唯一实现共享断言
+    const borParity = run(C, `(() => {
+      const s = srvById("srv-b");
+      const ba = borrowActions(s);
+      POP = {k: "bnow", id: s.id};
+      const drwNow = hostDrawer(s.id);
+      const btnNow = borrowBtns(s);
+      POP = null;
+      const b0 = hostBorrow(s);
+      const oldRet = b0.returning;
+      b0.returning = true;
+      const drwKeep = hostDrawer(s.id), btnKeep = borrowBtns(s);
+      b0.returning = oldRet;
+      return {
+        hasBa: !!ba && !!ba.editItem && !!ba.nowItem,
+        sameNowConfirm: drwNow.includes("停下并还") && btnNow.includes("停下并还") && drwNow.includes("停完就还给") && btnNow.includes("停完就还给"),
+        sameKeepBtn: drwKeep.includes('data-fop="bkeep"') && btnKeep.includes('data-fop="bkeep"'),
+        wsSame: typeof workerStartSpec === "function" && typeof workerStartMenuItem === "function" && typeof fleetDemoteMenuItems === "function",
+      };
+    })()`);
+    ok(borParity.hasBa && borParity.sameNowConfirm && borParity.sameKeepBtn && borParity.wsSame, "borrowActions/workerStartMenuItem/fleetDemoteMenuItems 须由抽屉与按钮唯一共享：" + JSON.stringify(borParity));
+
+    // 13. PR #1113 审查 P2：tooltip 抑制仅限展开的弹窗/菜单触发器，绝不误伤展开行 <tr aria-expanded="true"> 内部的 [data-tip]
+    run(C, `RAF_Q = []; ORIG_RAF = globalThis.requestAnimationFrame; globalThis.requestAnimationFrame = fn => { RAF_Q.push(fn); return RAF_Q.length; };
+      ORIG_TIP_DISP = TIP.style.display;`);
+    fire(C, "mousemove", {
+      dataset: {tip: "预计结束依据：近 30 分钟进度"},
+      closest(sel) {
+        if (sel === "[data-tip]") return this;
+        if (sel === '[aria-expanded="true"]') return {tagName: "TR"};
+        return null;
+      },
+    }, {clientX: 120, clientY: 120});
+    run(C, "while (RAF_Q.length) RAF_Q.shift()();");
+    ok(run(C, 'TIP.style.display === "block" && TIP.textContent === "预计结束依据：近 30 分钟进度"'), '展开的任务行 <tr aria-expanded="true"> 内部单元格的 [data-tip] 必须正常弹出提示');
+    fire(C, "mousemove", {
+      dataset: {tip: "不应弹出的菜单按钮提示"},
+      closest(sel) {
+        if (sel === "[data-tip]") return this;
+        if (sel.includes('[data-popmenu][aria-expanded="true"]')) return this;
+        return null;
+      },
+    }, {clientX: 120, clientY: 120});
+    run(C, "while (RAF_Q.length) RAF_Q.shift()();");
+    ok(run(C, 'TIP.style.display === "none"'), "展开态 popMenu 触发按钮必须抑制 tooltip 防遮挡");
+    run(C, "globalThis.requestAnimationFrame = ORIG_RAF; TIP.style.display = ORIG_TIP_DISP;");
   });
 }

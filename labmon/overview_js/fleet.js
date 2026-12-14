@@ -539,17 +539,8 @@ function standaloneWkSubPop(h) {
 }
 function standaloneWkMenuItems(h) {
   const items = [];
-  if (!h.worker_up && canStartWorker(h)) {
-    const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);
-    items.push({
-      label: busy ? "启动中…" : "拉起 worker",
-      ico: "play",
-      disabled: busy || off,
-      attrs: `data-wstart="${esc(h.id)}"`,
-      tip: off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`)
-        : "调用看板拉起这台主机的 labmon_worker（手动停用过也会恢复）",
-    });
-  }
+  const wsItem = workerStartMenuItem(h);
+  if (wsItem) items.push(wsItem);
   if (canStopStandaloneWorker(h)) {
     items.push({sep: true}, {
       label: "停止 worker",
@@ -975,30 +966,9 @@ function hostDrawer(id) {
   } else {
     const lent = h.borrow && !h.borrow.swap && LIVE && srv;
     const scm = c.platform_ops === "scm" && h.platform;
-    const dem = LIVE && ME?.admin ? fleetDemoteState(h.id) : null;
-    const demItems = [];
-    const subPops = [];
-    if (dem) {
-      if (dem.poolId && canPoolManage()) {
-        demItems.push({label: "编辑算力池", ico: "pencil", drw: DH.pool(dem.poolId), tip: `打开「${dem.poolLabel}」编辑抽屉以移出该主机`});
-      }
-      if (!canPoolManage()) {
-        demItems.push({label: "撤回常驻", disabled: true, tip: DEMOTE_LAN_TIP});
-      } else if (dem.canDemote) {
-        demItems.push({label: "撤回常驻", danger: true, disabled: DEM_ST.busy, attrs: `data-dem="ask" data-id="${esc(h.id)}" data-where="host"`, tip: "从 [[hosts]] 撤回常驻，恢复按组内服务器管理"});
-        subPops.push(fleetDemoteSubPop(h.id, "host"));
-      } else {
-        demItems.push({label: "撤回常驻", disabled: true, tip: dem.why || "当前不可撤回常驻"});
-      }
-    }
-    const wkStartItem = !h.worker_up && canStartWorker(h) ? (() => {
-      const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);
-      return {
-        label: busy ? "启动中…" : "拉起 worker", ico: "play", disabled: busy || off,
-        attrs: `data-wstart="${esc(h.id)}"`,
-        tip: off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`) : "调用看板拉起这台主机的 labmon_worker",
-      };
-    })() : null;
+    const {items: demItems, subPop: demSubPop} = fleetDemoteMenuItems(h.id, "host");
+    const subPops = demSubPop ? [demSubPop] : [];
+    const wkStartItem = workerStartMenuItem(h);
 
     if (scm) {
       const rb = renewBtns(h);
@@ -1016,33 +986,21 @@ function hostDrawer(id) {
       if (m) acts.push(m);
     } else if (lent) {
       if (canOps()) {
-        const b = hostBorrow(lent), disOp = fops().op?.active ? "disabled" : "", who = esc(lent.holder);
-        const runJobs = hostRun(lent), names = runJobs.map(j => projName(j.project) + esc(j.name)).join("、");
-        const past = b.cutoff && D.generated >= b.cutoff, aff = affects(h), left = lwLeft(h, lent.holder);
-        if (!b.now) {
-          const retBtn = !b.returning
-            ? popConfirm(`<button class="btn mini-btn" data-fop="bret" data-id="${esc(lent.id)}" ${disOp} ${tip("不再放新任务，正在跑的跑完后自动还回去、开保活；还掉之前可以撤销")}>${icon("flag")}跑完就还</button>`,
-              popIs("bret", lent.id),
-              `不再放新任务，${runJobs.length ? `${names} 跑完后` : "现在没有任务在跑，下一轮采集就"}还给 ${who}、开保活。还掉之前可以撤销。` + aff + left,
-              `<button class="btn pri" data-fop="bretgo" data-id="${esc(lent.id)}" ${disOp}>跑完就还</button>`)
-            : `<button class="btn mini-btn undo" data-fop="bkeep" data-id="${esc(lent.id)}" ${disOp} ${tip(past ? "已过约定时间：先改约定到更晚，再撤销" : "照常放新任务，不还了")}>${icon("undo")}撤销还</button>`;
-          acts.push(retBtn);
+        const ba = borrowActions(lent);
+        if (ba) {
+          const retBtn = ba.retBtn("mini-btn");
+          if (retBtn) acts.push(retBtn);
         }
         const canRen = lent.state !== "down" && !needsKa(lent);
         if (canRen) { const gr = goRenew(lent); if (gr) acts.push(gr); }
         const borMenu = [
-          !b.now ? {label: "改约定", ico: "pencil", disabled: !!fops().op?.active, attrs: `data-fop="bedit" data-id="${esc(lent.id)}"`, tip: "改约定还的时间、给哪些项目用"} : null,
+          ba?.editItem || null,
           wkStartItem,
           canSrv ? {label: "借用与平台", ico: "server", drw: DH.srv(srv.id)} : null,
           fullPageItem,
-          ...(!b.now ? [{sep: true}, {label: "现在停并归还", ico: "stop", danger: true, disabled: !!fops().op?.active, attrs: `data-fop="bnow" data-id="${esc(lent.id)}"`, tip: "正在跑的按各自的停法停下，停完就还；不能撤销"}] : []),
+          ...(ba?.nowItem ? [{sep: true}, ba.nowItem] : []),
         ];
-        const borSubs = [
-          {open: popIs("bor", lent.id), keep: true, body: () => borrowForm(lent), go: () => borrowGo(lent)},
-          {open: popIs("bnow", lent.id), keep: false, body: () => `${runJobs.length ? `${names} 按各自的停法停下，这格白跑` : "现在没有任务在跑"}，停完就还给 ${who}。不能撤销。` + aff + left,
-            go: () => `<button class="btn pri dz" data-fop="bretgo" data-id="${esc(lent.id)}" ${disOp}>停下并还</button>`},
-        ];
-        acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, borMenu, {subPops: borSubs}));
+        acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, borMenu, {subPops: ba?.subPops || []}));
       } else {
         acts.push(opsNote());
         if (canStartWorker(h)) acts.push(workerStartBtn(h));
@@ -1709,22 +1667,43 @@ function fitPops() {
 }
 // 这一台上 worker 在跑的任务（去掉占位）：借用节、自用主机的 worker 节、借用按钮的确认共用
 const hostRun = x => (hostForSrv(x)?.status?.running || []).filter(j => !j.hold);
-// 借用的操作按钮（组内服务器抽屉与主机页共用）：改约定（弹出表单）、跑完就还 ↔ 撤销还（原地换，还掉之前能撤）、现在停（不能撤）。
-// 跑完就还、现在停先在按钮旁确认；过了约定时间的撤不了（下一轮又会要还），要先改约定。正在停下的不出按钮
-function borrowBtns(x) {
-  if (!canOps()) return opsNote();
-  const b = hostBorrow(x), dis = fops().op?.active ? "disabled" : "", who = esc(x.holder);
+// 借用的唯一操作描述（组内服务器抽屉 borrowBtns、主机页与 hostDrawer 共同消费）：
+// 统一状态判定、确认文案与提交按钮：改约定（弹出表单）、跑完就还 ↔ 撤销还（还掉之前能撤）、现在停（不能撤）；正在停下时不出操作
+function borrowActions(x) {
+  if (!canOps() || !x) return null;
+  const b = hostBorrow(x);
+  if (b.now) return null;
+  const opBusy = !!fops().op?.active, dis = opBusy ? "disabled" : "", who = esc(x.holder);
   const run = hostRun(x), names = run.map(j => projName(j.project) + esc(j.name)).join("、"), past = b.cutoff && D.generated >= b.cutoff;
   const hh = D.hosts.find(e => e.id === x.id), aff = affects(hh), left = lwLeft(hh, x.holder);
-  const btn = (act, cls, ic, text, hint) => `<button class="btn ${cls}" data-fop="${act}" data-id="${esc(x.id)}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
+  const btn = (act, cls, ic, text, hint) => `<button class="btn${cls ? " " + cls : ""}" data-fop="${act}" data-id="${esc(x.id)}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
   const go = (now, text) => `<button class="btn pri${now ? " dz" : ""}" data-fop="bretgo" data-id="${esc(x.id)}" ${dis}>${text}</button>`;
-  if (b.now) return "";
-  const ret = !b.returning ? popConfirm(btn("bret", "", "flag", "跑完就还", "不再放新任务，正在跑的跑完后自动还回去、开保活；还掉之前可以撤销"), popIs("bret", x.id),
-      `不再放新任务，${run.length ? `${names} 跑完后` : "现在没有任务在跑，下一轮采集就"}还给 ${who}、开保活。还掉之前可以撤销。` + aff + left, go(false, "跑完就还"))
-    : btn("bkeep", "undo", "undo", "撤销还", past ? "已过约定时间：先改约定到更晚，再撤销" : "照常放新任务，不还了");
-  const now = popConfirm(btn("bnow", "danger", "stop", "现在停", "正在跑的按各自的停法停下，停完就还；不能撤销"), popIs("bnow", x.id),
-    `${run.length ? `${names} 按各自的停法停下，这格白跑` : "现在没有任务在跑"}，停完就还给 ${who}。不能撤销。` + aff + left, go(true, "停下并还"));
-  return borrowPop(x, btn("bedit", "", "pencil", "改约定", "改约定还的时间、给哪些项目用")) + ret + now;
+  const editHint = "改约定还的时间、给哪些项目用";
+  const retHint = "不再放新任务，正在跑的跑完后自动还回去、开保活；还掉之前可以撤销";
+  const keepHint = past ? "已过约定时间：先改约定到更晚，再撤销" : "照常放新任务，不还了";
+  const nowHint = "正在跑的按各自的停法停下，停完就还；不能撤销";
+  const retBody = () => `不再放新任务，${run.length ? `${names} 跑完后` : "现在没有任务在跑，下一轮采集就"}还给 ${who}、开保活。还掉之前可以撤销。` + aff + left;
+  const nowBody = () => `${run.length ? `${names} 按各自的停法停下，这格白跑` : "现在没有任务在跑"}，停完就还给 ${who}。不能撤销。` + aff + left;
+  const retGo = () => go(false, "跑完就还");
+  const nowGo = () => go(true, "停下并还");
+  return {
+    retBtn: (extraCls = "") => !b.returning
+      ? popConfirm(btn("bret", extraCls, "flag", "跑完就还", retHint), popIs("bret", x.id), retBody(), retGo())
+      : btn("bkeep", extraCls ? `${extraCls} undo` : "undo", "undo", "撤销还", keepHint),
+    editPop: () => borrowPop(x, btn("bedit", "", "pencil", "改约定", editHint)),
+    nowPop: () => popConfirm(btn("bnow", "danger", "stop", "现在停", nowHint), popIs("bnow", x.id), nowBody(), nowGo()),
+    editItem: {label: "改约定", ico: "pencil", disabled: opBusy, attrs: `data-fop="bedit" data-id="${esc(x.id)}"`, tip: editHint},
+    nowItem: {label: "现在停并归还", ico: "stop", danger: true, disabled: opBusy, attrs: `data-fop="bnow" data-id="${esc(x.id)}"`, tip: nowHint},
+    subPops: [
+      {open: popIs("bor", x.id), keep: true, body: () => borrowForm(x), go: () => borrowGo(x)},
+      {open: popIs("bnow", x.id), keep: false, body: nowBody, go: nowGo},
+    ],
+  };
+}
+function borrowBtns(x) {
+  if (!canOps()) return opsNote();
+  const ba = borrowActions(x);
+  return ba ? ba.editPop() + ba.retBtn("") + ba.nowPop() : "";
 }
 const BACTS = new Set(["bpick", "bedit", "bgo", "bret", "bnow", "bretgo", "bkeep"]);
 async function borrowAct(act, id) {
