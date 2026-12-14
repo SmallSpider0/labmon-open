@@ -7276,6 +7276,7 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                     "skip": rec["skip"], "tried": tried_view, "retry": rec["retry"], "cooldown": rec["cooldown"]}
     return {"t": round(now, 1), "boot": b, "platform": platform_state() or None, "op": cur_op, "session": sess, "names": OP_NAMES,
             "guard": F.guard_conf(cfg), "auto_relogin": auto_relogin, "auto_renew": auto_renew, "auto_recover": auto_recover,
+            "grab": FG.summary(),
             "people": FB.people(cfg) if cfg else {}, "defaults": FB.defaults(), "pools": pools, "pools_t": info.get("t"), "volumes": info.get("volumes"),
             "port_range": list((cfg or {}).get("port_range") or FB.PORT_RANGE)}
 

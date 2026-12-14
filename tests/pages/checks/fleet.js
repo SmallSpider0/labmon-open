@@ -1862,6 +1862,7 @@ module.exports = function register(ctx) {
   });
 
   registerStandaloneHosts(ctx, makeStandaloneHostsSetup(ctx));
+  registerFleetGrab(ctx);
 
   ta("overview", "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）", async () => {
     const OPTS = {
@@ -2892,5 +2893,109 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     clean(uMeHtml, "#448/#756 我的账号瘦身");
     ok(!uMeHtml.includes("我的外部主机") && !uMeHtml.includes("我的 Colab") && !uMeHtml.includes("<b>我的算力</b>"), "#/me 不应再重复渲染外部主机、Colab 或我的算力大表");
     has(uMeHtml, "命令行");
+  });
+}
+
+function registerFleetGrab(ctx) {
+  const {ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
+  ta("overview", "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）", async () => {
+    const SG = JSON.parse(JSON.stringify(J("overview_grab.json")));
+    const calls = [];
+    const gv = SG.fleet.ops.grab_view;
+    const mkGrabFetch = () => async (url, opt = {}) => {
+      const u = String(url).replace(/^\/+/, "");
+      const body = opt.body ? JSON.parse(opt.body) : null;
+      calls.push([u, opt.method || "GET", body]);
+      if (u === "fleet/grab.json") return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
+      if (u === "fleet/grab/preview") {
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+          ok: true, template_source: "source_rebuild", template_ok: true,
+          quota: {ok: true, note: "公用池当前 4 卡，同类别扣旧 1 卡，净增后 4 卡"},
+          risks: ["目标池 pool-private 当前满卡（空 0 卡），创建后将进入守候队列"],
+        })};
+      }
+      if (u === "fleet/grab/create") {
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+          task: {id: "g_new99", priority: body.priority, mode: body.mode, status: "waiting"},
+          created: true, grab: gv,
+        })};
+      }
+      if (u === "fleet/grab/settings") {
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+          settings: {min_min: body.min_min, max_min: body.max_min, default_wait_h: body.default_wait_h}, grab: gv,
+        })};
+      }
+      if (u === "fleet/grab/priority") {
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({updated: [{id: body.id, priority: body.priority}], grab: gv})};
+      }
+      if (u === "fleet/grab/reconcile" || u === "fleet/grab/resolve") {
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({grab: gv, ops: SG.fleet.ops})};
+      }
+      return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({grab: gv})};
+    };
+
+    // 1. 内网管理员：工具栏按钮、红点计数、服务器卡片标记与满池快捷入口
+    const A = mkCtx(ovSrc, SG, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkGrabFetch()});
+    const scmHtml = page(A, "#/hosts/scm");
+    clean(scmHtml, "#1098 平台服务器页");
+    has(scmHtml, 'id="fleet-grab-btn"', "工具栏应渲染自动抢卡入口");
+    has(scmHtml, '<span class="ct bad">3</span>', "存在待处理异常任务时工具栏应显示红点计数");
+    has(scmHtml, "抢卡守候中 → pool-private", "srv-d 卡片应展示轻量守候状态标签");
+    has(scmHtml, "抢卡待善后", "srv-h 卡片应展示待善后标签");
+    has(scmHtml, 'data-drw="#/hosts/scm/grab/pool%3Apool-public"', "目标池满卡时仍应渲染挂自动抢卡快捷入口");
+
+    // 2. 服务器详情抽屉：已有任务显示「查看抢卡任务」，借用中禁用并给清晰原因，合格源机给「挂自动抢卡」
+    const dWait = drw(A, "#/hosts/scm/srv/srv-d");
+    has(dWait, "查看抢卡任务"); has(dWait, "查看任务 g_wait0");
+    const dBor = drw(A, "#/hosts/scm/srv/srv-b");
+    ok(/disabled[^>]*title="借用中暂不支持跨池自动抢卡/.test(dBor) || dBor.includes("借用中暂不支持跨池自动抢卡"), "借用中源机应禁用并说明原因");
+    const dElig = drw(A, "#/hosts/scm/srv/srv-g");
+    has(dElig, 'data-drw="#/hosts/scm/grab/srv%3Asrv-g"', "合格源机详情抽屉应给挂自动抢卡快捷入口");
+
+    // 3. 自动抢卡管理抽屉：12 态标签、优先级 0（严禁被 || 50 吞掉）、default_wait_h=null 无限守候、待善后双机并存、熔断恢复、历史折叠与 DSTACK 返回
+    ok(run(A, "grabPrio({priority: 0}) === 0 && grabPrio({priority: '0'}) === 0 && grabPrio({}) === 50"), "grabPrio 必须严格保留优先级 0");
+    ok(run(A, "(() => { const s0 = D.fleet.ops.grab_view.settings.default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = null; const v = grabCurSettings().default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = s0; return v === 0; })()"), "default_wait_h=null 必须映射为 0（无限）而非回退 48");
+    const gDrw = drw(A, "#/hosts/scm/grab");
+    clean(gDrw, "#1098 自动抢卡抽屉");
+    has(gDrw, "P0", "优先级 0 任务必须展示为 P0 而非 P50");
+    has(gDrw, "守候中"); has(gDrw, "待善后（双机并存）"); has(gDrw, "已熔断暂停"); has(gDrw, "待核对");
+    has(gDrw, "双机并存待善后"); has(gDrw, "核对恢复"); has(gDrw, "复核后重试停止旧机"); has(gDrw, "确认已手工善后并关闭");
+    has(gDrw, "恢复守候"); has(gDrw, "最近已完成 / 取消 / 到期记录（1 条）");
+
+    // 4. 善后二次确认弹窗（popConfirm）并提交 POST /fleet/grab/resolve
+    run(A, 'grabAct("resolve-pop", {id: "g_clean1", action: "retry_stop_old", rev: "5"})');
+    const popHtml = el(A, "drwp").innerHTML;
+    has(popHtml, "再次核对旧作业身份、运行状态与强停授权", "重试停旧应弹二次确认并说明重新做安全复核");
+    await run(A, 'grabAct("resolve", {id: "g_clean1", action: "retry_stop_old", rev: "5"})');
+    ok(calls.some(([u, m, b]) => u === "fleet/grab/resolve" && m === "POST" && b?.id === "g_clean1" && b?.action === "retry_stop_old"), "应调用 POST /fleet/grab/resolve");
+
+    // 5. 创建向导（跨池迁移 + 优先级 0 + 强停默认关闭 + 幂等 request_id）
+    const wDrw = drw(A, "#/hosts/scm/grab/srv%3Asrv-g");
+    clean(wDrw, "#1098 跨池迁移创建向导");
+    has(wDrw, "允许强停这台机上正在跑的实验（已沟通 / 自用）");
+    ok(run(A, "GWIZ.force_ack === false"), "强停授权勾选框默认必须关闭");
+    run(A, 'GWIZ.priority = 0; GWIZ.target_pool = "pool-public"; render(false)');
+    has(el(A, "drwp").innerHTML, 'value="0"', "优先级输入框应保留 0");
+    await run(A, 'grabAct("wiz-submit")');
+    const crCall = calls.find(([u]) => u === "fleet/grab/create");
+    ok(!!crCall && crCall[2].priority === 0 && crCall[2].mode === "migrate" && crCall[2].sid === "srv-g" && /^req_/.test(crCall[2].request_id), "创建请求应严格保留 priority=0 并携带幂等 request_id");
+
+    // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
+    const pubMe = {...ADMIN_ME, entry: "public", ops: false};
+    const P = mkCtx(ovSrc, SG, {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkGrabFetch()});
+    const pubScm = page(P, "#/hosts/scm");
+    has(pubScm, 'id="fleet-grab-btn"', "公网管理员仍可打开自动抢卡抽屉只读查看");
+    ok(!pubScm.includes("pg-grab-btn"), "公网无 public_ops 绝不渲染池分组挂自动抢卡写按钮");
+    const pubDrw = drw(P, "#/hosts/scm/grab");
+    clean(pubDrw, "#1098 公网只读自动抢卡抽屉");
+    has(pubDrw, "双机并存待善后");
+    ok(!/data-grab="(?:wiz-open|cfg-save|pause|resume|cancel-pop|reconcile|resolve-pop|prio-open|pause-all|resume-all)"/.test(pubDrw), "公网无 public_ops 抽屉内绝不渲染任何写操作按钮");
+
+    // 7. 普通用户视角：完全隐藏工具栏按钮且无法打开自动抢卡抽屉
+    const U = accCtx(OVU, OWNER_ME, "#/hosts/scm");
+    const uScm = page(U, "#/hosts/scm");
+    ok(!uScm.includes("fleet-grab-btn") && !uScm.includes("自动抢卡"), "普通用户不得看到自动抢卡入口");
+    page(U, "#/hosts/scm/grab");
+    ok(!run(U, "DKEY"), "普通用户直访 #/hosts/scm/grab 不得打开抽屉");
   });
 }

@@ -1132,6 +1132,37 @@ def resolve_options(task: dict[str, Any]) -> list[dict[str, str]]:
     return opts
 
 
+def summary() -> dict[str, Any]:
+    """返回附带在 fleetops.view() 中的超轻抢卡摘要（零平台请求，空闲时 < 100 字节）。"""
+    try:
+        st = load_state(strict=True)
+    except GrabCorruptError as exc:
+        return {
+            "counts": {"waiting": 0, "running": 0, "paused": 0, "attention": 0},
+            "by_sid": {},
+            "corrupt": str(exc),
+        }
+    active = [x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES]
+    active.sort(key=_task_sort_key)
+    counts = {
+        "waiting": sum(1 for x in active if x.get("status") == "waiting"),
+        "running": sum(1 for x in active if x.get("status") in ACTIVE_EXEC_STATUSES),
+        "paused": sum(1 for x in active if x.get("status") == "paused"),
+        "attention": sum(1 for x in active if x.get("status") in ATTENTION_STATUSES),
+    }
+    by_sid: dict[str, dict[str, Any]] = {}
+    for x in active:
+        sid = x.get("sid")
+        if sid and str(sid) not in by_sid:
+            by_sid[str(sid)] = {
+                "id": x.get("id"),
+                "status": x.get("status"),
+                "target_pool": x.get("target_pool"),
+                "mode": x.get("mode"),
+            }
+    return {"counts": counts, "by_sid": by_sid}
+
+
 def view(cfg: dict | None = None, *, t: float | None = None) -> dict[str, Any]:
     """返回 GET /fleet/grab.json 的只读完整视图（零平台请求）。"""
     now = board_now() if t is None else t

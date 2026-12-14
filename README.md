@@ -123,7 +123,7 @@ labmon/overview.py      工作台的数据：读各主机 worker 的状态、连
 labmon/overview.html    工作台模板，样式在 overview.css，离线导出为单文件
 labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理渲染与事件，account 管账号与安装
                         home 和 sched 展示总览、记录与调度，project 管项目，storage 管磁盘与主机详情
-                        fleet 和 fleetops 管组内服务器、平台操作和人员
+                        fleet、fleetops 和 fleetgrab 管组内服务器、平台操作、自动抢卡和人员
 labmon/overview_js/help.js  问号微提示和使用说明抽屉，按需加载 docs/intro.html 的图文
 labmon/types/           接口与页面的类型声明
 labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
