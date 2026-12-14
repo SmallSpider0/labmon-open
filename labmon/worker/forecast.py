@@ -3487,7 +3487,7 @@ class _BacklogRunner:
         if not L.get("_priv"):
             gone = [[rx[0], rx[1]] for rx in s["run"] if rx[2] == t] if t > L["since"] else []
             eo = {"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1,
-                  "gpus": [], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]}
+                  "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]}
             yj["_out"] = eo
             self.out.append(eo)
         elif self.priv_out is not None and h_id == self.priv_host:
@@ -3963,7 +3963,7 @@ class _BacklogRunner:
                 c_on = host_doms[h_id][fl_info[lid][1]][2]["cards"]
                 if not L_l.get("_priv"):
                     self.out.append({"key": _Q.run_key(L_l, nm), "lane": lid, "name": nm, "project": L_l["project"],
-                                     "t0": t0_j, "t1": t1_j, "gpus": [], "host": h_id, "gpu_n": r_j["ngpu"],
+                                     "t0": t0_j, "t1": t1_j, "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": r_j["ngpu"],
                                      "excl": r_j["excl"], "after": []})
                 elif self.priv_out is not None and h_id == self.priv_host:
                     self.priv_out[(L_l["_priv_pi"], oi)] = {"project": L_l["project"], "name": nm, "t0": t0_j, "t1": t1_j,
@@ -3994,7 +3994,7 @@ class _BacklogRunner:
                 push(t1_j)
                 if not L_l.get("_priv"):
                     eo = {"key": x_b["key"], "lane": lid, "name": nm, "project": L_l["project"], "t0": t0_j, "t1": t1_j,
-                          "gpus": [], "host": h_id, "gpu_n": r_j["ngpu"], "excl": r_j["excl"], "after": []}
+                          "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": r_j["ngpu"], "excl": r_j["excl"], "after": []}
                     yj["_out"] = eo
                     self.out.append(eo)
                 elif self.priv_out is not None and h_id == self.priv_host:
@@ -5163,7 +5163,8 @@ class ForecastMixin:
             lk = e.get("lane") or e["key"]
             rel_ts.setdefault(lk, []).append(_rel_t1(e))
             ln = lanes.setdefault(lk, dict(info[lk], jobs=[], stuck=None, stuck_dep=None))
-            x = {"name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]), "gpus": [idx.get(u) for u in e["gpus"]],
+            x = {"name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]),
+                 "gpus": [u if _iint(u) else idx.get(u) for u in e["gpus"]],
                  **({"run": True} if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
                  **({"est_end": True} if e.get("run") and e.get("est_end") else {}),
                  **({"host": e["host"]} if e.get("host") else {}),
