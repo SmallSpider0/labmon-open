@@ -3546,6 +3546,7 @@ function registerGuiSimplificationA(ctx) {
     const admHtml = page(A, "#/pool");
     clean(admHtml, "#1120 管理员算力池页");
     has(admHtml, "全池卡位实时归属"); has(admHtml, "在用 6 / 总 8 卡 · 空 2 卡 · 排队 3 个");
+    has(admHtml, "成员：Alice、Bob、Carol、Dave", "池卡副标题成员列表应映射为规范人名，与归属条/排行条一致");
     has(admHtml, "资源水位明细"); has(admHtml, "算力 <b class=\"num\">50%</b>");
     has(admHtml, "成员实时用量"); has(admHtml, 'class="pm-row"'); has(admHtml, "pm-over", "Alice 超出保底 3.2 卡应渲染超保底斜纹段");
     has(admHtml, 'class="due pm-due"', "成员排行条应渲染保底参考竖线");
@@ -3636,10 +3637,12 @@ function registerGuiSimplificationA(ctx) {
     // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID（P2 #9）+ 账号→人名配色统一（P2 #7）
     const S1 = structuredClone(S);
     S1.projects = [{...OV.projects[0], id: "proj-a", title: "视觉训练", owner: "alice"}];
+    S1.sched.projects[0].person = "alice"; // 原始账号名应经 who() -> poolNormPerson 统一映射为 Alice
     delete S1.proj_meta["proj-a"]; // 仅靠 owner="alice" 经 poolNormPerson 统一映射为 Alice
     const C1 = accCtx(S1, ADMIN_ME);
     const h1a = page(C1, "#/pool");
     has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolNormPerson 映射为 Alice 保持顶部与机架同色");
+    has(tips(h1a), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 应统一显示规范人名而非裸账号");
     run(C1, 'schedGrpToggle("k-b")');
     has(el(C1, "view").innerHTML, "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
     run(C1, 'SCH_EXP.clear(); schedGrpToggle("k-a")');

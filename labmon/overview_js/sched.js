@@ -231,7 +231,7 @@ function schedRowControls(p) {
 // - 人层 personBar 只比竞争期用量占比（puse / cuse_sum 对比 pw / ctotW），低于有效基数 CUSE_MIN_BASE（2 卡·时）时降噪为中性文字。
 const pkOf = p => p.pk ?? null;
 const pwOf = p => (typeof p?.pw === "number" && Number.isFinite(p.pw) && p.pw > 0) ? p.pw : 1;
-const who = p => p.person || (p.pk ? "其他人" : "看板上没有的项目");
+const who = p => (p.person ? poolNormPerson(p.person) : (p.pk ? "其他人" : "看板上没有的项目"));
 const CUSE_MIN_BASE = 2;
 function schedOn() {
   const ps = D.sched?.projects || [], contended = !!D.sched?.contended;
@@ -1541,8 +1541,11 @@ function poolQueueText(p) {
     q.aid ? `借来的卡 ${q.aid.n} 台认领 ${q.aid.rows} 行` : "", q.backlog ? `积压 ${q.backlog} 行` : ""].filter(Boolean).join("；");
 }
 function poolCard(p, hostsById, adminView, now) {
+  const memLabel = Array.isArray(p.members)
+    ? (p.members.includes("*") ? "全部用户（*）" : (p.members.map(m => poolNormPerson(m, p)).join("、") || "仅管理员"))
+    : "";
   const memTag = adminView && Array.isArray(p.members)
-    ? `<span class="sm mut">成员：${p.members.includes("*") ? "全部用户（*）" : esc(p.members.join("、") || "仅管理员")}</span>` : "";
+    ? `<span class="sm mut">成员：${esc(memLabel)}</span>` : "";
   const modeTag = p.exclusive
     ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占 · 仅经 ${esc(p.host_id)}</span>`
     : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放 · 允许直投</span>`;
@@ -2238,7 +2241,7 @@ function schedCard() {
   const isGrpOpen = (g, gk) => SCH_EXP.has(gk) || g.some(p => (POP && ["sf", "su", "sp", "sr", "sw"].includes(POP.k) && POP.id === p.id) || WED?.pid === p.id);
   const head = g => {
     const gk = grpKey(g), open = isGrpOpen(g, gk);
-    const pw = pwOf(g[0]), whoName = poolNormPerson(who(g[0])), bg = poolMemColor(whoName);
+    const pw = pwOf(g[0]), whoName = who(g[0]), bg = poolMemColor(whoName);
     const avIn = avatarInner(whoName);
     const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(whoName))}</span>`;
     const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok num" ${tip(`该成员在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
