@@ -27,7 +27,7 @@ class PlatformFaultTest(SmallTest):
         self.enterContext(mock.patch.object(lease, "primary", return_value=True))
 
     def tick(self, now, start):
-        fleetops.auto_recover_tick(self.cfg, hosts=[], t=now, start_fn=start, notify_fn=mock.Mock())
+        fleetops.auto_recover_tick(self.cfg, hosts=[], t=now, start_fn=start, notify_fn=mock.Mock(), pace=0)
 
     def _save_clone(self, *, known_id=None):
         clone = {"taskName": "job-a", "cloneTaskRoleVOList": [

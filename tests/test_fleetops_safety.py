@@ -706,6 +706,104 @@ class ScmEvidenceUnitTest(SmallTest):
         with self.assertRaisesRegex(P.PlatformError, "无法确认 GPU 卡数"):
             FO._enforce_pool_quota(cli, cfg, "pool-pub", 1, jobs=jobs)
 
+    def test_human_pacing_on_submit_stop_and_recover_pagination(self) -> None:
+        p1 = P.JobPage({"workManageVOList": [{"id": f"h-{i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(50)],
+                        "total": 60, "pages": 2, "pageNum": 1}, page_num=1)
+        p2 = P.JobPage({"workManageVOList": [{"id": f"h-{50 + i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(10)],
+                        "total": 60, "pages": 2, "pageNum": 2}, page_num=2)
+        p_new = P.JobPage({"workManageVOList": [{"id": "j-new", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}],
+                           "total": 61, "pages": 2, "pageNum": 1}, page_num=1)
+        cli = Mock()
+        cli.jobs.side_effect = [p1, p2, p_new]
+        cli.submit.return_value = None
+        cli.roles.return_value = [{"status": "1", "portMap": {"22": 15151}}]
+        r = FO._Run(0)
+        human_calls = 0
+        def bump() -> None:
+            nonlocal human_calls
+            human_calls += 1
+        r.human = bump  # type: ignore[method-assign]
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        nj = FO.submit_job(r, cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, old_jid="j-ab", port=15151)
+        self.assertEqual(nj["id"], "j-new")
+        self.assertGreaterEqual(human_calls, 2)  # before_inv 补页 + _poll_new 查端口各调一次 human
+        # stop_job roles 为空回退分页列表时，同样调用 r.human
+        human_calls = 0
+        cli.roles.return_value = []
+        cli.jobs.side_effect = [p1, p2]
+        FO.stop_job(r, cli, "20-15151", {"id": "j-new", "poolName": "pool-pub"}, "AB", 0, 0)
+        self.assertGreaterEqual(human_calls, 2)  # roles→list 间隔 + 补第 2 页间隔
+
+    def test_submit_return_id_synthetic_row_preserves_valid_created_and_lease_end(self) -> None:
+        cli = Mock()
+        cli.jobs.return_value = P.JobPage({"workManageVOList": [], "total": 0})
+        cli.submit.return_value = {"id": "j-ret-1"}
+        cli.roles.return_value = [{"status": "1", "portMap": {"22": 15151}, "gpuTotal": 1}]
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        new_row = FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, port=15151)
+        self.assertTrue(new_row.get("createTime"))
+        self.assertIsNotNone(C.parse_time(new_row["createTime"]))
+        now = 1_800_000_000.0
+        FO._record_running(self.slot, new_row, self.clone, "自动拉起", now)
+        saved_created = FO.boot()["20-15151"].get("created")
+        self.assertTrue(saved_created)
+        seen_ends: list[float | None] = []
+        with patch.object(FO.R, "after", side_effect=lambda hid, lbl, end, **k: (seen_ends.append(end), "ok")[1]):
+            FO._restore_worker(self.slot, lambda _: (0, ""), lambda *a: 0, 7, None)
+        self.assertEqual(len(seen_ends), 1)
+        self.assertIsNotNone(seen_ends[0])
+
+    def test_local_online_supplement_unknown_gpus_resolves_roles_and_blocks(self) -> None:
+        cfg = {"private_pools": ["pool-priv"], "public_max": 2, "servers": [self.slot]}
+        F._save_state({"20-15151": {"fails": 0, "down": None, "last": 1_800_000_000}})
+        trunc_empty = P.JobPage({"workManageVOList": [{"id": f"s-{i}", "poolName": "pool-pub", "runningCount": 0} for i in range(50)],
+                                 "total": 100})
+        # 1) 已知 job_id 在线但无本地卡数，实查 roles 返回 8 卡 → 准确阻断（上限 2 卡）
+        save_json(F.state_file("boot.json"), {"20-15151": {"job_id": "j-8gpu", "job": "AB", "pool": "pool-pub"}})
+        cli = Mock()
+        cli.roles.return_value = [{"gpuTotal": 8}]
+        with self.assertRaisesRegex(P.PlatformError, "会超"):
+            FO._enforce_pool_quota(cli, cfg, "pool-pub", 1, jobs=trunc_empty)
+        cli.roles.assert_called_once_with("j-8gpu")
+        # 2) 无 job_id 且无本地卡数 → 无法实查，直接阻断
+        save_json(F.state_file("boot.json"), {"20-15151": {"job": "AB", "pool": "pool-pub"}})
+        cli2 = Mock()
+        with self.assertRaisesRegex(P.PlatformError, "无法确认 GPU 卡数"):
+            FO._enforce_pool_quota(cli2, cfg, "pool-pub", 1, jobs=trunc_empty)
+        cli2.roles.assert_not_called()
+
+    def test_roles_terminal_vs_list_active_conflict_blocks_recover_sync_and_find_old(self) -> None:
+        now = 1_800_000_000.0
+        cfg = {"private_pools": ["pool-priv"], "auto_recover": True, "auto_recover_min": 3,
+               "auto_recover_cool_min": 30, "servers": [self.slot]}
+        save_json(F.state_file("boot.json"), {"20-15151": self.boot_rec})
+        F._save_state({"20-15151": {"fails": 3, "since": now - 300, "down": "ssh timeout"}})
+        cli = Mock()
+        cli.roles.return_value = [{"status": "5", "portMap": {"22": 15151}}]
+        active_same_id = P.JobPage({"workManageVOList": [
+            {"id": "j-ab", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}
+        ], "total": 1})
+        cli.jobs.return_value = active_same_id
+        # 1) auto_recover_tick 冲突时不触发拉起、走短冷却
+        started = []
+        with patch.dict(FO.SESS, {"cli": cli, "at": now}), \
+             patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}):
+            FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **k: started.append((a, k)), pace=0)
+        self.assertEqual(started, [])
+        cd = FO.auto_recover_state()["cooldown"]["20-15151"]
+        self.assertEqual(cd["until"], round(now + FO.RECOVER_ERR_COOL_S))
+        self.assertIn("暂不一致", cd["reason"])
+        # 2) _lookup_job 不判 stopped
+        j, _, why, is_stopped = FO._lookup_job(cli, [], self.slot, lambda: None, {}, boot_rec=self.boot_rec)
+        self.assertIsNone(j)
+        self.assertFalse(is_stopped)
+        self.assertIn("暂不一致", why or "")
+        # 3) find_old 不判已停重开
+        j2, why2, stopped2 = FO.find_old(cli, self.slot, lambda: None)
+        self.assertIsNone(j2)
+        self.assertFalse(stopped2)
+        self.assertIn("暂不一致", why2 or "")
+
 
 class ScmHistoryOver50E2ETest(MediumTest):
     """#1096 PR 1 端到端回归：>60 条历史 + 短名 AB 模糊匹配 + 选项 A 配额 + 全链路操作。"""
