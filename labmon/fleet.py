@@ -78,7 +78,7 @@ from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_ho
 from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
-from .state import append_row, load_json, save_json, snapshot, state_dir as _state_dir
+from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
 from .worker.pure import mem_unevictable, proc_tree, script_arg
 
 if TYPE_CHECKING:
@@ -128,13 +128,14 @@ def state_file(name: str) -> Path:
 _EDIT_LOCK = threading.Lock()
 
 
-def edit_state(name: str, fn: Callable[[dict[str, Any]], _T]) -> _T:
-    """读改写状态目录里的一个 JSON 文件（op.json、boot.json、people.json 等；平台操作线程、HTTP 线程都会改）：
-    fn(字典) 原地改，返回值原样返回。进程内用 _EDIT_LOCK，本机命令行登记人员与看板并行时也用文件锁。"""
+def edit_state(name: str, fn: Callable[[dict[str, Any]], _T], *, strict: bool = False) -> _T:
+    """读改写状态目录里的一个 JSON 文件（op.json、boot.json、people.json、grab.json 等；平台操作线程、HTTP 线程都会改）：
+    fn(字典) 原地改，返回值原样返回。进程内用 _EDIT_LOCK，本机命令行登记人员与看板并行时也用文件锁。
+    strict=True 时文件损坏抛出 ValueError，绝不静默覆盖为空字典。"""
     path = state_file(name)
     with _EDIT_LOCK:
         with file_lock(path.with_suffix(".lock")):
-            d = load_json(path, {})
+            d = load_json_strict(path, {}) if strict else load_json(path, {})
             out = fn(d)
             save_json(path, d)
             return out

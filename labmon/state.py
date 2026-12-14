@@ -60,6 +60,18 @@ def load_json(path: Path, default: object) -> Any:
         return default
 
 
+def load_json_strict(path: Path, default: object) -> Any:
+    """严格读状态文件：文件不存在返回 default；文件已存在但损坏/无法解析时抛出 ValueError，绝不静默返回空默认值。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+    data = json.loads(text)
+    if default is not None and isinstance(default, dict) and not isinstance(data, dict):
+        raise ValueError(f"状态文件 {path.name} 顶层不是 JSON 对象")
+    return data
+
+
 def cached_json(path: Path, default: Optional[_JsonRow] = None) -> Optional[_JsonRow]:
     """按完整路径与 file_sig 做进程内只读缓存的 JSON 字典读取（全局快照 snapshot() 与项目快照 Project.snapshot() 共用，#526）。
     返回顶层浅拷贝防止调用方顶层赋值污染缓存；文件不存在、损坏或顶层非 dict 时返回 default（且不缓存）。"""
