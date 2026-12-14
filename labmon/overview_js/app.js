@@ -415,6 +415,10 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-extshare]") && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
   if (e.target.matches?.("details[data-extkey]") && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
+  if (e.target.matches?.("details[data-pfold]")) {
+    const k = e.target.dataset.pfold;
+    if (k) { if (e.target.open) POOL_FOLDS.add(k); else POOL_FOLDS.delete(k); }
+  }
   if (e.target.matches?.("details[data-plfold]") && PM) {
     const k = e.target.dataset.plfold;
     if (k === "adv") PM.advOpen = e.target.open;
@@ -599,6 +603,11 @@ document.addEventListener("click", e => {
   if (sb) { if (!sb.disabled && !ACC.busy) sessAct(sb.dataset.sess, sb.dataset); return; }
   const sc = e.target.closest?.("[data-sch]");
   if (sc) { if (!sc.disabled) schedAct(sc.dataset.sch, sc.dataset.p); return; }
+  const sg = e.target.closest?.("[data-sch-grp]");
+  if (sg && (sg.tagName === "BUTTON" || (!e.target.closest("a, button, input, .popw") && !selecting()))) {
+    schedGrpToggle(sg.dataset.schGrp);
+    return;
+  }
   const ov = e.target.closest?.("[data-ovr]");
   if (ov) { if (!ov.disabled) ovrUndoAct(ov.dataset.ovr, ov.dataset); return; }
   const wc = e.target.closest?.("[data-wclean]");

@@ -3229,5 +3229,64 @@ class MultiGpuCollectionTest(PoolWeightsBase, SmallTest):
             self.assertEqual((j_done_db["gpu_n"], j_done_db["vram_peak"], j_done_db["vram_card_peak"]), (2, 32000, 18000))
 
 
+class PoolUserStatsTest(PoolWeightsBase, SmallTest):
+    """#1120：单池 user_stats / active_w 精确聚合与跨池隔离（不串池、同卡分摊、去重占位）。"""
+
+    def test_single_pool_user_stats_and_active_w_no_cross_pool(self):
+        t_now = 1795130000.0
+        users_map = {
+            "boss": {"role": "admin", "fleet_person": "Boss"},
+            "amy": {"role": "user", "fleet_person": "Amy"},
+            "bob": {"role": "user", "fleet_person": "Bob"},
+            "carol": {"role": "user", "fleet_person": "Carol"},
+        }
+        pm = {
+            "a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["h1", "h2"],
+                     "members": ["amy", "bob", "carol"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"},
+            "v100": {"id": "v100", "host_id": "pool:v100", "label": "V100 池", "hosts": ["h3"],
+                     "members": ["amy", "bob", "carol"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"},
+        }
+        all_h = [{"id": hid, "worker_home": "/data/w"} for hid in ("h1", "h2", "h3")]
+
+        def mk(hid, ng, running, waiting=(), pid="a100"):
+            return {
+                "id": hid, "label": hid, "worker_up": True, "error": None,
+                "status": {
+                    "t": t_now, "shared_scope": {pid: None},
+                    "info": {"gpus": [{"i": i, "uuid": f"{hid}-G{i}", "name": "GPU"} for i in range(ng)]},
+                    "running": running, "waiting": list(waiting), "todo": [], "plan": {"lanes": []},
+                },
+            }
+
+        hosts = [
+            mk("h1", 2, [
+                {"project": "p-amy", "name": "a1", "gpus": ["h1-G0"]},
+                {"project": "p-amy", "name": "a2", "gpus": ["h1-G0"]},
+                {"project": "p-amy", "name": "ahold", "gpus": ["h1-G1"], "hold": True},
+                {"project": "p-bob", "name": "b1", "gpus": ["h1-G1"]},
+            ], waiting=[{"project": "p-amy", "name": "aq1", "shared": "a100", "root": "/d/a", "queue": "q.txt", "pos": {"n": 1}}]),
+            mk("h2", 2, [
+                {"project": "p-amy", "name": "a3", "gpus": ["h2-G0"]},
+                {"project": "p-bob", "name": "b2", "gpus": ["h2-G0"]},
+            ], waiting=[{"project": "p-amy", "name": "aq1", "shared": "a100", "root": "/d/a", "queue": "q.txt", "pos": {"n": 2}}]),
+            mk("h3", 2, [{"project": "p-carol", "name": "c1", "gpus": ["h3-G0", "h3-G1"]}], pid="v100"),
+        ]
+        owners = {"p-amy": "amy", "p-bob": "bob", "p-carol": "carol"}
+        with mock.patch.object(P.CF, "all_hosts", return_value=all_h), \
+                mock.patch.object(P.U, "_read", return_value={"users": users_map}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p: owners.get(p)):
+            res = P.tick(hosts, [], t_now, pool_map=pm)
+        by_pid = {p["id"]: p for p in res["pools"]}
+        pa, pv = by_pid["a100"], by_pid["v100"]
+        self.assertEqual(pa["active_w"], 3.0)  # amy(2) + bob(1)，carol 仅在 v100 活跃绝不串池
+        sa = {r["user"]: r for r in pa["user_stats"]}
+        self.assertEqual((sa["amy"]["gpus"], sa["amy"]["running"], sa["amy"]["queued"], sa["amy"]["deserved"]), (1.5, 3, 1, 2.0))
+        self.assertEqual((sa["bob"]["gpus"], sa["bob"]["running"], sa["bob"]["queued"], sa["bob"]["deserved"]), (1.5, 2, 0, 1.0))
+        self.assertEqual((sa["carol"]["gpus"], sa["carol"]["running"], sa["carol"]["queued"]), (0.0, 0, 0))
+        self.assertEqual(pv["active_w"], 1.0)
+        sv = {r["user"]: r for r in pv["user_stats"]}
+        self.assertEqual((sv["carol"]["gpus"], sv["carol"]["running"], sv["amy"]["gpus"]), (2.0, 1, 0.0))
+
+
 if __name__ == "__main__":
     unittest.main()

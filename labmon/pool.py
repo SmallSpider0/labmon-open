@@ -544,7 +544,8 @@ def _free_gpu_count(st: dict) -> int:
 
 
 def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
-                  hviews: list[dict] | None = None, now: float | None = None) -> dict:
+                  hviews: list[dict] | None = None, now: float | None = None,
+                  raw_items: list[dict] | None = None) -> dict:
     """池卡上共享队列的统计（#581）：还没跑完的共享清单几条（lists：池共享目录下没空、没休眠的登记）、
     池内各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
     同共享盘借来的主机认领着的（aid {台数 n, 行数 rows}，#671：只给数，池卡对池成员可见，不带借用人与主机名）、
@@ -576,7 +577,10 @@ def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dic
     lists = sum(1 for x in regs or [] if x.get("host") == pcfg["host_id"] for q in x.get("queues") or []
                 if q.get("shared") and not q.get("empty") and not q.get("sleeping"))
     out = {"lists": lists, "claims": claims, "backlog": len(left - run - frozen), **({"aid": aid} if aid["n"] else {})}
-    items, total_n = _pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=now)
+    if raw_items is None:
+        items, total_n = _pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=now)
+    else:
+        items, total_n = _rank_pool_items([dict(x) for x in raw_items])
     out["items"] = items
     if total_n > len(items):
         out["items_total"] = total_n
@@ -1206,15 +1210,9 @@ def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
     return out_items, total_n
 
 
-def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
-                      hviews: list[dict] | None = None, now: float | None = None) -> tuple[list[dict], int]:
-    """汇总共有算力池 pid 的池级去重排队列表（唯一实现，#859）：
-    - 合并两类来源：
-      1) 池共享清单待认领任务（同一 (project, 规范清单路径, name) 全池去重只保留 1 行；优先取积压推演机 fc 的排位、
-         预计落机主机 est_host 与预计开跑 start，并合入尚未进 waiting 但已在 todo/plan 中的待认领积压行，排除 running/frozen/verify）；
-      2) 直投池内单台成员机的等待任务（标明绑定主机 host）；
-    - 按「已排位（屏障优先 → pos.n）→ 有推演时刻的积压 → 其余积压/等待 → 被阻塞/异常/暂停项」稳定排序，
-      为正常排队项编池级顺位 pool_rank，并在超 POOL_QUEUE_ITEMS_MAX 时截留返回 (items, total_n)。"""
+def _collect_pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
+                              hviews: list[dict] | None = None, now: float | None = None) -> list[dict]:
+    """收集共有算力池 pid 的完整未截断、已去重排队项（供 _pool_queue_items 与 _pool_user_stats 共用）。"""
     index = _PoolQueueIndex(pid, pcfg, regs, by_host)
     index.known_links = _pool_known_links(by_host)
     classify = _pool_gpu_classifier(index, by_host, hviews, now)
@@ -1230,6 +1228,19 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     _append_planned_jobs(index, items, seen_shared, plan_shared, lane_stuck, classify)
     _append_todo_jobs(index, items, seen_shared, ordered_consumers, lane_stuck, plan_seq)
     items.extend(direct_items)
+    return items
+
+
+def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
+                      hviews: list[dict] | None = None, now: float | None = None) -> tuple[list[dict], int]:
+    """汇总共有算力池 pid 的池级去重排队列表（唯一实现，#859）：
+    - 合并两类来源：
+      1) 池共享清单待认领任务（同一 (project, 规范清单路径, name) 全池去重只保留 1 行；优先取积压推演机 fc 的排位、
+         预计落机主机 est_host 与预计开跑 start，并合入尚未进 waiting 但已在 todo/plan 中的待认领积压行，排除 running/frozen/verify）；
+      2) 直投池内单台成员机的等待任务（标明绑定主机 host）；
+    - 按「已排位（屏障优先 → pos.n）→ 有推演时刻的积压 → 其余积压/等待 → 被阻塞/异常/暂停项」稳定排序，
+      为正常排队项编池级顺位 pool_rank，并在超 POOL_QUEUE_ITEMS_MAX 时截留返回 (items, total_n)。"""
+    items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=now)
     return _rank_pool_items(items)
 
 
@@ -1306,6 +1317,175 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
     return rows
 
 
+def _norm_weight_num(w: float) -> int | float:
+    return int(round(w)) if abs(w - round(w)) < 1e-9 else round(w, 3)
+
+
+def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
+                     raw_items: list[dict], shares: list[dict], *,
+                     users_map: dict, links: dict,
+                     owner_cache: dict[str, tuple[str, str, bool]]) -> tuple[list[dict], float]:
+    """按单池在线主机 running 与本池去重排队列表 raw_items 聚合每位成员的实时统计（唯一实现，#1120）：
+    返回 (user_stats, active_w)。严格限定单池主机与本池队列，不串池、不引入重计算；
+    同卡多人并跑按卡分摊、同人多任务同卡去重，确保 sum(gpus) <= 池在线物理卡总数。"""
+    mw_raw = pcfg.get("member_weights") or {}
+    mw = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
+          if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+    admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
+
+    def _proj_member_info(proj_id: str | None) -> tuple[str, str, bool] | None:
+        if not proj_id:
+            return None
+        pid_s = str(proj_id)
+        hit = owner_cache.get(pid_s)
+        if hit is not None:
+            return hit
+        own = U.owner_of(pid_s)
+        if own:
+            ak = U._key(users_map, own)
+            low = (ak or own).lower()
+            person = links.get(ak, (None, None))[0] if ak else None
+            disp = person or ak or own
+            is_adm = bool(ak and (users_map.get(ak) or {}).get("role") == "admin")
+            res = (low, disp, is_adm)
+        elif len(admins) == 1:
+            ak = admins[0]
+            person = links.get(ak, (None, None))[0]
+            res = (ak.lower(), person or ak, True)
+        else:
+            res = ("_admin", "管理员", True)
+        owner_cache[pid_s] = res
+        return res
+
+    rows_by_user: dict[str, dict] = {}
+    for s in shares:
+        u = str(s.get("user") or "").strip().lower()
+        if not u:
+            continue
+        w_val = float(s.get("weight") or 1)
+        rows_by_user[u] = {
+            "user": u,
+            "name": str(s.get("name") or u),
+            "gpus": 0.0,
+            "running": 0,
+            "queued": 0,
+            "weight": _norm_weight_num(w_val),
+            "deserved": 0.0,
+            "admin": bool(s.get("admin")),
+        }
+
+    def _ensure_row(info: tuple[str, str, bool]) -> dict:
+        u, disp, is_adm = info
+        row = rows_by_user.get(u)
+        if row is None:
+            w_val = mw.get(u, 1.0)
+            row = {
+                "user": u,
+                "name": disp,
+                "gpus": 0.0,
+                "running": 0,
+                "queued": 0,
+                "weight": _norm_weight_num(w_val),
+                "deserved": 0.0,
+                "admin": is_adm,
+            }
+            rows_by_user[u] = row
+        return row
+
+    online_ids = {str(h["id"]) for h in hviews if h.get("online")}
+    for hid in pcfg.get("hosts") or []:
+        if str(hid) not in online_ids:
+            continue
+        st = (by_host.get(str(hid)) or {}).get("status")
+        if not isinstance(st, dict):
+            continue
+        gs = (st.get("info") or {}).get("gpus") or []
+        all_uuids = [str(g["uuid"]) for g in gs if isinstance(g, dict) and g.get("uuid") is not None]
+        card_users: dict[str, set[str]] = {}
+        for j in st.get("running") or []:
+            if not isinstance(j, dict) or U.job_is_hold(j):
+                continue
+            info = _proj_member_info(j.get("project"))
+            if info is None:
+                continue
+            row = _ensure_row(info)
+            row["running"] += 1
+            if j.get("excl") == "host" and all_uuids:
+                j_uuids = all_uuids
+            else:
+                j_uuids = [str(u) for u in (j.get("gpus") or []) if u is not None]
+            for uu in j_uuids:
+                card_users.setdefault(uu, set()).add(info[0])
+        for u_set in card_users.values():
+            if not u_set:
+                continue
+            share_g = 1.0 / len(u_set)
+            for u in u_set:
+                rows_by_user[u]["gpus"] += share_g
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        info = _proj_member_info(item.get("project"))
+        if info is None:
+            continue
+        _ensure_row(info)["queued"] += 1
+
+    pool_gpus = float(sum(int(h.get("gpus") or 0) for h in hviews if h.get("online")))
+    tot_w = sum(float(r["weight"]) for r in rows_by_user.values())
+    active_w = 0.0
+    out_rows: list[dict] = []
+    for r in rows_by_user.values():
+        g_val = round(float(r["gpus"]), 2)
+        r["gpus"] = g_val
+        r["deserved"] = round(pool_gpus * float(r["weight"]) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
+        if g_val > 0 or r["running"] > 0 or r["queued"] > 0:
+            active_w += float(r["weight"])
+        out_rows.append(r)
+    out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), -int(r["running"]), -float(r["weight"]), str(r["user"])))
+    return out_rows, round(active_w, 3)
+
+
+def _derive_my_stat(p: dict, who_low: str) -> dict:
+    """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120）。"""
+    raw_stats = p.get("user_stats") if isinstance(p.get("user_stats"), list) else []
+    me_row = next((r for r in raw_stats if isinstance(r, dict) and str(r.get("user") or "").lower() == who_low), None)
+    shares_list = p.get("shares") if isinstance(p.get("shares"), list) else []
+    me_share = next((s for s in shares_list if isinstance(s, dict) and str(s.get("user") or "").lower() == who_low), None)
+    mw_raw = p.get("member_weights") if isinstance(p.get("member_weights"), dict) else {}
+    mw_low = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
+              if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+    w_cand = (me_row.get("weight") if me_row else None) or (me_share.get("weight") if me_share else None) or mw_low.get(who_low, 1.0)
+    my_w = float(w_cand) if isinstance(w_cand, (int, float)) and not isinstance(w_cand, bool) and w_cand > 0 else 1.0
+    my_gpus = round(float(me_row.get("gpus") or 0.0), 2) if me_row else 0.0
+    my_run = int(me_row.get("running") or 0) if me_row else 0
+    my_q = int(me_row.get("queued") or 0) if me_row else 0
+    pool_gpus = float(p.get("gpus") or 0)
+    tot_w = sum(float(r.get("weight") or 1) for r in raw_stats if isinstance(r, dict))
+    if tot_w <= 0:
+        tot_w = sum(float(s.get("weight") or 1) for s in shares_list if isinstance(s, dict))
+    if me_row is None and me_share is None and tot_w > 0:
+        tot_w += my_w
+    elif tot_w <= 0:
+        tot_w = my_w
+    deserved_all = round(pool_gpus * my_w / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
+    aw_raw = p.get("active_w")
+    aw = float(aw_raw) if isinstance(aw_raw, (int, float)) and not isinstance(aw_raw, bool) and aw_raw > 0 else 0.0
+    me_active = my_gpus > 0 or my_run > 0 or my_q > 0
+    eff_aw = aw if me_active else (aw + my_w)
+    if tot_w > 0 and eff_aw > tot_w:
+        eff_aw = tot_w
+    deserved_active = round(min(pool_gpus, pool_gpus * my_w / eff_aw), 1) if pool_gpus > 0 and eff_aw > 0 else 0.0
+    return {
+        "gpus": my_gpus,
+        "running": my_run,
+        "queued": my_q,
+        "weight": _norm_weight_num(my_w),
+        "deserved_all": deserved_all,
+        "deserved_active": deserved_active,
+    }
+
+
 # ---------- 每轮主循环 ----------
 def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
          pool_map: dict[str, dict] | None = None) -> dict | None:
@@ -1348,11 +1528,19 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         return None
     users_map = U._read().get("users") or {}
     links = U.people_of(users_map)
+    owner_cache: dict[str, tuple[str, str, bool]] = {}
 
     out_pools: list[dict] = []
     for pid, pcfg in pool_map.items():
         hviews = [_host_view(hid, all_h, by_host, t) for hid in pcfg["hosts"]]
         gstats = pool_gpu_stats(hviews)
+        shares = pool_shares(pcfg, users_map=users_map, links=links)
+        raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t)
+        q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items)
+        u_stats, active_w = _pool_user_stats(
+            pcfg, by_host, hviews, raw_items, shares,
+            users_map=users_map, links=links, owner_cache=owner_cache,
+        )
         out_pools.append({
             "id": pid,
             "host_id": pcfg["host_id"],
@@ -1361,7 +1549,9 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "auto_renew": pcfg.get("auto_renew"),
             "members": list(pcfg["members"]),
             "member_weights": dict(pcfg.get("member_weights") or {}),
-            "shares": pool_shares(pcfg, users_map=users_map, links=links),
+            "shares": shares,
+            "active_w": active_w,
+            "user_stats": u_stats,
             "hosts": hviews,
             "online": sum(1 for h in hviews if h["online"]),
             "total": sum(1 for h in hviews if not h["returned"]),
@@ -1371,7 +1561,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "gpu_specs": gstats["gpu_specs"],
             "running": sum(h["running"] for h in hviews if h["online"]),
             "queued": sum(h["queued"] for h in hviews if h["online"]),
-            "queue": _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t),
+            "queue": q_stats,
         })
     return {"pools": out_pools}
 
@@ -1805,6 +1995,8 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                 if not isinstance(p, dict):
                     continue
                 np = dict(p)
+                if isinstance(p.get("user_stats"), list):
+                    np["user_stats"] = [dict(r) for r in p["user_stats"] if isinstance(r, dict)]
                 if isinstance(p.get("queue"), dict):
                     nq = dict(p["queue"])
                     if isinstance(nq.get("items"), list):
@@ -1822,11 +2014,14 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     eff_acc = acc if acc is not None else U.access(who)
     own_projs = eff_acc.projects
     vis_hosts = eff_acc.hosts
+    who_low = who.name.lower()
     pools_out = []
     for p in snap_pool.get("pools") or []:
         if not isinstance(p, dict) or p.get("id") not in allowed_ids:
             continue
-        np = {k: v for k, v in p.items() if k != "members"}
+        np = {k: v for k, v in p.items() if k not in ("members", "user_stats")}
+        if "user_stats" in p:
+            np["my_stat"] = _derive_my_stat(p, who_low)
         if isinstance(p.get("queue"), dict):
             nq = dict(p["queue"])
             if isinstance(nq.get("items"), list):
