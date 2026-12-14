@@ -1,4 +1,5 @@
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
+const isAdminView = () => !LIVE || !!ME?.admin;    // 当前视角是否为管理员（离线静态快照按管理员视角展示）
 const g1 = x => x == null ? "—" : (+x).toFixed(1);
 const mb2g = x => x == null ? "—" : (x / 1024).toFixed(1);
 // 任务用量（核、GiB）：大于 0 但不到 0.1 的写「<0.1」，不写成「0.0」让人读成没在用（#695）；返回纯文字，拼进 HTML 时过 esc
@@ -497,12 +498,15 @@ function side(r, nm = navModel(r)) {
   s += `<div class="sfoot">${me ? item(me) : ""}${item(helpItem)}</div>`;
   return s;
 }
-// 窄屏可编辑底栏（#448、#766）：4 个常规主按钮 + 1 个稍窄「更多」；支持「项目」单项目直达/浮层（含 0 项目与 + 新项目）、「编辑底栏」与长按底栏进入编辑态，按角色/账号键存 ST
+// 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义（TABBAR_VER=2 存量旧布局一次性切回新默认）、项目浮层与长按编辑
 let MORE = false, MORE_EDIT = false, MORE_ERR = "", MORE_HOSTS_ALL = false, PROJ_POP = false;
-const TABBAR_MAX = 4, MORE_HOST_LIMIT = 4;
+const TABBAR_MAX = 4, MORE_HOST_LIMIT = 4, TABBAR_VER = 2;
 const tabbarKey = () => `tabbar:${LIVE && ME ? `${ME.admin ? "admin" : "user"}:${ME.name}` : "static"}`;
-function tabbarDefaults() {
-  return ["home", "projects", "hosts", "me"];
+const saveTabbarIds = ids => ST.set(tabbarKey(), {v: TABBAR_VER, ids});
+function tabbarDefaults(byId = null) {
+  if (isAdminView()) return ["home", "projects", "hosts", "pool"];
+  if (byId && !byId.has("pool") && byId.has("hosts")) return ["home", "projects", "hosts"];
+  return ["home", "projects", "pool"];
 }
 function tabbarCatalog(r, nm = navModel(r)) {
   const {top, secs, me} = nm;
@@ -539,9 +543,15 @@ function tabbarCatalog(r, nm = navModel(r)) {
 }
 function tabbarSlots(r, nm = navModel(r)) {
   const cat = tabbarCatalog(r, nm), byId = new Map(cat.map(x => [x.id, x]));
-  const saved = ST.get(tabbarKey(), null);
+  const k = tabbarKey(), raw = ST.get(k, null);
+  let saved = null;
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.v === TABBAR_VER && Array.isArray(raw.ids)) {
+    saved = raw.ids;
+  } else if (raw !== null) {
+    ST.del(k);
+  }
   let ids = Array.isArray(saved) ? saved.filter((id, i, arr) => typeof id === "string" && arr.indexOf(id) === i && byId.has(id)).slice(0, TABBAR_MAX) : [];
-  if (!ids.length) ids = tabbarDefaults().filter(id => byId.has(id)).slice(0, TABBAR_MAX);
+  if (!ids.length) ids = tabbarDefaults(byId).filter(id => byId.has(id)).slice(0, TABBAR_MAX);
   if (!ids.length && byId.has("home")) ids = ["home"];
   return {ids, items: ids.map(id => byId.get(id)), cat, byId};
 }
@@ -550,18 +560,18 @@ function tabbarEditAct(act, id) {
   MORE_ERR = "";
   if (act === "edit") { MORE = true; MORE_EDIT = true; PROJ_POP = false; return drawNav(r); }
   if (act === "done") { MORE_EDIT = false; return drawNav(r); }
-  if (act === "reset") { ST.set(tabbarKey(), null); return drawNav(r); }
+  if (act === "reset") { ST.del(tabbarKey()); return drawNav(r); }
   const cur = [...ids];
   if (act === "rm") {
     if (cur.length <= 1) { MORE_ERR = "底栏至少保留 1 项"; return drawNav(r); }
-    ST.set(tabbarKey(), cur.filter(x => x !== id));
+    saveTabbarIds(cur.filter(x => x !== id));
     return drawNav(r);
   }
   if (act === "left" || act === "right") {
     const i = cur.indexOf(id), j = i + (act === "left" ? -1 : 1);
     if (i >= 0 && j >= 0 && j < cur.length) {
       [cur[i], cur[j]] = [cur[j], cur[i]];
-      ST.set(tabbarKey(), cur);
+      saveTabbarIds(cur);
     }
     return drawNav(r);
   }
@@ -569,10 +579,10 @@ function tabbarEditAct(act, id) {
     if (!byId.has(id)) return;
     if (cur.includes(id)) {
       if (cur.length <= 1) { MORE_ERR = "底栏至少保留 1 项"; return drawNav(r); }
-      ST.set(tabbarKey(), cur.filter(x => x !== id));
+      saveTabbarIds(cur.filter(x => x !== id));
     } else {
       if (cur.length >= TABBAR_MAX) { MORE_ERR = `底栏最多放 ${TABBAR_MAX} 项，请先移出一项`; return drawNav(r); }
-      ST.set(tabbarKey(), [...cur, id]);
+      saveTabbarIds([...cur, id]);
     }
     return drawNav(r);
   }
@@ -644,15 +654,15 @@ function morePanel(r, nm = navModel(r)) {
   const quick = [], quickKeys = new Set();
   const qItem = x => `<a class="mq-item${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b><span class="sm mut">${esc(x.sub || "")}</span></span>${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}</a>`;
   const manageItems = secs.find(g => g.id === "manage")?.items || [];
-  // 右下「更多」顶部快捷网格优先放不在底栏的高频入口，并与底栏及下方分组自动去重（#775、#1111）
+  // 右下「更多」顶部快捷网格优先放不在底栏的高频入口，并与底栏及下方分组自动去重（#775、#1111、#1121）
   const quickCands = [
     top.find(x => x.k === "disk"),
     top.find(x => x.k === "pool"),
+    top.find(x => x.k === "hosts"),
+    me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
     manageItems.find(x => x.k === "people"),
     manageItems.find(x => x.k === "log"),
-    me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
     top.find(x => x.k === "home"),
-    top.find(x => x.k === "hosts"),
     {k: "help", href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"},
   ];
   for (const x of quickCands) {

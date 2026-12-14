@@ -29,7 +29,7 @@ module.exports = function register(ctx) {
     has(home, '<details class="dfold" data-fold="ephEnd" open>', "有中断任务的记录时折叠默认展开");
     has(home, "<b ", "规格名带悬停"); has(home, "L4 高内存"); has(home, "意外掉线"); has(home, "中断的任务：colab_lost_1");
     has(home, "任务完成并释放（--unassign）");
-    has(home, "L4 高内存（已关闭）", "最近完成的任务里，已关闭实例的主机列写规格");
+    has(run(C, 'home({hidden: []})'), "L4 高内存（已关闭）", "最近完成的任务里，已关闭实例的主机列写规格");
     for (const id of ["colab-l4-down", "colab-l4-rel"]) {
       ok(!run(C, `D.hosts.some(h => h.id === ${JSON.stringify(id)})`), `${id} 不应在 hosts 里`);
       ok(!home.includes(`href="#/host/${id}"`), `总览不应再链到已结束实例 ${id} 的主机页`);

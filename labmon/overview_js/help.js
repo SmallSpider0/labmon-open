@@ -1,6 +1,6 @@
 /* ---------- 问号微提示、按角色显示的使用说明、按需展开的图文导览 ---------- */
 // 单一真相源（docs/concepts.md 第 200 条），由 CI 校验零死 key / 零孤儿 key、路由有效及权限隔离。
-const helpIsAdmin = () => !LIVE || !!ME?.admin;
+const helpIsAdmin = () => isAdminView();
 
 // 新用户上手说法：首页「开始使用」、接入指引与帮助「快速开始」共用此对象。
 const ONBOARD = {
