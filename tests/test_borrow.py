@@ -1041,6 +1041,35 @@ class BorrowProcessTest(_BorrowFixture, LargeTest):
         B.check([e], down_since + 40, finish_fn=lambda hid, **k: (returned.append((hid, k)), "已归还")[1], ovr=self.ovr)
         self.assertEqual(returned, [(SID, {"gone": "stopped"})])
 
+    def test_borrow_request_return_blocks_recover_submit_and_allows_return(self):
+        """#1096：经真实 borrow.request_return 写入 borrow.json 归还标记后，run_recover 拒绝提交且 recover_defer_borrow_return 放行归还。"""
+        t0 = round(time.time())
+        clone = {"taskName": "BOB", "poolId": "p2", "cloneTaskRoleVOList": [
+            {"specificationId": "s", "cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15152}]}
+        ]}
+        (self.d / "hosts.toml").write_text(
+            '[fleet]\nplatform = "https://plat.example"\nplatform_user = "u"\nauto_recover = true\nkeepalive_cmd = "bash ka.sh"\n\n'
+            f'[[fleet.servers]]\nid = "{SID}"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "pool-pub"\n'
+        )
+        self.begin(until=t0 + 7200, projects="a1")
+        save_json(F.state_file("boot.json"), {SID: {"job_id": "j-bob", "clone": clone}})
+        self.assertTrue(FO.recover_defer_borrow_return(SID, t=t0 + 60, down_since=t0))
+        # 用真实上游 borrow.request_return 写入归还标记（绝不手写假文件路径）
+        B.request_return(SID, False, running=[{"name": "exp1"}], ovr=self.ovr)
+        self.assertTrue(B.is_returning(SID))
+        self.assertFalse(FO.recover_defer_borrow_return(SID, t=t0 + 60, down_since=t0))
+        # 候补/退避重试唤醒 run_recover 时，提交前准确拦截、绝不调用 cli.submit
+        cfg = F.conf()
+        save_json(F.state_file("op.json"), {"kind": "recover", "active": True, "ids": [SID], "servers": {SID: {}},
+                                            "steps": [{"name": n, "state": "wait", "note": None} for n in FO.steps_of("recover", cfg, [SID])]})
+        cli = mock.Mock()
+        with mock.patch.object(FO, "notify"), mock.patch.object(FO, "login", return_value=cli):
+            FO.run_recover(cfg, cli, [SID], pace=0, poll=0.01, t=t0 + 60, down_since=t0)
+        cli.submit.assert_not_called()
+        tr = FO.auto_recover_state()["tried"][SID]
+        self.assertIs(tr["submit_sent"], False)
+        self.assertIn("归还流程", tr["err"])
+
     def _assert_no_premature_return(self, e, t0, down_since):
         # 1) 还没核对平台：不归还
         msgs, _ = B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("没核对平台不该归还"), ovr=self.ovr)

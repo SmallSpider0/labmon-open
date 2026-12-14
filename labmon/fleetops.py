@@ -54,7 +54,7 @@ from .config import active_hosts, fmt_time, parse_time
 from .health import lease_end
 from .records import log_events
 from .service import log, notify
-from .state import load_json, save_json, snapshot, state_dir, write_atomic
+from .state import load_json, save_json, snapshot, write_atomic
 from .users import person_of
 from .util import now as board_now
 from .worker import osutil as _WOS
@@ -3095,8 +3095,8 @@ def _check_recover_borrow_still_valid(s: dict, now: float) -> None:
     bu = parse_time(s.get("borrow_until"))
     if bu is not None and now >= bu:
         raise P.PlatformError("借用已到约定归还时间，不再自动拉起；什么都没动")
-    bst = load_json(state_dir() / "overview" / "borrow.json", {}).get(s["id"])
-    if isinstance(bst, dict) and bst.get("returning"):
+    from . import borrow as B
+    if B.is_returning(s["id"]):
         raise P.PlatformError("借用机已进入归还流程，不再自动拉起；什么都没动")
 
 
@@ -4737,7 +4737,7 @@ def auto_recover_state() -> dict:
     return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}),
             "retry": dict(st.get("retry") or {}), "cooldown": dict(st.get("cooldown") or {}),
             "warned": dict(st.get("warned") or {}), "platform_fault": dict(st.get("platform_fault") or {}),
-            "wake": dict(st.get("wake") or {})}
+            "wake": dict(st.get("wake") or {}), "checked": dict(st.get("checked") or {})}
 
 
 def _is_submit_hard_tripped(rec: dict | None) -> bool:
@@ -4794,6 +4794,9 @@ def _reset_recover_gate(sid: str, *, clear_fault: bool = False, clear_unsubmitte
         changed = False
         if sid in (d.get("cooldown") or {}):
             d["cooldown"].pop(sid, None)
+            changed = True
+        if sid in (d.get("checked") or {}):
+            d["checked"].pop(sid, None)
             changed = True
         if clear_fault and sid in (d.get("platform_fault") or {}):
             d["platform_fault"].pop(sid, None)
@@ -5019,7 +5022,7 @@ def _clear_recover_host(sid: str) -> None:
         if isinstance(tr, dict) and (tr.get("ok") is not None or not active_sid):
             d["tried"].pop(sid, None)
             changed = True
-        for k in ("retry", "warned", "cooldown", "platform_fault", "wake"):
+        for k in ("retry", "warned", "cooldown", "platform_fault", "wake", "checked"):
             if sid in (d.get(k) or {}):
                 d[k].pop(sid, None)
                 changed = True
@@ -5083,16 +5086,23 @@ def _confirmed_down_since(info: tuple[bool, int, float | None], now: float, down
     return since if not online and fails >= 2 and since and now - since >= down_s else None
 
 
+def _mark_recover_checked(sid: str, now: float) -> None:
+    """持久化记录某台主机最近一次平台轻巡检时刻，供候选轮转防止多机饥饿（#1096）。"""
+    ts = round(now)
+    F.edit_state("auto_recover.json", lambda d: d.setdefault("checked", {}).__setitem__(sid, ts))
+
+
 def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, ar: dict,
                         boots: dict, now: float, down_s: float, auto_recover: bool,
                         cfg: dict | None = None) -> list[tuple[float, dict, bool, bool]]:
-    """清除已恢复主机的记录，按「唤醒 > 公用池故障/候补 > 专用池故障/候补 > 普通失联（公用优先）」与失联起点排序。"""
-    cands: list[tuple[tuple[int, float], float, dict, bool, bool]] = []
+    """清除已恢复主机的记录，按「上次检查时刻（未查优先防饥饿）> 唤醒/公用池故障/专用池故障/普通失联 > 失联起点」排序。"""
+    checked = ar.get("checked") or {}
+    cands: list[tuple[tuple[float, int, float], float, dict, bool, bool]] = []
     for s in slots:
         sid = s["id"]
         info = _host_down_info(s, hosts_by_id, fleet_sts)
         if info[0]:
-            if any(sid in ar[k] for k in ("tried", "retry", "warned", "cooldown", "platform_fault", "wake")):
+            if any(sid in ar[k] for k in ("tried", "retry", "warned", "cooldown", "platform_fault", "wake", "checked")):
                 _clear_recover_host(sid)
             continue
         since = _confirmed_down_since(info, now, down_s)
@@ -5123,7 +5133,8 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
             tier = 3
         else:
             tier = 4
-        cands.append(((tier, since), since, s, restart_enabled, is_fault))
+        last_checked = float(checked[sid]) if sid in checked else -1.0
+        cands.append(((last_checked, tier, since), since, s, restart_enabled, is_fault))
     cands.sort(key=lambda x: x[0])
     return [(since, s, restart_enabled, is_fault) for _, since, s, restart_enabled, is_fault in cands]
 
@@ -5135,15 +5146,21 @@ def _can_auto_restart(s: dict, boots: dict) -> bool:
 
 def recover_defer_borrow_return(sid: str, *, cfg: dict | None = None, t: float | None = None,
                                 down_since: float | None = None, boots: dict | None = None,
-                                ar: dict | None = None, cutoff_at: float | None = None) -> bool:
+                                ar: dict | None = None, cutoff_at: float | None = None,
+                                returning: bool | None = None) -> bool:
     """借用机因掉线且平台确认停机准备自动归还前的唯一保护判定（borrow.check 消费，#1096）：
-    当服务器处于借用中、全局开启 auto_recover、未被 skip_recover 豁免、存在有效克隆配置、
+    当服务器处于借用中、未进入归还流程、全局开启 auto_recover、未被 skip_recover 豁免、存在有效克隆配置、
     未到借用截止且本次失联尚未硬熔断/放弃（含处于提交前退避或公用池满卡候补期间）时返回 True。"""
     cfg = cfg if cfg is not None else F.conf()
     if not cfg or not cfg.get("auto_recover"):
         return False
     s = next((x for x in (cfg.get("servers") or []) if str(x.get("id")) == str(sid)), None)
     if s is None or not F.borrowed(s):
+        return False
+    if returning is None:
+        from . import borrow as B
+        returning = B.is_returning(sid)
+    if returning:
         return False
     if t is not None:
         if cutoff_at is not None and t >= cutoff_at:
@@ -5333,9 +5350,11 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 break
             except (P.PlatformError, OSError) as x:
                 err = str(x)
+                _mark_recover_checked(sid, now)
                 _cool_recover(sid, now, RECOVER_ERR_COOL_S, f"平台查询失败：{err}")
                 log(f"平台故障核对 {sid} 查询失败：{err}")
                 break
+        _mark_recover_checked(sid, now)
         if sid in ar["wake"]:
             _clear_recover_wake(sid)
         if fault_confirmed or (not truncated and has_active):
