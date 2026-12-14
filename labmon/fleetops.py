@@ -40,7 +40,7 @@ import time
 import urllib.error
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
 from . import config as C
 from . import deploy as DP
@@ -6848,8 +6848,8 @@ def _try_grab_before_recover(
 def _grab_tier_local_check(
     cfg: dict, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
     tier: int, item: dict[str, str], *, now: float, boots: dict,
-    pool_cool: dict[str, Any], q_usage: dict[str, Any], res_pair: tuple[int, int],
-) -> tuple[object | None, str | None, bool]:
+    pool_cool: dict[str, Any], q_usage: Mapping[str, Any], res_pair: tuple[int, int],
+) -> tuple[str | int | None, str | None, bool]:
     """单档纯本地（零网络）前置校验（候选池预算分配与逐档探测共用唯一实现）：
     通过返回 (pid, None, False)；未通过返回 (None, reason, effective_probed)。"""
     need_gpus = int(task.get("gpus") or 1)
@@ -6888,7 +6888,7 @@ def _grab_tier_local_check(
 def _grab_select_probe_pools(
     cfg: dict, rows: list[dict], tasks: list[dict[str, Any]], st: dict[str, Any],
     *, now: float, boots: dict, pool_cool: dict[str, Any],
-    q_usage: dict[str, Any], res_pair: tuple[int, int],
+    q_usage: Mapping[str, Any], res_pair: tuple[int, int],
     pool_probed_at: dict[str, Any], max_specs_probes: int,
 ) -> set[str]:
     """按池最近精查时间戳（LRU）分配本轮最多 max_specs_probes 个 specs() 精查池配额：
@@ -6918,7 +6918,7 @@ def _grab_select_probe_pools(
 
 
 def _grab_fetch_pool_specs(
-    cli: P.Client, tpool: str, pid: object, rows: list[dict], *,
+    cli: P.Client, tpool: str, pid: str | int | None, rows: list[dict], *,
     now: float, next_at: int | None,
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
@@ -6956,7 +6956,7 @@ def _grab_fetch_pool_specs(
 
 def _grab_recheck_skipped_tiers(
     cli: P.Client, rows: list[dict], need_gpus: int,
-    skipped_tiers: list[tuple[int, str, str | None, object]], *,
+    skipped_tiers: list[tuple[int, str, str | None, str | int | None]], *,
     now: float, next_at: int | None,
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
@@ -6992,12 +6992,12 @@ def _grab_recheck_skipped_tiers(
 def _grab_probe_task_tiers(
     cfg: dict, cli: P.Client, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
     *, now: float, next_at: int | None, boots: dict, pool_cool: dict[str, Any],
-    q_usage: dict[str, Any], res_pair: tuple[int, int],
+    q_usage: Mapping[str, Any], res_pair: tuple[int, int],
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     human_fn: Callable[[], None], max_specs_probes: int = FG.MAX_SPECS_PROBES_PER_TICK,
     allowed_pools: set[str] | None = None, pool_probed_at: dict[str, Any] | None = None,
-    skipped_out: list[tuple[int, str, str | None, object]] | None = None,
+    skipped_out: list[tuple[int, str, str | None, str | int | None]] | None = None,
     tier_reasons_out: dict[int, str] | None = None,
 ) -> tuple[tuple[str, str, int, list[dict]] | None, list[str], str | None, bool, bool]:
     """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，平时严守单轮 LRU 池预算，拟命中低档前先复核被预算跳过的更优档位）。
@@ -7006,7 +7006,7 @@ def _grab_probe_task_tiers(
     tier_reasons: dict[int, str] = {}
     spec_err: str | None = None
     effective_probed = False
-    budget_skipped: list[tuple[int, str, str | None, object]] = []
+    budget_skipped: list[tuple[int, str, str | None, str | int | None]] = []
 
     for tier, item in enumerate(FG.task_targets(task), 1):
         tpool = item["pool"]
@@ -7117,11 +7117,11 @@ def _grab_pick_from_pools(
     selected_specs_list: list[dict] | None = None
     had_spec_err = False
     auth_lost_any = False
-    budget_skipped_tasks: list[tuple[dict[str, Any], list[tuple[int, str, str | None, object]]]] = []
+    budget_skipped_tasks: list[tuple[dict[str, Any], list[tuple[int, str, str | None, str | int | None]]]] = []
     task_outcomes: dict[str, dict[str, Any]] = {}
 
     for task in eligible_tasks:
-        task_skipped: list[tuple[int, str, str | None, object]] = []
+        task_skipped: list[tuple[int, str, str | None, str | int | None]] = []
         tier_reasons: dict[int, str] = {}
         matched, _, spec_err, effective_probed, auth_lost = _grab_probe_task_tiers(
             cfg, cli, rows, task, st, now=now, next_at=next_at, boots=boots,

@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import random
 import secrets
-from collections.abc import Container
+from collections.abc import Container, Mapping
 from typing import Any, Callable
 
 from . import caps as CAP
@@ -627,11 +627,11 @@ def quota_preview_for_pool(
     source_pool: str | None,
     gpus: int,
     state: dict[str, Any],
-    q: dict[str, Any] | None = None,
+    q: Mapping[str, Any] | None = None,
     reserved_pair: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """按单个目标池类别独立核算净增配额（同池类别迁移扣旧，跨类别绝不扣旧；预览与巡检共用唯一实现）。"""
-    usage = FB.quota_usage(cfg) if q is None else q
+    usage: Mapping[str, Any] = FB.quota_usage(cfg) if q is None else q
     tgt_priv = FB.is_private(cfg, pool)
     used = usage["private"] if tgt_priv else usage["public"]
     lim = usage["private_max"] if tgt_priv else usage["public_max"]
@@ -671,7 +671,7 @@ def _check_single_target_preview(
     st: dict[str, Any],
     *,
     checked_at: float | None,
-    q: dict[str, Any],
+    q: Mapping[str, Any],
     reserved_pair: tuple[int, int],
 ) -> dict[str, Any]:
     """生成 preview_task 单档预检对象 target_checks[i]。"""
