@@ -76,9 +76,12 @@ class PoolTimelineTest(UnitBase, SmallTest):
         for ids in (("a",), ("a", "b")):
             hs = self.entries([row("secret", 10), row("cpu", 5, ngpu=0, vram=0)], ids)
             occ = O.occupancy(hs, [], T)
-            self.assertEqual([x["n"] for x in occ["pool:a100"]], ["secret"])
-            cpu = next(x for x in hs[0]["status"]["plan"]["lanes"][0]["jobs"] if x["name"] == "cpu")
-            self.assertEqual([(hid, r["g"]) for hid in ids for r in occ[hid] if r["pool_plan"]], [(cpu["host"], [])])
+            self.assertNotIn("pool:a100", occ)
+            jobs = {x["name"]: x for x in hs[0]["status"]["plan"]["lanes"][0]["jobs"]}
+            self.assertEqual(jobs["secret"]["gpus"], [0])
+            self.assertEqual(jobs["cpu"]["gpus"], [])
+            placed = {(hid, r["n"], tuple(r["g"])) for hid in ids for r in occ[hid] if r.get("pool_plan")}
+            self.assertEqual(placed, {(jobs["secret"]["host"], "secret", (0,)), (jobs["cpu"]["host"], "cpu", ())})
 
     def test_slots_and_missing_target(self):
         from labmon import overview as O
@@ -97,7 +100,7 @@ class PoolTimelineTest(UnitBase, SmallTest):
         from labmon import overview as O
         hs = self.entries([row("placed", 10), row("unknown", 10)], ("a",))
         jobs = hs[0]["status"]["plan"]["lanes"][0]["jobs"]
-        jobs[0]["gpus"] = [0]
+        jobs[1]["gpus"] = []
         jobs[1].pop("gpu_n")
         occ = O.occupancy(hs, [], T)
         self.assertEqual([(r["n"], r["g"]) for r in occ["a"]], [("placed", [0])])
@@ -117,9 +120,79 @@ class PoolTimelineTest(UnitBase, SmallTest):
         hs = self.entries([row("seed", 10)])
         lane = hs[0]["status"]["plan"]["lanes"][0]
         seed = lane["jobs"][0]
-        lane["jobs"] = [dict(seed, name=f"job_{i}", t0=T+i, t1=T+i+600) for i in reversed(range(3000))]
+        lane["jobs"] = [dict(seed, name=f"job_{i}", t0=T + i, t1=T + i + 600) for i in reversed(range(3000))]
         occ = O.occupancy(hs, [], T)
-        self.assertEqual([r["n"] for r in occ["pool:a100"]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+        self.assertEqual([r["n"] for r in occ[seed["host"]]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+        for j in lane["jobs"]:
+            j["gpus"] = []
+        occ_fb = O.occupancy(hs, [], T)
+        self.assertEqual([r["n"] for r in occ_fb["pool:a100"]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+
+    def test_des_multi_gpu_cpu_and_cross_host_card_index(self):
+        # 推演机 a 仅 1 卡，目标机 b 有 3 卡（卡 0 忙，卡 1/2 空）：单卡/多卡/纯 CPU/占位任务输出目标机物理卡号且不污染推演机 a
+        from labmon import overview as O
+        views = {"a": view((60, 40), cpu=8), "b": view((60, 40), (0, 40), (0, 40), cpu=8)}
+        jobs_in = [row("two_g", 20, ngpu=2, vram=30.0), row("one_g", 15, ngpu=1, vram=30.0),
+                   row("pure_cpu", 10, ngpu=0, vram=0.0), row("hold_slot", 10, hold=True)]
+        spec = {"key": "q", "project": "private", "par": 4, "since": T, "run": [], "hosts": ["a", "b"], "jobs": jobs_in}
+        out, stuck = self.m.backlog_sched(T, [spec], views)
+        self.assertEqual(stuck, {})
+        self.w.info = {"gpus": [{"i": 0, "uuid": "card-a0"}]}
+        local_run = [{"key": "loc", "name": "local_r", "t0": T - 60, "t1": T + 300, "gpus": ["card-a0"]}]
+        info = {"q": {"project": "private", "shared": "a100", "root": "/p", "queue": "s.txt", "kind": "queue"},
+                "loc": {"project": "private", "root": "/p", "queue": "l.txt", "kind": "queue"}}
+        lanes = self.w.plan_lanes(local_run, out, stuck, info, {})
+        by_n = {j["name"]: j for ln in lanes if ln.get("shared") for j in ln["jobs"]}
+        loc_j = next(j for ln in lanes if not ln.get("shared") for j in ln["jobs"])
+        self.assertEqual(loc_j["gpus"], [0])
+        self.assertEqual((by_n["two_g"]["host"], by_n["two_g"]["gpus"]), ("b", [1, 2]))
+        self.assertEqual((by_n["one_g"]["host"], by_n["one_g"]["gpus"]), ("b", [1]))
+        self.assertEqual(by_n["pure_cpu"]["gpus"], [])
+        self.assertEqual(by_n["hold_slot"]["gpus"], [])
+        host_infos = {"a": {"gpus": [{"i": 0, "uuid": "card-a0"}]},
+                      "b": {"gpus": [{"i": i, "uuid": f"card-b{i}"} for i in range(3)]}}
+        entries = []
+        for hid in ("a", "b"):
+            h = {"id": hid, "ssh": "node", "worker_home": "/data/lab/labmon"}
+            st = {"t": T, "info": host_infos[hid], "shared_pools": ["a100"], "running": [], "external": [], "waiting": [],
+                  "shared_lists": [{"pool": "a100", "fc": hid == "a", "root": "/p", "jobs": "s.txt"}],
+                  "plan": {"t": T, "lanes": lanes if hid == "a" else []}}
+            e = O._host_entry(h, {"status": st, "clock": T}, None, False, None, self.d, T, pool_map={})
+            O._annotate(e, h, [], {}, {}, T)
+            entries.append(e)
+        occ = O.occupancy(entries, [], T)
+        self.assertNotIn("pool:a100", occ)
+        self.assertEqual({(r["n"], tuple(r["g"])) for r in occ["b"] if r.get("pool_plan")},
+                         {("two_g", (1, 2)), ("one_g", (1,))} | ({("pure_cpu", ())} if by_n["pure_cpu"]["host"] == "b" else set()))
+        self.assertFalse(any(r["n"] in ("two_g", "one_g", "hold_slot") for r in occ["a"]))
+
+    def test_fluid_pool_backlog_emits_physical_gpus_to_occupancy(self):
+        # 流体推演（含已完成 di 与 cut 里程碑交接 bi）输出目标机真实物理卡号，经 occupancy 全部直落目标机物理卡行
+        from labmon import overview as O
+        views = {"a": view((0, 40), (0, 40), cpu=8), "b": view((0, 40), (0, 40), (0, 40), cpu=8, cut=(300, True))}
+        jobs_in = [row(f"f{i}", 15.0, ngpu=1, vram=30.0) for i in range(360)]
+        spec = {"key": "qf", "project": "private", "par": 12, "since": T, "run": [], "hosts": ["a", "b"], "jobs": jobs_in}
+        out, stuck = self.m.backlog_sched(T, [spec], views)
+        self.assertEqual((stuck, len(out)), ({}, 360))
+        self.assertTrue(all(len(e["gpus"]) == 1 and type(e["gpus"][0]) is int for e in out))
+        self.assertTrue(any(e["host"] == "b" and e["gpus"] == [2] for e in out))
+        self.w.info = {"gpus": [{"i": i, "uuid": f"a-{i}"} for i in range(2)]}
+        info = {"qf": {"project": "private", "shared": "a100", "root": "/p", "queue": "f.txt", "kind": "queue"}}
+        lanes = self.w.plan_lanes([], out, stuck, info, {})
+        self.assertTrue(all(len(j["gpus"]) == 1 and type(j["gpus"][0]) is int for j in lanes[0]["jobs"]))
+        host_infos = {"a": self.w.info, "b": {"gpus": [{"i": i, "uuid": f"b-{i}"} for i in range(3)]}}
+        entries = []
+        for hid in ("a", "b"):
+            h = {"id": hid, "ssh": "node", "worker_home": "/data/lab/labmon"}
+            st = {"t": T, "info": host_infos[hid], "shared_pools": ["a100"], "running": [], "external": [], "waiting": [],
+                  "shared_lists": [{"pool": "a100", "fc": hid == "a", "root": "/p", "jobs": "f.txt"}],
+                  "plan": {"t": T, "lanes": lanes if hid == "a" else []}}
+            e = O._host_entry(h, {"status": st, "clock": T}, None, False, None, self.d, T, pool_map={})
+            O._annotate(e, h, [], {}, {}, T)
+            entries.append(e)
+        occ = O.occupancy(entries, [], T)
+        self.assertNotIn("pool:a100", occ)
+        self.assertTrue(any(r.get("pool_plan") and r["g"] == [2] for r in occ["b"]))
 
     def test_no_eta_preserves_stuck(self):
         from labmon import overview as O
@@ -3007,7 +3080,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         reqs = [mk_r(qp, "p1", 30.0), mk_r(qd, "d1", 15.0, ["pa/p1"]), mk_r(qs, "s1", 30.0)]
         w.forecast([qp, qd, qs], reqs, {}, now, w.policy())
         jobs = {j["name"]: (round((j["t0"] - now) / 60), round((j["t1"] - now) / 60), j["gpus"]) for ln in w.plan["lanes"] for j in ln["jobs"]}
-        self.assertEqual((jobs["s1"], jobs["p1"], jobs["d1"]), ((0, 30, []), (30, 60, [0]), (60, 75, [0])))
+        self.assertEqual((jobs["s1"], jobs["p1"], jobs["d1"]), ((0, 30, [0]), (30, 60, [0]), (60, 75, [0])))
         self.assertEqual(round((w.ends[("pa", "p1")] - now) / 60), 60)
         # 叠加外部占卡回归：保守重推 _calc_eta_hi 同步回写私有车道 eta_hi（严格晚于基准）
         w.info["gpus"][0].update(used=38000.0, free=10000.0)

@@ -2320,7 +2320,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
 
 
 def _pool_occupancy(out, hosts, pools, names, include_cpu):
-    """共享推演只投影一次。当前 worker 给卡数但不报卡号，不能把空 gpus 当作纯 CPU。"""
+    """共享推演按池只投影一次：目标主机与物理卡号均有效（或纯 CPU）时直接落到目标机行，缺目标或卡号缺失/无效时兜底进池待领行（空 gpus 且非零卡数不当纯 CPU）。"""
     by_host = {h["id"]: h for h in hosts}
     cards = {hid: {g["i"] for g in ((h.get("status") or {}).get("info") or {}).get("gpus") or []}
              for hid, h in by_host.items()}
