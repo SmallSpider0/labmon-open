@@ -2897,8 +2897,11 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
 }
 
 function registerFleetGrab(ctx) {
-  const {ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
+  const {fs, path, ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
   ta("overview", "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）", async () => {
+    // 0. 宽屏/窄屏向导下拉框与输入框占满列宽样式契约（防继承全局 .fld-in 120px 过窄折行）
+    const ovCss = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCss, ".grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;", "向导下拉框与输入框必须铺满列宽防 120px 折行");
     const SG = JSON.parse(JSON.stringify(J("overview_grab.json")));
     const calls = [];
     const gv = SG.fleet.ops.grab_view;
@@ -2969,16 +2972,29 @@ function registerFleetGrab(ctx) {
     await run(A, 'grabAct("resolve", {id: "g_clean1", action: "retry_stop_old", rev: "5"})');
     ok(calls.some(([u, m, b]) => u === "fleet/grab/resolve" && m === "POST" && b?.id === "g_clean1" && b?.action === "retry_stop_old"), "应调用 POST /fleet/grab/resolve");
 
-    // 5. 创建向导（跨池迁移 + 优先级 0 + 强停默认关闭 + 幂等 request_id）
+    // 5. 创建向导（跨池迁移 + 优先级 0 + 强停默认关闭 + 模式切换保留源机 + 幂等 request_id）
     const wDrw = drw(A, "#/hosts/scm/grab/srv%3Asrv-g");
     clean(wDrw, "#1098 跨池迁移创建向导");
     has(wDrw, "允许强停这台机上正在跑的实验（已沟通 / 自用）");
     ok(run(A, "GWIZ.force_ack === false"), "强停授权勾选框默认必须关闭");
+    run(A, 'grabAct("wiz-mode", {mode: "open"}); grabAct("wiz-mode", {mode: "migrate"});');
+    ok(run(A, 'GWIZ.mode === "migrate" && GWIZ.sid === "srv-g"'), "跨池迁移 → 空位补开 → 跨池迁移切换必须保留已选源机 srv-g");
     run(A, 'GWIZ.priority = 0; GWIZ.target_pool = "pool-public"; render(false)');
     has(el(A, "drwp").innerHTML, 'value="0"', "优先级输入框应保留 0");
     await run(A, 'grabAct("wiz-submit")');
     const crCall = calls.find(([u]) => u === "fleet/grab/create");
     ok(!!crCall && crCall[2].priority === 0 && crCall[2].mode === "migrate" && crCall[2].sid === "srv-g" && /^req_/.test(crCall[2].request_id), "创建请求应严格保留 priority=0 并携带幂等 request_id");
+
+    // 5b. 离线预览态（!LIVE 或静态预览服务返回 HTTP 501）跳过实时预检，不报红字 HTTP 501
+    const PV501 = mkCtx(ovSrc, SG, {hash: "#/hosts/scm/grab/srv%3Asrv-g", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+      if (String(u).includes("fleet/grab.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({})};
+    }});
+    drw(PV501, "#/hosts/scm/grab/srv%3Asrv-g");
+    await new Promise(r => setTimeout(r, 0));
+    const pv501Html = el(PV501, "drwp").innerHTML;
+    has(pv501Html, "离线预览模式跳过实时预检", "静态预览 HTTP 501 应显示温和离线预览提示");
+    ok(!pv501Html.includes("HTTP 501"), "静态预览不得弹出红字 HTTP 501");
 
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};

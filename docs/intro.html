@@ -1770,17 +1770,17 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：随机 1 到 5 分钟共享一次池查询、核实单规格足卡零排队与净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、结果未明或停旧失败立即硬熔断交人工核对与善后">
           <defs><marker id="a20" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
           <text class="m" x="20" y="22">跨池先开后停主流程（无待抢任务时零巡检、零平台请求）</text>
-          <rect class="node-p" x="20" y="38" width="128" height="72" rx="6"/>
-          <text class="t" x="32" y="62">共享轻巡检</text><text class="s" x="32" y="82">随机 1–5 分钟</text><text class="s" x="32" y="98">按优先级串行</text>
-          <rect class="node-p" x="168" y="38" width="132" height="72" rx="6"/>
-          <text class="t" x="180" y="62">严格准入核对</text><text class="s" x="180" y="82">单规格足卡零排队</text><text class="s" x="180" y="98">同类别净配额</text>
-          <rect class="node-r" x="320" y="38" width="132" height="72" rx="6"/>
-          <text class="t" x="332" y="62">先开新机验证</text><text class="s" x="332" y="82">提交前落盘防重</text><text class="s" x="332" y="98">SSH、登记、保活就绪</text>
-          <rect class="node-p" x="472" y="38" width="132" height="72" rx="6"/>
-          <text class="t" x="484" y="62">复核再停旧机</text><text class="s" x="484" y="82">默认不打断实验</text><text class="s" x="484" y="98">停旧确认后退役</text>
-          <rect class="node-k" x="624" y="38" width="116" height="72" rx="6"/>
-          <text class="t" x="636" y="62">一次性完成</text><text class="s" x="636" y="82">推新机连接信息</text><text class="s" x="636" y="98">自动移出队列</text>
-          <path class="edge" d="M148,74 H166" marker-end="url(#a20)"/><path class="edge" d="M300,74 H318" marker-end="url(#a20)"/><path class="edge" d="M452,74 H470" marker-end="url(#a20)"/><path class="edge" d="M604,74 H622" marker-end="url(#a20)"/>
+          <rect class="node-p" x="20" y="38" width="124" height="72" rx="6"/>
+          <text class="t" x="30" y="62">共享轻巡检</text><text class="s" x="30" y="82">随机 1–5 分钟</text><text class="s" x="30" y="98">按优先级串行</text>
+          <rect class="node-p" x="158" y="38" width="136" height="72" rx="6"/>
+          <text class="t" x="168" y="62">严格准入核对</text><text class="s" x="168" y="82">单规格足卡零排队</text><text class="s" x="168" y="98">同类别净配额</text>
+          <rect class="node-r" x="308" y="38" width="148" height="72" rx="6"/>
+          <text class="t" x="318" y="62">先开新机验证</text><text class="s" x="318" y="82">提交前落盘防重</text><text class="s" x="318" y="98">SSH、登记、保活</text>
+          <rect class="node-p" x="470" y="38" width="136" height="72" rx="6"/>
+          <text class="t" x="480" y="62">复核再停旧机</text><text class="s" x="480" y="82">默认不打断实验</text><text class="s" x="480" y="98">停旧确认后退役</text>
+          <rect class="node-k" x="620" y="38" width="120" height="72" rx="6"/>
+          <text class="t" x="630" y="62">一次性完成</text><text class="s" x="630" y="82">推新机连接信息</text><text class="s" x="630" y="98">自动移出队列</text>
+          <path class="edge" d="M144,74 H156" marker-end="url(#a20)"/><path class="edge" d="M294,74 H306" marker-end="url(#a20)"/><path class="edge" d="M456,74 H468" marker-end="url(#a20)"/><path class="edge" d="M606,74 H618" marker-end="url(#a20)"/>
           <rect class="shade-b" x="20" y="132" width="720" height="72" rx="6"/>
           <text class="lbl-b" x="34" y="156">异常硬熔断与善后边界</text>
           <text class="s" x="34" y="177">提交结果未明或新机未就绪：转「待核对」，绝不自动重提，由「核对恢复」只读核实平台作业后再决定。</text>

@@ -234,7 +234,11 @@ function grabLeave() {
 async function grabPost(act, body) {
   const r = await postJSON(`fleet/grab/${act}`, body || {});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+  if (!r.ok) {
+    const err = new Error(j.error || "HTTP " + r.status);
+    err.status = r.status;
+    throw err;
+  }
   return j;
 }
 
@@ -378,7 +382,7 @@ function grabInitWizard(opts = {}) {
   const src = sid ? srvById(sid) : null;
   const pools = grabKnownPools();
   let targetPool = opts.target_pool || "";
-  if (!targetPool) {
+  if (!targetPool || (mode === "migrate" && src && targetPool === src.pool)) {
     const pick = pools.find(([p]) => mode !== "migrate" || !src || p !== src.pool);
     targetPool = pick ? pick[0] : "";
   }
@@ -401,6 +405,7 @@ function grabInitWizard(opts = {}) {
     pv: null,
     pvBusy: false,
     pvErr: null,
+    pvOffline: !LIVE,
     busy: false,
     err: null,
   };
@@ -459,15 +464,20 @@ function grabWizValidate() {
 
 async function grabRunPreview() {
   const W = GWIZ;
-  if (!W || !LIVE || !canOps()) return;
-  if (grabWizValidate()) { W.pv = null; W.pvErr = null; W.pvBusy = false; return; }
+  if (!W || !canOps()) return;
+  if (!LIVE) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = true; return; }
+  if (grabWizValidate()) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = false; return; }
   const seq = ++GRAB_PV_SEQ;
-  W.pvBusy = true; W.pvErr = null; render(false);
+  W.pvBusy = true; W.pvErr = null; W.pvOffline = false; render(false);
   try {
     const j = await grabPost("preview", grabWizPayload(false));
-    if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pv = j; W.pvErr = null; }
+    if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pv = j; W.pvErr = null; W.pvOffline = false; }
   } catch (e) {
-    if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pv = null; W.pvErr = e.message || String(e); }
+    if (seq === GRAB_PV_SEQ && GWIZ === W) {
+      W.pv = null;
+      if (e?.status === 501) { W.pvErr = null; W.pvOffline = true; }
+      else { W.pvErr = e.message || String(e); W.pvOffline = false; }
+    }
   }
   if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pvBusy = false; render(false); }
 }
@@ -493,7 +503,12 @@ async function grabAct(act, d = {}) {
   if (act === "wiz-cancel") { GWIZ = null; return render(false); }
   if (act === "wiz-mode") {
     if (!GWIZ || !canOps()) return;
-    grabInitWizard({mode: d.mode === "open" ? "open" : "migrate", target_pool: GWIZ.target_pool});
+    grabInitWizard({
+      mode: d.mode === "open" ? "open" : "migrate",
+      sid: GWIZ.sid || "",
+      holder: GWIZ.holder || "",
+      target_pool: GWIZ.target_pool,
+    });
     return render(false);
   }
   if (act === "wiz-wait") {
@@ -767,6 +782,8 @@ function grabWizardHtml() {
   let pvHtml = "";
   if (W.pvBusy) {
     pvHtml = `<div class="sm mut" style="margin-top:8px">正在本地预览配额、模板与风险…</div>`;
+  } else if (!LIVE || W.pvOffline) {
+    pvHtml = `<div class="sm mut" style="margin-top:8px">离线预览模式跳过实时预检（生产看板将实时核对模板与净配额）</div>`;
   } else if (W.pvErr) {
     pvHtml = `<div class="rn-err" style="margin-top:8px">${esc(W.pvErr)}</div>`;
   } else if (W.pv) {
