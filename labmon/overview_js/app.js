@@ -146,7 +146,7 @@ function render(how) {
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
   if (!how && selecting()) {
     PENDING = true;
-    if (DKEY === "auto:") { gdSyncSave(); autoSyncSave(); }
+    if (DKEY === "auto:") autoSyncSave();
     if (DKEY?.startsWith("grab:")) grabSyncCfgUi();
     return;
   }
@@ -359,7 +359,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (o) o[f[1]] = e.target.value;
-  if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; gdSyncSave(); }
+  if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; autoSyncSave(); }
   if (e.target.dataset?.acnum && canOps()) { autoEnsureDraft(); ACFG.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
   if (e.target.dataset?.grabCfg || e.target.dataset?.gw || id === "grab-prio-in") grabInput(e.target, "input");
   if (e.target.classList?.contains("when-in")) whenInput(e.target);

@@ -1950,8 +1950,9 @@ body.more-open { overflow: hidden; }
   .alerts { padding: 6px 9px; margin-bottom: 8px; font-size: 12px; line-height: 1.4; }
   .cols { grid-template-columns: minmax(0, 1fr); gap: 9px; }
   .pg-row, .pform { grid-template-columns: minmax(0, 1fr); }
-  .bar-top .ftabs, .bar-top .lgtabs { order: 9; flex-basis: 100%; margin: 0 -12px -8px; padding: 0 4px; -webkit-overflow-scrolling: touch; }
-  .bar-top .ftab { padding: 7px 12px; }
+  .bar-top .ftabs, .bar-top .lgtabs { order: 9; flex-basis: 100%; margin: 0 -12px -8px; padding: 0 6px; gap: 0; -webkit-overflow-scrolling: touch; }
+  .bar-top .ftab { padding: 7px 8px; gap: 4px; font-size: 13px; }
+  .bar-top .ftab .ct { padding: 0 5px; font-size: 10.5px; }
   .account-top .ftabs { margin-inline: 0; padding-inline: 0; }
   .account-top .ftab { padding-inline: 8px; }
   .wz-q .sm { display: block; margin: 2px 0 0; }

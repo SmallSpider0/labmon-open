@@ -772,6 +772,7 @@ function tipBind(o = {}) {
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
     const t = e.target.closest?.("[data-tip]");
+    if (t && (t.getAttribute?.("aria-expanded") === "true" || t.closest?.('[aria-expanded="true"]'))) return hideTip();
     t ? showTip(e, t.dataset.tip, t) : hideTip();
   };
   document.addEventListener("mousemove", e => {
@@ -787,11 +788,11 @@ function tipBind(o = {}) {
   document.addEventListener("keydown", e => { if (e.key === "Escape" && TIP.style.display === "block") hideTip(); });
   document.addEventListener("click", e => {
     if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return;
+    const target = /** @type {Element} */ (e.target);
     if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) {
-      if (TIPS.pin) hideTip();
+      if (TIPS.pin || target.closest?.("[data-popmenu], [data-fop], [data-drw], [data-help], button, a")) hideTip();
       return;
     }
-    const target = /** @type {Element} */ (e.target);
     if (target.closest?.("[data-kpi], button, a")) return hideTip();
     const t = /** @type {HTMLElement} */ (target.closest?.("[data-tip]"));
     if (!t) return hideTip();

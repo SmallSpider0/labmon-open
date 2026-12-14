@@ -2978,8 +2978,9 @@ function registerFleetGrab(ctx) {
     const dWait = run(A, '(() => { POP = {k: "menu:srv-more", id: "srv-d"}; const s = srvDrawer("srv-d"); POP = null; return s; })()');
     has(dWait, "查看抢卡任务"); has(dWait, "查看任务 g_wait0");
     drw(A, "#/hosts/scm/srv/srv-b");
-    const dBor = run(A, '(() => { POP = {k: "menu:srv-more", id: "srv-b"}; const s = srvDrawer("srv-b"); POP = null; return s; })()');
-    ok(/disabled[^>]*title="借用中暂不支持跨池自动抢卡/.test(dBor) || dBor.includes("借用中暂不支持跨池自动抢卡"), "借用中源机应禁用并说明原因");
+    const borItem = run(A, 'grabSrvMenuItem(srvById("srv-b"))');
+    ok(borItem?.disabled === true && String(borItem?.tip || "").includes("借用中暂不支持跨池自动抢卡"), "借用中源机应禁用并说明原因");
+    ok(!run(A, 'srvDrawer("srv-b")').includes('data-popmenu="srv-more"'), "借用中且无其他可执行菜单项时不应渲染空壳更多菜单");
     drw(A, "#/hosts/scm/srv/srv-g");
     const dElig = run(A, '(() => { POP = {k: "menu:srv-more", id: "srv-g"}; const s = srvDrawer("srv-g"); POP = null; return s; })()');
     has(dElig, 'data-drw="#/hosts/scm/grab/srv%3Asrv-g"', "合格源机详情抽屉「更多 ▾」应给挂自动抢卡快捷入口");
@@ -3233,5 +3234,71 @@ function registerGuiSimplificationA(ctx) {
     run(C, `BOTH_POSTS = []; fleetPost = async (act, body) => { BOTH_POSTS.push([act, body]); return fops(); }; collectNow = async () => {};`);
     await run(C, "autoSave()");
     ok(run(C, 'BOTH_POSTS.length === 2 && BOTH_POSTS[0][0] === "auto_config" && BOTH_POSTS[1][0] === "guard"'), "底部唯一保存应同时提交 auto_config 与 guard");
+
+    // 6. 视觉缺陷 1 & 2 回归：popToggle/popMenu 立即隐藏 tooltip 且展开态不挂 data-tip；375px 窄屏 .ftab 收紧不微裁
+    ok(!run(C, "scmMoreMenu()").includes('id="fleet-more" data-popmenu="scm-more" data-id="" aria-haspopup="menu" aria-expanded="false" data-tip='), "工具栏更多 ▾ 触发按钮不应挂常驻 data-tip 遮挡菜单首项");
+    const tipClosed = run(C, 'popMenu("tip-demo", "1", {label: "更多", tip: "关闭态说明"}, [{label: "项1"}])');
+    has(tipClosed, 'data-tip="关闭态说明"', "关闭态可按需保留 data-tip");
+    const tipOpen = run(C, '(() => { POP = {k: "menu:tip-demo", id: "1"}; const s = popMenu("tip-demo", "1", {label: "更多", tip: "关闭态说明"}, [{label: "项1"}]); POP = null; return s; })()');
+    ok(!tipOpen.includes('data-tip="关闭态说明"'), "菜单展开态触发按钮绝不得输出 data-tip");
+    run(C, 'HIDE_N = 0; const origHide = hideTip; hideTip = () => { HIDE_N++; origHide(); }; popToggle("menu:scm-more", "", {trigger: "fleet-more"}); hideTip = origHide;');
+    ok(run(C, "HIDE_N >= 1"), "popToggle 打开浮窗/菜单时必须主动调用 hideTip 收起全局提示气泡");
+    run(C, "popClose()");
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.bar-top\s+\.ftab\s*\{\s*padding:\s*7px\s+8px;\s*gap:\s*4px;\s*font-size:\s*13px;/.test(ovCss), "375px 窄屏 .bar-top .ftab 应适当收紧水平 padding 与 gap 避免 Colab 裁字");
+
+    // 7. P2-1：借用主机抽屉对仅具 deploy 权限（无 ops）的内网管理员仍保留启动 worker 入口
+    const SDep = structuredClone(OV);
+    const hBor = SDep.hosts.find(h => h.id === "srv-b");
+    hBor.worker_up = false;
+    hBor.error = null;
+    const DepCtx = accCtx(SDep, {name: "deployer", admin: true, entry: "lan", ops: false, write: true, scopes: ["read", "deploy"]}, "#/hosts");
+    const depDrw = drw(DepCtx, "#/host-drw/srv-b");
+    has(depDrw, 'data-wstart="srv-b"', "无 ops 但具 deploy 权限的内网管理员在借用主机抽屉应看到启动 worker 按钮");
+
+    // 8. P2-2：popMenu 自动生成稳定唯一触发器 ID，菜单切换二次确认自动继承 trigger 并在取消/Esc 后回焦
+    const srvDHtml = drw(C, "#/hosts/scm/srv/srv-d");
+    has(srvDHtml, 'id="pm-srv-more-srv-d"', "未显式传 id 的 popMenu 应自动生成稳定唯一触发器 ID");
+    const hostAHtml = drw(C, "#/host-drw/srv-a");
+    has(hostAHtml, 'id="pm-host-more-srv-a"', "hostDrawer 的 popMenu 应自动生成稳定唯一触发器 ID");
+    drw(C, "#/hosts/scm/srv/srv-d");
+    run(C, 'POP = {k: "menu:srv-more", id: "srv-d", trigger: "pm-srv-more-srv-d"};');
+    await run(C, 'fopAct("offpick", {ids: ["srv-d"]})');
+    ok(run(C, 'POP?.k === "off" && POP?.id === "srv-d" && POP?.trigger === "pm-srv-more-srv-d"'), "菜单项切换二次确认浮窗必须继承原菜单触发器 ID");
+    run(C, `FOCUSED_ID = null; OLD_BYID = document.getElementById.bind(document);
+      document.getElementById = id => id === "pm-srv-more-srv-d" ? {focus() { FOCUSED_ID = id; }} : OLD_BYID(id);`);
+    await run(C, 'fopAct("popx")');
+    ok(run(C, 'POP === null && FOCUSED_ID === "pm-srv-more-srv-d"'), "取消二次确认浮窗后必须回焦原菜单触发器 ID");
+    run(C, "document.getElementById = OLD_BYID;");
+
+    // 9. P2-3：全部动作项均 disabled 时不渲染空壳「更多 ▾」按钮（但若已有 activeSub 打开仍保留）
+    ok(run(C, 'popMenu("all-dis", "1", {label: "更多"}, [{label: "禁用A", disabled: true}, {label: "禁用B", disabled: true}]) === ""'), "全部菜单项均 disabled 且无已开子浮窗时不得渲染空壳按钮");
+    const disWithSub = run(C, 'popMenu("all-dis", "1", {label: "更多"}, [{label: "禁用A", disabled: true}], {subPops: [{open: true, body: "确认正文", go: ""}]})');
+    has(disWithSub, "确认正文", "存在已打开 activeSub 时仍应渲染供操作与关闭");
+
+    // 10. P2-4 & P2-6：删除 gdSyncSave、grabSrvBtn、grabPoolBtn；守护输入同步刷新底栏 [data-achint]
+    ok(run(C, 'typeof gdSyncSave === "undefined"'), "重复的 gdSyncSave 应已删除");
+    ok(run(C, 'typeof grabSrvBtn === "undefined" && typeof grabPoolBtn === "undefined"'), "已无调用点的 grabSrvBtn 与 grabPoolBtn 应已删除");
+    drw(C, "#/hosts/scm/auto");
+    run(C, `ACH = {hidden: true, textContent: ""}; GDH = {hidden: true, textContent: ""}; ACS = {disabled: false, toggleAttribute(k, on) { if (k === "disabled") this.disabled = on; }};
+      OLDQ = document.querySelector.bind(document);
+      document.querySelector = q => q === "[data-achint]" ? ACH : q === "[data-gdhint]" ? GDH : q === "[data-acsave]" ? ACS : OLDQ(q);`);
+    fire(C, "input", {id: "gdidle", value: "9999"});
+    ok(run(C, '!ACH.hidden && ACH.textContent.includes("空闲多久开填") && ACS.disabled'), "守护时间输入不合法时必须同步刷新底栏 [data-achint] 校验提示并禁用保存");
+    run(C, "document.querySelector = OLDQ; autoReset();");
+
+    // 11. P2-5：合并保存部分成功时准确区分成功/失败归属、仅保留失败分组草稿并维持对应折叠展开
+    fire(C, "input", {dataset: {acnum: "auto_renew_h"}, value: "12"});
+    fire(C, "input", {id: "gdidle", value: "25"});
+    run(C, `fleetPost = async (act, body) => { if (act === "guard") throw new Error("守护接口超时"); return {...fops(), auto_renew: {...fops().auto_renew, window_h: body.auto_renew_h}}; }; collectNow = async () => {};`);
+    await run(C, "autoSave()");
+    ok(run(C, 'ACFG?.draft === null && ACFG?.err === "自动运维已保存，但保活守护保存失败：守护接口超时" && GDDRAFT?.err === "守护接口超时" && String(GDDRAFT?.idle_min) === "25"'), "auto_config 成功但 guard 失败时应清空 ACFG 草稿、保留 GDDRAFT 草稿并标明部分成功错误");
+    const aoPart1 = run(C, "autoOpsDrawer()");
+    ok(/<details class="dfold ao-fold" data-aofold="guard" open/.test(aoPart1) && !/<details class="dfold ao-fold" data-aofold="renew" open/.test(aoPart1), "部分失败后仅失败的 guard 折叠区保持展开，已成功的 renew 折叠区自动收起");
+    run(C, "autoReset();");
+    fire(C, "input", {dataset: {acnum: "auto_renew_h"}, value: "18"});
+    fire(C, "input", {id: "gdidle", value: "20"});
+    run(C, `fleetPost = async (act, body) => { if (act === "auto_config") throw new Error("配置写入失败"); return {...fops(), guard: {...fops().guard, idle_min: body.idle_min}}; }; collectNow = async () => {};`);
+    await run(C, "autoSave()");
+    ok(run(C, 'GDDRAFT === null && String(ACFG?.draft?.auto_renew_h) === "18" && ACFG?.err === "保活守护已保存，但自动运维保存失败：配置写入失败"'), "guard 成功但 auto_config 失败时应清空 GDDRAFT 草稿、保留 ACFG 草稿并标明部分成功错误");
   });
 }

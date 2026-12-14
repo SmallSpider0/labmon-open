@@ -177,7 +177,10 @@ async function fopRemoveStopped(id) {
 }
 async function fopAct(act, body) {
   FERR = null;
-  if (POP?.k?.startsWith("menu:")) popClose();
+  if (POP?.k?.startsWith("menu:")) {
+    POP_MENU_TRIGGER = POP.trigger || "";
+    popClose();
+  }
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
@@ -287,6 +290,7 @@ async function fopAct(act, body) {
     else if (act === "dismiss" || act === "logout") OPS = await fleetPost(act);
     else await startOp(act, body);
   } catch (e) { const m = e.message || String(e); if (FPED) FPED.err = m; else FERR = m; }
+  finally { POP_MENU_TRIGGER = ""; }
   const ae = document.activeElement, fi = ae && FIN[ae.id];        // 表单已关（回车保存）：输入框失焦，免得重画一直被「正在输入」挡着
   if (fi && !finOf(fi)) ae.blur();
   if (!POP) whenBlur();                                            // 借来用、改约定的弹窗关了：时刻控件同样失焦
@@ -912,13 +916,6 @@ const autoAnyPayload = () => {
   const ac = autoCheck(), gd = gdCheck();
   return !ac.bad.length && !gd.bad.length && !!(ac.body || gd.body);
 };
-function gdSyncSave() {
-  const {bad} = gdCheck(), hint = document.querySelector("[data-gdhint]");
-  if (hint) { hint.textContent = gdHint(bad); hint.hidden = !bad.length; }
-  for (const [k, [id]] of Object.entries(GD_IN)) document.getElementById(id)?.setAttribute("aria-invalid", String(bad.includes(k)));
-  document.querySelector("[data-acsave]")?.toggleAttribute("disabled", !autoAnyPayload());
-  document.querySelector("[data-acreset]")?.toggleAttribute("disabled", !autoAnyDraft() || autoAnyBusy());
-}
 async function gdSet(body) {
   GDERR = null;
   if (body.id) { GDPEND[body.id] = body.on; render(false); }
@@ -1044,22 +1041,31 @@ async function autoSave() {
   if (gdBody) { gdEnsureDraft(); GDDRAFT.busy = true; GDDRAFT.err = null; GDDRAFT.msg = null; }
   document.activeElement?.blur();
   state.busy = true; state.err = null; state.msg = null; render(false);
-  try {
-    if (acBody) {
-      OPS = await fleetPost("auto_config", acBody);
-      if (ACFG === state) state.draft = null;
-    }
-    if (gdBody) {
-      OPS = await fleetPost("guard", gdBody);
-      GDDRAFT = null;
-    }
-    if (ACFG === state) ACFG = {draft: null, busy: false, err: null, msg: "自动运维设置已保存并热生效"};
-    await collectNow(true);
-  } catch (e) {
-    const msg = e.message || String(e);
-    if (ACFG === state) { state.err = msg; state.busy = false; }
-    if (GDDRAFT) { GDDRAFT.busy = false; if (gdBody) GDDRAFT.err = msg; }
+  let acOk = false, gdOk = false, acErr = null, gdErr = null;
+  if (acBody) {
+    try { OPS = await fleetPost("auto_config", acBody); acOk = true; }
+    catch (e) { acErr = e.message || String(e); }
   }
+  if (gdBody) {
+    try { OPS = await fleetPost("guard", gdBody); gdOk = true; }
+    catch (e) { gdErr = e.message || String(e); }
+  }
+  if (acOk && ACFG === state) state.draft = null;
+  if (gdOk && GDDRAFT) GDDRAFT = null;
+  if (ACFG === state) state.busy = false;
+  if (GDDRAFT) GDDRAFT.busy = false;
+  if (!acErr && !gdErr) {
+    if (ACFG === state) ACFG = {draft: null, busy: false, err: null, msg: "自动运维设置已保存并热生效"};
+  } else {
+    if (gdErr && GDDRAFT) GDDRAFT.err = gdErr;
+    if (ACFG === state) {
+      if (acOk && gdErr) { state.msg = "自动运维设置已保存并热生效"; state.err = `自动运维已保存，但保活守护保存失败：${gdErr}`; }
+      else if (gdOk && acErr) { state.msg = "保活守护时间已保存"; state.err = `保活守护已保存，但自动运维保存失败：${acErr}`; }
+      else if (acErr && gdErr) state.err = `自动运维保存失败：${acErr}；保活守护保存失败：${gdErr}`;
+      else state.err = acErr || gdErr;
+    }
+  }
+  if (acOk || gdOk) await collectNow(true);
   render(false);
 }
 let AO_REC_OPEN = false;
@@ -1145,7 +1151,7 @@ function scmMoreMenu() {
   return popMenu("scm-more", "", {
     id: "fleet-more",
     label: "更多",
-    tip: "与平台核对、池余量、自动运维与平台登录",
+    ariaLabel: "更多平台操作（与平台核对、池余量、自动运维与平台登录）",
   }, items, {subPops});
 }
 function autoOpsDrawer() {

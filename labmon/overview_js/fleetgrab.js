@@ -306,23 +306,6 @@ function grabCardTag(x) {
   return `<button type="button" class="badge b-mute grab-chip" data-drw="${DH.grab()}" ${tip(`跨池抢卡已暂停（任务 ${gt.id}）；点击打开自动抢卡抽屉`)}>抢卡已暂停${esc(target)}</button>`;
 }
 
-function grabSrvBtn(x) {
-  if (!canOps() || !x) return "";
-  const elg = grabSourceEligibility(x);
-  if (elg.existing) {
-    return `<button type="button" class="btn" data-drw="${DH.grab()}" ${tip(`${elg.reason}；点击前往自动抢卡抽屉管理`)}>${icon("zap")}查看抢卡任务</button>`;
-  }
-  if (!elg.ok) {
-    return `<button type="button" class="btn" disabled ${tip(elg.reason)}>${icon("zap")}挂自动抢卡</button>`;
-  }
-  return `<button type="button" class="btn" data-drw="${esc(DH.grab("srv:" + x.id))}" ${tip("为这台服务器挂一次性跨池自动抢卡：目标池有空卡时先开新机并验证就绪，再停止旧机")}>${icon("zap")}挂自动抢卡</button>`;
-}
-
-function grabPoolBtn(pool) {
-  if (!pool || !canOps()) return "";
-  return `<button type="button" class="btn mini-btn pg-grab-btn" data-drw="${esc(DH.grab("pool:" + pool))}" ${tip(`以 ${pool} 为目标池新建自动抢卡任务（满卡时同样允许挂起守候）`)}>${icon("zap")}挂自动抢卡</button>`;
-}
-
 /* ---------- 巡检设置校验与保存（POST /fleet/grab/settings） ---------- */
 
 function grabCurSettings() {

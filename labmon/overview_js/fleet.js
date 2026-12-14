@@ -277,7 +277,7 @@ function fleetGpuTiles(gs, st) {
 // 借来用、续租、关机点了先在按钮旁弹出确认；换人、开机步骤多，是抽屉里的向导
 const poolSpecs = p => fops().pools?.[p]?.specs || [];
 const specName = (p, id) => poolSpecs(p).find(s => s.specificationId === id)?.specificationName || id || "";
-// 服务器抽屉内「挂自动抢卡 / 查看抢卡任务」菜单项（复用 fleetgrab.js 唯一资格判定 grabSourceEligibility，不改 fleetgrab.js）
+// 服务器抽屉内「挂自动抢卡 / 查看抢卡任务」菜单项（复用 fleetgrab.js 唯一资格判定 grabSourceEligibility）
 function grabSrvMenuItem(x) {
   if (!canOps() || !x || typeof grabSourceEligibility !== "function") return null;
   const elg = grabSourceEligibility(x);
@@ -1045,6 +1045,7 @@ function hostDrawer(id) {
         acts.push(popMenu("host-more", h.id, {label: "更多", cls: "mini-btn"}, borMenu, {subPops: borSubs}));
       } else {
         acts.push(opsNote());
+        if (canStartWorker(h)) acts.push(workerStartBtn(h));
         if (canSrv) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(srv.id))}">${icon("server")}借用与平台</button>`);
         acts.push(`<a class="btn mini-btn" href="${fullPageHref}">打开完整主机页</a>`);
       }
@@ -1509,9 +1510,17 @@ function popTapUnlock(delay = 0, refit = true) {
   if (delay > 0) POP_LOCK_T = setTimeout(done, delay);
   else done();
 }
+let POP_MENU_TRIGGER = "";
 const popIs = (k, id) => POP?.k === k && POP.id === id;
 function popClose() { POP = null; popTapUnlock(0, false); }
-function popToggle(k, id, extra = {}) { const same = popIs(k, id); popClose(); if (!same) POP = {k, id, ack: false, ...extra}; }   // 再点一下收起
+function popToggle(k, id, extra = {}) {
+  const prevMenuTrig = POP?.k?.startsWith("menu:") ? (POP.trigger || "") : POP_MENU_TRIGGER;
+  POP_MENU_TRIGGER = "";
+  const same = popIs(k, id);
+  popClose();
+  if (typeof hideTip === "function") hideTip();
+  if (!same) POP = {k, id, ack: false, ...(prevMenuTrig && !extra.trigger ? {trigger: prevMenuTrig} : {}), ...extra};
+}   // 再点一下收起
 const popX = `<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>`;
 const popConfirm = (btn, open, body, go, keep = false, popCls = "") => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}${popCls ? " " + popCls : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popX}</div>`}</div>` : ""}</div>`;
 const closePop = (all = true) => {
@@ -1536,7 +1545,7 @@ function _popMenuDotPrio(dot) {
 function popMenu(menuKey, id, triggerOpts, items, opts = {}) {
   const t = triggerOpts || {}, subPops = opts.subPops || [];
   const clean = [];
-  let pendingGrp = null, hasAction = false;
+  let pendingGrp = null, hasEnabled = false;
   for (const raw of items || []) {
     if (!raw) continue;
     if (raw.sep) {
@@ -1554,12 +1563,13 @@ function popMenu(menuKey, id, triggerOpts, items, opts = {}) {
       pendingGrp = null;
     }
     clean.push(raw);
-    hasAction = true;
+    if (!raw.disabled) hasEnabled = true;
   }
   while (clean.length && clean[clean.length - 1].sep) clean.pop();
   const activeSub = subPops.find(sp => sp && sp.open) || null;
-  if (!hasAction && !activeSub) return "";
+  if (!hasEnabled && !activeSub) return "";
   const fullKey = "menu:" + menuKey, open = popIs(fullKey, id);
+  const triggerId = t.id || ("pm-" + String(menuKey).replace(/[^a-zA-Z0-9_-]/g, "_") + (id ? "-" + String(id).replace(/[^a-zA-Z0-9_-]/g, "_") : ""));
   let dot = t.dot || "";
   if (!dot) {
     let bestP = 0;
@@ -1571,7 +1581,8 @@ function popMenu(menuKey, id, triggerOpts, items, opts = {}) {
   const hasCk = clean.some(it => typeof it.checked === "boolean");
   const label = t.label ?? "更多";
   const caret = t.noCaret ? "" : `<span class="pm-caret" aria-hidden="true">▾</span>`;
-  const btn = `<button type="button" class="btn${t.cls ? " " + t.cls : ""}"${t.id ? ` id="${esc(t.id)}"` : ""} data-popmenu="${esc(menuKey)}" data-id="${esc(id)}" aria-haspopup="menu" aria-expanded="${open || !!activeSub}"${t.ariaLabel ? ` aria-label="${esc(t.ariaLabel)}"` : ""}${t.disabled ? " disabled" : ""}${t.tip ? " " + tip(t.tip) : ""}>${t.ico ? icon(t.ico) : ""}${esc(label)}${t.badge ? " " + t.badge : ""}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}${caret}</button>`;
+  const expanded = open || !!activeSub;
+  const btn = `<button type="button" class="btn${t.cls ? " " + t.cls : ""}" id="${esc(triggerId)}" data-popmenu="${esc(menuKey)}" data-id="${esc(id)}" aria-haspopup="menu" aria-expanded="${expanded}"${t.ariaLabel ? ` aria-label="${esc(t.ariaLabel)}"` : ""}${t.disabled ? " disabled" : ""}${t.tip && !expanded ? " " + tip(t.tip) : ""}>${t.ico ? icon(t.ico) : ""}${esc(label)}${t.badge ? " " + t.badge : ""}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}${caret}</button>`;
   let popHtml = "";
   if (open) {
     const body = clean.map(it => {
