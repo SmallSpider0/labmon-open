@@ -850,6 +850,7 @@ function workerStartBtn(h) {
 async function startWorkerAct(hid) {
   const h = (D.hosts || []).find(x => x.id === hid);
   if (!h || !canStartWorker(h) || h.error || h.lan_off || WSTART_BUSY) return;
+  if (POP?.k?.startsWith("menu:")) popClose();
   WSTART_BUSY = hid; WSTART_MSG = null; WSTART_ERR = null;
   render("keep");
   try {

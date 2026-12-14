@@ -704,7 +704,7 @@ function topbar(r) {
   } else if (r.kind === "hosts") {
     title = "主机";
     extra = hostsTabs(r.tab);
-    if (canAddHost()) {
+    if (canAddHost() && (!r.tab || r.tab === "all" || r.tab === "custom")) {
       rightAct = `<button type="button" class="btn pri mini-btn hosts-add-btn" data-drw="#/ext/new" ${tip("接入个人电脑或外部服务器")}>${icon("plus")}<span>接入主机</span></button>`;
     }
   } else if (r.kind === "host") {

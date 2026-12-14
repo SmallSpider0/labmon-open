@@ -1464,7 +1464,7 @@ function myColabBody(M, where = "me", opts = {}) {
     const {active, parts, stale} = colabSummaryParts(M);
     const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
     return `<section class="card colab-inst-card">
-        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点击卡片展开详情抽屉</span></div>
+        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线</span></div>
         ${instList}
         ${endedSec}
       </section>

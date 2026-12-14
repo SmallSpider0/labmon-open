@@ -31,7 +31,9 @@ module.exports = function register(ctx) {
     ok(/\.dft \.btn\s*\{[^}]*min-height:\s*36px/.test(ovHtml), "窄屏抽屉底栏按钮触控高度应 ≥ 36px");
     ok(/#tlbar\s*\{[^}]*flex-wrap:\s*wrap/.test(ovHtml), "overview.html #tlbar 须支持折行");
     ok(/#tlbar\s*\{[^}]*flex-wrap:\s*wrap/.test(pgHtml), "page.html #tlbar 须支持折行");
-    ok(/\.lgq input,\s*\.lgsel select[^{]*\{\s*font-size:\s*16px/.test(ovHtml), "窄屏筛选输入字号应为 16px 防 iOS 放大");
+    ok(/input:not\(\[type=checkbox\]\):not\(\[type=radio\]\),\s*select,\s*textarea\s*\{\s*font-size:\s*16px/.test(ovHtml), "窄屏表单输入控件应统一为 16px 防 iOS 放大");
+    ok(/@media\s*\(pointer:\s*coarse\)[\s\S]*\.btn\.mini-btn[\s\S]*min-height:\s*32px/.test(ovHtml), "触屏下 .btn.mini-btn 应保证 ≥32px 触控热区");
+    ok(/@media\s*\(pointer:\s*coarse\)[\s\S]*\.htip-btn[\s\S]*min-width:\s*32px/.test(ovHtml), "触屏下 .htip-btn 应保证 ≥32px 触控热区");
     ok(/@media\s*\(max-width:\s*600px\)[\s\S]*input\s*\{\s*font-size:\s*16px/.test(lgHtml), "登录页窄屏输入框应为 16px");
   });
 

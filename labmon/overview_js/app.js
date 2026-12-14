@@ -397,6 +397,7 @@ tipBind({
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details.agal")) ST.set("agal", e.target.open);        // 主机页「给实验会话的提示」的开合（common.js 的 alertBox）
   if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
+  if (e.target.matches?.("details[data-aofold]")) { const k = e.target.dataset.aofold; if (k) AO_FOLDS[k] = e.target.open; }
   if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
@@ -421,14 +422,14 @@ document.addEventListener("keydown", e => {
     if (e.key === "Enter") { e.preventDefault(); return poolWCommit(e.target.dataset.plwin, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolWCancel(); }
   }
-  if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return gdSave(); }
+  if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.grabCfg) { e.preventDefault(); return grabAct("cfg-save"); }
   if (e.key === "Enter" && !e.isComposing && e.target.id === "grab-prio-in") { e.preventDefault(); return grabAct("prio-save"); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
-  if (e.key === "Escape" && document.querySelector(".pop")) { e.preventDefault(); closePop(); return; }     // 先关弹窗（有输入的也关），不连带关抽屉
+  if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
@@ -534,7 +535,6 @@ document.addEventListener("click", e => {
   if (sec && !document.body.classList.contains("mini")) {
     const f = ST.get("fold", {}); f[sec.dataset.sec] = !f[sec.dataset.sec]; ST.set("fold", f); sec.classList.toggle("fold"); sec.setAttribute("aria-expanded", !f[sec.dataset.sec]); return;
   }
-  if (e.target.closest?.("[data-gdsave]")) return gdSave();
   if (e.target.closest?.("[data-acsave]")) return autoSave();
   if (e.target.closest?.("[data-acreset]")) return autoReset();
   const cp = e.target.closest?.("[data-copy]");
@@ -669,10 +669,18 @@ document.addEventListener("click", e => {
   const pb = e.target.closest?.("[data-probe]");
   if (pb && LANOFF()) return noNet(e, pb);
   if (pb) { if (!pb.disabled && !PROBING) probeNow(pb.dataset.probe); return; }
+  const pm = e.target.closest?.("[data-popmenu]");
+  if (pm) {
+    if (pm.disabled) return;
+    const k = "menu:" + pm.dataset.popmenu, id = pm.dataset.id || "";
+    popToggle(k, id, {route: location.hash, trigger: pm.id || ""});
+    return render(false);
+  }
   const dw = e.target.closest?.("[data-drw]");
-  if (dw && !e.target.closest?.(".pop")) {       // 卡片、服务器行、人名：打开详情抽屉（卡片里的按钮与别的链接照常）
+  if (dw && (!e.target.closest?.(".pop") || dw.closest?.(".pop-menu"))) {       // 卡片、服务器行、人名与动作菜单项：打开详情抽屉
     const inner = e.target.closest("button,a,input,label,summary");
     if ((!inner || inner === dw || !dw.contains(inner)) && !selecting()) {
+      if (dw.closest?.(".pop-menu")) popClose();
       e.preventDefault();
       return nav(dw.dataset.drw, fromBar);
     }
@@ -690,7 +698,10 @@ document.addEventListener("click", e => {
   const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc-main[data-go], .hc[data-go], .hrow-main[data-go], .prow[data-go], .kpi[data-go], .prc[data-go]");
   if (go && !e.target.closest("a, button, input, .popw") && !selecting()) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
-  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), fromBar); }
+  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+    if (a.closest?.(".pop-menu")) popClose();
+    e.preventDefault(); nav(a.getAttribute("href"), fromBar);
+  }
 });
 // 手机端 .pop 输入聚焦时按下弹窗内按钮：mousedown 阻止提前抢焦，pointerdown 起短时锁定底栏与 --kb，确保第一下 click 不因位移被吞（#750）
 document.addEventListener("mousedown", e => {
