@@ -38,6 +38,7 @@ RETRY_BACKOFF_S = (120, 300)
 POOL_COOL_S = 180
 MAX_HISTORY = 100
 MAX_TARGETS = 5
+MAX_SPECS_PROBES_PER_TICK = 3
 
 TERMINAL_STATUSES = frozenset({"done", "cancelled", "expired"})
 ACTIVE_EXEC_STATUSES = frozenset({"running", "submitting", "handoff", "retiring"})
@@ -59,6 +60,19 @@ class GrabCorruptError(GrabError):
 
     def __init__(self, msg: str) -> None:
         super().__init__(msg, code=409)
+
+
+class GrabExpiredError(GrabError):
+    """抢卡任务在提交前已超过守候截止时间并已自动置 expired。"""
+
+    def __init__(self, msg: str) -> None:
+        super().__init__(msg, code=409)
+
+
+def is_expired(task: dict[str, Any], now: float) -> bool:
+    """判断任务当前是否已过守候截止时间（锁内复核与巡检共用唯一实现）。"""
+    exp = task.get("expires_at")
+    return exp is not None and now >= float(exp)
 
 
 def _blank_state() -> dict[str, Any]:
@@ -623,7 +637,9 @@ def quota_preview_for_pool(
     if mode == "migrate" and source_pool:
         src_priv = FB.is_private(cfg, source_pool)
         if src_priv == tgt_priv:
-            deduct = int((usage.get("by_id") or {}).get(sid) or gpus)
+            raw_old = (usage.get("by_id") or {}).get(sid) if sid else None
+            if isinstance(raw_old, int) and not isinstance(raw_old, bool) and raw_old > 0:
+                deduct = raw_old
     res_priv, res_pub = reserved_gpus_by_class(cfg, state=state) if reserved_pair is None else reserved_pair
     reserved = res_priv if tgt_priv else res_pub
     after = max(0, used - deduct) + reserved + int(gpus)
@@ -661,6 +677,7 @@ def _check_single_target_preview(
     sp_pref = ev["spec"] or None
     specs = ev["specs"]
     avail_gpus, exhausted = FB.pool_avail_gpus(specs, checked_at)
+    unknown_free = checked_at is None or (avail_gpus is None and not exhausted)
     picked, sp_note = FB.pick_target_spec(specs, spec["gpus"], prefer_spec=sp_pref, require_zero_queue=True)
     resolved_spec = str(picked["specificationId"]) if picked is not None else sp_pref
     quota = quota_preview_for_pool(
@@ -675,11 +692,13 @@ def _check_single_target_preview(
         reasons.append(f"同类池存在未善后任务 {pending['id']}（{pending['status']}）")
     if not quota["ok"]:
         reasons.append(f"配额暂满（{quota['note']}）")
-    if exhausted:
+    if unknown_free:
+        reasons.append("余量待查（创建后巡检核对）")
+    elif exhausted:
         reasons.append("当前满卡（空 0 卡）")
-    elif checked_at is not None and picked is None:
+    elif picked is None:
         reasons.append(sp_note or "当前无满足零排队的兼容规格")
-    tier_ok = bool(ev["template_ok"] and quota["ok"] and pending is None and not exhausted and (picked is not None or checked_at is None))
+    tier_ok = bool(ev["template_ok"] and quota["ok"] and pending is None and not unknown_free and not exhausted and picked is not None)
     return {
         "tier": ev["tier"],
         "pool": pool,
@@ -690,6 +709,7 @@ def _check_single_target_preview(
         "template_source": ev["template_source"],
         "template_error": ev["template_error"],
         "free_gpus": avail_gpus,
+        "unknown_free": unknown_free,
         "exhausted": exhausted,
         "quota": quota,
         "ok": tier_ok,
@@ -1257,14 +1277,26 @@ def mark_running(
     target_pool: str | None = None,
     target_spec: str | None = None,
     matched_tier: int | None = None,
+    expected_rev: int | None = None,
 ) -> dict[str, Any]:
-    """原子将 waiting 任务切入 running 并记录本次命中的目标档位，防止重复触发。"""
+    """原子将 waiting 任务切入 running 并记录本次命中的目标档位（锁内实时复核状态、版本与截止时间）。"""
     ts = round(now)
+    expired_msg: str | None = None
 
-    def _mutate(st: dict[str, Any]) -> dict[str, Any]:
-        task = _find_task(st, task_id)
+    def _mutate(st: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal expired_msg
+        task = _find_task(st, task_id, expected_rev)
         if task.get("status") != "waiting":
             raise GrabError(f"任务 {task_id} 当前状态为 {task.get('status')}，不再处于 waiting", code=409)
+        if is_expired(task, now):
+            task["status"] = "expired"
+            task["done_at"] = ts
+            task["updated_at"] = ts
+            task["last_note"] = "守候到期，自动结束"
+            reset_unsubmitted_match(task)
+            task["rev"] = int(task.get("rev") or 0) + 1
+            expired_msg = f"任务 {task_id} 守候已到期，已自动结束"
+            return None
         targets = task_targets(task)
         eff_pool = str(target_pool or (targets[0]["pool"] if targets else task.get("target_pool") or "")).strip()
         if matched_tier is not None:
@@ -1304,18 +1336,25 @@ def mark_running(
         task["updated_at"] = ts
         return copy.deepcopy(task)
 
-    return edit_state(_mutate)
+    out = edit_state(_mutate)
+    if expired_msg is not None or out is None:
+        raise GrabExpiredError(expired_msg or f"任务 {task_id} 守候已到期")
+    return out
 
 
-def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
-    """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求与状态并持久化提交意图：
+def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None = None) -> tuple[str, dict[str, Any]]:
+    """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求、截止时间与状态并持久化提交意图：
     - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并复原未提交命中，返回 ('paused', task)；
-    - 若任务已不在 running（如被外部暂停/取消）：拒绝提交并返回 ('aborted', task)；
+    - 若任务已不在 running 或 attempt.id 不匹配：拒绝提交并返回 ('aborted', task)；
+    - 若已过守候截止时间 expires_at：原子落盘 expired 并复原未提交命中，返回 ('expired', task)；
     - 否则原子落盘 status='submitting'、锁定 matched_target 与 attempt.submit_sent=True 并返回 ('submitting', task)。"""
     ts = round(now)
 
     def _mutate(st: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         task = _find_task(st, task_id)
+        att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
+        if expected_attempt_id and (not att or att.get("id") != expected_attempt_id):
+            return "aborted", copy.deepcopy(task)
         if task.pop("pause_requested", False):
             if task.get("status") == "running":
                 task["status"] = "paused"
@@ -1326,14 +1365,22 @@ def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
             return "paused", copy.deepcopy(task)
         if task.get("status") != "running":
             return "aborted", copy.deepcopy(task)
+        if is_expired(task, now):
+            task["status"] = "expired"
+            task["done_at"] = ts
+            reset_unsubmitted_match(task)
+            task["last_note"] = "提交前守候已到期，已自动结束，未向平台提交"
+            task["rev"] = int(task.get("rev") or 0) + 1
+            task["updated_at"] = ts
+            return "expired", copy.deepcopy(task)
         task["status"] = "submitting"
         task["last_note"] = "已持久化提交意图，正在向平台提交新作业"
-        att = task.setdefault("attempt", {})
-        if isinstance(att, dict):
-            att.update(submit_sent=True, submit_at=ts, stage="submitting")
+        att_d = task.setdefault("attempt", {})
+        if isinstance(att_d, dict):
+            att_d.update(submit_sent=True, submit_at=ts, stage="submitting")
             if not task.get("matched_target"):
                 act = task_active_target(task)
-                mt = {"pool": act["pool"], "spec": str(att.get("target_spec") or act["spec"] or ""), "tier": int(att.get("tier") or act["tier"])}
+                mt = {"pool": act["pool"], "spec": str(att_d.get("target_spec") or act["spec"] or ""), "tier": int(att_d.get("tier") or act["tier"])}
                 task["matched_target"] = mt
                 task["target_pool"] = mt["pool"]
                 task["target_spec"] = mt["spec"] or None
@@ -1344,15 +1391,35 @@ def mark_submitting(task_id: str, *, now: float) -> tuple[str, dict[str, Any]]:
     return edit_state(_mutate)
 
 
-def record_task_error(task_id: str, err: str, *, now: float, count_error: bool = True,
-                      last_reason: str | None = None) -> tuple[bool, int, dict[str, Any]]:
-    """记录提交前非满卡错误：累计达到 MAX_ERR_STREAK（3）次自动转 tripped 并告警，否则进入短退避回到 waiting。
+def record_task_error(
+    task_id: str,
+    err: str,
+    *,
+    now: float,
+    count_error: bool = True,
+    last_reason: str | None = None,
+    expected_statuses: Container[str] = ("waiting", "running"),
+    expected_rev: int | None = None,
+    expected_attempt_id: str | None = None,
+) -> tuple[bool, int, dict[str, Any]]:
+    """记录提交前非满卡错误：锁内严格校验预期状态/rev/attempt_id，绝不把已取消/暂停/终结/已提交任务复活。
+    累计达到 MAX_ERR_STREAK（3）次自动转 tripped 并告警，否则进入短退避回到 waiting。
     返回 (newly_tripped, err_count, task_copy)。"""
     ts = round(now)
 
     def _mutate(st: dict[str, Any]) -> tuple[bool, int, dict[str, Any]]:
         task = _find_task(st, task_id)
-        was_tripped = task.get("status") == "tripped"
+        cur_status = str(task.get("status") or "")
+        att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
+        if cur_status not in expected_statuses:
+            return False, int(task.get("err_count") or 0), copy.deepcopy(task)
+        if expected_rev is not None and int(task.get("rev") or 0) != int(expected_rev):
+            return False, int(task.get("err_count") or 0), copy.deepcopy(task)
+        if expected_attempt_id is not None and (not att or att.get("id") != expected_attempt_id):
+            return False, int(task.get("err_count") or 0), copy.deepcopy(task)
+        if att and att.get("submit_sent") and not att.get("refused"):
+            return False, int(task.get("err_count") or 0), copy.deepcopy(task)
+        was_tripped = cur_status == "tripped"
         cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
         task["err_count"] = cnt
         task["last_err"] = err
@@ -1379,6 +1446,210 @@ def record_task_error(task_id: str, err: str, *, now: float, count_error: bool =
     return edit_state(_mutate)
 
 
+def _verify_upgrade_new_server(
+    cfg: dict,
+    parent: dict[str, Any],
+    mt: dict[str, Any],
+    *,
+    slots_by_id: dict[str, dict[str, Any]],
+    boots: dict[str, Any],
+    new_srv: dict[str, Any] | None,
+    from_status: str | None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """续挂前严格核验新机就绪状态与身份一致性（防未就绪/已停/身份不符的新机被续挂）。
+    返回 (srv_obj, new_sid, reject_reason)。"""
+    att = parent.get("attempt") if isinstance(parent.get("attempt"), dict) else {}
+    if from_status == "needs_reconcile":
+        return None, None, "该任务源自待核对善后，未确认新机就绪，未自动续挂更优档，请人工核对"
+    if not att.get("new_registered") or not att.get("service_ready"):
+        return None, None, "新机尚未确认登记与服务就绪，未自动续挂更优档，请人工核对"
+    rec_new_st = att.get("reconcile_new_state")
+    if rec_new_st and rec_new_st != "active":
+        return None, None, f"核对显示新作业状态为 {rec_new_st}，未自动续挂更优档，请人工核对"
+    new_sid = str((new_srv or {}).get("id") or att.get("new_sid") or "").strip()
+    srv_obj = slots_by_id.get(new_sid) if new_sid else None
+    if srv_obj is None and isinstance(new_srv, dict) and new_srv.get("id"):
+        srv_obj = new_srv
+    if not new_sid or srv_obj is None:
+        return None, None, "未找到有效新机登记，未自动续挂更优档"
+    want_holder = str(parent.get("holder") or "")
+    if want_holder and str(srv_obj.get("holder") or "") != want_holder:
+        return None, None, f"新机 {new_sid} 持有人与任务不一致，未自动续挂更优档，请人工核对"
+    if str(srv_obj.get("pool") or "") != str(mt["pool"]):
+        return None, None, f"新机 {new_sid} 所在池与命中档位 {mt['pool']} 不一致，未自动续挂更优档"
+    att_port = att.get("new_port")
+    if att_port not in (None, "", 0) and srv_obj.get("port") not in (None, "", 0):
+        if int(srv_obj["port"]) != int(att_port):
+            return None, None, f"新机 {new_sid} 端口与新作业记录不一致，未自动续挂更优档"
+    brec = boots.get(new_sid) if isinstance(boots, dict) else None
+    att_jid = str(att.get("new_job_id") or "").strip()
+    boot_jid = str((brec or {}).get("job_id") or "").strip() if isinstance(brec, dict) else ""
+    if att_jid and boot_jid and att_jid != boot_jid:
+        return None, None, f"新机 {new_sid} 作业记录已变化（{att_jid} ≠ {boot_jid}），未自动续挂更优档"
+    ok_src, src_why = check_source_eligible(cfg, srv_obj)
+    if not ok_src:
+        return None, None, f"新机 {new_sid} 不符合跨池迁移条件（{src_why}），未继续等更优档"
+    return srv_obj, new_sid, None
+
+
+def _append_upgrade_child(
+    st: dict[str, Any],
+    parent: dict[str, Any],
+    cfg: dict,
+    *,
+    cur_now: float,
+    ts: int,
+    slots_by_id: dict[str, dict[str, Any]],
+    boots: dict[str, Any],
+    new_srv: dict[str, Any] | None,
+    from_status: str | None,
+    rng: random.Random | None,
+    spawned_log: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """在已持有 grab.json 文件锁的事务内按安全红线追加阶梯升级子任务（所有自动续挂强制 force_ack=False）。"""
+    if parent.get("status") != "done" or parent.get("followup_task_id") or not parent.get("continue_upgrade"):
+        return None, None
+    targets = task_targets(parent)
+    mt = parent.get("matched_target")
+    if not isinstance(mt, dict) or not mt.get("pool"):
+        return None, None
+    matched_tier = int(mt.get("tier") or 1)
+    matched_idx = matched_tier - 1
+    if matched_idx <= 0 or matched_idx >= len(targets):
+        return None, None
+    better_raw = targets[:matched_idx]
+    if not better_raw:
+        return None, None
+    exp = parent.get("expires_at")
+    if exp is not None and cur_now >= float(exp):
+        note = "守候期已满，未继续等更优档"
+        if note not in str(parent.get("last_note") or ""):
+            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+        return None, note
+    srv_obj, new_sid, reject_why = _verify_upgrade_new_server(
+        cfg, parent, mt, slots_by_id=slots_by_id, boots=boots, new_srv=new_srv, from_status=from_status,
+    )
+    if srv_obj is None or not new_sid:
+        if reject_why:
+            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{reject_why}"
+        return None, reject_why
+    dup = next((x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES and x.get("sid") == new_sid), None)
+    if dup is not None:
+        note = f"新机 {new_sid} 已有活跃抢卡任务（{dup['id']}），未重复续挂"
+        parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+        return None, note
+    cur_pool = str(srv_obj.get("pool") or mt["pool"])
+    better = [x for x in better_raw if x["pool"] != cur_pool]
+    if not better:
+        return None, None
+
+    att = parent.get("attempt") if isinstance(parent.get("attempt"), dict) else {}
+    brec = boots.get(new_sid) if isinstance(boots, dict) else None
+    new_jid = P.job_id({"id": att.get("new_job_id") or (brec.get("job_id") if isinstance(brec, dict) else None)})
+    cid = f"g_{secrets.token_hex(4)}"
+    better_route = " → ".join(x["pool"] for x in better)
+    # 强停授权仅绑定原任务与原源作业生命周期，所有自动续挂子任务统一关闭强停授权（#1108 红队 P0）
+    child: dict[str, Any] = {
+        "id": cid,
+        "rev": 1,
+        "request_id": None,
+        "mode": "migrate",
+        "priority": _task_priority(parent),
+        "status": "waiting",
+        "sid": new_sid,
+        "source_job_id": new_jid,
+        "source_job": str(srv_obj.get("job") or parent.get("holder") or ""),
+        "source_port": int(srv_obj.get("port") or att.get("new_port") or 0),
+        "source_mine": bool(srv_obj.get("mine")),
+        "holder": str(srv_obj.get("holder") or parent.get("holder") or ""),
+        "source_pool": cur_pool,
+        "targets": copy.deepcopy(better),
+        "matched_target": None,
+        "target_pool": better[0]["pool"],
+        "target_spec": better[0]["spec"] or None,
+        "gpus": int(parent.get("gpus") or 1),
+        "force_ack": False,
+        "force_ack_by": None,
+        "force_ack_at": None,
+        "continue_upgrade": bool(parent.get("continue_upgrade")),
+        "parent_task_id": parent["id"],
+        "followup_task_id": None,
+        "created_at": ts,
+        "created_by": parent.get("created_by"),
+        "updated_at": ts,
+        "expires_at": exp,
+        "err_count": 0,
+        "next_retry_at": None,
+        "last_reason": None,
+        "last_note": f"由任务 {parent['id']}（命中 #{matched_tier} · {cur_pool}）自动续挂，继续守候更优档位（默认不强停在跑实验）",
+        "last_err": None,
+        "warned": {},
+        "attempt": None,
+    }
+    st["tasks"].append(child)
+    parent["followup_task_id"] = cid
+    up_note = f"已切到 #{matched_tier} {cur_pool}，已自动续挂更高档位 {better_route}（任务 {cid}，默认不强停实验）"
+    parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{up_note}"
+    if st.get("next_check_at") is None:
+        st["next_check_at"] = next_random_check_at(cur_now, st["settings"], rng=rng)
+    spawned_log.append({
+        "kind": "grab", "host": new_sid, "who": parent.get("created_by") or child["holder"],
+        "msg": f"阶梯升级自动续挂任务 {cid}（父任务 {parent['id']}）：{new_sid}（{cur_pool} → {better_route}），{child['gpus']} 卡（默认不强停实验）",
+    })
+    return copy.deepcopy(child), up_note
+
+
+def complete_task_and_maybe_upgrade(
+    cfg: dict,
+    task_id: str,
+    *,
+    now: float | None = None,
+    done_note: str,
+    attempt_patch: dict[str, Any] | None = None,
+    clear_err: bool = False,
+    new_srv: dict[str, Any] | None = None,
+    allow_upgrade: bool = True,
+    rng: random.Random | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+    """在单次 grab.json 锁事务内原子将父任务置 done 并按需生成阶梯升级续挂子任务（杜绝两步间崩溃丢续挂，唯一实现）。"""
+    cur_now = board_now() if now is None else float(now)
+    ts = round(cur_now)
+    boots = load_json(F.state_file("boot.json"), {})
+    slots_by_id = {x["id"]: x for x in FB.slots(cfg)}
+    spawned_log: list[dict[str, Any]] = []
+
+    def _mutate(st: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+        parent = _find_task(st, task_id)
+        prev_status = str(parent.get("status") or "")
+        parent["status"] = "done"
+        parent["done_at"] = ts
+        parent["last_reason"] = None
+        parent["last_note"] = done_note
+        if clear_err:
+            parent["err_count"] = 0
+            parent["last_err"] = None
+        att = parent.get("attempt")
+        if isinstance(att, dict):
+            att["stage"] = "done"
+            if attempt_patch:
+                att.update(attempt_patch)
+        child: dict[str, Any] | None = None
+        up_note: str | None = None
+        if allow_upgrade:
+            child, up_note = _append_upgrade_child(
+                st, parent, cfg, cur_now=cur_now, ts=ts, slots_by_id=slots_by_id,
+                boots=boots, new_srv=new_srv, from_status=prev_status, rng=rng, spawned_log=spawned_log,
+            )
+        parent["rev"] = int(parent.get("rev") or 0) + 1
+        parent["updated_at"] = ts
+        return copy.deepcopy(parent), child, up_note
+
+    parent_out, child_out, note_out = edit_state(_mutate)
+    if spawned_log:
+        log_events(spawned_log, cur_now)
+    return parent_out, child_out, note_out
+
+
 def spawn_upgrade_followup(
     cfg: dict,
     parent_task_id: str,
@@ -1387,11 +1658,7 @@ def spawn_upgrade_followup(
     new_srv: dict[str, Any] | None = None,
     rng: random.Random | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """命中次优档位并彻底完结（done）后，原子创建承接的跨池迁移任务继续守候更优档位（唯一实现，#1108）。
-    - 仅在 status == 'done'、continue_upgrade=True、matched_index > 0、未生成 followup_task_id 时触发；
-    - 严禁在 cleanup_failed / needs_reconcile 时触发（防双机变三机）；
-    - open 模式转 migrate 强制 force_ack=False（保护新机可能刚跑起的实验）；migrate 继承原 force_ack/priority/expires_at。
-    返回 (child_task | None, reason_note | None)。"""
+    """对已处于 done 的任务幂等补建阶梯升级续挂子任务（与 complete_task_and_maybe_upgrade 共用唯一核心逻辑）。"""
     cur_now = board_now() if now is None else float(now)
     ts = round(cur_now)
     boots = load_json(F.state_file("boot.json"), {})
@@ -1400,120 +1667,16 @@ def spawn_upgrade_followup(
 
     def _mutate(st: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
         parent = _find_task(st, parent_task_id)
-        if parent.get("status") != "done":
-            return None, None
-        if parent.get("followup_task_id"):
-            return None, None
-        if not parent.get("continue_upgrade"):
-            return None, None
-        targets = task_targets(parent)
-        mt = parent.get("matched_target")
-        if not isinstance(mt, dict) or not mt.get("pool"):
-            return None, None
-        matched_tier = int(mt.get("tier") or 1)
-        matched_idx = matched_tier - 1
-        if matched_idx <= 0 or matched_idx >= len(targets):
-            return None, None
-        better_raw = targets[:matched_idx]
-        if not better_raw:
-            return None, None
-        exp = parent.get("expires_at")
-        if exp is not None and cur_now >= float(exp):
-            note = "守候期已满，未继续等更优档"
-            if note not in str(parent.get("last_note") or ""):
-                parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
-                parent["rev"] = int(parent.get("rev") or 0) + 1
-                parent["updated_at"] = ts
-            return None, note
-        att = parent.get("attempt") if isinstance(parent.get("attempt"), dict) else {}
-        new_sid = str((new_srv or {}).get("id") or att.get("new_sid") or "").strip()
-        srv_obj = slots_by_id.get(new_sid) if new_sid else None
-        if srv_obj is None and isinstance(new_srv, dict) and new_srv.get("id"):
-            srv_obj = new_srv
-        if not new_sid or srv_obj is None:
-            note = "未找到有效新机登记，未自动续挂更优档"
-            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
-            parent["rev"] = int(parent.get("rev") or 0) + 1
-            parent["updated_at"] = ts
-            return None, note
-        dup = next(
-            (x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES and x.get("sid") == new_sid),
-            None,
+        before_note = parent.get("last_note")
+        before_fid = parent.get("followup_task_id")
+        child, note = _append_upgrade_child(
+            st, parent, cfg, cur_now=cur_now, ts=ts, slots_by_id=slots_by_id,
+            boots=boots, new_srv=new_srv, from_status=None, rng=rng, spawned_log=spawned_log,
         )
-        if dup is not None:
-            note = f"新机 {new_sid} 已有活跃抢卡任务（{dup['id']}），未重复续挂"
-            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
+        if parent.get("last_note") != before_note or parent.get("followup_task_id") != before_fid:
             parent["rev"] = int(parent.get("rev") or 0) + 1
             parent["updated_at"] = ts
-            return None, note
-        ok_src, src_why = check_source_eligible(cfg, srv_obj)
-        if not ok_src:
-            note = f"新机 {new_sid} 不符合跨池迁移条件（{src_why}），未继续等更优档"
-            parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
-            parent["rev"] = int(parent.get("rev") or 0) + 1
-            parent["updated_at"] = ts
-            return None, note
-        cur_pool = str(srv_obj.get("pool") or mt["pool"])
-        better = [x for x in better_raw if x["pool"] != cur_pool]
-        if not better:
-            return None, None
-
-        is_from_migrate = parent.get("mode") == "migrate"
-        child_force = bool(parent.get("force_ack")) if is_from_migrate else False
-        brec = boots.get(new_sid) if isinstance(boots, dict) else None
-        new_jid = P.job_id({"id": att.get("new_job_id") or (brec.get("job_id") if isinstance(brec, dict) else None)})
-        cid = f"g_{secrets.token_hex(4)}"
-        better_route = " → ".join(x["pool"] for x in better)
-        child: dict[str, Any] = {
-            "id": cid,
-            "rev": 1,
-            "request_id": None,
-            "mode": "migrate",
-            "priority": _task_priority(parent),
-            "status": "waiting",
-            "sid": new_sid,
-            "source_job_id": new_jid,
-            "source_job": str(srv_obj.get("job") or parent.get("holder") or ""),
-            "source_port": int(srv_obj.get("port") or att.get("new_port") or 0),
-            "source_mine": bool(srv_obj.get("mine")),
-            "holder": str(srv_obj.get("holder") or parent.get("holder") or ""),
-            "source_pool": cur_pool,
-            "targets": copy.deepcopy(better),
-            "matched_target": None,
-            "target_pool": better[0]["pool"],
-            "target_spec": better[0]["spec"] or None,
-            "gpus": int(parent.get("gpus") or 1),
-            "force_ack": child_force,
-            "force_ack_by": parent.get("force_ack_by") if child_force else None,
-            "force_ack_at": parent.get("force_ack_at") if child_force else None,
-            "continue_upgrade": bool(parent.get("continue_upgrade")),
-            "parent_task_id": parent["id"],
-            "followup_task_id": None,
-            "created_at": ts,
-            "created_by": parent.get("created_by"),
-            "updated_at": ts,
-            "expires_at": exp,
-            "err_count": 0,
-            "next_retry_at": None,
-            "last_reason": None,
-            "last_note": f"由任务 {parent['id']}（命中 #{matched_tier} · {cur_pool}）自动续挂，继续守候更优档位",
-            "last_err": None,
-            "warned": {},
-            "attempt": None,
-        }
-        st["tasks"].append(child)
-        parent["followup_task_id"] = cid
-        up_note = f"已切到 #{matched_tier} {cur_pool}，已自动续挂更高档位 {better_route}（任务 {cid}）"
-        parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{up_note}"
-        parent["rev"] = int(parent.get("rev") or 0) + 1
-        parent["updated_at"] = ts
-        if st.get("next_check_at") is None:
-            st["next_check_at"] = next_random_check_at(cur_now, st["settings"], rng=rng)
-        spawned_log.append({
-            "kind": "grab", "host": new_sid, "who": parent.get("created_by") or child["holder"],
-            "msg": f"阶梯升级自动续挂任务 {cid}（父任务 {parent['id']}）：{new_sid}（{cur_pool} → {better_route}），{child['gpus']} 卡",
-        })
-        return copy.deepcopy(child), up_note
+        return child, note
 
     child, note = edit_state(_mutate)
     if spawned_log:

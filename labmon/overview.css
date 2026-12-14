@@ -747,6 +747,11 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .grab-tier-acts { display: inline-flex; gap: 4px; flex: 0 0 auto; }
 .grab-tier-acts .btn { padding: 3px 7px; min-width: 28px; }
 .grab-up-ck { margin-top: 4px; font-size: 12.5px; color: var(--fg); }
+.grab-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.grab-cfg-fold { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.grab-cfg-fold > summary { cursor: pointer; color: var(--muted); user-select: none; }
+#fleet-grab-drawer .ao-sec-hd { flex-wrap: wrap; }
+#fleet-grab-drawer .ao-sec-hd > b { white-space: nowrap; flex-shrink: 0; }
 .grab-adv { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
 .grab-adv > summary { cursor: pointer; color: var(--muted); user-select: none; }
 .grab-adv-body { margin-top: 8px; }

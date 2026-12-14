@@ -43,6 +43,7 @@ let GRAB = {
   err: null,
   msg: null,
   histOpen: false,
+  cfgOpen: false,
   cfgDraft: null,
   cfgBusy: false,
   cfgErr: null,
@@ -193,8 +194,10 @@ function grabSourceEligibility(x) {
 function grabKnownPools() {
   const v = grabView(), out = new Map();
   for (const [p, priv] of fPools()) {
-    const info = fops().pools?.[p] || {};
-    out.set(p, {
+    const name = String(p || "").trim();
+    if (!name) continue;
+    const info = fops().pools?.[name] || {};
+    out.set(name, {
       private: !!priv,
       avail_gpus: info.avail_gpus ?? null,
       exhausted: !!info.exhausted,
@@ -203,8 +206,10 @@ function grabKnownPools() {
     });
   }
   for (const [p, info] of Object.entries(v?.pools || {})) {
-    const prev = out.get(p) || {};
-    out.set(p, {
+    const name = String(p || "").trim();
+    if (!name) continue;
+    const prev = out.get(name) || {};
+    out.set(name, {
       ...prev,
       ...info,
       specs: (info.specs && info.specs.length) ? info.specs : (prev.specs || []),
@@ -260,10 +265,26 @@ function grabApplyView(data) {
   if (typeof data.server_time === "number" && Number.isFinite(data.server_time)) {
     GRAB.offset = data.server_time - Date.now() / 1000;
   }
-  if (GWIZ?.open && !GWIZ.waitTouched) {
-    const defH = grabCurSettings().default_wait_h;
-    GWIZ.wait_h = defH === 0 ? 48 : defH;
-    GWIZ.infinite = defH === 0;
+  if (GWIZ?.open) {
+    if (!GWIZ.waitTouched) {
+      const defH = grabCurSettings().default_wait_h;
+      GWIZ.wait_h = defH === 0 ? 48 : defH;
+      GWIZ.infinite = defH === 0;
+    }
+    let filled = false;
+    if (Array.isArray(GWIZ.targets)) {
+      for (let i = 0; i < GWIZ.targets.length; i++) {
+        if (!String(GWIZ.targets[i]?.pool || "").trim()) {
+          const avail = grabWizAvailablePools(GWIZ, i);
+          if (avail.length) {
+            GWIZ.targets[i] = {pool: avail[0][0], spec: ""};
+            filled = true;
+          }
+        }
+      }
+      grabWizSyncLegacy(GWIZ);
+    }
+    if (filled && LIVE && canOps()) grabRunPreview();
   }
 }
 
@@ -316,7 +337,7 @@ function grabLeave() {
   GRAB.prioEdit = null;
   GRAB.err = null;
   GRAB.msg = null;
-  if (!GRAB.cfgBusy) { GRAB.cfgDraft = null; GRAB.cfgErr = null; GRAB.cfgMsg = null; }
+  if (!GRAB.cfgBusy) { GRAB.cfgOpen = false; GRAB.cfgDraft = null; GRAB.cfgErr = null; GRAB.cfgMsg = null; }
   if (GWIZ && !GWIZ.busy) GWIZ = null;
 }
 
@@ -650,11 +671,18 @@ async function grabAct(act, d = {}) {
     return render(false);
   }
   if (act === "wiz-tier-add") {
-    if (!GWIZ || (GWIZ.targets || []).length >= GRAB_MAX_TARGETS) return;
-    const avail = grabWizAvailablePools(GWIZ);
+    if (!GWIZ) return;
+    const cur = [...(GWIZ.targets || [])];
+    const emptyIdx = cur.findIndex(t => !String(t?.pool || "").trim());
+    const avail = grabWizAvailablePools(GWIZ, emptyIdx);
     if (!avail.length) return;
-    const next = [...(GWIZ.targets || []), {pool: avail[0][0], spec: ""}];
-    grabWizMutate({targets: next});
+    if (emptyIdx >= 0) {
+      cur[emptyIdx] = {pool: avail[0][0], spec: ""};
+    } else {
+      if (cur.length >= GRAB_MAX_TARGETS) return;
+      cur.push({pool: avail[0][0], spec: ""});
+    }
+    grabWizMutate({targets: cur});
     return;
   }
   if (act === "wiz-tier-up" || act === "wiz-tier-down" || act === "wiz-tier-del") {
@@ -855,7 +883,7 @@ function grabInput(el, evType) {
 
 function grabSettingsHtml(v) {
   const ops = canOps(), c = v?.summary || {waiting: 0, running: 0, paused: 0, attention: 0};
-  const dr = grabCfgDraft(), {bad, errs, body} = grabCheckCfg();
+  const cur = grabCurSettings(), dr = grabCfgDraft(), {bad, errs, body} = grabCheckCfg();
   const lc = v?.last_check, lcTs = safeTs(lc?.t);
   const lcTxt = lcTs ? `上次巡检 ${lcTs}${lc.note ? " · " + lc.note : ""}` : "尚无巡检记录";
   const dis = !ops || GRAB.cfgBusy ? " disabled" : "";
@@ -864,31 +892,35 @@ function grabSettingsHtml(v) {
     c.paused > 0 ? `<button type="button" class="btn mini-btn" data-grab="resume-all" ${GRAB.busy ? "disabled" : ""} ${tip("恢复全部已暂停的任务继续守候（已熔断任务需单条核对后恢复）")}>${icon("play")}全部恢复</button>` : "",
   ].filter(Boolean).join("") : "";
   const numFld = (k, label, lo, hi, tipTxt = "") => `<label for="grab-cfg-${k}" ${tipTxt ? tip(tipTxt) : ""}>${label}<input id="grab-cfg-${k}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" data-grab-cfg="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}"${dis}></label>`;
-  return `<section class="ao-sec" id="grab-settings">
-    <div class="ao-sec-hd">
-      <div><b>巡检节奏与队列状态</b><div class="sm mut">多任务共享单轮一次池查询，无守候任务时零巡检、零平台请求</div></div>
+  const cfgOpen = !!(GRAB.cfgOpen || GRAB.cfgDraft || GRAB.cfgErr || GRAB.cfgMsg);
+  const cfgSum = `巡检节奏设置（${cur.min_min}–${cur.max_min} 分钟 · 默认 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
+  return `<section class="ao-sec grab-bar-sec" id="grab-settings">
+    <div class="grab-status-bar">
+      <div class="ao-tags">
+        <span class="badge ${c.waiting ? "b-ok" : "b-mute"}">守候中 ${c.waiting || 0}</span>
+        ${c.running ? `<span class="badge b-warn">执行中 ${c.running}</span>` : ""}
+        ${c.paused ? `<span class="badge b-mute">已暂停 ${c.paused}</span>` : ""}
+        ${c.attention ? `<span class="badge b-bad">待处理 ${c.attention}</span>` : ""}
+        <span class="chip" data-grab-cd>下次巡检：${esc(grabCountdownText(v))}</span>
+      </div>
       <div class="row wrap" style="gap:6px">${batchBtns}${LIVE ? `<button type="button" class="btn mini-btn" data-grab="refresh" ${GRAB.loading ? "disabled" : ""}>${icon("renew")}${GRAB.loading ? "刷新中…" : "刷新"}</button>` : ""}</div>
     </div>
-    <div class="ao-tags">
-      <span class="badge ${c.waiting ? "b-ok" : "b-mute"}">守候中 ${c.waiting || 0}</span>
-      ${c.running ? `<span class="badge b-warn">执行中 ${c.running}</span>` : ""}
-      ${c.paused ? `<span class="badge b-mute">已暂停 ${c.paused}</span>` : ""}
-      ${c.attention ? `<span class="badge b-bad">待处理 ${c.attention}</span>` : ""}
-      <span class="chip" data-grab-cd>下次巡检：${esc(grabCountdownText(v))}</span>
-      <span class="sm mut">${esc(lcTxt)}</span>
-    </div>
-    <div class="ao-gd-bar" style="margin-top:10px">
-      <div class="ao-grid">
-        ${numFld("min_min", "最短间隔（分钟）", 1, 60, "每次巡检后随机等待的最小分钟数（1–60）")}
-        ${numFld("max_min", "最长间隔（分钟）", 1, 60, "每次巡检后随机等待的最大分钟数（1–60，与最短相等即固定间隔）")}
-        ${numFld("default_wait_h", "默认守候（小时，0=无限）", 0, 720, "新建任务缺省守候时长；填 0 表示无限守候")}
+    <details class="dfold grab-cfg-fold" data-grabcfgfold${cfgOpen ? " open" : ""}>
+      <summary class="sm">${esc(cfgSum)}</summary>
+      <div class="sm mut" style="margin-top:6px">多任务共享单轮一次池查询，无守候任务时零巡检、零平台请求 · ${esc(lcTxt)}</div>
+      <div class="ao-gd-bar" style="margin-top:8px">
+        <div class="ao-grid">
+          ${numFld("min_min", "最短间隔（分钟）", 1, 60, "每次巡检后随机等待的最小分钟数（1–60）")}
+          ${numFld("max_min", "最长间隔（分钟）", 1, 60, "每次巡检后随机等待的最大分钟数（1–60，与最短相等即固定间隔）")}
+          ${numFld("default_wait_h", "默认守候（小时，0=无限）", 0, 720, "新建任务缺省守候时长；填 0 表示无限守候")}
+        </div>
+        ${ops ? `<div class="ao-gd-acts"><button type="button" class="btn" data-grab="cfg-reset" ${!GRAB.cfgDraft || GRAB.cfgBusy ? "disabled" : ""}>重置</button><button type="button" class="btn pri" data-grab="cfg-save" ${!body || GRAB.cfgBusy ? "disabled" : ""}>${GRAB.cfgBusy ? "保存中…" : "保存巡检设置"}</button></div>` : ""}
       </div>
-      ${ops ? `<div class="ao-gd-acts"><button type="button" class="btn" data-grab="cfg-reset" ${!GRAB.cfgDraft || GRAB.cfgBusy ? "disabled" : ""}>重置</button><button type="button" class="btn pri" data-grab="cfg-save" ${!body || GRAB.cfgBusy ? "disabled" : ""}>${GRAB.cfgBusy ? "保存中…" : "保存巡检设置"}</button></div>` : ""}
-    </div>
-    <div class="rn-err" data-grab-cfghint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
-    ${GRAB.cfgErr ? `<div class="rn-err" role="alert">${esc(GRAB.cfgErr)}</div>` : ""}
-    ${GRAB.cfgMsg ? `<div class="rn-state" role="status">${esc(GRAB.cfgMsg)}</div>` : ""}
-    ${!ops ? `<div class="sm mut" style="margin-top:6px">${opsNote()}</div>` : ""}
+      <div class="rn-err" data-grab-cfghint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
+      ${GRAB.cfgErr ? `<div class="rn-err" role="alert">${esc(GRAB.cfgErr)}</div>` : ""}
+      ${GRAB.cfgMsg ? `<div class="rn-state" role="status">${esc(GRAB.cfgMsg)}</div>` : ""}
+      ${!ops ? `<div class="sm mut" style="margin-top:6px">${opsNote()}</div>` : ""}
+    </details>
   </section>`;
 }
 
@@ -924,6 +956,8 @@ function grabPreviewHtml(W) {
         mark = "✓"; cls = "ok";
         const avTxt = tc.free_gpus != null ? `有空 ${tc.free_gpus} 卡` : "有空";
         stateTxt = `${avTxt} · 可直接开`;
+      } else if (tc.unknown_free && tc.quota?.ok !== false) {
+        stateTxt = "余量待查（创建后巡检核对）";
       } else {
         const whyShort = tc.exhausted ? "满卡" : (!tc.quota?.ok ? "配额满" : (tc.reasons?.[0] || "暂不可开"));
         stateTxt = `${whyShort}（守候）`;
@@ -1017,7 +1051,7 @@ function grabWizardHtml() {
   }).join("");
   const canAddMore = targets.length < GRAB_MAX_TARGETS && grabWizAvailablePools(W).length > 0;
   const upgradeRow = multiTier
-    ? `<label class="pop-ck grab-up-ck"><input type="checkbox" id="gw-upgrade" data-gw="continue_upgrade"${W.continue_upgrade ? " checked" : ""}> 抢到次优档后自动继续等更优档 <span class="sm mut">（先落次优池保底，完成后自动续挂更高优先级目标池）</span></label>`
+    ? `<label class="pop-ck grab-up-ck"><input type="checkbox" id="gw-upgrade" data-gw="continue_upgrade"${W.continue_upgrade ? " checked" : ""}> 抢到次优档后自动继续等更优档 <span class="sm mut">（先落次优池保底，完成后自动续挂更高优先级池；续挂任务默认不继承强停授权）</span></label>`
     : "";
   const tierSecHtml = `<div class="grab-fld" style="margin-top:8px">
     <div class="grab-tiers-hd">
@@ -1064,7 +1098,7 @@ function grabWizardHtml() {
   const forceBox = isMig ? `<div class="rk-need" style="margin-top:10px">
     <div class="sm"><b>先开后停策略：</b>新机确认运行、SSH、登记与必需服务全部就绪后才会停止旧机。本策略保障资源连续，但不会无损迁移运行中的实验进程。</div>
     <label class="pop-ck" style="margin-top:6px"><input type="checkbox" id="gw-force" data-gw="force_ack"${W.force_ack ? " checked" : ""}> 允许强停这台机上正在跑的实验（已沟通 / 自用）</label>
-    <div class="sm mut" style="margin-top:4px">默认关闭：未勾选时仅在源机空闲、仅保活或已停机时切换；勾选授权仅绑定本任务及当前源作业生命周期。</div>
+    <div class="sm mut" style="margin-top:4px">默认关闭：未勾选时仅在源机空闲、仅保活或已停机时切换；勾选授权仅绑定本任务及当前源作业生命周期（自动续挂的阶梯升级任务不继承强停授权）。</div>
   </div>` : "";
 
   const pvHtml = grabPreviewHtml(W);

@@ -2925,9 +2925,11 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
 function registerFleetGrab(ctx) {
   const {fs, path, ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
   ta("overview", "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）", async () => {
-    // 0. 宽屏/窄屏向导下拉框与输入框占满列宽样式契约（防继承全局 .fld-in 120px 过窄折行）
+    // 0. 宽屏/窄屏向导下拉框与输入框占满列宽及窄屏节头防竖排样式契约
     const ovCss = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     has(ovCss, ".grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;", "向导下拉框与输入框必须铺满列宽防 120px 折行");
+    has(ovCss, "#fleet-grab-drawer .ao-sec-hd { flex-wrap: wrap; }", "抽屉节头必须允许换行防止窄屏右侧按钮挤扁标题");
+    has(ovCss, "#fleet-grab-drawer .ao-sec-hd > b { white-space: nowrap; flex-shrink: 0; }", "抽屉节头标题必须 nowrap + flex-shrink:0 防止中文竖排折字");
     const SG = JSON.parse(JSON.stringify(J("overview_grab.json")));
     const calls = [];
     const gv = SG.fleet.ops.grab_view;
@@ -3002,6 +3004,9 @@ function registerFleetGrab(ctx) {
     ok(run(A, "(() => { const s0 = D.fleet.ops.grab_view.settings.default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = null; const v = grabCurSettings().default_wait_h; D.fleet.ops.grab_view.settings.default_wait_h = s0; return v === 0; })()"), "default_wait_h=null 必须映射为 0（无限）而非回退 48");
     const gDrw = drw(A, "#/hosts/scm/grab");
     clean(gDrw, "#1098 自动抢卡抽屉");
+    has(gDrw, 'class="grab-status-bar"', "抽屉顶部应渲染 1 行紧凑状态条");
+    has(gDrw, "巡检节奏设置（1–5 分钟 · 默认 48h）", "巡检参数表单应默认收进折叠摘要栏");
+    ok(!/<details[^>]*data-grabcfgfold[^>]*\bopen\b/.test(gDrw), "巡检节奏设置折叠区默认必须处于关闭状态");
     has(gDrw, "P0", "优先级 0 任务必须展示为 P0 而非 P50");
     has(gDrw, "pool-backup", "守候队列应展示多档位备选池");
     has(gDrw, "第1档 pool-private 满卡；第2档 pool-backup 配额满", "守候队列应展示逐档紧凑未命中原因");
@@ -3120,6 +3125,35 @@ function registerFleetGrab(ctx) {
     respSettings = {min_min: 1, max_min: 5, default_wait_h: 168};
     await run(SyncCtx, "grabLoad(true)");
     ok(run(SyncCtx, "GWIZ.waitTouched === true && Number(GWIZ.wait_h) === 24"), "用户手工修改守候时长后异步加载绝不得覆盖");
+
+    // (4) 红队回归：未知余量显示「余量待查（创建后巡检核对）」不误标「可直接开」；空池过滤与异步回填不造空第 1 档
+    const unkHtml = run(A, `grabPreviewHtml({pv: {
+      ok: false, can_create: true, block_reason: null, template_ok: true,
+      target_checks: [{tier: 1, pool: "pool-public", spec: "", resolved_spec: null, template_ok: true,
+        free_gpus: null, unknown_free: true, exhausted: false, quota: {ok: true, note: "公用池当前 2 卡"},
+        ok: false, reasons: ["余量待查（创建后巡检核对）"]}],
+      quota: {ok: true, note: "公用池当前 2 卡"}, risks: [],
+    }})`);
+    has(unkHtml, "余量待查（创建后巡检核对）", "未知余量预检应明确提示余量待查");
+    ok(!unkHtml.includes("可直接开"), "未知余量绝不可误标可直接开");
+    const SBlank = JSON.parse(JSON.stringify(SG));
+    SBlank.fleet.ops.pools = {"": {id: "", specs: []}, "   ": {id: "", specs: []}};
+    SBlank.fleet.servers.forEach(x => { x.pool = ""; });
+    SBlank.fleet.mine.forEach(x => { x.pool = ""; });
+    delete SBlank.fleet.ops.grab_view;
+    const BlankCtx = mkCtx(ovSrc, SBlank, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
+      if (String(u).includes("fleet/grab.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({})};
+    }});
+    const bTimers = [];
+    BlankCtx.setTimeout = fn => { bTimers.push(fn); return bTimers.length; };
+    drw(BlankCtx, "#/hosts/scm/grab/new");
+    ok(run(BlankCtx, "grabKnownPools().every(([p]) => p.trim().length > 0)"), "grabKnownPools 必须过滤空池名");
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool === ""'), "初始无池时向导保留待填第 1 档");
+    for (let step = 0; step < 10 && bTimers.length; step++) await bTimers.shift()();
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool !== ""'), "grabApplyView 异步回包后应自动回填空档位");
+    run(BlankCtx, 'GWIZ.targets = [{pool: "", spec: ""}]; grabAct("wiz-tier-add");');
+    ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool !== ""'), "点击 + 添加备选池遇空档应优先补齐而非造空第 1 档");
 
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};

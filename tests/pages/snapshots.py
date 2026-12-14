@@ -2233,7 +2233,7 @@ def overview_grab() -> dict:
             "matched_target": None,
             "target_pool": "pool-private", "target_spec": None, "gpus": 1,
             "continue_upgrade": True, "parent_task_id": "g_done9", "followup_task_id": None,
-            "force_ack": True, "force_ack_by": "boss", "force_ack_at": NOW - 20 * H,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
             "created_at": NOW - 18 * H, "created_by": "boss", "updated_at": NOW - 180, "expires_at": NOW + 28 * H,
             "err_count": 0, "next_retry_at": None,
             "last_reason": "第1档 pool-private 满卡",

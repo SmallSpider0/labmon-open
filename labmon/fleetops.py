@@ -5717,6 +5717,14 @@ class _GrabPauseTask(Exception):
     """源机身份变化、被借用、入共有池或授权失效：自动暂停任务等待人工核对。"""
 
 
+class _GrabExpiredTask(Exception):
+    """提交前守候截止时间已到并已原子置 expired：安全结束且绝不向平台提交。"""
+
+
+class _GrabAbortedTask(Exception):
+    """提交前任务已被外部取消/暂停/状态变更：安全中止且绝不覆写现有状态。"""
+
+
 class _GrabNeedsReconcile(Exception):
     """提交意图已持久化后结果未知或新机未就绪：保留旧机原样，硬熔断禁止重提。"""
 
@@ -6001,9 +6009,15 @@ def _grab_record_error_and_notify(
     task_id: str, err: str, *, now: float, s: dict | None = None,
     notify_fn: _Notify | None = None, count_error: bool = True,
     last_reason: str | None = None,
+    expected_statuses: Container[str] = ("waiting", "running"),
+    expected_rev: int | None = None,
+    expected_attempt_id: str | None = None,
 ) -> tuple[bool, int, dict[str, Any]]:
     """记录抢卡任务非满卡错误；首次达到熔断阈值转 tripped 时统一写事件并通知管理员与持有人（唯一实现）。"""
-    tripped, cnt, t_after = FG.record_task_error(task_id, err, now=now, count_error=count_error, last_reason=last_reason)
+    tripped, cnt, t_after = FG.record_task_error(
+        task_id, err, now=now, count_error=count_error, last_reason=last_reason,
+        expected_statuses=expected_statuses, expected_rev=expected_rev, expected_attempt_id=expected_attempt_id,
+    )
     if tripped:
         msg = f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动熔断暂停：{err}"
         log_events([{"kind": "grab", "host": t_after.get("sid"), "who": t_after.get("holder"), "msg": msg}], now)
@@ -6123,11 +6137,14 @@ def _grab_submit_and_handoff(
 
     def _on_before_submit() -> None:
         nonlocal sent_local
-        outcome, cur_t = FG.mark_submitting(task_id, now=now_fn())
+        att_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
+        outcome, cur_t = FG.mark_submitting(task_id, now=now_fn(), expected_attempt_id=att_id)
         if outcome == "paused":
             raise _GrabPauseTask(cur_t.get("last_note") or "提交前收到暂停请求，已安全暂停，未向平台提交")
+        if outcome == "expired":
+            raise _GrabExpiredTask(cur_t.get("last_note") or "提交前守候已到期，已自动结束，未向平台提交")
         if outcome != "submitting":
-            raise _GrabPauseTask(f"提交前任务状态已变为 {cur_t.get('status')}，已中止提交")
+            raise _GrabAbortedTask(f"提交前任务状态已变为 {cur_t.get('status')}，已中止提交")
         sent_local = True
         mark_sent(True)
 
@@ -6217,14 +6234,36 @@ def _grab_handle_failure(
     task_id: str, task: dict[str, Any] | None, old: dict | None, cli: P.Client | None, r: _Run,
     exc: Exception, *, submit_sent: bool, locked_old_drain: bool, ovr: R.Override | None,
     old_lease_end: float | None, notify_fn: _Notify | None, now: float,
+    attempt_id: str | None = None,
 ) -> None:
-    """按抢卡异常类别统一落盘状态与告警（提交前退避/熔断、提交后硬熔断、停旧失败双机强告警）。"""
+    """按抢卡异常类别统一落盘状态与告警（提交前退避/熔断、提交后硬熔断、停旧失败双机强告警；严守 attempt_id 防复活）。"""
+    def _same_attempt(x: dict[str, Any]) -> bool:
+        if not attempt_id:
+            return True
+        att = x.get("attempt") if isinstance(x.get("attempt"), dict) else None
+        return bool(att and att.get("id") == attempt_id)
+
+    if isinstance(exc, (_GrabExpiredTask, FG.GrabExpiredError)):
+        _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
+        msg = str(exc)
+        r.done(msg)
+        if task is not None:
+            log_events([{"kind": "grab", "host": task.get("sid"), "who": task.get("holder"), "msg": msg}], now)
+            _grab_notify(task, msg, s=old, notify_fn=notify_fn)
+        return
+    if isinstance(exc, _GrabAbortedTask):
+        _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
+        r.done(str(exc))
+        return
     if isinstance(exc, _GrabSkipBusy):
         _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
         msg = str(exc)
 
         def _back_busy(x: dict[str, Any]) -> None:
+            if x.get("status") != "running" or not _same_attempt(x):
+                return
             x["status"] = "paused" if x.pop("pause_requested", False) else "waiting"
+            x["err_count"] = 0
             x["last_note"] = msg
             x["next_retry_at"] = None
             FG.reset_unsubmitted_match(x)
@@ -6239,7 +6278,10 @@ def _grab_handle_failure(
         msg = str(exc)
 
         def _back_gone(x: dict[str, Any]) -> None:
+            if x.get("status") != "running" or not _same_attempt(x):
+                return
             x["status"] = "paused" if x.pop("pause_requested", False) else "waiting"
+            x["err_count"] = 0
             x["last_note"] = msg
             x["last_reason"] = msg
             FG.reset_unsubmitted_match(x)
@@ -6253,7 +6295,7 @@ def _grab_handle_failure(
 
         def _mark_paused(x: dict[str, Any]) -> None:
             x.pop("pause_requested", None)
-            if x.get("status") not in FG.TERMINAL_STATUSES and x.get("status") not in ("needs_reconcile", "cleanup_failed"):
+            if x.get("status") in ("waiting", "running") and _same_attempt(x):
                 x["status"] = "paused"
                 x["last_note"] = msg
                 FG.reset_unsubmitted_match(x)
@@ -6288,7 +6330,10 @@ def _grab_handle_failure(
     _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
     if isinstance(exc, P.AuthError) and cli is not None:
         logout(f"自动抢卡时平台登录失效，已退出：{exc}", mark_expired=True, lost_why=str(exc), t=now, expect_cli=cli)
-    _, _, t_after = _grab_record_error_and_notify(task_id, str(exc), now=now, s=old, notify_fn=notify_fn, count_error=True)
+    _, _, t_after = _grab_record_error_and_notify(
+        task_id, str(exc), now=now, s=old, notify_fn=notify_fn, count_error=True,
+        expected_statuses=("running", "waiting", "submitting"), expected_attempt_id=attempt_id,
+    )
     r.fail(exc, t_after.get("last_note"))
 
 
@@ -6317,6 +6362,7 @@ def run_grab(
     r = _Run(pace)
     task: dict[str, Any] | None = None
     old: dict | None = None
+    attempt_id: str | None = None
     submit_sent = False
     locked_old_drain = False
     old_lease_end: float | None = None
@@ -6337,6 +6383,7 @@ def run_grab(
             task = FG.mark_running(
                 task_id, now=now_fn(), target_pool=target_pool, target_spec=target_spec, matched_tier=matched_tier,
             )
+        attempt_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
         if task.get("pause_requested"):
             raise _GrabPauseTask("收到暂停请求，已在提交前安全退出")
 
@@ -6408,16 +6455,10 @@ def run_grab(
         done_t = now_fn()
         hit_tag = f"（命中 #{plan['tier']} · {plan['pool']}）" if len(FG.task_targets(task)) > 1 else ""
         done_note = f"抢卡成功{hit_tag}：新机 {new_srv['id']}（{plan['pool']}，22→{ep['port']}）已就绪"
-        FG.update_task(
-            task_id,
-            lambda x: (
-                x.update(status="done", done_at=round(done_t), err_count=0, last_err=None, last_reason=None, last_note=done_note),
-                (x.get("attempt") or {}).update(stage="done"),
-            ),
-            now=done_t,
+        _, _up_child, up_note = FG.complete_task_and_maybe_upgrade(
+            cfg, task_id, now=done_t, done_note=done_note, clear_err=True, new_srv=new_srv, allow_upgrade=True,
         )
         FG.clear_warned(task_id, "busy")
-        _up_child, up_note = FG.spawn_upgrade_followup(cfg, task_id, now=done_t, new_srv=new_srv)
         full_note = f"{done_note}；{up_note}" if up_note else done_note
         r.done(full_note)
         log_events([{"kind": "grab_done", "host": new_srv["id"], "who": task.get("holder"),
@@ -6429,6 +6470,7 @@ def run_grab(
             task_id, task, old, cli, r, exc,
             submit_sent=submit_sent, locked_old_drain=locked_old_drain,
             ovr=ovr, old_lease_end=old_lease_end, notify_fn=notify_fn, now=now_fn(),
+            attempt_id=attempt_id,
         )
     finally:
         _trigger_wake()
@@ -6572,13 +6614,10 @@ def run_grab_resolve(
             old = next((x for x in FB.slots(cfg) if x["id"] == task.get("sid")), None)
             if old is not None:
                 _mark_off(hosts, old, {"id": task.get("source_job_id")} if task.get("source_job_id") else None, now_fn(), drop=True)
-            FG.update_task(
-                task_id,
-                lambda x: (x.update(status="done", done_at=round(now_fn()), last_note="已完成旧机登记清理并闭环"),
-                           (x.get("attempt") or {}).update(old_retired=True, stage="done")),
-                now=now_fn(),
+            _, _, up_note = FG.complete_task_and_maybe_upgrade(
+                cfg, task_id, now=now_fn(), done_note="已完成旧机登记清理并闭环",
+                attempt_patch={"old_retired": True}, allow_upgrade=(status == "cleanup_failed"),
             )
-            _, up_note = FG.spawn_upgrade_followup(cfg, task_id, now=now_fn())
             r.done(f"旧机登记已清理；{up_note}" if up_note else "旧机登记已清理")
             log_events([{"kind": "grab", "host": task.get("sid"), "who": account,
                          "msg": f"人工善后清理旧机登记，抢卡任务 {task_id} 闭环" + (f"（{up_note}）" if up_note else "")}], now_fn())
@@ -6616,14 +6655,10 @@ def run_grab_resolve(
                 stop_job(r, cli, cur_old["id"], oj_row, cur_old["job"], wait_s, poll,
                          hid=old_hid if C.is_scm_slot(cur_old) else None, pool=cur_old["pool"])
             _mark_off(hosts, cur_old, oj_row, now_fn(), drop=True)
-            FG.update_task(
-                task_id,
-                lambda x: (x.update(status="done", done_at=round(now_fn()), last_err=None,
-                                    last_note="人工善后已停止旧机并清理登记"),
-                           (x.get("attempt") or {}).update(old_stopped=True, old_retired=True, stage="done")),
-                now=now_fn(),
+            _, _, up_note = FG.complete_task_and_maybe_upgrade(
+                cfg, task_id, now=now_fn(), done_note="人工善后已停止旧机并清理登记",
+                attempt_patch={"old_stopped": True, "old_retired": True}, clear_err=True, allow_upgrade=True,
             )
-            _, up_note = FG.spawn_upgrade_followup(cfg, task_id, now=now_fn())
             r.done(f"已停止旧机并清理旧登记；{up_note}" if up_note else "已停止旧机并清理旧登记")
             log_events([{"kind": "grab_done", "host": task.get("sid"), "who": account,
                          "msg": f"人工善后重试停旧成功，抢卡任务 {task_id} 完成" + (f"（{up_note}）" if up_note else "")}], now_fn())
@@ -6696,13 +6731,10 @@ def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = No
         old = next((x for x in FB.slots(cfg) if x["id"] == task.get("sid")), None)
         if old is not None:
             _mark_off(hosts_ed, old, {"id": task.get("source_job_id")} if task.get("source_job_id") else None, now, drop=True)
-        FG.update_task(
-            task_id,
-            lambda x: (x.update(status="done", done_at=round(now), last_note="已完成旧机登记清理并闭环"),
-                       (x.get("attempt") or {}).update(old_retired=True, stage="done")),
-            now=now,
+        _, _, up_note = FG.complete_task_and_maybe_upgrade(
+            cfg, task_id, now=now, done_note="已完成旧机登记清理并闭环",
+            attempt_patch={"old_retired": True}, allow_upgrade=(task.get("status") == "cleanup_failed"),
         )
-        _, up_note = FG.spawn_upgrade_followup(cfg, task_id, now=now)
         log_events([{"kind": "grab", "host": task.get("sid"), "who": account,
                      "msg": f"人工善后清理旧机登记，抢卡任务 {task_id} 闭环" + (f"（{up_note}）" if up_note else "")}], now)
         return FG.view(cfg, t=now)
@@ -6746,82 +6778,81 @@ def _try_grab_before_recover(
     cfg: dict, s: dict, task: dict[str, Any], cli: P.Client, now: float, *,
     start_fn: _Start | None = None, human: Callable[[], None] = lambda: None,
 ) -> bool:
-    """源机挂有 waiting 抢卡任务且突然停机时，按 targets 顺序给目标池 1 次抢卡机会；全无卡则立即返回 False 交还 auto_recover 原池保卡。"""
-    targets = FG.task_targets(task)
-    if not targets:
+    """源机挂有 waiting 抢卡任务且突然停机时，复用统一逐档探测给目标池 1 次抢卡机会；全无卡/过期则立即返回 False 交还 auto_recover 原池保卡。"""
+    if FG.is_expired(task, now) or not FG.task_targets(task):
         return False
-    need_gpus = int(task.get("gpus") or 1)
     st_all = FG.load_state(strict=False)
     q_usage = FB.quota_usage(cfg)
     res_pair = FG.reserved_gpus_by_class(cfg, state=st_all)
-    src_clone = (boot().get(s["id"]) or {}).get("clone") if task.get("mode") == "migrate" else None
+    boots = boot()
+    rows: list[dict] = []
+    extra_specs: dict[str, list[dict]] = {}
+    extra_ids: dict[str, object] = {}
+    specs_cache: dict[str, list[dict]] = {}
+    specs_err_pools: dict[str, str] = {}
+    inspected_pools: list[str] = []
+    running_att_id: str | None = None
     try:
         human()
-        rows = cli.pools()
-        if isinstance(rows, list):
-            FB.merge_pool_rows(rows, now)
-        for tier, item in enumerate(targets, 1):
-            tpool = item["pool"]
-            tspec = item["spec"] or None
-            if FG.has_pending_cleanup(cfg, tpool, state=st_all) is not None:
-                continue
-            pid = FB.pool_id_of(tpool, pool_rows=rows)
-            if pid in (None, "") or not _pool_rows_has_capacity(rows, tpool, pid, need_gpus):
-                continue
-            q_chk = FG.quota_preview_for_pool(
-                cfg, tpool, mode=str(task.get("mode") or "migrate"), sid=task.get("sid"),
-                source_pool=task.get("source_pool"), gpus=need_gpus, state=st_all,
-                q=q_usage, reserved_pair=res_pair,
+        raw_rows = cli.pools()
+        rows = raw_rows if isinstance(raw_rows, list) else []
+        matched, _, _, _, auth_lost = _grab_probe_task_tiers(
+            cfg, cli, rows, task, st_all, now=now, next_at=None, boots=boots,
+            pool_cool=dict(st_all.get("pool_cool") or {}), q_usage=q_usage, res_pair=res_pair,
+            specs_cache=specs_cache, specs_err_pools=specs_err_pools,
+            inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+            human_fn=human, max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+        )
+        if rows or extra_specs:
+            FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
+        if auth_lost or matched is None:
+            return False
+        tpool, spec_id, tier, specs = matched
+        try:
+            running_task = FG.mark_running(
+                task["id"], now=now, target_pool=tpool, target_spec=spec_id,
+                matched_tier=tier, expected_rev=task.get("rev"),
             )
-            if not q_chk["ok"]:
-                continue
-            base, _, _ = FB.resolve_target_base(
-                cfg, target_pool=tpool, target_pool_id=pid,
-                source_clone=src_clone if isinstance(src_clone, dict) else None,
-                holder=str(task.get("holder") or ""), target_spec=tspec, pool_rows=rows,
-            )
-            if base is None:
-                continue
-            specs = FB.fetch_pool_specs(cli, pid, human, pool_rows=rows, allow_pool_refetch=False)
-            picked, _ = FB.pick_target_spec(specs, need_gpus, prefer_spec=tspec, require_zero_queue=True)
-            if picked is None:
-                continue
-            spec_id = str(picked["specificationId"])
-            FG.mark_running(task["id"], now=now, target_pool=tpool, target_spec=spec_id, matched_tier=tier)
-            (start_fn or start)(
-                "grab", cfg, ids=[s["id"]], account=task.get("created_by"), task_id=task["id"], auto_mode="grab",
-                target_pool=tpool, target_spec=spec_id, matched_tier=tier, pool_rows=rows, pool_specs=specs,
-            )
-            return True
-        return False
+            running_att_id = (running_task.get("attempt") or {}).get("id")
+        except FG.GrabError:
+            return False
+        (start_fn or start)(
+            "grab", cfg, ids=[s["id"]], account=task.get("created_by"), task_id=task["id"], auto_mode="grab",
+            target_pool=tpool, target_spec=spec_id, matched_tier=tier, pool_rows=rows, pool_specs=specs,
+        )
+        return True
     except Exception as exc:  # noqa: BLE001 — 目标池尝鲜失败立刻交还 auto_recover 保卡
         log(f"源机 {s['id']} 停机时优先抢目标池 {FG.format_targets_route(task)} 未命中，转交原池自动拉起：{exc}")
-        try:
-            def _revert(x: dict[str, Any]) -> None:
-                if x.get("status") == "running":
-                    x["status"] = "waiting"
-                    FG.reset_unsubmitted_match(x)
+        if running_att_id:
+            try:
+                def _revert(x: dict[str, Any]) -> None:
+                    att = x.get("attempt") if isinstance(x.get("attempt"), dict) else None
+                    if x.get("status") == "running" and att and att.get("id") == running_att_id:
+                        x["status"] = "waiting"
+                        FG.reset_unsubmitted_match(x)
 
-            FG.update_task(task["id"], _revert, now=now)
-        except Exception:  # noqa: BLE001
-            pass
+                FG.update_task(task["id"], _revert, now=now)
+            except Exception:  # noqa: BLE001
+                pass
         return False
 
 
 def _grab_probe_task_tiers(
     cfg: dict, cli: P.Client, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
-    *, now: float, next_at: int, boots: dict, pool_cool: dict[str, Any],
+    *, now: float, next_at: int | None, boots: dict, pool_cool: dict[str, Any],
     q_usage: dict[str, Any], res_pair: tuple[int, int],
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
-    inspected_pools: list[str], human_fn: Callable[[], None],
-) -> tuple[tuple[str, str, int, list[dict]] | None, list[str], str | None, bool]:
-    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，不重复刷平台 specs()）。
-    返回 (matched=(pool, spec_id, tier, specs) | None, tier_reasons, spec_err_msg | None, auth_lost)。"""
+    inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
+    human_fn: Callable[[], None], max_specs_probes: int = FG.MAX_SPECS_PROBES_PER_TICK,
+) -> tuple[tuple[str, str, int, list[dict]] | None, list[str], str | None, bool, bool]:
+    """按 targets 顺序逐档探测单个抢卡任务（复用同轮 specs_cache，严守单轮池预算，不逐池写盘）。
+    返回 (matched=(pool, spec_id, tier, specs) | None, tier_reasons, spec_err_msg | None, effective_probed, auth_lost)。"""
     need_gpus = int(task.get("gpus") or 1)
     sid = task.get("sid")
     src_clone = (boots.get(sid) or {}).get("clone") if (task.get("mode") == "migrate" and sid) else None
     reasons: list[str] = []
     spec_err: str | None = None
+    effective_probed = False
 
     for tier, item in enumerate(FG.task_targets(task), 1):
         tpool = item["pool"]
@@ -6839,6 +6870,7 @@ def _grab_probe_task_tiers(
             reasons.append(f"{prefix} 缺池ID")
             continue
         if not _pool_rows_has_capacity(rows, tpool, pid, need_gpus):
+            effective_probed = True
             reasons.append(f"{prefix} 满卡")
             continue
         q_chk = FG.quota_preview_for_pool(
@@ -6847,6 +6879,7 @@ def _grab_probe_task_tiers(
             q=q_usage, reserved_pair=res_pair,
         )
         if not q_chk["ok"]:
+            effective_probed = True
             reasons.append(f"{prefix} 配额满")
             continue
         base, _, _ = FB.resolve_target_base(
@@ -6855,6 +6888,7 @@ def _grab_probe_task_tiers(
             holder=str(task.get("holder") or ""), target_spec=tspec, pool_rows=rows,
         )
         if base is None:
+            effective_probed = True
             reasons.append(f"{prefix} 无模板")
             continue
         if tpool in specs_err_pools:
@@ -6864,14 +6898,18 @@ def _grab_probe_task_tiers(
         if tpool in specs_cache:
             specs = specs_cache[tpool]
         else:
+            if max_specs_probes > 0 and len(inspected_pools) >= max_specs_probes:
+                reasons.append(f"{prefix} 本轮预算已满（下轮续查）")
+                continue
             inspected_pools.append(tpool)
             try:
                 specs = FB.fetch_pool_specs(cli, pid, human_fn, pool_rows=rows, allow_pool_refetch=False)
             except P.AuthError as exc:
                 err = str(exc)
                 logout(f"抢卡规格核查时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
-                FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
-                return None, reasons, None, True
+                if next_at is not None:
+                    FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
+                return None, reasons, None, False, True
             except (P.PlatformError, OSError) as exc:
                 err = f"查询目标池 {tpool} 规格失败：{exc}"
                 specs_err_pools[tpool] = err
@@ -6880,12 +6918,14 @@ def _grab_probe_task_tiers(
                 continue
             specs_cache[tpool] = specs
             if FB._has_spec_id(specs) or specs == []:
-                FB.merge_pool_rows(rows, now, extra_specs={tpool: specs}, extra_ids={tpool: pid})
+                extra_specs[tpool] = specs
+                extra_ids[tpool] = pid
+        effective_probed = True
         picked, sp_note = FB.pick_target_spec(specs, need_gpus, prefer_spec=tspec, require_zero_queue=True)
         if picked is not None:
-            return (tpool, str(picked["specificationId"]), tier, specs), reasons, None, False
+            return (tpool, str(picked["specificationId"]), tier, specs), reasons, None, True, False
         reasons.append(f"{prefix} {_grab_short_spec_reason(sp_note)}")
-    return None, reasons, spec_err, False
+    return None, reasons, spec_err, effective_probed, False
 
 
 def _grab_pick_from_pools(
@@ -6893,16 +6933,19 @@ def _grab_pick_from_pools(
     *, now: float, next_at: int, force_s: float, slot_map: dict[str, dict], hosts_by_id: dict[str, dict],
     fleet_sts: dict[str, dict], boots: dict, busy_ids: set[str], human_fn: Callable[[], None],
     notify_fn: _Notify | None = None, out: list[str] | None = None,
-) -> tuple[dict[str, Any] | None, str | None, str | None, int | None, list[dict] | None, str | None, str, dict[str, Any], dict[str, str], bool]:
-    """从单次 pools() 结果按序逐档探测待抢任务（同轮复用池规格快照，specs 失败单任务最多计 1 次）。
-    返回 (task, pool, spec, tier, specs, inspected_pool, result, pool_cool, task_reasons, auth_lost)。"""
+) -> tuple[dict[str, Any] | None, str | None, str | None, int | None, list[dict] | None, str | None, str, dict[str, Any], dict[str, str], set[str], bool]:
+    """从单次 pools() 结果按序逐档探测待抢任务（复用池规格快照、单轮池预算、整轮汇总写回一次 pools.json、仅整池无空位才冷却）。
+    返回 (task, pool, spec, tier, specs, inspected_pool, result, pool_cool, task_reasons, clean_probed_ids, auth_lost)。"""
     pool_cool = dict(st.get("pool_cool") or {})
     q_usage = FB.quota_usage(cfg)
     res_pair = FG.reserved_gpus_by_class(cfg, state=st)
     specs_cache: dict[str, list[dict]] = {}
     specs_err_pools: dict[str, str] = {}
     inspected_pools: list[str] = []
+    extra_specs: dict[str, list[dict]] = {}
+    extra_ids: dict[str, object] = {}
     task_reasons: dict[str, str] = {}
+    clean_probed_ids: set[str] = set()
 
     selected_task: dict[str, Any] | None = None
     selected_pool: str | None = None
@@ -6921,15 +6964,18 @@ def _grab_pick_from_pools(
                 end, _, _, _, _ = _host_lease_and_state(s_obj, cfg, hosts_by_id, fleet_sts, boots=boots)
                 if end and 0 < end - now <= force_s:
                     continue
-        matched, reasons, spec_err, auth_lost = _grab_probe_task_tiers(
+        matched, reasons, spec_err, effective_probed, auth_lost = _grab_probe_task_tiers(
             cfg, cli, rows, task, st, now=now, next_at=next_at, boots=boots,
             pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
             specs_cache=specs_cache, specs_err_pools=specs_err_pools,
-            inspected_pools=inspected_pools, human_fn=human_fn,
+            inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
+            human_fn=human_fn, max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
         )
         if auth_lost:
+            if rows or extra_specs:
+                FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
             last_pool = inspected_pools[-1] if inspected_pools else None
-            return None, None, None, None, None, last_pool, "auth_failed", pool_cool, task_reasons, True
+            return None, None, None, None, None, last_pool, "auth_failed", pool_cool, task_reasons, clean_probed_ids, True
         if matched is not None:
             selected_task = task
             selected_pool, selected_spec, selected_tier, selected_specs_list = matched
@@ -6940,14 +6986,25 @@ def _grab_pick_from_pools(
             tripped, cnt, _ = _grab_record_error_and_notify(
                 task["id"], spec_err, now=now, s=slot_map.get(sid) if sid else None,
                 notify_fn=notify_fn, count_error=True, last_reason=reason_txt or None,
+                expected_statuses=("waiting",), expected_rev=task.get("rev"),
             )
             if tripped and out is not None:
                 out.append(f"自动抢卡任务 {task['id']} 连续 {cnt} 次出错已自动熔断暂停：{spec_err}")
-        elif reason_txt:
-            task_reasons[task["id"]] = reason_txt
+        else:
+            if effective_probed:
+                clean_probed_ids.add(task["id"])
+            if reason_txt:
+                task_reasons[task["id"]] = reason_txt
 
-    for tpool in specs_cache:
-        if tpool != selected_pool:
+    if rows or extra_specs:
+        FB.merge_pool_rows(rows, now, extra_specs=extra_specs, extra_ids=extra_ids)
+
+    # 仅当确认整池无任何 1 卡零排队可用空位时才置池级冷却，绝不因单任务指定规格/大卡数不匹配误伤整池（#1108 红队 P2）
+    for tpool, sp_list in specs_cache.items():
+        if tpool == selected_pool:
+            continue
+        any_free, _ = FB.pick_target_spec(sp_list, 1, prefer_spec=None, require_zero_queue=True)
+        if any_free is None:
             pool_cool[tpool] = round(now + FG.POOL_COOL_S)
 
     inspected_pool = selected_pool or (inspected_pools[-1] if inspected_pools else None)
@@ -6959,8 +7016,65 @@ def _grab_pick_from_pools(
     )
     return (
         selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
-        inspected_pool, check_res, pool_cool, task_reasons, False,
+        inspected_pool, check_res, pool_cool, task_reasons, clean_probed_ids, False,
     )
+
+
+def _grab_launch_selected(
+    cfg: dict, selected_task: dict[str, Any], selected_pool: str, selected_spec: str,
+    selected_tier: int | None, selected_specs_list: list[dict] | None, rows: list[dict],
+    *, now: float, snap_rev: int | None, slot_map: dict[str, dict],
+    start_fn: _Start | None, notify_fn: _Notify | None, out: list[str],
+) -> None:
+    """两阶段启动命中抢卡任务：先在锁内切入 running（严格分离状态竞争/到期），再启动后台执行。"""
+    try:
+        running_task = FG.mark_running(
+            selected_task["id"], now=now,
+            target_pool=selected_pool, target_spec=selected_spec, matched_tier=selected_tier,
+            expected_rev=snap_rev,
+        )
+        run_att_id = (running_task.get("attempt") or {}).get("id")
+    except FG.GrabExpiredError as exc:
+        emsg = str(exc)
+        log_events([{"kind": "grab", "host": selected_task.get("sid"), "who": selected_task.get("holder"), "msg": emsg}], now)
+        _grab_notify(selected_task, emsg, notify_fn=notify_fn)
+        out.append(emsg)
+        return
+    except FG.GrabError:
+        return
+
+    try:
+        (start_fn or start)(
+            "grab", cfg,
+            ids=[selected_task["sid"]] if selected_task.get("sid") else [],
+            account=selected_task.get("created_by"),
+            task_id=selected_task["id"], auto_mode="grab",
+            target_pool=selected_pool, target_spec=selected_spec, matched_tier=selected_tier,
+            pool_rows=rows, pool_specs=selected_specs_list,
+        )
+    except Exception as exc:  # noqa: BLE001 — 瞬态锁忙退回 waiting，绝不耗错误配额
+        try:
+            if _is_transient_start_busy(exc):
+                def _back_wait(x: dict[str, Any]) -> None:
+                    att = x.get("attempt") if isinstance(x.get("attempt"), dict) else None
+                    if x.get("status") == "running" and (not run_att_id or (att and att.get("id") == run_att_id)):
+                        x["status"] = "waiting"
+                        x["last_note"] = "平台通道忙，下轮继续"
+                        FG.reset_unsubmitted_match(x)
+
+                FG.update_task(selected_task["id"], _back_wait, now=now)
+            else:
+                sid_sel = selected_task.get("sid")
+                tripped, cnt, _ = _grab_record_error_and_notify(
+                    selected_task["id"], str(exc), now=now,
+                    s=slot_map.get(sid_sel) if sid_sel else None,
+                    notify_fn=notify_fn, count_error=True,
+                    expected_statuses=("running",), expected_attempt_id=run_att_id,
+                )
+                if tripped:
+                    out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动熔断暂停：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def auto_grab_tick(
@@ -6973,7 +7087,7 @@ def auto_grab_tick(
     - 仅主租约节点、无在途 op、未准备重启时执行；
     - 无任何 waiting 任务（且无到期任务）时 0 开销返回，绝不发平台请求；
     - 主备切换检测到 lease_owner 变更时自动暂停活跃任务并告警，绝不双节点重提；
-    - 多任务共享单轮 1 次 cli.pools()，按 targets 顺序逐档探测并复用同轮池规格快照（禁回查 pools()），首命中即执行。"""
+    - 多任务共享单轮 1 次 cli.pools()，按 targets 顺序逐档探测并复用同轮池规格快照（单轮最多精查 3 池、禁回查 pools()），首命中即执行。"""
     if not LS.primary():
         return []
     cfg = cfg if cfg is not None else F.conf()
@@ -7018,6 +7132,7 @@ def auto_grab_tick(
     ready_cands = [x for x in waiting if not (x.get("next_retry_at") and now < float(x["next_retry_at"]))]
     if not ready_cands:
         return out
+    snap_revs = {x["id"]: int(x.get("rev") or 0) for x in ready_cands}
 
     sess = session(now, cfg)
     if not (sess["logged_in"] and sess["state"] != "expired") and client is None:
@@ -7081,11 +7196,9 @@ def auto_grab_tick(
                 out.append(tmsg)
             return out
 
-        if isinstance(rows, list):
-            FB.merge_pool_rows(rows, now)
         (
             selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
-            inspected_pool, check_res, pool_cool, task_reasons, auth_lost,
+            inspected_pool, check_res, pool_cool, task_reasons, clean_probed_ids, auth_lost,
         ) = _grab_pick_from_pools(
             cfg, cli, rows if isinstance(rows, list) else [], ready_cands, st,
             now=now, next_at=next_at, force_s=force_s, slot_map=slot_map, hosts_by_id=hosts_by_id,
@@ -7105,47 +7218,23 @@ def auto_grab_tick(
             }
             for x in d["tasks"]:
                 tid = x.get("id")
-                if x.get("status") == "waiting" and tid in task_reasons:
+                if x.get("status") != "waiting" or int(x.get("rev") or 0) != snap_revs.get(tid):
+                    continue
+                if tid in clean_probed_ids:
+                    x["err_count"] = 0
+                if tid in task_reasons:
                     x["last_reason"] = task_reasons[tid]
                     x["last_note"] = task_reasons[tid]
 
         FG.edit_state(_save_poll)
 
     if selected_task is not None and selected_pool is not None and selected_spec is not None:
-        try:
-            FG.mark_running(
-                selected_task["id"], now=now,
-                target_pool=selected_pool, target_spec=selected_spec, matched_tier=selected_tier,
-            )
-            (start_fn or start)(
-                "grab", cfg,
-                ids=[selected_task["sid"]] if selected_task.get("sid") else [],
-                account=selected_task.get("created_by"),
-                task_id=selected_task["id"], auto_mode="grab",
-                target_pool=selected_pool, target_spec=selected_spec, matched_tier=selected_tier,
-                pool_rows=rows, pool_specs=selected_specs_list,
-            )
-        except Exception as exc:  # noqa: BLE001 — 瞬态锁忙退回 waiting，绝不耗错误配额
-            try:
-                if _is_transient_start_busy(exc):
-                    def _back_wait(x: dict[str, Any]) -> None:
-                        if x.get("status") == "running":
-                            x["status"] = "waiting"
-                            x["last_note"] = "平台通道忙，下轮继续"
-                            FG.reset_unsubmitted_match(x)
-
-                    FG.update_task(selected_task["id"], _back_wait, now=now)
-                else:
-                    sid_sel = selected_task.get("sid")
-                    tripped, cnt, _ = _grab_record_error_and_notify(
-                        selected_task["id"], str(exc), now=now,
-                        s=slot_map.get(sid_sel) if sid_sel else None,
-                        notify_fn=notify_fn, count_error=True,
-                    )
-                    if tripped:
-                        out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动熔断暂停：{exc}")
-            except Exception:  # noqa: BLE001
-                pass
+        _grab_launch_selected(
+            cfg, selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
+            rows if isinstance(rows, list) else [],
+            now=now, snap_rev=snap_revs.get(selected_task["id"]), slot_map=slot_map,
+            start_fn=start_fn, notify_fn=notify_fn, out=out,
+        )
     return out
 
 
