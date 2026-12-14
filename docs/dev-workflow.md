@@ -25,7 +25,7 @@
   - 日常来的单个 Issue 不为凑批而等，一个 Issue 就是一个单元；同一块代码正好有没合并的 PR 在做时，并进那个 PR（多一个提交、多一个 `Closes`）。合批主要用在攒下来的一批上。
   - 第 3、4 档一个 Issue 一个 PR，方便审查集中、单独回退。跨多个正交切面的第 4 档核心改动，优先按“底层唯一分类/权限 → 上层投影/界面”拆成串联小 PR，避免单 PR 切面过杂导致多轮返工。
 - **PR、设计说明与提问格式**：
-  - PR 按模板写档位、`Closes`、影响清单、按推荐先做的决定、测试增量、跑了哪些测试、改了哪些文档，并过[`AGENTS.md` 开 PR 前机械化自检](../AGENTS.md#怎么开发)（含三尺寸/≤60 行/棘轮与触碰 >150 行旧函数先做纯拆分）。合并后不马上部署，进下一批（[部署](#部署到本机看板完整步骤)）；修了严重 bug 要当场部署的，PR 正文写明。
+  - PR 按模板写档位、`Closes`、影响清单、按推荐先做的决定、测试增量、跑了哪些测试、改了哪些文档，并过[`AGENTS.md` 开 PR 前机械化自检](../AGENTS.md#怎么开发)（含三尺寸/≤60 行/棘轮与 `labmon/` >200 行核心逻辑函数条件先拆）。合并后不马上部署，进下一批（[部署](#部署到本机看板完整步骤)）；修了严重 bug 要当场部署的，PR 正文写明。
   - 设计说明（第 3、4 档）按 [docs/interactions.md](interactions.md) 写，贴在 Issue 评论里（动笔前先按[「先参考现有成熟项目设计」](interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，写清“查了哪些、借鉴什么、不照搬什么及理由”，既不闭门造车也不盲目照搬重型依赖）；第 2 档只写“根因 + 改法”。里面的问题按[三类](#事先同意的事与要等维护者的事)标明：自己定、按推荐先做、必须等。只有“必须等”的停在设计检查点，等维护者定了再写那部分代码。问法：一个问题一句话，推荐项放第一位；一批的问题合在一条评论里。
 - **主 checkout 只放 `main`**：不在里面切分支、不改代码、不留未提交的改动，它只用来部署。直接提交 main 的小修（含急修）也在 worktree 里改，推到 `origin main` 后随下一批部署落到主 checkout（pull 是部署的一部分）。11-07 几批修复共用一个工作区，借用流程把改到一半的 worker 传上服务器，启动就崩（23df73d）。公开仓库的分支规则由维护者设置；无论平台设置如何，合并前均须遵守本节规则与 CI。
 - **实验会话报问题**：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「主动提报 labmon 问题与改进建议」](../skills/lab-experiments/SKILL.md#主动提报-labmon-问题与改进建议)）。开发 agent 接手时先自己核实证据（复现，或查 worker 状态、日志、代码），实验会话的判断只当线索：它曾把看门狗的归属判断错，错误前提写进了 SKILL（f460888 更正）。
@@ -166,7 +166,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - 做到哪个检查点：设计说明贴了 / PR 开了、CI 绿、审查请了 / 合并。
   - 目标能力档位（必要时注明本地实际选型或回退原因）；“用中文回复与汇报，先读 AGENTS.md「沟通与主动推进」，追查连带影响并做到验收，核查是否重复平台化实验会话职责”。
   - **2 轮返工熔断标配**：“同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按优先级四选一复核或拆单，再推送。”
-  - **测试防膨胀与巨型函数随改随拆标配**（#897）：日常用 `tests/run.py --size small,medium`、提交前跑全量与 `tests/run.py sim`；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能。
+  - **测试防膨胀与巨型函数条件先拆标配**（#897 / #1094）：日常用 `tests/run.py --size small,medium`、提交前跑全量与 `tests/run.py sim`；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；向 `labmon/` 下 >200 行且高嵌套/多职责的核心逻辑函数新增实质逻辑（新增分支/状态或改动 ≥ 20 行）先做纯拆分提交再改功能（排除 `tests/` 夹具、静态配置/路由表与纯数据装配；≤ 20 行且不增嵌套的局部小修免拆；拆分会明显增加透传参数与阅读跳转时在 PR 正文写一句理由即可）。
   - **浏览器验收红线标配**。编码子代理与 CLI 代理严禁调用宿主机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。前端视觉验收由总控通过客户端内置浏览器（或内置浏览器子代理）完成，也可交人工核验。
   - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
   - Issue 号、PR 号、提交号从 `gh` 的输出复制，不凭记忆写（#57 的 brief 把号写成了 56）；子 agent 用到 PR 号、提交号时自己用 `gh` 查，不照抄 brief。
@@ -223,11 +223,11 @@ Codex（它原生读 `AGENTS.md`，唯一实现表不在这里，第 2 条要另
 4. **文档五件套**。同 PR [更新受影响文档](#文档与提交细则)并删除旧说法。用户可见行为、交互或权限变化必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`，通过帮助契约 CI 校验。入口、部署、上手流程或顶层模块变化必核 `README.md`。按[三层职责](#流程总览与项目介绍页维护)对照介绍页 diff 分两项验收。
    - **图文同更**。改架构、UI 表单或入口、核心算法、状态机时，逐一核对对应 SVG 节点、标签和连线，同步更新图元、图注与折叠数字，禁止只改折叠文字留旧图。
    - **删旧控长**。用改写后的短要点或图示替换旧说法，不在同段追加补丁括号、`#NNN` 单号、像素值或 CSS 补丁。
-5. **测试、防膨胀棘轮与巨型函数随改随拆**（#897）：
+5. **测试、防膨胀棘轮与巨型函数条件先拆**（#897 / #1094）：
    - **失败测试与上游集成**：新用例在旧代码上会失败（`git worktree add --detach <临时目录> main` 开一份 main 放上新测试跑一遍，用完 `git worktree remove`；不用 `git stash`）；跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数须补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；跨主机逻辑有 `tests/fixtures.Hosts` 或 `World` 多主机用例；改页面补快照与断言。
    - **新增测试 4 条写法约定**：① **表驱动 `subTest` 优先**（同逻辑多组输入合并为一个方法）；② **搭建先找公共夹具**（多机场景优先复用 `tests/scenario.py` 的 `World`，其余复用 `tests/fixtures.py` 与 `tests/worker/helpers.py`，大段结构比对用 `tests/golden.py` 的 `assert_golden`，调度/依赖不变量纳入 `tests/sim/`）；③ **禁墙钟耗时断言与 `time.sleep` 协调**，任何阻塞调用必有显式截止时间（`timeout`）；④ **改写被缓存读的 JSON 文件一律用 `state.write_atomic`（或 `fixtures.touch_changed`）**，禁止原地 `.write_text()` 导致同秒 `mtime_ns` 命中旧缓存。
    - **三尺寸、7 项棘轮与三个测试缝**：新测试文件必须继承 `tests/sizes.py` 的三尺寸基类（`SmallTest` 2s 禁 sleep/子进程/网络/线程、`MediumTest` 15s 允线程与回环 HTTP、`LargeTest` 60s 允子进程/node/真 worker 并用 `REQUIRES` 声明资源门控）；新 `def test_*` 方法硬上限 **≤ 60 行**；通过 `tests/test_suite_ratchet.py` 校验 `tests/suite_budget.json` 7 项指标（`time_sleep`、`cached_write_text`、`time_patch`、`manual_env_state`、`long_test_methods`、`unclassified_test_files`、`board_time_time`）只降不升；优先使用三个标准测试缝——时间缝（`labmon/util.now()` / `fixtures.Clock`，禁止新增 `mock.patch(...time...)`）、缓存写缝（`state.write_atomic` / `fixtures.touch_changed`）、假本地盘余量缝（`LABMON_FAKE_DISK_FREE_GB`）。PR 测试/源码新增行数比 > 2 或确需超 60 行方法时，须在 PR 正文「测试增量」栏写清理由。
-   - **巨型函数随改随拆（#897 第 8 项）**：凡触碰 >150 行旧函数，先提纯拆分提交（零行为改动、跑通原测试），再在后续提交实现功能或修复；避免在巨型函数上继续叠补丁。
+   - **巨型函数条件先拆（#897 第 8 项 / #1094）**：仅约束 `labmon/` 下的业务/逻辑函数，排除 `tests/` 夹具、静态配置/路由表与纯数据装配函数。向 >200 行且高嵌套/多职责的核心逻辑函数新增实质逻辑（如新增分支/状态或改动 ≥ 20 行）时，先提纯拆分提交（零行为改动、跑通原测试），再在后续提交实现功能或修复。局部小修（≤ 20 行且不增加嵌套层级）不强制先拆；若拆分反而明显增加透传参数与阅读跳转（如平铺流程或紧耦合状态），允许不拆并在 PR 正文写一句理由，审查不机械打 P1。
 6. **硬约束**：[`AGENTS.md`「只守真会出事的规则」](../AGENTS.md#只守真会出事的规则)与[组内服务器例外与权限完整条款](#组内服务器例外与权限完整条款)一条没破。
 7. **PR 正文**：写了档位；每个号各有一个 `Closes`；影响清单按 Issue 分节；“按推荐先做的决定”都列了，里面没有混进“必须等”的事。
 8. **主机能力与 `FEATURE_NEEDS`**（#690 Q8 / #704）：新增或扩展主机相关功能时，已在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力并给出不支持时的自然中文原因（`supports`），覆盖 `CAP_PROFILES` 能力档案矩阵断言，对不支持的类别页面是否展示原因；未在白名单（`config.py` / `caps.py` / `link.py`）外新增 `is_standalone(`、`is_agent(`、`.get("ephemeral")`、`h.ephemeral`、`member_auto`、`isColabHost` 条件分支（过 `tests/test_caps_ratchet.py` 棘轮测试）。
