@@ -66,7 +66,23 @@ def write_fast_gate(
     if pkg_outcome is not None and str(pkg_outcome).strip() != "":
         payload["pkg_ok"] = str(pkg_outcome).strip().lower() == "success"
     if pyright_outcome is not None and str(pyright_outcome).strip() != "":
-        payload["pyright_trial"] = str(pyright_outcome).strip().lower()
+        payload["pyright_ok"] = str(pyright_outcome).strip().lower() == "success"
+    _write_utf8_lf(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return payload
+
+
+def write_large_gate(
+    output_path: Path,
+    *,
+    tests_outcome: str,
+    checkjs_outcome: str | None = None,
+) -> dict[str, Any]:
+    """按各步骤真实 outcome 写出 large 门控标记，绝不在失败/跳过时置 true。"""
+    payload: dict[str, Any] = {
+        "tests_ok": str(tests_outcome).strip().lower() == "success",
+    }
+    if checkjs_outcome is not None and str(checkjs_outcome).strip() != "":
+        payload["checkjs_ok"] = str(checkjs_outcome).strip().lower() == "success"
     _write_utf8_lf(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return payload
 
@@ -431,6 +447,7 @@ def format_ci_summary_md(
     errors: Sequence[str],
     merged: dict[str, Any],
     fast_gate: dict[str, Any] | None,
+    large_gate: dict[str, Any] | None = None,
     fast_parallel: dict[str, Any] | None = None,
     large_parallel: dict[str, Any] | None = None,
     ratio_info: dict[str, Any] | None = None,
@@ -456,6 +473,10 @@ def format_ci_summary_md(
         gate_parts.append(f"ruff={'PASS' if fast_gate.get('ruff_ok') is True else 'FAIL'}")
     if fast_gate and "pkg_ok" in fast_gate:
         gate_parts.append(f"pkg={'PASS' if fast_gate.get('pkg_ok') is True else 'FAIL'}")
+    if fast_gate and "pyright_ok" in fast_gate:
+        gate_parts.append(f"pyright={'PASS' if fast_gate.get('pyright_ok') is True else 'FAIL'}")
+    if large_gate and "checkjs_ok" in large_gate:
+        gate_parts.append(f"checkJs={'PASS' if large_gate.get('checkjs_ok') is True else 'FAIL'}")
     gate_parts.append(f"sim={gate_sim}")
     parallel_parts: list[str] = []
     for pname, pinfo in (("fast", fast_parallel), ("large", large_parallel)):
@@ -472,8 +493,6 @@ def format_ci_summary_md(
         f"| 门控：`{' / '.join(gate_parts)}` | {' / '.join(p.split('=', 1)[1] for p in gate_parts)} |",
         f"| 累计耗时 / 并行估算墙钟 | {merged['sum_duration_s']:.2f}s / {merged['wall_duration_s']:.2f}s |",
     ])
-    if fast_gate and fast_gate.get("pyright_trial"):
-        lines.append(f"| 试跑观测（非阻塞）：`pyright` 三边界 | `{fast_gate['pyright_trial']}` |")
     if parallel_parts:
         lines.append(f"| 并行分片 | {'；'.join(parallel_parts)} |")
     lines.extend([
@@ -546,6 +565,8 @@ def evaluate_and_summarize(
     fast_report_path: Path,
     fast_gate_path: Path,
     large_report_path: Path,
+    large_gate_path: Path | None = None,
+    require_type_gates: bool = False,
     summary_out: Path | None = None,
     diff_base: str = "",
     slowest_n: int = 20,
@@ -564,6 +585,11 @@ def evaluate_and_summarize(
     fast_report = _load_json_dict(fast_report_path, "tests-fast 报告", errors)
     fast_gate = _load_json_dict(fast_gate_path, "tests-fast 门控标记", errors)
     large_report = _load_json_dict(large_report_path, "tests-large 报告", errors)
+    large_gate = (
+        _load_json_dict(large_gate_path, "tests-large 门控标记", errors)
+        if large_gate_path is not None
+        else None
+    )
 
     if fast_report is not None and (
         fast_report.get("ok") is not True
@@ -592,10 +618,22 @@ def evaluate_and_summarize(
             errors.append("tests-fast 的 ruff 检查未通过")
         if "pkg_ok" in fast_gate and fast_gate.get("pkg_ok") is not True:
             errors.append("tests-fast 的安装包导入校验未通过")
+        if "pyright_ok" in fast_gate and fast_gate.get("pyright_ok") is not True:
+            errors.append("tests-fast 的 pyright 零新增类型门禁未通过")
         if "tests_ok" in fast_gate and fast_gate.get("tests_ok") is not True:
             errors.append("tests-fast 的 small,medium 测试步骤未通过")
         if fast_gate.get("sim_ok") is not True:
             errors.append("tests-fast 的 sim（20 种子不变量模拟）未通过")
+    if require_type_gates and (fast_gate is None or "pyright_ok" not in fast_gate):
+        errors.append("tests-fast 缺少必填的 pyright 门控标记")
+
+    if large_gate is not None:
+        if "tests_ok" in large_gate and large_gate.get("tests_ok") is not True:
+            errors.append("tests-large 的 large 测试步骤未通过")
+        if "checkjs_ok" in large_gate and large_gate.get("checkjs_ok") is not True:
+            errors.append("tests-large 的前端 checkJs 零报错门禁未通过")
+    if require_type_gates and (large_gate is None or "checkjs_ok" not in large_gate):
+        errors.append("tests-large 缺少必填的前端 checkJs 门控标记")
 
     if fast_report is not None and large_report is not None:
         _check_zero_miss_zero_overlap(fast_report, large_report, errors)
@@ -618,6 +656,7 @@ def evaluate_and_summarize(
         errors=errors,
         merged=merged,
         fast_gate=fast_gate,
+        large_gate=large_gate,
         fast_parallel=fast_parallel,
         large_parallel=large_parallel,
         ratio_info=ratio_info,
@@ -642,7 +681,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--sim-outcome", required=True, help="sim 模拟步骤 outcome")
     p_gate.add_argument("--ruff-outcome", default="", help="可选：ruff 步骤 outcome")
     p_gate.add_argument("--pkg-outcome", default="", help="可选：安装包导入校验步骤 outcome")
-    p_gate.add_argument("--pyright-outcome", default="", help="可选：pyright 三边界试跑观测 outcome（非阻塞）")
+    p_gate.add_argument("--pyright-outcome", default="", help="可选：pyright 零新增类型门禁步骤 outcome")
+
+    p_lgate = sub.add_parser("write-large-gate", help="记录 tests-large 门控标记 JSON")
+    p_lgate.add_argument("--output", required=True, help="输出 JSON 路径")
+    p_lgate.add_argument("--tests-outcome", required=True, help="large 测试步骤 outcome")
+    p_lgate.add_argument("--checkjs-outcome", default="", help="可选：前端 checkJs 零报错门禁步骤 outcome")
 
     p_sum = sub.add_parser("summarize", help="合并 fast/large 报告并执行门控断言")
     p_sum.add_argument("--python-version", required=True, help="Python 版本标签，如 3.11")
@@ -651,6 +695,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--fast-report", required=True, help="tests-fast 报告 JSON 路径")
     p_sum.add_argument("--fast-gate", required=True, help="tests-fast 门控标记 JSON 路径")
     p_sum.add_argument("--large-report", required=True, help="tests-large 报告 JSON 路径")
+    p_sum.add_argument("--large-gate", default="", help="可选：tests-large 门控标记 JSON 路径")
+    p_sum.add_argument("--require-type-gates", action="store_true", help="强制要求 pyright 与 checkJs 门控标记存在且通过")
     p_sum.add_argument("--summary-out", default="", help="可选：追加写入 Markdown 摘要路径（如 $GITHUB_STEP_SUMMARY）")
     p_sum.add_argument("--diff-base", default="", help="可选：PR base SHA，用于统计新增行数比与提示核对帮助文档")
     p_sum.add_argument("--slowest", type=int, default=20, help="全局最慢列表条数（默认 20）")
@@ -672,7 +718,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"已写入 fast 门控标记：{json.dumps(payload, ensure_ascii=False)}")
         return 0
 
+    if args.cmd == "write-large-gate":
+        payload = write_large_gate(
+            Path(args.output),
+            tests_outcome=args.tests_outcome,
+            checkjs_outcome=args.checkjs_outcome or None,
+        )
+        print(f"已写入 large 门控标记：{json.dumps(payload, ensure_ascii=False)}")
+        return 0
+
     summary_path = Path(args.summary_out) if args.summary_out else None
+    large_gate_path = Path(args.large_gate) if args.large_gate else None
     rc, md, errors = evaluate_and_summarize(
         python_version=args.python_version,
         fast_result=args.fast_result,
@@ -680,6 +736,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         fast_report_path=Path(args.fast_report),
         fast_gate_path=Path(args.fast_gate),
         large_report_path=Path(args.large_report),
+        large_gate_path=large_gate_path,
+        require_type_gates=bool(args.require_type_gates),
         summary_out=summary_path,
         diff_base=args.diff_base,
         slowest_n=max(0, int(args.slowest)),

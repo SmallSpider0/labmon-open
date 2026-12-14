@@ -68,13 +68,12 @@ jobs:
             "$TMP_VENV/bin/python" -I "$GITHUB_WORKSPACE/tools/check_installed_pkg.py" --repo-root "$GITHUB_WORKSPACE"
             "$TMP_VENV/bin/labmon" --help >/dev/null
           )
-      - name: pyright 全仓 48 模块静态类型观测（非阻塞）
-        id: pyright-trial
+      - name: pyright 全仓 48 模块零新增类型报错门禁
+        id: pyright
         if: matrix.python-version == '3.11'
-        continue-on-error: true
         run: |
-          python -m pip install --quiet pyright
-          pyright -p pyrightconfig.json
+          python -m pip install --quiet pyright==1.1.414
+          python -I tools/type_gate.py pyright
       - name: 离线快测（small,medium）
         id: fast-tests
         env:
@@ -104,19 +103,24 @@ jobs:
       - name: 记录 fast 门控结果
         if: always()
         env:
+          PY_VER: ${{ matrix.python-version }}
           FLAKE8_OUTCOME: ${{ steps.flake8.outcome }}
           RUFF_OUTCOME: ${{ steps.ruff.outcome }}
           PKG_OUTCOME: ${{ steps.pkg-install.outcome }}
-          PYRIGHT_OUTCOME: ${{ steps.pyright-trial.outcome }}
+          PYRIGHT_OUTCOME: ${{ steps.pyright.outcome }}
           TESTS_OUTCOME: ${{ steps.fast-tests.outcome }}
           SIM_OUTCOME: ${{ steps.sim.outcome }}
         run: |
+          PYRIGHT_ARG=""
+          if [ "$PY_VER" = "3.11" ]; then
+            PYRIGHT_ARG="$PYRIGHT_OUTCOME"
+          fi
           python3 -I tools/ci_summary.py write-fast-gate \
             --output tests/.fast-gate.json \
             --flake8-outcome "$FLAKE8_OUTCOME" \
             --ruff-outcome "$RUFF_OUTCOME" \
             --pkg-outcome "$PKG_OUTCOME" \
-            --pyright-outcome "$PYRIGHT_OUTCOME" \
+            --pyright-outcome "$PYRIGHT_ARG" \
             --tests-outcome "$TESTS_OUTCOME" \
             --sim-outcome "$SIM_OUTCOME"
       - name: 上传 fast 报告产物
@@ -149,16 +153,25 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: actions/setup-node@v5          # tests.test_pages 在 node 里渲染两个页面
+      - uses: actions/setup-node@v5          # tests.test_pages 在 node 里渲染两个页面；3.11 同步跑前端 checkJs 与 api.d.ts 结构赋值门禁
         with:
           node-version: 22
+      - name: 安装 TypeScript 并执行前端 checkJs 零报错门禁
+        id: checkjs
+        if: matrix.python-version == '3.11'
+        run: |
+          npm install --no-audit --no-fund --global typescript@7.0.2
+          python -I tools/type_gate.py checkjs
       - name: 离线全量慢测（large 与存量未分类）
+        id: large-tests
         env:
           LABMON_NO_NOTIFY: "1"
           LABMON_NO_KEYCHAIN: "1"
           LABMON_LAN: "off"
           # 同步放宽共享 Runner 单例截止时间倍率，降低 CPU 抖动引起的假红
           LABMON_DEADLINE_SCALE: "2.5"
+          # 3.11 已安装锁定版 TypeScript，强制运行 api.d.ts 结构赋值与 checkJs 阻断单测不得跳过
+          LABMON_REQUIRE_TSC: ${{ matrix.python-version == '3.11' && '1' || '0' }}
         run: |
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
@@ -167,6 +180,21 @@ jobs:
           python tests/run.py --size large --include-unclassified --workers 2 --slowest 20 \
             --report tests/.report-large.json \
             --summary-md tests/.summary-large.md
+      - name: 记录 large 门控结果
+        if: always()
+        env:
+          PY_VER: ${{ matrix.python-version }}
+          CHECKJS_OUTCOME: ${{ steps.checkjs.outcome }}
+          TESTS_OUTCOME: ${{ steps.large-tests.outcome }}
+        run: |
+          CHECKJS_ARG=""
+          if [ "$PY_VER" = "3.11" ]; then
+            CHECKJS_ARG="$CHECKJS_OUTCOME"
+          fi
+          python3 -I tools/ci_summary.py write-large-gate \
+            --output tests/.large-gate.json \
+            --tests-outcome "$TESTS_OUTCOME" \
+            --checkjs-outcome "$CHECKJS_ARG"
       - name: 上传 large 报告产物
         if: always()
         uses: actions/upload-artifact@v4
@@ -175,6 +203,7 @@ jobs:
           path: |
             tests/.report-large.json
             tests/.summary-large.md
+            tests/.large-gate.json
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
@@ -221,6 +250,10 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PY_VER" = "3.11" ] && [ -n "$PR_BASE_SHA" ]; then
             DIFF_BASE="$PR_BASE_SHA"
           fi
+          TYPE_GATE_ARGS=()
+          if [ "$PY_VER" = "3.11" ]; then
+            TYPE_GATE_ARGS+=(--require-type-gates)
+          fi
           python3 -I tools/ci_summary.py summarize \
             --python-version "$PY_VER" \
             --fast-result "$FAST_RESULT" \
@@ -228,6 +261,8 @@ jobs:
             --fast-report ci-artifacts/fast/.report-fast.json \
             --fast-gate ci-artifacts/fast/.fast-gate.json \
             --large-report ci-artifacts/large/.report-large.json \
+            --large-gate ci-artifacts/large/.large-gate.json \
+            "${TYPE_GATE_ARGS[@]}" \
             --summary-out "$GITHUB_STEP_SUMMARY" \
             --diff-base "$DIFF_BASE"
 

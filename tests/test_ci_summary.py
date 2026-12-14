@@ -205,6 +205,7 @@ class CiSummarySmallTest(SmallTest):
             ("flake8_failed", "failure", "success", base_fast, {**base_gate, "flake8_ok": False}, base_large, "flake8 检查未通过"),
             ("ruff_failed", "failure", "success", base_fast, {**base_gate, "ruff_ok": False}, base_large, "ruff 检查未通过"),
             ("pkg_failed", "failure", "success", base_fast, {**base_gate, "pkg_ok": False}, base_large, "安装包导入校验未通过"),
+            ("pyright_failed", "failure", "success", base_fast, {**base_gate, "pyright_ok": False}, base_large, "pyright 零新增类型门禁未通过"),
             ("sim_failed", "failure", "success", base_fast, {**base_gate, "sim_ok": False}, base_large, "sim（20 种子不变量模拟）未通过"),
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -341,41 +342,79 @@ class CiSummarySmallTest(SmallTest):
 
     def test_cli_entrypoints_and_checks_yml_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            gate_p = Path(td) / "gate.json"
+            root = Path(td)
+            gate_p = root / "gate.json"
+            lgate_p = root / "large-gate.json"
             with contextlib.redirect_stdout(io.StringIO()):
-                rc = CS.main([
+                rc_f = CS.main([
                     "write-fast-gate", "--output", str(gate_p),
                     "--flake8-outcome", "success", "--ruff-outcome", "success",
-                    "--pkg-outcome", "success", "--pyright-outcome", "failure",
+                    "--pkg-outcome", "success", "--pyright-outcome", "success",
                     "--tests-outcome", "success", "--sim-outcome", "success",
                 ])
-            self.assertEqual(rc, 0)
-            gate_data = json.loads(gate_p.read_text(encoding="utf-8"))
-            self.assertTrue(gate_data["sim_ok"])
-            self.assertTrue(gate_data["ruff_ok"])
-            self.assertTrue(gate_data["pkg_ok"])
-            self.assertEqual(gate_data["pyright_trial"], "failure")
+                rc_l = CS.main([
+                    "write-large-gate", "--output", str(lgate_p),
+                    "--tests-outcome", "success", "--checkjs-outcome", "success",
+                ])
+            self.assertEqual((rc_f, rc_l), (0, 0))
+            self.assertTrue(json.loads(gate_p.read_text(encoding="utf-8"))["pyright_ok"])
+            self.assertTrue(json.loads(lgate_p.read_text(encoding="utf-8"))["checkjs_ok"])
 
-            # pyright 试跑失败不阻断门控，仅展示观测状态
-            p_f = _write_json(Path(td) / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
-            p_l = _write_json(Path(td) / "l.json", _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
+            p_f = _write_json(root / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
+            p_l = _write_json(root / "l.json", _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
             rc_s, md_s, errs_s = CS.evaluate_and_summarize(
                 python_version="3.11", fast_result="success", large_result="success",
                 fast_report_path=p_f, fast_gate_path=gate_p, large_report_path=p_l,
+                large_gate_path=lgate_p, require_type_gates=True,
             )
             self.assertEqual((rc_s, errs_s), (0, []))
-            self.assertIn("试跑观测（非阻塞）：`pyright` 三边界", md_s)
+            self.assertIn("pyright=PASS", md_s)
+            self.assertIn("checkJs=PASS", md_s)
 
         text = CHECKS_YML.read_text(encoding="utf-8")
+        self.assertNotIn("pyright-trial", text)
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
             'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
-            "tools/check_installed_pkg.py", "pyright -p pyrightconfig.json", "tools/py38_smoke.py",
-            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified --workers 2",
-            "include-hidden-files: true", "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
+            "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
+            "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
+            "tools/ci_summary.py write-large-gate", "--large-gate", "--require-type-gates",
+            "tools/py38_smoke.py", "tests/run.py sim --seeds 20 --steps 8",
+            "--size large --include-unclassified --workers 2", "include-hidden-files: true",
+            "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
+
+    def test_type_gates_block_failure_and_missing_when_required(self) -> None:
+        base_f = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
+        base_l = _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}])
+        ok_fg = {"flake8_ok": True, "tests_ok": True, "sim_ok": True, "pyright_ok": True}
+        ok_lg = {"tests_ok": True, "checkjs_ok": True}
+        cases = [
+            ("pyright_fail", {**ok_fg, "pyright_ok": False}, ok_lg, True, "pyright 零新增类型门禁未通过"),
+            ("checkjs_fail", ok_fg, {**ok_lg, "checkjs_ok": False}, True, "前端 checkJs 零报错门禁未通过"),
+            ("large_tests_fail", ok_fg, {"tests_ok": False, "checkjs_ok": True}, True, "tests-large 的 large 测试步骤未通过"),
+            ("missing_pyright_req", {"flake8_ok": True, "tests_ok": True, "sim_ok": True}, ok_lg, True, "缺少必填的 pyright 门控标记"),
+            ("missing_checkjs_req", ok_fg, {"tests_ok": True}, True, "缺少必填的前端 checkJs 门控标记"),
+            ("missing_lgate_file", ok_fg, None, True, "缺少 tests-large 门控标记"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, fg, lg, req, expect in cases:
+                with self.subTest(case=name):
+                    sub = Path(td) / name
+                    pf = _write_json(sub / "f.json", base_f)
+                    pl = _write_json(sub / "l.json", base_l)
+                    pfg = _write_json(sub / "fg.json", fg)
+                    plg = _write_json(sub / "lg.json", lg) if lg is not None else sub / "missing_lg.json"
+                    rc, md, errs = CS.evaluate_and_summarize(
+                        python_version="3.11", fast_result="success", large_result="success",
+                        fast_report_path=pf, fast_gate_path=pfg, large_report_path=pl,
+                        large_gate_path=plg, require_type_gates=req,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("FAIL", md)
+                    self.assertTrue(any(expect in e for e in errs), f"未命中 {expect!r}：{errs}")
 
     def test_parallel_shard_failures_block_ci_summary_gate(self) -> None:
         base_fast = _make_report(filtered_out=2, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])

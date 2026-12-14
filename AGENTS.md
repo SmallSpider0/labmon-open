@@ -105,6 +105,7 @@ python3.11 tests/run.py --size small,medium        # 日常快跑（自动隔离
 python3.11 tests/run.py --size all                 # 全量回归
 python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机不变量模拟
 ~/.local/bin/flake8 --select=F --max-line-length=200 labmon tools
+python3.11 -I tools/type_gate.py all               # 类型门禁（pyright 零新增棘轮 + checkJs 零报错，CI 3.11 阻断）
 ```
 
 - 推新提交后先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突先变基），再前台 `gh pr checks <N> --watch` 等完（~5 分钟无 checks 即排查）。

@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -166,6 +167,8 @@ class PageContractTest(LargeTest):
             lines.append(f"const checked{name}: Api.{name} = sample{name};")
         (root / "check.ts").write_text("\n".join(lines), encoding="utf-8")
         if not shutil.which("tsc"):
+            if os.environ.get("LABMON_REQUIRE_TSC") == "1":
+                self.fail("已启用 LABMON_REQUIRE_TSC=1，但未找到 tsc，禁止跳过 TypeScript 结构赋值检查")
             self.skipTest("没有 tsc，跳过 TypeScript 结构赋值检查")
         result = subprocess.run(["tsc", "--strict", "--noEmit", "--target", "ES2022", "check.ts"],
                                 cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=30)
