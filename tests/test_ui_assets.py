@@ -197,10 +197,13 @@ class PageContractTest(LargeTest):
                               {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "used": 100, "total": 81920, "util": 0}]
         st["running"] = [{"project": "p-amy", "name": "train_0", "gpus": ["GPU-0"], "hold": False}]
         st["waiting"] = [{"project": "p-bob", "name": "eval_1", "shared": "a100", "root": "/d/b", "queue": "q.txt", "pos": {"n": 1}, "gpu_n": 1}]
+        st["shared_pools"] = ["a100"]
+        st["shared_scope"] = {"a100": None}
         h_cfg = {"id": "srv-p", "label": "srv-p", "worker_home": "/data/w"}
         pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["srv-p"], "active_hosts": ["srv-p"],
                        "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
         entry = fixtures.host_entry(h_cfg, st)
+        overview._annotate(entry, h_cfg, [], {}, {}, now)
         um = {"boss": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
         owners = {"p-amy": "amy", "p-bob": "bob"}
         with mock.patch.object(CF, "all_hosts", return_value=[h_cfg]), \
@@ -212,7 +215,10 @@ class PageContractTest(LargeTest):
             v_adm = users.view(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, lite=True)
             v_usr = users.view(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}), lite=True)
             v_out = users.view(users.Ident("carol", "user", frozenset({"read"}), "session", ""), snap, users.Access(set(), set(), set()), lite=True)
-        self.assertTrue(v_adm["pool"]["pools"][0]["user_stats"])
+        adm_p = v_adm["pool"]["pools"][0]
+        self.assertGreaterEqual(adm_p["online"], 1, "契约校验样本主机必须真实在线")
+        self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
+        self.assertTrue(any(r.get("active") is True and r["queued"] > 0 for r in adm_p["user_stats"]))
         self.assertNotIn("shares", v_usr["pool"]["pools"][0])
         self.assertNotIn("user_stats", v_usr["pool"]["pools"][0])
         self.assertIn("my_stat", v_usr["pool"]["pools"][0])

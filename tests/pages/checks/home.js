@@ -254,7 +254,7 @@ module.exports = function register(ctx) {
     has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
-    has(pool, "<b>PERSON3</b>", "bob 经 poolNormPerson 统一规范为人员展示名 PERSON3");
+    has(pool, "<b>bob</b>", "sched.projects.person 已是展示名，绝不二次按登录账号映射");
     has(pool, "展开 1 个项目 ▾", "管理员调度卡默认折叠各人名下子项目");
     ok(!pool.includes('data-sch="wu" data-p="proj-x"'), "未展开成员行前不应平铺子项目权重控制");
     run(A, 'schedGrpToggle("kb")');

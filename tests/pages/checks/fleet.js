@@ -3634,15 +3634,31 @@ function registerGuiSimplificationA(ctx) {
     has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
     ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
 
-    // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID（P2 #9）+ 账号→人名配色统一（P2 #7）
+    // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID + 账号→人名映射且人员展示名重名不串人
     const S1 = structuredClone(S);
     S1.projects = [{...OV.projects[0], id: "proj-a", title: "视觉训练", owner: "alice"}];
-    S1.sched.projects[0].person = "alice"; // 原始账号名应经 who() -> poolNormPerson 统一映射为 Alice
-    delete S1.proj_meta["proj-a"]; // 仅靠 owner="alice" 经 poolNormPerson 统一映射为 Alice
+    delete S1.proj_meta["proj-a"]; // 仅靠 owner="alice" 经 poolAccountLabel 统一映射为 Alice
+    S1.sched.projects[0].person = "Alice";
     const C1 = accCtx(S1, ADMIN_ME);
     const h1a = page(C1, "#/pool");
-    has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolNormPerson 映射为 Alice 保持顶部与机架同色");
-    has(tips(h1a), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 应统一显示规范人名而非裸账号");
+    has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolAccountLabel 映射为 Alice 保持顶部与机架同色");
+    has(tips(h1a), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 直接使用人员展示名 Alice");
+    // 重名防串人：账号 amy->Bob、账号 bob->Carol 时，已是人员展示名的 Bob 绝不二次映射到 Carol
+    const SCol = structuredClone(S);
+    SCol.accounts = [{name: "amy", person: "Bob"}, {name: "bob", person: "Carol"}];
+    SCol.proj_meta["proj-a"] = {title: "视觉训练", person: "Bob"};
+    SCol.sched.projects[0].person = "Bob";
+    SCol.pool.pools[0].members = ["amy", "bob"];
+    SCol.pool.pools[0].shares = [{user: "amy", name: "Bob", weight: 1, pct: 50}, {user: "bob", name: "Carol", weight: 1, pct: 50}];
+    SCol.pool.pools[0].user_stats = [
+      {user: "amy", name: "Bob", gpus: 4, running: 2, queued: 0, weight: 1, deserved: 4, active: true},
+      {user: "bob", name: "Carol", gpus: 0, running: 0, queued: 1, weight: 1, deserved: 4, active: true},
+    ];
+    const CCol = accCtx(SCol, ADMIN_ME);
+    const hCol = page(CCol, "#/pool");
+    has(hCol, "成员：Bob、Carol", "池卡副标题登录账号经 poolAccountLabel 映射为人员展示名");
+    ok(run(CCol, 'poolPersonOfProject("proj-a", D.pool.pools[0])') === "Bob", "proj_meta.person=Bob 绝不得被账号 bob->Carol 二次串人");
+    has(tips(hCol), "Bob 名下竞争期用量合计", "schedCard 的 who() 绝不得把人员名 Bob 二次串成 Carol");
     run(C1, 'schedGrpToggle("k-b")');
     has(el(C1, "view").innerHTML, "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
     run(C1, 'SCH_EXP.clear(); schedGrpToggle("k-a")');
@@ -3653,13 +3669,35 @@ function registerGuiSimplificationA(ctx) {
     run(C1, 'SCH_EXP.clear(); render(false);');
     has(el(C1, "view").innerHTML, "展开 1 个项目 ▾", "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
 
-    // 6. 老快照缺失 user_stats / my_stat 时优雅降级不重复推导（P2 #12）+ 离线 stale 排队（active=false）不误标欠用
+    // 6. 老快照降级 + active 严格判定欠用（纯 CPU/离线 stale/老快照缺 active 不误标欠用；0 卡在线 GPU 排队 active=true 正常标欠用）
     const SStale = structuredClone(S);
-    SStale.pool.pools[0].user_stats[2] = {...SStale.pool.pools[0].user_stats[2], queued: 1, active: false};
+    SStale.pool.pools[0].user_stats[2] = {...SStale.pool.pools[0].user_stats[2], running: 1, queued: 1, active: false};
+    SStale.pool.pools[0].user_stats[3] = {...SStale.pool.pools[0].user_stats[3], gpus: 0, queued: 2, active: true};
     const staleAdmHtml = page(accCtx(SStale, ADMIN_ME), "#/pool");
     const carolRow = staleAdmHtml.split('<div class="pm-row">').find(s => s.includes(">Carol<")) || "";
+    const daveRow = staleAdmHtml.split('<div class="pm-row">').find(s => s.includes(">Dave<")) || "";
     ok(carolRow.includes('排 <b class="num">1</b>') && !carolRow.includes(">欠用</span>"),
-      "离线 stale 排队成员（active=false）可展示排队数但绝不得在竞争期误标欠用");
+      "纯 CPU 或离线 stale 排队成员（active=false）绝不得在竞争期误标欠用");
+    ok(daveRow.includes('排 <b class="num">2</b>') && daveRow.includes(">欠用</span>"),
+      "0 占卡但有在线未阻塞 GPU 排队的活跃成员（active=true）在竞争期应标欠用");
+    const SNoAct = structuredClone(S);
+    SNoAct.pool.pools[0].user_stats[2] = {user: "carol", name: "Carol", gpus: 0, running: 0, queued: 2, weight: 1, deserved: 1.6};
+    const noActRow = page(accCtx(SNoAct, ADMIN_ME), "#/pool").split('<div class="pm-row">').find(s => s.includes(">Carol<")) || "";
+    ok(!noActRow.includes(">欠用</span>"), "缺 active 的老快照回退保守只认 gpus>0，不把 queued>0 误标欠用");
+    // 7. 部分排空（8 物理空卡：4 可调度 + 4 排空）：双视角卡位条分画 .pseg-free 与 .pseg-drain，不误写「全部 8 卡空闲」
+    const SPart = structuredClone(S);
+    SPart.hosts[0].status.running = [];
+    SPart.pool.pools[0].gpus = 8; SPart.pool.pools[0].free_gpus = 8; SPart.pool.pools[0].sched_free_gpus = 4; SPart.pool.pools[0].max_free_gpus = 4;
+    SPart.pool.pools[0].user_stats = SPart.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, active: false}));
+    const partAdm = page(accCtx(SPart, ADMIN_ME), "#/pool");
+    has(partAdm, "pseg-free"); has(partAdm, "pseg-drain"); has(partAdm, "排空空卡 <b class=\"num\">4</b> 卡");
+    ok(!partAdm.includes("全部 8 卡空闲"), "部分排空时管理员卡位条绝不得写全部 8 卡空闲");
+    const SPartU = structuredClone(SU);
+    SPartU.pool.pools[0].gpus = 8; SPartU.pool.pools[0].free_gpus = 8; SPartU.pool.pools[0].sched_free_gpus = 4; SPartU.pool.pools[0].max_free_gpus = 4;
+    SPartU.pool.pools[0].my_stat = {gpus: 0, running: 0, queued: 0, weight: 1, deserved_all: 1.6, deserved_active: 8.0};
+    const partUsr = page(accCtx(SPartU, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool");
+    has(partUsr, "pseg-free"); has(partUsr, "pseg-drain"); has(partUsr, "排空空卡 <b class=\"num\">4</b> 卡");
+    ok(!partUsr.includes("全部 8 卡空闲"), "部分排空时普通用户卡位条绝不得写全部 8 卡空闲");
     const SOldA = structuredClone(S); delete SOldA.pool.pools[0].user_stats;
     has(page(accCtx(SOldA, ADMIN_ME), "#/pool"), "待下一轮采集刷新");
     const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat;

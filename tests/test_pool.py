@@ -3315,8 +3315,9 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
             p = P.tick([h1], [], t_now, pool_map=pm)["pools"][0]
         by_u = {r["user"]: r for r in p["user_stats"]}
         self.assertEqual(by_u["bob"]["queued"], 1, "仅非占位 cpu_only 计入排队，三种 hold 均排除")
+        self.assertFalse(by_u["bob"]["active"], "纯 CPU 排队不计入 GPU 活跃竞争态 active")
         self.assertEqual(p["queue"]["queued_total"], 1)
-        self.assertEqual(p["active_w"], 2.0)
+        self.assertEqual(p["active_w"], 1.0, "仅占卡成员 amy 计入 active_w，纯 CPU 排队成员 bob 不计入")
         self.assertFalse(p["contended"], "对方仅有纯 CPU 排队与占位任务，不构成 GPU 竞争")
 
     def test_sched_free_gpus_and_shared_card_hamilton_and_invalid_uuid(self):
@@ -3397,7 +3398,7 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         mk_on = lambda hid, runs, waits=(): {
             "id": hid, "label": hid, "worker_up": True, "error": None,
             "status": {
-                "t": t_now, "shared_scope": {"p12": None},
+                "t": t_now, "shared_pools": ["p12"], "shared_scope": {"p12": None},
                 "info": {"gpus": [{"i": i, "uuid": f"{hid}-G{i}", "name": "GPU"} for i in range(6)]},
                 "running": runs, "waiting": list(waits), "todo": [], "plan": {"lanes": []},
             },
@@ -3433,6 +3434,48 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
             self.assertEqual((snap2["pools"][0]["active_w"], by_u2["carol"]["active"], by_u2["carol"]["queued"]), (3.0, True, 2))
             ms2 = P.summary(snap2, who_c, acc=acc_c, pool_map=pm)["pools"][0]["my_stat"]
             self.assertEqual((ms2["queued"], ms2["deserved_active"]), (2, 4.0))
+
+    def test_active_matches_gpu_contention_scope_and_legacy_fallback(self):
+        """纯 CPU 运行/排队、暂停、依赖阻塞、nofit 均 active=False；0 卡但有未阻塞 GPU 排队 active=True；老快照缺 user_stats 返回 None，缺 active 只认 gpus>0。"""
+        t_now = 1795135000.0
+        users_l = ("amy", "cpu_r", "cpu_q", "held_u", "dep_u", "nofit_u", "gpu_q")
+        um = {u: {"role": "user", "fleet_person": u.upper()} for u in users_l}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
+                     "members": list(users_l), "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        h1 = {
+            "id": "h1", "label": "h1", "worker_up": True, "error": None,
+            "status": {
+                "t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None},
+                "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "GPU"}]},
+                "running": [
+                    {"project": "p-amy", "name": "a1", "gpus": ["G0"], "hold": False},
+                    {"project": "p-cpu_r", "name": "cr1", "gpus": [], "hold": False},
+                ],
+                "waiting": [
+                    {"project": "p-cpu_q", "name": "cq1", "shared": "p1", "root": "/d/1", "queue": "q.txt", "gpu_n": 0, "pos": {"n": 1}},
+                    {"project": "p-held_u", "name": "h1", "shared": "p1", "root": "/d/2", "queue": "q.txt", "gpu_n": 1, "held": "pause"},
+                    {"project": "p-dep_u", "name": "d1", "shared": "p1", "root": "/d/3", "queue": "q.txt", "gpu_n": 1, "dep": "wait"},
+                    {"project": "p-nofit_u", "name": "nf1", "shared": "p1", "root": "/d/4", "queue": "q.txt", "gpu_n": 8, "code": "nofit_gpu_count"},
+                    {"project": "p-gpu_q", "name": "gq1", "shared": "p1", "root": "/d/5", "queue": "q.txt", "gpu_n": 1, "pos": {"n": 2}},
+                ],
+                "todo": [], "plan": {"lanes": []},
+            },
+        }
+        with mock.patch.object(P.CF, "all_hosts", return_value=[{"id": "h1", "worker_home": "/data/w"}]), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: p[2:]):
+            p = P.tick([h1], [], t_now, pool_map=pm)["pools"][0]
+        by_u = {r["user"]: r for r in p["user_stats"]}
+        self.assertTrue(by_u["amy"]["active"] and by_u["gpu_q"]["active"])
+        for inactive_u in ("cpu_r", "cpu_q", "held_u", "dep_u", "nofit_u"):
+            self.assertFalse(by_u[inactive_u]["active"], f"{inactive_u} 不应计入 GPU 竞争活跃态")
+        self.assertEqual((p["active_w"], p["contended"]), (2.0, True))
+        # 老快照缺 user_stats 返回 None，绝不伪造 0 占用 my_stat
+        self.assertIsNone(P._derive_my_stat({"id": "p1", "gpus": 8, "shares": [{"user": "amy", "weight": 1}]}, "amy"))
+        # 老快照有 user_stats 但缺 active 字段时保守只认 gpus > 0（不拿可能含 stale 的 queued 判活跃）
+        legacy_p = {"id": "p1", "gpus": 12, "active_w": 2.0, "total_w": 3.0,
+                    "user_stats": [{"user": "amy", "gpus": 0.0, "running": 0, "queued": 2, "weight": 1}]}
+        self.assertEqual(P._derive_my_stat(legacy_p, "amy")["deserved_active"], 4.0)
 
 
 if __name__ == "__main__":

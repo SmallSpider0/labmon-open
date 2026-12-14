@@ -1033,9 +1033,8 @@ class ViewTest(UsersBase, SmallTest):
         self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (2, 3.0))
         self.assertNotIn("secret-other", json.dumps(vu["sched"], ensure_ascii=False))
         self.assertNotIn("person_weight", vu["hosts"][0]["status"]["share"])
-        for hidden_k in ("members", "shares", "member_weights", "user_stats"):
+        for hidden_k in ("members", "shares", "member_weights", "user_stats", "my_stat"):
             self.assertNotIn(hidden_k, vu["pool"]["pools"][0])
-        self.assertEqual(vu["pool"]["pools"][0]["my_stat"]["weight"], 2)
         self.assertEqual(vu["pool"]["pools"][0]["queue"], {"lists": 2, "claims": {"srv-a": 2}, "backlog": 1})
         self.assertNotIn("secret-other", json.dumps(vu["pool"], ensure_ascii=False))
         self.assertNotIn("bob", json.dumps(vu["pool"], ensure_ascii=False).lower())
@@ -3259,9 +3258,9 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
                 ],
                 "active_w": 3.0,
                 "user_stats": [
-                    {"user": "bob", "name": "Bob", "gpus": 5.0, "running": 4, "queued": 7, "weight": 1, "deserved": 2.0, "admin": False},
-                    {"user": "amy", "name": "Amy", "gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved": 4.0, "admin": False},
-                    {"user": "carol", "name": "Carol", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 2.0, "admin": False},
+                    {"user": "bob", "name": "Bob", "gpus": 5.0, "running": 4, "queued": 7, "weight": 1, "deserved": 2.0, "active": True, "admin": False},
+                    {"user": "amy", "name": "Amy", "gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved": 4.0, "active": True, "admin": False},
+                    {"user": "carol", "name": "Carol", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 2.0, "active": False, "admin": False},
                 ],
                 "hosts": [], "online": 1, "total": 1, "gpus": 8, "free_gpus": 0, "running": 6, "queued": 8,
                 "queue": {"lists": 1, "claims": {}, "backlog": 0, "items": []},

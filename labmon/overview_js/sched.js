@@ -231,7 +231,7 @@ function schedRowControls(p) {
 // - 人层 personBar 只比竞争期用量占比（puse / cuse_sum 对比 pw / ctotW），低于有效基数 CUSE_MIN_BASE（2 卡·时）时降噪为中性文字。
 const pkOf = p => p.pk ?? null;
 const pwOf = p => (typeof p?.pw === "number" && Number.isFinite(p.pw) && p.pw > 0) ? p.pw : 1;
-const who = p => (p.person ? poolNormPerson(p.person) : (p.pk ? "其他人" : "看板上没有的项目"));
+const who = p => p.person || (p.pk ? "其他人" : "看板上没有的项目");
 const CUSE_MIN_BASE = 2;
 function schedOn() {
   const ps = D.sched?.projects || [], contended = !!D.sched?.contended;
@@ -606,8 +606,9 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
 const POOL_FOLDS = new Set();
 const SCH_EXP = new Set();
 const poolViewAdmin = () => (typeof isAdminView === "function" ? isAdminView() : (!LIVE || !!ME?.admin));
-function poolNormPerson(raw, p = null) {
-  const s = String(raw || "").trim();
+// 仅用于将「登录账号」映射为人员展示名（如 p.members / project.owner）；已是人员展示名的字段（who / proj_meta.person / user_stats[].name）禁止再调此函数，防止人名与另一账号重名时串人
+function poolAccountLabel(acct, p = null) {
+  const s = String(acct || "").trim();
   if (!s) return "";
   const low = s.toLowerCase();
   const acc = (D?.accounts || []).find(a => String(a?.name || "").toLowerCase() === low);
@@ -623,11 +624,11 @@ function poolNormPerson(raw, p = null) {
 function poolPersonOfProject(pid, p = null) {
   if (!pid) return "";
   const m = D?.proj_meta?.[pid]?.person;
-  if (m) return poolNormPerson(m, p);
+  if (m) return String(m).trim();
   const sp = (D?.sched?.projects || []).find(x => x.id === pid);
-  if (sp?.person) return poolNormPerson(sp.person, p);
+  if (sp?.person) return String(sp.person).trim();
   const pj = (D?.projects || []).find(x => x.id === pid);
-  return pj?.owner ? poolNormPerson(pj.owner, p) : "";
+  return pj?.owner ? poolAccountLabel(pj.owner, p) : "";
 }
 function poolCardColor(pid, admin, p = null) {
   if (!admin) return "var(--accent)";
@@ -1326,7 +1327,7 @@ function poolAdminViewData(p) {
       queued,
       weight: Number(r.weight) > 0 ? Number(r.weight) : 1,
       deserved: Math.max(0, Number(r.deserved || 0)),
-      active: typeof r.active === "boolean" ? r.active : (gpus > 0 || running > 0 || queued > 0),
+      active: typeof r.active === "boolean" ? r.active : gpus > 0,
       admin: !!r.admin,
     };
   }) : [];
@@ -1387,17 +1388,20 @@ function poolAdminGpuBar(p, info) {
     segs.push({w, bg: "var(--muted)", cls: "hatch", label: w >= 14 ? `${lbl} ${gpuNum(extGpus)}` : "", tip: tipStr});
     leg.push(`<span ${tip(tipStr)}><i class="dot hatch" style="background:var(--muted)"></i>${lbl} <span class="num">${gpuNum(extGpus)} 卡</span></span>`);
   }
-  if (freeGpus > 0) {
-    const w = 100 * freeGpus / totalGpus;
-    const drainOnly = schedFreeGpus === 0;
-    const tipStr = drainOnly
-      ? `物理空闲 ${freeGpus} / ${totalGpus} 卡，但对应主机正处于排空/维护，暂不接收新任务`
-      : schedFreeGpus < freeGpus
-        ? `可立即调度 ${schedFreeGpus} 卡（另有 ${freeGpus - schedFreeGpus} 张空卡所在主机排空中）`
-        : `空闲可立即调度：${freeGpus} / ${totalGpus} 卡（${Math.round(w)}%）`;
-    const freeBg = drainOnly ? "color-mix(in srgb, var(--warn) 22%, var(--card))" : "color-mix(in srgb, var(--ok) 28%, var(--card))";
-    segs.push({w, bg: freeBg, cls: drainOnly ? "pseg-drain" : "pseg-free", label: usedGpus === 0 ? (drainOnly ? `排空中（空 ${freeGpus} 卡）` : `全部 ${freeGpus} 卡空闲`) : "", tip: tipStr});
-    leg.push(`<span class="pbar-free-leg" ${tip(tipStr)}><i class="dot ${drainOnly ? "warn-dot" : "free-dot"}"></i>${drainOnly ? "排空空卡" : "空闲可调度"} <b class="num">${drainOnly ? freeGpus : schedFreeGpus}</b> 卡</span>`);
+  const drainFree = Math.max(0, freeGpus - schedFreeGpus);
+  if (schedFreeGpus > 0) {
+    const w = 100 * schedFreeGpus / totalGpus;
+    const tipStr = `空闲可立即调度：${schedFreeGpus} / ${totalGpus} 卡（${Math.round(w)}%）`;
+    const lbl = usedGpus === 0 && drainFree === 0 ? `全部 ${schedFreeGpus} 卡空闲` : (w >= 14 ? `可调度 ${schedFreeGpus}` : "");
+    segs.push({w, bg: "color-mix(in srgb, var(--ok) 28%, var(--card))", cls: "pseg-free", label: lbl, tip: tipStr});
+    leg.push(`<span class="pbar-free-leg" ${tip(tipStr)}><i class="dot free-dot"></i>空闲可调度 <b class="num">${schedFreeGpus}</b> 卡</span>`);
+  }
+  if (drainFree > 0) {
+    const w = 100 * drainFree / totalGpus;
+    const tipStr = `排空/维护主机上的物理空卡：${drainFree} / ${totalGpus} 卡（暂不接收新任务）`;
+    const lbl = usedGpus === 0 && schedFreeGpus === 0 ? `排空中（空 ${drainFree} 卡）` : (w >= 14 ? `排空 ${drainFree}` : "");
+    segs.push({w, bg: "color-mix(in srgb, var(--warn) 22%, var(--card))", cls: "pseg-drain", label: lbl, tip: tipStr});
+    leg.push(`<span class="pbar-free-leg" ${tip(tipStr)}><i class="dot warn-dot"></i>排空空卡 <b class="num">${drainFree}</b> 卡</span>`);
   }
   return `<div class="pbar-box">${hd}${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar", tip: `全池 ${totalGpus} 张在线 GPU：${statTxt}`})}<div class="pbar-leg">${leg.join("")}</div></div>`;
 }
@@ -1479,17 +1483,30 @@ function poolUserGpuBar(p, u) {
     const oLbl = hasStat ? "他人占用" : "已占用";
     segs.push({w: 100 * otherGpus / totalGpus, bg: "var(--muted)", cls: "hatch", label: 100 * otherGpus / totalGpus >= 14 ? `${hasStat ? "他人" : "在用"} ${gpuNum(otherGpus)}` : "", tip: `${oLbl}：${gpuNum(otherGpus)} / ${totalGpus} 卡（${Math.round(100 * otherGpus / totalGpus)}%）`});
   }
-  const drainOnly = freeGpus > 0 && schedFreeGpus === 0;
-  if (freeGpus > 0) {
-    const freeBg = drainOnly ? "color-mix(in srgb, var(--warn) 22%, var(--card))" : "color-mix(in srgb, var(--ok) 28%, var(--card))";
-    const freeTip = drainOnly ? `物理空 ${freeGpus} 卡，但所在主机正处于排空/维护，暂不可立跑` : `空闲可立跑：${schedFreeGpus} / ${totalGpus} 卡`;
-    segs.push({w: 100 * freeGpus / totalGpus, bg: freeBg, cls: drainOnly ? "pseg-drain" : "pseg-free", label: usedGpus === 0 ? (drainOnly ? `排空中（空 ${freeGpus} 卡）` : `全部 ${freeGpus} 卡空闲`) : "", tip: freeTip});
+  const drainFree = Math.max(0, freeGpus - schedFreeGpus);
+  if (schedFreeGpus > 0) {
+    const w = 100 * schedFreeGpus / totalGpus;
+    const freeTip = `空闲可立跑：${schedFreeGpus} / ${totalGpus} 卡`;
+    const lbl = usedGpus === 0 && drainFree === 0 ? `全部 ${schedFreeGpus} 卡空闲` : (w >= 14 ? `可立跑 ${schedFreeGpus}` : "");
+    segs.push({w, bg: "color-mix(in srgb, var(--ok) 28%, var(--card))", cls: "pseg-free", label: lbl, tip: freeTip});
   }
-  const leg = [
+  if (drainFree > 0) {
+    const w = 100 * drainFree / totalGpus;
+    const drainTip = `排空/维护主机上的物理空卡：${drainFree} / ${totalGpus} 卡（暂不可立跑）`;
+    const lbl = usedGpus === 0 && schedFreeGpus === 0 ? `排空中（空 ${drainFree} 卡）` : (w >= 14 ? `排空 ${drainFree}` : "");
+    segs.push({w, bg: "color-mix(in srgb, var(--warn) 22%, var(--card))", cls: "pseg-drain", label: lbl, tip: drainTip});
+  }
+  const legParts = [
     `<span><i class="dot" style="background:var(--accent)"></i>我的在用 <b class="num">${myGpus != null ? `${gpuNum(myGpus)}` : "—"}</b> 卡</span>`,
     `<span><i class="dot hatch" style="background:var(--muted)"></i>${hasStat ? "他人占用" : "已占用"} <b class="num">${gpuNum(otherGpus)}</b> 卡</span>`,
-    `<span class="pbar-free-leg"><i class="dot ${drainOnly ? "warn-dot" : "free-dot"}"></i>${drainOnly ? `排空空卡 <b class="num">${freeGpus}</b> 卡` : `空闲可立跑 <b class="num">${schedFreeGpus}</b> 卡`}</span>`,
-  ].join("");
+  ];
+  if (schedFreeGpus > 0 || drainFree === 0) {
+    legParts.push(`<span class="pbar-free-leg"><i class="dot free-dot"></i>空闲可立跑 <b class="num">${schedFreeGpus}</b> 卡</span>`);
+  }
+  if (drainFree > 0) {
+    legParts.push(`<span class="pbar-free-leg"><i class="dot warn-dot"></i>排空空卡 <b class="num">${drainFree}</b> 卡</span>`);
+  }
+  const leg = legParts.join("");
   return `<div class="pbar-box">${hd}${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar", tip: statTxt})}<div class="pbar-leg">${leg}</div></div>`;
 }
 function poolUserSummaryGrid(p, u) {
@@ -1548,7 +1565,7 @@ function poolQueueText(p) {
 }
 function poolCard(p, hostsById, adminView, now) {
   const memLabel = Array.isArray(p.members)
-    ? (p.members.includes("*") ? "全部用户（*）" : (p.members.map(m => poolNormPerson(m, p)).join("、") || "仅管理员"))
+    ? (p.members.includes("*") ? "全部用户（*）" : (p.members.map(m => poolAccountLabel(m, p)).join("、") || "仅管理员"))
     : "";
   const memTag = adminView && Array.isArray(p.members)
     ? `<span class="sm mut">成员：${esc(memLabel)}</span>` : "";

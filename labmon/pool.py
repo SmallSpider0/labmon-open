@@ -1446,7 +1446,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         return row
 
     raw_gpus: dict[str, float] = {u: 0.0 for u in rows_by_user}
-    live_queued_users: set[str] = set()
+    live_gpu_wait_users: set[str] = set()
     proj_pk_map: dict[str, str] = {}
     gpu_run_projs: set[str] = set()
     gpu_wait_projs: set[str] = set()
@@ -1505,8 +1505,6 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         _ensure_row(info)["queued"] += 1
         raw_gpus.setdefault(info[0], 0.0)
         is_stale = bool(item.get("stale"))
-        if not is_stale:
-            live_queued_users.add(info[0])
         if proj:
             proj_s = str(proj)
             proj_pk_map[proj_s] = info[2]
@@ -1515,6 +1513,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
                 needs_gpu = item.get("excl") == "host" or gn is None or (isinstance(gn, (int, float)) and not isinstance(gn, bool) and gn > 0)
                 if needs_gpu:
                     gpu_wait_projs.add(proj_s)
+                    live_gpu_wait_users.add(info[0])
 
     rounded_gpus = _alloc_rounded_gpus(raw_gpus)
     pool_gpus = float(sum(int(h.get("gpus") or 0) for h in hviews if h.get("online")))
@@ -1525,7 +1524,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         g_val = rounded_gpus.get(u, 0.0)
         r["gpus"] = g_val
         r["deserved"] = round(pool_gpus * float(r["weight"]) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
-        is_active = g_val > 0 or int(r["running"]) > 0 or u in live_queued_users
+        is_active = g_val > 0 or u in live_gpu_wait_users
         r["active"] = is_active
         if is_active:
             active_w += float(r["weight"])
@@ -1535,10 +1534,13 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     return out_rows, round(active_w, 3), round(tot_w, 3), contended
 
 
-def _derive_my_stat(p: dict, who_low: str) -> dict:
-    """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120）。"""
+def _derive_my_stat(p: dict, who_low: str) -> dict | None:
+    """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120）。
+    若老格式快照缺少 user_stats 列表，返回 None 避免伪造 0 占用统计（前端自然降级为待刷新）。"""
     raw_stats_obj = p.get("user_stats")
-    raw_stats: list[dict] = [r for r in raw_stats_obj if isinstance(r, dict)] if isinstance(raw_stats_obj, list) else []
+    if not isinstance(raw_stats_obj, list):
+        return None
+    raw_stats: list[dict] = [r for r in raw_stats_obj if isinstance(r, dict)]
     me_row = next((r for r in raw_stats if str(r.get("user") or "").lower() == who_low), None)
     shares_obj = p.get("shares")
     shares_list: list[dict] = [s for s in shares_obj if isinstance(s, dict)] if isinstance(shares_obj, list) else []
@@ -1569,7 +1571,7 @@ def _derive_my_stat(p: dict, who_low: str) -> dict:
     if me_row is not None and "active" in me_row:
         me_active = bool(me_row.get("active"))
     else:
-        me_active = my_gpus > 0 or my_run > 0 or my_q > 0
+        me_active = my_gpus > 0
     eff_aw = (aw if aw > 0 else my_w) if me_active else (aw + my_w)
     if tot_w > 0 and eff_aw > tot_w:
         eff_aw = tot_w
@@ -2141,8 +2143,10 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             continue
         np = {k: p[k] for k in _USER_POOL_KEYS if k in p}
         ms_obj = p.get("my_stat")
-        if any(k in p for k in ("user_stats", "shares", "member_weights")):
-            np["my_stat"] = _derive_my_stat(p, who_low)
+        if "user_stats" in p:
+            ms_derived = _derive_my_stat(p, who_low)
+            if ms_derived is not None:
+                np["my_stat"] = ms_derived
         elif isinstance(ms_obj, dict):
             np["my_stat"] = dict(ms_obj)
         q_obj = p.get("queue")
