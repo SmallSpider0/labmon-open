@@ -1219,20 +1219,28 @@ def overview_user_member() -> dict:
 
 
 def overview_user_pool() -> dict:
-    """#212：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，剥离 members；池卡只有共享队列的统计数）。"""
+    """#212/#1130：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，含本人行 + 2 位匿名活跃他人行与未占用计数，剥离 members）。"""
     from unittest.mock import patch
     from labmon import pool as PO
     from labmon import users as U
-    d = overview()
+    d = copy.deepcopy(overview())
+    d["pool"]["pools"][0]["members"] = ["amy", "bob", "carol", "dave"]
+    d["pool"]["pools"][0]["user_stats"] = [
+        {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.0, "active": True, "admin": False},
+        {"user": "bob", "name": "PERSON3", "gpus": 0.5, "running": 1, "queued": 3, "weight": 1, "deserved": 0.5, "active": True, "admin": False},
+        {"user": "carol", "name": "PERSON4", "gpus": 0.0, "running": 0, "queued": 1, "weight": 1, "deserved": 0.5, "active": True, "admin": False},
+        {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 0.5, "active": False, "admin": False},
+    ]
     pm = {"shared": {"id": "shared", "host_id": "pool", "label": "共有算力池", "hosts": ["srv-a"],
-                     "active_hosts": ["srv-a"], "members": ["amy", "bob"], "exclusive": False, "worker_home": "/data/me/labmon"}}
+                     "active_hosts": ["srv-a"], "members": ["amy", "bob", "carol", "dave"], "exclusive": False, "worker_home": "/data/me/labmon"}}
+    amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+    acc = Access({"proj-a", "proj-old"}, set(), {"srv-a"})
     with patch.object(U, "person_of", return_value=("OWNER", None)), \
             patch.object(PO, "user_pools", return_value=pm), \
-            patch.object(PO, "summary", wraps=lambda sp, who, acc=None: PO._summary_test_proxy(sp, who, acc, pm) if hasattr(PO, "_summary_test_proxy") else None):
-        out = view(Ident("amy", "user", frozenset({"read", "project"}), "session", "k"), d,
-                   Access({"proj-a", "proj-old"}, set(), {"srv-a"}))
-    out["pool"] = PO.summary(d["pool"], Ident("amy", "user", frozenset({"read", "project"}), "session", "k"),
-                             Access({"proj-a", "proj-old"}, set(), {"srv-a"}), pool_map=pm)
+            patch.object(PO, "summary", wraps=lambda sp, who, acc_=None: PO._summary_test_proxy(sp, who, acc_, pm) if hasattr(PO, "_summary_test_proxy") else None):
+        out = view(amy, d, acc)
+    with patch.object(U, "person_of", return_value=("OWNER", None)):
+        out["pool"] = PO.summary(d["pool"], amy, acc, pool_map=pm)
     return out
 
 
@@ -1921,15 +1929,21 @@ def overview_multigpu() -> dict:
     d["pool"] = {"pools": [
         {
             "id": "mix", "host_id": "pool:mix", "label": "异构混池", "exclusive": True,
-            "members": ["amy", "bob"], "member_weights": {"amy": 2, "bob": 1},
+            "members": ["amy", "bob", "carol", "dave", "erin"], "member_weights": {"amy": 2},
             "shares": [
-                {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
-                {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
+                {"user": "amy", "name": "OWNER", "weight": 2, "pct": 33.3, "admin": False},
+                {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 16.7, "admin": False},
+                {"user": "carol", "name": "PERSON4", "weight": 1, "pct": 16.7, "admin": False},
+                {"user": "dave", "name": "PERSON5", "weight": 1, "pct": 16.7, "admin": False},
+                {"user": "erin", "name": "PERSON6", "weight": 1, "pct": 16.7, "admin": False},
             ],
-            "active_w": 3.0, "total_w": 3.0, "contended": True,
+            "active_w": 4.0, "total_w": 6.0, "contended": True,
             "user_stats": [
-                {"user": "amy", "name": "OWNER", "gpus": 2.0, "running": 1, "queued": 2, "weight": 2, "deserved": 4.0, "admin": False},
-                {"user": "bob", "name": "PERSON3", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 2.0, "admin": False},
+                {"user": "amy", "name": "OWNER", "gpus": 2.0, "running": 1, "queued": 2, "weight": 2, "deserved": 2.0, "active": True, "admin": False},
+                {"user": "bob", "name": "PERSON3", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 1.0, "active": True, "admin": False},
+                {"user": "carol", "name": "PERSON4", "gpus": 1.0, "running": 1, "queued": 0, "weight": 1, "deserved": 1.0, "active": True, "admin": False},
+                {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False},
+                {"user": "erin", "name": "PERSON6", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False},
             ],
             "hosts": hv_mix, "online": 3, "total": 3, "gpus": 6, "free_gpus": 2,
             "sched_free_gpus": gs_mix["sched_free_gpus"],

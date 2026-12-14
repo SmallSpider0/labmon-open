@@ -736,13 +736,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="顶部按人归属条或三色卡位条配一行实时水位摘要，中间为管理员成员用量保底线或普通成员可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
+    <svg viewBox="0 0 328 164" role="img" aria-label="顶部按人归属条或三色卡位条配一行实时水位摘要，中间为成员实时用量排行条与保底参考线（普通成员见本人高亮与匿名他人条）及可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
       <text class="pin" x="16" y="25">①</text><text x="44" y="23">卡位与水位</text>
       <rect class="band" x="120" y="13" width="194" height="11" rx="4"/><rect class="f-run" x="120" y="13" width="76" height="11" rx="4"/><rect class="f-oth" x="196" y="13" width="54" height="11" rx="4"/>
       <text class="s" x="44" y="38">算力62% · 显存48% · CPU31% · 内存40% ▾</text>
       <text class="pin" x="16" y="66">②</text><text x="44" y="64">成员用量 / 可用算力</text>
-      <rect class="band" x="178" y="53" width="136" height="12" rx="4"/><rect class="f-run2" x="178" y="53" width="84" height="12" rx="4"/><path class="cut" d="M240 50v18"/>
-      <text class="s" x="44" y="80">保底参考线 · 单机最大连空 · 突发上限</text>
+      <rect class="band" x="178" y="51" width="136" height="8" rx="4"/><rect class="f-run2" x="178" y="51" width="84" height="8" rx="4"/><path class="cut" d="M240 48v14"/>
+      <rect class="band" x="178" y="63" width="136" height="7" rx="3"/><rect class="f-oth" x="178" y="63" width="54" height="7" rx="3"/>
+      <text class="s" x="44" y="81">保底参考线 · 匿名他人占卡 · 突发上限</text>
       <path class="axis" d="M12 88H316"/>
       <text class="pin" x="16" y="110">③</text><text x="44" y="108">主机 A</text>
       <rect class="f-run" x="96" y="95" width="30" height="18" rx="4"/><rect class="node" x="130" y="95" width="30" height="18" rx="4"/>
@@ -753,7 +754,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </svg>
     <figcaption><ol>
       <li>顶部看全池卡位条与一行水位摘要，点明细可展四项进度条。</li>
-      <li>管理员看成员用量与保底线，成员看可立跑、单机连空与保底。</li>
+      <li>成员用量对照保底线（普通成员仅见本人与匿名他人）及可立跑。</li>
       <li>机架卡槽管理员按人配色，成员默认折叠，点开查每卡水位。</li>
       <li>下方查排队顺位与调度卡，管理员按人折叠子项目，点行展开。</li>
     </ol></figcaption>

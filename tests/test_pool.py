@@ -3477,6 +3477,91 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
                     "user_stats": [{"user": "amy", "gpus": 0.0, "running": 0, "queued": 2, "weight": 1}]}
         self.assertEqual(P._derive_my_stat(legacy_p, "amy")["deserved_active"], 4.0)
 
+    def test_anon_user_stats_projection_sorting_and_immutability(self):
+        """#1130：_anon_user_stats 白名单脱敏、同分 self 优先、静默自定义权重归入计数、缺字段降级且 summary 不污染原快照。"""
+        self.assertIsNone(P._anon_user_stats({"id": "p1"}, "amy", None))
+        self.assertIsNone(P._anon_user_stats({"id": "p1", "user_stats": None}, "amy", None))
+        raw_p = {
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True,
+            "members": ["amy", "bob", "carol", "dave"], "member_weights": {"amy": 2, "dave": 3},
+            "gpus": 8, "free_gpus": 4, "online": 1, "total": 1, "running": 4, "queued": 3,
+            "user_stats": [
+                {"user": "bob", "name": "Bob", "pk": "k-bob", "gpus": 2.0, "running": 5, "queued": 1, "weight": 1, "deserved": 2.0, "active": True, "admin": False},
+                {"user": "amy", "name": "Amy", "pk": "k-amy", "gpus": 2.0, "running": 1, "queued": 1, "weight": 2, "deserved": 4.0, "active": True, "admin": True},
+                {"user": "carol", "name": "Carol", "pk": "k-c", "gpus": 0.0, "running": 0, "queued": 2, "weight": 1, "deserved": 2.0, "active": False, "admin": False},
+                {"user": "dave", "name": "Dave", "pk": "k-d", "gpus": 0.0, "running": 0, "queued": 0, "weight": 3, "deserved": 3.0, "active": False, "admin": False},
+            ],
+            "hosts": [], "queue": {"lists": 1, "claims": {}, "backlog": 0, "items": []},
+        }
+        orig_snapshot = json.loads(json.dumps(raw_p))
+        res = P._anon_user_stats(raw_p, "amy", None, who_name="Amy")
+        self.assertIsNotNone(res)
+        rows, idle_n = res
+        self.assertEqual(idle_n, 1)
+        self.assertEqual(rows, [
+            {"self": True, "user": "amy", "name": "Amy", "gpus": 2.0, "running": 1, "queued": 1, "weight": 2, "deserved": 2.3, "active": True},
+            {"anon": True, "gpus": 2.0, "queued": 1, "active": True},
+            {"anon": True, "gpus": 0.0, "queued": 2, "active": True},
+        ])
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
+                     "members": ["amy", "bob", "carol", "dave"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "kb")
+        out_u = P.summary({"pools": [raw_p]}, amy, U.Access(set(), {"h1"}, {"h1"}), pool_map=pm)
+        out_a = P.summary({"pools": [raw_p]}, boss, pool_map=pm)
+        self.assertEqual(raw_p, orig_snapshot, "summary 不得原地修改原快照")
+        self.assertEqual(len(out_a["pools"][0]["user_stats"]), 4)
+        self.assertEqual(out_u["pools"][0]["idle_other_count"], 1)
+        self.assertEqual(out_u["pools"][0]["user_stats"], rows)
+
+    def test_anon_user_stats_deserved_parity_and_reprojection_idempotency(self):
+        """#1130 审计回归：本人行 deserved 唯一消费 my_stat.deserved_all（非整数权重/老行缺 deserved 零漂移）；预脱敏快照同查看者幂等、跨查看者零泄露。"""
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
+                     "members": ["*"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
+        bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "kb")
+        acc = U.Access(set(), {"h1"}, {"h1"})
+        # 1. 非整数权重（0.1 vs 0.7，2 卡）与老行缺 deserved：self 行与 my_stat.deserved_all 严格同值
+        p_frac = {
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True, "gpus": 2, "free_gpus": 1,
+            "online": 1, "total": 1, "running": 1, "queued": 0, "total_w": 0.8, "active_w": 0.8, "hosts": [],
+            "user_stats": [
+                {"user": "amy", "name": "Amy", "gpus": 0.0, "running": 0, "queued": 0, "weight": 0.1, "deserved": 0.2, "active": True},
+                {"user": "bob", "name": "Bob", "gpus": 1.0, "running": 1, "queued": 0, "weight": 0.7, "deserved": 1.8, "active": True},
+            ],
+        }
+        p_nod = {
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True, "gpus": 8, "free_gpus": 8,
+            "online": 1, "total": 1, "running": 0, "queued": 0, "hosts": [],
+            "user_stats": [
+                {"user": "amy", "name": "Amy", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1},
+                {"user": "bob", "name": "Bob", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1},
+            ],
+        }
+        for raw_p in (p_frac, p_nod):
+            out = P.summary({"pools": [raw_p]}, amy, acc, pool_map=pm)["pools"][0]
+            self_row = next(r for r in out["user_stats"] if r.get("self"))
+            self.assertEqual(self_row["deserved"], out["my_stat"]["deserved_all"])
+        # 2. * 全员池（amy 未在原表 + 1 静默他人）二次投影：同查看者严格幂等，跨查看者绝不泄露 amy 与 my_stat
+        raw_wild = {
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True, "gpus": 10, "free_gpus": 8,
+            "online": 1, "total": 1, "running": 1, "queued": 0, "total_w": 4.0, "active_w": 2.0, "hosts": [],
+            "user_stats": [
+                {"user": "carol", "name": "Carol", "gpus": 2.0, "running": 1, "queued": 0, "weight": 2, "deserved": 5.0, "active": True},
+                {"user": "dave", "name": "Dave", "gpus": 0.0, "running": 0, "queued": 0, "weight": 2, "deserved": 5.0, "active": False},
+            ],
+        }
+        out1 = P.summary({"pools": [raw_wild]}, amy, acc, pool_map=pm)
+        out2 = P.summary(out1, amy, acc, pool_map=pm)
+        self.assertEqual(out2, out1)
+        self.assertEqual(out2["pools"][0]["idle_other_count"], 1)
+        out_cross = P.summary(out1, bob, acc, pool_map=pm)["pools"][0]
+        self.assertNotIn("my_stat", out_cross)
+        self.assertEqual(out_cross["idle_other_count"], 2)
+        self.assertEqual(out_cross["user_stats"], [{"anon": True, "gpus": 2.0, "queued": 0, "active": True}])
+        for secret in ("amy", "Amy", "carol", "Carol", "dave", "Dave"):
+            self.assertNotIn(secret, json.dumps(out_cross, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()

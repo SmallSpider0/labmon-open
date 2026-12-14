@@ -1534,26 +1534,55 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     return out_rows, round(active_w, 3), round(tot_w, 3), contended
 
 
+def _is_redacted_pool_stats(p: dict) -> bool:
+    """判断单池字典 p 是否已经过普通成员视角投影脱敏（#1130 重复投影幂等与跨查看者隔离）。"""
+    if "idle_other_count" in p:
+        return True
+    raw_stats_obj = p.get("user_stats")
+    if isinstance(raw_stats_obj, list):
+        return any(isinstance(r, dict) and (r.get("anon") is True or r.get("self") is True) for r in raw_stats_obj)
+    return False
+
+
 def _derive_my_stat(p: dict, who_low: str) -> dict | None:
-    """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120）。
-    若老格式快照缺少 user_stats 列表，返回 None 避免伪造 0 占用统计（前端自然降级为待刷新）。"""
+    """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120/#1130）。
+    若老格式快照缺少 user_stats 列表，返回 None 避免伪造 0 占用统计（前端自然降级为待刷新）；
+    若输入已是普通成员脱敏快照：同一查看者直接幂等保留原 my_stat，跨查看者返回 None 绝不泄露他人统计。"""
     raw_stats_obj = p.get("user_stats")
     if not isinstance(raw_stats_obj, list):
         return None
     raw_stats: list[dict] = [r for r in raw_stats_obj if isinstance(r, dict)]
-    me_row = next((r for r in raw_stats if str(r.get("user") or "").lower() == who_low), None)
+    if _is_redacted_pool_stats(p):
+        prev_self = next((r for r in raw_stats if r.get("self") is True), None)
+        if prev_self is None or str(prev_self.get("user") or "").strip().lower() != who_low:
+            return None
+        ms_obj = p.get("my_stat")
+        if isinstance(ms_obj, dict):
+            return dict(ms_obj)
+        w_raw = prev_self.get("weight")
+        my_w = float(w_raw) if isinstance(w_raw, (int, float)) and not isinstance(w_raw, bool) and w_raw > 0 else 1.0
+        d_val = round(max(0.0, float(prev_self.get("deserved") or 0.0)), 1)
+        return {
+            "gpus": round(max(0.0, float(prev_self.get("gpus") or 0.0)), 2),
+            "running": max(0, int(prev_self.get("running") or 0)),
+            "queued": max(0, int(prev_self.get("queued") or 0)),
+            "weight": _norm_weight_num(my_w),
+            "deserved_all": d_val,
+            "deserved_active": d_val,
+        }
+    me_row = next((r for r in raw_stats if str(r.get("user") or "").strip().lower() == who_low), None)
     shares_obj = p.get("shares")
     shares_list: list[dict] = [s for s in shares_obj if isinstance(s, dict)] if isinstance(shares_obj, list) else []
-    me_share = next((s for s in shares_list if str(s.get("user") or "").lower() == who_low), None)
+    me_share = next((s for s in shares_list if str(s.get("user") or "").strip().lower() == who_low), None)
     mw_obj = p.get("member_weights")
     mw_raw: dict = mw_obj if isinstance(mw_obj, dict) else {}
     mw_low = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
               if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
     w_cand = (me_row.get("weight") if me_row else None) or (me_share.get("weight") if me_share else None) or mw_low.get(who_low, 1.0)
     my_w = float(w_cand) if isinstance(w_cand, (int, float)) and not isinstance(w_cand, bool) and w_cand > 0 else 1.0
-    my_gpus = round(float(me_row.get("gpus") or 0.0), 2) if me_row else 0.0
-    my_run = int(me_row.get("running") or 0) if me_row else 0
-    my_q = int(me_row.get("queued") or 0) if me_row else 0
+    my_gpus = round(max(0.0, float(me_row.get("gpus") or 0.0)), 2) if me_row else 0.0
+    my_run = max(0, int(me_row.get("running") or 0)) if me_row else 0
+    my_q = max(0, int(me_row.get("queued") or 0)) if me_row else 0
     pool_gpus = float(p.get("gpus") or 0)
     tw_obj = p.get("total_w")
     tot_w = float(tw_obj) if isinstance(tw_obj, (int, float)) and not isinstance(tw_obj, bool) and tw_obj > 0 else 0.0
@@ -1584,6 +1613,73 @@ def _derive_my_stat(p: dict, who_low: str) -> dict | None:
         "deserved_all": deserved_all,
         "deserved_active": deserved_active,
     }
+
+
+def _build_self_stat_row(who_low: str, ms: dict, me_row: dict | None, who_name: str) -> dict:
+    """用 my_stat 唯一口径组装普通成员本人行（消除与 my_stat.deserved_all 的双口径漂移，彻底不带 pk/admin）。"""
+    g_self = round(max(0.0, float(ms.get("gpus") or 0.0)), 2)
+    w_raw = ms.get("weight")
+    w_self = float(w_raw) if isinstance(w_raw, (int, float)) and not isinstance(w_raw, bool) and w_raw > 0 else 1.0
+    is_act = bool(me_row.get("active")) if (me_row is not None and "active" in me_row) else (g_self > 0)
+    disp = str((me_row.get("name") if me_row else None) or who_name or who_low)
+    return {
+        "self": True,
+        "user": who_low,
+        "name": disp,
+        "gpus": g_self,
+        "running": max(0, int(ms.get("running") or 0)),
+        "queued": max(0, int(ms.get("queued") or 0)),
+        "weight": _norm_weight_num(w_self),
+        "deserved": round(max(0.0, float(ms.get("deserved_all") or 0.0)), 1),
+        "active": is_act,
+    }
+
+
+def _anon_user_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str = "") -> tuple[list[dict], int] | None:
+    """将单池完整 user_stats 按严格白名单投影为普通成员可见的匿名成员实时用量列表与静默他人计数（唯一实现，#1130）：
+    - 老快照缺少 user_stats 列表时返回 None（不下发 user_stats / idle_other_count，保留自然降级）；
+    - 本人行统一消费 _derive_my_stat / my_stat 唯一数值口径（含 deserved = deserved_all），仅留原行展示名与有效 active，彻底不带 pk/admin；
+    - 活跃或排队中的他人行严格投影为 4 键匿名记录 {anon: True, gpus, queued, active: True}，
+      彻底剥离 user/name/pk/admin/weight/deserved/running；静默他人仅累加入 idle_other_count（无论权重是否为 1）；
+    - 对已投影脱敏的快照重复投影：同一查看者保持幂等（保留原 idle_other_count 与 my_stat），跨查看者绝不泄露原 self 身份/统计；
+    - 防侧信道排序：按 (-gpus, -queued, 0 if self else 1) 排，禁止使用原 user 字母序、running 或 weight，
+      保证相同 (gpus, queued) 的匿名他人行在 JSON 中完全同构。"""
+    raw_stats_obj = p.get("user_stats")
+    if not isinstance(raw_stats_obj, list):
+        return None
+    raw_stats = [r for r in raw_stats_obj if isinstance(r, dict)]
+    redacted = _is_redacted_pool_stats(p)
+    eff_ms = my_stat if isinstance(my_stat, dict) else _derive_my_stat(p, who_low)
+    prev_idle_raw = p.get("idle_other_count") if redacted else 0
+    idle_other_count = (
+        max(0, int(prev_idle_raw))
+        if isinstance(prev_idle_raw, (int, float)) and not isinstance(prev_idle_raw, bool) else 0
+    )
+    me_row: dict | None = None
+    anon_rows: list[dict] = []
+    for r in raw_stats:
+        is_same_self = (
+            (r.get("self") is True and str(r.get("user") or "").strip().lower() == who_low)
+            if redacted
+            else (str(r.get("user") or "").strip().lower() == who_low)
+        )
+        if is_same_self:
+            if me_row is None:
+                me_row = r
+            continue
+        g_val = round(max(0.0, float(r.get("gpus") or 0.0)), 2)
+        q_val = max(0, int(r.get("queued") or 0))
+        is_act = bool(r.get("active")) if "active" in r else (g_val > 0)
+        if is_act or g_val > 0 or q_val > 0:
+            anon_rows.append({"anon": True, "gpus": g_val, "queued": q_val, "active": True})
+        else:
+            idle_other_count += 1
+    self_row: dict | None = None
+    if eff_ms is not None and (not redacted or me_row is not None):
+        self_row = _build_self_stat_row(who_low, eff_ms, me_row, who_name)
+    out_rows = ([self_row] if self_row is not None else []) + anon_rows
+    out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), 0 if r.get("self") else 1))
+    return out_rows, idle_other_count
 
 
 # ---------- 每轮主循环 ----------
@@ -2097,10 +2193,11 @@ _USER_POOL_KEYS: tuple[str, ...] = (
 
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             pool_map: dict[str, dict] | None = None) -> dict | None:
-    """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550/#859/#1120）：
+    """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550/#859/#1120/#1130）：
     - 管理员保留所有共有池的完整视图（主机水位、成员列表、权重分布、user_stats、共享队列统计与全量排队明细，返回浅拷贝不原地改原对象）；
-    - 普通池成员严格按白名单投影所属共有池聚合概况与匿名标量（彻底剥离 members / user_stats / shares / member_weights，
-      仅留本人 my_stat 与匿名 active_w / total_w / contended，他人排队经 _anon_waiting 严格脱敏，零他人姓名/项目/占卡泄露）；
+    - 普通池成员严格按白名单投影所属共有池聚合概况与匿名实时用量（彻底剥离 members / shares / member_weights，
+      仅留本人 my_stat、经 _anon_user_stats 脱敏后的 user_stats（本人行 + 4 键匿名活跃他人行）与 idle_other_count、
+      及匿名 active_w / total_w / contended；他人排队经 _anon_waiting 严格脱敏，零他人身份/权重/保底/在跑数泄露）；
     - 非池成员返回 None（不可见池概况）。"""
     if not isinstance(snap_pool, dict):
         return None
@@ -2136,6 +2233,13 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     own_projs = eff_acc.projects
     vis_hosts = eff_acc.hosts
     who_low = who.name.lower()
+    who_name = who.name
+    try:
+        p_name, p_err = U.person_of(who.name)
+        if p_name and not p_err:
+            who_name = str(p_name)
+    except Exception:  # noqa: BLE001 — 纯单测或未初始化用户库时安全回退账号名
+        pass
     pools_out = []
     raw_pools = snap_pool.get("pools")
     for p in (raw_pools if isinstance(raw_pools, list) else ()):
@@ -2143,12 +2247,18 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             continue
         np = {k: p[k] for k in _USER_POOL_KEYS if k in p}
         ms_obj = p.get("my_stat")
+        ms_for_anon: dict | None = None
         if "user_stats" in p:
             ms_derived = _derive_my_stat(p, who_low)
             if ms_derived is not None:
                 np["my_stat"] = ms_derived
-        elif isinstance(ms_obj, dict):
-            np["my_stat"] = dict(ms_obj)
+                ms_for_anon = ms_derived
+        elif isinstance(ms_obj, dict) and not _is_redacted_pool_stats(p):
+            ms_for_anon = dict(ms_obj)
+            np["my_stat"] = ms_for_anon
+        anon_res = _anon_user_stats(p, who_low, ms_for_anon, who_name=who_name)
+        if anon_res is not None:
+            np["user_stats"], np["idle_other_count"] = anon_res
         q_obj = p.get("queue")
         if isinstance(q_obj, dict):
             nq = dict(q_obj)
