@@ -64,11 +64,15 @@ JSONTEXT = """{
 
 
 class FleetPlat:
-    """模拟平台：作业有各自的端口与镜像；列表第一页只放前 page 条，按名字查才能找到后面的。"""
+    """模拟平台：作业有各自的端口与镜像；支持真实子串模糊匹配、poolName 过滤、多页分页元数据、roles 状态与提交返回 ID。"""
 
-    def __init__(self, page=50, lag=1):
+    def __init__(self, page=50, lag=1, *, fuzzy_name=True, pool_filter=True, real_paging=None, submit_return_id=False):
         self.codes, self.tokens, self.calls, self.page, self.lag = {}, set(), [], page, lag
-        self.pending, self.n_new, self.on = [], 0, {}      # pending：[列表还要查几次, 作业, 改成的 runningCount]；on：接口 → 钩子
+        self.fuzzy_name = fuzzy_name
+        self.pool_filter = pool_filter
+        self.real_paging = (page >= P.JOB_PAGE_SIZE) if real_paging is None else bool(real_paging)
+        self.submit_return_id = submit_return_id
+        self.pending, self.n_new, self.on = [], 0, {}      # pending：[还要查几次, 作业, 改成的 runningCount]；on：接口 → 钩子
         self.fail, self.avail = {}, {}                    # fail：接口 → 报错信息；avail：池 → 空卡数
         self.specs, self.spec_ip = {}, {}                 # specs：池 id → 规格列表（不设时单规格 "s"）；spec_ip：规格 id → 节点 IP
         self.specs_raw = None                             # 设成非 None 时 getResourceSpecification 原样返回（测空列表/未知格式回退）
@@ -119,6 +123,15 @@ class FleetPlat:
     def kick(self):
         self.tokens.clear()                       # 网页上有人登录：看板的令牌失效
 
+    def _advance_pending(self):
+        for x in self.pending:
+            x[0] -= 1
+            if x[0] <= 0:
+                x[1]["runningCount"] = x[2]
+                if "status" not in x[1] or x[1]["status"] in ("0", "1", "5", "6"):
+                    x[1]["status"] = "1" if x[2] >= 1 else "5"
+        self.pending = [x for x in self.pending if x[0] > 0]
+
     def api(self, method, path, q, body, hdr):
         self.calls.append((path, q, body))
         if path in self.on:
@@ -139,20 +152,39 @@ class FleetPlat:
             return ok({"token": tok, "userId": "u1"})
         if hdr.get("Authorization") not in self.tokens:
             return {"code": "-2", "msg": "令牌失效"}
-        pub = lambda j: {k: v for k, v in j.items() if k not in ("port", "image", "spec", "ip", "gpu")}  # noqa: E731
+        pub = lambda j: {k: v for k, v in j.items() if k not in ("port", "image", "spec", "ip", "gpu", "roles")}  # noqa: E731
         if path == "/workManage/list":
-            for x in self.pending:
-                x[0] -= 1
-                if x[0] <= 0:
-                    x[1]["runningCount"] = x[2]
-            self.pending = [x for x in self.pending if x[0] > 0]
-            js = [j for j in self.jobs if j["taskName"] == body["taskName"]] if body["taskName"] else self.jobs[:self.page]
+            self._advance_pending()
+            q_name = str((body or {}).get("taskName") or "")
+            q_pool = str((body or {}).get("poolName") or "")
+            js = list(self.jobs)
+            if q_name:
+                js = [j for j in js if (q_name in str(j.get("taskName") or "") if self.fuzzy_name else j.get("taskName") == q_name)]
+            if q_pool and self.pool_filter:
+                js = [j for j in js if j.get("poolName") == q_pool]
+            if self.real_paging:
+                preq = (body or {}).get("pageReq") or {}
+                pnum = max(1, int(preq.get("pageNum") or 1))
+                psize = max(1, min(int(preq.get("pageSize") or self.page), self.page))
+                total = len(js)
+                pages = (total + psize - 1) // psize if total else 0
+                chunk = js[(pnum - 1) * psize:pnum * psize]
+                return ok({"workManageVOList": [pub(j) for j in chunk], "total": total, "pages": pages, "pageNum": pnum})
+            if not q_name:
+                js = js[:self.page]
             return ok({"workManageVOList": [pub(j) for j in js]})
         if path.startswith("/workManage/getWorkTaskInfo/"):
+            self._advance_pending()
             j = next(j for j in self.jobs if j["id"] == path.rsplit("/", 1)[1])
+            if "roles" in j:
+                return ok({"workTaskRoleVOList": j["roles"]})
             ip = j.get("ip") or self.spec_ip.get(j.get("spec")) or IP[j["poolName"]]
+            st = j.get("status")
+            if st is None:
+                st = "1" if int(j.get("runningCount") or 0) >= 1 else "5"
             return ok({"workTaskRoleVOList": [{"id": "r-" + j["id"], "imageName": j["image"], "ipAddress": ip, "portMap": {"22": j["port"]},
-                                               "port": "8081", "cpuCoreNumber": 17, "memory": 122, "hardDisk": 750, "gpuTotal": j.get("gpu", 1), "containerId": "c-" + j["id"]}]})
+                                               "port": "8081", "cpuCoreNumber": 17, "memory": 122, "hardDisk": 750, "gpuTotal": j.get("gpu", 1),
+                                               "status": st, "containerId": "c-" + j["id"]}]})
         if path == "/submitWork/getResourcePool/1":
             rows = []
             for p in IP:
@@ -193,7 +225,7 @@ class FleetPlat:
                    "spec": spec_id, "gpu": role.get("allocatedQuantity", 1), "ip": self.spec_ip.get(spec_id, IP[pool_name])}
             self.jobs.insert(0, new)
             self.pending.append([self.lag + 1, new, 1])
-            return ok()
+            return ok({"id": new["id"]} if self.submit_return_id else None)
         if path == "/workManage/clone":
             role_out = {"taskRoleName": "taskRole1", "specificationId": j.get("spec") or "s", "imageName": j["image"],
                         "runCmd": "/etc/init.d/ssh restart && sleep infinity",
@@ -1271,10 +1303,10 @@ class FleetOpsTest(_FleetPlatform, MediumTest):
                                               "job": self.plat.jobs[0]["id"], "ka": True})
         kinds = [e["kind"] for e in records()[::-1] if e["kind"] in ("op_start", "fleet_off", "fleet_boot", "op_done")]
         self.assertEqual(kinds[-4:], ["op_start", "fleet_off", "fleet_boot", "op_done"])
-        # 停到提交之间：只查了一次“停下了没有”和一次提交前的名单，没有等 20 秒一轮
+        # 停到提交之间：先按原作业 ID 查一次 roles 确认终态，再查一次提交前基线名单，没有等 20 秒一轮
         calls = [c[0] for c in self.plat.calls[n:]]
         i, j = calls.index("/workManage/stop"), calls.index("/submitWork/addWorkTask")
-        self.assertEqual(calls[i + 1:j], ["/workManage/list"] * 2)
+        self.assertEqual(calls[i + 1:j], ["/workManage/getWorkTaskInfo/j1", "/workManage/list"])
 
     def test_swap_refuses(self):
         op = self.renew(["a"], Remote(states={"a": ("job", "demo_eval 评测")}), kind="swap", person="DD")

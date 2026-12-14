@@ -945,6 +945,68 @@ class BorrowProcessTest(_BorrowFixture, LargeTest):
             FO.start("off", F.conf(), ids=[SID])
         self.assertTrue("platform" in str(cm.exception) and "借用" not in str(cm.exception))
 
+    def test_stopped_down_defers_return_when_auto_recover_eligible(self):
+        """#1096：开启 auto_recover、未豁免、有有效克隆、未到期且未硬失败时，borrow.check 暂缓按停机自动归还；
+        到期 / 单台豁免 / 关闭自动拉起 / 无克隆 / 拉起硬失败时照常立即自动归还。"""
+        t0 = round(time.time())
+        clone = {"taskName": "BOB", "cloneTaskRoleVOList": [
+            {"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15152}]}
+        ]}
+        (self.d / "hosts.toml").write_text(
+            '[fleet]\nauto_recover = true\nkeepalive_cmd = "bash ka.sh"\n\n'
+            f'[[fleet.servers]]\nid = "{SID}"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "pool-pub"\n'
+        )
+        self.begin(until=t0 + 7200, projects="a1")
+        save_json(F.state_file("boot.json"), {SID: {"job_id": "j-bob", "clone": clone}})
+        e = {"id": SID, "label": "27（借 BOB）", "error": "ssh timeout", "status": None, "worker_up": False}
+        O.health([e], {SID: {}}, t0 + 10)
+        O.health([e], {SID: {}}, t0 + 170)
+        down_since = e["health"]["since"]
+        save_json(F.state_file("platform.json"), {"t": down_since + 10, "stopped": [SID], "running": []})
+
+        # 1) 符合自动拉起条件且未到期：暂缓自动归还
+        B.check([e], down_since + 20, finish_fn=lambda *a, **k: self.fail("应暂缓归还让位于 auto_recover"), ovr=self.ovr)
+        self.assertFalse(self.server().get("borrow_returned"))
+        self.assertTrue(FO.recover_defer_borrow_return(SID, t=down_since + 20, down_since=down_since))
+
+        # 2) 单台豁免 / 拉起硬失败 / 超过借用截止：均不再暂缓
+        save_json(F.state_file("auto_recover.json"), {"skip": {SID: {"t": t0}}})
+        self.assertFalse(FO.recover_defer_borrow_return(SID, t=down_since + 20, down_since=down_since))
+        save_json(F.state_file("auto_recover.json"), {"tried": {SID: {"since": round(down_since), "ok": False, "err": "满卡"}}})
+        self.assertFalse(FO.recover_defer_borrow_return(SID, t=down_since + 20, down_since=down_since))
+        save_json(F.state_file("auto_recover.json"), {})
+        self.assertFalse(FO.recover_defer_borrow_return(SID, t=t0 + 7200, down_since=down_since))
+
+        # 3) 真实触发硬失败后，borrow.check 立即照常自动归还
+        save_json(F.state_file("auto_recover.json"), {"tried": {SID: {"since": round(down_since), "ok": False, "err": "满卡"}}})
+        returned = []
+        B.check([e], down_since + 30, finish_fn=lambda hid, **k: (returned.append((hid, k)), "已归还")[1], ovr=self.ovr)
+        self.assertEqual(returned, [(SID, {"gone": "stopped"})])
+
+    def test_stopped_down_returns_when_recover_off_no_clone_or_past_cutoff(self):
+        """#1096：关闭 auto_recover、缺少有效克隆或到达借用截止时间时，borrow.check 照常立即按停机自动归还。"""
+        t0 = round(time.time())
+        (self.d / "hosts.toml").write_text(
+            '[fleet]\nauto_recover = true\nkeepalive_cmd = "bash ka.sh"\n\n'
+            f'[[fleet.servers]]\nid = "{SID}"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "pool-pub"\n'
+        )
+        self.begin(until=t0 + 600, projects="a1")
+        e = {"id": SID, "label": "27（借 BOB）", "error": "ssh timeout", "status": None, "worker_up": False}
+        O.health([e], {SID: {}}, t0 + 10)
+        O.health([e], {SID: {}}, t0 + 170)
+        down_since = e["health"]["since"]
+        save_json(F.state_file("platform.json"), {"t": down_since + 10, "stopped": [SID], "running": []})
+        # 无克隆 → 不暂缓
+        self.assertFalse(FO.recover_defer_borrow_return(SID, t=down_since + 20, down_since=down_since))
+        # 有克隆但关闭 auto_recover → 不暂缓
+        clone = {"taskName": "BOB", "cloneTaskRoleVOList": [{"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15152}]}]}
+        save_json(F.state_file("boot.json"), {SID: {"job_id": "j-bob", "clone": clone}})
+        self.assertFalse(FO.recover_defer_borrow_return(SID, cfg={**F.conf(), "auto_recover": False}, t=down_since + 20, down_since=down_since))
+        # 到期（t >= cutoff）即使开启 auto_recover 且有克隆，仍照常归还
+        returned = []
+        B.check([e], t0 + 600, finish_fn=lambda hid, **k: (returned.append((hid, k)), "已归还")[1], ovr=self.ovr)
+        self.assertEqual(returned, [(SID, {"gone": "stopped"})])
+
     def _assert_no_premature_return(self, e, t0, down_since):
         # 1) 还没核对平台：不归还
         msgs, _ = B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("没核对平台不该归还"), ovr=self.ovr)

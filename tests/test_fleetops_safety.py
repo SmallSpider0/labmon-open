@@ -4,10 +4,10 @@ from __future__ import annotations
 import sqlite3
 from unittest.mock import Mock, patch
 
-from labmon import config as C, fleet as F, fleetops as FO, overview as O, platform as P, renew as R
+from labmon import config as C, fleet as F, fleetops as FO, overview as O, platform as P, renew as R, util as UT
 from labmon.state import save_json, write_atomic
 from tests.fixtures import fake_status, host_entry, isolated
-from tests.sizes import SmallTest
+from tests.sizes import MediumTest, SmallTest
 
 
 HOSTS = """# 回滚时连注释也要保留
@@ -68,23 +68,30 @@ class FleetSafetyTest(SmallTest):
         self.call.side_effect = [first, {"taskName": name, "cloneTaskRoleVOList": [role]},
                                  page or first, first, {"workManageVOList": [new, old]}]
 
-    def test_truncated_quota_stops_before_submit(self) -> None:
+    def test_truncated_quota_allows_verified_active_and_blocks_over(self) -> None:
         rows = [{"id": str(i), "poolName": "P", "runningCount": int(i == 0), "gpuTotal": 1} for i in range(50)]
         page = {"workManageVOList": rows, "total": 51}
         self._stopped("a", page)
+        self.call.side_effect = [
+            {"workManageVOList": [{"taskName": "AA", "poolName": "P", "id": "old", "runningCount": 0}]},
+            {"taskName": "AA", "cloneTaskRoleVOList": [{"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15155}]}]},
+            page,
+            {"workManageVOList": [{"id": "50", "poolName": "P", "runningCount": 0}], "total": 51},
+            {"workManageVOList": [{"taskName": "AA", "poolName": "P", "id": "old", "runningCount": 0}]},
+            {"workManageVOList": [{"taskName": "AA", "poolName": "P", "id": "new", "runningCount": 1, "createTime": "2026-11-07 10:00:00"}]},
+        ]
         op = self._run("a")
-        self.submit.assert_not_called()
-        self.assertIn("截断", op["error"])
-        self.assertNotIn("a", R.state()["renewing"])
+        self.submit.assert_called_once()
+        self.assertIsNone(op.get("error"), op)
         self.call.side_effect = None
         self.call.return_value = page
         jobs = self.cli.jobs()
         self.assertEqual(jobs, rows)
         self.assertTrue(jobs.truncated)
-        with self.assertRaisesRegex(P.PlatformError, "截断"):
-            FO._enforce_pool_quota(self.cli, self.cfg, "P", 1, jobs=jobs)
-        with self.assertRaisesRegex(P.PlatformError, "截断"):
-            FO._quota(jobs, self.cfg, "P", return_map=True)
+        notes: list[str] = []
+        self.assertEqual(FO._enforce_pool_quota(self.cli, self.cfg, "P", 1, jobs=jobs, note_out=notes)[0], 1)
+        self.assertTrue(any("历史未全读" in m for m in notes))
+        self.assertEqual(FO._quota(jobs, self.cfg, "P", return_map=True)[0], 1)
         self.call.return_value = dict(page, total=50)
         self.assertEqual(FO._enforce_pool_quota(self.cli, self.cfg, "P", 1, jobs=self.cli.jobs())[0], 1)
         full = rows + [dict(rows[0], id="last", gpuTotal=3)]
@@ -138,9 +145,8 @@ class FleetSafetyTest(SmallTest):
                 jobs = self.cli.jobs()
                 self.assertEqual(len(jobs), len(data.get("workManageVOList", rows)))
                 self.assertEqual(jobs.truncated, expected)
-                if expected:
-                    with self.assertRaisesRegex(P.PlatformError, "截断"):
-                        FO._quota(jobs, self.cfg, "P")
+                inv = P.job_inventory(self.cli, max_pages=1)
+                self.assertEqual(inv.history_complete, not expected)
 
     def test_sync_reads_one_more_named_page_when_no_port_hit(self) -> None:
         s = self.cfg["servers"][0]
@@ -170,9 +176,10 @@ class FleetSafetyTest(SmallTest):
 
     def test_sync_bounds_named_pages_and_does_not_infer_stopped(self) -> None:
         s = self.cfg["servers"][0]
-        hist = [{"taskName": "BB", "poolName": "P", "id": f"past-{i}"} for i in range(50)]
-        self.call.side_effect = [{"workManageVOList": hist, "total": 51},
-                                 {"workManageVOList": [dict(hist[0], id="old")], "total": 51}]
+        hist1 = [{"taskName": "BB", "poolName": "P", "id": f"past-{i}"} for i in range(50)]
+        hist2 = [{"taskName": "BB", "poolName": "P", "id": f"past-{50 + i}"} for i in range(50)]
+        self.call.side_effect = [{"workManageVOList": hist1, "total": 120},
+                                 {"workManageVOList": hist2, "total": 120}]
         with patch.object(self.cli, "roles") as roles:
             job, _, why, stopped = FO._find_job(self.cli, [], s, lambda: None)
         self.assertIsNone(job)
@@ -601,3 +608,376 @@ platform_pool = "P"
         result = FO.adopt_unlisted("extra", "aa", host_id="extra", forget_fn=forget, clear_ovr=clear)
         self.assertEqual(result["id"], "extra")
         self.assertEqual(FO.boot()["extra"]["job_id"], "extra")
+
+
+class ScmEvidenceUnitTest(SmallTest):
+    """#1096 PR 1 离线单测：分页去重防重复首页、多角色状态严格转换、反例防护、_roles_gpu_total 与 _job_gpus。"""
+
+    def setUp(self) -> None:
+        self.sd = isolated(self, lan="on", primary=True)
+        self.slot = {"id": "20-15151", "holder": "ALICE", "job": "AB", "pool": "pool-pub", "port": 15151}
+        self.clone = {
+            "taskName": "AB", "poolId": "p2", "machineAmount": 1,
+            "cloneTaskRoleVOList": [{"allocatedQuantity": 1, "cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15151}]}],
+        }
+        self.boot_rec = {"holder": "ALICE", "job": "AB", "pool": "pool-pub", "job_id": "j-ab",
+                         "ports": {"22": "15151"}, "clone": self.clone, "clone_job": "j-ab"}
+
+    def test_job_inventory_detects_repeated_first_page_and_exact_filter(self) -> None:
+        p1 = P.JobPage({"workManageVOList": [{"id": f"h-{i}", "taskName": "AB-hist", "poolName": "pool-pub"} for i in range(50)],
+                        "total": 120, "pages": 3, "pageNum": 1}, page_num=1)
+        p2_dup = P.JobPage({"workManageVOList": [{"id": f"h-{i}", "taskName": "AB-hist", "poolName": "pool-pub"} for i in range(50)],
+                            "total": 120, "pages": 3, "pageNum": 2}, page_num=2)
+        cli = Mock()
+        cli.jobs.side_effect = [p1, p2_dup]
+        human = Mock()
+        inv = P.job_inventory(cli, task_name="AB", pool_name="pool-pub", max_pages=3, human=human)
+        self.assertFalse(inv.history_complete)
+        self.assertEqual(inv.pages_read, 2)
+        self.assertEqual(human.call_count, 1)
+        self.assertEqual(inv.exact(), [])
+        # 重复返回 pageNum=1 时立即停止
+        p2_bad_num = P.JobPage({"workManageVOList": [{"id": "new-1"}], "total": 120, "pageNum": 1}, page_num=2)
+        cli.jobs.side_effect = [p1, p2_bad_num]
+        inv2 = P.job_inventory(cli, max_pages=3)
+        self.assertFalse(inv2.history_complete)
+        self.assertIn("页码", inv2.reason or "")
+
+    def test_job_evidence_multi_role_transitions_and_counterexamples(self) -> None:
+        cli = Mock()
+        for active_roles in (
+            [{"status": "0"}],
+            [{"status": 1, "portMap": {"22": 15151}}],
+            [{"status": "6"}],
+            [{"status": "3"}, {"status": "1", "portMap": {"22": 15151}}],
+        ):
+            cli.roles.return_value = active_roles
+            ev = FO._job_evidence(cli, self.slot, boot_rec=self.boot_rec)
+            self.assertEqual(ev.state, "active", active_roles)
+            self.assertTrue(ev.identity_ok)
+        for term_roles in (
+            [{"status": "2"}], [{"status": "3"}], [{"status": 4}], [{"status": "5"}],
+            [{"status": "2"}, {"status": "5"}],
+        ):
+            cli.roles.return_value = term_roles
+            ev = FO._job_evidence(cli, self.slot, boot_rec=self.boot_rec)
+            self.assertEqual(ev.state, "terminal", term_roles)
+            self.assertTrue(ev.identity_ok)
+        for unk_roles in ([], [{"portMap": {"22": 15151}}], [{"status": "5"}, {"status": "99"}],
+                          [{"status": "1", "portMap": {"22": 15999}}]):
+            cli.roles.return_value = unk_roles
+            ev = FO._job_evidence(cli, self.slot, boot_rec=self.boot_rec)
+            self.assertEqual(ev.state, "unknown", unk_roles)
+        cli.roles.side_effect = P.PlatformError("HTTP 404")
+        self.assertEqual(FO._job_evidence(cli, self.slot, boot_rec=self.boot_rec).state, "unknown")
+
+    def test_job_evidence_detects_replacement_active_job_after_old_terminal(self) -> None:
+        cli = Mock()
+        cli.roles.side_effect = lambda jid: (
+            [{"status": "5"}] if jid == "j-ab" else [{"status": "1", "portMap": {"22": 15151}}]
+        )
+        inv = P.JobInventory(
+            rows=[{"id": "j-ab-new", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}],
+            history_complete=False, pages_read=1, total=80,
+        )
+        ev = FO._job_evidence(cli, self.slot, boot_rec=self.boot_rec, inventory=inv)
+        self.assertEqual(ev.state, "active")
+        self.assertEqual(ev.job_id, "j-ab-new")
+        self.assertTrue(ev.identity_ok)
+
+    def test_roles_gpu_total_and_job_gpus_no_cross_id_leak(self) -> None:
+        self.assertEqual(FO._roles_gpu_total([{"gpuTotal": 2}, {"gpuTotal": 2}]), 4)
+        self.assertIsNone(FO._roles_gpu_total([{"gpuTotal": 2}, {"gpuTotal": None}]))
+        self.assertIsNone(FO._roles_gpu_total([{"gpuTotal": 2}, {}]))
+        self.assertIsNone(FO._roles_gpu_total([]))
+        # _job_gpus 存在不同 job_id 时不得凭同名同池误套旧作业卡数
+        g_same = FO._job_gpus({"id": "j-ab", "taskName": "AB", "poolName": "pool-pub"},
+                              boot_rec=self.boot_rec, state_rec={"sample": {"gpus": [{"i": 0}]}}, default=None)
+        self.assertEqual(g_same, 1)
+        g_diff = FO._job_gpus({"id": "j-other", "taskName": "AB", "poolName": "pool-pub"},
+                              boot_rec=self.boot_rec, state_rec={"sample": {"gpus": [{"i": 0}]}}, default=None)
+        self.assertIsNone(g_diff)
+        # 多角色缺卡在 _enforce_pool_quota 准确阻断
+        cfg = {"private_pools": ["pool-priv"], "public_max": 2, "servers": [self.slot]}
+        cli = Mock()
+        cli.roles.return_value = [{"gpuTotal": 1}, {"gpuTotal": None}]
+        save_json(F.state_file("boot.json"), {"20-15151": self.boot_rec})
+        jobs = [{"id": "j-other", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}]
+        with self.assertRaisesRegex(P.PlatformError, "无法确认 GPU 卡数"):
+            FO._enforce_pool_quota(cli, cfg, "pool-pub", 1, jobs=jobs)
+
+    def test_human_pacing_on_submit_stop_and_recover_pagination(self) -> None:
+        now_s = C.fmt_time(UT.now(), year=True, sec=True)
+        p1 = P.JobPage({"workManageVOList": [{"id": f"h-{i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(50)],
+                        "total": 60, "pages": 2, "pageNum": 1}, page_num=1)
+        p2 = P.JobPage({"workManageVOList": [{"id": f"h-{50 + i}", "taskName": "AB", "poolName": "pool-pub"} for i in range(10)],
+                        "total": 60, "pages": 2, "pageNum": 2}, page_num=2)
+        p_new = P.JobPage({"workManageVOList": [
+            {"id": "j-new", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": now_s}
+        ], "total": 61, "pages": 2, "pageNum": 1}, page_num=1)
+        cli = Mock()
+        cli.jobs.side_effect = [p1, p2, p_new]
+        cli.submit.return_value = None
+        cli.roles.return_value = [{"status": "1", "portMap": {"22": 15151}}]
+        r = FO._Run(0)
+        human_calls = 0
+        def bump() -> None:
+            nonlocal human_calls
+            human_calls += 1
+        r.human = bump  # type: ignore[method-assign]
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        nj = FO.submit_job(r, cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, old_jid="j-ab", port=15151)
+        self.assertEqual(nj["id"], "j-new")
+        self.assertGreaterEqual(human_calls, 2)  # before_inv 补页 + _poll_new 查端口各调一次 human
+        # stop_job roles 为空回退分页列表时，同样调用 r.human
+        human_calls = 0
+        cli.roles.return_value = []
+        cli.jobs.side_effect = [p1, p2]
+        FO.stop_job(r, cli, "20-15151", {"id": "j-new", "poolName": "pool-pub"}, "AB", 0, 0)
+        self.assertGreaterEqual(human_calls, 2)  # roles→list 间隔 + 补第 2 页间隔
+
+    def test_submit_return_id_synthetic_row_preserves_valid_created_and_lease_end(self) -> None:
+        cli = Mock()
+        cli.jobs.return_value = P.JobPage({"workManageVOList": [], "total": 0})
+        cli.submit.return_value = {"id": "j-ret-1"}
+        cli.roles.return_value = [{"status": "1", "portMap": {"22": 15151}, "gpuTotal": 1}]
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        new_row = FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, port=15151)
+        self.assertTrue(new_row.get("createTime"))
+        self.assertIsNotNone(C.parse_time(new_row["createTime"]))
+        now = 1_800_000_000.0
+        FO._record_running(self.slot, new_row, self.clone, "自动拉起", now)
+        saved_created = FO.boot()["20-15151"].get("created")
+        self.assertTrue(saved_created)
+        seen_ends: list[float | None] = []
+        with patch.object(FO.R, "after", side_effect=lambda hid, lbl, end, **k: (seen_ends.append(end), "ok")[1]):
+            FO._restore_worker(self.slot, lambda _: (0, ""), lambda *a: 0, 7, None)
+        self.assertEqual(len(seen_ends), 1)
+        self.assertIsNotNone(seen_ends[0])
+
+    def test_local_online_supplement_unknown_gpus_resolves_roles_and_blocks(self) -> None:
+        cfg = {"private_pools": ["pool-priv"], "public_max": 2, "servers": [self.slot]}
+        F._save_state({"20-15151": {"fails": 0, "down": None, "last": 1_800_000_000}})
+        trunc_empty = P.JobPage({"workManageVOList": [{"id": f"s-{i}", "poolName": "pool-pub", "runningCount": 0} for i in range(50)],
+                                 "total": 100})
+        # 1) 已知 job_id 在线但无本地卡数，实查 roles 返回 8 卡 → 准确阻断（上限 2 卡）
+        save_json(F.state_file("boot.json"), {"20-15151": {"job_id": "j-8gpu", "job": "AB", "pool": "pool-pub"}})
+        cli = Mock()
+        cli.roles.return_value = [{"gpuTotal": 8}]
+        with self.assertRaisesRegex(P.PlatformError, "会超"):
+            FO._enforce_pool_quota(cli, cfg, "pool-pub", 1, jobs=trunc_empty)
+        cli.roles.assert_called_once_with("j-8gpu")
+        # 2) 无 job_id 且无本地卡数 → 无法实查，直接阻断
+        save_json(F.state_file("boot.json"), {"20-15151": {"job": "AB", "pool": "pool-pub"}})
+        cli2 = Mock()
+        with self.assertRaisesRegex(P.PlatformError, "无法确认 GPU 卡数"):
+            FO._enforce_pool_quota(cli2, cfg, "pool-pub", 1, jobs=trunc_empty)
+        cli2.roles.assert_not_called()
+
+    def test_roles_terminal_vs_list_active_conflict_blocks_recover_sync_and_find_old(self) -> None:
+        now = 1_800_000_000.0
+        cfg = {"private_pools": ["pool-priv"], "auto_recover": True, "auto_recover_min": 3,
+               "auto_recover_cool_min": 30, "servers": [self.slot]}
+        save_json(F.state_file("boot.json"), {"20-15151": self.boot_rec})
+        F._save_state({"20-15151": {"fails": 3, "since": now - 300, "down": "ssh timeout"}})
+        cli = Mock()
+        cli.roles.return_value = [{"status": "5", "portMap": {"22": 15151}}]
+        active_same_id = P.JobPage({"workManageVOList": [
+            {"id": "j-ab", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}
+        ], "total": 1})
+        cli.jobs.return_value = active_same_id
+        # 1) auto_recover_tick 冲突时不触发拉起、走短冷却
+        started = []
+        with patch.dict(FO.SESS, {"cli": cli, "at": now}), \
+             patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}):
+            FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **k: started.append((a, k)), pace=0)
+        self.assertEqual(started, [])
+        cd = FO.auto_recover_state()["cooldown"]["20-15151"]
+        self.assertEqual(cd["until"], round(now + FO.RECOVER_ERR_COOL_S))
+        self.assertIn("暂不一致", cd["reason"])
+        # 2) _lookup_job 不判 stopped
+        j, _, why, is_stopped = FO._lookup_job(cli, [], self.slot, lambda: None, {}, boot_rec=self.boot_rec)
+        self.assertIsNone(j)
+        self.assertFalse(is_stopped)
+        self.assertIn("暂不一致", why or "")
+        # 3) find_old 不判已停重开
+        j2, why2, stopped2 = FO.find_old(cli, self.slot, lambda: None)
+        self.assertIsNone(j2)
+        self.assertFalse(stopped2)
+        self.assertIn("暂不一致", why2 or "")
+
+    def test_truncated_submit_rejects_old_or_unmapped_candidate_and_waits(self) -> None:
+        # 复现 R1 反例：提交前截断基线仅含模糊历史（无精确同名行）、submit 不返 ID
+        submit_ts = C.parse_time("2026-11-06 10:00:00")
+        assert submit_ts is not None
+        self.enterContext(UT.freeze_clock(submit_ts))
+        fuzzy_p1 = P.JobPage({"workManageVOList": [{"id": f"fh-{i}", "taskName": f"AB-hist-{i}", "poolName": "pool-pub"} for i in range(50)],
+                              "total": 120, "pages": 3, "pageNum": 1}, page_num=1)
+        fuzzy_p2 = P.JobPage({"workManageVOList": [{"id": f"fh-{50 + i}", "taskName": f"AB-hist-{50 + i}", "poolName": "pool-pub"} for i in range(50)],
+                              "total": 120, "pages": 3, "pageNum": 2}, page_num=2)
+        ancient = {"id": "j-ancient", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": "2026-08-01 09:00:00"}
+        no_time = {"id": "j-notime", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1}
+        fresh = {"id": "j-fresh", "taskName": "AB", "poolName": "pool-pub", "runningCount": 1, "createTime": "2026-11-06 10:00:05"}
+        p_stale = P.JobPage({"workManageVOList": [ancient, no_time], "total": 122, "pages": 3, "pageNum": 1}, page_num=1)
+        p_fresh = P.JobPage({"workManageVOList": [fresh, ancient], "total": 123, "pages": 3, "pageNum": 1}, page_num=1)
+        cli = Mock()
+        cli.submit.return_value = None
+        # 1) 仅有数月前旧记录 + 缺 createTime 记录 → 绝不当作新作业返回
+        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_stale, fuzzy_p2]
+        cli.roles.return_value = []
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+            FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, old_jid="j-ab", port=15151)
+        # 2) 新建窗口内作业首轮 roles=[]、次轮缺 portMap、第三轮补齐 22→15151 → 前两轮跳过继续等，第三轮成功认领
+        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_fresh, p_fresh, p_fresh]
+        cli.roles.side_effect = [[], [{"status": "1", "portMap": {}}], [{"status": "1", "portMap": {"22": 15151}}]]
+        polls = iter([0, 1, 2])
+        with patch.object(FO, "_until", side_effect=lambda fn, what, ws, pl: next(v for _ in polls if (v := fn()))):
+            nj = FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 10, 0, old_jid="j-ab", port=15151)
+        self.assertEqual(nj["id"], "j-fresh")
+        self.assertEqual(cli.roles.call_count, 3)
+
+
+class ScmHistoryOver50E2ETest(MediumTest):
+    """#1096 PR 1 端到端回归：>60 条历史 + 短名 AB 模糊匹配 + 选项 A 配额 + 全链路操作。"""
+
+    def setUp(self) -> None:
+        from tests.test_fleetops import FleetPlat, IP, PID, PRIV, PUB, REG, RUN
+        self.PRIV, self.PUB, self.REG, self.RUN = PRIV, PUB, REG, RUN
+        self.d = isolated(self, lan="on", primary=True)
+        sim_now = C.parse_time("2026-11-06 01:00:00")
+        assert sim_now is not None
+        self.enterContext(UT.freeze_clock(sim_now))
+        self.plat = FleetPlat(page=50, lag=0, fuzzy_name=True, pool_filter=True, real_paging=True)
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.plat.srv.shutdown)
+        self.hist_jobs = [
+            {"id": f"hist-{i}", "taskName": f"AB-hist-{i}", "poolName": PUB,
+             "createTime": f"2026-10-{(i % 28) + 1:02d} 08:00:00", "runningCount": 0,
+             "status": "5", "port": "15900", "image": REG + "ubuntu:aa", "gpu": 1}
+            for i in range(60)
+        ]
+        self.priv4 = {"id": "j-priv4", "taskName": "PRIV4", "poolName": PRIV,
+                      "createTime": "2026-11-05 09:00:00", "runningCount": 1, "status": "1",
+                      "port": "15152", "image": REG + "ubuntu:aa", "gpu": 4}
+        self.ab_job = {"id": "j-ab", "taskName": "AB", "poolName": PUB,
+                       "createTime": "2026-11-05 10:00:00", "runningCount": 0, "status": "5",
+                       "port": "15151", "image": REG + "ubuntu:bb", "gpu": 1}
+        self.plat.jobs = [*self.hist_jobs, self.priv4, self.ab_job]
+        self.cfg = {
+            "platform": self.plat.url, "platform_user": "u",
+            "private_pools": [PRIV], "private_max": 4, "public_max": 2,
+            "auto_recover": True, "auto_recover_min": 3, "auto_recover_cool_min": 30,
+            "keepalive_cmd": "bash /x/ka.sh", "port_range": [15151, 15199],
+            "servers": [
+                {"id": "20-15151", "holder": "ALICE", "job": "AB", "ssh": "root@198.51.100.27", "port": 15151, "pool": PUB},
+                {"id": "29-15152", "holder": "PRIV4", "job": "PRIV4", "ssh": "root@198.51.100.29", "port": 15152, "pool": PRIV},
+            ],
+        }
+        self.cli = self._login()
+        self.clone_ab = {
+            "taskName": "AB", "poolId": PID[PUB], "machineAmount": 1, "envMap": {},
+            "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
+            "cloneTaskRoleVOList": [{"taskRoleName": "taskRole1", "specificationId": "s", "allocatedQuantity": 1,
+                                     "imageName": REG + "ubuntu:bb", "runCmd": RUN,
+                                     "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]}],
+        }
+        save_json(F.state_file("boot.json"), {
+            "20-15151": {"holder": "ALICE", "job": "AB", "pool": PUB, "job_id": "j-ab",
+                         "ports": {"22": "15151"}, "clone": self.clone_ab, "clone_job": "j-ab", "ip": IP[PUB]},
+            "29-15152": {"holder": "PRIV4", "job": "PRIV4", "pool": PRIV, "job_id": "j-priv4",
+                         "ports": {"22": "15152"}, "ip": IP[PRIV]},
+        })
+        self.enterContext(patch.object(FO, "notify"))
+
+    def _login(self) -> P.Client:
+        cli = P.Client(self.plat.url)
+        cli.login("u", "pw", cli.captcha())
+        return cli
+
+    def test_quota_option_a_allows_under_limit_and_blocks_full_over_60_history(self) -> None:
+        # 60 条已停 + 1 条 4 卡专用运行 + 公用池 0 卡（上限 2）：run_recover / run_renew / _new_job 全放行
+        save_json(F.state_file("op.json"), {"kind": "recover", "ids": ["20-15151"], "steps": []})
+        with patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_recover(self.cfg, self.cli, ["20-15151"], pace=0, poll=0.01, ssh_poll=0.01,
+                           probe=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None)
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        # 停掉新作业后验证 run_renew 同样放行
+        self.plat.jobs[0].update(runningCount=0, status="5")
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["20-15151"], "steps": []})
+        with patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_renew(self.cfg, self.cli, ["20-15151"], pace=0, poll=0.01, ssh_poll=0.01,
+                         probe=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None)
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        # _new_job 开新（公用池已占 1 卡 < 上限 2）放行
+        plan = FO._new_job(FO._Run(0), self.cli, self.cfg, None, None, None, self.PUB, "BOB", lambda *a: False, kind="open")
+        self.assertEqual(plan["pool"], self.PUB)
+        # 公用池真满 2/2 卡时准确阻断
+        self.plat.jobs.insert(0, {"id": "j-pub2", "taskName": "EXTRA", "poolName": self.PUB,
+                                  "createTime": "2026-11-06 00:00:00", "runningCount": 1, "status": "1",
+                                  "port": "15166", "image": self.REG + "ubuntu:aa", "gpu": 1})
+        with self.assertRaisesRegex(P.PlatformError, "会超"):
+            FO._new_job(FO._Run(0), self.cli, self.cfg, None, None, None, self.PUB, "CAROL", lambda *a: False, kind="open")
+
+    def test_short_name_ab_sync_recover_stop_find_submit_over_60_history(self) -> None:
+        # 1) run_sync 在 60 条模糊历史下精准确认 AB 已停并写入 stopped + stopped_evidence，无假截断告警
+        save_json(F.state_file("op.json"), {"kind": "sync", "steps": []})
+        FO.run_sync(self.cfg, self.cli, pace=0)
+        plat = FO.platform_state()
+        self.assertIn("20-15151", plat["stopped"])
+        self.assertEqual(plat["stopped_evidence"]["20-15151"]["source"], "roles")
+        self.assertFalse(any("20-15151" in m and "截断" in m for m in plat["issues"]))
+        # 2) auto_recover_tick 触发拉起而非截断循环
+        now = 1_800_000_000.0
+        F._save_state({"20-15151": {"fails": 3, "since": now - 300, "down": "ssh timeout"}})
+        started = []
+        with patch.dict(FO.SESS, {"cli": self.cli, "at": now}), \
+             patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}):
+            FO.auto_recover_tick(self.cfg, hosts=[], t=now, start_fn=lambda *a, **k: started.append((a, k)))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][1]["ids"], ["20-15151"])
+        # 3) find_old / submit_job（含 submit 返回新 ID）/ stop_job 在 >60 历史下全部通过
+        self.plat.submit_return_id = True
+        j_old, why, is_stopped = FO.find_old(self.cli, self.cfg["servers"][0], lambda: None)
+        self.assertEqual((j_old["id"], why, is_stopped), ("j-ab", None, True))
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        nj = FO.submit_job(FO._Run(0), self.cli, "20-15151", self.clone_ab, "AB", self.PUB, 10, 0.01, old_jid="j-ab", port=15151)
+        self.assertEqual(nj["taskName"], "AB")
+        FO._clear_stopped("20-15151")
+        self.assertNotIn("20-15151", FO.platform_state().get("stopped_evidence") or {})
+        FO.stop_job(FO._Run(0), self.cli, "20-15151", nj, "AB", 10, 0.01, pool=self.PUB)
+        self.assertTrue(FO.op()["servers"]["20-15151"]["stopped"])
+
+    def test_old_job_and_submit_without_return_id_over_60_history(self) -> None:
+        # 1) submit_job 在 addWorkTask 不返回 ID + >60 模糊历史时，凭精确名+池+新 ID+端口确认新作业
+        self.plat.submit_return_id = False
+        save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
+        nj = FO.submit_job(FO._Run(0), self.cli, "20-15151", self.clone_ab, "AB", self.PUB, 10, 0.01, old_jid="j-ab", port=15151)
+        self.assertEqual((nj["taskName"], nj["poolName"]), ("AB", self.PUB))
+        self.assertNotEqual(nj["id"], "j-ab")
+        # 2) _old_job 在 >60 模糊历史下通过四项核验找到运行中作业
+        F.edit_state("boot.json", lambda b: b["20-15151"].update(job_id=nj["id"], clone_job=nj["id"]))
+        oj, roles, st = FO._old_job(FO._Run(0), self.cli, "swap", self.cfg["servers"][0], (), lambda _: ("keepalive", ""), lambda _: ("idle", ""))
+        self.assertEqual((oj["id"], st), (nj["id"], "keepalive"))
+        self.assertTrue(P.roles_port_ok(roles, 15151))
+
+    def test_auto_recover_tick_blocks_duplicate_submit_when_manual_replacement_exists(self) -> None:
+        now = 1_800_000_000.0
+        F._save_state({"20-15151": {"fails": 3, "since": now - 300, "down": "ssh timeout"}})
+        # 旧作业 j-ab 已停，但运维手动新开了同名同池同端口的新活跃作业
+        self.plat.jobs.insert(0, {
+            "id": "j-ab-manual", "taskName": "AB", "poolName": self.PUB,
+            "createTime": "2026-11-06 02:00:00", "runningCount": 1, "status": "1",
+            "port": "15151", "image": self.REG + "ubuntu:bb", "gpu": 1,
+        })
+        started = []
+        with patch.dict(FO.SESS, {"cli": self.cli, "at": now}), \
+             patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}):
+            FO.auto_recover_tick(self.cfg, hosts=[], t=now, start_fn=lambda *a, **k: started.append((a, k)))
+        self.assertEqual(started, [])
+        self.assertIsNotNone(FO.host_fault("20-15151"))
+        # run_sync 同样识别新作业并重新绑定到 boot.json
+        save_json(F.state_file("op.json"), {"kind": "sync", "steps": []})
+        FO.run_sync(self.cfg, self.cli, pace=0)
+        self.assertEqual(FO.boot()["20-15151"]["job_id"], "j-ab-manual")
+        self.assertNotIn("20-15151", FO.platform_state()["stopped"])

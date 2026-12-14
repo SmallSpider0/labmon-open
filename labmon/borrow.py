@@ -700,7 +700,8 @@ def _mark_returned(e: dict, st: dict, t: float, done: str, msgs: list[str], out:
 
 
 def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | None, sts: _State, *,
-                         swap: bool, finish_fn: _Finish, ovr: _Override, evs: list[dict], out: list[str], wake: list[dict]) -> bool:
+                         swap: bool, finish_fn: _Finish, ovr: _Override, evs: list[dict], out: list[str], wake: list[dict],
+                         cfg: dict | None = None, boots: dict | None = None, ar: dict | None = None) -> bool:
     """检查一台借用机，写入快照与唤醒消息，返回本轮是否已归还。"""
     cut, why = cutoff(b, lease)
     st = sts.setdefault(hid, {})
@@ -711,14 +712,20 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     late, g, back, back_kinds, tight = _borrow_signals(ws, st, swap)
     who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
     say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
-    hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还
+    hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还（#1096：开启自动拉起且未到期时暂缓）
     if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
-        try:
-            done = finish_fn(hid, gone="stopped")
-            _mark_returned(e, st, t, done, msgs, out)
-            return True
-        except ConfigError as x:
-            say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", f"{name} 作业已停但没还成：{x}")
+        defer = (
+            not st.get("returning")
+            and (cut is None or t < cut)
+            and FO.recover_defer_borrow_return(hid, cfg=cfg, t=t, down_since=hl.get("since"), boots=boots, ar=ar)
+        )
+        if not defer:
+            try:
+                done = finish_fn(hid, gone="stopped")
+                _mark_returned(e, st, t, done, msgs, out)
+                return True
+            except ConfigError as x:
+                say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", f"{name} 作业已停但没还成：{x}")
     if b.get("until_bad"):                       # 手写的 borrow_until 认不出（config._until）：说一次，不然静默当成没约定
         say(f"badts:{b['until_bad']}", "borrow", f"{name} 的 borrow_until「{b['until_bad']}」认不出，当作没约定时间：要写成 "
             f"{fmt_time(t, year=True)} 这样（YYYY-MM-DD HH:MM），改 ~/.config/labmon/hosts.toml 或 labmon borrow {hid} --until …")
@@ -814,6 +821,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
     boots = load_json(F.state_file("boot.json"), {})
     if not isinstance(boots, dict):
         boots = {}
+    ar = FO.auto_recover_state()
     out, wake, evs, by, returned_any = [], [], [], {e["id"]: e for e in hosts}, False
     for h in user_hosts():
         b, hid = h.get("borrow"), str(h.get("id"))
@@ -822,7 +830,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
         e, swap = by[hid], bool(b.get("swap"))
         lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg, host=e, boot_rec=boots.get(hid))
         if _check_borrowed_host(e, b, hid, t, lease, sts, swap=swap, finish_fn=finish_fn, ovr=ovr,
-                                evs=evs, out=out, wake=wake):
+                                evs=evs, out=out, wake=wake, cfg=cfg, boots=boots, ar=ar):
             returned_any = True
     cfg_after = (F.conf() or {}) if (returned_any and cfg_arg is None) else cfg
     for s in cfg_after.get("servers", []):           # 还了的：一天内 wait 还报，登记在上面的队列要换主机
