@@ -1028,16 +1028,17 @@ class ViewTest(UsersBase, SmallTest):
         self.assertNotIn("proj_meta", vu)
         self.assertNotIn("proj_meta", vc)
         # 2. 本池普通成员 amy：调度卡带纯匿名 people_w=3.0、绝不含他人项目；主机 status.share 剥离 person_weight；
-        #    本池 pool 只读保留 shares、member_weights 与共享队列统计（只有数），剥离原始 members
+        #    #1120 本池 pool 白名单脱敏：剥离具名 members / shares / member_weights / user_stats，仅留本人 my_stat 与共享队列统计
         self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
         self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (2, 3.0))
         self.assertNotIn("secret-other", json.dumps(vu["sched"], ensure_ascii=False))
         self.assertNotIn("person_weight", vu["hosts"][0]["status"]["share"])
-        self.assertNotIn("members", vu["pool"]["pools"][0])
-        self.assertEqual(vu["pool"]["pools"][0]["member_weights"], {"amy": 2})
-        self.assertEqual([s["user"] for s in vu["pool"]["pools"][0]["shares"]], ["amy", "bob"])
+        for hidden_k in ("members", "shares", "member_weights", "user_stats"):
+            self.assertNotIn(hidden_k, vu["pool"]["pools"][0])
+        self.assertEqual(vu["pool"]["pools"][0]["my_stat"]["weight"], 2)
         self.assertEqual(vu["pool"]["pools"][0]["queue"], {"lists": 2, "claims": {"srv-a": 2}, "backlog": 1})
         self.assertNotIn("secret-other", json.dumps(vu["pool"], ensure_ascii=False))
+        self.assertNotIn("bob", json.dumps(vu["pool"], ensure_ascii=False).lower())
         # 3. 非池成员 carol：pool 严格为 None，彻底不可见池权重与成员
         self.assertIsNone(vc["pool"])
         self.assertEqual(vc["sched"]["people_w"], 3.0)
@@ -3274,12 +3275,16 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
         self.assertEqual(len(va["pool"]["pools"][0]["user_stats"]), 3)
         self.assertEqual(va["pool"]["pools"][0]["active_w"], 3.0)
         pa = vu_amy["pool"]["pools"][0]
-        self.assertNotIn("user_stats", pa)
-        self.assertNotIn("members", pa)
+        for hidden_k in ("user_stats", "members", "shares", "member_weights"):
+            self.assertNotIn(hidden_k, pa)
         self.assertEqual(pa["active_w"], 3.0)
         self.assertEqual(pa["my_stat"], {"gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved_all": 4.0, "deserved_active": 5.3})
+        dumped_amy = json.dumps(pa, ensure_ascii=False)
+        for secret in ("Bob", "bob", "Carol", "carol"):
+            self.assertNotIn(secret, dumped_amy)
         pc = vu_carol["pool"]["pools"][0]
-        self.assertNotIn("user_stats", pc)
+        for hidden_k in ("user_stats", "members", "shares", "member_weights"):
+            self.assertNotIn(hidden_k, pc)
         self.assertEqual(pc["my_stat"], {"gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved_all": 2.0, "deserved_active": 2.0})
         self.assertIsNone(vu_out["pool"])
 

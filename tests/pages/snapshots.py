@@ -477,8 +477,13 @@ def overview() -> dict:
                                     {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
                                     {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
                                 ],
-                                "online": 1, "total": 1, "gpus": 2, "free_gpus": 1,
-                                "running": 3, "queued": 5, "queue": {"lists": 1, "claims": {"srv-a": 2}, "backlog": 3},
+                                "active_w": 3.0, "total_w": 3.0, "contended": True,
+                                "user_stats": [
+                                    {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.3, "admin": False},
+                                    {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 3, "weight": 1, "deserved": 0.7, "admin": False},
+                                ],
+                                "online": 1, "total": 1, "gpus": 2, "free_gpus": 1, "sched_free_gpus": 1, "max_free_gpus": 1,
+                                "running": 3, "queued": 5, "queue": {"lists": 1, "claims": {"srv-a": 2}, "backlog": 3, "queued_total": 5},
                                 "hosts": [{"id": "srv-a", "label": a["label"], "online": True, "returned": False,
                                            "drain": False, "deadline": False, "gpus": 2, "free_gpus": 1,
                                            "running": 3, "queued": 5, "lease_end": a["lease_end"]}]}]}}
@@ -1911,11 +1916,17 @@ def overview_multigpu() -> dict:
                 {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
                 {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
             ],
+            "active_w": 3.0, "total_w": 3.0, "contended": True,
+            "user_stats": [
+                {"user": "amy", "name": "OWNER", "gpus": 2.0, "running": 1, "queued": 2, "weight": 2, "deserved": 4.0, "admin": False},
+                {"user": "bob", "name": "PERSON3", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 2.0, "admin": False},
+            ],
             "hosts": hv_mix, "online": 3, "total": 3, "gpus": 6, "free_gpus": 2,
+            "sched_free_gpus": gs_mix["sched_free_gpus"],
             "max_free_gpus": gs_mix["max_free_gpus"], "gpu_specs": gs_mix["gpu_specs"],
             "running": 2, "queued": 3,
             "queue": {
-                "lists": 2, "claims": {"gpu4-a": 1, "gpu1-b": 1}, "backlog": 3,
+                "lists": 2, "claims": {"gpu4-a": 1, "gpu1-b": 1}, "backlog": 3, "queued_total": 3,
                 "items": [
                     {
                         "kind": "queue", "project": "proj-b", "link": "proj-b", "name": "bob_mp4_excl",
@@ -1944,12 +1955,15 @@ def overview_multigpu() -> dict:
         },
         {
             "id": "maint", "host_id": "pool:maint", "label": "维护边界池", "exclusive": True,
-            "members": ["amy"], "member_weights": {}, "shares": [],
+            "members": ["amy"], "member_weights": {}, "shares": [{"user": "amy", "name": "OWNER", "weight": 1, "pct": 100.0, "admin": False}],
+            "active_w": 1.0, "total_w": 1.0, "contended": False,
+            "user_stats": [{"user": "amy", "name": "OWNER", "gpus": 0.0, "running": 0, "queued": 2, "weight": 1, "deserved": 5.0, "admin": False}],
             "hosts": hv_maint, "online": 2, "total": 3, "gpus": 5, "free_gpus": 5,
+            "sched_free_gpus": gs_maint["sched_free_gpus"],
             "max_free_gpus": gs_maint["max_free_gpus"], "gpu_specs": gs_maint["gpu_specs"],
             "running": 0, "queued": 2,
             "queue": {
-                "lists": 1, "claims": {}, "backlog": 2,
+                "lists": 1, "claims": {}, "backlog": 2, "queued_total": 2,
                 "items": [
                     {
                         "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_wait_drain4",
@@ -1972,11 +1986,21 @@ def overview_multigpu() -> dict:
         },
         {
             "id": "dense8", "host_id": "pool:dense8", "label": "8卡训练池", "exclusive": False,
-            "members": ["amy", "bob"], "member_weights": {}, "shares": [],
+            "members": ["amy", "bob"], "member_weights": {},
+            "shares": [
+                {"user": "amy", "name": "OWNER", "weight": 1, "pct": 50.0, "admin": False},
+                {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 50.0, "admin": False},
+            ],
+            "active_w": 1.0, "total_w": 2.0, "contended": False,
+            "user_stats": [
+                {"user": "amy", "name": "OWNER", "gpus": 4.0, "running": 1, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False},
+                {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False},
+            ],
             "hosts": hv_dense8, "online": 1, "total": 1, "gpus": 8, "free_gpus": 4,
+            "sched_free_gpus": gs_dense8["sched_free_gpus"],
             "max_free_gpus": gs_dense8["max_free_gpus"], "gpu_specs": gs_dense8["gpu_specs"],
             "running": 1, "queued": 0,
-            "queue": {"lists": 1, "claims": {"gpu8-d": 1}, "backlog": 0, "items": []},
+            "queue": {"lists": 1, "claims": {"gpu8-d": 1}, "backlog": 0, "queued_total": 0, "items": []},
         },
     ]}
     # 组内页增加 4 卡混合保活服务器（1 忙 2 保活 1 空）与 2 卡借用受阻机

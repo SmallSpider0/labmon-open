@@ -32,7 +32,7 @@ interface WorkerJob {
   project?: string | null;
   hold?: boolean;
   gpu_n?: number | null;
-  gpus?: readonly number[];
+  gpus?: readonly string[];
 }
 
 export interface HostEntry extends HostDisplay {
@@ -51,6 +51,7 @@ export interface HostEntry extends HostDisplay {
 export interface PoolUserStat {
   user: string;
   name: string;
+  pk?: string;
   gpus: number;
   running: number;
   queued: number;
@@ -78,6 +79,8 @@ export interface PoolItem {
   member_weights?: Readonly<Record<string, number>>;
   shares?: readonly {user: string; name: string; weight: number; pct: number; admin?: boolean}[];
   active_w?: number;
+  total_w?: number;
+  contended?: boolean;
   user_stats?: readonly PoolUserStat[];
   my_stat?: PoolMyStat;
   hosts: readonly {
@@ -103,6 +106,7 @@ export interface PoolItem {
   total: number;
   gpus: number;
   free_gpus: number;
+  sched_free_gpus?: number;
   max_free_gpus?: number;
   gpu_specs?: readonly {
     gpus: number;
@@ -120,6 +124,7 @@ export interface PoolItem {
     lists: number;
     claims: Readonly<Record<string, number>>;
     backlog: number;
+    queued_total?: number;
     aid?: {n: number; rows: number};
     items?: readonly Record<string, unknown>[];
     items_total?: number;

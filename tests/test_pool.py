@@ -3274,18 +3274,78 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         owners = {"p-amy": "amy", "p-bob": "bob", "p-carol": "carol"}
         with mock.patch.object(P.CF, "all_hosts", return_value=all_h), \
                 mock.patch.object(P.U, "_read", return_value={"users": users_map}), \
-                mock.patch.object(P.U, "owner_of", side_effect=lambda p: owners.get(p)):
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
             res = P.tick(hosts, [], t_now, pool_map=pm)
         by_pid = {p["id"]: p for p in res["pools"]}
         pa, pv = by_pid["a100"], by_pid["v100"]
-        self.assertEqual(pa["active_w"], 3.0)  # amy(2) + bob(1)，carol 仅在 v100 活跃绝不串池
+        self.assertEqual((pa["active_w"], pa["total_w"], pa["contended"]), (3.0, 4.0, True))
         sa = {r["user"]: r for r in pa["user_stats"]}
         self.assertEqual((sa["amy"]["gpus"], sa["amy"]["running"], sa["amy"]["queued"], sa["amy"]["deserved"]), (1.5, 3, 1, 2.0))
         self.assertEqual((sa["bob"]["gpus"], sa["bob"]["running"], sa["bob"]["queued"], sa["bob"]["deserved"]), (1.5, 2, 0, 1.0))
         self.assertEqual((sa["carol"]["gpus"], sa["carol"]["running"], sa["carol"]["queued"]), (0.0, 0, 0))
-        self.assertEqual(pv["active_w"], 1.0)
+        self.assertEqual((pv["active_w"], pv["contended"]), (1.0, False))
         sv = {r["user"]: r for r in pv["user_stats"]}
         self.assertEqual((sv["carol"]["gpus"], sv["carol"]["running"], sv["amy"]["gpus"]), (2.0, 1, 0.0))
+
+    def test_hold_jobs_excluded_from_queued_active_w_and_contended(self):
+        """waiting / plan / todo 三种来源的占位任务（hold）均不计入 queued、queued_total、active_w 与 contended。"""
+        t_now = 1795131000.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
+                     "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        h1 = {
+            "id": "h1", "label": "h1", "worker_up": True, "error": None,
+            "status": {
+                "t": t_now, "shared_scope": {"p1": None},
+                "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "GPU"}]},
+                "running": [{"project": "p-amy", "name": "a_run", "gpus": ["G0"], "hold": False}],
+                "waiting": [
+                    {"project": "p-bob", "name": "hold_wait", "shared": "p1", "root": "/d/b", "queue": "q.txt", "hold": True, "pos": {"n": 1}},
+                    {"project": "p-bob", "name": "cpu_only", "shared": "p1", "root": "/d/b", "queue": "q.txt", "gpu_n": 0, "pos": {"n": 2}},
+                ],
+                "plan": {"lanes": [{"project": "p-bob", "root": "/d/b", "queue": "q.txt", "shared": "p1", "jobs": [
+                    {"name": "hold_plan", "t0": t_now + 60, "t1": t_now + 120, "hold": True}]}]},
+                "todo": [{"project": "p-bob", "root": "/d/b", "queue": "q.txt", "shared": "p1", "jobs": ["hold_todo"]}],
+            },
+        }
+        owners = {"p-amy": "amy", "p-bob": "bob"}
+        with mock.patch.object(P.CF, "all_hosts", return_value=[{"id": "h1", "worker_home": "/data/w"}]), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+            p = P.tick([h1], [], t_now, pool_map=pm)["pools"][0]
+        by_u = {r["user"]: r for r in p["user_stats"]}
+        self.assertEqual(by_u["bob"]["queued"], 1, "仅非占位 cpu_only 计入排队，三种 hold 均排除")
+        self.assertEqual(p["queue"]["queued_total"], 1)
+        self.assertEqual(p["active_w"], 2.0)
+        self.assertFalse(p["contended"], "对方仅有纯 CPU 排队与占位任务，不构成 GPU 竞争")
+
+    def test_sched_free_gpus_and_shared_card_hamilton_and_invalid_uuid(self):
+        """drain/归还空卡不计入 sched_free_gpus；3/6 人同卡最大余额法守恒且过滤失效 UUID。"""
+        gstats = P.pool_gpu_stats([
+            {"id": "h1", "online": True, "drain": True, "returned": False, "gpus": 4, "free_gpus": 4},
+            {"id": "h2", "online": True, "drain": False, "returned": False, "gpus": 4, "free_gpus": 1},
+            {"id": "h3", "online": True, "drain": False, "returned": True, "gpus": 4, "free_gpus": 4},
+        ])
+        self.assertEqual((gstats["sched_free_gpus"], gstats["max_free_gpus"]), (1, 1))
+        t_now = 1795132000.0
+        names = [f"u{i}" for i in range(6)]
+        um = {u: {"role": "user", "fleet_person": u.upper()} for u in names}
+        pm = {"p6": {"id": "p6", "host_id": "pool:p6", "label": "池6", "hosts": ["h6"],
+                     "members": names, "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        runs = [{"project": f"p-{u}", "name": f"j-{u}", "gpus": ["G0", "G-STALE-99"]} for u in names]
+        h6 = {
+            "id": "h6", "label": "h6", "worker_up": True, "error": None,
+            "status": {"t": t_now, "shared_scope": {"p6": None}, "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "GPU"}]},
+                       "running": runs, "waiting": [], "todo": [], "plan": {"lanes": []}},
+        }
+        with mock.patch.object(P.CF, "all_hosts", return_value=[{"id": "h6", "worker_home": "/data/w"}]), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: p[2:]):
+            p = P.tick([h6], [], t_now, pool_map=pm)["pools"][0]
+        self.assertEqual(round(sum(r["gpus"] for r in p["user_stats"]), 2), 1.0, "6 人共享 1 卡守恒 1.00 且失效 UUID 过滤")
+        self.assertTrue(p["contended"])
+        # 3 人共享 1 卡同样守恒 1.00
+        self.assertEqual(round(sum(P._alloc_rounded_gpus({"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}).values()), 2), 1.0)
 
 
 if __name__ == "__main__":

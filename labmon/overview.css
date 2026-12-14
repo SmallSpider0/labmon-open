@@ -884,6 +884,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .bar.pool-wbar .bar-fill > i:hover { opacity: 1; filter: brightness(1.08); }
 }
 /* 算力池页可视化改版（#437/#496/#662/#1120）：双视角全池卡位条 + 1 行实时水位摘要与折叠明细 + Run:ai 成员排行条 + 普通用户 3 格可用算力卡 + 机架卡槽 */
+.pool-card > .chd { min-width: 0; }
+.pool-card > .chd > b, .pool-card > .chd > code, .pool-card > .chd > .badge, .pool-card > .chd > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .pbar-box { margin: 2px 0 10px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line);
             background: color-mix(in srgb, var(--bg) 42%, var(--card)); min-width: 0; }
 .pbar-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 8px; font-size: 12.5px; min-width: 0; }
@@ -895,11 +897,13 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .bar.pool-own-bar .bar-fill > i { display: flex; align-items: center; font-style: normal; }
 .bar.pool-own-bar .bar-fill > i > span { line-height: 1; font-size: 11px; font-weight: 600; padding: 0 6px; }
 .bar.pool-own-bar .bar-fill > i.pseg-free > span { color: var(--ok); }
+.bar.pool-own-bar .bar-fill > i.pseg-drain > span { color: var(--warn); }
 .pbar-leg { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; margin-top: 7px; font-size: 11.5px; color: var(--muted); min-width: 0; }
 .pbar-leg > span { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 5px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .pbar-leg b { color: var(--fg); font-weight: 600; }
 .pbar-leg .dot.hatch { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.55) 0 2px, transparent 2px 4px); }
 .pbar-leg .dot.free-dot { background: color-mix(in srgb, var(--ok) 22%, var(--card)); border: 1px dashed color-mix(in srgb, var(--ok) 65%, transparent); }
+.pbar-leg .dot.warn-dot { background: color-mix(in srgb, var(--warn) 22%, var(--card)); border: 1px dashed color-mix(in srgb, var(--warn) 65%, transparent); }
 .pbar-free-leg { margin-left: auto; }
 .pool-res-box { margin: 0 0 12px; min-width: 0; }
 .pool-res-fold { border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--soft) 36%, var(--card)); padding: 7px 10px; min-width: 0; }

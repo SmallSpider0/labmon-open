@@ -3526,7 +3526,7 @@ function registerGuiSimplificationA(ctx) {
         {user: "carol", name: "Carol", weight: 1, pct: 20, admin: false},
         {user: "dave", name: "Dave", weight: 1, pct: 20, admin: false},
       ],
-      active_w: 3.0,
+      active_w: 3.0, total_w: 5.0, contended: true,
       user_stats: [
         {user: "alice", name: "Alice", gpus: 4.0, running: 1, queued: 1, weight: 2, deserved: 3.2, admin: false},
         {user: "bob", name: "Bob", gpus: 1.0, running: 1, queued: 2, weight: 1, deserved: 1.6, admin: false},
@@ -3534,10 +3534,10 @@ function registerGuiSimplificationA(ctx) {
         {user: "dave", name: "Dave", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 1.6, admin: false},
       ],
       hosts: [{id: "srv-p8", label: hNode.label, online: true, returned: false, drain: false, deadline: false, gpus: 8, free_gpus: 2, running: 2, queued: 3, until: null, lease_end: hNode.lease_end, util: 50, vram_used_mb: 206000, vram_total_mb: 655360}],
-      online: 1, total: 1, gpus: 8, free_gpus: 2, max_free_gpus: 2,
+      online: 1, total: 1, gpus: 8, free_gpus: 2, sched_free_gpus: 2, max_free_gpus: 2,
       gpu_specs: [{gpus: 8, total: 1, online: 1, sched: 1, drain: 0, offline: 0, free_hosts: 1, max_free: 2}],
       running: 2, queued: 3,
-      queue: {lists: 2, claims: {"srv-p8": 2}, backlog: 1, items: [], items_total: 3},
+      queue: {lists: 2, claims: {"srv-p8": 2}, backlog: 1, items: [], items_total: 3, queued_total: 3},
     };
     S.pool = {pools: [poolBase]};
 
@@ -3580,6 +3580,8 @@ function registerGuiSimplificationA(ctx) {
     const uPoolObj = {...poolBase};
     delete uPoolObj.members;
     delete uPoolObj.user_stats;
+    delete uPoolObj.shares;
+    delete uPoolObj.member_weights;
     uPoolObj.my_stat = {gpus: 1.0, running: 1, queued: 2, weight: 1, deserved_all: 1.6, deserved_active: 2.7};
     SU.pool = {pools: [uPoolObj]};
     const U = accCtx(SU, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true});
@@ -3596,20 +3598,62 @@ function registerGuiSimplificationA(ctx) {
     ok(!usrHtml.includes("Alice") && !usrHtml.includes("Carol") && !usrHtml.includes("Dave") && !usrHtml.includes("proj-a") && !usrHtml.includes("视觉训练"),
       "普通用户算力池页及悬停绝不得泄露他人姓名或项目名");
 
-    // 3. 空载仅保活态（#323 手机窄屏防溢出）：算力摘要简洁显示「0%（仅保活）」，不出现裸长行撑破
-    const SI = structuredClone(S);
-    SI.hosts[0].status.running = [];
-    SI.hosts[0].status.gpu_procs = [];
-    SI.hosts[0].busy = Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600, ka: 90}));
-    SI.pool.pools[0].free_gpus = 8;
-    SI.pool.pools[0].running = 0;
-    SI.pool.pools[0].queued = 0;
-    SI.pool.pools[0].queue.items_total = 0;
-    SI.pool.pools[0].user_stats = SI.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, weight: 1}));
-    const idleHtml = page(accCtx(SI, ADMIN_ME), "#/pool");
-    clean(idleHtml, "#1120 空载仅保活算力池页");
-    has(idleHtml, "全部 8 卡空闲");
-    has(idleHtml, "（仅保活）", "空载仅保活态在紧凑水位摘要应简洁标明仅保活");
-    has(idleHtml, "当前全池空闲，暂无成员占卡或排队");
+    // 3. 空载三组保活判定（P2 #8：无保活 / 部分保活 / 全部保活），仅全部有效卡均为保活时标「（仅保活）」
+    const mkKa = busy => {
+      const x = structuredClone(S);
+      x.hosts[0].status.running = []; x.hosts[0].status.gpu_procs = [];
+      x.hosts[0].busy = busy;
+      x.pool.pools[0].free_gpus = 8; x.pool.pools[0].sched_free_gpus = 8; x.pool.pools[0].running = 0; x.pool.pools[0].queued = 0;
+      x.pool.pools[0].queue.queued_total = 0; x.pool.pools[0].contended = false;
+      x.pool.pools[0].user_stats = x.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, weight: 1}));
+      return page(accCtx(x, ADMIN_ME), "#/pool");
+    };
+    const htmlAllKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600, ka: 90})));
+    clean(htmlAllKa, "#1120 全部保活态");
+    has(htmlAllKa, "全部 8 卡空闲"); has(htmlAllKa, "（仅保活）", "全部有效卡均为保活时才标（仅保活）");
+    has(htmlAllKa, "当前全池空闲，暂无成员占卡或排队");
+    const htmlPartKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600, ...(i < 4 ? {ka: 90} : {})})));
+    ok(!htmlPartKa.includes("（仅保活）"), "部分卡保活时绝不误标（仅保活）");
+    const htmlNoKa = mkKa(Array.from({length: 8}, (_, i) => ({i, now: 0, m10: 0, h1: 0, cov: 3600})));
+    ok(!htmlNoKa.includes("（仅保活）"), "无保活空载绝不误标（仅保活）");
+
+    // 4. drain 排空空卡绝不承诺「提交即跑」（P1 #4）+ 单池 contended 不串用全局（P2 #5）+ 40 字长池名防溢出（P2 #11）
+    const SD = structuredClone(SU);
+    SD.pool.pools[0].label = "这是一个恰好四十个中文字符的合法算力池名称用来验证三百七十五像素窄屏绝不横向溢出";
+    SD.pool.pools[0].free_gpus = 4; SD.pool.pools[0].sched_free_gpus = 0; SD.pool.pools[0].max_free_gpus = 0;
+    SD.pool.pools[0].hosts[0].drain = true; SD.pool.pools[0].hosts[0].free_gpus = 4;
+    const drainUsrHtml = page(accCtx(SD, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool");
+    clean(drainUsrHtml, "#1120 drain 排空普通用户");
+    has(drainUsrHtml, "暂无可调度空卡（排空中）"); has(drainUsrHtml, "可调度 0 卡");
+    ok(!drainUsrHtml.includes("提交即跑"), "drain 主机空卡绝不能承诺提交即跑");
+    const SNC = structuredClone(S);
+    SNC.sched.contended = true;
+    SNC.pool.pools[0].contended = false;
+    const ncHtml = page(accCtx(SNC, ADMIN_ME), "#/pool");
+    has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
+    ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
+
+    // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID（P2 #9）+ 账号→人名配色统一（P2 #7）
+    const S1 = structuredClone(S);
+    S1.projects = [{...OV.projects[0], id: "proj-a", title: "视觉训练", owner: "alice"}];
+    delete S1.proj_meta["proj-a"]; // 仅靠 owner="alice" 经 poolNormPerson 统一映射为 Alice
+    const C1 = accCtx(S1, ADMIN_ME);
+    const h1a = page(C1, "#/pool");
+    has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolNormPerson 映射为 Alice 保持顶部与机架同色");
+    run(C1, 'schedGrpToggle("k-b")');
+    has(el(C1, "view").innerHTML, "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
+    run(C1, 'SCH_EXP.clear(); schedGrpToggle("k-a")');
+    run(C1, 'D.sched.projects = [D.sched.projects[0]]; D.sched.people_n = 1; D.sched.cpeople_n = 1; render(false);');
+    const afterDrop = el(C1, "view").innerHTML;
+    has(afterDrop, 'class="sch-pp open"', "活跃人从 2 降到 1 后管理员仍按人分组且保持 k-a 展开态");
+    has(afterDrop, 'data-sch="wu" data-p="proj-a"');
+    run(C1, 'SCH_EXP.clear(); render(false);');
+    has(el(C1, "view").innerHTML, "展开 1 个项目 ▾", "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
+
+    // 6. 老快照缺失 user_stats / my_stat 时优雅降级不重复推导（P2 #12）
+    const SOldA = structuredClone(S); delete SOldA.pool.pools[0].user_stats;
+    has(page(accCtx(SOldA, ADMIN_ME), "#/pool"), "待下一轮采集刷新");
+    const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat;
+    has(page(accCtx(SOldU, {...OWNER_ME, name: "bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool"), "数据待刷新");
   });
 }
