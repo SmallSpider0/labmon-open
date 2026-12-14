@@ -3347,5 +3347,37 @@ function registerGuiSimplificationA(ctx) {
     run(C, "while (RAF_Q.length) RAF_Q.shift()();");
     ok(run(C, 'TIP.style.display === "none"'), "展开态 popMenu 触发按钮必须抑制 tooltip 防遮挡");
     run(C, "globalThis.requestAnimationFrame = ORIG_RAF; TIP.style.display = ORIG_TIP_DISP;");
+
+    // 14. PR #1113 R2 P1：srvDrawer 菜单内「续租」与一级 goRenew() 共享 goRenewSpec（风险判定、确认勾选门槛与提交按钮 100% 一致）
+    const renParity = run(C, `(() => {
+      const s = structuredClone(srvById("srv-d"));
+      s.reserve = {ok: true};
+      // (a) 在跑有风险态（FBUSY=true）：未勾 ack 时两边提交按钮均禁用且文案为「中断并续租」
+      s.state = "job";
+      POP = {k: "renew", id: s.id, ack: false};
+      const btnLocked = goRenew(s), menuLocked = srvBtns(s);
+      // (b) 勾选 ack=true 后：两边提交按钮均解除禁用
+      POP = {k: "renew", id: s.id, ack: true};
+      const btnAck = goRenew(s), menuAck = srvBtns(s);
+      // (c) 空闲无风险态：两边均不要求勾选且按钮文案为「续租」
+      s.state = "idle"; s.lw = null;
+      POP = {k: "renew", id: s.id, ack: false};
+      const btnIdle = goRenew(s), menuIdle = srvBtns(s);
+      // (d) 菜单项 danger 标记与 FRISKY 一致
+      s.state = "job";
+      const spBusy = goRenewSpec(s);
+      s.state = "idle";
+      const spIdle = goRenewSpec(s);
+      POP = null;
+      const goRe = new RegExp('<button[^>]*data-fop="renew1"[^>]*>[^<]*</button>');
+      return {
+        lockedSame: (btnLocked.match(goRe)?.[0] || "") === (menuLocked.match(goRe)?.[0] || "") && /data-fop="renew1"[^>]*disabled/.test(menuLocked) && menuLocked.includes(">中断并续租</button>"),
+        ackSame: (btnAck.match(goRe)?.[0] || "") === (menuAck.match(goRe)?.[0] || "") && !/data-fop="renew1"[^>]*disabled/.test(menuAck),
+        idleSame: (btnIdle.match(goRe)?.[0] || "") === (menuIdle.match(goRe)?.[0] || "") && menuIdle.includes(">续租</button>") && !menuIdle.includes("中断并续租"),
+        dangerParity: spBusy?.item?.danger === true && spIdle?.item?.danger === false,
+      };
+    })()`);
+    ok(renParity.lockedSame && renParity.ackSame && renParity.idleSame && renParity.dangerParity,
+      "srvDrawer 菜单内续租与一级 goRenew() 必须 100% 共享风险判定、确认勾选门槛与提交按钮：" + JSON.stringify(renParity));
   });
 }

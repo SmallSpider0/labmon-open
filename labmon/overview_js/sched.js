@@ -2350,11 +2350,27 @@ function renewChip(h, {skipIncluded = true} = {}) {
   return `<span class="badge b-mute" ${tip(why)}>预备续租</span>`;
 }
 const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开（无有效会话时自动无感登录平台）";
+// 单台续租唯一操作描述（主机页、hostDrawer 与 srvDrawer 一级按钮 / popMenu 菜单项共用）：
+// 统一风险判定（FRISKY/FBUSY）、确认勾选门槛与提交按钮
+function goRenewSpec(x, {primary = false} = {}) {
+  if (!x || needsKa(x)) return null;
+  const risky = FRISKY(x), busy = FBUSY(x), opBusy = !!fops().op?.active;
+  const attrs = `data-fop="renewone" data-id="${esc(x.id)}"`;
+  const ask = () => renewAsk(x);
+  const go = () => `<button class="btn pri${risky ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${risky && !POP?.ack || opBusy ? "disabled" : ""}>${busy ? "中断并续租" : "续租"}</button>`;
+  return {
+    btn: `<button class="btn ${risky ? "danger" : primary ? "pri" : ""}" ${attrs} ${opBusy ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
+    item: {label: "续租", ico: "renew", danger: risky, disabled: opBusy, attrs, tip: RENEW_TIP},
+    ask,
+    go,
+    subPop: {open: popIs("renew", x.id), keep: false, body: ask, go},
+  };
+}
 // 续租一台（主机页与组内服务器抽屉共用）：点了先在按钮旁确认，会中断在跑的要勾上。会中断是红框，可以续租了（primary）是主色
-const goRenew = (x, primary = false) => !x || needsKa(x) ? "" : opPop("renew", x,
-  `<button class="btn ${FRISKY(x) ? "danger" : primary ? "pri" : ""}" data-fop="renewone" data-id="${esc(x.id)}" ${fops().op?.active ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
-  () => renewAsk(x),
-  () => `<button class="btn pri${FRISKY(x) ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>${FBUSY(x) ? "中断并续租" : "续租"}</button>`);
+function goRenew(x, primary = false) {
+  const sp = goRenewSpec(x, {primary});
+  return sp ? opPop("renew", x, sp.btn, sp.ask, sp.go) : "";
+}
 // 续租一台的确认（分层见 riskSay）：自用与升格常驻主机补不了的本地文件也进结论，明细（lossNote）与管整台主机的项目折在「细节」里
 function renewAsk(x) {
   const br = rpBorrowed(x), wk = isWorkerSideSrv(x), h = wk ? hostForSrv(x) : null, fatal = (h?.status?.local?.jobs || []).filter(r => !r.heal);

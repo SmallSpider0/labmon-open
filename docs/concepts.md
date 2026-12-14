@@ -82,7 +82,7 @@
 | 73 | 组内使用记录落盘与按人统计 | `fleet._hour`（`accs`、`_roll_hour`、`_take_acc`）、`fleet.record` / `record_mine`、`fleetboot.public_fixed` / `usage_hosts`；汇总 `fleetview._parts` / `_by_person` / `_stats` / `_lending`；页面 `useBar` / `perHist`（overview_js/fleetops.js）、口径定义 `help.js` `HELP_TIPS.usage_scopes` |
 | 74 | worker 状态新鲜度、自用/公共固定机样本转换与逐次样本行 | `fleet.worker_fresh`、`fleet.from_worker`、`fleetboot.usage_hosts`、`fleet.record_mine`、`fleet._series_row`、`fleetview.known` |
 | 75 | 可共享判定 | `fleet.shareable`（`analyze`、`from_worker` 共用） |
-| 76 | 预备续租、先锁排空、续租后恢复 worker 与唤醒 | `renew.drain_margin_s` / `reserve` / `lock_drain` / `unlock_idle_drain` / `cancel` / `release` / `begin` / `abort` / `confirm_running` / `after` / `wakes`、`fleetops._pending_service` / `_restore_worker` / `recover_pending_worker` / `_finish_service`；页面 `renewChip` / `renewBtns` / `goRenew`（overview_js/sched.js） |
+| 76 | 预备续租、先锁排空、续租后恢复 worker 与唤醒 | `renew.drain_margin_s` / `reserve` / `lock_drain` / `unlock_idle_drain` / `cancel` / `release` / `begin` / `abort` / `confirm_running` / `after` / `wakes`、`fleetops._pending_service` / `_restore_worker` / `recover_pending_worker` / `_finish_service`；页面 `renewChip` / `renewBtns` / `goRenewSpec` / `goRenew`（overview_js/sched.js） |
 | 77 | 后端读取在跑任务预计结束时刻 | `renew.eta_of` |
 | 78 | 借用与归还全链路 | `borrow.state` / `is_returning` / `begin` / `cutoff` / `check` / `request_return` / `cancel_return` / `finish`、`fleetops.run_borrow` / `recover_defer_borrow_return`；页面 `borrowText`（common.js，徽标见第 214 条 `hostTags`）、`borrowActions` / `borrowBtns`（overview_js/fleet.js） |
 | 79 | 按钮旁浮窗、轻量动作菜单与平台操作确认弹窗 | `popMenu`、`popConfirm`、`popToggle`、`popClose`、`closePop`、`fitPops`、`opPop`（overview_js/fleet.js） |

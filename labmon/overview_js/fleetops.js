@@ -372,6 +372,7 @@ function platformFaultSubPop(x) {
     go: () => `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP?.busy ? "disabled" : ""}>${title}</button>`,
   };
 }
+const RMSTOPPED_TIP = "从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线";
 const canRemoveStopped = x => !!(canOps() && x && !x.mine && x.can_remove);
 function removeStoppedSubPop(x, where = "drw") {
   if (!canRemoveStopped(x)) return null;
@@ -390,7 +391,7 @@ function removeStoppedPop(x, where = "al") {
   const id = esc(x.id), sp = removeStoppedSubPop(x, where), open = !!sp?.open;
   const dis = fops().op?.active ? "disabled" : "";
   const mini = where === "al" ? " mini-btn" : "";
-  const btn = `<button type="button" class="btn danger${mini}" data-fop="rmstopped-pick" data-id="${id}" data-place="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线")}>${where === "al" ? "" : icon("x")}移除登记</button>`;
+  const btn = `<button type="button" class="btn danger${mini}" data-fop="rmstopped-pick" data-id="${id}" data-place="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip(RMSTOPPED_TIP)}>${where === "al" ? "" : icon("x")}移除登记</button>`;
   if (!open) return popConfirm(btn, false);
   return popConfirm(btn, true, sp.body(), sp.go(), false);
 }
@@ -402,7 +403,7 @@ function removeStoppedItem(x, where = "drw") {
     danger: true,
     disabled: !!fops().op?.active,
     attrs: `data-fop="rmstopped-pick" data-id="${esc(x.id)}" data-place="${esc(where)}"`,
-    tip: "从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线",
+    tip: RMSTOPPED_TIP,
   };
 }
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;

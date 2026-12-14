@@ -347,17 +347,7 @@ function srvBtns(x) {
   const primary2 = canBor
     ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`)
     : (x.state !== "down" ? goRenew(x) : "");
-  const renewInMenu = canBor && x.state !== "down" && !needsKa(x);
-  const renewItem = renewInMenu ? {
-    label: "续租", ico: "renew", disabled: opBusy,
-    attrs: `data-fop="renewone" data-id="${esc(x.id)}"`,
-    tip: RENEW_TIP,
-  } : null;
-  const renewSub = renewInMenu ? {
-    open: popIs("renew", x.id), keep: false,
-    body: () => renewAsk(x),
-    go: () => `<button class="btn pri${FRISKY(x) ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${FRISKY(x) && !POP?.ack || opBusy ? "disabled" : ""}>${FBUSY(x) ? "中断并续租" : "续租"}</button>`,
-  } : null;
+  const renSpec = canBor && x.state !== "down" ? goRenewSpec(x) : null;
   const kaItem = (x.state === "idle" || /主机密钥/.test(x.error || "")) ? {
     label: "开保活", ico: "zap", disabled: opBusy,
     attrs: `data-fop="ka" data-id="${esc(x.id)}"`,
@@ -366,13 +356,13 @@ function srvBtns(x) {
   const rmItem = removeStoppedItem(x, "drw"), rmSub = removeStoppedSubPop(x, "drw");
   const menuItems = [
     {group: "变更与操作"},
-    renewItem, kaItem, swapItem, moveItem, grabItem,
+    renSpec?.item || null, kaItem, swapItem, moveItem, grabItem,
     {group: "豁免与状态"},
     ...exemptItems,
     {sep: true},
     rmItem || offItem,
   ];
-  return probe + primary2 + popMenu("srv-more", x.id, {label: "更多"}, menuItems, {subPops: [renewSub, rmSub, offSub, faultSub]});
+  return probe + primary2 + popMenu("srv-more", x.id, {label: "更多"}, menuItems, {subPops: [renSpec?.subPop, rmSub, offSub, faultSub]});
 }
 // 卡片上一行「在跑什么」：自用主机列顶层的 work（平台操作口径：worker 的任务，含只用 CPU 的，加 labmon 之外的进程），组内服务器列探到的各组负载
 const fWhat = x => { const a = x.sample || {}, work = (x.work || a.work || []).filter(w => w.kind !== "keepalive");
