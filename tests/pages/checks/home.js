@@ -1366,13 +1366,13 @@ module.exports = function register(ctx) {
     const h = page(C, "#/");
     clean(h, "#789 重构总览（PC 宽屏）");
 
-    // 1. 标准 7 模块 ID 与桌面管理员默认首屏顺序：默认隐藏低频 rec，全部开启时按 kpi -> #home-alerts -> projects -> tasks -> hosts -> colab -> svc -> rec
+    // 1. 标准 7 模块 ID 与桌面管理员默认首屏顺序：默认按 hosts -> svc -> colab 排布并隐藏低频 rec，全部开启时按 kpi -> #home-alerts -> projects -> tasks -> hosts -> svc -> colab -> rec
     const modOrder = [...h.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc"]),
-      "桌面管理员默认总览模块顺序不符（默认隐藏 rec）：" + JSON.stringify(modOrder));
+    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab"]),
+      "桌面管理员默认总览模块顺序不符（默认 hosts->svc->colab 并隐藏 rec）：" + JSON.stringify(modOrder));
     const hAll = run(C, 'home({hidden: []})');
     const allOrder = [...hAll.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(allOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
+    ok(JSON.stringify(allOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]),
       "总览 7 个标准模块顺序不符：" + JSON.stringify(allOrder));
     ok(!h.includes('class="home-sbar"'), "不应再渲染独立整行 .home-sbar 状态微条");
     const idxKpi = hAll.indexOf('id="hmod-kpi"');
@@ -1380,11 +1380,11 @@ module.exports = function register(ctx) {
     const idxProj = hAll.indexOf('id="hmod-projects"');
     const idxTasks = hAll.indexOf('id="hmod-tasks"');
     const idxHosts = hAll.indexOf('id="hmod-hosts"');
-    const idxColab = hAll.indexOf('id="hmod-colab"');
     const idxSvc = hAll.indexOf('id="hmod-svc"');
+    const idxColab = hAll.indexOf('id="hmod-colab"');
     const idxRec = hAll.indexOf('id="hmod-rec"');
-    ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxColab && idxColab < idxSvc && idxSvc < idxRec,
-      "总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < Colab < 看板服务 < 记录");
+    ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxSvc && idxSvc < idxColab && idxColab < idxRec,
+      "桌面管理员总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < 看板服务 < Colab < 记录");
 
     // 2. 管理员 homeSessionPill 嵌入总览顶栏标题右侧（不再单占一行）；隐藏 hosts 模块时胶囊仍在顶栏
     const topH = el(C, "top").innerHTML, viewH = el(C, "view").innerHTML;
@@ -1536,49 +1536,77 @@ module.exports = function register(ctx) {
     has(d0, "固定置顶 · 不可隐藏");
     has(d0, 'data-hsort', "模块行应接入 sortBind 拖拽把手");
     const rowMods = [...d0.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
-      "管理员抽屉默认模块顺序应与 HOME_MOD_IDS 一致：" + JSON.stringify(rowMods));
+    ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]),
+      "管理员抽屉默认模块顺序应与桌面管理员默认序一致：" + JSON.stringify(rowMods));
     ok(run(C, 'isDefaultHomePrefs(homePrefs())'), "初始状态应命中默认偏好");
     // tasks 行内嵌时间线与任务列表开关；hosts 行内嵌紧凑/卡片切换
     const tasksRow = d0.slice(d0.indexOf('data-hmod-row="tasks"'), d0.indexOf('data-hmod-row="hosts"'));
     has(tasksRow, 'data-hcm="tl"', "tasks 模块行内应直接内嵌占用时间线开关");
     has(tasksRow, 'data-hcm="task-list"', "tasks 模块行内应直接内嵌任务列表开关");
-    const hostsRow = d0.slice(d0.indexOf('data-hmod-row="hosts"'), d0.indexOf('data-hmod-row="colab"'));
+    const hostsRow = d0.slice(d0.indexOf('data-hmod-row="hosts"'), d0.indexOf('data-hmod-row="svc"'));
     has(hostsRow, 'data-hcm="host-mode" data-v="compact"', "hosts 模块行内应直接内嵌紧凑模式切换");
     has(hostsRow, 'data-hcm="host-mode" data-v="card"', "hosts 模块行内应直接内嵌卡片模式切换");
 
-    // 2. 4 种「端形态 × 角色」默认布局核对（桌面/手机 × 管理员/普通用户）
+    // 2. 4 种「端形态 × 角色」默认顺序、显隐与实际渲染核对（桌面/手机 × 管理员/普通用户）
     const dAdm = run(C, 'defaultHomePrefs("d", true)');
     const dUsr = run(C, 'defaultHomePrefs("d", false)');
     const mAdm = run(C, 'defaultHomePrefs("m", true)');
     const mUsr = run(C, 'defaultHomePrefs("m", false)');
-    ok(JSON.stringify(dAdm.hidden) === JSON.stringify(["rec"]) && dAdm.tlOpen === true && dAdm.taskListOpen === true && dAdm.hostMode === "compact",
+    ok(JSON.stringify(dAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"])
+      && JSON.stringify(dAdm.hidden) === JSON.stringify(["rec"]) && dAdm.tlOpen === true && dAdm.taskListOpen === true && dAdm.hostMode === "compact",
       "桌面管理员默认布局不符：" + JSON.stringify(dAdm));
-    ok(JSON.stringify(dUsr.hidden) === JSON.stringify(["rec"]) && dUsr.tlOpen === true && dUsr.taskListOpen === true && dUsr.hostMode === "compact",
+    ok(JSON.stringify(dUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"])
+      && JSON.stringify(dUsr.hidden) === JSON.stringify(["rec"]) && dUsr.tlOpen === true && dUsr.taskListOpen === true && dUsr.hostMode === "compact",
       "桌面普通用户默认布局不符：" + JSON.stringify(dUsr));
-    ok(JSON.stringify(mAdm.hidden) === JSON.stringify(["svc", "rec"]) && mAdm.tlOpen === false && mAdm.taskListOpen === true && mAdm.hostMode === "compact",
+    ok(JSON.stringify(mAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"])
+      && JSON.stringify(mAdm.hidden) === JSON.stringify(["svc", "colab", "rec"]) && mAdm.tlOpen === false && mAdm.taskListOpen === true && mAdm.hostMode === "compact",
       "手机管理员默认布局不符：" + JSON.stringify(mAdm));
-    ok(JSON.stringify(mUsr.hidden) === JSON.stringify(["hosts", "svc", "rec"]) && mUsr.tlOpen === false && mUsr.taskListOpen === true && mUsr.hostMode === "compact",
+    ok(JSON.stringify(mUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"])
+      && JSON.stringify(mUsr.hidden) === JSON.stringify(["hosts", "colab", "rec"]) && mUsr.tlOpen === false && mUsr.taskListOpen === true && mUsr.hostMode === "compact",
       "手机普通用户默认布局不符：" + JSON.stringify(mUsr));
-    // 普通用户桌面抽屉隐藏纯管理员 svc 模块且页面无空块；手机默认隐藏 hosts/svc/rec 且折叠时间线
-    const U = accCtx(ctx.OVU, ctx.OWNER_ME, "#/");
+    // 4 种端×角色实际渲染顺序校验（均含 my_colab 与 hostcheck 以便验证顺序与权限隔离）
+    const modsOf = html => [...html.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(modsOf(el(C, "view").innerHTML)) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab"]),
+      "桌面管理员实际渲染顺序不符：" + JSON.stringify(modsOf(el(C, "view").innerHTML)));
+    C.innerWidth = 375;
+    run(C, 'render("keep")');
+    ok(JSON.stringify(modsOf(el(C, "view").innerHTML)) === JSON.stringify(["kpi", "projects", "tasks", "hosts"]),
+      "手机管理员实际渲染顺序应隐藏 svc/colab/rec：" + JSON.stringify(modsOf(el(C, "view").innerHTML)));
+    C.innerWidth = 1200;
+    run(C, 'render("keep")');
+
+    // 普通用户带 my_colab 且即使旧快照仍残余 hostcheck（角色切换解耦回归）：桌面顺序为 kpi/projects/tasks/colab/hosts（绝不露出 svc 或隐藏 svc 告警条）
+    const SU = clone(ctx.OVU);
+    SU.my_colab = {balance: 38.0, rate: 1.96, active: 1, updated: NOW - 60, expire_at: "2026-12-20"};
+    SU.hostcheck = clone(S.hostcheck);
+    const U = accCtx(SU, ctx.OWNER_ME, "#/");
     page(U, "#/");
+    const uDeskHtml = el(U, "view").innerHTML;
+    ok(JSON.stringify(modsOf(uDeskHtml)) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts"]),
+      "桌面普通用户实际渲染顺序应为 colab -> hosts 且不含 svc/rec：" + JSON.stringify(modsOf(uDeskHtml)));
+    ok(!uDeskHtml.includes('id="hmod-svc"') && !uDeskHtml.includes('id="home-svc-alert"'),
+      "普通用户即使旧快照残余 D.hostcheck 也不得渲染 svc 卡或隐藏服务提醒条");
     const uDeskDrw = drw(U, "#/home/custom");
-    ok(!uDeskDrw.includes('data-hmod-row="svc"'), "普通用户自定义抽屉不应出现纯管理员的看板服务模块");
-    ok(!el(U, "view").innerHTML.includes('id="hmod-rec"'), "普通用户桌面默认应隐藏 rec");
-    ok(el(U, "view").innerHTML.includes('id="hmod-hosts"'), "普通用户桌面默认应展示 hosts");
+    ok(!uDeskDrw.includes('data-hmod-row="svc"'), "普通用户自定义抽屉即使快照含 hostcheck 也不得露出纯管理员 svc 模块");
+    const uDeskRows = [...uDeskDrw.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(uDeskRows) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"]),
+      "普通用户抽屉默认顺序应为 colab -> hosts：" + JSON.stringify(uDeskRows));
+    run(U, 'homeCustomAct("vis", {id: "svc", on: true})');
+    ok(!el(U, "view").innerHTML.includes('id="hmod-svc"'), "普通用户调用 vis(svc, true) 必须被 homeModAllowed 拦截");
     U.innerWidth = 375;
     run(U, 'render("keep")');
     const uMobView = el(U, "view").innerHTML;
-    ok(!uMobView.includes('id="hmod-hosts"') && !uMobView.includes('id="hmod-rec"') && !uMobView.includes('id="tlbox"'),
-      "普通用户手机默认应隐藏 hosts/rec 并折叠时间线");
-    has(uMobView, 'id="hmod-tasks"', "普通用户手机默认应先展任务列表");
+    ok(JSON.stringify(modsOf(uMobView)) === JSON.stringify(["kpi", "projects", "tasks"]),
+      "手机普通用户默认只渲染 kpi/projects/tasks：" + JSON.stringify(modsOf(uMobView)));
+    ok(!uMobView.includes('id="tlbox"') && !uMobView.includes('id="home-svc-alert"'),
+      "手机普通用户默认折叠时间线且不露出管理员服务提醒条");
     const uMobDrw = drw(U, "#/home/custom");
     ok(!uMobDrw.includes('data-hcm="host-mode"'), "hosts 关闭时其行内视图切换应隐藏");
-    // 已有 localStorage 自定义配置的用户平滑兼容不强覆；恢复默认回到当前端形态×角色默认
-    run(U, 'ST.set(homePrefsKey("m"), {v: 1, order: [...HOME_MOD_IDS], hidden: [], hostMode: "card", tlOpen: true, taskListOpen: true}); render("keep")');
-    ok(run(U, 'homePrefs("m").hidden.length === 0 && homePrefs("m").hostMode === "card" && homePrefs("m").tlOpen === true'),
-      "已有 localStorage 自定义配置必须平滑兼容不得被新默认值强覆");
+    // 已有 localStorage 自定义顺序与配置的用户平滑兼容不强覆；恢复默认回到当前端形态×角色默认
+    run(U, 'ST.set(homePrefsKey("m"), {v: 1, order: ["hosts", "projects", "kpi", "tasks", "colab", "rec"], hidden: [], hostMode: "card", tlOpen: true, taskListOpen: true}); render("keep")');
+    ok(JSON.stringify(run(U, 'homePrefs("m").order.slice(0, 3)')) === JSON.stringify(["hosts", "projects", "kpi"])
+      && run(U, 'homePrefs("m").hidden.length === 0 && homePrefs("m").hostMode === "card" && homePrefs("m").tlOpen === true'),
+      "已有 localStorage 自定义顺序与配置必须平滑兼容不得被新默认值强覆");
     run(U, 'homeCustomAct("reset")');
     ok(run(U, 'sameHomePrefs(homePrefs("m"), defaultHomePrefs("m", false))'),
       "普通用户手机端点击恢复默认应还原手机普通用户默认布局");
@@ -1623,15 +1651,25 @@ module.exports = function register(ctx) {
     has(vAllHid, 'class="card home-all-hidden"', "全部模块隐藏时应展示兜底引导卡防白屏");
     has(vAllHid, 'data-hact="reset-prefs"', "兜底卡应提供恢复本端默认按钮");
 
-    // 5. 恢复本端默认 + 上下按钮调序 + sortBind 拖拽回调
+    // 5. 恢复本端默认 + 上下按钮调序 + sortBind 拖拽回调与跨宽窄屏断点防护
     run(C, 'homeCustomAct("reset")');
     ok(run(C, 'isDefaultHomePrefs(homePrefs()) && ST.get(homePrefsKey("d"), null) === null'), "恢复默认应清除桌面端自定义键");
     run(C, 'homeCustomAct("up", {id: "hosts"})');
     ok(JSON.stringify(run(C, "homePrefs().order.slice(0, 4)")) === JSON.stringify(["kpi", "projects", "hosts", "tasks"]),
       "上移 hosts 后顺序应为 kpi/projects/hosts/tasks");
-    // 模拟 sortBind drop(row, from=2(hosts), to=0)
-    run(C, 'SORTS.find(x => x.handle === ".hcust-hd[data-hsort]").drop({}, 2, 0)');
-    ok(run(C, "homePrefs().order[0] === 'hosts'"), "sortBind 拖拽 drop 应立刻更新模块顺序并重绘");
+    // 模拟同端 sortBind drop(row, from=2(hosts), to=0)
+    run(C, 'SORTS.find(x => x.handle === ".hcust-hd[data-hsort]").drop({dataset: {hvp: "d"}}, 2, 0)');
+    ok(run(C, "homePrefs().order[0] === 'hosts'"), "同端 sortBind 拖拽 drop 应立刻更新模块顺序并重绘");
+    // 跨宽窄屏断点防护：桌面起拖（HOME_DRAG_VP = "d"），途中视口变窄至 375px 后再 drop，须放弃拖拽且绝不写脏手机偏好
+    const beforeMob = JSON.stringify(run(C, 'homePrefs("m")'));
+    const beforeDesk = JSON.stringify(run(C, 'homePrefs("d")'));
+    run(C, 'HOME_DRAG_VP = "d"');
+    C.innerWidth = 375;
+    run(C, 'SORTS.find(x => x.handle === ".hcust-hd[data-hsort]").drop({dataset: {hvp: "d"}}, 0, 3)');
+    ok(JSON.stringify(run(C, 'homePrefs("m")')) === beforeMob && run(C, 'ST.get(homePrefsKey("m"), null) === null'),
+      "跨断点拖拽必须放弃，不得将桌面索引写脏手机端偏好");
+    ok(JSON.stringify(run(C, 'homePrefs("d")')) === beforeDesk, "跨断点拖拽放弃时也不应改动桌面端偏好");
+    C.innerWidth = 1200;
 
     // 6. 密度与内嵌子开关双向同步且与总览卡片共享同一份键
     run(C, 'homeCustomAct("host-mode", {v: "card"}); homeCustomAct("tl", {on: false})');
@@ -1844,28 +1882,55 @@ module.exports = function register(ctx) {
     ok(!hostHtml.includes('data-hact="tasklist-toggle"'), "主机详情页不应渲染总览专属收起列表按钮");
   });
 
-  t("overview", "#1121 手机端总览「项目与调度」高密度排版：防断字、压缩竞争期份额条与紧凑 2 行结构（调度菜单同行右对齐）", () => {
+  t("overview", "#1121 手机端总览「项目与调度」高密度排版：防断字、多徽标不压零项目名、密集次行收敛与压缩竞争期份额条", () => {
     const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.css"), "utf8");
     // 1. 「全部项目 →」加 .nw 与 .prow-rule a { white-space: nowrap } 杜绝断字
     ok(/\.prow-rule\s+a\s*\{[^}]*white-space:\s*nowrap/.test(ovCss), ".prow-rule a 须声明 white-space: nowrap 杜绝「全部项目 →」断字");
     const S = clone(OV);
     S.sched.projects.push({id: "other-p", person: "李四", pk: "k2", pw: 1, w: 1, use: 10, puse: 10, cards: 1, queued: 0, waiting: 0});
+    // 给 proj-a 同时挂上告警 + 非默认权重 ×2 + 全局优先 + 长里程碑 + 平均等待，验证多徽标与密集数据场景
+    S.projects[0].alerts = 2;
+    S.projects[0].markers = [{label: "顶会终稿与全部消融实验截止日期", ts: NOW + 3 * 86400}];
+    const spA = S.sched.projects.find(x => x.id === "proj-a");
+    spA.w = 2;
+    spA.focus = {all: true};
+    spA.wait_avg = 102;
+    spA.wait_n = 5;
+    // 给 proj-b 设为暂时没实验 + 平均等待，验证非密集行仍保留平均等待
+    S.projects[1].no_work_since = NOW - 3600;
+    const spB = S.sched.projects.find(x => x.id === "proj-b");
+    spB.wait_avg = 45;
+    spB.wait_n = 3;
     const C = accCtx(S, ADMIN_ME, "#/");
     const card = run(C, "projectsSchedCard()");
     clean(card, "#1121 项目与调度融合卡");
     has(card, '<a class="nw" href="#/pool">全部项目 →</a>', "副标题「全部项目 →」链接须带 .nw 防止窄屏断字");
 
-    // 2. 项目行采用 .prow-top（左 .prow-hd + 右 .prow-side）+ .prow-bot（左 .prow-meta + 右 .prow-share）紧凑 2 行结构
-    has(card, '<div class="prow-top"><div class="prow-hd">', "项目行首行应为 .prow-top 包裹标题与操作");
-    has(card, '</div><div class="prow-side"><div class="prow-ctl">', "调度菜单 .prow-side 须与标题同处 .prow-top 同行右对齐");
-    has(card, '<div class="prow-bot"><div class="prow-meta">', "项目行次行应为 .prow-bot 紧凑排布状态胶囊与份额条");
+    // 2. 多徽标不压零项目名：.prow-hd 仅含星标/色点/项目名，告警/权重/优先徽标统一落在 .prow-meta 开头的 .prow-badges
+    const rowA = card.slice(card.indexOf('data-pid="proj-a"'), card.indexOf('data-pid="proj-b"'));
+    const topA = rowA.slice(rowA.indexOf('<div class="prow-top">'), rowA.indexOf('<div class="prow-bot">'));
+    const botA = rowA.slice(rowA.indexOf('<div class="prow-bot">'));
+    has(topA, '<div class="prow-hd">', "项目行首行应为 .prow-top 包裹标题与操作");
+    has(topA, '</div><div class="prow-side"><div class="prow-ctl">', "调度菜单 .prow-side 须与标题同处 .prow-top 同行右对齐");
+    ok(!topA.includes("2 条告警") && !topA.includes("×2") && !topA.includes(">优先<"),
+      "多状态徽标不应留在 .prow-top 与项目名争抢首行宽度");
+    has(botA, '<div class="prow-meta"><span class="prow-badges">', "状态徽标应挪至次行 .prow-meta 开头 .prow-badges");
+    has(botA, "2 条告警"); has(botA, "×2"); has(botA, ">优先<");
     has(card, '<span class="sm mut nw dsk">名下份额</span>', "窄屏隐藏「名下份额」前缀标签以压缩高度，桌面保留并保留 tooltip");
     ok(!card.includes('class="prow-main"'), "旧 4 行竖排结构 .prow-main 应已清理");
 
-    // 3. 窄屏 CSS：.prow-top 不折行、.prow-side flex-shrink: 0 绝不独占整行、压缩 .my-cshare 内边距与进度条宽度
+    // 3. 密集数据收敛：含预计完成与份额条的密集行标 .prow-dense，空闲/暂时没实验行不标 .prow-dense
+    ok(card.includes('class="prow prow-dense" data-pid="proj-a"'), "含运行预计与份额条的密集项目行须标 .prow-dense");
+    ok(card.includes('class="prow" data-pid="proj-b"'), "无预计的暂时没实验项目不应标 .prow-dense，保留平均等待展示");
+
+    // 4. CSS 规则守护：项目名 flex: 1 1 0 + min-width: 72px 绝不零宽；窄屏收起长里程碑与密集行平均等待且 .prow-meta > * 截断防溢出
+    ok(/\.prow-title\s*\{[^}]*flex:\s*1\s+1\s+0[^}]*min-width:\s*72px/.test(ovCss), ".prow-title 须具备 flex: 1 1 0 与明确 min-width 保证绝不零宽");
+    ok(/\.prow-mk\s*\{[^}]*max-width:\s*100%[^}]*text-overflow:\s*ellipsis/.test(ovCss), ".prow-mk 须限宽省略防长里程碑溢出");
     const mobCss = ovCss.slice(ovCss.indexOf("@media (max-width: 860px)"));
     ok(/\.prow-hd\s*\{[^}]*flex-wrap:\s*nowrap/.test(mobCss), "窄屏 .prow-hd 须 nowrap 防长名顶破首行");
     ok(/\.prow-side\s*\{[^}]*flex-shrink:\s*0/.test(mobCss), "窄屏 .prow-side 须 flex-shrink: 0 保持与标题同行右对齐");
+    ok(/\.prow-meta\s*>\s*\*\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis/.test(mobCss), "窄屏 .prow-meta 子项须设 min-width: 0 与省略号防横向溢出");
+    ok(/\.prow-mk,\s*\.prow-dense\s+\.prow-wt\s*\{\s*display:\s*none;\s*\}/.test(mobCss), "窄屏须次要收起长里程碑与密集行冗余平均等待以收敛至 2 行");
     ok(!/\.prow\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(mobCss), "窄屏不得再将 .prow 改为单列网格让调度按钮独占整行");
     ok(/\.my-cshare\s*\{[^}]*padding:\s*5px\s+8px/.test(mobCss), "窄屏须收紧「我的竞争期份额」卡内边距");
   });

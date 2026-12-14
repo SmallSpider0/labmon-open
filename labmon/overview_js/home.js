@@ -480,22 +480,34 @@ const homeScopeKey = () => LIVE && ME ? `${ME.admin ? "admin" : "user"}:${ME.nam
 const homePrefsKey = (vp = homeViewportKind()) => `homePrefs:${homeScopeKey()}:${vp}`;
 const homePinsKey = () => `homePins:${homeScopeKey()}`;
 let HOME_HOSTS_ALL = false;            // 窄屏主机超过 4 台时是否临时展开全部
-const homeCustModIds = order => order.filter(id => {
+let HOME_DRAG_VP = null;               // 自定义抽屉起拖时记录的端形态（d/m），用于跨断点防护
+// 模块角色许可与数据可用性严格解耦（#1121）：抽屉、总览渲染、隐藏服务提醒条共用唯一许可门控，防止身份切普通用户后旧快照 D.hostcheck 短暂露出 svc
+const homeModAllowed = (id, adm = isAdminView()) => {
   const m = HOME_MOD_META[id];
-  return m && (!m.adminOnly || isAdminView() || m.avail?.());
-});
+  return !!m && (!m.adminOnly || !!adm);
+};
+const homeModHasData = id => {
+  const m = HOME_MOD_META[id];
+  return !!m && (!m.avail || !!m.avail());
+};
+const homeCustModIds = (order, adm = isAdminView()) => order.filter(id => homeModAllowed(id, adm));
 function defaultHomePrefs(vp = homeViewportKind(), adm = isAdminView()) {
   const mobile = vp === "m";
-  const hidden = mobile ? (adm ? ["svc", "rec"] : ["hosts", "svc", "rec"]) : ["rec"];
-  return {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden, hostMode: "compact", tlOpen: !mobile, taskListOpen: true};
+  const order = adm
+    ? ["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]
+    : ["kpi", "projects", "tasks", "colab", "hosts", "rec"];
+  const hidden = mobile
+    ? (adm ? ["svc", "colab", "rec"] : ["hosts", "colab", "rec"])
+    : ["rec"];
+  return {v: HOME_PREFS_VER, order, hidden, hostMode: "compact", tlOpen: !mobile, taskListOpen: true};
 }
 function normHomePrefs(raw, vp = homeViewportKind()) {
-  const def = defaultHomePrefs(vp);
+  const def = defaultHomePrefs(vp), allowed = new Set(def.order);
   if (!raw || typeof raw !== "object") return def;
-  const rawOrd = Array.isArray(raw.order) ? raw.order.filter(id => HOME_MOD_IDS.includes(id)) : [];
-  const order = [...new Set([...rawOrd, ...HOME_MOD_IDS])];
+  const rawOrd = Array.isArray(raw.order) ? raw.order.filter(id => allowed.has(id)) : [];
+  const order = [...new Set([...rawOrd, ...def.order])];
   const hidden = Array.isArray(raw.hidden)
-    ? [...new Set(raw.hidden.filter(id => HOME_MOD_IDS.includes(id)))]
+    ? [...new Set(raw.hidden.filter(id => allowed.has(id)))]
     : [...def.hidden];
   const hostMode = raw.hostMode === "card" || raw.hostMode === "compact" ? raw.hostMode : def.hostMode;
   const tlOpen = typeof raw.tlOpen === "boolean" ? raw.tlOpen : def.tlOpen;
@@ -731,11 +743,13 @@ function projectsSchedCard() {
       const ctlHtml = sp ? schedRowControls(sp) : "";
       const shareTip = tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）");
       const shareHtml = needShare ? `<div class="prow-share" ${shareTip}><span class="sm mut nw dsk">名下份额</span>${shareBar(sp)}</div>` : "";
-      return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
-        + `<div class="prow-top"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
+      const badgesHtml = badges ? `<span class="prow-badges">${badges}</span>` : "";
+      const dense = !!(needShare && !p.no_work_since && (endTs || prep));
+      return `<div class="prow${pinned ? " pinned" : ""}${dense ? " prow-dense" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
+        + `<div class="prow-top"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a></div>`
         + (ctlHtml ? `<div class="prow-side">${ctlHtml}</div>` : "")
         + `</div>`
-        + `<div class="prow-bot"><div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div>${shareHtml}</div>`
+        + `<div class="prow-bot"><div class="prow-meta">${badgesHtml}${actHtml}${etaHtml}${mkHtml}${wtHtml}</div>${shareHtml}</div>`
         + `</div>`;
     }).join("") + `</div>`;
   const hdSub = hasSched
@@ -962,8 +976,8 @@ function home(opts = {}) {
   const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
   const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
   const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
-  const order = [...new Set([...srcOrder.filter(id => HOME_MOD_IDS.includes(id)), ...HOME_MOD_IDS])];
-  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
+  const order = [...new Set([...srcOrder.filter(id => homeModAllowed(id)), ...prefs.order.filter(id => homeModAllowed(id))])];
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => homeModAllowed(id)) : prefs.hidden);
   const tasksOff = hidden.has("tasks") || (!effTlOpen && !effTaskListOpen);
   const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
     <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waitTotal} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waitMeta.omitted ? `明细仅显示前 ${waits.length} 条` : "", waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
@@ -1012,7 +1026,7 @@ function home(opts = {}) {
     rec: () => renderRec(),
   };
   const activeOrder = order.filter(id => !hidden.has(id));
-  const svcAlertHtml = hidden.has("svc") ? svcHiddenAlertBar() : "";
+  const svcAlertHtml = homeModAllowed("svc") && hidden.has("svc") ? svcHiddenAlertBar() : "";
   const fleetOnly = (D.fleet?.servers || []).filter(x => !hostForSrv(x)?.platform_fault);
   const safetyHtml = alertsHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + svcAlertHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
@@ -1041,6 +1055,7 @@ function svcAlertState(V = D.hostcheck, now = D.generated) {
   return {warns, errs, old, inMaint, hasAlert: warns.length > 0 || errs.length > 0 || old};
 }
 function svcHiddenAlertBar() {
+  if (!homeModAllowed("svc")) return "";
   const V = D.hostcheck, st = svcAlertState(V, D.generated);
   if (!st || !st.hasAlert) return "";
   const parts = [
@@ -1061,7 +1076,7 @@ function homeCustomDrawer() {
   const n = visMods.length;
   const showHostModeSub = isAdminView() || (D.hosts || []).length > 0;
   const modRows = visMods.map((id, i) => {
-    const m = HOME_MOD_META[id], on = !hid.has(id), hasData = !m.avail || m.avail();
+    const m = HOME_MOD_META[id], on = !hid.has(id), hasData = homeModHasData(id);
     const note = !hasData ? `<span class="badge b-mute tag-sm">当前无数据</span>`
       : m.note ? `<span class="sm mut hcust-note">${esc(m.note)}</span>` : "";
     let subHtml = "";
@@ -1075,7 +1090,7 @@ function homeCustomDrawer() {
         + `<div class="seg" role="group" aria-label="主机概况展示模式"><button type="button" data-hcm="host-mode" data-v="compact" class="${prefs.hostMode === "compact" ? "on" : ""}" aria-pressed="${prefs.hostMode === "compact"}">紧凑</button><button type="button" data-hcm="host-mode" data-v="card" class="${prefs.hostMode === "card" ? "on" : ""}" aria-pressed="${prefs.hostMode === "card"}">卡片</button></div>`
         + `</div>`;
     }
-    return `<div class="hcust-row${on ? "" : " off"}" data-hmod-row="${id}" data-mk="hcm:${id}">`
+    return `<div class="hcust-row${on ? "" : " off"}" data-hmod-row="${id}" data-hvp="${vp}" data-mk="hcm:${id}">`
       + `<div class="hcust-row-hd">`
       + `<span class="gp-hd hcust-hd" data-hsort ${tip("按住拖动调顺序")} aria-hidden="true">⋮⋮</span>`
       + `<div class="hcust-info"><div class="hcust-nm"><b>${esc(m.name)}</b>${note}</div><span class="sm mut">${esc(m.desc)}</span></div>`
@@ -1102,7 +1117,7 @@ function homeCustomDrawer() {
   const clearPinsBtn = pinChips.length ? `<button type="button" class="lnk sm" data-hcm="clear-pins">清空置顶</button>` : "";
   return dHead(`<span class="hico hcust-ico">${icon("sliders")}</span>`, "自定义总览", `当前编辑：${vpLabel} · 实时预览，关闭即生效`)
     + `<div class="db hcust-body">`
-    + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list">${modRows}</div>`, `<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
+    + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list" data-hvp="${vp}">${modRows}</div>`, `<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
     + dSec("关注置顶", pinsBody, clearPinsBtn)
     + `</div>`
     + `<div class="dft hcust-ft"><span class="sm mut">PC 与手机端布局独立保存</span><div class="hcust-ft-acts">`
@@ -1121,7 +1136,7 @@ function homeCustomAct(act, d = {}) {
     setHomeTaskSub(act === "tl" ? "tlOpen" : "taskListOpen", !!d.on, vp);
     return render("keep");
   }
-  if (act === "vis" && HOME_MOD_IDS.includes(d.id)) {
+  if (act === "vis" && homeModAllowed(d.id)) {
     const hid = new Set(p.hidden);
     if (d.on) hid.delete(d.id); else hid.add(d.id);
     const next = {...p, hidden: [...hid]};
@@ -1133,7 +1148,7 @@ function homeCustomAct(act, d = {}) {
     saveHomePrefs(next, vp);
     return render("keep");
   }
-  if ((act === "up" || act === "down") && HOME_MOD_IDS.includes(d.id)) {
+  if ((act === "up" || act === "down") && homeModAllowed(d.id)) {
     const vis = homeCustModIds(p.order), vi = vis.indexOf(d.id), vj = vi + (act === "up" ? -1 : 1);
     if (vi >= 0 && vj >= 0 && vj < vis.length) {
       const ord = [...p.order], i = ord.indexOf(vis[vi]), j = ord.indexOf(vis[vj]);
@@ -1153,9 +1168,16 @@ function homeCustomAct(act, d = {}) {
     return render("keep");
   }
 }
+document.addEventListener("pointerdown", e => {
+  if (e.target?.closest?.(".hcust-hd[data-hsort]")) HOME_DRAG_VP = homeViewportKind();
+}, true);
 sortBind({handle: ".hcust-hd[data-hsort]", row: ".hcust-row[data-hmod-row]", cover: ".dft", drop(row, from, to) {
+  const startVp = HOME_DRAG_VP || row?.dataset?.hvp || row?.parentElement?.dataset?.hvp || null;
+  HOME_DRAG_VP = null;
+  const vp = homeViewportKind();
+  if (startVp && startVp !== vp) return render("keep");
   if (from !== to) {
-    const vp = homeViewportKind(), p = homePrefs(vp), vis = homeCustModIds(p.order);
+    const p = homePrefs(vp), vis = homeCustModIds(p.order);
     if (from >= 0 && from < vis.length && to >= 0 && to < vis.length) {
       const ord = [...p.order], movedId = vis[from], targetId = vis[to];
       const fromIdx = ord.indexOf(movedId);
@@ -1171,6 +1193,7 @@ sortBind({handle: ".hcust-hd[data-hsort]", row: ".hcust-row[data-hmod-row]", cov
 // 看板服务小卡（#166）：看板服务跑在 WSL 里时，体检所在的 Windows 机与 WSL（快照的 hostcheck，hostcheck.view）；不是 WSL 时没有这张卡。
 // 一格一项，提醒成立（V.warn 的 key）的那格染色，下面逐条列提醒原文（与推到手机的同一句）；门槛取 V.lim，不另写一份；计划维护中（V.maint，#165）格子上面一行说明
 function svcCard() {
+  if (!homeModAllowed("svc")) return "";
   const V = D.hostcheck;
   if (!V) return "";
   const now = D.generated, L = V.lim || {}, W = V.warn || {}, nw = Object.keys(W).length;
