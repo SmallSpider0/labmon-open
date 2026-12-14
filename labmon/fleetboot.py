@@ -368,8 +368,8 @@ def set_person(name: str, image: str | None = None, run_cmd: str | None = None, 
 
 
 # ---------- 池 ----------
-def is_private(cfg: dict, pool: str) -> bool:
-    return pool in cfg["private_pools"]
+def is_private(cfg: dict | None, pool: str | None) -> bool:
+    return bool(pool and cfg and pool in (cfg.get("private_pools") or ()))
 
 
 def ref(pool: str, sid: str | None = None) -> tuple[str | None, dict | None, str | None]:
@@ -386,7 +386,7 @@ def ref(pool: str, sid: str | None = None) -> tuple[str | None, dict | None, str
 
 def pool_names(cfg: dict) -> list[str]:
     """看板认得的池：专用池、登记的服务器与自用主机所在的池、开机参数里出现过的池。"""
-    names = list(cfg["private_pools"]) + [s["pool"] for s in cfg["servers"]]
+    names = list(cfg.get("private_pools") or []) + [s["pool"] for s in (cfg.get("servers") or []) if s.get("pool")]
     names += [h.get("platform_pool") for h in active_hosts() if h.get("platform_pool")]
     names += [e.get("pool") for e in load_json(F.state_file("boot.json"), {}).values() if e.get("pool")]
     return list(dict.fromkeys(n for n in names if n))
@@ -788,22 +788,24 @@ def platform_owner_check(row_user: str | None, row_uid: str | int | None, *, pla
 
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
                checked_at: float | None = None, gpus: int | None = None,
-               freed_gpus: int | None = None) -> tuple[bool | None, str]:
-    """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check 与 preview 共用，#890）。
+               freed_gpus: int | None = None, strict: bool = False) -> tuple[bool | None, str]:
+    """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check、preview 与自动拉起共用，#890/#1096）。
     freed：同池、同规格先停一台再开（缺省视为释放 1 卡；传入 freed_gpus 时按实际释放卡数计入）；改选别的规格或换节点时为 False。
     gpus：请求的单容器 GPU 卡数（默认 1）；为避免排队，要求 specificationAmount >= gpus 且 quantityAvailable + freed_n >= gpus。
-    cached：来自上次核对/查询的 pools.json；checked_at：pools.json 的更新时间。"""
+    cached：来自上次核对/查询的 pools.json；checked_at：pools.json 的更新时间。
+    strict：无人值守自动拉起严格模式——specs 为空、格式认不出、quantityAvailable 缺失、余量 < gpus 或 isSchedule 显式不可用均明确返回 False，绝不静默放行。"""
     try:
         need = parse_gpus(gpus) or 1
     except P.PlatformError as x:
         return False, str(x)
     if not specs:
         if cached:
-            return None, (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
-                          if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
-        return None, "平台未返回该池的规格列表，没核对"
+            msg = (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
+                   if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
+            return (False if strict else None), msg
+        return (False if strict else None), "平台未返回该池的规格列表，没核对"
     if not _has_spec_id(specs):
-        return None, "规格列表格式认不出，没核对"
+        return (False if strict else None), "规格列表格式认不出，没核对"
     sp = spec_of(specs, spec_id)
     if sp is None:
         return False, f"池里没有规格 {spec_id}"
@@ -814,15 +816,33 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     if amount_n is not None and amount_n > 0 and need > amount_n:
         return False, f"{sp_name}，请求 {need} 卡超过规格上限 {amount_n} 卡"
     freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
-    q = "；不可排队" if str(sp.get("isSchedule")) == "0" else f"；排队 {sp.get('queueNum')}" if sp.get("queueNum") else ""
-    ok = True if avail_n is None else (avail_n + freed_n) >= need
+    raw_sched = sp.get("isSchedule")
+    sched_disabled = raw_sched is False or (isinstance(raw_sched, str) and raw_sched.strip().lower() == "false")
+    q = "；不可排队" if str(raw_sched) == "0" or sched_disabled else f"；排队 {sp.get('queueNum')}" if sp.get("queueNum") else ""
     when = "上次核对时空" if cached else "空"
+    if strict and avail_n is None:
+        return False, f"{sp_name}，缺少可用余量信息{q}"
+    if strict and sched_disabled:
+        return False, f"{sp_name}，规格不可调度{q}"
+    ok = True if avail_n is None else (avail_n + freed_n) >= need
     if need == 1:
         return ok, f"{sp_name}，{when} {avail} / {amount}{q}"
     if ok:
         return True, f"{sp_name}，需要 {need} 卡，{when} {avail} / {amount}{q}"
     extra = f"（停旧释放 {freed_n} 卡后仍不足）" if freed_n > 0 else ""
     return False, f"{sp_name}，需要 {need} 卡，但{when} {avail} / {amount}{extra}{q}"
+
+
+def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None) -> list[dict]:
+    """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时回退 cli.pools；唯一实现，#1096）。"""
+    if pool_id in (None, ""):
+        return []
+    human()
+    specs = cli.specs(pool_id)
+    if not _has_spec_id(specs):
+        human()
+        specs = specs_from_pools(cli.pools(), pool_id) or specs
+    return specs
 
 
 def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int,
@@ -1022,11 +1042,7 @@ def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, free
     if pool_id is None or pool_id == "":
         ok, note = False, "克隆配置缺少资源池 poolId"
     else:
-        human()
-        specs = cli.specs(pool_id)
-        if not _has_spec_id(specs):
-            human()
-            specs = specs_from_pools(cli.pools(), pool_id) or specs
+        specs = fetch_pool_specs(cli, pool_id, human)
         ok, note = check_spec(specs, s["spec"], freed=freed, gpus=req_gpus, freed_gpus=freed_gpus)
     out.append({"item": "规格", "ok": ok, "note": note})
     human()

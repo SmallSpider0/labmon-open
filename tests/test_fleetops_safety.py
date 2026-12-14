@@ -981,3 +981,38 @@ class ScmHistoryOver50E2ETest(MediumTest):
         FO.run_sync(self.cfg, self.cli, pace=0)
         self.assertEqual(FO.boot()["20-15151"]["job_id"], "j-ab-manual")
         self.assertNotIn("20-15151", FO.platform_state()["stopped"])
+
+    def test_run_sync_stopped_resets_gate_and_triggers_wake(self) -> None:
+        now = 1_800_000_000.0
+        save_json(F.state_file("auto_recover.json"), {
+            "platform_fault": {"20-15151": {"since": now - 300, "t": now, "src": "auto"}},
+            "cooldown": {"20-15151": {"until": now + 1800, "t": now, "reason": "wait"}},
+            "tried": {"20-15151": {"since": now - 300, "ok": False, "submit_sent": False, "phase": "blocked"}},
+        })
+        wake_active_states: list[object] = []
+        wake = lambda: wake_active_states.append(FO.op().get("active"))  # noqa: E731
+        FO.set_wake_hook(wake)
+        self.addCleanup(FO.clear_wake_hook, wake)
+        save_json(F.state_file("op.json"), {"kind": "sync", "active": True, "steps": [
+            {"name": n, "state": "wait", "note": None} for n in FO.steps_of("sync", self.cfg, [])
+        ]})
+        FO.run_sync(self.cfg, self.cli, pace=0, t=now)
+        self.assertIn("20-15151", FO.platform_state()["stopped"])
+        ar = FO.auto_recover_state()
+        self.assertNotIn("20-15151", ar["platform_fault"])
+        self.assertNotIn("20-15151", ar["cooldown"])
+        self.assertNotIn("20-15151", ar["tried"])
+        self.assertIn("20-15151", ar["wake"])
+        self.assertEqual(wake_active_states, [False])
+
+    def test_check_spec_strict_mode_rejects_missing_avail_or_shortage(self) -> None:
+        from labmon import fleetboot as FB
+        self.assertIs(FB.check_spec([], "s", strict=True)[0], False)
+        self.assertIs(FB.check_spec([{"foo": 1}], "s", strict=True)[0], False)
+        self.assertIs(FB.check_spec([{"specificationId": "s", "specificationAmount": 4}], "s", strict=True)[0], False)
+        self.assertIs(FB.check_spec([{"specificationId": "s", "quantityAvailable": 1, "specificationAmount": 4}],
+                                    "s", gpus=2, strict=True)[0], False)
+        self.assertIs(FB.check_spec([{"specificationId": "s", "quantityAvailable": 2, "specificationAmount": 4,
+                                      "isSchedule": False}], "s", gpus=1, strict=True)[0], False)
+        self.assertIs(FB.check_spec([{"specificationId": "s", "quantityAvailable": 2, "specificationAmount": 4,
+                                      "isSchedule": 0}], "s", gpus=2, strict=True)[0], True)

@@ -905,6 +905,24 @@ module.exports = function register(ctx) {
     const hHostA = page(OR, "#/host/srv-a");
     clean(hHostA, "host srv-a recover button");
     has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
+
+    // #1096：自动拉起公用池候补、提交前退避与硬熔断状态在卡片与抽屉均清晰展示
+    OV_REC.fleet.ops.auto_recover = {
+      enabled: true, down_min: 3, cool_min: 30, fault_recheck_s: 60, skip: {},
+      retry: {"srv-e": {kind: "pool_full", pool_attempts: 2, next_at: OV.generated + 180}},
+      tried: {"srv-d": {ok: false, submit_sent: true, phase: "uncertain", err: "轮询超时"}},
+      cooldown: {},
+    };
+    const OR2 = ovCtx(OV_REC, RR, "#/hosts/scm");
+    run(OR2, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hFleet2 = el(OR2, "view").innerHTML;
+    clean(hFleet2, "fleet recover status cards");
+    has(hFleet2, "公用池暂满，自动候补中（第 2/6 次", "候补主机卡片应展示公用池候补进度");
+    has(hFleet2, "提交结果未确认，已硬熔断阻止重复开机", "已发提交未知主机卡片应展示硬熔断提示");
+    const hDrwE2 = page(OR2, "#/hosts/scm/srv/srv-e");
+    clean(hDrwE2, "fleet srv-e recover pool_full drawer");
+    has(hDrwE2, "自动拉起", "详情抽屉应显示自动拉起状态行");
+    has(hDrwE2, "公用池暂满，自动候补中", "详情抽屉应展示候补原因");
   });
 
   t("overview", "#750/#917 总览常驻平台登录态与自动续登胶囊（零手动验证码/补登弹窗、熔断与冷却提示、XSS 防护）", () => {

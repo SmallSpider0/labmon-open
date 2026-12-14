@@ -142,8 +142,8 @@ class AutoRecoverTest(MediumTest):
         FO.auto_recover_tick(cfg, hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
 
-    def test_platform_still_running_adds_30m_cooldown(self):
-        """SSH 连续失联但平台核对作业仍在运行/排队中：不动平台，加 30 分钟冷却避免反复查平台。"""
+    def test_platform_still_running_enters_fast_recheck_and_respects_cooldown(self):
+        """开启自动拉起且有有效克隆时，首次确认作业仍在运行/排队标故障待修并走 60s 轻巡检，冷却期内不重查。"""
         now = 1_800_000_000.0
         cfg = self._cfg()
         self._login_sess(now)
@@ -157,19 +157,19 @@ class AutoRecoverTest(MediumTest):
         self.assertEqual(started, [])
         self.assertEqual([c[0] for c in self.plat.calls], ["/workManage/list"])
         ar = FO.auto_recover_state()
-        self.assertIn("a", ar["cooldown"])
-        self.assertEqual(ar["cooldown"]["a"]["until"], round(now + 30 * 60))
+        self.assertIn("a", ar["platform_fault"])
+        self.assertEqual(ar["cooldown"]["a"]["until"], round(now + FO.FAULT_RECHECK_S))
 
-        # 冷却期内（10 分钟后）不再查平台
+        # 60s 轻巡检冷却期内（30 秒后）不再查平台
         self.plat.calls.clear()
-        FO.auto_recover_tick(cfg, hosts=[], t=now + 600, start_fn=lambda *a, **kw: started.append((a, kw)))
+        FO.auto_recover_tick(cfg, hosts=[], t=now + 30, start_fn=lambda *a, **kw: started.append((a, kw)))
         self.assertEqual(self.plat.calls, [])
 
-        # 平台返回排队中（runningCount=0, status="pending"）同样视为活跃、不动平台
+        # 60s 到期且平台返回排队中（runningCount=0, status="pending"）同样视为活跃、不动平台
         self.plat.jobs[0]["runningCount"] = 0
         self.plat.jobs[0]["status"] = "pending"
         self.plat.calls.clear()
-        FO.auto_recover_tick(cfg, hosts=[], t=now + 31 * 60, start_fn=lambda *a, **kw: started.append((a, kw)))
+        FO.auto_recover_tick(cfg, hosts=[], t=now + FO.FAULT_RECHECK_S, start_fn=lambda *a, **kw: started.append((a, kw)))
         self.assertEqual(started, [])
         self.assertEqual([c[0] for c in self.plat.calls], ["/workManage/list"])
 
@@ -497,6 +497,155 @@ pool = "{PRIV}"
         )[-1]), mock.patch.object(FO.F, "notify_tick", side_effect=lambda g, u: pushed.append((g, u))):
             FO._probe("a", suppress_up=True)
         self.assertEqual(pushed, [({"host_lease": ["租期将到：BB 剩 3 小时"]}, {"bb_user": ["BB（b）租期将到：剩 3 小时"]})])
+
+    def _init_recover_op(self, cfg: dict, sid: str) -> None:
+        save_json(F.state_file("op.json"), {
+            "kind": "recover", "active": True, "ids": [sid], "servers": {sid: {}},
+            "steps": [{"name": n, "state": "wait", "note": None} for n in FO.steps_of("recover", cfg, [sid])],
+        })
+
+    def test_preflight_transient_backoff_recovers_and_exhausts(self):
+        """提交前瞬态错误按 2m→5m→10m 退避并在恢复后拉起，超过 3 次转硬熔断且不残留 R.begin 状态。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(private_max=4)
+        cli = self._login_sess(now)
+        self._save_boot("a", "AA", 15001, pool=PRIV)
+        since = round(now - 300)
+        cur = now
+        for i, delay in enumerate(FO.RECOVER_RETRY_DELAYS_S, 1):
+            self._init_recover_op(cfg, "a")
+            with mock.patch.object(FO, "notify"), \
+                 mock.patch.object(P, "job_inventory", side_effect=P.TransientError("502")), \
+                 mock.patch.object(FO.R, "begin") as r_begin:
+                FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=cur, down_since=since)
+            r_begin.assert_not_called()
+            ar = FO.auto_recover_state()
+            self.assertNotIn("a", ar["tried"])
+            self.assertEqual(ar["retry"]["a"]["attempts"], i)
+            self.assertEqual(ar["cooldown"]["a"]["until"], round(cur + delay))
+            cur += delay
+        # 第 4 次仍瞬态失败 -> 耗尽预算转硬熔断
+        self._init_recover_op(cfg, "a")
+        with mock.patch.object(FO, "notify") as ntf, \
+             mock.patch.object(P, "job_inventory", side_effect=P.TransientError("502")):
+            FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=cur, down_since=since)
+        tr = FO.auto_recover_state()["tried"]["a"]
+        self.assertIs(tr["ok"], False)
+        self.assertIs(tr["submit_sent"], False)
+        self.assertTrue(tr["final"])
+        ntf.assert_called()
+
+    def test_submit_intent_persisted_blocks_resubmit_and_refused_aborts_renew(self):
+        """发出 submit 前落盘 submit_sent=True，提交后超时/崩溃重启绝不重提；Refused 撤回 submit_sent 并回滚 R.begin。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        cli = self._login_sess(now)
+        self._save_boot("a", "AA", 15001, pool=PRIV)
+        self.plat.jobs[0]["runningCount"] = 0
+        since = round(now - 300)
+        self._set_fleet_down("a", fails=3, since=since)
+
+        # 1) 提交后超时：submit 前已落盘 submit_sent=True，异常后保持绝对硬熔断
+        self._init_recover_op(cfg, "a")
+        seen_persisted = []
+
+        def submit_boom(c):
+            seen_persisted.append(FO.auto_recover_state()["tried"]["a"])
+            raise OSError("连接中断")
+
+        with mock.patch.object(FO, "notify"), mock.patch.object(cli, "submit", side_effect=submit_boom):
+            FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=now, down_since=since)
+        self.assertEqual(seen_persisted[0]["phase"], "submitting")
+        self.assertIs(seen_persisted[0]["submit_sent"], True)
+        tr = FO.auto_recover_state()["tried"]["a"]
+        self.assertIs(tr["submit_sent"], True)
+        self.assertIs(tr["ok"], False)
+        self.assertEqual(tr["phase"], "uncertain")
+        # 模拟重启后再次 tick：绝不重提
+        start = mock.Mock()
+        FO.auto_recover_tick(cfg, hosts=[], t=now + 600, start_fn=start)
+        start.assert_not_called()
+
+        # 2) 平台明确 Refused：撤回 submit_sent=False，撤销 R.begin
+        save_json(F.state_file("auto_recover.json"), {})
+        self._init_recover_op(cfg, "a")
+        created_tok = {"t": now, "loss": None}
+        with mock.patch.object(FO, "notify"), \
+             mock.patch.object(FO.C, "is_scm_slot", return_value=True), \
+             mock.patch.object(FO.R, "begin", return_value=created_tok), \
+             mock.patch.object(FO.R, "abort") as r_abort, \
+             mock.patch.object(cli, "submit", side_effect=P.Refused("规格拒绝")):
+            FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=now, down_since=since)
+        r_abort.assert_called_once_with("a", created_tok)
+        tr2 = FO.auto_recover_state()["tried"]["a"]
+        self.assertIs(tr2["submit_sent"], False)
+        self.assertEqual(tr2["phase"], "refused")
+
+    def test_public_pool_full_waits_dedupes_alert_and_recovers_or_times_out(self):
+        """公用池满卡时不提交、按 2/3/5/5/5/10m 候补并去重通知，出空卡立刻拉起，超 30 分钟转人工。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(public_max=4)
+        cli = self._login_sess(now)
+        self._save_boot("b", "BB", 15002, pool=PUB)
+        for j in self.plat.jobs:
+            if j.get("poolName") == PUB:
+                j["runningCount"] = 0
+        b_boot = FO.boot()
+        b_boot["b"]["clone"]["poolId"] = "p2"
+        save_json(F.state_file("boot.json"), b_boot)
+        self.plat.avail["p2"] = 0
+        since = round(now - 300)
+        notified = []
+        cur = now
+        for i, delay in enumerate(FO.RECOVER_WAIT_POOL_DELAYS_S[:2], 1):
+            self._init_recover_op(cfg, "b")
+            with mock.patch.object(FO, "notify", side_effect=lambda ms, **kw: notified.append(ms)):
+                FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, t=cur, down_since=since)
+            ar = FO.auto_recover_state()
+            self.assertNotIn("b", ar["tried"])
+            self.assertEqual(ar["retry"]["b"]["kind"], "pool_full")
+            self.assertEqual(ar["retry"]["b"]["pool_attempts"], i)
+            self.assertEqual(ar["cooldown"]["b"]["until"], round(cur + delay))
+            cur += delay
+        # 满卡候补通知按事件去重只发 1 次
+        self.assertEqual(len(notified), 1)
+        self.assertIn("自动候补中", notified[0][0])
+        # 超过 30 分钟仍满卡 -> 转人工硬失败
+        self._init_recover_op(cfg, "b")
+        with mock.patch.object(FO, "notify", side_effect=lambda ms, **kw: notified.append(ms)):
+            FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, t=now + FO.RECOVER_WAIT_POOL_MAX_S + 10, down_since=since)
+        tr = FO.auto_recover_state()["tried"]["b"]
+        self.assertIs(tr["ok"], False)
+        self.assertIs(tr["submit_sent"], False)
+        self.assertIn("候补超时", tr["err"])
+        # 另起新掉线事件：先满卡候补，空卡出现后立即拉起成功
+        save_json(F.state_file("auto_recover.json"), {})
+        self.plat.avail["p2"] = 1
+        self._init_recover_op(cfg, "b")
+        with mock.patch.object(FO, "notify"), \
+             mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, ssh_poll=0.01,
+                           probe=lambda sid: ("keepalive", ""), ssh_fn=lambda s, cmd, timeout=60: (0, "", ""),
+                           forget_fn=lambda s: None, t=now + 4000, down_since=round(now + 3700))
+        self.assertIs(FO.auto_recover_state()["tried"]["b"]["ok"], True)
+
+    def test_run_recover_triggers_wake_hook_after_releasing_op(self):
+        """run_recover 结束释放 op 锁后立即触发唤醒钩子，实现多台公用池无缝接力。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        cli = self._login_sess(now)
+        self._save_boot("a", "AA", 15001, pool=PRIV)
+        self._init_recover_op(cfg, "a")
+        states_at_wake = []
+        wake = lambda: states_at_wake.append(FO.op().get("active"))  # noqa: E731
+        FO.set_wake_hook(wake)
+        self.addCleanup(FO.clear_wake_hook, wake)
+        with mock.patch.object(FO, "notify"), \
+             mock.patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, ssh_poll=0.01,
+                           probe=lambda sid: ("keepalive", ""), ssh_fn=lambda s, cmd, timeout=60: (0, "", ""),
+                           forget_fn=lambda s: None, t=now, down_since=round(now - 300))
+        self.assertEqual(states_at_wake, [False])
 
 
 if __name__ == "__main__":

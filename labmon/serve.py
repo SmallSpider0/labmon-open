@@ -1123,6 +1123,7 @@ class Server(_BoardHTTPServer):
         self.projects = {p.id: p for p in projects}
         self.overview = Overview(list(projects))
         self.overview.sync = self.sync
+        FO.set_wake_hook(self.overview.wake.set)
         self.fleet = Fleet()
         self.held: set[str] = set()          # 登记了、因归档没在采集的项目（启动时跳过的、运行中摘下的）；恢复后 sync 加回
         self.leaving: dict[str, Project] = {}   # 运行中摘下的：id → 那个 Project（它的线程也许还在做最后一轮；恢复时先看它退出没有）
@@ -1139,6 +1140,7 @@ class Server(_BoardHTTPServer):
 
     def shutdown(self) -> None:
         self.begin_shutdown()
+        FO.clear_wake_hook(self.overview.wake.set)
         super().shutdown()
 
     def sync(self) -> list[str]:
@@ -3772,9 +3774,12 @@ class Handler(BaseHTTPRequestHandler):
                 FO.set_host_fault(str(body.get("id") or ""), body["marked"], cfg=cfg)
                 self.board.overview.wake.set()
                 return self._json(200, {"ok": True})
-            if act == "skip_recover":                      # 单台切换「不自动拉起」豁免（#321）
-                return self._json(200, FO.set_skip_recover(str(body.get("id") or ""), bool(body.get("skip")),
-                                                           cfg=cfg, account=who.name))
+            if act == "skip_recover":                      # 单台切换「不自动拉起」豁免（#321/#1096）
+                res = FO.set_skip_recover(str(body.get("id") or ""), bool(body.get("skip")),
+                                          cfg=cfg, account=who.name)
+                if not bool(body.get("skip")):
+                    self.board.overview.wake.set()
+                return self._json(200, res)
             if act in FO.KINDS:
                 kw = {}
                 if act != "sync":

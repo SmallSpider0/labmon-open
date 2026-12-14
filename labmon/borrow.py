@@ -717,7 +717,8 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         defer = (
             not st.get("returning")
             and (cut is None or t < cut)
-            and FO.recover_defer_borrow_return(hid, cfg=cfg, t=t, down_since=hl.get("since"), boots=boots, ar=ar)
+            and FO.recover_defer_borrow_return(hid, cfg=cfg, t=t, down_since=hl.get("since"),
+                                               boots=boots, ar=ar, cutoff_at=cut)
         )
         if not defer:
             try:
