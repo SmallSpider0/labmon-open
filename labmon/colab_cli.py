@@ -1,0 +1,234 @@
+"""本机 Colab 与 rclone 的唯一进程入口。仅显式只读探测可重试。"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+
+Runner = Callable[[Sequence[str], float, str | None], tuple[int, str, str]]
+BACKOFF = (2.0, 4.0)
+MIN_INTERVAL = 0.2
+PROXY_TTL = 20.0
+_proxy_lock = threading.Lock()
+_proxy_cache: tuple[float, dict[str, str]] = (0, {})
+_sessions_lock = threading.Lock()
+_sessions: dict[tuple[str, str], threading.Lock] = {}
+_last: dict[tuple[str, str], float] = {}
+_MESSAGES = {
+    "capacity": "无卡或配额已满", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
+    "offline": "本机网络离线", "transient": "网络瞬态抖动", "reclaimed": "会话已回收或不存在",
+    "other": "调用失败",
+}
+
+
+def classify_error(detail: str) -> str:
+    s = detail.lower()
+    if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
+                 r"|no (?:active )?(?:session|runtime)|会话已回收", s):
+        return "reclaimed"
+    code = re.search(r"\b(400|412|429|502|503|504)\b", s)
+    if code:
+        return {"400": "ineligible", "412": "capacity", "429": "limited"}.get(code[1], "transient")
+    if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
+        return "offline"
+    if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
+            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected eof|broken pipe", s):
+        return "transient"
+    return "other"
+
+
+def diagnostic(detail: str) -> str:
+    return _MESSAGES[classify_error(detail)]
+
+
+def parse_proxy(output: str) -> dict[str, str]:
+    """仅取系统启用的手动代理和例外，忽略自动配置脚本。"""
+    values = dict(re.findall(r"^\s*(\w+)\s*:\s*(\S+)\s*$", output, re.M))
+    result = {}
+    for key, var in (("HTTP", "HTTP_PROXY"), ("HTTPS", "HTTPS_PROXY"), ("SOCKS", "ALL_PROXY")):
+        host, port = values.get(key + "Proxy"), values.get(key + "Port", "")
+        if values.get(key + "Enable") == "1" and host and port.isdecimal():
+            if ":" in host and not host.startswith("["):
+                host = "[" + host + "]"
+            scheme = "socks5" if key == "SOCKS" else "http"
+            result[var] = f"{scheme}://{host}:{port}"
+    block = re.search(r"ExceptionsList\s*:\s*<array>\s*\{([^}]*)}", output)
+    if block:
+        exceptions = re.findall(r"\d+\s*:\s*([^\s,]+)", block[1])
+        if exceptions:
+            result["NO_PROXY"] = ",".join(x.removeprefix("*") if x.startswith("*.") else x for x in exceptions)
+    return result
+
+
+def _system_proxy() -> dict[str, str]:
+    global _proxy_cache
+    if sys.platform != "darwin":
+        return {}
+    with _proxy_lock:
+        now = time.monotonic()
+        if now >= _proxy_cache[0]:
+            try:
+                output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=2, text=True,
+                                                 stderr=subprocess.DEVNULL, env={})
+                proxy = parse_proxy(output)
+            except (OSError, subprocess.SubprocessError):
+                proxy = {}
+            _proxy_cache = (now + PROXY_TTL, proxy)
+        return _proxy_cache[1]
+
+
+def process_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    base = os.environ if env is None else env
+    result = {k: v for k, v in base.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
+    for key, val in _system_proxy().items():
+        if key.lower() not in result:
+            result.setdefault(key, val)
+    result.setdefault("PYTHONIOENCODING", "utf-8")
+    result.setdefault("PYTHONUTF8", "1")
+    return result
+
+
+def _session(argv: Sequence[str]) -> tuple[str, str]:
+    if argv[1] in ("listremotes", "about", "lsjson", "cleanup"):
+        return ("rclone", next((v.split(":")[0] for v in argv[2:] if ":" in v), ""))
+    config = argv[2] if argv[1] == "--config" else ""
+    return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
+
+
+def _call(argv: Sequence[str], invoke: Callable[[], tuple[int, str, str]], *,
+          probe: bool, wait: Callable[[float], None] = time.sleep) -> tuple[int, str, str]:
+    key = _session(argv)
+    with _sessions_lock:
+        lock = _sessions.setdefault(key, threading.Lock())
+    for delay in (*BACKOFF, 0):
+        with lock:
+            pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
+            if pause > 0:
+                time.sleep(pause)
+            _last[key] = time.monotonic()
+            try:
+                rc, out, err = invoke()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if not probe or not delay or classify_error(str(exc)) != "transient":
+                    raise
+                rc, out, err = -1, "", "timeout"
+        if not rc or not probe or not delay or classify_error(err + "\n" + out) not in ("transient", "limited"):
+            return rc, out, err
+        wait(delay)
+    raise AssertionError
+
+
+def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None, *,
+              env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    proc = subprocess.run(list(argv), input=stdin_text, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=max(1.0, timeout), env=process_env(env))
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
+          entry: str = "", wait: Callable[[float], None] = time.sleep) -> tuple[int, str, str]:
+    command = argv[3] if argv[1] == "--config" else argv[1]
+    return _call(argv, lambda: runner(argv, timeout, source),
+                 probe=command == "exec" and entry in ("relay_probe", "launch_check"), wait=wait)
+
+
+def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    rc, out, err = _call(argv, lambda: transport(argv, timeout, env=env),
+                         probe=argv[1] in ("usage", "listremotes", "about"))
+    return subprocess.CompletedProcess(argv, rc, out, err)
+
+
+def lsjson(argv: list[str], env: dict[str, str] | None, timeout: float, max_out_bytes: int) -> tuple[str, str | None]:
+    """全盘扫描仅在明确瞬态错误时重试，超时或流量超限交给上层降级。"""
+    rc, data, err = _call(argv, lambda: _bounded(argv, env, timeout, max_out_bytes), probe=argv[1] == "lsjson")
+    if rc == -1:
+        return "", "timeout" if err == "deadline" else err
+    return data, "rc" if rc else None
+
+
+def _bounded(argv: list[str], env: dict[str, str] | None, timeout: float, max_out_bytes: int) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=process_env(env))
+    except (OSError, subprocess.SubprocessError):
+        return -1, "", "exec_error"
+    # 并行排空错误管道，仅保留有限诊断信息，避免大盘扫描死锁。
+    errors = bytearray()
+
+    def drain() -> None:
+        stream = proc.stderr
+        if stream is not None:
+            with stream:
+                for part in iter(lambda: stream.read(4096), b""):
+                    errors.extend(part[:4096 - len(errors)])
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    timed_out = False
+    too_large = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_out_bytes:
+                too_large = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            chunks.append(chunk)
+    except OSError:
+        if not timed_out and not too_large:
+            return -1, "", "exec_error"
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.SubprocessError:
+                pass
+        except subprocess.SubprocessError:
+            pass
+    if timed_out:
+        return -1, "", "deadline"
+    if too_large:
+        return -1, "", "too_large"
+    reader.join(timeout=1)
+    if proc.returncode != 0:
+        return 1, "", errors.decode("utf-8", "replace")
+    try:
+        return 0, b"".join(chunks).decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return -1, "", "json_error"

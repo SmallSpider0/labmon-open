@@ -1444,8 +1444,14 @@ def install_sh(base: str, ca_pem: bytes | None, public: bool, commit: str | None
 # labmon 命令行安装脚本：看板 {base} 发的，提交 {short(commit)}。
 set -eu
 umask 077
-PY="${{PYTHON:-python3}}"
-if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+PY=""
+for cand in "${{PYTHON:-}}" python3.14 python3.13 python3.12 python3.11 python3; do
+  if [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    PY="$cand"
+    break
+  fi
+done
+if [ -z "$PY" ]; then
   echo "[labmon] 需要 Python 3.11 或更新版本。可用 PYTHON=/路径/python3 sh $0 指定。" >&2
   exit 1
 fi

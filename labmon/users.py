@@ -2094,7 +2094,7 @@ _STATUS_KEYS = frozenset({
 # 结束记录不再是在线主机，只给所属项目看规格、终态和任务记录。
 _ENDED_KEYS = frozenset({
     "id", "label", "project", "ephemeral", "transport", "mode", "spec", "accel", "instance_id", "started_at",
-    "down_at", "released", "release_reason", "error", "lost_jobs", "cu_rate", "done", "caps", "tags", "unsupported",
+    "down_at", "released", "releasing", "release_reason", "error", "lost_jobs", "cu_rate", "done", "caps", "tags", "unsupported",
 })
 
 

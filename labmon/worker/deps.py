@@ -436,7 +436,7 @@ class DepsMixin:
         self.marks, self.todo, self.gang_local = marks, todo, gl
 
     def hist_last(self):
-        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
+        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed|pending, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
         看板转送的跨机历史（shared_hist）、停下重排的与作废的不算。只把新行并进去（hist_since，#612），历史整份重建过才从头扫。"""
         new, self.hlast_at = self.hist_since(getattr(self, "hlast_at", None))
         if new is None:
@@ -448,7 +448,7 @@ class DepsMixin:
             k, t = (h.get("project"), h.get("name")), h.get("t1") or 0
             if k in last and last[k][1] > t:          # 晚到的、结束更早的旧行不盖
                 continue
-            last[k] = ("done" if h.get("rc") == "0" else "failed", t)
+            last[k] = ("pending" if _P.usage_unknown(h) else "done" if h.get("rc") == "0" else "failed", t)
         return last
 
     def load_deps_board(self, now):
@@ -553,7 +553,7 @@ class DepsMixin:
         board_used = set()
         idx = _P.merge_dep_state(
             None, None, None,
-            disk_done, disk_failed, list(where),
+            disk_done, disk_failed, list(where) + [k for k, v in loc_idx.items() if v == "pending"],
             board_jobs=bd["jobs"] if bd["valid"] else {},
             board_t=bd["t"],
             board_stale=bd["stale"],

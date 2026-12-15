@@ -41,8 +41,7 @@ def _kernel(calls: list, *, fail=None):
             return 1, "", "WebSocketConnectionClosedException"
         if "stop" in argv:
             return 0, "stopped", ""
-        r = subprocess.run([sys.executable, "-I", "-"], input=stdin_text, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
+        return FX.colab_kernel(argv, timeout, stdin_text)
     return run
 
 
@@ -87,6 +86,7 @@ class TestRemoteEntries(LargeTest):
         with tempfile.TemporaryDirectory() as td:
             log = str(Path(td) / "l.log")
             calls: list = []
+            self.enterContext(mock.patch.dict(os.environ, {"LABMON_STATE": td}))
             run = _kernel(calls)
             code = f"import sys,time; print('hello', flush=True); sys.stderr.write('x {LE.ONLINE_MARK} y\\n'); sys.stderr.flush(); time.sleep(2)"
             res = CR.exec_remote(run, "colab", "launch_detached", {"argv": [sys.executable, "-c", code], "log": log, "env": {"K_X": "1"}})
@@ -112,6 +112,7 @@ class TestRemoteEntries(LargeTest):
             log = Path(td) / "l.log"
             mark = LE.ONLINE_MARK.encode("ascii")
             log.write_bytes(b"start\n" + b"[labmon-ephemeral] " + mark + b" ok\n" + b"x" * (3 * 1024 * 1024) + b"\n")
+            self.enterContext(mock.patch.dict(os.environ, {"LABMON_STATE": td}))
             run = _kernel([])
             c = CR.exec_remote(run, "colab", "launch_check", {"pid": os.getpid(), "log": str(log), "tail": True})
             self.assertTrue(c["online"])
@@ -179,12 +180,14 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.sync.assert_called_once()
         rec = EP.load_json(EP._file("colab-l1"), None)
         self.assertEqual((rec["state"], rec["project"], rec["jobs"][0]["id"]), ("online", "proj-a", "j1"))
-        # 只走短 exec：每次都带 --timeout、--config 在 exec 前、-s 在 exec 后；令牌不进命令行，只在启动那次的 stdin 里给子进程
+        self.assertNotIn(self.token, repr(calls))
+        upload, _ = calls.pop(0)
+        self.assertEqual(upload[3:6], ["upload", "-s", "s1"])
+        self.assertFalse(Path(upload[-2]).exists())
         for argv, stdin in calls:
             self.assertEqual(argv[:4], ["colab", "--config", "/tmp/c.json", "exec"])
             self.assertEqual(argv[4:6], ["-s", "s1"])
             self.assertIn("--timeout", argv)
-            self.assertNotIn(self.token, " ".join(argv))
         entries = [_entry(s) for _, s in calls]
         self.assertEqual(entries[0], "launch_detached")
         self.assertTrue(all(e == "launch_check" for e in entries[1:]))
@@ -219,7 +222,7 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.assertEqual(rc, 3)
         self.assertIn("还没在看板上线", err)
         self.assertIn("远端进程还在跑", err)
-        self.assertIn("上报被拒", err)                       # 远端日志末尾带回来了
+        self.assertIn("上报被拒", err)                       # 仅回传固定诊断
         self.assertIn("止损：labmon colab stop -s s2", err)
         self.assertNotIn("lmt_bad", err + out)
         self.sync.assert_not_called()
@@ -242,9 +245,10 @@ class TestLaunchEndToEnd(LaunchBoardBase):
                                       _kernel(calls, fail=lambda a, s: True))
         self.assertEqual(rc, 3)
         self.assertIn("远端启动没成", err)
-        self.assertIn("wss://", err)
+        self.assertIn("colab upload 调用失败", err)
+        self.assertNotIn("WebSocketConnectionClosedException", err)
         self.assertIn("labmon colab stop -s s3", err)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)  # 上传失败后仅补删
 
     def test_bare_launch_detaches_without_token_or_client_and_points_to_relay(self):
         calls: list = []
@@ -307,6 +311,7 @@ class TestLaunchEndToEnd(LaunchBoardBase):
 
 class TestKeepaliveAndStop(SmallTest):
     def setUp(self):
+        self.enterContext(mock.patch.object(CR.CC, "MIN_INTERVAL", 0))
         p = mock.patch.object(EP, "find_colab_bin", return_value="colab")
         p.start()
         self.addCleanup(p.stop)
@@ -325,6 +330,12 @@ class TestKeepaliveAndStop(SmallTest):
         with mock.patch.object(CR, "exec_remote", side_effect=fake_exec), redirect_stdout(io.StringIO()) as o, redirect_stderr(io.StringIO()) as e:
             rc = CL.keepalive_cli(pid=42, sleep=sleeps.append, **kw)
         return rc, sleeps, o.getvalue() + e.getvalue()
+
+    def test_offline_does_not_consume_failures(self):
+        offline = CR.ProbeError("本机离线", "offline")
+        rc, sleeps, out = self._ka([offline, offline, {"alive": True}, {"alive": False}], max_fails=1)
+        self.assertEqual(rc, 0)
+        self.assertIn("等待网络恢复", out)
 
     def test_interval_floor_and_exit_when_process_ends(self):
         rc, sleeps, _ = self._ka([{"alive": True, "starttime": 7}, {"alive": True}, {"alive": False}], every=5)
@@ -387,6 +398,9 @@ class TestKeepaliveAndStop(SmallTest):
 
 class TestSyncAfterStopHint(SmallTest):
     def test_after_stop_hint_says_stop_not_attach(self):
+        self.enterContext(mock.patch.object(CR.CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(CR.CC, "_system_proxy", return_value={}))
+        self.enterContext(mock.patch.object(EP, "read_drive_quota", return_value=None))
         proc = subprocess.CompletedProcess(["colab", "usage"], 0, stdout="Current balance: 10 CU\nUsage rate: 1.5 CU/hr\nActive assignments: 2\n", stderr="")
         for after_stop, want, unwanted in ((True, "逐个执行 labmon colab stop", "attach"), (False, "labmon colab launch [-s <会话>] attach", "逐个")):
             with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch.object(EP.subprocess, "run", return_value=proc), \

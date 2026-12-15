@@ -287,7 +287,7 @@ def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, insta
     return EP.active_agent_host(hid)
 
 
-def auth(headers: Message | Mapping[str, str], *, t: float | None = None) -> AgentIdent:
+def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_only: bool = False) -> AgentIdent:
     """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
     t = time.time() if t is None else t
     raw_auth = (headers.get("Authorization") or "").strip()
@@ -312,7 +312,7 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None) -> Age
         allow_offline_ephemeral=is_eph_tok,
         instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
     )
-    if h is None:
+    if h is None or (h.get("releasing") and not sync_only):
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
     if is_eph_tok:
         if CP.host_caps(h).source != "ephemeral":
@@ -1342,11 +1342,14 @@ def sync(
         merged_spec = _merged_probe_spec(hid, h)
 
         with ch.cond:
-            cmds = list(ch.pending)
-            ch.pending.clear()
+            if eph_res and eph_res.get("closing"):
+                cmds = []
+            else:
+                cmds = list(ch.pending)
+                ch.pending.clear()
             probe_specs = dict(ch.probe_specs)
 
-        put_files, put_sig = _load_put(hid)
+        put_files, put_sig = ({}, "") if eph_res and eph_res.get("closing") else _load_put(hid)
         client_put_sig = str(body.get("put_sig") or "")
         send_put = put_files if (put_files and put_sig != client_put_sig) else None
 
@@ -1363,7 +1366,7 @@ def sync(
                 wake_projects.add(str(eph_res["project"]))
         if eph_res.get("want_stop") and not eph_res.get("closing"):
             eph_action = "stop"
-        if eph_res.get("closing"):
+        if eph_res.get("closing") and not eph_res.get("releasing"):
             EP.finalize_closed_agent(hid, instance_id=instance_id, token_hash=token_hash)
 
     resp = {

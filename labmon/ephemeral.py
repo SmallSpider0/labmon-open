@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, cast, overload
 
 from . import caps as CP
+from . import colab_cli as CC
 from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
@@ -625,7 +626,10 @@ def _norm_jobs(raw: object, prev_jobs: dict[str, dict], offset: float, t: float)
             gpus = list(dict.fromkeys(gpus_raw))
         else:
             raise EphemeralError(400, f"任务 {jid} 的 gpus 须为非负整数列表")
+        aid = _clean_text(j.get("attempt_id"), "jobs[].attempt_id", 128)
         prev = prev_jobs.get(jid) or {}
+        if aid and aid != DB.row_attempt_id(prev):
+            prev = {}
         same_run, start_ts, end_ts = _job_run_times(j, prev, cast(str, st), offset, t)
         rc = j.get("rc")
         if rc is not None and (isinstance(rc, bool) or not isinstance(rc, int)):
@@ -682,6 +686,8 @@ def _norm_jobs(raw: object, prev_jobs: dict[str, dict], offset: float, t: float)
             "vram_peak": round(vram_peak, 1) if vram_peak is not None else None,
             "ram_peak": round(ram_peak, 2) if ram_peak is not None else None,
         }
+        if aid or (same_run and DB.row_attempt_id(prev)):
+            row["attempt_id"] = aid or prev["attempt_id"]
         no_gpu_explicit = (len(gpus) == 0) if gpus_raw is not None else bool(same_run and prev.get("no_gpu"))
         if j_phase is not None:
             row["phase"] = j_phase
@@ -791,6 +797,9 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
             "wait": 0.0, "gpu_util": gpu_util,
         }
+        if DB.row_attempt_id(j):
+            row["attempt_id"] = j["attempt_id"]
+            row["t0"] = s0
         if not with_gpu and j.get("vram_peak") is not None:
             row["vram_peak"] = j["vram_peak"]
         if not with_host and j.get("ram_peak") is not None:
@@ -972,18 +981,18 @@ def active_agent_host(hid: str, t: float | None = None) -> dict | None:
 
 def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
     """按 host_id 查找可鉴权并允许重新同步的临时 Agent 主机配置字典（#739）：
-    与心跳在线判定解耦——只要未释放、未主动关闭、且（若指定）instance_id 匹配，
+    释卡待确认时只允许收尾同步。常规心跳只要未释放、未主动关闭、且（若指定）instance_id 匹配，
     即使因网络或看板中断超过心跳 TTL（180s）也允许凭有效未过期令牌重新同步恢复在线。"""
     if not isinstance(hid, str) or not HOST_ID_RE.fullmatch(hid):
         return None
     rec = load_json(_file(hid), None)
     if not isinstance(rec, dict) or not _is_agent_rec(rec):
         return None
-    if rec.get("released") or rec.get("closing"):
+    if rec.get("released") or (rec.get("closing") and rec.get("state") != "releasing"):
         return None
     if instance_id and rec.get("instance_id") != instance_id:
         return None
-    return dict(_agent_host_cfg(rec))
+    return dict(_agent_host_cfg(rec), releasing=rec.get("state") == "releasing")
 
 
 def _clean_abs_dir(raw: object, label: str, default: str) -> str:
@@ -1033,6 +1042,8 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
     """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
+    if old and old.get("state") == "releasing":
+        raise EphemeralError(409, "临时主机尚未确认释卡，请先核实计费状态")
     if old and old["host_id"] != hid:
         if old.get("project") != pid:
             if who_role != "admin":
@@ -1273,6 +1284,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
             r_gpus = [uuid_to_idx[u] for u in (rj.get("gpus") or []) if u in uuid_to_idx]
             run_map[rname] = {
                 "id": rname,
+                **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
                 "status": "running",
                 "gpus": r_gpus,
                 "start_ts": round(float(rj.get("t0") or t) + offset, 3) if rj.get("t0") else round(t, 3),
@@ -1296,11 +1308,11 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
 def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], usage: list[dict], meta: dict, offset: float) -> list[dict]:
     uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
     art_def = meta.get("artifact_dir") or rec.get("artifact_dir")
-    done_map: dict[tuple[str, int], dict] = {}
+    done_map: dict[tuple[str, int | str], dict] = {}
     other_jobs: list[dict] = []
     for j in jobs:
-        if j.get("status") in ("done", "failed") and j.get("id"):
-            done_map[(str(j["id"]), round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
+        if j.get("status") in ("done", "failed", "unknown") and j.get("id"):
+            done_map[(str(j["id"]), DB.row_attempt_id(j) or round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
         else:
             other_jobs.append(j)
     for row in usage:
@@ -1324,9 +1336,10 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
         except (TypeError, ValueError):
             rc_int = 0 if is_ok else 1
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
-        done_map[(rname, round(s0))] = {
+        done_map[(rname, DB.row_attempt_id(row) or round(s0))] = {
+            **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
-            "status": "done" if is_ok else "failed",
+            "status": "unknown" if WP.usage_unknown(row) else "done" if is_ok else "failed",
             "gpus": r_gpus,
             "start_ts": s0,
             "end_ts": e1,
@@ -1466,9 +1479,9 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
     down_at, released = rec["down_at"], rec["released"]
     lost_jobs, release_reason = rec["lost_jobs"], rec["release_reason"]
     closing = rec["closing"]
-    if closing and down_at is not None:
+    if closing and down_at is not None and rec["state"] != "releasing":
         _record_colab_ended_unlocked(rec, float(down_at))
-        if timing.old_state == "online" and released and not lost_jobs:
+        if timing.old_state in ("online", "releasing") and released and not lost_jobs:
             label = str(rec.get("label") or hid)
             iid = str(rec.get("instance_id") or "")
             close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
@@ -1520,6 +1533,15 @@ def sync_agent_state(
         if closing and meta.get("cancel_if_unsynced") and rec.get("synced_once"):
             raise EphemeralError(409, f"临时主机 {hid} 已收到远端同步并可能已启动 worker，保留本次注册与令牌")
         released_raw = meta.get("released")
+        if released_raw is not None and not isinstance(released_raw, bool):
+            raise EphemeralError(400, "released 须为布尔值")
+        managed = rec.get("managed_release") or meta.get("managed_release") is True
+        pending = closing and released_raw is False and meta.get("release_pending") is not False and not meta.get("cancel_if_unsynced")
+        if rec.get("closing") and (rec.get("state") != "releasing" or not closing or
+                                   (not pending and (managed or released_raw is not True))):
+            raise EphemeralError(409, "实例已进入收尾，只接受本次释卡确认")
+        if managed and closing and released_raw is not False:
+            raise EphemeralError(409, "托管实例须由供给侧确认释卡")
         release_reason_raw = _clean_text(meta.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True) if meta.get("release_reason") else None
 
         gpus, mem, cpu_count, cpu_pct, jobs = _agent_worker_status(hid, pid, rec, status, meta, offset, t)
@@ -1532,7 +1554,7 @@ def sync_agent_state(
 
         # 超时转 down 后同实例恢复同步（或直接发 closing=True 正常收尾）：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
         # 防止真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
-        if timing.was_down and (not closing or released_raw is not False):
+        if timing.old_state == "down" and (not closing or released_raw is not False or pending):
             jobs = _undo_agent_timeout(hid, pid, rec, jobs)
 
         state = "online"
@@ -1542,10 +1564,13 @@ def sync_agent_state(
         released = False
         release_reason = None
         if closing:
-            state = "down"
+            state = "releasing" if pending else "down"
             down_at = round(t, 3)
             still_running = [j for j in jobs if j.get("status") == "running"]
-            if still_running and released_raw is False:
+            if pending:
+                down_reason = release_reason_raw or "释卡未确认，实例可能仍在计费，请核对 colab stop"
+                jobs = [j for j in jobs if j.get("status") != "running"]
+            elif still_running and released_raw is False:
                 down_reason = "临时主机退出时仍有任务未完成"
                 lost_jobs = [{"id": j["id"], "artifact_dir": j.get("artifact_dir")} for j in still_running]
                 jobs = [
@@ -1564,6 +1589,8 @@ def sync_agent_state(
         rec = dict(rec)
         rec.update({
             "state": state,
+            "managed_release": bool(managed),
+            "drained": meta.get("drained") is not False,
             "synced_once": bool(rec.get("synced_once")) or (not closing),
             "phase": timing.eff_phase,
             "closing": closing,
@@ -1601,8 +1628,37 @@ def sync_agent_state(
             "project": pid,
             "want_stop": want_stop,
             "closing": closing,
+            "releasing": pending,
             "wake": timing.wake,
         }
+
+
+def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str | None = None) -> None:
+    """调用方持有临时机锁且已核对实例，令牌和通道一并回收。"""
+    from . import agent as AG
+    AG.revoke_token(hid, token_hash=token_hash, instance_id=instance_id)
+    AG.clear_host(hid)
+
+
+def confirm_managed_release(hid: str, instance_id: str, *, t: float | None = None) -> bool:
+    """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。"""
+    from .util import now
+    LS.need("确认托管临时机释卡")
+    if not instance_id or not HOST_ID_RE.fullmatch(hid):
+        return False
+    t = now() if t is None else t
+    with _locked():
+        rec = load_json(_file(hid), None)
+        if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id or not rec.get("managed_release") or rec.get("state") != "releasing":
+            return False
+        if not rec.get("drained"):
+            return False
+        timing = _AgentTiming(rec, {}, True, 0, t)
+        rec.update(state="down", released=True, down_at=t, down_reason=None, release_reason="供给侧已确认停止实例")
+        save_json(_file(hid), rec)
+        _revoke_closed_unlocked(hid, instance_id)
+        _log_agent_sync(hid, rec["project"], rec, timing, t)
+        return True
 
 
 def finalize_closed_agent(
@@ -1614,7 +1670,6 @@ def finalize_closed_agent(
     """在 ephemeral 锁内原子吊销已关闭临时 Agent 实例的令牌并清理通道（#739）：
     仅当磁盘当前记录仍属于本次关闭的 instance_id 且 closing=True 时执行清理，
     彻底杜绝旧实例关闭收尾误清并发新注册同名主机通道与令牌的竞态。"""
-    from . import agent as AG
 
     with _locked():
         rec = load_json(_file(hid), None)
@@ -1622,10 +1677,9 @@ def finalize_closed_agent(
             return
         if instance_id and str(rec.get("instance_id") or "") != str(instance_id):
             return
-        if not rec.get("closing"):
+        if not rec.get("closing") or rec.get("state") == "releasing":
             return
-        AG.revoke_token(hid, token_hash=token_hash, instance_id=instance_id)
-        AG.clear_host(hid)
+        _revoke_closed_unlocked(hid, instance_id, token_hash)
 
 
 def _online_deadline(rec: dict, started: float) -> float:
@@ -1696,9 +1750,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                     }], t)
                 elif was_handover:
                     rec["jobs"] = _strip_legacy_queued(rec.get("jobs"))
-                    rec["released"] = True
-                    rec["release_reason"] = "交棒等待超时：未收到后续任务，实例可能仍在计费，请确认已 colab stop"
-                    rec["down_reason"] = None
+                    rec["down_reason"] = "交棒等待超时，实例可能仍在计费，请确认已 colab stop"
                     rec["lost_jobs"] = []
                 else:
                     rec["jobs"] = _strip_legacy_queued(rec.get("jobs"))
@@ -1836,11 +1888,13 @@ class _PushReport:
 
         # 检查任务状态是否发生关键跃迁（终态跃迁、running 切换、阶段切换、保修进入或退出与 closing 均放行 5s 节流）
         terminal_changed = any(
-            j["status"] in ("done", "failed") and (self.prev_jobs.get(j["id"]) or {}).get("status") != j["status"]
+            j["status"] in ("done", "failed") and (
+                (self.prev_jobs.get(j["id"]) or {}).get("status") != j["status"]
+                or DB.row_attempt_id(j) != DB.row_attempt_id(self.prev_jobs.get(j["id"]) or {}))
             for j in self.jobs
         )
-        running_changed = {(j["id"], j.get("phase")) for j in self.jobs if j["status"] == "running"} != {
-            (jid, pj.get("phase")) for jid, pj in self.prev_jobs.items() if pj.get("status") == "running"
+        running_changed = {(j["id"], j.get("phase"), DB.row_attempt_id(j)) for j in self.jobs if j["status"] == "running"} != {
+            (jid, pj.get("phase"), DB.row_attempt_id(pj)) for jid, pj in self.prev_jobs.items() if pj.get("status") == "running"
         }
         prev_grace_on = (cast(dict, old).get("grace_until") is not None) if same_inst else False
         state_changed = (
@@ -1867,6 +1921,8 @@ class _PushReport:
                 if j["id"] not in self.incoming_ids:
                     continue
                 pj = self.prev_jobs.get(j["id"]) or {}
+                if DB.row_attempt_id(pj) != DB.row_attempt_id(j):
+                    continue
                 if pj.get("timeout_settled") and pj.get("start_ts") is not None:
                     settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE))
         elif old is None:
@@ -1879,7 +1935,7 @@ class _PushReport:
                     if js is None:
                         continue
                     for r in existing:
-                        if (r.get("n") == j["id"] and r.get("root") == root
+                        if (DB.row_attempt_id(r) == DB.row_attempt_id(j) and r.get("n") == j["id"] and r.get("root") == root
                                 and abs(float(r.get("s") or 0) - float(js)) <= 5.0):
                             settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE))
         if settled_to_drop:
@@ -1980,6 +2036,8 @@ def _push_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_r
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
     # 按大小写不敏感语义检查标识冲突（兼容 macOS 大小写不敏感状态卷，防跨项目覆盖）
+    if old and old.get("state") == "releasing":
+        raise EphemeralError(409, "临时主机尚未确认释卡，请先核实计费状态")
     if old and old["host_id"] != hid:
         if old.get("project") != pid:
             if who_role != "admin":
@@ -2123,6 +2181,7 @@ def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
         s0 = j.get("start_ts") or j.get("end_ts") or rec["last_seen"]
         e1 = j.get("end_ts") or rec["last_seen"]
         out.append({
+            **({"attempt_id": j["attempt_id"]} if DB.row_attempt_id(j) else {}),
             "min": round(max(0.0, e1 - s0) / 60.0, 1), "kind": "ephemeral",
             "root": j.get("root") or root, "queue": j.get("queue") or EPHEMERAL_QUEUE, "project": pid, "name": j["id"],
             "rc": "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1),
@@ -2147,6 +2206,7 @@ def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
         "started_at": rec.get("started_at") or rec.get("first_seen"),
         "down_at": rec.get("down_at") or rec.get("last_seen"),
         "released": released,
+        "releasing": rec.get("state") == "releasing",
         "release_reason": rec.get("release_reason") if released else None,
         "error": None if released else (rec.get("down_reason") or "临时主机已离线"),
         "lost_jobs": [] if released else list(rec.get("lost_jobs") or []),
@@ -2226,6 +2286,7 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
                 shared_host=sh_host, shared_gpu=sh_gpu,
             )
             running_rows.append({
+                **({"attempt_id": j["attempt_id"]} if DB.row_attempt_id(j) else {}),
                 "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
                 "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
                 "stop": None, "cmd": None, "est": None, "acct": None, "log": None,
@@ -2239,6 +2300,7 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
                 **({"prog": {k: v for k, v in pj.items() if k != "id"}} if pj else {}),
             })
             plan_jobs.append({
+                **({"attempt_id": j["attempt_id"]} if DB.row_attempt_id(j) else {}),
                 "name": j["id"], "t0": round(j.get("start_ts") or rec["last_seen"]),
                 "t1": round(eta_ts), "gpus": list(j.get("gpus") or []), "run": True,
             })
@@ -2323,7 +2385,7 @@ def overview_hosts(
         if rec["state"] != "online":
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
-            if t - down_t < limit:
+            if rec["state"] == "releasing" or t - down_t < limit:
                 pick_color(colors, pid, active=O._active_color_list(colors, active_ids, exclude=pid))
                 ended.append(dict(_ended_entry(rec, proj_ids)))
             continue
@@ -2350,6 +2412,7 @@ def overview_hosts(
                 "spec": rec_spec(rec),
                 "cu_rate": rec.get("cu_rate"),
                 "released": False,
+                "releasing": False,
                 "release_reason": None,
                 "grace_until": rec.get("grace_until"),
                 "phase": eff_phase,
@@ -2374,7 +2437,7 @@ def overview_hosts(
             "project": pid, "instance_id": rec["instance_id"],
             "started_at": started_at, "ttl_end": ttl_end(started_at),
             "accel": rec.get("accel"), "spec": rec_spec(rec), "cu_rate": rec.get("cu_rate"),
-            "released": False, "release_reason": None,
+            "released": False, "releasing": False, "release_reason": None,
             "grace_until": rec.get("grace_until"),
             "phase": eff_phase,
             "want_stop": want_stop,
@@ -2408,7 +2471,7 @@ def project_hosts(pid: str, t: float | None = None, hide_s: float = 24 * 3600) -
             out.append(rec)
         else:
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
-            if t - down_t <= hide_s:
+            if rec["state"] == "releasing" or t - down_t <= hide_s:
                 out.append(rec)
     return out
 
@@ -2444,6 +2507,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "t": rec["last_seen"],
         "ephemeral": True,
         "online": online,
+        "releasing": rec["state"] == "releasing",
         "released": released,
         "release_reason": release_reason,
         "grace_until": rec.get("grace_until") if online else None,
@@ -3595,8 +3659,8 @@ def cleanup(
                     raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             elif who_role != "admin":
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
-            if rec.get("state") == "online":
-                raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
+            if rec.get("state") in ("online", "releasing"):
+                raise EphemeralError(409, f"临时主机 {hid} 当前仍在线或释卡未确认，请先停止或等待释放后再清理")
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
             _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(hid)
@@ -3630,7 +3694,7 @@ def cleanup(
             elif who_role != "admin":
                 continue
             rhid = rec["host_id"]
-            if rec.get("state") == "online":
+            if rec.get("state") in ("online", "releasing"):
                 skipped_online.append(rhid)
                 continue
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
@@ -3797,7 +3861,7 @@ def _drive_remotes(exe: str, *, env: dict[str, str] | None = None) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     try:
-        proc = subprocess.run([exe, "listremotes", "--long"], capture_output=True, text=True, timeout=RCLONE_TIMEOUT_S, env=env)
+        proc = CC.run([exe, "listremotes", "--long"], timeout=RCLONE_TIMEOUT_S, env=env)
     except (OSError, subprocess.SubprocessError):
         proc = None
     if proc is not None and proc.returncode == 0:
@@ -3945,72 +4009,11 @@ def _run_rclone_lsjson(
     """执行单次 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <target>`，流式读取 stdout 并在超出
     max_out_bytes 或 timeout 时立即 kill 子进程，防止超大盘打爆客户端内存；返回 (条目列表, 失败原因)。"""
     argv = [exe, "lsjson", "-R", "--fast-list", "--no-modtime", "--no-mimetype", target]
+    raw, err = CC.lsjson(argv, env, timeout, max_out_bytes)
+    if err:
+        return None, err
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-    except (OSError, subprocess.SubprocessError):
-        return None, "exec_error"
-    timed_out = False
-    too_large = False
-
-    def _on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        try:
-            proc.kill()
-        except OSError:
-            pass
-
-    timer = threading.Timer(timeout, _on_timeout)
-    timer.daemon = True
-    timer.start()
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_out_bytes:
-                too_large = True
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                break
-            chunks.append(chunk)
-    except OSError:
-        if not timed_out and not too_large:
-            return None, "exec_error"
-    finally:
-        timer.cancel()
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.SubprocessError:
-                pass
-        except subprocess.SubprocessError:
-            pass
-    if timed_out:
-        return None, "timeout"
-    if too_large:
-        return None, "too_large"
-    if proc.returncode != 0:
-        return None, "rc"
-    try:
-        data = json.loads(b"".join(chunks).decode("utf-8"))
+        data = json.loads(raw)
     except (UnicodeDecodeError, ValueError):
         return None, "json_error"
     if not isinstance(data, list):
@@ -4083,7 +4086,7 @@ def read_drive_quota(
             return None
         remote = names[0]
     try:
-        proc = subprocess.run([exe, "about", f"{remote}:", "--json"], capture_output=True, text=True, timeout=RCLONE_TIMEOUT_S, env=proc_env)
+        proc = CC.run([exe, "about", f"{remote}:", "--json"], timeout=RCLONE_TIMEOUT_S, env=proc_env)
         raw = json.loads(proc.stdout) if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         raw = None
@@ -4178,13 +4181,13 @@ def drive_cleanup_cli(
             print(f"[labmon] 发现的 Drive 远端名不合法：{remote!r}", file=sys.stderr)
             return 2
     try:
-        proc = subprocess.run([exe, "cleanup", f"{remote}:"], capture_output=True, text=True, timeout=timeout, env=proc_env)
+        proc = CC.run([exe, "cleanup", f"{remote}:"], timeout=timeout, env=proc_env)
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"[labmon] 执行 `rclone cleanup {remote}:` 失败：{e}", file=sys.stderr)
+        print(f"[labmon] 执行 `rclone cleanup {remote}:` 失败：{CC.diagnostic(str(e))}", file=sys.stderr)
         return 3
     if proc.returncode != 0:
-        detail = _ANSI_RE.sub("", "\n".join(x for x in (proc.stderr, proc.stdout) if x)).strip()
-        print(f"[labmon] `rclone cleanup {remote}:` 失败（退出码 {proc.returncode}）：{detail[:300] or '无输出'}", file=sys.stderr)
+        detail = CC.diagnostic(proc.stderr or proc.stdout or "")
+        print(f"[labmon] `rclone cleanup {remote}:` 失败（退出码 {proc.returncode}）：{detail}", file=sys.stderr)
         return 3
     print(f"[labmon] 已清空 Google Drive 回收站（远端 {remote}:），正在同步最新额度…")
     return sync_colab_usage(colab_bin=colab_bin, drive_remote=remote)
@@ -4249,9 +4252,9 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
     try:
-        proc = subprocess.run([exe, "usage"], capture_output=True, text=True, timeout=30)
+        proc = CC.run([exe, "usage"], timeout=30)
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"[labmon] 执行 `{exe} usage` 失败：{e}", file=sys.stderr)
+        print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e))}", file=sys.stderr)
         return 3
     combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
     clean_out = _ANSI_RE.sub("", combined).strip()
@@ -4262,10 +4265,8 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
                 "请先在本机终端执行 `colab login` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
                 file=sys.stderr,
             )
-            if clean_out:
-                print(f"[labmon] 原始输出：{clean_out[:300]}", file=sys.stderr)
             return 3
-        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{clean_out[:300] or '无输出'}", file=sys.stderr)
+        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{CC.diagnostic(clean_out)}", file=sys.stderr)
         return 3
     parsed = parse_colab_usage(clean_out)
     if not parsed:
@@ -4276,16 +4277,15 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
             )
             return 3
         print(
-            "[labmon] 无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。\n"
-            f"[labmon] 原始输出：{clean_out[:300] or '（空）'}",
+            "[labmon] 无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。",
             file=sys.stderr,
         )
         return 3
     if "rate" not in parsed:
-        excerpt = " | ".join(line.strip() for line in clean_out.splitlines() if line.strip())[:240]
+        balance = f" Current balance: {parsed['balance']:.2f} CU" if "balance" in parsed else ""
         print(
             "[labmon] 提示：未从 `colab usage` 输出中解析到消耗速率（CU/hr）；"
-            f"若当前无活跃实例可忽略，否则请检查输出：{excerpt or '（空）'}",
+            "若当前无活跃实例可忽略，否则请在本机核对命令输出。" + balance,
             file=sys.stderr,
         )
     payload = dict(parsed)

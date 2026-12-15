@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from . import caps as CP
 from . import deploy as DP
@@ -31,7 +31,7 @@ from .worker.common import DEPS_ANY_CAP
 from .worker.pure import DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
 
 _JobKey = tuple[str, str]
-_JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing"]
+_JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing", "unknown"]
 _UsageRow = tuple[str, DB.JsonRow]
 _Alerts = dict[str, str]
 
@@ -67,6 +67,7 @@ class _NamedJob(_WatchedJob):
 
 
 class WatchState(TypedDict):
+    attempt_id: NotRequired[dict[str, str]]
     t0: float
     live: list[str]
     live_g: dict[str, float]
@@ -94,6 +95,7 @@ class _LiveWorker(TypedDict):
 
 
 class _Dependency(TypedDict):
+    attempt_id: NotRequired[str]
     st: Literal["pending", "done", "failed"]
     host: str
     home: tuple[str, str]
@@ -539,7 +541,14 @@ def _fresh_live(snap: DB.JsonRow | None, name: str) -> bool:
     if snap.get("lan"):
         return False
     stale = {ln["id"] for ln in snap.get("lanes", []) if ln.get("stale")}
-    return not any(j["lane"] in stale for j in snap.get("jobs", []) if j["id"] == name and j["status"] in ("running", "queued"))
+    return not any(j.get("lane") in stale for j in snap.get("jobs", []) if j["id"] == name and j["status"] in _PENDING)
+
+
+_PENDING = ("running", "queued", "allocating", "assigning", "pending", "provisioning", "starting")
+
+
+def _attempt_matches(row: DB.JsonRow, aid: str | None) -> bool:
+    return not aid or DB.row_attempt_id(row) == aid
 
 
 def _job_state_core(
@@ -547,6 +556,7 @@ def _job_state_core(
     name: str,
     rows: list[_UsageRow],
     *,
+    attempt_id: str | None = None,
     lanes: dict[str, DB.JsonRow] | None = None,
     labels: dict[str, str] | None = None,
 ) -> _JobCore:
@@ -556,10 +566,15 @@ def _job_state_core(
     lanes = lanes if lanes is not None else {ln["id"]: ln for ln in snap.get("lanes", [])}
     labels = labels if labels is not None else {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
     where = lambda ln: f"{labels.get(ln.get('host'), ln.get('host'))} {ln.get('label') or ln.get('id')}"
-    js = [j for j in snap.get("jobs", []) if j["id"] == name]
+    js = [j for j in snap.get("jobs", []) if j["id"] == name and _attempt_matches(j, attempt_id)]
+
+    def job_lane(j: DB.JsonRow) -> DB.JsonRow:
+        # 资源分配阶段可能还没有车道。
+        lid = j.get("lane") or ""
+        return lanes.get(lid, {"id": lid, "host": j.get("host")})
 
     def stuck(j: DB.JsonRow) -> tuple[str | None, bool]:
-        ln = lanes.get(j["lane"], {})
+        ln = job_lane(j)
         if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
@@ -584,51 +599,67 @@ def _job_state_core(
 
     run = next((j for j in js if j["status"] == "running"), None)
     if run:
-        ln = lanes.get(run["lane"], {"id": run["lane"]})
+        ln = job_lane(run)
         hid = run.get("host") or ln.get("host")
         return {
             "st": "running", "host": hid, "t1": None, "eta": run.get("eta_ts"),
             "job": run, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
+        }
+    uncertain = next((j for j in js if j["status"] in _PENDING[2:]), None)
+    if uncertain:
+        ln = job_lane(uncertain)
+        return {
+            "st": "queued",
+            "host": uncertain.get("host") or ln.get("host"), "t1": None, "eta": None,
+            "job": uncertain, "lane": ln, "row": None, "blocked_why": None, "returned": False,
         }
     queued = [j for j in js if j["status"] == "queued"]
     if queued:
         j = next((x for x in queued if stuck(x)[0] is None), None)
         if j is None:
             why, ret = stuck(queued[0])
-            ln = lanes.get(queued[0]["lane"], {"id": queued[0]["lane"]})
+            ln = job_lane(queued[0])
             return {
                 "st": "blocked", "host": ln.get("host"), "t1": None, "eta": None,
                 "job": queued[0], "lane": ln, "row": None, "blocked_why": why, "returned": ret,
             }
-        ln = lanes.get(j["lane"], {"id": j["lane"]})
+        ln = job_lane(j)
         return {
             "st": "queued", "host": ln.get("host"), "t1": None, "eta": j.get("eta_ts"),
             "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
         }
+    unknown = next((j for j in js if j["status"] == "unknown"), None)
+    if unknown:
+        return {
+            "st": "unknown", "host": unknown.get("host"), "t1": None, "eta": None,
+            "job": unknown, "lane": None, "row": None, "blocked_why": None, "returned": False,
+        }
     # 排除从 usage 表回填仅供时间线展示的临时主机历史 done 行（from_usage，#816），
     # 避免旧实例成功记录抢先覆盖后续实例重跑失败的最新 usage 终态（交由下方 rows 按最新时刻判定）
     ends = [j for j in js if j["status"] in ("done", "failed") and not j.get("from_usage")]
-    if ends:
-        j = max(ends, key=lambda x: x.get("end_ts") or 0)
-        ln = lanes.get(j["lane"], {"id": j["lane"]})
+    rs = ((h, r) for h, r in rows if r.get("st") in ("done", "failed", "unknown") and _attempt_matches(r, attempt_id))
+    latest = max(rs, key=lambda x: x[1].get("t") or 0, default=None)
+    end = max(ends, key=lambda x: x.get("end_ts") or 0, default=None)
+    if end and not (latest and latest[1]["st"] == "unknown" and (latest[1].get("t") or 0) >= (end.get("end_ts") or 0)):
+        j = end
+        ln = job_lane(j)
         return {
             "st": j["status"], "host": j.get("host") or ln.get("host"), "t1": j.get("end_ts"), "eta": None,
             "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
         }
-    rs = [(h, r) for h, r in rows if r.get("st") in ("done", "failed")]
-    if rs:
-        h, r = max(rs, key=lambda x: x[1].get("t") or 0)
+    if latest:
+        h, r = latest
         return {
             "st": r["st"], "host": h, "t1": r.get("t"), "eta": None,
             "job": None, "lane": None, "row": (h, r), "blocked_why": None, "returned": False,
         }
     return {
-        "st": "missing", "host": None, "t1": None, "eta": None,
+        "st": "unknown" if attempt_id else "missing", "host": None, "t1": None, "eta": None,
         "job": None, "lane": None, "row": None, "blocked_why": None, "returned": False,
     }
 
 
-def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow]) -> JobState:
+def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow], *, attempt_id: str | None = None) -> JobState:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
     这个项目这个任务的行 [(主机, 行)]（SQLite usage 表，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
     - running / queued：快照 jobs[] 里还会跑的（几条车道都有同名的：在跑的优先，再取排队里不卡住的；与 worker 的依赖判定“还会跑的盖过以前的结果”一致）；
@@ -640,8 +671,10 @@ def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow]) -> JobS
     lanes = {ln["id"]: ln for ln in snap.get("lanes", [])}
     labels = {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
     where = lambda ln: f"{labels.get(ln.get('host'), ln.get('host'))} {ln.get('label') or ln.get('id')}"
-    core = _job_state_core(snap, name, rows, lanes=lanes, labels=labels)
+    core = _job_state_core(snap, name, rows, attempt_id=attempt_id, lanes=lanes, labels=labels)
     st = core["st"]
+    if st == "unknown":
+        return {"st": st, "text": "本次任务结果尚未确认，继续等待"}
     if st == "running":
         run, ln = core["job"], core["lane"]
         if TYPE_CHECKING:
@@ -658,7 +691,9 @@ def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow]) -> JobS
         j, ln = core["job"], core["lane"]
         if TYPE_CHECKING:
             assert j is not None and ln is not None
-        head = next((x for x in snap.get("jobs", []) if x["lane"] == j["lane"] and x["status"] == "queued"), None) is j
+        if j["status"] != "queued" or not j.get("lane"):
+            return {"st": st, "text": "正在分配运行资源"}
+        head = next((x for x in snap.get("jobs", []) if x.get("lane") == j["lane"] and x["status"] == "queued"), None) is j
         why = f"（{ln['waiting']}）" if head and ln.get("waiting") else ""
         start = f"，预计 {fmt_time(j['plan_start_ts'])} 开始" if j.get("plan_start_ts") else ""
         return {"st": "queued", "text": f"在 {where(ln)} 排队{start}{why}"}
@@ -880,21 +915,25 @@ def _baseline_jobs(
             if st == "missing":
                 continue
             hid = str(core["host"]) if core.get("host") else ""
-            if st in ("running", "queued", "blocked"):
+            source = core["job"] or (core["row"][1] if core["row"] else {})
+            aid = DB.row_attempt_id(source)
+            if st in ("running", "queued", "blocked", "unknown"):
                 if core.get("returned") or (hid and hid in ret_ids):
                     continue
                 # 若该主机已有比项目快照更新的新鲜 status 且 todo 已无此任务，且 SQLite usage 已落终态，采用最新终态防滞留
                 fw = fresh_worker_todos.get(hid)
-                if fw is not None and psnap_gen > 0 and fw[0] > psnap_gen and (pid, nm) not in fw[1]:
+                if st != "unknown" and fw is not None and psnap_gen > 0 and fw[0] > psnap_gen and (pid, nm) not in fw[1]:
                     # 项目快照 generated 为整轮采集结束时刻，容差 -60s（含边界 >=）：允许稍早落盘的终态覆盖陈旧快照 pending 防滞留
-                    done_rows = [(rh, r) for rh, r in rlist if r.get("st") in ("done", "failed") and terminal_supersedes(r.get("t"), psnap_gen, -60.0, inclusive=True)]
-                    if done_rows:
-                        rh, rr = max(done_rows, key=lambda x: x[1].get("t") or 0)
+                    latest = _job_state_core(None, nm, rlist, attempt_id=aid)
+                    if latest["st"] in ("done", "failed") and latest["row"] and terminal_supersedes(latest["t1"], psnap_gen, -60.0, inclusive=True):
+                        rh, rr = latest["row"]
                         jobs_out[(pid, nm)] = {
                             "st": rr["st"], "host": rh, "home": _dep_home_of(homes, rh),
                             "t1": float(rr["t"]) if rr.get("t") is not None else None,
                             "eta": None, "held": None, "st_t": None, "from_snap": True,
                         }
+                        if aid:
+                            jobs_out[(pid, nm)]["attempt_id"] = aid
                         continue
                 eta_v = core.get("eta")
                 pj = prog.get((pid, nm))
@@ -917,6 +956,8 @@ def _baseline_jobs(
                     "t1": t1_norm,
                     "eta": None, "held": None, "st_t": None, "from_snap": core["job"] is not None,
                 }
+            if aid:
+                jobs_out[(pid, nm)]["attempt_id"] = aid
     return jobs_out
 
 
@@ -936,8 +977,7 @@ def _overlay_ephemeral(
         if not pid or (proj_filter is not None and pid not in proj_filter):
             continue
         hid = str(rec["host_id"])
-        if EP._is_agent_rec(rec) and hid in live_worker:
-            continue
+        has_worker = EP._is_agent_rec(rec) and hid in live_worker
         is_online = rec.get("state") == "online"
         phase = EP.effective_phase(rec.get("phase"), online=is_online, grace_until=rec.get("grace_until"))
         last_seen = float(rec.get("last_seen") or 0.0)
@@ -948,9 +988,12 @@ def _overlay_ephemeral(
             jst = j.get("status")
             k = (pid, jid)
             cur = jobs_out.get(k)
-            if is_online and jst in ("running", "queued"):
+            aid = DB.row_attempt_id(j)
+            if has_worker and not (aid and (jst in _PENDING or jst == "unknown")):
+                continue
+            if (is_online and jst in _PENDING) or jst == "unknown":
                 # 临时实例心跳 last_seen 与看板终态之间留 5s 容差，吸收心跳上报与终态落盘秒级抖动
-                if cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
+                if not aid and jst != "unknown" and cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
                     continue
                 eta_v = None
                 if jst == "running":
@@ -967,7 +1010,7 @@ def _overlay_ephemeral(
             elif jst in ("done", "failed"):
                 t1_v = j.get("end_ts") or rec.get("down_at") or last_seen
                 t1_f = float(t1_v) if isinstance(t1_v, (int, float)) else None
-                if cur and cur["st"] == "pending" and cur.get("host") != hid:
+                if cur and cur["st"] == "pending" and (cur.get("host") != hid or not _attempt_matches(j, cur.get("attempt_id"))):
                     continue
                 if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cast(float, cur["t1"]) >= t1_f:
                     continue
@@ -975,6 +1018,10 @@ def _overlay_ephemeral(
                     "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
                 }
+            else:
+                continue
+            if aid:
+                jobs_out[k]["attempt_id"] = aid
 
 
 def _overlay_worker_todo(
@@ -1025,7 +1072,7 @@ def _overlay_worker_todo(
                         cur["eta"] = eta_v
                     continue
                 worker_pending[k] = cand_p
-                jobs_out[k] = {
+                dep: _Dependency = {
                     "st": "pending",
                     "host": hid,
                     "home": lw["home"],
@@ -1035,6 +1082,9 @@ def _overlay_worker_todo(
                     "st_t": st_t if is_stale else None,
                     "from_snap": True,
                 }
+                if cur and cur["st"] == "pending" and "attempt_id" in cur:
+                    dep["attempt_id"] = cur["attempt_id"]
+                jobs_out[k] = dep
 
     # 同一共享清单取最新鲜的、产出拓扑的那份（只列在跑无依赖单行的副本不占位吞掉别的副本的未认领行与依赖边），
     # 并剥离排在其前更“新鲜”副本已覆盖任务名的旧依赖
@@ -1131,11 +1181,13 @@ class JobWatch:
         self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, util.now()
         self.keys: list[_JobKey] = list(dict.fromkeys(job_key(n, self.pid) for n in names))
         self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
+        self.attempts: dict[_JobKey, str] = {}
         self.live_g: dict[_JobKey, float] = {}          # 最后一次见到它在跑或排队的那份快照的 generated
 
     def state(self) -> WatchState:
         """要交给客户端带回的内部状态（JSON）。"""
-        return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "live_g": {_k(k): g for k, g in sorted(self.live_g.items())}, "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
+        return {"attempt_id": {_k(k): aid for k, aid in self.attempts.items()},
+                "t0": self.t0, "live": sorted(_k(k) for k in self.live), "live_g": {_k(k): g for k, g in sorted(self.live_g.items())}, "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
                 "final": {_k(k): v for k, v in self.final.items()}, "voids0": None if self.voids0 is None else sorted(self.voids0),
                 "void_keys": sorted(self.void_keys)}
 
@@ -1144,6 +1196,7 @@ class JobWatch:
         if st:
             key = lambda s: cast(_JobKey, tuple(s.split("/", 1)))     # noqa: E731
             self.t0 = float(st.get("t0") or self.t0)
+            self.attempts = {key(s): v for s, v in (st.get("attempt_id") or {}).items() if isinstance(v, str) and v}
             self.live = {key(s) for s in st.get("live") or []}
             self.live_g = {key(s): float(g) for s, g in (st.get("live_g") or {}).items()}
             self.streak = {key(s): (v[0], set(v[1])) for s, v in (st.get("streak") or {}).items()}
@@ -1198,11 +1251,21 @@ class JobWatch:
             if gone:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
-            if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
+            js = [j for j in (snap or {}).get("jobs", []) if j["id"] == k[1] and not j.get("from_usage")]
+            active = [j for j in js if j["status"] in _PENDING or j["status"] == "unknown"]
+            current = max(active, key=lambda j: (j["status"] != "unknown", j["status"] == "running", bool(DB.row_attempt_id(j))), default=None)
+            if current and (aid := DB.row_attempt_id(current)):
+                self.attempts[k] = aid
+            aid = self.attempts.get(k)
+            if rows is None and not any(_attempt_matches(j, aid) for j in js):
                 needed_projs = {x[0] for x in self.keys if x not in self.final}
                 rows = DB.query_usage(projects=needed_projs, since_t=util.now() - USAGE_KEEP_S)
             seen_g = self.live_g.get(k, 0)
-            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g - LIVE_SLACK_S])
+            relevant = [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (aid or (r.get("t") or 0) > seen_g - LIVE_SLACK_S)]
+            st = cur[k] = job_state(snap, k[1], relevant, attempt_id=aid)
+            if st["st"] == "unknown":
+                self.streak.pop(k, None)
+                continue
             gen = (snap or {}).get("generated") or 0
             if st["st"] in ("running", "queued"):
                 self.live.add(k)

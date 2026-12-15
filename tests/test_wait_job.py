@@ -45,6 +45,13 @@ def psnap(jobs, lanes, gen=None, **kw):
 class JobStateTest(SmallTest):
     """job_state：按名字认快照里的任务（几条车道、几台主机都有同名的时还会跑的优先），不会再跑的认定，结果与位置一句话，快照里没有的看用量记录。"""
 
+    def test_unassigned_attempt_does_not_inherit_history(self):
+        snap = {"jobs": [dict(id="example", attempt_id="new", status="queued")]}
+        old = [("demo", dict(attempt_id="old", st="failed", s=1, t=2))]
+        self.assertEqual(W.job_state(snap, "example", old)["st"], "queued")
+        self.assertEqual(W.job_state(None, "example", old, attempt_id="new")["st"], "unknown")
+        self.assertEqual(W.job_state(None, "example", old, attempt_id="old")["st"], "failed")
+
     def test_states(self):
         lanes = [lane("a", "29"), lane("b", "27", dep="failed", waiting="等的 x 跑失败了"), lane("c", "27", returned=1793776000)]
         now = time.time()
@@ -115,6 +122,24 @@ class _Base:
 
 
 class JobWatchTest(_Base, MediumTest):
+    def test_attempt_survives_snapshot_gap_and_old_terminal(self):
+        t = time.time()
+        base = dict(p="p1", n="x", root="/example", queue="q", s=t - 20, t=t, st="done")
+        DB.keep_usage("example", [base, dict(base, s=t - 10, attempt_id="old", st="failed")], t=t, keep_s=None)
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        key = ("p1", "x")
+        for status in ("queued", "allocating", "running", "unknown"):
+            self.put([job("x", "a", status, attempt_id="new")])
+            self.assertFalse(w.check()[key]["final"])
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov).restore(json.loads(json.dumps(w.state())))
+        for i in range(3):
+            self.put([job("x", "a", "done", attempt_id="old")], gen=t + i)
+            self.assertEqual(w.check()[key]["st"], "unknown")
+        DB.keep_usage("example", [dict(base, s=t, t=t + 1, attempt_id="new")], t=t, keep_s=None)
+        self.put([])
+        result = w.check()[key]
+        self.assertEqual((result["st"], result["final"]), ("done", True))
+
     def test_seen_running_then_done_is_immediate(self):
         self.put([job("x", "a", "running")])
         w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)

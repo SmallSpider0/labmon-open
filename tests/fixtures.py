@@ -1169,3 +1169,22 @@ def rsa_decrypt(n: int, d: int, b64: str) -> str:
 
 
 KEY = make_key()
+
+
+def colab_kernel(argv, timeout, stdin_text=None):
+    """离线模拟同一会话的文件上传与短执行，释卡只调用合成模块。"""
+    root = Path(os.environ["LABMON_STATE"]) / "kernel"
+    root.mkdir(parents=True, exist_ok=True)
+    if "upload" in argv:
+        shutil.copyfile(argv[-2], root / Path(argv[-1]).name)
+        return 0, "", ""
+    source = stdin_text.replace("/content/.labmon_env_", str(root / ".labmon_env_"))
+    fake = root / "google" / "colab"
+    fake.mkdir(parents=True, exist_ok=True)
+    (fake.parent / "__init__.py").touch()
+    (fake / "__init__.py").touch()
+    (fake / "runtime.py").write_text("def unassign(): pass\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
+    env["PYTHONPATH"] = str(root)
+    r = subprocess.run([sys.executable, "-I", "-"], input=source, capture_output=True, text=True, timeout=timeout, env=env)
+    return r.returncode, r.stdout, r.stderr

@@ -156,11 +156,7 @@ class TestZipappBundle(LargeTest):
         t0 = time.monotonic()
         raw = W.worker_zipapp_bytes()
         dt = time.monotonic() - t0
-        # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py + ka.sh（ZIP_DEFLATED level=9），
-        # #958 打包期无损剥离注释与 docstring 后降至 ~309 KiB；合入 #920 P2a/P2b（#954）后 main 基线达 317.87 KiB（仅余 2.13 KiB），
-        # 合入 #920 P2c 双层混合流体推演后实测 ~330.7 KiB（阶段基线上调至 <= 360 KiB），仍严格保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 < 2 秒
-        self.assertLessEqual(len(raw), 360 * 1024, f"zipapp 剥离注释与 docstring 后仍超过 360 KiB：{len(raw)} 字节")
-        self.assertLess(len(raw), 512 * 1024, f"zipapp 过大：{len(raw)} 字节")
+        self.assertLessEqual(len(raw), 352_000, f"zipapp 超过硬上限：{len(raw)} 字节")
         self.assertLess(dt, 5.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
         t1 = time.monotonic()
@@ -264,7 +260,7 @@ class TestZipappBundleFullAudit(MediumTest):
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
-        self.assertLessEqual(len(raw_fs), 360 * 1024, f"zipapp 超 360 KiB：{len(raw_fs)}")
+        self.assertLessEqual(len(raw_fs), 352_000)
         self.assertLess(len(raw_fs), 512 * 1024)
         # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
         pkg_files = sorted(f"worker/{p.name}" for p in (W.HERE / "worker").glob("*.py") if p.is_file())
@@ -651,10 +647,6 @@ class TestColabLaunchWorkerCLI(LargeTest):
         self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def test_colab_launch_worker_ships_zipapp_and_verifies_online(self):
-        def _fake_kernel(argv, timeout, stdin_text=None):
-            r = subprocess.run([sys.executable, "-I", "-"], input=stdin_text, capture_output=True, text=True, timeout=timeout)
-            return r.returncode, r.stdout, r.stderr
-
         remote_dir = self.tmp / "remote-colab"
         jobs_f = self.tmp / "launch_jobs.txt"
         jobs_f.write_text(f"lj1 | {sys.executable} -c \"import time; time.sleep(0.15); print('lj1')\"  # gpus=0\n", encoding="utf-8")
@@ -679,7 +671,7 @@ class TestColabLaunchWorkerCLI(LargeTest):
                 "--interval", "1",
                 "--worker-tick", "0.3",
                 "--unassign",
-            ], runner=_fake_kernel)
+            ], runner=FX.colab_kernel)
         self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
         self.assertIn("已在看板上线", out_buf.getvalue())
         self.assertIn("容器本地盘", out_buf.getvalue())
@@ -1001,7 +993,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         # 模拟生命周期状态机已确认队列完成并允许释放，触发 _shutdown：
-        # 必须先非 closing 排空 135 条，再发 closing=True 吊销令牌并 unassign
+        # 必须先非 closing 排空 135 条，再发 closing=True，确认 unassign 后吊销令牌
         ag._want_unassign = True
         ag._shutdown(remote_stop=False)
         self.assertTrue(unassigned)
@@ -1071,10 +1063,6 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         seen_payloads: list[dict] = []
         orig_exec = CL.CR.exec_remote
 
-        def _fake_kernel(argv, timeout, stdin_text=None):
-            r = subprocess.run([sys.executable, "-I", "-"], input=stdin_text, capture_output=True, text=True, timeout=timeout)
-            return r.returncode, r.stdout, r.stderr
-
         def _spy_exec(run, exe, fn_name, payload, **kw):
             if fn_name == "launch_detached":
                 seen_payloads.append(dict(payload))
@@ -1108,7 +1096,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
                 "--interval", "1",
                 "--worker-tick", "0.3",
                 "--unassign",
-            ], runner=_fake_kernel)
+            ], runner=FX.colab_kernel)
         self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
         self.assertIn("已在看板上线", out_buf.getvalue())
         self.assertTrue(seen_payloads)
@@ -1132,10 +1120,6 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         seen_payloads: list[dict] = []
         orig_exec = CL.CR.exec_remote
-
-        def _fake_kernel(argv, timeout, stdin_text=None):
-            r = subprocess.run([sys.executable, "-I", "-"], input=stdin_text, capture_output=True, text=True, timeout=timeout)
-            return r.returncode, r.stdout, r.stderr
 
         def _spy_exec(run, exe, fn_name, payload, **kw):
             if fn_name == "launch_detached":
@@ -1167,7 +1151,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
                 "--interval", "1",
                 "--worker-tick", "0.3",
                 "--unassign",
-            ], runner=_fake_kernel)
+            ], runner=FX.colab_kernel)
         self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
         self.assertIn("已在看板上线", out_buf.getvalue())
         self.assertIn("长期令牌未离开本机", out_buf.getvalue())

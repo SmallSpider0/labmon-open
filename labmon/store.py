@@ -2788,6 +2788,12 @@ def has_usage(hid: str) -> bool:
     return row is not None
 
 
+def row_attempt_id(row: Mapping[str, Any]) -> str | None:
+    """任务尝试标识保存在 usage.payload，旧库与常驻机允许缺省。"""
+    value = row.get("attempt_id")
+    return value if isinstance(value, str) and value else None
+
+
 def query_usage(
     *,
     host: str | None = None,
@@ -2803,6 +2809,7 @@ def query_usage(
     ephemeral_queue: str = "ephemeral",
     name: str | None = None,
     timeout_inst: str | None = None,
+    attempt_id: str | None = None,
     require_root: bool = False,
     require_wait: bool = False,
     st_in: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -2882,6 +2889,8 @@ def query_usage(
         except ValueError:
             continue
         if isinstance(r, dict):
+            if attempt_id and row_attempt_id(r) != attempt_id:
+                continue
             if ephemeral_only and queue is None:
                 if r.get("queue") != ephemeral_queue and not r.get("eph"):
                     continue

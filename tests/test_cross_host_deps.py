@@ -43,6 +43,24 @@ T0 = 1_760_000_000.0
 class DepsBoardPureTest(SmallTest):
     """纯函数 parse_deps_board 与 merge_dep_state 协议阈值、合并与陈旧 fail-closed 语义。"""
 
+    def test_attempt_pending_and_unknown_block_afterany(self):
+        from labmon.worker.deps import DepsMixin
+
+        k = ("demo", "job")
+        item = dict(st="pending", host="example", attempt_id="new")
+        raw = WP.encode_deps_board({k: item}, [], T0)
+        board = WP.parse_deps_board(raw, T0)
+        self.assertEqual(board["jobs"][k]["attempt_id"], "new")
+        idx = WP.merge_dep_state(None, None, None, [k], [], [], board_jobs=board["jobs"], board_t=T0, local_ts={k: T0+1})
+        self.assertEqual(idx[k], "pending")
+        worker = DepsMixin()
+        worker.hist_since = lambda _: (None, 1)
+        worker.hist = [dict(project="demo", name="job", t1=T0, rc="unknown")]
+        last = worker.hist_last()
+        worker.host, worker.marks = "local", {}
+        worker.dep_idx, _, _ = worker._merge_board_deps({k: last[k][0]}, last, {}, [], WP.parse_deps_board(None, T0), [], set(), T0)
+        self.assertFalse(worker.dep_met((*k, True)))
+
     def test_parse_deps_board_fresh_stale_and_expired(self):
         raw = {
             "v": 1,
@@ -190,6 +208,8 @@ class BoardDepsHelpersTest(SmallTest):
             "hosts": [{"id": "srv-a"}, {"id": "srv-ret"}],
             "lanes": [{"id": "l1", "host": "srv-a"}, {"id": "l2", "host": "srv-ret", "returned": True}],
             "jobs": [
+                {"id": "retry", "lane": "l1", "status": "queued", "attempt_id": "new"},
+                {"id": "uncertain", "lane": "l1", "status": "queued"},
                 {"id": "j_hit", "lane": "l1", "status": "queued"},
                 {"id": "j_miss", "lane": "l1", "status": "queued"},
                 {"id": "j_ret", "lane": "l2", "status": "queued"},
@@ -198,6 +218,8 @@ class BoardDepsHelpersTest(SmallTest):
         }
         usage = {
             "pa": {
+                "retry": [("srv-a", {"st": "done", "t": T0, "attempt_id": "old"})],
+                "uncertain": [("srv-a", {"st": "failed", "t": T0}), ("srv-a", {"st": "unknown", "t": T0 + 1})],
                 "j_hit": [("srv-a", {"st": "done", "t": T0 - 60.0})],
                 "j_miss": [("srv-a", {"st": "done", "t": T0 - 61.0})],
             }
@@ -209,6 +231,8 @@ class BoardDepsHelpersTest(SmallTest):
                 {"pa"}, usage, {}, {"srv-a": (T0 + 5.0, set())}, [], {}, set(),
                 {"srv-a": ("host", "srv-a")}, {"srv-a": 30.0}, set(),
             )
+        for name in ("retry", "uncertain"):
+            self.assertEqual(out[("pa", name)]["st"], "pending")
         self.assertEqual(out[("pa", "j_hit")]["st"], "done")
         self.assertEqual(out[("pa", "j_miss")]["st"], "pending")
         self.assertNotIn(("pa", "j_ret"), out)

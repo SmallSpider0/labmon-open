@@ -1532,7 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(415, {"error": f"不支持的 Content-Encoding：{enc}"})
                     return False
             try:
-                return AG.auth(self.headers)
+                return AG.auth(self.headers, sync_only=path == "/api/agent/sync")
             except U.Denied as x:
                 self._json(x.code, {"error": x.msg})
                 return False

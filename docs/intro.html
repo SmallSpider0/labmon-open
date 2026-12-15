@@ -1859,7 +1859,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">临时实例用你的个人额度，不占实验室份额。默认用 <code>labmon colab launch worker</code> 启动队列，由临时 Agent 主动连接看板。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并经客户端直连看板，支持完整 queue 命令、失败保修与秒级远程停机；备用通道为 attach 每 30 秒主动上报与纯内网本机 colab relay；产物存 Google Drive，看板负责失联结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并经客户端直连看板，支持完整 queue 命令、失败保修与远程停机确认；备用通道为 attach 每 30 秒主动上报与纯内网本机 colab relay；产物存 Google Drive，看板负责失联结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1868,7 +1868,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="32" y="42">主力：launch worker</text>
           <text class="s" x="32" y="62">轻量 zipapp · 统一 labmon/worker/</text>
           <text class="s" x="32" y="80">支持完整 queue * / par= / 跨机依赖</text>
-          <text class="s" x="32" y="98">失败保修 · 远程秒级停机 unassign</text>
+          <text class="s" x="32" y="98">失败保修 · 停机后确认释放</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
           <text class="t" x="32" y="142">备用：attach / 内网 relay</text>
@@ -1886,7 +1886,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="330" y="124">· 失联时在跑任务记失败</text>
           <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
           <text class="s" x="330" y="164">· 按 CU 费率提醒空转</text>
-          <text class="s" x="330" y="184">· 网页停止并释放实例</text>
+          <text class="s" x="330" y="184">· 网页停止后核对释卡</text>
           <text class="s" x="330" y="204">· 汇总近期个人用量</text>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
@@ -1916,7 +1916,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
         <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
         <li>默认 180 秒收不到状态上报会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
-        <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。</li>
+        <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>

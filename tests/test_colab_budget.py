@@ -346,6 +346,10 @@ class CuLedgerTest(MediumTest):
 class DriveQuotaTest(MediumTest):
     """#700/#712：本机 rclone 只打桩（绝不连真 Drive），覆盖 trashed 键名、rclone-gdrive.env、方案 D 门控扫描、脱敏聚合、超时/规模降级与服务端走势点。"""
 
+    def setUp(self):
+        self.enterContext(mock.patch.object(EP.CC, "_system_proxy", return_value={}))
+        self.enterContext(mock.patch.object(EP.CC, "MIN_INTERVAL", 0))
+
     def _run(self, remotes: str, about: dict | None, lsjson=None, *, labmon_lsjson=None):
         calls: list = []
         envs: list = []
@@ -359,6 +363,7 @@ class DriveQuotaTest(MediumTest):
                 self._block = block_until_kill
                 self._buf = io.BytesIO(payload or b"")
                 self.stdout = self
+                self.stderr = io.BytesIO()
 
             def read(self, n: int = -1) -> bytes:
                 if self._block:
@@ -829,7 +834,8 @@ class DriveQuotaTest(MediumTest):
                 mock.patch.object(EP, "sync_colab_usage") as sync_m, \
                 redirect_stderr(io.StringIO()) as err:
             self.assertEqual(CLI.cmd_colab(["drive-cleanup", "--drive-remote", "gdrive:"]), 3)
-            self.assertIn("failed to cleanup", err.getvalue())
+            self.assertIn("调用失败", err.getvalue())
+            self.assertNotIn("failed to cleanup", err.getvalue())
             sync_m.assert_not_called()
 
 

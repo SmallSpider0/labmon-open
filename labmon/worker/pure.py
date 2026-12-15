@@ -1158,6 +1158,11 @@ def normalize_hold(name, h):
     return dict(h, ngpu=0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
 
 
+def usage_unknown(row):
+    """明确未知的运行结果不能作为 afterany 的结束证据。"""
+    return any(row.get(k) == "unknown" for k in ("st", "status", "rc"))
+
+
 def job_key(name, project):
     """任务名（可带 项目/ 前缀）→ (项目, 任务)；不带前缀的是 project。
     清单 after= / afterany=（dep_keys）与看板 labmon wait --job 共用。"""
@@ -1818,6 +1823,8 @@ def encode_deps_board(jobs, lanes, t, *, skew_s=0, ref_keys=(), refresh_bucket=N
     for (pid, nm), item in sorted(chosen, key=lambda kv: kv[0]):
         st = item["st"]
         entry = {"s": DEPS_BOARD_ST_ENCODE[st], "h": _ne_str(item.get("host"), "")}
+        if _ne_str(item.get("attempt_id")):
+            entry["attempt_id"] = item["attempt_id"]
         if st == "pending":
             sel_pend.add((pid, nm))
             eta, held, st_t = _num(item.get("eta")), _ne_str(item.get("held")), _num(item.get("st_t"))
@@ -1879,6 +1886,7 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=DEP_ST
                 jobs_out[(proj, nm)] = {
                     "st": st,
                     "host": _ne_str(item.get("h"), ""),
+                    **({"attempt_id": item["attempt_id"]} if _ne_str(item.get("attempt_id")) else {}),
                     "t1": _num(item.get("t1")),
                     "eta": _num(item.get("e")),
                     "held": _ne_str(item.get("held")),
@@ -2142,7 +2150,7 @@ def merge_dep_state(
         cur = idx.get(k)
         if bst == "pending":
             # 看板已按目标机时钟换算 board_t，容差 0s：本机终态严格晚于 board_t 时不被旧外部 pending 覆盖
-            if cur in ("done", "failed") and bt > 0.0 and terminal_supersedes(lts.get(k), bt, 0.0):
+            if not bj.get("attempt_id") and cur in ("done", "failed") and bt > 0.0 and terminal_supersedes(lts.get(k), bt, 0.0):
                 continue
             _set_from_board(k, "pending")
             continue
