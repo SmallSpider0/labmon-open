@@ -872,6 +872,69 @@ class SeqlockAndManifestTest(SmallTest):
             manifest_patches = [req for req in state.requests if req[0] == "PATCH" and m_id in req[1]]
             self.assertEqual(manifest_patches, [])
 
+    def test_r1_p1_seq_and_small_meta_copied_not_hardlinked(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_seq_copy"
+        with tempfile.TemporaryDirectory() as td:
+            ck = Path(td) / "ck"
+            self._write_slot(ck / "s0", weight=b"WEIGHT_V2", log=b"log2\n", seq=2, token="tok-seq2")
+            mutated = {"done": False}
+
+            def _overwrite_src_mid_upload(m: str, u: str, _h: Dict[str, str], _b: bytes) -> None:
+                # 快照已构建完成正准备上传首个文件时，模拟训练脚本原地覆写源 .seq 为奇数 3 及 meta 为 3
+                if not mutated["done"] and m == "POST" and "/upload/drive/v3/files" in u:
+                    mutated["done"] = True
+                    with open(ck / "s0" / ".seq", "w", encoding="utf-8") as fh:
+                        fh.write("3\n")
+                    with open(ck / "s0" / "ckpt_meta.json", "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"seq": 3, "ckpt_size": 9, "log_size": 5}))
+                return None
+
+            state.faults.append(_overwrite_src_mid_upload)
+            r = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r["marker"], "CKPT_SYNC_OK")
+            self.assertTrue(mutated["done"])
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(ck_remote), use_cache=False)["id"]  # type: ignore[index]
+            m_doc = json.loads(state.items[state.children_named(dest_id, CDS.MANIFEST_NAME)[0]["id"]]["data"].decode("utf-8"))
+            seq_id = m_doc["files"]["s0/.seq"]["id"]
+            meta_id = m_doc["files"]["s0/ckpt_meta.json"]["id"]
+            self.assertEqual(state.items[seq_id]["data"].decode("utf-8").strip(), "2")
+            self.assertEqual(json.loads(state.items[meta_id]["data"].decode("utf-8"))["seq"], 2)
+
+    def test_r1_p2_push_out_when_out_dir_is_base_or_ancestor(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "workspace"
+            sub = parent / "sub"
+            sub.mkdir(parents=True)
+            (parent / "top.txt").write_text("top", encoding="utf-8")
+            (sub / "res.txt").write_text("sub", encoding="utf-8")
+
+            # 1) --out-dir == --base-dir 不得递归复制暂存目录
+            r1 = CDS.action_push_out(cli, {
+                "dest_remote_spec": "pool/users/alice/projects/p1/runs/same_dir",
+                "base_dir": str(sub), "out_dir": str(sub), "run_id": "inst-1",
+            })
+            self.assertEqual(r1["marker"], "SYNC_OUT_OK")
+            d1 = cli.resolve_path(["pool", "users", "alice", "projects", "p1", "runs", "same_dir"], use_cache=False)["id"]  # type: ignore[index]
+            om1 = json.loads(state.items[state.children_named(d1, CDS.OUT_MANIFEST_NAME)[0]["id"]]["data"].decode("utf-8"))
+            self.assertEqual(sorted(om1["files"].keys()), ["output/res.txt"])
+
+            # 2) --out-dir 为 --base-dir 的祖先目录同样不递归复制暂存目录
+            r2 = CDS.action_push_out(cli, {
+                "dest_remote_spec": "pool/users/alice/projects/p1/runs/anc_dir",
+                "base_dir": str(sub), "out_dir": str(parent), "run_id": "inst-2",
+            })
+            self.assertEqual(r2["marker"], "SYNC_OUT_OK")
+            d2 = cli.resolve_path(["pool", "users", "alice", "projects", "p1", "runs", "anc_dir"], use_cache=False)["id"]  # type: ignore[index]
+            om2 = json.loads(state.items[state.children_named(d2, CDS.OUT_MANIFEST_NAME)[0]["id"]]["data"].decode("utf-8"))
+            self.assertEqual(sorted(om2["files"].keys()), ["output/sub/res.txt", "output/top.txt"])
+            for k in om2["files"]:
+                self.assertNotIn("labmon_drive_out_", k)
+                self.assertNotIn("._drive_out_stage_", k)
+
 
 class DriveAuthAndBudgetTest(SmallTest):
     """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""

@@ -26,6 +26,7 @@ import socket
 import ssl
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1374,10 +1375,27 @@ def _is_control_or_temp(name: str) -> bool:
     return name.endswith(".tmp") or name in (".purge_remote", ".prune_ckpt", SYNC_STATE_FILE)
 
 
-def _link_or_copy(sp: Path, dp: Path) -> None:
+_MUTABLE_SNAPSHOT_NAMES = frozenset({".seq", ".sync_token", ".complete", "ckpt_meta.json", "stage_state.json"})
+_MUTABLE_SNAPSHOT_EXTS = frozenset({".json", ".jsonl", ".txt", ".log", ".toml", ".yaml", ".yml", ".csv", ".tsv"})
+
+
+def _should_copy_snapshot(sp: Path) -> bool:
+    """原地可能被覆写的控制/元数据/日志文件及 <= 4 MiB 小文件一律独立复制，防硬链被后续写入篡改快照。"""
+    if sp.name in _MUTABLE_SNAPSHOT_NAMES or sp.suffix.lower() in _MUTABLE_SNAPSHOT_EXTS:
+        return True
+    try:
+        return sp.stat().st_size <= MULTIPART_MAX_BYTES
+    except OSError:
+        return True
+
+
+def _link_or_copy(sp: Path, dp: Path, *, copy_mutable: bool = False) -> None:
     dp.parent.mkdir(parents=True, exist_ok=True)
     if dp.exists():
         dp.unlink()
+    if copy_mutable and _should_copy_snapshot(sp):
+        shutil.copy2(sp, dp)
+        return
     try:
         os.link(sp, dp)
     except OSError:
@@ -1444,7 +1462,7 @@ def _snapshot_ckpt_dir(
         for fn in names_before:
             sp = d / fn
             if sp.is_file():
-                _link_or_copy(sp, dst_d / fn)
+                _link_or_copy(sp, dst_d / fn, copy_mutable=True)
         names_after = _list_slot_files(d)
         after = {fn: _stat_key(d / fn) for fn in names_after}
         has_seq_after, seq_after = _read_seq_file(d)
@@ -1835,7 +1853,7 @@ def _build_ckpt_snapshot(
                 for fn in files:
                     if _is_control_or_temp(fn):
                         continue
-                    _link_or_copy(d / fn, dst_d / fn)
+                    _link_or_copy(d / fn, dst_d / fn, copy_mutable=True)
         tok_key_after = _stat_key(tok_src)
         tok_after = tok_src.read_text(encoding="utf-8", errors="ignore").strip()[:128] if tok_src.is_file() else ""
         if tok_key_before != tok_key_after or tok_before != tok_after:
@@ -2052,6 +2070,8 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
     src = Path(cfg.get("ckpt_src_dir") or "/content/work/checkpoints")
     snap = Path(cfg.get("snap_dir") or f"{src}._snap_{uuid.uuid4().hex[:6]}")
+    if _path_under(src, snap):
+        raise DriveSyncError(f"快照暂存目录不能位于源断点目录内部：{snap}", kind="io")
     max_tries = int(cfg.get("seqlock_tries") or 10)
     retry_delay = float(cfg.get("seqlock_delay") or 0.5)
     run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
@@ -2193,7 +2213,8 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     dest_segs = enforce_user_fence(
         dest_remote_spec, pool_root=pool_root, user=user, write=True, allow_shared_write=allow_shared,
     )
-    stage = base_dir / f"._drive_out_stage_{uuid.uuid4().hex[:6]}"
+    # 临时暂存目录统一建在系统 /tmp 下（脱离 base_dir/out_dir 源树，防 --out-dir 指向 base_dir 或祖先时递归复制自身）
+    stage = Path(tempfile.mkdtemp(prefix="labmon_drive_out_"))
     # P0-1：上传前先固定当前断点快照 (last_gen, committed_token, observed_token)，防期间产生新断点时误把旧产物绑到新断点
     snap_gen, snap_committed_tok, snap_obs_tok = _read_ckpt_snapshot(ckpt_dir)
     write_sync_state(state_path, stage="pushing_out", run_id=run_id, final_ok=False, clock=client.clock)
@@ -2203,15 +2224,17 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         if explicit_log and not log_file.is_file():
             raise DriveSyncError(f"指定的作业日志文件不存在：{log_file}", kind="io")
 
-        stage.mkdir(parents=True, exist_ok=True)
         if log_file.is_file():
             shutil.copy2(log_file, stage / log_file.name)
         if out_dir.is_dir() and any(out_dir.iterdir()):
             def _copy_link(src_s: str, dst_s: str) -> str:
-                _link_or_copy(Path(src_s), Path(dst_s))
+                _link_or_copy(Path(src_s), Path(dst_s), copy_mutable=True)
                 return dst_s
 
-            shutil.copytree(out_dir, stage / "output", copy_function=_copy_link, dirs_exist_ok=True)
+            def _ignore_stage(_cur: str, names: List[str]) -> Set[str]:
+                return {n for n in names if n == stage.name or n.startswith("labmon_drive_out_")}
+
+            shutil.copytree(out_dir, stage / "output", copy_function=_copy_link, ignore=_ignore_stage, dirs_exist_ok=True)
 
         upload_pairs: List[Tuple[Path, str, str]] = []
         pair_to_rel: Dict[Tuple[str, str], Tuple[str, str, int]] = {}
