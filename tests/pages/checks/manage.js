@@ -745,13 +745,19 @@ module.exports = function register(ctx) {
     has(zeroCpuTip, "累计用量：12.5 卡·时 · 0 核·时（共 2 次任务）");
     ok(!zeroCpuTip.includes("CPU 核·时待新任务累计"), "已采到实测 CPU 起点时不应提示待新任务累计");
     ok(/\.schtbl\s*\{[^}]*table-layout:\s*fixed/.test(ovHtml), "桌面端 .schtbl 应启用 table-layout: fixed 防止展开/收起列抖动");
-    const cssPx = re => Number((ovHtml.match(re) || [])[1] || 0);
-    const tblMinW = cssPx(/\.schtbl\s*\{[^}]*min-width:\s*(\d+)px/);
-    const actColW = cssPx(/\.schtbl col\.sch-c-act\s*\{\s*width:\s*(\d+)px/);
-    const barColPct = cssPx(/\.schtbl col\.sch-c-bar\s*\{\s*width:\s*(\d+)%/);
-    const fixSumW = ["w", "now", "wait", "tot", "act"].reduce((s, k) => s + cssPx(new RegExp(`\\.schtbl col\\.sch-c-${k}\\s*\\{\\s*width:\\s*(\\d+)px`)), 0);
-    ok(actColW >= 190, `操作列宽度应 ≥ 190px 以完整容纳「撤销优先 + 暂停/恢复」最宽组合，实得 ${actColW}px`);
-    ok(tblMinW >= 900 && tblMinW <= 980 && tblMinW - fixSumW - Math.ceil(tblMinW * barColPct / 100) >= 150, `调度表最小宽应落在 900–980px 防止 1440px 视口溢出，并为成员/项目列留足 ≥150px（min=${tblMinW}, fix=${fixSumW}, bar=${barColPct}%）`);
+    const cssNum = re => Number((ovHtml.match(re) || [])[1] || 0);
+    const tblMinW = cssNum(/\.schtbl\s*\{[^}]*min-width:\s*(\d+)px/);
+    const colPcts = Object.fromEntries(["who", "w", "bar", "now", "wait", "tot", "act"].map(k => [k, cssNum(new RegExp(`\\.schtbl col\\.sch-c-${k}\\s*\\{\\s*width:\\s*(\\d+)%`))]));
+    const sumPct = Object.values(colPcts).reduce((a, b) => a + b, 0);
+    ok(sumPct === 100 && colPcts.who >= 20 && colPcts.who <= 24 && colPcts.act >= 9 && colPcts.act <= 12 && colPcts.now >= 13 && colPcts.bar >= 20,
+      `调度表桌面 7 列百分比应均衡合计 100%（消除首列独占与末列空带），实得：${JSON.stringify(colPcts)} sum=${sumPct}`);
+    ok(tblMinW >= 900 && tblMinW <= 980, `调度表最小宽应落在 900–980px 防止 1440px 视口溢出，实得 ${tblMinW}px`);
+    ok(/\.schtbl th,\s*\.schtbl td\s*\{\s*padding:\s*7px 11px/.test(ovHtml), "桌面端调度表应具备舒适列内边距");
+    ok(/\.schtbl th \+ th,\s*\.schtbl td \+ td\s*\{\s*border-left:\s*1px solid/.test(ovHtml), "桌面端调度表应具备柔和细竖分隔线区分列边界");
+    const deskTogCss = (ovHtml.match(/\.sch-tog\s*\{[^}]*\}/) || [""])[0];
+    ok(deskTogCss && !deskTogCss.includes("margin-left: auto"), "桌面端 .sch-tog 不应再右甩撞击权重列：" + deskTogCss);
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl th \+ th,\s*\.schtbl td \+ td\s*\{\s*border-left:\s*0/.test(ovHtml), "窄屏应清掉调度表列间竖线");
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.sch-tog\s*\{\s*margin-left:\s*auto/.test(ovHtml), "窄屏 .sch-tog 应维持右对齐");
     ok(/\.schtbl \.wcap-c\s*\{\s*padding:\s*2px 3px/.test(ovHtml), "调度表子行紧凑权重胶囊应压缩横向内边距防溢出");
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl\s*\{[^}]*table-layout:\s*auto;\s*min-width:\s*0/.test(ovHtml), "窄屏 .schtbl 应重置 table-layout 与 min-width 不破坏卡片化布局");
     ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"平均等"/.test(ovHtml), "窄屏人头行平均等列应有前缀标签");

@@ -2834,7 +2834,7 @@ function schedCard() {
       <td class="nw">${schedW(p, {compact: true})}</td><td>${shareBar(p)}</td><td class="sm sch-now">${now || `<span class="mut">—</span>`}</td>
       <td class="sm nw" ${p.wait_n ? tip(`近 1 天开始的 ${p.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>${p.wait_avg == null ? `<span class="mut">—</span>` : dur(p.wait_avg * 60)}</td>
       <td class="r sm nw">${totHtml}</td>
-      ${edit ? `<td class="r nw">${canWrite(p.id) ? schedBtns(p) : ""}</td>` : ""}</tr>`;
+      ${edit ? `<td class="r sch-act">${canWrite(p.id) ? `<span class="sch-act-in">${schedBtns(p)}</span>` : ""}</td>` : ""}</tr>`;
   };
   const isGrpOpen = (g, gk) => SCH_EXP.has(gk) || g.some(p => (POP && ["sf", "su", "sp", "sr", "sw"].includes(POP.k) && POP.id === p.id) || WED?.pid === p.id);
   const {ranks: fairRanks, total: fairRankTot} = schedFairRanks();
@@ -2877,13 +2877,13 @@ function schedCard() {
       <td class="sm sch-now">${nowTxt || `<span class="mut">—</span>`}</td>
       <td class="sm nw" ${waitTipAttr}>${grpWaitAvg == null ? `<span class="mut">—</span>` : dur(grpWaitAvg * 60)}</td>
       <td class="r sm nw">${grpTotHtml}</td>
-      ${edit ? "<td></td>" : ""}</tr>`;
+      ${edit ? `<td class="r sch-act"></td>` : ""}</tr>`;
   };
   const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
   return `<div class="card"><div class="chd wrap"><b>公平份额与调度表</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut">${flagSummary}</span>` : ""}</div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${showGrouped ? "" : myPersonShareStrip(ps)}
-    <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip(showGrouped ? "人行：成员在算力池中的人员调度权重（在「编辑算力池」调整）；项目行：同一人名下各项目间的相对权重，没写的为 1" : "同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("人行：竞争期衰减用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip("项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>累计用量</th>${edit ? "<th></th>" : ""}</tr>
+    <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip(showGrouped ? "人行：成员在算力池中的人员调度权重（在「编辑算力池」调整）；项目行：同一人名下各项目间的相对权重，没写的为 1" : "同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("人行：竞争期衰减用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip("项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>累计用量</th>${edit ? '<th class="r">操作</th>' : ""}</tr>
     ${showGrouped ? groups.map(g => head(g) + (isGrpOpen(g, grpKey(g)) ? g.map(p => row(p, true)).join("") : "")).join("") : ps.map(p => row(p, false)).join("")}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起
