@@ -3430,13 +3430,14 @@ def _build_pool_host_entry(pool_id: str, label: str, t: float) -> dict[str, Any]
 
 def strip_materialized_lanes(
     snap: dict[str, Any],
-    mat_targets: set[tuple[str, str | None, str, str | None]],
+    mat_targets: set[Any],
     *,
     eph_recs: Sequence[Mapping[str, Any]] = (),
     running_keys: set[str] | None = None,
 ) -> None:
-    """按 (host_id, instance_id, job_name, attempt_id) 精确去除已物化到临时机的重复单任务（P1-6）：
+    """按 (host_id, instance_id, job_name, attempt_id[, start_ts, end_ts]) 精确去除已物化到临时机的重复单任务（P1-6/R2 P2-3）：
     - 严禁仅凭 host_id + job_name 去重：若租约带有 instance_id，必须与目标临时实例的 instance_id 一致才去重；
+    - 历史终态尝试优先按非空 attempt_id 精确匹配；若上报任务缺 attempt_id，则须同实例、已处终态且执行时间落在历史尝试时间窗内，绝不误删同实例更晚启动或仍在运行的同名普通任务；
     - 仅当非池车道内全部任务均被去重时才隐藏该车道，绝不误删同机其他任务或新复用实例。"""
     if not mat_targets:
         return
@@ -3462,7 +3463,14 @@ def strip_materialized_lanes(
         jid = str(j.get("id") or "")
         jaid = str(j.get("attempt_id")) if j.get("attempt_id") else None
         jinst = str(j.get("instance_id") or ln.get("instance_id") or inst_by_host.get(jh) or "")
-        for mh, minst, mj, maid in mat_targets:
+        for target in mat_targets:
+            if len(target) == 6:
+                mh, minst, mj, maid, m_start, m_end = target
+                is_hist = True
+            else:
+                mh, minst, mj, maid = target
+                m_start = m_end = None
+                is_hist = False
             if mh != jh or mj != jid:
                 continue
             if maid is not None and jaid is not None and maid != jaid:
@@ -3471,9 +3479,33 @@ def strip_materialized_lanes(
                 continue
             # 必须具备明确的 instance_id 或 attempt_id 正向匹配证据，严禁降级为仅凭 (host_id, job_name) 去重（终审 P1-2）
             att_ok = bool(maid is not None and jaid is not None and maid == jaid)
-            inst_ok = bool(minst is not None and jinst and minst == jinst)
-            if att_ok or inst_ok:
+            if att_ok:
                 return True
+            inst_ok = bool(minst is not None and jinst and minst == jinst)
+            if not is_hist:
+                if inst_ok and jaid is None:
+                    return True
+                if inst_ok and maid is None:
+                    return True
+                continue
+            # 历史终态尝试且上报 job 缺 attempt_id：须同实例、job 已终态且时间窗命中，绝不去重 running 或更晚启动的同名普通任务
+            if jaid is not None or not inst_ok or m_end is None:
+                continue
+            jst = str(j.get("status") or "")
+            if jst in ("running", "queued", "stopping", ""):
+                continue
+            j_s0 = j.get("start_ts")
+            if not isinstance(j_s0, (int, float)) or isinstance(j_s0, bool):
+                continue
+            tol_s = 60.0
+            if m_start is not None and float(j_s0) < float(m_start) - tol_s:
+                continue
+            if float(j_s0) > float(m_end):
+                continue
+            j_s1 = j.get("end_ts")
+            if isinstance(j_s1, (int, float)) and not isinstance(j_s1, bool) and float(j_s1) > float(m_end) + tol_s:
+                continue
+            return True
         return False
 
     lane_total: dict[str, int] = {}
@@ -3511,7 +3543,7 @@ def project_lanes_and_jobs(
     eph_recs: Sequence[Mapping[str, Any]],
     t: float,
     allowed_pools: set[str] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[tuple[str, str | None, str, str | None]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[Any]]:
     """为项目快照构造 Colab 池统一只读投影（#1169）：
     - 严格权限收口：优先使用调用者实时 `allowed_pools`；未指定时仅投影项目主人当前所属池（无主项目不展开任何私人池，防管理员间串池，P1-03）；
     - 返回 `(pool_hosts, lanes, jobs, materialized_targets)`：
@@ -3543,9 +3575,9 @@ def project_lanes_and_jobs(
             "WHERE l.project = ? AND (l.state = 'releasing' OR (l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)))",
             (pid, t),
         ).fetchall()
-        # 活跃消费者严格仅取 active/releasing 租约；物化去重目标独立查询 colab_attempts（含租约已释放的终态尝试，R2 P2-3）
+        # 活跃消费者严格仅取 active/releasing 租约；物化去重目标独立查询 colab_attempts（含租约已释放的终态尝试及时间窗，R2 P2-3）
         attempt_rows = conn.execute(
-            "SELECT pool_id, host_id, instance_id, job_name, attempt_id "
+            "SELECT pool_id, host_id, instance_id, job_name, attempt_id, status, start_ts, end_ts "
             "FROM colab_attempts "
             "WHERE project = ? AND host_id IS NOT NULL AND host_id != '' AND job_name != ''",
             (pid,),
@@ -3553,8 +3585,8 @@ def project_lanes_and_jobs(
 
         eph_by_hid = {str(r.get("host_id")): r for r in eph_recs if isinstance(r, Mapping) and r.get("host_id")}
         consumers_by_pool: dict[str, list[str]] = {}
-        materialized_targets: set[tuple[str, str | None, str, str | None]] = set()
-        registered_attempt_triples: set[tuple[str, str | None, str]] = set()
+        materialized_targets: set[Any] = set()
+        active_lease_att_by_triple: dict[tuple[str, str | None, str], str | None] = {}
 
         for lpid, lhid, ljid, laid, linst, ajname in active_leases:
             lp = str(lpid)
@@ -3574,9 +3606,9 @@ def project_lanes_and_jobs(
             if ljid is not None and ajname:
                 att_s = str(laid) if laid else None
                 materialized_targets.add((lh, linst_s, str(ajname), att_s))
-                registered_attempt_triples.add((lh, linst_s, str(ajname)))
+                active_lease_att_by_triple[(lh, linst_s, str(ajname))] = att_s
 
-        for apid, ahid, ainst, ajname, aaid in attempt_rows:
+        for apid, ahid, ainst, ajname, aaid, astatus, astart, aend in attempt_rows:
             ap = str(apid)
             ah = str(ahid)
             if ap not in allowed:
@@ -3588,8 +3620,13 @@ def project_lanes_and_jobs(
             if ainst_s and cur_iid and ainst_s != cur_iid:
                 continue
             att_s = str(aaid) if aaid else None
-            materialized_targets.add((ah, ainst_s, str(ajname), att_s))
-            registered_attempt_triples.add((ah, ainst_s, str(ajname)))
+            if str(astatus or "") in ("running", "stopping"):
+                materialized_targets.add((ah, ainst_s, str(ajname), att_s))
+                active_lease_att_by_triple.setdefault((ah, ainst_s, str(ajname)), att_s)
+            else:
+                st_f = float(astart) if isinstance(astart, (int, float)) else None
+                en_f = float(aend) if isinstance(aend, (int, float)) else None
+                materialized_targets.add((ah, ainst_s, str(ajname), att_s, st_f, en_f))
 
         for r in eph_recs:
             rp = r.get("colab_pool")
@@ -3601,13 +3638,16 @@ def project_lanes_and_jobs(
                         consumers_by_pool.setdefault(canon_rp, [])
                         if rh not in consumers_by_pool[canon_rp]:
                             consumers_by_pool[canon_rp].append(rh)
-                    # 物化标记须与已登记租约或尝试的 (host_id, instance_id, job_name) 一致才去重（P1-6/P2-02/R2 P2-3）
+                    # 仅针对活跃租约/活跃尝试补齐实例物化标记，严禁残留 materialized_job 为非活跃历史尝试生成 attempt_id=None 通配目标
                     mj = r.get("materialized_job")
                     r_inst = str(r.get("instance_id")) if r.get("instance_id") else None
-                    if isinstance(mj, str) and mj and (
-                        (rh, r_inst, mj) in registered_attempt_triples or (rh, None, mj) in registered_attempt_triples
-                    ):
-                        materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else None))
+                    if isinstance(mj, str) and mj:
+                        if (rh, r_inst, mj) in active_lease_att_by_triple:
+                            act_att = active_lease_att_by_triple[(rh, r_inst, mj)]
+                            materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else act_att))
+                        elif (rh, None, mj) in active_lease_att_by_triple:
+                            act_att = active_lease_att_by_triple[(rh, None, mj)]
+                            materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else act_att))
 
         pool_hosts_map: dict[str, dict[str, Any]] = {}
         lanes: list[dict[str, Any]] = []

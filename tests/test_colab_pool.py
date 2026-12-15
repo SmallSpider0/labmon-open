@@ -1340,3 +1340,49 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         cfg2 = dict(cfg, hosts=[eph_h2])
         snap2 = CL.build(cfg2, {"vm-mat": EP.as_probe("vm-mat", T0 + 101)}, PJ.out_dir("proj-a"), t=T0 + 101)
         self.assertEqual(sorted(ln["id"] for ln in snap2["lanes"]), ["colab:alice:q.txt", "ephemeral:vm-mat"])
+
+    def test_r2_p2_3_same_instance_later_normal_job_not_stripped(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "q.txt", "j1",
+            host_id="vm-same", instance_id="inst-s1", t=T0,
+        )
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 60)
+        # 情况 1：同实例残留 materialized_job="j1"，但随后运行无 attempt_id 的同名普通 running 任务（start_ts > end_ts）
+        EP.push({
+            "host_id": "vm-same", "instance_id": "inst-s1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0 + 100}],
+        }, who="alice", who_role="user", t=T0 + 101)
+        eph_h = {"id": "vm-same", "label": "VM-Same", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-s1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-same", "host": "vm-same", "root": "ephemeral/vm-same", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap_run = CL.build(cfg, {"vm-same": EP.as_probe("vm-same", T0 + 102)}, PJ.out_dir("proj-a"), t=T0 + 102)
+        self.assertEqual(sorted(ln["id"] for ln in snap_run["lanes"]), ["colab:alice:q.txt", "ephemeral:vm-same"])
+        # 情况 2：同实例残留 materialized_job="j1"，但普通任务带有不同 attempt_id="other" 且已完结，不被误删
+        eph_recs = [r for r in EP._load_all_cached() if r.get("project") == "proj-a"]
+        _, _, _, mat = CLP.project_lanes_and_jobs("proj-a", owner="alice", groups=[], auto_groups=False, eph_recs=eph_recs, t=T0 + 120)
+        fake_snap = {
+            "hosts": [{"id": "vm-same", "instance_id": "inst-s1"}],
+            "lanes": [{"id": "ephemeral:vm-same", "host": "vm-same", "type": "ephemeral"}],
+            "jobs": [{"id": "j1", "lane": "ephemeral:vm-same", "host": "vm-same", "status": "done",
+                      "start_ts": T0, "end_ts": T0 + 60, "attempt_id": "other"}],
+        }
+        CLP.strip_materialized_lanes(fake_snap, mat, eph_recs=eph_recs)
+        self.assertEqual(len(fake_snap["jobs"]), 1)
+        self.assertEqual(len(fake_snap["lanes"]), 1)
+        # 情况 3：同实例无 attempt_id 但更晚启动并完结的同名普通任务（start_ts=T0+100 > end_ts=T0+60），同样不被误删
+        fake_snap2 = {
+            "hosts": [{"id": "vm-same", "instance_id": "inst-s1"}],
+            "lanes": [{"id": "ephemeral:vm-same", "host": "vm-same", "type": "ephemeral"}],
+            "jobs": [{"id": "j1", "lane": "ephemeral:vm-same", "host": "vm-same", "status": "done",
+                      "start_ts": T0 + 100, "end_ts": T0 + 120}],
+        }
+        CLP.strip_materialized_lanes(fake_snap2, mat, eph_recs=eph_recs)
+        self.assertEqual(len(fake_snap2["jobs"]), 1)
