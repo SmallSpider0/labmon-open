@@ -2696,8 +2696,43 @@ function recList(rows, o = {}) {
 
 /* ---------- 平台续租：预备 → 跑完这格 → 续租（与组内服务器同一条操作：fopAct("renewone")，进度用组内的） ---------- */
 let RERR = {};                     // 按主机的上次预备、取消预备出错
-// 这台主机正在续租或续租结束后还没点「知道了」的组内操作（续租、继续）
-const renewOp = id => { const op = fops().op; return op?.steps && ["renew", "ka"].includes(op.kind) && (op.ids || []).includes(id) ? op : null; };
+// 批量 renew/ka 中单台是否已完整恢复成功（对应后端 fleetops._srv(sid, ka=True)）：
+// 已成功的单台在批操作继续处理后续主机或后续主机报错停下时，绝不继承整批 active / error 状态（#1152）
+function renewOpDone(op, id) {
+  if (!op || !id || !["renew", "ka"].includes(op.kind)) return false;
+  return !!ownProp(op.servers, id)?.ka;
+}
+// 判定单台在 renew/ka 批操作中是否属于本次报错的受影响主机（#1152）：
+// 后端 fleetops.start 会为全部 ids 预置空字典 {}（如 {A:{ka:true}, B:{stopped:true}, C:{}}），
+// 故仅当 op.servers[k] 存在非空进度键时才算已开始执行：
+// 1. 已 ka=true 恢复成功的单台不算失败；
+// 2. 已开始执行且未 ka 的单台算失败，尚未轮到的后续主机（空字典或缺失）不背锅；
+// 3. 已开始记录全为 ka=true（下一台在写 _srv 前即抛错）时，按 op.ids 顺序归因给首个未完成单台；
+// 4. 全部均为空字典/未开始时：run_ka 归因给首台 ids[0]，run_renew（登录/核对前置失败）归因给全批。
+function renewOpFailedFor(op, id) {
+  if (!op || !op.error || !id || !["renew", "ka"].includes(op.kind)) return false;
+  const ids = Array.isArray(op.ids) ? op.ids : [];
+  if (!ids.includes(id) || renewOpDone(op, id)) return false;
+  const srvs = op.servers && typeof op.servers === "object" ? op.servers : {};
+  const hasProgress = k => {
+    const rec = ownProp(srvs, k);
+    return !!(rec && typeof rec === "object" && Object.keys(rec).length > 0);
+  };
+  const started = ids.filter(hasProgress);
+  if (!started.length) return op.kind === "ka" ? ids[0] === id : true;
+  const inFlight = started.filter(k => !renewOpDone(op, k));
+  if (inFlight.length) return inFlight.includes(id);
+  const nextId = ids.find(k => !renewOpDone(op, k));
+  return nextId === id;
+}
+// 这台主机当前未完成或实际出错停下的续租/恢复操作（已成功单台与未轮到单台均不继承其他主机失败）
+function renewOp(id) {
+  const op = fops().op;
+  if (!id || !op?.steps || !["renew", "ka"].includes(op.kind) || !(op.ids || []).includes(id)) return null;
+  if (renewOpDone(op, id)) return null;
+  if (!op.active && op.error && !renewOpFailedFor(op, id)) return null;
+  return op;
+}
 const RICON = {wait: "○", run: "…", ok: "✓", err: "✕"};
 // 运行中任务的一行：进度、已跑多久、预计结束（项目看板按日志算的）
 // 整台主机的操作（预备续租、续租、跑完就还、现在停）：这台上有几个项目在跑或在等时，写明都受影响
@@ -2818,7 +2853,7 @@ function renewBtns(h) {
   return undo + goRenew(sx, r.state === "ready");
 }
 // 新作业已运行后，能否继续恢复只看当前登记的标记。操作回执可随时收起或被覆盖。
-const needsKa = x => !!(x && fops().boot?.[x.id]?.needs_ka);
+const needsKa = x => !!(x && ownProp(fops().boot, x.id)?.needs_ka);
 function workerRecovery(x) {
   if (!needsKa(x)) return "";
   const op = fops().op;

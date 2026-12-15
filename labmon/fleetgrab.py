@@ -2044,17 +2044,24 @@ def summary() -> dict[str, Any]:
     by_sid: dict[str, dict[str, Any]] = {}
     for x in active:
         sid = x.get("sid")
+        att = x.get("attempt")
+        new_sid = att.get("new_sid") if isinstance(att, dict) else None
+        entry = {
+            "id": x.get("id"),
+            "status": x.get("status"),
+            "target_pool": x.get("target_pool"),
+            "targets": task_targets(x),
+            "matched_target": copy.deepcopy(x.get("matched_target")),
+            "parent_task_id": x.get("parent_task_id"),
+            "continue_upgrade": bool(x.get("continue_upgrade")),
+            "mode": x.get("mode"),
+            "new_sid": str(new_sid) if new_sid else None,
+        }
         if sid and str(sid) not in by_sid:
-            by_sid[str(sid)] = {
-                "id": x.get("id"),
-                "status": x.get("status"),
-                "target_pool": x.get("target_pool"),
-                "targets": task_targets(x),
-                "matched_target": copy.deepcopy(x.get("matched_target")),
-                "parent_task_id": x.get("parent_task_id"),
-                "continue_upgrade": bool(x.get("continue_upgrade")),
-                "mode": x.get("mode"),
-            }
+            by_sid[str(sid)] = entry
+        if new_sid and (x.get("status") in ACTIVE_EXEC_STATUSES or x.get("status") in ("needs_reconcile", "cleanup_failed")):
+            if str(new_sid) not in by_sid:
+                by_sid[str(new_sid)] = dict(entry)
     return {"counts": counts, "by_sid": by_sid}
 
 

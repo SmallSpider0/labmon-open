@@ -359,7 +359,7 @@ function hostCard(h, opts = {}) {
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
         + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
         h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : ""));
-      const arBlk = autoRenewBlockText(srvForHost(h) || h);
+      const arBlk = !(LIVE && ME && !ME.admin) ? renewAlertMeta(h).note : "";
       if (arBlk) notes.push(it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`));
       if (info?.started) notes.push(it("clock", `${info.os === "darwin" ? "主机" : "容器"}已运行 ${dur(now - info.started)} <span class="mut">${ts(info.started)} 启动</span>`));
       const L = h.lw;
@@ -960,32 +960,29 @@ function homeKpiAlertData(selfView) {
 // 普通用户本人带租期自用机唯一判定：排除池机、借用机、临时机、他人共享独立机、他人组员机与已撤权仅残留历史车道的主机
 function isSelfLeaseHost(h) {
   if (!h?.lease_end || h.pool_id || h.borrow || isEphemeralHost(h)) return false;
-  if (isOtherPersonalStandalone(h) || isOtherMemberAuto(h)) return false;
+  if (isOtherPersonalStandalone(h) || isOtherMemberAuto(h) || h.manage?.hosted) return false;
   if (isOwnStandalone(h) || isMemberHost(h)) return true;
-  if (D.fleet?.scope === "self" && [...(D.fleet.servers || []), ...(D.fleet.mine || [])].some(s => s.id === h.id)) return true;
+  if (D.fleet?.scope === "self") {
+    const matched = [...(D.fleet.servers || []), ...(D.fleet.mine || [])].find(s => s.id === h.id || (h.platform?.fleet_id && s.id === h.platform.fleet_id));
+    if (matched) return !isPromotedSrv(matched);
+  }
   return !h.standalone && Array.isArray(ME?.hosts) && ME.hosts.includes(h.id);
 }
 
 // 单条带租期主机展示模型（管理员可消费 fops 运维状态，普通用户严禁读取全局 fops）
 function homeKpiLeaseRow(h, selfView) {
   const soon = leaseSoon(h.lease_end);
+  const r = h.renew && typeof h.renew === "object" ? h.renew : null;
   if (selfView) {
-    const badge = h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
-      : h.renew ? {cls: "b-mute", label: "已预备续租"}
+    const badge = r?.state === "held" ? {cls: "b-warn", label: "待恢复放行"}
+      : r?.state === "ready" ? {cls: "b-ok", label: "可续租"}
+      : r ? {cls: "b-mute", label: "已预备续租"}
       : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
       : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
     return {h, soon, autoOn: false, badge, blk: ""};
   }
-  const target = srvForHost(h) || h;
-  const sk = skipInfo(target);
-  const autoOn = !sk && slotAutoRenewOn(target);
-  const badge = sk ? {cls: "b-warn", label: "本期不续"}
-    : h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
-    : h.renew ? {cls: "b-mute", label: "已预备续租"}
-    : autoOn ? {cls: "b-ok", label: "自动续租"}
-    : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
-    : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
-  return {h, soon, autoOn, badge, blk: autoRenewBlockText(target)};
+  const meta = renewAlertMeta(h);
+  return {h, soon: meta.soon, autoOn: meta.autoQuiet, badge: meta.badge, blk: meta.note};
 }
 
 // 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）
