@@ -1052,6 +1052,76 @@ class SeqlockAndManifestTest(SmallTest):
             r4 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_pull), "ckpt_remote_spec": ck_remote})
             self.assertEqual(r4["marker"], "CKPT_SYNC_OK")
 
+    def test_r3_p1_1_dest_dir_symlink_escape_rejected_for_extract_and_pull(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            dst = root / "dst"
+            dst.mkdir()
+            os.symlink(str(outside), str(dst / "sub"))
+            os.symlink(str(outside), str(dst / "output"))
+
+            # 1) safe_extract_archive 遇到目标目录内已有外部目录 symlink 必须拒绝且零写入
+            tar_p = root / "pkg.tar"
+            with tarfile.open(tar_p, "w") as tf:
+                ti = tarfile.TarInfo("sub/pwn.txt")
+                ti.size = 4
+                tf.addfile(ti, io.BytesIO(b"PWN!"))
+            with self.assertRaises(CDS.DriveSyncError) as ctx1:
+                CDS.safe_extract_archive(tar_p, dst)
+            self.assertEqual(ctx1.exception.kind, "io")
+            self.assertEqual(list(outside.iterdir()), [])
+
+            # 2) action_pull 产物清单（_out_manifest.json）合入遇到外部目录 symlink 必须拒绝且零写入
+            src_w = root / "src_w"
+            (src_w / "output").mkdir(parents=True)
+            (src_w / "output" / "pwn.txt").write_text("PWN!", encoding="utf-8")
+            CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/sym_out", "base_dir": str(src_w), "run_id": "i1"})
+            with self.assertRaises(CDS.DriveSyncError) as ctx2:
+                CDS.action_pull(cli, {"remote_spec": "pool/users/alice/projects/p1/runs/sym_out", "dest_dir": str(dst)})
+            self.assertEqual(ctx2.exception.kind, "io")
+            self.assertEqual(list(outside.iterdir()), [])
+
+            # 3) action_pull 普通目录 download_tree 遇到外部目录 symlink 同样拒绝且零写入
+            proj_id = cli.ensure_dir_path(["pool", "users", "alice", "projects", "p1_sym"])
+            sub_id = cli.ensure_folder(proj_id, "sub")
+            state.add_file(sub_id, "pwn.txt", b"PWN!")
+            with self.assertRaises(CDS.DriveSyncError) as ctx3:
+                CDS.action_pull(cli, {"remote_spec": "pool/users/alice/projects/p1_sym", "dest_dir": str(dst)})
+            self.assertEqual(ctx3.exception.kind, "io")
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_r3_p1_2_legacy_ckpt_pull_uses_atomic_stage_and_preserves_old_on_failure(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        leg_remote = "pool/users/alice/projects/p1/legacy_ck"
+        leg_id = cli.ensure_dir_path(CDS.strip_remote_prefix(leg_remote))
+        f1 = state.add_file(leg_id, "a_ckpt.pt", b"NEW_WEIGHT_DATA")
+        f2 = state.add_file(leg_id, "z_meta.json", b'{"seq":2}')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck_dst = root / "ck_dst"
+            ck_dst.mkdir()
+            (ck_dst / "orig.pt").write_bytes(b"OLD_INTACT")
+            # 第 1 个文件下载成功、第 2 个文件下载 503 失败 -> 报错且原断点目录 100% 完好无残留
+            state.faults.append(lambda m, u, _h, _b: (503, b"{}", {}) if (m == "GET" and f2 in u and "alt=media" in u) else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_pull(cli, {"ckpt_remote_spec": leg_remote, "ckpt_dest_dir": str(ck_dst)})
+            self.assertEqual((ck_dst / "orig.pt").read_bytes(), b"OLD_INTACT")
+            self.assertFalse((ck_dst / "a_ckpt.pt").exists())
+            leftovers = [p.name for p in root.iterdir() if ".restore_" in p.name or ".bak_" in p.name]
+            self.assertEqual(leftovers, [])
+            # 清除故障后再次拉取 -> 原子切换为完整旧格式断点
+            state.faults.clear()
+            CDS.action_pull(cli, {"ckpt_remote_spec": leg_remote, "ckpt_dest_dir": str(ck_dst)})
+            self.assertEqual((ck_dst / "a_ckpt.pt").read_bytes(), b"NEW_WEIGHT_DATA")
+            self.assertEqual((ck_dst / "z_meta.json").read_bytes(), b'{"seq":2}')
+            self.assertFalse((ck_dst / "orig.pt").exists())
+            self.assertTrue(f1 in state.items)
+
 
 class DriveAuthAndBudgetTest(SmallTest):
     """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""

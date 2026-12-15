@@ -409,29 +409,88 @@ def _safe_file_mode(raw_mode: int) -> Optional[int]:
     return perm
 
 
+def _assert_safe_dest_path(dest_dir: Path, rel: Path, *, is_dir: bool = False) -> Path:
+    """校验目标路径及所有祖先目录均不穿过符号链接且严格落在 dest_dir 内部，防已有目录 symlink 逃逸。"""
+    parts = [p for p in rel.parts if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise DriveSyncError(f"目标路径包含目录穿越：{rel}", kind="io")
+    cur = dest_dir
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_last = idx == len(parts) - 1
+        if cur.is_symlink():
+            if not is_last or is_dir or not _path_under(dest_dir, cur):
+                raise DriveSyncError(f"目标路径包含符号链接，拒绝越界写入：{cur}", kind="io")
+    if not _path_under(dest_dir, cur.parent if parts else dest_dir):
+        raise DriveSyncError(f"目标父目录越出目标根：{cur}", kind="io")
+    if (is_dir or not cur.is_symlink()) and not _path_under(dest_dir, cur):
+        raise DriveSyncError(f"目标路径越出目标根：{cur}", kind="io")
+    return cur
+
+
 def _merge_dir_into(stage_dir: Path, dest_dir: Path) -> None:
-    """将独立暂存目录内容发布至 dest_dir（保留权限与合法相对链接）。"""
+    """将独立暂存目录内容安全发布至 dest_dir：先全量校验目标路径防已有目录 symlink 逃逸，再执行写盘。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    # 阶段 1：写盘前全量预检所有目标目录与目标文件，任何一处遇越界/目录 symlink 立即中止（零部分写入）
     for root, dirs, files in os.walk(stage_dir):
         rel = Path(root).relative_to(stage_dir)
-        cur_dst = dest_dir / rel
+        _assert_safe_dest_path(dest_dir, rel, is_dir=True)
+        for dname in dirs:
+            dp = Path(root) / dname
+            _assert_safe_dest_path(dest_dir, rel / dname, is_dir=not dp.is_symlink())
+        for fname in files:
+            _assert_safe_dest_path(dest_dir, rel / fname, is_dir=False)
+    # 阶段 2：校验全部通过后发布至 dest_dir
+    for root, dirs, files in os.walk(stage_dir):
+        rel = Path(root).relative_to(stage_dir)
+        cur_dst = _assert_safe_dest_path(dest_dir, rel, is_dir=True)
         cur_dst.mkdir(parents=True, exist_ok=True)
         for dname in dirs:
             dp = Path(root) / dname
             if dp.is_symlink():
-                dst_link = cur_dst / dname
+                dst_link = _assert_safe_dest_path(dest_dir, rel / dname, is_dir=False)
                 if dst_link.exists() or dst_link.is_symlink():
                     dst_link.unlink()
                 os.symlink(os.readlink(dp), dst_link)
         for fname in files:
             sp = Path(root) / fname
-            dp = cur_dst / fname
+            dp = _assert_safe_dest_path(dest_dir, rel / fname, is_dir=False)
             if sp.is_symlink():
                 if dp.exists() or dp.is_symlink():
                     dp.unlink()
                 os.symlink(os.readlink(sp), dp)
             else:
                 os.replace(sp, dp)
+
+
+def _atomic_replace_dir(
+    stage: Path,
+    dest_dir: Path,
+    *,
+    preserve_names: Sequence[str] = (SYNC_STATE_FILE,),
+) -> None:
+    """保留原目录内指定状态文件后，将同级暂存目录 stage 可回滚原子切换至 dest_dir（唯一实现）。"""
+    if dest_dir.is_dir():
+        for pname in preserve_names:
+            src_p = dest_dir / pname
+            if src_p.is_file():
+                shutil.copy2(src_p, stage / pname)
+    backup = dest_dir.parent / f".{dest_dir.name}.bak_{uuid.uuid4().hex[:8]}"
+    moved_old = False
+    try:
+        if dest_dir.exists():
+            os.replace(dest_dir, backup)
+            moved_old = True
+        os.replace(stage, dest_dir)
+    except OSError:
+        if moved_old and backup.exists() and not dest_dir.exists():
+            try:
+                os.replace(backup, dest_dir)
+            except OSError:
+                pass
+        raise
+    if moved_old:
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
@@ -1039,7 +1098,7 @@ class DriveV3Client:
                     cid = str(item.get("id") or "")
                     if not cid or cid in visited:
                         continue
-                    sub_dir = local_dir / name
+                    sub_dir = _assert_safe_dest_path(dest_dir, Path(rel), is_dir=True)
                     sub_dir.mkdir(parents=True, exist_ok=True)
                     _walk(cid, sub_dir, depth + 1, rel, visited | {cid})
                 elif mime.startswith("application/vnd.google-apps."):
@@ -1048,6 +1107,7 @@ class DriveV3Client:
                     if exclude_file_fn and exclude_file_fn(rel):
                         continue
                     target = _validate_archive_member_path(dest_dir, rel)
+                    _assert_safe_dest_path(dest_dir, Path(rel), is_dir=False)
                     tasks.append((item, target))
 
         _walk(folder_id, dest_dir, 0, "", {folder_id})
@@ -1717,32 +1777,11 @@ def _restore_from_manifest(
             _merge_dir_into(stage, dest_dir)
             return len(tasks)
 
-        # 断点目录恢复：保留原目录内指定状态文件后执行可回滚原子目录切换
-        if dest_dir.is_dir():
-            for pname in preserve_names:
-                src_p = dest_dir / pname
-                if src_p.is_file():
-                    shutil.copy2(src_p, stage / pname)
+        # 断点目录恢复：写入 .sync_token 并复用唯一可回滚原子目录切换
         tok = str(manifest.get("sync_token") or "").strip()
         if tok:
             (stage / ".sync_token").write_text(tok + "\n", encoding="utf-8")
-
-        backup = dest_dir.parent / f".{dest_dir.name}.bak_{uuid.uuid4().hex[:8]}"
-        moved_old = False
-        try:
-            if dest_dir.exists():
-                os.replace(dest_dir, backup)
-                moved_old = True
-            os.replace(stage, dest_dir)
-        except OSError:
-            if moved_old and backup.exists() and not dest_dir.exists():
-                try:
-                    os.replace(backup, dest_dir)
-                except OSError:
-                    pass
-            raise
-        if moved_old:
-            shutil.rmtree(backup, ignore_errors=True)
+        _atomic_replace_dir(stage, dest_dir, preserve_names=preserve_names)
         return len(tasks)
     finally:
         if stage.exists():
@@ -1825,6 +1864,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     pulled_count = len(pulled_files)
             else:
                 target = _validate_archive_member_path(dest_dir, str(src_item["name"]))
+                _assert_safe_dest_path(dest_dir, Path(str(src_item["name"])), is_dir=False)
                 client.download_file(src_item, target)
                 pulled_files = [target]
                 pulled_count = 1
@@ -1849,20 +1889,28 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     restored_tok = str(manifest.get("sync_token") or "")
                     restored_ckpt = True
                 else:
-                    # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容（防首次中断被误判恢复成功）
+                    # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容，并复用同级暂存 + 原子切换防半截覆盖
                     children = client.list_children(ckpt_fid, use_cache=False)
                     if GENERATIONS_DIR in children:
                         raise DriveSyncError("远端断点存在未提交的 generations/ 但缺少 _manifest.json", kind="manifest")
-                    client.download_tree(
-                        ckpt_fid,
-                        ckpt_dest_dir,
-                        exclude_top_dirs=(GENERATIONS_DIR,),
-                        exclude_file_fn=lambda rel: rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote",
-                    )
-                    tok_p = ckpt_dest_dir / ".sync_token"
-                    if tok_p.is_file():
-                        restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
-                    restored_ckpt = True
+                    legacy_stage = ckpt_dest_dir.parent / f".{ckpt_dest_dir.name}.restore_{uuid.uuid4().hex[:8]}"
+                    legacy_stage.mkdir(parents=True, exist_ok=True)
+                    try:
+                        dl_files = client.download_tree(
+                            ckpt_fid,
+                            legacy_stage,
+                            exclude_top_dirs=(GENERATIONS_DIR,),
+                            exclude_file_fn=lambda rel: rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote",
+                        )
+                        if dl_files or not (ckpt_dest_dir.exists() and any(p.name != SYNC_STATE_FILE for p in ckpt_dest_dir.iterdir())):
+                            _atomic_replace_dir(legacy_stage, ckpt_dest_dir)
+                            tok_p = ckpt_dest_dir / ".sync_token"
+                            if tok_p.is_file():
+                                restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
+                            restored_ckpt = True
+                    finally:
+                        if legacy_stage.exists():
+                            shutil.rmtree(legacy_stage, ignore_errors=True)
         if restored_ckpt:
             write_sync_state(
                 state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
