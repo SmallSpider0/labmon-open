@@ -684,7 +684,7 @@ function projectsSchedCard() {
   const matchedSched = D.projects.map(p => schedById.get(p.id)).filter(Boolean);
   const hasSched = matchedSched.length > 0;
   const hid = (S?.projects?.length || 0) > matchedSched.length;
-  const meta = hasSched ? schedRuleMeta(matchedSched, {hid}) : null;
+  const meta = hasSched ? schedRuleMeta(matchedSched) : null;
   // 单遍统计每个项目在各主机上的在跑、等待与推演最晚结束，避免 O(P×H×J) 重复遍历
   const runBy = new Map(), waitBy = new Map(), endBy = new Map(), prepSet = new Set();
   for (const h of D.hosts) {
@@ -745,7 +745,7 @@ function projectsSchedCard() {
         + `</div>`;
     }).join("") + `</div>`;
   const hdSub = hasSched
-    ? `<span class="sm mut prow-rule" ${tip(meta.how)}>${meta.rule}${hid ? ` <a class="nw" href="#/pool">全部项目 →</a>` : ""}</span>`
+    ? `<span class="sm mut prow-rule">${meta.rule}${hid ? ` <a class="nw" href="#/pool">全部项目 →</a>` : ""}</span>`
     : hid ? `<span class="sm mut"><a class="nw" href="#/pool">全部项目调度 →</a></span>` : "";
   const myCompHtml = hasSched ? myPersonShareStrip(matchedSched) : "";
   return `<div class="card"><div class="chd wrap"><b>${hasSched ? "项目与调度" : "项目"}</b>${hasSched ? helpTip("sched") : ""}${hdSub}<span class="sp"></span>${newProjBtn}</div>`
