@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 import contextlib
 from functools import wraps
 import hashlib
@@ -1474,6 +1474,8 @@ def _usage_params(hid: str, row: JsonRow) -> tuple[str, float, float, str, str, 
         return None
     if not isinstance(s_raw, (int, float)) or not isinstance(t_raw, (int, float)):
         return None
+    if not (math.isfinite(float(s_raw)) and math.isfinite(float(t_raw))):
+        return None
     n_raw = row.get("n") if row.get("n") is not None else row.get("name")
     n_val = "" if n_raw is None else str(n_raw)
     p_raw = row.get("p") if row.get("p") is not None else row.get("project")
@@ -1613,10 +1615,10 @@ def migrate_usage(*, explicit: bool = False) -> int:
                         continue
                     batch.append((params, row))
                     if len(batch) >= _MIGRATE_BATCH:
-                        cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                        cnt += sum(_insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t))
                         batch.clear()
                 if batch:
-                    cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                    cnt += sum(_insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t))
                 _save_migrated_meta(conn, meta_key, sig, cnt)
                 total += cnt
             done_files.append(f)
@@ -2267,29 +2269,166 @@ def keep_hostlog(
 # usage 读写、删除与复合索引检索
 # ==============================================================================
 
+if TYPE_CHECKING:
+    _UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
+
+
+def _fold_usage_params_batch(
+    batch: Sequence[tuple[tuple, JsonRow]],
+) -> list[tuple[tuple, JsonRow]]:
+    """在事务入口统一折叠批内同尝试/同键记录（供 keep_usage 与 migrate_usage 共享）：同批内 unknown -> done/failed 折叠为最终一条，避免重复记账。"""
+    folded: list[tuple[tuple, JsonRow]] = []
+    pos: dict[tuple, int] = {}
+    for item in batch:
+        params, r = item
+        if params is None:
+            continue
+        aid = row_attempt_id(r)
+        if aid:
+            k: tuple = ("aid", params[0], params[3], params[5], params[6], aid)
+        else:
+            k = ("raw", params[0], params[1], params[3], params[5], params[6])
+        idx = pos.get(k)
+        if idx is None:
+            pos[k] = len(folded)
+            folded.append(item)
+            continue
+        prev_params, prev = folded[idx]
+        prev_st, cur_st = prev.get("st"), r.get("st")
+        if prev_st == "unknown" and cur_st in ("done", "failed"):
+            folded[idx] = item
+        elif prev_st in ("done", "failed") and cur_st == "unknown":
+            continue
+        elif aid and prev_st == cur_st and float(params[2]) > float(prev_params[2]):
+            folded[idx] = item
+    return folded
+
+
 def _insert_usage_rows_in_tx(
     conn: sqlite3.Connection,
     batch: Sequence[tuple[tuple, JsonRow]],
     *,
     pruned_t: float | None = None,
-) -> int:
-    """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。"""
+) -> tuple[int, int]:
+    """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。
+    保持 Schema v4：
+    - 事务入口先按尝试身份/旧键折叠同批记录，消除空库同批 unknown -> done 重复记账；
+    - 带 attempt_id 的行先按 (host, n, root, queue, attempt_id) 查同尝试已有记录：若已有且为 unknown 则原地受控升级，否则忽略；
+    - 不同 attempt_id 或带身份/无身份混写撞到旧唯一键 (host, s, n, root, queue) 时，无上限步进 +1e-6 避让，确保全部不同尝试及混写两种顺序 100% 对称落盘。"""
     inserted = 0
+    updated = 0
     deltas: _TotalsDeltas = {}
+    removed: _TotalsDeltas = {}
     has_settled = _has_usage_settled(conn)
-    for params, row in batch:
-        skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
+    sel_cols = "id, st, payload, settled" if has_settled else "id, st, payload, 1"
+
+    def _upgrade_existing(existing: tuple, params: tuple, row: JsonRow, skip_pruned: bool) -> bool:
+        nonlocal updated
+        if existing[1] != "unknown" or row.get("st") not in ("done", "failed"):
+            return False
+        try:
+            old_row = json.loads(existing[2])
+        except ValueError:
+            old_row = None
+        if not isinstance(old_row, dict) or row_attempt_id(old_row) != row_attempt_id(row):
+            return False
+        new_settled = 2 if skip_pruned else 1
         if has_settled:
-            cur = conn.execute(_USAGE_INSERT_SETTLED, (*params, 2 if skip_pruned else 1))
+            conn.execute(
+                "UPDATE usage SET t = ?, p = ?, st = ?, wait = ?, u = ?, ngpu = ?, accel = ?, timeout_inst = ?, payload = ?, settled = ? WHERE id = ?",
+                (params[2], params[4], params[7], params[8], params[9], params[10], params[11], params[12], params[13], new_settled, existing[0]),
+            )
         else:
-            cur = conn.execute(_USAGE_INSERT, params)
-        if cur.rowcount > 0:
-            inserted += cur.rowcount
-            if not skip_pruned:
-                _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+            conn.execute(
+                "UPDATE usage SET t = ?, p = ?, st = ?, wait = ?, u = ?, ngpu = ?, accel = ?, timeout_inst = ?, payload = ? WHERE id = ?",
+                (params[2], params[4], params[7], params[8], params[9], params[10], params[11], params[12], params[13], existing[0]),
+            )
+        updated += 1
+        if int(existing[3] or 0) == 1:
+            _add_totals_items(removed, usage_row_totals(old_row), host=str(params[0] or ""))
+        if not skip_pruned:
+            _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+        return True
+
+    def _free_s(host: str, base_s: float, n_val: str, root_val: str, queue_val: str) -> float:
+        used_s = {
+            float(r[0]) for r in conn.execute(
+                "SELECT s FROM usage WHERE host = ? AND n = ? AND root = ? AND queue = ?",
+                (host, n_val, root_val, queue_val),
+            ).fetchall()
+        }
+        step = 1
+        while True:
+            cand_s = base_s + step * 1e-6
+            if cand_s not in used_s:
+                return cand_s
+            step += 1
+
+    for params, row in _fold_usage_params_batch(batch):
+        if not (math.isfinite(float(params[1])) and math.isfinite(float(params[2]))):
+            continue
+        skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
+        aid = row_attempt_id(row)
+        if aid:
+            cands = conn.execute(
+                f"SELECT {sel_cols} FROM usage WHERE host = ? AND n = ? AND root = ? AND queue = ?",
+                (params[0], params[3], params[5], params[6]),
+            ).fetchall()
+            same_aid = None
+            for cand in cands:
+                try:
+                    parsed = json.loads(cand[2])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and row_attempt_id(parsed) == aid:
+                    same_aid = cand
+                    break
+            if same_aid is not None:
+                _upgrade_existing(same_aid, params, row, skip_pruned)
+                continue
+        cur_params = params
+        for _guard in range(10000):
+            if has_settled:
+                cur = conn.execute(_USAGE_INSERT_SETTLED, (*cur_params, 2 if skip_pruned else 1))
+            else:
+                cur = conn.execute(_USAGE_INSERT, cur_params)
+            if cur.rowcount > 0:
+                inserted += cur.rowcount
+                if not skip_pruned:
+                    _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+                break
+            existing = conn.execute(
+                f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
+                (cur_params[0], cur_params[1], cur_params[3], cur_params[5], cur_params[6]),
+            ).fetchone()
+            if existing is None:
+                # 非唯一键冲突（如约束失败），立即断路防死循环
+                break
+            if aid:
+                new_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                if not math.isfinite(new_s) or new_s == float(cur_params[1]):
+                    break
+                cur_params = (params[0], new_s, *params[2:])
+                continue
+            try:
+                ex_row = json.loads(existing[2])
+            except ValueError:
+                ex_row = None
+            if isinstance(ex_row, dict) and row_attempt_id(ex_row):
+                # 无身份行撞到带 attempt_id 行：先将带身份行原位微偏到空位，再插入无身份行，保持两种写入顺序对称落盘 2 条
+                moved_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                if not math.isfinite(moved_s):
+                    break
+                conn.execute("UPDATE usage SET s = ? WHERE id = ?", (moved_s, existing[0]))
+                continue
+            _upgrade_existing(existing, params, row, skip_pruned)
+            break
+    if removed:
+        _apply_project_totals_deltas(conn, removed, sign=-1)
+        _recalibrate_project_totals_since(conn, removed)
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
-    return inserted
+    return inserted, updated
 
 
 def keep_usage(
@@ -2298,7 +2437,7 @@ def keep_usage(
     *,
     t: float,
     keep_s: float | None = None,
-    replace_keys: set[tuple[int, str, str, str]] | None = None,
+    replace_keys: Collection[_UsageDelKey] | None = None,
 ) -> int:
     """将已格式化的用量行去重写入 usage（UNIQUE(host, s, n, root, queue)）并裁剪保留期前旧行（keep_s=None 时不裁剪）。
     replace_keys 非空时在同一事务内先删同 (round(s), n, root, queue) 旧行再写入，保证原子替换，并同步维护 project_totals 差量。
@@ -2308,7 +2447,7 @@ def keep_usage(
         return 0
     migrate_usage()
     cutoff = None if keep_s is None else (t - keep_s)
-    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue")), r, _num_ts(r.get("t"))) for r in rows if isinstance(r, dict)]
+    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue"), row_attempt_id(r)), r, _num_ts(r.get("t"))) for r in rows if isinstance(r, dict)]
     path = db_path()
     _ensure_db(path)
     with _db_lock(path):
@@ -2332,7 +2471,10 @@ def keep_usage(
             if replace_keys:
                 changed += _delete_usage_keys_in_tx(conn, hid, replace_keys, cutoff=cutoff)
             if batch:
-                changed += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                ins_n, upd_n = _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                changed += ins_n + upd_n
+                if upd_n > 0:
+                    _bump_gen(conn, "usage_del")
             if cutoff is not None:
                 del_cur = conn.execute("DELETE FROM usage WHERE host = ? AND t < ?", (hid, cutoff))
                 changed += max(0, del_cur.rowcount)
@@ -2346,7 +2488,7 @@ def keep_usage(
 def _delete_usage_keys_in_tx(
     conn: sqlite3.Connection,
     hid: str,
-    keys: set[tuple[int, str, str, str]],
+    keys: Collection[_UsageDelKey],
     *,
     cutoff: float | None = None,
 ) -> int:
@@ -2354,12 +2496,34 @@ def _delete_usage_keys_in_tx(
     removed: _TotalsDeltas = {}
     has_settled = _has_usage_settled(conn)
     sel = "SELECT id, s, t, payload, settled FROM usage" if has_settled else "SELECT id, s, t, payload, 1 FROM usage"
-    for s_i, name, root, queue in keys:
+    for key in keys:
+        s_i, name, root, queue = key[0], key[1], key[2], key[3]
+        has_aid_filter = len(key) >= 5
+        want_aid = key[4] if has_aid_filter else None
         cands = conn.execute(
             f"{sel} WHERE host = ? AND n = ? AND root = ? AND queue = ?",
             (hid, str(name or ""), str(root or ""), str(queue or "")),
         ).fetchall()
-        matched = [row for row in cands if round(float(row[1])) == int(s_i)]
+        matched = []
+        for row in cands:
+            if has_aid_filter and want_aid:
+                try:
+                    parsed = json.loads(row[3])
+                except ValueError:
+                    parsed = None
+                if not (isinstance(parsed, dict) and row_attempt_id(parsed) == want_aid):
+                    continue
+            else:
+                if round(float(row[1])) != int(s_i):
+                    continue
+                if has_aid_filter:
+                    try:
+                        parsed = json.loads(row[3])
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict) and row_attempt_id(parsed) is not None:
+                        continue
+            matched.append(row)
         if matched:
             ids = [row[0] for row in matched]
             for _, _, row_t, raw, row_settled in matched:
@@ -2760,7 +2924,7 @@ def attach_archived_totals(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     ]
 
 
-def drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> int:
+def drop_usage_rows(hid: str, keys: Collection[_UsageDelKey]) -> int:
     """从 usage 表按 (round(s), n, root, queue) 原子移除指定主机的记录（供 ephemeral 超时重连修正）。"""
     if not keys:
         return 0
@@ -2788,6 +2952,12 @@ def has_usage(hid: str) -> bool:
     return row is not None
 
 
+def row_attempt_id(row: Mapping[str, Any]) -> str | None:
+    """任务尝试标识保存在 usage.payload，旧库与常驻机允许缺省。"""
+    value = row.get("attempt_id")
+    return value if isinstance(value, str) and value else None
+
+
 def query_usage(
     *,
     host: str | None = None,
@@ -2803,6 +2973,7 @@ def query_usage(
     ephemeral_queue: str = "ephemeral",
     name: str | None = None,
     timeout_inst: str | None = None,
+    attempt_id: str | None = None,
     require_root: bool = False,
     require_wait: bool = False,
     st_in: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -2882,6 +3053,8 @@ def query_usage(
         except ValueError:
             continue
         if isinstance(r, dict):
+            if attempt_id and row_attempt_id(r) != attempt_id:
+                continue
             if ephemeral_only and queue is None:
                 if r.get("queue") != ephemeral_queue and not r.get("eph"):
                     continue

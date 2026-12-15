@@ -461,6 +461,17 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
             f"A100 空转满 5 分钟即使 m10 仍残留也须触发 gpu_idle，实际：{snap['alerts']}",
         )
 
+    def test_releasing_alert_until_confirmed(self):
+        cfg, out_dir = _make_project(self.root)
+        hid = "example"
+        EP.register_agent(dict(project=cfg["id"], host_id=hid, instance_id="trial"), who="tester", t=T0)
+        EP.sync_agent_state(hid, instance_id="trial", meta=dict(closing=True, released=False, managed_release=True), t=T0)
+        snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0+10)
+        self.assertTrue(any("释卡未确认" in a["msg"] for a in snap["alerts"]))
+        self.assertTrue(EP.confirm_managed_release(hid, "trial", t=T0+11))
+        snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0+12)
+        self.assertFalse(any("释卡未确认" in a["msg"] for a in snap["alerts"]))
+
     def test_p2_host_down_local_requires_verify_old_instance_stopped(self):
         """复审 P2-B：本地盘实例心跳超时 host_down 须先要求核实旧实例停止并尝试拷回，不得直接建议盲目重跑。"""
         cfg, out_dir = _make_project(self.root)

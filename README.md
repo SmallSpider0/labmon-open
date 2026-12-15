@@ -161,7 +161,8 @@ labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线�
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用与目标池抢卡的后台执行与进度
 labmon/fleetgrab.py     目标池自动抢卡：任务持久化状态机（grab.json）、准入校验、主备切换暂停、在途预留与冲突判定
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、跨池模板装配、端口；自用主机当成组内的一台 mine
-labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
+labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、只读退避、错误分类与系统代理
+labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：用 colab upload 传一次性环境文件，经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）
 labmon/disk.py          共享盘：取回 worker 的扫描索引，按人汇总用量、增量、冷数据，快满与暴涨告警；GPU 负载按归属表归人 whose

@@ -1123,6 +1123,7 @@ def _dep_status_context(
                 "board_done": [],
                 "board_failed": [],
                 "board_pending": [],
+                "board_priority": [],
             }
 
     # 复用看板唯一跨主机依赖聚合 waits.board_deps_snapshot（唯一实现表 #89/#97）汇总 done/failed/pending 任务
@@ -1130,6 +1131,7 @@ def _dep_status_context(
     board_done: list[list[str]] = []
     board_failed: list[list[str]] = []
     board_pending: list[list[str]] = []
+    board_jobs: list[list] = []
     for (pid, nm), item in sorted(board.get("jobs", {}).items()):
         st = item.get("st")
         if st == "done":
@@ -1138,11 +1140,15 @@ def _dep_status_context(
             board_failed.append([pid, nm])
         elif st == "pending":
             board_pending.append([pid, nm])
+        if st in ("done", "failed", "pending"):
+            board_jobs.append([pid, nm, dict(item)])
     return {
         "peer_queues": peer_queues,
         "board_done": board_done,
         "board_failed": board_failed,
         "board_pending": board_pending,
+        "board_jobs": board_jobs,
+        "board_t": float(board.get("t") or 0.0),
     }
 
 
@@ -1616,9 +1622,13 @@ class _QueueMove:
             dep_projs = {p for _, keys in item_deps for p, _, _ in keys}
             if dep_projs:
                 dep_ctx = _dep_status_context(self.src, snap, projects=dep_projs)
+                bjobs = {(x[0], x[1]): x[2] for x in (dep_ctx.get("board_jobs") or ())} or None
                 dep_idx = WP.merge_dep_state(
                     dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
                     d_done, d_failed, d_pending,
+                    board_jobs=bjobs,
+                    board_t=float(dep_ctx.get("board_t") or 0.0),
+                    local_marks=set(d_done) | set(d_failed),
                 )
                 dep_blocked = []
                 for it_name, keys in item_deps:

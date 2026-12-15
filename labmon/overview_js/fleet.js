@@ -1146,9 +1146,10 @@ function hostsAllTab() {
         + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
         + (folded ? "" : `<div class="hwall">${pg.hosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join("")}</div>`) + `</div>`;
     }).join("");
-  const ephEndOpen = endedEphs.some(ephEndedLost) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":hosts")));
+  const ephRelN = endedEphs.filter(e => e?.releasing).length;
+  const ephEndOpen = endedEphs.some(e => e?.releasing || ephEndedLost(e)) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":hosts")));
   const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">${ephRelN === endedEphs.length ? "释卡待确认的临时实例" : "刚结束的临时实例"}（${endedEphs.length} 个${ephRelN && ephRelN < endedEphs.length ? `，含 ${ephRelN} 个释卡待确认` : ""}）</span><span class="sm mut">${ephRelN ? "释卡待确认需先核实已停止" : "关掉的开不回来，不算主机"}</span></summary>
     <div style="margin-top:8px">${ephEndedSec(endedEphs, "hosts", false)}</div></details></div>` : "";
   const fleetN = (D.fleet?.servers || []).length;
   const emptyActs = [

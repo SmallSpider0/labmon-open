@@ -772,9 +772,14 @@ def op_queue_reorder(cfg, **_ctx):
             d_done, d_failed, d_pending = _collect_disk_deps(
                 project, root, jobs, parsed, cur, done, failed, cfg.get("peer_queues"),
             )
+            bjobs_raw = cfg.get("board_jobs")
+            bjobs = {(x[0], x[1]): x[2] for x in bjobs_raw} if bjobs_raw else None
             dep_idx = _P.merge_dep_state(
                 cfg.get("board_done"), cfg.get("board_failed"), cfg.get("board_pending"),
                 d_done, d_failed, d_pending,
+                board_jobs=bjobs,
+                board_t=float(cfg.get("board_t") or 0.0),
+                local_marks=set(d_done) | set(d_failed),
             )
             dep_blocked = []
             for n in names:

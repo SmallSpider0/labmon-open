@@ -996,20 +996,22 @@ async function ephStopAct(act, d = {}) {
 }
 // 刚结束的临时实例（#677）：关掉的实例开不回来，不再作为主机（快照 ephemeral_ended，不在 hosts）。总览、「我的 Colab」与旧主机地址共用这一份列表：
 // 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
-const ephEndedLost = e => !e?.released && !!(e?.lost_jobs || []).length;
-const endedAlerts = () => (D.ephemeral_ended || []).filter(ephEndedLost)
-  .map(e => ({to: "user", msg: `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "失联超时"}`}));
+const ephEndedLost = e => !e?.released && !e?.releasing && !!(e?.lost_jobs || []).length;
+const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || ephEndedLost(e))
+  .map(e => ({to: "user", msg: e.releasing
+    ? `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）释卡待确认：${e.error || "实例可能仍在计费，请核对 colab stop"}`
+    : `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "失联超时"}`}));
 function ephEndedRows(es, where) {
   const now = D.generated || Date.now() / 1000;
   return `<div class="ulist colab-inst-list">${es.map(e => {
     const st = hostState(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
     const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
     const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
-    const note = e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
+    const note = e.releasing ? (e.error || "释卡未确认，实例可能仍在计费，请核对 colab stop") : e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
     const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
     return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
-      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} 结束` : ""} · ${esc(note)}</div>
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${e.releasing ? "b-warn" : lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${e.releasing ? "释卡待确认" : lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${e.releasing ? "进入释卡待确认" : "结束"}` : ""} · ${esc(note)}</div>
       ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
       <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
   }).join("")}</div>`;
@@ -1017,10 +1019,15 @@ function ephEndedRows(es, where) {
 // 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
 function ephEndedSec(es, where, title = true) {
   if (!es.length) return "";
+  const relN = es.filter(e => e?.releasing).length;
   const lostN = es.filter(ephEndedLost).length;
-  const lostHtml = lostN ? `<span style="color:var(--bad)">${lostN} 个中断了任务</span>` : "";
-  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">刚结束的临时实例</b><span class="sm mut">${es.length} 个${lostHtml ? `，${lostHtml}` : ""}</span>` : lostHtml ? `<span class="sm">${lostHtml}</span>` : ""}
-      <span class="sm mut" ${tip("关掉的临时实例开不回来，不再作为主机显示；已释放的留 1 小时，中断了任务的留 24 小时。用量按规格记在「我的 Colab → 近期使用情况」")}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
+  const parts = [];
+  if (relN) parts.push(`<span style="color:var(--warn)">${relN} 个释卡待确认</span>`);
+  if (lostN) parts.push(`<span style="color:var(--bad)">${lostN} 个中断了任务</span>`);
+  const tagHtml = parts.join("，");
+  const headText = relN === es.length ? "释卡待确认的临时实例" : "刚结束的临时实例";
+  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${headText}</b><span class="sm mut">${es.length} 个${tagHtml ? `，${tagHtml}` : ""}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
+      <span class="sm mut" ${tip("关掉的临时实例开不回来，不再作为主机显示；释卡待确认实例需核实已停止后才可清理；已释放的留 1 小时，中断了任务的留 24 小时。用量按规格记在「我的 Colab → 近期使用情况」")}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
     ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
     ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
     ${ephEndedRows(es, where)}`;
@@ -1029,13 +1036,16 @@ function ephEndedSec(es, where, title = true) {
 function ephEndedCard(e, where = "host") {
   const isDrw = where === "host-drw";
   const foot = `<div class="sm mut" style="margin-top:6px">再要卡请重新抢；这次的用量按规格记在 <a href="${esc(DH.colab())}" data-drw="${esc(DH.colab())}">我的 Colab → 近期使用情况</a>。${isDrw ? "" : ` <a href="#/hosts">返回主机页</a>`}</div>`;
-  return `<div class="card"><div class="chd wrap"><b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span></div>
+  const hd = e?.releasing
+    ? `<b>这台临时实例释卡待确认</b><span class="sm mut">实例可能仍在计费，请先核实已停止</span>`
+    : `<b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span>`;
+  return `<div class="card"><div class="chd wrap">${hd}</div>
     <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false)}${foot}</div></div>`;
 }
 // 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
 let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
 function canCleanEphemeral(e) {
-  if (!LIVE || !ME?.write || !e?.project) return false;
+  if (!LIVE || !ME?.write || !e?.project || e?.releasing) return false;
   if (ME.admin) return true;
   return (ME.own || []).includes(e.project);
 }
@@ -1065,11 +1075,13 @@ async function ephCleanAct(act, d = {}) {
   const isAll = act === "open-all" || act === "go-all";
   const key = isAll ? `all:${where}` : `${host}:${where}`;
   if (act === "open" || act === "open-all") {
+    let instId = "";
     if (!isAll) {
       const e = (D.ephemeral_ended || []).find(x => x.id === host);
       if (!e || !canCleanEphemeral(e)) return;
+      instId = e.instance_id || "";
     }
-    popToggle("eph-clean", key, {busy: false, err: null});
+    popToggle("eph-clean", key, {busy: false, err: null, instId});
     EPH_CLEAN_ERR = null;
     return render(false);
   }
@@ -1077,7 +1089,7 @@ async function ephCleanAct(act, d = {}) {
     const pop = POP;
     pop.busy = true; pop.err = null; render(false);
     try {
-      const payload = isAll ? {} : {host_id: host};
+      const payload = isAll ? {} : (pop.instId ? {host_id: host, instance_id: pop.instId} : {host_id: host});
       const r = await postJSON("api/ephemeral/cleanup", payload);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);

@@ -1321,7 +1321,9 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
 def _voided(hosts: list[dict], t: float) -> list[dict]:
     """停下重排的任务（作废、被挤掉（对方或同卡让出显存的任务回卡）、跟着成组的同伴停下）给 labmon wait 的消息（近一天的）；job 是 [项目, 任务]，labmon wait --job 按它认等的任务被作废。"""
     how = {"squeeze": "被挤掉", "gang": "跟着成组的同伴停下"}
-    return [{"key": f"void:{e['id']}:{v['name']}:{v['t']}", "projects": [v["project"]] if v.get("project") else None, "job": [v.get("project"), v["name"]],
+    return [{"key": f"void:{e['id']}:{v.get('project') or ''}:{v['name']}:{v['t']}" + (f":{v['attempt_id']}" if v.get("attempt_id") else ""),
+             "projects": [v["project"]] if v.get("project") else None, "job": [v.get("project"), v["name"]],
+             **({"attempt_id": v["attempt_id"]} if v.get("attempt_id") else {}),
              "msg": f"{e['label']} 上的 {v['name']} " + how.get(v.get("how"), "作废") + f"：{v['why']}，"
              + ("已重新排队" if v.get("kind") != "slot" else "单元已停下，要重新申请")}
             for e in hosts for v in (e.get("status") or {}).get("voided") or [] if t - v["t"] < 86400]
@@ -2306,7 +2308,7 @@ def _keep_usage(
     t: float,
     idx: dict,
     *,
-    replace_keys: set[tuple[int, str, str, str]] | None = None,
+    replace_keys: set[DB._UsageDelKey] | set[tuple[int, str, str, str]] | None = None,
 ) -> None:
     """worker 的用量记录（任务结束时一行）去重写入内置 SQLite usage 表，存 30 天，只留时间线与调度卡要的几项：
     SSH 每次取最后 60 行，Agent 同步返回 200 前即直落库；唯一键 (host, s, n, root, queue) 防丢防重。
@@ -2314,9 +2316,10 @@ def _keep_usage(
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
     if not rows and not replace_keys:
         return
+    from .worker.pure import usage_unknown
     cutoff = t - USAGE_KEEP_S
     formatted: list[dict] = []
-    expired_keys: set[tuple[int, str, str, str]] = set()
+    expired_keys: set[DB._UsageDelKey] = set()
     for r in rows:
         if not isinstance(r, dict):
             continue
@@ -2326,16 +2329,17 @@ def _keep_usage(
         if e < cutoff:
             if replace_keys and isinstance(s0, (int, float)) and not isinstance(s0, bool):
                 expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or "")))
+                expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or ""), DB.row_attempt_id(r)))
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue
-        st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+        st = "stop" if r.get("requeued") or r.get("void") else "unknown" if usage_unknown(r) else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
         g = r.get("gpus") or []
         row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
                "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
         # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过）、累计用量口径字段（#1128），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
-        for k in ("min", "sus", "cards", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        for k in ("attempt_id", "min", "sus", "cards", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)

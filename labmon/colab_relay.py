@@ -18,15 +18,19 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
-from typing import TYPE_CHECKING, Any, Callable, Optional, Required, Sequence, Tuple, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Callable, Required, Sequence, TypedDict, Unpack, cast
 
 from . import client
+from . import colab_cli as CC
+from .colab_cli import Runner as Runner
 from . import ephemeral as EP
 from . import labmon_ephemeral as LE
 from .worker import pure as WP
@@ -37,15 +41,15 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 DEFAULT_PROBE_TIMEOUT = 30.0
 FIRST_PROBE_TIMEOUT_MIN = 45.0
-FIRST_PROBE_RETRIES = 2
-FIRST_PROBE_BACKOFF_S = (2.0, 4.0)
+FIRST_PROBE_BACKOFF_S = CC.BACKOFF
+FIRST_PROBE_RETRIES = len(CC.BACKOFF)
 DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
 _RELAY_ENTRIES = ("relay_probe", "relay_signal")
 _REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check")      # 后两个给 labmon colab launch / keepalive（#675，colab_launch.py）
 
-Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
+_default_runner = CC.transport
 
 if TYPE_CHECKING:
     class _TrackerArgs(TypedDict, total=False):
@@ -88,6 +92,10 @@ if TYPE_CHECKING:
 
 class ProbeError(RuntimeError):
     """这一轮 colab exec 没拿到结果（连不上、超时、输出不全）。"""
+
+    def __init__(self, message: str, kind: str = "other") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -170,6 +178,8 @@ def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
 
     全是 ASCII（非 ASCII 字符一律转义），不用 sys.argv，跑完删掉临时函数，不留在 kernel 的全局变量里。
     """
+    if "env" in args or any(k in args for k in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")):
+        raise ValueError("禁止在远端源码中传入环境变量")
     if entry not in _REMOTE_ENTRIES:
         raise ValueError("未知的远端入口：{}".format(entry))
     return (
@@ -211,35 +221,30 @@ def parse_marked_json(text: str) -> dict[str, Any]:
     clean = _ANSI_RE.sub("", text or "")
     s_idx = clean.rfind(_BEGIN_MARK)
     if s_idx < 0:
-        raise ProbeError("远端输出缺少结果标记：{}".format(clean.strip()[:240] or "（空输出）"))
+        raise ProbeError("远端输出缺少结果标记")
     e_idx = clean.find(_END_MARK, s_idx + len(_BEGIN_MARK))
     if e_idx < 0:
-        raise ProbeError("远端输出不完整（缺少结束标记）：{}".format(clean[s_idx:s_idx + 240]))
+        raise ProbeError("远端输出不完整（缺少结束标记）")
     try:
         obj = json.loads(clean[s_idx + len(_BEGIN_MARK):e_idx].strip())
-    except ValueError as exc:
-        raise ProbeError("远端 JSON 解析失败：{}".format(exc)) from exc
+    except ValueError:
+        raise ProbeError("远端 JSON 解析失败") from None
     if not isinstance(obj, dict):
         raise ProbeError("远端返回结果须为 JSON 对象")
     return obj
 
 
-def _default_runner(argv: Sequence[str], timeout: float, stdin_text: str | None = None) -> tuple[int, str, str]:
-    """在本机跑 colab CLI：去掉 LABMON_TOKEN / LABMON_AGENT_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
-    env = {k: v for k, v in os.environ.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    env.setdefault("PYTHONUTF8", "1")
-    proc = subprocess.run(
-        list(argv),
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=max(1.0, float(timeout)),
-        env=env,
-    )
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> None:
+    """本机只暂存一次启动的环境，上传输出不可回显。"""
+    fd, path = tempfile.mkstemp(prefix=".labmon_env_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(env, stream)
+        rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout)
+        if rc:
+            raise ProbeError("colab upload " + CC.diagnostic(err or out))
+    finally:
+        os.unlink(path)
 
 
 def exec_remote(
@@ -251,17 +256,48 @@ def exec_remote(
     colab_config: str | None = None,
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
+    wait: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
     argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
+    env = None
+    if entry == "launch_detached":
+        args = args.copy()
+        env = args.pop("env", None)
+    remote_path = None
+    if env:
+        if any(v and (v in str(argv) or v in str(args)) for k, v in env.items() if k.endswith("_TOKEN")):
+            raise ProbeError("启动参数含敏感信息，已拒绝发送")
+        remote_path = "/content/.labmon_env_" + secrets.token_hex(16)
+        args["env_path"] = remote_path
+    source = build_remote_py_source(entry, args)
     try:
-        rc, out, err = runner(argv, timeout + 5.0, build_remote_py_source(entry, args))
+        if remote_path and env:
+            upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
+            _upload_env(runner, [*upload, remote_path], env, timeout)
+        rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
+        if rc:
+            detail = err + "\n" + out
+            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.diagnostic(detail, command="exec"), CC.classify_error(detail, command="exec"))
+        result = parse_marked_json(out + "\n" + err)
+        if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
+            raise ProbeError("远端返回含敏感信息，已丢弃")
+        if not result.get("error"):
+            remote_path = None
+        return result
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ProbeError("colab exec 没跑成：{}".format(exc)) from exc
-    combined = "\n".join(x for x in (out, err) if x)
-    if rc != 0:
-        raise ProbeError("colab exec 退出码 {}：{}".format(rc, _ANSI_RE.sub("", combined).strip()[:240] or "无输出"))
-    return parse_marked_json(combined)
+        raise ProbeError("Colab " + CC.diagnostic(str(exc)), CC.classify_error(str(exc))) from None
+    finally:
+        if remote_path:
+            # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
+            cleanup = f"import os\ntry: os.unlink({remote_path!r})\nexcept FileNotFoundError: pass"
+            try:
+                rc, _, _ = CC.colab(runner, argv, timeout, cleanup)
+            except (OSError, subprocess.SubprocessError):
+                rc = -1
+            if rc:
+                print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
 
 
 def post_via_client(url: str, token: str, payload: dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> tuple[int, dict[str, Any]]:
@@ -363,13 +399,18 @@ class ColabRelay:
         self.tailer = LE._LogTailer(log_path) if log_path else None
         self.wake = threading.Event()
         self.local_sig = 0
-        self.sync = EP.PeriodicSync(colab_bin)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
+        self.sync = EP.PeriodicSync(colab_bin, colab_config=colab_config)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
     def call_remote(self, entry: str, args: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         eff = self.probe_timeout if timeout is None else max(1.0, float(timeout))
         return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config, server=self.server,
-                           timeout=eff)
+                           timeout=eff, wait=self._backoff)
+
+    def _backoff(self, delay: float) -> None:
+        self._wait(delay)
+        if self.local_sig:
+            raise ProbeError("本机中断")
 
     def probe(self, *, first: bool = False, pgid: int | None = None) -> dict[str, Any]:
         args: dict[str, Any] = {"first": first, "drive_root": self.drive_root, "pid": self.pid,
@@ -385,14 +426,14 @@ class ColabRelay:
         """释放远端实例：本机 colab [--config P] stop [-s S]（EphemeralTracker 的 releaser）。"""
         argv = build_colab_argv(self.colab_bin, "stop", colab_config=self.colab_config, server=self.server)
         try:
-            rc, out, err = self._runner(argv, max(30.0, self.probe_timeout), None)
+            rc, out, err = CC.colab(self._runner, argv, max(30.0, self.probe_timeout))
         except (OSError, subprocess.SubprocessError) as exc:
-            print("[labmon-colab-relay] 本机执行 colab stop 失败：{}".format(exc), file=sys.stderr, flush=True)
+            print("[labmon-colab-relay] 本机执行 colab stop 失败：{}".format(CC.diagnostic(str(exc))), file=sys.stderr, flush=True)
             return
         if rc == 0:
             print("[labmon-colab-relay] 已经本机 colab stop 释放远端实例", file=sys.stderr, flush=True)
         else:
-            msg = _ANSI_RE.sub("", "\n".join(x for x in (out, err) if x)).strip()[:200]
+            msg = CC.diagnostic(err or out)
             print("[labmon-colab-relay] colab stop 返回 {}：{}".format(rc, msg or "无输出"), file=sys.stderr, flush=True)
 
     # ---- 主循环 ----
@@ -474,12 +515,19 @@ class ColabRelay:
             signal.signal(signal.SIGTERM, _on_sig)
             signal.signal(signal.SIGINT, _on_sig)
         try:
-            try:
-                tracker, sampler, first = start(self, **tracker_kw)
-            except ProbeError:
-                if self.local_sig:
-                    return self._detach()
-                raise
+            while not self.local_sig:
+                try:
+                    tracker, sampler, first = start(self, **tracker_kw)
+                    break
+                except ProbeError as exc:
+                    if self.local_sig:
+                        return self._detach()
+                    if exc.kind != "offline":
+                        raise
+                    print("[labmon-colab-relay] 本机离线，等待网络恢复", file=sys.stderr)
+                    self._wait(self.interval)
+            else:
+                return self._detach()
             if self.local_sig:
                 return self._detach()
             print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}，instance_id={}{}，ttl={}s；令牌只在本机）".format(
@@ -510,6 +558,14 @@ class ColabRelay:
                         self.sync.tick()
                         break
                     except ProbeError as exc:
+                        if self.local_sig:
+                            return self._detach()
+                        if exc.kind == "reclaimed":
+                            print("[labmon-colab-relay] 会话已回收，退出中继", file=sys.stderr)
+                            return 3
+                        if exc.kind == "offline":
+                            print("[labmon-colab-relay] 本机离线，等待网络恢复", file=sys.stderr)
+                            continue
                         fails += 1
                         print("[labmon-colab-relay] 本轮远端探测失败（连续第 {} 次）：{}".format(fails, exc), file=sys.stderr, flush=True)
                         if self.max_probe_fails and fails >= self.max_probe_fails:
@@ -530,27 +586,7 @@ def start(relay: ColabRelay, **tracker_kw: Unpack[_TrackerOptions]) -> tuple[LE.
     首轮遇到瞬时 ProbeError 按短退避重试（不重试远端明确返回的 error，如目标不存在/云盘未挂）。
     远端核对不过抛 RuntimeError（同 attach），colab exec 连续不通抛 ProbeError。
     """
-    attempts = 1 + max(0, int(FIRST_PROBE_RETRIES))
-    first: dict[str, Any] | None = None
-    for idx in range(attempts):
-        try:
-            first = relay.probe(first=True)
-            break
-        except ProbeError as exc:
-            if relay.local_sig or idx + 1 >= attempts:
-                raise
-            delay = FIRST_PROBE_BACKOFF_S[min(idx, len(FIRST_PROBE_BACKOFF_S) - 1)]
-            print(
-                "[labmon-colab-relay] 首轮远端探测失败（第 {}/{} 次），{:g} 秒后重试：{}".format(
-                    idx + 1, attempts, delay, exc
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
-            relay._wait(delay)
-            if relay.local_sig:
-                raise
-    assert first is not None
+    first = relay.probe(first=True)
     if first.get("error"):
         raise RuntimeError(str(first["error"]))
     relay.starttime = first.get("starttime")

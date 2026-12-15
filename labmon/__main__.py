@@ -1095,8 +1095,11 @@ def cmd_colab(argv: list[str]) -> int:
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
     CL.add_colab_args(stp)
+    stp.add_argument("--host-id", default=None, help="可选：与 --instance-id 成对使用，停止成功后给出对应实例的核实确认清理命令（不自动跳过核对）")
+    stp.add_argument("--instance-id", default=None, help="可选：与 --host-id 成对使用，用于生成对应实例的人工核实确认清理命令")
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
+    sp.add_argument("--colab-config", default=None, help="指定 google-colab-cli 配置文件路径（透传给 `colab --config`）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
@@ -1112,6 +1115,8 @@ def cmd_colab(argv: list[str]) -> int:
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
     cp.add_argument("--all", action="store_true", dest="all_ended", help="清理当前账号有权清理的全部已结束临时主机（跳过在线实例）")
+    cp.add_argument("--confirm-released", action="store_true", help="人工核实已停止后，按 --instance-id 确认并清理释卡未确认的非托管临时主机")
+    cp.add_argument("--instance-id", default=None, help="与 --confirm-released 配合使用，核对要确认释卡的实例标识")
     rp = sub.add_parser("relay", help="纯内网看板中继模式：本机拉取远端 Colab 指标与日志增量并直连转发看板（绝不下发令牌到远端）")
     LE._add_track_args(
         rp,
@@ -1127,7 +1132,7 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
+        return EP.sync_colab_usage(colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
     if a.sub == "subscription":
         return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":
@@ -1136,9 +1141,11 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
                                 colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
     if a.sub == "stop":
-        return CL.stop_cli(colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
+        return CL.stop_cli(colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server,
+                           host_id=a.host_id, instance_id=a.instance_id)
     if a.sub == "cleanup":
-        return EP.cleanup_cli(host_id=a.host_id, project=a.project, all_ended=a.all_ended)
+        return EP.cleanup_cli(host_id=a.host_id, project=a.project, all_ended=a.all_ended,
+                              confirm_released=a.confirm_released, instance_id=a.instance_id)
     if a.sub == "relay":
         return CR.relay_cli(
             project=a.project,

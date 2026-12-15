@@ -966,6 +966,7 @@ class _Job:
         phase: str = "running",
     ) -> None:
         self.id = jid
+        self.attempt_id = os.environ.get("LABMON_ATTEMPT_ID")
         self.gpus = list(gpus)
         self.est_min = est_min
         self.artifact_dir = artifact_dir
@@ -1000,6 +1001,7 @@ class _Job:
 
     def snapshot(self) -> Dict[str, Any]:
         snap = {
+            **({"attempt_id": self.attempt_id} if self.attempt_id else {}),
             "id": self.id,
             "status": self.status,
             "gpus": list(self.gpus),
@@ -2513,12 +2515,23 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     """`labmon colab launch`（#675）在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
 
     args：argv（命令；给了 client_path 时是 labmon_ephemeral 的子命令与参数）、log（标准输出与错误都写这里，覆盖）、cwd、
-    env（只放进子进程环境，如本机带来的 LABMON_URL / LABMON_TOKEN；不进 kernel 的 os.environ、不写盘）、
+    env_path（一次性环境文件，读取后立即删除）、
     client_path 与 client_z（zlib 压缩再 base64 的客户端源码，给了就先原子写到 client_path）。
     返回 {pid, starttime, log}；起不来只带 error。
     """
     import base64
     import zlib
+    env = dict(os.environ)
+    path = args.get("env_path")
+    if path:
+        try:
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    env.update(json.load(stream))
+            finally:
+                os.unlink(path)
+        except (OSError, ValueError, TypeError):
+            return {"error": "远端启动环境读取或清理失败"}
     log = os.path.abspath(os.path.expanduser(str(args["log"])))
     client = args.get("client_path")
     argv = [str(x) for x in args.get("argv") or []]
@@ -2558,14 +2571,12 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
             return {"error": "没有要启动的命令"}
         if cwd and not os.path.isdir(cwd):
             return {"error": "远端工作目录不存在：{}".format(cwd)}
-        env = dict(os.environ)
-        env.update({str(k): str(v) for k, v in (args.get("env") or {}).items()})
         env["PYTHONUNBUFFERED"] = "1"
         with open(log, "wb") as out:
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                     start_new_session=True, close_fds=True)
-    except (OSError, ValueError) as e:
-        return {"error": "远端启动失败：{}".format(e)}
+    except (OSError, ValueError, TypeError):
+        return {"error": "远端启动失败，请检查命令和工作目录"}
     info = _read_proc_stat(proc.pid)
     return {"pid": proc.pid, "starttime": info[1] if info else None, "log": log}
 
@@ -2603,7 +2614,12 @@ def launch_check(args: Dict[str, Any]) -> Dict[str, Any]:
                     out["offset"] = fh.tell()
         if args.get("tail"):
             res = _read_log_chunk(log, tail_bytes=LAUNCH_TAIL_BYTES)
-            out["tail"] = res[2].decode("utf-8", "replace") if res is not None else ""
+            tail = res[2].decode("utf-8", "replace") if res is not None else ""
+            if args.get("diagnostic_only") and tail:
+                # 启动日志可能来自自定义客户端，绝不把原文写入内核输出历史。
+                tail = next((s for s in ("上报被拒", "注册临时 Agent 主机失败", "未找到令牌", "工作目录不存在")
+                             if s in tail), "请在远端核对启动日志")
+            out["tail"] = tail
     return out
 
 

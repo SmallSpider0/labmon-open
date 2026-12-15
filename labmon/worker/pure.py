@@ -1158,6 +1158,11 @@ def normalize_hold(name, h):
     return dict(h, ngpu=0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
 
 
+def usage_unknown(row):
+    """明确未知的运行结果不能作为 afterany 的结束证据。"""
+    return any(row.get(k) == "unknown" for k in ("st", "status", "rc"))
+
+
 def job_key(name, project):
     """任务名（可带 项目/ 前缀）→ (项目, 任务)；不带前缀的是 project。
     清单 after= / afterany=（dep_keys）与看板 labmon wait --job 共用。"""
@@ -1818,6 +1823,8 @@ def encode_deps_board(jobs, lanes, t, *, skew_s=0, ref_keys=(), refresh_bucket=N
     for (pid, nm), item in sorted(chosen, key=lambda kv: kv[0]):
         st = item["st"]
         entry = {"s": DEPS_BOARD_ST_ENCODE[st], "h": _ne_str(item.get("host"), "")}
+        if _ne_str(item.get("attempt_id")):
+            entry["attempt_id"] = item["attempt_id"]
         if st == "pending":
             sel_pend.add((pid, nm))
             eta, held, st_t = _num(item.get("eta")), _ne_str(item.get("held")), _num(item.get("st_t"))
@@ -1879,6 +1886,7 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=DEP_ST
                 jobs_out[(proj, nm)] = {
                     "st": st,
                     "host": _ne_str(item.get("h"), ""),
+                    **({"attempt_id": item["attempt_id"]} if _ne_str(item.get("attempt_id")) else {}),
                     "t1": _num(item.get("t1")),
                     "eta": _num(item.get("e")),
                     "held": _ne_str(item.get("held")),
@@ -2071,6 +2079,7 @@ def merge_dep_state(
     disk_failed,
     disk_pending,
     *,
+    disk_unknown=None,
     board_jobs=None,
     board_t=0.0,
     board_stale=False,
@@ -2082,15 +2091,15 @@ def merge_dep_state(
 ):
     """合并看板快照（含 deps_board 中转状态）与本地/同盘实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'|'stale'}（Python 3.8 纯函数）。
 
-    - 兼容既有 6 位置参数（queuectl / worker.ops）：实盘标记覆盖旧快照（冲突按 failed 保守），实盘 pending 盖过历史结果；
+    - 兼容既有 6 位置参数（queuectl / worker.ops）：实盘标记覆盖旧快照，实盘 pending 盖过历史结果，board_priority 中的带身份外部 pending 覆盖无身份旧本盘终态；
     - 传入 board_jobs（来自 parse_deps_board，Worker.dep_state 消费）时：
       1. 跳过来源为本机（self_host）或同盘在用同伴（peer_hosts）的条目；
-      2. 本机/同盘 pending（disk_pending）始终优先；
+      2. 本机/同盘真实活跃 pending（disk_pending）始终优先；本盘历史 unknown（disk_unknown）可被新鲜且更晚的远端终态覆盖；
       3. 外部 pending 盖过本机旧终态，除非本机用量记录结束时刻 local_ts[k] 严格晚于 board_t；
       4. 双侧均为终态时按时间戳 t1 较新者胜出（非陈旧且存在明确更新 t1 时允许外部覆盖本机）；
       5. 陈旧边界（board_stale=True，fail-closed）：看板中转的 done 降级为 'stale'（不放行），
          failed 仍保留 'failed' 阻断 after=（afterany= 由调用方结合 board_stale 拒绝放行）；
-      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used，供调用方精确区分陈旧外部来源与本地来源。"""
+      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used。"""
     if board_jobs is None:
         idx = {}
         for x in (board_done or ()):
@@ -2112,6 +2121,8 @@ def merge_dep_state(
         idx[(x[0], x[1])] = "done"
     for x in (disk_failed or ()):
         idx[(x[0], x[1])] = "failed"
+    for x in (disk_unknown or ()):
+        idx[(x[0], x[1])] = "unknown"
     d_pend = {(x[0], x[1]) for x in (disk_pending or ())}
     for k in d_pend:
         idx[k] = "pending"
@@ -2142,7 +2153,7 @@ def merge_dep_state(
         cur = idx.get(k)
         if bst == "pending":
             # 看板已按目标机时钟换算 board_t，容差 0s：本机终态严格晚于 board_t 时不被旧外部 pending 覆盖
-            if cur in ("done", "failed") and bt > 0.0 and terminal_supersedes(lts.get(k), bt, 0.0):
+            if not bj.get("attempt_id") and cur in ("done", "failed") and bt > 0.0 and terminal_supersedes(lts.get(k), bt, 0.0):
                 continue
             _set_from_board(k, "pending")
             continue
@@ -2155,13 +2166,16 @@ def merge_dep_state(
         bt1 = bj.get("t1")
         lt1 = lts.get(k)
         if board_stale:
-            if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and k not in lmarks:
+            if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and (cur == "unknown" or k not in lmarks):
                 _set_from_board(k, "failed")
             continue
         if bt1 is not None and lt1 is not None and bt1 > lt1:
             _set_from_board(k, bst)
-        elif bt1 is not None and lt1 is None and k not in lmarks:
+        elif bt1 is not None and lt1 is None and (cur == "unknown" or k not in lmarks):
             _set_from_board(k, bst)
+    for k, v in list(idx.items()):
+        if v == "unknown":
+            idx[k] = "pending"
     return idx
 
 

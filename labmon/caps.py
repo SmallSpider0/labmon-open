@@ -181,6 +181,7 @@ class HostDisplayFields(_HostTraits, total=False):
     auto_res: dict | None
     renew: dict | None
     released: bool
+    releasing: bool
     release_reason: str | None
     grace_until: float | None
     handover_until: float | None

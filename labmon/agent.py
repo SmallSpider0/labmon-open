@@ -287,7 +287,7 @@ def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, insta
     return EP.active_agent_host(hid)
 
 
-def auth(headers: Message | Mapping[str, str], *, t: float | None = None) -> AgentIdent:
+def auth(headers: Message | Mapping[str, str], *, t: float | None = None, sync_only: bool = False) -> AgentIdent:
     """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
     t = time.time() if t is None else t
     raw_auth = (headers.get("Authorization") or "").strip()
@@ -312,7 +312,7 @@ def auth(headers: Message | Mapping[str, str], *, t: float | None = None) -> Age
         allow_offline_ephemeral=is_eph_tok,
         instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
     )
-    if h is None:
+    if h is None or (h.get("releasing") and not sync_only):
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
     if is_eph_tok:
         if CP.host_caps(h).source != "ephemeral":
@@ -1171,6 +1171,7 @@ class _AgentSync:
                 usage=self.usage,
                 client_clock=self.clock,
                 instance_id=instance_id,
+                defer_drop=bool(self.usage),
                 t=t,
             )
             if not eph_res or eph_res.get("stale_instance"):
@@ -1213,7 +1214,11 @@ class _AgentSync:
                             r2["mem_gb"] = round(float(mem_gb), 2)
                         enriched_usage.append(r2)
                     saved_usage = enriched_usage
-                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
+                    drop_keys = (eph_res or {}).get("drop_usage_keys") or None
+                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx, replace_keys=drop_keys)
+                    if drop_keys:
+                        from . import ephemeral as EP
+                        EP.clear_pending_drop_keys(hid, instance_id, drop_keys)
                 else:
                     OV._keep_usage(sd, hid, self.usage, t, gpu_idx)
         return h, is_eph, eph_res, saved_usage
@@ -1342,11 +1347,14 @@ def sync(
         merged_spec = _merged_probe_spec(hid, h)
 
         with ch.cond:
-            cmds = list(ch.pending)
-            ch.pending.clear()
+            if eph_res and eph_res.get("closing"):
+                cmds = []
+            else:
+                cmds = list(ch.pending)
+                ch.pending.clear()
             probe_specs = dict(ch.probe_specs)
 
-        put_files, put_sig = _load_put(hid)
+        put_files, put_sig = ({}, "") if eph_res and eph_res.get("closing") else _load_put(hid)
         client_put_sig = str(body.get("put_sig") or "")
         send_put = put_files if (put_files and put_sig != client_put_sig) else None
 
@@ -1363,7 +1371,7 @@ def sync(
                 wake_projects.add(str(eph_res["project"]))
         if eph_res.get("want_stop") and not eph_res.get("closing"):
             eph_action = "stop"
-        if eph_res.get("closing"):
+        if eph_res.get("closing") and not eph_res.get("releasing"):
             EP.finalize_closed_agent(hid, instance_id=instance_id, token_hash=token_hash)
 
     resp = {

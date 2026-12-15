@@ -630,11 +630,13 @@ class TestCli(LargeTest):
             seen.update(kw)
             return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
 
-        with mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_x", "KEEP_ME": "1"}), mock.patch.object(CR.subprocess, "run", side_effect=fake_run):
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_x", "LABMON_AGENT_TOKEN": "fake", "KEEP_ME": "1"}), \
+                mock.patch.object(CR.CC, "_system_proxy", return_value={}), mock.patch.object(CR.subprocess, "run", side_effect=fake_run):
             self.assertEqual(CR._default_runner(["colab", "exec"], 15.0, "print(1)"), (0, "ok", ""))
         self.assertEqual(seen["input"], "print(1)")
         self.assertEqual(seen["encoding"], "utf-8")
         self.assertNotIn("LABMON_TOKEN", seen["env"])
+        self.assertNotIn("LABMON_AGENT_TOKEN", seen["env"])
         self.assertEqual(seen["env"]["KEEP_ME"], "1")
 
     def test_cli_validation_and_dispatch(self):

@@ -10,7 +10,7 @@
   每 15 分钟顺带同步一次 CU 余额（ephemeral.PeriodicSync，与 relay 共用，#700）。
 - stop：本机 `colab stop`，再走 `ephemeral.sync_colab_usage` 核对活跃数并同步看板。
 远端只跑 labmon_ephemeral 里现成的 launch_detached / launch_check，经 colab_relay.exec_remote 同一套 stdin 机制送过去。
-不做文件传输、环境安装或代码同步；令牌只放进远端子进程的环境变量，不进命令行、不写盘、不打印。
+不做文件传输、环境安装或代码同步；令牌只放进远端子进程的环境变量，经一次性环境文件传递，不进 exec 源码和命令行。
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
 
 from . import caps as CP
 from . import client
+from . import colab_cli as CC
 from . import colab_relay as CR
 from . import ephemeral as EP
 from . import labmon_agent as LA
@@ -204,6 +205,8 @@ def _remote_env(ns: argparse.Namespace, *, sub: str | None = None) -> tuple[dict
     - 令牌一律放进远端子进程环境变量；地址取参数、本机环境或 client.url_info() 合并后的公网入口。"""
     env: dict[str, str] = {}
     if sub == "worker":
+        if os.environ.get("LABMON_MANAGED_RELEASE") == "1":
+            env["LABMON_MANAGED_RELEASE"] = "1"
         ag_tok = (getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()
         if ag_tok:
             env["LABMON_AGENT_TOKEN"] = ag_tok
@@ -227,6 +230,8 @@ def _remote_env(ns: argparse.Namespace, *, sub: str | None = None) -> tuple[dict
                 f"常规运行任务与队列请优先使用主力模式 `labmon colab launch worker`（已登录即可自动预换单实例临时令牌，无需导出 LABMON_TOKEN）"
             )
         env["LABMON_TOKEN"] = tok
+        if os.environ.get("LABMON_ATTEMPT_ID"):
+            env["LABMON_ATTEMPT_ID"] = os.environ["LABMON_ATTEMPT_ID"]
     if not ns.url:
         url = (os.environ.get("LABMON_URL") or "").strip()
         if not url:
@@ -301,6 +306,7 @@ def _rollback_pre_reg(pre_reg: _PreRegistration | None, *, reason: str, cancel_i
     meta: dict[str, Any] = {
         "closing": True,
         "released": False,
+        "release_pending": False,
         "release_reason": reason,
     }
     if cancel_if_unsynced:
@@ -337,7 +343,7 @@ def _rollback_pre_reg(pre_reg: _PreRegistration | None, *, reason: str, cancel_i
         client.call(
             "POST",
             "/api/ephemeral/cleanup",
-            {"host_id": hid, "project": pid},
+            {"host_id": hid, "project": pid, "instance_id": pre_reg["instance_id"]},
             timeout=10,
             patience=0,
             idem=False,
@@ -363,28 +369,29 @@ def _wait_launch_online(
     sleep: Sleep,
 ) -> bool:
     """轮询远端 `launch_check` 直到进程上线、提前退出或超时；上线返回 True，失败已打印提示并视情回滚预注册后返回 False。"""
-    check: dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True}
+    check: dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True, "diagnostic_only": True}
     deadline = time.monotonic() + max(0.0, float(wait_s))
     gap, res, last_err = FIRST_CHECK_S, {}, None
     while True:
         sleep(min(gap, max(0.0, deadline - time.monotonic())))
         gap = CHECK_EVERY_S
-        try:
-            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, **kw)
-            last_err = None
-            check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
-        except CR.ProbeError as e:
-            last_err = str(e)
-            print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
-        if last_err is None and res.get("online"):
-            return True
-        if last_err is None and not res.get("alive"):
-            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
-            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
-            print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
-            _print_tail(res.get("tail") or "", log)
-            print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
-            return False
+        if time.monotonic() < deadline:
+            try:
+                res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, deadline=deadline, **kw)
+                last_err = None
+                check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
+            except CR.ProbeError as e:
+                last_err = str(e)
+                print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
+            if last_err is None and res.get("online"):
+                return True
+            if last_err is None and not res.get("alive"):
+                # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
+                _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
+                print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
+                _print_tail(res.get("tail") or "", log)
+                print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
+                return False
         if time.monotonic() >= deadline:
             print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(wait_s)), file=sys.stderr)
             if last_err:
@@ -440,6 +447,7 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
     remote: dict[str, Any] = {"cwd": a.cwd}
+    local_tok = None
     pre_reg: _PreRegistration | None = None
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
@@ -452,7 +460,6 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
         if sub == "worker":
             clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
             zipapp_b64 = None if a.client else _worker_zipapp_blob()
-            local_tok = None
             if not cast(dict[str, str], env).get("LABMON_AGENT_TOKEN") and not cast(dict[str, str], env).get("LABMON_TOKEN"):
                 local_tok = client.token()
                 pre_reg, reg_err = _preregister_worker(ns)
@@ -462,11 +469,6 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
                 cast(dict[str, str], env)["LABMON_AGENT_TOKEN"] = pre_reg["agent_token"]
                 if not getattr(ns, "instance_id", None):
                     clean_rest = [*clean_rest, "--instance-id", pre_reg["instance_id"]]
-            secrets_to_hide = [v for v in (cast(dict[str, str], env).get("LABMON_AGENT_TOKEN"), cast(dict[str, str], env).get("LABMON_TOKEN"), local_tok) if v]
-            if any(s in arg for s in secrets_to_hide for arg in clean_rest):
-                _rollback_pre_reg(pre_reg, reason="检测到明文令牌残留在远端参数中，已拒绝启动并撤销预注册")
-                print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --agent-token / --token 完整选项名或环境变量", file=sys.stderr)
-                return 2
             remote.update(
                 argv=["ephemeral", *clean_rest],
                 env=env,
@@ -476,15 +478,20 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
             )
         else:
             clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
-            tok_secret = cast(dict[str, str], env).get("LABMON_TOKEN") or ""
-            if tok_secret and any(tok_secret in arg for arg in clean_rest):
-                print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --token 完整选项名或环境变量 LABMON_TOKEN", file=sys.stderr)
-                return 2
             remote.update(argv=[sub, *clean_rest], env=env,
                           log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                           client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
                           client_z=None if a.client else _client_blob(),
                           pure_z=None if a.client else _pure_blob())
+    # 同时检查外层会话参数、路径与裸启动命令，凭据只允许出现在待上传的环境里。
+    private = (remote.get("env") or {}).copy()
+    tokens = (local_tok, getattr(ns, "token", None), getattr(ns, "agent_token", None),
+              *(source.get(key) for source in (private, os.environ) for key in ("LABMON_AGENT_TOKEN", "LABMON_TOKEN")))
+    public_args = [*remote["argv"], exe, a.server, a.colab_config, a.client, a.cwd, remote["log"]]
+    if any(tok and tok in arg for tok in tokens for arg in public_args if arg):
+        _rollback_pre_reg(pre_reg, reason="检测到明文令牌残留在远端参数中，已拒绝启动并撤销预注册")
+        print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动", file=sys.stderr)
+        return 2
     hint = stop_hint(a.colab_config, a.server)
     kw = cast("_RemoteOptions", dict(colab_config=a.colab_config, server=a.server))
     try:
@@ -522,7 +529,7 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
     art_dir = getattr(ns, "artifact_dir", None)
     if art_dir:
         print("[labmon] 产物落盘：{}".format(EP.artifact_vol_text(art_dir)))
-    EP.sync_colab_usage(colab_bin=exe)              # 顺手刷新个人余额与单实例速率（失败只打提示，不影响已上线）
+    EP.sync_colab_usage(colab_bin=exe, colab_config=a.colab_config)              # 顺手刷新个人余额与单实例速率（失败只打提示，不影响已上线）
     jobs = getattr(ns, "job", None) or "<各任务 id>"
     print("[labmon] 接着放后台：")
     print("  保活：labmon colab keepalive{} --pid {} --project {} --host-id {}".format(flags, pid, ns.project, ns.host_id))
@@ -579,15 +586,19 @@ def keepalive_cli(
     hint = stop_hint(colab_config, server)
     check: dict[str, Any] = {"pid": pid, "starttime": None}
     fails, first = 0, True
-    syncer = EP.PeriodicSync(exe, clock=clock)
+    syncer = EP.PeriodicSync(exe, colab_config=colab_config, clock=clock)
     try:
         while True:
             try:
                 res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, colab_config=colab_config, server=server)
             except CR.ProbeError as e:
+                if e.kind == "offline":
+                    print("[labmon] 本机离线，等待网络恢复", file=sys.stderr)
+                    sleep(MIN_KEEPALIVE_S)
+                    continue
                 fails += 1
                 print("[labmon] 保活没连上远端（连续第 {} 次）：{}".format(fails, e), file=sys.stderr, flush=True)
-                if fails >= max_fails:
+                if e.kind == "reclaimed" or fails >= max_fails:
                     if board_host_state(project, host_id) == "released":
                         print("[labmon] 看板显示 {} 已释放，保活结束".format(host_id), flush=True)
                         return 0
@@ -616,8 +627,12 @@ def keepalive_cli(
 
 
 def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, server: str | None = None,
+             host_id: str | None = None, instance_id: str | None = None,
              runner: CR.Runner | None = None) -> int:
-    """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板。退出码：0 已停且同步了；3 colab stop 或同步没成。"""
+    """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板；若提供 host_id 与 instance_id，停止成功后给出核实确认清理命令。退出码：0 已停且同步完成；2 参数不完整；3 colab stop 或同步没成。"""
+    if bool(host_id) != bool(instance_id):
+        print("[labmon] --host-id 与 --instance-id 必须成对提供，用于按实例确认释卡。", file=sys.stderr)
+        return 2
     try:
         exe = EP.find_colab_bin(colab_bin)
     except FileNotFoundError as e:
@@ -626,15 +641,21 @@ def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, s
     run = CR._default_runner if runner is None else runner
     argv = CR.build_colab_argv(exe, "stop", colab_config=colab_config, server=server)
     try:
-        rc, out, err = run(argv, STOP_TIMEOUT_S, None)
+        rc, out, err = CC.colab(run, argv, STOP_TIMEOUT_S)
     except (OSError, CR.subprocess.SubprocessError) as e:
         rc, out, err = -1, "", str(e)
     if rc == 0:
         print("[labmon] 已执行 colab stop{}".format(colab_flags(colab_config, server)))
     else:
-        msg = CR._ANSI_RE.sub("", "\n".join(x for x in (out, err) if x)).strip()[:300]
+        msg = CC.diagnostic(err or out)
         print("[labmon] colab stop 返回 {}：{}".format(rc, msg or "无输出"), file=sys.stderr)
-    synced = EP.sync_colab_usage(colab_bin=exe, after_stop=True)
+    if rc == 0 and host_id and instance_id:
+        print(
+            f"[labmon] 已执行本机 colab stop；因本机会话与看板实例缺少自动一一核验关系，暂保留 {host_id} 的释卡待确认告警。"
+            f"核实对应会话已停后执行：`labmon colab cleanup {host_id} --confirm-released --instance-id {instance_id}`",
+            file=sys.stderr,
+        )
+    synced = EP.sync_colab_usage(colab_bin=exe, colab_config=colab_config, after_stop=True)
     return 0 if rc == 0 and synced == 0 else 3
 
 

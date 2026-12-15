@@ -332,6 +332,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
         if ngpu is None and h is not None:
             ngpu = h["ngpu"]
         row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name), "ngpu": ngpu}
+        if aid := DB.row_attempt_id(j) or DB.row_attempt_id(curs.get(name, {})):
+            row["attempt_id"] = aid
         if h and (h["deps"] or h["deps_any"]):
             row["_raw_deps"] = {"deps": h["deps"], "deps_any": h["deps_any"]}
         if f"{name}.done" in marks or f"{name}.failed" in marks:
@@ -392,6 +394,7 @@ def parse_ephemeral_queue(raw: dict, t: float, *, tz_offset: int | float | None 
     jobs = []
     for j in raw.get("jobs") or []:
         row: dict = {
+            **({"attempt_id": j["attempt_id"]} if DB.row_attempt_id(j) else {}),
             "id": j["id"], "status": j["status"], "est_min": j.get("est_min"),
             "dur": None, "plan": None,
             "start_ts": j.get("start_ts"), "end_ts": j.get("end_ts"),
@@ -906,7 +909,7 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
     release_reason = cast(dict, p).get("release_reason") if released else None
     grace_until = p.get("grace_until") if (p and online) else None
     hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
-          "released": released, "release_reason": release_reason,
+          "released": released, "releasing": bool(p and p.get("releasing")), "release_reason": release_reason,
           "grace_until": grace_until,
           "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
           "handover_until": p.get("handover_until") if (p and online) else None,
@@ -982,6 +985,7 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
             "spec": h.get("spec"),
             "cu_rate": h.get("cu_rate"),
             "released": False,
+            "releasing": bool(h.get("releasing")),
             "release_reason": None,
             "grace_until": h.get("grace_until"),
             "phase": h.get("phase"),
@@ -1564,6 +1568,8 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
         matched_hid, matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
         if matched_j is not None:
             exec_host = matched_hid
+            if DB.row_attempt_id(matched_j):
+                j.setdefault("attempt_id", matched_j["attempt_id"])
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
             uuid_to_i = {
                 str(g["uuid"]): g["i"]
@@ -1631,6 +1637,8 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
                 if hit is None:
                     hit = _pick_best_job_row([r for _, r in urows], lroot, lqueue, t_key="t")
         if hit is not None:
+            if DB.row_attempt_id(hit) and hit.get("t1", hit.get("t")) == j.get("end_ts"):
+                j.setdefault("attempt_id", hit["attempt_id"])
             if isinstance(hit.get("vram_peak"), (int, float)) and not isinstance(hit.get("vram_peak"), bool):
                 j["vram_peak"] = hit["vram_peak"]
             if isinstance(hit.get("vram_card_peak"), (int, float)) and not isinstance(hit.get("vram_card_peak"), bool):
@@ -1883,7 +1891,7 @@ def _dep_stall_retry_plan(
                 if usage_cache is not None and not usage_cache.get("loaded"):
                     usage_cache["loaded"] = True
                     by_name: dict[str, list[tuple[str, dict]]] = {}
-                    for h, r in DB.query_usage(project=pid, st_in=("done", "failed")):
+                    for h, r in DB.query_usage(project=pid, st_in=("done", "failed", "unknown")):
                         nm = r.get("n") or r.get("name")
                         if nm:
                             by_name.setdefault(nm, []).append((h, r))
@@ -2377,7 +2385,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
     pcol = snap.get("project_color")
     for g in all_groups:
         js = [j for j in snap["jobs"] if j["group"] == g["id"]]
-        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued")}
+        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
         marked = False
         dw = g.get("done_when")
         if dw:
@@ -2385,14 +2393,14 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
                 marked = re.search(dw["pattern"], Path(dw["file"]).read_text(encoding="utf-8"), re.M) is not None
             except OSError:
                 pass
-        if marked and not (st["running"] or st["queued"]):   # 队列里还有任务时以队列为准，勾选写错也不会误报完成
+        if marked and not (st["running"] or st["queued"] or st["unknown"]):   # 队列里还有任务或结果未确认时不误报完成
             status = "完成"
         elif st["running"]:
             status = "运行中"
         elif st["queued"]:
             status = "排队中"
         elif js:
-            status = "有失败" if st["failed"] else ("跑完待汇总" if dw else "完成")
+            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if dw else "完成")
         else:
             status = "未排队"
         unfinished = [j for j in js if j["status"] in ("running", "queued")]
@@ -2991,6 +2999,10 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             continue
         p = raw_by_host.get(hd["id"]) or {}
         if not hd.get("ok"):
+            if p.get("releasing"):
+                msg = f"{hd['label']} 释卡未确认，实例可能仍在计费，请核对 colab stop"
+                alerts.append(alert(f"host_down:{hd['id']}:{p.get('instance_id') or 'none'}", "both", msg, msg))
+                continue
             lost = p.get("lost_jobs") or []
             if not lost:
                 continue
@@ -3472,7 +3484,7 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
     if not rows:
         return
     lane_meta = {ln["id"]: (hid, str(ln.get("root") or ""), str(ln.get("queue") or "")) for hid, lns in lanes_by_host.items() for ln in lns}
-    exist_starts: dict[tuple[str, str, str, str], list[float]] = {}
+    exist_entries: dict[tuple[str, str, str, str], list[tuple[float, str | None]]] = {}
     for j in snap["jobs"]:
         meta = lane_meta.get(j.get("lane"))
         if not meta or not j.get("id"):
@@ -3480,7 +3492,7 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
         s_val = j.get("start_ts")
         if s_val is not None:
             hid, l_root, l_queue = meta
-            exist_starts.setdefault((hid, l_root, l_queue, str(j["id"])), []).append(float(s_val))
+            exist_entries.setdefault((hid, l_root, l_queue, str(j["id"])), []).append((float(s_val), DB.row_attempt_id(j)))
     for hid, r in rows:
         h_lanes = lanes_by_host.get(hid)
         if not h_lanes:
@@ -3493,10 +3505,11 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
         if e1 < s0:
             s0 = e1
         r_root, r_queue = str(r.get("root") or ""), str(r.get("queue") or "")
-        prev_starts = exist_starts.setdefault((hid, r_root, r_queue, jid), [])
-        if any(abs(ps - s0) <= 5.0 for ps in prev_starts):
+        r_aid = DB.row_attempt_id(r)
+        prev_entries = exist_entries.setdefault((hid, r_root, r_queue, jid), [])
+        if any((r_aid == p_aid) if (r_aid and p_aid) else (abs(ps - s0) <= 5.0) for ps, p_aid in prev_entries):
             continue
-        prev_starts.append(s0)
+        prev_entries.append((s0, r_aid))
         target_ln = next(
             (ln for ln in h_lanes if ln.get("root") == r.get("root") and ln.get("queue") == r.get("queue")),
             h_lanes[0],
@@ -3514,6 +3527,7 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
             "group": None if hold else _group_of(jid, cfg["groups"], cfg["auto_groups"]),
             "last_line": None,
             "log_mtime": None,
+            **({"attempt_id": r["attempt_id"]} if DB.row_attempt_id(r) else {}),
             "from_usage": True,
         }
         if r.get("ngpu") == 0:

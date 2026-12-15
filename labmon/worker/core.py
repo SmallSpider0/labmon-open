@@ -514,8 +514,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def note_stop(self, j, why, how):
         """记下被停下重排的任务（how：void 独占被打扰作废、squeeze 被挤掉（对方或同卡回卡）、gang 跟着同组的停下），留 VOID_KEEP_S；看板据此告诉实验会话。"""
         t = _C.time.time()
-        self.voided = [v for v in self.voided if v["t"] > t - _C.VOID_KEEP_S] + [
-            {"t": round(t), "name": j["name"], "project": j.get("project"), "kind": j.get("kind", "queue"), "why": why, "how": how}]
+        item = {"t": round(t), "name": j["name"], "project": j.get("project"), "kind": j.get("kind", "queue"), "why": why, "how": how}
+        if j.get("attempt_id"):
+            item["attempt_id"] = j["attempt_id"]
+        self.voided = [v for v in self.voided if v["t"] > t - _C.VOID_KEEP_S] + [item]
 
     def void_job(self, j, why):
         """独占任务被打扰：结果不能用了，不管停法直接经 send_stop + poll_kills 发 SIGTERM 并宽限升级 SIGKILL（#889）；
@@ -1267,8 +1269,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 c_t = j["t0"]
             if now > c_t and now - c_t <= _C.STATUS_STALE_S:
                 c_spans = _P.merge_spans(c_spans, c_t, now)
-        return {"t0": round(j["t0"]), "t1": round(now), "min": round(max(0.0, now - j["t0"] - sus) / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # 起止时刻（epoch 秒）；min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
+        return {"t0": j["t0"] if j.get("attempt_id") else round(j["t0"]), "t1": round(now), "min": round(max(0.0, now - j["t0"] - sus) / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # 起止时刻（epoch 秒）；min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
+               **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
                "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
                # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
@@ -1431,6 +1434,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    **({"master_port": old["master_port"]} if old.get("master_port") else {}))
         if att:
             job["attempt"] = att
+        if old.get("attempt_id"):
+            job["attempt_id"] = old["attempt_id"]
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
@@ -2951,6 +2956,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lg = os.path.join(q["logs"], j["name"] + ".log") if q else j.get("log")
         a = self.acct(j, detail=True, now=now) if not j.get("ext") else None
         return {"kind": j.get("kind", "queue"), "queue": q["jobs"] if q else None, "root": q["root"] if q else None,
+                **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),
                 "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "est": j.get("est"),

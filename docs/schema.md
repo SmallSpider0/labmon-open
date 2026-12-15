@@ -67,6 +67,7 @@
   }],
 
   "jobs": [{
+    "attempt_id": "trial-a",     // 可选，随本次尝试写入 usage.payload，旧库与常驻机可省略
     "id": "x4_s146_seed0", "lane": "r9_a6000", "group": "E4",
     "status": "done|failed|running|queued",
     "host": null,                                // 实际执行主机（清单搬走后在原机收尾或共享清单跨机认领时写入）

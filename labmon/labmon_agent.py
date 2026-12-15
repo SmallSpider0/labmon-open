@@ -1990,8 +1990,7 @@ def _unassign_colab_runtime() -> bool:
     """尝试调用 google.colab.runtime.unassign() 释放 Colab 计费运行时；非 Colab 环境静默返回 False。"""
     try:
         from google.colab import runtime as _colab_rt  # type: ignore[import-not-found]
-        _colab_rt.unassign()
-        return True
+        return _colab_rt.unassign() is not False
     except Exception:  # noqa: BLE001
         return False
 
@@ -2186,11 +2185,13 @@ class EphemeralAgent(LabmonAgent):
         self._grace_until: Optional[float] = None
         self._handover_until: Optional[float] = None
         self._unassign_at: Optional[float] = None
+        self._managed_release = os.environ.get("LABMON_MANAGED_RELEASE") == "1"
         self._closing: bool = False
         self._released: Optional[bool] = None
         self._release_reason: Optional[str] = None
         self._finish_reason: Optional[str] = None
         self._want_unassign: bool = False
+        self._drained = False
         self._unassigned: bool = False
         self._init_put: Dict[str, Any] = {}
         self._auto_exit: bool = bool(
@@ -2230,6 +2231,9 @@ class EphemeralAgent(LabmonAgent):
             "handover_until": self._handover_until,
             "started_at": self.started_at,
             "closing": self._closing,
+            "managed_release": self._managed_release,
+            "drained": self._drained,
+            "release_pending": self._want_unassign and not self._released,
             "worker_home": self.worker_home,
             "data_root": self.data_root,
             "local_dir": self.local_dir,
@@ -2512,6 +2516,7 @@ class EphemeralAgent(LabmonAgent):
         })
         if not res.get("ok"):
             raise RuntimeError("启动统一 worker 失败：%s" % (res.get("error") or res.get("out") or ""))
+        self._worker_ever_started = True
 
     def _read_status_local(self) -> Optional[dict]:
         sp = os.path.join(self._host_dir(), "status.json")
@@ -2661,26 +2666,24 @@ class EphemeralAgent(LabmonAgent):
         return False
 
     def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64) -> bool:
-        """在发送 closing=True 吊销令牌前，先在非 closing 状态下排空全部增量 usage/events 尾部数据（#739）。"""
+        """进入释卡待确认前，先排空增量 usage/events 并上报最新日志。"""
         deadline = time.monotonic() + max(1.0, float(budget_s))
         fails = 0
+        log_pending = os.path.isfile(os.path.join(self._host_dir(), "worker.log"))
         for _ in range(max_rounds):
-            if not self._has_pending_tail() and not self._last_sync_has_more:
+            if not log_pending and not self._has_pending_tail() and not self._last_sync_has_more:
                 return True
             if time.monotonic() >= deadline:
                 break
-            prev_ev, prev_us = self._ev_offset, self._usage_offset
+            degraded = self._skip_probe_once or self._minimal_sync_once
             try:
                 ok, code = self.sync_once()
-            except Exception as e:  # noqa: BLE001
-                _log("收尾排空增量历史异常：%s" % e)
+            except Exception:  # noqa: BLE001
+                _log("收尾排空增量历史异常")
                 ok, code = False, 0
             if ok:
                 fails = 0
-                if not self._has_pending_tail() and not self._last_sync_has_more:
-                    return True
-                if self._ev_offset == prev_ev and self._usage_offset == prev_us and not self._last_sync_has_more:
-                    return True
+                log_pending = degraded
                 continue
             if code == 401:
                 _log("收尾排空增量历史时令牌失效（401），停止续传")
@@ -2693,7 +2696,7 @@ class EphemeralAgent(LabmonAgent):
                 _log("收尾排空增量历史连续失败 %d 次（最后 HTTP %s）" % (fails, code))
                 return False
             time.sleep(min(1.0, 0.2 * fails))
-        return (not self._has_pending_tail()) and (not self._last_sync_has_more)
+        return not log_pending and not self._has_pending_tail() and not self._last_sync_has_more
 
     def _shutdown(self, *, remote_stop: bool = False, auth_failed: bool = False) -> None:
         """收尾流程：远程停止时先 drain + 优雅停在跑任务，再停 worker，先排空增量历史再发 closing sync，按需调用 unassign()。
@@ -2716,42 +2719,99 @@ class EphemeralAgent(LabmonAgent):
                     killed_any = True
             # 1b. 等本地 worker 在下一轮 tick 执行 finish() 结转被杀任务并落盘 usage.jsonl，
             # 避免提前停 worker 导致已跑时长与 CU 永久漏计（#739）
+            settled_ok = True
             if killed_any:
                 tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
                 settle_deadline = time.monotonic() + min(15.0, max(3.0, tick_est * 1.5))
+                settled_ok = False
                 while time.monotonic() < settle_deadline:
                     cur_st = self._read_status_local()
                     if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
+                        settled_ok = True
                         break
                     time.sleep(0.2)
-        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘
+        else:
+            settled_ok = True
+        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘；核验停止结果并短暂等待原 worker 进程真正退出
+        wpid = st.get("pid") if isinstance(st, dict) and isinstance(st.get("pid"), int) and st["pid"] > 1 else None
+        if wpid is None:
+            try:
+                raw_pid = open(os.path.join(self._host_dir(), "worker.pid"), encoding="utf-8").read().strip()
+                if raw_pid.isdigit() and int(raw_pid) > 1:
+                    wpid = int(raw_pid)
+            except OSError:
+                pass
+        if wpid is not None:
+            self._worker_ever_started = True
+        worker_stopped = True
+        stop_res: Any = None
         try:
-            self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
+            stop_res = self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
+            if isinstance(stop_res, dict) and stop_res.get("ok") is False:
+                worker_stopped = False
         except Exception:  # noqa: BLE001
-            pass
-        # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再触发吊销令牌
+            worker_stopped = False
+        if worker_stopped and wpid and wpid != os.getpid():
+            w_end = time.monotonic() + float(getattr(self, "_worker_stop_wait_s", 10.0))
+            while time.monotonic() < w_end:
+                try:
+                    os.kill(wpid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            else:
+                worker_stopped = False
+        elif worker_stopped and wpid is None and getattr(self, "_worker_ever_started", False):
+            # 曾启动过 worker 但既无状态 PID 也无 worker.pid，无法证实进程已退出
+            if not (isinstance(stop_res, dict) and stop_res.get("out") == "worker 未安装"):
+                worker_stopped = False
+        # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再进入释卡阶段
         self._closing = False
         self._grace_until = None
         self._handover_until = None
-        self._flush_pending_tails(budget_s=15.0)
-        # 3b. 发送终态 closing=True sync（仅在明确远程停止或生命周期状态机确认到达释放条件时才释放，
-        # 运行中遇 SIGTERM/SIGINT/异常退出绝不误炸仍在跑实验的 Colab VM 且绝不谎报 released=True 吞掉 lost_jobs，#739）
-        will_unassign = bool(remote_stop or self._want_unassign)
+        flushed = self._flush_pending_tails(budget_s=15.0)
+        self._drained = bool(worker_stopped and settled_ok and flushed)
         self._closing = True
-        self._released = will_unassign
-        if remote_stop:
-            self._release_reason = "看板远程停止实例"
-        elif will_unassign:
-            self._release_reason = self._finish_reason or "临时实例已正常释放"
-        else:
+        self._released = False
+        self._want_unassign = bool(remote_stop or self._want_unassign)
+        if not self._want_unassign:
             self._release_reason = self._finish_reason or "守护进程已退出（未释放计费实例）"
+            self._sync_closing()
+            return
+        self._release_reason = "释卡未确认，实例可能仍在计费，请核对 colab stop"
+        if not worker_stopped:
+            self._release_reason = "停止 worker 未确认，" + self._release_reason
+        elif not settled_ok:
+            self._release_reason = "在跑任务结转超时，" + self._release_reason
+        elif not flushed:
+            self._release_reason = "增量历史未排空，" + self._release_reason
+        confirmed = self._sync_closing()
+        if not self._drained or not confirmed or self._managed_release:
+            if not self._drained or not confirmed:
+                _log(self._release_reason)
+            return
+        try:
+            self._unassigned = bool(self._unassign_fn())
+        except Exception:
+            self._unassigned = False
+        if not self._unassigned:
+            _log(self._release_reason)
+            return
+        self._released = True
+        self._release_reason = "看板远程停止实例" if remote_stop else self._finish_reason or "已正常释放"
+        self._sync_closing()
+
+    def _sync_closing(self) -> bool:
+        """只重传收尾心跳，释放动作本身不重试。"""
         closed_ok = False
         last_code = 0
         for attempt in range(3):
             try:
                 ok, code = self.sync_once()
-            except Exception as e:  # noqa: BLE001
-                _log("发送终态释放 sync 异常（第 %d 次）：%s" % (attempt + 1, e))
+            except Exception:  # noqa: BLE001
+                _log("发送终态释放 sync 异常（第 %d 次）" % (attempt + 1))
                 ok, code = False, 0
             last_code = code
             if ok:
@@ -2763,11 +2823,7 @@ class EphemeralAgent(LabmonAgent):
                 time.sleep(0.3 * (attempt + 1))
         if not closed_ok:
             _log("终态释放 sync 未获服务端确认（HTTP %s）" % last_code)
-        # 4. 按需释放 Colab 计费运行时（与上方 will_unassign 严格同源）
-        if will_unassign:
-            self._unassigned = bool(self._unassign_fn())
-            if self._unassigned:
-                _log("已调用 Colab runtime.unassign() 释放计费实例")
+        return closed_ok
 
     def run_ephemeral(self) -> int:
         """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json，未成功前绝不拉起 worker）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
