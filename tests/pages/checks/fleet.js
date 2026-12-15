@@ -1515,8 +1515,9 @@ module.exports = function register(ctx) {
     has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "池顶应有 CPU 标签行");
     has(hAdmin, 'class="bar pool-bar pool-bar-cpu"', "池顶应渲染纤细 CPU 水位条");
     has(hAdmin, "pool-leg-cpu", "池顶 CPU 水位条下方应带图例");
-    has(tips(hAdmin), "srv-mix（混跑）：8.2 / 17.0 核（", "CPU 水位条悬停应包含逐机核数与按项目拆核明细");
-    has(tips(hAdmin), "纯 CPU 2", "CPU 水位条悬停应保留纯 CPU 任务数备注");
+    const resBox496 = (hAdmin.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(resBox496 && !resBox496.includes("data-tip="), "#1130 算力池资源水位区（pool-res-box）不再渲染悬停提示");
+    has(tips(hAdmin), "CPU：8.2 / 17.0 核", "机架单机卡 CPU 悬停仍应保留核数明细");
     ok(!hAdmin.includes("系统与 GPU 任务"), "CPU 水位条不应再把 GPU 任务核数混进「系统与 GPU 任务」");
     has(hAdmin, 'class="bar ps-bar ps-bar-u"', "已占用 GPU 卡槽应渲染算力利用率微条");
     has(hAdmin, '<span class="ps-blbl">算</span>', "已占用 GPU 卡槽应标示算力微条");
@@ -1667,12 +1668,12 @@ module.exports = function register(ctx) {
     has(hAdmin, '<span class="pool-wb-lbl">算力</span>', "应渲染 GPU 利用率（算力）行");
     has(hAdmin, '<span class="pool-wb-lbl">显存</span>', "应渲染显存分段行");
     has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "应渲染 CPU 行");
-    // 算力行：全池近 10 分钟平均去保活 42%（近 1 小时 40% 在悬停），悬停含逐卡明细（#0 84% · #1 0%）与保活按 0 算说明
+    // 算力行：全池近 10 分钟平均去保活 42%（#1130 资源水位区去掉悬停提示，仅机架单机卡保留悬停）
     has(hAdmin, 'class="bar pool-bar pool-bar-util"', "算力行应复用 segBar");
     has(hAdmin, "近 10 分钟平均 <b class=\"num\">42%</b>", "全池去保活 GPU 利用率应为近 10 分钟 42%（保活按 0 算，#665）");
-    has(tips(hAdmin), "srv-share（同卡共享）：42%（2 卡，在跑 3 任务）— #0 84% · #1 0%", "算力行悬停应列出逐机与逐卡利用率及任务数");
-    has(tips(hAdmin), "近 1 小时 40%", "近 1 小时平均进悬停（#665）");
-    has(tips(hAdmin), "1 张卡只有保活", "算力行应复用 utilText 保留保活口径说明");
+    const resBox548 = (hAdmin.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(resBox548 && !resBox548.includes("data-tip="), "#1130 算力池资源水位区不再渲染悬停提示");
+    has(tips(hAdmin), "CPU：16.0 / 32.0 核", "机架单机卡 CPU 悬停应保持正常");
     // 显存行：proj-a 16.0 GiB、proj-b 24.0 GiB、他人占用 20.0 GiB、外部/占位 5.0 GiB（GPU0 外部 4G + GPU1 保活 1G）、空闲 95.0 / 160.0 GiB
     has(hAdmin, "Alice · ", "带 proj_meta 时应展示项目归属人 Alice");
     has(hAdmin, "Bob · ", "带 proj_meta 时应展示项目归属人 Bob");
@@ -1774,8 +1775,10 @@ module.exports = function register(ctx) {
     has(lA, "系统与其他 <b class=\"num\">12.0</b>", "收不回 30 − 任务 18 = 12.0 GiB");
     has(lA, "页缓存 <b class=\"num\">10.0</b>", "用量 40 − 收不回 30 = 页缓存 10.0 GiB");
     has(lA, "空闲 <b class=\"num\">24.0</b><span class=\"mut\"> / 64.0 GiB</span>", "空闲 = 上限 − 用量");
-    has(tips(hAdmin), "全池在线内存：已用 40.0 / 64.0 GiB（63%），其中收不回 30.0 GiB、页缓存 10.0 GiB；空闲 24.0 GiB", "悬停总览");
-    has(tips(hAdmin), "· srv-mem（内存）：40.0 / 64.0 GiB（", "悬停逐机明细");
+    const resBoxA = (hAdmin.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(resBoxA && !resBoxA.includes("data-tip="), "#1130 算力池资源水位区（pool-res-box）不得再输出任何悬停提示");
+    has(tips(hAdmin), "内存：40.0 / 64.0 GiB（收不回 30.0），空闲 24.0 GiB", "机架单机卡内存悬停应保持正常");
+    has(tips(hAdmin), "CPU：4.0 / 16.0 核", "机架单机卡 CPU 悬停应保持正常");
     has(hAdmin, '<span class="prc-cpu-lbl">内存</span>', "机架卡应有内存栏");
     has(hAdmin, '<span class="prc-cpu-val num">40.0/64.0 G</span>', "机架卡内存栏右侧写已用/上限");
     // 与主机页同一拆分：memParts 是唯一实现
@@ -1794,6 +1797,8 @@ module.exports = function register(ctx) {
     const lU = memLeg(hUser);
     has(lU, "8.0</b><span class=\"mut\"> GiB</span>", "普通成员看到本人 proj-a 8.0 GiB");
     has(lU, "他人占用 <b class=\"num\">10.0</b>", "他人项目与匿名任务合并为他人占用 10.0 GiB");
+    const resBoxU = (hUser.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(resBoxU && !resBoxU.includes("data-tip="), "#1130 普通用户算力池资源水位区（pool-res-box）不得再输出任何悬停提示");
     ok(!hUser.includes("proj-b") && !hUser.includes("Bob") && !hUser.includes("prep"), "普通成员不得看到他人项目、归属人或任务名");
 
     // 3. 任务实测合计超过收不回（采样时差）：按比例压回，系统与其他为 0，各段之和不超过上限
@@ -1934,15 +1939,18 @@ module.exports = function register(ctx) {
     ok(!smPool.includes("待迁") && !page(SM, "#/").includes("待迁"), "部署那次的迁移删了：池卡与总览不再写待迁");
     ok(!admPool.includes("调度方式"), "池卡没有调度方式");
 
-    // 2. 本池普通成员（OVUP）算力池页：顶部 3 色实时卡位条 + 1 行资源水位摘要 + 3 格可用算力卡 + 折叠机架，无全员彩虹条、无编辑按钮、无他人明细
+    // 2. 本池普通成员（OVUP）算力池页：顶部 3 色实时卡位条 + 1 行资源水位摘要 + 3 格可用算力卡 + 匿名化成员实时用量 + 折叠机架，无全员彩虹条、无编辑按钮、无他人身份泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
     const uPool = page(UM, "#/pool");
-    clean(uPool, "#455/#1120 普通池成员算力池页");
+    clean(uPool, "#455/#1120/#1130 普通池成员算力池页");
     has(uPool, "全池卡位实时状态"); has(uPool, "我的可用算力"); has(uPool, "查看每张卡实时水位");
     has(uPool, "资源水位明细"); has(uPool, "×2");
+    has(uPool, "成员实时用量"); has(uPool, "他人已匿名 · 本人实色保底内、斜纹突发、竖线保底参考");
+    has(uPool, 'class="pm-row is-self"'); has(uPool, 'pm-me">你</span>');
+    has(uPool, "其他成员 1"); has(uPool, "其他成员 2"); has(uPool, "其余 1 位成员当前未占用");
     ok(!uPool.includes("成员调度份额") && !uPool.includes("pool-wbar"), "普通池成员不渲染全员彩虹权重条");
     ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
-    ok(!uPool.includes("amy、bob") && !uPool.includes("PERSON3"), "普通池成员不得看到他人成员名单");
+    ok(!uPool.includes("amy、bob") && !uPool.includes("PERSON3") && !uPool.includes("PERSON4") && !uPool.includes("PERSON5"), "普通池成员不得看到他人成员名单");
 
     // 3. 管理员打开编辑抽屉：单一合并的「池成员与调度权重」列表（步进、点击直输、管理员纳入、恢复均分与保存载荷；无重复滑块与快捷档按钮）
     page(A, "#/pool/edit/shared");
@@ -2289,8 +2297,10 @@ module.exports = function register(ctx) {
     has(hPoolU, "为 4 卡独占任务排空留卡", "普通用户算力池页应显示脱敏留卡原因");
     has(hPoolU, "他人占用", "普通用户算力池页应将他人占卡脱敏为他人占用");
     has(hPoolU, "他人排队", "普通用户算力池页应将他人排队脱敏为他人排队");
-    ok(!hPoolU.includes("bob_mp4_excl") && !hPoolU.includes("sec_repo") && !hPoolU.includes("proj-b"),
-      "普通用户算力池页严禁泄露他人留卡/排队任务名、项目名或路径");
+    has(hPoolU, "成员实时用量", "普通用户多卡算力池页应展示匿名成员实时用量");
+    has(hPoolU, "其他成员 1"); has(hPoolU, "其他成员 2"); has(hPoolU, "其余 2 位成员当前未占用");
+    ok(!hPoolU.includes("bob_mp4_excl") && !hPoolU.includes("sec_repo") && !hPoolU.includes("proj-b") && !hPoolU.includes("PERSON3") && !hPoolU.includes("PERSON4") && !hPoolU.includes("PERSON5") && !hPoolU.includes("PERSON6"),
+      "普通用户算力池页严禁泄露他人留卡/排队任务名、项目名、路径或成员姓名");
     // 7. XSS 转义检查
     const SE = clone(OVMG);
     SE.hosts[0].status.info.gpus[0].name = "A100 " + BAD;
@@ -3548,6 +3558,8 @@ function registerGuiSimplificationA(ctx) {
     has(admHtml, "全池卡位实时归属"); has(admHtml, "在用 6 / 总 8 卡 · 空 2 卡 · 排队 3 个");
     has(admHtml, "成员：Alice、Bob、Carol、Dave", "池卡副标题成员列表应映射为规范人名，与归属条/排行条一致");
     has(admHtml, "资源水位明细"); has(admHtml, "算力 <b class=\"num\">50%</b>");
+    const admResBox = (admHtml.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(admResBox && !admResBox.includes("data-tip="), "#1130 管理员算力池资源水位区不应包含 data-tip");
     has(admHtml, "成员实时用量"); has(admHtml, 'class="pm-row"'); has(admHtml, "pm-over", "Alice 超出保底 3.2 卡应渲染超保底斜纹段");
     has(admHtml, 'class="due pm-due"', "成员排行条应渲染保底参考竖线");
     has(admHtml, ">超用</span>", "竞争期 Alice 超出保底应标超用");
@@ -3567,7 +3579,7 @@ function registerGuiSimplificationA(ctx) {
     has(admExp, 'class="sch-child"');
     run(A, 'SCH_EXP.clear()');
 
-    // 2. 普通用户视角（Bob）：3 色卡位条 + 1 行资源水位摘要 + 折叠脱敏 4 行明细 + 3 格可用算力卡 + 默认折叠每卡实时水位，零泄露他人明细
+    // 2. 普通用户视角（Bob）：3 色卡位条 + 1 行资源水位摘要 + 折叠脱敏 4 行明细 + 3 格可用算力卡 + 匿名化成员实时用量 + 默认折叠每卡实时水位，零泄露他人明细
     const SU = structuredClone(S);
     delete SU.proj_meta;
     SU.projects = [{...OV.projects[1], id: "proj-b", title: "语言评测", owner: "bob"}];
@@ -3580,24 +3592,72 @@ function registerGuiSimplificationA(ctx) {
     SU.sched = {...SU.sched, projects: [SU.sched.projects[1]]};
     const uPoolObj = {...poolBase};
     delete uPoolObj.members;
-    delete uPoolObj.user_stats;
     delete uPoolObj.shares;
     delete uPoolObj.member_weights;
+    uPoolObj.user_stats = [
+      {anon: true, gpus: 4.0, queued: 1, active: true},
+      {self: true, user: "bob", name: "Bob", gpus: 1.0, running: 1, queued: 2, weight: 1, deserved: 1.6, active: true},
+    ];
+    uPoolObj.idle_other_count = 2;
     uPoolObj.my_stat = {gpus: 1.0, running: 1, queued: 2, weight: 1, deserved_all: 1.6, deserved_active: 2.7};
     SU.pool = {pools: [uPoolObj]};
-    const U = accCtx(SU, {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true});
+    const bobMe = {...OWNER_ME, name: "bob", fleet_person: "Bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true};
+    const U = accCtx(SU, bobMe);
     const usrHtml = page(U, "#/pool");
-    clean(usrHtml, "#1120 普通用户算力池页");
+    clean(usrHtml, "#1120/#1130 普通用户算力池页");
     has(usrHtml, "全池卡位实时状态"); has(usrHtml, "我的在用"); has(usrHtml, "他人占用"); has(usrHtml, "空闲可立跑");
     has(usrHtml, "全池排队 3 个");
     has(usrHtml, "资源水位明细"); has(usrHtml, "算力 <b class=\"num\">50%</b>");
+    const usrResBox = (usrHtml.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
+    ok(usrResBox && !usrResBox.includes("data-tip="), "#1130 普通用户算力池资源水位区不应包含 data-tip");
     has(usrHtml, "我的可用算力"); has(usrHtml, "在用 1 卡 · 排队 2 个");
     has(usrHtml, "空 2 卡"); has(usrHtml, "提交即跑"); has(usrHtml, "单机最多连空 2 卡 · 全池排队 3 个");
     has(usrHtml, "竞争保底约 1.6 卡"); has(usrHtml, "按当前活跃人约 2.7 卡"); has(usrHtml, "池闲时可突发用满 8 卡");
+    has(usrHtml, "成员实时用量"); has(usrHtml, "他人已匿名 · 本人实色保底内、斜纹突发、竖线保底参考");
+    has(usrHtml, "其余 2 位成员当前未占用");
+    ok(!usrHtml.includes("pool-idle-mems"), "普通用户静默他人只展示纯计数，不渲染可展开列表");
+    const pmListHtml = (usrHtml.split('<div class="pm-list">')[1] || "").split('</div><div class="pm-idle-note')[0];
+    const uSelfRow = pmListHtml.split('<div class="pm-row').find(s => s.startsWith(' is-self"')) || "";
+    const uAnonRow = pmListHtml.split('<div class="pm-row').find(s => s.startsWith(' is-anon"')) || "";
+    has(uSelfRow, ">Bob<"); has(uSelfRow, 'pm-me">你</span>'); has(uSelfRow, 'class="due pm-due"'); has(uSelfRow, ">欠用</span>");
+    has(uSelfRow, "background-color:var(--accent)");
+    has(uAnonRow, "其他成员 1"); has(uAnonRow, 'pm-anon-av num"'); has(uAnonRow, "hatch"); has(uAnonRow, '排 <b class="num">1</b>');
+    ok(!/\bpm-w\b/.test(uAnonRow) && !/\bpm-due\b/.test(uAnonRow) && !/\bpm-dev\b/.test(uAnonRow) && !uAnonRow.includes("超用") && !uAnonRow.includes("欠用") && !uAnonRow.includes("突发"),
+      "匿名他人行绝不得展示权重、保底参考竖线或竞争态徽章");
+    ok(!tips(uAnonRow).includes("权重") && !tips(uAnonRow).includes("保底"), "匿名他人行悬停绝不得含权重或保底信息");
+    ok(usrHtml.indexOf("pool-my-grid") < usrHtml.indexOf("pm-sec"), "匿名成员实时用量应位于我的可用算力 3 格正下方");
     has(usrHtml, "查看每张卡实时水位"); has(usrHtml, 'class="dfold pool-racks-fold"');
-    ok(!usrHtml.includes("成员实时用量") && !usrHtml.includes("pool-wbar"), "普通用户不渲染管理员成员排行或全员彩虹条");
+    ok(!usrHtml.includes("pool-wbar"), "普通用户不渲染管理员全员彩虹权重条");
     ok(!usrHtml.includes("Alice") && !usrHtml.includes("Carol") && !usrHtml.includes("Dave") && !usrHtml.includes("proj-a") && !usrHtml.includes("视觉训练"),
       "普通用户算力池页及悬停绝不得泄露他人姓名或项目名");
+    // 普通用户 0 卡对比态、全池真空闲态、外部占满（成员 0 占用不误称全池空闲）与老快照降级态
+    const SUZero = structuredClone(SU);
+    SUZero.pool.pools[0].user_stats = [
+      {anon: true, gpus: 4.0, queued: 1, active: true},
+      {self: true, user: "bob", name: "Bob", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 1.6, active: false},
+    ];
+    const zeroUsrHtml = page(accCtx(SUZero, bobMe), "#/pool");
+    has(zeroUsrHtml, 'class="pm-row is-self"', "他人占卡而本人 0 卡时仍展示本人行便于对比");
+    has(zeroUsrHtml, "其他成员 1");
+    const SUIdle = structuredClone(SU);
+    SUIdle.pool.pools[0].free_gpus = 8; SUIdle.pool.pools[0].sched_free_gpus = 8;
+    SUIdle.pool.pools[0].user_stats = [{self: true, user: "bob", name: "Bob", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 1.6, active: false}];
+    SUIdle.pool.pools[0].idle_other_count = 3;
+    const idleUsrHtml = page(accCtx(SUIdle, bobMe), "#/pool");
+    has(idleUsrHtml, "当前全池空闲，暂无成员占卡或排队");
+    ok(!idleUsrHtml.includes("其余 3 位成员当前未占用"), "全池空闲态不重复渲染底部未占用计数");
+    // 外部占用占满全部 8 卡但成员均无占卡/排队：双视角均只写「暂无成员占卡或排队」，绝不误称「当前全池空闲」
+    const SUExtFull = structuredClone(SUIdle);
+    SUExtFull.pool.pools[0].free_gpus = 0; SUExtFull.pool.pools[0].sched_free_gpus = 0;
+    const extUsrHtml = page(accCtx(SUExtFull, bobMe), "#/pool");
+    has(extUsrHtml, "暂无成员占卡或排队");
+    ok(!extUsrHtml.includes("当前全池空闲"), "外部占满时普通用户绝不得误称当前全池空闲");
+    const SAExtFull = structuredClone(S);
+    SAExtFull.pool.pools[0].free_gpus = 0; SAExtFull.pool.pools[0].sched_free_gpus = 0;
+    SAExtFull.pool.pools[0].user_stats = SAExtFull.pool.pools[0].user_stats.map(r => ({...r, gpus: 0, running: 0, queued: 0, weight: 1, active: false}));
+    const extAdmHtml = page(accCtx(SAExtFull, ADMIN_ME), "#/pool");
+    has(extAdmHtml, "暂无成员占卡或排队");
+    ok(!extAdmHtml.includes("当前全池空闲"), "外部占满时管理员绝不得误称当前全池空闲");
 
     // 3. 空载三组保活判定（P2 #8：无保活 / 部分保活 / 全部保活），仅全部有效卡均为保活时标「（仅保活）」
     const mkKa = busy => {
@@ -3700,7 +3760,8 @@ function registerGuiSimplificationA(ctx) {
     ok(!partUsr.includes("全部 8 卡空闲"), "部分排空时普通用户卡位条绝不得写全部 8 卡空闲");
     const SOldA = structuredClone(S); delete SOldA.pool.pools[0].user_stats;
     has(page(accCtx(SOldA, ADMIN_ME), "#/pool"), "待下一轮采集刷新");
-    const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat;
-    has(page(accCtx(SOldU, {...OWNER_ME, name: "bob", admin: false, own: ["proj-b"], pools: ["pool:a100"], pool_member: true}), "#/pool"), "数据待刷新");
+    const SOldU = structuredClone(SU); delete SOldU.pool.pools[0].my_stat; delete SOldU.pool.pools[0].user_stats; delete SOldU.pool.pools[0].idle_other_count;
+    const oldUsrHtml = page(accCtx(SOldU, bobMe), "#/pool");
+    has(oldUsrHtml, "数据待刷新"); has(oldUsrHtml, "待下一轮采集刷新");
   });
 }

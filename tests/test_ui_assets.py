@@ -221,15 +221,25 @@ class PageContractTest(LargeTest):
         self.assertGreaterEqual(adm_p["online"], 1, "契约校验样本主机必须真实在线")
         self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
         self.assertTrue(any(r.get("active") is True and r["queued"] > 0 for r in adm_p["user_stats"]))
-        self.assertNotIn("shares", v_usr["pool"]["pools"][0])
-        self.assertNotIn("user_stats", v_usr["pool"]["pools"][0])
-        self.assertIn("my_stat", v_usr["pool"]["pools"][0])
+        usr_p = v_usr["pool"]["pools"][0]
+        self.assertNotIn("shares", usr_p)
+        self.assertNotIn("members", usr_p)
+        self.assertNotIn("member_weights", usr_p)
+        self.assertIn("my_stat", usr_p)
+        self.assertEqual(usr_p.get("idle_other_count"), 0)
+        self.assertEqual(len(usr_p["user_stats"]), 2)
+        self.assertTrue(any(r.get("self") is True and "pk" not in r and "admin" not in r for r in usr_p["user_stats"]))
+        anon_rows = [r for r in usr_p["user_stats"] if r.get("anon") is True]
+        self.assertEqual(len(anon_rows), 1)
+        self.assertEqual(set(anon_rows[0].keys()), {"anon", "gpus", "queued", "active"})
+        self.assertNotIn("Bob", json.dumps(usr_p, ensure_ascii=False))
         self.assertIsNone(v_out["pool"])
         self.check_types(root, {
             "OverviewSnap": v_adm, "PoolSnap": v_adm["pool"],
-            "PoolItem": v_usr["pool"]["pools"][0], "PoolMyStat": v_usr["pool"]["pools"][0]["my_stat"],
+            "PoolItem": usr_p, "PoolMyStat": usr_p["my_stat"],
+            "PoolUserStat": anon_rows[0],
         })
-        self.check_types(root, {"OverviewSnap": v_usr})
+        self.check_types(root, {"OverviewSnap": v_usr, "PoolUserStat": [r for r in usr_p["user_stats"] if r.get("self")][0]})
         self.check_types(root, {"OverviewSnap": v_out})
 
     def check_types(self, root, samples):

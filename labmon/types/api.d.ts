@@ -50,7 +50,9 @@ export interface HostEntry extends HostDisplay {
   } | null;
 }
 
-export interface PoolUserStat {
+export interface PoolNamedUserStat {
+  self?: boolean;
+  anon?: false;
   user: string;
   name: string;
   pk?: string;
@@ -62,6 +64,16 @@ export interface PoolUserStat {
   active?: boolean;
   admin?: boolean;
 }
+
+export interface PoolAnonUserStat {
+  anon: true;
+  self?: false;
+  gpus: number;
+  queued: number;
+  active: true;
+}
+
+export type PoolUserStat = PoolNamedUserStat | PoolAnonUserStat;
 
 export interface PoolMyStat {
   gpus: number;
@@ -85,6 +97,7 @@ export interface PoolItem {
   total_w?: number;
   contended?: boolean;
   user_stats?: readonly PoolUserStat[];
+  idle_other_count?: number;
   my_stat?: PoolMyStat;
   hosts: readonly {
     id: string;
