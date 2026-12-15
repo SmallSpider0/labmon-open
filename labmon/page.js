@@ -455,7 +455,7 @@ function topline() {
     <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a></div>` : "";
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${tsNear(NOW)} 更新${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${al.length} 条告警</span>` : '<span class="sm" style="color:var(--ok)">✓ 无告警</span>';
-  const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${alerts}`;
+  const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${waitGoneBadge(D.wait_gone_since, al.length > 0 || !!D.no_work_since)} ${alerts}`;
   const feedback = offBadge(OFFLINE, `，显示的是 ${tsNear(NOW)} 的数据`) || (BUSY ? '<span class="sm mut">采集中…</span>' : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;

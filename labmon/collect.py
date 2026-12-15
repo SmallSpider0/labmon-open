@@ -43,7 +43,7 @@ from . import projects as PJ
 from . import store as DB
 from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
@@ -709,7 +709,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     _no_work(cfg, snap, glob_snap, quiet, t)
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
     _storage(cfg, snap, glob_snap, t)
-    _wait_gone(cfg, snap, out_dir, t)
+    _wait_gone(cfg, snap, out_dir, t, glob_snap=glob_snap)
     snap["totals"] = DB.project_usage_totals(
         projects=[cfg["id"]],
         hosts=(glob_snap or {}).get("hosts"),
@@ -2017,10 +2017,10 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             alerts.append(alert(
                 f"dep:{ln['id']}:{ln.get('head')}:stall:{ln['dep']}", "agent",
                 f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
-            ))
+            ) | {"lane": ln["id"]})
         else:
             # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
-            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}"))
+            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}") | {"lane": ln["id"]})
 
 
 def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
@@ -2953,7 +2953,7 @@ def _cpu_room_text(where: str, rm: dict) -> str:
     return "，".join(bits) + f"，每条最多 {rm['per']} 核"
 
 
-NO_WORK_WAKE_S = 86400   # 项目跑空后这么久内给实验会话那条 no_work:（只给会话，#43）
+NO_WORK_WAKE_S = 86400   # 项目跑空后这么久内给实验会话那条 no_work:（未挂 wait 且未领走时由 _wait_gone 升级提醒项目主人，#43/#1146）
 
 
 def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> None:
@@ -3085,7 +3085,7 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> 
             and not (a["key"].startswith("host_expiring:") and a.get("to") == "agent")
             and a["key"].split(":")[0] not in ("disk_low", "idle")
         ]
-        # 跑空了叫醒实验会话一次（#43；维护者 2026-11-18 定只给会话、不推给用户）：key 带起点，这一段空着只报一次，加了任务再跑空才再报
+        # 跑空了叫醒实验会话一次（#43/#1146：正常挂着 wait 时只给会话，未挂 wait 且未领走时由 _wait_gone 升级提醒项目主人）；key 带起点，这一段空着只报一次，加了任务再跑空才再报
         since = snap["no_work_since"]
         # 从没跑过任务的（刚登记）不算跑空：起点每轮都是现在，不报；空了一天以上的不再报（快照里的旧任务过了保留期，起点会往前挪）
         if last and t - since < NO_WORK_WAKE_S:
@@ -3164,21 +3164,145 @@ def write_text(js: list[dict]) -> str:
             + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
 
 
-def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float) -> None:
-    """别的会话想挂 wait 被拦下了（#142，waits.dup_refused）时出一条只给用户的 wait_dup:<项目>（被拦下后 1 小时内、正在等的会话还在时）。
-    实验会话的 labmon wait 断了（#141，waits.gone_since）、项目还有活（不是暂时没实验）时，出一条只给用户的 wait_gone:<上次来等的时刻>：
-    给会话的告警这时没人收。再来等一次就消失；key 带上次来等的时刻，回来后又断了是新的一件（push_owner 推给主人一次；推手机另等满 waits.WAIT_GONE_PUSH_S，#669）。"""
+NO_WAIT_NOTE = "当前未挂 labmon wait，实验会话未收到，请查看或重挂"
+NO_WORK_UNATTACHED_PAGE = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑"
+
+
+def _prev_no_work_page(since: float) -> str:
+    """宽限期内短暂跑空后新任务已开始、但上一批跑完仍未送达会话时的升级文案（#1146）。"""
+    return f"上一批实验于 {fmt_time(since)} 跑完，但当时未挂 labmon wait，AI 会话未收到，请回会话查看或续跑"
+
+
+def _is_real_job(j: Mapping[str, Any]) -> bool:
+    """是否为真实实验任务（排除 worker 暂停占位行 name=None 与人工 hold 占位任务，复用唯一 is_hold，#1146）。"""
+    if j.get("hold"):
+        return False
+    name = j.get("id") or j.get("name") or ""
+    return bool(name) and not is_hold(str(name))
+
+
+def _project_work_state(cfg: dict, snap: dict, glob_snap: dict | None, t: float) -> tuple[bool, bool]:
+    """判定项目的真实活跃状态与全暂停状态，返回 (has_real_active, proj_paused)（#1146）：
+    - has_real_active：存在非 hold 真实在跑任务，或非全局暂停时存在未暂停且含真实待办的车道/具名未拦等待项；
+    - proj_paused：无真实在跑任务且（处于项目级全局暂停，或非空闲但全部待办均已暂停）。
+    排除 worker 状态目录 paused 产生的 name=None 占位行及人工 hold 占位任务；部分主机暂停时保留他机真实活跃判定。"""
+    pid = cfg["id"]
+    hosts = (glob_snap or {}).get("hosts") or []
+    jobs = snap.get("jobs") or []
+    if (
+        any(j.get("status") == "running" and _is_real_job(j) for j in jobs)
+        or any(j.get("project") == pid and _is_real_job(j) for e in hosts for j in (e.get("status") or {}).get("running") or [])
+    ):
+        return True, False
+    global_paused = False
+    try:
+        if pid in (sched(t).get("pause") or {}):
+            global_paused = True
+    except ConfigError:
+        pass
+    if not global_paused:
+        for sp in ((glob_snap or {}).get("sched") or {}).get("projects") or []:
+            if isinstance(sp, dict) and sp.get("id") == pid:
+                ps = sp.get("paused")
+                if isinstance(ps, dict) and ps.get("hosts") is None:
+                    global_paused = True
+                    break
+    if global_paused:
+        return False, True
+    if snap.get("no_work_since"):
+        return False, False
+    real_unfinished_lanes = {
+        str(j["lane"]) for j in jobs
+        if j.get("status") in ("running", "queued") and _is_real_job(j) and j.get("lane") is not None
+    }
+    has_real_lane = any(
+        ln.get("unfinished") and not ln.get("paused")
+        and (
+            str(ln.get("id")) in real_unfinished_lanes
+            or (not ln.get("holding") and not any(j.get("lane") == ln.get("id") for j in jobs))
+        )
+        for ln in snap.get("lanes") or []
+    )
+    has_real_waiting = any(
+        w.get("project") == pid and not w.get("held") and _is_real_job(w)
+        for e in hosts for w in (e.get("status") or {}).get("waiting") or []
+    )
+    if has_real_lane or has_real_waiting:
+        return True, False
+    return False, True
+
+
+def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict | None = None) -> None:
+    """wait 活跃状态、单会话排他提示与未送达告警升级（#142、#1146）：
+    1. wait_dup:<项目>（to=user）：另一会话尝试挂 wait 被拦下，1 小时内且 holder 仍在时照旧提示；
+    2. 正常在跑无异常时不再产生红色未挂告警与定时手机推送，仅在快照写只读状态 wait_gone_since
+       （仅当曾挂过 wait、存在真实非暂停活跃任务且满 WAIT_GONE_S 无活跃 wait 时置值，供前端温和灰标展示）；
+    3. 通过 waits.sync_collect_state 原子同步状态：清理已从新鲜快照消失的 EACH_TIME 告警、暂存未领走的 pending_no_work；
+    4. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
+       - 全暂停项目压制非 no_work 噪音升级，但有效未送达的 no_work（含上一批短暂跑空后新任务已开始的情形）仍单独兜底升级；
+       - no_work:<起点> 升为 to="both"（标 wait_escalated=True），page 明确提示实验已跑完但 AI 会话未收到；
+       - 其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
+       - to="both" 告警在原 page 末尾附注同一提醒（同 key 不重复推两条）；
+       msg 保持原给会话文案不变，重挂 wait 领走后自动恢复。"""
     from . import waits as WT                     # waits 经 overview 在上层 import 本模块，这里只能延迟 import
+    pid = cfg["id"]
     r = WT.dup_refused(out_dir, t)
     if r:                                         # 一个项目只让一个会话等（#142）：别的会话想挂 wait 被拦下了，告诉用户
-        snap["alerts"].append(alert(f"wait_dup:{cfg['id']}", "user",
+        snap["alerts"].append(alert(f"wait_dup:{pid}", "user",
                                     f"另一会话（{'账号 ' + cast(str, r['a']) + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
                                     "要切过去就在那边跑 labmon wait --take"))
-    last = WT.gone_since(out_dir, t)
-    if last is None or snap.get("no_work_since"):
+    no_work_alert = next((a for a in snap["alerts"] if str(a.get("key") or "").startswith("no_work:")), None)
+    lan_off = isinstance(snap.get("lan"), Mapping) and snap["lan"].get("ok") is False
+    can_prune = not lan_off and not any(ln.get("stale") or ln.get("missing") for ln in snap.get("lanes") or [])
+    cur_keys = {str(a.get("key") or "") for a in snap["alerts"] if a.get("key")}
+    st, active = WT.sync_collect_state(
+        pid, out_dir,
+        current_keys=cur_keys,
+        can_prune_each_time=can_prune,
+        no_work_alert=no_work_alert,
+        no_work_since=snap.get("no_work_since"),
+        no_work_wake_s=NO_WORK_WAKE_S,
+        t=t,
+    )
+    pnw = st.get("pending_no_work")
+    if no_work_alert is None and isinstance(pnw, dict):
+        pnw_key = str(pnw.get("key") or "")
+        pnw_since = pnw.get("since")
+        if (pnw_key and pnw_key not in cur_keys and isinstance(pnw_since, (int, float))
+                and not WT.alert_delivered(st, pnw_key, t)):
+            snap["alerts"].append(
+                alert(pnw_key, "agent", str(pnw.get("msg") or f"上一批实验于 {fmt_time(float(pnw_since))} 跑完"))
+                | {"prev_no_work_since": float(pnw_since)}
+            )
+    has_real_active, proj_paused = _project_work_state(cfg, snap, glob_snap, t)
+    snap["wait_gone_since"] = WT.gone_since(out_dir, t, pid=pid, st=st, active=active) if has_real_active else None
+    if WT.unattached_since(out_dir, t, pid=pid, st=st, active=active) is None:
         return
-    snap["alerts"].append(alert(f"wait_gone:{round(last)}", "user",
-                                f"实验会话 {fmt_time(last)} 起断了 labmon wait，还有任务未跑完，告警送不到会话，回去重挂"))
+    cycle_map = WT.lane_cycle_map(snap) if any(
+        str(a.get("key") or "").startswith("dep:") and str(a.get("key") or "").endswith(":cycle")
+        for a in snap["alerts"]
+    ) else {}
+    for i, a in enumerate(snap["alerts"]):
+        to = a.get("to")
+        if to not in ("agent", "both"):
+            continue
+        key = str(a.get("key") or "")
+        is_nw = key.startswith("no_work:")
+        if proj_paused and not is_nw:
+            continue
+        wkey = WT.alert_wait_key(a, snap, cycle_map)
+        if WT.alert_delivered(st, wkey, t):
+            continue
+        if is_nw:
+            prev_s = a.get("prev_no_work_since")
+            page = _prev_no_work_page(float(prev_s)) if isinstance(prev_s, (int, float)) else NO_WORK_UNATTACHED_PAGE
+        else:
+            base = str(a.get("page") or a.get("msg") or "")
+            page = base if NO_WAIT_NOTE in base else f"{base}（{NO_WAIT_NOTE}）"
+        if to == "agent":
+            snap["alerts"][i] = {**a, "to": "both", "page": page, "wait_escalated": True}
+        else:
+            snap["alerts"][i] = {**a, "page": page}
 
 
 def is_host_link_down(a: dict) -> bool:

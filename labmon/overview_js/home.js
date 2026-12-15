@@ -710,6 +710,7 @@ function projectsSchedCard() {
       const href = `#/p/${encodeURIComponent(p.id)}`;
       const badges = [
         p.alerts ? `<span class="badge b-bad">${p.alerts} 条告警</span>` : "",
+        waitGoneBadge(p.wait_gone_since, !!p.alerts || !!p.no_work_since),
         sp && Math.abs(swVal(sp) - 1) > 1e-6 ? `<span class="badge b-mute num" ${tip("该项目当前调度权重（默认 ×1）")}>×${wtxt(swVal(sp))}</span>` : "",
         sp?.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", sp))}>优先${sp.focus.hosts ? "（部分主机）" : ""}</span>` : "",
         sp?.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", sp))}>暂停中${sp.paused.hosts ? "（部分主机）" : ""}</span>` : "",

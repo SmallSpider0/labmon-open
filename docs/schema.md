@@ -11,6 +11,7 @@
   "eta_hi": 1793985191,                        // 可选：项目保守完成时刻上界（整型 Unix 秒，严格 > all_done_ts 时输出）
   "eta_reasons": [{"k": "host_cut", "n": 1, "at": 1793960000}],   // 可选：主导最晚车道的 Top 3 瓶颈归因（k ∈ ext_busy|unknown_run|host_cut|fair_share|static_cap）
   "no_work_since": null,                       // 暂时没实验的起点（最后一个任务结束时刻）；此时不报常驻主机 host_down/host_expiring/disk_low/idle
+  "wait_gone_since": null,                     // 仅当曾挂过 labmon wait、有活跃非暂停任务且满 15 分钟无活跃 wait 时为上次 wait_t，供前端温和灰标展示（不进 alerts）
   "lan": {"ok": false, "since": 1793776000, "checked": 1793776260},   // 仅本机不在内网时存在：暂不报 SSH 掉线/静默/空转告警
   "quiet": [{"host": "29", "root": "/data/demo/projects/demo-paper", "queue": "jobs/old.txt", "last": 1793500000, "sleeping": true}],
                                                // 收起的仅登记车道（跑完久了/已休眠/空清单/已归还/已摘登记）；sleeping 表示空满 2 天已休眠

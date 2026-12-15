@@ -1343,33 +1343,125 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
         self.assertNotIn("host_active_projects", v_adm)
 
-    def test_wait_gone_push_grace(self):
-        """#669：wait_gone 页面照 15 分钟出，推手机等满 WAIT_GONE_PUSH_S（起点同 gone_since：max(上次来等, 看板启动)）；宽限内回来就不推。"""
+    def test_unattached_wait_escalation_and_push_owner(self):
+        """#1146 方案 A：正常在跑无异常不推手机；未挂 wait 时未领走 agent/no_work 立即升级推人，both 附注不双推。"""
+        from labmon import collect as C
         from labmon import deploy as DP
         from labmon import serve as SV
         from labmon import waits as WT
         self.PJ.put_config("p-amy", 'title = "成员项目"\nid = "p-amy"\n', {}, None, owner="amy", by="test", ops=True)
-        sent = []
-        last = 100000.0
-        gone = [{"key": f"wait_gone:{round(last)}", "to": "user", "msg": "会话没在等"}]
+        out = self.PJ.out_dir("p-amy")
+        sent: list[list[str]] = []
+        now = 200000.0
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600}))
         with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs))), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p = SV.Project("p-amy")
-            p.push_owner([], t=last)                                              # 首轮基线
-            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_S), [])    # 页面已出，手机先不响
-            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S - 1), [])
-            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S), ["会话没在等"])   # 满宽限还没回来才推
-            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S + 60), [])         # 不重推
-            back = [{"key": f"wait_gone:{round(last + 3000)}", "to": "user", "msg": "又断了"}]
-            p.push_owner([], t=last + 3000 + 60)                                  # 重挂后告警消失
-            self.assertEqual(p.push_owner(back, t=last + 3000 + WT.WAIT_GONE_S), [])
-            self.assertEqual(p.push_owner([], t=last + 3000 + WT.WAIT_GONE_S + 60), [])   # 宽限内回来：这一件一次也不推
-        self.assertEqual(sent, [["成员项目：会话没在等"]])
-        with mock.patch.dict(DP.RUNNING, {"started": last + 7200}):             # 看板重启：起点取启动时刻，不一出页面告警就推
-            self.assertTrue(WT.push_held(f"wait_gone:{round(last)}", t=last + 7200 + WT.WAIT_GONE_S))
-            self.assertFalse(WT.push_held(f"wait_gone:{round(last)}", t=last + 7200 + WT.WAIT_GONE_PUSH_S))
-        self.assertFalse(WT.push_held("disk_low:h1", t=last))
-        self.assertFalse(WT.push_held("wait_gone:w1", t=last))
+            p.push_owner([], t=now - 60)                                         # 首轮基线
+            # 1) 正常在跑零异常且 wait 断联 1 小时：仅置 wait_gone_since，不报红、不推手机，proj_info 透传灰标字段
+            s_ok = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None}], "jobs": [{"id": "j1", "status": "running"}], "no_work_since": None, "alerts": []}
+            C._wait_gone({"id": "p-amy"}, s_ok, out, now)
+            self.assertAlmostEqual(s_ok["wait_gone_since"], now - 3600)
+            self.assertEqual(p.push_owner(s_ok["alerts"], t=now), [])
+            (out / "snapshot.json").write_text(json.dumps(s_ok))
+            pi_ok = SV.Overview([p]).proj_info()[0]
+            self.assertEqual((pi_ok["alerts"], pi_ok["alert_msgs"], pi_ok["wait_gone_since"]), (0, [], now - 3600))
+            # 2) agent 失败 + both 告警在无活跃 wait 时：各只推 1 条（both 合并附注不双推），次轮按 PUSH_AGAIN_S 去重
+            s_err = {**s_ok, "alerts": [C.alert("failed:j1", "agent", "失败 j1"), C.alert("disk:p-amy", "both", "详述", "共享盘暴涨")]}
+            C._wait_gone({"id": "p-amy"}, s_err, out, now + 60)
+            pushed = p.push_owner(s_err["alerts"], t=now + 60)
+            self.assertEqual(len(pushed), 2)
+            self.assertTrue(all(C.NO_WAIT_NOTE in m for m in pushed))
+            self.assertEqual(p.push_owner(s_err["alerts"], t=now + 120), [])
+            # 3) 实验跑完（no_work）且无活跃 wait：立即升级推人且进 proj_info
+            s_nw = {"lanes": [], "jobs": [], "no_work_since": now + 150, "alerts": [C.alert(f"no_work:{round(now + 150)}", "agent", "跑空了")]}
+            C._wait_gone({"id": "p-amy"}, s_nw, out, now + 180)
+            self.assertEqual(p.push_owner(s_nw["alerts"], t=now + 180), [C.NO_WORK_UNATTACHED_PAGE])
+            (out / "snapshot.json").write_text(json.dumps(s_nw))
+            pi_nw = SV.Overview([p]).proj_info()[0]
+            self.assertEqual((pi_nw["alerts"], pi_nw["alert_msgs"], pi_nw["wait_gone_since"]), (1, [C.NO_WORK_UNATTACHED_PAGE], None))
+        self.assertEqual(len(sent), 2)
+
+    def test_wait_deliver_failure_rid_expiry_restart_and_reattach(self):
+        """P1-1：响应写出 socket 失败不提交 reported/rid，超 RID_KEEP_S 与服务重启后仍可升级或重挂领走，写出成功才提交。"""
+        from labmon import collect as C
+        from labmon import deploy as DP
+        from labmon import waits as WT
+        self.PJ.put_config("p-deliv", 'title = "投递测试"\nid = "p-deliv"\n', {}, None, owner="amy", by="test", ops=True)
+        out = self.PJ.out_dir("p-deliv")
+        now = 250000.0
+        nw_key = f"no_work:{round(now - 30)}"
+        (out / "snapshot.json").write_text(json.dumps({
+            "generated": now, "hosts": [], "lanes": [], "no_work_since": now - 30,
+            "alerts": [C.alert(nw_key, "agent", "实验跑空了")],
+        }))
+        WT._RIDS.clear()
+        # 1) 写出 socket 抛 BrokenPipeError：reported 与 _RIDS 均未提交
+        with mock.patch.object(WT.util, "now", return_value=now):
+            with self.assertRaises(BrokenPipeError):
+                WT.wait("p-deliv", hold=0, rid="r1", on_deliver=lambda _r: (_ for _ in ()).throw(BrokenPipeError("broken")))
+        st_after_fail = json.loads(WT.state_file(out).read_text())
+        self.assertNotIn(nw_key, st_after_fail.get("reported", []))
+        self.assertNotIn("r1", WT._RIDS)
+        # 2) 超 RID_KEEP_S 与模拟服务重启后：未提交的 no_work 仍能被升级，重挂且写出成功才真正提交 reported
+        t_late = now + WT.WAIT_ALERT_GRACE_S + 60
+        with mock.patch.dict(DP.RUNNING, {"started": now - 1000}):
+            sn = {"lanes": [], "jobs": [], "no_work_since": now - 30, "alerts": [C.alert(nw_key, "agent", "实验跑空了")]}
+            C._wait_gone({"id": "p-deliv"}, sn, out, t_late)
+            self.assertEqual(sn["alerts"][0]["to"], "both")
+        delivered: list[dict] = []
+        WT._RIDS.clear()
+        with mock.patch.object(WT.util, "now", return_value=t_late):
+            WT.wait("p-deliv", hold=0, rid="r2", on_deliver=lambda r: delivered.append(dict(r)))
+        self.assertEqual(list(delivered[0]["new"]), [nw_key])
+        self.assertIn(nw_key, json.loads(WT.state_file(out).read_text())["reported"])
+        self.assertIn("r2", WT._RIDS)
+
+    def test_escalated_push_restart_dedup_race_and_proj_info_priority(self):
+        """P1-2 + P2-2 + P2-4：跨重启持久化防重推、首轮晚于宽限不吞推送、发前锁外复核防竞态、proj_info 优先保留 no_work。"""
+        from labmon import collect as C
+        from labmon import deploy as DP
+        from labmon import serve as SV
+        from labmon import waits as WT
+        self.PJ.put_config("p-rst", 'title = "重启测试"\nid = "p-rst"\n', {}, None, owner="amy", by="test", ops=True)
+        out = self.PJ.out_dir("p-rst")
+        now = 300000.0
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600}))
+        nw1 = f"no_work:{round(now - 20)}"
+        nw2 = f"no_work:{round(now + 400)}"
+        sent: list[list[str]] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs))), \
+                mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
+            p1 = SV.Project("p-rst")
+            # 1) 重启首轮晚于宽限（pushed=None）：常规 disk 保持首轮静默，未推过的升级 no_work 照推并落盘
+            s1 = {"lanes": [], "jobs": [], "no_work_since": now - 20,
+                  "alerts": [C.alert("disk:p-rst", "both", "详述", "共享盘涨"), C.alert(nw1, "agent", "跑空 1")]}
+            C._wait_gone({"id": "p-rst"}, s1, out, now)
+            self.assertEqual(p1.push_owner(s1["alerts"], t=now), [C.NO_WORK_UNATTACHED_PAGE])
+            # 2) 重启后 30s→190s：因 escalated_pushed 已持久化，同一 nw1 绝不重推
+            DP.RUNNING["started"] = now + 30
+            p2 = SV.Project("p-rst")
+            p2.push_owner([], t=now + 60)
+            s1_r = {"lanes": [], "jobs": [], "no_work_since": now - 20, "alerts": [C.alert(nw1, "agent", "跑空 1")]}
+            C._wait_gone({"id": "p-rst"}, s1_r, out, now + 220)
+            self.assertEqual(p2.push_owner(s1_r["alerts"], t=now + 220), [])
+            # 3) P2-2 竞态复核：采集已升级但推送前会话刚变为活跃或刚领走，不发推送
+            s2 = {"lanes": [], "jobs": [], "no_work_since": now + 400, "alerts": [C.alert(nw2, "agent", "跑空 2")]}
+            C._wait_gone({"id": "p-rst"}, s2, out, now + 420)
+            with mock.patch.dict(WT._ACTIVE, {"p-rst": 1}):
+                self.assertEqual(p2.push_owner(s2["alerts"], t=now + 420), [])
+            # 4) P2-4：10 条失败叠加 no_work，proj_info.alert_msgs[:8] 优先保留 no_work 且总数不丢
+            many = [C.alert(f"failed:j{i}", "agent", f"失败 {i}") for i in range(10)] + [C.alert(nw2, "agent", "跑空 2")]
+            s_many = {"lanes": [], "jobs": [], "no_work_since": now + 400, "alerts": many}
+            C._wait_gone({"id": "p-rst"}, s_many, out, now + 430)
+            (out / "snapshot.json").write_text(json.dumps(s_many))
+            pi = SV.Overview([p2]).proj_info()[0]
+            self.assertEqual((pi["alerts"], len(pi["alert_msgs"]), pi["alert_msgs"][0]), (11, 8, C.NO_WORK_UNATTACHED_PAGE))
+        self.assertEqual(len(sent), 1)
 
     def test_admin_project_alert_real_switch_and_frontend_cats_sync(self):
         from labmon import serve as SV
@@ -1399,7 +1491,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         # 2. 管理员静音 project_alert 后静默不发
         self.reqs.clear()
         S.set_user_push("boss1", {"mute": ["project_alert"]})
-        self.assertEqual(run_push(p1, [{"key": "wait_gone:w1", "msg": "等待会话断开"}], 1120), ["等待会话断开"])
+        self.assertEqual(run_push(p1, [{"key": "wait_dup:p-boss1", "msg": "另一会话尝试挂 wait 被拦"}], 1120), ["另一会话尝试挂 wait 被拦"])
         self.assertEqual(self.reqs, [])
 
         # 3. 无主项目：推给所有未静音的管理员（boss1 静音不收，boss2 正常收）；恢复 boss1 且配置同端点时去重只发 1 条

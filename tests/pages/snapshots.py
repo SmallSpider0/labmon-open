@@ -458,14 +458,14 @@ def overview() -> dict:
                                               "by_gpu": [{"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]}}}]},
             "projects": [
                 {"id": "proj-a", "title": "Alpha 实验", "owner": "amy", "alerts": 1, "alert_msgs": ["srv-a 数据盘 只剩 12.5 GiB"],
-                 "generated": NOW - 120, "no_work_since": None,
+                 "generated": NOW - 120, "no_work_since": None, "wait_gone_since": None,
                  "lanes": [{"host": "srv-a", "root": "/data/me/proj-a/q1", "queue": "jobs/q1.txt", "label": "车道 1", "unfinished": 4, "run": 2, "returned": None}],
                  "markers": [{"label": "开题", "ts": NOW - 3 * 86400}, {"label": "投稿截止", "ts": NOW + 3 * 86400}], "cfg": CFG_A, "groups": GROUPS_A, "ungrouped": 2,
                  "compute": {"restricted": False, "configured": None, "static_hosts": ["srv-a"], "pools": ["shared"], "pool_hosts": ["srv-a"], "borrowed_hosts": [], "hosts": ["srv-a"], "stale": []},
                  "totals": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
                             "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]},
                  "archive_block": "还有实验：2 个任务在跑，2 个在等，清单里还有 4 个没跑完"},
-                {"id": "proj-b", "title": "Beta 实验", "alerts": 0, "alert_msgs": [], "generated": NOW - 60, "no_work_since": None,
+                {"id": "proj-b", "title": "Beta 实验", "alerts": 0, "alert_msgs": [], "generated": NOW - 60, "no_work_since": None, "wait_gone_since": None,
                  "lanes": [{"host": "srv-a", "root": "/data/me/proj-b/q", "queue": "jobs/b.txt", "label": "车道 2", "unfinished": 1, "run": 1, "returned": None},
                            {"host": "srv-b", "root": "/data/me/proj-b/q2", "queue": "jobs/b2.txt", "label": "车道 1", "unfinished": 2, "run": 1, "returned": None},
                            {"host": "srv-b", "root": "/data/me/proj-b/q2", "queue": "jobs/b3.txt", "label": "车道 3", "unfinished": 2, "run": 0, "returned": None},
@@ -818,7 +818,7 @@ def project() -> dict:
             "history": hist, "all_done_ts": NOW + 7 * H, "gpu_mine": {"util": 63.2, "card_s": 52200, "n": 4},
             "eta_reasons": [{"k": "unknown_run", "n": 1}, {"k": "host_cut", "n": 1, "at": int(NOW + 4 * H)}, {"k": "static_cap", "sub": "ram", "n": 3}],
             "attempts": [{"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.1 * H, "t1": NOW - 6 * H}, {"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.3 * H, "t1": NOW - 6.2 * H}],
-            "no_work_since": None, "thresholds": {"stale_s": stale_limit(120, 5)},
+            "no_work_since": None, "wait_gone_since": None, "thresholds": {"stale_s": stale_limit(120, 5)},
             "totals": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
                        "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]},
             # 本项目的存储（disk.project_storage，#53）：项目根下的一级目录（「.」是根下的文件）、删掉的、近来写得多的任务
@@ -1004,7 +1004,7 @@ def project_sparse() -> dict:
             "jobs": [{"id": "r_job", "est_min": None, "status": "queued", "lane": "auto:r1/r1", "hold": False, "group": None, "dur_min": None, "dur_src": None}],
             "groups": [], "alerts": [{"key": "returned_unfinished:auto:r1/r1:srv-r:1793600000", "to": "both", "msg": "srv-r 已归还，车道 1 还有 1 个任务没跑完：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
                                   "page": "srv-r 已归还，车道 1 还有 1 个任务没跑完：可在项目的「管理」里换到别的主机，或由实验会话登记到别的主机"}], "markers": [],
-            "spans": [], "util_hourly": {}, "history": [], "all_done_ts": None, "attempts": [], "no_work_since": NOW - 86400,
+            "spans": [], "util_hourly": {}, "history": [], "all_done_ts": None, "attempts": [], "no_work_since": NOW - 86400, "wait_gone_since": None,
             "thresholds": {"stale_s": stale_limit(120, 5)}}
 
 
