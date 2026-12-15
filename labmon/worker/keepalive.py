@@ -533,7 +533,10 @@ class KeepaliveMixin:
         base = {"g": m["g"], "born": m["born"], "t": m["t"]}
         if len(self.ka_cards()) <= 1 and len(self.ka_mine_by) == 1:
             return base
-        return dict(base, by_gpu={str(k): {"g": v["g"], "born": v["born"], "t": v["t"]} for k, v in sorted(self.ka_mine_by.items())})
+        return dict(base, by_gpu={
+            str(k): {"g": v["g"], "born": v["born"], "t": v["t"], **({"scoped": True} if v.get("scoped") else {})}
+            for k, v in sorted(self.ka_mine_by.items())
+        })
 
     @ka_mine.setter
     def ka_mine(self, val):
@@ -542,8 +545,10 @@ class KeepaliveMixin:
             return
         bg = val.get("by_gpu")
         if isinstance(bg, dict) and bg:
-            self.ka_mine_by = {int(k): {"g": int(v["g"]), "born": v["born"], "t": v.get("t")}
-                               for k, v in bg.items() if str(k).isdigit() and isinstance(v, dict) and {"g", "born"} <= set(v)}
+            self.ka_mine_by = {
+                int(k): {"g": int(v["g"]), "born": v["born"], "t": v.get("t"), **({"scoped": True} if v.get("scoped") else {})}
+                for k, v in bg.items() if str(k).isdigit() and isinstance(v, dict) and {"g", "born"} <= set(v)
+            }
         elif {"g", "born"} <= set(val):
             self.ka_mine_by = {self.ka_cards()[0]: {"g": int(val["g"]), "born": val["born"], "t": val.get("t")}}
         else:
@@ -566,7 +571,7 @@ class KeepaliveMixin:
         tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:200]
         return None if r.returncode == 0 else "ka.sh stop 退出码 %d%s" % (r.returncode, "：" + tail if tail else "")
 
-    def ka_note(self, why, gpus=None):
+    def ka_note(self, why, gpus=None, all_stop=False):
         """逐卡记录停保活结果（#102/#889）：连着满 KA_STUCK_S 且 >=2 次标为停不了并记 ka_stuck 事件。"""
         cards = self.ka_cards()
         target = sorted(cards) if gpus is None else sorted({int(i) for i in gpus})
@@ -581,7 +586,8 @@ class KeepaliveMixin:
                     tag_of([i for i, _ in cleared]), _C.now_str(min(f["t0"] for _, f in cleared))[5:16], max(f["n"] for _, f in cleared)))
             return
         if any(i not in self.ka_fails or self.ka_fails[i]["why"] != why for i in target):
-            self.wlog("停 GPU 保活%s没停成：%s" % (tag_of(target), why))
+            fail_tag = "（全停）" if all_stop and not single and len(target) < len(cards) else tag_of(target)
+            self.wlog("停 GPU 保活%s没停成：%s" % (fail_tag, why))
         newly = []
         for i in target:
             f = self.ka_fails.setdefault(i, {"t0": now, "n": 0, "why": why, "said": False})
@@ -627,8 +633,42 @@ class KeepaliveMixin:
             if not (ok and _C.pstart(pg) == m.get("born")):
                 self.ka_mine_by.pop(idx, None)
 
+    def _ka_rehome_mine(self, by):
+        """将 ka.sh status 误归入 '*' 的本 worker 明确按卡登记自有保活归回对应卡号（防远端旧 ka.sh 竞态误触全停/ka_fight）。"""
+        self._ka_rehomed = {}
+        if not by or "*" not in by or not self.ka_mine_by:
+            return
+        star = by["*"]
+        for pg, t0 in list(star.items()):
+            cards = [idx for idx, m in self.ka_mine_by.items()
+                     if isinstance(idx, int) and isinstance(m, dict) and m.get("scoped")
+                     and m.get("g") == pg and m.get("born") is not None and _C.pstart(pg) == m.get("born")]
+            if not cards:
+                continue
+            star.pop(pg, None)
+            for idx in cards:
+                by.setdefault(idx, {})[pg] = t0
+                self._ka_rehomed.setdefault(idx, set()).add(pg)
+        if not star:
+            by.pop("*", None)
+
+    def _ka_verify_rehomed_stop(self, stop_arg, rehomed):
+        """针对由 '*' 归卡后按卡停的保活复查是否真停净，防远端旧 ka.sh stop <非0卡> 假返回 0 漏停。"""
+        if stop_arg is None or not rehomed:
+            return None
+        watch = {pg for c in stop_arg for pg in (rehomed.get(c) or ())}
+        if not watch:
+            return None
+        after = self.ka_groups_by_gpu() or {}
+        live = {pg for d in after.values() for pg in d}
+        still = sorted(watch & live)
+        if still:
+            return "ka.sh stop %s 返回 0 但保活进程组 %s 仍在" % (",".join(map(str, stop_arg)), ",".join(map(str, still)))
+        return None
+
     def ka_groups_by_gpu(self):
         """按物理卡查当前保活进程组：{gpu_idx|'*': {pgid: t0}}，无为 None；旧 ka.sh 回退 running。"""
+        self._ka_rehomed = {}
         if "ka_groups" in self.__dict__ or type(self).ka_groups is not KeepaliveMixin.ka_groups:
             g = self.ka_groups()
             return None if g is None else {"*": g if isinstance(g, dict) else {int(x): None for x in g}}
@@ -647,6 +687,8 @@ class KeepaliveMixin:
             r2 = self.ka("running")
             by = {"*": {int(g): _C.started_at(int(g)) for g in r2.stdout.split() if g.isdigit()}} if r2.returncode == 0 else None
         self._ka_prune_mine(by)
+        if parsed:
+            self._ka_rehome_mine(by)
         return by
 
     @staticmethod
@@ -702,13 +744,17 @@ class KeepaliveMixin:
                 if born is not None:
                     self.ka_mine_by[sorted(target_gpus)[0] if target_gpus else self.ka_cards()[0]] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time())}
             return
+        star_pgs = by.get("*") or ()
         for idx in (sorted(target_gpus) if target_gpus is not None else sorted(k for k in by if isinstance(k, int))):
             gs = by.get(idx)
             if gs and len(gs) == 1 and self.ka_caller(gs, gpu=idx, since=self.ka_stop_by.get(idx, 0.0)) == me:
                 g = next(iter(gs))
                 born = _C.pstart(g)
                 if born is not None:
-                    self.ka_mine_by[idx] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time())}
+                    self.ka_mine_by[idx] = {
+                        "g": g, "born": born, "t": round(gs[g] or _C.time.time()),
+                        **({"scoped": True} if g not in star_pgs else {}),
+                    }
 
     def ka_stop_for_launch(self, sel_cards, excl=None, gpus_buf=None, apps_buf=None):
         """放行前精准停选中卡保活（#889）；凡停前未 stuck 的目标卡停失败一律拒绝沿用过期快照放行防 OOM。"""
@@ -723,22 +769,39 @@ class KeepaliveMixin:
             return None
         self._ka_pidf(True)
         ks_before, tried = self.ka_stuck(), self._ka_tried()
-        hit_cards, _, has_unscoped = self._ka_on_cards(self.ka_groups_by_gpu(), target)
+        by = self.ka_groups_by_gpu()
+        rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
+        hit_cards, _, has_unscoped = self._ka_on_cards(by, target)
         stop_cards = {c for c in hit_cards if not ka_card_stuck(ks_before, c) and c not in tried}
         still_stuck, now, single = hit_cards - stop_cards, _C.time.time(), len(all_set) <= 1
+        gp_ka_cards = {c for c in target if any(
+            g.get("owner") == "keepalive" and (single or u2i.get(g.get("uuid")) == c) for g in self.gp)}
+        ghost_cards = {c for c in gp_ka_cards - hit_cards if not ka_card_stuck(ks_before, c) and c not in tried}
+        full_stopped = False
         if stop_cards:
-            why = self.ka_stop(self._ka_stop_arg(stop_cards, all_set, has_unscoped))
+            stop_arg = self._ka_stop_arg(stop_cards, all_set, has_unscoped)
+            why = self.ka_stop(stop_arg)
+            if why is None:
+                why = self._ka_verify_rehomed_stop(stop_arg, rehomed)
             self._ka_stop_t = now
             if why is None:
-                self.wlog("停 GPU 保活" if single or stop_cards == all_set else "放行前停 GPU 保活（卡 %s）" % ",".join(map(str, sorted(stop_cards))))
-                for c in target - still_stuck:
+                full_stopped = stop_arg is None
+                self.wlog(("停 GPU 保活" if single or stop_cards == all_set else "放行前停 GPU 保活（全停）")
+                          if stop_arg is None else "放行前停 GPU 保活（卡 %s）" % ",".join(map(str, stop_arg)))
+                for c in target - still_stuck - (set() if full_stopped else ghost_cards):
                     self.ka_stop_by[c] = now
-                self._ka_clear_idle(target - still_stuck)
-                self.ka_note(None, gpus=sorted(stop_cards))
-                self._ka_drop_gp(stop_cards)
+                self._ka_clear_idle(target - still_stuck - (set() if full_stopped else ghost_cards))
+                if full_stopped:
+                    self.ka_mine_by = {}
+                    self.ka_note(None, gpus=sorted(all_set))
+                else:
+                    for c in stop_cards:
+                        self.ka_mine_by.pop(c, None)
+                    self.ka_note(None, gpus=sorted(stop_cards))
+                self._ka_drop_gp(all_set if full_stopped else stop_cards)
                 if apps_buf is not None:
                     i2u = self._ka_idx_to_uuid()
-                    drop_u = None if (single or stop_cards == all_set) else {i2u[c] for c in stop_cards if c in i2u}
+                    drop_u = None if full_stopped else {i2u[c] for c in stop_cards if c in i2u}
                     apps_buf[:] = [g for g in apps_buf if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
                 if gpus_buf is not None:
                     fresh_g = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
@@ -748,9 +811,17 @@ class KeepaliveMixin:
                 for c in stop_cards:
                     self.ka_stop_by.pop(c, None)
                 tried.update(stop_cards)
-                self.ka_note(why, gpus=sorted(stop_cards))
-                return ("放行前停卡 %s 保活失败（%s），下一轮按实测显存重评" % (",".join(map(str, sorted(stop_cards))), why), False)
-        else:
+                self.ka_note(why, gpus=sorted(stop_cards), all_stop=(stop_arg is None))
+                target_note = "全部 GPU 保活" if stop_arg is None and not single and stop_cards != all_set else "卡 %s 保活" % ",".join(map(str, sorted(stop_cards)))
+                return ("放行前停%s失败（%s），下一轮按实测显存重评" % (target_note, why), False)
+        if ghost_cards and not full_stopped:
+            for c in ghost_cards:
+                self.ka_stop_by.pop(c, None)
+            tried.update(ghost_cards)
+            ghost_why = "ka.sh status 未识别到 GPU 上仍在占卡的保活"
+            self.ka_note(ghost_why, gpus=sorted(ghost_cards))
+            return ("放行前卡 %s 仍有保活占卡但 ka.sh 未识别，下一轮按实测显存重评" % ",".join(map(str, sorted(ghost_cards))), False)
+        if not stop_cards:
             for c in target - still_stuck:
                 self.ka_stop_by.setdefault(c, self._ka_stop_t)
             self._ka_clear_idle(target - still_stuck)
@@ -772,9 +843,10 @@ class KeepaliveMixin:
             self.ka_wait = None
         self._ka_clear_idle(need_set)
 
-        by, by_loaded = None, False
+        by, by_loaded, rehomed, full_stop_failed = None, False, {}, False
         if need_set:
             by, by_loaded = self.ka_groups_by_gpu(), True
+            rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
             hit_cards, hit_groups, has_unscoped = self._ka_on_cards(by, need_set)
             if hit_cards:
                 restarted = sorted(c for c in hit_cards if c in self.ka_stop_by)
@@ -785,23 +857,33 @@ class KeepaliveMixin:
                         return
                 stop_arg = self._ka_stop_arg(hit_cards, all_set, has_unscoped)
                 why = self.ka_stop(stop_arg)
+                if why is None:
+                    why = self._ka_verify_rehomed_stop(stop_arg, rehomed)
                 self._ka_stop_t = now
                 if why is None:
-                    self.wlog("停 GPU 保活" if single or hit_cards == all_set else "停 GPU 保活（卡 %s）" % ",".join(map(str, sorted(hit_cards))))
+                    self.wlog(("停 GPU 保活" if single or hit_cards == all_set else "停 GPU 保活（全停）")
+                              if stop_arg is None else "停 GPU 保活（卡 %s）" % ",".join(map(str, stop_arg)))
                     for c in hit_cards:
                         self.ka_stop_by[c] = now
-                    self._ka_drop_gp(hit_cards)
+                    self._ka_drop_gp(all_set if stop_arg is None else hit_cards)
                     if stop_arg is None:
+                        self.ka_mine_by = {}
                         by = None
-                    elif by is not None:
+                        self.ka_note(None, gpus=sorted(all_set))
+                    else:
                         for c in hit_cards:
-                            by.pop(c, None)
+                            self.ka_mine_by.pop(c, None)
+                            if by is not None:
+                                by.pop(c, None)
                         by = by or None
+                        self.ka_note(None, gpus=sorted(hit_cards))
                 else:
+                    if stop_arg is None:
+                        full_stop_failed = True
                     for c in hit_cards:
                         self.ka_stop_by.pop(c, None)
                     self._ka_tried().update(hit_cards)
-                self.ka_note(why, gpus=sorted(hit_cards))
+                    self.ka_note(why, gpus=sorted(hit_cards), all_stop=(stop_arg is None))
             quiet_need = sorted(need_set - hit_cards)
             if quiet_need:
                 if not hit_cards and self.ka_wait and any(c in self.ka_stop_by for c in quiet_need):
@@ -821,9 +903,10 @@ class KeepaliveMixin:
         self.ka_checked = now
         if not by_loaded:
             by = self.ka_groups_by_gpu()
+            rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
 
         idle_running, _, idle_unscoped = self._ka_on_cards(by, idle_set)
-        unacct, yield_cards = self.other.get("unacct") or {}, {}
+        unacct, yield_cards, yield_failed = self.other.get("unacct") or {}, {}, set()
         for c in sorted(idle_running):
             uu = i2u.get(c)
             busy_c = ([_C.gp_label(g) for g in self.gp if g["owner"] != "keepalive" and (single or not uu or not g.get("uuid") or g.get("uuid") == uu)]
@@ -832,22 +915,38 @@ class KeepaliveMixin:
                 yield_cards[c] = busy_c
         if yield_cards:
             yc = sorted(yield_cards)
-            why = self.ka_stop(self._ka_stop_arg(yc, all_set, idle_unscoped))
-            if single:
-                self.wlog("GPU 上有了 %s，停保活让路" % "、".join(yield_cards[yc[0]]) + ("" if why is None else "，没停成（%s）" % why))
+            stop_arg = self._ka_stop_arg(yc, all_set, idle_unscoped)
+            if stop_arg is None and full_stop_failed:
+                yield_failed.update(yc)
             else:
-                self.wlog("GPU 上有了 %s，停对应卡保活让路" % "；".join("卡 %d：%s" % (c, "、".join(yield_cards[c])) for c in yc)
-                          + ("" if why is None else "，没停成（%s）" % why))
-            self.ka_note(why, gpus=yc)
-            if why is None:
-                self._ka_stop_t = now
-                self._ka_drop_gp(yc)
-                idle_running -= set(yc)
+                why = self.ka_stop(stop_arg)
+                if why is None:
+                    why = self._ka_verify_rehomed_stop(stop_arg, rehomed)
+                if single:
+                    self.wlog("GPU 上有了 %s，停保活让路" % "、".join(yield_cards[yc[0]]) + ("" if why is None else "，没停成（%s）" % why))
+                else:
+                    act = "停全部保活让路" if stop_arg is None else "停对应卡保活让路"
+                    self.wlog("GPU 上有了 %s，%s" % ("；".join("卡 %d：%s" % (c, "、".join(yield_cards[c])) for c in yc), act)
+                              + ("" if why is None else "，没停成（%s）" % why))
+                if why is None:
+                    self._ka_stop_t = now
+                    self._ka_drop_gp(all_set if stop_arg is None else yc)
+                    if stop_arg is None:
+                        self.ka_mine_by = {}
+                        self.ka_note(None, gpus=sorted(all_set))
+                    else:
+                        for c in yc:
+                            self.ka_mine_by.pop(c, None)
+                        self.ka_note(None, gpus=yc)
+                    idle_running = set() if stop_arg is None else (idle_running - set(yc))
+                else:
+                    yield_failed.update(yc)
+                    self.ka_note(why, gpus=yc, all_stop=(stop_arg is None))
             self._ka_clear_idle(yc)
 
         self._ka_clear_idle(idle_running - set(yield_cards))
         for c in sorted(idle_set):
-            if c in self.ka_fails:
+            if c in self.ka_fails and c not in yield_failed:
                 uu = i2u.get(c)
                 if not any(g["owner"] == "keepalive" and (single or not uu or g.get("uuid") == uu) for g in self.gp):
                     self.ka_note(None, gpus=[c])

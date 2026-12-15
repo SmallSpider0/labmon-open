@@ -34,32 +34,90 @@ parse_gpus() {
   [ "${#TARGET_GPUS[@]}" -gt 0 ] && TARGET_CSV=$(IFS=,; printf '%s' "${TARGET_GPUS[*]}")
 }
 
+proc_stat() {
+  local s
+  { read -r s < "$PROC/$1/stat"; } 2>/dev/null || return 1
+  [[ "$s" == *") "* ]] || return 1
+  set -- ${s##*) }
+  case "${1:-}" in Z|X|x|"") return 1 ;; esac
+  [[ "${2:-}" =~ ^[0-9]+$ && "${3:-}" =~ ^[0-9]+$ && "${20:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s %s\n' "$1" "$2" "$3" "${20}"
+}
+
 proc_gpu() {
-  local envf="$PROC/$1/environ" kv lg="" cv="" v=""
-  if [ -r "$envf" ]; then
+  local info1 info2 st1 pp1 pg1 b1 st2 pp2 pg2 b2 envf="$PROC/$1/environ" kv lg="" cv="" v="" any=0
+  info1=$(proc_stat "$1") || return 1
+  read -r st1 pp1 pg1 b1 <<< "$info1"
+  [ -n "${2:-}" ] && [ "$pg1" != "$2" ] && return 1
+  [ -r "$envf" ] || return 1
+  {
     while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+      [ -n "$kv" ] && any=1
       case "$kv" in LABMON_KA_GPU=*) lg=${kv#LABMON_KA_GPU=} ;; CUDA_VISIBLE_DEVICES=*) cv=${kv#CUDA_VISIBLE_DEVICES=} ;; esac
-    done < "$envf" 2>/dev/null || true
-  fi
+    done < "$envf"
+  } 2>/dev/null || return 1
+  [ "$any" -eq 1 ] || return 1
+  info2=$(proc_stat "$1") || return 1
+  read -r st2 pp2 pg2 b2 <<< "$info2"
+  [ "$pg1" = "$pg2" ] && [ "$b1" = "$b2" ] || return 1
   v=${lg:-$cv}
   [[ "$v" =~ ^[0-9]+(,[0-9]+)*$ ]] && printf '%s\n' "$v" || printf '*\n'
 }
 
 ka_procs_all() {
-  local real pid pgid exe rest a tok p skip argv
+  local real pid pgid exe rest a tok p cwd skip argv gpu info _st ppid pg_cur _b
   real=$(realpath -m -- "$FULL" 2>/dev/null) || real=$FULL
   ps -eo pid=,pgid=,args= | while read -r pid pgid exe rest; do
     [[ "${exe##*/}" =~ ^python[0-9.]*$ ]] || continue
-    if [[ " $rest " == *"$FULL"* ]]; then echo "$pid $pgid $(proc_gpu "$pid")"; continue; fi
+    info=$(proc_stat "$pid") || continue
+    read -r _st ppid pg_cur _b <<< "$info"
+    [ "$pg_cur" = "$pgid" ] || continue
+    if [[ " $rest " == *"$FULL"* ]]; then
+      gpu=$(proc_gpu "$pid" "$pgid") || continue
+      echo "$pid $pgid $gpu $ppid"
+      continue
+    fi
     tok="" skip=""; read -ra argv <<< "$rest"
     for a in "${argv[@]}"; do
       if [ -n "$skip" ]; then skip=""; continue; fi
       case "$a" in -m|-c|-[!-]*c) break ;; -W|-X) skip=1 ;; -*) ;; *) tok=$a; break ;; esac
     done
     [ -n "$tok" ] || continue
-    case "$tok" in /*) p=$tok ;; *) p="$(readlink "$PROC/$pid/cwd" 2>/dev/null)/$tok" || continue ;; esac
-    [ "$(realpath -m -- "$p" 2>/dev/null)" = "$real" ] && echo "$pid $pgid $(proc_gpu "$pid")"
-  done
+    case "$tok" in
+      /*) p=$tok ;;
+      *) cwd=$(readlink "$PROC/$pid/cwd" 2>/dev/null) || continue
+         [ -n "$cwd" ] || continue
+         p="$cwd/$tok" ;;
+    esac
+    if [ "$(realpath -m -- "$p" 2>/dev/null)" = "$real" ]; then
+      gpu=$(proc_gpu "$pid" "$pgid") || continue
+      echo "$pid $pgid $gpu $ppid"
+    fi
+  done | awk '
+    NF>=4 {
+      pid[NR]=$1; pg[NR]=$2; g[NR]=$3; pp[NR]=$4; n=NR
+      p_pg[$1]=$2; p_pp[$1]=$4
+      if ($3 != "*") {
+        p_gpu[$1]=$3
+        if ($1 == $2) leader_gpu[$2]=$3
+      }
+    }
+    END {
+      for (i=1; i<=n; i++) {
+        gpu=g[i]
+        if (gpu == "*") {
+          cur=pp[i]; hop=0
+          while (cur in p_pg && p_pg[cur] == pg[i] && hop < 16) {
+            if (cur in p_gpu) { gpu=p_gpu[cur]; break }
+            if (p_pp[cur] == cur) break
+            cur=p_pp[cur]; hop++
+          }
+          if (gpu == "*" && pid[i] != pg[i] && (pg[i] in leader_gpu)) gpu=leader_gpu[pg[i]]
+        }
+        print pid[i], pg[i], gpu
+      }
+    }
+  '
 }
 
 filter_procs() {
@@ -73,19 +131,25 @@ cur_pgids() { ka_procs_all | filter_procs "$TARGET_CSV" 1 | pgids_from; }
 status_from() { awk 'NF>=3{if($3=="*"){print "*",$2;next}n=split($3,a,",");for(i=1;i<=n;i++)print a[i],$2}' | sort -u -k1,1 -k2,2n; }
 
 birth() {
-  local s; { read -r s < "$PROC/$1/stat"; } 2>/dev/null || return 1
-  set -- ${s##*) }; printf '%s\n' "${20:-?}"
+  local info _st _pp _pg b
+  info=$(proc_stat "$1") || return 1
+  read -r _st _pp _pg b <<< "$info"
+  printf '%s\n' "$b"
 }
 
 signal_ka() {
-  local sig=$1 procs g p
+  local sig=$1 procs g p info _st _pp pg_cur _b
   procs=$(ka_procs_all | filter_procs "${2:-}" 1)
   for g in $(printf '%s\n' "$procs" | pgids_from); do
-    if ps -eo pid=,pgid= | awk -v g="$g" -v mine="$(printf '%s\n' "$procs" | awk -v g="$g" '$2==g{print $1}' | tr '\n' ' ')" \
-        'BEGIN{n=split(mine,a," ");for(i=1;i<=n;i++)k[a[i]]=1}$2==g&&!($1 in k){bad=1}END{exit bad}'; then
+    if ps -eo pid=,pgid=,stat= | awk -v g="$g" -v mine="$(printf '%s\n' "$procs" | awk -v g="$g" '$2==g{print $1}' | tr '\n' ' ')" \
+        'BEGIN{n=split(mine,a," ");for(i=1;i<=n;i++)k[a[i]]=1}$3~/^[ZXx]/{next}$2==g&&!($1 in k){bad=1}END{exit bad}'; then
       kill "-$sig" -- "-$g" 2>/dev/null
     else
-      for p in $(printf '%s\n' "$procs" | awk -v g="$g" '$2==g{print $1}'); do kill "-$sig" "$p" 2>/dev/null; done
+      for p in $(printf '%s\n' "$procs" | awk -v g="$g" '$2==g{print $1}'); do
+        info=$(proc_stat "$p") || continue
+        read -r _st _pp pg_cur _b <<< "$info"
+        [ "$pg_cur" = "$g" ] && kill "-$sig" "$p" 2>/dev/null
+      done
     fi
   done
 }

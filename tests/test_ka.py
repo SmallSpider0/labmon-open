@@ -252,6 +252,41 @@ class KaTest(LargeTest):
         self.assertTrue(self.gone(p.pid))
         self.assertEqual(self.ka("status").returncode, 1)
 
+    def test_zombie_child_does_not_emit_star(self):
+        """#1155：真实内核下同进程组出现已确认进入僵尸 Z 态的子进程时，status 仅报明确卡号绝不吐 '*'。"""
+        zkeep = (
+            "import os, signal, sys, time\n"
+            "cpid = os.fork()\n"
+            "if cpid == 0:\n"
+            "    os._exit(0)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while time.monotonic() < deadline:\n"
+            "    try:\n"
+            "        st = open(f'/proc/{cpid}/stat').read().rsplit(')', 1)[1].split()[0]\n"
+            "        if st == 'Z': break\n"
+            "    except OSError:\n"
+            "        break\n"
+            "    time.sleep(0.02)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+            "fd = int(os.environ['KA_READY_FD'])\n"
+            "os.write(fd, b'1'); os.close(fd)\n"
+            "while True: signal.pause()\n"
+        )
+        (self.d / "kad" / "train_keep_alive.py").write_text(zkeep)
+        read_fd, write_fd = os.pipe()
+        env = dict(os.environ, KA_READY_FD=str(write_fd), LABMON_KA_GPU="2", CUDA_VISIBLE_DEVICES="2")
+        with os.fdopen(read_fd, "rb", buffering=0) as ready:
+            with os.fdopen(write_fd, "wb"):
+                p = subprocess.Popen([sys.executable, str(self.d / "kad" / "train_keep_alive.py")],
+                                     cwd=self.d / "kad", start_new_session=True, env=env, pass_fds=(write_fd,))
+                self.procs.append(p)
+            self.assertTrue(select.select([ready], [], [], 5)[0])
+            self.assertEqual(ready.read(1), b"1")
+        st = self.ka("status")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertEqual(st.stdout.splitlines(), [f"2 {p.pid}"])
+        self.assertEqual(self.ka("running", "0").returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
