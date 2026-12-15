@@ -178,7 +178,7 @@ module.exports = function register(ctx) {
     has(hFold, run(O, "dur(12.5 * 60)"), "#1151 折叠态人行应直接可见该成员加权平均等");
     has(hFold, 'data-help="sched"', "调度卡标题应保留 ? 问号微提示 helpTip(sched)");
     const hFoldChd = (hFold.match(/<div class="chd wrap">([\s\S]*?)<\/div>/) || [])[1] || "";
-    ok(hFoldChd.includes("<b>调度</b>") && !hFoldChd.includes("data-tip="), "#1159 调度卡标题与副文不应再挂重复长悬停 data-tip");
+    ok(hFoldChd.includes("<b>公平份额与调度表</b>") && !hFoldChd.includes("data-tip="), "#1153/#1159 调度卡标题与副文不应再挂重复长悬停 data-tip");
     ok(!("how" in run(O, "schedRuleMeta(D.sched.projects)")), "#1159 schedRuleMeta 不应残留已废弃的 how 字段");
     has(hFold, 'aria-expanded="false" aria-label="展开 2 个项目">2 项<span', "#1120/#1134 管理员视角默认折叠且采用定宽展开按钮");
     const h = run(O, 'SCH_EXP.add("5a1c0e7d9b2f"); const out = schedCard(); SCH_EXP.clear(); out'); clean(h, "调度卡（展开）");
@@ -248,7 +248,7 @@ module.exports = function register(ctx) {
     const sc = run(O, "schedCard()");
     const scChd = (sc.match(/<div class="chd wrap">([\s\S]*?)<\/div>/) || [])[1] || "";
     has(scChd, 'data-help="sched"', "schedCard 应保留 data-help=sched");
-    ok(scChd.includes("<b>调度</b>") && !scChd.includes("data-tip="), "schedCard 标题与 flagSummary 不应带 data-tip");
+    ok(scChd.includes("<b>公平份额与调度表</b>") && !scChd.includes("data-tip="), "schedCard 标题与 flagSummary 不应带 data-tip");
   });
   t("overview", "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);

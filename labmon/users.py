@@ -3497,6 +3497,41 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
     return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
 
 
+def view_pool_series(
+    who: Ident,
+    snap: dict | None,
+    pid: str,
+    range_key: str = "24h",
+    acc: Access | None = None,
+) -> dict | None:
+    """算力池历史用量曲线按需投影（GET /api/pool/<id>/series.json?range=24h|7d，#1153）：
+    - 复用 pool.user_pools(who) 唯一池可见性判定，不可见或不存在统一返回 None（路由层回 404 防枚举）；
+    - 管理员视角返回整池 4 维实测曲线 + Top-N 实名成员占用分解；
+    - 普通用户视角严格仅返回整池 4 维实测曲线 + 个人 vs 他人合计（mine/others），绝不下发任何他人姓名/账号/项目名。"""
+    from . import config as CF
+    from . import pool as PO
+
+    if not isinstance(snap, dict) or not pid or range_key not in PO.POOL_SERIES_RANGES:
+        return None
+    sp_root = snap.get("pool")
+    if isinstance(sp_root, dict) and sp_root.get("error"):
+        return None
+    try:
+        pm = CF.pools()
+    except ConfigError:
+        return None
+    pcfg = pm.get(pid)
+    if pcfg is None:
+        return None
+    if who.role == "admin":
+        return PO.pool_series(pid, snap, range_key=range_key, is_admin=True, own_projs=None, pcfg=pcfg)
+    allowed = PO.user_pools(who, pm)
+    if pid not in allowed:
+        return None
+    eff_acc = acc if acc is not None else access(who, snap)
+    return PO.pool_series(pid, snap, range_key=range_key, is_admin=False, own_projs=eff_acc.projects, pcfg=pcfg)
+
+
 def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None):
     """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
     raw = snap.get("occ")

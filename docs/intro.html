@@ -754,27 +754,26 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="顶部四类卡位总览条配卡型与近24小时利用率摘要，中间为成员实时用量排行条、竞争顺位与可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
-      <text class="pin" x="16" y="25">①</text><text x="44" y="23">卡位与 24h 水位</text>
-      <rect class="band" x="148" y="13" width="166" height="11" rx="4"/><rect class="f-run" x="148" y="13" width="66" height="11" rx="4"/><rect class="f-oth" x="214" y="13" width="42" height="11" rx="4"/><rect class="f-lab2" x="256" y="13" width="24" height="11" rx="4"/>
-      <text class="s" x="44" y="38">4×A6000 48G · 算力62% · 近24h 58% ▾</text>
-      <text class="pin" x="16" y="66">②</text><text x="44" y="64">顺位与可用算力</text>
-      <rect class="band" x="162" y="51" width="152" height="8" rx="4"/><rect class="f-run2" x="162" y="51" width="88" height="8" rx="4"/><path class="cut" d="M236 48v14"/>
-      <rect class="band" x="162" y="63" width="152" height="7" rx="3"/><rect class="f-oth" x="162" y="63" width="54" height="7" rx="3"/>
-      <text class="s" x="44" y="81">竞争顺位 · 单卡最大显存 · 满载空卡预计</text>
-      <path class="axis" d="M12 88H316"/>
-      <text class="pin" x="16" y="110">③</text><text x="44" y="108">主机 A</text>
-      <rect class="f-run" x="96" y="95" width="30" height="18" rx="4"/><rect class="node" x="130" y="95" width="30" height="18" rx="4"/>
-      <text x="184" y="108">主机 B</text>
-      <rect class="f-run2" x="236" y="95" width="30" height="18" rx="4"/><rect class="node" x="270" y="95" width="30" height="18" rx="4"/>
-      <rect class="f-oth2" x="12" y="122" width="304" height="32" rx="6"/>
-      <text class="pin" x="16" y="144">④</text><text x="44" y="142">排队顺位 · 调度卡（含平均等 ▾）</text>
+    <svg viewBox="0 0 328 164" role="img" aria-label="顶部状态带与超薄卡位总览条，中间宽屏左右双栏：左栏为成员实时用量、竞争顺位与三行紧凑水位，右栏为24小时和7天历史曲线与成员占用堆叠图，底部为默认折叠的每卡明细与公平份额调度表">
+      <text class="pin" x="16" y="21">①</text><text x="40" y="20">4×A6000 · 近24h 68%</text>
+      <rect class="band" x="16" y="27" width="298" height="7" rx="3.5"/><rect class="f-run" x="16" y="27" width="126" height="7" rx="3.5"/><rect class="f-oth" x="142" y="27" width="54" height="7" rx="3.5"/><rect class="f-lab2" x="196" y="27" width="84" height="7" rx="3.5"/>
+      <rect class="node" x="16" y="42" width="154" height="70" rx="5"/>
+      <text class="pin" x="24" y="57">②</text><text x="42" y="56">成员顺位与水位</text>
+      <rect class="band" x="26" y="65" width="134" height="7" rx="3"/><rect class="f-run2" x="26" y="65" width="82" height="7" rx="3"/><path class="cut" d="M96 62v13"/>
+      <rect class="band" x="26" y="77" width="134" height="6" rx="3"/><rect class="f-oth" x="26" y="77" width="52" height="6" rx="3"/>
+      <text class="s" x="26" y="100">显存 · CPU · 内存紧凑条</text>
+      <rect class="node-k" x="178" y="42" width="136" height="70" rx="5"/>
+      <text class="pin" x="186" y="57">③</text><text x="204" y="56">24h/7天历史趋势</text>
+      <path class="shade" d="M188 100V88l24 -12 22 7 24 -16 24 8 22 -11v36Z"/><path class="fit" d="M188 88l24 -12 22 7 24 -16 24 8 22 -11"/>
+      <text class="s" x="188" y="109">GPU · 显存 · CPU · 成员</text>
+      <rect class="f-oth2" x="16" y="120" width="298" height="34" rx="6"/>
+      <text class="pin" x="24" y="141">④</text><text x="44" y="140">排队 · 每卡明细 ▸ · 公平份额调度表</text>
     </svg>
     <figcaption><ol>
-      <li>顶部四类总览条配卡型与近24h利用率，点明细展四项水位。</li>
-      <li>成员用量对照保底线并标竞争顺位，成员只见本人与匿名他人。</li>
-      <li>可用算力看单卡最大显存与满载空卡预计，机架点开查每卡。</li>
-      <li>下方查排队顺位与按人折叠调度卡，含平均等待与衰减账面。</li>
+      <li>顶部融合规格、近24h利用率与超薄卡位总览条。</li>
+      <li>左栏看可用算力、成员顺位与显存/CPU/内存紧凑水位条。</li>
+      <li>右栏按需切24h/7天实测曲线与成员或个人对比堆叠图。</li>
+      <li>每卡明细默认折叠按池记忆，下方直达公平份额调度表。</li>
     </ol></figcaption>
   </figure>
 

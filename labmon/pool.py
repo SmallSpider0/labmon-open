@@ -21,10 +21,11 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import renew as RN
+from . import store as DB
 from . import users as U
 from . import util
 from .records import tell
-from .state import load_json, save_json, snapshot, state_dir
+from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 最多保留的排队明细行数（兜底防止万行积压撑爆 HTTP 载荷，超限时附 items_total 与 items_truncated，#859）
 UTIL_24H_MIN_COV_S = 3600      # 池级近 24h 平均 GPU 利用率最低采样覆盖门槛（1 小时，避免新机显示假 0%，#1151）
+POOL_SERIES_RANGES: dict[str, tuple[int, int]] = {"24h": (600, 144), "7d": (3600, 168)}  # 算力池历史曲线时间窗：(桶宽秒, 桶数)（#1153）
+POOL_SERIES_TOP_GPU = 6        # 管理员成员历史占用 GPU 口径最多实名展示的 Top 成员数，其余归「其余合并」（#1153）
+POOL_SERIES_TOP_CPU = 3        # 管理员成员历史占用 CPU 口径额外补入的 Top 成员数（与 GPU Top 合并去重，#1153）
 
 
 def key(root: str, jobs: str, pid: str | None = None) -> str:
@@ -1792,6 +1796,52 @@ def _attach_pool_fair_ranks(
     return contended, crank_n, hl_h, weights_updated
 
 
+def _make_proj_member_resolver(
+    users_map: dict,
+    links: dict,
+    fcfg: dict | None,
+    *,
+    legacy_adm: str | None,
+    legacy_p: str | None,
+    split_legacy_subject: bool,
+    owner_cache: dict[str, tuple[str, str, str, bool]],
+) -> Callable[[str | None], tuple[str, str, str, bool] | None]:
+    """构造项目归属人解析器（_pool_user_stats 与 pool_series 共用唯一实现，#1120/#1153）：
+    返回 (user_key, display_name, person_share_key, is_admin) 或 None。"""
+    from . import fleet as F
+
+    def _resolve(proj_id: str | None) -> tuple[str, str, str, bool] | None:
+        if not proj_id:
+            return None
+        pid_s = str(proj_id)
+        if not split_legacy_subject:
+            hit = owner_cache.get(pid_s)
+            if hit is not None:
+                return hit
+        own = U.owner_of(pid_s, users_map)
+        person_key = F.account_person(own, fcfg, names=links, users_map=users_map)
+        pk = F.share_key(person_key)
+        if own:
+            ak = U._key(users_map, own)
+            low = (ak or own).lower()
+            linked_p = links.get(ak, (None, None))[0] if ak else None
+            disp = str(linked_p or ak or own)
+            is_adm = bool(ak and (users_map.get(ak) or {}).get("role") == "admin")
+            res = (low, disp, pk, is_adm)
+        elif legacy_adm is not None and not split_legacy_subject:
+            linked_p = links.get(legacy_adm, (None, None))[0]
+            disp = str(linked_p or legacy_p or legacy_adm)
+            res = (legacy_adm.lower(), disp, pk, True)
+        else:
+            disp = str(legacy_p or F.ADMIN_PERSON)
+            res = (f"_{pk}", disp, pk, True)
+        if not split_legacy_subject:
+            owner_cache[pid_s] = res
+        return res
+
+    return _resolve
+
+
 def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
                      raw_items: list[dict], shares: list[dict], *,
                      users_map: dict, links: dict, fcfg: dict | None,
@@ -1857,35 +1907,11 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             split_legacy_subject = has_adm_own and has_unowned
 
     pw_map_pre = F.pool_person_weights(pcfg.get("member_weights"), fcfg, users_map=users_map, names=links)
-
-    def _proj_member_info(proj_id: str | None) -> tuple[str, str, str, bool] | None:
-        if not proj_id:
-            return None
-        pid_s = str(proj_id)
-        if not split_legacy_subject:
-            hit = owner_cache.get(pid_s)
-            if hit is not None:
-                return hit
-        own = U.owner_of(pid_s, users_map)
-        person_key = F.account_person(own, fcfg, names=links, users_map=users_map)
-        pk = F.share_key(person_key)
-        if own:
-            ak = U._key(users_map, own)
-            low = (ak or own).lower()
-            linked_p = links.get(ak, (None, None))[0] if ak else None
-            disp = str(linked_p or ak or own)
-            is_adm = bool(ak and (users_map.get(ak) or {}).get("role") == "admin")
-            res = (low, disp, pk, is_adm)
-        elif legacy_adm is not None and not split_legacy_subject:
-            linked_p = links.get(legacy_adm, (None, None))[0]
-            disp = str(linked_p or legacy_p or legacy_adm)
-            res = (legacy_adm.lower(), disp, pk, True)
-        else:
-            disp = str(legacy_p or F.ADMIN_PERSON)
-            res = (f"_{pk}", disp, pk, True)
-        if not split_legacy_subject:
-            owner_cache[pid_s] = res
-        return res
+    _proj_member_info = _make_proj_member_resolver(
+        users_map, links, fcfg,
+        legacy_adm=legacy_adm, legacy_p=legacy_p,
+        split_legacy_subject=split_legacy_subject, owner_cache=owner_cache,
+    )
 
     rows_by_user: dict[str, dict] = {}
     for s in shares:
@@ -2806,6 +2832,513 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             np["queue"] = nq
         pools_out.append(np)
     return {"pools": pools_out} if pools_out else None
+
+
+# ---------- 算力池历史用量曲线（GET /api/pool/<id>/series.json，#1153） ----------
+def _pool_series_window(now: float, range_key: str) -> tuple[int, int, int, float, int, list[int], list[float]]:
+    """计算算力池历史曲线对齐的时间桶边界：(bucket_s, n_buckets, start_ts, now_cap, end_ts, ts_list, bucket_eff_s)。
+    24h 按 10 分钟 144 桶，7d 按 1 小时 168 桶；全程使用同一浮点 now_cap 做采样过滤、重叠切分与有效时长计算，仅对外输出取整 end_ts。"""
+    bucket_s, n_buckets = POOL_SERIES_RANGES[range_key]
+    floor_end = int(now // bucket_s) * bucket_s
+    ceil_end = floor_end + bucket_s if (now - floor_end) >= 10.0 else floor_end
+    start_ts = ceil_end - n_buckets * bucket_s
+    now_cap = min(float(ceil_end), max(float(start_ts), float(now)))
+    ts_list = [start_ts + i * bucket_s for i in range(n_buckets)]
+    eff_s = [max(0.0, min(float(t0 + bucket_s), now_cap) - float(t0)) for t0 in ts_list]
+    return bucket_s, n_buckets, start_ts, now_cap, int(round(now_cap)), ts_list, eff_s
+
+
+def _read_pool_host_series(hid: str, start_ts: float, snap_host: dict | None) -> list[dict]:
+    """读取单台池成员主机的历史曲线样本：优先磁盘 series/<hid>.jsonl，缺失时回退快照中的 hosts[].series（保证配置态与快照态等价）。"""
+    f = state_dir() / "series" / f"{hid}.jsonl"
+    if f.is_file():
+        return read_rows_since(f, start_ts, ts_key="t")
+    raw = (snap_host or {}).get("series")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for r in raw:
+        if isinstance(r, dict):
+            tv = _num_or_none(r.get("t"))
+            if tv is not None and tv >= start_ts:
+                out.append(r)
+    return out
+
+
+def _host_series_meta(snap_host: dict | None) -> tuple[float | None, set[int]]:
+    """从快照主机条目提取 CPU 额定核数与 MPS 卡索引集合（MPS 卡不参与去保活 GPU 利用率均值，同 _pool_util_24h 口径）。"""
+    st = (snap_host or {}).get("status")
+    info = st.get("info") if isinstance(st, dict) else None
+    if not isinstance(info, dict):
+        return None, set()
+    cap_raw = _num_or_none(info.get("cpu_quota"))
+    if cap_raw is None or cap_raw <= 0:
+        cap_raw = _num_or_none(info.get("nproc"))
+    cpu_cap = cap_raw if (cap_raw is not None and cap_raw > 0) else None
+    mps_idxs: set[int] = set()
+    for pos, g in enumerate(info.get("gpus") or ()):
+        if isinstance(g, dict) and g.get("backend") == "mps":
+            mps_idxs.add(pos)
+    return cpu_cap, mps_idxs
+
+
+def _aggregate_pool_metrics(
+    host_ids: list[str],
+    by_host: dict[str, dict],
+    start_ts: int,
+    now_cap: float,
+    bucket_s: int,
+    n_buckets: int,
+    ts_list: list[int],
+) -> tuple[dict, dict, int]:
+    """聚合池内成员主机 4 维实测历史曲线（先单机单桶平均、再跨机汇总，空桶用 None 断线不伪造 0）。"""
+    # 按桶累计：每桶记录各主机聚合结果，避免不同主机采样密度差异造成加权偏斜
+    gpu_card_vals: list[list[float]] = [[] for _ in range(n_buckets)]
+    vram_used_sum: list[float] = [0.0] * n_buckets
+    vram_tot_sum: list[float] = [0.0] * n_buckets
+    vram_has: list[bool] = [False] * n_buckets
+    cpu_used_sum: list[float] = [0.0] * n_buckets
+    cpu_cap_sum: list[float] = [0.0] * n_buckets
+    cpu_n: list[int] = [0] * n_buckets
+    cpu_cap_n: list[int] = [0] * n_buckets
+    mem_used_sum: list[float] = [0.0] * n_buckets
+    mem_tot_sum: list[float] = [0.0] * n_buckets
+    mem_has: list[bool] = [False] * n_buckets
+    hosts_seen: list[set[str]] = [set() for _ in range(n_buckets)]
+    end_limit = min(float(start_ts + n_buckets * bucket_s), now_cap)
+
+    for hid in host_ids:
+        snap_h = by_host.get(hid)
+        rows = _read_pool_host_series(hid, float(start_ts), snap_h)
+        if not rows:
+            continue
+        cpu_cap, mps_idxs = _host_series_meta(snap_h)
+        # 按桶分拣该主机的行（严格不纳入晚于 now_cap 的记录）
+        by_b: dict[int, list[dict]] = {}
+        for r in rows:
+            tv = _num_or_none(r.get("t"))
+            if tv is None or tv < start_ts or tv > end_limit:
+                continue
+            idx = int((tv - start_ts) // bucket_s)
+            if idx == n_buckets and tv == end_limit:
+                idx = n_buckets - 1
+            if 0 <= idx < n_buckets:
+                by_b.setdefault(idx, []).append(r)
+        for idx, brows in by_b.items():
+            # GPU 去保活利用率（复用 series 中每卡第 4 项 gpu_busy.m10，与 overview.gpu_busy / _pool_util_24h 同口径）
+            per_card_m10: dict[int, list[float]] = {}
+            vram_u_list: list[float] = []
+            vram_t_list: list[float] = []
+            cpu_list: list[float] = []
+            mem_u_list: list[float] = []
+            mem_t_list: list[float] = []
+            any_valid = False
+            for r in brows:
+                gs = r.get("gpu")
+                if isinstance(gs, list) and gs:
+                    ru, rt = 0.0, 0.0
+                    has_vt = False
+                    for pos, g in enumerate(gs):
+                        if not isinstance(g, (list, tuple)):
+                            continue
+                        if len(g) >= 2:
+                            gu, gt = _num_or_none(g[0]), _num_or_none(g[1])
+                            if gu is not None and gt is not None and gt > 0:
+                                ru += max(0.0, gu)
+                                rt += gt
+                                has_vt = True
+                        if pos not in mps_idxs and len(g) >= 4:
+                            m10 = _num_or_none(g[3])
+                            if m10 is not None:
+                                per_card_m10.setdefault(pos, []).append(max(0.0, min(100.0, m10)))
+                    if has_vt and rt > 0:
+                        vram_u_list.append(ru)
+                        vram_t_list.append(rt)
+                        any_valid = True
+                cv = _num_or_none(r.get("cpu"))
+                if cv is not None and cv >= 0:
+                    cpu_list.append(cv)
+                    any_valid = True
+                # 内存口径严格对齐单机曲线（r.anon ?? r.mem）
+                mv = _num_or_none(r.get("anon"))
+                if mv is None:
+                    mv = _num_or_none(r.get("mem"))
+                ml = _num_or_none(r.get("lim"))
+                if mv is not None and ml is not None and ml > 0:
+                    mem_u_list.append(max(0.0, mv))
+                    mem_t_list.append(ml)
+                    any_valid = True
+            if per_card_m10:
+                any_valid = True
+                for vals in per_card_m10.values():
+                    gpu_card_vals[idx].append(sum(vals) / len(vals))
+            if vram_t_list:
+                vram_used_sum[idx] += (sum(vram_u_list) / len(vram_u_list)) / 1024.0
+                vram_tot_sum[idx] += (sum(vram_t_list) / len(vram_t_list)) / 1024.0
+                vram_has[idx] = True
+            if cpu_list:
+                cpu_used_sum[idx] += sum(cpu_list) / len(cpu_list)
+                cpu_n[idx] += 1
+                if cpu_cap is not None:
+                    cpu_cap_sum[idx] += cpu_cap
+                    cpu_cap_n[idx] += 1
+            if mem_t_list:
+                mem_used_sum[idx] += sum(mem_u_list) / len(mem_u_list)
+                mem_tot_sum[idx] += sum(mem_t_list) / len(mem_t_list)
+                mem_has[idx] = True
+            if any_valid:
+                hosts_seen[idx].add(hid)
+
+    gpu_arr: list[float | None] = []
+    vram_pct: list[float | None] = []
+    vram_used: list[float | None] = []
+    vram_total: list[float | None] = []
+    cpu_pct: list[float | None] = []
+    cpu_used: list[float | None] = []
+    cpu_total: list[float | None] = []
+    mem_pct: list[float | None] = []
+    mem_used: list[float | None] = []
+    mem_total: list[float | None] = []
+    hosts_n: list[int] = []
+    covered = 0
+
+    for i in range(n_buckets):
+        hn = len(hosts_seen[i])
+        hosts_n.append(hn)
+        if hn > 0:
+            covered += 1
+        gvs = gpu_card_vals[i]
+        gpu_arr.append(round(sum(gvs) / len(gvs), 1) if gvs else None)
+        if vram_has[i] and vram_tot_sum[i] > 0:
+            vu, vt = round(vram_used_sum[i], 1), round(vram_tot_sum[i], 1)
+            vram_used.append(vu)
+            vram_total.append(vt)
+            vram_pct.append(round(min(100.0, 100.0 * vram_used_sum[i] / vram_tot_sum[i]), 1))
+        else:
+            vram_used.append(None)
+            vram_total.append(None)
+            vram_pct.append(None)
+        if cpu_n[i] > 0:
+            cu = round(cpu_used_sum[i], 1)
+            cpu_used.append(cu)
+            if cpu_cap_n[i] == cpu_n[i] and cpu_cap_sum[i] > 0:
+                ct = round(cpu_cap_sum[i], 1)
+                cpu_total.append(ct)
+                cpu_pct.append(round(100.0 * cpu_used_sum[i] / cpu_cap_sum[i], 1))
+            else:
+                cpu_total.append(None)
+                cpu_pct.append(None)
+        else:
+            cpu_used.append(None)
+            cpu_total.append(None)
+            cpu_pct.append(None)
+        if mem_has[i] and mem_tot_sum[i] > 0:
+            mu, mt = round(mem_used_sum[i], 1), round(mem_tot_sum[i], 1)
+            mem_used.append(mu)
+            mem_total.append(mt)
+            mem_pct.append(round(min(100.0, 100.0 * mem_used_sum[i] / mem_tot_sum[i]), 1))
+        else:
+            mem_used.append(None)
+            mem_total.append(None)
+            mem_pct.append(None)
+
+    def _avg_peak(vals: list[float | None]) -> tuple[float | None, float | None, int | None, int | None]:
+        pts = [(i, v) for i, v in enumerate(vals) if v is not None]
+        if not pts:
+            return None, None, None, None
+        avg_v = round(sum(v for _, v in pts) / len(pts), 1)
+        pk_i, pk_v = max(pts, key=lambda x: x[1])
+        return avg_v, pk_v, ts_list[pk_i], pk_i
+
+    g_avg, g_pk, g_pk_ts, _ = _avg_peak(gpu_arr)
+    v_avg, v_pk, v_pk_ts, v_pk_i = _avg_peak(vram_pct)
+    c_u_avg, c_u_pk, c_u_pk_ts, c_u_pk_i = _avg_peak(cpu_used)
+    c_p_avg, c_p_pk, c_p_pk_ts, c_p_pk_i = _avg_peak(cpu_pct)
+    m_avg, m_pk, m_pk_ts, m_pk_i = _avg_peak(mem_pct)
+
+    metrics = {
+        "gpu": gpu_arr,
+        "vram_pct": vram_pct,
+        "vram_used": vram_used,
+        "vram_total": vram_total,
+        "cpu_pct": cpu_pct,
+        "cpu_used": cpu_used,
+        "cpu_total": cpu_total,
+        "mem_pct": mem_pct,
+        "mem_used": mem_used,
+        "mem_total": mem_total,
+        "hosts_n": hosts_n,
+    }
+    summary_obj = {
+        "gpu": {"avg": g_avg, "peak": g_pk, "peak_ts": g_pk_ts},
+        "vram": {
+            "avg_pct": v_avg, "peak_pct": v_pk,
+            "peak_used": vram_used[v_pk_i] if v_pk_i is not None else None,
+            "peak_total": vram_total[v_pk_i] if v_pk_i is not None else None,
+            "peak_ts": v_pk_ts,
+        },
+        "cpu": {
+            "avg_used": c_u_avg, "avg_pct": c_p_avg,
+            "peak_used": c_u_pk,
+            "peak_used_ts": c_u_pk_ts,
+            "peak_pct": c_p_pk,
+            "peak_pct_ts": c_p_pk_ts,
+            "peak_pct_used": cpu_used[c_p_pk_i] if c_p_pk_i is not None else None,
+            "peak_ts": c_p_pk_ts if c_p_pk_ts is not None else c_u_pk_ts,
+        },
+        "mem": {
+            "avg_pct": m_avg, "peak_pct": m_pk,
+            "peak_used": mem_used[m_pk_i] if m_pk_i is not None else None,
+            "peak_total": mem_total[m_pk_i] if m_pk_i is not None else None,
+            "peak_ts": m_pk_ts,
+        },
+    }
+    return metrics, summary_obj, covered
+
+
+def _overlap_add(
+    gpu_arr: list[float],
+    cpu_arr: list[float],
+    seg_s: float,
+    seg_e: float,
+    card_rate: float,
+    core_rate: float,
+    start_ts: int,
+    bucket_s: int,
+    n_buckets: int,
+    now_cap: float,
+) -> None:
+    """将单段任务 [seg_s, seg_e] 按重叠秒数精准切分并累加进各时间桶的 (卡·秒, 核·秒)。"""
+    lo = max(float(start_ts), seg_s)
+    hi = min(now_cap, seg_e)
+    if hi <= lo:
+        return
+    i0 = max(0, int((lo - start_ts) // bucket_s))
+    i1 = min(n_buckets - 1, int((hi - start_ts - 1e-9) // bucket_s))
+    for i in range(i0, i1 + 1):
+        b0 = float(start_ts + i * bucket_s)
+        b1 = b0 + bucket_s
+        ov = min(hi, b1) - max(lo, b0)
+        if ov > 0.0:
+            if card_rate > 0.0:
+                gpu_arr[i] += card_rate * ov
+            if core_rate > 0.0:
+                cpu_arr[i] += core_rate * ov
+
+
+def _pack_usage_series(gpu_s: list[float], cpu_s: list[float], eff_s: list[float]) -> dict:
+    n = len(eff_s)
+    gpu_avg = [round(gpu_s[i] / eff_s[i], 2) if eff_s[i] > 0.0 and gpu_s[i] > 0.0 else 0.0 for i in range(n)]
+    cpu_avg = [round(cpu_s[i] / eff_s[i], 2) if eff_s[i] > 0.0 and cpu_s[i] > 0.0 else 0.0 for i in range(n)]
+    return {
+        "gpu_h": round(sum(gpu_s) / 3600.0, 2),
+        "cpu_h": round(sum(cpu_s) / 3600.0, 2),
+        "gpu": gpu_avg,
+        "cpu": cpu_avg,
+    }
+
+
+def _aggregate_pool_usage(
+    host_ids: list[str],
+    by_host: dict[str, dict],
+    start_ts: int,
+    bucket_s: int,
+    n_buckets: int,
+    eff_s: list[float],
+    now_cap: float,
+    *,
+    is_admin: bool,
+    own_projs: set[str] | None,
+) -> dict:
+    """复用 store.usage_row_totals / running_job_totals 聚合算力池成员/个人历史占用分布（#1153）：
+    - 自动跳过保活与 proxy=True 代收记录，与项目累计用量 100% 同口径；
+    - 管理员视角返回 Top-N 实名 + 「其余合并」；
+    - 普通用户视角严格仅返回 {scope: 'user', mine, others}，绝不解析或下发任何他人姓名/账号/项目名。"""
+    buckets: dict[str, tuple[str, list[float], list[float]]] = {}
+    if not is_admin:
+        buckets["mine"] = ("我的", [0.0] * n_buckets, [0.0] * n_buckets)
+        buckets["others"] = ("他人合计", [0.0] * n_buckets, [0.0] * n_buckets)
+        resolve_member: Callable[[str | None], tuple[str, str, str, bool] | None] | None = None
+    else:
+        from . import fleet as F
+        try:
+            fcfg = F.conf()
+        except CF.ConfigError:
+            fcfg = None
+        users_map = U._read().get("users") or {}
+        links = U.people_of(users_map)
+        admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
+        legacy_p = F.legacy_person(fcfg)
+        legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
+        if legacy_adm is None and len(admins) == 1:
+            legacy_adm = admins[0]
+        resolve_member = _make_proj_member_resolver(
+            users_map, links, fcfg,
+            legacy_adm=legacy_adm, legacy_p=legacy_p,
+            split_legacy_subject=False, owner_cache={},
+        )
+
+    own_set = own_projs or set()
+
+    def _target(proj: str) -> tuple[list[float], list[float]] | None:
+        if not is_admin:
+            key = "mine" if proj in own_set else "others"
+            return buckets[key][1], buckets[key][2]
+        assert resolve_member is not None
+        info = resolve_member(proj)
+        if info is None:
+            return None
+        ukey, disp, _, _ = info
+        entry = buckets.get(ukey)
+        if entry is None:
+            entry = (disp, [0.0] * n_buckets, [0.0] * n_buckets)
+            buckets[ukey] = entry
+        return entry[1], entry[2]
+
+    if host_ids:
+        for _, row in DB.query_usage(hosts=host_ids, since_t=float(start_ts)):
+            if not isinstance(row, dict):
+                continue
+            tots = DB.usage_row_totals(row)
+            if not tots:
+                continue
+            proj = tots[0][0]
+            gpu_h = sum(r[2] for r in tots)
+            cpu_h = sum(r[3] for r in tots)
+            if gpu_h <= 0.0 and cpu_h <= 0.0:
+                continue
+            s_val = _num_or_none(row.get("s") if row.get("s") is not None else row.get("t0"))
+            t_val = _num_or_none(row.get("t") if row.get("t") is not None else row.get("t1"))
+            if s_val is None and t_val is not None:
+                min_v = _num_or_none(row.get("min"))
+                if min_v is not None and min_v > 0.0:
+                    s_val = t_val - min_v * 60.0
+            if s_val is None or t_val is None or t_val <= s_val:
+                continue
+            wall_h = (t_val - s_val) / 3600.0
+            tgt = _target(proj)
+            if tgt is None:
+                continue
+            _overlap_add(tgt[0], tgt[1], s_val, t_val, gpu_h / wall_h, cpu_h / wall_h, start_ts, bucket_s, n_buckets, now_cap)
+
+    # 复用 store.iter_active_running_jobs（统一过滤 returned/error/worker_up=False、以 status.t 截止并复用 _finished_run_index 去重，与项目累计用量 100% 同口径）
+    pool_host_entries = [by_host[hid] for hid in host_ids if hid in by_host]
+    for _, j, info_h, host_now, accel in DB.iter_active_running_jobs(pool_host_entries, now_cap):
+        eff_end = min(host_now, now_cap)
+        t0 = _num_or_none(j.get("t0"))
+        if t0 is None or eff_end <= t0:
+            continue
+        tots = DB.running_job_totals(j, info_h, eff_end, accel=accel)
+        if not tots:
+            continue
+        proj = tots[0][0]
+        gpu_h = sum(r[2] for r in tots)
+        cpu_h = sum(r[3] for r in tots)
+        if gpu_h <= 0.0 and cpu_h <= 0.0:
+            continue
+        wall_h = (eff_end - t0) / 3600.0
+        tgt = _target(proj)
+        if tgt is None:
+            continue
+        _overlap_add(tgt[0], tgt[1], t0, eff_end, gpu_h / wall_h, cpu_h / wall_h, start_ts, bucket_s, n_buckets, now_cap)
+
+    if not is_admin:
+        return {
+            "scope": "user",
+            "mine": _pack_usage_series(buckets["mine"][1], buckets["mine"][2], eff_s),
+            "others": _pack_usage_series(buckets["others"][1], buckets["others"][2], eff_s),
+        }
+
+    # 管理员视角：按 GPU 累计为主序（再补 CPU Top），超多人归入「其余合并」
+    active_items: list[tuple[str, str, list[float], list[float], float, float]] = []
+    for ukey, (disp, gs_arr, cs_arr) in buckets.items():
+        gh_tot = sum(gs_arr) / 3600.0
+        ch_tot = sum(cs_arr) / 3600.0
+        if gh_tot > 1e-6 or ch_tot > 1e-6:
+            active_items.append((ukey, disp, gs_arr, cs_arr, gh_tot, ch_tot))
+    active_items.sort(key=lambda x: (-x[4], -x[5], x[1], x[0]))
+    top_gpu_keys = {x[0] for x in active_items[:POOL_SERIES_TOP_GPU]}
+    by_cpu = sorted(active_items, key=lambda x: (-x[5], -x[4], x[1], x[0]))
+    top_cpu_keys = {x[0] for x in by_cpu[:POOL_SERIES_TOP_CPU] if x[5] > 1e-6}
+    keep_keys = top_gpu_keys | top_cpu_keys
+    kept = [x for x in active_items if x[0] in keep_keys]
+    rest = [x for x in active_items if x[0] not in keep_keys]
+    members_out: list[dict] = []
+    for ukey, disp, gs_arr, cs_arr, _, _ in kept:
+        members_out.append({"key": ukey, "label": disp, **_pack_usage_series(gs_arr, cs_arr, eff_s)})
+    if rest:
+        oth_g = [sum(x[2][i] for x in rest) for i in range(n_buckets)]
+        oth_c = [sum(x[3][i] for x in rest) for i in range(n_buckets)]
+        members_out.append({"key": "__others__", "label": "其余合并", "other": True, **_pack_usage_series(oth_g, oth_c, eff_s)})
+    return {"scope": "admin", "members": members_out}
+
+
+def pool_series(
+    pid: str,
+    snap: dict | None,
+    *,
+    range_key: str = "24h",
+    is_admin: bool = True,
+    own_projs: set[str] | None = None,
+    pcfg: dict | None = None,
+) -> dict | None:
+    """构建算力池按需历史用量曲线（GET /api/pool/<id>/series.json，唯一实现，#1153）：
+    零新增采集，复用池成员主机 series/<hid>.jsonl、store.query_usage 30 天任务明细与快照 running；
+    普通用户视角（is_admin=False）严格仅下发 mine vs others，绝不下发任何他人身份/项目名。"""
+    if not isinstance(snap, dict) or not pid or range_key not in POOL_SERIES_RANGES:
+        return None
+    snap_pools = (snap.get("pool") or {}).get("pools") if isinstance(snap.get("pool"), dict) else None
+    sp = next((p for p in (snap_pools if isinstance(snap_pools, list) else ()) if isinstance(p, dict) and str(p.get("id") or "") == pid), None)
+    if pcfg is None and sp is None:
+        return None
+    host_ids: list[str] = []
+    seen_h: set[str] = set()
+    if pcfg is not None:
+        # 优先复用 config.pools() 已排除已归还主机的 active_hosts，确保配置态与快照态一致（P2-3）
+        cfg_hosts = pcfg["active_hosts"] if "active_hosts" in pcfg else (pcfg.get("hosts") or ())
+        for hid in cfg_hosts:
+            hs = str(hid)
+            if hs and hs not in seen_h:
+                seen_h.add(hs)
+                host_ids.append(hs)
+    if sp is not None:
+        returned_ids = {str(h.get("id")) for h in sp.get("hosts") or () if isinstance(h, dict) and h.get("returned")}
+        if host_ids:
+            host_ids = [hid for hid in host_ids if hid not in returned_ids]
+        elif pcfg is None:
+            for h in sp.get("hosts") or ():
+                if isinstance(h, dict) and h.get("id") and not h.get("returned"):
+                    hs = str(h["id"])
+                    if hs not in seen_h:
+                        seen_h.add(hs)
+                        host_ids.append(hs)
+    by_host = {
+        str(e["id"]): e
+        for e in snap.get("hosts") or ()
+        if isinstance(e, dict) and e.get("id") and CP.caps_of_entry(e).source != "ephemeral"
+    }
+    gen_val = _num_or_none(snap.get("generated"))
+    now = gen_val if gen_val is not None else util.now()
+    bucket_s, n_buckets, start_ts, now_cap, end_ts, ts_list, eff_s = _pool_series_window(now, range_key)
+    metrics, summary_obj, covered = _aggregate_pool_metrics(host_ids, by_host, start_ts, now_cap, bucket_s, n_buckets, ts_list)
+    usage_obj = _aggregate_pool_usage(
+        host_ids, by_host, start_ts, bucket_s, n_buckets, eff_s, now_cap,
+        is_admin=is_admin, own_projs=own_projs,
+    )
+    return {
+        "id": pid,
+        "range": range_key,
+        "generated": snap.get("generated"),
+        "start": start_ts,
+        "end": end_ts,
+        "bucket_s": bucket_s,
+        "ts": ts_list,
+        "hosts_total": len(host_ids),
+        "covered_buckets": covered,
+        "metrics": metrics,
+        "summary": summary_obj,
+        "usage": usage_obj,
+    }
 
 
 def queue_text(p: dict) -> str:

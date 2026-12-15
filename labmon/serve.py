@@ -198,6 +198,7 @@ _HTML_CACHE_MAX = 24
 _RECORDS_CACHE_MAX = 24
 _EVENTS_RESP_CACHE_MAX = 32
 _HOST_SERIES_CACHE_MAX = 48
+_POOL_SERIES_CACHE_MAX = 32
 _OVERVIEW_OCC_CACHE_MAX = 24
 _DISK_DETAIL_CACHE_MAX = 16
 # 预打包响应：(raw_or_none, gz_or_none, etag_raw, etag_gz_or_none)；>= GZIP_MIN_BYTES 时仅常驻 gz 省 ~88% 内存（#530）
@@ -209,8 +210,9 @@ _PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], _Packed, str | No
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
-# 按需总览重字段只读响应缓存（#528/#530）：单机 24h 曲线、总览 7 天 occ、共享盘明细与趋势
+# 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d 曲线、总览 7 天 occ、共享盘明细与趋势
 _HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_POOL_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _INTRO_HTML_PATH = Path(__file__).resolve().parent.parent / "docs" / "intro.html"
@@ -2560,6 +2562,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "没有这台主机或无权查看"})
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
+    def _get_pool_series(self, who: U.Ident, path: str) -> None:
+        pm_m = POOL_SERIES_PATH.fullmatch(path)
+        if not pm_m:
+            return self._get_not_found(path)
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        raw_r = qs.get("range")
+        if raw_r is None:
+            range_key = "24h"
+        elif len(raw_r) == 1 and raw_r[0].strip() in PO.POOL_SERIES_RANGES:
+            range_key = raw_r[0].strip()
+        else:
+            return self._json(400, {"error": "range 参数仅支持 24h 或 7d"})
+        f = state_dir() / "snapshot.json"
+        if file_sig(f) is None:
+            return self._send(503, "{}", "application/json")
+        r = self._matched_route
+        pid = unquote(pm_m[1])
+        missing_snap = False
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+            nonlocal missing_snap
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                missing_snap = True
+                return None
+            vis_lkey, vis_ver = _vis_cache_parts(u, snap_sig)
+            ser_sigs: tuple = ()
+            try:
+                pm_cfg = list_pools()
+                pcfg = pm_cfg.get(pid) if (u.role == "admin" or pid in PO.user_pools(u, pm_cfg)) else None
+                if pcfg:
+                    sdir = state_dir() / "series"
+                    cfg_hs = pcfg["active_hosts"] if "active_hosts" in pcfg else (pcfg.get("hosts") or ())
+                    ser_sigs = tuple((hid, file_sig(sdir / f"{hid}.jsonl")) for hid in cfg_hs)
+            except ConfigError:
+                ser_sigs = ()
+            dbp = DB.db_path()
+            db_sigs = (file_sig(dbp), file_sig(Path(str(dbp) + "-wal")))
+            return (vis_lkey, pid, range_key), (vis_ver, ser_sigs, db_sigs)
+
+        def _build(u: U.Ident) -> _Packed | None:
+            data = U.view_pool_series(u, snapshot(), pid, range_key=range_key)
+            if data is None:
+                return None
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _POOL_SERIES_CACHE, _POOL_SERIES_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        if packed is None:
+            if missing_snap:
+                return self._send(503, "{}", "application/json")
+            return self._json(404, {"error": "没有这个算力池或无权查看"})
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
     def _get_queue_ls(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
@@ -4527,6 +4586,7 @@ def _queue_job_names(body: dict) -> list[str] | None:
         jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
     return jnames
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
+POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
@@ -4681,6 +4741,7 @@ ROUTES = [
     _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
     _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
     _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
+    _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new", handler="_put_project_config"),     # 推项目配置（#161）：第一次推的人是主人（#167）

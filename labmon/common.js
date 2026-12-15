@@ -795,6 +795,8 @@ function tipBind(o = {}) {
       return;
     }
     if (target.closest?.("[data-kpi], button, a")) return hideTip();
+    const hr = TIPS.hover?.(e);
+    if (hr && hr[0]) return pinTip(e, hr[0], hr[1]);
     const t = /** @type {HTMLElement} */ (target.closest?.("[data-tip]"));
     if (!t) return hideTip();
     if (TIPS.pin && TIPS.el === t) return hideTip();

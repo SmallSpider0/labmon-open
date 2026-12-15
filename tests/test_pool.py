@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -3863,6 +3865,317 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         # 5. 外部进程 owner="other" 绝不加回，且卡不可调度返回 None
         st_ext = {**st_ok, "gpu_procs": [{"uuid": "G0", "owner": "other", "mb": 22000.0}]}
         self.assertIsNone(P._card_sched_free_mb(st_ext))
+
+
+class PoolSeriesTest(SmallTest):
+    """#1153：算力池按需历史曲线聚合、去保活/空桶断线、成员占用同口径与普通用户严格零泄露。"""
+
+    def _setup_pool_env(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        hf = root / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
+            '[[hosts]]\nid = "h2"\nlabel = "节点2"\nssh = "root@192.0.2.2"\nworker_home = "/data/w"\n'
+            '[pools.p1]\nlabel = "公共池"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n',
+            encoding="utf-8",
+        )
+        env = {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf),
+               "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}
+        p_env = mock.patch.dict(os.environ, env)
+        p_env.start()
+        self.addCleanup(p_env.stop)
+        from labmon import store as DB
+        self.addCleanup(DB.close_all)
+        sd = state_dir()
+        sd.mkdir(parents=True, exist_ok=True)
+        return root, sd
+
+    def _mk_snap(self, now: float, h1_ser=None, h2_ser=None, running=None) -> dict:
+        def _e(hid, gpus, ccap, ser, runs):
+            return {
+                "id": hid, "label": hid, "worker_up": True, "error": None,
+                "series": ser or [],
+                "status": {
+                    "t": now,
+                    "info": {"gpus": gpus, "cpu_quota": ccap, "mem": {"used": 20.0, "anon": 15.0, "limit": 100.0}},
+                    "running": runs or [],
+                },
+            }
+        g_h1 = [{"i": 0, "uuid": "G1-0", "name": "A100", "used": 20480, "total": 40960, "util": 80},
+                {"i": 1, "uuid": "G1-1", "name": "MPS", "backend": "mps", "used": 1024, "total": 40960, "util": 0}]
+        g_h2 = [{"i": 0, "uuid": "G2-0", "name": "A100", "used": 10240, "total": 40960, "util": 40}]
+        return {
+            "generated": now,
+            "hosts": [_e("h1", g_h1, 32, h1_ser, running), _e("h2", g_h2, 16, h2_ser, [])],
+            "pool": {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "公共池", "members": ["alice"],
+                                "hosts": [{"id": "h1", "online": True, "returned": False}, {"id": "h2", "online": True, "returned": False}]}]},
+        }
+
+    def test_buckets_empty_gaps_and_dekeepalive(self):
+        _, st = self._setup_pool_env()
+        now = 1795200000.0
+        sdir = st / "series"
+        sdir.mkdir(parents=True, exist_ok=True)
+        b_last = int(now // 600) * 600 - 600
+        b_prev = b_last - 1200
+        # h1 在 b_last 写 2 条、h2 写 1 条，验证先单机单桶平均再整池汇总；卡 1 为 MPS 不进 GPU 利用率；仅保活时 g[3]=0（尽管 g[2]=99）
+        rows_h1 = [
+            {"t": b_last + 60, "mem": 40.0, "anon": 30.0, "lim": 100.0, "cpu": 12.0, "gpu": [[20480, 40960, 99.0, 80.0], [1024, 40960, 50.0, 99.0]]},
+            {"t": b_last + 180, "mem": 40.0, "anon": 30.0, "lim": 100.0, "cpu": 20.0, "gpu": [[20480, 40960, 99.0, 60.0], [1024, 40960, 50.0, 99.0]]},
+            {"t": b_prev + 60, "mem": 20.0, "anon": 10.0, "lim": 100.0, "cpu": 4.0, "gpu": [[0, 40960, 95.0, 0.0], [0, 40960, 0.0, 0.0]]},
+        ]
+        rows_h2 = [{"t": b_last + 90, "mem": 25.0, "anon": 20.0, "lim": 100.0, "cpu": 8.0, "gpu": [[10240, 40960, 50.0, 30.0]]}]
+        (sdir / "h1.jsonl").write_text("\n".join(json.dumps(r) for r in rows_h1) + "\n", encoding="utf-8")
+        (sdir / "h2.jsonl").write_text("\n".join(json.dumps(r) for r in rows_h2) + "\n", encoding="utf-8")
+        snap = self._mk_snap(now)
+        res24 = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        self.assertEqual((len(res24["ts"]), res24["bucket_s"]), (144, 600))
+        self.assertEqual(res24["covered_buckets"], 2)
+        i_last = res24["ts"].index(b_last)
+        i_gap = i_last - 1
+        i_prev = res24["ts"].index(b_prev)
+        # h1 卡0 桶均值 (80+60)/2=70，h2 卡0 30 -> 整池均 (70+30)/2=50.0
+        self.assertEqual(res24["metrics"]["gpu"][i_last], 50.0)
+        self.assertEqual(res24["metrics"]["cpu_used"][i_last], 24.0)   # (12+20)/2 + 8 = 24
+        self.assertEqual(res24["metrics"]["cpu_pct"][i_last], 50.0)    # 24 / (32+16) = 50%
+        self.assertEqual(res24["metrics"]["mem_used"][i_last], 50.0)   # anon 30 + 20 = 50
+        self.assertEqual(res24["metrics"]["mem_pct"][i_last], 25.0)    # 50 / 200 = 25%
+        self.assertIsNone(res24["metrics"]["gpu"][i_gap], "空桶必须返回 None 断线不伪造 0")
+        self.assertEqual(res24["metrics"]["gpu"][i_prev], 0.0, "仅保活按 m10=0 计，不采用原始 util=95")
+        res7 = P.pool_series("p1", snap, range_key="7d", is_admin=True, pcfg=CF.pools()["p1"])
+        self.assertEqual((len(res7["ts"]), res7["bucket_s"]), (168, 3600))
+
+    def test_usage_matches_totals_and_user_zero_leak(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000.0
+        # 写入已完成任务（含保活、proxy 代收与多成员拼卡），验证与 store.usage_row_totals 同口径及 Top-N 裁剪
+        u_rows = [
+            {"p": "p-alice", "n": "j_a", "s": now - 3600, "t": now - 1800, "min": 30.0, "cards": 0.5, "cpu_s": 7200.0},
+            {"p": "p-bob", "n": "j_b", "s": now - 3600, "t": now, "min": 60.0, "cards": 2.0, "cores_mean": 4.0},
+            {"p": "p-bob", "n": "hold_ka", "s": now - 3600, "t": now, "min": 60.0, "cards": 4.0, "cpu_s": 9999.0},
+            {"p": "p-bob", "n": "j_proxy", "s": now - 3600, "t": now, "min": 60.0, "cards": 4.0, "proxy": True},
+        ]
+        DB.keep_usage("h1", u_rows, t=now)
+        runs = [{"project": "p-alice", "name": "j_run", "t0": now - 1800, "gpus": ["G1-0"], "cards": 1.0, "use": {"cpu_s": 3600.0}}]
+        snap = self._mk_snap(now, running=runs)
+        um = {"boss": {"role": "admin"}, "alice": {"role": "user", "fleet_person": "Alice"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        owners = {"p-alice": "alice", "p-bob": "bob"}
+        with mock.patch.object(U, "_read", return_value={"users": um}), \
+                mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+            adm = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+            usr = P.pool_series("p1", snap, range_key="24h", is_admin=False, own_projs={"p-alice"}, pcfg=CF.pools()["p1"])
+        by_k = {m["key"]: m for m in adm["usage"]["members"]}
+        # Alice: done 0.5*0.5h=0.25 + run 1.0*0.5h=0.5 -> 0.75 卡·时; cpu: 2.0 + 1.0 = 3.0 核·时
+        self.assertEqual((by_k["alice"]["gpu_h"], by_k["alice"]["cpu_h"]), (0.75, 3.0))
+        # Bob: done 2.0*1h=2.0 卡·时, 4.0 核·时（保活与 proxy 已跳过）
+        self.assertEqual((by_k["bob"]["gpu_h"], by_k["bob"]["cpu_h"]), (2.0, 4.0))
+        # 普通用户严格零泄露：无 members、无 Bob/p-bob，mine/others 精确守恒
+        self.assertEqual(usr["usage"]["scope"], "user")
+        self.assertNotIn("members", usr["usage"])
+        self.assertEqual((usr["usage"]["mine"]["gpu_h"], usr["usage"]["mine"]["cpu_h"]), (0.75, 3.0))
+        self.assertEqual((usr["usage"]["others"]["gpu_h"], usr["usage"]["others"]["cpu_h"]), (2.0, 4.0))
+        raw_u = json.dumps(usr, ensure_ascii=False)
+        for secret in ("Bob", "bob", "p-bob", "p-alice"):
+            self.assertNotIn(secret, raw_u)
+
+    def test_snapshot_fallback(self):
+        self._setup_pool_env()
+        now = 1795200000.0
+        b_last = int(now // 600) * 600 - 600
+        h1_ser = [{"t": b_last + 60, "mem": 20.0, "anon": 16.0, "lim": 64.0, "cpu": 8.0, "gpu": [[10240, 40960, 60.0, 55.0]]}]
+        snap = self._mk_snap(now, h1_ser=h1_ser)
+        res_snap = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        self.assertEqual(res_snap["metrics"]["gpu"][res_snap["ts"].index(b_last)], 55.0)
+
+    def test_stale_worker_and_dedup_parity(self):
+        """Astra P1-1 & P1-2：失联 worker 不产虚假用量；同机同名不同 queue 不误去重、min=0 完成行正确去重。"""
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000.0
+        t0 = now - 3600.0
+        # 1) P1-1: worker_up=False 时旧 running 不得计入（与 project_usage_totals 一致）
+        stale_snap = self._mk_snap(now, running=[{"project": "p-a", "name": "j1", "root": "/r", "queue": "q1",
+                                                  "t0": t0, "gpus": ["G1-0"], "cards": 1.0}])
+        stale_snap["hosts"][0]["worker_up"] = False
+        um = {"alice": {"role": "user", "fleet_person": "Alice"}}
+        with mock.patch.object(U, "_read", return_value={"users": um}), \
+                mock.patch.object(U, "owner_of", return_value="alice"):
+            res_stale = P.pool_series("p1", stale_snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        self.assertEqual(res_stale["usage"]["members"], [])
+        # 2) P1-2: 同机同项目同名同 t0 但 queue 不同（q1 已完成 0.5 卡·时，q2 在跑 1.0 卡·时）+ 已落库 min=0 去重
+        DB.keep_usage("h1", [
+            {"p": "p-a", "n": "dup", "root": "/r", "queue": "q1", "s": t0, "t": t0 + 1800, "min": 30.0, "cards": 1.0},
+            {"p": "p-a", "n": "zero_done", "root": "/r", "queue": "qz", "s": t0, "t": t0 + 60, "min": 0.0, "cards": 1.0},
+        ], t=now)
+        runs = [
+            {"project": "p-a", "name": "dup", "root": "/r", "queue": "q2", "t0": t0, "gpus": ["G1-0"], "cards": 1.0},
+            {"project": "p-a", "name": "zero_done", "root": "/r", "queue": "qz", "t0": t0, "gpus": ["G1-0"], "cards": 1.0},
+        ]
+        snap2 = self._mk_snap(now, running=runs)
+        with mock.patch.object(U, "_read", return_value={"users": um}), \
+                mock.patch.object(U, "owner_of", return_value="alice"):
+            res2 = P.pool_series("p1", snap2, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        by_k = {m["key"]: m for m in res2["usage"]["members"]}
+        self.assertEqual(by_k["alice"]["gpu_h"], 1.5, "q1(0.5) + q2(1.0) = 1.5，且 min=0 已完成行必须去重不双算")
+
+    def test_cpu_peaks_active_hosts_and_tail_precision(self):
+        """Astra P2-1/P2-3/P2-4：CPU 核数与百分比峰值分离、配置态 active_hosts 排归还机、尾桶浮点 now_cap 统一。"""
+        from labmon import store as DB
+        _, st = self._setup_pool_env()
+        sdir = st / "series"
+        sdir.mkdir(parents=True, exist_ok=True)
+        # P2-1：桶 A h2 独自上报 4/4=100%，桶 B h1(16)+h2(4) 上报 10/20=50%
+        now_a = 1795200000.0
+        b_a = int(now_a // 600) * 600 - 1200
+        b_b = b_a + 600
+        (sdir / "h1.jsonl").write_text(json.dumps({"t": b_b + 60, "cpu": 6.0, "gpu": [[0, 40960, 0, 0]]}) + "\n", encoding="utf-8")
+        (sdir / "h2.jsonl").write_text("\n".join(json.dumps(r) for r in [
+            {"t": b_a + 60, "cpu": 4.0, "gpu": [[0, 40960, 0, 0]]},
+            {"t": b_b + 60, "cpu": 4.0, "gpu": [[0, 40960, 0, 0]]},
+        ]) + "\n", encoding="utf-8")
+        snap = self._mk_snap(now_a)
+        snap["hosts"][0]["status"]["info"]["cpu_quota"] = 16
+        snap["hosts"][1]["status"]["info"]["cpu_quota"] = 4
+        res = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        scpu = res["summary"]["cpu"]
+        self.assertEqual((scpu["peak_used"], scpu["peak_used_ts"]), (10.0, b_b))
+        self.assertEqual((scpu["peak_pct"], scpu["peak_pct_ts"], scpu["peak_pct_used"]), (100.0, b_a, 4.0))
+        # P2-3：无池快照时配置态 active_hosts 仅含 h2（排除已归还 h1），h1 用量不得计入
+        DB.keep_usage("h1", [{"p": "p-a", "n": "j_ret", "s": now_a - 1800, "t": now_a, "min": 30.0, "cards": 2.0}], t=now_a)
+        snap_nopool = {**snap, "pool": {"pools": []}}
+        pcfg_ret = {**CF.pools()["p1"], "hosts": ["h1", "h2"], "active_hosts": ["h2"]}
+        with mock.patch.object(U, "owner_of", return_value="alice"):
+            res_ret = P.pool_series("p1", snap_nopool, range_key="24h", is_admin=True, pcfg=pcfg_ret)
+        self.assertEqual((res_ret["hosts_total"], res_ret["usage"]["members"]), (1, []))
+        # P2-4：尾桶推进 10.49 秒，任务覆盖完整有效尾桶 -> 尾桶平均占卡为 1.0（非 0.95），且晚于 now_cap 的采样被剔除
+        now_t = 1795200010.49
+        b_tail = 1795200000
+        (sdir / "h2.jsonl").write_text(json.dumps({"t": now_t + 5.0, "cpu": 4.0, "gpu": [[0, 40960, 0, 99.0]]}) + "\n", encoding="utf-8")
+        snap_t = self._mk_snap(now_t, running=[{"project": "p-a", "name": "j_tail", "t0": b_tail - 600, "gpus": ["G1-0"], "cards": 1.0}])
+        with mock.patch.object(U, "owner_of", return_value="alice"):
+            res_t = P.pool_series("p1", snap_t, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
+        self.assertEqual(res_t["ts"][-1], b_tail)
+        self.assertIsNone(res_t["metrics"]["gpu"][-1], "晚于 now_cap 的未来采样必须被过滤")
+        self.assertEqual(res_t["usage"]["members"][0]["gpu"][-1], 1.0, "尾桶浮点 now_cap 分子分母一致应为 1.0")
+
+
+class PoolSeriesRouteTest(MediumTest):
+    """#1153：GET /api/pool/<id>/series.json 路由鉴权、400、404 防枚举与 ETag 304。"""
+
+    def _http_get(self, port: int, path: str, tok: str | None = None, inm: str | None = None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        h = {**({"Authorization": f"Bearer {tok}"} if tok else {}), **({"If-None-Match": inm} if inm else {})}
+        c.request("GET", path, headers=h)
+        r = c.getresponse()
+        body, hdrs = r.read(), {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        return r.status, hdrs, body
+
+    def test_route_auth_redaction_and_etag(self):
+        from labmon import serve as SV
+        from labmon import store as DB
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        hf = root / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
+            '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
+            encoding="utf-8",
+        )
+        env = {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf),
+               "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}
+        with mock.patch.dict(os.environ, env):
+            self.addCleanup(DB.close_all)
+            sd = state_dir()
+            sd.mkdir(parents=True, exist_ok=True)
+            now = 1795200000.0
+            b_last = int(now // 600) * 600 - 600
+            snap = {
+                "generated": now,
+                "hosts": [{"id": "h1", "label": "节点1", "worker_up": True, "error": None,
+                           "series": [{"t": b_last + 60, "mem": 20.0, "anon": 16.0, "lim": 64.0, "cpu": 8.0, "gpu": [[10240, 40960, 60.0, 55.0]]}],
+                           "status": {"t": now, "info": {"gpus": [{"i": 0, "uuid": "G1-0", "name": "A100", "used": 10240, "total": 40960}], "cpu_quota": 16}, "running": []}}],
+                "pool": {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "公共池", "members": ["alice"],
+                                    "hosts": [{"id": "h1", "online": True, "returned": False}]}]},
+            }
+            (sd / "snapshot.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+            with SV._RESP_CACHE_LOCK:
+                SV._POOL_SERIES_CACHE.clear()
+            tok_adm = make_token("boss", "admin", ["read", "admin"])
+            tok_al = make_token("alice", "user", ["read"])
+            tok_bob = make_token("bob", "user", ["read"])
+            srv = SV.Server(("127.0.0.1", 0))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json")[0], 401)
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=30d", tok_adm)[0], 400)
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_bob)[0], 404)
+                self.assertEqual(self._http_get(port, "/api/pool/nope/series.json?range=24h", tok_bob)[0], 404)
+                st1, hd1, b1 = self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al)
+                self.assertEqual((st1, json.loads(b1)["usage"]["scope"]), (200, "user"))
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al, inm=hd1["etag"])[0], 304)
+                st2, _, b2 = self._http_get(port, "/api/pool/p1/series.json?range=7d", tok_adm)
+                self.assertEqual((st2, json.loads(b2)["usage"]["scope"], len(json.loads(b2)["ts"])), (200, "admin", 168))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_route_public_and_revocation_cache_invalidation(self):
+        """公网 read 可访问所属池，撤权移出 members 后缓存立即失效统一回 404。"""
+        from labmon import serve as SV
+        from labmon import store as DB
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        hf = root / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
+            '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
+            encoding="utf-8",
+        )
+        env = {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf),
+               "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}
+        with mock.patch.dict(os.environ, env):
+            self.addCleanup(DB.close_all)
+            sd = state_dir()
+            sd.mkdir(parents=True, exist_ok=True)
+            now = 1795200000.0
+            snap = {
+                "generated": now,
+                "hosts": [{"id": "h1", "label": "节点1", "worker_up": True, "error": None, "series": [],
+                           "status": {"t": now, "info": {"gpus": [{"i": 0, "uuid": "G1-0", "name": "A100", "used": 0, "total": 40960}]}, "running": []}}],
+                "pool": {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "公共池", "members": ["alice"],
+                                    "hosts": [{"id": "h1", "online": True, "returned": False}]}]},
+            }
+            (sd / "snapshot.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+            with SV._RESP_CACHE_LOCK:
+                SV._POOL_SERIES_CACHE.clear()
+            tok_al = make_token("alice", "user", ["read"])
+            tok_adm = make_token("boss", "admin", ["read", "admin"])
+            srv = SV.Server(("127.0.0.1", 0))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                st1, hd1, _ = self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al)
+                self.assertEqual(st1, 200)
+                # 撤权：将 alice 移出 members，带原 ETag 必须即时回 404
+                hf.write_text('[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["carol"]\n', encoding="utf-8")
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al, inm=hd1["etag"])[0], 404)
+                # 删除最后一个池后，配置为空绝不回退旧快照 members（普通用户与管理员均即时回 404）
+                hf.write_text('[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n', encoding="utf-8")
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al)[0], 404)
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_adm)[0], 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

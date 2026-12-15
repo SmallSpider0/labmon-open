@@ -178,6 +178,7 @@ function render(how) {
   accLeave(r);
   standaloneLeave(r);
   clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
+  if (r.kind !== "pool") poolHistClear();
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -401,13 +402,39 @@ document.addEventListener("input", e => {               // 输入框的值先记
 
 // 悬停提示的外壳在 common.js（tipBind）；这里只管小曲线的十字线（XH：正画着十字线的组）与嵌着的项目页
 const frameTip = () => { try { frameWin()?.hideTip?.(); } catch (e) {} };   // 项目页同源：替它收起留下的提示
-let XH = null;
-const xhHide = () => { if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; } };
+let XH = null, PH_XH = null;
+const xhHide = () => {
+  if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; }
+  if (PH_XH) {
+    document.querySelectorAll("svg.ph-svg .ph-xh, svg.ph-svg .ph-dot").forEach(l => l.setAttribute("visibility", "hidden"));
+    PH_XH = null;
+  }
+};
 tipBind({
   hover(e) {
     if (FRAME) frameTip();                         // 光标在本页：项目页（iframe）里留下的提示一定过时了
+    const phSv = e.target.closest?.("svg.ph-svg"), pg = phSv && PHKG[phSv.dataset.phg];
+    if (pg) {
+      if (XH) xhHide();
+      if (PH_XH && PH_XH !== phSv.dataset.phg) xhHide();
+      const r = phSv.getBoundingClientRect();
+      if (!(r.width > 0)) return;
+      const vx = ((e.clientX - r.left) / r.width) * pg.w;
+      const pw = Math.max(1, pg.w - pg.pl - pg.pr);
+      const frac = Math.max(0, Math.min(1, (vx - pg.pl) / pw));
+      const idx = pg.n > 1 ? Math.round(frac * (pg.n - 1)) : 0;
+      const sx = pg.xOf(idx), sy = pg.yOf ? pg.yOf(idx) : null;
+      const xl = phSv.querySelector(".ph-xh"), dl = phSv.querySelector(".ph-dot");
+      if (xl) { xl.setAttribute("x1", sx); xl.setAttribute("x2", sx); xl.setAttribute("visibility", "visible"); }
+      if (dl) {
+        if (sy != null) { dl.setAttribute("cx", sx); dl.setAttribute("cy", sy); dl.setAttribute("visibility", "visible"); }
+        else dl.setAttribute("visibility", "hidden");
+      }
+      PH_XH = phSv.dataset.phg;
+      return [pg.at(idx), phSv];
+    }
     const sv = e.target.closest?.("svg.spark"), g = sv && SPKG[sv.dataset.grp];
-    if (XH !== sv?.dataset.grp) xhHide();
+    if (XH !== sv?.dataset.grp || PH_XH) xhHide();
     if (!g) return;
     const r = sv.getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));     // 小曲线：同组一起画十字线
     for (const l of document.querySelectorAll(`svg.spark[data-grp="${CSS.escape(sv.dataset.grp)}"] .xh`)) {
@@ -433,7 +460,11 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
   if (e.target.matches?.("details[data-pfold]")) {
     const k = e.target.dataset.pfold;
-    if (k) { if (e.target.open) POOL_FOLDS.add(k); else POOL_FOLDS.delete(k); }
+    if (k) {
+      if (k.startsWith("racks:")) poolRacksSetOpen(k.slice(6), e.target.open);
+      else if (e.target.open) POOL_FOLDS.add(k);
+      else POOL_FOLDS.delete(k);
+    }
   }
   if (e.target.matches?.("details[data-plfold]") && PM) {
     const k = e.target.dataset.plfold;
@@ -508,6 +539,14 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
   if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
+  const phTab = e.target.closest?.("[data-ph-tab]");
+  if (phTab) return poolHistAct("tab", phTab.dataset.pid, phTab.dataset.phTab);
+  const phRng = e.target.closest?.("[data-ph-range]");
+  if (phRng) return poolHistAct("range", phRng.dataset.pid, phRng.dataset.phRange);
+  const phMet = e.target.closest?.("[data-ph-metric]");
+  if (phMet) return poolHistAct("metric", phMet.dataset.pid, phMet.dataset.phMetric);
+  const phRetry = e.target.closest?.("[data-ph-retry]");
+  if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
     const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
@@ -872,6 +911,7 @@ async function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => render(false), signal => {
     OCC_FULL.errGen = null; DISK_DET.errGen = null;
     for (const v of Object.values(HSER)) v.errGen = null;
+    for (const v of Object.values(PSER)) v.errGen = null;
     return poll(signal);
   });
 }
