@@ -152,6 +152,8 @@ class SingleSourceIdentityTest(SmallTest):
         self.assertIs(overview.person_use, P.person_use)
         self.assertIs(overview.cycle_wake_key, P.cycle_wake_key)
         self.assertIs(fleet.mem_unevictable, P.mem_unevictable)
+        self.assertIs(fleet.person_use, P.person_use)
+        self.assertIs(fleet.fair_ranks, P.fair_ranks)
         self.assertIs(fleet.proc_tree, P.proc_tree)
         self.assertIs(fleet.script_arg, P.script_arg)
         self.assertIs(worker.HOLD_RE, P.HOLD_RE)

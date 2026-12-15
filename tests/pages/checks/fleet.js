@@ -1930,14 +1930,20 @@ module.exports = function register(ctx) {
     };
     const admPool = page(A, "#/pool");
     clean(admPool, "#455/#1120 管理员算力池页");
-    has(admPool, "全池卡位实时归属"); has(admPool, "成员实时用量");
+    has(admPool, "全池卡位实时总览"); has(admPool, "成员已占"); has(admPool, "成员实时用量");
+    has(admPool, "2×A6000 48G", "#1151 池卡头展示卡型显存汇总");
+    has(admPool, "近 24h 利用率 <b class=\"num\">62%</b>", "#1151 水位摘要展示近 24h 利用率");
     has(admPool, "OWNER"); has(admPool, "×2"); has(admPool, "PERSON3");
     ok(!admPool.includes('data-drw="#/pool/edit/shared">调权重</button>'), "份额条右侧不再重复渲染与标题栏编辑打开同一抽屉的调权重按钮");
     ok(/data-drw="#\/pool\/edit\/shared"[^>]*>(?:<svg[\s\S]*?<\/svg>)?编辑<\/button>/.test(admPool), "池卡标题栏保留唯一编辑按钮");
-    // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行（pool.queue_text 同一说法）
+    // #581、#671、#1151 池卡上的共享队列与双表竞争顺位一致：认领中几行、借来的卡、积压几行，且成员实时用量与调度表人行同步标出 #1/#2
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
     has(smPool, "共享清单 1 条；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行");
+    const smPps = smPool.match(/<tr class="sch-pp[^"]*"[\s\S]*?<\/tr>/g) || [];
+    ok(smPps.length === 2, "共有算力池管理员视图调度表应列出 2 位成员人行，实得 " + smPps.length);
+    has(smPps[0], 'fair-rk sch-rk"'); has(smPps[0], ">#1</span>"); has(smPps[0], "OWNER");
+    has(smPps[1], 'fair-rk sch-rk"'); has(smPps[1], ">#2</span>"); has(smPps[1], "PERSON3");
     ok(!smPool.includes("待迁") && !page(SM, "#/").includes("待迁"), "部署那次的迁移删了：池卡与总览不再写待迁");
     ok(!admPool.includes("调度方式"), "池卡没有调度方式");
 
@@ -3659,7 +3665,11 @@ function registerGuiSimplificationA(ctx) {
     const A = accCtx(S, ADMIN_ME);
     const admHtml = page(A, "#/pool");
     clean(admHtml, "#1120 管理员算力池页");
-    has(admHtml, "全池卡位实时归属"); has(admHtml, "在用 6 / 总 8 卡 · 空 2 卡 · 排队 3 个");
+    has(admHtml, "全池卡位实时总览"); has(admHtml, "成员已占"); has(admHtml, "在用 6 / 总 8 卡 · 空 2 卡 · 排队 3 个");
+    const admBarHtml = (admHtml.split('<div class="pbar-box">')[1] || "").split('<div class="pool-res-box">')[0];
+    ok(admBarHtml.includes("全池卡位实时总览") && admBarHtml.includes("成员已占") && admBarHtml.includes("外部/留卡") && admBarHtml.includes("空闲可调度"),
+      "#1151 管理员顶部总览条必须非空并渲染四类图例");
+    ok(!admBarHtml.includes("Alice") && !admBarHtml.includes("Bob"), "#1151 管理员顶部总览条仅分 4 类，不再重复铺放个人姓名分段");
     has(admHtml, "成员：Alice、Bob、Carol、Dave", "池卡副标题成员列表应映射为规范人名，与归属条/排行条一致");
     has(admHtml, "资源水位明细"); has(admHtml, "算力 <b class=\"num\">50%</b>");
     const admResBox = (admHtml.match(/<div class="pool-res-box">[\s\S]*?<\/details><\/div>/) || [])[0] || "";
@@ -3797,6 +3807,134 @@ function registerGuiSimplificationA(ctx) {
     const ncHtml = page(accCtx(SNC, ADMIN_ME), "#/pool");
     has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
     ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
+
+    // 5. #1151 算力池清晰度补强：竞争顺位打通（管理员/普通用户本人）、满载预计最早空卡与拼卡最大可用显存、近 24h 利用率与新机退化、普通用户严格匿名
+    const S1151 = structuredClone(S);
+    S1151.pool.pools[0].crank_n = 2;
+    S1151.pool.pools[0].hl_h = 24;
+    S1151.pool.pools[0].gpu_models = [{name: "NVIDIA RTX A6000", total_mb: 49140, count: 4}, {name: "NVIDIA GeForce RTX 4090", total_mb: 24564, count: 4}];
+    S1151.pool.pools[0].max_card_free_mb = 32768;
+    S1151.pool.pools[0].util_24h = 67.6;
+    S1151.pool.pools[0].util_24h_cov = 86400;
+    S1151.pool.pools[0].user_stats[0].puse = 14.0;
+    S1151.pool.pools[0].user_stats[0].crank = 2;
+    S1151.pool.pools[0].user_stats[1].puse = 4.0;
+    S1151.pool.pools[0].user_stats[1].crank = 1;
+    S1151.sched.crank_n = 2;
+    S1151.sched.projects[0].crank = 2;
+    S1151.sched.projects[1].crank = 1;
+    const adm1151 = page(accCtx(S1151, ADMIN_ME), "#/pool");
+    clean(adm1151, "#1151 管理员算力池页");
+    has(adm1151, "4×A6000 48G + 4×RTX 4090 24G", "异构卡型汇总应含卡型与单卡显存");
+    has(adm1151, "单卡最大剩 32 GiB", "部分占用可拼卡应显示单卡最大剩显存");
+    has(adm1151, "近 24h 利用率 <b class=\"num\">68%</b>", "采样覆盖充足应展示近 24h 利用率");
+    const admPm1151 = (adm1151.split('<div class="pm-list">')[1] || "").split('</div><details')[0];
+    const admSch1151 = (adm1151.split('<table class="schtbl">')[1] || "").split('</table>')[0];
+    ok(admPm1151.includes(">#1</span>") && admPm1151.includes(">#2</span>"), "成员实时用量行必须独立包含竞争顺位 #1 与 #2");
+    ok(admSch1151.includes(">#1</span>") && admSch1151.includes(">#2</span>"), "调度表人头行必须独立包含竞争顺位 #1 与 #2");
+    has(tips(adm1151), "竞争期衰减卡·时 ÷ 人员权重（24h 减半），越小越优先放行");
+    // 新机采样覆盖不足 1 小时（d1cov < 3600）绝不显示假 0% 近 24h 利用率
+    const SNew = structuredClone(S1151);
+    SNew.pool.pools[0].util_24h = 0.0;
+    SNew.pool.pools[0].util_24h_cov = 600;
+    const newHtml = page(accCtx(SNew, ADMIN_ME), "#/pool");
+    ok(!newHtml.includes("近 24h 利用率"), "采样覆盖不足 1 小时的新机不得显示假 0% 近 24h 利用率");
+    // 普通用户满载态：显示竞争顺位 #1 / 2、竞争期衰减账面、预计最早空卡时间、可拼卡单卡最大剩显存；匿名他人行绝不露顺位/权重/姓名
+    const SU1151 = structuredClone(SU);
+    SU1151.pool.pools[0].free_gpus = 0;
+    SU1151.pool.pools[0].sched_free_gpus = 0;
+    SU1151.pool.pools[0].crank_n = 2;
+    SU1151.pool.pools[0].hl_h = 24;
+    SU1151.pool.pools[0].gpu_models = [{name: "NVIDIA RTX A6000", total_mb: 49140, count: 8}];
+    SU1151.pool.pools[0].max_card_free_mb = 30720;
+    SU1151.pool.pools[0].next_free_ts = NOW + 18 * 60;
+    SU1151.pool.pools[0].util_24h = 72.0;
+    SU1151.pool.pools[0].util_24h_cov = 86400;
+    SU1151.pool.pools[0].my_stat = {...SU1151.pool.pools[0].my_stat, puse: 4.0, crank: 1, crank_n: 2};
+    SU1151.pool.pools[0].user_stats = [
+      {anon: true, gpus: 4.0, queued: 1, active: true},
+      {self: true, user: "bob", name: "Bob", gpus: 1.0, running: 1, queued: 2, weight: 1, deserved: 1.6, active: true, puse: 4.0, crank: 1},
+    ];
+    SU1151.sched.crank_n = 2;
+    SU1151.sched.projects[0].crank = 1;
+    const usr1151 = page(accCtx(SU1151, bobMe), "#/pool");
+    clean(usr1151, "#1151 普通用户满载算力池页");
+    has(usr1151, "竞争顺位 #1 / 2", "普通用户我的占用卡应显示本人竞争顺位");
+    has(usr1151, "竞争期 4.0 卡·时（24h 减半）", "普通用户我的占用卡与份额条应显性展示竞争期衰减账面");
+    has(usr1151, "预计约 18 分钟后空出首卡", "满载且有有效预计结束时间时应展示最早空卡预计");
+    has(usr1151, "单卡最大剩 30 GiB", "满载但存在非独占拼卡余量时应醒目提示单卡最大剩显存");
+    has(usr1151, "8×A6000 48G", "普通用户池卡头展示卡型汇总");
+    has(usr1151, "近 24h 利用率 <b class=\"num\">72%</b>");
+    const pm1151 = (usr1151.split('<div class="pm-list">')[1] || "").split('</div><div class="pm-idle-note')[0];
+    const uSelf1151 = pm1151.split('<div class="pm-row').find(s => s.startsWith(' is-self"')) || "";
+    const uAnon1151 = pm1151.split('<div class="pm-row').find(s => s.startsWith(' is-anon"')) || "";
+    ok(uSelf1151.length > 0 && uAnon1151.length > 0, "普通用户成员实时用量必须同时渲染本人行与匿名他人行");
+    has(uSelf1151, ">#1</span>", "普通用户成员实时用量中仅本人行显示顺位徽章");
+    ok(!uAnon1151.includes("fair-rk") && !/#\d+/.test(uAnon1151), "匿名他人行绝不得暴露顺位徽章");
+    ok(!usr1151.includes("Alice") && !usr1151.includes("Carol") && !usr1151.includes("Dave"), "普通用户页面绝不得泄露他人姓名");
+    // 审计回归：16383 MiB 向下取整为 15 GiB；util_24h=null 不从 hosts.busy 复活；多池不将全局公平进度混标为本池进度；旧快照 pool_only=false 不跨作用域回填顺位；静默成员有顺位在芯片可见
+    const SFloor = structuredClone(SU1151);
+    SFloor.pool.pools[0].max_card_free_mb = 16383;
+    SFloor.pool.pools[0].util_24h = null;
+    SFloor.pool.pools[0].util_24h_cov = 0;
+    const flHtml = page(accCtx(SFloor, bobMe), "#/pool");
+    has(flHtml, "单卡最大剩 15 GiB", "16383 MiB 可调度余量应向下取整为 15 GiB");
+    ok(!flHtml.includes("单卡最大剩 16 GiB"), "可调度余量不得四舍五入虚报 16 GiB");
+    has(tips(flHtml), "按 worker 记账估算", "显存余量提示应说明按 worker 记账估算与准入条件");
+    ok(!flHtml.includes("近 24h 利用率"), "后端显式 util_24h=null 时前端不得回退复活 24h 利用率");
+    const SMultiU = structuredClone(SU1151);
+    SMultiU.pool.pools.push({...structuredClone(SU1151.pool.pools[0]), id: "p2", host_id: "pool:p2", label: "池2"});
+    SMultiU.pool.pools[0].my_stat = {...SMultiU.pool.pools[0].my_stat, puse: 1.0, crank: 1, crank_n: 2};
+    SMultiU.sched = {...SMultiU.sched, pool_only: true, cuse_sum: 100, cpeople_n: 2, cpeople_w: 2, contended: true,
+      projects: [{...SMultiU.sched.projects[0], puse: 90, pw: 1, crank: 2}]};
+    const multiUHtml = page(accCtx(SMultiU, bobMe), "#/pool");
+    has(multiUHtml, "竞争顺位 #1 / 2");
+    ok(!multiUHtml.includes("本池竞争中 · 公平进度偏高"), "多池场景绝不得把全局进度偏高混标为本池竞争进度");
+    // 权限裁剪仅可见 1 个池且本池 crank_n=0/hl_h=null（如异池 share 或全站双池）：绝不得把全局 D.sched 顺位/进度标成本池
+    const STrimU = structuredClone(SU1151);
+    STrimU.pool.pools[0].crank_n = 0;
+    STrimU.pool.pools[0].hl_h = null;
+    delete STrimU.pool.pools[0].my_stat.crank;
+    delete STrimU.pool.pools[0].my_stat.crank_n;
+    delete STrimU.pool.pools[0].my_stat.puse;
+    STrimU.pool.pools[0].user_stats.forEach(r => { delete r.crank; delete r.puse; });
+    STrimU.sched = {...STrimU.sched, pool_only: true, cuse_sum: 100, cpeople_n: 2, cpeople_w: 2, crank_n: 2, contended: true,
+      projects: [{...STrimU.sched.projects[0], puse: 90, pw: 1, crank: 2}]};
+    const trimUHtml = page(accCtx(STrimU, bobMe), "#/pool");
+    const trimMyGrid = (trimUHtml.split('<div class="pool-my-grid"')[1] || "").split('<div class="pm-sec">')[0];
+    ok(trimMyGrid.length > 0 && trimMyGrid.includes("我的占用"), "普通用户可用算力三格必须渲染");
+    ok(!trimMyGrid.includes("竞争顺位 #") && !trimMyGrid.includes("竞争期 90.0") && !trimMyGrid.includes("公平进度偏高"),
+      "#1151 P1-A：用户仅见 1 池且本池无顺位时，严禁把全局 D.sched 顺位或进度回填成「本池」");
+    // 旧快照 pool_only=false（带可命中 pk）不回填；对照 pool_only=true（同 pk）正常回填
+    const SOldNoPoolOnly = structuredClone(S1151);
+    delete SOldNoPoolOnly.pool.pools[0].crank_n;
+    SOldNoPoolOnly.pool.pools[0].user_stats[0].pk = "k-a";
+    SOldNoPoolOnly.pool.pools[0].user_stats[1].pk = "k-b";
+    SOldNoPoolOnly.pool.pools[0].user_stats.forEach(r => { delete r.crank; });
+    SOldNoPoolOnly.sched.pool_only = false;
+    const oldAdmHtml = page(accCtx(SOldNoPoolOnly, ADMIN_ME), "#/pool");
+    const oldPm = (oldAdmHtml.split('<div class="pm-list">')[1] || "").split('</div><details')[0];
+    ok(oldPm.length > 0 && !oldPm.includes("fair-rk"), "旧快照 pool_only=false 时即便 pk 匹配也不得跨作用域回填池内顺位");
+    const SOldPoolOnly = structuredClone(SOldNoPoolOnly);
+    SOldPoolOnly.sched.pool_only = true;
+    const oldOkHtml = page(accCtx(SOldPoolOnly, ADMIN_ME), "#/pool");
+    const oldOkPm = (oldOkHtml.split('<div class="pm-list">')[1] || "").split('</div><details')[0];
+    ok(oldOkPm.includes(">#1</span>") && oldOkPm.includes(">#2</span>"), "旧快照单池且 pool_only=true 且 pk 精确命中时应正常回填顺位");
+    has(tips(oldOkPm), "全局竞争顺位", "旧快照从全局 D.sched 回填顺位时必须标明全局口径，不得冒充本池竞争顺位");
+    ok(!tips(oldOkPm).includes("本池竞争顺位"), "旧快照回填顺位提示不得写作本池竞争顺位");
+    // schedOn() 尊重 gpu_active=false，不把纯 CPU 排队重新计入竞争分母 ctotW
+    const SCpuOn = structuredClone(S1151);
+    SCpuOn.sched.cpeople_n = 2;
+    SCpuOn.sched.cpeople_w = 3;
+    SCpuOn.sched.projects.push({...SCpuOn.sched.projects[1], id: "proj-cpu", person: "Carol", pk: "k-c", puse: 0, pw: 1, cards: 0, queued: 2, waiting: 1, gpu_active: false});
+    const cpuOnRes = run(accCtx(SCpuOn, ADMIN_ME), "(() => { const x = schedOn(); return {cn: x.cn, ctotW: x.ctotW, hasCpu: x.con.some(p => p.id === 'proj-cpu')}; })()");
+    ok(cpuOnRes.cn === 2 && cpuOnRes.ctotW === 3 && !cpuOnRes.hasCpu, "gpu_active=false 的纯 CPU 排队项目不得混入 schedOn().con 或撑大 ctotW");
+    const SIdleRk = structuredClone(S1151);
+    SIdleRk.pool.pools[0].crank_n = 3;
+    SIdleRk.pool.pools[0].user_stats.push({user: "erin", name: "Erin", gpus: 0, running: 0, queued: 0, weight: 1, deserved: 1.6, active: false, puse: 0.5, crank: 1});
+    const idleRkHtml = page(accCtx(SIdleRk, ADMIN_ME), "#/pool");
+    has(idleRkHtml, 'pm-ichip', "静默默认权重成员芯片应存在");
+    has(idleRkHtml, 'Erin <span class="badge b-ok num fair-rk">#1</span>', "带竞争顺位的静默成员在折叠芯片中应露出顺位");
 
     // 5. 管理员仅 1 活跃人仍按人折叠 + 从 2 降到 1 刷新保态 + 他人项目显示中文标题不裸露 ID + 账号→人名映射且人员展示名重名不串人
     const S1 = structuredClone(S);

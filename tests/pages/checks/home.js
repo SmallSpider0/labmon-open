@@ -169,18 +169,24 @@ module.exports = function register(ctx) {
     clean(sv[2], "waitingTable 动态字段 XSS 转义");
     has(sv[2], BADESC);
   });
-  t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
+  t("overview", "调度卡：规则一句话短，人行展独立平均等与竞争期衰减账面；权重、优先、暂停", () => {
     const hFold = run(O, "SCH_EXP.clear(); schedCard()"); clean(hFold, "调度卡（默认折叠）");
     ok(!hFold.includes("按份额轮流（") && !hFold.includes("按人轮流（"), "调度卡顶部不再铺放全员项目罗列");
     has(hFold, "优先："); has(hFold, "暂停中：");
-    ok(!text(hFold).includes("减半"), "「减半」出现在正文里"); ok(tips(hFold).includes("减半"), "ⓘ 里没有算法细节");
+    has(hFold, "竞争期 22.1 卡·时（24h 减半）", "#1151 人行应紧凑显示竞争期衰减账面");
+    ok(!hFold.includes('colspan="2"'), "#1151 人行不应再用 colspan=2 吃掉平均等列");
+    has(hFold, run(O, "dur(12.5 * 60)"), "#1151 折叠态人行应直接可见该成员加权平均等");
+    ok(tips(hFold).includes("减半") && tips(hFold).includes("两层排序且不抢占"), "ⓘ 里应包含两层排序与减半算法细节");
     has(hFold, 'aria-expanded="false" aria-label="展开 2 个项目">2 项<span', "#1120/#1134 管理员视角默认折叠且采用定宽展开按钮");
     const h = run(O, 'SCH_EXP.add("5a1c0e7d9b2f"); const out = schedCard(); SCH_EXP.clear(); out'); clean(h, "调度卡（展开）");
     has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
     has(h, run(O, "dur(12.5 * 60)"), "平均等");
-    // 权重（#143）：与管理抽屉同一个胶囊「权重 − ×1 +」，不弹窗；−、+ 在档间走，现值不在档上的走到最近的档，到头的禁用
-    has(h, '<td class="nw"><span class="flag wcap">', "调度卡的权重格该是胶囊"); has(h, 'data-sch="wd" data-p="proj-a"'); has(h, 'data-sch="wu" data-p="proj-b"');
-    ok(!/data-sch="w"[ >]/.test(h), "调度卡的权重不该再是弹窗按钮"); has(h, run(O, "schedW(D.sched.projects[0])"), "调度卡与抽屉该是同一个 schedW");
+    // 权重（#143/#1151）：与管理抽屉同一个 schedW，调度表列头已有「权重」故传 compact 省略冗余前缀防挤出列宽；−、+ 在档间走，到头禁用
+    has(h, '<td class="nw"><span class="flag wcap wcap-c"', "调度卡的权重格该是紧凑胶囊"); has(h, 'data-sch="wd" data-p="proj-a"'); has(h, 'data-sch="wu" data-p="proj-b"');
+    ok(!/data-sch="w"[ >]/.test(h), "调度卡的权重不该再是弹窗按钮");
+    has(h, run(O, "schedW(D.sched.projects[0], {compact: true})"), "调度卡应复用同一个 schedW({compact: true})");
+    ok(!/<td class="nw"><span class="flag wcap wcap-c"[^>]*><span class="k">权重<\/span>/.test(h), "调度表权重格不应重复显示「权重」前缀");
+    has(run(O, "schedW(D.sched.projects[0])"), ">权重</span>", "默认非紧凑态（抽屉/菜单）仍保留「权重」前缀");
     ok(run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1), wStep(0.1, -1), wStep(1000, 1)].join()") === "2,3,0.75,,", run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1)].join()"));
     const top = run(O, "schedW({id: 'x', w: 1000})"); ok(/data-sch="wu" data-p="x" aria-label="权重调高" disabled/.test(top) && !/data-sch="wd" data-p="x" aria-label="权重调低" disabled/.test(top), "到最高档时 + 该禁用、− 不禁用");
     run(O, `POP = null; SF = []; WTM = []; const _st = setTimeout; setTimeout = (f, ms) => { if (ms === W_DEBOUNCE_MS) { WTM.push(f); return WTM.length; } return _st(f, ms); };
@@ -301,7 +307,7 @@ module.exports = function register(ctx) {
       const out = [schedCard(), personBar([S.projects[1]])]; S.projects = JSON.parse(save); Object.assign(D, {sched: JSON.parse(old)}); return out; })()`);
     clean(r[0], "按人的调度卡（含已归档用量）");
     ok(r[0].indexOf(">张三</b>") > 0 && r[0].indexOf(">张三</b>") < r[0].indexOf(">李四</b>"), "李四名下合计更多（含已归档的），排在张三后面，与 worker 放行先后一致");
-    has(r[0], "合计 33.2 卡·时", "人那一行写完整的合计");
+    has(r[0], "竞争期 33.2 卡·时（24h 减半）", "人那一行写完整的竞争期衰减合计");
     has(r[1], "64% <span", "占比的分母是所有项目的用量和（use_sum）");
     ok(!leak(r.join("\n")), "漏 NaN/undefined");
   });

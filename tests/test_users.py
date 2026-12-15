@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -3434,6 +3435,125 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
         pl = vl["pool"]["pools"][0]
         for k in ("user_stats", "idle_other_count", "my_stat"):
             self.assertNotIn(k, pl)
+
+    def test_pool_and_sched_clarity_fields_redaction_and_idempotency(self):
+        """#1151：普通用户 view 严格保留本人顺位与零隐私聚合指标，绝不泄露他人姓名/项目/权重/顺位，二次投影幂等且跨查看者隔离。"""
+        from labmon import config as CF, overview as O, pool as PO
+        t_now = 1795142000.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
+                     "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        hcfg = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.15", "worker_home": "/data/w", "share": "pool"}
+        st = {
+            "t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None},
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "NVIDIA RTX A6000", "used": 16384, "total": 49140}]},
+            "room": {"gpus": {"G0": 32756.0}},
+            "running": [{"project": "p-bob", "name": "b_secret", "gpus": ["G0"], "hold": False, "prog": {"eta_ts": t_now + 1200}}],
+            "waiting": [], "todo": [], "plan": {"lanes": []},
+            "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                      "use": {"p-amy": 10.0, "p-bob": 8.0}, "cuse": {"p-amy": 10.0, "p-bob": 8.0}, "weight": {}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            e1 = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            e1["worker_up"] = True
+            e1["busy"] = [{"i": 0, "d1": 70.0, "d1cov": 86400}]
+            owners = {"p-amy": "amy", "p-bob": "bob"}
+            with mock.patch.object(CF, "all_hosts", return_value=[hcfg]), mock.patch.object(CF, "pools", return_value=pm), \
+                    mock.patch.object(U, "_read", return_value={"users": um}), \
+                    mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
+                    mock.patch.object(O.DB, "query_usage", return_value=[]):
+                snap_pool = PO.tick([e1], [], t_now, pool_map=pm)
+                snap_sched = O.sched_view([e1], [{"id": "p-amy"}, {"id": "p-bob"}], t_now,
+                                          sw={"weight": {}, "focus": {}, "pause": {}},
+                                          people={"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm, fcfg=None)
+                snap = {"generated": t_now, "hosts": [e1], "projects": [{"id": "p-amy"}, {"id": "p-bob"}],
+                        "regs": [], "occ": {}, "sched": snap_sched, "disk": None, "fleet": None, "pool": snap_pool}
+                amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
+                bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "kb")
+                acc_a, acc_b = U.Access({"p-amy"}, {"h1"}, {"h1"}), U.Access({"p-bob"}, {"h1"}, {"h1"})
+                vu = U.view(amy, snap, acc_a)
+                p_out = vu["pool"]["pools"][0]
+                self.assertEqual((p_out["crank_n"], p_out["my_stat"]["crank"], p_out["my_stat"]["puse"]), (2, 1, 10.0))
+                self.assertEqual((p_out["next_free_ts"], p_out["max_card_free_mb"], p_out["util_24h"]), (int(t_now + 1200), 32756, 70.0))
+                anon_rows = [r for r in p_out["user_stats"] if r.get("anon")]
+                self.assertEqual((len(anon_rows), set(anon_rows[0].keys())), (1, {"anon", "gpus", "queued", "active"}))
+                self.assertEqual((vu["sched"]["crank_n"], len(vu["sched"]["projects"]), vu["sched"]["projects"][0]["crank"]), (2, 1, 1))
+                dumped = json.dumps({"pool": vu["pool"], "sched": vu["sched"]}, ensure_ascii=False)
+                for secret in ("bob", "Bob", "p-bob", "b_secret"):
+                    self.assertNotIn(secret, dumped)
+                # 完整 U.view -> U.view：同查看者幂等，跨查看者严禁泄露上一查看者的 people_w/cpeople_w/my_stat
+                vu2 = U.view(amy, vu, acc_a)
+                self.assertEqual(vu2["sched"], vu["sched"])
+                self.assertEqual(vu2["pool"], vu["pool"])
+                vc = U.view(bob, vu, acc_b)
+                self.assertEqual((vc["sched"]["projects"], vc["sched"]["crank_n"], vc["sched"]["cpeople_w"]), ([], 0, 0.0))
+                self.assertNotIn("people_w", vc["sched"])
+                self.assertNotIn("my_stat", vc["pool"]["pools"][0])
+                self.assertNotIn("Amy", json.dumps(vc["pool"], ensure_ascii=False))
+                # 无 user_stats 的旧格式快照严禁盲目透传原 my_stat 给其他查看者
+                bare = {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True,
+                                   "hosts": [], "online": 0, "total": 1, "gpus": 0, "free_gpus": 0, "running": 0, "queued": 0,
+                                   "my_stat": {"puse": 19, "crank": 2, "weight": 5}}]}
+                self.assertNotIn("my_stat", PO.summary(bare, bob, acc_b, pool_map=pm)["pools"][0])
+
+    def test_clean_sched_r2_redacted_identity_archived_denom_and_private_gpu_active(self):
+        """#1151 R2：空项目/仅归档二次投影幂等与跨查看者/跨角色隔离；归档独占 pk 计入 cpeople；管理员裁剪隐藏私有机不泄 gpu_active。"""
+        from labmon import config as CF, overview as O
+        t_now = 1795143000.0
+        um = {"boss": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h-pub"], "active_hosts": ["h-pub"],
+                     "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        h_pub = {"id": "h-pub", "label": "PUB", "worker_up": True, "pool_id": "p1", "share": "pool",
+                 "status": {"t": t_now, "info": {"gpus": [{"i": 0, "uuid": "GP0", "total": 24000, "used": 0}]},
+                            "running": [], "waiting": [], "plan": {"lanes": []},
+                            "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                                      "use": {"p-amy": 3.0, "p-arch": 1.0}, "cuse": {"p-amy": 3.0, "p-arch": 1.0}, "weight": {}}}}
+        h_priv = {"id": "h-priv", "label": "PRIV", "worker_up": True, "owner": "amy",
+                  "status": {"t": t_now, "info": {"gpus": [{"i": 0, "uuid": "GV0", "total": 24000, "used": 1000}]},
+                             "running": [{"project": "p-amy", "name": "secret", "gpus": ["GV0"], "hold": False}],
+                             "waiting": [], "plan": {"lanes": []}}}
+        owners = {"p-amy": "amy", "p-arch": "bob"}
+        with mock.patch.object(CF, "all_hosts", return_value=[h_pub, h_priv]), mock.patch.object(CF, "pools", return_value=pm), \
+                mock.patch.object(U, "_read", return_value={"users": um}), \
+                mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
+                mock.patch.object(O.DB, "query_usage", return_value=[]):
+            sc_raw = O.sched_view([h_pub], [{"id": "p-amy"}], t_now, sw={"weight": {}}, pool_map=pm, fcfg=None)
+            snap = {"generated": t_now, "hosts": [h_pub], "projects": [{"id": "p-amy"}],
+                    "regs": [{"host": "h-pub", "queues": [{"project": "p-amy"}]}], "occ": {}, "sched": sc_raw,
+                    "disk": None, "fleet": None, "pool": {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "池1",
+                                                                    "exclusive": True, "hosts": [], "online": 1, "total": 1, "gpus": 1, "free_gpus": 1,
+                                                                    "running": 0, "queued": 0, "user_stats": [{"user": "amy", "name": "Amy", "gpus": 0, "running": 0, "queued": 0, "weight": 2, "deserved": 0.7, "active": False}]}]}}
+            bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "kb")
+            carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "kc")
+            boss = U.Ident("boss", "admin", frozenset({"read", "admin"}), "session", "ka")
+            # 1. 归档独占 pk（bob 仅有 p-arch）保留在 cpeople_n=2, cpeople_w=3.0；仅归档项目二次投影同查看者幂等、跨 0 项目查看者归零
+            vb1 = U.view(bob, snap, U.Access({"p-arch"}, {"h-pub"}, {"h-pub"}))
+            self.assertEqual((vb1["sched"]["cpeople_n"], vb1["sched"]["cpeople_w"], vb1["sched"]["crank_n"]), (2, 3.0, 2))
+            vb2 = U.view(bob, vb1, U.Access({"p-arch"}, {"h-pub"}, {"h-pub"}))
+            self.assertEqual((vb2["sched"]["cpeople_n"], vb2["sched"]["cpeople_w"], vb2["sched"]["crank_n"]), (2, 3.0, 2))
+            vc = U.view(carol, vb1, U.Access(set(), {"h-pub"}, {"h-pub"}))
+            self.assertEqual((vc["sched"]["cpeople_n"], vc["sched"]["cpeople_w"], vc["sched"]["crank_n"]), (0, 0.0, 0))
+            self.assertNotIn("people_w", vc["sched"])
+            # 2. 跨角色：管理员二次投影普通用户快照时剥离 my_stat/user_stats 与 sched 脱敏统计
+            va_from_u = U.view(boss, vb1)
+            self.assertEqual(va_from_u["sched"]["crank_n"], 0)
+            self.assertNotIn("my_stat", va_from_u["pool"]["pools"][0])
+            self.assertNotIn("user_stats", va_from_u["pool"]["pools"][0])
+            # 3. 管理员裁剪隐藏私有机重算：gpu_active 归 False，同时保留归档竞争者分母且绝不让 NaN 污染者重获 #1
+            sc_priv = O.sched_view([h_pub, h_priv], [{"id": "p-amy"}], t_now, sw={"weight": {}}, pool_map={}, fcfg=None)
+            sc_priv["pool_only"] = False
+            sc_priv["projects"][0]["gpu_active"] = True
+            snap_priv = {**snap, "hosts": [h_pub, h_priv], "sched": sc_priv}
+            va = U.view(boss, snap_priv)
+            self.assertFalse(va["sched"]["projects"][0]["gpu_active"])
+            self.assertEqual((va["sched"]["cpeople_n"], va["sched"]["crank_n"]), (2, 2))
+            self.assertNotIn("_arch_comp", va["sched"])
+            h_pub_nan = {**h_pub, "status": {**h_pub["status"], "share": {**h_pub["status"]["share"], "cuse": {"p-amy": float("nan"), "p-arch": 3.0}}}}
+            sc_nan = O.sched_view([h_pub_nan, h_priv], [{"id": "p-amy"}], t_now, sw={"weight": {}}, pool_map={}, fcfg=None)
+            sc_nan["pool_only"] = False
+            sc_nan["projects"][0]["gpu_active"] = True
+            va_nan = U.view(boss, {**snap, "hosts": [h_pub_nan, h_priv], "sched": sc_nan})
+            self.assertEqual((va_nan["sched"]["crank_n"], va_nan["sched"]["projects"][0]["crank"]), (0, None))
 
 
 if __name__ == "__main__":

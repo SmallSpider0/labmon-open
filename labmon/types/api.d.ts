@@ -63,6 +63,8 @@ export interface PoolNamedUserStat {
   deserved: number;
   active?: boolean;
   admin?: boolean;
+  puse?: number;
+  crank?: number | null;
 }
 
 export interface PoolAnonUserStat {
@@ -82,6 +84,9 @@ export interface PoolMyStat {
   weight: number;
   deserved_all: number;
   deserved_active: number;
+  puse?: number;
+  crank?: number;
+  crank_n?: number;
 }
 
 export interface PoolItem {
@@ -96,6 +101,8 @@ export interface PoolItem {
   active_w?: number;
   total_w?: number;
   contended?: boolean;
+  crank_n?: number;
+  hl_h?: number | null;
   user_stats?: readonly PoolUserStat[];
   idle_other_count?: number;
   my_stat?: PoolMyStat;
@@ -134,6 +141,11 @@ export interface PoolItem {
     free_hosts: number;
     max_free: number;
   }[];
+  gpu_models?: readonly {name: string; total_mb: number; count: number}[];
+  max_card_free_mb?: number | null;
+  next_free_ts?: number | null;
+  util_24h?: number | null;
+  util_24h_cov?: number;
   running: number;
   queued: number;
   queue?: {
@@ -179,6 +191,8 @@ export interface SchedProject {
   cards: number;
   queued: number;
   waiting: number;
+  gpu_active?: boolean;
+  crank?: number | null;
   wait_avg: number | null;
   wait_n: number;
   focus: SchedFlag | null;
@@ -192,7 +206,9 @@ export interface SchedSnap {
   use_sum: number;
   cuse_sum?: number;
   contended?: boolean;
+  crank_n?: number;
   pool_only?: boolean;
+  redacted?: boolean;
   people_n?: number;
   people_w?: number;
   cpeople_n?: number;

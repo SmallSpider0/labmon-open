@@ -2206,12 +2206,36 @@ def person_use(pol, use):
     return out
 
 
-def pick_share(sts, scope=None):
+def fair_ranks(entries):
+    """按竞争期衰减卡·时 ÷ 人员权重由小到大计算唯一竞争顺位 {键: 1-based 顺位}（同分并列，#1151）：
+    entries 为 {key: (puse, pw)}（仅传参与竞争排序的成员）；不足 2 人时返回 {}（无多人竞争不标顺位）。
+    overview.sched_view、pool._pool_user_stats 与 users._clean_sched 共用，与 worker fair_key 同口径。"""
+    if not entries or len(entries) < 2:
+        return {}
+    scored = []
+    for k, pair in entries.items():
+        u, w = pair
+        uv = max(0.0, float(u)) if isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) else 0.0
+        wv = float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w > 0 else 1.0
+        scored.append((uv / wv, "" if k is None else str(k), k))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    ranks = {}
+    prev = None
+    rank = 0
+    for i, (val, _, k) in enumerate(scored, 1):
+        if prev is None or abs(val - prev) > 1e-6:
+            rank = i
+            prev = val
+        ranks[k] = rank
+    return ranks
+
+
+def pick_share(sts, scope=None, *, strict_scope=False):
     """看板从几台 worker 状态里取一份公平份额 share（#683）：池成员算的只含池成员主机的用量（share 带 pool：池 id），
     池外主机算的含同一 worker_home 下所有主机（不带 pool），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
     scope：池 id 取这个池的；None 取池外口径的；"*" 有池口径的取报的主机最多的那个池（相同按池 id），没有再取池外口径。
-    同口径里取 t 最新的一份；没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。
-    调度卡（overview.sched_view）用。"""
+    同口径里取 t 最新的一份；strict_scope=True 时只认严格匹配 scope 的条目、找不到返回 {}（禁止回退到异池或池外 share，#1151）；
+    strict_scope=False 时没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。"""
     sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
     if not sts:
         return {}
@@ -2222,7 +2246,11 @@ def pick_share(sts, scope=None):
             if k:
                 n[k] = n.get(k, 0) + 1
         scope = min(n, key=lambda k: (-n[k], k)) if n else None
-    hit = [s for s in sts if s["share"].get("pool") == scope] or sts
+    hit = [s for s in sts if s["share"].get("pool") == scope]
+    if not hit:
+        if strict_scope:
+            return {}
+        hit = sts
     return max(hit, key=lambda s: s.get("t") or 0)["share"]
 
 

@@ -45,7 +45,7 @@ from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -3141,9 +3141,19 @@ def _merge_sched_host_totals(raw_by_host: object, allowed_hosts: set[str]) -> di
     return cast(dict[str, Any], merged)
 
 
+class _ScopedDict(dict):
+    """带进程内隐式查看者上下文的字典子类：JSON 序列化与 dict 等值比较零额外字段，仅供 U.view 二次投影核对查看者归属（#1151）。"""
+    __slots__ = ("_viewer",)
+
+    def __init__(self, data: Mapping[str, Any], viewer: str | None = None):
+        super().__init__(data)
+        self._viewer = viewer
+
+
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
                  detail_hosts: set[str] | None = None, vis_hosts: set[str] | None = None,
-                 snap: dict | None = None, exclude_projs: set[str] | None = None) -> dict | None:
+                 snap: dict | None = None, exclude_projs: set[str] | None = None,
+                 viewer_key: str | None = None) -> dict | None:
     """调度卡投影的唯一实现（#441/#455/#479/#550/#832/#1131，管理员与普通用户共用）：
     - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n（有自定义权重时附 people_w）及竞争期活跃人数 cpeople_n / 竞争期活跃总权重 cpeople_w，不泄露他人身份与明细；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
@@ -3151,6 +3161,11 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
       本人项目保留完整 totals，非本人项目仅按 detail_hosts 从内部 totals_by_host 精确合并，零历史私有机泄露；所有投影结果一律剥离内部 totals_by_host。"""
     if not isinstance(sc, dict):
         return sc
+    arch_comp_raw = sc.get("_arch_comp")
+    arch_comp: dict[Any, tuple[float, float]] = arch_comp_raw if isinstance(arch_comp_raw, dict) else {}
+    corrupt_raw = sc.get("_corrupt_pks")
+    corrupt_pks: set[Any] = set(corrupt_raw) if isinstance(corrupt_raw, (list, set, tuple)) else set()
+    sc_base = {k: v for k, v in sc.items() if k not in ("_arch_comp", "_corrupt_pks")}
     all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
     snap_totals: dict[str, Any] = {}
     if isinstance(snap, dict):
@@ -3160,23 +3175,72 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
     contended = bool(sc.get("contended"))
     act_pw: dict = {}
     cact_pw: dict = {}
+    cact_entries: dict[Any, tuple[float, float]] = {}
     for p in all_ps:
         pk = p.get("pk")
         v = p.get("pw", 1)
         pw = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
         busy = bool(p.get("cards") or p.get("queued") or p.get("waiting"))
+        gpu_busy = bool(p["gpu_active"]) if "gpu_active" in p else busy
         if ((p.get("use") or 0) > 0.005 or busy) and pk not in act_pw:
             act_pw[pk] = pw
-        if ((p.get("puse") or 0) > 0.005 or (contended and busy)) and pk not in cact_pw:
+        if ((p.get("puse") or 0) > 0.005 or (contended and gpu_busy)) and pk not in cact_pw:
             cact_pw[pk] = pw
+            pv = p.get("puse")
+            pf = float(pv) if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv) else 0.0
+            cact_entries[pk] = (pf, pw)
+    already_redacted = bool(sc.get("redacted")) or (
+        "people_n" in sc and (
+            int(sc.get("people_n") or 0) > len(act_pw)
+            or int(sc.get("cpeople_n") or 0) > len(cact_pw)
+        )
+    )
+    if already_redacted:
+        prev_viewer = getattr(sc, "_viewer", None)
+        if not keep_others:
+            proven_same = (
+                (viewer_key is not None and prev_viewer == viewer_key)
+                or (prev_viewer is None and bool(all_ps) and all(p.get("id") in own_projects for p in all_ps))
+            )
+            if proven_same:
+                rows = []
+                for p in all_ps:
+                    np = dict(p)
+                    np.pop("totals_by_host", None)
+                    if vis_hosts is not None:
+                        _clean_sched_flags(np, vis_hosts)
+                    _attach_sched_totals(np, snap_totals)
+                    rows.append(np)
+                return _ScopedDict({**sc_base, "projects": rows, "redacted": True}, viewer=viewer_key)
+        out_zero = {k: v for k, v in sc_base.items() if k not in ("people_w", "redacted")}
+        if keep_others:
+            return {**out_zero, "projects": [], "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0}
+        return _ScopedDict({**out_zero, "projects": [], "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0, "redacted": True}, viewer=viewer_key)
+
     people_n = len(act_pw)
     has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
-    cpeople_n = len(cact_pw)
-    cpeople_w = round(sum(cact_pw.values()), 3)
+    has_upstream_crank = (
+        isinstance(sc.get("crank_n"), int)
+        and not isinstance(sc.get("crank_n"), bool)
+        and all("crank" in p for p in all_ps)
+    )
+    up_cn = sc.get("cpeople_n")
+    up_cw = sc.get("cpeople_w")
+    if (has_upstream_crank
+            and isinstance(up_cn, int) and not isinstance(up_cn, bool) and up_cn >= 0
+            and isinstance(up_cw, (int, float)) and not isinstance(up_cw, bool) and math.isfinite(up_cw) and up_cw >= 0):
+        cpeople_n = up_cn
+        cpeople_w = round(float(up_cw), 3)
+    else:
+        cpeople_n = len(cact_pw)
+        cpeople_w = round(sum(cact_pw.values()), 3)
+    all_ranks = {} if has_upstream_crank else fair_ranks(cact_entries)
+    all_crank_n = int(sc["crank_n"]) if has_upstream_crank else (len(cact_entries) if len(cact_entries) >= 2 else 0)
     extra_sc = {
         **({"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}),
         "cpeople_n": cpeople_n,
         "cpeople_w": cpeople_w,
+        "crank_n": all_crank_n,
     }
     if not keep_others:
         rows = []
@@ -3185,22 +3249,26 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 continue
             np = dict(p)
             np.pop("totals_by_host", None)
+            if not has_upstream_crank:
+                np["crank"] = all_ranks.get(p.get("pk")) if all_crank_n >= 2 else None
             if vis_hosts is not None:
                 _clean_sched_flags(np, vis_hosts)
             _attach_sched_totals(np, snap_totals)
             rows.append(np)
-        return {**sc, "projects": rows, "people_n": people_n, **extra_sc}
+        return _ScopedDict({**sc_base, "projects": rows, "people_n": people_n, **extra_sc, "redacted": True}, viewer=viewer_key)
     if detail_hosts is None or snap is None:
         rows = []
         for p in all_ps:
             np = dict(p)
             np.pop("totals_by_host", None)
+            if not has_upstream_crank:
+                np["crank"] = all_ranks.get(p.get("pk")) if all_crank_n >= 2 else None
             if str(p.get("id") or "") in own_projects:
                 _attach_sched_totals(np, snap_totals)
             else:
                 np.pop("totals", None)
             rows.append(np)
-        return {**sc, "projects": rows, "people_n": people_n, **extra_sc}
+        return {**sc_base, "projects": rows, "people_n": people_n, **extra_sc}
 
     exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
     pool_only = bool(sc.get("pool_only"))
@@ -3230,8 +3298,19 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 pid = str(w["project"])
                 priv_waiting[pid] = priv_waiting.get(pid, 0) + 1
 
+    from . import fleet as F
+
+    detail_entries = [
+        h for h in (snap.get("hosts") or [])
+        if isinstance(h, dict) and h.get("id") and str(h["id"]) in detail_hosts
+        and CP.caps_of_entry(h).source != "ephemeral"
+        and (not pool_only or bool(h.get("pool_id") or ((h.get("status") or {}).get("share") or {}).get("pool")))
+    ]
+    vis_gpu_run, vis_gpu_wait = F.scope_gpu_active_projects(detail_entries)
+    vis_gpu_active = vis_gpu_run | vis_gpu_wait
     own_hosts = vis_hosts if vis_hosts is not None else detail_hosts
     kept_ps = []
+    gpu_active_changed = False
     for p in all_ps:
         pid = str(p.get("id") or "")
         if not pid or pid in exclude:
@@ -3247,6 +3326,11 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 np["queued"] = max(0, np["queued"] - priv_queued[pid])
             if pid in priv_waiting and isinstance(np.get("waiting"), int):
                 np["waiting"] = max(0, np["waiting"] - priv_waiting[pid])
+            if "gpu_active" in np:
+                new_ga = pid in vis_gpu_active
+                if bool(np["gpu_active"]) != new_ga:
+                    gpu_active_changed = True
+                np["gpu_active"] = new_ga
             merged_tot = _merge_sched_host_totals(raw_bh, detail_hosts)
             if merged_tot is not None:
                 np["totals"] = merged_tot
@@ -3255,7 +3339,36 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         else:
             _attach_sched_totals(np, snap_totals)
         kept_ps.append(np)
-    return {**sc, "projects": kept_ps, "people_n": people_n, **extra_sc}
+    if has_upstream_crank and not exclude and not priv_cards and not priv_queued and not priv_waiting and not gpu_active_changed:
+        return {**sc_base, "projects": kept_ps, "people_n": people_n, **extra_sc, "crank_n": all_crank_n}
+    vis_entries: dict[Any, tuple[float, float]] = {}
+    for pk_a, pair_a in arch_comp.items():
+        if pk_a in corrupt_pks:
+            continue
+        if isinstance(pair_a, (list, tuple)) and len(pair_a) == 2:
+            pv_a, pw_a = pair_a
+            if isinstance(pv_a, (int, float)) and isinstance(pw_a, (int, float)) and math.isfinite(pv_a) and math.isfinite(pw_a) and pw_a > 0:
+                vis_entries[pk_a] = (float(pv_a), float(pw_a))
+    for np in kept_ps:
+        pk = np.get("pk")
+        if pk in corrupt_pks:
+            continue
+        v = np.get("pw", 1)
+        pw = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
+        busy = bool(np.get("cards") or np.get("queued") or np.get("waiting"))
+        gpu_busy = bool(np["gpu_active"]) if "gpu_active" in np else busy
+        if ((np.get("puse") or 0) > 0.005 or (contended and gpu_busy)) and pk not in vis_entries:
+            pv = np.get("puse")
+            pf = float(pv) if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv) else 0.0
+            vis_entries[pk] = (pf, pw)
+    vis_ranks = fair_ranks(vis_entries)
+    vis_crank_n = len(vis_entries) if len(vis_entries) >= 2 else 0
+    for np in kept_ps:
+        np["crank"] = vis_ranks.get(np.get("pk")) if vis_crank_n >= 2 else None
+    vis_cpeople_n = len(vis_entries)
+    vis_cpeople_w = round(sum(w for _, w in vis_entries.values()), 3)
+    return {**sc_base, "projects": kept_ps, "people_n": people_n, **extra_sc,
+            "cpeople_n": vis_cpeople_n, "cpeople_w": vis_cpeople_w, "crank_n": vis_crank_n}
 
 
 def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str]) -> list:
@@ -3550,7 +3663,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     if "sched" in snap:
         out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
                                     detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
-                                    exclude_projs=exclude_projs)
+                                    exclude_projs=exclude_projs, viewer_key=who.name.lower())
     if "pool" in snap:
         out["pool"] = pool_view
     vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ) - exclude_projs
@@ -3644,7 +3757,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     if isinstance(snap.get("sched"), dict):
-        out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts, snap=snap)
+        out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts, snap=snap, viewer_key=who.name.lower())
     out["disk"] = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
     out["fleet"] = _self_fleet(snap.get("fleet"), person, snap, acc)
     out["pool"] = pool_view
