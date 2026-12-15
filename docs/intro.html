@@ -754,27 +754,27 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="顶部按人归属条或三色卡位条配一行实时水位摘要，中间为成员实时用量排行条与保底参考线（普通成员见本人高亮与匿名他人条）及可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
-      <text class="pin" x="16" y="25">①</text><text x="44" y="23">卡位与水位</text>
-      <rect class="band" x="120" y="13" width="194" height="11" rx="4"/><rect class="f-run" x="120" y="13" width="76" height="11" rx="4"/><rect class="f-oth" x="196" y="13" width="54" height="11" rx="4"/>
-      <text class="s" x="44" y="38">算力62% · 显存48% · CPU31% · 内存40% ▾</text>
-      <text class="pin" x="16" y="66">②</text><text x="44" y="64">成员用量 / 可用算力</text>
-      <rect class="band" x="178" y="51" width="136" height="8" rx="4"/><rect class="f-run2" x="178" y="51" width="84" height="8" rx="4"/><path class="cut" d="M240 48v14"/>
-      <rect class="band" x="178" y="63" width="136" height="7" rx="3"/><rect class="f-oth" x="178" y="63" width="54" height="7" rx="3"/>
-      <text class="s" x="44" y="81">保底参考线 · 匿名他人占卡 · 突发上限</text>
+    <svg viewBox="0 0 328 164" role="img" aria-label="顶部四类卡位总览条配卡型与近24小时利用率摘要，中间为成员实时用量排行条、竞争顺位与可用算力三格，下方为机架卡槽、排队顺位与按人折叠调度卡">
+      <text class="pin" x="16" y="25">①</text><text x="44" y="23">卡位与 24h 水位</text>
+      <rect class="band" x="148" y="13" width="166" height="11" rx="4"/><rect class="f-run" x="148" y="13" width="66" height="11" rx="4"/><rect class="f-oth" x="214" y="13" width="42" height="11" rx="4"/><rect class="f-lab2" x="256" y="13" width="24" height="11" rx="4"/>
+      <text class="s" x="44" y="38">4×A6000 48G · 算力62% · 近24h 58% ▾</text>
+      <text class="pin" x="16" y="66">②</text><text x="44" y="64">顺位与可用算力</text>
+      <rect class="band" x="162" y="51" width="152" height="8" rx="4"/><rect class="f-run2" x="162" y="51" width="88" height="8" rx="4"/><path class="cut" d="M236 48v14"/>
+      <rect class="band" x="162" y="63" width="152" height="7" rx="3"/><rect class="f-oth" x="162" y="63" width="54" height="7" rx="3"/>
+      <text class="s" x="44" y="81">竞争顺位 · 单卡最大显存 · 满载空卡预计</text>
       <path class="axis" d="M12 88H316"/>
       <text class="pin" x="16" y="110">③</text><text x="44" y="108">主机 A</text>
       <rect class="f-run" x="96" y="95" width="30" height="18" rx="4"/><rect class="node" x="130" y="95" width="30" height="18" rx="4"/>
       <text x="184" y="108">主机 B</text>
       <rect class="f-run2" x="236" y="95" width="30" height="18" rx="4"/><rect class="node" x="270" y="95" width="30" height="18" rx="4"/>
       <rect class="f-oth2" x="12" y="122" width="304" height="32" rx="6"/>
-      <text class="pin" x="16" y="144">④</text><text x="44" y="142">排队顺位 · 调度卡（管理员按人折叠 ▾）</text>
+      <text class="pin" x="16" y="144">④</text><text x="44" y="142">排队顺位 · 调度卡（含平均等 ▾）</text>
     </svg>
     <figcaption><ol>
-      <li>顶部看全池卡位条与一行水位摘要，点明细可展四项进度条。</li>
-      <li>成员用量对照保底线（普通成员仅见本人与匿名他人）及可立跑。</li>
-      <li>机架卡槽管理员按人配色，成员默认折叠，点开查每卡水位。</li>
-      <li>下方查排队顺位与调度卡，管理员按人折叠子项目，点行展开。</li>
+      <li>顶部四类总览条配卡型与近24h利用率，点明细展四项水位。</li>
+      <li>成员用量对照保底线并标竞争顺位，成员只见本人与匿名他人。</li>
+      <li>可用算力看单卡最大显存与满载空卡预计，机架点开查每卡。</li>
+      <li>下方查排队顺位与按人折叠调度卡，含平均等待与衰减账面。</li>
     </ol></figcaption>
   </figure>
 
@@ -983,7 +983,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 放行顺序 -->
   <div class="algo" id="a-order">
     <h3>放行顺序：公平份额、优先与回填</h3>
-    <p class="prose">多人争卡时，先比较每人用掉的卡·时除以权重，再排同一人的项目。排在前面的大任务暂时放不下，短任务可以利用空档。</p>
+    <p class="prose">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，后排短任务仅在预计能提前跑完时才回填。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
@@ -1016,11 +1016,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="lbl-b" x="390" y="185">会越过屏障 → 让位，旧独占留卡让路</text>
 
           <text class="s" x="20" y="246">排队顺序：</text>
-          <rect class="node" x="92" y="230" width="130" height="24" rx="12"/><text x="157" y="247" text-anchor="middle">按人比用量 ÷ 权重</text>
-          <rect class="node" x="248" y="230" width="140" height="24" rx="12"/><text x="318" y="247" text-anchor="middle">同一人里 focus 先</text>
-          <rect class="node" x="414" y="230" width="160" height="24" rx="12"/><text x="494" y="247" text-anchor="middle">用量 ÷ 权重 小的先</text>
-          <rect class="node" x="600" y="230" width="130" height="24" rx="12"/><text x="665" y="247" text-anchor="middle">项目内先来先跑</text>
-          <text class="lbl" x="235" y="247" text-anchor="middle">›</text><text class="lbl" x="401" y="247" text-anchor="middle">›</text><text class="lbl" x="587" y="247" text-anchor="middle">›</text>
+          <rect class="node" x="92" y="230" width="144" height="24" rx="12"/><text x="164" y="247" text-anchor="middle">竞争衰减÷人员权重</text>
+          <rect class="node" x="256" y="230" width="132" height="24" rx="12"/><text x="322" y="247" text-anchor="middle">同一人里优先先</text>
+          <rect class="node" x="408" y="230" width="166" height="24" rx="12"/><text x="491" y="247" text-anchor="middle">项目全量衰减÷项目权</text>
+          <rect class="node" x="594" y="230" width="136" height="24" rx="12"/><text x="662" y="247" text-anchor="middle">项目内先来先跑</text>
+          <text class="lbl" x="246" y="247" text-anchor="middle">›</text><text class="lbl" x="398" y="247" text-anchor="middle">›</text><text class="lbl" x="584" y="247" text-anchor="middle">›</text>
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>回填（浅色段是 ×1.2 的余量）</span><span><i class="lg-bad"></i>让位</span></div>
@@ -1028,9 +1028,9 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>谁能先跑，谁要让位？</summary><div class="in">
       <ul>
-        <li>两人以上同时在跑或等卡才计入个人竞争用量。单独使用不影响下一次轮流用卡，多开项目也不会多分一份。</li>
-        <li>同一人的项目先看「优先」，再比各项目累计用量与权重。暂停只拦新任务。</li>
-        <li>轮到大任务却放不下时，等满屏障门槛（默认 30 分钟）即形成屏障，后面的短任务要留出两成时间余量，确认赶在大任务之前跑完才能回填；排在前面且具备屏障资格的请求不被后排尚未启动的独占留卡反向挡住，互相重叠的旧留卡也按本轮先后次序让路。</li>
+        <li>不抢占在跑任务；两人以上同时在跑或等卡才计入人层竞争期衰减卡·时（默认 24 小时减半，停跑后自然衰减）。单人独用不记人层竞争账，多开项目也不会多分一份。</li>
+        <li>同一人的项目间「优先」先跑，其余按项目全量衰减卡·时 ÷ 项目权重轮流。暂停只拦新任务。</li>
+        <li>队首卡在资源上等满屏障门槛（默认 30 分钟）即立屏障，后排短任务留出两成时间余量、确认能提前跑完才回填；具备屏障资格的请求不被后排未启动的独占留卡反向挡住，互相重叠的旧留卡按本轮次序让路。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与回填、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>
     </div></details>

@@ -19,6 +19,7 @@ import base64
 import hashlib
 import heapq
 import json
+import math
 import os
 import re
 import shlex
@@ -59,7 +60,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -1783,8 +1784,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     没有项目级的、只在几台单独下的（worker 状态 overrides 里不带 global 的）hosts 列出这几台，until 取最晚的；暂停另带 by：{主机: 谁下的}（不算 once，没记的为 None，#27）。
     项目取看板上的，另加此刻在跑、在等的别的项目名；没有 worker 状态带 share 时为 None。"""
     hosts = [h for h in hosts if caps_of_entry(h).source != "ephemeral"]
-    cluster = [h["status"] for h in hosts if caps_of_entry(h).home[0] != "local" and (h.get("status") or {}).get("share")]
-    sh, pool_ids, sh_by_pool = merge_pool_shares(cluster or [h.get("status") for h in hosts])
+    online_hosts = [h for h in hosts if not (h.get("returned") or h.get("error") or h.get("stale") or h.get("worker_up") is False)]
+    cluster = [h["status"] for h in online_hosts if caps_of_entry(h).home[0] != "local" and (h.get("status") or {}).get("share")]
+    sh, pool_ids, sh_by_pool = merge_pool_shares(cluster or [h.get("status") for h in online_hosts])
     if not sh:
         return None
     if pool_map is None:
@@ -1819,7 +1821,16 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     # 仅在调用方显式传入 sw 且未带 "weight" 键时回退 worker 回报的 share.weight（兼容单测夹具）
     cfg_w = (sw.get("weight") or {}) if (not sw_given or "weight" in sw) else None
     by = pause_by()
-    people = F.project_people(ids) if people is None else people
+    cuse_raw = cast(dict, sh.get("cuse")) if isinstance(sh.get("cuse"), dict) else sh["use"]
+    extra_cuse_ids = [str(k) for k in cuse_raw if str(k) not in ids]
+    if people is None:
+        people = F.project_people(ids + extra_cuse_ids, fcfg)
+    else:
+        people = dict(people)
+        missing_cuse = [k for k in extra_cuse_ids if k not in people]
+        if missing_cuse:
+            for k, v in F.project_people(missing_cuse, fcfg).items():
+                people.setdefault(k, v)
     def flag(kind: Literal["pause", "focus"], pid: str) -> _Flag | None:
         if pid in (sw.get(kind) or {}):
             return cast("_Flag", {"until": sw[kind][pid], "hosts": None, **({"by": by.get(pid)} if kind == "pause" else {})})
@@ -1830,10 +1841,17 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         return cast("_Flag", {"until": max((o.get("until") for _, o in on), key=lambda u: u or float("inf")), "hosts": sorted({h for h, _ in on}),
                               **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})})
     keys = {p: F.share_key(n) for p, n in people.items() if n}
-    cuse_raw = cast(dict, sh.get("cuse")) if isinstance(sh.get("cuse"), dict) else sh["use"]
-    puse = person_use({"own": keys}, cuse_raw)
+    single_pid = pool_ids[0] if len(pool_ids) == 1 else None
+    gpu_run_projs, gpu_wait_projs = F.scope_gpu_active_projects(scope_hosts, pool_id=single_pid)
+    gpu_active_projs = gpu_run_projs | gpu_wait_projs
     by_pool_pw = {pid: s.get("person_weight") for pid, s in sh_by_pool.items()} if sh_by_pool else None
     eff_pw = _sched_person_weights(scope_hosts, eff_pool_map, fcfg, sh.get("person_weight"), by_pool_pw=by_pool_pw)
+    active_pks = {keys[pid] for pid in gpu_active_projs if pid in keys}
+    fr = F.fair_rank_state(sh, keys, eff_pw, active_pks, gpu_run=gpu_run_projs, gpu_wait=gpu_wait_projs)
+    contended = bool(fr["contended"])
+    puse = fr["puse"]
+    ranks = fr["ranks"]
+    crank_n = int(fr["crank_n"])
     out = []
     for pid in ids:
         waits = [w for p, w in recent if p == pid and w is not None]
@@ -1841,12 +1859,16 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         w = cfg_w.get(pid, 1) if cfg_w is not None else sh["weight"].get(pid, 1)
         pw_v = eff_pw.get(pk, 1.0) if pk is not None else 1.0
         pw_out = int(round(pw_v)) if abs(pw_v - round(pw_v)) < 1e-9 else round(pw_v, 3)
+        raw_u = sh["use"].get(pid, 0.0)
+        u_val = float(raw_u) if (_fin(raw_u) and float(raw_u) >= 0) else 0.0
         row: dict[str, Any] = {
-            "id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": sh["use"].get(pid, 0.0),
+            "id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": u_val,
             "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
             "queued": sum(1 for st in allst for ln in (st.get("plan") or {}).get("lanes") or [] if ln.get("project") == pid
                           for j in ln["jobs"] if not j.get("run")),
             "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
+            "gpu_active": pid in gpu_active_projs,
+            "crank": ranks.get(pk) if crank_n >= 2 else None,
             "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
             "focus": flag("focus", pid), "paused": flag("pause", pid),
         }
@@ -1859,9 +1881,17 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                 if isinstance(bh, Mapping) else {}
             )
         out.append(row)
-    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3),
-            "cuse_sum": round(sum(cuse_raw.values()), 3), "contended": bool(sh.get("contended")),
-            "pool_only": bool(sh.get("pool")), "projects": out}
+    raw_use_sum = sum(float(v) for v in (sh.get("use") or {}).values() if _fin(v) and float(v) >= 0)
+    use_sum = round(raw_use_sum, 3) if math.isfinite(raw_use_sum) else 0.0
+    out_pks = {r["pk"] for r in out}
+    arch_comp = {pk: pair for pk, pair in fr["comp_entries"].items() if pk not in out_pks}
+    corrupt_pks = sorted(str(pk) for pk in fr["corrupt_pks"] if pk is not None)
+    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": use_sum,
+            "cuse_sum": fr["cuse_sum"], "contended": contended,
+            "cpeople_n": fr["cpeople_n"], "cpeople_w": fr["cpeople_w"],
+            "crank_n": crank_n, "pool_only": bool(sh.get("pool")), "projects": out,
+            **({"_arch_comp": arch_comp} if arch_comp else {}),
+            **({"_corrupt_pks": corrupt_pks} if corrupt_pks else {})}
 
 
 def platform_ok(url: str) -> bool:

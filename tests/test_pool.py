@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -3561,6 +3562,307 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         self.assertEqual(out_cross["user_stats"], [{"anon": True, "gpus": 2.0, "queued": 0, "active": True}])
         for secret in ("amy", "Amy", "carol", "Carol", "dave", "Dave"):
             self.assertNotIn(secret, json.dumps(out_cross, ensure_ascii=False))
+
+    def test_fair_ranks_and_pool_clarity_metrics_upstream(self):
+        """#1151：fair_ranks 同分并列；经 overview._host_entry 上游构造跑 pool.tick 验证卡型、room.gpus 拼卡剩显存、满载最早空卡与 24h 利用率。"""
+        from labmon import overview as O
+        from labmon.worker.pure import fair_ranks
+        self.assertEqual(fair_ranks({"a": (1.0, 1.0)}), {})
+        self.assertEqual(fair_ranks({"a": (4.0, 2.0), "b": (2.0, 1.0), "c": (5.0, 1.0)}), {"a": 1, "b": 1, "c": 3})
+        t_now = 1795140000.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
+                     "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        hcfg = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.10", "worker_home": "/data/w", "share": "pool"}
+        st = {
+            "t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None},
+            "info": {"gpus": [
+                {"i": 0, "uuid": "G0", "name": "NVIDIA RTX A6000", "used": 16384, "total": 49140},
+                {"i": 1, "uuid": "G1", "name": "NVIDIA RTX A6000", "used": 40000, "total": 49140},
+            ]},
+            "room": {"gpus": {"G0": 32756.9, "G1": 9140.0}},
+            "running": [
+                {"project": "p-amy", "name": "a_s1", "gpus": ["G0"], "hold": False, "prog": {"eta_ts": t_now + 600}},
+                {"project": "p-bob", "name": "b_s2", "gpus": ["G0"], "hold": False, "prog": {"eta_ts": t_now + 1800}},
+                {"project": "p-amy", "name": "a_ex", "gpus": ["G1"], "excl": "gpu", "hold": False, "prog": {"eta_ts": t_now + 900.2}},
+            ],
+            "waiting": [], "todo": [], "plan": {"lanes": []},
+            "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                      "use": {"p-amy": 12.0, "p-bob": 8.0}, "cuse": {"p-amy": 12.0, "p-bob": 8.0}, "weight": {}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            e1 = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            e1["worker_up"] = True
+            e1["busy"] = [{"i": 0, "d1": 62.0, "d1cov": 7200}, {"i": 1, "d1": 74.0, "d1cov": 86400}]
+            owners = {"p-amy": "amy", "p-bob": "bob"}
+            with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
+                    mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                    mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+                p = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+            self.assertEqual(p["gpu_models"], [{"name": "NVIDIA RTX A6000", "total_mb": 49140, "count": 2}])
+            self.assertEqual(p["max_card_free_mb"], 32756, "优先采用 worker room.gpus 向下取整并排除独占卡 G1")
+            self.assertEqual(p["next_free_ts"], int(t_now + 901), "next_free_ts 向上取整严格晚于 t_now")
+            self.assertEqual((p["util_24h"], p["util_24h_cov"]), (68.0, 7200))
+            by_u = {r["user"]: r for r in p["user_stats"]}
+            self.assertEqual((p["crank_n"], by_u["amy"]["crank"], by_u["bob"]["crank"]), (2, 1, 2))
+            e1["busy"] = [{"i": 0, "d1": 0.0, "d1cov": 600}, {"i": 1, "d1": 0.0, "d1cov": 600}]
+            st["running"][2].pop("prog")
+            st["running"][0].pop("prog")
+            with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
+                    mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                    mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+                p2 = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+            self.assertIsNone(p2["util_24h"])
+            self.assertIsNone(p2["next_free_ts"])
+
+    def test_pool_clarity_audit_edge_cases(self):
+        """#1151 审计边界：strict_scope 防跨池 share；room.gpus=0 与 MPS 互斥；异清单同名不借 ETA；busy 缺索引不重复取样、0 卡返回 None。"""
+        t_now = 1795140500.0
+        # 1. room.gpus=0 不回退物理余量；MPS 已占卡返回 None
+        st_zero = {"info": {"gpus": [{"i": 0, "uuid": "G0", "total": 49140, "used": 2048}]},
+                   "running": [{"project": "p1", "gpus": ["G0"], "hold": False}], "room": {"gpus": {"G0": 0}}}
+        self.assertEqual(P._card_sched_free_mb(st_zero), 0)
+        st_mps = {"info": {"gpus": [{"i": 0, "uuid": "M0", "total": 49140, "used": 2048, "backend": "mps"}]},
+                  "running": [{"project": "p1", "gpus": ["M0"], "hold": False}], "room": {"gpus": {"M0": 40000}}}
+        self.assertIsNone(P._card_sched_free_mb(st_mps))
+        # 2. 同项目异清单同名任务不借 ETA；极近未来 0.3s 向上取整严格 > t_now
+        st_eta = {
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 24000, "used": 1000}]},
+            "running": [{"project": "p1", "root": "/r1", "queue": "q1.txt", "name": "train", "gpus": ["G0"], "hold": False}],
+            "plan": {"lanes": [{"project": "p1", "root": "/r2", "queue": "q2.txt", "jobs": [{"name": "train", "run": True, "t1": t_now + 300}]}]},
+        }
+        self.assertIsNone(P._job_eta_ts(st_eta["running"][0], st_eta, t_now))
+        st_eta["plan"] = {"lanes": []}
+        st_eta["running"][0]["prog"] = {"eta_ts": t_now + 0.3}
+        hv = [{"id": "h1", "online": True, "returned": False, "drain": False}]
+        self.assertEqual(P._pool_next_free_ts({"hosts": ["h1"]}, {"h1": {"status": st_eta}}, hv, t_now), int(t_now) + 1)
+        # 3. busy 缺 i=0 时不回退位置重复取样；0 卡返回 (None, 0)
+        e_gap = {"status": {"info": {"gpus": [{"i": 0}, {"i": 1}, {"i": 2}]}},
+                 "busy": [{"i": 1, "d1": 90.0, "d1cov": 7200}, {"i": 2, "d1": 10.0, "d1cov": 7200}]}
+        self.assertEqual(P._pool_util_24h({"hosts": ["h1"]}, {"h1": e_gap}, hv), (50.0, 7200))
+        e_nogpu = {"status": {"info": {"gpus": []}}, "busy": [{"i": 0, "d1": 50.0, "d1cov": 7200}]}
+        self.assertEqual(P._pool_util_24h({"hosts": ["h1"]}, {"h1": e_nogpu}, hv), (None, 0))
+        # 4. strict_scope：主机属池 p1 但 worker 报 share.pool="q" 或缺 pool，不采纳异池份额、不伪造 #1
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
+                     "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        hcfg = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.10", "worker_home": "/data/w", "share": "pool"}
+        st_wrong = {"t": t_now, "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 24000, "used": 0}]},
+                    "running": [], "waiting": [], "todo": [], "plan": {"lanes": []},
+                    "share": {"pool": "q", "half_life_h": 16.0, "contended": True, "cuse": {"p-amy": 3.0, "p-bob": 1.0}}}
+        st_nopool = {**st_wrong, "share": {"half_life_h": 16.0, "contended": True, "cuse": {"p-amy": 3.0, "p-bob": 1.0}}}
+        with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
+                mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: {"p-amy": "amy", "p-bob": "bob"}.get(p)):
+            for bad_st in (st_wrong, st_nopool):
+                p_bad = P.tick([{"id": "h1", "label": "H1", "worker_up": True, "status": bad_st}], [], t_now, pool_map=pm)["pools"][0]
+                self.assertEqual((p_bad["crank_n"], p_bad["hl_h"]), (0, None))
+                self.assertTrue(all(r.get("crank") is None and "puse" not in r for r in p_bad["user_stats"]))
+
+    def test_pool_sched_parity_r2_audit_counterexamples(self):
+        """#1151 R2 红队反例回归：离线等待、异清单同名 GPU/CPU、live contended、NaN 污染、权重兜底、未绑定双主体与 ETA 严格身份。"""
+        import math
+        from labmon import fleet as F, overview as O
+        t_now = 1795141500.0
+        um = {"admin": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1", "h2"],
+                     "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        h1_c = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.21", "worker_home": "/data/w", "share": "pool"}
+        h2_c = {"id": "h2", "label": "H2", "ssh": "root@192.0.2.22", "worker_home": "/data/w", "share": "pool"}
+        st1 = {"t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "todo": [],
+               "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 24000, "used": 1000}]},
+               "running": [{"project": "p-amy", "name": "a1", "gpus": ["G0"], "hold": False}],
+               "waiting": [{"project": "p-bob", "root": "/r1", "queue": "q1.txt", "name": "w", "gpu_n": 0, "pos": {"n": 1}}],
+               "plan": {"lanes": [{"project": "p-bob", "root": "/r2", "queue": "q2.txt", "jobs": [{"name": "w", "run": False, "gpu_n": 1}]}]},
+               "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": False,
+                         "person_weight": {}, "use": {"p-amy": 2.0, "p-bob": 0.0}, "cuse": {"p-amy": 2.0, "p-bob": 0.0}, "weight": {}}}
+        st2 = {"t": t_now - 900, "info": {"gpus": [{"i": 0, "uuid": "G2", "total": 24000, "used": 0}]},
+               "running": [], "waiting": [{"project": "p-old", "name": "stale_g", "gpu_n": 1, "pos": {"n": 1}}], "todo": [], "plan": {"lanes": []},
+               "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                         "use": {"p-amy": 9.0, "p-bob": 1.0}, "cuse": {"p-amy": 9.0, "p-bob": 1.0}, "weight": {}}}
+        e1 = {"id": "h1", "label": "H1", "worker_up": True, "error": None, "status": st1}
+        e2 = {"id": "h2", "label": "H2", "worker_up": False, "error": "down", "status": st2}
+        owners = {"p-amy": "amy", "p-bob": "bob", "p-adm": "admin", "p-old": None}
+        with mock.patch.object(P.CF, "all_hosts", return_value=[h1_c, h2_c]), mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)), mock.patch.object(O.DB, "query_usage", return_value=[]):
+            p_off = P.tick([e2], [], t_now, pool_map=pm)["pools"][0]
+            self.assertEqual((p_off["contended"], p_off["crank_n"]), (False, 0))
+            self.assertIsNone(O.sched_view([e2], [{"id": "p-amy"}, {"id": "p-bob"}], t_now, sw={"weight": {}}, pool_map=pm, fcfg=None))
+            p_res = P.tick([e1, e2], [], t_now, pool_map=pm)["pools"][0]
+            sc_res = O.sched_view([e1, e2], [{"id": "p-amy"}, {"id": "p-bob"}, {"id": "p-old"}], t_now, sw={"weight": {}}, pool_map=pm, fcfg=None)
+            self.assertEqual((p_res["contended"], sc_res["contended"], p_res["crank_n"], sc_res["crank_n"]), (True, True, 2, 2))
+            st1["share"]["cuse"] = {"p-amy": float("nan"), "p-bob": 3.0}
+            sc_nan = O.sched_view([e1], [{"id": "p-amy"}, {"id": "p-bob"}], t_now, sw={"weight": {}}, pool_map=pm, fcfg=None)
+            self.assertTrue(math.isfinite(sc_nan["cuse_sum"]) and sc_nan["crank_n"] == 0)
+            st1["plan"], st1["running"] = {"lanes": []}, [{"project": "p-old", "name": "old1", "gpus": ["G0"], "hold": False}]
+            pm["p1"]["member_weights"] = {"admin": 2}
+            st1["share"]["cuse"] = st1["share"]["use"] = {"p-adm": 1.0, "p-old": 4.0, "p-amy": 3.0}
+            p_dual = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+            sc_dual = O.sched_view([e1], [{"id": "p-adm"}, {"id": "p-old"}, {"id": "p-amy"}], t_now, sw={"weight": {}}, pool_map=pm, fcfg=None)
+            by_pk = {r["pk"]: r for r in p_dual["user_stats"]}
+            leg_pk, adm_pk = F.share_key(F.ADMIN_PERSON), F.share_key("账号 admin")
+            self.assertEqual((by_pk[leg_pk]["gpus"], by_pk[leg_pk]["running"], by_pk[adm_pk]["gpus"]), (1.0, 1, 0.0))
+            self.assertEqual({r["pk"]: r["crank"] for r in p_dual["user_stats"] if r.get("crank")},
+                             {r["pk"]: r["crank"] for r in sc_dual["projects"] if r.get("crank")})
+            pm["p1"]["member_weights"] = {}
+            pk_amy, pk_bob = F.share_key("Amy"), F.share_key("Bob")
+            st1["share"]["person_weight"], st1["share"]["cuse"] = {pk_amy: 2}, {"p-amy": 1.5, "p-bob": 1.0}
+            p_fb = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+            self.assertEqual({r["pk"]: (r["weight"], r["crank"]) for r in p_fb["user_stats"] if r["pk"] in (pk_amy, pk_bob)},
+                             {pk_amy: (2, 1), pk_bob: (1, 2)})
+
+    def test_job_eta_strict_identity_r2(self):
+        """#1151 R2/R3：exact plan 压过歧义 prog；另一车道 t1=None 时仍识别歧义 prog 并回退本任务 est_min；异项目 dur 与 root 冲突均拒绝。"""
+        t_now = 1795141500.0
+        st_e = {
+            "running": [
+                {"project": "pa", "root": "/r1", "queue": "q1", "name": "j", "t0": t_now - 30, "est_min": 10, "prog": {"eta_ts": t_now + 60}},
+                {"project": "pa", "root": "/r2", "queue": "q2", "name": "j", "prog": {"eta_ts": t_now + 60}},
+            ],
+            "plan": {"lanes": [
+                {"project": "pa", "root": "/r1", "queue": "q1", "jobs": [{"name": "j", "run": True, "t1": None}]},
+                {"project": "pa", "root": "/r2", "queue": "q2", "jobs": [{"name": "j", "run": True, "t1": t_now + 60}]},
+            ]},
+            "queues": [{"project": "pb", "root": "/r3", "jobs": "q3", "dur": {"j": {"min": 5}}}],
+        }
+        self.assertEqual(P._job_eta_ts(st_e["running"][0], st_e, t_now), t_now + 570)
+        self.assertEqual(P._job_eta_ts(st_e["running"][1], st_e, t_now), t_now + 60)
+        self.assertIsNone(P._job_eta_ts({"project": "pa", "root": "/r3", "queue": "q3", "name": "j", "t0": t_now - 10}, st_e, t_now))
+        self.assertIsNone(P._job_eta_ts({"project": "pa", "root": "/wrong", "name": "j"}, st_e, t_now))
+
+    def test_single_pool_sched_parity_archived_cpu_and_unbound_admin(self):
+        """#1151 P1-2 一致性：已归档历史竞争者、纯 CPU 排队、未绑定单管理员 + 无主历史项目三场景下 pool.tick 与 overview.sched_view 严格同顺位。"""
+        from labmon import overview as O
+        t_now = 1795141200.0
+        um = {"admin": {"role": "admin"}, "amy": {"role": "user", "fleet_person": "Amy"},
+              "bob": {"role": "user", "fleet_person": "Bob"}, "carol": {"role": "user", "fleet_person": "Carol"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
+                     "members": ["amy", "bob", "carol"], "member_weights": {"admin": 2}, "exclusive": True, "worker_home": "/data/w"}}
+        hcfg = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.13", "worker_home": "/data/w", "share": "pool"}
+        # p-old 无主（归管理员权重 2，cuse=4 -> 分数 2.0）；p-arch 归 bob 已归档（cuse=1 -> 分数 1.0）；p-amy 归 amy（cuse=3 -> 分数 3.0）；
+        # p-carol 归 carol 仅纯 CPU 排队（gpu_n=0，不得计入 GPU 竞争者）
+        st = {
+            "t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None},
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "GPU", "used": 1000, "total": 24000}]},
+            "running": [],
+            "waiting": [{"project": "p-carol", "name": "cpu_only", "gpu_n": 0, "pos": {"n": 1}}],
+            "todo": [], "plan": {"lanes": [{"project": "p-carol", "jobs": [{"name": "cpu_only", "run": False, "gpu_n": 0}]}]},
+            "share": {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                      "use": {"p-amy": 3.0, "p-old": 4.0, "p-arch": 1.0},
+                      "cuse": {"p-amy": 3.0, "p-old": 4.0, "p-arch": 1.0}, "weight": {}},
+        }
+        owners = {"p-amy": "amy", "p-arch": "bob", "p-carol": "carol", "p-old": None}
+        with tempfile.TemporaryDirectory() as td:
+            e1 = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            e1["worker_up"] = True
+            with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
+                    mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                    mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
+                    mock.patch.object(O.DB, "query_usage", return_value=[]):
+                p_out = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+                sc_out = O.sched_view([e1], [{"id": "p-amy"}, {"id": "p-old"}, {"id": "p-carol"}], t_now,
+                                      sw={"weight": {}, "focus": {}, "pause": {}}, pool_map=pm, fcfg=None)
+        p_by_u = {r["user"]: (r["puse"], r["crank"]) for r in p_out["user_stats"]}
+        s_by_id = {r["id"]: (r["puse"], r["crank"], r["gpu_active"]) for r in sc_out["projects"]}
+        self.assertEqual((p_out["crank_n"], sc_out["crank_n"]), (3, 3), "归档 bob 纳入排名，纯 CPU carol 排除")
+        self.assertEqual(p_by_u["bob"], (1.0, 1))
+        self.assertEqual((p_by_u["admin"], s_by_id["p-old"][:2]), ((4.0, 2), (4.0, 2)))
+        self.assertEqual((p_by_u["amy"], s_by_id["p-amy"][:2]), ((3.0, 3), (3.0, 3)))
+        self.assertEqual((p_by_u["carol"][1], s_by_id["p-carol"][1], s_by_id["p-carol"][2]), (None, None, False))
+
+    def test_multi_pool_independent_crank_and_single_pool_sched_parity(self):
+        """#1151：单池 pool.tick 与 overview.sched_view 顺位完全一致；多池按各自 share.cuse 与权重独立排名互不串池。"""
+        from labmon import overview as O
+        t_now = 1795141000.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {
+            "pa": {"id": "pa", "host_id": "pool:pa", "label": "池A", "hosts": ["ha"],
+                   "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/wa"},
+            "pb": {"id": "pb", "host_id": "pool:pb", "label": "池B", "hosts": ["hb"],
+                   "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/wb"},
+        }
+        ha_cfg = {"id": "ha", "label": "HA", "ssh": "root@192.0.2.11", "worker_home": "/data/wa", "share": "pool"}
+        hb_cfg = {"id": "hb", "label": "HB", "ssh": "root@192.0.2.12", "worker_home": "/data/wb", "share": "pool"}
+        st_a = {"t": t_now, "shared_pools": ["pa"], "shared_scope": {"pa": None},
+                "info": {"gpus": [{"i": 0, "uuid": "GA0", "name": "GPU", "used": 1000, "total": 24000}]},
+                "running": [], "waiting": [], "todo": [], "plan": {"lanes": []},
+                "share": {"pool": "pa", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                          "use": {"p-amy": 10.0, "p-bob": 8.0}, "cuse": {"p-amy": 10.0, "p-bob": 8.0}, "weight": {}}}
+        st_b = {"t": t_now, "shared_pools": ["pb"], "shared_scope": {"pb": None},
+                "info": {"gpus": [{"i": 0, "uuid": "GB0", "name": "GPU", "used": 1000, "total": 24000}]},
+                "running": [], "waiting": [], "todo": [], "plan": {"lanes": []},
+                "share": {"pool": "pb", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": True,
+                          "use": {"p-amy": 20.0, "p-bob": 2.0}, "cuse": {"p-amy": 20.0, "p-bob": 2.0}, "weight": {}}}
+        with tempfile.TemporaryDirectory() as td:
+            ea = O._host_entry(ha_cfg, {"status": st_a, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            eb = O._host_entry(hb_cfg, {"status": st_b, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            ea["worker_up"] = eb["worker_up"] = True
+            owners = {"p-amy": "amy", "p-bob": "bob"}
+            with mock.patch.object(P.CF, "all_hosts", return_value=[ha_cfg, hb_cfg]), \
+                    mock.patch.object(P.U, "_read", return_value={"users": um}), \
+                    mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
+                    mock.patch.object(O.DB, "query_usage", return_value=[]):
+                res_multi = P.tick([ea, eb], [], t_now, pool_map=pm)
+                pm_a = {"pa": pm["pa"]}
+                res_one = P.tick([ea], [], t_now, pool_map=pm_a)["pools"][0]
+                sc_one = O.sched_view([ea], [{"id": "p-amy"}, {"id": "p-bob"}], t_now, sw={"weight": {}, "focus": {}, "pause": {}},
+                                      people={"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm_a, fcfg=None)
+        by_pid = {x["id"]: {r["user"]: r["crank"] for r in x["user_stats"]} for x in res_multi["pools"]}
+        self.assertEqual(by_pid["pa"], {"amy": 1, "bob": 2}, "池 A: amy 10/2=5 < bob 8/1=8")
+        self.assertEqual(by_pid["pb"], {"amy": 2, "bob": 1}, "池 B: bob 2/1=2 < amy 20/1=20")
+        sc_ranks = {r["id"]: r["crank"] for r in sc_one["projects"]}
+        one_ranks = {r["user"]: r["crank"] for r in res_one["user_stats"]}
+        self.assertEqual((sc_one["crank_n"], sc_ranks["p-amy"], sc_ranks["p-bob"]),
+                         (res_one["crank_n"], one_ranks["amy"], one_ranks["bob"]))
+
+    def test_card_sched_free_mb_reclaims_stoppable_keepalive_only(self):
+        """#1151 P2 回归：单卡可用余量复用 worker.keepalive.ka_reclaim_vram 加回可停保活显存并封顶，拒绝加回不可控/卡住/外部显存。"""
+        from labmon.worker.fit import fit_snapshot
+        # 1. 可停保活：room.gpus=1000 + 可回收保活 22000 = 23000，与 fit_snapshot 严格同口径
+        st_ok = {
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 49140, "used": 23000, "free": 26140}]},
+            "keepalive": {"ctl": True, "stuck": None},
+            "gpu_procs": [{"uuid": "G0", "owner": "keepalive", "mb": 22000.0}],
+            "room": {"gpus": {"G0": 1000.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_ok), 23000)
+        self.assertEqual(P._card_sched_free_mb(st_ok), int(fit_snapshot(st_ok)["cards"][0]["free"]))
+        # 2. keepalive.ctl=False（不可停保活）：有 room.gpus 时不加回，无 room.gpus 降级时保守扣减
+        st_noctl = {**st_ok, "keepalive": {"ctl": False, "stuck": None}}
+        self.assertEqual(P._card_sched_free_mb(st_noctl), 1000)
+        st_noctl_noroom = {**st_noctl, "room": {}}
+        self.assertEqual(P._card_sched_free_mb(st_noctl_noroom), 49140 - 22000)
+        # 3. 多卡局部卡住：卡 0 stuck 不加回且跳过，卡 1 未卡住正常加回
+        st_multi = {
+            "info": {"gpus": [
+                {"i": 0, "uuid": "G0", "total": 49140, "used": 24000, "free": 25140},
+                {"i": 1, "uuid": "G1", "total": 49140, "used": 22000, "free": 27140},
+            ]},
+            "keepalive": {"ctl": True, "stuck": {"t0": 1, "n": 2, "why": "busy", "gpus": [0]}},
+            "gpu_procs": [
+                {"uuid": "G0", "owner": "keepalive", "mb": 20000.0},
+                {"uuid": "G1", "owner": "keepalive", "mb": 18000.0},
+            ],
+            "room": {"gpus": {"G0": 5000.0, "G1": 3000.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_multi), 21000)
+        # 4. 采样错拍超总显存 / vram_cap 封顶：不超过 min(total - keep - unacct, vram_cap)
+        st_cap = {
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 24576, "unacct_mb": 1024}]},
+            "keepalive": {"ctl": True, "stuck": None},
+            "gpu_procs": [{"uuid": "G0", "owner": "keepalive", "mb": 12000.0}],
+            "room": {"gpus": {"G0": 18000.0}, "keep": {"G0": 2048.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_cap), 24576 - 2048 - 1024)
+        st_vcap = {**st_cap, "room": {"gpus": {"G0": 2000.0}, "vram_cap": {"G0": 16384.0}}}
+        st_vcap["gpu_procs"] = [{"uuid": "G0", "owner": "keepalive", "mb": 20000.0}]
+        self.assertEqual(P._card_sched_free_mb(st_vcap), 16384)
+        # 5. 外部进程 owner="other" 绝不加回，且卡不可调度返回 None
+        st_ext = {**st_ok, "gpu_procs": [{"uuid": "G0", "owner": "other", "mb": 22000.0}]}
+        self.assertIsNone(P._card_sched_free_mb(st_ext))
 
 
 if __name__ == "__main__":

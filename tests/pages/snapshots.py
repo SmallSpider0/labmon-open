@@ -495,12 +495,15 @@ def overview() -> dict:
                                     {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
                                     {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
                                 ],
-                                "active_w": 3.0, "total_w": 3.0, "contended": True,
+                                "active_w": 3.0, "total_w": 3.0, "contended": True, "crank_n": 2, "hl_h": 24.0,
                                 "user_stats": [
-                                    {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.3, "active": True, "admin": False},
-                                    {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 3, "weight": 1, "deserved": 0.7, "active": True, "admin": False},
+                                    {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.3, "active": True, "admin": False, "puse": 12.0, "crank": 1},
+                                    {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 3, "weight": 1, "deserved": 0.7, "active": True, "admin": False, "puse": 9.5, "crank": 2},
                                 ],
                                 "online": 1, "total": 1, "gpus": 2, "free_gpus": 1, "sched_free_gpus": 1, "max_free_gpus": 1,
+                                "gpu_models": [{"name": "NVIDIA RTX A6000", "total_mb": 49140, "count": 2}],
+                                "max_card_free_mb": 49140, "next_free_ts": None,
+                                "util_24h": 61.5, "util_24h_cov": 86400,
                                 "running": 3, "queued": 5, "queue": {"lists": 1, "claims": {"srv-a": 2}, "backlog": 3, "queued_total": 5},
                                 "hosts": [{"id": "srv-a", "label": a["label"], "online": True, "returned": False,
                                            "drain": False, "deadline": False, "gpus": 2, "free_gpus": 1,
@@ -922,6 +925,29 @@ def overview_shared() -> dict:
                                                                                                     "added": "2026-12-01 10:00", "added_t": NOW - H, "shared": "domain"}]}
     i = next(k for k, x in enumerate(d["regs"]) if x["state"] == "returned")
     d["regs"][i:i] = [dom("/data/me/labmon", "proj-a", "/data/me/proj-a/pd", "jobs/d.txt"), dom("/data/other/labmon", "proj-b", "/data/other/proj-b/pd", "jobs/e.txt")]
+    # #1151：共有算力池快照中 sched 与 pool.pools[0]（OWNER ×2 / PERSON3 ×1）保持同源竞争顺位，便于双视角核对成员实时用量与调度表人行 #1/#2 一致
+    d["colors"]["proj-member"] = "#1D9E75"
+    d["proj_meta"] = {
+        "proj-a": {"title": "Alpha 实验", "person": "OWNER"},
+        "proj-b": {"title": "Beta 实验", "person": "OWNER"},
+        "proj-member": {"title": "Gamma 成员实验", "person": "PERSON3"},
+    }
+    sc = d["sched"]
+    sc.update(
+        use_sum=31.6, cuse_sum=21.5, contended=True, pool_only=True,
+        people_n=2, people_w=3.0, cpeople_n=2, cpeople_w=3.0, crank_n=2,
+    )
+    for sp in sc["projects"]:
+        sp.update(pw=2, puse=12.0, crank=1)
+    sc["projects"].append({
+        "id": "proj-member", "person": "PERSON3", "pk": "9c4d2a7e1f08",
+        "puse": 9.5, "pw": 1, "crank": 2, "w": 1, "use": 9.5,
+        "cards": 0.0, "queued": 3, "waiting": 1, "wait_avg": 8.0, "wait_n": 2,
+        "focus": None, "paused": None,
+        "totals": {"gpu_h": 96.8, "cpu_h": 420.0, "jobs": 16,
+                   "gpu_since": int(NOW - 18 * 86400), "cpu_since": int(NOW - 18 * 86400),
+                   "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 96.8}]},
+    })
     return d
 
 
@@ -1235,11 +1261,13 @@ def overview_user_pool() -> dict:
     from labmon import users as U
     d = copy.deepcopy(overview())
     d["pool"]["pools"][0]["members"] = ["amy", "bob", "carol", "dave"]
+    d["pool"]["pools"][0]["crank_n"] = 3
+    d["pool"]["pools"][0]["hl_h"] = 24.0
     d["pool"]["pools"][0]["user_stats"] = [
-        {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.0, "active": True, "admin": False},
-        {"user": "bob", "name": "PERSON3", "gpus": 0.5, "running": 1, "queued": 3, "weight": 1, "deserved": 0.5, "active": True, "admin": False},
-        {"user": "carol", "name": "PERSON4", "gpus": 0.0, "running": 0, "queued": 1, "weight": 1, "deserved": 0.5, "active": True, "admin": False},
-        {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 0.5, "active": False, "admin": False},
+        {"user": "amy", "name": "OWNER", "gpus": 1.0, "running": 2, "queued": 2, "weight": 2, "deserved": 1.0, "active": True, "admin": False, "puse": 12.0, "crank": 2},
+        {"user": "bob", "name": "PERSON3", "gpus": 0.5, "running": 1, "queued": 3, "weight": 1, "deserved": 0.5, "active": True, "admin": False, "puse": 4.2, "crank": 1},
+        {"user": "carol", "name": "PERSON4", "gpus": 0.0, "running": 0, "queued": 1, "weight": 1, "deserved": 0.5, "active": True, "admin": False, "puse": 8.5, "crank": 3},
+        {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 0.5, "active": False, "admin": False, "puse": 0.0, "crank": None},
     ]
     pm = {"shared": {"id": "shared", "host_id": "pool", "label": "共有算力池", "hosts": ["srv-a"],
                      "active_hosts": ["srv-a"], "members": ["amy", "bob", "carol", "dave"], "exclusive": False, "worker_home": "/data/me/labmon"}}
@@ -1990,17 +2018,20 @@ def overview_multigpu() -> dict:
                 {"user": "dave", "name": "PERSON5", "weight": 1, "pct": 16.7, "admin": False},
                 {"user": "erin", "name": "PERSON6", "weight": 1, "pct": 16.7, "admin": False},
             ],
-            "active_w": 4.0, "total_w": 6.0, "contended": True,
+            "active_w": 4.0, "total_w": 6.0, "contended": True, "crank_n": 3, "hl_h": 24.0,
             "user_stats": [
-                {"user": "amy", "name": "OWNER", "gpus": 2.0, "running": 1, "queued": 2, "weight": 2, "deserved": 2.0, "active": True, "admin": False},
-                {"user": "bob", "name": "PERSON3", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 1.0, "active": True, "admin": False},
-                {"user": "carol", "name": "PERSON4", "gpus": 1.0, "running": 1, "queued": 0, "weight": 1, "deserved": 1.0, "active": True, "admin": False},
-                {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False},
-                {"user": "erin", "name": "PERSON6", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False},
+                {"user": "amy", "name": "OWNER", "gpus": 2.0, "running": 1, "queued": 2, "weight": 2, "deserved": 2.0, "active": True, "admin": False, "puse": 12.0, "crank": 1},
+                {"user": "bob", "name": "PERSON3", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 1.0, "active": True, "admin": False, "puse": 8.4, "crank": 2},
+                {"user": "carol", "name": "PERSON4", "gpus": 1.0, "running": 1, "queued": 0, "weight": 1, "deserved": 1.0, "active": True, "admin": False, "puse": 11.2, "crank": 3},
+                {"user": "dave", "name": "PERSON5", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False, "puse": 0.0, "crank": None},
+                {"user": "erin", "name": "PERSON6", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 1.0, "active": False, "admin": False, "puse": 0.0, "crank": None},
             ],
             "hosts": hv_mix, "online": 3, "total": 3, "gpus": 6, "free_gpus": 2,
             "sched_free_gpus": gs_mix["sched_free_gpus"],
             "max_free_gpus": gs_mix["max_free_gpus"], "gpu_specs": gs_mix["gpu_specs"],
+            "gpu_models": [{"name": "NVIDIA RTX A6000", "total_mb": 49140, "count": 4}, {"name": "NVIDIA GeForce RTX 4090", "total_mb": 24564, "count": 2}],
+            "max_card_free_mb": 34816, "next_free_ts": None,
+            "util_24h": 68.4, "util_24h_cov": 86400,
             "running": 2, "queued": 3,
             "queue": {
                 "lists": 2, "claims": {"gpu4-a": 1, "gpu1-b": 1}, "backlog": 3, "queued_total": 3,
@@ -2068,14 +2099,17 @@ def overview_multigpu() -> dict:
                 {"user": "amy", "name": "OWNER", "weight": 1, "pct": 50.0, "admin": False},
                 {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 50.0, "admin": False},
             ],
-            "active_w": 1.0, "total_w": 2.0, "contended": False,
+            "active_w": 1.0, "total_w": 2.0, "contended": False, "crank_n": 0, "hl_h": 24.0,
             "user_stats": [
-                {"user": "amy", "name": "OWNER", "gpus": 4.0, "running": 1, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False},
-                {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False},
+                {"user": "amy", "name": "OWNER", "gpus": 4.0, "running": 1, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False, "puse": 0.0, "crank": None},
+                {"user": "bob", "name": "PERSON3", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 4.0, "admin": False, "puse": 0.0, "crank": None},
             ],
             "hosts": hv_dense8, "online": 1, "total": 1, "gpus": 8, "free_gpus": 4,
             "sched_free_gpus": gs_dense8["sched_free_gpus"],
             "max_free_gpus": gs_dense8["max_free_gpus"], "gpu_specs": gs_dense8["gpu_specs"],
+            "gpu_models": [{"name": "NVIDIA A100-SXM4-80GB", "total_mb": 81920, "count": 8}],
+            "max_card_free_mb": 81920, "next_free_ts": None,
+            "util_24h": 54.0, "util_24h_cov": 86400,
             "running": 1, "queued": 0,
             "queue": {"lists": 1, "claims": {"gpu8-d": 1}, "backlog": 0, "queued_total": 0, "items": []},
         },
@@ -2316,6 +2350,9 @@ def overview_pool_timeline_user() -> dict:
         {"p": None, "n": "他人占用", "lane": None, "t0": NOW + 50 * 60, "t1": NOW + 120 * 60,
          "g": [], "st": "plan", "pool_plan": True, "gpu_n": 2, "other": True},
     ]
+    # 普通用户快照保持严格脱敏：仅留本人项目，不携带他人项目或姓名
+    d["sched"]["projects"] = [p for p in d["sched"]["projects"] if p["id"] == "proj-a"]
+    d["proj_meta"] = {"proj-a": d.get("proj_meta", {}).get("proj-a", {"title": "Alpha 实验", "person": "OWNER"})}
     return d
 
 

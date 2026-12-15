@@ -751,9 +751,24 @@ module.exports = function register(ctx) {
     const barColPct = cssPx(/\.schtbl col\.sch-c-bar\s*\{\s*width:\s*(\d+)%/);
     const fixSumW = ["w", "now", "wait", "tot", "act"].reduce((s, k) => s + cssPx(new RegExp(`\\.schtbl col\\.sch-c-${k}\\s*\\{\\s*width:\\s*(\\d+)px`)), 0);
     ok(actColW >= 190, `操作列宽度应 ≥ 190px 以完整容纳「撤销优先 + 暂停/恢复」最宽组合，实得 ${actColW}px`);
-    ok(tblMinW >= 980 && tblMinW - fixSumW - Math.ceil(tblMinW * barColPct / 100) >= 150, `调度表最小宽与列预算应为成员/项目列留足 ≥150px（min=${tblMinW}, fix=${fixSumW}, bar=${barColPct}%）`);
+    ok(tblMinW >= 900 && tblMinW <= 980 && tblMinW - fixSumW - Math.ceil(tblMinW * barColPct / 100) >= 150, `调度表最小宽应落在 900–980px 防止 1440px 视口溢出，并为成员/项目列留足 ≥150px（min=${tblMinW}, fix=${fixSumW}, bar=${barColPct}%）`);
+    ok(/\.schtbl \.wcap-c\s*\{\s*padding:\s*2px 3px/.test(ovHtml), "调度表子行紧凑权重胶囊应压缩横向内边距防溢出");
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl\s*\{[^}]*table-layout:\s*auto;\s*min-width:\s*0/.test(ovHtml), "窄屏 .schtbl 应重置 table-layout 与 min-width 不破坏卡片化布局");
-    ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"累计用量"/.test(ovHtml), "窄屏人头行累计用量列应有前缀标签");
+    ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"平均等"/.test(ovHtml), "窄屏人头行平均等列应有前缀标签");
+    ok(/\.schtbl tr\.sch-pp > td:nth-child\(6\)::before\s*\{[^}]*content:\s*"累计用量"/.test(ovHtml), "窄屏人头行累计用量列应有前缀标签");
+    ok(!h7.includes('colspan="2"'), "人头行应还原独立平均等列，不再用 colspan=2 合并");
+    // 4. #1151 人头行加权平均等待：proj-a(12.5m × 3) + proj-a2(2.5m × 1) = (37.5 + 2.5)/4 = 10m；无样本显示 —
+    const ovWait = structuredClone(ov);
+    ovWait.sched.projects[1].wait_avg = 2.5;
+    ovWait.sched.projects[1].wait_n = 1;
+    const hWait = run(ovCtx(ovWait, RR), "SCH_EXP.clear(); schedCard()");
+    const ppsW = hWait.match(/<tr class="sch-pp[^"]*"[\s\S]*?<\/tr>/g) || [];
+    const rOwnW = ppsW.find(r => r.includes("OWNER")) || "";
+    const rNoneW = ppsW.find(r => r.includes("PERSON4")) || "";
+    has(rOwnW, run(C, "dur(10 * 60)"), "OWNER 人头行平均等应为加权平均 (12.5*3 + 2.5*1)/4 = 10 分钟");
+    has(tips(rOwnW), "共 33 次任务", "累计用量悬停仍完整");
+    has(tips(rOwnW), "近 1 天开始的 4 个任务", "平均等悬停应标明汇总任务总数");
+    ok(rNoneW && !rNoneW.includes("近 1 天开始的"), "无等待样本的人头行不应输出平均等悬停");
   });
   t("manage", "管理员从调度表打开其他成员项目页（#1142）：链接复用 visibleProject、顶栏归属徽章与隐藏管理按钮、直达 /manage 只读兜底、普通用户零越权链接", () => {
     const ov = structuredClone(OV);

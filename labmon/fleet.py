@@ -59,7 +59,7 @@ GPU 进程（宿主机 PID 经 /proc/<pid>/sched 对回容器 PID）与其父进
 这里只管探测、归类、保活守护与状态文件；给页面算的数据在 fleetview.py，平台操作在 fleetops.py，自用主机当成一台在 fleetboot.mine。
 """
 from __future__ import annotations
-from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Protocol, TypeGuard, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Mapping, Protocol, TypeGuard, TypeVar, cast
 
 from .worker.osutil import file_lock
 import hashlib
@@ -79,7 +79,8 @@ from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
-from .worker.pure import mem_unevictable, proc_tree, script_arg
+from .worker.pure import _fin, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
+from .worker.sched import contended_from
 
 if TYPE_CHECKING:
     from .health import LinkState
@@ -344,6 +345,181 @@ def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
         if len(admins) == 1 and k == admins[0] and person != admin_p and admin_p not in bound_people:
             out.setdefault(share_key(admin_p), nv)
     return out
+
+
+def is_gpu_wait_item(w: object) -> bool:
+    """判断单条等待/推演队列项是否属于参与 GPU 竞争的活跃 GPU 等待（pool 与 overview 共用唯一实现，#1151）。"""
+    if not isinstance(w, dict) or w.get("stale") or w.get("held") or w.get("dep") or w.get("hold") or w.get("wait"):
+        return False
+    name = w.get("name")
+    if name and is_hold(str(name)):
+        return False
+    if wait_state(w) == "nofit":
+        return False
+    if w.get("excl") == "host":
+        return True
+    gn = waiting_gpu_n(w)
+    return gn is None or gn > 0
+
+
+def scope_gpu_active_projects(
+    host_entries: Iterable[dict],
+    *,
+    pool_id: str | None = None,
+) -> tuple[set[str], set[str]]:
+    """从一组主机条目中提取当前在线主机上的 GPU 在跑与活跃 GPU 等待项目集合（pool.tick、overview.sched_view 与 users._clean_sched 共用唯一实现，#1151）：
+    - 严格跳过已归还、报错、陈旧或 worker_up=False 的离线主机，杜绝离线残留等待项混入竞争者；
+    - waiting 与 plan.lanes 按完整规范化 (project, list_path_key, name) 去重，防止同项目异清单同名纯 CPU 任务遮蔽合法 GPU 任务；
+    - pool_id 非空时仅采纳属于该池（或直投本机）的等待/推演/share.run 条目。"""
+    gpu_run: set[str] = set()
+    gpu_wait: set[str] = set()
+    for e in host_entries:
+        if not isinstance(e, dict) or e.get("returned") or e.get("error") or e.get("stale") or e.get("worker_up") is False:
+            continue
+        st = e.get("status")
+        if not isinstance(st, dict):
+            continue
+        info = st.get("info")
+        gs = [g for g in (info.get("gpus") or ()) if isinstance(g, dict)] if isinstance(info, dict) else []
+        all_uuids = [str(g["uuid"]) for g in gs if g.get("uuid") is not None]
+        valid_uuids = set(all_uuids)
+        for j in st.get("running") or ():
+            if not isinstance(j, dict) or not j.get("project") or j.get("hold") or (j.get("name") and is_hold(str(j["name"]))):
+                continue
+            if j.get("excl") == "host" and (all_uuids or not gs):
+                gpu_run.add(str(j["project"]))
+                continue
+            jg = j.get("gpus")
+            if isinstance(jg, list) and any(u is not None and (not valid_uuids or str(u) in valid_uuids) for u in jg):
+                gpu_run.add(str(j["project"]))
+        sh = st.get("share")
+        if isinstance(sh, dict) and (pool_id is None or sh.get("pool") == pool_id):
+            for r_item in sh.get("run") or ():
+                if isinstance(r_item, (list, tuple)) and len(r_item) >= 2 and r_item[0] and _fin(r_item[1]) and float(r_item[1]) > 0:
+                    gpu_run.add(str(r_item[0]))
+        seen_wait: set[tuple[str, str, str]] = set()
+        for w in st.get("waiting") or ():
+            if not isinstance(w, dict) or not w.get("project"):
+                continue
+            if pool_id is not None and w.get("shared") and str(w.get("shared")) != pool_id:
+                continue
+            wp = str(w["project"])
+            wn = str(w.get("name") or "")
+            lpk = path_key(list_path(w.get("root"), w.get("queue"))) if (w.get("root") and w.get("queue")) else ""
+            if wn:
+                seen_wait.add((wp, lpk, wn))
+            if is_gpu_wait_item(w):
+                gpu_wait.add(wp)
+        plan = st.get("plan")
+        lanes = plan.get("lanes") if isinstance(plan, dict) else None
+        for ln in (lanes if isinstance(lanes, list) else ()):
+            if not isinstance(ln, dict) or not ln.get("project"):
+                continue
+            if pool_id is not None and ln.get("shared") and str(ln.get("shared")) != pool_id:
+                continue
+            lp = str(ln["project"])
+            lpk = path_key(list_path(ln.get("root"), ln.get("queue"))) if (ln.get("root") and ln.get("queue")) else ""
+            for j in ln.get("jobs") or ():
+                if not isinstance(j, dict) or j.get("run"):
+                    continue
+                jn = str(j.get("name") or "")
+                if jn and (lp, lpk, jn) in seen_wait:
+                    continue
+                if is_gpu_wait_item(j):
+                    gpu_wait.add(lp)
+    return gpu_run, gpu_wait
+
+
+def fair_rank_state(
+    sh: dict | None,
+    own_map: Mapping[str, str],
+    eff_pw: Mapping[str, float],
+    active_pks: Iterable[Any],
+    contended: bool = False,
+    *,
+    gpu_run: Iterable[str] | None = None,
+    gpu_wait: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """基于 worker 公平份额 share 计算竞争期用量 puse、有效总账面 cuse_sum、竞争人数/总权重 cpeople_n/cpeople_w、顺位 ranks 与半衰期 hl_h（pool.tick 与 overview.sched_view 共用唯一实现，#1151）。
+    - 当 sh 为空（本作用域尚无有效 share）时明确返回 has_share=False（不伪造 0 用量与虚假并列 #1），同时仍按实时 gpu_run/gpu_wait 返回 contended；
+    - 对 cuse/use 中非有限或负数值严格清洗，并将受污染人员标记至 corrupt_pks（禁止其以默认 0 用量获得虚假第 1 名），同时保证 cuse_sum 恒为合法有限值；
+    - 参与者集合 = 全部有效竞争期用量 puse > 0.005 的人员（含仅剩已归档项目历史账面的成员）∪（竞争态下此刻有 GPU 活跃且账面未损坏的人员）；
+    - 权重优先取 eff_pw（来自 pool_person_weights 显式配置），缺失时回退 share.person_weight，再回退 1.0。"""
+    live_contended = bool(contended)
+    if gpu_run is not None or gpu_wait is not None:
+        live_contended = live_contended or bool(contended_from({"own": dict(own_map)}, runs=set(gpu_run or ()), wait_projs=set(gpu_wait or ())))
+    if not isinstance(sh, dict) or not sh:
+        return {
+            "has_share": False, "puse": {}, "ranks": {}, "crank_n": 0,
+            "cpeople_n": 0, "cpeople_w": 0.0, "cuse_sum": 0.0, "hl_h": None, "contended": live_contended,
+            "comp_entries": {}, "corrupt_pks": set(), "sh_pw": {},
+        }
+    hl_raw = sh.get("half_life_h")
+    hl_h = float(cast(float, hl_raw)) if (_fin(hl_raw) and float(cast(float, hl_raw)) > 0) else 24.0
+    raw_c = sh.get("cuse") if isinstance(sh.get("cuse"), dict) else sh.get("use")
+    cuse_valid: dict[str, float] = {}
+    corrupt_pks: set[Any] = set()
+    if isinstance(raw_c, dict):
+        for k, v in raw_c.items():
+            ks = str(k)
+            if _fin(v) and float(cast(float, v)) >= 0:
+                cuse_valid[ks] = float(cast(float, v))
+            else:
+                corrupt_pks.add(own_map.get(ks))
+    puse_raw = person_use({"own": dict(own_map)}, cuse_valid) if cuse_valid else {}
+    puse: dict[Any, float] = {k: (round(max(0.0, float(v)), 3) if _fin(v) else 0.0) for k, v in puse_raw.items()}
+    for k, v in puse_raw.items():
+        if not _fin(v):
+            corrupt_pks.add(k)
+    sh_pw_raw = sh.get("person_weight")
+    sh_pw: dict[str, float] = {}
+    if isinstance(sh_pw_raw, dict):
+        for k, v in sh_pw_raw.items():
+            if _fin(v) and float(cast(float, v)) > 0:
+                sh_pw[str(k)] = float(cast(float, v))
+
+    def _w_of(pk: Any) -> float:
+        if pk is not None:
+            v = eff_pw.get(pk)
+            if _fin(v) and float(cast(float, v)) > 0:
+                return float(cast(float, v))
+            sv = sh_pw.get(str(pk))
+            if sv is not None:
+                return sv
+        return 1.0
+
+    eff_contended = bool(live_contended or sh.get("contended"))
+    comp_entries: dict[Any, tuple[float, float]] = {}
+    for pk, pv in puse.items():
+        if pk in corrupt_pks:
+            continue
+        if pv > 0.005:
+            comp_entries[pk] = (pv, _w_of(pk))
+    if eff_contended:
+        for pk in active_pks:
+            if pk in corrupt_pks or pk in comp_entries:
+                continue
+            comp_entries[pk] = (puse.get(pk, 0.0), _w_of(pk))
+    ranks = fair_ranks(comp_entries)
+    crank_n = len(comp_entries) if len(comp_entries) >= 2 else 0
+    raw_cuse_sum = sum(cuse_valid.values())
+    cuse_sum = round(raw_cuse_sum, 3) if math.isfinite(raw_cuse_sum) else 0.0
+    raw_cw = sum(w for _, w in comp_entries.values())
+    cpeople_w = round(raw_cw, 3) if math.isfinite(raw_cw) else 0.0
+    return {
+        "has_share": True,
+        "puse": puse,
+        "ranks": ranks if crank_n >= 2 else {},
+        "crank_n": crank_n,
+        "cpeople_n": len(comp_entries),
+        "cpeople_w": cpeople_w,
+        "cuse_sum": cuse_sum,
+        "hl_h": round(hl_h, 2),
+        "contended": eff_contended,
+        "comp_entries": comp_entries,
+        "corrupt_pks": corrupt_pks,
+        "sh_pw": sh_pw,
+    }
 
 
 # ---------- 探测 ----------
