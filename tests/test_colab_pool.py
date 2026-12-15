@@ -1509,3 +1509,90 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         led2 = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 3601)
         self.assertAlmostEqual(led2["by_kind"]["personal"], 10.0, places=3)
         self.assertAlmostEqual(led2["by_kind"]["external"], 0.0, places=3)
+
+    def test_r4_p1_1_target_allowed_single_implementation_across_users_and_colabpool(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        self.assertFalse(hasattr(U, "_colab_target_allowed"))
+        self.assertTrue(CLP.target_allowed("h1", {"colab:bob"}))
+        self.assertTrue(CLP.target_allowed("colab:alice", None))
+        self.assertTrue(CLP.target_allowed("colab:alice:q.txt", {"colab:alice"}))
+        self.assertFalse(CLP.target_allowed("colab:alice:q.txt", {"colab:bob"}))
+        self.assertFalse(CLP.target_allowed("colab:", {"colab:alice"}))
+        # users._clean_proj_compute、_related 与 colabpool.filter_project_snapshot_for_viewer 全部委派唯一 CLP.target_allowed
+        with mock.patch.object(CLP, "target_allowed", wraps=CLP.target_allowed) as m_ta:
+            cleaned = U._clean_proj_compute(
+                {"id": "proj-b", "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice"}],
+                 "compute": {"colab_pools": ["colab:alice", "colab:bob"], "configured": ["colab:alice", "h1"]}},
+                my_colab_pools={"colab:bob"},
+            )
+            self.assertEqual(cleaned["lanes"], [])
+            self.assertEqual(cleaned["compute"]["colab_pools"], ["colab:bob"])
+            self.assertFalse(U._related({"kind": "queue_edit", "host": "colab:alice", "project": "proj-b"},
+                                        U.Access({"proj-b"}, set(), set()), my_colab_pools={"colab:bob"}))
+            filt = CLP.filter_project_snapshot_for_viewer(
+                {"id": "proj-b", "hosts": [{"id": "colab:alice"}], "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice"}], "jobs": []},
+                bob,
+            )
+            self.assertEqual(filt["hosts"], [])
+            self.assertEqual(filt["lanes"], [])
+            self.assertGreaterEqual(m_ta.call_count, 5)
+
+    def test_r4_p1_2_direct_ephemeral_stop_converges_running_attempt_and_active_lease(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-dir", instance_id="inst-d1", t=T0)
+        EP.push({
+            "host_id": "vm-dir", "instance_id": "inst-d1", "project": "proj-a",
+            "colab_pool": "colab:alice", "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        # 不经过 queue kill，直接经 EP.request_stop + closing=True, released=True 下线并 cleanup
+        EP.request_stop("vm-dir", who="alice", t=T0 + 5)
+        EP.push({
+            "host_id": "vm-dir", "instance_id": "inst-d1", "project": "proj-a",
+            "colab_pool": "colab:alice", "closing": True, "released": True,
+            "jobs": [{"id": "j1", "status": "failed", "rc": 143, "start_ts": T0, "end_ts": T0 + 10}],
+        }, who="alice", who_role="user", t=T0 + 10)
+        EP.cleanup("vm-dir", who="alice", who_role="user", owned_projects={"proj-a"}, t=T0 + 12)
+        p_after = CLP.get_pool("colab:alice")
+        self.assertEqual(p_after["active_leases"], 0)
+        self.assertEqual(p_after["job_counts"]["running"], 0)
+        self.assertEqual(p_after["job_counts"]["failed"], 1)
+        self.assertNotIn("vm-dir", CLP.active_pool_hosts_map(t=T0 + 13))
+        # 默认并发上限 1 槽位已立即释放，j2 可无阻启动
+        att2 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-dir2", instance_id="inst-d2", t=T0 + 15)
+        self.assertTrue(att2["attempt_id"])
+
+    def test_r4_p2_1_mixed_lane_partial_strip_recomputes_lane_counts(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-mix", instance_id="inst-mx1", t=T0)
+        # 同一物理临时机混合车道同时含池物化任务 j1 与普通任务 normal_j
+        EP.push({
+            "host_id": "vm-mix", "instance_id": "inst-mx1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [
+                {"id": "j1", "status": "running", "start_ts": T0},
+                {"id": "normal_j", "status": "running", "start_ts": T0 + 1},
+            ],
+        }, who="alice", who_role="user", t=T0 + 2)
+        eph_h = {"id": "vm-mix", "label": "VM-Mix", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-mx1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-mix", "host": "vm-mix", "root": "ephemeral/vm-mix", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap = CL.build(cfg, {"vm-mix": EP.as_probe("vm-mix", T0 + 3)}, PJ.out_dir("proj-a"), t=T0 + 3)
+        by_lid = {ln["id"]: ln for ln in snap["lanes"]}
+        self.assertEqual(set(by_lid), {"colab:alice:q.txt", "ephemeral:vm-mix"})
+        # 混合车道裁剪 j1 后，物理车道计数精确重算为 total=1, unfinished=1，全项目任务不重复计数
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["total"], 1)
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["unfinished"], 1)
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["done"], 0)
+        self.assertEqual(by_lid["colab:alice:q.txt"]["total"], 1)
+        self.assertEqual(sum(ln["total"] for ln in snap["lanes"]), 2)
+        self.assertEqual(len(snap["jobs"]), 2)

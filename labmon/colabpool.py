@@ -147,6 +147,19 @@ def split_colab_target(raw: object) -> tuple[str, str | None]:
     return pool_id, jobs_part
 
 
+def target_allowed(val: object, allowed_pools: set[str] | frozenset[str] | None) -> bool:
+    """判断任意主机/车道/池标识是否允许在 allowed_pools 集合内访问（唯一实现，供 users 与 colabpool 共用，R4 P1-1）：
+    - allowed_pools is None 或目标非 colab: 入口 → 放行；
+    - colab: 入口统一经 split_colab_target 解析出 pool_id 并核对是否在 allowed_pools 中。"""
+    if allowed_pools is None or not isinstance(val, str) or not val or not is_colab_pool_entry(val):
+        return True
+    try:
+        cp_id, _jobs = split_colab_target(val)
+    except ColabPoolError:
+        return False
+    return cp_id in allowed_pools
+
+
 def _actor_name(who: Actor | str | None) -> str | None:
     if who is None:
         return None
@@ -2183,7 +2196,7 @@ def confirm_instance_stopped(
     *,
     t: float | None = None,
 ) -> int:
-    """实例终态/关闭确认回调：将匹配 (host_id, instance_id) 的 stopping 尝试与 releasing 租约收敛至终态（P1-06）。"""
+    """实例终态/关闭确认回调：将匹配 (host_id, instance_id) 的 stopping/running 尝试与 releasing/active 租约收敛至终态（P1-06/R4 P1-2）。"""
     if not host_id or not LS.primary():
         return 0
     now = util.now() if t is None else float(t)
@@ -2192,7 +2205,7 @@ def confirm_instance_stopped(
         if conn is None:
             return 0
         a_rows = conn.execute(
-            "SELECT attempt_id, instance_id FROM colab_attempts WHERE host_id = ? AND status = 'stopping'",
+            "SELECT attempt_id, instance_id FROM colab_attempts WHERE host_id = ? AND status IN ('stopping', 'running')",
             (host_id,),
         ).fetchall()
     matched_aids: list[str] = []
@@ -2204,19 +2217,19 @@ def confirm_instance_stopped(
         res = record_attempt_finish(aid, status="killed", rc=143, t=now)
         if not res.get("already_finished"):
             finished += 1
-    # 同时释放该实例下已确认下线的空转/releasing 租约
+    # 同时释放该实例下已确认下线的空转/active/releasing 租约，杜绝不经 queue kill 直接停机导致的永久卡槽
     with DB.colab_write_tx("收敛已下线实例的 Colab 池租约") as conn:
         if instance_id:
             cur = conn.execute(
                 "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
                 "WHERE host_id = ? AND (instance_id IS NULL OR instance_id = ?) "
-                "AND state = 'releasing'",
+                "AND state IN ('releasing', 'active')",
                 (now, host_id, instance_id),
             )
         else:
             cur = conn.execute(
                 "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
-                "WHERE host_id = ? AND state = 'releasing'",
+                "WHERE host_id = ? AND state IN ('releasing', 'active')",
                 (now, host_id),
             )
         if cur.rowcount > 0:
@@ -3643,7 +3656,20 @@ def strip_materialized_lanes(
     }
     if dropped_keys or drop_lids:
         snap["jobs"] = kept_jobs
-        snap["lanes"] = [ln for ln in (snap.get("lanes") or ()) if str(ln.get("id") or "") not in drop_lids]
+        kept_lanes = [ln for ln in (snap.get("lanes") or ()) if str(ln.get("id") or "") not in drop_lids]
+        snap["lanes"] = kept_lanes
+        # 混合车道仅裁剪掉部分物化任务时，复用 collect.summarize_lane_jobs 唯一实现同步重算保留车道的聚合计数（R4 P2-1）
+        partial_lids = {lid for lid, cnt in lane_dropped.items() if cnt > 0 and lid not in drop_lids}
+        if partial_lids:
+            from . import collect as CL
+            jobs_by_lane: dict[str, list[dict[str, Any]]] = {}
+            for j in kept_jobs:
+                jlid = str(j.get("lane") or "") if isinstance(j, Mapping) else ""
+                if jlid in partial_lids:
+                    jobs_by_lane.setdefault(jlid, []).append(j)
+            for ln in kept_lanes:
+                if isinstance(ln, dict) and str(ln.get("id") or "") in partial_lids:
+                    CL.summarize_lane_jobs(ln, jobs_by_lane.get(str(ln["id"]), ()))
         if running_keys is not None:
             running_keys.difference_update(
                 {k for k in running_keys if k in dropped_keys or k.split("/", 1)[0] in drop_lids}
@@ -3943,16 +3969,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     allowed = user_pool_ids(viewer)
     out = dict(snap)
 
-    def _target_allowed(val: object) -> bool:
-        if not isinstance(val, str) or not val or not is_colab_pool_entry(val):
-            return True
-        try:
-            cp, _jobs = split_colab_target(val)
-        except ColabPoolError:
-            return False
-        return cp in allowed
-
-    # 1. 过滤 hosts（含虚拟池主机及绑定了未授权池的物理临时主机）
+    # 1. 过滤 hosts（含虚拟池主机及绑定了未授权池的物理临时主机；复用唯一 target_allowed，R4 P1-1）
     from . import caps as CP
     kept_hosts: list[dict[str, Any]] = []
     hidden_hids: set[str] = set()
@@ -3962,8 +3979,8 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         hid = str(h.get("id") or "")
         cp = h.get("colab_pool")
         if (
-            not _target_allowed(hid)
-            or (isinstance(cp, str) and cp and not _target_allowed(cp))
+            not target_allowed(hid, allowed)
+            or (isinstance(cp, str) and cp and not target_allowed(cp, allowed))
             or (not cp and CP.caps_of_entry(h).tenancy == "colab_pool")
         ):
             hidden_hids.add(hid)
@@ -3979,7 +3996,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             continue
         lh = str(ln.get("host") or "")
         sh = ln.get("shared")
-        if lh in hidden_hids or not _target_allowed(lh) or (isinstance(sh, str) and is_colab_pool_entry(sh) and not _target_allowed(sh)):
+        if lh in hidden_hids or not target_allowed(lh, allowed) or (isinstance(sh, str) and is_colab_pool_entry(sh) and not target_allowed(sh, allowed)):
             hidden_lids.add(str(ln.get("id") or ""))
             continue
         kept_lanes.append(dict(ln))
@@ -3991,7 +4008,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             continue
         jl = str(j.get("lane") or "")
         jh = str(j.get("host") or "")
-        if jl in hidden_lids or jh in hidden_hids or not _target_allowed(jh) or not _target_allowed(jl):
+        if jl in hidden_lids or jh in hidden_hids or not target_allowed(jh, allowed) or not target_allowed(jl, allowed):
             continue
         kept_jobs.append(dict(j))
     out["jobs"] = kept_jobs
@@ -4061,22 +4078,22 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
 
     # 4. 过滤 stale
     if isinstance(snap.get("stale"), list):
-        out["stale"] = [s for s in snap["stale"] if str(s) not in hidden_hids and _target_allowed(s)]
+        out["stale"] = [s for s in snap["stale"] if str(s) not in hidden_hids and target_allowed(s, allowed)]
 
     # 5. 过滤 compute 中的未授权 colab:<owner>（并补齐重建的池）
     comp = snap.get("compute")
     if isinstance(comp, Mapping):
         c2 = dict(comp)
         if isinstance(c2.get("configured"), list):
-            c2["configured"] = [x for x in c2["configured"] if _target_allowed(x)]
+            c2["configured"] = [x for x in c2["configured"] if target_allowed(x, allowed)]
         if isinstance(c2.get("effective"), list):
-            c2["effective"] = [x for x in c2["effective"] if _target_allowed(x)]
+            c2["effective"] = [x for x in c2["effective"] if target_allowed(x, allowed)]
         if isinstance(c2.get("stale"), list):
-            c2["stale"] = [x for x in c2["stale"] if str(x) not in hidden_hids and _target_allowed(x)]
+            c2["stale"] = [x for x in c2["stale"] if str(x) not in hidden_hids and target_allowed(x, allowed)]
         if isinstance(c2.get("colab_pools"), list):
-            c2["colab_pools"] = [x for x in c2["colab_pools"] if _target_allowed(x)]
+            c2["colab_pools"] = [x for x in c2["colab_pools"] if target_allowed(x, allowed)]
         if isinstance(c2.get("options"), list):
-            c2["options"] = [o for o in c2["options"] if not isinstance(o, Mapping) or _target_allowed(o.get("id"))]
+            c2["options"] = [o for o in c2["options"] if not isinstance(o, Mapping) or target_allowed(o.get("id"), allowed)]
         if added_pool_data:
             cur_cp = list(c2.get("colab_pools") or [])
             for ln in kept_lanes:
@@ -4109,10 +4126,10 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         if isinstance(cb_pools, list):
             vis_pools = [
                 _sanitize_budget_pool(p) for p in cb_pools
-                if isinstance(p, Mapping) and _target_allowed(p.get("pool_id"))
+                if isinstance(p, Mapping) and target_allowed(p.get("pool_id"), allowed)
             ]
             return EP.summarize_colab_budget_pools(vis_pools)
-        if raw_cb.get("pool_id") and not _target_allowed(raw_cb.get("pool_id")):
+        if raw_cb.get("pool_id") and not target_allowed(raw_cb.get("pool_id"), allowed):
             return None
         return _sanitize_budget_pool(raw_cb)
 
@@ -4132,11 +4149,11 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             ah = str(al.get("host") or "")
             alane = str(al.get("lane") or "")
             apool = str(al.get("pool_id") or "")
-            if ah and (ah in hidden_hids or not _target_allowed(ah)):
+            if ah and (ah in hidden_hids or not target_allowed(ah, allowed)):
                 return False
-            if alane and (alane in hidden_lids or not _target_allowed(alane)):
+            if alane and (alane in hidden_lids or not target_allowed(alane, allowed)):
                 return False
-            if apool and not _target_allowed(apool):
+            if apool and not target_allowed(apool, allowed):
                 return False
             akey = str(al.get("key") or "")
             if akey:
@@ -4160,7 +4177,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     if isinstance(snap.get("events"), list):
         out["events"] = [
             ev for ev in snap["events"]
-            if not isinstance(ev, Mapping) or (str(ev.get("host") or "") not in hidden_hids and _target_allowed(ev.get("host")))
+            if not isinstance(ev, Mapping) or (str(ev.get("host") or "") not in hidden_hids and target_allowed(ev.get("host"), allowed))
         ]
 
     # 8. 若有池被隐藏或补建，重算 summary 及派生项目状态（groups、no_work_since、跑空告警、all_done_ts，R1 P2-1）

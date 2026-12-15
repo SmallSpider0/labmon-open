@@ -1729,6 +1729,64 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
                                 else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
 
 
+def summarize_lane_jobs(
+    lane: dict[str, Any],
+    jobs: Sequence[Mapping[str, Any]],
+    *,
+    ngpu_by_idx: Sequence[int | None] | None = None,
+    plans: Mapping[str, Any] | None = None,
+) -> int:
+    """按车道内当前任务列表重算车道聚合计数与 ETA 字段（唯一实现，供 _lane 与 strip_materialized_lanes 共用，R4 P2-1）。"""
+    unfinished = sum(j.get("status") in ("running", "queued") for j in jobs)
+    running_n = sum(j.get("status") == "running" for j in jobs)
+    if ngpu_by_idx is not None:
+        pl_map = plans or {}
+        # 未完成里不用卡的（#73、#312）：占位任务（hold）、清单行声明不用卡（ngpu == 0，复用 worker.queue.hints），
+        # 或 worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的）。
+        # 其余（清单未声明不用卡且推演里没有的：排不上、不归 worker 管、worker 不在）照旧当要卡；gpu_idle 只数要卡的
+        no_gpu = sum(
+            j.get("status") in ("running", "queued") and (
+                bool(j.get("hold")) or ng == 0 or (pl_map.get(str(j.get("id") or "")) or {}).get("gpus") == []
+            )
+            for j, ng in zip(jobs, ngpu_by_idx)
+        )
+    else:
+        no_gpu = sum(
+            j.get("status") in ("running", "queued") and (
+                bool(j.get("hold")) or j.get("gpu_n") == 0 or j.get("gpus") == []
+            )
+            for j in jobs
+        )
+    ends = [j.get("eta_ts") for j in jobs if j.get("status") in ("running", "queued")]
+    lane["holding"] = any((bool(j.get("hold")) or j.get("suspended")) and j.get("status") == "running" for j in jobs)
+    lane["has_hold"] = any(bool(j.get("hold")) and j.get("status") in ("running", "queued") for j in jobs)
+    lane["overrun"] = any(j.get("overrun_min") for j in jobs)     # 当前任务已超估时：本车道完成时间偏早
+    # 临时主机还在准备（provisioning/staging/grace，#576）：这条车道的完成时刻未知，项目级“全部完成”也跟着未知
+    lane["prep"] = any(j.get("status") == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
+    lane.update(
+        total=len(jobs),
+        done=sum(j.get("status") == "done" for j in jobs),
+        failed=sum(j.get("status") == "failed" for j in jobs),
+        unfinished=unfinished,
+        no_gpu=no_gpu,
+        eta_ts=max(cast(list[float], ends)) if unfinished and None not in ends and not lane.get("paused") else None,   # 有推演不出的（stuck）就不写
+    )
+    if "running_n" in lane:
+        lane["running_n"] = running_n
+    if "running" in lane and isinstance(lane["running"], int):
+        lane["running"] = running_n
+    if "queued" in lane and isinstance(lane["queued"], int):
+        lane["queued"] = sum(j.get("status") == "queued" for j in jobs)
+    if lane.get("paused") or not unfinished:
+        lane.pop("eta_reasons", None)
+    eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
+    if eh is not None:
+        lane["eta_hi"] = eh
+    else:
+        lane.pop("eta_hi", None)
+    return unfinished
+
+
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
     """一条队列：按它的类型解析成车道与任务（QUEUE_PARSERS），各任务的归组与时间（_job_times），车道的汇总（总数、完成、未完成、预计完成）；
     已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定或外租到期截止挡住不会再放（host_cut）、归还后还有任务没跑完的告警。"""
@@ -1795,29 +1853,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
-    unfinished = sum(j["status"] in ("running", "queued") for j in jobs)
-    # 未完成里不用卡的（#73、#312）：占位任务（hold）、清单行声明不用卡（ngpu == 0，复用 worker.queue.hints），
-    # 或 worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的）。
-    # 其余（清单未声明不用卡且推演里没有的：排不上、不归 worker 管、worker 不在）照旧当要卡；gpu_idle 只数要卡的
-    no_gpu = sum(j["status"] in ("running", "queued") and (
-        j["hold"] or ng == 0 or (plans.get(j["id"]) or {}).get("gpus") == []
-    ) for j, ng in zip(jobs, ngpu_by_idx))
-    ends = [j.get("eta_ts") for j in jobs if j["status"] in ("running", "queued")]
-    lane["holding"] = any((j["hold"] or j.get("suspended")) and j["status"] == "running" for j in jobs)
-    lane["has_hold"] = any(j["hold"] and j["status"] in ("running", "queued") for j in jobs)
-    lane["overrun"] = any(j.get("overrun_min") for j in jobs)     # 当前任务已超估时：本车道完成时间偏早
-    # 临时主机还在准备（provisioning/staging/grace，#576）：这条车道的完成时刻未知，项目级“全部完成”也跟着未知
-    lane["prep"] = any(j["status"] == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
-    lane.update(total=len(jobs), done=sum(j["status"] == "done" for j in jobs),
-                failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
-                eta_ts=max(cast(list[float], ends)) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
-    if lane.get("paused") or not unfinished:
-        lane.pop("eta_reasons", None)
-    eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
-    if eh is not None:
-        lane["eta_hi"] = eh
-    else:
-        lane.pop("eta_hi", None)
+    unfinished = summarize_lane_jobs(lane, jobs, ngpu_by_idx=ngpu_by_idx, plans=plans)
     snap["lanes"].append(lane)
     if returned:
         if unfinished:

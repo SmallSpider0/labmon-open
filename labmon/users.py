@@ -1624,27 +1624,15 @@ def _event_hosts(e: dict) -> set[str]:
     return {str(h) for h in (e.get("host"), *(e.get("hosts") or [])) if h}
 
 
-def _colab_target_allowed(val: object, mcp: set[str]) -> bool:
-    """判断任意主机/池标识是否属于当前查看者实时有权访问的 Colab 池集合（R1 P1-1）。"""
-    from . import colabpool as CLP
-    if not isinstance(val, str) or not val or not CLP.is_colab_pool_entry(val):
-        return True
-    try:
-        cp_id, _jobs = CLP.split_colab_target(val)
-    except CLP.ColabPoolError:
-        return False
-    return cp_id in mcp
-
-
 def _host_colab_pool_allowed(h: Mapping[str, Any], mcp: set[str], *, hc: CP.HostCaps | None = None) -> bool:
-    """判断物理/虚拟主机条目是否允许当前查看者看见（携带 colab_pool 或 tenancy='colab_pool' 须实时命中 mcp，R1 P1-1）。"""
+    """判断物理/虚拟主机条目是否允许当前查看者看见（携带 colab_pool 或 tenancy='colab_pool' 须实时命中 mcp，复用 CLP.target_allowed，R1 P1-1/R4 P1-1）。"""
     from . import colabpool as CLP
     cp = h.get("colab_pool")
     hid = str(h.get("id") or "")
     if isinstance(cp, str) and cp.strip():
-        return CLP.is_colab_pool_id(cp) and CLP.canonical_pool_id(cp) in mcp
+        return CLP.is_colab_pool_id(cp) and CLP.target_allowed(cp, mcp)
     if CLP.is_colab_pool_entry(hid):
-        return CLP.is_colab_pool_id(hid) and CLP.canonical_pool_id(hid) in mcp
+        return CLP.is_colab_pool_id(hid) and CLP.target_allowed(hid, mcp)
     caps = hc if hc is not None else CP.caps_of_entry(h)
     if caps.tenancy == "colab_pool":
         return False
@@ -1659,8 +1647,10 @@ def _related(e: dict, acc: Access, *, my_colab_pools: set[str] | None = None) ->
     hs = _event_hosts(e)
     if not acc.hidden.isdisjoint(hs):
         return False
-    if my_colab_pools is not None and any(not _colab_target_allowed(h, my_colab_pools) for h in hs):
-        return False
+    if my_colab_pools is not None:
+        from . import colabpool as CLP
+        if any(not CLP.target_allowed(h, my_colab_pools) for h in hs):
+            return False
     if e.get("kind") == "pool":
         return e.get("project") in acc.projects
     ps = _event_projects(e)
@@ -1732,8 +1722,10 @@ def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools
         ehs = _event_hosts(e)
         if not hidden.isdisjoint(ehs):
             return False
-        if my_colab_pools is not None and any(not _colab_target_allowed(h, my_colab_pools) for h in ehs):
-            return False
+        if my_colab_pools is not None:
+            from . import colabpool as CLP
+            if any(not CLP.target_allowed(h, my_colab_pools) for h in ehs):
+                return False
         if k in _ADMIN_HOST_OPS_KINDS or cat_of(k) in _ADMIN_OPS_CATS or str(k or "").startswith("fleet_"):
             return True
         if k == "pool":
@@ -3042,15 +3034,6 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     blocked = acc.hidden if acc is not None else hidden
     mcp = my_colab_pools
 
-    def _cp_ok(val: object) -> bool:
-        if mcp is None or not isinstance(val, str) or not val or not CLP.is_colab_pool_entry(val):
-            return True
-        try:
-            cp, _jobs = CLP.split_colab_target(val)
-        except CLP.ColabPoolError:
-            return False
-        return cp in mcp
-
     if blocked or mcp is not None:
         p = dict(p)
         for key in ("lanes", "quiet"):
@@ -3059,9 +3042,9 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                     ln for ln in p[key]
                     if not isinstance(ln, dict) or (
                         (not blocked or str(ln.get("host")) not in blocked)
-                        and _cp_ok(ln.get("host"))
-                        and _cp_ok(ln.get("shared"))
-                        and _cp_ok(ln.get("id"))
+                        and CLP.target_allowed(ln.get("host"), mcp)
+                        and CLP.target_allowed(ln.get("shared"), mcp)
+                        and CLP.target_allowed(ln.get("id"), mcp)
                     )
                 ]
     c = p.get("compute")
@@ -3075,10 +3058,10 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                     c[k] = [x for x in c[k] if str(x) not in blocked]
         if mcp is not None:
             if isinstance(c.get("colab_pools"), list):
-                c["colab_pools"] = [x for x in c["colab_pools"] if _cp_ok(str(x))]
+                c["colab_pools"] = [x for x in c["colab_pools"] if CLP.target_allowed(str(x), mcp)]
             for k in ("configured", "stale", "effective"):
                 if isinstance(c.get(k), list):
-                    c[k] = [x for x in c[k] if _cp_ok(str(x))]
+                    c[k] = [x for x in c[k] if CLP.target_allowed(str(x), mcp)]
     if acc is None:
         return {**p, "compute": c}
     mp = my_pools or set()
@@ -3466,8 +3449,10 @@ def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str], 
     for w in wake or []:
         if not isinstance(w, dict):
             continue
-        if w.get("host") and (str(w["host"]) in hidden or (my_colab_pools is not None and not _colab_target_allowed(str(w["host"]), my_colab_pools))):
-            continue
+        if w.get("host"):
+            from . import colabpool as CLP
+            if str(w["host"]) in hidden or not CLP.target_allowed(str(w["host"]), my_colab_pools):
+                continue
         job = w.get("job")
         if isinstance(job, (list, tuple)) and job and job[0] and job[0] not in adm_projs:
             continue
