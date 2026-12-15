@@ -833,6 +833,7 @@ module.exports = function register(ctx) {
   });
 
   registerHostSharing(ctx, makeHostSharingSetup(ctx));
+  registerRenewAlertTier(ctx);
 
   ta("overview", "#780 统一主机抽屉交互、可点击面包屑、抽屉功能补强与 Colab 选项卡主次重构", async () => {
     const S = JSON.parse(JSON.stringify(OV));
@@ -1297,5 +1298,189 @@ function registerHostSharing(ctx, setup) {
     await run(F, 'userPickerAct("reload", "users")');
     await new Promise(r => setTimeout(r, 15));
     ok(failCandHits === 2, "用户点击重试按钮应触发第 2 次请求，实际：" + failCandHits);
+  });
+}
+
+function registerRenewAlertTier(ctx) {
+  const {ok, t, clean, has, OV, OVU, ADMIN_ME, USER_ME, accCtx, NOW, H, run, drw, page} = ctx;
+
+  t("overview", "#1152 优雅续租提示双视角分层降噪：普通用户池机静默 + 本人外租/自管机保留提醒", () => {
+    const end = NOW + 5 * H;
+    const mkHost = (id, label, extra = {}) => ({
+      id, label, worker_up: true, lease_end: end,
+      status: {info: {gpus: [{i: 0, uuid: "g0", used: 0, total: 16384, util: 0}], mem: {used: 2, anon: 1, limit: 32}}, running: [], waiting: [], overrides: []},
+      ...extra,
+    });
+    const S = JSON.parse(JSON.stringify(OVU));
+    S.projects = [S.projects[0]];
+    S.projects[0].alerts = 0; S.projects[0].alert_msgs = [];
+    S.disk = {df: {total: 100, free: 80}, alerts: []};
+    S.fleet = null;
+    S.hosts = [
+      mkHost("pool-dl", "池控流机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}, renew: {stage: "deadline", mode: "deadline", state: "waiting", auto: true, deadline: end - 7200, end, why: "软截止控流"}}),
+      mkHost("pool-dr", "池排空机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}, renew: {stage: "draining", mode: "drain", state: "waiting", auto: true, deadline: end - 7200, end, why: "排空中"}}),
+      mkHost("pool-gs", "池优雅停机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}, renew: {stage: "grace_stop", mode: "drain", state: "waiting", auto: true, why: "优雅停等待中"}}),
+      mkHost("pool-rd", "池已排空机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}, renew: {stage: "ready", state: "ready", auto: true, why: "已排空"}}),
+      mkHost("pool-rn", "池续租中机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}, renew: {stage: "renewing", state: "waiting", auto: true, why: "自动续租中"}}),
+      mkHost("pool-soon", "池临期机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub"}}),
+    ];
+    const UME = {...USER_ME, name: "amy", own: ["proj-a"], hosts: [], pools: ["pool:p1"]};
+    const CU = accCtx(S, UME, "#/");
+    const hHome = page(CU, "#/");
+    clean(hHome, "#1152 普通用户池机优雅续租总览");
+    for (const h of S.hosts) {
+      ok(run(CU, `alertsOf(D.hosts.find(x => x.id === "${h.id}")).length`) === 0, `普通用户池机 ${h.id} 不应进 alertsOf 红警`);
+    }
+    ok(run(CU, "homeKpiAlertData(true).na") === 0, "普通用户仅有池机优雅续租时「我的告警」计数必须为 0");
+    ok(!hHome.includes("请到平台手动续租（未配置组内服务器管理）"), "普通用户绝不能出现未配置组内服务器管理错拼文案");
+    ok(!hHome.includes('id="home-alerts"'), "普通用户无真实告警时总览不渲染红色告警栏");
+    ok(run(CU, 'hostDot(D.hosts.find(x => x.id === "pool-dl"))') === "var(--ok)", "池机软截止控流不应把普通用户主机点拉黄");
+    ok(run(CU, 'hostDot(D.hosts.find(x => x.id === "pool-rd"))') === "var(--ok)", "池机 ready 不应把普通用户主机点拉黄");
+    ok(run(CU, 'hostDot(D.hosts.find(x => x.id === "pool-soon"))') === "var(--ok)", "池机临期不应把普通用户主机点拉黄");
+    has(run(CU, 'renewChip(D.hosts.find(x => x.id === "pool-dl"))'), "软截止控流", "主机卡仍保留温和 renewChip");
+    has(run(CU, 'renewChip(D.hosts.find(x => x.id === "pool-dr"))'), "排空中等待在跑完", "主机卡仍保留排空温和徽章");
+
+    // 本人自管外租机与本人自管非池 SCM 机保留提醒，且不误导去点管理员按钮或暴露 fops
+    const S2 = JSON.parse(JSON.stringify(S));
+    S2.hosts.push(
+      mkHost("own-ext", "我的外租机", {standalone: true, host_kind: "personal", owner: "amy", platform_kind: "other"}),
+      mkHost("own-scm", "我的自管机", {host_kind: "member", owner: "amy", platform: {pool: "priv"}}),
+      mkHost("own-scm-rd", "我的可续机", {host_kind: "member", owner: "amy", platform: {pool: "priv"}, renew: {state: "ready", why: "都跑完了"}}),
+    );
+    const CU2 = accCtx(S2, {...UME, hosts: ["own-ext", "own-scm", "own-scm-rd"]}, "#/");
+    const alExt = run(CU2, 'alertsOf(D.hosts.find(x => x.id === "own-ext")).map(a => a.msg)').join("\n");
+    has(alExt, "请在外平台手动续租或提前迁移任务", "普通用户本人外租机临期应保留外平台续租提醒");
+    const alScm = run(CU2, 'alertsOf(D.hosts.find(x => x.id === "own-scm")).map(a => a.msg)').join("\n");
+    has(alScm, "到期", "普通用户本人非池 SCM 机临期应保留提醒");
+    ok(!alScm.includes("到主机页点「预备续租」") && !alScm.includes("未配置组内服务器管理"), "普通用户无平台操作权时不应提示点预备续租：" + alScm);
+    const alScmRd = run(CU2, 'alertsOf(D.hosts.find(x => x.id === "own-scm-rd")).map(a => a.msg)').join("\n");
+    has(alScmRd, "可以续租了", "普通用户本人非池 SCM 机 ready 应保留提醒");
+    ok(!alScmRd.includes("到主机页点「续租」") && !alScmRd.includes("未配置组内服务器管理"), "普通用户无平台操作权时不应提示到主机页点续租：" + alScmRd);
+  });
+
+  t("overview", "#1152 管理员自动续租分层降噪与组内服务器 fleetAlerts/fDot 同口径", () => {
+    const end = NOW + 5 * H;
+    const S = JSON.parse(JSON.stringify(OV));
+    S.projects = [S.projects[0]];
+    S.projects[0].alerts = 0; S.projects[0].alert_msgs = [];
+    S.disk = {df: {total: 100, free: 80}, alerts: []};
+    S.fleet.ops.platform.issues = [];
+    S.fleet.quota.public = 1; S.fleet.quota.public_max = 4;
+    const baseH = JSON.parse(JSON.stringify(S.hosts[0]));
+    const mkHost = (id, label, extra = {}) => ({
+      ...JSON.parse(JSON.stringify(baseH)),
+      id, label, worker_up: true, lease_end: end, error: null, status_error: null,
+      health: {state: "up"}, borrow: null, renew: null,
+      status: {...baseH.status, running: [], waiting: [], overrides: [], throttle: null, kafight: null, keepalive: {}},
+      ...extra,
+    });
+    const mkSrv = (id, holder, extra = {}) => ({
+      id, holder, pool: "pool-public", public: true, state: "keepalive", down: null, error: null,
+      lease_end: end, guard: {on: true, status: "ok"}, sample: null, ...extra,
+    });
+    S.hosts = [
+      mkHost("h-auto-ok", "池自动正常", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public"}, renew: {stage: "ready", state: "ready", auto: true, why: "已排空"}}),
+      mkHost("h-auto-dl", "池控流正常", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public"}, renew: {stage: "deadline", mode: "deadline", state: "waiting", auto: true, why: "软截止控流"}}),
+      mkHost("h-manual", "未开自动机", {pool_id: null, platform: {pool: "pool-private"}}),
+      mkHost("h-skip", "本期不续机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public"}}),
+      mkHost("h-blk", "自动受阻机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public"}}),
+      mkHost("h-held", "待放行机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public"}, renew: {state: "held", why: "有 1 格不可自愈本地文件"}}),
+      mkHost("h-other", "外租机", {standalone: true, platform: null, platform_kind: "other"}),
+      mkHost("gpu-pool-1", "异ID升格机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pool-public", fleet_id: "srv-alias"}}),
+    ];
+    S.fleet.mine = [
+      mkSrv("h-manual", "ME", {mine: true, pool: "pool-private", public: false}),
+    ];
+    S.fleet.servers = [
+      mkSrv("h-auto-ok", "POOL1", {promoted: true, host_id: "h-auto-ok", manage: {hosted: true}}),
+      mkSrv("h-auto-dl", "POOL2", {promoted: true, host_id: "h-auto-dl", manage: {hosted: true}}),
+      mkSrv("h-skip", "POOL3", {promoted: true, host_id: "h-skip", manage: {hosted: true}}),
+      mkSrv("h-blk", "POOL4", {promoted: true, host_id: "h-blk", manage: {hosted: true}}),
+      mkSrv("h-held", "POOL5", {promoted: true, host_id: "h-held", manage: {hosted: true}}),
+      mkSrv("srv-alias", "POOL6", {promoted: true, host_id: "gpu-pool-1", manage: {hosted: true}}),
+      mkSrv("srv-fleet-auto", "USER1"),
+      mkSrv("srv-fleet-blk", "USER2"),
+      mkSrv("srv-fleet-manual", "USER3"),
+      mkSrv("srv-fleet-skip", "USER4"),
+    ];
+    S.fleet.ops.auto_renew = {
+      enabled: false, pool_enabled: true, window_h: 24, drain_h: 2,
+      force_warn_min: 60, grace_stop_min: 40, force_renew_min: 30, ignore_mine_lw: false,
+      enabled_by_id: {
+        "h-auto-ok": true, "h-auto-dl": true, "h-manual": false, "h-skip": true,
+        "h-blk": true, "h-held": true, "srv-alias": true,
+        "srv-fleet-auto": true, "srv-fleet-blk": true, "srv-fleet-manual": false, "srv-fleet-skip": true,
+      },
+      skip: {
+        "h-skip": {lease_end: end, by: "boss"},
+        "srv-fleet-skip": {lease_end: end, by: "boss"},
+      },
+      blocked: {
+        "h-blk": "本地盘写入 3.2 GiB",
+        "srv-fleet-blk": "平台未登录",
+      },
+      tried: {}, grace_stop: {},
+    };
+    const CA = accCtx(S, ADMIN_ME, "#/");
+    // 1. 已开自动续租且无阻塞/报错/非 held：alertsOf 静默为 0，KPI 租期抽屉仍展示温和进度徽章
+    ok(run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-auto-ok")).length') === 0, "管理员自动续租正常 ready 不应进红警");
+    ok(run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-auto-dl")).length') === 0, "管理员自动续租正常 deadline 不应进红警");
+    ok(run(CA, 'alertsOf(D.hosts.find(x => x.id === "gpu-pool-1")).length') === 0, "异 ID 升格机自动续租正常不应进红警");
+    const dLease = drw(CA, "#/kpi/lease");
+    clean(dLease, "#1152 管理员租期 KPI 抽屉");
+    has(dLease, "待自动续租", "租期 KPI 抽屉应以温和徽章展示待自动续租");
+    has(dLease, "软截止控流", "租期 KPI 抽屉应以温和徽章展示软截止控流");
+    has(dLease, "待恢复放行", "租期 KPI 抽屉应展示 held 待恢复放行");
+    // 2. 真需人工介入场景全部保留进红警并写清原因
+    const alManual = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-manual")).map(a => a.msg)').join("\n");
+    has(alManual, "到主机页点「预备续租」", "未开自动续租临期应进红警");
+    const alSkip = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-skip")).map(a => a.msg)').join("\n");
+    has(alSkip, "本期不续", "设了本期不续临期应进红警并标明原因");
+    const alBlk = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-blk")).map(a => a.msg)').join("\n");
+    has(alBlk, "本地盘写入 3.2 GiB", "自动续租受阻应进红警并写清阻塞原因");
+    const alHeld = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-held")).map(a => a.msg)').join("\n");
+    has(alHeld, "恢复放行", "held 待放行应进红警并提示点击恢复放行");
+    const alOther = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-other")).map(a => a.msg)').join("\n");
+    has(alOther, "请在外平台手动续租或提前迁移任务", "外租机临期应保留提醒");
+    // 旧快照（缺 enabled_by_id 且 enabled=true）也不得把外租机误判为自动续租
+    ok(run(CA, `(() => { const ar = D.fleet.ops.auto_renew, oldMap = ar.enabled_by_id, oldEn = ar.enabled;
+      delete ar.enabled_by_id; ar.enabled = true;
+      const r = alertsOf(D.hosts.find(x => x.id === "h-other")).map(a => a.msg).join("\\n");
+      ar.enabled_by_id = oldMap; ar.enabled = oldEn; return r; })()`).includes("请在外平台手动续租"), "旧快照 enabled=true 绝不可将外租机静默");
+    // 3. 上次续租报错停下（异 ID 升格机 srv-alias -> gpu-pool-1）：保留进红警
+    const alOpErr = run(CA, `(() => {
+      D.fleet.ops.op = {kind: "renew", active: false, error: "克隆提交失败", ids: ["srv-alias"], steps: []};
+      const r = alertsOf(D.hosts.find(x => x.id === "gpu-pool-1")).map(a => a.msg).join("\\n");
+      D.fleet.ops.op = null; return r;
+    })()`);
+    has(alOpErr, "克隆提交失败", "异 ID 升格机续租操作报错停下应进红警");
+    // 4. 组内服务器 fleetAlerts 与 fDot 同口径：自动续租正常静默、受阻/未开/本期不续报警、首页不与升格机重复
+    const falAll = run(CA, "fleetAlerts(true, false)");
+    ok(!falAll.some(m => m.includes("srv-fleet-auto")), "已开自动续租且无阻塞的组内机不应进 fleetAlerts：" + JSON.stringify(falAll));
+    ok(!falAll.some(m => m.includes("h-auto-ok") || m.includes("h-auto-dl")), "自动续租正常的升格机不应进 fleetAlerts");
+    ok(falAll.some(m => m.includes("srv-fleet-blk") && m.includes("平台未登录")), "组内机自动续租受阻应进 fleetAlerts");
+    ok(falAll.some(m => m.includes("srv-fleet-manual") && m.includes("需在平台续租")), "组内机未开自动续租临期应进 fleetAlerts");
+    ok(falAll.some(m => m.includes("srv-fleet-skip") && m.includes("本期不续")), "组内机设了本期不续临期应进 fleetAlerts");
+    ok(run(CA, 'fDot(srvById("srv-fleet-auto"))') === "var(--ok)", "自动续租正常的组内机 fDot 应保持绿点");
+    ok(run(CA, 'fDot(srvById("srv-fleet-blk"))') === "var(--warn)", "自动续租受阻的组内机 fDot 应为黄点");
+    // 首页 homeKpiAlertData(false) 对受阻升格机 h-blk 只计 1 次（不重复）
+    const homeItems = run(CA, "homeKpiAlertData(false).items.map(x => x.html)");
+    ok(homeItems.filter(x => x.includes("自动受阻机") || x.includes("h-blk")).length === 1, "首页受阻升格机不应由 alertsOf 与 fleetAlerts 双重告警：" + JSON.stringify(homeItems));
+    // 5. 普通用户 D.fleet.scope="self" 下：名下已入池机在 fleetAlerts 中静默，未入池机临期保留提醒
+    const SSelf = JSON.parse(JSON.stringify(OVU));
+    SSelf.hosts = [
+      mkHost("u-pool-srv", "池内机", {pool_id: "p1", pool_label: "A100 池"}),
+    ];
+    SSelf.fleet = {
+      scope: "self", error: null, mine: [],
+      servers: [
+        mkSrv("u-pool-srv", "AMY", {pool_id: "p1", lease_end: end}),
+        mkSrv("u-own-srv", "AMY", {lease_end: end}),
+      ],
+    };
+    const CSelf = accCtx(SSelf, {...USER_ME, name: "amy", fleet_person: "AMY"}, "#/");
+    const falSelf = run(CSelf, "fleetAlerts(true, false)");
+    ok(!falSelf.some(m => m.includes("u-pool-srv")), "普通用户 self fleet 中已入池服务器不应弹红警：" + JSON.stringify(falSelf));
+    ok(falSelf.some(m => m.includes("u-own-srv") && m.includes("需在平台续租")), "普通用户 self fleet 中未入池服务器临期应保留提醒：" + JSON.stringify(falSelf));
   });
 }

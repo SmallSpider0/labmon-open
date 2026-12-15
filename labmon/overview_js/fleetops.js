@@ -325,11 +325,14 @@ function slotAutoRenewOn(x) {
   if (!x || typeof x !== "object") return false;
   const ar = fops().auto_renew || {}, map = ar.enabled_by_id;
   const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
+  if (x.platform_kind === "other" || h?.platform_kind === "other") return false;
   if (map && typeof map === "object") {
     if (Object.prototype.hasOwnProperty.call(map, x.id)) return map[x.id] === true;
     if (h?.id && Object.prototype.hasOwnProperty.call(map, h.id)) return map[h.id] === true;
     return false;
   }
+  const isScm = !!(x.mine || isPromotedSrv(x) || srvById(x.id) || (h?.platform && h.platform_kind !== "other") || (x.platform && x.platform_kind !== "other"));
+  if (!isScm) return false;
   if (ar.enabled) return true;
   const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
   return inPoolScm && poolAutoRenewOn(h.pool_id);

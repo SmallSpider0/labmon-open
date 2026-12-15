@@ -969,23 +969,31 @@ function isSelfLeaseHost(h) {
 // 单条带租期主机展示模型（管理员可消费 fops 运维状态，普通用户严禁读取全局 fops）
 function homeKpiLeaseRow(h, selfView) {
   const soon = leaseSoon(h.lease_end);
+  const r = h.renew && typeof h.renew === "object" ? h.renew : null;
   if (selfView) {
-    const badge = h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
-      : h.renew ? {cls: "b-mute", label: "已预备续租"}
+    const badge = r?.state === "held" ? {cls: "b-warn", label: "待恢复放行"}
+      : r?.state === "ready" ? {cls: "b-ok", label: "可续租"}
+      : r ? {cls: "b-mute", label: "已预备续租"}
       : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
       : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
     return {h, soon, autoOn: false, badge, blk: ""};
   }
-  const target = srvForHost(h) || h;
-  const sk = skipInfo(target);
-  const autoOn = !sk && slotAutoRenewOn(target);
-  const badge = sk ? {cls: "b-warn", label: "本期不续"}
-    : h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
-    : h.renew ? {cls: "b-mute", label: "已预备续租"}
+  const {sk, autoOn, blk, op, opErr} = renewAlertMeta(h);
+  const stage = typeof r?.stage === "string" && r.stage ? r.stage : "";
+  const badge = opErr ? {cls: "b-bad", label: "续租停下"}
+    : op?.active ? {cls: "b-warn", label: op.auto_mode ? "自动续租中" : "续租中"}
+    : sk ? {cls: "b-warn", label: "本期不续"}
+    : r?.state === "held" || stage === "held" ? {cls: "b-warn", label: "待恢复放行"}
+    : stage === "renewing" ? {cls: "b-warn", label: "自动续租中"}
+    : stage === "grace_stop" ? {cls: "b-warn", label: "优雅停等待中"}
+    : stage === "draining" ? {cls: "b-warn", label: "排空中"}
+    : r?.state === "ready" || stage === "ready" ? {cls: "b-ok", label: autoOn ? "待自动续租" : "可续租"}
+    : stage === "deadline" ? {cls: "b-mute", label: "软截止控流"}
+    : r ? {cls: "b-mute", label: "已预备续租"}
     : autoOn ? {cls: "b-ok", label: "自动续租"}
     : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
     : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
-  return {h, soon, autoOn, badge, blk: autoRenewBlockText(target)};
+  return {h, soon, autoOn, badge, blk};
 }
 
 // 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）

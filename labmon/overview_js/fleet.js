@@ -10,7 +10,7 @@ const fBadge = x => x.platform_fault ? hostStateBadge(x)
   : x.state ? `<span class="badge ${FSB[x.state]}">${FSN[x.state]}</span>` : `<span class="badge b-mute">还没探到</span>`;
 const fShare = x => x.sample?.share && x.state !== "down" ? `<span class="badge b-ok" ${tip("除保活外的实际占用都低于阈值：还能给别人并行用")}>可共享</span>` : "";
 const fState = x => fBadge(x) + (fShare(x) ? " " + fShare(x) : "");
-const fDot = x => x.platform_fault ? hostState(x).dot : x.platform_stopped ? "var(--muted)" : x.down ? "var(--bad)" : x.state === "unknown" || leaseSoon(x.lease_end) ? "var(--warn)" : x.state ? "var(--ok)" : "var(--muted)";
+const fDot = x => x.platform_fault ? hostState(x).dot : x.platform_stopped ? "var(--muted)" : x.down ? "var(--bad)" : x.state === "unknown" || !!fleetLeaseAlert(x) ? "var(--warn)" : x.state ? "var(--ok)" : "var(--muted)";
 // 组员名下服务器自动接入调度 / 仅监控状态与切换（#224/#236，唯一实现）
 let MAN = {busy: false, id: null, where: null, msg: null, err: null};
 const manageBadge = x => !x || x.mine || !x.manage ? ""
@@ -72,7 +72,36 @@ const diskNotifyAlerts = () => {
   if (D.disk?.error) out.push(D.disk.error);
   return out;
 };
-function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首页用，自用主机的掉线、租期那里由主机自己的告警（alertsOf）报，不重复；includeDisk=false：共享盘独立顶层入口分流（#775）
+// 组内服务器租期/续租告警同口径唯一判定（#1152）：复用 renewAlertMeta，常规自动续租与普通用户视角下的池机静默，真需人工介入才进提醒条
+function fleetLeaseAlert(x) {
+  if (!x || typeof x !== "object" || x.platform_stopped) return null;
+  const selfView = !!(LIVE && ME && !ME.admin);
+  const h = hostForSrv(x);
+  const soon = leaseSoon(x.lease_end);
+  if (selfView) {
+    if (h?.pool_id || x.pool_id) return null;
+    return soon ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租` : null;
+  }
+  const {sk, autoOn, blk, op, opErr} = renewAlertMeta(h, x);
+  if (h?.renew?.state === "held") {
+    return `${fName(x)}：续租后保持暂停放行（${h.renew.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
+  }
+  if (opErr) {
+    return `${fName(x)}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
+  }
+  if (autoOn && blk) {
+    const duePart = x.lease_end ? `${leaseText(x)}（${ts(x.lease_end)} 到期），` : "";
+    return `${fName(x)}：${duePart}${blk}`;
+  }
+  if (autoOn) return null;
+  if (soon) {
+    return sk
+      ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），已设「本期不续」，需手动续租`
+      : `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`;
+  }
+  return null;
+}
+function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首页用，自用主机与升格常驻机的租期那里由主机自己的告警（alertsOf）报，不重复；includeDisk=false：共享盘独立顶层入口分流（#775）
   const F = D.fleet, out = [], now = D.generated;
   if (F) {
     if (F.error) out.push(F.error);
@@ -80,7 +109,10 @@ function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首
     for (const x of [...F.servers, ...mine && F.mine || []]) {    // 平台页、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
       if (x.down && !x.platform_fault && !x.platform_stopped) out.push(`${fName(x)}：掉线 ${dur(now - (x.since || x.last))}，${x.down}`);
       else if (x.platform_stopped && F.scope === "self") out.push(`${fName(x)}：平台上已无运行中作业`);
-      if (leaseSoon(x.lease_end)) out.push(`${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`);
+      if (!(!mine && isPromotedSrv(x) && hostForSrv(x))) {
+        const fla = fleetLeaseAlert(x);
+        if (fla) out.push(fla);
+      }
       if (x.guard?.status === "fail") out.push(`${fName(x)}：保活守护${guardText(x)}`);
     }
     if (q.public_max != null && q.public > q.public_max) {
@@ -1099,14 +1131,15 @@ function hostsAllTab() {
   const customN = standaloneHosts().length;
   const colabN = mainHosts.filter(isEphemeralHost).length;
   const sharedN = mainHosts.length - customN - colabN;
+  const selfView = !!(LIVE && ME && !ME.admin);
   const lease = mainHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
   const typeParts = [sharedN ? `共享盘机 ${sharedN}` : "", customN ? `独立 ${customN}` : "", colabN ? `Colab ${colabN}` : ""].filter(Boolean).join(" · ") || "—";
-  const al = allAlerts(), fal = fleetAlerts(false, false);
+  const al = allAlerts(), fal = selfView ? (D.fleet?.scope === "self" ? fleetAlerts(false, false) : []) : fleetAlerts(false, false);
   let s = summaryStrip([
     {k: "在用主机", v: `${upN} / ${mainHosts.length} 台在线`, tip: `按形态：${typeParts}`, warn: mainHosts.length > 0 && upN < mainHosts.length},
     {k: "GPU 显存", v: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? `共 ${gu.length} 张卡` : "暂无 GPU 采样"},
     {k: "运行 / 等待", v: `${runN} / ${waitN}`, tip: "当前全部可见主机上的运行中与等待中任务数"},
-    lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: leaseSoon(lease.lease_end)}
+    lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: !!leaseAlertForHost(lease)}
       : {k: "最早到期", v: "—", tip: "当前主机均无固定租期"},
   ]);
   if (al.length || fal.length) {
@@ -1133,7 +1166,7 @@ function hostsAllTab() {
   const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
     <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
     <div style="margin-top:8px">${ephEndedSec(endedEphs, "hosts", false)}</div></details></div>` : "";
-  const selfView = LIVE && ME && !ME.admin, fleetN = (D.fleet?.servers || []).length;
+  const fleetN = (D.fleet?.servers || []).length;
   const emptyActs = [
     selfView && fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a>` : "",
     canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "",

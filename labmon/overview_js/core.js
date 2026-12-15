@@ -189,6 +189,71 @@ function workDiskAlertState(h) {
   if (wd?.quota_warn) return {kind: "quota", level: "warn", wd, msg: `${h.label}：本地工作盘 ${wd.root} 已用 ${GB(wd.work_b)} GiB，接近软配额 ${wd.quota_gb} GiB`};
   return null;
 }
+// 管理员视角下主机/组内服务器自动续租生效与阻塞状态唯一聚合（#1152：leaseAlertForHost、fleetLeaseAlert、homeKpiLeaseRow 共用；普通用户严禁调用以免读取全局 fops）
+function renewAlertMeta(h, srv = null) {
+  const s = srv || (h ? srvForHost(h) : null);
+  const host = h || (s ? hostForSrv(s) : null);
+  const target = s || host;
+  if (!target) return {srv: null, host: null, target: null, sk: null, autoOn: false, blk: "", op: null, opErr: ""};
+  const alt = host && host !== target ? host : (s && s !== target ? s : null);
+  const sk = skipInfo(target) || (alt && alt.id !== target.id ? skipInfo(alt) : null);
+  const autoOn = !sk && slotAutoRenewOn(target);
+  const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
+  const op = host ? renewOpForHost(host) : renewOp(s?.id);
+  const opErr = op?.error ? String(op.error) : "";
+  return {srv: s, host, target, sk, autoOn, blk, op, opErr};
+}
+// 主机租期/续租告警分层降噪唯一判定（#1152）：常规优雅续租静默展示，凡进红警必有需要人处理的事
+function leaseAlertForHost(h) {
+  if (!h || typeof h !== "object") return null;
+  const selfView = !!(LIVE && ME && !ME.admin);
+  const r = h.renew && typeof h.renew === "object" ? h.renew : null;
+  const soon = leaseSoon(h.lease_end);
+  if (selfView) {
+    // 普通用户视角：共有池与非本人自管机一律静默，仅本人自管带租期主机保留提醒（绝不读全局 fops / srvForHost）
+    if (!isSelfLeaseHost(h)) return null;
+    const isOther = h.platform_kind === "other" || isOwnStandalone(h);
+    if (r?.state === "held") {
+      return `${h.label}：续租后因本地文件风险保持暂停放行（${r.why || "待处理"}），请核查本地文件或联系管理员恢复放行`;
+    }
+    if (r?.state === "ready") {
+      return `${h.label}：可以续租了（${r.why || "已排空"}），${isOther ? "请在外平台手动续租或提前迁移任务" : "请到平台手动续租或联系管理员处理"}`;
+    }
+    if (soon) {
+      return `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${r ? `，已预备续租：${r.why}` : isOther ? "，请在外平台手动续租或提前迁移任务" : "，请提前在平台手动续租或联系管理员处理"}`;
+    }
+    return null;
+  }
+  const {srv, sk, autoOn, blk, op, opErr} = renewAlertMeta(h);
+  if (r?.state === "held") {
+    return `${h.label}：续租后保持暂停放行（${r.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
+  }
+  if (opErr) {
+    return `${h.label}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
+  }
+  if (autoOn && blk) {
+    const duePart = h.lease_end ? `${leaseText(h)}（${ts(h.lease_end)} 到期），` : "";
+    return `${h.label}：${duePart}${blk}`;
+  }
+  if (autoOn) return null;
+  const skipNote = sk ? "（已设「本期不续」）" : "";
+  if (r?.state === "ready") {
+    return `${h.label}：可以续租了（${r.why || "已排空"}）${skipNote}，${srv ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`;
+  }
+  if (soon) {
+    const tail = r
+      ? `，已预备续租：${r.why}`
+      : h.platform_kind === "other"
+      ? "，请在外平台手动续租或提前迁移任务"
+      : sk
+      ? "，已设「本期不续」，如需续租请到主机页手动续租"
+      : h.platform
+      ? "，到主机页点「预备续租」"
+      : "，找个任务间隙在平台续租";
+    return `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${tail}`;
+  }
+  return null;
+}
 function alertsOf(h) {
   const out = [], add = (to, msg, kind = "") => out.push(kind ? {to, msg, kind} : {to, msg});
   if (isEphemeralHost(h)) return out;            // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）
@@ -220,8 +285,8 @@ function alertsOf(h) {
     const ksg = Array.isArray(ks.gpus) && ks.gpus.length ? `（卡 ${ks.gpus.join(",")}）` : "";
     add("user", `${h.label}：GPU 保活${ksg}停不下来（${ks.why}，${tsNear(ks.t0)} 起 ${ks.n} 次），任务和它同卡分算力、少了它占的显存；${h.borrow ? `请 ${h.borrow.holder || "对方"} 停掉它或查 ka.sh` : "请查 ka.sh"}`);
   }
-  if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvForHost(h) ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`, "lease");
-  else if (leaseSoon(h.lease_end)) add("user", `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${h.renew ? "，已预备续租：" + h.renew.why : h.platform_kind === "other" ? "，请在外平台手动续租或提前迁移任务" : h.platform ? "，到主机页点「预备续租」" : "，找个任务间隙在平台续租"}`, "lease");
+  const la = leaseAlertForHost(h);
+  if (la) add("user", la, "lease");
   const sBlock = h.stopped_blocks != null ? !!h.stopped_blocks : !!h.stopped;
   if (h.auto && !h.error && !h.status_error && !h.lan_off && h.status && !h.worker_up && !h.worker_slow && !sBlock) add("user", `${h.label}：worker 不在，看板会自动拉起（10 分钟内一次）`);
   else if (h.auto && !h.error && !h.lan_off && !h.worker_up && sBlock) add("user", `${h.label}：worker 已手动停用（${String(h.stopped || "").replace(/^manual:/, "")}），不会自动拉起`);
