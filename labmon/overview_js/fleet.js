@@ -1498,9 +1498,12 @@ function popTapUnlock(delay = 0, refit = true) {
   if (delay > 0) POP_LOCK_T = setTimeout(done, delay);
   else done();
 }
-let POP_MENU_TRIGGER = "";
+let POP_MENU_TRIGGER = "", FMENU_VP = null;
 const popIs = (k, id) => POP?.k === k && POP.id === id;
-function popClose() { POP = null; popTapUnlock(0, false); }
+function syncFilterMenuVp() {
+  FMENU_VP = filterMenuViewportBind(FMENU_VP, !!POP?.k?.startsWith("menu:fm:"), () => { if (POP?.k?.startsWith("menu:fm:")) fitPops(); });
+}
+function popClose() { POP = null; popTapUnlock(0, false); syncFilterMenuVp(); }
 function popToggle(k, id, extra = {}) {
   const prevMenuTrig = POP?.k?.startsWith("menu:") ? (POP.trigger || "") : POP_MENU_TRIGGER;
   POP_MENU_TRIGGER = "";
@@ -1508,6 +1511,7 @@ function popToggle(k, id, extra = {}) {
   popClose();
   if (typeof hideTip === "function") hideTip();
   if (!same) POP = {k, id, ack: false, ...(prevMenuTrig && !extra.trigger ? {trigger: prevMenuTrig} : {}), ...extra};
+  syncFilterMenuVp();
 }   // 再点一下收起
 const popX = `<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>`;
 const popConfirm = (btn, open, body, go, keep = false, popCls = "") => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}${popCls ? " " + popCls : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popX}</div>`}</div>` : ""}</div>`;
@@ -1706,17 +1710,27 @@ function fitPops() {
   if (POP_LOCK) return;                                            // 手指正按在 .pop 按钮上：暂缓更新 --kb 与位置，等 click 触发或抬手解锁后再量（#750）
   const vv = window.visualViewport, root = document.documentElement.style;
   if (vv) { root.setProperty("--kb", `${Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop))}px`); root.setProperty("--vvh", `${Math.round(vv.height)}px`); }
+  const [vt, bottom] = visualViewBand();
   for (const p of document.querySelectorAll(".pop")) {
-    p.style.left = p.style.right = p.style.top = p.style.bottom = "";                               // 每次从没挪过的位置量：宽屏挪过又转到窄屏的，不留着盖过贴底的样式
-    if (getComputedStyle(p).position === "fixed") continue;          // 窄屏贴底的不挪
+    p.style.left = p.style.right = p.style.top = p.style.bottom = p.style.maxHeight = "";           // 每次从没挪过的位置量：宽屏挪过又转到窄屏的，不留着盖过贴底的样式
+    if (getComputedStyle(p).position === "fixed") {
+      if (p.classList?.contains("fm-pop")) filterMenuPlace(p);
+      continue;                                                    // 窄屏贴底的普通弹窗走 CSS --kb/--vvh；筛选浮层统一经 filterMenuPlace 按 visualViewBand 落位
+    }
     // 所在区域（抽屉、主内容区）与视口取交，左右各留 8px：超出右边往左挪，超出左边往右挪（两边都超出时贴左）。
     // 统一改 left（right: auto）：向左开（right: 0）与向右开（.pop-l，left: 0）的都挪得动（#143）
     const a = (p.closest(".db") || document.getElementById("main")).getBoundingClientRect(), r = p.getBoundingClientRect();
     const lo = Math.max(a.left, 0) + 8, hi = Math.min(a.right, document.documentElement.clientWidth || innerWidth) - 8;
     const dx = Math.max(lo - r.left, Math.min(0, hi - r.right));
-    const anchor = p.parentElement?.getBoundingClientRect(), bottom = window.visualViewport?.height || innerHeight;
-    if (anchor && r.bottom > bottom - 8 && anchor.top > bottom - anchor.bottom) {
-      p.style.top = "auto"; p.style.bottom = "calc(100% + 6px)";
+    const anchor = p.parentElement?.getBoundingClientRect();
+    if (anchor && bottom > vt) {
+      const below = bottom - anchor.bottom - 14, above = anchor.top - vt - 14;
+      if (r.bottom > bottom - 8 && above > below) {
+        p.style.top = "auto"; p.style.bottom = "calc(100% + 6px)";
+        if (p.classList?.contains("fm-pop") && above > 0) p.style.maxHeight = `${Math.max(120, Math.round(above))}px`;
+      } else if (p.classList?.contains("fm-pop") && r.bottom > bottom - 8 && below > 0) {
+        p.style.maxHeight = `${Math.max(120, Math.round(below))}px`;
+      }
     }
     if (dx) { p.style.left = `${p.offsetLeft + dx}px`; p.style.right = "auto"; }
   }

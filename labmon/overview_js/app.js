@@ -988,3 +988,5 @@ if (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer:
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);
+window.addEventListener("pagehide", () => { FMENU_VP = filterMenuViewportBind(FMENU_VP, false, () => {}); });
+window.addEventListener("beforeunload", () => { FMENU_VP = filterMenuViewportBind(FMENU_VP, false, () => {}); });

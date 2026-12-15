@@ -3015,23 +3015,57 @@ function filterMenuKey(e, onClose) {
   return false;
 }
 /**
- * 独立/嵌入项目页单选筛选浮层视口边界适配（复用 viewBand()，兼容窄屏高 iframe 父滚动防落到屏外，#1162）。
+ * 计算当前真正未被父 iframe 裁切且未被软键盘遮挡的纵向可视区间 [top, bottom]（当前窗口视口坐标，#1162）。
+ * @param {[number, number] | null} [band]
+ * @returns {[number, number]}
+ */
+function visualViewBand(band = null) {
+  const h = window.innerHeight || document.documentElement?.clientHeight || 0;
+  let [bt, bb] = Array.isArray(band) && band.length >= 2 ? [Number(band[0]), Number(band[1])] : viewBand();
+  if (!Number.isFinite(bt) || !Number.isFinite(bb) || bb <= bt) { bt = 0; bb = h; }
+  try {
+    const f = window.frameElement;
+    if (f && parent && parent !== window) {
+      const r = f.getBoundingClientRect();
+      const pvv = parent.visualViewport;
+      if (pvv && pvv.height > 0) {
+        const pt = Math.max(0, (pvv.offsetTop || 0) - r.top);
+        const pb = Math.min(h || Infinity, (pvv.offsetTop || 0) + pvv.height - r.top);
+        if (pb > pt) {
+          const nt = Math.max(bt, pt), nb = Math.min(bb, pb);
+          if (nb > nt) { bt = nt; bb = nb; }
+        }
+      }
+    }
+  } catch (e) {}
+  const vv = window.visualViewport;
+  if (vv && vv.height > 0) {
+    const vvt = Math.max(0, vv.offsetTop || 0);
+    const vvb = vvt + vv.height;
+    if (vvb > vvt) {
+      const nt = Math.max(bt, vvt), nb = Math.min(bb, vvb);
+      if (nb > nt) { bt = nt; bb = nb; }
+      else if (!(bb > bt)) { bt = vvt; bb = vvb; }
+    }
+  }
+  return bb > bt ? [bt, bb] : [0, Math.max(0, h)];
+}
+/**
+ * 单选筛选浮层视口边界适配（复用 visualViewBand()，同时兼容软键盘 visualViewport 缩小与窄屏高 iframe 父滚动，#1162）。
  * @param {HTMLElement | null | undefined} panel
  * @param {[number, number] | null} [band]
  */
 function filterMenuPlace(panel, band = null) {
   if (!panel || typeof getComputedStyle !== "function" || typeof panel.getBoundingClientRect !== "function") return;
   panel.style.left = panel.style.right = panel.style.top = panel.style.bottom = panel.style.maxHeight = "";
-  const [bTop, bBot] = Array.isArray(band) && band.length >= 2 ? band : viewBand();
+  const [vt, vb] = visualViewBand(band);
   const vw = document.documentElement?.clientWidth || window.innerWidth || 0;
-  const vh = window.visualViewport?.height || window.innerHeight || 0;
-  const vt = bBot > bTop ? bTop : 0;
-  const vb = bBot > bTop ? bBot : vh;
-  const bandH = vb > vt ? vb - vt : vh;
+  const bandH = vb > vt ? vb - vt : 0;
   if (getComputedStyle(panel).position === "fixed") {
     if (bandH > 0) {
       const pad = 10;
-      const maxH = Math.max(160, Math.min(Math.round(bandH * 0.72), Math.max(160, Math.round(bandH - pad * 2))));
+      const avail = Math.max(80, Math.round(bandH - pad * 2));
+      const maxH = Math.min(avail, Math.max(360, Math.round(bandH * 0.72)));
       panel.style.maxHeight = `${maxH}px`;
       const measured = panel.offsetHeight || panel.getBoundingClientRect().height || maxH;
       const h = Math.min(measured, maxH);
@@ -3057,11 +3091,50 @@ function filterMenuPlace(panel, band = null) {
     if (r.bottom > vb - 8 && above > below) {
       panel.style.top = "auto";
       panel.style.bottom = "calc(100% + 6px)";
-      if (above > 0) panel.style.maxHeight = `${Math.max(140, Math.round(above))}px`;
+      if (above > 0) panel.style.maxHeight = `${Math.max(120, Math.round(above))}px`;
     } else if (r.bottom > vb - 8 && below > 0) {
-      panel.style.maxHeight = `${Math.max(140, Math.round(below))}px`;
+      panel.style.maxHeight = `${Math.max(120, Math.round(below))}px`;
     }
   }
+}
+/**
+ * 统一绑定/解绑筛选浮层视口监听（window.visualViewport 与同源 parent 窗口/visualViewport，#1162）。
+ * @param {{targets: Array<[EventTarget, string, EventListener]>} | null} cur
+ * @param {boolean} on
+ * @param {() => void} onUpdate
+ * @returns {{targets: Array<[EventTarget, string, EventListener]>} | null}
+ */
+function filterMenuViewportBind(cur, on, onUpdate) {
+  if (!on) {
+    if (!cur) return null;
+    for (const [tgt, ev, fn] of cur.targets) {
+      try { tgt.removeEventListener?.(ev, fn); } catch (e) {}
+    }
+    return null;
+  }
+  if (cur) return cur;
+  /** @type {Array<[EventTarget, string, EventListener]>} */
+  const targets = [];
+  const fn = () => { onUpdate?.(); };
+  /** @param {EventTarget | null | undefined} tgt @param {string} ev */
+  const add = (tgt, ev) => {
+    if (!tgt?.addEventListener) return;
+    try {
+      tgt.addEventListener(ev, fn, {passive: true});
+      targets.push([tgt, ev, fn]);
+    } catch (e) {}
+  };
+  add(window.visualViewport, "resize");
+  add(window.visualViewport, "scroll");
+  try {
+    if (parent && parent !== window) {
+      add(parent, "scroll");
+      add(parent, "resize");
+      add(parent.visualViewport, "resize");
+      add(parent.visualViewport, "scroll");
+    }
+  } catch (e) {}
+  return {targets};
 }
 /**
  * 打开筛选浮层后的聚焦辅助（有搜索框先聚搜索框，否则聚焦当前选中项）。

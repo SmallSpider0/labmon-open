@@ -2638,25 +2638,7 @@ function placeOpenFilterMenu() {
   filterMenuPlace(document.getElementById(filterMenuDomId(FMENU) + "-panel"));
 }
 function bindFilterMenuViewport(on) {
-  if (on) {
-    if (FMENU_VP) return;
-    try {
-      if (parent && parent !== window) {
-        const onVp = () => { if (FMENU) placeOpenFilterMenu(); };
-        parent.addEventListener?.("scroll", onVp, {passive: true});
-        parent.addEventListener?.("resize", onVp, {passive: true});
-        FMENU_VP = {pWin: parent, onVp};
-      }
-    } catch (e) {}
-    return;
-  }
-  const s = FMENU_VP;
-  if (!s) return;
-  FMENU_VP = null;
-  try {
-    s.pWin.removeEventListener?.("scroll", s.onVp);
-    s.pWin.removeEventListener?.("resize", s.onVp);
-  } catch (e) {}
+  FMENU_VP = filterMenuViewportBind(FMENU_VP, on, () => { if (FMENU) placeOpenFilterMenu(); });
 }
 function syncFilterMenu(key) {
   if (key === "tlhost") drawTimeline();

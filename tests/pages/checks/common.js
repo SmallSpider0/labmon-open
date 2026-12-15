@@ -1594,5 +1594,71 @@ function registerSvgAndFilterMenu(ctx) {
     ok(placed.fixTop2 === placed.fixTop1 + 300, "父窗口滚动 300px 后浮层应同步跟进：" + JSON.stringify(placed));
     ok(placed.absTop === "auto" && placed.absBot === "calc(100% + 6px)" && placed.absMax >= 140 && placed.absMax <= 600, "宽屏 iframe 靠近可视底边应向上翻折并限高：" + JSON.stringify(placed));
     ok(placed.pAdded === 2 && placed.pRemoved === 2 && placed.scrollTop === 1617, "嵌入项目页筛选浮层应监听父窗口滚动/缩放并更新 top，关闭后解绑：" + JSON.stringify(placed));
+
+    // 软键盘 visualViewport 缩小场景（#1162 R2 熔断回归）：独立项目页 + 工作台 #/log 双端均不得掉进软键盘遮挡区，且 resize 自动重定位、关闭后解绑
+    const kbPj = run(P, `(() => {
+      const origH = window.innerHeight, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle, origGet = document.getElementById;
+      let vvAdded = 0, vvRemoved = 0, resizeCb = null;
+      const vv = {
+        offsetTop: 0, height: 400,
+        addEventListener(ev, fn) { vvAdded++; if (ev === "resize") resizeCb = fn; },
+        removeEventListener(ev, fn) { vvRemoved++; if (ev === "resize" && resizeCb === fn) resizeCb = null; },
+      };
+      const panel = {style: {}, offsetHeight: 300, getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300})};
+      window.innerHeight = 800;
+      window.visualViewport = vv;
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      document.getElementById = id => id === "fm-gfilt-panel" ? panel : origGet.call(document, id);
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      placeOpenFilterMenu();
+      const top1 = parseInt(panel.style.top, 10), max1 = parseInt(panel.style.maxHeight, 10), bot1 = panel.style.bottom;
+      vv.height = 320;
+      if (resizeCb) resizeCb();
+      const top2 = parseInt(panel.style.top, 10), max2 = parseInt(panel.style.maxHeight, 10);
+      vv.height = 800;
+      if (resizeCb) resizeCb();
+      const top3 = parseInt(panel.style.top, 10);
+      closeFilterMenu(false);
+      document.getElementById = origGet;
+      window.innerHeight = origH; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {top1, max1, bot1, top2, max2, top3, vvAdded, vvRemoved, cbLeft: !!resizeCb};
+    })()`);
+    ok(kbPj.bot1 === "auto" && kbPj.top1 <= 90 && kbPj.top1 + Math.min(300, kbPj.max1) <= 390, "独立项目页软键盘下浮层应落于 top<=90 且底边<=390：" + JSON.stringify(kbPj));
+    ok(kbPj.top2 === 10 && kbPj.max2 <= 300 && kbPj.top3 === 490, "独立项目页 visualViewport resize 后应自动重定位：" + JSON.stringify(kbPj));
+    ok(kbPj.vvAdded === 2 && kbPj.vvRemoved === 2 && !kbPj.cbLeft, "独立项目页关闭菜单后应解绑 visualViewport 监听：" + JSON.stringify(kbPj));
+
+    const W = ovCtx(OV, RR);
+    const kbOv = run(W, `(() => {
+      const origH = window.innerHeight, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle, origQSA = document.querySelectorAll;
+      let vvAdded = 0, vvRemoved = 0, resizeCb = null;
+      const vv = {
+        offsetTop: 0, height: 400,
+        addEventListener(ev, fn) { vvAdded++; if (ev === "resize") resizeCb = fn; },
+        removeEventListener(ev, fn) { vvRemoved++; if (ev === "resize" && resizeCb === fn) resizeCb = null; },
+      };
+      const panel = {
+        style: {}, offsetHeight: 300,
+        classList: {contains: c => c === "fm-pop"},
+        getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300}),
+      };
+      window.innerHeight = 800;
+      window.visualViewport = vv;
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      document.querySelectorAll = s => s === ".pop" ? [panel] : origQSA.call(document, s);
+      popToggle("menu:fm:lg:host", "", {trigger: "fm-lg_host"});
+      fitPops();
+      const top1 = parseInt(panel.style.top, 10), max1 = parseInt(panel.style.maxHeight, 10), bot1 = panel.style.bottom;
+      vv.height = 340;
+      if (resizeCb) resizeCb();
+      const top2 = parseInt(panel.style.top, 10), max2 = parseInt(panel.style.maxHeight, 10);
+      popClose();
+      document.querySelectorAll = origQSA;
+      window.innerHeight = origH; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {top1, max1, bot1, top2, max2, vvAdded, vvRemoved, cbLeft: !!resizeCb};
+    })()`);
+    ok(kbOv.bot1 === "auto" && kbOv.top1 <= 90 && kbOv.top1 + Math.min(300, kbOv.max1) <= 390, "工作台 #/log 软键盘下浮层应落于 top<=90 且底边<=390：" + JSON.stringify(kbOv));
+    ok(kbOv.top2 === 30 && kbOv.top2 + Math.min(300, kbOv.max2) <= 330, "工作台 visualViewport resize 后应自动重定位：" + JSON.stringify(kbOv));
+    ok(kbOv.vvAdded === 2 && kbOv.vvRemoved === 2 && !kbOv.cbLeft, "工作台关闭菜单后应解绑 visualViewport 监听：" + JSON.stringify(kbOv));
   });
 }
