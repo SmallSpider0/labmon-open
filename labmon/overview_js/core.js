@@ -189,15 +189,18 @@ function workDiskAlertState(h) {
   if (wd?.quota_warn) return {kind: "quota", level: "warn", wd, msg: `${h.label}：本地工作盘 ${wd.root} 已用 ${GB(wd.work_b)} GiB，接近软配额 ${wd.quota_gb} GiB`};
   return null;
 }
-// 解析同一租期内 auto_renew.tried 的失败熔断记录（与后端 fleetops._tried_mode 同口径，#1152）：
-// force 失败代表临期强续已彻底熔断（fatal=true）；gentle 失败在无 force 成功/在途时亦不能静默
-function autoRenewTryFail(ids, leaseEnd, forceOff = false) {
+// 安全读取自有字典键，防止 constructor / toString / __proto__ 等原型链属性穿透（#1152）
+function ownProp(obj, k) {
+  return (obj && typeof obj === "object" && k != null && Object.prototype.hasOwnProperty.call(obj, k)) ? obj[k] : undefined;
+}
+// 解析同一租期内 auto_renew.tried 的失败或重启悬空（ok=null）记录（与后端 fleetops._tried_mode 同口径，#1152）：
+// force 失败或悬空代表临期强续已彻底熔断（fatal=true）；gentle 失败或悬空在无 force 成功/在途时亦不能静默
+function autoRenewTryFail(ids, leaseEnd, {forceOff = false, renewRunning = false} = {}) {
   if (!leaseEnd) return null;
   const tried = fops().auto_renew?.tried;
   if (!tried || typeof tried !== "object") return null;
   for (const id of ids) {
-    if (!id || !Object.prototype.hasOwnProperty.call(tried, id)) continue;
-    const rec = tried[id];
+    const rec = ownProp(tried, id);
     if (!rec || typeof rec !== "object" || !(Math.abs(rec.lease_end - leaseEnd) < 600)) continue;
     const f = rec.force && typeof rec.force === "object" ? rec.force : null;
     const g = rec.gentle && typeof rec.gentle === "object" ? rec.gentle : null;
@@ -205,25 +208,57 @@ function autoRenewTryFail(ids, leaseEnd, forceOff = false) {
     if (f?.ok === false) {
       return {fatal: true, msg: f.err ? `临期强续已失败熔断（${f.err}）` : "临期强续已失败熔断"};
     }
-    if (f?.ok === null) return null;
+    if (f && f.ok == null) {
+      return renewRunning ? null : {fatal: true, msg: "上次临期强续异常中断未结清（已熔断不再自动重试）"};
+    }
     if (g?.ok === false) {
       return {fatal: forceOff, msg: g.err ? `自动续租温和段已失败熔断（${g.err}）` : "自动续租温和段已失败熔断"};
+    }
+    if (g && g.ok == null) {
+      return renewRunning ? null : {fatal: forceOff, msg: "上次自动续租温和段异常中断未结清（已熔断不再自动重试）"};
     }
   }
   return null;
 }
-// 管理员视角下主机/组内服务器自动续租生效与阻塞状态唯一聚合（#1152：leaseAlertForHost、fleetLeaseAlert、homeKpiLeaseRow 共用；普通用户严禁调用以免读取全局 fops）
+// 后端 fleetgrab.grab_active_for 跳过自动续租与 _auto_renew_blocked 的活跃抢卡状态集合（#1152）
+const GRAB_BLOCK_RENEW_SET = new Set(["running", "submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"]);
+function autoRenewGrabBlock(ids) {
+  const bySid = fops().grab?.by_sid;
+  if (!bySid || typeof bySid !== "object") return null;
+  for (const id of ids) {
+    const t = ownProp(bySid, id);
+    if (!t || typeof t !== "object" || !GRAB_BLOCK_RENEW_SET.has(t.status)) continue;
+    const st = typeof GRAB_STATUS !== "undefined" ? ownProp(GRAB_STATUS, t.status) : null;
+    const label = st?.label || t.status;
+    const attention = t.status === "needs_reconcile" || t.status === "cleanup_failed";
+    return {
+      status: t.status,
+      label,
+      attention,
+      msg: `自动抢卡占用中（${label}），自动续租已暂停，请先处理抢卡或手动续租`,
+    };
+  }
+  return null;
+}
+// 管理员视角下主机/组内服务器租期与自动续租告警/徽章唯一状态聚合（#1152：leaseAlertForHost、fleetLeaseAlert、homeKpiLeaseRow 共用；普通用户严禁调用以免读取全局 fops）
 function renewAlertMeta(h, srv = null) {
   const s = srv || (h ? srvForHost(h) : null);
   const host = h || (s ? hostForSrv(s) : null);
   const target = s || host;
   if (!target) {
-    return {srv: null, host: null, target: null, sk: null, autoOn: false, autoQuiet: false, expired: false, needKa: false, blk: "", tryFail: null, sessFail: "", op: null, opErr: ""};
+    return {
+      srv: null, host: null, target: null, leaseEnd: null, soon: false, expired: false,
+      sk: null, autoOn: false, autoQuiet: false, needKa: false, isBorrowed: false,
+      grabBlock: null, blk: "", tryFail: null, sessFail: "", op: null, opErr: "",
+      kind: "", badge: {cls: "b-mute", label: "需续租"}, note: "",
+    };
   }
   const alt = host && host !== target ? host : (s && s !== target ? s : null);
   const primary = srv || h;
   const leaseEnd = primary?.lease_end ?? (primary === host ? s?.lease_end : host?.lease_end) ?? null;
+  const soon = leaseSoon(leaseEnd);
   const expired = !!leaseEnd && leaseLeft(leaseEnd) <= 0;
+  const r = host?.renew && typeof host.renew === "object" ? host.renew : null;
   const sk = skipInfo(target) || (alt && alt.id !== target.id ? skipInfo(alt) : null);
   const autoOn = !sk && slotAutoRenewOn(target);
   const ids = [...new Set([s?.id, host?.id].filter(Boolean))];
@@ -231,30 +266,150 @@ function renewAlertMeta(h, srv = null) {
   const winH = finiteNum(ar.window_h), forceM = finiteNum(ar.force_renew_min);
   const hasAutoSchedule = !(winH != null && winH <= 0 && forceM != null && forceM <= 0);
   const needKa = !!(needsKa(s) || (alt && needsKa(alt)));
-  const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
-  const tryFail = autoOn ? autoRenewTryFail(ids, leaseEnd, forceM != null && forceM <= 0) : null;
-  const sess = fops().session;
-  const sessDead = !!(sess && typeof sess === "object" && (sess.logged_in === false || sess.state === "expired")
-    && (sess.tripped || sess.manual_logout || sess.auto_relogin === false));
-  const sessFail = autoOn && !blk && sessDead
-    ? (sess.tripped ? "平台自动续登已熔断" : sess.manual_logout ? "平台已手动退出" : sess.state === "none" ? "平台未登录" : "平台登录已失效")
-    : "";
-  const op = renewOp(s?.id || host?.id);
+  const isBorrowed = !!(host?.borrow || (s && typeof rpBorrowed === "function" && rpBorrowed(s)));
+  const rawOp = renewOp(s?.id || host?.id);
+  // 普通组内机开保活（kind==="ka" 且非受管机、非待恢复）不属于续租恢复，不误归入续租报错红警
+  const op = rawOp?.kind === "ka" && !host && !(s && isManagedScmSrv(s)) && !needKa ? null : rawOp;
   const opErr = op?.error ? String(op.error) : "";
-  // 与后端 fleetops.auto_renew_tick / _auto_renew_blocked 跳过条件 1:1 对齐：
-  // 仅当开启自动续租、配置可推进、未过期、无待远端恢复、无阻塞/无熔断失败/无会话失效/无续租报错时，才允许常规静默
-  const autoQuiet = !!(autoOn && hasAutoSchedule && !expired && !needKa && !blk && !tryFail && !sessFail && !opErr);
-  return {srv: s, host, target, sk, autoOn, autoQuiet, expired, needKa, blk, tryFail, sessFail, op, opErr};
+  const renewRunning = !!(op?.active && op.kind === "renew");
+  const grabBlock = autoOn ? autoRenewGrabBlock(ids) : null;
+  const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
+  const tryFail = autoOn ? autoRenewTryFail(ids, leaseEnd, {forceOff: forceM != null && forceM <= 0, renewRunning}) : null;
+  const sess = fops().session;
+  const sessUnavail = !!(sess && typeof sess === "object" && (sess.logged_in === false || sess.state === "expired"));
+  const coolUntil = finiteNum(sess?.cooldown_until);
+  const boNext = finiteNum(sess?.backoff?.next_retry_at);
+  const coolTooLate = !!(leaseEnd && coolUntil != null && coolUntil >= leaseEnd);
+  const boTooLate = !!(leaseEnd && boNext != null && boNext >= leaseEnd);
+  const sessDead = sessUnavail && (sess.tripped || sess.manual_logout || sess.auto_relogin === false || coolTooLate || boTooLate);
+  const sessFail = autoOn && sessDead
+    ? (sess.tripped ? "平台自动续登已熔断"
+      : sess.manual_logout ? "平台已手动退出"
+      : coolTooLate ? "平台续登冷却晚于租期到期"
+      : boTooLate ? "平台续登退避重试晚于租期到期"
+      : sess.state === "none" ? "平台未登录" : "平台登录已失效")
+    : "";
+  // 与后端 fleetops.auto_renew_tick / _auto_renew_blocked / fleetgrab.grab_active_for 跳过条件 1:1 对齐
+  const autoQuiet = !!(autoOn && hasAutoSchedule && !expired && !needKa && !grabBlock && !blk && !tryFail && !sessFail && !opErr);
+
+  // 唯一告警优先级判定（leaseAlertForHost / fleetLeaseAlert / homeKpiLeaseRow 共用，杜绝三处漂移）
+  const kind = r?.state === "held" ? "held"
+    : opErr ? "op_err"
+    : tryFail?.fatal ? "try_fail"
+    : grabBlock && soon ? "grab"
+    : needKa && soon ? "need_ka"
+    : sessFail && soon ? "sess_fail"
+    : blk ? "blk"
+    : tryFail ? "try_fail"
+    : autoQuiet ? ""
+    : r?.state === "ready" ? "ready"
+    : soon && autoOn && expired ? "expired_auto"
+    : soon ? "due"
+    : "";
+
+  const stage = typeof r?.stage === "string" && r.stage ? r.stage : "";
+  const badge = opErr ? {cls: "b-bad", label: "续租停下"}
+    : op?.active ? {cls: "b-warn", label: op.auto_mode ? "自动续租中" : "续租中"}
+    : needKa ? {cls: "b-warn", label: "worker 待恢复"}
+    : sk ? {cls: "b-warn", label: "本期不续"}
+    : r?.state === "held" || stage === "held" ? {cls: "b-warn", label: "待恢复放行"}
+    : tryFail ? {cls: "b-bad", label: "自动续租失败"}
+    : grabBlock ? {cls: grabBlock.attention ? "b-bad" : "b-warn", label: `抢卡${grabBlock.label}`}
+    : expired ? {cls: "b-bad", label: "已过期"}
+    : sessFail ? {cls: "b-warn", label: "登录待恢复"}
+    : stage === "renewing" ? {cls: "b-warn", label: "自动续租中"}
+    : stage === "grace_stop" ? {cls: "b-warn", label: "优雅停等待中"}
+    : stage === "draining" ? {cls: "b-warn", label: "排空中"}
+    : r?.state === "ready" || stage === "ready" ? {cls: "b-ok", label: autoQuiet ? "待自动续租" : "可续租"}
+    : stage === "deadline" ? {cls: "b-mute", label: "软截止控流"}
+    : r ? {cls: "b-mute", label: "已预备续租"}
+    : autoQuiet ? {cls: "b-ok", label: "自动续租"}
+    : autoOn ? {cls: "b-warn", label: "自动续租受阻"}
+    : host?.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
+    : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
+
+  const note = tryFail?.fatal ? tryFail.msg
+    : grabBlock ? grabBlock.msg
+    : needKa ? (isBorrowed ? "借用中的 worker 待恢复，等待看板采集恢复" : "新作业已运行但 worker 待恢复，请先点击「继续恢复」")
+    : sessFail ? `暂无法自动续租（${sessFail}）`
+    : (blk || tryFail?.msg || "");
+
+  return {
+    srv: s, host, target, leaseEnd, soon, expired, sk, autoOn, autoQuiet,
+    needKa, isBorrowed, grabBlock, blk, tryFail, sessFail, op, opErr,
+    kind, badge, note,
+  };
+}
+// 唯一管理员告警文案渲染（leaseAlertForHost 与 fleetLeaseAlert 共用同一份 meta 与优先级，零重复判断）
+function formatRenewAlert(meta, {prefix, mode = "host"}) {
+  if (!meta?.kind) return null;
+  const {srv, host, leaseEnd, expired, sk, autoOn, isBorrowed, grabBlock, blk, tryFail, sessFail, op, opErr, kind} = meta;
+  const r = host?.renew && typeof host.renew === "object" ? host.renew : null;
+  const dueHead = leaseEnd ? `${leaseText({lease_end: leaseEnd})}（${ts(leaseEnd)} 到期）` : "";
+  const duePart = dueHead ? `${dueHead}，` : "";
+  if (kind === "held") {
+    return `${prefix}：续租后保持暂停放行（${r?.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
+  }
+  if (kind === "op_err") {
+    return `${prefix}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
+  }
+  if (kind === "try_fail") {
+    return `${prefix}：${duePart}${tryFail.msg}，${mode === "fleet" ? "需在平台手动续租" : "请核查后手动续租"}`;
+  }
+  if (kind === "grab") {
+    return `${prefix}：${duePart}${grabBlock.msg}`;
+  }
+  if (kind === "need_ka") {
+    return isBorrowed
+      ? `${prefix}：${duePart}新作业已运行，借用中的 worker 待恢复，等待看板采集恢复`
+      : `${prefix}：${duePart}新作业已运行但 worker 待恢复，请先点击「继续恢复」`;
+  }
+  if (kind === "sess_fail") {
+    return `${prefix}：${duePart}暂无法自动续租（${sessFail}），请重新登录平台或手动续租`;
+  }
+  if (kind === "blk") {
+    return `${prefix}：${duePart}${blk}`;
+  }
+  if (kind === "ready") {
+    const note = sk ? "（已设「本期不续」）" : (autoOn && expired) ? "（租期已过，自动续租不再触发）" : "";
+    if (mode === "fleet") {
+      return dueHead
+        ? `${prefix}：${dueHead}${note}，可以续租了，需在平台续租`
+        : `${prefix}：可以续租了（${r?.why || "已排空"}）${note}，需在平台续租`;
+    }
+    return `${prefix}：可以续租了（${r?.why || "已排空"}）${note}，${srv ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`;
+  }
+  if (kind === "expired_auto") {
+    return mode === "fleet"
+      ? `${prefix}：${dueHead}，已过期且自动续租不再触发，需在平台核查并续租`
+      : `${prefix}：${dueHead}，已过期且自动续租不再触发，${srv ? "请核查并到主机页手动续租" : "请到平台核查并手动续租"}`;
+  }
+  // kind === "due"（未开自动续租 / 已设「本期不续」/ 外租机 / 无有效自动配置）
+  if (mode === "fleet") {
+    return sk
+      ? `${prefix}：${dueHead}，已设「本期不续」${r ? `，已预备续租：${r.why}` : "，需手动续租"}`
+      : `${prefix}：${dueHead}，需在平台续租`;
+  }
+  const tail = sk
+    ? `，已设「本期不续」${r ? `，已预备续租：${r.why}` : "，如需续租请到主机页手动续租"}`
+    : r
+    ? `，已预备续租：${r.why}`
+    : host?.platform_kind === "other"
+    ? "，请在外平台手动续租或提前迁移任务"
+    : host?.platform
+    ? "，到主机页点「预备续租」"
+    : "，找个任务间隙在平台续租";
+  return `${prefix}：${dueHead}${tail}`;
 }
 // 主机租期/续租告警分层降噪唯一判定（#1152）：常规优雅续租静默展示，凡进红警必有需要人处理的事
 function leaseAlertForHost(h) {
   if (!h || typeof h !== "object") return null;
   const selfView = !!(LIVE && ME && !ME.admin);
-  const r = h.renew && typeof h.renew === "object" ? h.renew : null;
-  const soon = leaseSoon(h.lease_end);
   if (selfView) {
     // 普通用户视角：共有池与非本人自管机一律静默，仅本人自管带租期主机保留提醒（绝不读全局 fops / srvForHost）
     if (!isSelfLeaseHost(h)) return null;
+    const r = h.renew && typeof h.renew === "object" ? h.renew : null;
+    const soon = leaseSoon(h.lease_end);
     const isOther = h.platform_kind === "other" || isOwnStandalone(h);
     if (r?.state === "held") {
       return `${h.label}：续租后因本地文件风险保持暂停放行（${r.why || "待处理"}），请核查本地文件或联系管理员恢复放行`;
@@ -267,50 +422,7 @@ function leaseAlertForHost(h) {
     }
     return null;
   }
-  const {srv, sk, autoOn, autoQuiet, expired, needKa, blk, tryFail, sessFail, op, opErr} = renewAlertMeta(h);
-  const duePart = h.lease_end ? `${leaseText(h)}（${ts(h.lease_end)} 到期），` : "";
-  if (r?.state === "held") {
-    return `${h.label}：续租后保持暂停放行（${r.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
-  }
-  if (opErr) {
-    return `${h.label}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
-  }
-  if (tryFail?.fatal) {
-    return `${h.label}：${duePart}${tryFail.msg}，请核查后手动续租`;
-  }
-  if (blk) {
-    return `${h.label}：${duePart}${blk}`;
-  }
-  if (tryFail) {
-    return `${h.label}：${duePart}${tryFail.msg}，请核查后手动续租`;
-  }
-  if (needKa && soon) {
-    return `${h.label}：${duePart}新作业已运行但 worker 待恢复，请先点击「继续恢复」`;
-  }
-  if (sessFail && soon) {
-    return `${h.label}：${duePart}暂无法自动续租（${sessFail}）`;
-  }
-  if (autoQuiet) return null;
-  const note = sk ? "（已设「本期不续」）" : (autoOn && expired) ? "（租期已过，自动续租不再触发）" : "";
-  if (r?.state === "ready") {
-    return `${h.label}：可以续租了（${r.why || "已排空"}）${note}，${srv ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`;
-  }
-  if (soon) {
-    if (autoOn && expired) {
-      return `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期），已过期且自动续租不再触发，${srv ? "请核查并到主机页手动续租" : "请到平台核查并手动续租"}`;
-    }
-    const tail = r
-      ? `，已预备续租：${r.why}`
-      : h.platform_kind === "other"
-      ? "，请在外平台手动续租或提前迁移任务"
-      : sk
-      ? "，已设「本期不续」，如需续租请到主机页手动续租"
-      : h.platform
-      ? "，到主机页点「预备续租」"
-      : "，找个任务间隙在平台续租";
-    return `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${tail}`;
-  }
-  return null;
+  return formatRenewAlert(renewAlertMeta(h), {prefix: h.label, mode: "host"});
 }
 function alertsOf(h) {
   const out = [], add = (to, msg, kind = "") => out.push(kind ? {to, msg, kind} : {to, msg});

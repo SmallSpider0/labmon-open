@@ -2700,14 +2700,31 @@ let RERR = {};                     // 按主机的上次预备、取消预备出
 // 已成功的单台在批操作继续处理后续主机或后续主机报错停下时，绝不继承整批 active / error 状态（#1152）
 function renewOpDone(op, id) {
   if (!op || !id || !["renew", "ka"].includes(op.kind)) return false;
-  const s = op.servers && Object.prototype.hasOwnProperty.call(op.servers, id) ? op.servers[id] : null;
-  return !!s?.ka;
+  return !!ownProp(op.servers, id)?.ka;
 }
-// 这台主机当前未完成或出错停下的续租/恢复操作（已通过 op.servers[id].ka 确认恢复成功的单台直接过滤）
+// 判定单台在 renew/ka 批操作中是否属于本次报错的受影响主机（#1152）：
+// 1. 已 ka=true 恢复成功的单台不算失败；
+// 2. op.servers 中若已有已开始但未 ka 的单台，仅这些出错单台算失败，尚未轮到的后续主机不背锅；
+// 3. op.servers 中若仅有已完成的 ka=true 记录（下一台在写 _srv 前即抛错），按 op.ids 顺序归因给首个未完成单台；
+// 4. op.servers 全空时：run_ka 归因给首台 ids[0]，run_renew（登录/核对前置失败）归因给全批。
+function renewOpFailedFor(op, id) {
+  if (!op || !op.error || !id || !["renew", "ka"].includes(op.kind)) return false;
+  const ids = Array.isArray(op.ids) ? op.ids : [];
+  if (!ids.includes(id) || renewOpDone(op, id)) return false;
+  const srvs = op.servers && typeof op.servers === "object" ? op.servers : {};
+  const keys = Object.keys(srvs);
+  if (!keys.length) return op.kind === "ka" ? ids[0] === id : true;
+  const inFlight = keys.filter(k => ids.includes(k) && !ownProp(srvs, k)?.ka);
+  if (inFlight.length) return inFlight.includes(id);
+  const nextId = ids.find(k => !renewOpDone(op, k));
+  return nextId === id;
+}
+// 这台主机当前未完成或实际出错停下的续租/恢复操作（已成功单台与未轮到单台均不继承其他主机失败）
 function renewOp(id) {
   const op = fops().op;
   if (!id || !op?.steps || !["renew", "ka"].includes(op.kind) || !(op.ids || []).includes(id)) return null;
   if (renewOpDone(op, id)) return null;
+  if (!op.active && op.error && !renewOpFailedFor(op, id)) return null;
   return op;
 }
 const RICON = {wait: "○", run: "…", ok: "✓", err: "✕"};
@@ -2830,7 +2847,7 @@ function renewBtns(h) {
   return undo + goRenew(sx, r.state === "ready");
 }
 // 新作业已运行后，能否继续恢复只看当前登记的标记。操作回执可随时收起或被覆盖。
-const needsKa = x => !!(x && fops().boot?.[x.id]?.needs_ka);
+const needsKa = x => !!(x && ownProp(fops().boot, x.id)?.needs_ka);
 function workerRecovery(x) {
   if (!needsKa(x)) return "";
   const op = fops().op;

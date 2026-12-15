@@ -72,49 +72,17 @@ const diskNotifyAlerts = () => {
   if (D.disk?.error) out.push(D.disk.error);
   return out;
 };
-// 组内服务器租期/续租告警同口径唯一判定（#1152）：复用 renewAlertMeta，常规自动续租与普通用户视角下的池机静默，真需人工介入才进提醒条
+// 组内服务器租期/续租告警同口径唯一判定（#1152）：复用 renewAlertMeta + formatRenewAlert，零重复优先级判断
 function fleetLeaseAlert(x) {
   if (!x || typeof x !== "object" || x.platform_stopped) return null;
   const selfView = !!(LIVE && ME && !ME.admin);
   const h = hostForSrv(x);
-  const soon = leaseSoon(x.lease_end);
   if (selfView) {
-    if (h?.pool_id || x.pool_id) return null;
-    return soon ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租` : null;
+    // 真实 SELF_FLEET_KEYS 剥离了 pool_id/host_id/promoted：经 hostForSrv（含 platform.fleet_id）与 manage.hosted 准确静默已入池/升格托管机
+    if (h?.pool_id || x.pool_id || (!h && isPromotedSrv(x))) return null;
+    return leaseSoon(x.lease_end) ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租` : null;
   }
-  const {sk, autoOn, autoQuiet, expired, needKa, blk, tryFail, sessFail, op, opErr} = renewAlertMeta(h, x);
-  const duePart = x.lease_end ? `${leaseText(x)}（${ts(x.lease_end)} 到期），` : "";
-  if (h?.renew?.state === "held") {
-    return `${fName(x)}：续租后保持暂停放行（${h.renew.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
-  }
-  if (opErr) {
-    return `${fName(x)}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
-  }
-  if (tryFail?.fatal) {
-    return `${fName(x)}：${duePart}${tryFail.msg}，需在平台手动续租`;
-  }
-  if (blk) {
-    return `${fName(x)}：${duePart}${blk}`;
-  }
-  if (tryFail) {
-    return `${fName(x)}：${duePart}${tryFail.msg}，需在平台手动续租`;
-  }
-  if (needKa && soon) {
-    return `${fName(x)}：${duePart}新作业已运行但远端待恢复，请先继续恢复`;
-  }
-  if (sessFail && soon) {
-    return `${fName(x)}：${duePart}暂无法自动续租（${sessFail}）`;
-  }
-  if (autoQuiet) return null;
-  if (soon) {
-    if (autoOn && expired) {
-      return `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），已过期且自动续租不再触发，需在平台核查并续租`;
-    }
-    return sk
-      ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），已设「本期不续」，需手动续租`
-      : `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`;
-  }
-  return null;
+  return formatRenewAlert(renewAlertMeta(h, x), {prefix: fName(x), mode: "fleet"});
 }
 function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首页用，自用主机与升格常驻机的租期那里由主机自己的告警（alertsOf）报，不重复；includeDisk=false：共享盘独立顶层入口分流（#775）
   const F = D.fleet, out = [], now = D.generated;
@@ -214,7 +182,7 @@ const fNode = s => String(s || "").split("@").pop();
 const srvById = id => D.fleet?.servers.find(s => s.id === id) || D.fleet?.mine.find(s => s.id === id);     // 自用主机也能换人、关机
 // 升格入池常驻 SCM 主机与平台服务器唯一关联/身份判定（与后端 config.is_promoted_fleet / is_scm_slot / is_fleet_worker_managed 同口径，#907）
 const srvForHost = h => !h ? null : (srvById(h.id) || (h.platform?.fleet_id ? srvById(h.platform.fleet_id) : null));
-const hostForSrv = x => !x ? null : D.hosts.find(e => e.id === (x.host_id || x.id));
+const hostForSrv = x => !x ? null : (D.hosts || []).find(e => e.id === (x.host_id || x.id) || (e.platform?.fleet_id && e.platform.fleet_id === x.id)) || null;
 const renewOpForHost = h => !h ? null : renewOp(srvForHost(h)?.id || h.id);
 const isPromotedSrv = x => !!(!x?.mine && (x?.promoted !== undefined ? x.promoted : x?.manage?.hosted));
 const isManagedScmSrv = x => !!(x?.mine || isPromotedSrv(x));
@@ -1816,7 +1784,7 @@ async function borrowAct(act, id) {
 function srvDrawer(id) {
   const x = srvById(id), op = fops().op;
   if (!x) {                                            // 换人落到别的端口、或已从清单删掉：进度还在就接着给看
-    const pr = op?.steps && (op.ids || []).includes(id) && !(op.error && renewOpDone(op, id)) ? `<div class="card" id="fpanel">${opProgress(op)}</div>` : "";
+    const pr = op?.steps && (op.ids || []).includes(id) && !(op.error && ["renew", "ka"].includes(op.kind) && !renewOpFailedFor(op, id)) ? `<div class="card" id="fpanel">${opProgress(op)}</div>` : "";
     return dHead(`<span class="fav">?</span>`, esc(id), "组内服务器里已经没有这一台") + `<div class="db">${pr || `<div class="card empty">可能换人时换到了别的端口，或已从主机清单删掉。</div>`}</div>`;
   }
   const now = D.generated, a = x.sample || {}, F = D.fleet, selfView = LIVE && ME && !ME.admin, P = selfView ? {} : fPanel(x), nh = holdCount(x.holder), cmd = `ssh -p ${x.port} ${x.ssh}`, ph = DH.person(x.holder);

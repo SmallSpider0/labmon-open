@@ -303,7 +303,7 @@ async function fopAct(act, body) {
 }
 const fopBtn = (act, text, cls = "", hint = "", type = "button") => `<button type="${type}" class="btn ${cls}" data-fop="${act}" ${hint ? tip(hint) : ""}>${text}</button>`;
 // 单台按期「本期不续」豁免（#319/#908）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页、renewChip 唯一实现
-const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
+const skipInfo = x => { const r = x?.lease_end ? ownProp(fops().auto_renew?.skip, x.id) : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
 const skipBadge = x => {
   const r = skipInfo(x);
   if (!r) return "";
@@ -327,17 +327,19 @@ function slotAutoRenewOn(x) {
   const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
   if (x.platform_kind === "other" || h?.platform_kind === "other") return false;
   if (map && typeof map === "object") {
-    if (Object.prototype.hasOwnProperty.call(map, x.id)) return map[x.id] === true;
-    if (h?.id && Object.prototype.hasOwnProperty.call(map, h.id)) return map[h.id] === true;
+    const mv = ownProp(map, x.id);
+    if (mv !== undefined) return mv === true;
+    const hv = h?.id ? ownProp(map, h.id) : undefined;
+    if (hv !== undefined) return hv === true;
     return false;
   }
   const isScm = !!(x.mine || isPromotedSrv(x) || srvById(x.id) || (h?.platform && h.platform_kind !== "other") || (x.platform && x.platform_kind !== "other"));
   if (!isScm) return false;
-  if (ar.enabled) return true;
-  const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
-  return inPoolScm && poolAutoRenewOn(h.pool_id);
+  // 与后端 fleetops.slot_auto_renew_enabled 严格同序：池主机独立看池级/pool_enabled，绝不被非池全局 ar.enabled 覆盖
+  if (h?.pool_id) return poolAutoRenewOn(h.pool_id);
+  return ar.enabled === true;
 }
-const autoRenewBlockReason = x => x && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
+const autoRenewBlockReason = x => x && !skipInfo(x) ? (ownProp(fops().auto_renew?.blocked, x.id) || "") : "";
 function autoRenewBlockText(x) {
   const why = autoRenewBlockReason(x);
   if (!why) return "";
@@ -478,7 +480,7 @@ const skipExemptionItems = x => [skipRenewItem(x), skipRecoverItem(x)].filter(Bo
 function fPanel(x) {
   const o = fops(), op = o.op, one = ids => (ids || []).length === 1 ? ids[0] : null;
   let h = "", sid = null, pool = null;
-  if (op?.steps && (!x || (((op.ids || []).includes(x.id) && !(op.error && renewOpDone(op, x.id))) || op.conn?.sid === x.id))) {
+  if (op?.steps && (!x || (((op.ids || []).includes(x.id) && !(op.error && ["renew", "ka"].includes(op.kind) && !renewOpFailedFor(op, x.id))) || op.conn?.sid === x.id))) {
     h = opProgress(op); sid = [op.conn?.sid, one(op.ids)].find(i => i && srvById(i)) || null; pool = sid ? null : op.pool;
   } else if (FWIZ && (!x || FWIZ.sid === x.id)) { h = wizForm(); sid = FWIZ.sid; pool = FWIZ.pool; }
   if (h && FERR && !x) h += `<div class="rn-err">${esc(FERR)}</div>`;

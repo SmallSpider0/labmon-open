@@ -1524,28 +1524,34 @@ function registerRenewAlertTier(ctx) {
     // 首页 homeKpiAlertData(false) 对受阻升格机 h-blk 只计 1 次（不重复）
     const homeItems = run(CA, "homeKpiAlertData(false).items.map(x => x.html)");
     ok(homeItems.filter(x => x.includes("自动受阻机") || x.includes("h-blk")).length === 1, "首页受阻升格机不应由 alertsOf 与 fleetAlerts 双重告警：" + JSON.stringify(homeItems));
-    // 5. 普通用户 D.fleet.scope="self" 下：名下已入池机在 fleetAlerts 中静默，未入池机临期保留提醒
+    // 5. 普通用户 D.fleet.scope="self"（严格按 SELF_FLEET_KEYS，不含 pool_id/host_id/promoted）：
+    //    异 ID 升格池机（经 h.platform.fleet_id 关联）与无 h 但 manage.hosted=true 的升格机均静默，未入池自管机保留提醒
     const SSelf = JSON.parse(JSON.stringify(OVU));
     SSelf.hosts = [
-      mkHost("u-pool-srv", "池内机", {pool_id: "p1", pool_label: "A100 池"}),
+      mkHost("gpu-pool-u1", "池内异ID机", {pool_id: "p1", pool_label: "A100 池", platform: {pool: "pub", fleet_id: "srv-u-pool-alias"}}),
     ];
     SSelf.fleet = {
       scope: "self", error: null, mine: [],
       servers: [
-        mkSrv("u-pool-srv", "AMY", {pool_id: "p1", lease_end: end}),
-        mkSrv("u-own-srv", "AMY", {lease_end: end}),
+        mkSrv("srv-u-pool-alias", "AMY", {lease_end: end, manage: {hosted: true, on: false, state: "hosted"}}),
+        mkSrv("srv-u-other-hosted", "AMY", {lease_end: end, manage: {hosted: true, on: false, state: "hosted"}}),
+        mkSrv("u-own-srv", "AMY", {lease_end: end, manage: {hosted: false, on: false, state: "opt_out"}}),
       ],
     };
     const CSelf = accCtx(SSelf, {...USER_ME, name: "amy", fleet_person: "AMY"}, "#/");
     const falSelf = run(CSelf, "fleetAlerts(true, false)");
-    ok(!falSelf.some(m => m.includes("u-pool-srv")), "普通用户 self fleet 中已入池服务器不应弹红警：" + JSON.stringify(falSelf));
+    ok(!falSelf.some(m => m.includes("srv-u-pool-alias")), "真实 SELF_FLEET_KEYS 下普通用户异 ID 升格池机不应弹红警：" + JSON.stringify(falSelf));
+    ok(!falSelf.some(m => m.includes("srv-u-other-hosted")), "普通用户 self fleet 中已被托管升格且不可见的服务器不应弹红警：" + JSON.stringify(falSelf));
     ok(falSelf.some(m => m.includes("u-own-srv") && m.includes("需在平台续租")), "普通用户 self fleet 中未入池服务器临期应保留提醒：" + JSON.stringify(falSelf));
 
-    // 6. R2 熔断边界全覆盖：已过期 / tried 熔断失败（op.json 已清空）/ needs_ka / 会话不可续登 / window_h=force=0
+    // 6. R2 熔断与红队 11 项全覆盖：已过期 / tried 熔断与 ok=null 悬空 / 抢卡阻塞 / 3 机批量 [A,B,C] /
+    //    普通开保活失败 / 升格机仅平台侧有租期 / 借用机 needKa / 旧快照池级关闭 / 续登冷却晚于租期 / 原型键 / 本期不续+预备三处一致
     const edgeRes = run(CA, `(() => {
       const hOk = D.hosts.find(x => x.id === "h-auto-dl"), sFleet = srvById("srv-fleet-auto");
+      const hMan = D.hosts.find(x => x.id === "h-manual"), sMan = srvById("h-manual");
+      const sAlias = srvById("srv-alias"), hAlias = D.hosts.find(x => x.id === "gpu-pool-1");
       const origEndH = hOk.lease_end, origEndS = sFleet.lease_end, origRn = hOk.renew;
-      const ar = D.fleet.ops.auto_renew, origSess = D.fleet.ops.session, origBoot = D.fleet.ops.boot;
+      const ar = D.fleet.ops.auto_renew, origSess = D.fleet.ops.session, origBoot = D.fleet.ops.boot, origGrab = D.fleet.ops.grab;
       // 6a. 已过期（leaseLeft <= 0）即使开启自动续租且 blocked/op 均空，alertsOf/fleetAlerts 必报红警，KPI 徽章标红「已过期」
       hOk.lease_end = D.generated - 600; hOk.renew = null;
       sFleet.lease_end = D.generated - 600;
@@ -1562,7 +1568,7 @@ function registerRenewAlertTier(ctx) {
       };
       hOk.lease_end = origEndH; hOk.renew = origRn; sFleet.lease_end = origEndS;
 
-      // 6b. auto_renew.tried 失败熔断（op.json 已清空，blocked 也为空或仅有温和段普通提示）
+      // 6b. auto_renew.tried 失败熔断 + ok=null 重启悬空（op 清空时必报，op 真在跑 renew 时不误报）
       ar.tried = {
         "h-auto-dl": {lease_end: origEndH, force: {t: D.generated - 120, ok: false, err: "强续配额满"}},
         "srv-fleet-auto": {lease_end: origEndS, gentle: {t: D.generated - 120, ok: false, err: "提交超时"}},
@@ -1574,36 +1580,126 @@ function registerRenewAlertTier(ctx) {
         kpiForce: homeKpiLeaseRow(hOk, false),
         alGentleF: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")).join("\\n"),
       };
+      // ok=null 悬空（无在途 renew）
+      ar.tried = {"h-auto-dl": {lease_end: origEndH, force: {t: D.generated - 300, ok: null, err: null}}};
+      ar.blocked = oldBlk;
+      const stuckForceAl = alertsOf(hOk).map(a => a.msg).join("\\n");
+      // 真正在跑 renew 时 ok=null 不误报悬空
+      D.fleet.ops.op = {kind: "renew", active: true, error: null, ids: ["h-auto-dl"], steps: [{name: "续租", state: "run"}], servers: {}};
+      const runningNullAl = alertsOf(hOk).map(a => a.msg).join("\\n");
+      D.fleet.ops.op = null;
+      // gentle ok=null 且关强续（force_renew_min=0）
+      const origForceM = ar.force_renew_min;
+      ar.force_renew_min = 0;
+      ar.tried = {"srv-fleet-auto": {lease_end: origEndS, gentle: {t: D.generated - 300, ok: null, err: null}}};
+      const stuckGentleF = fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")).join("\\n");
+      ar.force_renew_min = origForceM;
       // 旧期号的 tried 与原型链属性不得误触发
       ar.tried = {"h-auto-dl": {lease_end: origEndH - 7 * 86400, force: {ok: false, err: "旧期号"}}};
-      ar.blocked = oldBlk;
-      const staleTryOk = alertsOf(hOk).length === 0 && !autoRenewTryFail(["toString"], origEndH);
+      const staleTryOk = alertsOf(hOk).length === 0 && !autoRenewTryFail(["toString", "constructor"], origEndH);
       ar.tried = {};
 
-      // 6c. needs_ka=true 且在 24h 内（blocked 为空时仍不得静默）
+      // 6c. 抢卡占用（needs_reconcile / cleanup_failed）阻断自动续租不得静默且不承诺强续；waiting 不阻断静默
+      D.fleet.ops.grab = {counts: {attention: 1}, by_sid: {"h-auto-dl": {id: "g1", status: "needs_reconcile"}, "srv-fleet-auto": {id: "g2", status: "waiting"}}};
+      ar.blocked = {...oldBlk, "h-auto-dl": "在跑任务（train）"};
+      const grabRes = {
+        alRec: alertsOf(hOk).map(a => a.msg).join("\\n"),
+        kpiRec: homeKpiLeaseRow(hOk, false).badge,
+        alWaitF: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")),
+      };
+      ar.blocked = oldBlk; D.fleet.ops.grab = origGrab;
+
+      // 6d. needs_ka=true（含借用机绝不误提继续恢复按钮，且优先级压过 blocked 不误承诺强续）
       D.fleet.ops.boot = {...(origBoot || {}), "h-auto-dl": {needs_ka: true}, "srv-fleet-auto": {needs_ka: true}};
+      ar.blocked = {...oldBlk, "h-auto-dl": "请先完成远端恢复"};
       const kaRes = {
         alH: alertsOf(hOk).map(a => a.msg).join("\\n"),
         alF: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")).join("\\n"),
         kpiH: homeKpiLeaseRow(hOk, false).badge.label,
       };
-      D.fleet.ops.boot = origBoot;
+      hOk.borrow = {holder: "OWNER", until: origEndH};
+      const kaBorrowAl = alertsOf(hOk).map(a => a.msg).join("\\n");
+      hOk.borrow = null; ar.blocked = oldBlk; D.fleet.ops.boot = origBoot;
 
-      // 6d. 平台会话明确失效且自动续登熔断（blocked 为空如 window_h 未覆盖时仍不得静默）
+      // 6e. 平台会话不可用：tripped 与退避/冷却晚于到期时刻均破除静默且不承诺强续
       D.fleet.ops.session = {logged_in: false, state: "expired", auto_relogin: true, tripped: true};
+      ar.blocked = {...oldBlk, "h-auto-dl": "平台自动续登已熔断"};
       const sessRes = {
         alH: alertsOf(hOk).map(a => a.msg).join("\\n"),
         alF: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")).join("\\n"),
       };
-      D.fleet.ops.session = origSess;
+      D.fleet.ops.session = {logged_in: false, state: "expired", auto_relogin: true, tripped: false, backoff: {attempts: 2, next_retry_at: origEndH + 600}};
+      const sessBoLateAl = alertsOf(hOk).map(a => a.msg).join("\\n");
+      D.fleet.ops.session = {logged_in: false, state: "expired", auto_relogin: true, tripped: false, cooldown_until: origEndS + 600};
+      const sessCoolLateF = fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")).join("\\n");
+      ar.blocked = oldBlk; D.fleet.ops.session = origSess;
 
-      // 6e. window_h=0 且 force_renew_min=0（后端不会触发任何自动续租段）不得静默
-      const origWin = ar.window_h, origForce = ar.force_renew_min;
+      // 6f. window_h=0 且 force_renew_min=0（后端不会触发任何自动续租段）不得静默
+      const origWin = ar.window_h;
       ar.window_h = 0; ar.force_renew_min = 0;
       const zeroSchedAl = alertsOf(hOk).map(a => a.msg).join("\\n");
-      ar.window_h = origWin; ar.force_renew_min = origForce;
+      ar.window_h = origWin; ar.force_renew_min = origForceM;
 
-      return {expNormal, expReady, tryFailRes, staleTryOk, kaRes, sessRes, zeroSchedAl};
+      // 6g. 3 机批量续租 [A=srv-alias, B=h-manual, C=srv-fleet-auto]：A 已 ka，B 失败，C 未轮到不背锅（含 B 在 _srv 前失败归因）
+      const oldEndAlias = hAlias.lease_end, oldEndSAlias = sAlias.lease_end;
+      hAlias.lease_end = sAlias.lease_end = D.generated + 7 * 86400;
+      D.fleet.ops.op = {
+        kind: "renew", active: false, error: "B 提交失败",
+        ids: ["srv-alias", "h-manual", "srv-fleet-auto"],
+        steps: [{name: "克隆重开", state: "err", note: "B 提交失败"}],
+        servers: {"srv-alias": {stopped: true, up: true, ka: true}, "h-manual": {stopped: true}},
+      };
+      const threeBatch = {
+        aAl: alertsOf(hAlias), bAl: alertsOf(hMan).map(a => a.msg).join("\\n"),
+        cFal: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")),
+        cPanel: fPanel(sFleet).h, bPanel: fPanel(sMan).h,
+      };
+      // B 在 _srv 前抛错（servers 仅有 A.ka=true）：归因给 B，不归因给 C
+      D.fleet.ops.op = {
+        kind: "renew", active: false, error: "B 配额满",
+        ids: ["srv-alias", "h-manual", "srv-fleet-auto"],
+        steps: [{name: "检查配额", state: "err", note: "B 配额满"}],
+        servers: {"srv-alias": {ka: true}},
+      };
+      const preSrvFail = {
+        bFail: renewOpFailedFor(D.fleet.ops.op, "h-manual"),
+        cFail: renewOpFailedFor(D.fleet.ops.op, "srv-fleet-auto"),
+      };
+      // 6h. 普通组内机开保活失败（5 天租期、非受管、非 needs_ka）不归入续租恢复红警
+      sFleet.lease_end = D.generated + 5 * 86400;
+      D.fleet.ops.op = {kind: "ka", active: false, error: "卡上有实验", ids: ["srv-fleet-auto"], steps: [{name: "开保活", state: "err"}], servers: {}};
+      const plainKaRes = {
+        fal: fleetAlerts(true, false).filter(m => m.includes("srv-fleet-auto")),
+        dot: fDot(sFleet),
+      };
+      D.fleet.ops.op = null;
+      sFleet.lease_end = origEndS; hAlias.lease_end = oldEndAlias; sAlias.lease_end = oldEndSAlias;
+
+      // 6i. 升格机仅平台侧有 lease_end（h.lease_end=null）时首页去重不漏报
+      const oldHSkipEnd = D.hosts.find(x => x.id === "h-skip").lease_end;
+      D.hosts.find(x => x.id === "h-skip").lease_end = null;
+      const srvOnlyLeaseItems = homeKpiAlertData(false).items.map(x => x.html).filter(t => t.includes("本期不续机") || t.includes("h-skip"));
+      D.hosts.find(x => x.id === "h-skip").lease_end = oldHSkipEnd;
+
+      // 6j. 旧快照缺 enabled_by_id 时池主机优先看 pool_enabled（不被全局 enabled=true 覆盖）
+      const oldMap = ar.enabled_by_id, oldEn = ar.enabled, oldPoolEn = ar.pool_enabled;
+      delete ar.enabled_by_id; ar.enabled = true; ar.pool_enabled = false;
+      const poolOffOverride = {on: slotAutoRenewOn(hOk), al: alertsOf(hOk).map(a => a.msg).join("\\n")};
+      ar.enabled_by_id = oldMap; ar.enabled = oldEn; ar.pool_enabled = oldPoolEn;
+
+      // 6k. 原型链键（constructor）防护与「本期不续 + 已预备」三处口径一致
+      const protoBlockSafe = autoRenewBlockReason({id: "constructor"}) === "" && grabTaskForSrv("constructor") === null && !needsKa({id: "constructor"});
+      const hSkip = D.hosts.find(x => x.id === "h-skip"), sSkip = srvById("h-skip");
+      const oldSkipRn = hSkip.renew;
+      hSkip.renew = {stage: "deadline", mode: "deadline", state: "waiting", why: "软截止控流"};
+      const skipPrepSync = {
+        hostAl: alertsOf(hSkip).map(a => a.msg).join("\\n"),
+        fleetAl: fleetLeaseAlert(sSkip) || "",
+        kpiBadge: homeKpiLeaseRow(hSkip, false).badge.label,
+      };
+      hSkip.renew = oldSkipRn;
+
+      return {expNormal, expReady, tryFailRes, stuckForceAl, runningNullAl, stuckGentleF, staleTryOk, grabRes, kaRes, kaBorrowAl, sessRes, sessBoLateAl, sessCoolLateF, zeroSchedAl, threeBatch, preSrvFail, plainKaRes, srvOnlyLeaseItems, poolOffOverride, protoBlockSafe, skipPrepSync};
     })()`);
     has(edgeRes.expNormal.alH, "已过期且自动续租不再触发", "开启自动续租但已过期的主机必须保留红警");
     has(edgeRes.expNormal.alF, "已过期且自动续租不再触发", "开启自动续租但已过期的组内机必须进 fleetAlerts 红警");
@@ -1614,12 +1710,37 @@ function registerRenewAlertTier(ctx) {
     has(edgeRes.tryFailRes.alForce, "临期强续已失败熔断（强续配额满）", "force 强续熔断即使 op.json 清空也必须优先于普通 blocked 进红警");
     ok(edgeRes.tryFailRes.kpiForce.badge.label === "自动续租失败", "tried 强续熔断时 KPI 徽章应标「自动续租失败」");
     has(edgeRes.tryFailRes.alGentleF, "自动续租温和段已失败熔断（提交超时）", "gentle 温和段熔断且 blocked 为空时组内机应保留红警");
+    has(edgeRes.stuckForceAl, "异常中断未结清", "服务重启留下 force ok=null 悬空记录时必须破除静默");
+    ok(edgeRes.runningNullAl === "", "在途 renew 进行中的 ok=null 不应误报悬空失败：" + edgeRes.runningNullAl);
+    has(edgeRes.stuckGentleF, "异常中断未结清", "关闭强续且 gentle ok=null 悬空时组内机必须破除静默");
     ok(edgeRes.staleTryOk, "跨租期旧 tried 记录与原型链属性不得误触发红警");
+    has(edgeRes.grabRes.alRec, "自动抢卡占用中（待核对），自动续租已暂停", "抢卡待核对阻断自动续租时临期必报红警");
+    ok(!edgeRes.grabRes.alRec.includes("将于到期前"), "抢卡阻断时绝不能误承诺临期强续：" + edgeRes.grabRes.alRec);
+    ok(edgeRes.grabRes.kpiRec.cls === "b-bad" && edgeRes.grabRes.kpiRec.label === "抢卡待核对", "抢卡待核对 KPI 徽章应标红");
+    ok(edgeRes.grabRes.alWaitF.length === 0, "普通守候中 waiting 抢卡不阻断自动续租静默：" + JSON.stringify(edgeRes.grabRes.alWaitF));
     has(edgeRes.kaRes.alH, "继续恢复", "needs_ka 待恢复的临期主机不得静默");
+    ok(!edgeRes.kaRes.alH.includes("将于到期前"), "needs_ka 待恢复时绝不能误承诺临期强续：" + edgeRes.kaRes.alH);
     has(edgeRes.kaRes.alF, "待恢复", "needs_ka 待恢复的临期组内机不得静默");
     ok(edgeRes.kaRes.kpiH === "worker 待恢复", "needs_ka 主机 KPI 徽章应显示「worker 待恢复」");
-    has(edgeRes.sessRes.alH, "平台自动续登已熔断", "会话不可续登的临期主机即使未进 blocked 窗口也不得静默");
+    has(edgeRes.kaBorrowAl, "等待看板采集恢复", "借用机 needs_ka 应提示等待看板采集恢复");
+    ok(!edgeRes.kaBorrowAl.includes("点击「继续恢复」"), "借用机 needs_ka 绝不提示不存在的「继续恢复」按钮：" + edgeRes.kaBorrowAl);
+    has(edgeRes.sessRes.alH, "平台自动续登已熔断", "会话不可续登的临期主机不得静默");
+    ok(!edgeRes.sessRes.alH.includes("将于到期前"), "会话已死时绝不能误承诺临期强续：" + edgeRes.sessRes.alH);
     has(edgeRes.sessRes.alF, "平台自动续登已熔断", "会话不可续登的临期组内机也不得静默");
+    has(edgeRes.sessBoLateAl, "平台续登退避重试晚于租期到期", "续登退避晚于到期时刻应破除静默");
+    has(edgeRes.sessCoolLateF, "平台续登冷却晚于租期到期", "续登冷却晚于到期时刻组内机应破除静默");
     has(edgeRes.zeroSchedAl, "到期", "window_h=0 且 force_renew_min=0 时自动续租不会触发，临期不得静默");
+    ok(edgeRes.threeBatch.aAl.length === 0, "3 机批量中已成功 A 零红警");
+    has(edgeRes.threeBatch.bAl, "B 提交失败", "3 机批量中失败 B 正常报红警");
+    ok(edgeRes.threeBatch.cFal.length === 0 && edgeRes.threeBatch.cPanel === "", "3 机批量中尚未轮到的 C 不应继承 B 的失败或错面板：" + JSON.stringify(edgeRes.threeBatch));
+    has(edgeRes.threeBatch.bPanel, "B 提交失败", "3 机批量中失败 B 详情面板正常显示");
+    ok(edgeRes.preSrvFail.bFail === true && edgeRes.preSrvFail.cFail === false, "B 在写 _srv 前失败应精准归因 B 而不波及 C");
+    ok(edgeRes.plainKaRes.fal.length === 0 && edgeRes.plainKaRes.dot === "var(--ok)", "普通组内机开保活失败不应误报为续租恢复红警：" + JSON.stringify(edgeRes.plainKaRes));
+    ok(edgeRes.srvOnlyLeaseItems.length === 1, "升格机仅平台侧有租期时首页去重不得双边漏报：" + JSON.stringify(edgeRes.srvOnlyLeaseItems));
+    ok(edgeRes.poolOffOverride.on === false && edgeRes.poolOffOverride.al.includes("到期"), "旧快照池级关闭不得被全局 enabled=true 覆盖");
+    ok(edgeRes.protoBlockSafe, "blocked / grab.by_sid / boot 必须防 constructor 原型链穿透");
+    has(edgeRes.skipPrepSync.hostAl, "本期不续", "本期不续+已预备时主机告警应保留本期不续");
+    has(edgeRes.skipPrepSync.fleetAl, "本期不续", "本期不续+已预备时组内告警应保留本期不续");
+    ok(edgeRes.skipPrepSync.kpiBadge === "本期不续", "本期不续+已预备时 KPI 徽章应一致标本期不续");
   });
 }
