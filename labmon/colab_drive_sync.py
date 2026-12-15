@@ -1596,11 +1596,29 @@ def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str, str]:
     return last_gen, committed_tok, obs_tok, ckpt_err
 
 
+def _slot_declares_missing_ckpt(d: Path) -> bool:
+    """判断槽位目录是否已删 ckpt.pt 但 ckpt_meta.json 仍声明 ckpt_size。"""
+    if (d / "ckpt.pt").exists():
+        return False
+    mp = d / "ckpt_meta.json"
+    if not mp.is_file():
+        return False
+    try:
+        meta = json.loads(mp.read_text(encoding="utf-8-sig"))
+        return isinstance(meta, dict) and meta.get("ckpt_size") is not None
+    except (OSError, ValueError):
+        return False
+
+
 def _collect_pruned_slots(src: Path) -> List[str]:
-    """收集所有已裁剪大权重（存在 .prune_ckpt 且不含 ckpt.pt）的槽位相对路径（根槽位用 '.' 表示）。"""
+    """收集所有已裁剪大权重（.prune_ckpt 或待持久化的缺权重 .purge_remote）的槽位相对路径（根槽位用 '.' 表示）。"""
     out: Set[str] = set()
     for m in src.rglob(".prune_ckpt"):
         if not (m.parent / "ckpt.pt").exists():
+            rel = m.parent.relative_to(src).as_posix()
+            out.add(rel if rel else ".")
+    for m in src.rglob(".purge_remote"):
+        if _slot_declares_missing_ckpt(m.parent):
             rel = m.parent.relative_to(src).as_posix()
             out.add(rel if rel else ".")
     return sorted(out)
@@ -1769,6 +1787,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     ckpt_dest_dir = Path(ckpt_dest_raw) if ckpt_dest_raw else None
     auto_extract = bool(cfg.get("auto_extract", False))
     state_path = (ckpt_dest_dir / SYNC_STATE_FILE) if ckpt_dest_dir else None
+    _, _, _, prev_ckpt_err = _read_ckpt_snapshot(ckpt_dest_dir)
 
     write_sync_state(state_path, stage="pulling", clock=client.clock)
     try:
@@ -1816,6 +1835,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
 
         restored_tok = ""
         restored_gen = ""
+        restored_ckpt = False
         if ckpt_remote_spec and ckpt_dest_dir is not None:
             ckpt_segs = enforce_user_fence(ckpt_remote_spec, pool_root=pool_root, user=user, write=False)
             ckpt_dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1827,6 +1847,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     _restore_from_manifest(client, manifest, ckpt_dest_dir, atomic_replace=True)
                     restored_gen = str(manifest.get("generation") or "")
                     restored_tok = str(manifest.get("sync_token") or "")
+                    restored_ckpt = True
                 else:
                     # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容（防首次中断被误判恢复成功）
                     children = client.list_children(ckpt_fid, use_cache=False)
@@ -1841,10 +1862,22 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     tok_p = ckpt_dest_dir / ".sync_token"
                     if tok_p.is_file():
                         restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
-        write_sync_state(
-            state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
-            err_kind="", ckpt_err_kind="" if ckpt_remote_spec else None, clock=client.clock,
-        )
+                    restored_ckpt = True
+        if restored_ckpt:
+            write_sync_state(
+                state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
+                err_kind="", ckpt_err_kind="", clock=client.clock,
+            )
+        elif prev_ckpt_err:
+            write_sync_state(
+                state_path, stage="error", err_kind=prev_ckpt_err,
+                ckpt_err_kind=prev_ckpt_err, clock=client.clock,
+            )
+        else:
+            write_sync_state(
+                state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
+                err_kind="", ckpt_err_kind=None, clock=client.clock,
+            )
         return {"marker": "SYNC_IN_OK", "token": restored_tok, "generation": restored_gen, "files": pulled_count}
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", err_kind=exc.kind, clock=client.clock)
@@ -2100,6 +2133,9 @@ def _reclaim_remote_objects(
             elif rel_dir:
                 client.delete_path(ckpt_segs + [s for s in rel_dir.split("/") if s])
             if not errors:
+                # 若槽位已删权重但元数据仍声明 ckpt_size，消耗 .purge_remote 前先落盘 .prune_ckpt，保后续重推不报 seqlock
+                if _slot_declares_missing_ckpt(marker_p.parent):
+                    (marker_p.parent / ".prune_ckpt").write_text("", encoding="utf-8")
                 marker_p.unlink(missing_ok=True)
         except DriveSyncError as exc:
             if exc.kind == "auth":
@@ -2284,11 +2320,15 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
                 _link_or_copy(Path(src_s), Path(dst_s), copy_mutable=True)
                 return dst_s
 
-            def _ignore_stage(_cur: str, names: List[str]) -> Set[str]:
-                return {
-                    n for n in names
-                    if n == stage.name or n.startswith("labmon_drive_out_") or not _is_valid_manifest_rel(n, allow_seq=False)
-                }
+            def _ignore_stage(cur: str, names: List[str]) -> Set[str]:
+                cur_p = Path(cur)
+                ignored: Set[str] = set()
+                for n in names:
+                    if n == stage.name or n.startswith("labmon_drive_out_"):
+                        ignored.add(n)
+                    elif not (cur_p / n).is_dir() and not _is_valid_manifest_rel(n, allow_seq=False):
+                        ignored.add(n)
+                return ignored
 
             shutil.copytree(out_dir, stage / "output", copy_function=_copy_link, ignore=_ignore_stage, dirs_exist_ok=True)
 

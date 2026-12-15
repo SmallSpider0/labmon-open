@@ -954,6 +954,11 @@ class SeqlockAndManifestTest(SmallTest):
             with self.assertRaises(CDS.DriveSyncError):
                 CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote, "run_id": "inst-1"})
             state.faults.clear()
+            # 2.5) pull 指向不存在的远端断点目录时未实际恢复断点，严禁清除既有 ckpt_err_kind
+            CDS.action_pull(cli, {"ckpt_remote_spec": "pool/users/alice/projects/p1/ck_missing_remote", "ckpt_dest_dir": str(ck)})
+            st_after_miss = json.loads((ck / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(st_after_miss.get("ckpt_err_kind"), "network")
+            self.assertEqual(st_after_miss.get("stage"), "error")
             # 3) 此时执行 push-out 严禁覆盖未恢复断点错误或置 final_ok=True，Agent 必须阻断释卡
             r_out = CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(work), "ckpt_dir": str(ck), "run_id": "inst-1"})
             self.assertFalse(r_out["final_ok"])
@@ -980,19 +985,22 @@ class SeqlockAndManifestTest(SmallTest):
         cli = self._client(state)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1) 目录混有 .tmp / .sync_state.json / .seq 与合法 ok.txt -> 仅上传 ok.txt 且 pull 恢复成功
+            # 1) 目录混有 .tmp 文件 / .sync_state.json / .seq、results.tmp/ 目录内合法文件与 ok.txt
             w1 = root / "w1"
             (w1 / "checkpoints").mkdir(parents=True)
+            (w1 / "results.tmp").mkdir(parents=True)
             (w1 / "ok.txt").write_text("good", encoding="utf-8")
+            (w1 / "results.tmp" / "ok.txt").write_text("in-tmp-dir", encoding="utf-8")
             (w1 / "result.tmp").write_text("temp", encoding="utf-8")
             (w1 / "checkpoints" / CDS.SYNC_STATE_FILE).write_text("{}", encoding="utf-8")
             (w1 / "checkpoints" / ".seq").write_text("2\n", encoding="utf-8")
             out_r1 = "pool/users/alice/projects/p1/runs/filter_ok"
             r1 = CDS.action_push_out(cli, {"dest_remote_spec": out_r1, "base_dir": str(w1), "out_dir": str(w1), "run_id": "i1"})
-            self.assertEqual(r1["files"], 1)
+            self.assertEqual(r1["files"], 2)
             dl1 = root / "dl1"
             CDS.action_pull(cli, {"remote_spec": out_r1, "dest_dir": str(dl1)})
             self.assertEqual((dl1 / "output" / "ok.txt").read_text(encoding="utf-8"), "good")
+            self.assertEqual((dl1 / "output" / "results.tmp" / "ok.txt").read_text(encoding="utf-8"), "in-tmp-dir")
             self.assertFalse((dl1 / "output" / "result.tmp").exists())
             # 2) 仅含控制/临时文件 -> 过滤后按空产物拒交
             w2 = root / "w2"
@@ -1028,9 +1036,21 @@ class SeqlockAndManifestTest(SmallTest):
             self.assertEqual(r2["prune_errors"], [])
             self.assertNotIn(old_w_id, state.items)
             self.assertFalse((ck / ".purge_remote").exists())
+            self.assertTrue((ck / ".prune_ckpt").is_file())
             new_m = json.loads(state.items[m_id]["data"].decode("utf-8"))
             self.assertNotIn("ckpt.pt", new_m["files"])
+            self.assertEqual(new_m.get("pruned_slots"), ["."])
             self.assertIn(new_m["files"]["ckpt_log.jsonl"]["id"], state.items)
+            # 连续二次推送与恢复到新目录后再推均不报 seqlock
+            (ck / ".sync_token").write_text("rp-3\n", encoding="utf-8")
+            r3 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r3["marker"], "CKPT_SYNC_OK")
+            ck_pull = Path(td) / "ck_root_pull"
+            CDS.action_pull(cli, {"ckpt_remote_spec": ck_remote, "ckpt_dest_dir": str(ck_pull)})
+            self.assertTrue((ck_pull / ".prune_ckpt").is_file())
+            (ck_pull / ".sync_token").write_text("rp-4\n", encoding="utf-8")
+            r4 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_pull), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r4["marker"], "CKPT_SYNC_OK")
 
 
 class DriveAuthAndBudgetTest(SmallTest):
