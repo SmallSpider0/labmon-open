@@ -71,7 +71,7 @@
 | 62 | CLI 保活状态文案 | worker `ka_lines`（`labmon worker status`、`api.status` 共用） |
 | 63 | CLI 单机 CPU 状态文案 | worker `cpu_line`（`worker status`、`worker fit`、`api.status` 共用） |
 | 64 | 保活被拉起对抗检测、ka.sh 日志归属与进程启动时刻 | worker `ka_restarted` / `ka_caller` / `ka_others` / `Worker.ka_fought` / `ka_gone` / `ka_groups_by_gpu` / `ka_groups` / `started_at` / `Worker.load_prev` |
-| 65 | 停保活失败（`ka_stuck`）逐卡判定 | worker `Worker.ka_stop` / `ka_note` / `ka_stuck`、`keepalive.ka_card_stuck`；看板 `borrow.finish` / `check`；页面 `alertsOf`（overview_js/core.js） |
+| 65 | 停保活失败（`ka_stuck`）逐卡判定与可回收保活显存 | worker `Worker.ka_stop` / `ka_note` / `ka_stuck`、`keepalive.ka_card_stuck` / `ka_proc_reclaimable` / `ka_reclaim_vram`（`fit.fit_snapshot` 与 `pool._card_sched_free_mb` 共用）；看板 `borrow.finish` / `check`；页面 `alertsOf`（overview_js/core.js） |
 | 66 | 保活看门狗冻结与解冻 | worker `watchdogs`（`script_of`、`refs`、`ours`）、`freeze`、`thaw`、`Worker.watch`、`held_locks`、`Worker.note_seen`、`Worker.lock_busy`、`Worker.ka_wait`；看板 `borrow.finish`；页面 `borrowSec` |
 | 67 | 平台在途操作判定、状态汇总与脱敏展示 | `fleetops._live`、`fleetops.busy_ops`、`fleetops.busy`、`fleetops.op_view`；页面 `hostOpLabel` / `hostOpTip` / `hostOpBadge`（common.js） |
 | 68 | 自用主机映射为组内台与 worker 侧平台探测状态 | `fleetboot.mine`、`fleetboot.worker_probe_state`；页面 `workerSec`（overview_js/fleet.js） |

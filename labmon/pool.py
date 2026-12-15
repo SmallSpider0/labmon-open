@@ -26,7 +26,7 @@ from . import util
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
-from .worker.keepalive import ka_card_stuck
+from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
@@ -588,6 +588,7 @@ def _free_gpu_count(st: dict, fl: dict | None = None) -> int:
 def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
     """一台在线非 drain 主机所有可调度卡（含空闲卡与非独占拼卡）的最大单卡可用显存（MiB，向下取整，#1151）。
     与 _free_gpu_count 共用 _host_gpu_card_flags，优先采用 worker 权威记账 room.gpus（已扣减在跑任务显存记账、keep 与 vram_cap），
+    并复用 worker.keepalive.ka_reclaim_vram 加回放行前可由 worker 停止的保活显存（受物理总显存扣 keep/unacct 与 vram_cap 封顶）；
     排除整机独占、独占卡、已占 MPS 卡、留卡排空、owner/unacct 与卡住的保活；无法证实余量时保守跳过返回 None。"""
     fl = _host_gpu_card_flags(st) if fl is None else fl
     gs = fl["gs"]
@@ -604,6 +605,17 @@ def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
     room_gpus = rg_raw if isinstance(rg_raw, dict) else None
     room_keep = rk_raw if isinstance(rk_raw, dict) else {}
     room_cap = rc_raw if isinstance(rc_raw, dict) else {}
+    ka_rec = ka_reclaim_vram(st)
+    ka_st_raw = st.get("keepalive")
+    ka_st = cast(dict, ka_st_raw) if isinstance(ka_st_raw, dict) else {}
+    ka_nonrec: dict[str, float] = {}
+    if ka_st.get("ctl") is False:
+        for proc in st.get("gpu_procs") or ():
+            if isinstance(proc, dict) and proc.get("owner") == "keepalive" and proc.get("uuid") is not None:
+                mb = _num_or_none(proc.get("mb"))
+                if mb is not None and mb > 0:
+                    uu_p = str(proc["uuid"])
+                    ka_nonrec[uu_p] = ka_nonrec.get(uu_p, 0.0) + mb
     best: int | None = None
     for pos, g in enumerate(gs):
         if not isinstance(g, dict):
@@ -617,23 +629,32 @@ def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
         is_busy = bool(uu and uu in busy_u)
         if is_busy and (uu in excl_u or g.get("backend") == "mps"):
             continue
+        tot = _num_or_none(g.get("total"))
+        cap_v = _num_or_none(room_cap.get(uu)) if (has_room and uu) else None
+        keep_v = _num_or_none(room_keep.get(uu)) if (has_room and uu) else None
+        unacct_v = _num_or_none(g.get("unacct_mb"))
         avail_f: float | None = None
         if room_gpus is not None and uu and uu in room_gpus:
             rv = _num_or_none(room_gpus.get(uu))
             if rv is None or rv < 0:
                 continue
-            avail_f = rv
+            ka_mb = float(ka_rec.get(uu, 0.0))
+            avail_f = rv + ka_mb
+            if ka_mb > 0:
+                ceil_v: float | None = None
+                if tot is not None and tot > 0:
+                    ceil_v = max(0.0, tot - max(0.0, keep_v or 0.0) - max(0.0, unacct_v or 0.0))
+                if cap_v is not None and cap_v > 0:
+                    ceil_v = cap_v if ceil_v is None else min(ceil_v, cap_v)
+                if ceil_v is not None:
+                    avail_f = min(avail_f, max(rv, ceil_v))
         elif not is_busy:
-            # 仅对空闲卡在缺少 room.gpus[uu] 时按 min(total, vram_cap) - keep - unacct 保守估算；
+            # 仅对空闲卡在缺少 room.gpus[uu] 时按 min(total, vram_cap) - keep - unacct - 不可停保活 保守估算；
             # 在跑拼卡无 worker 显存记账时绝不按物理 used 虚报，保守跳过
-            tot = _num_or_none(g.get("total"))
             if tot is None or tot <= 0:
                 continue
-            cap_v = _num_or_none(room_cap.get(uu)) if (has_room and uu) else None
             eff_tot = min(tot, cap_v) if (cap_v is not None and cap_v > 0) else tot
-            keep_v = _num_or_none(room_keep.get(uu)) if (has_room and uu) else None
-            unacct_v = _num_or_none(g.get("unacct_mb"))
-            avail_f = max(0.0, eff_tot - max(0.0, keep_v or 0.0) - max(0.0, unacct_v or 0.0))
+            avail_f = max(0.0, eff_tot - max(0.0, keep_v or 0.0) - max(0.0, unacct_v or 0.0) - ka_nonrec.get(uu, 0.0))
         else:
             continue
         avail = max(0, int(math.floor(avail_f)))

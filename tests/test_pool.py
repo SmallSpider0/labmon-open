@@ -3815,6 +3815,55 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         self.assertEqual((sc_one["crank_n"], sc_ranks["p-amy"], sc_ranks["p-bob"]),
                          (res_one["crank_n"], one_ranks["amy"], one_ranks["bob"]))
 
+    def test_card_sched_free_mb_reclaims_stoppable_keepalive_only(self):
+        """#1151 P2 回归：单卡可用余量复用 worker.keepalive.ka_reclaim_vram 加回可停保活显存并封顶，拒绝加回不可控/卡住/外部显存。"""
+        from labmon.worker.fit import fit_snapshot
+        # 1. 可停保活：room.gpus=1000 + 可回收保活 22000 = 23000，与 fit_snapshot 严格同口径
+        st_ok = {
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 49140, "used": 23000, "free": 26140}]},
+            "keepalive": {"ctl": True, "stuck": None},
+            "gpu_procs": [{"uuid": "G0", "owner": "keepalive", "mb": 22000.0}],
+            "room": {"gpus": {"G0": 1000.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_ok), 23000)
+        self.assertEqual(P._card_sched_free_mb(st_ok), int(fit_snapshot(st_ok)["cards"][0]["free"]))
+        # 2. keepalive.ctl=False（不可停保活）：有 room.gpus 时不加回，无 room.gpus 降级时保守扣减
+        st_noctl = {**st_ok, "keepalive": {"ctl": False, "stuck": None}}
+        self.assertEqual(P._card_sched_free_mb(st_noctl), 1000)
+        st_noctl_noroom = {**st_noctl, "room": {}}
+        self.assertEqual(P._card_sched_free_mb(st_noctl_noroom), 49140 - 22000)
+        # 3. 多卡局部卡住：卡 0 stuck 不加回且跳过，卡 1 未卡住正常加回
+        st_multi = {
+            "info": {"gpus": [
+                {"i": 0, "uuid": "G0", "total": 49140, "used": 24000, "free": 25140},
+                {"i": 1, "uuid": "G1", "total": 49140, "used": 22000, "free": 27140},
+            ]},
+            "keepalive": {"ctl": True, "stuck": {"t0": 1, "n": 2, "why": "busy", "gpus": [0]}},
+            "gpu_procs": [
+                {"uuid": "G0", "owner": "keepalive", "mb": 20000.0},
+                {"uuid": "G1", "owner": "keepalive", "mb": 18000.0},
+            ],
+            "room": {"gpus": {"G0": 5000.0, "G1": 3000.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_multi), 21000)
+        # 4. 采样错拍超总显存 / vram_cap 封顶：不超过 min(total - keep - unacct, vram_cap)
+        st_cap = {
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "total": 24576, "unacct_mb": 1024}]},
+            "keepalive": {"ctl": True, "stuck": None},
+            "gpu_procs": [{"uuid": "G0", "owner": "keepalive", "mb": 12000.0}],
+            "room": {"gpus": {"G0": 18000.0}, "keep": {"G0": 2048.0}},
+            "running": [], "external": [],
+        }
+        self.assertEqual(P._card_sched_free_mb(st_cap), 24576 - 2048 - 1024)
+        st_vcap = {**st_cap, "room": {"gpus": {"G0": 2000.0}, "vram_cap": {"G0": 16384.0}}}
+        st_vcap["gpu_procs"] = [{"uuid": "G0", "owner": "keepalive", "mb": 20000.0}]
+        self.assertEqual(P._card_sched_free_mb(st_vcap), 16384)
+        # 5. 外部进程 owner="other" 绝不加回，且卡不可调度返回 None
+        st_ext = {**st_ok, "gpu_procs": [{"uuid": "G0", "owner": "other", "mb": 22000.0}]}
+        self.assertIsNone(P._card_sched_free_mb(st_ext))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """worker 保活停启、看门狗（watchdogs / freeze / thaw）与借来主机（guest）逻辑。"""
 import glob
 import json
+import math
 import os
 import re
 import signal
@@ -143,6 +144,48 @@ def ka_card_stuck(stuck, card_idx=None):
     if isinstance(gs, (list, tuple, set)) and gs:
         return card_idx in gs
     return True
+
+
+def ka_proc_reclaimable(proc, ka_ctl, ka_stuck, u2i):
+    """status.json gpu_procs 中单条进程是否属于放行前可由 worker 停止并回收显存的保活（唯一实现，#1151）：
+    fit.fit_snapshot 与 ka_reclaim_vram 共用。"""
+    if not isinstance(proc, dict) or proc.get("owner") != "keepalive" or ka_ctl is False:
+        return False
+    uu = proc.get("uuid")
+    if uu is None:
+        return False
+    return not ka_card_stuck(ka_stuck, u2i.get(str(uu)))
+
+
+def ka_reclaim_vram(st):
+    """status.json 中各卡可由 worker 在放行前回收的保活显存 {uuid: mb}（唯一实现，#1151）：
+    fit.fit_snapshot 与 pool._card_sched_free_mb 共用。
+    仅计入 owner=='keepalive'、keepalive.ctl 非 False 且该卡未处于 keepalive.stuck 的有限正显存。"""
+    if not isinstance(st, dict):
+        return {}
+    ka_st = st.get("keepalive")
+    if not isinstance(ka_st, dict):
+        ka_st = {}
+    ka_ctl = ka_st.get("ctl", True)
+    if ka_ctl is False:
+        return {}
+    ka_stuck = ka_st.get("stuck")
+    info = st.get("info")
+    gs = info.get("gpus") if isinstance(info, dict) else None
+    u2i = {}
+    for pos, g in enumerate(gs or ()):
+        if isinstance(g, dict) and g.get("uuid") is not None:
+            u2i[str(g["uuid"])] = g["i"] if g.get("i") is not None else pos
+    out = {}
+    for proc in st.get("gpu_procs") or ():
+        if not ka_proc_reclaimable(proc, ka_ctl, ka_stuck, u2i):
+            continue
+        mb = proc.get("mb")
+        if isinstance(mb, bool) or not isinstance(mb, (int, float)) or not math.isfinite(mb) or mb <= 0:
+            continue
+        uu = str(proc["uuid"])
+        out[uu] = out.get(uu, 0.0) + float(mb)
+    return out
 
 
 def ka_lines(st):

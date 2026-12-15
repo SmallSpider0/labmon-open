@@ -45,7 +45,7 @@ def fit_snapshot(st):
     ka_st = st.get("keepalive") or {}
     ka_stuck = ka_st.get("stuck")
     ka_ctl = ka_st.get("ctl", True)
-    u2i = {g["uuid"]: g["i"] for g in info.get("gpus") or [] if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+    u2i = {str(g["uuid"]): g["i"] for g in info.get("gpus") or [] if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None}
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
     mem_info = info.get("mem") if isinstance(info.get("mem"), dict) else {}
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
@@ -54,13 +54,10 @@ def fit_snapshot(st):
              **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
     by = {j["name"]: j for j in jobs}
-    ka, gp = {}, []
-    for g in st.get("gpu_procs") or []:
-        # 可停保活加回空闲显存，其余进程保留给独占判定。
-        if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
-            ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
-        else:
-            gp.append(dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None))
+    ka = _K.ka_reclaim_vram(st)
+    gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None)
+          for g in st.get("gpu_procs") or []
+          if not _K.ka_proc_reclaimable(g, ka_ctl, ka_stuck, u2i)]
     unacct_set = set(room.get("unacct") or ())
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True,
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
