@@ -1400,23 +1400,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     for k in list(work["susp"]):                       # 挂起记录留到任务结束后记完账（3 天足够）
         if t - work["susp"][k]["t"] > 3 * 86400:
             del work["susp"][k]
-    busy = [ln for ln in snap["lanes"] if ln.get("unfinished")]
-    # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
-    prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
-    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
-    if not prep:
-        all_end = cast(float | None, snap["all_done_ts"])
-        dom = [ln.get("eta_reasons") for ln in busy if not ln.get("paused") and ln.get("eta_reasons") and (
-            all_end is None or (ln.get("eta_ts") is not None and (ln["eta_ts"] - t) >= 0.85 * max(0.0, all_end - t))
-        )]
-        proj_ers = merge_eta_reasons(dom)
-        if proj_ers:
-            snap["eta_reasons"] = proj_ers
-        if all_end is not None and any(not ln.get("paused") and ln.get("eta_hi") for ln in busy):
-            hi_cand = max((ln.get("eta_hi") or ln["eta_ts"] for ln in busy if not ln.get("paused") and ln.get("eta_ts") is not None), default=None)
-            proj_hi = clean_eta_hi(hi_cand, all_end)
-            if proj_hi is not None:
-                snap["eta_hi"] = proj_hi
+    _recompute_all_done_ts(snap, t)
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
@@ -2411,30 +2395,64 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
             j["after"] = pl["after"]          # 等到谁跑完才轮到它（[[项目, 任务]]），时间线在空档上写
         pt1, end = pl["t1"], j["eta_ts"]
 
-def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
-    """计划项：配置的在前，自动归组的按首次出现排在后面（颜色记在状态里不随顺序变）；各项的状态、任务计数、实际/估时、预计完成。"""
+def _recompute_all_done_ts(snap: dict, t: float) -> None:
+    """按当前车道重算项目级 all_done_ts / eta_reasons / eta_hi（唯一实现，供 _lanes 与查看者视图重算共用）。"""
+    busy = [ln for ln in (snap.get("lanes") or ()) if isinstance(ln, dict) and ln.get("unfinished")]
+    # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
+    prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
+    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
+    snap.pop("eta_reasons", None)
+    snap.pop("eta_hi", None)
+    if not prep:
+        all_end = cast(float | None, snap["all_done_ts"])
+        dom = [ln.get("eta_reasons") for ln in busy if not ln.get("paused") and ln.get("eta_reasons") and (
+            all_end is None or (ln.get("eta_ts") is not None and (ln["eta_ts"] - t) >= 0.85 * max(0.0, all_end - t))
+        )]
+        proj_ers = merge_eta_reasons(dom)
+        if proj_ers:
+            snap["eta_reasons"] = proj_ers
+        if all_end is not None and any(not ln.get("paused") and ln.get("eta_hi") for ln in busy):
+            hi_cand = max((ln.get("eta_hi") or ln["eta_ts"] for ln in busy if not ln.get("paused") and ln.get("eta_ts") is not None), default=None)
+            proj_hi = clean_eta_hi(hi_cand, all_end)
+            if proj_hi is not None:
+                snap["eta_hi"] = proj_hi
+
+
+def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: dict[str, dict] | None = None) -> None:
+    """计划项（唯一实现，供 collect.build 与查看者视图重算共用）：配置的在前，自动归组的按首次出现排在后面（颜色记在状态里不随顺序变）；各项的状态、任务计数、实际/估时、预计完成。"""
     groups = cfg["groups"]
     ids = {g["id"] for g in groups}
     colors = state.setdefault("auto_group_colors", {})
-    fixed = {g["color"] for g in groups}
+    fixed = {g["color"] for g in groups if g.get("color")}
     auto_groups = []
     for j in snap["jobs"]:
-        gid = j["group"]
+        gid = j.get("group")
         if gid and gid not in ids:
             ids.add(gid)
-            auto_groups.append({"id": gid, "label": gid + "*", "color": pick_color(colors, gid, fixed), "auto": True})
+            prev_a = (prev_groups or {}).get(gid) or {}
+            auto_groups.append({
+                "id": gid,
+                "label": prev_a.get("label") or (gid + "*"),
+                "color": prev_a.get("color") or pick_color(colors, gid, fixed),
+                "auto": True,
+            })
     all_groups = groups + auto_groups
     pcol = snap.get("project_color")
     for g in all_groups:
-        js = [j for j in snap["jobs"] if j["group"] == g["id"]]
-        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
+        gid = g["id"]
+        prev_g = (prev_groups or {}).get(gid) or {}
+        js = [j for j in snap["jobs"] if j.get("group") == gid]
+        st = {s: sum(j.get("status") == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
         marked = False
         dw = g.get("done_when")
-        if dw:
+        if isinstance(dw, dict) and dw.get("file") and dw.get("pattern") and dw.get("src"):
             try:
                 marked = re.search(dw["pattern"], Path(dw["file"]).read_text(encoding="utf-8"), re.M) is not None
             except OSError:
                 pass
+        elif prev_g.get("done_when") and prev_g.get("status") == "完成":
+            marked = True
+        has_dw = bool(dw or prev_g.get("done_when"))
         if marked and not (st["running"] or st["queued"] or st["unknown"]):   # 队列里还有任务或结果未确认时不误报完成
             status = "完成"
         elif st["running"]:
@@ -2442,15 +2460,20 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
         elif st["queued"]:
             status = "排队中"
         elif js:
-            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if dw else "完成")
+            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if has_dw else "完成")
         else:
             status = "未排队"
-        unfinished = [j for j in js if j["status"] in ("running", "queued")]
+        unfinished = [j for j in js if j.get("status") in ("running", "queued")]
         ends = [j.get("eta_ts") for j in unfinished]
         gcol, _ = effective_group_color(g, len(all_groups), pcol)
-        snap["groups"].append({"id": g["id"], "label": g["label"], "color": gcol, "status": status, "auto": g.get("auto", False),
-                               "done_when": {"file": Path(dw["src"]).name, "pattern": dw["pattern"]} if dw else None,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
-                               "total": len(js), **st, "ratios": sorted(ratios.get(g["id"], {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
+        dw_view = (
+            {"file": Path(dw["src"]).name, "pattern": dw["pattern"]}
+            if (isinstance(dw, dict) and dw.get("src"))
+            else (dw if isinstance(dw, dict) else prev_g.get("done_when"))
+        )
+        snap["groups"].append({"id": gid, "label": g.get("label") or prev_g.get("label") or gid, "color": gcol, "status": status, "auto": g.get("auto", False),
+                               "done_when": dw_view,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
+                               "total": len(js), **st, "ratios": sorted(ratios.get(gid, {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
                                "eta_ts": max(ends) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
 
 
@@ -3172,143 +3195,62 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> 
 
 
 def recompute_view_derived_state(snap: dict, cfg: dict | None, t: float) -> None:
-    """在查看者视图裁剪或无主项目补建 Colab 池车道/任务后，同步重算 groups、no_work_since、跑空告警与 all_done_ts（R1 P2-1）。"""
+    """在查看者视图裁剪或无主项目补建 Colab 池车道/任务后，直接复用 _groups / _recompute_all_done_ts / _no_work 唯一实现同步重算派生状态（R1 P2-1 / R3 P1-2）。"""
     pid = str((cfg or {}).get("id") or snap.get("id") or snap.get("project") or "")
-    jobs = [j for j in (snap.get("jobs") or ()) if isinstance(j, dict)]
-    lanes = [ln for ln in (snap.get("lanes") or ()) if isinstance(ln, dict)]
 
-    # 1. 重算 groups（复用 _groups 相同状态机口径，保留原有颜色、done_when 与 ratios）
+    # 1. 直接复用 _groups 唯一实现重算计划项
     if "groups" in snap or (cfg and cfg.get("groups")):
-        prev_by_id = {str(g["id"]): g for g in (snap.get("groups") or ()) if isinstance(g, dict) and g.get("id")}
-        cfg_groups = list((cfg or {}).get("groups") or ())
+        prev_list = [g for g in (snap.get("groups") or ()) if isinstance(g, dict) and g.get("id")]
+        prev_by_id = {str(g["id"]): g for g in prev_list}
         base_groups: list[dict] = []
         seen_ids: set[str] = set()
-        for cg in cfg_groups:
+        for cg in (cfg or {}).get("groups") or ():
             gid = str(cg["id"])
             seen_ids.add(gid)
             base_groups.append(cg)
-        for pg in (snap.get("groups") or ()):
-            if isinstance(pg, dict) and pg.get("id") and not pg.get("auto"):
-                gid = str(pg["id"])
-                if gid not in seen_ids:
-                    seen_ids.add(gid)
-                    base_groups.append(pg)
-        auto_groups: list[dict] = []
-        colors: dict[str, str] = {
-            gid: str(pg["color"]) for gid, pg in prev_by_id.items() if pg.get("auto") and pg.get("color")
+        for pg in prev_list:
+            if not pg.get("auto") and str(pg["id"]) not in seen_ids:
+                seen_ids.add(str(pg["id"]))
+                base_groups.append(pg)
+        view_state = {
+            "auto_group_colors": {
+                gid: str(pg["color"]) for gid, pg in prev_by_id.items() if pg.get("auto") and pg.get("color")
+            }
         }
-        fixed = {str(g.get("color")) for g in base_groups if g.get("color")}
-        for j in jobs:
-            gid = j.get("group")
-            if gid and str(gid) not in seen_ids:
-                gids = str(gid)
-                seen_ids.add(gids)
-                prev_a = prev_by_id.get(gids) or {}
-                auto_groups.append({
-                    "id": gids,
-                    "label": prev_a.get("label") or (gids + "*"),
-                    "color": prev_a.get("color") or pick_color(colors, gids, fixed),
-                    "auto": True,
-                })
-        all_groups = base_groups + auto_groups
-        pcol = snap.get("project_color")
-        rebuilt_groups: list[dict] = []
-        for g in all_groups:
-            gid = str(g["id"])
-            prev_g = prev_by_id.get(gid) or {}
-            js = [j for j in jobs if j.get("group") == gid]
-            st = {s: sum(j.get("status") == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
-            dw = g.get("done_when")
-            marked = False
-            if isinstance(dw, dict) and dw.get("file") and dw.get("pattern") and Path(str(dw["file"])).is_file():
-                try:
-                    marked = re.search(dw["pattern"], Path(str(dw["file"])).read_text(encoding="utf-8"), re.M) is not None
-                except OSError:
-                    pass
-            elif prev_g.get("done_when") and prev_g.get("status") == "完成":
-                marked = True
-            has_dw = bool(dw or prev_g.get("done_when"))
-            if marked and not (st["running"] or st["queued"] or st["unknown"]):
-                status = "完成"
-            elif st["running"]:
-                status = "运行中"
-            elif st["queued"]:
-                status = "排队中"
-            elif js:
-                status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if has_dw else "完成")
-            else:
-                status = "未排队"
-            unfinished = [j for j in js if j.get("status") in ("running", "queued")]
-            ends = [float(j["eta_ts"]) for j in unfinished if isinstance(j.get("eta_ts"), (int, float))]
-            gcol, _ = effective_group_color(g, len(all_groups), pcol)
-            dw_view = (
-                {"file": Path(str(dw["src"])).name, "pattern": dw["pattern"]}
-                if (isinstance(dw, dict) and dw.get("src"))
-                else prev_g.get("done_when")
-            )
-            rebuilt_groups.append({
-                "id": gid,
-                "label": g.get("label") or prev_g.get("label") or gid,
-                "color": gcol,
-                "status": status,
-                "auto": bool(g.get("auto", False)),
-                "done_when": dw_view,
-                "total": len(js),
-                **st,
-                "ratios": list(prev_g.get("ratios") or ()),
-                "eta_ts": max(ends) if unfinished and len(ends) == len(unfinished) else None,
-            })
-        snap["groups"] = rebuilt_groups
+        view_ratios = {
+            gid: {str(r.get("cls", i)): r for i, r in enumerate(pg.get("ratios") or ()) if isinstance(r, dict)}
+            for gid, pg in prev_by_id.items()
+            if pg.get("ratios")
+        }
+        snap["groups"] = []
+        _groups({"id": pid, "groups": base_groups}, snap, view_state, view_ratios, prev_groups=prev_by_id)
 
-    # 2. 重算 all_done_ts
+    # 2. 直接复用 _recompute_all_done_ts 唯一实现重算 all_done_ts
     if "all_done_ts" in snap:
-        busy = [ln for ln in lanes if ln.get("unfinished")]
-        prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
-        snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
+        _recompute_all_done_ts(snap, t)
 
-    # 3. 同步重算 no_work_since 与跑空告警（消除排队任务与「暂时没实验」矛盾，撤权裁剪为空后补回空闲状态）
+    # 3. 直接复用 _no_work 唯一实现重算 no_work_since 与跑空告警
     if "no_work_since" in snap or "alerts" in snap:
-        has_unfinished = any(ln.get("unfinished") for ln in lanes) or any(
-            j.get("status") in ("running", "queued") for j in jobs
-        )
-        if not has_unfinished and pid:
-            vis_hids = {str(h.get("id") or "") for h in (snap.get("hosts") or ()) if isinstance(h, dict)}
-            glob_snap = snapshot()
-            if isinstance(glob_snap, dict):
-                has_unfinished = any(
-                    isinstance(j, dict) and j.get("project") == pid
-                    for e in (glob_snap.get("hosts") or ())
-                    if isinstance(e, dict) and str(e.get("id") or "") in vis_hids
-                    for k in ("running", "waiting")
-                    for j in ((e.get("status") or {}).get(k) or ())
-                )
-        alerts = list(snap.get("alerts") or ()) if isinstance(snap.get("alerts"), list) else None
-        if has_unfinished:
-            snap["no_work_since"] = None
-            if alerts is not None:
-                snap["alerts"] = [a for a in alerts if not (isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:"))]
-        else:
-            last_end = max([float(j.get("end_ts") or 0) for j in jobs] + [0.0])
-            prev_nw = snap.get("no_work_since")
-            since = float(prev_nw) if isinstance(prev_nw, (int, float)) else (last_end if last_end > 0 else t)
-            snap["no_work_since"] = since
-            if alerts is not None:
-                cleaned: list[dict[str, Any]] = [
-                    a for a in alerts
-                    if not isinstance(a, dict) or (
-                        not is_host_link_down(a)
-                        and not (str(a.get("key") or "").startswith("host_expiring:") and a.get("to") == "agent")
-                        and str(a.get("key") or "").split(":")[0] not in ("disk_low", "idle")
-                    )
-                ]
-                has_nw_alert = any(isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:") for a in cleaned)
-                if last_end > 0 and t - since < NO_WORK_WAKE_S and not has_nw_alert and pid:
-                    cleaned.append(alert(
-                        f"no_work:{round(since)}", "agent",
-                        f"项目从 {fmt_time(since)} 起没有活了：各车道跑空，也没有在等的任务。要接着跑就把下一批追加到各台的长期清单"
-                        f"（先 labmon worker fit <主机> <目录> <清单> --list --project {pid} 看能开几条车道）；确实做完了不用管",
-                    ))
-                snap["alerts"] = cleaned
+        vis_hids = {str(h.get("id") or "") for h in (snap.get("hosts") or ()) if isinstance(h, dict)}
+        glob_raw = snapshot()
+        vis_glob = {
+            "hosts": [
+                e for e in ((glob_raw or {}).get("hosts") or ())
+                if isinstance(e, dict) and str(e.get("id") or "") in vis_hids
+            ]
+        }
+        had_alerts = isinstance(snap.get("alerts"), list)
+        orig_alerts = list(snap["alerts"]) if had_alerts else []
+        had_nw_alert = any(isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:") for a in orig_alerts)
+        prev_nw = snap.get("no_work_since")
+        quiet = float(prev_nw) if (had_nw_alert and isinstance(prev_nw, (int, float))) else 0.0
+        snap["alerts"] = [
+            a for a in orig_alerts
+            if not (isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:"))
+        ]
+        _no_work({"id": pid}, snap, vis_glob, quiet, t)
+        if not had_alerts:
+            snap.pop("alerts", None)
 
 
 def dir_name(name: str) -> str:

@@ -1637,6 +1637,21 @@ def save_provider_state(
                 if not isinstance(cur_u, (int, float)) or req_t > float(cur_u):
                     merged["updated"] = req_t
 
+        pending_spans = [
+            dict(x) for x in (merged.get("pending_inst_spans") or ())
+            if isinstance(x, Mapping) and x.get("host_id")
+        ]
+        # 余额推进高水位结算后自动裁剪已完全 <= req_t 的待结算实例区间（零 Schema 变更，R3 P2-2）
+        if balance_settled:
+            kept_spans = [
+                sp for sp in pending_spans
+                if not isinstance(sp.get("ended_at"), (int, float)) or float(sp["ended_at"]) > req_t
+            ]
+            if kept_spans:
+                merged["pending_inst_spans"] = kept_spans[-200:]
+            else:
+                merged.pop("pending_inst_spans", None)
+
         synced_ps, _ = _sync_pstate_drive_views(merged, members)
         conn.execute(
             "UPDATE colab_pools SET provider_state = ?, updated_at = ? WHERE pool_id = ?",
@@ -1645,15 +1660,116 @@ def save_provider_state(
 
         if balance_settled and settle_t0 is not None and delta_cu > 0:
             new_act = synced_ps.get("active")
+            combined_recs: list[Mapping[str, Any]] = list(active_recs)
+            if pending_spans:
+                combined_recs.extend(pending_spans)
             _settle_cu_delta_in_tx(
                 conn, pid, canon_owner,
                 t0=settle_t0, t1=req_t,
                 delta_cu=delta_cu,
                 active_count=int(new_act) if isinstance(new_act, int) else None,
-                active_recs=active_recs,
+                active_recs=combined_recs,
             )
         DB.colab_bump_gen(conn, kind="balance")
     return synced_ps
+
+
+def record_ended_instance(
+    owner: str,
+    span: Mapping[str, Any] | None,
+    *,
+    last_ended_at: float | None = None,
+    create_if_missing: bool = False,
+    t: float | None = None,
+) -> None:
+    """持久化已结束/将清理/被替换的临时实例计费区间与 last_ended_at（备机静默跳过、零 Schema 变更，R3 P2-2）。"""
+    if not LS.primary():
+        return
+    if not isinstance(owner, str) or not USER_ID_RE.fullmatch(owner):
+        return
+    ensure_migrated()
+    now = util.now() if t is None else float(t)
+    canon_owner = _canonical_user(owner)
+    pid = colab_pool_id(canon_owner)
+
+    with DB.colab_write_tx("记录已结束临时实例待结算计费区间") as conn:
+        row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            if not create_if_missing:
+                return
+            _ensure_pool_row_in_tx(conn, canon_owner, t=now)
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+        cur_ps = _json_loads_dict(row[0] if row else "{}")
+        changed = False
+
+        if isinstance(last_ended_at, (int, float)) and not isinstance(last_ended_at, bool):
+            et = round(float(last_ended_at), 3)
+            prev_end = cur_ps.get("last_ended_at")
+            if not isinstance(prev_end, (int, float)) or et > float(prev_end):
+                cur_ps["last_ended_at"] = et
+                changed = True
+
+        if isinstance(span, Mapping):
+            hid = str(span.get("host_id") or "")
+            iid = str(span.get("instance_id") or "")
+            s0 = span.get("started_at")
+            e1 = span.get("ended_at")
+            if (
+                hid
+                and isinstance(s0, (int, float)) and not isinstance(s0, bool)
+                and isinstance(e1, (int, float)) and not isinstance(e1, bool)
+            ):
+                s0_f = round(float(s0), 3)
+                e1_f = round(float(e1), 3)
+                cur_hwm_t = cur_ps.get("balance_updated")
+                if e1_f > s0_f and (not isinstance(cur_hwm_t, (int, float)) or e1_f > float(cur_hwm_t)):
+                    cr = span.get("cu_rate")
+                    cu_r = round(float(cr), 4) if isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0 else None
+                    entry: dict[str, Any] = {
+                        "host_id": hid,
+                        "instance_id": iid,
+                        "project": str(span.get("project") or "") or None,
+                        "colab_pool": str(span.get("colab_pool") or "") or None,
+                        "billing_kind": str(span.get("billing_kind") or "") or None,
+                        "started_at": s0_f,
+                        "ended_at": e1_f,
+                        "cu_rate": cu_r,
+                        "state": "down",
+                    }
+                    raw_list = [dict(x) for x in (cur_ps.get("pending_inst_spans") or ()) if isinstance(x, Mapping) and x.get("host_id")]
+                    # 裁剪已完全落在最新余额高水位之前的旧区间
+                    if isinstance(cur_hwm_t, (int, float)):
+                        raw_list = [
+                            x for x in raw_list
+                            if not isinstance(x.get("ended_at"), (int, float)) or float(x["ended_at"]) > float(cur_hwm_t)
+                        ]
+                    merged_hit = False
+                    for idx, ex in enumerate(raw_list):
+                        if str(ex.get("host_id") or "") == hid and str(ex.get("instance_id") or "") == iid:
+                            ex_s0 = float(ex.get("started_at") or s0_f)
+                            ex_e1 = float(ex.get("ended_at") or e1_f)
+                            ex["started_at"] = round(min(ex_s0, s0_f), 3)
+                            ex["ended_at"] = round(max(ex_e1, e1_f), 3)
+                            if cu_r is not None:
+                                ex["cu_rate"] = cu_r
+                            if entry["colab_pool"]:
+                                ex["colab_pool"] = entry["colab_pool"]
+                            if entry["billing_kind"]:
+                                ex["billing_kind"] = entry["billing_kind"]
+                            raw_list[idx] = ex
+                            merged_hit = True
+                            break
+                    if not merged_hit:
+                        raw_list.append(entry)
+                    cur_ps["pending_inst_spans"] = raw_list[-200:]
+                    changed = True
+
+        if changed:
+            conn.execute(
+                "UPDATE colab_pools SET provider_state = ?, updated_at = ? WHERE pool_id = ?",
+                (_json_dumps(cur_ps), now, pid),
+            )
+            DB.colab_bump_gen(conn, kind="balance")
 
 
 def save_drive_summary(

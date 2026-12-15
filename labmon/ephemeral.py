@@ -1080,6 +1080,9 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
         raise EphemeralError(429, f"项目 {pid} 活跃临时主机已达上限 {MAX_ACTIVE_PER_PROJECT} 台，请等待旧实例退出或离线后再接入")
 
     same_inst = bool(old and old.get("instance_id") == iid)
+    if not same_inst and raw_old is not None:
+        end_old = float(raw_old.get("down_at") or t) if raw_old.get("state") == "online" else float(raw_old.get("down_at") or raw_old.get("last_seen") or t)
+        _record_colab_ended_unlocked(raw_old, end_old)
     if old and not same_inst:
         old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
         if old_running:
@@ -1760,10 +1763,12 @@ def sync_agent_state(
         })
         save_json(_file(hid), rec)
         _log_agent_sync(hid, pid, rec, timing, t)
-        if closing and not pending and rec.get("released"):
-            from . import colabpool as CLP
-            CLP.confirm_instance_stopped(hid, str(rec.get("instance_id") or "") or None, t=t)
-        return {
+        stop_confirm = (
+            (hid, str(rec.get("instance_id") or "") or None, t)
+            if (closing and _is_release_confirmed(rec))
+            else None
+        )
+        res = {
             "project": pid,
             "want_stop": want_stop,
             "closing": closing,
@@ -1771,6 +1776,10 @@ def sync_agent_state(
             "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
+    if stop_confirm is not None:
+        from . import colabpool as CLP
+        CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
+    return res
 
 
 def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str | None = None) -> None:
@@ -1778,6 +1787,11 @@ def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str |
     from . import agent as AG
     AG.revoke_token(hid, token_hash=token_hash, instance_id=instance_id)
     AG.clear_host(hid)
+
+
+def _is_release_confirmed(rec: Mapping[str, Any]) -> bool:
+    """判断临时实例是否已确认释放停机（唯一判定：state=='down' 且 released is True，供推模式/Agent/人工确认清理共用，R3 P1-1/P2-1）。"""
+    return rec.get("state") == "down" and bool(rec.get("released"))
 
 
 def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> None:
@@ -1806,9 +1820,9 @@ def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool
             return False
         reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
         _confirm_release_unlocked(hid, rec, reason=reason, t=t)
-        from . import colabpool as CLP
-        CLP.confirm_instance_stopped(hid, instance_id, t=t)
-        return True
+    from . import colabpool as CLP
+    CLP.confirm_instance_stopped(hid, instance_id, t=t)
+    return True
 
 
 def finalize_closed_agent(
@@ -2230,6 +2244,9 @@ def _push_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_r
 
 
 def _retire_push_predecessor(hid: str, old: dict | None, same_inst: bool, raw_old: dict | None, t: float) -> None:
+    if not same_inst and raw_old is not None:
+        end_old = float(raw_old.get("down_at") or t) if raw_old.get("state") == "online" else float(raw_old.get("down_at") or raw_old.get("last_seen") or t)
+        _record_colab_ended_unlocked(raw_old, end_old)
     if old and not same_inst:
         old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
         if old_running:
@@ -2272,10 +2289,11 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         release_reason, jobs = rec["release_reason"], rec["jobs"]
         state, want_stop = rec["state"], rec["want_stop"]
         save_json(_file(hid), rec)
+        stop_confirm: tuple[str, str | None, float] | None = None
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
-            from . import colabpool as CLP
-            CLP.confirm_instance_stopped(hid, iid, t=float(down_at))
+            if _is_release_confirmed(rec):
+                stop_confirm = (hid, iid, float(down_at))
             if old is not None and old.get("state") == "online" and same_inst and released and not lost_jobs:
                 close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
                 log_events([{
@@ -2289,6 +2307,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
 
         dups = _dup_running_unlocked([r for r in recs if r["host_id"].lower() != hid.lower()], pid, iid, jobs) if state == "online" else []
         warnings = [f"duplicate_job:{jid}" for jid in dups]
+
+    if stop_confirm is not None:
+        from . import colabpool as CLP
+        CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
 
     resp: dict = {
         "ok": True,
@@ -3302,8 +3324,8 @@ def _resolve_instance_binding(
 
 
 def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
-    """在写锁内把已结束 Colab 实例的最大结束时间戳按字段增量写入归属 Colab 池（绝不覆盖并发余额/Drive）。"""
-    if not _is_colab_rec(rec) or not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool):
+    """在写锁内把已结束/将清理/被替换的临时实例未结算计费区间（及 Colab 实例的 last_ended_at）增量写入归属池（绝不覆盖并发余额/Drive，R3 P2-2）。"""
+    if not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool):
         return
     et = round(float(ended_at), 3)
     if not math.isfinite(et) or et <= 0:
@@ -3311,13 +3333,13 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
     if not LS.primary():
         return
     pid = rec.get("project")
-    if not pid:
+    hid = str(rec.get("host_id") or "")
+    if not pid and not rec.get("colab_pool"):
         return
     from . import colabpool as CLP
     from . import users as U
     lease_map = CLP.active_pool_hosts_map()
     cands: list[str] = []
-    hid = str(rec.get("host_id") or "")
     if hid and hid in lease_map:
         lp_owner = CLP.colab_pool_owner(lease_map[hid]["pool_id"])
         if lp_owner:
@@ -3325,7 +3347,7 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
     cp_owner = CLP.colab_pool_owner(rec.get("colab_pool") or rec.get("personal_pool"))
     if cp_owner:
         cands.append(cp_owner)
-    owner = U.owner_of(pid)
+    owner = U.owner_of(pid) if pid else None
     if owner:
         cands.append(owner)
     pushed_by = rec.get("pushed_by")
@@ -3340,14 +3362,30 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
         seen.add(acc["name"])
         if _belongs_to_user(rec, acc, lease_map=lease_map):
             targets.append(acc["name"])
+    is_colab = _is_colab_rec(rec)
+    s0_raw = rec.get("started_at") or rec.get("first_seen")
+    s0 = float(s0_raw) if isinstance(s0_raw, (int, float)) and not isinstance(s0_raw, bool) and math.isfinite(float(s0_raw)) else et
+    span = {
+        "host_id": hid,
+        "instance_id": str(rec.get("instance_id") or ""),
+        "project": str(pid or "") or None,
+        "colab_pool": str(rec.get("colab_pool") or "") or None,
+        "billing_kind": str(rec.get("billing_kind") or "") or None,
+        "started_at": round(min(s0, et), 3),
+        "ended_at": et,
+        "cu_rate": rec.get("cu_rate"),
+    } if hid else None
+    create_pool = bool(is_colab or rec.get("colab_pool") or rec.get("cu_rate") is not None)
     for u in targets:
         if not isinstance(u, str) or not USER_ID_RE.fullmatch(u):
             continue
-        cur = _read_colab_file(u)
-        prev = cur.get("last_ended_at")
-        if prev is not None and prev >= et:
-            continue
-        CLP.save_provider_state(u, {}, patch={"last_ended_at": et}, t=et)
+        CLP.record_ended_instance(
+            u,
+            span,
+            last_ended_at=(et if is_colab else None),
+            create_if_missing=create_pool,
+            t=et,
+        )
 
 
 def _user_colab_hosts_info(user: str) -> tuple[bool, float | None, int]:
@@ -4085,6 +4123,8 @@ def cleanup(
     if confirm_released and (hid is None or inst is None):
         raise EphemeralError(400, "确认清理释卡未确认的临时主机必须同时指定 host_id 与 instance_id")
 
+    single_resp: dict | None = None
+    stop_confirms: list[tuple[str, str | None, float]] = []
     with _locked():
         recs = _expire_unlocked(t)
         if hid is not None:
@@ -4114,6 +4154,8 @@ def cleanup(
                 reason = "人工核实已停止实例" if not rec.get("managed_release") else "人工核实已停止实例（托管排空失败恢复）"
                 _confirm_release_unlocked(hid, rec, reason=reason, t=t)
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
+            if confirm_released or _is_release_confirmed(rec):
+                stop_confirms.append((hid, rec_inst or None, t if confirm_released else end_t))
             _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(hid)
             label = rec.get("label") or hid
@@ -4124,47 +4166,56 @@ def cleanup(
                 "who": who,
                 "msg": f"{who} 清理已结束临时主机 {label}（{hid}）的看板记录（保留用量历史）",
             }], t)
-            return {
+            single_resp = {
                 "ok": True,
                 "removed": [hid],
                 "projects": [rec["project"]],
                 "skipped_online": [],
                 "msg": f"已清理临时主机 {label}（保留用量历史）",
             }
-
-        removed: list[str] = []
-        affected: set[str] = set()
-        skipped_online: list[str] = []
-        events: list[dict] = []
-        for rec in recs:
-            rpid = rec.get("project")
-            if pid is not None and rpid != pid:
-                continue
-            if owned_projects is not None:
-                if rpid not in owned_projects:
+        else:
+            removed: list[str] = []
+            affected: set[str] = set()
+            skipped_online: list[str] = []
+            events: list[dict] = []
+            for rec in recs:
+                rpid = rec.get("project")
+                if pid is not None and rpid != pid:
                     continue
-            elif who_role != "admin":
-                continue
-            rhid = rec["host_id"]
-            if not is_cleanable_rec(rec):
-                skipped_online.append(rhid)
-                continue
-            end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
-            _record_colab_ended_unlocked(rec, end_t)
-            _unlink_ephemeral_state(rhid)
-            removed.append(rhid)
-            if rpid:
-                affected.add(rpid)
-            label = rec.get("label") or rhid
-            events.append({
-                "kind": "end",
-                "host": rhid,
-                "project": rpid,
-                "who": who,
-                "msg": f"{who} 清理已结束临时主机 {label}（{rhid}）的看板记录（保留用量历史）",
-            })
-        if events:
-            log_events(events, t)
+                if owned_projects is not None:
+                    if rpid not in owned_projects:
+                        continue
+                elif who_role != "admin":
+                    continue
+                rhid = rec["host_id"]
+                if not is_cleanable_rec(rec):
+                    skipped_online.append(rhid)
+                    continue
+                end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
+                if _is_release_confirmed(rec):
+                    stop_confirms.append((rhid, str(rec.get("instance_id") or "") or None, end_t))
+                _record_colab_ended_unlocked(rec, end_t)
+                _unlink_ephemeral_state(rhid)
+                removed.append(rhid)
+                if rpid:
+                    affected.add(rpid)
+                label = rec.get("label") or rhid
+                events.append({
+                    "kind": "end",
+                    "host": rhid,
+                    "project": rpid,
+                    "who": who,
+                    "msg": f"{who} 清理已结束临时主机 {label}（{rhid}）的看板记录（保留用量历史）",
+                })
+            if events:
+                log_events(events, t)
+    # 锁外统一收敛已确认释卡实例的 Colab 池尝试与租约，杜绝锁嵌套并保证 cleanup --confirm-released 不卡死 stopping/releasing（R3 P2-1）
+    if stop_confirms:
+        from . import colabpool as CLP
+        for c_hid, c_iid, c_t in stop_confirms:
+            CLP.confirm_instance_stopped(c_hid, c_iid, t=c_t)
+    if single_resp is not None:
+        return single_resp
     if removed:
         msg = f"已清理 {len(removed)} 台已结束临时主机（保留用量历史）"
         if skipped_online:
