@@ -532,10 +532,22 @@ body.mini .nav-tag, body.mini .nav-sep { display: none; }
 .bar { position: relative; height: 10px; background: var(--soft); border-radius: 4px; display: flex; }
 .bar.thin { height: 6px; }
 .bar.xs { height: 4px; border-radius: 2px; }
+.schtbl { table-layout: fixed; width: 100%; min-width: 1000px; } /* 固定列宽防成员行展开/收起时各列左右跳动（#1134） */
+.schtbl col.sch-c-w { width: 136px; }
+.schtbl col.sch-c-bar { width: 18%; }
+.schtbl col.sch-c-now { width: 92px; }
+.schtbl col.sch-c-wait { width: 70px; }
+.schtbl col.sch-c-tot { width: 158px; }
+.schtbl col.sch-c-act { width: 196px; }
 tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时人那一行（#23/#1120：可点击展开名下子项目） */
 tr.sch-pp[data-sch-grp] { cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.sch-pp-who { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px; min-width: 0; }
-.sch-tog { margin-left: auto; border: 1px solid var(--line); background: var(--card); color: var(--muted); font: inherit; font-size: 11px; line-height: 18px; padding: 1px 7px; border-radius: 999px; cursor: pointer; white-space: nowrap; }
+.sch-pp-who, .sch-proj-cell { display: flex; align-items: center; gap: 5px 6px; min-width: 0; }
+.sch-pp-who { flex-wrap: nowrap; }
+.sch-pp-who > *, .sch-proj-cell > * { flex: none; }
+.sch-pp-nm, .sch-proj-nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sch-tog { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font: inherit; font-size: 11px; line-height: 18px; padding: 1px 7px; border-radius: 999px; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sch-tog-ic { display: inline-block; width: 1em; text-align: center; transition: transform .14s ease; }
+tr.sch-pp.open .sch-tog-ic { transform: rotate(180deg); }
 .sch-tog:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
 tr.sch-child td:first-child { padding-left: 22px; }
 .bar.big { height: 16px; }
@@ -2217,6 +2229,10 @@ body.more-open { overflow: hidden; }
     font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
 
   /* 调度卡：项目 + 权重在首行，份额条全宽，此刻/平均等与操作按钮免横滑直接点 */
+  .schtbl { table-layout: auto; min-width: 0; }
+  .schtbl colgroup { display: none; }
+  .sch-pp-who, .sch-proj-cell { flex-wrap: wrap; }
+  .sch-proj-nm { white-space: normal; overflow: visible; text-overflow: clip; }
   .schtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: center; }
   .schtbl tr:last-child { border-bottom: 0; }
   .schtbl tr.sch-pp { background: var(--soft); border-radius: 7px; padding: 7px 8px; margin-top: 6px; }
@@ -2225,6 +2241,10 @@ body.more-open { overflow: hidden; }
   .schtbl tr.sch-pp > td:nth-child(2) { grid-column: 1; order: 2; }
   .schtbl tr.sch-pp > td:nth-child(4) { grid-column: 2; order: 2; justify-self: end; white-space: nowrap; }
   .schtbl tr.sch-pp > td:nth-child(3) { grid-column: 1 / -1; order: 3; min-width: 0 !important; }
+  .schtbl tr.sch-pp > td:nth-child(5) { grid-column: 1 / -1; order: 4; }
+  .schtbl tr.sch-pp > td:nth-child(5)::before { content: "累计用量"; display: inline; margin-right: 6px; }
+  .schtbl tr.sch-pp > td:nth-child(6) { grid-column: 1 / -1; order: 5; }
+  .schtbl tr.sch-pp > td:nth-child(6):empty { display: none; }
   .schtbl tr.sch-child td:first-child { padding-left: 8px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(1) { grid-column: 1; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(1) .nw { white-space: normal; }

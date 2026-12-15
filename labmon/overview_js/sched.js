@@ -2234,10 +2234,14 @@ function schedRuleMeta(ps, {hid = false} = {}) {
     grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
+  const flagSummary = [
+    fo.length ? `优先：${fo.map(p => esc(pname(p.id) + flagText("focus", p))).join("、")}` : "",
+    pa.length ? `暂停中：${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")}` : "",
+  ].filter(Boolean).join(" · ");
   const how = `份额按人算（分人/项目两层）：先比人，仅在全池 ≥2 人在跑或排队（竞争态）时按动态切片累计各人 GPU 用量 ÷ 人员权重（默认 1，可在算力池按成员调整，单人独用不攒人层债；无估时任务按保守 30 分钟预记），小的先放；同一人的项目之间优先的先，照旧按全量卡·时 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`
     + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。"
     + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : "");
-  return {on, fo, pa, many, groups, grouped, gUse, rule, how};
+  return {on, fo, pa, many, groups, grouped, gUse, rule, flagSummary, how};
 }
 
 function schedGrpToggle(gk) {
@@ -2251,21 +2255,23 @@ function schedCard() {
   const S = D.sched, known = p => D.projects.some(x => x.id === p.id);
   const ps = S?.projects || [];
   if (!ps.length) return "";
-  const {groups, grouped, gUse, rule, how} = schedRuleMeta(ps);
+  const {groups, grouped, gUse, flagSummary, how} = schedRuleMeta(ps);
   const adminView = poolViewAdmin();
   const hasNamedPerson = groups.some(g => pkOf(g[0]) != null || !!g[0].person);
   const showGrouped = grouped || (adminView && hasNamedPerson);
   const edit = ps.some(p => canWrite(p.id));
   const grpKey = g => String(pkOf(g[0]) ?? `__none__:${who(g[0])}`);
+  const projTotOf = p => p.totals || D.projects.find(x => x.id === p.id)?.totals || null;
   const row = (p, child = false) => {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
-    const titleTxt = esc(pname(p.id));
-    const pj = D.projects.find(x => x.id === p.id);
-    const tot = p.totals || pj?.totals;
+    const rawName = pname(p.id), titleTxt = esc(rawName);
+    const tot = projTotOf(p);
     const totHtml = tot ? projTotalsHtml(tot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
-    return `<tr${child ? ' class="sch-child"' : ""}><td><span class="nw"><span class="dot" style="background:${color(p.id)}"></span> ${known(p) ? `<a href="#/p/${encodeURIComponent(p.id)}">${titleTxt}</a>` : titleTxt}</span>
-        ${p.focus ? ` <span class="badge b-ok" ${tip(flagTip("focus", p))}>优先${p.focus.hosts ? "（部分主机）" : ""}</span>` : ""}${p.paused ? ` <span class="badge b-mute" ${tip(flagTip("paused", p))}>暂停中${p.paused.hosts ? "（部分主机）" : ""}</span>` : ""}</td>
-      <td class="nw">${schedW(p)}</td><td style="min-width:170px">${shareBar(p)}</td><td class="sm">${now || `<span class="mut">—</span>`}</td>
+    const nameHtml = known(p)
+      ? `<a class="sch-proj-nm ell" href="#/p/${encodeURIComponent(p.id)}" ${tip(rawName)}>${titleTxt}</a>`
+      : `<span class="sch-proj-nm ell" ${tip(rawName)}>${titleTxt}</span>`;
+    return `<tr${child ? ' class="sch-child"' : ""}><td><div class="sch-proj-cell"><span class="dot" style="background:${color(p.id)}"></span>${nameHtml}${p.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", p))}>优先${p.focus.hosts ? "（部分主机）" : ""}</span>` : ""}${p.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", p))}>暂停中${p.paused.hosts ? "（部分主机）" : ""}</span>` : ""}</div></td>
+      <td class="nw">${schedW(p)}</td><td>${shareBar(p)}</td><td class="sm">${now || `<span class="mut">—</span>`}</td>
       <td class="sm nw" ${p.wait_n ? tip(`近 1 天开始的 ${p.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>${p.wait_avg == null ? `<span class="mut">—</span>` : dur(p.wait_avg * 60)}</td>
       <td class="r sm nw">${totHtml}</td>
       ${edit ? `<td class="r nw">${canWrite(p.id) ? schedBtns(p) : ""}</td>` : ""}</tr>`;
@@ -2276,27 +2282,32 @@ function schedCard() {
     const pw = pwOf(g[0]), whoName = who(g[0]), bg = poolMemColor(whoName);
     const avIn = avatarInner(whoName);
     const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(whoName))}</span>`;
-    const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok num" ${tip(`该成员在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
+    const pwBadge = Math.abs(pw - 1) > 1e-6 ? `<span class="badge b-ok num" ${tip(`该成员在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
     const foPs = g.filter(p => p.focus), paPs = g.filter(p => p.paused);
     const foTip = foPs.length === 1 ? flagTip("focus", foPs[0]) : foPs.map(p => `${pname(p.id)}：${flagTip("focus", p)}`).join("；");
     const paTip = paPs.length === 1 ? flagTip("paused", paPs[0]) : paPs.map(p => `${pname(p.id)}：${flagTip("paused", p)}`).join("；");
-    const flagBadges = (foPs.length ? ` <span class="badge b-ok" ${tip(foTip)}>优先${foPs.length > 1 ? ` ×${foPs.length}` : ""}</span>` : "")
-      + (paPs.length ? ` <span class="badge b-warn" ${tip(paTip)}>暂停${paPs.length > 1 ? ` ×${paPs.length}` : ""}</span>` : "");
+    const flagBadges = (foPs.length ? `<span class="badge b-ok" ${tip(foTip)}>优先${foPs.length > 1 ? ` ×${foPs.length}` : ""}</span>` : "")
+      + (paPs.length ? `<span class="badge b-warn" ${tip(paTip)}>暂停${paPs.length > 1 ? ` ×${paPs.length}` : ""}</span>` : "");
     const totCards = g.reduce((a, p) => a + (Number(p.cards) || 0), 0);
     const totQueued = g.reduce((a, p) => a + (Number(p.queued) || 0), 0);
     const totWait = g.reduce((a, p) => a + (Number(p.waiting) || 0), 0);
     const nowTxt = [totCards ? `占 ${wtxt(totCards)} 卡` : "", totQueued ? `排队 ${totQueued}` : "", !totQueued && totWait ? `${totWait} 在等` : ""].filter(Boolean).join(" · ");
-    const togBtn = `<button type="button" class="sch-tog sm" data-sch-grp="${esc(gk)}" aria-expanded="${open}">${open ? `收起 ▴` : `展开 ${g.length} 个项目 ▾`}</button>`;
+    const togBtn = `<button type="button" class="sch-tog sm num" data-sch-grp="${esc(gk)}" aria-expanded="${open}" aria-label="${esc(open ? `收起 ${g.length} 个项目` : `展开 ${g.length} 个项目`)}">${g.length} 项<span class="sch-tog-ic" aria-hidden="true">▾</span></button>`;
+    const grpTot = sumProjectTotals(g.map(projTotOf));
+    const grpTotHtml = grpTot ? projTotalsHtml(grpTot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
     return `<tr class="sch-pp${open ? " open" : ""}" data-sch-grp="${esc(gk)}">
-      <td><div class="sch-pp-who">${av}<b>${esc(whoName)}</b>${pwBadge}${flagBadges}${togBtn}</div></td>
+      <td><div class="sch-pp-who">${av}<b class="sch-pp-nm ell" ${tip(whoName)}>${esc(whoName)}</b>${pwBadge}${flagBadges}${togBtn}</div></td>
       <td class="sm mut nw">${nowTxt || "—"}</td>
-      <td style="min-width:170px">${personBar(g)}</td>
-      <td class="sm mut nw" colspan="${edit ? 4 : 3}">竞争期合计 ${g1(gUse(g))} 卡·时</td></tr>`;
+      <td>${personBar(g)}</td>
+      <td class="sm mut nw" colspan="2">竞争期合计 ${g1(gUse(g))} 卡·时</td>
+      <td class="r sm nw">${grpTotHtml}</td>
+      ${edit ? "<td></td>" : ""}</tr>`;
   };
-  return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut" ${tip(how)}>${rule}</span></div>
+  const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
+  return `<div class="card"><div class="chd wrap"><b ${tip(how)}>调度</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut" ${tip(how)}>${flagSummary}</span>` : ""}</div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${showGrouped ? "" : myPersonShareStrip(ps)}
-    <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>${showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>${showGrouped ? "此刻 / 权重" : "权重"}</th><th ${tip("人行：竞争期用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip("项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>累计用量</th>${edit ? "<th></th>" : ""}</tr>
+    <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>${showGrouped ? "此刻 / 权重" : "权重"}</th><th ${tip("人行：竞争期用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip("项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>累计用量</th>${edit ? "<th></th>" : ""}</tr>
     ${showGrouped ? groups.map(g => head(g) + (isGrpOpen(g, grpKey(g)) ? g.map(p => row(p, true)).join("") : "")).join("") : ps.map(p => row(p, false)).join("")}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起

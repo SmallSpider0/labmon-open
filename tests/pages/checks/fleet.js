@@ -3574,7 +3574,7 @@ function registerGuiSimplificationA(ctx) {
     has(tips(admHtml), "外部进程：jupyter_ext", "实时模式管理员应修复 showFull 正确展示外部进程提示");
     const aliceColor = run(A, 'poolMemColor("Alice")');
     has(admHtml, `style="--sc:${aliceColor}"`, "管理员机架卡槽应与顶部归属条统一使用 poolMemColor 按人着色");
-    has(admHtml, "展开 1 个项目 ▾", "管理员调度卡默认折叠各人子项目");
+    has(admHtml, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "管理员调度卡默认折叠各人子项目");
     has(admHtml, ">优先</span>", "人头行应提醒名下有优先项目");
     has(admHtml, ">暂停</span>", "人头行应提醒名下有暂停项目");
     ok(!admHtml.includes('data-sch="wu" data-p="proj-a"'), "未展开人头行时不展示子项目权重胶囊");
@@ -3732,7 +3732,7 @@ function registerGuiSimplificationA(ctx) {
     has(afterDrop, 'class="sch-pp open"', "活跃人从 2 降到 1 后管理员仍按人分组且保持 k-a 展开态");
     has(afterDrop, 'data-sch="wu" data-p="proj-a"');
     run(C1, 'SCH_EXP.clear(); render(false);');
-    has(el(C1, "view").innerHTML, "展开 1 个项目 ▾", "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
+    has(el(C1, "view").innerHTML, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
 
     // 6. 老快照降级 + active 严格判定欠用（纯 CPU/离线 stale/老快照缺 active 不误标欠用；0 卡在线 GPU 排队 active=true 正常标欠用）
     const SStale = structuredClone(S);

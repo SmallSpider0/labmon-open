@@ -2745,13 +2745,71 @@ function projTotalsSummary(tot) {
     mainKind,
   };
 }
+/**
+ * 汇总多份项目累计用量（如调度表按人折叠行跨项目累加，唯一实现，#1134）。
+ * 跳过 null/undefined/非对象及三项累计均为 0 的空桶（防空桶脏字段污染 since/by_gpu）；
+ * 无任何有效对象返回 null，全为空桶返回干净零对象。
+ * @param {Iterable<ProjectTotals | null | undefined> | null | undefined} list
+ * @returns {ProjectTotals | null}
+ */
+function sumProjectTotals(list) {
+  if (!list || typeof list[Symbol.iterator] !== "function") return null;
+  let seen = false, gpuH = 0, cpuH = 0, jobs = 0;
+  /** @type {number | null} */
+  let gpuSince = null;
+  /** @type {number | null} */
+  let cpuSince = null;
+  /** @type {Map<string, number>} */
+  const byGpuMap = new Map();
+  for (const tot of list) {
+    if (!tot || typeof tot !== "object" || Array.isArray(tot)) continue;
+    if (finiteNum(tot.gpu_h) == null && finiteNum(tot.cpu_h) == null && finiteNum(tot.jobs) == null) continue;
+    seen = true;
+    const u = projTotalsSummary(tot);
+    const gh = Math.max(0, u.gh), ch = Math.max(0, u.ch), j = u.jobs;
+    if (gh <= 0 && ch <= 0 && j <= 0) continue;
+    gpuH += gh;
+    cpuH += ch;
+    jobs += j;
+    if (gh > 0) {
+      const gs = finiteNum(tot.gpu_since);
+      if (gs != null && gs > 0 && (gpuSince == null || gs < gpuSince)) gpuSince = gs;
+      for (const b of u.byGpu) {
+        byGpuMap.set(b.gpu, (byGpuMap.get(b.gpu) || 0) + b.gpu_h);
+      }
+    }
+    if (ch > 0 || j > 0) {
+      const cs = finiteNum(tot.cpu_since);
+      if (cs != null && cs > 0 && (cpuSince == null || cs < cpuSince)) cpuSince = cs;
+    }
+  }
+  if (!seen) return null;
+  const ghOut = +(gpuH.toFixed(3)), chOut = +(cpuH.toFixed(3));
+  if (ghOut <= 0 && chOut <= 0 && jobs <= 0) {
+    return {gpu_h: 0, cpu_h: 0, jobs: 0, by_gpu: [], gpu_since: null, cpu_since: null};
+  }
+  const byGpu = [...byGpuMap.entries()]
+    .map(([gpu, val]) => ({gpu, gpu_h: +(val.toFixed(3))}))
+    .filter(x => x.gpu_h > 0)
+    .sort((a, b) => b.gpu_h - a.gpu_h || a.gpu.localeCompare(b.gpu));
+  return {
+    gpu_h: ghOut,
+    cpu_h: chOut,
+    jobs,
+    by_gpu: byGpu,
+    gpu_since: gpuSince,
+    cpu_since: cpuSince,
+  };
+}
 /** @param {ProjectTotals | null | undefined} tot */
 function projTotalsTip(tot) {
   const u = projTotalsSummary(tot);
   if (!u.ok) return "累计用量：暂无记录";
   const lines = [];
   if (u.has) {
-    lines.push(`累计用量：${fmtUsageHrs(u.gh)} 卡·时 · ${fmtUsageHrs(u.ch)} 核·时（共 ${u.jobs} 次任务）`);
+    lines.push(u.gh > 0 && !u.hasCpu
+      ? `累计用量：${fmtUsageHrs(u.gh)} 卡·时（共 ${u.jobs} 次任务，CPU 核·时待新任务累计）`
+      : `累计用量：${fmtUsageHrs(u.gh)} 卡·时 · ${fmtUsageHrs(u.ch)} 核·时（共 ${u.jobs} 次任务）`);
   } else {
     lines.push("累计用量：暂无记录");
   }
@@ -2779,6 +2837,8 @@ function projTotalsHtml(tot, {prefix = "", sep = " · ", cls = "proj-tot num", e
   if (!u.has) {
     return empty ? `<span class="sm mut" ${tipAttr}>${esc(empty)}</span>` : "";
   }
-  const txt = `${prefix}${fmtUsageHrs(u.gh)} 卡·时${sep}${fmtUsageHrs(u.ch)} 核·时`;
+  const txt = u.gh > 0 && !u.hasCpu
+    ? `${prefix}${fmtUsageHrs(u.gh)} 卡·时`
+    : `${prefix}${fmtUsageHrs(u.gh)} 卡·时${sep}${fmtUsageHrs(u.ch)} 核·时`;
   return `<span class="${esc(cls)}" ${tipAttr}>${esc(txt)}</span>`;
 }

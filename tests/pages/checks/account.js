@@ -74,7 +74,7 @@ module.exports = function register(ctx) {
       const o = JSON.parse(old); S.people_n = o.people_n; S.cpeople_n = o.cpeople_n; S.cpeople_w = o.cpeople_w; S.cuse_sum = o.cuse_sum; S.contended = o.contended; S.projects[0].puse = o.p0; return out; })()`);
     ok(!multi[0].includes("sch-pp"), "普通用户仅 1 组本人项目时不渲染按人分组头");
     ok(!multi[0].includes("proj-b"), "多人场景下普通用户调度卡仍不得含他人项目");
-    has(multi[0], "按份额轮流（");
+    ok(!multi[0].includes("按份额轮流（"), "调度卡顶部不铺放全员项目罗列");
     has(multi[0], "我的竞争期份额", "多人竞争时普通用户算力池页顶部应紧凑露出我的竞争期份额");
     has(multi[0], "/ 50%", "cpeople_n=2 时本人竞争期应得份额应为 50%");
     ok(!multi[1].includes('class="due"'), "本人仅 1 个活跃项目时 shareBar 应收起项目条");
