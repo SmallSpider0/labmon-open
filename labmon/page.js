@@ -1462,19 +1462,9 @@ function ocPack(hid, visOc) {
   lk.n = Math.max(lk.n, ...visOc.map(x => (x.k || 0) + 1));
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
-function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!D || !box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
-  TLH = {};
-  if (!TL.lk) OC_LK.clear();
-  tlBind(box); tlFrame();
-  const edges = depEdges();
-  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
-  const depShow = LS.get("tldep", true);
-  box.classList.toggle("nodep", !depShow);
-  const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
-  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
-  const showAll = LS.get("tlall", false), rows = [], used = new Set();
-  const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
+// 计算时间线当前可见的主机及车道列表（drawTimeline 与 redraw 校验 FMENU 有效性共用唯一实现，#1162）
+function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
+  const win = (a, b) => a != null && b != null && b > t0 && a < t1;
   let hidden = 0;
   const hiddenDoneIds = new Set();
   const extra = [...new Set([
@@ -1516,8 +1506,25 @@ function drawTimeline() {
     }
     return [h, [...vis, ...away.map(l => ({...l, away: h.id}))]];
   }).filter(([, vis]) => vis.length);
-  // 主机数 ≥ 6 台时提供轻量主机筛选（全部 / 仅运行中 / 单台，#259）
-  const hostFilterOn = allShown.length >= 6;
+  return {allShown, hidden, hiddenDoneIds};
+}
+function drawTimeline() {
+  const box = document.getElementById("tlbox"); if (!D || !box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
+  TLH = {};
+  if (!TL.lk) OC_LK.clear();
+  tlBind(box); tlFrame();
+  const edges = depEdges();
+  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
+  const depShow = LS.get("tldep", true);
+  box.classList.toggle("nodep", !depShow);
+  const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
+  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
+  const showAll = LS.get("tlall", false), rows = [], used = new Set();
+  const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
+  const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone});
+  // 主机数 ≥ 3 台时提供轻量主机筛选（3–5 台直接内联胶囊，≥ 6 台切自绘单选弹出面板，#259、#1162）
+  const hostFilterOn = allShown.length >= 3;
+  if (FMENU === "tlhost" && allShown.length <= 5) clearStaleFilterMenu();
   const hostRunning = ([, vis]) => vis.some(l => rowJobs(l, l.away || l.host).some(j => j.status === "running"));
   let hf = hostFilterOn ? LS.get("tlhost", "all") : "all";
   if (hf.startsWith("h:") && !allShown.some(([h]) => h.id === hf.slice(2))) hf = "all";
@@ -1561,6 +1568,7 @@ function drawTimeline() {
     })]));
   const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
   tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]))});
+  if (FMENU === "tlhost") placeOpenFilterMenu();
   const lg = document.getElementById("tllegend");
   if (lg) { const h = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;"); if (lg._tlh !== h) lg.innerHTML = lg._tlh = h; }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
@@ -1575,10 +1583,33 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
   }
   if (hostFilterOn) {
     const runN = allShown.filter(hostRunning).length;
-    const opts = `<option value="all"${hf === "all" ? " selected" : ""}>全部主机 (${allShown.length})</option>`
-      + `<option value="run"${hf === "run" ? " selected" : ""}>仅运行中 (${runN})</option>`
-      + allShown.map(([h]) => `<option value="h:${esc(h.id)}"${hf === `h:${h.id}` ? " selected" : ""}>${esc(hostShort(h))}</option>`).join("");
-    pre += `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
+    if (allShown.length <= 5) {
+      pre += `<div class="gfilt tl-hfilt" role="group" aria-label="按主机筛选时间线">`
+        + `<button type="button" data-tlhf="all" class="${hf === "all" ? "on" : ""}" aria-pressed="${hf === "all"}">全部 (${allShown.length})</button>`
+        + `<button type="button" data-tlhf="run" class="${hf === "run" ? "on" : ""}" aria-pressed="${hf === "run"}">仅运行中 (${runN})</button>`
+        + allShown.map(([h]) => {
+            const v = `h:${h.id}`;
+            return `<button type="button" data-tlhf="${esc(v)}" class="${hf === v ? "on" : ""}" aria-pressed="${hf === v}">${esc(hostShort(h))}</button>`;
+          }).join("")
+        + `</div>`;
+    } else {
+      const hOpts = [
+        {value: "all", label: `全部主机 (${allShown.length})`, display: `全部 (${allShown.length})`},
+        {value: "run", label: `仅运行中 (${runN})`, display: `仅运行中 (${runN})`},
+        ...allShown.map(([h]) => ({value: `h:${h.id}`, label: hostShort(h), search: `${h.id} ${hostShort(h)} ${h.label || ""}`})),
+      ];
+      pre += filterMenu({
+        key: "tlhost",
+        prefix: "主机",
+        allLabel: `全部 (${allShown.length})`,
+        value: hf,
+        active: hf !== "all",
+        options: hOpts,
+        open: FMENU === "tlhost",
+        ariaLabel: "按主机筛选时间线",
+        searchPlaceholder: "搜索主机…",
+      });
+    }
   }
   if (edges.length) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
   return pre;
@@ -2386,6 +2417,26 @@ function patchJobTables(body, tables) {
     if (box._table !== html) { morphHtml(box, html); box._table = html; }
   }
 }
+function groupFilterHtml(gf) {
+  if (!D.groups.length) return "";
+  if (D.groups.length > 5) {
+    return filterMenu({
+      key: "gfilt",
+      prefix: "计划项",
+      allLabel: `全部 (${D.groups.length})`,
+      value: gf,
+      active: !!gf,
+      options: [
+        {value: "", label: `全部计划项 (${D.groups.length})`},
+        ...D.groups.map(g => ({value: g.id, label: g.label, dot: g.color, search: `${g.label} ${g.id}`})),
+      ],
+      open: FMENU === "gfilt",
+      ariaLabel: "按计划项筛选任务明细",
+      searchPlaceholder: "搜索计划项…",
+    });
+  }
+  return `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>`;
+}
 function patchJobDetails() {
   const body = document.getElementById("jdet-body"); if (!body) return;
   const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
@@ -2396,9 +2447,14 @@ function patchJobDetails() {
     const b = document.querySelector(`[data-f="${k}"]`);
     if (b) { b.textContent = v; b.classList.toggle("on", k === filt); }
   }
-  for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
-  const gsel = document.querySelector("[data-gsel]");
-  if (gsel) gsel.value = gf;
+  const gWrap = document.getElementById("jdet-gfilt");
+  if (gWrap && D.groups.length > 5) {
+    gWrap.innerHTML = groupFilterHtml(gf);
+    if (FMENU === "gfilt") placeOpenFilterMenu();
+  } else {
+    if (FMENU === "gfilt") clearStaleFilterMenu();
+    for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
+  }
   syncGroupRowState();
   const clr = document.querySelector("[data-jq-clear]");
   if (clr) clr.style.display = jq ? "" : "none";
@@ -2412,10 +2468,7 @@ function jobDetailsInner(tables) {
   const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
   const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
-  const gFiltHtml = !D.groups.length ? ""
-    : D.groups.length > 5
-      ? `<select class="btn gfilt-sel" data-gsel aria-label="按计划项筛选任务明细"><option value=""${!gf ? " selected" : ""}>全部计划项 (${D.groups.length})</option>${D.groups.map(g => `<option value="${esc(g.id)}"${gf === g.id ? " selected" : ""}>${esc(g.label)}</option>`).join("")}</select>`
-      : `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>`;
+  const gFiltHtml = D.groups.length ? `<div id="jdet-gfilt">${groupFilterHtml(gf)}</div>` : "";
   return `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", `未完成 (${cnt.open})`], ["all", `全部 (${cnt.all})`], ["failed", `失败 (${cnt.failed})`]].map(([k, v]) =>
     `<button data-f="${k}" class="${k === filt ? "on" : ""}">${v}</button>`).join("")}</div>
     <div class="jsearch"><input type="search" data-jq value="${esc(jq)}" placeholder="搜任务 / 目录 / 输出" aria-label="搜索任务明细"><button type="button" class="jsearch-x" data-jq-clear title="清空搜索" aria-label="清空搜索" style="${jq ? "" : "display:none"}">×</button></div>
@@ -2587,16 +2640,61 @@ function saveView() {
   const rg = document.querySelectorAll("details.rgrp"); if (rg.length) SS.set("rclosed", [...rg].filter(d => !d.open).map(d => d.dataset.rg));
 }
 function rerender() { const y = window.scrollY; saveView(); render(); window.scrollTo(0, y); }
-// 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字）就先不画，选区取消或失焦再补
+let FMENU = null, FMENU_VP = null;           // 当前展开的轻量单选筛选浮层（"tlhost" | "gfilt" | null）及嵌入父窗口视口同步句柄
+function placeOpenFilterMenu() {
+  if (!FMENU) return;
+  filterMenuPlace(document.getElementById(filterMenuDomId(FMENU) + "-panel"));
+}
+function bindFilterMenuViewport(on) {
+  FMENU_VP = filterMenuViewportBind(FMENU_VP, on, () => { if (FMENU) placeOpenFilterMenu(); });
+}
+function clearStaleFilterMenu() {
+  if (!FMENU) return;
+  FMENU = null;
+  bindFilterMenuViewport(false);
+  if (PENDING) setTimeout(() => { if (PENDING) redraw(); }, 0);
+}
+function syncFilterMenu(key) {
+  if (key === "tlhost") drawTimeline();
+  else if (key === "gfilt") patchJobDetails();
+}
+function closeFilterMenu(refocus = false) {
+  if (!FMENU) return;
+  const key = FMENU;
+  FMENU = null;
+  bindFilterMenuViewport(false);
+  syncFilterMenu(key);
+  if (refocus) document.getElementById(filterMenuDomId(key))?.focus?.();
+  if (PENDING) redraw();
+}
+function filterMenuStillValid() {
+  if (!FMENU) return true;
+  if (!document.getElementById(filterMenuDomId(FMENU) + "-panel")) return false;
+  if (FMENU === "gfilt") return !!D?.jobs?.length && (D?.groups?.length || 0) > 5;
+  if (FMENU === "tlhost") {
+    if (!D?.lanes?.length) return false;
+    const B = tlBuf();
+    const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;
+    const {allShown} = timelineShownHosts(B.t0, B.t1, {mode: tlMode(), showAll: LS.get("tlall", false), foldDone});
+    return allShown.length > 5;
+  }
+  return true;
+}
+// 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字、展开单选筛选）就先不画，选区取消或失焦再补
 let PENDING = false;
 function redraw() {
-  if (editing("app", "kpi-modal")) { PENDING = true; return; }
+  if (FMENU && !filterMenuStillValid()) {
+    FMENU = null;
+    bindFilterMenuViewport(false);
+  }
+  if (editing("app", "kpi-modal") || FMENU) { PENDING = true; return; }
   PENDING = false; rerender(); lastDraw = Date.now();
 }
 document.addEventListener("selectionchange", () => { if (PENDING) redraw(); });
 document.addEventListener("focusout", () => setTimeout(() => { if (PENDING) redraw(); }));
 let JQ_T = 0;
 document.addEventListener("input", e => {
+  if (e.target?.dataset?.fmq) { filterMenuSearch(e.target); return; }
   const t = e.target?.closest?.("[data-jq]");
   if (!t) return;
   SS.set("jq", t.value);
@@ -2606,6 +2704,30 @@ document.addEventListener("click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
   const kpiEl = e.target.closest?.("[data-kpi]");
   if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
+  const fm = e.target.closest?.("[data-fmenu]");
+  if (fm) {
+    if (fm.disabled) return;
+    const key = fm.dataset.fmenu, prev = FMENU;
+    FMENU = prev === key ? null : key;
+    bindFilterMenuViewport(!!FMENU);
+    if (prev && prev !== key) syncFilterMenu(prev);
+    syncFilterMenu(key);
+    if (FMENU === key) filterMenuFocusOpen(key);
+    else if (PENDING) redraw();
+    return;
+  }
+  const fmo = e.target.closest?.("[data-fmopt]");
+  if (fmo) {
+    if (fmo.disabled) return;
+    const key = fmo.dataset.fmopt, val = fmo.dataset.fmval ?? "";
+    FMENU = null;
+    bindFilterMenuViewport(false);
+    if (key === "tlhost") { LS.set("tlhost", val || "all"); drawTimeline(); }
+    else if (key === "gfilt") { GF_AUTO_ALL = false; LS.set("gfilter", val || ""); patchJobDetails(); }
+    if (PENDING) redraw();
+    return;
+  }
+  if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
@@ -2662,12 +2784,6 @@ document.addEventListener("click", e => {
     }
   }
 });
-document.addEventListener("change", e => {
-  const t = e.target.closest?.("[data-tlhsel]");
-  if (t) { LS.set("tlhost", t.value || "all"); drawTimeline(); return; }
-  const g = e.target.closest?.("[data-gsel]");
-  if (g) { GF_AUTO_ALL = false; LS.set("gfilter", g.value || ""); patchJobDetails(); }
-});
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details")) {
     if (e.target.open) hydrateLazy(e.target);
@@ -2699,12 +2815,14 @@ document.addEventListener("keydown", e => {
       return;
     }
   }
+  if (filterMenuKey(e, () => closeFilterMenu(true))) return;
+  if (e.key === "Escape" && FMENU) { e.preventDefault(); closeFilterMenu(true); return; }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
-window.addEventListener("beforeunload", () => { bindKpiViewport(false); saveView(); });
-window.addEventListener("pagehide", () => bindKpiViewport(false));
-window.addEventListener("resize", () => { tlResize(); placeKpiModal(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层位置
+window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
+window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); });
+window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
@@ -2720,6 +2838,7 @@ window.setActive = function setActive(on) {
     POLL_CTL?.stop();
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
+    if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
     return;
   }
   if (Date.now() - lastPollOk >= 15000) poll();
@@ -2761,11 +2880,16 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   EV_PROM = p;
   return p;
 }
+function onEventsLoaded(changed) {
+  if (!changed) return;
+  if (FMENU === "tlhost" && filterMenuStillValid()) { PENDING = true; return; }
+  drawTimeline();
+}
 function ensureEvents() {
   if (!LIVE || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
   const need = evNeedDays();
   if (need > EV_DAYS && need > EV_INFLIGHT) {
-    loadEvents(need).then(changed => { if (changed) drawTimeline(); });
+    loadEvents(need).then(onEventsLoaded);
   }
 }
 async function poll(signal) {
@@ -2786,8 +2910,8 @@ async function poll(signal) {
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
   // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
   if (signal) etagClear("events.json");
-  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
-  else if (evMiss) loadEvents().then(changed => { if (changed) drawTimeline(); });
+  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(onEventsLoaded);
+  else if (evMiss) loadEvents().then(onEventsLoaded);
 }
 function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
@@ -2796,5 +2920,5 @@ function collectNow(fresh) {
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(changed => { if (changed) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
+if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }

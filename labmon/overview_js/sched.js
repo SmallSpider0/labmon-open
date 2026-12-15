@@ -3251,9 +3251,12 @@ function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
   const rid = e.report_id, open = popIs("rtriage", rid), d = open ? POP.draft : {};
   const btn = `<button class="mini-btn" data-rtriage="open" data-rid="${esc(rid)}">${e.triage ? "改处置" : "处置"}</button>`;
-  const opts = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => `<option value="${esc(k)}"${d.status === k ? " selected" : ""}>${esc(lab)}</option>`).join("");
+  const stBtns = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => {
+    const on = d.status === k;
+    return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-rtst="${esc(k)}">${esc(lab)}</button>`;
+  }).join("");
   const body = open ? `<div class="rt-form"><b>处置回执 · ${esc(rid)}</b>
-    <label>状态<select data-pop-field="status">${opts}</select></label>
+    <div class="rt-fld"><span class="rt-lbl">状态</span><div class="wqs rt-opts" role="radiogroup" aria-label="处置状态">${stBtns}</div></div>
     <span class="sm mut">${esc(REPORT_TRIAGE_META.fixed?.[0] || "")}、${esc(REPORT_TRIAGE_META.deployed?.[0] || "")}随合并与部署自动推进，这里只用来更正</span>
     <label>关联公开单号（可选）<input type="number" min="1" step="1" inputmode="numeric" data-pop-field="issue" placeholder="例如 379" value="${esc(d.issue ?? "")}"></label>
     <label>一句话说明（可选，留空清空）<input type="text" maxlength="200" data-pop-field="note" placeholder="简述原因或处理方式" value="${esc(d.note ?? "")}"></label>

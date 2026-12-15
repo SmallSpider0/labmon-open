@@ -4,11 +4,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 import tomllib
 import zipfile
+from html.parser import HTMLParser
 from http.client import parse_headers
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +21,60 @@ from unittest import mock
 from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, users
 from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest
+
+
+def _scan_svg_non_scaling(html):
+    """#1162：扫描 preserveAspectRatio='none' SVG 禁用图元与可见描边（含属性/style 末条覆盖/祖先继承）。"""
+    def _style_prop(style, prop):
+        target, found = prop.lower(), None
+        for part in (style or "").split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            if k.strip().lower() == target:
+                found = re.sub(r"\s*!important\s*$", "", v, flags=re.I).strip().lower()
+        return found
+
+    class _Parser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.svg_stack, self.stroke_stack, self.issues = [], [], []
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            am = {k.lower(): (v or "") for k, v in attrs}
+            sty = am.get("style", "")
+            own_st = _style_prop(sty, "stroke")
+            if own_st is None and "stroke" in am:
+                own_st = am["stroke"].strip().lower()
+            if t == "svg":
+                self.svg_stack.append(am.get("preserveaspectratio", "").strip().lower() == "none")
+                self.stroke_stack.append([own_st or ""])
+                return
+            if not self.svg_stack:
+                return
+            st_cur = own_st if own_st is not None else self.stroke_stack[-1][-1]
+            self.stroke_stack[-1].append(st_cur)
+            if not self.svg_stack[-1]:
+                return
+            if t in ("text", "tspan", "circle", "ellipse"):
+                self.issues.append(f"含禁用元素 <{t}>")
+            elif t in ("path", "polyline", "line", "rect", "polygon") and st_cur and st_cur not in ("none", "transparent"):
+                ve = _style_prop(sty, "vector-effect") or am.get("vector-effect", "").strip().lower()
+                if ve != "non-scaling-stroke":
+                    self.issues.append(f"<{t}> 带描边但缺 non-scaling-stroke")
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            if t == "svg" and self.svg_stack:
+                self.svg_stack.pop()
+                self.stroke_stack.pop()
+            elif self.stroke_stack and len(self.stroke_stack[-1]) > 1:
+                self.stroke_stack[-1].pop()
+
+    p = _Parser()
+    p.feed(html)
+    return p.issues
 
 
 def _get(path, token):
@@ -123,6 +179,38 @@ class PageAssetsTest(SmallTest):
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.tl-stuck\s*\{[^}]*overflow:\s*hidden")
         self.assertRegex(css, r"\.tl-stuck-txt\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap")
+
+    def test_svg_non_scaling_invariants(self):
+        """#1162：静态 HTML 与模板中 preserveAspectRatio='none' 的 SVG 禁含文字/圆点，描边须带 non-scaling-stroke。"""
+        for bad in (
+            '<svg preserveAspectRatio="none"><text>x</text></svg>',
+            '<svg preserveAspectRatio="none"><circle cx="1" cy="1" r="1"/></svg>',
+            '<svg preserveAspectRatio="none"><ellipse cx="1" cy="1" rx="1" ry="2"/></svg>',
+            '<svg preserveAspectRatio="none"><path d="M0 0L1 1" stroke="#333"/></svg>',
+            '<svg preserveAspectRatio="none"><rect width="10" height="10" stroke="#333"/></svg>',
+            '<svg preserveAspectRatio="none"><polygon points="0,0 5,5 0,5" stroke="red"/></svg>',
+            '<svg preserveAspectRatio="none"><path d="M0 0L1 1" style="fill:none; stroke: #333; stroke-width:2"/></svg>',
+            '<svg preserveAspectRatio="none"><g stroke="#111"><path d="M0 0L1 1"/></g></svg>',
+            '<svg preserveAspectRatio="none"><g style="stroke:none;stroke:red"><rect width="10" height="10"/></g></svg>',
+            '<svg preserveAspectRatio="none" stroke="#111"><rect width="10" height="10"/></svg>',
+        ):
+            self.assertTrue(_scan_svg_non_scaling(bad), f"门禁漏报违例：{bad}")
+        for good in (
+            '<svg preserveAspectRatio="none"><polyline points="0,0 1,1" stroke="red" vector-effect="non-scaling-stroke"/></svg>',
+            '<svg preserveAspectRatio="none"><g stroke="#111"><rect stroke="none"/><path d="M0 0L1 1" style="vector-effect: non-scaling-stroke"/></g></svg>',
+            '<svg preserveAspectRatio="none"><g style="stroke:red;stroke:none"><rect width="10" height="10"/></g></svg>',
+            '<svg preserveAspectRatio="none"><path d="M0 0L1 1" style="stroke-width: 2" fill="red"/></svg>',
+        ):
+            self.assertEqual(_scan_svg_non_scaling(good), [], f"合法 SVG 被误报：{good}")
+        repo = C.HERE.parent
+        for p in [*sorted((repo / "docs").glob("*.html")), *sorted(C.HERE.glob("*.html"))]:
+            self.assertEqual(_scan_svg_non_scaling(p.read_text(encoding="utf-8")), [], f"{p.relative_to(repo)} 违反 SVG 防拉伸门禁")
+        for tpl in ("overview.html", "page.html", "login.html"):
+            self.assertEqual(_scan_svg_non_scaling(C.render_page(tpl, {})), [], f"渲染 {tpl} 违反 SVG 防拉伸门禁")
+        for css in ("overview.css", "page.css"):
+            txt = (C.HERE / css).read_text(encoding="utf-8")
+            self.assertNotIn(".lgsel", txt, f"{css} 不得残留 .lgsel")
+            self.assertNotIn(".lgfilt-panel", txt, f"{css} 不得残留 .lgfilt-panel")
 
 
 class PageVersionTest(MediumTest):

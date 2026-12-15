@@ -492,9 +492,11 @@ module.exports = function register(ctx) {
     const popHtml = el(adm, "view").innerHTML;
     has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
     has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
-    const rtSel = (popHtml.match(/<select data-pop-field="status">([\s\S]*?)<\/select>/) || [])[1] || "";
-    const optOrder = [...rtSel.matchAll(/<option value="([a-z_]+)"/g)].map(m => m[1]).join(",");
-    ok(optOrder === "accepted,fixed,deployed,closed,duplicate,out_of_scope,wontfix,need_info", "下拉按生命周期列全部 8 种：" + optOrder);
+    const rtOpts = [...popHtml.matchAll(/data-rtst="([a-z_]+)"/g)].map(m => m[1]).join(",");
+    ok(rtOpts === "accepted,fixed,deployed,closed,duplicate,out_of_scope,wontfix,need_info", "处置状态按钮应按生命周期列全部 8 种：" + rtOpts);
+    ok(!popHtml.includes('<select data-pop-field="status">'), "处置状态已改内联按钮组，不应残留原生 <select>");
+    clickOn(adm, "[data-rtst]", {rtst: "wontfix"});
+    ok(run(adm, 'POP?.draft?.status === "wontfix"'), "点击状态按钮应直接更新草稿状态");
     has(popHtml, "已修复、已部署随合并与部署自动推进", "弹窗说明自动推进的两种");
     // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
     const mixed = [
@@ -533,12 +535,14 @@ module.exports = function register(ctx) {
     ok((tabsHtml.match(/<a class="ftab/g) || []).length === 4, "顶栏收敛为 4 个主视图");
     const out = run(ctx, 'logPage({})');
     clean(out, "#939 默认关键动态");
-    has(out, 'data-lg="days"', "工具栏首行含时间窗下拉");
-    has(out, 'data-lg="filt"', "工具栏首行含「筛选 ▾」触发按钮");
-    ok(!out.includes('id="lgfilt-panel"'), "默认折叠态不铺开次级筛选面板");
-    const outOpen = run(ctx, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"}); logPage({})');
-    has(outOpen, 'data-lg="cat"', "展开筛选面板含分类下拉");
-    ok(!/<select data-lg="days"[^>]*>[\s\S]*?<\/select><svg/.test(outOpen), "记录页 select 不应叠放多余自定义下拉箭头");
+    has(out, 'class="seg lgdays"', "工具栏应直接内联时间窗分段按钮");
+    has(out, 'data-lg="days" data-v="1"', "时间窗分段含 24h");
+    has(out, 'data-fmenu="lg:cat"', "工具栏直接展示单层分类筛选按钮");
+    has(out, 'data-fmenu="lg:host"', "工具栏直接展示单层服务器筛选按钮");
+    ok(!out.includes('id="lgfilt-panel"') && !out.includes("<select"), "记录页已取消二级筛选面板与原生 <select>");
+    const outOpen = run(ctx, 'popToggle("menu:fm:lg:cat", "", {trigger: "fm-lg_cat"}); logPage({})');
+    has(outOpen, 'data-fmpop="lg:cat"', "点击分类按钮一步展开单层选项浮层");
+    has(outOpen, 'data-fmopt="lg:cat" data-fmval="link"', "浮层直接列可点击分类选项");
     run(ctx, 'popClose()');
     has(out, "已隐藏 50 条高频队列等待", "展示被过滤的高频等待数");
     has(out, 'data-lg="view" data-v="all"', "一键切换全部原始入口");
@@ -597,15 +601,14 @@ module.exports = function register(ctx) {
     const admSnap = {...clone(OV), accounts: [{name: "boss", person: "boss"}, {name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}]};
     const adm = ovCtx(admSnap, nRows);
     run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
-    const aoutClosed = page(adm, "#/log?cat=notify");
-    has(aoutClosed, 'class="badge b-ok lgfilt-cnt">1<', "已选 1 项筛选时按钮应显示数量徽标");
-    has(aoutClosed, 'class="lgchip"', "已激活筛选应保留横向 .lgchip");
-    run(adm, 'popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
     const aout = page(adm, "#/log?cat=notify");
     clean(aout, "#812 管理员推送记录页");
-    has(aout, 'data-lg="to"', "管理员见成员筛选");
-    has(aout, 'data-lg="ncat"', "见推送类别筛选");
-    has(aout, 'data-lg="nres"', "见推送状态筛选");
+    has(aout, 'class="btn fm-btn on" data-fmenu="lg:cat"', "已选推送分类按钮应高亮 .on");
+    has(aout, 'class="lgchip"', "已激活筛选应保留横向 .lgchip");
+    has(aout, 'data-fmenu="lg:to"', "管理员直接见单层成员筛选按钮");
+    has(aout, 'data-fmenu="lg:ncat"', "直接见单层推送类别筛选按钮");
+    has(aout, 'data-fmenu="lg:nres"', "直接见单层推送状态筛选按钮");
+    ok(!aout.includes("<select"), "推送记录页不应包含原生 <select>");
     has(aout, "主机掉线与租期", "见中文类别 tag 徽标");
     has(aout, "实验会话请求操作", "见会话类别 tag 徽标");
     has(aout, "测试推送", "见测试推送类别 tag 徽标");
@@ -619,15 +622,15 @@ module.exports = function register(ctx) {
     has(aout, "ntfy", "见 ntfy 通道");
     has(aout, "HTTP 502", "见失败原因");
     ok(!aout.includes("×2"), "相邻推送行不得被 recGroup 折叠合并");
-    // 普通用户视角：无「全部成员」下拉、无 data-rto 目标成员小签，保留类别与状态筛选
+    // 普通用户视角：无「成员」筛选按钮、无 data-rto 目标成员小签，保留类别与状态筛选
     const usr = ovCtx(clone(OV), nRows.filter(r => r.to === "amy"));
-    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}; popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"})');
+    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
     const uout = page(usr, "#/log?cat=notify");
     clean(uout, "#812 普通用户推送记录页");
-    ok(!uout.includes('data-lg="to"'), "普通用户不应出现成员筛选下拉");
+    ok(!uout.includes('data-fmenu="lg:to"'), "普通用户不应出现成员筛选按钮");
     ok(!uout.includes("data-rto="), "普通用户不应出现他人成员小签");
-    has(uout, 'data-lg="ncat"', "普通用户保留推送类别筛选");
-    has(uout, 'data-lg="nres"', "普通用户保留状态筛选");
+    has(uout, 'data-fmenu="lg:ncat"', "普通用户保留推送类别筛选");
+    has(uout, 'data-fmenu="lg:nres"', "普通用户保留状态筛选");
     has(uout, "实验会话请求操作", "普通用户见类别徽标");
     // 回归（#812 Codex P2）：同秒、同标题、不同正文的两条推送（无论带 nid 还是历史无 nid）rowKey 必须互异且不因 logLoad 去重丢失
     const sameSec = [

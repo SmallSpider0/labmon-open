@@ -2869,3 +2869,348 @@ function projTotalsHtml(tot, {prefix = "", sep = " · ", cls = "proj-tot num", e
     : `${prefix}${fmtUsageHrs(u.gh)} 卡·时${sep}${fmtUsageHrs(u.ch)} 核·时`;
   return `<span class="${esc(cls)}" ${tipAttr}>${esc(txt)}</span>`;
 }
+
+/**
+ * 轻量自绘单选筛选菜单唯一实现（工作台记录页与项目页共用，无原生 <select>、无绝对定位叠图标，#1162）。
+ * @typedef {{
+ *   value: string,
+ *   label: string,
+ *   display?: string,
+ *   count?: number | string | null,
+ *   dot?: string,
+ *   search?: string,
+ *   disabled?: boolean,
+ * }} FilterMenuOption
+ * @typedef {{
+ *   key: string,
+ *   id?: string,
+ *   prefix?: string,
+ *   allLabel?: string,
+ *   value?: string,
+ *   active?: boolean,
+ *   options: FilterMenuOption[],
+ *   open?: boolean,
+ *   query?: string,
+ *   searchThreshold?: number,
+ *   searchPlaceholder?: string,
+ *   ariaLabel?: string,
+ *   icoHtml?: string,
+ *   cls?: string,
+ *   popCls?: string,
+ *   wrapCls?: string,
+ *   attrs?: string,
+ *   tipText?: string,
+ * }} FilterMenuOpts
+ */
+/** @param {string} key */
+function filterMenuDomId(key) {
+  return "fm-" + String(key || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+/**
+ * 读取当前已展开筛选浮层内搜索框的实时输入值（用于局部重绘时保留用户输入与过滤结果，#1162）。
+ * @param {string} key
+ * @returns {string}
+ */
+function filterMenuQuery(key) {
+  const panel = document.getElementById(filterMenuDomId(key) + "-panel");
+  const inp = /** @type {HTMLInputElement | null} */ (panel?.querySelector?.(".fm-q"));
+  return inp && typeof inp.value === "string" ? inp.value : "";
+}
+/** @param {FilterMenuOpts} opts */
+function filterMenu(opts) {
+  const o = opts || {key: "", options: []};
+  const key = String(o.key || "");
+  const btnId = o.id || filterMenuDomId(key);
+  const panelId = btnId + "-panel";
+  const curVal = o.value == null ? "" : String(o.value);
+  const list = Array.isArray(o.options) ? o.options : [];
+  const active = typeof o.active === "boolean" ? o.active : curVal !== "";
+  const hit = list.find(x => String(x.value) === curVal);
+  const curText = active ? (hit?.display || hit?.label || curVal) : (o.allLabel || "全部");
+  const open = !!o.open;
+  const threshold = o.searchThreshold == null ? 8 : o.searchThreshold;
+  const showSearch = list.length > threshold;
+  const query = o.query != null ? String(o.query) : (open && showSearch ? filterMenuQuery(key) : "");
+  const qNorm = query.trim().toLowerCase();
+  const ariaLabel = o.ariaLabel || (o.prefix ? `按${o.prefix}筛选` : "筛选");
+  const fullTip = o.tipText || (o.prefix ? `${o.prefix}：${curText}` : curText);
+  const tipAttr = !open && fullTip ? " " + tip(fullTip) : "";
+  const btn = `<button type="button" id="${esc(btnId)}" class="btn fm-btn${active ? " on" : ""}${o.cls ? " " + o.cls : ""}" data-fmenu="${esc(key)}" aria-haspopup="listbox" aria-expanded="${open}" aria-controls="${esc(panelId)}" aria-label="${esc(ariaLabel)}"${tipAttr}${o.attrs ? " " + o.attrs : ""}>`
+    + `${o.icoHtml || ""}${o.prefix ? `<span class="fm-pre">${esc(o.prefix)}：</span>` : ""}<span class="fm-val">${esc(curText)}</span><span class="pm-caret" aria-hidden="true">${open ? "▴" : "▾"}</span></button>`;
+  let popHtml = "";
+  if (open) {
+    let visCount = 0;
+    const itemsHtml = list.map(it => {
+      const iv = it.value == null ? "" : String(it.value);
+      const sel = iv === curVal;
+      const searchStr = String(it.search != null ? it.search : `${it.label} ${iv}`).toLowerCase();
+      const hidden = !!(showSearch && qNorm && !searchStr.includes(qNorm));
+      if (!hidden) visCount++;
+      const dotHtml = it.dot ? `<span class="dot fm-dot" style="background:${esc(it.dot)}"></span>` : "";
+      const cntHtml = it.count != null && it.count !== "" ? `<span class="fm-cnt num">${esc(String(it.count))}</span>` : "";
+      return `<button type="button" class="pm-item fm-opt${sel ? " on" : ""}" role="option" aria-selected="${sel}" data-fmopt="${esc(key)}" data-fmval="${esc(iv)}" data-fmsearch="${esc(searchStr)}"${hidden ? " hidden" : ""}${it.disabled ? " disabled" : ""}>`
+        + `<span class="pm-ck" aria-hidden="true">${sel ? "✓" : ""}</span>${dotHtml}<span class="pm-txt"><span class="pm-lbl">${esc(it.label)}</span></span>${cntHtml}</button>`;
+    }).join("");
+    const searchHtml = showSearch
+      ? `<div class="fm-qwrap"><input type="search" class="fm-q" data-fmq="${esc(key)}" value="${esc(query)}" placeholder="${esc(o.searchPlaceholder || `搜索${o.prefix || "选项"}…`)}" aria-label="${esc(`搜索${o.prefix || "选项"}`)}" autocomplete="off"></div>`
+      : "";
+    popHtml = `<div class="pop pop-menu fm-pop${o.popCls ? " " + o.popCls : ""}" id="${esc(panelId)}" data-fmpop="${esc(key)}" role="dialog" aria-label="${esc(ariaLabel)}">`
+      + `${searchHtml}<div class="fm-list" role="listbox" aria-label="${esc(ariaLabel)}">${itemsHtml}<div class="fm-empty sm mut"${visCount ? " hidden" : ""}>没有匹配的选项</div></div></div>`;
+  }
+  return `<div class="popw pop-l fmw${o.wrapCls ? " " + o.wrapCls : ""}">${btn}${popHtml}</div>`;
+}
+/**
+ * 单选筛选浮层内即时搜索过滤（就地显隐，不重绘、不丢焦点）。
+ * @param {HTMLInputElement | null | undefined} inp
+ * @returns {number}
+ */
+function filterMenuSearch(inp) {
+  const panel = /** @type {HTMLElement | null} */ (inp?.closest?.("[data-fmpop]"));
+  if (!panel) return 0;
+  const q = String(inp.value || "").trim().toLowerCase();
+  let vis = 0;
+  for (const el of panel.querySelectorAll("[data-fmopt]")) {
+    const h = /** @type {HTMLElement} */ (el);
+    const s = (h.dataset?.fmsearch || h.textContent || "").toLowerCase();
+    const ok = !q || s.includes(q);
+    h.hidden = !ok;
+    if (ok) vis++;
+  }
+  const emp = /** @type {HTMLElement | null} */ (panel.querySelector(".fm-empty"));
+  if (emp) emp.hidden = vis > 0;
+  filterMenuPlace(panel);
+  return vis;
+}
+/**
+ * 单选筛选浮层键盘导航（Esc 关闭、上下箭头与 Home/End 移焦、搜索框回车选首项）。
+ * @param {KeyboardEvent} e
+ * @param {(() => void) | null | undefined} onClose
+ * @returns {boolean}
+ */
+function filterMenuKey(e, onClose) {
+  const target = /** @type {HTMLElement | null} */ (e?.target);
+  const panel = target?.closest?.("[data-fmpop]");
+  if (!panel) return false;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation?.();
+    onClose?.();
+    return true;
+  }
+  const opts = [...panel.querySelectorAll("[data-fmopt]")]
+    .map(x => /** @type {HTMLButtonElement} */ (x))
+    .filter(x => !x.hidden && !x.disabled);
+  const qInp = /** @type {HTMLInputElement | null} */ (panel.querySelector(".fm-q"));
+  if (e.key === "Enter" && target === qInp && !e.isComposing) {
+    if (opts.length) {
+      e.preventDefault();
+      opts[0].click();
+      return true;
+    }
+    return false;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) || !opts.length) return false;
+  e.preventDefault();
+  const idx = opts.indexOf(/** @type {HTMLButtonElement} */ (target));
+  if (e.key === "Home") { opts[0].focus?.(); return true; }
+  if (e.key === "End") { opts[opts.length - 1].focus?.(); return true; }
+  if (e.key === "ArrowDown") {
+    opts[idx < 0 ? 0 : (idx + 1) % opts.length].focus?.();
+    return true;
+  }
+  if (e.key === "ArrowUp") {
+    if (idx === 0 && qInp) qInp.focus?.();
+    else opts[idx <= 0 ? opts.length - 1 : idx - 1].focus?.();
+    return true;
+  }
+  return false;
+}
+/**
+ * 读取某文档中可见固定/吸顶栏（如 #tabbar / #top）的矩形，隐藏或零尺寸时返回 null。
+ * @param {Window} win
+ * @param {string} id
+ * @param {boolean} [needFixed]
+ * @returns {DOMRect | null}
+ */
+function _visChromeRect(win, id, needFixed = false) {
+  try {
+    const el = win?.document?.getElementById?.(id);
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    if (typeof win.getComputedStyle === "function") {
+      const cs = win.getComputedStyle(el);
+      if (!cs || cs.display === "none" || cs.visibility === "hidden") return null;
+      if (needFixed && cs.position !== "fixed" && cs.position !== "sticky") return null;
+    }
+    const r = el.getBoundingClientRect();
+    return r && r.height > 0 && r.width > 0 ? r : null;
+  } catch (e) { return null; }
+}
+/**
+ * 计算当前真正未被父 iframe / 固定底栏顶栏裁切且未被软键盘遮挡的纵向可视区间 [top, bottom]（当前窗口视口坐标，#1162）。
+ * @param {[number, number] | null} [band]
+ * @returns {[number, number]}
+ */
+function visualViewBand(band = null) {
+  const h = window.innerHeight || document.documentElement?.clientHeight || 0;
+  let [bt, bb] = Array.isArray(band) && band.length >= 2 ? [Number(band[0]), Number(band[1])] : viewBand();
+  if (!Number.isFinite(bt) || !Number.isFinite(bb) || bb <= bt) { bt = 0; bb = h; }
+  let inIframe = false;
+  try {
+    const f = window.frameElement;
+    if (f && parent && parent !== window) {
+      inIframe = true;
+      const r = f.getBoundingClientRect();
+      const pvv = parent.visualViewport;
+      if (pvv && pvv.height > 0) {
+        const pt = Math.max(0, (pvv.offsetTop || 0) - r.top);
+        const pb = Math.min(h || Infinity, (pvv.offsetTop || 0) + pvv.height - r.top);
+        if (pb > pt) {
+          const nt = Math.max(bt, pt), nb = Math.min(bb, pb);
+          if (nb > nt) { bt = nt; bb = nb; }
+        }
+      }
+      // 避开父页面可见吸顶顶栏（#top）与固定底栏（#tabbar）；软键盘盖过底栏时取更小的底边
+      const pTopR = _visChromeRect(parent, "top", true);
+      if (pTopR) {
+        const topBot = pTopR.bottom - r.top;
+        if (topBot > bt && topBot < bb) bt = topBot;
+      }
+      const pTabR = _visChromeRect(parent, "tabbar", true);
+      if (pTabR) {
+        const tabTop = pTabR.top - r.top;
+        if (tabTop > bt && tabTop < bb) bb = tabTop;
+      }
+    }
+  } catch (e) {}
+  const vv = window.visualViewport;
+  if (vv && vv.height > 0) {
+    const vvt = Math.max(0, vv.offsetTop || 0);
+    const vvb = vvt + vv.height;
+    if (vvb > vvt) {
+      const nt = Math.max(bt, vvt), nb = Math.min(bb, vvb);
+      if (nb > nt) { bt = nt; bb = nb; }
+      else if (!(bb > bt)) { bt = vvt; bb = vvb; }
+    }
+  }
+  if (!inIframe) {
+    const ownTabR = _visChromeRect(window, "tabbar", true);
+    if (ownTabR && ownTabR.top > bt && ownTabR.top < bb) bb = ownTabR.top;
+  }
+  return bb > bt ? [bt, bb] : [0, Math.max(0, h)];
+}
+/**
+ * 桌面端非 fixed 浮层纵向翻折与限高唯一实现（filterMenuPlace 与 fitPops 共用，绝不突破实际可用空间，#1162）。
+ * @param {HTMLElement} panel
+ * @param {{top: number, bottom: number} | null | undefined} anchor
+ * @param {number} vt
+ * @param {number} vb
+ * @param {{limitHeight?: boolean}} [opt]
+ */
+function placePopVert(panel, anchor, vt, vb, {limitHeight = false} = {}) {
+  if (!panel || !anchor || !(vb > vt)) return;
+  const r = panel.getBoundingClientRect();
+  const pad = 8, gap = 6;
+  const bandAvail = Math.max(0, Math.floor(vb - vt - pad * 2));
+  if (r.bottom <= vb - pad && r.top >= vt + pad) return;
+  const below = Math.floor(vb - anchor.bottom - pad - gap);
+  const above = Math.floor(anchor.top - vt - pad - gap);
+  if (above > below && above > 0) {
+    panel.style.top = "auto";
+    panel.style.bottom = "calc(100% + 6px)";
+    if (limitHeight) panel.style.maxHeight = `${Math.min(above, bandAvail)}px`;
+  } else if (below > 0) {
+    if (limitHeight && r.bottom > vb - pad) panel.style.maxHeight = `${Math.min(below, bandAvail)}px`;
+  } else if (bandAvail > 0) {
+    // 上下空间均不足（极矮视口或锚点被挤出）：回退到可视区内定位并严格按实际可用高限高
+    panel.style.bottom = "auto";
+    panel.style.top = `${Math.round(vt + pad - anchor.top)}px`;
+    if (limitHeight) panel.style.maxHeight = `${bandAvail}px`;
+  }
+}
+/**
+ * 单选筛选浮层视口边界适配（复用 visualViewBand() 与 placePopVert()，同时兼容软键盘 visualViewport 缩小、短视口硬上限与窄屏高 iframe 父滚动，#1162）。
+ * @param {HTMLElement | null | undefined} panel
+ * @param {[number, number] | null} [band]
+ */
+function filterMenuPlace(panel, band = null) {
+  if (!panel || typeof getComputedStyle !== "function" || typeof panel.getBoundingClientRect !== "function") return;
+  panel.style.left = panel.style.right = panel.style.top = panel.style.bottom = panel.style.maxHeight = "";
+  const [vt, vb] = visualViewBand(band);
+  const vw = document.documentElement?.clientWidth || window.innerWidth || 0;
+  const bandH = vb > vt ? vb - vt : 0;
+  if (getComputedStyle(panel).position === "fixed") {
+    if (bandH > 0) {
+      const pad = bandH > 40 ? 10 : Math.max(0, Math.floor(bandH / 8));
+      const avail = Math.max(0, Math.floor(bandH - pad * 2));
+      const maxH = Math.min(avail, Math.max(360, Math.round(bandH * 0.72)));
+      panel.style.maxHeight = `${maxH}px`;
+      const measured = panel.offsetHeight || panel.getBoundingClientRect().height || maxH;
+      const h = Math.min(measured, maxH);
+      panel.style.bottom = "auto";
+      panel.style.top = `${Math.max(Math.round(vt + pad), Math.round(vb - pad - h))}px`;
+    }
+    return;
+  }
+  const r = panel.getBoundingClientRect();
+  if (vw && r.right > vw - 8) {
+    panel.style.left = "auto";
+    panel.style.right = "0";
+    const r2 = panel.getBoundingClientRect();
+    if (r2.left < 8) {
+      panel.style.right = "auto";
+      panel.style.left = `${Math.round(8 - r2.left)}px`;
+    }
+  }
+  placePopVert(panel, panel.parentElement?.getBoundingClientRect?.(), vt, vb, {limitHeight: true});
+}
+/**
+ * 统一绑定/解绑筛选浮层视口监听（window.visualViewport 与同源 parent 窗口/visualViewport，#1162）。
+ * @param {{targets: Array<[EventTarget, string, EventListener]>} | null} cur
+ * @param {boolean} on
+ * @param {() => void} onUpdate
+ * @returns {{targets: Array<[EventTarget, string, EventListener]>} | null}
+ */
+function filterMenuViewportBind(cur, on, onUpdate) {
+  if (!on) {
+    if (!cur) return null;
+    for (const [tgt, ev, fn] of cur.targets) {
+      try { tgt.removeEventListener?.(ev, fn); } catch (e) {}
+    }
+    return null;
+  }
+  if (cur) return cur;
+  /** @type {Array<[EventTarget, string, EventListener]>} */
+  const targets = [];
+  const fn = () => { onUpdate?.(); };
+  /** @param {EventTarget | null | undefined} tgt @param {string} ev */
+  const add = (tgt, ev) => {
+    if (!tgt?.addEventListener) return;
+    try {
+      tgt.addEventListener(ev, fn, {passive: true});
+      targets.push([tgt, ev, fn]);
+    } catch (e) {}
+  };
+  add(window.visualViewport, "resize");
+  add(window.visualViewport, "scroll");
+  try {
+    if (parent && parent !== window) {
+      add(parent, "scroll");
+      add(parent, "resize");
+      add(parent.visualViewport, "resize");
+      add(parent.visualViewport, "scroll");
+    }
+  } catch (e) {}
+  return {targets};
+}
+/**
+ * 打开筛选浮层后的聚焦辅助（有搜索框先聚搜索框，否则聚焦当前选中项）。
+ * @param {string} key
+ */
+function filterMenuFocusOpen(key) {
+  const panel = document.getElementById(filterMenuDomId(key) + "-panel");
+  if (!panel) return;
+  const qInp = /** @type {HTMLElement | null} */ (panel.querySelector?.(".fm-q"));
+  if (qInp) { qInp.focus?.(); return; }
+  const cur = /** @type {HTMLElement | null} */ (panel.querySelector?.(".fm-opt.on:not([hidden])") || panel.querySelector?.(".fm-opt:not([hidden])"));
+  cur?.focus?.();
+}

@@ -3,7 +3,8 @@
 // 顶栏收敛为 4 个高频主视图（默认关键动态，排除高频 wait 噪音；全部原始可查全量），细分分类收进下拉（带当前视图下条数），#939
 const LOGN = 200, LOG_CATS_TTL_MS = 60000;
 const LOG_VIEWS = [["key", "关键动态"], ["alerts", "异常与提醒"], ["ops", "运维与变更"], ["all", "全部原始"]];
-const LOG_DAYS = [["1", "近 24 小时"], ["7", "近 7 天"], ["30", "近 30 天"]];
+const LOG_DAYS = [["", "全部"], ["1", "24h"], ["7", "7天"], ["30", "30天"]];
+const LOG_DAYS_LONG = {"1": "近 24 小时", "7": "近 7 天", "30": "近 30 天"};
 const logEffView = f => f.view || (f.cat ? "all" : "key");
 const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
   ? j.since
@@ -130,17 +131,31 @@ function logPage(f) {
   if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, views: LOG?.views, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
   else if (LOG.gen !== D.generated && !LOG.busy) logLoad(f, "new");
   const L = LOG, F = D.fleet, isNotify = f.cat === "notify", effView = logEffView(f);
-  const opt = (v, name, on) => `<option value="${esc(v)}"${on ? " selected" : ""}>${esc(name)}</option>`;
-  const sel = (k, ico, all, opts) => `<label class="lgsel${f[k] ? " on" : ""}">${icon(ico)}<select data-lg="${k}" aria-label="${all}">${opt("", all)}${opts}</select></label>`;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="去掉筛选：${esc(text)}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
   const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
   const catLabel = k => (D.event_cats || []).find(x => x[0] === k)?.[1] || k;
-  const catSel = sel("cat", "list", "全部分类", catList.map(([k, nm]) => opt(k, L.cats ? `${nm}（${L.cats[k] || 0}）` : nm, f.cat === k)).join(""));
-  const daysOpts = [...LOG_DAYS];
-  if (f.days && !daysOpts.some(x => x[0] === f.days)) daysOpts.push([f.days, `近 ${f.days} 天`]);
-  const daysSel = sel("days", "clock", "全部时间", daysOpts.map(([v, nm]) => opt(v, nm, f.days === v)).join(""));
-  const daysLabel = v => daysOpts.find(x => x[0] === v)?.[1] || `近 ${v} 天`;
-  let subFiltersHtml = "", subCnt = 0, on = [];
+  const catMenu = filterMenu({
+    key: "lg:cat",
+    prefix: "分类",
+    allLabel: "全部",
+    value: f.cat || "",
+    options: [
+      {value: "", label: "全部分类"},
+      ...catList.map(([k, nm]) => ({value: k, label: nm, count: L.cats ? (L.cats[k] || 0) : null})),
+    ],
+    open: popIs("menu:fm:lg:cat", ""),
+    ariaLabel: "按分类筛选",
+    searchPlaceholder: "搜索分类…",
+    attrs: 'data-lg-dim="cat"',
+  });
+  const curDays = f.days || "";
+  const daysSeg = [...LOG_DAYS];
+  if (curDays && !daysSeg.some(x => x[0] === curDays)) daysSeg.push([curDays, `${curDays}天`]);
+  const daysSegHtml = `<div class="seg lgdays" role="group" aria-label="时间范围">${daysSeg.map(([v, nm]) =>
+    `<button type="button" class="${curDays === v ? "on" : ""}" data-lg="days" data-v="${esc(v)}" aria-pressed="${curDays === v}">${esc(nm)}</button>`
+  ).join("")}</div>`;
+  const daysLabel = v => LOG_DAYS_LONG[v] || `近 ${v} 天`;
+  let dimMenusHtml = "", on = [];
   if (isNotify) {
     const rawAccs = (D.accounts || (ACC?.users?.users || []).map(u => ({name: u.name, person: u.fleet_person})))
       .filter(a => a && a.name);
@@ -150,11 +165,39 @@ function logPage(f) {
     const ncats = pushCatsFor(!!ME?.admin, {includeExtra: true}).map(c => [c.id, c.label]);
     if (f.ncat && !ncats.some(x => x[0] === f.ncat)) ncats.push([f.ncat, pushCatLabel(f.ncat)]);
     const nresOpts = Object.entries(NOTIFY_RES_LABELS);
-    subFiltersHtml = catSel
-      + (ME?.admin && accs.length ? sel("to", "users", "全部成员", accs.map(([id, nm]) => opt(id, nm, f.to === id)).join("")) : "")
-      + sel("ncat", "bell", "全部推送类别", ncats.map(([id, nm]) => opt(id, nm, f.ncat === id)).join(""))
-      + sel("nres", "sliders", "全部状态", nresOpts.map(([id, nm]) => opt(id, nm, f.nres === id)).join(""));
-    subCnt = [f.cat, f.to, f.ncat, f.nres].filter(Boolean).length;
+    const toMenu = ME?.admin && accs.length ? filterMenu({
+      key: "lg:to",
+      prefix: "成员",
+      allLabel: "全部",
+      value: f.to || "",
+      options: [{value: "", label: "全部成员"}, ...accs.map(([id, nm]) => ({value: id, label: nm, search: `${id} ${nm}`}))],
+      open: popIs("menu:fm:lg:to", ""),
+      ariaLabel: "按目标成员筛选",
+      searchPlaceholder: "搜索成员…",
+      attrs: 'data-lg-dim="to"',
+    }) : "";
+    const ncatMenu = filterMenu({
+      key: "lg:ncat",
+      prefix: "推送类别",
+      allLabel: "全部",
+      value: f.ncat || "",
+      options: [{value: "", label: "全部推送类别"}, ...ncats.map(([id, nm]) => ({value: id, label: nm}))],
+      open: popIs("menu:fm:lg:ncat", ""),
+      ariaLabel: "按推送类别筛选",
+      searchPlaceholder: "搜索类别…",
+      attrs: 'data-lg-dim="ncat"',
+    });
+    const nresMenu = filterMenu({
+      key: "lg:nres",
+      prefix: "状态",
+      allLabel: "全部",
+      value: f.nres || "",
+      options: [{value: "", label: "全部状态"}, ...nresOpts.map(([id, nm]) => ({value: id, label: nm}))],
+      open: popIs("menu:fm:lg:nres", ""),
+      ariaLabel: "按推送状态筛选",
+      attrs: 'data-lg-dim="nres"',
+    });
+    dimMenusHtml = catMenu + toMenu + ncatMenu + nresMenu;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
       f.days && chip("days", "clock", daysLabel(f.days)),
@@ -169,10 +212,29 @@ function logPage(f) {
     if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
     const people = Object.keys(fops().people || {}).sort(byName);
     if (f.who && !people.includes(f.who)) people.push(f.who);
-    subFiltersHtml = catSel
-      + sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))
-      + (people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : "");
-    subCnt = [f.cat, f.host, f.who].filter(Boolean).length;
+    const hostMenu = filterMenu({
+      key: "lg:host",
+      prefix: "服务器",
+      allLabel: "全部",
+      value: f.host || "",
+      options: [{value: "", label: "全部服务器"}, ...hosts.map(([id, nm]) => ({value: id, label: nm, search: `${id} ${nm}`}))],
+      open: popIs("menu:fm:lg:host", ""),
+      ariaLabel: "按服务器筛选",
+      searchPlaceholder: "搜索服务器…",
+      attrs: 'data-lg-dim="host"',
+    });
+    const whoMenu = people.length ? filterMenu({
+      key: "lg:who",
+      prefix: "成员",
+      allLabel: "全部",
+      value: f.who || "",
+      options: [{value: "", label: "全部的人"}, ...people.map(x => ({value: x, label: x}))],
+      open: popIs("menu:fm:lg:who", ""),
+      ariaLabel: "按成员筛选",
+      searchPlaceholder: "搜索成员…",
+      attrs: 'data-lg-dim="who"',
+    }) : "";
+    dimMenusHtml = catMenu + hostMenu + whoMenu;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
       f.days && chip("days", "clock", daysLabel(f.days)),
@@ -186,15 +248,10 @@ function logPage(f) {
     : f.cat ? (L.cats ? L.cats[f.cat] || 0 : null)
     : (L.views ? L.views[effView] || 0 : (L.cats ? Object.values(L.cats).reduce((a, b) => a + b, 0) : null));
   const hiddenWaits = !f.cat && L.views ? Math.max(0, (L.views.all || 0) - (L.views.key || 0)) : 0;
-  const filtOpen = popIs("menu:lgfilt", "");
-  const filtBtn = `<button type="button" id="lgfilt-btn" class="btn lgfilt-btn${subCnt ? " on" : ""}" data-lg="filt" aria-expanded="${filtOpen}" aria-controls="lgfilt-panel">${icon("sliders")}<span>筛选</span>${subCnt ? `<span class="badge b-ok lgfilt-cnt">${subCnt}</span>` : ""}<span class="pm-caret" aria-hidden="true">${filtOpen ? "▴" : "▾"}</span></button>`;
-  const filtPanel = filtOpen
-    ? `<div class="lgfilt-panel" id="lgfilt-panel" role="region" aria-label="更多筛选条件">${subFiltersHtml}</div>`
-    : "";
-  let s = `<div class="lgbar-wrap popw"><div class="lgbar">
+  let s = `<div class="lgbar-wrap"><div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${isNotify ? "搜索推送正文、类别或原因" : "搜索记录里的文字"}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
-    ${daysSel}${filtBtn}
-    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>${filtPanel}</div>`;
+    ${daysSegHtml}${dimMenusHtml}
+    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
   if (hiddenWaits > 0 && !L.stale && (effView === "key" || effView === "all")) {
     s += effView === "key"

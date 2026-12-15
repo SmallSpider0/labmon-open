@@ -36,7 +36,72 @@ function createHarness(W, groupFilter = null) {
   const raw = html => /<i id=x>|<script>|<!--/.test(html);                 // 没转义的恶意字符串
   const text = html => html.replace(/<[^>]*>/g, " ");
   const tips = html => [...html.matchAll(/data-tip="([^"]*)"/g)].map(m => m[1]).join("\n");
-  const clean = (html, what) => { ok(!raw(html), what + "：恶意字符串没转义"); const l = leak(html); ok(!l, what + "：文字里有 " + JSON.stringify(l)); };
+  // 全局 SVG 防拉伸不变量（#1162）：含 preserveAspectRatio="none" 的 <svg> 严禁含 <text>/<tspan>/<circle>/<ellipse>，且带可见描边（含属性、内联 style 与祖先 <svg>/<g> 继承）的 <path>/<polyline>/<line>/<rect>/<polygon> 必须声明 vector-effect="non-scaling-stroke"
+  function findStretchedSvgIssues(html) {
+    if (!html || !/preserveAspectRatio\s*=\s*["']none["']/i.test(html)) return [];
+    const issues = [];
+    const attrOf = (s, name) => {
+      const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(s);
+      return m ? (m[1] ?? m[2] ?? "") : null;
+    };
+    const styleProp = (style, prop) => {
+      if (!style) return null;
+      const target = prop.toLowerCase();
+      let found = null;
+      for (const part of style.split(";")) {
+        const i = part.indexOf(":");
+        if (i < 0) continue;
+        if (part.slice(0, i).trim().toLowerCase() === target) {
+          found = part.slice(i + 1).replace(/\s*!important\s*$/i, "").trim();
+        }
+      }
+      return found;
+    };
+    const strokeOf = attrs => {
+      const sty = styleProp(attrOf(attrs, "style"), "stroke");
+      if (sty !== null) return sty.toLowerCase();
+      const raw = attrOf(attrs, "stroke");
+      return raw !== null ? raw.trim().toLowerCase() : null;
+    };
+    const hasNonScaling = attrs => {
+      const ve = styleProp(attrOf(attrs, "style"), "vector-effect") ?? attrOf(attrs, "vector-effect");
+      return ve != null && ve.trim().toLowerCase() === "non-scaling-stroke";
+    };
+    const svgRe = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/gi;
+    let m;
+    while ((m = svgRe.exec(html))) {
+      const [, svgAttrs, inner] = m;
+      if (!/\bpreserveAspectRatio\s*=\s*["']none["']/i.test(svgAttrs)) continue;
+      const rootStroke = strokeOf(svgAttrs) ?? "";
+      const stack = [rootStroke];
+      const tagRe = /<(\/?)([a-zA-Z][\w:-]*)([^>]*?)(\/?)>/g;
+      let tm;
+      while ((tm = tagRe.exec(inner))) {
+        const [, isClose, rawTag, attrs, selfClose] = tm;
+        const tag = rawTag.toLowerCase();
+        if (isClose) {
+          if (stack.length > 1) stack.pop();
+          continue;
+        }
+        const ownStroke = strokeOf(attrs);
+        const effStroke = ownStroke !== null ? ownStroke : stack[stack.length - 1];
+        if (!selfClose) stack.push(effStroke);
+        if (tag === "text" || tag === "tspan" || tag === "circle" || tag === "ellipse") {
+          issues.push(`preserveAspectRatio="none" SVG 禁止包含 <${tag}>`);
+        } else if (tag === "path" || tag === "polyline" || tag === "line" || tag === "rect" || tag === "polygon") {
+          if (effStroke && effStroke !== "none" && effStroke !== "transparent" && !hasNonScaling(attrs)) {
+            issues.push(`preserveAspectRatio="none" SVG 内带描边的 <${tag}> 缺少 vector-effect="non-scaling-stroke"`);
+          }
+        }
+      }
+    }
+    return issues;
+  }
+  const checkNoStretchSvg = (html, what) => {
+    const errs = findStretchedSvgIssues(html);
+    ok(!errs.length, `${what}：${errs.join("；")}`);
+  };
+  const clean = (html, what) => { ok(!raw(html), what + "：恶意字符串没转义"); const l = leak(html); ok(!l, what + "：文字里有 " + JSON.stringify(l)); checkNoStretchSvg(html, what); };
   const has = (html, s, what) => ok(html.includes(s), `${what || ""}缺 ${JSON.stringify(s)}`);
   const clone = x => JSON.parse(JSON.stringify(x));
 
@@ -122,7 +187,7 @@ function createHarness(W, groupFilter = null) {
   let sharedP = null;
   const ctx = {
     fs, path, vm, W, rd, J, R, PEND, ok, t, ta,
-    BAD, BADESC, raw, text, tips, clean, has, clone,
+    BAD, BADESC, raw, text, tips, findStretchedSvgIssues, checkNoStretchSvg, clean, has, clone,
     ovSrc, pgSrc, ovHtml, pgHtml, lgSrc, lgHtml,
     OV, OVE, OVS, PJ, PJE, PJS, RR, RRE, EVN, EVE, OVU, OVUM, OVUP, OVMG, OVMGU, PJMG,
     NOW, H, ROUTES, TABS,

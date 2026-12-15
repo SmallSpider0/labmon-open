@@ -985,6 +985,7 @@ module.exports = function register(ctx) {
     ok(!dSameDur.includes(" ~ "), `同精度时长不应重复输出 ~：${dSameDur}`);
     ok(dBig === "" && dNeg === "" && run(P, `etaRangeText(1e15, null)`) === "—", `越界/负值与 etaRangeText 应一致过滤：${dBig} / ${dNeg}`);
   });
+  registerSvgAndFilterMenu(ctx);
 };
 
 function registerPostAndNetworkRetries(ctx) {
@@ -1416,5 +1417,443 @@ function checkUiPlainLanguage(ctx) {
       deeps: Object.values(HELP_DEEP_SPECS).map(x => [x.title, x.hint || ""]),
     })`);
     checkCopy("帮助词典 HELP_SECTIONS/HELP_TIPS", helpDump);
+  });
+}
+
+function registerSvgAndFilterMenu(ctx) {
+  const {ok, t, has, findStretchedSvgIssues, checkNoStretchSvg, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, ovCtx, pjCtx, accCtx, app, page, once, run} = ctx;
+  t("common", "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位", () => {
+    // 1. 反例自测：必须精准拦截 <text>/<tspan>/<circle>/<ellipse> 与漏写 non-scaling-stroke 的描边元素
+    const badCases = [
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><text x="10" y="10">x</text></svg>', "<text>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><tspan>x</tspan></svg>', "<tspan>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><circle cx="5" cy="5" r="2"/></svg>', "<circle>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><ellipse cx="5" cy="5" rx="2" ry="1"/></svg>', "<ellipse>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" stroke="var(--accent)"/></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polyline points="0,0 10,10" stroke="#000"/></svg>', "<polyline>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><line x1="0" y1="0" x2="10" y2="10" stroke="red"/></svg>', "<line>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><rect width="10" height="10" stroke="#333"/></svg>', "<rect>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon points="0,0 10,10 0,10" stroke="red"/></svg>', "<polygon>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" style="fill:none; stroke: #333; stroke-width: 2"/></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><g stroke="var(--accent)"><path d="M0,0L10,10"/></g></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><g style="stroke:none;stroke:red"><rect width="10" height="10"/></g></svg>', "<rect>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none" stroke="#111"><rect width="10" height="10"/></svg>', "<rect>"],
+    ];
+    for (const [sample, expect] of badCases) {
+      const errs = findStretchedSvgIssues(sample);
+      ok(errs.length > 0 && errs.some(e => e.includes(expect)), `反例应拦截 ${expect}，实际：${JSON.stringify(errs)}`);
+    }
+    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/><path d="M0,0L10,10" style="stroke-width:2" fill="red"/><g style="stroke:red;stroke:none"><rect width="10" height="10"/></g><g stroke="#111"><rect stroke="none"/><path d="M0,0L10,10" style="vector-effect: non-scaling-stroke"/></g></svg>';
+    ok(findStretchedSvgIssues(okSample).length === 0, "合法 SVG 不应误报：" + JSON.stringify(findStretchedSvgIssues(okSample)));
+
+    // 2. 存储走势折线图：末端圆点使用 HTML 百分比定位而非 SVG <circle>
+    const trendCtx = ovCtx(OV, RR);
+    const trendHtml = run(trendCtx, 'storageTrendSvg([[1000, 10], [2000, 25], [3000, 18]], {compact: false, label: "测试走势"})');
+    checkNoStretchSvg(trendHtml, "storageTrendSvg");
+    ok(!/<circle\b/i.test(trendHtml), "storageTrendSvg 不应包含 <circle>");
+    has(trendHtml, 'class="storage-trend-plot"', "应使用相对定位容器包裹折线与圆点");
+    has(trendHtml, 'class="storage-trend-dot"', "末端圆点应使用 HTML 元素定位");
+    has(trendHtml, 'vector-effect="non-scaling-stroke"', "折线描边必须带 non-scaling-stroke");
+    // 2b. #1153 算力池按需历史曲线与成员/本人占用分布 SVG 同样通过防拉伸门禁
+    const phHtml = run(trendCtx, `(() => {
+      const p = {id: "p1", label: "共享池", gpus: 4};
+      const ser = {
+        ts: [1000, 1600, 2200, 2800], bucket_s: 600, covered_buckets: 3,
+        metrics: {gpu: [40, null, 75, 80], vram_pct: [30, null, 60, 70], cpu_used: [2, null, 5, 6], cpu_pct: [20, null, 50, 55], mem_pct: [25, null, 45, 50]},
+        summary: {gpu: {avg_pct: 65, peak_pct: 80}},
+        usage: {scope: "user", mine: {gpu: [1, 1, 2, 1], gpu_h: 2.5}, others: {gpu: [1, 0, 1, 2], gpu_h: 2.0}},
+      };
+      return poolHistLineSvg(p, ser, {tab: "gpu", range: "24h"}).svg
+        + poolHistUsageSvg(p, ser, {tab: "usage", range: "24h", metric: "gpu"}, false).svg;
+    })()`);
+    ok((phHtml.match(/<svg class="ph-svg"/g) || []).length === 2, "应同时渲染 2 处算力池历史 SVG");
+    checkNoStretchSvg(phHtml, "#1153 算力池历史曲线与占用分布");
+
+    // 3. 扫描全部工作台快照与路由（含管理员、普通用户、多卡、稀疏、恶意快照）
+    for (const [label, snap, rows, me] of [
+      ["OV", OV, RR, ADMIN_ME],
+      ["OVE", OVE, RRE, ADMIN_ME],
+      ["OVS", OVS, [], ADMIN_ME],
+      ["OVU", OVU, [], USER_ME],
+      ["OVUM", OVUM, [], USER_ME],
+      ["OVUP", OVUP, [], USER_ME],
+      ["OVMG", OVMG, [], ADMIN_ME],
+      ["OVMGU", OVMGU, [], USER_ME],
+    ]) {
+      const C = accCtx(snap, me);
+      C.RR = rows;
+      for (const rt of ROUTES) {
+        checkNoStretchSvg(page(C, rt), `工作台 ${label} ${rt}`);
+      }
+    }
+    // 4. 扫描全部项目快照（展开资源区与时间线）
+    for (const [label, snap, ev] of [
+      ["PJ", PJ, EVN], ["PJE", PJE, EVE], ["PJS", PJS, {events: {}, occ: {}, colors: {}}], ["PJMG", PJMG, EVN],
+    ]) {
+      const C = pjCtx(snap, ev);
+      run(C, 'SS.set("resOpen", true); SS.set("jobsOpen", true); render(); drawTimeline();');
+      checkNoStretchSvg(app(C), `项目页 ${label}`);
+    }
+    // 5. CSS 静态检查：绝无旧 .lgsel / .lgfilt-panel / .gfilt-sel 残留
+    ok(!/\.lgsel\b|\.lgfilt-panel\b|\.lgfilt-btn\b/.test(ovHtml), "overview.html 不应残留废弃 .lgsel/.lgfilt CSS");
+    ok(!/\.gfilt-sel\b/.test(pgHtml), "page.html 不应残留废弃 .gfilt-sel CSS");
+  });
+
+  t("common", "轻量单选筛选菜单 filterMenu 唯一定义、>8 自动搜索、就地过滤与键盘导航（#1162）", () => {
+    once("filterMenu");
+    once("filterMenuSearch");
+    once("filterMenuKey");
+    const C = ovCtx(OV, RR);
+    const shortHtml = run(C, 'filterMenu({key: "k1", prefix: "状态", value: "", options: [{value: "", label: "全部"}, {value: "a", label: "甲"}], open: true})');
+    ok(!shortHtml.includes("data-fmq="), "≤8 项默认不显示搜索框");
+    ok(!shortHtml.includes("<select"), "filterMenu 不得包含原生 <select>");
+    has(shortHtml, 'role="listbox"', "展开态应有 listbox 语义");
+    has(shortHtml, 'aria-expanded="true"', "展开态触发按钮 aria-expanded 为 true");
+    const longOpts = Array.from({length: 10}, (_, i) => ({value: `v${i}`, label: `服务器-${i}`, search: `srv-${i} 服务器-${i}`}));
+    const longHtml = run(C, `filterMenu({key: "k2", prefix: "服务器", value: "v3", options: ${JSON.stringify(longOpts)}, open: true})`);
+    has(longHtml, 'data-fmq="k2"', ">8 项应自动带搜索框");
+    has(longHtml, 'class="btn fm-btn on"', "选中具体项应高亮 .on");
+    has(longHtml, 'aria-selected="true" data-fmopt="k2" data-fmval="v3"', "当前项应标 aria-selected=true");
+    // 就地搜索过滤与键盘导航（Esc 关闭、ArrowDown 移焦、Enter 选首项）
+    const vis = run(C, `(() => {
+      const opts = [
+        {dataset: {fmsearch: "srv-1 节点一"}, hidden: false, disabled: false, focused: false, clicked: false, focus() { this.focused = true; }, click() { this.clicked = true; }},
+        {dataset: {fmsearch: "srv-2 节点二"}, hidden: false, disabled: false, focused: false, clicked: false, focus() { this.focused = true; }, click() { this.clicked = true; }},
+      ];
+      const emp = {hidden: true};
+      const panel = {
+        querySelectorAll: s => s === "[data-fmopt]" ? opts : [],
+        querySelector: s => s === ".fm-empty" ? emp : s === ".fm-q" ? inp : null,
+      };
+      const inp = {value: "节点二", closest: s => s === "[data-fmpop]" ? panel : null};
+      const n1 = filterMenuSearch(inp);
+      const hid = [opts[0].hidden, opts[1].hidden, emp.hidden];
+      let closed = 0;
+      filterMenuKey({key: "ArrowDown", target: inp, preventDefault() {}}, () => closed++);
+      const f1 = opts[1].focused;
+      filterMenuKey({key: "Enter", target: inp, isComposing: false, preventDefault() {}}, () => closed++);
+      const c1 = opts[1].clicked;
+      filterMenuKey({key: "Escape", target: inp, preventDefault() {}, stopPropagation() {}}, () => closed++);
+      inp.value = "不存在";
+      const n0 = filterMenuSearch(inp);
+      return {n1, hid, f1, c1, closed, n0, empHidden: emp.hidden};
+    })()`);
+    ok(vis.n1 === 1 && vis.hid[0] === true && vis.hid[1] === false && vis.hid[2] === true, "搜索过滤异常：" + JSON.stringify(vis));
+    ok(vis.f1 && vis.c1 && vis.closed === 1 && vis.n0 === 0 && vis.empHidden === false, "键盘导航或空态异常：" + JSON.stringify(vis));
+
+    // 嵌入高 iframe 窄屏/宽屏定位回归（#1162 Codex P2）：必须复用 viewBand() 落在父可视交集内，且随父滚动重算并在关闭后解绑
+    const P = pjCtx(PJ, EVN);
+    const placed = run(P, `(() => {
+      const origH = window.innerHeight, origParent = window.parent, origFrame = window.frameElement, origGCS = globalThis.getComputedStyle;
+      let frameTop = -900, pAdded = 0, pRemoved = 0, scrollCb = null;
+      const fakeParent = {
+        innerHeight: 667,
+        addEventListener(ev, fn) { pAdded++; if (ev === "scroll") scrollCb = fn; },
+        removeEventListener(ev, fn) { pRemoved++; if (ev === "scroll" && scrollCb === fn) scrollCb = null; },
+      };
+      window.innerHeight = 2400;
+      window.parent = fakeParent;
+      globalThis.parent = fakeParent;
+      window.frameElement = {getBoundingClientRect: () => ({top: frameTop})};
+      let mode = "fixed";
+      globalThis.getComputedStyle = () => ({position: mode});
+      const fixedPanel = {
+        style: {}, offsetHeight: 300,
+        getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300}),
+      };
+      filterMenuPlace(fixedPanel);
+      const fixTop1 = parseInt(fixedPanel.style.top, 10);
+      const fixBot1 = fixedPanel.style.bottom;
+      const fixMax1 = parseInt(fixedPanel.style.maxHeight, 10);
+
+      // 外层工作台继续向下滚 300px：菜单应同步跟进到新可视交集 [1200, 1867]
+      frameTop = -1200;
+      filterMenuPlace(fixedPanel);
+      const fixTop2 = parseInt(fixedPanel.style.top, 10);
+
+      // 宽屏 absolute：锚点位于父可视区底部附近，应向上翻折并限高
+      mode = "absolute";
+      const absPanel = {
+        style: {}, offsetHeight: 280,
+        parentElement: {getBoundingClientRect: () => ({top: 1800, bottom: 1830})},
+        getBoundingClientRect: () => ({left: 20, right: 260, top: 1836, bottom: 2116, height: 280}),
+      };
+      filterMenuPlace(absPanel);
+      const absTop = absPanel.style.top, absBot = absPanel.style.bottom, absMax = parseInt(absPanel.style.maxHeight, 10);
+
+      // bindFilterMenuViewport 挂载与解绑 + 滚动回调实时更新 top
+      const scrollPanel = {style: {}, offsetHeight: 240, getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 240, height: 240})};
+      const origGet = document.getElementById;
+      document.getElementById = id => id === "fm-gfilt-panel" ? scrollPanel : origGet.call(document, id);
+      mode = "fixed";
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      if (scrollCb) scrollCb();
+      const scrollTop = parseInt(scrollPanel.style.top, 10);
+      closeFilterMenu(false);
+      document.getElementById = origGet;
+      window.innerHeight = origH; window.parent = origParent; globalThis.parent = origParent; window.frameElement = origFrame; globalThis.getComputedStyle = origGCS;
+      return {fixTop1, fixBot1, fixMax1, fixTop2, absTop, absBot, absMax, pAdded, pRemoved, scrollTop};
+    })()`);
+    ok(placed.fixBot1 === "auto" && placed.fixTop1 >= 910 && placed.fixTop1 <= 1557, "高 iframe 窄屏浮层 top 应落在父可视交集 [910, 1557]：" + JSON.stringify(placed));
+    ok(placed.fixMax1 >= 160 && placed.fixMax1 <= 647, "高 iframe 窄屏浮层 maxHeight 应受父可视高约束：" + JSON.stringify(placed));
+    ok(placed.fixTop2 === placed.fixTop1 + 300, "父窗口滚动 300px 后浮层应同步跟进：" + JSON.stringify(placed));
+    ok(placed.absTop === "auto" && placed.absBot === "calc(100% + 6px)" && placed.absMax >= 140 && placed.absMax <= 600, "宽屏 iframe 靠近可视底边应向上翻折并限高：" + JSON.stringify(placed));
+    ok(placed.pAdded === 2 && placed.pRemoved === 2 && placed.scrollTop === 1617, "嵌入项目页筛选浮层应监听父窗口滚动/缩放并更新 top，关闭后解绑：" + JSON.stringify(placed));
+
+    // 软键盘 visualViewport 缩小场景（#1162 R2 熔断回归）：独立项目页 + 工作台 #/log 双端均不得掉进软键盘遮挡区，且 resize 自动重定位、关闭后解绑
+    const kbPj = run(P, `(() => {
+      const origH = window.innerHeight, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle, origGet = document.getElementById;
+      let vvAdded = 0, vvRemoved = 0, resizeCb = null;
+      const vv = {
+        offsetTop: 0, height: 400,
+        addEventListener(ev, fn) { vvAdded++; if (ev === "resize") resizeCb = fn; },
+        removeEventListener(ev, fn) { vvRemoved++; if (ev === "resize" && resizeCb === fn) resizeCb = null; },
+      };
+      const panel = {style: {}, offsetHeight: 300, getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300})};
+      window.innerHeight = 800;
+      window.visualViewport = vv;
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      document.getElementById = id => id === "fm-gfilt-panel" ? panel : origGet.call(document, id);
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      placeOpenFilterMenu();
+      const top1 = parseInt(panel.style.top, 10), max1 = parseInt(panel.style.maxHeight, 10), bot1 = panel.style.bottom;
+      vv.height = 320;
+      if (resizeCb) resizeCb();
+      const top2 = parseInt(panel.style.top, 10), max2 = parseInt(panel.style.maxHeight, 10);
+      vv.height = 800;
+      if (resizeCb) resizeCb();
+      const top3 = parseInt(panel.style.top, 10);
+      closeFilterMenu(false);
+      document.getElementById = origGet;
+      window.innerHeight = origH; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {top1, max1, bot1, top2, max2, top3, vvAdded, vvRemoved, cbLeft: !!resizeCb};
+    })()`);
+    ok(kbPj.bot1 === "auto" && kbPj.top1 <= 90 && kbPj.top1 + Math.min(300, kbPj.max1) <= 390, "独立项目页软键盘下浮层应落于 top<=90 且底边<=390：" + JSON.stringify(kbPj));
+    ok(kbPj.top2 === 10 && kbPj.max2 <= 300 && kbPj.top3 === 490, "独立项目页 visualViewport resize 后应自动重定位：" + JSON.stringify(kbPj));
+    ok(kbPj.vvAdded === 2 && kbPj.vvRemoved === 2 && !kbPj.cbLeft, "独立项目页关闭菜单后应解绑 visualViewport 监听：" + JSON.stringify(kbPj));
+
+    const W = ovCtx(OV, RR);
+    const kbOv = run(W, `(() => {
+      const origH = window.innerHeight, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle, origQSA = document.querySelectorAll;
+      let vvAdded = 0, vvRemoved = 0, resizeCb = null;
+      const vv = {
+        offsetTop: 0, height: 400,
+        addEventListener(ev, fn) { vvAdded++; if (ev === "resize") resizeCb = fn; },
+        removeEventListener(ev, fn) { vvRemoved++; if (ev === "resize" && resizeCb === fn) resizeCb = null; },
+      };
+      const panel = {
+        style: {}, offsetHeight: 300,
+        classList: {contains: c => c === "fm-pop"},
+        getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300}),
+      };
+      window.innerHeight = 800;
+      window.visualViewport = vv;
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      document.querySelectorAll = s => s === ".pop" ? [panel] : origQSA.call(document, s);
+      popToggle("menu:fm:lg:host", "", {trigger: "fm-lg_host"});
+      fitPops();
+      const top1 = parseInt(panel.style.top, 10), max1 = parseInt(panel.style.maxHeight, 10), bot1 = panel.style.bottom;
+      vv.height = 340;
+      if (resizeCb) resizeCb();
+      const top2 = parseInt(panel.style.top, 10), max2 = parseInt(panel.style.maxHeight, 10);
+      popClose();
+      document.querySelectorAll = origQSA;
+      window.innerHeight = origH; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {top1, max1, bot1, top2, max2, vvAdded, vvRemoved, cbLeft: !!resizeCb};
+    })()`);
+    ok(kbOv.bot1 === "auto" && kbOv.top1 <= 90 && kbOv.top1 + Math.min(300, kbOv.max1) <= 390, "工作台 #/log 软键盘下浮层应落于 top<=90 且底边<=390：" + JSON.stringify(kbOv));
+    ok(kbOv.top2 === 30 && kbOv.top2 + Math.min(300, kbOv.max2) <= 330, "工作台 visualViewport resize 后应自动重定位：" + JSON.stringify(kbOv));
+    ok(kbOv.vvAdded === 2 && kbOv.vvRemoved === 2 && !kbOv.cbLeft, "工作台关闭菜单后应解绑 visualViewport 监听：" + JSON.stringify(kbOv));
+
+    // P2-1/2/3/6 红队回归：父 #tabbar/#top 避让、搜索清空重定位、极短视口硬上限、bfcache pagehide 完整关闭
+    const edgePj = run(P, `(() => {
+      const origH = window.innerHeight, origParent = window.parent, origFrame = window.frameElement, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle;
+      let pvvH = 667;
+      const fakeParent = {
+        innerHeight: 667,
+        visualViewport: {offsetTop: 0, height: 667, addEventListener() {}, removeEventListener() {}},
+        getComputedStyle: () => ({display: "flex", visibility: "visible", position: "fixed"}),
+        document: {
+          getElementById: id => id === "top" ? {getBoundingClientRect: () => ({top: 0, bottom: 50, width: 375, height: 50})}
+            : id === "tabbar" ? {getBoundingClientRect: () => ({top: 610, bottom: 667, width: 375, height: 57})} : null,
+        },
+        addEventListener() {}, removeEventListener() {},
+      };
+      window.innerHeight = 2400; window.parent = fakeParent; globalThis.parent = fakeParent;
+      window.frameElement = {getBoundingClientRect: () => ({top: -900})};
+      window.visualViewport = null;
+      // P2-1: 父 #top(bottom=50) 与 #tabbar(top=610) 映射到 iframe 坐标应为 [950, 1510]
+      const b1 = visualViewBand();
+      // 父软键盘缩至 380 盖过 #tabbar：底边应取更小值 1280
+      fakeParent.visualViewport.height = pvvH = 380;
+      const b2 = visualViewBand();
+
+      // P2-2: filterMenuSearch 缩短再清空变长后自动重定位，底边不超 390
+      window.parent = window; globalThis.parent = window; window.frameElement = null;
+      window.innerHeight = 800;
+      window.visualViewport = {offsetTop: 0, height: 400, addEventListener() {}, removeEventListener() {}};
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      const opts = [
+        {dataset: {fmsearch: "a"}, hidden: false},
+        {dataset: {fmsearch: "b"}, hidden: false},
+      ];
+      const emp = {hidden: true};
+      const dynPanel = {
+        style: {},
+        get offsetHeight() { return opts.filter(x => !x.hidden).length * 150; },
+        getBoundingClientRect() { return {left: 10, right: 365, top: 0, bottom: this.offsetHeight, height: this.offsetHeight}; },
+        querySelectorAll: s => s === "[data-fmopt]" ? opts : [],
+        querySelector: s => s === ".fm-empty" ? emp : null,
+      };
+      const inp = {value: "a", closest: s => s === "[data-fmpop]" ? dynPanel : null};
+      filterMenuSearch(inp);
+      const topShort = parseInt(dynPanel.style.top, 10);
+      inp.value = "";
+      filterMenuSearch(inp);
+      const topFull = parseInt(dynPanel.style.top, 10);
+
+      // P2-3: 极短视口硬上限（bandH=60 -> avail=40；absolute below=45 < 120 绝不撑破；上下均不足回退可视区）
+      const tinyFixed = {style: {}, offsetHeight: 300, getBoundingClientRect: () => ({left: 10, right: 200, top: 0, bottom: 300, height: 300})};
+      filterMenuPlace(tinyFixed, [0, 60]);
+      const tinyMax = parseInt(tinyFixed.style.maxHeight, 10);
+      globalThis.getComputedStyle = () => ({position: "absolute"});
+      const shortAbs = {
+        style: {}, offsetHeight: 200,
+        parentElement: {getBoundingClientRect: () => ({top: 20, bottom: 40})},
+        getBoundingClientRect: () => ({left: 10, right: 200, top: 46, bottom: 246, height: 200}),
+      };
+      filterMenuPlace(shortAbs, [0, 99]);
+      const shortAbsMax = parseInt(shortAbs.style.maxHeight, 10);
+      const tightAbs = {
+        style: {}, offsetHeight: 200,
+        parentElement: {getBoundingClientRect: () => ({top: 10, bottom: 90})},
+        getBoundingClientRect: () => ({left: 10, right: 200, top: 96, bottom: 296, height: 200}),
+      };
+      filterMenuPlace(tightAbs, [0, 100]);
+      const tightTop = parseInt(tightAbs.style.top, 10), tightMax = parseInt(tightAbs.style.maxHeight, 10);
+
+      // P2-6: pagehide({persisted: true}) 必须完整关闭菜单并解绑监听
+      let phAdd = 0, phRm = 0;
+      window.visualViewport = {
+        offsetTop: 0, height: 800,
+        addEventListener() { phAdd++; },
+        removeEventListener() { phRm++; },
+      };
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      for (const fn of winOn.pagehide || []) fn({persisted: true});
+      const afterPh = {fmenu: FMENU, vp: FMENU_VP, phAdd, phRm};
+
+      window.innerHeight = origH; window.parent = origParent; globalThis.parent = origParent; window.frameElement = origFrame; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {b1, b2, topShort, topFull, tinyMax, shortAbsMax, tightTop, tightMax, afterPh};
+    })()`);
+    ok(edgePj.b1[0] === 950 && edgePj.b1[1] === 1510, "P2-1 应避开父 #top 与 #tabbar：" + JSON.stringify(edgePj.b1));
+    ok(edgePj.b2[0] === 950 && edgePj.b2[1] === 1280, "P2-1 软键盘盖过底栏应取更小底边：" + JSON.stringify(edgePj.b2));
+    ok(edgePj.topShort === 240 && edgePj.topFull === 90, "P2-2 搜索清空变长后应自动重定位不超软键盘：" + JSON.stringify(edgePj));
+    ok(edgePj.tinyMax <= 40 && edgePj.shortAbsMax <= 45, "P2-3 短视口 maxHeight 绝不得反向突破实际可用高：" + JSON.stringify(edgePj));
+    ok(edgePj.tightTop === -2 && edgePj.tightMax === 84, "P2-3 上下均不足时应回退到可视区内并按实际高限高：" + JSON.stringify(edgePj));
+    ok(edgePj.afterPh.fmenu === null && edgePj.afterPh.vp === null && edgePj.afterPh.phAdd === 2 && edgePj.afterPh.phRm === 2, "P2-6 pagehide 应完整关闭菜单并解绑监听：" + JSON.stringify(edgePj.afterPh));
+
+    // P2-4 红队回归：记录页点击当前已选项（location.hash 不变）必须关闭浮层 DOM 并回焦触发按钮
+    const WSame = accCtx(OV, ADMIN_ME, "#/log?host=srv-a");
+    run(WSame, 'LOG = {key: "host=srv-a", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
+    run(WSame, 'popToggle("menu:fm:lg:host", "", {trigger: "fm-lg_host"}); render("keep");');
+    has(WSame.document.getElementById("view").innerHTML, 'id="fm-lg_host-panel"', "P2-4 前置：浮层应已展开");
+    run(WSame, 'SAME_FOC = null; const _og = document.getElementById; document.getElementById = id => id === "fm-lg_host" ? {focus() { SAME_FOC = id; }} : _og.call(document, id);');
+    const sameOpt = {dataset: {fmopt: "lg:host", fmval: "srv-a"}, disabled: false, closest(s) { return s === "[data-fmopt]" || s === ".popw" ? this : null; }};
+    ctx.fire(WSame, "click", sameOpt);
+    ok(run(WSame, 'POP === null && SAME_FOC === "fm-lg_host"'), "P2-4 点击当前已选项应清 POP 并回焦触发按钮");
+    ok(!WSame.document.getElementById("view").innerHTML.includes('id="fm-lg_host-panel"'), "P2-4 点击当前已选项后浮层 DOM 不得残留");
+
+    // P2-5 红队回归：项目页主机数从 ≥6 降至 ≤5 时，drawTimeline 清空残留 FMENU、解绑监听且不再阻断 redraw()
+    const S6 = JSON.parse(JSON.stringify(PJ));
+    S6.hosts = Array.from({length: 6}, (_, i) => ({...PJ.hosts[0], id: `n-${i}`, label: `n-${i}`}));
+    S6.lanes = S6.hosts.map((h, i) => ({...PJ.lanes[0], id: `l-${i}`, host: h.id, unfinished: 1}));
+    S6.jobs = S6.lanes.map((l, i) => ({...PJ.jobs[0], id: `j-${i}`, lane: l.id, status: "running"}));
+    const PDrop = pjCtx(S6, {events: {}, occ: {}, colors: {}});
+    const dropRes = run(PDrop, `(() => {
+      let added = 0, removed = 0;
+      const origVV = window.visualViewport;
+      window.visualViewport = {offsetTop: 0, height: 800, addEventListener() { added++; }, removeEventListener() { removed++; }};
+      drawTimeline();
+      FMENU = "tlhost";
+      bindFilterMenuViewport(true);
+      PENDING = true;
+      D.hosts = D.hosts.slice(0, 4); D.lanes = D.lanes.slice(0, 4); D.jobs = D.jobs.slice(0, 4);
+      drawTimeline();
+      const afterDrop = {fmenu: FMENU, vp: FMENU_VP, added, removed};
+      // 真实轮询路径（P2-5 补齐）：旧浮层 DOM 仍挂在页面上，但新快照 D.groups 从 6 降至 4（或可见主机数从 6 降至 4）时，redraw() 应自动清 FMENU、解绑监听并放行重绘
+      FMENU = "gfilt";
+      added = 0; removed = 0;
+      bindFilterMenuViewport(true);
+      D.groups = D.groups.slice(0, 4);
+      let pollRedrawn1 = 0;
+      const origRer = rerender;
+      rerender = () => { pollRedrawn1++; };
+      redraw();
+      const afterPollGrp = {fmenu: FMENU, vp: FMENU_VP, pollRedrawn1, added, removed};
+
+      FMENU = "tlhost";
+      added = 0; removed = 0;
+      bindFilterMenuViewport(true);
+      let pollRedrawn2 = 0;
+      rerender = () => { pollRedrawn2++; };
+      redraw();
+      const afterPollHost = {fmenu: FMENU, vp: FMENU_VP, pollRedrawn2, added, removed};
+
+      // redraw 自检：若 FMENU 对应浮层 DOM 已不存在，不得阻断 redraw()
+      FMENU = "gfilt";
+      D.groups = Array.from({length: 6}, (_, i) => ({id: "g" + i + "_", label: "组" + i, color: "#2f6fdd"}));
+      let redrawn = 0;
+      const origGet = document.getElementById;
+      document.getElementById = id => id === "fm-gfilt-panel" ? null : origGet.call(document, id);
+      rerender = () => { redrawn++; };
+      redraw();
+      rerender = origRer;
+      document.getElementById = origGet;
+      window.visualViewport = origVV;
+      return {afterDrop, afterPollGrp, afterPollHost, fmenu2: FMENU, redrawn};
+    })()`);
+    ok(dropRes.afterDrop.fmenu === null && dropRes.afterDrop.vp === null && dropRes.afterDrop.added === 2 && dropRes.afterDrop.removed === 2, "P2-5 主机数降至 ≤5 应清空 FMENU 并解绑监听：" + JSON.stringify(dropRes));
+    ok(dropRes.afterPollGrp.fmenu === null && dropRes.afterPollGrp.vp === null && dropRes.afterPollGrp.pollRedrawn1 === 1 && dropRes.afterPollGrp.removed === 2, "P2-5 轮询使 groups 降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollGrp));
+    ok(dropRes.afterPollHost.fmenu === null && dropRes.afterPollHost.vp === null && dropRes.afterPollHost.pollRedrawn2 === 1 && dropRes.afterPollHost.removed === 2, "P2-5 轮询使可见主机降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollHost));
+    ok(dropRes.fmenu2 === null && dropRes.redrawn === 1, "P2-5 浮层 DOM 缺失时 redraw() 不应被残留 FMENU 阻断：" + JSON.stringify(dropRes));
+
+    // R3 Codex P2 回归：8 主机项目打开 tlhost 并输入搜索词后，loadEvents 异步回调暂缓重绘不打断输入，即便显式 drawTimeline() 也经 filterMenuQuery 保留搜索词与过滤结果，关闭菜单后消化 PENDING
+    const S8 = JSON.parse(JSON.stringify(PJ));
+    S8.hosts = Array.from({length: 8}, (_, i) => ({...PJ.hosts[0], id: `gpu-${i}`, label: `gpu-${i}`}));
+    S8.lanes = S8.hosts.map((h, i) => ({...PJ.lanes[0], id: `l-${i}`, host: h.id, unfinished: 1}));
+    S8.jobs = S8.lanes.map((l, i) => ({...PJ.jobs[0], id: `j-${i}`, lane: l.id, status: "running"}));
+    const P8 = pjCtx(S8, {events: {}, occ: {}, colors: {}});
+    const keepRes = run(P8, `(() => {
+      FMENU = "tlhost";
+      PENDING = false;
+      const origGet = document.getElementById;
+      const fakeInp = {value: "gpu-7"};
+      const fakePanel = {querySelector: s => s === ".fm-q" ? fakeInp : null};
+      document.getElementById = id => id === "fm-tlhost-panel" ? fakePanel : origGet.call(document, id);
+      // 1. 直接 drawTimeline()：filterMenu() 自动经 filterMenuQuery("tlhost") 保留输入值与隐藏不匹配选项
+      drawTimeline();
+      const barHtml = origGet.call(document, "tlbar").innerHTML;
+      // 2. 模拟 loadEvents 异步到达：onEventsLoaded(true) 暂缓重绘置 PENDING = true，不触发 drawTimeline
+      let tlCalls = 0, rerCalls = 0;
+      const origDT = drawTimeline, origRer = rerender;
+      drawTimeline = () => { tlCalls++; origDT(); };
+      rerender = () => { rerCalls++; };
+      onEventsLoaded(true);
+      const afterEv = {pending: PENDING, tlCalls};
+      // 3. 关闭菜单后自动消化 PENDING 触发 rerender
+      closeFilterMenu(false);
+      const afterClose = {fmenu: FMENU, pending: PENDING, rerCalls};
+      drawTimeline = origDT; rerender = origRer; document.getElementById = origGet;
+      return {barHtml, afterEv, afterClose};
+    })()`);
+    has(keepRes.barHtml, 'data-fmq="tlhost" value="gpu-7"', "局部 drawTimeline() 应通过 filterMenuQuery 保留搜索框输入值");
+    ok(/data-fmopt="tlhost" data-fmval="h:gpu-0"[^>]*hidden/.test(keepRes.barHtml), "不匹配选项应保持 hidden");
+    ok(!/data-fmopt="tlhost" data-fmval="h:gpu-7"[^>]*hidden/.test(keepRes.barHtml), "匹配选项 gpu-7 应保持可见");
+    ok(keepRes.afterEv.pending === true && keepRes.afterEv.tlCalls === 0, "展开 tlhost 时 loadEvents 回调应置 PENDING 暂缓重绘：" + JSON.stringify(keepRes.afterEv));
+    ok(keepRes.afterClose.fmenu === null && keepRes.afterClose.pending === false && keepRes.afterClose.rerCalls === 1, "关闭菜单后应消化 PENDING 补绘：" + JSON.stringify(keepRes.afterClose));
   });
 }
