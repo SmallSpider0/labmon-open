@@ -2675,6 +2675,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
     probe = {
         "t": rec["last_seen"],
         "ephemeral": True,
+        **({"colab_pool": str(rec["colab_pool"])} if rec.get("colab_pool") else {}),
         "online": online,
         "releasing": rec["state"] == "releasing",
         "released": released,

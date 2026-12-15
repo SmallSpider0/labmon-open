@@ -1505,18 +1505,22 @@ def save_provider_state(
 
         merged = dict(cur_ps)
         src = patch if patch is not None else pstate
-        has_balance_in_req = ("balance" in src and src["balance"] is not None)
+        has_balance_key = ("balance" in src)
+        has_balance_in_req = (has_balance_key and src["balance"] is not None)
         req_ts = src.get("updated") if isinstance(src.get("updated"), (int, float)) else now
         req_t = float(req_ts)
 
         is_older_sample = isinstance(cur_hwm_t, (int, float)) and req_t < float(cur_hwm_t)
         is_same_sample = isinstance(cur_hwm_t, (int, float)) and req_t == float(cur_hwm_t)
 
-        # 判断余额样本是否推进高水位结算基准
+        # 判断余额样本是否推进高水位结算基准；显式传 {"balance": None} 保留清空展示态语义（不动 balance_hwm 且不生成虚假账本，R1 P2-2）
         balance_settled = False
         delta_cu = 0.0
         settle_t0: float | None = None
-        if has_balance_in_req:
+        if has_balance_key and src["balance"] is None:
+            if not (explicit_updated and is_older_sample):
+                merged["balance"] = None
+        elif has_balance_in_req:
             new_bal_f = float(src["balance"])
             if not is_older_sample and not is_same_sample:
                 balance_settled = True
@@ -3730,6 +3734,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         return cp in allowed
 
     # 1. 过滤 hosts（含虚拟池主机及绑定了未授权池的物理临时主机）
+    from . import caps as CP
     kept_hosts: list[dict[str, Any]] = []
     hidden_hids: set[str] = set()
     for h in snap.get("hosts") or ():
@@ -3737,7 +3742,11 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             continue
         hid = str(h.get("id") or "")
         cp = h.get("colab_pool")
-        if not _target_allowed(hid) or (isinstance(cp, str) and cp and not _target_allowed(cp)):
+        if (
+            not _target_allowed(hid)
+            or (isinstance(cp, str) and cp and not _target_allowed(cp))
+            or (not cp and CP.caps_of_entry(h).tenancy == "colab_pool")
+        ):
             hidden_hids.add(hid)
             continue
         kept_hosts.append(dict(h))
@@ -3771,6 +3780,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     # 3. 无主项目或多成员项目：补建预生成快照中缺失的当前查看者有权 Colab 池车道与任务（P1-9）
     added_pool_data = False
     proj_id = snap.get("id") or snap.get("project")
+    loaded_pcfg: dict[str, Any] | None = None
     if isinstance(proj_id, str) and proj_id and allowed:
         present_pools = {
             canonical_pool_id(ln.get("host"))
@@ -3793,9 +3803,9 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             groups: list[dict[str, Any]] = []
             auto_groups = False
             try:
-                pcfg = PJ.load_cfg(proj_id)
-                groups = list(pcfg.get("groups") or [])
-                auto_groups = bool(pcfg.get("auto_groups"))
+                loaded_pcfg = PJ.load_cfg(proj_id)
+                groups = list(loaded_pcfg.get("groups") or [])
+                auto_groups = bool(loaded_pcfg.get("auto_groups"))
             except Exception:  # noqa: BLE001 — 合成快照测试可能未落盘项目配置
                 pass
             from . import ephemeral as EP
@@ -3934,7 +3944,7 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             if not isinstance(ev, Mapping) or (str(ev.get("host") or "") not in hidden_hids and _target_allowed(ev.get("host")))
         ]
 
-    # 8. 若有池被隐藏或补建，重算 summary 计数确保视图自洽
+    # 8. 若有池被隐藏或补建，重算 summary 及派生项目状态（groups、no_work_since、跑空告警、all_done_ts，R1 P2-1）
     if hidden_lids or hidden_hids or added_pool_data:
         if isinstance(out.get("summary"), Mapping):
             sm = dict(out["summary"])
@@ -3944,6 +3954,14 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
             sm["done"] = sum(1 for j in kept_jobs if j.get("status") == "done")
             sm["failed"] = sum(1 for j in kept_jobs if j.get("status") == "failed")
             out["summary"] = sm
+        if loaded_pcfg is None and isinstance(proj_id, str) and proj_id:
+            try:
+                loaded_pcfg = PJ.load_cfg(proj_id)
+            except Exception:  # noqa: BLE001 — 合成快照测试可能未落盘项目配置
+                loaded_pcfg = None
+        from . import collect as CL
+        snap_ts = float(out.get("generated") or out.get("ts") or util.now())
+        CL.recompute_view_derived_state(out, loaded_pcfg, snap_ts)
 
     return out
 

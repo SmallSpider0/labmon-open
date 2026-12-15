@@ -1127,3 +1127,106 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(alice, "proj-a", "colab:alice", "q_mv.txt", "colab:alice", "q_mv.txt", ["mv_j"], before="head", snap=live_snap)
         self.assertEqual(cm.exception.code, 400)
+
+    def test_r1_p1_1_overview_host_and_ended_visibility_enforces_pool_membership(self) -> None:
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 4}, who=alice, t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        PJ.put_config("proj-free3", 'id = "proj-free3"\ntitle = "无主3"\n', owner=None)
+        CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-1", holder="bob", instance_id="i-ov1", t=T0)
+        CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-end", holder="bob", instance_id="i-ove", t=T0)
+        CLP.acquire_lease("colab:alice", "proj-free3", "vm-ov-free", holder="alice", instance_id="i-ovf", t=T0)
+        EP.push({"host_id": "vm-ov-1", "instance_id": "i-ov1", "project": "proj-b",
+                 "jobs": [{"id": "j1", "status": "running", "start_ts": T0}]}, who="bob", who_role="user", t=T0)
+        EP.push({"host_id": "vm-ov-end", "instance_id": "i-ove", "project": "proj-b",
+                 "closing": True, "released": True, "jobs": [{"id": "j2", "status": "done", "start_ts": T0, "end_ts": T0 + 1}]},
+                who="bob", who_role="user", t=T0 + 1)
+        EP.push({"host_id": "vm-ov-free", "instance_id": "i-ovf", "project": "proj-free3",
+                 "jobs": [{"id": "j3", "status": "running", "start_ts": T0}]}, who="alice", who_role="user", t=T0)
+        live_hs, ended_hs = EP.overview_hosts([], {}, {}, T0 + 2)
+        ov_snap = {"generated": T0 + 2, "hosts": live_hs, "ephemeral_ended": ended_hs, "projects": [], "regs": [], "occ": {}}
+        # 撤权前：bob 可见 vm-ov-1 与 vm-ov-end；非成员管理员 boss 不可见无主项目上绑定 colab:alice 的主机
+        self.assertIn("vm-ov-1", [h["id"] for h in U.view(bob, ov_snap)["hosts"]])
+        self.assertIn("vm-ov-end", [h["id"] for h in U.view(bob, ov_snap)["ephemeral_ended"]])
+        self.assertNotIn("vm-ov-free", [h["id"] for h in U.view(boss, ov_snap)["hosts"]])
+        # 撤权后：bob 总览主机、已结束列表、visible_ephemeral 与事件流全部立即收敛
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 3)
+        v_bob = U.view(bob, ov_snap)
+        self.assertNotIn("vm-ov-1", [h["id"] for h in v_bob["hosts"]])
+        self.assertNotIn("vm-ov-end", [h["id"] for h in v_bob["ephemeral_ended"]])
+        self.assertEqual([e["id"] for e in U.visible_ephemeral(bob, ov_snap)], [])
+        see_bob = U.visible(bob, U.access(bob, ov_snap))
+        self.assertFalse(see_bob({"kind": "queue_edit", "host": "colab:alice", "project": "proj-b"}))
+
+    def test_r1_p1_2_real_collect_build_preserves_colab_pool_for_push_and_agent(self) -> None:
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        EP.push({"host_id": "vm-push-cp", "instance_id": "i-p1", "project": "proj-b", "colab_pool": "colab:alice",
+                 "jobs": [{"id": "jp", "status": "running", "start_ts": T0}]}, who="bob", who_role="user", t=T0)
+        EP.register_agent({"host_id": "vm-ag-cp", "instance_id": "i-a1", "project": "proj-b",
+                           "colab_pool": "colab:alice", "accel": "L4", "started_at": T0}, who="bob", t=T0)
+        ag_rec = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-ag-cp")
+        push_h = {"id": "vm-push-cp", "label": "PushCP", "ephemeral": True, "colab_pool": "colab:alice",
+                  "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        ag_h = dict(EP._agent_host_cfg(ag_rec))
+        cfg = dict(CF.load(PJ.cfg_file("proj-b")), hosts=[push_h, ag_h], queues=[
+            {"id": "ephemeral:vm-push-cp", "host": "vm-push-cp", "root": "ephemeral/vm-push-cp", "jobs": EP.EPHEMERAL_QUEUE,
+             "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""},
+        ])
+        snap = CL.build(cfg, {"vm-push-cp": EP.as_probe("vm-push-cp", T0 + 1), "vm-ag-cp": ({"gpu": [], "mounts": {}, "checks": []}, None)},
+                        PJ.out_dir("proj-b"), t=T0 + 1)
+        by_id = {h["id"]: h for h in snap["hosts"]}
+        self.assertEqual(by_id["vm-push-cp"].get("colab_pool"), "colab:alice")
+        self.assertEqual(by_id["vm-ag-cp"].get("colab_pool"), "colab:alice")
+        # 非成员管理员与被撤权成员经真实 collect.build() 产物过滤后均不可见物理主机与车道
+        self.assertEqual([h["id"] for h in CLP.filter_project_snapshot_for_viewer(snap, boss)["hosts"]], [])
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 2)
+        f_bob = CLP.filter_project_snapshot_for_viewer(snap, bob)
+        self.assertEqual([h["id"] for h in f_bob["hosts"]], [])
+        self.assertEqual(f_bob["lanes"], [])
+
+    def test_r1_p2_1_real_collect_build_recomputes_groups_and_no_work_on_rebuild_and_trim(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        # 方向 1：无主项目真实 collect.build() 产出未排队/暂时没实验，alice 读取补建后同步更新 groups 与 no_work_since
+        PJ.put_config("proj-free-g", 'id = "proj-free-g"\ntitle = "无主分组"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner=None)
+        QCTL.new_queue(alice, "proj-free-g", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-free-g", "colab:alice", "q.txt", ["exp1 | echo 1"])
+        snap_free = CL.build(CF.load(PJ.cfg_file("proj-free-g")), {}, PJ.out_dir("proj-free-g"), t=T0 + 5)
+        self.assertEqual(snap_free["groups"][0]["status"], "未排队")
+        self.assertIsNotNone(snap_free["no_work_since"])
+        rebuilt = CLP.filter_project_snapshot_for_viewer(snap_free, alice)
+        self.assertEqual(rebuilt["groups"][0]["status"], "排队中")
+        self.assertEqual(rebuilt["groups"][0]["queued"], 1)
+        self.assertIsNone(rebuilt["no_work_since"])
+        self.assertFalse(any(a["key"].startswith("no_work:") for a in rebuilt["alerts"]))
+
+        # 方向 2：撤权裁剪掉唯一池任务后，同步恢复 groups="未排队" 且设置 no_work_since
+        PJ.put_config("proj-b-g", 'id = "proj-b-g"\ntitle = "分组B"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner="bob")
+        QCTL.new_queue(bob, "proj-b-g", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b-g", "colab:alice", "q.txt", ["exp1 | echo 1"])
+        snap_b = CL.build(CF.load(PJ.cfg_file("proj-b-g")), {}, PJ.out_dir("proj-b-g"), t=T0 + 6)
+        self.assertEqual(snap_b["groups"][0]["status"], "排队中")
+        self.assertIsNone(snap_b["no_work_since"])
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 7)
+        trimmed = CLP.filter_project_snapshot_for_viewer(snap_b, bob)
+        self.assertEqual(trimmed["groups"][0]["status"], "未排队")
+        self.assertEqual(trimmed["groups"][0]["total"], 0)
+        self.assertIsNotNone(trimmed["no_work_since"])
+
+    def test_r1_p2_2_explicit_null_clears_balance_and_metrics_without_fake_ledger(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 5.0, "active": 1, "updated": T0}, t=T0)
+        self.assertEqual(EP.get_colab("alice")["balance"], 100.0)
+        res = EP.save_colab("alice", {"balance": None}, t=T0 + 10)
+        self.assertIsNone(res["balance"])
+        self.assertIsNone(EP.get_colab("alice")["balance"])
+        self.assertEqual(EP.get_colab("alice")["rate"], 5.0)
+        self.assertEqual(CLP.cu_ledger("colab:alice", who=alice)["rows"], [])
+        res2 = EP.save_colab("alice", {"rate": None, "active": None}, t=T0 + 20)
+        self.assertIsNone(res2["rate"])
+        self.assertIsNone(res2["active"])
