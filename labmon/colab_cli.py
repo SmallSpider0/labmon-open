@@ -204,9 +204,15 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None) -> tuple[int, str, str]:
     command = _subcommand(argv)
+    if runner is transport:
+        invoke: Callable[[float | None], tuple[int, str, str]] = (
+            lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source, deadline=deadline)
+        )
+    else:
+        invoke = lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source)
     return _call(
         argv,
-        lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source),
+        invoke,
         probe=command == "exec" and entry in ("relay_probe", "launch_check"),
         wait=wait,
         deadline=deadline,

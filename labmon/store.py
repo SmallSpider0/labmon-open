@@ -1474,6 +1474,8 @@ def _usage_params(hid: str, row: JsonRow) -> tuple[str, float, float, str, str, 
         return None
     if not isinstance(s_raw, (int, float)) or not isinstance(t_raw, (int, float)):
         return None
+    if not (math.isfinite(float(s_raw)) and math.isfinite(float(t_raw))):
+        return None
     n_raw = row.get("n") if row.get("n") is not None else row.get("name")
     n_val = "" if n_raw is None else str(n_raw)
     p_raw = row.get("p") if row.get("p") is not None else row.get("project")
@@ -2360,6 +2362,8 @@ def _insert_usage_rows_in_tx(
             step += 1
 
     for params, row in _fold_usage_params_batch(batch):
+        if not (math.isfinite(float(params[1])) and math.isfinite(float(params[2]))):
+            continue
         skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
         aid = row_attempt_id(row)
         if aid:
@@ -2380,7 +2384,7 @@ def _insert_usage_rows_in_tx(
                 _upgrade_existing(same_aid, params, row, skip_pruned)
                 continue
         cur_params = params
-        while True:
+        for _guard in range(10000):
             if has_settled:
                 cur = conn.execute(_USAGE_INSERT_SETTLED, (*cur_params, 2 if skip_pruned else 1))
             else:
@@ -2390,25 +2394,31 @@ def _insert_usage_rows_in_tx(
                 if not skip_pruned:
                     _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
                 break
-            if aid:
-                new_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
-                cur_params = (params[0], new_s, *params[2:])
-                continue
             existing = conn.execute(
                 f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
-                (params[0], params[1], params[3], params[5], params[6]),
+                (cur_params[0], cur_params[1], cur_params[3], cur_params[5], cur_params[6]),
             ).fetchone()
-            if existing is not None:
-                try:
-                    ex_row = json.loads(existing[2])
-                except ValueError:
-                    ex_row = None
-                if isinstance(ex_row, dict) and row_attempt_id(ex_row):
-                    # 无身份行撞到带 attempt_id 行：先将带身份行原位微偏到空位，再插入无身份行，保持两种写入顺序对称落盘 2 条
-                    moved_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
-                    conn.execute("UPDATE usage SET s = ? WHERE id = ?", (moved_s, existing[0]))
-                    continue
-                _upgrade_existing(existing, params, row, skip_pruned)
+            if existing is None:
+                # 非唯一键冲突（如约束失败），立即断路防死循环
+                break
+            if aid:
+                new_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                if not math.isfinite(new_s) or new_s == float(cur_params[1]):
+                    break
+                cur_params = (params[0], new_s, *params[2:])
+                continue
+            try:
+                ex_row = json.loads(existing[2])
+            except ValueError:
+                ex_row = None
+            if isinstance(ex_row, dict) and row_attempt_id(ex_row):
+                # 无身份行撞到带 attempt_id 行：先将带身份行原位微偏到空位，再插入无身份行，保持两种写入顺序对称落盘 2 条
+                moved_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                if not math.isfinite(moved_s):
+                    break
+                conn.execute("UPDATE usage SET s = ? WHERE id = ?", (moved_s, existing[0]))
+                continue
+            _upgrade_existing(existing, params, row, skip_pruned)
             break
     if removed:
         _apply_project_totals_deltas(conn, removed, sign=-1)

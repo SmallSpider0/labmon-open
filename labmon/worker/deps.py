@@ -436,38 +436,61 @@ class DepsMixin:
         self.marks, self.todo, self.gang_local = marks, todo, gl
 
     def hist_last(self):
-        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed|unknown, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
-        看板转送的跨机历史（shared_hist）、停下重排的与作废的不算。只把新行并进去（hist_since，#612），历史整份重建过才从头扫。"""
+        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed|unknown, 结束时刻)}：
+        两阶段聚合（先按 (k, attempt_id) 归并同尝试且明确终态胜过 unknown，再跨尝试按最大 t1 裁决，最大 t1 存在冲突或 unknown 则保守判 unknown）。"""
         new, self.hlast_at = self.hist_since(getattr(self, "hlast_at", None))
         if new is None:
-            self.hlast, self.hlast_aid, new = {}, {}, self.hist
+            self.hlast, self.hlast_aid, self.hlast_by_aid, new = {}, {}, {}, self.hist
         last = self.hlast
         aids = getattr(self, "hlast_aid", None)
         if aids is None:
             aids = self.hlast_aid = {}
+        by_aid = getattr(self, "hlast_by_aid", None)
+        if by_aid is None:
+            by_aid = self.hlast_by_aid = {}
+        dirty = set()
         for h in new:
             if h.get("shared_hist") or h.get("requeued") or h.get("void"):
                 continue
             k, t = (h.get("project"), h.get("name")), h.get("t1") or 0
             st = "unknown" if _P.usage_unknown(h) else "done" if h.get("rc") == "0" else "failed"
             aid = h.get("attempt_id") if isinstance(h.get("attempt_id"), str) and h.get("attempt_id") else None
-            if k in last:
-                prev_st, prev_t = last[k]
-                prev_aid = aids.get(k)
-                if prev_aid and aid and prev_aid == aid:
-                    if prev_st != "unknown" and st == "unknown":
-                        continue
-                elif prev_t > t:                      # 晚到的、结束更早的旧行不盖
-                    continue
-                elif prev_t == t and (prev_st != st or (prev_aid != aid and st == "unknown")):
-                    last[k] = ("unknown", t)
-                    aids.pop(k, None)
-                    continue
-            last[k] = (st, t)
-            if aid:
-                aids[k] = aid
+            # Phase 1: 按 (k, aid) 归并同一尝试（同尝试明确终态胜过 unknown；无身份旧行按单调 t 聚合）
+            per = by_aid.setdefault(k, {})
+            prev = per.get(aid)
+            if prev is None:
+                per[aid] = (st, t)
             else:
+                pst, pt = prev
+                if aid is not None:
+                    if pst != "unknown" and st == "unknown":
+                        pass
+                    elif pst == "unknown" and st != "unknown":
+                        per[aid] = (st, max(pt, t))
+                    elif t >= pt:
+                        per[aid] = (st, t)
+                else:
+                    if t > pt:
+                        per[aid] = (st, t)
+                    elif t == pt and pst != st:
+                        per[aid] = ("unknown", t)
+            dirty.add(k)
+        # Phase 2: 跨尝试裁决，对输入排列 100% 不变
+        for k in dirty:
+            per = by_aid[k]
+            max_t = max(pt for _, pt in per.values())
+            tied = [(ak, st, pt) for ak, (st, pt) in per.items() if pt == max_t]
+            sts = {st for _, st, _ in tied}
+            if len(tied) > 1 and (len(sts) > 1 or "unknown" in sts):
+                last[k] = ("unknown", max_t)
                 aids.pop(k, None)
+            else:
+                ak, st, pt = sorted(tied, key=lambda x: str(x[0] or ""))[0]
+                last[k] = (st, pt)
+                if ak:
+                    aids[k] = ak
+                else:
+                    aids.pop(k, None)
         return last
 
     def load_deps_board(self, now):

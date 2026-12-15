@@ -617,6 +617,89 @@ class ReleaseTest(MediumTest):
         self.assertEqual([j["id"] for j in rec["lost_jobs"]], ["r2"])
         self.assertIn(("r2", "unknown"), [(j["id"], j["status"]) for j in rec["jobs"]])
 
+    def test_nan_six_perms_strict_void_and_active_boundary(self):
+        import itertools
+        from labmon import waits
+        from labmon.worker import deps as WD
+        t = 1800007000.0
+        # P1-02: NaN / inf 安全跳过不死循环
+        DB.keep_usage("h1", [
+            {"t": t, "s": float("nan"), "n": "nan1", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a", "min": 1.0, "ngpu": 1},
+            {"t": t, "s": float("inf"), "n": "inf1", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "b", "min": 1.0, "ngpu": 1},
+        ], t=t + 1)
+        self.assertEqual(DB.query_usage(host="h1", name="nan1"), [])
+        # P1-04: 6 种全排列 hist_last 均返回 done；_overlay_ephemeral 双向一致
+        rows = [
+            {"project": "demo", "name": "p", "rc": "unknown", "t1": 100, "attempt_id": "a"},
+            {"project": "demo", "name": "p", "rc": "0", "t1": 100, "attempt_id": "b"},
+            {"project": "demo", "name": "p", "rc": "0", "t1": 100, "attempt_id": "a"},
+        ]
+        for perm in itertools.permutations(rows):
+            w = object.__new__(WD.DepsMixin)
+            w.hist_since = lambda _: (None, 1)
+            w.hist = list(perm)
+            self.assertEqual(w.hist_last()[("demo", "p")][0], "done")
+        r_a = {"host_id": "ha", "project": "demo", "state": "down", "released": True, "last_seen": t, "down_at": t,
+               "jobs": [{"id": "q", "status": "unknown", "attempt_id": "a", "end_ts": t}, {"id": "q", "status": "done", "attempt_id": "a", "end_ts": t}]}
+        r_b = {"host_id": "hb", "project": "demo", "state": "down", "released": True, "last_seen": t, "down_at": t,
+               "jobs": [{"id": "q", "status": "unknown", "attempt_id": "b", "end_ts": t}, {"id": "q", "status": "done", "attempt_id": "b", "end_ts": t}]}
+        for order in ([r_a, r_b], [r_b, r_a]):
+            self.assertEqual(waits.board_deps_snapshot(ephemeral_recs=order, projects={"demo"}, t=t + 5)["jobs"][("demo", "q")]["st"], "done")
+        # P2-02: 已绑定 a 收到无 attempt_id 的同名作废事件不判 voided
+        snap_path, ov_path = projects.out_dir("demo") / "snapshot.json", state.state_dir() / "overview.json"
+        state.save_json(ov_path, {"wake": []})
+        state.save_json(snap_path, {"generated": t, "jobs": [{"id": "v2", "status": "running", "host": "h1", "attempt_id": "a"}]})
+        wv = waits.JobWatch({"id": "demo"}, projects.out_dir("demo"), ["v2"], overview=ov_path)
+        self.assertEqual(wv.check()[("demo", "v2")]["st"], "running")
+        state.save_json(ov_path, {"wake": [{"key": "void:h1:demo:v2:1", "job": ["demo", "v2"], "msg": "anon"}]})
+        self.assertEqual(wv.check()[("demo", "v2")]["st"], "running")
+        # P2-05 & P2-06: 0pending 跳过命中后续真实 2；默认 transport 过期 deadline 直接超时
+        self.assertEqual(EP.parse_colab_usage("Active assignments: 0pending\nActive assignments: 2\n"), {"active": 2})
+        self.assertEqual(CC.colab(CC.transport, ["colab", "exec"], 30.0, entry="launch_check", deadline=time.monotonic() - 1.0)[0], -1)
+
+    def test_pending_drop_retry_missing_pid_and_unmatched_timeout(self):
+        self.enterContext(mock.patch.object(AG, "_bundle_sha", return_value=None))
+        t = 1800008000.0
+        # P1-03: pending_drop_keys 持久化，DB 失败重试后仍能撤销旧合成行并清理
+        hid = "drop-retry"
+        res, _ = EP.register_agent(dict(project="demo", host_id=hid, instance_id="i1"), who="tester", t=t)
+        ident = AG.auth({"Authorization": "Bearer " + res["agent_token"]}, sync_only=True)
+        AG.sync(hid, {"status": {"running": [{"name": "j1", "project": "demo", "t0": t, "attempt_id": "a1"}]}},
+                instance_id=ident.instance_id, token_hash=ident.token_hash, t=t + 1)
+        EP.tick(t + 500)
+        self.assertEqual(len(DB.query_usage(host=hid, name="j1")), 1)
+        with mock.patch.object(DB, "keep_usage", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                AG.sync(hid, {"usage": [{"t0": t, "t1": t + 510, "name": "j1", "project": "demo", "rc": "0", "attempt_id": "a1"}]},
+                        instance_id=ident.instance_id, token_hash=ident.token_hash, t=t + 515)
+        self.assertTrue(state.load_json(EP._file(hid), {}).get("pending_drop_keys"))
+        AG.sync(hid, {"usage": [{"t0": t, "t1": t + 510, "name": "j1", "project": "demo", "rc": "0", "attempt_id": "a1"}]},
+                instance_id=ident.instance_id, token_hash=ident.token_hash, t=t + 520)
+        self.assertFalse(state.load_json(EP._file(hid), {}).get("pending_drop_keys"))
+        self.assertEqual([r["st"] for _, r in DB.query_usage(host=hid, name="j1")], ["done"])
+        # P1-05: 曾启动过 worker 但状态与 worker.pid 均缺失时绝不调 unassign
+        unassigned = []
+        ag = LA.EphemeralAgent(["https://board.example"], "demo", "miss-pid", "", started_at=100,
+                               worker_dir=str(self.root), unassign_fn=lambda: unassigned.append(1) or True)
+        ag._want_unassign = ag._worker_ever_started = True
+        with mock.patch.object(ag, "_read_status_local", return_value=None), \
+                mock.patch.object(ag, "_op_worker_stop", return_value={"ok": True, "out": "stopped"}), \
+                mock.patch.object(ag, "_flush_pending_tails", return_value=True), \
+                mock.patch.object(ag, "sync_once", return_value=(True, 200)):
+            ag._shutdown()
+        self.assertEqual((unassigned, ag._drained), ([], False))
+        # P2-04: 21 条 unmatched_running 在空同步后直接超时不截断，全部转 unknown 并记 lost_jobs
+        hid2 = "unmatch-tmo"
+        res2, _ = EP.register_agent(dict(project="demo", host_id=hid2, instance_id="i2"), who="tester", t=t)
+        ident2 = AG.auth({"Authorization": "Bearer " + res2["agent_token"]}, sync_only=True)
+        runs = [{"name": f"u{i}", "project": "demo", "t0": t, "attempt_id": f"a{i}"} for i in range(21)]
+        AG.sync(hid2, {"status": {"running": runs}}, instance_id=ident2.instance_id, token_hash=ident2.token_hash, t=t + 1)
+        AG.sync(hid2, {"status": {"running": []}}, instance_id=ident2.instance_id, token_hash=ident2.token_hash, t=t + 2)
+        EP.tick(t + 500)
+        rec2 = state.load_json(EP._file(hid2), {})
+        self.assertEqual(len(rec2["lost_jobs"]), 21)
+        self.assertIn("u0", {j["id"] for j in rec2["lost_jobs"]})
+
 
 class ShellProbeTest(LargeTest):
     def test_offline_install_shell_fallback(self):

@@ -2516,6 +2516,7 @@ class EphemeralAgent(LabmonAgent):
         })
         if not res.get("ok"):
             raise RuntimeError("启动统一 worker 失败：%s" % (res.get("error") or res.get("out") or ""))
+        self._worker_ever_started = True
 
     def _read_status_local(self) -> Optional[dict]:
         sp = os.path.join(self._host_dir(), "status.json")
@@ -2740,7 +2741,10 @@ class EphemeralAgent(LabmonAgent):
                     wpid = int(raw_pid)
             except OSError:
                 pass
+        if wpid is not None:
+            self._worker_ever_started = True
         worker_stopped = True
+        stop_res: Any = None
         try:
             stop_res = self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
             if isinstance(stop_res, dict) and stop_res.get("ok") is False:
@@ -2752,10 +2756,16 @@ class EphemeralAgent(LabmonAgent):
             while time.monotonic() < w_end:
                 try:
                     os.kill(wpid, 0)
-                except OSError:
+                except ProcessLookupError:
                     break
+                except OSError:
+                    pass
                 time.sleep(0.2)
             else:
+                worker_stopped = False
+        elif worker_stopped and wpid is None and getattr(self, "_worker_ever_started", False):
+            # 曾启动过 worker 但既无状态 PID 也无 worker.pid，无法证实进程已退出
+            if not (isinstance(stop_res, dict) and stop_res.get("out") == "worker 未安装"):
                 worker_stopped = False
         # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再进入释卡阶段
         self._closing = False

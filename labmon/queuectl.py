@@ -1628,6 +1628,7 @@ class _QueueMove:
                     d_done, d_failed, d_pending,
                     board_jobs=bjobs,
                     board_t=float(dep_ctx.get("board_t") or 0.0),
+                    local_marks=set(d_done) | set(d_failed),
                 )
                 dep_blocked = []
                 for it_name, keys in item_deps:

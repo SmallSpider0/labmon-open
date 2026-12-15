@@ -1216,6 +1216,9 @@ class _AgentSync:
                     saved_usage = enriched_usage
                     drop_keys = (eph_res or {}).get("drop_usage_keys") or None
                     OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx, replace_keys=drop_keys)
+                    if drop_keys:
+                        from . import ephemeral as EP
+                        EP.clear_pending_drop_keys(hid, instance_id, drop_keys)
                 else:
                     OV._keep_usage(sd, hid, self.usage, t, gpu_idx)
         return h, is_eph, eph_res, saved_usage

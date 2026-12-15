@@ -779,6 +779,7 @@ def op_queue_reorder(cfg, **_ctx):
                 d_done, d_failed, d_pending,
                 board_jobs=bjobs,
                 board_t=float(cfg.get("board_t") or 0.0),
+                local_marks=set(d_done) | set(d_failed),
             )
             dep_blocked = []
             for n in names:

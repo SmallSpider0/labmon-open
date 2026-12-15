@@ -1061,8 +1061,36 @@ def _overlay_ephemeral(
     t: float,
     unk_ts: dict[_JobKey, float] | None = None,
 ) -> None:
-    """叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准。"""
-    unk_map: dict[_JobKey, float] = dict(unk_ts or {})
+    """叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准。
+    采用两阶段聚合（先按 (k, attempt_id) 归并同尝试且明确终态胜过 unknown，再跨尝试按时间戳裁决），确保对实例遍历顺序 100% 不变。"""
+    unk_base: dict[_JobKey, float] = dict(unk_ts or {})
+    # 收集受 eph_recs 影响的键，先把基线 jobs_out 载入两阶段容器
+    # per_att[k][att_key] = (st, ts, dep_dict)  其中 st in ("done", "failed", "unknown")
+    per_att: dict[_JobKey, dict[str, tuple[str, float, _Dependency]]] = {}
+    live_dep: dict[_JobKey, tuple[float, _Dependency]] = {}
+    touched: set[_JobKey] = set()
+
+    def _seed_from_baseline(k: _JobKey) -> None:
+        if k in touched:
+            return
+        touched.add(k)
+        cur = jobs_out.get(k)
+        if not cur:
+            return
+        cur_aid = cur.get("attempt_id")
+        cur_copy = cast(_Dependency, dict(cur))
+        if cur["st"] == "pending":
+            if k in unk_base:
+                ak = cur_aid or f"__base__:{cur.get('host') or ''}"
+                per_att.setdefault(k, {})[ak] = ("unknown", unk_base[k], cur_copy)
+            else:
+                live_dep[k] = (0.0, cur_copy)
+        elif cur["st"] in ("done", "failed"):
+            ak = cur_aid or f"__base__:{cur.get('host') or ''}"
+            t1_c = cur.get("t1")
+            ts_v = float(t1_c) if isinstance(t1_c, (int, float)) and not isinstance(t1_c, bool) else 0.0
+            per_att.setdefault(k, {})[ak] = (cur["st"], ts_v, cur_copy)
+
     for rec in eph_recs:
         pid = str(rec.get("project") or "")
         if not pid or (proj_filter is not None and pid not in proj_filter):
@@ -1078,11 +1106,12 @@ def _overlay_ephemeral(
             jid = str(j["id"])
             jst = j.get("status")
             k = (pid, jid)
-            cur = jobs_out.get(k)
             aid = DB.row_attempt_id(j)
             if has_worker and not (aid and (jst in _PENDING or jst == "unknown")):
                 continue
             if is_online and jst in _PENDING:
+                _seed_from_baseline(k)
+                cur = jobs_out.get(k)
                 # 临时实例心跳 last_seen 与看板终态之间留 5s 容差，吸收心跳上报与终态落盘秒级抖动
                 if not aid and cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
                     continue
@@ -1093,67 +1122,69 @@ def _overlay_ephemeral(
                         eta_v = EP._job_eta(j, prog, pid, t, phase=ph)
                 elif cur and cur["st"] == "pending" and cur.get("host") == hid:
                     eta_v = cur.get("eta")
-                jobs_out[k] = {
+                dep: _Dependency = {
                     "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": None, "eta": float(eta_v) if isinstance(eta_v, (int, float)) else None,
                     "held": None, "st_t": None, "from_snap": True,
                 }
-                unk_map.pop(k, None)
-            elif jst == "unknown":
-                # 历史未知尝试绝不覆盖当前活跃运行态或更新尝试的终态/未知态；同尝试明确终态优先于 unknown
-                unk_t = float(j.get("end_ts") or rec.get("down_at") or last_seen)
-                if cur and cur["st"] == "pending":
-                    if k not in unk_map or unk_map[k] > unk_t:
-                        continue
-                    if unk_map[k] == unk_t:
-                        if cur.get("attempt_id") != aid:
-                            cur.pop("attempt_id", None)
-                        continue
-                elif cur and cur["st"] in ("done", "failed"):
-                    if aid and cur.get("attempt_id") == aid:
-                        continue
-                    cur_t1 = cur.get("t1")
-                    if cur_t1 is not None and float(cast(float, cur_t1)) > unk_t:
-                        continue
-                jobs_out[k] = {
-                    "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
-                    "t1": None, "eta": None,
-                    "held": None, "st_t": None, "from_snap": True,
-                }
-                unk_map[k] = unk_t
-            elif jst in ("done", "failed"):
+                if aid:
+                    dep["attempt_id"] = aid
+                prev_l = live_dep.get(k)
+                if prev_l is None or last_seen > prev_l[0] or (last_seen == prev_l[0] and hid < str(prev_l[1].get("host") or "")):
+                    live_dep[k] = (last_seen, dep)
+            elif jst in ("unknown", "done", "failed"):
+                _seed_from_baseline(k)
                 t1_v = j.get("end_ts") or rec.get("down_at") or last_seen
-                t1_f = float(t1_v) if isinstance(t1_v, (int, float)) else None
-                if cur and cur["st"] == "pending":
-                    if k in unk_map:
-                        same_aid = bool(aid and cur.get("attempt_id") == aid)
-                        if not same_aid and (t1_f is None or t1_f <= unk_map[k]):
-                            continue
-                    elif cur.get("host") != hid or not _attempt_matches(j, cur.get("attempt_id")):
-                        continue
-                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None:
-                    cur_t1_f = float(cast(float, cur["t1"]))
-                    if cur_t1_f > t1_f:
-                        continue
-                    if cur_t1_f == t1_f:
-                        if cur["st"] != jst and cur.get("attempt_id") != aid:
-                            jobs_out[k] = {
-                                "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
-                                "t1": None, "eta": None, "held": None, "st_t": None, "from_snap": True,
-                            }
-                            unk_map[k] = t1_f
-                            continue
-                        if (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
-                            continue
-                jobs_out[k] = {
-                    "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
-                    "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
+                ts_f = float(t1_v) if isinstance(t1_v, (int, float)) else 0.0
+                ak = aid or f"__eph__:{hid}"
+                dep_e: _Dependency = {
+                    "st": "pending" if jst == "unknown" else jst,
+                    "host": hid, "home": _dep_home_of(homes, hid),
+                    "t1": None if jst == "unknown" else ts_f,
+                    "eta": None, "held": None, "st_t": None, "from_snap": True,
                 }
-                unk_map.pop(k, None)
-            else:
-                continue
-            if aid:
-                jobs_out[k]["attempt_id"] = aid
+                if aid:
+                    dep_e["attempt_id"] = aid
+                # Phase 1: 同尝试归并，明确终态胜过 unknown
+                per = per_att.setdefault(k, {})
+                prev = per.get(ak)
+                if prev is None:
+                    per[ak] = (jst, ts_f, dep_e)
+                else:
+                    pst, pts, _ = prev
+                    if pst != "unknown" and jst == "unknown":
+                        pass
+                    elif pst == "unknown" and jst != "unknown":
+                        per[ak] = (jst, max(pts, ts_f), dep_e)
+                    elif ts_f > pts or (ts_f == pts and (hid, str(aid or "")) < (str(prev[2].get("host") or ""), str(prev[2].get("attempt_id") or ""))):
+                        per[ak] = (jst, ts_f, dep_e)
+
+    # Phase 2: 跨尝试裁决，对输入排列 100% 不变
+    for k in touched:
+        if k in live_dep:
+            _, ldep = live_dep[k]
+            # 若同主机同尝试已有明确终态，允许该终态覆盖在线 pending（兼容单机收尾瞬间）
+            l_aid = ldep.get("attempt_id")
+            l_host = ldep.get("host")
+            per = per_att.get(k) or {}
+            fin = next((d for st, _, d in per.values() if st in ("done", "failed") and d.get("host") == l_host and (not l_aid or d.get("attempt_id") == l_aid)), None)
+            jobs_out[k] = fin if fin is not None else ldep
+            continue
+        per = per_att.get(k)
+        if not per:
+            continue
+        max_ts = max(ts for _, ts, _ in per.values())
+        tied = [(ak, st, ts, d) for ak, (st, ts, d) in per.items() if ts == max_ts]
+        sts = {st for _, st, _, _ in tied}
+        if len(tied) > 1 and (len(sts) > 1 or "unknown" in sts):
+            pick = sorted(tied, key=lambda x: (str(x[3].get("host") or ""), str(x[0])))[0][3]
+            jobs_out[k] = {
+                "st": "pending", "host": pick["host"], "home": pick["home"],
+                "t1": None, "eta": None, "held": None, "st_t": None, "from_snap": True,
+            }
+        else:
+            win = sorted(tied, key=lambda x: (str(x[3].get("host") or ""), str(x[0])))[0][3]
+            jobs_out[k] = win
 
 
 def _overlay_worker_todo(
@@ -1393,7 +1424,7 @@ class JobWatch:
             v = next((
                 w for key, w in voids.items()
                 if key not in self.voids0 and tuple(w["job"]) == k
-                and (not bound_aid or not w.get("attempt_id") or w.get("attempt_id") == bound_aid)
+                and (not bound_aid or w.get("attempt_id") == bound_aid)
             ), None)
             if v:
                 self.void_keys.add(v["key"])

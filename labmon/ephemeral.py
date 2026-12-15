@@ -1478,6 +1478,39 @@ class _AgentTiming:
         )
 
 
+def _decode_drop_keys(raw: object) -> set[DB._UsageDelKey]:
+    out: set[DB._UsageDelKey] = set()
+    for item in raw if isinstance(raw, list) else ():
+        if isinstance(item, (list, tuple)) and len(item) >= 4:
+            if len(item) >= 5:
+                out.add((int(item[0]), str(item[1]), str(item[2]), str(item[3]), str(item[4]) if item[4] is not None else None))
+            else:
+                out.add((int(item[0]), str(item[1]), str(item[2]), str(item[3])))
+    return out
+
+
+def clear_pending_drop_keys(hid: str, instance_id: str | None, cleared: set[DB._UsageDelKey]) -> None:
+    """SQLite 替换事务成功落盘后清除已消费的 pending_drop_keys，确保 DB 失败重试时不会丢失待撤销键。"""
+    if not cleared:
+        return
+    with _locked():
+        rec = load_json(_file(hid), None)
+        if not isinstance(rec, dict) or not _is_agent_rec(rec):
+            return
+        if instance_id and str(rec.get("instance_id") or "") != str(instance_id):
+            return
+        cur = _decode_drop_keys(rec.get("pending_drop_keys"))
+        rem = cur - set(cleared)
+        if rem == cur:
+            return
+        rec = dict(rec)
+        if rem:
+            rec["pending_drop_keys"] = [list(k) for k in sorted(rem, key=lambda x: (x[0], x[1], x[2], x[3], str(x[4] if len(x) >= 5 else "")))]
+        else:
+            rec.pop("pending_drop_keys", None)
+        save_json(_file(hid), rec)
+
+
 def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict], *, defer: bool = False) -> tuple[list[dict], set[DB._UsageDelKey]]:
     iid = str(rec.get("instance_id") or "")
     root = _root_for(hid)
@@ -1599,9 +1632,13 @@ def sync_agent_state(
 
         # 超时转 down 后同实例恢复同步（或直接发 closing=True 正常收尾）：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
         # 防止真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
-        drop_usage_keys: set[DB._UsageDelKey] = set()
+        drop_usage_keys: set[DB._UsageDelKey] = _decode_drop_keys(rec.get("pending_drop_keys"))
         if timing.old_state == "down" and (not closing or released_raw is not False or pending):
-            jobs, drop_usage_keys = _undo_agent_timeout(hid, pid, rec, jobs, defer=defer_drop)
+            jobs, newly_dropped = _undo_agent_timeout(hid, pid, rec, jobs, defer=defer_drop)
+            drop_usage_keys |= newly_dropped
+        if drop_usage_keys and not defer_drop:
+            DB.drop_usage_rows(hid, drop_usage_keys)
+            drop_usage_keys = set()
 
         state = "online"
         down_at = None
@@ -1673,7 +1710,8 @@ def sync_agent_state(
             "local_dir": local_dir,
             "python": py_bin,
             "jobs": jobs,
-            "unmatched_running": unmatched_running[-20:],
+            "unmatched_running": unmatched_running,
+            "pending_drop_keys": [list(k) for k in sorted(drop_usage_keys, key=lambda x: (x[0], x[1], x[2], x[3], str(x[4] if len(x) >= 5 else "")))],
         })
         save_json(_file(hid), rec)
         _log_agent_sync(hid, pid, rec, timing, t)
@@ -1787,8 +1825,10 @@ def _expire_unlocked(t: float) -> list[dict]:
                 rec["phase"] = None
                 rec["handover_until"] = None
                 rec["down_at"] = round(t, 3)
+                unmatched = [j for j in rec.get("unmatched_running") or [] if isinstance(j, dict) and j.get("id")]
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
-                if running:
+                rec["unmatched_running"] = []
+                if running or unmatched:
                     rec["down_reason"] = "失联超时（临时主机可能已失联或被回收）"
                     lost = []
                     new_jobs = []
@@ -1801,9 +1841,15 @@ def _expire_unlocked(t: float) -> list[dict]:
                             lost.append({"id": fj["id"], "artifact_dir": fj.get("artifact_dir")})
                         else:
                             new_jobs.append(j)
+                    for uj in unmatched:
+                        fj = dict(uj, status="unknown", end_ts=round(t, 3), rc=None)
+                        new_jobs.append(fj)
+                        lost.append({"id": fj["id"], "artifact_dir": fj.get("artifact_dir")})
                     rec["jobs"] = new_jobs
                     rec["lost_jobs"] = lost
-                    _record_usage(rec, [j for j in new_jobs if j["id"] in {x["id"] for x in lost}], t)
+                    settled_fail = [j for j in new_jobs if j.get("timeout_settled")]
+                    if settled_fail:
+                        _record_usage(rec, settled_fail, t)
                     names = "、".join(x["id"] for x in lost)
                     log_events([{
                         "kind": "host_down", "host": hid, "project": rec["project"],
@@ -3817,7 +3863,7 @@ def cleanup(
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-_COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?![0-9,.])"
+_COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?=$|[\s,;/)])"
 _COLAB_BALANCE_RE = re.compile(
     r"(?:(?:^|\n)\s*(?:current\s+balance|compute\s+units?\s+balance|balance)"
     r"|\b(?:current|compute\s+units?)\s+balance)(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM,
@@ -3829,7 +3875,7 @@ _COLAB_RATE_RE = re.compile(
     re.IGNORECASE,
 )
 _COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,.])", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?=$|\s)", re.IGNORECASE)
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,
