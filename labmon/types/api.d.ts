@@ -357,3 +357,79 @@ export interface RecordsResp {
   views: Readonly<Record<string, number>> | null;
   since?: number;
 }
+
+export interface GrabTarget {
+  pool: string;
+  spec: string;
+}
+
+export interface GrabSettings {
+  min_min: number;
+  max_min: number;
+  default_wait_h: number | null;
+}
+
+export interface GrabTask {
+  id: string;
+  rev: number;
+  mode: "migrate" | "open";
+  priority: number;
+  status: string;
+  sid?: string | null;
+  holder?: string | null;
+  source_pool?: string | null;
+  targets: readonly GrabTarget[];
+  matched_target?: (GrabTarget & {tier: number}) | null;
+  target_pool?: string | null;
+  target_spec?: string | null;
+  gpus: number;
+  force_ack: boolean;
+  continue_upgrade: boolean;
+  note?: string | null;
+  expires_at?: number | null;
+  updated_at?: number;
+  actions?: readonly string[];
+}
+
+export interface GrabView {
+  schema: number;
+  rev: number;
+  settings_rev: number;
+  server_time: number;
+  settings: GrabSettings;
+  lease_owner: string | null;
+  next_check_at: number | null;
+  countdown_s: number | null;
+  last_check: Record<string, unknown> | null;
+  error_streak: number;
+  summary: {waiting: number; running: number; paused: number; attention: number};
+  tasks: readonly GrabTask[];
+  history: readonly GrabTask[];
+  pools: Readonly<Record<string, Record<string, unknown>>>;
+  corrupt_error?: string;
+}
+
+export interface GrabEditRequest {
+  id: string;
+  rev: number;
+  targets?: readonly GrabTarget[];
+  target_pool?: string;
+  target_spec?: string | null;
+  max_wait_h?: number | null;
+  priority?: number;
+  force_stop?: boolean;
+  continue_upgrade?: boolean;
+  note?: string | null;
+  min_min?: number;
+  max_min?: number;
+  settings_rev?: number;
+}
+
+export interface GrabEditResp {
+  task: GrabTask;
+  settings: GrabSettings;
+  rev: number;
+  settings_rev: number;
+  msg: string;
+  grab: GrabView;
+}

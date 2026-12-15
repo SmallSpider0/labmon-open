@@ -147,7 +147,7 @@ function render(how) {
   if (!how && selecting()) {
     PENDING = true;
     if (DKEY === "auto:") autoSyncSave();
-    if (DKEY?.startsWith("grab:")) grabSyncCfgUi();
+    if (DKEY?.startsWith("grab:")) { grabSyncCfgUi(); grabSyncEditUi(); }
     return;
   }
   PENDING = false;
@@ -325,7 +325,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("cfsel" in d) return cfgSelChange(t);                        // 项目配置表单：时长常用档下拉
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
-  if ("gw" in d || "grabCfg" in d) return grabInput(t, "change");
+  if ("gw" in d || "ge" in d || "grabCfg" in d) return grabInput(t, "change");
   if (d.lg === "cat") {
     const ch = {cat: t.value};
     if (t.value === "notify") { ch.host = ""; ch.who = ""; }
@@ -377,7 +377,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (o) o[f[1]] = e.target.value;
   if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; autoSyncSave(); }
   if (e.target.dataset?.acnum && canOps()) { autoEnsureDraft(); ACFG.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
-  if (e.target.dataset?.grabCfg || e.target.dataset?.gw || id === "grab-prio-in") grabInput(e.target, "input");
+  if (e.target.dataset?.grabCfg || e.target.dataset?.gw || e.target.dataset?.ge) grabInput(e.target, "input");
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
@@ -459,7 +459,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.grabCfg) { e.preventDefault(); return grabAct("cfg-save"); }
-  if (e.key === "Enter" && !e.isComposing && e.target.id === "grab-prio-in") { e.preventDefault(); return grabAct("prio-save"); }
+  if (e.key === "Enter" && !e.isComposing && e.target.dataset?.ge) { e.preventDefault(); return grabAct("edit-save"); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
@@ -713,7 +713,7 @@ document.addEventListener("click", e => {
     fo.disabled = true; fopAct(d.fop, body); return;
   }
   const gr = e.target.closest?.("[data-grab]");
-  if (gr && LANOFF() && ["wiz-submit", "cfg-save", "prio-save", "pause", "resume", "cancel", "reconcile", "resolve", "pause-all", "resume-all", "refresh"].includes(gr.dataset.grab)) {
+  if (gr && LANOFF() && ["wiz-submit", "cfg-save", "edit-save", "pause", "resume", "cancel", "reconcile", "resolve", "pause-all", "resume-all", "refresh"].includes(gr.dataset.grab)) {
     return noNet(e, gr);
   }
   if (gr) { if (!gr.disabled) grabAct(gr.dataset.grab, gr.dataset); return; }

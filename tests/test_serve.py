@@ -1564,6 +1564,30 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertEqual(reg.call_args.args, ("j_alice", "boss"))
             self.assertEqual(reg.call_args.kwargs, {"holder": "ALICE", "server_id": "20-15151"})
 
+    def test_fleet_grab_edit_route_auth_and_standby(self):
+        """#1138：POST /fleet/grab/edit 权限门禁（普通用户/只读/公网未授权 403、备节点 409、内网管理员 200）。"""
+        adm_tok = make_token("boss", scopes=("read", "project", "admin"))
+        read_tok = make_token("boss", scopes=("read",))
+        amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+        U.set_public_ops("boss", False, "boss")
+        body = {"id": "g_1", "rev": 1, "targets": [{"pool": "p1", "spec": ""}], "priority": 10}
+
+        self.assertEqual(self.call(self.lan + "/fleet/grab/edit", body)[0], 401)
+        self.assertEqual(self.call(self.lan + "/fleet/grab/edit", body, tok=amy_tok)[0], 403)
+        self.assertEqual(self.call(self.lan + "/fleet/grab/edit", body, tok=read_tok)[0], 403)
+        self.assertEqual(self.call(self.wan + "/fleet/grab/edit", body, tok=adm_tok)[0], 403)
+        with mock.patch.object(S.F, "conf", return_value={"servers": [], "private_pools": ["p1"]}), \
+                mock.patch.object(S.LS, "primary", return_value=False):
+            st, _, raw = self.call(self.lan + "/fleet/grab/edit", body, tok=adm_tok)
+            self.assertEqual(st, 409)
+            self.assertTrue(json.loads(raw).get("standby"))
+        fake_res = {"task": {"id": "g_1", "rev": 2, "priority": 10}, "settings": {"min_min": 2, "max_min": 4, "default_wait_h": 48}, "rev": 3, "msg": "已保存"}
+        with mock.patch.object(S.F, "conf", return_value={"servers": [], "private_pools": ["p1"]}), \
+                mock.patch.object(S.FG, "edit_task", return_value=fake_res) as ed, \
+                mock.patch.object(S.FG, "view", return_value={"tasks": [], "rev": 3}):
+            st, _, raw = self.call(self.lan + "/fleet/grab/edit", body, tok=adm_tok)
+            self.assertEqual((st, json.loads(raw)["task"]["rev"], ed.call_args.kwargs["account"]), (200, 2, "boss"))
+
     def test_account_people_conflicts_do_not_merge_or_change_access(self):
         """账号库里两个账号绑到同一人（手改出来的）：两边都不认这人，管理员照样能登录、管账号；再给这人开账号 409（#19：只认账号库的绑定）。"""
         from labmon import fleetboot as FB

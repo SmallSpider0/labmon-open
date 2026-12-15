@@ -33,6 +33,8 @@ MIN_INTERVAL_MIN = 1
 MAX_INTERVAL_MIN = 60
 MIN_WAIT_H = 1
 MAX_WAIT_H = 720
+MIN_PRIORITY = 0
+MAX_PRIORITY = 9999
 MAX_ERR_STREAK = 3
 RETRY_BACKOFF_S = (120, 300)
 POOL_COOL_S = 180
@@ -41,6 +43,7 @@ MAX_TARGETS = 5
 MAX_SPECS_PROBES_PER_TICK = 3
 
 TERMINAL_STATUSES = frozenset({"done", "cancelled", "expired"})
+EDITABLE_STATUSES = frozenset({"waiting", "paused", "tripped"})
 ACTIVE_EXEC_STATUSES = frozenset({"running", "submitting", "handoff", "retiring"})
 ATTENTION_STATUSES = frozenset({"needs_reconcile", "cleanup_failed", "tripped"})
 NO_CANCEL_STATUSES = frozenset({"submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"})
@@ -79,6 +82,7 @@ def _blank_state() -> dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
         "rev": 0,
+        "settings_rev": 0,
         "settings": dict(DEFAULT_SETTINGS),
         "lease_owner": None,
         "next_check_at": None,
@@ -218,6 +222,7 @@ def _normalize_task(raw: dict[str, Any]) -> dict[str, Any]:
     t.setdefault("followup_task_id", None)
     t.setdefault("parent_task_id", None)
     t.setdefault("last_reason", None)
+    t.setdefault("note", None)
     return t
 
 
@@ -227,6 +232,7 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         return st
     st["schema"] = int(raw.get("schema") or SCHEMA_VERSION)
     st["rev"] = int(raw.get("rev") or 0)
+    st["settings_rev"] = int(raw.get("settings_rev") or 0)
     raw_set = raw.get("settings")
     if isinstance(raw_set, dict):
         st["settings"] = {
@@ -304,6 +310,36 @@ def _parse_int_strict(val: object, name: str, lo: int, hi: int) -> int:
     return n
 
 
+def _parse_bool_strict(val: object, name: str, *, default: bool | None = None) -> bool:
+    """严格布尔解析唯一实现：仅接受 JSON/Python bool；None 回退 default，字符串/数字/容器一律 400。"""
+    if val is None:
+        if default is not None:
+            return default
+        raise GrabError(f"{name} 须为布尔值 true/false", code=400)
+    if isinstance(val, bool):
+        return val
+    raise GrabError(f"{name} 须为布尔值 true/false", code=400)
+
+
+def _parse_rev_strict(val: object, name: str = "版本号 rev", *, required: bool = False) -> int | None:
+    """严格乐观锁版本号解析唯一实现：缺失时按 required 决定拒 400 或放行；非负整数外一律 400。"""
+    if val is None or val == "":
+        if required:
+            raise GrabError(f"缺少必填乐观锁 {name}，请刷新后重试", code=400)
+        return None
+    if isinstance(val, bool):
+        raise GrabError(f"{name} 须为非负整数", code=400)
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str) and val.strip().isdigit():
+        n = int(val.strip())
+    else:
+        raise GrabError(f"{name} 须为非负整数", code=400)
+    if n < 0:
+        raise GrabError(f"{name} 须为非负整数", code=400)
+    return n
+
+
 def validate_settings(raw: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, int | None]:
     """校验巡检随机区间与默认守候时长（1 <= min_min <= max_min <= 60；default_wait_h 为 0/None 或 1..720）。"""
     cur = dict(DEFAULT_SETTINGS if current is None else current)
@@ -330,6 +366,47 @@ def next_random_check_at(now: float, settings: dict[str, Any], *, rng: random.Ra
     return round(now + (lo if lo == hi else gen.uniform(lo, hi)))
 
 
+def ensure_waiting_next_check(
+    st: dict[str, Any],
+    now: float,
+    *,
+    rng: random.Random | None = None,
+    force_recalc: bool = False,
+) -> int | None:
+    """统一维护 next_check_at（create/resume/pause/edit/settings/upgrade 共用唯一实现）：
+    - 无 waiting 任务时清零为 None（确保全暂停改间隔后再恢复必定按新间隔重算）；
+    - 有 waiting 任务且 force_recalc 或当前为空时，按最新 settings 从 now 重新抽取下次巡检时刻。"""
+    has_waiting = any(x.get("status") == "waiting" for x in st.get("tasks") or [])
+    if not has_waiting:
+        st["next_check_at"] = None
+        return None
+    if force_recalc or not isinstance(st.get("next_check_at"), (int, float)):
+        st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+    return int(st["next_check_at"])
+
+
+def apply_poll_next_check(
+    st: dict[str, Any],
+    now: float,
+    *,
+    next_at: int,
+    expected_settings_rev: int | None = None,
+    rng: random.Random | None = None,
+) -> int | None:
+    """巡检写回统一更新 next_check_at（成功/全局错/登录失效共用唯一实现）：
+    若巡检期间用户并发编辑了巡检间隔（settings_rev 变化），保留并发重算的新节奏或按最新设置重算，绝不用旧 next_at 覆盖。"""
+    has_waiting = any(x.get("status") == "waiting" for x in st.get("tasks") or [])
+    if not has_waiting:
+        st["next_check_at"] = None
+        return None
+    if expected_settings_rev is not None and int(st.get("settings_rev") or 0) != int(expected_settings_rev):
+        if not isinstance(st.get("next_check_at"), (int, float)):
+            st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+        return int(st["next_check_at"])
+    st["next_check_at"] = next_at
+    return int(next_at)
+
+
 def _parse_wait_h(raw_val: object, default_wait_h: int | None) -> int | None:
     if raw_val is None or raw_val == "":
         return default_wait_h
@@ -343,7 +420,7 @@ def _parse_wait_h(raw_val: object, default_wait_h: int | None) -> int | None:
 def _parse_priority(raw_val: object, default: int = 50) -> int:
     if raw_val is None or raw_val == "":
         return default
-    return _parse_int_strict(raw_val, "优先级", 0, 9999)
+    return _parse_int_strict(raw_val, "优先级", MIN_PRIORITY, MAX_PRIORITY)
 
 
 def _task_priority(task: dict[str, Any]) -> int:
@@ -497,7 +574,8 @@ def _evaluate_targets(
 
 def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any] | None = None,
                        account: str | None = None, check_duplicate: bool = True,
-                       require_template: bool = True) -> dict[str, Any]:
+                       require_template: bool = True,
+                       exclude_task_id: str | None = None) -> dict[str, Any]:
     """统一校验抢卡创建/预览请求（支持多档位优先级目标池，满卡时允许挂起，严守准入红线）。"""
     mode = _normalize_mode(body.get("mode"))
     targets = normalize_targets(
@@ -507,9 +585,8 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         strict=True,
     )
     info = FB.pools_info()
-    force_ack = bool(body.get("force_ack", False))
-    raw_up = body.get("continue_upgrade")
-    continue_upgrade = (len(targets) > 1) if raw_up is None else bool(raw_up)
+    force_ack = _parse_bool_strict(body.get("force_ack"), "强停授权 force_ack", default=False)
+    continue_upgrade = _parse_bool_strict(body.get("continue_upgrade"), "多档继续升级 continue_upgrade", default=(len(targets) > 1))
     boots = load_json(F.state_file("boot.json"), {})
     st = state if state is not None else load_state(strict=True)
     default_wait_h = (st.get("settings") or {}).get("default_wait_h", DEFAULT_SETTINGS["default_wait_h"])
@@ -546,6 +623,7 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
                 (
                     t for t in st.get("tasks") or []
                     if t.get("status") not in TERMINAL_STATUSES
+                    and t.get("id") != exclude_task_id
                     and t.get("sid") == sid
                     and (not request_id or t.get("request_id") != request_id)
                 ),
@@ -553,6 +631,8 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
             )
             if dup is not None:
                 raise GrabError(f"{sid} 已有未结束的抢卡任务（{dup['id']}），不能重复挂起", code=409)
+            if source_job_id and source_job_id in claimed_source_job_ids(exclude_task_id=exclude_task_id, state=st):
+                raise GrabError(f"{sid} 对应作业 {source_job_id} 已被其他在途抢卡任务占用", code=409)
     else:
         if force_ack:
             raise GrabError("空位补开模式没有待停旧机，不接受强停授权 force_ack", code=400)
@@ -629,6 +709,7 @@ def quota_preview_for_pool(
     state: dict[str, Any],
     q: Mapping[str, Any] | None = None,
     reserved_pair: tuple[int, int] | None = None,
+    exclude_task_id: str | None = None,
 ) -> dict[str, Any]:
     """按单个目标池类别独立核算净增配额（同池类别迁移扣旧，跨类别绝不扣旧；预览与巡检共用唯一实现）。"""
     usage: Mapping[str, Any] = FB.quota_usage(cfg) if q is None else q
@@ -642,7 +723,7 @@ def quota_preview_for_pool(
             raw_old = (usage.get("by_id") or {}).get(sid) if sid else None
             if isinstance(raw_old, int) and not isinstance(raw_old, bool) and raw_old > 0:
                 deduct = raw_old
-    res_priv, res_pub = reserved_gpus_by_class(cfg, state=state) if reserved_pair is None else reserved_pair
+    res_priv, res_pub = reserved_gpus_by_class(cfg, exclude_task_id=exclude_task_id, state=state) if reserved_pair is None else reserved_pair
     reserved = res_priv if tgt_priv else res_pub
     after = max(0, used - deduct) + reserved + int(gpus)
     return {
@@ -719,15 +800,35 @@ def _check_single_target_preview(
     }
 
 
-def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None, t: float | None = None) -> dict[str, Any]:
+def _resolve_preview_exclude_id(st: dict[str, Any], raw_id: str | None, body: dict[str, Any]) -> str | None:
+    """仅当 exclude_task_id 对应真实存在的静止态任务且模式/源机匹配时才允许排除其自身预留（防创建预览绕过在途预留）。"""
+    if not raw_id:
+        return None
+    task = next((x for x in st.get("tasks") or [] if x.get("id") == raw_id), None)
+    if task is None or task.get("status") not in EDITABLE_STATUSES:
+        return None
+    mode = _normalize_mode(body.get("mode"))
+    if task.get("mode") != mode:
+        return None
+    if mode == "migrate" and str(body.get("sid") or "").strip() != str(task.get("sid") or ""):
+        return None
+    if mode == "open" and str(body.get("holder") or body.get("person") or "").strip() != str(task.get("holder") or ""):
+        return None
+    return raw_id
+
+
+def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None, t: float | None = None,
+                 exclude_task_id: str | None = None) -> dict[str, Any]:
     """本地只读预览多档位抢卡计划、逐档模板/余量/净配额与风险提示（不连真平台）。"""
     now = board_now() if t is None else t
     st = load_state(strict=True)
-    spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=False, require_template=False)
+    raw_ex = exclude_task_id or (str(body.get("exclude_task_id") or "").strip() or None)
+    ex_tid = _resolve_preview_exclude_id(st, raw_ex, body)
+    spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=False, require_template=False, exclude_task_id=ex_tid)
     info = FB.pools_info()
     checked_at = info.get("t")
     q = FB.quota_usage(cfg)
-    reserved_pair = reserved_gpus_by_class(cfg, state=st)
+    reserved_pair = reserved_gpus_by_class(cfg, exclude_task_id=ex_tid, state=st)
     target_checks = [
         _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair)
         for ev in spec["target_evals"]
@@ -800,17 +901,22 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     def _mutate(st: dict[str, Any]) -> dict[str, Any]:
         nonlocal created_flag
         req_id = str(body.get("request_id") or "").strip() or None
-        spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=True, require_template=True)
+        existing = next((x for x in st["tasks"] if x.get("request_id") == req_id), None) if req_id else None
+        spec = validate_task_spec(
+            cfg, body, state=st, account=account,
+            check_duplicate=True, require_template=True,
+            exclude_task_id=(existing["id"] if existing is not None else None),
+        )
         fp = _intent_fingerprint(spec)
-        if req_id:
-            existing = next((x for x in st["tasks"] if x.get("request_id") == req_id), None)
-            if existing is not None:
-                if _intent_fingerprint(existing) == fp:
-                    return copy.deepcopy(existing)
-                raise GrabError(f"请求编号 request_id={req_id} 已被另一项不同参数的抢卡任务占用", code=409)
+        if existing is not None:
+            if _intent_fingerprint(existing) == fp:
+                return copy.deepcopy(existing)
+            raise GrabError(f"请求编号 request_id={req_id} 已被另一项不同参数的抢卡任务占用", code=409)
         tid = f"g_{secrets.token_hex(4)}"
         ts = round(now)
         exp = (ts + int(spec["wait_h"]) * 3600) if spec["wait_h"] else None
+        raw_note = body.get("note")
+        note = (raw_note.strip()[:200] or None) if isinstance(raw_note, str) else None
         task: dict[str, Any] = {
             "id": tid,
             "rev": 1,
@@ -836,6 +942,7 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
             "continue_upgrade": bool(spec["continue_upgrade"]),
             "parent_task_id": None,
             "followup_task_id": None,
+            "note": note,
             "created_at": ts,
             "created_by": account,
             "updated_at": ts,
@@ -851,8 +958,7 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
         st["tasks"].append(task)
         if not st.get("lease_owner"):
             st["lease_owner"] = owner
-        if st.get("next_check_at") is None:
-            st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+        ensure_waiting_next_check(st, now, rng=rng)
         created_flag = True
         return copy.deepcopy(task)
 
@@ -873,10 +979,17 @@ def update_settings(body: dict[str, Any], *, account: str | None = None, t: floa
     now = board_now() if t is None else t
 
     def _mutate(st: dict[str, Any]) -> dict[str, Any]:
-        if "rev" in body and body["rev"] is not None and int(body["rev"]) != int(st["rev"]):
-            raise GrabError("抢卡设置已被更新，请刷新后重试", code=409)
+        if "rev" in body and body["rev"] is not None:
+            want_rev = _parse_rev_strict(body["rev"], "状态版本号 rev")
+            if want_rev is not None and want_rev != int(st["rev"]):
+                raise GrabError("抢卡设置已被更新，请刷新后重试", code=409)
+        if "settings_rev" in body:
+            want_srev = _parse_rev_strict(body["settings_rev"], "巡检设置版本号 settings_rev", required=True)
+            if want_srev != int(st.get("settings_rev") or 0):
+                raise GrabError("抢卡巡检设置已被其他人更新，请刷新后重试", code=409)
         new_set = validate_settings(body, st.get("settings"))
         st["settings"] = new_set
+        st["settings_rev"] = int(st.get("settings_rev") or 0) + 1
         has_waiting = any(x.get("status") == "waiting" for x in st["tasks"])
         if has_waiting:
             last_at = (st.get("last_check") or {}).get("t")
@@ -888,6 +1001,8 @@ def update_settings(body: dict[str, Any], *, account: str | None = None, t: floa
                 st["next_check_at"] = next_random_check_at(now, new_set, rng=rng)
             elif cur_next < min_next or cur_next > max_next:
                 st["next_check_at"] = max(min_next, min(max_next, next_random_check_at(base_t, new_set, rng=rng)))
+        else:
+            st["next_check_at"] = None
         return copy.deepcopy(st["settings"])
 
     saved = edit_state(_mutate)
@@ -896,12 +1011,13 @@ def update_settings(body: dict[str, Any], *, account: str | None = None, t: floa
     return saved
 
 
-def _find_task(st: dict[str, Any], task_id: str, rev: object = None) -> dict[str, Any]:
+def _find_task(st: dict[str, Any], task_id: str, rev: object = None, *, require_rev: bool = False) -> dict[str, Any]:
     tid = str(task_id or "").strip()
+    want_rev = _parse_rev_strict(rev, "任务版本号 rev", required=require_rev)
     task = next((x for x in st["tasks"] if x.get("id") == tid), None)
     if task is None:
         raise GrabError(f"找不到抢卡任务 {tid}", code=404)
-    if rev is not None and int(rev) != int(task.get("rev") or 0):
+    if want_rev is not None and want_rev != int(task.get("rev") or 0):
         raise GrabError(f"任务 {tid} 状态已变化，请刷新后重试", code=409)
     return task
 
@@ -936,6 +1052,166 @@ def update_priority(body: dict[str, Any], *, account: str | None = None, t: floa
     return updated
 
 
+def _edit_task_merge_body(task: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """组装 edit_task 交给 validate_task_spec 统一校验的合并请求体，严格校验布尔与别名冲突。"""
+    cont_up = (
+        _parse_bool_strict(body["continue_upgrade"], "多档继续升级 continue_upgrade", default=bool(task.get("continue_upgrade", False)))
+        if "continue_upgrade" in body
+        else bool(task.get("continue_upgrade", False))
+    )
+    merged: dict[str, Any] = {
+        "mode": task["mode"],
+        "priority": body["priority"] if "priority" in body else _task_priority(task),
+        "continue_upgrade": cont_up,
+    }
+    if "targets" in body:
+        merged["targets"] = body["targets"]
+    elif "target_pool" in body or "target_spec" in body:
+        merged["target_pool"] = body.get("target_pool", task.get("target_pool"))
+        merged["target_spec"] = body.get("target_spec", task.get("target_spec"))
+    else:
+        merged["targets"] = copy.deepcopy(task_targets(task))
+    cur_force = bool(task.get("force_ack", False))
+    has_fs, has_fa = ("force_stop" in body), ("force_ack" in body)
+    if has_fs and has_fa:
+        v_fs = _parse_bool_strict(body["force_stop"], "强停授权 force_stop", default=cur_force)
+        v_fa = _parse_bool_strict(body["force_ack"], "强停授权 force_ack", default=cur_force)
+        if body["force_stop"] is not None and body["force_ack"] is not None and v_fs != v_fa:
+            raise GrabError("force_stop 与 force_ack 取值冲突，请仅传其中一个", code=400)
+        merged["force_ack"] = v_fs if body["force_stop"] is not None else v_fa
+    elif has_fs:
+        merged["force_ack"] = _parse_bool_strict(body["force_stop"], "强停授权 force_stop", default=cur_force)
+    elif has_fa:
+        merged["force_ack"] = _parse_bool_strict(body["force_ack"], "强停授权 force_ack", default=cur_force)
+    else:
+        merged["force_ack"] = cur_force
+    has_mw, has_wh = ("max_wait_h" in body), ("wait_h" in body)
+    has_wait = has_mw or has_wh
+    if has_mw and has_wh:
+        w1 = _parse_wait_h(0 if (body["max_wait_h"] is None or body["max_wait_h"] == "") else body["max_wait_h"], None)
+        w2 = _parse_wait_h(0 if (body["wait_h"] is None or body["wait_h"] == "") else body["wait_h"], None)
+        if w1 != w2:
+            raise GrabError("max_wait_h 与 wait_h 取值冲突，请仅传其中一个", code=400)
+        merged["wait_h"] = 0 if w1 is None else w1
+    elif has_wait:
+        raw_wait = body["max_wait_h"] if has_mw else body.get("wait_h")
+        merged["wait_h"] = 0 if (raw_wait is None or raw_wait == "") else raw_wait
+    else:
+        merged["wait_h"] = 0
+    if task["mode"] == "migrate":
+        merged["sid"] = task.get("sid")
+    else:
+        merged["holder"] = task.get("holder")
+        merged["gpus"] = task.get("gpus")
+    return merged, has_wait
+
+
+def edit_task(
+    cfg: dict,
+    body: dict[str, Any],
+    *,
+    account: str | None = None,
+    t: float | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """在线编辑静止态（waiting/paused/tripped）抢卡任务配置，并可选原子更新队列巡检间隔（唯一实现，#1138）。"""
+    LS.need("编辑自动抢卡任务")
+    now = board_now() if t is None else t
+    ts = round(now)
+    tid = str(body.get("id") or body.get("task_id") or "").strip()
+    has_poll = ("min_min" in body) or ("max_min" in body)
+    has_note = "note" in body
+    new_note: str | None = None
+    if has_note:
+        raw_note = body.get("note")
+        if raw_note is not None and not isinstance(raw_note, str):
+            raise GrabError("备注 note 须为字符串或 null", code=400)
+        new_note = raw_note.strip()[:200] or None if isinstance(raw_note, str) else None
+
+    def _mutate(st: dict[str, Any]) -> dict[str, Any]:
+        task = _find_task(st, tid, body.get("rev"), require_rev=True)
+        status = str(task.get("status") or "")
+        if status not in EDITABLE_STATUSES:
+            raise GrabError(f"任务 {task['id']} 当前处于 {status} 状态，仅允许编辑守候中、已暂停或已熔断的任务", code=409)
+        att = task.get("attempt")
+        if isinstance(att, dict) and att.get("submit_sent") and not att.get("refused"):
+            raise GrabError(f"任务 {task['id']} 存在已发出提交记录，禁止编辑，请先执行核对", code=409)
+        if has_poll and "settings_rev" in body:
+            want_srev = _parse_rev_strict(body["settings_rev"], "巡检设置版本号 settings_rev", required=True)
+            if want_srev != int(st.get("settings_rev") or 0):
+                raise GrabError("抢卡巡检设置已被其他人更新，请刷新后重试", code=409)
+        new_settings: dict[str, int | None] | None = None
+        if has_poll:
+            poll_patch = {k: body[k] for k in ("min_min", "max_min") if k in body}
+            new_settings = validate_settings(poll_patch, st.get("settings"))
+
+        merged, has_wait = _edit_task_merge_body(task, body)
+        spec = validate_task_spec(
+            cfg, merged, state=st, account=account,
+            check_duplicate=True, require_template=True, exclude_task_id=task["id"],
+        )
+
+        old_targets = task_targets(task)
+        new_targets = copy.deepcopy(spec["targets"])
+        targets_changed = old_targets != new_targets
+        task["targets"] = new_targets
+        if targets_changed:
+            reset_unsubmitted_match(task)
+            task["last_reason"] = None
+            task["next_retry_at"] = None
+            if status != "tripped":
+                task["err_count"] = 0
+                task["last_err"] = None
+        elif not task.get("matched_target") and new_targets:
+            task["target_pool"] = new_targets[0]["pool"]
+            task["target_spec"] = new_targets[0]["spec"] or None
+
+        task["priority"] = spec["priority"]
+        task["continue_upgrade"] = bool(spec["continue_upgrade"])
+        prev_force = bool(task.get("force_ack", False))
+        new_force = bool(spec["force_ack"])
+        task["force_ack"] = new_force
+        if new_force and not prev_force:
+            task["force_ack_by"] = account
+            task["force_ack_at"] = ts
+        elif not new_force:
+            task["force_ack_by"] = None
+            task["force_ack_at"] = None
+        if has_wait:
+            task["expires_at"] = (ts + int(spec["wait_h"]) * 3600) if spec["wait_h"] else None
+        if has_note:
+            task["note"] = new_note
+
+        task["rev"] = int(task.get("rev") or 0) + 1
+        task["updated_at"] = ts
+        task["last_note"] = "已更新抢卡任务配置"
+
+        if new_settings is not None:
+            st["settings"] = new_settings
+            st["settings_rev"] = int(st.get("settings_rev") or 0) + 1
+            ensure_waiting_next_check(st, now, rng=rng, force_recalc=True)
+
+        new_st_rev = int(st.get("rev") or 0) + 1
+        new_srev = int(st.get("settings_rev") or 0)
+        poll_msg = f"（巡检间隔调整为 {st['settings']['min_min']}–{st['settings']['max_min']} 分钟）" if new_settings is not None else ""
+        return {
+            "task": copy.deepcopy(task),
+            "settings": copy.deepcopy(st["settings"]),
+            "rev": new_st_rev,
+            "settings_rev": new_srev,
+            "msg": f"已保存任务 {task['id']} 配置{poll_msg}",
+        }
+
+    res = edit_state(_mutate)
+    task_out = res["task"]
+    route = format_targets_route(task_out)
+    ack_txt = "，允许强停" if task_out.get("force_ack") else ""
+    poll_txt = f"，队列巡检 {res['settings']['min_min']}–{res['settings']['max_min']} 分钟" if has_poll else ""
+    log_events([{"kind": "grab", "host": task_out.get("sid"), "who": account or task_out.get("holder"),
+                 "msg": f"编辑自动抢卡任务 {task_out['id']}：目标 {route}，P{task_out['priority']}{ack_txt}{poll_txt}"}], now)
+    return res
+
+
 def pause_task(task_id: str, *, rev: object = None, account: str | None = None,
                reason: str | None = None, t: float | None = None) -> dict[str, Any]:
     """暂停抢卡任务；已进入提交后不可逆阶段拒绝直接暂停为 waiting/paused。"""
@@ -958,6 +1234,7 @@ def pause_task(task_id: str, *, rev: object = None, account: str | None = None,
             task["last_note"] = reason or "已人工暂停"
         task["rev"] = int(task.get("rev") or 0) + 1
         task["updated_at"] = ts
+        ensure_waiting_next_check(st, now)
         return copy.deepcopy(task)
 
     task = edit_state(_mutate)
@@ -991,6 +1268,7 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
             ok_src, src_why = check_source_eligible(cfg, s)
             if not ok_src:
                 raise GrabError(src_why or f"源服务器 {task['sid']} 当前不允许恢复抢卡", code=409)
+        had_other_waiting = any(x.get("status") == "waiting" for x in st["tasks"])
         task["status"] = "waiting"
         task["err_count"] = 0
         task["next_retry_at"] = None
@@ -1003,8 +1281,7 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
         task["updated_at"] = ts
         st["lease_owner"] = owner
         st["error_streak"] = 0
-        if st.get("next_check_at") is None:
-            st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+        ensure_waiting_next_check(st, now, rng=rng, force_recalc=(not had_other_waiting))
         return copy.deepcopy(task)
 
     task = edit_state(_mutate)
@@ -1035,6 +1312,7 @@ def cancel_task(task_id: str, *, rev: object = None, account: str | None = None,
         task["updated_at"] = ts
         task["last_note"] = "已取消"
         task["rev"] = int(task.get("rev") or 0) + 1
+        ensure_waiting_next_check(st, now)
         return copy.deepcopy(task)
 
     task = edit_state(_mutate)
@@ -1167,31 +1445,34 @@ def check_lease_owner(owner_id: str, now: float) -> tuple[bool, list[dict[str, A
     return bool(affected), affected
 
 
+def _can_expire_task(task: dict[str, Any], now: float) -> bool:
+    """锁外预判与锁内复核共用的守候到期判定唯一实现（防止并发延长守候或已提交任务被误置 expired）。"""
+    if task.get("status") not in EDITABLE_STATUSES:
+        return False
+    if not is_expired(task, now):
+        return False
+    att = task.get("attempt")
+    return not (isinstance(att, dict) and att.get("submit_sent") and not att.get("refused"))
+
+
 def expire_due_tasks(now: float) -> list[dict[str, Any]]:
-    """将在等待/暂停阶段已过守候截止的任务置为 expired 并返回到期列表（不丢弃已提交副作用）。"""
+    """将在等待/暂停/熔断阶段已过守候截止的任务置为 expired 并返回到期列表（锁内必须重判 is_expired 与未提交条件）。"""
     st = load_state(strict=True)
-    due_ids = [
-        t["id"]
-        for t in st["tasks"]
-        if t.get("status") in ("waiting", "paused", "tripped")
-        and t.get("expires_at") is not None
-        and now >= float(t["expires_at"])
-        and not (isinstance(t.get("attempt"), dict) and t["attempt"].get("submit_sent") and not t["attempt"].get("refused"))
-    ]
-    if not due_ids:
+    if not any(_can_expire_task(t, now) for t in st["tasks"]):
         return []
     ts = round(now)
     expired: list[dict[str, Any]] = []
 
     def _mutate(d: dict[str, Any]) -> None:
         for task in d["tasks"]:
-            if task.get("id") in due_ids and task.get("status") in ("waiting", "paused", "tripped"):
+            if _can_expire_task(task, now):
                 task["status"] = "expired"
                 task["done_at"] = ts
                 task["updated_at"] = ts
                 task["last_note"] = "守候到期，自动结束"
                 task["rev"] = int(task.get("rev") or 0) + 1
                 expired.append(copy.deepcopy(task))
+        ensure_waiting_next_check(d, now)
 
     edit_state(_mutate)
     return expired
@@ -1592,8 +1873,7 @@ def _append_upgrade_child(
     parent["followup_task_id"] = cid
     up_note = f"已切到 #{matched_tier} {cur_pool}，已自动续挂更高档位 {better_route}（任务 {cid}，默认不强停实验）"
     parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{up_note}"
-    if st.get("next_check_at") is None:
-        st["next_check_at"] = next_random_check_at(cur_now, st["settings"], rng=rng)
+    ensure_waiting_next_check(st, cur_now, rng=rng)
     spawned_log.append({
         "kind": "grab", "host": new_sid, "who": parent.get("created_by") or child["holder"],
         "msg": f"阶梯升级自动续挂任务 {cid}（父任务 {parent['id']}）：{new_sid}（{cur_pool} → {better_route}），{child['gpus']} 卡（默认不强停实验）",
@@ -1715,9 +1995,9 @@ def clear_warned(task_id: str, key: str) -> None:
 def task_actions(task: dict[str, Any]) -> list[str]:
     status = task.get("status")
     if status == "waiting":
-        return ["pause", "cancel", "priority"]
+        return ["edit", "pause", "cancel", "priority"]
     if status in ("paused", "tripped"):
-        return ["resume", "cancel"]
+        return ["edit", "resume", "cancel"]
     if status == "running":
         return ["pause"]
     if status in ("needs_reconcile", "cleanup_failed"):
@@ -1832,6 +2112,7 @@ def view(cfg: dict | None = None, *, t: float | None = None) -> dict[str, Any]:
     return {
         "schema": st["schema"],
         "rev": st["rev"],
+        "settings_rev": int(st.get("settings_rev") or 0),
         "server_time": round(now),
         "settings": st["settings"],
         "lease_owner": st.get("lease_owner"),

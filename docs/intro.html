@@ -1769,11 +1769,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。多任务共享低频随机巡检、按序顺延探测、首命中先开后停；命中次优档闭环后可自动续挂更优档位直至命中首选或到期。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：随机 1 到 5 分钟共享一次池查询并按最多 5 档顺序顺延探测、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即硬熔断交人工核对与善后">
+        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：1 到 60 分钟可调随机巡检共享一次池查询并按最多 5 档顺序顺延探测（守候、暂停或熔断任务可在线编辑目标与巡检间隔）、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即硬熔断交人工核对与善后">
           <defs><marker id="a20" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
-          <text class="m" x="20" y="22">多档位按序探测、先开后停与阶梯升级主流程（无待抢任务时零巡检、零平台请求）</text>
+          <text class="m" x="20" y="22">多档位按序探测、在线可调、先开后停与阶梯升级主流程（无待抢任务时零巡检、零平台请求）</text>
           <rect class="node-p" x="20" y="38" width="124" height="72" rx="6"/>
-          <text class="t" x="30" y="62">多档按序巡检</text><text class="s" x="30" y="82">随机 1–5 分钟</text><text class="s" x="30" y="98">最多 5 档顺延</text>
+          <text class="t" x="30" y="62">多档按序巡检</text><text class="s" x="30" y="82">1–60 分可调</text><text class="s" x="30" y="98">静止态可在线改</text>
           <rect class="node-p" x="158" y="38" width="136" height="72" rx="6"/>
           <text class="t" x="168" y="62">严格准入核对</text><text class="s" x="168" y="82">单规格足卡零排队</text><text class="s" x="168" y="98">按档算净配额</text>
           <rect class="node-r" x="308" y="38" width="148" height="72" rx="6"/>
@@ -1796,7 +1796,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>默认仅在源机空闲、仅保活或已停机时切换；允许强停在跑实验须逐任务单独勾选，且仅绑定当前源作业生命周期，所有自动续挂的阶梯升级任务均强制关闭强停授权。</li>
         <li>借用中、已升格常驻或已加入共有算力池的服务器，以及多角色作业模板，首版不支持跨池自动抢卡；每轮复用池余量快照并受单轮精查池预算保护，单档满卡或配额满自动顺延下一档。</li>
         <li>连续非满卡错误达上限自动熔断暂停，守候到期自动结束；主备切换时自动暂停待抢任务并冻结在途提交记录，防双节点重复开机。</li>
-        <li>公网未开启操作许可时抽屉仅可只读查看，不渲染创建、暂停、改优先级、核对与善后写按钮。</li>
+        <li>守候中、已暂停或已熔断的任务支持在线编辑目标池、规格、策略与巡检间隔；公网未开启操作许可时抽屉仅只读查看，不渲染写按钮。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#目标池自动抢卡">fleet.md「目标池自动抢卡」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>

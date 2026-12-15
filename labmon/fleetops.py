@@ -6923,6 +6923,7 @@ def _grab_fetch_pool_specs(
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     pool_probed_at: dict[str, Any] | None, human_fn: Callable[[], None],
+    expected_settings_rev: int | None = None,
 ) -> tuple[list[dict] | None, str | None, bool]:
     """单池规格精查唯一实现（带同轮缓存、错误记录、LRU 时间戳更新与 AuthError 退出）。
     返回 (specs | None, err_msg | None, auth_lost)。"""
@@ -6937,7 +6938,10 @@ def _grab_fetch_pool_specs(
         err = str(exc)
         logout(f"抢卡规格核查时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
         if next_at is not None:
-            FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
+            def _save_auth_err(d: dict[str, Any]) -> None:
+                FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=expected_settings_rev)
+                d["last_check"] = {"t": round(now), "result": "auth_failed", "error": err}
+            FG.edit_state(_save_auth_err)
         return None, None, True
     except (P.PlatformError, OSError) as exc:
         if pool_probed_at is not None:
@@ -6961,6 +6965,7 @@ def _grab_recheck_skipped_tiers(
     specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     pool_probed_at: dict[str, Any] | None, human_fn: Callable[[], None],
+    expected_settings_rev: int | None = None,
 ) -> tuple[tuple[str, str, int, list[dict]] | None, str | None, dict[int, str], bool, bool]:
     """拟命中低档或低优任务前，按原顺序补查前面仅因预算跳过的更优档位（绝不跳过可用高档/高优任务）。
     返回 (better_match | None, spec_err | None, recheck_reasons_by_tier, recheck_probed, auth_lost)。"""
@@ -6974,6 +6979,7 @@ def _grab_recheck_skipped_tiers(
             specs_cache=specs_cache, specs_err_pools=specs_err_pools,
             inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
             pool_probed_at=pool_probed_at, human_fn=human_fn,
+            expected_settings_rev=expected_settings_rev,
         )
         if auth_lost:
             return None, None, recheck_reasons, False, True
@@ -7008,6 +7014,7 @@ def _grab_probe_task_tiers(
     effective_probed = False
     budget_skipped: list[tuple[int, str, str | None, str | int | None]] = []
 
+    expected_settings_rev = int(st.get("settings_rev") or 0)
     for tier, item in enumerate(FG.task_targets(task), 1):
         tpool = item["pool"]
         tspec = item["spec"] or None
@@ -7040,6 +7047,7 @@ def _grab_probe_task_tiers(
             specs_cache=specs_cache, specs_err_pools=specs_err_pools,
             inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
             pool_probed_at=pool_probed_at, human_fn=human_fn,
+            expected_settings_rev=expected_settings_rev,
         )
         if auth_lost:
             return None, [tier_reasons[k] for k in sorted(tier_reasons)], None, False, True
@@ -7056,6 +7064,7 @@ def _grab_probe_task_tiers(
                     specs_cache=specs_cache, specs_err_pools=specs_err_pools,
                     inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
                     pool_probed_at=pool_probed_at, human_fn=human_fn,
+                    expected_settings_rev=expected_settings_rev,
                 )
                 tier_reasons.update(recheck_reasons)
                 if recheck_auth_lost:
@@ -7143,6 +7152,7 @@ def _grab_pick_from_pools(
                     specs_cache=specs_cache, specs_err_pools=specs_err_pools,
                     inspected_pools=inspected_pools, extra_specs=extra_specs, extra_ids=extra_ids,
                     pool_probed_at=pool_probed_at, human_fn=human_fn,
+                    expected_settings_rev=int(st.get("settings_rev") or 0),
                 )
                 if hi_auth_lost:
                     auth_lost_any = True
@@ -7357,13 +7367,19 @@ def auto_grab_tick(
             if cur_until is not None and cur_until - now <= 600:
                 return out
 
+        poll_settings_rev = int(st.get("settings_rev") or 0)
         next_at = FG.next_random_check_at(now, st["settings"], rng=rng)
         try:
             rows = cli.pools()
         except P.AuthError as exc:
             err = str(exc)
             logout(f"抢卡巡检时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
-            FG.edit_state(lambda d: d.update(next_check_at=next_at, last_check={"t": round(now), "result": "auth_failed", "error": err}))
+
+            def _save_pools_auth_err(d: dict[str, Any]) -> None:
+                FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=poll_settings_rev, rng=rng)
+                d["last_check"] = {"t": round(now), "result": "auth_failed", "error": err}
+
+            FG.edit_state(_save_pools_auth_err)
             return out
         except (P.PlatformError, OSError) as exc:
             err = str(exc)
@@ -7372,7 +7388,6 @@ def auto_grab_tick(
             def _rec_glob_err(d: dict[str, Any]) -> int:
                 streak = int(d.get("error_streak") or 0) + 1
                 d["error_streak"] = streak
-                d["next_check_at"] = next_at
                 d["last_check"] = {"t": round(now), "result": "error", "error": err}
                 if streak >= FG.MAX_ERR_STREAK:
                     for x in d["tasks"]:
@@ -7383,6 +7398,7 @@ def auto_grab_tick(
                             x["rev"] = int(x.get("rev") or 0) + 1
                             x["updated_at"] = round(now)
                             tripped_ids.append(x["id"])
+                FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=poll_settings_rev, rng=rng)
                 return streak
 
             streak = FG.edit_state(_rec_glob_err)
@@ -7410,7 +7426,7 @@ def auto_grab_tick(
 
         def _save_poll(d: dict[str, Any]) -> None:
             d["error_streak"] = 0
-            d["next_check_at"] = next_at
+            FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=poll_settings_rev, rng=rng)
             d["pool_cool"] = {k: v for k, v in pool_cool.items() if isinstance(v, (int, float)) and float(v) > now}
             active_pools = {
                 item["pool"]

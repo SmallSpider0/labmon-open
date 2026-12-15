@@ -2950,6 +2950,12 @@ class Handler(BaseHTTPRequestHandler):
             return {"updated": updated, "grab": FG.view(cfg)}
         return self._fleet_grab_call(who, _do)
 
+    def _post_fleet_grab_edit(self, path: str, who: U.Ident) -> None:
+        def _do(cfg: dict, body: dict) -> dict:
+            res = FG.edit_task(cfg, body, account=who.name)
+            return {**res, "grab": FG.view(cfg)}
+        return self._fleet_grab_call(who, _do, wake=True)
+
     def _post_fleet_grab_pause(self, path: str, who: U.Ident) -> None:
         def _do(cfg: dict, body: dict) -> dict:
             tid = str(body.get("id") or body.get("task_id") or "")
@@ -4671,6 +4677,7 @@ ROUTES = [
     _R("POST", r"/fleet/grab/create", "admin", admin=True, ops=True, handler="_post_fleet_grab_create"),
     _R("POST", r"/fleet/grab/settings", "admin", admin=True, ops=True, handler="_post_fleet_grab_settings"),
     _R("POST", r"/fleet/grab/priority", "admin", admin=True, ops=True, handler="_post_fleet_grab_priority"),
+    _R("POST", r"/fleet/grab/edit", "admin", admin=True, ops=True, handler="_post_fleet_grab_edit"),
     _R("POST", r"/fleet/grab/pause", "admin", admin=True, ops=True, handler="_post_fleet_grab_pause"),
     _R("POST", r"/fleet/grab/resume", "admin", admin=True, ops=True, handler="_post_fleet_grab_resume"),
     _R("POST", r"/fleet/grab/cancel", "admin", admin=True, ops=True, handler="_post_fleet_grab_cancel"),
