@@ -420,6 +420,8 @@ module.exports = function register(ctx) {
     const b = run(O, "hostTags(D.hosts[1], {now: D.generated})"); clean(b, "hostTags"); has(b, "OWNER");
     const nw = run(O, `noWorkBadge(${NOW - 86400})`); has(nw, run(O, "NO_WORK")); has(nw, run(O, `ts(${NOW - 86400})`));
     ok(run(O, "noWorkBadge(null)") === "");
+    const wg = run(O, `waitGoneBadge(${NOW - 1800}, false)`); has(wg, run(O, "WAIT_GONE_LABEL")); has(wg, "b-mute");
+    ok(run(O, `waitGoneBadge(${NOW - 1800}, true)`) === "" && run(O, "waitGoneBadge(null, false)") === "");
   });
   ta("overview", "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围", async () => {
     const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/auto");

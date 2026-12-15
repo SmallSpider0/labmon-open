@@ -30,13 +30,17 @@ function registerProjectOverview(ctx) {
     run(P, 'SS.set("agal", false); render()');
     ok(!h.includes("⇄"), "挪法图标已删（#671 PR4b）");
   });
-  t("project", "会话的 wait 断了（#141）：wait_gone 只给用户，进红框、算告警数", () => {
-    const msg = "实验会话 11-10 09:00 起没在挂 labmon wait：本项目还有任务没跑完，给会话的告警（失败、依赖卡住、借到卡等）送不到它。回到负责这个项目的会话，让它重挂 labmon wait";
-    const Q = pjCtx({...PJ, alerts: [...PJ.alerts, {key: "wait_gone:1793600000", to: "user", msg}]}, EVN), h = app(Q); clean(h, "项目页");
-    const box = h.slice(h.indexOf('<div class="alerts">'), h.indexOf("</div></div>", h.indexOf('<div class="alerts">')));
-    has(box, "起没在挂 labmon wait"); has(h, "⚠ 2 条告警");
-    const ag = h.slice(h.indexOf('<details class="agal'), h.indexOf("</details>", h.indexOf('<details class="agal')));
-    ok(!ag.includes("没在挂 labmon wait"), "只给用户的不该进给会话的折叠");
+  t("project", "未挂会话温和灰标与升级告警（#1146）：正常在跑仅灰标不报红，跑完或异常未送达时进红框并隐藏灰标", () => {
+    const Q0 = pjCtx({...PJ, alerts: PJ.alerts.filter(a => a.to === "agent"), wait_gone_since: NOW - 1800}, EVN), h0 = app(Q0); clean(h0, "项目页无告警灰标");
+    has(h0, "✓ 无告警"); has(h0, '<span class="badge b-mute"'); has(h0, ">未挂会话</span>");
+    has(tips(h0), "实验正常跑时不报警，若跑完或出异常会立即推送提醒");
+    ok(!h0.includes('<div class="alerts">'), "正常在跑无异常不该出红框告警");
+    const nwPage = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑";
+    const Q1 = pjCtx({...PJ, wait_gone_since: NOW - 1800, alerts: [...PJ.alerts, {key: "no_work:1793600000", to: "both", msg: "项目跑空了", page: nwPage}]}, EVN), h1 = app(Q1); clean(h1, "项目页升级告警");
+    const box = h1.slice(h1.indexOf('<div class="alerts">'), h1.indexOf("</div></div>", h1.indexOf('<div class="alerts">')));
+    has(box, nwPage); has(h1, "⚠ 2 条告警"); ok(!h1.includes(">未挂会话</span>"), "已有红框告警时隐藏冗余未挂会话灰标");
+    const ag = h1.slice(h1.indexOf('<details class="agal'), h1.indexOf("</details>", h1.indexOf('<details class="agal')));
+    ok(!ag.includes("项目跑空了"), "升级为 both 的告警不该重复进给会话折叠");
   });
   t("project", "GPU 利用率（#51/#259/#665）：大字是近 10 分钟的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值", () => {
     const h = app(P), i0 = h.lastIndexOf('<div class="kpi"', h.indexOf("GPU 利用率 · ")), kpi = h.slice(i0, h.indexOf('<div class="kpi"', i0 + 1));

@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 import threading
 import time
 from pathlib import Path
@@ -121,26 +121,78 @@ RID_KEEP_S = 120      # 请求号记多久
 REWAKE_S = 6 * 3600   # 报过的告警消失后这么久内再出现不再叫醒（#88：门槛两侧来回、清单回池重新计时、主机掉线又回来，会话不用再读一遍）；
                       # 同一处的第二件事靠 key 带“这一次”（开跑时刻、PID、归还时刻、借用起点、指令时刻、这一段的起点，#129）分开，不在这里另判
 EACH_TIME = ("failed:",)      # 每次出现都是新的一次、不受 REWAKE_S 挡：删了 .failed 重跑又失败，会话要再处理
-WAIT_GONE_S = 15 * 60         # 项目还有活、这么久没有 wait 来等：会话的 wait 断了，告诉用户（#141）；等这个项目的会话这么久没来就让出（#142）
-WAIT_GONE_PUSH_S = 30 * 60    # wait_gone 推到手机的宽限（#669）：页面照 WAIT_GONE_S 出，会话常在 wait 退出后先和用户讨论一阵才重挂，这么久还没回来才推；
-                              # holder 让出（_claim）仍按 WAIT_GONE_S，不随它延后
+WAIT_GONE_S = 15 * 60         # 曾挂过 wait 但这么久无活跃监听：项目页显示温和「未挂会话」灰标（#1146）；等这个项目的会话这么久没来就让出（#142）
+WAIT_ALERT_GRACE_S = 3 * 60   # 告警升级宽限（#1146）：无在途长轮询且 max(wait_t, started) 满此宽限，未领走的会话告警（含 no_work）立即升级提醒项目主人
 DUP_SHOW_S = 3600             # 别的会话被拦下后，这么久内给用户一条 wait_dup（#142）
 OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧实例标识最多留这么多条（#165）
 
 
-def _new_alerts(sf: Path, current: _Alerts, t: float | None = None) -> list[str]:
+def alert_delivered(st: Mapping[str, Any], key: str, t: float) -> bool:
+    """这条告警是否已被 wait 领走（仍在 reported 中，或非 EACH_TIME 且仍在 REWAKE_S 静默期内；与 _new_alerts 同一口径）。"""
+    if key in (st.get("reported") or ()):
+        return True
+    if key.startswith(EACH_TIME):
+        return False
+    last_t = (st.get("last") or {}).get(key)
+    return isinstance(last_t, (int, float)) and not isinstance(last_t, bool) and t - last_t < REWAKE_S
+
+
+def _new_alerts(sf: Path, current: _Alerts, t: float | None = None, *, commit: bool = True) -> list[str]:
     """与已报的告警比，返回新出现的 key 并记账（wait_state.json：reported 是此刻还在、报过的；last 是报过的各 key 最后一次在场的时刻）。
-    条件消失的告警从 reported 去掉，REWAKE_S 内再出现（last 里还在）不再报、照样记成报过；过了 REWAKE_S 再出现才再报（#88）。EACH_TIME 的消失再出现照报。"""
+    条件消失的告警从 reported 去掉，REWAKE_S 内再出现（last 里还在）不再报、照样记成报过；过了 REWAKE_S 再出现才再报（#88）。EACH_TIME 的消失再出现照报。
+    commit=False 且存在新告警时仅推进 wait_t，暂不写入 reported/last，待 HTTP 响应写出成功后再由 commit_delivery 提交（#1146）。"""
     t = util.now() if t is None else t
     st = load_json(sf, {})
+    if not isinstance(st, dict):
+        st = {}
+    new = [k for k in current if not alert_delivered(st, k, t)]
+    if not commit and new:
+        save_json(sf, {**st, "t": t, "wait_t": t})
+        return new
     last = {k: v for k, v in (st.get("last") or {}).items() if t - v < REWAKE_S}
     reported = set(st.get("reported", [])) & set(current)
-    seen = reported | set(last)
-    new = [k for k in current if k not in reported and (k not in seen or k.startswith(EACH_TIME))]
     keep = reported | set(current)                    # 此刻在场的都算报过：新报的与 REWAKE_S 内再出现的
     last.update({k: t for k in keep})
-    save_json(sf, {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t})     # wait_t 只在这里写（wait_check 判一次）：gone_since 看它；holder、refused（_claim）照留
+    upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}     # wait_t 只在这里写（wait_check 判一次）：gone_since / unattached_since 看它；holder、refused（_claim）照留
+    pnw = upd.get("pending_no_work")
+    if isinstance(pnw, dict) and pnw.get("key") in keep:
+        upd.pop("pending_no_work", None)
+    save_json(sf, upd)
     return new
+
+
+def commit_delivery(
+    pid: str,
+    sf: Path,
+    delivered: Iterable[str],
+    current_keys: Iterable[str] | None = None,
+    *,
+    rid: str | None = None,
+    result: WaitResult | None = None,
+    t: float | None = None,
+) -> None:
+    """在 /api/wait 响应成功写出 socket 后提交已送达的告警记账与 RID 缓存（#1146），防写出失败/断连提前消费导致永久漏收。"""
+    t = util.now() if t is None else t
+    deliv = {str(k) for k in delivered if k}
+    with PJ._reg_locked():
+        raw = load_json(sf, {})
+        st = raw if isinstance(raw, dict) else {}
+        last = {k: v for k, v in (st.get("last") or {}).items() if t - v < REWAKE_S}
+        rep = set(st.get("reported", []))
+        if current_keys is not None:
+            cur = {str(k) for k in current_keys if k}
+            keep = (rep & cur) | cur | deliv | {k for k in rep if k.startswith("page:")}
+        else:
+            keep = rep | deliv
+        last.update({k: t for k in keep})
+        upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}
+        pnw = upd.get("pending_no_work")
+        if isinstance(pnw, dict) and pnw.get("key") in keep:
+            upd.pop("pending_no_work", None)
+        save_json(sf, upd)
+    if rid and result is not None:
+        with _RID_LOCK:
+            _RIDS[rid] = (t, result)
 
 
 def state_file(out: Path) -> Path:
@@ -148,31 +200,137 @@ def state_file(out: Path) -> Path:
     return out / ".labmon" / "wait_state.json"
 
 
-def gone_since(out: Path, t: float | None = None) -> float | None:
-    """这个项目的 wait 断了（#141）：返回最后一次来等的时刻，没断为 None。
-    wait 挂着时每 POLL_S 秒判一次 wait_check、写一次 wait_state.json 的 wait_t，所以它满 WAIT_GONE_S 没动就是没人在等。
-    只认 wait_t：t 是记账的时刻，labmon check 列出页面改动时也会改（check_told），不是 wait 来过的证据。
-    从没挂过 wait 的项目（没有这个文件）不算；只在看板服务里判（deploy.RUNNING 的 started：labmon collect 命令行没有），
-    看板刚重启时从启动时刻起算，等会话的 wait 连回来。项目有没有活由调用方（collect._wait_gone）看。"""
-    t = util.now() if t is None else t
+def is_active(pid: str) -> bool:
+    """当前看板进程内是否有针对 pid 的在途 labmon wait 长轮询。"""
+    with _RID_LOCK:
+        return _ACTIVE.get(pid, 0) > 0
+
+
+def read_wait_snapshot(pid: str, out: Path) -> tuple[dict[str, Any], bool]:
+    """在统一锁序（PJ._reg_locked -> _RID_LOCK）下原子读取项目 wait_state.json 与当前活跃长轮询状态（#1146）。"""
+    with PJ._reg_locked():
+        raw = load_json(state_file(out), {})
+        st = raw if isinstance(raw, dict) else {}
+        active = is_active(pid)
+    return st, active
+
+
+def sync_collect_state(
+    pid: str,
+    out: Path,
+    *,
+    current_keys: set[str],
+    can_prune_each_time: bool,
+    no_work_alert: Mapping[str, Any] | None,
+    no_work_since: float | None,
+    no_work_wake_s: float,
+    t: float,
+) -> tuple[dict[str, Any], bool]:
+    """采集侧在统一锁序下同步 wait_state.json 并原子返回 (state, active)（#1146）：
+    1. 采集确认某 EACH_TIME（如 failed:）告警已从新鲜快照消失时，从 reported 清理，防断联期间“消失再复现”被误当已领走；
+    2. 维护 pending_no_work：曾挂过 wait 的项目跑空但尚未被领走时暂存待送达跑空事件，防止宽限期内新任务开始吞掉上一批跑完提醒；
+       已被领走或超 no_work_wake_s 自动清理。"""
+    sf = state_file(out)
+    with PJ._reg_locked():
+        raw = load_json(sf, {})
+        st = dict(raw) if isinstance(raw, dict) else {}
+        active = is_active(pid)
+        changed = False
+        if can_prune_each_time and st.get("reported"):
+            old_rep = list(st.get("reported") or [])
+            new_rep = [k for k in old_rep if not (str(k).startswith(EACH_TIME) and k not in current_keys)]
+            if new_rep != old_rep:
+                st["reported"] = new_rep
+                changed = True
+        has_wait_hist = isinstance(st.get("wait_t"), (int, float)) and not isinstance(st.get("wait_t"), bool)
+        pnw = st.get("pending_no_work")
+        if pnw is not None:
+            pnw_key = str(pnw.get("key") or "") if isinstance(pnw, dict) else ""
+            pnw_since = pnw.get("since") if isinstance(pnw, dict) else None
+            if (not has_wait_hist or not pnw_key
+                    or not isinstance(pnw_since, (int, float)) or isinstance(pnw_since, bool)
+                    or alert_delivered(st, pnw_key, t) or t - float(pnw_since) >= no_work_wake_s):
+                st.pop("pending_no_work", None)
+                changed = True
+        if has_wait_hist and no_work_alert is not None and no_work_since is not None:
+            nwk = str(no_work_alert.get("key") or "")
+            if nwk and not alert_delivered(st, nwk, t):
+                want = {"key": nwk, "since": float(no_work_since), "msg": str(no_work_alert.get("msg") or "")}
+                if st.get("pending_no_work") != want:
+                    st["pending_no_work"] = want
+                    changed = True
+        if changed:
+            save_json(sf, st)
+    return st, active
+
+
+def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dict[str, float]:
+    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内的已推送升级告警 {key: ts}（#1146）。"""
+    raw = st.get("escalated_pushed")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(k): float(v) for k, v in raw.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > t - keep_s
+    }
+
+
+def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float) -> None:
+    """持久化记录本次推送的升级告警 key → t（自动清理超出 keep_s 的过期项），跨服务重启严格防重推（#1146）。"""
+    ks = [str(k) for k in keys if k]
+    if not ks:
+        return
+    sf = state_file(out)
+    with PJ._reg_locked():
+        raw = load_json(sf, {})
+        st = dict(raw) if isinstance(raw, dict) else {}
+        kept = load_escalated_pushed(st, t, keep_s)
+        for k in ks:
+            kept[k] = float(t)
+        st["escalated_pushed"] = kept
+        save_json(sf, st)
+
+
+def gone_since(
+    out: Path,
+    t: float | None = None,
+    *,
+    pid: str | None = None,
+    grace_s: float = WAIT_GONE_S,
+    st: Mapping[str, Any] | None = None,
+    active: bool | None = None,
+) -> float | None:
+    """判定该项目的 labmon wait 是否已超过 grace_s 无活跃监听：返回最后一次来等的时刻 wait_t，仍在听、未满宽限、从未挂过 wait 或非看板服务时返回 None。
+    - 仅在看板服务里判（deploy.RUNNING 的 started：labmon collect 命令行没有）；
+    - 若 pid 当前进程内有在途 wait 长轮询（active 或 is_active），直接判活跃返回 None；
+    - 只认 wait_t：t 是记账的时刻，labmon check 列出页面改动时也会改（check_told），不是 wait 来过的证据；从未挂过 wait 的纯手工项目不算；
+    - 看板刚重启时从启动时刻起算（max(wait_t, started)），等会话的 wait 连回来。项目有没有活由调用方（collect._wait_gone）看。"""
     started = DP.RUNNING.get("started")
-    last = load_json(state_file(out), {}).get("wait_t")
-    if not started or not isinstance(last, (int, float)) or t - max(last, started) < WAIT_GONE_S:
+    if not started:
         return None
-    return last
-
-
-def push_held(key: str, t: float | None = None) -> bool:
-    """这条告警此刻先不推手机（#669）：wait_gone:<上次来等的时刻> 离 max(上次来等, 看板启动时刻)（与 gone_since 同一起点）不满 WAIT_GONE_PUSH_S。
-    别的告警、key 里取不出时刻的都不压。压着的不算推过，满宽限那一轮作为新的一条推（serve.Project.push_owner）。"""
-    if not key.startswith("wait_gone:"):
-        return False
-    try:
-        last = float(key.split(":", 1)[1])
-    except ValueError:
-        return False
+    if active is True or (active is None and pid and is_active(pid)):
+        return None
+    data = load_json(state_file(out), {}) if st is None else st
+    last = data.get("wait_t")
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        return None
     t = util.now() if t is None else t
-    return t - max(last, DP.RUNNING.get("started") or 0) < WAIT_GONE_PUSH_S
+    if t - max(last, started) < grace_s:
+        return None
+    return float(last)
+
+
+def unattached_since(
+    out: Path,
+    t: float | None = None,
+    *,
+    pid: str | None = None,
+    st: Mapping[str, Any] | None = None,
+    active: bool | None = None,
+) -> float | None:
+    """项目是否处于“曾挂过 wait、此刻无活跃 wait 且已过告警升级宽限（WAIT_ALERT_GRACE_S）”：
+    复用 gone_since 唯一判定，供异常/实验跑完（no_work）未送达会话时立即升级提醒项目主人（#1146）。"""
+    return gone_since(out, t, pid=pid, grace_s=WAIT_ALERT_GRACE_S, st=st, active=active)
 
 
 def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mine: bool, t: float, wid: str | None = None) -> None:
@@ -262,19 +420,16 @@ def collector_stale(cfg: DB.JsonRow, snap: DB.JsonRow | None, out: Path) -> str 
             if age is not None else f"看板上还没有 {cfg['id']} 的快照：看板服务可能没在跑，告诉用户（看板那台机器上 labmon service status）")
 
 
-def _lane_cycle_alerts(snap: DB.JsonRow | None) -> tuple[dict[str, str], set[str]]:
-    """从项目快照 lanes 提取所有 dep == "cycle" 车道的规范告警 {cycle_wake_key: msg} 及车道 id 集合（#334）。
-    与 overview._cycle_wakes 共用 cycle_wake_key，确保无论 overview/collect 谁先写快照都只唤醒一次。"""
+def _lane_cycle_entries(snap: DB.JsonRow | None) -> list[tuple[str | None, str, str]]:
+    """从项目快照 lanes 提取 dep == "cycle" 车道的 (lane_id, cycle_wake_key, msg)（#334）。"""
     if not snap:
-        return {}, set()
+        return []
     labels = {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
-    out: dict[str, str] = {}
-    lids: set[str] = set()
+    rows: list[tuple[str | None, str, str]] = []
     for ln in snap.get("lanes", []):
         if ln.get("dep") != "cycle":
             continue
-        if ln.get("id") is not None:
-            lids.add(str(ln["id"]))
+        lid = str(ln["id"]) if ln.get("id") is not None else None
         cycles = ln.get("cycles") or []
         bad = ln.get("bad") or {}
         names = sorted(cycles) if cycles else (sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else []))
@@ -289,14 +444,73 @@ def _lane_cycle_alerts(snap: DB.JsonRow | None) -> tuple[dict[str, str], set[str
         if stall:
             behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
             stall_s = f"（0/{stall['par']} 停摆{behind_s}）"
-        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"{stall_s}：{why}"
+        msg = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"{stall_s}：{why}"
+        rows.append((lid, key, msg))
+    return rows
+
+
+def _lane_cycle_alerts(snap: DB.JsonRow | None) -> tuple[dict[str, str], set[str]]:
+    """从项目快照 lanes 提取所有 dep == "cycle" 车道的规范告警 {cycle_wake_key: msg} 及车道 id 集合（#334）。
+    与 overview._cycle_wakes 共用 cycle_wake_key，确保无论 overview/collect 谁先写快照都只唤醒一次。"""
+    out: dict[str, str] = {}
+    lids: set[str] = set()
+    for lid, key, msg in _lane_cycle_entries(snap):
+        if lid is not None:
+            lids.add(lid)
+        out[key] = msg
     return out, lids
 
 
-def wait_check(cfg: DB.JsonRow, out: Path, sf: Path, overview: Path | None = None, extra: _Alerts | None = None) -> _Alerts:
+def lane_cycle_map(snap: DB.JsonRow | None) -> dict[str, str]:
+    """项目快照中 dep == "cycle" 车道的 {lane_id: cycle_wake_key}，与 wait_check 统一记账 key 口径。"""
+    return {lid: key for lid, key, _ in _lane_cycle_entries(snap) if lid is not None}
+
+
+def _dep_cycle_lid(a: Mapping[str, Any], cycle_lids: Mapping[str, Any] | set[str]) -> str | None:
+    """精确匹配 dep:<lane>:<head>[:stall]:cycle 所属的死锁车道 id（优先读显式 lane 字段，回退按末尾任务名 rsplit 解析，避免 q 与 q:b 前缀串键，#1146）。"""
+    key = str(a.get("key") or "")
+    if not (key.startswith("dep:") and key.endswith(":cycle")):
+        return None
+    explicit = a.get("lane")
+    if isinstance(explicit, str) and explicit in cycle_lids:
+        return explicit
+    body = key[4:-12] if key.endswith(":stall:cycle") else key[4:-6]
+    if ":" in body:
+        lid, _ = body.rsplit(":", 1)
+        if lid in cycle_lids:
+            return lid
+    return None
+
+
+def alert_wait_key(
+    a: Mapping[str, Any],
+    snap: DB.JsonRow | None = None,
+    cycle_by_lid: Mapping[str, str] | None = None,
+) -> str:
+    """一条项目快照告警在 wait_state.json 中记账所用的规范 key（与 wait_check 同一口径）。"""
+    key = str(a.get("key") or "")
+    if key.startswith("dep:") and key.endswith(":cycle"):
+        cmap = cycle_by_lid if cycle_by_lid is not None else lane_cycle_map(snap)
+        lid = _dep_cycle_lid(a, cmap)
+        if lid is not None:
+            return cmap[lid]
+    return key
+
+
+def wait_check(
+    cfg: DB.JsonRow,
+    out: Path,
+    sf: Path,
+    overview: Path | None = None,
+    extra: _Alerts | None = None,
+    *,
+    commit: bool = True,
+    out_current: set[str] | None = None,
+) -> _Alerts:
     """读一次快照，返回新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。快照太旧（采集停了）也算一条告警。
     全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
-    extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。"""
+    extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。
+    commit=False 时新告警暂不写入 reported，由调用方在响应写出成功后再调 commit_delivery 提交（#1146）。"""
     pid = cfg["id"]
     gone = PJ.archived_msg(pid)
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
@@ -305,11 +519,8 @@ def wait_check(cfg: DB.JsonRow, out: Path, sf: Path, overview: Path | None = Non
     cycle_lanes, cycle_lids = _lane_cycle_alerts(snap)
     current = {
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
-        if a.get("to") != "user" and not (
-            a["key"].startswith("dep:") and a["key"].endswith(":cycle")
-            and any(a["key"].startswith(f"dep:{lid}:") for lid in cycle_lids)
-        )
-    }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
+        if a.get("to") != "user" and _dep_cycle_lid(a, cycle_lids) is None
+    }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 精确归一到 cycle_wake_key 去重
     current.update(cycle_lanes)
     hosts = {h["id"] for h in (snap or {}).get("hosts", [])}     # 本项目的主机（与 serve.proj_events 同一口径）：登记所在的都算，车道跑完收起了也算（#117）
     current.update(_wakes(pid, hosts, overview))
@@ -317,7 +528,9 @@ def wait_check(cfg: DB.JsonRow, out: Path, sf: Path, overview: Path | None = Non
     stale = collector_stale(cfg, snap, out)
     if stale:
         current["collector_stale"] = stale
-    return {k: current[k] for k in _new_alerts(sf, current)}
+    if out_current is not None:
+        out_current.update(current)
+    return {k: current[k] for k in _new_alerts(sf, current, commit=commit)}
 
 
 def _fresh_live(snap: DB.JsonRow | None, name: str) -> bool:
@@ -1022,6 +1235,7 @@ class AccountBusy(Busy):
 
 _SLOTS = threading.BoundedSemaphore(SLOTS)
 _HELD: dict[str, int] = {}                     # 账号 → 此刻挂着几个（只记限了数的普通账号）
+_ACTIVE: dict[str, int] = {}                   # 项目 id → 当前进程内在途且已通过排他认领的 wait 长轮询数（is_active / gone_since 读）
 _RIDS: dict[str, tuple[float, WaitResult]] = {}      # 请求号 → (回话的时刻, 回话)
 _RID_LOCK = threading.Lock()
 
@@ -1036,30 +1250,42 @@ def _sig(out: Path, w: JobWatch | None) -> tuple[tuple[int, int, int] | None, ..
 def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | None = None, hold: float = 0, extra: _Alerts | None = None,
          rid: str | None = None, overview: Path | None = None, account: str | None = None,
          session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
-         stop_ev: threading.Event | None = None) -> WaitResult:
+         stop_ev: threading.Event | None = None,
+         on_deliver: Callable[[WaitResult], None] | None = None) -> WaitResult:
     """POST /api/wait（#162）：判一次，有新告警或等的任务都有结果就回，否则挂着（最多 hold 秒，不超过 HOLD_MAX）等相关文件变了再判。
     回 {new: {key: msg}, jobs: [{name, st, text, final}]（按等的顺序）, watch: JobWatch 的状态（客户端下次带回）, done: 等的任务是不是都有了结果}。
     session：会话标识（client.session_id 的哈希），who：账号名，take：labmon wait --take（_claim：一个项目只让一个会话等，别的会话来抛 Refused(409)），
-    wid：普通 wait 的实例标识（同一会话只留一个普通 wait，新接替旧；wait --job 忽略它，#165）；stop_ev：服务端停机事件，置位时立刻抛 Busy（503）释放长轮询（#526）。
+    wid：普通 wait 的实例标识（同一会话只留一个普通 wait，新接替旧；wait --job 忽略它，#165）；stop_ev：服务端停机事件，置位时立刻抛 Busy（503）释放长轮询（#526）；
+    on_deliver：可选写出回调（/api/wait 传入写出并 flush socket）；提供时仅在回调无异常成功后才提交 reported 与 _RIDS 缓存，防写出断连提前消费告警（#1146）。
     项目没登记抛 projects.Refused(404)；挂着的满了抛 Busy；account（普通账号的名字，管理员不传）同时挂着的已满 ACCOUNT_SLOTS 个抛 AccountBusy。rid 见模块说明。"""
     if stop_ev is not None and stop_ev.is_set():
         raise Busy("看板服务正在重启，请稍后重试")
     now = util.now()
+    cached_res: WaitResult | None = None
     with _RID_LOCK:
-        for r in [r for r, (t, _) in _RIDS.items() if t < now - RID_KEEP_S]:
-            del _RIDS[r]
+        for rk in [rk for rk, (t, _) in _RIDS.items() if t < now - RID_KEEP_S]:
+            del _RIDS[rk]
         if rid and rid in _RIDS:
-            return _RIDS[rid][1]
-        if account and _HELD.get(account, 0) >= ACCOUNT_SLOTS:
-            raise AccountBusy(f"你这个账号同时挂着的 labmon wait 已有 {ACCOUNT_SLOTS} 个（上限）：先停掉用不着的会话里的 wait，再挂这一个")
-        if account:
-            _HELD[account] = _HELD.get(account, 0) + 1
+            cached_res = _RIDS[rid][1]
+        else:
+            if account and _HELD.get(account, 0) >= ACCOUNT_SLOTS:
+                raise AccountBusy(f"你这个账号同时挂着的 labmon wait 已有 {ACCOUNT_SLOTS} 个（上限）：先停掉用不着的会话里的 wait，再挂这一个")
+            if account:
+                _HELD[account] = _HELD.get(account, 0) + 1
+    if cached_res is not None:
+        if on_deliver is not None:
+            on_deliver(cached_res)
+        return cached_res
+    defer = on_deliver is not None
     try:
         PJ.require(pid)
         if not _SLOTS.acquire(blocking=False):
             raise Busy(f"看板上同时挂着的 labmon wait 已有 {SLOTS} 个，稍后再来")
         try:
-            r = _wait(pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)), extra or {}, overview, session, take, who, wid, stop_ev=stop_ev)
+            r, pending_keys, cur_keys, sf = _wait(
+                pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)),
+                extra or {}, overview, session, take, who, wid, stop_ev=stop_ev, defer_commit=defer,
+            )
         finally:
             _SLOTS.release()
     finally:
@@ -1068,7 +1294,14 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
                 _HELD[account] -= 1
                 if not _HELD[account]:
                     del _HELD[account]
-    if rid:
+    if on_deliver is not None:
+        on_deliver(r)
+        if pending_keys:
+            commit_delivery(pid, sf, pending_keys, cur_keys, rid=rid, result=r)
+        elif rid:
+            with _RID_LOCK:
+                _RIDS[rid] = (util.now(), r)
+    elif rid:
         with _RID_LOCK:
             _RIDS[rid] = (util.now(), r)
     return r
@@ -1076,7 +1309,8 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
 
 def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: float, extra: _Alerts, overview: Path | None,
           session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
-          stop_ev: threading.Event | None = None) -> WaitResult:
+          stop_ev: threading.Event | None = None,
+          defer_commit: bool = False) -> tuple[WaitResult, list[str], set[str], Path]:
     with PJ._reg_locked():
         PJ.require(pid)
         cfg = PJ.load_cfg(pid)
@@ -1086,27 +1320,47 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
     w = JobWatch(cfg, out, names, overview).restore(watch) if names else None
     plain_wid = None if names else wid
     mono_end = time.monotonic() + hold
-    sig, last_mono, nap, mine = None, None, stop_ev if stop_ev is not None else threading.Event(), False
-    while True:
-        if stop_ev is not None and stop_ev.is_set():
-            raise Busy("看板服务正在重启，请稍后重试")
-        mono_now = time.monotonic()
-        s = _sig(out, w)
-        if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
-            sig, last_mono = s, mono_now
-            now = util.now()
-            st: dict[_JobKey, _WatchedJob] = w.check() if w else {}
-            with PJ._reg_locked():
-                PJ.require(pid)
-                if PJ.meta(pid) != registration:
-                    raise PJ.Refused(409, f"项目 {pid} 的登记已变化，请重新运行 labmon wait")
-                _claim(pid, sf, session, who, take and not mine, mine, now, plain_wid)    # 别的会话在等、或本会话已被新普通 wait 接替就挡下，不领告警（#142、#165）
-                mine = True
-                new = wait_check(cfg, out, sf, overview, {**(w.stale if w else {}), **extra})
-            if w:
-                new = {k: m for k, m in new.items() if k not in w.void_keys}     # 等的任务的 void: 只在任务那段写
-            done = bool(st) and all(x["final"] for x in st.values())
-            if new or done or mono_now >= mono_end:
-                return {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
-                        "watch": w.state() if w else None, "done": done}
-        nap.wait(min(1.0, max(0.0, mono_end - mono_now)))
+    sig, last_mono, nap, mine, active = None, None, stop_ev if stop_ev is not None else threading.Event(), False, False
+    try:
+        while True:
+            if stop_ev is not None and stop_ev.is_set():
+                raise Busy("看板服务正在重启，请稍后重试")
+            mono_now = time.monotonic()
+            s = _sig(out, w)
+            if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
+                sig, last_mono = s, mono_now
+                now = util.now()
+                st: dict[_JobKey, _WatchedJob] = w.check() if w else {}
+                cur_keys: set[str] = set()
+                with PJ._reg_locked():
+                    PJ.require(pid)
+                    if PJ.meta(pid) != registration:
+                        raise PJ.Refused(409, f"项目 {pid} 的登记已变化，请重新运行 labmon wait")
+                    _claim(pid, sf, session, who, take and not mine, mine, now, plain_wid)    # 别的会话在等、或本会话已被新普通 wait 接替就挡下，不领告警（#142、#165）
+                    mine = True
+                    if not active:
+                        with _RID_LOCK:
+                            _ACTIVE[pid] = _ACTIVE.get(pid, 0) + 1
+                        active = True
+                    raw_new = wait_check(
+                        cfg, out, sf, overview, {**(w.stale if w else {}), **extra},
+                        commit=not defer_commit, out_current=cur_keys,
+                    )
+                new = {k: m for k, m in raw_new.items() if k not in w.void_keys} if w else raw_new     # 等的任务的 void: 只在任务那段写
+                done = bool(st) and all(x["final"] for x in st.values())
+                if new or done or mono_now >= mono_end:
+                    pending = [k for k in raw_new if k != "archived"] if (defer_commit and raw_new) else []
+                    res: WaitResult = {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
+                                       "watch": w.state() if w else None, "done": done}
+                    return res, pending, cur_keys, sf
+                if defer_commit and raw_new:
+                    commit_delivery(pid, sf, [k for k in raw_new if k != "archived"], cur_keys)
+            nap.wait(min(1.0, max(0.0, mono_end - mono_now)))
+    finally:
+        if active:
+            with _RID_LOCK:
+                n = _ACTIVE.get(pid, 0) - 1
+                if n > 0:
+                    _ACTIVE[pid] = n
+                else:
+                    _ACTIVE.pop(pid, None)

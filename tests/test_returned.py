@@ -170,9 +170,9 @@ class AudienceTest(SmallTest):
 class IdleCheckTest(_Isolated, SmallTest):
     """保活不在、本项目没有车道在跑：卡上有别的进程时不报空闲关机风险。"""
 
-    def snap(self, gpu_procs: list, disk_gb: float | None = None):
+    def snap(self, gpu_procs: list, disk_gb: float | None = None, hosts_toml: str = ""):
         """disk_gb：给 h 配一块 /data（告警线 50 GiB），探针报它还剩这么多。"""
-        (self.d / "hosts.toml").write_text("")
+        (self.d / "hosts.toml").write_text(hosts_toml)
         (self.d / "monitor.toml").write_text(f"""
 out_dir = "{self.d / 'out'}"
 [[hosts]]
@@ -245,39 +245,40 @@ when_idle = "保活不在"
 
 
 class WaitGoneTest(IdleCheckTest):
-    """实验会话的 labmon wait 断了（#141）：项目还有活、wait_state.json 的 t 满 WAIT_GONE_S 没动，出一条只给用户的 wait_gone:。"""
+    """#1146 方案 A：正常在跑无异常只写 wait_gone_since 不报红；无活跃 wait 时未领走的 agent/no_work 告警立即升级并可恢复。"""
 
     def setUp(self):
         super().setUp()
         from labmon import deploy as DP
-        # 看板服务一天前起来的，用例结束后恢复原来的启动记录。
         self.enterContext(unittest.mock.patch.dict(DP.RUNNING, started=round(time.time()) - 86400))
 
-    def waited(self, ago: float):
+    def waited(self, ago: float, *, reported=None, last=None):
         from labmon import waits as WT
+        now = time.time()
+        wt = now - ago
         sf = WT.state_file(self.d / "out")
         sf.parent.mkdir(parents=True, exist_ok=True)
-        sf.write_text(json.dumps({"reported": [], "last": {}, "t": time.time() - ago, "wait_t": time.time() - ago}))
-        return time.time() - ago
+        sf.write_text(json.dumps({"reported": list(reported or ()), "last": dict(last or {}), "t": wt, "wait_t": wt}))
+        return wt
 
-    def gone(self, snap):
-        return [a for a in snap["alerts"] if a["key"].startswith("wait_gone:")]
-
-    def test_threshold(self):
+    def test_passive_wait_gone_since_no_red_alert(self):
         from labmon import waits as WT
-        self.worker_status(waiting=[waiting_job("u", "out")])                       # 本项目还有任务在等
+        self.worker_status(waiting=[waiting_job("u", "out")])
         self.waited(WT.WAIT_GONE_S - 60)
-        self.assertEqual(self.gone(self.snap([])), [])                          # 门槛前不报
+        s0 = self.snap([])
+        self.assertIsNone(s0["wait_gone_since"])
+        self.assertEqual(s0["alerts"], [])
         last = self.waited(WT.WAIT_GONE_S + 60)
-        a = self.gone(self.snap([]))
-        self.assertEqual([(x["key"], x["to"]) for x in a], [(f"wait_gone:{round(last)}", "user")])
-        self.assertIn("labmon wait", a[0]["msg"])
-        self.assertEqual(C.user_alerts(a), [a[0]["msg"]])                       # 页面上显眼列
-        self.waited(5)                                                          # 再来等一次就消失
-        self.assertEqual(self.gone(self.snap([])), [])
+        s1 = self.snap([])
+        self.assertAlmostEqual(s1["wait_gone_since"], last, delta=1)
+        self.assertEqual(s1["alerts"], [])
+        self.assertEqual(C.user_alerts(s1["alerts"]), [])
+        with unittest.mock.patch.dict(WT._ACTIVE, {"out": 1}):
+            self.assertIsNone(self.snap([])["wait_gone_since"])                  # 进程内活跃长轮询：立刻视为活跃
+        self.waited(5)
+        self.assertIsNone(self.snap([])["wait_gone_since"])
 
     def test_dup(self):
-        # 别的会话想挂 wait 被拦下（#142，waits._claim 记的 refused）：1 小时内、正在等的会话还在时给用户一条 wait_dup
         from labmon import waits as WT
         sf = WT.state_file(self.d / "out")
         sf.parent.mkdir(parents=True, exist_ok=True)
@@ -288,24 +289,221 @@ class WaitGoneTest(IdleCheckTest):
         self.assertIn("账号 bob", a[0]["msg"])
         self.assertIn("--take", a[0]["msg"])
         sf.write_text(json.dumps({"t": now, "wait_t": now, "holder": {"s": "A", "t0": now, "t": now}, "refused": {"a": "bob", "t": now - WT.DUP_SHOW_S - 1}}))
-        self.assertFalse([x for x in self.snap([])["alerts"] if x["key"].startswith("wait_dup:")])     # 过了 1 小时
+        self.assertFalse([x for x in self.snap([])["alerts"] if x["key"].startswith("wait_dup:")])
 
-    def test_quiet_cases(self):
+    def test_quiet_and_paused_cases(self):
         from labmon import deploy as DP
         from labmon import waits as WT
         self.waited(WT.WAIT_GONE_S + 60)
-        self.assertEqual(self.gone(self.snap([])), [])                          # 暂时没实验：不报
+        self.assertIsNone(self.snap([])["wait_gone_since"])                     # 暂时没实验：不显示未挂灰标
         self.worker_status(waiting=[waiting_job("u", "out")])
-        DP.RUNNING["started"] = round(time.time()) - 60                         # 看板刚重启：从启动时刻起算
-        self.assertEqual(self.gone(self.snap([])), [])
-        DP.RUNNING["started"] = None                                            # 不在看板服务里（labmon collect 命令行）：不判
-        self.assertEqual(self.gone(self.snap([])), [])
+        DP.RUNNING["started"] = round(time.time()) - 60                         # 看板刚重启缓冲：不置灰标
+        self.assertIsNone(self.snap([])["wait_gone_since"])
+        DP.RUNNING["started"] = None                                            # 非看板服务：不判
+        self.assertIsNone(self.snap([])["wait_gone_since"])
         DP.RUNNING["started"] = round(time.time()) - 86400
-        WT.state_file(self.d / "out").unlink()                                  # 从没挂过 wait 的项目：不报
-        self.assertEqual(self.gone(self.snap([])), [])
+        self.assertIsNone(self.snap([], hosts_toml="[sched.pause]\nout = true\n")["wait_gone_since"])  # 全局暂停且无在跑：不置灰标
+        self.worker_status(running=[running_job("r1", "out")])                  # 虽设 pause 但仍有在跑任务：算活跃
+        self.assertIsNotNone(self.snap([], hosts_toml="[sched.pause]\nout = true\n")["wait_gone_since"])
+        self.worker_status(waiting=[waiting_job("u", "out")])
+        WT.state_file(self.d / "out").unlink()                                  # 纯手工从未挂过 wait：不置灰标
+        self.assertIsNone(self.snap([])["wait_gone_since"])
         sf = WT.state_file(self.d / "out")
         sf.write_text(json.dumps({"reported": ["page:x"], "last": {}, "t": time.time() - WT.WAIT_GONE_S - 60}))
-        self.assertEqual(self.gone(self.snap([])), [])                          # 只跑过 labmon check（记账的 t，不是 wait 来过）：不报
+        self.assertIsNone(self.snap([])["wait_gone_since"])                     # 只跑过 labmon check：不置灰标
+
+    def test_escalate_agent_and_both_and_recover(self):
+        from labmon import waits as WT
+        now = time.time()
+        cfg = {"id": "out"}
+        base_snap = lambda: {
+            "lanes": [{"id": "q1", "host": "h", "unfinished": 1, "paused": None}],
+            "jobs": [{"id": "j1", "status": "queued"}],
+            "no_work_since": None,
+            "alerts": [
+                C.alert("failed:j1", "agent", "任务失败：j1"),
+                C.alert("disk:out", "both", "共享盘暴涨：清理缓存", "共享盘近 24 小时 +40 GiB"),
+            ],
+        }
+        # 1) 活跃 wait 在连（_ACTIVE 或宽限内）：不升级不附注
+        self.waited(WT.WAIT_ALERT_GRACE_S + 30)
+        s_act = base_snap()
+        with unittest.mock.patch.dict(WT._ACTIVE, {"out": 1}):
+            C._wait_gone(cfg, s_act, self.d / "out", now)
+        self.assertEqual([a["to"] for a in s_act["alerts"]], ["agent", "both"])
+        self.assertNotIn(C.NO_WAIT_NOTE, s_act["alerts"][1]["page"])
+        # 2) 无活跃 wait 满 WAIT_ALERT_GRACE_S（远早于 15 分钟）：agent 升为 both、both 末尾附注且保留原 msg
+        s_esc = base_snap()
+        C._wait_gone(cfg, s_esc, self.d / "out", now)
+        self.assertIsNone(s_esc["wait_gone_since"])                             # 未满 15 分钟灰标门槛，但告警已立即升级
+        fa, ba = s_esc["alerts"]
+        self.assertEqual((fa["to"], fa["msg"]), ("both", "任务失败：j1"))
+        self.assertIn(C.NO_WAIT_NOTE, fa["page"])
+        self.assertEqual(ba["to"], "both")
+        self.assertEqual(ba["page"].count(C.NO_WAIT_NOTE), 1)
+        # 3) 会话重挂领走 reported 后再断连：已领走告警不再升级，也不再附注
+        (self.d / "out" / "snapshot.json").write_text(json.dumps({**s_esc, "generated": now, "hosts": []}))
+        new = WT.wait_check({"id": "out", "interval": 120, "alerts": {"stale_min": 5}}, self.d / "out", WT.state_file(self.d / "out"))
+        self.assertEqual(new["failed:j1"], "任务失败：j1")
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=["failed:j1", "disk:out"], last={"failed:j1": now, "disk:out": now})
+        s_done = base_snap()
+        C._wait_gone(cfg, s_done, self.d / "out", now)
+        self.assertEqual([a["to"] for a in s_done["alerts"]], ["agent", "both"])
+        self.assertNotIn(C.NO_WAIT_NOTE, s_done["alerts"][1]["page"])
+
+    def test_escalate_no_work_never_swallowed_and_pause_or_cycle_guarded(self):
+        from labmon import waits as WT
+        now = time.time()
+        cfg = {"id": "out"}
+        # 1) 实验全部跑完（no_work_since 非空）且无活跃 wait：绝不被 no_work_since 吞掉，立即升级提醒用户
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60)
+        snw = {
+            "lanes": [], "jobs": [], "no_work_since": now - 30,
+            "alerts": [C.alert(f"no_work:{round(now - 30)}", "agent", "项目没有活了")],
+        }
+        C._wait_gone(cfg, snw, self.d / "out", now)
+        self.assertIsNone(snw["wait_gone_since"])
+        self.assertEqual(snw["alerts"][0]["to"], "both")
+        self.assertEqual(snw["alerts"][0]["page"], C.NO_WORK_UNATTACHED_PAGE)
+        self.assertEqual(snw["alerts"][0]["msg"], "项目没有活了")
+        # 领走后自动回退为 agent
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=[f"no_work:{round(now - 30)}"])
+        snw2 = {"lanes": [], "jobs": [], "no_work_since": now - 30, "alerts": [C.alert(f"no_work:{round(now - 30)}", "agent", "项目没有活了")]}
+        C._wait_gone(cfg, snw2, self.d / "out", now)
+        self.assertEqual(snw2["alerts"][0]["to"], "agent")
+        # 2) 全暂停项目不升级噪音告警
+        sp = {"lanes": [{"id": "q1", "unfinished": 2, "paused": "已暂停"}], "jobs": [], "no_work_since": None,
+              "alerts": [C.alert("failed:old", "agent", "旧失败")]}
+        C._wait_gone(cfg, sp, self.d / "out", now)
+        self.assertIsNone(sp["wait_gone_since"])
+        self.assertEqual(sp["alerts"][0]["to"], "agent")
+        # 3) 依赖死锁（dep:...:cycle）若已按 cycle_wake_key 领走，不误升级
+        ckey = WT.cycle_wake_key("h", "/r", "q.txt", ["a", "b"])
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=[ckey], last={ckey: now})
+        scyc = {
+            "hosts": [{"id": "h", "label": "h"}],
+            "lanes": [{"id": "l1", "host": "h", "root": "/r", "queue": "q.txt", "unfinished": 2, "paused": None, "dep": "cycle", "cycles": ["a", "b"]}],
+            "jobs": [], "no_work_since": None,
+            "alerts": [C.alert("dep:l1:a:cycle", "agent", "依赖成环")],
+        }
+        C._wait_gone(cfg, scyc, self.d / "out", now)
+        self.assertEqual(scyc["alerts"][0]["to"], "agent")
+
+    def test_pending_no_work_survives_new_work_during_grace(self):
+        """P1-3：宽限期内短暂跑空后新任务开始，上一批未送达的 no_work 仍会升级并写清“上一批实验于 … 跑完”，领走后清除。"""
+        from labmon import waits as WT
+        now = time.time()
+        cfg = {"id": "out"}
+        self.waited(10)                                                          # 刚断联 10s（宽限内）
+        nw_key = f"no_work:{round(now - 5)}"
+        s1 = {"lanes": [], "jobs": [], "no_work_since": now - 5, "alerts": [C.alert(nw_key, "agent", "项目没有活了")]}
+        C._wait_gone(cfg, s1, self.d / "out", now)
+        self.assertEqual(s1["alerts"][0]["to"], "agent")                         # 宽限期内暂不升级，但已落 pending_no_work
+        # 60s 后新任务已开始（no_work_since=None），过宽限仍未领走：补发并升级上一批跑完提醒
+        t2 = now + WT.WAIT_ALERT_GRACE_S + 30
+        s2 = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None}], "jobs": [{"id": "j2", "lane": "q1", "status": "running"}],
+              "no_work_since": None, "alerts": []}
+        C._wait_gone(cfg, s2, self.d / "out", t2)
+        nw = next(a for a in s2["alerts"] if a["key"] == nw_key)
+        self.assertEqual((nw["to"], nw["wait_escalated"]), ("both", True))
+        self.assertIn("上一批实验于", nw["page"])
+        self.assertIn("当时未挂 labmon wait", nw["page"])
+        # 会话重挂领走后，pending_no_work 清除且不再出现
+        (self.d / "out" / "snapshot.json").write_text(json.dumps({**s2, "generated": t2, "hosts": []}))
+        WT.wait_check({"id": "out", "interval": 120, "alerts": {"stale_min": 5}}, self.d / "out", WT.state_file(self.d / "out"))
+        s3 = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None}], "jobs": [{"id": "j2", "lane": "q1", "status": "running"}],
+              "no_work_since": None, "alerts": []}
+        C._wait_gone(cfg, s3, self.d / "out", t2 + 60)
+        self.assertEqual(s3["alerts"], [])
+
+    def test_paused_placeholder_hold_and_partial_host_pause(self):
+        """P1-4：排除 worker paused 占位行与人工 hold 任务；全局暂停且 no_work_since 非空时不误升级旧失败但仍兜底 no_work；部分暂停保活。"""
+        from labmon import waits as WT
+        now = time.time()
+        cfg = {"id": "out"}
+        self.waited(WT.WAIT_GONE_S + 60)
+        # 1) worker 状态目录 paused 占位行（name=None, held=None）不得判为活跃排队
+        g_paused = {"hosts": [{"id": "h", "status": fake_status(waiting=[{"key": "q1", "project": "out", "name": None, "why": "已暂停（状态目录有 paused）", "held": None}])}]}
+        s_ph = {"lanes": [{"id": "q1", "unfinished": 1, "paused": "已暂停"}], "jobs": [], "no_work_since": None,
+                "alerts": [C.alert("failed:old", "agent", "旧失败")]}
+        C._wait_gone(cfg, s_ph, self.d / "out", now, glob_snap=g_paused)
+        self.assertIsNone(s_ph["wait_gone_since"])
+        self.assertEqual(s_ph["alerts"][0]["to"], "agent")
+        # 2) 全局暂停时运行中的人工 hold 任务不计活跃；即使 no_work_since 非空也压制旧失败、仅兜底有效 no_work
+        (self.d / "hosts.toml").write_text("[sched.pause]\nout = true\n")
+        g_hold = {"hosts": [{"id": "h", "status": fake_status(running=[running_job("hold_gpu", "out")])}]}
+        s_hold = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None, "holding": True}],
+                  "jobs": [{"id": "hold_gpu", "lane": "q1", "status": "running", "hold": True}],
+                  "no_work_since": None, "alerts": [C.alert("failed:old", "agent", "旧失败")]}
+        C._wait_gone(cfg, s_hold, self.d / "out", now, glob_snap=g_hold)
+        self.assertIsNone(s_hold["wait_gone_since"])
+        self.assertEqual(s_hold["alerts"][0]["to"], "agent")
+        s_pnw = {"lanes": [], "jobs": [], "no_work_since": now - 30,
+                 "alerts": [C.alert("failed:old", "agent", "旧失败"), C.alert(f"no_work:{round(now - 30)}", "agent", "跑空")]}
+        C._wait_gone(cfg, s_pnw, self.d / "out", now)
+        self.assertEqual([a["to"] for a in s_pnw["alerts"]], ["agent", "both"])
+        # 3) 部分主机暂停时，另一未暂停主机上的真实任务仍算活跃并正常置灰标/升级
+        (self.d / "hosts.toml").write_text("")
+        s_part = {"lanes": [{"id": "q1", "unfinished": 1, "paused": "已暂停"}, {"id": "q2", "unfinished": 1, "paused": None}],
+                  "jobs": [{"id": "j2", "lane": "q2", "status": "queued"}], "no_work_since": None,
+                  "alerts": [C.alert("failed:j3", "agent", "失败 j3")]}
+        C._wait_gone(cfg, s_part, self.d / "out", now)
+        self.assertIsNotNone(s_part["wait_gone_since"])
+        self.assertEqual(s_part["alerts"][0]["to"], "both")
+
+    def test_each_time_vanish_and_reappear_while_unattached(self):
+        """P1-5：断联期间 failed: 消失再复现时自动从 reported 清理，新失败立即升级且重挂可领；stale 快照不误清理、非 EACH_TIME 冷却不变。"""
+        from labmon import waits as WT
+        now = time.time()
+        cfg = {"id": "out"}
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=["failed:j1", "gpu_idle:h:1"], last={"failed:j1": now - 600, "gpu_idle:h:1": now - 600})
+        # 1) 车道 stale 时不误清 reported
+        s_stale = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None, "stale": True}], "jobs": [], "no_work_since": None, "alerts": []}
+        C._wait_gone(cfg, s_stale, self.d / "out", now)
+        self.assertIn("failed:j1", json.loads(WT.state_file(self.d / "out").read_text())["reported"])
+        # 2) 新鲜快照确认 failed:j1 消失：清理 reported 中的 failed:j1，但保留 gpu_idle 的 REWAKE_S 冷却
+        s_ok = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None}], "jobs": [{"id": "j1", "lane": "q1", "status": "running"}],
+                "no_work_since": None, "alerts": []}
+        C._wait_gone(cfg, s_ok, self.d / "out", now + 60)
+        self.assertNotIn("failed:j1", json.loads(WT.state_file(self.d / "out").read_text())["reported"])
+        # 3) 再次失败：failed:j1 立即升级，gpu_idle 仍在 REWAKE_S 静默内不升级；重挂 wait_check 收到 failed:j1
+        s_fail = {**s_ok, "alerts": [C.alert("failed:j1", "agent", "二次失败"), C.alert("gpu_idle:h:1", "agent", "空转")]}
+        C._wait_gone(cfg, s_fail, self.d / "out", now + 120)
+        self.assertEqual([a["to"] for a in s_fail["alerts"]], ["both", "agent"])
+        (self.d / "out" / "snapshot.json").write_text(json.dumps({**s_fail, "generated": now + 120, "hosts": []}))
+        new = WT.wait_check({"id": "out", "interval": 120, "alerts": {"stale_min": 5}}, self.d / "out", WT.state_file(self.d / "out"))
+        self.assertEqual(list(new), ["failed:j1"])
+
+    def test_dep_cycle_exact_lane_no_prefix_collision(self):
+        """P2-1：车道 ID q 与 q:b（含 :stall:cycle）精确匹配不串键，alert_wait_key 与 wait_check 同口径。"""
+        from labmon import waits as WT
+        now = time.time()
+        ck_q = WT.cycle_wake_key("h", "/r1", "q.txt", ["a"])
+        ck_qb = WT.cycle_wake_key("h", "/r2", "qb.txt", ["x"])
+        self.waited(WT.WAIT_ALERT_GRACE_S + 60, reported=[ck_q], last={ck_q: now})
+        snap = {
+            "generated": now,
+            "hosts": [{"id": "h", "label": "h"}],
+            "lanes": [
+                {"id": "q", "host": "h", "root": "/r1", "queue": "q.txt", "unfinished": 1, "paused": None, "dep": "cycle", "cycles": ["a"]},
+                {"id": "q:b", "host": "h", "root": "/r2", "queue": "qb.txt", "unfinished": 2, "paused": None, "dep": "cycle", "cycles": ["x"]},
+            ],
+            "jobs": [], "no_work_since": None,
+            "alerts": [
+                C.alert("dep:q:a:cycle", "agent", "q 环") | {"lane": "q"},
+                C.alert("dep:q:b:x:cycle", "agent", "q:b 环"),
+                C.alert("dep:q:b:x:stall:cycle", "agent", "q:b 停摆环"),
+            ],
+        }
+        cmap = WT.lane_cycle_map(snap)
+        self.assertEqual(WT.alert_wait_key(snap["alerts"][0], snap, cmap), ck_q)
+        self.assertEqual(WT.alert_wait_key(snap["alerts"][1], snap, cmap), ck_qb)
+        self.assertEqual(WT.alert_wait_key(snap["alerts"][2], snap, cmap), ck_qb)
+        C._wait_gone({"id": "out"}, snap, self.d / "out", now)
+        self.assertEqual([a["to"] for a in snap["alerts"]], ["agent", "both", "both"])
+        (self.d / "out" / "snapshot.json").write_text(json.dumps(snap))
+        new = WT.wait_check({"id": "out", "interval": 120, "alerts": {"stale_min": 5}}, self.d / "out", WT.state_file(self.d / "out"))
+        self.assertEqual(list(new), [ck_qb])
 
 
 class ProbeDownTest(_Isolated, SmallTest):
@@ -816,17 +1014,19 @@ class RegLanesTest(Base):
         cfg = self.cfg()
         sd = PJ.out_dir("p1") / ".labmon"
 
-        # 准备已超期的 wait_state，使有未完成任务时会触发 wait_gone
+        # 准备已超期的 wait_state，使有未完成任务时会置 wait_gone_since 并升级未领走的异常
         with unittest.mock.patch.dict(DP.RUNNING, started=round(now) - 86400):
             WT.state_file(PJ.out_dir("p1")).parent.mkdir(parents=True, exist_ok=True)
             WT.state_file(PJ.out_dir("p1")).write_text(json.dumps({"wait_t": now - WT.WAIT_GONE_S - 120, "t": now - WT.WAIT_GONE_S - 120}))
 
-            # 1) 登记仍在时：正常显示车道、存在未完成任务，报 lock_dead 与 wait_gone
+            # 1) 登记仍在时：正常显示车道、存在未完成任务，置 wait_gone_since（仅真实故障告警升级为 both）
             snap1 = C.collect(cfg)
             self.assertEqual([ln["id"] for ln in snap1["lanes"]], ["abandoned/jobs/abandoned.txt"])
             self.assertIsNone(snap1["no_work_since"])
+            self.assertIsNotNone(snap1["wait_gone_since"])
             self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
-            self.assertTrue(any(a["key"].startswith("wait_gone:") for a in snap1["alerts"]))
+            self.assertEqual({a["key"].split(":")[0] for a in snap1["alerts"]}, {"lock_dead"})
+            self.assertTrue(any(a["key"].startswith("lock_dead:") and a["to"] == "both" for a in snap1["alerts"]))
 
             # 2) 主机本轮未读到（queues=None / unread）或全局快照缺 regs：reg_live 保持 True，绝不误收起
             save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": True, "t": 0, "queues": None}]})
@@ -842,14 +1042,15 @@ class RegLanesTest(Base):
             self.assertEqual([(ln["id"], ln["managed"]) for ln in snap_gap["lanes"]], [("abandoned/jobs/abandoned.txt", True)])
             self.assertFalse(any(a["key"].startswith("lock_dead:") for a in snap_gap["alerts"]))
             self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
-            #    满 REG_GONE_S 还不见：立即收起并从 reg_lanes.json 淘汰，项目进入 no_work，不再报 lock_dead / gpu_idle / wait_gone
+            #    满 REG_GONE_S 还不见：立即收起并从 reg_lanes.json 淘汰，项目进入 no_work，不再报 lock_dead / gpu_idle 且清 wait_gone_since
             self.gone_long(q_key)
             snap2 = C.collect(cfg)
             self.assertEqual(snap2["lanes"], [])
             self.assertIsNotNone(snap2["no_work_since"])
+            self.assertIsNone(snap2["wait_gone_since"])
             self.assertNotIn(q_key, load_json(sd / "reg_lanes.json", {}))
             alert_kinds = {a["key"].split(":")[0] for a in snap2["alerts"]}
-            self.assertFalse(alert_kinds & {"lock_dead", "gpu_idle", "wait_gone"})
+            self.assertFalse(alert_kinds & {"lock_dead", "gpu_idle"})
 
             self._check_returned_unfinished()
 

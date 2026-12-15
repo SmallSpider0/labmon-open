@@ -706,24 +706,60 @@ class Project(_Collector):
             return "项目采集出错，请稍后重试"
 
     def push_owner(self, alerts: list[dict], t: float | None = None) -> list[str]:
-        """项目的给用户告警（collect.user_alerts，连不上主机的不算：掉线另推给相关成员）推给项目主人（#167/#489）。
+        """项目的给用户告警（collect.user_alerts，连不上主机的不算：掉线另推给相关成员）推给项目主人（#167/#489/#1146）。
         - 有明确主人的项目（含普通用户与管理员本人名下项目）推给主人本人，遵循其个人推送 mute 开关；
         - 无主项目（历史遗留或原主人账号已删）推给管理员（多管理员按各自 mute 与推送端点去重）；
-        同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。
-        wait_gone 在推送宽限内（waits.push_held，#669）的先不推也不记：页面上照样列出，满宽限还在才推。"""
+        - 常规告警：同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推；
+        - 未挂 wait 升级告警（wait_escalated=True）：发通知前锁外原子复核最新活跃与领取态防竞态误推，
+          推送记录持久化于 wait_state.json.escalated_pushed（按 PUSH_AGAIN_S 清理），跨重启防重推且首轮晚于宽限不永久吞推送。"""
         t = time.time() if t is None else t
-        cur = [(k, m) for k, m in C.user_alerts([x for x in alerts if not C.is_host_link_down(x)], keys=True) if not WT.push_held(k, t)]
-        first, seen = self.pushed is None, {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
-        new = [m for k, m in cur if k not in seen]
-        self.pushed = seen | {k: t for k, _ in cur}
-        if first or not new:
+        raw = [x for x in alerts if not C.is_host_link_down(x) and x.get("to") != "agent"]
+        cur = [(x["key"], x.get("page") or x["msg"], bool(x.get("wait_escalated")), x) for x in raw]
+        first = self.pushed is None
+        seen = {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
+        st: dict | None = None
+        active = False
+        esc_pushed: dict[str, float] = {}
+        if any(esc for _, _, esc, _ in cur):
+            st, active = WT.read_wait_snapshot(self.id, self.out)
+            esc_pushed = WT.load_escalated_pushed(st, t, PUSH_AGAIN_S)
+        new_msgs: list[str] = []
+        new_esc_keys: list[str] = []
+        next_seen = dict(seen)
+        snap_for_cycle: dict | None = None
+        for k, m, is_esc, raw_a in cur:
+            if is_esc:
+                assert st is not None
+                if active or WT.unattached_since(self.out, t, pid=self.id, st=st, active=active) is None:
+                    continue
+                if k.startswith("dep:") and k.endswith(":cycle"):
+                    if snap_for_cycle is None:
+                        snap_for_cycle = self.snapshot()
+                    wkey = WT.alert_wait_key(raw_a, snap_for_cycle)
+                else:
+                    wkey = k
+                if WT.alert_delivered(st, wkey, t):
+                    continue
+                next_seen[k] = t
+                if k in seen or k in esc_pushed:
+                    continue
+                new_msgs.append(m)
+                new_esc_keys.append(k)
+            else:
+                next_seen[k] = t
+                if not first and k not in seen:
+                    new_msgs.append(m)
+        self.pushed = next_seen
+        if not new_msgs:
             return []
         a = U.account(U.owner_of(self.id))
         to = [a["name"]] if a else U.admins()
         if not to:
             return []
-        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new], to=to, cat="project_alert")
-        return new
+        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs], to=to, cat="project_alert")
+        if new_esc_keys:
+            WT.record_escalated_pushed(self.id, self.out, new_esc_keys, t, PUSH_AGAIN_S)
+        return new_msgs
 
     def snapshot(self) -> dict | None:
         return cached_json(self.out / "snapshot.json", None)
@@ -776,11 +812,16 @@ class Overview(_Collector):
             out.append({"id": p.id, "title": s.get("title") or p.cfg.get("title") or p.id,
                         "color": p.cfg.get("color"),
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
-                        # 给用户的告警（C.user_alerts：只给实验会话的不算，#142）；工作台总览列出、算进告警数，连不上工作台自己报，不重复
+                        # 给用户的告警（C.user_alerts：只给实验会话的不算，#142）；工作台总览列出、算进告警数，连不上工作台自己报，不重复；
+                        # 截取前 8 条摘要前优先保留未送达 no_work 跑完提醒，避免被大量失败告警截断（#1146）
                         "alerts": len(C.user_alerts(s.get("alerts", []))),
-                        "alert_msgs": C.user_alerts([x for x in s.get("alerts", []) if not C.is_host_link_down(x)])[:8],
+                        "alert_msgs": C.user_alerts(
+                            [x for x in s.get("alerts", []) if not C.is_host_link_down(x) and str(x.get("key") or "").startswith("no_work:")]
+                            + [x for x in s.get("alerts", []) if not C.is_host_link_down(x) and not str(x.get("key") or "").startswith("no_work:")]
+                        )[:8],
                         "generated": s.get("generated"),
                         "no_work_since": s.get("no_work_since"),
+                        "wait_gone_since": s.get("wait_gone_since"),
                         # 运行中任务的进度与预计结束（项目看板按日志算好的），工作台按任务名对上
                         "running": [{k: j.get(k) for k in ("id", "progress", "eta_ts", "eta_source", "rate_per_min", "dur_min", "eta_verified")}
                                     for j in s.get("jobs", []) if j.get("status") == "running"],
@@ -3671,6 +3712,20 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
         except OSError:
             pass
+        delivered = False
+
+        def send_resp(res: WT.WaitResult) -> None:
+            nonlocal delivered
+            delivered = True
+            running = DP.RUNNING["commit"]
+            cli = self.headers.get(CLIENT_HEADER)
+            status = DI.client_status(cli, running, self.board.min_client_commit)
+            extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
+            b_urls = self._board_urls_info()
+            pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
+            self._json(200, {**res, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
+            self.wfile.flush()
+
         try:
             jobs = _strings(body, "jobs")
             extra = body.get("extra")
@@ -3683,18 +3738,14 @@ class Handler(BaseHTTPRequestHandler):
                         _number(body, "hold") or 0, {str(k): str(v) for k, v in (extra or {}).items()}, rid,
                         account=None if who.role == "admin" else who.name,
                         session=_str_field(body, "session")[:64] or None, take=body.get("take") is True, who=who.name,
-                        wid=_str_field(body, "wid")[:64] or None, stop_ev=self.board.shutdown_ev)
+                        wid=_str_field(body, "wid")[:64] or None, stop_ev=self.board.shutdown_ev,
+                        on_deliver=send_resp)
         except WT.AccountBusy as x:
             return self._json(429, {"error": str(x)})
         except WT.Busy as x:
             return self._json(503, {"error": str(x)})
-        running = DP.RUNNING["commit"]
-        cli = self.headers.get(CLIENT_HEADER)
-        status = DI.client_status(cli, running, self.board.min_client_commit)
-        extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
-        b_urls = self._board_urls_info()
-        pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
-        return self._json(200, {**r, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
+        if not delivered:
+            send_resp(r)
 
     def _api_project_check(self, act: str, body: dict, who: U.Ident) -> None:
         m = PROJECT_CHECK_PATH.fullmatch("/api/" + act)

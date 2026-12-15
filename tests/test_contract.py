@@ -313,7 +313,7 @@ class ContractTest(LargeTest):
         self.assertEqual([s["no_work_since"] for s in snaps.values()], [None, None])
         again = [C.collect(load(cfg)) for cfg in self.cfgs.values()]
         self.assertTrue(all(s["no_work_since"] for s in again))
-        # 跑空了给实验会话一条 no_work:<起点>（#43：只给会话，不进页面告警数）
+        # 跑空了给实验会话一条 no_work:<起点>（#43/#1146：未曾挂 wait 或活跃 wait 时只给会话，不进页面告警数）
         for s in again:
             a = next(a for a in s["alerts"] if a["key"].startswith("no_work:"))
             self.assertEqual((a["key"], a["to"]), (f"no_work:{round(s['no_work_since'])}", "agent"))

@@ -950,6 +950,10 @@ function hostTags(h, opts = {}) {
 const NO_WORK = "暂时没实验";
 const noWorkTip = since => `${ts(since)} 起清单里没有待办，worker 上也没有本项目的任务：不占卡，往清单里加任务就接着跑。这时本项目不报主机的事（连不上、磁盘余量、空闲关机风险）`;
 const noWorkBadge = since => since ? `<span class="badge b-mute" ${tip(noWorkTip(since))}>${NO_WORK}</span>` : "";
+// 项目曾挂过 labmon wait 但此刻未挂（快照的 wait_gone_since，collect 算）：正常跑无异常时温和灰标，不标红、不计入告警数（#1146）
+const WAIT_GONE_LABEL = "未挂会话";
+const waitGoneTip = since => `当前未挂 labmon wait（上次监听 ${ts(since)}）；实验正常跑时不报警，若跑完或出异常会立即推送提醒`;
+const waitGoneBadge = (since, suppress = false) => since && !suppress ? `<span class="badge b-mute" ${tip(waitGoneTip(since))}>${WAIT_GONE_LABEL}</span>` : "";
 // GPU 利用率（#51）：页面上的利用率文字只从 utilText 出（项目页、工作台、组内页共用）。b 是一张卡的「吃满程度」，或 utilAvg 合起来的几张卡：
 // worker 每 10 秒一个样本，只有保活时按 0 算（保活只是占着卡），{now 此刻, m10 近 10 分钟, h1 近 1 小时, cov 1 小时窗口实际覆盖的秒数（worker 刚起时不满）,
 // d1 近 24 小时（看板从主机曲线汇的，overview.gpu_busy）, d1cov, ka 此刻只有保活时保活顶出来的原值, how 换掉悬停里的口径说明（组内探针的样本）}；大字取近 10 分钟（#665）。

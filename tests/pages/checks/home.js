@@ -9,7 +9,7 @@ function checkHostRowCss(ok) {
 }
 
 module.exports = function register(ctx) {
-  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, ovCtx, pjCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
   let O = null;
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 排队", "总览"); });
@@ -1943,6 +1943,27 @@ module.exports = function register(ctx) {
     ok(!card.includes('class="prow-main"'), "旧 4 行竖排结构 .prow-main 应已清理");
 
     // 3. 密集数据收敛：含预计完成与份额条的密集行标 .prow-dense，空闲/暂时没实验行不标 .prow-dense
+    // 4. 未挂会话温和灰标（#1146，P2-3）：总览与项目页双角色统一以 wait_gone_since 为唯一真源（不被 sp.paused 覆写），有告警隐藏灰标且告警区可见
+    const S2 = clone(OV);
+    S2.projects[1].wait_gone_since = NOW - 1800;
+    S2.sched.projects.find(x => x.id === "proj-b").paused = {until: null, hosts: null};   // 仍有在跑任务时后端给 wait_gone_since，总览不得额外吞掉灰标
+    S2.projects[0].wait_gone_since = NOW - 1800;
+    const nwPage = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑";
+    S2.projects[0].alerts = 1; S2.projects[0].alert_msgs = [nwPage];
+    for (const meRole of [ADMIN_ME, {name: "amy", role: "user", admin: false, own: ["proj-a", "proj-b"], hosts: ["srv-a"]}]) {
+      const C2 = accCtx(S2, meRole, "#/");
+      const card2 = run(C2, "projectsSchedCard()");
+      const row2A = card2.slice(card2.indexOf('data-pid="proj-a"'), card2.indexOf('data-pid="proj-b"'));
+      const row2B = card2.slice(card2.indexOf('data-pid="proj-b"'));
+      has(row2B, ">未挂会话</span>", `${meRole.role} 视图活跃无告警项目行应与项目页一致显示未挂会话灰标`);
+      ok(!row2B.includes("条告警"), "未挂会话灰标不计入告警数");
+      ok(!row2A.includes(">未挂会话</span>"), "已有告警项目行应隐藏冗余未挂会话灰标");
+      has(page(C2, "#/"), nwPage, `${meRole.role} 视图总览告警区应展示升级后的 no_work 告警`);
+    }
+    const Qp = pjCtx({...PJ, alerts: [], wait_gone_since: NOW - 1800}, EVN);
+    has(app(Qp), ">未挂会话</span>", "项目页与总览同快照均显示未挂会话灰标");
+    const Qn = pjCtx({...PJ, alerts: [], wait_gone_since: null}, EVN);
+    ok(!app(Qn).includes(">未挂会话</span>"), "wait_gone_since=null 时项目页不显示未挂会话灰标");
     ok(card.includes('class="prow prow-dense" data-pid="proj-a"'), "含运行预计与份额条的密集项目行须标 .prow-dense");
     ok(card.includes('class="prow" data-pid="proj-b"'), "无预计的暂时没实验项目不应标 .prow-dense，保留平均等待展示");
 
