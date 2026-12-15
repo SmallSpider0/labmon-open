@@ -448,8 +448,9 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
                         target.mkdir(parents=True, exist_ok=True)
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, "r") as src_fp, open(target, "wb") as dst_fp:
-                        shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
+                    extracted_path = Path(zf.extract(info, path=str(stage)))
+                    if os.path.realpath(str(extracted_path)) != os.path.realpath(str(target)):
+                        raise DriveSyncError(f"zip 成员解压落点异常：{info.filename!r}", kind="io")
                     mode = _safe_file_mode(info.external_attr >> 16)
                     if mode is not None and (mode & 0o111):
                         os.chmod(target, mode)
