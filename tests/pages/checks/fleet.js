@@ -3277,6 +3277,27 @@ function registerFleetGrab(ctx) {
     run(A, 'const snap2 = JSON.parse(JSON.stringify(D.fleet.ops.grab_view)); snap2.tasks = snap2.tasks.filter(x => x.id !== "g_trip2"); grabApplyView(snap2);');
     ok(run(A, "GRAB.edit === null"), "轮询发现编辑中任务已取消或离开静止态时应自动退出编辑");
 
+    // 5f. Codex P2 回归（同模式全清）：焦点停留在原生 <select>（selecting() === true）时切换目标池，编辑表单与创建向导关联规格下拉须立刻切换为新池规格
+    drw(A, "#/hosts/scm/grab");
+    run(A, 'grabAct("edit-open", {id: "g_wait0"})');
+    run(A, 'document.activeElement = {type: "select-one", closest(q) { return /select/.test(q) ? this : null; }}; PENDING = false;');
+    ok(run(A, "selecting() === true"), "测试前置：焦点在原生 <select> 上时 selecting() 必须为 true");
+    run(A, 'grabInput({dataset: {ge: "tier_pool", idx: "0"}, value: "pool-a100-80g-sxm4-cluster-highmem-tier1"}, "change")');
+    const edSelHtml = el(A, "drwp").innerHTML;
+    const edSpec0 = (edSelHtml.match(/<select id="ge-spec-0"[\s\S]*?<\/select>/) || [""])[0];
+    ok(edSpec0.includes("s4a") && !edSpec0.includes('value="s1"'), "编辑表单焦点在目标池 <select> 上切换新池后，关联规格下拉 #ge-spec-0 须立即更新为新池规格");
+    ok(run(A, 'PENDING === false && GRAB.edit.targets[0].spec === ""'), "编辑表单切换目标池不得被 selecting() 延迟拦截且须清空旧规格");
+    run(A, 'grabAct("edit-cancel")');
+    // 创建向导同模式回归：焦点在目标池 <select> 上切换新池，高级选项内关联规格 #gw-spec-0 须立刻更新
+    run(A, 'grabAct("wiz-cancel"); grabAct("wiz-open", {mode: "open", pool: "pool-private"});');
+    run(A, 'document.activeElement = {type: "select-one", closest(q) { return /select/.test(q) ? this : null; }}; PENDING = false;');
+    run(A, 'grabInput({dataset: {gw: "tier_pool", idx: "0"}, value: "pool-backup"}, "change")');
+    const wizSelHtml = el(A, "drwp").innerHTML;
+    const wizSpec0 = (wizSelHtml.match(/<select id="gw-spec-0"[\s\S]*?<\/select>/) || [""])[0];
+    ok(wizSpec0.includes("s3a") && !wizSpec0.includes('value="s1"'), "创建向导焦点在目标池 <select> 上切换新池后，关联规格下拉 #gw-spec-0 须立即更新为新池规格");
+    ok(run(A, 'PENDING === false && GWIZ.targets[0].spec === ""'), "创建向导切换目标池不得被 selecting() 延迟拦截且须清空旧规格");
+    run(A, 'document.activeElement = document.body; grabAct("wiz-cancel");');
+
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};
     const P = mkCtx(ovSrc, SG, {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkGrabFetch()});

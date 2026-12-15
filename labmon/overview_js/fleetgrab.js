@@ -711,10 +711,10 @@ function grabWizValidate({includePreview = true} = {}) {
 async function grabRunPreview() {
   const W = GWIZ;
   if (!W || !canOps()) return;
-  if (!LIVE) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = true; return; }
-  if (grabWizValidate({includePreview: false})) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = false; return; }
+  if (!LIVE) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = true; return render("keep"); }
+  if (grabWizValidate({includePreview: false})) { W.pv = null; W.pvErr = null; W.pvBusy = false; W.pvOffline = false; return render("keep"); }
   const seq = ++GRAB_PV_SEQ;
-  W.pvBusy = true; W.pvErr = null; W.pvOffline = false; render(false);
+  W.pvBusy = true; W.pvErr = null; W.pvOffline = false; render("keep");
   try {
     const j = await grabPost("preview", grabWizPayload(false));
     if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pv = j; W.pvErr = null; W.pvOffline = false; }
@@ -725,7 +725,7 @@ async function grabRunPreview() {
       else { W.pvErr = e.message || String(e); W.pvOffline = false; }
     }
   }
-  if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pvBusy = false; render(false); }
+  if (seq === GRAB_PV_SEQ && GWIZ === W) { W.pvBusy = false; render("keep"); }
 }
 
 function grabWizMutate(patch, {preview = true} = {}) {
@@ -739,7 +739,7 @@ function grabWizMutate(patch, {preview = true} = {}) {
   Object.assign(GWIZ, next, {err: null, request_id: grabGenReqId()});
   grabWizSyncLegacy(GWIZ);
   if (preview && LIVE && canOps()) grabRunPreview();
-  else render(false);
+  else render("keep");
 }
 
 /* ---------- 动作处理（data-grab / data-gw） ---------- */
@@ -829,8 +829,8 @@ async function grabAct(act, d = {}) {
   if (act === "cfg-save") {
     if (!canOps() || GRAB.cfgBusy) return;
     const {body, errs} = grabCheckCfg();
-    if (!body) { GRAB.cfgErr = errs.join("；") || null; return render(false); }
-    GRAB.cfgBusy = true; GRAB.cfgErr = null; GRAB.cfgMsg = null; render(false);
+    if (!body) { GRAB.cfgErr = errs.join("；") || null; return render("keep"); }
+    GRAB.cfgBusy = true; GRAB.cfgErr = null; GRAB.cfgMsg = null; render("keep");
     try {
       const j = await grabPost("settings", body);
       if (j.grab) grabApplyView(j.grab);
@@ -840,7 +840,7 @@ async function grabAct(act, d = {}) {
       GRAB.cfgErr = e.message || String(e);
     }
     GRAB.cfgBusy = false;
-    return render(false);
+    return render("keep");
   }
   if (act === "cfg-reset") {
     GRAB.cfgDraft = null; GRAB.cfgErr = null; GRAB.cfgMsg = null;
@@ -1064,8 +1064,8 @@ async function grabEditAct(act, d = {}) {
   }
   if (act === "edit-save") {
     const why = grabEditValidate(E);
-    if (why) { E.err = why; return render(false); }
-    E.busy = true; E.err = null; E.conflict = false; render(false);
+    if (why) { E.err = why; return render("keep"); }
+    E.busy = true; E.err = null; E.conflict = false; render("keep");
     try {
       const j = await grabPost("edit", grabEditPayload(E));
       if (GRAB.edit === E) GRAB.edit = null;
@@ -1081,7 +1081,7 @@ async function grabEditAct(act, d = {}) {
         }
       }
     }
-    return render(false);
+    return render("keep");
   }
 }
 
@@ -1094,7 +1094,11 @@ function grabEditInput(el, evType) {
     const idx = Number(el.dataset.idx);
     if (Number.isInteger(idx) && idx >= 0 && idx < E.targets.length) {
       E.targets[idx] = {pool: el.value, spec: ""};
-      return render(false);
+      render("keep");
+      const spEl = document.getElementById("ge-spec-" + idx);
+      if (spEl) spEl.value = "";
+      grabSyncEditUi();
+      return;
     }
     return;
   }
@@ -1108,7 +1112,7 @@ function grabEditInput(el, evType) {
   }
   if (k === "priority") { E.priority = el.value; return grabSyncEditUi(); }
   if (k === "max_wait_h") { E.wait_h = el.value; E.infinite = false; E.waitChanged = true; return grabSyncEditUi(); }
-  if (k === "infinite") { E.infinite = !!el.checked; E.waitChanged = true; return render(false); }
+  if (k === "infinite") { E.infinite = !!el.checked; E.waitChanged = true; return render("keep"); }
   if (k === "force_stop") { E.force_stop = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
   if (k === "continue_upgrade") { E.continue_upgrade = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
   if (k === "note") { E.note = el.value; E.advOpen = true; return grabSyncEditUi(); }
@@ -1146,7 +1150,10 @@ function grabInput(el, evType) {
     const idx = d.idx != null && d.idx !== "" ? Number(d.idx) : 0;
     const cur = [...(GWIZ.targets || [{pool: "", spec: ""}])];
     if (idx >= 0 && idx < cur.length) cur[idx] = {pool: el.value, spec: ""};
-    return grabWizMutate({targets: cur});
+    grabWizMutate({targets: cur});
+    const spEl = document.getElementById("gw-spec-" + idx);
+    if (spEl) spEl.value = "";
+    return;
   }
   if (k === "tier_spec" || k === "target_spec") {
     const idx = d.idx != null && d.idx !== "" ? Number(d.idx) : 0;
@@ -1156,9 +1163,9 @@ function grabInput(el, evType) {
   }
   if (k === "holder") return grabWizMutate({holder: el.value}, {preview: evType === "change"});
   if (k === "gpus") return grabWizMutate({gpus: el.value}, {preview: evType === "change"});
-  if (k === "wait_h") { GWIZ.wait_h = el.value; GWIZ.infinite = false; GWIZ.waitTouched = true; GWIZ.err = null; if (evType === "change") render(false); return; }
+  if (k === "wait_h") { GWIZ.wait_h = el.value; GWIZ.infinite = false; GWIZ.waitTouched = true; GWIZ.err = null; if (evType === "change") render("keep"); return; }
   if (k === "infinite") return grabWizMutate({infinite: el.checked, waitTouched: true}, {preview: false});
-  if (k === "priority") { GWIZ.priority = el.value; GWIZ.err = null; if (evType === "change") render(false); return; }
+  if (k === "priority") { GWIZ.priority = el.value; GWIZ.err = null; if (evType === "change") render("keep"); return; }
   if (k === "force_ack") return grabWizMutate({force_ack: el.checked});
   if (k === "continue_upgrade") return grabWizMutate({continue_upgrade: el.checked}, {preview: false});
 }
