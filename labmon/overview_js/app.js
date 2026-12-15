@@ -185,7 +185,7 @@ function render(how) {
   drawNav(r, nm);
   const topChanged = setTop(topbar(r));
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
-  document.title = (r.kind === "home" ? "调度总览" : document.querySelector(".bar-top h1")?.textContent) + " · labmon";
+  document.title = (r.kind === "home" ? "调度总览" : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
   setIcon(nm.alN + nm.flN + nm.dkN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
@@ -198,7 +198,7 @@ function render(how) {
     let f = frameEl(r.id);
     if (!f) {
       f = document.createElement("iframe");
-      f.src = `p/${encodeURIComponent(r.id)}/`; f.title = r.id; f.dataset.p = r.id;
+      f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
       f.addEventListener("load", frameFit);               // 载入（含页面自己刷新）后换了 document：重新量高
       frames.append(f);
     }

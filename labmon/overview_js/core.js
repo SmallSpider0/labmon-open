@@ -721,6 +721,7 @@ function collectButton(busy) {
   const label = busy ? "采集中…" : "立即采集";
   return `<button class="btn" data-now ${busy ? 'disabled aria-busy="true"' : ""} ${tip(busy ? label : "立即采集一次")} aria-label="${label}">${icon("renew", busy)}<span class="dsk">${label}</span></button>`;
 }
+let TOP_TITLE = "调度总览";
 function topbar(r) {
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
@@ -748,18 +749,28 @@ function topbar(r) {
     title = "记录"; extra = LIVE ? logTabs(r.f) : "";
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
-    title = p ? p.title || p.id : r.id;
+    const meta = !p ? D.proj_meta?.[r.id] : null;
+    title = p?.title || meta?.title || r.id;
   } else if (r.kind === "me") {
+    TOP_TITLE = "我的账号";
     return `<div class="account-content account-top"><h1>我的账号</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
       ${off ? `<div class="account-feedback" role="status">${offBadge(off)}</div>` : ""}</div>`;
   }
+  TOP_TITLE = title;
   const upd = `<span class="sm mut nw" style="${stale ? "color:var(--bad);font-weight:600" : ""}" ${tip(`${ts(gen)} 更新。每分钟采集一次，页面每 15 秒取一次`)}><span class="dsk">${tsMD(gen)} </span>${tsHM(gen)}<span class="dsk"> 更新</span>${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   if (r.kind === "p") {
+    const p = D.projects.find(x => x.id === r.id);
+    const meta = !p ? D.proj_meta?.[r.id] : null;
+    const isOtherProj = !p && !!meta;
     const writable = canWrite(r.id), busy = BUSY || fs?.busy;
-    return `<div class="project-title">${crumbHtml([{label: "总览", href: "#/"}])}${projectColorDot(D.colors?.[r.id])}<h1 ${tip(title)}>${esc(title)}</h1></div>
+    const pCrumbs = isOtherProj ? [{label: "总览", href: "#/"}, {label: "算力池", href: "#/pool"}] : [{label: "总览", href: "#/"}];
+    const otherBadge = isOtherProj
+      ? `<span class="badge b-mute proj-other-tag" ${tip("管理员查看其他成员名下项目（只读查看，调度请在算力池页操作，更改归属请在人员与账号页操作）")}>${esc(meta.person ? `${meta.person} · 他人项目` : "他人项目 · 只读查看")}</span>`
+      : "";
+    return `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">立即采集</span></button>` : ""}
-        ${LIVE ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="管理" ${tip("这个项目登记在哪几台主机、调度与配置")}>${icon("gear")}<span class="dsk">管理</span></button>` : ""}</div>
+        ${LIVE && !isOtherProj ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="管理" ${tip("这个项目登记在哪几台主机、调度与配置")}>${icon("gear")}<span class="dsk">管理</span></button>` : ""}</div>
       <div class="project-feedback" role="status">${offBadge(off) || (busy ? '<span class="sm mut">采集中…</span>' : "")}</div>`;
   }
   return `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>

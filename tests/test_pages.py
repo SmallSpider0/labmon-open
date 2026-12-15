@@ -1315,6 +1315,11 @@ class PreviewTest(SmallTest):
                         self.assertIn("为 4 卡独占任务排空留卡", hs[0]["label"])
                     for i in ids:
                         self.assertTrue(Path(out, "p", i, "index.html").is_file())
+                    if who == "admin":
+                        self.assertIn("proj-member", ov.get("proj_meta") or {})
+                        self.assertTrue(Path(out, "p", "proj-member", "index.html").is_file())
+                    else:
+                        self.assertFalse(Path(out, "p", "proj-member").exists())
                 finally:
                     from labmon import store as _store
                     _store.close_all()
