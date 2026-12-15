@@ -2028,6 +2028,16 @@ def _provider_state_file(pool_id: str) -> Path:
     return _agent_dir() / f"provider_{_provider_slug(pool_id)}.json"
 
 
+_PROVIDER_SECRET_KEYS = frozenset({"agent_token", "token", "secret", "refresh_token", "access_token"})
+
+
+def _sanitize_provider_payload(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """确保持久化发件箱绝不落盘任何明文令牌或凭据（P1-N08）。"""
+    if not isinstance(payload, Mapping):
+        return {}
+    return {str(k): v for k, v in payload.items() if str(k) not in _PROVIDER_SECRET_KEYS}
+
+
 def _provider_outbox_file(pool_id: str) -> Path:
     return _agent_dir() / f"provider_outbox_{_provider_slug(pool_id)}.json"
 
@@ -2044,14 +2054,20 @@ def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
     if isinstance(items, dict):
         for oid, rec in items.items():
             if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
-                ch.outbox[str(oid)] = dict(rec)
+                clean = dict(rec)
+                clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
+                ch.outbox[str(oid)] = clean
 
 
 def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
     _agent_dir().mkdir(parents=True, exist_ok=True)
+    safe_items = {
+        oid: {**rec, "payload": _sanitize_provider_payload(rec.get("payload"))}
+        for oid, rec in ch.outbox.items()
+    }
     write_atomic(
         _provider_outbox_file(pool_id),
-        json.dumps({"rev": ch.rev, "items": ch.outbox}, ensure_ascii=False, separators=(",", ":")),
+        json.dumps({"rev": ch.rev, "items": safe_items}, ensure_ascii=False, separators=(",", ":")),
         mode=0o600,
     )
 
@@ -2088,6 +2104,27 @@ def clear_provider(pool_id: str) -> None:
             pass
 
 
+def provider_cancel_op(pool_id: str, op_id: str) -> bool:
+    """作废发件箱中尚未确认的旧指令（例如 stop 重试前作废旧 stop_op_id，杜绝并存重复 stop，P2-N02）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return False
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        removed = ch.outbox.pop(oid, None) is not None
+        pc = ch.inflight.pop(oid, None)
+        if pc is not None:
+            pc.result = {"ok": False, "cancelled": True}
+            pc.done.set()
+        if removed:
+            ch.rev += 1
+            _provider_save_outbox_locked(ch, pid)
+            ch.cond.notify_all()
+    return removed
+
+
 def provider_enqueue(
     pool_id: str,
     op: str,
@@ -2097,7 +2134,7 @@ def provider_enqueue(
     control_gen: int | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令并立即唤醒长轮询（P1-04 可靠投递）。"""
+    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令（明文令牌绝不落盘，按 op_id 幂等去重，P1-04/P1-N08）。"""
     LS.need("下发 Colab 供给侧操作指令")
     pid, _ = _norm_provider_pool_id(pool_id)
     op_s = str(op or "").strip()
@@ -2105,10 +2142,11 @@ def provider_enqueue(
         raise U.Denied(403, f"Colab 供给侧不允许未在白名单内的操作：{op_s!r}")
     now = util.now() if t is None else float(t)
     oid = str(op_id or f"op-{secrets.token_hex(6)}").strip()
+    safe_pl = _sanitize_provider_payload(payload)
     cmd: dict[str, Any] = {
         "op_id": oid,
         "op": op_s,
-        "payload": dict(payload or {}),
+        "payload": safe_pl,
         "created_at": round(now, 3),
         "delivered_at": None,
         "delivery_count": 0,
@@ -2122,7 +2160,7 @@ def provider_enqueue(
             return dict(ch.outbox[oid])
         ch.rev += 1
         ch.outbox[oid] = cmd
-        ch.inflight[oid] = _PendingCmd(oid, op_s, dict(payload or {}), now, threading.Event())
+        ch.inflight[oid] = _PendingCmd(oid, op_s, dict(safe_pl), now, threading.Event())
         _provider_save_outbox_locked(ch, pid)
         ch.cond.notify_all()
     return dict(cmd)
@@ -2147,15 +2185,21 @@ def provider_poll(
     redeliver_s: float = PROVIDER_REDELIVER_S,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """供给侧出站 HTTPS 长轮询：拉取待执行或超时未确认重投的白名单指令队列，备机拒绝提示切主（P1-04）。"""
+    """供给侧出站 HTTPS 长轮询：先补刷事务化待发命令，再按切主冻结过滤并在响应瞬间内存按需物化短寿命令牌（P1-04/P1-N06/P1-N08）。"""
     LS.need("Colab 供给侧长轮询")
     pid, _ = _norm_provider_pool_id(pool_id)
+    now0 = util.now() if t is None else float(t)
+    from . import colabpool as CLP
+    CLP.flush_pool_side_effects(pid, t=now0)
+
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
     eff_redeliv = max(1.0, float(redeliver_s))
     ch = _provider_chan(pid)
     deadline = time.monotonic() + wait_s
-    cmds: list[dict[str, Any]] = []
+    picked: list[dict[str, Any]] = []
     rev = 0
+    frozen = CLP.is_pool_lease_frozen(pid)
+
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
         while True:
@@ -2165,11 +2209,13 @@ def provider_poll(
                 raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
             cur_now = util.now() if t is None else float(t)
             due = _due_outbox_cmds(ch, cur_now, eff_redeliv)
+            if frozen:
+                due = [r for r in due if str(r.get("op") or "") not in ("new", "launch_worker")]
             if due:
                 for rec in due:
                     rec["delivered_at"] = round(cur_now, 3)
                     rec["delivery_count"] = int(rec.get("delivery_count") or 0) + 1
-                    cmds.append({
+                    picked.append({
                         "op_id": rec["op_id"],
                         "op": rec["op"],
                         "payload": dict(rec.get("payload") or {}),
@@ -2185,7 +2231,16 @@ def provider_poll(
                 rev = ch.rev
                 break
             ch.cond.wait(timeout=min(rem, 0.5))
+
     now = util.now() if t is None else float(t)
+    cmds: list[dict[str, Any]] = []
+    for item in picked:
+        # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
+        mat = CLP.materialize_provider_command(pid, item, t=now)
+        if mat is None:
+            provider_cancel_op(pid, str(item.get("op_id") or ""))
+            continue
+        cmds.append(mat)
     return {
         "ok": True,
         "pool_id": pid,
@@ -2245,7 +2300,7 @@ def provider_record_heartbeat(
     provider_id: str,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """记录供给侧本机守护周期心跳与会话快照（显式区分有效快照、查询失败与 `?` 归属不确定会话，P0-03）。"""
+    """记录供给侧本机守护周期心跳与单调快照序号 snapshot_seq（显式区分有效快照、查询失败与 `?` 孤儿会话，P0-03/P0-N01）。"""
     LS.need("更新 Colab 供给侧心跳状态")
     pid, _ = _norm_provider_pool_id(pool_id)
     now = util.now() if t is None else float(t)
@@ -2280,11 +2335,15 @@ def provider_record_heartbeat(
     control_gen = body.get("control_gen")
     gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
     prev = load_json(_provider_state_file(pid), None)
+    prev_seq = int(prev.get("snapshot_seq") or 0) if isinstance(prev, dict) else 0
+    snap_seq = prev_seq + 1 if sessions_ok else prev_seq
     eff_sessions = sessions if sessions_ok else (list(prev.get("sessions") or []) if isinstance(prev, dict) else [])
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
         "last_seen": round(now, 3),
+        "observed_at": round(now, 3),
+        "snapshot_seq": snap_seq,
         "version": str(body.get("version") or "")[:40] or None,
         "os": str(body.get("os") or "")[:40] or None,
         "host_label": str(body.get("host_label") or "")[:80] or None,
@@ -2303,7 +2362,7 @@ def provider_record_heartbeat(
 
 
 def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
-    """读取 Colab 池供给侧状态（在线判定、最近心跳、上报会话列表与脱敏令牌摘要）。"""
+    """读取 Colab 池供给侧状态（在线判定、最近心跳、单调快照序号、上报会话列表与脱敏令牌摘要）。"""
     pid, _ = _norm_provider_pool_id(pool_id)
     now = util.now() if t is None else float(t)
     raw = load_json(_provider_state_file(pid), None)
@@ -2315,6 +2374,8 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
             "configured": tok is not None,
             "token": tok,
             "last_seen": None,
+            "observed_at": None,
+            "snapshot_seq": 0,
             "reconciled": False,
             "control_gen": 0,
             "drive_available": False,
@@ -2332,6 +2393,8 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
         "token": tok,
         "provider_id": raw.get("provider_id"),
         "last_seen": last_seen,
+        "observed_at": raw.get("observed_at", last_seen),
+        "snapshot_seq": int(raw.get("snapshot_seq") or 0),
         "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
         "version": raw.get("version"),
         "os": raw.get("os"),

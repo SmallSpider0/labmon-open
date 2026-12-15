@@ -1768,6 +1768,7 @@ def sync_agent_state(
             if (closing and _is_release_confirmed(rec))
             else None
         )
+        pool_sync_rec = dict(rec) if rec.get("colab_pool") else None
         res = {
             "project": pid,
             "want_stop": want_stop,
@@ -1776,10 +1777,45 @@ def sync_agent_state(
             "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
+    if pool_sync_rec is not None:
+        from . import colabpool as CLP
+        CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
     if stop_confirm is not None:
         from . import colabpool as CLP
         CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
     return res
+
+
+def sync_pool_attempt_binding(
+    hid: str,
+    instance_id: str | None,
+    *,
+    job_id: int | None,
+    attempt_id: str | None,
+    materialized_job: str | None = None,
+) -> bool:
+    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id 与 attempt_id 同步回填到 ephemeral/<hid>.json（P2-N03）。"""
+    if not hid or not HOST_ID_RE.fullmatch(hid):
+        return False
+    with _locked():
+        rec = load_json(_file(hid), None)
+        if not isinstance(rec, dict) or not _is_agent_rec(rec):
+            return False
+        if instance_id and rec.get("instance_id") != instance_id:
+            return False
+        changed = False
+        if job_id is not None and rec.get("pool_job_id") != job_id:
+            rec["pool_job_id"] = int(job_id)
+            changed = True
+        if attempt_id and rec.get("attempt_id") != attempt_id:
+            rec["attempt_id"] = str(attempt_id)
+            changed = True
+        if materialized_job and rec.get("materialized_job") != materialized_job:
+            rec["materialized_job"] = str(materialized_job)
+            changed = True
+        if changed:
+            save_json(_file(hid), rec)
+        return changed
 
 
 def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str | None = None) -> None:

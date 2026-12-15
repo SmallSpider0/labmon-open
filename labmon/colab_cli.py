@@ -27,10 +27,10 @@ _MESSAGES = {
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _UPDATE_NOTICE_RE = re.compile(
-    r"^\s*\[colab\]\s*(?:"
-    r"A new version of Colab CLI is available:.*|"
-    r"You can run ['\"`][^'\"`]+['\"`] to upgrade(?: in place)?\.?|"
-    r"Run ['\"`][^'\"`]+['\"`] to update\.?|"
+    r"^\s*(?:\[colab\]\s*)?(?:"
+    r"A new version of (?:Colab CLI|colab-cli) is available:.*|"
+    r"You can run ['\"`][^'\"`]+['\"`] to (?:upgrade(?: in place)?|update)\.?|"
+    r"Run ['\"`][^'\"`]+['\"`] to (?:upgrade(?: in place)?|update)\.?|"
     r"To silence this check,\s*set\s+\"enable_update_check\":\s*false.*"
     r")\s*$",
     re.I,
