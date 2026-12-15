@@ -1640,6 +1640,15 @@ def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str |
     AG.clear_host(hid)
 
 
+def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> None:
+    """在 ephemeral 锁内把 releasing 实例确认落盘为已释放、吊销令牌并补记关闭事件。"""
+    timing = _AgentTiming(rec, {}, True, 0, t)
+    rec.update(state="down", released=True, down_at=t, down_reason=None, release_reason=reason)
+    save_json(_file(hid), rec)
+    _revoke_closed_unlocked(hid, rec.get("instance_id"))
+    _log_agent_sync(hid, rec["project"], rec, timing, t)
+
+
 def confirm_managed_release(hid: str, instance_id: str, *, t: float | None = None) -> bool:
     """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。"""
     from .util import now
@@ -1653,11 +1662,7 @@ def confirm_managed_release(hid: str, instance_id: str, *, t: float | None = Non
             return False
         if not rec.get("drained"):
             return False
-        timing = _AgentTiming(rec, {}, True, 0, t)
-        rec.update(state="down", released=True, down_at=t, down_reason=None, release_reason="供给侧已确认停止实例")
-        save_json(_file(hid), rec)
-        _revoke_closed_unlocked(hid, instance_id)
-        _log_agent_sync(hid, rec["project"], rec, timing, t)
+        _confirm_release_unlocked(hid, rec, reason="供给侧已确认停止实例", t=t)
         return True
 
 
@@ -3638,15 +3643,21 @@ def cleanup(
     who: str,
     who_role: str = "member",
     owned_projects: set[str] | None = None,
+    confirm_released: bool = False,
+    instance_id: str | None = None,
     t: float | None = None,
 ) -> dict:
-    """清理已结束（已释放或已离线）的临时主机记录（走主备租约，活跃在线实例拦截不删，保留 usage.jsonl）。"""
+    """清理已结束（已释放或已离线）的临时主机记录（走主备租约，活跃在线实例拦截不删，保留 usage.jsonl）。
+    非托管实例若因释卡失败滞留 releasing，可在核实已停止后传 confirm_released=True 与匹配的 instance_id 确认释卡并清理。"""
     LS.need("清理临时主机记录")
     t = time.time() if t is None else float(t)
     hid = _clean_text(host_id, "host_id", 64, required=True) if host_id is not None else None
     if hid is not None and not HOST_ID_RE.fullmatch(hid):
         raise EphemeralError(400, f"临时主机标识 {hid!r} 不合法")
     pid = _clean_text(project, "project", 64, required=True) if project is not None else None
+    inst = _clean_text(instance_id, "instance_id", 128, required=True) if instance_id is not None else None
+    if confirm_released and (hid is None or inst is None):
+        raise EphemeralError(400, "确认清理释卡未确认的临时主机必须同时指定 host_id 与 instance_id")
 
     with _locked():
         recs = _expire_unlocked(t)
@@ -3659,8 +3670,22 @@ def cleanup(
                     raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             elif who_role != "admin":
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
-            if rec.get("state") in ("online", "releasing"):
-                raise EphemeralError(409, f"临时主机 {hid} 当前仍在线或释卡未确认，请先停止或等待释放后再清理")
+            st = rec.get("state")
+            if st == "online":
+                raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
+            if st == "releasing":
+                rec_inst = str(rec.get("instance_id") or "")
+                if not confirm_released:
+                    raise EphemeralError(
+                        409,
+                        f"临时主机 {hid}（实例 {rec_inst}）释卡未确认，请先核实已停止实例，再执行 "
+                        f"`labmon colab cleanup {hid} --confirm-released --instance-id {rec_inst}` 确认清理",
+                    )
+                if rec.get("managed_release"):
+                    raise EphemeralError(409, f"临时主机 {hid} 为托管释放实例，须由供给侧按实例确认停止，不支持人工跳过确认")
+                if inst != rec_inst:
+                    raise EphemeralError(409, f"临时主机 {hid} 的实例标识不匹配（当前为 {rec_inst}），已拒绝确认清理")
+                _confirm_release_unlocked(hid, rec, reason="人工核实已停止实例", t=t)
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
             _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(hid)
@@ -4354,10 +4379,20 @@ class PeriodicSync:
         return True
 
 
-def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_ended: bool = False) -> int:
+def cleanup_cli(
+    *,
+    host_id: str | None = None,
+    project: str | None = None,
+    all_ended: bool = False,
+    confirm_released: bool = False,
+    instance_id: str | None = None,
+) -> int:
     """本机 CLI `labmon colab cleanup`：复用 POST /api/ephemeral/cleanup 清理已结束临时主机记录（保留 usage.jsonl）。"""
     from . import client
 
+    if confirm_released and (not host_id or not instance_id):
+        print("[labmon] 使用 --confirm-released 时必须同时指定临时主机标识与 --instance-id。", file=sys.stderr)
+        return 2
     if not host_id and not project and not all_ended:
         print("[labmon] 请指定要清理的临时主机标识，或使用 --project <项目ID> / --all 清理已结束记录。", file=sys.stderr)
         return 2
@@ -4366,6 +4401,10 @@ def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_e
         payload["host_id"] = host_id
     if project:
         payload["project"] = project
+    if confirm_released:
+        payload["confirm_released"] = True
+    if instance_id:
+        payload["instance_id"] = instance_id
     try:
         res = client.call("POST", "/api/ephemeral/cleanup", payload)
     except client.Failed as e:

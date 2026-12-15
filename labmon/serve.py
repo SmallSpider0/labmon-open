@@ -3568,6 +3568,8 @@ class Handler(BaseHTTPRequestHandler):
             who=who.name,
             who_role=who.role,
             owned_projects=owned,
+            confirm_released=bool(body.get("confirm_released")),
+            instance_id=body.get("instance_id"),
         )
         if res.get("removed"):
             for pid in res.get("projects") or []:

@@ -628,18 +628,23 @@ def _job_state_core(
             "st": "queued", "host": ln.get("host"), "t1": None, "eta": j.get("eta_ts"),
             "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
         }
-    unknown = next((j for j in js if j["status"] == "unknown"), None)
-    if unknown:
-        return {
-            "st": "unknown", "host": unknown.get("host"), "t1": None, "eta": None,
-            "job": unknown, "lane": None, "row": None, "blocked_why": None, "returned": False,
-        }
     # 排除从 usage 表回填仅供时间线展示的临时主机历史 done 行（from_usage，#816），
     # 避免旧实例成功记录抢先覆盖后续实例重跑失败的最新 usage 终态（交由下方 rows 按最新时刻判定）
+    unknowns = [j for j in js if j["status"] == "unknown"]
+    unk = max(unknowns, key=lambda x: x.get("end_ts") or 0, default=None)
     ends = [j for j in js if j["status"] in ("done", "failed") and not j.get("from_usage")]
     rs = ((h, r) for h, r in rows if r.get("st") in ("done", "failed", "unknown") and _attempt_matches(r, attempt_id))
     latest = max(rs, key=lambda x: x[1].get("t") or 0, default=None)
     end = max(ends, key=lambda x: x.get("end_ts") or 0, default=None)
+    if unk is not None:
+        unk_t = float(unk.get("end_ts") or 0)
+        end_t = float(end.get("end_ts") or 0) if end is not None else -1.0
+        row_t = float(latest[1].get("t") or 0) if latest is not None else -1.0
+        if (end is None or unk_t >= end_t) and (latest is None or unk_t >= row_t):
+            return {
+                "st": "unknown", "host": unk.get("host"), "t1": unk.get("end_ts"), "eta": None,
+                "job": unk, "lane": None, "row": None, "blocked_why": None, "returned": False,
+            }
     if end and not (latest and latest[1]["st"] == "unknown" and (latest[1].get("t") or 0) >= (end.get("end_ts") or 0)):
         j = end
         ln = job_lane(j)
@@ -886,6 +891,7 @@ def _baseline_jobs(
     homes: dict[str, tuple[str, str]],
     skews: dict[str, float],
     eph_ids: set[str],
+    unk_ts: dict[_JobKey, float] | None = None,
 ) -> dict[_JobKey, _Dependency]:
     """按 _job_state_core 汇总项目快照 + usage 基线，并处理新鲜 worker 已移出 todo 时的终态防滞留。"""
     reg_pids = set(PJ.registered())
@@ -944,6 +950,13 @@ def _baseline_jobs(
                     "t1": None, "eta": float(eta_v) if isinstance(eta_v, (int, float)) else None,
                     "held": None, "st_t": None, "from_snap": True,
                 }
+                if st == "unknown" and unk_ts is not None:
+                    t1_u = core.get("t1")
+                    if core["job"] is not None:
+                        t1_u_norm = _to_board_ts(t1_u, hid, skews, eph_ids)
+                    else:
+                        t1_u_norm = float(t1_u) if isinstance(t1_u, (int, float)) and not isinstance(t1_u, bool) else None
+                    unk_ts[(pid, nm)] = float(t1_u_norm or 0.0)
             elif st in ("done", "failed"):
                 t1_v = core.get("t1")
                 # 来自项目快照非 ephemeral 主机的 end_ts 为来源机时钟，需归一化到看板时钟；来自 usage row 的已在上方归一化
@@ -970,8 +983,10 @@ def _overlay_ephemeral(
     homes: dict[str, tuple[str, str]],
     *,
     t: float,
+    unk_ts: dict[_JobKey, float] | None = None,
 ) -> None:
     """叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准。"""
+    unk_map: dict[_JobKey, float] = dict(unk_ts or {})
     for rec in eph_recs:
         pid = str(rec.get("project") or "")
         if not pid or (proj_filter is not None and pid not in proj_filter):
@@ -991,9 +1006,9 @@ def _overlay_ephemeral(
             aid = DB.row_attempt_id(j)
             if has_worker and not (aid and (jst in _PENDING or jst == "unknown")):
                 continue
-            if (is_online and jst in _PENDING) or jst == "unknown":
+            if is_online and jst in _PENDING:
                 # 临时实例心跳 last_seen 与看板终态之间留 5s 容差，吸收心跳上报与终态落盘秒级抖动
-                if not aid and jst != "unknown" and cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
+                if not aid and cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
                     continue
                 eta_v = None
                 if jst == "running":
@@ -1007,17 +1022,38 @@ def _overlay_ephemeral(
                     "t1": None, "eta": float(eta_v) if isinstance(eta_v, (int, float)) else None,
                     "held": None, "st_t": None, "from_snap": True,
                 }
+                unk_map.pop(k, None)
+            elif jst == "unknown":
+                # 历史未知尝试绝不覆盖当前活跃运行态或更新尝试的终态/未知态
+                unk_t = float(j.get("end_ts") or rec.get("down_at") or last_seen)
+                if cur and cur["st"] == "pending":
+                    if k not in unk_map or unk_map[k] > unk_t:
+                        continue
+                elif cur and cur["st"] in ("done", "failed") and cur.get("t1") is not None and float(cast(float, cur["t1"])) > unk_t:
+                    continue
+                jobs_out[k] = {
+                    "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
+                    "t1": None, "eta": None,
+                    "held": None, "st_t": None, "from_snap": True,
+                }
+                unk_map[k] = unk_t
             elif jst in ("done", "failed"):
                 t1_v = j.get("end_ts") or rec.get("down_at") or last_seen
                 t1_f = float(t1_v) if isinstance(t1_v, (int, float)) else None
-                if cur and cur["st"] == "pending" and (cur.get("host") != hid or not _attempt_matches(j, cur.get("attempt_id"))):
-                    continue
+                if cur and cur["st"] == "pending":
+                    if k in unk_map:
+                        same_attempt = cur.get("host") == hid and _attempt_matches(j, cur.get("attempt_id"))
+                        if t1_f is None or (t1_f < unk_map[k] if same_attempt else t1_f <= unk_map[k]):
+                            continue
+                    elif cur.get("host") != hid or not _attempt_matches(j, cur.get("attempt_id")):
+                        continue
                 if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cast(float, cur["t1"]) >= t1_f:
                     continue
                 jobs_out[k] = {
                     "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
                 }
+                unk_map.pop(k, None)
             else:
                 continue
             if aid:
@@ -1145,11 +1181,12 @@ def board_deps_snapshot(
         snap_hosts, prev_hosts_map, homes, skews, ret_ids, t=t, prev_gen=prev_gen,
     )
     usage_by_proj = _usage_by_proj(proj_filter, since_t, skews, eph_ids)
+    baseline_unk_ts: dict[_JobKey, float] = {}
     jobs_out = _baseline_jobs(
         proj_filter, usage_by_proj, live_worker, fresh_worker_todos, eph_recs,
-        prog, ret_ids, homes, skews, eph_ids,
+        prog, ret_ids, homes, skews, eph_ids, unk_ts=baseline_unk_ts,
     )
-    _overlay_ephemeral(jobs_out, eph_recs, live_worker, proj_filter, prog, homes, t=t)
+    _overlay_ephemeral(jobs_out, eph_recs, live_worker, proj_filter, prog, homes, t=t, unk_ts=baseline_unk_ts)
     lanes_res = _overlay_worker_todo(jobs_out, live_worker, proj_filter, prog)
     return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
