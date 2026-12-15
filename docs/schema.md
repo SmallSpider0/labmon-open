@@ -32,7 +32,7 @@
     "cpu_pct": 72.9, "loadavg": [14.8, 15.4, 15.9],
     "mounts": [{"path": "/tmp", "label": "容器 /tmp", "total_gb": 1024.0, "avail_gb": 24.9, "used_pct": 97.6,
                 "min_gb": 10, "kind": "cloud|local"}],   // 容量单位 GiB；临时主机带 kind（cloud|local）
-    "ephemeral": false, "instance_id": null,    // 临时主机另带 ttl_end、spec、grace_until、handover_until、phase（provisioning/staging/running/grace）
+    "ephemeral": false, "instance_id": null,    // 临时主机另带 colab_pool?（所属 Colab 池 ID，tenancy="colab_pool"）、ttl_end、spec、grace_until、handover_until、phase（provisioning/staging/running/grace）
     "out_of_scope": true,                       // 可选：已不在项目可用算力范围、但仍有活跃任务时临时保留
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选：归属可见算力池时写入
     "caps": {"source": "hosts", "link": "ssh", "ops": ["..."], "runner": "worker", "home": ["shared", "/data/labmon/labmon"], "disk_scan": "shared", "claim": true, "lifetime": "leased", "deadline": false, "billing": "none", "platform_ops": "scm", "tenancy": "public", "keepalive": "own", "pool": "a6000"},
@@ -42,7 +42,7 @@
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
   }],                                           // 池清单另有伪主机项 {"id": "pool"|"pool:<id>", "label": "算力池", "pool": true, "ok", "error"}
 
-  "lanes": [{                                   // 一条车道 = 一条清单（支持 # labmon: par=N 并行窗口）；临时主机为 type="ephemeral"
+  "lanes": [{                                   // 一条车道 = 一条清单（支持 # labmon: par=N 并行窗口）；临时主机为 type="ephemeral"，Colab 池原生队列为 type="colab_pool"
     "id": "r9_a6000", "label": "车道 2", "host": "29", "type": "gpu_queue",
     "alive": true, "pid": 6341, "missing": false, "stale": false, "started": true,
     "paused": null,                              // 暂停原因；非空时 eta_ts 为 null
@@ -167,7 +167,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `labmon.db`（权限 `600`） | 内置 SQLite（WAL 模式，需 SQLite ≥ 3.24），含 4 张热表与 `store_meta`：<br>• **`events` + `event_hosts`**：看板事件与审计记录（留 1 年），按 `records.EVENT_KINDS` 动态分类；`relaunch` 原始输出仅管理员可见；`worker_slow` 记阶段耗时；`container_new` 带 `started`。<br>• **`hostlog`**：worker 事件续存（留 30 天，按 `(host, dedup)` 去重）。<br>• **`usage`**：worker 与临时主机用量历史（留 30 天，供时间线、平均等待、24h 利用率、失败尝试与写入归因共用）。<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，删项目时自动清理）。<br>升级首次读写自动无损迁入旧版 JSONL 并改名为 `*.migrated`。 |
+| `labmon.db`（权限 `600`） | 内置 SQLite（WAL 模式，Schema v5，需 SQLite ≥ 3.24），含热表、永久累计表、Colab 池底座表与 `store_meta`：<br>• **`events` + `event_hosts`**：看板事件与审计记录（留 1 年），按 `records.EVENT_KINDS` 动态分类；`relaunch` 原始输出仅管理员可见；`worker_slow` 记阶段耗时；`container_new` 带 `started`。<br>• **`hostlog`**：worker 事件续存（留 30 天，按 `(host, dedup)` 去重）。<br>• **`usage`**：worker 与临时主机用量历史（留 30 天，供时间线、平均等待、24h 利用率、失败尝试与写入归因共用）。<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，删项目时自动清理）。<br>• **`project_totals` / `project_host_totals`**：项目永久累计卡·时与 CPU 核·时。<br>• **`colab_pools` / `colab_pool_members` / `colab_queues` / `colab_jobs` / `colab_attempts` / `colab_leases` / `colab_cu_ledger`**：统一 Colab 池（`colab:<owner>`，任意多成员与 `members_ver`）、0 VM 原生队列（含 `stopping` 停机确认态）、独立保留的执行尝试与按人万分之一 CU 整数守恒拆账（删队列行或空池定义不级联销毁历史尝试与账本；随 `backup.py` 一致冷备，旧备机只读不触发升级）。<br>升级首次读写自动按源指纹幂等无损迁入旧版 JSONL 与存量 `ephemeral/users/<账号>.json` 并改名为 `*.migrated`。 |
 | `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 7 天）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10]]}`。 |
 | `overview/health.json` | 各主机连通与租期状态（`fails`/`down`/`since`/`warned`/`started`/`miss`/`lease_end`）。 |
 | `overview/projects.json` | 已归档项目列表 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`。 |
@@ -176,7 +176,7 @@
 | `overview/borrow.json` | 借用提醒与状态记忆。 |
 | `overview/tell.jsonl` | 页面改动发往实验会话的消息（留 7 天），每轮并入 `wake`。 |
 | `overview/ephemeral/<主机>.json` | 临时主机运行态（离线满 7 天连同曲线自动清理，保留 `usage` 表 30 天历史）。 |
-| `overview/ephemeral/users/<账号>.json` | 个人 Colab 额度与 Google Drive 摘要（仅本人可见，注入 `my_colab`）。 |
+| `overview/ephemeral/users/<账号>.json` | 旧版个人 Colab 额度文件（主节点升级至 Schema v5 时自动无损迁入 `labmon.db` `colab_pools` 并改名为 `*.migrated`；备机只读回退）。 |
 | `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机同步状态与两级哈希增量缓存。 |
 | `server.json`（不进备份） | 本机服务租约视图；各共享盘 `worker_home/labmon_server.json` 为租约本体。 |
 | `users.json`（权限 `600`） | 看板账号与令牌哈希（令牌可带 `client_commit` / `client_seen`）。 |

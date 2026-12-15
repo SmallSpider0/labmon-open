@@ -34,6 +34,7 @@ class DatabaseArchiveTest(SmallTest):
         tmp = fixtures.isolated(self)
         root = store.db_path().parent
         users = root / "overview/ephemeral/users"
+        users.mkdir(parents=True, exist_ok=True)
         accounts = {"labmon.db.tmpuser": 100, "labmon.db.stage1": 200, "labmon.db.copy1": 300}
         for user, balance in accounts.items():
             ephemeral.save_colab(user, {"balance": balance})
@@ -45,7 +46,7 @@ class DatabaseArchiveTest(SmallTest):
                  users / "labmon.db", users / "labmon.db.bak", users / "labmon.db.stage"]
         for path in files:
             path.write_bytes(b'{"ok":true}\n')
-        expected = {path: path.read_bytes() for path in files + [users / f"{user}.json" for user in accounts]}
+        expected = {path: path.read_bytes() for path in files}
         with mock.patch.dict(backup.DP.RUNNING, commit="test"):
             archive = backup.make(str(tmp))
         with tarfile.open(archive, "r:gz") as tf:

@@ -404,19 +404,20 @@ const HELP_TIPS = {
     deep: "quick",
   },
   colab_cu: {
-    title: "我的 Colab 额度怎么同步与防空烧",
-    def: "运行 labmon colab sync 更新个人 CU 余额。",
+    title: "我的 Colab 额度、共享池与防空烧",
+    def: "运行 labmon colab sync 更新额度，支持邀成员共享池。",
     pts: [
       "空转提醒出现时，确认实例是否还在工作。用完及时停止，避免继续扣费。",
+      "未开实例也能先排队，仅池成员可见，不计入组内份额。",
     ],
     sec: "standalone",
     deep: "colab",
   },
   colab_drive: {
     title: "Google Drive 空间怎么更新与清理",
-    def: "空间统计可能包含回收站里的文件。",
+    def: "空间统计可能包含回收站与共享池成员目录的占用。",
     pts: [
-      "清理后运行 labmon colab sync --scan-drive 更新用量和趋势。",
+      "清理后跑 labmon colab sync --scan-drive 更新按人用量。",
     ],
     sec: "standalone",
     deep: "colab",

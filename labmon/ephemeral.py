@@ -25,7 +25,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, cast, overload
 
 from . import caps as CP
 from . import colab_cli as CC
@@ -145,7 +145,6 @@ _LOCK = threading.Lock()
 _READ_CACHE_LOCK = threading.Lock()
 _EP_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tuple[int, int, int] | None], ...], tuple[dict, ...]]] = OrderedDict()
 _EP_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict | None]] = OrderedDict()
-_COLAB_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 
 
 class EphemeralError(Exception):
@@ -931,7 +930,7 @@ def _agent_host_cfg(rec: Mapping[str, Any]) -> CP.HostConfig:
     wh = str(rec.get("worker_home") or f"{dr.rstrip('/')}/labmon")
     ld = str(rec.get("local_dir") or f"{dr.rstrip('/')}/local")
     started_at = rec.get("started_at") or rec.get("first_seen")
-    return {
+    cfg: CP.HostConfig = {
         "id": hid,
         "label": rec.get("label") or hid,
         "ephemeral": True,
@@ -958,6 +957,9 @@ def _agent_host_cfg(rec: Mapping[str, Any]) -> CP.HostConfig:
         "checks": [],
         "shared": [],
     }
+    if rec.get("colab_pool"):
+        cfg["colab_pool"] = str(rec["colab_pool"])
+    return cfg
 
 
 def active_agent_hosts(t: float | None = None) -> list[dict]:
@@ -1158,6 +1160,15 @@ def register_agent(
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
     artifact_dir = _clean_text(body.get("artifact_dir"), "artifact_dir", ARTIFACT_DIR_MAX)
     raw_phase = normalize_phase(body.get("phase"))
+    raw_colab_pool = body.get("colab_pool")
+    colab_pool_val: str | None = None
+    if raw_colab_pool is not None:
+        from . import colabpool as CLP
+        try:
+            colab_pool_val = CLP.need_pool_member(raw_colab_pool, who)
+        except CLP.ColabPoolError as e:
+            raise EphemeralError(e.code, e.msg) from e
+    materialized_job = body.get("materialized_job")
 
     with _locked():
         old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
@@ -1168,6 +1179,12 @@ def register_agent(
             eff_started_at = float(cast(dict, old)["started_at"])
         eff_accel = raw_accel if raw_accel is not None else (cast(dict, old).get("accel") if same_inst else None)
         eff_cu_rate = round(raw_cu_rate, 2) if raw_cu_rate is not None else (cast(dict, old).get("cu_rate") if same_inst else None)
+        bind = _resolve_instance_binding(
+            hid, pid, iid, who,
+            explicit_pool=colab_pool_val,
+            old=old if same_inst else None,
+            materialized_job=materialized_job,
+        )
 
         rec = {
             "host_id": hid,
@@ -1210,6 +1227,7 @@ def register_agent(
             "artifact_dir": artifact_dir,
             "jobs": list(cast(dict, old).get("jobs") or []) if same_inst else [],
             "pushed_by": who,
+            **bind,
         }
         save_json(_file(hid), rec)
         raw_tok, tok_sum, end_ts, init_put = _registration_channel_unlocked(hid, pid, iid, who, t, AG, eff_started_at, rec)
@@ -1742,6 +1760,9 @@ def sync_agent_state(
         })
         save_json(_file(hid), rec)
         _log_agent_sync(hid, pid, rec, timing, t)
+        if closing and not pending and rec.get("released"):
+            from . import colabpool as CLP
+            CLP.confirm_instance_stopped(hid, str(rec.get("instance_id") or "") or None, t=t)
         return {
             "project": pid,
             "want_stop": want_stop,
@@ -1785,6 +1806,8 @@ def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool
             return False
         reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
         _confirm_release_unlocked(hid, rec, reason=reason, t=t)
+        from . import colabpool as CLP
+        CLP.confirm_instance_stopped(hid, instance_id, t=t)
         return True
 
 
@@ -2160,6 +2183,11 @@ class _PushReport:
             "storage": self.storage,
             "jobs": jobs,
             "pushed_by": who,
+            **_resolve_instance_binding(
+                hid, pid, iid, who,
+                explicit_pool=None,
+                old=old if same_inst else None,
+            ),
         }
         return rec
 
@@ -2246,6 +2274,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
+            from . import colabpool as CLP
+            CLP.confirm_instance_stopped(hid, iid, t=float(down_at))
             if old is not None and old.get("state") == "online" and same_inst and released and not lost_jobs:
                 close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
                 log_events([{
@@ -2348,6 +2378,8 @@ def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     }
     if _is_agent_rec(rec):
         entry.update({"transport": "agent", "mode": "agent"})
+    if rec.get("colab_pool"):
+        entry["colab_pool"] = str(rec["colab_pool"])
     CP.attach_caps(entry)
     return entry
 
@@ -2558,6 +2590,8 @@ def overview_hosts(
                 "home": h_cfg["worker_home"],
                 "health": {"state": "ok", "fails": 0, "since": None, "why": None},
             })
+            if rec.get("colab_pool"):
+                entry["colab_pool"] = str(rec["colab_pool"])
             CP.attach_caps(entry, h_cfg)
             if out_regs is not None:
                 _append_agent_regs(out_regs, hid, pid, h_cfg, entry, raw_ag)
@@ -2584,6 +2618,7 @@ def overview_hosts(
             "worker_up": True,
             "storage": rec.get("storage") or [],
             "health": {"state": "ok", "fails": 0, "since": None, "why": None},
+            **({"colab_pool": str(rec["colab_pool"])} if rec.get("colab_pool") else {}),
         }
         CP.attach_caps(entry)
         rows = O._series({"id": hid}, st, t)
@@ -2713,16 +2748,6 @@ def remove_project(pid: str) -> None:
                 if end_t > 0:
                     _record_colab_ended_unlocked(rec, end_t)
                 _unlink_ephemeral_state(rec["host_id"])
-
-
-def _user_colab_dir() -> Path:
-    return _dir() / "users"
-
-
-def _user_colab_file(user: str) -> Path:
-    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
-        raise EphemeralError(400, f"用户名 {user!r} 不合法")
-    return _user_colab_dir() / f"{user}.json"
 
 
 def _blank_colab() -> dict:
@@ -3184,23 +3209,12 @@ def _norm_expire_at(raw: object) -> str | None:
 
 
 def _read_colab_file(user: str) -> dict:
-    """按路径与 file_sig 无锁读取 ephemeral/users/<user>.json（返回浅拷贝防调用方原地污染；历史残留 enabled 字段安全忽略）。"""
+    """从统一 Colab 池 SQLite v5（主节点自动无损迁移旧 ephemeral/users/<user>.json，备机只读回退旧文件）读取账号 Colab 摘要。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return _blank_colab()
-    p = _user_colab_file(user)
-    key = str(p)
-    sig = file_sig(p)
-    if sig is None:
-        with _READ_CACHE_LOCK:
-            _COLAB_FILE_CACHE.pop(key, None)
-        return _blank_colab()
-    with _READ_CACHE_LOCK:
-        hit = _COLAB_FILE_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            _COLAB_FILE_CACHE.move_to_end(key)
-            return dict(hit[1])
-    raw = load_json(p, None)
-    if not isinstance(raw, dict):
+    from . import colabpool as CLP
+    raw = CLP.get_provider_state(user)
+    if not isinstance(raw, dict) or not raw:
         return _blank_colab()
     base = _blank_colab()
     for k in ("balance", "rate", "updated", "last_ended_at", "active_at", "over_since"):
@@ -3228,37 +3242,94 @@ def _read_colab_file(user: str) -> dict:
         base["drive"] = _norm_drive(dr, at=dr.get("at"), keep_history=True) if isinstance(dr, dict) else None
     except EphemeralError:
         base["drive"] = None
-    if file_sig(p) == sig:
-        with _READ_CACHE_LOCK:
-            _COLAB_FILE_CACHE[key] = (sig, base)
-            _COLAB_FILE_CACHE.move_to_end(key)
-            while len(_COLAB_FILE_CACHE) > 128:
-                _COLAB_FILE_CACHE.popitem(last=False)
+    ds = raw.get("drive_summary")
+    if isinstance(ds, dict):
+        base["drive_summary"] = ds
     return dict(base)
 
 
+def _resolve_instance_binding(
+    hid: str,
+    pid: str,
+    iid: str,
+    who: str | None,
+    *,
+    explicit_pool: str | None = None,
+    old: dict | None = None,
+    materialized_job: Any = None,
+) -> dict[str, Any]:
+    """服务端统一解析临时实例与 Colab 池/个人池/物化任务的归属绑定（P1-05）：
+    - 命中 SQLite 活跃卡槽租约（且 instance_id 一致）时权威绑定 colab_pool + billing_kind='pool' + attempt_id；
+    - 显式传入 colab_pool 时绑定该池（billing_kind='pool'）；
+    - 手工 launch/attach/relay 默认关联项目主人（或上报人）个人池 personal_pool 并保留 billing_kind='personal'。"""
+    from . import colabpool as CLP
+    from . import users as U
+
+    out: dict[str, Any] = {}
+    lease = CLP.active_lease_for_host(hid)
+    if lease is not None:
+        l_inst = lease.get("instance_id")
+        if not l_inst or str(l_inst) == str(iid):
+            out["colab_pool"] = lease["pool_id"]
+            out["billing_kind"] = "pool"
+            if lease.get("attempt_id"):
+                out["attempt_id"] = lease["attempt_id"]
+            if lease.get("job_id") is not None:
+                out["pool_job_id"] = lease["job_id"]
+                if isinstance(materialized_job, str) and materialized_job.strip():
+                    out["materialized_job"] = materialized_job.strip()
+                elif materialized_job is True:
+                    out["materialized_job"] = True
+            return out
+
+    eff_pool = explicit_pool or (old.get("colab_pool") if isinstance(old, dict) else None)
+    if isinstance(eff_pool, str) and CLP.is_colab_pool_id(eff_pool):
+        out["colab_pool"] = CLP.canonical_pool_id(eff_pool)
+        out["billing_kind"] = "pool"
+        if isinstance(materialized_job, str) and materialized_job.strip():
+            out["materialized_job"] = materialized_job.strip()
+        elif materialized_job is True or (isinstance(old, dict) and old.get("materialized_job")):
+            out["materialized_job"] = old.get("materialized_job") if isinstance(old, dict) and old.get("materialized_job") else True
+        return out
+
+    # 手动 Colab 实例默认关联个人池，保留 personal 计费类别且不改变既有 ephemeral 能力画像
+    owner = U.owner_of(pid) or who
+    if isinstance(owner, str) and USER_ID_RE.fullmatch(owner.strip()):
+        out["personal_pool"] = CLP.colab_pool_id(owner.strip())
+    out["billing_kind"] = "personal"
+    return out
+
+
 def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
-    """在写锁内把已结束 Colab 实例的最大结束时间戳单调持久化到归属用户的 ephemeral/users/<user>.json（不改动 balance/rate/active）。"""
+    """在写锁内把已结束 Colab 实例的最大结束时间戳按字段增量写入归属 Colab 池（绝不覆盖并发余额/Drive）。"""
     if not _is_colab_rec(rec) or not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool):
         return
     et = round(float(ended_at), 3)
     if not math.isfinite(et) or et <= 0:
         return
+    if not LS.primary():
+        return
     pid = rec.get("project")
     if not pid:
         return
+    from . import colabpool as CLP
     from . import users as U
+    lease_map = CLP.active_pool_hosts_map()
     cands: list[str] = []
+    hid = str(rec.get("host_id") or "")
+    if hid and hid in lease_map:
+        lp_owner = CLP.colab_pool_owner(lease_map[hid]["pool_id"])
+        if lp_owner:
+            cands.append(lp_owner)
+    cp_owner = CLP.colab_pool_owner(rec.get("colab_pool") or rec.get("personal_pool"))
+    if cp_owner:
+        cands.append(cp_owner)
     owner = U.owner_of(pid)
     if owner:
         cands.append(owner)
     pushed_by = rec.get("pushed_by")
     if isinstance(pushed_by, str) and pushed_by:
         cands.append(pushed_by)
-    ud = _user_colab_dir()
-    if ud.is_dir():
-        for uf in ud.glob("*.json"):
-            cands.append(uf.stem)
     seen: set[str] = set()
     targets: list[str] = []
     for cand in cands:
@@ -3266,33 +3337,32 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
         if acc is None or acc["name"] in seen:
             continue
         seen.add(acc["name"])
-        if _belongs_to_user(rec, acc):
+        if _belongs_to_user(rec, acc, lease_map=lease_map):
             targets.append(acc["name"])
     for u in targets:
         if not isinstance(u, str) or not USER_ID_RE.fullmatch(u):
             continue
-        p = _user_colab_file(u)
         cur = _read_colab_file(u)
         prev = cur.get("last_ended_at")
         if prev is not None and prev >= et:
             continue
-        cur["last_ended_at"] = et
-        p.parent.mkdir(parents=True, exist_ok=True)
-        save_json(p, cur)
+        CLP.save_provider_state(u, {}, patch={"last_ended_at": et}, t=et)
 
 
 def _user_colab_hosts_info(user: str) -> tuple[bool, float | None, int]:
-    """无锁扫描缓存中的临时主机记录，返回 (是否存在归属该用户的 Colab 实例, 已结束 Colab 实例的最大结束时间戳, 在线 Colab 实例数)。"""
+    """无锁扫描缓存中的临时主机记录（单轮预加载租约映射），返回 (是否存在归属该用户的 Colab 实例, 最大结束时刻, 在线数)。"""
+    from . import colabpool as CLP
     from . import users as U
 
     acc = U.account(user)
     if acc is None:
         return False, None, 0
+    lease_map = CLP.active_pool_hosts_map()
     has_host = False
     max_ended: float | None = None
     live_n = 0
     for rec in _load_all_cached():
-        if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
+        if _is_colab_rec(rec) and _belongs_to_user(rec, acc, lease_map=lease_map):
             has_host = True
             if rec.get("state") == "online":
                 live_n += 1
@@ -3370,14 +3440,15 @@ def get_colab(user: str) -> dict:
 
 
 def colab_sig(user: str) -> tuple:
-    """个人 colab_view(user) 依赖状态与 SQLite usage 版本号的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#511）。"""
+    """个人 colab_view(user) 依赖状态与 SQLite 版本号的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#511/#1169）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return ("invalid",)
-    uf_sig = file_sig(_user_colab_file(user))
+    from . import colabpool as CLP
+    cp_sig = CLP.colab_pools_sig(user)
     ep_sig = _load_all_cached_with_sig()[0]
-    if uf_sig is not None and _has_colab_data(_read_colab_file(user)):
-        return ("file", uf_sig, ep_sig)
-    return ("hosts", uf_sig, ep_sig, DB.usage_sig())
+    if _has_colab_data(_read_colab_file(user)):
+        return ("pool", cp_sig, ep_sig)
+    return ("hosts", cp_sig, ep_sig, DB.usage_sig())
 
 
 def colab_view(user: str) -> dict | None:
@@ -3429,77 +3500,186 @@ def _burn_until(lots: list[dict], rate: float | None, upd: float | None) -> tupl
     return cur, round(waste, 1)
 
 
+def summarize_colab_budget_pools(pools: Sequence[Mapping[str, Any]]) -> dict | None:
+    """将按 pool_id 分组计算出的各池预算摘要汇总为项目级 colab_budget（兼顾向后兼容与多池隔离，P1-13）。"""
+    if not pools:
+        return None
+    # 主展示池优先选告警中（short/low）或有在线/排队的池
+    primary = max(
+        pools,
+        key=lambda p: (
+            2 if p.get("short") else (1 if p.get("low") else 0),
+            1 if p.get("run_end") is not None else 0,
+            int(p.get("queued_n") or 0),
+            1 if p.get("balance") is not None else 0,
+        ),
+    )
+    run_ends = [float(p["run_end"]) for p in pools if p.get("run_end") is not None]
+    # 跨池同名未知估时任务按 pool_id 消歧，避免汇总去重丢失计数（P2-4）
+    label_counts: dict[str, int] = {}
+    for p in pools:
+        for u in p.get("queued_unknown") or ():
+            us = str(u)
+            label_counts[us] = label_counts.get(us, 0) + 1
+    unk: list[str] = []
+    for p in pools:
+        pid_s = str(p.get("pool_id") or "")
+        for u in p.get("queued_unknown") or ():
+            us = str(u)
+            item = f"{pid_s}:{us}" if (pid_s and label_counts.get(us, 0) > 1 and not us.startswith(f"{pid_s}:")) else us
+            unk.append(item)
+    out = dict(primary)
+    out["run_end"] = max(run_ends) if run_ends else None
+    out["queued_n"] = sum(int(p.get("queued_n") or 0) for p in pools)
+    out["queued_cu"] = round(sum(float(p.get("queued_cu") or 0.0) for p in pools), 1)
+    out["queued_unknown"] = unk
+    out["short"] = any(bool(p.get("short")) for p in pools)
+    out["low"] = any(bool(p.get("low")) for p in pools)
+    out["pools"] = [dict(p) for p in pools]
+    return out
+
+
 def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict | None:
-    """项目主人的 Colab 额度对本项目意味着什么（唯一实现，#700；labmon status 的「Colab 额度」段与 colab_budget 告警共用）。
-    只在项目有主人、本项目用过 Colab（快照里有 Colab 临时主机，或 usage 里有本项目的 Colab 行）时返回，否则 None。数据全来自个人摘要
-    （_colab_with_context，本机 labmon colab sync 推来）与项目快照，不另存：
-    - until / waste：按当前速率从同步时刻起逐批用完的时刻与到期作废的 CU（_burn_until，批次账 colab_lots）；没在计费为 None；
-    - next_lot：最近到期的一批 {cu, exp, exp_date, pre}；pre_open：账里还有来源不明的记账前余额；
-    - run_end：本项目在线 Colab 实例上在跑任务的最晚预计结束（没估时的不算）；
-    - queued_cu / queued_n / queued_unknown：排队的 Colab 任务要多花的 CU：按整台计费，每台取 worker 推演里排队任务的预计结束时间
-      排队的最晚结束减去在跑的最晚结束（不早于此刻），乘 CU/hr；CU/hr 先取所在实例的 cu_rate，没有取同规格最近观测
-      （spec_cu_rates，rates=False 时不查）；推演不出或没速率的列进 queued_unknown，不猜；
-    - short / low：此刻本项目有在线 Colab 实例、速率 > 0、摘要没过时（colab_sync_stale）时，续航早于 run_end / 余额低于 COLAB_LOW_CU。"""
+    """按 pool_id 分组计算本项目全部关联 Colab 池及手动实例的额度与续航预算（唯一实现，#700/#1169）：
+    - 每个关联 Colab 池独立查询该池主余额、速率与续航，绝不把多池混用同一账户；
+    - 0 台在线 VM 的 Colab 池原生排队任务同样计入 `queued_n`（有估时与可用速率算入 `queued_cu`，否则入 `queued_unknown`）。"""
+    from . import colabpool as CLP
     from . import users as U
 
     owner = U.owner_of(pid)
-    acc = U.account(owner) if owner else None
-    if acc is None:
-        return None
-    hosts = {h["id"]: h for h in snap.get("hosts") or [] if CP.caps_of_entry(h).source == "ephemeral" and _is_colab_rec(h)}
-    if not hosts and pid not in DB.colab_usage_projects(EPHEMERAL_QUEUE):
-        return None
-    d, _ = _colab_with_context(acc["name"], t, keep_ledger=True)
-    bal, rate, upd = d.get("balance"), d.get("rate"), d.get("updated")
-    until, waste = _burn_until(colab_lots(d, upd) if upd else [], rate, upd)   # 按同步时刻的各批推，展示的 lots 才按此刻滤
-    d.pop("ledger", None)
-    lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
-    run_end, queued_cu, queued_n, unknown, by_spec = None, 0.0, 0, [], None
-    per_host: dict[str, dict] = {}                # 每台：在跑的最晚结束、排队排得出的最晚结束、排不出的
-    for j in snap.get("jobs") or []:
-        hid = j.get("host") or lane_host.get(j.get("lane"))
-        h = hosts.get(hid)
-        if h is None or not h.get("ok"):
+    default_pool_id = CLP.colab_pool_id(owner) if (owner and USER_ID_RE.fullmatch(owner)) else None
+
+    # 1. 收集所有涉及的池与主机归属
+    phys_hosts: dict[str, dict] = {}
+    host_pool: dict[str, str] = {}
+    pool_ids: list[str] = []
+
+    def _add_pool_id(p_raw: object) -> str | None:
+        if not CLP.is_colab_pool_id(p_raw):
+            return None
+        cp = CLP.canonical_pool_id(p_raw)
+        if owner and not CLP.is_member(cp, owner):
+            return None
+        if cp not in pool_ids:
+            pool_ids.append(cp)
+        return cp
+
+    for ln in snap.get("lanes") or []:
+        if ln.get("type") == "colab_pool":
+            _add_pool_id(ln.get("host"))
+
+    for h in snap.get("hosts") or []:
+        if h.get("pool") and CLP.is_colab_pool_id(h.get("id")):
+            _add_pool_id(h.get("id"))
             continue
-        ph = per_host.setdefault(cast(str, hid), {"run": t, "end": None, "unk": []})
-        if j.get("status") == "running":
-            if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
-                run_end = max(run_end or 0.0, float(j["eta_ts"]))
-                ph["run"] = max(ph["run"], float(j["eta_ts"]))
-        elif j.get("status") == "queued":
-            queued_n += 1
-            if j.get("plan_start_ts") is not None and j.get("eta_ts") is not None:
-                ph["end"] = max(ph["end"] or 0.0, float(j["eta_ts"]))
-            else:
-                ph["unk"].append(j["id"])
-    # 按整台计费（cu_rate 是整台每小时）：排队的要多花的是这台在跑的结束之后、到排队的推演最晚结束这段（由统一 worker 推演给出，
-    # 几路同时跑不重复计）；推演不出的列进 queued_unknown，不猜
-    for hid, ph in per_host.items():
-        if ph["end"] is None:
-            unknown += ph["unk"]
-            continue
-        h = hosts[hid]
-        r = _valid_cu_rate(h.get("cu_rate"))
-        if not r and rates:
-            by_spec = spec_cu_rates(t) if by_spec is None else by_spec
-            r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
-        if r:
-            queued_cu += max(0.0, ph["end"] - ph["run"]) / 3600 * r
-            unknown += ph["unk"]
+        if CP.caps_of_entry(h).source == "ephemeral" and _is_colab_rec(h):
+            hid = str(h["id"])
+            phys_hosts[hid] = h
+            cp_h = _add_pool_id(h.get("colab_pool")) or (default_pool_id if default_pool_id else None)
+            if cp_h:
+                if cp_h not in pool_ids:
+                    pool_ids.append(cp_h)
+                host_pool[hid] = cp_h
+
+    if not pool_ids:
+        if default_pool_id and pid in DB.colab_usage_projects(EPHEMERAL_QUEUE):
+            pool_ids.append(default_pool_id)
         else:
-            unknown += [j["id"] for j in snap.get("jobs") or [] if j.get("status") == "queued"
-                        and (j.get("host") or lane_host.get(j.get("lane"))) == hid]
-    watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in hosts.values())
-    return {
-        "user": acc["name"], "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
-        "expire_at": d.get("expire_at"), "subscription": d.get("subscription"),
-        "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
-        "run_end": run_end,
-        "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
-        "short": watch and run_end is not None and until is not None and until < run_end,
-        "low": watch and bal is not None and bal < COLAB_LOW_CU,
-        "drive": d.get("drive"),
-    }
+            return None
+
+    lane_by_id = {ln["id"]: ln for ln in snap.get("lanes") or [] if ln.get("id")}
+    by_spec: dict[str, float] | None = None
+    per_pool_results: list[dict[str, Any]] = []
+
+    for pool_id in pool_ids:
+        pool_owner = CLP.colab_pool_owner(pool_id)
+        acc = U.account(pool_owner) if pool_owner else None
+        if acc is None:
+            continue
+        d, _ = _colab_with_context(acc["name"], t, keep_ledger=True)
+        bal, rate, upd = d.get("balance"), d.get("rate"), d.get("updated")
+        until, waste = _burn_until(colab_lots(d, upd) if upd else [], rate, upd)
+        d.pop("ledger", None)
+
+        pool_phys = {hid: h for hid, h in phys_hosts.items() if host_pool.get(hid) == pool_id}
+        run_end: float | None = None
+        queued_cu = 0.0
+        queued_n = 0
+        unknown_items: list[tuple[str, str]] = []
+        per_host: dict[str, dict[str, Any]] = {}
+
+        for j in snap.get("jobs") or []:
+            ln = lane_by_id.get(j.get("lane"))
+            is_pool_lane = bool(ln and ln.get("type") == "colab_pool" and CLP.is_colab_pool_id(ln.get("host"))
+                                and CLP.canonical_pool_id(ln.get("host")) == pool_id)
+            hid = j.get("host") or (ln.get("host") if ln else None)
+            h = pool_phys.get(str(hid)) if hid else None
+            q_tag = str((ln.get("queue") or ln.get("id") or "") if ln else "")
+
+            if h is not None and h.get("ok"):
+                ph = per_host.setdefault(str(hid), {"run": t, "end": None, "unk": []})
+                if j.get("status") == "running":
+                    if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
+                        run_end = max(run_end or 0.0, float(j["eta_ts"]))
+                        ph["run"] = max(ph["run"], float(j["eta_ts"]))
+                elif j.get("status") == "queued":
+                    queued_n += 1
+                    if j.get("plan_start_ts") is not None and j.get("eta_ts") is not None:
+                        ph["end"] = max(ph["end"] or 0.0, float(j["eta_ts"]))
+                    else:
+                        ph["unk"].append((q_tag, str(j["id"])))
+            elif is_pool_lane:
+                # 0 台在线 VM 或无绑定物理主机时，原生池队列任务同样完整纳入预算统计（P1-13）
+                if j.get("status") == "running":
+                    if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
+                        run_end = max(run_end or 0.0, float(j["eta_ts"]))
+                elif j.get("status") == "queued":
+                    queued_n += 1
+                    est_m = j.get("est_min")
+                    pool_r = _valid_cu_rate(rate)
+                    if isinstance(est_m, (int, float)) and est_m > 0 and pool_r:
+                        queued_cu += (float(est_m) / 60.0) * pool_r
+                    else:
+                        unknown_items.append((q_tag, str(j["id"])))
+
+        for hid, ph in per_host.items():
+            if ph["end"] is None:
+                unknown_items.extend(ph["unk"])
+                continue
+            h = pool_phys[hid]
+            r = _valid_cu_rate(h.get("cu_rate"))
+            if not r and rates:
+                by_spec = spec_cu_rates(t) if by_spec is None else by_spec
+                r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
+            if r:
+                queued_cu += max(0.0, ph["end"] - ph["run"]) / 3600 * r
+                unknown_items.extend(ph["unk"])
+            else:
+                for j in snap.get("jobs") or []:
+                    jln = lane_by_id.get(j.get("lane"))
+                    if j.get("status") == "queued" and (j.get("host") or (jln or {}).get("host")) == hid:
+                        unknown_items.append((str((jln.get("queue") or jln.get("id") or "") if jln else ""), str(j["id"])))
+
+        # 同池跨清单重名未知估时任务按清单名消歧，避免丢计数（P2-4）
+        name_cnt: dict[str, int] = {}
+        for _qt, jn in unknown_items:
+            name_cnt[jn] = name_cnt.get(jn, 0) + 1
+        unknown = [f"{qt}:{jn}" if (qt and name_cnt.get(jn, 0) > 1) else jn for qt, jn in unknown_items]
+
+        watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in pool_phys.values())
+        per_pool_results.append({
+            "user": acc["name"], "pool_id": pool_id,
+            "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
+            "expire_at": d.get("expire_at"), "subscription": d.get("subscription"),
+            "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
+            "run_end": run_end,
+            "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
+            "short": watch and run_end is not None and until is not None and until < run_end,
+            "low": watch and bal is not None and bal < COLAB_LOW_CU,
+            "drive": d.get("drive"),
+        })
+
+    return summarize_colab_budget_pools(per_pool_results)
 
 
 def colab_budget_text(b: dict, t: float) -> str:
@@ -3536,9 +3716,12 @@ def drive_text(dr: dict | None) -> str | None:
     return s
 
 
-def _user_online(acc: dict, recs: Iterable[dict]) -> list[dict]:
-    """当前账号在线的临时主机记录（唯一实现：save_colab 回的 online_count 与 ephemeral_unmonitored 告警共用，#676）。"""
-    return [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+def _user_online(acc: dict, recs: Iterable[dict], *, lease_map: Mapping[str, dict] | None = None) -> list[dict]:
+    """当前账号在线的临时主机记录（单轮预加载租约映射，唯一实现：save_colab 与 ephemeral_unmonitored 共用，#676）。"""
+    if lease_map is None:
+        from . import colabpool as CLP
+        lease_map = CLP.active_pool_hosts_map()
+    return [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc, lease_map=lease_map)]
 
 
 def _rec_active_t(rec: dict) -> float:
@@ -3599,17 +3782,35 @@ def unmonitored_colab(pid: str, t: float) -> list[dict]:
     return out
 
 
-def _belongs_to_user(rec: dict, acc: dict) -> bool:
-    """判断临时主机记录是否归属当前账号（按 users.owner_of 判定，绝不跨用户匹配他人项目）。"""
+def _belongs_to_user(rec: dict, acc: dict, *, lease_map: Mapping[str, dict] | None = None) -> bool:
+    """判断临时主机记录是否唯一归属当前账号计费（#1169）：
+    - 命中活跃池租约时唯一归属该池池主（绝不与项目主人双重认领，P1-12）；
+    - 其次按显式 colab_pool 池主归属；
+    - 其余手动实例按项目主人归属。"""
+    from . import colabpool as CLP
+    me = acc["name"]
+    hid = str(rec.get("host_id") or "")
+    if hid:
+        lmap = lease_map if lease_map is not None else CLP.active_pool_hosts_map()
+        l_info = lmap.get(hid)
+        if l_info is not None:
+            l_inst = str(l_info.get("instance_id") or "")
+            rec_iid = str(rec.get("instance_id") or "")
+            # 同名 host_id 被新实例复用后，旧实例租约不得将新实例认领到旧池（P1-6）
+            if not (l_inst and rec_iid and l_inst != rec_iid):
+                l_owner = CLP.colab_pool_owner(l_info.get("pool_id"))
+                return l_owner is not None and l_owner.lower() == me.lower()
+    cp_raw = rec.get("colab_pool")
+    if CLP.is_colab_pool_id(cp_raw):
+        cp_owner = CLP.colab_pool_owner(cp_raw)
+        return cp_owner is not None and cp_owner.lower() == me.lower()
     pid = rec.get("project")
     if not pid:
         return False
     from . import users as U
     owner = U.owner_of(pid)
-    me = acc["name"]
     if owner is not None:
         return owner == me
-    # owner 为 None 表示归管理员的无主项目：仅管理员本人（pushed_by 为本人或未记录）匹配
     if acc.get("role") != "admin":
         return False
     pushed_by = rec.get("pushed_by")
@@ -3617,90 +3818,118 @@ def _belongs_to_user(rec: dict, acc: dict) -> bool:
 
 
 def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str] | None = None) -> dict:
-    """增量保存指定登录用户的个人 Colab 状态（走主备租约，存 ephemeral/users/<user>.json）。
-
-    当本次同步携带 active == 1 且正数 rate > 0，且当前用户所属项目下恰好仅有 1 台在线（未释放、未超时）
-    临时主机且其 cu_rate 为 None 时，自动将该实测 rate 回填为该实例的 cu_rate（不覆盖已有显式 cu_rate）。
-    本次同步带 active 时顺带记 active_at（这次观测的时刻）与 over_since / over_project（#676）：活跃数多于在线数且还没记就记下这次时刻与挂靠项目，
-    不多了清空；ephemeral_unmonitored 据此判“连续两次”。wake：要立刻重采的项目（回填了 cu_rate 的、偏高挂靠的），调用方唤醒。
-    返回值附带只读字段 online_count（当前用户在线临时主机数，不落盘）。
-    """
+    """增量保存指定登录用户的 Colab 池账本与状态（写事务内按字段合并，单调余额基准共享 FIFO 与整数守恒拆账，#1169）。"""
     LS.need("保存个人 Colab 状态")
     t = time.time() if t is None else float(t)
     if not isinstance(body, dict):
         raise EphemeralError(400, "请求体须为 JSON 对象")
-    p = _user_colab_file(user)
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        raise EphemeralError(400, f"用户名 {user!r} 不合法")
+    from . import colabpool as CLP
 
     with _locked():
         cur = _read_colab_file(user)
-        prev_rate = cur.get("rate")
+        patch: dict[str, Any] = {}
         usage_touched = False
         if "balance" in body:
             v = _num(body["balance"], "balance", lo=0.0, hi=1_000_000.0)
-            cur["balance"] = round(v, 2) if v is not None else None
+            patch["balance"] = round(v, 2) if v is not None else None
             if v is not None:
                 usage_touched = True
         if "rate" in body:
             v = _num(body["rate"], "rate", lo=0.0, hi=10_000.0)
-            cur["rate"] = round(v, 2) if v is not None else None
+            patch["rate"] = round(v, 2) if v is not None else None
             if v is not None:
                 usage_touched = True
         if "active" in body:
             v = body["active"]
             if v is None:
-                cur["active"] = None
+                patch["active"] = None
             elif isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 100:
                 raise EphemeralError(400, "active 须为 0–100 的整数或 null")
             else:
-                cur["active"] = v
+                patch["active"] = v
                 usage_touched = True
         if "expire_at" in body:
-            cur["expire_at"] = _norm_expire_at(body["expire_at"])
+            patch["expire_at"] = _norm_expire_at(body["expire_at"])
         if "subscription" in body:
-            cur["subscription"] = _norm_subscription(body["subscription"])
-        if "drive" in body:                       # Drive 额度与脱敏占用分布（rclone，#700、#712）：自带时刻，不动 updated
+            patch["subscription"] = _norm_subscription(body["subscription"])
+        if "drive" in body:                       # Drive 额度与脱敏占用分布（rclone，#700、#712）：自带时刻，不动 balance_updated
             prev_dr = cur.get("drive")
-            dr = _norm_drive(body["drive"], at=t, prev=prev_dr)
+            raw_dr = body["drive"]
+            dr = _norm_drive(raw_dr, at=t, prev=prev_dr)
             if dr is not None:
                 same_remote = isinstance(prev_dr, dict) and prev_dr.get("remote") == dr.get("remote")
                 prev_hist = _norm_drive_history(cast(dict, prev_dr).get("history")) if same_remote else []
                 dr["history"] = _append_drive_history(prev_hist, dr, t)
-            cur["drive"] = dr
+                ps_cand = raw_dr.get("pool_summary") if isinstance(raw_dr, dict) else None
+                if ps_cand is None and isinstance(dr.get("scan"), dict):
+                    ps_cand = dr["scan"].get("pool_summary")
+                if ps_cand is not None:
+                    patch["drive_summary"] = ps_cand
+            patch["drive"] = dr
+        if "drive_summary" in body:
+            patch["drive_summary"] = body["drive_summary"]
         if "updated" in body:
             v = _num(body["updated"], "updated", lo=0.0)
-            cur["updated"] = round(min(v, t + 60.0), 3) if v is not None else None
+            patch["updated"] = round(min(v, t + 60.0), 3) if v is not None else None
         elif usage_touched:
-            cur["updated"] = round(t, 3)
-        if "balance" in body and cur["balance"] is not None:    # CU 批次账（#700）：每次带余额的同步记一笔
-            cur["ledger"] = _ledger_apply(cur.get("ledger"), cur["balance"], cur["rate"], prev_rate, cur["updated"] or round(t, 3))
+            patch["updated"] = round(t, 3)
 
         from . import users as U
         acc = U.account(user)
+        lease_map = CLP.active_pool_hosts_map()
         mine_online: list[dict] = []
+        mine_all: list[dict] = []
+        recs: list[dict] = []
         if acc is not None:
             recs = _expire_unlocked(t)
-            mine_online = _user_online(acc, recs)
+            mine_all = [r for r in recs if _belongs_to_user(r, acc, lease_map=lease_map)]
+            mine_online = [r for r in mine_all if r.get("state") == "online"]
         if "active" in body:
-            seen = cur["updated"] or round(t, 3)
-            cur["active_at"] = seen
+            seen = patch.get("updated") or cur.get("updated") or round(t, 3)
+            patch["active_at"] = seen
             prev_home = cur.get("over_project")
-            if acc is not None and cur["active"] is not None and cur["active"] > len(mine_online):
+            act_val = patch["active"]
+            if acc is not None and act_val is not None and act_val > len(mine_online):
                 if cur.get("over_since") is None or prev_home not in _own_projects(acc):
-                    cur["over_since"] = cur.get("over_since") or seen
-                    # 两处都以 acc 非空为前提，其间未重新赋值，recs 已在上面加载。
-                    cur["over_project"] = _home_project(acc, recs)  # pyright: ignore[reportPossiblyUnboundVariable, reportUnboundVariable]
+                    patch["over_since"] = cur.get("over_since") or seen
+                    patch["over_project"] = _home_project(acc, recs)
             else:
-                cur["over_since"] = cur["over_project"] = None
+                patch["over_since"] = None
+                patch["over_project"] = None
             if wake is not None:
-                wake.extend(x for x in {prev_home, cur["over_project"]} if x)
+                wake.extend(x for x in {prev_home, patch.get("over_project", prev_home)} if x)
 
-        p.parent.mkdir(parents=True, exist_ok=True)
-        save_json(p, cur)
+        def _fifo_in_tx(
+            merged_ps: dict[str, Any],
+            _old_bal: float | None,
+            new_bal: float,
+            _old_t: float | None,
+            old_rate: float | None,
+            sample_t: float,
+        ) -> None:
+            merged_ps["ledger"] = _ledger_apply(
+                merged_ps.get("ledger"), new_bal, merged_ps.get("rate"), old_rate, sample_t,
+            )
+
+        try:
+            saved_ps = CLP.save_provider_state(
+                user, {}, patch=patch,
+                explicit_updated=("updated" in body),
+                active_recs=mine_all,
+                fifo_fn=_fifo_in_tx if ("balance" in patch and patch["balance"] is not None) else None,
+                t=t,
+            )
+        except CLP.ColabPoolError as e:
+            raise EphemeralError(e.code, e.msg) from e
 
         if acc is not None:
-            if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
+            eff_act = saved_ps.get("active")
+            eff_rate = saved_ps.get("rate")
+            if "active" in body and "rate" in body and eff_act == 1 and eff_rate is not None and eff_rate > 0:
                 if len(mine_online) == 1 and mine_online[0].get("cu_rate") is None:
-                    rec: dict[str, Any] = dict(mine_online[0], cu_rate=cur["rate"])
+                    rec: dict[str, Any] = dict(mine_online[0], cu_rate=eff_rate)
                     save_json(_file(rec["host_id"]), rec)
                     if wake is not None and rec.get("project"):
                         wake.append(rec["project"])
@@ -3710,16 +3939,12 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
 
 
 def remove_user_colab(user: str) -> None:
-    """删除账号时清理其个人 Colab 状态文件。"""
+    """删除账号时同步清理其 Colab 池、成员授权与旧版个人 Colab 状态文件。
+    不得持非重入 _LOCK 调用 remove_user_memberships（其内部会回调 request_stop_for_attempt 取 _LOCK，P1-1）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return
-    with _locked():
-        p = _user_colab_file(user)
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
+    from . import colabpool as CLP
+    CLP.remove_user_memberships(user)
 
 
 def owner_project(hid: str) -> str | None:
@@ -3730,6 +3955,28 @@ def owner_project(hid: str) -> str | None:
     if isinstance(rec, dict) and isinstance(rec.get("project"), str):
         return rec["project"]
     return None
+
+
+def _mark_stop_unlocked(rec: dict, *, hid: str, who: str, t: float) -> tuple[dict, bool]:
+    """在已持 _LOCK 内原子写入 want_stop 并唤醒 Agent 通道（request_stop 与 request_stop_for_attempt 共用，P1-3）。"""
+    if not rec.get("want_stop"):
+        rec = dict(rec)
+        rec["want_stop"] = True
+        rec["stop_by"] = who
+        rec["stop_at"] = round(t, 3)
+        save_json(_file(hid), rec)
+        log_events([{
+            "kind": "stop",
+            "host": hid,
+            "project": rec["project"],
+            "who": who,
+            "msg": f"{who} 下发临时主机 {rec.get('label') or hid} 远程停止指令（{'即时唤醒客户端通道' if _is_agent_rec(rec) else '30 秒内生效'}）",
+        }], t)
+    is_ag = _is_agent_rec(rec)
+    if is_ag:
+        from . import agent as AG
+        AG.signal_ephemeral_stop(hid)
+    return rec, is_ag
 
 
 def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
@@ -3746,24 +3993,7 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
         if rec.get("state") != "online":
             st_s = "已释放" if rec.get("released") else "已离线"
             raise EphemeralError(409, f"临时主机 {hid} 当前{st_s}，无需停止")
-        already = bool(rec.get("want_stop"))
-        if not already:
-            rec = dict(rec)
-            rec["want_stop"] = True
-            rec["stop_by"] = who
-            rec["stop_at"] = round(t, 3)
-            save_json(_file(hid), rec)
-            log_events([{
-                "kind": "stop",
-                "host": hid,
-                "project": rec["project"],
-                "who": who,
-                "msg": f"{who} 下发临时主机 {rec.get('label') or hid} 远程停止指令（{'即时唤醒客户端通道' if _is_agent_rec(rec) else '30 秒内生效'}）",
-            }], t)
-        is_ag = _is_agent_rec(rec)
-        if is_ag:
-            from . import agent as AG
-            AG.signal_ephemeral_stop(hid)
+        rec, is_ag = _mark_stop_unlocked(rec, hid=hid, who=who, t=t)
     return {
         "ok": True,
         "host_id": hid,
@@ -3777,6 +4007,58 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
             else "已下发停止指令，将在 30 秒内触发优雅终止并尝试释放实例"
         ),
     }
+
+
+def request_stop_for_attempt(
+    hid: str,
+    *,
+    instance_id: str | None = None,
+    attempt_id: str | None = None,
+    who: str,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """在同一 _LOCK 临界区内按 (host_id, instance_id, attempt_id) 原子核对并写入停止指令（P1-3/P1-06）：
+    - 实例不存在或 instance_id/attempt_id 不匹配时返回明确 error（杜绝锁释放间隙换实例误停）；
+    - 实例已确认释放下线时返回 confirmed=True；
+    - 实例在线时在同锁内原子写入 want_stop=True 并返回 confirmed=False, sent=True。"""
+    LS.need("远程停止 Colab 池实例")
+    from .util import now as _now
+    t = _now() if t is None else float(t)
+    if not isinstance(hid, str) or not HOST_ID_RE.fullmatch(hid):
+        return {"confirmed": False, "sent": False, "error": f"临时主机标识 {hid!r} 不合法"}
+    with _locked():
+        recs = _expire_unlocked(t)
+        rec = next((r for r in recs if r["host_id"] == hid), None)
+        if rec is None:
+            return {"confirmed": False, "sent": False, "error": f"找不到临时主机 {hid}（无法确认已停机）"}
+        rec_iid = str(rec.get("instance_id") or "")
+        if instance_id and rec_iid and rec_iid != str(instance_id):
+            return {
+                "confirmed": False, "sent": False,
+                "error": f"实例编号不匹配（当前 {rec_iid} != 目标 {instance_id}），已拒绝误停新实例",
+            }
+        rec_aid = str(rec.get("attempt_id") or "")
+        if attempt_id and rec_aid and rec_aid != str(attempt_id):
+            return {
+                "confirmed": False, "sent": False,
+                "error": f"执行尝试编号不匹配（当前 {rec_aid} != 目标 {attempt_id}）",
+            }
+        # 必须具备明确的 instance_id 或 attempt_id 正向匹配证据，身份信息不足时一律拒绝停机防误杀新复用实例（终审 P1-2）
+        inst_matched = bool(instance_id and rec_iid and rec_iid == str(instance_id))
+        att_matched = bool(attempt_id and rec_aid and rec_aid == str(attempt_id))
+        if not (inst_matched or att_matched):
+            return {
+                "confirmed": False, "sent": False,
+                "error": f"缺少匹配的实例编号或执行尝试编号（无法核实 {hid} 仍为目标执行），已拒绝停机防误杀",
+            }
+        if rec.get("state") == "down" and rec.get("released"):
+            return {"confirmed": True, "sent": False}
+        if rec.get("state") == "releasing":
+            return {"confirmed": False, "sent": True}
+        if rec.get("state") != "online":
+            return {"confirmed": False, "sent": False, "error": f"临时主机 {hid} 当前状态为 {rec.get('state')}，未确认释放"}
+        _mark_stop_unlocked(rec, hid=hid, who=who, t=t)
+        return {"confirmed": False, "sent": True}
 
 
 def cleanup(

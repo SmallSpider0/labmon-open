@@ -681,7 +681,7 @@ def _add_util(uh: dict, host: str | None, util: list[float | None] | None, t: fl
         _add_hourly(uh, host, sum(u) / len(u), t)
 
 
-def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None, *, t: float | None = None) -> dict:
+def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None, *, t: float | None = None, ephs: list[dict] | None = None) -> dict:
     """项目快照。probes：各主机的 (探针结果, 错误)；lan：lan.gather 给的内网状态，不在内网时远程主机这轮没探（沿用上次的数据，不计连不上）；
     glob_snap：工作台的全局快照（collect 读好的，不给就读一次）。
     步骤：主机（_hosts）→ 采样历史（_history）→ 队列到车道与任务（_lanes）→ 计划项（_groups）→ 主机级告警（_host_alerts）→ 暂时没实验（_no_work）。
@@ -702,7 +702,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows)
     _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
-    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap)
+    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap, ephs=ephs)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
     _prune_dead_reg_lanes(cfg, probes, sd, t)
@@ -1353,7 +1353,7 @@ def _history(cfg: dict, snap: dict, state: dict, hist: list[dict], hist_path: Pa
         snap.pop("history_step", None)
 
 
-def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None) -> tuple[dict, float]:
+def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None, *, ephs: list[dict] | None = None) -> tuple[dict, float]:
     """队列 → 车道与任务（每条队列一次 _lane），然后收拾状态（只为运行中的任务留进度采样、挂起记录留 3 天、见过分段的留 200 个）、
     全部完成的预计时刻、失败尝试。返回各计划项同类任务的 实际/估时（_groups 写进计划项）与收起的车道里最晚的一次活动（_no_work 用）。"""
     try:
@@ -1382,6 +1382,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _project_colab_pool_lanes(cfg, snap, work, t, ephs=ephs)
     _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
@@ -1419,6 +1420,43 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
         keep_cls = sorted(work["prog_hist"], key=lambda c: max((r.get("t", 0) for r in work["prog_hist"][c] or ()), default=0))[-200:]
         state["prog_hist"] = {c: work["prog_hist"][c] for c in keep_cls}
     return work["ratios"], quiet
+
+
+def _project_colab_pool_lanes(cfg: dict, snap: dict, work: dict, t: float, *, ephs: list[dict] | None = None) -> None:
+    """将项目主人当前有权访问的 Colab 池原生 SQLite 队列投影为统一项目车道与任务，
+    并按 (host_id, job_name, attempt_id) 精准抑制物化单任务重复展示，保留同机空转租约与其他正常车道（#1169/P2-02）。"""
+    from . import colabpool as CLP
+    from . import users as U
+
+    pid = str(cfg.get("id") or "")
+    if not pid:
+        return
+    owner = U.owner_of(pid)
+    # 复用单次采集的 ephs 或只读缓存，绝不二次调 EP.project_hosts() 推进状态（P2-09）
+    eph_recs = list(ephs) if ephs is not None else [r for r in EP._load_all_cached() if r.get("project") == pid]
+    pool_hosts, cp_lanes, cp_jobs, mat_targets = CLP.project_lanes_and_jobs(
+        pid,
+        owner=owner,
+        groups=list(cfg.get("groups") or []),
+        auto_groups=bool(cfg.get("auto_groups")),
+        eph_recs=eph_recs,
+        t=t,
+    )
+    if mat_targets:
+        CLP.strip_materialized_lanes(snap, mat_targets, eph_recs=eph_recs, running_keys=work["running"])
+    if not cp_lanes:
+        return
+    existing_hids = {h["id"] for h in snap["hosts"]}
+    for ph in pool_hosts:
+        if ph["id"] not in existing_hids:
+            snap["hosts"].append(ph)
+            existing_hids.add(ph["id"])
+        work["hcfg"].setdefault(ph["id"], ph)
+    snap["lanes"].extend(cp_lanes)
+    snap["jobs"].extend(cp_jobs)
+    for j in cp_jobs:
+        if j["status"] == "running":
+            work["running"].add(f"{j['lane']}/{j['id']}")
 
 
 def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dict | None = None) -> None:
@@ -2448,7 +2486,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
                 ram_fits.setdefault((by, cls), []).append((r, rf, where, h_label))
 
     for hd in snap["hosts"]:
-        if not hd["ok"]:
+        if not hd["ok"] or hd.get("pool"):
             continue
         hcaps = caps_of_entry(hd)
         tight_idle = supports(hcaps, "gpu_idle_tight")[0]
@@ -3089,7 +3127,10 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
-    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(caps_of_entry(h).source == "ephemeral" and h.get("ok") for h in snap["hosts"]) else None
+    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(
+        (caps_of_entry(h).source == "ephemeral" and h.get("ok")) or h.get("colab_pool")
+        for h in snap["hosts"]
+    ) else None
     if cb and (cb["short"] or cb["low"]):
         kinds = [k for k in ("short", "low") if cb[k]]
         # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
@@ -4418,8 +4459,13 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                 })
                 ehs.append(eph_cfg)
             else:
-                ehs.append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
-                            "mounts": [], "checks": [], "shared": [], "worker_home": ""})
+                push_h: dict[str, Any] = {
+                    "id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
+                    "mounts": [], "checks": [], "shared": [], "worker_home": "",
+                }
+                if rec.get("colab_pool"):
+                    push_h["colab_pool"] = rec["colab_pool"]
+                ehs.append(push_h)
                 eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
                             "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
                             "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
@@ -4437,7 +4483,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
     probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if caps_by_id[h["id"]].link == "push"})
-    snap = build(cfg, probes, out_dir, lan, glob_snap)
+    snap = build(cfg, probes, out_dir, lan, glob_snap, ephs=ephs)
     if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留出站 Agent 与推模式临时主机的新鲜告警（#213、#402、#715）
         remote_ids = {hid for hid, c in caps_by_id.items() if c.link in ("agent", "push")}
         ssh_ids = {hid for hid, c in caps_by_id.items() if c.link == "ssh"}

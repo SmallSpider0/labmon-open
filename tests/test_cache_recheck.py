@@ -95,7 +95,10 @@ class TestOverviewCacheRecheck(SmallTest):
                     ("users", lambda: fixtures.add_account("bob", "user", "test", t=1700000002, person="Bob")),
                     ("proj_file", lambda: PJ._file().write_text(f'{{"t":{time.time()}}}\n', encoding="utf-8")),
                     ("proj_reg", lambda: (PJ.root() / "p_new").mkdir(parents=True, exist_ok=True)),
-                    ("colab", lambda: (EP._user_colab_file("boss").parent.mkdir(parents=True, exist_ok=True), EP._user_colab_file("boss").write_text('{"cu":12.5}', encoding="utf-8"))),
+                    ("colab", lambda: (
+                        __import__("labmon.colabpool", fromlist=["_legacy_user_file"])._legacy_user_file("boss").parent.mkdir(parents=True, exist_ok=True),
+                        __import__("labmon.colabpool", fromlist=["_legacy_user_file"])._legacy_user_file("boss").write_text('{"cu":12.5}', encoding="utf-8"),
+                    )),
                     ("lease", lambda: LS._file().write_text(f'{{"t":{time.time()}}}\n', encoding="utf-8")),
                     ("owners", lambda: (DK._f("owners.json").parent.mkdir(parents=True, exist_ok=True), DK._f("owners.json").write_text('{"owners":{"dir1":"boss"}}', encoding="utf-8"))),
                 )

@@ -229,6 +229,9 @@ function csStaticOpts() {
 function csPoolOpts() {
   return (D.pool?.pools || []).filter(pl => !LIVE || canUseHost(pl.host_id || `pool:${pl.id}`));
 }
+function csColabPoolOpts() {
+  return (D.colab_pools || []).filter(cp => cp && typeof cp.pool_id === "string");
+}
 function csBorrowed(p) {
   const ids = new Set(p.compute?.borrowed_hosts || []);
   const out = [];
@@ -247,8 +250,8 @@ function projComputeSec(p) {
   const write = canWrite(p.id), dis = write ? "" : " disabled";
   const E = csCur(p), b = csBase(p);
   const mode = E ? E.mode : b.mode, sel = E ? E.sel : b.sel, dirty = csDirty(E);
-  const statics = csStaticOpts(), pools = csPoolOpts(), borrowed = csBorrowed(p), ephs = csEphemerals(p);
-  const knownKeys = new Set([...statics.map(h => h.id), ...pools.map(pl => `pool:${pl.id}`)]);
+  const statics = csStaticOpts(), pools = csPoolOpts(), colabPools = csColabPoolOpts(), borrowed = csBorrowed(p), ephs = csEphemerals(p);
+  const knownKeys = new Set([...statics.map(h => h.id), ...pools.map(pl => `pool:${pl.id}`), ...colabPools.map(cp => cp.pool_id)]);
   const regHosts = new Set((D.regs || []).filter(x => (x.queues || []).some(q => q.project === p.id)).map(x => x.host));
   const stale = mode === "pick" ? [...sel].filter(k => !knownKeys.has(k)) : [];
   const badge = mode === "all" ? `<span class="badge b-ok">不限</span>`
@@ -262,7 +265,7 @@ function projComputeSec(p) {
     : "";
   let pickHtml = "";
   if (mode === "all") {
-    const sum = [statics.length ? `自用/外部主机 ${statics.length} 台` : "", pools.length ? `共有算力池 ${pools.length} 个` : ""].filter(Boolean).join(" · ") || "当前账号暂无可用静态主机或算力池";
+    const sum = [statics.length ? `自用/外部主机 ${statics.length} 台` : "", pools.length ? `共有算力池 ${pools.length} 个` : "", colabPools.length ? `Colab 池 ${colabPools.length} 个` : ""].filter(Boolean).join(" · ") || "当前账号暂无可用静态主机或算力池";
     pickHtml = `<div class="sm mut">当前继承账号全部可用算力：${esc(sum)}。</div>`;
   } else {
     const hostRows = statics.map(h => {
@@ -280,9 +283,17 @@ function projComputeSec(p) {
       return `<label class="cs-item${write ? "" : " ro"}" ${tip("按逻辑池引用，自动跟随池内扩缩容、换机与 drain")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(pl.label || pl.id)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
     }).join("");
+    const colabPoolRows = colabPools.map(cp => {
+      const ref = cp.pool_id, ck = sel.has(ref);
+      const modeTag = cp.shared ? `<span class="badge b-acc">共享 ${cp.members?.length || 1} 人</span>` : `<span class="badge b-mute">个人池</span>`;
+      const info = `并发上限 ${cp.max_concurrent || 1} · 排队 ${cp.job_counts?.queued || 0}`;
+      return `<label class="cs-item${write ? "" : " ro"}" ${tip("私有或互信共享的 Colab 池，不计入组内公用份额")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+        + `<b>${esc(cp.label || ref)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
+    }).join("");
     pickHtml = (statics.length ? `<div class="cs-grp"><div class="cs-glbl">自用与外部主机</div>${hostRows}</div>` : "")
       + (pools.length ? `<div class="cs-grp"><div class="cs-glbl">共有算力池（动态展开）</div>${poolRows}</div>` : "")
-      + (!statics.length && !pools.length ? `<div class="sm mut">当前没有可勾选的自用/外部主机或共有算力池。</div>` : "");
+      + (colabPools.length ? `<div class="cs-grp"><div class="cs-glbl">Colab 池（个人 / 互信共享）</div>${colabPoolRows}</div>` : "")
+      + (!statics.length && !pools.length && !colabPools.length ? `<div class="sm mut">当前没有可勾选的自用/外部主机或算力池。</div>` : "");
     if (stale.length) {
       pickHtml += `<div class="cs-stale"><span>已自动忽略失效项（已归还主机或已移除算力池）：${stale.map(x => `<code>${esc(x)}</code>`).join("、")}</span>`
         + (write ? `<button class="btn mini-btn" data-cs="clear-stale" ${da}${E?.busy ? " disabled" : ""}>清理失效项</button>` : "") + `</div>`;
@@ -339,7 +350,7 @@ async function csAct(act, pid) {
     return render(false);
   }
   if (act === "clear-stale") {
-    const known = new Set([...csStaticOpts().map(h => h.id), ...csPoolOpts().map(pl => `pool:${pl.id}`)]);
+    const known = new Set([...csStaticOpts().map(h => h.id), ...csPoolOpts().map(pl => `pool:${pl.id}`), ...csColabPoolOpts().map(cp => cp.pool_id)]);
     for (const k of [...E.sel]) if (!known.has(k)) E.sel.delete(k);
     return render(false);
   }

@@ -1146,6 +1146,10 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
             raise Denied(409, "不能删自己的账号")
         if d["users"][k].get("role") == "admin" and _admins(d) == [k]:
             raise Denied(409, f"{k} 是最后一个管理员，删不掉：先把别人设为管理员")
+        from . import colabpool as CLP
+        blk = CLP.user_delete_block_reason(k)
+        if blk:
+            raise Denied(409, blk)
         try:
             auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
         except ConfigError:
@@ -1347,6 +1351,9 @@ def may_host(who: Ident, hid: str) -> bool:
     - 域入口 domain（#671 B4）不是一台主机：谁能往里登记、改清单按项目判（need_project、项目可用算力里有共享盘上的主机：pool.domain_home），这里放行。"""
     if hid == DOMAIN:
         return True
+    from . import colabpool as CLP
+    if CLP.is_colab_pool_entry(str(hid)):
+        return CLP.is_member(str(hid), who)
     if who.role == "admin":
         if is_entry(str(hid)):
             return True
@@ -2093,7 +2100,7 @@ _STATUS_KEYS = frozenset({
 
 # 结束记录不再是在线主机，只给所属项目看规格、终态和任务记录。
 _ENDED_KEYS = frozenset({
-    "id", "label", "project", "ephemeral", "transport", "mode", "spec", "accel", "instance_id", "started_at",
+    "id", "label", "project", "ephemeral", "colab_pool", "transport", "mode", "spec", "accel", "instance_id", "started_at",
     "down_at", "released", "releasing", "release_reason", "error", "lost_jobs", "cu_rate", "done", "caps", "tags", "unsupported",
 })
 
@@ -2980,22 +2987,50 @@ def _self_fleet(fl: dict | None, person: str | None, snap: dict, acc: Access) ->
             "unknown": unknown, "interval": fl.get("interval"), "share": fl.get("share"), "names": fl.get("names")}
 
 
-def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None, my_pools: set[str] | None = None) -> dict:
-    """先清除旧车道与算力摘要中的隐藏主机，再按成员权限裁剪池与静态主机。"""
+def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
+                        my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None) -> dict:
+    """先清除旧车道与算力摘要中的隐藏主机与未授权 Colab 池，再按成员权限裁剪池与静态主机（P1-9）。"""
+    from . import colabpool as CLP
     blocked = acc.hidden if acc is not None else hidden
-    if blocked:
+    mcp = my_colab_pools
+
+    def _cp_ok(val: object) -> bool:
+        if mcp is None or not isinstance(val, str) or not val or not CLP.is_colab_pool_entry(val):
+            return True
+        try:
+            cp, _jobs = CLP.split_colab_target(val)
+        except CLP.ColabPoolError:
+            return False
+        return cp in mcp
+
+    if blocked or mcp is not None:
         p = dict(p)
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
-                p[key] = [ln for ln in p[key] if not isinstance(ln, dict) or str(ln.get("host")) not in blocked]
+                p[key] = [
+                    ln for ln in p[key]
+                    if not isinstance(ln, dict) or (
+                        (not blocked or str(ln.get("host")) not in blocked)
+                        and _cp_ok(ln.get("host"))
+                        and _cp_ok(ln.get("shared"))
+                        and _cp_ok(ln.get("id"))
+                    )
+                ]
     c = p.get("compute")
     if not isinstance(c, dict):
         return p
-    if blocked:
+    if blocked or mcp is not None:
         c = dict(c)
-        for k in ("static_hosts", "pool_hosts", "borrowed_hosts", "hosts", "configured", "stale"):
-            if isinstance(c.get(k), list):
-                c[k] = [x for x in c[k] if str(x) not in blocked]
+        if blocked:
+            for k in ("static_hosts", "pool_hosts", "borrowed_hosts", "hosts", "configured", "stale"):
+                if isinstance(c.get(k), list):
+                    c[k] = [x for x in c[k] if str(x) not in blocked]
+        if mcp is not None:
+            if isinstance(c.get("colab_pools"), list):
+                c["colab_pools"] = [x for x in c["colab_pools"] if _cp_ok(str(x))]
+            for k in ("configured", "stale", "effective"):
+                if isinstance(c.get(k), list):
+                    c[k] = [x for x in c[k] if _cp_ok(str(x))]
     if acc is None:
         return {**p, "compute": c}
     mp = my_pools or set()
@@ -3006,7 +3041,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     nc["borrowed_hosts"] = [x for x in c.get("borrowed_hosts") or [] if str(x) in acc.hosts]
     nc["hosts"] = [x for x in c.get("hosts") or [] if str(x) in acc.hosts]
     if isinstance(c.get("configured"), list):
-        keep = set(nc["static_hosts"]) | {f"pool:{x}" for x in nc["pools"]} | set(nc["pools"]) | set(c.get("stale") or [])
+        keep = set(nc["static_hosts"]) | {f"pool:{x}" for x in nc["pools"]} | set(nc["pools"]) | set(nc.get("colab_pools") or []) | set(nc.get("stale") or [])
         if len(mp) == 1 and nc["pools"]:
             keep.add("pool")
         nc["configured"] = [x for x in c["configured"] if str(x) in keep]
@@ -3657,7 +3692,8 @@ def _ended_view(snap: dict, projects) -> list[dict]:
             if isinstance(e, dict) and e.get("project") in projects]
 
 
-def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bool, pool_module) -> dict:
+def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bool, pool_module,
+                colab_pools: list[dict] | None = None, my_colab_pools: set[str] | None = None) -> dict:
     """按管理员的项目范围和各主机的明细权限投影全局快照。"""
     adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
@@ -3669,6 +3705,8 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         out["avatars"] = av_map
     if my_colab is not None:
         out["my_colab"] = my_colab
+    if colab_pools:
+        out["colab_pools"] = colab_pools
     out["hosts"] = [
         _clean_host(h, adm_projs, admin=True, lite=lite,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
@@ -3677,7 +3715,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
     if isinstance(snap.get("projects"), list):
-        out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools) for p in snap["projects"]
                            if isinstance(p, dict) and p.get("id") in adm_projs]
     if isinstance(snap.get("archived"), list):
         out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
@@ -3758,13 +3796,19 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
       共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
     if not snap:
         return snap
+    from . import colabpool as CLP
     from . import ephemeral as EP
     from . import pool as PO
     my_colab = EP.colab_view(who.name)
+    my_colab_pools = CLP.user_pool_ids(who)
+    colab_pools = CLP.overview_pools_for_user(who)
     av_map = avatars_map(who)
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     if who.role == "admin":
-        return _view_admin(who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO)
+        return _view_admin(
+            who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO,
+            colab_pools=colab_pools, my_colab_pools=my_colab_pools,
+        )
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -3780,7 +3824,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
-    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
+    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
@@ -3806,6 +3850,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["avatars"] = av_map
     if my_colab is not None:
         out["my_colab"] = my_colab
+    if colab_pools:
+        out["colab_pools"] = colab_pools
     return out
 
 

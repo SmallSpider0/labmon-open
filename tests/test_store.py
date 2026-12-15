@@ -214,7 +214,12 @@ class SchemaUpgradeTest(MediumTest):
 
     def test_v1_reader_keeps_all_audits_after_code_rollback(self):
         _create_v1(self.path)
-        schema = "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name NOT IN ('host_cursors', 'project_totals', 'project_host_totals', 'usage') ORDER BY name"
+        schema = (
+            "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name NOT IN ("
+            "'host_cursors', 'project_totals', 'project_host_totals', 'usage', "
+            "'colab_pools', 'colab_pool_members', 'colab_queues', 'colab_jobs', "
+            "'colab_attempts', 'colab_leases', 'colab_cu_ledger') ORDER BY name"
+        )
         with closing(sqlite3.connect(self.path)) as c:
             before = c.execute(schema).fetchall()
         events = [{"t": 10 + i, "kind": "config", "hosts": ["h1", "h2"], "msg": f"审计{i}"} for i in range(20)]

@@ -323,6 +323,7 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
     2. 共有算力池层：按逻辑引用 pool:<id> 实时展开 config.pools() 并校验 pool.member，自动跟随扩缩容、换机与 drain；
     3. 临时借用层（不写入 compute）：由 borrow_for 实时动态派生（借给本项目或未限定项目且借用人有权），借入即现、归还即消。
     返回 {project, restricted, configured, hosts(set), static_hosts, pools, pool_host_ids(set), pool_hosts, borrowed_hosts, stale}。"""
+    from . import colabpool as CLP
     from . import pool as PO
     configured = compute(pid)
     restricted = configured is not None
@@ -340,11 +341,22 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
 
     static_hosts: list[str] = []
     matched_pools: list[str] = []
+    colab_pools: list[str] = []
     stale: list[str] = []
 
     if restricted:
         for item in configured:
-            if _is_pool_ref(item):
+            if CLP.is_colab_pool_entry(item):
+                if CLP.is_colab_pool_id(item):
+                    cpid = CLP.canonical_pool_id(item)
+                    if actor is None or CLP.is_member(cpid, actor):
+                        if cpid not in colab_pools:
+                            colab_pools.append(cpid)
+                    else:
+                        stale.append(item)
+                else:
+                    stale.append(item)
+            elif _is_pool_ref(item):
                 try:
                     pcfg = resolve_pool(item, pm, who=actor)
                 except ConfigError:
@@ -368,6 +380,8 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
         for pool_id in pm:
             if _actor_can_pool(pool_id, actor, pm):
                 matched_pools.append(pool_id)
+        if actor is not None:
+            colab_pools = sorted(CLP.user_pool_ids(actor))
 
     pool_hosts: list[str] = []
     for pool_id in matched_pools:
@@ -376,7 +390,11 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
             h = act_by_id.get(hid_s)
             if h is not None and not is_other_private_host(h, actor) and hid_s not in pool_hosts:
                 pool_hosts.append(hid_s)
-    pool_host_ids = {pool_host_id(pool_id) for pool_id in matched_pools} | {f"{POOL_PREFIX}{pool_id}" for pool_id in matched_pools}
+    pool_host_ids = (
+        {pool_host_id(pool_id) for pool_id in matched_pools}
+        | {f"{POOL_PREFIX}{pool_id}" for pool_id in matched_pools}
+        | set(colab_pools)
+    )
     if matched_pools:
         try:
             rp = resolve_pool(POOL, pm, who=actor)
@@ -404,6 +422,7 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
         "hosts": all_hosts_set,
         "static_hosts": static_hosts,
         "pools": matched_pools,
+        "colab_pools": colab_pools,
         "pool_host_ids": pool_host_ids,
         "pool_hosts": pool_hosts,
         "borrowed_hosts": borrowed_hosts,
@@ -413,25 +432,32 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
 
 def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """供全局快照 projects[].compute 与接口 JSON 返回的序列化视图（唯一口径，复用 compute_scope）。
-    当传入普通用户 who 时，configured 仅保留其有权或已失效的项，绝不暴露管理员私有主机 ID。"""
+    当传入 who 时，configured 仅保留其有权或已失效的项，绝不暴露他人私有主机与未授权 Colab 池 ID。"""
+    from . import colabpool as CLP
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pool_map)
     cfg = sc["configured"]
     if cfg is not None and who is not None:
         keep_static = set(sc["static_hosts"])
         keep_pools = {f"{POOL_PREFIX}{x}" for x in sc["pools"]} | {pool_host_id(x) for x in sc["pools"]}
-        keep_stale = set(sc["stale"])
+        keep_colab = set(sc["colab_pools"])
+        keep_stale = {x for x in sc["stale"] if not CLP.is_colab_pool_entry(x)}
         if who.role != "admin":
-            cfg = [x for x in cfg if x in keep_static or x in keep_pools or x in keep_stale]
+            cfg = [x for x in cfg if x in keep_static or x in keep_pools or x in keep_colab or x in keep_stale]
         else:
-            # 管理员视角同样隐藏他人个人私有主机（#236/#479）
+            # 管理员视角同样隐藏他人个人私有主机与非成员 Colab 池（#236/#479/#1169）
             hs = active_hosts() if hosts is None else hosts
             other_priv = {str(h["id"]) for h in hs if is_other_private_host(h, who)}
-            cfg = [x for x in cfg if x not in other_priv]
+            my_cp = CLP.user_pool_ids(who)
+            cfg = [
+                x for x in cfg
+                if x not in other_priv and (not CLP.is_colab_pool_entry(x) or (CLP.is_colab_pool_id(x) and CLP.canonical_pool_id(x) in my_cp))
+            ]
     return {
         "restricted": sc["restricted"],
         "configured": cfg,
         "static_hosts": sc["static_hosts"],
         "pools": sc["pools"],
+        "colab_pools": sc["colab_pools"],
         "pool_hosts": sc["pool_hosts"],
         "borrowed_hosts": sc["borrowed_hosts"],
         "hosts": sorted(sc["hosts"]),
@@ -464,9 +490,27 @@ def check_compute_target(pid: str, target: str, *, who: Actor | None = None, hos
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pm)
 
     def _allowed_desc() -> str:
-        items = list(sc["static_hosts"]) + [f"{POOL_PREFIX}{x}" for x in sc["pools"]] + [f"{x}（借用）" for x in sc["borrowed_hosts"]]
+        items = (
+            list(sc["static_hosts"])
+            + [f"{POOL_PREFIX}{x}" for x in sc["pools"]]
+            + list(sc["colab_pools"])
+            + [f"{x}（借用）" for x in sc["borrowed_hosts"]]
+        )
         return "、".join(items) if items else "暂未勾选任何主机或算力池"
 
+    from . import colabpool as CLP
+    if CLP.is_colab_pool_entry(t):
+        if not CLP.is_colab_pool_id(t):
+            return f"Colab 池标识格式不对：{t}"
+        cpid = CLP.canonical_pool_id(t)
+        if who is not None and not CLP.is_member(cpid, who):
+            return "无权访问该 Colab 池或池不存在"
+        if cpid in sc["colab_pools"]:
+            return None
+        if sc["restricted"]:
+            return (f"Colab 池 {cpid} 不在项目 {pid} 的可用算力范围内（当前可用：{_allowed_desc()}）；"
+                    f"请前往看板项目「管理 → 主机与队列 → 可用算力」勾选该 Colab 池后再试")
+        return None
     if t == DOMAIN:                     # 域（#671 B4）：新登记要落在项目的域盘上（pool.domain_home new 一处判：已有登记就是那块盘，没有时可用算力要在一块盘上）
         from . import pool as PO
         try:
@@ -541,7 +585,23 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
                 s = raw.strip()
                 if not s:
                     raise ConfigError("可用算力列表中包含空白项")
-                if _is_pool_ref(s):
+                from . import colabpool as CLP
+                if CLP.is_colab_pool_entry(s):
+                    if not CLP.is_colab_pool_id(s):
+                        if s in old_set:
+                            key = s
+                        else:
+                            raise ConfigError(f"Colab 池标识格式不对：{s}")
+                    else:
+                        cpid = CLP.canonical_pool_id(s)
+                        if who is not None and not CLP.is_member(cpid, who):
+                            if s in old_set:
+                                key = s
+                            else:
+                                raise ConfigError("无权访问该 Colab 池或池不存在，不能将其加入项目可用算力")
+                        else:
+                            key = cpid
+                elif _is_pool_ref(s):
                     try:
                         pcfg = resolve_pool(s, pm, who=who)
                     except ConfigError:
@@ -592,10 +652,18 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
                 if key not in seen:
                     seen.add(key)
                     norm.append(key)
-            # 管理员修改普通用户项目的显式列表时，自动保留原配置中属于该项目主人的不可见私有机（避免前端未渲染导致误删）
+            # 管理员修改普通用户项目的显式列表时，自动保留原配置中属于该项目主人的不可见私有机与 Colab 池（避免前端未渲染导致误删）
             if who is not None and who.role == "admin" and proj_owner:
+                from . import colabpool as CLP
                 for prev_item in old or []:
-                    if prev_item in seen or _is_pool_ref(prev_item):
+                    if prev_item in seen:
+                        continue
+                    if CLP.is_colab_pool_entry(prev_item):
+                        if CLP.is_colab_pool_id(prev_item) and CLP.is_member(prev_item, proj_owner) and not CLP.is_member(prev_item, who):
+                            seen.add(prev_item)
+                            norm.append(prev_item)
+                        continue
+                    if _is_pool_ref(prev_item):
                         continue
                     ph = act_by_id.get(prev_item)
                     if ph and is_other_private_host(ph, who) and not is_other_private_host(ph, proj_owner):
@@ -848,9 +916,12 @@ def archive_block(pid: str, psnap: dict | None, glob: dict | None, interval: flo
         return "还有实验：" + "，".join(x for x in why if x)
     if not psnap.get("no_work_since"):
         return "项目看板还没说暂时没实验，等下一轮采集"
+    from . import colabpool as CLP
     from . import ephemeral as EP
     if ephs := EP.online_for_project(pid, t):
         return f"还有在线临时主机（{'、'.join(r['host_id'] for r in ephs)}），请等待其退出或离线后再归档"
+    if cp_why := CLP.unfinished_block_reason(pid):
+        return cp_why
     return None
 
 
@@ -1000,6 +1071,13 @@ def delete(pid: str, revision: str, by: str, check_collector: _Check) -> str:
         local = load_json(out_dir(pid) / "snapshot.json", {})
         overview.check_project_idle(pid, entry, cfg, local, snapshot())
 
+        # 先在三把锁内校验并清理 Colab 池已释放租约与空队列：若失败保留归档条目可供原入口重试（P1-18）
+        from . import colabpool as CLP
+        from . import ephemeral as EP
+        try:
+            CLP.remove_project(pid)
+        except CLP.ColabPoolError as e:
+            raise ConfigError(e.msg) from e
         try:
             if project.exists():
                 shutil.rmtree(project)
@@ -1007,7 +1085,6 @@ def delete(pid: str, revision: str, by: str, check_collector: _Check) -> str:
             _save(a)
         except OSError as e:
             raise ConfigError("看板清理未完成，归档条目仍保留，请稍后重试") from e
-        from . import ephemeral as EP
         EP.remove_project(pid)
         DB.delete_history(pid)
         msg = f"永久删除了看板项目 {pid}"

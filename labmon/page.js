@@ -179,7 +179,7 @@ function sharedClaimers(poolHost) {
     const isReturned = !!(h.returned || h.borrow?.returned);
     const isBorrow = !!h.borrow;
     const closedEph = ephemeralClosed(h) || !!h.eph_spec;
-    const samePool = isDom || hostCaps(h).pool === pid || h.pool_id === pid;
+    const samePool = isDom || hostCaps(h).pool === pid || h.pool_id === pid || h.colab_pool === pid;
     if (inHosts && !isReturned && !closedEph) {
       if (samePool) {
         r.kind = "member";

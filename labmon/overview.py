@@ -450,6 +450,9 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     if live_eph := EP.running_for_project(pid):
         ids = "、".join(r["host_id"] for r in live_eph)
         raise ConfigError(f"临时主机 {ids} 仍有本项目在跑的任务，请先确认已收尾")
+    from . import colabpool as CLP
+    if cp_why := CLP.unfinished_block_reason(pid):
+        raise ConfigError(f"{cp_why}，请先确认已收尾或移除队列")
     eph_ids = {h["id"] for h in [*(local.get("hosts") or []), *(glob.get("hosts") or [])] if caps_of_entry(h).source == "ephemeral"}
     eph_ids.update(r["host"] for r in local.get("lanes", []) if r.get("type") == "ephemeral" and r.get("host"))
     known = {h["id"]: h for h in all_hosts()}
@@ -477,7 +480,7 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     for hid in associated - {None, ""}:
         if hid in eph_ids or EP.is_ephemeral(hid):
             continue
-        if hid == DOMAIN:   # 域每块盘一项（config.reg_key）：本项目的域盘上面已按有本项目清单的那项加过，reg_by 按 host 只留得下一项
+        if hid == DOMAIN or CLP.is_colab_pool_entry(hid):   # 域与 Colab 池无常驻物理机 SSH 目录
             continue
         h = known.get(hid) or configured.get(hid)
         if h and h.get("returned") and host_caps(h).home[0] == "local":
@@ -1564,6 +1567,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     projects = projects or []
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)
+    from . import colabpool as CLP
+    CLP.ensure_migrated()
     colors = load_json(sd / "colors.json", {})
     active_ids = _sync_project_colors(colors, projects)
     # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）

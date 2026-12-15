@@ -97,8 +97,11 @@ def _write(fh: IO[bytes], t: float) -> int:
     primary = LS.primary()
     if primary and root.is_dir():
         DB.migrate_all()                          # 可删（#511 迁移，2027-01-15 后可删）
+        from . import colabpool as CLP
+        CLP.ensure_migrated()
     with tarfile.open(fileobj=fh, mode="w:gz") as tf:
         if root.is_dir():
+            from . import colabpool as CLP
             for p in sorted(root.rglob("*")):
                 rel = p.relative_to(root).as_posix()
                 if _skip(p, rel):
@@ -106,6 +109,10 @@ def _write(fh: IO[bytes], t: float) -> int:
                 if DB.is_legacy_file(root, p):
                     if not primary:
                         raise ConfigError("备用节点仍有待迁移的 JSONL，请在主节点打包或等本机接管后再试")
+                    continue
+                if CLP.is_pending_legacy_colab_file(root, p):
+                    if not primary:
+                        raise ConfigError("备用节点仍有待迁移的 Colab 个人状态文件，请在主节点打包或等本机接管后再试")
                     continue
                 n += _add(tf, p, f"state/{rel}")
             if DB.db_path(root).is_file():
