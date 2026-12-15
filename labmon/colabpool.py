@@ -717,12 +717,29 @@ def _row_to_pool(
     return out
 
 
-def _virtual_default_pool(owner: str, pstate: dict[str, Any] | None = None) -> dict[str, Any]:
+def _empty_cu_ledger(pool_id: str) -> dict[str, Any]:
+    return {
+        "pool_id": pool_id,
+        "estimated": True,
+        "note": CU_LEDGER_NOTE,
+        "total_cu": 0.0,
+        "by_kind": {"pool_job": 0.0, "pool_idle": 0.0, "personal": 0.0, "external": 0.0},
+        "by_user": {},
+        "rows": [],
+    }
+
+
+def _virtual_default_pool(
+    owner: str,
+    pstate: dict[str, Any] | None = None,
+    *,
+    include_ledger: bool = False,
+) -> dict[str, Any]:
     canon = _canonical_user(owner)
     pid = colab_pool_id(canon)
     members = [canon]
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
-    return {
+    out: dict[str, Any] = {
         "pool_id": pid,
         "owner": canon,
         "label": f"{canon} 的 Colab 池",
@@ -744,6 +761,9 @@ def _virtual_default_pool(owner: str, pstate: dict[str, Any] | None = None) -> d
         "created_at": 0.0,
         "updated_at": 0.0,
     }
+    if include_ledger:
+        out["cu_summary"] = _empty_cu_ledger(pid)
+    return out
 
 
 def ensure_pool(owner: str, *, label: str | None = None, t: float | None = None) -> dict[str, Any]:
@@ -777,9 +797,9 @@ def get_pool(
     assert owner is not None
     legacy = _read_legacy_provider_state(owner)
     if legacy is not None:
-        return _virtual_default_pool(owner, legacy)
+        return _virtual_default_pool(owner, legacy, include_ledger=include_ledger)
     if default_if_missing:
-        return _virtual_default_pool(owner)
+        return _virtual_default_pool(owner, include_ledger=include_ledger)
     return None
 
 
@@ -902,8 +922,8 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> li
         own_pid = colab_pool_id(uname)
         if own_pid not in seen:
             legacy = _read_legacy_provider_state(uname)
-            if legacy is not None:
-                out.insert(0, _virtual_default_pool(uname, legacy))
+            # 新用户尚未写库且无旧文件时也返回只读虚拟默认 1 人池（零写库、备机安全，与 user_pool_ids 口径对齐，R2 P2-2）
+            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger))
     return out
 
 
@@ -1285,7 +1305,7 @@ def _settle_cu_delta_in_tx(
 
     buckets: list[dict[str, Any]] = []
     job_spans_by_inst: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    claimed_insts: set[tuple[str, str]] = set()
+    covered_spans_by_inst: dict[tuple[str, str], list[tuple[float, float]]] = {}
     online_at_t1: set[tuple[str, str]] = set()
 
     for aid, proj, jname, hid, aiid, sub_by, st0, st1, mjson in att_rows:
@@ -1312,8 +1332,9 @@ def _settle_cu_delta_in_tx(
         w = (ov / 3600.0) * eff_rate
         user_attr = str(sub_by or owner)
         if hs:
-            claimed_insts.add(ikey)
-            job_spans_by_inst.setdefault(ikey, []).append((max(t0, s0), min(t1, s1)))
+            span = (max(t0, s0), min(t1, s1))
+            job_spans_by_inst.setdefault(ikey, []).append(span)
+            covered_spans_by_inst.setdefault(ikey, []).append(span)
             if st1 is None or float(st1) >= t1:
                 online_at_t1.add(ikey)
         buckets.append({
@@ -1339,7 +1360,6 @@ def _settle_cu_delta_in_tx(
         hid_s = str(lhid)
         liid_s = str(liid or "")
         lkey = (hid_s, liid_s)
-        claimed_insts.add(lkey)
         # 区间终点统一取实际有效释放与到期边界 min(released_at, expires_at, t1)（P1-5）
         end_bounds = [t1]
         if rel is not None:
@@ -1358,6 +1378,7 @@ def _settle_cu_delta_in_tx(
         if still_active_at_t1:
             online_at_t1.add(lkey)
         lease_spans_by_inst.setdefault(lkey, []).append((ls0, ls1))
+        covered_spans_by_inst.setdefault(lkey, []).append((ls0, ls1))
         lmeta = _json_loads_dict(lmjson)
         lr = lmeta.get("cu_rate")
         if isinstance(lr, (int, float)) and not isinstance(lr, bool) and lr > 0:
@@ -1384,41 +1405,66 @@ def _settle_cu_delta_in_tx(
                 "rate_est": rate_est,
             })
 
-    # 3. 收集区间内池主本人手动临时实例（personal，按 (host_id, instance_id) 唯一归属，绝不被旧池同 host_id 吞掉，终审 P1-3）
+    # 3. 收集区间内池主手动实例或租约释放后仍在线的受管池实例残余时段（按 (host_id, instance_id) 区间去重，R2 P2-1）
     for r in active_recs:
         hid_s = str(r.get("host_id") or "")
         riid_s = str(r.get("instance_id") or "")
-        rkey = (hid_s, riid_s)
-        if not hid_s or rkey in claimed_insts or (not riid_s and any(h == hid_s for h, _ in claimed_insts)):
+        if not hid_s:
             continue
-        # 若显式标记为池实例（billing_kind == 'pool'）但没有租约，按池空转归属不丢计费
-        is_pool_unleased = (r.get("billing_kind") == "pool") or (
-            r.get("colab_pool") == pool_id and r.get("billing_kind") != "personal"
-        )
+        rkey = (hid_s, riid_s)
         s0 = float(r.get("started_at") or r.get("created_at") or t0)
         end_r = r.get("ended_at") or r.get("down_at")
         if r.get("state") == "online":
             s1 = t1
-            online_at_t1.add(rkey)
+            # t1 时刻仍在线的受管实例一律计入 online_at_t1，防止租约释放后仍在线的尾段被误判为 external
+            if s0 <= t1:
+                if riid_s:
+                    online_at_t1.discard((hid_s, ""))
+                    online_at_t1.add(rkey)
+                elif not any(h == hid_s for h, _ in online_at_t1):
+                    online_at_t1.add(rkey)
         elif isinstance(end_r, (int, float)):
             s1 = float(end_r)
         else:
             s1 = t1
-        ov = _overlap_s(t0, t1, s0, s1)
-        if ov <= 0:
+        r0 = max(t0, s0)
+        r1 = min(t1, s1)
+        if r1 <= r0:
             continue
-        claimed_insts.add(rkey)
+        # 仅按同 (host_id, instance_id)（以及无 instance_id 历史记录）减除已计费时段，绝不跨新旧不同 instance_id 互相吞并
+        cov_spans: list[tuple[float, float]] = []
+        if riid_s:
+            cov_spans.extend(covered_spans_by_inst.get(rkey) or ())
+            cov_spans.extend(covered_spans_by_inst.get((hid_s, "")) or ())
+        else:
+            for (ch, _), csp in covered_spans_by_inst.items():
+                if ch == hid_s:
+                    cov_spans.extend(csp)
+        merged_cov = _merge_spans(cov_spans)
+        covered_s = sum(_overlap_s(r0, r1, ca, cb) for ca, cb in merged_cov)
+        rem_s = max(0.0, (r1 - r0) - covered_s)
+        covered_spans_by_inst.setdefault(rkey, []).append((r0, r1))
+        if rem_s <= 1.0:
+            continue
+        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线尾段归入 pool_idle
+        is_pool_rec = (
+            (r.get("billing_kind") == "pool")
+            or (r.get("colab_pool") == pool_id and r.get("billing_kind") != "personal")
+            or bool(cov_spans)
+        )
         cr = r.get("cu_rate")
         rate_est = float(cr) if isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0 else None
+        if rate_est is None:
+            rate_est = lease_rate_by_inst.get(rkey)
         eff_r = rate_est if rate_est is not None else 1.0
         buckets.append({
-            "kind": "pool_idle" if is_pool_unleased else "personal",
+            "kind": "pool_idle" if is_pool_rec else "personal",
             "user": owner,
-            "project": None if is_pool_unleased else (str(r.get("project") or "") or None),
+            "project": None if is_pool_rec else (str(r.get("project") or "") or None),
             "job_name": None,
             "attempt_id": None,
             "host_id": hid_s,
-            "weight": (ov / 3600.0) * eff_r,
+            "weight": (rem_s / 3600.0) * eff_r,
             "rate_est": rate_est,
         })
 
@@ -1724,12 +1770,7 @@ def cu_ledger(
     pid = need_pool_member(pool_id, who)
     with DB.colab_read_conn() as conn:
         if conn is None:
-            return {
-                "pool_id": pid, "estimated": True, "note": CU_LEDGER_NOTE,
-                "total_cu": 0.0,
-                "by_kind": {"pool_job": 0.0, "pool_idle": 0.0, "personal": 0.0, "external": 0.0},
-                "by_user": {}, "rows": [],
-            }
+            return _empty_cu_ledger(pid)
         return _cu_ledger_in_conn(conn, pid, since=since, until=until, limit=limit)
 
 
@@ -3502,11 +3543,18 @@ def project_lanes_and_jobs(
             "WHERE l.project = ? AND (l.state = 'releasing' OR (l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)))",
             (pid, t),
         ).fetchall()
+        # 活跃消费者严格仅取 active/releasing 租约；物化去重目标独立查询 colab_attempts（含租约已释放的终态尝试，R2 P2-3）
+        attempt_rows = conn.execute(
+            "SELECT pool_id, host_id, instance_id, job_name, attempt_id "
+            "FROM colab_attempts "
+            "WHERE project = ? AND host_id IS NOT NULL AND host_id != '' AND job_name != ''",
+            (pid,),
+        ).fetchall()
 
         eph_by_hid = {str(r.get("host_id")): r for r in eph_recs if isinstance(r, Mapping) and r.get("host_id")}
         consumers_by_pool: dict[str, list[str]] = {}
         materialized_targets: set[tuple[str, str | None, str, str | None]] = set()
-        registered_lease_triples: set[tuple[str, str | None, str]] = set()
+        registered_attempt_triples: set[tuple[str, str | None, str]] = set()
 
         for lpid, lhid, ljid, laid, linst, ajname in active_leases:
             lp = str(lpid)
@@ -3526,7 +3574,22 @@ def project_lanes_and_jobs(
             if ljid is not None and ajname:
                 att_s = str(laid) if laid else None
                 materialized_targets.add((lh, linst_s, str(ajname), att_s))
-                registered_lease_triples.add((lh, linst_s, str(ajname)))
+                registered_attempt_triples.add((lh, linst_s, str(ajname)))
+
+        for apid, ahid, ainst, ajname, aaid in attempt_rows:
+            ap = str(apid)
+            ah = str(ahid)
+            if ap not in allowed:
+                continue
+            ainst_s = str(ainst) if ainst else None
+            er_cur = eph_by_hid.get(ah)
+            cur_iid = str(er_cur.get("instance_id") or "") if er_cur is not None else ""
+            # 若同名 host_id 已被新 instance_id 复用，历史尝试不得认领新实例为去重目标（P1-6/R2 P2-3）
+            if ainst_s and cur_iid and ainst_s != cur_iid:
+                continue
+            att_s = str(aaid) if aaid else None
+            materialized_targets.add((ah, ainst_s, str(ajname), att_s))
+            registered_attempt_triples.add((ah, ainst_s, str(ajname)))
 
         for r in eph_recs:
             rp = r.get("colab_pool")
@@ -3538,11 +3601,11 @@ def project_lanes_and_jobs(
                         consumers_by_pool.setdefault(canon_rp, [])
                         if rh not in consumers_by_pool[canon_rp]:
                             consumers_by_pool[canon_rp].append(rh)
-                    # 物化标记须与已登记租约的 (host_id, instance_id, job_name) 一致才去重（P1-6/P2-02）
+                    # 物化标记须与已登记租约或尝试的 (host_id, instance_id, job_name) 一致才去重（P1-6/P2-02/R2 P2-3）
                     mj = r.get("materialized_job")
                     r_inst = str(r.get("instance_id")) if r.get("instance_id") else None
                     if isinstance(mj, str) and mj and (
-                        (rh, r_inst, mj) in registered_lease_triples or (rh, None, mj) in registered_lease_triples
+                        (rh, r_inst, mj) in registered_attempt_triples or (rh, None, mj) in registered_attempt_triples
                     ):
                         materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else None))
 

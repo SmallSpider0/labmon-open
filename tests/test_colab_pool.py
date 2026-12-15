@@ -1230,3 +1230,113 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         res2 = EP.save_colab("alice", {"rate": None, "active": None}, t=T0 + 20)
         self.assertIsNone(res2["rate"])
         self.assertIsNone(res2["active"])
+
+    def test_r2_p2_1_cu_ledger_interval_tail_after_lease_release(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-b", "q.txt", "j1",
+            host_id="vm-tail", instance_id="inst-1", rate_delta=10.0, t=T0,
+        )
+        EP.push({
+            "host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "cu_rate": 10.0, "started_at": T0,
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="bob", who_role="user", t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 1, "updated": T0}, t=T0)
+        # 运行 15 分钟后任务结束释放租约，同一实例继续在线发心跳空转 45 分钟到 T0+3600
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 900)
+        EP.push({
+            "host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "cu_rate": 10.0, "started_at": T0,
+            "jobs": [{"id": "j1", "status": "done", "start_ts": T0, "end_ts": T0 + 900, "rc": 0}],
+        }, who="bob", who_role="user", t=T0 + 3590)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 10.0, "active": 1, "updated": T0 + 3600}, t=T0 + 3600)
+        led = CLP.cu_ledger("colab:alice", who=alice)
+        self.assertAlmostEqual(led["total_cu"], 10.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led["by_kind"]["pool_idle"], 7.5, places=3)
+        self.assertAlmostEqual(led["by_kind"]["external"], 0.0, places=3)
+        self.assertAlmostEqual(led["by_user"]["bob"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led["by_user"]["alice"]["pool_idle"], 7.5, places=3)
+        # 关闭 vm-tail 并验证同 host_id 换新 instance_id 跑池主个人手动任务仍独立归 personal，不被旧实例区间吞并
+        EP.push({"host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b", "closing": True, "released": True},
+                who="bob", who_role="user", t=T0 + 3600)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "qa.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "qa.txt", ["a1 | echo a"])
+        att2 = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "qa.txt", "a1",
+            host_id="vm-own", instance_id="inst-o1", rate_delta=10.0, t=T0 + 3600,
+        )
+        CLP.record_attempt_finish(att2["attempt_id"], status="done", rc=0, t=T0 + 4500)
+        EP.push({
+            "host_id": "vm-own", "instance_id": "inst-o2", "project": "proj-a",
+            "cu_rate": 10.0, "started_at": T0 + 4500,
+            "jobs": [{"id": "p1", "status": "running", "start_ts": T0 + 4500}],
+        }, who="alice", who_role="user", t=T0 + 7190)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 10.0, "active": 1, "updated": T0 + 7200}, t=T0 + 7200)
+        led2 = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 3601)
+        self.assertAlmostEqual(led2["by_kind"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led2["by_kind"]["personal"], 7.5, places=3)
+        self.assertAlmostEqual(led2["by_kind"]["external"], 0.0, places=3)
+
+    def test_r2_p2_2_virtual_default_pool_read_only_and_overview_known(self) -> None:
+        newbie = _ident("newbie")
+        # 备机只读态下：全新账号无 SQLite 行也无旧 JSON，仍稳定返回只读默认 1 人池且零写库
+        with mock.patch("labmon.lease.primary", return_value=False):
+            pools = CLP.list_pools_for_user(newbie, include_ledger=True)
+        self.assertEqual([p["pool_id"] for p in pools], ["colab:newbie"])
+        self.assertFalse(pools[0]["shared"])
+        self.assertEqual(pools[0]["members"], ["newbie"])
+        self.assertEqual(pools[0]["cu_summary"]["total_cu"], 0.0)
+        self.assertIsNone(CLP.get_pool("colab:newbie"))
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT 1 FROM colab_pools WHERE pool_id = 'colab:newbie'").fetchone() if conn else None
+            self.assertIsNone(row)
+        # 与 user_pool_ids 及 /overview.json(U.view) 对齐，避免前端项目算力配置将其误判为失效项
+        snap = {"generated": T0, "hosts": [], "projects": [{"id": "proj-n"}], "regs": [], "occ": {}}
+        v = U.view(newbie, snap, U.Access({"proj-n"}, set(), set()))
+        self.assertEqual([p["pool_id"] for p in v["colab_pools"]], sorted(CLP.user_pool_ids(newbie)))
+
+    def test_r2_p2_3_materialized_dedup_persists_after_lease_release(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "q.txt", "j1",
+            host_id="vm-mat", instance_id="inst-m1", t=T0,
+        )
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        # 任务完结并释放租约后，临时实例仍保留终态任务，经真实 collect.build 不得回弹为第二条物理车道
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 60)
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [{"id": "j1", "status": "done", "start_ts": T0, "end_ts": T0 + 60, "rc": 0}],
+        }, who="alice", who_role="user", t=T0 + 61)
+        eph_h = {"id": "vm-mat", "label": "VM-Mat", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-m1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-mat", "host": "vm-mat", "root": "ephemeral/vm-mat", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap = CL.build(cfg, {"vm-mat": EP.as_probe("vm-mat", T0 + 62)}, PJ.out_dir("proj-a"), t=T0 + 62)
+        self.assertEqual([ln["id"] for ln in snap["lanes"]], ["colab:alice:q.txt"])
+        self.assertEqual(snap["lanes"][0]["done"], 1)
+        # 同 host_id 换新 instance_id 运行同名普通任务不被历史终态尝试误去重
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m2", "project": "proj-a",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0 + 100}],
+        }, who="alice", who_role="user", t=T0 + 100)
+        eph_h2 = dict(eph_h, colab_pool=None, instance_id="inst-m2")
+        cfg2 = dict(cfg, hosts=[eph_h2])
+        snap2 = CL.build(cfg2, {"vm-mat": EP.as_probe("vm-mat", T0 + 101)}, PJ.out_dir("proj-a"), t=T0 + 101)
+        self.assertEqual(sorted(ln["id"] for ln in snap2["lanes"]), ["colab:alice:q.txt", "ephemeral:vm-mat"])

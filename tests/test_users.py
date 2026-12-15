@@ -760,7 +760,8 @@ class ViewTest(UsersBase, SmallTest):
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
         self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
                                   "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
-                                  "ephemeral_ended"})
+                                  "ephemeral_ended", "colab_pools"})
+        self.assertEqual([p["pool_id"] for p in v["colab_pools"]], ["colab:amy"])
         self.assertEqual(len(v["hosts"]), 1)
         self.assertEqual(v["hosts"][0]["id"], "h")
         self.assertEqual(v["hosts"][0]["status"]["running"], [{
