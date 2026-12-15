@@ -1964,10 +1964,17 @@ def overview_multigpu() -> dict:
     }
     d["occ"] = {
         "gpu4-a": [
+            {"p": "proj-b", "n": "bob_warm_done", "lane": "异构混池", "t0": int(NOW - 5200), "t1": int(NOW - 3000), "g": [2], "st": "done"},
+            {"p": "proj-a", "n": "alice_oom_fail", "lane": "异构混池", "t0": int(NOW - 2800), "t1": int(NOW - 1200), "g": [2], "st": "failed"},
+            {"p": "proj-b", "n": "bob_preempt_stop", "lane": "异构混池", "t0": int(NOW - 3600), "t1": int(NOW - 1600), "g": [3], "st": "stop"},
             {"p": "proj-a", "n": "mp2_unbal", "lane": "异构混池", "t0": int(NOW - 2400), "t1": int(NOW + 3000), "g": [0, 1], "st": "run"},
             {"p": "proj-b", "n": "bob_mp4_excl", "lane": "异构混池", "t0": int(NOW + 3000), "t1": int(NOW + 6600), "g": [0, 1, 2, 3], "st": "plan"},
         ],
-        "gpu1-b": [{"p": "proj-b", "n": "bob_single_eval", "lane": "异构混池", "t0": int(NOW - 900), "t1": int(NOW + 1500), "g": [0], "st": "run"}],
+        "gpu1-b": [
+            {"p": "proj-b", "n": "bob_base_done", "lane": "异构混池", "t0": int(NOW - 5400), "t1": int(NOW - 3400), "g": [0], "st": "done"},
+            {"p": "proj-b", "n": "bob_nan_fail", "lane": "异构混池", "t0": int(NOW - 3000), "t1": int(NOW - 1400), "g": [0], "st": "failed"},
+            {"p": "proj-b", "n": "bob_single_eval", "lane": "异构混池", "t0": int(NOW - 900), "t1": int(NOW + 1500), "g": [0], "st": "run"},
+        ],
         "gpu1-c": [],
         "gpu8-d": [{"p": "proj-a", "n": "mp4_train", "lane": "8卡训练池", "t0": int(NOW - 3600), "t1": int(NOW + 7200), "g": [0, 1, 2, 3], "st": "run"}],
         "gpu4-m": [], "gpu2-off": [], "gpu1-m": [], "brw2-a": [],
@@ -2186,7 +2193,7 @@ def project_multigpu() -> dict:
          "total": 3, "done": 1, "failed": 0, "unfinished": 2, "eta_ts": NOW + 6800, "consumers": ["gpu4-a"]},
         {"id": "gpu8-d/jobs/dense8.txt", "label": "8卡训练队列", "host": "gpu8-d", "type": "gpu_queue",
          "stale": False, "alive": True, "managed": True, "par": 2, "root": "/data/me/proj-a", "queue": "jobs/dense8.txt",
-         "total": 1, "done": 0, "failed": 0, "unfinished": 1, "eta_ts": NOW + 7200},
+         "total": 4, "done": 1, "failed": 2, "unfinished": 1, "eta_ts": NOW + 7200},
     ]
     d["jobs"] = [
         {
@@ -2217,10 +2224,30 @@ def project_multigpu() -> dict:
             "vram_by": {"0": 18432.0, "1": 18432.0, "2": 18432.0, "3": 18432.0},
             "last_line": "step 300/900 loss=0.98 4xA100",
         },
+        {
+            "id": "abl_ok_s0", "lane": "gpu8-d/jobs/dense8.txt", "host": "gpu8-d", "status": "done", "hold": False, "group": "abl_",
+            "start_ts": NOW - 7200, "end_ts": NOW - 5200, "est_min": 35, "dur_min": 35, "dur_src": "清单估时", "actual_min": 33.3,
+            "gpu_n": 2,
+        },
+        {
+            "id": "abl_oom_s1", "lane": "gpu8-d/jobs/dense8.txt", "host": "gpu8-d", "status": "failed", "hold": False, "group": "abl_",
+            "start_ts": NOW - 5000, "end_ts": NOW - 3400, "est_min": 30, "dur_min": 30, "dur_src": "清单估时", "actual_min": 26.7,
+            "gpu_n": 2, "last_line": "CUDA out of memory",
+        },
+        {
+            "id": "abl_kill_s2", "lane": "gpu8-d/jobs/dense8.txt", "host": "gpu8-d", "status": "failed", "killed": 137, "hold": False, "group": "abl_",
+            "start_ts": NOW - 3200, "end_ts": NOW - 1800, "est_min": 30, "dur_min": 30, "dur_src": "清单估时", "actual_min": 23.3,
+            "gpu_n": 2, "last_line": "Terminated by signal 137",
+        },
     ]
-    d["groups"] = [{"id": "mp_", "label": "模型并行", "color": "#2f6fdd", "auto": False, "done_when": None,
-                    "status": "运行中", "total": 4, "done": 1, "failed": 0, "running": 2, "queued": 1,
-                    "eta_ts": NOW + 7200, "ratios": []}]
+    d["groups"] = [
+        {"id": "mp_", "label": "模型并行", "color": "#2f6fdd", "auto": False, "done_when": None,
+         "status": "运行中", "total": 4, "done": 1, "failed": 0, "running": 2, "queued": 1,
+         "eta_ts": NOW + 7200, "ratios": []},
+        {"id": "abl_", "label": "红系消融", "color": "#D85A30", "auto": False, "done_when": None,
+         "status": "有失败", "total": 3, "done": 1, "failed": 2, "running": 0, "queued": 0,
+         "eta_ts": None, "ratios": []},
+    ]
     d["all_done_ts"] = NOW + 7200
     d["attempts"] = []
     d["alerts"] = []

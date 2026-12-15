@@ -1721,7 +1721,9 @@ const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="us
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>
   <pattern id="hatch-run" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
   <rect width="6" height="6" fill="var(--muted)" fill-opacity=".22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.4" stroke-opacity=".75"/></pattern>
-  <pattern id="hatchw" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--warn)" fill-opacity=".12"/><line x1="0" y1="0" x2="0" y2="5" stroke="var(--warn)" stroke-width="2" stroke-opacity=".6"/></pattern></defs>`;
+  <pattern id="hatch-bad" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
+  <line x1="0" y1="0" x2="0" y2="6" stroke="var(--bad)" stroke-width="2" stroke-opacity=".42"/></pattern>
+  <pattern id="hatchw" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="6" height="6" fill="var(--warn)" fill-opacity=".10"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--warn)" stroke-width="1.8" stroke-opacity=".46"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
 // c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
 // 可选的 measure(y, h, c, visible) 先按锁定后的行高计算几何，返回值交给本行 draw。o.under(c, band) 的结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
@@ -1869,7 +1871,7 @@ function projectColorDot(color) {
   const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
   return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip("项目主色（与总览一致）")} aria-hidden="true"></span>` : "";
 }
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed；hold 占位任务画斜纹；other 他人占用/匿名任务全状态统一中性灰斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 他人占用/匿名任务全状态统一中性灰斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
 function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
@@ -1882,6 +1884,18 @@ function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="var(--muted)" stroke-opacity=".75" stroke-width="1" stroke-dasharray="3 2" ${a}/>`;
     return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="var(--muted)" stroke-opacity=".55" stroke-width="1" ${a}/>`;
+  }
+  if (st === "failed") {
+    const bar = w >= 6 ? `<rect x="${x}" y="${y}" width="2.5" height="${h}" rx="1.5" fill="var(--bad)"/>` : "";
+    return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--bad)" fill-opacity=".14"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch-bad)"/>${bar}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--bad)" stroke-width="1.4" ${a}/>`;
+  }
+  if (st === "stopped") {
+    const bar = w >= 6 ? `<rect x="${x}" y="${y}" width="2.5" height="${h}" rx="1.5" fill="var(--warn)"/>` : "";
+    return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--warn)" fill-opacity=".08"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatchw)"/>${bar}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="4 2" ${a}/>`;
   }
   if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".28"/>
     <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>
@@ -1942,7 +1956,7 @@ function tlMoreBar(xa, y, w, h, lines) {
 }
 // 占用（工作台 overview.occupancy 给的：st 为 done / failed / stop / run / plan）画成任务条：已跑的实色，在跑的描边并填到现在，worker 推演的排队淡色；
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
-const OCC_BAR = {done: "done", failed: "failed", stop: "failed", run: "running", plan: "queued"};
+const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued"};
 const OCC_ST = {done: "完成", failed: "失败", stop: "停下重排", run: "在跑（预计结束）", plan: "预计（推演）"};
 // 临时主机准备阶段的在跑条（ph，#576）：结束只画到现在，悬停写阶段，不写“预计结束”；共享清单推演块（pool_plan）注明算力池预计落机
 const occState = x => {
@@ -2040,7 +2054,7 @@ const occItems = (c, pre = "") => [
   ["occ_plan", pre + "排队", tlSw(jobBar("queued", false, 0, 1, 22, 10, c)), pre + "排队（worker 按放行规则推演，同机各项目一起排）"],
   ["occ_pool_plan", pre + "池预计", tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, c)), pre + "池预计（共享清单推演的预计排队时段，落机或卡位可能随认领变化）"],
   ["occ_failed", pre + "失败", tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
-  ["occ_stop", pre + "停下重排", tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--warn)"))]];
+  ["occ_stop", pre + "停下重排", tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
 function occBars(items, y, h, c, o) {
   const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
   const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
@@ -2052,7 +2066,14 @@ function occBars(items, y, h, c, o) {
     if (c.vwin(x.t0, x.t1)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
     let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
       st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), isOther);
-    if (w > 56 && th >= 11.5) r += `<text x="${xa + 4}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!isOther && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - 8, o.pre ? o.pre(x) : true))}</text>`;
+    if (w > 56 && th >= 11.5) {
+      const alertBar = !isOther && (st === "failed" || st === "stopped");
+      const padL = alertBar ? 6 : 4;
+      const stPre = !isOther ? (x.st === "failed" ? "✕ " : x.st === "stop" ? "⊘ " : "") : "";
+      const rawPre = o.pre ? o.pre(x) : "";
+      const pre = stPre || rawPre ? stPre + rawPre : true;
+      r += `<text x="${xa + padL}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!isOther && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - padL - 4, pre))}</text>`;
+    }
     return r;
   };
   let s = "";

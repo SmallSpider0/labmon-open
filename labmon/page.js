@@ -2,7 +2,7 @@
 const PAGE_HELP_TIPS = {
   p_tl: {
     title: "时间线「按车道 / 按主机」与依赖线",
-    def: "实心为已跑、渐变半透为在跑、浅框为推演排队；可拖动平移、滚轮缩放，点条可跳到明细。",
+    def: "实心为已跑、渐变半透为在跑、浅框为推演排队；失败为反向红斜纹 ✕、被终止为琥珀斜纹 ⊘，可拖动缩放或点条跳明细。",
     pts: [
       "有共享清单时：「按车道」把同条共享清单合并在共享池行下看整体排队；「按主机」展开到各物理机查看整机 GPU / CPU 折线。",
       "淡虚线表示 after= 前置依赖，悬停任意任务条即高亮整条依赖链（右上角可关常驻虚线）。",
@@ -1409,7 +1409,7 @@ function tlItems(c) {
     ["queued", "排队", sw(jobBar("queued", false, 0, 1, 22, 10, c)), "排队（worker 推演的预计时间，同机各项目一起排）"],
     ["hold", "暂停占位", sw(jobBar("done", true, 0, 1, 22, 10, c))],
     ["failed", "失败", sw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
-    ["killed", "被停下", sw(jobBar("failed", false, 0, 1, 22, 10, "var(--warn)"))],
+    ["killed", "被停下", sw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))],
     ["attempt", "失败尝试", sw(`<rect x="0" y="8" width="22" height="3" rx="1" fill="var(--bad)"/>` + attemptMark(11, 6, 1), 22), "失败的尝试（数字是挨在一起的次数）"],
     ["dep", "依赖", sw(`<path d="M1 2H5V7H16V9" fill="none" stroke="var(--fg)" stroke-opacity=".4" stroke-dasharray="2 2"/><path d="M13 8L16 12L19 8Z" fill="var(--fg)" fill-opacity=".5"/>`),
       "依赖（after=）：跨车道的从等的任务结束连到它开始，同车道的、能经别的依赖推出来的不画；悬停（触屏点一下）任务看它的整条上下游"],
@@ -1912,12 +1912,15 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}) {
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
     if (vis) c.seen.add(j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status);
+    const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
-    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(j.status, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
+    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
     if (w > 56 && th >= 13) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
-      // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明
+      // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
       const lab = barName(j) + (j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · 超估时" : j.eta_source === "无估时" ? " · 无估时" : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
-      out += `<text x="${xa + 5}" y="${yy + bh / 2 + 4}" style="pointer-events:none;fill:${j.status === "done" && !j.hold ? "#fff" : "var(--fg)"}">${esc(fit(lab, w - 10, j.hold ? "⏸ " : j.suspended ? "⏸ 挂起 · " : true))}</text>`;
+      const padL = !j.hold && j.status === "failed" ? 6 : 5;
+      const pre = j.hold ? "⏸ " : j.suspended ? "⏸ 挂起 · " : j.status === "failed" ? (j.killed ? "⊘ " : "✕ ") : true;
+      out += `<text x="${xa + padL}" y="${yy + bh / 2 + 4}" style="pointer-events:none;fill:${j.status === "done" && !j.hold ? "#fff" : "var(--fg)"}">${esc(fit(lab, w - padL - 5, pre))}</text>`;
     }
     return out + "</g>";
   };
