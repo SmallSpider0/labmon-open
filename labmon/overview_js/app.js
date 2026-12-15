@@ -174,7 +174,7 @@ function render(how) {
   if (prevRKey && RKEY !== prevRKey) tlResetView();     // 切换主页面路由时复位时间线拖拽偏移，开关抽屉不触发（#1118）
   if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
-  if (r.kind !== "log" && POP?.k === "menu:lgfilt") popClose();
+  if (r.kind !== "log" && POP?.k?.startsWith("menu:fm:lg:")) popClose();
   accLeave(r);
   standaloneLeave(r);
   clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
@@ -335,13 +335,6 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
   if ("gw" in d || "ge" in d || "grabCfg" in d) return grabInput(t, "change");
-  if (d.lg === "cat") {
-    const ch = {cat: t.value};
-    if (t.value === "notify") { ch.host = ""; ch.who = ""; }
-    else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
-    return logSet(ch);
-  }
-  if (["days", "host", "who", "to", "ncat", "nres"].includes(d.lg)) return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
   if (t.id === "fwgpus" && FWIZ) {
@@ -383,6 +376,7 @@ const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft 
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
+  if (e.target.dataset?.fmq) return filterMenuSearch(e.target);
   if (o) o[f[1]] = e.target.value;
   if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; autoSyncSave(); }
   if (e.target.dataset?.acnum && canOps()) { autoEnsureDraft(); ACFG.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
@@ -486,6 +480,7 @@ document.addEventListener("toggle", e => {
   }
 }, true);
 document.addEventListener("keydown", e => {
+  if (filterMenuKey(e, () => closePop())) return;
   if (e.key === "[" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input,textarea,select,[contenteditable]")) {
     e.preventDefault(); return document.querySelector("[data-side]")?.click();
   }
@@ -580,17 +575,44 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-dclose]")) return closeDrw();
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
+  const fmb = e.target.closest?.("[data-fmenu]");
+  if (fmb) {
+    if (fmb.disabled) return;
+    const key = fmb.dataset.fmenu;
+    const wasOpen = popIs("menu:fm:" + key, "");
+    popToggle("menu:fm:" + key, "", {route: location.hash, trigger: fmb.id || filterMenuDomId(key)});
+    render("keep");
+    if (!wasOpen) filterMenuFocusOpen(key);
+    return;
+  }
+  const fmo = e.target.closest?.("[data-fmopt]");
+  if (fmo) {
+    if (fmo.disabled) return;
+    const key = fmo.dataset.fmopt || "", val = fmo.dataset.fmval ?? "";
+    popClose();
+    if (key.startsWith("lg:")) {
+      const dim = key.slice(3);
+      if (dim === "cat") {
+        const ch = {cat: val};
+        if (val === "notify") { ch.host = ""; ch.who = ""; }
+        else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
+        return logSet(ch);
+      }
+      return logSet({[dim]: val});
+    }
+    return;
+  }
   const lg = e.target.closest?.("button[data-lg]");
-  if (lg) {                                      // 记录页：切换视图、展开/收起筛选、去掉一个筛选、全部清除、加载更早
+  if (lg) {                                      // 记录页：切换时间窗、视图、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
-    if (k === "filt") { popToggle("menu:lgfilt", "", {trigger: "lgfilt-btn"}); return render("keep"); }
+    if (k === "days") return logSet({days: lg.dataset.v || ""});
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; if (POP?.k === "menu:lgfilt") popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") { LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
@@ -604,6 +626,8 @@ document.addEventListener("click", e => {
   }
   const dkm = e.target.closest?.("[data-dkmanage]");
   if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
+  const rts = e.target.closest?.("[data-rtst]");
+  if (rts && POP?.k === "rtriage" && POP.draft) { POP.draft.status = rts.dataset.rtst; return render("keep"); }
   const rtr = e.target.closest?.("[data-rtriage]");
   if (rtr) { if (!rtr.disabled) reportTriageAct(rtr.dataset.rtriage, rtr.dataset.rid); return; }
   const rx = e.target.closest?.("[data-rexp]");

@@ -2869,3 +2869,186 @@ function projTotalsHtml(tot, {prefix = "", sep = " · ", cls = "proj-tot num", e
     : `${prefix}${fmtUsageHrs(u.gh)} 卡·时${sep}${fmtUsageHrs(u.ch)} 核·时`;
   return `<span class="${esc(cls)}" ${tipAttr}>${esc(txt)}</span>`;
 }
+
+/**
+ * 轻量自绘单选筛选菜单唯一实现（工作台记录页与项目页共用，无原生 <select>、无绝对定位叠图标，#1162）。
+ * @typedef {{
+ *   value: string,
+ *   label: string,
+ *   display?: string,
+ *   count?: number | string | null,
+ *   dot?: string,
+ *   search?: string,
+ *   disabled?: boolean,
+ * }} FilterMenuOption
+ * @typedef {{
+ *   key: string,
+ *   id?: string,
+ *   prefix?: string,
+ *   allLabel?: string,
+ *   value?: string,
+ *   active?: boolean,
+ *   options: FilterMenuOption[],
+ *   open?: boolean,
+ *   query?: string,
+ *   searchThreshold?: number,
+ *   searchPlaceholder?: string,
+ *   ariaLabel?: string,
+ *   icoHtml?: string,
+ *   cls?: string,
+ *   popCls?: string,
+ *   wrapCls?: string,
+ *   attrs?: string,
+ *   tipText?: string,
+ * }} FilterMenuOpts
+ */
+/** @param {string} key */
+function filterMenuDomId(key) {
+  return "fm-" + String(key || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+/** @param {FilterMenuOpts} opts */
+function filterMenu(opts) {
+  const o = opts || {key: "", options: []};
+  const key = String(o.key || "");
+  const btnId = o.id || filterMenuDomId(key);
+  const panelId = btnId + "-panel";
+  const curVal = o.value == null ? "" : String(o.value);
+  const list = Array.isArray(o.options) ? o.options : [];
+  const active = typeof o.active === "boolean" ? o.active : curVal !== "";
+  const hit = list.find(x => String(x.value) === curVal);
+  const curText = active ? (hit?.display || hit?.label || curVal) : (o.allLabel || "全部");
+  const open = !!o.open;
+  const threshold = o.searchThreshold == null ? 8 : o.searchThreshold;
+  const showSearch = list.length > threshold;
+  const query = String(o.query || "");
+  const qNorm = query.trim().toLowerCase();
+  const ariaLabel = o.ariaLabel || (o.prefix ? `按${o.prefix}筛选` : "筛选");
+  const fullTip = o.tipText || (o.prefix ? `${o.prefix}：${curText}` : curText);
+  const tipAttr = !open && fullTip ? " " + tip(fullTip) : "";
+  const btn = `<button type="button" id="${esc(btnId)}" class="btn fm-btn${active ? " on" : ""}${o.cls ? " " + o.cls : ""}" data-fmenu="${esc(key)}" aria-haspopup="listbox" aria-expanded="${open}" aria-controls="${esc(panelId)}" aria-label="${esc(ariaLabel)}"${tipAttr}${o.attrs ? " " + o.attrs : ""}>`
+    + `${o.icoHtml || ""}${o.prefix ? `<span class="fm-pre">${esc(o.prefix)}：</span>` : ""}<span class="fm-val">${esc(curText)}</span><span class="pm-caret" aria-hidden="true">${open ? "▴" : "▾"}</span></button>`;
+  let popHtml = "";
+  if (open) {
+    let visCount = 0;
+    const itemsHtml = list.map(it => {
+      const iv = it.value == null ? "" : String(it.value);
+      const sel = iv === curVal;
+      const searchStr = String(it.search != null ? it.search : `${it.label} ${iv}`).toLowerCase();
+      const hidden = !!(showSearch && qNorm && !searchStr.includes(qNorm));
+      if (!hidden) visCount++;
+      const dotHtml = it.dot ? `<span class="dot fm-dot" style="background:${esc(it.dot)}"></span>` : "";
+      const cntHtml = it.count != null && it.count !== "" ? `<span class="fm-cnt num">${esc(String(it.count))}</span>` : "";
+      return `<button type="button" class="pm-item fm-opt${sel ? " on" : ""}" role="option" aria-selected="${sel}" data-fmopt="${esc(key)}" data-fmval="${esc(iv)}" data-fmsearch="${esc(searchStr)}"${hidden ? " hidden" : ""}${it.disabled ? " disabled" : ""}>`
+        + `<span class="pm-ck" aria-hidden="true">${sel ? "✓" : ""}</span>${dotHtml}<span class="pm-txt"><span class="pm-lbl">${esc(it.label)}</span></span>${cntHtml}</button>`;
+    }).join("");
+    const searchHtml = showSearch
+      ? `<div class="fm-qwrap"><input type="search" class="fm-q" data-fmq="${esc(key)}" value="${esc(query)}" placeholder="${esc(o.searchPlaceholder || `搜索${o.prefix || "选项"}…`)}" aria-label="${esc(`搜索${o.prefix || "选项"}`)}" autocomplete="off"></div>`
+      : "";
+    popHtml = `<div class="pop pop-menu fm-pop${o.popCls ? " " + o.popCls : ""}" id="${esc(panelId)}" data-fmpop="${esc(key)}" role="dialog" aria-label="${esc(ariaLabel)}">`
+      + `${searchHtml}<div class="fm-list" role="listbox" aria-label="${esc(ariaLabel)}">${itemsHtml}<div class="fm-empty sm mut"${visCount ? " hidden" : ""}>没有匹配的选项</div></div></div>`;
+  }
+  return `<div class="popw pop-l fmw${o.wrapCls ? " " + o.wrapCls : ""}">${btn}${popHtml}</div>`;
+}
+/**
+ * 单选筛选浮层内即时搜索过滤（就地显隐，不重绘、不丢焦点）。
+ * @param {HTMLInputElement | null | undefined} inp
+ * @returns {number}
+ */
+function filterMenuSearch(inp) {
+  const panel = inp?.closest?.("[data-fmpop]");
+  if (!panel) return 0;
+  const q = String(inp.value || "").trim().toLowerCase();
+  let vis = 0;
+  for (const el of panel.querySelectorAll("[data-fmopt]")) {
+    const h = /** @type {HTMLElement} */ (el);
+    const s = (h.dataset?.fmsearch || h.textContent || "").toLowerCase();
+    const ok = !q || s.includes(q);
+    h.hidden = !ok;
+    if (ok) vis++;
+  }
+  const emp = /** @type {HTMLElement | null} */ (panel.querySelector(".fm-empty"));
+  if (emp) emp.hidden = vis > 0;
+  return vis;
+}
+/**
+ * 单选筛选浮层键盘导航（Esc 关闭、上下箭头与 Home/End 移焦、搜索框回车选首项）。
+ * @param {KeyboardEvent} e
+ * @param {(() => void) | null | undefined} onClose
+ * @returns {boolean}
+ */
+function filterMenuKey(e, onClose) {
+  const target = /** @type {HTMLElement | null} */ (e?.target);
+  const panel = target?.closest?.("[data-fmpop]");
+  if (!panel) return false;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation?.();
+    onClose?.();
+    return true;
+  }
+  const opts = [...panel.querySelectorAll("[data-fmopt]")]
+    .map(x => /** @type {HTMLButtonElement} */ (x))
+    .filter(x => !x.hidden && !x.disabled);
+  const qInp = /** @type {HTMLInputElement | null} */ (panel.querySelector(".fm-q"));
+  if (e.key === "Enter" && target === qInp && !e.isComposing) {
+    if (opts.length) {
+      e.preventDefault();
+      opts[0].click();
+      return true;
+    }
+    return false;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) || !opts.length) return false;
+  e.preventDefault();
+  const idx = opts.indexOf(/** @type {HTMLButtonElement} */ (target));
+  if (e.key === "Home") { opts[0].focus?.(); return true; }
+  if (e.key === "End") { opts[opts.length - 1].focus?.(); return true; }
+  if (e.key === "ArrowDown") {
+    opts[idx < 0 ? 0 : (idx + 1) % opts.length].focus?.();
+    return true;
+  }
+  if (e.key === "ArrowUp") {
+    if (idx === 0 && qInp) qInp.focus?.();
+    else opts[idx <= 0 ? opts.length - 1 : idx - 1].focus?.();
+    return true;
+  }
+  return false;
+}
+/**
+ * 独立项目页单选筛选浮层视口边界适配（防左右/底部裁剪）。
+ * @param {HTMLElement | null | undefined} panel
+ */
+function filterMenuPlace(panel) {
+  if (!panel || typeof getComputedStyle !== "function" || typeof panel.getBoundingClientRect !== "function") return;
+  panel.style.left = panel.style.right = panel.style.top = panel.style.bottom = "";
+  if (getComputedStyle(panel).position === "fixed") return;
+  const r = panel.getBoundingClientRect();
+  const vw = document.documentElement?.clientWidth || window.innerWidth || 0;
+  const vh = window.visualViewport?.height || window.innerHeight || 0;
+  if (vw && r.right > vw - 8) {
+    panel.style.left = "auto";
+    panel.style.right = "0";
+    const r2 = panel.getBoundingClientRect();
+    if (r2.left < 8) {
+      panel.style.right = "auto";
+      panel.style.left = `${Math.round(8 - r2.left)}px`;
+    }
+  }
+  const anchor = panel.parentElement?.getBoundingClientRect?.();
+  if (vh && anchor && r.bottom > vh - 8 && anchor.top > vh - anchor.bottom) {
+    panel.style.top = "auto";
+    panel.style.bottom = "calc(100% + 6px)";
+  }
+}
+/**
+ * 打开筛选浮层后的聚焦辅助（有搜索框先聚搜索框，否则聚焦当前选中项）。
+ * @param {string} key
+ */
+function filterMenuFocusOpen(key) {
+  const panel = document.getElementById(filterMenuDomId(key) + "-panel");
+  if (!panel) return;
+  const qInp = /** @type {HTMLElement | null} */ (panel.querySelector?.(".fm-q"));
+  if (qInp) { qInp.focus?.(); return; }
+  const cur = /** @type {HTMLElement | null} */ (panel.querySelector?.(".fm-opt.on:not([hidden])") || panel.querySelector?.(".fm-opt:not([hidden])"));
+  cur?.focus?.();
+}

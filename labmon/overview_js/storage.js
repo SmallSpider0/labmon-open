@@ -221,15 +221,18 @@ function storageTrendSvg(pts, opts = {}) {
   }
   const first = coords[0], last = coords[coords.length - 1];
   const area = `${first[0].toFixed(1)},${(h - 1).toFixed(1)} ${xy} ${last[0].toFixed(1)},${(h - 1).toFixed(1)}`;
+  const dotX = (100 * last[0] / w).toFixed(2), dotY = (100 * last[1] / h).toFixed(2);
   const delta = vals[vals.length - 1] - vals[0];
   const deltaTxt = Math.abs(delta) >= 0.05 ? `（${delta > 0 ? "+" : ""}${g1(delta)} GiB）` : "";
   return `<div class="storage-trend" data-storage-trend="1">
     <div class="storage-trend-hd sm"><span class="mut">${esc(opts.label || "容量走势（近 30 天）")}</span><span class="num">${esc(fmt(vals[0]))} → <b>${esc(fmt(vals[vals.length - 1]))}</b><span class="mut">${esc(deltaTxt)}</span></span></div>
-    <svg class="storage-trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "容量走势折线图")}" ${tip(tipStr)}>
-      <polygon fill="${c}" opacity="0.12" points="${area}"/>
-      <polyline fill="none" stroke="${c}" stroke-width="1.8" vector-effect="non-scaling-stroke" points="${xy}"/>
-      <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6" fill="${c}"/>
-    </svg>
+    <div class="storage-trend-plot">
+      <svg class="storage-trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "容量走势折线图")}" ${tip(tipStr)}>
+        <polygon fill="${c}" opacity="0.12" points="${area}"/>
+        <polyline fill="none" stroke="${c}" stroke-width="1.8" vector-effect="non-scaling-stroke" points="${xy}"/>
+      </svg>
+      <span class="storage-trend-dot" aria-hidden="true" style="left:${dotX}%;top:${dotY}%;background:${c}"></span>
+    </div>
     <div class="storage-trend-ft sm mut"><span>${esc(tsMD(t0))}</span><span>最低 ${esc(fmt(lo))} · 最高 ${esc(fmt(hi))}</span><span>${esc(tsMD(t1))}</span></div>
   </div>`;
 }

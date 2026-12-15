@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tomllib
 import zipfile
+from html.parser import HTMLParser
 from http.client import parse_headers
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -123,6 +124,56 @@ class PageAssetsTest(SmallTest):
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.tl-stuck\s*\{[^}]*overflow:\s*hidden")
         self.assertRegex(css, r"\.tl-stuck-txt\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap")
+
+    def test_svg_non_scaling_invariants(self):
+        """#1162：静态 HTML 与模板中 preserveAspectRatio='none' 的 SVG 禁含文字/圆点，描边须带 non-scaling-stroke。"""
+        class _SvgCheck(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack, self.issues = [], []
+
+            def handle_starttag(self, tag, attrs):
+                t = tag.lower()
+                am = {k.lower(): (v or "") for k, v in attrs}
+                if t == "svg":
+                    self.stack.append(am.get("preserveaspectratio", "").strip().lower() == "none")
+                elif self.stack and self.stack[-1]:
+                    if t in ("text", "tspan", "circle", "ellipse"):
+                        self.issues.append(f"含禁用元素 <{t}>")
+                    elif t in ("path", "polyline", "line"):
+                        st = am.get("stroke", "").strip().lower()
+                        if st and st not in ("none", "transparent") and am.get("vector-effect", "").strip().lower() != "non-scaling-stroke":
+                            self.issues.append(f"<{t}> 带描边但缺 non-scaling-stroke")
+
+            def handle_endtag(self, tag):
+                if tag.lower() == "svg" and self.stack:
+                    self.stack.pop()
+
+        def scan(html):
+            p = _SvgCheck()
+            p.feed(html)
+            return p.issues
+
+        # 反例自测：确保检查器能准确拦截违例
+        for bad in (
+            '<svg preserveAspectRatio="none"><text>x</text></svg>',
+            '<svg preserveAspectRatio="none"><circle cx="1" cy="1" r="1"/></svg>',
+            '<svg preserveAspectRatio="none"><ellipse cx="1" cy="1" rx="1" ry="2"/></svg>',
+            '<svg preserveAspectRatio="none"><path d="M0 0L1 1" stroke="#333"/></svg>',
+        ):
+            self.assertTrue(scan(bad), f"门禁漏报违例：{bad}")
+        self.assertFalse(scan('<svg preserveAspectRatio="none"><polyline points="0,0 1,1" stroke="red" vector-effect="non-scaling-stroke"/></svg>'))
+        # 扫描仓库全部静态 HTML（docs/*.html、labmon/*.html）与渲染页面
+        repo = C.HERE.parent
+        for p in [*sorted((repo / "docs").glob("*.html")), *sorted(C.HERE.glob("*.html"))]:
+            self.assertEqual(scan(p.read_text(encoding="utf-8")), [], f"{p.relative_to(repo)} 违反 SVG 防拉伸门禁")
+        for tpl in ("overview.html", "page.html", "login.html"):
+            self.assertEqual(scan(C.render_page(tpl, {})), [], f"渲染 {tpl} 违反 SVG 防拉伸门禁")
+        # 全仓 CSS 不得残留 .lgsel 或把图标绝对定位叠在 <select> 上
+        for css in ("overview.css", "page.css"):
+            txt = (C.HERE / css).read_text(encoding="utf-8")
+            self.assertNotIn(".lgsel", txt, f"{css} 不得残留 .lgsel")
+            self.assertNotIn(".lgfilt-panel", txt, f"{css} 不得残留 .lgfilt-panel")
 
 
 class PageVersionTest(MediumTest):

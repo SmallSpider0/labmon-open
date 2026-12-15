@@ -36,7 +36,37 @@ function createHarness(W, groupFilter = null) {
   const raw = html => /<i id=x>|<script>|<!--/.test(html);                 // 没转义的恶意字符串
   const text = html => html.replace(/<[^>]*>/g, " ");
   const tips = html => [...html.matchAll(/data-tip="([^"]*)"/g)].map(m => m[1]).join("\n");
-  const clean = (html, what) => { ok(!raw(html), what + "：恶意字符串没转义"); const l = leak(html); ok(!l, what + "：文字里有 " + JSON.stringify(l)); };
+  // 全局 SVG 防拉伸不变量（#1162）：含 preserveAspectRatio="none" 的 <svg> 严禁含 <text>/<tspan>/<circle>/<ellipse>，且带可见描边的 <path>/<polyline>/<line> 必须声明 vector-effect="non-scaling-stroke"
+  function findStretchedSvgIssues(html) {
+    if (!html || !/preserveAspectRatio\s*=\s*["']none["']/i.test(html)) return [];
+    const issues = [];
+    const svgRe = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/gi;
+    let m;
+    while ((m = svgRe.exec(html))) {
+      const [, attrs, inner] = m;
+      if (!/\bpreserveAspectRatio\s*=\s*["']none["']/i.test(attrs)) continue;
+      const badEl = inner.match(/<(text|tspan|circle|ellipse)\b/i);
+      if (badEl) issues.push(`preserveAspectRatio="none" SVG 禁止包含 <${badEl[1].toLowerCase()}>`);
+      const strokeRe = /<(path|polyline|line)\b([^>]*)>/gi;
+      let sm;
+      while ((sm = strokeRe.exec(inner))) {
+        const [, tag, sa] = sm;
+        const st = /\bstroke\s*=\s*["']([^"']*)["']/i.exec(sa);
+        if (!st) continue;
+        const sv = st[1].trim().toLowerCase();
+        if (!sv || sv === "none" || sv === "transparent") continue;
+        if (!/\bvector-effect\s*=\s*["']non-scaling-stroke["']/i.test(sa)) {
+          issues.push(`preserveAspectRatio="none" SVG 内带描边的 <${tag.toLowerCase()}> 缺少 vector-effect="non-scaling-stroke"`);
+        }
+      }
+    }
+    return issues;
+  }
+  const checkNoStretchSvg = (html, what) => {
+    const errs = findStretchedSvgIssues(html);
+    ok(!errs.length, `${what}：${errs.join("；")}`);
+  };
+  const clean = (html, what) => { ok(!raw(html), what + "：恶意字符串没转义"); const l = leak(html); ok(!l, what + "：文字里有 " + JSON.stringify(l)); checkNoStretchSvg(html, what); };
   const has = (html, s, what) => ok(html.includes(s), `${what || ""}缺 ${JSON.stringify(s)}`);
   const clone = x => JSON.parse(JSON.stringify(x));
 
@@ -122,7 +152,7 @@ function createHarness(W, groupFilter = null) {
   let sharedP = null;
   const ctx = {
     fs, path, vm, W, rd, J, R, PEND, ok, t, ta,
-    BAD, BADESC, raw, text, tips, clean, has, clone,
+    BAD, BADESC, raw, text, tips, findStretchedSvgIssues, checkNoStretchSvg, clean, has, clone,
     ovSrc, pgSrc, ovHtml, pgHtml, lgSrc, lgHtml,
     OV, OVE, OVS, PJ, PJE, PJS, RR, RRE, EVN, EVE, OVU, OVUM, OVUP, OVMG, OVMGU, PJMG,
     NOW, H, ROUTES, TABS,

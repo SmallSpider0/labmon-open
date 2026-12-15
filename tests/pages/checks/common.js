@@ -985,6 +985,7 @@ module.exports = function register(ctx) {
     ok(!dSameDur.includes(" ~ "), `同精度时长不应重复输出 ~：${dSameDur}`);
     ok(dBig === "" && dNeg === "" && run(P, `etaRangeText(1e15, null)`) === "—", `越界/负值与 etaRangeText 应一致过滤：${dBig} / ${dNeg}`);
   });
+  registerSvgAndFilterMenu(ctx);
 };
 
 function registerPostAndNetworkRetries(ctx) {
@@ -1416,5 +1417,122 @@ function checkUiPlainLanguage(ctx) {
       deeps: Object.values(HELP_DEEP_SPECS).map(x => [x.title, x.hint || ""]),
     })`);
     checkCopy("帮助词典 HELP_SECTIONS/HELP_TIPS", helpDump);
+  });
+}
+
+function registerSvgAndFilterMenu(ctx) {
+  const {ok, t, has, findStretchedSvgIssues, checkNoStretchSvg, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, ovCtx, pjCtx, accCtx, app, page, once, run} = ctx;
+  t("common", "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位", () => {
+    // 1. 反例自测：必须精准拦截 <text>/<tspan>/<circle>/<ellipse> 与漏写 non-scaling-stroke 的描边元素
+    const badCases = [
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><text x="10" y="10">x</text></svg>', "<text>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><tspan>x</tspan></svg>', "<tspan>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><circle cx="5" cy="5" r="2"/></svg>', "<circle>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><ellipse cx="5" cy="5" rx="2" ry="1"/></svg>', "<ellipse>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" stroke="var(--accent)"/></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polyline points="0,0 10,10" stroke="#000"/></svg>', "<polyline>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><line x1="0" y1="0" x2="10" y2="10" stroke="red"/></svg>', "<line>"],
+    ];
+    for (const [sample, expect] of badCases) {
+      const errs = findStretchedSvgIssues(sample);
+      ok(errs.length > 0 && errs.some(e => e.includes(expect)), `反例应拦截 ${expect}，实际：${JSON.stringify(errs)}`);
+    }
+    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/></svg>';
+    ok(findStretchedSvgIssues(okSample).length === 0, "合法 SVG 不应误报：" + JSON.stringify(findStretchedSvgIssues(okSample)));
+
+    // 2. 存储走势折线图：末端圆点使用 HTML 百分比定位而非 SVG <circle>
+    const trendCtx = ovCtx(OV, RR);
+    const trendHtml = run(trendCtx, 'storageTrendSvg([[1000, 10], [2000, 25], [3000, 18]], {compact: false, label: "测试走势"})');
+    checkNoStretchSvg(trendHtml, "storageTrendSvg");
+    ok(!/<circle\b/i.test(trendHtml), "storageTrendSvg 不应包含 <circle>");
+    has(trendHtml, 'class="storage-trend-plot"', "应使用相对定位容器包裹折线与圆点");
+    has(trendHtml, 'class="storage-trend-dot"', "末端圆点应使用 HTML 元素定位");
+    has(trendHtml, 'vector-effect="non-scaling-stroke"', "折线描边必须带 non-scaling-stroke");
+    // 2b. #1153 算力池按需历史曲线与成员/本人占用分布 SVG 同样通过防拉伸门禁
+    const phHtml = run(trendCtx, `(() => {
+      const p = {id: "p1", label: "共享池", gpus: 4};
+      const ser = {
+        ts: [1000, 1600, 2200, 2800], bucket_s: 600, covered_buckets: 3,
+        metrics: {gpu: [40, null, 75, 80], vram_pct: [30, null, 60, 70], cpu_used: [2, null, 5, 6], cpu_pct: [20, null, 50, 55], mem_pct: [25, null, 45, 50]},
+        summary: {gpu: {avg_pct: 65, peak_pct: 80}},
+        usage: {scope: "user", mine: {gpu: [1, 1, 2, 1], gpu_h: 2.5}, others: {gpu: [1, 0, 1, 2], gpu_h: 2.0}},
+      };
+      return poolHistLineSvg(p, ser, {tab: "gpu", range: "24h"}).svg
+        + poolHistUsageSvg(p, ser, {tab: "usage", range: "24h", metric: "gpu"}, false).svg;
+    })()`);
+    ok((phHtml.match(/<svg class="ph-svg"/g) || []).length === 2, "应同时渲染 2 处算力池历史 SVG");
+    checkNoStretchSvg(phHtml, "#1153 算力池历史曲线与占用分布");
+
+    // 3. 扫描全部工作台快照与路由（含管理员、普通用户、多卡、稀疏、恶意快照）
+    for (const [label, snap, rows, me] of [
+      ["OV", OV, RR, ADMIN_ME],
+      ["OVE", OVE, RRE, ADMIN_ME],
+      ["OVS", OVS, [], ADMIN_ME],
+      ["OVU", OVU, [], USER_ME],
+      ["OVUM", OVUM, [], USER_ME],
+      ["OVUP", OVUP, [], USER_ME],
+      ["OVMG", OVMG, [], ADMIN_ME],
+      ["OVMGU", OVMGU, [], USER_ME],
+    ]) {
+      const C = accCtx(snap, me);
+      C.RR = rows;
+      for (const rt of ROUTES) {
+        checkNoStretchSvg(page(C, rt), `工作台 ${label} ${rt}`);
+      }
+    }
+    // 4. 扫描全部项目快照（展开资源区与时间线）
+    for (const [label, snap, ev] of [
+      ["PJ", PJ, EVN], ["PJE", PJE, EVE], ["PJS", PJS, {events: {}, occ: {}, colors: {}}], ["PJMG", PJMG, EVN],
+    ]) {
+      const C = pjCtx(snap, ev);
+      run(C, 'SS.set("resOpen", true); SS.set("jobsOpen", true); render(); drawTimeline();');
+      checkNoStretchSvg(app(C), `项目页 ${label}`);
+    }
+    // 5. CSS 静态检查：绝无旧 .lgsel / .lgfilt-panel / .gfilt-sel 残留
+    ok(!/\.lgsel\b|\.lgfilt-panel\b|\.lgfilt-btn\b/.test(ovHtml), "overview.html 不应残留废弃 .lgsel/.lgfilt CSS");
+    ok(!/\.gfilt-sel\b/.test(pgHtml), "page.html 不应残留废弃 .gfilt-sel CSS");
+  });
+
+  t("common", "轻量单选筛选菜单 filterMenu 唯一定义、>8 自动搜索、就地过滤与键盘导航（#1162）", () => {
+    once("filterMenu");
+    once("filterMenuSearch");
+    once("filterMenuKey");
+    const C = ovCtx(OV, RR);
+    const shortHtml = run(C, 'filterMenu({key: "k1", prefix: "状态", value: "", options: [{value: "", label: "全部"}, {value: "a", label: "甲"}], open: true})');
+    ok(!shortHtml.includes("data-fmq="), "≤8 项默认不显示搜索框");
+    ok(!shortHtml.includes("<select"), "filterMenu 不得包含原生 <select>");
+    has(shortHtml, 'role="listbox"', "展开态应有 listbox 语义");
+    has(shortHtml, 'aria-expanded="true"', "展开态触发按钮 aria-expanded 为 true");
+    const longOpts = Array.from({length: 10}, (_, i) => ({value: `v${i}`, label: `服务器-${i}`, search: `srv-${i} 服务器-${i}`}));
+    const longHtml = run(C, `filterMenu({key: "k2", prefix: "服务器", value: "v3", options: ${JSON.stringify(longOpts)}, open: true})`);
+    has(longHtml, 'data-fmq="k2"', ">8 项应自动带搜索框");
+    has(longHtml, 'class="btn fm-btn on"', "选中具体项应高亮 .on");
+    has(longHtml, 'aria-selected="true" data-fmopt="k2" data-fmval="v3"', "当前项应标 aria-selected=true");
+    // 就地搜索过滤与键盘导航（Esc 关闭、ArrowDown 移焦、Enter 选首项）
+    const vis = run(C, `(() => {
+      const opts = [
+        {dataset: {fmsearch: "srv-1 节点一"}, hidden: false, disabled: false, focused: false, clicked: false, focus() { this.focused = true; }, click() { this.clicked = true; }},
+        {dataset: {fmsearch: "srv-2 节点二"}, hidden: false, disabled: false, focused: false, clicked: false, focus() { this.focused = true; }, click() { this.clicked = true; }},
+      ];
+      const emp = {hidden: true};
+      const panel = {
+        querySelectorAll: s => s === "[data-fmopt]" ? opts : [],
+        querySelector: s => s === ".fm-empty" ? emp : s === ".fm-q" ? inp : null,
+      };
+      const inp = {value: "节点二", closest: s => s === "[data-fmpop]" ? panel : null};
+      const n1 = filterMenuSearch(inp);
+      const hid = [opts[0].hidden, opts[1].hidden, emp.hidden];
+      let closed = 0;
+      filterMenuKey({key: "ArrowDown", target: inp, preventDefault() {}}, () => closed++);
+      const f1 = opts[1].focused;
+      filterMenuKey({key: "Enter", target: inp, isComposing: false, preventDefault() {}}, () => closed++);
+      const c1 = opts[1].clicked;
+      filterMenuKey({key: "Escape", target: inp, preventDefault() {}, stopPropagation() {}}, () => closed++);
+      inp.value = "不存在";
+      const n0 = filterMenuSearch(inp);
+      return {n1, hid, f1, c1, closed, n0, empHidden: emp.hidden};
+    })()`);
+    ok(vis.n1 === 1 && vis.hid[0] === true && vis.hid[1] === false && vis.hid[2] === true, "搜索过滤异常：" + JSON.stringify(vis));
+    ok(vis.f1 && vis.c1 && vis.closed === 1 && vis.n0 === 0 && vis.empHidden === false, "键盘导航或空态异常：" + JSON.stringify(vis));
   });
 }

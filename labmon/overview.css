@@ -636,8 +636,10 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .rr-ti { font-family: var(--mono); font-weight: 600; color: var(--accent); white-space: nowrap; }
 .rr-tn { overflow-wrap: anywhere; color: var(--fg); }
 .rt-form { display: flex; flex-direction: column; gap: 8px; }
-.rt-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
-.rt-form select, .rt-form input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.rt-form label, .rt-fld { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.rt-lbl { font-size: 12px; color: var(--muted); }
+.rt-opts { margin-top: 0; }
+.rt-form input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
 .rr > .ico { flex: none; width: 15px; height: 15px; margin-top: 3px; color: var(--faint); opacity: 0; }
 .rr:focus-visible > .ico { opacity: 1; }
 @media (hover: hover) and (pointer: fine) { .rr:hover > .ico { opacity: 1; } }
@@ -657,23 +659,34 @@ tr.sch-child td:first-child { padding-left: 22px; }
            border-left: 2px solid var(--line); font-size: 12px; color: var(--muted); }
 .rr-kids > .k { font-weight: 600; }
 .rr-kids > span:nth-child(3n) { color: var(--fg); overflow-wrap: anywhere; }
-/* 记录页：顶栏选项卡是分类；工具栏是搜索与两个下拉，选上的条件列成可去掉的小签 */
-.lgbar-wrap, .lgbar-wrap.popw { position: relative; display: block; width: 100%; }
+/* 记录页：顶栏选项卡为主视图；工具栏单层展示搜索、时间窗分段与各维度轻量单选弹出按钮，选上的条件列成可去掉的小签 */
+.lgbar-wrap { position: relative; display: block; width: 100%; }
 .lgbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.lgfilt-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 10px; border-radius: 8px; font-size: 12.5px; }
-.lgfilt-btn.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
-.lgfilt-cnt { padding: 0 5px; font-size: 11px; line-height: 1.5; }
-.lgfilt-panel { position: absolute; top: calc(100% + 6px); left: 0; z-index: 8; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-                padding: 10px 12px; max-width: 100%; border: 1px solid var(--line); border-radius: 10px; background: var(--card);
-                box-shadow: 0 8px 24px rgba(15, 23, 42, .12); }
-.lgq, .lgsel { position: relative; display: inline-flex; align-items: center; min-height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); }
-.lgq { flex: 1 1 220px; max-width: 360px; }
-.lgq > .ico, .lgsel > .ico { position: absolute; left: 9px; width: 15px; height: 15px; pointer-events: none; }
+.lgq { position: relative; display: inline-flex; align-items: center; min-height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); flex: 1 1 200px; max-width: 340px; }
+.lgq > .ico { position: absolute; left: 9px; width: 15px; height: 15px; pointer-events: none; }
 .lgq input { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 12.5px; color: var(--fg); padding: 6px 10px 6px 31px; outline: none; }
-.lgsel select { border: 0; background: transparent; font: inherit; font-size: 12.5px; color: var(--fg); color-scheme: light dark;
-                padding: 6px 10px 6px 31px; max-width: 220px; cursor: pointer; outline: none; }
-.lgq:focus-within, .lgsel:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
-.lgsel.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
+.lgq:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.seg.lgdays { margin-left: 0; border-radius: 8px; background: var(--card); }
+.seg.lgdays button { min-height: 30px; padding: 4px 10px; font-size: 12.5px; }
+.seg.lgdays button + button { border-left: 1px solid var(--line); }
+.seg.lgdays button.on { background: color-mix(in srgb, var(--accent) 13%, var(--card)); color: var(--accent); font-weight: 600; }
+/* 轻量自绘单选筛选菜单（common.js filterMenu，#1162）：无原生 <select>、无绝对定位叠图标，选项 >8 自动带搜索 */
+.fmw { max-width: 100%; }
+.fm-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; max-width: min(240px, 100%); padding: 4px 10px; border-radius: 8px; font-size: 12.5px; white-space: nowrap; }
+.fm-btn.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, var(--card)); color: var(--accent); font-weight: 600; }
+.fm-pre { color: var(--muted); font-weight: 400; flex: none; }
+.fm-btn.on .fm-pre { color: color-mix(in srgb, var(--accent) 76%, var(--muted)); }
+.fm-val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-pop { padding: 5px; min-width: 196px; max-width: min(320px, calc(100vw - 24px)); display: flex; flex-direction: column; overflow: hidden; }
+.fm-qwrap { padding: 3px 3px 6px; border-bottom: 1px solid var(--line); margin-bottom: 4px; flex: none; }
+.fm-q { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; font-size: 12.5px; padding: 5px 8px; outline: none; }
+.fm-q:focus { border-color: var(--accent); background: var(--card); }
+.fm-list { overflow-y: auto; max-height: min(52vh, 320px); overscroll-behavior: contain; }
+.fm-opt[hidden] { display: none; }
+.fm-dot { flex: none; margin: 0; }
+.fm-cnt { flex: none; margin-left: auto; font-size: 11px; color: var(--muted); padding-left: 8px; }
+.fm-empty { padding: 10px 8px; text-align: center; }
+.fm-empty[hidden] { display: none; }
 .lgon { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .lgnote { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: color-mix(in srgb, var(--line) 42%, var(--card)); }
 .lgchip { display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: 14px; padding: 2px 6px 2px 9px; font: inherit; font-size: 12px; cursor: pointer;
@@ -923,7 +936,9 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .drive-trash-note { margin-top: 4px; line-height: 1.45; }
 .storage-trend { margin-top: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); }
 .storage-trend-hd, .storage-trend-ft { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
-.storage-trend-svg { display: block; width: 100%; height: 54px; margin: 4px 0 2px; }
+.storage-trend-plot { position: relative; width: 100%; height: 54px; margin: 4px 0 2px; }
+.storage-trend-svg { display: block; width: 100%; height: 100%; }
+.storage-trend-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
 .storage-trend-empty { margin-top: 8px; }
 .storage-bk-hd { margin: 10px 0 4px; }
 .storage-bktbl td.dkb { min-width: 140px; }
@@ -2687,10 +2702,12 @@ body.more-open { overflow: hidden; }
   .rs { grid-template-columns: 5.8em minmax(0, 1fr); gap: 3px 8px; }   /* 主机资源行：条占满右列，多段数值放条正下方，不把条挤扁 */
   .rs > .v { grid-column: 2; margin-bottom: 6px; }
   .lgq { flex: 1 1 100%; max-width: none; }
-  .lgbar .lgsel { flex: 1 1 auto; min-width: 0; max-width: 100%; }
-  .lgfilt-panel { position: static; margin-top: 6px; padding: 8px; box-shadow: none; gap: 6px; }
-  .lgsel { flex: 1 1 calc(50% - 4px); min-width: 0; max-width: 100%; }
-  .lgsel select { width: 100%; max-width: 100%; min-width: 0; }
+  .seg.lgdays { max-width: 100%; }
+  .seg.lgdays button { padding: 4px 8px; font-size: 12px; }
+  .lgbar .fmw { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  .fm-btn { max-width: 100%; }
+  .fm-pop { max-width: none; }
+  .fm-list { max-height: min(50vh, 320px); }
   .rchip { max-width: min(100%, 16em); }
   .rl.long .rr-tm { min-width: auto; }
   .rr { gap: 7px; }

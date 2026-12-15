@@ -848,15 +848,16 @@ module.exports = function register(ctx) {
     has(rootHtml, "（根目录下的文件）</code> <span class=\"mut num\">2.0 GiB</span>", "根目录仅汇总 . 与空路径，不得把未拆分一级目录 alpha 重复算入");
     has(rootHtml, "alpha/</code> <span class=\"mut num\">10.0 GiB</span>", "未拆分一级目录 alpha 应独立显示 10.0 GiB");
 
-    // 10. P2-3 回归：记录页筛选面板走 POP 单例，Esc 关闭并回焦触发按钮 #lgfilt-btn
+    // 10. P2-3 / #1162 回归：记录页单层筛选浮层走 POP 单例，Esc 关闭并回焦触发按钮 #fm-lg_cat
     const AL = accCtx(OV, ADMIN_ME, "#/log");
     run(AL, 'LOG = {key: "", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
-    clickOn(AL, "button[data-lg]", {lg: "filt"});
-    ok(run(AL, 'POP && POP.k === "menu:lgfilt" && POP.trigger === "lgfilt-btn"'), "点击筛选按钮应走 POP 单例并记录 trigger");
-    has(el(AL, "view").innerHTML, 'id="lgfilt-panel"', "展开态应渲染筛选面板");
-    run(AL, 'FOC_LOG = null; const btn = {focus() { FOC_LOG = "lgfilt-btn"; }}; const _origGet = document.getElementById; document.getElementById = id => id === "lgfilt-btn" ? btn : _origGet.call(document, id);');
+    const fmBtn = {id: "fm-lg_cat", dataset: {fmenu: "lg:cat"}, disabled: false, tagName: "BUTTON", closest: q => (q === "[data-fmenu]" || q === ".popw") ? fmBtn : null};
+    fire(AL, "click", fmBtn);
+    ok(run(AL, 'POP && POP.k === "menu:fm:lg:cat" && POP.trigger === "fm-lg_cat"'), "点击分类筛选按钮应走 POP 单例并记录 trigger");
+    has(el(AL, "view").innerHTML, 'id="fm-lg_cat-panel"', "展开态应一步渲染单层选项浮层");
+    run(AL, 'FOC_LOG = null; const btn = {focus() { FOC_LOG = "fm-lg_cat"; }}; const _origGet = document.getElementById; document.getElementById = id => id === "fm-lg_cat" ? btn : _origGet.call(document, id);');
     fire(AL, "keydown", {dataset: {}, closest: () => null, matches: () => false}, {key: "Escape"});
     ok(run(AL, 'POP === null'), "按 Esc 应关闭记录筛选 POP");
-    ok(run(AL, 'FOC_LOG === "lgfilt-btn"'), "按 Esc 关闭记录筛选后应回焦至 #lgfilt-btn，实际：" + run(AL, 'FOC_LOG'));
+    ok(run(AL, 'FOC_LOG === "fm-lg_cat"'), "按 Esc 关闭记录筛选后应回焦至 #fm-lg_cat，实际：" + run(AL, 'FOC_LOG'));
   });
 };
