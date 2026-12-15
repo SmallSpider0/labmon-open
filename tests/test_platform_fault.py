@@ -162,13 +162,16 @@ class PlatformFaultTest(SmallTest):
                 save_json(fleet.state_file("auto_recover.json"), {"skip": {"srv-a": True} if enabled else {}})
                 fleet._save_state({"srv-a": {"fails": 3, "since": self.now - 300}})
                 self.cli.jobs.reset_mock()
-                self.cli.jobs.side_effect = [[], self._job_page(), self._job_page(a)]
+                self.cli.jobs.side_effect = [[], [], self._job_page(), self._job_page(a)]
                 self.cli.roles.return_value = [{"portMap": {"22": 15001}}]
                 start = mock.Mock()
                 self.tick(self.now, start)
                 self.assertIsNone(fleetops.host_fault("srv-a"))
                 self.tick(self.now + 1799, start)
-                self.cli.jobs.assert_called_once_with("job-a", pool_name="pool-pub")
+                self.assertEqual(self.cli.jobs.call_args_list, [
+                    mock.call("job-a", pool_name="pool-pub"),
+                    mock.call("job-a"),
+                ])
                 self.tick(self.now + 1800, start)
                 retry_at = self.now + 1800 + fleetops.RECOVER_ERR_COOL_S
                 self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-a"]["until"], retry_at)
@@ -177,7 +180,12 @@ class PlatformFaultTest(SmallTest):
                 self.assertIsNotNone(fleetops.host_fault("srv-a"))
                 self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-a"]["until"], retry_at + 1800)
                 self.tick(retry_at + 1800, start)
-                self.assertEqual(self.cli.jobs.call_args_list, [mock.call("job-a", pool_name="pool-pub")] * 3)
+                self.assertEqual(self.cli.jobs.call_args_list, [
+                    mock.call("job-a", pool_name="pool-pub"),
+                    mock.call("job-a"),
+                    mock.call("job-a", pool_name="pool-pub"),
+                    mock.call("job-a", pool_name="pool-pub"),
+                ])
                 fleet._save_state({"srv-a": {"fails": 0, "last": retry_at + 1800}})
                 self.tick(retry_at + 1801, start)
                 self.assertIsNone(fleetops.host_fault("srv-a"))
@@ -350,8 +358,11 @@ class PlatformFaultTest(SmallTest):
         fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now + fleetops.FAULT_RECHECK_S,
                                    start_fn=start, notify_fn=mock.Mock(), human=human)
         self.assertEqual(self.cli.roles.call_args_list, [mock.call("jid-srv-priv")])
-        self.assertEqual(self.cli.jobs.call_args_list, [mock.call("job-priv", pool_name="pool-priv")])
-        human.assert_called_once()
+        self.assertEqual(self.cli.jobs.call_args_list, [
+            mock.call("job-priv", pool_name="pool-priv"),
+            mock.call("job-priv"),
+        ])
+        self.assertEqual(human.call_count, 2)  # roles→jobs 与 pool_fallback 回退各 1 次 human
         start.assert_called_once_with("recover", self.cfg, ids=["srv-priv"], down_since=self.now - 900)
 
     def test_fault_recheck_round_robin_prevents_starvation(self):

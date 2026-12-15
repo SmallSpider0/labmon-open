@@ -38,7 +38,14 @@ class StopTest(_FleetFixture, MediumTest):
         cli.roles = lambda jid: [{"portMap": {"22": "15155"}}]
         cli.clone = lambda jid: {"taskName": "ALICE", "cloneTaskRoleVOList": [
             {"cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15155"}]}]}
-        cli.jobs = mock.Mock(side_effect=[[self.job], poll_error or [], [], [dict(self.job, id="new")]])
+        stopped_job = dict(self.job, runningCount=0)
+        if poll_error is not None:
+            cli.jobs = mock.Mock(side_effect=[[self.job], poll_error])
+        elif isinstance(result, Exception):
+            # 停机请求超时后会转入轮询确认；模拟平台旧作业仍活跃直至等待超时，从而停机结果未知
+            cli.jobs = mock.Mock(return_value=[self.job])
+        else:
+            cli.jobs = mock.Mock(side_effect=[[self.job], [stopped_job], [stopped_job], [dict(self.job, id="new"), stopped_job]])
         cli.submit = mock.Mock()
         reply = io.BytesIO(json.dumps({"code": result}).encode()) if isinstance(result, int) else result
         cli.http.open = mock.Mock(side_effect=[reply])

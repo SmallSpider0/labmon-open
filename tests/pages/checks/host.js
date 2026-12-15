@@ -1851,5 +1851,20 @@ function registerRenewAlertTier(ctx) {
     }
     ok(edgeRes.memKaRes.alH.length === 0 && edgeRes.memKaRes.fal.length === 0, "管理员视角 member_auto 主机普通开保活失败不应误报续租恢复红警：" + JSON.stringify(edgeRes.memKaRes));
     ok(edgeRes.borrowDedupItems.length === 1, "借用机同时存在于 D.hosts 与 D.fleet.servers 时首页告警去重只计 1 次：" + JSON.stringify(edgeRes.borrowDedupItems));
+    // #1150 P2-2：未决提交硬熔断与 blocked 并存时，前端必须提示硬熔断停止自动续租，绝不误承诺强续
+    const tripRes = run(CA, `(() => {
+      const f = fops();
+      const prevRec = f.auto_recover, prevAr = f.auto_renew;
+      f.auto_recover = { enabled: true, tried: { "srv-trip": { phase: "submitting", submit_sent: true, ok: null, hard_tripped: true } } };
+      f.auto_renew = { enabled: true, window_h: 24, force_renew_min: 30, enabled_by_id: { "srv-trip": true }, blocked: { "srv-trip": "上次提交结果未确认，已硬熔断待核对" }, skip: {}, tried: {} };
+      const srv = { id: "srv-trip", holder: "ALICE", label: "ALICE", pool: "pool-a", lease_end: D.generated + 3600 };
+      const meta = renewAlertMeta(null, srv);
+      const al = fleetLeaseAlert(srv) || "";
+      f.auto_recover = prevRec; f.auto_renew = prevAr;
+      return { kind: meta.kind, badge: meta.badge.label, note: meta.note, al };
+    })()`);
+    ok(tripRes.kind === "submit_trip" && tripRes.badge === "提交待核对", "未决提交硬熔断应显提交待核对：" + JSON.stringify(tripRes));
+    ok(tripRes.al.includes("硬熔断") && !tripRes.al.includes("将于到期前"), "未决提交硬熔断告警绝不误承诺强续：" + tripRes.al);
+    ok(!tripRes.note.includes("将于到期前"), "未决提交硬熔断卡片提示绝不误承诺强续：" + tripRes.note);
   });
 }

@@ -45,7 +45,19 @@ PAGE = "/algorithmDeveloped/jobManagement"       # 作业管理页：网页发�
 
 
 class PlatformError(Exception):
-    pass
+    def __init__(self, msg: str = "", *, http_status: int | None = None) -> None:
+        super().__init__(msg)
+        self.http_status = http_status
+
+
+def is_http_404(exc: BaseException) -> bool:
+    """精确判定 PlatformError 是否属于 HTTP 404（优先校验 http_status，无状态码时仅匹配消息开头 404，绝不误匹配路径中含 404 的作业 ID，#1150）。"""
+    if not isinstance(exc, PlatformError) or isinstance(exc, (AuthError, Refused, TransientError)):
+        return False
+    code = getattr(exc, "http_status", None)
+    if code is not None:
+        return int(code) == 404
+    return bool(re.match(r"^(?:HTTP\s+Error\s+)?404(?:\b|$)", str(exc).strip(), re.I))
 
 
 class AuthError(PlatformError):
@@ -374,6 +386,7 @@ def drop_session(user: str) -> None:
 
 
 JOB_PAGE_SIZE = 50
+STOP_TIMEOUT = 90  # /workManage/stop 停多卡容器常耗时超过默认 30s，单处透传更宽裕超时而不改默认 30s
 
 
 class JobPage(list[dict]):
@@ -432,24 +445,52 @@ def job_id(row: dict) -> str | None:
 
 _SUBMIT_ID_KEYS = ("id", "workTaskId", "taskId", "jobId")
 _SUBMIT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
-_SUBMIT_ID_NOISE = frozenset({"ok", "success", "true", "false", "null", "none"})
+_SUBMIT_HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+_SUBMIT_MIN_INT_ID = 100_000
+_SUBMIT_ID_NOISE = frozenset({
+    "ok", "success", "succeed", "succeeded", "done", "created", "submitted", "accepted",
+    "running", "true", "false", "null", "none", "nil", "yes", "no", "error", "fail", "failed",
+})
 
 
 def submitted_job_id(resp: Any) -> str | None:
-    """从 addWorkTask 返回的 data 提取可验证的新作业 id；无明确 id 时返回 None。"""
+    """从 addWorkTask 返回的 data 提取可验证的新作业 id；无明确 id 时返回 None。
+    - 字典显式 ID 键（_SUBMIT_ID_KEYS）可靠提取，拦截 0/负数/噪声词；
+    - 标量整数拦截受影响行数/HTTP 状态码等小整数（< _SUBMIT_MIN_INT_ID）；
+    - 标量字符串仅接受长数字（≥6 位）或合理形态的作业 ID（≥8 位含数字，或 ≥16 位纯 hex），排除通用状态词。"""
     if isinstance(resp, dict):
         for k in _SUBMIT_ID_KEYS:
             v = resp.get(k)
-            if v not in (None, "") and not isinstance(v, bool):
-                s = str(v).strip()
-                if s:
-                    return s
+            if v in (None, "") or isinstance(v, bool):
+                continue
+            if isinstance(v, int):
+                if v > 0:
+                    return str(v)
+                continue
+            s = str(v).strip()
+            if not s or not _SUBMIT_ID_RE.match(s) or s.lower() in _SUBMIT_ID_NOISE:
+                continue
+            if s.lstrip("-").isdigit():
+                try:
+                    if int(s) <= 0:
+                        continue
+                except ValueError:
+                    continue
+            return s
         return None
     if isinstance(resp, int) and not isinstance(resp, bool):
-        return str(resp) if resp > 0 else None
+        return str(resp) if resp >= _SUBMIT_MIN_INT_ID else None
     if isinstance(resp, str):
         s = resp.strip()
-        if s and _SUBMIT_ID_RE.match(s) and s.lower() not in _SUBMIT_ID_NOISE:
+        if not s or not _SUBMIT_ID_RE.match(s) or s.lower() in _SUBMIT_ID_NOISE:
+            return None
+        if s.lstrip("-").isdigit():
+            try:
+                v_int = int(s)
+            except ValueError:
+                return None
+            return s if not s.startswith("-") and len(s) >= 6 and v_int >= _SUBMIT_MIN_INT_ID else None
+        if (len(s) >= 8 and any(ch.isdigit() for ch in s)) or _SUBMIT_HEX_ID_RE.fullmatch(s):
             return s
     return None
 
@@ -470,6 +511,7 @@ class JobInventory:
     reason: str | None = None
     task_name: str = ""
     pool_name: str = ""
+    pool_fallback_used: bool = False
 
     def exact(self, *, task_name: str | None = None, pool_name: str | None = None) -> list[dict]:
         """在结果侧严格按作业名与资源池精确过滤（防平台子串模糊匹配或忽略 poolName）。"""
@@ -493,9 +535,9 @@ def _jobs_supported_kwargs(fn: Any) -> set[str] | None:
     return set(sig.parameters)
 
 
-def _call_jobs(cli: Any, task_name: str = "", *, pool_name: str = "",
-               page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> list[dict]:
-    """兼容真实 Client.jobs 与旧签名 stub 客户端（如 jobs(task_name="", page_num=1)）。"""
+def _call_jobs_meta(cli: Any, task_name: str = "", *, pool_name: str = "",
+                    page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> tuple[list[dict], bool]:
+    """兼容真实 Client.jobs 与旧签名 stub 客户端；返回 (页列表, 是否实际向服务端传了 pool_name)。"""
     fn = cli.jobs
     supported = _jobs_supported_kwargs(fn)
     kw: dict[str, Any] = {}
@@ -509,19 +551,25 @@ def _call_jobs(cli: Any, task_name: str = "", *, pool_name: str = "",
         kw["page_size"] = page_size
     args = (task_name,) if task_name else ()
     try:
-        return fn(*args, **kw)
+        return fn(*args, **kw), ("pool_name" in kw)
     except TypeError:
         # 仅在 Mock.side_effect 签名窄于 spec 时回退可安全省略的可选过滤参数；绝不静默丢弃 page_num > 1
         if "page_size" in kw:
             kw.pop("page_size")
             try:
-                return fn(*args, **kw)
+                return fn(*args, **kw), ("pool_name" in kw)
             except TypeError:
                 pass
         if "pool_name" in kw:
             kw.pop("pool_name")
-            return fn(*args, **kw)
+            return fn(*args, **kw), False
         raise
+
+
+def _call_jobs(cli: Any, task_name: str = "", *, pool_name: str = "",
+               page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> list[dict]:
+    """兼容真实 Client.jobs 与旧签名 stub 客户端（如 jobs(task_name="", page_num=1)）。"""
+    return _call_jobs_meta(cli, task_name, pool_name=pool_name, page_num=page_num, page_size=page_size)[0]
 
 
 def _page_meta(page: list[dict], page_size: int) -> tuple[int | None, int | None, int | None, bool, bool]:
@@ -530,13 +578,10 @@ def _page_meta(page: list[dict], page_size: int) -> tuple[int | None, int | None
     return None, None, None, False, jobs_truncated(page)
 
 
-def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
-                  max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
-                  human: Callable[[], None] | None = None,
-                  stop_if: Callable[[list[dict]], bool] | None = None) -> JobInventory:
-    """受控读取最多 max_pages 页作业并去重合并（唯一多页聚合入口）。
-    防服务端重复返回首页或翻页期间元数据冲突；不把未读完的历史伪装成完整集合。
-    stop_if：可选早停断言，每页合并去重后若返回 True 则不再继续翻页（保留 history_complete=False）。"""
+def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
+                        max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
+                        human: Callable[[], None] | None = None,
+                        stop_if: Callable[[list[dict]], bool] | None = None) -> tuple[JobInventory, bool]:
     limit = max(1, int(max_pages))
     eff_size = max(1, min(page_size, JOB_PAGE_SIZE))
     all_rows: list[dict] = []
@@ -547,15 +592,18 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
     pages: int | None = None
     anomaly: str | None = None
     reached_end = False
+    sent_pool = False
 
     for page_num in range(1, limit + 1):
         if page_num > 1 and human is not None:
             human()
         try:
-            page = _call_jobs(cli, task_name, pool_name=pool_name, page_num=page_num, page_size=page_size)
+            page, used_pool = _call_jobs_meta(cli, task_name, pool_name=pool_name, page_num=page_num, page_size=page_size)
         except TypeError:
             anomaly = "客户端不支持分页查询"
             break
+        if page_num == 1:
+            sent_pool = used_pool
         if not isinstance(page, list):
             anomaly = "作业列表返回格式异常"
             break
@@ -572,7 +620,7 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
                 rows = unique_jobs(all_rows)
                 return JobInventory(rows=rows, history_complete=True, pages_read=1,
                                     total=total if total is not None else len(rows),
-                                    reason=None, task_name=task_name, pool_name=pool_name)
+                                    reason=None, task_name=task_name, pool_name=pool_name), sent_pool
             if p_conflict:
                 anomaly = "分页元数据异常或冲突"
                 break
@@ -583,7 +631,7 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
                 rows = unique_jobs(all_rows)
                 return JobInventory(rows=rows, history_complete=False, pages_read=1,
                                     total=total, reason="已命中目标，停止继续翻页",
-                                    task_name=task_name, pool_name=pool_name)
+                                    task_name=task_name, pool_name=pool_name), sent_pool
             continue
 
         if p_conflict or (p_resp_num is not None and p_resp_num != page_num):
@@ -596,7 +644,9 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
             anomaly = "翻页期间作业总数变化"
         elif total is None and p_total is not None:
             total = p_total
-        if pages is None and p_pages is not None:
+        if pages is not None and p_pages is not None and p_pages != pages:
+            anomaly = "翻页期间作业总页数变化"
+        elif pages is None and p_pages is not None:
             pages = p_pages
 
         all_rows.extend(r for r in page if isinstance(r, dict))
@@ -614,7 +664,7 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
     rows = unique_jobs(all_rows)
     if anomaly is not None:
         return JobInventory(rows=rows, history_complete=False, pages_read=pages_read,
-                            total=total, reason=anomaly, task_name=task_name, pool_name=pool_name)
+                            total=total, reason=anomaly, task_name=task_name, pool_name=pool_name), sent_pool
     complete = (
         reached_end
         and (total is None or len(rows) == total)
@@ -622,7 +672,42 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
     )
     reason = None if complete else f"历史记录超过单次读取上限（已读 {pages_read} 页）"
     return JobInventory(rows=rows, history_complete=complete, pages_read=pages_read,
-                        total=total, reason=reason, task_name=task_name, pool_name=pool_name)
+                        total=total, reason=reason, task_name=task_name, pool_name=pool_name), sent_pool
+
+
+def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
+                  max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
+                  human: Callable[[], None] | None = None,
+                  stop_if: Callable[[list[dict]], bool] | None = None,
+                  pool_fallback: bool = False) -> JobInventory:
+    """受控读取最多 max_pages 页作业并去重合并（唯一多页聚合入口）。
+    防服务端重复返回首页或翻页期间元数据冲突；不把未读完的历史伪装成完整集合。
+    stop_if：可选早停断言，每页合并去重后若返回 True 则不再继续翻页（保留 history_complete=False）。
+    pool_fallback：当实际向服务端传了 pool_name 且返回无任何目标池行时，受控回退一次仅按 task_name 查询，
+    保留 task_name / pool_name 范围由调用方经 exact() 在客户端严格精确过滤（防中文/括号 poolName 服务端过滤失效）。"""
+    inv, sent_pool = _job_inventory_once(
+        cli, task_name=task_name, pool_name=pool_name,
+        max_pages=max_pages, page_size=page_size, human=human, stop_if=stop_if,
+    )
+    need_fb = (
+        not any(r.get("poolName") == pool_name for r in inv.rows)
+        or (inv.history_complete and not inv.exact(task_name=task_name, pool_name=pool_name))
+    )
+    if pool_fallback and sent_pool and task_name and pool_name and need_fb:
+        if human is not None:
+            human()
+        fb_pages = max(2, max_pages)
+        fb, _ = _job_inventory_once(
+            cli, task_name=task_name, pool_name="",
+            max_pages=fb_pages, page_size=page_size, human=human, stop_if=stop_if,
+        )
+        return JobInventory(
+            rows=fb.rows, history_complete=fb.history_complete,
+            pages_read=inv.pages_read + fb.pages_read, total=fb.total,
+            reason=fb.reason, task_name=task_name, pool_name=pool_name,
+            pool_fallback_used=True,
+        )
+    return inv
 
 
 class Client:
@@ -639,26 +724,30 @@ class Client:
             with self.http.open(url, timeout=self.timeout) as r:
                 return r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            if 500 <= int(getattr(e, "code", 0) or 0) <= 599:
-                raise TransientError(f"{url} 请求失败：{e}") from None
-            raise PlatformError(f"{url} 请求失败：{e}") from None
+            code = int(getattr(e, "code", 0) or 0)
+            if 500 <= code <= 599:
+                raise TransientError(f"{url} 请求失败：{e}", http_status=code) from None
+            raise PlatformError(f"{url} 请求失败：{e}", http_status=code or None) from None
         except (OSError, http.client.HTTPException) as e:
             raise TransientError(f"{url} 请求失败：{e}") from None
 
-    def call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    def call(self, method: str, path: str, body: dict[str, Any] | None = None, *,
+             timeout: float | None = None) -> Any:
         hdr = {"Content-Type": "application/json;charset=UTF-8", "Accept": "application/json, text/plain, */*",
                "Origin": self.base, "Referer": self.base + (PAGE if self.token else "/login")}
         if self.token:
             hdr["Authorization"] = self.token
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else (b"" if method == "POST" else None)
         req = urllib.request.Request(self.base + "/api" + path, data=data, method=method, headers=hdr)
+        req_timeout = self.timeout if timeout is None else timeout
         try:
-            with self.http.open(req, timeout=self.timeout) as r:
+            with self.http.open(req, timeout=req_timeout) as r:
                 d = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            if 500 <= int(getattr(e, "code", 0) or 0) <= 599:
-                raise TransientError(f"{path} 请求失败：{e}") from None
-            raise PlatformError(f"{path} 请求失败：{e}") from None
+            code = int(getattr(e, "code", 0) or 0)
+            if 500 <= code <= 599:
+                raise TransientError(f"{path} 请求失败：{e}", http_status=code) from None
+            raise PlatformError(f"{path} 请求失败：{e}", http_status=code or None) from None
         except (OSError, http.client.HTTPException) as e:
             raise TransientError(f"{path} 请求失败：{e}") from None
         except ValueError:
@@ -709,8 +798,8 @@ class Client:
     def roles(self, jid: str | int) -> list[dict]:
         return (self.call("GET", f"/workManage/getWorkTaskInfo/{jid}") or {}).get("workTaskRoleVOList") or []
 
-    def stop(self, jid: str | int) -> None:
-        self.call("POST", f"/workManage/stop?id={jid}")
+    def stop(self, jid: str | int, *, timeout: float | None = None) -> None:
+        self.call("POST", f"/workManage/stop?id={jid}", timeout=STOP_TIMEOUT if timeout is None else timeout)
 
     def clone(self, jid: str | int) -> dict:
         return self.call("POST", f"/workManage/clone?id={jid}")

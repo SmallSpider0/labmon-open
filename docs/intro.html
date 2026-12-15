@@ -1840,14 +1840,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text x="510" y="24" text-anchor="middle">满 150 秒 → 掉线</text>
           <text class="lbl-r" x="600" y="46" text-anchor="middle">连上一次 → 恢复</text>
           <text class="m" x="60" y="150">工作台：每分钟一次</text>
-          <text class="s" x="300" y="150">掉线后按租期、平台能否打开给原因，弹通知</text>
+          <text class="s" x="300" y="150">操作与交接宽限期不计掉线；掉线后按租期/平台给原因并通知</text>
         </svg>
       </div>
-      <figcaption>判定发生在满 150 秒后的第一次探测：工作台是第 4 次连不上时（图），项目看板缺省 2 分钟采集一次，是第 3 次（约 4 分钟）。正在做平台操作（续租、换人、关机）的主机连不上是预期的，不算掉线。</figcaption>
+      <figcaption>判定发生在满 150 秒后的第一次探测：工作台是第 4 次连不上时（图），项目看板缺省 2 分钟采集一次，是第 3 次（约 4 分钟）。正在做平台操作（续租、换人、关机）及刚收尾交接的主机连不上是预期的，不算掉线。</figcaption>
     </figure>
     <details><summary>掉线时先查什么？</summary><div class="in">
       <ul>
-        <li>先看租期和平台状态，再检查网络。正在续租、换人或关机时，预期中的短暂断开不计掉线。</li>
+        <li>先看租期和平台状态，再检查网络。正在续租、换人、关机或刚完成平台交接时，预期中的短暂断开不计掉线。</li>
         <li>主机能连通但 worker 状态过旧时，先查「记录」确认 worker 是否还在运行，避免重复启动。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#连通内网与租期">workbench.md「连通、内网与租期」</a></p>

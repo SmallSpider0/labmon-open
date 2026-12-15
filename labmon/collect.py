@@ -678,12 +678,12 @@ def _add_util(uh: dict, host: str | None, util: list[float | None] | None, t: fl
         _add_hourly(uh, host, sum(u) / len(u), t)
 
 
-def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None) -> dict:
+def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None, *, t: float | None = None) -> dict:
     """项目快照。probes：各主机的 (探针结果, 错误)；lan：lan.gather 给的内网状态，不在内网时远程主机这轮没探（沿用上次的数据，不计连不上）；
     glob_snap：工作台的全局快照（collect 读好的，不给就读一次）。
     步骤：主机（_hosts）→ 采样历史（_history）→ 队列到车道与任务（_lanes）→ 计划项（_groups）→ 主机级告警（_host_alerts）→ 暂时没实验（_no_work）。
     状态（进度采样、挂起、分段、自动归组的配色、各主机的连通状态）在 out_dir/.labmon/state.json，这里读一次、最后写一次。"""
-    t = time.time()
+    t = time.time() if t is None else float(t)
     sd = out_dir / ".labmon"
     sd.mkdir(parents=True, exist_ok=True)
     state = load_json(sd / "state.json", {})
@@ -778,6 +778,9 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
     lent = {e["id"]: e["borrow"] for e in glob_snap.get("hosts", []) if e.get("borrow")}   # 借来的主机：没有就用主机清单里记的
     busy = {e["id"]: e["busy"] for e in glob_snap.get("hosts", []) if e.get("busy")}       # 各卡的吃满程度（工作台那一轮 overview.gpu_busy 算好的，#51）
     busy_ops = FO.busy_ops()
+    cur_op: dict | None = None
+    renew_st: dict | None = None
+    grace_loaded = False
     faults = FO.auto_recover_state()["platform_fault"]
     owner_admin = _owner_is_admin(cfg["id"])
     try:
@@ -827,12 +830,33 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             CP.attach_caps(rhd, h, pool_map={})
             snap["hosts"].append(rhd)
             continue
-        bop = busy_ops.get(h["id"])
-        # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；在途平台操作期间连不上是预期的，暂停计数且保留既有健康历史（#562）
+        w_entry = w_hosts.get(h["id"]) or {}
+        fid = str((w_entry.get("platform") or {}).get("fleet_id") or h.get("fleet_server") or "")
+        if not fid:
+            fs = fleet_server_for_host(h)
+            if fs is not None:
+                fid = str(fs["id"])
+        bop = busy_ops.get(h["id"]) or (busy_ops.get(fid) if fid else None)
+        grace: dict | None = None
+        if p is None and not bop and not (lan_off and LK.needs_lan(h, caps=hcaps)):
+            if not grace_loaded:
+                cur_op = FO.op()
+                renew_st = FO.R.state()
+                grace_loaded = True
+            grace = FO.host_op_grace(h["id"], fid=fid or None, now=t, last_ok=hs.get("last_ok"),
+                                     cur_op=cur_op, renew_st=renew_st)
+        had_down = bool(hs.get("down"))
+        # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；
+        # 在途平台操作期间暂停计数；交接宽限期（host_op_grace）内推进计数但暂不落新的 hs["down"] 抑制误报，宽限期满仍离线自动升级（#562/#1150）
         if not (p is None and bop):
-            if link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t) == "down":
+            step = link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t)
+            if step == "down" and grace is None:
                 hs["down"] = err
-        hd, le = _probe_host_card(h, hcaps, p, err, lent, bop, owner_admin, w_hosts, pm, cfg)
+        if p is not None:
+            hs["last_ok"] = round(t, 3)
+        show_grace = grace is not None and (not had_down or grace.get("phase") == "handoff")
+        show_op = bop or ({"kind": grace["kind"], "label": grace["label"]} if show_grace and grace is not None else None)
+        hd, le = _probe_host_card(h, hcaps, p, err, lent, show_op, owner_admin, w_hosts, pm, cfg)
         if p is None:
             p = load_json(last_path, None)            # 显示上一次的数据，并标明过期
             hd["stale"] = p is not None
@@ -841,14 +865,10 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             save_json(last_path, p)
         raw_by_host[h["id"]] = p
         if not hd["ok"] and faults:
-            e = w_hosts.get(h["id"]) or {}
-            sid = (e.get("platform") or {}).get("fleet_id")
-            if not sid:
-                fs = fleet_server_for_host(h)
-                sid = fs["id"] if fs else h["id"]
+            sid = fid or h["id"]
             if fault := FO.host_fault(sid, faults):
                 hd["platform_fault"] = fault
-        if hs.get("down") and not bop and not hd.get("platform_fault"):
+        if hs.get("down") and not bop and not show_grace and not hd.get("platform_fault"):
             alerts.append(host_down_alert(hcaps, h["id"], h["label"], fails=hs["fails"], since=hs["since"], err=err))
         if hcaps.platform_ops == "remind" and le is not None:
             exp_a = host_expiring_lease_alert(h["id"], h["label"], float(le), t)
@@ -970,7 +990,7 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
             "want_stop": bool(h.get("want_stop")),
         })
     if bop:
-        ov = FO.op_view(bop["kind"], admin=owner_admin)
+        ov = FO.op_view(bop["kind"], admin=owner_admin, label_override=bop.get("label"))
         hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
     if h.get("out_of_scope"):
         hd["out_of_scope"] = True

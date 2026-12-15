@@ -65,8 +65,9 @@ class FleetSafetyTest(SmallTest):
         new = dict(old, id="new", runningCount=1, createTime="2026-11-07 10:00:00")
         role = {"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": port}]}
         first = {"workManageVOList": [old]}
+        new_roles = {"workTaskRoleVOList": [{"status": "1", "portMap": {"22": str(port)}}]}
         self.call.side_effect = [first, {"taskName": name, "cloneTaskRoleVOList": [role]},
-                                 page or first, first, {"workManageVOList": [new, old]}]
+                                 page or first, first, {"workManageVOList": [new, old]}, new_roles]
 
     def test_truncated_quota_allows_verified_active_and_blocks_over(self) -> None:
         rows = [{"id": str(i), "poolName": "P", "runningCount": int(i == 0), "gpuTotal": 1} for i in range(50)]
@@ -79,6 +80,7 @@ class FleetSafetyTest(SmallTest):
             {"workManageVOList": [{"id": "50", "poolName": "P", "runningCount": 0}], "total": 51},
             {"workManageVOList": [{"taskName": "AA", "poolName": "P", "id": "old", "runningCount": 0}]},
             {"workManageVOList": [{"taskName": "AA", "poolName": "P", "id": "new", "runningCount": 1, "createTime": "2026-11-07 10:00:00"}]},
+            {"workTaskRoleVOList": [{"status": "1", "portMap": {"22": "15155"}}]},
         ]
         op = self._run("a")
         self.submit.assert_called_once()
@@ -296,7 +298,8 @@ class FleetSafetyTest(SmallTest):
 
     def test_truncated_after_submission_cannot_identify_new_job(self) -> None:
         row = {"id": "new", "taskName": "AA", "poolName": "P", "runningCount": 1}
-        self.call.side_effect = [{"workManageVOList": []}, {"workManageVOList": [row], "total": "2"}]
+        self.call.side_effect = [{"workManageVOList": []}, {"workManageVOList": []},
+                                 {"workManageVOList": [row], "total": "2"}, {"workManageVOList": [row], "total": "2"}]
         with self.assertRaisesRegex(P.PlatformError, "截断"):
             FO.submit_job(FO._Run(0), self.cli, "a", {}, "AA", "P", 0, 0)
         self.submit.assert_called_once()
@@ -868,8 +871,8 @@ class ScmEvidenceUnitTest(SmallTest):
         save_json(F.state_file("op.json"), {"kind": "recover", "servers": {"20-15151": {}}})
         with self.assertRaisesRegex(P.PlatformError, "还没运行"):
             FO.submit_job(FO._Run(0), cli, "20-15151", self.clone, "AB", "pool-pub", 0, 0, old_jid="j-ab", port=15151)
-        # 2) 新建窗口内作业首轮 roles=[]、次轮缺 portMap、第三轮补齐 22→15151 → 前两轮跳过继续等，第三轮成功认领
-        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_fresh, p_fresh, p_fresh]
+        # 2) 新建窗口内作业首轮 roles=[]、次轮缺 portMap、第三轮补齐 22→15151 → 前两轮未证实端口不早停（补读第 2 页），第三轮证实端口后立即早停认领
+        cli.jobs.side_effect = [fuzzy_p1, fuzzy_p2, p_fresh, fuzzy_p2, p_fresh, fuzzy_p2, p_fresh]
         cli.roles.side_effect = [[], [{"status": "1", "portMap": {}}], [{"status": "1", "portMap": {"22": 15151}}]]
         polls = iter([0, 1, 2])
         with patch.object(FO, "_until", side_effect=lambda fn, what, ws, pl: next(v for _ in polls if (v := fn()))):

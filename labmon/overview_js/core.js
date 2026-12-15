@@ -291,6 +291,13 @@ function renewAlertMeta(h, srv = null) {
   const needKa = !opActive && rawNeedKa;
   const opErr = op?.error ? String(op.error) : "";
   const renewRunning = !!(op?.active && op.kind === "renew");
+  const recTried = fops().auto_recover?.tried;
+  // 与后端 fleetops._is_unresolved_submit 1:1 对齐：未决提交硬熔断同时阻断温和与临期强续，前端绝不追加「将于到期前 N 分钟强续」承诺（#1150）
+  const submitTrip = !!(autoOn && !opActive && recTried && typeof recTried === "object"
+    && ids.some(id => {
+      const tr = ownProp(recTried, id);
+      return tr && typeof tr === "object" && tr.ok !== true && isRecoverHardTripped(tr);
+    }));
   const grabBlock = autoOn ? autoRenewGrabBlock(ids) : null;
   const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
   const tryFail = autoOn ? autoRenewTryFail(ids, leaseEnd, {forceOff: forceM != null && forceM <= 0, renewRunning}) : null;
@@ -309,12 +316,13 @@ function renewAlertMeta(h, srv = null) {
       : sess.state === "none" ? "平台未登录" : "平台登录已失效")
     : "";
   // 与后端 fleetops.auto_renew_tick / _auto_renew_blocked / fleetgrab.grab_active_for 跳过条件 1:1 对齐
-  const autoQuiet = !!(autoOn && hasAutoSchedule && !expired && !needKa && !grabBlock && !blk && !tryFail && !sessFail && !opErr);
+  const autoQuiet = !!(autoOn && hasAutoSchedule && !expired && !submitTrip && !needKa && !grabBlock && !blk && !tryFail && !sessFail && !opErr);
 
   // 唯一告警优先级判定（leaseAlertForHost / fleetLeaseAlert / homeKpiLeaseRow 共用，杜绝三处漂移）
   const kind = r?.state === "held" ? "held"
     : opErr ? "op_err"
     : tryFail?.fatal ? "try_fail"
+    : submitTrip ? "submit_trip"
     : grabBlock && soon ? "grab"
     : needKa && soon ? "need_ka"
     : sessFail && soon ? "sess_fail"
@@ -329,6 +337,7 @@ function renewAlertMeta(h, srv = null) {
   const stage = typeof r?.stage === "string" && r.stage ? r.stage : "";
   const badge = opErr ? {cls: "b-bad", label: "续租停下"}
     : op?.active ? {cls: "b-warn", label: op.auto_mode ? "自动续租中" : "续租中"}
+    : submitTrip ? {cls: "b-bad", label: "提交待核对"}
     : needKa ? {cls: "b-warn", label: "worker 待恢复"}
     : sk ? {cls: "b-warn", label: "本期不续"}
     : r?.state === "held" || stage === "held" ? {cls: "b-warn", label: "待恢复放行"}
@@ -348,6 +357,7 @@ function renewAlertMeta(h, srv = null) {
     : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
 
   const note = tryFail?.fatal ? tryFail.msg
+    : submitTrip ? "上次提交结果未确认，已硬熔断停止自动续租（不会自动强续），请先核对平台状态"
     : grabBlock ? grabBlock.msg
     : needKa ? (isBorrowed ? "借用中的 worker 待恢复，等待看板采集恢复" : "新作业已运行但 worker 待恢复，请先点击「继续恢复」")
     : sessFail ? `暂无法自动续租（${sessFail}）`
@@ -374,6 +384,9 @@ function formatRenewAlert(meta, {prefix, mode = "host"}) {
   }
   if (kind === "try_fail") {
     return `${prefix}：${duePart}${tryFail.msg}，${mode === "fleet" ? "需在平台手动续租" : "请核查后手动续租"}`;
+  }
+  if (kind === "submit_trip") {
+    return `${prefix}：${duePart}上次提交结果未确认，已硬熔断停止自动续租（不会自动强续），请先核对平台状态`;
   }
   if (kind === "grab") {
     return `${prefix}：${duePart}${grabBlock.msg}`;

@@ -23,7 +23,7 @@
 
 ## 找到要续租的作业
 
-`POST /api/workManage/list`，请求体 `{"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": ""}`（看板按名查询时同时传入 `taskName` 与 `poolName`，并在结果侧严格精确二次过滤 `taskName == name` 与 `poolName == pool`）。
+`POST /api/workManage/list`，请求体 `{"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": ""}`（看板按名查询时同时传入 `taskName` 与 `poolName`，并在结果侧严格精确二次过滤 `taskName == name` 与 `poolName == pool`；若服务端带 `poolName` 过滤未命中目标池行或完整结果无精确命中，经 `platform.job_inventory(..., pool_fallback=True)` 受控回退一次仅按 `taskName` 查询并在客户端精确过滤，回退查询最多补读 `max(2, max_pages)` 页，避免中文/括号等池名在服务端过滤失效）。
 `data.workManageVOList` 每行：`id`、`taskName`、`poolName`、`createTime`、`runningCount`、`waitingCount`、`totalCount`、`unusedTime`（剩余时长，如 `6d 13m 38s`；停止后为“无限期”）。列表行本身不含失败计数、作业状态码或错误原因。
 
 `JobPage` 保留顶层与 `page` 内分页元数据及原始 `truncated` 安全语义（缺少 `total` 的满页或元数据冲突均视为未完整）；多页查询统一走 `platform.job_inventory` 受控聚合（按名核对最多 2 页、配额核算最多 3 页，补页前留拟人间隔，检测服务端重复页码或重复 ID 集合即停止并标 `history_complete=False`）。单台主机有可靠 `known_id` 时优先查 `getWorkTaskInfo/<id>` 按多角色状态精准判定（任一角色 `0/1/6` 判活跃、非空且全部角色 `2/3/4/5` 判已停终态、空/404/缺或未知状态码判未知），确认原作业终态后再查受控列表排除人工新开的同槽位活跃作业，不再因历史作业 >50 条或短名子串模糊匹配卡死。配额门禁汇总已见全部活跃作业（运行 + 创建/排队）并结合本地确认在线记录防遗漏，对未知卡数按需实查 `getWorkTaskInfo/<id>`（任一角色缺卡即视未知并阻断），全部已见活跃作业核实完整且核算后不超上限时放行。
@@ -37,7 +37,7 @@
 
 ## 停止、克隆、提交
 
-1. `POST /api/workManage/stop?id=<id>`（无请求体）→ `code "0"`。之后该行 `runningCount` 变 0，`unusedTime` 变“无限期”。
+1. `POST /api/workManage/stop?id=<id>`（无请求体）→ `code "0"`。之后该行 `runningCount` 变 0，`unusedTime` 变“无限期”。`Client.stop()` 单独使用 `STOP_TIMEOUT`（90 秒，其余接口保持默认 30 秒）；`stop_job` 若遇网络超时/断开（`TransientError`）保留 `stop_sent` 并直接转入平台轮询确认停机，仅遇 `Refused`/`AuthError` 立即中止并按原语义撤回。
 2. `POST /api/workManage/clone?id=<id>`（无请求体）→ `data` 是原作业的配置，不会新建作业：
 
    ```json
@@ -51,7 +51,7 @@
 
    向导中间还会调 `getResourcePool/1`、`getResourceSpecification/<poolId>`、`dataManage/volumeByUserList/<userId>`、
    `imageManage/queryArtifactsAndTags` 填下拉框，提交用不到。
-3. `POST /api/submitWork/addWorkTask`，请求体由克隆结果改名得到 → `code "0"`（`Client.submit()` 保留 `data` 返回值，若含可验证新作业 ID 则供 `submit_job` 直接绑定，无返回 ID 时按精确作业名、池名、新 ID 与端口/时间窗口唯一确认）：
+3. `POST /api/submitWork/addWorkTask`，请求体由克隆结果改名得到 → `code "0"`（`Client.submit()` 保留 `data` 返回值，经 `submitted_job_id` 过滤受影响行数与状态词等伪标量值后仅提取可验证新作业 ID 供 `submit_job` 优先绑定；若按返回 ID 未命中角色与列表，同轮自动回退至按精确作业名、池名、新 ID 与端口/时间窗口唯一确认，且提交前基线与提交后轮询同口径走 `pool_fallback`）：
    - `taskName`、`poolId`、`machineAmount`、`envMap` 原样（单容器多卡时 `machineAmount` 恒为 `1`）
    - `storageVolumeAddDTOList` = `cloneStorageVolumeVOList`
    - `taskRoleAddDTOList` = `cloneTaskRoleVOList`，每个角色加 `poolId`，`cloneTaskHostPortDTOList` 改名为 `taskHostPortAddDTOList`；`allocatedQuantity`（`int >= 1`）是唯一控制单容器 GPU 卡数的字段（同一节点规格下 `specificationId` 在 1/2/4 卡时保持不变，无其他隐藏联动字段，CPU/内存按规格单卡份额成倍放大；`fleetboot.compose` 按需覆写该字段并固定 `machineAmount = 1`，各角色 `allocatedQuantity` 汇总亦作为服务器离线/未探到时 `private_max` / `public_max` 卡数配额的回退依据，并与 `quantityAvailable` 联动控制「+ 开新的」可用性，#890、#903）
