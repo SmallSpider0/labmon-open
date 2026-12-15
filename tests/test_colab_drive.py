@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1266,7 +1267,7 @@ class Py38RuntimeAndStubTest(LargeTest):
                 env_path=str(env_file), payload={"action": "unknown"},
                 script_path=str(script_path), expected_sha=sha, script_zb64=None,
             )
-            p1 = subprocess.run(["python3.11", "-c", src1], capture_output=True, text=True)
+            p1 = subprocess.run([sys.executable, "-c", src1], capture_output=True, text=True)
             self.assertEqual(p1.returncode, 0, p1.stderr)
             self.assertFalse(env_file.exists())
             res1 = CR.parse_marked_json(p1.stdout)
@@ -1279,7 +1280,7 @@ class Py38RuntimeAndStubTest(LargeTest):
                 env_path=str(env_file), payload={"action": "unknown"},
                 script_path=str(script_path), expected_sha=sha, script_zb64=zb64,
             )
-            p2 = subprocess.run(["python3.11", "-c", src2], capture_output=True, text=True)
+            p2 = subprocess.run([sys.executable, "-c", src2], capture_output=True, text=True)
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertEqual(hashlib.sha256(script_path.read_bytes()).hexdigest(), sha)
             self.assertNotIn("ya29.secret-stub", p2.stdout + p2.stderr)
