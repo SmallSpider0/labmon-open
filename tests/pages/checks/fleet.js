@@ -4257,6 +4257,35 @@ function registerGuiSimplificationA(ctx) {
     await flush();
     ok(pending.length === 4, "304 返回时若 D.generated 已推进，应自动补发新一代请求，实际：" + pending.length);
 
+    // 展开主机明细 <details data-pfold="racks:shared"> 后：toggle 持久化折叠状态，且点击内部 .prc[data-go] 正常导航不被外层 data-pfold 吞掉（PR #1165 Codex P2）
+    const racksDetails = {
+      dataset: {pfold: "racks:shared"}, open: true,
+      matches(s) { return s === "details[data-pfold]"; },
+      closest(s) { return s === "[data-pfold]" ? this : null; },
+    };
+    fire(A, "toggle", racksDetails);
+    ok(run(A, 'poolRacksIsOpen("shared") === true'), "展开 details[data-pfold=racks:shared] 应持久化记忆");
+    const hostHref = run(A, 'DH.host("srv-a")');
+    const prcCard = {
+      dataset: {go: hostHref},
+      closest(s) {
+        if (s.includes(".prc[data-go]")) return this;
+        if (s === "[data-pfold]") return racksDetails;
+        return null;
+      },
+    };
+    fire(A, "click", prcCard);
+    ok(run(A, "location.hash") === hostHref && run(A, "DKEY") === "host:srv-a",
+      "展开主机明细后点击内部 .prc[data-go] 必须正常打开主机详情抽屉，实际：" + run(A, "location.hash") + " / " + run(A, "DKEY"));
+    racksDetails.open = false;
+    fire(A, "toggle", racksDetails);
+    ok(run(A, 'poolRacksIsOpen("shared") === false'), "收起 details[data-pfold=racks:shared] 应持久化记忆");
+    // 确认 tbl: 标题行折叠点击委托仍正常生效
+    const tblHdr = {dataset: {pfold: "tbl:shared"}, closest(s) { return s === "[data-pfold]" ? this : null; }};
+    fire(A, "click", tblHdr);
+    ok(run(A, '!!ST.get("tblPoolFold", {}).shared'), "tbl:shared 标题行点击折叠应保持正常");
+    page(A, "#/pool");
+
     // 离页清理 PHKG：直接切到项目页与切回首页均应立即清空句柄
     page(A, "#/p/proj-a");
     ok(run(A, 'Object.keys(PHKG).length === 0'), "从算力池直接切到项目页应立即清理 PHKG 句柄");

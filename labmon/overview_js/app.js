@@ -520,7 +520,7 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); return inp ? e.target.blur() : closeDrw(); }
     if (!inp && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); return stepDrw(e.key === "ArrowLeft" ? -1 : 1); }
   }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
@@ -548,14 +548,15 @@ document.addEventListener("click", e => {
   if (phMet) return poolHistAct("metric", phMet.dataset.pid, phMet.dataset.phMetric);
   const phRetry = e.target.closest?.("[data-ph-retry]");
   if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
+  // 仅拦截可点 div 标题行的 tbl: 折叠开关；<details data-pfold> 交浏览器原生 <summary> 与 toggle 监听器处理，绝不吞掉展开内容区内的 [data-go]/[data-drw]/按钮点击
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
-    const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
-    if (kind === "tbl") {
+    const v = pf.dataset.pfold || "";
+    if (v.startsWith("tbl:")) {
+      const key = v.slice(4);
       const f = ST.get("tblPoolFold", {}); f[key] = !f[key]; ST.set("tblPoolFold", f);
       return render("keep");
     }
-    return;
   }
   if (LP_FIRED && e.target.closest?.("#tabbar")) { LP_FIRED = false; e.preventDefault(); return; }
   const tb = e.target.closest?.("[data-tb]");
