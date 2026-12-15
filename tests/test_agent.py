@@ -555,7 +555,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         snap = O.collect([], use_ssh=False)
         ag_h = next(h for h in snap["hosts"] if h["id"] == "ag-node")
         self.assertIsNotNone(ag_h.get("error"))
-        self.assertIn("心跳超时", ag_h.get("error") or "")
+        self.assertIn("失联超时", ag_h.get("error") or "")
 
     def test_public_agent_queue_access_control(self):
         """公共固定 Agent 机授权普通用户可操作队列与读日志，未授权用户被拒绝。"""

@@ -1206,6 +1206,7 @@ function registerProjectFramePolling(ctx) {
     await run(P, "collectNow()");
     ok(run(P, "BUSY === false"), "collectNow 收到快照后应立即解除 BUSY，不等待 events.json");
   });
+  checkUiPlainLanguage(ctx);
 }
 
 function checkAsyncCollect(ctx, NETTIMERS) {
@@ -1337,5 +1338,83 @@ function checkAsyncCollect(ctx, NETTIMERS) {
       ok(run(c, "!BUSY && N === 1 && !TIMERS.has(1500) && !TIMERS.has(120000)"), action);
       if (action.includes("120000")) has(run(c, "OFFLINE"), "超时");
     }
+  });
+}
+
+/* ---------- #1163 面向用户的禁内部术语防回归门禁（CI 阻断） ---------- */
+function checkUiPlainLanguage(ctx) {
+  const {J, ok, t, lgHtml, OV, OVU, OVUP, OVMG, PJ, PJMG, PJS, RR, EVN, ROUTES, USER_ME, ovCtx, pjCtx, accCtx, app, side, page, run} = ctx;
+  t("common", "#1163 全站可见文案与帮助词典严禁回流内部工程黑话", () => {
+    // 明确白名单：日常自然中文词汇（如「垃圾桶」）不在拦截之列；其余内部实现术语一律禁止出现在用户可见文本与悬停提示中
+    const JARGON_RE = /采样桶|(?<!垃圾)桶|探针|硬熔断|熔断|退避|推模式|降级口径|自动降级|心跳超时|下次心跳|心跳|非占位|暂停占位|占位任务|占位占用|未知时长占位|占位保活|仅出站|出站\s*(?:HTTPS\s*)?Agent|入站\s*SSH|项目快照|快照仅保留|快照已过时|当前快照未确认|离线快照模式|回填|调整轮询|按序轮询|双向长轮询/;
+    const decodeEnt = s => s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&#39;/g, "'");
+    const visibleCopy = html => {
+      const attrs = [...String(html || "").matchAll(/\b(?:data-tip|title|aria-label)="([^"]*)"/g)].map(m => decodeEnt(m[1]));
+      const body = String(html || "")
+        .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+        .replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, " ")
+        .replace(/<[^>]+>/g, " ");
+      return decodeEnt(body) + "\n" + attrs.join("\n");
+    };
+    const checkCopy = (where, html) => {
+      const txt = visibleCopy(html);
+      const m = JARGON_RE.exec(txt);
+      if (m) {
+        const i = m.index;
+        const snippet = txt.slice(Math.max(0, i - 18), i + m[0].length + 18).replace(/\s+/g, " ");
+        ok(false, `${where} 出现禁用的内部术语「${m[0]}」：…${snippet}…`);
+      }
+    };
+
+    // 1. 管理员视角：遍历全部工作台路由 + 帮助抽屉 + 抢卡 + Colab + 账号页
+    const OA = ovCtx(OV, RR, "#/");
+    const adminRoutes = [...new Set([...ROUTES, "#/help", "#/help/scm", "#/help/pool", "#/hosts/scm/grab", "#/colab", "#/me"])];
+    for (const r of adminRoutes) checkCopy(`工作台管理员 ${r}`, page(OA, r));
+    checkCopy("工作台管理员侧栏", side(OA));
+
+    // 2. 普通用户视角（单机与算力池成员）
+    const OU = accCtx(OVU, USER_ME, "#/");
+    for (const r of ["#/", "#/hosts", "#/hosts/custom", "#/hosts/colab", "#/disk", "#/log", "#/me", "#/help"]) {
+      checkCopy(`工作台普通用户 ${r}`, page(OU, r));
+    }
+    const OP = accCtx(OVUP, USER_ME, "#/pool");
+    checkCopy("工作台池成员 #/pool", page(OP, "#/pool"));
+
+    // 3. 额外专项快照：临时实例、自动抢卡（含 tripped/needs_reconcile/cleanup_failed）、全主机档案、多卡
+    for (const [file, routes] of [
+      ["overview_ephemeral.json", ["#/", "#/hosts/colab", "#/colab", "#/host/colab-t4-01", "#/host/colab-l4-down"]],
+      ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
+      ["overview_profiles.json", ["#/", "#/hosts", "#/hosts/custom"]],
+    ]) {
+      const C = ovCtx(J(file), RR, routes[0]);
+      for (const r of routes) checkCopy(`快照 ${file} ${r}`, page(C, r));
+    }
+    checkCopy("工作台多卡 #/", page(ovCtx(OVMG, RR, "#/"), "#/"));
+
+    // 4. 项目页快照（常规、多卡、临时实例、稀疏异常）与登录页
+    for (const [name, snap] of [
+      ["常规项目页", PJ],
+      ["多卡项目页", PJMG],
+      ["稀疏项目页", PJS],
+      ["临时实例项目页", J("project_ephemeral.json")],
+    ]) {
+      const CP = pjCtx(snap, EVN);
+      checkCopy(name, app(CP));
+      const popKeys = run(CP, "Object.keys(KPI_MAP || {})");
+      for (const k of popKeys) {
+        const pop = run(CP, `KPI_MAP[${JSON.stringify(k)}]?.title + "\\n" + (KPI_MAP[${JSON.stringify(k)}]?.help || "") + "\\n" + (KPI_MAP[${JSON.stringify(k)}]?.body || "")`);
+        checkCopy(`${name} KPI(${k})`, pop);
+      }
+    }
+    checkCopy("登录页", lgHtml);
+
+    // 5. 帮助章节与微提示全量词典（含离线静态页面提示）
+    const helpDump = run(OA, `JSON.stringify({
+      secs: HELP_SECTIONS.map(s => [s.title, s.short, s.intro, ...(s.blocks || []).flatMap(b => [b.h, ...(b.items || [])])]),
+      tips: Object.values(HELP_TIPS).map(x => [x.title, x.def, ...(x.pts || [])]),
+      deeps: Object.values(HELP_DEEP_SPECS).map(x => [x.title, x.hint || ""]),
+    })`);
+    checkCopy("帮助词典 HELP_SECTIONS/HELP_TIPS", helpDump);
   });
 }

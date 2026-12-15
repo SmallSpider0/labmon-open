@@ -789,7 +789,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
             FO.auto_grab_tick(cfg, hosts=[], t=T0 + i * 1000 + 1, client=cli,
                               notify_fn=lambda m, **kw: notes_sp.extend(m), rng=random.Random(i), human=lambda: None)
         self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_sp["id"])["status"], "tripped")
-        self.assertTrue(any("已自动熔断暂停" in m and t_sp["id"] in m for m in notes_sp))
+        self.assertTrue(any("已自动暂停" in m and t_sp["id"] in m for m in notes_sp))
         self.plat.fail.pop("/submitWork/getResourceSpecification/p-pub-a")
 
         # 2) start_fn 连续 3 次非瞬态异常触发 tripped 同样发送告警通知
@@ -805,7 +805,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
             FO.auto_grab_tick(cfg, hosts=[], t=T0 + 4500 + i * 1000 + 1, client=cli, start_fn=_boom,
                               notify_fn=lambda m, **kw: notes_st.extend(m), rng=random.Random(i), human=lambda: None)
         self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_st["id"])["status"], "tripped")
-        self.assertTrue(any("已自动熔断暂停" in m and t_st["id"] in m for m in notes_st))
+        self.assertTrue(any("已自动暂停" in m and t_st["id"] in m for m in notes_st))
 
 
 class FleetGrabConflictAndCapsTest(_GrabBase):

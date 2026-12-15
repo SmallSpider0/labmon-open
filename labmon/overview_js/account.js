@@ -1049,8 +1049,8 @@ const AI_SERVER_TYPES = [
   {id: "server_fixed", label: "固定服务器"},
 ];
 const AI_HOST_SCENES = {
-  personal: {id: "personal", desc: "个人 Mac / Windows / Linux / WSL2：AI 会逐项确认系统、防卡顿上限与工作目录，默认走免开入站 SSH 的出站 Agent。"},
-  server_temp: {id: "server_temp", desc: "临时租借的外部服务器：AI 会逐项确认连通方式（SSH 公钥授权或出站 Agent）、租期到期时间与工作目录，并自动开启临期保护。"},
+  personal: {id: "personal", desc: "个人 Mac / Windows / Linux / WSL2：AI 会逐项确认系统、防卡顿上限与工作目录，默认使用客户端直连（无需开放 SSH 端口）。"},
+  server_temp: {id: "server_temp", desc: "临时租借的外部服务器：AI 会逐项确认连通方式（SSH 公钥授权或客户端直连）、租期到期时间与工作目录，并自动开启临期保护。"},
   server_fixed: {id: "server_fixed", desc: "长期固定使用的外部服务器：AI 会逐项确认连通方式、是否属实验室共享盘主机以及工作目录与资源上限。"},
 };
 const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
@@ -1091,10 +1091,10 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   if (kind === "host") {
     const scene = Object.prototype.hasOwnProperty.call(AI_HOST_SCENES, opts?.scene) ? opts.scene : "auto";
     const sceneQuestions = {
-      auto: "请先问清楚我要接入的是「个人电脑」还是「外部服务器（临时租借 / 固定服务器）」，再按机器类型逐项交互式向我提问确认连通方式（免开入站 SSH 的出站 Agent 或 SSH 零私钥公钥授权）、租期到期时间（`--until`）或防卡顿资源上限、以及工作目录（WSL2 放在 Linux ext4 盘）。",
-      personal: "目标机器是我的个人电脑。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 操作系统（Mac / Windows / Linux / WSL2）；② 是否需要配置防卡顿 CPU/内存/显存上限；③ 工作目录（WSL2 放在 Linux ext4 盘，不要放 `/mnt/c` 等 Windows 9p 盘）。确认后默认采用免开入站 SSH 的出站 HTTPS Agent（`labmon host add --transport agent`）完成接入。",
-      server_temp: "目标机器是临时租借的外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开入站 SSH 的出站 Agent）；② 租期到期时间（登记 `--until` 开启临期提醒与到期前不放跑不完长任务的截止准入）；③ 工作目录。确认后再执行接入。",
-      server_fixed: "目标机器是长期使用的固定外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开入站 SSH 的出站 Agent）；② 是否属于实验室共享盘主机（若需并入共享域或共有算力池，请提示由管理员在看板配置，出站 Agent 主机不可入池）；③ 工作目录与资源上限。确认后再执行接入。",
+      auto: "请先问清楚我要接入的是「个人电脑」还是「外部服务器（临时租借 / 固定服务器）」，再按机器类型逐项交互式向我提问确认连通方式（免开 SSH 的客户端直连或 SSH 零私钥公钥授权）、租期到期时间（`--until`）或防卡顿资源上限、以及工作目录（WSL2 放在 Linux ext4 盘）。",
+      personal: "目标机器是我的个人电脑。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 操作系统（Mac / Windows / Linux / WSL2）；② 是否需要配置防卡顿 CPU/内存/显存上限；③ 工作目录（WSL2 放在 Linux ext4 盘，不要放 `/mnt/c` 等 Windows 9p 盘）。确认后默认采用免开 SSH 的客户端直连（`labmon host add --transport agent`）完成接入。",
+      server_temp: "目标机器是临时租借的外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开 SSH 的客户端直连）；② 租期到期时间（登记 `--until` 开启临期提醒与到期前不放跑不完长任务的截止准入）；③ 工作目录。确认后再执行接入。",
+      server_fixed: "目标机器是长期使用的固定外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开 SSH 的客户端直连）；② 是否属于实验室共享盘主机（若需并入共享域或共有算力池，请提示由管理员在看板配置，客户端直连主机不可入池）；③ 工作目录与资源上限。确认后再执行接入。",
     }[scene];
     return [
       `请帮我把一台算力主机接入 labmon 看板${urlPart}：`,
@@ -1243,7 +1243,7 @@ function colabSummaryParts(M) {
   const parts = [
     C.balance != null ? `剩 ${C.balance} CU` : "",
     !stale && C.rate != null ? `${C.rate} CU/hr` : "",
-    stale ? "快照已过时" : "",
+    stale ? "数据已过时" : "",
     liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
   ].filter(Boolean);
   if (!parts.length) parts.push("尚未同步余额");
@@ -1450,7 +1450,7 @@ function colabSubSec(C) {
       <label class="colab-sub-field"><span class="mut">首期订阅日 (可选)</span><input id="accolabsubstart" data-colab-sub="start_date" class="ain colab-sub-date" type="date" value="${esc(startVal)}" ${ACC.busy ? "disabled" : ""}></label>
     </div>
     <div class="colab-sub-foot">
-      <span class="mut">遇短月/2 月自动对齐月末；超出近 90 天订阅额的额外买包自动退回批次账/手动日期兜底。</span>
+      <span class="mut">遇短月/2 月自动对齐月末；超出近 90 天订阅额的额外买包自动改按批次账或手动日期核算。</span>
       <span class="colab-sub-acts">
         <button type="button" class="btn pri mini-btn" data-acc="colab-sub-save" ${ACC.busy ? "disabled" : ""}>保存订阅</button>
         <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>取消</button>
@@ -1940,7 +1940,7 @@ async function extAct(act, d = {}) {
       allow_outside_root: !!f.allow_outside_root,
     };
     if (st.isNew && !body.id) { st.err = "请填写主机 id（小写字母、数字、- 或 _）"; st.manualOpen = true; return render(false); }
-    if (!isAg && !ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10），或切换为出站 Agent 模式"; if (st.isNew) st.manualOpen = true; return render(false); }
+    if (!isAg && !ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10），或切换为客户端直连模式"; if (st.isNew) st.manualOpen = true; return render(false); }
     st.busy = true; st.err = st.msg = null; render(false);
     try {
       const url = st.isNew ? "api/hosts/external" : `api/hosts/external/${encodeURIComponent(st.id)}`;
@@ -2087,7 +2087,7 @@ function extHostDrawer(id, mode = "") {
       <div class="sm mut">${sharePickerHint}</div></div>`;
 
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
-      <div class="row wrap"><b>出站 HTTPS Agent 令牌（免入站 SSH）</b>
+      <div class="row wrap"><b>客户端直连令牌（免开 SSH）</b>
         <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
         ${st.agentTok ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button>` : ""}
         ${st.agentGuide?.install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button>` : ""}
@@ -2102,7 +2102,7 @@ function extHostDrawer(id, mode = "") {
       ${st.agentGuide?.win_install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">原生 Windows（PowerShell，免提权无弹窗计划任务；已装客户端也可直接 <code>python -m labmon.labmon_agent install …</code>）：</div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
     </div>`
-    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限 Agent 令牌与 macOS / Linux / Windows 常驻安装命令（无需开放入站 SSH，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
+    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限客户端令牌与 macOS / Linux / Windows 常驻安装命令（无需开放 SSH 端口，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
   const keyCardRaw = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
       <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>
@@ -2123,9 +2123,9 @@ function extHostDrawer(id, mode = "") {
     : `<div class="rn-err">${esc(st.test.error || "连通失败")}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">建议：${esc(st.test.hint)}</div>` : ""}</div>`) : "";
   const mainForm = `<div class="aform ext-grid">
       <div class="field ext-span"><span>接入方式 ${helpTip("ext_transport")}</span><div class="seg form-seg" role="radiogroup" aria-label="接入方式">
-        <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>入站 SSH</button>
-        <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>出站 Agent（免开 SSH）</button>
-      </div><div class="sm mut">${isAg ? "目标机主动经 HTTPS 连看板，适合个人电脑与 NAT 后/免开 sshd 的固定服务器" : "看板经专用 Ed25519 公钥连目标机（零私钥上传）"}</div></div>
+        <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>SSH 连接</button>
+        <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>客户端直连（免开 SSH）</button>
+      </div><div class="sm mut">${isAg ? "经本机客户端主动连接看板，无需开放 SSH 端口，适合个人电脑与内网固定服务器" : "看板经专用 Ed25519 公钥连目标机（零私钥上传）"}</div></div>
       ${inp("id", "主机 ID", isAg ? "mac-studio" : "ext-4090", st.isNew ? "" : "readonly")}
       ${inp("label", "显示名称", isAg ? "MacBook / 实验室固定机" : "外租 4090 / WSL2-本机")}
       <div class="field ext-span"><span>平台类型 ${helpTip("ext_lease")}</span><div class="seg form-seg" role="radiogroup" aria-label="平台类型">
@@ -2242,7 +2242,7 @@ function extHostDrawer(id, mode = "") {
   return dHead(`<span class="fav">${icon(isShareMode ? "users" : "server")}</span>`,
       st.isNew ? "接入主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `主机配置 · ${esc(st.id)}`,
       st.isNew ? "选择机器类型复制给 AI 引导接入，或展开手动配置"
-        : isShareMode ? "个人主机共享 · 机主非抢占优先 · 目录围栏硬隔离" : (isAg ? "独立工作盘 · 出站 HTTPS Agent · 免入站 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作"))
+        : isShareMode ? "个人主机共享 · 机主非抢占优先 · 目录围栏硬隔离" : (isAg ? "独立工作盘 · 客户端直连 · 免开 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作"))
     + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
 

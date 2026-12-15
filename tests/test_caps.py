@@ -257,10 +257,10 @@ class HostCapsTest(_CapsFixture, SmallTest):
         self.assertEqual(CP.supports(ag_caps, "queue_ops:queue_add"), (True, ""))
         ok_sd, why_sd = CP.supports(ag_caps, "queue_ops:ssh_direct")
         self.assertFalse(ok_sd)
-        self.assertIn("出站 Agent", why_sd)
+        self.assertIn("客户端直连", why_sd)
         ok_ep, why_ep = CP.supports(eph_caps, "queue_ops:queue_add")
         self.assertFalse(ok_ep)
-        self.assertIn("推模式心跳", why_ep)
+        self.assertIn("主动上报", why_ep)
         self.assertEqual(CP.supports(eph_caps, "queue_ops:stop"), (True, ""))
         with self.assertRaises(KeyError):
             CP.supports(ssh_caps, "no_such_feature")
@@ -450,20 +450,20 @@ class HostCapsTest(_CapsFixture, SmallTest):
             CP.host_caps(CF.host_defaults(dict(mac_prof.cfg))),
             runtime=CP.host_runtime({"status": mac_prof.runtime_status}),
         )
-        self.assertEqual([t["text"] for t in mac_tags], ["个人", "本机盘", "仅出站", "Mac MPS"])
+        self.assertEqual([t["text"] for t in mac_tags], ["个人", "本机盘", "客户端直连", "Mac MPS"])
 
         win_prof = CP.CAP_PROFILES["personal_agent_win"]
         win_tags = CP.host_tags(
             CP.host_caps(CF.host_defaults(dict(win_prof.cfg))),
             runtime=CP.host_runtime({"status": win_prof.runtime_status}),
         )
-        self.assertEqual([t["text"] for t in win_tags], ["个人·共享", "本机盘", "仅出站", "Windows"])
+        self.assertEqual([t["text"] for t in win_tags], ["个人·共享", "本机盘", "客户端直连", "Windows"])
 
         colab_tags = CP.host_tags(
             CP.host_caps(dict(CP.CAP_PROFILES["colab_ephemeral"].cfg)),
             runtime=CP.HostRuntime(os="linux", accel="tpu"),
         )
-        self.assertEqual([t["text"] for t in colab_tags], ["临时实例", "限时计费", "临时盘", "推模式"])
+        self.assertEqual([t["text"] for t in colab_tags], ["临时实例", "限时计费", "临时盘", "主动上报"])
 
     def test_borrow_auto_return_clears_entry_borrow(self):
         """_host_entry 透传 borrow 后，borrow.check 自动归还时须清空 e['borrow'] 保持行为不变。"""
@@ -856,7 +856,7 @@ class EphemeralCapsTest(_CapsFixture, MediumTest):
             json.dumps({"caps": ep1[0]["caps"], "tags": ep1[0]["tags"]}, ensure_ascii=False, sort_keys=True),
             json.dumps({"caps": ep2[0]["caps"], "tags": ep2[0]["tags"]}, ensure_ascii=False, sort_keys=True),
         )
-        self.assertEqual([t["text"] for t in ep1[0]["tags"]], ["临时实例", "限时计费", "临时盘", "推模式"])
+        self.assertEqual([t["text"] for t in ep1[0]["tags"]], ["临时实例", "限时计费", "临时盘", "主动上报"])
 
 
 class HostCapsRenderTest(_CapsFixture, LargeTest):

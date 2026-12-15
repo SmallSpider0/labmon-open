@@ -1673,14 +1673,14 @@ def _expire_unlocked(t: float) -> list[dict]:
                 rec["down_at"] = round(t, 3)
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
                 if running:
-                    rec["down_reason"] = "心跳超时（临时主机可能已失联或被回收）"
+                    rec["down_reason"] = "失联超时（临时主机可能已失联或被回收）"
                     lost = []
                     new_jobs = []
                     for j in _strip_legacy_queued(rec.get("jobs")):
                         if j.get("status") == "running":
                             fj = dict(j, status="failed", end_ts=round(t, 3), rc=-1,
                                       timeout_settled=True,
-                                      fail_reason="临时主机心跳超时（可能已失联或被回收）")
+                                      fail_reason="临时主机失联超时（可能已失联或被回收）")
                             new_jobs.append(fj)
                             lost.append({"id": fj["id"], "artifact_dir": fj.get("artifact_dir")})
                         else:
@@ -1692,7 +1692,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                     log_events([{
                         "kind": "host_down", "host": hid, "project": rec["project"],
                         "ephemeral": True, "instance_id": rec.get("instance_id"),
-                        "msg": f"临时主机 {rec.get('label') or hid} 心跳超时离线，中断任务：{names}",
+                        "msg": f"临时主机 {rec.get('label') or hid} 失联超时离线，中断任务：{names}",
                     }], t)
                 elif was_handover:
                     rec["jobs"] = _strip_legacy_queued(rec.get("jobs"))
@@ -3546,7 +3546,7 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
                 "host": hid,
                 "project": rec["project"],
                 "who": who,
-                "msg": f"{who} 下发临时主机 {rec.get('label') or hid} 远程停止指令（{'即时唤醒 Agent 通道' if _is_agent_rec(rec) else '等待下次心跳生效'}）",
+                "msg": f"{who} 下发临时主机 {rec.get('label') or hid} 远程停止指令（{'即时唤醒客户端通道' if _is_agent_rec(rec) else '30 秒内生效'}）",
             }], t)
         is_ag = _is_agent_rec(rec)
         if is_ag:
@@ -3560,9 +3560,9 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
         "stop_by": rec.get("stop_by"),
         "stop_at": rec.get("stop_at"),
         "msg": (
-            "已下发停止指令并唤醒临时 Agent，将立即触发优雅终止并尝试释放实例"
+            "已下发停止指令并唤醒客户端，将立即触发优雅终止并尝试释放实例"
             if is_ag
-            else "已下发停止指令，将在下次心跳（≤30s）触发优雅终止并尝试释放实例"
+            else "已下发停止指令，将在 30 秒内触发优雅终止并尝试释放实例"
         ),
     }
 

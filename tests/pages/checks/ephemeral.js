@@ -192,7 +192,7 @@ module.exports = function register(ctx) {
     ok(!el(A, "view").innerHTML.includes("SIGTERM") && !el(A, "view").innerHTML.includes("--grace") && !el(A, "view").innerHTML.includes("unassign()"), "停止弹窗不应暴露 SIGTERM/--grace/unassign()");
     await run(A, `ephStopAct("go", {host: "colab-t4-01", where: "host"})`);
     ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "应调用 POST api/ephemeral/colab-t4-01/stop");
-    has(el(A, "view").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
+    has(el(A, "view").innerHTML, "已下发停止，30 秒内生效");
     // 已结束实例不显示停止按钮，旧主机地址的说明卡里能清除；清除经二次确认调用 POST api/ephemeral/cleanup（#366、#677）
     const hpDown = page(A, "#/host/colab-l4-down");
     ok(!hpDown.includes('data-ephstop="open"'), "已结束 Colab 实例不应显示停止按钮");
@@ -350,7 +350,7 @@ module.exports = function register(ctx) {
     has(el(C, "drwp").innerHTML, "确认停止");
     await run(C, 'ephStopAct("go", {host: "colab-t4-01", where: "colab"})');
     ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "抽屉内应能发起远程停机");
-    has(el(C, "drwp").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
+    has(el(C, "drwp").innerHTML, "已下发停止，30 秒内生效");
     run(C, 'ephCleanAct("open", {host: "colab-l4-rel", where: "colab"})');
     has(el(C, "drwp").innerHTML, "确认清除");
     await run(C, 'ephCleanAct("go", {host: "colab-l4-rel", where: "colab"})');
@@ -501,7 +501,7 @@ module.exports = function register(ctx) {
     clean(h, "ephemeral project");
     has(h, "Colab T4 #1"); has(h, ">临时实例</span>");
     has(h, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1");
-    has(h, "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线");
+    has(h, "临时主机 Colab L4 离线（colab-l4-down）失联超时离线");
     // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红（4 台默认折叠懒渲染，展开后核对）
     const rc = run(C, 'SS.set("resOpen", true); resourcesCard()'); clean(rc, "ephemeral resourcesCard");
     has(rc, "Google Drive"); has(rc, "Colab 本地盘"); has(rc, "云盘"); has(rc, "余 0.6 GiB");
@@ -617,7 +617,7 @@ module.exports = function register(ctx) {
     const homeHtml = page(C, "#/");
     clean(homeHtml, "#520 home stale");
     has(homeHtml, "剩余 <b>85.5 CU</b>");
-    has(homeHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(homeHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
     has(homeHtml, "上次同步于");
     ok(!homeHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态总览 .colab-bar 不应粗体展示过期速率");
     ok(!homeHtml.includes("活跃 <b>1</b> 台"), "过时态总览 .colab-bar 不应粗体展示过期活跃数");
@@ -626,16 +626,16 @@ module.exports = function register(ctx) {
     page(C, "#/");
     const dHtml = drw(C, "#/colab");
     clean(dHtml, "#520 drawer stale");
-    has(dHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(dHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
     has(dHtml, 'class="badge b-mute"');
-    has(dHtml, "剩 85.5 CU · 快照已过时");
+    has(dHtml, "剩 85.5 CU · 数据已过时");
     ok(!dHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态抽屉标题徽标不应展示过期速率");
     ok(!dHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态抽屉主体不应粗体展示过期速率");
 
     const subHtml = page(C, "#/hosts/colab");
     clean(subHtml, "#520 fleet/colab stale");
-    has(subHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
-    has(subHtml, "剩 85.5 CU · 快照已过时");
+    has(subHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(subHtml, "剩 85.5 CU · 数据已过时");
     ok(!subHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态子页标题徽标不应展示过期速率");
     ok(!subHtml.includes("活跃 <b>1</b> 台"), "过时态子页主体不应粗体展示过期活跃数");
 
@@ -647,13 +647,13 @@ module.exports = function register(ctx) {
     has(homeOk, "剩余 <b>82 CU</b>");
     has(homeOk, "速率 <b>0 CU/hr</b>");
     has(homeOk, "活跃 <b>0</b> 台");
-    ok(!homeOk.includes("快照已过时"), "归零同步后总览不应再提示快照已过时");
+    ok(!homeOk.includes("数据已过时"), "归零同步后总览不应再提示数据已过时");
 
     const subOk = page(C, "#/hosts/colab");
     clean(subOk, "#520 fleet/colab recovered");
     has(subOk, 'class="badge b-ok"');
     has(subOk, "剩 82 CU · 0 CU/hr");
-    ok(!subOk.includes("快照已过时"), "归零同步后子页标题徽标应恢复正常");
+    ok(!subOk.includes("数据已过时"), "归零同步后子页标题徽标应恢复正常");
   });
 
   t("overview", "#561 临时主机 24h 参考释放屏障、时间线图例与悬停文案（工作台 + 项目页）", () => {

@@ -293,7 +293,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
 
         self.assertIn("win-bob", by_key)
         self.assertIn("个人·共享", by_key["win-bob"])
-        self.assertIn("仅出站", by_key["win-bob"])
+        self.assertIn("客户端直连", by_key["win-bob"])
         self.assertIn("Windows", by_key["win-bob"])
 
         self.assertIn("rent-a", by_key)
@@ -310,7 +310,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
         self.assertIn("colab-l4-boss", by_key)
         self.assertIn("1×L4", by_key["colab-l4-boss"])
         self.assertIn("临时实例", by_key["colab-l4-boss"])
-        self.assertIn("推模式", by_key["colab-l4-boss"])
+        self.assertIn("主动上报", by_key["colab-l4-boss"])
         self.assertNotIn("colab-t4-bob", by_key)
 
     def test_unified_host_list_normal_user_isolation(self):
@@ -319,7 +319,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
         self.assertEqual([e["id"] for e in r_bob["ephemeral_hosts"]], ["colab-t4-bob"])
         bob_mac = next(h for h in r_bob["hosts"] if h["id"] == "mac-bob")
         mac_tag_texts = [t["text"] for t in bob_mac["tags"]]
-        self.assertEqual(mac_tag_texts, ["个人", "本机盘", "仅出站", "Mac MPS"])
+        self.assertEqual(mac_tag_texts, ["个人", "本机盘", "客户端直连", "Mac MPS"])
 
         buf = io.StringIO()
         with mock.patch.object(CLI, "_call", return_value=r_bob), contextlib.redirect_stdout(buf):
@@ -475,8 +475,8 @@ class SkillRewriteConsistencyTest(SmallTest):
             "限时计费",
             "本机盘",
             "临时盘",
-            "仅出站",
-            "推模式",
+            "客户端直连",
+            "主动上报",
             "Windows",
             "Mac MPS",
             "纯 CPU",

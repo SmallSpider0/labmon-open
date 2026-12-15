@@ -800,7 +800,7 @@ def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who:
     F.edit_state("session_probe.json", f)
     if aborted:
         return False
-    log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已熔断：{why}"}])
+    log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已暂停：{why}"}])
     return True
 
 
@@ -839,7 +839,7 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
         new_n = (prev_n + 1) if advance else max(1, prev_n)
         if advance and new_n > len(RELOGIN_BACKOFF_DELAYS):
             escalated = True
-            err_msg = f"瞬态故障连续自动重试 {len(RELOGIN_BACKOFF_DELAYS)} 次仍失败（{why}），已升级熔断暂停自动续登"
+            err_msg = f"临时故障连续自动重试 {len(RELOGIN_BACKOFF_DELAYS)} 次仍失败（{why}），已自动暂停续登"
             rl.update(tripped=True, tripped_at=now, tripped_why=err_msg, tripped_kind="backoff_exhausted", manual_logout=False)
             for k in ("backoff", "cooldown_until", "cooldown_why"):
                 rl.pop(k, None)
@@ -860,10 +860,10 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
     if aborted:
         return None
     if escalated:
-        log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已熔断：{res['error']}"}])
+        log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已暂停：{res['error']}"}])
     else:
         log_events([{"kind": "login", "who": who,
-                     "msg": f"平台自动续登遇瞬态故障，进入退避自愈（第 {res['attempts']}/{res['max_attempts']} 次，下次重试 {fmt_time(res['next_retry_at'])}）：{why}"}])
+                     "msg": f"平台自动续登遇临时故障，等待自动重试（第 {res['attempts']}/{res['max_attempts']} 次，下次重试 {fmt_time(res['next_retry_at'])}）：{why}"}])
     return res
 
 
@@ -933,7 +933,7 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password: Call
             raise
         until = P.token_exp(cli.token, now)
         if until is not None and until - now <= 600:
-            err = "平台登录返回的令牌已过期或有效期异常过短，已熔断暂停自动续登"
+            err = "平台登录返回的令牌已过期或有效期异常过短，已暂停自动续登"
             _trip_relogin(err, kind="short_token", t=now, who=account, expect_gen=gen0)
             raise P.PlatformError(err)
         at = round(now)
@@ -3941,7 +3941,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
         scheduled, _, delay_s, att, max_att = _record_recover_backoff(sid, down_since, now, kind="transient", reason=str(exc))
         if scheduled:
             mins = max(1, round(delay_s / 60))
-            note = f"提交前暂未成功，约 {mins} 分钟后第 {att}/{max_att} 次退避重试：{exc}"
+            note = f"提交前暂未成功，约 {mins} 分钟后第 {att}/{max_att} 次自动重试：{exc}"
             _srv(sid, no_handoff=True)
             _clear_op_grace(sid)
             r.done(note)
@@ -3955,7 +3955,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
                     f"{label} 自动拉起预检时平台登录失效（{exc}），联系管理员处理",
                 )
             return
-        exc = P.PlatformError(f"提交前重试耗尽（已退避 {len(RECOVER_RETRY_DELAYS_S)} 次）：{exc}")
+        exc = P.PlatformError(f"提交前重试次数已用尽（已重试 {len(RECOVER_RETRY_DELAYS_S)} 次）：{exc}")
 
     srv_op = op().get("servers", {}).get(sid, {})
     phase = ("restoring" if srv_op.get("up") else "uncertain") if submit_sent else ("refused" if refused else "blocked")
@@ -5073,7 +5073,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
             # 但同样严格受 RELOGIN_MIN_GAP_S 最小间隔保护：短寿令牌未满最小间隔即自然到期时直接熔断，杜绝每几分钟连登风暴
             if sess.get("logged_in") or ps.get("lost_kind") == "ttl":
                 if in_min_gap:
-                    why = f"平台登录令牌有效期过短（距上次登录不足 {RELOGIN_MIN_GAP_S // 60} 分钟即自然到期），已熔断暂停自动续登"
+                    why = f"平台登录令牌有效期过短（距上次登录不足 {RELOGIN_MIN_GAP_S // 60} 分钟即自然到期），已暂停自动续登"
                     if not _trip_relogin(why, kind="short_token", t=now, expect_gen=gen0):
                         return {"action": "skip", "reason": "manual_logout"}
                     return {"action": "tripped", "kind": "short_token", "error": why}
@@ -5083,7 +5083,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
                 kick_ts = [int(x) for x in (rl.get("kick_ts") or []) if isinstance(x, (int, float)) and now - float(x) <= RELOGIN_STORM_WIN_S]
                 cool_s = int(sess["cool_min"]) * 60
                 if len(kick_ts) >= RELOGIN_STORM_MAX:
-                    why = f"近 {RELOGIN_STORM_WIN_S // 3600} 小时内多次被异地登录踢下线，已熔断暂停自动续登，请核查共用账号是否在别处使用"
+                    why = f"近 {RELOGIN_STORM_WIN_S // 3600} 小时内多次被异地登录踢下线，已暂停自动续登，请核查共用账号是否在别处使用"
                     if not _trip_relogin(why, kind="kick_storm", t=now, expect_gen=gen0):
                         return {"action": "skip", "reason": "manual_logout"}
                     return {"action": "tripped", "kind": "kick_storm", "error": why}
@@ -5167,7 +5167,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         why = sess.get("tripped_why") or "未知原因"
         return _emit(
             f"tripped:{round(sess.get('tripped_at') or 0)}",
-            f"平台自动续登已熔断：{why}{due_tail}；请排查后到看板点「重新连接」恢复",
+            f"平台自动续登已暂停：{why}{due_tail}；请排查后到看板点「重新连接」恢复",
         )
     if rl_st == "backoff":
         bo = sess.get("backoff") or {}
@@ -5856,7 +5856,7 @@ def _record_recover_backoff(sid: str, since: int | None, now: float, *,
             "reason": reason,
         }
         cd_why = (f"公用池暂满，自动候补中（第 {att}/{max_att} 次，{reason}）" if kind == "pool_full"
-                  else f"提交前瞬态失败，第 {att}/{max_att} 次退避重试（{reason}）")
+                  else f"提交前临时失败，第 {att}/{max_att} 次等待重试（{reason}）")
         d.setdefault("cooldown", {})[sid] = {"until": next_at, "t": ts, "reason": cd_why}
         res.append((True, next_at, delay, att, max_att))
 
@@ -6702,7 +6702,7 @@ def _grab_record_error_and_notify(
         expected_statuses=expected_statuses, expected_rev=expected_rev, expected_attempt_id=expected_attempt_id,
     )
     if tripped:
-        msg = f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动熔断暂停：{err}"
+        msg = f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动暂停：{err}"
         log_events([{"kind": "grab", "host": t_after.get("sid"), "who": t_after.get("holder"), "msg": msg}], now)
         _grab_notify(t_after, msg, s=s, notify_fn=notify_fn)
     return tripped, cnt, t_after
@@ -7003,14 +7003,14 @@ def _grab_handle_failure(
                          s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabNeedsReconcile) or submit_sent:
-        msg = str(exc) if isinstance(exc, _GrabNeedsReconcile) else f"提交后异常（旧机保留，已熔断绝不重提）：{exc}"
+        msg = str(exc) if isinstance(exc, _GrabNeedsReconcile) else f"提交后异常（旧机保留，已自动停用不再重提）：{exc}"
         FG.update_task(task_id, lambda x: (
             x.update(status="needs_reconcile", last_err=msg, last_note=msg),
             (x.get("attempt") or {}).update(stage="needs_reconcile"),
         ), now=now)
-        r.fail(exc, "提交结果未知或新机未就绪，已熔断绝不自动重提，旧机已保留，请先只读核对")
+        r.fail(exc, "提交结果未知或新机未就绪，已自动停用绝不重提，旧机已保留，请先只读核对")
         if task is not None:
-            _grab_notify(task, f"【高优告警】自动抢卡任务 {task_id} 进入待核对（已熔断不重提，旧机保留）：{msg}",
+            _grab_notify(task, f"【高优告警】自动抢卡任务 {task_id} 进入待核对（已停用防重提，旧机保留）：{msg}",
                          s=old, notify_fn=notify_fn)
         return
     _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
@@ -7992,7 +7992,7 @@ def _grab_pick_from_pools(
                 expected_statuses=("waiting",), expected_rev=t_obj.get("rev"),
             )
             if tripped and out is not None:
-                out.append(f"自动抢卡任务 {tid} 连续 {cnt} 次出错已自动熔断暂停：{rec['spec_err']}")
+                out.append(f"自动抢卡任务 {tid} 连续 {cnt} 次出错已自动暂停：{rec['spec_err']}")
         elif not auth_lost_any:
             if rec["effective_probed"]:
                 clean_probed_ids.add(tid)
@@ -8079,7 +8079,7 @@ def _grab_launch_selected(
                     expected_statuses=("running",), expected_attempt_id=run_att_id,
                 )
                 if tripped:
-                    out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动熔断暂停：{exc}")
+                    out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动暂停：{exc}")
         except Exception:  # noqa: BLE001
             pass
 
@@ -8353,12 +8353,12 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
             out[sid] = "请先完成远端恢复"
         elif _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid)) or (
                 hid != sid and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid))):
-            out[sid] = "上次提交结果未确认，已硬熔断待核对"
+            out[sid] = "上次提交结果未确认，已自动停用待核对"
         elif not logged_in:
             if sess.get("tripped"):
-                out[sid] = "平台自动续登已熔断"
+                out[sid] = "平台自动续登已暂停"
             elif sess.get("relogin_state") == "backoff":
-                out[sid] = "平台自动续登退避重试中"
+                out[sid] = "平台自动续登等待重试中"
             elif sess.get("relogin_state") == "cooldown":
                 out[sid] = "平台自动续登冷却中"
             elif sess.get("manual_logout"):
@@ -8367,7 +8367,7 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
                 out[sid] = "平台未登录" if sess.get("state") == "none" else "平台登录已失效"
         elif gentle_rec is not None:
             err = str(gentle_rec.get("err") or "").strip()
-            out[sid] = f"温和段已熔断（{err}）" if err else "温和段已熔断"
+            out[sid] = f"温和续租已暂停（{err}）" if err else "温和续租已暂停"
         elif not is_idle:
             out[sid] = why or "主机未空闲"
         elif pid is not None:

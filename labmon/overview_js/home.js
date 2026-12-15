@@ -721,7 +721,7 @@ function projectsSchedCard() {
         : sp && (sp.cards || sp.queued || sp.waiting)
         ? `<span class="prow-act sm mut">${[sp.cards ? `占 ${wtxt(sp.cards)} 卡` : "", sp.queued ? `排队 ${sp.queued}` : "", sp.waiting ? `${sp.waiting} 等` : ""].filter(Boolean).join(" · ")}</span>`
         : `<span class="prow-act sm mut">空闲</span>`;
-      const etaTip = p.generated ? tip(`项目快照更新于 ${ts(p.generated)}`) : "";
+      const etaTip = p.generated ? tip(`页面数据更新于 ${ts(p.generated)}`) : "";
       const etaHtml = p.no_work_since ? ""
         : prep ? `<span class="prow-eta sm mut" ${etaTip}>${PREP_END}</span>`
         : endTs ? `<span class="prow-eta sm num" ${etaTip}>预计 ${ts(endTs)}</span>`
@@ -2436,7 +2436,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const tr = g.poolId ? truncByPool.get(g.poolId) : null;
     const moreN = tr ? Math.max(0, tr.total - tr.shown) : 0;
     const truncRow = tr && moreN > 0
-      ? `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，快照仅保留前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`
+      ? `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，当前列表仅显示前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`
       : "";
     return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk) + truncRow;
   };

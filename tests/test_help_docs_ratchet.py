@@ -60,15 +60,32 @@ class HelpDocsRatchetTest(SmallTest):
         self.assertRegex(self.help, r'pages: \[[^\]]*"p"')
 
     def test_public_copy(self):
-        # 去掉样式和标签后再查，不能把正文中的三位、六位单号误当成颜色放过。
+        # 去掉样式、代码和标签后再查，不能把正文中的三位、六位单号误当成颜色放过。
         body = self.intro.split("</style>", 1)[1]
         labels = re.findall(r'(?:aria-label|title|alt)="([^"]*)"', body)
-        copy = plain(body) + " " + " ".join(labels)
+        body_no_code = re.sub(r"<code\b[^>]*>.*?</code>", " ", body, flags=re.S)
+        copy = plain(body_no_code) + " " + " ".join(labels)
         forbidden = r"(?<!&)#[0-9]+|\d+(?:\.\d+)?px|我的资源|我的外部主机|我的账号 → 概览"
         for source in (copy, self.help):
             match = re.search(forbidden, source)
             if match:
                 self.fail(f"帮助文案含单号、样式或旧入口：{source[max(0, match.start() - 12):match.end() + 12]}")
+        # #1163：图文导览与就地帮助严禁出现未通俗化的内部工程黑话（允许「垃圾桶」等日常词）
+        help_no_comments = "\n".join(
+            re.sub(r"\s//.*$", "", ln)
+            for ln in self.help.splitlines()
+            if not ln.lstrip().startswith(("//", "/*", "*"))
+        )
+        jargon = (
+            r"采样桶|(?<!垃圾)桶|探针|硬熔断|熔断|退避|推模式|降级口径|自动降级|"
+            r"心跳超时|下次心跳|心跳|非占位|暂停占位|占位任务|占位占用|未知时长占位|占位保活|"
+            r"仅出站|出站\s*(?:HTTPS\s*)?Agent|入站\s*SSH|项目快照|快照仅保留|快照已过时|"
+            r"当前快照未确认|离线快照模式|回填|调整轮询|按序轮询|双向长轮询"
+        )
+        for name, source in (("docs/intro.html", copy), ("labmon/overview_js/help.js", help_no_comments)):
+            match = re.search(jargon, source)
+            if match:
+                self.fail(f"{name} 出现禁用内部术语「{match.group(0)}」：{source[max(0, match.start() - 16):match.end() + 16]}")
 
     def test_inline_figures(self):
         # 每个内嵌图文块都可以独立挂载，图案和箭头不能引用别节的定义。

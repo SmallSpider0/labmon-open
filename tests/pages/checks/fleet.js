@@ -617,7 +617,7 @@ module.exports = function register(ctx) {
     ok(!/data-fop="pools-refresh"[^>]*disabled/.test(popNoSess), "未登录时刷新按钮应可点击按需无感登录");
     // 熔断态：展示熔断原因提示，且可点刷新尝试单次重连
     const popTrip = run(C, 'D.fleet.ops.session = {logged_in: false, state: "none", tripped: true, tripped_why: "密码错误<img src=x>"}; scmMoreMenu()');
-    has(popTrip, "平台自动续登已熔断");
+    has(popTrip, "平台自动续登已暂停");
     ok(!popTrip.includes("<img src=x>"), "熔断原因必须 XSS 转义");
     // syncPoolsState 同步更新 OPS 与 D.fleet.ops
     const synced = run(C, 'syncPoolsState({t: 1794000999, pools: {"pool-x": {known: false, private: true, specs: [{specificationId: "sx", specificationName: "gpu-x", quantityAvailable: 3, specificationAmount: 4}]}}, session: {logged_in: true, state: "ok"}}); JSON.stringify({t: fops().pools_t, n: Object.keys(fops().pools).length, sp: poolSpecs("pool-x")[0]?.quantityAvailable})');
@@ -946,7 +946,7 @@ module.exports = function register(ctx) {
     const hFleet2 = el(OR2, "view").innerHTML;
     clean(hFleet2, "fleet recover status cards");
     has(hFleet2, "公用池暂满，自动候补中（第 2/6 次", "候补主机卡片应展示公用池候补进度");
-    has(hFleet2, "提交结果未确认，已硬熔断阻止重复开机", "已发提交未知主机卡片应展示硬熔断提示");
+    has(hFleet2, "提交结果未确认，已自动停用（阻止重复开机）", "已发提交未知主机卡片应展示自动停用提示");
     const hDrwE2 = page(OR2, "#/hosts/scm/srv/srv-e");
     clean(hDrwE2, "fleet srv-e recover pool_full drawer");
     has(hDrwE2, "自动拉起", "详情抽屉应显示自动拉起状态行");
@@ -980,7 +980,7 @@ module.exports = function register(ctx) {
     const topTrip = el(OT, "top").innerHTML, viewTrip = el(OT, "view").innerHTML, hTrip = topTrip + viewTrip;
     clean(hTrip, "#917 tripped");
     has(viewTrip, 'class="lanbar bad" id="sessbar"', "熔断态应渲染红色 #sessbar");
-    has(viewTrip, "平台自动续登已熔断", "熔断条应显示明确标题");
+    has(viewTrip, "平台自动续登已暂停", "暂停条应显示明确标题");
     ok(!hTrip.includes("<img src=x"), "熔断原因必须经 esc 转义防 XSS");
     ok(!topTrip.includes('id="home-psess"'), "#sessbar 展开时顶栏应隐藏重复 homeSessionPill");
     ok(count(hTrip, 'id="home-reconnect"') === 1, "熔断态全页只能有 1 处 #home-reconnect（不重复）");
@@ -1067,7 +1067,7 @@ module.exports = function register(ctx) {
     const OOR = ovCtx(OV_ONLY_RL, RR, "#/hosts/scm");
     run(OOR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hOnlyRl = el(OOR, "view").innerHTML;
-    has(hOnlyRl, "续登已熔断", "仅设 relogin_state='tripped' 时 syncLine 应同步识别熔断");
+    has(hOnlyRl, "续登已暂停", "仅设 relogin_state='tripped' 时 syncLine 应同步识别暂停");
     has(hOnlyRl, 'style="background:var(--bad)"', "onCnt=0 且熔断时「更多 ▾」应透传红点");
     const OV_EXPIRED_COOL = structuredClone(OV_OK);
     OV_EXPIRED_COOL.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "cooldown", cooldown_until: OV.generated - 60, cooldown_why: "旧冷却"};
@@ -1088,7 +1088,7 @@ module.exports = function register(ctx) {
     clean(hBo, "#934 backoff home");
     ok(!topBo.includes('id="home-psess"'), "退避态 #sessbar 展开时顶栏应隐藏重复平台胶囊");
     has(viewBo, 'class="lanbar" id="sessbar"', "退避态顶部提示条应为黄色 .lanbar");
-    has(viewBo, "平台自动续登退避中", "退避态提示条标题应明确");
+    has(viewBo, "平台自动续登等待重试", "重试态提示条标题应明确");
     has(viewBo, "2/3", "退避态提示条应展示当前尝试次数 2/3");
     has(viewBo, run(OBO, `ts(${OV_BO.fleet.ops.session.backoff.next_retry_at})`), "退避态提示条应以 ts() 格式化下次自动重试时刻");
     ok(!hBo.includes("<img src=x"), "退避原因必须经 esc 转义防 XSS");
@@ -1096,16 +1096,16 @@ module.exports = function register(ctx) {
     // 平台服务器卡标题行 syncLine、自动运维抽屉 #ao-relogin 与池余量弹窗同步呈现黄色退避态
     const scmBo = page(OBO, "#/hosts/scm");
     clean(scmBo, "#934 backoff scm");
-    has(scmBo, "自动续登退避中（2/3）", "syncLine 应呈现黄色退避计数");
-    has(scmBo, 'style="background:var(--warn)"', "退避态「更多 ▾」入口点应标黄");
+    has(scmBo, "自动续登重试中（2/3）", "syncLine 应呈现黄色重试计数");
+    has(scmBo, 'style="background:var(--warn)"', "重试态「更多 ▾」入口点应标黄");
     const aoBo = drw(OBO, "#/hosts/scm/auto");
     clean(aoBo, "#934 backoff auto drawer");
-    has(aoBo, "自动续登 退避中 2/3", "自动运维抽屉徽标应标明退避中 2/3");
-    has(aoBo, "退避进度", "自动运维抽屉 KV 应展示退避进度");
-    has(aoBo, 'class="rn-state warn"', "自动运维抽屉应以黄色提示框展示退避自愈提示");
-    has(aoBo, 'id="ao-reconnect"', "自动运维抽屉退避态应提供重连按钮");
+    has(aoBo, "自动续登 重试中 2/3", "自动运维抽屉徽标应标明重试中 2/3");
+    has(aoBo, "重试进度", "自动运维抽屉 KV 应展示重试进度");
+    has(aoBo, 'class="rn-state warn"', "自动运维抽屉应以黄色提示框展示等待重试提示");
+    has(aoBo, 'id="ao-reconnect"', "自动运维抽屉重试态应提供重连按钮");
     const popBo = run(OBO, '(() => { POP = {k: "pools", id: "", route: "#/hosts/scm", trigger: "fleet-more"}; const s = scmMoreMenu(); POP = null; return s; })()');
-    has(popBo, "平台自动续登退避中", "池余量弹窗应同步展示退避提示");
+    has(popBo, "平台自动续登等待重试", "池余量弹窗应同步展示等待重试提示");
     // 越界时间戳 next_retry_at=1e15 绝不泄露 NaN；关闭 auto_relogin 时不误显退避
     const OV_BO_EDGE = structuredClone(OV_BO);
     OV_BO_EDGE.fleet.ops.session.backoff.next_retry_at = 1e15;
@@ -1913,11 +1913,11 @@ module.exports = function register(ctx) {
     const AR = accCtx(OV_AR, ADMIN_ME, "#/hosts/scm");
     ok(run(AR, 'autoRecoverStatusText(srvById("srv-e")) === ""'), "手动不自动拉起应隐藏提交前失败与候补提示");
     ok(run(AR, 'autoRecoverStatusText(srvById("srv-i")) === ""'), "平台已停且未开自动拉起应隐藏提交前失败提示");
-    has(run(AR, 'autoRecoverStatusText(srvById("srv-d"))'), "已硬熔断阻止重复开机", "真 submit_sent 硬熔断在 skip 下仍应提醒");
-    has(run(AR, 'autoRecoverStatusText(srvById("srv-g"))'), "已硬熔断阻止重复开机", "旧格式缺 submit_sent 的 ok=false 在 skip 下应按保守硬熔断提醒");
-    // 平台已停 + 未开自动拉起 + 旧格式缺 submit_sent 的 ok=false 也应保留硬熔断提醒
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-d"))'), "已自动停用（阻止重复开机）", "真 submit_sent 自动停用在 skip 下仍应提醒");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-g"))'), "已自动停用（阻止重复开机）", "旧格式缺 submit_sent 的 ok=false 在 skip 下应按保守自动停用提醒");
+    // 平台已停 + 未开自动拉起 + 旧格式缺 submit_sent 的 ok=false 也应保留自动停用提醒
     run(AR, 'D.fleet.ops.auto_recover.tried["srv-i"] = {ok: false, err: "旧格式未确认"};');
-    has(run(AR, 'autoRecoverStatusText(srvById("srv-i"))'), "已硬熔断阻止重复开机", "平台已停且遇旧格式缺 submit_sent 的 ok=false 应保留硬熔断提醒");
+    has(run(AR, 'autoRecoverStatusText(srvById("srv-i"))'), "已自动停用（阻止重复开机）", "平台已停且遇旧格式缺 submit_sent 的 ok=false 应保留自动停用提醒");
     has(run(AR, 'autoRecoverStatusText(srvById("srv-h"))'), "自动拉起已停止：活跃失败需提醒", "未 skip 的活跃失败仍应展示");
   });
 
@@ -2916,7 +2916,7 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     await new Promise(r => setTimeout(r, 0));
     const admPubDrw2 = el(A, "drwp").innerHTML;
     has(admPubDrw2, 'data-drw="#/ext/lab-fix-1"', "公共机抽屉保留编辑配置入口");
-    has(admPubDrw2, "入站 SSH"); has(admPubDrw2, "外部占卡时共享放行"); has(admPubDrw2, "lab@192.0.2.88:2222");
+    has(admPubDrw2, "SSH 连接"); has(admPubDrw2, "外部占卡时共享放行"); has(admPubDrw2, "lab@192.0.2.88:2222");
     has(admPubDrw2, "alice、bob、charlie", "管理员抽屉应看到公共固定机授权名单");
     run(A, "closeDrw()");
 
@@ -3089,14 +3089,14 @@ function registerFleetGrab(ctx) {
     const gDrw = drw(A, "#/hosts/scm/grab");
     clean(gDrw, "#1098 自动抢卡抽屉");
     has(gDrw, 'class="grab-status-bar"', "抽屉顶部应渲染 1 行紧凑状态条");
-    has(gDrw, "巡检节奏：1–5 分钟 · 点击调整轮询", "巡检参数表单应默认收进清晰提示点击调整轮询的折叠摘要栏");
+    has(gDrw, "检查间隔：1–5 分钟 · 点击调整自动检查", "检查参数表单应默认收进清晰提示点击调整自动检查的折叠摘要栏");
     ok(!/<details[^>]*data-grabcfgfold[^>]*\bopen\b/.test(gDrw), "巡检节奏设置折叠区默认必须处于关闭状态");
     has(gDrw, 'data-grab="edit-open"', "静止态任务卡片应渲染统一的「编辑」按钮");
     ok(!gDrw.includes("调优先级"), "卡片按钮组应升级为统一「编辑」，不再渲染孤立的「调优先级」按钮");
     has(gDrw, "P0", "优先级 0 任务必须展示为 P0 而非 P50");
     has(gDrw, "pool-backup", "守候队列应展示多档位备选池");
     has(gDrw, "第1档 pool-private 满卡；第2档 pool-backup 配额满", "守候队列应展示逐档紧凑未命中原因");
-    has(gDrw, "守候中"); has(gDrw, "待善后（双机并存）"); has(gDrw, "已熔断暂停"); has(gDrw, "待核对");
+    has(gDrw, "守候中"); has(gDrw, "待善后（双机并存）"); has(gDrw, "出错已暂停"); has(gDrw, "待核对");
     has(gDrw, "双机并存待善后"); has(gDrw, "核对恢复"); has(gDrw, "复核后重试停止旧机"); has(gDrw, "确认已手工善后并关闭");
     has(gDrw, "恢复守候"); has(gDrw, "最近已完成 / 取消 / 到期记录（1 条）");
     has(gDrw, "阶梯升级中", "由次优档自动续挂的队列任务应显示「阶梯升级中」徽标");
@@ -3290,8 +3290,8 @@ function registerFleetGrab(ctx) {
     ok(run(A, 'GRAB.edit?.id === "g_trip2"'), "保存提交期间禁止跨卡片切换编辑目标");
     run(A, 'GRAB.edit.busy = false; GRAB.edit.targets = [{pool: "pool-ghost", spec: "spec-ghost"}]; render(false);');
     const missHtml = el(A, "drwp").innerHTML;
-    has(missHtml, "pool-ghost（当前快照未确认）", "快照缺失的原目标池须显式保留并标注未确认");
-    has(missHtml, "spec-ghost（当前快照未确认）", "快照缺失的原规格须显式保留并标注未确认");
+    has(missHtml, "pool-ghost（当前列表未确认）", "列表缺失的原目标池须显式保留并标注未确认");
+    has(missHtml, "spec-ghost（当前列表未确认）", "列表缺失的原规格须显式保留并标注未确认");
     // 409 冲突恢复 + 重新载入最新配置
     run(A, 'GRAB.edit.note = "trigger_409"; GRAB.edit.targets = [{pool: "pool-private", spec: ""}];');
     await run(A, 'grabAct("edit-save")');

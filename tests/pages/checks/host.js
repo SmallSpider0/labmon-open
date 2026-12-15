@@ -698,7 +698,7 @@ module.exports = function register(ctx) {
       platform: null, platform_kind: "none", share: "private", standalone: true,
       owner: null, lw: null, work_disk: null, lease_end: null, renew: null, auto_res: null, lend: null, borrow: null,
       caps: {...OV.hosts[0].caps, link: "agent", home: ["local", "lab-win-01"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
-      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent（免开入站 SSH）"}],
+      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "客户端直连", tip: "经本机客户端主动连接看板，无需开放 SSH 端口"}],
     });
     S.hosts.push(ag);
     const C = ovCtx(S, RR);
@@ -709,8 +709,8 @@ module.exports = function register(ctx) {
     has(home, ">本机盘</span>", "总览紧凑行应保留最多 1 个主类标识");
     const agCard = run(C, 'hostCard(D.hosts.find(x => x.id === "lab-win-01"), {mode: "hosts"})');
     clean(agCard, "Agent 主机卡片");
-    has(agCard, ">仅出站</span>", "Agent 主机在卡片模式下应经 hostTags 显示统一「仅出站」标签");
-    has(tips(agCard), "出站 Agent（免开入站 SSH）");
+    has(agCard, ">客户端直连</span>", "Agent 主机在卡片模式下应经 hostTags 显示统一「客户端直连」标签");
+    has(tips(agCard), "经本机客户端主动连接看板，无需开放 SSH 端口");
     // 外部主机抽屉切到出站 Agent 模式：隐藏 SSH 输入、展示公共机授权用户、资源上限（防卡顿）与令牌引导
     const drw = page(C, "#/ext/new");
     clean(drw, "外部主机新增抽屉");
@@ -722,7 +722,7 @@ module.exports = function register(ctx) {
     const agDrw = el(C, "drwp").innerHTML;
     clean(agDrw, "出站 Agent 模式抽屉");
     has(agDrw, "保存并生成 Agent 令牌");
-    has(agDrw, "出站 HTTPS Agent 令牌（免入站 SSH）");
+    has(agDrw, "客户端直连令牌（免开 SSH）");
     has(agDrw, "lma_demo_token_once");
     has(agDrw, "复制常驻安装命令");
     has(agDrw, "复制 Windows 安装命令");
@@ -1793,12 +1793,12 @@ function registerRenewAlertTier(ctx) {
     ok(edgeRes.expNormal.kpiH.cls === "b-bad" && edgeRes.expNormal.kpiH.label === "已过期", "已过期主机 KPI 徽章应标红「已过期」");
     has(edgeRes.expReady.alH, "租期已过，自动续租不再触发", "已过期且 ready 的自动续租主机必须保留红警");
     ok(edgeRes.expReady.kpiH.cls === "b-bad" && edgeRes.expReady.kpiH.label === "已过期", "已过期 ready 主机 KPI 徽章绝不标绿待自动续租");
-    has(edgeRes.tryFailRes.alForce, "临期强续已失败熔断（强续配额满）", "force 强续熔断即使 op.json 清空也必须优先于普通 blocked 进红警");
-    ok(edgeRes.tryFailRes.kpiForce.badge.label === "自动续租失败", "tried 强续熔断时 KPI 徽章应标「自动续租失败」");
-    has(edgeRes.tryFailRes.alGentleF, "自动续租温和段已失败熔断（提交超时）", "gentle 温和段熔断且 blocked 为空时组内机应保留红警");
-    has(edgeRes.stuckForceAl, "异常中断未结清", "服务重启留下 force ok=null 悬空记录时必须破除静默");
+    has(edgeRes.tryFailRes.alForce, "临期强续已失败并暂停（强续配额满）", "force 强续失败暂停即使 op.json 清空也必须优先于普通 blocked 进红警");
+    ok(edgeRes.tryFailRes.kpiForce.badge.label === "自动续租失败", "tried 强续失败时 KPI 徽章应标「自动续租失败」");
+    has(edgeRes.tryFailRes.alGentleF, "自动续租温和段已失败并暂停（提交超时）", "gentle 温和段失败暂停且 blocked 为空时组内机应保留红警");
+    has(edgeRes.stuckForceAl, "异常中断未完成", "服务重启留下 force ok=null 悬空记录时必须破除静默");
     ok(edgeRes.runningNullAl === "", "在途 renew 进行中的 ok=null 不应误报悬空失败：" + edgeRes.runningNullAl);
-    has(edgeRes.stuckGentleF, "异常中断未结清", "关闭强续且 gentle ok=null 悬空时组内机必须破除静默");
+    has(edgeRes.stuckGentleF, "异常中断未完成", "关闭强续且 gentle ok=null 悬空时组内机必须破除静默");
     ok(edgeRes.staleTryOk, "跨租期旧 tried 记录与原型链属性不得误触发红警");
     has(edgeRes.grabRes.alRec, "自动抢卡占用中（待核对），自动续租已暂停，请先在抢卡队列完成核对/善后再处理续租", "抢卡待核对阻断自动续租时临期必报红警并提示先完成抢卡核对/善后");
     ok(!edgeRes.grabRes.alRec.includes("或手动续租"), "抢卡阻断文案绝不能误导点击无法执行的手动续租：" + edgeRes.grabRes.alRec);
@@ -1816,10 +1816,10 @@ function registerRenewAlertTier(ctx) {
     ok(edgeRes.kaInFlightKa.al.length === 0 && edgeRes.kaInFlightKa.kpi === "续租中", "在途 ka 恢复阶段不得误报需人工继续恢复：" + JSON.stringify(edgeRes.kaInFlightKa));
     has(edgeRes.kaBorrowAl, "等待看板采集恢复", "借用机 needs_ka 应提示等待看板采集恢复");
     ok(!edgeRes.kaBorrowAl.includes("点击「继续恢复」"), "借用机 needs_ka 绝不提示不存在的「继续恢复」按钮：" + edgeRes.kaBorrowAl);
-    has(edgeRes.sessRes.alH, "平台自动续登已熔断", "会话不可续登的临期主机不得静默");
+    has(edgeRes.sessRes.alH, "平台自动续登已暂停", "会话不可续登的临期主机不得静默");
     ok(!edgeRes.sessRes.alH.includes("将于到期前"), "会话已死时绝不能误承诺临期强续：" + edgeRes.sessRes.alH);
-    has(edgeRes.sessRes.alF, "平台自动续登已熔断", "会话不可续登的临期组内机也不得静默");
-    has(edgeRes.sessBoLateAl, "平台续登退避重试晚于租期到期", "续登退避晚于到期时刻应破除静默");
+    has(edgeRes.sessRes.alF, "平台自动续登已暂停", "会话不可续登的临期组内机也不得静默");
+    has(edgeRes.sessBoLateAl, "平台续登下次自动重试晚于租期到期", "续登重试晚于到期时刻应破除静默");
     has(edgeRes.sessCoolLateF, "平台续登冷却晚于租期到期", "续登冷却晚于到期时刻组内机应破除静默");
     has(edgeRes.zeroSchedAl, "到期", "window_h=0 且 force_renew_min=0 时自动续租不会触发，临期不得静默");
     ok(edgeRes.threeBatch.aAl.length === 0, "3 机批量中已成功 A 零红警");
@@ -1838,7 +1838,7 @@ function registerRenewAlertTier(ctx) {
     has(edgeRes.skipPrepSync.fleetAl, "本期不续", "本期不续+已预备时组内告警应保留本期不续");
     ok(edgeRes.skipPrepSync.kpiBadge === "本期不续", "本期不续+已预备时 KPI 徽章应一致标本期不续");
     for (const [k, html] of Object.entries(edgeRes.cardSess)) {
-      has(html, "暂无法自动续租（平台自动续登已熔断）", `死会话并存 blocked 时 ${k} 应展示 renewAlertMeta().note`);
+      has(html, "暂无法自动续租（平台自动续登已暂停）", `死会话并存 blocked 时 ${k} 应展示 renewAlertMeta().note`);
       ok(!html.includes("将于到期前 30 分钟强续"), `死会话并存 blocked 时 ${k} 绝不得误承诺强续`);
     }
     for (const [k, html] of Object.entries(edgeRes.cardGrab)) {
@@ -1856,15 +1856,15 @@ function registerRenewAlertTier(ctx) {
       const f = fops();
       const prevRec = f.auto_recover, prevAr = f.auto_renew;
       f.auto_recover = { enabled: true, tried: { "srv-trip": { phase: "submitting", submit_sent: true, ok: null, hard_tripped: true } } };
-      f.auto_renew = { enabled: true, window_h: 24, force_renew_min: 30, enabled_by_id: { "srv-trip": true }, blocked: { "srv-trip": "上次提交结果未确认，已硬熔断待核对" }, skip: {}, tried: {} };
+      f.auto_renew = { enabled: true, window_h: 24, force_renew_min: 30, enabled_by_id: { "srv-trip": true }, blocked: { "srv-trip": "上次提交结果未确认，已自动停用待核对" }, skip: {}, tried: {} };
       const srv = { id: "srv-trip", holder: "ALICE", label: "ALICE", pool: "pool-a", lease_end: D.generated + 3600 };
       const meta = renewAlertMeta(null, srv);
       const al = fleetLeaseAlert(srv) || "";
       f.auto_recover = prevRec; f.auto_renew = prevAr;
       return { kind: meta.kind, badge: meta.badge.label, note: meta.note, al };
     })()`);
-    ok(tripRes.kind === "submit_trip" && tripRes.badge === "提交待核对", "未决提交硬熔断应显提交待核对：" + JSON.stringify(tripRes));
-    ok(tripRes.al.includes("硬熔断") && !tripRes.al.includes("将于到期前"), "未决提交硬熔断告警绝不误承诺强续：" + tripRes.al);
+    ok(tripRes.kind === "submit_trip" && tripRes.badge === "提交待核对", "未决提交应显提交待核对：" + JSON.stringify(tripRes));
+    ok(tripRes.al.includes("已自动停用续租") && !tripRes.al.includes("将于到期前"), "未决提交告警绝不误承诺强续：" + tripRes.al);
     ok(!tripRes.note.includes("将于到期前"), "未决提交硬熔断卡片提示绝不误承诺强续：" + tripRes.note);
   });
 }

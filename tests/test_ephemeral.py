@@ -2023,7 +2023,7 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
         self.assertIsNone(ended["colab-rel"]["error"])
         self.assertEqual(ended["colab-rel"]["release_reason"], "任务完成并释放（--unassign）")
         self.assertFalse(ended["colab-lost"]["released"])
-        self.assertIn("心跳超时", ended["colab-lost"]["error"])
+        self.assertIn("失联超时", ended["colab-lost"]["error"])
         self.assertEqual(ended["colab-lost"]["spec"], "T4")     # 没报 accel，取首卡型号 Tesla T4
         self.assertEqual([j["id"] for j in ended["colab-lost"]["lost_jobs"]], ["colab_s1"])
 

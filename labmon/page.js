@@ -544,7 +544,7 @@ function kpiUsageCard(map) {
   map.usage = {
     id: "usage",
     title: "累计用量",
-    help: "永久累计（含在跑实时增量，不受 30 天明细淘汰影响）。拼卡按显存占比估算 GPU 卡·时，跳过占位保活与代收记录；CPU 核·时仅计实测核·时，历史旧行缺实测值时不按峰值伪造。",
+    help: "永久累计（含在跑实时增量，不受 30 天明细淘汰影响）。拼卡按显存占比估算 GPU 卡·时，跳过暂停等待、保活与代收记录；CPU 核·时仅计实测核·时，历史旧行缺实测值时不按峰值伪造。",
     body: ovHtml + detailHtml,
   };
   return kpiCardHtml("usage", "累计用量", valHtml, multiBar, subHtml, kpiTipText(projTotalsTip(D.totals)));
@@ -691,7 +691,7 @@ function kpiGpuCard(map, gl, {multi, gpuSum, gname, dot, runN, since}) {
       {label: avgBusy.d1 != null && avgBusy.d1cov > 0 && avgBusy.d1cov < 82800 ? `近 ${dur(avgBusy.d1cov)}` : "近 24 时", val: esc(pctText(avgBusy.d1))},
     ]
     : [
-      {label: "此刻", val: esc(pctText(avgBusy?.now)), sub: avgBusy?.probe ? "探针瞬时" : ""},
+      {label: "此刻", val: esc(pctText(avgBusy?.now)), sub: avgBusy?.probe ? "实时采样" : ""},
       {label: "在线卡数", val: `${gl.length}<small> 卡</small>`},
     ];
   const gpuTags = [
@@ -705,7 +705,7 @@ function kpiGpuCard(map, gl, {multi, gpuSum, gname, dot, runN, since}) {
   const gpuHelp = [
     "整台主机的 GPU 利用率（含同机别的项目与 labmon 之外的进程）。",
     avgBusy?.how || UTIL_HOW,
-    avgBusy?.nprobe ? `其中 ${avgBusy.nprobe} 张卡没有 worker 数据，按探针此刻瞬时值计入（含保活）。` : "",
+    avgBusy?.nprobe ? `其中 ${avgBusy.nprobe} 张卡没有 worker 数据，按实时采样值计入（含保活）。` : "",
   ].filter(Boolean).join("\n");
   const gpuNotes = [whole, U.tip, mine ? mine.tip : "", notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
   map.gpu = {
@@ -1407,7 +1407,7 @@ function tlItems(c) {
     ["done", "完成", sw(jobBar("done", false, 0, 1, 22, 10, c))],
     ["running", "运行中", sw(jobBar("running", false, 0, 1, 22, 10, c, .45)), "运行中（填色到现在，右端是预计结束）"],
     ["queued", "排队", sw(jobBar("queued", false, 0, 1, 22, 10, c)), "排队（worker 推演的预计时间，同机各项目一起排）"],
-    ["hold", "暂停占位", sw(jobBar("done", true, 0, 1, 22, 10, c))],
+    ["hold", "暂停等待", sw(jobBar("done", true, 0, 1, 22, 10, c))],
     ["failed", "失败", sw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
     ["killed", "被停下", sw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))],
     ["attempt", "失败尝试", sw(`<rect x="0" y="8" width="22" height="3" rx="1" fill="var(--bad)"/>` + attemptMark(11, 6, 1), 22), "失败的尝试（数字是挨在一起的次数）"],
@@ -2130,7 +2130,7 @@ function runCompact(run) {
   let s = "";
   for (const [k, js] of by) {
     const g = GROUPS[k], ends = js.filter(j => !j.hold).map(j => j.eta_ts).filter(Boolean), first = ends.length ? Math.min(...ends) : null;   // 占位任务的放行不算“结束”
-    const gt = `${g ? g.label : "未分组（占位任务与没归到计划项的）"}：${js.length} 个在跑` + (ends.length ? `\n最早 ${ts(first)}、最晚 ${ts(Math.max(...ends))} 结束` : "")
+    const gt = `${g ? g.label : "未分组（暂停等待与没归到计划项的）"}：${js.length} 个在跑` + (ends.length ? `\n最早 ${ts(first)}、最晚 ${ts(Math.max(...ends))} 结束` : "")
       + "\n车道：" + [...new Set(js.map(lane).map(l => laneName(l, D.hosts)))].join("、");
     s += `<details class="rgrp" data-rg="${esc(k)}" ${closed.includes(k) ? "" : "open"}><summary ${tip(gt)}><span class="dot" style="background:${g ? g.color : "var(--faint)"}"></span>
       <b class="ell">${esc(g ? g.label : "未分组")}</b><span class="sm mut nw">${js.length} 个在跑${first ? ` · 最早 ${tsNear(first)} 结束` : ""}</span></summary><div class="rjobs">${js.map(row).join("")}</div></details>`;

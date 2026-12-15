@@ -32,8 +32,8 @@ TAG_ORDER = ("tenancy", "lifetime", "disk", "link", "sys")
 
 LINK_LABELS: dict[str, str] = {
     "ssh": "SSH 长连接",
-    "agent": "出站 Agent",
-    "push": "推模式心跳",
+    "agent": "客户端直连",
+    "push": "主动上报",
 }
 
 # 与 agent.ALLOWED_OPS 对齐的操作集合（tests/test_caps.py 断言 AGENT_OPS >= agent.ALLOWED_OPS 防漂移）
@@ -657,14 +657,14 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
     if caps.link == "agent":
         tags.append({
             "k": "link",
-            "text": "仅出站",
-            "tip": "经出站 Agent 连接看板，不支持入站 SSH，队列与日志经看板转发",
+            "text": "客户端直连",
+            "tip": "经本机客户端主动连接看板，无需开放 SSH 端口，队列与日志经看板转发",
         })
     elif caps.link == "push":
         tags.append({
             "k": "link",
-            "text": "推模式",
-            "tip": "实例主动向看板推送心跳，仅支持监控与远程停止",
+            "text": "主动上报",
+            "tip": "实例定期主动向看板上报状态，仅支持监控与远程停止",
         })
 
     # 5. 系统提示（sys，来自运行时特征）
@@ -810,7 +810,7 @@ def _check_job_retry(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str
 
 def _check_job_log(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if "job_log" not in caps.ops:
-        return False, "推模式临时实例仅在心跳中携带末行日志，不支持在线拉取完整任务日志"
+        return False, "主动上报临时实例仅在上报状态时附带末行日志，不支持在线拉取完整任务日志"
     return True, ""
 
 
@@ -1060,7 +1060,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         lambda c, _rt: (
             (True, "")
             if c.runner == "worker"
-            else (False, "该临时实例为推模式（Notebook track / attach），不经 worker 拉起子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED；需统一队列与环境变量请改用 `labmon colab launch worker`")
+            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED；需统一队列与环境变量请改用 `labmon colab launch worker`")
         ),
     ),
     "gpu_idle_tight": FeatureSpec(
@@ -1360,7 +1360,7 @@ CAP_PROFILES: dict[str, CapProfile] = {
     ),
     "colab_ephemeral": CapProfile(
         name="colab_ephemeral",
-        label="Colab 推模式临时实例",
+        label="Colab 主动上报临时实例",
         cfg={
             "id": "colab-l4-1",
             "label": "Colab L4",

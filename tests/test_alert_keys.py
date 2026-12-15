@@ -90,12 +90,12 @@ class AlertKeysUnificationTest(MediumTest):
 
         a_ssh = by_key["host_down:h-ssh"]
         self.assertEqual(a_ssh["to"], "user")
-        self.assertIn("SSH 探针连续失败", a_ssh["msg"])
+        self.assertIn("SSH 采集连续失败", a_ssh["msg"])
         self.assertIn("SSH 限流", a_ssh["msg"])
 
         a_ag = by_key["host_down:h-ag"]
         self.assertEqual(a_ag["to"], "user")
-        self.assertIn("出站 Agent 心跳连续超时", a_ag["msg"])
+        self.assertIn("客户端直连连续失联", a_ag["msg"])
         self.assertIn("labmon-agent", a_ag["msg"])
         self.assertNotIn("探针连续失败", a_ag["msg"])
         self.assertNotIn("裸 ssh", a_ag["msg"])
@@ -116,12 +116,12 @@ class AlertKeysUnificationTest(MediumTest):
         self.assertEqual(len(notices), 2)
         ag_msg = next(m for m in notices if "Mac 本机" in m)
         ssh_msg = next(m for m in notices if "外接 SSH 机" in m)
-        self.assertIn("Agent 心跳超时", ag_msg)
+        self.assertIn("客户端失联超时", ag_msg)
         self.assertIn("labmon-agent", ag_msg)
         self.assertNotIn("裸 ssh", ag_msg)
         self.assertIn("SSH 连不上", ssh_msg)
         self.assertEqual(entries[0]["health"]["state"], "down")
-        self.assertIn("Agent 心跳超时", entries[0]["health"]["why"])
+        self.assertIn("客户端失联超时", entries[0]["health"]["why"])
         self.assertIn("SSH 连不上", entries[1]["health"]["why"])
 
     def test_host_down_distinguishes_permanent_vs_ephemeral_in_push_no_work_and_lan_off(self):

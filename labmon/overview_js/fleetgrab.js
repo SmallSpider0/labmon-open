@@ -10,7 +10,7 @@ const GRAB_STATUS = {
   retiring:        {label: "停旧退役中",       cls: "b-warn", cat: "exec"},
   needs_reconcile: {label: "待核对",           cls: "b-bad",  cat: "attention"},
   cleanup_failed:  {label: "待善后（双机并存）", cls: "b-bad",  cat: "attention"},
-  tripped:         {label: "已熔断暂停",       cls: "b-bad",  cat: "attention"},
+  tripped:         {label: "出错已暂停",       cls: "b-bad",  cat: "attention"},
   done:            {label: "已完成",           cls: "b-ok",   cat: "history"},
   cancelled:       {label: "已取消",           cls: "b-mute", cat: "history"},
   expired:         {label: "守候到期",         cls: "b-mute", cat: "history"},
@@ -422,7 +422,7 @@ function grabCardTag(x) {
     return chip("b-bad", `抢卡提交或交接结果未明，需先只读核对${routeTip}；点击打开自动抢卡抽屉`, "抢卡待核对");
   }
   if (st === "tripped") {
-    return chip("b-bad", `抢卡连续出错已熔断暂停${routeTip}；点击查看原因并恢复`, "抢卡已熔断");
+    return chip("b-bad", `抢卡连续出错已自动暂停${routeTip}；点击查看原因并恢复`, "抢卡已暂停");
   }
   if (GRAB_EXEC_SET.has(st)) {
     const execTxt = rt.matched ? ` · ${rt.text}` : target;
@@ -548,7 +548,7 @@ function grabAvailablePools(spec, excludeIdx = -1) {
 function grabPoolOptionsHtml(avail, selectedPool) {
   const hasSel = !selectedPool || avail.some(([p]) => p === selectedPool);
   const missOpt = !hasSel
-    ? `<option value="${esc(selectedPool)}" selected>${esc(`${selectedPool}（当前快照未确认）`)}</option>`
+    ? `<option value="${esc(selectedPool)}" selected>${esc(`${selectedPool}（当前列表未确认）`)}</option>`
     : "";
   return missOpt + avail.map(([p, info]) => {
     const av = info.exhausted ? "当前满卡（可守候）" : info.avail_gpus != null ? `空 ${info.avail_gpus} 卡` : "余量待查";
@@ -561,7 +561,7 @@ function grabSpecOptionsHtml(specs, selectedSpec) {
   const list = specs || [];
   const hasSel = !selectedSpec || list.some(sp => sp.specificationId === selectedSpec);
   const missOpt = !hasSel
-    ? `<option value="${esc(selectedSpec)}" selected>${esc(`${selectedSpec}（当前快照未确认）`)}</option>`
+    ? `<option value="${esc(selectedSpec)}" selected>${esc(`${selectedSpec}（当前列表未确认）`)}</option>`
     : "";
   return `<option value="">自动选择兼容规格（按最贴近卡数）</option>` + missOpt + list.map(sp => {
     const nm = sp.specificationName || sp.specificationId;
@@ -1183,11 +1183,11 @@ function grabSettingsHtml(v) {
   const dis = !ops || GRAB.cfgBusy ? " disabled" : "";
   const batchBtns = ops ? [
     c.waiting > 0 ? `<button type="button" class="btn mini-btn" data-grab="pause-all" ${GRAB.busy ? "disabled" : ""} ${tip("暂停全部守候中的抢卡任务，立即停止后台巡检")}>${icon("pause")}全部暂停</button>` : "",
-    c.paused > 0 ? `<button type="button" class="btn mini-btn" data-grab="resume-all" ${GRAB.busy ? "disabled" : ""} ${tip("恢复全部已暂停的任务继续守候（已熔断任务需单条核对后恢复）")}>${icon("play")}全部恢复</button>` : "",
+    c.paused > 0 ? `<button type="button" class="btn mini-btn" data-grab="resume-all" ${GRAB.busy ? "disabled" : ""} ${tip("恢复全部已暂停的任务继续守候（出错暂停的任务需单条核对后恢复）")}>${icon("play")}全部恢复</button>` : "",
   ].filter(Boolean).join("") : "";
   const numFld = (k, label, lo, hi, tipTxt = "") => `<label for="grab-cfg-${k}" ${tipTxt ? tip(tipTxt) : ""}>${label}<input id="grab-cfg-${k}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" data-grab-cfg="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}"${dis}></label>`;
   const cfgOpen = !!(GRAB.cfgOpen || GRAB.cfgDraft || GRAB.cfgErr || GRAB.cfgMsg);
-  const cfgSum = `巡检节奏：${cur.min_min}–${cur.max_min} 分钟 · 点击调整轮询（默认守候 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
+  const cfgSum = `检查间隔：${cur.min_min}–${cur.max_min} 分钟 · 点击调整自动检查（默认守候 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
   return `<section class="ao-sec grab-bar-sec" id="grab-settings">
     <div class="grab-status-bar">
       <div class="ao-tags">
@@ -1471,7 +1471,7 @@ function grabEditFormHtml(t) {
       <button type="button" class="btn mini-btn" data-grab="edit-tier-add" ${canAdd && !E.busy ? "" : "disabled"}>+ 添加档位</button>
     </div>
     <div class="grab-tiers">${tierRows}</div>
-    ${hasUnconfirmed ? `<div class="sm mut">注：标有「当前快照未确认」的原目标池或规格已保留原值显示，保存时按原值提交。</div>` : ""}
+    ${hasUnconfirmed ? `<div class="sm mut">注：标有「当前列表未确认」的原目标池或规格已保留原值显示，保存时按原值提交。</div>` : ""}
     <div class="grab-edit-grid">
       <label class="sm" for="ge-prio" ${tip("数值越小越先抢，0 为最高优先级")}>优先级（P0–P9999）
         <input id="ge-prio" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="9999" step="1" data-ge="priority" value="${esc(E.priority)}"${dis}>
@@ -1548,13 +1548,13 @@ function grabTaskCard(t, {isAttention = false, isHistory = false} = {}) {
       ? `<div class="sm mut" style="margin-top:4px">上次核对（${ts(att.reconcile_at)}）：新作业 ${esc(att.reconcile_new_state || "未知")}${att.reconcile_old_state ? ` · 旧作业 ${esc(att.reconcile_old_state)}` : ""}</div>`
       : "";
     evidenceHtml = `<div class="rn-err" style="margin-top:6px">
-      <b>结果未知已硬熔断（绝不自动重提）：</b>请先点「核对恢复」执行只读查询，核实平台真实作业状态后再决定善后。
+      <b>结果未知已自动停用（绝不自动重提）：</b>请先点「核对恢复」执行只读查询，核实平台真实作业状态后再决定善后。
       ${att?.new_job_id ? `<div class="sm">已记录新作业 ID：<code>${esc(att.new_job_id)}</code></div>` : ""}
       ${t.last_err ? `<div class="sm" style="margin-top:4px">错误：${esc(t.last_err)}</div>` : ""}${recLine}
     </div>`;
   } else if (t.status === "tripped") {
     evidenceHtml = `<div class="rn-err" style="margin-top:6px">
-      <b>连续 ${esc(t.err_count || 3)} 次非满卡错误已熔断：</b>${esc(t.last_err || t.last_note || "请排查后恢复守候")}
+      <b>连续 ${esc(t.err_count || 3)} 次非满卡错误已自动暂停：</b>${esc(t.last_err || t.last_note || "请排查后恢复守候")}
     </div>`;
   }
 
@@ -1602,7 +1602,7 @@ function grabTaskCard(t, {isAttention = false, isHistory = false} = {}) {
     : "";
   const timeMeta = isHistory
     ? (safeTs(t.done_at || t.updated_at) ? `${safeTs(t.done_at || t.updated_at)} 结束` : "")
-    : `${expTxt}${t.next_retry_at && t.next_retry_at > (D.generated || 0) ? ` · 退避至 ${tsHM(t.next_retry_at)}` : ""}`;
+    : `${expTxt}${t.next_retry_at && t.next_retry_at > (D.generated || 0) ? ` · 下次自动重试 ${tsHM(t.next_retry_at)}` : ""}`;
 
   const noteTxt = (t.status === "waiting" && t.last_reason) ? t.last_reason : (t.last_note || t.last_reason || "");
   const userNoteHtml = t.note ? `<div class="sm grab-user-note">备注：${esc(t.note)}</div>` : "";

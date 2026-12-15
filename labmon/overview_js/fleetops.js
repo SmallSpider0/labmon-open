@@ -374,7 +374,7 @@ function platformFaultSubPop(x) {
   if (!canOps() || !ME?.admin || ME.entry !== "lan" || !x) return null;
   const mark = !x.platform_fault, title = mark ? "标为故障待修" : "解除故障待修";
   const why = mark ? "暂停普通掉线提醒。已启用的自动拉起将按约 1 分钟轻巡检，SSH 恢复后自动解除。"
-    : "恢复普通掉线提醒，并立即清冷却唤醒复检（保留已发送提交的硬熔断）。后续仍符合条件时会再次识别。";
+    : "恢复普通掉线提醒，并立即清冷却唤醒复检（保留已发送提交的防重保护）。后续仍符合条件时会再次识别。";
   return {
     open: popIs("platform-fault-pop", x.id),
     keep: false,
@@ -439,7 +439,7 @@ function autoRecoverStatusText(x) {
   // 严格保留与后端 _is_submit_hard_tripped 同口径的硬熔断提醒（含旧格式缺 submit_sent 的 ok=false 记录，#1102）
   if (skipped || (x.platform_stopped && !rec.enabled)) {
     if (hardTripped) {
-      if (tr.ok === false) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+      if (tr.ok === false) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已自动停用（阻止重复开机）";
       if (tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
     }
     return "";
@@ -447,10 +447,10 @@ function autoRecoverStatusText(x) {
   if (rt) {
     const nextTxt = rt.next_at && rt.next_at > now ? `，约 ${tsHM(rt.next_at)} 复查` : "";
     if (rt.kind === "pool_full") return `公用池暂满，自动候补中（第 ${rt.pool_attempts || 1}/6 次${nextTxt}）`;
-    return `提交前检查暂未成功，第 ${rt.attempts || 1}/3 次退避重试${nextTxt}`;
+    return `提交前检查暂未成功，第 ${rt.attempts || 1}/3 次等待重试${nextTxt}`;
   }
   if (tr && tr.ok === false) {
-    if (hardTripped) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已硬熔断阻止重复开机";
+    if (hardTripped) return tr.phase === "restoring" ? "新作业已运行，等待服务恢复（已阻止重提）" : "提交结果未确认，已自动停用（阻止重复开机）";
     return `自动拉起已停止：${tr.err || "需人工核对"}`;
   }
   if (tr && hardTripped && tr.ok == null) return "自动拉起提交已发出，等待核实（已阻止重提）";
@@ -884,7 +884,7 @@ function syncLine() {
     parts.push(`<span${bad ? "" : ' style="color:var(--warn)"'} ${tip((bad ? "" : "已登记主机均已核对；") + "平台作业总表超过单页上限仅核对首页，未登记作业与运行中 GPU 卡数统计可能不全")}>仅核对首页</span>`);
   }
   if (canOps()) {
-    if (rl === "tripped") parts.push(`<span style="color:var(--bad)" ${tip(ss.tripped_why || "自动续登失败")}>续登已熔断</span>`);
+    if (rl === "tripped") parts.push(`<span style="color:var(--bad)" ${tip(ss.tripped_why || "自动续登失败")}>续登已暂停</span>`);
     else if (rl === "backoff") parts.push(`<span style="color:var(--warn)" ${tip(reloginBackoffText(ss))}>${esc(reloginBackoffText(ss, {short: true}))}</span>`);
     else if (rl === "cooldown") parts.push(`<span style="color:var(--warn)" ${tip(ss.cooldown_why || "防异地互踢冷却中")}>续登冷却中</span>`);
     else if (ss.logged_in) parts.push("在线");
@@ -1131,7 +1131,7 @@ function scmMoreMenu() {
     const abnormal = rl === "tripped" || rl === "backoff" || rl === "cooldown" || rl === "manual_logout" || !ss.logged_in;
     items.push({
       label: RCONN_BUSY ? "重连中…" : abnormal ? "重新连接平台" : "刷新平台登录",
-      sub: abnormal ? (rl === "tripped" ? "清除熔断并重新连接" : "无验证码重连平台") : "刷新当前登录令牌",
+      sub: abnormal ? (rl === "tripped" ? "解除暂停并重连" : "无验证码重连平台") : "刷新当前登录令牌",
       ico: "renew",
       dot: rl === "tripped" ? "var(--bad)" : abnormal ? "var(--warn)" : "",
       disabled: disRconn,
@@ -1202,8 +1202,8 @@ function autoOpsDrawer() {
   const rlOnline = !!(ss.logged_in && ss.state !== "expired" && !rlTripped && !rlBackoff && !rlCool && !rlManualOut);
   const rlAbnormal = rlTripped || rlBackoff || rlCool || rlManualOut;
   const rlBadgeCls = rlTripped ? "b-bad" : "b-warn";
-  const rlBadgeTxt = rlTripped ? "自动续登 已熔断"
-    : rlBackoff ? (bo ? `自动续登 退避中 ${bo.attempts}/${bo.max}` : "自动续登 退避中")
+  const rlBadgeTxt = rlTripped ? "自动续登 已暂停"
+    : rlBackoff ? (bo ? `自动续登 重试中 ${bo.attempts}/${bo.max}` : "自动续登 重试中")
     : rlCool ? "自动续登 冷却中" : "平台已手动退出";
   const untilN = finiteNum(ss.until), untilTs = safeTs(untilN);
   const reloginTs = safeTs(ss.relogin_at), probeTs = safeTs(ss.probe_t), coolTs = safeTs(ss.cooldown_until);
@@ -1212,22 +1212,22 @@ function autoOpsDrawer() {
     ["当前登录态", ss.logged_in && ss.state !== "expired"
       ? `在线${untilTs ? ` · ${untilTs} 到期（约剩 ${dur(Math.max(0, untilN - D.generated))}）` : ""}`
       : rlManualOut ? "已手动退出" : ss.state === "expired" ? `已失效${ss.lost_why ? `（${esc(ss.lost_why)}）` : ""}` : "未登录"],
-    ...(rlBackoff ? [["退避进度", esc(reloginBackoffText(ss))]] : []),
+    ...(rlBackoff ? [["重试进度", esc(reloginBackoffText(ss))]] : []),
     ...(reloginTs ? [["最近续登", `${reloginTs}${rTxt ? ` · ${esc(rTxt)}` : ""}`]] : []),
-    ...(probeTs ? [["最近探活", `${probeTs}${ss.probe_err ? ` · 异常：${esc(ss.probe_err)}` : " · 正常"}`]] : []),
+    ...(probeTs ? [["最近检查", `${probeTs}${ss.probe_err ? ` · 异常：${esc(ss.probe_err)}` : " · 正常"}`]] : []),
   ];
   const rlAlert = rlTripped
-    ? `<div class="rn-err" role="alert">自动续登已熔断：${esc(ss.tripped_why || "自动登录失败")}（确定性错误或退避耗尽，排查后点击「重新连接」恢复）</div>`
+    ? `<div class="rn-err" role="alert">自动续登已暂停：${esc(ss.tripped_why || "自动登录失败")}（账号认证出错或重试次数用尽，排查后点击「重新连接」恢复）</div>`
     : rlBackoff
-    ? `<div class="rn-state warn" role="status">自动续登退避自愈中（${esc(reloginBackoffText(ss))}）；平台恢复后将自动重试，也可点击下方「立即重连」</div>`
+    ? `<div class="rn-state warn" role="status">自动续登等待重试（${esc(reloginBackoffText(ss))}）；平台恢复后将自动重试，也可点击下方「立即重连」</div>`
     : rlCool
     ? `<div class="rn-state" role="status">防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${esc(ss.cooldown_why || "短时间内再次被踢下线")}</div>`
     : "";
   const rlAct = ops
-    ? `<div class="rn">${reconnectBtn(rlTripped ? "清除熔断并重连" : rlOnline ? "重新连接" : "立即重连", {
+    ? `<div class="rn">${reconnectBtn(rlTripped ? "解除暂停并重连" : rlOnline ? "重新连接" : "立即重连", {
       pri: rlTripped,
       id: "ao-reconnect",
-      hint: rlOnline ? "强制刷新一次平台登录令牌（无验证码，不触发续租或关机）" : "清熔断/退避/冷却并单次无感重连平台，不触发续租或关机",
+      hint: rlOnline ? "强制刷新一次平台登录令牌（无验证码，不触发续租或关机）" : "解除暂停/冷却并单次无感重连平台，不触发续租或关机",
     })}${ss.logged_in ? `<button type="button" class="btn mini-btn" data-fop="logout" ${fops().op?.active ? "disabled" : ""} ${tip("删除本地平台令牌并暂停后台自动续登直到手动重连")}>退出平台</button>` : ""}</div>` : "";
   const rlErr = FERR ? `<div class="rn-err" role="alert">${esc(FERR)}</div>` : "";
   const flow = `<ol class="gd-flow">
@@ -1252,7 +1252,7 @@ function autoOpsDrawer() {
     + `<div class="db ao-body" id="fleet-auto-ops">
       ${rlAbnormal ? `<div class="ao-tags"><span class="badge ${rlBadgeCls}">${rlBadgeTxt}</span></div>` : ""}
       <section class="ao-sec" id="ao-relogin">
-        ${acSw("auto_relogin", "平台自动续登", "定期探活并在临期或掉线时无感续登，连续错误或互踢自动退避与熔断")}
+        ${acSw("auto_relogin", "平台自动续登", "定期检查登录状态并在临期或掉线时自动续登，连续出错或异地互踢时自动减速暂停")}
         <div class="ao-sum">${esc(reloginSum)}</div>
         <details class="dfold ao-fold" data-aofold="relogin"${foldOpen("relogin") ? " open" : ""}><summary>参数阈值</summary>
           <div class="ao-grid">${acNum("auto_relogin_lead_h")}${acNum("auto_relogin_cool_min")}</div>
@@ -1281,7 +1281,7 @@ function autoOpsDrawer() {
         </details>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "故障待修约 1 分钟轻巡检，确认停机后按克隆配置拉起，提交发出后硬熔断防重")}
+        ${acSw("auto_recover", "平台异常停机自动拉起", "故障待修约 1 分钟轻巡检，确认停机后按克隆配置拉起，提交发出后自动停用防止重复开机")}
         <div class="ao-sum">${esc(recoverSum)}</div>
         <details class="dfold ao-fold" data-aofold="recover"${foldOpen("recover") ? " open" : ""}><summary>参数阈值</summary>
           <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
@@ -1357,8 +1357,8 @@ function poolsPopSpec() {
     popCls: "pop-md",
     body: () => `<div class="pools-pop">
       <div class="sm mut">${safeTs(o.pools_t) ? `更新时间：${esc(safeTs(o.pools_t))}` : "尚未查询过平台余量"}</div>
-      ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已熔断（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>`
-        : reloginState(ss) === "backoff" ? `<div class="pop-w sm">平台自动续登退避中（${esc(reloginBackoffText(ss))}），点「刷新余量」将尝试单次重连并刷新。</div>`
+      ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已暂停（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>`
+        : reloginState(ss) === "backoff" ? `<div class="pop-w sm">平台自动续登等待重试（${esc(reloginBackoffText(ss))}），点「刷新余量」将尝试单次重连并刷新。</div>`
         : !logged ? `<div class="sm mut">当前无热登录态，点「刷新余量」将自动无感登录并刷新。</div>` : ""}
       ${POP?.note ? `<div class="sm mut" role="status">${esc(POP.note)}</div>` : ""}
       ${POP?.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
@@ -1431,7 +1431,7 @@ function registerPop(row) {
   const listId = `freg-people-${esc(jid)}`;
   const body = `<div class="adopt-pop">
     <b>登记作业 ${esc(row.name)} 为组内服务器？</b>
-    <div class="rn-note">将写入组内服务器清单（<code>[[fleet.servers]]</code>）与开机参数，不安装、不拉起 worker；看板随后自动采集探活。</div>
+    <div class="rn-note">将写入组内服务器清单（<code>[[fleet.servers]]</code>）与开机参数，不安装、不拉起 worker；看板随后自动采集检查状态。</div>
     <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${unlistedConnHtml(row)}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
     <div class="pform">
       <label class="freg-lbl" for="freg-holder">持有人</label>

@@ -73,7 +73,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
    - 统一用只读变量 `$LABMON_PROJ`（项目目录）与 `$LABMON_SHARED`（共享盘根或 Colab `--drive-root`，无则 `""`），不硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
    - **防共享盘 IO 抖动**：高频随机读写与数据预热落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），最终产物与日志落共享盘。
-   - **并发与依赖**：同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，推模式可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
+   - **并发与依赖**：同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
 3. **建队列与开跑**：代码打包 tar 同步后，走 `labmon queue new / add / rm / par / retry`（[lists.md「命令」](lists.md#命令)；`queue move` 与 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml [--job <名>]`。退 1 时**先重挂 wait 再按 [alerts.md](alerts.md) 当次闭环**；退 0/4 结束；退 5 自主 `labmon update`（源码安装退 3 在源码仓 git 更新）。
 5. **查状态、停与收尾**：
@@ -95,8 +95,8 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 | `限时计费` | 按时/CU 计费且有 24h 上限；最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损。 |
 | `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放 ext4 禁 `/mnt/c`）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
 | `临时盘` | 实例释放即清本地盘，重要产物同步 Drive/云存储或宽限期拉回（[colab.md](colab.md)）。 |
-| `仅出站` | 出站 HTTPS Agent 无入站 SSH；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有入口或 rclone 进出。 |
-| `推模式` | 兜底监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 队列首选 `labmon colab launch worker` 并后台跑 `labmon colab keepalive` 做**会话/连接保活**、结束 `labmon colab stop`（[colab.md](colab.md)）。 |
+| `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有入口或 rclone 进出。 |
+| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 队列首选 `labmon colab launch worker` 并后台跑 `labmon colab keepalive` 做**会话/连接保活**、结束 `labmon colab stop`（[colab.md](colab.md)）。 |
 | `Windows` | 原生 PowerShell 经 `labmon queue` 跑，不切 WSL2；Python `subprocess` 先 `shutil.which("labmon")`；PowerShell 5.1 不用 `&&`（[lists.md](lists.md#清单行)）。 |
 | `Mac MPS` / `macOS` | 默认留 2 核给桌面；Apple Silicon 单卡互斥并导出 `LABMON_ACCEL=mps`；隔离副本可用 `git worktree add --detach` 或 `cp -cR`。 |
 | `TPU` / `纯 CPU` | `纯 CPU` 仅跑 `gpus=0`；`TPU` 按框架选设备，均守 `$LABMON_CPUS` 上限。 |

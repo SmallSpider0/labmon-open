@@ -376,7 +376,7 @@ class OpGraceAndAutoRecoverLinkageTest(SmallTest):
         with patch.object(FO, "session", return_value=sess_ok):
             FO.auto_renew_tick(cfg, hosts=[], t=self.now + 30, start_fn=lambda *a, **k: started.append(k))
         self.assertEqual(started, [])
-        self.assertIn("硬熔断", FO._auto_renew_blocked(cfg, FO.auto_renew_state(), sess_ok, self.now + 30).get("s1", ""))
+        self.assertIn("已自动停用待核对", FO._auto_renew_blocked(cfg, FO.auto_renew_state(), sess_ok, self.now + 30).get("s1", ""))
         cfg_b = {**cfg, "servers": [{**srv, "borrow_since": round(self.now - 3600), "borrow_for": "p1",
                                      "borrow_until": C.fmt_time(self.now + 3600, year=True)}]}
         self.assertTrue(F.borrowed(cfg_b["servers"][0]))

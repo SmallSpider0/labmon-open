@@ -1575,7 +1575,7 @@ def fetch_overview(h: dict, put: dict | None = None, t: float | None = None) -> 
         return None, "等待 Agent 首次连接"
     age = t - float(st["last_sync"])
     if age > AGENT_STALE_S:
-        return None, f"Agent 心跳超时（{round(age)} 秒未同步）"
+        return None, f"客户端失联超时（{round(age)} 秒未通信）"
     return st, None
 
 
@@ -1592,7 +1592,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         return None, "等待 Agent 首次连接"
     age = now - float(st["last_sync"])
     if age > AGENT_STALE_S:
-        return None, f"Agent 心跳超时（{round(age)} 秒未同步）"
+        return None, f"客户端失联超时（{round(age)} 秒未通信）"
 
     probe = st.get("probe") if isinstance(st.get("probe"), dict) else None
     want_qs = [q for q in spec.get("queues") or [] if not _is_wildcard_queue(q)]
@@ -1617,7 +1617,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if res.get("ok") and isinstance(res.get("data"), dict):
             return res["data"], None
         if probe is None:
-            return None, res.get("error") or "Agent 暂未上报探针数据"
+            return None, res.get("error") or "客户端暂未上报状态数据"
 
     # 只回映当前项目 spec 声明的队列与检查，按本项目自己的 id 索引，不混入其他项目的结果
     out = dict(cast(dict, probe))
