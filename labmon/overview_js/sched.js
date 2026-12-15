@@ -2461,9 +2461,9 @@ async function poolAct(act, d) {
   }
 }
 
-// 调度规则短句与算法说明唯一生成（#789：总览「项目与调度」融合卡与算力池页「调度」卡共用）
-function schedRuleMeta(ps, {hid = false} = {}) {
-  const S = D.sched || {}, {on: allOn} = schedOn();
+// 调度规则短句唯一生成（#789、#1159：总览「项目与调度」融合卡与算力池页「调度」卡共用；算法说明统一走 helpTip("sched")）
+function schedRuleMeta(ps) {
+  const {on: allOn} = schedOn();
   const on = allOn.filter(p => ps.includes(p)), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
   // 按人分组（#23）：pk 相同的排在一起，组按这人近期用量合计从小到大（与放行的先后一致），组内照原顺序
   // 普通用户只下发本人项目（#441），groups.length <= 1 时不再渲染多余的人分组头与空「按人轮流」副标题
@@ -2482,12 +2482,7 @@ function schedRuleMeta(ps, {hid = false} = {}) {
     fo.length ? `优先：${fo.map(p => esc(pname(p.id) + flagText("focus", p))).join("、")}` : "",
     pa.length ? `暂停中：${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")}` : "",
   ].filter(Boolean).join(" · ");
-  const hlDesc = Number(S.hl_h) === 24 ? "默认 24 小时减半" : `当前 ${wtxt(S.hl_h)} 小时减半（默认 24 小时）`;
-  const capDesc = Number(S.cap_min) === 30 ? "默认 30 分钟" : `当前 ${wtxt(S.cap_min)} 分钟（默认 30 分钟）`;
-  const how = `分两层排序且不抢占在跑任务：先比人（按竞争期衰减卡·时 ÷ 人员权重，${hlDesc}，少的先放；仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不记人层竞争账；无估时任务按保守 30 分钟预记），再比同人名下项目（同一人的项目间「优先」先跑，其余按项目全量衰减卡·时 ÷ 项目权重轮流；用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}）。队首卡在资源上等满屏障门槛（${capDesc}）即立屏障，后排短任务仅在预计能提前跑完时才回填。`
-    + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。"
-    + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : "");
-  return {on, fo, pa, many, groups, grouped, gUse, rule, flagSummary, how};
+  return {on, fo, pa, many, groups, grouped, gUse, rule, flagSummary};
 }
 
 function schedGrpToggle(gk) {
@@ -2501,7 +2496,7 @@ function schedCard() {
   const S = D.sched;
   const ps = S?.projects || [];
   if (!ps.length) return "";
-  const {groups, grouped, gUse, flagSummary, how} = schedRuleMeta(ps);
+  const {groups, grouped, gUse, flagSummary} = schedRuleMeta(ps);
   const adminView = poolViewAdmin();
   const hasNamedPerson = groups.some(g => pkOf(g[0]) != null || !!g[0].person);
   const showGrouped = grouped || (adminView && hasNamedPerson);
@@ -2566,7 +2561,7 @@ function schedCard() {
       ${edit ? "<td></td>" : ""}</tr>`;
   };
   const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
-  return `<div class="card"><div class="chd wrap"><b ${tip(how)}>调度</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut" ${tip(how)}>${flagSummary}</span>` : ""}</div>
+  return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut">${flagSummary}</span>` : ""}</div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${showGrouped ? "" : myPersonShareStrip(ps)}
     <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip(showGrouped ? "人行：成员在算力池中的人员调度权重（在「编辑算力池」调整）；项目行：同一人名下各项目间的相对权重，没写的为 1" : "同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("人行：竞争期衰减用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip("项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>累计用量</th>${edit ? "<th></th>" : ""}</tr>

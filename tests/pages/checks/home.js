@@ -176,7 +176,10 @@ module.exports = function register(ctx) {
     has(hFold, "竞争期 22.1 卡·时（24h 减半）", "#1151 人行应紧凑显示竞争期衰减账面");
     ok(!hFold.includes('colspan="2"'), "#1151 人行不应再用 colspan=2 吃掉平均等列");
     has(hFold, run(O, "dur(12.5 * 60)"), "#1151 折叠态人行应直接可见该成员加权平均等");
-    ok(tips(hFold).includes("减半") && tips(hFold).includes("两层排序且不抢占"), "ⓘ 里应包含两层排序与减半算法细节");
+    has(hFold, 'data-help="sched"', "调度卡标题应保留 ? 问号微提示 helpTip(sched)");
+    const hFoldChd = (hFold.match(/<div class="chd wrap">([\s\S]*?)<\/div>/) || [])[1] || "";
+    ok(hFoldChd.includes("<b>调度</b>") && !hFoldChd.includes("data-tip="), "#1159 调度卡标题与副文不应再挂重复长悬停 data-tip");
+    ok(!("how" in run(O, "schedRuleMeta(D.sched.projects)")), "#1159 schedRuleMeta 不应残留已废弃的 how 字段");
     has(hFold, 'aria-expanded="false" aria-label="展开 2 个项目">2 项<span', "#1120/#1134 管理员视角默认折叠且采用定宽展开按钮");
     const h = run(O, 'SCH_EXP.add("5a1c0e7d9b2f"); const out = schedCard(); SCH_EXP.clear(); out'); clean(h, "调度卡（展开）");
     has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
@@ -241,9 +244,11 @@ module.exports = function register(ctx) {
     const one = run(O, "SCH_EXP.clear(); schedCard()"); ok(!one.includes("按份额轮流（"), "调度卡顶部不铺放全员罗列"); has(one, "sch-pp", "#1120 管理员视角即使仅 1 人有归属项目也按人分组默认折叠");
     const oneUsr = run(accCtx(OV, {...ADMIN_ME, admin: false, own: ["proj-a", "proj-b"]}), "schedCard()");
     ok(!oneUsr.includes("sch-pp"), "普通用户只有自己 1 组时不分组");
-    // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
-    const sc = run(O, `(() => { const S = D.sched, old = S.pool_only; S.pool_only = true; const a = schedCard(); S.pool_only = false; const b = schedCard(); S.pool_only = old; return [a, b]; })()`);
-    has(tips(sc[0]), "只算算力池成员主机上的卡·时，借来的卡与池外主机不算"); has(tips(sc[1]), "是同一共享盘各主机上的卡·时");
+    // #1159：调度卡仅保留 ? 问号微提示（data-help="sched"），不再在标题/副文上重复挂长悬停黑框
+    const sc = run(O, "schedCard()");
+    const scChd = (sc.match(/<div class="chd wrap">([\s\S]*?)<\/div>/) || [])[1] || "";
+    has(scChd, 'data-help="sched"', "schedCard 应保留 data-help=sched");
+    ok(scChd.includes("<b>调度</b>") && !scChd.includes("data-tip="), "schedCard 标题与 flagSummary 不应带 data-tip");
   });
   t("overview", "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);
@@ -261,6 +266,8 @@ module.exports = function register(ctx) {
     ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览项目与调度融合卡不该出现他人项目或人名：" + card);
     ok(!home.includes('data-p="proj-x"') && !/<b>bob<\/b>/.test(home), "总览页面上不该有他人项目的调度行");
     has(card, 'href="#/pool">全部项目 →</a>', "藏了他人项目时给出去算力池页的入口");
+    has(card, 'data-help="sched"', "#1159 projectsSchedCard 应保留 data-help=sched");
+    ok(/<span class="sm mut prow-rule">/.test(card) && !/<span class="sm mut prow-rule"[^>]*data-tip=/.test(card), "#1159 projectsSchedCard 的 prow-rule 不应再带重复长悬停 data-tip");
     has(card, "我的竞争期份额", "多人活跃时管理员总览项目与调度融合卡顶部应紧凑露出我的竞争期份额");
     has(tips(run(A, "shareBar(D.sched.projects[0])")), "本人内应得 33%", "项目层 shareBar 应按本人名下多项目内部分配（1 ÷ 3）");
     has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
