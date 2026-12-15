@@ -2955,7 +2955,7 @@ function filterMenu(opts) {
  * @returns {number}
  */
 function filterMenuSearch(inp) {
-  const panel = inp?.closest?.("[data-fmpop]");
+  const panel = /** @type {HTMLElement | null} */ (inp?.closest?.("[data-fmpop]"));
   if (!panel) return 0;
   const q = String(inp.value || "").trim().toLowerCase();
   let vis = 0;
@@ -2968,6 +2968,7 @@ function filterMenuSearch(inp) {
   }
   const emp = /** @type {HTMLElement | null} */ (panel.querySelector(".fm-empty"));
   if (emp) emp.hidden = vis > 0;
+  filterMenuPlace(panel);
   return vis;
 }
 /**
@@ -3015,7 +3016,27 @@ function filterMenuKey(e, onClose) {
   return false;
 }
 /**
- * 计算当前真正未被父 iframe 裁切且未被软键盘遮挡的纵向可视区间 [top, bottom]（当前窗口视口坐标，#1162）。
+ * 读取某文档中可见固定/吸顶栏（如 #tabbar / #top）的矩形，隐藏或零尺寸时返回 null。
+ * @param {Window} win
+ * @param {string} id
+ * @param {boolean} [needFixed]
+ * @returns {DOMRect | null}
+ */
+function _visChromeRect(win, id, needFixed = false) {
+  try {
+    const el = win?.document?.getElementById?.(id);
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    if (typeof win.getComputedStyle === "function") {
+      const cs = win.getComputedStyle(el);
+      if (!cs || cs.display === "none" || cs.visibility === "hidden") return null;
+      if (needFixed && cs.position !== "fixed" && cs.position !== "sticky") return null;
+    }
+    const r = el.getBoundingClientRect();
+    return r && r.height > 0 && r.width > 0 ? r : null;
+  } catch (e) { return null; }
+}
+/**
+ * 计算当前真正未被父 iframe / 固定底栏顶栏裁切且未被软键盘遮挡的纵向可视区间 [top, bottom]（当前窗口视口坐标，#1162）。
  * @param {[number, number] | null} [band]
  * @returns {[number, number]}
  */
@@ -3023,9 +3044,11 @@ function visualViewBand(band = null) {
   const h = window.innerHeight || document.documentElement?.clientHeight || 0;
   let [bt, bb] = Array.isArray(band) && band.length >= 2 ? [Number(band[0]), Number(band[1])] : viewBand();
   if (!Number.isFinite(bt) || !Number.isFinite(bb) || bb <= bt) { bt = 0; bb = h; }
+  let inIframe = false;
   try {
     const f = window.frameElement;
     if (f && parent && parent !== window) {
+      inIframe = true;
       const r = f.getBoundingClientRect();
       const pvv = parent.visualViewport;
       if (pvv && pvv.height > 0) {
@@ -3035,6 +3058,17 @@ function visualViewBand(band = null) {
           const nt = Math.max(bt, pt), nb = Math.min(bb, pb);
           if (nb > nt) { bt = nt; bb = nb; }
         }
+      }
+      // 避开父页面可见吸顶顶栏（#top）与固定底栏（#tabbar）；软键盘盖过底栏时取更小的底边
+      const pTopR = _visChromeRect(parent, "top", true);
+      if (pTopR) {
+        const topBot = pTopR.bottom - r.top;
+        if (topBot > bt && topBot < bb) bt = topBot;
+      }
+      const pTabR = _visChromeRect(parent, "tabbar", true);
+      if (pTabR) {
+        const tabTop = pTabR.top - r.top;
+        if (tabTop > bt && tabTop < bb) bb = tabTop;
       }
     }
   } catch (e) {}
@@ -3048,10 +3082,43 @@ function visualViewBand(band = null) {
       else if (!(bb > bt)) { bt = vvt; bb = vvb; }
     }
   }
+  if (!inIframe) {
+    const ownTabR = _visChromeRect(window, "tabbar", true);
+    if (ownTabR && ownTabR.top > bt && ownTabR.top < bb) bb = ownTabR.top;
+  }
   return bb > bt ? [bt, bb] : [0, Math.max(0, h)];
 }
 /**
- * 单选筛选浮层视口边界适配（复用 visualViewBand()，同时兼容软键盘 visualViewport 缩小与窄屏高 iframe 父滚动，#1162）。
+ * 桌面端非 fixed 浮层纵向翻折与限高唯一实现（filterMenuPlace 与 fitPops 共用，绝不突破实际可用空间，#1162）。
+ * @param {HTMLElement} panel
+ * @param {{top: number, bottom: number} | null | undefined} anchor
+ * @param {number} vt
+ * @param {number} vb
+ * @param {{limitHeight?: boolean}} [opt]
+ */
+function placePopVert(panel, anchor, vt, vb, {limitHeight = false} = {}) {
+  if (!panel || !anchor || !(vb > vt)) return;
+  const r = panel.getBoundingClientRect();
+  const pad = 8, gap = 6;
+  const bandAvail = Math.max(0, Math.floor(vb - vt - pad * 2));
+  if (r.bottom <= vb - pad && r.top >= vt + pad) return;
+  const below = Math.floor(vb - anchor.bottom - pad - gap);
+  const above = Math.floor(anchor.top - vt - pad - gap);
+  if (above > below && above > 0) {
+    panel.style.top = "auto";
+    panel.style.bottom = "calc(100% + 6px)";
+    if (limitHeight) panel.style.maxHeight = `${Math.min(above, bandAvail)}px`;
+  } else if (below > 0) {
+    if (limitHeight && r.bottom > vb - pad) panel.style.maxHeight = `${Math.min(below, bandAvail)}px`;
+  } else if (bandAvail > 0) {
+    // 上下空间均不足（极矮视口或锚点被挤出）：回退到可视区内定位并严格按实际可用高限高
+    panel.style.bottom = "auto";
+    panel.style.top = `${Math.round(vt + pad - anchor.top)}px`;
+    if (limitHeight) panel.style.maxHeight = `${bandAvail}px`;
+  }
+}
+/**
+ * 单选筛选浮层视口边界适配（复用 visualViewBand() 与 placePopVert()，同时兼容软键盘 visualViewport 缩小、短视口硬上限与窄屏高 iframe 父滚动，#1162）。
  * @param {HTMLElement | null | undefined} panel
  * @param {[number, number] | null} [band]
  */
@@ -3063,8 +3130,8 @@ function filterMenuPlace(panel, band = null) {
   const bandH = vb > vt ? vb - vt : 0;
   if (getComputedStyle(panel).position === "fixed") {
     if (bandH > 0) {
-      const pad = 10;
-      const avail = Math.max(80, Math.round(bandH - pad * 2));
+      const pad = bandH > 40 ? 10 : Math.max(0, Math.floor(bandH / 8));
+      const avail = Math.max(0, Math.floor(bandH - pad * 2));
       const maxH = Math.min(avail, Math.max(360, Math.round(bandH * 0.72)));
       panel.style.maxHeight = `${maxH}px`;
       const measured = panel.offsetHeight || panel.getBoundingClientRect().height || maxH;
@@ -3084,18 +3151,7 @@ function filterMenuPlace(panel, band = null) {
       panel.style.left = `${Math.round(8 - r2.left)}px`;
     }
   }
-  const anchor = panel.parentElement?.getBoundingClientRect?.();
-  if (anchor && vb > vt) {
-    const below = vb - anchor.bottom - 14;
-    const above = anchor.top - vt - 14;
-    if (r.bottom > vb - 8 && above > below) {
-      panel.style.top = "auto";
-      panel.style.bottom = "calc(100% + 6px)";
-      if (above > 0) panel.style.maxHeight = `${Math.max(120, Math.round(above))}px`;
-    } else if (r.bottom > vb - 8 && below > 0) {
-      panel.style.maxHeight = `${Math.max(120, Math.round(below))}px`;
-    }
-  }
+  placePopVert(panel, panel.parentElement?.getBoundingClientRect?.(), vt, vb, {limitHeight: true});
 }
 /**
  * 统一绑定/解绑筛选浮层视口监听（window.visualViewport 与同源 parent 窗口/visualViewport，#1162）。

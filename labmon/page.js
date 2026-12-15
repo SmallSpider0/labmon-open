@@ -1518,6 +1518,7 @@ function drawTimeline() {
   }).filter(([, vis]) => vis.length);
   // 主机数 ≥ 3 台时提供轻量主机筛选（3–5 台直接内联胶囊，≥ 6 台切自绘单选弹出面板，#259、#1162）
   const hostFilterOn = allShown.length >= 3;
+  if (FMENU === "tlhost" && allShown.length <= 5) clearStaleFilterMenu();
   const hostRunning = ([, vis]) => vis.some(l => rowJobs(l, l.away || l.host).some(j => j.status === "running"));
   let hf = hostFilterOn ? LS.get("tlhost", "all") : "all";
   if (hf.startsWith("h:") && !allShown.some(([h]) => h.id === hf.slice(2))) hf = "all";
@@ -2445,6 +2446,7 @@ function patchJobDetails() {
     gWrap.innerHTML = groupFilterHtml(gf);
     if (FMENU === "gfilt") placeOpenFilterMenu();
   } else {
+    if (FMENU === "gfilt") clearStaleFilterMenu();
     for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
   }
   syncGroupRowState();
@@ -2640,6 +2642,12 @@ function placeOpenFilterMenu() {
 function bindFilterMenuViewport(on) {
   FMENU_VP = filterMenuViewportBind(FMENU_VP, on, () => { if (FMENU) placeOpenFilterMenu(); });
 }
+function clearStaleFilterMenu() {
+  if (!FMENU) return;
+  FMENU = null;
+  bindFilterMenuViewport(false);
+  if (PENDING) setTimeout(() => { if (PENDING) redraw(); }, 0);
+}
 function syncFilterMenu(key) {
   if (key === "tlhost") drawTimeline();
   else if (key === "gfilt") patchJobDetails();
@@ -2656,6 +2664,10 @@ function closeFilterMenu(refocus = false) {
 // 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字、展开单选筛选）就先不画，选区取消或失焦再补
 let PENDING = false;
 function redraw() {
+  if (FMENU && !document.getElementById(filterMenuDomId(FMENU) + "-panel")) {
+    FMENU = null;
+    bindFilterMenuViewport(false);
+  }
   if (editing("app", "kpi-modal") || FMENU) { PENDING = true; return; }
   PENDING = false; rerender(); lastDraw = Date.now();
 }
@@ -2790,7 +2802,7 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
 window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
-window.addEventListener("pagehide", () => { bindKpiViewport(false); bindFilterMenuViewport(false); });
+window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); });
 window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();

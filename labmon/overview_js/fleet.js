@@ -1723,15 +1723,7 @@ function fitPops() {
     const lo = Math.max(a.left, 0) + 8, hi = Math.min(a.right, document.documentElement.clientWidth || innerWidth) - 8;
     const dx = Math.max(lo - r.left, Math.min(0, hi - r.right));
     const anchor = p.parentElement?.getBoundingClientRect();
-    if (anchor && bottom > vt) {
-      const below = bottom - anchor.bottom - 14, above = anchor.top - vt - 14;
-      if (r.bottom > bottom - 8 && above > below) {
-        p.style.top = "auto"; p.style.bottom = "calc(100% + 6px)";
-        if (p.classList?.contains("fm-pop") && above > 0) p.style.maxHeight = `${Math.max(120, Math.round(above))}px`;
-      } else if (p.classList?.contains("fm-pop") && r.bottom > bottom - 8 && below > 0) {
-        p.style.maxHeight = `${Math.max(120, Math.round(below))}px`;
-      }
-    }
+    placePopVert(p, anchor, vt, bottom, {limitHeight: !!p.classList?.contains("fm-pop")});
     if (dx) { p.style.left = `${p.offsetLeft + dx}px`; p.style.right = "auto"; }
   }
 }

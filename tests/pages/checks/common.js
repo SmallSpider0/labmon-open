@@ -1432,12 +1432,17 @@ function registerSvgAndFilterMenu(ctx) {
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" stroke="var(--accent)"/></svg>', "<path>"],
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polyline points="0,0 10,10" stroke="#000"/></svg>', "<polyline>"],
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><line x1="0" y1="0" x2="10" y2="10" stroke="red"/></svg>', "<line>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><rect width="10" height="10" stroke="#333"/></svg>', "<rect>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon points="0,0 10,10 0,10" stroke="red"/></svg>', "<polygon>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" style="fill:none; stroke: #333; stroke-width: 2"/></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><g stroke="var(--accent)"><path d="M0,0L10,10"/></g></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none" stroke="#111"><rect width="10" height="10"/></svg>', "<rect>"],
     ];
     for (const [sample, expect] of badCases) {
       const errs = findStretchedSvgIssues(sample);
       ok(errs.length > 0 && errs.some(e => e.includes(expect)), `反例应拦截 ${expect}，实际：${JSON.stringify(errs)}`);
     }
-    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/></svg>';
+    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/><path d="M0,0L10,10" style="stroke-width:2" fill="red"/><g stroke="#111"><rect stroke="none"/><path d="M0,0L10,10" style="vector-effect: non-scaling-stroke"/></g></svg>';
     ok(findStretchedSvgIssues(okSample).length === 0, "合法 SVG 不应误报：" + JSON.stringify(findStretchedSvgIssues(okSample)));
 
     // 2. 存储走势折线图：末端圆点使用 HTML 百分比定位而非 SVG <circle>
@@ -1660,5 +1665,137 @@ function registerSvgAndFilterMenu(ctx) {
     ok(kbOv.bot1 === "auto" && kbOv.top1 <= 90 && kbOv.top1 + Math.min(300, kbOv.max1) <= 390, "工作台 #/log 软键盘下浮层应落于 top<=90 且底边<=390：" + JSON.stringify(kbOv));
     ok(kbOv.top2 === 30 && kbOv.top2 + Math.min(300, kbOv.max2) <= 330, "工作台 visualViewport resize 后应自动重定位：" + JSON.stringify(kbOv));
     ok(kbOv.vvAdded === 2 && kbOv.vvRemoved === 2 && !kbOv.cbLeft, "工作台关闭菜单后应解绑 visualViewport 监听：" + JSON.stringify(kbOv));
+
+    // P2-1/2/3/6 红队回归：父 #tabbar/#top 避让、搜索清空重定位、极短视口硬上限、bfcache pagehide 完整关闭
+    const edgePj = run(P, `(() => {
+      const origH = window.innerHeight, origParent = window.parent, origFrame = window.frameElement, origVV = window.visualViewport, origGCS = globalThis.getComputedStyle;
+      let pvvH = 667;
+      const fakeParent = {
+        innerHeight: 667,
+        visualViewport: {offsetTop: 0, height: 667, addEventListener() {}, removeEventListener() {}},
+        getComputedStyle: () => ({display: "flex", visibility: "visible", position: "fixed"}),
+        document: {
+          getElementById: id => id === "top" ? {getBoundingClientRect: () => ({top: 0, bottom: 50, width: 375, height: 50})}
+            : id === "tabbar" ? {getBoundingClientRect: () => ({top: 610, bottom: 667, width: 375, height: 57})} : null,
+        },
+        addEventListener() {}, removeEventListener() {},
+      };
+      window.innerHeight = 2400; window.parent = fakeParent; globalThis.parent = fakeParent;
+      window.frameElement = {getBoundingClientRect: () => ({top: -900})};
+      window.visualViewport = null;
+      // P2-1: 父 #top(bottom=50) 与 #tabbar(top=610) 映射到 iframe 坐标应为 [950, 1510]
+      const b1 = visualViewBand();
+      // 父软键盘缩至 380 盖过 #tabbar：底边应取更小值 1280
+      fakeParent.visualViewport.height = pvvH = 380;
+      const b2 = visualViewBand();
+
+      // P2-2: filterMenuSearch 缩短再清空变长后自动重定位，底边不超 390
+      window.parent = window; globalThis.parent = window; window.frameElement = null;
+      window.innerHeight = 800;
+      window.visualViewport = {offsetTop: 0, height: 400, addEventListener() {}, removeEventListener() {}};
+      globalThis.getComputedStyle = () => ({position: "fixed"});
+      const opts = [
+        {dataset: {fmsearch: "a"}, hidden: false},
+        {dataset: {fmsearch: "b"}, hidden: false},
+      ];
+      const emp = {hidden: true};
+      const dynPanel = {
+        style: {},
+        get offsetHeight() { return opts.filter(x => !x.hidden).length * 150; },
+        getBoundingClientRect() { return {left: 10, right: 365, top: 0, bottom: this.offsetHeight, height: this.offsetHeight}; },
+        querySelectorAll: s => s === "[data-fmopt]" ? opts : [],
+        querySelector: s => s === ".fm-empty" ? emp : null,
+      };
+      const inp = {value: "a", closest: s => s === "[data-fmpop]" ? dynPanel : null};
+      filterMenuSearch(inp);
+      const topShort = parseInt(dynPanel.style.top, 10);
+      inp.value = "";
+      filterMenuSearch(inp);
+      const topFull = parseInt(dynPanel.style.top, 10);
+
+      // P2-3: 极短视口硬上限（bandH=60 -> avail=40；absolute below=45 < 120 绝不撑破；上下均不足回退可视区）
+      const tinyFixed = {style: {}, offsetHeight: 300, getBoundingClientRect: () => ({left: 10, right: 200, top: 0, bottom: 300, height: 300})};
+      filterMenuPlace(tinyFixed, [0, 60]);
+      const tinyMax = parseInt(tinyFixed.style.maxHeight, 10);
+      globalThis.getComputedStyle = () => ({position: "absolute"});
+      const shortAbs = {
+        style: {}, offsetHeight: 200,
+        parentElement: {getBoundingClientRect: () => ({top: 20, bottom: 40})},
+        getBoundingClientRect: () => ({left: 10, right: 200, top: 46, bottom: 246, height: 200}),
+      };
+      filterMenuPlace(shortAbs, [0, 99]);
+      const shortAbsMax = parseInt(shortAbs.style.maxHeight, 10);
+      const tightAbs = {
+        style: {}, offsetHeight: 200,
+        parentElement: {getBoundingClientRect: () => ({top: 10, bottom: 90})},
+        getBoundingClientRect: () => ({left: 10, right: 200, top: 96, bottom: 296, height: 200}),
+      };
+      filterMenuPlace(tightAbs, [0, 100]);
+      const tightTop = parseInt(tightAbs.style.top, 10), tightMax = parseInt(tightAbs.style.maxHeight, 10);
+
+      // P2-6: pagehide({persisted: true}) 必须完整关闭菜单并解绑监听
+      let phAdd = 0, phRm = 0;
+      window.visualViewport = {
+        offsetTop: 0, height: 800,
+        addEventListener() { phAdd++; },
+        removeEventListener() { phRm++; },
+      };
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      for (const fn of winOn.pagehide || []) fn({persisted: true});
+      const afterPh = {fmenu: FMENU, vp: FMENU_VP, phAdd, phRm};
+
+      window.innerHeight = origH; window.parent = origParent; globalThis.parent = origParent; window.frameElement = origFrame; window.visualViewport = origVV; globalThis.getComputedStyle = origGCS;
+      return {b1, b2, topShort, topFull, tinyMax, shortAbsMax, tightTop, tightMax, afterPh};
+    })()`);
+    ok(edgePj.b1[0] === 950 && edgePj.b1[1] === 1510, "P2-1 应避开父 #top 与 #tabbar：" + JSON.stringify(edgePj.b1));
+    ok(edgePj.b2[0] === 950 && edgePj.b2[1] === 1280, "P2-1 软键盘盖过底栏应取更小底边：" + JSON.stringify(edgePj.b2));
+    ok(edgePj.topShort === 240 && edgePj.topFull === 90, "P2-2 搜索清空变长后应自动重定位不超软键盘：" + JSON.stringify(edgePj));
+    ok(edgePj.tinyMax <= 40 && edgePj.shortAbsMax <= 45, "P2-3 短视口 maxHeight 绝不得反向突破实际可用高：" + JSON.stringify(edgePj));
+    ok(edgePj.tightTop === -2 && edgePj.tightMax === 84, "P2-3 上下均不足时应回退到可视区内并按实际高限高：" + JSON.stringify(edgePj));
+    ok(edgePj.afterPh.fmenu === null && edgePj.afterPh.vp === null && edgePj.afterPh.phAdd === 2 && edgePj.afterPh.phRm === 2, "P2-6 pagehide 应完整关闭菜单并解绑监听：" + JSON.stringify(edgePj.afterPh));
+
+    // P2-4 红队回归：记录页点击当前已选项（location.hash 不变）必须关闭浮层 DOM 并回焦触发按钮
+    const WSame = accCtx(OV, ADMIN_ME, "#/log?host=srv-a");
+    run(WSame, 'LOG = {key: "host=srv-a", rows: [], cats: {}, views: {key: 0, all: 0}, gen: D.generated}; render(true);');
+    run(WSame, 'popToggle("menu:fm:lg:host", "", {trigger: "fm-lg_host"}); render("keep");');
+    has(WSame.document.getElementById("view").innerHTML, 'id="fm-lg_host-panel"', "P2-4 前置：浮层应已展开");
+    run(WSame, 'SAME_FOC = null; const _og = document.getElementById; document.getElementById = id => id === "fm-lg_host" ? {focus() { SAME_FOC = id; }} : _og.call(document, id);');
+    const sameOpt = {dataset: {fmopt: "lg:host", fmval: "srv-a"}, disabled: false, closest(s) { return s === "[data-fmopt]" || s === ".popw" ? this : null; }};
+    ctx.fire(WSame, "click", sameOpt);
+    ok(run(WSame, 'POP === null && SAME_FOC === "fm-lg_host"'), "P2-4 点击当前已选项应清 POP 并回焦触发按钮");
+    ok(!WSame.document.getElementById("view").innerHTML.includes('id="fm-lg_host-panel"'), "P2-4 点击当前已选项后浮层 DOM 不得残留");
+
+    // P2-5 红队回归：项目页主机数从 ≥6 降至 ≤5 时，drawTimeline 清空残留 FMENU、解绑监听且不再阻断 redraw()
+    const S6 = JSON.parse(JSON.stringify(PJ));
+    S6.hosts = Array.from({length: 6}, (_, i) => ({...PJ.hosts[0], id: `n-${i}`, label: `n-${i}`}));
+    S6.lanes = S6.hosts.map((h, i) => ({...PJ.lanes[0], id: `l-${i}`, host: h.id, unfinished: 1}));
+    S6.jobs = S6.lanes.map((l, i) => ({...PJ.jobs[0], id: `j-${i}`, lane: l.id, status: "running"}));
+    const PDrop = pjCtx(S6, {events: {}, occ: {}, colors: {}});
+    const dropRes = run(PDrop, `(() => {
+      let added = 0, removed = 0;
+      const origVV = window.visualViewport;
+      window.visualViewport = {offsetTop: 0, height: 800, addEventListener() { added++; }, removeEventListener() { removed++; }};
+      drawTimeline();
+      FMENU = "tlhost";
+      bindFilterMenuViewport(true);
+      PENDING = true;
+      D.hosts = D.hosts.slice(0, 4); D.lanes = D.lanes.slice(0, 4); D.jobs = D.jobs.slice(0, 4);
+      drawTimeline();
+      const afterDrop = {fmenu: FMENU, vp: FMENU_VP, added, removed};
+      // redraw 自检：若 FMENU 对应浮层 DOM 已不存在，不得阻断 redraw()
+      FMENU = "gfilt";
+      let redrawn = 0;
+      const origRer = rerender, origGet = document.getElementById;
+      document.getElementById = id => id === "fm-gfilt-panel" ? null : origGet.call(document, id);
+      rerender = () => { redrawn++; };
+      redraw();
+      rerender = origRer;
+      document.getElementById = origGet;
+      window.visualViewport = origVV;
+      return {afterDrop, fmenu2: FMENU, redrawn};
+    })()`);
+    ok(dropRes.afterDrop.fmenu === null && dropRes.afterDrop.vp === null && dropRes.afterDrop.added === 2 && dropRes.afterDrop.removed === 2, "P2-5 主机数降至 ≤5 应清空 FMENU 并解绑监听：" + JSON.stringify(dropRes));
+    ok(dropRes.fmenu2 === null && dropRes.redrawn === 1, "P2-5 浮层 DOM 缺失时 redraw() 不应被残留 FMENU 阻断：" + JSON.stringify(dropRes));
   });
 }

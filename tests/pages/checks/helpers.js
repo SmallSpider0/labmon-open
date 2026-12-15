@@ -36,27 +36,54 @@ function createHarness(W, groupFilter = null) {
   const raw = html => /<i id=x>|<script>|<!--/.test(html);                 // 没转义的恶意字符串
   const text = html => html.replace(/<[^>]*>/g, " ");
   const tips = html => [...html.matchAll(/data-tip="([^"]*)"/g)].map(m => m[1]).join("\n");
-  // 全局 SVG 防拉伸不变量（#1162）：含 preserveAspectRatio="none" 的 <svg> 严禁含 <text>/<tspan>/<circle>/<ellipse>，且带可见描边的 <path>/<polyline>/<line> 必须声明 vector-effect="non-scaling-stroke"
+  // 全局 SVG 防拉伸不变量（#1162）：含 preserveAspectRatio="none" 的 <svg> 严禁含 <text>/<tspan>/<circle>/<ellipse>，且带可见描边（含属性、内联 style 与祖先 <svg>/<g> 继承）的 <path>/<polyline>/<line>/<rect>/<polygon> 必须声明 vector-effect="non-scaling-stroke"
   function findStretchedSvgIssues(html) {
     if (!html || !/preserveAspectRatio\s*=\s*["']none["']/i.test(html)) return [];
     const issues = [];
+    const attrOf = (s, name) => {
+      const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(s);
+      return m ? (m[1] ?? m[2] ?? "") : null;
+    };
+    const styleProp = (style, prop) => {
+      if (!style) return null;
+      const m = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i").exec(style);
+      return m ? m[1].replace(/\s*!important\s*$/i, "").trim() : null;
+    };
+    const strokeOf = attrs => {
+      const sty = styleProp(attrOf(attrs, "style"), "stroke");
+      if (sty !== null) return sty.toLowerCase();
+      const raw = attrOf(attrs, "stroke");
+      return raw !== null ? raw.trim().toLowerCase() : null;
+    };
+    const hasNonScaling = attrs => {
+      const ve = styleProp(attrOf(attrs, "style"), "vector-effect") ?? attrOf(attrs, "vector-effect");
+      return ve != null && ve.trim().toLowerCase() === "non-scaling-stroke";
+    };
     const svgRe = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/gi;
     let m;
     while ((m = svgRe.exec(html))) {
-      const [, attrs, inner] = m;
-      if (!/\bpreserveAspectRatio\s*=\s*["']none["']/i.test(attrs)) continue;
-      const badEl = inner.match(/<(text|tspan|circle|ellipse)\b/i);
-      if (badEl) issues.push(`preserveAspectRatio="none" SVG 禁止包含 <${badEl[1].toLowerCase()}>`);
-      const strokeRe = /<(path|polyline|line)\b([^>]*)>/gi;
-      let sm;
-      while ((sm = strokeRe.exec(inner))) {
-        const [, tag, sa] = sm;
-        const st = /\bstroke\s*=\s*["']([^"']*)["']/i.exec(sa);
-        if (!st) continue;
-        const sv = st[1].trim().toLowerCase();
-        if (!sv || sv === "none" || sv === "transparent") continue;
-        if (!/\bvector-effect\s*=\s*["']non-scaling-stroke["']/i.test(sa)) {
-          issues.push(`preserveAspectRatio="none" SVG 内带描边的 <${tag.toLowerCase()}> 缺少 vector-effect="non-scaling-stroke"`);
+      const [, svgAttrs, inner] = m;
+      if (!/\bpreserveAspectRatio\s*=\s*["']none["']/i.test(svgAttrs)) continue;
+      const rootStroke = strokeOf(svgAttrs) ?? "";
+      const stack = [rootStroke];
+      const tagRe = /<(\/?)([a-zA-Z][\w:-]*)([^>]*?)(\/?)>/g;
+      let tm;
+      while ((tm = tagRe.exec(inner))) {
+        const [, isClose, rawTag, attrs, selfClose] = tm;
+        const tag = rawTag.toLowerCase();
+        if (isClose) {
+          if (stack.length > 1) stack.pop();
+          continue;
+        }
+        const ownStroke = strokeOf(attrs);
+        const effStroke = ownStroke !== null ? ownStroke : stack[stack.length - 1];
+        if (!selfClose) stack.push(effStroke);
+        if (tag === "text" || tag === "tspan" || tag === "circle" || tag === "ellipse") {
+          issues.push(`preserveAspectRatio="none" SVG 禁止包含 <${tag}>`);
+        } else if (tag === "path" || tag === "polyline" || tag === "line" || tag === "rect" || tag === "polygon") {
+          if (effStroke && effStroke !== "none" && effStroke !== "transparent" && !hasNonScaling(attrs)) {
+            issues.push(`preserveAspectRatio="none" SVG 内带描边的 <${tag}> 缺少 vector-effect="non-scaling-stroke"`);
+          }
         }
       }
     }

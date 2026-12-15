@@ -589,6 +589,7 @@ document.addEventListener("click", e => {
   if (fmo) {
     if (fmo.disabled) return;
     const key = fmo.dataset.fmopt || "", val = fmo.dataset.fmval ?? "";
+    const trig = POP?.trigger || filterMenuDomId(key), prevHash = location.hash;
     popClose();
     if (key.startsWith("lg:")) {
       const dim = key.slice(3);
@@ -596,11 +597,19 @@ document.addEventListener("click", e => {
         const ch = {cat: val};
         if (val === "notify") { ch.host = ""; ch.who = ""; }
         else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
-        return logSet(ch);
+        logSet(ch);
+      } else {
+        logSet({[dim]: val});
       }
-      return logSet({[dim]: val});
+      // 点击当前已选项时地址不变（onRoute 会早退），显式重绘以移除浮层 DOM 并回焦触发按钮（#1162）
+      if (location.hash === prevHash) {
+        FFOCUS = trig;
+        render("keep");
+      }
+      return;
     }
-    return;
+    FFOCUS = trig;
+    return render("keep");
   }
   const lg = e.target.closest?.("button[data-lg]");
   if (lg) {                                      // 记录页：切换时间窗、视图、去掉一个筛选、全部清除、加载更早
@@ -988,5 +997,8 @@ if (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer:
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);
-window.addEventListener("pagehide", () => { FMENU_VP = filterMenuViewportBind(FMENU_VP, false, () => {}); });
+window.addEventListener("pagehide", () => {
+  if (POP?.k?.startsWith("menu:fm:")) { popClose(); render("keep"); }
+  else FMENU_VP = filterMenuViewportBind(FMENU_VP, false, () => {});
+});
 window.addEventListener("beforeunload", () => { FMENU_VP = filterMenuViewportBind(FMENU_VP, false, () => {}); });
