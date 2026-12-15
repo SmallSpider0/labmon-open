@@ -692,6 +692,7 @@ def _row_to_pool(
     ).fetchall()
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now()
+    host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now)
     lease_cnt = conn.execute(
         "SELECT COUNT(*) FROM colab_leases WHERE pool_id = ? "
         "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
@@ -715,6 +716,7 @@ def _row_to_pool(
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
         "provider_state": exposed_ps,
+        "host_summary": host_summary,
         "drive_summary": drive_sum,
         "queues_count": int(q_cnt[0]) if q_cnt else 0,
         "job_counts": {
@@ -771,6 +773,7 @@ def _virtual_default_pool(
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
         "provider_state": synced_ps,
+        "host_summary": pool_host_summary(pid, pstate=synced_ps),
         "drive_summary": drive_sum,
         "queues_count": 0,
         "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
@@ -1009,6 +1012,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
             grab = _norm_colab_grab(pstate.get("grab"))
             grab["targets"] = new_targets
             grab["ineligible_tiers"] = {}
+            _refresh_unsubmitted_task_targets(grab, new_targets, round(now))
             _save_grab_in_tx(conn, pid, pstate, grab, now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
@@ -4398,7 +4402,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for p in pools:
         ps = dict(p.get("provider_state") or {})
-        hsum = pool_host_summary(p["pool_id"], pstate=ps)
+        hsum = p.get("host_summary") if isinstance(p.get("host_summary"), Mapping) else pool_host_summary(p["pool_id"], pstate=ps)
         out.append({
             "pool_id": p["pool_id"],
             "owner": p["owner"],
@@ -4549,6 +4553,12 @@ def normalize_colab_targets(
     return out
 
 
+GRAB_PROCESSED_OPS_LIMIT = 200
+GRAB_STOP_RETRY_BASE_S = 30.0
+GRAB_STOP_RETRY_CAP_S = 300.0
+GRAB_STOP_ALERT_STREAK = 3
+
+
 def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,
@@ -4556,6 +4566,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "settings_rev": 0,
         "settings": dict(FG.DEFAULT_SETTINGS),
         "lease_owner": None,
+        "lease_frozen": False,
         "control_gen": 0,
         "next_check_at": None,
         "last_check": None,
@@ -4567,6 +4578,8 @@ def _blank_colab_grab() -> dict[str, Any]:
         "targets": [],
         "warm_cards": {},
         "adopted_sessions": {},
+        "processed_ops": {},
+        "suppressed_jobs": {},
         "tasks": [],
     }
 
@@ -4585,6 +4598,7 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
             "default_wait_h": raw_set.get("default_wait_h", FG.DEFAULT_SETTINGS["default_wait_h"]),
         }
     st["lease_owner"] = raw.get("lease_owner")
+    st["lease_frozen"] = bool(raw.get("lease_frozen"))
     st["control_gen"] = int(raw.get("control_gen") or 0)
     st["next_check_at"] = raw.get("next_check_at")
     st["last_check"] = dict(raw["last_check"]) if isinstance(raw.get("last_check"), Mapping) else None
@@ -4602,9 +4616,44 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
     } if isinstance(raw.get("adopted_sessions"), Mapping) else {}
+    st["processed_ops"] = {
+        str(k): dict(v) for k, v in (raw.get("processed_ops") or {}).items()
+        if isinstance(v, Mapping) and str(k).strip()
+    } if isinstance(raw.get("processed_ops"), Mapping) else {}
+    st["suppressed_jobs"] = {
+        str(k): int(v) for k, v in (raw.get("suppressed_jobs") or {}).items()
+        if str(k).strip().isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool)
+    } if isinstance(raw.get("suppressed_jobs"), Mapping) else {}
     tasks = raw.get("tasks")
     st["tasks"] = [dict(x) for x in tasks if isinstance(x, Mapping)] if isinstance(tasks, list) else []
     return st
+
+
+def _record_processed_op(grab: dict[str, Any], op_id: str, op: str, summary: Mapping[str, Any], ts: int) -> None:
+    """持久化记录已处理回执 op_id（上限 200 条），杜绝重放回执误触发状态迁移或释卡（P0-02）。"""
+    if not op_id:
+        return
+    pops = grab.setdefault("processed_ops", {})
+    pops[str(op_id)] = {"at": ts, "op": str(op), "result": dict(summary)}
+    if len(pops) > GRAB_PROCESSED_OPS_LIMIT:
+        ordered = sorted(pops.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
+        grab["processed_ops"] = dict(ordered[-GRAB_PROCESSED_OPS_LIMIT:])
+
+
+def _refresh_unsubmitted_task_targets(grab: dict[str, Any], new_targets: list[dict[str, Any]], ts: int) -> int:
+    """修改池 targets 时同步刷新所有未提交的 waiting/paused/tripped 抢卡任务，保留已提交任务原规格供对账（P2-04）。"""
+    updated = 0
+    for gt in grab.get("tasks") or []:
+        if gt.get("status") not in ("waiting", "paused", "tripped"):
+            continue
+        att = gt.get("attempt") if isinstance(gt.get("attempt"), Mapping) else None
+        if att and att.get("submit_sent") and not att.get("refused"):
+            continue
+        gt["targets"] = copy.deepcopy(new_targets)
+        gt["updated_at"] = ts
+        gt["rev"] = int(gt.get("rev") or 0) + 1
+        updated += 1
+    return updated
 
 
 def _pool_effective_targets(pool_row: tuple[Any, ...], grab: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -4628,6 +4677,23 @@ def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[
         if t.get("accel") == acc and (not bool(t.get("high_mem")) or hm):
             return True
     return False
+
+
+def _sessions_snapshot_trustworthy(
+    sessions_ok: bool,
+    sessions: Sequence[Mapping[str, Any]],
+    *,
+    ambiguous: bool = False,
+) -> tuple[bool, str | None]:
+    """判断 sessions 快照是否完整可信（可用于解除 needs_reconcile 或判定会话消失，P0-03）。"""
+    if not sessions_ok:
+        return False, "sessions_query_failed"
+    if ambiguous or any(
+        isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?"
+        for s in sessions
+    ):
+        return False, "ambiguous_orphan_sessions"
+    return True, None
 
 
 def _trim_colab_grab_tasks(grab: dict[str, Any]) -> None:
@@ -4671,50 +4737,238 @@ def _notify_colab_grab(owner: str, msg: str) -> None:
         pass
 
 
+def _launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
+    """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
+    out: set[int] = set()
+    for card in (grab.get("warm_cards") or {}).values():
+        if isinstance(card, Mapping) and card.get("state") == "launching":
+            pj = card.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
+                out.add(int(pj["job_id"]))
+            elif isinstance(card.get("job_id"), int):
+                out.add(int(card["job_id"]))
+    return out
+
+
+def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:
+    """统计每条队列当前处于 launching 预占状态的任务数（计入队列 par 上限）。"""
+    out: dict[int, int] = {}
+    for card in (grab.get("warm_cards") or {}).values():
+        if isinstance(card, Mapping) and card.get("state") == "launching":
+            pj = card.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("queue_id"), int):
+                qid = int(pj["queue_id"])
+                out[qid] = out.get(qid, 0) + 1
+    return out
+
+
+def _pool_dep_status_maps_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+) -> tuple[dict[tuple[int, str], str], dict[tuple[str, str], str]]:
+    """加载池内所有任务状态映射用于依赖判断（同队列优先，同池兜底）。"""
+    by_q: dict[tuple[int, str], str] = {}
+    by_proj: dict[tuple[str, str], str] = {}
+    rank_prio = {"running": 4, "stopping": 4, "queued": 3, "verify": 2, "done": 1, "failed": 1, "killed": 1}
+    rows = conn.execute(
+        "SELECT queue_id, project, name, status FROM colab_jobs WHERE pool_id = ?",
+        (pid,),
+    ).fetchall()
+    for qid, proj, jname, st in rows:
+        qs = (int(qid), str(jname))
+        ps = (str(proj), str(jname))
+        st_s = str(st)
+        by_q[qs] = st_s
+        prev = by_proj.get(ps)
+        if prev is None or rank_prio.get(st_s, 0) >= rank_prio.get(prev, 0):
+            by_proj[ps] = st_s
+    return by_q, by_proj
+
+
+def _deps_satisfied_for_job(
+    qid: int,
+    proj: str,
+    hints: Mapping[str, Any],
+    by_q: Mapping[tuple[int, str], str],
+    by_proj: Mapping[tuple[str, str], str],
+    *,
+    now: float | None = None,
+    board_cache: dict[str, dict[tuple[str, str], Mapping[str, Any]]] | None = None,
+) -> bool:
+    """校验任务 hints 中的 after=/afterany= 前置依赖是否已全部满足（P1-08）。"""
+    deps = WP.dep_keys(dict(hints), proj)
+    if not deps:
+        return True
+    for dp, dn, any_ok in deps:
+        st = by_q.get((qid, dn)) if dp == proj else None
+        if st is None:
+            st = by_proj.get((dp, dn))
+        if st is not None:
+            if any_ok:
+                if st not in ("done", "failed", "killed"):
+                    return False
+            elif st != "done":
+                return False
+            continue
+        # 池内未找到：按需查询看板跨机/跨池依赖快照
+        cache = board_cache if board_cache is not None else {}
+        if dp not in cache:
+            try:
+                from . import waits as W
+                from .state import snapshot as _board_snapshot
+                snap_jobs = W.board_deps_snapshot(_board_snapshot(), projects={dp}, t=now).get("jobs") or {}
+                cache[dp] = snap_jobs
+            except Exception:  # noqa: BLE001 — 跨机快照读取异常时保守视为未满足
+                cache[dp] = {}
+        entry = cache[dp].get((dp, dn))
+        est = str(entry.get("st") or "") if isinstance(entry, Mapping) else ""
+        if any_ok:
+            if est not in ("done", "failed"):
+                return False
+        elif est != "done":
+            return False
+    return True
+
+
+def _queue_busy_counts_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    grab: Mapping[str, Any] | None = None,
+    extra_queue_busy: Mapping[int, int] | None = None,
+) -> dict[int, int]:
+    """统计池内每条队列当前在跑/停止中/启动中的占用数。"""
+    busy: dict[int, int] = {}
+    for qid, cnt in conn.execute(
+        "SELECT queue_id, COUNT(*) FROM colab_jobs WHERE pool_id = ? AND status IN ('running', 'stopping') GROUP BY queue_id",
+        (pid,),
+    ).fetchall():
+        busy[int(qid)] = int(cnt)
+    if grab is not None:
+        for qid, cnt in _launching_queue_counts(grab).items():
+            busy[qid] = busy.get(qid, 0) + cnt
+    if extra_queue_busy:
+        for qid, cnt in extra_queue_busy.items():
+            busy[int(qid)] = busy.get(int(qid), 0) + int(cnt)
+    return busy
+
+
+def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
+    sub = str(r[7] or "")
+    return {
+        "job_id": int(r[0]),
+        "queue_id": int(r[1]),
+        "project": str(r[2]),
+        "jobs_name": str(r[3]),
+        "job_name": str(r[4]),
+        "line": str(r[5]),
+        "cmd": str(r[6]),
+        "submitted_by": sub or (colab_pool_owner(pid) or ""),
+        "created_at": float(r[8] or 0),
+        "pos": int(r[9] or 0),
+        "est_min": float(r[10]) if r[10] is not None else None,
+        "hints": _json_loads_dict(r[11]),
+        "par": int(r[12] or 1),
+    }
+
+
+def _job_schedulable_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    job_id: int,
+    *,
+    grab: Mapping[str, Any] | None = None,
+    exclude_job_ids: set[int] | frozenset[int] = frozenset(),
+    extra_queue_busy: Mapping[int, int] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """复核指定 queued 任务当前是否合法且可立即调度（成员、项目未归档、队列 par 与前置依赖，P1-08）。"""
+    excl = set(exclude_job_ids)
+    if grab is not None:
+        excl |= _launching_job_ids(grab)
+    if job_id in excl:
+        return None
+    row = conn.execute(
+        "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
+        "j.created_at, j.pos, j.est_min, j.hints_json, q.par "
+        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
+        "WHERE j.job_id = ? AND j.pool_id = ? AND j.status = 'queued'",
+        (job_id, pid),
+    ).fetchone()
+    if row is None:
+        return None
+    job = _row_to_sched_job(row, pid)
+    if _is_project_archived(job["project"]):
+        return None
+    if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
+        return None
+    q_busy = _queue_busy_counts_in_conn(conn, pid, grab, extra_queue_busy)
+    if q_busy.get(job["queue_id"], 0) >= job["par"]:
+        return None
+    by_q, by_proj = _pool_dep_status_maps_in_conn(conn, pid)
+    if not _deps_satisfied_for_job(job["queue_id"], job["project"], job["hints"], by_q, by_proj, now=now):
+        return None
+    return job
+
+
 def _next_queued_job_in_conn(
     conn: sqlite3.Connection,
     pid: str,
     *,
-    exclude_job_ids: set[int] = frozenset(),
+    grab: Mapping[str, Any] | None = None,
+    exclude_job_ids: set[int] | frozenset[int] = frozenset(),
+    extra_queue_busy: Mapping[int, int] | None = None,
+    now: float | None = None,
 ) -> dict[str, Any] | None:
-    """按队列顺序挑选池内下一条合法待跑 queued 任务（成员仍有效、项目未归档、未被其他在途抢卡占用）。"""
+    """按队列顺序 pos 优先挑选池内下一条可调度 queued 任务（严格遵守 par 与 after=/afterany= 依赖，P1-08）。"""
+    excl = set(exclude_job_ids)
+    if grab is not None:
+        excl |= _launching_job_ids(grab)
     rows = conn.execute(
         "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
-        "j.created_at, j.pos, j.est_min, j.hints_json "
+        "j.created_at, j.pos, j.est_min, j.hints_json, q.par "
         "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
         "WHERE j.pool_id = ? AND j.status = 'queued' "
-        "ORDER BY j.created_at ASC, j.pos ASC, j.job_id ASC",
+        "ORDER BY j.queue_id ASC, j.pos ASC, j.job_id ASC",
         (pid,),
     ).fetchall()
+    if not rows:
+        return None
+    q_busy = _queue_busy_counts_in_conn(conn, pid, grab, extra_queue_busy)
+    by_q, by_proj = _pool_dep_status_maps_in_conn(conn, pid)
+    board_cache: dict[str, dict[tuple[str, str], Mapping[str, Any]]] = {}
+
+    # 每条队列内部严格按 (pos, job_id) 选第一条可执行任务，再在可调度队列间按最早入队顺序公平选择
+    per_queue_best: dict[int, tuple[float, int, dict[str, Any]]] = {}
+    queue_earliest_created: dict[int, float] = {}
     for r in rows:
+        qid = int(r[1])
+        ct = float(r[8] or 0)
+        if qid not in queue_earliest_created or ct < queue_earliest_created[qid]:
+            queue_earliest_created[qid] = ct
+        if qid in per_queue_best:
+            continue
         jid = int(r[0])
-        if jid in exclude_job_ids:
+        if jid in excl:
             continue
-        proj = str(r[2])
-        if _is_project_archived(proj):
+        job = _row_to_sched_job(r, pid)
+        if q_busy.get(qid, 0) >= job["par"]:
             continue
-        sub = str(r[7] or "")
-        if sub and not _is_member_in_conn(conn, pid, sub):
+        if _is_project_archived(job["project"]):
             continue
-        return {
-            "job_id": jid,
-            "queue_id": int(r[1]),
-            "project": proj,
-            "jobs_name": str(r[3]),
-            "job_name": str(r[4]),
-            "line": str(r[5]),
-            "cmd": str(r[6]),
-            "submitted_by": sub or (colab_pool_owner(pid) or ""),
-            "created_at": float(r[8] or 0),
-            "pos": int(r[9] or 0),
-            "est_min": float(r[10]) if r[10] is not None else None,
-            "hints": _json_loads_dict(r[11]),
-        }
-    return None
+        if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
+            continue
+        if not _deps_satisfied_for_job(qid, job["project"], job["hints"], by_q, by_proj, now=now, board_cache=board_cache):
+            continue
+        per_queue_best[qid] = (queue_earliest_created[qid], qid, job)
+
+    if not per_queue_best:
+        return None
+    best = min(per_queue_best.values(), key=lambda x: (x[0], x[1]))
+    return best[2]
 
 
 def _occupied_pool_slots_in_conn(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any], now: float) -> int:
-    """核算池当前已占用的并发槽位（活跃/释放中租约 + 未确认收尾尝试 + 在途 submitting/launching/needs_reconcile 抢卡任务）。"""
+    """核算池当前已占用的并发槽位（活跃/释放中租约 + 未确认收尾尝试 + 在途 submitting/running/needs_reconcile 抢卡任务）。"""
     lease_n = conn.execute(
         "SELECT COUNT(*) FROM colab_leases WHERE pool_id = ? "
         "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
@@ -4733,7 +4987,53 @@ def _occupied_pool_slots_in_conn(conn: sqlite3.Connection, pid: str, grab: Mappi
     return int(lease_n[0] if lease_n else 0) + int(att_n[0] if att_n else 0) + inflight_grab_n
 
 
-def _bind_warm_card_to_job_in_tx(
+def _enter_releasing_in_tx(
+    pid: str,
+    owner: str,
+    sname: str,
+    card: dict[str, Any],
+    grab: dict[str, Any],
+    now: float,
+    *,
+    reason: str,
+    enqueues: list[tuple[str, dict[str, Any], str]],
+    events: list[dict[str, Any]],
+) -> str:
+    """将托管/已收编热卡原子置为 releasing 并下发两阶段 stop 指令（记录重试元数据，P1-05）。"""
+    stop_op = f"stop-{secrets.token_hex(6)}"
+    card["state"] = "releasing"
+    card["release_reason"] = reason
+    card["releasing_at"] = round(now, 3)
+    card["stop_op_id"] = stop_op
+    card["stop_fail_count"] = int(card.get("stop_fail_count") or 0)
+    card["next_stop_retry_at"] = round(now + 60.0, 3)
+    card.pop("pending_job", None)
+    card.pop("launch_deadline", None)
+    card.pop("launch_op_id", None)
+    grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
+    enqueues.append((
+        "stop",
+        {
+            "pool_id": pid,
+            "session_name": sname,
+            "host_id": card.get("host_id"),
+            "instance_id": card.get("instance_id"),
+            "reason": reason,
+            "managed": is_managed_session_name(sname),
+            "adopted": bool(card.get("adopted")),
+        },
+        stop_op,
+    ))
+    events.append({
+        "kind": "grab",
+        "host": str(card.get("host_id") or pid),
+        "who": owner,
+        "msg": f"Colab 池 {pid} 对托管会话 {sname} 发起自动停卡：{reason}",
+    })
+    return stop_op
+
+
+def _reserve_warm_card_launch_in_tx(
     conn: sqlite3.Connection,
     pid: str,
     card: dict[str, Any],
@@ -4743,52 +5043,43 @@ def _bind_warm_card_to_job_in_tx(
     *,
     enqueues: list[tuple[str, dict[str, Any], str]],
 ) -> dict[str, Any]:
-    """将一条 queued 任务直接改绑到已有的 warm_idle 热卡（Absorb），取消其 waiting 抢卡或标记在途 submitting 待收敛。"""
+    """阶段 A：统一走 _check_pool_capacity_in_tx 签发空转预留租约并将热卡置为 launching（绝不提前把任务改 running，P0-01/P1-02）。"""
     sname = str(card["session_name"])
     hid = str(card.get("host_id") or _new_host_id_for_session(sname))
     iid = str(card.get("instance_id") or f"inst-{secrets.token_hex(5)}")
     aid = f"att-{uuid.uuid4().hex[:12]}"
-    lid = f"lease-{uuid.uuid4().hex[:12]}"
     jid = int(job["job_id"])
     sub = str(job["submitted_by"] or colab_pool_owner(pid) or "")
 
-    cur = conn.execute(
-        "UPDATE colab_jobs SET status = 'running', requeue_on_stop = 0, current_attempt_id = ?, "
-        "last_host = ?, rc = NULL, start_ts = ?, end_ts = NULL, updated_at = ? "
-        "WHERE job_id = ? AND status = 'queued'",
-        (aid, hid, now, now, jid),
-    )
-    if cur.rowcount != 1:
+    # 确认任务仍为 queued 且池并发槽位未超 max_concurrent（P1-02）
+    qchk = conn.execute("SELECT status FROM colab_jobs WHERE job_id = ? AND status = 'queued'", (jid,)).fetchone()
+    if qchk is None:
         return {"bound": False}
+    try:
+        _max_c, reuse_lid = _check_pool_capacity_in_tx(conn, pid, hid, now, allow_upgrade_idle_host=True)
+    except ColabPoolError as exc:
+        return {"bound": False, "capacity_full": True, "reason": exc.msg}
 
-    conn.execute(
-        "INSERT INTO colab_attempts(attempt_id, job_id, pool_id, project, jobs_name, job_name, "
-        "host_id, instance_id, submitted_by, status, start_ts, meta_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-        (aid, jid, pid, job["project"], job["jobs_name"], job["job_name"], hid, iid, sub, now, _json_dumps({"session_name": sname, "absorbed": True})),
-    )
-    existing_l = conn.execute(
-        "SELECT lease_id FROM colab_leases WHERE host_id = ? AND state = 'active' LIMIT 1",
-        (hid,),
-    ).fetchone()
-    if existing_l is not None:
-        lid = str(existing_l[0])
+    if reuse_lid is not None:
+        lid = reuse_lid
         conn.execute(
-            "UPDATE colab_leases SET project = ?, job_id = ?, attempt_id = ?, instance_id = ?, holder = ?, heartbeat_at = ? "
-            "WHERE lease_id = ?",
-            (job["project"], jid, aid, iid, sub, now, lid),
+            "UPDATE colab_leases SET project = ?, instance_id = ?, holder = ?, heartbeat_at = ? "
+            "WHERE lease_id = ? AND state = 'active'",
+            (job["project"], iid, sub, now, lid),
         )
     else:
+        lid = f"lease-{uuid.uuid4().hex[:12]}"
         conn.execute(
             "INSERT INTO colab_leases(lease_id, pool_id, project, job_id, attempt_id, host_id, instance_id, holder, state, acquired_at, heartbeat_at, meta_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
-            (lid, pid, job["project"], jid, aid, hid, iid, sub, now, now, _json_dumps({"session_name": sname})),
+            "VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, 'active', ?, ?, ?)",
+            (lid, pid, job["project"], hid, iid, sub, now, now, _json_dumps({"session_name": sname, "reserved_job_id": jid})),
         )
 
+    op_id = f"launch-{secrets.token_hex(6)}"
     card.update(
         host_id=hid,
         instance_id=iid,
-        state="busy",
+        state="launching",
         idle_since=None,
         job_id=jid,
         attempt_id=aid,
@@ -4796,6 +5087,20 @@ def _bind_warm_card_to_job_in_tx(
         jobs_name=job["jobs_name"],
         job_name=job["job_name"],
         assigned_at=round(now, 3),
+        launch_op_id=op_id,
+        launch_deadline=round(now + GRAB_LAUNCH_GRACE_S, 3),
+        pending_job={
+            "job_id": jid,
+            "queue_id": int(job["queue_id"]),
+            "project": job["project"],
+            "jobs_name": job["jobs_name"],
+            "job_name": job["job_name"],
+            "line": job["line"],
+            "cmd": job["cmd"],
+            "submitted_by": sub,
+            "attempt_id": aid,
+            "par": int(job.get("par") or 1),
+        },
     )
 
     # 取消该任务对应的 waiting 抢卡意图；若已在 submitting 则标记 cancel_requested 等待迟到分配收敛
@@ -4817,7 +5122,6 @@ def _bind_warm_card_to_job_in_tx(
             gt["rev"] = int(gt.get("rev") or 0) + 1
             gt["last_note"] = f"任务已改绑热卡 {sname}，若在途分配迟到成功将自动转交下一任务或安全释卡"
 
-    op_id = f"launch-{secrets.token_hex(6)}"
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
     enqueues.append((
         "launch_worker",
@@ -4833,12 +5137,147 @@ def _bind_warm_card_to_job_in_tx(
             "attempt_id": aid,
             "cmd": job["cmd"],
             "line": job["line"],
+            "par": int(job.get("par") or 1),
+            "accel": str(card.get("accel") or "CPU"),
             "submitted_by": sub,
             "adopted": bool(card.get("adopted")),
         },
         op_id,
     ))
-    return {"bound": True, "session_name": sname, "host_id": hid, "instance_id": iid, "attempt_id": aid, "lease_id": lid, "op_id": op_id}
+    return {"bound": True, "launching": True, "session_name": sname, "host_id": hid, "instance_id": iid, "attempt_id": aid, "lease_id": lid, "op_id": op_id}
+
+
+def _resolve_board_url_for_ephemeral() -> str:
+    """解析看板对 Colab 远端 Agent 可达的入口地址（优先 ephemeral_urls，其次 public_url）。"""
+    try:
+        from . import config as C
+        srv = C.server()
+        ep_urls = srv.get("ephemeral_urls") or []
+        if ep_urls:
+            return str(ep_urls[0]).rstrip("/")
+        pub = srv.get("public_url")
+        if pub:
+            return str(pub).rstrip("/")
+    except Exception:  # noqa: BLE001 — 未配置 [server] 时由 Provider 守护使用当前活跃看板地址兜底
+        pass
+    return ""
+
+
+def _rollback_launch_reservation(
+    pid: str,
+    sname: str,
+    hid: str,
+    iid: str,
+    now: float,
+    *,
+    reason: str,
+) -> None:
+    """当事务外 ephemeral.register_agent 失败时，回滚空转预留租约并将热卡恢复回 warm_idle。"""
+    with DB.colab_write_tx("回滚失败的 Colab 热卡启动预留") as conn:
+        conn.execute(
+            "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+            "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
+            (now, pid, hid),
+        )
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is not None:
+            pstate = _json_loads_dict(row[9])
+            grab = _norm_colab_grab(pstate.get("grab"))
+            card = (grab.get("warm_cards") or {}).get(sname)
+            if isinstance(card, dict) and card.get("state") == "launching":
+                card["state"] = "warm_idle"
+                card["idle_since"] = round(now, 3)
+                card["job_id"] = None
+                card["attempt_id"] = None
+                card.pop("pending_job", None)
+                card.pop("launch_op_id", None)
+                card.pop("launch_deadline", None)
+                card["last_launch_error"] = reason
+                _save_grab_in_tx(conn, pid, pstate, grab, now)
+        else:
+            DB.colab_bump_gen(conn)
+    log_events([{
+        "kind": "grab",
+        "host": hid or pid,
+        "who": colab_pool_owner(pid) or "",
+        "msg": f"Colab 池 {pid} 热卡 {sname} 注册临时 Agent 失败已回滚预留：{reason}",
+    }], now)
+
+
+def _enqueue_provider_ops(
+    pid: str,
+    enqueues: Sequence[tuple[str, dict[str, Any], str]],
+    *,
+    control_gen: int,
+    now: float,
+) -> None:
+    """事务外统一入队 Provider 指令：对 launch_worker 预注册临时主机、签发短寿命 agent_token 并补齐远端参数（P0-01）。"""
+    if not enqueues:
+        return
+    from . import agent as AG
+    from . import ephemeral as EP
+
+    board_url = _resolve_board_url_for_ephemeral()
+    for op_name, raw_payload, oid in enqueues:
+        payload = dict(raw_payload)
+        if op_name == "launch_worker":
+            hid = str(payload.get("host_id") or "")
+            iid = str(payload.get("instance_id") or "")
+            proj = str(payload.get("project") or "")
+            sname = str(payload.get("session_name") or "")
+            sub = str(payload.get("submitted_by") or colab_pool_owner(pid) or "")
+            accel = str(payload.get("accel") or "CPU")
+            try:
+                reg_resp, _ = EP.register_agent(
+                    {
+                        "project": proj,
+                        "host_id": hid,
+                        "instance_id": iid,
+                        "label": f"{sname} ({accel})",
+                        "accel": accel,
+                        "colab_pool": pid,
+                        "materialized_job": str(payload.get("job_name") or ""),
+                    },
+                    who=sub,
+                    who_role="admin",
+                    t=now,
+                )
+            except Exception as exc:  # noqa: BLE001 — 预注册失败必须立刻释放预留，绝不下发缺令牌指令
+                _rollback_launch_reservation(pid, sname, hid, iid, now, reason=str(exc))
+                continue
+            data_root = str(reg_resp.get("data_root") or f"/tmp/labmon/{hid}")
+            jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
+            payload["agent_token"] = str(reg_resp.get("agent_token") or "")
+            payload["board_url"] = board_url
+            payload["data_root"] = data_root
+            payload["worker_home"] = str(reg_resp.get("worker_home") or f"{data_root}/labmon")
+            payload["local_dir"] = str(reg_resp.get("local_dir") or f"{data_root}/local")
+            payload["root"] = f"{data_root}/work"
+            payload["jobs_file"] = f"{data_root}/work/{jobs_name}"
+        AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=control_gen, t=now)
+
+
+def _finalize_gone_cards(gone_cards: Sequence[dict[str, Any]], now: float) -> None:
+    """事务外收敛已从真实 Colab 服务端消失的热卡：结束活跃尝试、释放卡槽租约并吊销令牌（P1-06）。"""
+    if not gone_cards:
+        return
+    from . import agent as AG
+    from . import ephemeral as EP
+    for card in gone_cards:
+        hid = str(card.get("host_id") or "").strip()
+        iid = str(card.get("instance_id") or "").strip() or None
+        if not hid:
+            continue
+        if iid:
+            try:
+                EP.confirm_managed_release(hid, iid, force_undrained=True, t=now)
+            except Exception:  # noqa: BLE001 — 无 ephemeral 记录时跳过
+                pass
+        confirm_instance_stopped(hid, iid, t=now)
+        try:
+            AG.revoke_token(hid, instance_id=iid)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _select_next_colab_tier(
@@ -4871,13 +5310,30 @@ def _sync_warm_cards_from_sessions(
     grab: dict[str, Any],
     sessions: Sequence[Mapping[str, Any]],
     now: float,
-) -> list[dict[str, Any]]:
-    """根据 Provider 上报的真实 sessions 列表同步 warm_cards，绝不把未纳管个人手工会话标为可自动停机。"""
+    *,
+    sessions_ok: bool = True,
+    sessions_ambiguous: bool = False,
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
+    """根据 Provider 上报的真实 sessions 列表同步 warm_cards，返回 (live_list, changed, gone_cards)。
+    - sessions_ok=False 时不动热卡（P0-03）；
+    - 在途抢卡会话不创建为 warm_idle 防止 Absorb 抢跑（P1-01）；
+    - 仅实质变化才返回 changed=True，普通稳定心跳不触发 SQLite 写库（P2-07）；
+    - 有效完整快照连续缺失后统一归集 gone_cards 收敛租约与尝试（P1-06）。"""
+    if not sessions_ok:
+        return [], False, []
     warm = grab.setdefault("warm_cards", {})
     adopted_map = grab.setdefault("adopted_sessions", {})
+    inflight_snames = {
+        str((t.get("attempt") or {}).get("session_name") or "").strip()
+        for t in (grab.get("tasks") or [])
+        if isinstance(t, Mapping) and t.get("status") in ("submitting", "running", "needs_reconcile")
+    }
     seen_names: set[str] = set()
     live_list: list[dict[str, Any]] = []
+    changed = False
     for s in sessions:
+        if not isinstance(s, Mapping):
+            continue
         sname = str(s.get("name") or "").strip()
         if not sname or sname == "?":
             continue
@@ -4897,40 +5353,63 @@ def _sync_warm_cards_from_sessions(
             "instance_id": s.get("instance_id"),
             "status": str(s.get("status") or "ACTIVE"),
         })
-        if owned:
-            cur = warm.get(sname)
-            if isinstance(cur, dict):
-                cur["endpoint"] = str(s.get("endpoint") or cur.get("endpoint") or "")
-                cur["accel"] = acc
-                cur["high_mem"] = hm
-                cur["last_seen"] = round(now, 3)
-                if s.get("host_id") and not cur.get("host_id"):
-                    cur["host_id"] = str(s["host_id"])
-                if s.get("instance_id") and not cur.get("instance_id"):
-                    cur["instance_id"] = str(s["instance_id"])
-            else:
-                warm[sname] = {
-                    "session_name": sname,
-                    "host_id": str(s.get("host_id") or _new_host_id_for_session(sname)),
-                    "instance_id": str(s.get("instance_id") or "") or None,
-                    "endpoint": str(s.get("endpoint") or ""),
-                    "accel": acc,
-                    "high_mem": hm,
-                    "state": "warm_idle",
-                    "adopted": sname in adopted_map,
-                    "adopted_by": (adopted_map.get(sname) or {}).get("adopted_by"),
-                    "idle_since": round(now, 3),
-                    "last_seen": round(now, 3),
-                    "job_id": None,
-                    "attempt_id": None,
-                }
-    # 清理已从真实 Colab 服务端消失的热卡与收编记录
-    for gone in [k for k in list(warm.keys()) if k not in seen_names]:
-        c = warm[gone]
-        if c.get("state") == "releasing" or (now - float(c.get("last_seen") or 0) > 60):
-            warm.pop(gone, None)
-            adopted_map.pop(gone, None)
-    return live_list
+        if not owned:
+            continue
+        cur = warm.get(sname)
+        if isinstance(cur, dict):
+            ep_s = str(s.get("endpoint") or cur.get("endpoint") or "")
+            if cur.get("endpoint") != ep_s or cur.get("accel") != acc or bool(cur.get("high_mem")) != hm:
+                cur["endpoint"], cur["accel"], cur["high_mem"] = ep_s, acc, hm
+                changed = True
+            if cur.get("missing_count") or cur.get("missing_since") is not None:
+                cur.pop("missing_count", None)
+                cur.pop("missing_since", None)
+                changed = True
+            if s.get("host_id") and not cur.get("host_id"):
+                cur["host_id"] = str(s["host_id"])
+                changed = True
+            if s.get("instance_id") and not cur.get("instance_id"):
+                cur["instance_id"] = str(s["instance_id"])
+                changed = True
+            cur["last_seen"] = round(now, 3)
+        elif sname not in inflight_snames:
+            warm[sname] = {
+                "session_name": sname,
+                "host_id": str(s.get("host_id") or _new_host_id_for_session(sname)),
+                "instance_id": str(s.get("instance_id") or "") or None,
+                "endpoint": str(s.get("endpoint") or ""),
+                "accel": acc,
+                "high_mem": hm,
+                "state": "warm_idle",
+                "adopted": sname in adopted_map,
+                "adopted_by": (adopted_map.get(sname) or {}).get("adopted_by"),
+                "idle_since": round(now, 3),
+                "last_seen": round(now, 3),
+                "job_id": None,
+                "attempt_id": None,
+            }
+            changed = True
+
+    gone_cards: list[dict[str, Any]] = []
+    trustworthy, _ = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous)
+    if trustworthy:
+        for gone in [k for k in list(warm.keys()) if k not in seen_names]:
+            c = warm[gone]
+            if not isinstance(c, dict):
+                warm.pop(gone, None)
+                changed = True
+                continue
+            mc = int(c.get("missing_count") or 0) + 1
+            c["missing_count"] = mc
+            if c.get("missing_since") is None:
+                c["missing_since"] = round(now, 3)
+            changed = True
+            if c.get("state") == "releasing" or mc >= 2 or (now - float(c["missing_since"])) >= 60.0:
+                popped = warm.pop(gone, None)
+                adopted_map.pop(gone, None)
+                if isinstance(popped, dict):
+                    gone_cards.append(popped)
+    return live_list, changed, gone_cards
 
 
 def _inspect_orphaned_and_idle_cards_in_tx(
@@ -4943,24 +5422,56 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     *,
     enqueues: list[tuple[str, dict[str, Any], str]],
     events: list[dict[str, Any]],
-) -> None:
-    """巡检 401 失联空卡与空闲超时托管热卡，触发两阶段 stop 止损；严守边界绝不触碰外部未纳管手工会话。"""
+    revoke_hosts: list[tuple[str, str | None]],
+) -> bool:
+    """巡检 releasing 失败重试（P1-05）、launching 启动超时（P1-07）、401 失联空卡与空闲超时托管热卡；严守边界绝不触碰未纳管手工会话。"""
     from . import ephemeral as EP
     from . import agent as AG
 
     warm = grab.get("warm_cards") or {}
+    changed = False
     for sname, card in list(warm.items()):
-        if not isinstance(card, dict):
-            continue
-        if not is_pool_owned_session(sname, grab):
-            continue
-        if card.get("state") == "releasing":
+        if not isinstance(card, dict) or not is_pool_owned_session(sname, grab):
             continue
         hid = str(card.get("host_id") or "")
         iid = str(card.get("instance_id") or "") or None
-        reason: str | None = None
+        st = str(card.get("state") or "")
 
-        # 1) 检测 401 失联空卡：托管/收编会话仍在线计费，但看板侧已标 down/closing/want_stop 或令牌已吊销
+        # 0) releasing 状态两阶段停卡重试恢复路径（P1-05）
+        if st == "releasing":
+            nxt_retry = float(card.get("next_stop_retry_at") or 0)
+            if now >= nxt_retry:
+                _enter_releasing_in_tx(
+                    pid, owner, sname, card, grab, now,
+                    reason=str(card.get("release_reason") or "重试两阶段停卡确认"),
+                    enqueues=enqueues, events=events,
+                )
+                changed = True
+            continue
+
+        # 1) launching 启动超时未上线收敛（P1-07）
+        if st == "launching":
+            dl = float(card.get("launch_deadline") or 0)
+            if dl and now >= dl:
+                ep_rec = load_json(EP._file(hid), None) if hid else None
+                if not (isinstance(ep_rec, dict) and ep_rec.get("synced_once") and (not iid or ep_rec.get("instance_id") == iid)):
+                    if hid:
+                        conn.execute(
+                            "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+                            "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
+                            (now, pid, hid),
+                        )
+                        revoke_hosts.append((hid, iid))
+                    _enter_releasing_in_tx(
+                        pid, owner, sname, card, grab, now,
+                        reason="启动统一 Agent 超时未上线，自动释放预留并停卡止损",
+                        enqueues=enqueues, events=events,
+                    )
+                    changed = True
+            continue
+
+        reason: str | None = None
+        # 2) 检测 401 失联空卡：托管/收编会话仍在线计费，但看板侧已标 down/releasing/want_stop 或令牌已吊销
         if hid:
             ep_rec = load_json(EP._file(hid), None)
             if isinstance(ep_rec, dict) and (not iid or ep_rec.get("instance_id") == iid):
@@ -4972,44 +5483,20 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                     reason = "实例已请求停止，供给侧执行两阶段停卡确认"
                 elif ep_st == "down" and not ep_rec.get("released"):
                     reason = "检测到已失联空卡仍在线烧 CU，自动停卡止损"
-                elif tok_missing and past_launch_grace and card.get("state") == "busy":
+                elif tok_missing and past_launch_grace and st == "busy":
                     reason = "检测到实例 Agent 令牌已失效（401 失联空卡），自动停卡止损"
 
-        # 2) 检测 warm_idle 空闲超时释放（无待跑任务且空闲超过 idle_release_s）
-        if reason is None and card.get("state") == "warm_idle":
+        # 3) 检测 warm_idle 空闲超时释放（无待跑可调度任务且空闲超过 idle_release_s）
+        if reason is None and st == "warm_idle":
             idle_since = card.get("idle_since")
             if isinstance(idle_since, (int, float)) and idle_release_s >= 0 and (now - float(idle_since)) >= float(idle_release_s):
-                has_q = _next_queued_job_in_conn(conn, pid) is not None
-                if not has_q:
+                if _next_queued_job_in_conn(conn, pid, grab=grab, now=now) is None:
                     reason = f"热卡 {sname} 空闲满 {idle_release_s} 秒且无待跑任务，自动释放止损"
 
-        if reason is None:
-            continue
-
-        card["state"] = "releasing"
-        card["release_reason"] = reason
-        card["releasing_at"] = round(now, 3)
-        op_id = f"stop-{secrets.token_hex(6)}"
-        grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
-        enqueues.append((
-            "stop",
-            {
-                "pool_id": pid,
-                "session_name": sname,
-                "host_id": hid or None,
-                "instance_id": iid,
-                "reason": reason,
-                "managed": is_managed_session_name(sname),
-                "adopted": bool(card.get("adopted")),
-            },
-            op_id,
-        ))
-        events.append({
-            "kind": "grab",
-            "host": hid or pid,
-            "who": owner,
-            "msg": f"Colab 池 {pid} 对托管会话 {sname} 发起自动停卡：{reason}",
-        })
+        if reason is not None:
+            _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason=reason, enqueues=enqueues, events=events)
+            changed = True
+    return changed
 
 
 def _reconcile_task_with_sessions_in_tx(
@@ -5021,16 +5508,20 @@ def _reconcile_task_with_sessions_in_tx(
     sessions: Sequence[Mapping[str, Any]],
     now: float,
     *,
+    sessions_ok: bool = True,
+    sessions_ambiguous: bool = False,
     enqueues: list[tuple[str, dict[str, Any], str]],
     events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """根据只读 sessions 列表核对单条 needs_reconcile / submitting 抢卡任务，绝不重复开卡。"""
+    """根据只读 sessions 列表核对单条 needs_reconcile / submitting 抢卡任务，绝不重复开卡（P0-03）。"""
     ts = round(now)
     att = task.get("attempt") if isinstance(task.get("attempt"), dict) else {}
     sname = str(att.get("session_name") or "").strip()
-    found = next((s for s in sessions if str(s.get("name") or "").strip() == sname), None) if sname else None
+    found = next(
+        (s for s in sessions if isinstance(s, Mapping) and str(s.get("name") or "").strip() == sname),
+        None,
+    ) if (sessions_ok and sname) else None
     if found is not None:
-        # 真实会话已存在！按归属决定正常启动、转交下一兼容任务或安全释卡，绝不重开
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
         card = grab.setdefault("warm_cards", {}).setdefault(sname, {
@@ -5049,7 +5540,17 @@ def _reconcile_task_with_sessions_in_tx(
             conn, pid, owner, task, grab, card, now, enqueues=enqueues, events=events, reconciled=True,
         )
 
-    # 真实会话中确认不存在：安全重置回 waiting（清除 submit_sent），由下轮正常巡检重试
+    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous)
+    if not trustworthy:
+        # 查询失败或存在未命名 ? 孤儿会话时，严禁解除冻结重开第二台 VM（P0-03）
+        task["status"] = "needs_reconcile"
+        task["updated_at"] = ts
+        task["rev"] = int(task.get("rev") or 0) + 1
+        note = "供给侧 sessions 查询失败" if why == "sessions_query_failed" else "存在无本地名称（?）的远端孤儿会话"
+        task["last_note"] = f"对账未通过（{note}），继续冻结 needs_reconcile 绝不重开"
+        return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": why}
+
+    # 完整可信快照确认不存在：安全重置回 waiting（清除 submit_sent），由下轮正常巡检重试
     task["status"] = "waiting"
     task["rev"] = int(task.get("rev") or 0) + 1
     task["updated_at"] = ts
@@ -5081,89 +5582,61 @@ def _converge_allocated_session_in_tx(
     events: list[dict[str, Any]],
     reconciled: bool = False,
 ) -> dict[str, Any]:
-    """分配成功或对账发现已开卡后的统一收敛（正常绑定 / 迟到分配转交下一兼容任务 / 无任务安全释卡）。"""
+    """分配成功或对账发现已开卡后的统一收敛（正常绑定 / 迟到分配转交下一兼容任务 / 无任务或满并发安全释卡）。"""
     ts = round(now)
     sname = str(card["session_name"])
     orig_jid = task.get("job_id")
     cancel_req = bool(task.get("cancel_requested"))
-    orig_job: dict[str, Any] | None = None
-    if not cancel_req and isinstance(orig_jid, int):
-        row = conn.execute(
-            "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, j.created_at, j.pos, j.est_min, j.hints_json "
-            "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
-            "WHERE j.job_id = ? AND j.pool_id = ? AND j.status = 'queued'",
-            (orig_jid, pid),
-        ).fetchone()
-        if row is not None and not _is_project_archived(str(row[2])):
-            sub = str(row[7] or owner)
-            if _is_member_in_conn(conn, pid, sub):
-                orig_job = {
-                    "job_id": int(row[0]), "queue_id": int(row[1]), "project": str(row[2]),
-                    "jobs_name": str(row[3]), "job_name": str(row[4]), "line": str(row[5]),
-                    "cmd": str(row[6]), "submitted_by": sub, "created_at": float(row[8] or 0),
-                    "pos": int(row[9] or 0), "est_min": float(row[10]) if row[10] is not None else None,
-                    "hints": _json_loads_dict(row[11]),
-                }
+    orig_job = (
+        _job_schedulable_in_conn(conn, pid, int(orig_jid), grab=grab, now=now)
+        if (not cancel_req and isinstance(orig_jid, int))
+        else None
+    )
 
     if orig_job is not None:
-        bound = _bind_warm_card_to_job_in_tx(conn, pid, card, orig_job, grab, now, enqueues=enqueues)
-        task["status"] = "done"
-        task["done_at"] = ts
-        task["updated_at"] = ts
-        task["rev"] = int(task.get("rev") or 0) + 1
-        task["err_count"] = 0
-        task["last_err"] = None
-        prefix = "对账确认已分配" if reconciled else "抢卡成功"
-        task["last_note"] = f"{prefix}：会话 {sname}（{card.get('accel')}）已绑定任务 {orig_job['job_name']}"
-        events.append({
-            "kind": "grab", "host": str(card.get("host_id") or pid), "who": orig_job["submitted_by"],
-            "msg": f"Colab 池 {pid} {prefix} {sname}（{card.get('accel')}），已启动任务 {orig_job['project']}/{orig_job['job_name']}",
-        })
-        return {"action": "launched", "task_id": task["id"], "session_name": sname, "job_id": orig_job["job_id"], **bound}
+        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, orig_job, grab, now, enqueues=enqueues)
+        if bound.get("bound"):
+            task["status"] = "done"
+            task["done_at"] = ts
+            task["updated_at"] = ts
+            task["rev"] = int(task.get("rev") or 0) + 1
+            task["err_count"] = 0
+            task["last_err"] = None
+            prefix = "对账确认已分配" if reconciled else "抢卡成功"
+            task["last_note"] = f"{prefix}：会话 {sname}（{card.get('accel')}）已预约启动任务 {orig_job['job_name']}"
+            events.append({
+                "kind": "grab", "host": str(card.get("host_id") or pid), "who": orig_job["submitted_by"],
+                "msg": f"Colab 池 {pid} {prefix} {sname}（{card.get('accel')}），正在启动任务 {orig_job['project']}/{orig_job['job_name']}",
+            })
+            return {"action": "launched", "task_id": task["id"], "session_name": sname, "job_id": orig_job["job_id"], **bound}
 
-    # 迟到分配收敛：原任务已被热卡收编或已取消/结束，优先转交池内下一兼容 queued 任务
-    other_job = _next_queued_job_in_conn(conn, pid)
+    # 迟到分配收敛：原任务已被热卡收编/取消/受限，优先转交池内下一可调度 queued 任务
+    other_job = _next_queued_job_in_conn(conn, pid, grab=grab, now=now)
     if other_job is not None:
-        bound = _bind_warm_card_to_job_in_tx(conn, pid, card, other_job, grab, now, enqueues=enqueues)
-        task["status"] = "done"
-        task["done_at"] = ts
-        task["updated_at"] = ts
-        task["rev"] = int(task.get("rev") or 0) + 1
-        task["last_note"] = f"迟到分配 {sname} 已自动转交池内下一兼容任务 {other_job['project']}/{other_job['job_name']}"
-        events.append({
-            "kind": "grab", "host": str(card.get("host_id") or pid), "who": other_job["submitted_by"],
-            "msg": f"Colab 池 {pid} 迟到分配 {sname} 转交任务 {other_job['project']}/{other_job['job_name']}",
-        })
-        return {"action": "reassigned", "task_id": task["id"], "session_name": sname, "job_id": other_job["job_id"], **bound}
+        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, other_job, grab, now, enqueues=enqueues)
+        if bound.get("bound"):
+            task["status"] = "done"
+            task["done_at"] = ts
+            task["updated_at"] = ts
+            task["rev"] = int(task.get("rev") or 0) + 1
+            task["last_note"] = f"迟到分配 {sname} 已自动转交池内下一兼容任务 {other_job['project']}/{other_job['job_name']}"
+            events.append({
+                "kind": "grab", "host": str(card.get("host_id") or pid), "who": other_job["submitted_by"],
+                "msg": f"Colab 池 {pid} 迟到分配 {sname} 转交任务 {other_job['project']}/{other_job['job_name']}",
+            })
+            return {"action": "reassigned", "task_id": task["id"], "session_name": sname, "job_id": other_job["job_id"], **bound}
 
-    # 池内已无待跑兼容任务：立即下发两阶段 stop 安全释卡，绝不空烧 CU
-    card["state"] = "releasing"
-    card["releasing_at"] = round(now, 3)
-    card["release_reason"] = "迟到分配已无待跑兼容任务，自动安全释卡"
-    stop_op = f"stop-{secrets.token_hex(6)}"
-    grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
-    enqueues.append((
-        "stop",
-        {
-            "pool_id": pid,
-            "session_name": sname,
-            "host_id": card.get("host_id"),
-            "instance_id": card.get("instance_id"),
-            "reason": card["release_reason"],
-            "managed": is_managed_session_name(sname),
-            "adopted": bool(card.get("adopted")),
-        },
-        stop_op,
-    ))
+    # 池内已无待跑兼容任务或并发槽位已满：立即下发两阶段 stop 安全释卡，绝不空烧 CU
+    stop_op = _enter_releasing_in_tx(
+        pid, owner, sname, card, grab, now,
+        reason="迟到分配已无待跑兼容任务或并发已满，自动安全释卡",
+        enqueues=enqueues, events=events,
+    )
     task["status"] = "cancelled"
     task["done_at"] = ts
     task["updated_at"] = ts
     task["rev"] = int(task.get("rev") or 0) + 1
-    task["last_note"] = f"原任务已被收编，迟到分配 {sname} 无其他兼容待跑任务，已自动安全释卡"
-    events.append({
-        "kind": "grab", "host": pid, "who": owner,
-        "msg": f"Colab 池 {pid} 迟到分配 {sname} 无兼容待跑任务，已下发安全释卡（{stop_op}）",
-    })
+    task["last_note"] = f"原任务已被收编或池已满，迟到分配 {sname} 已自动安全释卡"
     return {"action": "released_late", "task_id": task["id"], "session_name": sname, "stop_op_id": stop_op}
 
 
@@ -5175,7 +5648,7 @@ def handle_grab_new_result(
     t: float | None = None,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """处理供给侧对 `new` 抢卡指令的执行回执（412/429/400/timeout/成功/迟到分配收敛/tripped 熔断唯一实现）。"""
+    """处理供给侧对 `new` 抢卡指令的执行回执（幂等防重放 + 412/429/400/timeout/成功/迟到收敛/tripped 熔断唯一实现，P0-02）。"""
     LS.need("处理 Colab 池抢卡回执")
     ensure_migrated()
     pid = canonical_pool_id(pool_id)
@@ -5185,6 +5658,7 @@ def handle_grab_new_result(
     events: list[dict[str, Any]] = []
     notify_msg: tuple[str, str] | None = None
     out: dict[str, Any] = {"ok": True, "pool_id": pid, "op_id": op_id}
+    ctrl_gen = 0
 
     with DB.colab_write_tx("处理 Colab 池抢卡回执") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
@@ -5193,6 +5667,10 @@ def handle_grab_new_result(
         owner = str(row[1])
         pstate = _json_loads_dict(row[9])
         grab = _norm_colab_grab(pstate.get("grab"))
+        if op_id and op_id in grab["processed_ops"]:
+            cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
+            return {**cached, "ok": True, "pool_id": pid, "op_id": op_id, "idempotent_replay": True}
+
         task = next(
             (
                 x for x in grab["tasks"]
@@ -5202,6 +5680,11 @@ def handle_grab_new_result(
         )
         if task is None:
             return {"ok": True, "pool_id": pid, "op_id": op_id, "ignored": True}
+        if task.get("status") in FG.TERMINAL_STATUSES:
+            res = {"ok": True, "pool_id": pid, "op_id": op_id, "ignored": True, "idempotent_replay": True}
+            _record_processed_op(grab, op_id, "new", res, ts)
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            return res
 
         att = task.setdefault("attempt", {})
         ok = bool(result.get("ok"))
@@ -5236,7 +5719,6 @@ def handle_grab_new_result(
                 conn, pid, owner, task, grab, card, now, enqueues=enqueues, events=events,
             ))
         elif http_code == 412 or err_kind == "capacity":
-            # 412 满卡/无余量 → 冷却退避，绝不计入 tripped 硬错；若还有未冷却下一档允许尽快顺延
             cool_s = int(result.get("cool_s") or GRAB_412_COOL_S)
             if tk:
                 grab.setdefault("tier_cool", {})[tk] = ts + max(30, cool_s)
@@ -5258,7 +5740,6 @@ def handle_grab_new_result(
                 FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=True)
             out.update(action="cooled_412", next_tier=next_tier)
         elif http_code == 429 or err_kind == "limited":
-            # 429 API/SSH 限流 → 指数退避 + 抖动，绝不计入 tripped 硬错
             streak = int(grab.get("rate_limit_streak") or 0) + 1
             grab["rate_limit_streak"] = streak
             delay = FG.backoff_with_jitter(streak, base_s=GRAB_429_BASE_S, cap_s=GRAB_429_CAP_S, rng=rng)
@@ -5276,7 +5757,6 @@ def handle_grab_new_result(
             task["rev"] = int(task.get("rev") or 0) + 1
             out.update(action="backoff_429", delay_s=delay, streak=streak)
         elif http_code == 400 or err_kind == "ineligible":
-            # 400 无该加速器订阅资格 → 跳过顺延下一档并记原因
             if tk:
                 grab.setdefault("ineligible_tiers", {})[tk] = {"at": ts, "reason": detail or "账号无该加速器订阅资格（400）"}
             att["submit_sent"] = False
@@ -5300,7 +5780,6 @@ def handle_grab_new_result(
             task["rev"] = int(task.get("rev") or 0) + 1
             out.update(action="skipped_400", skipped_tier=tk, next_tier=next_tier)
         elif err_kind in ("timeout", "lost", "transient"):
-            # 回执丢失 / 网络瞬断 / 超时：已发提交绝不重开，立即冻结 needs_reconcile 并触发只读 sessions 核对
             task["status"] = "needs_reconcile"
             task["last_reason"] = f"reconcile_{err_kind}"
             task["last_note"] = f"分配回执异常（{detail or err_kind}），已冻结待只读核对 sessions，绝不重复开卡"
@@ -5316,7 +5795,6 @@ def handle_grab_new_result(
             })
             out.update(action="needs_reconcile", reconcile_op_id=rec_op)
         else:
-            # 其余异常累计 MAX_ERR_STREAK=3 熔断 tripped 并发告警（复用 fleetgrab.apply_task_error_streak）
             att["submit_sent"] = False
             att["refused"] = True
             tripped, err_cnt = FG.apply_task_error_streak(
@@ -5334,12 +5812,11 @@ def handle_grab_new_result(
                 events.append({"kind": "grab", "host": pid, "who": owner, "msg": msg})
                 notify_msg = (owner, msg)
 
+        _record_processed_op(grab, op_id, "new", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)
         ctrl_gen = int(grab.get("control_gen") or 0)
 
-    from . import agent as AG
-    for op_name, payload, oid in enqueues:
-        AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+    _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
     if events:
         log_events(events, now)
     if notify_msg is not None:
@@ -5360,14 +5837,25 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     *,
     enqueues: list[tuple[str, dict[str, Any], str]],
     events: list[dict[str, Any]],
+    gone_cards: list[dict[str, Any]],
+    revoke_hosts: list[tuple[str, str | None]],
     pool_res: dict[str, Any],
 ) -> tuple[bool, int, bool]:
-    """单池抢卡节拍前半段：同步会话、超时 submitting 冻结 needs_reconcile、401 失联/空闲止损、热卡 Absorb 与自动建抢卡意图。"""
+    """单池抢卡节拍前半段：同步会话、超时 submitting 冻结 needs_reconcile、止损巡检、热卡 Absorb 与自动建抢卡意图。"""
     ts = round(now)
     prov_online = bool(pstat["online"] and pstat["reconciled"])
     changed = False
     if pstat["online"]:
-        _sync_warm_cards_from_sessions(grab, pstat.get("sessions") or [], now)
+        _, sync_changed, gone = _sync_warm_cards_from_sessions(
+            grab,
+            pstat.get("sessions") or [],
+            now,
+            sessions_ok=bool(pstat.get("sessions_ok", True)),
+            sessions_ambiguous=bool(pstat.get("sessions_ambiguous", False)),
+        )
+        if sync_changed:
+            changed = True
+        gone_cards.extend(gone)
     for gt in grab["tasks"]:
         if gt.get("status") == "submitting":
             att = gt.get("attempt") if isinstance(gt.get("attempt"), Mapping) else {}
@@ -5394,36 +5882,61 @@ def _tick_pool_timeouts_and_absorb_in_tx(
                 changed = True
 
     if prov_online:
-        before_enq = len(enqueues)
-        _inspect_orphaned_and_idle_cards_in_tx(conn, pid, owner, idle_s, grab, now, enqueues=enqueues, events=events)
-        if len(enqueues) > before_enq:
+        if _inspect_orphaned_and_idle_cards_in_tx(
+            conn, pid, owner, idle_s, grab, now,
+            enqueues=enqueues, events=events, revoke_hosts=revoke_hosts,
+        ):
             changed = True
 
     _expire_stale_leases_in_tx(conn, pid, now)
     bound_jids: set[int] = set()
-    if prov_online:
+    extra_q_busy: dict[int, int] = {}
+    if prov_online and not grab.get("lease_frozen"):
         for sname, card in list((grab.get("warm_cards") or {}).items()):
             if not isinstance(card, dict) or card.get("state") != "warm_idle":
                 continue
             if not is_pool_owned_session(sname, grab) or not _session_matches_targets(card, targets):
                 continue
-            qjob = _next_queued_job_in_conn(conn, pid, exclude_job_ids=bound_jids)
+            qjob = _next_queued_job_in_conn(conn, pid, grab=grab, exclude_job_ids=bound_jids, extra_queue_busy=extra_q_busy, now=now)
             if qjob is None:
                 break
-            res_b = _bind_warm_card_to_job_in_tx(conn, pid, card, qjob, grab, now, enqueues=enqueues)
+            res_b = _reserve_warm_card_launch_in_tx(conn, pid, card, qjob, grab, now, enqueues=enqueues)
             if res_b.get("bound"):
                 bound_jids.add(int(qjob["job_id"]))
+                qid_b = int(qjob["queue_id"])
+                extra_q_busy[qid_b] = extra_q_busy.get(qid_b, 0) + 1
                 changed = True
                 pool_res.setdefault("absorbed", []).append({"job_id": qjob["job_id"], "session_name": sname})
+            elif res_b.get("capacity_full"):
+                break
+
+    # 清理已不在 queued 状态的 suppressed_jobs（P2-04）
+    sup_map = grab.get("suppressed_jobs") or {}
+    sup_jids: set[int] = set()
+    if sup_map:
+        q_jids = {
+            int(r[0]) for r in conn.execute("SELECT job_id FROM colab_jobs WHERE pool_id = ? AND status = 'queued'", (pid,)).fetchall()
+        }
+        for k in list(sup_map.keys()):
+            if not k.isdigit() or int(k) not in q_jids:
+                sup_map.pop(k, None)
+                changed = True
+            else:
+                sup_jids.add(int(k))
 
     active_task_jids = {
         int(t["job_id"]) for t in grab["tasks"]
         if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
     }
-    next_job = _next_queued_job_in_conn(conn, pid, exclude_job_ids=bound_jids | active_task_jids)
+    next_job = _next_queued_job_in_conn(
+        conn, pid, grab=grab,
+        exclude_job_ids=bound_jids | active_task_jids | sup_jids,
+        extra_queue_busy=extra_q_busy,
+        now=now,
+    )
     has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
     occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
-    if next_job is not None and occupied < max_c and not has_reconcile_block:
+    if next_job is not None and occupied < max_c and not has_reconcile_block and not grab.get("lease_frozen"):
         wait_h = (grab.get("settings") or {}).get("default_wait_h", FG.DEFAULT_SETTINGS["default_wait_h"])
         exp_at = (ts + int(wait_h) * 3600) if wait_h else None
         grab["tasks"].append({
@@ -5470,6 +5983,8 @@ def _tick_pool_dispatch_new_in_tx(
 ) -> bool:
     """单池抢卡节拍后半段：按优先级与随机巡检节拍择优落库 submitting + op_id 并派发 `new`。"""
     ts = round(now)
+    if grab.get("lease_frozen"):
+        return False
     rl_until = grab.get("rate_limit_until")
     in_rl = isinstance(rl_until, (int, float)) and now < float(rl_until)
     nxt_chk = grab.get("next_check_at")
@@ -5493,6 +6008,8 @@ def _tick_pool_dispatch_new_in_tx(
                     cand["rev"] = int(cand.get("rev") or 0) + 1
                     cand["last_note"] = "原队列任务已不再等待，自动取消抢卡意图"
                     changed = True
+                    continue
+                if _job_schedulable_in_conn(conn, pid, cjid, grab=grab, now=now) is None:
                     continue
             c_targets = normalize_colab_targets(cand.get("targets"), strict=False) or targets
             tier_i, chosen, skip_why = _select_next_colab_tier(c_targets, grab, now)
@@ -5556,7 +6073,7 @@ def colab_grab_tick(
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
     """队列驱动透明自动抢卡主节拍（唯一实现，#1170）：
-    严守主备租约（LS.primary + FG.apply_lease_owner_guard），协调热卡收编、超时对账、401 失联止损与自动派发。"""
+    严守主备租约（LS.primary + FG.apply_lease_owner_guard + 切主整池冻结），协调热卡收编、超时对账、401 失联止损与自动派发。"""
     if not LS.primary():
         return {"ok": True, "skipped": "standby", "pools": {}}
     ensure_migrated()
@@ -5577,6 +6094,8 @@ def colab_grab_tick(
         prov_online = bool(pstat["online"] and pstat["reconciled"])
         enqueues: list[tuple[str, dict[str, Any], str]] = []
         events: list[dict[str, Any]] = []
+        gone_cards: list[dict[str, Any]] = []
+        revoke_hosts: list[tuple[str, str | None]] = []
         pool_res: dict[str, Any] = {"provider_online": prov_online, "dispatched": []}
         ctrl_gen = 0
 
@@ -5594,16 +6113,18 @@ def colab_grab_tick(
                 grab, owner_node, now, on_reset_waiting=lambda x: x.__setitem__("matched_target", None),
             )
             if sw:
+                grab["lease_frozen"] = True
                 changed = True
                 pool_res["lease_switched"] = len(affected)
                 events.append({
                     "kind": "grab", "host": pid, "who": owner,
-                    "msg": f"检测到主备切换，已自动冻结/暂停 Colab 池 {pid} 的 {len(affected)} 项抢卡任务",
+                    "msg": f"检测到主备切换，已整池冻结 Colab 池 {pid} 自动抢卡（含 {len(affected)} 项在途/守候任务）",
                 })
 
             c1, occupied, has_rec = _tick_pool_timeouts_and_absorb_in_tx(
                 conn, pid, owner, max_c, idle_s, targets, grab, pstat, now,
-                enqueues=enqueues, events=events, pool_res=pool_res,
+                enqueues=enqueues, events=events, gone_cards=gone_cards,
+                revoke_hosts=revoke_hosts, pool_res=pool_res,
             )
             c2 = _tick_pool_dispatch_new_in_tx(
                 conn, pid, owner, max_c, targets, grab,
@@ -5614,8 +6135,10 @@ def colab_grab_tick(
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
             ctrl_gen = int(grab.get("control_gen") or 0)
 
-        for op_name, payload, oid in enqueues:
-            AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+        for rh, ri in revoke_hosts:
+            AG.revoke_token(rh, instance_id=ri)
+        _finalize_gone_cards(gone_cards, now)
+        _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
         if events:
             log_events(events, now)
         results[pid] = pool_res
@@ -5630,7 +6153,7 @@ def handle_provider_heartbeat(
     t: float | None = None,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """接收供给侧心跳：更新 Provider 状态、同步可选 usage/Drive 驱动池账本，并轻推抢卡/止损巡检。"""
+    """接收供给侧心跳：更新 Provider 状态、同步可选 usage/Drive 驱动池账本，仅实质变化才写库（P0-03/P2-07）。"""
     LS.need("接收 Colab 供给侧心跳")
     ensure_migrated()
     pid = canonical_pool_id(pool_id)
@@ -5641,7 +6164,6 @@ def handle_provider_heartbeat(
     from . import agent as AG
     hb_rec = AG.provider_record_heartbeat(pid, body, provider_id=provider_id, t=now)
 
-    # 若携带 usage / drive 摘要，通过唯一入口 save_provider_state / ephemeral.save_colab 驱动池账本
     raw_usage = body.get("usage")
     if isinstance(raw_usage, Mapping) and raw_usage:
         from . import ephemeral as EP
@@ -5660,28 +6182,40 @@ def handle_provider_heartbeat(
         except ColabPoolError:
             pass
 
-    # 若供给侧已对账且有 sessions 快照，自动推进任何等待对账的 needs_reconcile 任务
     reconciled_results: list[dict[str, Any]] = []
-    if hb_rec.get("reconciled"):
+    sessions_ok = bool(hb_rec.get("sessions_ok", True))
+    sessions_ambiguous = bool(hb_rec.get("sessions_ambiguous", False))
+    if hb_rec.get("reconciled") and sessions_ok:
         enqueues: list[tuple[str, dict[str, Any], str]] = []
         events: list[dict[str, Any]] = []
+        gone_cards: list[dict[str, Any]] = []
         ctrl_gen = 0
         with DB.colab_write_tx("同步 Colab 供给侧会话与对账") as conn:
             row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             if row is not None:
                 pstate = _json_loads_dict(row[9])
                 grab = _norm_colab_grab(pstate.get("grab"))
-                _sync_warm_cards_from_sessions(grab, hb_rec.get("sessions") or [], now)
+                _, sync_changed, gone = _sync_warm_cards_from_sessions(
+                    grab, hb_rec.get("sessions") or [], now,
+                    sessions_ok=sessions_ok, sessions_ambiguous=sessions_ambiguous,
+                )
+                gone_cards.extend(gone)
+                rec_changed = False
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
-                        reconciled_results.append(_reconcile_task_with_sessions_in_tx(
+                        r_out = _reconcile_task_with_sessions_in_tx(
                             conn, pid, str(row[1]), gt, grab, hb_rec.get("sessions") or [], now,
+                            sessions_ok=sessions_ok, sessions_ambiguous=sessions_ambiguous,
                             enqueues=enqueues, events=events,
-                        ))
-                _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        )
+                        reconciled_results.append(r_out)
+                        if r_out.get("action") != "kept_reconcile":
+                            rec_changed = True
+                if sync_changed or rec_changed or enqueues or gone_cards:
+                    _save_grab_in_tx(conn, pid, pstate, grab, now)
                 ctrl_gen = int(grab.get("control_gen") or 0)
-        for op_name, payload, oid in enqueues:
-            AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+        _finalize_gone_cards(gone_cards, now)
+        _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
         if events:
             log_events(events, now)
 
@@ -5698,6 +6232,279 @@ def handle_provider_heartbeat(
     }
 
 
+def _handle_launch_worker_ack(
+    pid: str,
+    op_id: str,
+    body: Mapping[str, Any],
+    now: float,
+) -> dict[str, Any]:
+    """处理 launch_worker 阶段 B 回执：成功才落库 running/attempt，失败则释放预留并停卡止损（P0-01/P1-07）。"""
+    from . import agent as AG
+
+    ts = round(now)
+    ok = bool(body.get("ok"))
+    sname = str(body.get("session_name") or "").strip()
+    err_kind = str(body.get("error_kind") or "").strip().lower()
+    detail = str(body.get("error") or body.get("detail") or "").strip()
+    enqueues: list[tuple[str, dict[str, Any], str]] = []
+    events: list[dict[str, Any]] = []
+    revoke_pair: tuple[str, str | None] | None = None
+    ctrl_gen = 0
+
+    with DB.colab_read_conn() as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if conn is not None else None
+    if row is None:
+        return {"ignored": True}
+    owner = str(row[1])
+    pstate0 = _json_loads_dict(row[9])
+    grab0 = _norm_colab_grab(pstate0.get("grab"))
+    if op_id and op_id in grab0["processed_ops"]:
+        cached = dict((grab0["processed_ops"][op_id] or {}).get("result") or {})
+        return {**cached, "idempotent_replay": True}
+
+    card0 = next(
+        (
+            c for k, c in (grab0.get("warm_cards") or {}).items()
+            if isinstance(c, Mapping) and (
+                (op_id and str(c.get("launch_op_id") or "") == op_id)
+                or (sname and k == sname)
+            )
+        ),
+        None,
+    )
+    if card0 is None:
+        return {"ignored": True, "session_name": sname or None}
+    eff_sname = str(card0["session_name"])
+    hid = str(card0.get("host_id") or "")
+    iid = str(card0.get("instance_id") or "") or None
+    pj = card0.get("pending_job") if isinstance(card0.get("pending_job"), Mapping) else None
+
+    if ok and card0.get("state") == "launching" and isinstance(pj, Mapping):
+        try:
+            att_res = record_attempt_start(
+                pid,
+                str(pj["project"]),
+                str(pj["jobs_name"]),
+                str(pj["job_name"]),
+                host_id=hid,
+                instance_id=iid,
+                attempt_id=str(pj.get("attempt_id") or "") or None,
+                submitted_by=str(pj.get("submitted_by") or owner),
+                t=now,
+            )
+        except ColabPoolError as exc:
+            # 期间任务已被移除或取消：释放预留并让热卡回到 warm_idle 供后续复用
+            with DB.colab_write_tx("回滚已失效任务的热卡启动确认") as conn:
+                conn.execute(
+                    "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+                    "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
+                    (now, pid, hid),
+                )
+                r2 = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+                if r2 is not None:
+                    ps2 = _json_loads_dict(r2[9])
+                    g2 = _norm_colab_grab(ps2.get("grab"))
+                    c2 = (g2.get("warm_cards") or {}).get(eff_sname)
+                    if isinstance(c2, dict):
+                        c2["state"] = "warm_idle"
+                        c2["idle_since"] = round(now, 3)
+                        c2["job_id"] = None
+                        c2["attempt_id"] = None
+                        c2.pop("pending_job", None)
+                        c2.pop("launch_deadline", None)
+                        c2.pop("launch_op_id", None)
+                    out_skip = {"launched": False, "aborted": True, "reason": exc.msg, "session_name": eff_sname}
+                    _record_processed_op(g2, op_id, "launch_worker", out_skip, ts)
+                    _save_grab_in_tx(conn, pid, ps2, g2, now)
+            if hid:
+                AG.revoke_token(hid, instance_id=iid)
+            return {"launched": False, "aborted": True, "reason": exc.msg, "session_name": eff_sname}
+
+        out_ok = {
+            "launched": True,
+            "session_name": eff_sname,
+            "host_id": hid,
+            "instance_id": iid,
+            "attempt_id": att_res["attempt_id"],
+            "lease_id": att_res["lease_id"],
+            "job_id": att_res["job_id"],
+        }
+        with DB.colab_write_tx("确认 Colab 池热卡启动进入运行态") as conn:
+            r2 = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if r2 is not None:
+                ps2 = _json_loads_dict(r2[9])
+                g2 = _norm_colab_grab(ps2.get("grab"))
+                c2 = (g2.get("warm_cards") or {}).get(eff_sname)
+                if isinstance(c2, dict):
+                    c2["state"] = "busy"
+                    c2["attempt_id"] = att_res["attempt_id"]
+                    c2.pop("pending_job", None)
+                    c2.pop("launch_deadline", None)
+                    c2.pop("launch_op_id", None)
+                _record_processed_op(g2, op_id, "launch_worker", out_ok, ts)
+                _save_grab_in_tx(conn, pid, ps2, g2, now)
+        return out_ok
+
+    # launch_worker 失败：释放空转预留租约、吊销临时令牌，按 reclaimed/stop 止损（P1-07）
+    out_fail: dict[str, Any] = {"launched": False, "session_name": eff_sname, "error": detail or err_kind or "launch_failed"}
+    with DB.colab_write_tx("收敛失败的 Colab 热卡启动") as conn:
+        if hid:
+            conn.execute(
+                "UPDATE colab_leases SET state = 'released', released_at = COALESCE(released_at, ?) "
+                "WHERE pool_id = ? AND host_id = ? AND job_id IS NULL AND state = 'active'",
+                (now, pid, hid),
+            )
+            revoke_pair = (hid, iid)
+        r2 = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if r2 is not None:
+            ps2 = _json_loads_dict(r2[9])
+            g2 = _norm_colab_grab(ps2.get("grab"))
+            c2 = (g2.get("warm_cards") or {}).get(eff_sname)
+            if isinstance(c2, dict):
+                if err_kind == "reclaimed":
+                    g2.get("warm_cards", {}).pop(eff_sname, None)
+                    g2.get("adopted_sessions", {}).pop(eff_sname, None)
+                    out_fail["action"] = "reclaimed_cleaned"
+                else:
+                    stop_op = _enter_releasing_in_tx(
+                        pid, owner, eff_sname, c2, g2, now,
+                        reason=f"启动统一 Agent 失败（{detail or err_kind or 'unknown'}），自动停卡止损",
+                        enqueues=enqueues, events=events,
+                    )
+                    out_fail["action"] = "releasing"
+                    out_fail["stop_op_id"] = stop_op
+            _record_processed_op(g2, op_id, "launch_worker", out_fail, ts)
+            _save_grab_in_tx(conn, pid, ps2, g2, now)
+            ctrl_gen = int(g2.get("control_gen") or 0)
+    if revoke_pair is not None:
+        AG.revoke_token(revoke_pair[0], instance_id=revoke_pair[1])
+    _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
+    if events:
+        log_events(events, now)
+    return out_fail
+
+
+def _handle_stop_ack(
+    pid: str,
+    op_id: str,
+    body: Mapping[str, Any],
+    now: float,
+    rng: random.Random | None,
+) -> dict[str, Any]:
+    """处理 stop 回执：确认则清理并收尾，失败则按退避重排重试并在连错 3 次时告警（P1-05）。"""
+    from . import agent as AG
+    from . import ephemeral as EP
+
+    ts = round(now)
+    sname = str(body.get("session_name") or "").strip()
+    hid = str(body.get("host_id") or "").strip()
+    iid = str(body.get("instance_id") or "").strip() or None
+    confirmed = bool(body.get("ok") and body.get("confirmed", True))
+    detail = str(body.get("error") or body.get("detail") or "").strip()
+    notify_msg: tuple[str, str] | None = None
+    out: dict[str, Any] = {"confirmed": confirmed, "session_name": sname, "host_id": hid or None}
+
+    with DB.colab_write_tx("处理 Colab 池热卡两阶段停卡回执") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return out
+        owner = str(row[1])
+        pstate = _json_loads_dict(row[9])
+        grab = _norm_colab_grab(pstate.get("grab"))
+        if op_id and op_id in grab["processed_ops"]:
+            cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
+            return {**cached, "idempotent_replay": True}
+
+        if confirmed:
+            if sname:
+                card = grab.get("warm_cards", {}).pop(sname, None)
+                grab.get("adopted_sessions", {}).pop(sname, None)
+                if isinstance(card, Mapping):
+                    hid = hid or str(card.get("host_id") or "")
+                    iid = iid or (str(card.get("instance_id") or "") or None)
+        elif sname:
+            card = (grab.get("warm_cards") or {}).get(sname)
+            if isinstance(card, dict):
+                cnt = int(card.get("stop_fail_count") or 0) + 1
+                delay = FG.backoff_with_jitter(cnt, base_s=GRAB_STOP_RETRY_BASE_S, cap_s=GRAB_STOP_RETRY_CAP_S, rng=rng)
+                card["stop_fail_count"] = cnt
+                card["next_stop_retry_at"] = round(now + delay, 3)
+                card["last_stop_error"] = detail or "stop_unconfirmed"
+                out["retry_in_s"] = delay
+                out["stop_fail_count"] = cnt
+                if cnt >= GRAB_STOP_ALERT_STREAK and cnt % GRAB_STOP_ALERT_STREAK == 0:
+                    notify_msg = (owner, f"Colab 池 {pid} 会话 {sname} 连续 {cnt} 次停卡未确认（{detail or '请核查'}），请人工确认防继续烧 CU")
+        _record_processed_op(grab, op_id, "stop", out, ts)
+        _save_grab_in_tx(conn, pid, pstate, grab, now)
+
+    if confirmed and hid:
+        if iid:
+            try:
+                EP.confirm_managed_release(hid, iid, force_undrained=True, t=now)
+            except Exception:  # noqa: BLE001
+                pass
+        confirm_instance_stopped(hid, iid, t=now)
+        AG.revoke_token(hid, instance_id=iid)
+    if notify_msg is not None:
+        _notify_colab_grab(notify_msg[0], notify_msg[1])
+    return out
+
+
+def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: float) -> dict[str, Any]:
+    """处理保活失联/被回收回执，触发纳管实例自动收敛与止损（P1-07）。"""
+    ts = round(now)
+    sname = str(body.get("session_name") or "").strip()
+    alive = bool(body.get("ok") and body.get("alive", True))
+    err_kind = str(body.get("error_kind") or "").strip().lower()
+    detail = str(body.get("error") or body.get("detail") or "").strip()
+    if alive or not sname:
+        return {"alive": alive, "session_name": sname or None}
+
+    enqueues: list[tuple[str, dict[str, Any], str]] = []
+    events: list[dict[str, Any]] = []
+    gone_cards: list[dict[str, Any]] = []
+    ctrl_gen = 0
+    out: dict[str, Any] = {"alive": False, "session_name": sname}
+
+    with DB.colab_write_tx("处理 Colab 保活失联回执") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return out
+        owner = str(row[1])
+        pstate = _json_loads_dict(row[9])
+        grab = _norm_colab_grab(pstate.get("grab"))
+        if op_id and op_id in grab["processed_ops"]:
+            cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
+            return {**cached, "idempotent_replay": True}
+        if not is_pool_owned_session(sname, grab):
+            return {**out, "ignored": True}
+        card = (grab.get("warm_cards") or {}).get(sname)
+        if isinstance(card, dict):
+            if err_kind == "reclaimed":
+                popped = grab.get("warm_cards", {}).pop(sname, None)
+                grab.get("adopted_sessions", {}).pop(sname, None)
+                if isinstance(popped, dict):
+                    gone_cards.append(popped)
+                out["action"] = "reclaimed_cleaned"
+            elif card.get("state") != "releasing":
+                stop_op = _enter_releasing_in_tx(
+                    pid, owner, sname, card, grab, now,
+                    reason=f"低频保活探测会话已失效（{detail or err_kind or 'alive=False'}），自动停卡止损",
+                    enqueues=enqueues, events=events,
+                )
+                out["action"] = "releasing"
+                out["stop_op_id"] = stop_op
+        _record_processed_op(grab, op_id, "keepalive", out, ts)
+        _save_grab_in_tx(conn, pid, pstate, grab, now)
+        ctrl_gen = int(grab.get("control_gen") or 0)
+
+    _finalize_gone_cards(gone_cards, now)
+    _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
+    if events:
+        log_events(events, now)
+    return out
+
+
 def handle_provider_ack(
     pool_id: str,
     body: Mapping[str, Any],
@@ -5706,7 +6513,7 @@ def handle_provider_ack(
     t: float | None = None,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """接收供给侧指令回执并驱动抢卡 / 对账 / 两阶段释卡确认。"""
+    """接收供给侧指令回执并驱动抢卡 / 启动确认 / 对账 / 两阶段释卡 / 保活失联收敛。"""
     LS.need("处理 Colab 供给侧指令回执")
     ensure_migrated()
     pid = canonical_pool_id(pool_id)
@@ -5720,10 +6527,18 @@ def handle_provider_ack(
 
     if op == "new":
         detail = handle_grab_new_result(pid, op_id, body, t=now, rng=rng)
+    elif op == "launch_worker":
+        detail = _handle_launch_worker_ack(pid, op_id, body, now)
     elif op == "sessions":
-        sessions = body.get("sessions") if isinstance(body.get("sessions"), list) else []
+        sessions_ok = bool(body.get("ok", True))
+        sessions = body.get("sessions") if (sessions_ok and isinstance(body.get("sessions"), list)) else []
+        sessions_amb = bool(body.get("sessions_ambiguous")) or any(
+            isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?" for s in sessions
+        )
+        target_tid = str(body.get("task_id") or "").strip()
         enqueues: list[tuple[str, dict[str, Any], str]] = []
         events: list[dict[str, Any]] = []
+        gone_cards: list[dict[str, Any]] = []
         reconciled: list[dict[str, Any]] = []
         ctrl_gen = 0
         with DB.colab_write_tx("按 sessions 回执对账 Colab 池抢卡任务") as conn:
@@ -5731,40 +6546,32 @@ def handle_provider_ack(
             if row is not None:
                 pstate = _json_loads_dict(row[9])
                 grab = _norm_colab_grab(pstate.get("grab"))
-                _sync_warm_cards_from_sessions(grab, sessions, now)
+                _, sync_changed, gone = _sync_warm_cards_from_sessions(
+                    grab, sessions, now,
+                    sessions_ok=sessions_ok, sessions_ambiguous=sessions_amb,
+                )
+                gone_cards.extend(gone)
                 for gt in grab["tasks"]:
-                    if gt.get("status") == "needs_reconcile":
+                    if gt.get("status") == "needs_reconcile" or (
+                        target_tid and str(gt.get("id") or "") == target_tid and gt.get("status") == "submitting"
+                    ):
                         reconciled.append(_reconcile_task_with_sessions_in_tx(
-                            conn, pid, str(row[1]), gt, grab, sessions, now, enqueues=enqueues, events=events,
+                            conn, pid, str(row[1]), gt, grab, sessions, now,
+                            sessions_ok=sessions_ok, sessions_ambiguous=sessions_amb,
+                            enqueues=enqueues, events=events,
                         ))
-                _save_grab_in_tx(conn, pid, pstate, grab, now)
+                if sync_changed or reconciled or enqueues or gone_cards:
+                    _save_grab_in_tx(conn, pid, pstate, grab, now)
                 ctrl_gen = int(grab.get("control_gen") or 0)
-        for op_name, payload, oid in enqueues:
-            AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+        _finalize_gone_cards(gone_cards, now)
+        _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
         if events:
             log_events(events, now)
-        detail = {"reconciled": reconciled}
+        detail = {"reconciled": reconciled, "sessions_ok": sessions_ok, "sessions_ambiguous": sessions_amb}
     elif op == "stop":
-        sname = str(body.get("session_name") or "").strip()
-        hid = str(body.get("host_id") or "").strip()
-        iid = str(body.get("instance_id") or "").strip() or None
-        confirmed = bool(body.get("ok") and body.get("confirmed", True))
-        if confirmed:
-            with DB.colab_write_tx("确认 Colab 池热卡两阶段停卡完成") as conn:
-                row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-                if row is not None:
-                    pstate = _json_loads_dict(row[9])
-                    grab = _norm_colab_grab(pstate.get("grab"))
-                    if sname:
-                        grab.get("warm_cards", {}).pop(sname, None)
-                        grab.get("adopted_sessions", {}).pop(sname, None)
-                    _save_grab_in_tx(conn, pid, pstate, grab, now)
-            if hid:
-                from . import ephemeral as EP
-                if iid:
-                    EP.confirm_managed_release(hid, iid, force_undrained=True, t=now)
-                confirm_instance_stopped(hid, iid, t=now)
-        detail = {"confirmed": confirmed, "session_name": sname, "host_id": hid or None}
+        detail = _handle_stop_ack(pid, op_id, body, now, rng)
+    elif op == "keepalive":
+        detail = _handle_keepalive_ack(pid, op_id, body, now)
     return {**ack_res, "detail": detail}
 
 
@@ -5777,7 +6584,7 @@ def adopt_manual_session(
     instance_id: str | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """将本账号在线手工 `colab launch` 热卡一键收编为池 `warm_idle` 热卡（仅池主与授权成员，支持任意多位成员）。"""
+    """将本账号在线手工 `colab launch` 热卡一键收编为池 `warm_idle` 热卡（幂等防覆盖、严守 max_concurrent，P1-02/P1-03）。"""
     LS.need("收编手工 Colab 热卡")
     ensure_migrated()
     pid = need_pool_member(pool_id, who)
@@ -5799,6 +6606,7 @@ def adopt_manual_session(
     enqueues: list[tuple[str, dict[str, Any], str]] = []
     absorbed_job: dict[str, Any] | None = None
     ctrl_gen = 0
+    already_adopted = False
     with DB.colab_write_tx("收编手工 Colab 热卡入池") as conn:
         owner = colab_pool_owner(pid)
         assert owner is not None
@@ -5810,58 +6618,73 @@ def adopt_manual_session(
         grab = _norm_colab_grab(pstate.get("grab"))
         targets = _pool_effective_targets(row, grab)
 
-        acc = _ACCEL_CANON.get(str(live_sess.get("accel") or "CPU").strip().lower(), str(live_sess.get("accel") or "CPU"))
-        hm = bool(live_sess.get("high_mem"))
-        eff_hid = _clean_str(host_id, "host_id", 64) if host_id else (str(live_sess.get("host_id") or "") or _new_host_id_for_session(sname))
-        eff_iid = _clean_str(instance_id, "instance_id", 64) if instance_id else (str(live_sess.get("instance_id") or "") or f"inst-{secrets.token_hex(5)}")
-        grab.setdefault("adopted_sessions", {})[sname] = {
-            "session_name": sname,
-            "adopted_by": actor,
-            "adopted_at": round(now, 3),
-            "accel": acc,
-            "high_mem": hm,
-            "endpoint": str(live_sess.get("endpoint") or ""),
-            "host_id": eff_hid,
-            "instance_id": eff_iid,
-        }
-        card: dict[str, Any] = {
-            "session_name": sname,
-            "host_id": eff_hid,
-            "instance_id": eff_iid,
-            "endpoint": str(live_sess.get("endpoint") or ""),
-            "accel": acc,
-            "high_mem": hm,
-            "state": "warm_idle",
-            "adopted": True,
-            "adopted_by": actor,
-            "idle_since": round(now, 3),
-            "last_seen": round(now, 3),
-            "job_id": None,
-            "attempt_id": None,
-        }
-        grab.setdefault("warm_cards", {})[sname] = card
+        # 重复收编幂等：若会话已在 warm_cards 或 adopted_sessions 中，绝不重置为 warm_idle 覆盖在跑租约（P1-03）
+        existing_card = (grab.get("warm_cards") or {}).get(sname)
+        if isinstance(existing_card, dict) and (sname in (grab.get("adopted_sessions") or {}) or is_managed_session_name(sname)):
+            already_adopted = True
+            card = copy.deepcopy(existing_card)
+        else:
+            acc = _ACCEL_CANON.get(str(live_sess.get("accel") or "CPU").strip().lower(), str(live_sess.get("accel") or "CPU"))
+            hm = bool(live_sess.get("high_mem"))
+            eff_hid = _clean_str(host_id, "host_id", 64) if host_id else (str(live_sess.get("host_id") or "") or _new_host_id_for_session(sname))
+            eff_iid = _clean_str(instance_id, "instance_id", 64) if instance_id else (str(live_sess.get("instance_id") or "") or f"inst-{secrets.token_hex(5)}")
+            # 检查同 host_id 是否已有未结束尝试或活跃租约
+            open_att = conn.execute(
+                "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
+                (eff_hid,),
+            ).fetchone()
+            if open_att is not None:
+                raise ColabPoolError(409, f"会话 {sname}（{eff_hid}）已有未结束执行尝试 {open_att[0]}，不能重复收编")
+            grab.setdefault("adopted_sessions", {})[sname] = {
+                "session_name": sname,
+                "adopted_by": actor,
+                "adopted_at": round(now, 3),
+                "accel": acc,
+                "high_mem": hm,
+                "endpoint": str(live_sess.get("endpoint") or ""),
+                "host_id": eff_hid,
+                "instance_id": eff_iid,
+            }
+            card = {
+                "session_name": sname,
+                "host_id": eff_hid,
+                "instance_id": eff_iid,
+                "endpoint": str(live_sess.get("endpoint") or ""),
+                "accel": acc,
+                "high_mem": hm,
+                "state": "warm_idle",
+                "adopted": True,
+                "adopted_by": actor,
+                "idle_since": round(now, 3),
+                "last_seen": round(now, 3),
+                "job_id": None,
+                "attempt_id": None,
+            }
+            grab.setdefault("warm_cards", {})[sname] = card
 
-        # 收编后立即尝试 Absorb：若有匹配的 queued 任务（含正在抢卡的任务）立刻改绑并取消抢卡意图
-        if _session_matches_targets(card, targets):
-            qjob = _next_queued_job_in_conn(conn, pid)
-            if qjob is not None:
-                res_b = _bind_warm_card_to_job_in_tx(conn, pid, card, qjob, grab, now, enqueues=enqueues)
-                if res_b.get("bound"):
-                    absorbed_job = {"job_id": qjob["job_id"], "project": qjob["project"], "job_name": qjob["job_name"], **res_b}
+            if _session_matches_targets(card, targets) and not grab.get("lease_frozen"):
+                qjob = _next_queued_job_in_conn(conn, pid, grab=grab, now=now)
+                if qjob is not None:
+                    res_b = _reserve_warm_card_launch_in_tx(conn, pid, card, qjob, grab, now, enqueues=enqueues)
+                    if res_b.get("bound"):
+                        absorbed_job = {"job_id": qjob["job_id"], "project": qjob["project"], "job_name": qjob["job_name"], **res_b}
 
-        _save_grab_in_tx(conn, pid, pstate, grab, now)
-        ctrl_gen = int(grab.get("control_gen") or 0)
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            ctrl_gen = int(grab.get("control_gen") or 0)
+            card = copy.deepcopy(card)
 
-    for op_name, payload, oid in enqueues:
-        AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+    if already_adopted:
+        return {"ok": True, "pool_id": pid, "card": card, "absorbed": None, "already_adopted": True}
+
+    _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
     log_events([{
         "kind": "pool",
         "host": pid,
         "who": actor,
         "msg": f"{actor} 将手工会话 {sname}（{card['accel']}）一键收编为 Colab 池 {pid} 热卡"
-               + (f"，并立即接管任务 {absorbed_job['job_name']}" if absorbed_job else ""),
+               + (f"，并预约接管任务 {absorbed_job['job_name']}" if absorbed_job else ""),
     }], now)
-    return {"ok": True, "pool_id": pid, "card": copy.deepcopy(card), "absorbed": absorbed_job}
+    return {"ok": True, "pool_id": pid, "card": card, "absorbed": absorbed_job}
 
 
 def update_colab_grab_settings(
@@ -5897,12 +6720,22 @@ def update_colab_grab_settings(
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
             FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=True)
         if "targets" in body:
-            grab["targets"] = normalize_colab_targets(body.get("targets"), strict=True)
+            new_t = normalize_colab_targets(body.get("targets"), strict=True)
+            grab["targets"] = new_t
             grab["ineligible_tiers"] = {}
+            _refresh_unsubmitted_task_targets(grab, new_t, round(now))
         if body.get("clear_ineligible"):
             grab["ineligible_tiers"] = {}
+        if body.get("unfreeze"):
+            grab["lease_frozen"] = False
+            grab["lease_owner"] = LS.ident()
+            grab["suppressed_jobs"] = {}
         _save_grab_in_tx(conn, pid, pstate, grab, now)
-        out = {"settings": copy.deepcopy(grab["settings"]), "targets": _pool_effective_targets(row, grab)}
+        out = {
+            "settings": copy.deepcopy(grab["settings"]),
+            "targets": _pool_effective_targets(row, grab),
+            "lease_frozen": bool(grab.get("lease_frozen")),
+        }
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的自动抢卡配置"}], now)
     return {"ok": True, "pool_id": pid, **out}
 
@@ -5943,7 +6776,7 @@ def control_colab_grab_task(
         if task is None:
             raise ColabPoolError(404, f"找不到抢卡任务 {tid}")
         st = str(task.get("status") or "")
-        att = task.get("attempt") if isinstance(task.get("attempt"), Mapping) else None
+        att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
         sent = bool(att and att.get("submit_sent") and not att.get("refused"))
 
         if action == "pause":
@@ -5966,7 +6799,10 @@ def control_colab_grab_task(
             task["matched_target"] = None
             task["last_note"] = "已人工核对并恢复抢卡"
             grab["lease_owner"] = LS.ident()
+            grab["lease_frozen"] = False
             grab["error_streak"] = 0
+            if isinstance(task.get("job_id"), int):
+                grab.get("suppressed_jobs", {}).pop(str(task["job_id"]), None)
             FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=True)
         elif action == "cancel":
             if st in FG.TERMINAL_STATUSES:
@@ -5976,13 +6812,20 @@ def control_colab_grab_task(
             task["status"] = "cancelled"
             task["done_at"] = ts
             task["last_note"] = "已取消"
+            if isinstance(task.get("job_id"), int):
+                grab.setdefault("suppressed_jobs", {})[str(task["job_id"])] = ts
         elif action == "reconcile":
             if st not in ("needs_reconcile", "submitting"):
                 raise ColabPoolError(409, f"任务 {tid} 当前状态 {st} 无需对账")
             rec_op = f"rec-{secrets.token_hex(6)}"
+            if st == "submitting":
+                task["status"] = "needs_reconcile"
+                if isinstance(att, dict):
+                    att["stage"] = "needs_reconcile"
+            task["reconcile_op_id"] = rec_op
             grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
             enqueues.append(("sessions", {"pool_id": pid, "reason": "manual_reconcile", "task_id": tid}, rec_op))
-            task["last_note"] = f"已向供给侧下发只读 sessions 对账请求（{rec_op}）"
+            task["last_note"] = f"已冻结并向供给侧下发只读 sessions 对账请求（{rec_op}）"
 
         task["rev"] = int(task.get("rev") or 0) + 1
         task["updated_at"] = ts
@@ -5990,9 +6833,7 @@ def control_colab_grab_task(
         ctrl_gen = int(grab.get("control_gen") or 0)
         task_copy = copy.deepcopy(task)
 
-    from . import agent as AG
-    for op_name, payload, oid in enqueues:
-        AG.provider_enqueue(pid, op_name, payload, op_id=oid, control_gen=ctrl_gen, t=now)
+    _enqueue_provider_ops(pid, enqueues, control_gen=ctrl_gen, now=now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 对 Colab 池 {pid} 抢卡任务 {tid} 执行 {action}"}], now)
     return {"ok": True, "pool_id": pid, "task": task_copy}
 
@@ -6074,6 +6915,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "rev": grab["rev"],
             "settings_rev": grab["settings_rev"],
             "settings": grab["settings"],
+            "lease_frozen": bool(grab.get("lease_frozen")),
             "control_gen": grab["control_gen"],
             "next_check_at": grab["next_check_at"],
             "last_check": grab["last_check"],

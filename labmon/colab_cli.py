@@ -27,8 +27,12 @@ _MESSAGES = {
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _UPDATE_NOTICE_RE = re.compile(
-    r"^\s*\[colab\]\s*(?:A new version of Colab CLI is available:|Run 'colab update' to update\.|"
-    r"To silence this check, set \"enable_update_check\": false).*$",
+    r"^\s*\[colab\]\s*(?:"
+    r"A new version of Colab CLI is available:.*|"
+    r"You can run ['\"`][^'\"`]+['\"`] to upgrade(?: in place)?\.?|"
+    r"Run ['\"`][^'\"`]+['\"`] to update\.?|"
+    r"To silence this check,\s*set\s+\"enable_update_check\":\s*false.*"
+    r")\s*$",
     re.I,
 )
 
@@ -82,7 +86,7 @@ def classify_error(detail: str, *, command: str = "") -> str:
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
-            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe", s):
+            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
         return "transient"
     return "other"
 

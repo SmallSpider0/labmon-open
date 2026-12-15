@@ -2569,6 +2569,17 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
             argv = [sys.executable, "-u", client] + argv
         if not argv:
             return {"error": "没有要启动的命令"}
+        seed_files = args.get("seed_files")
+        if isinstance(seed_files, dict):
+            for spath, scontent in seed_files.items():
+                if not isinstance(spath, str) or not isinstance(scontent, str):
+                    continue
+                abs_s = os.path.abspath(os.path.expanduser(spath))
+                os.makedirs(os.path.dirname(abs_s), exist_ok=True)
+                tmp_s = abs_s + ".tmp"
+                with open(tmp_s, "w", encoding="utf-8") as sfh:
+                    sfh.write(scontent)
+                os.replace(tmp_s, abs_s)
         if cwd and not os.path.isdir(cwd):
             return {"error": "远端工作目录不存在：{}".format(cwd)}
         env["PYTHONUNBUFFERED"] = "1"

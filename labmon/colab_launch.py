@@ -641,7 +641,7 @@ def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, s
     run = CR._default_runner if runner is None else runner
     argv = CR.build_colab_argv(exe, "stop", colab_config=colab_config, server=server)
     try:
-        rc, out, err = CC.colab(run, argv, STOP_TIMEOUT_S)
+        rc, out, err = CC.colab(run, argv, STOP_TIMEOUT_S, deadline=time.monotonic() + STOP_TIMEOUT_S, idempotent=True)
     except (OSError, CR.subprocess.SubprocessError) as e:
         rc, out, err = -1, "", str(e)
     if rc == 0:

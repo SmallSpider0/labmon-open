@@ -2003,12 +2003,16 @@ def auth_provider(headers: Message | Mapping[str, str], *, t: float | None = Non
     )
 
 
+PROVIDER_REDELIVER_S = 30.0
+
+
 class _ProviderChan:
     def __init__(self) -> None:
         self.cond = threading.Condition()
-        self.pending: list[dict[str, Any]] = []
+        self.outbox: dict[str, dict[str, Any]] = {}
         self.inflight: dict[str, _PendingCmd] = {}
         self.rev: int = 0
+        self.loaded: bool = False
         self.closed: bool = False
 
 
@@ -2022,6 +2026,34 @@ def _provider_slug(pool_id: str) -> str:
 
 def _provider_state_file(pool_id: str) -> Path:
     return _agent_dir() / f"provider_{_provider_slug(pool_id)}.json"
+
+
+def _provider_outbox_file(pool_id: str) -> Path:
+    return _agent_dir() / f"provider_outbox_{_provider_slug(pool_id)}.json"
+
+
+def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    if ch.loaded:
+        return
+    ch.loaded = True
+    raw = load_json(_provider_outbox_file(pool_id), None)
+    if not isinstance(raw, dict):
+        return
+    ch.rev = int(raw.get("rev") or 0)
+    items = raw.get("items")
+    if isinstance(items, dict):
+        for oid, rec in items.items():
+            if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
+                ch.outbox[str(oid)] = dict(rec)
+
+
+def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    _agent_dir().mkdir(parents=True, exist_ok=True)
+    write_atomic(
+        _provider_outbox_file(pool_id),
+        json.dumps({"rev": ch.rev, "items": ch.outbox}, ensure_ascii=False, separators=(",", ":")),
+        mode=0o600,
+    )
 
 
 def _provider_chan(pool_id: str) -> _ProviderChan:
@@ -2042,18 +2074,18 @@ def clear_provider(pool_id: str) -> None:
     if ch is not None:
         with ch.cond:
             ch.closed = True
-            ch.pending.clear()
+            ch.outbox.clear()
             for pc in ch.inflight.values():
                 pc.result = {"ok": False, "error": f"Colab 池 {pool_id} 供给侧通道已关闭"}
                 pc.done.set()
             ch.inflight.clear()
             ch.cond.notify_all()
-    sf = _provider_state_file(pool_id)
-    try:
-        if sf.exists():
-            sf.unlink()
-    except OSError:
-        pass
+    for sf in (_provider_state_file(pool_id), _provider_outbox_file(pool_id)):
+        try:
+            if sf.exists():
+                sf.unlink()
+        except OSError:
+            pass
 
 
 def provider_enqueue(
@@ -2065,7 +2097,7 @@ def provider_enqueue(
     control_gen: int | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """向指定 Colab 池供给侧入队一条白名单结构化操作指令并立即唤醒长轮询。"""
+    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令并立即唤醒长轮询（P1-04 可靠投递）。"""
     LS.need("下发 Colab 供给侧操作指令")
     pid, _ = _norm_provider_pool_id(pool_id)
     op_s = str(op or "").strip()
@@ -2078,18 +2110,32 @@ def provider_enqueue(
         "op": op_s,
         "payload": dict(payload or {}),
         "created_at": round(now, 3),
+        "delivered_at": None,
+        "delivery_count": 0,
     }
     if control_gen is not None:
         cmd["control_gen"] = int(control_gen)
     ch = _provider_chan(pid)
     with ch.cond:
-        if any(str(x.get("op_id")) == oid for x in ch.pending) or oid in ch.inflight:
-            return cmd
+        _provider_load_outbox_locked(ch, pid)
+        if oid in ch.outbox:
+            return dict(ch.outbox[oid])
         ch.rev += 1
-        ch.pending.append(cmd)
+        ch.outbox[oid] = cmd
         ch.inflight[oid] = _PendingCmd(oid, op_s, dict(payload or {}), now, threading.Event())
+        _provider_save_outbox_locked(ch, pid)
         ch.cond.notify_all()
-    return cmd
+    return dict(cmd)
+
+
+def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[dict[str, Any]]:
+    due: list[dict[str, Any]] = []
+    for rec in ch.outbox.values():
+        deliv = rec.get("delivered_at")
+        if deliv is None or (now - float(deliv)) >= redeliver_s:
+            due.append(rec)
+    due.sort(key=lambda x: (float(x.get("created_at") or 0.0), str(x.get("op_id") or "")))
+    return due
 
 
 def provider_poll(
@@ -2098,25 +2144,40 @@ def provider_poll(
     timeout: float = POLL_MAX_S,
     since_rev: int = 0,
     stop_ev: threading.Event | None = None,
+    redeliver_s: float = PROVIDER_REDELIVER_S,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """供给侧出站 HTTPS 长轮询：拉取待执行白名单指令队列，备机拒绝提示切主。"""
+    """供给侧出站 HTTPS 长轮询：拉取待执行或超时未确认重投的白名单指令队列，备机拒绝提示切主（P1-04）。"""
     LS.need("Colab 供给侧长轮询")
     pid, _ = _norm_provider_pool_id(pool_id)
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
+    eff_redeliv = max(1.0, float(redeliver_s))
     ch = _provider_chan(pid)
     deadline = time.monotonic() + wait_s
     cmds: list[dict[str, Any]] = []
     rev = 0
     with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
         while True:
             if stop_ev is not None and stop_ev.is_set():
                 return {"ok": False, "shutting_down": True, "commands": []}
             if ch.closed:
                 raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
-            if ch.pending:
-                cmds = list(ch.pending)
-                ch.pending.clear()
+            cur_now = util.now() if t is None else float(t)
+            due = _due_outbox_cmds(ch, cur_now, eff_redeliv)
+            if due:
+                for rec in due:
+                    rec["delivered_at"] = round(cur_now, 3)
+                    rec["delivery_count"] = int(rec.get("delivery_count") or 0) + 1
+                    cmds.append({
+                        "op_id": rec["op_id"],
+                        "op": rec["op"],
+                        "payload": dict(rec.get("payload") or {}),
+                        "created_at": rec.get("created_at"),
+                        "delivery_count": rec["delivery_count"],
+                        **({"control_gen": rec["control_gen"]} if rec.get("control_gen") is not None else {}),
+                    })
+                _provider_save_outbox_locked(ch, pid)
                 rev = ch.rev
                 break
             rem = deadline - time.monotonic()
@@ -2141,7 +2202,7 @@ def provider_ack(
     provider_id: str,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """接收供给侧对白名单指令的结构化执行回执并唤醒等待方。"""
+    """接收供给侧对白名单指令的结构化执行回执：确认后从持久化 outbox 移除并唤醒等待方（P1-04）。"""
     LS.need("接收 Colab 供给侧指令回执")
     pid, _ = _norm_provider_pool_id(pool_id)
     if not isinstance(body, Mapping):
@@ -2156,6 +2217,11 @@ def provider_ack(
     ch = _provider_chan(pid)
     matched = False
     with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        removed_out = ch.outbox.pop(op_id, None)
+        if removed_out is not None:
+            matched = True
+            _provider_save_outbox_locked(ch, pid)
         pc = ch.inflight.pop(op_id, None)
         if pc is not None:
             matched = True
@@ -2179,12 +2245,14 @@ def provider_record_heartbeat(
     provider_id: str,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """记录供给侧本机守护周期心跳与会话快照（脱敏落盘，绝不接收 Google OAuth 凭据）。"""
+    """记录供给侧本机守护周期心跳与会话快照（显式区分有效快照、查询失败与 `?` 归属不确定会话，P0-03）。"""
     LS.need("更新 Colab 供给侧心跳状态")
     pid, _ = _norm_provider_pool_id(pool_id)
     now = util.now() if t is None else float(t)
+    sessions_ok = bool(body.get("sessions_ok", True))
     raw_sessions = body.get("sessions")
     sessions: list[dict[str, Any]] = []
+    has_ambiguous = bool(body.get("sessions_ambiguous", False))
     if isinstance(raw_sessions, list):
         for item in raw_sessions[:64]:
             if not isinstance(item, Mapping):
@@ -2192,6 +2260,8 @@ def provider_record_heartbeat(
             sname = str(item.get("name") or "").strip()
             if not sname:
                 continue
+            if sname == "?":
+                has_ambiguous = True
             sessions.append({
                 "name": sname[:80],
                 "endpoint": str(item.get("endpoint") or "")[:120],
@@ -2209,6 +2279,8 @@ def provider_record_heartbeat(
     inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
     control_gen = body.get("control_gen")
     gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
+    prev = load_json(_provider_state_file(pid), None)
+    eff_sessions = sessions if sessions_ok else (list(prev.get("sessions") or []) if isinstance(prev, dict) else [])
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
@@ -2220,7 +2292,10 @@ def provider_record_heartbeat(
         "control_gen": gen_val,
         "drive_available": bool(body.get("drive_available")),
         "inflight_ops": inflight_ops,
-        "sessions": sessions,
+        "sessions_ok": sessions_ok,
+        "sessions_ambiguous": has_ambiguous,
+        "sessions_error": str(body.get("sessions_error") or "")[:200] or None,
+        "sessions": eff_sessions,
     }
     _agent_dir().mkdir(parents=True, exist_ok=True)
     save_json(_provider_state_file(pid), rec)
@@ -2244,6 +2319,8 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
             "control_gen": 0,
             "drive_available": False,
             "inflight_ops": [],
+            "sessions_ok": False,
+            "sessions_ambiguous": False,
             "sessions": [],
         }
     last_seen = raw.get("last_seen")
@@ -2263,6 +2340,9 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
         "control_gen": int(raw.get("control_gen") or 0),
         "drive_available": bool(raw.get("drive_available")),
         "inflight_ops": list(raw.get("inflight_ops") or []),
+        "sessions_ok": bool(raw.get("sessions_ok", True)),
+        "sessions_ambiguous": bool(raw.get("sessions_ambiguous", False)),
+        "sessions_error": raw.get("sessions_error"),
         "sessions": list(raw.get("sessions") or []),
     }
 
