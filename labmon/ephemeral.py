@@ -1386,17 +1386,13 @@ def _norm_drive_sync(raw: object) -> dict | None:
     st = raw.get("stage")
     if isinstance(st, str) and st.strip().lower() in DRIVE_SYNC_STAGES:
         out["stage"] = st.strip().lower()
-    tok = raw.get("token")
-    if isinstance(tok, str) and tok.strip():
-        out["token"] = tok.strip()[:128]
-    lg = raw.get("last_gen")
-    if isinstance(lg, str) and lg.strip():
-        out["last_gen"] = lg.strip()[:96]
+    for k, lim in (("observed_token", 128), ("committed_token", 128), ("token", 128), ("last_gen", 96), ("run_id", 96)):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:lim]
     ek = raw.get("err_kind")
     if isinstance(ek, str) and ek.strip().lower() in DRIVE_SYNC_ERR_KINDS:
         out["err_kind"] = ek.strip().lower()
-    if isinstance(raw.get("seqlock_busy"), bool):
-        out["seqlock_busy"] = raw["seqlock_busy"]
     if isinstance(raw.get("final_ok"), bool):
         out["final_ok"] = raw["final_ok"]
     upd = _fnum(raw.get("updated_at"))
@@ -4049,13 +4045,11 @@ def _drive_remotes(exe: str, *, env: dict[str, str] | None = None) -> list[str]:
                 seen.add(n.lower())
                 out.append(n)
     src_env = os.environ if env is None else env
-    for k, v in sorted(src_env.items()):
-        m = _RCLONE_TYPE_KEY_RE.fullmatch(k)
-        if m and str(v).strip().lower() == "drive":
-            n = m.group(1).lower()
-            if n not in seen:
-                seen.add(n)
-                out.append(n)
+    from . import colab_drive as CD
+    for n in CD.env_drive_remotes(dict(src_env)):
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
     return out
 
 
@@ -4177,13 +4171,15 @@ def aggregate_drive_entries(
     }
     if pool_root:
         from . import colab_drive as CD
-        out["pool_summary"] = CD.aggregate_pool_drive_usage(
+        ps = CD.aggregate_pool_drive_usage(
             entries,
             pool_root=pool_root,
-            members=pool_members or (),
+            members=pool_members,
             trashed_bytes=trashed_bytes,
-            entries_relative_to_root=(scope == "labmon_only" and pool_root.strip("/") == "labmon"),
+            scan_root="labmon" if scope == "labmon_only" else "",
         )
+        if ps is not None:
+            out["pool_summary"] = ps
     return out
 
 
@@ -4233,7 +4229,7 @@ def scan_drive_breakdown(
     pool_kw: dict[str, Any] = {}
     if pool_root:
         pool_kw["pool_root"] = pool_root
-    if pool_members:
+    if pool_members is not None:
         pool_kw["pool_members"] = pool_members
     if err is None and entries is not None and len(entries) <= max_entries:
         return aggregate_drive_entries(
@@ -4312,24 +4308,30 @@ def read_drive_quota(
     }
 
     t = time.time() if now is None else float(now)
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+    norm_pool_root = CDS.sanitize_rel_path(pool_root) if pool_root else ""
     cache_path = _drive_cache_file()
     cache_all = load_json(cache_path, {})
     if not isinstance(cache_all, dict):
         cache_all = {}
-    cached_entry = cache_all.get(remote) if isinstance(cache_all.get(remote), dict) else None
+    cache_key = f"{remote}::{norm_pool_root}" if norm_pool_root else remote
+    cached_entry = cache_all.get(cache_key) if isinstance(cache_all.get(cache_key), dict) else None
     cached_scan: dict | None = None
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("scan"), dict):
         try:
             cached_scan = _norm_drive_scan(cached_entry["scan"])
         except EphemeralError:
             cached_entry = None
+    if norm_pool_root and cached_scan is not None and not isinstance(cached_scan.get("pool_summary"), dict):
+        cached_entry = None
     eff_cool = _drive_scan_cool_s() if cool_s is None else float(cool_s)
     scan_res: dict | None = None
     if _should_scan_drive(cached_entry, live_b, now=t, force=scan, cool_s=eff_cool):
         scan_kw: dict[str, Any] = {}
-        if pool_root:
-            scan_kw["pool_root"] = pool_root
-        if pool_members:
+        if norm_pool_root:
+            scan_kw["pool_root"] = norm_pool_root
+        if pool_members is not None:
             scan_kw["pool_members"] = pool_members
         scan_res = scan_drive_breakdown(
             exe, remote, env=proc_env, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
@@ -4337,9 +4339,10 @@ def read_drive_quota(
             **scan_kw,
         )
         if scan_res is not None:
-            cache_all[remote] = {
+            cache_all[cache_key] = {
                 "live_bytes": live_b,
                 "scanned_at": round(t, 3),
+                "pool_root": norm_pool_root,
                 "scan": scan_res,
             }
             try:
@@ -4351,6 +4354,10 @@ def read_drive_quota(
         scan_res = dict(cached_scan)
         if trashed_b is not None:
             scan_res["trashed_gb"] = round(trashed_b / GIB, 3)
+        if isinstance(scan_res.get("pool_summary"), dict):
+            scan_res["pool_summary"] = CD.apply_pool_membership(
+                scan_res["pool_summary"], pool_members, trashed_bytes=trashed_b,
+            )
     if scan_res is not None:
         out["scan"] = scan_res
     return out
@@ -4505,11 +4512,13 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         dq_kw["scan"] = True
     if pool_root:
         dq_kw["pool_root"] = pool_root
-    if pool_members:
+    if pool_members is not None:
         dq_kw["pool_members"] = pool_members
     drive = read_drive_quota(drive_remote, **dq_kw)
     if drive:
         payload["drive"] = drive
+        from . import colab_drive as CD
+        payload = CD.fit_colab_payload_budget(payload, max_bytes=COLAB_MAX_BYTES)
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0

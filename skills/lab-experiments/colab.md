@@ -41,13 +41,14 @@
      --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints \
      --ckpt-dir /content/work/checkpoints --extract
 
-   # 2) 启动统一 worker（传 --ckpt-dir 让临时 Agent 观察 .sync_token 与 .sync_state.json 随 15s 状态上报）
+   # 2) 启动统一 worker（开启 --ckpt-dir 时采用 --keep-vm 待命交棒，避免尚未完成 push-out 即自动销毁 VM；
+   #    仅当由供给侧自动化或本机收尾在 --sync-wait 窗口内执行 `push-out --run-id <instance_id>` 确认交付后，才适合搭配 --unassign）
    labmon colab launch -s session-1 --cwd /content/work worker \
      --project demo-paper --host-id colab-l4-01 \
      --root /content/work --jobs /content/work/jobs.txt \
      --ckpt-dir /content/work/checkpoints \
      --artifact-dir gdrive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 \
-     --unassign
+     --keep-vm --handover-grace 600
 
    # 3) 独立放后台两条（不嵌套）：会话/连接保活 + wait
    labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project demo-paper --host-id colab-l4-01
@@ -62,13 +63,16 @@
        --ckpt-dir /content/work/checkpoints \
        --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints
 
-     # 任务结束回传最终产物与日志（先传载荷后提交最终清单；清单失败不会误报交付成功）
+     # 任务结束回传最终产物与日志（传 --run-id 绑定本次实例标识；先传载荷并校验 MD5 后提交最终清单，清单失败或空产物不会误报成功）
      labmon colab drive push-out -s session-1 \
        --pool-root labmon_pool --user alice \
+       --run-id <launch 打出的 instance_id> \
        --base-dir /content/work --ckpt-dir /content/work/checkpoints \
        --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
+     # 确认最终产物同步完成后立刻止损释卡
+     labmon colab stop -s session-1 --host-id colab-l4-01 --instance-id <instance_id>
      ```
-   - **Colab worker 独有开关**：状态与队列锁留容器 `/tmp/labmon/<host-id>`（绝不放 Drive FUSE）；高抢卡成本加 `--fail-grace 900`（失败留盘 15 分钟原地修 bug 并 `queue retry`）；跑完还要加任务加 `--keep-vm`（可选 `--handover-grace 600`）待命交棒；传 `--ckpt-dir`（或设置 `LABMON_CKPT_DIR`）时，收尾与释卡前会自动等待 Seqlock 与最终产物清单收敛（`--sync-wait`，默认 60s），同步失败绝不盲目释卡。
+   - **Colab worker 独有开关**：状态与队列锁留容器 `/tmp/labmon/<host-id>`（绝不放 Drive FUSE）；高抢卡成本加 `--fail-grace 900`（失败留盘 15 分钟原地修 bug 并 `queue retry`）；跑完还要加任务或手工执行 `push-out` 收尾时加 `--keep-vm`（可选 `--handover-grace 600`）待命交棒；传 `--ckpt-dir`（或设置 `LABMON_CKPT_DIR`）时，自动释卡严格要求**当前 `.sync_token` 已提交确认 + 本次运行 `run_id` 的最终产物清单 `final_ok=True` + 无同步错误**（等待上限 `--sync-wait`，默认 60s），未完成交付或同步失败绝不盲目释卡。
    - **混合任务收尾防 `gpu_idle` 误报**：GPU 训练结束转多核 CPU 核验或打大包前，在日志行首打印 `PHASE postprocess`（豁免 `gpu_idle` 最多 20 分钟并暂停 `noprogress`，切回训练打 `PHASE running`；绝不因高 CPU 或 `PROGRESS` 自动压制 `gpu_idle`）。
    - **兜底模式（非常规，优先主力 `worker`）**：
      - 补挂单进程：`export LABMON_TOKEN="$(cat ~/.config/labmon/client.token)"` 后跑 `labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <名> [--unassign]`（自然退出报 `rc=0`，成败核产物/日志，无队列/暂停）。
@@ -83,10 +87,10 @@
 
 - **Drive 双层共享目录规范**（面向任意多位互信成员，无人数硬上限，推荐池主使用专用共享 Google 账号）：
   - **共用资产层**：`<pool_root>/shared/{datasets,weights,envs}/` — 池内成员共用读取、一份复用（单包 `.tar`/`.parquet` 或 wheel/安装脚本，避免多人重复存大数据集；默认只读，仅显式 `--allow-shared-write` 才允许写入共享层）。
-  - **个人隔离层**：`<pool_root>/users/<user>/projects/<proj>/` — 各成员各自实验代码、断点（`checkpoints/`）与最终产物（`runs/<job_id>/`）；本机与 VM 双端严格按 `<pool_root>/users/<user>/` 前缀围栏校验，防误读误写他人目录。
+  - **个人隔离层**：`<pool_root>/users/<user>/projects/<proj>/` — 各成员各自实验代码、断点（`checkpoints/`）与最终产物（`runs/<job_id>/`）；本机与 VM 双端严格按 `<pool_root>/users/<user>/` 前缀围栏校验，防误读误写他人目录（个人目录围栏校验到 `users/<user>/` 层，推荐其下按 `projects/<proj>/` 组织；`pull` 拉取项目目录默认排除 `checkpoints/`、`runs/` 与 `generations/` 子树，显式拉取某次运行产物目录时按 `_out_manifest.json` 精准恢复）。
   - 个人单用场景仍兼容传统 `labmon/{datasets,weights,envs,cache,tmp-transfer}/` 与 `labmon/projects/<proj>/`。
 - **纯 Python Drive v3 同步与零 `refresh_token` 出本机**：
-  - 本机复用 `~/.config/rclone/rclone.conf` 与 `~/.config/labmon/rclone-gdrive.env`：配置了自建 `client_id` / `client_secret` 时直接刷新 Google OAuth2 令牌端点；未自配 `client_id`（走 `rclone` 公共客户端）时自动回退调用本机 `rclone about` 刷新后提取短寿命 `access_token`。
+  - 本机复用 `~/.config/rclone/rclone.conf` 与 `~/.config/labmon/rclone-gdrive.env`：配置了自建 `client_id` / `client_secret` 时直接刷新 Google OAuth2 令牌端点；未自配 `client_id`（含仅配 `rclone-gdrive.env` 走 `rclone` 公共客户端）时自动生成权限 `0600` 的临时 `rclone.conf`、剔除旧环境变量后执行 `rclone --config <tmp> about` 刷新并严格校验真实到期时间，用后即删临时文件。
   - 每次仅把短寿命 `access_token` 经一次性环境文件安全通道（读后即删、不进命令行与源码、日志全脱敏）送入 VM 内存，并按 SHA-256 校验按需懒下发独立单文件 `/tmp/labmon/drive_sync.py`（绝不进 `worker_zipapp`）。
   - 4 MiB 以下小文件走 `multipart/related`，4 MiB 以上大文件走 `uploadType=resumable` 16 MiB 分块 HTTP 308 断点续传（失败自动对账已确认字节偏移、404/410 重建会话防重名）；MD5 与大小一致自动跳过。
 - **4-Pass Seqlock 断点写法（训练脚本约定）**：
@@ -94,17 +98,22 @@
   - `push-ckpt` 按 Pass 0（`.purge_remote` 清旧槽位）→ 稳定偶数代次硬链快照 → Pass 1（载荷上传至不可变 `generations/<gen_id>/` 并复核）→ Pass 2（最后提交 `_manifest.json` 与 `.sync_token`）→ Pass 3（按 `.prune_ckpt`/`.complete` 裁剪已完结大权重）执行；中途崩溃时 `_manifest.json` 仍指完整旧代，同代重复提交幂等。
 - **成员本机双向取放指引（Google Drive 原生文件夹共享，不破 OAuth 边界）**：
   - **池主 OAuth 凭据永不离池主本机**，绝不把池主的 `rclone.conf`、`rclone-gdrive.env` 或 `refresh_token` 分发给成员。
-  - **池主授权**：池主在 Google Drive 网页端将 `<pool_root>`（或分别将 `<pool_root>/shared/` 设为查看/编辑者、将 `<pool_root>/users/<member>/` 设为编辑者）原生共享给各位成员各自的 Google 账号。
+  - **池主授权与成员目录映射**：池主在 Google Drive 网页端将 `<pool_root>`（或分别将 `<pool_root>/shared/` 设为查看/编辑者、将 `<pool_root>/users/<member>/` 设为编辑者）原生共享给各位成员各自的 Google 账号。成员接受共享后，用以下任一方式将共享目录映射给 CLI：
+    1. **快捷方式映射（推荐）**：在 Google Drive 网页端「与我共享」中右键 `<pool_root>` →「整理」→「添加快捷方式」到自己的「我的云端硬盘」根目录下（`labmon colab drive` 会自动跟随 `shortcutDetails.targetId` 解析目标目录）；
+    2. **直接传共享文件夹 ID**：复制共享文件夹网页链接末尾的 ID，运行 CLI 时传 `--root-folder-id <共享目录ID>`（此时路径相对该共享目录书写，例如 `--src users/bob/projects/exp2/runs/run1`）。
   - **成员本机取放**：成员在自己电脑用**自己的 Google 账号**直接通过浏览器 Drive 网页端，或用自己账号配置本机 `rclone` 后运行 `labmon colab drive --local` 双向传数据集、取产物：
     ```bash
-    # 成员本机将本地结果/数据集上传到自己被共享的目录（无需 Colab VM）
+    # 方式 A（已添加快捷方式到个人盘根目录）
     labmon colab drive push-out --local --pool-root labmon_pool --user bob \
       --base-dir ./local_exp --dst-remote labmon_pool/users/bob/projects/exp2/input
-    # 成员本机拉回已完成的实验产物
     labmon colab drive pull --local --pool-root labmon_pool --user bob \
       --src labmon_pool/users/bob/projects/exp2/runs/run1 --dst ./downloaded_run1
+
+    # 方式 B（直接通过共享文件夹 ID 访问）
+    labmon colab drive pull --local --root-folder-id <共享目录ID> \
+      --src users/bob/projects/exp2/runs/run1 --dst ./downloaded_run1
     ```
-  - **成员 VM 内跑实验**：在池共享卡上跑实验时，供给侧主机在拉料、`.sync_token` 变动与收尾节点由池主本机实时换发短寿命 `access_token` 同步，**搭档在 VM 内零配置即可无缝同步**。
+  - **成员 VM 内跑实验（与后续池供给侧衔接）**：`labmon/colab_drive.py` 已提供 `sync_remote_pull` / `sync_remote_push_ckpt` / `sync_remote_push_out` 同步钩子契约；待共享池供给侧 `labmon colab host`（`#1170`/`#1171`）合入接线后，池内热卡将在拉料、`.sync_token` 变动与收尾节点由池主本机自动换发短寿命 `access_token` 同步，搭档在 VM 内零配置无缝运行。
 
 ## 附录 A：本机定时自动刷新 CU 摘要（须经用户同意）
 

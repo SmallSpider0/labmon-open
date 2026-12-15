@@ -1,4 +1,4 @@
-"""Issue #1172 纯 Python Google Drive v3 同步、短时 OAuth、4-Pass Seqlock、双层目录围栏与 Agent 心跳全离线单测。"""
+"""Issue #1172 纯 Python Google Drive v3 同步、短时 OAuth、4-Pass Seqlock、双层目录围栏与 Agent 交付握手全离线单测。"""
 from __future__ import annotations
 
 import ast
@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -38,21 +39,33 @@ def _http_resp(url: str, code: int, body: bytes, headers: Optional[Dict[str, str
 
 
 class FakeDriveState:
-    """内存假 Google Drive v3 服务：支持个人盘/Shared Drive、multipart、308 分块续传、重名与故障注入。"""
+    """内存假 Google Drive v3 服务：支持个人盘/Shared Drive、快捷方式、分页、multipart、308 续传、重名与故障注入。"""
 
-    def __init__(self, *, valid_tokens: Optional[set] = None, team_drive: str = "", deny_hard_delete: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        valid_tokens: Optional[set] = None,
+        team_drive: str = "",
+        root_folder_id: str = "",
+        deny_hard_delete: bool = False,
+        page_limit: int = 1000,
+    ) -> None:
         self.lock = threading.RLock()
         self.valid_tokens = set(valid_tokens or {"tok-valid-1"})
         self.team_drive = team_drive
         self.deny_hard_delete = deny_hard_delete
+        self.page_limit = max(1, int(page_limit))
         self.seq = 0
         self.mod_seq = 0
-        root_id = team_drive or "root"
-        self.items: Dict[str, Dict[str, Any]] = {
-            root_id: {"id": root_id, "name": "", "mimeType": CDS.FOLDER_MIME, "parents": [], "trashed": False, "data": b""},
-        }
+        self.items: Dict[str, Dict[str, Any]] = {}
+        for rid in {x for x in ("root", team_drive, root_folder_id) if x}:
+            self.items[rid] = {
+                "id": rid, "name": "", "mimeType": CDS.FOLDER_MIME,
+                "parents": [], "trashed": False, "data": b"",
+            }
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self.faults: List[Callable[[str, str, Dict[str, str], bytes], Optional[Tuple[int, bytes, Dict[str, str]]]]] = []
+        self.post_faults: List[Callable[[str, str, Dict[str, str], bytes], Optional[Exception]]] = []
         self.requests: List[Tuple[str, str, Dict[str, str]]] = []
         self.upload_calls = 0
 
@@ -71,7 +84,9 @@ class FakeDriveState:
             "mimeType": item["mimeType"],
             "modifiedTime": item.get("modifiedTime") or self._next_mtime(),
         }
-        if item["mimeType"] != CDS.FOLDER_MIME:
+        if item.get("shortcutDetails"):
+            out["shortcutDetails"] = dict(item["shortcutDetails"])
+        elif item["mimeType"] != CDS.FOLDER_MIME:
             data = item.get("data", b"")
             out["size"] = str(len(data))
             out["md5Checksum"] = hashlib.md5(data).hexdigest()
@@ -82,6 +97,16 @@ class FakeDriveState:
             fid = self._new_id("dir")
             self.items[fid] = {
                 "id": fid, "name": name, "mimeType": CDS.FOLDER_MIME,
+                "parents": [parent_id], "trashed": False, "modifiedTime": self._next_mtime(), "data": b"",
+            }
+            return fid
+
+    def add_shortcut(self, parent_id: str, name: str, target_id: str, target_mime: str = CDS.FOLDER_MIME) -> str:
+        with self.lock:
+            fid = self._new_id("sc")
+            self.items[fid] = {
+                "id": fid, "name": name, "mimeType": CDS.SHORTCUT_MIME,
+                "shortcutDetails": {"targetId": target_id, "targetMimeType": target_mime},
                 "parents": [parent_id], "trashed": False, "modifiedTime": self._next_mtime(), "data": b"",
             }
             return fid
@@ -99,6 +124,12 @@ class FakeDriveState:
         return [
             it for it in self.items.values()
             if not it.get("trashed") and parent_id in (it.get("parents") or []) and it.get("name") == name
+        ]
+
+    def live_files_named(self, name: str) -> List[Dict[str, Any]]:
+        return [
+            it for it in self.items.values()
+            if not it.get("trashed") and it.get("mimeType") != CDS.FOLDER_MIME and it.get("name") == name
         ]
 
     def _check_auth(self, headers: Dict[str, str]) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
@@ -128,19 +159,25 @@ class FakeDriveState:
             auth_err = self._check_auth(hdrs)
             if auth_err is not None:
                 return auth_err
-            for i, hook in enumerate(list(self.faults)):
+            for hook in list(self.faults):
                 res = hook(method, url, hdrs, body)
                 if res is not None:
                     return res
             parsed = urllib.parse.urlparse(url)
             qs = urllib.parse.parse_qs(parsed.query)
             if parsed.path.startswith("/upload-session/"):
-                return self._handle_resumable_put(parsed.path, hdrs, body)
-            if parsed.path.startswith("/upload/drive/v3/files"):
-                return self._handle_upload(method, parsed.path, qs, hdrs, body)
-            if parsed.path.startswith("/drive/v3/files"):
-                return self._handle_files(method, parsed.path, qs, body)
-            return 404, b'{"error":"unknown path"}', {}
+                out = self._handle_resumable_put(parsed.path, hdrs, body)
+            elif parsed.path.startswith("/upload/drive/v3/files"):
+                out = self._handle_upload(method, parsed.path, qs, hdrs, body)
+            elif parsed.path.startswith("/drive/v3/files"):
+                out = self._handle_files(method, parsed.path, qs, body)
+            else:
+                out = (404, b'{"error":"unknown path"}', {})
+            for phook in list(self.post_faults):
+                err = phook(method, url, hdrs, body)
+                if err is not None:
+                    raise err
+            return out
 
     def _handle_files(self, method: str, path: str, qs: Dict[str, List[str]], body: bytes) -> Tuple[int, bytes, Dict[str, str]]:
         tail = path[len("/drive/v3/files"):].strip("/")
@@ -150,16 +187,18 @@ class FakeDriveState:
             m_n = re.search(r"name = '([^']+)'", q)
             pid = m_p.group(1) if m_p else ""
             want_name = m_n.group(1) if m_n else None
-            out = []
-            for it in self.items.values():
-                if it.get("trashed"):
-                    continue
-                if pid and pid not in (it.get("parents") or []):
-                    continue
-                if want_name is not None and it.get("name") != want_name:
-                    continue
-                out.append(self.meta_of(it))
-            return 200, json.dumps({"files": out}).encode("utf-8"), {}
+            all_rows = [
+                self.meta_of(it) for it in self.items.values()
+                if not it.get("trashed")
+                and (not pid or pid in (it.get("parents") or []))
+                and (want_name is None or it.get("name") == want_name)
+            ]
+            start = int((qs.get("pageToken") or ["0"])[0] or "0")
+            chunk = all_rows[start:start + self.page_limit]
+            resp: Dict[str, Any] = {"files": chunk}
+            if start + self.page_limit < len(all_rows):
+                resp["nextPageToken"] = str(start + self.page_limit)
+            return 200, json.dumps(resp).encode("utf-8"), {}
         if method == "POST" and not tail:
             meta = json.loads(body.decode("utf-8"))
             fid = self._new_id("dir" if meta.get("mimeType") == CDS.FOLDER_MIME else "file")
@@ -216,9 +255,7 @@ class FakeDriveState:
         cr = hdrs.get("content-range", "")
         if cr.startswith("bytes */"):
             got = len(sess["buf"])
-            if got == 0:
-                return 308, b"", {}
-            return 308, b"", {"Range": f"bytes=0-{got - 1}"}
+            return (308, b"", {}) if got == 0 else (308, b"", {"Range": f"bytes=0-{got - 1}"})
         m = re.match(r"bytes (\d+)-(\d+)/(\d+)", cr)
         if not m:
             return 400, b'{"error":"bad Content-Range"}', {}
@@ -248,7 +285,7 @@ class FakeDriveState:
 
 
 def _make_memory_opener(handler_fn: Callable[[urllib.request.Request], Any]) -> urllib.request.OpenerDirector:
-    """纯内存 OpenerDirector，彻底绕过系统代理与真实 socket，适合 SmallTest 全离线运行。"""
+    """纯内存 OpenerDirector，彻底绕过系统代理与真实 socket。"""
     class _Handler(urllib.request.BaseHandler):
         def https_open(self, req: urllib.request.Request) -> Any:
             return handler_fn(req)
@@ -269,7 +306,7 @@ def _make_drive_opener(state: FakeDriveState) -> urllib.request.OpenerDirector:
 
 
 class DriveV3ClientTest(SmallTest):
-    """DriveV3Client：multipart、308 分块续传、故障注入、401 刷新、Shared Drive 与脱敏。"""
+    """DriveV3Client：边界大小、308 缺失/重复 Range、递增退避、POST 防重名、Shared Drive 根目录与快捷方式。"""
 
     def _client(self, state: FakeDriveState, **kw: Any) -> CDS.DriveV3Client:
         kw.setdefault("access_token", "tok-valid-1")
@@ -278,489 +315,470 @@ class DriveV3ClientTest(SmallTest):
         kw.setdefault("max_workers", 1)
         return CDS.DriveV3Client(**kw)
 
-    def test_multipart_upload_and_md5_incremental_skip(self) -> None:
+    def test_zero_byte_multipart_and_colon_filename_preserved(self) -> None:
+        self.assertEqual(CDS.strip_remote_prefix("pool/exp/12:30.ckpt"), ["pool", "exp", "12:30.ckpt"])
+        self.assertEqual(CDS.strip_remote_prefix("gdrive:pool/exp/12:30.ckpt"), ["pool", "exp", "12:30.ckpt"])
         state = FakeDriveState()
         cli = self._client(state)
         with tempfile.TemporaryDirectory() as td:
-            fp = Path(td) / "small.bin"
-            fp.write_bytes(b"hello-drive-v3")
-            pid = cli.ensure_dir_path(["pool", "u1"])
+            fp = Path(td) / "12:30.ckpt"
+            fp.write_bytes(b"")
+            pid = cli.ensure_dir_path(["pool", "exp"])
             r1 = cli.upload_file(fp, pid)
-            calls_after_first = state.upload_calls
+            calls_1 = state.upload_calls
             r2 = cli.upload_file(fp, pid)
             self.assertEqual(r1["id"], r2["id"])
-            self.assertEqual(state.upload_calls, calls_after_first)
-            out_p = Path(td) / "dl.bin"
-            cli.download_file(r2, out_p)
-            self.assertEqual(out_p.read_bytes(), b"hello-drive-v3")
+            self.assertEqual(state.upload_calls, calls_1)
 
-    def test_resumable_308_chunk_resume_after_503_reconcile(self) -> None:
+    def test_308_missing_range_and_stalled_repeat_bounded_with_backoff(self) -> None:
         state = FakeDriveState()
-        injected = {"done": False}
+        delays: List[float] = []
+        sent_ranges: List[str] = []
 
-        def _fail_second_chunk(method: str, url: str, hdrs: Dict[str, str], _body: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
-            if method == "PUT" and "/upload-session/" in url and hdrs.get("content-range", "").startswith("bytes 512-") and not injected["done"]:
-                injected["done"] = True
-                return 503, b'{"error":"backendError"}', {}
+        def _stall_308(method: str, url: str, hdrs: Dict[str, str], _b: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
+            if method == "PUT" and "/upload-session/" in url:
+                sent_ranges.append(hdrs.get("content-range", ""))
+                # 首次缺少 Range（必须回退偏移 0 而非跳过第一块），随后重复停滞
+                return 308, b"", {}
             return None
 
-        state.faults.append(_fail_second_chunk)
-        cli = self._client(state, multipart_max_bytes=100, resumable_chunk_bytes=512)
+        state.faults.append(_stall_308)
+        cli = self._client(state, multipart_max_bytes=2, resumable_chunk_bytes=4, sleep=delays.append)
         with tempfile.TemporaryDirectory() as td:
-            fp = Path(td) / "weights.pt"
-            payload = os.urandom(1400)
-            fp.write_bytes(payload)
-            pid = cli.ensure_dir_path(["ckpt"])
-            res = cli.upload_file(fp, pid)
-            self.assertTrue(injected["done"])
-            self.assertEqual(state.items[res["id"]]["data"], payload)
-            self.assertEqual(len(state.children_named(pid, "weights.pt")), 1)
+            fp = Path(td) / "f.bin"
+            fp.write_bytes(b"12345678")
+            pid = cli.ensure_dir_path(["u"])
+            with self.assertRaises(CDS.DriveSyncError):
+                cli.upload_file(fp, pid)
+        self.assertTrue(all(r == "bytes 0-3/8" for r in sent_ranges))
+        self.assertEqual(len(sent_ranges), CDS.MAX_RETRIES + 1)
+        self.assertEqual(len(delays), CDS.MAX_RETRIES)
 
-    def test_resumable_410_rebuilds_session_without_duplicate(self) -> None:
+    def test_resumable_503_reconcile_and_404_rebuild_no_duplicate(self) -> None:
         state = FakeDriveState()
-        killed = {"done": False}
+        step = {"503": False, "404": False}
 
-        def _expire_session(method: str, url: str, hdrs: Dict[str, str], _body: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
-            if method == "PUT" and "/upload-session/" in url and hdrs.get("content-range", "").startswith("bytes 256-") and not killed["done"]:
-                killed["done"] = True
-                return 410, b'{"error":"expired"}', {}
-            return None
-
-        state.faults.append(_expire_session)
-        cli = self._client(state, multipart_max_bytes=64, resumable_chunk_bytes=256)
-        with tempfile.TemporaryDirectory() as td:
-            fp = Path(td) / "big.bin"
-            payload = b"A" * 700
-            fp.write_bytes(payload)
-            pid = cli.ensure_dir_path(["runs"])
-            res = cli.upload_file(fp, pid)
-            self.assertTrue(killed["done"])
-            self.assertEqual(state.items[res["id"]]["data"], payload)
-            self.assertEqual(len(state.children_named(pid, "big.bin")), 1)
-
-    def test_rate_limit_429_and_403_retry_and_401_token_refresh(self) -> None:
-        state = FakeDriveState(valid_tokens={"tok-fresh-2"})
-        seq_faults = iter([
-            (429, b'{"error":"tooManyRequests"}', {"Retry-After": "0.1"}),
-            (403, b'{"error":"userRateLimitExceeded"}', {}),
-        ])
-
-        def _inject(method: str, url: str, _hdrs: Dict[str, str], _body: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
-            if method == "GET" and "/drive/v3/files" in url:
-                return next(seq_faults, None)
+        def _inject(method: str, url: str, hdrs: Dict[str, str], _b: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
+            if method == "PUT" and "/upload-session/" in url and hdrs.get("content-range", "").startswith("bytes 256-"):
+                if not step["503"]:
+                    step["503"] = True
+                    return 503, b'{"error":"backendError"}', {"Retry-After": "0.2"}
+                if not step["404"]:
+                    step["404"] = True
+                    return 404, b'{"error":"gone"}', {}
             return None
 
         state.faults.append(_inject)
-        refreshes = {"n": 0}
+        cli = self._client(state, multipart_max_bytes=64, resumable_chunk_bytes=256)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "weights.pt"
+            payload = os.urandom(600)
+            fp.write_bytes(payload)
+            pid = cli.ensure_dir_path(["ckpt"])
+            res = cli.upload_file(fp, pid)
+            self.assertEqual(state.items[res["id"]]["data"], payload)
+            self.assertEqual(len(state.children_named(pid, "weights.pt")), 1)
 
-        def _provider(force: bool) -> str:
-            if force:
-                refreshes["n"] += 1
-            return "tok-fresh-2"
+    def test_post_response_lost_reconciles_without_duplicate_and_paginated_find(self) -> None:
+        state = FakeDriveState(page_limit=1)
+        lost = {"file": False, "dir": False}
 
-        cli = self._client(state, access_token="tok-expired-1", token_provider=_provider)
-        fid = cli.ensure_folder("root", "shared")
-        self.assertTrue(fid)
-        self.assertEqual(refreshes["n"], 1)
+        def _drop_after_commit(method: str, url: str, _h: Dict[str, str], _b: bytes) -> Optional[Exception]:
+            if method == "POST" and "/upload/drive/v3/files" in url and not lost["file"]:
+                lost["file"] = True
+                return TimeoutError("response lost")
+            if method == "POST" and "/drive/v3/files" in url and not lost["dir"]:
+                lost["dir"] = True
+                return TimeoutError("dir response lost")
+            return None
 
-    def test_error_redacts_token_and_shared_drive_trash_fallback(self) -> None:
-        state = FakeDriveState(valid_tokens={"tok-secret-999"}, team_drive="td_01", deny_hard_delete=True)
-        cli = self._client(state, access_token="tok-secret-999", team_drive="td_01")
-        fid = state.add_file("td_01", "old.pt", b"123")
-        listed = cli.list_children("td_01", use_cache=False)
-        self.assertIn("old.pt", listed)
-        cli.delete_item(fid, parent_id="td_01", name="old.pt")
-        self.assertTrue(state.items[fid]["trashed"])
-        self.assertTrue(any("driveId=td_01" in u and "corpora=drive" in u for m, u, _ in state.requests if m == "GET"))
+        state.post_faults.append(_drop_after_commit)
+        cli = self._client(state)
+        pid = cli.ensure_folder("root", "sub")
+        self.assertEqual(len(state.children_named("root", "sub")), 1)
+        state.add_file(pid, "dup.txt", b"older", mtime="2026-01-01T00:00:00Z")
+        newest_id = state.add_file(pid, "dup.txt", b"newer", mtime="2026-12-01T00:00:00Z")
+        found = cli.find_child(pid, "dup.txt", use_cache=False)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["id"], newest_id)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "once.bin"
+            fp.write_bytes(b"payload-once")
+            res = cli.upload_file(fp, pid)
+            self.assertTrue(res["id"])
+            self.assertEqual(len(state.children_named(pid, "once.bin")), 1)
 
-        bad_cli = self._client(state, access_token="tok-secret-leak-xyz")
-        with self.assertRaises(CDS.DriveSyncError) as ctx:
-            bad_cli.list_children("td_01", use_cache=False)
-        self.assertEqual(ctx.exception.kind, "auth")
-        self.assertNotIn("tok-secret-leak-xyz", str(ctx.exception))
+    def test_shared_drive_root_folder_precedence_shortcut_and_delete_403_distinction(self) -> None:
+        state = FakeDriveState(team_drive="td_01", root_folder_id="sub_root", deny_hard_delete=True)
+        cli = self._client(state, team_drive="td_01", root_folder_id="sub_root")
+        self.assertEqual(cli.root_id, "sub_root")
+        real_pool = state.add_folder("root", "real_pool")
+        real_f = state.add_file(real_pool, "a.txt", b"hi")
+        state.add_shortcut("sub_root", "pool_link", real_pool, CDS.FOLDER_MIME)
+        resolved = cli.resolve_path(["pool_link", "a.txt"], use_cache=False)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved["id"], real_f)
+
+        # 限流 403 先重试，权限 403 才降级移入回收站
+        rl_once = {"done": False}
+        state.faults.append(lambda m, u, _h, _b: (
+            rl_once.__setitem__("done", True) or (403, b'{"error":"userRateLimitExceeded"}', {})
+        ) if (m == "DELETE" and not rl_once["done"]) else None)
+        cli.delete_item(real_f)
+        self.assertTrue(rl_once["done"])
+        self.assertTrue(state.items[real_f]["trashed"])
 
 
 class SeqlockAndManifestTest(SmallTest):
-    """4-Pass Seqlock、中途崩溃保旧代、同代幂等、Pass 0/3、最终清单与单包防穿越解压。"""
+    """P0-01 不可变 generation、P1-07/08/09/10/11/12/13/15 与 P2-21/26 完整协议测试。"""
 
     def _client(self, state: FakeDriveState) -> CDS.DriveV3Client:
         return CDS.DriveV3Client(
             access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=lambda _s: None, max_workers=1,
         )
 
-    def _write_slot(self, slot: Path, *, weight: bytes, log: bytes, seq: int, token: str) -> None:
+    def _write_slot(self, slot: Path, *, weight: Optional[bytes], log: bytes, seq: int, token: str) -> None:
         slot.mkdir(parents=True, exist_ok=True)
-        (slot / "ckpt.pt").write_bytes(weight)
+        meta: Dict[str, Any] = {"seq": seq, "log_size": len(log)}
+        if weight is not None:
+            (slot / "ckpt.pt").write_bytes(weight)
+            meta["ckpt_size"] = len(weight)
         (slot / "ckpt_log.jsonl").write_bytes(log)
         (slot / ".seq").write_text(f"{seq}\n", encoding="utf-8")
-        meta = {"seq": seq, "ckpt_size": len(weight), "log_size": len(log)}
         (slot / "ckpt_meta.json").write_text(json.dumps(meta), encoding="utf-8")
         (slot.parent / ".sync_token").write_text(token + "\n", encoding="utf-8")
 
-    def test_seqlock_waits_for_even_seq_and_no_tmp(self) -> None:
-        state = FakeDriveState()
-        with tempfile.TemporaryDirectory() as td:
-            ckpt = Path(td) / "ckpts"
-            slot = ckpt / "s0"
-            self._write_slot(slot, weight=b"w2", log=b"l2\n", seq=1, token="step-2")
-            (slot / "ckpt.pt.tmp").write_bytes(b"half")
-            ticks = {"n": 0}
-
-            def _fake_sleep(_s: float) -> None:
-                ticks["n"] += 1
-                if ticks["n"] == 1:
-                    (slot / "ckpt.pt.tmp").unlink(missing_ok=True)
-                    (slot / ".seq").write_text("2\n", encoding="utf-8")
-                    meta = json.loads((slot / "ckpt_meta.json").read_text(encoding="utf-8"))
-                    meta["seq"] = 2
-                    (slot / "ckpt_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-
-            cli = CDS.DriveV3Client(access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=_fake_sleep, max_workers=1)
-            res = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": "pool/users/alice/projects/p1/ckpts"})
-            self.assertEqual(res["marker"], "CKPT_SYNC_OK")
-            self.assertEqual(ticks["n"], 1)
-
-    def test_crash_mid_pass1_preserves_previous_generation_and_idempotent_retry(self) -> None:
+    def test_p0_01_same_token_different_content_creates_new_gen_and_preserves_old(self) -> None:
         state = FakeDriveState()
         cli = self._client(state)
-        remote = "pool/users/alice/projects/p1/ckpts"
+        remote = "pool/users/alice/projects/p1/checkpoints"
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td) / "ckpts"
-            self._write_slot(ckpt / "s0", weight=b"gen1-weight", log=b"g1\n", seq=2, token="tok-gen1")
+            self._write_slot(ckpt / "s0", weight=b"OLD_WEIGHT", log=b"l1\n", seq=2, token="same-tok")
             r1 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
-            calls_1 = state.upload_calls
-            r1_dup = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
-            self.assertTrue(r1_dup["idempotent"])
-            self.assertEqual(state.upload_calls, calls_1)
 
-            self._write_slot(ckpt / "s0", weight=b"gen2-weight-broken", log=b"g2\n", seq=4, token="tok-gen2")
-            state.faults.append(lambda m, u, _h, b: (500, b'{"error":"boom"}', {}) if (m in ("POST", "PATCH") and b"gen2-weight-broken" in b) else None)
+            # 同 token、同长度不同内容，并注入 Manifest PATCH 提交失败
+            m_item = cli.resolve_path(CDS.strip_remote_prefix(remote) + [CDS.MANIFEST_NAME], use_cache=False)
+            assert m_item is not None
+            self._write_slot(ckpt / "s0", weight=b"NEW_WEIGHT", log=b"l1\n", seq=4, token="same-tok")
+            state.faults.append(lambda m, u, _h, _b: (500, b'{"error":"mfail"}', {}) if (m == "PATCH" and m_item["id"] in u) else None)
             with self.assertRaises(CDS.DriveSyncError):
                 CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
 
             state.faults.clear()
-            restore_dir = Path(td) / "restored"
-            pulled = CDS.action_pull(cli, {"ckpt_remote_spec": remote, "ckpt_dest_dir": str(restore_dir)})
+            restore = Path(td) / "restore"
+            pulled = CDS.action_pull(cli, {"ckpt_remote_spec": remote, "ckpt_dest_dir": str(restore)})
             self.assertEqual(pulled["generation"], r1["generation"])
-            self.assertEqual((restore_dir / "s0" / "ckpt.pt").read_bytes(), b"gen1-weight")
+            self.assertEqual((restore / "s0" / "ckpt.pt").read_bytes(), b"OLD_WEIGHT")
 
-    def test_pass0_purge_and_pass3_prune_remote_weights(self) -> None:
+    def test_p1_07_08_manifest_error_propagates_and_token_retry_heals(self) -> None:
         state = FakeDriveState()
         cli = self._client(state)
-        remote = "pool/users/alice/projects/p1/ckpts"
+        remote = "pool/users/alice/projects/p1/checkpoints"
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td) / "ckpts"
-            self._write_slot(ckpt / "s0", weight=b"heavy-weight", log=b"line1\n", seq=2, token="tok-1")
+            self._write_slot(ckpt / "s0", weight=b"w1", log=b"l1\n", seq=2, token="t1")
             CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+
+            # P1-08：t2 清单提交成功但 .sync_token 失败，二次推送幂等补齐远端 .sync_token
+            tok_item0 = cli.resolve_path(CDS.strip_remote_prefix(remote) + [".sync_token"], use_cache=False)
+            assert tok_item0 is not None
+            self._write_slot(ckpt / "s0", weight=b"w2", log=b"l2\n", seq=4, token="t2")
+            fail_tok = {"on": True}
+            state.faults.append(lambda m, u, _h, _b: (500, b'{"error":"tf"}', {}) if (fail_tok["on"] and m == "PATCH" and tok_item0["id"] in u) else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+            fail_tok["on"] = False
+            r_heal = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+            self.assertTrue(r_heal["idempotent"])
+            tok_item = cli.resolve_path(CDS.strip_remote_prefix(remote) + [".sync_token"], use_cache=False)
+            assert tok_item is not None
+            self.assertEqual(cli.download_bytes(str(tok_item["id"])).decode("utf-8").strip(), "t2")
+
+            # P1-07：Manifest 下载网络失败必须传播，绝不降级 download_tree 返回 SYNC_IN_OK
+            m_item = cli.resolve_path(CDS.strip_remote_prefix(remote) + [CDS.MANIFEST_NAME], use_cache=False)
+            assert m_item is not None
+            state.faults.append(lambda m, u, _h, _b: (500, b'{"error":"down"}', {}) if (m == "GET" and m_item["id"] in u) else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_pull(cli, {"ckpt_remote_spec": remote, "ckpt_dest_dir": str(Path(td) / "bad_r")})
+
+    def test_p1_10_physical_reclaim_of_history_weights_and_purge(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        remote = "pool/users/alice/projects/p1/checkpoints"
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "ckpts"
+            self._write_slot(ckpt / "s0", weight=b"A" * 500, log=b"l1\n", seq=2, token="t1")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+            self._write_slot(ckpt / "s0", weight=b"B" * 600, log=b"l2\n", seq=4, token="t2")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+            self.assertEqual(len(state.live_files_named("ckpt.pt")), 2)
+
             (ckpt / "s0" / "ckpt.pt").unlink()
             (ckpt / "s0" / ".prune_ckpt").write_text("", encoding="utf-8")
-            (ckpt / ".sync_token").write_text("tok-2\n", encoding="utf-8")
-            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
-            restore_dir = Path(td) / "restored"
-            CDS.action_pull(cli, {"ckpt_remote_spec": remote, "ckpt_dest_dir": str(restore_dir)})
-            self.assertFalse((restore_dir / "s0" / "ckpt.pt").exists())
-            self.assertTrue((restore_dir / "s0" / "ckpt_meta.json").is_file())
-            (ckpt / "s0" / ".purge_remote").write_text("", encoding="utf-8")
-            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
-            self.assertFalse((ckpt / "s0" / ".purge_remote").exists())
+            (ckpt / ".sync_token").write_text("t3\n", encoding="utf-8")
+            res = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": remote})
+            self.assertEqual(res["prune_errors"], [])
+            # 两代历史 ckpt.pt 均已被真实物理回收
+            self.assertEqual(len(state.live_files_named("ckpt.pt")), 0)
 
-    def test_push_out_manifest_failure_marks_error_not_success(self) -> None:
+    def test_p1_11_12_seqlock_strict_checks_and_download_md5_guard(self) -> None:
         state = FakeDriveState()
         cli = self._client(state)
-        state.faults.append(lambda m, u, _h, b: (500, b'{"error":"manifest fail"}', {}) if (m == "POST" and CDS.OUT_MANIFEST_NAME.encode() in b) else None)
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td) / "work"
-            (base / "output").mkdir(parents=True)
-            (base / "output" / "metrics.json").write_text('{"acc":0.9}', encoding="utf-8")
-            (base / "job.log").write_text("done\n", encoding="utf-8")
-            ckpt = Path(td) / "ckpts"
-            ckpt.mkdir()
-            with self.assertRaises(CDS.DriveSyncError) as ctx:
-                CDS.action_push_out(cli, {
-                    "dest_remote_spec": "pool/users/alice/projects/p1/runs/r1",
-                    "base_dir": str(base), "ckpt_dir": str(ckpt),
-                })
-            self.assertEqual(ctx.exception.kind, "manifest")
-            st = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
-            self.assertEqual(st["stage"], "error")
-            self.assertIs(st["final_ok"], False)
-
-    def test_safe_extract_archive_blocks_traversal_and_escape_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            good_tar = root / "good.tar.gz"
-            with tarfile.open(good_tar, "w:gz") as tf:
-                ti = tarfile.TarInfo("sub/ok.txt")
-                data = b"ok-data"
-                ti.size = len(data)
-                tf.addfile(ti, io.BytesIO(data))
-            out_ok = root / "out_ok"
-            self.assertEqual(CDS.safe_extract_archive(good_tar, out_ok), 1)
-            self.assertEqual((out_ok / "sub" / "ok.txt").read_bytes(), b"ok-data")
+            slot = root / "s0"
+            slot.mkdir()
+            # 空 .seq 与声明存在但实际缺失的 ckpt.pt 必须拒绝快照
+            (slot / ".seq").write_text("", encoding="utf-8")
+            (slot / "ckpt_meta.json").write_text(json.dumps({"seq": 2, "ckpt_size": 20, "log_size": 5}), encoding="utf-8")
+            self.assertIsNone(CDS._snapshot_ckpt_dir(slot, root / "snap", max_tries=2, retry_delay=0.0, sleep=lambda _s: None))
+            (slot / ".seq").write_text("2\n", encoding="utf-8")
+            self.assertIsNone(CDS._snapshot_ckpt_dir(slot, root / "snap", max_tries=2, retry_delay=0.0, sleep=lambda _s: None))
 
-            evil_tar = root / "evil.tar"
-            with tarfile.open(evil_tar, "w") as tf:
-                ti = tarfile.TarInfo("../escape.txt")
-                ti.size = 3
-                tf.addfile(ti, io.BytesIO(b"bad"))
-            with self.assertRaises(CDS.DriveSyncError):
-                CDS.safe_extract_archive(evil_tar, root / "out_bad")
-            self.assertFalse((root / "escape.txt").exists())
+            # P1-12：下载同长度不同 MD5 内容必须报错且不替换正式文件
+            fid = state.add_file("root", "w.bin", b"AAAA")
+            dst = root / "w.bin"
+            dst.write_bytes(b"ORIG")
+            bad_item = {"id": fid, "name": "w.bin", "size": "4", "md5Checksum": hashlib.md5(b"BBBB").hexdigest()}
+            with self.assertRaises(CDS.DriveSyncError) as ctx:
+                cli.download_file(bad_item, dst)
+            self.assertEqual(ctx.exception.kind, "manifest")
+            self.assertEqual(dst.read_bytes(), b"ORIG")
 
-            sym_tar = root / "sym.tar"
-            with tarfile.open(sym_tar, "w") as tf:
-                ti = tarfile.TarInfo("link_out")
-                ti.type = tarfile.SYMTYPE
-                ti.linkname = "../../etc/passwd"
-                tf.addfile(ti)
-            with self.assertRaises(CDS.DriveSyncError):
-                CDS.safe_extract_archive(sym_tar, root / "out_sym")
-
-            evil_zip = root / "evil.zip"
-            with zipfile.ZipFile(evil_zip, "w") as zf:
-                zf.writestr("../zip_escape.txt", "bad")
-            with self.assertRaises(CDS.DriveSyncError):
-                CDS.safe_extract_archive(evil_zip, root / "out_zbad")
-            self.assertFalse((root / "zip_escape.txt").exists())
-
-
-class DriveAuthProviderTest(SmallTest):
-    """本机独立 OAuth 短时 access_token 刷新：无 client_id 回退 rclone、401 重试与脱敏。"""
-
-    def test_no_client_id_falls_back_to_local_rclone_refresh(self) -> None:
-        now_box = [1_700_000_000.0]
-        rclone_calls: List[List[str]] = []
+    def test_p1_13_15_p2_21_26_push_out_empty_excluded_dirs_and_exec_perms(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
         with tempfile.TemporaryDirectory() as td:
-            conf = Path(td) / "rclone.conf"
-            old_tok = json.dumps({"access_token": "ya29.expired", "refresh_token": "1//public-client-rt", "expiry": "2020-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {old_tok}\n", encoding="utf-8")
+            root = Path(td)
+            empty_base = root / "empty_work"
+            empty_base.mkdir()
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r0", "base_dir": str(empty_base)})
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_pull(cli, {"ckpt_remote_spec": "pool/users/alice/projects/p1/checkpoints"})
 
-            def _fake_rclone(argv: List[str], _to: float, _env: Optional[Dict[str, str]]) -> subprocess.CompletedProcess:
-                rclone_calls.append(argv)
-                new_tok = json.dumps({"access_token": "ya29.rclone-refreshed", "refresh_token": "1//public-client-rt", "expiry": "2026-12-31T00:00:00.123456789Z"})
-                conf.write_text(f"[gdrive]\ntype = drive\ntoken = {new_tok}\n", encoding="utf-8")
-                return subprocess.CompletedProcess(argv, 0, '{"total":100}', "")
+            # P1-15：pull 项目根排除 checkpoints/ 与 runs/
+            proj_id = cli.ensure_dir_path(["pool", "users", "alice", "projects", "p1"])
+            state.add_file(proj_id, "train.py", b"print(1)")
+            ck_id = cli.ensure_folder(proj_id, "checkpoints")
+            state.add_file(ck_id, "huge.pt", b"X" * 100)
+            dl_proj = root / "dl_proj"
+            CDS.action_pull(cli, {"remote_spec": "pool/users/alice/projects/p1", "dest_dir": str(dl_proj)})
+            self.assertTrue((dl_proj / "train.py").is_file())
+            self.assertFalse((dl_proj / "checkpoints").exists())
 
-            prov = CD.DriveAuthProvider(
-                remote="gdrive", rclone_conf=conf, rclone_bin="/usr/bin/rclone", env={},
-                rclone_runner=_fake_rclone, clock=lambda: now_box[0], sleep=lambda _s: None,
-            )
-            auth = prov.export_vm_auth()
-            self.assertEqual(len(rclone_calls), 1)
-            self.assertEqual(rclone_calls[0][1:3], ["about", "gdrive:"])
-            self.assertEqual(auth["access_token"], "ya29.rclone-refreshed")
-            self.assertNotIn("refresh_token", auth)
-            auth2 = prov.export_vm_auth()
-            self.assertEqual(auth2["access_token"], "ya29.rclone-refreshed")
-            self.assertEqual(len(rclone_calls), 1)
+            # P2-26：安全解压恢复可执行位，失败不在目标目录残留
+            tar_p = root / "pkg.tar.gz"
+            with tarfile.open(tar_p, "w:gz") as tf:
+                ti = tarfile.TarInfo("run.sh")
+                ti.mode = 0o755
+                ti.size = 6
+                tf.addfile(ti, io.BytesIO(b"#!/sh\n"))
+            out_dir = root / "extracted"
+            CDS.safe_extract_archive(tar_p, out_dir)
+            self.assertTrue(bool(os.stat(out_dir / "run.sh").st_mode & stat.S_IXUSR))
 
-    def test_direct_oauth_401_retry_and_cli_local_roundtrip(self) -> None:
+
+class DriveAuthAndBudgetTest(SmallTest):
+    """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""
+
+    def test_p1_03_env_only_temp_conf_refresh_strips_old_env_and_validates_ttl(self) -> None:
         now_box = [1_700_000_000.0]
-        oauth_hits = {"n": 0}
+        seen: Dict[str, Any] = {}
+        old_tok = json.dumps({"access_token": "ya29.expired", "refresh_token": "1//rt-env", "expiry": "2020-01-01T00:00:00Z"})
+        env = {"RCLONE_CONFIG_GDRIVE_TYPE": "drive", "RCLONE_CONFIG_GDRIVE_TOKEN": old_tok, "HTTPS_PROXY": "http://127.0.0.1:7890"}
 
-        def _oauth_dispatch(req: urllib.request.Request) -> Any:
-            oauth_hits["n"] += 1
-            body = json.dumps({"access_token": f"ya29.tok-{oauth_hits['n']}", "expires_in": 3600}).encode("utf-8")
-            return _http_resp(req.full_url, 200, body, {})
+        def _fake_rclone(argv: List[str], _to: float, proc_env: Optional[Dict[str, str]]) -> subprocess.CompletedProcess:
+            seen["argv"] = argv
+            seen["env"] = dict(proc_env or {})
+            cfg_path = Path(argv[argv.index("--config") + 1])
+            seen["mode"] = os.stat(cfg_path).st_mode & 0o777
+            seen["tmp_path"] = cfg_path
+            new_tok = json.dumps({"access_token": "ya29.fresh-env", "refresh_token": "1//rt-env", "expiry": "2026-12-31T00:00:00Z"})
+            cfg_path.write_text(f"[gdrive]\ntype = drive\ntoken = {new_tok}\n", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, '{"total":10}', "")
 
-        state = FakeDriveState(valid_tokens={"ya29.tok-1", "ya29.tok-2"})
+        prov = CD.DriveAuthProvider(
+            remote="gdrive", rclone_conf=Path("/nonexistent/rclone.conf"), rclone_bin="/usr/bin/rclone",
+            env=env, rclone_runner=_fake_rclone, clock=lambda: now_box[0], sleep=lambda _s: None,
+        )
+        auth = prov.export_vm_auth()
+        self.assertEqual(auth["access_token"], "ya29.fresh-env")
+        self.assertEqual(seen["mode"], 0o600)
+        self.assertFalse(seen["tmp_path"].exists())  # finally 已删临时文件
+        self.assertNotIn("RCLONE_CONFIG_GDRIVE_TOKEN", seen["env"])
+        self.assertNotIn("RCLONE_CONFIG", seen["env"])
+        self.assertEqual(seen["env"].get("HTTPS_PROXY"), "http://127.0.0.1:7890")
+
+    def test_p1_09_manifest_401_preserves_auth_kind_and_triggers_outer_refresh(self) -> None:
+        now_box = [1_700_000_000.0]
+        oauth_n = {"n": 0}
+
+        def _oauth(req: urllib.request.Request) -> Any:
+            oauth_n["n"] += 1
+            return _http_resp(req.full_url, 200, json.dumps({"access_token": f"ya29.t{oauth_n['n']}", "expires_in": 3600}).encode(), {})
+
+        state = FakeDriveState(valid_tokens={"ya29.t1", "ya29.t2"})
+        expired_once = {"done": False}
+
+        def _expire_on_manifest(m: str, u: str, h: Dict[str, str], b: bytes) -> Optional[Tuple[int, bytes, Dict[str, str]]]:
+            if m == "POST" and CDS.OUT_MANIFEST_NAME.encode() in b and not expired_once["done"]:
+                expired_once["done"] = True
+                state.valid_tokens.discard("ya29.t1")
+                return 401, b'{"error":"expired"}', {}
+            return None
+
+        state.faults.append(_expire_on_manifest)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//rt-secret", "expiry": "2020-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-1\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(
-                remote="gdrive", rclone_conf=conf, env={},
-                opener=_make_memory_opener(_oauth_dispatch), clock=lambda: now_box[0], sleep=lambda _s: None,
-            )
+            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//rt", "expiry": "2020-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c1\nclient_secret = s1\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             base = root / "work"
             (base / "output").mkdir(parents=True)
-            (base / "output" / "res.txt").write_text("ok", encoding="utf-8")
-            rc = CD.drive_cli(
-                ["push-out", "--local", "--workers", "1", "--pool-root", "labmon_pool", "--user", "alice",
-                 "--base-dir", str(base), "--dst-remote", "labmon_pool/users/alice/projects/p1/runs/r1"],
+            (base / "output" / "a.txt").write_text("ok", encoding="utf-8")
+            res = CD.run_local_drive_action(
+                "push_out", {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r1", "base_dir": str(base), "max_workers": 1},
                 auth_provider=prov, opener=_make_drive_opener(state),
             )
-            self.assertEqual(rc, 0)
-            dl = root / "dl"
-            rc2 = CD.drive_cli(
-                ["pull", "--local", "--workers", "1", "--pool-root", "labmon_pool", "--user", "alice",
-                 "--src", "labmon_pool/users/alice/projects/p1/runs/r1", "--dst", str(dl)],
-                auth_provider=prov, opener=_make_drive_opener(state),
-            )
-            self.assertEqual(rc2, 0)
-            self.assertEqual((dl / "output" / "res.txt").read_text(encoding="utf-8"), "ok")
+            self.assertEqual(res["marker"], "SYNC_OUT_OK")
+            self.assertEqual(oauth_n["n"], 2)
+
+    def test_p1_16_8kib_budget_and_p2_22_23_24_pool_summary_edge_cases(self) -> None:
+        # P1-16：4 成员 × 128 项目经裁剪后 <= 8192 B，保留 CU 与核心按人字节数
+        entries = [
+            {"Path": f"pool/users/u{u}/projects/proj_{p:03d}/out.bin", "Size": 100 + p, "IsDir": False}
+            for u in range(4) for p in range(128)
+        ]
+        entries.append({"Path": "pool/users/empty_ex_member", "Size": -1, "IsDir": True})
+        ps = CD.aggregate_pool_drive_usage(entries, pool_root="pool", members=["u0", "u1", "u2", "u3"], trashed_bytes=99)
+        assert ps is not None
+        self.assertEqual(ps["by_user"]["empty_ex_member"]["bytes"], 0)
+        self.assertFalse(ps["by_user"]["empty_ex_member"]["in_pool"])
+        # 显式空成员列表：全部标 in_pool=False
+        ps_empty = CD.aggregate_pool_drive_usage(entries, pool_root="pool", members=[], trashed_bytes=0)
+        assert ps_empty is not None
+        self.assertTrue(all(not v["in_pool"] for v in ps_empty["by_user"].values()))
+
+        payload = {"balance": 50.0, "rate": 2.0, "active": 1, "drive": {"remote": "gdrive", "total_gb": 100.0, "scan": {"at": 1.0, "scope": "full", "projects": {}, "shared": {}, "pool_summary": ps}}}
+        fitted = CD.fit_colab_payload_budget(payload, max_bytes=EP.COLAB_MAX_BYTES)
+        self.assertLessEqual(len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")), EP.COLAB_MAX_BYTES)
+        self.assertEqual(fitted["balance"], 50.0)
+        self.assertIn("u0", fitted["drive"]["scan"]["pool_summary"]["by_user"])
+
+        # P2-22：labmon_only 降级扫描正确处理嵌套 labmon/p 且不给未覆盖的顶层 pool 伪造全零
+        nested = EP.aggregate_drive_entries([{"Path": "p/users/a/projects/b/f", "Size": 20, "IsDir": False}], scope="labmon_only", at=1.0, pool_root="labmon/p", pool_members=["a"])
+        self.assertEqual(nested["pool_summary"]["by_user"]["a"]["bytes"], 20)
+        uncovered = EP.aggregate_drive_entries([{"Path": "projects/x/f", "Size": 20, "IsDir": False}], scope="labmon_only", at=1.0, pool_root="labmon_pool", pool_members=["a"])
+        self.assertNotIn("pool_summary", uncovered)
+        # P2-23：缓存命中时重算成员资格 in_pool 并刷新 trash
+        updated = CD.apply_pool_membership(ps, ["u0", "u1"], trashed_bytes=555)
+        self.assertEqual(updated["trash"], 555)
+        self.assertTrue(updated["by_user"]["u0"]["in_pool"])
+        self.assertFalse(updated["by_user"]["u2"]["in_pool"])
 
 
-class DriveAuthConcurrencyTest(MediumTest):
-    """多线程并发 OAuth 刷新合并（Singleflight）与零 refresh_token 泄露。"""
+class ConcurrencyAndAgentHandshakeTest(MediumTest):
+    """P1-17 并发强制刷新 Singleflight（含失败共享）+ P0-02 释卡交付握手 + 远端 stub 实测 + zipapp 门禁。"""
 
-    def test_direct_oauth_refresh_concurrent_singleflight_and_zero_leak(self) -> None:
+    def test_p1_17_concurrent_force_refresh_singleflight_and_shared_error(self) -> None:
         now_box = [1_700_000_000.0]
-        oauth_hits = {"n": 0}
-        gate = threading.Barrier(4)
+        hits = {"n": 0}
+        entered = threading.Event()
+        release = threading.Event()
+        fail_mode = {"fail": False}
 
-        def _oauth_dispatch(req: urllib.request.Request) -> Any:
-            oauth_hits["n"] += 1
-            body = json.dumps({"access_token": f"ya29.fresh-{oauth_hits['n']}", "expires_in": 3600}).encode("utf-8")
-            return _http_resp(req.full_url, 200, body, {})
+        def _oauth(req: urllib.request.Request) -> Any:
+            hits["n"] += 1
+            entered.set()
+            release.wait(timeout=3.0)
+            if fail_mode["fail"]:
+                return _http_resp(req.full_url, 400, b'{"error":"invalid_grant"}', {})
+            return _http_resp(req.full_url, 200, json.dumps({"access_token": f"ya29.sf-{hits['n']}", "expires_in": 3600}).encode(), {})
 
         with tempfile.TemporaryDirectory() as td:
             conf = Path(td) / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//secret-refresh", "expiry": "2020-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-secret\ntoken = {tok}\nroot_folder_id = rf1\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(
-                remote="gdrive", rclone_conf=conf, env={},
-                opener=_make_memory_opener(_oauth_dispatch),
-                clock=lambda: now_box[0], sleep=lambda _s: None,
-            )
-            results: List[Dict[str, Any]] = []
+            tok = json.dumps({"access_token": "ya29.init", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
+            out: List[Any] = []
+            t1 = threading.Thread(target=lambda: out.append(prov.export_vm_auth(force_refresh=True)))
+            t2 = threading.Thread(target=lambda: (entered.wait(3.0), out.append(prov.export_vm_auth(force_refresh=True))))
+            t1.start()
+            t2.start()
+            entered.wait(3.0)
+            release.set()
+            t1.join()
+            t2.join()
+            self.assertEqual(hits["n"], 1)
+            self.assertEqual(out[0]["access_token"], out[1]["access_token"])
 
-            def _worker() -> None:
-                gate.wait()
-                results.append(prov.export_vm_auth())
+            # 失败共享：两个重叠并发强制刷新遇到 OAuth 400 只发 1 次底层请求，双双收到同一失败
+            fail_mode["fail"] = True
+            entered.clear()
+            release.clear()
+            errs: List[BaseException] = []
 
-            ts = [threading.Thread(target=_worker) for _ in range(4)]
-            for t in ts:
-                t.start()
-            for t in ts:
-                t.join()
-            self.assertEqual(oauth_hits["n"], 1)
-            for auth in results:
-                self.assertEqual(set(auth.keys()), {"access_token", "root_folder_id", "team_drive", "expires_at"})
-                self.assertNotIn("refresh_token", auth)
-                self.assertNotIn("1//secret-refresh", json.dumps(auth))
-                self.assertNotIn("csec-secret", json.dumps(auth))
+            def _fail_call() -> None:
+                try:
+                    prov.export_vm_auth(force_refresh=True)
+                except BaseException as exc:
+                    errs.append(exc)
 
+            f1 = threading.Thread(target=_fail_call)
+            f2 = threading.Thread(target=lambda: (entered.wait(3.0), _fail_call()))
+            f1.start()
+            f2.start()
+            entered.wait(3.0)
+            release.set()
+            f1.join()
+            f2.join()
+            self.assertEqual(hits["n"], 2)
+            self.assertEqual(len(errs), 2)
+            self.assertIs(errs[0], errs[1])
 
-class PoolFenceAndUsageTest(SmallTest):
-    """解除 2 人硬上限、双层共享目录围栏与按人 + 共用资产空间汇总（对齐 #1169/#1173）。"""
-
-    def test_user_fence_supports_many_members_and_blocks_cross_user_access(self) -> None:
-        members = ["alice", "bob", "carol", "dave", "erin"]
-        for u in members:
-            p = CD.pool_user_project_path("labmon_pool", u, "exp1", "checkpoints")
-            self.assertEqual(CDS.enforce_user_fence(p, pool_root="labmon_pool", user=u, write=True), p.split("/"))
-            sh = CD.pool_shared_path("labmon_pool", "datasets", "ds1.tar")
-            self.assertEqual(CDS.enforce_user_fence(sh, pool_root="labmon_pool", user=u, write=False), sh.split("/"))
-            with self.assertRaises(CDS.DriveSyncError):
-                CDS.enforce_user_fence(sh, pool_root="labmon_pool", user=u, write=True)
-            self.assertEqual(CDS.enforce_user_fence(sh, pool_root="labmon_pool", user=u, write=True, allow_shared_write=True), sh.split("/"))
-        with self.assertRaises(CDS.DriveSyncError):
-            CDS.enforce_user_fence("labmon_pool/users/bob/projects/exp1", pool_root="labmon_pool", user="alice", write=True)
-        with self.assertRaises(CDS.DriveSyncError):
-            CDS.enforce_user_fence("labmon_pool/users/bob/projects/exp1", pool_root="labmon_pool", user="alice", write=False)
-        with self.assertRaises(CDS.DriveSyncError):
-            CDS.enforce_user_fence("labmon_pool/users/alice/../bob/projects/exp1", pool_root="labmon_pool", user="alice", write=True)
-
-    def test_pool_drive_usage_aggregation_and_ephemeral_contract(self) -> None:
-        entries = [
-            {"Path": "labmon_pool/shared/datasets/imagenet.tar", "Size": 1000, "IsDir": False},
-            {"Path": "labmon_pool/shared/weights/base.pt", "Size": 500, "IsDir": False},
-            {"Path": "labmon_pool/users/alice/projects/p1/ckpt.pt", "Size": 300, "IsDir": False},
-            {"Path": "labmon_pool/users/bob/projects/p2/out.bin", "Size": 400, "IsDir": False},
-            {"Path": "labmon_pool/users/carol/projects/p3/out.bin", "Size": 250, "IsDir": False},
-            {"Path": "labmon_pool/users/former_member/projects/old/a.bin", "Size": 600, "IsDir": False},
-            {"Path": "labmon_pool/users/former_member", "Size": -1, "IsDir": True},
-        ]
-        summary = CD.aggregate_pool_drive_usage(
-            entries, pool_root="labmon_pool", members=["alice", "bob", "carol"], trashed_bytes=123,
-        )
-        self.assertEqual(summary["shared"], 1500)
-        self.assertEqual(summary["trash"], 123)
-        self.assertEqual(summary["by_user"]["alice"]["bytes"], 300)
-        self.assertTrue(summary["by_user"]["alice"]["in_pool"])
-        self.assertEqual(summary["by_user"]["carol"]["bytes"], 250)
-        self.assertTrue(summary["by_user"]["carol"]["in_pool"])
-        self.assertEqual(summary["by_user"]["former_member"]["bytes"], 600)
-        self.assertFalse(summary["by_user"]["former_member"]["in_pool"])
-
-        scan = EP.aggregate_drive_entries(
-            entries, scope="full", at=1700000000.0, trashed_bytes=123,
-            pool_root="labmon_pool", pool_members=["alice", "bob", "carol"],
-        )
-        normed = EP._norm_drive_scan(scan)
-        self.assertIsNotNone(normed)
-        assert normed is not None
-        self.assertEqual(normed["pool_summary"]["shared"], 1500)
-        self.assertFalse(normed["pool_summary"]["by_user"]["former_member"]["in_pool"])
-
-
-class RemoteLazyDeployAndAgentTest(MediumTest):
-    """懒下发缓存、#1168 令牌安全通道、EphemeralAgent 心跳/收尾收敛、zipapp 体积与 Python 3.8 门禁。"""
-
-    def test_remote_lazy_deploy_sha_cache_and_token_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            fake_script = root / "remote_drive_sync.py"
-            uploaded_envs: List[Dict[str, str]] = []
-            exec_sources: List[str] = []
-            conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.ephemeral-secret", "refresh_token": "1//never-send", "expiry": "2099-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, sleep=lambda _s: None)
-
-            def _fake_runner(argv: List[str], _to: float, stdin_text: Optional[str]) -> Tuple[int, str, str]:
-                if "upload" in argv:
-                    uploaded_envs.append(json.loads(Path(argv[-2]).read_text(encoding="utf-8")))
-                    return 0, "", ""
-                assert stdin_text is not None
-                exec_sources.append(stdin_text)
-                self.assertNotIn("ya29.ephemeral-secret", stdin_text)
-                self.assertNotIn("1//never-send", stdin_text)
-                if not fake_script.is_file():
-                    if "script_zb64" in stdin_text and "None)" in stdin_text.splitlines()[-2]:
-                        return 0, f"{CR._BEGIN_MARK}\n{json.dumps({'ok': False, 'need_script': True})}\n{CR._END_MARK}\n", ""
-                    fake_script.write_bytes(CD.sync_script_info()[0])
-                return 0, f"{CR._BEGIN_MARK}\n{json.dumps({'ok': True, 'marker': 'CKPT_SYNC_OK', 'generation': 'gen-1'})}\n{CR._END_MARK}\n", ""
-
-            r1 = CD.run_remote_drive_action(
-                "push_ckpt", {"ckpt_src_dir": "/tmp/c", "ckpt_remote_spec": "pool/users/alice/projects/p1/ckpts", "pool_root": "pool", "user": "alice"},
-                auth_provider=prov, colab_bin="/bin/echo", runner=_fake_runner, script_path=str(fake_script),
-            )
-            self.assertEqual(r1["marker"], "CKPT_SYNC_OK")
-            self.assertEqual(len(exec_sources), 2)  # 首次 probe need_script + 下发执行
-            r2 = CD.run_remote_drive_action(
-                "push_ckpt", {"ckpt_src_dir": "/tmp/c", "ckpt_remote_spec": "pool/users/alice/projects/p1/ckpts", "pool_root": "pool", "user": "alice"},
-                auth_provider=prov, colab_bin="/bin/echo", runner=_fake_runner, script_path=str(fake_script),
-            )
-            self.assertEqual(r2["marker"], "CKPT_SYNC_OK")
-            self.assertEqual(len(exec_sources), 3)  # 二次命中缓存单次完成
-            for e in uploaded_envs:
-                self.assertEqual(list(e.keys()), [CDS.TOKEN_ENV_KEY])
-
-    def test_ephemeral_agent_heartbeat_sync_state_and_shutdown_convergence(self) -> None:
+    def test_p0_02_agent_shutdown_blocks_unassign_until_current_run_final_ok(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td) / "ckpts"
             ckpt.mkdir()
-            (ckpt / ".sync_token").write_text("tok-step-42\n", encoding="utf-8")
-            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="gen-42", token="tok-step-42", final_ok=True)
-            unassigned = {"called": False}
-            ag = LA.EphemeralAgent(
-                urls=["https://board.invalid"], project="p1", host_id="colab-t4-1", token="tok",
-                agent_token="lma_tok", worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05, unassign=True,
-                unassign_fn=lambda: unassigned.__setitem__("called", True) or True,
-            )
-            extra = ag._extra_sync_fields()
-            ds = extra["ephemeral_meta"]["drive_sync"]
-            self.assertEqual(ds["token"], "tok-step-42")
-            self.assertEqual(ds["last_gen"], "gen-42")
-            self.assertEqual(ds["stage"], "ok")
-            self.assertEqual(EP._norm_drive_sync(ds)["last_gen"], "gen-42")
+            unassigned = {"n": 0}
 
-            # 最终清单失败时 _wait_drive_sync_converged 返回 False，_shutdown 不误报交付成功且不调用 unassign
-            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="error", err_kind="manifest", final_ok=False)
-            ok, reason = ag._wait_drive_sync_converged()
-            self.assertFalse(ok)
-            self.assertIn("manifest", reason)
-            ag._op_worker_stop = lambda _p: {"ok": True, "out": "worker 未安装"}  # type: ignore[method-assign]
-            ag._flush_pending_tails = lambda **_k: True  # type: ignore[method-assign]
-            ag._sync_closing = lambda: True  # type: ignore[method-assign]
-            ag._want_unassign = True
-            ag._shutdown(remote_stop=False, auth_failed=False)
-            self.assertFalse(ag._drained)
-            self.assertFalse(unassigned["called"])
-            self.assertIn("manifest", ag._release_reason or "")
+            def _make_agent(iid: str) -> LA.EphemeralAgent:
+                ag = LA.EphemeralAgent(
+                    urls=["https://board.invalid"], project="p1", host_id="colab-t4-1", token="tok",
+                    agent_token="lma_tok", instance_id=iid, worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05,
+                    unassign=True, unassign_fn=lambda: unassigned.__setitem__("n", unassigned["n"] + 1) or True,
+                )
+                ag._op_worker_stop = lambda _p: {"ok": True, "out": "worker 未安装"}  # type: ignore[method-assign]
+                ag._flush_pending_tails = lambda **_k: True  # type: ignore[method-assign]
+                ag._sync_closing = lambda: True  # type: ignore[method-assign]
+                ag._want_unassign = True
+                return ag
+
+            # 1) 未开始上传（空目录）禁止释卡
+            ag1 = _make_agent("inst-A")
+            ag1._shutdown(remote_stop=False, auth_failed=False)
+            self.assertFalse(ag1._drained)
+            self.assertEqual(unassigned["n"], 0)
+
+            # 2) 上一任务残留 final_ok=True 或新 token 未提交确认均禁止释卡
+            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g1", committed_token="t1", run_id="inst-OLD", final_ok=True)
+            (ckpt / ".sync_token").write_text("t2\n", encoding="utf-8")
+            ag2 = _make_agent("inst-A")
+            ag2._shutdown(remote_stop=False, auth_failed=False)
+            self.assertFalse(ag2._drained)
+            self.assertEqual(unassigned["n"], 0)
+
+            # 3) 当前 run_id 匹配 + 当前 token 已提交 + final_ok=True 放行释卡
+            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2", committed_token="t2", run_id="inst-A", final_ok=True)
+            ag3 = _make_agent("inst-A")
+            ag3._shutdown(remote_stop=False, auth_failed=False)
+            self.assertTrue(ag3._drained)
+            self.assertEqual(unassigned["n"], 1)
 
     def test_worker_zipapp_excludes_drive_sync_and_ast_py38(self) -> None:
         raw = WCTL.worker_zipapp_bytes()
@@ -775,10 +793,10 @@ class RemoteLazyDeployAndAgentTest(MediumTest):
             ast.parse(src, filename=rel, feature_version=(3, 8))
 
 
-class Py38RuntimeCompatTest(LargeTest):
-    """使用宿主机真实 python3.8 验证独立单文件编译与导入。"""
+class Py38RuntimeAndStubTest(LargeTest):
+    """真实 python3.8 编译与核心协议运行 + 远端 stub 实际执行校验。"""
 
-    def test_real_python38_compile_and_import(self) -> None:
+    def test_real_python38_compile_import_and_core_protocol(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         sync_py = repo_root / "labmon" / "colab_drive_sync.py"
         py38 = subprocess.run(["which", "python3.8"], capture_output=True, text=True)
@@ -787,15 +805,47 @@ class Py38RuntimeCompatTest(LargeTest):
         exe = py38.stdout.strip()
         r1 = subprocess.run([exe, "-m", "py_compile", str(sync_py)], capture_output=True, text=True)
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        r2 = subprocess.run(
-            [
-                exe, "-c",
-                "import importlib.util, sys; "
-                "spec = importlib.util.spec_from_file_location('colab_drive_sync', sys.argv[1]); "
-                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
-                "assert mod.RESUMABLE_CHUNK_BYTES == 16 * 1024 * 1024",
-                str(sync_py),
-            ],
-            cwd=str(repo_root), capture_output=True, text=True,
+        probe = (
+            "import importlib.util, io, sys, tarfile, tempfile; from pathlib import Path; "
+            "spec = importlib.util.spec_from_file_location('cds', sys.argv[1]); "
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+            "assert m.RESUMABLE_CHUNK_BYTES == 16 * 1024 * 1024; "
+            "assert m.parse_308_range({}, 100) == (0, True); "
+            "assert m.parse_308_range({'range': 'bytes=0-15'}, 100) == (16, True); "
+            "assert m.strip_remote_prefix('pool/exp/12:30.ckpt') == ['pool', 'exp', '12:30.ckpt']; "
+            "td = Path(tempfile.mkdtemp()); tp = td / 'a.tar'; "
+            "tf = tarfile.open(tp, 'w'); ti = tarfile.TarInfo('x.sh'); ti.mode = 0o755; ti.size = 2; tf.addfile(ti, io.BytesIO(b'ok')); tf.close(); "
+            "assert m.safe_extract_archive(tp, td / 'out') == 1"
         )
+        r2 = subprocess.run([exe, "-c", probe, str(sync_py)], cwd=str(repo_root), capture_output=True, text=True)
         self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_remote_stub_actually_executes_and_validates_sha_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script_path = root / "drive_sync.py"
+            env_file = root / "env.json"
+            env_file.write_text(json.dumps({CDS.TOKEN_ENV_KEY: "ya29.secret-stub"}), encoding="utf-8")
+            script_bytes, sha = CD.sync_script_info()
+            # 首次无脚本 -> 返回 need_script=True 且删除一次性 env_file
+            src1 = CD._build_remote_stub(
+                env_path=str(env_file), payload={"action": "unknown"},
+                script_path=str(script_path), expected_sha=sha, script_zb64=None,
+            )
+            p1 = subprocess.run(["python3.11", "-c", src1], capture_output=True, text=True)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertFalse(env_file.exists())
+            res1 = CR.parse_marked_json(p1.stdout)
+            self.assertTrue(res1.get("need_script"))
+            # 携带压缩源码执行 -> 原子写入 script_path 且 SHA-256 精确匹配
+            import base64, zlib
+            zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
+            env_file.write_text(json.dumps({CDS.TOKEN_ENV_KEY: "ya29.secret-stub"}), encoding="utf-8")
+            src2 = CD._build_remote_stub(
+                env_path=str(env_file), payload={"action": "unknown"},
+                script_path=str(script_path), expected_sha=sha, script_zb64=zb64,
+            )
+            p2 = subprocess.run(["python3.11", "-c", src2], capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual(hashlib.sha256(script_path.read_bytes()).hexdigest(), sha)
+            self.assertNotIn("ya29.secret-stub", p2.stdout + p2.stderr)

@@ -490,12 +490,12 @@ html { scroll-behavior: smooth; }
     <ul>
       <li><b>不用在网页「接入主机」里添加</b>：Colab 实例每次都是临时分配的，直接在实验会话里告诉 AI 用 Colab 跑即可，看板会在实例启动后自动显示。</li>
       <li><b>不占组内份额、仅本人可见</b>：Colab 属于你的个人付费算力，不计入课题组公平份额；CU 余额、Google Drive 空间与在线实例只有你自己看得到，看板绝不保存你的 Google 登录凭据，也不会替你抢卡。</li>
-      <li><b>同步余额与防空烧</b>：在终端运行 <code>labmon colab sync</code> 即可同步 CU 余额与 Drive 空间；空转太久或快满 24 小时前看板会自动提醒，也可在「我的 Colab」一键停止实例止损。</li>
+      <li><b>同步余额、断点与防空烧</b>：在终端运行 <code>labmon colab sync</code> 同步 CU 余额与 Drive 空间，断点与产物走本机 <code>labmon colab drive</code>（长期授权不离开本机）；空转太久或快满 24 小时前看板自动提醒，启用断点同步时确认最终产物落盘后再释放实例。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 启动个人云端 GPU；第 2 步训练脱离 notebook 运行并上报状态与进度；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步任务跑完自动释放实例防空烧 CU，产物保留在 Google Drive">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 启动个人云端 GPU；第 2 步训练脱离 notebook 运行并上报状态与进度，断点与产物同步到 Google Drive；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步确认断点与最终产物落盘后再释放实例防空烧 CU">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -516,7 +516,7 @@ html { scroll-behavior: smooth; }
         <text class="t" x="274" y="48">云端 GPU 跑实验</text>
         <text class="s" x="246" y="74">按个人 CU 计费</text>
         <text class="s" x="246" y="96">自动保活并上报进度</text>
-        <text class="s" x="246" y="118">产物存 Google Drive</text>
+        <text class="s" x="246" y="118">断点与产物同步 Drive</text>
 
         <path class="edge-r" d="M420,81 H448" marker-end="url(#acr)"/>
 
@@ -533,8 +533,8 @@ html { scroll-behavior: smooth; }
         <rect class="node" x="678" y="20" width="168" height="122" rx="8"/>
         <circle cx="702" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="698" y="48">4</text>
-        <text class="t" x="720" y="48">跑完自动释放</text>
-        <text class="s" x="692" y="74">正常结束自动关机</text>
+        <text class="t" x="720" y="48">确认同步再释放</text>
+        <text class="s" x="692" y="74">产物与断点确认落盘</text>
         <text class="s" x="692" y="96">避免实例空转烧 CU</text>
         <text class="s" x="692" y="118">不占组内公平份额</text>
 

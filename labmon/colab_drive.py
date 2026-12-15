@@ -3,11 +3,13 @@
 职责边界：
 - 本模块仅在本机（或共享池供给侧主机）运行，绝不打进 worker_zipapp，也绝不在看板服务端持久化 Google OAuth 凭据；
 - `refresh_token`、`client_secret` 永不离开本机：`DriveAuthProvider` 复用 `~/.config/labmon/rclone-gdrive.env`
-  与 `rclone.conf`，按真实过期时间在内存刷新短寿命 `access_token`（并发刷新合并、401 刷新重试、无自配 `client_id`
-  时回退本机 `rclone about` 刷新），只通过 `#1168` 一次性环境文件安全通道向 VM 传递短寿命 `access_token`；
+  与 `rclone.conf`，按真实过期时间在内存刷新短寿命 `access_token`（真 Singleflight 合并普通与强制刷新并共享失败、
+  无自配 `client_id` 时写入权限 `0600` 临时 `rclone.conf` 并剔除 `RCLONE_CONFIG_<REMOTE>_*` 执行 `rclone --config` 刷新、
+  严格校验真实到期时间与最小剩余寿命、`finally` 立即删除临时文件）；
 - 按需懒下发独立单文件 `labmon/colab_drive_sync.py` 至远端 `/tmp/labmon/drive_sync.py` 并按 SHA-256 校验缓存；
 - 维护池双层目录规范（`<pool_root>/shared/{datasets,weights,envs}/` 与 `<pool_root>/users/<user>/projects/<proj>/`），
-  支持任意多位互信成员（无人数硬上限），并提供沿用现有 Drive 列表的按人 + 共用资产空间汇总（对齐 #1169/#1173）。
+  支持任意多位互信成员（无人数硬上限）、支持成员侧 `--root-folder-id` 与快捷方式映射，提供按人 + 共用资产空间汇总及
+  8 KiB 请求体预算裁剪（绝不连带阻断 CU 同步，对齐 #1169/#1173）。
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -48,7 +51,6 @@ POOL_USERS_MAX = 256
 POOL_PROJECTS_PER_USER_MAX = 128
 
 _T = TypeVar("_T")
-_RCLONE_ENV_PREFIX_RE = re.compile(r"^RCLONE_CONFIG_([A-Z0-9_]+)_([A-Z0-9_]+)$")
 _FRAC_SEC_RE = re.compile(r"(\.\d{6})\d+")
 _RCLONE_TYPE_KEY_RE = re.compile(r"^RCLONE_CONFIG_([A-Z0-9_]+)_TYPE$")
 
@@ -57,6 +59,16 @@ RcloneRunner = Callable[[List[str], float, Optional[Dict[str, str]]], subprocess
 
 class DriveAuthError(RuntimeError):
     """本机 Google Drive OAuth 凭据或刷新失败。"""
+
+
+class _InflightRefresh:
+    """单次在途刷新状态，供并发普通刷新与强制刷新共享结果与异常（真 Singleflight）。"""
+
+    def __init__(self, base_gen: int) -> None:
+        self.base_gen = base_gen
+        self.done = threading.Event()
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[BaseException] = None
 
 
 def parse_iso_expiry(raw: str) -> Optional[float]:
@@ -101,14 +113,32 @@ def _read_rclone_conf_sections(conf_path: Path) -> Dict[str, Dict[str, str]]:
     return out
 
 
+def _remote_env_prefix(remote: str) -> str:
+    norm = re.sub(r"[^A-Za-z0-9_]", "_", remote).upper()
+    return f"RCLONE_CONFIG_{norm}_"
+
+
 def _env_remote_overrides(remote: str, env: Dict[str, str]) -> Dict[str, str]:
     """按 rclone 约定提取 `RCLONE_CONFIG_<UPPER_REMOTE>_<KEY>`（连字符转下划线）。"""
-    norm = re.sub(r"[^A-Za-z0-9_]", "_", remote).upper()
-    prefix = f"RCLONE_CONFIG_{norm}_"
+    prefix = _remote_env_prefix(remote)
     out: Dict[str, str] = {}
     for k, v in env.items():
         if k.startswith(prefix) and len(k) > len(prefix):
             out[k[len(prefix):].lower()] = v
+    return out
+
+
+def env_drive_remotes(env: Dict[str, str]) -> List[str]:
+    """唯一实现：从环境变量字典提取 `RCLONE_CONFIG_<NAME>_TYPE=drive` 远端名（ephemeral 与 colab_drive 共用）。"""
+    out: List[str] = []
+    seen: set = set()
+    for k, v in sorted(env.items()):
+        m = _RCLONE_TYPE_KEY_RE.fullmatch(k)
+        if m and str(v).strip().lower() == "drive":
+            n = m.group(1).lower()
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
     return out
 
 
@@ -118,24 +148,21 @@ def discover_drive_remotes(
     rclone_conf: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """纯本地发现配置中的 Google Drive 远端名（零网络请求、绝不外泄凭据）。"""
+    """纯本地发现配置中的 Google Drive 远端名（零网络请求、复用 env_drive_remotes）。"""
     proc_env = EP._rclone_subprocess_env(env_path) if env is None else dict(env)
     conf_p = rclone_conf if rclone_conf is not None else default_rclone_conf(proc_env)
     out: List[str] = []
-    seen = set()
+    seen: set = set()
     for name, sec in _read_rclone_conf_sections(conf_p).items():
         if (sec.get("type") or "").strip().lower() == "drive":
             low = name.lower()
             if low not in seen:
                 seen.add(low)
                 out.append(name)
-    for k, v in sorted(proc_env.items()):
-        m = _RCLONE_TYPE_KEY_RE.fullmatch(k)
-        if m and str(v).strip().lower() == "drive":
-            name = m.group(1).lower()
-            if name not in seen:
-                seen.add(name)
-                out.append(name)
+    for name in env_drive_remotes(proc_env):
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
     return out
 
 
@@ -160,10 +187,12 @@ class DriveAuthProvider:
 
     特性：
     - 复用 `~/.config/labmon/rclone-gdrive.env` 与 `rclone.conf`；
-    - 按真实到期时间缓存复用，到期前或遇到 401 按需刷新；
-    - 并发刷新合并（Singleflight），避免多线程同时刷 OAuth 端点；
-    - 有自配 `client_id` + `client_secret` + `refresh_token` 时直接请求 Google OAuth2 token 端点；
-    - 无自配 `client_id` 时自动回退调用本机 `rclone about <remote>:` 刷新并重读短寿命 `access_token`。
+    - 按真实到期时间与 min_ttl_s 校验复用，绝不伪造有效期，绝不返回过期令牌；
+    - 真 Singleflight：普通刷新与并发强制刷新均共享同一在途刷新结果与失败；
+    - 有自配 `client_id` + `client_secret` + `refresh_token` 时直刷 Google OAuth2 token 端点；
+    - 无自配 `client_id`（含纯 env-only `rclone-gdrive.env`）时创建 `0600` 临时 `rclone.conf`，
+      从子进程 env 剔除 `RCLONE_CONFIG_<REMOTE>_*` 与 `RCLONE_CONFIG` 后调用 `rclone --config <tmp> about <remote>:`，
+      读回被 rclone 原位回写的新 token 并校验真实 expiry，finally 立即 unlink 临时文件。
     """
 
     def __init__(
@@ -174,6 +203,7 @@ class DriveAuthProvider:
         rclone_conf: Optional[Path] = None,
         rclone_bin: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
+        root_folder_id: Optional[str] = None,
         min_ttl_s: float = DEFAULT_MIN_TTL_S,
         oauth_timeout_s: float = DEFAULT_OAUTH_TIMEOUT_S,
         opener: Optional[urllib.request.OpenerDirector] = None,
@@ -186,6 +216,7 @@ class DriveAuthProvider:
         self.rclone_conf = rclone_conf
         self.rclone_bin = rclone_bin
         self._explicit_env = dict(env) if env is not None else None
+        self._override_root_folder_id = (root_folder_id or "").strip()
         self.min_ttl_s = max(0.0, float(min_ttl_s))
         self.oauth_timeout_s = max(1.0, float(oauth_timeout_s))
         self._opener = opener
@@ -196,6 +227,7 @@ class DriveAuthProvider:
         self._lock = threading.Lock()
         self._cached: Optional[Dict[str, Any]] = None
         self._gen = 0
+        self._inflight: Optional[_InflightRefresh] = None
         self._secrets: List[str] = []
 
     def _proc_env(self) -> Dict[str, str]:
@@ -234,13 +266,16 @@ class DriveAuthProvider:
         return remote, sec
 
     def _note_secrets(self, *vals: str) -> None:
-        for v in vals:
-            s = (v or "").strip()
-            if s and len(s) >= 6 and s not in self._secrets:
-                self._secrets.append(s)
+        with self._lock:
+            for v in vals:
+                s = (v or "").strip()
+                if s and len(s) >= 6 and s not in self._secrets:
+                    self._secrets.append(s)
 
     def redact(self, text: str) -> str:
-        return CDS.redact_secrets(text, self._secrets)
+        with self._lock:
+            secs = tuple(self._secrets)
+        return CDS.redact_secrets(text, secs)
 
     def _parse_token_fields(self, sec: Dict[str, str]) -> Tuple[str, str, Optional[float]]:
         raw_tok = sec.get("token") or ""
@@ -265,9 +300,7 @@ class DriveAuthProvider:
         client_secret: str,
         refresh_token: str,
         proc_env: Dict[str, str],
-    ) -> Optional[Tuple[str, float]]:
-        if not (client_id and client_secret and refresh_token):
-            return None
+    ) -> Tuple[str, float]:
         opener = self._opener or _oauth_opener_for_env(proc_env)
         body = urllib.parse.urlencode({
             "client_id": client_id,
@@ -287,11 +320,11 @@ class DriveAuthProvider:
                 with opener.open(req, timeout=self.oauth_timeout_s) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 tok = str(data.get("access_token") or "").strip()
-                if tok:
+                exp_in_raw = data.get("expires_in")
+                if tok and isinstance(exp_in_raw, (int, float)) and not isinstance(exp_in_raw, bool) and exp_in_raw > 0:
                     self._note_secrets(tok)
-                    exp_in_raw = data.get("expires_in")
-                    exp_in = float(exp_in_raw) if isinstance(exp_in_raw, (int, float)) and exp_in_raw > 0 else 3600.0
-                    return tok, self._clock() + exp_in
+                    return tok, self._clock() + float(exp_in_raw)
+                raise DriveAuthError("OAuth 响应缺少合法 access_token 或 expires_in")
             except urllib.error.HTTPError as exc:
                 code = int(exc.code)
                 try:
@@ -308,34 +341,91 @@ class DriveAuthProvider:
                     raise DriveAuthError(self.redact(f"OAuth 刷新失败（{last_err}）")) from None
                 if attempt < 2:
                     self._sleep(1.0 * (attempt + 1))
+            except DriveAuthError:
+                raise
             except Exception as exc:
                 last_err = str(exc)
                 if attempt < 2:
                     self._sleep(1.0 * (attempt + 1))
         raise DriveAuthError(self.redact(f"OAuth 直刷短寿命令牌失败：{last_err or '未知错误'}"))
 
-    def _refresh_via_local_rclone(self, remote: str, proc_env: Dict[str, str]) -> Optional[Tuple[str, float]]:
-        """无自配 client_id 时回退调用本机 rclone 刷新内置 OAuth 短寿命令牌并重读配置。"""
+    def _refresh_via_temp_rclone_conf(
+        self,
+        remote: str,
+        sec: Dict[str, str],
+        proc_env: Dict[str, str],
+        *,
+        force_expire: bool,
+    ) -> Tuple[str, float]:
+        """无自配 client_id 时写入权限 0600 临时 rclone.conf 并剔除旧环境变量后调 rclone 刷新。
+
+        - 同时彻底解决 env-only `rclone-gdrive.env` 不被 rclone 写回、以及环境变量旧值覆盖配置文件的问题；
+        - 强制刷新时将临时文件中的 expiry 置为过去时刻，强制 rclone 立即向 Google 换发新短寿命令牌；
+        - 严格校验回写后的真实 expiry，绝不伪造有效期；finally 无条件删除临时文件。
+        """
         exe = self.rclone_bin or shutil.which("rclone")
         if not exe:
-            return None
-        run_env = dict(proc_env)
-        if self.rclone_conf is not None:
-            run_env["RCLONE_CONFIG"] = str(self.rclone_conf)
-        try:
-            proc = self._rclone_runner([exe, "about", f"{remote}:", "--json"], 45.0, run_env)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise DriveAuthError(self.redact(f"回退本机 rclone 刷新令牌失败：{exc}")) from None
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:240]
             raise DriveAuthError(
-                self.redact(f"回退本机 rclone 刷新令牌失败（退出码 {proc.returncode}）：{detail}；请在本机运行 `rclone config reconnect {remote}:`")
+                f"本机未安装 rclone 且远端 {remote}: 未配置自建 OAuth client_id/client_secret，无法刷新短寿命 access_token"
             )
-        _, sec2 = self._read_remote_section(run_env)
-        tok2, _, exp2 = self._parse_token_fields(sec2)
-        if not tok2:
-            return None
-        return tok2, (exp2 if exp2 is not None else self._clock() + 3000.0)
+        sec_to_write = dict(sec)
+        sec_to_write.setdefault("type", "drive")
+        if force_expire and sec_to_write.get("token"):
+            try:
+                tok_obj = json.loads(sec_to_write["token"])
+                if isinstance(tok_obj, dict):
+                    tok_obj = dict(tok_obj)
+                    tok_obj["expiry"] = "2000-01-01T00:00:00Z"
+                    sec_to_write["token"] = json.dumps(tok_obj, separators=(",", ":"))
+            except ValueError:
+                pass
+
+        cp = configparser.RawConfigParser()
+        cp.add_section(remote)
+        for k, v in sec_to_write.items():
+            cp.set(remote, str(k), str(v))
+
+        prefix = _remote_env_prefix(remote)
+        clean_env = {
+            k: v for k, v in proc_env.items()
+            if k != "RCLONE_CONFIG" and not k.startswith(prefix)
+        }
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".labmon_rc_", suffix=".conf")
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                cp.write(fh)
+            try:
+                proc = self._rclone_runner(
+                    [exe, "--config", tmp_path, "about", f"{remote}:", "--json"],
+                    45.0,
+                    clean_env,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise DriveAuthError(self.redact(f"回退本机 rclone 刷新令牌失败：{exc}")) from None
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:240]
+                raise DriveAuthError(
+                    self.redact(f"回退本机 rclone 刷新令牌失败（退出码 {proc.returncode}）：{detail}；请运行 `rclone config reconnect {remote}:`")
+                )
+            refreshed_sections = _read_rclone_conf_sections(Path(tmp_path))
+            refreshed_sec = refreshed_sections.get(remote) or next(
+                (v for k, v in refreshed_sections.items() if k.lower() == remote.lower()),
+                {},
+            )
+            tok2, _, exp2 = self._parse_token_fields(refreshed_sec)
+            if not tok2 or exp2 is None:
+                raise DriveAuthError(
+                    f"本机 rclone 执行完成但未回写合法的短寿命 access_token 或真实到期时间（远端 {remote}:），"
+                    f"请运行 `rclone config reconnect {remote}:`"
+                )
+            return tok2, exp2
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def _is_fresh(self, auth: Optional[Dict[str, Any]], now: float, min_ttl: float) -> bool:
         if not auth or not auth.get("access_token"):
@@ -343,78 +433,105 @@ class DriveAuthProvider:
         exp = auth.get("expires_at")
         return isinstance(exp, (int, float)) and (float(exp) - now) >= min_ttl
 
+    def _do_refresh(self, *, force_refresh: bool, need_ttl: float) -> Dict[str, Any]:
+        now = self._clock()
+        proc_env = self._proc_env()
+        remote, sec = self._read_remote_section(proc_env)
+        access_token, refresh_token, expiry_ts = self._parse_token_fields(sec)
+        root_folder_id = self._override_root_folder_id or (sec.get("root_folder_id") or "").strip()
+        team_drive = (sec.get("team_drive") or "").strip()
+
+        valid_disk = bool(access_token) and expiry_ts is not None and (expiry_ts - now) >= need_ttl
+        if not force_refresh and valid_disk:
+            assert expiry_ts is not None
+            fresh_tok, fresh_exp = access_token, expiry_ts
+        else:
+            client_id = (sec.get("client_id") or "").strip()
+            client_secret = (sec.get("client_secret") or "").strip()
+            if client_id and client_secret and refresh_token:
+                fresh_tok, fresh_exp = self._refresh_direct_oauth(
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    refresh_token=refresh_token,
+                    proc_env=proc_env,
+                )
+            else:
+                fresh_tok, fresh_exp = self._refresh_via_temp_rclone_conf(
+                    remote, sec, proc_env, force_expire=bool(force_refresh or (expiry_ts is not None and (expiry_ts - now) < need_ttl)),
+                )
+
+        # 返回前严格复验真实到期时间与最小剩余有效期，绝不向 VM 传过期或临期令牌
+        now_after = self._clock()
+        if not fresh_tok or (fresh_exp - now_after) < need_ttl:
+            rem = round(fresh_exp - now_after, 1)
+            raise DriveAuthError(
+                f"刷新后的 Google Drive access_token 剩余有效期不足（剩 {rem}s < 要求 {need_ttl:g}s），拒绝下发至 VM"
+            )
+        return {
+            "access_token": fresh_tok,
+            "root_folder_id": root_folder_id,
+            "team_drive": team_drive,
+            "expires_at": round(float(fresh_exp), 3),
+        }
+
     def export_vm_auth(
         self,
         *,
         force_refresh: bool = False,
         min_ttl_s: Optional[float] = None,
+        stale_token: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """获取可安全传给 VM 内存的短寿命凭据（严格白名单，绝不含 refresh_token / client_secret）。"""
+        """获取可安全传给 VM 内存的短寿命凭据（真 Singleflight + 严格白名单零 refresh_token/client_secret）。"""
         need_ttl = self.min_ttl_s if min_ttl_s is None else max(0.0, float(min_ttl_s))
-        now = self._clock()
-        with self._lock:
-            seen_gen = self._gen
-            if not force_refresh and self._is_fresh(self._cached, now, need_ttl):
-                assert self._cached is not None
-                return dict(self._cached)
-        with self._lock:
-            now = self._clock()
-            # 并发合并（Singleflight）：等待锁期间已有其他线程刷新成功，直接复用
-            if self._gen != seen_gen and self._is_fresh(self._cached, now, need_ttl):
-                assert self._cached is not None
-                return dict(self._cached)
-            if not force_refresh and self._is_fresh(self._cached, now, need_ttl):
-                assert self._cached is not None
-                return dict(self._cached)
-
-            proc_env = self._proc_env()
-            remote, sec = self._read_remote_section(proc_env)
-            access_token, refresh_token, expiry_ts = self._parse_token_fields(sec)
-            root_folder_id = (sec.get("root_folder_id") or "").strip()
-            team_drive = (sec.get("team_drive") or "").strip()
-
-            valid_disk = bool(access_token) and expiry_ts is not None and (expiry_ts - now) >= need_ttl
-            if not force_refresh and valid_disk:
-                assert expiry_ts is not None
-                fresh_tok, fresh_exp = access_token, expiry_ts
-            else:
-                client_id = (sec.get("client_id") or "").strip()
-                client_secret = (sec.get("client_secret") or "").strip()
-                refreshed: Optional[Tuple[str, float]] = None
-                if client_id and client_secret and refresh_token:
-                    refreshed = self._refresh_direct_oauth(
-                        client_id=client_id,
-                        client_secret=client_secret,
-                        refresh_token=refresh_token,
-                        proc_env=proc_env,
-                    )
+        while True:
+            with self._lock:
+                now = self._clock()
+                if self._cached is not None and self._is_fresh(self._cached, now, need_ttl):
+                    if not force_refresh:
+                        return dict(self._cached)
+                    if stale_token and self._cached.get("access_token") != stale_token:
+                        return dict(self._cached)
+                if self._inflight is not None:
+                    flight = self._inflight
+                    is_leader = False
                 else:
-                    refreshed = self._refresh_via_local_rclone(remote, proc_env)
-                if refreshed is None:
-                    if access_token and not force_refresh and (expiry_ts is None or expiry_ts > now):
-                        fresh_tok = access_token
-                        fresh_exp = expiry_ts if expiry_ts is not None else now + need_ttl
-                    else:
-                        raise DriveAuthError(
-                            f"无法获取有效 Google Drive 短寿命 access_token（远端 {remote}:），"
-                            f"请配置自建 OAuth client_id/client_secret 或在本机运行 `rclone config reconnect {remote}:`"
-                        )
-                else:
-                    fresh_tok, fresh_exp = refreshed
+                    flight = _InflightRefresh(self._gen)
+                    self._inflight = flight
+                    is_leader = True
 
-            vm_auth = {
-                "access_token": fresh_tok,
-                "root_folder_id": root_folder_id,
-                "team_drive": team_drive,
-                "expires_at": round(float(fresh_exp), 3),
-            }
-            self._cached = vm_auth
-            self._gen += 1
-            return dict(vm_auth)
+            if not is_leader:
+                flight.done.wait()
+                if flight.error is not None:
+                    raise flight.error
+                if flight.result is not None:
+                    return dict(flight.result)
+                continue
+
+            try:
+                vm_auth = self._do_refresh(force_refresh=force_refresh, need_ttl=need_ttl)
+                with self._lock:
+                    self._cached = vm_auth
+                    self._gen += 1
+                    flight.result = vm_auth
+                    self._inflight = None
+                    flight.done.set()
+                return dict(vm_auth)
+            except BaseException as exc:
+                with self._lock:
+                    flight.error = exc
+                    self._inflight = None
+                    flight.done.set()
+                raise
 
     def make_token_provider(self) -> CDS.TokenProvider:
+        last_tok = [""]
+
         def _provide(force_refresh: bool) -> str:
-            return str(self.export_vm_auth(force_refresh=force_refresh)["access_token"])
+            auth = self.export_vm_auth(force_refresh=force_refresh, stale_token=last_tok[0] if force_refresh else None)
+            tok = str(auth["access_token"])
+            last_tok[0] = tok
+            return tok
+
         return _provide
 
     def run_with_auth(self, fn: Callable[[Dict[str, Any]], _T]) -> _T:
@@ -425,12 +542,12 @@ class DriveAuthProvider:
         except CDS.DriveSyncError as exc:
             if exc.kind != "auth":
                 raise
-            fresh = self.export_vm_auth(force_refresh=True)
+            fresh = self.export_vm_auth(force_refresh=True, stale_token=str(auth.get("access_token") or ""))
             return fn(fresh)
 
 
 # ---------------------------------------------------------------------------
-# 双层共享目录规范与按人 + 共用资产空间汇总（维护者修订 #1172 / 对齐 #1169/#1173）
+# 双层共享目录规范、按人 + 共用资产空间汇总与 8 KiB 请求预算控制（对齐 #1169/#1173）
 # ---------------------------------------------------------------------------
 
 def pool_shared_path(pool_root: str, category: str, *rest: str) -> str:
@@ -446,7 +563,7 @@ def pool_shared_path(pool_root: str, category: str, *rest: str) -> str:
         )
     parts = [root, "shared", cat]
     for seg in rest:
-        s = CDS.sanitize_rel_path(seg)
+        s = CDS.sanitize_rel_path(seg, allow_remote_prefix=False)
         if s:
             parts.append(s)
     return "/".join(parts)
@@ -461,7 +578,7 @@ def pool_user_project_path(pool_root: str, user: str, project: str, *rest: str) 
     p = CDS.validate_ident(project, "项目名")
     parts = [root, "users", u, "projects", p]
     for seg in rest:
-        s = CDS.sanitize_rel_path(seg)
+        s = CDS.sanitize_rel_path(seg, allow_remote_prefix=False)
         if s:
             parts.append(s)
     return "/".join(parts)
@@ -486,26 +603,61 @@ def _entry_is_dir(item: Dict[str, Any]) -> bool:
     return str(item.get("mimeType") or "") == CDS.FOLDER_MIME
 
 
+def apply_pool_membership(
+    pool_summary: Dict[str, Any],
+    members: Optional[Iterable[str]],
+    *,
+    trashed_bytes: Optional[int] = None,
+) -> Dict[str, Any]:
+    """根据最新成员列表重算缓存命中池摘要的 in_pool 离池标记并刷新 trash 字节数。"""
+    out = dict(pool_summary)
+    if trashed_bytes is not None:
+        out["trash"] = int(trashed_bytes)
+    raw_users = out.get("by_user")
+    if isinstance(raw_users, dict) and members is not None:
+        member_set = {CDS.validate_ident(m, "成员用户名") for m in members if str(m or "").strip()}
+        rebuilt: Dict[str, Dict[str, Any]] = {}
+        for uname, uobj in raw_users.items():
+            if isinstance(uobj, dict):
+                rebuilt[uname] = dict(uobj, in_pool=(uname in member_set))
+        out["by_user"] = rebuilt
+    return out
+
+
 def aggregate_pool_drive_usage(
     entries: Sequence[Dict[str, Any]],
     *,
     pool_root: str,
-    members: Iterable[str] = (),
+    members: Optional[Iterable[str]] = None,
     trashed_bytes: Optional[int] = None,
+    scan_root: str = "",
     entries_relative_to_root: bool = False,
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """沿用现有 Drive 文件列表按双层目录汇总池空间占用（零新增慢递归，支持任意多位成员，对齐 #1169/#1173）。
 
-    目录约定：
-    - `<pool_root>/shared/{datasets,weights,envs}/...` -> `shared`（公共资产字节数）与 `shared_by_cat`；
-    - `<pool_root>/users/<user>/projects/<proj>/...`（或 `<pool_root>/users/<user>/...`）->
-      `by_user[<user>] = {"bytes": int, "in_pool": bool, "projects": {proj: bytes}}`；
-      不在 `members` 中的残留目录标 `in_pool: False`；
-    - `trash`：回收站字节数（沿用 rclone about / Drive about，不额外遍历）。
+    - 统一按 `scan_root`（如全盘 `""` 或降级 `"labmon"`）计算相对路径；若 `scan_root` 未覆盖 `pool_root`，
+      返回 `None`（绝不生成虚假全零汇总）；
+    - 识别 `<pool_root>/users/<user>` 空目录保留 0 字节记录，确保离池残留空目录可见；
+    - 严格区分 `members=None`（未知成员集合，默认 `in_pool=True`）与 `members=[]`（显式空集合，全部 `in_pool=False`）；
+    - 超出 `POOL_USERS_MAX` 的长尾用户并入 `other` 与 `by_user_truncated=True`，与服务端上限对齐。
     """
     norm_root = CDS.sanitize_rel_path(pool_root)
+    norm_scan = CDS.sanitize_rel_path(scan_root) if scan_root else ""
     root_segs = norm_root.split("/") if norm_root else []
-    member_set = {CDS.validate_ident(m, "成员用户名") for m in members if str(m or "").strip()}
+    scan_segs = norm_scan.split("/") if norm_scan else []
+
+    if entries_relative_to_root:
+        rel_root_segs: List[str] = []
+    elif scan_segs:
+        if len(root_segs) < len(scan_segs) or root_segs[:len(scan_segs)] != scan_segs:
+            return None
+        rel_root_segs = root_segs[len(scan_segs):]
+    else:
+        rel_root_segs = root_segs
+
+    member_set: Optional[set] = None
+    if members is not None:
+        member_set = {CDS.validate_ident(m, "成员用户名") for m in members if str(m or "").strip()}
 
     shared_by_cat: Dict[str, int] = {k: 0 for k in CDS.SHARED_ASSET_CATEGORIES}
     shared_by_cat["other"] = 0
@@ -514,24 +666,30 @@ def aggregate_pool_drive_usage(
     other_bytes = 0
 
     for item in entries:
-        if not isinstance(item, dict) or _entry_is_dir(item):
+        if not isinstance(item, dict):
             continue
-        sz = _entry_size_bytes(item)
         raw_path = item.get("Path") if isinstance(item.get("Path"), str) else (
             item.get("path") if isinstance(item.get("path"), str) else item.get("Name") or item.get("name") or ""
         )
         parts = [p for p in str(raw_path).replace("\\", "/").strip("/").split("/") if p]
-        if not entries_relative_to_root:
-            if root_segs:
-                if len(parts) < len(root_segs) or parts[:len(root_segs)] != root_segs:
-                    continue
-                sub = parts[len(root_segs):]
-            else:
-                sub = parts
+        if rel_root_segs:
+            if len(parts) < len(rel_root_segs) or parts[:len(rel_root_segs)] != rel_root_segs:
+                continue
+            sub = parts[len(rel_root_segs):]
         else:
             sub = parts
         if not sub:
             continue
+
+        if _entry_is_dir(item):
+            # 保留 users/<user> 目录的零字节记录，避免空目录或离池残留目录被吞掉
+            if len(sub) >= 2 and sub[0] == "users" and CDS._IDENT_RE.fullmatch(sub[1]):
+                by_user_bytes.setdefault(sub[1], 0)
+                if len(sub) >= 4 and sub[2] == "projects" and CDS._IDENT_RE.fullmatch(sub[3]):
+                    by_user_projs.setdefault(sub[1], {}).setdefault(sub[3], 0)
+            continue
+
+        sz = _entry_size_bytes(item)
         if sub[0] == "shared" and len(sub) >= 2:
             if sub[1] in CDS.SHARED_ASSET_CATEGORIES and len(sub) >= 3:
                 shared_by_cat[sub[1]] += sz
@@ -546,27 +704,91 @@ def aggregate_pool_drive_usage(
         else:
             other_bytes += sz
 
+    sorted_users = sorted(by_user_bytes.keys(), key=lambda u: (-by_user_bytes[u], u))
+    kept_users = sorted_users[:POOL_USERS_MAX]
+    overflow_users = sorted_users[POOL_USERS_MAX:]
+    overflow_bytes = sum(by_user_bytes[u] for u in overflow_users)
+
     by_user: Dict[str, Dict[str, Any]] = {}
-    for uname in sorted(by_user_bytes.keys(), key=lambda u: (-by_user_bytes[u], u)):
+    for uname in kept_users:
         projs = by_user_projs.get(uname, {})
         sorted_projs = dict(sorted(projs.items(), key=lambda kv: (-kv[1], kv[0]))[:POOL_PROJECTS_PER_USER_MAX])
+        in_pool = True if member_set is None else (uname in member_set)
         by_user[uname] = {
             "bytes": int(by_user_bytes[uname]),
-            "in_pool": (uname in member_set) if member_set else True,
+            "in_pool": in_pool,
             "projects": sorted_projs,
         }
     shared_total = sum(shared_by_cat.values())
     users_total = sum(u["bytes"] for u in by_user.values())
+    total_other = int(other_bytes + overflow_bytes)
     trash_val = int(trashed_bytes) if isinstance(trashed_bytes, int) and not isinstance(trashed_bytes, bool) and trashed_bytes >= 0 else None
-    return {
+    res: Dict[str, Any] = {
         "pool_root": norm_root,
         "shared": int(shared_total),
         "shared_by_cat": shared_by_cat,
         "by_user": by_user,
         "trash": trash_val,
-        "other": int(other_bytes),
-        "total": int(shared_total + users_total + other_bytes),
+        "other": total_other,
+        "total": int(shared_total + users_total + total_other),
     }
+    if overflow_users:
+        res["by_user_truncated"] = True
+    return res
+
+
+def fit_colab_payload_budget(payload: Dict[str, Any], *, max_bytes: int = EP.COLAB_MAX_BYTES) -> Dict[str, Any]:
+    """按 client.py 实际 UTF-8 JSON 编码字节数裁剪可选 Drive 明细，严格守住 8 KiB 上限，绝不阻断 CU 主摘要。"""
+    def _encoded_len(obj: Dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    budget = max(512, int(max_bytes) - 64)
+    if _encoded_len(payload) <= budget:
+        return payload
+
+    out = json.loads(json.dumps(payload, ensure_ascii=False))
+    drive = out.get("drive")
+    if not isinstance(drive, dict):
+        return out
+    scan = drive.get("scan")
+    if not isinstance(scan, dict):
+        return out
+
+    ps = scan.get("pool_summary")
+    if isinstance(ps, dict) and isinstance(ps.get("by_user"), dict):
+        # 1. 优先省略每个成员的 projects 明细，保留核心 shared / by_user.bytes / in_pool / trash
+        for uobj in ps["by_user"].values():
+            if isinstance(uobj, dict):
+                uobj.pop("projects", None)
+        if _encoded_len(out) <= budget:
+            return out
+        # 2. 仍超限则按字节数降序保留头部成员并将长尾归入 other
+        items = sorted(
+            ps["by_user"].items(),
+            key=lambda kv: (-int(kv[1].get("bytes", 0)) if isinstance(kv[1], dict) else 0, kv[0]),
+        )
+        while items and _encoded_len(out) > budget:
+            _, dropped = items.pop()
+            if isinstance(dropped, dict):
+                ps["other"] = int(ps.get("other") or 0) + int(dropped.get("bytes") or 0)
+            ps["by_user"] = dict(items)
+            ps["by_user_truncated"] = True
+        if _encoded_len(out) <= budget:
+            return out
+
+    # 3. 仍超限则裁剪旧版 scan.projects 列表
+    if isinstance(scan.get("projects"), dict):
+        p_items = sorted(scan["projects"].items(), key=lambda kv: (-float(kv[1]), kv[0]))
+        while p_items and _encoded_len(out) > budget:
+            p_items.pop()
+            scan["projects"] = dict(p_items)
+        if _encoded_len(out) <= budget:
+            return out
+
+    # 4. 极端情况下省略可选 scan 保留 Drive 总额与 CU 主摘要
+    if _encoded_len(out) > budget:
+        drive.pop("scan", None)
+    return out
 
 
 def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
@@ -626,6 +848,8 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
         "other": other,
         "total": shared + other + sum(u["bytes"] for u in by_user.values()),
     }
+    if raw.get("by_user_truncated") is True:
+        out["by_user_truncated"] = True
     if isinstance(raw.get("pool_root"), str) and raw["pool_root"].strip():
         out["pool_root"] = CDS.sanitize_rel_path(raw["pool_root"])[:128]
     return out
@@ -725,6 +949,8 @@ def _check_payload_fence(action: str, payload: Dict[str, Any]) -> None:
     pool_root = str(payload.get("pool_root") or "")
     user = str(payload.get("user") or "")
     if action == "pull":
+        if payload.get("ckpt_remote_spec") and not str(payload.get("ckpt_dest_dir") or "").strip():
+            raise CDS.DriveSyncError("指定了 --ckpt-remote 时必须同时提供 --ckpt-dir", kind="io")
         if payload.get("remote_spec"):
             CDS.enforce_user_fence(str(payload["remote_spec"]), pool_root=pool_root, user=user, write=False)
         if payload.get("ckpt_remote_spec"):
@@ -765,7 +991,8 @@ def run_remote_drive_action(
         safe_payload = dict(payload)
         safe_payload["action"] = action
         safe_payload.pop("access_token", None)
-        safe_payload["root_folder_id"] = str(auth.get("root_folder_id") or "")
+        if not safe_payload.get("root_folder_id"):
+            safe_payload["root_folder_id"] = str(auth.get("root_folder_id") or "")
         safe_payload["team_drive"] = str(auth.get("team_drive") or "")
         env = {CDS.TOKEN_ENV_KEY: str(auth["access_token"])}
 
@@ -806,12 +1033,13 @@ def run_local_drive_action(
     auth_provider: DriveAuthProvider,
     opener: Optional[urllib.request.OpenerDirector] = None,
 ) -> Dict[str, Any]:
-    """在本机直接运行纯 Python Drive v3 同步（方便池成员用自己账号双向取放共享文件夹资产/产物）。"""
+    """在本机直接运行纯 Python Drive v3 同步（支持成员本机双向取放共享文件夹资产/产物）。"""
     _check_payload_fence(action, payload)
     auth = auth_provider.export_vm_auth(force_refresh=False)
+    root_fid = str(payload.get("root_folder_id") or auth.get("root_folder_id") or "")
     client = CDS.DriveV3Client(
         access_token=str(auth["access_token"]),
-        root_folder_id=str(auth.get("root_folder_id") or ""),
+        root_folder_id=root_fid,
         team_drive=str(auth.get("team_drive") or ""),
         token_provider=auth_provider.make_token_provider(),
         opener=opener,
@@ -826,7 +1054,7 @@ def run_local_drive_action(
     raise CDS.DriveSyncError(f"未知同步动作：{action!r}", kind="other")
 
 
-# 供共享池供给侧 `labmon colab host` 在拉料、.sync_token 变动、收尾三个节点直接调用的薄钩子（衔接 #1170/#1171）
+# 供共享池供给侧 `labmon colab host`（#1170/#1171）调用的同步钩子契约
 def sync_remote_pull(
     *,
     auth_provider: DriveAuthProvider,
@@ -836,6 +1064,7 @@ def sync_remote_pull(
     ckpt_dest_dir: str = "",
     pool_root: str = "",
     user: str = "",
+    root_folder_id: str = "",
     auto_extract: bool = False,
     colab_bin: Optional[str] = None,
     colab_config: Optional[str] = None,
@@ -852,6 +1081,7 @@ def sync_remote_pull(
             "ckpt_dest_dir": ckpt_dest_dir,
             "pool_root": pool_root,
             "user": user,
+            "root_folder_id": root_folder_id,
             "auto_extract": auto_extract,
         },
         auth_provider=auth_provider,
@@ -870,6 +1100,8 @@ def sync_remote_push_ckpt(
     ckpt_remote_spec: str,
     pool_root: str = "",
     user: str = "",
+    run_id: str = "",
+    root_folder_id: str = "",
     colab_bin: Optional[str] = None,
     colab_config: Optional[str] = None,
     server: Optional[str] = None,
@@ -883,6 +1115,8 @@ def sync_remote_push_ckpt(
             "ckpt_remote_spec": ckpt_remote_spec,
             "pool_root": pool_root,
             "user": user,
+            "run_id": run_id,
+            "root_folder_id": root_folder_id,
         },
         auth_provider=auth_provider,
         colab_bin=colab_bin,
@@ -901,8 +1135,10 @@ def sync_remote_push_out(
     out_dir: Optional[str] = None,
     log_file: Optional[str] = None,
     ckpt_dir: Optional[str] = None,
+    run_id: str = "",
     pool_root: str = "",
     user: str = "",
+    root_folder_id: str = "",
     allow_shared_write: bool = False,
     colab_bin: Optional[str] = None,
     colab_config: Optional[str] = None,
@@ -915,6 +1151,8 @@ def sync_remote_push_out(
         "base_dir": base_dir,
         "pool_root": pool_root,
         "user": user,
+        "run_id": run_id,
+        "root_folder_id": root_folder_id,
         "allow_shared_write": allow_shared_write,
     }
     if out_dir:
@@ -942,8 +1180,10 @@ def sync_remote_push_out(
 def _add_common_drive_args(ap: argparse.ArgumentParser) -> None:
     CL.add_colab_args(ap)
     ap.add_argument("--remote", default=None, help="本机 rclone Drive 远端名（仅配一个时自动识别）")
+    ap.add_argument("--root-folder-id", default="", help="可选：覆盖 Drive 根目录文件夹 ID（用于访问原生共享文件夹）")
     ap.add_argument("--pool-root", default="", help="可选：共享池 Drive 根目录（与 --user 成对启用双端路径围栏）")
     ap.add_argument("--user", default="", help="可选：成员用户名（与 --pool-root 成对启用双端路径围栏）")
+    ap.add_argument("--run-id", default="", help="可选：当前实例运行标识（与临时 Agent instance_id 对齐，用于释卡握手确认）")
     ap.add_argument("--local", action="store_true", help="在本机直接同步（不经 Colab VM，供成员本机双向取放）")
     ap.add_argument("--workers", type=int, default=CDS.DEFAULT_WORKERS, help="并发传输线程数（默认 4）")
     ap.add_argument("--timeout", type=float, default=DEFAULT_SYNC_TIMEOUT_S, help="单次远端同步超时秒数（默认 300）")
@@ -960,7 +1200,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
     _add_common_drive_args(p_pull)
     p_pull.add_argument("--src", default="", help="Drive 源路径（如 pool/users/alice/projects/p1 或 pool/shared/datasets/ds.tar）")
     p_pull.add_argument("--dst", default="/content/work", help="目标工作目录（默认 /content/work）")
-    p_pull.add_argument("--ckpt-remote", default="", help="可选：Drive 断点目录路径")
+    p_pull.add_argument("--ckpt-remote", default="", help="可选：Drive 断点目录路径（须同时指定 --ckpt-dir）")
     p_pull.add_argument("--ckpt-dir", default="", help="可选：本地/VM 断点目录路径")
     p_pull.add_argument("--extract", action="store_true", help="拉取单包（.tar/.tar.gz/.zip）后安全自动解压（严格防路径穿越）")
 
@@ -969,13 +1209,13 @@ def build_drive_parser() -> argparse.ArgumentParser:
     p_ckpt.add_argument("--ckpt-dir", required=True, help="本地/VM 断点源目录（含 ckpt_meta.json / .sync_token）")
     p_ckpt.add_argument("--ckpt-remote", required=True, help="Drive 目标断点目录路径")
 
-    p_out = sub.add_parser("push-out", help="上传最终产物与日志并原子提交最终清单（清单失败不误报成功）")
+    p_out = sub.add_parser("push-out", help="上传最终产物与日志并原子提交最终清单（清单失败或空产物不误报成功）")
     _add_common_drive_args(p_out)
     p_out.add_argument("--dst-remote", required=True, help="Drive 目标产物目录路径")
     p_out.add_argument("--base-dir", default="/content/work", help="作业根目录（默认 /content/work）")
     p_out.add_argument("--out-dir", default=None, help="可选：输出产物目录（默认 <base-dir>/output）")
     p_out.add_argument("--log", dest="log_file", default=None, help="可选：作业日志路径（默认 <base-dir>/job.log）")
-    p_out.add_argument("--ckpt-dir", default=None, help="可选：断点目录（用于写入 .sync_state.json 随 Agent 上报）")
+    p_out.add_argument("--ckpt-dir", default=None, help="可选：断点目录（用于写入 .sync_state.json 随 Agent 上报与释卡握手）")
     p_out.add_argument("--allow-shared-write", action="store_true", help="显式允许向 <pool_root>/shared/{datasets,weights,envs}/ 写入共享资产")
     return ap
 
@@ -990,11 +1230,13 @@ def drive_cli(
     """`labmon colab drive {pull, push-ckpt, push-out}` CLI 入口。"""
     ap = build_drive_parser()
     a = ap.parse_args(list(argv))
-    provider = auth_provider or DriveAuthProvider(remote=a.remote)
+    provider = auth_provider or DriveAuthProvider(remote=a.remote, root_folder_id=a.root_folder_id or None)
 
     if a.action == "pull":
         if not a.src and not a.ckpt_remote:
             ap.error("pull 至少须提供 --src 或 --ckpt-remote 之一")
+        if a.ckpt_remote and not a.ckpt_dir:
+            ap.error("指定 --ckpt-remote 时必须同时提供 --ckpt-dir")
         act = "pull"
         payload: Dict[str, Any] = {
             "remote_spec": a.src,
@@ -1004,6 +1246,7 @@ def drive_cli(
             "auto_extract": bool(a.extract),
             "pool_root": a.pool_root,
             "user": a.user,
+            "root_folder_id": a.root_folder_id,
             "max_workers": a.workers,
         }
     elif a.action == "push-ckpt":
@@ -1013,6 +1256,8 @@ def drive_cli(
             "ckpt_remote_spec": a.ckpt_remote,
             "pool_root": a.pool_root,
             "user": a.user,
+            "run_id": a.run_id,
+            "root_folder_id": a.root_folder_id,
             "max_workers": a.workers,
         }
     else:
@@ -1023,6 +1268,8 @@ def drive_cli(
             "out_dir": a.out_dir,
             "log_file": a.log_file,
             "ckpt_dir": a.ckpt_dir,
+            "run_id": a.run_id,
+            "root_folder_id": a.root_folder_id,
             "allow_shared_write": bool(a.allow_shared_write),
             "pool_root": a.pool_root,
             "user": a.user,
@@ -1045,7 +1292,7 @@ def drive_cli(
             )
     except (DriveAuthError, CDS.DriveSyncError) as exc:
         print(f"[labmon] {provider.redact(str(exc))}", file=sys.stderr)
-        return 2 if isinstance(exc, CDS.DriveSyncError) and exc.kind == "fence" else 3
+        return 2 if isinstance(exc, CDS.DriveSyncError) and exc.kind in ("fence", "io") else 3
     except (CR.ProbeError, FileNotFoundError) as exc:
         print(f"[labmon] {provider.redact(str(exc))}", file=sys.stderr)
         return 3

@@ -2227,6 +2227,7 @@ class EphemeralAgent(LabmonAgent):
             env["LABMON_SHARED_ROOT"] = self.drive_root
         if self.ckpt_dir:
             env["LABMON_CKPT_DIR"] = self.ckpt_dir
+        env["LABMON_INSTANCE_ID"] = self.instance_id
         if self.worker_tick_s is not None and self.worker_tick_s > 0:
             env["LABMON_TICK"] = str(self.worker_tick_s)
         return env
@@ -2257,77 +2258,51 @@ class EphemeralAgent(LabmonAgent):
             meta["released"] = self._released
         if self._release_reason:
             meta["release_reason"] = self._release_reason
-        ds = self._read_drive_sync_state()
-        if ds:
-            meta["drive_sync"] = ds
+        if self.ckpt_dir:
+            meta["drive_sync"] = self._read_drive_sync_state()
         return meta
 
-    def _read_drive_sync_state(self) -> Optional[Dict[str, Any]]:
-        if not self.ckpt_dir or not os.path.isdir(self.ckpt_dir):
+    def _read_drive_sync_state(self):
+        if not self.ckpt_dir:
             return None
-        out: Dict[str, Any] = {}
-        tp = os.path.join(self.ckpt_dir, ".sync_token")
-        if os.path.isfile(tp):
+        out = {}
+        for fn, is_j in ((".sync_state.json", 1), (".sync_token", 0)):
             try:
-                with open(tp, "r", encoding="utf-8", errors="ignore") as fh:
-                    tok = fh.read().strip()[:128]
-                if tok:
-                    out["token"] = tok
-            except OSError:
-                pass
-        sp = os.path.join(self.ckpt_dir, ".sync_state.json")
-        if os.path.isfile(sp):
-            try:
-                with open(sp, "r", encoding="utf-8") as fh:
-                    raw = json.loads(fh.read())
-                if isinstance(raw, dict):
-                    for k in ("stage", "last_gen", "err_kind", "updated_at", "final_ok"):
-                        if k in raw and raw[k] not in (None, ""):
-                            out[k] = raw[k]
-                    if raw.get("token") and "token" not in out:
-                        out["token"] = str(raw["token"])[:128]
+                with open(os.path.join(self.ckpt_dir, fn), encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+                if is_j:
+                    raw = json.loads(txt)
+                    if isinstance(raw, dict):
+                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "run_id", "err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
+                elif txt.strip():
+                    out["observed_token"] = txt.strip()[:128]
             except (OSError, ValueError):
                 pass
-        busy = False
-        try:
-            for root, _, fns in os.walk(self.ckpt_dir):
-                for fn in fns:
-                    if fn.endswith(".tmp"):
-                        busy = True
-                        break
-                    if fn == ".seq":
-                        try:
-                            with open(os.path.join(root, fn), "r", encoding="utf-8") as fh:
-                                v = int(fh.read().strip())
-                            if v < 0 or v % 2 == 1:
-                                busy = True
-                                break
-                        except (OSError, ValueError):
-                            busy = True
-                            break
-                if busy:
-                    break
-        except OSError:
-            pass
-        if busy:
-            out["seqlock_busy"] = True
         return out or None
 
-    def _wait_drive_sync_converged(self) -> Tuple[bool, str]:
-        if not self.ckpt_dir or not os.path.isdir(self.ckpt_dir):
+    def _wait_drive_sync_converged(self):
+        if not self.ckpt_dir:
             return True, ""
         dl = time.monotonic() + self.sync_wait
+        nhb = time.monotonic() + float(self.interval)
         while True:
             ds = self._read_drive_sync_state() or {}
-            st = str(ds.get("stage") or "")
-            busy = bool(ds.get("seqlock_busy")) or st in ("pulling", "pushing_ckpt", "pushing_out")
-            if not busy:
-                if st == "error" or ds.get("final_ok") is False:
-                    return False, "最终产物或断点清单同步失败（%s）" % (ds.get("err_kind") or "error")
+            st, obs, rid = ds.get("stage"), ds.get("observed_token") or "", ds.get("run_id") or ""
+            tok_ok = not obs or ds.get("committed_token") == obs
+            if st == "ok" and tok_ok and ds.get("final_ok") is True and rid == self.instance_id:
                 return True, ""
-            if time.monotonic() >= dl:
-                return False, "等待断点或最终产物收敛超时"
-            time.sleep(0.2)
+            if st == "error" and (not rid or rid == self.instance_id):
+                return False, "同步失败:%s" % (ds.get("err_kind") or "error")
+            now = time.monotonic()
+            if now >= dl:
+                return False, "断点未确认" if not tok_ok else "产物未确认"
+            if now >= nhb:
+                try:
+                    self.sync_once()
+                except Exception:  # noqa: BLE001
+                    pass
+                nhb = now + float(self.interval)
+            time.sleep(min(0.2, max(0.0, dl - time.monotonic())))
 
     def execute_op(self, op: str, payload: dict) -> dict:
         """临时 Agent 仅托管本实例唯一的 worker_home / data_root：将远端控制指令的目录与解释器字段对齐本实例实际目录，
@@ -2648,15 +2623,7 @@ class EphemeralAgent(LabmonAgent):
         if self._remote_stop.is_set() or self._stop.is_set():
             return True
         if self.ckpt_dir:
-            tp = os.path.join(self.ckpt_dir, ".sync_token")
-            try:
-                if os.path.isfile(tp):
-                    with open(tp, "r", encoding="utf-8", errors="ignore") as fh:
-                        cur_tok = fh.read().strip()[:128]
-                else:
-                    cur_tok = ""
-            except OSError:
-                cur_tok = self._last_sync_tok
+            cur_tok = str((self._read_drive_sync_state() or {}).get("observed_token") or "")
             if cur_tok != self._last_sync_tok:
                 self._last_sync_tok = cur_tok
                 self._wake_sync.set()
@@ -2878,7 +2845,7 @@ class EphemeralAgent(LabmonAgent):
         elif not settled_ok:
             self._release_reason = "在跑任务结转超时，" + self._release_reason
         elif not sync_ok:
-            self._release_reason = (sync_err or "最终产物同步未收敛") + "，" + self._release_reason
+            self._release_reason = sync_err + "，" + self._release_reason
         elif not flushed:
             self._release_reason = "增量历史未排空，" + self._release_reason
         confirmed = self._sync_closing()
@@ -3073,8 +3040,8 @@ def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argp
     p.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
     p.add_argument("--drive-root", default=None, help="可选 Google Drive 根目录（仅只读 statvfs 上报余量）")
     p.add_argument("--artifact-dir", default=None, help="可选产物落盘目录（用于 S8 落盘位置与失联恢复提示）")
-    p.add_argument("--ckpt-dir", default=None, help="可选断点目录（缺省读 LABMON_CKPT_DIR，用于观察 .sync_token 与收尾收敛）")
-    p.add_argument("--sync-wait", type=float, default=60.0, help="收尾/释卡前等待断点与最终产物收敛的上限秒数（默认 60）")
+    p.add_argument("--ckpt-dir", default=None, help="断点目录")
+    p.add_argument("--sync-wait", type=float, default=60.0, help="收尾等待同步秒数")
     p.add_argument("--jobs", default=None, help="可选初始任务清单路径（启动后自动经 worker add 登记，支持 par=/after=/gang=/vram= 全部语法）")
     p.add_argument("--root", default=None, help="可选项目工作目录（供 --jobs 相对路径与 $LABMON_PROJ 使用）")
     p.add_argument("--par", type=int, default=None, help="可选覆盖初始 --jobs 清单的并行度 par=N")

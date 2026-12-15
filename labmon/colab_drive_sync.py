@@ -3,16 +3,13 @@
 
 设计约束：
 - 仅使用 Python 3.8+ 标准库，绝不导入 labmon 内部包，绝不打进 worker_zipapp；
-- 按需懒下发至远端 VM `/tmp/labmon/drive_sync.py` 并做内容校验缓存；
-- 仅在内存中消费短寿命 OAuth2 `access_token`（通过一次性环境文件或环境变量注入，绝不接收 `refresh_token`），
-  日志与异常消息一律脱敏；
-- 支持个人盘与 Shared Drive、按文件 ID 与 manifest 管理防 Drive 重名、408/429/限流 403/5xx 有界指数退避、
-  401 刷新回调重试、MD5/size 增量跳过、小文件 multipart/related、大文件 16 MiB 308 分块断点续传；
-- 4-Pass Seqlock + Manifest 一致性协议（Pass 0 清理 `.purge_remote` → 稳定偶数代次硬链快照 → Pass 1 载荷传至不可变
-  generation 并复核 → Pass 2 原子提交 `_manifest.json` 与 `.sync_token` → Pass 3 裁剪大权重），中途崩溃保旧代、同代幂等；
-- 单包自动解压严格用 `os.path.commonpath` 校验路径与链接目标防穿越，不触碰 `LABMON_SHARED` 语义；
-- 双层共享目录路径围栏（`<pool_root>/shared/{datasets,weights,envs}/` 与 `<pool_root>/users/<user>/projects/<proj>/`），
-  支持任意多位互信成员，严禁越界读写他人目录。
+- 按需懒下发至远端 VM `/tmp/labmon/drive_sync.py` 并做 SHA-256 内容校验缓存；
+- 仅在内存中消费短寿命 OAuth2 `access_token`，日志与异常消息一律脱敏；
+- 支持个人盘、Shared Drive（优先显式 root_folder_id）与 Drive 文件夹快捷方式（shortcutDetails.targetId）；
+- 唯一 308 Range 解析、严格前进停滞上限、跨分块递增退避、非幂等创建对账防重名、MD5 流式下载校验；
+- 不可变 generation（必含内容指纹、严禁原地覆盖已提交文件）、4-Pass Seqlock 严密快照、独立暂存恢复与物理权重回收；
+- 单包独立暂存安全解压（os.path.commonpath 防穿越 + 恢复普通文件可执行位），不触碰 LABMON_SHARED 语义；
+- 双层共享目录路径围栏（`<pool_root>/shared/{datasets,weights,envs}/` 与 `<pool_root>/users/<user>/...`），支持任意多位成员。
 """
 from __future__ import annotations
 
@@ -42,6 +39,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 USER_AGENT = "labmon-drive-sync/1.0 Python-urllib"
 
 MULTIPART_MAX_BYTES = 4 * 1024 * 1024      # <= 4 MiB 走单次 multipart/related（含 0 字节文件）
@@ -56,10 +54,13 @@ OUT_MANIFEST_NAME = "_out_manifest.json"
 GENERATIONS_DIR = "generations"
 SYNC_STATE_FILE = ".sync_state.json"
 TOKEN_ENV_KEY = "LABMON_DRIVE_ACCESS_TOKEN"
+INSTANCE_ENV_KEY = "LABMON_INSTANCE_ID"
+MANAGED_TOP_DIRS = ("_colab_results", "_checkpoints", "checkpoints", "runs", GENERATIONS_DIR)
 
 SHARED_ASSET_CATEGORIES = ("datasets", "weights", "envs")
 _SHARED_ASSET_SET = frozenset(SHARED_ASSET_CATEGORIES)
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_REMOTE_PREFIX_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}:")
 _TOKEN_GEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar", ".zip")
@@ -70,11 +71,22 @@ TokenProvider = Callable[[bool], str]
 
 
 class DriveSyncError(RuntimeError):
-    """带错误分类的 Drive 同步异常，便于写入 .sync_state.json 随 Agent 心跳上报。"""
+    """带错误分类、可重试标记与 Retry-After 的 Drive 同步异常。"""
 
-    def __init__(self, message: str, *, kind: str = "other") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "other",
+        retryable: bool = False,
+        retry_after: Optional[str] = None,
+        status: Optional[int] = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.status = status
 
 
 def _utc_now() -> float:
@@ -96,11 +108,18 @@ def _q_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def sanitize_rel_path(raw: str) -> str:
-    """规范化 Drive 相对路径（允许带 `remote:` 前缀），拒绝 `.`、`..` 与控制字符。"""
+def strip_remote_name(raw: str) -> str:
+    """仅剥离路径起始处合法的 `remote:` 前缀，保留普通路径中带冒号的文件名（如 `pool/exp/12:30.ckpt`）。"""
     text = (raw or "").strip()
-    if ":" in text:
-        text = text.split(":", 1)[1]
+    m = _REMOTE_PREFIX_RE.match(text)
+    if m:
+        return text[m.end():]
+    return text
+
+
+def sanitize_rel_path(raw: str, *, allow_remote_prefix: bool = True) -> str:
+    """规范化 Drive 相对路径，拒绝 `.`、`..` 与控制字符。"""
+    text = strip_remote_name(raw) if allow_remote_prefix else (raw or "").strip()
     if any(ord(ch) < 32 for ch in text):
         raise DriveSyncError("Drive 路径包含非法控制字符", kind="fence")
     cleaned = text.replace("\\", "/").strip("/")
@@ -114,7 +133,7 @@ def sanitize_rel_path(raw: str) -> str:
 
 def strip_remote_prefix(remote_spec: str) -> List[str]:
     """将 `gdrive:pool/users/alice/projects/p1` 转为路径段列表。"""
-    rel = sanitize_rel_path(remote_spec)
+    rel = sanitize_rel_path(remote_spec, allow_remote_prefix=True)
     return rel.split("/") if rel else []
 
 
@@ -135,9 +154,7 @@ def enforce_user_fence(
 ) -> List[str]:
     """双层共享目录路径围栏（维护者修订 #1172）：
     - 共用资产层：`<pool_root>/shared/{datasets,weights,envs}/...`
-    - 个人隔离层：`<pool_root>/users/<user>/...`（推荐 `<pool_root>/users/<user>/projects/<proj>/...`）
-    未传 `pool_root` 且未传 `user` 时为单人自由模式，仅做路径穿越校验；
-    传入 `pool_root` 与 `user` 时严格限制成员读写边界，绝不硬编码人数上限。
+    - 个人隔离层：`<pool_root>/users/<user>/...`（标准推荐 `<pool_root>/users/<user>/projects/<proj>/...`）
     """
     segs = strip_remote_prefix(remote_spec)
     pr_raw = (pool_root or "").strip()
@@ -230,6 +247,62 @@ def _retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
     return min(32.0, (1.5 ** attempt) + random.uniform(0.1, 0.8))
 
 
+def parse_308_range(headers: Dict[str, str], total_size: int) -> Tuple[Optional[int], bool]:
+    """唯一 HTTP 308 Range 解析函数（数据分块与偏移查询共用）。
+
+    按 Google Drive 官方协议：
+    - 缺失 Range 头表示服务端尚未确认收到任何字节 -> 返回 `(0, True)`，绝不推定整块成功；
+    - 合法 `bytes=0-<last>` 且 `0 <= last < total_size` -> 返回 `(last + 1, True)`；
+    - 非法格式或越界 -> 返回 `(None, False)`。
+    """
+    rng = (headers.get("range") or "").strip()
+    if not rng:
+        return 0, True
+    m = re.fullmatch(r"bytes=0-(\d+)", rng)
+    if not m:
+        return None, False
+    last_byte = int(m.group(1))
+    if last_byte < 0 or last_byte >= total_size:
+        return None, False
+    return last_byte + 1, True
+
+
+def _pick_preferred_item(items: Sequence[Dict[str, Any]], *, prefer_folder: bool = False) -> Optional[Dict[str, Any]]:
+    """同名条目择优唯一实现（list_children 与 find_child 共用）。"""
+    if not items:
+        return None
+    cands = list(items)
+    if prefer_folder:
+        folders = [f for f in cands if _effective_mime(f) == FOLDER_MIME]
+        if folders:
+            cands = folders
+    cands.sort(key=lambda f: (_effective_mime(f) == FOLDER_MIME, str(f.get("modifiedTime") or ""), str(f.get("id") or "")), reverse=True)
+    return cands[0]
+
+
+def _effective_mime(item: Dict[str, Any]) -> str:
+    mime = str(item.get("mimeType") or "")
+    if mime == SHORTCUT_MIME:
+        sd = item.get("shortcutDetails")
+        if isinstance(sd, dict) and sd.get("targetMimeType"):
+            return str(sd["targetMimeType"])
+    return mime
+
+
+def _resolve_shortcut(item: Dict[str, Any]) -> Dict[str, Any]:
+    """若条目是 Google Drive 快捷方式，展开目标 targetId 与 targetMimeType。"""
+    if str(item.get("mimeType") or "") != SHORTCUT_MIME:
+        return item
+    sd = item.get("shortcutDetails")
+    if not isinstance(sd, dict) or not sd.get("targetId"):
+        return item
+    out = dict(item)
+    out["id"] = str(sd["targetId"])
+    if sd.get("targetMimeType"):
+        out["mimeType"] = str(sd["targetMimeType"])
+    return out
+
+
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
@@ -251,12 +324,14 @@ def write_sync_state(
     *,
     stage: str,
     last_gen: str = "",
-    token: str = "",
+    committed_token: Optional[str] = None,
+    run_id: Optional[str] = None,
     err_kind: str = "",
     final_ok: Optional[bool] = None,
+    prune_pending: Optional[bool] = None,
     clock: ClockFn = _utc_now,
 ) -> None:
-    """原子更新 VM 本地同步状态文件（绝不写入任何令牌），供 EphemeralAgent 15s 心跳上报。"""
+    """原子更新 VM 本地同步状态文件（绝不写入任何令牌），供 EphemeralAgent 心跳与收尾握手使用。"""
     if state_path is None:
         return
     prev: Dict[str, Any] = {}
@@ -267,17 +342,27 @@ def write_sync_state(
                 prev = loaded
         except (OSError, ValueError):
             prev = {}
+    eff_run_id = (run_id if run_id is not None else (os.environ.get(INSTANCE_ENV_KEY) or "")).strip()
+    prev_run_id = str(prev.get("run_id") or "").strip()
+    same_run = bool(eff_run_id and eff_run_id == prev_run_id)
     doc: Dict[str, Any] = {
         "stage": stage,
         "last_gen": last_gen or str(prev.get("last_gen") or ""),
-        "token": token or str(prev.get("token") or ""),
+        "committed_token": committed_token if committed_token is not None else str(prev.get("committed_token") or ""),
+        "run_id": eff_run_id or prev_run_id,
         "err_kind": err_kind,
         "updated_at": round(float(clock()), 3),
     }
     if final_ok is not None:
         doc["final_ok"] = bool(final_ok)
-    elif "final_ok" in prev and stage not in ("pushing_out", "error"):
+    elif same_run and "final_ok" in prev and stage not in ("pushing_out", "error"):
         doc["final_ok"] = bool(prev["final_ok"])
+    else:
+        doc["final_ok"] = False
+    if prune_pending is not None:
+        doc["prune_pending"] = bool(prune_pending)
+    elif "prune_pending" in prev and stage not in ("ok",):
+        doc["prune_pending"] = bool(prev["prune_pending"])
     try:
         _atomic_write_json(state_path, doc)
     except OSError:
@@ -307,75 +392,115 @@ def _validate_archive_member_path(dest_dir: Path, member_name: str) -> Path:
     return target
 
 
+def _safe_file_mode(raw_mode: int) -> Optional[int]:
+    """仅恢复安全普通文件权限（保留可执行位，剔除 setuid/setgid/sticky）。"""
+    perm = raw_mode & 0o777
+    if perm == 0:
+        return None
+    return perm
+
+
+def _merge_dir_into(stage_dir: Path, dest_dir: Path) -> None:
+    """将独立暂存目录内容发布至 dest_dir（保留权限与合法相对链接）。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(stage_dir):
+        rel = Path(root).relative_to(stage_dir)
+        cur_dst = dest_dir / rel
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        for dname in dirs:
+            dp = Path(root) / dname
+            if dp.is_symlink():
+                dst_link = cur_dst / dname
+                if dst_link.exists() or dst_link.is_symlink():
+                    dst_link.unlink()
+                os.symlink(os.readlink(dp), dst_link)
+        for fname in files:
+            sp = Path(root) / fname
+            dp = cur_dst / fname
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+            else:
+                os.replace(sp, dp)
+
+
 def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
-    """安全解压单包（`.tar`/`.tar.gz`/`.tgz`/`.tar.bz2`/`.tar.xz`/`.zip`），严格用 os.path.commonpath 防路径与链接穿越。"""
+    """在独立暂存目录完成全量核验与解压后再发布，严防路径/链接穿越并恢复普通文件可执行权限。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name_low = archive_path.name.lower()
+    stage = dest_dir.parent / f".{dest_dir.name}.extract_{uuid.uuid4().hex[:8]}"
+    stage.mkdir(parents=True, exist_ok=True)
     extracted = 0
-    if name_low.endswith(".zip"):
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            infos = zf.infolist()
-            for info in infos:
-                # 检查 zip 内部 unix symlink 标志（0o120000）
-                unix_mode = (info.external_attr >> 16) & 0o170000
-                if unix_mode == 0o120000:
-                    raise DriveSyncError(f"禁止解压包含符号链接的 zip 成员：{info.filename!r}", kind="io")
-                target = _validate_archive_member_path(dest_dir, info.filename)
-                if info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not _path_under(dest_dir, target):
-                    raise DriveSyncError(f"解压目标越界：{info.filename!r}", kind="io")
-                with zf.open(info, "r") as src_fp, open(target, "wb") as dst_fp:
-                    shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
-                extracted += 1
-        return extracted
-
-    if any(name_low.endswith(sfx) for sfx in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
-        with tarfile.open(archive_path, "r:*") as tf:
-            members = tf.getmembers()
-            # 第一遍全量静态核验，拒绝任何越界路径、非法链接或特殊设备文件（避免半途污染目录）
-            for m in members:
-                if m.isdev() or m.isfifo():
-                    raise DriveSyncError(f"禁止解压设备或特殊文件：{m.name!r}", kind="io")
-                target = _validate_archive_member_path(dest_dir, m.name)
-                if m.issym() or m.islnk():
-                    link_raw = (m.linkname or "").replace("\\", "/")
-                    if not link_raw or link_raw.startswith("/") or re.match(r"^[A-Za-z]:", link_raw):
-                        raise DriveSyncError(f"禁止绝对链接目标：{m.name!r} -> {m.linkname!r}", kind="io")
-                    link_base = target.parent if m.issym() else dest_dir
-                    link_target = Path(os.path.normpath(os.path.join(str(link_base), link_raw)))
-                    if not _path_under(dest_dir, link_target):
-                        raise DriveSyncError(f"链接目标越出解压目录：{m.name!r} -> {m.linkname!r}", kind="io")
-            # 第二遍逐个安全写出
-            for m in members:
-                target = _validate_archive_member_path(dest_dir, m.name)
-                if m.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif m.isfile():
+    try:
+        if name_low.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                infos = zf.infolist()
+                for info in infos:
+                    unix_mode = (info.external_attr >> 16) & 0o170000
+                    if unix_mode == 0o120000:
+                        raise DriveSyncError(f"禁止解压包含符号链接的 zip 成员：{info.filename!r}", kind="io")
+                    _validate_archive_member_path(stage, info.filename)
+                for info in infos:
+                    target = _validate_archive_member_path(stage, info.filename)
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    src_fp = tf.extractfile(m)
-                    if src_fp is not None:
-                        with src_fp, open(target, "wb") as dst_fp:
-                            shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
+                    with zf.open(info, "r") as src_fp, open(target, "wb") as dst_fp:
+                        shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
+                    mode = _safe_file_mode(info.external_attr >> 16)
+                    if mode is not None and (mode & 0o111):
+                        os.chmod(target, mode)
+                    extracted += 1
+        elif any(name_low.endswith(sfx) for sfx in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            with tarfile.open(archive_path, "r:*") as tf:
+                members = tf.getmembers()
+                for m in members:
+                    if m.isdev() or m.isfifo():
+                        raise DriveSyncError(f"禁止解压设备或特殊文件：{m.name!r}", kind="io")
+                    target = _validate_archive_member_path(stage, m.name)
+                    if m.issym() or m.islnk():
+                        link_raw = (m.linkname or "").replace("\\", "/")
+                        if not link_raw or link_raw.startswith("/") or re.match(r"^[A-Za-z]:", link_raw):
+                            raise DriveSyncError(f"禁止绝对链接目标：{m.name!r} -> {m.linkname!r}", kind="io")
+                        link_base = target.parent if m.issym() else stage
+                        link_target = Path(os.path.normpath(os.path.join(str(link_base), link_raw)))
+                        if not _path_under(stage, link_target):
+                            raise DriveSyncError(f"链接目标越出解压目录：{m.name!r} -> {m.linkname!r}", kind="io")
+                for m in members:
+                    target = _validate_archive_member_path(stage, m.name)
+                    if m.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif m.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        src_fp = tf.extractfile(m)
+                        if src_fp is not None:
+                            with src_fp, open(target, "wb") as dst_fp:
+                                shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
+                            mode = _safe_file_mode(m.mode)
+                            if mode is not None:
+                                os.chmod(target, mode)
+                            extracted += 1
+                    elif m.issym():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if target.exists() or target.is_symlink():
+                            target.unlink()
+                        os.symlink(m.linkname, target)
                         extracted += 1
-                elif m.issym():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    os.symlink(m.linkname, target)
-                    extracted += 1
-                elif m.islnk():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    link_src = _validate_archive_member_path(dest_dir, m.linkname)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    os.link(link_src, target)
-                    extracted += 1
+                    elif m.islnk():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        link_src = _validate_archive_member_path(stage, m.linkname)
+                        if target.exists() or target.is_symlink():
+                            target.unlink()
+                        os.link(link_src, target)
+                        extracted += 1
+        else:
+            raise DriveSyncError(f"不支持自动解压的文件格式：{archive_path.name}", kind="io")
+        _merge_dir_into(stage, dest_dir)
         return extracted
-
-    raise DriveSyncError(f"不支持自动解压的文件格式：{archive_path.name}", kind="io")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 class DriveV3Client:
@@ -407,7 +532,8 @@ class DriveV3Client:
         self.access_token = tok
         self._seen_tokens.add(tok)
         self.team_drive = (team_drive or "").strip()
-        self.root_id = self.team_drive or (root_folder_id or "").strip() or "root"
+        # 与 rclone 一致：同时配置 Shared Drive 与 root_folder_id 时优先使用显式子目录 root_folder_id
+        self.root_id = (root_folder_id or "").strip() or self.team_drive or "root"
         self.opener = opener or _build_opener()
         self.timeout = int(timeout)
         self.max_workers = max(1, int(max_workers))
@@ -461,7 +587,10 @@ class DriveV3Client:
         headers: Optional[Dict[str, str]] = None,
         allow_codes: Sequence[int] = (200, 201, 204),
         retries: int = MAX_RETRIES,
+        idempotent: Optional[bool] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
+        is_idemp = (method.upper() != "POST") if idempotent is None else bool(idempotent)
+        eff_retries = retries if is_idemp else 0
         last_err: Optional[Exception] = None
         refreshed_401 = False
         attempt = 0
@@ -479,13 +608,18 @@ class DriveV3Client:
                     if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
                         refreshed_401 = True
                         continue
-                    if _is_retryable_http(status, body_txt) and attempt < retries:
-                        self.sleep(_retry_delay(attempt, resp_headers.get("retry-after")))
+                    retryable = _is_retryable_http(status, body_txt)
+                    ra = resp_headers.get("retry-after")
+                    if retryable and attempt < eff_retries:
+                        self.sleep(_retry_delay(attempt, ra))
                         attempt += 1
                         continue
                     raise DriveSyncError(
                         self._redact(f"Drive API {method} HTTP {status}: {body_txt}"),
                         kind=_http_err_kind(status, body_txt),
+                        retryable=retryable,
+                        retry_after=ra,
+                        status=status,
                     )
             except urllib.error.HTTPError as exc:
                 status = int(exc.code)
@@ -505,13 +639,18 @@ class DriveV3Client:
                 if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
                     refreshed_401 = True
                     continue
-                if _is_retryable_http(status, body_txt) and attempt < retries:
-                    self.sleep(_retry_delay(attempt, resp_headers.get("retry-after")))
+                retryable = _is_retryable_http(status, body_txt)
+                ra = resp_headers.get("retry-after")
+                if retryable and attempt < eff_retries:
+                    self.sleep(_retry_delay(attempt, ra))
                     attempt += 1
                     continue
                 raise DriveSyncError(
                     self._redact(f"Drive API {method} HTTP {status}: {body_txt}"),
                     kind=_http_err_kind(status, body_txt),
+                    retryable=retryable,
+                    retry_after=ra,
+                    status=status,
                 ) from None
             except (
                 urllib.error.URLError,
@@ -522,20 +661,16 @@ class DriveV3Client:
                 OSError,
             ) as exc:
                 last_err = exc
-                if attempt < retries:
+                if attempt < eff_retries:
                     self.sleep(_retry_delay(attempt))
                     attempt += 1
                     continue
                 raise DriveSyncError(
                     self._redact(f"Drive API {method} 网络异常: {exc}"),
                     kind="network",
+                    retryable=True,
                 ) from None
-            if attempt > retries:
-                break
-        raise DriveSyncError(
-            self._redact(f"Drive API {method} 重试耗尽: {last_err}"),
-            kind="network",
-        )
+        raise DriveSyncError(self._redact(f"Drive API {method} 重试耗尽: {last_err}"), kind="network", retryable=True)
 
     def _request_json(
         self,
@@ -544,19 +679,22 @@ class DriveV3Client:
         *,
         payload: Optional[Dict[str, Any]] = None,
         allow_codes: Sequence[int] = (200, 201),
+        idempotent: Optional[bool] = None,
     ) -> Dict[str, Any]:
         data = None
         headers: Dict[str, str] = {}
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=UTF-8"
-        _, _, body = self._request_raw(method, url, data=data, headers=headers, allow_codes=allow_codes)
+        _, _, body = self._request_raw(
+            method, url, data=data, headers=headers, allow_codes=allow_codes, idempotent=idempotent,
+        )
         return json.loads(body.decode("utf-8")) if body else {}
 
     def _list_params(self, q: str, page_token: str = "") -> Dict[str, str]:
         params = {
             "q": q,
-            "fields": "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)",
+            "fields": "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,shortcutDetails(targetId,targetMimeType))",
             "pageSize": "1000",
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
@@ -568,15 +706,7 @@ class DriveV3Client:
             params["pageToken"] = page_token
         return params
 
-    def list_children(self, parent_id: str, *, use_cache: bool = True) -> Dict[str, Dict[str, Any]]:
-        """列出目录直接非回收站子项，按名称去重（目录优先，否则 modifiedTime 最新胜出）。"""
-        if use_cache:
-            with self._lock:
-                cached = self._children_cache.get(parent_id)
-                if cached is not None:
-                    return dict(cached)
-
-        q = f"'{_q_escape(parent_id)}' in parents and trashed = false"
+    def _list_all_query(self, q: str) -> List[Dict[str, Any]]:
         all_items: List[Dict[str, Any]] = []
         page_token = ""
         while True:
@@ -586,29 +716,39 @@ class DriveV3Client:
             page_token = str(data.get("nextPageToken") or "")
             if not page_token:
                 break
+        return all_items
+
+    def list_children_raw(self, parent_id: str) -> List[Dict[str, Any]]:
+        """完整分页列出目录全部非回收站直接子项（保留重名条目，供清理与对账使用）。"""
+        q = f"'{_q_escape(parent_id)}' in parents and trashed = false"
+        return self._list_all_query(q)
+
+    def list_children(self, parent_id: str, *, use_cache: bool = True) -> Dict[str, Dict[str, Any]]:
+        """列出目录直接非回收站子项，按名称去重（共用唯一择优规则）。"""
+        if use_cache:
+            with self._lock:
+                cached = self._children_cache.get(parent_id)
+                if cached is not None:
+                    return dict(cached)
+
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for item in self.list_children_raw(parent_id):
+            name = str(item.get("name") or "")
+            if name:
+                grouped.setdefault(name, []).append(item)
 
         by_name: Dict[str, Dict[str, Any]] = {}
-        for item in all_items:
-            name = str(item.get("name") or "")
-            if not name:
-                continue
-            prev = by_name.get(name)
-            if prev is None:
-                by_name[name] = item
-                continue
-            prev_is_dir = prev.get("mimeType") == FOLDER_MIME
-            cur_is_dir = item.get("mimeType") == FOLDER_MIME
-            if cur_is_dir and not prev_is_dir:
-                by_name[name] = item
-            elif cur_is_dir == prev_is_dir:
-                if str(item.get("modifiedTime") or "") > str(prev.get("modifiedTime") or ""):
-                    by_name[name] = item
+        for name, group in grouped.items():
+            chosen = _pick_preferred_item(group, prefer_folder=False)
+            if chosen is not None:
+                by_name[name] = chosen
 
         with self._lock:
             self._children_cache[parent_id] = dict(by_name)
             for name, item in by_name.items():
-                if item.get("mimeType") == FOLDER_MIME and item.get("id"):
-                    self._folder_id_cache[(parent_id, name)] = str(item["id"])
+                resolved = _resolve_shortcut(item)
+                if resolved.get("mimeType") == FOLDER_MIME and resolved.get("id"):
+                    self._folder_id_cache[(parent_id, name)] = str(resolved["id"])
         return by_name
 
     def find_child(
@@ -628,46 +768,57 @@ class DriveV3Client:
                     return {"id": self._folder_id_cache[(parent_id, name)], "name": name, "mimeType": FOLDER_MIME}
 
         q = f"'{_q_escape(parent_id)}' in parents and name = '{_q_escape(name)}' and trashed = false"
-        qs = urllib.parse.urlencode(self._list_params(q))
-        data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}")
-        files = list(data.get("files") or [])
-        if not files:
-            return None
-        if prefer_folder:
-            folders = [f for f in files if f.get("mimeType") == FOLDER_MIME]
-            if folders:
-                files = folders
-        files.sort(key=lambda f: str(f.get("modifiedTime") or ""), reverse=True)
-        chosen = files[0]
-        if chosen.get("id"):
+        files = self._list_all_query(q)
+        chosen = _pick_preferred_item(files, prefer_folder=prefer_folder)
+        if chosen and chosen.get("id"):
+            resolved = _resolve_shortcut(chosen)
             with self._lock:
-                if chosen.get("mimeType") == FOLDER_MIME:
-                    self._folder_id_cache[(parent_id, name)] = str(chosen["id"])
+                if resolved.get("mimeType") == FOLDER_MIME and resolved.get("id"):
+                    self._folder_id_cache[(parent_id, name)] = str(resolved["id"])
                 if parent_id in self._children_cache:
                     self._children_cache[parent_id][name] = chosen
         return chosen
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
+        """创建或复用目录：非幂等 POST 遇网络/5xx 回包丢失时先对账再重试，防重复建同名目录。"""
         with self._lock:
             cached = self._folder_id_cache.get((parent_id, name))
             if cached:
                 return cached
             existing = self.find_child(parent_id, name, prefer_folder=True)
-            if existing and existing.get("mimeType") == FOLDER_MIME and existing.get("id"):
-                fid = str(existing["id"])
-                self._folder_id_cache[(parent_id, name)] = fid
-                return fid
+            if existing:
+                resolved = _resolve_shortcut(existing)
+                if resolved.get("mimeType") == FOLDER_MIME and resolved.get("id"):
+                    fid = str(resolved["id"])
+                    self._folder_id_cache[(parent_id, name)] = fid
+                    return fid
             qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType"})
-            created = self._request_json(
-                "POST",
-                f"{DRIVE_API_BASE}/files?{qs}",
-                payload={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
-            )
-            fid = str(created["id"])
-            self._folder_id_cache[(parent_id, name)] = fid
-            if parent_id in self._children_cache:
-                self._children_cache[parent_id][name] = created
-            return fid
+            url = f"{DRIVE_API_BASE}/files?{qs}"
+            for attempt in range(MAX_RETRIES + 1):
+                try:
+                    created = self._request_json(
+                        "POST",
+                        url,
+                        payload={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+                        idempotent=False,
+                    )
+                    fid = str(created["id"])
+                    self._folder_id_cache[(parent_id, name)] = fid
+                    if parent_id in self._children_cache:
+                        self._children_cache[parent_id][name] = created
+                    return fid
+                except DriveSyncError as exc:
+                    if not exc.retryable or attempt >= MAX_RETRIES:
+                        raise
+                    self.sleep(_retry_delay(attempt, exc.retry_after))
+                    reconciled = self.find_child(parent_id, name, prefer_folder=True, use_cache=False)
+                    if reconciled:
+                        res = _resolve_shortcut(reconciled)
+                        if res.get("mimeType") == FOLDER_MIME and res.get("id"):
+                            fid = str(res["id"])
+                            self._folder_id_cache[(parent_id, name)] = fid
+                            return fid
+            raise DriveSyncError(f"创建目录失败：{name}", kind="network")
 
     def resolve_path(self, segments: Sequence[str], *, use_cache: bool = True) -> Optional[Dict[str, Any]]:
         if not segments:
@@ -676,9 +827,10 @@ class DriveV3Client:
         cur_item: Optional[Dict[str, Any]] = None
         for idx, seg in enumerate(segments):
             is_last = idx == len(segments) - 1
-            cur_item = self.find_child(cur_id, seg, prefer_folder=not is_last, use_cache=use_cache)
-            if not cur_item or not cur_item.get("id"):
+            raw_item = self.find_child(cur_id, seg, prefer_folder=not is_last, use_cache=use_cache)
+            if not raw_item or not raw_item.get("id"):
                 return None
+            cur_item = _resolve_shortcut(raw_item)
             if not is_last and cur_item.get("mimeType") != FOLDER_MIME:
                 return None
             cur_id = str(cur_item["id"])
@@ -691,12 +843,16 @@ class DriveV3Client:
         return cur_id
 
     def delete_item(self, file_id: str, parent_id: Optional[str] = None, name: Optional[str] = None) -> None:
+        """删除条目：先按常规退避重试限流 403；仅对非限流权限 403 降级移入回收站。"""
         qs = urllib.parse.urlencode({"supportsAllDrives": "true"})
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id, safe='')}?{qs}"
-        status, _, _ = self._request_raw("DELETE", url, allow_codes=(200, 204, 403, 404))
-        if status == 403:
-            # Shared Drive 无永久删除权限时降级移入回收站
-            self._request_json("PATCH", url, payload={"trashed": True}, allow_codes=(200, 204, 404))
+        try:
+            self._request_raw("DELETE", url, allow_codes=(200, 204, 404))
+        except DriveSyncError as exc:
+            if exc.status == 403 and not exc.retryable:
+                self._request_json("PATCH", url, payload={"trashed": True}, allow_codes=(200, 204, 404))
+            else:
+                raise
         with self._lock:
             self._children_cache.pop(file_id, None)
             if parent_id and name:
@@ -723,9 +879,11 @@ class DriveV3Client:
         return body
 
     def download_file(self, item: Dict[str, Any], dest_path: Path) -> None:
-        file_id = str(item["id"])
-        remote_size = int(item["size"]) if item.get("size") is not None else None
-        remote_md5 = str(item.get("md5Checksum") or "").lower()
+        """下载文件：流式同步计算 MD5 与长度，双重校验通过后才 os.replace 发布。"""
+        resolved = _resolve_shortcut(item)
+        file_id = str(resolved["id"])
+        remote_size = int(resolved["size"]) if resolved.get("size") is not None else None
+        remote_md5 = str(resolved.get("md5Checksum") or "").lower()
 
         if dest_path.is_file():
             try:
@@ -752,17 +910,26 @@ class DriveV3Client:
             req = urllib.request.Request(url, headers=hdrs, method="GET")
             try:
                 written = 0
+                h_md5 = hashlib.md5()
                 with self.opener.open(req, timeout=self.timeout) as resp, open(tmp_path, "wb") as out_fp:
                     while True:
                         chunk = resp.read(IO_BUF_BYTES)
                         if not chunk:
                             break
                         out_fp.write(chunk)
+                        h_md5.update(chunk)
                         written += len(chunk)
                 if remote_size is not None and written != remote_size:
                     raise DriveSyncError(
                         f"下载字节不完整（{dest_path.name}）：收到 {written}，预期 {remote_size}",
                         kind="network",
+                        retryable=True,
+                    )
+                if remote_md5 and h_md5.hexdigest() != remote_md5:
+                    raise DriveSyncError(
+                        f"下载 MD5 校验失败（{dest_path.name}）：实际 {h_md5.hexdigest()} != 预期 {remote_md5}",
+                        kind="manifest",
+                        retryable=False,
                     )
                 os.replace(tmp_path, dest_path)
                 return
@@ -789,7 +956,17 @@ class DriveV3Client:
                 raise DriveSyncError(
                     self._redact(f"Drive 下载 HTTP {status} ({dest_path.name}): {body_txt}"),
                     kind=_http_err_kind(status, body_txt),
+                    retryable=_is_retryable_http(status, body_txt),
+                    status=status,
                 ) from None
+            except DriveSyncError as exc:
+                tmp_path.unlink(missing_ok=True)
+                if exc.retryable and attempt < MAX_RETRIES:
+                    last_err = exc
+                    self.sleep(_retry_delay(attempt, exc.retry_after))
+                    attempt += 1
+                    continue
+                raise
             except (
                 urllib.error.URLError,
                 http.client.HTTPException,
@@ -797,7 +974,6 @@ class DriveV3Client:
                 TimeoutError,
                 socket.timeout,
                 OSError,
-                DriveSyncError,
             ) as exc:
                 tmp_path.unlink(missing_ok=True)
                 last_err = exc
@@ -808,6 +984,7 @@ class DriveV3Client:
                 raise DriveSyncError(
                     self._redact(f"Drive 下载失败 ({dest_path.name}): {exc}"),
                     kind="network",
+                    retryable=True,
                 ) from None
         raise DriveSyncError(self._redact(f"Drive 下载失败 ({dest_path.name}): {last_err}"), kind="network")
 
@@ -817,18 +994,29 @@ class DriveV3Client:
         dest_dir: Path,
         *,
         exclude_top_dirs: Sequence[str] = (),
+        exclude_rel_prefixes: Sequence[str] = (),
         exclude_file_fn: Optional[Callable[[str], bool]] = None,
     ) -> List[Path]:
         """递归下载目录下全部二进制文件到 dest_dir，返回已下载文件路径列表。"""
         dest_dir.mkdir(parents=True, exist_ok=True)
         excl_top = set(exclude_top_dirs)
+        excl_prefixes = tuple(p.strip("/") for p in exclude_rel_prefixes if p.strip("/"))
         tasks: List[Tuple[Dict[str, Any], Path]] = []
+
+        def _is_excluded_rel(rel: str) -> bool:
+            for pref in excl_prefixes:
+                if rel == pref or rel.startswith(pref + "/"):
+                    return True
+            return False
 
         def _walk(fid: str, local_dir: Path, depth: int, rel_prefix: str) -> None:
             children = self.list_children(fid, use_cache=False)
-            for name, item in sorted(children.items()):
+            for name, raw_item in sorted(children.items()):
+                item = _resolve_shortcut(raw_item)
                 mime = str(item.get("mimeType") or "")
                 rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                if _is_excluded_rel(rel):
+                    continue
                 if mime == FOLDER_MIME:
                     if depth == 0 and name in excl_top:
                         continue
@@ -863,42 +1051,64 @@ class DriveV3Client:
         file_bytes: bytes,
         existing_id: Optional[str],
     ) -> Dict[str, Any]:
-        boundary = f"labmon_{uuid.uuid4().hex}"
-        meta = {} if existing_id else {"name": name, "parents": [parent_id]}
-        meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
-        body = (
-            f"--{boundary}\r\n"
-            "Content-Type: application/json; charset=UTF-8\r\n\r\n"
-        ).encode("utf-8") + meta_bytes + (
-            f"\r\n--{boundary}\r\n"
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-
+        """multipart 上传：非幂等 POST 遇回包丢失先对账远端再决定是否重试，绝不制造重名文件。"""
+        expected_md5 = hashlib.md5(file_bytes).hexdigest()
+        expected_size = len(file_bytes)
         qs = urllib.parse.urlencode({
             "uploadType": "multipart",
             "supportsAllDrives": "true",
             "fields": "id,name,mimeType,size,md5Checksum,modifiedTime",
         })
-        if existing_id:
-            method = "PATCH"
-            url = f"{DRIVE_UPLOAD_BASE}/files/{urllib.parse.quote(existing_id, safe='')}?{qs}"
-        else:
-            method = "POST"
-            url = f"{DRIVE_UPLOAD_BASE}/files?{qs}"
-
-        _, _, resp_body = self._request_raw(
-            method,
-            url,
-            data=body,
-            headers={
-                "Content-Type": f"multipart/related; boundary={boundary}",
-                "Content-Length": str(len(body)),
-            },
-        )
-        res = json.loads(resp_body.decode("utf-8"))
-        with self._lock:
-            self._children_cache.setdefault(parent_id, {})[name] = res
-        return res
+        cur_eid = existing_id
+        for attempt in range(MAX_RETRIES + 1):
+            boundary = f"labmon_{uuid.uuid4().hex}"
+            meta = {} if cur_eid else {"name": name, "parents": [parent_id]}
+            meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+            body = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode("utf-8") + meta_bytes + (
+                f"\r\n--{boundary}\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            if cur_eid:
+                method = "PATCH"
+                url = f"{DRIVE_UPLOAD_BASE}/files/{urllib.parse.quote(cur_eid, safe='')}?{qs}"
+            else:
+                method = "POST"
+                url = f"{DRIVE_UPLOAD_BASE}/files?{qs}"
+            try:
+                _, _, resp_body = self._request_raw(
+                    method,
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": f"multipart/related; boundary={boundary}",
+                        "Content-Length": str(len(body)),
+                    },
+                    retries=0,
+                    idempotent=bool(cur_eid),
+                )
+                res = json.loads(resp_body.decode("utf-8"))
+                with self._lock:
+                    self._children_cache.setdefault(parent_id, {})[name] = res
+                return res
+            except DriveSyncError as exc:
+                if not exc.retryable or attempt >= MAX_RETRIES:
+                    raise
+                self.sleep(_retry_delay(attempt, exc.retry_after))
+                if cur_eid is None:
+                    # 非幂等 POST 响应丢失：先刷新对账是否已经落盘，避免重复 POST 制造重名
+                    found = self.find_child(parent_id, name, use_cache=False)
+                    if found and found.get("mimeType") != FOLDER_MIME and found.get("id"):
+                        rem_sz = int(found["size"]) if found.get("size") is not None else -1
+                        rem_md5 = str(found.get("md5Checksum") or "").lower()
+                        if rem_sz == expected_size and rem_md5 == expected_md5:
+                            with self._lock:
+                                self._children_cache.setdefault(parent_id, {})[name] = found
+                            return found
+                        cur_eid = str(found["id"])
+        raise DriveSyncError(f"multipart 上传重试耗尽：{name}", kind="network")
 
     def upload_bytes(
         self,
@@ -918,7 +1128,7 @@ class DriveV3Client:
         return self._upload_multipart_bytes(parent_id, name, data, eid)
 
     def _query_resumable_offset(self, upload_url: str, total_size: int) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
-        """向 Google Drive 查询当前 resumable 会话已确认落盘的字节偏移。"""
+        """向 Google Drive 查询当前 resumable 会话已确认落盘的字节偏移（复用唯一 parse_308_range）。"""
         status, hdrs, body = self._request_raw(
             "PUT",
             upload_url,
@@ -933,14 +1143,47 @@ class DriveV3Client:
         if status in (200, 201):
             return total_size, json.loads(body.decode("utf-8"))
         if status == 308:
-            rng = hdrs.get("range", "")
-            if rng.startswith("bytes=") and "-" in rng:
-                try:
-                    return int(rng.split("-", 1)[1]) + 1, None
-                except ValueError:
-                    pass
-            return 0, None
+            off, ok = parse_308_range(hdrs, total_size)
+            return (off if ok else None), None
         return None, None
+
+    def _init_resumable_session(
+        self,
+        parent_id: str,
+        name: str,
+        file_size: int,
+        existing_id: Optional[str],
+    ) -> str:
+        qs = urllib.parse.urlencode({
+            "uploadType": "resumable",
+            "supportsAllDrives": "true",
+            "fields": "id,name,mimeType,size,md5Checksum,modifiedTime",
+        })
+        if existing_id:
+            init_method = "PATCH"
+            init_url = f"{DRIVE_UPLOAD_BASE}/files/{urllib.parse.quote(existing_id, safe='')}?{qs}"
+            meta: Dict[str, Any] = {}
+        else:
+            init_method = "POST"
+            init_url = f"{DRIVE_UPLOAD_BASE}/files?{qs}"
+            meta = {"name": name, "parents": [parent_id]}
+        meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        # resumable 初始化请求仅分配会话 URI 不落盘最终文件，可安全按可重试错误有限重试
+        _, init_hdrs, _ = self._request_raw(
+            init_method,
+            init_url,
+            data=meta_bytes,
+            headers={
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": "application/octet-stream",
+                "X-Upload-Content-Length": str(file_size),
+            },
+            idempotent=True,
+        )
+        upload_url = init_hdrs.get("location")
+        if not upload_url:
+            raise DriveSyncError(f"Drive 续传会话缺少 Location 头：{name}", kind="network")
+        return upload_url
 
     def _upload_resumable(
         self,
@@ -948,44 +1191,20 @@ class DriveV3Client:
         name: str,
         local_path: Path,
         file_size: int,
+        local_md5: str,
         existing_id: Optional[str],
     ) -> Dict[str, Any]:
-        qs = urllib.parse.urlencode({
-            "uploadType": "resumable",
-            "supportsAllDrives": "true",
-            "fields": "id,name,mimeType,size,md5Checksum,modifiedTime",
-        })
         cur_existing_id = existing_id
         for session_try in range(3):
             if session_try > 0 and cur_existing_id is None:
-                # 404/410 重建会话前刷新远端目录，防止前次会话实际已落盘造成重名文件
                 found = self.find_child(parent_id, name, use_cache=False)
                 if found and found.get("mimeType") != FOLDER_MIME and found.get("id"):
+                    rem_sz = int(found["size"]) if found.get("size") is not None else -1
+                    rem_md5 = str(found.get("md5Checksum") or "").lower()
+                    if rem_sz == file_size and rem_md5 == local_md5:
+                        return found
                     cur_existing_id = str(found["id"])
-            if cur_existing_id:
-                init_method = "PATCH"
-                init_url = f"{DRIVE_UPLOAD_BASE}/files/{urllib.parse.quote(cur_existing_id, safe='')}?{qs}"
-                meta: Dict[str, Any] = {}
-            else:
-                init_method = "POST"
-                init_url = f"{DRIVE_UPLOAD_BASE}/files?{qs}"
-                meta = {"name": name, "parents": [parent_id]}
-
-            meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
-            _, init_hdrs, _ = self._request_raw(
-                init_method,
-                init_url,
-                data=meta_bytes,
-                headers={
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "X-Upload-Content-Type": "application/octet-stream",
-                    "X-Upload-Content-Length": str(file_size),
-                },
-            )
-            upload_url = init_hdrs.get("location")
-            if not upload_url:
-                raise DriveSyncError(f"Drive 续传会话缺少 Location 头：{name}", kind="network")
-
+            upload_url = self._init_resumable_session(parent_id, name, file_size, cur_existing_id)
             finished = self._stream_resumable_chunks(upload_url, local_path, file_size, name)
             if finished is not None:
                 return finished
@@ -998,9 +1217,9 @@ class DriveV3Client:
         file_size: int,
         name: str,
     ) -> Optional[Dict[str, Any]]:
-        """发送 resumable 分块并处理 308 进度推进、失败偏移对账与 404/410 重建信号（返回 None 表示需重建会话）。"""
+        """发送 resumable 分块：唯一 308 解析、仅严格前进才清停滞计数、跨分块递增退避。"""
         offset = 0
-        stalled_retries = 0
+        stalled = 0
         with open(local_path, "rb") as fp:
             while offset < file_size:
                 fp.seek(offset)
@@ -1014,52 +1233,61 @@ class DriveV3Client:
                     "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
                 }
                 prev_offset = offset
-                chunk_done = False
-                for attempt in range(MAX_RETRIES + 1):
-                    try:
-                        status, resp_hdrs, resp_body = self._request_raw(
-                            "PUT",
-                            upload_url,
-                            data=chunk,
-                            headers=chunk_hdrs,
-                            allow_codes=(200, 201, 308, 404, 410),
-                            retries=0,
-                        )
-                        if status in (200, 201):
-                            return json.loads(resp_body.decode("utf-8"))
-                        if status == 308:
-                            rng = resp_hdrs.get("range", "")
-                            if rng.startswith("bytes=") and "-" in rng:
-                                try:
-                                    offset = int(rng.split("-", 1)[1]) + 1
-                                except ValueError:
-                                    offset = end_byte + 1
-                            else:
-                                offset = end_byte + 1
-                            stalled_retries = 0
-                            chunk_done = True
-                            break
-                        if status in (404, 410):
-                            return None
-                    except DriveSyncError as exc:
-                        if exc.kind == "auth":
-                            raise
-                        stalled_retries += 1
-                        if attempt >= MAX_RETRIES or stalled_retries > MAX_RETRIES:
-                            raise
-                        self.sleep(_retry_delay(attempt))
-                        new_off, finished_meta = self._query_resumable_offset(upload_url, file_size)
+                try:
+                    status, resp_hdrs, resp_body = self._request_raw(
+                        "PUT",
+                        upload_url,
+                        data=chunk,
+                        headers=chunk_hdrs,
+                        allow_codes=(200, 201, 308, 404, 410),
+                        retries=0,
+                    )
+                except DriveSyncError as exc:
+                    if not exc.retryable:
+                        raise
+                    stalled += 1
+                    if stalled > MAX_RETRIES:
+                        raise
+                    self.sleep(_retry_delay(stalled - 1, exc.retry_after))
+                    new_off, finished_meta = self._query_resumable_offset(upload_url, file_size)
+                    if finished_meta is not None:
+                        return finished_meta
+                    if new_off is None:
+                        return None
+                    if new_off > prev_offset:
+                        stalled = 0
+                    offset = new_off
+                    continue
+
+                if status in (200, 201):
+                    return json.loads(resp_body.decode("utf-8"))
+                if status in (404, 410):
+                    return None
+                if status == 308:
+                    next_off, ok = parse_308_range(resp_hdrs, file_size)
+                    if not ok or next_off is None:
+                        stalled += 1
+                        if stalled > MAX_RETRIES:
+                            raise DriveSyncError(f"Drive 续传 308 Range 异常：{name}", kind="network")
+                        self.sleep(_retry_delay(stalled - 1))
+                        q_off, finished_meta = self._query_resumable_offset(upload_url, file_size)
                         if finished_meta is not None:
                             return finished_meta
-                        if new_off is None:
+                        if q_off is None:
                             return None
-                        if new_off > prev_offset:
-                            stalled_retries = 0
-                        offset = new_off
-                        chunk_done = True
-                        break
-                if not chunk_done:
-                    raise DriveSyncError(f"Drive 分块续传停滞：{name}", kind="network")
+                        if q_off > prev_offset:
+                            stalled = 0
+                        offset = q_off
+                    elif next_off > prev_offset:
+                        stalled = 0
+                        offset = next_off
+                    else:
+                        # 缺失 Range（返回 0）或重复相同偏移：严格纳入停滞有界重试，绝不跳过或死循环
+                        stalled += 1
+                        if stalled > MAX_RETRIES:
+                            raise DriveSyncError(f"Drive 续传停滞无进展（偏移 {next_off}/{file_size}）：{name}", kind="network")
+                        self.sleep(_retry_delay(stalled - 1))
+                        offset = next_off
         raise DriveSyncError(f"Drive 分块续传结束但未收到服务端确认：{name}", kind="network")
 
     def upload_file(
@@ -1069,8 +1297,9 @@ class DriveV3Client:
         remote_name: Optional[str] = None,
         *,
         existing_id: Optional[str] = None,
+        protected_ids: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
-        """上传单文件（MD5+size 一致跳过；小文件 multipart，大文件 16 MiB 308 分块续传）。"""
+        """上传单文件（MD5+size 一致跳过；保护已提交 ID 严禁原地覆盖；小文件 multipart、大文件 308 续传）。"""
         name = remote_name or local_path.name
         local_md5, file_size = compute_file_md5_and_size(local_path)
         children = self.list_children(parent_id, use_cache=True)
@@ -1083,11 +1312,13 @@ class DriveV3Client:
             rem_md5 = str(existing.get("md5Checksum") or "").lower()
             if rem_size == file_size and rem_md5 and rem_md5 == local_md5:
                 return existing
+        if eid and protected_ids and eid in protected_ids:
+            raise DriveSyncError(f"拒绝原地覆盖已提交不可变文件 ID：{eid}（{name}）", kind="manifest")
 
         if file_size <= self.multipart_max_bytes:
             res = self._upload_multipart_bytes(parent_id, name, local_path.read_bytes(), eid)
         else:
-            res = self._upload_resumable(parent_id, name, local_path, file_size, eid)
+            res = self._upload_resumable(parent_id, name, local_path, file_size, local_md5, eid)
         with self._lock:
             self._children_cache.setdefault(parent_id, {})[name] = res
         return res
@@ -1095,6 +1326,8 @@ class DriveV3Client:
     def upload_files(
         self,
         pairs: Sequence[Tuple[Path, str, str]],
+        *,
+        protected_ids: Optional[Set[str]] = None,
     ) -> Dict[Tuple[str, str], Dict[str, Any]]:
         """并发上传 `(local_path, parent_id, remote_name)`，返回 `{(parent_id, remote_name): meta}`。"""
         if not pairs:
@@ -1102,17 +1335,20 @@ class DriveV3Client:
         results: Dict[Tuple[str, str], Dict[str, Any]] = {}
         if self.max_workers <= 1 or len(pairs) == 1:
             for lp, pid, rname in pairs:
-                results[(pid, rname)] = self.upload_file(lp, pid, rname)
+                results[(pid, rname)] = self.upload_file(lp, pid, rname, protected_ids=protected_ids)
             return results
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            fmap = {pool.submit(self.upload_file, lp, pid, rname): (pid, rname) for lp, pid, rname in pairs}
+            fmap = {
+                pool.submit(self.upload_file, lp, pid, rname, protected_ids=protected_ids): (pid, rname)
+                for lp, pid, rname in pairs
+            }
             for fut in concurrent.futures.as_completed(fmap):
                 results[fmap[fut]] = fut.result()
         return results
 
 
 # ---------------------------------------------------------------------------
-# 4-Pass Seqlock + Manifest 一致性断点协议与三大同步动作
+# 4-Pass Seqlock + 不可变 Generation Manifest 协议与三大同步动作
 # ---------------------------------------------------------------------------
 
 def _is_ckpt_meta_rel(rel_posix: str) -> bool:
@@ -1141,15 +1377,32 @@ def _stat_key(p: Path) -> Optional[Tuple[int, int, int]]:
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _read_seq_file(d: Path) -> Optional[int]:
+def _read_seq_file(d: Path) -> Tuple[bool, Optional[int]]:
+    """严格区分：不存在 `(False, None)`；空/损坏/负数/奇数 `(True, -1)`；合法偶数 `(True, val)`。"""
     sp = d / ".seq"
     if not sp.is_file():
-        return None
+        return False, None
     try:
         raw = sp.read_text(encoding="utf-8", errors="ignore").strip()
-        return int(raw) if raw else None
+        if not raw:
+            return True, -1
+        val = int(raw)
+        if val < 0 or val % 2 == 1:
+            return True, -1
+        return True, val
     except (OSError, ValueError):
-        return -1  # 损坏或写半截按奇数忙碌处理
+        return True, -1
+
+
+def _list_slot_files(d: Path) -> List[str]:
+    return sorted(
+        fn for fn in os.listdir(d)
+        if os.path.isfile(d / fn) and not _is_control_or_temp(fn)
+    )
+
+
+def _is_explicitly_pruned_slot(d: Path) -> bool:
+    return (d / ".prune_ckpt").is_file() or (d / ".complete").is_file() or (d.parent / ".complete").is_file()
 
 
 def _snapshot_ckpt_dir(
@@ -1160,31 +1413,28 @@ def _snapshot_ckpt_dir(
     retry_delay: float = 0.5,
     sleep: SleepFn = time.sleep,
 ) -> Optional[int]:
-    """对含 ckpt_meta.json（或 .seq）的槽位目录做 Seqlock 稳定偶数代次硬链快照。
-    返回确认的偶数代次（无 seq 字段时返回 0）；超过重试仍未稳定返回 None。"""
+    """Seqlock 稳定偶数代次硬链快照：前后重新枚举文件集合、严验声明文件存在性与大小。"""
     for _ in range(max_tries):
         if list(d.glob("*.tmp")):
             sleep(retry_delay)
             continue
-        seq_before = _read_seq_file(d)
-        if seq_before is not None and (seq_before < 0 or seq_before % 2 == 1):
+        has_seq, seq_before = _read_seq_file(d)
+        if has_seq and (seq_before is None or seq_before < 0):
             sleep(retry_delay)
             continue
-        watched_names = sorted(
-            fn for fn in os.listdir(d)
-            if os.path.isfile(d / fn) and not _is_control_or_temp(fn)
-        )
-        before = {fn: _stat_key(d / fn) for fn in watched_names}
+        names_before = _list_slot_files(d)
+        before = {fn: _stat_key(d / fn) for fn in names_before}
         if dst_d.exists():
             shutil.rmtree(dst_d, ignore_errors=True)
         dst_d.mkdir(parents=True, exist_ok=True)
-        for fn in watched_names:
+        for fn in names_before:
             sp = d / fn
             if sp.is_file():
                 _link_or_copy(sp, dst_d / fn)
-        after = {fn: _stat_key(d / fn) for fn in watched_names}
-        seq_after = _read_seq_file(d)
-        if before != after or list(d.glob("*.tmp")) or seq_after != seq_before:
+        names_after = _list_slot_files(d)
+        after = {fn: _stat_key(d / fn) for fn in names_after}
+        has_seq_after, seq_after = _read_seq_file(d)
+        if names_before != names_after or before != after or list(d.glob("*.tmp")) or (has_seq, seq_before) != (has_seq_after, seq_after):
             sleep(retry_delay)
             continue
         meta_snap = dst_d / "ckpt_meta.json"
@@ -1198,15 +1448,21 @@ def _snapshot_ckpt_dir(
                 continue
             meta_seq = meta.get("seq")
             if isinstance(meta_seq, int) and not isinstance(meta_seq, bool):
-                if meta_seq % 2 == 1 or (seq_before is not None and meta_seq != seq_before):
+                if meta_seq < 0 or meta_seq % 2 == 1 or (has_seq and meta_seq != seq_before):
                     sleep(retry_delay)
                     continue
-            if (dst_d / "ckpt.pt").is_file() and "ckpt_size" in meta:
-                if (dst_d / "ckpt.pt").stat().st_size != int(meta["ckpt_size"]):
+            if "ckpt_size" in meta and meta["ckpt_size"] is not None:
+                pt_p = dst_d / "ckpt.pt"
+                if pt_p.is_file():
+                    if pt_p.stat().st_size != int(meta["ckpt_size"]):
+                        sleep(retry_delay)
+                        continue
+                elif not _is_explicitly_pruned_slot(d):
                     sleep(retry_delay)
                     continue
-            if (dst_d / "ckpt_log.jsonl").is_file() and "log_size" in meta:
-                if (dst_d / "ckpt_log.jsonl").stat().st_size != int(meta["log_size"]):
+            if "log_size" in meta and meta["log_size"] is not None:
+                lg_p = dst_d / "ckpt_log.jsonl"
+                if not lg_p.is_file() or lg_p.stat().st_size != int(meta["log_size"]):
                     sleep(retry_delay)
                     continue
             files_spec = meta.get("files")
@@ -1220,97 +1476,127 @@ def _snapshot_ckpt_dir(
                 if mismatch:
                     sleep(retry_delay)
                     continue
-            if seq_before is not None:
+            if has_seq and seq_before is not None:
                 return seq_before
             return int(meta_seq) if isinstance(meta_seq, int) and not isinstance(meta_seq, bool) else 0
         return seq_before or 0
     return None
 
 
-def _compute_generation_id(snap: Path, sync_token: str, file_hashes: Dict[str, Tuple[str, int]]) -> str:
-    """确定不可变 generation ID：优先复用 .sync_token（规范化），无则按快照文件指纹生成，保证同代重复提交幂等。"""
-    tok = (sync_token or "").strip()
-    if tok:
-        cleaned = _TOKEN_GEN_RE.sub("-", tok).strip(".-")[:48]
-        if cleaned:
-            digest = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:8]
-            return f"tok-{cleaned}-{digest}"
+def _compute_generation_id(sync_token: str, file_hashes: Dict[str, Tuple[str, int]]) -> str:
+    """不可变 generation ID 始终包含完整快照内容指纹；同 token 不同内容必生成全新 generation。"""
     h = hashlib.sha256()
     for rel in sorted(file_hashes):
         md5_hex, sz = file_hashes[rel]
         h.update(f"{rel}:{sz}:{md5_hex}\n".encode("utf-8"))
-    return f"gen-{h.hexdigest()[:16]}"
+    content_hash = h.hexdigest()[:16]
+    tok = (sync_token or "").strip()
+    if tok:
+        cleaned = _TOKEN_GEN_RE.sub("-", tok).strip(".-")[:32]
+        if cleaned:
+            return f"tok-{cleaned}-{content_hash}"
+    return f"gen-{content_hash}"
 
 
 def _load_remote_manifest(
     client: DriveV3Client,
     ckpt_root_id: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """读取远端 _manifest.json：文件不存在返回 `(None, None)`；存在但下载或解析失败必须抛出（保留原始 kind）。"""
     children = client.list_children(ckpt_root_id, use_cache=False)
     item = children.get(MANIFEST_NAME)
-    if not item or item.get("mimeType") == FOLDER_MIME or not item.get("id"):
+    if not item or _effective_mime(item) == FOLDER_MIME or not item.get("id"):
         return None, None
-    mid = str(item["id"])
+    mid = str(_resolve_shortcut(item)["id"])
+    raw = client.download_bytes(mid)
     try:
-        raw = client.download_bytes(mid)
         obj = json.loads(raw.decode("utf-8"))
-        if isinstance(obj, dict) and isinstance(obj.get("files"), dict):
-            return obj, mid
-    except Exception:
-        return None, mid
-    return None, mid
+    except ValueError as exc:
+        raise DriveSyncError(f"远端断点清单 JSON 损坏：{exc}", kind="manifest") from None
+    if not isinstance(obj, dict) or not isinstance(obj.get("files"), dict):
+        raise DriveSyncError("远端断点清单结构非法", kind="manifest")
+    return obj, mid
 
 
 def _restore_from_manifest(
     client: DriveV3Client,
     manifest: Dict[str, Any],
-    ckpt_dest_dir: Path,
+    dest_dir: Path,
+    *,
+    preserve_names: Sequence[str] = (SYNC_STATE_FILE,),
 ) -> int:
-    """按 _manifest.json 中记录的文件 ID 精准恢复完整一代断点（免疫重名与半途崩溃污染）。"""
+    """在独立暂存目录按清单文件 ID 全量下载并校验 MD5/size 后统一切换发布，并清除旧代残留。"""
     files_map = manifest.get("files")
     if not isinstance(files_map, dict):
         return 0
-    tasks: List[Tuple[Dict[str, Any], Path]] = []
-    for rel, info in sorted(files_map.items()):
-        if not isinstance(rel, str) or not isinstance(info, dict) or not info.get("id"):
-            continue
-        if rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote":
-            continue
-        target = _validate_archive_member_path(ckpt_dest_dir, rel)
-        item = {
-            "id": str(info["id"]),
-            "name": target.name,
-            "size": info.get("size"),
-            "md5Checksum": info.get("md5"),
-        }
-        tasks.append((item, target))
-    if not tasks:
-        return 0
-    if client.max_workers <= 1 or len(tasks) == 1:
-        for item, target in tasks:
-            client.download_file(item, target)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stage = dest_dir.parent / f".{dest_dir.name}.restore_{uuid.uuid4().hex[:8]}"
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        tasks: List[Tuple[Dict[str, Any], Path]] = []
+        for rel, info in sorted(files_map.items()):
+            if not isinstance(rel, str) or not isinstance(info, dict) or not info.get("id"):
+                continue
+            if rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote":
+                continue
+            target = _validate_archive_member_path(stage, rel)
+            item = {
+                "id": str(info["id"]),
+                "name": target.name,
+                "size": info.get("size"),
+                "md5Checksum": info.get("md5"),
+            }
+            tasks.append((item, target))
+        if client.max_workers <= 1 or len(tasks) <= 1:
+            for item, target in tasks:
+                client.download_file(item, target)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=client.max_workers) as pool:
+                futs = [pool.submit(client.download_file, item, target) for item, target in tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        keep = set(preserve_names)
+        for child in list(dest_dir.iterdir()):
+            if child.name in keep:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        _merge_dir_into(stage, dest_dir)
         return len(tasks)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=client.max_workers) as pool:
-        futs = [pool.submit(client.download_file, item, target) for item, target in tasks]
-        for fut in concurrent.futures.as_completed(futs):
-            fut.result()
-    return len(tasks)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _check_uploaded_meta(res: Optional[Dict[str, Any]], rel_posix: str, local_sz: int, local_md5: str) -> str:
+    if not res or not res.get("id"):
+        raise DriveSyncError(f"上传复核失败，缺少文件 ID：{rel_posix}", kind="manifest")
+    if res.get("size") is not None and int(res["size"]) != local_sz:
+        raise DriveSyncError(f"上传复核大小不一致：{rel_posix}", kind="manifest")
+    rem_md5 = str(res.get("md5Checksum") or "").lower()
+    if rem_md5 and rem_md5 != local_md5:
+        raise DriveSyncError(f"上传复核 MD5 不一致：{rel_posix}", kind="manifest")
+    return str(res["id"])
 
 
 def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """拉取代码/资产（可选单包安全解压）并按 manifest 恢复最新完整断点。"""
+    """拉取工作目录/资产（排除独立协议管理子树、按需消费 _out_manifest.json 与安全解压）并按 manifest 恢复断点。"""
     pool_root = str(cfg.get("pool_root") or "")
     user = str(cfg.get("user") or "")
     remote_spec = str(cfg.get("remote_spec") or "")
     dest_dir = Path(cfg.get("dest_dir") or "/content/work")
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
-    ckpt_dest_dir = Path(cfg.get("ckpt_dest_dir") or "") if cfg.get("ckpt_dest_dir") else None
+    ckpt_dest_raw = str(cfg.get("ckpt_dest_dir") or "").strip()
+    if ckpt_remote_spec and not ckpt_dest_raw:
+        raise DriveSyncError("指定了 --ckpt-remote 时必须同时提供 --ckpt-dir", kind="io")
+    ckpt_dest_dir = Path(ckpt_dest_raw) if ckpt_dest_raw else None
     auto_extract = bool(cfg.get("auto_extract", False))
     state_path = (ckpt_dest_dir / SYNC_STATE_FILE) if ckpt_dest_dir else None
 
     write_sync_state(state_path, stage="pulling", clock=client.clock)
     try:
-        pulled_files: List[Path] = []
+        pulled_count = 0
         if remote_spec:
             src_segs = enforce_user_fence(remote_spec, pool_root=pool_root, user=user, write=False)
             dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1318,15 +1604,34 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
             if not src_item or not src_item.get("id"):
                 raise DriveSyncError(f"Drive 源路径不存在：{remote_spec}", kind="io")
             if src_item.get("mimeType") == FOLDER_MIME:
-                pulled_files = client.download_tree(
-                    str(src_item["id"]),
-                    dest_dir,
-                    exclude_top_dirs=("_colab_results", "_checkpoints"),
-                )
+                src_children = client.list_children(str(src_item["id"]), use_cache=False)
+                out_m_item = src_children.get(OUT_MANIFEST_NAME)
+                if out_m_item and _effective_mime(out_m_item) != FOLDER_MIME and out_m_item.get("id"):
+                    raw_om = client.download_bytes(str(_resolve_shortcut(out_m_item)["id"]))
+                    om = json.loads(raw_om.decode("utf-8"))
+                    if not isinstance(om, dict) or not isinstance(om.get("files"), dict):
+                        raise DriveSyncError("远端产物清单结构非法", kind="manifest")
+                    pulled_count = _restore_from_manifest(client, om, dest_dir, preserve_names=())
+                    pulled_files = [dest_dir / rel for rel in sorted(om["files"].keys())]
+                else:
+                    extra_excl: List[str] = []
+                    if ckpt_remote_spec:
+                        c_segs = strip_remote_prefix(ckpt_remote_spec)
+                        if len(c_segs) > len(src_segs) and c_segs[:len(src_segs)] == src_segs:
+                            extra_excl.append("/".join(c_segs[len(src_segs):]))
+                    excl_dirs = () if bool(cfg.get("include_managed_dirs")) else MANAGED_TOP_DIRS
+                    pulled_files = client.download_tree(
+                        str(src_item["id"]),
+                        dest_dir,
+                        exclude_top_dirs=excl_dirs,
+                        exclude_rel_prefixes=extra_excl,
+                    )
+                    pulled_count = len(pulled_files)
             else:
                 target = _validate_archive_member_path(dest_dir, str(src_item["name"]))
                 client.download_file(src_item, target)
                 pulled_files = [target]
+                pulled_count = 1
             if auto_extract and len(pulled_files) == 1:
                 only = pulled_files[0]
                 if any(only.name.lower().endswith(sfx) for sfx in _ARCHIVE_SUFFIXES):
@@ -1339,7 +1644,8 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
             ckpt_dest_dir.mkdir(parents=True, exist_ok=True)
             ckpt_item = client.resolve_path(ckpt_segs)
             if ckpt_item and ckpt_item.get("mimeType") == FOLDER_MIME and ckpt_item.get("id"):
-                manifest, _ = _load_remote_manifest(client, str(ckpt_item["id"]))
+                ckpt_fid = str(ckpt_item["id"])
+                manifest, _ = _load_remote_manifest(client, ckpt_fid)
                 if manifest is not None:
                     _restore_from_manifest(client, manifest, ckpt_dest_dir)
                     restored_gen = str(manifest.get("generation") or "")
@@ -1347,16 +1653,24 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     if restored_tok:
                         (ckpt_dest_dir / ".sync_token").write_text(restored_tok + "\n", encoding="utf-8")
                 else:
+                    # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容（防首次中断被误判恢复成功）
+                    children = client.list_children(ckpt_fid, use_cache=False)
+                    if GENERATIONS_DIR in children:
+                        raise DriveSyncError("远端断点存在未提交的 generations/ 但缺少 _manifest.json", kind="manifest")
                     client.download_tree(
-                        str(ckpt_item["id"]),
+                        ckpt_fid,
                         ckpt_dest_dir,
+                        exclude_top_dirs=(GENERATIONS_DIR,),
                         exclude_file_fn=lambda rel: rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote",
                     )
-                tok_p = ckpt_dest_dir / ".sync_token"
-                if not restored_tok and tok_p.is_file():
-                    restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
-        write_sync_state(state_path, stage="ok", last_gen=restored_gen, token=restored_tok, err_kind="", clock=client.clock)
-        return {"marker": "SYNC_IN_OK", "token": restored_tok, "generation": restored_gen, "files": len(pulled_files)}
+                    tok_p = ckpt_dest_dir / ".sync_token"
+                    if tok_p.is_file():
+                        restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
+        write_sync_state(
+            state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
+            err_kind="", clock=client.clock,
+        )
+        return {"marker": "SYNC_IN_OK", "token": restored_tok, "generation": restored_gen, "files": pulled_count}
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", err_kind=exc.kind, clock=client.clock)
         raise
@@ -1373,43 +1687,55 @@ def _build_ckpt_snapshot(
     retry_delay: float,
     sleep: SleepFn,
 ) -> Tuple[int, str, Dict[str, Tuple[str, int]]]:
-    """构建一致硬链快照并计算全部文件 MD5 与大小，返回 (max_seq, sync_token, {rel: (md5, size)})。"""
-    max_seq = 0
-    for root, _dirs, files in os.walk(src):
-        d = Path(root)
-        rel = d.relative_to(src)
-        dst_d = snap / rel
-        if (d / "ckpt_meta.json").is_file() or (d / ".seq").is_file():
-            seq = _snapshot_ckpt_dir(d, dst_d, max_tries=max_tries, retry_delay=retry_delay, sleep=sleep)
-            if seq is None:
-                raise DriveSyncError(f"断点目录在快照窗口内持续写入未收敛：{rel}", kind="seqlock")
-            if seq > max_seq:
-                max_seq = seq
-        else:
-            dst_d.mkdir(parents=True, exist_ok=True)
-            for fn in files:
-                if _is_control_or_temp(fn):
+    """全树硬链快照并校验顶层 .sync_token 窗口前后一致，任何扫描异常立即中止。"""
+    tok_src = src / ".sync_token"
+
+    def _raise_walk_err(err: OSError) -> None:
+        raise DriveSyncError(f"扫描断点目录失败：{err}", kind="io")
+
+    for _ in range(max_tries):
+        if snap.exists():
+            shutil.rmtree(snap, ignore_errors=True)
+        snap.mkdir(parents=True, exist_ok=True)
+        tok_key_before = _stat_key(tok_src)
+        tok_before = tok_src.read_text(encoding="utf-8", errors="ignore").strip()[:128] if tok_src.is_file() else ""
+        max_seq = 0
+        for root, _dirs, files in os.walk(src, onerror=_raise_walk_err):
+            d = Path(root)
+            rel = d.relative_to(src)
+            dst_d = snap / rel
+            if (d / "ckpt_meta.json").is_file() or (d / ".seq").is_file():
+                seq = _snapshot_ckpt_dir(d, dst_d, max_tries=max_tries, retry_delay=retry_delay, sleep=sleep)
+                if seq is None:
+                    raise DriveSyncError(f"断点目录在快照窗口内持续写入未收敛：{rel}", kind="seqlock")
+                if seq > max_seq:
+                    max_seq = seq
+            else:
+                dst_d.mkdir(parents=True, exist_ok=True)
+                for fn in files:
+                    if _is_control_or_temp(fn):
+                        continue
+                    _link_or_copy(d / fn, dst_d / fn)
+        tok_key_after = _stat_key(tok_src)
+        tok_after = tok_src.read_text(encoding="utf-8", errors="ignore").strip()[:128] if tok_src.is_file() else ""
+        if tok_key_before != tok_key_after or tok_before != tok_after:
+            sleep(retry_delay)
+            continue
+
+        file_hashes: Dict[str, Tuple[str, int]] = {}
+        for root, _dirs, files in os.walk(snap, onerror=_raise_walk_err):
+            d = Path(root)
+            rel_dir = d.relative_to(snap).as_posix()
+            for fn in sorted(files):
+                fp = d / fn
+                if not fp.is_file():
                     continue
-                _link_or_copy(d / fn, dst_d / fn)
-
-    sync_token = ""
-    tok_snap = snap / ".sync_token"
-    if tok_snap.is_file():
-        sync_token = tok_snap.read_text(encoding="utf-8", errors="ignore").strip()[:128]
-
-    file_hashes: Dict[str, Tuple[str, int]] = {}
-    for root, _dirs, files in os.walk(snap):
-        d = Path(root)
-        rel_dir = d.relative_to(snap).as_posix()
-        for fn in sorted(files):
-            fp = d / fn
-            if not fp.is_file():
-                continue
-            rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
-            if rel_posix == ".sync_token":
-                continue
-            file_hashes[rel_posix] = compute_file_md5_and_size(fp)
-    return max_seq, sync_token, file_hashes
+                rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
+                if rel_posix == ".sync_token":
+                    continue
+                file_hashes[rel_posix] = compute_file_md5_and_size(fp)
+        return max_seq, tok_after, file_hashes
+    raise DriveSyncError("顶层 .sync_token 在快照窗口内持续变化未稳定", kind="seqlock")
 
 
 def _manifest_matches_snapshot(
@@ -1433,15 +1759,77 @@ def _manifest_matches_snapshot(
     return True
 
 
-def _prune_remote_weights(
+def _ensure_remote_sync_token(client: DriveV3Client, ckpt_root_id: str, sync_token: str) -> None:
+    """核对并按需补写远端派生 .sync_token（确保清单已提交但 token 失败后幂等重试可补齐）。"""
+    if not sync_token:
+        return
+    children = client.list_children(ckpt_root_id, use_cache=False)
+    tok_item = children.get(".sync_token")
+    expected = (sync_token + "\n").encode("utf-8")
+    if tok_item and _effective_mime(tok_item) != FOLDER_MIME and tok_item.get("id"):
+        tid = str(_resolve_shortcut(tok_item)["id"])
+        try:
+            cur = client.download_bytes(tid).decode("utf-8", errors="ignore").strip()
+            if cur == sync_token:
+                return
+        except DriveSyncError as exc:
+            if exc.kind == "auth":
+                raise
+        client.upload_bytes(ckpt_root_id, ".sync_token", expected, existing_id=tid)
+    else:
+        client.upload_bytes(ckpt_root_id, ".sync_token", expected)
+
+
+def _find_generation_file_ids(
+    client: DriveV3Client,
+    ckpt_root_id: str,
+    *,
+    rel_files: Set[str],
+    rel_prefixes: Sequence[str],
+    protected_ids: Set[str],
+) -> List[str]:
+    """扫描 generations/ 下全部历史 generation，找出匹配目标路径/前缀且不被当前 manifest 依赖的真实文件 ID。"""
+    gens_dir = client.find_child(ckpt_root_id, GENERATIONS_DIR, prefer_folder=True, use_cache=False)
+    if not gens_dir or _effective_mime(gens_dir) != FOLDER_MIME or not gens_dir.get("id"):
+        return []
+    gens_id = str(_resolve_shortcut(gens_dir)["id"])
+    found_ids: List[str] = []
+
+    def _walk(fid: str, prefix: str) -> None:
+        for item in client.list_children_raw(fid):
+            resolved = _resolve_shortcut(item)
+            name = str(resolved.get("name") or "")
+            iid = str(resolved.get("id") or "")
+            if not name or not iid:
+                continue
+            rel = f"{prefix}/{name}" if prefix else name
+            if resolved.get("mimeType") == FOLDER_MIME:
+                _walk(iid, rel)
+            else:
+                if iid in protected_ids:
+                    continue
+                if rel in rel_files or any(rel.startswith(p) for p in rel_prefixes):
+                    found_ids.append(iid)
+
+    for g_item in client.list_children_raw(gens_id):
+        g_res = _resolve_shortcut(g_item)
+        if g_res.get("mimeType") == FOLDER_MIME and g_res.get("id"):
+            _walk(str(g_res["id"]), "")
+    return found_ids
+
+
+def _reclaim_remote_objects(
     client: DriveV3Client,
     src: Path,
     ckpt_segs: List[str],
     ckpt_root_id: str,
-    manifest: Dict[str, Any],
+    cur_manifest: Dict[str, Any],
     manifest_id: Optional[str],
-) -> Optional[str]:
-    """Pass 3：仅对含 `.prune_ckpt` 或 `.complete` 且本地 `ckpt.pt` 已删的槽位裁剪远端大权重并更新 manifest。"""
+    prev_manifest: Optional[Dict[str, Any]],
+    purge_markers: Sequence[Tuple[Path, str]],
+) -> Tuple[Optional[str], List[str]]:
+    """物理回收 Pass 0（.purge_remote）与 Pass 3（.prune_ckpt / .complete）目标文件 ID，失败保留可重试信息。"""
+    mfiles = cur_manifest.get("files") if isinstance(cur_manifest.get("files"), dict) else {}
     prune_rels: Set[str] = set()
     for m in src.rglob(".prune_ckpt"):
         if not (m.parent / "ckpt.pt").exists():
@@ -1450,36 +1838,81 @@ def _prune_remote_weights(
         cand = m.parent / "checkpoint" / "ckpt.pt"
         if not cand.exists():
             prune_rels.add(cand.relative_to(src).as_posix())
-    if not prune_rels:
-        return manifest_id
-    mfiles = manifest.get("files")
-    changed = False
+    purge_prefixes = [pref for _, pref in purge_markers if pref]
+
+    # 1. 先确保当前 manifest 已移除待裁剪大权重并持久化（保障删除前现行 manifest 不依赖目标对象）
+    manifest_changed = False
     for rel_f in sorted(prune_rels):
         if isinstance(mfiles, dict) and rel_f in mfiles:
-            rec = mfiles.pop(rel_f)
-            if isinstance(rec, dict) and rec.get("id"):
-                try:
-                    client.delete_item(str(rec["id"]))
-                except Exception:
-                    pass
-            changed = True
-        try:
-            client.delete_path(ckpt_segs + [s for s in rel_f.split("/") if s])
-        except Exception:
-            pass
-    if changed:
-        res = client.upload_bytes(
+            mfiles.pop(rel_f, None)
+            manifest_changed = True
+    if manifest_changed:
+        m_res = client.upload_bytes(
             ckpt_root_id,
             MANIFEST_NAME,
-            json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            json.dumps(cur_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             existing_id=manifest_id,
         )
-        manifest_id = str(res.get("id") or manifest_id or "")
-    return manifest_id
+        manifest_id = str(m_res.get("id") or manifest_id or "")
+
+    if not prune_rels and not purge_prefixes:
+        return manifest_id, []
+
+    protected_ids: Set[str] = {
+        str(rec["id"]) for rec in (mfiles.values() if isinstance(mfiles, dict) else ())
+        if isinstance(rec, dict) and rec.get("id")
+    }
+    target_ids: List[str] = []
+    seen_ids: Set[str] = set()
+    if prev_manifest and isinstance(prev_manifest.get("files"), dict):
+        for rel, rec in prev_manifest["files"].items():
+            if not isinstance(rec, dict) or not rec.get("id"):
+                continue
+            fid = str(rec["id"])
+            if fid in protected_ids or fid in seen_ids:
+                continue
+            if rel in prune_rels or any(str(rel).startswith(p) for p in purge_prefixes):
+                seen_ids.add(fid)
+                target_ids.append(fid)
+    for fid in _find_generation_file_ids(
+        client, ckpt_root_id, rel_files=prune_rels, rel_prefixes=purge_prefixes, protected_ids=protected_ids,
+    ):
+        if fid not in seen_ids:
+            seen_ids.add(fid)
+            target_ids.append(fid)
+
+    errors: List[str] = []
+    for fid in target_ids:
+        try:
+            client.delete_item(fid)
+        except DriveSyncError as exc:
+            if exc.kind == "auth":
+                raise
+            errors.append(f"{fid}:{exc.kind}")
+    # 同时兼容清理旧直传布局
+    for rel_f in sorted(prune_rels):
+        try:
+            client.delete_path(ckpt_segs + [s for s in rel_f.split("/") if s])
+        except DriveSyncError as exc:
+            if exc.kind == "auth":
+                raise
+            errors.append(f"{rel_f}:{exc.kind}")
+    for marker_p, pref in purge_markers:
+        rel_dir = pref.rstrip("/")
+        try:
+            if rel_dir:
+                client.delete_path(ckpt_segs + [s for s in rel_dir.split("/") if s])
+            if not errors:
+                marker_p.unlink(missing_ok=True)
+        except DriveSyncError as exc:
+            if exc.kind == "auth":
+                raise
+            errors.append(f"{rel_dir}:{exc.kind}")
+    return manifest_id, errors
 
 
 def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """4-Pass Seqlock + Manifest 一致性断点推送（中途崩溃保旧代、同代重复提交幂等）。"""
+    """4-Pass Seqlock + 不可变 Generation Manifest 断点推送（中途崩溃保旧代、同代幂等、真实物理回收）。"""
     pool_root = str(cfg.get("pool_root") or "")
     user = str(cfg.get("user") or "")
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
@@ -1487,41 +1920,49 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     snap = Path(cfg.get("snap_dir") or f"{src}._snap_{uuid.uuid4().hex[:6]}")
     max_tries = int(cfg.get("seqlock_tries") or 10)
     retry_delay = float(cfg.get("seqlock_delay") or 0.5)
+    run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
     state_path = src / SYNC_STATE_FILE
 
     ckpt_segs = enforce_user_fence(ckpt_remote_spec, pool_root=pool_root, user=user, write=True)
     if not src.is_dir() or not any(p.name != SYNC_STATE_FILE for p in src.iterdir()):
         return {"marker": "CKPT_SYNC_EMPTY", "generation": "", "token": ""}
 
-    write_sync_state(state_path, stage="pushing_ckpt", clock=client.clock)
-    if snap.exists():
-        shutil.rmtree(snap, ignore_errors=True)
-    snap.mkdir(parents=True, exist_ok=True)
+    write_sync_state(state_path, stage="pushing_ckpt", run_id=run_id, clock=client.clock)
     try:
-        # Pass 0：清理显式重置槽位（.purge_remote）
-        purged_prefixes: List[str] = []
+        purge_markers: List[Tuple[Path, str]] = []
         for marker in sorted(src.rglob(".purge_remote")):
             rel = marker.parent.relative_to(src).as_posix()
-            if rel and rel != ".":
-                purged_prefixes.append(rel + "/")
-                client.delete_path(ckpt_segs + [s for s in rel.split("/") if s])
-            marker.unlink(missing_ok=True)
+            purge_markers.append((marker, (rel + "/") if rel and rel != "." else ""))
 
-        # 构建稳定偶数代次硬链快照
         seq_val, sync_token, file_hashes = _build_ckpt_snapshot(
             src, snap, max_tries=max_tries, retry_delay=retry_delay, sleep=client.sleep,
         )
-        gen_id = _compute_generation_id(snap, sync_token, file_hashes)
+        gen_id = _compute_generation_id(sync_token, file_hashes)
 
         ckpt_root_id = client.ensure_dir_path(ckpt_segs)
         prev_manifest, manifest_id = _load_remote_manifest(client, ckpt_root_id)
 
-        # 若未触发重置且远端 manifest 已提交完全一致的同一代，则幂等确认并仅执行 Pass 3 裁剪
-        if not purged_prefixes and _manifest_matches_snapshot(prev_manifest, gen_id, file_hashes):
+        if not purge_markers and _manifest_matches_snapshot(prev_manifest, gen_id, file_hashes):
             assert prev_manifest is not None
-            manifest_id = _prune_remote_weights(client, src, ckpt_segs, ckpt_root_id, prev_manifest, manifest_id)
-            write_sync_state(state_path, stage="ok", last_gen=gen_id, token=sync_token, err_kind="", clock=client.clock)
-            return {"marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token, "idempotent": True}
+            _ensure_remote_sync_token(client, ckpt_root_id, sync_token)
+            manifest_id, prune_errs = _reclaim_remote_objects(
+                client, src, ckpt_segs, ckpt_root_id, prev_manifest, manifest_id, prev_manifest, (),
+            )
+            write_sync_state(
+                state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
+                run_id=run_id, err_kind="", prune_pending=bool(prune_errs), clock=client.clock,
+            )
+            return {
+                "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
+                "idempotent": True, "prune_errors": prune_errs,
+            }
+
+        # 收集所有已提交文件 ID 作为不可变保护集合，禁止任何原地覆盖
+        protected_ids: Set[str] = set()
+        if prev_manifest and isinstance(prev_manifest.get("files"), dict):
+            for rec in prev_manifest["files"].values():
+                if isinstance(rec, dict) and rec.get("id"):
+                    protected_ids.add(str(rec["id"]))
 
         gens_root_id = client.ensure_folder(ckpt_root_id, GENERATIONS_DIR)
         gen_folder_id = client.ensure_folder(gens_root_id, gen_id)
@@ -1529,7 +1970,6 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         payload_pairs: List[Tuple[Path, str, str]] = []
         meta_pairs: List[Tuple[Path, str, str]] = []
         pair_to_rel: Dict[Tuple[str, str], str] = {}
-
         for rel_posix in sorted(file_hashes):
             fp = snap / rel_posix
             rel_parts = rel_posix.split("/")
@@ -1544,31 +1984,19 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             else:
                 payload_pairs.append((fp, parent_id, fn))
 
-        # Pass 1：先将载荷传至不可变 generation 目录并复核
-        uploaded_payload = client.upload_files(payload_pairs)
-        uploaded_meta = client.upload_files(meta_pairs)
+        # Pass 1：载荷传至不可变 generation 并逐文件复核 size & MD5
+        uploaded_payload = client.upload_files(payload_pairs, protected_ids=protected_ids)
+        uploaded_meta = client.upload_files(meta_pairs, protected_ids=protected_ids)
 
         manifest_files: Dict[str, Dict[str, Any]] = {}
         all_uploaded = dict(uploaded_payload)
         all_uploaded.update(uploaded_meta)
         for key, rel_posix in pair_to_rel.items():
-            res = all_uploaded.get(key)
-            if not res or not res.get("id"):
-                raise DriveSyncError(f"上传复核失败，缺少文件 ID：{rel_posix}", kind="manifest")
             local_md5, local_sz = file_hashes[rel_posix]
-            if res.get("size") is not None and int(res["size"]) != local_sz:
-                raise DriveSyncError(f"上传复核大小不一致：{rel_posix}", kind="manifest")
-            rem_md5 = str(res.get("md5Checksum") or "").lower()
-            if rem_md5 and rem_md5 != local_md5:
-                raise DriveSyncError(f"上传复核 MD5 不一致：{rel_posix}", kind="manifest")
-            manifest_files[rel_posix] = {
-                "id": str(res["id"]),
-                "size": local_sz,
-                "md5": local_md5,
-                "generation": gen_id,
-            }
+            fid = _check_uploaded_meta(all_uploaded.get(key), rel_posix, local_sz, local_md5)
+            manifest_files[rel_posix] = {"id": fid, "size": local_sz, "md5": local_md5, "generation": gen_id}
 
-        # Pass 2：所有载荷与元信息均已落入不可变 generation 后，最后提交 _manifest.json 与 .sync_token
+        # Pass 2：最后提交 _manifest.json（唯一权威提交点）与派生 .sync_token（保留 auth 等原始错误 kind）
         new_manifest: Dict[str, Any] = {
             "version": 1,
             "generation": gen_id,
@@ -1578,52 +2006,65 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             "committed_at": round(float(client.clock()), 3),
             "files": manifest_files,
         }
-        try:
-            m_res = client.upload_bytes(
-                ckpt_root_id,
-                MANIFEST_NAME,
-                json.dumps(new_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-                existing_id=manifest_id,
-            )
-            manifest_id = str(m_res.get("id") or manifest_id or "")
-            if sync_token:
-                client.upload_bytes(ckpt_root_id, ".sync_token", (sync_token + "\n").encode("utf-8"))
-        except DriveSyncError as exc:
-            raise DriveSyncError(str(exc), kind="manifest") from None
+        m_res = client.upload_bytes(
+            ckpt_root_id,
+            MANIFEST_NAME,
+            json.dumps(new_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            existing_id=manifest_id,
+        )
+        manifest_id = str(m_res.get("id") or manifest_id or "")
+        _ensure_remote_sync_token(client, ckpt_root_id, sync_token)
 
-        # Pass 3：裁剪已完成或标记 .prune_ckpt 槽位的大权重
-        _prune_remote_weights(client, src, ckpt_segs, ckpt_root_id, new_manifest, manifest_id)
-        write_sync_state(state_path, stage="ok", last_gen=gen_id, token=sync_token, err_kind="", clock=client.clock)
-        return {"marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token, "idempotent": False}
+        # Pass 0/3 物理回收：新清单已提交后安全删除不再被依赖的旧权重/被清空槽位
+        manifest_id, prune_errs = _reclaim_remote_objects(
+            client, src, ckpt_segs, ckpt_root_id, new_manifest, manifest_id, prev_manifest, purge_markers,
+        )
+        write_sync_state(
+            state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
+            run_id=run_id, err_kind="", prune_pending=bool(prune_errs), clock=client.clock,
+        )
+        return {
+            "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
+            "idempotent": False, "prune_errors": prune_errs,
+        }
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", err_kind=exc.kind, clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, clock=client.clock)
         raise
     except Exception as exc:
-        write_sync_state(state_path, stage="error", err_kind="other", clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", clock=client.clock)
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
         shutil.rmtree(snap, ignore_errors=True)
 
 
 def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """汇总日志与输出产物上传，最后原子提交最终清单；清单失败绝不误报交付成功。"""
+    """汇总日志与输出产物上传，严禁空交付误报成功，逐文件校验 MD5/size 并提交绑定 run_id 的最终清单。"""
     pool_root = str(cfg.get("pool_root") or "")
     user = str(cfg.get("user") or "")
     allow_shared = bool(cfg.get("allow_shared_write", False))
+    allow_empty = bool(cfg.get("allow_empty", False))
     dest_remote_spec = str(cfg.get("dest_remote_spec") or "")
     base_dir = Path(cfg.get("base_dir") or "/content/work")
-    out_dir = Path(cfg.get("out_dir")) if cfg.get("out_dir") else (base_dir / "output")
-    log_file = Path(cfg.get("log_file")) if cfg.get("log_file") else (base_dir / "job.log")
+    explicit_out = cfg.get("out_dir")
+    explicit_log = cfg.get("log_file")
+    out_dir = Path(explicit_out) if explicit_out else (base_dir / "output")
+    log_file = Path(explicit_log) if explicit_log else (base_dir / "job.log")
     ckpt_dir = Path(cfg.get("ckpt_dir")) if cfg.get("ckpt_dir") else None
+    run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
     state_path = (ckpt_dir / SYNC_STATE_FILE) if ckpt_dir else None
 
     dest_segs = enforce_user_fence(
         dest_remote_spec, pool_root=pool_root, user=user, write=True, allow_shared_write=allow_shared,
     )
     stage = base_dir / f"._drive_out_stage_{uuid.uuid4().hex[:6]}"
-    write_sync_state(state_path, stage="pushing_out", final_ok=False, clock=client.clock)
-    stage.mkdir(parents=True, exist_ok=True)
+    write_sync_state(state_path, stage="pushing_out", run_id=run_id, final_ok=False, clock=client.clock)
     try:
+        if explicit_out and not out_dir.is_dir():
+            raise DriveSyncError(f"指定的输出产物目录不存在：{out_dir}", kind="io")
+        if explicit_log and not log_file.is_file():
+            raise DriveSyncError(f"指定的作业日志文件不存在：{log_file}", kind="io")
+
+        stage.mkdir(parents=True, exist_ok=True)
         if log_file.is_file():
             shutil.copy2(log_file, stage / log_file.name)
         if out_dir.is_dir() and any(out_dir.iterdir()):
@@ -1633,59 +2074,56 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
 
             shutil.copytree(out_dir, stage / "output", copy_function=_copy_link, dirs_exist_ok=True)
 
-        dest_root_id = client.ensure_dir_path(dest_segs)
         upload_pairs: List[Tuple[Path, str, str]] = []
         pair_to_rel: Dict[Tuple[str, str], Tuple[str, str, int]] = {}
+        staged_files = [
+            Path(root) / fn
+            for root, _dirs, files in os.walk(stage)
+            for fn in sorted(files)
+            if (Path(root) / fn).is_file()
+        ]
+        if not staged_files and not allow_empty:
+            raise DriveSyncError("未发现任何可交付的产物或日志文件，拒绝提交空清单", kind="io")
 
-        for root, _dirs, files in os.walk(stage):
-            d = Path(root)
-            rel_dir = d.relative_to(stage).as_posix()
-            if not files:
-                continue
+        dest_root_id = client.ensure_dir_path(dest_segs)
+        for fp in staged_files:
+            rel_dir = fp.parent.relative_to(stage).as_posix()
             parent_id = dest_root_id
             if rel_dir and rel_dir != ".":
                 for seg in rel_dir.split("/"):
                     parent_id = client.ensure_folder(parent_id, seg)
             client.list_children(parent_id, use_cache=True)
-            for fn in sorted(files):
-                fp = d / fn
-                if fp.is_file():
-                    rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
-                    md5_hex, sz = compute_file_md5_and_size(fp)
-                    upload_pairs.append((fp, parent_id, fn))
-                    pair_to_rel[(parent_id, fn)] = (rel_posix, md5_hex, sz)
+            rel_posix = fp.name if rel_dir in ("", ".") else f"{rel_dir}/{fp.name}"
+            md5_hex, sz = compute_file_md5_and_size(fp)
+            upload_pairs.append((fp, parent_id, fp.name))
+            pair_to_rel[(parent_id, fp.name)] = (rel_posix, md5_hex, sz)
 
         uploaded = client.upload_files(upload_pairs)
         files_meta: Dict[str, Dict[str, Any]] = {}
         for key, (rel_posix, md5_hex, sz) in pair_to_rel.items():
-            res = uploaded.get(key)
-            if not res or not res.get("id"):
-                raise DriveSyncError(f"产物上传复核失败：{rel_posix}", kind="manifest")
-            files_meta[rel_posix] = {"id": str(res["id"]), "size": sz, "md5": md5_hex}
+            fid = _check_uploaded_meta(uploaded.get(key), rel_posix, sz, md5_hex)
+            files_meta[rel_posix] = {"id": fid, "size": sz, "md5": md5_hex}
 
-        # 最后提交最终产物清单；失败必抛错且 final_ok=False
-        out_manifest = {
+        # 最后提交最终产物清单（保留 auth 等原始错误 kind，绝不吞掉 401）
+        out_manifest: Dict[str, Any] = {
             "version": 1,
             "complete": True,
+            "run_id": run_id or "",
             "committed_at": round(float(client.clock()), 3),
             "files": files_meta,
         }
-        try:
-            client.upload_bytes(
-                dest_root_id,
-                OUT_MANIFEST_NAME,
-                json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            )
-        except DriveSyncError as exc:
-            raise DriveSyncError(f"提交最终产物清单失败：{exc}", kind="manifest") from None
-
-        write_sync_state(state_path, stage="ok", err_kind="", final_ok=True, clock=client.clock)
-        return {"marker": "SYNC_OUT_OK", "files": len(files_meta)}
+        client.upload_bytes(
+            dest_root_id,
+            OUT_MANIFEST_NAME,
+            json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        )
+        write_sync_state(state_path, stage="ok", run_id=run_id, err_kind="", final_ok=True, clock=client.clock)
+        return {"marker": "SYNC_OUT_OK", "files": len(files_meta), "run_id": run_id or ""}
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", err_kind=exc.kind, final_ok=False, clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, final_ok=False, clock=client.clock)
         raise
     except Exception as exc:
-        write_sync_state(state_path, stage="error", err_kind="other", final_ok=False, clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", final_ok=False, clock=client.clock)
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
         shutil.rmtree(stage, ignore_errors=True)
