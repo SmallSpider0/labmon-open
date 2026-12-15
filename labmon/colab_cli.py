@@ -7,9 +7,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from typing import Callable, Optional, Sequence, Tuple
 
-Runner = Callable[[Sequence[str], float, str | None], tuple[int, str, str]]
+Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 BACKOFF = (2.0, 4.0)
 MIN_INTERVAL = 0.2
 PROXY_TTL = 20.0

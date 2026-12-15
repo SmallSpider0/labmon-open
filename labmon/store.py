@@ -2269,7 +2269,8 @@ def keep_hostlog(
 # usage 读写、删除与复合索引检索
 # ==============================================================================
 
-_UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
+if TYPE_CHECKING:
+    _UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
 
 
 def _fold_usage_params_batch(
