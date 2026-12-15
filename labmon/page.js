@@ -473,6 +473,26 @@ const kpiSecHtml = (title, itemsHtml, count = null) =>
   `<div class="kpop-sec"><div class="kpop-sh">${esc(title)}${count != null ? ` <span class="badge b-mute">${count}</span>` : ""}</div><div class="kpop-list">${itemsHtml}</div></div>`;
 const kpiItemHtml = ({main, val = "", valCls = "", sub = "", cmd = "", level = "", meter = ""}) =>
   `<div class="kpop-item${level ? " " + level : ""}"><div class="kpop-row"><span class="kpop-main">${main}</span>${val ? `<span class="kpop-val"${valCls ? ` style="color:var(--${valCls})"` : ""}>${val}</span>` : ""}</div>${meter}${sub ? `<div class="kpop-sub">${sub}</div>` : ""}${cmd ? `<div class="kpop-cmd">${cmd}</div>` : ""}</div>`;
+function kpiOvHtml({stats = [], tags = [], viz = "", foot = ""} = {}) {
+  const parts = [];
+  const xs = stats.filter(Boolean);
+  if (xs.length) {
+    const colCls = xs.length === 1 ? " c1" : xs.length === 3 ? " c3" : xs.length >= 4 ? " c4" : "";
+    parts.push(`<div class="kpop-stats${colCls}">${xs.map(s =>
+      `<div class="kpop-stat${s.cls ? " " + s.cls : ""}"${s.tip ? " " + tip(s.tip) : ""}>`
+      + `<div class="kl">${esc(s.label)}</div>`
+      + `<div class="kv"${s.valCls ? ` style="color:var(--${s.valCls})"` : ""}>${s.val}</div>`
+      + `${s.sub ? `<div class="ks">${esc(s.sub)}</div>` : ""}</div>`).join("")}</div>`);
+  }
+  const tsList = tags.filter(Boolean);
+  if (tsList.length) {
+    parts.push(`<div class="kpop-tags">${tsList.map(t =>
+      `<span class="badge ${t.cls || "b-mute"}"${t.tip ? " " + tip(t.tip) : ""}>${esc(t.text)}</span>`).join("")}</div>`);
+  }
+  if (viz) parts.push(`<div class="kpop-viz">${viz}</div>`);
+  if (foot) parts.push(`<div class="kpop-foot">${esc(foot)}</div>`);
+  return parts.length ? `<div class="kpop-ov">${parts.join("")}</div>` : "";
+}
 
 const laneEtaHi = l => (!l || l.paused || l.prep || !l.unfinished) ? null : l.eta_hi;
 
@@ -482,11 +502,9 @@ function kpiUsageCard(map) {
   const {gh, ch, jobs, byGpu, gpuDay, cpuDay} = u;
   const valHtml = u.mainUnit ? `${esc(u.mainVal)}<small> ${u.mainUnit}</small>` : "—";
   const gpuSum = byGpu.reduce((a, x) => a + x.gpu_h, 0) || gh;
-  const midHtml = byGpu.length > 1 && gh > 0
-    ? segBar(byGpu.map((x, i) => ({
-      w: Math.max(0, x.gpu_h / gpuSum * 100),
-      bg: CC[i % CC.length],
-    })), {cls: "meter", tip: byGpu.map(x => `${x.gpu} ${fmtUsageHrs(x.gpu_h)} 卡·时`).join(" · ")})
+  const barTip = byGpu.map(x => `${x.gpu} ${fmtUsageHrs(x.gpu_h)} 卡·时`).join(" · ");
+  const multiBar = byGpu.length > 1 && gh > 0
+    ? segBar(byGpu.map((x, i) => ({w: Math.max(0, x.gpu_h / gpuSum * 100), bg: CC[i % CC.length]})), {cls: "meter", tip: barTip})
     : "";
   let subHtml;
   if (gh > 0) {
@@ -498,48 +516,41 @@ function kpiUsageCard(map) {
   } else {
     subHtml = jobs > 0 ? `${jobs} 个任务 · 暂无耗时记录` : "暂无已完成或在跑记录";
   }
-  const tipText = projTotalsTip(D.totals);
-  const secs = [];
-  if (byGpu.length) {
-    secs.push(kpiSecHtml("按卡型累计", byGpu.map((x, i) => {
+  const foot = gpuDay && cpuDay
+    ? (gpuDay === cpuDay ? `自 ${gpuDay} 起同步累计` : `卡·时自 ${gpuDay} 起 · CPU 核·时自 ${cpuDay} 起`)
+    : gpuDay ? `卡·时自 ${gpuDay} 起` : cpuDay ? `CPU 核·时自 ${cpuDay} 起` : "";
+  const ovHtml = kpiOvHtml({
+    stats: [
+      {label: "GPU 卡·时", val: `${esc(fmtUsageHrs(gh))}<small> 卡·时</small>`},
+      {label: "CPU 核·时", val: u.hasCpu ? `${esc(fmtUsageHrs(ch))}<small> 核·时</small>` : `<span class="mut">待累计</span>`},
+      {label: "计入任务", val: `${jobs}<small> 个</small>`},
+    ],
+    viz: multiBar,
+    foot,
+  });
+  const detailHtml = byGpu.length
+    ? kpiSecHtml("按卡型累计", byGpu.map((x, i) => {
       const pct = gpuSum > 0 ? x.gpu_h / gpuSum * 100 : 0;
-      const dotHtml = byGpu.length > 1 ? `<span class="cdot" style="background:${CC[i % CC.length]};margin-right:5px"></span>` : "";
+      const col = byGpu.length > 1 ? CC[i % CC.length] : "var(--accent)";
+      const dotHtml = byGpu.length > 1 ? `<span class="cdot" style="background:${col};margin-right:5px"></span>` : "";
       return kpiItemHtml({
         main: `${dotHtml}${esc(x.gpu)}`,
         val: `${esc(fmtUsageHrs(x.gpu_h))} 卡·时`,
-        meter: segBar([{w: Math.min(100, pct), bg: byGpu.length > 1 ? CC[i % CC.length] : "var(--accent)"}], {cls: "meter"}),
+        meter: segBar([{w: Math.min(100, pct), bg: col}], {cls: "meter"}),
         sub: `占比 ${f1(pct, 0)}%`,
       });
-    }).join(""), byGpu.length));
-  }
-  secs.push(kpiSecHtml("汇总指标", [
-    kpiItemHtml({
-      main: "累计 GPU 卡·时",
-      val: `${esc(fmtUsageHrs(gh))} 卡·时`,
-      sub: esc(gpuDay ? `自 ${gpuDay} 起累计（含在跑实时增量）` : (gh > 0 ? "含在跑实时增量" : "暂无 GPU 耗时记录")),
-    }),
-    kpiItemHtml({
-      main: "累计 CPU 核·时",
-      val: `${esc(fmtUsageHrs(ch))} 核·时`,
-      sub: esc(cpuDay ? `自 ${cpuDay} 起按实测核·时累计` : "尚未采到实测 CPU 核·时（历史旧行不按峰值伪造）"),
-    }),
-    kpiItemHtml({
-      main: "累计计入任务数",
-      val: `${jobs} 个`,
-      sub: "仅计正式实验任务（跳过占位保活与代收记录）",
-    }),
-  ].join("")));
+    }).join(""), byGpu.length)
+    : (!u.has ? `<div class="kpop-note" style="margin:0">暂无已完成或在跑记录</div>` : "");
   map.usage = {
     id: "usage",
     title: "累计用量",
-    body: `<div class="kpop-note">${esc(tipText)}</div>${secs.join("")}`,
+    help: "永久累计（含在跑实时增量，不受 30 天明细淘汰影响）。拼卡按显存占比估算 GPU 卡·时，跳过占位保活与代收记录；CPU 核·时仅计实测核·时，历史旧行缺实测值时不按峰值伪造。",
+    body: ovHtml + detailHtml,
   };
-  return kpiCardHtml("usage", "累计用量", valHtml, midHtml, subHtml, kpiTipText(tipText));
+  return kpiCardHtml("usage", "累计用量", valHtml, multiBar, subHtml, kpiTipText(projTotalsTip(D.totals)));
 }
 
-function kpis() {
-  const out = [], map = {}, since = NOW - 6 * 3600;
-  // 1) 全部完成与里程碑余量
+function kpiDoneCard(map) {
   const next = (D.markers || []).filter(m => m.ts > NOW).sort((a, b) => a.ts - b.ts)[0];
   const end = D.all_done_ts;
   const prepping = D.lanes.some(l => l.prep && l.unfinished && !l.paused);   // 临时主机还在准备（#576）：完成时刻未知
@@ -549,13 +560,15 @@ function kpis() {
   const endParts = end ? etaRangeParts(end, endHi) : {base: "—", hi: ""};
   const endDur = end ? etaDurRangeText(end, endHi, NOW) : "";
   let meter = "", sub = end ? esc(endDur) : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
-  let mileNote = "";
+  let mileNote = "", mileViz = "";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
     meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${etaRangeText(end, endHi)} → ${next.label} ${ts(next.ts)}`});
     sub = late ? `<span style="color:var(--bad)">晚于${esc(next.label)} ${dur(end - next.ts)}</span>` : `距${esc(next.label)}余 ${dur(next.ts - end)}`;
     if (endParts.hi) sub += ` · 保守约 ${esc(endParts.hi)}`;
     mileNote = (late ? `晚于 ${next.label}（${ts(next.ts)}）${dur(end - next.ts)}` : `距 ${next.label}（${ts(next.ts)}）余 ${dur(next.ts - end)}`) + (endParts.hi ? `（保守估计约 ${ts(endHi)}）` : "");
+    mileViz = `<div class="kpop-viz-hd"><span>里程碑 · ${esc(next.label)}（${ts(next.ts)}）</span><span style="color:${late ? "var(--bad)" : "var(--muted)"};font-weight:${late ? 600 : 400}">${esc(late ? `晚 ${dur(end - next.ts)}` : `余 ${dur(next.ts - end)}`)}</span></div>`
+      + segBar([{w: Math.min(100, Math.max(0, f * 100)), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: mileNote});
   }
   const paused = D.lanes.filter(l => l.paused), holding = D.lanes.some(l => l.has_hold && l.unfinished);
   const over = busy.filter(l => l.overrun);
@@ -576,12 +589,10 @@ function kpis() {
     paused.length ? `已暂停（不计入）：${paused.length} 条` : "",
     holdNote,
   ].filter(Boolean);
-  const doneHover = kpiTipText(doneNotes.join("\n"));
   const doneSections = [];
   if (projReasons.length) {
     doneSections.push(kpiSecHtml("主要影响因素", projReasons.map(({r, text}) => kpiItemHtml({
       main: esc(etaReasonShort(r) || "推演因素"),
-      val: "",
       sub: esc(text),
       level: r.k === "ext_busy" || r.k === "host_cut" || r.k === "unknown_run" ? "warn" : "",
     })).join(""), projReasons.length));
@@ -614,15 +625,361 @@ function kpis() {
       level: "warn",
     })).join(""), paused.length));
   }
+  const doneStats = end
+    ? [
+      {label: "预计全部完成", val: endParts.hi ? `${esc(endParts.base)}<small> ~ ${esc(endParts.hi)}</small>` : esc(endParts.base)},
+      {label: "剩余时长", val: esc(endDur || "—"), sub: busy.length ? `${busy.length} 条未完成车道` : ""},
+    ]
+    : [
+      {label: "当前状态", val: esc(prepping ? "准备中" : D.no_work_since ? NO_WORK : "全部完成"),
+        sub: prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `${ts(D.no_work_since)} 起无待办` : "没有未完成的任务"},
+      paused.length ? {label: "已暂停车道", val: `${paused.length}<small> 条</small>`, cls: "warn", valCls: "warn"} : null,
+    ];
+  const doneTags = [
+    over.length ? {text: `${over.length} 条超估时`, cls: "b-warn"} : null,
+    paused.length ? {text: `${paused.length} 条暂停未计入`, cls: "b-warn"} : null,
+    holding ? {text: "含暂停", cls: "b-mute", tip: holdNote} : null,
+    endParts.hi ? {text: `保守约 ${endParts.hi}`, cls: "b-info"} : null,
+  ];
+  const doneHelp = [
+    endParts.hi ? "区间右端为外部占用滞留或未知时长任务偏久时的保守估计。" : "",
+    holdNote,
+  ].filter(Boolean).join("\n");
+  const title = `全部完成${busy.length > 1 ? ` · 最晚 ${laneName(busy[0], D.hosts)}` : ""}`;
   map.done = {
     id: "done",
-    title: `全部完成${busy.length > 1 ? ` · 最晚 ${laneName(busy[0], D.hosts)}` : ""}`,
-    body: `<div class="kpop-note">${esc(doneNotes.join("\n"))}</div>${doneSections.join("")}`,
+    title,
+    help: doneHelp,
+    body: kpiOvHtml({stats: doneStats, tags: doneTags, viz: mileViz}) + doneSections.join(""),
   };
   const endValHtml = endParts.hi ? `<span class="kpi-eta"><span>${esc(endParts.base)}</span><span class="kpi-hi"> ~ ${esc(endParts.hi)}</span></span>` : esc(endParts.base);
-  out.push(kpiCardHtml("done", `全部完成${busy.length > 1 ? ` · 最晚 ${esc(laneName(busy[0], D.hosts))}` : ""}`,
-    endValHtml, meter, sub, doneHover));
+  return kpiCardHtml("done", esc(title), endValHtml, meter, sub, kpiTipText(doneNotes.join("\n")));
+}
 
+function kpiGpuCard(map, gl, {multi, gpuSum, gname, dot, runN, since}) {
+  const series = gl.map((g, k) => ({name: gl.length > 1 ? gname(g) : "", color: CC[k % CC.length],
+    pts: HIST(g.host.id).filter(r => r.busy && r.busy[g._gi] != null).map(r => [r.t, r.busy[g._gi]])}));
+  const avgBusy = utilAvg(gl.map(g => gpuBusy(g.host, g.index)), gl.map(g => g.util));
+  const ut = g => utilText(gpuBusy(g.host, g.index), g.util), U = utilText(avgBusy);
+  const mine = utilMine(D.gpu_mine);
+  const whole = `整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 ${runN} 个任务`;
+  const notMine = !runN && (avg(gl.map(g => gpuBusy(g.host, g.index)?.now ?? g.util)) || 0) > 5;
+  const gRows = gl.map((g, k) => ({g, k, t: ut(g)}));
+  const gRanked = [...gRows].sort((a, b) => (b.t.v ?? -1) - (a.t.v ?? -1));
+  let gSub;
+  if (gpuSum) {
+    const ranked = gRanked.filter(x => x.t.v != null);
+    const hi = ranked[0], lo = ranked[ranked.length - 1];
+    const ext = hi && lo ? (hi.g === lo.g || Math.round(hi.t.v) === Math.round(lo.t.v)
+      ? `全卡 ${hi.t.big}` : `高 ${esc(gname(hi.g))} ${hi.t.big} · 低 ${esc(gname(lo.g))} ${lo.t.big}`) : "";
+    gSub = notMine
+      ? [`<span style="color:var(--warn)">本项目没有任务在跑：是别的项目或进程在用</span>`, mine ? esc(mine.sub) : ext].filter(Boolean)
+      : [ext, mine ? esc(mine.sub) : ""].filter(Boolean);
+  } else {
+    gSub = [gl.length > 1 ? gRows.map(({g, k, t}) => dot(k, `${esc(gname(g))} ${t.big}`)).join(" · ") : esc(U.sub), mine ? esc(mine.sub) : "",
+      notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
+  }
+  const drawChart = H => gpuSum
+    ? summaryChart(series, {t0: since, t1: NOW, ymax: 100, H, color: "var(--accent)", fmt: v => f1(v, 0) + "%"})
+    : chart({series, t0: since, t1: NOW, ymax: 100, H, area: gl.length === 1, fmt: v => f1(v, 0) + "%"});
+  const gChart = drawChart(22), gPopChart = drawChart(56);
+  const gpuStats = avgBusy && !avgBusy.probe
+    ? [
+      {label: "此刻", val: esc(pctText(avgBusy.now))},
+      {label: avgBusy.m10 != null && avgBusy.cov > 0 && avgBusy.cov < 570 ? `近 ${dur(avgBusy.cov)}` : "近 10 分", val: esc(pctText(avgBusy.m10))},
+      {label: avgBusy.h1 != null && avgBusy.cov >= 570 && avgBusy.cov < 3300 ? `近 ${dur(avgBusy.cov)}` : "近 1 时", val: esc(pctText(avgBusy.cov >= 570 || avgBusy.m10 == null ? avgBusy.h1 : null))},
+      {label: avgBusy.d1 != null && avgBusy.d1cov > 0 && avgBusy.d1cov < 82800 ? `近 ${dur(avgBusy.d1cov)}` : "近 24 时", val: esc(pctText(avgBusy.d1))},
+    ]
+    : [
+      {label: "此刻", val: esc(pctText(avgBusy?.now)), sub: avgBusy?.probe ? "探针瞬时" : ""},
+      {label: "在线卡数", val: `${gl.length}<small> 卡</small>`},
+    ];
+  const gpuTags = [
+    {text: `本项目在跑 ${runN} 个任务`, cls: runN > 0 ? "b-ok" : "b-mute"},
+    avgBusy?.ka != null ? {text: `全卡仅保活（顶到 ${pctText(avgBusy.ka)}）`, cls: "b-mute"}
+      : avgBusy?.nka ? {text: `${avgBusy.nka} 卡仅保活`, cls: "b-mute"} : null,
+    notMine ? {text: "非本项目在用", cls: "b-warn", tip: "本项目没有任务在跑：是别的项目或进程在用"} : null,
+    mine ? {text: mine.sub, cls: "b-info", tip: mine.tip} : null,
+    avgBusy?.nprobe ? {text: `${avgBusy.nprobe} 卡无 worker`, cls: "b-mute"} : null,
+  ];
+  const gpuHelp = [
+    "整台主机的 GPU 利用率（含同机别的项目与 labmon 之外的进程）。",
+    avgBusy?.how || UTIL_HOW,
+    avgBusy?.nprobe ? `其中 ${avgBusy.nprobe} 张卡没有 worker 数据，按探针此刻瞬时值计入（含保活）。` : "",
+  ].filter(Boolean).join("\n");
+  const gpuNotes = [whole, U.tip, mine ? mine.tip : "", notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
+  map.gpu = {
+    id: "gpu",
+    title: `GPU 利用率 · ${gl.length} 卡 · 整机`,
+    help: gpuHelp,
+    body: kpiOvHtml({
+      stats: gpuStats,
+      tags: gpuTags,
+      viz: `<div class="kpop-viz-hd"><span>近 6 小时利用率趋势</span><span>${gpuSum ? "平均与极值包络" : gl.length > 1 ? "各卡折线" : "整卡曲线"}</span></div>${gPopChart}`,
+    }) + kpiSecHtml("各卡利用率、温度与功耗", gRanked.map(({g, t}) => kpiItemHtml({
+      main: `${esc(g.host.label)} · GPU${g.index} <span class="mut sm">${esc(g.name || "")}</span>`,
+      val: `${esc(t.big)} <span class="mut sm">(${esc(t.span)})</span>`,
+      sub: [t.sub ? esc(t.sub) : "", `温度 ${f1(g.temp, 0)}°C`, `功耗 ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`].filter(Boolean).join(" · "),
+    })).join(""), gRanked.length),
+  };
+  return kpiCardHtml("gpu", `GPU 利用率 · ${gl.length} 卡 · 整机`,
+    `${U.big.replace("%", "")}<small>%${U.span && U.span !== "此刻" ? " " + U.span : ""}${gl.length > 1 ? " 平均" : ""}</small>`,
+    gChart, gSub.join("<br>"), kpiTipText(gpuNotes.join("\n")));
+}
+
+function kpiMemCard(map, gl, {multi, gpuSum, gname, dot, runN}) {
+  const used = sum(gl.map(g => g.mem_used)) / 1024, tot = sum(gl.map(g => g.mem_total)) / 1024;     // 显存探针给的是 MiB
+  const procs = D.hosts.flatMap(h => (h.gpu_procs || []).map(p => ({...p, host: h})));
+  let memFull = 0, memUse = 0, memIdle = 0;
+  for (const g of gl) {
+    const f = g.mem_total ? g.mem_used / g.mem_total : 0;
+    if (f > 0.9) memFull++; else if (f > 0.1) memUse++; else memIdle++;
+  }
+  const memSum = gl.length > 4;
+  const fullUsed = sum(gl.filter(g => g.mem_total && g.mem_used / g.mem_total > 0.9).map(g => g.mem_used)) / 1024;
+  const normUsed = Math.max(0, used - fullUsed);
+  const totBar = segBar(tot > 0 ? [{w: fullUsed / tot * 100, bg: "var(--bad)"}, {w: normUsed / tot * 100, bg: "var(--accent)"}] : [], {
+    cls: "meter", tip: `总已用 ${f1(used)} / ${f1(tot, 0)} GiB（余 ${f1(Math.max(0, tot - used))} GiB）`,
+  });
+  const memBar = memSum ? totBar
+    : `<div class="segs">${gl.map((g, k) => {
+      const f = g.mem_used / g.mem_total, c = f > 0.9 ? "var(--bad)" : CC[k % CC.length];
+      return `<span class="sg" style="flex:${g.mem_total}"><i style="width:${f * 100}%;background:${c}"></i></span>`;
+    }).join("")}</div>`;
+  let memSub;
+  if (gpuSum) {
+    const byFree = [...gl].sort((a, b) => (a.mem_total - a.mem_used) - (b.mem_total - b.mem_used));
+    const tight = byFree[0], loose = byFree[byFree.length - 1];
+    const ext = `紧 ${esc(gname(tight))} ${f1((tight.mem_total - tight.mem_used) / 1024, 0)}G · 宽 ${esc(gname(loose))} ${f1((loose.mem_total - loose.mem_used) / 1024, 0)}G`;
+    memSub = memSum
+      ? `${memFull ? `<span style="color:var(--bad);font-weight:600">满 ${memFull}</span>` : "满 0"} · 用 ${memUse} · 闲 ${memIdle}<br>${ext}`
+      : `${memFull ? `<span style="color:var(--bad);font-weight:600">${memFull} 卡 >90%</span> · ` : ""}${ext}`;
+  } else {
+    memSub = gl.length > 1 ? gl.map((g, k) => dot(k, `${esc(gname(g))} 余${f1((g.mem_total - g.mem_used) / 1024, 0)}G`)).join(" · ")
+      : `${procs.length} 个进程 · 余 ${f1(tot - used, 0)} GiB`;
+  }
+  const mCards = [...gl].sort((a, b) => (b.mem_total ? b.mem_used / b.mem_total : 0) - (a.mem_total ? a.mem_used / a.mem_total : 0));
+  const mProcs = [...procs].sort((a, b) => (b.mem || 0) - (a.mem || 0));
+  const whole = `整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 ${runN} 个任务`;
+  const memNotes = [whole, `总已用 ${f1(used)} / ${f1(tot, 0)} GiB（余 ${f1(tot - used)} GiB）`,
+    memSum ? `满载(>90%) ${memFull} · 在用 ${memUse} · 空闲 ${memIdle}` : "", `共 ${gl.length} 卡，${mProcs.length} 个 GPU 进程`].filter(Boolean);
+  map.mem = {
+    id: "mem",
+    title: `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
+    help: "整台主机的 GPU 显存占用（含同机别的项目与 labmon 之外的进程）；单卡占用超 90% 标为满载，≤ 10% 标为空闲。",
+    body: kpiOvHtml({
+      stats: [
+        {label: "总已用", val: `${f1(used)}<small> / ${f1(tot, 0)} GiB</small>`, sub: tot > 0 ? `占比 ${f1(used / tot * 100, 0)}%` : ""},
+        {label: "总剩余", val: `${f1(Math.max(0, tot - used))}<small> GiB</small>`},
+        {label: "GPU 进程", val: `${mProcs.length}<small> 个</small>`},
+      ],
+      tags: [
+        {text: `满 ${memFull}`, cls: memFull > 0 ? "b-bad" : "b-mute", tip: "显存占用 > 90%"},
+        {text: `用 ${memUse}`, cls: memUse > 0 ? "b-info" : "b-mute", tip: "显存占用 10% – 90%"},
+        {text: `闲 ${memIdle}`, cls: memIdle > 0 ? "b-ok" : "b-mute", tip: "显存占用 ≤ 10%"},
+        {text: `本项目在跑 ${runN} 个任务`, cls: runN > 0 ? "b-ok" : "b-mute"},
+      ],
+      viz: totBar,
+    }) + kpiSecHtml("各卡显存", mCards.map(g => {
+      const frac = g.mem_total ? g.mem_used / g.mem_total : 0, hi = frac > 0.9;
+      return kpiItemHtml({
+        main: `${esc(g.host.label)} · GPU${g.index}`,
+        val: `${f1(g.mem_used / 1024)} / ${f1(g.mem_total / 1024, 0)} GiB`,
+        valCls: hi ? "bad" : "",
+        meter: segBar([{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : "var(--accent)"}], {cls: "meter"}),
+        sub: `剩余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB（${f1(frac * 100, 0)}%）${hi ? " · 满载" : ""}`,
+        level: hi ? "bad" : "",
+      });
+    }).join(""), mCards.length)
+      + kpiSecHtml("GPU 进程", mProcs.length ? mProcs.map(p => kpiItemHtml({
+        main: `${multi ? esc(hostShort(p.host)) + " · " : ""}PID ${esc(p.pid)}`,
+        val: `${f1((p.mem || 0) / 1024)} GiB`,
+        cmd: esc(p.cmd || "—"),
+      })).join("") : `<div class="kpop-note" style="margin:0">无 GPU 进程</div>`, mProcs.length),
+  };
+  return kpiCardHtml("mem", `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
+    `${f1(used, 0)}<small> / ${f1(tot, 0)} GiB</small>`, memBar, memSub, kpiTipText(memNotes.join("\n")));
+}
+
+function kpiCpuCard(map, hostColorIdx, since) {
+  const cl = D.hosts.filter(h => h.ok && !h.pool && !h.returned).map(h => ({h, c: cpuView(h)})).filter(x => x.c.has);
+  if (!cl.length) return "";
+  const cpuSum = cl.length >= 4;
+  const cpuColor = (h, k) => cl.length === 1 ? "var(--cpu)" : CC[(hostColorIdx.get(h.id) ?? k) % CC.length];
+  const dot = (h, k, txt) => `<span class="nw"><span class="cdot" style="background:${cpuColor(h, k)}"></span> ${txt}</span>`;
+  const series = cl.map(({h, c}, k) => ({
+    name: cl.length > 1 ? hostShort(h) : "",
+    color: cpuColor(h, k),
+    prio: c.alert ? 3 : c.throttled ? 2 : c.high ? 1 : 0,
+    pts: HIST(h.id).filter(r => r.cpu_pct != null).map(r => [r.t, Math.min(100, Math.max(0, r.cpu_pct))]),
+  }));
+  const pcts = cl.map(x => x.c.pct).filter(v => v != null);
+  const avgPct = pcts.length ? avg(pcts) : null;
+  const worst = cl.some(x => x.c.level === "bad") ? "bad" : cl.some(x => x.c.level === "warn") ? "warn" : "";
+  const big = cl.length === 1
+    ? (cl[0].c.pct != null ? `${f1(cl[0].c.pct, 0)}<small>%${cl[0].c.core ? " · " + esc(cl[0].c.core) : ""}</small>` : `${esc(cl[0].c.core || "—")}`)
+    : (avgPct != null ? `${f1(avgPct, 0)}<small>% 平均</small>` : "—");
+  const item = ({h, c}, k) => {
+    const tag = c.thrStr ? ` <span style="color:var(--${c.level || "warn"});font-weight:600">${esc(c.thrStr)}</span>`
+      : c.high ? ` <span style="color:var(--warn);font-weight:600">高占用</span>` : "";
+    const val = cl.length > 1 ? (c.pctStr || c.core || "—") : c.short;
+    const txt = `${cl.length > 1 ? esc(hostShort(h)) + " " : "CPU "}<span style="${c.level ? `color:var(--${c.level})` : ""}">${esc(val)}</span>${tag}`;
+    return cl.length > 1 ? dot(h, k, txt) : txt;
+  };
+  const thrH = cl.filter(x => x.c.alert || x.c.throttled).sort((a, b) => (b.c.alert - a.c.alert) || ((b.c.thr ?? 0) - (a.c.thr ?? 0)));
+  const hiH = cl.filter(x => !x.c.alert && !x.c.throttled && x.c.high).sort((a, b) => (b.c.pct ?? 0) - (a.c.pct ?? 0));
+  const extras = cpuSum ? cl.map((x, k) => ({x, se: series[k]}))
+    .filter(({x}) => x.c.alert || x.c.throttled || x.c.high)
+    .sort((a, b) => (b.se.prio - a.se.prio) || ((b.x.c.thr ?? 0) - (a.x.c.thr ?? 0)) || ((b.x.c.pct ?? 0) - (a.x.c.pct ?? 0)))
+    .slice(0, 2)
+    .map(({x, se}) => ({...se, color: x.c.alert ? "var(--bad)" : "var(--warn)", w: 1.6})) : [];
+  const drawChart = H => cpuSum
+    ? summaryChart(series, {t0: since, t1: NOW, ymax: 100, H, color: "var(--cpu)", extras, fmt: v => f1(v, 0) + "%"})
+    : chart({series, t0: since, t1: NOW, ymax: 100, H, area: cl.length === 1, fmt: v => f1(v, 0) + "%"});
+  const cChart = drawChart(22), cPopChart = drawChart(56);
+  let cSub;
+  if (cpuSum) {
+    const fmtNames = xs => xs.slice(0, 2).map(x => esc(hostShort(x.h))).join("、") + (xs.length > 2 ? " 等" : "");
+    const warnParts = [];
+    if (thrH.length) warnParts.push(`<span style="color:${thrH.some(x => x.c.alert) ? "var(--bad)" : "var(--warn)"};font-weight:600">${thrH.length} 台限流（${fmtNames(thrH)}）</span>`);
+    if (hiH.length) warnParts.push(`<span style="color:var(--warn);font-weight:600">${hiH.length} 台高占用（${fmtNames(hiH)}）</span>`);
+    const byPct = cl.filter(x => x.c.pct != null).sort((a, b) => b.c.pct - a.c.pct);
+    const ext = byPct.length >= 2
+      ? `高 ${esc(hostShort(byPct[0].h))} ${f1(byPct[0].c.pct, 0)}% · 低 ${esc(hostShort(byPct[byPct.length - 1].h))} ${f1(byPct[byPct.length - 1].c.pct, 0)}%`
+      : byPct.length === 1 ? `高 ${esc(hostShort(byPct[0].h))} ${f1(byPct[0].c.pct, 0)}%` : "";
+    cSub = warnParts.length ? [warnParts.join(" · "), ext].filter(Boolean).join("<br>") : ext;
+  } else {
+    cSub = cl.map(item).join(" · ");
+  }
+  const cRanked = [...cl].sort((a, b) => {
+    const pa = a.c.alert ? 3 : a.c.throttled ? 2 : a.c.high ? 1 : 0;
+    const pb = b.c.alert ? 3 : b.c.throttled ? 2 : b.c.high ? 1 : 0;
+    return (pb - pa) || ((b.c.pct ?? -1) - (a.c.pct ?? -1));
+  });
+  const thrLvl = thrH.some(x => x.c.alert) ? "bad" : thrH.length ? "warn" : "";
+  const cpuNotes = [
+    "整台主机的容器 CPU 占用（含同机别的项目与 labmon 之外的进程）；按容器配额换算，无配额时按可用核数换算",
+    [`共 ${cl.length} 台`, avgPct != null ? `平均 ${f1(avgPct, 0)}%` : "", thrH.length ? `${thrH.length} 台限流` : "", hiH.length ? `${hiH.length} 台高占用` : ""].filter(Boolean).join(" · "),
+  ];
+  map.cpu = {
+    id: "cpu",
+    title: `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
+    help: "整台主机的容器 CPU 占用（含同机别的项目与 labmon 之外的进程）；按容器配额换算占比，无配额时按可用核数换算。占用 ≥ 85% 标为高占用，近 1 分钟受配额限流时高亮提醒。",
+    body: kpiOvHtml({
+      stats: [
+        {label: "主机数", val: `${cl.length}<small> 台</small>`},
+        {label: "平均占用", val: avgPct != null ? `${f1(avgPct, 0)}<small>%</small>` : "—", sub: cl.length === 1 && cl[0].c.core ? cl[0].c.core : ""},
+        {label: "限流", val: `${thrH.length}<small> 台</small>`, cls: thrLvl, valCls: thrLvl},
+        {label: "高占用", val: `${hiH.length}<small> 台</small>`, cls: hiH.length ? "warn" : "", valCls: hiH.length ? "warn" : ""},
+      ],
+      viz: `<div class="kpop-viz-hd"><span>近 6 小时 CPU 趋势</span><span>${cpuSum ? "平均与极值包络" : cl.length > 1 ? "各主机折线" : "整机曲线"}</span></div>${cPopChart}`,
+    }) + kpiSecHtml("各主机容器 CPU 与限流", cRanked.map(({h, c}) => {
+      const details = c.tip.split("\n").slice(1);
+      const extraNote = !c.quota && c.cpus ? `无容器配额，按 ${c.cpus} 可用核换算` : "";
+      return kpiItemHtml({
+        main: esc(h.label),
+        val: esc(c.short),
+        valCls: c.level || "",
+        sub: [extraNote, ...details].filter(Boolean).map(esc).join(" · "),
+        level: c.level || "",
+      });
+    }).join(""), cRanked.length),
+  };
+  return kpiCardHtml("cpu", `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
+    big, cChart, cSub, kpiTipText(cpuNotes.join("\n")), worst ? `color:var(--${worst})` : "");
+}
+
+function kpiJobsCard(map) {
+  const real = D.jobs.filter(j => !j.hold);
+  const n = s => real.filter(j => j.status === s).length, total = real.length;
+  if (!total) return "";
+  const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
+  const jobsNotes = [
+    `共 ${total} 个任务：完成 ${n("done")} · 运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · 失败 ${n("failed")}` : ""}`,
+    `活跃车道 ${actL.length} 条${doneL.length ? ` · 已跑完 ${doneL.length} 条（共 ${sum(doneL.map(l => l.total || 0))} 个任务，不占车道编号）` : ""}`,
+  ];
+  const bar = segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter", tip: jobsNotes[0]});
+  const laneRow = l => {
+    const k = laneKind(l);
+    const lvl = k === "gone" || k === "returned" ? "bad" : k === "paused" || k === "holding" || k === "waiting" ? "warn" : "";
+    return kpiItemHtml({
+      main: esc(laneName(l, D.hosts)),
+      val: `${l.done ?? 0} / ${l.total ?? 0}`,
+      valCls: lvl,
+      sub: esc(laneState(l)),
+      level: lvl,
+    });
+  };
+  const jobSecs = [];
+  if (actL.length) jobSecs.push(kpiSecHtml("活跃车道", actL.map(laneRow).join(""), actL.length));
+  if (doneL.length) jobSecs.push(kpiSecHtml("已跑完车道", doneL.map(laneRow).join(""), doneL.length));
+  const title = `任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}`;
+  map.jobs = {
+    id: "jobs",
+    title,
+    help: "",
+    body: kpiOvHtml({
+      stats: [
+        {label: "完成", val: `${n("done")}`, valCls: n("done") ? "ok" : "", sub: `${f1(n("done") / total * 100, 0)}%`},
+        {label: "运行", val: `${n("running")}`, valCls: n("running") ? "accent" : ""},
+        {label: "排队", val: `${n("queued")}`},
+        {label: "失败", val: `${n("failed")}`, cls: n("failed") ? "bad" : "", valCls: n("failed") ? "bad" : ""},
+      ],
+      viz: bar,
+      foot: `共 ${total} 个任务 · 活跃车道 ${actL.length} 条${doneL.length ? ` · 已跑完 ${doneL.length} 条（不占车道编号）` : ""}`,
+    }) + jobSecs.join(""),
+  };
+  return kpiCardHtml("jobs", esc(title), `${n("done")}<small> / ${total} 完成</small>`, bar,
+    `运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · <span style="color:var(--bad)">失败 ${n("failed")}</span>` : ""}`,
+    kpiTipText(jobsNotes.join("\n")));
+}
+
+function kpiDiskCard(map) {
+  const ms = D.hosts.flatMap(h => (h.mounts || []).map(m => ({label: m.label, avail: m.avail_gb, total: m.total_gb, used_pct: m.used_pct, min: m.min_gb != null ? m.min_gb : null, host: h}))), sd = D.storage || {};
+  if (sd.total) ms.push({label: "共享盘", avail: sd.free / GIB, total: sd.total / GIB, used_pct: 100 * (1 - sd.free / sd.total), min: sd.warn_gb ?? null, host: null});
+  if (!ms.length) return "";
+  ms.sort((a, b) => (a.avail - (a.min || 0)) - (b.avail - (b.min || 0)));
+  const m = ms[0], low = m.min != null && m.avail < m.min;
+  const lowCnt = ms.filter(x => x.min != null && x.avail < x.min).length;
+  const diskNotes = [
+    `共 ${ms.length} 个挂载点${lowCnt ? `，${lowCnt} 个低于告警线` : ""}`,
+    `最紧：${m.host ? m.host.label + " " : ""}${m.label} 剩 ${f1(m.avail)} / ${f1(m.total, 0)} GiB${m.min != null ? `（告警线 ${f1(m.min, 0)} GiB）` : ""}`,
+  ];
+  map.disk = {
+    id: "disk",
+    title: `磁盘余量 · ${ms.length} 个挂载点`,
+    help: "汇总各主机挂载点（GB 换算 GiB，与主机页同口径）及共享盘余量，按距告警线的紧迫程度升序排列。",
+    body: kpiOvHtml({
+      stats: [
+        {label: "最紧余量", val: `${f1(m.avail)}<small> GiB</small>`, cls: low ? "bad" : "", valCls: low ? "bad" : "", sub: `${m.host ? hostShort(m.host) + " " : ""}${m.label}`},
+        {label: "挂载点", val: `${ms.length}<small> 个</small>`},
+        {label: "低于告警线", val: `${lowCnt}<small> 个</small>`, cls: lowCnt ? "bad" : "", valCls: lowCnt ? "bad" : ""},
+      ],
+      foot: m.min != null ? `最紧挂载点告警线 ${f1(m.min, 0)} GiB · 总容量 ${f1(m.total, 0)} GiB` : `最紧挂载点总容量 ${f1(m.total, 0)} GiB`,
+    }) + kpiSecHtml("各挂载点余量（按紧迫度排序）", ms.map(x => {
+      const xLow = x.min != null && x.avail < x.min;
+      return kpiItemHtml({
+        main: esc(`${x.host ? x.host.label + " " : ""}${x.label}`),
+        val: `剩 ${f1(x.avail)} / ${f1(x.total, 0)} GiB`,
+        valCls: xLow ? "bad" : "",
+        meter: segBar([{w: Math.min(100, x.used_pct || 0), bg: xLow ? "var(--bad)" : "var(--muted)"}], {
+          cls: "meter",
+          marks: x.min != null && x.total ? `<b style="left:${Math.max(0, Math.min(100, (1 - x.min / x.total) * 100))}%"></b>` : "",
+        }),
+        sub: [`已用 ${f1(x.used_pct, 0)}%`, x.min != null ? `告警线 ${f1(x.min, 0)} GiB${xLow ? " · 低于告警线" : ""}` : ""].filter(Boolean).join(" · "),
+        level: xLow ? "bad" : "",
+      });
+    }).join(""), ms.length),
+  };
+  return kpiCardHtml("disk", "磁盘余量", `${f1(m.avail)}<small> GiB</small>`,
+    segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null && m.total ? `<b style="left:${Math.max(0, Math.min(100, (1 - m.min / m.total) * 100))}%"></b>` : ""}),
+    `${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}`,
+    kpiTipText(diskNotes.join("\n")), low ? "color:var(--bad)" : "");
+}
+
+function kpis() {
+  const out = [], map = {}, since = NOW - 6 * 3600;
+  out.push(kpiDoneCard(map));
   // 2) GPU 与 3) 显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
   // 保留每张卡在所属主机 h.gpus 内的位置下标 _gi，修复非连续卡号下按物理编号索引错位取值的 Bug（#889）
   const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map((g, gi) => ({...g, _gi: gi, host: h})) : []);
@@ -633,276 +990,14 @@ function kpis() {
     const gpuSum = gl.length >= 4;
     const gname = g => multi ? hostShort(g.host) + ((g.host.gpus || []).length > 1 ? "·" + g.index : "") : "GPU" + g.index;
     const dot = (k, txt) => `<span class="nw"><span class="cdot" style="background:${CC[k % CC.length]}"></span> ${txt}</span>`;
-    // 利用率：近 10 分钟的吃满程度（只有保活时按 0，worker 的 10 秒样本，#51、#665），utilText 出字；曲线同样是各卡近 10 分钟平均
-    const series = gl.map((g, k) => ({name: gl.length > 1 ? gname(g) : "", color: CC[k % CC.length],
-      pts: HIST(g.host.id).filter(r => r.busy && r.busy[g._gi] != null).map(r => [r.t, r.busy[g._gi]])}));
-    const ut = g => utilText(gpuBusy(g.host, g.index), g.util), U = utilText(utilAvg(gl.map(g => gpuBusy(g.host, g.index)), gl.map(g => g.util)));
-    const mine = utilMine(D.gpu_mine);
-    // 卡与显存是整台主机的（含同机别的项目与 labmon 之外的进程）：本项目没任务在跑时写明，免得看成自己的
-    const whole = "整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 " + D.jobs.filter(j => j.status === "running" && !j.hold).length + " 个任务";
-    // 是不是别人在用按此刻值判（只有保活时按 0）：近 10 分钟平均里可能还有本项目刚跑完的负载（#54 审查）
-    const notMine = !D.jobs.some(j => j.status === "running" && !j.hold) && (avg(gl.map(g => gpuBusy(g.host, g.index)?.now ?? g.util)) || 0) > 5;
-    const gRows = gl.map((g, k) => ({g, k, t: ut(g)}));
-    const gRanked = [...gRows].sort((a, b) => (b.t.v ?? -1) - (a.t.v ?? -1));
-    let gSub;
-    if (gpuSum) {
-      const ranked = gRanked.filter(x => x.t.v != null);
-      const hi = ranked[0], lo = ranked[ranked.length - 1];
-      const ext = hi && lo ? (hi.g === lo.g || Math.round(hi.t.v) === Math.round(lo.t.v)
-        ? `全卡 ${hi.t.big}`
-        : `高 ${esc(gname(hi.g))} ${hi.t.big} · 低 ${esc(gname(lo.g))} ${lo.t.big}`) : "";
-      // 多机摘要模式下保底保留「非本项目在跑」与「本项目近 24 小时」，绝不被 2 行截断吞掉
-      gSub = notMine
-        ? [`<span style="color:var(--warn)">本项目没有任务在跑：是别的项目或进程在用</span>`, mine ? esc(mine.sub) : ext].filter(Boolean)
-        : [ext, mine ? esc(mine.sub) : ""].filter(Boolean);
-    } else {
-      gSub = [gl.length > 1 ? gRows.map(({g, k, t}) => dot(k, `${esc(gname(g))} ${t.big}`)).join(" · ") : esc(U.sub), mine ? esc(mine.sub) : "",
-        notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
-    }
-    const gChart = gpuSum
-      ? summaryChart(series, {t0: since, t1: NOW, ymax: 100, H: 22, color: "var(--accent)", fmt: v => f1(v, 0) + "%"})
-      : chart({series, t0: since, t1: NOW, ymax: 100, H: 22, area: gl.length === 1, fmt: v => f1(v, 0) + "%"});
-    const gpuNotes = [whole, U.tip, mine ? mine.tip : "", notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
-    const gpuHover = kpiTipText(gpuNotes.join("\n"));
-    map.gpu = {
-      id: "gpu",
-      title: `GPU 利用率 · ${gl.length} 卡 · 整机`,
-      body: `<div class="kpop-note">${esc(gpuNotes.join("\n\n"))}</div>`
-        + kpiSecHtml("各卡利用率、温度与功耗", gRanked.map(({g, t}) => kpiItemHtml({
-          main: `${esc(g.host.label)} · GPU${g.index} <span class="mut sm">${esc(g.name || "")}</span>`,
-          val: `${esc(t.big)} <span class="mut sm">(${esc(t.span)})</span>`,
-          sub: [t.sub ? esc(t.sub) : "", `温度 ${f1(g.temp, 0)}°C`, `功耗 ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`].filter(Boolean).join(" · "),
-        })).join(""), gRanked.length),
-    };
-    out.push(kpiCardHtml("gpu", `GPU 利用率 · ${gl.length} 卡 · 整机`,
-      `${U.big.replace("%", "")}<small>%${U.span && U.span !== "此刻" ? " " + U.span : ""}${gl.length > 1 ? " 平均" : ""}</small>`,
-      gChart, gSub.join("<br>"), gpuHover));
-
-    const used = sum(gl.map(g => g.mem_used)) / 1024, tot = sum(gl.map(g => g.mem_total)) / 1024;     // 显存探针给的是 MiB
-    const procs = D.hosts.flatMap(h => (h.gpu_procs || []).map(p => ({...p, host: h})));
-    let memFull = 0, memUse = 0, memIdle = 0;
-    for (const g of gl) {
-      const f = g.mem_total ? g.mem_used / g.mem_total : 0;
-      if (f > 0.9) memFull++; else if (f > 0.1) memUse++; else memIdle++;
-    }
-    // ≤ 4 卡保留逐卡分段条；> 4 卡改为总显存进度条 + 分桶摘要，与 GPU 多机摘要风格对齐（#259、#473）
-    const memSum = gl.length > 4;
-    let memBar;
-    if (memSum) {
-      const fullUsed = sum(gl.filter(g => g.mem_total && g.mem_used / g.mem_total > 0.9).map(g => g.mem_used)) / 1024;
-      const normUsed = Math.max(0, used - fullUsed);
-      memBar = segBar(tot > 0 ? [{w: fullUsed / tot * 100, bg: "var(--bad)"}, {w: normUsed / tot * 100, bg: "var(--accent)"}] : [], {cls: "meter"});
-    } else {
-      const segs = gl.map((g, k) => {
-        const f = g.mem_used / g.mem_total, c = f > 0.9 ? "var(--bad)" : CC[k % CC.length];
-        return `<span class="sg" style="flex:${g.mem_total}"><i style="width:${f * 100}%;background:${c}"></i></span>`;
-      }).join("");
-      memBar = `<div class="segs">${segs}</div>`;
-    }
-    let memSub;
-    if (gpuSum) {
-      const byFree = [...gl].sort((a, b) => (a.mem_total - a.mem_used) - (b.mem_total - b.mem_used));
-      const tight = byFree[0], loose = byFree[byFree.length - 1];
-      const ext = `紧 ${esc(gname(tight))} ${f1((tight.mem_total - tight.mem_used) / 1024, 0)}G · 宽 ${esc(gname(loose))} ${f1((loose.mem_total - loose.mem_used) / 1024, 0)}G`;
-      memSub = memSum
-        ? `${memFull ? `<span style="color:var(--bad);font-weight:600">满 ${memFull}</span>` : "满 0"} · 用 ${memUse} · 闲 ${memIdle}<br>${ext}`
-        : `${memFull ? `<span style="color:var(--bad);font-weight:600">${memFull} 卡 >90%</span> · ` : ""}${ext}`;
-    } else {
-      memSub = gl.length > 1 ? gl.map((g, k) => dot(k, `${esc(gname(g))} 余${f1((g.mem_total - g.mem_used) / 1024, 0)}G`)).join(" · ")
-        : `${procs.length} 个进程 · 余 ${f1(tot - used, 0)} GiB`;
-    }
-    const mCards = [...gl].sort((a, b) => (b.mem_total ? b.mem_used / b.mem_total : 0) - (a.mem_total ? a.mem_used / a.mem_total : 0));
-    const mProcs = [...procs].sort((a, b) => (b.mem || 0) - (a.mem || 0));
-    const mBucketLine = `满载(>90%) ${memFull} · 在用 ${memUse} · 空闲 ${memIdle}`;
-    const memNotes = [whole, `总已用 ${f1(used)} / ${f1(tot, 0)} GiB（余 ${f1(tot - used)} GiB）`, memSum ? mBucketLine : "", `共 ${gl.length} 卡，${mProcs.length} 个 GPU 进程`].filter(Boolean);
-    const memHover = kpiTipText(memNotes.join("\n"));
-    map.mem = {
-      id: "mem",
-      title: `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
-      body: `<div class="kpop-note">${esc(memNotes.join("\n"))}</div>`
-        + kpiSecHtml("各卡显存", mCards.map(g => {
-          const frac = g.mem_total ? g.mem_used / g.mem_total : 0, hi = frac > 0.9;
-          return kpiItemHtml({
-            main: `${esc(g.host.label)} · GPU${g.index}`,
-            val: `${f1(g.mem_used / 1024)} / ${f1(g.mem_total / 1024, 0)} GiB`,
-            valCls: hi ? "bad" : "",
-            meter: segBar([{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : "var(--accent)"}], {cls: "meter"}),
-            sub: `剩余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB（${f1(frac * 100, 0)}%）${hi ? " · 满载" : ""}`,
-            level: hi ? "bad" : "",
-          });
-        }).join(""), mCards.length)
-        + kpiSecHtml("GPU 进程", mProcs.length ? mProcs.map(p => kpiItemHtml({
-          main: `${multi ? esc(hostShort(p.host)) + " · " : ""}PID ${esc(p.pid)}`,
-          val: `${f1((p.mem || 0) / 1024)} GiB`,
-          cmd: esc(p.cmd || "—"),
-        })).join("") : `<div class="kpop-note" style="margin:0">无 GPU 进程</div>`, mProcs.length),
-    };
-    out.push(kpiCardHtml("mem", `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
-      `${f1(used, 0)}<small> / ${f1(tot, 0)} GiB</small>`, memBar, memSub, memHover));
+    const runN = D.jobs.filter(j => j.status === "running" && !j.hold).length;
+    const ctx = {multi, gpuSum, gname, dot, runN, since};
+    out.push(kpiGpuCard(map, gl, ctx));
+    out.push(kpiMemCard(map, gl, ctx));
   }
-
-  // 4) CPU 占用：整机容器 CPU 实时核数/配额与百分比，限流或高占用给出清晰颜色提示（#208）；≥ 4 台切换多机摘要模式，异常主机前置（#259）
-  const cl = D.hosts.filter(h => h.ok && !h.pool && !h.returned).map(h => ({h, c: cpuView(h)})).filter(x => x.c.has);
-  if (cl.length) {
-    const cpuSum = cl.length >= 4;
-    const cpuColor = (h, k) => cl.length === 1 ? "var(--cpu)" : CC[(hostColorIdx.get(h.id) ?? k) % CC.length];
-    const dot = (h, k, txt) => `<span class="nw"><span class="cdot" style="background:${cpuColor(h, k)}"></span> ${txt}</span>`;
-    const series = cl.map(({h, c}, k) => ({
-      name: cl.length > 1 ? hostShort(h) : "",
-      color: cpuColor(h, k),
-      prio: c.alert ? 3 : c.throttled ? 2 : c.high ? 1 : 0,
-      pts: HIST(h.id).filter(r => r.cpu_pct != null).map(r => [r.t, Math.min(100, Math.max(0, r.cpu_pct))]),
-    }));
-    const pcts = cl.map(x => x.c.pct).filter(v => v != null);
-    const avgPct = pcts.length ? avg(pcts) : null;
-    const worst = cl.some(x => x.c.level === "bad") ? "bad" : cl.some(x => x.c.level === "warn") ? "warn" : "";
-    const big = cl.length === 1
-      ? (cl[0].c.pct != null ? `${f1(cl[0].c.pct, 0)}<small>%${cl[0].c.core ? " · " + esc(cl[0].c.core) : ""}</small>`
-        : `${esc(cl[0].c.core || "—")}`)
-      : (avgPct != null ? `${f1(avgPct, 0)}<small>% 平均</small>` : "—");
-    const item = ({h, c}, k) => {
-      const tag = c.thrStr ? ` <span style="color:var(--${c.level || "warn"});font-weight:600">${esc(c.thrStr)}</span>`
-        : c.high ? ` <span style="color:var(--warn);font-weight:600">高占用</span>` : "";
-      const val = cl.length > 1 ? (c.pctStr || c.core || "—") : c.short;
-      const txt = `${cl.length > 1 ? esc(hostShort(h)) + " " : "CPU "}<span style="${c.level ? `color:var(--${c.level})` : ""}">${esc(val)}</span>${tag}`;
-      return cl.length > 1 ? dot(h, k, txt) : txt;
-    };
-    const thrH = cl.filter(x => x.c.alert || x.c.throttled).sort((a, b) => (b.c.alert - a.c.alert) || ((b.c.thr ?? 0) - (a.c.thr ?? 0)));
-    const hiH = cl.filter(x => !x.c.alert && !x.c.throttled && x.c.high).sort((a, b) => (b.c.pct ?? 0) - (a.c.pct ?? 0));
-    let cChart, cSub;
-    if (cpuSum) {
-      const extras = cl.map((x, k) => ({x, se: series[k]}))
-        .filter(({x}) => x.c.alert || x.c.throttled || x.c.high)
-        .sort((a, b) => (b.se.prio - a.se.prio) || ((b.x.c.thr ?? 0) - (a.x.c.thr ?? 0)) || ((b.x.c.pct ?? 0) - (a.x.c.pct ?? 0)))
-        .slice(0, 2)
-        .map(({x, se}) => ({...se, color: x.c.alert ? "var(--bad)" : "var(--warn)", w: 1.6}));
-      cChart = summaryChart(series, {t0: since, t1: NOW, ymax: 100, H: 22, color: "var(--cpu)", extras, fmt: v => f1(v, 0) + "%"});
-      const fmtNames = xs => xs.slice(0, 2).map(x => esc(hostShort(x.h))).join("、") + (xs.length > 2 ? " 等" : "");
-      const warnParts = [];
-      if (thrH.length) {
-        const col = thrH.some(x => x.c.alert) ? "var(--bad)" : "var(--warn)";
-        warnParts.push(`<span style="color:${col};font-weight:600">${thrH.length} 台限流（${fmtNames(thrH)}）</span>`);
-      }
-      if (hiH.length) warnParts.push(`<span style="color:var(--warn);font-weight:600">${hiH.length} 台高占用（${fmtNames(hiH)}）</span>`);
-      const byPct = cl.filter(x => x.c.pct != null).sort((a, b) => b.c.pct - a.c.pct);
-      const ext = byPct.length >= 2
-        ? `高 ${esc(hostShort(byPct[0].h))} ${f1(byPct[0].c.pct, 0)}% · 低 ${esc(hostShort(byPct[byPct.length - 1].h))} ${f1(byPct[byPct.length - 1].c.pct, 0)}%`
-        : byPct.length === 1 ? `高 ${esc(hostShort(byPct[0].h))} ${f1(byPct[0].c.pct, 0)}%` : "";
-      cSub = warnParts.length ? [warnParts.join(" · "), ext].filter(Boolean).join("<br>") : ext;
-    } else {
-      cChart = chart({series, t0: since, t1: NOW, ymax: 100, H: 22, area: cl.length === 1, fmt: v => f1(v, 0) + "%"});
-      cSub = cl.map(item).join(" · ");
-    }
-    const cRanked = [...cl].sort((a, b) => {
-      const pa = a.c.alert ? 3 : a.c.throttled ? 2 : a.c.high ? 1 : 0;
-      const pb = b.c.alert ? 3 : b.c.throttled ? 2 : b.c.high ? 1 : 0;
-      return (pb - pa) || ((b.c.pct ?? -1) - (a.c.pct ?? -1));
-    });
-    const cpuNotes = [
-      "整台主机的容器 CPU 占用（含同机别的项目与 labmon 之外的进程）；按容器配额换算，无配额时按可用核数换算",
-      [
-        `共 ${cl.length} 台`,
-        avgPct != null ? `平均 ${f1(avgPct, 0)}%` : "",
-        thrH.length ? `${thrH.length} 台限流` : "",
-        hiH.length ? `${hiH.length} 台高占用` : "",
-      ].filter(Boolean).join(" · "),
-    ];
-    const cpuHover = kpiTipText(cpuNotes.join("\n"));
-    map.cpu = {
-      id: "cpu",
-      title: `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
-      body: `<div class="kpop-note">${esc(cpuNotes.join("\n"))}</div>`
-        + kpiSecHtml("各主机容器 CPU 与限流", cRanked.map(({h, c}) => {
-          const details = c.tip.split("\n").slice(1);
-          const extraNote = !c.quota && c.cpus ? `无容器配额，按 ${c.cpus} 可用核换算` : "";
-          return kpiItemHtml({
-            main: esc(h.label),
-            val: esc(c.short),
-            valCls: c.level || "",
-            sub: [extraNote, ...details].filter(Boolean).map(esc).join(" · "),
-            level: c.level || "",
-          });
-        }).join(""), cRanked.length),
-    };
-    out.push(kpiCardHtml("cpu", `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
-      big, cChart, cSub, cpuHover, worst ? `color:var(--${worst})` : ""));
+  for (const html of [kpiCpuCard(map, hostColorIdx, since), kpiJobsCard(map), kpiDiskCard(map), kpiUsageCard(map)]) {
+    if (html) out.push(html);
   }
-
-  // 5) 任务
-  const real = D.jobs.filter(j => !j.hold);
-  const n = s => real.filter(j => j.status === s).length, total = real.length;
-  if (total) {
-    const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
-    const jobsNotes = [
-      `共 ${total} 个任务：完成 ${n("done")} · 运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · 失败 ${n("failed")}` : ""}`,
-      `活跃车道 ${actL.length} 条${doneL.length ? ` · 已跑完 ${doneL.length} 条（共 ${sum(doneL.map(l => l.total || 0))} 个任务，不占车道编号）` : ""}`,
-    ];
-    const jobsHover = kpiTipText(jobsNotes.join("\n"));
-    const laneRow = l => {
-      const k = laneKind(l);
-      const lvl = k === "gone" || k === "returned" ? "bad" : k === "paused" || k === "holding" || k === "waiting" ? "warn" : "";
-      return kpiItemHtml({
-        main: esc(laneName(l, D.hosts)),
-        val: `${l.done ?? 0} / ${l.total ?? 0}`,
-        valCls: lvl,
-        sub: esc(laneState(l)),
-        level: lvl,
-      });
-    };
-    const jobSecs = [];
-    if (actL.length) jobSecs.push(kpiSecHtml("活跃车道", actL.map(laneRow).join(""), actL.length));
-    if (doneL.length) jobSecs.push(kpiSecHtml("已跑完车道", doneL.map(laneRow).join(""), doneL.length));
-    map.jobs = {
-      id: "jobs",
-      title: `任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}`,
-      body: `<div class="kpop-note">${esc(jobsNotes.join("\n"))}</div>${jobSecs.join("")}`,
-    };
-    out.push(kpiCardHtml("jobs", `任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}`,
-      `${n("done")}<small> / ${total} 完成</small>`,
-      segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter"}),
-      `运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · <span style="color:var(--bad)">失败 ${n("failed")}</span>` : ""}`,
-      jobsHover));
-  }
-
-  // 6) 磁盘余量：各主机的挂载点（采集给的是 GB，换成 GiB，与主机页同一口径）加上组里共用的共享盘（看板的共享盘统计，项目快照的 storage），显示离告警线最近的一块，点击列出全部
-  const ms = D.hosts.flatMap(h => (h.mounts || []).map(m => ({label: m.label, avail: m.avail_gb, total: m.total_gb, used_pct: m.used_pct, min: m.min_gb != null ? m.min_gb : null, host: h}))), sd = D.storage || {};
-  if (sd.total) ms.push({label: "共享盘", avail: sd.free / GIB, total: sd.total / GIB, used_pct: 100 * (1 - sd.free / sd.total), min: sd.warn_gb ?? null, host: null});
-  if (ms.length) {
-    ms.sort((a, b) => (a.avail - (a.min || 0)) - (b.avail - (b.min || 0)));
-    const m = ms[0], low = m.min != null && m.avail < m.min;
-    const lowCnt = ms.filter(x => x.min != null && x.avail < x.min).length;
-    const diskNotes = [
-      `共 ${ms.length} 个挂载点${lowCnt ? `，${lowCnt} 个低于告警线` : ""}`,
-      `最紧：${m.host ? m.host.label + " " : ""}${m.label} 剩 ${f1(m.avail)} / ${f1(m.total, 0)} GiB${m.min != null ? `（告警线 ${f1(m.min, 0)} GiB）` : ""}`,
-    ];
-    const diskHover = kpiTipText(diskNotes.join("\n"));
-    map.disk = {
-      id: "disk",
-      title: `磁盘余量 · ${ms.length} 个挂载点`,
-      body: `<div class="kpop-note">${esc(diskNotes.join("\n"))}</div>`
-        + kpiSecHtml("各挂载点余量（按紧迫度排序）", ms.map(x => {
-          const xLow = x.min != null && x.avail < x.min;
-          return kpiItemHtml({
-            main: esc(`${x.host ? x.host.label + " " : ""}${x.label}`),
-            val: `剩 ${f1(x.avail)} / ${f1(x.total, 0)} GiB`,
-            valCls: xLow ? "bad" : "",
-            meter: segBar([{w: Math.min(100, x.used_pct || 0), bg: xLow ? "var(--bad)" : "var(--muted)"}], {
-              cls: "meter",
-              marks: x.min != null && x.total ? `<b style="left:${Math.max(0, Math.min(100, (1 - x.min / x.total) * 100))}%"></b>` : "",
-            }),
-            sub: [`已用 ${f1(x.used_pct, 0)}%`, x.min != null ? `告警线 ${f1(x.min, 0)} GiB${xLow ? " · 低于告警线" : ""}` : ""].filter(Boolean).join(" · "),
-            level: xLow ? "bad" : "",
-          });
-        }).join(""), ms.length),
-    };
-    out.push(kpiCardHtml("disk", "磁盘余量", `${f1(m.avail)}<small> GiB</small>`,
-      segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null ? `<b style="left:${(1 - m.min / m.total) * 100}%"></b>` : ""}),
-      `${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}`,
-      diskHover, low ? "color:var(--bad)" : ""));
-  }
-  // 7) 累计用量：独立辅助函数封装，与显存/GPU/CPU/任务/磁盘并列（#1131）
-  const usageCard = kpiUsageCard(map);
-  if (usageCard) out.push(usageCard);
   KPI_MAP = map;
   return `<div class="kpis">${out.join("")}</div>`;
 }
@@ -970,12 +1065,20 @@ function bindKpiViewport(on) {
   } catch (e) {}
 }
 function renderKpiModal(keepScroll = false) {
-  const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"), bd = document.getElementById("kpi-modal-bd");
+  const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"),
+    helpEl = document.getElementById("kpi-modal-help"), bd = document.getElementById("kpi-modal-bd");
   if (!bg || !t || !bd) return;
   const item = KPI_OPEN ? KPI_MAP[KPI_OPEN] : null;
   if (!item) { closeKpi(); return; }
   const prevTop = keepScroll ? bd.scrollTop : 0;
   t.textContent = item.title;
+  if (helpEl) {
+    const helpText = item.help || "";
+    if (helpEl.dataset.help !== helpText) {
+      helpEl.dataset.help = helpText;
+      helpEl.innerHTML = helpText ? `<button type="button" class="kpop-help" aria-label="统计口径说明" ${tip(helpText)}>?</button>` : "";
+    }
+  }
   bd.innerHTML = item.body;
   bg.hidden = false;
   setAppInert(true);
@@ -994,12 +1097,14 @@ function openKpi(id, triggerEl = null) {
   document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
 }
 function closeKpi() {
+  hideTip();
   const prev = KPI_OPEN, trig = KPI_TRIGGER;
   KPI_OPEN = null;
   KPI_TRIGGER = null;
   setAppInert(false);
   bindKpiViewport(false);
-  const bg = document.getElementById("kpi-modal");
+  const bg = document.getElementById("kpi-modal"), helpEl = document.getElementById("kpi-modal-help");
+  if (helpEl) { helpEl.dataset.help = ""; helpEl.innerHTML = ""; }
   if (bg) { bg.hidden = true; bg.style.top = ""; bg.style.height = ""; }
   syncKpiCardState();
   const ret = (trig && trig.isConnected ? trig : null) || (prev ? document.querySelector?.(`.kpi[data-kpi="${prev}"]`) : null);
@@ -2436,6 +2541,19 @@ function render() {
 }
 
 /* ---------- 交互 ---------- */
+// KPI 抽屉标题栏 ? 口径按钮：支持悬停（tipBind）与点击钉住/再点收起（先于 tipBind 对 button 的 hideTip）
+document.addEventListener("click", e => {
+  const hbtn = e.target?.closest?.(".kpop-help[data-tip]");
+  if (!hbtn) return;
+  e.stopImmediatePropagation?.();
+  if (TIPS.pin && TIPS.el === hbtn) { hideTip(); return; }
+  let pt = e;
+  if (!e.clientX && !e.clientY && hbtn.getBoundingClientRect) {
+    const r = hbtn.getBoundingClientRect();
+    pt = {clientX: r.left + r.width / 2, clientY: r.bottom};
+  }
+  pinTip(pt, hbtn.dataset.tip, hbtn);
+});
 // 悬停提示的外壳在 common.js（tipBind）；这里只管曲线的十字线。嵌在看板里时看板会调本页的 hideTip
 const xhHide = () => document.querySelectorAll("svg.ch .xh").forEach(x => x.setAttribute("visibility", "hidden"));
 tipBind({
@@ -2566,8 +2684,9 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { closeKpi(); return; }
     if (e.key === "Tab") {
       const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      const helpBtn = bg?.querySelector?.(".kpop-help");
       const closeBtn = bg?.querySelector?.("[data-kpi-close]");
-      const focusables = [closeBtn, bd].filter(Boolean);
+      const focusables = [helpBtn, closeBtn, bd].filter(Boolean);
       if (focusables.length) {
         e.preventDefault();
         const idx = focusables.indexOf(document.activeElement);

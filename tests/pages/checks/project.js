@@ -46,7 +46,10 @@ function registerProjectOverview(ctx) {
     const tt = tips(kpi); has(tt, "近 10 分钟平均 65%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%"); has(tt, "点击查看完整明细");
     run(P, 'openKpi("gpu")');
     const gMod = el(P, "kpi-modal-bd").innerHTML;
+    has(gMod, 'class="kpop-ov"'); has(gMod, 'style="height:56px"');
+    has(gMod, "1 卡仅保活"); has(gMod, "本项目近 24 小时 63%"); has(gMod, "1 卡无 worker");
     has(gMod, "只有保活（顶到 99%）"); has(gMod, "GPU0"); has(gMod, "88%"); has(gMod, "近 10 分钟"); has(gMod, "90%"); has(gMod, "80%");
+    has(tips(el(P, "kpi-modal-help").innerHTML), "保活按 0 算");
     run(P, "closeKpi()");
     // ≤ 3 卡保持逐卡展示
     const P3 = pjCtx({...PJ, hosts: PJ.hosts.filter(x => x.id !== "srv-h")}, EVN), h3 = app(P3);
@@ -1670,7 +1673,7 @@ function registerProjectKpiDrawer(ctx) {
       id: `n-${i}`, label: `主机 ${i}`, ok: true, stale: false,
       gpus: [0, 1].map(g => ({index: g, name: "H100", util: 10 + i * 5 + g, temp: 50 + i, power: 180 + i * 5, power_limit: 350,
         mem_used: (i === 1 && g === 0 ? 76 : 20 + i * 2) * 1024, mem_total: 80 * 1024})),
-      busy: [0, 1].map(g => ({now: 10 + i * 5 + g, m10: 10 + i * 5 + g, h1: 15 + i * 4, cov: 3600})),
+      busy: [0, 1].map(g => ({i: g, now: 10 + i * 5 + g, m10: 10 + i * 5 + g, h1: 15 + i * 4, d1: 18 + i * 3, cov: 3600, d1cov: 86400})),
       gpu_procs: [0, 1].map(g => ({pid: 10000 + i * 10 + g, mem: (10 + i) * 1024, cmd: `${longCmd} --host n-${i} --gpu ${g}`})),
       cpu: {used: 8 + i, quota: 16, nproc: 16, pct: Math.min(99, 45 + i * 6), thr: i === 7 ? 32.5 : 0, throttled: i === 7, throttle_alert: i === 7, throttle_for: i === 7 ? 900 : 0},
       loadavg: [4.2, 3.8, 3.5],
@@ -1725,9 +1728,12 @@ function registerProjectKpiDrawer(ctx) {
     C.__kpop = kpopEl;
     C.__closeBtn = closeBtnEl;
 
-    // 抽屉样式契约：宽屏右侧抽屉、窄屏底部抽屉
+    // 抽屉样式契约：宽屏右侧抽屉、窄屏底部抽屉，#tip 浮于抽屉之上且具备 ? 问号与紧凑概览网格样式
     ok(/\.kpop-bg\s*\{[^}]*justify-content:\s*flex-end/.test(pgHtml), "宽屏 KPI 详情应采用右侧抽屉布局");
     ok(/@media\s*\(max-width:\s*760px\)[\s\S]*\.kpop-bg\s*\{[^}]*align-items:\s*flex-end/.test(pgHtml), "窄屏 KPI 详情应采用底部抽屉布局");
+    ok(/#tip\s*\{[^}]*z-index:\s*50\b/.test(pgHtml) && /#tip\.pin\s*\{[^}]*z-index:\s*60\b/.test(pgHtml), "#tip 必须压在 .kpop-bg(z-index:40) 之上");
+    ok(/\.kpop-help\s*\{/.test(pgHtml) && /\.kpop-ov\s*\{/.test(pgHtml) && /\.kpop-stats\.c4\s*\{/.test(pgHtml), "page.css 应定义 .kpop-help 与 .kpop-ov/.kpop-stats 样式");
+    ok(/@media\s*\(max-width:\s*760px\)[\s\S]*\.kpop-stats\.c4\s*\{[^}]*repeat\(2,/.test(pgHtml), "手机窄屏下 4 列概览网格应自动切为 2 列");
 
     // 逐个打开 6 类抽屉，断言全部项完整呈现、零截断
     const clickKpi = id => fire(C, "click", {closest: s => s === "[data-kpi]" ? (id === "done" ? trigEl : {dataset: {kpi: id}, isConnected: true, focus() {}}) : null});
@@ -1773,17 +1779,42 @@ function registerProjectKpiDrawer(ctx) {
 
     clickKpi("done");
     let bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 done 抽屉");
+    has(bd, 'class="kpop-ov"', "done 抽屉顶部应为紧凑概览区");
+    ok(!bd.includes('class="kpop-note"'), "done 抽屉不应再堆砌顶部 .kpop-note 文本墙");
+    ok(!el(C, "kpi-modal-help").innerHTML.includes("kpop-help"), "无保守区间且无暂停占位时 done 抽屉不显示 ? 口径按钮");
     for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`, `全部完成弹层漏了车道 ${i}`);
     has(bd, "暂停车道 P", "全部完成弹层应列出暂停车道");
     ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "全部完成弹层不应截断");
 
     clickKpi("gpu");
     bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 gpu 弹层");
+    has(bd, 'class="kpop-ov"', "gpu 抽屉顶部应为紧凑概览区");
+    has(bd, 'style="height:56px"', "gpu 抽屉应含 H:56 放大版近 6 小时曲线");
+    has(bd, "此刻"); has(bd, "近 10 分"); has(bd, "近 1 时"); has(bd, "近 24 时");
+    ok(!bd.includes('class="kpop-note"'), "gpu 抽屉不应再堆砌顶部 .kpop-note 文本墙");
+    has(el(C, "kpi-modal-help").innerHTML, 'class="kpop-help"', "gpu 抽屉标题栏应渲染 ? 口径按钮");
+    has(tips(el(C, "kpi-modal-help").innerHTML), "保活按 0 算", "gpu ? 口径应说明保活按 0 算");
+    // 点击标题栏 ? 按钮应钉住 #tip，再点收起，关闭抽屉也同步收起 #tip
+    const helpBtnEl = {dataset: {tip: "整台主机的 GPU 利用率"}, closest: s => s.includes("kpop-help") ? helpBtnEl : null};
+    fire(C, "click", helpBtnEl, {clientX: 200, clientY: 60});
+    ok(run(C, 'TIPS.pin === true && TIP.style.display === "block" && TIP.textContent.includes("GPU 利用率")'), "点击 ? 按钮应钉住 #tip");
+    fire(C, "click", helpBtnEl, {clientX: 200, clientY: 60});
+    ok(run(C, 'TIPS.pin === false && TIP.style.display === "none"'), "再次点击 ? 按钮应收起 #tip");
+    fire(C, "click", helpBtnEl, {clientX: 200, clientY: 60});
+    ok(run(C, 'TIPS.pin === true'), "重新钉住 #tip 以验证关闭抽屉联动收起");
+    run(C, "closeKpi()");
+    ok(run(C, 'TIPS.pin === false && TIP.style.display === "none"'), "关闭抽屉应同步收起 #tip");
+    clickKpi("gpu");
+    bd = el(C, "kpi-modal-bd").innerHTML;
     for (let i = 1; i <= 8; i++) { has(bd, `主机 ${i} · GPU0`); has(bd, `主机 ${i} · GPU1`); }
     ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "GPU 弹层 16 卡不应截断");
 
     clickKpi("mem");
     bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 mem 弹层");
+    has(bd, 'class="kpop-ov"', "mem 抽屉顶部应为紧凑概览区");
+    has(bd, "总已用"); has(bd, "总剩余"); has(bd, "GPU 进程");
+    has(el(C, "kpi-modal-help").innerHTML, 'class="kpop-help"', "mem 抽屉标题栏应渲染 ? 口径按钮");
+    ok(!bd.includes('class="kpop-note"'), "有 GPU 进程时 mem 抽屉不应含 .kpop-note");
     for (let i = 1; i <= 8; i++) {
       has(bd, `主机 ${i} · GPU0`); has(bd, `主机 ${i} · GPU1`);
       has(bd, `PID ${10000 + i * 10}`); has(bd, `--host n-${i} --gpu 1`);
@@ -1793,17 +1824,31 @@ function registerProjectKpiDrawer(ctx) {
 
     clickKpi("cpu");
     bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 cpu 弹层");
+    has(bd, 'class="kpop-ov"', "cpu 抽屉顶部应为紧凑概览区");
+    has(bd, 'style="height:56px"', "cpu 抽屉应含 H:56 放大版近 6 小时曲线");
+    has(bd, "主机数"); has(bd, "平均占用"); has(bd, "限流"); has(bd, "高占用");
+    has(el(C, "kpi-modal-help").innerHTML, 'class="kpop-help"', "cpu 抽屉标题栏应渲染 ? 口径按钮");
+    ok(!bd.includes('class="kpop-note"'), "cpu 抽屉不应含 .kpop-note 文本墙");
     for (let i = 1; i <= 8; i++) has(bd, `主机 ${i}`);
     has(bd, "近 1 分钟被配额限流 32.5%", "CPU 弹层应展示限流明细");
     has(bd, 'class="kpop-item bad"', "CPU 限流告警主机应标红");
 
     clickKpi("jobs");
     bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 jobs 弹层");
+    has(bd, 'class="kpop-ov"', "jobs 抽屉顶部应为紧凑概览区");
+    has(bd, "完成"); has(bd, "运行"); has(bd, "排队"); has(bd, "失败");
+    ok(!el(C, "kpi-modal-help").innerHTML.includes("kpop-help"), "jobs 抽屉无需 ? 口径按钮");
+    ok(!bd.includes('class="kpop-note"'), "jobs 抽屉不应含 .kpop-note 文本墙");
     for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`);
     has(bd, "已跑完车道 D", "任务弹层应列出已跑完车道");
 
     clickKpi("disk");
     bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 disk 弹层");
+    has(bd, 'class="kpop-ov"', "disk 抽屉顶部应为紧凑概览区");
+    has(bd, "最紧余量"); has(bd, "挂载点"); has(bd, "低于告警线");
+    has(el(C, "kpi-modal-help").innerHTML, 'class="kpop-help"', "disk 抽屉标题栏应渲染 ? 口径按钮");
+    has(tips(el(C, "kpi-modal-help").innerHTML), "GB 换算 GiB", "disk ? 口径应说明 GB 换算 GiB 与共享盘口径");
+    ok(!bd.includes('class="kpop-note"'), "disk 抽屉不应含 .kpop-note 文本墙");
     for (let i = 1; i <= 8; i++) { has(bd, `主机 ${i} /workspace`); has(bd, `主机 ${i} /tmp`); }
     has(bd, "共享盘", "磁盘弹层应包含共享盘");
     has(bd, "低于告警线", "磁盘弹层应高亮低于告警线的挂载点");
@@ -2244,6 +2289,8 @@ function registerProjectBottleneck920(ctx) {
     const modRange = el(WH, "kpi-modal-bd").innerHTML;
     clean(modRange, "含 eta_hi 全部完成弹窗");
     has(modRange, " ~ ", "「全部完成」明细弹窗各车道应展示基准 ~ 保守区间");
+    has(el(WH, "kpi-modal-help").innerHTML, 'class="kpop-help"', "含保守区间时「全部完成」标题栏应显示 ? 口径按钮");
+    has(tips(el(WH, "kpi-modal-help").innerHTML), "保守估计", "「全部完成」? 口径应说明保守区间");
     run(WH, "closeKpi()");
     run(WH, "drawTimeline()");
     has(tips(el(WH, "tlbox").innerHTML), " ~ ", "时间线车道行悬停应展示基准 ~ 保守区间");
@@ -2327,14 +2374,21 @@ function registerProjectPlanCols(ctx) {
     const tt = tips(h);
     ok(!raw(tt), "累计用量悬停中的卡型名必须转义");
     ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "悬停应展示任务数、统计起点与口径");
-    // 点击弹出详情抽屉
+    // 点击弹出详情抽屉（#1135：口径收进标题栏 ?，顶部改放 .kpop-ov 概览格 + 多卡型占比条，去除顶部 projTotalsTip 文本墙与底部重复汇总指标）
     fire(A, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
     const bd = el(A, "kpi-modal-bd").innerHTML; clean(bd, "累计用量详情抽屉");
-    has(bd, "按卡型累计"); has(bd, "汇总指标"); has(bd, "100.5 卡·时"); has(bd, "42 卡·时"); has(bd, "680 核·时"); has(bd, "12 个");
+    has(bd, 'class="kpop-ov"'); has(bd, 'class="kpop-viz"'); has(bd, 'class="kpop-foot"');
+    has(bd, "按卡型累计"); has(bd, "142.5<small> 卡·时</small>"); has(bd, "680<small> 核·时</small>"); has(bd, "12<small> 个</small>");
+    has(bd, "100.5 卡·时"); has(bd, "42 卡·时");
+    ok(!bd.includes("汇总指标"), "累计用量抽屉不应再重复底部「汇总指标」节");
+    ok(!bd.includes("口径：永久累计") && !bd.includes('class="kpop-note"'), "累计用量抽屉顶部不再复读整段 projTotalsTip 文本墙");
+    has(el(A, "kpi-modal-help").innerHTML, 'class="kpop-help"', "累计用量抽屉标题栏应渲染 ? 口径按钮");
+    const uHelp = tips(el(A, "kpi-modal-help").innerHTML);
+    ok(uHelp.includes("永久累计") && uHelp.includes("显存占比") && uHelp.includes("不按峰值伪造"), "累计用量 ? 口径应涵盖永久累计、拼卡占比与不伪造 CPU");
     ok(!bd.includes("9 卡·时"), "非法非字符串 gpu 键应被安全忽略且不抛异常");
     ok(!raw(bd), "详情抽屉中的卡型名必须转义");
 
-    // 单卡型 + 1 GPU + 9 纯 CPU 混合（P2-3）：卡型明细不把总 jobs=10 伪造为 GPU 任务数；无 cpu_since 标 CPU 核·时暂缺
+    // 单卡型 + 1 GPU + 9 纯 CPU 混合（P2-3）：卡型明细不把总 jobs=10 伪造为 GPU 任务数；无 cpu_since 时抽屉概览格显示「待累计」而非 0
     const pOne = structuredClone(PJ);
     pOne.totals = {gpu_h: 36.2, cpu_h: 0, jobs: 10, gpu_since: 1790000000, by_gpu: [{gpu: "RTX 4090", gpu_h: 36.2}]};
     const AOne = pjCtx(pOne, EVN), hOne = app(AOne); clean(hOne, "单卡型累计用量项目页");
@@ -2343,16 +2397,21 @@ function registerProjectPlanCols(ctx) {
     ok(!cOne.includes('class="meter"'), "单卡型不画多卡型分段条");
     fire(AOne, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
     const bdOne = el(AOne, "kpi-modal-bd").innerHTML;
-    const gpuSecOne = bdOne.slice(bdOne.indexOf("按卡型累计"), bdOne.indexOf("汇总指标"));
+    has(bdOne, "待累计", "未采到实测 CPU 时概览格应显示「待累计」而非 0");
+    ok(!bdOne.includes("0<small> 核·时</small>"), "未采到实测 CPU 时不应显示 0 核·时");
+    const gpuSecOne = bdOne.slice(bdOne.indexOf("按卡型累计"));
     has(gpuSecOne, "占比 100%");
     ok(!gpuSecOne.includes("计入 10 个任务") && !gpuSecOne.includes("自 "), "卡型明细不得伪造任务数或拼入项目级起算日");
 
-    // P2-4：实测 CPU 为 0（cpu_since 有值）时不误标「CPU 核·时暂缺」
+    // P2-4：实测 CPU 为 0（cpu_since 有值）时不误标「CPU 核·时暂缺」或「待累计」
     const pZeroCpu = structuredClone(PJ);
     pZeroCpu.totals = {gpu_h: 12.0, cpu_h: 0, jobs: 2, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: "A100", gpu_h: 12.0}]};
-    const hZeroCpu = app(pjCtx(pZeroCpu, EVN)); clean(hZeroCpu, "实测 0 核时项目页");
+    const AZeroCpu = pjCtx(pZeroCpu, EVN), hZeroCpu = app(AZeroCpu); clean(hZeroCpu, "实测 0 核时项目页");
     has(hZeroCpu, "CPU 0 核·时 · 2 个任务");
     ok(!hZeroCpu.includes("CPU 核·时暂缺"), "已有 cpu_since 时不应误标 CPU 核·时暂缺");
+    fire(AZeroCpu, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
+    has(el(AZeroCpu, "kpi-modal-bd").innerHTML, "0<small> 核·时</small>", "已有 cpu_since 时抽屉应显示实测 0 核·时");
+    ok(!el(AZeroCpu, "kpi-modal-bd").innerHTML.includes("待累计"), "已有 cpu_since 时不应显示待累计");
 
     // P2-4：gpu_h=0 且 cpu_h>0 时，无 GPU 记录标「无 GPU 记录」，有 gpu_since 时不硬贴「纯 CPU」
     const pCpu = structuredClone(PJ);
@@ -2364,14 +2423,15 @@ function registerProjectPlanCols(ctx) {
     const hTinyGpu = app(pjCtx(pTinyGpu, EVN));
     ok(!hTinyGpu.includes("纯 CPU") && !hTinyGpu.includes("无 GPU 记录"), "存在 gpu_since 时不应硬贴纯 CPU 或无 GPU 记录");
 
-    // 零记录项目：仍稳定渲染卡片并可打开抽屉查看口径说明
+    // 零记录项目：仍稳定渲染卡片并可打开抽屉查看单行空态提示与标题栏 ? 口径
     const p0 = structuredClone(PJ);
     p0.totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
     const A0 = pjCtx(p0, EVN), h0 = app(A0); clean(h0, "零记录项目页");
     ok(!h0.includes("proj-tot"), "零记录项目页顶栏无 proj-tot 胶囊");
     has(h0, 'data-kpi="usage"'); has(h0, "暂无已完成或在跑记录");
     fire(A0, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
-    has(el(A0, "kpi-modal-bd").innerHTML, "永久累计");
+    has(el(A0, "kpi-modal-bd").innerHTML, "暂无已完成或在跑记录");
+    has(tips(el(A0, "kpi-modal-help").innerHTML), "永久累计");
   });
 }
 
