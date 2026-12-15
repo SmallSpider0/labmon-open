@@ -1322,7 +1322,8 @@ async function probeNow(id) {
 const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
-            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom", colab: () => "#/colab",
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
+            kpi: id => "#/kpi/" + encodeURIComponent(id), colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
@@ -1350,10 +1351,28 @@ function dBackLabel(hash) {
   if (d.k === "colab") return "我的 Colab";
   if (d.k === "arch") return "已归档";
   if (d.k === "homecust") return "自定义总览";
+  if (d.k === "kpi") {
+    const selfView = !!(LIVE && ME && !ME.admin);
+    return ({
+      compute: "可用算力",
+      work: selfView ? "我的运行 / 排队" : "运行 / 排队",
+      lease: "租期排期",
+      quota: selfView && !(D.pool?.pools?.length) ? "租期排期" : "我的配额",
+      alerts: selfView ? "我的告警" : "告警与健康",
+    })[d.id] || "指标明细";
+  }
   if (d.k === "help") return "使用说明";
   return d.id === "+" ? "新的人" : (d.id || "");
 }
+// 清理返回栈中已失效或越权的抽屉项（例如数据刷新后无租期主机时清除旧 #/kpi/lease）
+function dStackPrune() {
+  for (let i = DSTACK.length - 1; i >= 0; i--) {
+    const h = DSTACK[i], r = h && route(h);
+    if (!r?.drw || !canOpenDrawer(r)) DSTACK.splice(i, 1);
+  }
+}
 const dBack = () => {
+  dStackPrune();
   const h = DSTACK.length ? DSTACK[DSTACK.length - 1] : null;
   return !h || h === location.hash ? "" : dBackLabel(h);
 };

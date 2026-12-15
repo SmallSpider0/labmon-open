@@ -162,6 +162,13 @@ function render(how) {
       return render(how);
     }
   }
+  if (r.drw?.k === "kpi" && !canOpenKpiDrawer(r.drw.id)) {
+    const target = pageHref(r);
+    dStackPrune();
+    history.replaceState(withBg(history.state || {}, parsePage(target)), "", target);
+    RHASH = location.hash;
+    return render(how);
+  }
   const prevRKey = RKEY;
   RKEY = rkey(r); BG = baseRoute(r);
   if (prevRKey && RKEY !== prevRKey) tlResetView();     // 切换主页面路由时复位时间线拖拽偏移，开关抽屉不触发（#1118）
@@ -247,6 +254,7 @@ function clearNewWizIfLeaving(nextDrw) {
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
+  if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
   if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
@@ -285,7 +293,7 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
   if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -524,7 +532,7 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; } return drawNav(); }      // 窄屏底栏的「更多」
   if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; MORE_EDIT = false; MORE_ERR = ""; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
   if (PROJ_POP && !e.target.closest?.("#projpop, [data-tbproj]")) { PROJ_POP = false; drawNav(); }
-  if (e.target.closest?.("[data-dback]")) { const h = DSTACK.pop(); return h ? nav(h, false, {back: true}) : closeDrw(); }
+  if (e.target.closest?.("[data-dback]")) { dStackPrune(); const h = DSTACK.pop(); return h ? nav(h, false, {back: true}) : closeDrw(); }
   if (e.target.closest?.("[data-dclose]")) return closeDrw();
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
@@ -674,8 +682,10 @@ document.addEventListener("click", e => {
     return;
   }
   const hj = e.target.closest?.("[data-hjump]");
-  if (hj && !e.target.closest("a, button, input, .popw") && !selecting()) {
+  const hjIn = hj ? e.target.closest("a, button, input, .popw") : null;
+  if (hj && (!hjIn || hjIn === hj || !hj.contains(hjIn)) && !selecting()) {
     const jumpId = hj.dataset.hjump || "";
+    if (route().drw) closeDrw();
     if (jumpId.startsWith("hmod-")) {
       const modId = jumpId.slice(5);
       if (HOME_MOD_IDS.includes(modId)) {

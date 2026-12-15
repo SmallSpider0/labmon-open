@@ -210,7 +210,7 @@ class PagesTest(LargeTest):
 
     # ---- node 里的断言，按分组 ----
     def test_syntax(self):
-        """抽出的脚本能编译（与 node --check 同一件事）、页面只有一个 <script>、k5 样式还在。"""
+        """抽出的脚本能编译（与 node --check 同一件事）、页面只有一个 <script>、总览 KPI k3/k4 网格样式还在。"""
         self._group("syntax")
 
     def test_overview(self):

@@ -464,7 +464,7 @@ function hostCard(h, opts = {}) {
 // 总览标准模块列表与按「端形态 × 角色」独立偏好存储（#789、#790、#1121）
 const HOME_MOD_IDS = ["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"];
 const HOME_MOD_META = {
-  kpi: {id: "kpi", name: "顶部 KPI 指标", desc: "运行/等待、显存、最早到期、预计完成与告警数"},
+  kpi: {id: "kpi", name: "顶部 KPI 指标", desc: "可用算力、运行/排队、租期或配额与告警概览"},
   projects: {id: "projects", name: "项目与调度", desc: "本人项目进度、预计完成、权重与优先/暂停"},
   tasks: {id: "tasks", name: "任务与时间线", desc: "占用时间线、运行中与等待中任务列表"},
   hosts: {id: "hosts", name: "主机概况", desc: "算力池水位条与主机状态列表"},
@@ -938,53 +938,493 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   return dSec("开始使用", `<div class="ob-list">${rowsHtml}</div><p class="sm mut ob-never">${esc(ONBOARD.never)}</p>`,
     `<span class="badge ${doneN === 4 ? "b-ok" : "b-mute"}">进度 ${doneN} / 4</span>`);
 }
+// 总览告警统一汇总（导航角标、#home-alerts、KPI「告警」卡片与抽屉共用，普通用户不混入管理员全局运维告警）
+function homeKpiAlertData(selfView) {
+  const al = allAlerts();
+  const fal = selfView ? (D.fleet?.scope === "self" ? fleetAlerts(false, false) : []) : fleetAlerts(false, false);
+  const dal = diskNotifyAlerts();
+  const pal = projAlerts();
+  const poolErr = selfView ? "" : (D.pool?.error || "");
+  const fLbl = selfView ? "我的服务器" : "平台服务器", fHref = "#/hosts/scm";
+  const items = [
+    ...(poolErr ? [{cat: "pool", html: `⚠ 共有算力池配置错误：${esc(poolErr)}`}] : []),
+    ...al.map(a => ({cat: "host", html: `⚠ ${esc(a)}`})),
+    ...fal.map(a => ({cat: "fleet", html: `⚠ <a href="${fHref}">${fLbl}</a>：${esc(a)}`})),
+    ...dal.map(a => ({cat: "disk", html: `⚠ <a href="#/disk">共享盘</a>：${esc(a)}`})),
+    ...pal.map(({ps, m}) => ({cat: "proj", html: `⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}`})),
+  ];
+  return {al, fal, dal, pal, poolErr, fLbl, fHref, items, na: items.length};
+}
+
+// 普通用户本人带租期自用机唯一判定：排除池机、借用机、临时机、他人共享独立机、他人组员机与已撤权仅残留历史车道的主机
+function isSelfLeaseHost(h) {
+  if (!h?.lease_end || h.pool_id || h.borrow || isEphemeralHost(h)) return false;
+  if (isOtherPersonalStandalone(h) || isOtherMemberAuto(h)) return false;
+  if (isOwnStandalone(h) || isMemberHost(h)) return true;
+  if (D.fleet?.scope === "self" && [...(D.fleet.servers || []), ...(D.fleet.mine || [])].some(s => s.id === h.id)) return true;
+  return !h.standalone && Array.isArray(ME?.hosts) && ME.hosts.includes(h.id);
+}
+
+// 单条带租期主机展示模型（管理员可消费 fops 运维状态，普通用户严禁读取全局 fops）
+function homeKpiLeaseRow(h, selfView) {
+  const soon = leaseSoon(h.lease_end);
+  if (selfView) {
+    const badge = h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
+      : h.renew ? {cls: "b-mute", label: "已预备续租"}
+      : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
+      : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
+    return {h, soon, autoOn: false, badge, blk: ""};
+  }
+  const target = srvForHost(h) || h;
+  const sk = skipInfo(target);
+  const autoOn = !sk && slotAutoRenewOn(target);
+  const badge = sk ? {cls: "b-warn", label: "本期不续"}
+    : h.renew?.state === "ready" ? {cls: "b-ok", label: "可续租"}
+    : h.renew ? {cls: "b-mute", label: "已预备续租"}
+    : autoOn ? {cls: "b-ok", label: "自动续租"}
+    : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
+    : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
+  return {h, soon, autoOn, badge, blk: autoRenewBlockText(target)};
+}
+
+// 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）
+function homeKpiData() {
+  const selfView = !!(LIVE && ME && !ME.admin);
+  const now = D.generated || Math.floor(Date.now() / 1000);
+  const allHosts = D.hosts || [], pools = D.pool?.pools || [];
+  const hostsUp = allHosts.filter(h => h.worker_up).length;
+  const hostRows = allHosts.map(h => {
+    const info = h.status?.info, gs = info?.gpus || [];
+    const allMps = gs.length > 0 && gs.every(g => g.backend === "mps");
+    const hc = gs.length ? hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !selfView}) : null;
+    const avail = h.worker_up ? (hc?.summary?.avail ?? 0) : 0;
+    const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0), vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
+    const u = gs.length && !allMps ? utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util))) : null;
+    return {h, gs, allMps, hc, total: gs.length, avail, vUsed, vTot, vPct: pct(vUsed, vTot), u};
+  });
+  const gu = hostRows.flatMap(r => r.gs.map(g => ({...g, h: r.h})));
+  const gUsed = gu.reduce((a, g) => a + (g.used || 0), 0), gTot = gu.reduce((a, g) => a + (g.total || 0), 0);
+  const vramPct = pct(gUsed, gTot), totalGpus = gu.length;
+  const freeGpus = hostRows.reduce((a, r) => a + r.avail, 0);
+  const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util)));
+  const poolViews = pools.map(p => {
+    const u = poolUserViewData(p);
+    const showAct = !!(u.hasStat && u.deservedActive != null && u.deservedAll != null && u.activeW > 0
+      && Math.abs(u.deservedActive - u.deservedAll) >= 0.1 && u.deservedActive < u.totalGpus);
+    return {p, u, showAct};
+  });
+  const poolSchedFree = poolViews.reduce((s, x) => s + x.u.schedFreeGpus, 0);
+  const poolTotalGpus = poolViews.reduce((s, x) => s + x.u.totalGpus, 0);
+  const poolMaxFree = poolViews.reduce((m, x) => Math.max(m, x.u.maxFree), 0);
+  const poolQueued = poolViews.reduce((s, x) => s + x.u.poolQueued, 0);
+  const usePoolCompute = selfView && pools.length > 0 && (poolTotalGpus > 0 || totalGpus === 0);
+  const allJobs = allHosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
+  const waitMeta = homeWaitingData(allHosts), allw = waitMeta.items;
+  const allWaits = allw.filter(isWaitTask), allBlocked = allw.filter(isBlockedQueue);
+  const myProjIds = new Set((D.projects || []).map(p => p.id));
+  const jobs = selfView ? allJobs.filter(j => !isOtherJob(j)) : allJobs;
+  const waits = selfView ? allWaits.filter(w => !isOtherJob(w)) : allWaits;
+  const blocked = selfView ? allBlocked.filter(w => !isOtherJob(w)) : allBlocked;
+  const waitTotal = selfView ? waitMeta.myWaitTotal : waitMeta.waitTotal;
+  const waitOmitted = selfView ? waitMeta.myOmitted : waitMeta.omitted;
+  const waitTruncUnknown = selfView ? waitMeta.myTruncUnknown : false;
+  const runBy = new Map(), waitBy = new Map(), endBy = new Map(), prepSet = new Set();
+  for (const j of jobs) {
+    const k = isOtherJob(j) ? "__other__" : (j.project || "__unreg__");
+    runBy.set(k, (runBy.get(k) || 0) + 1);
+  }
+  for (const w of waits) {
+    const k = isOtherJob(w) ? "__other__" : (w.project || "__unreg__");
+    waitBy.set(k, (waitBy.get(k) || 0) + 1);
+  }
+  let fin = null, prepAll = false;
+  for (const h of allHosts) {
+    for (const l of planLanes(h)) {
+      if (selfView && (l.other || !l.project || !myProjIds.has(l.project))) continue;
+      if (l.prep) { prepAll = true; if (l.project) prepSet.add(l.project); }
+      const t1 = laneEnd(l);
+      if (l.project && t1 > (endBy.get(l.project) || 0)) endBy.set(l.project, t1);
+      if (!fin || t1 > fin.t1) fin = {p: l.project, t1};
+    }
+  }
+  const last = !prepAll && fin && fin.t1 > now ? fin : null;
+  const mk = (D.projects || []).flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];
+  const seenProj = new Set();
+  const projWorkRows = [];
+  for (const p of D.projects || []) {
+    seenProj.add(p.id);
+    const rn = runBy.get(p.id) || 0, wn = waitBy.get(p.id) || 0, et = endBy.get(p.id) || 0, pr = prepSet.has(p.id);
+    const pmk = (p.markers || []).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];
+    if (rn || wn || et || pr || pmk) projWorkRows.push({p, rn, wn, et, pr, pmk});
+  }
+  const extraWorkRows = selfView ? [] : [...new Set([...runBy.keys(), ...waitBy.keys()])]
+    .filter(k => !seenProj.has(k))
+    .map(k => ({k, rn: runBy.get(k) || 0, wn: waitBy.get(k) || 0, lbl: k === "__other__" ? "他人占用" : k === "__unreg__" ? "未归属项目" : k}));
+  const allLeaseHosts = allHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end);
+  const leaseHosts = selfView ? allLeaseHosts.filter(isSelfLeaseHost) : allLeaseHosts;
+  const leaseRows = leaseHosts.map(h => homeKpiLeaseRow(h, selfView));
+  const leaseSummary = {
+    hosts: leaseHosts, rows: leaseRows,
+    soonN: leaseRows.filter(r => r.soon).length,
+    autoN: leaseRows.filter(r => r.autoOn).length,
+  };
+  const statPools = poolViews.filter(x => x.u.hasStat);
+  const quotaSummary = {
+    hasAnyStat: statPools.length > 0,
+    allHaveStat: poolViews.length > 0 && statPools.length === poolViews.length,
+    missingStatCount: poolViews.length - statPools.length,
+    deservedAllSum: statPools.reduce((s, x) => s + (x.u.deservedAll || 0), 0),
+    myGpusSum: statPools.reduce((s, x) => s + (x.u.myGpus || 0), 0),
+    poolTotalGpus,
+    soonSelf: selfView ? (leaseRows.find(r => r.soon)?.h || null) : null,
+  };
+  const alerts = homeKpiAlertData(selfView);
+  const canJumpTasks = !(homeOnboardState().show && !allHosts.length && !(D.projects || []).length && !pools.length);
+  const base = {
+    selfView, now, allHosts, hostsUp, hostRows, gu, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute,
+    allJobs, waitMeta, allw, jobs, waits, blocked, waitTotal, waitOmitted, waitTruncUnknown,
+    fin, prepAll, last, mk, projWorkRows, extraWorkRows, canJumpTasks,
+    leaseHosts, myLeaseHosts: selfView ? leaseHosts : [], leaseSummary, quotaSummary, alerts,
+  };
+  return {...base, cards: homeKpiBuildCards(base)};
+}
+
+const homeKpiValidIds = (kd = homeKpiData()) => new Set(kd.cards.map(c => c.id));
+const canOpenKpiDrawer = id => !!id && homeKpiValidIds().has(id);
+
+function homeKpiBuildCards(kd) {
+  const {selfView, now, allHosts, hostsUp, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
+    pools, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute,
+    jobs, blocked, waitTotal, waitTruncUnknown, prepAll, last, mk, leaseHosts, quotaSummary, alerts} = kd;
+  const workSub = last
+    ? `预计 ${tsNear(last.t1)} 跑完（剩 ${dur(last.t1 - now)}）`
+    : prepAll ? PREP_END
+    : (jobs.length || waitTotal) ? ([blocked.length ? `${blocked.length} 条队列受阻` : "", waitTruncUnknown ? "部分池排队已截断" : "暂无推演完成时刻"].filter(Boolean).join(" · "))
+    : waitTruncUnknown ? "部分池排队已截断" : "当前无在跑或排队";
+  const workTip = [
+    `${selfView ? "我的" : ""}运行 ${jobs.length} / 排队 ${waitTotal}`,
+    last ? `预计全部跑完：${ts(last.t1)}（${projName(last.p, {plain: true})}剩 ${dur(last.t1 - now)}）` : "",
+    mk ? `下一里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}` : "",
+    blocked.length ? `${blocked.length} 条队列受阻` : "",
+    waitTruncUnknown ? "部分算力池排队超过显示上限，未载入明细的本人排队暂无法统计" : "",
+    "点击查看明细",
+  ].filter(Boolean).join("\n");
+  const alertSummary = (al, fal, dal, pal, poolErr, fLbl) => [
+    pal.length ? `项目 ${pal.length}` : "",
+    al.length ? `主机 ${al.length}` : "",
+    fal.length ? `${fLbl} ${fal.length}` : "",
+    dal.length ? `共享盘 ${dal.length}` : "",
+    poolErr ? "算力池配置" : "",
+  ].filter(Boolean).join(" · ");
+  const cards = [];
+  if (!selfView) {
+    const compVal = totalGpus > 0 ? `空 ${freeGpus}<small> / ${totalGpus} 卡</small>`
+      : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
+    const compSub = totalGpus > 0
+      ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
+      : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无在用主机");
+    const compTip = [
+      totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`,
+      U.v != null ? U.tip : "",
+      "点击查看按池与主机明细",
+    ].filter(Boolean).join("\n");
+    cards.push({id: "compute", title: "可用算力", valHtml: compVal, subHtml: compSub, tip: compTip});
+    cards.push({id: "work", title: "运行 / 排队", valHtml: `${jobs.length}<small> 跑</small> / ${waitTotal}<small> 等</small>`, subHtml: esc(workSub), tip: workTip});
+    if (leaseHosts.length) {
+      const lease = leaseHosts[0];
+      cards.push({
+        id: "lease", title: "最早到期租期", valHtml: leaseHtml(lease.lease_end),
+        subHtml: `${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期`,
+        tip: `${lease.label || lease.id}：${ts(lease.lease_end)} 到期（共 ${leaseHosts.length} 台带租期主机）\n点击查看全部租期排期`,
+      });
+    }
+    cards.push({
+      id: "alerts", title: "告警与健康", valHtml: `${alerts.na}<small> 条</small>`,
+      valStyle: `color:${alerts.na ? "var(--bad)" : "var(--ok)"}`,
+      subHtml: alerts.na ? esc(alertSummary(alerts.al, alerts.fal, alerts.dal, alerts.pal, alerts.poolErr, alerts.fLbl)) : `${hostsUp} / ${allHosts.length} 台 worker 在线`,
+      tip: alerts.na ? `当前有 ${alerts.na} 条告警\n点击查看全部告警项` : `${hostsUp} / ${allHosts.length} 台 worker 在线\n点击查看主机健康速览`,
+    });
+    return cards;
+  }
+  const uCompVal = usePoolCompute
+    ? `可立跑 ${poolSchedFree}<small> 卡</small>`
+    : totalGpus > 0 ? `空 ${freeGpus}<small> / ${totalGpus} 卡</small>`
+    : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
+  const uCompWarn = usePoolCompute ? poolSchedFree === 0 : (totalGpus > 0 && freeGpus === 0);
+  const uCompSub = usePoolCompute
+    ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
+    : totalGpus > 0 ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
+    : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无可用主机");
+  const uCompTip = usePoolCompute
+    ? `所属算力池可立跑 ${poolSchedFree} / ${poolTotalGpus} 卡，单机最大连空 ${poolMaxFree} 卡，全池排队 ${poolQueued}\n点击查看明细`
+    : [totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`, U.v != null ? U.tip : "", "点击查看明细"].filter(Boolean).join("\n");
+  cards.push({id: "compute", title: "可用算力", valHtml: uCompVal, valStyle: uCompWarn ? "color:var(--warn)" : "", subHtml: uCompSub, tip: uCompTip});
+  cards.push({id: "work", title: "我的运行 / 排队", valHtml: `${jobs.length}<small> 跑</small> / ${waitTotal}<small> 等</small>`, subHtml: esc(workSub), tip: workTip});
+  if (pools.length > 0) {
+    const {hasAnyStat, missingStatCount, deservedAllSum, myGpusSum, soonSelf} = quotaSummary;
+    const partialNote = hasAnyStat && missingStatCount > 0 ? ` · 含 ${missingStatCount} 池待刷新` : "";
+    cards.push({
+      id: "quota", title: "我的配额",
+      valHtml: hasAnyStat ? `保底约 ${gpuNum(deservedAllSum)}<small> 卡</small>` : "—",
+      subHtml: `在用 ${hasAnyStat ? gpuNum(myGpusSum) : "—"} 卡 · 池闲可用满 ${poolTotalGpus} 卡${partialNote}${soonSelf ? ` · ${esc(hostShort(soonSelf))} 临期` : ""}`,
+      tip: `${hasAnyStat ? `竞争保底约 ${gpuNum(deservedAllSum)} 卡，当前在用 ${gpuNum(myGpusSum)} 卡` : "份额数据待刷新"}${missingStatCount > 0 && hasAnyStat ? `（另有 ${missingStatCount} 个池份额待刷新）` : ""}，池闲可突发用满 ${poolTotalGpus} 卡${leaseHosts.length ? `\n另有 ${leaseHosts.length} 台本人带租期主机` : ""}\n点击查看配额明细`,
+    });
+  } else if (leaseHosts.length > 0) {
+    const lease = leaseHosts[0];
+    cards.push({
+      id: "quota", title: "最早到期租期", valHtml: leaseHtml(lease.lease_end),
+      subHtml: `${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期`,
+      tip: `${lease.label || lease.id}：${ts(lease.lease_end)} 到期（共 ${leaseHosts.length} 台本人带租期主机）\n点击查看租期排期`,
+    });
+  }
+  cards.push({
+    id: "alerts", title: "我的告警", valHtml: `${alerts.na}<small> 条</small>`,
+    valStyle: `color:${alerts.na ? "var(--bad)" : "var(--ok)"}`,
+    subHtml: alerts.na ? esc(alertSummary(alerts.al, alerts.fal, alerts.dal, alerts.pal, "", alerts.fLbl)) : "可用主机与项目均正常",
+    tip: alerts.na ? `当前有 ${alerts.na} 条与你相关的告警\n点击查看明细` : "可用主机与项目均正常\n点击查看主机状态速览",
+  });
+  return cards;
+}
+
+function homeKpiCards(kd, curDrw) {
+  const cls = kd.cards.length <= 3 ? "k3" : "k4";
+  const openId = curDrw?.k === "kpi" ? curDrw.id : "";
+  return `<div class="kpis ${cls}">` + kd.cards.map(c => {
+    const on = openId === c.id;
+    return `<div class="kpi kpi-go${on ? " on" : ""}" tabindex="0" role="button" data-drw="${esc(DH.kpi(c.id))}" data-hkpi="${esc(c.id)}" aria-haspopup="dialog" aria-expanded="${on ? "true" : "false"}" ${tip(c.tip)}>`
+      + `<div class="k"><span class="kt">${esc(c.title)}</span><span class="kh">明细</span></div>`
+      + `<div class="v"${c.valStyle ? ` style="${c.valStyle}"` : ""}>${c.valHtml}</div>`
+      + `<div class="s">${c.subHtml}</div></div>`;
+  }).join("") + `</div>`;
+}
+
+// 总览 KPI 右侧明细抽屉（#/kpi/<id>，复用站内唯一 drawer 框架；s 字段统一自动 esc 防 XSS）
+const kpiSumGrid = items => `<div class="kpi-sum">${items.map(x => `<div class="kpi-stat"><div class="ks-k">${esc(x.k)}</div><div class="ks-v num"${x.style ? ` style="${x.style}"` : ""}>${x.v}</div>${x.s ? `<div class="ks-s sm mut">${esc(x.s)}</div>` : ""}</div>`).join("")}</div>`;
+
+function kpiLeaseListHtml(rows) {
+  if (!rows.length) return `<div class="empty">当前没有带固定租期的主机。</div>`;
+  return `<div class="kdrw-list">` + rows.map(({h, badge, blk}) => `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+    + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b><span class="badge ${badge.cls} tag-sm">${esc(badge.label)}</span></span><span class="kdrw-val num">${leaseHtml(h.lease_end)}</span></div>`
+    + `<div class="kdrw-sub sm mut"><span>${ts(h.lease_end)} 到期</span>${blk ? ` · <span style="color:var(--warn)">${esc(blk)}</span>` : ""}</div></div>`).join("") + `</div>`;
+}
+
+function kpiComputeDrawer(kd) {
+  const {selfView, allHosts, hostsUp, hostRows, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute} = kd;
+  const sub = usePoolCompute
+    ? `所属算力池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡 · 单机连空 ${poolMaxFree} 卡`
+    : `在线 ${hostsUp}/${allHosts.length} 台${totalGpus ? ` · 共 ${totalGpus} 张 GPU` : ""}`;
+  const stats = usePoolCompute
+    ? [
+      {k: "可立跑空卡", v: `${poolSchedFree}<small> / ${poolTotalGpus}</small>`, style: poolSchedFree === 0 ? "color:var(--warn)" : "", s: `单机连空 ${poolMaxFree} 卡`},
+      {k: "全池排队", v: `${poolQueued}<small> 个</small>`, s: `${pools.length} 个算力池`},
+      {k: "可见在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: totalGpus ? `显存 ${vramPct ?? "—"}%` : "无 GPU 主机"},
+    ]
+    : [
+      {k: "空闲 GPU", v: totalGpus ? `${freeGpus}<small> / ${totalGpus}</small>` : "—", s: totalGpus ? "在线可调度卡数" : "当前无 GPU 主机"},
+      {k: "总显存", v: totalGpus ? `${vramPct ?? "—"}<small>%</small>` : "—", s: totalGpus ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—"},
+      {k: "平均算力", v: U.v != null ? U.big : "—", s: U.v != null ? `${U.span || "利用率"}均值` : "暂无采样"},
+      {k: "在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: "worker 在线台数"},
+    ];
+  let body = kpiSumGrid(stats);
+  if (poolViews.length) {
+    const pHtml = `<div class="kdrw-list">` + poolViews.map(({p, u}) => {
+      const modeTag = p.exclusive ? `<span class="badge b-mute tag-sm">独占</span>` : `<span class="badge b-ok tag-sm">开放</span>`;
+      const right = selfView
+        ? `可立跑 <b>${u.schedFreeGpus}</b>/${u.totalGpus} 卡`
+        : `空 <b>${u.freeGpus}</b>/${u.totalGpus} 卡${u.schedFreeGpus < u.freeGpus ? `（可调度 ${u.schedFreeGpus}）` : ""}`;
+      const subParts = selfView
+        ? [u.totalGpus ? `单机连空 ${u.maxFree} 卡` : "当前无在线 GPU", u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", u.otherGpus > 0 ? `他人占用 ${gpuNum(u.otherGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
+        : [`在线 ${p.online}/${p.total} 台`, `单机连空 ${u.maxFree} 卡`, `排队 ${u.poolQueued}`];
+      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
+        + `<div class="kdrw-sub sm mut">${esc(subParts.join(" · "))}</div></div>`;
+    }).join("") + `</div>`;
+    body += dSec(selfView ? "所属算力池" : "算力池概览", pHtml);
+  }
+  const byId = new Map(hostRows.map(r => [r.h.id, r]));
+  const groups = groupHostsByPool(allHosts);
+  const hostBody = !allHosts.length
+    ? `<div class="empty">${selfView ? "当前没有可见主机。" : "主机清单里没有在用的主机。"}</div>`
+    : groups.map(g => {
+      const head = groups.length > 1 ? `<div class="kdrw-gh sm mut">${esc(g.label)}</div>` : "";
+      const rows = g.hosts.map(h => {
+        const r = byId.get(h.id);
+        const vbar = r.total ? segBar([{w: r.vPct || 0, bg: (r.vPct || 0) >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs kdrw-bar"}) : "";
+        const right = r.total ? `空 <b>${r.avail}</b>/${r.total} 卡` : (h.worker_up ? "仅 CPU" : "离线");
+        const meta = r.total
+          ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）${r.allMps ? " · MPS 统一内存" : r.u?.v != null ? ` · 算力 ${r.u.big}` : ""}`
+          : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h));
+        return `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+          + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b></span><span class="kdrw-val num">${right}</span></div>`
+          + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
+          + `<div class="kdrw-sub sm mut">${esc(meta)}</div></div>`;
+      }).join("");
+      return head + `<div class="kdrw-list">${rows}</div>`;
+    }).join("");
+  body += dSec(selfView ? "可用主机明细" : "各主机明细", hostBody);
+  const footBtns = [
+    pools.length ? `<a class="btn mini-btn" href="#/pool">前往算力池 →</a>` : "",
+    `<a class="btn pri mini-btn" href="#/hosts">前往主机页 →</a>`,
+  ].filter(Boolean).join("");
+  return dHead(`<span class="hico">${icon("zap")}</span>`, "可用算力", sub, "", helpTip(usePoolCompute ? "pool_mode" : "home_hosts"))
+    + `<div class="db">${body}</div>`
+    + `<div class="dft kdrw-ft"><span class="sm mut">点任意主机行查看逐卡详情</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
+}
+
+function kpiWorkDrawer(kd) {
+  const {selfView, now, jobs, waits, blocked, waitTotal, waitOmitted, waitTruncUnknown,
+    prepAll, last, mk, projWorkRows, extraWorkRows, canJumpTasks} = kd;
+  const waitSub = [
+    waitOmitted ? `明细显示前 ${waits.length} 条` : (waitTruncUnknown ? "部分池排队已截断" : ""),
+    blocked.length ? `${blocked.length} 条受阻` : "",
+  ].filter(Boolean).join(" · ");
+  const stats = [
+    {k: selfView ? "我的在跑" : "在跑任务", v: `${jobs.length}<small> 个</small>`},
+    {k: selfView ? "我的排队" : "排队等待", v: `${waitTotal}<small> 个</small>`, s: waitSub},
+    {k: "预计全部跑完", v: last ? ts(last.t1) : "—", s: last ? `剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "暂无排队推演"},
+  ];
+  if (mk) stats.push({k: "下一里程碑", v: esc(mk.label), s: `${projName(mk.p.id, {plain: true})}${tsMD(mk.ts)}（${dur(mk.ts - now)}后）`});
+  const projRows = projWorkRows.map(({p, rn, wn, et, pr, pmk}) => {
+    const etaTxt = pr ? PREP_END : et > now ? `预计 ${ts(et)}（剩 ${dur(et - now)}）` : "";
+    const mkTxt = pmk ? `里程碑：${pmk.label} ${tsMD(pmk.ts)}（${dur(pmk.ts - now)}后）` : "";
+    return `<div class="kdrw-row"><div class="kdrw-top"><a class="kdrw-nm" href="#/p/${encodeURIComponent(p.id)}"><span class="dot" style="background:${color(p.id)}"></span><b>${esc(p.title || p.id)}</b></a>`
+      + `<span class="kdrw-val num">${rn ? `<b class="hc-run">${rn} 跑</b>` : ""}${rn && wn ? " · " : ""}${wn ? `<span class="hc-wait">${wn} 等</span>` : ""}${!rn && !wn ? `<span class="mut">空闲</span>` : ""}</span></div>`
+      + (etaTxt || mkTxt ? `<div class="kdrw-sub sm mut">${esc([etaTxt, mkTxt].filter(Boolean).join(" · "))}</div>` : "") + `</div>`;
+  });
+  for (const {k, rn, wn, lbl} of extraWorkRows) {
+    projRows.push(`<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="dot" style="background:${k.startsWith("__") ? "var(--faint)" : color(k)}"></span><b>${esc(lbl)}</b></span>`
+      + `<span class="kdrw-val num">${rn ? `<b>${rn} 跑</b>` : ""}${rn && wn ? " · " : ""}${wn ? `${wn} 等` : ""}</span></div></div>`);
+  }
+  const omitNote = waitOmitted > 0 && selfView
+    ? `<div class="sm mut" style="padding:6px 4px 2px">另有 ${waitOmitted} 条本人池排队在队列靠后位置未载入明细，可在<a href="#/pool">算力池</a>查看。</div>` : "";
+  const projListBody = projRows.length
+    ? `<div class="kdrw-list">${projRows.join("")}</div>${omitNote}`
+    : (omitNote || `<div class="empty">当前没有正在运行或排队的任务。</div>`);
+  let body = kpiSumGrid(stats) + dSec(selfView ? "我的项目明细" : "各项目在跑与排队", projListBody);
+  if (blocked.length) {
+    const blkRows = blocked.map(b => `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(b.project || "队列")}</b> <span class="sm mut">${esc((b.queue || "").replace(/^jobs\//, ""))}</span></span>`
+      + (b.h ? `<span class="sm mut nw">${esc(hostShort(b.h))}</span>` : "") + `</div><div class="kdrw-sub sm" style="color:var(--warn)">${esc(b.why || "队列受阻")}</div></div>`).join("");
+    body += dSec("队列受阻", `<div class="kdrw-list">${blkRows}</div>`, `<span class="badge b-warn tag-sm">${blocked.length}</span>`);
+  }
+  const title = selfView ? "我的运行 / 排队" : "运行 / 排队";
+  const foot = canJumpTasks
+    ? `<div class="dft kdrw-ft"><span class="sm mut">点项目名可进项目页查看时间线</span><div class="kdrw-ft-acts"><button type="button" class="btn pri mini-btn" data-hjump="hmod-tasks">定位任务区 →</button></div></div>`
+    : `<div class="dft kdrw-ft"><span class="sm mut">接入主机与项目后将在总览显示任务区</span></div>`;
+  return dHead(`<span class="hico">${icon("list")}</span>`, title, `在跑 ${jobs.length} · 排队 ${waitTotal}`, "", helpTip("home_tl"))
+    + `<div class="db">${body}</div>` + foot;
+}
+
+function kpiLeaseDrawer(kd) {
+  const {hosts, rows, soonN, autoN} = kd.leaseSummary;
+  const stats = [
+    {k: "带租期主机", v: `${hosts.length}<small> 台</small>`},
+    {k: "24h 内临期", v: `${soonN}<small> 台</small>`, style: soonN ? "color:var(--warn)" : ""},
+    {k: "自动续租", v: `${autoN}<small> 台</small>`},
+  ];
+  const body = kpiSumGrid(stats) + dSec("全部到期排期（按剩余时间升序）", kpiLeaseListHtml(rows));
+  const canScm = typeof hasScmTab === "function" ? hasScmTab() : !!D.fleet;
+  const footBtn = canScm ? `<a class="btn pri mini-btn" href="#/hosts/scm">前往平台服务器 →</a>` : `<a class="btn pri mini-btn" href="#/hosts">前往主机页 →</a>`;
+  return dHead(`<span class="hico">${icon("clock")}</span>`, "最早到期租期", hosts.length ? `共 ${hosts.length} 台带租期主机` : "当前无带租期主机", "", helpTip("scm_renew"))
+    + `<div class="db">${body}</div>`
+    + `<div class="dft kdrw-ft"><span class="sm mut">点任意主机行查看续租与详情</span><div class="kdrw-ft-acts">${footBtn}</div></div>`;
+}
+
+function kpiQuotaDrawer(kd) {
+  const {pools, poolViews, leaseSummary, quotaSummary} = kd;
+  const {hasAnyStat, missingStatCount, myGpusSum, deservedAllSum, poolTotalGpus} = quotaSummary;
+  let body = "";
+  if (pools.length) {
+    body += kpiSumGrid([
+      {k: "我的在用", v: hasAnyStat ? `${gpuNum(myGpusSum)}<small> 卡</small>` : "—", s: hasAnyStat && missingStatCount > 0 ? `另有 ${missingStatCount} 池待刷新` : ""},
+      {k: "竞争保底合计", v: hasAnyStat ? `约 ${gpuNum(deservedAllSum)}<small> 卡</small>` : "—", s: !hasAnyStat ? "份额数据待刷新" : ""},
+      {k: "池闲突发上限", v: `${poolTotalGpus}<small> 卡</small>`, s: "独用不记人层竞争账"},
+    ]);
+    const rows = poolViews.map(({p, u, showAct}) => {
+      const wTag = u.hasStat && Math.abs(u.myWeight - 1) > 1e-6 ? `<span class="badge b-ok tag-sm num">×${wtxt(u.myWeight)}</span>` : "";
+      const cTag = u.contended ? `<span class="badge b-warn tag-sm">竞争期</span>` : `<span class="badge b-mute tag-sm">空闲突发</span>`;
+      const lines = u.hasStat
+        ? `占卡 ${gpuNum(u.myGpus)} 卡 · 排队 ${u.myQueued} 个 · 竞争保底约 ${gpuNum(u.deservedAll)} 卡${showAct ? ` · 活跃保底约 ${gpuNum(u.deservedActive)} 卡` : ""} · 突发上限 ${u.totalGpus} 卡`
+        : `份额数据待刷新 · 池总 ${u.totalGpus} 卡`;
+      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${wTag}${cTag}</span><span class="kdrw-val num">可立跑 <b>${u.schedFreeGpus}</b> 卡</span></div>`
+        + `<div class="kdrw-sub sm mut">${esc(lines)}</div></div>`;
+    }).join("");
+    body += dSec("所属算力池配额明细", `<div class="kdrw-list">${rows}</div>`);
+  }
+  if (leaseSummary.rows.length) {
+    body += dSec("本人带租期服务器排期", kpiLeaseListHtml(leaseSummary.rows));
+  }
+  if (!body) body = `<div class="card"><div class="empty">当前未加入共有算力池，也没有带固定租期的自用服务器。</div></div>`;
+  const title = pools.length ? (leaseSummary.rows.length ? "我的配额与租期" : "我的配额") : "最早到期租期";
+  const sub = pools.length ? `所属 ${pools.length} 个算力池${leaseSummary.rows.length ? ` · ${leaseSummary.rows.length} 台带租期自用机` : ""}` : `共 ${leaseSummary.rows.length} 台本人带租期主机`;
+  const footBtns = [
+    pools.length ? `<a class="btn pri mini-btn" href="#/pool">前往算力池 →</a>` : `<a class="btn pri mini-btn" href="#/hosts">前往主机页 →</a>`,
+    leaseSummary.rows.length && D.fleet?.scope === "self" ? `<a class="btn mini-btn" href="#/hosts/scm">前往我的服务器 →</a>` : "",
+  ].filter(Boolean).join("");
+  return dHead(`<span class="hico">${icon("sliders")}</span>`, title, sub, "", helpTip(pools.length ? "pool_weight" : "ext_lease"))
+    + `<div class="db">${body}</div>`
+    + `<div class="dft kdrw-ft"><span class="sm mut">${pools.length ? "池闲时可突破保底用满空闲卡" : "点任意主机行查看续租与详情"}</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
+}
+
+function kpiAlertsDrawer(kd) {
+  const {selfView, now, allHosts, hostsUp, alerts} = kd;
+  const downN = allHosts.length - hostsUp;
+  const stats = [
+    {k: selfView ? "我的告警" : "当前告警", v: `${alerts.na}<small> 条</small>`, style: `color:${alerts.na ? "var(--bad)" : "var(--ok)"}`},
+    {k: "worker 在线", v: `${hostsUp}<small> / ${allHosts.length}</small>`, style: downN ? "color:var(--warn)" : ""},
+  ];
+  let body = kpiSumGrid(stats);
+  if (alerts.na) {
+    const alRows = alerts.items.map(it => `<div class="kdrw-row kdrw-al">${it.html}</div>`).join("");
+    body += dSec("全部告警", `<div class="kdrw-list">${alRows}</div>`, `<span class="badge b-bad tag-sm">${alerts.na}</span>`);
+  }
+  const hostRowsHtml = !allHosts.length
+    ? `<div class="empty">${selfView ? "当前没有可用主机。" : "主机清单里没有在用的主机。"}</div>`
+    : `<div class="kdrw-list">` + allHosts.map(h => {
+      const allRunN = jobsOf(h).length;
+      const rN = selfView ? jobsOf(h).filter(j => !isOtherJob(j)).length : allRunN;
+      const rawW = (h.status?.waiting || []).filter(w => isWaitTask(w) && !(h.pool_id && w.shared));
+      const wN = selfView ? rawW.filter(w => !isOtherJob(w)).length : rawW.length;
+      const st = hostState(h, now);
+      const rightTxt = rN || wN ? `${rN} 跑 / ${wN} 等`
+        : !h.worker_up ? wkDownWord(h)
+        : (selfView && (allRunN > 0 || st.code !== "idle")) ? "本人无任务"
+        : "空闲";
+      return `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+        + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b>${hostStateBadge(h, now)}</span>`
+        + `<span class="sm mut num">${esc(rightTxt)}</span></div></div>`;
+    }).join("") + `</div>`;
+  body += dSec(alerts.na ? "主机状态速览" : "各主机 worker 在线状态", hostRowsHtml);
+  const footBtns = [
+    (!selfView && D.fleet) || alerts.fal.length ? `<a class="btn mini-btn" href="#/hosts/scm">前往${esc(alerts.fLbl)} →</a>` : "",
+    `<a class="btn pri mini-btn" href="#/hosts">前往主机页 →</a>`,
+  ].filter(Boolean).join("");
+  return dHead(`<span class="hico">${icon("bell")}</span>`, selfView ? "我的告警" : "告警与健康", alerts.na ? `共 ${alerts.na} 条待关注` : "全部正常")
+    + `<div class="db">${body}</div>`
+    + `<div class="dft kdrw-ft"><span class="sm mut">点主机行查看详细告警与日志</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
+}
+
+function homeKpiDrawer(id) {
+  const kd = homeKpiData();
+  if (!kd.cards.some(c => c.id === id)) return "";
+  if (id === "compute") return kpiComputeDrawer(kd);
+  if (id === "work") return kpiWorkDrawer(kd);
+  if (id === "lease") return kpiLeaseDrawer(kd);
+  if (id === "quota") return kpiQuotaDrawer(kd);
+  if (id === "alerts") return kpiAlertsDrawer(kd);
+  return "";
+}
+
 function home(opts = {}) {
   const {show: showOb, noHost, poolAllReturned} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
   const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) : "";
-  if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return intro;
-  const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
-  const poolErr = D.pool?.error || "";
-  const jobs = D.hosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
-  const waitMeta = homeWaitingData(D.hosts);
-  const allw = waitMeta.items;
-  const waits = allw.filter(isWaitTask), blocked = allw.filter(isBlockedQueue);
-  const waitTotal = waitMeta.waitTotal;
-  const gu = hs.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h}))), gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
-  const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util))), now = D.generated;
-  const lease = D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
-  // 全部跑完：worker 推演里最晚的结束（与任务卡标题、项目表同一来源）
-  const fin = D.hosts.flatMap(h => planLanes(h).map(l => ({p: l.project, t1: laneEnd(l)}))).sort((a, b) => b.t1 - a.t1)[0];
-  const prepAll = D.hosts.some(h => planPrep(h));
-  const last = !prepAll && fin && fin.t1 > now ? fin : null;
-  const mk = D.projects.flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];   // 几个项目时写明是谁的
-  const na = al.length + fal.length + dal.length + pal.length + (poolErr ? 1 : 0);
-  const selfView = LIVE && ME && !ME.admin, fLbl = selfView ? "我的服务器" : "平台服务器", fHref = "#/hosts/scm";
-  const hasLease = !!lease;
-  const prefs = homePrefs();
-  const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
-  const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
-  const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
-  const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
-  const order = [...new Set([...srcOrder.filter(id => homeModAllowed(id)), ...prefs.order.filter(id => homeModAllowed(id))])];
-  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => homeModAllowed(id)) : prefs.hidden);
-  const tasksOff = hidden.has("tasks") || (!effTlOpen && !effTaskListOpen);
-  const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waitTotal} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waitMeta.omitted ? `明细仅显示前 ${waits.length} 条` : "", waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
-    <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
-    ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip(hidden.has("projects") ? "点击显示并定位到项目与调度" : "点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
-    <div class="kpi kpi-go" tabindex="0" role="button" ${na ? 'data-hjump="home-alerts"' : 'data-go="#/hosts"'} ${tip(na ? "点击定位到告警详情" : "点击查看全部主机状态")}><div class="k">告警</div><div class="v" style="color:${na ? "var(--bad)" : "var(--ok)"}">${na}<small> 条</small></div><div class="s">${na ? (fal.length || dal.length || pal.length || poolErr ? "含" + [fal.length ? `${fLbl} ${fal.length} 条` : "", dal.length ? `共享盘 ${dal.length} 条` : "", pal.length ? `项目 ${pal.length} 条` : "", poolErr ? "算力池配置错误" : ""].filter(Boolean).join("、") + "，" : "") + "见下方" : `${D.hosts.filter(h => h.worker_up).length} / ${D.hosts.length} 台 worker 在跑`}</div></div></div>`;
+  const kd = homeKpiData();
+  const {allJobs, allw, waitMeta, alerts} = kd;
   let alertsHtml = "";
-  if (na) {
-    const items = [
-      ...(poolErr ? [`⚠ 共有算力池配置错误：${esc(poolErr)}`] : []),
-      ...al.map(a => `⚠ ${esc(a)}`),
-      ...fal.map(a => `⚠ <a href="${fHref}">${fLbl}</a>：${esc(a)}`),
-      ...dal.map(a => `⚠ <a href="#/disk">共享盘</a>：${esc(a)}`),
-      ...pal.map(({ps, m}) => `⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}`),
-    ];
+  if (alerts.na) {
+    const items = alerts.items.map(x => x.html);
     const rows = items.map((html, i) => `<div class="al-it${i >= 5 ? " al-more" : i >= 3 ? " al-dsk" : ""}">${html}</div>`).join("");
     let toggle = "";
     if (items.length > 3) {
@@ -996,6 +1436,17 @@ function home(opts = {}) {
     }
     alertsHtml = `<div class="alerts${AL_EXP ? " al-open" : ""}" id="home-alerts">${rows}${toggle}</div>`;
   }
+  const fleetOnly = (kd.selfView && D.fleet?.scope !== "self" ? [] : (D.fleet?.servers || [])).filter(x => !hostForSrv(x)?.platform_fault);
+  const baseSafetyHtml = alertsHtml + platformFaultNotes([...D.hosts, ...fleetOnly]);
+  if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return baseSafetyHtml + intro;
+  const prefs = homePrefs();
+  const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
+  const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
+  const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
+  const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
+  const order = [...new Set([...srcOrder.filter(id => homeModAllowed(id)), ...prefs.order.filter(id => homeModAllowed(id))])];
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => homeModAllowed(id)) : prefs.hidden);
+  const kpiHtml = homeKpiCards(kd, route().drw);
   const renderRec = () => {
     const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),      // 刚结束临时实例上跑完的也算，主机列写规格（#677）
       ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: `${ephemeralSpec(e)}（已关闭）`})))]
@@ -1010,7 +1461,7 @@ function home(opts = {}) {
   const renderMod = {
     kpi: () => kpiHtml,
     projects: () => projectsSchedCard(),
-    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
+    tasks: () => tasksCard(D.hosts, allJobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
     hosts: () => homeHostsCard({hostMode: effHostMode}),
     colab: () => homeColabCard(),
     svc: () => svcCard(),
@@ -1018,8 +1469,7 @@ function home(opts = {}) {
   };
   const activeOrder = order.filter(id => !hidden.has(id));
   const svcAlertHtml = homeModAllowed("svc") && hidden.has("svc") ? svcHiddenAlertBar() : "";
-  const fleetOnly = (D.fleet?.servers || []).filter(x => !hostForSrv(x)?.platform_fault);
-  const safetyHtml = alertsHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + svcAlertHtml;
+  const safetyHtml = baseSafetyHtml + svcAlertHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
   let s = intro + (safetyHtml && !alertsAfterKpi ? safetyHtml : "");
   let shownMods = 0;
@@ -1786,8 +2236,8 @@ function homeWaitingData(hs) {
   const managedHostIds = new Set();
   const poolHasItems = new Set();
   const managedSharedLists = new Set();
-  const truncatedPools = [];
-  let omitted = 0;
+  const truncatedPools = [], myTruncatedPools = [];
+  let omitted = 0, myOmitted = 0, myTruncUnknown = false;
   const normListKey = normQueueListKey;
   const out = [];
   for (const p of pools) {
@@ -1803,9 +2253,12 @@ function homeWaitingData(hs) {
           if (lk) managedSharedLists.add(lk);
         }
       }
-      let shownTasks = 0;
+      let shownTasks = 0, myShownTasks = 0;
       for (const item of p.queue.items) {
-        if (isWaitTask(item)) shownTasks++;
+        if (isWaitTask(item)) {
+          shownTasks++;
+          if (!isOtherJob(item)) myShownTasks++;
+        }
         if (item.shared) {
           const lk = normListKey(item.root, item.queue);
           if (lk) managedSharedLists.add(lk);
@@ -1815,9 +2268,20 @@ function homeWaitingData(hs) {
       }
       const rawTotal = Number(p.queue.items_total);
       const total = Number.isFinite(rawTotal) && rawTotal > shownTasks ? rawTotal : shownTasks;
-      if (total > shownTasks || p.queue.items_truncated) {
+      const isTrunc = total > shownTasks || !!p.queue.items_truncated;
+      if (isTrunc) {
         omitted += Math.max(0, total - shownTasks);
         truncatedPools.push({id: p.id, label: p.label || p.id, shown: shownTasks, total});
+      }
+      const myQ = finiteNum(p.my_stat?.queued);
+      if (myQ != null && myQ >= 0) {
+        const myTot = Math.max(myShownTasks, Math.floor(myQ));
+        if (myTot > myShownTasks) {
+          myOmitted += myTot - myShownTasks;
+          myTruncatedPools.push({id: p.id, label: p.label || p.id, shown: myShownTasks, total: myTot});
+        }
+      } else if (isTrunc) {
+        myTruncUnknown = true;
       }
     }
   }
@@ -1851,7 +2315,11 @@ function homeWaitingData(hs) {
     }
   }
   const shownWait = out.filter(isWaitTask).length;
-  return {items: out, waitTotal: shownWait + omitted, omitted, truncatedPools};
+  const myShownWait = out.filter(x => isWaitTask(x) && !isOtherJob(x)).length;
+  return {
+    items: out, waitTotal: shownWait + omitted, omitted, truncatedPools,
+    myShownWait, myWaitTotal: myShownWait + myOmitted, myOmitted, myTruncatedPools, myTruncUnknown,
+  };
 }
 const homeWaitingList = hs => homeWaitingData(hs).items;
 

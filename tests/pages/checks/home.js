@@ -9,10 +9,10 @@ function checkHostRowCss(ok) {
 }
 
 module.exports = function register(ctx) {
-  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
   let O = null;
 
-  t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 等待", "总览"); });
+  t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 排队", "总览"); });
   for (const r of ROUTES) t("overview", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(O, r), r));
   t("overview", "#581 算力池共享清单的积压只在积压推演机的推演里：全部跑完照算，按主机算（租期前跑不完）只算本机在跑的", () => {
     const h = {status: {plan: {lanes: [{shared: "a100", jobs: [{name: "s1", run: true, t1: NOW + H}, {name: "s2", t0: NOW + H, t1: NOW + 9 * H}]},
@@ -49,7 +49,8 @@ module.exports = function register(ctx) {
   });
   t("overview", "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均", () => {
     const home = page(O, "#/");
-    has(home, "近 10 分钟利用率 58%");                                                         // 三张卡 m10 平均（#665：大字是近 10 分钟）；srv-b 的 worker 起了 20 分钟，已满 10 分钟
+    has(home, "算力 58%");                                                                       // 方案 A 副标单行不截断：显存 P% · 算力 U%（U.big 来自 utilText）
+    has(tips(home), "近 10 分钟平均 58%");                                                       // 完整双口径进悬停提示与抽屉
     has(tips(home), "近 20 分钟 54%");                                                          // 近 1 小时进悬停：srv-b 不满 1 小时，按覆盖最短的写实际多久
     const a = page(O, "#/host/srv-a");
     has(a, '88%<span class="mut">此刻 95% · 4.8 小时 74%</span>'); has(a, "只有保活（顶到 99%）"); has(tips(a), "近 10 分钟平均 88%"); has(tips(a), "近 1 小时 72%");
@@ -62,10 +63,13 @@ module.exports = function register(ctx) {
   t("overview", "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接", () => {
     const h = page(O, "#/"); has(h, 'href="#/p/proj-a"', "总览"); ok(!/href="\/p\//.test(h), "有 href=\"/p/…\"");
   });
-  t("overview", "总览的 KPI「预计全部跑完」只取 worker 推演（不是项目看板按进度算的）", () => {
-    const h = page(O, "#/"), want = run(O, `ts(${NOW + 8 * H})`);
-    has(h, `预计全部跑完</div><div class="v" style="font-size:19px">${want}`);
-    ok(!h.includes(`font-size:19px">${run(O, `ts(${NOW + 9 * H})`)}`), "取了 prog.eta_ts");
+  t("overview", "总览的 KPI「运行 / 排队」预计跑完只取 worker 推演（不是项目看板按进度算的）", () => {
+    const h = page(O, "#/"), want = run(O, `ts(${NOW + 8 * H})`), wantShort = run(O, `tsNear(${NOW + 8 * H})`);
+    has(h, `预计 ${wantShort} 跑完`);
+    ok(!h.includes(`预计 ${run(O, `tsNear(${NOW + 9 * H})`)} 跑完`), "取了 prog.eta_ts");
+    const wd = drw(O, "#/kpi/work");
+    has(wd, want, "运行/排队抽屉应展示推演完成时刻");
+    ok(!wd.includes(run(O, `ts(${NOW + 9 * H})`)), "运行/排队抽屉不应取 prog.eta_ts");
     has(h, `预计 ${want} 全部跑完`, "任务卡标题");
   });
   t("overview", "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式", () => {
@@ -75,8 +79,8 @@ module.exports = function register(ctx) {
     has(hAll, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
     has(hAll, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
     has(h, `<td class="r">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
-    has(h, "4<small> / 7 个任务</small>", "运行 / 等待");   // srv-b 上多一条约定归还挡住的
-    has(h, "1 条队列受阻"); has(h, "1 个独占在等"); has(h, `<span class="badge b-warn w-cap">独占</span>`, "等待表的独占");
+    has(h, "4<small> 跑</small> / 7<small> 等</small>", "运行 / 排队");   // srv-b 上多一条约定归还挡住的
+    has(tips(h), "1 条队列受阻"); has(drw(O, "#/kpi/work"), "队列受阻"); has(h, `<span class="badge b-warn w-cap">独占</span>`, "等待表的独占");
   });
   t("overview", "总览的「看板服务」小卡（#166）：八格、成立的提醒那格染色并逐条列出原文，悬停写门槛与待装更新的标题；不是 WSL（快照没有 hostcheck）时整张卡不出现", () => {
     const h = page(O, "#/"), V = OV.hostcheck, tp = tips(h);
@@ -697,11 +701,11 @@ module.exports = function register(ctx) {
 
   /* ---------- 工作台：字段大量缺省 ---------- */
   let S;
-  t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 等待"); });
+  t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 排队"); });
   for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/host/srv-slow", "#/log"])
     t("sparse", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(S, r), r));
   t("sparse", "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡", () => {
-    const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "没有排队的任务"); ok(!h.includes("按份额轮流"));
+    const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "当前无在跑或排队"); ok(!h.includes("按份额轮流"));
     has(h, "暂时没实验"); has(h, "到期");
   });
   // overview.collect 读不了组内数据时给的兜底是 {error, servers: [], mine: []}：hostsScmTab 只写原因，抽屉不开（以前取 F.share.vram 报错、写 NaN）
@@ -923,14 +927,14 @@ module.exports = function register(ctx) {
     clean(side1Pool, "#756 单池侧栏胶囊");
     has(side1Pool, ">池</span>", "仅 1 个算力池时侧栏池胶囊应显示「池」");
     has(tips(side1Pool), "所属算力池：Alpha 池", "单池侧栏胶囊悬停应显示完整池名");
-    // 无任何主机含 lease_end 时，总览隐藏「最早到期的租期」KPI 卡，网格从 k5 切为 k4
+    // 无任何主机含 lease_end 时，总览隐藏「最早到期租期」KPI 卡，网格从 k4 切为 k3
     const SNoLease = JSON.parse(JSON.stringify(S));
     for (const h of SNoLease.hosts) delete h.lease_end;
     const CNoLease = mkCtx(ovSrc, SNoLease, {hash: "#/", filename: "overview.js"});
     const hNoLease = el(CNoLease, "view").innerHTML;
-    clean(hNoLease, "#756 无租期主机 4 列 KPI");
-    has(hNoLease, 'class="kpis k4"', "无租期主机时 KPI 应切为 k4");
-    ok(!hNoLease.includes("最早到期的租期"), "无租期主机时不应显示「最早到期的租期」KPI 卡");
+    clean(hNoLease, "#756/#1136 无租期主机 3 列 KPI");
+    has(hNoLease, 'class="kpis k3"', "无租期主机时 KPI 应切为 k3");
+    ok(!hNoLease.includes("最早到期租期"), "无租期主机时不应显示「最早到期租期」KPI 卡");
 
     // 4. 恶意池名转义
     const SE = JSON.parse(JSON.stringify(S));
@@ -1416,12 +1420,13 @@ module.exports = function register(ctx) {
     const hReorder = run(C, 'home({order: ["hosts", "projects", "tasks"]})');
     ok(hReorder.indexOf('id="hmod-hosts"') < hReorder.indexOf('id="hmod-projects"'), "home({order}) 应支持为 #790 按序编排模块");
 
-    // 3. KPI 支持点击直达（任务 / #/hosts / 最早到期主机抽屉 / 项目与调度 / 告警）
-    has(h, 'data-hjump="hmod-tasks"', "运行/等待 KPI 应定位任务区");
-    has(h, 'data-go="#/hosts"', "显存 KPI 应直达 #/hosts");
-    has(h, 'data-drw="#/host-drw/srv-a"', "最早到期租期 KPI 应打开对应主机抽屉");
-    has(h, 'data-hjump="hmod-projects"', "预计全部跑完 KPI 应定位项目与调度");
-    has(h, 'data-hjump="home-alerts"', "有告警时告警 KPI 应定位告警框");
+    // 3. KPI 方案 A：全部卡片统一右上角「明细」并经 data-drw="#/kpi/<id>" 打开右侧明细抽屉
+    has(h, 'class="kpis k4"', "管理员有租期主机应渲染 4 列 KPI");
+    has(h, 'data-drw="#/kpi/compute"', "可用算力 KPI 应打开明细抽屉");
+    has(h, 'data-drw="#/kpi/work"', "运行/排队 KPI 应打开明细抽屉");
+    has(h, 'data-drw="#/kpi/lease"', "最早到期租期 KPI 应打开全部租期排期抽屉");
+    has(h, 'data-drw="#/kpi/alerts"', "告警与健康 KPI 应打开告警明细抽屉");
+    ok((h.match(/<span class="kh">明细<\/span>/g) || []).length === 4, "4 张 KPI 卡片右上角应统一带「明细」");
 
     // 4. 项目与调度融合卡：多项目时展开本人内部分配条；本人仅 1 个活跃项目时一律收起项目条（#832），不再画无意义的 100%/100%
     has(h, 'class="prow-share"', "本人多项目时应展示本人内部分配条");
@@ -1738,18 +1743,19 @@ module.exports = function register(ctx) {
     const E = ovCtx(OVE, RRE, "#/");
     clean(drw(E, "#/home/custom"), "#790 恶意快照自定义抽屉");
 
-    // 10. 隐藏 tasks / projects 时，点击指向隐藏模块的 KPI 应先自动恢复模块再定位，悬停提示同步说明
+    // 10. 隐藏 tasks / projects 时，通过 data-hjump（含抽屉内「定位任务区」按钮）应自动关闭抽屉、恢复模块并定位
     run(C, 'saveHomePrefs({...defaultHomePrefs("d"), hidden: ["tasks", "projects", "rec"]}); render("keep")');
     const vHidKpi = el(C, "view").innerHTML;
     ok(!vHidKpi.includes('id="hmod-tasks"') && !vHidKpi.includes('id="hmod-projects"'), "隐藏后不应渲染 tasks 与 projects");
-    has(vHidKpi, "点击显示并定位到任务列表", "tasks 隐藏时 KPI 悬停应提示点击显示并定位");
-    has(vHidKpi, "点击显示并定位到项目与调度", "projects 隐藏时 KPI 悬停应提示点击显示并定位");
+    const wdHid = drw(C, "#/kpi/work");
+    has(wdHid, 'data-hjump="hmod-tasks"', "运行/排队抽屉底部应提供「定位任务区」按钮");
     for (const mod of ["tasks", "projects"]) {
-      const fakeKpi = {dataset: {hjump: `hmod-${mod}`}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
-      fire(C, "click", fakeKpi);
+      const fakeBtn = {dataset: {hjump: `hmod-${mod}`}, tagName: "BUTTON", closest: sel => sel === "[data-hjump]" || sel === "a, button, input, .popw" ? fakeBtn : null, contains: () => false};
+      fire(C, "click", fakeBtn);
       ok(!run(C, "homePrefs().hidden").includes(mod) && el(C, "view").innerHTML.includes(`id="hmod-${mod}"`),
-        `点击指向隐藏模块 ${mod} 的 KPI 应自动恢复显示该模块`);
+        `点击定位隐藏模块 ${mod} 应自动关闭抽屉并恢复显示该模块`);
     }
+    ok(!run(C, "route().drw"), "定位任务区后应自动关闭 KPI 抽屉");
 
     // 11. 可置顶重排列表项（.prow / .hrow / .hc / .hpool / .hcust-chip）均须带基于实体 ID 的稳定 data-mk，morphKids 重排保持节点与焦点实体一致
     run(C, 'homeCustomAct("reset"); toggleHomePin("project", "proj-b"); toggleHomePin("host", "srv-b");');
@@ -1825,7 +1831,6 @@ module.exports = function register(ctx) {
       "关闭任务列表后不得渲染运行中或等待中任务表");
     ok(run(C, 'ST.get(homePrefsKey("d")).taskListOpen === false && ST.get(homePrefsKey("d")).tlOpen === true'),
       "仅时间线态应持久化在唯一 homePrefsKey(d)");
-    has(vTlOnly, "点击定位到任务时间线", "仅开时间线时 KPI 悬停提示应准确指向任务时间线");
 
     // 3. 组合四（两项均关）：自动关闭 tasks 模块并隐藏其内嵌子开关，TLH 清空
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
@@ -1834,7 +1839,6 @@ module.exports = function register(ctx) {
       "时间线与列表均关闭时应自动隐藏任务卡防空框");
     ok(run(C, '!TLH && homeTlOpen() === false && homeTaskListOpen() === false && homePrefs().hidden.includes("tasks")'),
       "两关态 TLH 必须为空、偏好双 false 且自动把 tasks 加入 hidden");
-    has(vNone, "点击显示并定位到任务列表", "两子项全关时 KPI 悬停应提示点击显示并定位");
 
     // 打开自定义抽屉：tasks 模块处于关闭态，不渲染其内嵌子开关
     const dNone = drw(C, "#/home/custom");
@@ -2085,8 +2089,8 @@ module.exports = function register(ctx) {
     const CT = accCtx(ST, ADMIN_ME, "#/");
     const homeTrunc = page(CT, "#/");
     clean(homeTrunc, "#859 管理员总览截断总数");
-    has(homeTrunc, "/ 3001 个任务", "总览 KPI 应显示截断前池排队总数 3000 + 池外本地任务 1 = 3001（不得误显 13）");
-    has(homeTrunc, "明细仅显示前 13 条", "总览 KPI 副行应提示明细截断");
+    has(homeTrunc, "/ 3001<small> 等</small>", "总览 KPI 应显示截断前池排队总数 3000 + 池外本地任务 1 = 3001（不得误显 13）");
+    has(drw(CT, "#/kpi/work"), "明细显示前 13 条", "总览运行/排队抽屉应提示明细截断");
     has(homeTrunc, "等待 3001（仅显示前 13）", "总览 tasksCard 标题应显示截断前总数与明细条数");
     has(homeTrunc, "共 3000 条排队，快照仅保留前 12 条明细（另有 2988 条未载入）", "总览等待表底部应展示池截断提示行");
     const STU = clone(SU);
@@ -2277,5 +2281,213 @@ module.exports = function register(ctx) {
     const C0 = accCtx(S0, ADMIN_ME, "#/p/proj-a/manage");
     const comp0 = run(C0, "projComputeSec(D.projects[0])");
     ok(!comp0.includes("当前没有借用中的组内主机") && !comp0.includes("当前没有在线的临时实例"), "无借用机与临时实例时应移除占空间的空态占位块");
+  });
+
+  t("overview", "#1136 管理员 KPI 方案 A：4 卡/无租期 3 卡/无 GPU 回退、全 4 抽屉与 DSTACK 返回", () => {
+    const SA = clone(OV);
+    SA.hosts[0].lease_end = NOW + 5 * H;
+    SA.hosts[1].lease_end = NOW + 2 * H;
+    const CA = accCtx(SA, ADMIN_ME, "#/");
+    const hA = page(CA, "#/");
+    clean(hA, "#1136 管理员总览 4 卡");
+    has(hA, 'class="kpis k4"', "管理员有租期应为 4 列");
+    ok((hA.match(/<span class="kh">明细<\/span>/g) || []).length === 4, "4 张卡均带右上角「明细」");
+    ok(!hA.includes('data-hjump="hmod-projects"') && !hA.includes('data-hjump="home-alerts"'), "KPI 卡不再保留分裂的页内跳转行为");
+    has(hA, "可用算力"); has(hA, "显存 "); has(hA, "算力 "); has(hA, "最早到期租期"); has(hA, "告警与健康");
+
+    const dComp = drw(CA, "#/kpi/compute");
+    clean(dComp, "#1136 管理员 compute 抽屉");
+    has(dComp, "各主机明细"); has(dComp, 'href="#/hosts"'); has(dComp, 'data-drw="#/host-drw/srv-a"');
+    has(dComp, 'class="dft kdrw-ft"', "抽屉底栏应使用带间距的 .kdrw-ft");
+    has(el(CA, "view").innerHTML, 'class="kpi kpi-go on" tabindex="0" role="button" data-drw="#/kpi/compute"', "打开 compute 抽屉时对应 KPI 卡应高亮 .on");
+
+    const dWork = drw(CA, "#/kpi/work");
+    clean(dWork, "#1136 管理员 work 抽屉");
+    has(dWork, "各项目在跑与排队"); has(dWork, 'data-hjump="hmod-tasks"'); has(dWork, 'class="dft kdrw-ft"');
+
+    const dLease = drw(CA, "#/kpi/lease");
+    clean(dLease, "#1136 管理员 lease 抽屉");
+    has(dLease, "全部到期排期（按剩余时间升序）");
+    ok(dLease.indexOf('data-drw="#/host-drw/srv-b"') < dLease.indexOf('data-drw="#/host-drw/srv-a"'), "租期排期抽屉必须按剩余时间升序排列");
+    has(dLease, 'href="#/hosts/scm"');
+    run(CA, 'nav(DH.host("srv-b"))');
+    has(el(CA, "drwp").innerHTML, "返回租期排期", "从租期排期切主机详情应经 DSTACK 显示返回租期排期");
+
+    const dAlerts = drw(CA, "#/kpi/alerts");
+    clean(dAlerts, "#1136 管理员 alerts 抽屉");
+    has(dAlerts, "全部告警"); has(dAlerts, 'href="#/hosts"');
+
+    const SAOk = clone(OVS);
+    SAOk.lan = {ok: true}; SAOk.fleet = null; SAOk.disk = null; SAOk.projects = [];
+    SAOk.hosts = [{id: "cpu-only", label: "CPU 机", worker_up: true, status: {info: {gpus: [], mem: {used: 2, limit: 16}}, running: [], waiting: []}}];
+    const CAOk = accCtx(SAOk, ADMIN_ME, "#/");
+    const hCpu = page(CAOk, "#/");
+    clean(hCpu, "#1136 无 GPU 且无告警管理员总览");
+    has(hCpu, 'class="kpis k3"', "无租期主机管理员呈 3 卡");
+    has(hCpu, "1<small> / 1 台在线</small>", "无 GPU 主机可用算力卡应回退显示主机在线数");
+    has(hCpu, "1 / 1 台 worker 在线", "无告警副标应显示 worker 在线");
+    has(drw(CAOk, "#/kpi/alerts"), "各主机 worker 在线状态");
+  });
+
+  t("overview", "#1136 普通用户有池 4 卡：脱敏、截断排队不归零、零 GPU 池同源与共享主机状态不矛盾", () => {
+    const SU = clone(OV);
+    SU.projects = [SU.projects[0]];
+    SU.fleet = {scope: "all", servers: [{id: "adm-srv", holder: "SECRET_ADMIN", state: "down", down: "全组运维异常", since: NOW - 600}], mine: [], quota: {public: 99, public_max: 8}};
+    SU.disk = {df: {total: 1000, free: 500}, alerts: []};
+    SU.hosts = [{
+      id: "pool-h1", label: "池机 1", pool_id: "gpu-pool", pool_label: "A100 池", worker_up: true, lease_end: NOW + 4 * H,
+      status: {
+        info: {gpus: [{i: 0, uuid: "g0", used: 10000, total: 40960, util: 60}, {i: 1, uuid: "g1", used: 0, total: 40960, util: 0}], mem: {used: 10, limit: 64}},
+        running: [{other: true, project: null, name: null, gpus: ["g0"], t0: NOW - 300}],
+        waiting: [{kind: "queue", other: true, project: null, name: null, shared: "gpu-pool", state: "vram", since: NOW - 120}],
+        plan: {t: NOW, lanes: [{other: true, project: "SECRET_OTHER_PROJ", end: NOW + 20 * H, jobs: [{name: "secret_job", run: true, t1: NOW + 20 * H}]}]},
+      },
+    }];
+    // 池排队超 120 条被截断：前 120 条均为匿名他人任务，本人第 121 条在 my_stat.queued=1 中
+    SU.pool = {
+      error: "ADMIN_POOL_CFG_ERR",
+      pools: [{
+        id: "gpu-pool", host_id: "pool:gpu-pool", label: "A100 池", exclusive: true,
+        gpus: 8, free_gpus: 3, sched_free_gpus: 2, max_free_gpus: 2, online: 2, total: 2, running: 2, queued: 121,
+        contended: true, active_w: 2,
+        queue: {lists: 2, backlog: 121, items_total: 121, items_truncated: true, items: [
+          {kind: "queue", other: true, project: null, name: null, shared: "gpu-pool", state: "vram", since: NOW - 120},
+        ]},
+        my_stat: {gpus: 0, running: 0, queued: 1, weight: 1, deserved_all: 2.5, deserved_active: 4},
+        user_stats: [{self: true, user: "amy", name: "amy", gpus: 0, running: 0, queued: 1, weight: 1, deserved: 2.5}, {anon: true, gpus: 5, queued: 120}],
+        hosts: [{id: "pool-h1", online: true, drain: false, returned: false, gpus: 2, free_gpus: 1}],
+      }, {
+        id: "beta-pool", host_id: "pool:beta-pool", label: "Beta 池", exclusive: false,
+        gpus: 4, free_gpus: 1, sched_free_gpus: 1, max_free_gpus: 1, online: 1, total: 1, running: 1, queued: 0,
+        queue: {lists: 0, backlog: 0, items_total: 0, items: []}, my_stat: null, hosts: [],
+      }],
+    };
+    const UME = {...USER_ME, own: ["proj-a"], hosts: ["pool-h1"], pools: ["pool:gpu-pool", "pool:beta-pool"]};
+    const CU = accCtx(SU, UME, "#/");
+    const hU = page(CU, "#/");
+    clean(hU, "#1136 普通用户有池 4 卡");
+    has(hU, 'class="kpis k4"', "普通用户有算力池应呈 4 卡");
+    has(hU, "可立跑 3<small> 卡</small>"); has(hU, "单机连空 2 卡 · 全池排队 121");
+    has(hU, "0<small> 跑</small> / 1<small> 等</small>", "池队列截断时普通用户排队总数必须消费 my_stat.queued=1，不得误归零");
+    has(hU, "含 1 池待刷新", "部分池缺 my_stat 时配额卡应明确标示待刷新池数");
+    ok(!hU.includes("SECRET_ADMIN") && !hU.includes("ADMIN_POOL_CFG_ERR") && !hU.includes("SECRET_OTHER_PROJ") && !hU.includes("secret_job"),
+      "普通用户总览不得泄露管理员运维或他人信息");
+    for (const rid of ["compute", "work", "quota", "alerts"]) {
+      const dh = drw(CU, `#/kpi/${rid}`);
+      clean(dh, `#1136 普通用户 ${rid} 抽屉`);
+      ok(!dh.includes("SECRET_ADMIN") && !dh.includes("ADMIN_POOL_CFG_ERR") && !dh.includes("SECRET_OTHER_PROJ") && !dh.includes("secret_job"));
+    }
+    has(drw(CU, "#/kpi/work"), "另有 1 条本人池排队在队列靠后位置未载入明细");
+    has(drw(CU, "#/kpi/quota"), "另有 1 池待刷新");
+    // P2-2: 共享主机上他人任务在跑，本人无任务，告警抽屉不得同时显示「在跑」和「空闲」
+    const dAl = drw(CU, "#/kpi/alerts");
+    has(dAl, "本人无任务", "他人占卡在跑时普通用户告警抽屉右侧应标「本人无任务」而非「空闲」");
+    ok(!dAl.includes(">空闲<"), "整机在跑时不得误标「空闲」");
+
+    // P2-1: 有池但池内 0 GPU 且本人另有在线 GPU 主机时，卡片与 compute 抽屉口径严格同源（均回退主机空卡）
+    const SUZeroPool = clone(SU);
+    SUZeroPool.pool.pools = [{...SU.pool.pools[0], gpus: 0, free_gpus: 0, sched_free_gpus: 0, max_free_gpus: 0, online: 0, total: 0, hosts: []}];
+    SUZeroPool.hosts[0].pool_id = null; SUZeroPool.hosts[0].pool_label = null;
+    const CZP = accCtx(SUZeroPool, UME, "#/");
+    const hZP = page(CZP, "#/");
+    has(hZP, "空 1<small> / 2 卡</small>", "零 GPU 池但本人有 GPU 主机时卡片回退主机空卡");
+    const dZP = drw(CZP, "#/kpi/compute");
+    has(dZP, "空闲 GPU", "零 GPU 池时 compute 抽屉顶部统计格必须与卡片同源回退，不得出现可立跑 0/0");
+    ok(!dZP.includes("可立跑空卡"), "usePoolCompute=false 时抽屉不得展示可立跑空卡");
+
+    // 可立跑为 0 时标黄
+    const SU0 = clone(SU);
+    SU0.pool.pools = [{...SU.pool.pools[0], sched_free_gpus: 0, free_gpus: 0, max_free_gpus: 0}];
+    has(page(accCtx(SU0, UME, "#/"), "#/"), 'style="color:var(--warn)">可立跑 0<small> 卡</small>', "无可立跑卡时主值应标黄");
+  });
+
+  t("overview", "#1136 普通用户本人租期机判定与零 fops 泄露（排除他人共享独立机/借用机/撤权残留机）", () => {
+    const baseHost = (id, extra) => ({
+      id, label: id, worker_up: true, lease_end: NOW + 4 * H,
+      status: {info: {gpus: [{i: 0, uuid: "g0", used: 0, total: 16384, util: 0}], mem: {used: 1, limit: 16}}, running: [], waiting: []},
+      ...extra,
+    });
+    const S = clone(OV);
+    S.projects = [S.projects[0]]; S.pool = null; S.disk = {df: {total: 100, free: 80}, alerts: []};
+    // 注入带全局管理员 fops 策略的混合快照（测试普通用户严禁读取 fops）
+    S.fleet = {
+      scope: "all", servers: [], mine: [],
+      ops: {auto_renew: {enabled: true, enabled_by_id: {"own-ext": true}, skip: {"own-ext": {lease_end: NOW + 4 * H, by: "ADMIN_SECRET"}}, blocked: {"own-ext": "ADMIN_BLOCK_REASON"}}},
+    };
+    S.hosts = [
+      baseHost("other-shared", {standalone: true, host_kind: "owner_shared", owner: "bob"}),
+      baseHost("borrowed-h", {borrow: {holder: "bob", until: NOW + 2 * H}}),
+      baseHost("revoked-h", {}),  // 撤销授权后仅因历史车道留在 D.hosts，不在 ME.hosts 中
+    ];
+    const UME = {...USER_ME, name: "amy", own: ["proj-a"], hosts: ["other-shared", "borrowed-h"], pools: []};
+    // 1) 仅有他人共享机/借用机/撤权残留机：均不计入本人租期机，呈 3 卡且无 quota
+    const CNoOwn = accCtx(S, UME, "#/");
+    const h3 = page(CNoOwn, "#/");
+    clean(h3, "#1136 普通用户排除非本人租期机呈 3 卡");
+    has(h3, 'class="kpis k3"', "他人共享独立机、借用机与撤权残留机不得计入本人租期机");
+    ok(!h3.includes('data-hkpi="quota"'), "无池且无本人租期机时不得渲染 quota 卡");
+
+    // 2) 新增本人独立外租机：仅纳入本人外租机呈 4 卡，且抽屉绝不泄露全局 fops 的 ADMIN_SECRET / ADMIN_BLOCK_REASON / 本期不续
+    const SWithOwn = clone(S);
+    SWithOwn.hosts.push(baseHost("own-ext", {standalone: true, host_kind: "personal", owner: "amy", platform_kind: "other"}));
+    const COwn = accCtx(SWithOwn, {...UME, hosts: [...UME.hosts, "own-ext"]}, "#/");
+    const h4 = page(COwn, "#/");
+    has(h4, 'class="kpis k4"'); has(h4, "最早到期租期"); has(h4, "own-ext");
+    const dQ = drw(COwn, "#/kpi/quota");
+    clean(dQ, "#1136 本人外租机 quota 抽屉");
+    has(dQ, "own-ext"); has(dQ, "外租需续租");
+    ok(!dQ.includes("other-shared") && !dQ.includes("borrowed-h") && !dQ.includes("revoked-h"), "非本人租期机不得出现在本人租期排期中");
+    ok(!dQ.includes("ADMIN_SECRET") && !dQ.includes("ADMIN_BLOCK_REASON") && !dQ.includes("本期不续") && !dQ.includes("自动续租"),
+      "普通用户租期明细绝不得读取全局 fops() 管理员运维策略");
+  });
+
+  t("overview", "#1136 KPI 抽屉角色/可用性硬守卫：直达越权或失效抽屉自动归一化并清理 DSTACK", () => {
+    // 1) 普通用户无租期无池直达 #/kpi/lease 或 #/kpi/quota -> 归一化回 #/ 且不打开抽屉
+    const SU = clone(OV);
+    SU.projects = [SU.projects[0]]; SU.pool = null; SU.fleet = null;
+    SU.hosts = [{id: "h-u", label: "自用机", worker_up: true, status: {info: {gpus: [], mem: {used: 1, limit: 8}}, running: [], waiting: []}}];
+    const CU = accCtx(SU, {...USER_ME, own: ["proj-a"], hosts: ["h-u"], pools: []}, "#/");
+    for (const badHash of ["#/kpi/lease", "#/kpi/quota"]) {
+      page(CU, badHash);
+      ok(run(CU, "location.hash") === "#/" && !run(CU, "DKEY"), `普通用户直达无效 ${badHash} 应归一化回 #/ 且关闭抽屉`);
+    }
+    // 2) 管理员直达 #/kpi/quota -> 归一化回 #/
+    const CA = accCtx(clone(OV), ADMIN_ME, "#/");
+    page(CA, "#/kpi/quota");
+    ok(run(CA, "location.hash") === "#/" && !run(CA, "DKEY"), "管理员直达 #/kpi/quota 应归一化回 #/");
+    // 3) 管理员在 #/kpi/lease 切进主机抽屉后，租期主机消失 -> DSTACK 失效项被清理，不露出失效「返回租期排期」按钮
+    page(CA, "#/kpi/lease");
+    run(CA, 'nav(DH.host("srv-a"))');
+    has(el(CA, "drwp").innerHTML, "返回租期排期");
+    run(CA, 'for (const h of D.hosts) delete h.lease_end; render(false);');
+    ok(!el(CA, "drwp").innerHTML.includes("返回租期排期"), "租期消失后 DSTACK 中失效的 #/kpi/lease 应自动清除");
+  });
+
+  t("overview", "#1136 KPI 边界与 XSS 回归：特殊字符里程碑转义、空账户保留安全告警与恶意快照 5 路由", () => {
+    // 1) P2-3: 特殊字符项目标题里程碑进入 kpiSumGrid 必须完全转义
+    const SBad = clone(OV);
+    SBad.projects[0].title = "项目" + BAD;
+    SBad.projects[0].markers = [{label: "截稿" + BAD, ts: NOW + 7200}];
+    const CBad = accCtx(SBad, ADMIN_ME, "#/");
+    const dWork = drw(CBad, "#/kpi/work");
+    clean(dWork, "#1136 特殊字符项目标题里程碑 work 抽屉");
+    has(dWork, BADESC, "特殊字符里程碑与项目标题应转义保留");
+
+    // 2) P2-4: 空账户（无主机/无项目/无池）存在本人共享盘/服务器告警时，提前返回新手引导前必须保留 #home-alerts，且 work 抽屉隐藏无效定位按钮
+    const SEmpty = clone(OVS);
+    SEmpty.hosts = []; SEmpty.projects = []; SEmpty.pool = null; SEmpty.fleet = null;
+    SEmpty.disk = {df: {total: 100, free: 5}, alerts: [{notify: true, msg: "个人目录超预警线"}]};
+    const CEmp = accCtx(SEmpty, {...USER_ME, own: [], hosts: [], pools: []}, "#/");
+    const hEmp = page(CEmp, "#/");
+    clean(hEmp, "#1136 空账户告警与引导");
+    has(hEmp, 'id="home-alerts"', "空账户存在告警时提前返回新手引导必须保留 #home-alerts 安全红框");
+    has(hEmp, "个人目录超预警线");
+    has(hEmp, "开始使用");
+    const dEmpWork = drw(CEmp, "#/kpi/work");
+    ok(!dEmpWork.includes('data-hjump="hmod-tasks"'), "无任务区模块的空账户 work 抽屉应隐藏无效的定位任务区按钮");
+
+    // 3) 恶意快照下有效 KPI 抽屉路由零 XSS
+    const CE = ovCtx(OVE, RRE, "#/");
+    for (const rid of ["compute", "work", "lease", "alerts"]) clean(drw(CE, `#/kpi/${rid}`), `#1136 恶意快照 ${rid} 抽屉`);
   });
 };
