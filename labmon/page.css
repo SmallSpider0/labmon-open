@@ -128,9 +128,9 @@ svg rect.j { cursor: pointer; }
 #tlbox.dh .jg:not(.on) { opacity: .25; }
 #tlbox { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
 .ch { width: 100%; cursor: crosshair; }
-#tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
+#tip { position: fixed; z-index: 50; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
-#tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 25; }
+#tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 60; }
 /* 顶部 KPI 卡片完整可滚动详情抽屉（#733）：宽屏右侧抽屉、窄屏底部抽屉，按 viewBand() 落在可见视口内 */
 .kpop-bg { position: fixed; left: 0; right: 0; top: 0; height: 100vh; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: flex-end; align-items: stretch; padding: 0; touch-action: none; }
 .kpop-bg[hidden] { display: none; }
@@ -138,10 +138,35 @@ svg rect.j { cursor: pointer; }
         background: var(--card); color: var(--fg); border-left: 1px solid var(--line); border-radius: 12px 0 0 12px;
         box-shadow: -8px 0 32px rgba(15, 23, 42, .22); overflow: hidden; }
 .kpop-hd { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); flex: none; touch-action: none; }
-.kpop-t { flex: 1; min-width: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.kpop-head-l { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.kpop-t { min-width: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+#kpi-modal-help { display: inline-flex; align-items: center; flex: none; }
+#kpi-modal-help:empty { display: none; }
+.kpop-help { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); color: var(--muted); font: 600 11px/1 inherit; cursor: pointer; flex: none; transition: border-color .15s, color .15s, background .15s; }
+.kpop-help:hover { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
+.kpop-help:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .kpop-x { flex: none; min-width: 28px; min-height: 26px; padding: 1px 8px; font-size: 13px; line-height: 1.2; }
 .kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; padding: 11px 14px 16px; user-select: text; -webkit-user-select: text; min-width: 0; outline: none; }
 .kpop-bd:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.kpop-ov { padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--soft) 55%, var(--card)); display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; min-width: 0; }
+.kpop-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; }
+.kpop-stats.c1 { grid-template-columns: minmax(0, 1fr); }
+.kpop-stats.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kpop-stats.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpop-stat { background: var(--card); border: 1px solid color-mix(in srgb, var(--line) 85%, transparent); border-radius: 7px; padding: 6px 8px; min-width: 0; }
+.kpop-stat.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 7%, var(--card)); }
+.kpop-stat.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); }
+.kpop-stat .kl { font-size: 10.5px; color: var(--muted); line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpop-stat .kv { font-size: 14.5px; font-weight: 650; line-height: 1.3; margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kpop-stat .kv small { font-size: 11px; font-weight: 400; color: var(--muted); }
+.kpop-stat .ks { font-size: 10.5px; color: var(--muted); line-height: 1.3; margin-top: 1px; overflow-wrap: anywhere; }
+.kpop-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; min-width: 0; }
+.kpop-tags .badge { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.kpop-viz { min-width: 0; }
+.kpop-viz .meter { margin: 2px 0; height: 7px; border-radius: 4px; }
+.kpop-viz-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); margin-bottom: 3px; min-width: 0; }
+.kpop-viz-hd > span { min-width: 0; overflow-wrap: anywhere; }
+.kpop-foot { font-size: 11px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
 .kpop-note { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .kpop-sec { margin-top: 10px; }
 .kpop-sec:first-child { margin-top: 0; }
@@ -219,6 +244,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .kpop { width: 100%; height: auto; max-height: 82%; border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; box-shadow: 0 -8px 28px rgba(15, 23, 42, .24); }
   .kpop-hd { padding: 10px 12px; }
   .kpop-bd { padding: 10px 12px 16px; }
+  .kpop-ov { padding: 8px 9px; gap: 6px; }
+  .kpop-stats.c4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpop-stat { padding: 5px 7px; }
+  .kpop-stat .kv { font-size: 13.5px; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .hide-sm { display: none; }
   .grow { grid-template-columns: minmax(56px, 8.5em) minmax(28px, 1fr) var(--gcnt-w, auto) auto; gap: 6px; }
