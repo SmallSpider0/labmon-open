@@ -113,7 +113,10 @@
     labmon colab drive pull --local --root-folder-id <共享目录ID> \
       --src users/bob/projects/exp2/runs/run1 --dst ./downloaded_run1
     ```
-  - **成员 VM 内跑实验（与后续池供给侧衔接）**：`labmon/colab_drive.py` 已提供 `sync_remote_pull` / `sync_remote_push_ckpt` / `sync_remote_push_out` 同步钩子契约；待共享池供给侧 `labmon colab host`（`#1170`/`#1171`）合入接线后，池内热卡将在拉料、`.sync_token` 变动与收尾节点由池主本机自动换发短寿命 `access_token` 同步，搭档在 VM 内零配置无缝运行。
+  - **池供给侧常驻守护（`labmon colab host`）与手工热卡一键收编**：
+    - 池主在本机安装 `labmon colab host`（`labmon colab host token --pool colab:<账号> --save` 后 `labmon colab host install --pool colab:<账号> [--drive-remote gdrive --pool-root labmon_pool]`；macOS 自动用 `launchd` + `caffeinate -s`，Linux 用 `systemd --user`），Google OAuth 凭据全程不离池主本机。
+    - 守护在线后，池内有排队任务、无规格匹配热卡且未满并发上限时会自动按多档位顺延抢卡、下发统一 worker 并自动同步 CU 余额与 Drive 摘要、执行低频 kernel 保活与两阶段停卡确权，巡检发现失联空卡自动止损，但**绝不触碰外部未纳管的个人手工会话**。
+    - 本账号已有手工 `colab launch` 热卡时，池主与任意授权成员可通过 `POST /api/colab/pools/colab:<账号>/adopt` 将其一键收编为池热卡，立即接管排队任务并取消原抢卡意图。
 
 ## 附录 A：本机定时自动刷新 CU 摘要（须经用户同意）
 

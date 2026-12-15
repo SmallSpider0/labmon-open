@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 from . import caps as CP
 from . import lease as LS
 from . import users as U
+from . import util
 from .config import (
     STANDALONE_DATA_ROOT, STALE_S, active_hosts,
 )
@@ -1833,3 +1834,440 @@ def ping_host(h: dict) -> dict:
         return {"ok": False, "id": hid, "error": res.get("error") or "Agent 探活失败",
                 "hint": "检查目标机上 labmon_agent.py 日志与工作目录权限"}
     return {"ok": True, "id": hid, "info": res["data"]}
+
+
+# ==============================================================================
+# Colab 池供给侧 Provider 独立身份、受限令牌与出站 HTTPS 长轮询通道（#1170）
+# ==============================================================================
+
+PROVIDER_TOKEN_PREFIX = "lmcp_"
+PROVIDER_STALE_S = 120
+PROVIDER_HEARTBEAT_MAX_BYTES = 256 * 1024
+PROVIDER_ACK_MAX_BYTES = 256 * 1024
+PROVIDER_POOL_ID_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# 供给侧硬编码操作白名单：绝不开放任意命令或 shell 执行
+PROVIDER_ALLOWED_OPS = frozenset({
+    "ping",
+    "sessions",
+    "usage",
+    "new",
+    "launch_worker",
+    "keepalive",
+    "drive_sync",
+    "stop",
+    "adopt_check",
+})
+
+
+@dataclass
+class ProviderIdent:
+    """已通过鉴权的 Colab 池供给侧 Provider 身份（与用户及普通主机 Agent 彻底隔离）。"""
+    pool_id: str
+    owner: str
+    provider_id: str
+    token_hash: str
+    created_by: str
+
+
+def _norm_provider_pool_id(pool_id: str) -> tuple[str, str]:
+    pid = str(pool_id or "").strip().lower()
+    if not PROVIDER_POOL_ID_RE.fullmatch(pid):
+        raise U.Denied(400, f"Colab 池标识格式不合法：{pool_id!r}")
+    return pid, pid[len("colab:"):]
+
+
+def _provider_tok_summary(hkey: str, rec: dict) -> dict:
+    return {
+        "id": hkey[:12],
+        "pool_id": rec.get("pool_id"),
+        "owner": rec.get("owner"),
+        "provider_id": rec.get("provider_id"),
+        "prefix": rec.get("prefix"),
+        "label": rec.get("label") or "",
+        "created_by": rec.get("created_by"),
+        "t": rec.get("t"),
+        "seen": rec.get("seen"),
+        "version": rec.get("version"),
+        "os": rec.get("os"),
+    }
+
+
+def issue_provider_token(
+    pool_id: str,
+    by: str,
+    *,
+    label: str = "",
+    rotate: bool = False,
+    t: float | None = None,
+) -> tuple[str, dict]:
+    """为单个 Colab 池颁发或轮换供给侧 Provider 受限令牌（仅存 SHA-256 哈希，明文只返回一次）。"""
+    LS.need("颁发 Colab 供给侧令牌")
+    now = util.now() if t is None else float(t)
+    pid, owner = _norm_provider_pool_id(pool_id)
+    raw = PROVIDER_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    hkey = _h(raw)
+    prov_id = f"prov-{secrets.token_hex(4)}"
+    rec = {
+        "kind": "colab_provider",
+        "pool_id": pid,
+        "owner": owner,
+        "provider_id": prov_id,
+        "prefix": raw[:13],
+        "label": str(label or "").strip()[:60],
+        "created_by": str(by or owner),
+        "t": round(now),
+        "seen": None,
+        "version": None,
+        "os": None,
+    }
+    with _edit_tokens() as d:
+        old_n = 0
+        keep: dict[str, Any] = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+                old_n += 1
+            else:
+                keep[k] = v
+        keep[hkey] = rec
+        d["tokens"] = keep
+    verb = "轮换" if (rotate or old_n) else "颁发"
+    log_events([{"kind": "account", "host": pid, "who": str(by or owner),
+                 "msg": f"{by or owner} 为 Colab 池 {pid} {verb}了供给侧令牌（{rec['prefix']}…）"}], now)
+    return raw, _provider_tok_summary(hkey, rec)
+
+
+def provider_token_info(pool_id: str) -> dict | None:
+    """读取 Colab 池当前有效供给侧令牌的脱敏摘要（绝不含明文）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    d = _read_tokens()
+    for k, v in d["tokens"].items():
+        if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+            return _provider_tok_summary(k, v)
+    return None
+
+
+def revoke_provider_token(pool_id: str, by: str = "", *, token_hash: str | None = None, t: float | None = None) -> bool:
+    """吊销 Colab 池供给侧令牌并立即关闭当前长轮询通道。"""
+    LS.need("撤销 Colab 供给侧令牌")
+    now = util.now() if t is None else float(t)
+    pid, _ = _norm_provider_pool_id(pool_id)
+    removed = False
+    with _edit_tokens() as d:
+        keep: dict[str, Any] = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+                if token_hash is not None and k != token_hash:
+                    keep[k] = v
+                    continue
+                removed = True
+            else:
+                keep[k] = v
+        if removed:
+            d["tokens"] = keep
+    if removed:
+        clear_provider(pid)
+        if by:
+            log_events([{"kind": "account", "host": pid, "who": by,
+                         "msg": f"{by} 吊销了 Colab 池 {pid} 的供给侧令牌"}], now)
+    return removed
+
+
+def auth_provider(headers: Message | Mapping[str, str], *, t: float | None = None) -> ProviderIdent:
+    """校验供给侧 Provider 请求的 Authorization: Bearer lmcp_... 令牌并绑定唯一 Colab 池。"""
+    now = util.now() if t is None else float(t)
+    raw_auth = (headers.get("Authorization") or "").strip()
+    kind, _, raw = raw_auth.partition(" ")
+    if kind.lower() != "bearer" or not raw.strip():
+        raise U.Denied(401, "缺少 Colab 供给侧令牌（Authorization: Bearer <lmcp_令牌>）")
+    tok = raw.strip()
+    if not tok.startswith(PROVIDER_TOKEN_PREFIX):
+        raise U.Denied(401, "Colab 供给侧通道仅接受专用 Provider 令牌（lmcp_ 前缀）")
+    hkey = _h(tok)
+    rec = _read_tokens()["tokens"].get(hkey)
+    if not isinstance(rec, dict) or rec.get("kind") != "colab_provider" or not rec.get("pool_id"):
+        raise U.Denied(401, "Colab 供给侧令牌无效或已吊销")
+    pid = str(rec["pool_id"])
+    owner = str(rec.get("owner") or pid[len("colab:"):])
+    if now - (rec.get("seen") or 0) >= TOUCH_S:
+        with _edit_tokens() as d:
+            cur = d["tokens"].get(hkey)
+            if cur is not None and now - (cur.get("seen") or 0) >= TOUCH_S:
+                cur["seen"] = round(now)
+    return ProviderIdent(
+        pool_id=pid,
+        owner=owner,
+        provider_id=str(rec.get("provider_id") or hkey[:12]),
+        token_hash=hkey,
+        created_by=str(rec.get("created_by") or owner),
+    )
+
+
+class _ProviderChan:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.pending: list[dict[str, Any]] = []
+        self.inflight: dict[str, _PendingCmd] = {}
+        self.rev: int = 0
+        self.closed: bool = False
+
+
+_PROV_HUB_LOCK = threading.Lock()
+_PROV_HUBS: dict[tuple[str, str], _ProviderChan] = {}
+
+
+def _provider_slug(pool_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", pool_id)
+
+
+def _provider_state_file(pool_id: str) -> Path:
+    return _agent_dir() / f"provider_{_provider_slug(pool_id)}.json"
+
+
+def _provider_chan(pool_id: str) -> _ProviderChan:
+    key = (str(_agent_dir()), str(pool_id))
+    with _PROV_HUB_LOCK:
+        ch = _PROV_HUBS.get(key)
+        if ch is None:
+            ch = _ProviderChan()
+            _PROV_HUBS[key] = ch
+        return ch
+
+
+def clear_provider(pool_id: str) -> None:
+    """清理供给侧通道队列与挂起状态（撤销令牌或测试重置用）。"""
+    key = (str(_agent_dir()), str(pool_id))
+    with _PROV_HUB_LOCK:
+        ch = _PROV_HUBS.pop(key, None)
+    if ch is not None:
+        with ch.cond:
+            ch.closed = True
+            ch.pending.clear()
+            for pc in ch.inflight.values():
+                pc.result = {"ok": False, "error": f"Colab 池 {pool_id} 供给侧通道已关闭"}
+                pc.done.set()
+            ch.inflight.clear()
+            ch.cond.notify_all()
+    sf = _provider_state_file(pool_id)
+    try:
+        if sf.exists():
+            sf.unlink()
+    except OSError:
+        pass
+
+
+def provider_enqueue(
+    pool_id: str,
+    op: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    op_id: str | None = None,
+    control_gen: int | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """向指定 Colab 池供给侧入队一条白名单结构化操作指令并立即唤醒长轮询。"""
+    LS.need("下发 Colab 供给侧操作指令")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    op_s = str(op or "").strip()
+    if op_s not in PROVIDER_ALLOWED_OPS:
+        raise U.Denied(403, f"Colab 供给侧不允许未在白名单内的操作：{op_s!r}")
+    now = util.now() if t is None else float(t)
+    oid = str(op_id or f"op-{secrets.token_hex(6)}").strip()
+    cmd: dict[str, Any] = {
+        "op_id": oid,
+        "op": op_s,
+        "payload": dict(payload or {}),
+        "created_at": round(now, 3),
+    }
+    if control_gen is not None:
+        cmd["control_gen"] = int(control_gen)
+    ch = _provider_chan(pid)
+    with ch.cond:
+        if any(str(x.get("op_id")) == oid for x in ch.pending) or oid in ch.inflight:
+            return cmd
+        ch.rev += 1
+        ch.pending.append(cmd)
+        ch.inflight[oid] = _PendingCmd(oid, op_s, dict(payload or {}), now, threading.Event())
+        ch.cond.notify_all()
+    return cmd
+
+
+def provider_poll(
+    pool_id: str,
+    *,
+    timeout: float = POLL_MAX_S,
+    since_rev: int = 0,
+    stop_ev: threading.Event | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """供给侧出站 HTTPS 长轮询：拉取待执行白名单指令队列，备机拒绝提示切主。"""
+    LS.need("Colab 供给侧长轮询")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
+    ch = _provider_chan(pid)
+    deadline = time.monotonic() + wait_s
+    cmds: list[dict[str, Any]] = []
+    rev = 0
+    with ch.cond:
+        while True:
+            if stop_ev is not None and stop_ev.is_set():
+                return {"ok": False, "shutting_down": True, "commands": []}
+            if ch.closed:
+                raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
+            if ch.pending:
+                cmds = list(ch.pending)
+                ch.pending.clear()
+                rev = ch.rev
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                rev = ch.rev
+                break
+            ch.cond.wait(timeout=min(rem, 0.5))
+    now = util.now() if t is None else float(t)
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "rev": rev,
+        "commands": cmds,
+        "server_t": round(now, 3),
+    }
+
+
+def provider_ack(
+    pool_id: str,
+    body: Mapping[str, Any],
+    *,
+    provider_id: str,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """接收供给侧对白名单指令的结构化执行回执并唤醒等待方。"""
+    LS.need("接收 Colab 供给侧指令回执")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    if not isinstance(body, Mapping):
+        raise U.Denied(400, "回执请求体须为 JSON 对象")
+    op_id = str(body.get("op_id") or "").strip()
+    if not op_id or len(op_id) > 80:
+        raise U.Denied(400, "缺少合法的 op_id")
+    op = str(body.get("op") or "").strip()
+    if op and op not in PROVIDER_ALLOWED_OPS:
+        raise U.Denied(403, f"Colab 供给侧拒绝非白名单操作回执：{op!r}")
+    now = util.now() if t is None else float(t)
+    ch = _provider_chan(pid)
+    matched = False
+    with ch.cond:
+        pc = ch.inflight.pop(op_id, None)
+        if pc is not None:
+            matched = True
+            pc.result = dict(body)
+            pc.done.set()
+            ch.cond.notify_all()
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "op_id": op_id,
+        "provider_id": provider_id,
+        "matched": matched,
+        "server_t": round(now, 3),
+    }
+
+
+def provider_record_heartbeat(
+    pool_id: str,
+    body: Mapping[str, Any],
+    *,
+    provider_id: str,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """记录供给侧本机守护周期心跳与会话快照（脱敏落盘，绝不接收 Google OAuth 凭据）。"""
+    LS.need("更新 Colab 供给侧心跳状态")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    now = util.now() if t is None else float(t)
+    raw_sessions = body.get("sessions")
+    sessions: list[dict[str, Any]] = []
+    if isinstance(raw_sessions, list):
+        for item in raw_sessions[:64]:
+            if not isinstance(item, Mapping):
+                continue
+            sname = str(item.get("name") or "").strip()
+            if not sname:
+                continue
+            sessions.append({
+                "name": sname[:80],
+                "endpoint": str(item.get("endpoint") or "")[:120],
+                "accel": str(item.get("accel") or "CPU")[:32],
+                "high_mem": bool(item.get("high_mem")),
+                "variant": str(item.get("variant") or "")[:32],
+                "status": str(item.get("status") or "ACTIVE")[:32],
+                "managed": bool(item.get("managed")),
+                "adopted": bool(item.get("adopted")),
+                "host_id": str(item.get("host_id") or "")[:64] or None,
+                "instance_id": str(item.get("instance_id") or "")[:64] or None,
+                "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) else None,
+            })
+    raw_inflight = body.get("inflight_ops")
+    inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
+    control_gen = body.get("control_gen")
+    gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
+    rec: dict[str, Any] = {
+        "pool_id": pid,
+        "provider_id": str(provider_id),
+        "last_seen": round(now, 3),
+        "version": str(body.get("version") or "")[:40] or None,
+        "os": str(body.get("os") or "")[:40] or None,
+        "host_label": str(body.get("host_label") or "")[:80] or None,
+        "reconciled": bool(body.get("reconciled", True)),
+        "control_gen": gen_val,
+        "drive_available": bool(body.get("drive_available")),
+        "inflight_ops": inflight_ops,
+        "sessions": sessions,
+    }
+    _agent_dir().mkdir(parents=True, exist_ok=True)
+    save_json(_provider_state_file(pid), rec)
+    return rec
+
+
+def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
+    """读取 Colab 池供给侧状态（在线判定、最近心跳、上报会话列表与脱敏令牌摘要）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    now = util.now() if t is None else float(t)
+    raw = load_json(_provider_state_file(pid), None)
+    tok = provider_token_info(pid)
+    if not isinstance(raw, dict):
+        return {
+            "pool_id": pid,
+            "online": False,
+            "configured": tok is not None,
+            "token": tok,
+            "last_seen": None,
+            "reconciled": False,
+            "control_gen": 0,
+            "drive_available": False,
+            "inflight_ops": [],
+            "sessions": [],
+        }
+    last_seen = raw.get("last_seen")
+    online = isinstance(last_seen, (int, float)) and (now - float(last_seen)) <= PROVIDER_STALE_S and tok is not None
+    return {
+        "pool_id": pid,
+        "online": bool(online),
+        "configured": tok is not None,
+        "token": tok,
+        "provider_id": raw.get("provider_id"),
+        "last_seen": last_seen,
+        "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
+        "version": raw.get("version"),
+        "os": raw.get("os"),
+        "host_label": raw.get("host_label"),
+        "reconciled": bool(raw.get("reconciled")),
+        "control_gen": int(raw.get("control_gen") or 0),
+        "drive_available": bool(raw.get("drive_available")),
+        "inflight_ops": list(raw.get("inflight_ops") or []),
+        "sessions": list(raw.get("sessions") or []),
+    }
+
+
+def provider_online(pool_id: str, *, t: float | None = None) -> bool:
+    """判断指定 Colab 池的供给侧本机守护当前是否在线且已对账。"""
+    st = provider_status(pool_id, t=t)
+    return bool(st["online"] and st["reconciled"])

@@ -20,9 +20,24 @@ _sessions: dict[tuple[str, str], threading.Lock] = {}
 _last: dict[tuple[str, str], float] = {}
 _MESSAGES = {
     "capacity": "无卡或配额已满", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
+    "auth": "Google 登录已失效，请在本机重新运行 colab login",
     "offline": "本机网络离线", "transient": "网络瞬态抖动", "reclaimed": "会话已回收或不存在",
     "other": "调用失败",
 }
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_UPDATE_NOTICE_RE = re.compile(
+    r"^\s*\[colab\]\s*(?:A new version of Colab CLI is available:|Run 'colab update' to update\.|"
+    r"To silence this check, set \"enable_update_check\": false).*$",
+    re.I,
+)
+
+
+def strip_update_notice(text: str) -> str:
+    """剥离 google-colab-cli 0.8.0+ 混入 stdout/stderr 的版本更新提示行与 ANSI 转义（唯一实现）。"""
+    clean = _ANSI_RE.sub("", text or "")
+    kept = [ln for ln in clean.splitlines() if not _UPDATE_NOTICE_RE.match(ln)]
+    return "\n".join(kept).strip()
 
 
 _HTTP_CODE_RE = re.compile(
@@ -46,17 +61,28 @@ def _map_http_code(code: str, command: str) -> str:
 
 
 def classify_error(detail: str, *, command: str = "") -> str:
-    s = detail.lower()
+    s = strip_update_notice(detail).lower()
     m = _HTTP_CODE_RE.search(s)
     if m:
         return _map_http_code(m[1] or m[2] or m[3] or m[4], command)
+    if re.search(r"allocation refused|precondition failed|too many active sessions|capacity limit|no available (?:gpu|tpu|runtime)", s):
+        return "capacity"
+    if command in ("", "new", "create", "exec") and re.search(
+        r"backend rejected accelerator|not have quota or entitlement|entitlement for this accelerator|unsupported accelerator",
+        s,
+    ):
+        return "ineligible"
+    if re.search(r"too many requests|rate[ _-]?limit(?:ed| exceeded)?", s):
+        return "limited"
+    if re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s):
+        return "auth"
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
         return "reclaimed"
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
-            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected eof|broken pipe", s):
+            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe", s):
         return "transient"
     return "other"
 
@@ -200,9 +226,12 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+_IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"})
+
+
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
-          deadline: float | None = None) -> tuple[int, str, str]:
+          deadline: float | None = None, idempotent: bool = False) -> tuple[int, str, str]:
     command = _subcommand(argv)
     if runner is transport:
         invoke: Callable[[float | None], tuple[int, str, str]] = (
@@ -210,10 +239,14 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
         )
     else:
         invoke = lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source)
+    allow_retry = (
+        (command == "exec" and entry in ("relay_probe", "launch_check"))
+        or (idempotent and command in _IDEMPOTENT_COLAB_CMDS)
+    )
     return _call(
         argv,
         invoke,
-        probe=command == "exec" and entry in ("relay_probe", "launch_check"),
+        probe=allow_retry,
         wait=wait,
         deadline=deadline,
     )
@@ -225,7 +258,7 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
     rc, out, err = _call(
         argv,
         lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env, deadline=deadline),
-        probe=sub in ("usage", "listremotes", "about"),
+        probe=sub in ("usage", "sessions", "status", "listremotes", "about"),
         deadline=deadline,
     )
     return subprocess.CompletedProcess(argv, rc, out, err)

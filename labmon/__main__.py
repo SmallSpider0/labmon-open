@@ -1081,6 +1081,7 @@ def cmd_colab(argv: list[str]) -> int:
     """labmon colab sync / drive / cleanup / relay / launch / keepalive / stop：Colab 自助命令（同步 CU 摘要、纯 Python Google Drive v3 同步、
     清理已结束记录、本机侧中继上报、经短 colab exec 脱离启动并核对上线、低频保活、停实例收尾，#675/#1172）。"""
     from . import colab_drive as CD
+    from . import colab_host as CH
     from . import colab_launch as CL
     from . import colab_relay as CR
     from . import ephemeral as EP
@@ -1090,12 +1091,16 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
     if argv[:1] == ["drive"]:
         return CD.drive_cli(argv[1:])
+    if argv[:1] == ["host"]:
+        return CH.host_cli(argv[1:])
     ap = argparse.ArgumentParser(prog="labmon colab", description="个人 Google Colab 自助命令（绝不向看板上传 Google 凭据）")
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
                    help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
     sub.add_parser("drive", add_help=False,
                    help="纯 Python Google Drive v3 同步与 4-Pass Seqlock 断点协议（pull / push-ckpt / push-out，零 refresh_token 出本机）")
+    sub.add_parser("host", add_help=False,
+                   help="Colab 池供给侧本机常驻守护（install / uninstall / status / run / token，OAuth 凭据永不离本机）")
     kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活、每 15 分钟顺带同步 CU 余额，远端 labmon 进程退出或看板显示已释放就停")
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
