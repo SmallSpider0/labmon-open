@@ -4048,10 +4048,11 @@ function registerGuiSimplificationA(ctx) {
       const usage = admin
         ? {scope: "admin", members: [
             {key: "alice", label: "Alice", gpu_h: range === "7d" ? 120.5 : 18.4, cpu_h: 64.0, gpu: ts.map(() => 2.5), cpu: ts.map(() => 10.0)},
-            {key: "bob", label: "Bob", gpu_h: range === "7d" ? 60.2 : 9.2, cpu_h: 32.0, gpu: ts.map(() => 1.2), cpu: ts.map(() => 5.0)},
+            {key: "bob", label: "Bob", gpu_h: range === "7d" ? 60.2 : 9.2, cpu_h: 32.0, gpu: ts.map(() => 0.5), cpu: ts.map(() => 5.0)},
+            ...(range === "24h" ? [{key: "carol", label: "Carol", gpu_h: 1.5, cpu_h: 0, gpu: ts.map(() => 0.3), cpu: ts.map(() => 0)}] : []),
           ]}
         : {scope: "user",
-            mine: {gpu_h: range === "7d" ? 60.2 : 9.2, cpu_h: 32.0, gpu: ts.map(() => 1.2), cpu: ts.map(() => 5.0)},
+            mine: {gpu_h: range === "7d" ? 60.2 : 9.2, cpu_h: 32.0, gpu: ts.map(() => 0.5), cpu: ts.map(() => 5.0)},
             others: {gpu_h: range === "7d" ? 120.5 : 18.4, cpu_h: 64.0, gpu: ts.map(() => 2.5), cpu: ts.map(() => 10.0)},
           };
       return {
@@ -4082,7 +4083,13 @@ function registerGuiSimplificationA(ctx) {
     ok(topCards.length === 2, "单池页应收敛为 2 张主卡（工作区 + 公平份额与调度表），实际 " + topCards.length);
     has(h0, "公平份额与调度表");
     has(h0, 'class="pool-ws-grid"');
-    has(h0, 'data-ph-tab="usage"'); has(h0, ">成员占用</button>");
+    const tabOrder0 = [...h0.matchAll(/data-ph-tab="([^"]+)"/g)].map(m => m[1]);
+    ok(tabOrder0.join(",") === "usage,gpu,vram,cpu,mem",
+      "#1167 历史趋势 Tab 顺序应为 usage,gpu,vram,cpu,mem，实际：" + tabOrder0.join(","));
+    has(h0, 'class="ph-tab on" role="tab" aria-selected="true" data-ph-tab="usage"', "#1167 成员占用应默认选中");
+    has(h0, ">成员占用</button>");
+    ok(!h0.includes('class="ph-sub"'), "#1167 不得再渲染独立占高的 .ph-sub 副栏");
+    has(h0, 'class="ph-u-ctrl"'); has(h0, 'data-help="pool_hist_usage"');
     has(h0, 'data-ph-range="24h"'); has(h0, 'data-ph-range="7d"');
     await flushTimers();
     ok(pending.length === 1 && pending[0].u === "api/pool/shared/series.json?range=24h",
@@ -4099,48 +4106,93 @@ function registerGuiSimplificationA(ctx) {
     });
     pending[1].resolve(mkResp(mkSer("7d", true), '"e-7d"'));
     await flushTimers();
+    // 默认已在 usage（成员占用）Tab：校验 7d 堆叠视图、无 .ph-sub、点击图例独看单人、切换与恢复
+    const hAdmUse = el(A, "view").innerHTML;
+    clean(hAdmUse, "#1167 管理员 7d 成员占用默认堆叠图");
+    has(hAdmUse, 'class="ph-svg"');
+    has(hAdmUse, 'class="ph-grid"'); has(hAdmUse, 'class="ph-yaxis"'); has(hAdmUse, 'class="ph-xaxis"');
+    has(hAdmUse, 'class="ph-foot ph-foot-usage sm"');
+    ok(!hAdmUse.includes('class="ph-sub"'), "#1167 成员占用页不得出现 .ph-sub 副栏");
+    has(hAdmUse, "Alice"); has(hAdmUse, "120.5"); has(hAdmUse, "卡·时");
+    has(hAdmUse, 'class="ph-leg-btn" aria-pressed="false" data-ph-focus="bob"');
+    has(hAdmUse, ">占卡</button>"); has(hAdmUse, ">占核</button>");
+    const svgUse = (hAdmUse.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
+    ok(svgUse && !svgUse.includes("<text") && !svgUse.includes("<circle"), "堆叠图 SVG 内不得含 <text> 或 <circle> 防拉伸变形");
+    const tipAdmUse = run(A, 'PHKG["ph:shared:7d:usage:gpu"].at(5)');
+    has(tipAdmUse, "Alice：2.5 卡"); has(tipAdmUse, "Bob：0.5 卡");
+    // 点击 Bob 图例按钮：独看 Bob 独立曲线，纵轴自适应 0.6卡（不压扁到全员 4卡），支持 .ph-dot 读数
+    const mkLegBtn = (focusKey) => ({
+      dataset: {pid: "shared", phFocus: focusKey},
+      closest(s) { return s === "[data-ph-focus]" ? this : null; },
+    });
+    fire(A, "click", mkLegBtn("bob"));
+    const hBobFoc = el(A, "view").innerHTML;
+    clean(hBobFoc, "#1167 管理员聚焦 Bob 独立曲线");
+    has(hBobFoc, 'class="ph-leg-btn on" aria-pressed="true" data-ph-focus="bob"');
+    has(hBobFoc, 'class="ph-leg-btn dim" aria-pressed="false" data-ph-focus="alice"');
+    has(hBobFoc, 'class="ph-leg-all" data-ph-focus=""');
+    const yAxisBob = (hBobFoc.match(/<div class="ph-yaxis"[^>]*>([\s\S]*?)<\/div>/) || [""])[1] || "";
+    has(yAxisBob, "0.6卡</span>", "聚焦低用量成员 Bob（0.5卡）时纵轴应自适应 0.6卡而非压在全员 4卡底部");
+    const svgBob = (hBobFoc.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
+    ok(svgBob && !svgBob.includes("<text") && !svgBob.includes("<circle"), "聚焦单人 SVG 内不得含 <text> 或 <circle>");
+    has(hBobFoc, 'class="ph-dot"', "聚焦单人曲线应复用 .ph-dot HTML 百分比圆点");
+    ok(typeof run(A, 'PHKG["ph:shared:7d:usage:gpu:bob"].yPct(5)') === "number", "聚焦单人 PHKG 应返回数值 yPct 供 .ph-dot 定位");
+    const tipBobFoc = run(A, 'PHKG["ph:shared:7d:usage:gpu:bob"].at(5)');
+    has(tipBobFoc, "Bob 等效占卡：0.5 卡"); has(tipBobFoc, "近 7 天累计：60.2 卡·时");
+    // 直接点击淡显的 Alice 图例可切换聚焦到 Alice；切 占核 口径时保留聚焦态
+    fire(A, "click", mkLegBtn("alice"));
+    ok(run(A, 'poolHistState("shared").focus === "alice"'), "点击淡显成员应直接切换聚焦目标");
+    run(A, 'poolHistAct("metric", "shared", "cpu")');
+    ok(run(A, 'poolHistState("shared").focus === "alice"'), "切换占卡/占核应保留当前聚焦成员");
+    const hAdmCpuFoc = el(A, "view").innerHTML;
+    has(hAdmCpuFoc, "64.0"); has(hAdmCpuFoc, "核·时");
+    has(run(A, 'PHKG["ph:shared:7d:usage:cpu:alice"].at(5)'), "Alice 等效占核：10.0 核");
+    // 再次点击已选中的 Alice 恢复全员堆叠视图；再聚焦后点「全部」同样恢复
+    fire(A, "click", mkLegBtn("alice"));
+    ok(run(A, 'poolHistState("shared").focus === null'), "再次点击已聚焦成员应恢复全员堆叠视图");
+    ok(!el(A, "view").innerHTML.includes('class="ph-leg-all"'), "全员堆叠视图下不显示全部清除按钮");
+    fire(A, "click", mkLegBtn("alice"));
+    has(el(A, "view").innerHTML, 'class="ph-leg-all"');
+    fire(A, "click", mkLegBtn(""));
+    ok(run(A, 'poolHistState("shared").focus === null'), "点击全部按钮应立即恢复全员堆叠视图");
+    run(A, 'poolHistAct("metric", "shared", "gpu")');
+    // 24h 旧请求此时回包，不得覆盖当前选中的 7d 视图；切到 24h 聚焦仅在 24h 有数据的 Carol，再切回 7d 自动回退全员视图
+    pending[0].resolve(mkResp(mkSer("24h", true), '"e-24h"'));
+    await flushTimers();
+    has(el(A, "view").innerHTML, "120.5", "滞后的 24h 回包绝不能覆盖当前 7d 视图");
+    run(A, 'poolHistAct("range", "shared", "24h")');
+    fire(A, "click", mkLegBtn("carol"));
+    ok(run(A, 'poolHistState("shared").focus === "carol"'), "24h 下应可聚焦 Carol");
+    run(A, 'poolHistAct("range", "shared", "7d")');
+    ok(run(A, 'poolHistState("shared").focus === null'), "切换到该成员无数据的 7d 窗口时应自动回退全员视图");
+    // 切到 GPU / 显存 / CPU / 内存 4 维曲线：空桶断线、覆盖率文案、无 .ph-sub、统一 .ph-foot
+    run(A, 'poolHistAct("tab", "shared", "gpu")');
     const h7d = el(A, "view").innerHTML;
     clean(h7d, "#1153 管理员 7d GPU 曲线");
-    has(h7d, 'class="ph-svg"');
-    has(h7d, 'class="ph-grid"'); has(h7d, 'class="ph-yaxis"'); has(h7d, 'class="ph-xaxis"');
     const svg7d = (h7d.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
     ok(svg7d && !svg7d.includes("<text") && !svg7d.includes("<circle"), "折线图 preserveAspectRatio=none SVG 内不得含 <text> 或 <circle> 防拉伸变形");
     has(svg7d, 'vector-effect="non-scaling-stroke"', "折线图 SVG 描边应启用 non-scaling-stroke");
     has(h7d, "每小时记录 · 数据覆盖 99%（缺 1 个时段）", "7d 视图有缺失时段时应以人话显示频率与覆盖率");
     ok(!h7d.includes("桶"), "面向用户的历史图文案绝不得出现内部术语「桶」");
-    // 空桶断线验证：i===20 为 null，应生成 2 条折线 path（不把 null 当 0 连线）
+    ok(!h7d.includes('class="ph-sub"'), "GPU Tab 不得含 .ph-sub");
+    has(h7d, 'class="ph-foot sm mut"');
     const linePaths = h7d.match(/<path d="M[^"]+" fill="none" stroke="var\(--accent\)"/g) || [];
     ok(linePaths.length === 2, "存在 1 个空桶时折线必须断开为 2 段，实际 " + linePaths.length);
-    // 24h 旧请求此时回包，不得覆盖当前选中的 7d 视图
-    pending[0].resolve(mkResp(mkSer("24h", true), '"e-24h"'));
-    await flushTimers();
-    has(el(A, "view").innerHTML, "每小时记录 · 数据覆盖 99%（缺 1 个时段）", "滞后的 24h 回包绝不能覆盖当前 7d 视图");
-    // 切换 5 个 Tab：显存 / CPU / 内存 / 成员占用（含 GPU/CPU 口径切换）
     for (const [tab, expectTxt] of [["vram", "322.6/384.0G"], ["cpu", "31.5"], ["mem", "163.8/256.0G"]]) {
       run(A, `poolHistAct("tab", "shared", "${tab}")`);
       const ht = el(A, "view").innerHTML;
       clean(ht, `#1153 Tab ${tab}`);
       has(ht, expectTxt);
+      ok(!ht.includes('class="ph-sub"'), `Tab ${tab} 不得含 .ph-sub`);
+      has(ht, 'class="ph-foot sm mut"', `Tab ${tab} 应保留统一 .ph-foot 结构`);
     }
-    run(A, 'poolHistAct("tab", "shared", "usage")');
-    const hAdmUse = el(A, "view").innerHTML;
-    clean(hAdmUse, "#1153 管理员成员占用堆叠图");
-    has(hAdmUse, "Alice"); has(hAdmUse, "120.5"); has(hAdmUse, "卡·时");
-    const svgUse = (hAdmUse.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
-    ok(svgUse && !svgUse.includes("<text") && !svgUse.includes("<circle"), "堆叠图 SVG 内不得含 <text> 或 <circle> 防拉伸变形");
-    has(hAdmUse, 'class="ph-yaxis"'); has(hAdmUse, 'class="ph-xaxis"');
-    const tipAdmUse = run(A, 'PHKG["ph:shared:7d:usage:gpu"].at(5)');
-    has(tipAdmUse, "Alice：2.5 卡"); has(tipAdmUse, "Bob：1.2 卡");
-    run(A, 'poolHistAct("metric", "shared", "cpu")');
-    const hAdmCpu = el(A, "view").innerHTML;
-    has(hAdmCpu, "64.0"); has(hAdmCpu, "核·时");
     // 按池记忆机架明细折叠状态（localStorage）
     run(A, 'poolRacksSetOpen("shared", true); render(false)');
     has(el(A, "view").innerHTML, 'data-pfold="racks:shared" open', "展开机架明细后应按池记住状态");
     run(A, 'poolRacksSetOpen("shared", false); render(false)');
     ok(!el(A, "view").innerHTML.includes('data-pfold="racks:shared" open'), "收起机架明细后应持久化回默认折叠");
 
-    // 2. 普通用户视角：「我的 vs 他人」堆叠图严格零泄露他人姓名，且多池时才显示顶部多池汇总条
+    // 2. 普通用户视角：默认已在「我的 vs 他人」Tab，支持点击图例独看「我的占用」/「他人合计」并严格零泄露他人姓名
     const SU = structuredClone(OV);
     delete SU.proj_meta;
     SU.projects = SU.projects.filter(p => p.id === "proj-a");
@@ -4151,18 +4203,44 @@ function registerGuiSimplificationA(ctx) {
     const bobMe = {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true};
     const U = accCtx(SU, bobMe);
     const hU0 = page(U, "#/pool");
-    clean(hU0, "#1153 普通用户算力池页");
+    clean(hU0, "#1167 普通用户算力池页默认我的 vs 他人");
     ok(!hU0.includes('class="pool-multi-bar"'), "单池时不应渲染顶部多池汇总条");
+    const uTabOrder = [...hU0.matchAll(/data-ph-tab="([^"]+)"/g)].map(m => m[1]);
+    ok(uTabOrder.join(",") === "usage,gpu,vram,cpu,mem", "普通用户 Tab 顺序应为 usage 首位");
+    has(hU0, 'class="ph-tab on" role="tab" aria-selected="true" data-ph-tab="usage"');
     has(hU0, ">我的 vs 他人</button>");
     ok(!hU0.includes(">成员占用</button>"), "普通用户 Tab 应显示我的 vs 他人而非成员占用");
-    run(U, 'poolHistAct("tab", "shared", "usage")');
-    const hUUse = el(U, "view").innerHTML;
-    clean(hUUse, "#1153 普通用户我的 vs 他人堆叠图");
-    has(hUUse, "我的占用"); has(hUUse, "他人合计"); has(hUUse, "ph-hatch-");
-    ok(!hUUse.includes("Alice") && !hUUse.includes("Bob"), "普通用户堆叠图及图例绝不得泄露他人姓名");
+    ok(!hU0.includes('class="ph-sub"'), "普通用户不应含独立 .ph-sub 副栏");
+    has(hU0, "我的占用"); has(hU0, "他人合计"); has(hU0, "ph-hatch-");
+    ok(!hU0.includes("Alice") && !hU0.includes("Bob"), "普通用户堆叠图及图例绝不得泄露他人姓名");
     const tipUUse = run(U, 'PHKG["ph:shared:24h:usage:gpu"].at(5)');
-    has(tipUUse, "我的占用：1.2 卡"); has(tipUUse, "他人合计：2.5 卡");
+    has(tipUUse, "我的占用：0.5 卡"); has(tipUUse, "他人合计：2.5 卡");
     ok(!tipUUse.includes("Alice") && !tipUUse.includes("Bob"), "普通用户悬停读数绝不得泄露他人姓名");
+    // 普通用户点击「我的占用」独看 -> 再切「他人合计」 -> 再次点击恢复，全程零泄露
+    fire(U, "click", mkLegBtn("mine"));
+    const hUMine = el(U, "view").innerHTML;
+    clean(hUMine, "#1167 普通用户聚焦我的占用");
+    has(hUMine, 'class="ph-leg-btn on" aria-pressed="true" data-ph-focus="mine"');
+    has(hUMine, 'class="ph-leg-btn dim" aria-pressed="false" data-ph-focus="others"');
+    has(hUMine, 'class="ph-dot"');
+    const tipUMine = run(U, 'PHKG["ph:shared:24h:usage:gpu:mine"].at(5)');
+    has(tipUMine, "我的占用 等效占卡：0.5 卡"); has(tipUMine, "近 24 小时累计：9.2 卡·时");
+    ok(!hUMine.includes("Alice") && !hUMine.includes("Bob") && !tipUMine.includes("Alice") && !tipUMine.includes("Bob"),
+      "普通用户聚焦我的占用绝不得泄露他人姓名");
+    fire(U, "click", mkLegBtn("others"));
+    const hUOth = el(U, "view").innerHTML;
+    has(hUOth, 'class="ph-leg-btn on" aria-pressed="true" data-ph-focus="others"');
+    const tipUOth = run(U, 'PHKG["ph:shared:24h:usage:gpu:others"].at(5)');
+    has(tipUOth, "他人合计 等效占卡：2.5 卡");
+    ok(!hUOth.includes("Alice") && !hUOth.includes("Bob") && !tipUOth.includes("Alice") && !tipUOth.includes("Bob"),
+      "普通用户聚焦他人合计绝不得泄露他人姓名");
+    fire(U, "click", mkLegBtn("others"));
+    ok(run(U, 'poolHistState("shared").focus === null'), "普通用户再点他人合计应恢复堆叠视图");
+    // 离开算力池路由应自动复位聚焦态
+    fire(U, "click", mkLegBtn("mine"));
+    ok(run(U, 'poolHistState("shared").focus === "mine"'));
+    page(U, "#/");
+    ok(run(U, 'poolHistState("shared").focus === null'), "离开算力池页切路由应自动复位聚焦成员态");
     // 多池顶部汇总条
     const SM = structuredClone(SU);
     SM.pool.pools.push({...structuredClone(SU.pool.pools[0]), id: "pool2", host_id: "pool:pool2", label: "第二池"});
