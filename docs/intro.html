@@ -306,45 +306,63 @@ html { scroll-behavior: smooth; }
   </figure>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心蓝块为已完成，青色块为运行中，红竖线为现在时刻，淡蓝实线块为单机排队，淡蓝虚线块为共享清单池预计，斜纹为占位或他人占用及外部任务，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心纯彩块为已完成，青色块为运行中，红竖线为现在时刻，淡色实线块为单机排队，淡色虚线块为共享清单池预计，灰斜纹为占位或他人占用，反向红斜纹加红框与叉号为失败，琥珀斜纹加虚线框与停号为被终止或停下重排，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
         <defs>
           <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-            <rect width="6" height="6" class="f-oth2"/><line x1="0" y1="0" x2="0" y2="6" class="s-oth"/>
+            <rect width="6" height="6" fill="var(--muted)" fill-opacity=".14"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2" stroke-opacity=".55"/>
+          </pattern>
+          <pattern id="qhat-bad" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
+            <line x1="0" y1="0" x2="0" y2="6" stroke="var(--bad)" stroke-width="2" stroke-opacity=".4"/>
+          </pattern>
+          <pattern id="qhat-warn" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(135)">
+            <rect width="6" height="6" fill="var(--oth)" fill-opacity=".10"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--oth)" stroke-width="1.8" stroke-opacity=".46"/>
           </pattern>
         </defs>
         <line class="axis" x1="20" y1="74" x2="820" y2="74"/>
-        <rect class="f-lab" x="28" y="38" width="128" height="28" rx="4"/>
-        <text class="t-on" x="64" y="56">已完成</text>
+        <rect class="f-lab" x="20" y="38" width="84" height="28" rx="4"/>
+        <text class="t-on" x="42" y="56">已完成</text>
 
-        <rect class="f-run" x="164" y="38" width="152" height="28" rx="4"/>
-        <text class="t-on" x="212" y="56">运行中</text>
+        <rect class="f-run" x="112" y="38" width="102" height="28" rx="4"/>
+        <text class="t-on" x="144" y="56">运行中</text>
 
-        <line class="now" x1="252" y1="22" x2="252" y2="82"/>
-        <text class="lbl-b" x="240" y="16">现在</text>
+        <line class="now" x1="176" y1="22" x2="176" y2="82"/>
+        <text class="lbl-b" x="164" y="16">现在</text>
 
-        <rect class="f-lab2" x="324" y="38" width="74" height="28" rx="4"/>
-        <text x="348" y="56">排队</text>
-        <rect class="f-lab2" x="404" y="38" width="74" height="28" rx="4" stroke="var(--lab)" stroke-dasharray="3 2"/>
-        <text x="422" y="56">池预计</text>
+        <rect class="f-lab2" x="222" y="38" width="56" height="28" rx="4"/>
+        <text x="236" y="56">排队</text>
+        <rect class="f-lab2" x="284" y="38" width="64" height="28" rx="4" stroke="var(--lab)" stroke-dasharray="3 2"/>
+        <text x="296" y="56">池预计</text>
 
-        <rect fill="url(#qhat)" stroke="var(--oth)" stroke-width="1" x="488" y="38" width="122" height="28" rx="4"/>
-        <text x="506" y="56">占位/他人/外部</text>
+        <rect fill="url(#qhat)" stroke="var(--muted)" stroke-width="1" x="356" y="38" width="88" height="28" rx="4"/>
+        <text x="370" y="56">占位/他人</text>
 
-        <line class="gate" x1="654" y1="22" x2="654" y2="82"/>
-        <text class="lbl-b" x="624" y="16">租期到期线</text>
-        <text class="s" x="620" y="102">临期限制新任务</text>
+        <rect x="452" y="38" width="84" height="28" rx="4" fill="var(--bad)" fill-opacity=".14"/>
+        <rect x="452" y="38" width="84" height="28" rx="4" fill="url(#qhat-bad)"/>
+        <rect x="452" y="38" width="3" height="28" rx="1.5" fill="var(--bad)"/>
+        <rect x="452" y="38" width="84" height="28" rx="4" fill="none" stroke="var(--bad)" stroke-width="1.4"/>
+        <text x="468" y="56">✕ 失败</text>
 
-        <line x1="766" y1="22" x2="766" y2="82" stroke="var(--oth)" stroke-width="1.6" stroke-dasharray="5 3"/>
-        <text x="726" y="16" fill="var(--oth)" font-size="12">Colab 24h 线</text>
-        <text class="s" x="724" y="102">22h 提醒存盘换机</text>
+        <rect x="544" y="38" width="88" height="28" rx="4" fill="var(--oth)" fill-opacity=".08"/>
+        <rect x="544" y="38" width="88" height="28" rx="4" fill="url(#qhat-warn)"/>
+        <rect x="544" y="38" width="3" height="28" rx="1.5" fill="var(--oth)"/>
+        <rect x="544" y="38" width="88" height="28" rx="4" fill="none" stroke="var(--oth)" stroke-width="1.3" stroke-dasharray="4 2"/>
+        <text x="558" y="56">⊘ 停下</text>
 
-        <text class="s" x="28" y="102">实心 = 已跑完</text>
-        <text class="s" x="164" y="102">青色 = 正在跑</text>
-        <text class="s" x="324" y="102">淡色 = 排队，虚线 = 池预计</text>
-        <text class="s" x="488" y="102">斜纹 = 占位/他人/外部</text>
+        <line class="gate" x1="680" y1="22" x2="680" y2="82"/>
+        <text class="lbl-b" x="650" y="16">租期到期线</text>
+        <text class="s" x="646" y="102">临期限制新任务</text>
+
+        <line x1="776" y1="22" x2="776" y2="82" stroke="var(--oth)" stroke-width="1.6" stroke-dasharray="5 3"/>
+        <text x="736" y="16" fill="var(--oth)" font-size="12">Colab 24h 线</text>
+        <text class="s" x="734" y="102">22h 提醒存盘换机</text>
+
+        <text class="s" x="20" y="102">实心已跑 · 青色在跑</text>
+        <text class="s" x="222" y="102">淡色排队 · 虚线池预计</text>
+        <text class="s" x="356" y="102">灰斜纹 = 占位/他人</text>
+        <text class="s" x="452" y="102">红/琥珀斜纹 = 失败/停下</text>
       </svg>
     </div>
-    <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、单机排队、虚线池预计以及到期红线。</figcaption>
+    <figcaption>看板总览与项目页的时间线都用这套图例：纯彩实心代表正常完成，灰斜纹为占位或他人占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排。</figcaption>
   </figure>
 </section>
 

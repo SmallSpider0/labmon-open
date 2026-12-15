@@ -712,4 +712,72 @@ module.exports = function register(ctx) {
     ok(run(P, 'projectColorDot("red;background:url(x)")') === "", "非法 CSS 注入色值应被 projectColorDot 过滤");
     ok(run(P, 'projectColorDot("\\"><script>alert(1)</script>")') === "", "XSS 载荷应被 projectColorDot 过滤");
   });
+  t("timeline", "#1148 失败与被终止/停下重排任务条视觉升级：反向斜纹、左侧强调边、单顶层交互框、前缀与双页图例一致", () => {
+    const D0 = clone(J("overview_multigpu.json"));
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    // 1. TL_DEFS 与 jobBar 单元契约（宽条/窄条/单顶层交互层）
+    const defs = run(C, "TL_DEFS");
+    has(defs, 'id="hatch-bad"', "TL_DEFS 应定义反向红斜纹 #hatch-bad");
+    has(defs, 'patternTransform="rotate(135)"', "#hatch-bad 应采用 135° 反向斜纹区别于 45° 灰斜纹");
+    has(defs, 'id="hatchw"', "TL_DEFS 应保留琥珀斜纹 #hatchw");
+    ok(run(C, 'OCC_BAR.failed === "failed" && OCC_BAR.stop === "stopped"'), "OCC_BAR 应将 stop 映射为 stopped");
+    const attr = 'class="j" data-id="t1" data-tip="hello"';
+    const fb = run(C, `jobBar("failed", false, 10, 4, 80, 14, "var(--bad)", 0, ${JSON.stringify(attr)})`);
+    has(fb, 'fill="var(--bad)" fill-opacity=".14"', "failed 底层应有浅红底");
+    has(fb, 'fill="url(#hatch-bad)"', "failed 应叠加反向红斜纹 #hatch-bad");
+    has(fb, 'width="2.5" height="14" rx="1.5" fill="var(--bad)"', "failed 宽条应画左侧 2.5px 实心红强调边");
+    has(fb, `fill="transparent" stroke="var(--bad)" stroke-width="1.4" ${attr}/>`, "failed 交互属性应仅挂在最顶层透明红框");
+    ok((fb.match(/class="j"/g) || []).length === 1 && fb.trim().endsWith(`${attr}/>`), "failed 条只能有 1 个顶层交互 rect");
+    const fbNarrow = run(C, `jobBar("failed", false, 10, 4, 4, 14, "var(--bad)", 0, ${JSON.stringify(attr)})`);
+    ok(!fbNarrow.includes('width="2.5"'), "w < 6 窄失败条不应画左侧强调边以免溢出");
+    ok((fbNarrow.match(/class="j"/g) || []).length === 1, "窄失败条仍保留唯一顶层交互 rect");
+    const sb = run(C, `jobBar("stopped", false, 10, 4, 80, 14, "var(--warn)", 0, ${JSON.stringify(attr)})`);
+    has(sb, 'fill="url(#hatchw)"', "stopped 应使用琥珀斜纹 #hatchw");
+    has(sb, 'width="2.5" height="14" rx="1.5" fill="var(--warn)"', "stopped 宽条应画左侧 2.5px 实心琥珀强调边");
+    has(sb, 'fill="transparent" stroke="var(--warn)" stroke-width="1.3"', "stopped 顶层交互框应为透明琥珀描边");
+    ok((sb.match(/class="j"/g) || []).length === 1 && sb.trim().endsWith(`${attr}/>`), "stopped 条只能有 1 个顶层交互 rect");
+    const sbNarrow = run(C, `jobBar("stopped", false, 10, 4, 5, 14, "var(--warn)", 0, ${JSON.stringify(attr)})`);
+    ok(!sbNarrow.includes('width="2.5"'), "w < 6 窄停下条不应画左侧强调边以免溢出");
+    // 2. 总览页时间线：红橙正常块 vs 失败块(✕) vs 停下重排块(⊘) 与 #tlkey 图例一致
+    const ovSvg = el(C, "tlbox").innerHTML, ovKey = el(C, "tlkey").innerHTML;
+    has(ovSvg, 'fill="url(#hatch-bad)"', "总览时间线失败块应使用 #hatch-bad");
+    has(ovSvg, 'fill="url(#hatchw)"', "总览时间线停下重排块应使用 #hatchw");
+    has(ovSvg, "✕ ", "总览时间线宽失败条文字应带 ✕ 前缀");
+    has(ovSvg, "⊘ ", "总览时间线宽停下重排条文字应带 ⊘ 前缀");
+    has(ovSvg, 'fill="#D85A30" fill-opacity="0.85"', "红橙系正常已完成项目仍为纯彩实心无框块");
+    ok(!ovSvg.includes('fill:#fff">✕') && !ovSvg.includes('fill:#fff">⊘'), "失败/停下重排文字应使用 var(--fg) 而非 #fff");
+    has(ovKey, 'fill="url(#hatch-bad)"', "总览 #tlkey 失败图例应与 #hatch-bad 一致");
+    has(ovKey, 'fill="url(#hatchw)"', "总览 #tlkey 停下重排图例应与 #hatchw 一致");
+    // 3. 普通用户视角他人失败/停下重排仍严格匿名灰斜纹，不泄露 ✕/⊘
+    const DU = clone(J("overview_multigpu_user.json"));
+    const nowU = DU.generated;
+    DU.occ["gpu4-a"] = [
+      {p: null, other: true, n: "他人占用", st: "failed", g: [0], t0: nowU - 5000, t1: nowU - 2000},
+      {p: null, other: true, n: "他人占用", st: "stop", g: [1], t0: nowU - 5000, t1: nowU - 2000},
+    ];
+    const CU = ovCtx(DU, RR, "#/");
+    run(CU, 'ME = {name: "amy", role: "user"}; render(true); drawTimeline()');
+    const uSvg = el(CU, "tlbox").innerHTML;
+    ok(!uSvg.includes("✕ ") && !uSvg.includes("⊘ "), "他人占用匿名条绝不应暴露 ✕/⊘ 失败或停下状态");
+    // 4. 项目页时间线：failed / killed(stopped) / othersRow 与 #tlkey 图例一致
+    const PD = clone(J("project_multigpu.json"));
+    const P = pjCtx(PD, {colors: {"proj-b": "#D85A30"}, events: {}, occ: {"gpu8-d": [
+      {p: "proj-b", n: "other_fail_x", lane: "车道 2", t0: PD.generated - 5400, t1: PD.generated - 3000, g: [0], st: "failed"},
+      {p: "proj-b", n: "other_stop_y", lane: "车道 2", t0: PD.generated - 2800, t1: PD.generated - 600, g: [0], st: "stop"},
+    ]}});
+    run(P, "render(true); drawTimeline()");
+    const pSvg = el(P, "tlbox").innerHTML, pKey = el(P, "tlkey").innerHTML;
+    has(pSvg, 'fill="url(#hatch-bad)"', "项目页失败条应使用 #hatch-bad");
+    has(pSvg, 'fill="url(#hatchw)"', "项目页被终止条应使用 #hatchw");
+    has(pSvg, "✕ ", "项目页宽失败条文字应带 ✕ 前缀");
+    has(pSvg, "⊘ ", "项目页宽被终止条文字应带 ⊘ 前缀");
+    has(pSvg, "✕ proj-b ", "项目页 othersRow 失败条应兼容 o.pre 拼出 ✕ proj-b 前缀");
+    has(pSvg, "⊘ proj-b ", "项目页 othersRow 停下重排条应兼容 o.pre 拼出 ⊘ proj-b 前缀");
+    ok((pSvg.match(/data-id="abl_oom_s1"/g) || []).length === 1, "项目页失败条只能挂 1 次 data-id 顶层交互框");
+    ok((pSvg.match(/data-id="abl_kill_s2"/g) || []).length === 1, "项目页被终止条只能挂 1 次 data-id 顶层交互框");
+    has(pKey, 'fill="url(#hatch-bad)"', "项目页 #tlkey 失败图例应含 #hatch-bad");
+    has(pKey, 'fill="url(#hatchw)"', "项目页 #tlkey 被停下图例应含 #hatchw");
+    has(pKey, 'stroke="var(--warn)"', "项目页 #tlkey 被停下图例应含琥珀描边");
+  });
 };
