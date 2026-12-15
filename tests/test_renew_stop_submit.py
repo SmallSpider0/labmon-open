@@ -974,3 +974,39 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
         self.assertEqual(notes, [])
         self.assertIsNone(FO.host_op_grace("s1", now=t0 + 210, last_ok=t0 + 50, cur_op=FO.op()))
         self.assertIsNone(FO.host_op_grace("s1", now=t0 + 250, cur_op=FO.op()))
+
+    def test_run_recover_long_ssh_wait_records_completion_done_at_for_grace(self) -> None:
+        # PR #1158 Codex P2：自动拉起等待 SSH/善后超过 OP_GRACE_S（>240s）后，done_at 须记录善后完成时刻而非 submit 时刻
+        with UT.freeze_clock(self.now) as clk:
+            t0 = self.now
+            srv = {"id": "s1", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": 22001, "pool": "pool-a"}
+            cfg = {"platform": "https://example.org", "platform_user": "u", "servers": [srv], "private_pools": ["pool-a"], "lease_days": 7}
+            save_json(F.state_file("boot.json"), {"s1": {"job_id": "j-old", "job": "ALICE", "pool": "pool-a", "clone": self.clone}})
+            save_json(F.state_file("op.json"), {
+                "kind": "recover", "ids": ["s1"], "active": True, "servers": {"s1": {}},
+                "steps": [{"name": n, "state": "wait", "note": None} for n in ("登录", "校验", "提交", "等 ssh")],
+            })
+            new_row = {"id": "j-new-long-1", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-06 10:00:05"}
+            cli = Mock()
+            cli.submit.return_value = {"id": "j-new-long-1"}
+            cli.jobs.side_effect = [
+                P.JobPage({"workManageVOList": [], "total": 0}),
+                P.JobPage({"workManageVOList": [], "total": 0}),
+                P.JobPage({"workManageVOList": [new_row], "total": 1}),
+            ]
+            cli.roles.return_value = [{"status": "1", "portMap": {"22": 22001}}]
+
+            def _slow_keepalive(*_a, **_kw) -> str:
+                clk.advance(300)
+                return "保活已开"
+
+            with patch.object(FO, "keepalive", side_effect=_slow_keepalive), patch.object(FO, "_trigger_wake"):
+                FO.run_recover(cfg, cli, ["s1"], pace=0, poll=0.0, wait_s=5, probe=lambda _sid: ("idle", ""), forget_fn=lambda _s: None)
+            self.assertIsNone(FO.op().get("error"), FO.op())
+            done_at = FO.op().get("done_at", {}).get("s1")
+            self.assertAlmostEqual(done_at, t0 + 300, places=2)
+            g = FO.host_op_grace("s1", now=t0 + 360, cur_op=FO.op())
+            self.assertIsNotNone(g)
+            assert g is not None
+            self.assertEqual((g["phase"], g["allow_recover"], g["since"], g["until"]), ("handoff", False, t0 + 300, t0 + 300 + FO.OP_GRACE_S))
+            self.assertIsNone(FO.host_op_grace("s1", now=t0 + 300 + FO.OP_GRACE_S, cur_op=FO.op()))

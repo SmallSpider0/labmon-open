@@ -4052,8 +4052,9 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
             _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
             O.clear_relaunch(sid)
         _srv(sid, ka=True)
-        _mark_op_done_host(sid, t1)
-        _finish_recover_try(sid, down_since, ok=True, err=None, phase="succeeded", submit_sent=True, final=True, t=t1)
+        done_t = board_now() if t is None else t
+        _mark_op_done_host(sid, done_t)
+        _finish_recover_try(sid, down_since, ok=True, err=None, phase="succeeded", submit_sent=True, final=True, t=done_t)
         r.done(note)
         _notify_recover_event(s, f"{label} 自动拉起完成：{note}")
     except Exception as x:  # noqa: BLE001 — 按提交阶段与异常类型分流候补/退避/硬熔断
@@ -4555,7 +4556,6 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         forget_fn(tgt)
         note = keepalive(tgt, cfg, ssh_fn, ssh_poll, ssh_wait_s)
         _srv(key, ka=True)
-        _mark_op_done_host(new["id"], board_now() if t is None else t)
         if conn["mine"]:
             if not ovr_cleared:
                 ovr_cleared, ovr_msg = ovr_fn(new["id"], home=cast(dict, mine_h)["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
@@ -4568,6 +4568,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         else:
             _probe(new["id"], suppress_up=True) if probe is _probe else probe(new["id"])
             _reset_member_host(new, conn, kind, ovr_fn, ovr_run)
+        _mark_op_done_host(new["id"], board_now() if t is None else t)
         r.done(note)
         notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
