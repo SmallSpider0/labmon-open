@@ -775,8 +775,10 @@ module.exports = function register(ctx) {
     ok(run(CP, `occState({st: "run"})`) === "在跑（预计结束）", "对照：普通在跑条照旧写预计结束");
     const homePrep = page(CP, "#/");
     clean(homePrep, "#576 home prep");
-    const kpi = (homePrep.match(/<div class="k">预计全部跑完<\/div>[\s\S]*?<\/div><\/div>/) || [""])[0];
-    ok(kpi.includes("临时主机准备中，暂不推演") && kpi.includes("—"), `总览指标“预计全部跑完”准备期应为未知：${kpi.slice(0, 300)}`);
+    const kpi = (homePrep.match(/data-hkpi="work"[\s\S]*?<\/div><\/div>/) || [""])[0];
+    ok(kpi.includes("临时主机准备中，暂不推演"), `总览指标「运行 / 排队」准备期副标应为暂不推演：${kpi.slice(0, 300)}`);
+    const workDrw = drw(CP, "#/kpi/work");
+    ok(workDrw.includes("临时主机准备中，暂不推演") && workDrw.includes("预计全部跑完") && workDrw.includes(">—<"), `运行/排队抽屉准备期预计完成应为未知：${workDrw.slice(0, 300)}`);
     has(homePrep, "全部跑完：临时主机准备中，暂不推演", "任务卡标题准备期应写暂不推演");
     const prow = (homePrep.match(/data-go="#\/p\/proj-a"[\s\S]*?<\/tr>/) || [""])[0];
     ok(prow.includes("临时主机准备中，暂不推演"), `项目表“预计全部跑完”准备期应写暂不推演：${prow.slice(0, 300)}`);

@@ -10,7 +10,13 @@ module.exports = function register(ctx) {
   t("syntax", "渲染出的页面各只有一个 <script>（数据里的 </script> 已转义）", () => {
     ok((ovHtml.match(/<script/g) || []).length === 1 && (pgHtml.match(/<script/g) || []).length === 1);
   });
-  t("syntax", "总览五格指标的样式还在（k5 最后一格跨两列）", () => ok(/\.kpis\.k5 > :last-child \{ grid-column: span 2; \}/.test(ovHtml)));
+  t("syntax", "总览双视角指标网格样式（k3/k4 与窄屏 2×2 / k3 末卡跨两列及 .kh 明细）", () => {
+    ok(/\.kpis\.k3 \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/.test(ovHtml), "缺 .kpis.k3");
+    ok(/\.kpis\.k4 \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/.test(ovHtml), "缺 .kpis.k4");
+    ok(/\.kpis\.k3 > :last-child \{ grid-column: span 2;/.test(ovHtml), "缺窄屏 k3 末卡跨两列");
+    ok(/\.kpi-go \.k \.kh \{/.test(ovHtml), "缺 .kpi-go .k .kh 明细样式");
+    ok(/\.kdrw-ft \{[^}]*justify-content:\s*space-between;[^}]*gap:\s*8px 12px;/.test(ovHtml), "缺 .kdrw-ft 抽屉底栏 flex 间距样式");
+  });
   t("syntax", "dom.js 预编译脚本缓存在不同 mkCtx 间状态隔离且报错行号不偏移", () => {
     const mini = "let ME = /*__ME__*/null;\nlet D = /*__DATA__*/null;\nlet N = 0;\n";
     const snap = {xs: [1]};
@@ -218,7 +224,7 @@ module.exports = function register(ctx) {
     ok(r[6] === `租期剩 <b style="">${run(O, "dur(3 * 86400)")}</b>`, r[6]);
     ok(r[7] === `<b style="color:var(--bad)">租期已过</b>` && r[8] === `剩 ${run(O, "dur(3600)")}` && r[9] === "" && r[10] === 7, JSON.stringify(r.slice(7)));
     // 总览 KPI、主机表、组内指标与卡片都经 leaseHtml
-    const h = page(O, "#/"); has(h, `<div class="k">最早到期的租期</div><div class="v">${run(O, "leaseHtml(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0].lease_end)")}</div>`, "KPI");
+    const h = page(O, "#/"); has(h, `<div class="k"><span class="kt">最早到期租期</span><span class="kh">明细</span></div><div class="v">${run(O, "leaseHtml(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0].lease_end)")}</div>`, "KPI");
     has(h, run(O, 'leaseHtml(D.hosts[0].lease_end, "租期")'), "主机表");
     const f = page(O, "#/hosts/scm"); ok(f.includes("租期剩 <b"), "组内卡片的租期不经 leaseHtml");
     ok(/(下一个到期|最早到期)<\/span><b style="">(剩 <b style="[^"]*">[^<]+<\/b> · |<b style="color:var\(--bad\)">已过<\/b> · |—)/.test(f), "组内指标「下一个到期」不经 leaseHtml");

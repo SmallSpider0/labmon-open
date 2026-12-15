@@ -10,7 +10,7 @@ const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
 /* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
-   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/help/*）统一在当前底页上就地叠加，
+   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
 function baseRoute(r) {
@@ -43,6 +43,7 @@ function parseDrw(h) {
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
+  if ((d = h.match(/^#\/kpi\/(compute|work|lease|quota|alerts)$/))) return {drw: {k: "kpi", id: d[1]}, fallback: {kind: "home"}, pin: true};
   if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
@@ -373,13 +374,13 @@ function addHostItem(r) {
     full: "接入主机：个人电脑或外部服务器", sub: "个人电脑 / 外部服务器"}];
 }
 function navModel(r) {
-  const alN = allAlerts().length;
-  const pAlN = projAlerts().length;
-  const flOnlyN = D.fleet ? fleetAlerts(false, false).length : 0;
-  const dkN = diskNotifyAlerts().length;
-  const n = alN + flOnlyN + dkN + pAlN;
+  const selfView = !!(LIVE && ME && !ME.admin);
+  const ka = homeKpiAlertData(selfView);
+  const alN = ka.al.length;
+  const flOnlyN = ka.fal.length;
+  const dkN = ka.dal.length;
+  const n = ka.na;
   const hal = h => forUser(alertsOf(h)).length;
-  const selfView = LIVE && ME && !ME.admin;
   const hostsUp = (D.hosts || []).filter(h => h.worker_up).length, hostsTotal = (D.hosts || []).length;
   const hostsBad = alN + flOnlyN;
   const top = [
@@ -388,12 +389,13 @@ function navModel(r) {
       full: hostsBad ? `主机：${hostsUp}/${hostsTotal} 台在线，${hostsBad} 条提醒` : `主机：${hostsUp}/${hostsTotal} 台在线`,
       sub: hostsTotal ? `${hostsUp}/${hostsTotal} 台在线` : "查看与接入主机"},
   ];
-  if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
-    const ps = D.pool?.pools || [], pbad = D.pool?.error ? 1 : 0;
+  const poolErr = !selfView && !!D.pool?.error;
+  if (D.pool?.pools?.length || poolErr || (LIVE && ME?.admin)) {
+    const ps = D.pool?.pools || [], pbad = poolErr ? 1 : 0;
     const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
-      full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
-      sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
+      full: poolErr ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
+      sub: poolErr ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
   }
   if (D.disk?.df || D.disk?.error) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";

@@ -322,7 +322,7 @@ module.exports = function register(ctx) {
       location.hash = "#/"; render(true); const v = document.getElementById("view").innerHTML;
       const alStart = v.indexOf('id="home-alerts"');
       const al = v.slice(alStart, v.indexOf('<section class="home-mod"', alStart));
-      const n = (allAlerts().length + fleetAlerts(false).length + projAlerts().length), kpi = v.match(/<div class="k">告警<\\/div><div class="v"[^>]*>(\\d+)/)[1];
+      const n = (allAlerts().length + fleetAlerts(false).length + projAlerts().length), kpi = v.match(/data-hkpi="alerts"[\\s\\S]*?<div class="v"[^>]*>(\\d+)/)[1];
       const r = [al, n, +kpi, fleetAlerts().filter(a => a.startsWith("ME（srv-a）")).length]; Object.assign(m, om); Object.assign(h, oh); return r; })()`);
     const rows = hm[0].split("⚠").filter(a => a.includes("srv-a"));
     ok(rows.filter(a => a.includes("租期")).length === 1, "首页 srv-a 的租期该只列一条：" + JSON.stringify(rows));
