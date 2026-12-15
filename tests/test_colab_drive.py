@@ -976,6 +976,38 @@ class DriveAuthAndBudgetTest(SmallTest):
 class ConcurrencyAndAgentHandshakeTest(MediumTest):
     """P1-17 并发强制刷新 Singleflight（含失败共享）+ P0-02 释卡交付握手 + 远端 stub 实测 + zipapp 门禁。"""
 
+    def _run_overlap(
+        self,
+        prov: CD.DriveAuthProvider,
+        entered: threading.Event,
+        release: threading.Event,
+        fn1: Callable[[], None],
+        fn2: Callable[[], None],
+    ) -> None:
+        entered.clear()
+        release.clear()
+        t1 = threading.Thread(target=fn1)
+        t1.start()
+        self.assertTrue(entered.wait(3.0))
+        flight = prov._inflight
+        assert flight is not None
+        orig_wait = flight.done.wait
+        follower_waiting = threading.Event()
+
+        def _spy_wait(*a: Any, **kw: Any) -> bool:
+            follower_waiting.set()
+            return orig_wait(*a, **kw)
+
+        flight.done.wait = _spy_wait  # type: ignore[method-assign]
+        t2 = threading.Thread(target=fn2)
+        t2.start()
+        self.assertTrue(follower_waiting.wait(3.0))
+        release.set()
+        t1.join(3.0)
+        t2.join(3.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+
     def test_p1_17_concurrent_force_refresh_singleflight_and_shared_error(self) -> None:
         now_box = [1_700_000_000.0]
         hits = {"n": 0}
@@ -997,21 +1029,17 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
             prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             out: List[Any] = []
-            t1 = threading.Thread(target=lambda: out.append(prov.export_vm_auth(force_refresh=True)))
-            t2 = threading.Thread(target=lambda: (entered.wait(3.0), out.append(prov.export_vm_auth(force_refresh=True))))
-            t1.start()
-            t2.start()
-            entered.wait(3.0)
-            release.set()
-            t1.join()
-            t2.join()
+            self._run_overlap(
+                prov, entered, release,
+                lambda: out.append(prov.export_vm_auth(force_refresh=True)),
+                lambda: out.append(prov.export_vm_auth(force_refresh=True)),
+            )
             self.assertEqual(hits["n"], 1)
+            self.assertEqual(len(out), 2)
             self.assertEqual(out[0]["access_token"], out[1]["access_token"])
 
             # 失败共享：两个重叠并发强制刷新遇到 OAuth 400 只发 1 次底层请求，双双收到同一失败
             fail_mode["fail"] = True
-            entered.clear()
-            release.clear()
             errs: List[BaseException] = []
 
             def _fail_call() -> None:
@@ -1020,14 +1048,7 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
                 except BaseException as exc:
                     errs.append(exc)
 
-            f1 = threading.Thread(target=_fail_call)
-            f2 = threading.Thread(target=lambda: (entered.wait(3.0), _fail_call()))
-            f1.start()
-            f2.start()
-            entered.wait(3.0)
-            release.set()
-            f1.join()
-            f2.join()
+            self._run_overlap(prov, entered, release, _fail_call, _fail_call)
             self.assertEqual(hits["n"], 2)
             self.assertEqual(len(errs), 2)
             self.assertIs(errs[0], errs[1])
@@ -1191,25 +1212,11 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
             prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             res: Dict[str, Any] = {}
-            t1 = threading.Thread(target=lambda: res.update({"t1": prov.export_vm_auth(min_ttl_s=600)}))
-            t1.start()
-            self.assertTrue(entered.wait(3.0))
-            flight = prov._inflight
-            assert flight is not None
-            orig_wait = flight.done.wait
-            follower_waiting = threading.Event()
-
-            def _spy_wait(*a: Any, **kw: Any) -> bool:
-                follower_waiting.set()
-                return orig_wait(*a, **kw)
-
-            flight.done.wait = _spy_wait  # type: ignore[method-assign]
-            t2 = threading.Thread(target=lambda: res.update({"t2": prov.export_vm_auth(min_ttl_s=3000)}))
-            t2.start()
-            self.assertTrue(follower_waiting.wait(3.0))
-            release.set()
-            t1.join(3.0)
-            t2.join(3.0)
+            self._run_overlap(
+                prov, entered, release,
+                lambda: res.update({"t1": prov.export_vm_auth(min_ttl_s=600)}),
+                lambda: res.update({"t2": prov.export_vm_auth(min_ttl_s=3000)}),
+            )
             self.assertEqual(hits["n"], 2)
             self.assertEqual(res["t1"]["access_token"], "ya29.short-1200")
             self.assertEqual(res["t2"]["access_token"], "ya29.long-3600")
