@@ -904,6 +904,43 @@ class FleetGrabRouteAuthTest(MediumTest):
             self.assertEqual(_http_json(f"{pub_url}/fleet/grab/create", token=tok_admin,
                                         body={"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2})[0], 403)
 
+    def test_http_edit_route_auth_and_standby(self):
+        d = isolated(self, lan="on")
+        (d / "hosts.toml").write_text(
+            '[fleet]\nprivate_pools = ["pool-priv"]\npublic_max = 4\n'
+            'platform = "http://127.0.0.1:9/"\nplatform_user = "u"\n'
+            '[[fleet.servers]]\nid = "22-15151"\nholder = "ALICE"\nssh = "root@198.51.100.22"\nport = 15151\npool = "pool-pub-b"\n',
+            encoding="utf-8",
+        )
+        save_json(F.state_file("people.json"), {"ALICE": {"image": REG + "ubuntu:aa", "run_cmd": RUN}, "BOB": {"image": REG + "ubuntu:bb", "run_cmd": RUN}})
+        save_json(F.state_file("boot.json"), {"22-15151": {"holder": "ALICE", "job": "ALICE", "job_id": "j1", "pool": POOL_B, "ip": "192.0.2.22",
+                                                           "ports": {"22": "15151"}, "clone": _clone("ALICE", 15151, "p-pub-b")}})
+        save_json(F.state_file("pools.json"), {"t": round(T0), "pools": {
+            POOL_B: {"id": "p-pub-b", "hosts": ["192.0.2.22"], "specs": [{"specificationId": "s1", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+            POOL_A: {"id": "p-pub-a", "hosts": ["192.0.2.23"], "specs": [{"specificationId": "s2", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+            POOL_PRIV: {"id": "p-priv", "hosts": ["192.0.2.21"], "specs": [{"specificationId": "s3", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}]},
+        }})
+        U.add("boss", "admin", "init", person="ALICE")
+        U.add("member", "user", by="boss", person="BOB")
+        tok_admin = make_token("boss", role="admin", scopes=["read", "admin"])
+        tok_read = make_token("boss", role="admin", scopes=["read"])
+        tok_user = make_token("member", role="user", scopes=["read", "project"])
+        with mock.patch.object(SV, "log", lambda msg: None):
+            url, pub_url = self._start_srv("lan"), self._start_srv("public")
+            code, cr = _http_json(f"{url}/fleet/grab/create", token=tok_admin, body={"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A})
+            self.assertEqual(code, 200)
+            tid, rev = cr["task"]["id"], cr["task"]["rev"]
+            payload = {"id": tid, "rev": rev, "targets": [{"pool": POOL_PRIV, "spec": "s3"}, {"pool": POOL_A, "spec": ""}], "priority": 5, "force_stop": True}
+            self.assertEqual(_http_json(f"{url}/fleet/grab/edit", token=tok_user, body=payload)[0], 403)
+            self.assertEqual(_http_json(f"{url}/fleet/grab/edit", token=tok_read, body=payload)[0], 403)
+            self.assertEqual(_http_json(f"{pub_url}/fleet/grab/edit", token=tok_admin, body=payload)[0], 403)
+            with mock.patch.object(FG.LS, "primary", return_value=False):
+                self.assertEqual(_http_json(f"{url}/fleet/grab/edit", token=tok_admin, body=payload)[0], 409)
+            code_ok, edited = _http_json(f"{url}/fleet/grab/edit", token=tok_admin, body=payload)
+            self.assertEqual((code_ok, edited["task"]["priority"], edited["task"]["force_ack"]), (200, 5, True))
+            self.assertEqual([x["pool"] for x in edited["task"]["targets"]], [POOL_PRIV, POOL_A])
+            self.assertIn("grab", edited)
+
     def test_grab_summary_in_fleetops_view_and_corrupt_guard(self):
         d = isolated(self, lan="on")
         (d / "hosts.toml").write_text(
@@ -1525,6 +1562,229 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         hi_auth = next(x for x in FG.load_state()["tasks"] if x["id"] == t_hi["id"])
         self.assertEqual(hi_auth["err_count"], 1)
         self.assertIn(f"第1档 {POOL_A} 规格查询失败", hi_auth["last_reason"])
+
+
+class FleetGrabEditTest(_GrabBase):
+    """11. Issue #1138：在线编辑守候中/暂停/熔断任务配置与队列巡检间隔原子更新。"""
+
+    def test_edit_waiting_paused_tripped_fields_and_no_self_conflict(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        self._seed_pool_a_tpl("ALICE")
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "targets": [{"pool": POOL_A, "spec": "sp-a2"}], "priority": 40, "wait_h": 12}, account="boss", t=T0)
+        self.assertIn("edit", FG.task_actions(t1))
+        self.assertIn("priority", FG.task_actions(t1))
+        # 1. waiting 态：多档位增/调序/改规格、从 now 重算 expires_at、强停审计、续挂、P0、备注，且不与自身撞车（exclude_task_id）
+        FG.update_task(t1["id"], lambda x: x.update(matched_target={"pool": POOL_A, "spec": "sp-a2", "tier": 1}, last_reason="旧满卡"), now=T0 + 60)
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        t_edit = T0 + 10 * 3600
+        res1 = FG.edit_task(cfg, {
+            "id": t1["id"], "rev": cur["rev"],
+            "targets": [{"pool": POOL_PRIV, "spec": "sp-p2"}, {"pool": POOL_A, "spec": ""}],
+            "max_wait_h": 24, "priority": 0, "force_stop": True, "continue_upgrade": True, "note": "优先切专池",
+        }, account="boss", t=t_edit)
+        tk1 = res1["task"]
+        self.assertEqual([x["pool"] for x in tk1["targets"]], [POOL_PRIV, POOL_A])
+        self.assertEqual((tk1["target_pool"], tk1["target_spec"], tk1["matched_target"], tk1["last_reason"]), (POOL_PRIV, "sp-p2", None, None))
+        self.assertEqual((tk1["priority"], tk1["force_ack"], tk1["force_ack_by"], tk1["continue_upgrade"], tk1["note"]), (0, True, "boss", True, "优先切专池"))
+        self.assertEqual(tk1["expires_at"], round(t_edit) + 24 * 3600)
+
+        # 2. paused 态：max_wait_h=0 改为无限守候、关闭强停清审计
+        p_tk = FG.pause_task(t1["id"], rev=tk1["rev"], account="boss", t=t_edit + 10)
+        self.assertIn("edit", FG.task_actions(p_tk))
+        res2 = FG.edit_task(cfg, {"id": t1["id"], "rev": p_tk["rev"], "max_wait_h": 0, "force_stop": False, "priority": 12}, account="boss", t=t_edit + 20)
+        self.assertIsNone(res2["task"]["expires_at"])
+        self.assertEqual((res2["task"]["force_ack"], res2["task"]["force_ack_by"], res2["task"]["priority"]), (False, None, 12))
+
+        # 3. tripped 态：允许直接修改目标池与备注（open 模式兼容 target_pool/target_spec）
+        t2, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=t_edit + 30)
+        FG.update_task(t2["id"], lambda x: x.update(status="tripped", err_count=3, last_err="模板故障"), now=t_edit + 40)
+        tr = next(x for x in FG.load_state()["tasks"] if x["id"] == t2["id"])
+        self.assertIn("edit", FG.task_actions(tr))
+        res3 = FG.edit_task(cfg, {"id": t2["id"], "rev": tr["rev"], "target_pool": POOL_PRIV, "target_spec": "sp-p2", "max_wait_h": None, "note": "改试专池"}, account="boss", t=t_edit + 50)
+        self.assertEqual((res3["task"]["target_pool"], res3["task"]["target_spec"], res3["task"]["expires_at"], res3["task"]["note"]), (POOL_PRIV, "sp-p2", None, "改试专池"))
+
+    def test_edit_atomic_poll_settings_and_next_check_recalc(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
+        st0 = FG.load_state()
+        old_next, old_set = st0["next_check_at"], dict(st0["settings"])
+        # 1. 不传 min_min/max_min 时不改动全局设置与 next_check_at
+        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "priority": 8}, account="boss", t=T0 + 50, rng=random.Random(2))
+        st1 = FG.load_state()
+        self.assertEqual((st1["settings"], st1["next_check_at"]), (old_set, old_next))
+        self.assertEqual(r1["rev"], st1["rev"])
+        # 2. 同时修改 min_min/max_min 原子更新 settings 并自 now 重算 next_check_at
+        t_adj = T0 + 120
+        r2 = FG.edit_task(cfg, {"id": t1["id"], "rev": r1["task"]["rev"], "min_min": 2, "max_min": 4, "note": "加速轮询"}, account="boss", t=t_adj, rng=random.Random(3))
+        st2 = FG.load_state()
+        self.assertEqual((r2["settings"]["min_min"], r2["settings"]["max_min"]), (2, 4))
+        self.assertEqual(st2["settings"]["default_wait_h"], old_set["default_wait_h"])
+        self.assertTrue(round(t_adj) + 120 <= st2["next_check_at"] <= round(t_adj) + 240)
+        self.assertIn("2–4 分钟", r2["msg"])
+        # 3. 非法 min_min > max_min 拒绝（400）且不落半写
+        with self.assertRaises(FG.GrabError) as cm:
+            FG.edit_task(cfg, {"id": t1["id"], "rev": r2["task"]["rev"], "priority": 99, "min_min": 10, "max_min": 3}, account="boss", t=t_adj + 10)
+        self.assertEqual(cm.exception.code, 400)
+        st3 = FG.load_state()
+        self.assertEqual(next(x for x in st3["tasks"] if x["id"] == t1["id"])["priority"], 8)
+        self.assertEqual((st3["settings"]["min_min"], st3["settings"]["max_min"]), (2, 4))
+
+    def test_edit_rejects_exec_attention_terminal_rev_and_invalid_spec(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        self._seed_pool_a_tpl("BOB")
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        # 1. rev 过期乐观锁冲突返回 409
+        with self.assertRaises(FG.GrabError) as cm_rev:
+            FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"] + 5, "priority": 1}, account="boss", t=T0 + 5)
+        self.assertEqual(cm_rev.exception.code, 409)
+        # 2. 非法目标池、源池入目标池、空位补开强停均拒绝（400）
+        for bad_body in (
+            {"id": t1["id"], "rev": t1["rev"], "targets": [{"pool": "pool-unknown", "spec": ""}]},
+            {"id": t1["id"], "rev": t1["rev"], "targets": [{"pool": POOL_B, "spec": ""}]},
+        ):
+            with self.assertRaises(FG.GrabError) as cm_bad:
+                FG.edit_task(cfg, bad_body, account="boss", t=T0 + 10)
+            self.assertEqual(cm_bad.exception.code, 400)
+        t_open, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 15)
+        with self.assertRaises(FG.GrabError) as cm_open:
+            FG.edit_task(cfg, {"id": t_open["id"], "rev": t_open["rev"], "force_stop": True}, account="boss", t=T0 + 20)
+        self.assertEqual(cm_open.exception.code, 400)
+        # 3. 执行态与异常善后态、终态均拒绝编辑（409）且 task_actions 不含 edit
+        for forbidden_st in ("running", "submitting", "handoff", "retiring", "cleanup_failed", "needs_reconcile", "done", "cancelled", "expired"):
+            FG.update_task(t1["id"], lambda x, st=forbidden_st: x.update(status=st), now=T0 + 30)
+            cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+            self.assertNotIn("edit", FG.task_actions(cur), forbidden_st)
+            with self.assertRaises(FG.GrabError) as cm_st:
+                FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "priority": 2}, account="boss", t=T0 + 40)
+            self.assertEqual(cm_st.exception.code, 409, forbidden_st)
+
+    def test_strict_bool_parsing_and_alias_conflicts(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        for bad_bool in ("false", "true", 1, 0, [], {}):
+            with self.assertRaises(FG.GrabError) as cm_c:
+                FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "force_ack": bad_bool}, account="boss", t=T0)
+            self.assertEqual(cm_c.exception.code, 400)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        for bad_body in (
+            {"id": t1["id"], "rev": t1["rev"], "force_stop": "false"},
+            {"id": t1["id"], "rev": t1["rev"], "continue_upgrade": "false"},
+            {"id": t1["id"], "rev": t1["rev"], "force_stop": 1},
+            {"id": t1["id"], "rev": t1["rev"], "continue_upgrade": {"a": 1}},
+            {"id": t1["id"], "rev": t1["rev"], "force_stop": True, "force_ack": False},
+            {"id": t1["id"], "rev": t1["rev"], "max_wait_h": 24, "wait_h": 48},
+        ):
+            with self.assertRaises(FG.GrabError) as cm:
+                FG.edit_task(cfg, bad_body, account="boss", t=T0 + 10)
+            self.assertEqual(cm.exception.code, 400, bad_body)
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        self.assertEqual((cur["force_ack"], cur["force_ack_by"]), (False, None))
+
+    def test_required_rev_settings_rev_conflict_and_reverse_atomicity(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        self._seed_pool_a_tpl("BOB")
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        t2, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2}, account="boss", t=T0 + 1)
+        # 1. edit_task 缺失/空/非整数 rev 一律 400
+        for bad_rev in (None, "", "abc", True, -1):
+            body = {"id": t1["id"], "priority": 5} if bad_rev is None else {"id": t1["id"], "rev": bad_rev, "priority": 5}
+            with self.assertRaises(FG.GrabError) as cm_r:
+                FG.edit_task(cfg, body, account="boss", t=T0 + 5)
+            self.assertEqual(cm_r.exception.code, 400, bad_rev)
+        # 2. 双编辑器共享 settings_rev 乐观锁防互盖 + update_settings 同步校验
+        srev0 = FG.load_state()["settings_rev"]
+        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "min_min": 2, "max_min": 4, "settings_rev": srev0}, account="boss", t=T0 + 10)
+        self.assertEqual(r1["settings_rev"], srev0 + 1)
+        with self.assertRaises(FG.GrabError) as cm_s1:
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "min_min": 5, "max_min": 10, "settings_rev": srev0}, account="boss", t=T0 + 12)
+        self.assertEqual(cm_s1.exception.code, 409)
+        with self.assertRaises(FG.GrabError) as cm_s2:
+            FG.update_settings({"min_min": 3, "max_min": 6, "settings_rev": srev0}, account="boss", t=T0 + 14)
+        self.assertEqual(cm_s2.exception.code, 409)
+        # 3. 反向原子性：合法巡检间隔 + 非法任务目标池 -> 整笔回滚，settings/settings_rev/next_check_at 不变
+        st_before = FG.load_state()
+        with self.assertRaises(FG.GrabError) as cm_atom:
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "target_pool": "pool-nope", "min_min": 1, "max_min": 2, "settings_rev": st_before["settings_rev"]}, account="boss", t=T0 + 20)
+        self.assertEqual(cm_atom.exception.code, 400)
+        st_after = FG.load_state()
+        self.assertEqual((st_after["settings"], st_after["settings_rev"], st_after["next_check_at"]),
+                         (st_before["settings"], st_before["settings_rev"], st_before["next_check_at"]))
+
+    def test_expire_due_tasks_rechecks_under_lock(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        self._seed_pool_a_tpl("BOB")
+        t_ext, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "wait_h": 1}, account="boss", t=T0)
+        t_inf, _ = FG.create_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "wait_h": 1}, account="boss", t=T0)
+        t_run, _ = FG.create_task(cfg, {"mode": "open", "holder": "CAROL", "target_pool": POOL_PRIV, "gpus": 2, "wait_h": 1}, account="boss", t=T0)
+        orig_edit = FG.edit_state
+        injected = False
+
+        def _racy_edit(fn):
+            nonlocal injected
+            if not injected:
+                injected = True
+                # 在 expire_due_tasks 锁外预判后、拿锁修改前，并发延长/改无限/切 running
+                FG.edit_task(cfg, {"id": t_ext["id"], "rev": t_ext["rev"], "max_wait_h": 24}, account="boss", t=T0 + 3600)
+                FG.edit_task(cfg, {"id": t_inf["id"], "rev": t_inf["rev"], "max_wait_h": 0}, account="boss", t=T0 + 3600)
+                FG.update_task(t_run["id"], lambda x: x.update(status="running"), now=T0 + 3600)
+            return orig_edit(fn)
+
+        with mock.patch.object(FG, "edit_state", side_effect=_racy_edit):
+            expired = FG.expire_due_tasks(T0 + 3605)
+        self.assertEqual(expired, [])
+        by_id = {x["id"]: x for x in FG.load_state()["tasks"]}
+        self.assertEqual((by_id[t_ext["id"]]["status"], by_id[t_inf["id"]]["status"], by_id[t_run["id"]]["status"]),
+                         ("waiting", "waiting", "running"))
+
+    def test_poll_writeback_preserves_concurrent_settings_and_pause_resume_recalc(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        cli = self._login(T0)
+        FG.update_settings({"min_min": 30, "max_min": 40}, account="boss", t=T0)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 2000)))
+        orig_pools = cli.pools
+        edited_next: list[int] = []
+
+        def _pools_with_concurrent_edit():
+            res = orig_pools()
+            cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+            FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "min_min": 1, "max_min": 2, "settings_rev": FG.load_state()["settings_rev"]},
+                         account="boss", t=T0 + 2001, rng=random.Random(2))
+            edited_next.append(int(FG.load_state()["next_check_at"]))
+            return res
+
+        cli.pools = _pools_with_concurrent_edit
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 2000, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None, rng=random.Random(3))
+        cli.pools = orig_pools
+        self.assertEqual(FG.load_state()["next_check_at"], edited_next[0])
+
+        # 全局错与全暂停改间隔后再恢复：暂停清空 next_check_at，恢复按新区间 [10, 12] 重算
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        p1 = FG.pause_task(t1["id"], rev=cur["rev"], account="boss", t=T0 + 2100)
+        self.assertIsNone(FG.load_state()["next_check_at"])
+        FG.edit_task(cfg, {"id": t1["id"], "rev": p1["rev"], "min_min": 10, "max_min": 12, "settings_rev": FG.load_state()["settings_rev"]}, account="boss", t=T0 + 2110)
+        self.assertIsNone(FG.load_state()["next_check_at"])
+        cur2 = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        FG.resume_task(cfg, t1["id"], rev=cur2["rev"], account="boss", t=T0 + 2120, rng=random.Random(4))
+        nxt_resumed = FG.load_state()["next_check_at"]
+        self.assertTrue(round(T0 + 2120) + 600 <= nxt_resumed <= round(T0 + 2120) + 720)
+
+    def test_target_change_clears_error_backoff_idempotent_running_and_preview_exclude(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        self._seed_pool_a_tpl("BOB")
+        # 1. 目标变更清理非熔断任务错误计数与退避；tripped 保持熔断与熔断原因
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A, "request_id": "req_idem_1"}, account="boss", t=T0)
+        FG.update_task(t1["id"], lambda x: x.update(err_count=2, last_err="临时错", next_retry_at=round(T0 + 300)), now=T0 + 10)
+        cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
+        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "targets": [{"pool": POOL_PRIV, "spec": "sp-p2"}]}, account="boss", t=T0 + 20)
+        self.assertEqual((r1["task"]["err_count"], r1["task"]["last_err"], r1["task"]["next_retry_at"]), (0, None, None))
+        # 2. request_id 幂等创建在任务进入 running（占 claimed_source_job_ids）后仍返回 created=False 不误报 409
+        t_run, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "21-15152", "target_pool": POOL_A, "request_id": "req_run_ok"}, account="boss", t=T0 + 25)
+        FG.mark_running(t_run["id"], now=T0 + 30, target_pool=POOL_A, target_spec="sp-a2")
+        same, created = FG.create_task(cfg, {"mode": "migrate", "sid": "21-15152", "target_pool": POOL_A, "request_id": "req_run_ok"}, account="boss", t=T0 + 35)
+        self.assertEqual((created, same["id"]), (False, t_run["id"]))
+        # 3. preview_task 传入 running 他任务 exclude_task_id 不得排除其 2 卡在途预留
+        pv = FG.preview_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "exclude_task_id": t_run["id"]}, account="boss", t=T0 + 40)
+        self.assertEqual(pv["quota"]["reserved"], 2)
 
 
 if __name__ == "__main__":

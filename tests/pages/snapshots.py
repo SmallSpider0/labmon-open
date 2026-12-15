@@ -2341,7 +2341,7 @@ def overview_grab() -> dict:
             "err_count": 0, "next_retry_at": None,
             "last_reason": "第1档 pool-private 满卡；第2档 pool-backup 配额满",
             "last_note": "第1档 pool-private 满卡；第2档 pool-backup 配额满", "last_err": None,
-            "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
+            "attempt": None, "actions": ["edit", "pause", "cancel", "priority"], "resolve_options": [],
         },
         {
             "id": "g_up10", "rev": 1, "mode": "migrate", "priority": 50, "status": "waiting",
@@ -2356,7 +2356,7 @@ def overview_grab() -> dict:
             "err_count": 0, "next_retry_at": None,
             "last_reason": "第1档 pool-private 满卡",
             "last_note": "由任务 g_done9（命中 #2 · pool-backup）自动续挂，继续守候更优档位", "last_err": None,
-            "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
+            "attempt": None, "actions": ["edit", "pause", "cancel", "priority"], "resolve_options": [],
         },
         {
             "id": "g_long4", "rev": 1, "mode": "migrate", "priority": 40, "status": "waiting",
@@ -2371,7 +2371,7 @@ def overview_grab() -> dict:
             "err_count": 0, "next_retry_at": None,
             "last_reason": f"第1档 {long_pool} 满卡；第2档 pool-backup 配额满",
             "last_note": f"第1档 {long_pool} 满卡；第2档 pool-backup 配额满", "last_err": None,
-            "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
+            "attempt": None, "actions": ["edit", "pause", "cancel", "priority"], "resolve_options": [],
         },
         {
             "id": "g_clean1", "rev": 5, "mode": "migrate", "priority": 10, "status": "cleanup_failed",
@@ -2403,7 +2403,7 @@ def overview_grab() -> dict:
             "created_at": NOW - 6 * H, "created_by": "boss", "updated_at": NOW - 900, "expires_at": NOW + 36 * H,
             "err_count": 3, "next_retry_at": None, "last_note": "连续 3 次非满卡错误，已自动熔断暂停",
             "last_err": "目标池 pool-private 缺少必需挂载卷 /nfs/lab",
-            "attempt": None, "actions": ["resume", "cancel"], "resolve_options": [],
+            "attempt": None, "actions": ["edit", "resume", "cancel"], "resolve_options": [],
         },
         {
             "id": "g_rec3", "rev": 3, "mode": "open", "priority": 30, "status": "needs_reconcile",
@@ -2440,7 +2440,7 @@ def overview_grab() -> dict:
         },
     ]
     grab_view = {
-        "schema": 1, "rev": 15, "server_time": NOW,
+        "schema": 1, "rev": 15, "settings_rev": 2, "server_time": NOW,
         "settings": {"min_min": 1, "max_min": 5, "default_wait_h": 48},
         "lease_owner": "lan-primary", "next_check_at": NOW + 185, "countdown_s": 185,
         "last_check": {"t": NOW - 95, "result": "no_capacity", "note": "共享轻巡检：pool-private 暂满"},

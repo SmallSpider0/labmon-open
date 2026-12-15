@@ -3010,6 +3010,17 @@ function registerFleetGrab(ctx) {
       if (u === "fleet/grab/priority") {
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({updated: [{id: body.id, priority: body.priority}], grab: gv})};
       }
+      if (u === "fleet/grab/edit") {
+        if (body?.note === "trigger_409") {
+          return {ok: false, status: 409, headers: {get: () => null}, json: async () => ({error: "任务状态已变化，请刷新后重试"})};
+        }
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+          task: {id: body.id, rev: (body.rev || 1) + 1, priority: body.priority, targets: body.targets},
+          settings: {min_min: body.min_min ?? 1, max_min: body.max_min ?? 5, default_wait_h: 48},
+          rev: 16, settings_rev: (body.settings_rev ?? 2) + (body.min_min != null ? 1 : 0),
+          msg: `已保存任务 ${body.id} 配置`, grab: gv,
+        })};
+      }
       if (u === "fleet/grab/reconcile" || u === "fleet/grab/resolve") {
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({grab: gv, ops: SG.fleet.ops})};
       }
@@ -3051,8 +3062,10 @@ function registerFleetGrab(ctx) {
     const gDrw = drw(A, "#/hosts/scm/grab");
     clean(gDrw, "#1098 自动抢卡抽屉");
     has(gDrw, 'class="grab-status-bar"', "抽屉顶部应渲染 1 行紧凑状态条");
-    has(gDrw, "巡检节奏设置（1–5 分钟 · 默认 48h）", "巡检参数表单应默认收进折叠摘要栏");
+    has(gDrw, "巡检节奏：1–5 分钟 · 点击调整轮询", "巡检参数表单应默认收进清晰提示点击调整轮询的折叠摘要栏");
     ok(!/<details[^>]*data-grabcfgfold[^>]*\bopen\b/.test(gDrw), "巡检节奏设置折叠区默认必须处于关闭状态");
+    has(gDrw, 'data-grab="edit-open"', "静止态任务卡片应渲染统一的「编辑」按钮");
+    ok(!gDrw.includes("调优先级"), "卡片按钮组应升级为统一「编辑」，不再渲染孤立的「调优先级」按钮");
     has(gDrw, "P0", "优先级 0 任务必须展示为 P0 而非 P50");
     has(gDrw, "pool-backup", "守候队列应展示多档位备选池");
     has(gDrw, "第1档 pool-private 满卡；第2档 pool-backup 配额满", "守候队列应展示逐档紧凑未命中原因");
@@ -3201,6 +3214,90 @@ function registerFleetGrab(ctx) {
     run(BlankCtx, 'GWIZ.targets = [{pool: "", spec: ""}]; grabAct("wiz-tier-add");');
     ok(run(BlankCtx, 'GWIZ.targets.length === 1 && GWIZ.targets[0].pool !== ""'), "点击 + 添加备选池遇空档应优先补齐而非造空第 1 档");
 
+    // 5d. #1138：静止态任务一站式「编辑」表单（多档位增删调序/规格/优先级/守候时长/强停/续挂/轮询间隔）、轮询防反弹草稿保持与提交
+    drw(A, "#/hosts/scm/grab");
+    run(A, 'grabAct("edit-open", {id: "g_wait0"})');
+    const edHtml = el(A, "drwp").innerHTML;
+    clean(edHtml, "#1138 任务卡片编辑展开态");
+    has(edHtml, 'data-grab-edit="g_wait0"', "点击编辑应在当前卡片展开紧凑编辑表单");
+    has(edHtml, 'data-ge="tier_pool"', "编辑表单应含目标池档位下拉");
+    has(edHtml, 'data-ge="tier_spec"', "编辑表单应含单档规格下拉");
+    has(edHtml, 'data-ge="priority"', "编辑表单应含优先级输入框");
+    has(edHtml, 'data-ge="max_wait_h"', "编辑表单应含守候时长输入框");
+    has(edHtml, 'data-ge="infinite"', "编辑表单应含无限守候开关");
+    has(edHtml, 'data-geadv', "次级配置应收进可折叠 dfold 容器");
+    ok(!/<details[^>]*data-geadv[^>]*\bopen\b/.test(edHtml), "次级配置折叠区默认必须处于关闭状态");
+    has(edHtml, "更多设置（巡检 1–5 分 · 不强停在跑实验 · 命中次优后继续）", "次级配置折叠摘要必须清晰回显当前巡检与策略摘要");
+    has(edHtml, 'data-ge="force_stop"', "跨池迁移任务编辑表单应展示强停开关");
+    has(edHtml, 'data-ge="continue_upgrade"', "多档任务编辑表单应展示命中次优档继续守候更优档开关");
+    has(edHtml, 'data-ge="min_min"', "编辑表单应含队列巡检间隔快捷输入");
+    has(edHtml, "全队列共享单次查询，修改后立即生效", "轮询间隔快捷区应标明全队列共享说明");
+    // 巡检区间校验出错自动展开折叠区，且 15s 轮询后仍保持展开态防反弹
+    run(A, 'GRAB.edit.advOpen = false; grabInput({dataset: {ge: "min_min"}, value: "10"}, "input"); render(false);');
+    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(el(A, "drwp").innerHTML), "巡检区间校验出错时次级配置折叠区须自动展开");
+    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "2"}, "input"); grabInput({dataset: {ge: "max_min"}, value: "4"}, "input");');
+    // 修改草稿 + 15s/30s 轮询 grabApplyView 防反弹校验（含 advOpen 展开态保持与摘要更新）
+    run(A, 'grabAct("edit-tier-up", {idx: "1"}); grabInput({dataset: {ge: "priority"}, value: "12"}, "input"); grabInput({dataset: {ge: "force_stop"}, checked: true}, "change"); grabInput({dataset: {ge: "note"}, value: "草稿不丢"}, "input"); grabAct("edit-wait", {val: "72"});');
+    run(A, 'grabApplyView(JSON.parse(JSON.stringify(D.fleet.ops.grab_view))); render(false);');
+    const edAfterPoll = el(A, "drwp").innerHTML;
+    ok(run(A, 'GRAB.edit?.id === "g_wait0" && GRAB.edit.advOpen === true && GRAB.edit.priority === "12" && GRAB.edit.force_stop === true && GRAB.edit.note === "草稿不丢" && GRAB.edit.min_min === "2" && GRAB.edit.max_min === "4" && GRAB.edit.wait_h === "72" && GRAB.edit.targets[0].pool === "pool-backup"'), "轮询刷新 grabApplyView + render 不得覆盖草稿或合上已展开的折叠区");
+    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(edAfterPoll), "15s 轮询重绘后已展开的次级折叠区必须保持展开");
+    has(edAfterPoll, "更多设置（巡检 2–4 分 · 允许强停 · 命中次优后继续 · 备注：草稿不丢）", "折叠摘要应动态回显最新修改后的配置");
+    // 本地校验拦截非法 min_min > max_min
+    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "10"}, "input")');
+    ok(run(A, 'grabEditValidate().includes("最短巡检间隔不能大于最长巡检间隔")'), "非法巡检区间须在提交前被实时校验拦截");
+    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "2"}, "input")');
+    await run(A, 'grabAct("edit-save")');
+    const edCall = calls.find(([u]) => u === "fleet/grab/edit");
+    ok(!!edCall && edCall[2].id === "g_wait0" && edCall[2].priority === 12 && edCall[2].force_stop === true && edCall[2].max_wait_h === 72 && edCall[2].min_min === 2 && edCall[2].max_min === 4 && edCall[2].settings_rev === 2 && edCall[2].note === "草稿不丢" && edCall[2].targets[0].pool === "pool-backup", "保存修改应携带完整变更与 settings_rev 提交 POST /fleet/grab/edit");
+    ok(run(A, "GRAB.edit === null"), "保存成功后应自动收起编辑表单");
+    // tripped open 任务也可编辑，且不显示跨池强停开关；统一优先级范围 0–9999（向导与编辑同源）
+    run(A, 'grabAct("edit-open", {id: "g_trip2"})');
+    const edTripHtml = el(A, "drwp").innerHTML;
+    has(edTripHtml, 'data-grab-edit="g_trip2"', "已熔断任务应支持展开编辑表单");
+    ok(!edTripHtml.includes('data-ge="force_stop"'), "空位补开任务编辑表单不得显示跨池强停开关");
+    ok(run(A, 'grabCheckPriority("9999").err === "" && grabCheckPriority("10000").err !== ""'), "前后端优先级范围须统一为 0–9999");
+
+    // 5e. 红队回归（P2-3/P2-4/P2-5）：提交中禁止切换、409 冲突保留草稿并给重新载入按钮、快照缺失池/规格保留原值提示
+    run(A, 'GRAB.edit.busy = true; grabAct("edit-open", {id: "g_wait0"});');
+    ok(run(A, 'GRAB.edit?.id === "g_trip2"'), "保存提交期间禁止跨卡片切换编辑目标");
+    run(A, 'GRAB.edit.busy = false; GRAB.edit.targets = [{pool: "pool-ghost", spec: "spec-ghost"}]; render(false);');
+    const missHtml = el(A, "drwp").innerHTML;
+    has(missHtml, "pool-ghost（当前快照未确认）", "快照缺失的原目标池须显式保留并标注未确认");
+    has(missHtml, "spec-ghost（当前快照未确认）", "快照缺失的原规格须显式保留并标注未确认");
+    // 409 冲突恢复 + 重新载入最新配置
+    run(A, 'GRAB.edit.note = "trigger_409"; GRAB.edit.targets = [{pool: "pool-private", spec: ""}];');
+    await run(A, 'grabAct("edit-save")');
+    const confHtml = el(A, "drwp").innerHTML;
+    ok(run(A, 'GRAB.edit?.conflict === true && GRAB.edit.busy === false'), "收到 409 冲突须保留草稿并标记 conflict");
+    has(confHtml, 'data-grab="edit-reload"', "409 冲突时须提供「重新载入最新配置」按钮");
+    run(A, 'grabAct("edit-reload");');
+    ok(run(A, 'GRAB.edit?.id === "g_trip2" && GRAB.edit.conflict === false && GRAB.edit.note === ""'), "点击重新载入最新配置应重置草稿并清除冲突标记");
+    // 轮询回包任务已取消/离开静止态时及时收敛退出编辑
+    run(A, 'const snap2 = JSON.parse(JSON.stringify(D.fleet.ops.grab_view)); snap2.tasks = snap2.tasks.filter(x => x.id !== "g_trip2"); grabApplyView(snap2);');
+    ok(run(A, "GRAB.edit === null"), "轮询发现编辑中任务已取消或离开静止态时应自动退出编辑");
+
+    // 5f. Codex P2 回归（同模式全清）：焦点停留在原生 <select>（selecting() === true）时切换目标池，编辑表单与创建向导关联规格下拉须立刻切换为新池规格
+    drw(A, "#/hosts/scm/grab");
+    run(A, 'grabAct("edit-open", {id: "g_wait0"})');
+    run(A, 'document.activeElement = {type: "select-one", closest(q) { return /select/.test(q) ? this : null; }}; PENDING = false;');
+    ok(run(A, "selecting() === true"), "测试前置：焦点在原生 <select> 上时 selecting() 必须为 true");
+    run(A, 'grabInput({dataset: {ge: "tier_pool", idx: "0"}, value: "pool-a100-80g-sxm4-cluster-highmem-tier1"}, "change")');
+    const edSelHtml = el(A, "drwp").innerHTML;
+    const edSpec0 = (edSelHtml.match(/<select id="ge-spec-0"[\s\S]*?<\/select>/) || [""])[0];
+    ok(edSpec0.includes("s4a") && !edSpec0.includes('value="s1"'), "编辑表单焦点在目标池 <select> 上切换新池后，关联规格下拉 #ge-spec-0 须立即更新为新池规格");
+    ok(run(A, 'PENDING === false && GRAB.edit.targets[0].spec === ""'), "编辑表单切换目标池不得被 selecting() 延迟拦截且须清空旧规格");
+    run(A, 'grabAct("edit-cancel")');
+    // 创建向导同模式回归：焦点在目标池 <select> 上切换新池，高级选项内关联规格 #gw-spec-0 须立刻更新
+    run(A, 'grabAct("wiz-cancel"); grabAct("wiz-open", {mode: "open", pool: "pool-private"});');
+    run(A, 'document.activeElement = {type: "select-one", closest(q) { return /select/.test(q) ? this : null; }}; PENDING = false;');
+    run(A, 'grabInput({dataset: {gw: "tier_pool", idx: "0"}, value: "pool-backup"}, "change")');
+    const wizSelHtml = el(A, "drwp").innerHTML;
+    const wizSpec0 = (wizSelHtml.match(/<select id="gw-spec-0"[\s\S]*?<\/select>/) || [""])[0];
+    ok(wizSpec0.includes("s3a") && !wizSpec0.includes('value="s1"'), "创建向导焦点在目标池 <select> 上切换新池后，关联规格下拉 #gw-spec-0 须立即更新为新池规格");
+    ok(run(A, 'PENDING === false && GWIZ.targets[0].spec === ""'), "创建向导切换目标池不得被 selecting() 延迟拦截且须清空旧规格");
+    run(A, 'document.activeElement = document.body; grabAct("wiz-cancel");');
+
     // 6. 公网管理员无 public_ops：只读查看抽屉，绝不渲染任何写按钮
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};
     const P = mkCtx(ovSrc, SG, {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkGrabFetch()});
@@ -3210,7 +3307,7 @@ function registerFleetGrab(ctx) {
     const pubDrw = drw(P, "#/hosts/scm/grab");
     clean(pubDrw, "#1098 公网只读自动抢卡抽屉");
     has(pubDrw, "双机并存待善后");
-    ok(!/data-grab="(?:wiz-open|cfg-save|pause|resume|cancel-pop|reconcile|resolve-pop|prio-open|pause-all|resume-all)"/.test(pubDrw), "公网无 public_ops 抽屉内绝不渲染任何写操作按钮");
+    ok(!/data-grab="(?:wiz-open|cfg-save|edit-open|edit-save|pause|resume|cancel-pop|reconcile|resolve-pop|pause-all|resume-all)"/.test(pubDrw), "公网无 public_ops 抽屉内绝不渲染任何写操作按钮");
 
     // 7. 普通用户视角：完全隐藏工具栏按钮且无法打开自动抢卡抽屉
     const U = accCtx(OVU, OWNER_ME, "#/hosts/scm");

@@ -829,7 +829,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .grab-up-ck { margin-top: 4px; font-size: 12.5px; color: var(--fg); }
 .grab-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .grab-cfg-fold { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
-.grab-cfg-fold > summary { cursor: pointer; color: var(--muted); user-select: none; }
+.grab-cfg-fold > summary { cursor: pointer; color: var(--fg); user-select: none; padding: 4px 8px; border-radius: 6px; background: var(--soft); border: 1px solid var(--line); display: inline-flex; align-items: center; gap: 6px; }
+.grab-cfg-fold > summary:hover { border-color: var(--accent); color: var(--accent); }
 #fleet-grab-drawer .ao-sec-hd { flex-wrap: wrap; }
 #fleet-grab-drawer .ao-sec-hd > b { white-space: nowrap; flex-shrink: 0; }
 .grab-adv { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
@@ -840,8 +841,23 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .grab-pv-item { display: flex; align-items: baseline; gap: 6px; font-size: 12.5px; line-height: 1.4; }
 .grab-hit-tag { vertical-align: middle; margin-right: 2px; }
 .grab-risks { margin: 4px 0 0 16px; padding: 0; }
-.grab-prio-box { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--line); }
-.grab-prio-box .ao-in { width: 84px; min-height: 30px; }
+.grab-user-note { color: var(--fg); line-height: 1.4; overflow-wrap: anywhere; }
+.grab-edit-box { margin-top: 6px; padding: 10px 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--card); display: flex; flex-direction: column; gap: 8px; }
+.grab-edit-box .fld-in, .grab-edit-box select.fld-in, .grab-edit-box input.fld-in { min-width: 0; max-width: 100%; box-sizing: border-box; min-height: 32px; padding: 4px 8px; font-size: 13px; text-align: left; }
+.grab-edit-tier { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.grab-edit-tier select.fld-in { flex: 1 1 140px; }
+.grab-edit-grid { display: grid; grid-template-columns: minmax(110px, 140px) minmax(0, 1fr); gap: 8px 12px; align-items: start; }
+.grab-edit-grid .ao-in { width: 88px; }
+.grab-edit-wait-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.grab-edit-inf { margin: 0 0 4px; }
+.grab-edit-checks { display: flex; flex-direction: column; gap: 4px; }
+.grab-edit-adv { margin-top: 2px; }
+.grab-edit-adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.grab-edit-note { display: flex; flex-direction: column; gap: 4px; }
+.grab-edit-note input.fld-in { width: 100%; }
+.grab-edit-poll { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--line); }
+.grab-edit-poll .ao-in { width: 64px; }
+.grab-edit-acts { gap: 6px; align-items: center; flex-wrap: wrap; }
 .grab-att-sec { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
 /* 平台操作确认的分层（#14，riskSay、riskNeed、riskMore）：一句结论 → 要勾才动的风险（琥珀框）→ 折起来的细节 */
 .rk-say { font-size: 13px; }
@@ -2444,7 +2460,9 @@ body.more-open { overflow: hidden; }
   .pg-grab-btn { margin-left: 0; }
   .grab-card { padding: 10px; }
   .grab-acts .btn { min-height: 36px; }
-  .grab-prio-box .ao-in { width: 100%; }
+  .grab-edit-grid { grid-template-columns: 1fr; }
+  .grab-edit-box .fld-in, .grab-edit-box select.fld-in, .grab-edit-box input.fld-in { font-size: 16px; min-height: 38px; padding: 6px 10px; }
+  .grab-edit-poll .ao-in { width: 72px; }
   .grab-wiz .fld-in, .grab-wiz select.fld-in, .grab-wiz input.fld-in { font-size: 16px; min-height: 40px; padding: 8px 12px; }
   .grab-tier-row { flex-wrap: wrap; }
   .grab-tier-row select.fld-in { flex: 1 1 180px; }
