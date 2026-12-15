@@ -2252,7 +2252,7 @@ function schedGrpToggle(gk) {
 }
 // 算力池页全量调度卡（列全站可见项目、按人分组与改他人权重；#1120 管理员视角有归属人员时一律按人分组默认折叠子项目，与活跃人数解耦）；总览本人项目调度已并入 home.js 的 projectsSchedCard（#789）
 function schedCard() {
-  const S = D.sched, known = p => D.projects.some(x => x.id === p.id);
+  const S = D.sched;
   const ps = S?.projects || [];
   if (!ps.length) return "";
   const {groups, grouped, gUse, flagSummary, how} = schedRuleMeta(ps);
@@ -2267,7 +2267,7 @@ function schedCard() {
     const rawName = pname(p.id), titleTxt = esc(rawName);
     const tot = projTotOf(p);
     const totHtml = tot ? projTotalsHtml(tot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
-    const nameHtml = known(p)
+    const nameHtml = visibleProject(p.id)
       ? `<a class="sch-proj-nm ell" href="#/p/${encodeURIComponent(p.id)}" ${tip(rawName)}>${titleTxt}</a>`
       : `<span class="sch-proj-nm ell" ${tip(rawName)}>${titleTxt}</span>`;
     return `<tr${child ? ' class="sch-child"' : ""}><td><div class="sch-proj-cell"><span class="dot" style="background:${color(p.id)}"></span>${nameHtml}${p.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", p))}>优先${p.focus.hosts ? "（部分主机）" : ""}</span>` : ""}${p.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", p))}>暂停中${p.paused.hosts ? "（部分主机）" : ""}</span>` : ""}</div></td>
@@ -2586,7 +2586,7 @@ function recDest(e) {
   let h = null;
   if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? DH.host(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
   else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
-    : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
+    : visibleProject(e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
   return h;
 }
 const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
@@ -2647,7 +2647,7 @@ async function reportTriageAct(act, rid) {
 function recList(rows, o = {}) {
   const tm = t => o.day ? tsHM(t) : ts(t);
   const chips = e => o.showHost ? hostsOf(e).map(id => `<button class="rchip" data-rf="${esc(id)}" ${tip(`只看 ${recName(id, e)}（${id}）的记录`)}>${esc(recName(id, e))}</button>`).join("") : "";
-  const proj = e => e.project ? projCell({...e, link: D.projects.some(p => p.id === e.project) ? e.project : null}) : "";
+  const proj = e => e.project ? projCell({...e, link: visibleProject(e.project) ? e.project : null}) : "";
   const kids = rs => rs.map(e => { const [k, c] = evk(e.kind);
     return `<span class="nw">${tm(e.t)}</span><span class="k" style="color:var(--${c === "mute" ? "muted" : c})">${e.msg.startsWith(k) ? "" : esc(k)}</span><span>${esc(e.msg)}${e.detail ? `<span class="mut"> · ${esc(e.detail)}</span>` : ""}</span>`; }).join("");
   const row = r => {

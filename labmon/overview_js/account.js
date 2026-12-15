@@ -2414,7 +2414,7 @@ function accountSections(u, L) {
   const ownerOpts = `<option value="">归管理员（无特定主人）</option>` + (L.users || []).map(x => `<option value="${esc(x.name)}"${x.name === u.name ? " selected" : ""}>${esc(x.name)}${x.role === "admin" ? "（管理员）" : ""}</option>`).join("");
   const projects = (u.projects || []).map(id => {
     const eid = esc(id);
-    const lbl = D.projects.some(p => p.id === id) ? `<a href="#/p/${encodeURIComponent(id)}">${esc(pname(id))}</a>` : `<code>${eid}</code>`;
+    const lbl = visibleProject(id) ? `<a href="#/p/${encodeURIComponent(id)}">${esc(pname(id))}</a>` : `<code>${eid}</code>`;
     const poOpen = popIs("acc-powner", id);
     const poBtn = `<button class="btn mini-btn" data-acc="powner" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>移交</button>`;
     const poPop = popConfirm(poBtn, poOpen, poOpen ? `<b>移交项目 ${eid}</b><label class="field"><span>新主人</span><select class="ain" id="acpo-u">${ownerOpts}</select></label>${err}` : "",

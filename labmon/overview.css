@@ -102,6 +102,7 @@ body.mini .sfoot .nav { width: 40px; }
 .project-title { flex: 1 1 0; min-width: 4em; display: flex; gap: 6px; align-items: center; }
 .project-title .bcrumbs { flex: none; }
 .project-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-other-tag { flex: none; white-space: nowrap; }
 .pcol-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1.5px var(--card), 0 0 0 2.5px color-mix(in srgb, var(--fg) 14%, transparent); }
 .project-actions { display: flex; gap: 6px; flex: none; white-space: nowrap; }
 .project-actions:empty, .project-feedback:empty { display: none; }

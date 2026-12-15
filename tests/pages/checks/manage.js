@@ -755,4 +755,50 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl\s*\{[^}]*table-layout:\s*auto;\s*min-width:\s*0/.test(ovHtml), "窄屏 .schtbl 应重置 table-layout 与 min-width 不破坏卡片化布局");
     ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"累计用量"/.test(ovHtml), "窄屏人头行累计用量列应有前缀标签");
   });
+  t("manage", "管理员从调度表打开其他成员项目页（#1142）：链接复用 visibleProject、顶栏归属徽章与隐藏管理按钮、直达 /manage 只读兜底、普通用户零越权链接", () => {
+    const ov = structuredClone(OV);
+    ov.colors["proj-member"] = "#1D9E75";
+    ov.proj_meta = {
+      "proj-a": {title: "Alpha 实验", person: "OWNER"},
+      "proj-b": {title: "Beta 实验", person: "OWNER"},
+      "proj-member": {title: "Gamma 成员实验", person: "PERSON3"},
+    };
+    ov.sched.projects.push({
+      id: "proj-member", person: "PERSON3", pk: "9c4d2a7e1f08", puse: 9.5, pw: 1, w: 1, use: 9.5,
+      cards: 1.0, queued: 1, waiting: 0, wait_avg: 8.0, wait_n: 2, focus: null, paused: null,
+      totals: {gpu_h: 96.8, cpu_h: 420.0, jobs: 16, gpu_since: 1790000000, cpu_since: 1791000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 96.8}]},
+    });
+    const C = ovCtx(ov, RR);
+    run(C, 'SCH_EXP.add("9c4d2a7e1f08")');
+    const poolHtml = page(C, "#/pool"); clean(poolHtml, "管理员调度表他人项目链接");
+    has(poolHtml, 'class="sch-proj-nm ell" href="#/p/proj-member"', "管理员调度表他人可见项目应渲染可点击链接");
+    // 打开他人项目页：iframe 正常载入，顶栏显示 proj_meta 标题 + 配色点 + 他人项目徽章 + 面包屑含算力池 + 隐藏管理按钮 + 保留立即采集
+    page(C, "#/p/proj-member");
+    const topHtml = el(C, "top").innerHTML; clean(topHtml, "管理员打开他人项目顶栏");
+    has(topHtml, ">Gamma 成员实验</h1>", "他人项目顶栏应优先展示 proj_meta 标题而非裸 ID");
+    has(topHtml, "PERSON3 · 他人项目", "他人项目顶栏应展示清晰轻徽章");
+    has(topHtml, 'href="#/pool"', "他人项目顶栏面包屑应含算力池返回");
+    has(topHtml, 'class="pcol-dot"', "他人项目顶栏应展示项目配色点");
+    has(topHtml, "data-now", "管理员打开他人项目保留立即采集按钮");
+    ok(!topHtml.includes('data-drw="#/p/proj-member/manage"'), "他人项目顶栏应隐藏「管理」按钮");
+    ok(C.document.title === "Gamma 成员实验 · labmon", "document.title 应与标题一致：" + C.document.title);
+    ok(run(C, 'FRAME === "proj-member" && document.getElementById("frames").children.some(f => f.dataset.p === "proj-member" && f.src === "p/proj-member/")'), "他人项目应正常挂载 iframe");
+    // 手动直达 #/p/proj-member/manage：清晰只读兜底，不再误报「看板服务里没有这个项目」
+    const dHtml = drw(C, "#/p/proj-member/manage"); clean(dHtml, "他人项目只读管理兜底抽屉");
+    has(dHtml, "Gamma 成员实验"); has(dHtml, "他人项目（只读查看）"); has(dHtml, "PERSON3");
+    has(dHtml, "96.8 卡·时 / 420 核·时"); has(dHtml, 'href="#/pool"'); has(dHtml, 'href="#/people"');
+    ok(!dHtml.includes("看板服务里没有这个项目"), "直达他人项目 /manage 不得误报看板服务里没有这个项目");
+    ok(run(C, 'dBackLabel("#/p/proj-member/manage")') === "Gamma 成员实验", "抽屉返回标签应优先取 proj_meta 标题");
+    // 记录页跳转与项目列复用 visibleProject
+    ok(run(C, 'recDest({kind: "sched", msg: "x", project: "proj-member"})') === "#/p/proj-member", "记录页他人可见项目行应可跳项目页");
+    has(run(C, 'recList([{t: D.generated - 60, kind: "sched", msg: "调整权重", project: "proj-member"}])'), 'href="#/p/proj-member"');
+    // 普通用户视角：严禁渲染他人项目链接且无法打开他人项目页
+    const ovu = structuredClone(OVU);
+    ovu.sched.projects.push({id: "proj-member", person: "PERSON3", pk: "9c4d2a7e1f08", puse: 9.5, pw: 1, w: 1, use: 9.5, cards: 1, queued: 0, waiting: 0, wait_avg: null, wait_n: 0, focus: null, paused: null});
+    const U = accCtx(ovu, OWNER_ME);
+    ok(!run(U, "schedCard()").includes('href="#/p/proj-member"'), "普通用户调度表绝不可渲染他人项目链接");
+    ok(!run(U, 'visibleProject("proj-member")'), "普通用户对他人项目 visibleProject 必须为 false");
+    const denyHtml = page(U, "#/p/proj-member");
+    has(denyHtml, "看板上没有这个项目，或你的账号无权查看");
+  });
 };

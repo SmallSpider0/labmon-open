@@ -675,8 +675,24 @@ function projOwnerSec(p) {
 }
 function projDrawer(id) {
   const p = D.projects.find(x => x.id === id);
-  if (!p) return dHead(`<span class="fav">?</span>`, esc(id), "看板服务里没有这个项目") + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
-    ? `已经归档了：在<a href="${DH.arch()}" data-drw="${DH.arch()}">已归档</a>里恢复。` : "可能已从看板服务里摘掉。"}</div></div>`;
+  if (!p) {
+    const meta = D.proj_meta?.[id];
+    if (meta) {
+      const title = meta.title || id;
+      const sp = (D.sched?.projects || []).find(x => x.id === id);
+      const person = meta.person || sp?.person || "";
+      const totHtml = sp?.totals
+        ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"})
+        : `<span class="mut">暂无调度表累计记录</span>`;
+      const body = `${permissionRow("归属", `<b>${esc(person || "其他成员")}</b>`)}`
+        + `${permissionRow("累计用量", totHtml)}`
+        + `<div class="sm mut" style="margin-top:8px">这是成员项目，此处仅提供只读信息。调度请在<a href="#/pool">算力池</a>页操作，更改归属请在<a href="#/people">人员与账号</a>页操作。</div>`;
+      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), `${esc(id)} · 他人项目（只读查看）`)
+        + `<div class="db">${dSec("成员项目", body)}</div>`;
+    }
+    return dHead(`<span class="fav">?</span>`, esc(id), "看板服务里没有这个项目") + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
+      ? `已经归档了：在<a href="${DH.arch()}" data-drw="${DH.arch()}">已归档</a>里恢复。` : "可能已从看板服务里摘掉。"}</div></div>`;
+  }
   return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), `${esc(id)} · 管理`)
     + `<div class="db">${projOwnerSec(p)}${projRegSec(p)}${projSchedSec(p)}${projCfgSec(p)}${projArchSec(p)}</div>`;
 }

@@ -1340,7 +1340,7 @@ function dBackLabel(hash) {
   if (!d) return "";
   if (d.k === "ext") return !d.id ? "接入主机" : d.mode === "share" ? "共享设置" : d.id;
   if (d.k === "newproj") return "新项目";
-  if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || "项目管理";
+  if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || D.proj_meta?.[d.id]?.title || "项目管理";
   if (d.k === "pool") return d.id ? `算力池 ${d.id}` : "新建算力池";
   if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
   if (d.k === "srv") return srvById(d.id)?.holder || d.id;

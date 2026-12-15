@@ -112,7 +112,7 @@ def _accounts(U, who: str):
     from labmon import projects as PJ
     from labmon.state import save_json
     # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b / proj-older 归 boss，--as admin/public 才有项目页与已归档项目可看
-    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-old", "amy"), ("proj-older", "boss")):
+    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-member", "bob"), ("proj-old", "amy"), ("proj-older", "boss")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")
@@ -306,19 +306,22 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
 
 
 def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None) -> list[str]:
-    """渲染各项目页 HTML、snapshot.json 与 events.json，返回项目 id 列表。"""
+    """渲染各项目页 HTML、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
+    import re
     from labmon import users as U
 
     ids = []
+    written: set[str] = set()
     colors = snap.get("colors") or {}
-    for p in snap.get("projects") or []:
-        d = out / "p" / p["id"]
+
+    def _emit(pid: str, title: str, totals) -> None:
+        d = out / "p" / pid
         d.mkdir(parents=True, exist_ok=True)
-        ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
-        if p.get("totals") is not None:
-            ps["totals"] = p["totals"]
-        if not ps.get("project_color") and colors.get(p["id"]):
-            ps["project_color"] = colors[p["id"]]
+        ps = {**pj(), "id": pid, "title": title or pid}
+        if totals is not None:
+            ps["totals"] = totals
+        if not ps.get("project_color") and colors.get(pid):
+            ps["project_color"] = colors[pid]
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
         fill(d / "index.html")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
@@ -326,7 +329,21 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         if own_projs is not None:
             ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs)}
         (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+        written.add(pid)
+
+    for p in snap.get("projects") or []:
+        _emit(p["id"], p.get("title") or p["id"], p.get("totals"))
         ids.append(p["id"])
+    if own_projs is None:
+        sched_tot = {
+            str(x["id"]): x.get("totals")
+            for x in (snap.get("sched") or {}).get("projects") or []
+            if isinstance(x, dict) and x.get("id")
+        }
+        for pid, meta in (snap.get("proj_meta") or {}).items():
+            if pid in written or not isinstance(meta, dict) or not re.fullmatch(r"[A-Za-z0-9._-]+", str(pid)):
+                continue
+            _emit(str(pid), str(meta.get("title") or pid), sched_tot.get(str(pid)))
     return ids
 
 
