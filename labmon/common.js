@@ -3015,16 +3015,32 @@ function filterMenuKey(e, onClose) {
   return false;
 }
 /**
- * 独立项目页单选筛选浮层视口边界适配（防左右/底部裁剪）。
+ * 独立/嵌入项目页单选筛选浮层视口边界适配（复用 viewBand()，兼容窄屏高 iframe 父滚动防落到屏外，#1162）。
  * @param {HTMLElement | null | undefined} panel
+ * @param {[number, number] | null} [band]
  */
-function filterMenuPlace(panel) {
+function filterMenuPlace(panel, band = null) {
   if (!panel || typeof getComputedStyle !== "function" || typeof panel.getBoundingClientRect !== "function") return;
-  panel.style.left = panel.style.right = panel.style.top = panel.style.bottom = "";
-  if (getComputedStyle(panel).position === "fixed") return;
-  const r = panel.getBoundingClientRect();
+  panel.style.left = panel.style.right = panel.style.top = panel.style.bottom = panel.style.maxHeight = "";
+  const [bTop, bBot] = Array.isArray(band) && band.length >= 2 ? band : viewBand();
   const vw = document.documentElement?.clientWidth || window.innerWidth || 0;
   const vh = window.visualViewport?.height || window.innerHeight || 0;
+  const vt = bBot > bTop ? bTop : 0;
+  const vb = bBot > bTop ? bBot : vh;
+  const bandH = vb > vt ? vb - vt : vh;
+  if (getComputedStyle(panel).position === "fixed") {
+    if (bandH > 0) {
+      const pad = 10;
+      const maxH = Math.max(160, Math.min(Math.round(bandH * 0.72), Math.max(160, Math.round(bandH - pad * 2))));
+      panel.style.maxHeight = `${maxH}px`;
+      const measured = panel.offsetHeight || panel.getBoundingClientRect().height || maxH;
+      const h = Math.min(measured, maxH);
+      panel.style.bottom = "auto";
+      panel.style.top = `${Math.max(Math.round(vt + pad), Math.round(vb - pad - h))}px`;
+    }
+    return;
+  }
+  const r = panel.getBoundingClientRect();
   if (vw && r.right > vw - 8) {
     panel.style.left = "auto";
     panel.style.right = "0";
@@ -3035,9 +3051,16 @@ function filterMenuPlace(panel) {
     }
   }
   const anchor = panel.parentElement?.getBoundingClientRect?.();
-  if (vh && anchor && r.bottom > vh - 8 && anchor.top > vh - anchor.bottom) {
-    panel.style.top = "auto";
-    panel.style.bottom = "calc(100% + 6px)";
+  if (anchor && vb > vt) {
+    const below = vb - anchor.bottom - 14;
+    const above = anchor.top - vt - 14;
+    if (r.bottom > vb - 8 && above > below) {
+      panel.style.top = "auto";
+      panel.style.bottom = "calc(100% + 6px)";
+      if (above > 0) panel.style.maxHeight = `${Math.max(140, Math.round(above))}px`;
+    } else if (r.bottom > vb - 8 && below > 0) {
+      panel.style.maxHeight = `${Math.max(140, Math.round(below))}px`;
+    }
   }
 }
 /**

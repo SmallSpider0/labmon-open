@@ -1561,7 +1561,7 @@ function drawTimeline() {
     })]));
   const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
   tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]))});
-  if (FMENU === "tlhost") filterMenuPlace(document.getElementById(filterMenuDomId("tlhost") + "-panel"));
+  if (FMENU === "tlhost") placeOpenFilterMenu();
   const lg = document.getElementById("tllegend");
   if (lg) { const h = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;"); if (lg._tlh !== h) lg.innerHTML = lg._tlh = h; }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
@@ -2443,7 +2443,7 @@ function patchJobDetails() {
   const gWrap = document.getElementById("jdet-gfilt");
   if (gWrap && D.groups.length > 5) {
     gWrap.innerHTML = groupFilterHtml(gf);
-    if (FMENU === "gfilt") filterMenuPlace(document.getElementById(filterMenuDomId("gfilt") + "-panel"));
+    if (FMENU === "gfilt") placeOpenFilterMenu();
   } else {
     for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
   }
@@ -2632,7 +2632,32 @@ function saveView() {
   const rg = document.querySelectorAll("details.rgrp"); if (rg.length) SS.set("rclosed", [...rg].filter(d => !d.open).map(d => d.dataset.rg));
 }
 function rerender() { const y = window.scrollY; saveView(); render(); window.scrollTo(0, y); }
-let FMENU = null;           // 当前展开的轻量单选筛选浮层（"tlhost" | "gfilt" | null）
+let FMENU = null, FMENU_VP = null;           // 当前展开的轻量单选筛选浮层（"tlhost" | "gfilt" | null）及嵌入父窗口视口同步句柄
+function placeOpenFilterMenu() {
+  if (!FMENU) return;
+  filterMenuPlace(document.getElementById(filterMenuDomId(FMENU) + "-panel"));
+}
+function bindFilterMenuViewport(on) {
+  if (on) {
+    if (FMENU_VP) return;
+    try {
+      if (parent && parent !== window) {
+        const onVp = () => { if (FMENU) placeOpenFilterMenu(); };
+        parent.addEventListener?.("scroll", onVp, {passive: true});
+        parent.addEventListener?.("resize", onVp, {passive: true});
+        FMENU_VP = {pWin: parent, onVp};
+      }
+    } catch (e) {}
+    return;
+  }
+  const s = FMENU_VP;
+  if (!s) return;
+  FMENU_VP = null;
+  try {
+    s.pWin.removeEventListener?.("scroll", s.onVp);
+    s.pWin.removeEventListener?.("resize", s.onVp);
+  } catch (e) {}
+}
 function syncFilterMenu(key) {
   if (key === "tlhost") drawTimeline();
   else if (key === "gfilt") patchJobDetails();
@@ -2641,6 +2666,7 @@ function closeFilterMenu(refocus = false) {
   if (!FMENU) return;
   const key = FMENU;
   FMENU = null;
+  bindFilterMenuViewport(false);
   syncFilterMenu(key);
   if (refocus) document.getElementById(filterMenuDomId(key))?.focus?.();
   if (PENDING) redraw();
@@ -2670,6 +2696,7 @@ document.addEventListener("click", e => {
     if (fm.disabled) return;
     const key = fm.dataset.fmenu, prev = FMENU;
     FMENU = prev === key ? null : key;
+    bindFilterMenuViewport(!!FMENU);
     if (prev && prev !== key) syncFilterMenu(prev);
     syncFilterMenu(key);
     if (FMENU === key) filterMenuFocusOpen(key);
@@ -2681,6 +2708,7 @@ document.addEventListener("click", e => {
     if (fmo.disabled) return;
     const key = fmo.dataset.fmopt, val = fmo.dataset.fmval ?? "";
     FMENU = null;
+    bindFilterMenuViewport(false);
     if (key === "tlhost") { LS.set("tlhost", val || "all"); drawTimeline(); }
     else if (key === "gfilt") { GF_AUTO_ALL = false; LS.set("gfilter", val || ""); patchJobDetails(); }
     if (PENDING) redraw();
@@ -2779,9 +2807,9 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
-window.addEventListener("beforeunload", () => { bindKpiViewport(false); saveView(); });
-window.addEventListener("pagehide", () => bindKpiViewport(false));
-window.addEventListener("resize", () => { tlResize(); placeKpiModal(); if (FMENU) filterMenuPlace(document.getElementById(filterMenuDomId(FMENU) + "-panel")); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
+window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
+window.addEventListener("pagehide", () => { bindKpiViewport(false); bindFilterMenuViewport(false); });
+window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
@@ -2797,6 +2825,7 @@ window.setActive = function setActive(on) {
     POLL_CTL?.stop();
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
+    if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
     return;
   }
   if (Date.now() - lastPollOk >= 15000) poll();

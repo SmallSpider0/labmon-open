@@ -122,7 +122,7 @@ details.rgrp[open] > summary::before { content: "▾"; }
 .fm-qwrap { padding: 3px 3px 6px; border-bottom: 1px solid var(--line); margin-bottom: 4px; flex: none; }
 .fm-q { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; font-size: 12px; padding: 4px 8px; outline: none; }
 .fm-q:focus { border-color: var(--accent); background: var(--card); }
-.fm-list { overflow-y: auto; max-height: min(52vh, 300px); overscroll-behavior: contain; }
+.fm-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; max-height: min(52vh, 300px); overscroll-behavior: contain; }
 .pm-item { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 30px; padding: 4px 9px; border: 0; border-radius: 6px;
            background: transparent; color: var(--fg); font: inherit; font-size: 12px; line-height: 1.35; text-align: left; cursor: pointer; }
 .pm-item:hover:not(:disabled) { background: var(--soft); }
@@ -286,6 +286,7 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .cols.stack .rfull { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .btn, .seg button, .gfilt button { min-height: 30px; }
   .pop.fm-pop { position: fixed; left: 10px; right: 10px; top: auto; bottom: calc(10px + env(safe-area-inset-bottom)); width: auto; max-width: none; max-height: 70vh; border-radius: 12px; box-shadow: 0 -8px 28px rgba(15, 23, 42, .22); z-index: 45; }
+  .fm-list { max-height: none; }
   .fm-q { font-size: 16px; min-height: 34px; }
   .pm-item { min-height: 38px; font-size: 13px; }
   .jsearch { flex: 1 1 160px; max-width: 100%; }

@@ -1534,5 +1534,65 @@ function registerSvgAndFilterMenu(ctx) {
     })()`);
     ok(vis.n1 === 1 && vis.hid[0] === true && vis.hid[1] === false && vis.hid[2] === true, "搜索过滤异常：" + JSON.stringify(vis));
     ok(vis.f1 && vis.c1 && vis.closed === 1 && vis.n0 === 0 && vis.empHidden === false, "键盘导航或空态异常：" + JSON.stringify(vis));
+
+    // 嵌入高 iframe 窄屏/宽屏定位回归（#1162 Codex P2）：必须复用 viewBand() 落在父可视交集内，且随父滚动重算并在关闭后解绑
+    const P = pjCtx(PJ, EVN);
+    const placed = run(P, `(() => {
+      const origH = window.innerHeight, origParent = window.parent, origFrame = window.frameElement, origGCS = globalThis.getComputedStyle;
+      let frameTop = -900, pAdded = 0, pRemoved = 0, scrollCb = null;
+      const fakeParent = {
+        innerHeight: 667,
+        addEventListener(ev, fn) { pAdded++; if (ev === "scroll") scrollCb = fn; },
+        removeEventListener(ev, fn) { pRemoved++; if (ev === "scroll" && scrollCb === fn) scrollCb = null; },
+      };
+      window.innerHeight = 2400;
+      window.parent = fakeParent;
+      globalThis.parent = fakeParent;
+      window.frameElement = {getBoundingClientRect: () => ({top: frameTop})};
+      let mode = "fixed";
+      globalThis.getComputedStyle = () => ({position: mode});
+      const fixedPanel = {
+        style: {}, offsetHeight: 300,
+        getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 300, height: 300}),
+      };
+      filterMenuPlace(fixedPanel);
+      const fixTop1 = parseInt(fixedPanel.style.top, 10);
+      const fixBot1 = fixedPanel.style.bottom;
+      const fixMax1 = parseInt(fixedPanel.style.maxHeight, 10);
+
+      // 外层工作台继续向下滚 300px：菜单应同步跟进到新可视交集 [1200, 1867]
+      frameTop = -1200;
+      filterMenuPlace(fixedPanel);
+      const fixTop2 = parseInt(fixedPanel.style.top, 10);
+
+      // 宽屏 absolute：锚点位于父可视区底部附近，应向上翻折并限高
+      mode = "absolute";
+      const absPanel = {
+        style: {}, offsetHeight: 280,
+        parentElement: {getBoundingClientRect: () => ({top: 1800, bottom: 1830})},
+        getBoundingClientRect: () => ({left: 20, right: 260, top: 1836, bottom: 2116, height: 280}),
+      };
+      filterMenuPlace(absPanel);
+      const absTop = absPanel.style.top, absBot = absPanel.style.bottom, absMax = parseInt(absPanel.style.maxHeight, 10);
+
+      // bindFilterMenuViewport 挂载与解绑 + 滚动回调实时更新 top
+      const scrollPanel = {style: {}, offsetHeight: 240, getBoundingClientRect: () => ({left: 10, right: 365, top: 0, bottom: 240, height: 240})};
+      const origGet = document.getElementById;
+      document.getElementById = id => id === "fm-gfilt-panel" ? scrollPanel : origGet.call(document, id);
+      mode = "fixed";
+      FMENU = "gfilt";
+      bindFilterMenuViewport(true);
+      if (scrollCb) scrollCb();
+      const scrollTop = parseInt(scrollPanel.style.top, 10);
+      closeFilterMenu(false);
+      document.getElementById = origGet;
+      window.innerHeight = origH; window.parent = origParent; globalThis.parent = origParent; window.frameElement = origFrame; globalThis.getComputedStyle = origGCS;
+      return {fixTop1, fixBot1, fixMax1, fixTop2, absTop, absBot, absMax, pAdded, pRemoved, scrollTop};
+    })()`);
+    ok(placed.fixBot1 === "auto" && placed.fixTop1 >= 910 && placed.fixTop1 <= 1557, "高 iframe 窄屏浮层 top 应落在父可视交集 [910, 1557]：" + JSON.stringify(placed));
+    ok(placed.fixMax1 >= 160 && placed.fixMax1 <= 647, "高 iframe 窄屏浮层 maxHeight 应受父可视高约束：" + JSON.stringify(placed));
+    ok(placed.fixTop2 === placed.fixTop1 + 300, "父窗口滚动 300px 后浮层应同步跟进：" + JSON.stringify(placed));
+    ok(placed.absTop === "auto" && placed.absBot === "calc(100% + 6px)" && placed.absMax >= 140 && placed.absMax <= 600, "宽屏 iframe 靠近可视底边应向上翻折并限高：" + JSON.stringify(placed));
+    ok(placed.pAdded === 2 && placed.pRemoved === 2 && placed.scrollTop === 1617, "嵌入项目页筛选浮层应监听父窗口滚动/缩放并更新 top，关闭后解绑：" + JSON.stringify(placed));
   });
 }
