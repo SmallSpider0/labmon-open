@@ -359,7 +359,7 @@ function hostCard(h, opts = {}) {
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
         + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
         h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : ""));
-      const arBlk = autoRenewBlockText(srvForHost(h) || h);
+      const arBlk = !(LIVE && ME && !ME.admin) ? renewAlertMeta(h).note : "";
       if (arBlk) notes.push(it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`));
       if (info?.started) notes.push(it("clock", `${info.os === "darwin" ? "主机" : "容器"}已运行 ${dur(now - info.started)} <span class="mut">${ts(info.started)} 启动</span>`));
       const L = h.lw;
@@ -960,9 +960,12 @@ function homeKpiAlertData(selfView) {
 // 普通用户本人带租期自用机唯一判定：排除池机、借用机、临时机、他人共享独立机、他人组员机与已撤权仅残留历史车道的主机
 function isSelfLeaseHost(h) {
   if (!h?.lease_end || h.pool_id || h.borrow || isEphemeralHost(h)) return false;
-  if (isOtherPersonalStandalone(h) || isOtherMemberAuto(h)) return false;
+  if (isOtherPersonalStandalone(h) || isOtherMemberAuto(h) || h.manage?.hosted) return false;
   if (isOwnStandalone(h) || isMemberHost(h)) return true;
-  if (D.fleet?.scope === "self" && [...(D.fleet.servers || []), ...(D.fleet.mine || [])].some(s => s.id === h.id || (h.platform?.fleet_id && s.id === h.platform.fleet_id))) return true;
+  if (D.fleet?.scope === "self") {
+    const matched = [...(D.fleet.servers || []), ...(D.fleet.mine || [])].find(s => s.id === h.id || (h.platform?.fleet_id && s.id === h.platform.fleet_id));
+    if (matched) return !isPromotedSrv(matched);
+  }
   return !h.standalone && Array.isArray(ME?.hosts) && ME.hosts.includes(h.id);
 }
 

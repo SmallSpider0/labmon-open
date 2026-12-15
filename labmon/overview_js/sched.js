@@ -2703,18 +2703,24 @@ function renewOpDone(op, id) {
   return !!ownProp(op.servers, id)?.ka;
 }
 // 判定单台在 renew/ka 批操作中是否属于本次报错的受影响主机（#1152）：
+// 后端 fleetops.start 会为全部 ids 预置空字典 {}（如 {A:{ka:true}, B:{stopped:true}, C:{}}），
+// 故仅当 op.servers[k] 存在非空进度键时才算已开始执行：
 // 1. 已 ka=true 恢复成功的单台不算失败；
-// 2. op.servers 中若已有已开始但未 ka 的单台，仅这些出错单台算失败，尚未轮到的后续主机不背锅；
-// 3. op.servers 中若仅有已完成的 ka=true 记录（下一台在写 _srv 前即抛错），按 op.ids 顺序归因给首个未完成单台；
-// 4. op.servers 全空时：run_ka 归因给首台 ids[0]，run_renew（登录/核对前置失败）归因给全批。
+// 2. 已开始执行且未 ka 的单台算失败，尚未轮到的后续主机（空字典或缺失）不背锅；
+// 3. 已开始记录全为 ka=true（下一台在写 _srv 前即抛错）时，按 op.ids 顺序归因给首个未完成单台；
+// 4. 全部均为空字典/未开始时：run_ka 归因给首台 ids[0]，run_renew（登录/核对前置失败）归因给全批。
 function renewOpFailedFor(op, id) {
   if (!op || !op.error || !id || !["renew", "ka"].includes(op.kind)) return false;
   const ids = Array.isArray(op.ids) ? op.ids : [];
   if (!ids.includes(id) || renewOpDone(op, id)) return false;
   const srvs = op.servers && typeof op.servers === "object" ? op.servers : {};
-  const keys = Object.keys(srvs);
-  if (!keys.length) return op.kind === "ka" ? ids[0] === id : true;
-  const inFlight = keys.filter(k => ids.includes(k) && !ownProp(srvs, k)?.ka);
+  const hasProgress = k => {
+    const rec = ownProp(srvs, k);
+    return !!(rec && typeof rec === "object" && Object.keys(rec).length > 0);
+  };
+  const started = ids.filter(hasProgress);
+  if (!started.length) return op.kind === "ka" ? ids[0] === id : true;
+  const inFlight = started.filter(k => !renewOpDone(op, k));
   if (inFlight.length) return inFlight.includes(id);
   const nextId = ids.find(k => !renewOpDone(op, k));
   return nextId === id;

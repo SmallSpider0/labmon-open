@@ -1786,6 +1786,18 @@ class FleetGrabEditTest(_GrabBase):
         pv = FG.preview_task(cfg, {"mode": "open", "holder": "BOB", "target_pool": POOL_A, "gpus": 2, "exclude_task_id": t_run["id"]}, account="boss", t=T0 + 40)
         self.assertEqual(pv["quota"]["reserved"], 2)
 
+    def test_summary_indexes_new_sid_for_blocking_statuses(self):
+        cfg = self._cfg(public_max=4, private_max=4)
+        t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        FG.update_task(t1["id"], lambda x: x.update(status="cleanup_failed", attempt={"new_sid": "23-15151"}), now=T0 + 5)
+        t2, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "21-15152", "target_pool": POOL_A}, account="boss", t=T0 + 6)
+        FG.update_task(t2["id"], lambda x: x.update(status="waiting", attempt={"new_sid": "23-15999"}), now=T0 + 7)
+        s = FG.summary()
+        self.assertEqual(s["by_sid"]["22-15151"]["new_sid"], "23-15151")
+        self.assertEqual(s["by_sid"]["23-15151"]["status"], "cleanup_failed")
+        self.assertEqual(s["by_sid"]["23-15151"]["id"], t1["id"])
+        self.assertNotIn("23-15999", s["by_sid"])
+
 
 if __name__ == "__main__":
     import unittest

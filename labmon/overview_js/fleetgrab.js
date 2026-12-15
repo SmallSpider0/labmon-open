@@ -146,18 +146,21 @@ function grabSummary() {
   if (v) {
     const by_sid = {};
     for (const x of grabSortTasks(v.tasks || [])) {
-      if (x.sid && !GRAB_TERM_SET.has(x.status) && !by_sid[x.sid]) {
-        by_sid[x.sid] = {
-          id: x.id,
-          status: x.status,
-          target_pool: x.target_pool,
-          targets: grabTaskTargets(x),
-          matched_target: x.matched_target || null,
-          parent_task_id: x.parent_task_id || null,
-          continue_upgrade: !!x.continue_upgrade,
-          mode: x.mode,
-        };
-      }
+      if (GRAB_TERM_SET.has(x.status)) continue;
+      const newSid = x.attempt?.new_sid ? String(x.attempt.new_sid) : null;
+      const entry = {
+        id: x.id,
+        status: x.status,
+        target_pool: x.target_pool,
+        targets: grabTaskTargets(x),
+        matched_target: x.matched_target || null,
+        parent_task_id: x.parent_task_id || null,
+        continue_upgrade: !!x.continue_upgrade,
+        mode: x.mode,
+        new_sid: newSid,
+      };
+      if (x.sid && !ownProp(by_sid, x.sid)) by_sid[x.sid] = entry;
+      if (newSid && GRAB_BLOCK_RENEW_SET.has(x.status) && !ownProp(by_sid, newSid)) by_sid[newSid] = {...entry};
     }
     return {
       counts: v.summary || {waiting: 0, running: 0, paused: 0, attention: 0},

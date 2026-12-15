@@ -223,22 +223,32 @@ function autoRenewTryFail(ids, leaseEnd, {forceOff = false, renewRunning = false
 // 后端 fleetgrab.grab_active_for 跳过自动续租与 _auto_renew_blocked 的活跃抢卡状态集合（#1152）
 const GRAB_BLOCK_RENEW_SET = new Set(["running", "submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"]);
 function autoRenewGrabBlock(ids) {
-  const bySid = fops().grab?.by_sid;
+  const bySid = (typeof grabSummary === "function" ? grabSummary().by_sid : fops().grab?.by_sid);
   if (!bySid || typeof bySid !== "object") return null;
-  for (const id of ids) {
+  const idSet = new Set(ids.filter(Boolean));
+  let hit = null;
+  for (const id of idSet) {
     const t = ownProp(bySid, id);
-    if (!t || typeof t !== "object" || !GRAB_BLOCK_RENEW_SET.has(t.status)) continue;
-    const st = typeof GRAB_STATUS !== "undefined" ? ownProp(GRAB_STATUS, t.status) : null;
-    const label = st?.label || t.status;
-    const attention = t.status === "needs_reconcile" || t.status === "cleanup_failed";
-    return {
-      status: t.status,
-      label,
-      attention,
-      msg: `自动抢卡占用中（${label}），自动续租已暂停，请先处理抢卡或手动续租`,
-    };
+    if (t && typeof t === "object" && GRAB_BLOCK_RENEW_SET.has(t.status)) { hit = t; break; }
   }
-  return null;
+  if (!hit) {
+    for (const k of Object.keys(bySid)) {
+      const t = ownProp(bySid, k);
+      if (!t || typeof t !== "object" || !GRAB_BLOCK_RENEW_SET.has(t.status)) continue;
+      const nsid = t.new_sid || t.attempt?.new_sid;
+      if (nsid && idSet.has(String(nsid))) { hit = t; break; }
+    }
+  }
+  if (!hit) return null;
+  const st = typeof GRAB_STATUS !== "undefined" ? ownProp(GRAB_STATUS, hit.status) : null;
+  const label = st?.label || hit.status;
+  const attention = hit.status === "needs_reconcile" || hit.status === "cleanup_failed";
+  return {
+    status: hit.status,
+    label,
+    attention,
+    msg: `自动抢卡占用中（${label}），自动续租已暂停，请先在抢卡队列完成核对/善后再处理续租`,
+  };
 }
 // 管理员视角下主机/组内服务器租期与自动续租告警/徽章唯一状态聚合（#1152：leaseAlertForHost、fleetLeaseAlert、homeKpiLeaseRow 共用；普通用户严禁调用以免读取全局 fops）
 function renewAlertMeta(h, srv = null) {
@@ -265,11 +275,20 @@ function renewAlertMeta(h, srv = null) {
   const ar = fops().auto_renew || {};
   const winH = finiteNum(ar.window_h), forceM = finiteNum(ar.force_renew_min);
   const hasAutoSchedule = !(winH != null && winH <= 0 && forceM != null && forceM <= 0);
-  const needKa = !!(needsKa(s) || (alt && needsKa(alt)));
+  const rawNeedKa = !!(needsKa(s) || (alt && needsKa(alt)));
   const isBorrowed = !!(host?.borrow || (s && typeof rpBorrowed === "function" && rpBorrowed(s)));
   const rawOp = renewOp(s?.id || host?.id);
-  // 普通组内机开保活（kind==="ka" 且非受管机、非待恢复）不属于续租恢复，不误归入续租报错红警
-  const op = rawOp?.kind === "ka" && !host && !(s && isManagedScmSrv(s)) && !needKa ? null : rawOp;
+  // 仅受管 SCM 机（自用/升格常驻/非借用非 member_auto 平台常驻机）或处于 needs_ka 待恢复的 ka 操作视为续租恢复；
+  // 普通组内机或 member_auto 主机的普通开保活失败不归入续租恢复报错红警
+  const isScmRenewTarget = !!(
+    (s && isManagedScmSrv(s))
+    || (host && !isMemberHost(host) && !host.borrow && !!(host.platform && host.platform_kind !== "other"))
+    || rawNeedKa
+  );
+  const op = rawOp?.kind === "ka" && !isScmRenewTarget ? null : rawOp;
+  const opActive = !!(op?.active && ["renew", "ka"].includes(op.kind));
+  // 在途续租/恢复阶段后端会在拉起 worker 前先落盘 pending_ka/needs_ka，期间不误报需人工点「继续恢复」
+  const needKa = !opActive && rawNeedKa;
   const opErr = op?.error ? String(op.error) : "";
   const renewRunning = !!(op?.active && op.kind === "renew");
   const grabBlock = autoOn ? autoRenewGrabBlock(ids) : null;

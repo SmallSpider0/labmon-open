@@ -78,8 +78,9 @@ function fleetLeaseAlert(x) {
   const selfView = !!(LIVE && ME && !ME.admin);
   const h = hostForSrv(x);
   if (selfView) {
-    // 真实 SELF_FLEET_KEYS 剥离了 pool_id/host_id/promoted：经 hostForSrv（含 platform.fleet_id）与 manage.hosted 准确静默已入池/升格托管机
-    if (h?.pool_id || x.pool_id || (!h && isPromotedSrv(x))) return null;
+    // 真实 SELF_FLEET_KEYS 剥离了 pool_id/host_id/promoted，且已撤权池机在 D.hosts 中也被剥离 pool_id：
+    // 统一按 hostForSrv（含 platform.fleet_id）、isPromotedSrv(x) 与 manage.hosted 准确静默已入池/升格托管机
+    if (h?.pool_id || x.pool_id || isPromotedSrv(x) || h?.manage?.hosted) return null;
     return leaseSoon(x.lease_end) ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租` : null;
   }
   return formatRenewAlert(renewAlertMeta(h, x), {prefix: fName(x), mode: "fleet"});
@@ -92,7 +93,7 @@ function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首
     for (const x of [...F.servers, ...mine && F.mine || []]) {    // 平台页、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
       if (x.down && !x.platform_fault && !x.platform_stopped) out.push(`${fName(x)}：掉线 ${dur(now - (x.since || x.last))}，${x.down}`);
       else if (x.platform_stopped && F.scope === "self") out.push(`${fName(x)}：平台上已无运行中作业`);
-      if (!(!mine && isPromotedSrv(x) && hostForSrv(x))) {
+      if (!(!mine && hostForSrv(x))) {
         const fla = fleetLeaseAlert(x);
         if (fla) out.push(fla);
       }
@@ -456,7 +457,7 @@ function fleetCard(x) {
     shownTags.push(`<span class="badge b-mute fc-more-tag" ${tip(`其余标签：${moreTxt}\n全部：${allTxt}`)}>+${hidden.length}</span>`);
   }
   const lease = !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
-  const arBlk = autoRenewBlockText(x);
+  const arBlk = !(selfView || (LIVE && ME && !ME.admin)) ? renewAlertMeta(hostForSrv(x), x).note : "";
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id), mixKa = fleetMixedKaNote(gs, x.state);
   const addr = `${fNode(x.ssh)}:${x.port}`;
@@ -1795,7 +1796,7 @@ function srvDrawer(id) {
   const kv = [["使用人", `${holderVal}${nh > 1 ? ` <span class="mut">共占 ${nh} 台</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· 作业 ${esc(x.job)}</span>` : ""}`],
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
-  const arBlk = autoRenewBlockText(x);
+  const arBlk = !selfView ? renewAlertMeta(hostForSrv(x), x).note : "";
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   const srvSk = [skipBadge(x), skipRecoverBadge(x)].filter(Boolean).join(" ");
   kv.push(["租期", (x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—") + (srvSk ? " " + srvSk : "")]);
