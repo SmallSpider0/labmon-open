@@ -689,11 +689,11 @@ def _job_state_core(
         if tied_unk and (not tied_def or len({c[4] for c in tied if c[4]}) > 1 or not any(c[4] for c in tied)):
             win = sorted(tied_unk, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
         elif len({c[3] for c in tied_def}) > 1 and len({c[4] for c in tied_def if c[4]}) > 1:
-            # 同时间戳且不同尝试给出矛盾终态（done vs failed），无法确定先后则保守待定
+            # 同时间戳且不同尝试给出矛盾终态（done vs failed），无法确定先后则保守待定，不暴露任一尝试身份供绑定
             pick = sorted(tied_def, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
             return {
                 "st": "unknown", "host": pick[5], "t1": pick[6], "eta": None,
-                "job": pick[7], "lane": None, "row": pick[8], "blocked_why": None, "returned": False,
+                "job": None, "lane": None, "row": None, "blocked_why": None, "returned": False,
             }
         else:
             # 优先返回携带 lane/logs_dir 的快照条目，再按确定性键打破平局
@@ -724,7 +724,14 @@ def _job_state_core(
     }
 
 
-def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow], *, attempt_id: str | None = None) -> JobState:
+def job_state(
+    snap: DB.JsonRow | None,
+    name: str,
+    rows: list[_UsageRow],
+    *,
+    attempt_id: str | None = None,
+    norm_ts: Callable[[float | None, str | None], float | None] | None = None,
+) -> JobState:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
     这个项目这个任务的行 [(主机, 行)]（SQLite usage 表，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
     - running / queued：快照 jobs[] 里还会跑的（几条车道都有同名的：在跑的优先，再取排队里不卡住的；与 worker 的依赖判定“还会跑的盖过以前的结果”一致）；
@@ -736,7 +743,7 @@ def job_state(snap: DB.JsonRow | None, name: str, rows: list[_UsageRow], *, atte
     lanes = {ln["id"]: ln for ln in snap.get("lanes", [])}
     labels = {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
     where = lambda ln: f"{labels.get(ln.get('host'), ln.get('host'))} {ln.get('label') or ln.get('id')}"
-    core = _job_state_core(snap, name, rows, attempt_id=attempt_id, lanes=lanes, labels=labels)
+    core = _job_state_core(snap, name, rows, attempt_id=attempt_id, lanes=lanes, labels=labels, norm_ts=norm_ts)
     st = core["st"]
     if st == "unknown":
         return {"st": st, "text": "本次任务结果尚未确认，继续等待"}
@@ -1346,6 +1353,19 @@ class JobWatch:
         voids = {w["key"]: w for w in glob.get("wake") or [] if tuple(w.get("job") or ()) in keys}
         if self.voids0 is None:
             self.voids0 = set(voids)
+        skews: dict[str, float] = {}
+        eph_ids: set[str] = set()
+        for h in glob.get("hosts") or []:
+            if not isinstance(h, dict) or not h.get("id"):
+                continue
+            hid = str(h["id"])
+            hc = CP.caps_of_entry(h)
+            if hc.source == "ephemeral" and hc.link == "push":
+                eph_ids.add(hid)
+            sk = h.get("clock_skew")
+            if isinstance(sk, (int, float)) and not isinstance(sk, bool):
+                skews[hid] = float(sk)
+        norm_fn = (lambda raw_t, h_id: _to_board_ts(raw_t, str(h_id or ""), skews, eph_ids)) if skews else None
         cur: dict[_JobKey, JobState]
         cur, self.stale = {}, {}
         snaps: dict[_JobKey, tuple[DB.JsonRow | None, str | None]] = {}
@@ -1353,7 +1373,12 @@ class JobWatch:
         for k in self.keys:
             if k in self.final:
                 continue
-            v = next((w for key, w in voids.items() if key not in self.voids0 and tuple(w["job"]) == k), None)
+            bound_aid = self.attempts.get(k)
+            v = next((
+                w for key, w in voids.items()
+                if key not in self.voids0 and tuple(w["job"]) == k
+                and (not bound_aid or not w.get("attempt_id") or w.get("attempt_id") == bound_aid)
+            ), None)
             if v:
                 self.void_keys.add(v["key"])
                 self.final[k] = {"st": "voided", "text": f"作废：{v['msg']}（要接着等就再挂 labmon wait --job {self.name(k)}）"}
@@ -1363,11 +1388,9 @@ class JobWatch:
             if gone:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
-            aid = self.attempts.get(k)
             js = [j for j in (snap or {}).get("jobs", []) if j["id"] == k[1] and not j.get("from_usage")]
-            has_def = any(j.get("status") in ("done", "failed") and _attempt_matches(j, aid) for j in js)
-            has_live = any(j.get("status") in _PENDING and _attempt_matches(j, aid) for j in js)
-            if not has_live and (not has_def or any(j.get("status") == "unknown" for j in js)):
+            has_live = any(j.get("status") in _PENDING and _attempt_matches(j, bound_aid) for j in js)
+            if not has_live:
                 need_projs.add(k[0])
         rows: list[_UsageRow] = DB.query_usage(projects=need_projs, since_t=util.now() - USAGE_KEEP_S) if need_projs else []
         for k in self.keys:
@@ -1378,13 +1401,13 @@ class JobWatch:
             seen_g = self.live_g.get(k, 0)
             relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k and (aid or (r.get("t") or 0) > seen_g - LIVE_SLACK_S)]
             if aid is None:
-                core = _job_state_core(snap, k[1], relevant, attempt_id=None)
+                core = _job_state_core(snap, k[1], relevant, attempt_id=None, norm_ts=norm_fn)
                 if core["st"] in ("running", "queued", "blocked", "unknown"):
                     src = core["job"] or (core["row"][1] if core["row"] else {})
                     if bound := DB.row_attempt_id(src):
                         self.attempts[k] = aid = bound
                         relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k]
-            st = cur[k] = job_state(snap, k[1], relevant, attempt_id=aid)
+            st = cur[k] = job_state(snap, k[1], relevant, attempt_id=aid, norm_ts=norm_fn)
             if st["st"] == "unknown":
                 self.streak.pop(k, None)
                 continue

@@ -867,9 +867,10 @@ function homeHostsCard(opts = {}) {
       })()
       : "主机清单里没有在用的主机。"}</div>`;
   }
-  const ephEndOpen = endedEphs.some(ephEndedLost) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":home")));
+  const ephRelN = endedEphs.filter(e => e?.releasing).length;
+  const ephEndOpen = endedEphs.some(e => e?.releasing || ephEndedLost(e)) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":home")));
   const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">${ephRelN === endedEphs.length ? "释卡待确认的临时实例" : "刚结束的临时实例"}（${endedEphs.length} 个${ephRelN && ephRelN < endedEphs.length ? `，含 ${ephRelN} 个释卡待确认` : ""}）</span><span class="sm mut">${ephRelN ? "释卡待确认需先核实已停止" : "关掉的开不回来，不算主机"}</span></summary>
     <div style="margin-top:8px">${ephEndedSec(endedEphs, "home", false)}</div></details></div>` : "";
   const modeSeg = mainHosts.length
     ? `<div class="seg home-hseg" role="group" aria-label="主机展示密度"><button type="button" data-hact="host-mode" data-v="compact" class="${mode === "compact" ? "on" : ""}" aria-pressed="${mode === "compact"}">紧凑</button><button type="button" data-hact="host-mode" data-v="card" class="${mode === "card" ? "on" : ""}" aria-pressed="${mode === "card"}">卡片</button></div>` : "";
@@ -1504,7 +1505,7 @@ function home(opts = {}) {
   const kpiHtml = homeKpiCards(kd, route().drw);
   const renderRec = () => {
     const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),      // 刚结束临时实例上跑完的也算，主机列写规格（#677）
-      ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: `${ephemeralSpec(e)}（已关闭）`})))]
+      ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: `${ephemeralSpec(e)}（${e.releasing ? "释卡待确认" : "已关闭"}）`})))]
       .sort((a, b) => b.t1 - a.t1).slice(0, 10);
     const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
       .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);

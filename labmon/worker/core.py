@@ -514,8 +514,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def note_stop(self, j, why, how):
         """记下被停下重排的任务（how：void 独占被打扰作废、squeeze 被挤掉（对方或同卡回卡）、gang 跟着同组的停下），留 VOID_KEEP_S；看板据此告诉实验会话。"""
         t = _C.time.time()
-        self.voided = [v for v in self.voided if v["t"] > t - _C.VOID_KEEP_S] + [
-            {"t": round(t), "name": j["name"], "project": j.get("project"), "kind": j.get("kind", "queue"), "why": why, "how": how}]
+        item = {"t": round(t), "name": j["name"], "project": j.get("project"), "kind": j.get("kind", "queue"), "why": why, "how": how}
+        if j.get("attempt_id"):
+            item["attempt_id"] = j["attempt_id"]
+        self.voided = [v for v in self.voided if v["t"] > t - _C.VOID_KEEP_S] + [item]
 
     def void_job(self, j, why):
         """独占任务被打扰：结果不能用了，不管停法直接经 send_stop + poll_kills 发 SIGTERM 并宽限升级 SIGKILL（#889）；

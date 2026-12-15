@@ -375,22 +375,23 @@ def _wait_launch_online(
     while True:
         sleep(min(gap, max(0.0, deadline - time.monotonic())))
         gap = CHECK_EVERY_S
-        try:
-            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, deadline=deadline, **kw)
-            last_err = None
-            check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
-        except CR.ProbeError as e:
-            last_err = str(e)
-            print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
-        if last_err is None and res.get("online"):
-            return True
-        if last_err is None and not res.get("alive"):
-            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
-            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
-            print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
-            _print_tail(res.get("tail") or "", log)
-            print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
-            return False
+        if time.monotonic() < deadline:
+            try:
+                res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, deadline=deadline, **kw)
+                last_err = None
+                check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
+            except CR.ProbeError as e:
+                last_err = str(e)
+                print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
+            if last_err is None and res.get("online"):
+                return True
+            if last_err is None and not res.get("alive"):
+                # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
+                _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
+                print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
+                _print_tail(res.get("tail") or "", log)
+                print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
+                return False
         if time.monotonic() >= deadline:
             print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(wait_s)), file=sys.stderr)
             if last_err:

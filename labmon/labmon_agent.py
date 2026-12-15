@@ -2726,7 +2726,8 @@ class EphemeralAgent(LabmonAgent):
                     if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
                         break
                     time.sleep(0.2)
-        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘；核验停止结果避免未停即误报排空
+        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘；核验停止结果并短暂等待原 worker 进程真正退出
+        wpid = st.get("pid") if isinstance(st, dict) and isinstance(st.get("pid"), int) and st["pid"] > 1 else None
         worker_stopped = True
         try:
             stop_res = self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
@@ -2734,6 +2735,16 @@ class EphemeralAgent(LabmonAgent):
                 worker_stopped = False
         except Exception:  # noqa: BLE001
             worker_stopped = False
+        if worker_stopped and wpid and wpid != os.getpid():
+            w_end = time.monotonic() + float(getattr(self, "_worker_stop_wait_s", 10.0))
+            while time.monotonic() < w_end:
+                try:
+                    os.kill(wpid, 0)
+                except OSError:
+                    break
+                time.sleep(0.2)
+            else:
+                worker_stopped = False
         # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再进入释卡阶段
         self._closing = False
         self._grace_until = None

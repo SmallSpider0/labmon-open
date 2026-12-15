@@ -26,10 +26,10 @@ _MESSAGES = {
 
 
 _HTTP_CODE_RE = re.compile(
-    r"(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
+    r"(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|code|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
     r"|\b(400|410|412|429|502|503|504)\s+(?:bad request|gone|precondition|too many|bad gateway|service unavailable|gateway timeout)\b"
+    r"|^\s*(400|410|412|429|502|503|504)\s*$"
 )
-_BARE_CODE_RE = re.compile(r"\b(400|410|412|429|502|503|504)\b(?!\s*(?:ms|s|sec|secs|min|mins|b|kb|mb|gb|bytes?)\b)")
 
 
 def _map_http_code(code: str, command: str) -> str:
@@ -48,7 +48,7 @@ def classify_error(detail: str, *, command: str = "") -> str:
     s = detail.lower()
     m = _HTTP_CODE_RE.search(s)
     if m:
-        return _map_http_code(m[1] or m[2], command)
+        return _map_http_code(m[1] or m[2] or m[3], command)
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
         return "reclaimed"
@@ -57,9 +57,6 @@ def classify_error(detail: str, *, command: str = "") -> str:
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
             r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected eof|broken pipe", s):
         return "transient"
-    bare = _BARE_CODE_RE.search(s)
-    if bare:
-        return _map_http_code(bare[1], command)
     return "other"
 
 
@@ -136,14 +133,26 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
     with _sessions_lock:
         lock = _sessions.setdefault(key, threading.Lock())
     for delay in (*BACKOFF, 0):
-        with lock:
+        if deadline is not None:
+            left0 = deadline - time.monotonic()
+            if left0 <= 0:
+                return -1, "", "timeout"
+            acquired = lock.acquire(timeout=left0)
+        else:
+            acquired = lock.acquire()
+        if not acquired:
+            return -1, "", "timeout"
+        try:
             pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
             if pause > 0:
                 if deadline is not None:
-                    pause = min(pause, max(0.0, deadline - time.monotonic()))
-                if pause > 0:
-                    time.sleep(pause)
+                    left_p = deadline - time.monotonic()
+                    if left_p <= pause:
+                        return -1, "", "timeout"
+                time.sleep(pause)
             rem = None if deadline is None else (deadline - time.monotonic())
+            if rem is not None and rem <= 0:
+                return -1, "", "timeout"
             _last[key] = time.monotonic()
             try:
                 rc, out, err = invoke(rem)
@@ -153,6 +162,8 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
                 if deadline is not None and (deadline - time.monotonic()) <= delay:
                     raise
                 rc, out, err = -1, "", "timeout"
+        finally:
+            lock.release()
         if not rc or not probe or not delay or classify_error(err + "\n" + out, command=cmd) not in ("transient", "limited"):
             return rc, out, err
         if deadline is not None:
@@ -166,7 +177,7 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
 def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None, *,
               env: dict[str, str] | None = None) -> tuple[int, str, str]:
     proc = subprocess.run(list(argv), input=stdin_text, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=max(1.0, timeout), env=process_env(env))
+                          errors="replace", timeout=max(0.05, timeout), env=process_env(env))
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -176,7 +187,7 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
     command = _subcommand(argv)
     return _call(
         argv,
-        lambda rem: runner(argv, timeout if rem is None else min(timeout, max(1.0, rem)), source),
+        lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source),
         probe=command == "exec" and entry in ("relay_probe", "launch_check"),
         wait=wait,
         deadline=deadline,
@@ -188,7 +199,7 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
     sub = _subcommand(argv)
     rc, out, err = _call(
         argv,
-        lambda rem: transport(argv, timeout if rem is None else min(timeout, max(1.0, rem)), env=env),
+        lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env),
         probe=sub in ("usage", "listremotes", "about"),
         deadline=deadline,
     )

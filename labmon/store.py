@@ -2270,6 +2270,34 @@ def keep_hostlog(
 _UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
 
 
+def _fold_usage_batch(rows: list[JsonRow]) -> list[JsonRow]:
+    """批内按尝试身份（或旧 4 元键）预折叠：同批内 unknown -> done/failed 合并为最终一条，避免重复插入与累计翻倍。"""
+    folded: list[JsonRow] = []
+    pos: dict[tuple, int] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        aid = row_attempt_id(r)
+        if aid:
+            k: tuple = ("aid", str(r.get("n") or ""), str(r.get("root") or ""), str(r.get("queue") or ""), aid)
+        else:
+            k = ("raw", r.get("s"), str(r.get("n") or ""), str(r.get("root") or ""), str(r.get("queue") or ""))
+        idx = pos.get(k)
+        if idx is None:
+            pos[k] = len(folded)
+            folded.append(r)
+            continue
+        prev = folded[idx]
+        prev_st, cur_st = prev.get("st"), r.get("st")
+        if prev_st == "unknown" and cur_st in ("done", "failed"):
+            folded[idx] = r
+        elif prev_st in ("done", "failed") and cur_st == "unknown":
+            continue
+        elif aid and prev_st == cur_st and (_num_ts(r.get("t")) or 0.0) > (_num_ts(prev.get("t")) or 0.0):
+            folded[idx] = r
+    return folded
+
+
 def _insert_usage_rows_in_tx(
     conn: sqlite3.Connection,
     batch: Sequence[tuple[tuple, JsonRow]],
@@ -2277,38 +2305,26 @@ def _insert_usage_rows_in_tx(
     pruned_t: float | None = None,
 ) -> tuple[int, int]:
     """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。
-    主键冲突时，若库内旧行为 unknown 且新行为同尝试明确终态（done/failed），允许受控原子升级并同步维护 project_totals 差量；严禁 done/failed 降级为 unknown。"""
+    保持 Schema v4：
+    - 带 attempt_id 的行先按 (host, n, root, queue, attempt_id) 查同尝试已有记录：若已有且为 unknown 则原地受控升级为 done/failed（严禁逆向降级），否则忽略（防起点漂移插重复行）；
+    - 不同 attempt_id 若撞到旧唯一键 (host, s, n, root, queue)，对列 s 做极小确定性偏移避让，保证两条不同尝试均可靠落盘。"""
     inserted = 0
     updated = 0
     deltas: _TotalsDeltas = {}
     removed: _TotalsDeltas = {}
     has_settled = _has_usage_settled(conn)
     sel_cols = "id, st, payload, settled" if has_settled else "id, st, payload, 1"
-    for params, row in batch:
-        skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
-        if has_settled:
-            cur = conn.execute(_USAGE_INSERT_SETTLED, (*params, 2 if skip_pruned else 1))
-        else:
-            cur = conn.execute(_USAGE_INSERT, params)
-        if cur.rowcount > 0:
-            inserted += cur.rowcount
-            if not skip_pruned:
-                _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
-            continue
-        if row.get("st") not in ("done", "failed"):
-            continue
-        existing = conn.execute(
-            f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
-            (params[0], params[1], params[3], params[5], params[6]),
-        ).fetchone()
-        if not existing or existing[1] != "unknown":
-            continue
+
+    def _upgrade_existing(existing: tuple, params: tuple, row: JsonRow, skip_pruned: bool) -> bool:
+        nonlocal updated
+        if existing[1] != "unknown" or row.get("st") not in ("done", "failed"):
+            return False
         try:
             old_row = json.loads(existing[2])
         except ValueError:
             old_row = None
         if not isinstance(old_row, dict) or row_attempt_id(old_row) != row_attempt_id(row):
-            continue
+            return False
         new_settled = 2 if skip_pruned else 1
         if has_settled:
             conn.execute(
@@ -2325,6 +2341,49 @@ def _insert_usage_rows_in_tx(
             _add_totals_items(removed, usage_row_totals(old_row), host=str(params[0] or ""))
         if not skip_pruned:
             _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+        return True
+
+    for params, row in batch:
+        skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
+        aid = row_attempt_id(row)
+        if aid:
+            cands = conn.execute(
+                f"SELECT {sel_cols} FROM usage WHERE host = ? AND n = ? AND root = ? AND queue = ?",
+                (params[0], params[3], params[5], params[6]),
+            ).fetchall()
+            same_aid = None
+            for cand in cands:
+                try:
+                    parsed = json.loads(cand[2])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and row_attempt_id(parsed) == aid:
+                    same_aid = cand
+                    break
+            if same_aid is not None:
+                _upgrade_existing(same_aid, params, row, skip_pruned)
+                continue
+        cur_params = params
+        for step in range(65 if aid else 1):
+            if step > 0:
+                cur_params = (params[0], float(params[1]) + step * 1e-6, *params[2:])
+            if has_settled:
+                cur = conn.execute(_USAGE_INSERT_SETTLED, (*cur_params, 2 if skip_pruned else 1))
+            else:
+                cur = conn.execute(_USAGE_INSERT, cur_params)
+            if cur.rowcount > 0:
+                inserted += cur.rowcount
+                if not skip_pruned:
+                    _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+                break
+            if not aid:
+                existing = conn.execute(
+                    f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
+                    (params[0], params[1], params[3], params[5], params[6]),
+                ).fetchone()
+                if existing is not None:
+                    _upgrade_existing(existing, params, row, skip_pruned)
+                break
     if removed:
         _apply_project_totals_deltas(conn, removed, sign=-1)
         _recalibrate_project_totals_since(conn, removed)
@@ -2349,7 +2408,8 @@ def keep_usage(
         return 0
     migrate_usage()
     cutoff = None if keep_s is None else (t - keep_s)
-    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue")), r, _num_ts(r.get("t"))) for r in rows if isinstance(r, dict)]
+    folded_rows = _fold_usage_batch(rows)
+    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue"), row_attempt_id(r)), r, _num_ts(r.get("t"))) for r in folded_rows]
     path = db_path()
     _ensure_db(path)
     with _db_lock(path):

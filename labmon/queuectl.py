@@ -1132,7 +1132,6 @@ def _dep_status_context(
     board_failed: list[list[str]] = []
     board_pending: list[list[str]] = []
     board_priority: list[list[str]] = []
-    src_host = str(src.get("host") or "")
     for (pid, nm), item in sorted(board.get("jobs", {}).items()):
         st = item.get("st")
         if st == "done":
@@ -1141,7 +1140,7 @@ def _dep_status_context(
             board_failed.append([pid, nm])
         elif st == "pending":
             board_pending.append([pid, nm])
-            if item.get("attempt_id") or (item.get("host") and item.get("host") != src_host):
+            if item.get("attempt_id"):
                 board_priority.append([pid, nm])
     return {
         "peer_queues": peer_queues,

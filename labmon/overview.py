@@ -1322,6 +1322,7 @@ def _voided(hosts: list[dict], t: float) -> list[dict]:
     """停下重排的任务（作废、被挤掉（对方或同卡让出显存的任务回卡）、跟着成组的同伴停下）给 labmon wait 的消息（近一天的）；job 是 [项目, 任务]，labmon wait --job 按它认等的任务被作废。"""
     how = {"squeeze": "被挤掉", "gang": "跟着成组的同伴停下"}
     return [{"key": f"void:{e['id']}:{v['name']}:{v['t']}", "projects": [v["project"]] if v.get("project") else None, "job": [v.get("project"), v["name"]],
+             **({"attempt_id": v["attempt_id"]} if v.get("attempt_id") else {}),
              "msg": f"{e['label']} 上的 {v['name']} " + how.get(v.get("how"), "作废") + f"：{v['why']}，"
              + ("已重新排队" if v.get("kind") != "slot" else "单元已停下，要重新申请")}
             for e in hosts for v in (e.get("status") or {}).get("voided") or [] if t - v["t"] < 86400]
@@ -2306,7 +2307,7 @@ def _keep_usage(
     t: float,
     idx: dict,
     *,
-    replace_keys: set[tuple[int, str, str, str]] | None = None,
+    replace_keys: set[DB._UsageDelKey] | set[tuple[int, str, str, str]] | None = None,
 ) -> None:
     """worker 的用量记录（任务结束时一行）去重写入内置 SQLite usage 表，存 30 天，只留时间线与调度卡要的几项：
     SSH 每次取最后 60 行，Agent 同步返回 200 前即直落库；唯一键 (host, s, n, root, queue) 防丢防重。
@@ -2317,7 +2318,7 @@ def _keep_usage(
     from .worker.pure import usage_unknown
     cutoff = t - USAGE_KEEP_S
     formatted: list[dict] = []
-    expired_keys: set[tuple[int, str, str, str]] = set()
+    expired_keys: set[DB._UsageDelKey] = set()
     for r in rows:
         if not isinstance(r, dict):
             continue
@@ -2327,6 +2328,7 @@ def _keep_usage(
         if e < cutoff:
             if replace_keys and isinstance(s0, (int, float)) and not isinstance(s0, bool):
                 expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or "")))
+                expired_keys.add((round(float(s0)), str(r.get("name") or ""), str(r.get("root") or ""), str(r.get("queue") or ""), DB.row_attempt_id(r)))
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue

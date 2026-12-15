@@ -485,6 +485,104 @@ class ReleaseTest(MediumTest):
             self.assertTrue(ps.tick())
             self.assertEqual(seen, ["/tmp/custom.json"])
 
+    def test_sqlite_same_batch_drift_collision_and_5tuple_replace(self):
+        t = 1800004000.0
+        # P1-01: 空库同批 unknown -> done 不翻倍记账
+        DB.keep_usage("h1", [
+            {"t": t, "s": 10.1, "n": "j", "p": "demo", "root": "/r", "queue": "q", "st": "unknown", "attempt_id": "a", "min": 60.0, "ngpu": 1, "gpu": "L4"},
+            {"t": t + 5, "s": 10.1, "n": "j", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a", "min": 60.0, "ngpu": 1, "gpu": "L4"},
+        ], t=t + 6)
+        self.assertEqual(len(DB.query_usage(host="h1", name="j")), 1)
+        tot = DB.project_totals(["demo"])["demo"]
+        self.assertEqual((tot["jobs"], tot["gpu_h"]), (1, 1.0))
+        # P1-02: 同 s 不同 attempt_id 均落盘；同 attempt_id s 漂移 0.01s 不插第二条
+        DB.keep_usage("h1", [
+            {"t": t + 10, "s": 20.0, "n": "k", "p": "demo", "root": "/r", "queue": "q", "st": "unknown", "attempt_id": "a1", "min": 1.0, "ngpu": 1},
+            {"t": t + 11, "s": 20.0, "n": "k", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a2", "min": 1.0, "ngpu": 1},
+        ], t=t + 12)
+        DB.keep_usage("h1", [
+            {"t": t + 15, "s": 20.01, "n": "k", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a1", "min": 1.0, "ngpu": 1},
+        ], t=t + 16)
+        got = sorted((r["attempt_id"], r["st"]) for _, r in DB.query_usage(host="h1", name="k"))
+        self.assertEqual(got, [("a1", "done"), ("a2", "done")])
+        # P1-03: 5 元组 replace_keys 仅替换目标尝试，保留同秒另一尝试
+        DB.keep_usage("h1", [
+            {"t": t + 20, "s": 3.1, "n": "m", "p": "demo", "root": "/r", "queue": "q", "st": "failed", "attempt_id": "a", "min": 1.0, "ngpu": 1},
+            {"t": t + 21, "s": 3.2, "n": "m", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "b", "min": 1.0, "ngpu": 1},
+        ], t=t + 22)
+        DB.keep_usage("h1", [
+            {"t": t + 25, "s": 3.1, "n": "m", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a", "min": 1.0, "ngpu": 1},
+        ], t=t + 26, replace_keys={(3, "m", "/r", "q", "a")})
+        self.assertEqual(sorted((r["attempt_id"], r["st"]) for _, r in DB.query_usage(host="h1", name="m")), [("a", "done"), ("b", "done")])
+
+    def test_conflict_no_bind_void_attempt_and_order_parity(self):
+        from labmon import waits
+        from labmon.worker import deps as WD
+        t = 1800005000.0
+        snap_path = projects.out_dir("demo") / "snapshot.json"
+        ov_path = state.state_dir() / "overview.json"
+        state.save_json(ov_path, {"wake": []})
+        # P1-04: 同时刻不同尝试矛盾终态返回 unknown 且不绑定任一尝试
+        state.save_json(snap_path, {"generated": t, "jobs": [
+            {"id": "c", "status": "done", "host": "h1", "attempt_id": "a", "end_ts": t},
+            {"id": "c", "status": "failed", "host": "h2", "attempt_id": "b", "end_ts": t},
+        ]})
+        wc = waits.JobWatch({"id": "demo"}, projects.out_dir("demo"), ["c"], overview=ov_path)
+        self.assertEqual(wc.check()[("demo", "c")]["st"], "unknown")
+        self.assertNotIn(("demo", "c"), wc.attempts)
+        w = object.__new__(WD.DepsMixin)
+        w.hist_since = lambda _: (None, 1)
+        for seq in ([{"project": "demo", "name": "c", "rc": "0", "t1": 100, "attempt_id": "a"},
+                     {"project": "demo", "name": "c", "rc": "1", "t1": 100, "attempt_id": "b"}],
+                    [{"project": "demo", "name": "c", "rc": "1", "t1": 100, "attempt_id": "b"},
+                     {"project": "demo", "name": "c", "rc": "0", "t1": 100, "attempt_id": "a"}]):
+            w.hist = seq
+            self.assertEqual(w.hist_last()[("demo", "c")][0], "unknown")
+        # P2-01: 快照旧 done/100 + SQLite 新 failed/200，单等与同等结果一致
+        DB.keep_usage("h2", [{"t": t + 200, "s": t + 190, "n": "x", "p": "demo", "root": "/r", "queue": "q", "st": "failed", "min": 1.0, "ngpu": 1}], t=t + 205)
+        state.save_json(snap_path, {"generated": t + 100, "jobs": [{"id": "x", "status": "done", "host": "h1", "end_ts": t + 100}]})
+        self.assertEqual([waits.JobWatch({"id": "demo"}, projects.out_dir("demo"), s, overview=ov_path).check()[("demo", "x")]["st"] for s in (["x"], ["x", "y"])],
+                         ["failed", "failed"])
+        # P2-02: 已绑定 a，尝试 b 的作废事件不结束等待
+        state.save_json(snap_path, {"generated": t + 300, "jobs": [{"id": "v", "status": "running", "host": "h1", "attempt_id": "a"}]})
+        wv = waits.JobWatch({"id": "demo"}, projects.out_dir("demo"), ["v"], overview=ov_path)
+        self.assertEqual(wv.check()[("demo", "v")]["st"], "running")
+        state.save_json(ov_path, {"wake": [{"key": "void:h1:v:1", "job": ["demo", "v"], "attempt_id": "b", "msg": "other"}]})
+        self.assertEqual(wv.check()[("demo", "v")]["st"], "running")
+
+    def test_shutdown_worker_exit_unmatched_running_and_cli_bounds(self):
+        self.enterContext(mock.patch.object(AG, "_bundle_sha", return_value=None))
+        # P1-05: worker 进程未退出时绝不调 unassign
+        unassigned = []
+        ag = LA.EphemeralAgent(["https://board.example"], "demo", "live-w", "", started_at=100,
+                               worker_dir=str(self.root), unassign_fn=lambda: unassigned.append(1) or True)
+        ag._want_unassign = True
+        ag._worker_stop_wait_s = 0.0
+        with mock.patch.object(ag, "_read_status_local", return_value={"pid": 999999}), \
+                mock.patch.object(ag, "_op_worker_stop", return_value={"ok": True}), \
+                mock.patch.object(LA.os, "kill", return_value=None), \
+                mock.patch.object(ag, "_flush_pending_tails", return_value=True), \
+                mock.patch.object(ag, "sync_once", return_value=(True, 200)):
+            ag._shutdown()
+        self.assertEqual(unassigned, [])
+        self.assertFalse(ag._drained)
+        # P2-04: 旧 running 在新 status 消失且无终态历史，closing 时保留为 unknown 并记 lost_jobs
+        hid = "lost-run"
+        res, _ = EP.register_agent(dict(project="demo", host_id=hid, instance_id="i1"), who="tester")
+        ident = AG.auth({"Authorization": "Bearer " + res["agent_token"]}, sync_only=True)
+        AG.sync(hid, {"status": {"running": [{"name": "r1", "project": "demo", "t0": 100}]}}, instance_id=ident.instance_id, token_hash=ident.token_hash)
+        AG.sync(hid, {"status": {"running": []}, "ephemeral_meta": {"closing": True, "released": False}}, instance_id=ident.instance_id, token_hash=ident.token_hash)
+        rec = state.load_json(EP._file(hid), {})
+        self.assertEqual([j["id"] for j in rec["lost_jobs"]], ["r1"])
+        self.assertIn(("r1", "unknown"), [(j["id"], j["status"]) for j in rec["jobs"]])
+        # P2-05 & P2-06: Previous balance / 2.5 active / request id 429 / 已过期 deadline 不启动探测
+        self.assertEqual(EP.parse_colab_usage("Previous balance: 42\nCurrent balance: 88.5 CU\nActive assignments: 2.5\n"), {"balance": 88.5})
+        self.assertEqual(CC.classify_error("request id 429 failed"), "other")
+        ran = []
+        rc, _, _ = CC.colab(lambda a, to, s: ran.append(to) or (0, "", ""), ["colab", "exec"], 30.0,
+                            entry="launch_check", deadline=time.monotonic() - 1.0)
+        self.assertEqual((rc, ran), (-1, []))
+
 
 class ShellProbeTest(LargeTest):
     def test_offline_install_shell_fallback(self):

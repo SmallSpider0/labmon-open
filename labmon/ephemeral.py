@@ -761,8 +761,11 @@ def _legacy_shared_flags(j: dict, peers: list[dict], t: float) -> tuple[bool, bo
     return with_host, with_gpu
 
 
-def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = False) -> None:
-    """将终态任务写入工作台 SQLite usage 表，完全复用 overview._keep_usage；replace=True 时在同一事务内原子替换同 key 旧行。"""
+def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = False,
+                  extra_replace: set[DB._UsageDelKey] | None = None) -> None:
+    """将终态任务写入工作台 SQLite usage 表，完全复用 overview._keep_usage；replace=True 或 extra_replace 时在同一事务内原子替换同 key 旧行。"""
+    if not jobs and not extra_replace:
+        return
     from . import overview as O
 
     hid, pid = rec["host_id"], rec["project"]
@@ -771,7 +774,7 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
     mem_gb = rec_mem_gb(rec)
     peers = [x for x in (rec.get("jobs") or []) if isinstance(x, dict)] + [x for x in jobs if isinstance(x, dict)]
     rows: list[dict] = []
-    rep_keys: set[tuple[int, str, str, str]] = set()
+    rep_keys: set[DB._UsageDelKey] = set(extra_replace or ())
     for j in jobs:
         if j["status"] not in ("done", "failed"):
             continue
@@ -791,7 +794,7 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
         )
         rc_str = "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1)
         t0_i = round(s0)
-        rep_keys.add((t0_i, j["id"], root, EPHEMERAL_QUEUE))
+        rep_keys.add((t0_i, j["id"], root, EPHEMERAL_QUEUE, DB.row_attempt_id(j)))
         row: dict = {
             "t0": t0_i, "t1": round(e1), "name": j["id"], "project": pid,
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
@@ -813,8 +816,12 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
         if j.get("timeout_settled") and rec.get("instance_id"):
             row["timeout_inst"] = rec["instance_id"]
         rows.append(row)
-    if rows:
-        O._keep_usage(state_dir(), hid, rows, t, u2i, replace_keys=rep_keys if replace else None)
+    if rows or extra_replace:
+        eff_keys = rep_keys if (replace or extra_replace) else None
+        if rows:
+            O._keep_usage(state_dir(), hid, rows, t, u2i, replace_keys=eff_keys)
+        elif extra_replace:
+            _drop_usage_rows(hid, extra_replace)
 
 
 def _load_all_unlocked() -> list[dict]:
@@ -1557,10 +1564,21 @@ def sync_agent_state(
             raise EphemeralError(409, "托管实例须由供给侧确认释卡")
         release_reason_raw = _clean_text(meta.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True) if meta.get("release_reason") else None
 
+        prev_running = [j for j in (rec.get("jobs") or []) if isinstance(j, dict) and j.get("status") == "running" and j.get("id")]
         gpus, mem, cpu_count, cpu_pct, jobs = _agent_worker_status(hid, pid, rec, status, meta, offset, t)
         # 将本轮 worker 上报的终态 usage 摘要合入 rec["jobs"]，确保关闭后 ephemeral_ended[].done 仍完整保留最近跑完记录（#739）
         if usage:
             jobs = _merge_agent_usage(pid, rec, jobs, gpus, usage, meta, offset)
+        if closing and prev_running:
+            present = {(j.get("id"), DB.row_attempt_id(j)) for j in jobs if isinstance(j, dict)}
+            present_ids = {j.get("id") for j in jobs if isinstance(j, dict) and j.get("status") in ("done", "failed", "unknown")}
+            for pj in prev_running:
+                paid = DB.row_attempt_id(pj)
+                if paid:
+                    if (pj["id"], paid) not in present:
+                        jobs.append(dict(pj))
+                elif pj["id"] not in present_ids and not any(j.get("id") == pj["id"] and j.get("status") == "running" for j in jobs):
+                    jobs.append(dict(pj))
         storage, accel, cu_rate, artifact_dir = _agent_resources(rec, meta, gpus)
         data_root, worker_home, local_dir, py_bin = _agent_runtime_paths(hid, rec, meta)
         timing = _AgentTiming(rec, meta, closing, offset, t)
@@ -1965,8 +1983,6 @@ class _PushReport:
                         if (DB.row_attempt_id(r) == DB.row_attempt_id(j) and r.get("n") == j["id"] and r.get("root") == root
                                 and abs(float(r.get("s") or 0) - float(js)) <= 5.0):
                             settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE, DB.row_attempt_id(r)))
-        if settled_to_drop:
-            _drop_usage_rows(hid, settled_to_drop)
         if came_up:
             wake = True
             up_msg = f"临时主机 {self.label}（{iid}）恢复心跳" if same_inst else f"临时主机 {self.label}（{iid}）新实例上线"
@@ -2149,7 +2165,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                 }], float(down_at))
         # merge_jobs 保留的历史终态（本轮没上报、状态也没变）已在 usage 表里：不再每轮整批交给 _keep_usage 开写事务（#578 适配 #625）
         _record_usage(rec, [j for j in jobs if j["id"] in report.incoming_ids or (report.prev_jobs.get(j["id"]) or {}).get("status") != j["status"]],
-                      t, replace=bool(settled_to_drop))
+                      t, replace=bool(settled_to_drop), extra_replace=settled_to_drop or None)
 
         dups = _dup_running_unlocked([r for r in recs if r["host_id"].lower() != hid.lower()], pid, iid, jobs) if state == "online" else []
         warnings = [f"duplicate_job:{jid}" for jid in dups]
@@ -3785,14 +3801,18 @@ def cleanup(
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?![0-9,.])"
-_COLAB_BALANCE_RE = re.compile(r"\b(?:current\s+)?balance(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM, re.IGNORECASE)
+_COLAB_BALANCE_RE = re.compile(
+    r"(?:(?:^|\n)\s*(?:current\s+balance|compute\s+units?\s+balance|balance)"
+    r"|\b(?:current|compute\s+units?)\s+balance)(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM,
+    re.IGNORECASE,
+)
 _COLAB_RATE_RE = re.compile(
     r"\b(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
     r"|rate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*" + _COLAB_NUM,
     re.IGNORECASE,
 )
 _COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"\bactive\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,])", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"\bactive\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,.])", re.IGNORECASE)
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,
