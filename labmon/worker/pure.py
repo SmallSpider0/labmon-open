@@ -2080,7 +2080,6 @@ def merge_dep_state(
     disk_pending,
     *,
     disk_unknown=None,
-    board_priority=None,
     board_jobs=None,
     board_t=0.0,
     board_stale=False,
@@ -2113,8 +2112,6 @@ def merge_dep_state(
             idx[(x[0], x[1])] = "done"
         for x in (disk_failed or ()):
             idx[(x[0], x[1])] = "failed"
-        for x in (board_priority or ()):
-            idx[(x[0], x[1])] = "pending"
         for x in (disk_pending or ()):
             idx[(x[0], x[1])] = "pending"
         return idx

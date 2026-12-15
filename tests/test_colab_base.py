@@ -577,11 +577,45 @@ class ReleaseTest(MediumTest):
         self.assertIn(("r1", "unknown"), [(j["id"], j["status"]) for j in rec["jobs"]])
         # P2-05 & P2-06: Previous balance / 2.5 active / request id 429 / 已过期 deadline 不启动探测
         self.assertEqual(EP.parse_colab_usage("Previous balance: 42\nCurrent balance: 88.5 CU\nActive assignments: 2.5\n"), {"balance": 88.5})
+        self.assertEqual(EP.parse_colab_usage("Previous active assignments: 2\nCurrent balance: 10 CU\n"), {"balance": 10.0})
         self.assertEqual(CC.classify_error("request id 429 failed"), "other")
+        self.assertEqual(CC.classify_error("barcode 429 invalid"), "other")
         ran = []
         rc, _, _ = CC.colab(lambda a, to, s: ran.append(to) or (0, "", ""), ["colab", "exec"], 30.0,
                             entry="launch_check", deadline=time.monotonic() - 1.0)
         self.assertEqual((rc, ran), (-1, []))
+
+    def test_store_unlimited_avoidance_mixed_and_cross_sync_running(self):
+        self.enterContext(mock.patch.object(AG, "_bundle_sha", return_value=None))
+        t = 1800006000.0
+        # P1-02 & P1-03: 68 个同起点不同 attempt_id 全部落盘，且偏移后仍按 attempt_id 精准删除
+        batch = [{"t": t + i, "s": 2.5, "n": "many", "p": "demo", "root": "/r", "queue": "q",
+                  "st": "done", "attempt_id": f"a{i}", "min": 1.0, "ngpu": 1} for i in range(68)]
+        DB.keep_usage("h1", batch, t=t + 70)
+        self.assertEqual(len(DB.query_usage(host="h1", name="many")), 68)
+        self.assertEqual(DB.drop_usage_rows("h1", {(999, "many", "/r", "q", "a67")}), 1)
+        self.assertEqual(len(DB.query_usage(host="h1", name="many")), 67)
+        # 带身份与无身份混写两种顺序均对称落盘 2 条
+        for idx, seq in enumerate(([("with", "x1"), ("none", None)], [("none", None), ("with", "x2")])):
+            nm = f"mix{idx}"
+            for _, aid in seq:
+                row = {"t": t + 100, "s": 5.0, "n": nm, "p": "demo", "root": "/r", "queue": "q", "st": "done", "min": 1.0, "ngpu": 1}
+                if aid:
+                    row["attempt_id"] = aid
+                DB.keep_usage("h1", [row], t=t + 101)
+            self.assertEqual(len(DB.query_usage(host="h1", name=nm)), 2)
+        # P2-04: running -> 非 closing 空状态排空 -> closing 仍保留 lost_jobs 与 unknown
+        hid = "cross-sync"
+        res, _ = EP.register_agent(dict(project="demo", host_id=hid, instance_id="i1"), who="tester")
+        ident = AG.auth({"Authorization": "Bearer " + res["agent_token"]}, sync_only=True)
+        AG.sync(hid, {"status": {"running": [{"name": "r2", "project": "demo", "t0": 100, "attempt_id": "att2"}]}},
+                instance_id=ident.instance_id, token_hash=ident.token_hash)
+        AG.sync(hid, {"status": {"running": []}}, instance_id=ident.instance_id, token_hash=ident.token_hash)
+        AG.sync(hid, {"status": {"running": []}, "ephemeral_meta": {"closing": True, "released": False}},
+                instance_id=ident.instance_id, token_hash=ident.token_hash)
+        rec = state.load_json(EP._file(hid), {})
+        self.assertEqual([j["id"] for j in rec["lost_jobs"]], ["r2"])
+        self.assertIn(("r2", "unknown"), [(j["id"], j["status"]) for j in rec["jobs"]])
 
 
 class ShellProbeTest(LargeTest):

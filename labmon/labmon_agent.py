@@ -2718,16 +2718,28 @@ class EphemeralAgent(LabmonAgent):
                     killed_any = True
             # 1b. 等本地 worker 在下一轮 tick 执行 finish() 结转被杀任务并落盘 usage.jsonl，
             # 避免提前停 worker 导致已跑时长与 CU 永久漏计（#739）
+            settled_ok = True
             if killed_any:
                 tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
                 settle_deadline = time.monotonic() + min(15.0, max(3.0, tick_est * 1.5))
+                settled_ok = False
                 while time.monotonic() < settle_deadline:
                     cur_st = self._read_status_local()
                     if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
+                        settled_ok = True
                         break
                     time.sleep(0.2)
+        else:
+            settled_ok = True
         # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘；核验停止结果并短暂等待原 worker 进程真正退出
         wpid = st.get("pid") if isinstance(st, dict) and isinstance(st.get("pid"), int) and st["pid"] > 1 else None
+        if wpid is None:
+            try:
+                raw_pid = open(os.path.join(self._host_dir(), "worker.pid"), encoding="utf-8").read().strip()
+                if raw_pid.isdigit() and int(raw_pid) > 1:
+                    wpid = int(raw_pid)
+            except OSError:
+                pass
         worker_stopped = True
         try:
             stop_res = self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
@@ -2750,7 +2762,7 @@ class EphemeralAgent(LabmonAgent):
         self._grace_until = None
         self._handover_until = None
         flushed = self._flush_pending_tails(budget_s=15.0)
-        self._drained = bool(worker_stopped and flushed)
+        self._drained = bool(worker_stopped and settled_ok and flushed)
         self._closing = True
         self._released = False
         self._want_unassign = bool(remote_stop or self._want_unassign)
@@ -2761,6 +2773,8 @@ class EphemeralAgent(LabmonAgent):
         self._release_reason = "释卡未确认，实例可能仍在计费，请核对 colab stop"
         if not worker_stopped:
             self._release_reason = "停止 worker 未确认，" + self._release_reason
+        elif not settled_ok:
+            self._release_reason = "在跑任务结转超时，" + self._release_reason
         elif not flushed:
             self._release_reason = "增量历史未排空，" + self._release_reason
         confirmed = self._sync_closing()

@@ -1478,7 +1478,7 @@ class _AgentTiming:
         )
 
 
-def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict]) -> list[dict]:
+def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict], *, defer: bool = False) -> tuple[list[dict], set[DB._UsageDelKey]]:
     iid = str(rec.get("instance_id") or "")
     root = _root_for(hid)
     settled_to_drop: set[DB._UsageDelKey] = set()
@@ -1489,10 +1489,11 @@ def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict]) -> list
         for _, r in DB.query_usage(host=hid, project=pid, queue=EPHEMERAL_QUEUE, timeout_inst=iid):
             if r.get("s") is not None and r.get("n"):
                 settled_to_drop.add((round(float(r["s"])), str(r["n"]), str(r.get("root") or root), EPHEMERAL_QUEUE, DB.row_attempt_id(r)))
-    if settled_to_drop:
+    if settled_to_drop and not defer:
         DB.drop_usage_rows(hid, settled_to_drop)
+        settled_to_drop = set()
     jobs = [j for j in jobs if not (isinstance(j, dict) and j.get("timeout_settled"))]
-    return jobs
+    return jobs, settled_to_drop
 
 
 def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: float) -> None:
@@ -1535,6 +1536,7 @@ def sync_agent_state(
     usage: list[dict] | None = None,
     client_clock: int | None = None,
     instance_id: str | None = None,
+    defer_drop: bool = False,
     t: float | None = None,
 ) -> dict | None:
     """将 /api/agent/sync 收到的统一 worker 状态与临时实例生命周期元数据同步至 ephemeral/<hid>.json（#690 C4 / #739）。
@@ -1564,29 +1566,42 @@ def sync_agent_state(
             raise EphemeralError(409, "托管实例须由供给侧确认释卡")
         release_reason_raw = _clean_text(meta.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True) if meta.get("release_reason") else None
 
-        prev_running = [j for j in (rec.get("jobs") or []) if isinstance(j, dict) and j.get("status") == "running" and j.get("id")]
+        prev_running = [
+            j for j in list(rec.get("jobs") or []) + list(rec.get("unmatched_running") or [])
+            if isinstance(j, dict) and j.get("status") == "running" and j.get("id")
+        ]
         gpus, mem, cpu_count, cpu_pct, jobs = _agent_worker_status(hid, pid, rec, status, meta, offset, t)
         # 将本轮 worker 上报的终态 usage 摘要合入 rec["jobs"]，确保关闭后 ephemeral_ended[].done 仍完整保留最近跑完记录（#739）
         if usage:
             jobs = _merge_agent_usage(pid, rec, jobs, gpus, usage, meta, offset)
-        if closing and prev_running:
+        unmatched_running: list[dict] = []
+        if prev_running:
             present = {(j.get("id"), DB.row_attempt_id(j)) for j in jobs if isinstance(j, dict)}
             present_ids = {j.get("id") for j in jobs if isinstance(j, dict) and j.get("status") in ("done", "failed", "unknown")}
+            seen_u: set[tuple[str, str | None]] = set()
             for pj in prev_running:
                 paid = DB.row_attempt_id(pj)
-                if paid:
-                    if (pj["id"], paid) not in present:
+                uk = (str(pj["id"]), paid)
+                if uk in seen_u:
+                    continue
+                missing = ((pj["id"], paid) not in present) if paid else (
+                    pj["id"] not in present_ids and not any(j.get("id") == pj["id"] and j.get("status") == "running" for j in jobs)
+                )
+                if missing:
+                    seen_u.add(uk)
+                    if closing:
                         jobs.append(dict(pj))
-                elif pj["id"] not in present_ids and not any(j.get("id") == pj["id"] and j.get("status") == "running" for j in jobs):
-                    jobs.append(dict(pj))
+                    else:
+                        unmatched_running.append(dict(pj))
         storage, accel, cu_rate, artifact_dir = _agent_resources(rec, meta, gpus)
         data_root, worker_home, local_dir, py_bin = _agent_runtime_paths(hid, rec, meta)
         timing = _AgentTiming(rec, meta, closing, offset, t)
 
         # 超时转 down 后同实例恢复同步（或直接发 closing=True 正常收尾）：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
         # 防止真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
+        drop_usage_keys: set[DB._UsageDelKey] = set()
         if timing.old_state == "down" and (not closing or released_raw is not False or pending):
-            jobs = _undo_agent_timeout(hid, pid, rec, jobs)
+            jobs, drop_usage_keys = _undo_agent_timeout(hid, pid, rec, jobs, defer=defer_drop)
 
         state = "online"
         down_at = None
@@ -1658,6 +1673,7 @@ def sync_agent_state(
             "local_dir": local_dir,
             "python": py_bin,
             "jobs": jobs,
+            "unmatched_running": unmatched_running[-20:],
         })
         save_json(_file(hid), rec)
         _log_agent_sync(hid, pid, rec, timing, t)
@@ -1667,6 +1683,7 @@ def sync_agent_state(
             "closing": closing,
             "releasing": pending,
             "wake": timing.wake,
+            "drop_usage_keys": drop_usage_keys,
         }
 
 
@@ -3812,7 +3829,7 @@ _COLAB_RATE_RE = re.compile(
     re.IGNORECASE,
 )
 _COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"\bactive\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,.])", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,.])", re.IGNORECASE)
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,

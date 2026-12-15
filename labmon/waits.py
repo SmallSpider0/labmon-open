@@ -683,13 +683,19 @@ def _job_state_core(
             cands = [c for c in cands if c[1] or not c[4] or c[4] not in def_aids]
         max_ts = max(c[0] for c in cands)
         tied = [c for c in cands if c[0] == max_ts]
-        # 同时间戳处理：不同尝试含 unknown 或矛盾终态时保持待定，避免依赖输入顺序
+        # 同时间戳处理：存在 ≥2 个不同 attempt_id 含 unknown 或矛盾终态时保守返回 unknown 且不暴露任一单方 job/row（防 JobWatch 错绑）
         tied_unk = [c for c in tied if not c[1]]
         tied_def = [c for c in tied if c[1]]
-        if tied_unk and (not tied_def or len({c[4] for c in tied if c[4]}) > 1 or not any(c[4] for c in tied)):
+        tied_aids = {c[4] for c in tied if c[4]}
+        if tied_unk and (not tied_def or len(tied_aids) > 1 or not tied_aids):
+            if len(tied_aids) > 1:
+                pick = sorted(tied_unk, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
+                return {
+                    "st": "unknown", "host": pick[5], "t1": pick[6], "eta": None,
+                    "job": None, "lane": None, "row": None, "blocked_why": None, "returned": False,
+                }
             win = sorted(tied_unk, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
-        elif len({c[3] for c in tied_def}) > 1 and len({c[4] for c in tied_def if c[4]}) > 1:
-            # 同时间戳且不同尝试给出矛盾终态（done vs failed），无法确定先后则保守待定，不暴露任一尝试身份供绑定
+        elif len({c[3] for c in tied_def}) > 1 and len(tied_aids) > 1:
             pick = sorted(tied_def, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
             return {
                 "st": "unknown", "host": pick[5], "t1": pick[6], "eta": None,
@@ -1099,7 +1105,9 @@ def _overlay_ephemeral(
                 if cur and cur["st"] == "pending":
                     if k not in unk_map or unk_map[k] > unk_t:
                         continue
-                    if unk_map[k] == unk_t and (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
+                    if unk_map[k] == unk_t:
+                        if cur.get("attempt_id") != aid:
+                            cur.pop("attempt_id", None)
                         continue
                 elif cur and cur["st"] in ("done", "failed"):
                     if aid and cur.get("attempt_id") == aid:
@@ -1127,8 +1135,16 @@ def _overlay_ephemeral(
                     cur_t1_f = float(cast(float, cur["t1"]))
                     if cur_t1_f > t1_f:
                         continue
-                    if cur_t1_f == t1_f and (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
-                        continue
+                    if cur_t1_f == t1_f:
+                        if cur["st"] != jst and cur.get("attempt_id") != aid:
+                            jobs_out[k] = {
+                                "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
+                                "t1": None, "eta": None, "held": None, "st_t": None, "from_snap": True,
+                            }
+                            unk_map[k] = t1_f
+                            continue
+                        if (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
+                            continue
                 jobs_out[k] = {
                     "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
@@ -1392,7 +1408,14 @@ class JobWatch:
             has_live = any(j.get("status") in _PENDING and _attempt_matches(j, bound_aid) for j in js)
             if not has_live:
                 need_projs.add(k[0])
-        rows: list[_UsageRow] = DB.query_usage(projects=need_projs, since_t=util.now() - USAGE_KEEP_S) if need_projs else []
+        raw_rows: list[_UsageRow] = DB.query_usage(projects=need_projs, since_t=util.now() - USAGE_KEEP_S) if need_projs else []
+        rows: list[_UsageRow] = []
+        for rh, rr in raw_rows:
+            if skews and rh not in eph_ids and rh in skews:
+                nt = _to_board_ts(rr.get("t"), rh, skews, eph_ids)
+                rows.append((rh, dict(rr, t=nt) if nt is not None else rr))
+            else:
+                rows.append((rh, rr))
         for k in self.keys:
             if k in self.final:
                 continue

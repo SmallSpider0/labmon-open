@@ -459,7 +459,7 @@ class DepsMixin:
                         continue
                 elif prev_t > t:                      # 晚到的、结束更早的旧行不盖
                     continue
-                elif prev_t == t and prev_st != st:
+                elif prev_t == t and (prev_st != st or (prev_aid != aid and st == "unknown")):
                     last[k] = ("unknown", t)
                     aids.pop(k, None)
                     continue

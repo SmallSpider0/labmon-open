@@ -26,7 +26,8 @@ _MESSAGES = {
 
 
 _HTTP_CODE_RE = re.compile(
-    r"(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|code|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
+    r"\b(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
+    r"|\bcode\s*[:=#]\s*(400|410|412|429|502|503|504)\b"
     r"|\b(400|410|412|429|502|503|504)\s+(?:bad request|gone|precondition|too many|bad gateway|service unavailable|gateway timeout)\b"
     r"|^\s*(400|410|412|429|502|503|504)\s*$"
 )
@@ -48,7 +49,7 @@ def classify_error(detail: str, *, command: str = "") -> str:
     s = detail.lower()
     m = _HTTP_CODE_RE.search(s)
     if m:
-        return _map_http_code(m[1] or m[2] or m[3], command)
+        return _map_http_code(m[1] or m[2] or m[3] or m[4], command)
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
         return "reclaimed"
@@ -83,27 +84,41 @@ def parse_proxy(output: str) -> dict[str, str]:
     return result
 
 
-def _system_proxy() -> dict[str, str]:
+def _system_proxy(*, deadline: float | None = None) -> dict[str, str]:
     global _proxy_cache
     if sys.platform != "darwin":
         return {}
-    with _proxy_lock:
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return _proxy_cache[1]
+        acquired = _proxy_lock.acquire(timeout=left)
+    else:
+        acquired = _proxy_lock.acquire()
+    if not acquired:
+        return _proxy_cache[1]
+    try:
         now = time.monotonic()
         if now >= _proxy_cache[0]:
+            sc_to = 2.0 if deadline is None else min(2.0, deadline - now)
+            if sc_to <= 0:
+                return _proxy_cache[1]
             try:
-                output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=2, text=True,
+                output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=sc_to, text=True,
                                                  stderr=subprocess.DEVNULL, env={})
                 proxy = parse_proxy(output)
             except (OSError, subprocess.SubprocessError):
                 proxy = {}
             _proxy_cache = (now + PROXY_TTL, proxy)
         return _proxy_cache[1]
+    finally:
+        _proxy_lock.release()
 
 
-def process_env(env: dict[str, str] | None = None) -> dict[str, str]:
+def process_env(env: dict[str, str] | None = None, *, deadline: float | None = None) -> dict[str, str]:
     base = os.environ if env is None else env
     result = {k: v for k, v in base.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
-    for key, val in _system_proxy().items():
+    for key, val in _system_proxy(deadline=deadline).items():
         if key.lower() not in result:
             result.setdefault(key, val)
     result.setdefault("PYTHONIOENCODING", "utf-8")
@@ -175,9 +190,13 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
 
 
 def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None, *,
-              env: dict[str, str] | None = None) -> tuple[int, str, str]:
+              env: dict[str, str] | None = None, deadline: float | None = None) -> tuple[int, str, str]:
+    penv = process_env(env, deadline=deadline)
+    eff_to = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+    if eff_to <= 0:
+        return -1, "", "timeout"
     proc = subprocess.run(list(argv), input=stdin_text, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=max(0.05, timeout), env=process_env(env))
+                          errors="replace", timeout=eff_to, env=penv)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -199,7 +218,7 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
     sub = _subcommand(argv)
     rc, out, err = _call(
         argv,
-        lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env),
+        lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env, deadline=deadline),
         probe=sub in ("usage", "listremotes", "about"),
         deadline=deadline,
     )

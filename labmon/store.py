@@ -2270,31 +2270,32 @@ def keep_hostlog(
 _UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
 
 
-def _fold_usage_batch(rows: list[JsonRow]) -> list[JsonRow]:
-    """批内按尝试身份（或旧 4 元键）预折叠：同批内 unknown -> done/failed 合并为最终一条，避免重复插入与累计翻倍。"""
-    folded: list[JsonRow] = []
+def _fold_usage_params_batch(
+    batch: Sequence[tuple[tuple, JsonRow]],
+) -> list[tuple[tuple, JsonRow]]:
+    """在事务入口统一折叠批内同尝试/同键记录（供 keep_usage 与 migrate_usage 共享）：同批内 unknown -> done/failed 折叠为最终一条，避免重复记账。"""
+    folded: list[tuple[tuple, JsonRow]] = []
     pos: dict[tuple, int] = {}
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
+    for item in batch:
+        params, r = item
         aid = row_attempt_id(r)
         if aid:
-            k: tuple = ("aid", str(r.get("n") or ""), str(r.get("root") or ""), str(r.get("queue") or ""), aid)
+            k: tuple = ("aid", params[0], params[3], params[5], params[6], aid)
         else:
-            k = ("raw", r.get("s"), str(r.get("n") or ""), str(r.get("root") or ""), str(r.get("queue") or ""))
+            k = ("raw", params[0], params[1], params[3], params[5], params[6])
         idx = pos.get(k)
         if idx is None:
             pos[k] = len(folded)
-            folded.append(r)
+            folded.append(item)
             continue
-        prev = folded[idx]
+        prev_params, prev = folded[idx]
         prev_st, cur_st = prev.get("st"), r.get("st")
         if prev_st == "unknown" and cur_st in ("done", "failed"):
-            folded[idx] = r
+            folded[idx] = item
         elif prev_st in ("done", "failed") and cur_st == "unknown":
             continue
-        elif aid and prev_st == cur_st and (_num_ts(r.get("t")) or 0.0) > (_num_ts(prev.get("t")) or 0.0):
-            folded[idx] = r
+        elif aid and prev_st == cur_st and float(params[2]) > float(prev_params[2]):
+            folded[idx] = item
     return folded
 
 
@@ -2306,8 +2307,9 @@ def _insert_usage_rows_in_tx(
 ) -> tuple[int, int]:
     """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。
     保持 Schema v4：
-    - 带 attempt_id 的行先按 (host, n, root, queue, attempt_id) 查同尝试已有记录：若已有且为 unknown 则原地受控升级为 done/failed（严禁逆向降级），否则忽略（防起点漂移插重复行）；
-    - 不同 attempt_id 若撞到旧唯一键 (host, s, n, root, queue)，对列 s 做极小确定性偏移避让，保证两条不同尝试均可靠落盘。"""
+    - 事务入口先按尝试身份/旧键折叠同批记录，消除空库同批 unknown -> done 重复记账；
+    - 带 attempt_id 的行先按 (host, n, root, queue, attempt_id) 查同尝试已有记录：若已有且为 unknown 则原地受控升级，否则忽略；
+    - 不同 attempt_id 或带身份/无身份混写撞到旧唯一键 (host, s, n, root, queue) 时，无上限步进 +1e-6 避让，确保全部不同尝试及混写两种顺序 100% 对称落盘。"""
     inserted = 0
     updated = 0
     deltas: _TotalsDeltas = {}
@@ -2343,7 +2345,21 @@ def _insert_usage_rows_in_tx(
             _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
         return True
 
-    for params, row in batch:
+    def _free_s(host: str, base_s: float, n_val: str, root_val: str, queue_val: str) -> float:
+        used_s = {
+            float(r[0]) for r in conn.execute(
+                "SELECT s FROM usage WHERE host = ? AND n = ? AND root = ? AND queue = ?",
+                (host, n_val, root_val, queue_val),
+            ).fetchall()
+        }
+        step = 1
+        while True:
+            cand_s = base_s + step * 1e-6
+            if cand_s not in used_s:
+                return cand_s
+            step += 1
+
+    for params, row in _fold_usage_params_batch(batch):
         skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
         aid = row_attempt_id(row)
         if aid:
@@ -2364,9 +2380,7 @@ def _insert_usage_rows_in_tx(
                 _upgrade_existing(same_aid, params, row, skip_pruned)
                 continue
         cur_params = params
-        for step in range(65 if aid else 1):
-            if step > 0:
-                cur_params = (params[0], float(params[1]) + step * 1e-6, *params[2:])
+        while True:
             if has_settled:
                 cur = conn.execute(_USAGE_INSERT_SETTLED, (*cur_params, 2 if skip_pruned else 1))
             else:
@@ -2376,14 +2390,26 @@ def _insert_usage_rows_in_tx(
                 if not skip_pruned:
                     _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
                 break
-            if not aid:
-                existing = conn.execute(
-                    f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
-                    (params[0], params[1], params[3], params[5], params[6]),
-                ).fetchone()
-                if existing is not None:
-                    _upgrade_existing(existing, params, row, skip_pruned)
-                break
+            if aid:
+                new_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                cur_params = (params[0], new_s, *params[2:])
+                continue
+            existing = conn.execute(
+                f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
+                (params[0], params[1], params[3], params[5], params[6]),
+            ).fetchone()
+            if existing is not None:
+                try:
+                    ex_row = json.loads(existing[2])
+                except ValueError:
+                    ex_row = None
+                if isinstance(ex_row, dict) and row_attempt_id(ex_row):
+                    # 无身份行撞到带 attempt_id 行：先将带身份行原位微偏到空位，再插入无身份行，保持两种写入顺序对称落盘 2 条
+                    moved_s = _free_s(params[0], float(params[1]), params[3], params[5], params[6])
+                    conn.execute("UPDATE usage SET s = ? WHERE id = ?", (moved_s, existing[0]))
+                    continue
+                _upgrade_existing(existing, params, row, skip_pruned)
+            break
     if removed:
         _apply_project_totals_deltas(conn, removed, sign=-1)
         _recalibrate_project_totals_since(conn, removed)
@@ -2408,8 +2434,7 @@ def keep_usage(
         return 0
     migrate_usage()
     cutoff = None if keep_s is None else (t - keep_s)
-    folded_rows = _fold_usage_batch(rows)
-    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue"), row_attempt_id(r)), r, _num_ts(r.get("t"))) for r in folded_rows]
+    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue"), row_attempt_id(r)), r, _num_ts(r.get("t"))) for r in rows if isinstance(r, dict)]
     path = db_path()
     _ensure_db(path)
     with _db_lock(path):
@@ -2468,19 +2493,23 @@ def _delete_usage_keys_in_tx(
         ).fetchall()
         matched = []
         for row in cands:
-            if round(float(row[1])) != int(s_i):
-                continue
-            if has_aid_filter:
+            if has_aid_filter and want_aid:
                 try:
                     parsed = json.loads(row[3])
                 except ValueError:
                     parsed = None
-                row_aid = row_attempt_id(parsed) if isinstance(parsed, dict) else None
-                if want_aid:
-                    if row_aid != want_aid:
-                        continue
-                elif row_aid is not None:
+                if not (isinstance(parsed, dict) and row_attempt_id(parsed) == want_aid):
                     continue
+            else:
+                if round(float(row[1])) != int(s_i):
+                    continue
+                if has_aid_filter:
+                    try:
+                        parsed = json.loads(row[3])
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict) and row_attempt_id(parsed) is not None:
+                        continue
             matched.append(row)
         if matched:
             ids = [row[0] for row in matched]

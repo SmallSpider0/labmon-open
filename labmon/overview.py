@@ -1321,7 +1321,8 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
 def _voided(hosts: list[dict], t: float) -> list[dict]:
     """停下重排的任务（作废、被挤掉（对方或同卡让出显存的任务回卡）、跟着成组的同伴停下）给 labmon wait 的消息（近一天的）；job 是 [项目, 任务]，labmon wait --job 按它认等的任务被作废。"""
     how = {"squeeze": "被挤掉", "gang": "跟着成组的同伴停下"}
-    return [{"key": f"void:{e['id']}:{v['name']}:{v['t']}", "projects": [v["project"]] if v.get("project") else None, "job": [v.get("project"), v["name"]],
+    return [{"key": f"void:{e['id']}:{v.get('project') or ''}:{v['name']}:{v['t']}" + (f":{v['attempt_id']}" if v.get("attempt_id") else ""),
+             "projects": [v["project"]] if v.get("project") else None, "job": [v.get("project"), v["name"]],
              **({"attempt_id": v["attempt_id"]} if v.get("attempt_id") else {}),
              "msg": f"{e['label']} 上的 {v['name']} " + how.get(v.get("how"), "作废") + f"：{v['why']}，"
              + ("已重新排队" if v.get("kind") != "slot" else "单元已停下，要重新申请")}

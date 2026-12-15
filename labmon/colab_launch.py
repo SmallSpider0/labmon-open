@@ -629,7 +629,7 @@ def keepalive_cli(
 def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, server: str | None = None,
              host_id: str | None = None, instance_id: str | None = None,
              runner: CR.Runner | None = None) -> int:
-    """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板；若提供 host_id 与 instance_id 且停止成功，顺带确认清理释卡未确认记录。退出码：0 已停且同步/确认完成；2 参数不完整；3 colab stop、确认或同步没成。"""
+    """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板；若提供 host_id 与 instance_id，停止成功后给出核实确认清理命令。退出码：0 已停且同步完成；2 参数不完整；3 colab stop 或同步没成。"""
     if bool(host_id) != bool(instance_id):
         print("[labmon] --host-id 与 --instance-id 必须成对提供，用于按实例确认释卡。", file=sys.stderr)
         return 2

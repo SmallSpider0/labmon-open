@@ -1171,6 +1171,7 @@ class _AgentSync:
                 usage=self.usage,
                 client_clock=self.clock,
                 instance_id=instance_id,
+                defer_drop=bool(self.usage),
                 t=t,
             )
             if not eph_res or eph_res.get("stale_instance"):
@@ -1213,7 +1214,8 @@ class _AgentSync:
                             r2["mem_gb"] = round(float(mem_gb), 2)
                         enriched_usage.append(r2)
                     saved_usage = enriched_usage
-                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
+                    drop_keys = (eph_res or {}).get("drop_usage_keys") or None
+                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx, replace_keys=drop_keys)
                 else:
                     OV._keep_usage(sd, hid, self.usage, t, gpu_idx)
         return h, is_eph, eph_res, saved_usage
