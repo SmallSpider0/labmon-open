@@ -178,7 +178,7 @@ function render(how) {
   accLeave(r);
   standaloneLeave(r);
   clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
-  if (r.kind !== "pool") poolHistClear();
+  if (r.kind !== "pool") poolHistClear(true);
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -546,6 +546,8 @@ document.addEventListener("click", e => {
   if (phRng) return poolHistAct("range", phRng.dataset.pid, phRng.dataset.phRange);
   const phMet = e.target.closest?.("[data-ph-metric]");
   if (phMet) return poolHistAct("metric", phMet.dataset.pid, phMet.dataset.phMetric);
+  const phFoc = e.target.closest?.("[data-ph-focus]");
+  if (phFoc) return poolHistAct("focus", phFoc.dataset.pid, phFoc.dataset.phFocus);
   const phRetry = e.target.closest?.("[data-ph-retry]");
   if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
   // 仅拦截可点 div 标题行的 tbl: 折叠开关；<details data-pfold> 交浏览器原生 <summary> 与 toggle 监听器处理，绝不吞掉展开内容区内的 [data-go]/[data-drw]/按钮点击
