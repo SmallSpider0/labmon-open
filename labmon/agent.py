@@ -2004,12 +2004,16 @@ def auth_provider(headers: Message | Mapping[str, str], *, t: float | None = Non
 
 
 PROVIDER_REDELIVER_S = 30.0
+_PROVIDER_CANCELLED_MAX = 256
+_PROVIDER_SEEN_SAMPLES_MAX = 64
 
 
 class _ProviderChan:
     def __init__(self) -> None:
         self.cond = threading.Condition()
         self.outbox: dict[str, dict[str, Any]] = {}
+        self.cancelled: list[str] = []
+        self.cancelled_set: set[str] = set()
         self.inflight: dict[str, _PendingCmd] = {}
         self.rev: int = 0
         self.loaded: bool = False
@@ -2050,26 +2054,49 @@ def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
     if not isinstance(raw, dict):
         return
     ch.rev = int(raw.get("rev") or 0)
+    raw_canc = raw.get("cancelled")
+    if isinstance(raw_canc, list):
+        kept = [str(x).strip() for x in raw_canc if str(x or "").strip()][-_PROVIDER_CANCELLED_MAX:]
+        ch.cancelled = kept
+        ch.cancelled_set = set(kept)
     items = raw.get("items")
     if isinstance(items, dict):
         for oid, rec in items.items():
+            soid = str(oid)
+            if soid in ch.cancelled_set:
+                continue
             if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
                 clean = dict(rec)
                 clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
-                ch.outbox[str(oid)] = clean
+                ch.outbox[soid] = clean
 
 
-def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+def _provider_write_outbox_snapshot(
+    pool_id: str,
+    rev: int,
+    outbox: Mapping[str, Mapping[str, Any]],
+    cancelled: list[str],
+) -> None:
+    """先原子落盘快照再提交内存状态，确保磁盘写失败时内存零半完成残留（P1-R03）。"""
     _agent_dir().mkdir(parents=True, exist_ok=True)
     safe_items = {
         oid: {**rec, "payload": _sanitize_provider_payload(rec.get("payload"))}
-        for oid, rec in ch.outbox.items()
+        for oid, rec in outbox.items()
+    }
+    payload = {
+        "rev": int(rev),
+        "items": safe_items,
+        "cancelled": list(cancelled)[-_PROVIDER_CANCELLED_MAX:],
     }
     write_atomic(
         _provider_outbox_file(pool_id),
-        json.dumps({"rev": ch.rev, "items": safe_items}, ensure_ascii=False, separators=(",", ":")),
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         mode=0o600,
     )
+
+
+def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    _provider_write_outbox_snapshot(pool_id, ch.rev, ch.outbox, ch.cancelled)
 
 
 def _provider_chan(pool_id: str) -> _ProviderChan:
@@ -2105,7 +2132,7 @@ def clear_provider(pool_id: str) -> None:
 
 
 def provider_cancel_op(pool_id: str, op_id: str) -> bool:
-    """作废发件箱中尚未确认的旧指令（例如 stop 重试前作废旧 stop_op_id，杜绝并存重复 stop，P2-N02）。"""
+    """作废旧指令并写入有界撤销墓碑 cancelled_ops（阻止未领取旧 new 执行与延迟冲刷复活旧 stop，P0-R02/P2-R01）。"""
     pid, _ = _norm_provider_pool_id(pool_id)
     oid = str(op_id or "").strip()
     if not oid:
@@ -2113,14 +2140,26 @@ def provider_cancel_op(pool_id: str, op_id: str) -> bool:
     ch = _provider_chan(pid)
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
-        removed = ch.outbox.pop(oid, None) is not None
+        removed = oid in ch.outbox
+        already_cancelled = oid in ch.cancelled_set
+        if not removed and already_cancelled:
+            return False
+        next_outbox = {k: v for k, v in ch.outbox.items() if k != oid}
+        next_cancelled = list(ch.cancelled)
+        if not already_cancelled:
+            next_cancelled.append(oid)
+            next_cancelled = next_cancelled[-_PROVIDER_CANCELLED_MAX:]
+        next_rev = ch.rev + (1 if removed else 0)
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, next_cancelled)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
+        ch.cancelled = next_cancelled
+        ch.cancelled_set = set(next_cancelled)
         pc = ch.inflight.pop(oid, None)
         if pc is not None:
             pc.result = {"ok": False, "cancelled": True}
             pc.done.set()
         if removed:
-            ch.rev += 1
-            _provider_save_outbox_locked(ch, pid)
             ch.cond.notify_all()
     return removed
 
@@ -2134,7 +2173,7 @@ def provider_enqueue(
     control_gen: int | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令（明文令牌绝不落盘，按 op_id 幂等去重，P1-04/P1-N08）。"""
+    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令（明文令牌绝不落盘；先写盘后提交内存防半完成丢单；命中撤销墓碑直接忽略，P1-04/P1-R03/P1-N08/P2-R01）。"""
     LS.need("下发 Colab 供给侧操作指令")
     pid, _ = _norm_provider_pool_id(pool_id)
     op_s = str(op or "").strip()
@@ -2156,23 +2195,37 @@ def provider_enqueue(
     ch = _provider_chan(pid)
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
+        if oid in ch.cancelled_set:
+            return {"op_id": oid, "op": op_s, "cancelled": True}
         if oid in ch.outbox:
             return dict(ch.outbox[oid])
-        ch.rev += 1
-        ch.outbox[oid] = cmd
+        next_rev = ch.rev + 1
+        next_outbox = dict(ch.outbox)
+        next_outbox[oid] = cmd
+        # 先原子落盘成功，再更新内存 outbox 与 inflight（P1-R03）
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
         ch.inflight[oid] = _PendingCmd(oid, op_s, dict(safe_pl), now, threading.Event())
-        _provider_save_outbox_locked(ch, pid)
         ch.cond.notify_all()
     return dict(cmd)
 
 
 def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[dict[str, Any]]:
+    """待投递命令严格按 (control_gen ASC, created_at ASC, op_id ASC) 排序，保证因果顺序（stop 先于新 new、同批按代次升序，P0-R03/P1-R06）。"""
     due: list[dict[str, Any]] = []
-    for rec in ch.outbox.values():
+    for oid, rec in ch.outbox.items():
+        if oid in ch.cancelled_set:
+            continue
         deliv = rec.get("delivered_at")
         if deliv is None or (now - float(deliv)) >= redeliver_s:
             due.append(rec)
-    due.sort(key=lambda x: (float(x.get("created_at") or 0.0), str(x.get("op_id") or "")))
+    due.sort(key=lambda x: (
+        0 if x.get("control_gen") is not None else 1,
+        int(x.get("control_gen") or 0),
+        float(x.get("created_at") or 0.0),
+        str(x.get("op_id") or ""),
+    ))
     return due
 
 
@@ -2185,11 +2238,12 @@ def provider_poll(
     redeliver_s: float = PROVIDER_REDELIVER_S,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """供给侧出站 HTTPS 长轮询：先补刷事务化待发命令，再按切主冻结过滤并在响应瞬间内存按需物化短寿命令牌（P1-04/P1-N06/P1-N08）。"""
+    """供给侧出站 HTTPS 长轮询：先做切主冻结检查与补刷事务化发件箱/作废项，再按控制代次升序投递并在响应瞬间内存按需物化短寿命令牌（P0-R02/P0-R03/P1-R04/P1-N08）。"""
     LS.need("Colab 供给侧长轮询")
     pid, _ = _norm_provider_pool_id(pool_id)
     now0 = util.now() if t is None else float(t)
     from . import colabpool as CLP
+    frozen = CLP.is_pool_lease_frozen(pid, t=now0)
     CLP.flush_pool_side_effects(pid, t=now0)
 
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
@@ -2198,7 +2252,6 @@ def provider_poll(
     deadline = time.monotonic() + wait_s
     picked: list[dict[str, Any]] = []
     rev = 0
-    frozen = CLP.is_pool_lease_frozen(pid)
 
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
@@ -2212,18 +2265,22 @@ def provider_poll(
             if frozen:
                 due = [r for r in due if str(r.get("op") or "") not in ("new", "launch_worker")]
             if due:
+                next_outbox = dict(ch.outbox)
                 for rec in due:
-                    rec["delivered_at"] = round(cur_now, 3)
-                    rec["delivery_count"] = int(rec.get("delivery_count") or 0) + 1
+                    updated = dict(rec)
+                    updated["delivered_at"] = round(cur_now, 3)
+                    updated["delivery_count"] = int(updated.get("delivery_count") or 0) + 1
+                    next_outbox[str(updated["op_id"])] = updated
                     picked.append({
-                        "op_id": rec["op_id"],
-                        "op": rec["op"],
-                        "payload": dict(rec.get("payload") or {}),
-                        "created_at": rec.get("created_at"),
-                        "delivery_count": rec["delivery_count"],
-                        **({"control_gen": rec["control_gen"]} if rec.get("control_gen") is not None else {}),
+                        "op_id": updated["op_id"],
+                        "op": updated["op"],
+                        "payload": dict(updated.get("payload") or {}),
+                        "created_at": updated.get("created_at"),
+                        "delivery_count": updated["delivery_count"],
+                        **({"control_gen": updated["control_gen"]} if updated.get("control_gen") is not None else {}),
                     })
-                _provider_save_outbox_locked(ch, pid)
+                _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled)
+                ch.outbox = next_outbox
                 rev = ch.rev
                 break
             rem = deadline - time.monotonic()
@@ -2273,10 +2330,11 @@ def provider_ack(
     matched = False
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
-        removed_out = ch.outbox.pop(op_id, None)
-        if removed_out is not None:
+        if op_id in ch.outbox:
+            next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
+            _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled)
+            ch.outbox = next_outbox
             matched = True
-            _provider_save_outbox_locked(ch, pid)
         pc = ch.inflight.pop(op_id, None)
         if pc is not None:
             matched = True
@@ -2336,14 +2394,33 @@ def provider_record_heartbeat(
     gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
     prev = load_json(_provider_state_file(pid), None)
     prev_seq = int(prev.get("snapshot_seq") or 0) if isinstance(prev, dict) else 0
-    snap_seq = prev_seq + 1 if sessions_ok else prev_seq
+    prev_seen_raw = prev.get("seen_samples") if isinstance(prev, dict) else None
+    seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
+    raw_sid = str(body.get("sample_id") or "").strip()[:80]
+    sample_key = f"{provider_id}:{raw_sid}" if raw_sid else ""
+    duplicate_sample = bool(sessions_ok and sample_key and sample_key in seen_samples)
+    if sessions_ok and not duplicate_sample:
+        snap_seq = prev_seq + 1
+        if sample_key:
+            seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
+    else:
+        snap_seq = prev_seq
+    raw_obs = body.get("observed_at")
+    try:
+        obs_at = float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else now
+    except (TypeError, ValueError):
+        obs_at = now
     eff_sessions = sessions if sessions_ok else (list(prev.get("sessions") or []) if isinstance(prev, dict) else [])
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
         "last_seen": round(now, 3),
-        "observed_at": round(now, 3),
+        "observed_at": round(obs_at, 3),
         "snapshot_seq": snap_seq,
+        "sample_id": raw_sid or None,
+        "sample_key": sample_key or None,
+        "duplicate_sample": duplicate_sample,
+        "seen_samples": seen_samples,
         "version": str(body.get("version") or "")[:40] or None,
         "os": str(body.get("os") or "")[:40] or None,
         "host_label": str(body.get("host_label") or "")[:80] or None,
@@ -2376,6 +2453,8 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
             "last_seen": None,
             "observed_at": None,
             "snapshot_seq": 0,
+            "sample_id": None,
+            "sample_key": None,
             "reconciled": False,
             "control_gen": 0,
             "drive_available": False,
@@ -2395,6 +2474,8 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
         "last_seen": last_seen,
         "observed_at": raw.get("observed_at", last_seen),
         "snapshot_seq": int(raw.get("snapshot_seq") or 0),
+        "sample_id": raw.get("sample_id"),
+        "sample_key": raw.get("sample_key"),
         "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
         "version": raw.get("version"),
         "os": raw.get("os"),

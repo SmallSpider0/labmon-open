@@ -18,6 +18,7 @@ import os
 import platform as PYPLAT
 import plistlib
 import re
+import secrets
 import signal
 import socket
 import ssl
@@ -70,7 +71,10 @@ _SESSION_LINE_RE = re.compile(
     r"(?:\s*\|\s*Status:\s*(?P<status>[^|\n]+?))?\s*$",
     re.M,
 )
-_NO_SESSIONS_RE = re.compile(r"no active sessions|session.+not found|no sessions found", re.I)
+_NO_SESSIONS_RE = re.compile(
+    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found)?|no sessions found)(?:\b.*)?$",
+    re.I,
+)
 
 
 def _host_log(msg: str) -> None:
@@ -98,46 +102,54 @@ _SESSION_ERR_RE = re.compile(
 
 
 def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, Any]], str | None]:
-    """严格解析 `colab sessions`（兼容 0.8.0 无会话提示与 ? 孤儿会话；严禁把错误混排、rc!=0 伴错或无确认提示的空输出当有效快照，P0-03/盲区1）。"""
+    """严格解析 `colab sessions`（仅对未匹配会话行的残余行做错误检测，防误杀 `[job-500]`；拒绝无提示空输出/配置文件缺失/错误混排，P0-03/P2-R03）。"""
     clean = CC.strip_update_notice(output)
-    if _SESSION_ERR_RE.search(clean):
-        return [], clean[:240]
     non_empty_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
-    if rc != 0:
-        if non_empty_lines and all(_NO_SESSIONS_RE.search(ln) for ln in non_empty_lines):
-            return [], None
-        return [], clean[:240] or f"colab sessions 退出码 {rc}"
     if not non_empty_lines:
-        # rc == 0 但完全空输出（无明确无会话提示）不可作为确认无会话依据
-        return [], "colab sessions 返回空输出（缺少无会话确认提示）"
-    if all(_NO_SESSIONS_RE.search(ln) for ln in non_empty_lines):
-        return [], None
+        return [], (clean[:240] or f"colab sessions 退出码 {rc}") if rc != 0 else "colab sessions 返回空输出（缺少无会话确认提示）"
+
     sessions: list[dict[str, Any]] = []
+    residual: list[str] = []
     for ln in non_empty_lines:
         m = _SESSION_LINE_RE.match(ln)
-        if not m:
-            if _NO_SESSIONS_RE.search(ln):
-                continue
+        if m:
+            name = m.group("name").strip()
+            hw = m.group("hw").strip()
+            accel = "CPU" if hw.upper() in ("NONE", "CPU", "") else hw
+            shape = (m.group("shape") or "").strip()
+            high_mem = bool(re.search(r"high[_ -]?ram|high[_ -]?mem", shape, re.I))
+            variant = (m.group("variant") or "").strip()
+            status = (m.group("status") or "ACTIVE").strip()
+            sessions.append({
+                "name": name,
+                "endpoint": m.group("endpoint").strip(),
+                "accel": accel,
+                "high_mem": high_mem,
+                "variant": variant,
+                "status": status,
+                "managed": CLP.is_managed_session_name(name),
+                "orphan": name == "?",
+            })
+        else:
+            residual.append(ln)
+
+    # 仅扫描未匹配会话行的残余文本，避免合法会话名含 500/401 等数字被误判为 HTTP 错误（P2-R03）
+    for ln in residual:
+        if _SESSION_ERR_RE.search(ln):
+            return [], ln[:240]
+        if not _NO_SESSIONS_RE.match(ln):
             return [], f"无法解析 colab sessions 输出行：{ln[:160]}"
-        name = m.group("name").strip()
-        hw = m.group("hw").strip()
-        accel = "CPU" if hw.upper() in ("NONE", "CPU", "") else hw
-        shape = (m.group("shape") or "").strip()
-        high_mem = bool(re.search(r"high[_ -]?ram|high[_ -]?mem", shape, re.I))
-        variant = (m.group("variant") or "").strip()
-        status = (m.group("status") or "ACTIVE").strip()
-        sessions.append({
-            "name": name,
-            "endpoint": m.group("endpoint").strip(),
-            "accel": accel,
-            "high_mem": high_mem,
-            "variant": variant,
-            "status": status,
-            "managed": CLP.is_managed_session_name(name),
-            "orphan": name == "?",
-        })
+
+    if rc != 0:
+        # rc != 0 仅在完全是明确无会话提示且无错误行时按空列表放行（兼容 colab 0.8.0）
+        if not sessions and residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+            return [], None
+        return [], clean[:240] or f"colab sessions 退出码 {rc}"
+
     if sessions:
         return sessions, None
+    if residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+        return [], None
     return [], f"无法解析 colab sessions 输出：{clean[:200]}"
 
 
@@ -503,10 +515,19 @@ class BoardTransport:
         except (OSError, urllib.error.URLError) as exc:
             return 0, {"error": str(exc)}
 
-    def request(self, method: str, path: str, body: Mapping[str, Any] | None = None, *, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
-        """向当前主入口发请求；按剩余入口均分总 timeout 预算，任一入口失败即推进 _idx 保证必然切流（P2-06/盲区2）。"""
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+        min_hop_timeout: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """向当前主入口发请求：短请求按剩余入口均分预算；长轮询保证单跳至少 min_hop_timeout 不被砍半误超时（P1-R05/P2-06）。"""
         n = len(self.urls)
-        budget = max(1.0, float(timeout))
+        min_hop = float(min_hop_timeout) if min_hop_timeout is not None else 0.0
+        budget = max(1.0, float(timeout), min_hop * n if min_hop > 0 else 0.0)
         deadline = self._mono() + budget
         last_code = 0
         last_body: dict[str, Any] = {"error": "无可用看板入口"}
@@ -517,7 +538,10 @@ class BoardTransport:
                 break
             idx = (start_idx + step) % n
             left = n - step
-            hop_to = max(0.5, min(budget, rem / left)) if rem > 0 else 0.5
+            if min_hop > 0:
+                hop_to = max(min_hop, rem / left) if rem > 0 else min_hop
+            else:
+                hop_to = max(0.5, min(budget, rem / left)) if rem > 0 else 0.5
             code, data = self._http_once(idx, self.urls[idx], method, path, body, hop_to)
             last_code, last_body = code, data
             if code == 200:
@@ -581,6 +605,13 @@ class ColabHostDaemon:
         self._pending_usage: dict[str, Any] | None = None
         self._pending_drive_summary: dict[str, Any] | None = None
         self._fail_streak = 0
+        self._sample_seq = 0
+        self._sample_run = secrets.token_hex(4)
+
+    def _next_sample_meta(self) -> tuple[str, float]:
+        """为每一次实际 `list_colab_sessions` 采样生成稳定唯一的 (sample_id, observed_at)，杜绝多入口重投重复计数（P0-R01）。"""
+        self._sample_seq += 1
+        return f"s-{self._sample_run}-{self._sample_seq}", round(self.clock(), 3)
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
 
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
@@ -665,11 +696,16 @@ class ColabHostDaemon:
         sessions_ok: bool = True,
         sessions_error: str | None = None,
         include_usage: bool = False,
+        sample_id: str | None = None,
+        observed_at: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         eff_ok = sessions_ok
         eff_err = sessions_error
+        eff_sid = sample_id
+        eff_obs = observed_at
         if sessions is None:
             raw_s, ls_err, _kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            eff_sid, eff_obs = self._next_sample_meta()
             if ls_err is not None:
                 eff_ok = False
                 eff_err = ls_err
@@ -678,6 +714,10 @@ class ColabHostDaemon:
                 eff_ok = True
                 sessions = self._enrich_sessions(raw_s)
         else:
+            if eff_sid is None or eff_obs is None:
+                auto_sid, auto_obs = self._next_sample_meta()
+                eff_sid = eff_sid or auto_sid
+                eff_obs = auto_obs if eff_obs is None else eff_obs
             sessions = self._enrich_sessions(sessions)
         usage, drive_sum = self._collect_usage_and_drive(force=include_usage)
         body: dict[str, Any] = {
@@ -690,6 +730,8 @@ class ColabHostDaemon:
             "inflight_ops": [k for k, _ in self.state.inflight_items()],
             "sessions_ok": eff_ok,
             "sessions_ambiguous": _has_ambiguous_sessions(sessions),
+            "sample_id": eff_sid,
+            "observed_at": eff_obs,
             "sessions": sessions,
         }
         if eff_err:
@@ -759,6 +801,9 @@ class ColabHostDaemon:
                 log_p = str(rec.get("log") or f"{LE.LAUNCH_DIR}/{hid or sname}.log")
                 alive_remote = False
                 online_remote = False
+                probe_err: str | None = None
+                probe_reclaimed = False
+                chk: dict[str, Any] = {}
                 if sname in by_name:
                     try:
                         chk = CR.exec_remote(
@@ -768,8 +813,12 @@ class ColabHostDaemon:
                         )
                         alive_remote = bool(chk.get("alive") or chk.get("online"))
                         online_remote = bool(chk.get("online"))
-                    except CR.ProbeError:
-                        alive_remote = False
+                    except CR.ProbeError as exc:
+                        # P1-R07：重启对账复用保活三态判定，网络/代理瞬断标 probe_error（不确定态），绝不误报 lost 停卡
+                        if exc.kind == "reclaimed":
+                            probe_reclaimed = True
+                        else:
+                            probe_err = str(exc)
                 if alive_remote:
                     eff_pid = int(chk.get("pid") or rpid or 0)
                     if eff_pid > 0:
@@ -779,14 +828,23 @@ class ColabHostDaemon:
                         "online": online_remote, "session_name": sname, "host_id": hid, "instance_id": iid,
                         "pid": eff_pid,
                     }
+                    self._deliver_ack(op_id, ack_body, record_completed=True)
+                elif probe_err is not None:
+                    ack_body = {
+                        "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
+                        "status": "probe_error", "error_kind": "probe_error",
+                        "session_name": sname, "host_id": hid, "instance_id": iid,
+                        "error": f"供给侧重启对账探测瞬断（保持 launching 待复核）：{probe_err[:160]}",
+                    }
+                    self._deliver_ack(op_id, ack_body, record_completed=False)
                 else:
                     ack_body = {
                         "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
                         "session_name": sname, "host_id": hid, "instance_id": iid,
-                        "error_kind": "reclaimed" if (sname not in by_name and not has_amb) else "lost",
+                        "error_kind": "reclaimed" if (probe_reclaimed or (sname not in by_name and not has_amb)) else "lost",
                         "error": f"供给侧重启对账确认会话 {sname} 的远端统一 Agent 未在运行",
                     }
-                self._deliver_ack(op_id, ack_body, record_completed=True)
+                    self._deliver_ack(op_id, ack_body, record_completed=True)
                 reconciled_ops.append(ack_body)
             elif op == "stop":
                 if sname not in by_name and not has_amb:
@@ -1025,11 +1083,14 @@ class ColabHostDaemon:
             ack = {"op_id": op_id, "op": "ping", "ok": True, "version": HOST_VERSION}
         elif op == "sessions":
             sessions, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            sid, obs_at = self._next_sample_meta()
             enriched = self._enrich_sessions(sessions) if err is None else []
             ack = {
                 "op_id": op_id, "op": "sessions", "ok": err is None,
                 "sessions": enriched,
                 "sessions_ambiguous": _has_ambiguous_sessions(enriched),
+                "sample_id": sid,
+                "observed_at": obs_at,
                 **({"task_id": payload.get("task_id")} if payload.get("task_id") else {}),
                 **({"attempt_op_id": payload.get("attempt_op_id")} if payload.get("attempt_op_id") else {}),
                 **({"error": err, "error_kind": kind} if err else {}),
@@ -1129,7 +1190,8 @@ class ColabHostDaemon:
                 return []
         self._flush_pending_acks()
         path = f"/api/colab/provider/poll?timeout={self.poll_timeout_s:g}"
-        code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0)
+        min_hop = self.poll_timeout_s + 10.0
+        code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0, min_hop_timeout=min_hop)
         if code != 200:
             self._fail_streak += 1
             _host_log(f"长轮询失败（code={code} streak={self._fail_streak}）：{str(data.get('error') or '')[:120]}")
@@ -1169,19 +1231,14 @@ class ColabHostDaemon:
                     self._fail_streak = 0
                     last_hb = self.clock()
                 self.poll_once()
-                if self._fail_streak > 0:
-                    if once:
-                        return 0
-                    self._backoff_sleep_on_failure()
-                    continue
                 now = self.clock()
+                # P1-R05：长轮询失败退避期间仍按周期执行保活与独立心跳，防止长轮询故障饿死心跳导致 Provider 被误判离线
                 self.keepalive_due_sessions()
                 if (now - last_hb) >= DEFAULT_HEARTBEAT_S:
                     hb_code, _ = self.send_heartbeat()
                     if hb_code == 200:
-                        self._fail_streak = 0
                         last_hb = now
-                    else:
+                    elif self._fail_streak == 0:
                         self._fail_streak += 1
                 if once:
                     return 0

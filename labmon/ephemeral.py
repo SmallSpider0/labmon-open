@@ -1189,6 +1189,14 @@ def register_agent(
             materialized_job=materialized_job,
         )
 
+        # P1-R02：仅同实例且同项目/同 Colab 池/同物化任务才保留旧 synced_once，避免复用 host_id/跨池新任务误采旧上线态
+        same_binding = (
+            same_inst
+            and isinstance(old, dict)
+            and str(old.get("project") or "") == pid
+            and (old.get("colab_pool") or None) == bind.get("colab_pool")
+            and (old.get("materialized_job") or None) == bind.get("materialized_job")
+        )
         rec = {
             "host_id": hid,
             "project": pid,
@@ -1202,7 +1210,7 @@ def register_agent(
             "python": py_bin,
             "ttl_s": ttl_s,
             "state": "online",
-            "synced_once": bool(cast(dict, old).get("synced_once")) if same_inst else False,
+            "synced_once": bool(cast(dict, old).get("synced_once")) if same_binding else False,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
