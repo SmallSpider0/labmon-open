@@ -978,22 +978,27 @@ function homeKpiLeaseRow(h, selfView) {
       : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
     return {h, soon, autoOn: false, badge, blk: ""};
   }
-  const {sk, autoOn, blk, op, opErr} = renewAlertMeta(h);
+  const {sk, autoOn, autoQuiet, expired, needKa, blk, tryFail, sessFail, op, opErr} = renewAlertMeta(h);
   const stage = typeof r?.stage === "string" && r.stage ? r.stage : "";
   const badge = opErr ? {cls: "b-bad", label: "续租停下"}
     : op?.active ? {cls: "b-warn", label: op.auto_mode ? "自动续租中" : "续租中"}
+    : needKa ? {cls: "b-warn", label: "worker 待恢复"}
     : sk ? {cls: "b-warn", label: "本期不续"}
     : r?.state === "held" || stage === "held" ? {cls: "b-warn", label: "待恢复放行"}
+    : tryFail ? {cls: "b-bad", label: "自动续租失败"}
+    : expired ? {cls: "b-bad", label: "已过期"}
     : stage === "renewing" ? {cls: "b-warn", label: "自动续租中"}
     : stage === "grace_stop" ? {cls: "b-warn", label: "优雅停等待中"}
     : stage === "draining" ? {cls: "b-warn", label: "排空中"}
-    : r?.state === "ready" || stage === "ready" ? {cls: "b-ok", label: autoOn ? "待自动续租" : "可续租"}
+    : r?.state === "ready" || stage === "ready" ? {cls: "b-ok", label: autoQuiet ? "待自动续租" : "可续租"}
     : stage === "deadline" ? {cls: "b-mute", label: "软截止控流"}
     : r ? {cls: "b-mute", label: "已预备续租"}
-    : autoOn ? {cls: "b-ok", label: "自动续租"}
+    : autoQuiet ? {cls: "b-ok", label: "自动续租"}
+    : autoOn ? {cls: "b-warn", label: "自动续租受阻"}
     : h.platform_kind === "other" ? {cls: soon ? "b-warn" : "b-mute", label: "外租需续租"}
     : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
-  return {h, soon, autoOn, badge, blk};
+  const note = tryFail?.fatal ? tryFail.msg : (blk || tryFail?.msg || sessFail || "");
+  return {h, soon, autoOn: autoQuiet, badge, blk: note};
 }
 
 // 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）

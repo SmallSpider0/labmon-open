@@ -82,19 +82,34 @@ function fleetLeaseAlert(x) {
     if (h?.pool_id || x.pool_id) return null;
     return soon ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租` : null;
   }
-  const {sk, autoOn, blk, op, opErr} = renewAlertMeta(h, x);
+  const {sk, autoOn, autoQuiet, expired, needKa, blk, tryFail, sessFail, op, opErr} = renewAlertMeta(h, x);
+  const duePart = x.lease_end ? `${leaseText(x)}（${ts(x.lease_end)} 到期），` : "";
   if (h?.renew?.state === "held") {
     return `${fName(x)}：续租后保持暂停放行（${h.renew.why || "存在无法自愈的本地文件风险"}），请核查后到主机页点击「恢复放行」`;
   }
   if (opErr) {
     return `${fName(x)}：${op?.kind === "ka" ? "续租恢复" : "续租"}操作出错停下（${opErr}），请检查平台状态后处理`;
   }
-  if (autoOn && blk) {
-    const duePart = x.lease_end ? `${leaseText(x)}（${ts(x.lease_end)} 到期），` : "";
+  if (tryFail?.fatal) {
+    return `${fName(x)}：${duePart}${tryFail.msg}，需在平台手动续租`;
+  }
+  if (blk) {
     return `${fName(x)}：${duePart}${blk}`;
   }
-  if (autoOn) return null;
+  if (tryFail) {
+    return `${fName(x)}：${duePart}${tryFail.msg}，需在平台手动续租`;
+  }
+  if (needKa && soon) {
+    return `${fName(x)}：${duePart}新作业已运行但远端待恢复，请先继续恢复`;
+  }
+  if (sessFail && soon) {
+    return `${fName(x)}：${duePart}暂无法自动续租（${sessFail}）`;
+  }
+  if (autoQuiet) return null;
   if (soon) {
+    if (autoOn && expired) {
+      return `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），已过期且自动续租不再触发，需在平台核查并续租`;
+    }
     return sk
       ? `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），已设「本期不续」，需手动续租`
       : `${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`;
