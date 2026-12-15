@@ -2577,8 +2577,14 @@ def _clean_restricted_fields(nh: dict, own_set: set, *, admin: bool) -> None:
             ov = op_view(str(nh.get("op_kind") or ""), admin=False)
             if has_op:
                 nh["op_kind"], nh["op_label"] = ov["kind"], ov["label"]
-            if is_renew_hl:
-                nh["health"] = {**hl, "why": ov["label"]}
+            if isinstance(hl, dict) and hl.get("state") == "renew":
+                nh["health"] = {
+                    **{k: v for k, v in hl.items() if k not in ("grace", "allow_recover", "last_ok")},
+                    "why": ov["label"],
+                }
+        cur_hl = nh.get("health")
+        if isinstance(cur_hl, dict) and any(k in cur_hl for k in ("grace", "allow_recover", "last_ok")):
+            nh["health"] = {k: v for k, v in cur_hl.items() if k not in ("grace", "allow_recover", "last_ok")}
 
 
 def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set, own_all_names: set,

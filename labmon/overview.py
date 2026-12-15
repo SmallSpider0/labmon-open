@@ -1948,6 +1948,9 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
     st = load_json(sd / "health.json", {})
     out, evs = [], []
     busy = FO.busy_ops()
+    cur_op: dict | None = None
+    renew_st: dict | None = None
+    grace_loaded = False
     fcfg = fleet_cfg
     if fcfg is None and (fleet_ids is None or bool(fleet_ids)):
         try:
@@ -1983,6 +1986,14 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if e.get("error") and bop:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
             e["health"] = {"state": "renew", "fails": 0, "since": None, "why": f"正在{FO.OP_NAMES.get(bop['kind'], bop['kind'])}"}
             continue
+        grace: dict | None = None
+        if e.get("error") and not bop and not e.get("lan_off"):
+            if not grace_loaded:
+                cur_op = FO.op()
+                renew_st = R.state()
+                grace_loaded = True
+            grace = FO.host_op_grace(e["id"], fid=fid, now=t, last_ok=hs.get("last_ok"),
+                                     cur_op=cur_op, renew_st=renew_st)
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
@@ -1991,10 +2002,16 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         is_scm_managed = is_scm_managed_host(c, fleet_servers=fleet_servers)
         eff_days = c.get("lease_days") if c.get("lease_days") is not None else (fleet_lease_days if in_fleet and is_scm_managed else None)
         is_priv = is_personal_host(c)
+        had_down = bool(hs.get("down"))
         if e.get("lan_off"):
             pass
         elif e.get("error"):
-            if step == "down":
+            if grace is not None:
+                # 平台操作刚收尾或中途已动过作业的短交接窗：不落新的 hs["down"]、不误报普通掉线推送，
+                # 但保留 link_step 真实 fails/since 与 allow_recover 标志；操作前原本已掉线且本次中断时保留既有故障态不掩盖
+                if not had_down or grace.get("phase") == "handoff":
+                    e["op_kind"], e["op_label"] = grace["kind"], grace["label"]
+            elif step == "down":
                 ecaps = host_caps({**{k: v for k, v in e.items() if k != "caps"}, **c, "platform_kind": pk}) if c else caps_of_entry(e)
                 end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
                 lease_exp = bool(end and t >= end - 3600)
@@ -2009,6 +2026,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                 if not fault and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         else:
+            hs["last_ok"] = round(t, 3)
             if step == "up":
                 msg = f"{label} 恢复连接：离线 {round((t - hs['since']) / 60)} 分钟"
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
@@ -2021,9 +2039,19 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
             if ev:
                 evs.append({"host": e["id"], **ev})
                 clear_relaunch(e["id"])
-        e["health"] = {"state": "lan", "fails": 0, "since": None, "why": None} if e.get("lan_off") else \
-            {"state": "down" if hs["down"] else "suspect" if hs["fails"] else "ok", "fails": hs["fails"],
-             "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
+        last_ok_val = hs.get("last_ok")
+        if e.get("lan_off"):
+            e["health"] = {"state": "lan", "fails": 0, "since": None, "why": None}
+        elif grace is not None and (not had_down or grace.get("phase") == "handoff"):
+            e["health"] = {
+                "state": "renew", "fails": hs["fails"], "since": hs.get("since"),
+                "why": grace["why"], "grace": True, "allow_recover": bool(grace.get("allow_recover")),
+            }
+        else:
+            e["health"] = {"state": "down" if hs["down"] else "suspect" if hs["fails"] else "ok", "fails": hs["fails"],
+                           "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
+        if last_ok_val is not None:
+            e["health"]["last_ok"] = last_ok_val
         end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
         if end:
             e["lease_end"] = end
@@ -2047,7 +2075,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
 
 
 TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
-HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects")
+HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok")
 RELAUNCH_GAP = 600
 
 

@@ -45,7 +45,7 @@ class InputTest(SmallTest):
     def test_find_old(self):
         client = mock.Mock()
         slot = {"job": "demo", "pool": "pool"}
-        job = {"taskName": "demo", "poolName": "pool"}
+        job = {"taskName": "demo", "poolName": "pool", "runningCount": 0}
         recent = dict(job, id="a", createTime="2026-02-01")
         unknown = [dict(job, id="b", createTime="未知"), dict(job, id="c")]
         client.jobs.return_value = [*unknown, recent, dict(job, id="d", createTime="2026-01-01")]
@@ -127,7 +127,7 @@ class IsolatedInputTest(MediumTest):
 
     def test_new_job_needs_id(self):
         client = mock.Mock()
-        client.jobs.side_effect = [[], [{"taskName": "demo", "poolName": "p", "runningCount": 1}]]
+        client.jobs.side_effect = [[], [], [{"taskName": "demo", "poolName": "p", "runningCount": 1}]]
         with self.assertRaisesRegex(platform.PlatformError, "id"):
             fleetops.submit_job(mock.Mock(), client, "demo", {}, "demo", "p", 0, 0)
 

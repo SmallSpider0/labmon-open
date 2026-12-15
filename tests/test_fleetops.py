@@ -1303,10 +1303,10 @@ class FleetOpsTest(_FleetPlatform, MediumTest):
                                               "job": self.plat.jobs[0]["id"], "ka": True})
         kinds = [e["kind"] for e in records()[::-1] if e["kind"] in ("op_start", "fleet_off", "fleet_boot", "op_done")]
         self.assertEqual(kinds[-4:], ["op_start", "fleet_off", "fleet_boot", "op_done"])
-        # 停到提交之间：先按原作业 ID 查一次 roles 确认终态，再查一次提交前基线名单，没有等 20 秒一轮
+        # 停到提交之间：先按原作业 ID 查一次 roles 确认终态，再查提交前基线名单（首次空列表触发无 poolName 回退确认），没有等 20 秒一轮
         calls = [c[0] for c in self.plat.calls[n:]]
         i, j = calls.index("/workManage/stop"), calls.index("/submitWork/addWorkTask")
-        self.assertEqual(calls[i + 1:j], ["/workManage/getWorkTaskInfo/j1", "/workManage/list"])
+        self.assertEqual(calls[i + 1:j], ["/workManage/getWorkTaskInfo/j1", "/workManage/list", "/workManage/list"])
 
     def test_swap_refuses(self):
         op = self.renew(["a"], Remote(states={"a": ("job", "demo_eval 评测")}), kind="swap", person="DD")

@@ -1099,15 +1099,18 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["idle_since"] = None
         st.pop("idle_cards", None)
         if link_step(cast("LinkState", st), False, t) == "down":
-            boots = load_json(state_file("boot.json"), {})
-            boot_rec = boots.get(s["id"]) if isinstance(boots, dict) else None
-            end = lease_end(st, cfg, boot_rec=boot_rec)
-            why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
-            st["down"] = why
-            msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
-            _event("fleet_down", s["id"], msg, t, s["holder"])
-            if not FO.host_fault(s["id"]):
-                out.append(msg)
+            from .config import fleet_host_id
+            last_ok = (st.get("sample") or {}).get("t") if isinstance(st.get("sample"), dict) else None
+            if FO.host_op_grace(s["id"], fid=fleet_host_id(s), now=t, last_ok=last_ok) is None:
+                boots = load_json(state_file("boot.json"), {})
+                boot_rec = boots.get(s["id"]) if isinstance(boots, dict) else None
+                end = lease_end(st, cfg, boot_rec=boot_rec)
+                why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
+                st["down"] = why
+                msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
+                _event("fleet_down", s["id"], msg, t, s["holder"])
+                if not FO.host_fault(s["id"]):
+                    out.append(msg)
     else:
         FO.clear_host_fault(s["id"])
         if link_step(cast("LinkState", st), True, t) == "up":
@@ -1154,7 +1157,7 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         elif g.get("last_yield") and st.get("guard_logged") != g["last_yield"]["t"]:
             st["guard_logged"] = g["last_yield"]["t"]
             _event("guard_yield", s["id"], f"{label} 卡 {g['last_yield']['gpus']} 上有了 {_brief_work(a, True) or '别的 GPU 进程'}，{g.get('by') or '看板'}在对应卡开的保活已让出", t, s["holder"])
-        st["sample"] = {**a, "t": round(t)}
+        st["sample"] = {**a, "t": round(t, 3)}
     _guard_track(s, st, cfg, t, a, prev)
     if a is not None or st.get("down"):              # 连不上但还没判掉线的那次不计，免得网络抖一下就记成掉线
         _hour(st, s, a, t, borrower(s, cfg) if borrowed(s) else None)

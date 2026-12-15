@@ -35,6 +35,7 @@ import math
 import os
 import random
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -147,6 +148,8 @@ RECOVER_RETRY_DELAYS_S = (120, 300, 600)                # 提交前瞬态错误�
 SYNC_UNLISTED_DETAIL_LIMIT = 20                         # 单次核对最多只读补查未登记作业详情条数（防极端情况连刷，#1100）
 RECOVER_WAIT_POOL_DELAYS_S = (120, 180, 300, 300, 300, 600)  # 公用池满卡只读候补间隔：2/3/5/5/5/10m（#1096）
 RECOVER_WAIT_POOL_MAX_S = 1800   # 公用池满卡候补最长等待时长（30 分钟，#1096）
+OP_GRACE_S = 240                 # 平台操作刚收尾或中途已发停/提请求后的交接宽限窗（4 分钟，覆盖容器重启与首次采集交接，#1150）
+_OP_GRACE_KINDS = frozenset({"renew", "recover", "swap", "move", "open", "grab"})
 _WAKE_HOOK: Callable[[], None] | None = None
 
 
@@ -183,6 +186,10 @@ _ROLE_ACTIVE_CODES = frozenset({"0", "1", "6"})
 _ROLE_FAIL_CODES = frozenset({"3"})
 _ROLE_TERMINAL_CODES = frozenset({"2", "4", "5"})
 _ROLE_ALL_TERMINAL_CODES = _ROLE_TERMINAL_CODES | _ROLE_FAIL_CODES
+_STOPPED_STATUS = _ROLE_ALL_TERMINAL_CODES | _FAILED_STATUS | frozenset({
+    "stopped", "stop", "finished", "finish", "succeeded", "success", "done", "completed",
+    "canceled", "cancelled", "paused", "已停止", "已结束", "停止", "已完成", "已取消", "暂停",
+})
 _FAIL_DETAIL_KEYS = ("errorMsg", "failReason", "errMsg", "reason", "remark", "message", "msg", "statusMsg")
 SESS: dict = {"cli": None, "at": None, "user": None, "tried": False, "gen": 0, "manual_out_dir": None}   # 当前平台会话、世代与手动退出标记（绑定 state_dir 防测试串味）；读写都在 LOCK 里
 
@@ -274,17 +281,29 @@ def _live(st: dict) -> bool:
 
 
 def op(*, _recover_grab: bool = True) -> dict:
-    """当前（或上一次）操作的进度。做到一半看板服务重启了、或线程没了，就标成停在那一步。"""
+    """当前（或上一次）操作的进度。做到一半看板服务重启了、或线程没了，就标成停在那一步。
+    备用节点（not LS.primary()）严禁修改持久化 op.json 或写事件，只返回只读派生状态。"""
     st = load_json(F.state_file("op.json"), {})
     if st.get("active") and not _live(st):
         why, cut = "看板服务中途重启（或操作线程出错退出），操作停在这一步；平台与服务器此刻的状态要到平台上看", []
+        if not LS.primary():
+            ro = dict(st)
+            ro["steps"] = [
+                ({**x, "state": "err", "note": why} if isinstance(x, dict) and x.get("state") == "run" else x)
+                for x in (st.get("steps") or [])
+            ]
+            ro.update(active=False, error=why, ended=_opt_ts(st.get("updated")) or _opt_ts(st.get("t0")) or round(board_now(), 3))
+            return ro
+
         def f(d: dict[str, Any]) -> dict[str, Any]:
             if d.get("active") and not _live(d):
                 for x in d.get("steps") or []:
                     if x["state"] == "run":
                         x.update(state="err", note=why)
                         cut.append(x["name"])
-                d.update(active=False, error=why)
+                # 使用最近已知动作时刻作为宽限起点，区分动作发生与发现崩溃时间，避免旧崩溃获新宽限
+                act_t = _opt_ts(d.get("updated")) or _opt_ts(d.get("t0")) or round(board_now(), 3)
+                d.update(active=False, error=why, ended=act_t, recovered_at=round(board_now()))
                 cut.append(None)
             return d
         st = F.edit_state("op.json", f)
@@ -298,13 +317,14 @@ def op(*, _recover_grab: bool = True) -> dict:
     return st
 
 
-def op_view(kind: str, *, admin: bool = True) -> dict[str, str]:
-    """在途平台操作状态的唯一展示/脱敏口径（#562）：
-    - 管理员保留完整操作类型与文案（如 renew → 续租中、swap → 换人中、off → 关机中、recover → 自动拉起中）；
+def op_view(kind: str, *, admin: bool = True, label_override: str | None = None) -> dict[str, str]:
+    """在途平台操作与交接状态的唯一展示/脱敏口径（#562/#1150）：
+    - 管理员保留完整操作类型与文案（有显式交接标签 label_override 时沿用，如“续租交接中”）；
     - 普通用户仅保留通用状态（renew → 续租中，其余平台操作统一脱敏为 maint / 维护中），不泄露他人隐私或管理调度细节。"""
     k = str(kind or "").strip()
     if admin:
-        return {"kind": k, "label": f"{OP_NAMES.get(k, k)}中" if k else "平台操作中"}
+        lbl = str(label_override or "").strip() or (f"{OP_NAMES.get(k, k)}中" if k else "平台操作中")
+        return {"kind": k, "label": lbl}
     if k == "renew":
         return {"kind": "renew", "label": "续租中"}
     return {"kind": "maint", "label": "维护中"}
@@ -312,17 +332,187 @@ def op_view(kind: str, *, admin: bool = True) -> dict[str, str]:
 
 def busy_ops() -> dict[str, dict[str, str]]:
     """正在做平台操作的服务器（含自用主机）：{id: {"kind": 操作, "label": "<操作名>中"}}，没在做就空（op() 已把线程没了的标成停下）。
+    批量操作中已单独完成并落盘 done_at 的主机立即退出忙态、转入单机独立交接宽限期，不被同批其他主机长等待遮蔽（#1150）。
     探测与保活守护（跳过它）、借用（不借）、掉线判定（工作台与项目采集共用，连不上是预期的）、自动预备续租（不预备）都问这一个。"""
     o = op()
     if not o.get("active"):
         return {}
+    raw_done_at = o.get("done_at")
+    done_at: dict[str, Any] = raw_done_at if isinstance(raw_done_at, dict) else {}
     info = op_view(str(o.get("kind") or ""), admin=True)
-    return {str(i): dict(info) for i in o.get("ids") or [] if i}
+    return {str(i): dict(info) for i in o.get("ids") or [] if i and str(i) not in done_at}
 
 
 def busy() -> dict[str, str]:
     """正在做平台操作的服务器（含自用主机）：{id: 操作}；基于 busy_ops() 唯一实现。"""
     return {sid: info["kind"] for sid, info in busy_ops().items()}
+
+
+def _opt_ts(v: object) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        return float(v)
+    return None
+
+
+def _archive_op_grace(old_op: dict[str, Any] | None, *, now: float | None = None) -> None:
+    """在 dismiss() 清空或 start() 覆写 op.json 前，将仍在宽限期内的单机交接宽限持久化到 op_grace.json，
+    避免收起结果或启动平台同步/他机操作提前清除当前主机的 240s 交接保护（#1150）。"""
+    if not isinstance(old_op, dict) or str(old_op.get("kind") or "").strip() not in _OP_GRACE_KINDS:
+        return
+    if old_op.get("active"):
+        return
+    ts = board_now() if now is None else float(now)
+    raw_srv = old_op.get("servers")
+    srv_map: dict[str, Any] = raw_srv if isinstance(raw_srv, dict) else {}
+    raw_done = old_op.get("done_at")
+    done_map: dict[str, Any] = raw_done if isinstance(raw_done, dict) else {}
+    cands = list(dict.fromkeys([
+        *(str(i) for i in (old_op.get("ids") or []) if i),
+        *(str(i) for i in (old_op.get("extra_ids") or []) if i),
+        *(str(k) for k in done_map if k),
+        *(str(k) for k in srv_map if k),
+    ]))
+    saved: dict[str, dict[str, Any]] = {}
+    for cid in cands:
+        g = host_op_grace(cid, now=ts, last_ok=None, cur_op=old_op, renew_st={}, allow_archived=False)
+        if g is not None:
+            saved[cid] = g
+    if not saved:
+        return
+
+    def upd(st: dict[str, Any]) -> None:
+        for k in list(st.keys()):
+            v = st.get(k)
+            if not isinstance(v, dict) or ts >= float(_opt_ts(v.get("until")) or 0):
+                st.pop(k, None)
+        st.update(saved)
+
+    F.edit_state("op_grace.json", upd)
+
+
+def _clear_op_grace(sid: str) -> None:
+    """清除单台主机的已归档交接宽限（如提交前退避 no_handoff 收尾时防止旧宽限穿透）。"""
+    key = str(sid or "").strip()
+    if not key or not F.state_file("op_grace.json").exists():
+        return
+    F.edit_state("op_grace.json", lambda st: st.pop(key, None))
+
+
+def host_op_grace(hid: str, *, fid: str | None = None, now: float | None = None,
+                  last_ok: float | None = None, cur_op: dict | None = None,
+                  renew_st: dict | None = None, allow_archived: bool = True) -> dict[str, Any] | None:
+    """主机是否处于平台操作交接宽限期（唯一实现，overview / fleet / collect / fleetops 共用，#1150）：
+    - 仅覆盖预期会停机/换容器/拉起的操作（_OP_GRACE_KINDS，排除纯 ka/sync/off/borrow）；
+    - 批量操作按单机完成时间戳（done_at[sid]）独立计算，避免后续其他主机失败以整批 ended 覆盖已完成单机；
+    - op.json 被收起（dismiss）或被下一操作覆写后，经 op_grace.json 延续未到期宽限（no_handoff 提交前退避除外）；
+    - 允许采集起点略早于本轮内刚结束的操作（-60s <= now - end_t < OP_GRACE_S）；
+    - 若主机已在交接点之后成功采集过一次（last_ok > since），宽限立即提前失效，绝不掩盖恢复后的真掉线；
+    - 区分两类子态：
+      1) handoff（操作正常收尾或单机已完成或 renew.json["done"] 刚落盘等待首次采集）：allow_recover=False；
+      2) interrupted（操作中途失败但已发停机/提交请求）：仅在已发停机且确认未发出提交（not submit_sent and not up）
+         时置 allow_recover=True，允许 auto_recover 照常按门槛兜底保卡，同时抑制重复误导性掉线推送。"""
+    ts = board_now() if now is None else float(now)
+    cands = [x for x in dict.fromkeys((str(hid or "").strip(), str(fid or "").strip())) if x]
+    if not cands:
+        return None
+    lok = _opt_ts(last_ok)
+
+    o = op() if cur_op is None else cur_op
+    skip_archived = False
+    if isinstance(o, dict):
+        is_active = bool(o.get("active"))
+        kind = str(o.get("kind") or "").strip()
+        ids = [str(i) for i in (o.get("ids") or []) if i]
+        extra_ids = [str(i) for i in (o.get("extra_ids") or []) if i]
+        raw_srv = o.get("servers")
+        srv_map: dict[str, Any] = raw_srv if isinstance(raw_srv, dict) else {}
+        raw_done_at = o.get("done_at")
+        done_at_map: dict[str, Any] = raw_done_at if isinstance(raw_done_at, dict) else {}
+        known_ids = list(dict.fromkeys([*ids, *extra_ids, *(str(k) for k in done_at_map if k)]))
+        matched = next((c for c in cands if c in known_ids), None)
+        if kind in _OP_GRACE_KINDS and matched is not None:
+            srv_flags = srv_map.get(matched)
+            flags = srv_flags if isinstance(srv_flags, dict) else {}
+            per_host_done = _opt_ts(done_at_map.get(matched))
+            if flags.get("no_handoff"):
+                skip_archived = True
+            # 提交前退避/候补（no_handoff=True）未实际动平台，绝不施加 240s 交接宽限以免拖长约定退避重试（#1150）
+            else:
+                # 批量进行中或已结束后，已单独完成的主机均仅按其自身完成时刻计 handoff，不被后续主机长等待或失败覆写
+                if per_host_done is not None or (not is_active and flags.get("ka") and not o.get("error")):
+                    end_t = per_host_done or _opt_ts(o.get("ended")) or _opt_ts(o.get("done"))
+                    if end_t is not None and -60 <= ts - end_t < OP_GRACE_S and not (lok is not None and lok > end_t):
+                        op_name = OP_NAMES.get(kind, kind)
+                        return {
+                            "kind": kind,
+                            "label": f"{op_name}交接中",
+                            "why": f"{op_name}刚完成，等待主机恢复连接",
+                            "since": end_t,
+                            "until": end_t + OP_GRACE_S,
+                            "phase": "handoff",
+                            "allow_recover": False,
+                        }
+                elif not is_active:
+                    end_t = _opt_ts(o.get("ended")) or _opt_ts(o.get("done"))
+                    if end_t is not None and -60 <= ts - end_t < OP_GRACE_S and not (lok is not None and lok > end_t):
+                        op_name = OP_NAMES.get(kind, kind)
+                        if not o.get("error"):
+                            return {
+                                "kind": kind,
+                                "label": f"{op_name}交接中",
+                                "why": f"{op_name}刚完成，等待主机恢复连接",
+                                "since": end_t,
+                                "until": end_t + OP_GRACE_S,
+                                "phase": "handoff",
+                                "allow_recover": False,
+                            }
+                        if any(flags.get(k) for k in ("stop_sent", "stopped", "submit_sent", "up")):
+                            allow_rec = bool((flags.get("stop_sent") or flags.get("stopped"))
+                                             and not flags.get("submit_sent") and not flags.get("up"))
+                            why = (f"{op_name}中断交接中，等待恢复或自动拉起" if allow_rec
+                                   else f"{op_name}中断交接中，等待确认新作业状态")
+                            return {
+                                "kind": kind,
+                                "label": f"{op_name}交接中",
+                                "why": why,
+                                "since": end_t,
+                                "until": end_t + OP_GRACE_S,
+                                "phase": "interrupted",
+                                "allow_recover": allow_rec,
+                            }
+
+    if allow_archived and not skip_archived:
+        archived = load_json(F.state_file("op_grace.json"), {})
+        if isinstance(archived, dict):
+            for c in cands:
+                g = archived.get(c)
+                if not isinstance(g, dict):
+                    continue
+                g_since = _opt_ts(g.get("since"))
+                g_until = _opt_ts(g.get("until"))
+                if (g_since is not None and g_until is not None
+                        and -60 <= ts - g_since < OP_GRACE_S and ts < g_until
+                        and not (lok is not None and lok > g_since)):
+                    return dict(g)
+
+    rst = R.state() if renew_st is None else renew_st
+    done_map = (rst.get("done") or {}) if isinstance(rst, dict) else {}
+    for cid in cands:
+        rec = done_map.get(cid)
+        if not isinstance(rec, dict):
+            continue
+        done_t = _opt_ts(rec.get("t"))
+        if done_t is not None and -60 <= ts - done_t < OP_GRACE_S and not (lok is not None and lok > done_t):
+            return {
+                "kind": "renew",
+                "label": "续租交接中",
+                "why": "续租刚完成，等待主机首次采集",
+                "since": done_t,
+                "until": done_t + OP_GRACE_S,
+                "phase": "handoff",
+                "allow_recover": False,
+            }
+    return None
 
 
 def _created(j: dict) -> str:
@@ -1020,7 +1210,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
     # 在同一次 op.json 读改写中检查互斥、登记待启动线程。保存成功后才交给线程执行。
     reserved: threading.Thread | None = None
 
-    def init(st: dict[str, Any]) -> tuple[threading.Thread, dict[str, Any]]:
+    def init(st: dict[str, Any]) -> tuple[threading.Thread, dict[str, Any], dict[str, Any] | None]:
         nonlocal reserved
         if st.get("active") and _live(st):
             raise TransientBusyError("正在操作，等它做完")
@@ -1041,18 +1231,21 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         reserved = threading.Thread(target=fn, args=(cfg, cli), kwargs=kw, name=f"fleet-{kind}", daemon=True)
         with LOCK:
             _STARTING.add(reserved)
+        prev_op = dict(st) if st and not st.get("active") else None
         st.clear()
         st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
                   person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
                   auto_mode=kw.get("auto_mode"), task_id=kw.get("task_id"),
                   servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
-        return reserved, st
+        return reserved, st, prev_op
 
     try:
         with _platform_slot() if needs_plat else nullcontext(True) as claimed:
             if not claimed:
                 raise TransientBusyError("正在自动续登平台，请稍候重试")
-            th, record = F.edit_state("op.json", init)
+            th, record, prev_op = F.edit_state("op.json", init)
+        if prev_op:
+            _archive_op_grace(prev_op)
         try:
             _op_event("op_start", record, "")
             th.start()
@@ -1066,9 +1259,19 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
 
 
 def dismiss() -> None:
-    """收起上一次操作的结果；线程已经没了的（op() 会先标成停下）也能收。"""
+    """收起上一次操作的结果；线程已经没了的（op() 会先标成停下）也能收，同时保留未到期的单机交接宽限。"""
     op()
-    F.edit_state("op.json", lambda st: st.clear() if not st.get("active") else None)
+    prev_box: list[dict[str, Any]] = []
+
+    def _clear(st: dict[str, Any]) -> None:
+        if not st.get("active"):
+            if st:
+                prev_box.append(dict(st))
+            st.clear()
+
+    F.edit_state("op.json", _clear)
+    if prev_box:
+        _archive_op_grace(prev_box[0])
 
 
 class _Run:
@@ -1085,8 +1288,10 @@ class _Run:
 
     def mark(self, s: str, note: str | None = None, **flags: object) -> None:
         def f(st: dict[str, Any]) -> None:
-            if self.i < len(st["steps"]):
-                st["steps"][self.i].update(state=s, note=note)
+            steps = st.get("steps")
+            if isinstance(steps, list) and self.i < len(steps):
+                steps[self.i].update(state=s, note=note)
+            st["updated"] = round(board_now(), 3)
             st.update(flags)
         F.edit_state("op.json", f)
 
@@ -1100,13 +1305,15 @@ class _Run:
         if isinstance(x, P.AuthError) and self.cli is not None:
             logout(f"平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), expect_cli=self.cli)
         self.mark("err", str(x))
-        st = F.edit_state("op.json", lambda st: st.update(active=False, error=str(x), server=server) or st)
+        now_f = round(board_now(), 3)
+        st = F.edit_state("op.json", lambda st: st.update(active=False, error=str(x), server=server, ended=now_f, updated=now_f) or st)
         steps = st.get("steps") or []
         _op_event("op_fail", st, f"停在「{steps[self.i]['name'] if self.i < len(steps) else '?'}」：{x}{f'。{server}' if server else ''}")
 
     def done(self, note: str | None = None) -> None:
         self.mark("ok", note)
-        _op_event("op_done", F.edit_state("op.json", lambda st: st.update(active=False, done=round(time.time())) or st), f"完成{f'：{note}' if note else ''}")
+        now_f = round(board_now(), 3)
+        _op_event("op_done", F.edit_state("op.json", lambda st: st.update(active=False, done=round(now_f), ended=now_f, updated=now_f) or st), f"完成{f'：{note}' if note else ''}")
 
 
 def login(r: _Run, cli: P.Client | None, cfg: dict, password: Callable[[str], str] = P.password,
@@ -1131,15 +1338,22 @@ def _running(j: dict) -> bool:
     return int(j.get("runningCount") or 0) >= 1
 
 
-def _raw_status(d: dict) -> str:
-    """提取作业行或角色对象的原始状态值（兼容整数 0，避免把 0 当 falsy 跳过）。"""
+def _all_raw_statuses(d: dict) -> list[str]:
+    """提取作业行或角色对象上所有非空状态字段（同时核对 status 与 taskStatus，防冲突字段被首个字段遮蔽，#1150）。"""
+    out: list[str] = []
     for k in ("status", "taskStatus"):
         v = d.get(k)
         if v is not None and not isinstance(v, bool):
             s = str(v).strip()
             if s:
-                return s
-    return ""
+                out.append(s)
+    return out
+
+
+def _raw_status(d: dict) -> str:
+    """提取作业行或角色对象的原始状态值（兼容整数 0，避免把 0 当 falsy 跳过）。"""
+    vals = _all_raw_statuses(d)
+    return vals[0] if vals else ""
 
 
 def _job_active(j: dict) -> bool:
@@ -1152,7 +1366,49 @@ def _job_active(j: dict) -> bool:
                 return True
         except (TypeError, ValueError):
             pass
-    return _raw_status(j).lower() in _ACTIVE_STATUS
+    return any(s.lower() in _ACTIVE_STATUS for s in _all_raw_statuses(j))
+
+
+def _has_unknown_status(row: dict) -> bool:
+    """列表行是否带有既非活跃也非已知终态的未知/冲突状态字段（_job_evidence、find_old、_old_job 与 _check_recover_slot 共用，#1150）。"""
+    return any(st.lower() not in _STOPPED_STATUS and st.lower() not in _ACTIVE_STATUS for st in _all_raw_statuses(row))
+
+
+def _row_status_ambiguous(row: dict) -> bool:
+    """非活跃列表行若未具备明确终态证据（含未知/冲突状态、仅有非 runningCount 计数、或完全缺失状态与计数字段），
+    统一视为状态不明，绝不凭空当作已停（_job_evidence、_lookup_job、find_old、_old_job 与 _check_recover_slot 唯一共用，#1150）。"""
+    return (not _job_active(row)) and (not _row_confirmed_stopped(row))
+
+
+def _row_confirmed_stopped(row: dict) -> bool:
+    """严格判断列表行是否具备明确非活跃终态证据（stop_job 与 run_grab_reconcile 唯一共用，#1150）：
+    - 任一活跃迹象（_job_active，含 status/taskStatus 任一字段活跃）直接返回 False；
+    - 存在非空 status/taskStatus 时要求全部非空状态值均在已知终态集合 _STOPPED_STATUS 内，拒绝未知或冲突状态伪造停机；
+    - 缺失状态字段时（SCM /workManage/list 正常行），要求存在合法整数 runningCount == 0 且已提供的活跃计数键均为 0，
+      仅有 waitingCount=0 或缺 runningCount 绝不判停。"""
+    if _job_active(row):
+        return False
+    sts = [s.lower() for s in _all_raw_statuses(row)]
+    if sts:
+        return all(st in _STOPPED_STATUS for st in sts)
+    rc = row.get("runningCount")
+    if rc is None or isinstance(rc, bool):
+        return False
+    try:
+        if int(rc) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    for k in _ACTIVE_COUNT_KEYS:
+        v = row.get(k)
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            if int(v) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 SYNC_GRACE_S = 300               # 平台核对时刻允许早于 link_step 首次连不上时刻这么多秒（作业刚停用户就点核对、看板随后首次探失败）
@@ -1405,10 +1661,10 @@ def _roles_state(roles: list[dict] | None) -> tuple[Literal["active", "terminal"
         return "unknown", False
     if any(_job_active(r) for r in role_rows):
         return "active", False
-    statuses = [_raw_status(r).lower() for r in role_rows]
-    if all(st in _ROLE_ALL_TERMINAL_CODES for st in statuses):
+    all_sts = [[s.lower() for s in _all_raw_statuses(r)] for r in role_rows]
+    if all(sts and all(st in _ROLE_ALL_TERMINAL_CODES for st in sts) for sts in all_sts):
         return "terminal", False
-    has_unknown_code = any(bool(st) and st not in _ROLE_ALL_TERMINAL_CODES for st in statuses)
+    has_unknown_code = any(bool(st) and st not in _ROLE_ALL_TERMINAL_CODES for sts in all_sts for st in sts)
     return "unknown", has_unknown_code
 
 
@@ -1483,7 +1739,9 @@ def _job_evidence(cli: P.Client, slot: dict, *, boot_rec: dict | None,
     uniq_rows = P.unique_jobs(inv_rows)
     row_by_id = {jid: r for r in uniq_rows if (jid := P.job_id(r)) is not None}
     key = (slot["job"], slot["pool"])
-    active_exact = [r for r in uniq_rows if _slot_job_key(r) == key and _job_active(r)]
+    exact_rows = [r for r in uniq_rows if _slot_job_key(r) == key]
+    active_exact = [r for r in exact_rows if _job_active(r)]
+    unknown_exact = [r for r in exact_rows if _row_status_ambiguous(r)]
 
     known_id, id_bound, bind_err = _bound_known_id(slot, boot_rec)
     if known_id is not None and not id_bound:
@@ -1523,6 +1781,13 @@ def _job_evidence(cli: P.Client, slot: dict, *, boot_rec: dict | None,
             alt = _check_alt_active(cli, slot, other_active, human, cache, known_id=known_id)
             if alt is not None:
                 return alt
+            other_unknown = [r for r in unknown_exact if P.job_id(r) != known_id or _has_unknown_status(r)]
+            if other_unknown:
+                return JobEvidence(state="unknown", job_id=known_id, row=known_row, roles=roles, identity_ok=False,
+                                   reason=f"{slot['job']} 同名同池存在未知或冲突状态作业行，暂缓判定已停", source="conflict")
+            if isinstance(inventory, P.JobInventory) and inventory.pool_fallback_used and not inv_complete:
+                return JobEvidence(state="unknown", job_id=known_id, row=known_row, roles=roles, identity_ok=False,
+                                   reason="按资源池回退查询后历史截断，无法排除同槽位替代活跃作业", source="list")
             return JobEvidence(state="terminal", job_id=known_id, row=known_row, roles=roles,
                                identity_ok=True, reason=f"原作业 {known_id} 已进入非活跃终态", source="roles")
         if has_unknown_code:
@@ -1542,6 +1807,9 @@ def _job_evidence(cli: P.Client, slot: dict, *, boot_rec: dict | None,
             return JobEvidence(state="active", job_id=P.job_id(j), row=j, roles=roles,
                                identity_ok=True, reason=None, source="list")
         return JobEvidence(state="unknown", job_id=None, identity_ok=False, reason=why, source="list")
+    if unknown_exact:
+        return JobEvidence(state="unknown", job_id=known_id if id_bound else None, row=None, roles=[],
+                           identity_ok=False, reason=f"{slot['job']} 存在未知或冲突状态作业行，暂缓判定已停", source="conflict")
     if inv_complete:
         return JobEvidence(state="terminal", job_id=known_id if id_bound else None, row=None, roles=[],
                            identity_ok=True, reason=f"平台上没有运行中的 {slot['job']}（{slot['pool']}）", source="list")
@@ -1572,6 +1840,7 @@ def _lookup_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], No
         return match
 
     known_id, id_bound, _ = _bound_known_id(s, boot_rec)
+    known_unknown_why: str | None = None
     if known_id is not None and id_bound:
         ev = _job_evidence(cli, s, boot_rec=boot_rec, inventory=None, roles_by_id=roles_by_id, human=human)
         if ev.state == "active" and ev.identity_ok and ev.row is not None:
@@ -1580,11 +1849,12 @@ def _lookup_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], No
             return ev.row, ev.roles, None, False
         if ev.state == "terminal" and ev.identity_ok:
             human()
-            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human)
+            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human, pool_fallback=True)
             merged_inv = P.JobInventory(rows=P.unique_jobs([*jobs, *inv.rows]),
                                         history_complete=inv.history_complete,
                                         pages_read=inv.pages_read, total=inv.total,
-                                        reason=inv.reason, task_name=s["job"], pool_name=s["pool"])
+                                        reason=inv.reason, task_name=s["job"], pool_name=s["pool"],
+                                        pool_fallback_used=inv.pool_fallback_used)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=merged_inv,
                                 roles_by_id=roles_by_id, human=human)
             if ev2.state == "active" and ev2.identity_ok and ev2.row is not None:
@@ -1595,7 +1865,11 @@ def _lookup_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], No
                 if evidence_out is not None and s.get("id"):
                     evidence_out[s["id"]] = ev2
                 return None, [], f"平台上没有运行中的 {s['job']}（{s['pool']}）", True
+            if not inv.history_complete:
+                raise _TruncatedJobs(s["job"])
             return None, [], ev2.reason, False
+        if ev.source in ("conflict", "roles_unknown"):
+            known_unknown_why = ev.reason
 
     human()
     early_match: list[tuple[dict | None, list[dict], str | None, bool]] = []
@@ -1607,19 +1881,24 @@ def _lookup_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], No
             return True
         return False
 
-    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human, stop_if=_hit_slot)
+    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human, stop_if=_hit_slot, pool_fallback=True)
     if early_match:
         return early_match[0]
-    observed = inv.rows if inv.history_complete else P.unique_jobs([*jobs, *inv.rows])
+    # 始终合并首页 jobs 与按名查询 inv.rows（同 ID 以 inv.rows 覆盖首页），防首页已观察到的未登记/裸行被按名查询漏索引静默吞掉（#1150）
+    observed = P.unique_jobs([*jobs, *inv.rows])
     match = _match_job(cli, cands(observed), s, human, roles_by_id=roles_by_id)
     if match[0] is not None:
         return match
-    if inv.history_complete:
-        if match[3] and evidence_out is not None and s.get("id"):
-            evidence_out[s["id"]] = JobEvidence(state="terminal", job_id=known_id if id_bound else None,
-                                                identity_ok=True, reason=match[2], source="list")
-        return match
-    raise _TruncatedJobs(s["job"])
+    if not inv.history_complete:
+        raise _TruncatedJobs(s["job"])
+    if known_unknown_why:
+        return None, [], known_unknown_why, False
+    if any(_slot_job_key(j) == (s["job"], s["pool"]) and _row_status_ambiguous(j) for j in P.unique_jobs(observed)):
+        return None, [], f"{s['job']} 存在未知或状态证据不足的列表行，暂缓判定已停", False
+    if match[3] and evidence_out is not None and s.get("id"):
+        evidence_out[s["id"]] = JobEvidence(state="terminal", job_id=known_id if id_bound else None,
+                                            identity_ok=True, reason=match[2], source="list")
+    return match
 
 
 def _read_job_roles(cli: P.Client, jid: str | int, human: Callable[[], None],
@@ -2037,7 +2316,7 @@ def _unlisted_detail(client: P.Client | None, now: float, row: dict, jid: str, j
     human_fn = human if human is not None else _Run(1.0).human
     if cli is not None:
         try:
-            inv = P.job_inventory(cli, task_name=job_name, pool_name=pool, max_pages=2, human=human_fn)
+            inv = P.job_inventory(cli, task_name=job_name, pool_name=pool, max_pages=2, human=human_fn, pool_fallback=True)
             js = [x for x in inv.exact(task_name=job_name, pool_name=pool) if P.job_id(x) == jid]
             live_j = next((x for x in js if _running(x)), None)
             if live_j is None:
@@ -2370,7 +2649,23 @@ def _until(fn: Callable[[], _T | Literal[False] | None], what: str, wait_s: floa
 
 
 def _srv(sid: str, **flags: object) -> None:
-    F.edit_state("op.json", lambda st: st.setdefault("servers", {}).setdefault(sid, {}).update(flags))
+    def upd(st: dict[str, Any]) -> None:
+        st.setdefault("servers", {}).setdefault(sid, {}).update(flags)
+        st["updated"] = round(board_now(), 3)
+    F.edit_state("op.json", upd)
+
+
+def _mark_op_done_host(sid: str, at: float) -> None:
+    """记录批量操作中单台主机独立完成时刻与新登记 ID（供 host_op_grace 精准按机计时，不修改 servers[sid] 既有字段契约）。"""
+    ts = round(at, 3)
+
+    def upd(st: dict[str, Any]) -> None:
+        st.setdefault("done_at", {})[str(sid)] = ts
+        eids = st.setdefault("extra_ids", [])
+        if str(sid) not in eids:
+            eids.append(str(sid))
+        st["updated"] = ts
+    F.edit_state("op.json", upd)
 
 
 def _probe(sid: str, *, suppress_up: bool = False) -> tuple[str | None, str]:
@@ -2465,7 +2760,7 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
             return ev.row, None, False
         if ev.state == "terminal" and ev.identity_ok:
             human()
-            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human)
+            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human, pool_fallback=True)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=inv,
                                 roles_by_id=roles_by_id, human=human)
             if ev2.state == "active" and ev2.identity_ok and ev2.row is not None:
@@ -2475,8 +2770,10 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
                                   "createTime": (boot_rec or {}).get("created")}
                 return row, None, True
             return None, ev2.reason, False
+        if ev.source in ("conflict", "roles_unknown"):
+            return None, ev.reason, False
 
-    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human)
+    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=2, human=human, pool_fallback=True)
     js = inv.exact(task_name=s["job"], pool_name=s["pool"])
     active = [j for j in js if _job_active(j)]
     if active:
@@ -2488,6 +2785,8 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
         raise _TruncatedJobs(s["job"])
     if not js:
         return None, f"平台上没有 {s['job']}（{s['pool']}）的作业", False
+    if any(_row_status_ambiguous(x) for x in js):
+        return None, f"{s['job']} 存在未知或状态证据不足的列表行，暂缓判定已停", False
     if len(js) == 1:
         latest = js[0]
     else:
@@ -2503,23 +2802,42 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
 def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float, *,
              hid: str | None = None, pool: str = "") -> None:
     """停掉平台上的作业 j、等它停下（优先按原作业 ID 轮询 cli.roles 直至全部角色终态，角色空/404/未知时回退受控列表核实）。
-    续租与换人、关机共用。进度记进 op.json 这一台（key）：stop_sent（停止请求已发）→ stopped（确认停下）。"""
+    - 实际调用 cli.stop 前复核主备租约（LS.primary）；
+    - cli.stop 遇 P.Refused 立即撤回 stop_sent 与 R.abort 并上抛；遇 P.AuthError 按原有 hid 语义撤回并上抛；
+    - cli.stop 遇 P.TransientError/OSError（如多卡容器停机响应超时/连接断开）记 stop_ack=False、保留 stop_sent 并直接转入轮询确认，
+      且在未收到停机确认（stop_ack=False）时严禁仅凭空列表判定已停，必须见到明确终态或超时报错（保留 stop_sent=True）；
+    续租与换人、关机、抢卡退役共用。进度记进 op.json 这一台（key）：stop_sent（停止请求已发）→ stopped（确认停下）。"""
     r.human()
+    if not LS.primary():
+        raise P.PlatformError(f"停止作业中止：{LS.text()}")
     _srv(key, stop_sent=True)
     created = R.begin(hid, j) if hid else None
+    stop_ack = True
     try:
         cli.stop(j["id"])
-    except (P.Refused, P.AuthError):
-        # 仅停旧接口本身明确拒绝才撤销；后续查状态失效时，停止请求可能已执行。
+    except P.Refused:
+        if hid and created is not None:
+            R.abort(hid, created)
+        _srv(key, stop_sent=False)
+        raise
+    except P.AuthError:
         if hid:
             if created is not None:
                 R.abort(hid, created)
             _srv(key, stop_sent=False)
         raise
+    except (P.TransientError, OSError) as exc:
+        stop_ack = False
+        note = f"停止请求响应超时/断开（{exc}），已转入平台轮询确认停机"
+        r.mark("run", note)
+        log(f"平台停机 {key}（{name}）：{note}")
     jid = P.job_id(j)
     pool_name = pool or str(j.get("poolName") or "")
+    last_transient: list[str] = []
+    pool_fb_noted = False
 
     def _poll_stopped() -> bool:
+        nonlocal pool_fb_noted
         checked_roles = False
         if jid is not None and hasattr(cli, "roles"):
             checked_roles = True
@@ -2527,7 +2845,9 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
                 roles = cli.roles(jid)
             except P.AuthError:
                 raise
-            except (P.PlatformError, OSError):
+            except (P.PlatformError, OSError) as exc:
+                if isinstance(exc, (P.TransientError, OSError)):
+                    last_transient[:] = [str(exc)]
                 roles = None
             if isinstance(roles, list) and roles:
                 st, _ = _roles_state(roles)
@@ -2537,15 +2857,35 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
                     return False
         if checked_roles:
             r.human()
-        inv = P.job_inventory(cli, task_name=name, pool_name=pool_name, max_pages=2, human=r.human)
-        row = next((x for x in inv.rows if P.job_id(x) == jid), None)
+        try:
+            inv = P.job_inventory(cli, task_name=name, pool_name=pool_name, max_pages=2,
+                                  human=r.human, pool_fallback=True)
+        except P.AuthError:
+            raise
+        except (P.TransientError, OSError) as exc:
+            last_transient[:] = [str(exc)]
+            r.mark("run", f"停机确认查询遇到瞬态网络波动（{exc}），继续轮询确认")
+            log(f"平台停机确认 {key}（{name}）瞬态波动：{exc}")
+            return False
+        if inv.pool_fallback_used and not pool_fb_noted:
+            pool_fb_noted = True
+            log(f"平台停机确认 {key}（{name}）：按资源池 {pool_name} 过滤为空，已回退按作业名查询")
+        row = next((x for x in inv.exact(task_name=name, pool_name=pool_name) if P.job_id(x) == jid), None)
+        if row is None:
+            row = next((x for x in inv.rows if P.job_id(x) == jid), None)
         if row is not None:
-            return not _job_active(row)
+            return _row_confirmed_stopped(row)
         if inv.history_complete:
-            return True
+            # 停机接口本身超时/断开（未获平台确认）时，绝不凭空列表误判已停，继续等明确终态或超时报错
+            return stop_ack
         raise _TruncatedJobs(name)
 
-    _until(_poll_stopped, "停下", wait_s, poll)
+    try:
+        _until(_poll_stopped, "停下", wait_s, poll)
+    except P.PlatformError as exc:
+        if last_transient and "还没停下" in str(exc):
+            raise P.PlatformError(f"{exc}（期间停机确认查询遇瞬态异常：{last_transient[0]}）") from None
+        raise
     _srv(key, stopped=True)
 
 
@@ -2599,6 +2939,120 @@ def _job_failed(j: dict, roles: list[dict] | None = None) -> str | None:
     return None
 
 
+_MAX_FAIL_ROLE_PROBES = 3
+
+
+def _fetch_submit_roles(
+    r: _Run, cli: P.Client, jid: str | int, roles_cache: dict[str, list[dict]] | None,
+    *, on_transient: Callable[[BaseException], None] | None = None,
+    on_404: Callable[[BaseException], None] | None = None,
+) -> list[dict] | None:
+    """提交确认全路径（_poll_by_ret_id / _make_stop_if_new_running / _match_submitted_inventory）唯一角色查询封装（#1150）：
+    - AuthError / Refused / 非 404 业务 PlatformError 一律立即上抛；
+    - TransientError / OSError 视作瞬态波动返回 None（不写缓存，下轮重试）；
+    - HTTP 404（P.is_http_404）缓存空列表 [] 并返回 []，避免重复抛 404 提前中止确认或遮蔽其他有效候选。"""
+    cid = str(jid)
+    if roles_cache is not None and cid in roles_cache:
+        return roles_cache[cid]
+    r.human()
+    try:
+        rr = cli.roles(jid)
+    except (P.AuthError, P.Refused):
+        raise
+    except (P.TransientError, OSError) as exc:
+        if on_transient is not None:
+            on_transient(exc)
+        return None
+    except P.PlatformError as exc:
+        if P.is_http_404(exc):
+            if on_404 is not None:
+                on_404(exc)
+            if roles_cache is not None:
+                roles_cache[cid] = []
+            return []
+        raise
+    roles = rr if isinstance(rr, list) else []
+    if roles_cache is not None:
+        roles_cache[cid] = roles
+    return roles
+
+
+def _match_submitted_inventory(
+    r: _Run, cli: P.Client, inv: P.JobInventory, *,
+    name: str, pool: str, before: set[str], before_complete: bool,
+    target_port: str | None, in_time_window: Callable[[dict, bool], bool],
+    before_fallback_used: bool = False,
+    roles_cache: dict[str, list[dict]] | None = None,
+    check_failed: bool = True,
+    force_strict: bool = False,
+) -> dict | None:
+    """在已拉取的作业列表 inv 中按精确作业名 + 精确池 + 新 ID + 时间窗 + 端口匹配新提交作业（submit_job 主路径与 ret_id 回退共用）。"""
+    range_shifted = bool(inv.pool_fallback_used and not before_fallback_used)
+    strict = force_strict or not (before_complete and inv.history_complete) or range_shifted
+    if not (before_complete and inv.history_complete) and target_port is None:
+        raise _TruncatedJobs(name)
+    cands = [x for x in inv.exact(task_name=name, pool_name=pool)
+             if P.job_id(x) not in before and in_time_window(x, strict)]
+    run_cands = [x for x in cands if _running(x)]
+    if run_cands:
+        for x in run_cands:
+            if x.get("id") in (None, ""):
+                raise P.PlatformError(f"运行中的 {name} 缺少作业 id，没法确认新作业")
+        # 只要本轮活跃新候选（运行或排队/创建中）里存在满足严格时间窗（具备合法 createTime）的候选，
+        # 先排除缺时间运行诱饵，防止真实新作业尚在排队或 roles 暂空/波动时误认领缺时间诱饵（#1150）
+        if any(_job_active(x) and in_time_window(x, True) for x in cands):
+            run_cands = [x for x in run_cands if in_time_window(x, True)]
+        # 只要指定了目标端口且客户端支持 roles，即使是唯一运行候选也必须核实端口映射，绝不误认领同名不同端口作业
+        if not strict and len(run_cands) == 1 and (target_port is None or not hasattr(cli, "roles")):
+            return run_cands[0]
+        matched_runs: list[dict] = []
+        for x in run_cands:
+            if target_port is not None:
+                if not hasattr(cli, "roles"):
+                    continue
+                roles = _fetch_submit_roles(
+                    r, cli, x["id"], roles_cache,
+                    on_transient=lambda exc: r.mark("run", f"提交确认查询角色遇瞬态波动（{exc}），继续轮询"),
+                )
+                if not (isinstance(roles, list) and roles and P.roles_port_ok(roles, target_port)):
+                    continue
+            matched_runs.append(x)
+        if len(matched_runs) > 1:
+            raise P.PlatformError(f"提交后出现多个匹配的新作业候选 {name}（{pool}），无法唯一确认新作业")
+        if len(matched_runs) == 1:
+            return matched_runs[0]
+    if not check_failed:
+        return None
+    role_probes = 0
+    for x in cands:
+        if _job_active(x):
+            continue
+        jid = x.get("id")
+        if not range_shifted:
+            why = _job_failed(x)
+            if why:
+                raise P.PlatformError(why)
+        if jid and hasattr(cli, "roles") and role_probes < _MAX_FAIL_ROLE_PROBES:
+            cid = str(jid)
+            if roles_cache is None or cid not in roles_cache:
+                role_probes += 1
+            roles = _fetch_submit_roles(r, cli, jid, roles_cache)
+            if roles is None:
+                continue
+            if strict and target_port and P.roles_ssh_ports(roles) and not P.roles_port_ok(roles, target_port):
+                continue
+            if range_shifted and target_port and not P.roles_port_ok(roles, target_port):
+                continue
+            why = _job_failed(x, roles)
+            if why:
+                raise P.PlatformError(why)
+        elif range_shifted:
+            why = _job_failed(x)
+            if why:
+                raise P.PlatformError(why)
+    return None
+
+
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float, *,
                old_jid: str | int | None = None, port: str | int | None = None,
                on_baseline: Callable[[list[str], float | None], None] | None = None,
@@ -2606,12 +3060,53 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
                on_submitted: Callable[[str | None, float], None] | None = None,
                on_refused: Callable[[], None] | None = None) -> dict:
     """提交克隆配置 c、等新作业运行：
-    - 提交前经 job_inventory 保存已知候选 ID 与时间基线（不再因同名历史 >50 抛截断），可选经 on_baseline 落盘；
-    - 优先绑定 cli.submit(c) 返回的新作业 ID（返回后立刻经 on_submitted 落盘防崩溃重提），否则按精确名 + 精确池 + 新 ID（排除原 ID 与基线）+ 提交时间窗口与端口唯一确认；
+    - 提交前经 job_inventory(..., pool_fallback=True) 保存已知候选 ID 与时间基线（与轮询同口径防 poolName 过滤异常），可选经 on_baseline 落盘；
+    - 实际提交前复核主备租约（LS.primary），确保长耗时操作中途失去主租约后不再写平台；
+    - 优先绑定 cli.submit(c) 返回的可验证新作业 ID（返回后立刻经 on_submitted 落盘防崩溃重提），
+      若按 ret_id 未命中角色与列表（或角色缺端口映射无法证实身份），同轮自动回退至列表精确匹配，绝不锁死；
     - 新候选非运行且非活跃时按需查 cli.roles 经 _job_failed 快速识别失败终态；
-    - 提交前可选触发 on_before_submit（供自动拉起/自动抢卡落盘提交意图防重提）；平台明确没收（Refused）清回 submit_sent 并触发 on_refused 再抛。"""
+    - 提交前可选触发 on_before_submit（供续租/自动拉起/自动抢卡落盘提交意图防重提）；平台明确没收（Refused）清回 submit_sent 并触发 on_refused 再抛。"""
     target_port = str(port) if port not in (None, "") else _clone_ssh_port(c)
-    before_inv = P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=2, human=r.human)
+    need_port_check = bool(target_port is not None and hasattr(cli, "roles"))
+    skip_pool_filter = False
+    pool_fb_noted = False
+    ret_fb_noted = False
+    last_transient: list[str] = []
+
+    def _query_inv(*, max_pages: int = 2, stop_if: Callable[[list[dict]], bool] | None = None) -> P.JobInventory:
+        nonlocal skip_pool_filter, pool_fb_noted
+        if skip_pool_filter:
+            fb = P.job_inventory(cli, task_name=name, pool_name="", max_pages=max_pages, human=r.human, stop_if=stop_if)
+            # 若回退查询发生截断（跨池历史占满页），下轮恢复尝试带 poolName 查询
+            if not fb.history_complete:
+                skip_pool_filter = False
+            return P.JobInventory(
+                rows=fb.rows, history_complete=fb.history_complete, pages_read=fb.pages_read,
+                total=fb.total, reason=fb.reason, task_name=name, pool_name=pool, pool_fallback_used=True,
+            )
+        inv = P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=max_pages,
+                              human=r.human, stop_if=stop_if, pool_fallback=True)
+        if inv.pool_fallback_used and inv.history_complete and inv.exact(task_name=name, pool_name=pool):
+            skip_pool_filter = True
+            if not pool_fb_noted:
+                pool_fb_noted = True
+                note = "平台按资源池过滤列表为空，已回退按作业名查询并精确匹配"
+                r.mark("run", note)
+                log(f"提交确认 {key}（{name}）：{note}")
+        return inv
+
+    def _poll_query_inv(*, max_pages: int = 2, stop_if: Callable[[list[dict]], bool] | None = None) -> P.JobInventory | None:
+        try:
+            return _query_inv(max_pages=max_pages, stop_if=stop_if)
+        except P.AuthError:
+            raise
+        except (P.TransientError, OSError) as exc:
+            last_transient[:] = [str(exc)]
+            r.mark("run", f"提交确认查询遇到瞬态网络波动（{exc}），继续轮询")
+            log(f"提交确认 {key}（{name}）瞬态波动：{exc}")
+            return None
+
+    before_inv = _query_inv(max_pages=2)
     before = {jid for x in before_inv.rows if (jid := P.job_id(x)) is not None}
     if old_jid not in (None, ""):
         before.add(str(old_jid))
@@ -2622,6 +3117,8 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         raise _TruncatedJobs(name)
     if on_baseline is not None:
         on_baseline(sorted(before), max_before_ts)
+    if not LS.primary():
+        raise P.PlatformError(f"提交新作业中止：{LS.text()}")
     submit_t = board_now()
     fallback_created = fmt_time(submit_t, year=True, sec=True)
     if on_before_submit is not None:
@@ -2640,7 +3137,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     if on_submitted is not None:
         on_submitted(ret_id, submit_t)
 
-    def _in_time_window(row: dict, *, strict_mode: bool) -> bool:
+    def _in_time_window(row: dict, strict_mode: bool) -> bool:
         cts = parse_time(row.get("createTime"))
         if strict_mode:
             if cts is None:
@@ -2654,92 +3151,116 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     def _ensure_created(row: dict) -> dict:
         return row if row.get("createTime") else {**row, "createTime": fallback_created}
 
+    def _make_stop_if_new_running(roles_cache: dict[str, list[dict]]) -> Callable[[list[dict]], bool]:
+        def _stop_if_new_running(rows: list[dict]) -> bool:
+            for x in rows:
+                cid = P.job_id(x)
+                if cid in before or _slot_job_key(x) != (name, pool):
+                    continue
+                # 早停会使 inv.history_complete=False 并触发最终 strict 时间窗校验，故早停门槛必须同样采用 strict=True（#1150）
+                if not (_running(x) and _in_time_window(x, True)):
+                    continue
+                if not need_port_check:
+                    return True
+                if cid is None:
+                    continue
+                roles = _fetch_submit_roles(r, cli, x["id"], roles_cache)
+                if roles and target_port is not None and P.roles_port_ok(roles, target_port):
+                    return True
+            return False
+        return _stop_if_new_running
+
     def _poll_by_ret_id() -> dict | None:
+        nonlocal ret_fb_noted
         assert ret_id is not None
-        roles = cli.roles(ret_id) if hasattr(cli, "roles") else []
-        role_rows = roles if isinstance(roles, list) else []
+        roles_cache: dict[str, list[dict]] = {}
+        role_rows: list[dict] = []
+        if hasattr(cli, "roles"):
+            rr = _fetch_submit_roles(
+                r, cli, ret_id, roles_cache,
+                on_transient=lambda exc: log(f"提交确认 {key}（{name}）：按返回 ID 查询角色遇瞬态波动（{exc}），转列表精确匹配"),
+                on_404=lambda exc: log(f"提交确认 {key}（{name}）：按返回 ID 查询角色未果（{exc}），转列表精确匹配"),
+            )
+            role_rows = rr if isinstance(rr, list) else []
         if role_rows:
-            if target_port and P.roles_ssh_ports(role_rows) and not P.roles_port_ok(role_rows, target_port):
+            role_ports = P.roles_ssh_ports(role_rows)
+            if target_port and role_ports and not P.roles_port_ok(role_rows, target_port):
                 raise P.PlatformError(f"新作业 {ret_id} 的端口映射与 22→{target_port} 不一致")
+        port_confirmed = (not need_port_check) or (bool(role_rows) and target_port is not None and P.roles_port_ok(role_rows, target_port))
+        if role_rows:
             if any(_raw_status(role) == "1" or _running(role) for role in role_rows if isinstance(role, dict)):
-                r.human()
-                inv = P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=1, human=r.human)
-                row = next((x for x in inv.exact(task_name=name, pool_name=pool) if P.job_id(x) == ret_id), None)
-                if row is not None:
-                    return _ensure_created(row)
-                return _synthetic_row_from_roles({"job": name, "pool": pool}, ret_id, role_rows, None,
-                                                 default_created=fallback_created)
-            why = _job_failed({"id": ret_id}, role_rows)
-            if why:
-                raise P.PlatformError(why)
+                if port_confirmed:
+                    r.human()
+                    inv = _poll_query_inv(max_pages=1)
+                    if inv is not None:
+                        row = next((x for x in inv.exact(task_name=name, pool_name=pool) if P.job_id(x) == ret_id), None)
+                        if row is not None:
+                            return _ensure_created(row)
+                    return _synthetic_row_from_roles({"job": name, "pool": pool}, ret_id, role_rows, None,
+                                                     default_created=fallback_created)
+                # 角色缺端口映射时绝不跳过端口确认直接认领，继续走列表核验等待端口就绪或命中已确认候选
+            else:
+                why = _job_failed({"id": ret_id}, role_rows)
+                if why and port_confirmed:
+                    raise P.PlatformError(why)
+                if any(_job_active(role) for role in role_rows if isinstance(role, dict)) and port_confirmed:
+                    return None
         if hasattr(cli, "roles"):
             r.human()
-        inv = P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=2, human=r.human)
+        # 有 ret_id 时仅在命中 ret_id 且无需等待其他端口候选时才早停；若尚未通过端口确认则不早停以免遗漏第 2 页真候选
+        ret_stop_if = (
+            (lambda rows: any(P.job_id(x) == ret_id and _slot_job_key(x) == (name, pool) for x in rows))
+            if port_confirmed else None
+        )
+        inv = _poll_query_inv(max_pages=2, stop_if=ret_stop_if)
+        if inv is None:
+            return None
         row = next((x for x in inv.exact(task_name=name, pool_name=pool) if P.job_id(x) == ret_id), None)
         if row is not None:
             if _running(row):
-                return _ensure_created(row)
-            if not _job_active(row):
+                if port_confirmed:
+                    return _ensure_created(row)
+                # 列表已命中真实 ret_id 且处于运行态，只是 roles 暂未就绪/缺端口映射：绝不抢领同池其他作业，等待下一轮核实 ret_id 端口（#1150）
+                return None
+            if not _job_active(row) and port_confirmed:
                 why = _job_failed(row, role_rows)
                 if why:
                     raise P.PlatformError(why)
-        return None
+            return None
+        if not ret_fb_noted:
+            ret_fb_noted = True
+            note = "返回作业 ID 未命中列表，已回退按作业名与资源池精确匹配"
+            r.mark("run", note)
+            log(f"提交确认 {key}（{name}）：{note}")
+        # ret_id 回退列表匹配强制走严格时间窗（force_strict=True），绝不误认领基线外的前一天历史作业（#1150）
+        return _match_submitted_inventory(
+            r, cli, inv, name=name, pool=pool, before=before,
+            before_complete=before_inv.history_complete, target_port=target_port,
+            in_time_window=_in_time_window, before_fallback_used=before_inv.pool_fallback_used,
+            roles_cache=roles_cache, force_strict=True,
+        )
 
     def _poll_new() -> dict | None:
         if ret_id is not None:
             return _poll_by_ret_id()
-        inv = P.job_inventory(
-            cli, task_name=name, pool_name=pool, max_pages=2, human=r.human,
-            stop_if=lambda rows: any(
-                P.job_id(x) not in before and _slot_job_key(x) == (name, pool)
-                and _running(x) and _in_time_window(x, strict_mode=not before_inv.history_complete)
-                for x in rows
-            ),
+        roles_cache: dict[str, list[dict]] = {}
+        # 需核验端口时仅在角色端口确认为 target_port 才早停，既保拟人分页省请求，又杜绝第 1 页错端口诱饵遮蔽第 2 页真候选
+        inv = _poll_query_inv(max_pages=2, stop_if=_make_stop_if_new_running(roles_cache))
+        if inv is None:
+            return None
+        return _match_submitted_inventory(
+            r, cli, inv, name=name, pool=pool, before=before,
+            before_complete=before_inv.history_complete, target_port=target_port,
+            in_time_window=_in_time_window, before_fallback_used=before_inv.pool_fallback_used,
+            roles_cache=roles_cache,
         )
-        strict = not (before_inv.history_complete and inv.history_complete)
-        if strict and target_port is None:
-            raise _TruncatedJobs(name)
-        cands = [x for x in inv.exact(task_name=name, pool_name=pool)
-                 if P.job_id(x) not in before and _in_time_window(x, strict_mode=strict)]
-        run_cands = [x for x in cands if _running(x)]
-        if run_cands:
-            for x in run_cands:
-                if x.get("id") in (None, ""):
-                    raise P.PlatformError(f"运行中的 {name} 缺少作业 id，没法确认新作业")
-            if not strict and len(run_cands) == 1:
-                return run_cands[0]
-            matched_runs: list[dict] = []
-            for x in run_cands:
-                if target_port is not None:
-                    if not hasattr(cli, "roles"):
-                        continue
-                    r.human()
-                    roles = cli.roles(x["id"])
-                    if not (isinstance(roles, list) and roles and P.roles_port_ok(roles, target_port)):
-                        continue
-                matched_runs.append(x)
-            if len(matched_runs) > 1:
-                raise P.PlatformError(f"提交后出现多个匹配的新作业候选 {name}（{pool}），无法唯一确认新作业")
-            if len(matched_runs) == 1:
-                return matched_runs[0]
-        for x in cands:
-            if _job_active(x):
-                continue
-            why = _job_failed(x)
-            if why:
-                raise P.PlatformError(why)
-            jid = x.get("id")
-            if jid and hasattr(cli, "roles"):
-                r.human()
-                roles = cli.roles(jid)
-                if strict and target_port and isinstance(roles, list) and P.roles_ssh_ports(roles) and not P.roles_port_ok(roles, target_port):
-                    continue
-                why = _job_failed(x, roles if isinstance(roles, list) else None)
-                if why:
-                    raise P.PlatformError(why)
-        return None
 
-    new = _until(_poll_new, "运行", wait_s, poll)
+    try:
+        new = _until(_poll_new, "运行", wait_s, poll)
+    except P.PlatformError as exc:
+        if last_transient and "还没运行" in str(exc):
+            raise P.PlatformError(f"{exc}（期间提交确认查询遇瞬态异常：{last_transient[0]}）") from None
+        raise
     _srv(key, up=True, job=new.get("id"))
     return new
 
@@ -3240,9 +3761,17 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 stop_job(r, cli, sid, j, name, wait_s, poll, hid=hid if scm_slot else None, pool=s["pool"])
                 r.step(f"{_created(j)} 创建的已停")
             r.human()
-            new = submit_job(r, cli, sid, c, name, s["pool"], wait_s, poll, old_jid=P.job_id(j), port=s["port"])
-            t1 = time.time() if t is None else t
+            guard_token = secrets.token_hex(6)
+            new = submit_job(
+                r, cli, sid, c, name, s["pool"], wait_s, poll, old_jid=P.job_id(j), port=s["port"],
+                on_before_submit=lambda _sid=sid, _tok=guard_token: _mark_recover_submitting(
+                    _sid, None, board_now() if t is None else t, source="renew", guard_token=_tok,
+                ),
+                on_refused=lambda _sid=sid, _tok=guard_token: _clear_renew_submit_guard(_sid, guard_token=_tok),
+            )
+            t1 = board_now() if t is None else t
             marker = _record_running(s, new, c, "续租", t1)
+            _clear_renew_submit_guard(sid, guard_token=guard_token, on_success=True)
             if not s.get("mine"):
                 F.sync_started(sid, parse_time(new.get("createTime")) or t1)
             _clear_stopped(sid)
@@ -3260,6 +3789,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
                 O.clear_relaunch(sid)
             _srv(sid, ka=True)
+            _mark_op_done_host(sid, board_now() if t is None else t)
             done.append(s["label"] if s.get("mine") else s["holder"])
             if auto_mode:
                 _finish_auto_try(sid, auto_end, auto_mode, ok=True, err=None, t=t1)
@@ -3394,6 +3924,8 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
         if scheduled:
             mins = max(1, round(delay_s / 60))
             note = f"公用池暂满，自动候补中（第 {att}/{max_att} 次，约 {mins} 分钟后复查）：{exc}"
+            _srv(sid, no_handoff=True)
+            _clear_op_grace(sid)
             r.done(note)
             log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": f"{label} {note}"}])
             if down_since is None or not _recover_warned(auto_recover_state(), sid, down_since, "pool_full"):
@@ -3410,6 +3942,8 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
         if scheduled:
             mins = max(1, round(delay_s / 60))
             note = f"提交前暂未成功，约 {mins} 分钟后第 {att}/{max_att} 次退避重试：{exc}"
+            _srv(sid, no_handoff=True)
+            _clear_op_grace(sid)
             r.done(note)
             log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": f"{label} {note}"}])
             if isinstance(exc, P.AuthError) and (down_since is None or not _recover_warned(auto_recover_state(), sid, down_since, "auth_lost")):
@@ -3484,7 +4018,9 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
 
         def _on_before_submit() -> None:
             nonlocal submit_sent
-            _mark_recover_submitting(sid, down_since, board_now() if t is None else t)
+            now_sub = board_now() if t is None else t
+            _check_recover_borrow_still_valid(s, now_sub)
+            _mark_recover_submitting(sid, down_since, now_sub)
             submit_sent = True
 
         def _on_refused() -> None:
@@ -3516,6 +4052,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
             _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
             O.clear_relaunch(sid)
         _srv(sid, ka=True)
+        _mark_op_done_host(sid, t1)
         _finish_recover_try(sid, down_since, ok=True, err=None, phase="succeeded", submit_sent=True, final=True, t=t1)
         r.done(note)
         _notify_recover_event(s, f"{label} 自动拉起完成：{note}")
@@ -3639,7 +4176,7 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack: Container[str], 
     oid = old.get("id")
     boot_rec = boot().get(oid) if oid else None
     roles_by_id: dict[str, list[dict]] = {}
-    inv = P.job_inventory(cli, task_name=old["job"], pool_name=old["pool"], max_pages=2, human=r.human)
+    inv = P.job_inventory(cli, task_name=old["job"], pool_name=old["pool"], max_pages=2, human=r.human, pool_fallback=True)
     active = [j for j in inv.exact(task_name=old["job"], pool_name=old["pool"]) if _job_active(j)]
     if active:
         oj, roles, why, _ = _match_job(cli, active, old, r.human, roles_by_id=roles_by_id)
@@ -3659,8 +4196,12 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack: Container[str], 
                 return None, [], st
             raise P.PlatformError(f"平台上没有运行中的 {old['job']}（{old['pool']}）；什么都没动"
                                   + ("：连不上的服务器先点「关机」（平台上已没有它的作业时直接删掉登记），再在这个池点「+ 开新的」" if st == "down" and kind in ("swap", "move") else ""))
+        if ev.source in ("conflict", "roles_unknown"):
+            raise P.PlatformError(f"{ev.reason}；什么都没动")
     if not inv.history_complete:
         raise _TruncatedJobs(old["job"])
+    if any(_row_status_ambiguous(x) for x in inv.exact(task_name=old["job"], pool_name=old["pool"])):
+        raise P.PlatformError(f"{old['job']} 存在未知或状态证据不足的列表行，暂缓判定已停；什么都没动")
     if kind == "off" and st == "down" and not old.get("mine"):
         return None, [], st
     raise P.PlatformError(f"平台上没有运行中的 {old['job']}（{old['pool']}）；什么都没动"
@@ -4014,6 +4555,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         forget_fn(tgt)
         note = keepalive(tgt, cfg, ssh_fn, ssh_poll, ssh_wait_s)
         _srv(key, ka=True)
+        _mark_op_done_host(new["id"], board_now() if t is None else t)
         if conn["mine"]:
             if not ovr_cleared:
                 ovr_cleared, ovr_msg = ovr_fn(new["id"], home=cast(dict, mine_h)["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
@@ -4923,12 +5465,18 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     boots = boot()
     rst = R.state()
     ar = auto_renew_state()
+    ar_rec = auto_recover_state()
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cands = []
     for s in slots:
         en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
         if not en or _pending_service(s, boots.get(s["id"], {})):
+            continue
+        sid0 = s["id"]
+        hid0 = C.fleet_host_id(s) or sid0
+        if _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid0)) or (
+                hid0 != sid0 and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid0))):
             continue
         end, is_idle, summary, worker_side, _ = _host_lease_and_state(
             s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
@@ -5028,7 +5576,7 @@ def _is_submit_hard_tripped(rec: dict | None) -> bool:
     """判断 tried 记录是否属于已发送/可能已发送提交的硬熔断（唯一实现，#1096）。
     兼容代码（可删：待全量节点 auto_recover.json 迁移为带 submit_sent 字段且 2027-06-01 后可删）：
     旧格式缺少 submit_sent 字段且 ok=False 的记录保守视为硬熔断，绝不自动清掉重提。"""
-    if not isinstance(rec, dict):
+    if not isinstance(rec, dict) or not rec:
         return False
     if rec.get("submit_sent") is True:
         return True
@@ -5039,6 +5587,37 @@ def _is_submit_hard_tripped(rec: dict | None) -> bool:
     if "submit_sent" not in rec and rec.get("ok") is False:
         return True
     return False
+
+
+def _is_unresolved_submit(rec: dict | None) -> bool:
+    """判断 tried 记录是否属于尚未确认落地（ok 非 True）的已发提交硬熔断（唯一实现，#1150）：
+    跨事件永久拦截自动拉起、自动续租（含临期强续）与借用归还暂缓，仅在确认新采样在线（online_at > submit_t）或人工善后后解除。"""
+    return bool(isinstance(rec, dict) and rec.get("ok") is not True and _is_submit_hard_tripped(rec))
+
+
+def _clear_renew_submit_guard(sid: str, *, guard_token: str | None = None, on_success: bool = False) -> None:
+    """续租提交遇平台 Refused 或确认新作业并落盘 boot.json 后撤回续租守卫：
+    - 遇 Refused 时仅当 guard_token 匹配本次提交才撤回，绝不清除前一次已超时未决的 renew/recover 硬熔断；
+      若第二次续租曾刷新了 latest_guard_token 的 submit_t，遇 Refused 仅恢复前一次真实 submit_t；
+    - 确认新作业落盘成功（on_success=True）时，若存在同源 renew 未决守卫一并结清，绝不误清 recover 硬熔断。"""
+    def f(d: dict[str, Any]) -> bool:
+        tr = (d.get("tried") or {}).get(sid)
+        if not (isinstance(tr, dict) and tr.get("phase") == "submitting"):
+            return False
+        if not on_success and guard_token is not None and tr.get("guard_token") != guard_token:
+            if tr.get("latest_guard_token") == guard_token:
+                prev_sub = _opt_ts(tr.get("prev_submit_t"))
+                if prev_sub is not None:
+                    tr["submit_t"] = round(prev_sub, 3)
+                tr.pop("prev_submit_t", None)
+                tr.pop("latest_guard_token", None)
+                return True
+            return False
+        if tr.get("source") != "renew":
+            return False
+        d["tried"].pop(sid, None)
+        return True
+    F.edit_state("auto_recover.json", f)
 
 
 def host_fault(sid: str, faults: dict | None = None) -> dict | None:
@@ -5163,22 +5742,40 @@ def _mark_recover_try(sid: str, since: int, now: float) -> None:
         sid, {"since": since, "t": ts, "phase": "preflight", "submit_sent": False, "ok": None, "err": None}))
 
 
-def _mark_recover_submitting(sid: str, since: int | None, now: float) -> None:
-    """在 cli.submit() 真正发出前持久化提交意图（防崩溃/重启/主备切换重提，#1096）。"""
+def _mark_recover_submitting(sid: str, since: int | None, now: float, *,
+                             source: str = "recover", guard_token: str | None = None) -> None:
+    """在 cli.submit() 真正发出前持久化提交意图（防崩溃/重启/主备切换重提，#1096/#1150）。
+    - submit_t 保留毫秒精度（round(now, 3)），与 overview.health.last_ok 同精度，杜绝同秒旧在线样本误清硬熔断；
+    - source='renew' 发现已存在任何未决硬熔断（无论 recover 或前一次 renew）时保持原记录不覆盖，防第二次 Refused 误清第一次未决提交。"""
     ts = round(now)
+    sub_ts = round(float(now), 3)
 
     def f(d: dict[str, Any]) -> None:
         tried = d.setdefault("tried", {})
-        prev = tried.get(sid) if isinstance(tried.get(sid), dict) else {}
-        tried[sid] = {
-            "since": since if since is not None else prev.get("since"),
-            "t": prev.get("t") or ts,
-            "submit_t": ts,
+        prev = tried.get(sid) if isinstance(tried.get(sid), dict) and tried.get(sid) else None
+        if source == "renew" and _is_unresolved_submit(prev):
+            assert prev is not None
+            old_sub = _opt_ts(prev.get("submit_t")) or _opt_ts(prev.get("t")) or 0.0
+            if sub_ts > old_sub:
+                prev["prev_submit_t"] = round(old_sub, 3)
+                prev["submit_t"] = sub_ts
+                if guard_token is not None:
+                    prev["latest_guard_token"] = guard_token
+            return
+        prev_d = prev or {}
+        rec: dict[str, Any] = {
+            "since": None if source == "renew" else (since if since is not None else prev_d.get("since")),
+            "t": ts if source == "renew" else (prev_d.get("t") or ts),
+            "submit_t": sub_ts,
+            "source": source,
             "phase": "submitting",
             "submit_sent": True,
             "ok": None,
             "err": None,
         }
+        if guard_token is not None:
+            rec["guard_token"] = guard_token
+        tried[sid] = rec
         (d.get("retry") or {}).pop(sid, None)
         (d.get("cooldown") or {}).pop(sid, None)
 
@@ -5276,7 +5873,8 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
         prev = tried.get(sid) if isinstance(tried.get(sid), dict) else {}
         sent = submit_sent if submit_sent is not None else bool(prev.get("submit_sent"))
         st_phase = phase or ("succeeded" if ok else ("uncertain" if sent else "blocked"))
-        tried[sid] = {
+        prev_sub_t = _opt_ts(prev.get("submit_t"))
+        rec_out: dict[str, Any] = {
             "since": since if since is not None else prev.get("since"),
             "t": prev.get("t") or now,
             "done_t": now,
@@ -5286,6 +5884,13 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
             "final": final,
             "err": err,
         }
+        if prev_sub_t is not None:
+            rec_out["submit_t"] = round(prev_sub_t, 3)
+        elif sent:
+            rec_out["submit_t"] = round(float(board_now() if t is None else t), 3)
+        if prev.get("source"):
+            rec_out["source"] = prev["source"]
+        tried[sid] = rec_out
         (d.get("retry") or {}).pop(sid, None)
         (d.get("cooldown") or {}).pop(sid, None)
         (d.get("wake") or {}).pop(sid, None)
@@ -5295,17 +5900,28 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
     F.edit_state("auto_recover.json", f)
 
 
-def _clear_recover_host(sid: str) -> None:
-    """主机重新上线后清除本次掉线事件的熔断、退避、唤醒、告警与冷却记录，使下一次新掉线可重新触发。"""
+def _clear_recover_host(sid: str, *, online_at: float | None = None) -> None:
+    """主机重新上线后清除本次掉线事件的熔断、退避、唤醒、告警与冷却记录，使下一次新掉线可重新触发。
+    未决提交硬熔断（_is_unresolved_submit）必须验证成功采样严格晚于本次提交时刻（online_at > submit_t）才允许解除，
+    防止停机/续租前的旧在线样本把刚写入的硬熔断误清除（#1150）。"""
     cur_op = op()
-    active_sid = bool(cur_op.get("active") and sid in (cur_op.get("ids") or []))
+    raw_done_at = cur_op.get("done_at")
+    done_at_map = raw_done_at if isinstance(raw_done_at, dict) else {}
+    active_sid = bool(cur_op.get("active") and sid in (cur_op.get("ids") or []) and sid not in done_at_map)
+    ok_ts = _opt_ts(online_at)
 
     def f(d: dict[str, Any]) -> bool:
         changed = False
         tr = (d.get("tried") or {}).get(sid)
-        if isinstance(tr, dict) and (tr.get("ok") is not None or not active_sid):
-            d["tried"].pop(sid, None)
-            changed = True
+        if isinstance(tr, dict):
+            if _is_unresolved_submit(tr):
+                sub_t = _opt_ts(tr.get("submit_t")) or _opt_ts(tr.get("t"))
+                if not active_sid and ok_ts is not None and sub_t is not None and ok_ts > sub_t:
+                    d["tried"].pop(sid, None)
+                    changed = True
+            elif tr.get("ok") is not None or not active_sid:
+                d["tried"].pop(sid, None)
+                changed = True
         for k in ("retry", "warned", "cooldown", "platform_fault", "wake", "checked"):
             if sid in (d.get(k) or {}):
                 d[k].pop(sid, None)
@@ -5349,26 +5965,83 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
     return view(cfg)
 
 
-def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[bool, int, float | None]:
-    """返回一台受管主机的 (是否在线, 连续失败次数 fails, 本次掉线首次失败时刻 since)。复用 health.link_step 写入的状态。"""
+def _host_last_ok(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict],
+                  health_map: dict[str, dict] | None = None) -> float | None:
+    """读取受管主机最近一次成功采集/探测时间戳（供宽限提前结束与未决提交硬熔断安全解除共用，#1150）。"""
     sid = s["id"]
     worker_side = C.is_fleet_worker_managed(s)
     hid = C.fleet_host_id(s) or sid
+    if worker_side:
+        e = hosts_by_id.get(hid)
+        if isinstance(e, dict):
+            hl = e.get("health")
+            if isinstance(hl, dict):
+                v = _opt_ts(hl.get("last_ok"))
+                if v is not None:
+                    return v
+        if health_map is not None:
+            v = _opt_ts((health_map.get(hid) or {}).get("last_ok"))
+            if v is not None:
+                return v
+        return None
+    fst = fleet_sts.get(sid) or {}
+    smp = fst.get("sample")
+    return _opt_ts(smp.get("t")) if isinstance(smp, dict) else None
+
+
+def _is_op_active_for(cur_op: dict | None, *ids: str) -> bool:
+    if not isinstance(cur_op, dict) or not cur_op.get("active"):
+        return False
+    if str(cur_op.get("kind") or "").strip() not in _OP_GRACE_KINDS:
+        return False
+    raw_done_at = cur_op.get("done_at")
+    done_at_map = raw_done_at if isinstance(raw_done_at, dict) else {}
+    op_ids = {str(i) for i in (cur_op.get("ids") or []) if i}
+    return any(x and x in op_ids and x not in done_at_map for x in ids)
+
+
+def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict], *,
+                    now: float | None = None, cur_op: dict | None = None,
+                    renew_st: dict | None = None, health_map: dict[str, dict] | None = None) -> tuple[bool, int, float | None]:
+    """返回一台受管主机的 (是否在线, 连续失败次数 fails, 本次掉线首次失败时刻 since)。
+    统一复用 health.link_step 写入的状态，并按最新 cur_op/renew_st/last_ok 实时复核在途操作与 host_op_grace（避免陈旧快照漏挡或永挡）。"""
+    sid = s["id"]
+    worker_side = C.is_fleet_worker_managed(s)
+    hid = C.fleet_host_id(s) or sid
+    o = op() if cur_op is None else cur_op
+    if _is_op_active_for(o, hid, sid):
+        return False, 0, None
+    last_ok = _host_last_ok(s, hosts_by_id, fleet_sts, health_map=health_map)
     e = hosts_by_id.get(hid) if worker_side else None
     if e and isinstance(e.get("health"), dict):
         hl = e["health"]
         st = hl.get("state")
-        if st in ("lan", "renew"):
+        if st == "lan":
             return False, 0, None
         if st == "ok":
             return True, 0, None
-        return False, int(hl.get("fails") or 0), hl.get("since")
+        fails = int(hl.get("fails") or 0)
+        since = hl.get("since")
+        grace = host_op_grace(hid, fid=sid, now=now, last_ok=last_ok, cur_op=o, renew_st=renew_st)
+        if grace is not None:
+            if not grace.get("allow_recover"):
+                return False, 0, None
+            return False, fails, since
+        if st == "renew" and not hl.get("grace"):
+            # 非宽限态的在途 renew（测试直接造快照时）保持原义
+            if hl.get("allow_recover"):
+                return False, fails, since
+            return False, 0, None
+        return False, fails, since
     if s.get("mine"):
         return False, 0, None
     fst = fleet_sts.get(sid) or {}
     fails = int(fst.get("fails") or 0)
     if fails == 0 and not fst.get("down") and (fst.get("sample") or fst.get("last")):
         return True, 0, None
+    grace = host_op_grace(sid, fid=hid if hid != sid else None, now=now, last_ok=last_ok, cur_op=o, renew_st=renew_st)
+    if grace is not None and not grace.get("allow_recover"):
+        return False, 0, None
     return False, fails, fst.get("since")
 
 
@@ -5388,15 +6061,20 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
                         cfg: dict | None = None) -> list[tuple[float, dict, bool, bool]]:
     """清除已恢复主机的记录，按「上次检查时刻（未查优先防饥饿）> 唤醒/公用池故障/专用池故障/普通失联 > 失联起点」排序。"""
     checked = ar.get("checked") or {}
+    cur_op = op()
+    renew_st = R.state()
+    from . import overview as O
+    raw_hm = load_json(O.state_dir() / "health.json", {})
+    health_map: dict[str, dict] = raw_hm if isinstance(raw_hm, dict) else {}
     cands: list[tuple[tuple[float, int, float], float, dict, bool, bool]] = []
     for s in slots:
         sid = s["id"]
         if FG.grab_active_for(sid) is not None:
             continue
-        info = _host_down_info(s, hosts_by_id, fleet_sts)
+        info = _host_down_info(s, hosts_by_id, fleet_sts, now=now, cur_op=cur_op, renew_st=renew_st, health_map=health_map)
         if info[0]:
             if any(sid in ar[k] for k in ("tried", "retry", "warned", "cooldown", "platform_fault", "wake", "checked")):
-                _clear_recover_host(sid)
+                _clear_recover_host(sid, online_at=_host_last_ok(s, hosts_by_id, fleet_sts, health_map=health_map))
             continue
         since = _confirmed_down_since(info, now, down_s)
         if since is None:
@@ -5408,7 +6086,7 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
             continue
         restart_enabled = auto_recover and sid not in ar["skip"]
         tried_rec = ar["tried"].get(sid)
-        if restart_enabled and _same_down(tried_rec, since):
+        if restart_enabled and (_is_unresolved_submit(tried_rec) or _same_down(tried_rec, since)):
             continue
         is_fault = bool(host_fault(sid, ar["platform_fault"]))
         if not restart_enabled and is_fault:
@@ -5471,6 +6149,8 @@ def recover_defer_borrow_return(sid: str, *, cfg: dict | None = None, t: float |
     if sid in (ar.get("skip") or {}):
         return False
     tried_rec = (ar.get("tried") or {}).get(sid)
+    if _is_unresolved_submit(tried_rec):
+        return False
     if isinstance(tried_rec, dict) and tried_rec.get("ok") is False:
         if down_since is None or _same_down(tried_rec, down_since):
             return False
@@ -5531,7 +6211,7 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             return ev, True, True, False
         if ev.state == "terminal" and ev.identity_ok:
             _pace_next()
-            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human)
+            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human, pool_fallback=True)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=inv, roles_by_id=roles_by_id,
                                 human=_pace_next, raise_errors=True,
                                 max_alt_roles=3 if not inv.history_complete else None)
@@ -5547,12 +6227,14 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
         ev = None
 
     _pace_next()
-    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human)
+    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human, pool_fallback=True)
     truncated = not inv.history_complete
-    active = [j for j in inv.exact(task_name=s["job"], pool_name=s["pool"]) if _job_active(j)]
+    exact = inv.exact(task_name=s["job"], pool_name=s["pool"])
+    active = [j for j in exact if _job_active(j)]
+    has_unknown = any(_row_status_ambiguous(j) for j in exact)
     fault_confirmed = _match_active_fault_job(cli, s, slots, active, known_id if id_bound else None,
                                               truncated, roles_by_id=roles_by_id, human=_pace_next)
-    return ev, fault_confirmed, bool(active), truncated
+    return ev, fault_confirmed, bool(active or has_unknown), truncated or has_unknown
 
 
 def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
@@ -5771,7 +6453,7 @@ def _grab_check_source_and_old_job(
     brec = boot().get(old["id"])
     roles_by_id: dict[str, list[dict]] = {}
     r.human()
-    inv = P.job_inventory(cli, task_name=old["job"], pool_name=old["pool"], max_pages=2, human=r.human)
+    inv = P.job_inventory(cli, task_name=old["job"], pool_name=old["pool"], max_pages=2, human=r.human, pool_fallback=True)
     ev = _job_evidence(cli, old, boot_rec=brec, inventory=inv, roles_by_id=roles_by_id, human=r.human)
     locked_jid = str(task.get("source_job_id") or "").strip() or None
     if ev.state == "terminal" and ev.identity_ok:
@@ -6150,11 +6832,14 @@ def _grab_submit_and_handoff(
 
     def _on_submitted(ret_id: str | None, sub_t: float) -> None:
         if ret_id is not None:
-            FG.update_task(
-                task_id,
-                lambda x: (x.get("attempt") or {}).update(new_job_id=str(ret_id), submit_at=round(sub_t)),
-                now=now_fn(),
-            )
+            def _save_sub(x: dict[str, Any]) -> None:
+                a = x.get("attempt")
+                if isinstance(a, dict):
+                    a.update(new_job_id=str(ret_id), submit_at=round(sub_t))
+                    if not a.get("orig_new_job_id"):
+                        a["orig_new_job_id"] = str(ret_id)
+
+            FG.update_task(task_id, _save_sub, now=now_fn())
 
     def _on_refused() -> None:
         nonlocal sent_local
@@ -6460,6 +7145,7 @@ def run_grab(
         )
         FG.clear_warned(task_id, "busy")
         full_note = f"{done_note}；{up_note}" if up_note else done_note
+        _mark_op_done_host(new_srv["id"], done_t)
         r.done(full_note)
         log_events([{"kind": "grab_done", "host": new_srv["id"], "who": task.get("holder"),
                      "msg": f"自动抢卡任务 {task_id} 完成：{full_note}"}], done_t)
@@ -6474,6 +7160,25 @@ def run_grab(
         )
     finally:
         _trigger_wake()
+
+
+def _revoke_grab_reconcile_reset(task_id: str, *, now: float | None = None) -> None:
+    """发起新一轮抢卡核对（无论经 start_grab_reconcile HTTP 入口还是直接调用 run_grab_reconcile）前，
+    即时撤销上一轮 reconcile_no_new_job=True，防止配置检查、登录、翻页或角色异常残留过期重置许可（#1150）。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    st_all = FG.load_state(strict=True)
+    task = next((x for x in st_all["tasks"] if str(x.get("id") or "").strip() == tid), None)
+    if task is None:
+        return
+    canon_id = str(task["id"])
+    if (task.get("attempt") or {}).get("reconcile_no_new_job"):
+        FG.update_task(
+            canon_id,
+            lambda x: (x.setdefault("attempt", {})).update(reconcile_no_new_job=False, reconcile_new_state="unknown"),
+            now=board_now() if now is None else float(now),
+        )
 
 
 def run_grab_reconcile(
@@ -6491,45 +7196,134 @@ def run_grab_reconcile(
             raise P.PlatformError(f"找不到抢卡任务 {task_id}")
         if task.get("status") not in ("needs_reconcile", "cleanup_failed"):
             raise P.PlatformError(f"任务 {task_id} 状态为 {task.get('status')}，无需核对")
+        att = dict(task.get("attempt") or {})
+        _revoke_grab_reconcile_reset(task_id, now=now_fn())
         platform_conf(cfg)
         cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
-        att = dict(task.get("attempt") or {})
         notes: list[str] = []
         new_jid = P.job_id({"id": att.get("new_job_id")})
+        orig_jid = P.job_id({"id": att.get("orig_new_job_id")}) or new_jid
+        if orig_jid and not att.get("orig_new_job_id"):
+            att["orig_new_job_id"] = orig_jid
+        want_port = str(att.get("port")) if att.get("port") not in (None, "") else None
+        need_port = bool(want_port and hasattr(cli, "roles"))
         new_state = "unknown"
         no_new_job = False
         if new_jid:
             r.human()
-            roles = cli.roles(new_jid)
-            new_state, _ = _roles_state(roles)
-            notes.append(f"新作业 {new_jid}：{new_state}")
-        elif att.get("job_name"):
+            try:
+                roles = cli.roles(new_jid)
+            except P.AuthError:
+                raise
+            except (P.PlatformError, OSError):
+                roles = []
+            r_list = roles if isinstance(roles, list) else []
+            r_ports = P.roles_ssh_ports(r_list) if r_list else set()
+            port_mismatch = bool(want_port and r_ports and not P.roles_port_ok(r_list, want_port))
+            port_ok = (not need_port) or (want_port is not None and bool(r_list) and P.roles_port_ok(r_list, want_port))
+            if port_mismatch:
+                notes.append(f"已保存新作业 {new_jid} 端口与 22→{want_port} 不符，转列表核对")
+            elif need_port and not port_ok:
+                if r_list:
+                    notes.append(f"已保存新作业 {new_jid} 缺少 22→{want_port} 端口证据，转列表核对")
+            else:
+                new_state, _ = _roles_state(r_list)
+                if new_state != "unknown" or not att.get("job_name"):
+                    notes.append(f"新作业 {new_jid}：{new_state}")
+        if new_state == "unknown" and att.get("job_name"):
             r.human()
             reconcile_pool = str(FG.task_active_target(task)["pool"])
             inv = P.job_inventory(cli, task_name=str(att["job_name"]), pool_name=reconcile_pool,
-                                  max_pages=2, human=r.human)
+                                  max_pages=2, human=r.human, pool_fallback=True)
             before_set = set(att.get("before_ids") or [])
-            cands = [x for x in inv.exact(task_name=str(att["job_name"]), pool_name=reconcile_pool)
-                     if P.job_id(x) not in before_set]
-            if len(cands) == 1:
-                found_id = P.job_id(cands[0])
+            before_max = _opt_ts(att.get("before_max_created"))
+            sub_at = _opt_ts(att.get("submit_at"))
+            raw_cands = [x for x in inv.exact(task_name=str(att["job_name"]), pool_name=reconcile_pool)
+                         if P.job_id(x) not in before_set]
+            verified: list[tuple[dict, list[dict] | None]] = []
+            unverified_n = 0
+            for x in raw_cands:
+                cid = P.job_id(x)
+                if cid is None:
+                    # 缺 ID 行不得认领，也不得覆盖已保存的原始返回 ID
+                    unverified_n += 1
+                    continue
+                cts = parse_time(x.get("createTime"))
+                if cts is None:
+                    # 缺失 createTime 无法排除历史同名作业，统一记未核实
+                    unverified_n += 1
+                    continue
+                if before_max is not None and cts < before_max - 60:
+                    continue
+                if sub_at is not None and cts < sub_at - SUBMIT_CLOCK_SKEW_S:
+                    continue
+                c_roles: list[dict] | None = None
+                if need_port and want_port is not None:
+                    r.human()
+                    try:
+                        rr = cli.roles(cid)
+                        c_roles = rr if isinstance(rr, list) else None
+                    except P.AuthError:
+                        raise
+                    except (P.PlatformError, OSError):
+                        unverified_n += 1
+                        continue
+                    if not c_roles:
+                        unverified_n += 1
+                        continue
+                    c_ports = P.roles_ssh_ports(c_roles)
+                    if c_ports and not P.roles_port_ok(c_roles, want_port):
+                        continue
+                    if not P.roles_port_ok(c_roles, want_port):
+                        unverified_n += 1
+                        continue
+                verified.append((x, c_roles))
+            if len(verified) == 1 and unverified_n == 0:
+                row0, roles0 = verified[0]
+                found_id = P.job_id(row0)
+                assert found_id is not None
                 att["new_job_id"] = found_id
-                new_state = "active" if _job_active(cands[0]) else "terminal"
+                r_st, _ = _roles_state(roles0) if roles0 else ("unknown", False)
+                if r_st != "unknown":
+                    new_state = r_st
+                elif _job_active(row0):
+                    new_state = "active"
+                elif _row_confirmed_stopped(row0):
+                    new_state = "terminal"
+                else:
+                    new_state = "unknown"
                 notes.append(f"定位到新作业 {found_id}：{new_state}")
-            elif not cands and inv.history_complete:
-                no_new_job = True
-                new_state = "absent"
-                notes.append("平台完整核对未发现新作业，可选择重置守候或关闭")
+            elif not verified and unverified_n == 0 and inv.history_complete:
+                if orig_jid:
+                    # 平台曾返回候选 ID，角色与列表暂未查到时不标 absent/no_new_job，禁止开放 reset_waiting 造成重提
+                    notes.append(f"已保存返回作业 ID {orig_jid} 但暂未查到状态，保持待核对")
+                else:
+                    no_new_job = True
+                    new_state = "absent"
+                    notes.append("平台完整核对未发现新作业，可选择重置守候或关闭")
             else:
-                notes.append(f"找到 {len(cands)} 条可能候选（完整={inv.history_complete}），需人工核对")
+                notes.append(f"找到 {len(verified)} 条已核实 / {unverified_n} 条未核实候选（完整={inv.history_complete}），需人工核对")
+        # 本轮已定位新作业或非 absent 时，在查旧作业前即先持久化已确认的新作业证据，防旧作业 AuthError 丢弃证据（#1150）
+        if not no_new_job and (att.get("new_job_id") or new_state != "unknown"):
+            FG.update_task(
+                task_id,
+                lambda x: (x.setdefault("attempt", {})).update(att, reconcile_no_new_job=False, reconcile_new_state=new_state),
+                now=now_fn(),
+            )
         old_state = None
         if task.get("mode") == "migrate" and task.get("source_job_id"):
             r.human()
-            o_roles = cli.roles(str(task["source_job_id"]))
-            old_state, _ = _roles_state(o_roles)
-            notes.append(f"旧作业 {task['source_job_id']}：{old_state}")
-            if old_state == "terminal":
-                att["old_stopped"] = True
+            try:
+                o_roles = cli.roles(str(task["source_job_id"]))
+                old_state, _ = _roles_state(o_roles)
+                notes.append(f"旧作业 {task['source_job_id']}：{old_state}")
+                if old_state == "terminal":
+                    att["old_stopped"] = True
+            except P.AuthError:
+                raise
+            except (P.PlatformError, OSError) as oexc:
+                old_state = "unknown"
+                notes.append(f"旧作业 {task['source_job_id']} 查询失败（{oexc}），已保留新作业核对结果")
 
         summary_txt = "；".join(notes) or "已核对"
 
@@ -6676,8 +7470,10 @@ def start_grab_reconcile(cfg: dict, task_id: str, *, rev: object = None, account
     task = FG._find_task(st, task_id, rev)
     if task.get("status") not in ("needs_reconcile", "cleanup_failed"):
         raise FG.GrabError(f"任务 {task_id} 当前状态为 {task.get('status')}，无需核对", code=409)
+    canon_id = str(task["id"])
+    _revoke_grab_reconcile_reset(canon_id)
     ids = [task["sid"]] if task.get("sid") else []
-    start("grab_reconcile", cfg, ids=ids, account=account, task_id=task_id)
+    start("grab_reconcile", cfg, ids=ids, account=account, task_id=canon_id)
     return FG.view(cfg)
 
 
@@ -7519,11 +8315,14 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
     drain_s = R.drain_margin_s(cfg)
     warn_s = float(cfg.get("force_warn_min", 60)) * 60
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
-    busy_ids = set(cur_op.get("ids") or []) if cur_op and cur_op.get("active") else set()
+    raw_done_at = (cur_op or {}).get("done_at")
+    done_at_set = set(raw_done_at.keys()) if isinstance(raw_done_at, dict) else set()
+    busy_ids = {str(i) for i in (cur_op.get("ids") or []) if i and str(i) not in done_at_set} if cur_op and cur_op.get("active") else set()
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
     rst = R.state()
     boots = boot()
+    ar_rec = auto_recover_state()
     out: dict[str, str] = {}
     for s in slots:
         sid = s["id"]
@@ -7551,6 +8350,9 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
             continue
         if _pending_service(s, boots.get(sid, {})):
             out[sid] = "请先完成远端恢复"
+        elif _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid)) or (
+                hid != sid and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid))):
+            out[sid] = "上次提交结果未确认，已硬熔断待核对"
         elif not logged_in:
             if sess.get("tripped"):
                 out[sid] = "平台自动续登已熔断"
