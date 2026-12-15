@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import shutil
@@ -386,6 +387,18 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
     (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
     own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
+    # 为所有可见算力池写出 24h / 7d 双视角离线合成历史曲线（供 /api/pool/<id>/series.json 零 404 预览，#1153）
+    is_adm = (not who) or (who[0].role == "admin")
+    for p in (snap.get("pool") or {}).get("pools") or []:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        pdir = out / "api" / "pool" / str(p["id"])
+        pdir.mkdir(parents=True, exist_ok=True)
+        ng = max(1, int(p.get("gpus") or 4))
+        nh = max(1, int(p.get("total") or len(p.get("hosts") or ()) or 2))
+        for rk in ("24h", "7d"):
+            ser = S.pool_series(str(p["id"]), rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
+            (pdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
     return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
 
 
@@ -399,6 +412,45 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         u = urlsplit(self.path)
+        pool_pfx = self.prefix + "/api/pool/"
+        if u.path.startswith(pool_pfx) and u.path.endswith("/series.json"):
+            pid = u.path[len(pool_pfx):-len("/series.json")]
+            if pid and "/" not in pid:
+                qs = parse_qs(u.query, keep_blank_values=True)
+                raw_r = qs.get("range")
+                rk = "24h" if raw_r is None else (raw_r[0].strip() if len(raw_r) == 1 else "")
+                if rk not in ("24h", "7d"):
+                    body = json.dumps({"error": "range 参数仅支持 24h 或 7d"}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                f_path = Path(self.translate_path(f"{pool_pfx}{pid}/series_{rk}.json"))
+                if f_path.is_file():
+                    body = f_path.read_bytes()
+                    etag = f'"preview-{pid}-{rk}-{hashlib.sha256(body).hexdigest()[:12]}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "private, no-cache")
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"error": "没有这个算力池或无权查看"}, ensure_ascii=False).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         if u.path == self.prefix + "/records.json" and u.query:
             rec_path = Path(self.translate_path(self.prefix + "/records.json"))
             if rec_path.is_file():

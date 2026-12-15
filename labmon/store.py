@@ -2625,14 +2625,17 @@ def _is_finished_run(
     return bool(starts and any(abs(s - t0) <= 1.5 for s in starts))
 
 
-def _collect_running_totals_buckets(
-    proj_set: set[str] | None,
+def iter_active_running_jobs(
     hosts: Iterable[Mapping[str, Any]] | None,
-    now: float | None,
-) -> _TotalsDeltas:
-    """采集在线主机在跑任务的去重实时增量，按 (project, host, gpu) 聚合（#1128/#1131）。"""
+    now: float | None = None,
+    *,
+    projects: set[str] | None = None,
+) -> Iterator[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, float, str | None]]:
+    """遍历在线、未归还、worker 新鲜主机上尚未落库 usage 的有效在跑任务（唯一实现，#1128/#1131/#1153）：
+    统一过滤 returned/error/worker_up=False，以主机 status.t 为实时截止时刻，
+    并经 _finished_run_index / _is_finished_run（含 root/queue/1.5s 容差与零贡献记录）去重防双算。"""
     if hosts is None:
-        return {}
+        return
     fallback_now = util.now() if now is None else float(now)
     cands: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, float, str | None]] = []
     min_t0: float | None = None
@@ -2658,17 +2661,27 @@ def _collect_running_totals_buckets(
             if not isinstance(job, Mapping):
                 continue
             jp = job.get("project")
-            if proj_set is not None and (not jp or str(jp) not in proj_set):
+            if projects is not None and (not jp or str(jp) not in projects):
                 continue
             t0 = _as_num(job.get("t0"))
             if t0 is not None:
                 min_t0 = t0 if min_t0 is None else min(min_t0, t0)
             cands.append((hid, job, info, host_now, accel))
     done_idx = _finished_run_index([c[0] for c in cands if c[0]], min_t0 - 2.0) if (cands and min_t0 is not None) else {}
-    out: _TotalsDeltas = {}
     for hid, job, info, host_now, accel in cands:
         if _is_finished_run(done_idx, hid, job):
             continue
+        yield hid, job, info, host_now, accel
+
+
+def _collect_running_totals_buckets(
+    proj_set: set[str] | None,
+    hosts: Iterable[Mapping[str, Any]] | None,
+    now: float | None,
+) -> _TotalsDeltas:
+    """采集在线主机在跑任务的去重实时增量，按 (project, host, gpu) 聚合（#1128/#1131）。"""
+    out: _TotalsDeltas = {}
+    for hid, job, info, host_now, accel in iter_active_running_jobs(hosts, now, projects=proj_set):
         _add_totals_items(out, running_job_totals(job, info, host_now, accel=accel), host=hid)
     return out
 

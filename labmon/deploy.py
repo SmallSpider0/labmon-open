@@ -615,6 +615,7 @@ def _diag_caches(root: Path) -> dict:
         ("records", "_RECORDS_CACHE"),
         ("events", "_EVENTS_RESP_CACHE"),
         ("host_series", "_HOST_SERIES_CACHE"),
+        ("pool_series", "_POOL_SERIES_CACHE"),
         ("overview_occ", "_OVERVIEW_OCC_CACHE"),
         ("disk_detail", "_DISK_DETAIL_CACHE"),
     )

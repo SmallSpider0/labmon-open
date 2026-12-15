@@ -43,6 +43,134 @@ def _series(n: int, lim: float, gpus: int) -> list[dict]:
              "gpu": [[20000 + 100 * (k % 9), 46068, 90.0 - (k % 5)] + ([0.0 if g else 70.0 + k % 9] if k >= n // 2 else []) for g in range(gpus)]} for k in range(n)]
 
 
+def pool_series(pid: str = "shared", range_key: str = "24h", *, admin: bool = True, now: float = NOW, gpus: int = 4, hosts_total: int = 2) -> dict:
+    """合成算力池历史用量响应（24h 144 桶 / 7d 168 桶，含少量空桶断线与双视角占用分布，供离线预览与契约单测共用，#1153）。"""
+    import math
+
+    bucket_s, n = (3600, 168) if range_key == "7d" else (600, 144)
+    end_ts = int(now // bucket_s) * bucket_s
+    start_ts = end_ts - n * bucket_s
+    ts = [start_ts + i * bucket_s for i in range(n)]
+    gap_set = {n // 5, n // 5 + 1} if n >= 20 else set()
+    vram_tot_val = round(max(1, gpus) * 48.0, 1)
+    cpu_tot_val = round(max(1, hosts_total) * 32.0, 1)
+    mem_tot_val = round(max(1, hosts_total) * 128.0, 1)
+
+    gpu_arr: list[float | None] = []
+    vram_pct: list[float | None] = []
+    vram_used: list[float | None] = []
+    vram_total: list[float | None] = []
+    cpu_pct: list[float | None] = []
+    cpu_used: list[float | None] = []
+    cpu_total: list[float | None] = []
+    mem_pct: list[float | None] = []
+    mem_used: list[float | None] = []
+    mem_total: list[float | None] = []
+    hosts_n: list[int] = []
+
+    for i in range(n):
+        if i in gap_set:
+            for arr in (gpu_arr, vram_pct, vram_used, vram_total, cpu_pct, cpu_used, cpu_total, mem_pct, mem_used, mem_total):
+                arr.append(None)
+            hosts_n.append(0)
+            continue
+        wave = 0.5 + 0.35 * math.sin(i * 0.14) + 0.12 * math.cos(i * 0.05)
+        g_v = round(max(6.0, min(98.0, 18.0 + 74.0 * wave)), 1)
+        vp = round(max(10.0, min(96.0, 24.0 + 66.0 * wave)), 1)
+        vu = round(vram_tot_val * vp / 100.0, 1)
+        cp = round(max(8.0, min(94.0, 20.0 + 58.0 * (0.5 + 0.4 * math.sin(i * 0.11 + 0.6)))), 1)
+        cu = round(cpu_tot_val * cp / 100.0, 1)
+        mp = round(max(15.0, min(92.0, 30.0 + 46.0 * (0.5 + 0.35 * math.cos(i * 0.09)))), 1)
+        mu = round(mem_tot_val * mp / 100.0, 1)
+        gpu_arr.append(g_v)
+        vram_pct.append(vp)
+        vram_used.append(vu)
+        vram_total.append(vram_tot_val)
+        cpu_pct.append(cp)
+        cpu_used.append(cu)
+        cpu_total.append(cpu_tot_val)
+        mem_pct.append(mp)
+        mem_used.append(mu)
+        mem_total.append(mem_tot_val)
+        hosts_n.append(hosts_total)
+
+    def _avg_pk(vals: list[float | None]):
+        pts = [(i, v) for i, v in enumerate(vals) if v is not None]
+        if not pts:
+            return None, None, None, None
+        avg_v = round(sum(v for _, v in pts) / len(pts), 1)
+        pi, pv = max(pts, key=lambda x: x[1])
+        return avg_v, pv, ts[pi], pi
+
+    ga, gp, gts, _ = _avg_pk(gpu_arr)
+    va, vp_k, vts, vi = _avg_pk(vram_pct)
+    cua, cupk, cu_ts, _ = _avg_pk(cpu_used)
+    cpa, cppk, cp_ts, ci = _avg_pk(cpu_pct)
+    ma, mp_k, mts, mi = _avg_pk(mem_pct)
+
+    bh = bucket_s / 3600.0
+    g_scale = max(1.0, float(gpus))
+    a_g = [round(g_scale * (0.38 + 0.16 * math.sin(i * 0.12)), 2) if i not in gap_set else 0.0 for i in range(n)]
+    b_g = [round(g_scale * (0.24 + 0.12 * math.cos(i * 0.15)), 2) if i not in gap_set else 0.0 for i in range(n)]
+    c_g = [round(g_scale * (0.12 + 0.08 * math.sin(i * 0.2 + 1.0)), 2) if i not in gap_set and i % 3 != 0 else 0.0 for i in range(n)]
+    a_c = [round(v * 6.0, 2) for v in a_g]
+    b_c = [round(v * 5.0, 2) for v in b_g]
+    c_c = [round(v * 4.0, 2) for v in c_g]
+
+    if admin:
+        usage: dict = {
+            "scope": "admin",
+            "members": [
+                {"key": "boss", "label": "boss", "gpu_h": round(sum(a_g) * bh, 2), "cpu_h": round(sum(a_c) * bh, 2), "gpu": a_g, "cpu": a_c},
+                {"key": "amy", "label": "OWNER", "gpu_h": round(sum(b_g) * bh, 2), "cpu_h": round(sum(b_c) * bh, 2), "gpu": b_g, "cpu": b_c},
+                {"key": "bob", "label": "PERSON3", "gpu_h": round(sum(c_g) * bh, 2), "cpu_h": round(sum(c_c) * bh, 2), "gpu": c_g, "cpu": c_c},
+            ],
+        }
+    else:
+        oth_g = [round(a_g[i] + c_g[i], 2) for i in range(n)]
+        oth_c = [round(a_c[i] + c_c[i], 2) for i in range(n)]
+        usage = {
+            "scope": "user",
+            "mine": {"gpu_h": round(sum(b_g) * bh, 2), "cpu_h": round(sum(b_c) * bh, 2), "gpu": b_g, "cpu": b_c},
+            "others": {"gpu_h": round(sum(oth_g) * bh, 2), "cpu_h": round(sum(oth_c) * bh, 2), "gpu": oth_g, "cpu": oth_c},
+        }
+
+    return {
+        "id": pid,
+        "range": range_key,
+        "generated": now,
+        "start": start_ts,
+        "end": end_ts,
+        "bucket_s": bucket_s,
+        "ts": ts,
+        "hosts_total": hosts_total,
+        "covered_buckets": sum(1 for x in hosts_n if x > 0),
+        "metrics": {
+            "gpu": gpu_arr,
+            "vram_pct": vram_pct,
+            "vram_used": vram_used,
+            "vram_total": vram_total,
+            "cpu_pct": cpu_pct,
+            "cpu_used": cpu_used,
+            "cpu_total": cpu_total,
+            "mem_pct": mem_pct,
+            "mem_used": mem_used,
+            "mem_total": mem_total,
+            "hosts_n": hosts_n,
+        },
+        "summary": {
+            "gpu": {"avg": ga, "peak": gp, "peak_ts": gts},
+            "vram": {"avg_pct": va, "peak_pct": vp_k, "peak_used": vram_used[vi] if vi is not None else None, "peak_total": vram_total[vi] if vi is not None else None, "peak_ts": vts},
+            "cpu": {"avg_used": cua, "avg_pct": cpa, "peak_used": cupk, "peak_used_ts": cu_ts,
+                    "peak_pct": cppk, "peak_pct_ts": cp_ts,
+                    "peak_pct_used": cpu_used[ci] if ci is not None else None,
+                    "peak_ts": cp_ts if cp_ts is not None else cu_ts},
+            "mem": {"avg_pct": ma, "peak_pct": mp_k, "peak_used": mem_used[mi] if mi is not None else None, "peak_total": mem_total[mi] if mi is not None else None, "peak_ts": mts},
+        },
+        "usage": usage,
+    }
+
+
 def _dur(name: str, mins: float, cls: str) -> dict:
     return {"min": mins, "src": "同类近 3 次 实际/估时 ×0.90", "k": 0.9, "cls": cls}
 

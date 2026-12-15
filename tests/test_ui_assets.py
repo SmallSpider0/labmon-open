@@ -228,6 +228,7 @@ class PageContractTest(LargeTest):
             v_adm = users.view(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, lite=True)
             v_usr = users.view(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}), lite=True)
             v_out = users.view(users.Ident("carol", "user", frozenset({"read"}), "session", ""), snap, users.Access(set(), set(), set()), lite=True)
+            self._check_pool_series_contract(root, snap)
         adm_p, usr_p = v_adm["pool"]["pools"][0], v_usr["pool"]["pools"][0]
         self.assertGreaterEqual(adm_p["online"], 1, "契约校验样本主机必须真实在线")
         self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
@@ -252,6 +253,19 @@ class PageContractTest(LargeTest):
         })
         self.check_types(root, {"OverviewSnap": v_usr, "PoolUserStat": [r for r in usr_p["user_stats"] if r.get("self")][0]})
         self.check_types(root, {"OverviewSnap": v_out})
+
+    def _check_pool_series_contract(self, root, snap):
+        ps_adm = users.view_pool_series(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, "a100", "24h")
+        ps_usr = users.view_pool_series(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, "a100", "24h", users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}))
+        ps_out = users.view_pool_series(users.Ident("carol", "user", frozenset({"read"}), "session", ""), snap, "a100", "24h", users.Access(set(), set(), set()))
+        self.assertIsNotNone(ps_adm)
+        self.assertIsNotNone(ps_usr)
+        self.assertIsNone(ps_out)
+        self.assertEqual(ps_adm["usage"]["scope"], "admin")
+        self.assertEqual(ps_usr["usage"]["scope"], "user")
+        self.assertNotIn("members", ps_usr["usage"])
+        self.check_types(root, {"PoolSeriesResp": ps_adm})
+        self.check_types(root, {"PoolSeriesResp": ps_usr})
 
     def check_types(self, root, samples):
         shutil.copyfile(C.HERE / "types/api.d.ts", root / "api.d.ts")

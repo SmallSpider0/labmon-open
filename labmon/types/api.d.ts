@@ -165,6 +165,66 @@ export interface PoolSnap {
   pools: readonly PoolItem[];
 }
 
+export interface PoolSeriesAdminMember {
+  key: string;
+  label: string;
+  other?: boolean;
+  gpu_h: number;
+  cpu_h: number;
+  gpu: readonly number[];
+  cpu: readonly number[];
+}
+
+export interface PoolSeriesUserBucket {
+  gpu_h: number;
+  cpu_h: number;
+  gpu: readonly number[];
+  cpu: readonly number[];
+}
+
+export interface PoolSeriesResp {
+  id: string;
+  range: "24h" | "7d";
+  generated: number | null;
+  start: number;
+  end: number;
+  bucket_s: number;
+  ts: readonly number[];
+  hosts_total: number;
+  covered_buckets: number;
+  metrics: {
+    gpu: readonly (number | null)[];
+    vram_pct: readonly (number | null)[];
+    vram_used: readonly (number | null)[];
+    vram_total: readonly (number | null)[];
+    cpu_pct: readonly (number | null)[];
+    cpu_used: readonly (number | null)[];
+    cpu_total: readonly (number | null)[];
+    mem_pct: readonly (number | null)[];
+    mem_used: readonly (number | null)[];
+    mem_total: readonly (number | null)[];
+    hosts_n: readonly number[];
+  };
+  summary: {
+    gpu: {avg: number | null; peak: number | null; peak_ts: number | null};
+    vram: {avg_pct: number | null; peak_pct: number | null; peak_used: number | null; peak_total: number | null; peak_ts: number | null};
+    cpu: {
+      avg_used: number | null;
+      avg_pct: number | null;
+      peak_used: number | null;
+      peak_used_ts?: number | null;
+      peak_pct: number | null;
+      peak_pct_ts?: number | null;
+      peak_pct_used?: number | null;
+      peak_ts: number | null;
+    };
+    mem: {avg_pct: number | null; peak_pct: number | null; peak_used: number | null; peak_total: number | null; peak_ts: number | null};
+  };
+  usage:
+    | {scope: "admin"; members: readonly PoolSeriesAdminMember[]}
+    | {scope: "user"; mine: PoolSeriesUserBucket; others: PoolSeriesUserBucket};
+}
+
 export interface ProjectTotals {
   gpu_h: number;
   cpu_h: number;

@@ -178,6 +178,7 @@ function render(how) {
   accLeave(r);
   standaloneLeave(r);
   clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
+  if (r.kind !== "pool") poolHistClear();
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -401,13 +402,40 @@ document.addEventListener("input", e => {               // 输入框的值先记
 
 // 悬停提示的外壳在 common.js（tipBind）；这里只管小曲线的十字线（XH：正画着十字线的组）与嵌着的项目页
 const frameTip = () => { try { frameWin()?.hideTip?.(); } catch (e) {} };   // 项目页同源：替它收起留下的提示
-let XH = null;
-const xhHide = () => { if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; } };
+let XH = null, PH_XH = null;
+const xhHide = () => {
+  if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; }
+  if (PH_XH) {
+    document.querySelectorAll("svg.ph-svg .ph-xh").forEach(l => l.setAttribute("visibility", "hidden"));
+    document.querySelectorAll(".ph-plot .ph-dot").forEach(d => { /** @type {HTMLElement} */ (d).hidden = true; });
+    PH_XH = null;
+  }
+};
 tipBind({
   hover(e) {
     if (FRAME) frameTip();                         // 光标在本页：项目页（iframe）里留下的提示一定过时了
+    const phSv = e.target.closest?.("svg.ph-svg"), pg = phSv && PHKG[phSv.dataset.phg];
+    if (pg) {
+      if (XH) xhHide();
+      if (PH_XH && PH_XH !== phSv.dataset.phg) xhHide();
+      const r = phSv.getBoundingClientRect();
+      if (!(r.width > 0)) return;
+      const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      const idx = pg.n > 1 ? Math.round(frac * (pg.n - 1)) : 0;
+      const sx = pg.xOf(idx);
+      const xl = phSv.querySelector(".ph-xh");
+      if (xl) { xl.setAttribute("x1", sx); xl.setAttribute("x2", sx); xl.setAttribute("visibility", "visible"); }
+      const dl = /** @type {HTMLElement | null} */ (phSv.parentElement?.querySelector?.(".ph-dot") || null);
+      if (dl) {
+        const yp = pg.yPct ? pg.yPct(idx) : null;
+        if (yp != null) { dl.style.left = `${pg.xPct(idx)}%`; dl.style.top = `${yp}%`; dl.hidden = false; }
+        else dl.hidden = true;
+      }
+      PH_XH = phSv.dataset.phg;
+      return [pg.at(idx), phSv];
+    }
     const sv = e.target.closest?.("svg.spark"), g = sv && SPKG[sv.dataset.grp];
-    if (XH !== sv?.dataset.grp) xhHide();
+    if (XH !== sv?.dataset.grp || PH_XH) xhHide();
     if (!g) return;
     const r = sv.getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));     // 小曲线：同组一起画十字线
     for (const l of document.querySelectorAll(`svg.spark[data-grp="${CSS.escape(sv.dataset.grp)}"] .xh`)) {
@@ -433,7 +461,11 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
   if (e.target.matches?.("details[data-pfold]")) {
     const k = e.target.dataset.pfold;
-    if (k) { if (e.target.open) POOL_FOLDS.add(k); else POOL_FOLDS.delete(k); }
+    if (k) {
+      if (k.startsWith("racks:")) poolRacksSetOpen(k.slice(6), e.target.open);
+      else if (e.target.open) POOL_FOLDS.add(k);
+      else POOL_FOLDS.delete(k);
+    }
   }
   if (e.target.matches?.("details[data-plfold]") && PM) {
     const k = e.target.dataset.plfold;
@@ -488,7 +520,7 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); return inp ? e.target.blur() : closeDrw(); }
     if (!inp && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); return stepDrw(e.key === "ArrowLeft" ? -1 : 1); }
   }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
@@ -508,14 +540,23 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
   if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
+  const phTab = e.target.closest?.("[data-ph-tab]");
+  if (phTab) return poolHistAct("tab", phTab.dataset.pid, phTab.dataset.phTab);
+  const phRng = e.target.closest?.("[data-ph-range]");
+  if (phRng) return poolHistAct("range", phRng.dataset.pid, phRng.dataset.phRange);
+  const phMet = e.target.closest?.("[data-ph-metric]");
+  if (phMet) return poolHistAct("metric", phMet.dataset.pid, phMet.dataset.phMetric);
+  const phRetry = e.target.closest?.("[data-ph-retry]");
+  if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
+  // 仅拦截可点 div 标题行的 tbl: 折叠开关；<details data-pfold> 交浏览器原生 <summary> 与 toggle 监听器处理，绝不吞掉展开内容区内的 [data-go]/[data-drw]/按钮点击
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
-    const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
-    if (kind === "tbl") {
+    const v = pf.dataset.pfold || "";
+    if (v.startsWith("tbl:")) {
+      const key = v.slice(4);
       const f = ST.get("tblPoolFold", {}); f[key] = !f[key]; ST.set("tblPoolFold", f);
       return render("keep");
     }
-    return;
   }
   if (LP_FIRED && e.target.closest?.("#tabbar")) { LP_FIRED = false; e.preventDefault(); return; }
   const tb = e.target.closest?.("[data-tb]");
@@ -872,6 +913,7 @@ async function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => render(false), signal => {
     OCC_FULL.errGen = null; DISK_DET.errGen = null;
     for (const v of Object.values(HSER)) v.errGen = null;
+    for (const v of Object.values(PSER)) v.errGen = null;
     return poll(signal);
   });
 }
