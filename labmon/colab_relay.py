@@ -247,31 +247,32 @@ def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> N
         os.unlink(path)
 
 
-def exec_remote(
+def exec_source_with_env(
     runner: Runner,
     colab_bin: str,
-    entry: str,
-    args: dict[str, Any],
+    build_source: Callable[[str | None], str],
     *,
+    env: dict[str, str] | None = None,
+    entry: str = "",
     colab_config: str | None = None,
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
     wait: Callable[[float], None] = time.sleep,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
+    """经一次性临时文件安全通道（#1168）向 Colab VM 传递敏感环境变量并执行远端 Python 源码。
+
+    - 令牌绝不进 colab 命令行与远端源码文本；
+    - 上传后在远端读后即删，若执行异常或回包丢失则在 finally 补删远端临时文件；
+    - 校验远端标记 JSON 绝不回显任何 *_TOKEN 字段值。
+    """
     argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
-    env = None
-    if entry == "launch_detached":
-        args = args.copy()
-        env = args.pop("env", None)
-    remote_path = None
+    remote_path = "/content/.labmon_env_" + secrets.token_hex(16) if env else None
+    source = build_source(remote_path)
     if env:
-        if any(v and (v in str(argv) or v in str(args)) for k, v in env.items() if k.endswith("_TOKEN")):
-            raise ProbeError("启动参数含敏感信息，已拒绝发送")
-        remote_path = "/content/.labmon_env_" + secrets.token_hex(16)
-        args["env_path"] = remote_path
-    source = build_remote_py_source(entry, args)
+        for k, v in env.items():
+            if k.endswith("_TOKEN") and v and (v in str(argv) or v in source):
+                raise ProbeError("启动参数含敏感信息，已拒绝发送")
     try:
         if remote_path and env:
             upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
@@ -298,6 +299,45 @@ def exec_remote(
                 rc = -1
             if rc:
                 print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
+
+
+def exec_remote(
+    runner: Runner,
+    colab_bin: str,
+    entry: str,
+    args: dict[str, Any],
+    *,
+    colab_config: str | None = None,
+    server: str | None = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    wait: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
+    env = None
+    call_args = args
+    if entry == "launch_detached":
+        call_args = args.copy()
+        env = call_args.pop("env", None)
+
+    def _build(remote_path: str | None) -> str:
+        cur = call_args.copy()
+        if remote_path:
+            cur["env_path"] = remote_path
+        return build_remote_py_source(entry, cur)
+
+    return exec_source_with_env(
+        runner,
+        colab_bin,
+        _build,
+        env=env,
+        entry=entry,
+        colab_config=colab_config,
+        server=server,
+        timeout=timeout,
+        wait=wait,
+        deadline=deadline,
+    )
 
 
 def post_via_client(url: str, token: str, payload: dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> tuple[int, dict[str, Any]]:

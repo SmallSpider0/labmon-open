@@ -42,8 +42,8 @@
     labmon project push|pull [-c monitor.toml]               推送配置到看板（首次登记，每篇论文或每个研究课题一个项目）/ 拉回看板配置
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
-    labmon colab launch|keepalive|stop|sync|cleanup|relay [...]  个人 Colab 自助命令：脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
-                                                             同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
+    labmon colab launch|keepalive|stop|drive|sync|cleanup|relay [...]  个人/池 Colab 自助命令：脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
+                                                             纯 Python Google Drive v3 同步与断点协议（colab_drive.py）、同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
 
 只在看板服务那台机器上用的（管的是那台机器上的状态与秘密，不经接口）：
 
@@ -1078,8 +1078,9 @@ def cmd_notify(argv: list[str]) -> int:
 
 
 def cmd_colab(argv: list[str]) -> int:
-    """labmon colab sync / cleanup / relay / launch / keepalive / stop：个人 Colab 自助命令（同步个人 CU 摘要、清理已结束记录、本机侧中继上报、
-    经短 colab exec 脱离启动并核对上线、低频保活、停实例收尾，#675 见 colab_launch.py）。"""
+    """labmon colab sync / drive / cleanup / relay / launch / keepalive / stop：Colab 自助命令（同步 CU 摘要、纯 Python Google Drive v3 同步、
+    清理已结束记录、本机侧中继上报、经短 colab exec 脱离启动并核对上线、低频保活、停实例收尾，#675/#1172）。"""
+    from . import colab_drive as CD
     from . import colab_launch as CL
     from . import colab_relay as CR
     from . import ephemeral as EP
@@ -1087,10 +1088,14 @@ def cmd_colab(argv: list[str]) -> int:
 
     if argv[:1] == ["launch"] and not {"-h", "--help"} & set(CL.split_launch_argv(argv[1:])[0]):
         return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
+    if argv[:1] == ["drive"]:
+        return CD.drive_cli(argv[1:])
     ap = argparse.ArgumentParser(prog="labmon colab", description="个人 Google Colab 自助命令（绝不向看板上传 Google 凭据）")
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
                    help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
+    sub.add_parser("drive", add_help=False,
+                   help="纯 Python Google Drive v3 同步与 4-Pass Seqlock 断点协议（pull / push-ckpt / push-out，零 refresh_token 出本机）")
     kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活、每 15 分钟顺带同步 CU 余额，远端 labmon 进程退出或看板显示已释放就停")
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
@@ -1103,6 +1108,8 @@ def cmd_colab(argv: list[str]) -> int:
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
+    sp.add_argument("--pool-root", default=None, help="可选：共享池 Drive 根目录，沿用本次文件列表附带按人 + 共用资产空间汇总")
+    sp.add_argument("--pool-members", default=None, help="可选：当前在池成员用户名（逗号分隔），用于标记离池残留目录")
     subp = sub.add_parser("subscription", help="查看、设置或清除个人 Colab 月度订阅参数，按每月发放日与实时余额精确推算 CU 到期日")
     subp.add_argument("--grant-day", type=int, default=None, help="每月发放日（1–31，遇短月自动对齐月末）")
     subp.add_argument("--monthly-cu", type=float, default=None, help="每期月度赠额 CU（如 Pro 为 100，Pro+ 为 500）")
@@ -1132,7 +1139,12 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
+        members = [m.strip() for m in (a.pool_members or "").split(",") if m.strip()] if a.pool_members else None
+        return EP.sync_colab_usage(
+            colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run,
+            drive_remote=a.drive_remote, scan_drive=a.scan_drive,
+            pool_root=a.pool_root, pool_members=members,
+        )
     if a.sub == "subscription":
         return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":

@@ -136,6 +136,8 @@ PHASE_LABELS = {
     "postprocess": "收尾中",
     "grace": "保修中",
 }
+DRIVE_SYNC_STAGES = frozenset({"idle", "pulling", "pushing_ckpt", "pushing_out", "ok", "error"})
+DRIVE_SYNC_ERR_KINDS = frozenset({"auth", "rate_limit", "network", "fence", "seqlock", "manifest", "io", "other"})
 POSTPROCESS_MAX_MIN = 20                     # postprocess 收尾阶段 gpu_idle 豁免硬时长上限（分钟，#786）：防忘切回或卡死无限空烧 CU
 POSTPROCESS_MAX_S = POSTPROCESS_MAX_MIN * 60
 
@@ -1376,6 +1378,33 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
     return jobs
 
 
+def _norm_drive_sync(raw: object) -> dict | None:
+    """校验临时 Agent 心跳上报的 Google Drive 同步状态（唯一实现，#1172）：仅收白名单字段，绝不含令牌。"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    st = raw.get("stage")
+    if isinstance(st, str) and st.strip().lower() in DRIVE_SYNC_STAGES:
+        out["stage"] = st.strip().lower()
+    tok = raw.get("token")
+    if isinstance(tok, str) and tok.strip():
+        out["token"] = tok.strip()[:128]
+    lg = raw.get("last_gen")
+    if isinstance(lg, str) and lg.strip():
+        out["last_gen"] = lg.strip()[:96]
+    ek = raw.get("err_kind")
+    if isinstance(ek, str) and ek.strip().lower() in DRIVE_SYNC_ERR_KINDS:
+        out["err_kind"] = ek.strip().lower()
+    if isinstance(raw.get("seqlock_busy"), bool):
+        out["seqlock_busy"] = raw["seqlock_busy"]
+    if isinstance(raw.get("final_ok"), bool):
+        out["final_ok"] = raw["final_ok"]
+    upd = _fnum(raw.get("updated_at"))
+    if upd is not None and upd >= 0:
+        out["updated_at"] = round(upd, 3)
+    return out or None
+
+
 def _agent_resources(rec: dict, meta: dict, gpus: list[dict]) -> tuple[list[dict], str | None, float | None, str | None]:
     storage = rec.get("storage") or []
     if "storage" in meta and isinstance(meta["storage"], list):
@@ -1705,6 +1734,7 @@ def sync_agent_state(
             "mem": mem,
             "storage": storage,
             "artifact_dir": artifact_dir,
+            "drive_sync": _norm_drive_sync(meta.get("drive_sync")) if "drive_sync" in meta else rec.get("drive_sync"),
             "data_root": data_root,
             "worker_home": worker_home,
             "local_dir": local_dir,
@@ -2527,6 +2557,7 @@ def overview_hosts(
                 "stop_by": rec.get("stop_by") if want_stop else None,
                 "stop_at": rec.get("stop_at") if want_stop else None,
                 "storage": rec.get("storage") or [],
+                "drive_sync": rec.get("drive_sync"),
                 "home": h_cfg["worker_home"],
                 "health": {"state": "ok", "fails": 0, "since": None, "why": None},
             })
@@ -2781,7 +2812,7 @@ def _norm_drive_scan(raw: object, *, max_at: float | None = None) -> dict | None
             shared[k] = 0.0
     other_gb = _num(raw.get("other_drive_gb"), "drive.scan.other_drive_gb", lo=0.0, hi=1e9)
     trashed_gb = _num(raw.get("trashed_gb"), "drive.scan.trashed_gb", lo=0.0, hi=1e9)
-    return {
+    res: dict[str, Any] = {
         "at": round(sat, 3),
         "scope": scope,
         "projects": projects,
@@ -2789,6 +2820,15 @@ def _norm_drive_scan(raw: object, *, max_at: float | None = None) -> dict | None
         "other_drive_gb": round(other_gb, 3) if other_gb is not None else None,
         "trashed_gb": round(trashed_gb, 3) if trashed_gb is not None else None,
     }
+    if raw.get("pool_summary") is not None:
+        from . import colab_drive as CD
+        try:
+            ps = CD.normalize_pool_drive_summary(raw["pool_summary"])
+        except ValueError as exc:
+            raise EphemeralError(400, str(exc)) from None
+        if ps is not None:
+            res["pool_summary"] = ps
+    return res
 
 
 def _norm_drive_history(raw: object) -> list[dict]:
@@ -4080,6 +4120,8 @@ def aggregate_drive_entries(
     at: float | None = None,
     trashed_bytes: int | None = None,
     live_bytes: int | None = None,
+    pool_root: str | None = None,
+    pool_members: Iterable[str] | None = None,
 ) -> dict:
     """本机内存脱敏聚合 rclone lsjson 条目（唯一实现，#712）：
     - 跳过 IsDir=True 的目录项；Size < 0（Google Docs/Sheets 等原生文档）按 0 计；
@@ -4125,7 +4167,7 @@ def aggregate_drive_entries(
         other_gb = round(max(0, live_bytes - categorized_b) / GIB, 3) if live_bytes is not None else None
     else:
         other_gb = round((other_b + overflow_b) / GIB, 3)
-    return {
+    out: dict[str, Any] = {
         "at": round(time.time() if at is None else float(at), 3),
         "scope": scope,
         "projects": {k: round(b / GIB, 3) for k, b in kept_projs},
@@ -4133,6 +4175,16 @@ def aggregate_drive_entries(
         "other_drive_gb": other_gb,
         "trashed_gb": round(trashed_bytes / GIB, 3) if trashed_bytes is not None else None,
     }
+    if pool_root:
+        from . import colab_drive as CD
+        out["pool_summary"] = CD.aggregate_pool_drive_usage(
+            entries,
+            pool_root=pool_root,
+            members=pool_members or (),
+            trashed_bytes=trashed_bytes,
+            entries_relative_to_root=(scope == "labmon_only" and pool_root.strip("/") == "labmon"),
+        )
+    return out
 
 
 def _run_rclone_lsjson(
@@ -4170,18 +4222,29 @@ def scan_drive_breakdown(
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
     max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
     quiet: bool = False,
+    pool_root: str | None = None,
+    pool_members: Iterable[str] | None = None,
 ) -> dict | None:
     """方案 D 门控扫描执行器（唯一实现，#712）：
     全盘 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <remote>:`（独立短超时与流式字节上限）；
     超时、输出超限或条目 > max_entries 时自动降级仅扫 `<remote>:labmon` 并标 scope='labmon_only'；
     失败返回 None，由调用方静默沿用上次缓存。"""
     entries, err = _run_rclone_lsjson(exe, f"{remote}:", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
+    pool_kw: dict[str, Any] = {}
+    if pool_root:
+        pool_kw["pool_root"] = pool_root
+    if pool_members:
+        pool_kw["pool_members"] = pool_members
     if err is None and entries is not None and len(entries) <= max_entries:
-        return aggregate_drive_entries(entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes)
+        return aggregate_drive_entries(
+            entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
+        )
     if err in ("timeout", "too_large") or (err is None and entries is not None and len(entries) > max_entries):
         sub_entries, sub_err = _run_rclone_lsjson(exe, f"{remote}:labmon", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
         if sub_err is None and sub_entries is not None and len(sub_entries) <= max_entries:
-            return aggregate_drive_entries(sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes)
+            return aggregate_drive_entries(
+                sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
+            )
         if not quiet:
             print(f"[labmon] rclone lsjson {remote}: 全盘过大/超时且降级扫描 labmon/ 失败，沿用上次缓存", file=sys.stderr)
         return None
@@ -4201,6 +4264,8 @@ def read_drive_quota(
     scan_timeout: float = DRIVE_SCAN_TIMEOUT_S,
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
     max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
+    pool_root: str | None = None,
+    pool_members: Iterable[str] | None = None,
 ) -> dict | None:
     """本机 rclone 读 Google Drive 账号额度与门控占用分布（唯一实现，#700、#712）：
     1. 兼容 ~/.config/labmon/rclone-gdrive.env（仅传子进程 env，绝不打印/落盘凭据）；
@@ -4261,9 +4326,15 @@ def read_drive_quota(
     eff_cool = _drive_scan_cool_s() if cool_s is None else float(cool_s)
     scan_res: dict | None = None
     if _should_scan_drive(cached_entry, live_b, now=t, force=scan, cool_s=eff_cool):
+        scan_kw: dict[str, Any] = {}
+        if pool_root:
+            scan_kw["pool_root"] = pool_root
+        if pool_members:
+            scan_kw["pool_members"] = pool_members
         scan_res = scan_drive_breakdown(
             exe, remote, env=proc_env, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
             timeout=scan_timeout, max_entries=max_entries, max_out_bytes=max_out_bytes, quiet=quiet,
+            **scan_kw,
         )
         if scan_res is not None:
             cache_all[remote] = {
@@ -4378,7 +4449,8 @@ def colab_subscription_cli(
 
 def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, dry_run: bool = False,
                      after_stop: bool = False, drive_remote: str | None = None, quiet_drive: bool = False,
-                     scan_drive: bool = False) -> int:
+                     scan_drive: bool = False, pool_root: str | None = None,
+                     pool_members: Iterable[str] | None = None) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
     本机 rclone 配了 Drive 远端时顺带推 Drive 额度（read_drive_quota，#700；drive_remote 指定远端，quiet_drive 不打 Drive 的提示）。
     活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
@@ -4428,7 +4500,14 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
             file=sys.stderr,
         )
     payload = dict(parsed)
-    drive = read_drive_quota(drive_remote, quiet=quiet_drive, scan=True) if scan_drive else read_drive_quota(drive_remote, quiet=quiet_drive)
+    dq_kw: dict[str, Any] = {"quiet": quiet_drive}
+    if scan_drive:
+        dq_kw["scan"] = True
+    if pool_root:
+        dq_kw["pool_root"] = pool_root
+    if pool_members:
+        dq_kw["pool_members"] = pool_members
+    drive = read_drive_quota(drive_remote, **dq_kw)
     if drive:
         payload["drive"] = drive
     if dry_run:
