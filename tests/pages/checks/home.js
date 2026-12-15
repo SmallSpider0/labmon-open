@@ -167,9 +167,10 @@ module.exports = function register(ctx) {
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const hFold = run(O, "SCH_EXP.clear(); schedCard()"); clean(hFold, "调度卡（默认折叠）");
-    has(hFold, "按份额轮流（"); has(hFold, " 优先"); has(hFold, "暂停中");
+    ok(!hFold.includes("按份额轮流（") && !hFold.includes("按人轮流（"), "调度卡顶部不再铺放全员项目罗列");
+    has(hFold, "优先："); has(hFold, "暂停中：");
     ok(!text(hFold).includes("减半"), "「减半」出现在正文里"); ok(tips(hFold).includes("减半"), "ⓘ 里没有算法细节");
-    has(hFold, "展开 2 个项目 ▾", "#1120 管理员视角有归属人员时默认按人折叠子项目");
+    has(hFold, 'aria-expanded="false" aria-label="展开 2 个项目">2 项<span', "#1120/#1134 管理员视角默认折叠且采用定宽展开按钮");
     const h = run(O, 'SCH_EXP.add("5a1c0e7d9b2f"); const out = schedCard(); SCH_EXP.clear(); out'); clean(h, "调度卡（展开）");
     has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
     has(h, run(O, "dur(12.5 * 60)"), "平均等");
@@ -194,9 +195,10 @@ module.exports = function register(ctx) {
       const out = [schedCard(), shareBar(S.projects[1]), shareBar(S.projects[0]), rankTip(x, [prev, x])];
       S.projects = JSON.parse(old); return out; })()`);
     clean(r[0], "按人的调度卡");
-    has(r[0], "按人轮流（"); has(r[0], 'class="sch-pp"'); has(r[0], "<b>张三</b>"); has(r[0], "<b>其他人</b>", "普通用户看别人的项目没有主人名");
-    has(r[0], "在各自主人的项目里", "优先只在同一人的项目里排前");
-    ok(r[0].indexOf("<b>其他人</b>") < r[0].indexOf("<b>张三</b>"), "人按近期用量合计从小到大排（与放行先后一致）");
+    ok(!r[0].includes("按人轮流（"), "调度卡顶部不再铺放按人轮流全员罗列");
+    has(r[0], 'class="sch-pp"'); has(r[0], ">张三</b>"); has(r[0], ">其他人</b>", "普通用户看别人的项目没有主人名");
+    has(r[0], "优先：", "优先状态保留极简提示");
+    ok(r[0].indexOf(">其他人</b>") < r[0].indexOf(">张三</b>"), "人按近期用量合计从小到大排（与放行先后一致）");
     has(r[1], "—", "其他人名下仅 1 个活跃项目时 shareBar 应收起为 —");
     has(r[2], "/ 50%", "张三名下 2 个同权重活跃项目，proj-a 本人内应得 50%（1 ÷ 2）");
     has(tips(r[2]), "本人内应得 50%"); ok(tips(r[0]).includes("份额按人算"), "ⓘ 说明份额按人算");
@@ -226,7 +228,7 @@ module.exports = function register(ctx) {
     has(pb[3], "暂无竞争（独用免记账）", "cuse_sum == 0 时应显示暂无竞争（独用免记账）");
     ok(!pb[3].includes('class="due"'), "无竞争态不应画 0% / 50% 空条");
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
-    const one = run(O, "SCH_EXP.clear(); schedCard()"); has(one, "按份额轮流（"); has(one, "sch-pp", "#1120 管理员视角即使仅 1 人有归属项目也按人分组默认折叠");
+    const one = run(O, "SCH_EXP.clear(); schedCard()"); ok(!one.includes("按份额轮流（"), "调度卡顶部不铺放全员罗列"); has(one, "sch-pp", "#1120 管理员视角即使仅 1 人有归属项目也按人分组默认折叠");
     const oneUsr = run(accCtx(OV, {...ADMIN_ME, admin: false, own: ["proj-a", "proj-b"]}), "schedCard()");
     ok(!oneUsr.includes("sch-pp"), "普通用户只有自己 1 组时不分组");
     // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
@@ -254,8 +256,8 @@ module.exports = function register(ctx) {
     has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
-    has(pool, "<b>bob</b>", "sched.projects.person 已是展示名，绝不二次按登录账号映射");
-    has(pool, "展开 1 个项目 ▾", "管理员调度卡默认折叠各人名下子项目");
+    has(pool, ">bob</b>", "sched.projects.person 已是展示名，绝不二次按登录账号映射");
+    has(pool, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "管理员调度卡默认折叠各人名下子项目");
     ok(!pool.includes('data-sch="wu" data-p="proj-x"'), "未展开成员行前不应平铺子项目权重控制");
     run(A, 'schedGrpToggle("kb")');
     const poolExp = el(A, "view").innerHTML; clean(poolExp, "展开 bob 子项目后");
@@ -294,7 +296,7 @@ module.exports = function register(ctx) {
       S.use_sum = 52.1; S.cuse_sum = 52.1;
       const out = [schedCard(), personBar([S.projects[1]])]; S.projects = JSON.parse(save); Object.assign(D, {sched: JSON.parse(old)}); return out; })()`);
     clean(r[0], "按人的调度卡（含已归档用量）");
-    ok(r[0].indexOf("<b>张三</b>") < r[0].indexOf("<b>李四</b>"), "李四名下合计更多（含已归档的），排在张三后面，与 worker 放行先后一致");
+    ok(r[0].indexOf(">张三</b>") > 0 && r[0].indexOf(">张三</b>") < r[0].indexOf(">李四</b>"), "李四名下合计更多（含已归档的），排在张三后面，与 worker 放行先后一致");
     has(r[0], "合计 33.2 卡·时", "人那一行写完整的合计");
     has(r[1], "64% <span", "占比的分母是所有项目的用量和（use_sum）");
     ok(!leak(r.join("\n")), "漏 NaN/undefined");

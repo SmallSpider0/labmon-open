@@ -638,9 +638,10 @@ module.exports = function register(ctx) {
     const mTip = tips(mHtml);
     ok(mTip.includes("NVIDIA A100 100.5 卡·时") && mTip.includes("RTX 4090 42 卡·时") && mTip.includes("拼卡按显存占比"), "管理抽屉悬停应含卡型拆分与拼卡口径");
     const aHtml = drw(C, "#/archived");
-    has(aHtml, "累计用量"); has(aHtml, "36.2 卡·时 / 0 核·时");
+    has(aHtml, "累计用量"); has(aHtml, "36.2 卡·时");
+    ok(!aHtml.includes("36.2 卡·时 / 0 核·时"), "尚未采到实测 CPU 核·时的历史项目不应误导输出 0 核·时");
     const aTip = tips(aHtml);
-    ok(aTip.includes("尚未采到实测 CPU 核·时") && aTip.includes("A100 36.2 卡·时"), "已归档项目缺实测 CPU 时应诚实注明并展示卡型拆分");
+    ok(aTip.includes("累计用量：36.2 卡·时（共 5 次任务，CPU 核·时待新任务累计）") && aTip.includes("尚未采到实测 CPU 核·时") && aTip.includes("A100 36.2 卡·时"), "已归档项目缺实测 CPU 时应诚实注明并展示卡型拆分");
     run(C, 'SCH_EXP.add("5a1c0e7d9b2f"); SCH_EXP.add("9c4d2a7e1f08")');
     const pHtml = page(C, "#/pool"); clean(pHtml, "算力池调度表含普通成员累计用量");
     has(pHtml, "累计用量");
@@ -648,5 +649,110 @@ module.exports = function register(ctx) {
     has(pHtml, "68.4 卡·时 / 312.5 核·时");
     has(pHtml, "Gamma 成员实验");
     has(pHtml, "96.8 卡·时 / 420 核·时", "不在 D.projects 内的普通成员项目应经 p.totals 正常展示而非 —");
+  });
+  t("manage", "算力池调度表人头行汇总累计用量（#1134）：折叠态展示多项目汇总与合并卡型提示、6/7 列对齐、空桶脏字段不污染 since", () => {
+    const ov = structuredClone(OV);
+    // OWNER 名下 3 个项目：proj-a 仅在 D.projects（验老快照兜底），proj-b 在 sched.projects（同名卡型 A100 累加 + 4090），proj-zero 为带脏 since/by_gpu 的零桶
+    ov.projects[0].totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 18, gpu_since: 1790000000, cpu_since: 1792000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 100.5}, {gpu: "RTX 4090", gpu_h: 42.0}]};
+    delete ov.sched.projects[0].totals;
+    ov.sched.projects[1].totals = {gpu_h: 68.4, cpu_h: 312.5, jobs: 15, gpu_since: 1789000000, cpu_since: 1791000000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 20.0}, {gpu: "RTX A6000", gpu_h: 48.4}]};
+    ov.colors["proj-zero"] = "#D85A30";
+    ov.colors["proj-single"] = "#1D9E75";
+    ov.colors["proj-none"] = "#378ADD";
+    ov.proj_meta = {
+      "proj-a": {title: "Alpha 实验", person: "OWNER"},
+      "proj-b": {title: "Beta 实验", person: "OWNER"},
+      "proj-zero": {title: "Zero 空项目", person: "OWNER"},
+      "proj-single": {title: "单项目成员实验", person: "PERSON3"},
+      "proj-none": {title: "无数据成员实验", person: "PERSON4"},
+    };
+    ov.sched.projects.push(
+      {id: "proj-zero", person: "OWNER", pk: "5a1c0e7d9b2f", puse: 22.1, pw: 1, w: 1, use: 0, cards: 0, queued: 0, waiting: 0, wait_avg: null, wait_n: 0, focus: null, paused: null,
+       totals: {gpu_h: 0, cpu_h: 0, jobs: 0, gpu_since: 1700000000, cpu_since: 1700000000, by_gpu: [{gpu: "DIRTY_GPU", gpu_h: 99}]}},
+      {id: "proj-single", person: "PERSON3", pk: "9c4d2a7e1f08", puse: 9.5, pw: 1, w: 1, use: 9.5, cards: 1, queued: 0, waiting: 0, wait_avg: null, wait_n: 0, focus: null, paused: null,
+       totals: {gpu_h: 96.8, cpu_h: 420.0, jobs: 16, gpu_since: 1790500000, cpu_since: 1791500000, by_gpu: [{gpu: "NVIDIA A100", gpu_h: 96.8}]}},
+      {id: "proj-none", person: "PERSON4", pk: "3b7e1c2a9d04", puse: 0, pw: 1, w: 1, use: 0, cards: 0, queued: 0, waiting: 0, wait_avg: null, wait_n: 0, focus: null, paused: null}
+    );
+    const colSum = tr => [...tr.matchAll(/<t[hd]\b([^>]*)>/g)].reduce((s, m) => s + Number((m[1].match(/colspan="(\d+)"/) || [])[1] || 1), 0);
+    const checkCols = (html, expectN, tag) => {
+      const tbl = html.slice(html.indexOf('<table class="schtbl">'), html.indexOf("</table>", html.indexOf('<table class="schtbl">')));
+      const cg = (tbl.match(/<colgroup>[\s\S]*?<\/colgroup>/) || [""])[0];
+      const colN = (cg.match(/<col\b/g) || []).length;
+      ok(colN === expectN, `${tag} <colgroup> 应含 ${expectN} 个 <col>，实得 ${colN}`);
+      const hd = (tbl.match(/<tr class="m-hd">[\s\S]*?<\/tr>/) || [""])[0];
+      ok(colSum(hd) === expectN, `${tag} 表头应为 ${expectN} 列，实得 ${colSum(hd)}`);
+      const pps = tbl.match(/<tr class="sch-pp[^"]*"[\s\S]*?<\/tr>/g) || [];
+      ok(pps.length === 3, `${tag} 应有 3 个成员折叠人头行，实得 ${pps.length}`);
+      for (const tr of pps) ok(colSum(tr) === expectN, `${tag} 人头行列宽总和应等于表头 ${expectN}，实得 ${colSum(tr)}：${tr}`);
+      return pps;
+    };
+    // 1. 有写权限管理员（edit=true，7 列），保持默认折叠态（不展开 SCH_EXP）
+    const C = ovCtx(ov, RR);
+    const h7 = page(C, "#/pool"); clean(h7, "折叠态调度表（7 列）");
+    const pps7 = checkCols(h7, 7, "有编辑列");
+    // 顶部标题栏不再铺放全员「按人轮流/按份额轮流」罗列；无优先/暂停时仅留「调度 ?」
+    ok(!h7.includes("按人轮流（") && !h7.includes("按份额轮流（"), "调度卡顶部不应铺放冗长的全员项目罗列");
+    const ovPlain = structuredClone(ov);
+    for (const p of ovPlain.sched.projects) { p.focus = null; p.paused = null; }
+    const hPlain = run(ovCtx(ovPlain, RR), "schedCard()");
+    const hdPlain = (hPlain.match(/<div class="chd wrap">[\s\S]*?<\/div>/) || [""])[0];
+    ok(!hdPlain.includes("OWNER") && !hdPlain.includes("Alpha 实验") && !hdPlain.includes("优先：") && !hdPlain.includes("暂停中："), "常规无优先/暂停时调度卡标题栏应干净只留调度与帮助图标：" + hdPlain);
+    // 展开/收起前后按钮文本严格不变（仅切换 aria-expanded 与 tr.sch-pp.open）
+    const togText = tr => text((tr.match(/<button[^>]*class="sch-tog[^>]*>[\s\S]*?<\/button>/) || [""])[0]).trim();
+    const rowOwner = pps7.find(r => r.includes("OWNER"));
+    const rowSingle = pps7.find(r => r.includes("PERSON3"));
+    const rowNone = pps7.find(r => r.includes("PERSON4"));
+    const ownerTogFold = togText(rowOwner);
+    ok(ownerTogFold === "3 项 ▾", "折叠态按钮文案应为紧凑定宽格式，实得：" + ownerTogFold);
+    run(C, 'schedGrpToggle("5a1c0e7d9b2f")');
+    const h7Open = el(C, "view").innerHTML;
+    const pps7Open = checkCols(h7Open, 7, "展开态有编辑列");
+    const rowOwnerOpen = pps7Open.find(r => r.includes("OWNER"));
+    ok(rowOwnerOpen.includes('class="sch-pp open"') && rowOwnerOpen.includes('aria-expanded="true"'), "展开后人头行应带 open 类与 aria-expanded=true");
+    ok(togText(rowOwnerOpen) === ownerTogFold, `展开前后按钮文本应完全一致防抖动：${ownerTogFold} vs ${togText(rowOwnerOpen)}`);
+    run(C, "SCH_EXP.clear()");
+    has(rowOwner, "210.9 卡·时 / 992.5 核·时", "OWNER 人头行应汇总多项目卡·时与核·时");
+    const ownerTip = tips(rowOwner);
+    ok(ownerTip.includes("共 33 次任务"), "OWNER 人头行悬停应汇总任务数：" + ownerTip);
+    ok(ownerTip.includes("NVIDIA A100 120.5 卡·时 · RTX A6000 48.4 卡·时 · RTX 4090 42 卡·时"), "by_gpu 应按同名累加并降序排列：" + ownerTip);
+    ok(!ownerTip.includes("DIRTY_GPU") && !ownerTip.includes("2023-"), "空桶脏字段不得污染 by_gpu 与 since：" + ownerTip);
+    has(ownerTip, run(C, "fmtUsageDay(1789000000)"), "gpu_since 应取有效项最早日期");
+    has(ownerTip, run(C, "fmtUsageDay(1791000000)"), "cpu_since 应取有效项最早日期");
+    has(rowSingle, "96.8 卡·时 / 420 核·时", "单项目成员人头行应直接展示其累计用量");
+    ok(!rowNone.includes("proj-tot") && rowNone.includes('<span class="mut">—</span>'), "全部无 totals 的成员人头行应展示 —");
+    // 2. 无写权限/离线视图（edit=false，6 列）
+    const F = mkCtx(ovSrc, ov, {hash: "#/pool", filename: "overview.js", protocol: "file:"});
+    run(F, "render(true)");
+    const h6 = el(F, "view").innerHTML; clean(h6, "折叠态调度表（6 列只读）");
+    checkCols(h6, 6, "无编辑列");
+    // 3. sumProjectTotals / projTotalsHtml / projTotalsTip 边界单测与移动端 CSS 守卫
+    ok(run(C, "sumProjectTotals([null, undefined, 42, []])") === null, "全无效项应返回 null");
+    const z = run(C, 'JSON.stringify(sumProjectTotals([{gpu_h: 0, cpu_h: 0, jobs: 0, gpu_since: 1700000000, cpu_since: 1700000000, by_gpu: [{gpu: "X", gpu_h: 3}]}]))');
+    ok(z === JSON.stringify({gpu_h: 0, cpu_h: 0, jobs: 0, by_gpu: [], gpu_since: null, cpu_since: null}), "全空桶应返回干净零对象：" + z);
+    // 仅有历史卡·时、尚未采到实测 CPU（cpu_h=0, cpu_since=null）：单项目与跨项目汇总均只显示卡·时、不显示 0 核·时
+    const legacyGrp = run(C, 'sumProjectTotals([{gpu_h: 1000, cpu_h: 0, jobs: 10, gpu_since: 1789000000, by_gpu: [{gpu: "A100", gpu_h: 1000}]}, {gpu_h: 172, cpu_h: 0, jobs: 4, gpu_since: 1790000000, by_gpu: [{gpu: "A100", gpu_h: 172}]}])');
+    ok(legacyGrp && legacyGrp.cpu_since === null && legacyGrp.cpu_h === 0 && legacyGrp.gpu_h === 1172, "全组无实测 CPU 汇总应保持 cpu_since=null：" + JSON.stringify(legacyGrp));
+    const legacyHtml = run(C, `projTotalsHtml(${JSON.stringify(legacyGrp)}, {sep: " / ", cls: "proj-tot num", empty: "—"})`);
+    has(legacyHtml, ">1172 卡·时</span>", "未采到实测 CPU 时只应显示卡·时");
+    ok(!legacyHtml.includes("0 核·时"), "未采到实测 CPU 时不应出现误导性的 0 核·时：" + legacyHtml);
+    const legacyTip = run(C, `projTotalsTip(${JSON.stringify(legacyGrp)})`);
+    has(legacyTip, "累计用量：1172 卡·时（共 14 次任务，CPU 核·时待新任务累计）");
+    has(legacyTip, "尚未采到实测 CPU 核·时，历史旧行不按峰值伪造");
+    // 已采到实测 0 核·时（cpu_h=0, cpu_since=<ts>）：hasCpu=true，仍完整显示 0 核·时
+    const zeroCpuHtml = run(C, 'projTotalsHtml({gpu_h: 12.5, cpu_h: 0, jobs: 2, gpu_since: 1790000000, cpu_since: 1790000000}, {sep: " / ", cls: "proj-tot num", empty: "—"})');
+    has(zeroCpuHtml, ">12.5 卡·时 / 0 核·时</span>", "已采到实测 0 核·时应仍显示 0 核·时");
+    const zeroCpuTip = run(C, 'projTotalsTip({gpu_h: 12.5, cpu_h: 0, jobs: 2, gpu_since: 1790000000, cpu_since: 1790000000})');
+    has(zeroCpuTip, "累计用量：12.5 卡·时 · 0 核·时（共 2 次任务）");
+    ok(!zeroCpuTip.includes("CPU 核·时待新任务累计"), "已采到实测 CPU 起点时不应提示待新任务累计");
+    ok(/\.schtbl\s*\{[^}]*table-layout:\s*fixed/.test(ovHtml), "桌面端 .schtbl 应启用 table-layout: fixed 防止展开/收起列抖动");
+    const cssPx = re => Number((ovHtml.match(re) || [])[1] || 0);
+    const tblMinW = cssPx(/\.schtbl\s*\{[^}]*min-width:\s*(\d+)px/);
+    const actColW = cssPx(/\.schtbl col\.sch-c-act\s*\{\s*width:\s*(\d+)px/);
+    const barColPct = cssPx(/\.schtbl col\.sch-c-bar\s*\{\s*width:\s*(\d+)%/);
+    const fixSumW = ["w", "now", "wait", "tot", "act"].reduce((s, k) => s + cssPx(new RegExp(`\\.schtbl col\\.sch-c-${k}\\s*\\{\\s*width:\\s*(\\d+)px`)), 0);
+    ok(actColW >= 190, `操作列宽度应 ≥ 190px 以完整容纳「撤销优先 + 暂停/恢复」最宽组合，实得 ${actColW}px`);
+    ok(tblMinW >= 980 && tblMinW - fixSumW - Math.ceil(tblMinW * barColPct / 100) >= 150, `调度表最小宽与列预算应为成员/项目列留足 ≥150px（min=${tblMinW}, fix=${fixSumW}, bar=${barColPct}%）`);
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl\s*\{[^}]*table-layout:\s*auto;\s*min-width:\s*0/.test(ovHtml), "窄屏 .schtbl 应重置 table-layout 与 min-width 不破坏卡片化布局");
+    ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"累计用量"/.test(ovHtml), "窄屏人头行累计用量列应有前缀标签");
   });
 };
