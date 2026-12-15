@@ -24,10 +24,16 @@ from tests.sizes import LargeTest, MediumTest, SmallTest
 
 
 def _scan_svg_non_scaling(html):
-    """#1162：扫描 preserveAspectRatio='none' SVG 禁用图元与可见描边（含属性/style/祖先继承）。"""
+    """#1162：扫描 preserveAspectRatio='none' SVG 禁用图元与可见描边（含属性/style 末条覆盖/祖先继承）。"""
     def _style_prop(style, prop):
-        m = re.search(rf"(?:^|;)\s*{prop}\s*:\s*([^;]+)", style or "", re.I)
-        return re.sub(r"\s*!important\s*$", "", m.group(1), flags=re.I).strip().lower() if m else None
+        target, found = prop.lower(), None
+        for part in (style or "").split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            if k.strip().lower() == target:
+                found = re.sub(r"\s*!important\s*$", "", v, flags=re.I).strip().lower()
+        return found
 
     class _Parser(HTMLParser):
         def __init__(self):
@@ -185,12 +191,14 @@ class PageAssetsTest(SmallTest):
             '<svg preserveAspectRatio="none"><polygon points="0,0 5,5 0,5" stroke="red"/></svg>',
             '<svg preserveAspectRatio="none"><path d="M0 0L1 1" style="fill:none; stroke: #333; stroke-width:2"/></svg>',
             '<svg preserveAspectRatio="none"><g stroke="#111"><path d="M0 0L1 1"/></g></svg>',
+            '<svg preserveAspectRatio="none"><g style="stroke:none;stroke:red"><rect width="10" height="10"/></g></svg>',
             '<svg preserveAspectRatio="none" stroke="#111"><rect width="10" height="10"/></svg>',
         ):
             self.assertTrue(_scan_svg_non_scaling(bad), f"门禁漏报违例：{bad}")
         for good in (
             '<svg preserveAspectRatio="none"><polyline points="0,0 1,1" stroke="red" vector-effect="non-scaling-stroke"/></svg>',
             '<svg preserveAspectRatio="none"><g stroke="#111"><rect stroke="none"/><path d="M0 0L1 1" style="vector-effect: non-scaling-stroke"/></g></svg>',
+            '<svg preserveAspectRatio="none"><g style="stroke:red;stroke:none"><rect width="10" height="10"/></g></svg>',
             '<svg preserveAspectRatio="none"><path d="M0 0L1 1" style="stroke-width: 2" fill="red"/></svg>',
         ):
             self.assertEqual(_scan_svg_non_scaling(good), [], f"合法 SVG 被误报：{good}")

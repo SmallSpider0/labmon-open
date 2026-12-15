@@ -1436,13 +1436,14 @@ function registerSvgAndFilterMenu(ctx) {
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon points="0,0 10,10 0,10" stroke="red"/></svg>', "<polygon>"],
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path d="M0,0L10,10" style="fill:none; stroke: #333; stroke-width: 2"/></svg>', "<path>"],
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><g stroke="var(--accent)"><path d="M0,0L10,10"/></g></svg>', "<path>"],
+      ['<svg viewBox="0 0 100 50" preserveAspectRatio="none"><g style="stroke:none;stroke:red"><rect width="10" height="10"/></g></svg>', "<rect>"],
       ['<svg viewBox="0 0 100 50" preserveAspectRatio="none" stroke="#111"><rect width="10" height="10"/></svg>', "<rect>"],
     ];
     for (const [sample, expect] of badCases) {
       const errs = findStretchedSvgIssues(sample);
       ok(errs.length > 0 && errs.some(e => e.includes(expect)), `反例应拦截 ${expect}，实际：${JSON.stringify(errs)}`);
     }
-    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/><path d="M0,0L10,10" style="stroke-width:2" fill="red"/><g stroke="#111"><rect stroke="none"/><path d="M0,0L10,10" style="vector-effect: non-scaling-stroke"/></g></svg>';
+    const okSample = '<svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon fill="red" points="0,0 10,10 0,10"/><path d="M0,0L10,10" fill="none" stroke="red" vector-effect="non-scaling-stroke"/><path d="M0,0L10,10" stroke="none"/><path d="M0,0L10,10" style="stroke-width:2" fill="red"/><g style="stroke:red;stroke:none"><rect width="10" height="10"/></g><g stroke="#111"><rect stroke="none"/><path d="M0,0L10,10" style="vector-effect: non-scaling-stroke"/></g></svg>';
     ok(findStretchedSvgIssues(okSample).length === 0, "合法 SVG 不应误报：" + JSON.stringify(findStretchedSvgIssues(okSample)));
 
     // 2. 存储走势折线图：末端圆点使用 HTML 百分比定位而非 SVG <circle>
@@ -1783,19 +1784,41 @@ function registerSvgAndFilterMenu(ctx) {
       D.hosts = D.hosts.slice(0, 4); D.lanes = D.lanes.slice(0, 4); D.jobs = D.jobs.slice(0, 4);
       drawTimeline();
       const afterDrop = {fmenu: FMENU, vp: FMENU_VP, added, removed};
+      // 真实轮询路径（P2-5 补齐）：旧浮层 DOM 仍挂在页面上，但新快照 D.groups 从 6 降至 4（或可见主机数从 6 降至 4）时，redraw() 应自动清 FMENU、解绑监听并放行重绘
+      FMENU = "gfilt";
+      added = 0; removed = 0;
+      bindFilterMenuViewport(true);
+      D.groups = D.groups.slice(0, 4);
+      let pollRedrawn1 = 0;
+      const origRer = rerender;
+      rerender = () => { pollRedrawn1++; };
+      redraw();
+      const afterPollGrp = {fmenu: FMENU, vp: FMENU_VP, pollRedrawn1, added, removed};
+
+      FMENU = "tlhost";
+      added = 0; removed = 0;
+      bindFilterMenuViewport(true);
+      let pollRedrawn2 = 0;
+      rerender = () => { pollRedrawn2++; };
+      redraw();
+      const afterPollHost = {fmenu: FMENU, vp: FMENU_VP, pollRedrawn2, added, removed};
+
       // redraw 自检：若 FMENU 对应浮层 DOM 已不存在，不得阻断 redraw()
       FMENU = "gfilt";
+      D.groups = Array.from({length: 6}, (_, i) => ({id: "g" + i + "_", label: "组" + i, color: "#2f6fdd"}));
       let redrawn = 0;
-      const origRer = rerender, origGet = document.getElementById;
+      const origGet = document.getElementById;
       document.getElementById = id => id === "fm-gfilt-panel" ? null : origGet.call(document, id);
       rerender = () => { redrawn++; };
       redraw();
       rerender = origRer;
       document.getElementById = origGet;
       window.visualViewport = origVV;
-      return {afterDrop, fmenu2: FMENU, redrawn};
+      return {afterDrop, afterPollGrp, afterPollHost, fmenu2: FMENU, redrawn};
     })()`);
     ok(dropRes.afterDrop.fmenu === null && dropRes.afterDrop.vp === null && dropRes.afterDrop.added === 2 && dropRes.afterDrop.removed === 2, "P2-5 主机数降至 ≤5 应清空 FMENU 并解绑监听：" + JSON.stringify(dropRes));
+    ok(dropRes.afterPollGrp.fmenu === null && dropRes.afterPollGrp.vp === null && dropRes.afterPollGrp.pollRedrawn1 === 1 && dropRes.afterPollGrp.removed === 2, "P2-5 轮询使 groups 降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollGrp));
+    ok(dropRes.afterPollHost.fmenu === null && dropRes.afterPollHost.vp === null && dropRes.afterPollHost.pollRedrawn2 === 1 && dropRes.afterPollHost.removed === 2, "P2-5 轮询使可见主机降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollHost));
     ok(dropRes.fmenu2 === null && dropRes.redrawn === 1, "P2-5 浮层 DOM 缺失时 redraw() 不应被残留 FMENU 阻断：" + JSON.stringify(dropRes));
   });
 }

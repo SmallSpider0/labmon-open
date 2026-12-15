@@ -1462,19 +1462,9 @@ function ocPack(hid, visOc) {
   lk.n = Math.max(lk.n, ...visOc.map(x => (x.k || 0) + 1));
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
-function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!D || !box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
-  TLH = {};
-  if (!TL.lk) OC_LK.clear();
-  tlBind(box); tlFrame();
-  const edges = depEdges();
-  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
-  const depShow = LS.get("tldep", true);
-  box.classList.toggle("nodep", !depShow);
-  const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
-  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
-  const showAll = LS.get("tlall", false), rows = [], used = new Set();
-  const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
+// 计算时间线当前可见的主机及车道列表（drawTimeline 与 redraw 校验 FMENU 有效性共用唯一实现，#1162）
+function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
+  const win = (a, b) => a != null && b != null && b > t0 && a < t1;
   let hidden = 0;
   const hiddenDoneIds = new Set();
   const extra = [...new Set([
@@ -1516,6 +1506,22 @@ function drawTimeline() {
     }
     return [h, [...vis, ...away.map(l => ({...l, away: h.id}))]];
   }).filter(([, vis]) => vis.length);
+  return {allShown, hidden, hiddenDoneIds};
+}
+function drawTimeline() {
+  const box = document.getElementById("tlbox"); if (!D || !box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
+  TLH = {};
+  if (!TL.lk) OC_LK.clear();
+  tlBind(box); tlFrame();
+  const edges = depEdges();
+  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
+  const depShow = LS.get("tldep", true);
+  box.classList.toggle("nodep", !depShow);
+  const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
+  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
+  const showAll = LS.get("tlall", false), rows = [], used = new Set();
+  const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
+  const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone});
   // 主机数 ≥ 3 台时提供轻量主机筛选（3–5 台直接内联胶囊，≥ 6 台切自绘单选弹出面板，#259、#1162）
   const hostFilterOn = allShown.length >= 3;
   if (FMENU === "tlhost" && allShown.length <= 5) clearStaleFilterMenu();
@@ -2661,10 +2667,23 @@ function closeFilterMenu(refocus = false) {
   if (refocus) document.getElementById(filterMenuDomId(key))?.focus?.();
   if (PENDING) redraw();
 }
+function filterMenuStillValid() {
+  if (!FMENU) return true;
+  if (!document.getElementById(filterMenuDomId(FMENU) + "-panel")) return false;
+  if (FMENU === "gfilt") return !!D?.jobs?.length && (D?.groups?.length || 0) > 5;
+  if (FMENU === "tlhost") {
+    if (!D?.lanes?.length) return false;
+    const B = tlBuf();
+    const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;
+    const {allShown} = timelineShownHosts(B.t0, B.t1, {mode: tlMode(), showAll: LS.get("tlall", false), foldDone});
+    return allShown.length > 5;
+  }
+  return true;
+}
 // 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字、展开单选筛选）就先不画，选区取消或失焦再补
 let PENDING = false;
 function redraw() {
-  if (FMENU && !document.getElementById(filterMenuDomId(FMENU) + "-panel")) {
+  if (FMENU && !filterMenuStillValid()) {
     FMENU = null;
     bindFilterMenuViewport(false);
   }

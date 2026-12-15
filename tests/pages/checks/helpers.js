@@ -46,8 +46,16 @@ function createHarness(W, groupFilter = null) {
     };
     const styleProp = (style, prop) => {
       if (!style) return null;
-      const m = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i").exec(style);
-      return m ? m[1].replace(/\s*!important\s*$/i, "").trim() : null;
+      const target = prop.toLowerCase();
+      let found = null;
+      for (const part of style.split(";")) {
+        const i = part.indexOf(":");
+        if (i < 0) continue;
+        if (part.slice(0, i).trim().toLowerCase() === target) {
+          found = part.slice(i + 1).replace(/\s*!important\s*$/i, "").trim();
+        }
+      }
+      return found;
     };
     const strokeOf = attrs => {
       const sty = styleProp(attrOf(attrs, "style"), "stroke");
