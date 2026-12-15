@@ -376,7 +376,7 @@ class TestKeepaliveAndStop(SmallTest):
             rc = CL.stop_cli(colab_config="/tmp/c.json", server="s1", runner=_kernel(calls))
         self.assertEqual(rc, 0)
         self.assertEqual(calls[0][0], ["colab", "--config", "/tmp/c.json", "stop", "-s", "s1"])
-        sync.assert_called_once_with(colab_bin="colab", after_stop=True)
+        sync.assert_called_once_with(colab_bin="colab", colab_config="/tmp/c.json", after_stop=True)
         with mock.patch.object(EP, "sync_colab_usage", return_value=0), redirect_stderr(io.StringIO()) as e:
             rc = CL.stop_cli(runner=_kernel([], fail=lambda a, s: True))
         self.assertEqual(rc, 3)

@@ -1099,6 +1099,7 @@ def cmd_colab(argv: list[str]) -> int:
     stp.add_argument("--instance-id", default=None, help="可选：与 --host-id 成对使用，核对目标实例标识后再确认释卡")
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
+    sp.add_argument("--colab-config", default=None, help="指定 google-colab-cli 配置文件路径（透传给 `colab --config`）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
@@ -1131,7 +1132,7 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
+        return EP.sync_colab_usage(colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
     if a.sub == "subscription":
         return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":

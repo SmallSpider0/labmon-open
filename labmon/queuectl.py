@@ -1123,6 +1123,7 @@ def _dep_status_context(
                 "board_done": [],
                 "board_failed": [],
                 "board_pending": [],
+                "board_priority": [],
             }
 
     # 复用看板唯一跨主机依赖聚合 waits.board_deps_snapshot（唯一实现表 #89/#97）汇总 done/failed/pending 任务
@@ -1130,6 +1131,8 @@ def _dep_status_context(
     board_done: list[list[str]] = []
     board_failed: list[list[str]] = []
     board_pending: list[list[str]] = []
+    board_priority: list[list[str]] = []
+    src_host = str(src.get("host") or "")
     for (pid, nm), item in sorted(board.get("jobs", {}).items()):
         st = item.get("st")
         if st == "done":
@@ -1138,11 +1141,14 @@ def _dep_status_context(
             board_failed.append([pid, nm])
         elif st == "pending":
             board_pending.append([pid, nm])
+            if item.get("attempt_id") or (item.get("host") and item.get("host") != src_host):
+                board_priority.append([pid, nm])
     return {
         "peer_queues": peer_queues,
         "board_done": board_done,
         "board_failed": board_failed,
         "board_pending": board_pending,
+        "board_priority": board_priority,
     }
 
 
@@ -1619,6 +1625,7 @@ class _QueueMove:
                 dep_idx = WP.merge_dep_state(
                     dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
                     d_done, d_failed, d_pending,
+                    board_priority=dep_ctx.get("board_priority"),
                 )
                 dep_blocked = []
                 for it_name, keys in item_deps:

@@ -343,7 +343,7 @@ def _rollback_pre_reg(pre_reg: _PreRegistration | None, *, reason: str, cancel_i
         client.call(
             "POST",
             "/api/ephemeral/cleanup",
-            {"host_id": hid, "project": pid},
+            {"host_id": hid, "project": pid, "instance_id": pre_reg["instance_id"]},
             timeout=10,
             patience=0,
             idem=False,
@@ -376,7 +376,7 @@ def _wait_launch_online(
         sleep(min(gap, max(0.0, deadline - time.monotonic())))
         gap = CHECK_EVERY_S
         try:
-            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, **kw)
+            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, deadline=deadline, **kw)
             last_err = None
             check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
         except CR.ProbeError as e:
@@ -528,7 +528,7 @@ def launch_cli(argv: list[str], *, runner: CR.Runner | None = None, sleep: Sleep
     art_dir = getattr(ns, "artifact_dir", None)
     if art_dir:
         print("[labmon] 产物落盘：{}".format(EP.artifact_vol_text(art_dir)))
-    EP.sync_colab_usage(colab_bin=exe)              # 顺手刷新个人余额与单实例速率（失败只打提示，不影响已上线）
+    EP.sync_colab_usage(colab_bin=exe, colab_config=a.colab_config)              # 顺手刷新个人余额与单实例速率（失败只打提示，不影响已上线）
     jobs = getattr(ns, "job", None) or "<各任务 id>"
     print("[labmon] 接着放后台：")
     print("  保活：labmon colab keepalive{} --pid {} --project {} --host-id {}".format(flags, pid, ns.project, ns.host_id))
@@ -585,7 +585,7 @@ def keepalive_cli(
     hint = stop_hint(colab_config, server)
     check: dict[str, Any] = {"pid": pid, "starttime": None}
     fails, first = 0, True
-    syncer = EP.PeriodicSync(exe, clock=clock)
+    syncer = EP.PeriodicSync(exe, colab_config=colab_config, clock=clock)
     try:
         while True:
             try:
@@ -648,11 +648,14 @@ def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, s
     else:
         msg = CC.diagnostic(err or out)
         print("[labmon] colab stop 返回 {}：{}".format(rc, msg or "无输出"), file=sys.stderr)
-    confirmed = 0
     if rc == 0 and host_id and instance_id:
-        confirmed = EP.cleanup_cli(host_id=host_id, instance_id=instance_id, confirm_released=True)
-    synced = EP.sync_colab_usage(colab_bin=exe, after_stop=True)
-    return 0 if rc == 0 and confirmed == 0 and synced == 0 else 3
+        print(
+            f"[labmon] 已执行本机 colab stop；因本机会话与看板实例缺少自动一一核验关系，暂保留 {host_id} 的释卡待确认告警。"
+            f"核实对应会话已停后执行：`labmon colab cleanup {host_id} --confirm-released --instance-id {instance_id}`",
+            file=sys.stderr,
+        )
+    synced = EP.sync_colab_usage(colab_bin=exe, colab_config=colab_config, after_stop=True)
+    return 0 if rc == 0 and synced == 0 else 3
 
 
 def add_keepalive_args(ap: argparse.ArgumentParser) -> None:

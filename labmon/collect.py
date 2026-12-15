@@ -2385,7 +2385,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
     pcol = snap.get("project_color")
     for g in all_groups:
         js = [j for j in snap["jobs"] if j["group"] == g["id"]]
-        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued")}
+        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
         marked = False
         dw = g.get("done_when")
         if dw:
@@ -2393,14 +2393,14 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
                 marked = re.search(dw["pattern"], Path(dw["file"]).read_text(encoding="utf-8"), re.M) is not None
             except OSError:
                 pass
-        if marked and not (st["running"] or st["queued"]):   # 队列里还有任务时以队列为准，勾选写错也不会误报完成
+        if marked and not (st["running"] or st["queued"] or st["unknown"]):   # 队列里还有任务或结果未确认时不误报完成
             status = "完成"
         elif st["running"]:
             status = "运行中"
         elif st["queued"]:
             status = "排队中"
         elif js:
-            status = "有失败" if st["failed"] else ("跑完待汇总" if dw else "完成")
+            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if dw else "完成")
         else:
             status = "未排队"
         unfinished = [j for j in js if j["status"] in ("running", "queued")]
@@ -3484,7 +3484,7 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
     if not rows:
         return
     lane_meta = {ln["id"]: (hid, str(ln.get("root") or ""), str(ln.get("queue") or "")) for hid, lns in lanes_by_host.items() for ln in lns}
-    exist_starts: dict[tuple[str, str, str, str], list[float]] = {}
+    exist_entries: dict[tuple[str, str, str, str], list[tuple[float, str | None]]] = {}
     for j in snap["jobs"]:
         meta = lane_meta.get(j.get("lane"))
         if not meta or not j.get("id"):
@@ -3492,7 +3492,7 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
         s_val = j.get("start_ts")
         if s_val is not None:
             hid, l_root, l_queue = meta
-            exist_starts.setdefault((hid, l_root, l_queue, str(j["id"])), []).append(float(s_val))
+            exist_entries.setdefault((hid, l_root, l_queue, str(j["id"])), []).append((float(s_val), DB.row_attempt_id(j)))
     for hid, r in rows:
         h_lanes = lanes_by_host.get(hid)
         if not h_lanes:
@@ -3505,10 +3505,11 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
         if e1 < s0:
             s0 = e1
         r_root, r_queue = str(r.get("root") or ""), str(r.get("queue") or "")
-        prev_starts = exist_starts.setdefault((hid, r_root, r_queue, jid), [])
-        if any(abs(ps - s0) <= 5.0 for ps in prev_starts):
+        r_aid = DB.row_attempt_id(r)
+        prev_entries = exist_entries.setdefault((hid, r_root, r_queue, jid), [])
+        if any((r_aid == p_aid) if (r_aid and p_aid) else (abs(ps - s0) <= 5.0) for ps, p_aid in prev_entries):
             continue
-        prev_starts.append(s0)
+        prev_entries.append((s0, r_aid))
         target_ln = next(
             (ln for ln in h_lanes if ln.get("root") == r.get("root") and ln.get("queue") == r.get("queue")),
             h_lanes[0],

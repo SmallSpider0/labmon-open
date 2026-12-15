@@ -2726,16 +2726,20 @@ class EphemeralAgent(LabmonAgent):
                     if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
                         break
                     time.sleep(0.2)
-        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘
+        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘；核验停止结果避免未停即误报排空
+        worker_stopped = True
         try:
-            self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
+            stop_res = self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
+            if isinstance(stop_res, dict) and stop_res.get("ok") is False:
+                worker_stopped = False
         except Exception:  # noqa: BLE001
-            pass
+            worker_stopped = False
         # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再进入释卡阶段
         self._closing = False
         self._grace_until = None
         self._handover_until = None
-        self._drained = self._flush_pending_tails(budget_s=15.0)
+        flushed = self._flush_pending_tails(budget_s=15.0)
+        self._drained = bool(worker_stopped and flushed)
         self._closing = True
         self._released = False
         self._want_unassign = bool(remote_stop or self._want_unassign)
@@ -2744,7 +2748,9 @@ class EphemeralAgent(LabmonAgent):
             self._sync_closing()
             return
         self._release_reason = "释卡未确认，实例可能仍在计费，请核对 colab stop"
-        if not self._drained:
+        if not worker_stopped:
+            self._release_reason = "停止 worker 未确认，" + self._release_reason
+        elif not flushed:
             self._release_reason = "增量历史未排空，" + self._release_reason
         confirmed = self._sync_closing()
         if not self._drained or not confirmed or self._managed_release:

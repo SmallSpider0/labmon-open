@@ -2079,6 +2079,8 @@ def merge_dep_state(
     disk_failed,
     disk_pending,
     *,
+    disk_unknown=None,
+    board_priority=None,
     board_jobs=None,
     board_t=0.0,
     board_stale=False,
@@ -2090,15 +2092,15 @@ def merge_dep_state(
 ):
     """合并看板快照（含 deps_board 中转状态）与本地/同盘实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'|'stale'}（Python 3.8 纯函数）。
 
-    - 兼容既有 6 位置参数（queuectl / worker.ops）：实盘标记覆盖旧快照（冲突按 failed 保守），实盘 pending 盖过历史结果；
+    - 兼容既有 6 位置参数（queuectl / worker.ops）：实盘标记覆盖旧快照，实盘 pending 盖过历史结果，board_priority 中的带身份外部 pending 覆盖无身份旧本盘终态；
     - 传入 board_jobs（来自 parse_deps_board，Worker.dep_state 消费）时：
       1. 跳过来源为本机（self_host）或同盘在用同伴（peer_hosts）的条目；
-      2. 本机/同盘 pending（disk_pending）始终优先；
+      2. 本机/同盘真实活跃 pending（disk_pending）始终优先；本盘历史 unknown（disk_unknown）可被新鲜且更晚的远端终态覆盖；
       3. 外部 pending 盖过本机旧终态，除非本机用量记录结束时刻 local_ts[k] 严格晚于 board_t；
       4. 双侧均为终态时按时间戳 t1 较新者胜出（非陈旧且存在明确更新 t1 时允许外部覆盖本机）；
       5. 陈旧边界（board_stale=True，fail-closed）：看板中转的 done 降级为 'stale'（不放行），
          failed 仍保留 'failed' 阻断 after=（afterany= 由调用方结合 board_stale 拒绝放行）；
-      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used，供调用方精确区分陈旧外部来源与本地来源。"""
+      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used。"""
     if board_jobs is None:
         idx = {}
         for x in (board_done or ()):
@@ -2111,6 +2113,8 @@ def merge_dep_state(
             idx[(x[0], x[1])] = "done"
         for x in (disk_failed or ()):
             idx[(x[0], x[1])] = "failed"
+        for x in (board_priority or ()):
+            idx[(x[0], x[1])] = "pending"
         for x in (disk_pending or ()):
             idx[(x[0], x[1])] = "pending"
         return idx
@@ -2120,6 +2124,8 @@ def merge_dep_state(
         idx[(x[0], x[1])] = "done"
     for x in (disk_failed or ()):
         idx[(x[0], x[1])] = "failed"
+    for x in (disk_unknown or ()):
+        idx[(x[0], x[1])] = "unknown"
     d_pend = {(x[0], x[1]) for x in (disk_pending or ())}
     for k in d_pend:
         idx[k] = "pending"
@@ -2163,13 +2169,16 @@ def merge_dep_state(
         bt1 = bj.get("t1")
         lt1 = lts.get(k)
         if board_stale:
-            if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and k not in lmarks:
+            if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and (cur == "unknown" or k not in lmarks):
                 _set_from_board(k, "failed")
             continue
         if bt1 is not None and lt1 is not None and bt1 > lt1:
             _set_from_board(k, bst)
-        elif bt1 is not None and lt1 is None and k not in lmarks:
+        elif bt1 is not None and lt1 is None and (cur == "unknown" or k not in lmarks):
             _set_from_board(k, bst)
+    for k, v in list(idx.items()):
+        if v == "unknown":
+            idx[k] = "pending"
     return idx
 
 

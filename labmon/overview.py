@@ -2330,7 +2330,7 @@ def _keep_usage(
             continue
         if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
             continue
-        st = "unknown" if usage_unknown(r) else "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+        st = "stop" if r.get("requeued") or r.get("void") else "unknown" if usage_unknown(r) else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
         g = r.get("gpus") or []
         row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),

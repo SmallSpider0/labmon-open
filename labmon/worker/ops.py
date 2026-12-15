@@ -775,6 +775,7 @@ def op_queue_reorder(cfg, **_ctx):
             dep_idx = _P.merge_dep_state(
                 cfg.get("board_done"), cfg.get("board_failed"), cfg.get("board_pending"),
                 d_done, d_failed, d_pending,
+                board_priority=cfg.get("board_priority"),
             )
             dep_blocked = []
             for n in names:

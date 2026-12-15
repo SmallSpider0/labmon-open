@@ -25,24 +25,46 @@ _MESSAGES = {
 }
 
 
-def classify_error(detail: str) -> str:
+_HTTP_CODE_RE = re.compile(
+    r"(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
+    r"|\b(400|410|412|429|502|503|504)\s+(?:bad request|gone|precondition|too many|bad gateway|service unavailable|gateway timeout)\b"
+)
+_BARE_CODE_RE = re.compile(r"\b(400|410|412|429|502|503|504)\b(?!\s*(?:ms|s|sec|secs|min|mins|b|kb|mb|gb|bytes?)\b)")
+
+
+def _map_http_code(code: str, command: str) -> str:
+    if code == "429":
+        return "limited"
+    if code == "412":
+        return "capacity"
+    if code == "410":
+        return "reclaimed"
+    if code == "400":
+        return "ineligible" if command in ("", "new", "create", "exec") else "other"
+    return "transient"
+
+
+def classify_error(detail: str, *, command: str = "") -> str:
     s = detail.lower()
+    m = _HTTP_CODE_RE.search(s)
+    if m:
+        return _map_http_code(m[1] or m[2], command)
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
         return "reclaimed"
-    code = re.search(r"\b(400|412|429|502|503|504)\b", s)
-    if code:
-        return {"400": "ineligible", "412": "capacity", "429": "limited"}.get(code[1], "transient")
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
             r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected eof|broken pipe", s):
         return "transient"
+    bare = _BARE_CODE_RE.search(s)
+    if bare:
+        return _map_http_code(bare[1], command)
     return "other"
 
 
-def diagnostic(detail: str) -> str:
-    return _MESSAGES[classify_error(detail)]
+def diagnostic(detail: str, *, command: str = "") -> str:
+    return _MESSAGES[classify_error(detail, command=command)]
 
 
 def parse_proxy(output: str) -> dict[str, str]:
@@ -92,32 +114,51 @@ def process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
+def _subcommand(argv: Sequence[str]) -> str:
+    if len(argv) >= 4 and argv[1] == "--config":
+        return argv[3]
+    return argv[1] if len(argv) >= 2 else ""
+
+
 def _session(argv: Sequence[str]) -> tuple[str, str]:
-    if argv[1] in ("listremotes", "about", "lsjson", "cleanup"):
+    sub = _subcommand(argv)
+    if sub in ("listremotes", "about", "lsjson", "cleanup"):
         return ("rclone", next((v.split(":")[0] for v in argv[2:] if ":" in v), ""))
-    config = argv[2] if argv[1] == "--config" else ""
+    config = argv[2] if len(argv) >= 3 and argv[1] == "--config" else ""
     return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
 
 
-def _call(argv: Sequence[str], invoke: Callable[[], tuple[int, str, str]], *,
-          probe: bool, wait: Callable[[float], None] = time.sleep) -> tuple[int, str, str]:
+def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, str]], *,
+          probe: bool, wait: Callable[[float], None] = time.sleep,
+          deadline: float | None = None) -> tuple[int, str, str]:
     key = _session(argv)
+    cmd = _subcommand(argv)
     with _sessions_lock:
         lock = _sessions.setdefault(key, threading.Lock())
     for delay in (*BACKOFF, 0):
         with lock:
             pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
             if pause > 0:
-                time.sleep(pause)
+                if deadline is not None:
+                    pause = min(pause, max(0.0, deadline - time.monotonic()))
+                if pause > 0:
+                    time.sleep(pause)
+            rem = None if deadline is None else (deadline - time.monotonic())
             _last[key] = time.monotonic()
             try:
-                rc, out, err = invoke()
+                rc, out, err = invoke(rem)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                if not probe or not delay or classify_error(str(exc)) != "transient":
+                if not probe or not delay or classify_error(str(exc), command=cmd) != "transient":
+                    raise
+                if deadline is not None and (deadline - time.monotonic()) <= delay:
                     raise
                 rc, out, err = -1, "", "timeout"
-        if not rc or not probe or not delay or classify_error(err + "\n" + out) not in ("transient", "limited"):
+        if not rc or not probe or not delay or classify_error(err + "\n" + out, command=cmd) not in ("transient", "limited"):
             return rc, out, err
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= delay:
+                return rc, out, err
         wait(delay)
     raise AssertionError
 
@@ -130,21 +171,33 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
 
 
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
-          entry: str = "", wait: Callable[[float], None] = time.sleep) -> tuple[int, str, str]:
-    command = argv[3] if argv[1] == "--config" else argv[1]
-    return _call(argv, lambda: runner(argv, timeout, source),
-                 probe=command == "exec" and entry in ("relay_probe", "launch_check"), wait=wait)
+          entry: str = "", wait: Callable[[float], None] = time.sleep,
+          deadline: float | None = None) -> tuple[int, str, str]:
+    command = _subcommand(argv)
+    return _call(
+        argv,
+        lambda rem: runner(argv, timeout if rem is None else min(timeout, max(1.0, rem)), source),
+        probe=command == "exec" and entry in ("relay_probe", "launch_check"),
+        wait=wait,
+        deadline=deadline,
+    )
 
 
-def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    rc, out, err = _call(argv, lambda: transport(argv, timeout, env=env),
-                         probe=argv[1] in ("usage", "listremotes", "about"))
+def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
+        deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+    sub = _subcommand(argv)
+    rc, out, err = _call(
+        argv,
+        lambda rem: transport(argv, timeout if rem is None else min(timeout, max(1.0, rem)), env=env),
+        probe=sub in ("usage", "listremotes", "about"),
+        deadline=deadline,
+    )
     return subprocess.CompletedProcess(argv, rc, out, err)
 
 
 def lsjson(argv: list[str], env: dict[str, str] | None, timeout: float, max_out_bytes: int) -> tuple[str, str | None]:
     """全盘扫描仅在明确瞬态错误时重试，超时或流量超限交给上层降级。"""
-    rc, data, err = _call(argv, lambda: _bounded(argv, env, timeout, max_out_bytes), probe=argv[1] == "lsjson")
+    rc, data, err = _call(argv, lambda _rem: _bounded(argv, env, timeout, max_out_bytes), probe=_subcommand(argv) == "lsjson")
     if rc == -1:
         return "", "timeout" if err == "deadline" else err
     return data, "rc" if rc else None

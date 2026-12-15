@@ -1107,6 +1107,10 @@ function hostState(h, now) {
     return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "已归还", tip: `已归还${h.returned ? `（${ts(h.returned)}）` : ""}，不再连接`};
   }
   if (isEph && !up) {
+    if (h?.releasing) {
+      const why = h.error || "释卡未确认，实例可能仍在计费，请核对 colab stop";
+      return {code: "prep", label: "释卡待确认", cls: "b-warn", dot: "var(--warn)", detail: "释卡待确认", kind: "releasing", tip: why};
+    }
     if (h?.released) {
       const why = h.release_reason || "已正常释放";
       return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "已释放", kind: "released", tip: `临时实例已释放：${why}`};

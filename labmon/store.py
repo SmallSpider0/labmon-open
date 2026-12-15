@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 import contextlib
 from functools import wraps
 import hashlib
@@ -1613,10 +1613,10 @@ def migrate_usage(*, explicit: bool = False) -> int:
                         continue
                     batch.append((params, row))
                     if len(batch) >= _MIGRATE_BATCH:
-                        cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                        cnt += sum(_insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t))
                         batch.clear()
                 if batch:
-                    cnt += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                    cnt += sum(_insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t))
                 _save_migrated_meta(conn, meta_key, sig, cnt)
                 total += cnt
             done_files.append(f)
@@ -2267,16 +2267,23 @@ def keep_hostlog(
 # usage 读写、删除与复合索引检索
 # ==============================================================================
 
+_UsageDelKey = tuple[int, str, str, str] | tuple[int, str, str, str, str | None]
+
+
 def _insert_usage_rows_in_tx(
     conn: sqlite3.Connection,
     batch: Sequence[tuple[tuple, JsonRow]],
     *,
     pruned_t: float | None = None,
-) -> int:
-    """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。"""
+) -> tuple[int, int]:
+    """在当前事务内去重插入 usage（v3 写入三态 settled：1 已结算 / 2 早于裁剪水位已跳过），仅对实际新增且未跳过的行累加 project_totals。
+    主键冲突时，若库内旧行为 unknown 且新行为同尝试明确终态（done/failed），允许受控原子升级并同步维护 project_totals 差量；严禁 done/failed 降级为 unknown。"""
     inserted = 0
+    updated = 0
     deltas: _TotalsDeltas = {}
+    removed: _TotalsDeltas = {}
     has_settled = _has_usage_settled(conn)
+    sel_cols = "id, st, payload, settled" if has_settled else "id, st, payload, 1"
     for params, row in batch:
         skip_pruned = pruned_t is not None and float(params[2]) < pruned_t
         if has_settled:
@@ -2287,9 +2294,43 @@ def _insert_usage_rows_in_tx(
             inserted += cur.rowcount
             if not skip_pruned:
                 _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+            continue
+        if row.get("st") not in ("done", "failed"):
+            continue
+        existing = conn.execute(
+            f"SELECT {sel_cols} FROM usage WHERE host = ? AND s = ? AND n = ? AND root = ? AND queue = ?",
+            (params[0], params[1], params[3], params[5], params[6]),
+        ).fetchone()
+        if not existing or existing[1] != "unknown":
+            continue
+        try:
+            old_row = json.loads(existing[2])
+        except ValueError:
+            old_row = None
+        if not isinstance(old_row, dict) or row_attempt_id(old_row) != row_attempt_id(row):
+            continue
+        new_settled = 2 if skip_pruned else 1
+        if has_settled:
+            conn.execute(
+                "UPDATE usage SET t = ?, p = ?, st = ?, wait = ?, u = ?, ngpu = ?, accel = ?, timeout_inst = ?, payload = ?, settled = ? WHERE id = ?",
+                (params[2], params[4], params[7], params[8], params[9], params[10], params[11], params[12], params[13], new_settled, existing[0]),
+            )
+        else:
+            conn.execute(
+                "UPDATE usage SET t = ?, p = ?, st = ?, wait = ?, u = ?, ngpu = ?, accel = ?, timeout_inst = ?, payload = ? WHERE id = ?",
+                (params[2], params[4], params[7], params[8], params[9], params[10], params[11], params[12], params[13], existing[0]),
+            )
+        updated += 1
+        if int(existing[3] or 0) == 1:
+            _add_totals_items(removed, usage_row_totals(old_row), host=str(params[0] or ""))
+        if not skip_pruned:
+            _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
+    if removed:
+        _apply_project_totals_deltas(conn, removed, sign=-1)
+        _recalibrate_project_totals_since(conn, removed)
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
-    return inserted
+    return inserted, updated
 
 
 def keep_usage(
@@ -2298,7 +2339,7 @@ def keep_usage(
     *,
     t: float,
     keep_s: float | None = None,
-    replace_keys: set[tuple[int, str, str, str]] | None = None,
+    replace_keys: Collection[_UsageDelKey] | None = None,
 ) -> int:
     """将已格式化的用量行去重写入 usage（UNIQUE(host, s, n, root, queue)）并裁剪保留期前旧行（keep_s=None 时不裁剪）。
     replace_keys 非空时在同一事务内先删同 (round(s), n, root, queue) 旧行再写入，保证原子替换，并同步维护 project_totals 差量。
@@ -2332,7 +2373,10 @@ def keep_usage(
             if replace_keys:
                 changed += _delete_usage_keys_in_tx(conn, hid, replace_keys, cutoff=cutoff)
             if batch:
-                changed += _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                ins_n, upd_n = _insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t)
+                changed += ins_n + upd_n
+                if upd_n > 0:
+                    _bump_gen(conn, "usage_del")
             if cutoff is not None:
                 del_cur = conn.execute("DELETE FROM usage WHERE host = ? AND t < ?", (hid, cutoff))
                 changed += max(0, del_cur.rowcount)
@@ -2346,7 +2390,7 @@ def keep_usage(
 def _delete_usage_keys_in_tx(
     conn: sqlite3.Connection,
     hid: str,
-    keys: set[tuple[int, str, str, str]],
+    keys: Collection[_UsageDelKey],
     *,
     cutoff: float | None = None,
 ) -> int:
@@ -2354,12 +2398,30 @@ def _delete_usage_keys_in_tx(
     removed: _TotalsDeltas = {}
     has_settled = _has_usage_settled(conn)
     sel = "SELECT id, s, t, payload, settled FROM usage" if has_settled else "SELECT id, s, t, payload, 1 FROM usage"
-    for s_i, name, root, queue in keys:
+    for key in keys:
+        s_i, name, root, queue = key[0], key[1], key[2], key[3]
+        has_aid_filter = len(key) >= 5
+        want_aid = key[4] if has_aid_filter else None
         cands = conn.execute(
             f"{sel} WHERE host = ? AND n = ? AND root = ? AND queue = ?",
             (hid, str(name or ""), str(root or ""), str(queue or "")),
         ).fetchall()
-        matched = [row for row in cands if round(float(row[1])) == int(s_i)]
+        matched = []
+        for row in cands:
+            if round(float(row[1])) != int(s_i):
+                continue
+            if has_aid_filter:
+                try:
+                    parsed = json.loads(row[3])
+                except ValueError:
+                    parsed = None
+                row_aid = row_attempt_id(parsed) if isinstance(parsed, dict) else None
+                if want_aid:
+                    if row_aid != want_aid:
+                        continue
+                elif row_aid is not None:
+                    continue
+            matched.append(row)
         if matched:
             ids = [row[0] for row in matched]
             for _, _, row_t, raw, row_settled in matched:
@@ -2760,7 +2822,7 @@ def attach_archived_totals(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     ]
 
 
-def drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> int:
+def drop_usage_rows(hid: str, keys: Collection[_UsageDelKey]) -> int:
     """从 usage 表按 (round(s), n, root, queue) 原子移除指定主机的记录（供 ephemeral 超时重连修正）。"""
     if not keys:
         return 0

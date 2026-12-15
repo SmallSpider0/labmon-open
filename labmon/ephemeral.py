@@ -718,7 +718,7 @@ def _gpu_idx_map(rec: Mapping[str, Any]) -> tuple[dict[str, int], dict[int, str]
     return u2i, i2u, i2util
 
 
-def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
+def _drop_usage_rows(hid: str, keys: set[DB._UsageDelKey] | set[tuple[int, str, str, str]]) -> None:
     """从 SQLite usage 表中移除指定主机的 (round(s), n, root, queue) 行，供超时误结转后重连修正或更新终态。"""
     if not keys:
         return
@@ -1329,21 +1329,34 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             e1 = round(float(t1_raw) + offset, 3)
         except (TypeError, ValueError):
             continue
+        is_unk = WP.usage_unknown(row)
         rc_raw = row.get("rc")
-        is_ok = (str(rc_raw) == "0") or (rc_raw is None and row.get("kind") == "slot")
-        try:
-            rc_int = int(rc_raw) if rc_raw is not None else (0 if is_ok else 1)
-        except (TypeError, ValueError):
-            rc_int = 0 if is_ok else 1
+        is_ok = (not is_unk) and ((str(rc_raw) == "0") or (rc_raw is None and row.get("kind") == "slot"))
+        if is_unk:
+            rc_val: int | None = None
+        else:
+            try:
+                rc_val = int(rc_raw) if rc_raw is not None else (0 if is_ok else 1)
+            except (TypeError, ValueError):
+                rc_val = 0 if is_ok else 1
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
-        done_map[(rname, DB.row_attempt_id(row) or round(s0))] = {
+        new_st = "unknown" if is_unk else "done" if is_ok else "failed"
+        dkey: tuple[str, int | str] = (rname, DB.row_attempt_id(row) or round(s0))
+        prev = done_map.get(dkey)
+        if prev is not None:
+            prev_st = prev.get("status")
+            if prev_st in ("done", "failed") and new_st == "unknown":
+                continue
+            if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
+                continue
+        done_map[dkey] = {
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
-            "status": "unknown" if WP.usage_unknown(row) else "done" if is_ok else "failed",
+            "status": new_st,
             "gpus": r_gpus,
             "start_ts": s0,
             "end_ts": e1,
-            "rc": rc_int,
+            "rc": rc_val,
             "root": row.get("root"),
             "queue": row.get("queue"),
             "artifact_dir": row.get("artifact_dir") or art_def,
@@ -1461,14 +1474,14 @@ class _AgentTiming:
 def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict]) -> list[dict]:
     iid = str(rec.get("instance_id") or "")
     root = _root_for(hid)
-    settled_to_drop: set[tuple[int, str, str, str]] = set()
+    settled_to_drop: set[DB._UsageDelKey] = set()
     for j in rec.get("jobs") or []:
         if isinstance(j, dict) and j.get("timeout_settled") and j.get("id") and j.get("start_ts") is not None:
-            settled_to_drop.add((round(float(j["start_ts"])), str(j["id"]), root, EPHEMERAL_QUEUE))
+            settled_to_drop.add((round(float(j["start_ts"])), str(j["id"]), root, EPHEMERAL_QUEUE, DB.row_attempt_id(j)))
     if iid:
         for _, r in DB.query_usage(host=hid, project=pid, queue=EPHEMERAL_QUEUE, timeout_inst=iid):
             if r.get("s") is not None and r.get("n"):
-                settled_to_drop.add((round(float(r["s"])), str(r["n"]), str(r.get("root") or root), EPHEMERAL_QUEUE))
+                settled_to_drop.add((round(float(r["s"])), str(r["n"]), str(r.get("root") or root), EPHEMERAL_QUEUE, DB.row_attempt_id(r)))
     if settled_to_drop:
         DB.drop_usage_rows(hid, settled_to_drop)
     jobs = [j for j in jobs if not (isinstance(j, dict) and j.get("timeout_settled"))]
@@ -1569,7 +1582,13 @@ def sync_agent_state(
             still_running = [j for j in jobs if j.get("status") == "running"]
             if pending:
                 down_reason = release_reason_raw or "释卡未确认，实例可能仍在计费，请核对 colab stop"
-                jobs = [j for j in jobs if j.get("status") != "running"]
+                if still_running:
+                    lost_jobs = [{"id": j["id"], "artifact_dir": j.get("artifact_dir")} for j in still_running]
+                    jobs = [
+                        dict(j, status="unknown", end_ts=down_at, rc=None)
+                        if j.get("status") == "running" else j
+                        for j in jobs
+                    ]
             elif still_running and released_raw is False:
                 down_reason = "临时主机退出时仍有任务未完成"
                 lost_jobs = [{"id": j["id"], "artifact_dir": j.get("artifact_dir")} for j in still_running]
@@ -1649,8 +1668,9 @@ def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> 
     _log_agent_sync(hid, rec["project"], rec, timing, t)
 
 
-def confirm_managed_release(hid: str, instance_id: str, *, t: float | None = None) -> bool:
-    """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。"""
+def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool = False, t: float | None = None) -> bool:
+    """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。
+    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。"""
     from .util import now
     LS.need("确认托管临时机释卡")
     if not instance_id or not HOST_ID_RE.fullmatch(hid):
@@ -1660,9 +1680,11 @@ def confirm_managed_release(hid: str, instance_id: str, *, t: float | None = Non
         rec = load_json(_file(hid), None)
         if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id or not rec.get("managed_release") or rec.get("state") != "releasing":
             return False
-        if not rec.get("drained"):
+        drained = bool(rec.get("drained"))
+        if not drained and not force_undrained:
             return False
-        _confirm_release_unlocked(hid, rec, reason="供给侧已确认停止实例", t=t)
+        reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
+        _confirm_release_unlocked(hid, rec, reason=reason, t=t)
         return True
 
 
@@ -1914,12 +1936,12 @@ class _PushReport:
         return state_changed
 
     def _recover(self, hid: str, pid: str, iid: str, old: dict | None, same_inst: bool,
-                 t: float, wake: bool) -> tuple[bool, set[tuple[int, str, str, str]]]:
+                 t: float, wake: bool) -> tuple[bool, set[DB._UsageDelKey]]:
         # 超时转 down 后重连或新实例复用同名 host_id 上线：允许在未 closing 时恢复 online；
         # 同 instance_id 重连时撤销此前超时误结转的 usage 记录；若超时后曾被清理（old is None），
         # 后续同任务重连或上报终态时亦从 usage.jsonl 识别同起点 rc=-1 误结转行并替换。
         came_up = old is not None and old.get("state") == "down" and not self.closing
-        settled_to_drop: set[tuple[int, str, str, str]] = set()
+        settled_to_drop: set[DB._UsageDelKey] = set()
         root = _root_for(hid)
         if same_inst:
             for j in self.jobs:
@@ -1929,7 +1951,7 @@ class _PushReport:
                 if DB.row_attempt_id(pj) != DB.row_attempt_id(j):
                     continue
                 if pj.get("timeout_settled") and pj.get("start_ts") is not None:
-                    settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE))
+                    settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE, DB.row_attempt_id(pj)))
         elif old is None:
             existing = [
                 r for _, r in DB.query_usage(host=hid, project=pid, queue=EPHEMERAL_QUEUE, timeout_inst=iid)
@@ -1942,7 +1964,7 @@ class _PushReport:
                     for r in existing:
                         if (DB.row_attempt_id(r) == DB.row_attempt_id(j) and r.get("n") == j["id"] and r.get("root") == root
                                 and abs(float(r.get("s") or 0) - float(js)) <= 5.0):
-                            settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE))
+                            settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE, DB.row_attempt_id(r)))
         if settled_to_drop:
             _drop_usage_rows(hid, settled_to_drop)
         if came_up:
@@ -2570,11 +2592,16 @@ def running_for_project(pid: str, t: float | None = None) -> list[dict]:
     return [r for r in online_for_project(pid, t) if any(j.get("status") == "running" for j in r.get("jobs") or [])]
 
 
+def is_cleanable_rec(rec: Mapping[str, Any]) -> bool:
+    """临时主机记录是否允许普通/自动/项目删除清理的唯一判定：在线与释卡待确认（releasing）期间均保留可追踪记录。"""
+    return rec.get("state") not in ("online", "releasing")
+
+
 def remove_project(pid: str) -> None:
-    """项目永久删除时清理该项目的已离线临时主机状态文件（不动 usage 历史）。"""
+    """项目永久删除时清理该项目的可清理临时主机状态文件（保留未确认释放的 releasing 记录，不动 usage 历史）。"""
     with _locked():
         for rec in _load_all_unlocked():
-            if rec.get("project") == pid and rec.get("state") != "online":
+            if rec.get("project") == pid and is_cleanable_rec(rec):
                 end_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
                 if end_t > 0:
                     _record_colab_ended_unlocked(rec, end_t)
@@ -3670,22 +3697,23 @@ def cleanup(
                     raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             elif who_role != "admin":
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
+            rec_inst = str(rec.get("instance_id") or "")
+            if inst is not None and inst != rec_inst:
+                raise EphemeralError(409, f"临时主机 {hid} 的实例标识不匹配（当前为 {rec_inst}），已拒绝清理")
             st = rec.get("state")
             if st == "online":
                 raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
             if st == "releasing":
-                rec_inst = str(rec.get("instance_id") or "")
                 if not confirm_released:
                     raise EphemeralError(
                         409,
                         f"临时主机 {hid}（实例 {rec_inst}）释卡未确认，请先核实已停止实例，再执行 "
                         f"`labmon colab cleanup {hid} --confirm-released --instance-id {rec_inst}` 确认清理",
                     )
-                if rec.get("managed_release"):
-                    raise EphemeralError(409, f"临时主机 {hid} 为托管释放实例，须由供给侧按实例确认停止，不支持人工跳过确认")
-                if inst != rec_inst:
-                    raise EphemeralError(409, f"临时主机 {hid} 的实例标识不匹配（当前为 {rec_inst}），已拒绝确认清理")
-                _confirm_release_unlocked(hid, rec, reason="人工核实已停止实例", t=t)
+                if rec.get("managed_release") and rec.get("drained"):
+                    raise EphemeralError(409, f"临时主机 {hid} 为已排空的托管释放实例，须由供给侧按实例确认停止，不支持人工跳过确认")
+                reason = "人工核实已停止实例" if not rec.get("managed_release") else "人工核实已停止实例（托管排空失败恢复）"
+                _confirm_release_unlocked(hid, rec, reason=reason, t=t)
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
             _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(hid)
@@ -3719,7 +3747,7 @@ def cleanup(
             elif who_role != "admin":
                 continue
             rhid = rec["host_id"]
-            if rec.get("state") in ("online", "releasing"):
+            if not is_cleanable_rec(rec):
                 skipped_online.append(rhid)
                 continue
             end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
@@ -3756,14 +3784,15 @@ def cleanup(
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-_COLAB_BALANCE_RE = re.compile(r"(?:current\s+)?balance(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?![0-9,.])"
+_COLAB_BALANCE_RE = re.compile(r"\b(?:current\s+)?balance(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*" + _COLAB_NUM, re.IGNORECASE)
 _COLAB_RATE_RE = re.compile(
-    r"(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
-    r"|\brate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*([0-9]+(?:\.[0-9]+)?)",
+    r"\b(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
+    r"|rate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*" + _COLAB_NUM,
     re.IGNORECASE,
 )
-_COLAB_RATE_UNIT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)", re.IGNORECASE)
+_COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"\bactive\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?![0-9,])", re.IGNORECASE)
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,
@@ -3795,15 +3824,15 @@ def find_colab_bin(explicit: str | None = None) -> str:
 
 
 def parse_colab_usage(text: str) -> dict:
-    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码）。"""
+    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码，支持千位分隔符与字段边界）。"""
     clean = _ANSI_RE.sub("", text or "")
     out: dict = {}
     m = _COLAB_BALANCE_RE.search(clean)
     if m:
-        out["balance"] = round(float(m.group(1)), 2)
+        out["balance"] = round(float(m.group(1).replace(",", "")), 2)
     m = _COLAB_RATE_RE.search(clean) or _COLAB_RATE_UNIT_RE.search(clean)
     if m:
-        out["rate"] = round(float(m.group(1)), 2)
+        out["rate"] = round(float(m.group(1).replace(",", "")), 2)
     m = _COLAB_ACTIVE_RE.search(clean)
     if m:
         out["active"] = int(m.group(1))
@@ -4264,22 +4293,24 @@ def colab_subscription_cli(
     return 0
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False,
-                     drive_remote: str | None = None, quiet_drive: bool = False, scan_drive: bool = False) -> int:
+def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, dry_run: bool = False,
+                     after_stop: bool = False, drive_remote: str | None = None, quiet_drive: bool = False,
+                     scan_drive: bool = False) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
     本机 rclone 配了 Drive 远端时顺带推 Drive 额度（read_drive_quota，#700；drive_remote 指定远端，quiet_drive 不打 Drive 的提示）。
     活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
-    from . import client
+    from . import client, colab_relay as CR
 
     try:
         exe = find_colab_bin(colab_bin)
     except FileNotFoundError as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
+    usage_argv = CR.build_colab_argv(exe, "usage", colab_config=colab_config)
     try:
-        proc = CC.run([exe, "usage"], timeout=30)
+        proc = CC.run(usage_argv, timeout=30)
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e))}", file=sys.stderr)
+        print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e), command='usage')}", file=sys.stderr)
         return 3
     combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
     clean_out = _ANSI_RE.sub("", combined).strip()
@@ -4367,15 +4398,19 @@ class PeriodicSync:
     距上次满 COLAB_SYNC_EVERY_S 就跑一次 sync_colab_usage（不打 Drive 的提示），实例在烧 CU 时看板上的余额与速率不过时；失败只打提示。
     首次在启动后一个间隔（launch 上线时已同步过一次）。"""
 
-    def __init__(self, colab_bin: str | None, *, every: float = COLAB_SYNC_EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
-        self.colab_bin, self.every, self.clock = colab_bin, float(every), clock
+    def __init__(self, colab_bin: str | None, *, colab_config: str | None = None,
+                 every: float = COLAB_SYNC_EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.colab_bin, self.colab_config, self.every, self.clock = colab_bin, colab_config, float(every), clock
         self.next = clock() + self.every
 
     def tick(self) -> bool:
         if self.clock() < self.next:
             return False
         self.next = self.clock() + self.every
-        sync_colab_usage(colab_bin=self.colab_bin, quiet_drive=True)
+        if self.colab_config is not None:
+            sync_colab_usage(colab_bin=self.colab_bin, colab_config=self.colab_config, quiet_drive=True)
+        else:
+            sync_colab_usage(colab_bin=self.colab_bin, quiet_drive=True)
         return True
 
 

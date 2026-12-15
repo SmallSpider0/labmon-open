@@ -1005,11 +1005,11 @@ function ephEndedRows(es, where) {
     const st = hostState(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
     const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
     const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
-    const note = e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
+    const note = e.releasing ? (e.error || "释卡未确认，实例可能仍在计费，请核对 colab stop") : e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
     const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
     return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
-      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} 结束` : ""} · ${esc(note)}</div>
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${e.releasing ? "b-warn" : lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${e.releasing ? "释卡待确认" : lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${e.releasing ? "进入释卡待确认" : "结束"}` : ""} · ${esc(note)}</div>
       ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
       <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
   }).join("")}</div>`;
@@ -1035,7 +1035,7 @@ function ephEndedCard(e, where = "host") {
 // 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
 let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
 function canCleanEphemeral(e) {
-  if (!LIVE || !ME?.write || !e?.project) return false;
+  if (!LIVE || !ME?.write || !e?.project || e?.releasing) return false;
   if (ME.admin) return true;
   return (ME.own || []).includes(e.project);
 }

@@ -2519,7 +2519,7 @@ function doneTable(d, showHost) {
       : `<td class="r">${esc(mb2gs(r.vram_peak))}</td>`;
     return `<tr><td class="sm nw">${ts(r.t1)}</td><td>${projCell(r)}</td><td>${esc(r.name)}${rGpuN > 1 ? ` <span class="badge b-mute tag-sm num">${rGpuN}卡</span>` : ""}${r.excl ? ` <span class="badge b-mute">独占</span>` : ""}</td>
       ${showHost ? `<td class="nw">${esc(r.hostText || hostShort(r.h))}</td>` : ""}<td class="r">${r.min} 分钟</td>
-      <td>${r.kind === "slot" ? `<span class="badge b-mute">单元结束</span>` : r.rc === "0" ? `<span class="badge b-ok">完成</span>` : `<span class="badge b-bad">失败 ${esc(r.rc ?? "")}</span>`}</td>
+      <td>${r.kind === "slot" ? `<span class="badge b-mute">单元结束</span>` : (r.st === "unknown" || r.rc === "unknown") ? `<span class="badge b-warn">结果待确认</span>` : r.rc === "0" ? `<span class="badge b-ok">完成</span>` : `<span class="badge b-bad">失败 ${esc(r.rc ?? "")}</span>`}</td>
       ${vramCell}<td class="r">${esc(g1s(r.ram_peak))}</td><td class="r" ${ioText(r) ? tip(ioText(r)) : ""}>${esc(g1s(r.cores_mean))}</td><td>${alone}</td></tr>`;
   }).join("") + `</table></div>`;
 }

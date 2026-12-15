@@ -436,19 +436,36 @@ class DepsMixin:
         self.marks, self.todo, self.gang_local = marks, todo, gl
 
     def hist_last(self):
-        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed|pending, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
+        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed|unknown, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
         看板转送的跨机历史（shared_hist）、停下重排的与作废的不算。只把新行并进去（hist_since，#612），历史整份重建过才从头扫。"""
         new, self.hlast_at = self.hist_since(getattr(self, "hlast_at", None))
         if new is None:
-            self.hlast, new = {}, self.hist
+            self.hlast, self.hlast_aid, new = {}, {}, self.hist
         last = self.hlast
+        aids = getattr(self, "hlast_aid", None)
+        if aids is None:
+            aids = self.hlast_aid = {}
         for h in new:
             if h.get("shared_hist") or h.get("requeued") or h.get("void"):
                 continue
             k, t = (h.get("project"), h.get("name")), h.get("t1") or 0
-            if k in last and last[k][1] > t:          # 晚到的、结束更早的旧行不盖
-                continue
-            last[k] = ("pending" if _P.usage_unknown(h) else "done" if h.get("rc") == "0" else "failed", t)
+            st = "unknown" if _P.usage_unknown(h) else "done" if h.get("rc") == "0" else "failed"
+            aid = h.get("attempt_id") if isinstance(h.get("attempt_id"), str) and h.get("attempt_id") else None
+            if k in last:
+                prev_st, prev_t = last[k]
+                prev_aid = aids.get(k)
+                if prev_aid and aid and prev_aid == aid:
+                    if prev_st != "unknown" and st == "unknown":
+                        continue
+                elif prev_t > t:                      # 晚到的、结束更早的旧行不盖
+                    continue
+                elif prev_t == t and prev_st == "unknown" and st != "unknown":
+                    continue
+            last[k] = (st, t)
+            if aid:
+                aids[k] = aid
+            else:
+                aids.pop(k, None)
         return last
 
     def load_deps_board(self, now):
@@ -473,16 +490,27 @@ class DepsMixin:
         self.deps_board_ok = bool(parsed["valid"])
         return parsed
 
+    def _apply_disk_mark(self, loc_idx, last, mk, mv):
+        """活跃与休眠清单共用标记合并：最新带身份历史为 unknown 时，无身份旧标记不得将其改写为终态。"""
+        aids = getattr(self, "hlast_aid", None) or {}
+        if last.get(mk, (None, None))[0] == "unknown" and aids.get(mk):
+            loc_idx[mk] = "unknown"
+            return
+        hist_st = last.get(mk, (None, None))[0]
+        loc_idx[mk] = mv if mv != "?" else (hist_st or "failed")
+
     def _dep_disk_state(self, queues, now):
         """汇集本盘用量终态、本机标记与同盘 pending（0s 终态容差），并按本机权威与新鲜度去重多机车道副本。"""
         last = self.hist_last()
         loc_idx = {k: v for k, (v, _) in last.items()}
-        loc_idx.update((k, v if v != "?" else loc_idx.get(k, "failed")) for k, v in self.marks.items())
+        for mk, mv in self.marks.items():
+            self._apply_disk_mark(loc_idx, last, mk, mv)
         where, raw_lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo
         for host, age, t, ln in raw_lanes:
             for n in ln["jobs"]:
                 k = (ln["project"], n)
-                if host is not None and _P.terminal_supersedes((last.get(k) or (None, None))[1], t, 0.0):
+                lst = last.get(k)
+                if host is not None and lst and lst[0] in ("done", "failed") and _P.terminal_supersedes(lst[1], t, 0.0):
                     continue
                 where[k] = _P.pick_newer_pending(where.get(k), (host, age, ln.get("held")))
         data_root = self.shared_root()
@@ -531,7 +559,6 @@ class DepsMixin:
         smarks = getattr(self, "sleep_marks", None) if want_p else None
         if smarks is None:
             return
-        hist_idx = {k: v for k, (v, _) in last.items()}
         for q in queues:
             if q.get("sleeping") and q["project"] in want_p and q["key"] not in smarks and q.get("_reg"):
                 full = _Q.load_queue(q["_reg"])
@@ -544,16 +571,18 @@ class DepsMixin:
                     mk = (q["project"], n)
                     self.marks[mk] = v if self.marks.get(mk, v) == v else "?"
                     if mk not in where:
-                        loc_idx[mk] = self.marks[mk] if self.marks[mk] != "?" else hist_idx.get(mk, "failed")
+                        self._apply_disk_mark(loc_idx, last, mk, self.marks[mk])
 
     def _merge_board_deps(self, loc_idx, last, where, lanes, bd, board_lanes, peer_hosts, now):
         """经 pure.merge_dep_state 合并本盘与看板跨机状态，回填外部 pending/ETA/陈旧映射并并入跨盘车道。"""
         disk_done = [k for k, v in loc_idx.items() if v == "done"]
         disk_failed = [k for k, v in loc_idx.items() if v == "failed"]
+        disk_unknown = [k for k, v in loc_idx.items() if v == "unknown"]
         board_used = set()
         idx = _P.merge_dep_state(
             None, None, None,
-            disk_done, disk_failed, list(where) + [k for k, v in loc_idx.items() if v == "pending"],
+            disk_done, disk_failed, list(where),
+            disk_unknown=disk_unknown,
             board_jobs=bd["jobs"] if bd["valid"] else {},
             board_t=bd["t"],
             board_stale=bd["stale"],

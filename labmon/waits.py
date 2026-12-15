@@ -559,6 +559,7 @@ def _job_state_core(
     attempt_id: str | None = None,
     lanes: dict[str, DB.JsonRow] | None = None,
     labels: dict[str, str] | None = None,
+    norm_ts: Callable[[float | None, str | None], float | None] | None = None,
 ) -> _JobCore:
     """看板侧判定单个任务此刻状态的唯一纯核心（job_state 与 board_deps_snapshot 共用）。
     返回 {st, host, t1, eta, job, lane, row, blocked_why, returned}。"""
@@ -629,33 +630,92 @@ def _job_state_core(
             "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
         }
     # 排除从 usage 表回填仅供时间线展示的临时主机历史 done 行（from_usage，#816），
-    # 避免旧实例成功记录抢先覆盖后续实例重跑失败的最新 usage 终态（交由下方 rows 按最新时刻判定）
-    unknowns = [j for j in js if j["status"] == "unknown"]
-    unk = max(unknowns, key=lambda x: x.get("end_ts") or 0, default=None)
-    ends = [j for j in js if j["status"] in ("done", "failed") and not j.get("from_usage")]
-    rs = ((h, r) for h, r in rows if r.get("st") in ("done", "failed", "unknown") and _attempt_matches(r, attempt_id))
-    latest = max(rs, key=lambda x: x[1].get("t") or 0, default=None)
-    end = max(ends, key=lambda x: x.get("end_ts") or 0, default=None)
-    if unk is not None:
-        unk_t = float(unk.get("end_ts") or 0)
-        end_t = float(end.get("end_ts") or 0) if end is not None else -1.0
-        row_t = float(latest[1].get("t") or 0) if latest is not None else -1.0
-        if (end is None or unk_t >= end_t) and (latest is None or unk_t >= row_t):
+    # 将快照非活跃条目与 SQLite 历史行统一到同一时间坐标下比较，避免旧终态/旧 unknown 覆盖更新尝试或依赖排列顺序。
+    def _opt_ts(raw_ts: object) -> float | None:
+        return float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+
+    def _ts_of(raw_ts: float | None, host_id: str | None, *, from_snap: bool) -> float:
+        if from_snap and norm_ts is not None:
+            v = norm_ts(raw_ts, host_id)
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+        return float(raw_ts) if raw_ts is not None else 0.0
+
+    # (ts, is_definitive, from_snap, st, aid, host, raw_t1, job_obj, row_obj)
+    cands: list[tuple[float, bool, bool, str, str | None, str | None, float | None, DB.JsonRow | None, _UsageRow | None]] = []
+    for j in js:
+        jst = j.get("status")
+        if jst in ("done", "failed") and j.get("from_usage"):
+            continue
+        if jst in ("done", "failed", "unknown"):
+            ln = job_lane(j)
+            jh = j.get("host") or ln.get("host")
+            rt1 = _opt_ts(j.get("end_ts"))
+            cands.append((
+                _ts_of(rt1, jh, from_snap=True),
+                jst != "unknown",
+                True,
+                jst,
+                DB.row_attempt_id(j),
+                jh,
+                rt1,
+                j,
+                None,
+            ))
+    for h, r in rows:
+        rst = r.get("st")
+        if rst in ("done", "failed", "unknown") and _attempt_matches(r, attempt_id):
+            rt1 = _opt_ts(r.get("t"))
+            cands.append((
+                _ts_of(rt1, h, from_snap=False),
+                rst != "unknown",
+                False,
+                rst,
+                DB.row_attempt_id(r),
+                h,
+                rt1,
+                None,
+                (h, r),
+            ))
+    if cands:
+        # 同一 attempt_id 已有明确终态时，丢弃同尝试的 unknown（明确终态优先于 unknown）
+        def_aids = {c[4] for c in cands if c[1] and c[4]}
+        if def_aids:
+            cands = [c for c in cands if c[1] or not c[4] or c[4] not in def_aids]
+        max_ts = max(c[0] for c in cands)
+        tied = [c for c in cands if c[0] == max_ts]
+        # 同时间戳处理：不同尝试含 unknown 或矛盾终态时保持待定，避免依赖输入顺序
+        tied_unk = [c for c in tied if not c[1]]
+        tied_def = [c for c in tied if c[1]]
+        if tied_unk and (not tied_def or len({c[4] for c in tied if c[4]}) > 1 or not any(c[4] for c in tied)):
+            win = sorted(tied_unk, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
+        elif len({c[3] for c in tied_def}) > 1 and len({c[4] for c in tied_def if c[4]}) > 1:
+            # 同时间戳且不同尝试给出矛盾终态（done vs failed），无法确定先后则保守待定
+            pick = sorted(tied_def, key=lambda c: (not c[2], str(c[5] or ""), str(c[4] or "")))[0]
             return {
-                "st": "unknown", "host": unk.get("host"), "t1": unk.get("end_ts"), "eta": None,
-                "job": unk, "lane": None, "row": None, "blocked_why": None, "returned": False,
+                "st": "unknown", "host": pick[5], "t1": pick[6], "eta": None,
+                "job": pick[7], "lane": None, "row": pick[8], "blocked_why": None, "returned": False,
             }
-    if end and not (latest and latest[1]["st"] == "unknown" and (latest[1].get("t") or 0) >= (end.get("end_ts") or 0)):
-        j = end
-        ln = job_lane(j)
+        else:
+            # 优先返回携带 lane/logs_dir 的快照条目，再按确定性键打破平局
+            win = sorted(tied_def, key=lambda c: (not c[2], c[3] != "done", str(c[5] or ""), str(c[4] or "")))[0]
+        if win[7] is not None:
+            j = win[7]
+            ln = job_lane(j) if win[1] else None
+            return {
+                "st": cast(_JobStatus, win[3]),
+                "host": win[5],
+                "t1": win[6],
+                "eta": None,
+                "job": j,
+                "lane": ln,
+                "row": None,
+                "blocked_why": None,
+                "returned": bool(ln.get("returned")) if ln else False,
+            }
+        assert win[8] is not None
+        h, r = win[8]
         return {
-            "st": j["status"], "host": j.get("host") or ln.get("host"), "t1": j.get("end_ts"), "eta": None,
-            "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
-        }
-    if latest:
-        h, r = latest
-        return {
-            "st": r["st"], "host": h, "t1": r.get("t"), "eta": None,
+            "st": cast(_JobStatus, win[3]), "host": h, "t1": r.get("t"), "eta": None,
             "job": None, "lane": None, "row": (h, r), "blocked_why": None, "returned": False,
         }
     return {
@@ -916,7 +976,10 @@ def _baseline_jobs(
         names = {str(j["id"]) for j in (psnap or {}).get("jobs") or [] if j.get("id")} | set(rows_map)
         for nm in sorted(names):
             rlist = rows_map.get(nm) or []
-            core = _job_state_core(psnap, nm, rlist, lanes=lanes_map, labels=labels_map)
+            core = _job_state_core(
+                psnap, nm, rlist, lanes=lanes_map, labels=labels_map,
+                norm_ts=lambda raw_t, h_id: _to_board_ts(raw_t, str(h_id or ""), skews, eph_ids),
+            )
             st = core["st"]
             if st == "missing":
                 continue
@@ -1024,13 +1087,19 @@ def _overlay_ephemeral(
                 }
                 unk_map.pop(k, None)
             elif jst == "unknown":
-                # 历史未知尝试绝不覆盖当前活跃运行态或更新尝试的终态/未知态
+                # 历史未知尝试绝不覆盖当前活跃运行态或更新尝试的终态/未知态；同尝试明确终态优先于 unknown
                 unk_t = float(j.get("end_ts") or rec.get("down_at") or last_seen)
                 if cur and cur["st"] == "pending":
                     if k not in unk_map or unk_map[k] > unk_t:
                         continue
-                elif cur and cur["st"] in ("done", "failed") and cur.get("t1") is not None and float(cast(float, cur["t1"])) > unk_t:
-                    continue
+                    if unk_map[k] == unk_t and (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
+                        continue
+                elif cur and cur["st"] in ("done", "failed"):
+                    if aid and cur.get("attempt_id") == aid:
+                        continue
+                    cur_t1 = cur.get("t1")
+                    if cur_t1 is not None and float(cast(float, cur_t1)) > unk_t:
+                        continue
                 jobs_out[k] = {
                     "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": None, "eta": None,
@@ -1042,13 +1111,17 @@ def _overlay_ephemeral(
                 t1_f = float(t1_v) if isinstance(t1_v, (int, float)) else None
                 if cur and cur["st"] == "pending":
                     if k in unk_map:
-                        same_attempt = cur.get("host") == hid and _attempt_matches(j, cur.get("attempt_id"))
-                        if t1_f is None or (t1_f < unk_map[k] if same_attempt else t1_f <= unk_map[k]):
+                        same_aid = bool(aid and cur.get("attempt_id") == aid)
+                        if not same_aid and (t1_f is None or t1_f <= unk_map[k]):
                             continue
                     elif cur.get("host") != hid or not _attempt_matches(j, cur.get("attempt_id")):
                         continue
-                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cast(float, cur["t1"]) >= t1_f:
-                    continue
+                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None:
+                    cur_t1_f = float(cast(float, cur["t1"]))
+                    if cur_t1_f > t1_f:
+                        continue
+                    if cur_t1_f == t1_f and (str(cur.get("host") or ""), str(cur.get("attempt_id") or "")) <= (hid, str(aid or "")):
+                        continue
                 jobs_out[k] = {
                     "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
@@ -1118,7 +1191,7 @@ def _overlay_worker_todo(
                     "st_t": st_t if is_stale else None,
                     "from_snap": True,
                 }
-                if cur and cur["st"] == "pending" and "attempt_id" in cur:
+                if cur and cur["st"] == "pending" and cur.get("host") == hid and "attempt_id" in cur:
                     dep["attempt_id"] = cur["attempt_id"]
                 jobs_out[k] = dep
 
@@ -1274,8 +1347,9 @@ class JobWatch:
         if self.voids0 is None:
             self.voids0 = set(voids)
         cur: dict[_JobKey, JobState]
-        rows: list[_UsageRow] | None
-        rows, cur, self.stale = None, {}, {}
+        cur, self.stale = {}, {}
+        snaps: dict[_JobKey, tuple[DB.JsonRow | None, str | None]] = {}
+        need_projs: set[str] = set()
         for k in self.keys:
             if k in self.final:
                 continue
@@ -1285,20 +1359,31 @@ class JobWatch:
                 self.final[k] = {"st": "voided", "text": f"作废：{v['msg']}（要接着等就再挂 labmon wait --job {self.name(k)}）"}
                 continue
             snap, gone = self._snap(k[0])
+            snaps[k] = (snap, gone)
             if gone:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
-            js = [j for j in (snap or {}).get("jobs", []) if j["id"] == k[1] and not j.get("from_usage")]
-            active = [j for j in js if j["status"] in _PENDING or j["status"] == "unknown"]
-            current = max(active, key=lambda j: (j["status"] != "unknown", j["status"] == "running", bool(DB.row_attempt_id(j))), default=None)
-            if current and (aid := DB.row_attempt_id(current)):
-                self.attempts[k] = aid
             aid = self.attempts.get(k)
-            if rows is None and not any(_attempt_matches(j, aid) for j in js):
-                needed_projs = {x[0] for x in self.keys if x not in self.final}
-                rows = DB.query_usage(projects=needed_projs, since_t=util.now() - USAGE_KEEP_S)
+            js = [j for j in (snap or {}).get("jobs", []) if j["id"] == k[1] and not j.get("from_usage")]
+            has_def = any(j.get("status") in ("done", "failed") and _attempt_matches(j, aid) for j in js)
+            has_live = any(j.get("status") in _PENDING and _attempt_matches(j, aid) for j in js)
+            if not has_live and (not has_def or any(j.get("status") == "unknown" for j in js)):
+                need_projs.add(k[0])
+        rows: list[_UsageRow] = DB.query_usage(projects=need_projs, since_t=util.now() - USAGE_KEEP_S) if need_projs else []
+        for k in self.keys:
+            if k in self.final:
+                continue
+            snap, _ = snaps[k]
+            aid = self.attempts.get(k)
             seen_g = self.live_g.get(k, 0)
-            relevant = [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (aid or (r.get("t") or 0) > seen_g - LIVE_SLACK_S)]
+            relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k and (aid or (r.get("t") or 0) > seen_g - LIVE_SLACK_S)]
+            if aid is None:
+                core = _job_state_core(snap, k[1], relevant, attempt_id=None)
+                if core["st"] in ("running", "queued", "blocked", "unknown"):
+                    src = core["job"] or (core["row"][1] if core["row"] else {})
+                    if bound := DB.row_attempt_id(src):
+                        self.attempts[k] = aid = bound
+                        relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k]
             st = cur[k] = job_state(snap, k[1], relevant, attempt_id=aid)
             if st["st"] == "unknown":
                 self.streak.pop(k, None)

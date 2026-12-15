@@ -257,6 +257,7 @@ def exec_remote(
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
     wait: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
     argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
@@ -275,10 +276,10 @@ def exec_remote(
         if remote_path and env:
             upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
             _upload_env(runner, [*upload, remote_path], env, timeout)
-        rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait)
+        rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
         if rc:
             detail = err + "\n" + out
-            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.diagnostic(detail), CC.classify_error(detail))
+            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.diagnostic(detail, command="exec"), CC.classify_error(detail, command="exec"))
         result = parse_marked_json(out + "\n" + err)
         if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
             raise ProbeError("远端返回含敏感信息，已丢弃")
@@ -398,7 +399,7 @@ class ColabRelay:
         self.tailer = LE._LogTailer(log_path) if log_path else None
         self.wake = threading.Event()
         self.local_sig = 0
-        self.sync = EP.PeriodicSync(colab_bin)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
+        self.sync = EP.PeriodicSync(colab_bin, colab_config=colab_config)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
     def call_remote(self, entry: str, args: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:

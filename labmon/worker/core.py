@@ -1432,6 +1432,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    **({"master_port": old["master_port"]} if old.get("master_port") else {}))
         if att:
             job["attempt"] = att
+        if old.get("attempt_id"):
+            job["attempt_id"] = old["attempt_id"]
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
