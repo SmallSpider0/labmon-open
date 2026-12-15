@@ -1548,7 +1548,8 @@ class EphemeralColabV2Test(MediumTest):
         self.assertIsNotNone(EP.colab_view("alice"))
 
         # 历史落盘 JSON 中残留的 enabled: false 读取时安全忽略，不阻止展示
-        ST.save_json(EP._user_colab_file("alice"), {
+        from labmon import colabpool as CLP
+        ST.save_json(CLP._legacy_user_file("alice"), {
             "enabled": False, "balance": 88.5, "rate": 1.96, "active": 1, "updated": 1700001000.0, "expire_at": "2026-12-15",
         })
         g_legacy = EP.get_colab("alice")
@@ -2909,11 +2910,11 @@ class EphemeralUsageViewTest(_UsageProjects, MediumTest):
             v["balance"] = 9999.0
             self.assertIsNone(EP.get_colab("amy")["balance"])
 
-        # 3) save_colab 保存个人额度后，无锁读取立即可见且签名切换为 ("file", sig)
+        # 3) save_colab 保存个人池额度后，无锁读取立即可见且签名切换为 ("pool", sig)
         EP.save_colab("amy", {"balance": 42.5, "rate": 1.25}, t=1700001010.0)
         with mock.patch.object(EP, "file_lock", side_effect=AssertionError("读路径绝不可拿文件锁")):
             sig2 = EP.colab_sig("amy")
-            self.assertEqual(sig2[0], "file")
+            self.assertEqual(sig2[0], "pool")
             self.assertEqual(EP.colab_view("amy")["balance"], 42.5)
 
 
@@ -3532,8 +3533,9 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         self.assertEqual(code, 200)
         saved_a = EP.save_colab("amy", {"balance": 80.0, "rate": 1.96, "active": 1})
         self.assertEqual(saved_a["online_count"], 0)
-        # 零新增持久状态：落盘 JSON 与 get_colab() 均不含 online_count
-        self.assertNotIn("online_count", ST.load_json(EP._user_colab_file("amy"), {}))
+        # 零新增持久状态：持久化 provider_state 与 get_colab() 均不含 online_count
+        from labmon import colabpool as CLP
+        self.assertNotIn("online_count", CLP.get_provider_state("amy"))
         self.assertNotIn("online_count", EP.get_colab("amy"))
 
         # HTTP 响应同样附带只读 online_count

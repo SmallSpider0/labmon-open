@@ -1,0 +1,1598 @@
+"""Issue #1169：统一 Colab 池模型、SQLite Schema v5、任意多成员权限、Drive 按人摘要、CU 守恒拆账与 0 VM 原生队列单测。"""
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+
+from labmon import backup as BK
+from labmon import caps as CP
+from labmon import colabpool as CLP
+from labmon import collect as CL
+from labmon import config as CF
+from labmon import ephemeral as EP
+from labmon import overview as OV
+from labmon import projects as PJ
+from labmon import queuectl as QCTL
+from labmon import serve as S
+from labmon import service as SV
+from labmon import store as DB
+from labmon import users as U
+from labmon import waits as WT
+from labmon.state import save_json, state_dir, write_atomic
+from tests import fixtures
+from tests.sizes import MediumTest, SmallTest
+
+T0 = 1_795_000_000.0
+
+
+def _ident(name: str, role: str = "user") -> U.Ident:
+    scopes = frozenset({"read", "project", "admin"} if role == "admin" else {"read", "project"})
+    return U.Ident(name, role, scopes, "token", f"tok-{name}")
+
+
+def _http_json(port: int, method: str, path: str, payload: dict | None = None, *, token: str) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    hdrs = {"Authorization": f"Bearer {token}"}
+    body = None
+    if method != "GET":
+        hdrs["Content-Type"] = "application/json"
+        body = json.dumps({} if payload is None else payload, ensure_ascii=False).encode("utf-8")
+    try:
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, json.loads(raw) if raw else {}
+    finally:
+        conn.close()
+
+
+def _seed_accounts_and_projects(tc) -> None:
+    tc.tmp = fixtures.isolated(tc, reset_overview=True)
+    write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob"]\n')
+    fixtures.add_account("boss", "admin", t=T0)
+    for nm in ("alice", "bob", "carol", "dave", "eve", "frank"):
+        fixtures.add_account(nm, "user", t=T0)
+    PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
+    PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
+
+
+class ColabPoolMigrationAndStandbyTest(MediumTest):
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_lossless_migration_legacy_my_colab_and_backup_restore(self) -> None:
+        legacy = {
+            "balance": 120.5,
+            "rate": 4.2,
+            "active": 1,
+            "updated": T0 - 60,
+            "expire_at": "2027-03-01",
+            "subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-10-15"},
+            "ledger": {"since": T0 - 3600, "bal": 120.5, "at": T0 - 60, "lots": [{"t": None, "cu": 120.5, "pre": True}]},
+            "drive": {
+                "remote": "gdrive", "total_gb": 200.0, "used_gb": 50.0, "trash_gb": 2.5, "free_gb": 150.0,
+                "at": T0 - 60, "scan": {"at": T0 - 60, "scope": "full", "projects": {"proj-a": 12.0}, "shared": {"datasets": 5.0}},
+            },
+        }
+        lf = state_dir() / "ephemeral" / "users" / "alice.json"
+        save_json(lf, legacy)
+
+        pool = CLP.get_pool("colab:alice")
+        self.assertIsNotNone(pool)
+        assert pool is not None
+        self.assertEqual(pool["pool_id"], "colab:alice")
+        self.assertEqual(pool["owner"], "alice")
+        self.assertEqual(pool["members"], ["alice"])
+        self.assertFalse(pool["shared"])
+        self.assertFalse(lf.exists())
+        self.assertTrue((lf.parent / "alice.json.migrated").is_file())
+
+        got = EP.get_colab("alice")
+        self.assertEqual(got["balance"], 120.5)
+        self.assertEqual(got["subscription"]["monthly_cu"], 100.0)
+        self.assertEqual(got["drive"]["trash_gb"], 2.5)
+        self.assertEqual(pool["drive_summary"]["trash"], int(round(2.5 * CF.GIB)))
+
+        # SQLite v5 随 backup_to / restore_from 完整一致冷备恢复
+        bak = Path(self.tmp) / "v5.db"
+        self.assertTrue(DB.backup_to(bak))
+        restored = Path(self.tmp) / "restored.db"
+        DB.restore_from(bak, restored)
+        with closing(sqlite3.connect(restored)) as conn:
+            row = conn.execute("SELECT owner FROM colab_pools WHERE pool_id='colab:alice'").fetchone()
+            self.assertEqual(row, ("alice",))
+
+    def test_standby_readonly_never_upgrades_or_writes(self) -> None:
+        lf = state_dir() / "ephemeral" / "users" / "alice.json"
+        save_json(lf, {"balance": 50.0, "rate": 0.0, "active": 0, "updated": T0 - 10})
+        with mock.patch("labmon.lease.primary", return_value=False):
+            pool = CLP.get_pool("colab:alice")
+            self.assertIsNotNone(pool)
+            assert pool is not None
+            self.assertEqual(pool["provider_state"]["balance"], 50.0)
+            self.assertTrue(lf.is_file(), "备机只读绝不能改名旧文件或写库")
+            self.assertEqual(CLP.queue_ls(_ident("alice"), "proj-a", pool_id="colab:alice"), [])
+            with self.assertRaises(CF.ConfigError):
+                CLP.ensure_pool("alice", t=T0)
+            with self.assertRaises(QCTL.QueueError) as ctx:
+                QCTL.new_queue(_ident("alice"), "proj-a", "colab:alice", "jobs.txt")
+            self.assertEqual(ctx.exception.code, 409)
+
+
+class ColabPoolMembersDriveAndLedgerTest(MediumTest):
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_arbitrary_multi_member_no_cap_revocation_and_user_delete(self) -> None:
+        alice, bob, carol, frank, boss = (
+            _ident("alice"), _ident("bob"), _ident("carol"), _ident("frank"), _ident("boss", "admin"),
+        )
+        CLP.ensure_pool("alice", t=T0)
+        for nm in ("bob", "carol", "dave", "eve"):
+            pool = CLP.add_member("colab:alice", nm, who=alice, t=T0)
+        self.assertEqual(set(pool["members"]), {"alice", "bob", "carol", "dave", "eve"})
+        self.assertTrue(pool["shared"])
+        self.assertTrue(CLP.is_member("colab:alice", bob))
+        self.assertFalse(CLP.is_member("colab:alice", frank))
+        self.assertFalse(CLP.is_member("colab:alice", boss))
+
+        # 非池主成员与非成员管理员改配置/加人一律 403
+        for caller in (bob, frank, boss):
+            with self.assertRaises(CLP.ColabPoolError) as c1:
+                CLP.update_pool_config("colab:alice", {"max_concurrent": 3}, who=caller, t=T0)
+            self.assertEqual(c1.exception.code, 403)
+        # 池主不可移除自己
+        with self.assertRaises(CLP.ColabPoolError) as c_self:
+            CLP.remove_member("colab:alice", "alice", who=alice, t=T0)
+        self.assertEqual(c_self.exception.code, 409)
+
+        # 移除 bob 即时失效
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        self.assertFalse(CLP.is_member("colab:alice", bob))
+        with self.assertRaises(CLP.ColabPoolError) as c_rev:
+            CLP.need_pool_member("colab:alice", bob)
+        self.assertEqual(c_rev.exception.code, 403)
+
+        # 删除用户 carol 时同步清理成员授权并删除其自有池
+        CLP.ensure_pool("carol", t=T0)
+        U.remove("carol", "boss")
+        self.assertFalse(CLP.is_member("colab:alice", carol))
+        self.assertIsNone(CLP.get_pool("colab:carol"))
+
+    def test_pool_drive_summary_shared_by_user_trash_and_in_pool_flag(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        CLP.add_member("colab:alice", "carol", who=alice, t=T0)
+        saved = CLP.save_drive_summary(
+            "colab:alice",
+            {
+                "shared": 10 * 1024**3,
+                "by_user": {
+                    "alice": {"bytes": 4 * 1024**3},
+                    "bob": 6 * 1024**3,
+                    "carol": {"bytes": 2 * 1024**3},
+                },
+                "trash": 512 * 1024**2,
+            },
+            who=alice,
+            t=T0 + 5,
+        )
+        self.assertEqual(saved["shared"], 10 * 1024**3)
+        self.assertEqual(saved["trash"], 512 * 1024**2)
+        self.assertTrue(saved["by_user"]["bob"]["in_pool"])
+
+        # 移出 bob 后离池残留标记立即变为 False
+        pool = CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 10)
+        ds = pool["drive_summary"]
+        self.assertTrue(ds["by_user"]["alice"]["in_pool"])
+        self.assertFalse(ds["by_user"]["bob"]["in_pool"])
+        self.assertTrue(ds["by_user"]["carol"]["in_pool"])
+
+    def test_multi_member_cu_ledger_conservation_and_no_usage_double_count(self) -> None:
+        alice, bob, carol = _ident("alice"), _ident("bob"), _ident("carol")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        CLP.add_member("colab:alice", "carol", who=alice, t=T0)
+        PJ.put_config("proj-c", 'id = "proj-c"\n', owner="carol")
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 2, "updated": T0}, t=T0)
+
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "b.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "b.txt", ["b1 | echo b"])
+        QCTL.new_queue(carol, "proj-c", "colab:alice", "c.txt")
+        QCTL.add_jobs(carol, "proj-c", "colab:alice", "c.txt", ["c1 | echo c"])
+
+        a1 = CLP.record_attempt_start("colab:alice", "proj-b", "b.txt", "b1", host_id="vm-b", rate_delta=6.0, t=T0)
+        a2 = CLP.record_attempt_start("colab:alice", "proj-c", "c.txt", "c1", host_id="vm-c", rate_delta=4.0, t=T0)
+        CLP.record_attempt_finish(a1["attempt_id"], status="done", rc=0, t=T0 + 1800)
+        CLP.record_attempt_finish(a2["attempt_id"], status="done", rc=0, t=T0 + 3600)
+        # 余额下降 25.0 CU，区间内含 pool_job（bob、carol）与额外 external 会话（active=3 > 2）
+        EP.save_colab("alice", {"balance": 75.0, "rate": 10.0, "active": 3, "updated": T0 + 3600}, t=T0 + 3600)
+
+        led = CLP.cu_ledger("colab:alice", who=bob)
+        self.assertTrue(led["estimated"])
+        self.assertAlmostEqual(led["total_cu"], 25.0, places=3)
+        self.assertAlmostEqual(sum(r["cu"] for r in led["rows"]), 25.0, places=3)
+        self.assertGreater(led["by_user"]["bob"]["pool_job"], 0.0)
+        self.assertGreater(led["by_user"]["carol"]["pool_job"], 0.0)
+        self.assertGreater(led["by_kind"]["external"], 0.0)
+        # 绝不向 usage 表重复累计
+        self.assertEqual(DB.query_usage(), [])
+
+    def test_unmonitored_colab_counts_pool_vm_and_budget_lookup(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        # bob 的项目运行在 colab:alice 托管的临时 Agent VM 上
+        EP.register_agent({
+            "host_id": "colab-pool-1", "instance_id": "i-pool-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "accel": "A100", "cu_rate": 11.77, "started_at": T0,
+        }, who="bob", t=T0)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 11.77, "active": 1, "updated": T0 + 10}, t=T0 + 10)
+        EP.save_colab("alice", {"balance": 78.0, "rate": 11.77, "active": 1, "updated": T0 + 700}, t=T0 + 700)
+        # alice 的 1 台计费 VM 正由 colab:alice 纳管，不误报 unmonitored_colab
+        self.assertEqual(EP.unmonitored_colab("proj-a", T0 + 710), [])
+        self.assertEqual(EP.unmonitored_colab("proj-b", T0 + 710), [])
+        # colab_budget 关联查询 colab:alice 额度
+        snap = {"hosts": [{"id": "colab:alice", "colab_pool": "colab:alice", "ok": True}], "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice", "type": "colab_pool"}], "jobs": []}
+        cb = EP.colab_budget("proj-b", snap, T0 + 710, rates=False)
+        self.assertIsNotNone(cb)
+        assert cb is not None
+        self.assertEqual(cb["pool_id"], "colab:alice")
+        self.assertEqual(cb["balance"], 78.0)
+
+
+class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_zero_vm_queue_full_operations(self) -> None:
+        alice = _ident("alice")
+        self.assertTrue(CF.is_entry("colab:alice"))
+        self.assertEqual(QCTL.parse_queue_target("colab:alice:jobs.txt"), ("colab:alice", "jobs.txt"))
+        with self.assertRaises(ValueError):
+            QCTL.parse_queue_target("colab:alice")
+
+        # 0 台在线 VM 完整执行 new / add / ls / par / move / rm / kill / retry / log
+        r_new = QCTL.new_queue(alice, "proj-a", "colab:alice", "q1.txt", par=2)
+        self.assertTrue(r_new["ok"])
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q2.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["s1 | echo 1 # est_min=10", "s2 | echo 2 # after=s1", "s3 | echo 3"])
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["s0 | echo 0"], before="s1")
+
+        ls_res = QCTL.ls_queues(alice, "proj-a", host="colab:alice")
+        names = [r["name"] for r in ls_res["queues"][0]["rows"]]
+        self.assertEqual(names, ["s0", "s1", "s2", "s3"])
+
+        # 防环校验复用 worker.ops.check_cycle
+        with self.assertRaises(QCTL.QueueError) as c_cyc:
+            QCTL.add_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["c1 | echo 1 # after=c2", "c2 | echo 2 # after=c1"])
+        self.assertEqual(c_cyc.exception.code, 400)
+
+        # par / move / rm --dry-run & --cascade-after
+        self.assertEqual(QCTL.set_par(alice, "proj-a", "colab:alice", "q1.txt", 3)["par"], 3)
+        QCTL.move_jobs(alice, "proj-a", "colab:alice", "q1.txt", "colab:alice", "q2.txt", ["s3"])
+        self.assertEqual([r["name"] for r in QCTL.ls_queues(alice, "proj-a", host="colab:alice", jobs="q2.txt")["queues"][0]["rows"]], ["s3"])
+        dr = QCTL.rm_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["s1"], cascade_after=True, dry_run=True)
+        self.assertEqual(dr["removed"], ["s1", "s2"])
+        QCTL.rm_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["s1"], cascade_after=True)
+
+        # attempt + kill（实例确认下线后落终态并释放租约）+ retry + log（0 VM 可读日志）
+        from labmon import util as UTL
+        now_t = UTL.now()
+        EP.push({"host_id": "vm-0", "instance_id": "i-vm0", "project": "proj-a", "jobs": [{"id": "s0", "status": "running", "start_ts": now_t}]}, who="alice", who_role="user", t=now_t)
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q1.txt", "s0", host_id="vm-0", instance_id="i-vm0", t=now_t)
+        k_res = QCTL.kill_job(alice, "proj-a", "colab:alice", "s0")
+        self.assertEqual(k_res["status"], "stopping")
+        CLP.record_attempt_finish(att["attempt_id"], status="failed", rc=143, log_text="line1\nline2\n", t=now_t + 5)
+        log_res = QCTL.read_job_log(alice, "proj-a", "colab:alice", "q1.txt", "s0", lines=10)
+        self.assertIn("line2", log_res["text"])
+        ret = QCTL.retry_jobs(alice, "proj-a", "colab:alice", "q1.txt", all_failed=True)
+        self.assertEqual(ret["retried"], ["s0"])
+
+    def test_unsupported_gang_env_from_and_cross_backend_move_rejected(self) -> None:
+        alice = _ident("alice")
+        with self.assertRaises(QCTL.QueueError) as c_ef:
+            QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt", env_from="h1:other.txt")
+        self.assertEqual(c_ef.exception.code, 400)
+        with self.assertRaises(QCTL.QueueError) as c_ef2:
+            QCTL.new_queue(alice, "proj-a", "h1", "local.txt", env_from="colab:alice:q.txt")
+        self.assertEqual(c_ef2.exception.code, 400)
+
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        with self.assertRaises(QCTL.QueueError) as c_gang:
+            QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["g1 | echo hi # gang=grp:2"])
+        self.assertEqual(c_gang.exception.code, 400)
+
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo hi"])
+        with self.assertRaises(QCTL.QueueError) as c_mv:
+            QCTL.move_jobs(alice, "proj-a", "colab:alice", "q.txt", "h1", "jobs.txt", ["j1"])
+        self.assertEqual(c_mv.exception.code, 400)
+
+    def test_collect_projection_privacy_and_no_duplicate_materialized_lane(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j1 | echo 1"])
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "j1", host_id="colab-vm-1", t=T0)
+        EP.register_agent({
+            "host_id": "colab-vm-1", "instance_id": "i-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "materialized_job": True, "accel": "L4", "started_at": T0,
+        }, who="bob", t=T0)
+
+        cfg = CF.load(PJ.cfg_file("proj-b"))
+        cfg = dict(cfg, hosts=[{"id": "colab-vm-1", "label": "VM1", "ephemeral": True, "colab_pool": "colab:alice", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}],
+                   queues=[{"id": "ephemeral:colab-vm-1", "host": "colab-vm-1", "root": "ephemeral/colab-vm-1", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}])
+        snap = CL.build(cfg, {"colab-vm-1": EP.as_probe("colab-vm-1", T0 + 1)}, PJ.out_dir("proj-b"), t=T0 + 1)
+        # 仅保留统一 Colab 池车道，物化清单不重复展示为第二条车道
+        self.assertEqual([ln["type"] for ln in snap["lanes"]], ["colab_pool"])
+        self.assertEqual(snap["lanes"][0]["host"], "colab:alice")
+
+        # 撤权后不再把未授权池明细写入 bob 的预生成项目快照
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 2)
+        snap2 = CL.build(CF.load(PJ.cfg_file("proj-b")), {}, PJ.out_dir("proj-b"), t=T0 + 3)
+        self.assertEqual([ln for ln in snap2["lanes"] if ln.get("host") == "colab:alice"], [])
+        self.assertNotIn("colab:alice", json.dumps(snap2, ensure_ascii=False))
+
+    def test_waits_cross_host_after_deps_and_archive_delete_lease_guards(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["upstream | echo 1", "downstream | echo 2 # after=proj-b/prep"])
+
+        # 0 VM 下 board_deps_snapshot 含跨机 after= 依赖状态与车道拓扑
+        deps_snap = WT.board_deps_snapshot({}, projects={"proj-a"}, t=T0)
+        self.assertEqual(deps_snap["jobs"][("proj-a", "upstream")]["st"], "pending")
+        self.assertEqual(deps_snap["jobs"][("proj-a", "upstream")]["home"], ("colab_pool", "colab:alice"))
+        self.assertEqual(deps_snap["lanes"][0]["deps"]["downstream"], [["proj-b", "prep"]])
+
+        # JobWatch 跟踪 queued -> running(attempt_id) -> done
+        cfg = CF.load(PJ.cfg_file("proj-a"))
+        jw = WT.JobWatch(cfg, PJ.out_dir("proj-a"), ["upstream"])
+        self.assertEqual(jw.check()[("proj-a", "upstream")]["st"], "queued")
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "upstream", host_id="vm-u", attempt_id="att-u1", t=T0)
+        self.assertEqual(jw.check()[("proj-a", "upstream")]["st"], "running")
+        self.assertEqual(jw.attempts[("proj-a", "upstream")], "att-u1")
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 10)
+        fin = jw.check()[("proj-a", "upstream")]
+        self.assertEqual((fin["st"], fin["final"]), ("done", True))
+
+        # 仍有未完成下游任务时归档与删项目均阻断
+        psnap = {"generated": T0 + 10, "lanes": [], "no_work_since": T0 + 10}
+        glob = {"generated": T0 + 10, "hosts": [], "regs": []}
+        self.assertIn("Colab 池", PJ.archive_block("proj-a", psnap, glob, t=T0 + 10) or "")
+        with self.assertRaises(CF.ConfigError):
+            OV.check_project_idle("proj-a", {"regs": []}, cfg, {}, glob)
+        QCTL.rm_jobs(alice, "proj-a", "colab:alice", "q.txt", ["downstream"])
+        self.assertIsNone(PJ.archive_block("proj-a", psnap, glob, t=T0 + 10))
+
+        # 存在活跃卡槽租约时同样阻断归档与删项目
+        ls_rec = CLP.acquire_lease("colab:alice", "proj-a", "vm-lease", t=T0 + 11)
+        self.assertIn("租约", PJ.archive_block("proj-a", psnap, glob, t=T0 + 11) or "")
+        with self.assertRaises(CF.ConfigError):
+            OV.check_project_idle("proj-a", {"regs": []}, cfg, {}, glob)
+        CLP.release_lease(ls_rec["lease_id"], t=T0 + 12)
+        self.assertIsNone(PJ.archive_block("proj-a", psnap, glob, t=T0 + 12))
+
+
+class ColabPoolCapsScopeAndHttpTest(MediumTest):
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_colab_pool_caps_fleet_usage_exclusion_and_projection_equivalence(self) -> None:
+        EP.register_agent({
+            "host_id": "colab-p-1", "instance_id": "i-cp-1", "project": "proj-a",
+            "colab_pool": "colab:alice", "accel": "A100", "cu_rate": 11.77, "started_at": T0,
+        }, who="alice", t=T0)
+        cfg = EP.active_agent_host("colab-p-1", T0 + 1)
+        self.assertIsNotNone(cfg)
+        assert cfg is not None
+        entries, _ = EP.overview_hosts([{"id": "proj-a"}], {}, {}, T0 + 1)
+        entry = next(e for e in entries if e["id"] == "colab-p-1")
+        recs = {r["host_id"]: r for r in EP.tick(T0 + 1)}
+        closed = EP._ended_entry(recs["colab-p-1"], {"proj-a"})
+
+        c = CP.host_caps(cfg)
+        self.assertEqual(c.tenancy, "colab_pool")
+        self.assertEqual(CP.caps_of_entry(entry), c)
+        self.assertEqual(CP.caps_of_entry(closed), c)
+        self.assertLessEqual(len(entry["tags"]), CP.MAX_HOST_TAGS)
+        self.assertFalse(CP.supports(c, "fleet_usage")[0])
+        self.assertFalse(CP.supports(c, "fair_share")[0])
+        self.assertFalse(entry.keys() - CP.HostEntry.__annotations__.keys())
+        self.assertFalse(U._clean_host(entry, {"proj-a"}).keys() - U.HostView.__annotations__.keys())
+
+    def test_compute_scope_and_http_routes_anti_enumeration(self) -> None:
+        alice, bob, frank, boss = _ident("alice"), _ident("bob"), _ident("frank"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+
+        PJ.set_compute("proj-b", ["colab:alice"], "bob", who=bob)
+        sc_bob = PJ.compute_scope("proj-b", who=bob)
+        self.assertEqual(sc_bob["colab_pools"], ["colab:alice"])
+        self.assertIsNone(PJ.check_compute_target("proj-b", "colab:alice", who=bob))
+        self.assertIsNotNone(PJ.check_compute_target("proj-b", "colab:alice", who=frank))
+
+        # 走真实 HTTP Handler 路由验证对象权限与防枚举 403，且不放宽原有共有池限制
+        srv = fixtures.board(self)
+        port = srv.server_address[1]
+        tok_alice = fixtures.make_token("alice", "user", ("read", "project"))
+        tok_bob = fixtures.make_token("bob", "user", ("read", "project"))
+        tok_frank = fixtures.make_token("frank", "user", ("read", "project"))
+        tok_boss = fixtures.make_token("boss", "admin", ("read", "project", "admin"))
+        self.assertEqual(_http_json(port, "GET", "/api/colab/pools/colab:alice", token=tok_alice)[0], 200)
+        self.assertEqual(_http_json(port, "GET", "/api/colab/pools/colab:alice", token=tok_bob)[0], 200)
+        self.assertEqual(_http_json(port, "GET", "/api/colab/pools/colab:alice", token=tok_frank)[0], 403)
+        self.assertEqual(_http_json(port, "GET", "/api/colab/pools/colab:alice", token=tok_boss)[0], 403)
+        self.assertEqual(_http_json(port, "POST", "/api/colab/pools/colab:alice/members/add", {"user": "carol"}, token=tok_bob)[0], 403)
+        self.assertEqual(_http_json(port, "POST", "/api/colab/pools/colab:alice/members/add", {"user": "carol"}, token=tok_alice)[0], 200)
+        self.assertEqual(_http_json(port, "POST", "/api/queue/new", {"project": "proj-b", "host": "colab:alice", "jobs": "net.txt"}, token=tok_bob)[0], 200)
+        self.assertEqual(_http_json(port, "POST", "/api/queue/new", {"project": "proj-a", "host": "colab:alice", "jobs": "bad.txt"}, token=tok_boss)[0], 403)
+        # 原有共有算力池仍维持 admin=True, lan=True
+        r_pub = S.route_of("POST", "/api/pools/save")
+        self.assertTrue(r_pub.admin and r_pub.lan)
+
+
+class ColabPoolSmallUnitTest(SmallTest):
+    def test_id_parsing_and_drive_summary_validation(self) -> None:
+        self.assertEqual(CLP.colab_pool_id("Alice"), "colab:alice")
+        self.assertTrue(CLP.is_colab_pool_id("colab:alice"))
+        self.assertFalse(CLP.is_colab_pool_id("colab:"))
+        self.assertFalse(CLP.is_colab_pool_id("pool:main"))
+        self.assertEqual(CLP.colab_pool_owner("colab:alice"), "alice")
+        ds = CLP.normalize_drive_summary(
+            {"shared": 100, "by_user": [{"user": "alice", "bytes": 200}, {"user": "ghost", "bytes": 50}], "trash": 10},
+            ["alice"],
+        )
+        self.assertEqual(ds["shared"], 100)
+        self.assertEqual(ds["trash"], 10)
+        self.assertTrue(ds["by_user"]["alice"]["in_pool"])
+        self.assertFalse(ds["by_user"]["ghost"]["in_pool"])
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.normalize_drive_summary({"shared": -1}, ["alice"])
+
+
+class ColabPoolRedTeamLifecycleAndMigrationTest(MediumTest):
+    """覆盖红队报告第七节 P1-01/02/06/07/08/09/18 生命周期与迁移回归用例。"""
+
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_delete_owner_blocked_with_member_work_and_preserves_ledger(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        EP.save_colab("alice", {"balance": 50.0, "rate": 5.0, "active": 1, "updated": T0}, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b1 | echo 1"])
+        ls = CLP.acquire_lease("colab:alice", "proj-b", "vm-del", holder="bob", t=T0)
+        EP.save_colab("alice", {"balance": 45.0, "rate": 5.0, "active": 1, "updated": T0 + 3600}, t=T0 + 3600)
+
+        with self.assertRaises(U.Denied) as ctx:
+            U.remove("alice", "boss")
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertEqual(len(QCTL.ls_queues(bob, "proj-b", host="colab:alice")["queues"][0]["rows"]), 1)
+
+        # 清空未完成任务与租约后允许删除池主，但历史账本独立保留不级联销毁
+        CLP.release_lease(ls["lease_id"], t=T0 + 3610)
+        QCTL.rm_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b1"])
+        U.remove("alice", "boss")
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            cnt = conn.execute("SELECT COUNT(*) FROM colab_cu_ledger WHERE pool_id = 'colab:alice'").fetchone()[0]
+        self.assertGreater(cnt, 0)
+
+    def test_revoke_member_cancels_queued_and_blocks_start_and_add(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b_q | echo q", "b_r | echo r"])
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "b_r", host_id="vm-br", t=T0)
+
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 5)
+        with self.assertRaises(CLP.ColabPoolError) as c1:
+            CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "b_q", host_id="vm-bq", submitted_by="bob", t=T0 + 6)
+        self.assertEqual(c1.exception.code, 403)
+        with self.assertRaises(QCTL.QueueError) as c2:
+            QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b_new | echo n"])
+        self.assertEqual(c2.exception.code, 403)
+        # 待跑任务被取消，在跑任务转 stopping
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            sts = dict(conn.execute("SELECT name, status FROM colab_jobs WHERE project = 'proj-b'").fetchall())
+        self.assertEqual(sts["b_q"], "killed")
+        self.assertEqual(sts["b_r"], "stopping")
+
+    def test_kill_failure_blocks_retry_until_confirmed_and_requeue(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-miss", instance_id="i-m1", t=T0)
+
+        # 找不到实例时停机失败：返回 409，保持 stopping 与 releasing，绝不允许直接重跑
+        with self.assertRaises(QCTL.QueueError) as c_kill:
+            QCTL.kill_job(alice, "proj-a", "colab:alice", "j1", requeue=True)
+        self.assertEqual(c_kill.exception.code, 409)
+        with self.assertRaises(QCTL.QueueError) as c_ret:
+            QCTL.retry_jobs(alice, "proj-a", "colab:alice", "q.txt", job_names=["j1"])
+        self.assertEqual(c_ret.exception.code, 409)
+
+        # 实例退出确认后自动按 requeue=True 回到 queued 并释放旧租约
+        self.assertEqual(CLP.confirm_instance_stopped("vm-miss", "i-m1", t=T0 + 10), 1)
+        rows = QCTL.ls_queues(alice, "proj-a", host="colab:alice")["queues"][0]["rows"]
+        self.assertEqual(rows[0]["raw_status"], "queued")
+        self.assertNotEqual(att["attempt_id"], rows[0]["attempt_id"])
+
+    def test_attempt_and_lease_cas_idempotency_and_capacity(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", t=T0)
+        # 同任务禁止重复启动；max_concurrent=1 禁止第二任务并发占槽
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-2", t=T0 + 1)
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-2", t=T0 + 1)
+
+        # 终态不可逆：done 后再次调用 failed 幂等不改写
+        f1 = CLP.record_attempt_finish(a1["attempt_id"], status="done", rc=0, t=T0 + 10)
+        f2 = CLP.record_attempt_finish(a1["attempt_id"], status="failed", rc=1, t=T0 + 12)
+        self.assertFalse(f1["already_finished"])
+        self.assertTrue(f2["already_finished"])
+        self.assertEqual(f2["status"], "done")
+        # 已释放租约不可逆回 releasing；已过期租约自动回收不占槽
+        self.assertFalse(CLP.release_lease(a1["lease_id"], state="releasing", t=T0 + 13))
+        CLP.acquire_lease("colab:alice", "proj-a", "vm-exp", expires_at=T0 + 20, t=T0 + 15)
+        l_ok = CLP.acquire_lease("colab:alice", "proj-a", "vm-new", t=T0 + 25)
+        self.assertEqual(l_ok["state"], "active")
+
+    def test_migration_crash_before_rename_idempotent_and_migrated_username(self) -> None:
+        tmp = state_dir().parent.parent
+        udir = state_dir() / "ephemeral" / "users"
+        udir.mkdir(parents=True, exist_ok=True)
+        # 1) 模拟提交后改名前崩溃：保留原文件并用户清空 drive，重启重迁仅改名不复活 drive
+        legacy_p = udir / "alice.json"
+        save_json(legacy_p, {"balance": 50.0, "updated": T0, "drive": {"remote": "gd", "total_gb": 100.0, "used_gb": 10.0, "free_gb": 90.0}})
+        with mock.patch.object(CLP, "_rename_migrated_file", return_value=False):
+            CLP.ensure_migrated()
+        self.assertTrue(legacy_p.exists())
+        EP.save_colab("alice", {"drive": None}, t=T0 + 5)
+        self.assertIsNone(EP.get_colab("alice")["drive"])
+        CLP.ensure_migrated()
+        self.assertFalse(legacy_p.exists())
+        self.assertIsNone(EP.get_colab("alice")["drive"])
+
+        # 2) 合法用户名 a.migrated 不被 is_migrated_file 误判，正常迁移并冷备往返
+        self.assertFalse(DB.is_migrated_file("a.migrated.json"))
+        self.assertTrue(DB.is_migrated_file("a.migrated.json.migrated"))
+        self.assertTrue(DB.is_migrated_file("a.migrated.json.migrated.1795000000"))
+        save_json(udir / "a.migrated.json", {"balance": 33.5, "updated": T0})
+        CLP._MIGRATED_DIR_SIG.clear()
+        with mock.patch.dict(BK.DP.RUNNING, commit="test"):
+            arc = BK.make(str(tmp))
+        with mock.patch.object(SV, "installed", return_value=False):
+            BK.restore(arc)
+        self.assertEqual(EP.get_colab("a.migrated")["balance"], 33.5)
+
+    def test_archive_rejects_new_work_and_delete_preserves_entry_on_active_lease(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        a = PJ.archived()
+        a["proj-a"] = {"id": "proj-a", "title": "A", "t": int(T0), "revision": "r1", "by": "test", "regs": [], "skipped": []}
+        PJ._save(a)
+        with self.assertRaises(QCTL.QueueError) as c_add:
+            QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["x | echo 1"])
+        self.assertEqual(c_add.exception.code, 409)
+        with self.assertRaises(CLP.ColabPoolError) as c_ls:
+            CLP.acquire_lease("colab:alice", "proj-a", "vm-arch", t=T0 + 1)
+        self.assertEqual(c_ls.exception.code, 409)
+
+
+class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
+    """覆盖红队报告第七节 P1-03/04/10/11/12/13/14/15/16/17 与 P2-02/03/05/06 回归用例。"""
+
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_out_of_order_balance_and_16_bucket_exact_conservation(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        # 1) 乱序余额及重复同步：100 -> 90 -> 95(旧) -> 90(重)，总计严格 10.0 CU
+        EP.save_colab("alice", {"balance": 100.0, "rate": 5.0, "active": 1, "updated": T0 + 100}, t=T0 + 100)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 5.0, "active": 1, "updated": T0 + 200}, t=T0 + 200)
+        EP.save_colab("alice", {"balance": 95.0, "rate": 5.0, "active": 1, "updated": T0 + 150}, t=T0 + 150)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 5.0, "active": 1, "updated": T0 + 200}, t=T0 + 200)
+        self.assertAlmostEqual(CLP.cu_ledger("colab:alice", who=alice)["total_cu"], 10.0, places=4)
+        self.assertEqual(EP.get_colab("alice")["balance"], 90.0)
+
+        # 2) 16 桶等权微小消耗 0.0010 CU（充值跳变 0.06 CU/hr × 60s = 0.0010 CU）：万分之一 CU 整数严格守恒
+        CLP.ensure_pool("bob", t=T0)
+        CLP.update_pool_config("colab:bob", {"max_concurrent": 16}, who=_ident("bob"), t=T0)
+        for i in range(16):
+            CLP.acquire_lease("colab:bob", "proj-b", f"vm-b{i}", holder="bob", t=T0)
+        EP.save_colab("bob", {"balance": 10.0, "rate": 0.06, "active": 16, "updated": T0}, t=T0)
+        EP.save_colab("bob", {"balance": 20.0, "rate": 0.06, "active": 16, "updated": T0 + 60}, t=T0 + 60)
+        led_b = CLP.cu_ledger("colab:bob", who=_ident("bob"))
+        units = sum(int(round(r["cu"] * 10000)) for r in led_b["rows"])
+        self.assertEqual(units, 10)
+        self.assertTrue(all(r["cu"] >= 0 for r in led_b["rows"]))
+
+    def test_ended_manual_instance_four_way_split_and_non_empty_usage(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        # 写入非空历史 usage 记录验证不重复累计
+        DB.keep_usage("colab-old", [{"p": "proj-a", "q": EP.EPHEMERAL_QUEUE, "n": "old1", "t0": T0 - 3600, "t": T0 - 1800, "min": 30.0, "rc": 0, "cu_rate": 2.0}], t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 2, "updated": T0}, t=T0)
+        # 手动实例区间内启动并结束（personal），池内同时有 pool_job、pool_idle 与 external（active=3 > 1）
+        EP.push({"host_id": "colab-man", "instance_id": "i-m", "project": "proj-a", "cu_rate": 2.0, "started_at": T0, "jobs": [{"id": "m1", "status": "running", "start_ts": T0}]}, who="alice", who_role="user", t=T0 + 10)
+        EP.push({"host_id": "colab-man", "instance_id": "i-m", "project": "proj-a", "closing": True, "jobs": [{"id": "m1", "status": "done", "start_ts": T0, "end_ts": T0 + 1800, "rc": 0}]}, who="alice", who_role="user", t=T0 + 1800)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["bj1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "bj1", host_id="vm-pj", cu_rate=4.0, t=T0)
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 1800)
+        CLP.acquire_lease("colab:alice", "proj-a", "vm-idle", holder="alice", cu_rate=2.0, t=T0)
+
+        EP.save_colab("alice", {"balance": 80.0, "rate": 10.0, "active": 3, "updated": T0 + 3600}, t=T0 + 3600)
+        led = CLP.cu_ledger("colab:alice", who=alice)
+        self.assertAlmostEqual(led["total_cu"], 20.0, places=4)
+        for k in ("pool_job", "pool_idle", "personal", "external"):
+            self.assertGreater(led["by_kind"][k], 0.0, k)
+        # usage 表仅保留原有历史与手动任务，不含 colab_cu_ledger 拆账行
+        u_names = {r["n"] for _h, r in DB.query_usage()}
+        self.assertNotIn("bj1", u_names)
+        self.assertIn("old1", u_names)
+
+    def test_multi_pool_and_zero_vm_budget(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.ensure_pool("bob", t=T0)
+        CLP.add_member("colab:bob", "alice", who=bob, t=T0)
+        EP.save_colab("alice", {"balance": 60.0, "rate": 4.0, "active": 0, "updated": T0}, t=T0)
+        EP.save_colab("bob", {"balance": 15.0, "rate": 0.0, "active": 0, "updated": T0}, t=T0)
+        snap = {
+            "hosts": [
+                {"id": "colab:alice", "pool": True, "ephemeral": True, "colab_pool": "colab:alice", "ok": True},
+                {"id": "colab:bob", "pool": True, "ephemeral": True, "colab_pool": "colab:bob", "ok": True},
+            ],
+            "lanes": [
+                {"id": "colab:alice:q1.txt", "host": "colab:alice", "type": "colab_pool"},
+                {"id": "colab:bob:q2.txt", "host": "colab:bob", "type": "colab_pool"},
+            ],
+            "jobs": [
+                {"id": "a1", "lane": "colab:alice:q1.txt", "status": "queued", "est_min": 60},
+                {"id": "b1", "lane": "colab:bob:q2.txt", "status": "queued", "est_min": 30},
+            ],
+        }
+        cb = EP.colab_budget("proj-a", snap, T0 + 10, rates=False)
+        self.assertIsNotNone(cb)
+        assert cb is not None
+        self.assertEqual(cb["queued_n"], 2)
+        self.assertEqual(len(cb["pools"]), 2)
+        by_p = {p["pool_id"]: p for p in cb["pools"]}
+        self.assertEqual(by_p["colab:alice"]["queued_cu"], 4.0)
+        self.assertEqual(by_p["colab:bob"]["queued_unknown"], ["b1"])
+
+    def test_rm_strong_vs_afterany_and_par_window_retry_cycle_guards(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt", par=2)
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["a | echo a", "b | echo b # after=a", "cleanup | echo c # afterany=a"])
+        # 普通 rm 强依赖阻断 409；级联只删强依赖保留 afterany
+        with self.assertRaises(QCTL.QueueError) as c_rm:
+            QCTL.rm_jobs(alice, "proj-a", "colab:alice", "q.txt", ["a"])
+        self.assertEqual(c_rm.exception.code, 409)
+        res = QCTL.rm_jobs(alice, "proj-a", "colab:alice", "q.txt", ["a"], cascade_after=True)
+        self.assertEqual(res["removed"], ["a", "b"])
+        self.assertEqual([r["name"] for r in QCTL.ls_queues(alice, "proj-a", host="colab:alice")["queues"][0]["rows"]], ["cleanup"])
+
+        # par=2 允许反序合法并行追加 x(after=y), y
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["x | echo x # after=y", "y | echo y"])
+        # 失败任务 a(after=z) 在补入 z(after=a) 后重跑制造环必须被拒 400
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "cyc.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "cyc.txt", ["a | echo a # after=z"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "cyc.txt", "a", host_id="vm-c1", t=T0)
+        CLP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=T0 + 5)
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "cyc.txt", ["z | echo z # after=a"])
+        with self.assertRaises(QCTL.QueueError) as c_ret:
+            QCTL.retry_jobs(alice, "proj-a", "colab:alice", "cyc.txt", job_names=["a"])
+        self.assertEqual(c_ret.exception.code, 400)
+        with self.assertRaises(QCTL.QueueError) as c_fa:
+            QCTL.retry_jobs(alice, "proj-a", "colab:alice", "cyc.txt", all_failed=True, force=True)
+        self.assertEqual(c_fa.exception.code, 400)
+
+    def test_attempt_history_isolation_log_truncation_and_sqlite_deps_precedence(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2 # afterany=j1"])
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", attempt_id="att-1", t=T0)
+        CLP.record_attempt_finish(a1["attempt_id"], status="failed", rc=2, log_text="first\n" + "X" * 70000, t=T0 + 5)
+
+        # 重跑后启动 A2（无日志）：A2 日志绝不返回 A1 的 "first"；A1 按 attempt_id 仍可查终态与截断日志
+        QCTL.retry_jobs(alice, "proj-a", "colab:alice", "q.txt", job_names=["j1"])
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-2", attempt_id="att-2", t=T0 + 10)
+        log2 = QCTL.read_job_log(alice, "proj-a", "colab:alice", "q.txt", "j1")
+        self.assertNotIn("first", log2["text"])
+        log1 = QCTL.read_job_log(alice, "proj-a", "colab:alice", "q.txt", "j1", attempt_id="att-1")
+        self.assertTrue(log1["truncated"])
+        cfg = CF.load(PJ.cfg_file("proj-a"))
+        jw = WT.JobWatch(cfg, PJ.out_dir("proj-a"), ["j1"], viewer="alice")
+        jw.attempts[("proj-a", "j1")] = "att-1"
+        self.assertEqual(jw.check()[("proj-a", "j1")]["st"], "failed")
+
+        # 软依赖 deps/deps_any 对齐 worker 契约，且 SQLite done 优先于旧项目快照 pending
+        CLP.record_attempt_finish("att-2", status="done", rc=0, t=T0 + 20)
+        save_json(PJ.out_dir("proj-a") / "snapshot.json", {
+            "id": "proj-a", "generated": T0 + 12,
+            "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice", "type": "colab_pool"}],
+            "jobs": [{"id": "j1", "lane": "colab:alice:q.txt", "host": "colab:alice", "status": "queued"}],
+        })
+        ds = WT.board_deps_snapshot({}, projects={"proj-a"}, t=T0 + 25)
+        self.assertEqual(ds["jobs"][("proj-a", "j1")]["st"], "done")
+        self.assertEqual(ds["lanes"][0]["deps"]["j2"], [["proj-a", "j1"]])
+        self.assertEqual(ds["lanes"][0]["deps_any"]["j2"], [["proj-a", "j1"]])
+
+    def test_snapshot_viewer_filter_precise_dedup_virtual_caps_and_drive_strict(self) -> None:
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["mat1 | echo m"])
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "mat1", host_id="vm-mix", instance_id="i-mix", t=T0)
+        EP.push({"host_id": "vm-mix", "instance_id": "i-mix", "project": "proj-b", "jobs": [
+            {"id": "mat1", "status": "running", "start_ts": T0},
+            {"id": "normal1", "status": "running", "start_ts": T0},
+        ]}, who="bob", who_role="user", t=T0 + 1)
+
+        # 精准去重：仅移除 mat1，保留同机普通任务 normal1
+        cfg = dict(CF.load(PJ.cfg_file("proj-b")), hosts=[{"id": "vm-mix", "label": "Mix", "ephemeral": True, "colab_pool": "colab:alice", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}],
+                   queues=[{"id": "ephemeral:vm-mix", "host": "vm-mix", "root": "ephemeral/vm-mix", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}])
+        snap = CL.build(cfg, {"vm-mix": EP.as_probe("vm-mix", T0 + 2)}, PJ.out_dir("proj-b"), t=T0 + 2)
+        self.assertIn("normal1", [j["id"] for j in snap["jobs"] if j["lane"] == "ephemeral:vm-mix"])
+        self.assertEqual([j["id"] for j in snap["jobs"] if j["lane"] == "colab:alice:q.txt"], ["mat1"])
+
+        # 虚拟池主机能力等价且隔离 fleet_usage
+        v_host = next(h for h in snap["hosts"] if h["id"] == "colab:alice")
+        vc = CP.caps_of_entry(v_host)
+        self.assertEqual(vc.tenancy, "colab_pool")
+        self.assertFalse(CP.supports(vc, "fleet_usage")[0])
+
+        # 读取时按当前查看者裁剪：非成员管理员与被撤权成员均看不到 colab:alice
+        self.assertEqual([ln for ln in CLP.filter_project_snapshot_for_viewer(snap, boss)["lanes"] if ln.get("host") == "colab:alice"], [])
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 3)
+        self.assertEqual([ln for ln in CLP.filter_project_snapshot_for_viewer(snap, bob)["lanes"] if ln.get("host") == "colab:alice"], [])
+
+        # Drive 严格校验（拒浮点/缺 bytes/大小写重名）且余额与 Drive 增量合并互不覆盖
+        for bad in ({"shared": 1.5}, {"by_user": {"alice": {}}}, {"by_user": {"Alice": 1, "alice": 2}}):
+            with self.assertRaises(CLP.ColabPoolError):
+                CLP.normalize_drive_summary(bad, ["alice"])
+        CLP.save_drive_summary("colab:alice", {"shared": 50, "by_user": {"bob": {"bytes": 10}}, "trash": 5}, who=alice, t=T0 + 4)
+        EP.save_colab("alice", {"balance": 77.0, "updated": T0 + 5}, t=T0 + 5)
+        st = EP.get_colab("alice")
+        self.assertEqual(st["balance"], 77.0)
+        self.assertEqual(st["drive_summary"]["shared"], 50)
+        self.assertFalse(st["drive_summary"]["by_user"]["bob"]["in_pool"])
+
+
+class ColabPoolRecheckRegressionTest(MediumTest):
+    """覆盖二轮独立审计全部 9 项 P1 与 7 项 P2 的回归单测。"""
+
+    def setUp(self) -> None:
+        _seed_accounts_and_projects(self)
+
+    def test_p1_1_3_remove_user_no_deadlock_and_single_lock_stop(self) -> None:
+        from labmon import util as UT
+        now_t = UT.now()
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=now_t)
+        CLP.add_member("colab:alice", "bob", who=alice, t=now_t)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["run1 | echo r"])
+        EP.push({"host_id": "vm-dl", "instance_id": "i-dl", "project": "proj-b",
+                 "jobs": [{"id": "run1", "status": "running", "start_ts": now_t}]}, who="bob", who_role="user", t=now_t)
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "run1", host_id="vm-dl", instance_id="i-dl", t=now_t)
+        # P1-1：删除仍在池内跑任务的成员不与 EP._LOCK 嵌套死锁，且下发 want_stop
+        EP.remove_user_colab("bob")
+        self.assertNotIn("bob", CLP.get_pool("colab:alice", for_viewer=alice)["members"])
+        rec = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-dl")
+        self.assertTrue(rec.get("want_stop"))
+
+        # P1-3：request_stop_for_attempt 在单次 _LOCK 内完成核对与写停机，且实例换新时绝不误停
+        EP.push({"host_id": "vm-sw", "instance_id": "i1", "project": "proj-a",
+                 "jobs": [{"id": "a1", "status": "running", "start_ts": T0}]}, who="alice", who_role="user", t=T0 + 1)
+        lock_entries = {"n": 0}
+        orig_locked = EP._locked
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _count_lock():
+            lock_entries["n"] += 1
+            with orig_locked():
+                yield
+
+        with mock.patch.object(EP, "_locked", side_effect=_count_lock):
+            r_ok = EP.request_stop_for_attempt("vm-sw", instance_id="i1", who="alice", t=T0 + 2)
+        self.assertEqual(lock_entries["n"], 1)
+        self.assertTrue(r_ok["sent"])
+        # 换为新实例 i2 后再用旧 i1 请求停止，必须拒绝且不写 want_stop
+        EP.push({"host_id": "vm-sw", "instance_id": "i2", "project": "proj-a",
+                 "jobs": [{"id": "a2", "status": "running", "start_ts": T0 + 3}]}, who="alice", who_role="user", t=T0 + 3)
+        r_bad = EP.request_stop_for_attempt("vm-sw", instance_id="i1", who="alice", t=T0 + 4)
+        self.assertIn("error", r_bad)
+        rec2 = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-sw")
+        self.assertFalse(rec2.get("want_stop"))
+
+    def test_p1_2_revoke_clears_requeue_and_blocks_retry(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j_req | echo 1", "j_fail | echo 2"])
+        a_req = CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "j_req", host_id="vm-r1", instance_id="i-r1", t=T0)
+        a_fail = CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "j_fail", host_id="vm-r2", instance_id="i-r2", t=T0)
+        CLP.record_attempt_finish(a_fail["attempt_id"], status="failed", rc=1, t=T0 + 2)
+        # j_req 带 requeue=True 进入 stopping（未确认），随后撤权 bob
+        CLP.queue_kill(
+            bob, "proj-b", "colab:alice", "j_req", requeue=True,
+            stop_fn=lambda *a, **kw: {"confirmed": False, "sent": True}, t=T0 + 3,
+        )
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 4)
+        # 停机确认后不得回到 queued，必须落终态 killed
+        CLP.record_attempt_finish(a_req["attempt_id"], status="killed", rc=143, t=T0 + 5)
+        rows = {j["name"]: j for j in CLP.queue_ls(alice, "proj-b", pool_id="colab:alice")[0]["rows"]}
+        self.assertEqual(rows["j_req"]["status"], "failed")
+        self.assertEqual(rows["j_req"]["rc"], 143)
+        # 批量 --all-failed 跳过原提交者已撤权的任务，显式 --job 拒绝 409
+        res_all = CLP.queue_retry(alice, "proj-b", "colab:alice", "q.txt", all_failed=True, t=T0 + 6)
+        self.assertEqual(res_all["retried"], [])
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.queue_retry(alice, "proj-b", "colab:alice", "q.txt", job_names=["j_fail"], t=T0 + 7)
+        self.assertEqual(cm.exception.code, 409)
+
+    def test_p1_4_5_expired_lease_holds_slot_and_fair_cu_split(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 1}, who=alice, t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        # P1-4：j1 租约到期但尝试未确认结束前继续占槽，不能启动 j2
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", expires_at=T0 + 30, t=T0)
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-2", t=T0 + 60)
+        self.assertEqual(cm.exception.code, 409)
+        CLP.record_attempt_finish(a1["attempt_id"], status="killed", rc=143, t=T0 + 65)
+        a2 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-2", t=T0 + 66)
+        CLP.record_attempt_finish(a2["attempt_id"], status="done", rc=0, t=T0 + 70)
+
+        # P1-5：两台等速实例各占 30 秒，延迟回收到期租约仍按真实到期边界严格 5.0 / 5.0 拆账
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=T0 + 100)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "updated": T0 + 100}, t=T0 + 100)
+        l1 = CLP.acquire_lease("colab:alice", "proj-a", "vm-c1", holder="alice", cu_rate=5.0, expires_at=T0 + 130, t=T0 + 100)
+        l2 = CLP.acquire_lease("colab:alice", "proj-a", "vm-c2", holder="alice", cu_rate=5.0, expires_at=T0 + 160, t=T0 + 130)
+        CLP.release_lease(l1["lease_id"], state="expired", t=T0 + 190)
+        CLP.release_lease(l2["lease_id"], state="released", t=T0 + 160)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 0.0, "updated": T0 + 190}, t=T0 + 190)
+        led = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 100)
+        by_host = {r["host_id"]: r["cu"] for r in led["rows"] if r["host_id"]}
+        self.assertAlmostEqual(by_host["vm-c1"], 5.0, places=3)
+        self.assertAlmostEqual(by_host["vm-c2"], 5.0, places=3)
+
+    def test_p1_6_8_reused_host_isolation_and_deleted_project_guard(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["mat1 | echo m"])
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "mat1", host_id="vm-re", instance_id="i-old", t=T0)
+        # P1-6：同名 vm-re 复用为新实例 i-new 后，不得被旧租约认领到 colab:alice 或去重删掉普通任务 mat1
+        EP.push({"host_id": "vm-re", "instance_id": "i-new", "project": "proj-b",
+                 "jobs": [{"id": "mat1", "status": "running", "start_ts": T0 + 1}]}, who="bob", who_role="user", t=T0 + 1)
+        rec_new = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-re")
+        self.assertFalse(EP._belongs_to_user(rec_new, U.account("alice")))
+        self.assertTrue(EP._belongs_to_user(rec_new, U.account("bob")))
+        cfg = dict(CF.load(PJ.cfg_file("proj-b")), hosts=[{"id": "vm-re", "label": "Re", "ephemeral": True, "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}],
+                   queues=[{"id": "ephemeral:vm-re", "host": "vm-re", "root": "ephemeral/vm-re", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}])
+        snap = CL.build(cfg, {"vm-re": EP.as_probe("vm-re", T0 + 2)}, PJ.out_dir("proj-b"), t=T0 + 2)
+        self.assertIn("mat1", [j["id"] for j in snap["jobs"] if j["lane"] == "ephemeral:vm-re"])
+
+        # P1-8：项目永久删除后禁止再签新租约
+        PJ.put_config("proj-del", 'id = "proj-del"\ntitle = "待删"\n', owner="alice")
+        arch_d = PJ.archived()
+        arch_d["proj-del"] = {"id": "proj-del", "title": "待删", "t": int(T0), "revision": "r1", "by": "boss", "regs": [], "skipped": []}
+        PJ._save(arch_d)
+        PJ.delete("proj-del", "r1", "boss", lambda: None)
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.acquire_lease("colab:alice", "proj-del", "vm-ghost", holder="alice", t=T0 + 5)
+        self.assertIn(cm.exception.code, (404, 409))
+
+    def test_p1_7_9_cross_host_dep_and_full_revocation_convergence(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", t=T0)
+        CLP.record_attempt_finish(a1["attempt_id"], status="done", rc=0, t=T0 + 5)
+        # P1-7：另一台主机 h1 上存在更新鲜的同名 running 任务时，SQLite 旧 done 不得覆盖它
+        ov_snap = {"generated": T0 + 20, "hosts": [{
+            "id": "h1", "ok": True, "worker_up": True,
+            "status": {"t": T0 + 20, "todo": [{"project": "proj-a", "jobs": ["j1"], "deps": {}, "par": 1}]},
+        }]}
+        ds = WT.board_deps_snapshot(ov_snap, projects={"proj-a"}, t=T0 + 20)
+        self.assertEqual(ds["jobs"][("proj-a", "j1")]["st"], "pending")
+        self.assertEqual(ds["jobs"][("proj-a", "j1")]["host"], "h1")
+
+        # P1-9a：撤权后总览 _clean_proj_compute 清理旧池 lanes/quiet/compute.stale
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 21)
+        p_raw = {
+            "id": "proj-b",
+            "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice"}, {"id": "h1:q.txt", "host": "h1"}],
+            "quiet": [{"id": "colab:alice:q.txt", "host": "colab:alice"}],
+            "compute": {"colab_pools": ["colab:alice"], "stale": ["colab:alice", "h1"], "configured": ["colab:alice", "h1"]},
+        }
+        cleaned = U._clean_proj_compute(p_raw, my_colab_pools=CLP.user_pool_ids(bob))
+        self.assertEqual([ln["host"] for ln in cleaned["lanes"]], ["h1"])
+        self.assertEqual(cleaned["quiet"], [])
+        self.assertEqual(cleaned["compute"]["stale"], ["h1"])
+
+        # P1-9b：普通 wait_check 按 viewer 过滤未授权 Colab 告警；无主项目对合法成员重建池任务
+        save_json(PJ.out_dir("proj-b") / "snapshot.json", {
+            "id": "proj-b", "generated": T0 + 25, "hosts": [{"id": "colab:alice", "colab_pool": "colab:alice"}],
+            "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice", "type": "colab_pool"}],
+            "alerts": [{"key": "colab_budget:alice:short", "msg": "预算不足", "to": "both"}],
+        })
+        cfg_b = CF.load(PJ.cfg_file("proj-b"))
+        al_bob = WT.wait_check(cfg_b, PJ.out_dir("proj-b"), WT.state_file(PJ.out_dir("proj-b")), commit=False, viewer="bob")
+        self.assertNotIn("colab_budget:alice:short", al_bob)
+        PJ.put_config("proj-free", 'id = "proj-free"\ntitle = "无主"\n', owner=None)
+        QCTL.new_queue(alice, "proj-free", "colab:alice", "f.txt")
+        QCTL.add_jobs(alice, "proj-free", "colab:alice", "f.txt", ["fj1 | echo f"])
+        empty_snap = {"id": "proj-free", "generated": T0 + 30, "hosts": [], "lanes": [], "jobs": [], "summary": {"total": 0, "queued": 0}}
+        v_alice = CLP.filter_project_snapshot_for_viewer(empty_snap, alice)
+        v_bob = CLP.filter_project_snapshot_for_viewer(empty_snap, bob)
+        self.assertEqual([j["id"] for j in v_alice["jobs"]], ["fj1"])
+        self.assertEqual(v_bob["jobs"], [])
+
+    def test_p2_metrics_log_target_budget_drive_and_before_deps(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.ensure_pool("bob", t=T0)
+        # P2-1：按 metrics_updated 独立拒绝乱序旧 rate 样本
+        EP.save_colab("alice", {"balance": 50.0, "rate": 2.0, "updated": T0 + 100}, t=T0 + 100)
+        EP.save_colab("alice", {"rate": 8.0, "updated": T0 + 300}, t=T0 + 300)
+        EP.save_colab("alice", {"rate": 3.0, "updated": T0 + 200}, t=T0 + 200)
+        self.assertEqual(EP.get_colab("alice")["rate"], 8.0)
+
+        # P2-2 & P2-3：跨清单日志隔离 + HTTP 透传 attempt_id + colab:<owner>:<jobs> HTTP 放行
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q1.txt")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q2.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["same | echo 1"])
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q2.txt", ["same | echo 2"])
+        a_q1 = CLP.record_attempt_start("colab:alice", "proj-a", "q1.txt", "same", host_id="vm-q1", attempt_id="att-q1", t=T0)
+        CLP.record_attempt_finish(a_q1["attempt_id"], status="done", rc=0, log_text="log-from-q1", t=T0 + 5)
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.queue_log(alice, "proj-a", "colab:alice", "q2.txt", "same", attempt_id="att-q1")
+        self.assertEqual(cm.exception.code, 404)
+        a_q2 = CLP.record_attempt_start("colab:alice", "proj-a", "q2.txt", "same", host_id="vm-q2", attempt_id="att-q2", t=T0 + 6)
+        self.assertEqual(a_q2["attempt_id"], "att-q2")
+
+        alice_tok = U.token_add("alice", "cli", ["read", "project"])[0]
+        srv = fixtures.board(self)
+        port = srv.server_port
+        code, res_log = _http_json(port, "GET", "/api/queue/log?project=proj-a&host=colab:alice&jobs=q1.txt&job=same&attempt_id=att-q1", token=alice_tok)
+        self.assertEqual(code, 200)
+        self.assertIn("log-from-q1", res_log["text"])
+        code_k, res_k = _http_json(port, "POST", "/api/queue/kill", {"project": "proj-a", "host": "colab:alice:q2.txt", "job": "same"}, token=alice_tok)
+        # 停机因 vm-q2 未上线返回 409，证明已通过 HTTP 前置 colab:<owner>:<jobs> 鉴权与分发
+        self.assertEqual(code_k, 409)
+        self.assertIn("stopping", res_k.get("error", ""))
+
+        # P2-4：多池同名未知估时任务不丢计数；P2-5：Drive 8 KiB 预算截断；P2-6：删除旧路径函数且复用跨机终态
+        s_bud = EP.summarize_colab_budget_pools([
+            {"pool_id": "colab:alice", "queued_n": 1, "queued_cu": 0.0, "queued_unknown": ["same"]},
+            {"pool_id": "colab:bob", "queued_n": 1, "queued_cu": 0.0, "queued_unknown": ["same"]},
+        ])
+        self.assertEqual(s_bud["queued_n"], 2)
+        self.assertEqual(len(s_bud["queued_unknown"]), 2)
+        big_users = {f"u{i:03d}": {"bytes": (i + 1) * 10} for i in range(400)}
+        ds_big = CLP.normalize_drive_summary({"shared": 1, "by_user": big_users, "trash": 0}, [f"u{i:03d}" for i in range(400)])
+        self.assertTrue(ds_big.get("truncated"))
+        self.assertLessEqual(len(json.dumps(ds_big, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), CLP.DRIVE_SUMMARY_MAX_BYTES)
+        self.assertFalse(hasattr(EP, "_user_colab_file"))
+        with mock.patch.object(WT, "board_deps_snapshot", return_value={"t": T0, "jobs": {("proj-a", "ext_ok"): {"st": "done"}}, "lanes": []}):
+            CLP._check_before_deps_guard([{"name": "m1", "hints": {"deps": ["ext_ok"]}}], "proj-a", {"m1"}, set(), set(), "head")
+
+    def test_final_p1_1_2_3_expired_commit_strict_id_and_instance_cu(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 1}, who=alice, t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        # 终审 P1-1：租约到期签第二单抛 409 时，到期收敛仍独立提交，随后退出确认返回 1 并释放槽位
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-e1", instance_id="i-e1", expires_at=T0 + 30, t=T0)
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-e2", instance_id="i-e2", t=T0 + 60)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(CLP.confirm_instance_stopped("vm-e1", "i-e1", t=T0 + 65), 1)
+        a2 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-e2", instance_id="i-e2", t=T0 + 66)
+        CLP.record_attempt_finish(a2["attempt_id"], status="done", rc=0, t=T0 + 70)
+
+        # 终审 P1-2：旧尝试未绑 instance_id 且新实例无 attempt_id 时，拒绝停机与拒绝去重
+        EP.push({"host_id": "vm-id", "instance_id": "i-new", "project": "proj-a",
+                 "jobs": [{"id": "same", "status": "running", "start_ts": T0 + 71}]}, who="alice", who_role="user", t=T0 + 71)
+        r_stop = EP.request_stop_for_attempt("vm-id", instance_id=None, attempt_id="att-old", who="alice", t=T0 + 72)
+        self.assertIn("error", r_stop)
+        self.assertFalse(next(r for r in EP._load_all_cached() if r["host_id"] == "vm-id").get("want_stop"))
+        fake_snap = {"hosts": [{"id": "vm-id", "instance_id": "i-new"}], "lanes": [{"id": "ephemeral:vm-id", "host": "vm-id", "type": "ephemeral"}],
+                     "jobs": [{"id": "same", "lane": "ephemeral:vm-id", "host": "vm-id", "status": "running"}]}
+        CLP.strip_materialized_lanes(fake_snap, {("vm-id", None, "same", "att-old")})
+        self.assertEqual([j["id"] for j in fake_snap["jobs"]], ["same"])
+
+        # 终审 P1-3：同 host_id 先后运行旧池任务与新个人实例各 30s，按 instance_id 严格拆成 5.0 / 5.0 CU
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["jp | echo p"])
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "updated": T0 + 100}, t=T0 + 100)
+        ap = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "jp", host_id="vm-cu", instance_id="i-pool", cu_rate=5.0, t=T0 + 100)
+        CLP.record_attempt_finish(ap["attempt_id"], status="done", rc=0, t=T0 + 130)
+        pers_rec = {"host_id": "vm-cu", "instance_id": "i-pers", "project": "proj-a", "billing_kind": "personal",
+                    "state": "down", "started_at": T0 + 130, "ended_at": T0 + 160, "cu_rate": 5.0}
+        CLP.save_provider_state("alice", {}, patch={"balance": 90.0, "rate": 0.0, "updated": T0 + 160}, explicit_updated=True, active_recs=[pers_rec], t=T0 + 160)
+        led = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 100)
+        self.assertAlmostEqual(led["by_kind"]["pool_job"], 5.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["personal"], 5.0, places=3)
+
+    def test_final_p1_4_5_reused_host_dep_and_ownerless_budget_privacy(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-reuse", attempt_id="att-old", t=T0)
+        CLP.record_attempt_finish(a1["attempt_id"], status="done", rc=0, t=T0 + 5)
+        # 终审 P1-4：复用同一物理 host_id 的新 worker pending 不得被旧 SQLite done 覆盖
+        ov_snap = {"generated": T0 + 20, "hosts": [{
+            "id": "vm-reuse", "ok": True, "worker_up": True,
+            "status": {"t": T0 + 20, "todo": [{"project": "proj-a", "jobs": ["j1"], "deps": {}, "par": 1}]},
+        }]}
+        ds = WT.board_deps_snapshot(ov_snap, projects={"proj-a"}, t=T0 + 20)
+        self.assertEqual(ds["jobs"][("proj-a", "j1")]["st"], "pending")
+
+        # 终审 P1-5：无主项目为普通池成员重建预算时，严格剥离池主个人 subscription/drive/next_lot/pre_open/waste
+        EP.save_colab("alice", {
+            "balance": 60.0, "rate": 4.0, "updated": T0 + 25,
+            "subscription": {"grant_day": 10, "monthly_cu": 100.0},
+            "drive": {"remote": "gdrive", "total_gb": 100.0, "used_gb": 20.0, "free_gb": 80.0},
+        }, t=T0 + 25)
+        PJ.put_config("proj-free2", 'id = "proj-free2"\ntitle = "无主2"\n', owner=None)
+        QCTL.new_queue(alice, "proj-free2", "colab:alice", "f.txt")
+        QCTL.add_jobs(alice, "proj-free2", "colab:alice", "f.txt", ["fj | echo f"])
+        empty_snap = {"id": "proj-free2", "generated": T0 + 30, "hosts": [], "lanes": [], "jobs": [], "summary": {"total": 0}}
+        v_bob = CLP.filter_project_snapshot_for_viewer(empty_snap, bob)
+        cb_bob = v_bob["colab_budget"]
+        self.assertEqual(cb_bob["balance"], 60.0)
+        for priv_k in ("subscription", "drive", "next_lot", "pre_open", "waste"):
+            self.assertNotIn(priv_k, cb_bob)
+            self.assertNotIn(priv_k, cb_bob["pools"][0])
+        v_alice = CLP.filter_project_snapshot_for_viewer(empty_snap, alice)
+        self.assertIsNotNone(v_alice["colab_budget"].get("subscription"))
+        self.assertIsNotNone(v_alice["colab_budget"].get("drive"))
+
+    def test_final_p2_1_2_3_4_kill_result_ls_target_drive_trunc_and_move_snap(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["k1 | echo k"])
+        CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "k1", host_id="vm-k", instance_id="i-k", t=T0)
+        # 终审 P2-1：kill(requeue=True) 确认期间撤权后，接口与审计均反映真实落盘终态 killed
+        def _revoke_then_confirm(*_a, **_kw):
+            CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 2)
+            return {"confirmed": True, "sent": True}
+
+        kres = CLP.queue_kill(bob, "proj-b", "colab:alice", "k1", requeue=True, stop_fn=_revoke_then_confirm, t=T0 + 3)
+        self.assertEqual(kres["status"], "killed")
+        self.assertFalse(kres["requeue"])
+        self.assertNotIn("重新排队", kres["out"])
+
+        # 终审 P2-2：queue ls 支持 colab:<owner>:<jobs> 消歧格式
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q1.txt")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q2.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q1.txt", ["dep_x | echo d", "head | echo h", "m1 | echo m # after=dep_x"])
+        ls_res = QCTL.ls_queues(alice, "proj-a", host="colab:alice:q1.txt")
+        self.assertEqual([q["jobs"] for q in ls_res["queues"]], ["q1.txt"])
+
+        # 终审 P2-3：Drive 截断标记 truncated=True 持久化并在再次读取时保留
+        big_u = {f"u{i:03d}": {"bytes": (i + 1) * 10} for i in range(400)}
+        CLP.save_drive_summary("colab:alice", {"shared": 1, "by_user": big_u, "trash": 0}, who=alice, t=T0 + 5)
+        self.assertTrue(CLP.get_provider_state("alice")["drive_summary"].get("truncated"))
+
+        # 终审 P2-4：move --before 透传实时看板快照，另一主机活跃 pending 时拒绝插队
+        from labmon import util as UT
+        now_t = UT.now()
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q_mv.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q_mv.txt", ["head | echo h", "mv_j | echo m # after=dep_x"])
+        ad = CLP.record_attempt_start("colab:alice", "proj-a", "q1.txt", "dep_x", host_id="vm-d", t=now_t - 20)
+        CLP.record_attempt_finish(ad["attempt_id"], status="done", rc=0, t=now_t - 10)
+        live_snap = {"generated": now_t, "hosts": [{
+            "id": "h1", "ok": True, "worker_up": True,
+            "status": {"t": now_t, "todo": [{"project": "proj-a", "jobs": ["dep_x"], "deps": {}, "par": 1}]},
+        }]}
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(alice, "proj-a", "colab:alice", "q_mv.txt", "colab:alice", "q_mv.txt", ["mv_j"], before="head", snap=live_snap)
+        self.assertEqual(cm.exception.code, 400)
+
+    def test_r1_p1_1_overview_host_and_ended_visibility_enforces_pool_membership(self) -> None:
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 4}, who=alice, t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        PJ.put_config("proj-free3", 'id = "proj-free3"\ntitle = "无主3"\n', owner=None)
+        CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-1", holder="bob", instance_id="i-ov1", t=T0)
+        CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-end", holder="bob", instance_id="i-ove", t=T0)
+        CLP.acquire_lease("colab:alice", "proj-free3", "vm-ov-free", holder="alice", instance_id="i-ovf", t=T0)
+        EP.push({"host_id": "vm-ov-1", "instance_id": "i-ov1", "project": "proj-b",
+                 "jobs": [{"id": "j1", "status": "running", "start_ts": T0}]}, who="bob", who_role="user", t=T0)
+        EP.push({"host_id": "vm-ov-end", "instance_id": "i-ove", "project": "proj-b",
+                 "closing": True, "released": True, "jobs": [{"id": "j2", "status": "done", "start_ts": T0, "end_ts": T0 + 1}]},
+                who="bob", who_role="user", t=T0 + 1)
+        EP.push({"host_id": "vm-ov-free", "instance_id": "i-ovf", "project": "proj-free3",
+                 "jobs": [{"id": "j3", "status": "running", "start_ts": T0}]}, who="alice", who_role="user", t=T0)
+        live_hs, ended_hs = EP.overview_hosts([], {}, {}, T0 + 2)
+        ov_snap = {"generated": T0 + 2, "hosts": live_hs, "ephemeral_ended": ended_hs, "projects": [], "regs": [], "occ": {}}
+        # 撤权前：bob 可见 vm-ov-1 与 vm-ov-end；非成员管理员 boss 不可见无主项目上绑定 colab:alice 的主机
+        self.assertIn("vm-ov-1", [h["id"] for h in U.view(bob, ov_snap)["hosts"]])
+        self.assertIn("vm-ov-end", [h["id"] for h in U.view(bob, ov_snap)["ephemeral_ended"]])
+        self.assertNotIn("vm-ov-free", [h["id"] for h in U.view(boss, ov_snap)["hosts"]])
+        # 撤权后：bob 总览主机、已结束列表、visible_ephemeral 与事件流全部立即收敛
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 3)
+        v_bob = U.view(bob, ov_snap)
+        self.assertNotIn("vm-ov-1", [h["id"] for h in v_bob["hosts"]])
+        self.assertNotIn("vm-ov-end", [h["id"] for h in v_bob["ephemeral_ended"]])
+        self.assertEqual([e["id"] for e in U.visible_ephemeral(bob, ov_snap)], [])
+        see_bob = U.visible(bob, U.access(bob, ov_snap))
+        self.assertFalse(see_bob({"kind": "queue_edit", "host": "colab:alice", "project": "proj-b"}))
+
+    def test_r1_p1_2_real_collect_build_preserves_colab_pool_for_push_and_agent(self) -> None:
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        EP.push({"host_id": "vm-push-cp", "instance_id": "i-p1", "project": "proj-b", "colab_pool": "colab:alice",
+                 "jobs": [{"id": "jp", "status": "running", "start_ts": T0}]}, who="bob", who_role="user", t=T0)
+        EP.register_agent({"host_id": "vm-ag-cp", "instance_id": "i-a1", "project": "proj-b",
+                           "colab_pool": "colab:alice", "accel": "L4", "started_at": T0}, who="bob", t=T0)
+        ag_rec = next(r for r in EP._load_all_cached() if r["host_id"] == "vm-ag-cp")
+        push_h = {"id": "vm-push-cp", "label": "PushCP", "ephemeral": True, "colab_pool": "colab:alice",
+                  "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        ag_h = dict(EP._agent_host_cfg(ag_rec))
+        cfg = dict(CF.load(PJ.cfg_file("proj-b")), hosts=[push_h, ag_h], queues=[
+            {"id": "ephemeral:vm-push-cp", "host": "vm-push-cp", "root": "ephemeral/vm-push-cp", "jobs": EP.EPHEMERAL_QUEUE,
+             "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""},
+        ])
+        snap = CL.build(cfg, {"vm-push-cp": EP.as_probe("vm-push-cp", T0 + 1), "vm-ag-cp": ({"gpu": [], "mounts": {}, "checks": []}, None)},
+                        PJ.out_dir("proj-b"), t=T0 + 1)
+        by_id = {h["id"]: h for h in snap["hosts"]}
+        self.assertEqual(by_id["vm-push-cp"].get("colab_pool"), "colab:alice")
+        self.assertEqual(by_id["vm-ag-cp"].get("colab_pool"), "colab:alice")
+        # 非成员管理员与被撤权成员经真实 collect.build() 产物过滤后均不可见物理主机与车道
+        self.assertEqual([h["id"] for h in CLP.filter_project_snapshot_for_viewer(snap, boss)["hosts"]], [])
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 2)
+        f_bob = CLP.filter_project_snapshot_for_viewer(snap, bob)
+        self.assertEqual([h["id"] for h in f_bob["hosts"]], [])
+        self.assertEqual(f_bob["lanes"], [])
+
+    def test_r1_p2_1_real_collect_build_recomputes_groups_and_no_work_on_rebuild_and_trim(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        # 方向 1：无主项目真实 collect.build() 产出未排队/暂时没实验，alice 读取补建后同步更新 groups 与 no_work_since
+        PJ.put_config("proj-free-g", 'id = "proj-free-g"\ntitle = "无主分组"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner=None)
+        QCTL.new_queue(alice, "proj-free-g", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-free-g", "colab:alice", "q.txt", ["exp1 | echo 1"])
+        snap_free = CL.build(CF.load(PJ.cfg_file("proj-free-g")), {}, PJ.out_dir("proj-free-g"), t=T0 + 5)
+        self.assertEqual(snap_free["groups"][0]["status"], "未排队")
+        self.assertIsNotNone(snap_free["no_work_since"])
+        rebuilt = CLP.filter_project_snapshot_for_viewer(snap_free, alice)
+        self.assertEqual(rebuilt["groups"][0]["status"], "排队中")
+        self.assertEqual(rebuilt["groups"][0]["queued"], 1)
+        self.assertIsNone(rebuilt["no_work_since"])
+        self.assertFalse(any(a["key"].startswith("no_work:") for a in rebuilt["alerts"]))
+
+        # 方向 2：撤权裁剪掉唯一池任务后，同步恢复 groups="未排队" 且设置 no_work_since
+        PJ.put_config("proj-b-g", 'id = "proj-b-g"\ntitle = "分组B"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner="bob")
+        QCTL.new_queue(bob, "proj-b-g", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b-g", "colab:alice", "q.txt", ["exp1 | echo 1"])
+        snap_b = CL.build(CF.load(PJ.cfg_file("proj-b-g")), {}, PJ.out_dir("proj-b-g"), t=T0 + 6)
+        self.assertEqual(snap_b["groups"][0]["status"], "排队中")
+        self.assertIsNone(snap_b["no_work_since"])
+        CLP.remove_member("colab:alice", "bob", who=alice, t=T0 + 7)
+        trimmed = CLP.filter_project_snapshot_for_viewer(snap_b, bob)
+        self.assertEqual(trimmed["groups"][0]["status"], "未排队")
+        self.assertEqual(trimmed["groups"][0]["total"], 0)
+        self.assertIsNotNone(trimmed["no_work_since"])
+
+    def test_r1_p2_2_explicit_null_clears_balance_and_metrics_without_fake_ledger(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 5.0, "active": 1, "updated": T0}, t=T0)
+        self.assertEqual(EP.get_colab("alice")["balance"], 100.0)
+        res = EP.save_colab("alice", {"balance": None}, t=T0 + 10)
+        self.assertIsNone(res["balance"])
+        self.assertIsNone(EP.get_colab("alice")["balance"])
+        self.assertEqual(EP.get_colab("alice")["rate"], 5.0)
+        self.assertEqual(CLP.cu_ledger("colab:alice", who=alice)["rows"], [])
+        res2 = EP.save_colab("alice", {"rate": None, "active": None}, t=T0 + 20)
+        self.assertIsNone(res2["rate"])
+        self.assertIsNone(res2["active"])
+
+    def test_r2_p2_1_cu_ledger_interval_tail_after_lease_release(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-b", "q.txt", "j1",
+            host_id="vm-tail", instance_id="inst-1", rate_delta=10.0, t=T0,
+        )
+        EP.push({
+            "host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "cu_rate": 10.0, "started_at": T0,
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="bob", who_role="user", t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 1, "updated": T0}, t=T0)
+        # 运行 15 分钟后任务结束释放租约，同一实例继续在线发心跳空转 45 分钟到 T0+3600
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 900)
+        EP.push({
+            "host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b",
+            "colab_pool": "colab:alice", "cu_rate": 10.0, "started_at": T0,
+            "jobs": [{"id": "j1", "status": "done", "start_ts": T0, "end_ts": T0 + 900, "rc": 0}],
+        }, who="bob", who_role="user", t=T0 + 3590)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 10.0, "active": 1, "updated": T0 + 3600}, t=T0 + 3600)
+        led = CLP.cu_ledger("colab:alice", who=alice)
+        self.assertAlmostEqual(led["total_cu"], 10.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led["by_kind"]["pool_idle"], 7.5, places=3)
+        self.assertAlmostEqual(led["by_kind"]["external"], 0.0, places=3)
+        self.assertAlmostEqual(led["by_user"]["bob"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led["by_user"]["alice"]["pool_idle"], 7.5, places=3)
+        # 关闭 vm-tail 并验证同 host_id 换新 instance_id 跑池主个人手动任务仍独立归 personal，不被旧实例区间吞并
+        EP.push({"host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b", "closing": True, "released": True},
+                who="bob", who_role="user", t=T0 + 3600)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "qa.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "qa.txt", ["a1 | echo a"])
+        att2 = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "qa.txt", "a1",
+            host_id="vm-own", instance_id="inst-o1", rate_delta=10.0, t=T0 + 3600,
+        )
+        CLP.record_attempt_finish(att2["attempt_id"], status="done", rc=0, t=T0 + 4500)
+        EP.push({
+            "host_id": "vm-own", "instance_id": "inst-o2", "project": "proj-a",
+            "cu_rate": 10.0, "started_at": T0 + 4500,
+            "jobs": [{"id": "p1", "status": "running", "start_ts": T0 + 4500}],
+        }, who="alice", who_role="user", t=T0 + 7190)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 10.0, "active": 1, "updated": T0 + 7200}, t=T0 + 7200)
+        led2 = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 3601)
+        self.assertAlmostEqual(led2["by_kind"]["pool_job"], 2.5, places=3)
+        self.assertAlmostEqual(led2["by_kind"]["personal"], 7.5, places=3)
+        self.assertAlmostEqual(led2["by_kind"]["external"], 0.0, places=3)
+
+    def test_r2_p2_2_virtual_default_pool_read_only_and_overview_known(self) -> None:
+        newbie = _ident("newbie")
+        # 备机只读态下：全新账号无 SQLite 行也无旧 JSON，仍稳定返回只读默认 1 人池且零写库
+        with mock.patch("labmon.lease.primary", return_value=False):
+            pools = CLP.list_pools_for_user(newbie, include_ledger=True)
+        self.assertEqual([p["pool_id"] for p in pools], ["colab:newbie"])
+        self.assertFalse(pools[0]["shared"])
+        self.assertEqual(pools[0]["members"], ["newbie"])
+        self.assertEqual(pools[0]["cu_summary"]["total_cu"], 0.0)
+        self.assertIsNone(CLP.get_pool("colab:newbie"))
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT 1 FROM colab_pools WHERE pool_id = 'colab:newbie'").fetchone() if conn else None
+            self.assertIsNone(row)
+        # 与 user_pool_ids 及 /overview.json(U.view) 对齐，避免前端项目算力配置将其误判为失效项
+        snap = {"generated": T0, "hosts": [], "projects": [{"id": "proj-n"}], "regs": [], "occ": {}}
+        v = U.view(newbie, snap, U.Access({"proj-n"}, set(), set()))
+        self.assertEqual([p["pool_id"] for p in v["colab_pools"]], sorted(CLP.user_pool_ids(newbie)))
+
+    def test_r2_p2_3_materialized_dedup_persists_after_lease_release(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "q.txt", "j1",
+            host_id="vm-mat", instance_id="inst-m1", t=T0,
+        )
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        # 任务完结并释放租约后，临时实例仍保留终态任务，经真实 collect.build 不得回弹为第二条物理车道
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 60)
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [{"id": "j1", "status": "done", "start_ts": T0, "end_ts": T0 + 60, "rc": 0}],
+        }, who="alice", who_role="user", t=T0 + 61)
+        eph_h = {"id": "vm-mat", "label": "VM-Mat", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-m1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-mat", "host": "vm-mat", "root": "ephemeral/vm-mat", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap = CL.build(cfg, {"vm-mat": EP.as_probe("vm-mat", T0 + 62)}, PJ.out_dir("proj-a"), t=T0 + 62)
+        self.assertEqual([ln["id"] for ln in snap["lanes"]], ["colab:alice:q.txt"])
+        self.assertEqual(snap["lanes"][0]["done"], 1)
+        # 同 host_id 换新 instance_id 运行同名普通任务不被历史终态尝试误去重
+        EP.push({
+            "host_id": "vm-mat", "instance_id": "inst-m2", "project": "proj-a",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0 + 100}],
+        }, who="alice", who_role="user", t=T0 + 100)
+        eph_h2 = dict(eph_h, colab_pool=None, instance_id="inst-m2")
+        cfg2 = dict(cfg, hosts=[eph_h2])
+        snap2 = CL.build(cfg2, {"vm-mat": EP.as_probe("vm-mat", T0 + 101)}, PJ.out_dir("proj-a"), t=T0 + 101)
+        self.assertEqual(sorted(ln["id"] for ln in snap2["lanes"]), ["colab:alice:q.txt", "ephemeral:vm-mat"])
+
+    def test_r2_p2_3_same_instance_later_normal_job_not_stripped(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "q.txt", "j1",
+            host_id="vm-same", instance_id="inst-s1", t=T0,
+        )
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 60)
+        # 情况 1：同实例残留 materialized_job="j1"，但随后运行无 attempt_id 的同名普通 running 任务（start_ts > end_ts）
+        EP.push({
+            "host_id": "vm-same", "instance_id": "inst-s1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": T0 + 100}],
+        }, who="alice", who_role="user", t=T0 + 101)
+        eph_h = {"id": "vm-same", "label": "VM-Same", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-s1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-same", "host": "vm-same", "root": "ephemeral/vm-same", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap_run = CL.build(cfg, {"vm-same": EP.as_probe("vm-same", T0 + 102)}, PJ.out_dir("proj-a"), t=T0 + 102)
+        self.assertEqual(sorted(ln["id"] for ln in snap_run["lanes"]), ["colab:alice:q.txt", "ephemeral:vm-same"])
+        # 情况 2：同实例残留 materialized_job="j1"，但普通任务带有不同 attempt_id="other" 且已完结，不被误删
+        eph_recs = [r for r in EP._load_all_cached() if r.get("project") == "proj-a"]
+        _, _, _, mat = CLP.project_lanes_and_jobs("proj-a", owner="alice", groups=[], auto_groups=False, eph_recs=eph_recs, t=T0 + 120)
+        fake_snap = {
+            "hosts": [{"id": "vm-same", "instance_id": "inst-s1"}],
+            "lanes": [{"id": "ephemeral:vm-same", "host": "vm-same", "type": "ephemeral"}],
+            "jobs": [{"id": "j1", "lane": "ephemeral:vm-same", "host": "vm-same", "status": "done",
+                      "start_ts": T0, "end_ts": T0 + 60, "attempt_id": "other"}],
+        }
+        CLP.strip_materialized_lanes(fake_snap, mat, eph_recs=eph_recs)
+        self.assertEqual(len(fake_snap["jobs"]), 1)
+        self.assertEqual(len(fake_snap["lanes"]), 1)
+        # 情况 3：同实例无 attempt_id 但更晚启动并完结的同名普通任务（start_ts=T0+100 > end_ts=T0+60），同样不被误删
+        fake_snap2 = {
+            "hosts": [{"id": "vm-same", "instance_id": "inst-s1"}],
+            "lanes": [{"id": "ephemeral:vm-same", "host": "vm-same", "type": "ephemeral"}],
+            "jobs": [{"id": "j1", "lane": "ephemeral:vm-same", "host": "vm-same", "status": "done",
+                      "start_ts": T0 + 100, "end_ts": T0 + 120}],
+        }
+        CLP.strip_materialized_lanes(fake_snap2, mat, eph_recs=eph_recs)
+        self.assertEqual(len(fake_snap2["jobs"]), 1)
+
+    def test_r3_p1_1_push_unconfirmed_release_does_not_confirm_stop(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-pu", instance_id="inst-pu1", t=T0)
+        EP.push({
+            "host_id": "vm-pu", "instance_id": "inst-pu1", "project": "proj-a",
+            "colab_pool": "colab:alice", "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        kres = CLP.queue_kill(alice, "proj-a", "colab:alice", "j1", requeue=True,
+                              stop_fn=lambda *_a, **_kw: {"sent": True, "confirmed": False}, t=T0 + 5)
+        self.assertEqual(kres["status"], "stopping")
+        # 推模式 closing=True, released=False：未确认释卡，绝不得提前释放租约或重排为 queued
+        EP.push({
+            "host_id": "vm-pu", "instance_id": "inst-pu1", "project": "proj-a",
+            "colab_pool": "colab:alice", "closing": True, "released": False,
+            "jobs": [{"id": "j1", "status": "done", "start_ts": T0, "end_ts": T0 + 10, "rc": 0}],
+        }, who="alice", who_role="user", t=T0 + 10)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["stopping"], 1)
+        self.assertIn("vm-pu", CLP.active_pool_hosts_map(t=T0 + 11))
+        # 人工核实已停机并 --confirm-released 清理后，尝试与租约统一收敛并安全重排为 queued
+        EP.cleanup("vm-pu", who="alice", who_role="user", owned_projects={"proj-a"},
+                   confirm_released=True, instance_id="inst-pu1", t=T0 + 20)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["stopping"], 0)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["queued"], 1)
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["status"], "pending")
+        self.assertNotIn("vm-pu", CLP.active_pool_hosts_map(t=T0 + 21))
+        self.assertTrue(att["attempt_id"])
+
+    def test_r3_p2_1_agent_cleanup_confirm_released_converges_pool_lease(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        EP.register_agent({
+            "host_id": "vm-ar", "instance_id": "inst-ar1", "project": "proj-a",
+            "colab_pool": "colab:alice", "accel": "T4", "started_at": T0,
+        }, who="alice", t=T0)
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-ar", instance_id="inst-ar1", t=T0)
+        kres = CLP.queue_kill(alice, "proj-a", "colab:alice", "j1", requeue=True,
+                              stop_fn=lambda *_a, **_kw: {"sent": True, "confirmed": False}, t=T0 + 5)
+        self.assertEqual(kres["status"], "stopping")
+        # Agent 收尾释卡未确认，实例滞留 releasing，任务与租约保持 stopping/releasing
+        EP.sync_agent_state("vm-ar", status={}, meta={"closing": True, "released": False}, instance_id="inst-ar1", t=T0 + 8)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["stopping"], 1)
+        self.assertIn("vm-ar", CLP.active_pool_hosts_map(t=T0 + 9))
+        # 人工执行 cleanup --confirm-released 后，实例清理同时锁外触发池收尾回调，任务重排且可立即重新调度
+        EP.cleanup("vm-ar", who="alice", who_role="user", owned_projects={"proj-a"},
+                   confirm_released=True, instance_id="inst-ar1", t=T0 + 15)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["stopping"], 0)
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["queued"], 1)
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["status"], "pending")
+        self.assertNotIn("vm-ar", CLP.active_pool_hosts_map(t=T0 + 16))
+        att2 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-ar2", instance_id="inst-ar2", t=T0 + 20)
+        self.assertTrue(att2["attempt_id"])
+        self.assertEqual(CLP.get_pool("colab:alice")["job_counts"]["running"], 1)
+
+    def test_r3_p1_2_recompute_view_derived_state_delegates_to_canonical_helpers(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        PJ.put_config("proj-free-canon", 'id = "proj-free-canon"\ntitle = "单一实现"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner=None)
+        QCTL.new_queue(alice, "proj-free-canon", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-free-canon", "colab:alice", "q.txt", ["exp1 | echo 1"])
+        snap = CL.build(CF.load(PJ.cfg_file("proj-free-canon")), {}, PJ.out_dir("proj-free-canon"), t=T0 + 5)
+        with (
+            mock.patch.object(CL, "_groups", wraps=CL._groups) as m_grp,
+            mock.patch.object(CL, "_recompute_all_done_ts", wraps=CL._recompute_all_done_ts) as m_eta,
+            mock.patch.object(CL, "_no_work", wraps=CL._no_work) as m_nw,
+        ):
+            rebuilt = CLP.filter_project_snapshot_for_viewer(snap, alice)
+        self.assertEqual(m_grp.call_count, 1)
+        self.assertEqual(m_eta.call_count, 1)
+        self.assertEqual(m_nw.call_count, 1)
+        self.assertEqual(rebuilt["groups"][0]["status"], "排队中")
+        self.assertEqual(rebuilt["groups"][0]["queued"], 1)
+        self.assertIsNone(rebuilt["no_work_since"])
+        self.assertFalse(any(a["key"].startswith("no_work:") for a in rebuilt["alerts"]))
+
+    def test_r3_p2_2_cleanup_and_replace_preserve_unsettled_cu_billing_spans(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 1, "updated": T0}, t=T0)
+        # alice 个人实例跑 30 分钟后正常收尾并立即 cleanup 删除文件（在下次余额同步前）
+        EP.push({
+            "host_id": "colab-p1", "instance_id": "inst-p1", "project": "proj-a",
+            "cu_rate": 10.0, "started_at": T0,
+            "jobs": [{"id": "pa", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        EP.push({
+            "host_id": "colab-p1", "instance_id": "inst-p1", "project": "proj-a",
+            "cu_rate": 10.0, "started_at": T0, "closing": True, "released": True,
+            "jobs": [{"id": "pa", "status": "done", "start_ts": T0, "end_ts": T0 + 1800, "rc": 0}],
+        }, who="alice", who_role="user", t=T0 + 1800)
+        EP.cleanup("colab-p1", who="alice", who_role="user", owned_projects={"proj-a"}, t=T0 + 1805)
+        # bob 在同一池跑 30 分钟同速率池任务
+        QCTL.new_queue(bob, "proj-b", "colab:alice", "qb.txt")
+        QCTL.add_jobs(bob, "proj-b", "colab:alice", "qb.txt", ["b1 | echo b"])
+        att = CLP.record_attempt_start("colab:alice", "proj-b", "qb.txt", "b1", host_id="vm-b", instance_id="inst-b1", rate_delta=10.0, t=T0 + 1800)
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 3600)
+        # 余额同步结算：已清理的 alice 个人实例与 bob 池任务严格各拆 5.0 / 5.0 CU，且已结算区间自动裁剪
+        EP.save_colab("alice", {"balance": 90.0, "rate": 10.0, "active": 0, "updated": T0 + 3600}, t=T0 + 3600)
+        led = CLP.cu_ledger("colab:alice", who=alice)
+        self.assertAlmostEqual(led["total_cu"], 10.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["personal"], 5.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["pool_job"], 5.0, places=3)
+        self.assertAlmostEqual(led["by_kind"]["external"], 0.0, places=3)
+        self.assertAlmostEqual(led["by_user"]["alice"]["personal"], 5.0, places=3)
+        self.assertAlmostEqual(led["by_user"]["bob"]["pool_job"], 5.0, places=3)
+        self.assertNotIn("pending_inst_spans", CLP.get_provider_state("alice"))
+        # 同名 host_id 被新实例替换前（未调 cleanup）同样保留旧实例未结算区间，与新实例共同拆账
+        EP.push({"host_id": "colab-rep", "instance_id": "r1", "project": "proj-a", "cu_rate": 10.0, "started_at": T0 + 3600,
+                 "jobs": [{"id": "j_r1", "status": "running", "start_ts": T0 + 3600}]}, who="alice", who_role="user", t=T0 + 3600)
+        EP.push({"host_id": "colab-rep", "instance_id": "r2", "project": "proj-a", "cu_rate": 10.0, "started_at": T0 + 5400,
+                 "jobs": [{"id": "j_r2", "status": "running", "start_ts": T0 + 5400}]}, who="alice", who_role="user", t=T0 + 5400)
+        EP.push({"host_id": "colab-rep", "instance_id": "r2", "project": "proj-a", "cu_rate": 10.0, "started_at": T0 + 5400,
+                 "jobs": [{"id": "j_r2", "status": "running", "start_ts": T0 + 5400}]}, who="alice", who_role="user", t=T0 + 7190)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 10.0, "active": 1, "updated": T0 + 7200}, t=T0 + 7200)
+        led2 = CLP.cu_ledger("colab:alice", who=alice, since=T0 + 3601)
+        self.assertAlmostEqual(led2["by_kind"]["personal"], 10.0, places=3)
+        self.assertAlmostEqual(led2["by_kind"]["external"], 0.0, places=3)
+
+    def test_r4_p1_1_target_allowed_single_implementation_across_users_and_colabpool(self) -> None:
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        self.assertFalse(hasattr(U, "_colab_target_allowed"))
+        self.assertTrue(CLP.target_allowed("h1", {"colab:bob"}))
+        self.assertTrue(CLP.target_allowed("colab:alice", None))
+        self.assertTrue(CLP.target_allowed("colab:alice:q.txt", {"colab:alice"}))
+        self.assertFalse(CLP.target_allowed("colab:alice:q.txt", {"colab:bob"}))
+        self.assertFalse(CLP.target_allowed("colab:", {"colab:alice"}))
+        # users._clean_proj_compute、_related 与 colabpool.filter_project_snapshot_for_viewer 全部委派唯一 CLP.target_allowed
+        with mock.patch.object(CLP, "target_allowed", wraps=CLP.target_allowed) as m_ta:
+            cleaned = U._clean_proj_compute(
+                {"id": "proj-b", "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice"}],
+                 "compute": {"colab_pools": ["colab:alice", "colab:bob"], "configured": ["colab:alice", "h1"]}},
+                my_colab_pools={"colab:bob"},
+            )
+            self.assertEqual(cleaned["lanes"], [])
+            self.assertEqual(cleaned["compute"]["colab_pools"], ["colab:bob"])
+            self.assertFalse(U._related({"kind": "queue_edit", "host": "colab:alice", "project": "proj-b"},
+                                        U.Access({"proj-b"}, set(), set()), my_colab_pools={"colab:bob"}))
+            filt = CLP.filter_project_snapshot_for_viewer(
+                {"id": "proj-b", "hosts": [{"id": "colab:alice"}], "lanes": [{"id": "colab:alice:q.txt", "host": "colab:alice"}], "jobs": []},
+                bob,
+            )
+            self.assertEqual(filt["hosts"], [])
+            self.assertEqual(filt["lanes"], [])
+            self.assertGreaterEqual(m_ta.call_count, 5)
+
+    def test_r4_p1_2_direct_ephemeral_stop_converges_running_attempt_and_active_lease(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-dir", instance_id="inst-d1", t=T0)
+        EP.push({
+            "host_id": "vm-dir", "instance_id": "inst-d1", "project": "proj-a",
+            "colab_pool": "colab:alice", "jobs": [{"id": "j1", "status": "running", "start_ts": T0}],
+        }, who="alice", who_role="user", t=T0)
+        # 不经过 queue kill，直接经 EP.request_stop + closing=True, released=True 下线并 cleanup
+        EP.request_stop("vm-dir", who="alice", t=T0 + 5)
+        EP.push({
+            "host_id": "vm-dir", "instance_id": "inst-d1", "project": "proj-a",
+            "colab_pool": "colab:alice", "closing": True, "released": True,
+            "jobs": [{"id": "j1", "status": "failed", "rc": 143, "start_ts": T0, "end_ts": T0 + 10}],
+        }, who="alice", who_role="user", t=T0 + 10)
+        EP.cleanup("vm-dir", who="alice", who_role="user", owned_projects={"proj-a"}, t=T0 + 12)
+        p_after = CLP.get_pool("colab:alice")
+        self.assertEqual(p_after["active_leases"], 0)
+        self.assertEqual(p_after["job_counts"]["running"], 0)
+        self.assertEqual(p_after["job_counts"]["failed"], 1)
+        self.assertNotIn("vm-dir", CLP.active_pool_hosts_map(t=T0 + 13))
+        # 默认并发上限 1 槽位已立即释放，j2 可无阻启动
+        att2 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j2", host_id="vm-dir2", instance_id="inst-d2", t=T0 + 15)
+        self.assertTrue(att2["attempt_id"])
+
+    def test_r4_p2_1_mixed_lane_partial_strip_recomputes_lane_counts(self) -> None:
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-mix", instance_id="inst-mx1", t=T0)
+        # 同一物理临时机混合车道同时含池物化任务 j1 与普通任务 normal_j
+        EP.push({
+            "host_id": "vm-mix", "instance_id": "inst-mx1", "project": "proj-a",
+            "colab_pool": "colab:alice", "materialized_job": "j1", "attempt_id": att["attempt_id"],
+            "jobs": [
+                {"id": "j1", "status": "running", "start_ts": T0},
+                {"id": "normal_j", "status": "running", "start_ts": T0 + 1},
+            ],
+        }, who="alice", who_role="user", t=T0 + 2)
+        eph_h = {"id": "vm-mix", "label": "VM-Mix", "ephemeral": True, "colab_pool": "colab:alice",
+                 "instance_id": "inst-mx1", "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[eph_h], queues=[{
+            "id": "ephemeral:vm-mix", "host": "vm-mix", "root": "ephemeral/vm-mix", "jobs": EP.EPHEMERAL_QUEUE,
+            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        snap = CL.build(cfg, {"vm-mix": EP.as_probe("vm-mix", T0 + 3)}, PJ.out_dir("proj-a"), t=T0 + 3)
+        by_lid = {ln["id"]: ln for ln in snap["lanes"]}
+        self.assertEqual(set(by_lid), {"colab:alice:q.txt", "ephemeral:vm-mix"})
+        # 混合车道裁剪 j1 后，物理车道计数精确重算为 total=1, unfinished=1，全项目任务不重复计数
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["total"], 1)
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["unfinished"], 1)
+        self.assertEqual(by_lid["ephemeral:vm-mix"]["done"], 0)
+        self.assertEqual(by_lid["colab:alice:q.txt"]["total"], 1)
+        self.assertEqual(sum(ln["total"] for ln in snap["lanes"]), 2)
+        self.assertEqual(len(snap["jobs"]), 2)

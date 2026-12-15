@@ -110,7 +110,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import agent as AG
@@ -132,6 +132,7 @@ from . import lan as L
 from . import lease as LS
 from . import link as LK
 from . import maint as MT
+from . import colabpool as CLP
 from . import overview as O
 from . import platform as PF
 from . import pool as PO
@@ -206,7 +207,7 @@ _Packed = tuple[bytes | None, bytes | None, str, str | None]
 # 全部响应缓存均按稳定逻辑键存储 (ver_sig, packed)，易变文件签名放进 ver_sig 原地覆写，杜绝过期快照堆积（#530）
 _OVERVIEW_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 # path -> (file_sig, packed, snap_title, hosts_tuple)
-_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], _Packed, str | None, tuple[str, ...]]] = OrderedDict()
+_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[Any, ...], _Packed, str | None, tuple[str, ...]]] = OrderedDict()
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -412,31 +413,40 @@ def _overview_packed(who: U.Ident, *, need: _Scope = "read", admin: bool = False
     return _overview_packed_with_ident(who, need=need, admin=admin)[0]
 
 
-def _proj_snap_entry(proj: "Project") -> tuple[tuple[int, int, int], _Packed, str | None, tuple[str, ...]] | None:
-    """获取 /p/<id>/snapshot.json 预计算响应与轻量元数据（title、hosts），供 snapshot.json、首屏 /p/<id>/ 与 events.json 复用（#524）。"""
+def _proj_snap_entry(
+    proj: "Project",
+    viewer: U.Ident | None = None,
+) -> tuple[tuple[Any, ...], _Packed, str | None, tuple[str, ...]] | None:
+    """获取 /p/<id>/snapshot.json 预计算响应与轻量元数据（P1-03：按查看者实时池成员视图过滤，缓存键含成员版本）。"""
     f = proj.out / "snapshot.json"
     psig = file_sig(f)
     if psig is None:
         return None
-    pkey = str(f)
+    v_sig = CLP.viewer_pools_sig(viewer) if viewer is not None else ()
+    full_sig: tuple[Any, ...] = (psig, v_sig)
+    pkey = f"{f}::{viewer.name if viewer is not None else '*'}"
     hit = _lru_get(_PROJ_SNAP_CACHE, pkey)
-    if hit is not None and hit[0] == psig:
+    if hit is not None and hit[0] == full_sig:
         return hit
     try:
         raw = f.read_bytes()
     except OSError:
         return None
-    packed = _pack_response(raw)
     snap_title: str | None = None
     hosts: tuple[str, ...] = ()
+    out_raw = raw
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
+            if viewer is not None:
+                parsed = CLP.filter_project_snapshot_for_viewer(parsed, viewer)
+                out_raw = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             snap_title = parsed.get("title") or None
             hosts = tuple(str(h["id"]) for h in parsed.get("hosts", []) if isinstance(h, dict) and h.get("id"))
     except ValueError:
         pass
-    entry = (psig, packed, snap_title, hosts)
+    packed = _pack_response(out_raw)
+    entry = (full_sig, packed, snap_title, hosts)
     if file_sig(f) == psig:
         _lru_put(_PROJ_SNAP_CACHE, pkey, entry, _PROJ_SNAP_CACHE_MAX)
     return entry
@@ -1762,11 +1772,42 @@ class Handler(BaseHTTPRequestHandler):
             raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
         return True
 
+    def _own_colab_pool(self, r: Route, path: str, who: U.Ident) -> bool:
+        m = COLAB_POOL_LEDGER_PATH.fullmatch(path) or COLAB_POOL_DRIVE_PATH.fullmatch(path) or COLAB_POOL_PATH.fullmatch(path)
+        if not m:
+            raise U.Denied(403, CLP._DENIED_MSG)
+        try:
+            CLP.need_pool_member(unquote(m[1]), who)
+        except CLP.ColabPoolError as e:
+            raise U.Denied(e.code, e.msg) from e
+        return True
+
+    def _own_colab_pool_owner(self, r: Route, path: str, who: U.Ident) -> bool:
+        m = (
+            COLAB_POOL_CONFIG_PATH.fullmatch(path)
+            or COLAB_POOL_MEMBER_ADD_PATH.fullmatch(path)
+            or COLAB_POOL_MEMBER_RM_PATH.fullmatch(path)
+        )
+        if not m:
+            raise U.Denied(403, CLP._DENIED_MSG)
+        try:
+            CLP.need_pool_owner(unquote(m[1]), who)
+        except CLP.ColabPoolError as e:
+            raise U.Denied(e.code, e.msg) from e
+        return True
+
     def _own_admin_queue(self, r: Route, path: str, who: U.Ident) -> bool:
         ctx = _AdminOwnCtx(who)
         if r.method == "GET":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             qh = (qs.get("host") or "").strip()
+            if qh and CLP.is_colab_pool_entry(qh):
+                try:
+                    cp_pool, _cp_jobs = CLP.split_colab_target(qh)
+                    CLP.need_pool_member(cp_pool, who)
+                except CLP.ColabPoolError as e:
+                    raise U.Denied(e.code, e.msg) from e
+                return True
             if qh and not is_entry(qh):
                 U.need_host(who, qh)
                 U.need_host_project(who, qh, (qs.get("project") or "").strip(), host_cfg=ctx.hcfg(qh), own_projs=ctx.own_projs())
@@ -1777,13 +1818,20 @@ class Handler(BaseHTTPRequestHandler):
         hs_chk = [_str_field(body, "from_host").strip(), _str_field(body, "to_host").strip()] \
             if path == "/api/queue/move" else [_str_field(body, "host").strip()]
         for qh in hs_chk:
+            if qh and CLP.is_colab_pool_entry(qh):
+                try:
+                    cp_pool, _cp_jobs = CLP.split_colab_target(qh)
+                    CLP.need_pool_member(cp_pool, who)
+                except CLP.ColabPoolError as e:
+                    raise U.Denied(e.code, e.msg) from e
+                continue
             if qh and not is_entry(qh):
                 U.need_host(who, qh)
                 U.need_host_project(who, qh, _str_field(body, "project").strip(), host_cfg=ctx.hcfg(qh), own_projs=ctx.own_projs())
         return True
 
     def _own_queue(self, r: Route, path: str, who: U.Ident) -> bool:
-        # 受控队列 API（#304、#479、#481、#902）：管理员严禁使用他人私有机并在共享个人机上限本人项目；普通用户只能读/改本人项目与有权主机/池（孤儿池放行本项目收尾）
+        # 受控队列 API（#304、#479、#481、#902、#1169）：管理员严禁使用他人私有机与非成员 Colab 池并在共享个人机上限本人项目；普通用户只能读/改本人项目与有权主机/池（孤儿池放行本项目收尾）
         if who.role == "admin":
             return self._own_admin_queue(r, path, who)
 
@@ -1793,6 +1841,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if hid == DOMAIN:
                 U.need_host(who, hid)
+                return
+            if CLP.is_colab_pool_entry(hid):
+                try:
+                    cp_pool, _cp_jobs = CLP.split_colab_target(hid)
+                    CLP.need_pool_member(cp_pool, who)
+                except CLP.ColabPoolError as e:
+                    raise U.Denied(e.code, e.msg) from e
                 return
             if is_entry(hid):
                 try:
@@ -1857,7 +1912,14 @@ class Handler(BaseHTTPRequestHandler):
         if pid:
             U.need_project(who, pid)
         if hid:
-            if is_entry(hid):
+            if CLP.is_colab_pool_entry(hid):
+                try:
+                    cp_pool, _cp_jobs = CLP.split_colab_target(hid)
+                except CLP.ColabPoolError as e:
+                    raise U.Denied(e.code, e.msg) from e
+                if not CLP.is_member(cp_pool, who):
+                    raise U.Denied(403, "只能报告你可见的主机")
+            elif is_entry(hid):
                 try:
                     p = resolve_pool(hid, who=who)
                 except ConfigError as e:
@@ -2363,6 +2425,39 @@ class Handler(BaseHTTPRequestHandler):
     def _get_ephemeral_colab(self, who: U.Ident, path: str) -> None:
         return self._json(200, EP.get_colab(who.name))
 
+    def _get_colab_pools(self, who: U.Ident, path: str) -> None:
+        return self._json(200, {"pools": CLP.list_pools_for_user(who, include_ledger=True)})
+
+    def _get_colab_pool(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        try:
+            pid = CLP.need_pool_member(unquote(m[1]), who)
+            pool = CLP.get_pool(pid, include_ledger=True, default_if_missing=CLP.is_owner(pid, who), for_viewer=who)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        if pool is None:
+            return self._json(403, {"error": CLP._DENIED_MSG})
+        return self._json(200, {"pool": pool})
+
+    def _get_colab_pool_ledger(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_LEDGER_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            since = float(qs["since"]) if qs.get("since") else None
+            until = float(qs["until"]) if qs.get("until") else None
+            limit = int(qs.get("limit") or "200")
+        except ValueError:
+            return self._json(400, {"error": "查询参数 since/until/limit 须为数字"})
+        try:
+            data = CLP.cu_ledger(unquote(m[1]), who=who, since=since, until=until, limit=limit)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, data)
+
     def _get_ephemeral_usage(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         raw_days = (qs.get("days") or "7").strip()
@@ -2373,6 +2468,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return self._json(200, EP.usage_summary(who, days=days))
         except EP.EphemeralError as x:
+            return self._json(x.code, {"error": x.msg})
+        except CLP.ColabPoolError as x:
             return self._json(x.code, {"error": x.msg})
 
     def _get_api_users(self, who: U.Ident, path: str) -> None:
@@ -2648,6 +2745,7 @@ class Handler(BaseHTTPRequestHandler):
                 (qs.get("job") or "").strip(),
                 root=(qs.get("root") or "").strip() or None,
                 lines=lines_n,
+                attempt_id=(qs.get("attempt_id") or "").strip() or None,
                 snap=snapshot(),
             )
         except QCTL.QueueError as x:
@@ -2849,14 +2947,14 @@ class Handler(BaseHTTPRequestHandler):
         if not path.endswith("/") and rest == "":
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
         if rest in ("", "index.html"):
-            entry = _proj_snap_entry(proj)
+            entry = _proj_snap_entry(proj, viewer=who)
             if entry is not None:                       # HTTP 服务模式复用 snapshot.json 字节渲染外链静态资源的轻量 HTML 壳并按逻辑键原地覆写缓存（#460/#524/#530）
                 _, packed, snap_title, _ = entry
                 title = snap_title or proj.cfg.get("title") or proj.id
                 me_json, me_sig = self._me_packed(who)
                 shell_sig = C.asset_sig()
                 hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
-                hver = (packed[2], title, me_sig, shell_sig)
+                hver = (packed[2], title, me_sig, shell_sig, CLP.viewer_pools_sig(who))
                 hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
                 if hpacked is None:
                     html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
@@ -2869,7 +2967,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._page(f.read_bytes(), who)
             return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
         if rest == "snapshot.json":
-            entry = _proj_snap_entry(proj)
+            entry = _proj_snap_entry(proj, viewer=who)
             if entry is None:
                 return self._send(503, "{}", "application/json")
             return self._send_packed(entry[1], "application/json", cache="private, no-cache")
@@ -3233,6 +3331,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         except EP.EphemeralError as x:
             return self._json(x.code, {"error": x.msg})
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
         except U.Denied as x:
             return self._json(x.code, {"error": x.msg, **x.extra})
         except PJ.Refused as x:
@@ -3559,6 +3659,47 @@ class Handler(BaseHTTPRequestHandler):
                     p.wake.set()
             self.board.overview.wake.set()
         return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
+
+    def _api_colab_pool_config(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_CONFIG_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        pool = CLP.update_pool_config(unquote(m[1]), body, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "pool": pool})
+
+    def _api_colab_pool_member_add(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_MEMBER_ADD_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        member = _str_field(body, "user") or _str_field(body, "member")
+        pool = CLP.add_member(unquote(m[1]), member, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "pool": pool})
+
+    def _api_colab_pool_member_remove(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_MEMBER_RM_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        member = _str_field(body, "user") or _str_field(body, "member")
+        pool = CLP.remove_member(unquote(m[1]), member, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "pool": pool})
+
+    def _api_colab_pool_drive(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_DRIVE_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        if "drive_summary" in body:
+            raw_sum = body["drive_summary"]
+            if not isinstance(raw_sum, dict):
+                return self._json(400, {"error": "drive_summary 须为 JSON 对象"})
+            summary = raw_sum
+        else:
+            summary = body
+        saved = CLP.save_drive_summary(unquote(m[1]), summary, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "drive_summary": saved})
 
     def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident) -> None:
         owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
@@ -4568,6 +4709,12 @@ PROJECT_CHECK_PATH = re.compile(r"/api/project/([^/]+)/check")                  
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
+COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 # 统一 Colab 池详情（#1169）：GET
+COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
+COLAB_POOL_CONFIG_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/config")   # Colab 池配置更新（#1169）：POST
+COLAB_POOL_MEMBER_ADD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/add")      # Colab 池加成员（#1169）：POST
+COLAB_POOL_MEMBER_RM_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/remove")    # Colab 池删成员（#1169）：POST
+COLAB_POOL_DRIVE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/drive")     # Colab 池 Drive 按人摘要上报（#1169/#1172）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
 
 
@@ -4672,6 +4819,8 @@ OWN_HANDLERS: dict[str, str] = {
     "ephemeral_stop": "_own_ephemeral_stop",
     "ephemeral_cleanup": "_own_ephemeral_cleanup",
     "queue": "_own_queue",
+    "colab_pool": "_own_colab_pool",
+    "colab_pool_owner": "_own_colab_pool_owner",
 }
 OWN = tuple(OWN_HANDLERS)
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False, handler=None: Route(m, re.compile(p), scope, admin, lan, own, ops, handler)   # noqa: E731
@@ -4702,6 +4851,13 @@ ROUTES = [
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self", handler="_api_ephemeral_colab"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
     _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup", handler="_api_ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
+    _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
+    _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
+    _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
+    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（#1169，仅池主）
+    _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
+    _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
+    _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_drive"),      # Colab 池 Drive 摘要上报（#1169/#1172，仅池成员）
     _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口

@@ -1214,11 +1214,46 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
     return queues_out
 
 
+def _call_colab_pool(fn, *args, **kwargs):
+    from . import colabpool as CLP
+    try:
+        return fn(*args, **kwargs)
+    except CLP.ColabPoolError as e:
+        raise QueueError(e.code, e.msg) from e
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+
+
+def _format_ls_queues(project: str, queues_out: list[dict]) -> dict:
+    lines_out = []
+    if not queues_out:
+        lines_out.append(f"项目 {project} 当前没有匹配的已登记队列")
+    else:
+        for q in queues_out:
+            tag = f" [{q['pool']}]" if q.get("backend") == "colab_pool" else (f" [pool:{q['pool']}]" if q.get("pool") else "")
+            c = q["counts"]
+            vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
+            lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / 完成 {c['done']} / 失败 {c['failed']}{vtxt}）")
+            if q.get("error"):
+                lines_out.append(f"  ! {q['error']}")
+            for r in q["rows"]:
+                at = f"@{r['host']}" if r.get("host") and (WP.is_shared_host(q["host"]) or q.get("backend") == "colab_pool") else ""
+                lines_out.append(f"  [{r['status']}{at}] {r['line']}")
+    return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
+
+
 def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, jobs: str | None = None,
               root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
-    """列出项目已登记队列及任务行状态（按共享域合并单条 SSH 读取）。"""
+    """列出项目已登记队列及任务行状态（按共享域合并单条 SSH 读取；支持 Colab 池 SQLite 队列 0 VM 列出）。"""
+    from . import colabpool as CLP
     if not project or not PJ.ID_RE.fullmatch(project):
         raise QueueError(400, "缺少或非法的项目 id")
+    if host and CLP.is_colab_pool_entry(host):
+        cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, host)
+        if jobs and cp_jobs and WP.norm_path(jobs.strip()) != WP.norm_path(cp_jobs.strip()):
+            raise QueueError(400, f"目标清单冲突：{host} 与 --jobs {jobs} 不一致")
+        cp_queues = _call_colab_pool(CLP.queue_ls, who, project, pool_id=cp_pool, jobs=jobs or cp_jobs, root=root)
+        return _format_ls_queues(project, cp_queues)
     if root is not None and jobs is not None:
         check_queue_path(root, jobs)
     elif root is not None:
@@ -1291,26 +1326,17 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
     queues_out = _read_queue_groups(who, project, found, snap, ssh_fn)
-    lines_out = []
-    if not queues_out:
-        lines_out.append(f"项目 {project} 当前没有匹配的已登记队列")
-    else:
-        for q in queues_out:
-            tag = f" [pool:{q['pool']}]" if q.get("pool") else ""
-            c = q["counts"]
-            vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
-            lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / 完成 {c['done']} / 失败 {c['failed']}{vtxt}）")
-            if q.get("error"):
-                lines_out.append(f"  ! {q['error']}")
-            for r in q["rows"]:
-                at = f"@{r['host']}" if r.get("host") and WP.is_shared_host(q["host"]) else ""
-                lines_out.append(f"  [{r['status']}{at}] {r['line']}")
-    return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
+    if not host:
+        queues_out.extend(_call_colab_pool(CLP.queue_ls, who, project, jobs=jobs, root=root))
+    return _format_ls_queues(project, queues_out)
 
 
 def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: list[str], *,
              root: str | None = None, before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """向已登记队列原子追加（或 --before 插前）任务行：语法/重名/成环全校验 + flock 原子替换 + 审计日志。"""
+    from . import colabpool as CLP
+    if host and CLP.is_colab_pool_entry(host):
+        return _call_colab_pool(CLP.queue_add, who, project, host, jobs, lines, before=before, snap=snap)
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -1380,6 +1406,12 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
             cascade_after: bool = False, dry_run: bool = False, force: bool = False,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """在清单锁内移除任务，可级联、预览或作废共享清单的失联认领。"""
+    from . import colabpool as CLP
+    if host and CLP.is_colab_pool_entry(host):
+        return _call_colab_pool(
+            CLP.queue_rm, who, project, host, jobs, job_names,
+            cascade_after=cascade_after, dry_run=dry_run, force=force,
+        )
     if not dry_run:
         try:
             LS.need("修改队列清单")
@@ -1465,8 +1497,6 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         LS.need("修改队列清单")
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
-    if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_retry", who=who, snap=snap)):
-        raise QueueError(400, why)
     has_names = bool(job_names)
     if all_failed and has_names:
         raise QueueError(400, "不能同时指定任务名与 --all-failed")
@@ -1479,6 +1509,15 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         if len(job_names) > MAX_BATCH_LINES:
             raise QueueError(400, f"单次最多重跑 {MAX_BATCH_LINES} 条任务")
         clean_names = list(dict.fromkeys(validate_job_name(n) for n in job_names))
+
+    from . import colabpool as CLP
+    if host and CLP.is_colab_pool_entry(host):
+        return _call_colab_pool(
+            CLP.queue_retry, who, project, host, jobs,
+            job_names=clean_names or None, all_failed=all_failed, force=force,
+        )
+    if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_retry", who=who, snap=snap)):
+        raise QueueError(400, why)
 
     snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
@@ -1807,6 +1846,16 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
       5. 再从源清单删掉原样的这几行；
       每一步写都按内容幂等（写入 same_ok、删除 expect），回包丢了原样再发一次、再按内容核，确定不了就报错带原行并记一条 move_unresolved，绝不静默丢任务或两边都跑；
       6. 记录看板审计日志。"""
+    from . import colabpool as CLP
+    from_cp = bool(from_host and CLP.is_colab_pool_entry(from_host))
+    to_cp = bool(to_host and CLP.is_colab_pool_entry(to_host))
+    if from_cp != to_cp:
+        raise QueueError(400, "不支持跨后端（文件队列与 Colab 池 SQLite 队列之间）移动任务，请在新目标重新添加并在原队列移除")
+    if from_cp and to_cp:
+        return _call_colab_pool(
+            CLP.queue_move, who, project, from_host, from_jobs, to_host, to_jobs, job_names,
+            before=before, snap=snapshot() if snap is None else snap,
+        )
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -1836,8 +1885,15 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
 
 
 def parse_queue_target(spec: str) -> tuple[str, str]:
-    """解析 <host|pool|pool:<id>>:<jobs> 目标写法（queue move 的 --from/--to 与 queue new 的 --env-from 共用）。"""
+    """解析 <host|pool|pool:<id>|colab:<owner>>:<jobs> 目标写法（queue move 的 --from/--to 与 queue new 的 --env-from 共用）。"""
     s = (spec or "").strip()
+    if s.startswith("colab:"):
+        parts = s.split(":", 2)
+        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+            return f"colab:{parts[1].strip()}", parts[2].strip()
+        if len(parts) == 2 and parts[1].strip():
+            raise ValueError(f"目标缺少清单文件名：{spec}（Colab 池应写为 colab:<账号名>:<清单文件名>，如 {spec}:jobs.txt）")
+        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>|colab:<账号名>>:<清单文件名>）")
     if s.startswith("pool:"):
         parts = s.split(":", 2)
         if len(parts) == 3 and parts[1] and parts[2]:
@@ -1861,6 +1917,9 @@ def parse_queue_target(spec: str) -> tuple[str, str]:
 def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | float, *,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """原子更新已登记清单头部 `# labmon: par=N`（走同一套死锁/并行窗口校验 + flock 原子替换 + 审计）。"""
+    from . import colabpool as CLP
+    if host and CLP.is_colab_pool_entry(host):
+        return _call_colab_pool(CLP.queue_par, who, project, host, jobs, par)
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -2162,6 +2221,9 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             sh, sj = parse_queue_target(raw)
         except ValueError as e:
             raise QueueError(400, str(e)) from e
+        from . import colabpool as CLP
+        if CLP.is_colab_pool_entry(sh):
+            raise QueueError(400, "不支持从 Colab 池原生队列复用 --env-from")
         if not CF.is_entry(sh) and (why := U.check_host_feature(sh, "queue", who=who, snap=snap)):
             raise QueueError(400, why)
         if who is not None and who.role != "admin":
@@ -2380,6 +2442,12 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
               ssh_fn: CF.SshRunner | None = None, worker_fn: _Worker | None = None) -> dict:
     """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
     from . import api as API
+    from . import colabpool as CLP
+    if host and isinstance(host, str) and CLP.is_colab_pool_entry(host.strip()):
+        return _call_colab_pool(
+            CLP.queue_new, who, project, host.strip(), jobs,
+            root=root, par=par, env_from=env_from, stop=stop, snap=snap,
+        )
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -2615,6 +2683,15 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
             raise QueueError(400, f"清单目录 root 无效：{root}")
         norm_r = WP.norm_path(r_raw)
 
+    from . import colabpool as CLP
+    if CLP.is_colab_pool_entry(hid):
+        # 统一经 split_colab_target 解析 colab:<owner>[:<jobs>]（P2-3）
+        cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, hid)
+        return _call_colab_pool(
+            CLP.queue_kill, who, project, cp_pool, job_name,
+            jobs=cp_jobs, root=norm_r, requeue=requeue,
+        )
+
     want_pool = CF.is_entry(hid)
     if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):
         raise QueueError(400, why)
@@ -2726,11 +2803,19 @@ JOB_LOG_MAX_BYTES = WOPS.JOB_LOG_MAX_BYTES  # 读取受限任务日志单次字�
 
 
 def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: str, *,
-                 root: str | None = None, lines: int = 200, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
+                 root: str | None = None, lines: int = 200, attempt_id: str | None = None,
+                 snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """读取已登记队列下指定任务的受限日志尾部（经 link.py 与 worker/ops.py 唯一实现，严守队列归属与日志目录围栏，#402/#725）。"""
     job_name = validate_job_name(job)
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
+    from . import colabpool as CLP
+    if host and isinstance(host, str) and CLP.is_colab_pool_entry(host.strip()):
+        cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, host.strip())
+        return _call_colab_pool(
+            CLP.queue_log, who, project, cp_pool, jobs or (cp_jobs or ""), job_name,
+            lines=lines, attempt_id=attempt_id,
+        )
     if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_log", who=who, snap=snap)):
         raise QueueError(400, why)
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)

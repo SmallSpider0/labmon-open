@@ -28,6 +28,7 @@ from functools import wraps
 import hashlib
 import json
 import math
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -90,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
 DB_NAME = "labmon.db"
@@ -137,9 +138,12 @@ def is_db_file(name: str) -> bool:
             or (".db." in name and name.endswith(".bak")))
 
 
+_MIGRATED_TS_RE = re.compile(r"\.migrated(?:\.\d+(?:\.\d+)?)?$")
+
+
 def is_migrated_file(name: str) -> bool:
-    """判断文件名是否为一次性历史 JSONL 迁移后保留的回退备份（*.migrated 或 *.migrated.<ts>）。"""
-    return name.endswith(MIGRATED_SUFFIX) or (MIGRATED_SUFFIX + ".") in name
+    """判断文件名是否为一次性历史 JSON/JSONL 迁移后保留的回退备份（精确后缀 *.migrated 或 *.migrated.<数字时间戳>）。"""
+    return bool(_MIGRATED_TS_RE.search(name))
 
 
 def is_legacy_file(root: Path, p: Path) -> bool:
@@ -440,6 +444,155 @@ _SCHEMA_STEPS = {
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_project_host_totals_proj ON project_host_totals(project)",
+    ),
+    5: (
+        """
+        CREATE TABLE IF NOT EXISTS colab_pools (
+            pool_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL DEFAULT '',
+            max_concurrent INTEGER NOT NULL DEFAULT 1,
+            gpu_order TEXT NOT NULL DEFAULT '[]',
+            high_mem INTEGER NOT NULL DEFAULT 0,
+            default_timeout_min INTEGER NOT NULL DEFAULT 360,
+            default_max_cu REAL,
+            idle_release_s INTEGER NOT NULL DEFAULT 300,
+            provider_state TEXT NOT NULL DEFAULT '{}',
+            members_ver INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS colab_pool_members (
+            pool_id TEXT NOT NULL REFERENCES colab_pools(pool_id) ON DELETE CASCADE,
+            user TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            added_at REAL NOT NULL DEFAULT 0,
+            added_by TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (pool_id, user)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_pool_members_user ON colab_pool_members(user)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_pool_members_user_lower ON colab_pool_members(LOWER(user))",
+        """
+        CREATE TABLE IF NOT EXISTS colab_queues (
+            queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pool_id TEXT NOT NULL REFERENCES colab_pools(pool_id) ON DELETE CASCADE,
+            project TEXT NOT NULL,
+            jobs_name TEXT NOT NULL,
+            root TEXT NOT NULL DEFAULT '',
+            par INTEGER NOT NULL DEFAULT 1,
+            stop_policy TEXT,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            UNIQUE (pool_id, project, jobs_name)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_queues_proj ON colab_queues(project)",
+        """
+        CREATE TABLE IF NOT EXISTS colab_jobs (
+            job_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            queue_id INTEGER NOT NULL REFERENCES colab_queues(queue_id) ON DELETE CASCADE,
+            pool_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            name TEXT NOT NULL,
+            line TEXT NOT NULL,
+            cmd TEXT NOT NULL DEFAULT '',
+            pos INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'queued',
+            requeue_on_stop INTEGER NOT NULL DEFAULT 0,
+            submitted_by TEXT NOT NULL DEFAULT '',
+            current_attempt_id TEXT,
+            last_host TEXT,
+            rc INTEGER,
+            start_ts REAL,
+            end_ts REAL,
+            est_min REAL,
+            gpu_n INTEGER,
+            hints_json TEXT NOT NULL DEFAULT '{}',
+            log_tail TEXT,
+            last_line TEXT,
+            log_mtime REAL,
+            artifact_dir TEXT,
+            created_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            UNIQUE (queue_id, name)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_jobs_pool_st ON colab_jobs(pool_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_jobs_proj ON colab_jobs(project, name)",
+        """
+        CREATE TABLE IF NOT EXISTS colab_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            job_id INTEGER REFERENCES colab_jobs(job_id) ON DELETE SET NULL,
+            pool_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            jobs_name TEXT NOT NULL DEFAULT '',
+            job_name TEXT NOT NULL,
+            host_id TEXT,
+            instance_id TEXT,
+            submitted_by TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'running',
+            rc INTEGER,
+            start_ts REAL NOT NULL,
+            end_ts REAL,
+            log_text TEXT,
+            last_line TEXT,
+            log_mtime REAL,
+            artifact_dir TEXT,
+            cu_est REAL,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_attempts_job ON colab_attempts(job_id, start_ts DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_attempts_proj_name ON colab_attempts(project, job_name, start_ts DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_attempts_pool_time ON colab_attempts(pool_id, start_ts, end_ts)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_attempts_job_active ON colab_attempts(job_id) WHERE job_id IS NOT NULL AND status IN ('running', 'stopping')",
+        """
+        CREATE TABLE IF NOT EXISTS colab_leases (
+            lease_id TEXT PRIMARY KEY,
+            pool_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            job_id INTEGER REFERENCES colab_jobs(job_id) ON DELETE SET NULL,
+            attempt_id TEXT,
+            host_id TEXT NOT NULL,
+            instance_id TEXT,
+            holder TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'active',
+            acquired_at REAL NOT NULL DEFAULT 0,
+            heartbeat_at REAL NOT NULL DEFAULT 0,
+            expires_at REAL,
+            released_at REAL,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_leases_pool_state ON colab_leases(pool_id, state)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_leases_proj_state ON colab_leases(project, state)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_leases_pool_time ON colab_leases(pool_id, acquired_at, released_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_leases_host_active ON colab_leases(host_id) WHERE state IN ('active', 'releasing')",
+        """
+        CREATE TABLE IF NOT EXISTS colab_cu_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pool_id TEXT NOT NULL,
+            t0 REAL NOT NULL,
+            t1 REAL NOT NULL,
+            kind TEXT NOT NULL,
+            user TEXT NOT NULL DEFAULT '',
+            project TEXT,
+            job_name TEXT,
+            attempt_id TEXT,
+            host_id TEXT,
+            cu REAL NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0,
+            rate_est REAL,
+            estimated INTEGER NOT NULL DEFAULT 1,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_pool_t ON colab_cu_ledger(pool_id, t1 DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_user_t ON colab_cu_ledger(pool_id, user, t1 DESC)",
     ),
 }
 
@@ -1736,6 +1889,56 @@ def write_transaction() -> Iterator[sqlite3.Connection]:
                 raise RuntimeError("事务内写入失败，必须回滚整笔事务")
         finally:
             conn.rollback_only = None
+
+
+@contextlib.contextmanager
+def colab_write_tx(action: str = "更新 Colab 池状态") -> Iterator[sqlite3.Connection]:
+    """主节点写入 Colab 池与原生队列表的唯一事务入口（持锁前后双复核 lease.need，确保 v5 表已建，#1169）。"""
+    from . import lease
+    lease.need(action)
+    with _write_tx(db_path()) as conn:
+        lease.need(action)
+        yield conn
+
+
+@contextlib.contextmanager
+def colab_read_conn() -> Iterator[sqlite3.Connection | None]:
+    """严格只读打开 Colab 池表连接（未建库或旧备机尚未升到 v5 时返回 None，绝不触发 schema 写入，#1169）。"""
+    path = db_path()
+    if not _readable_db(path):
+        yield None
+        return
+    with _read_conn(path) as conn:
+        if not _has_table(conn, "colab_pools"):
+            yield None
+            return
+        yield conn
+
+
+def colab_bump_gen(conn: sqlite3.Connection, *, kind: str = "queue") -> None:
+    """按变更类别递增 Colab 版本号：queue（队列/成员/租约）与 balance（余额/Drive）分开失效（#1169）。"""
+    if kind == "balance":
+        _bump_gen(conn, "colab_balance")
+    else:
+        _bump_gen(conn, "colab_pools")
+
+
+def colab_queue_sig() -> CacheSignature:
+    """Colab 池队列/成员/租约变更签名（供 JobWatch 与项目视图精确失效，不被余额同步惊群唤醒）。"""
+    path = db_path()
+    if not _readable_db(path):
+        return (0,)
+    with _read_conn(path) as conn:
+        return _get_gens(conn, ("colab_pools",))
+
+
+def colab_sig() -> CacheSignature:
+    """Colab 池全量版本签名（队列/成员/租约 + 余额/Drive，零写锁、备机旧库安全返回空签名，#1169）。"""
+    path = db_path()
+    if not _readable_db(path):
+        return (0, 0)
+    with _read_conn(path) as conn:
+        return _get_gens(conn, ("colab_pools", "colab_balance"))
 
 
 def _guard_write(func: _WriteFunc) -> _WriteFunc:

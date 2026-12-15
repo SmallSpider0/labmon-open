@@ -508,6 +508,7 @@ def wait_check(
     *,
     commit: bool = True,
     out_current: set[str] | None = None,
+    viewer: str | None = None,
 ) -> _Alerts:
     """读一次快照，返回新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。快照太旧（采集停了）也算一条告警。
     全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
@@ -518,6 +519,9 @@ def wait_check(
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
         return {"archived": gone}
     snap = load_json(out / "snapshot.json", None)
+    if snap is not None and viewer:
+        from . import colabpool as CLP
+        snap = CLP.filter_project_snapshot_for_viewer(snap, viewer)
     cycle_lanes, cycle_lids = _lane_cycle_alerts(snap)
     current = {
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
@@ -1315,6 +1319,34 @@ def board_deps_snapshot(
     )
     _overlay_ephemeral(jobs_out, eph_recs, live_worker, proj_filter, prog, homes, t=t, unk_ts=baseline_unk_ts)
     lanes_res = _overlay_worker_todo(jobs_out, live_worker, proj_filter, prog)
+    from . import colabpool as CLP
+    cp_jobs, cp_lanes = CLP.waits_deps_overlay(proj_filter, t=t)
+    for ck, cdep in cp_jobs.items():
+        cur = jobs_out.get(ck)
+        if cdep["st"] == "pending":
+            if cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), t, 5.0):
+                continue
+            jobs_out[ck] = cast(_Dependency, cdep)
+        else:
+            # 仅覆盖同一 Colab 池旧投影或明确相同非空 attempt_id 的 pending，严禁仅凭物理 host_id 相等覆盖新复用 worker 的活动状态（终审 P1-4）
+            c_home = cdep.get("home")
+            c_pool = c_home[1] if isinstance(c_home, tuple) and len(c_home) == 2 else None
+            c_aid = cdep.get("attempt_id")
+            cur_aid = cur.get("attempt_id") if cur is not None else None
+            same_exec = bool(
+                cur is not None
+                and not (c_aid and cur_aid and str(c_aid) != str(cur_aid))
+                and (
+                    cur.get("home") == c_home
+                    or (c_pool is not None and cur.get("host") == c_pool)
+                    or (bool(c_aid) and bool(cur_aid) and str(cur_aid) == str(c_aid))
+                )
+            )
+            cur_is_stale_pending = bool(cur is not None and cur["st"] == "pending" and same_exec)
+            if cur is None or cur_is_stale_pending or (cur["st"] != "pending" and (cdep.get("t1") or 0.0) >= (cur.get("t1") or 0.0)):
+                jobs_out[ck] = cast(_Dependency, cdep)
+    if cp_lanes:
+        lanes_res = list(lanes_res) + cp_lanes
     return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
 
@@ -1341,8 +1373,9 @@ class JobWatch:
     void_keys: set[str]
     stale: _Alerts
 
-    def __init__(self, cfg: DB.JsonRow, out: Path, names: list[str], overview: Path | None = None) -> None:
+    def __init__(self, cfg: DB.JsonRow, out: Path, names: list[str], overview: Path | None = None, *, viewer: str | None = None) -> None:
         self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, util.now()
+        self.viewer = viewer
         self.keys: list[_JobKey] = list(dict.fromkeys(job_key(n, self.pid) for n in names))
         self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
         self.attempts: dict[_JobKey, str] = {}
@@ -1372,10 +1405,25 @@ class JobWatch:
     def name(self, k: _JobKey) -> str:
         return k[1] if k[0] == self.pid else f"{k[0]}/{k[1]}"
 
+    def _merge_colab_pool_snap(self, p: str, snap: DB.JsonRow | None) -> DB.JsonRow | None:
+        from . import colabpool as CLP
+        viewer_pools = CLP.user_pool_ids(self.viewer) if self.viewer else None
+        filtered = CLP.filter_project_snapshot_for_viewer(snap, self.viewer) if (isinstance(snap, dict) and self.viewer) else snap
+        cp_lanes, cp_jobs, _ = CLP.waits_project_snapshot_overlay(p, viewer_pools=viewer_pools)
+        if not cp_lanes:
+            return filtered
+        base = dict(filtered) if isinstance(filtered, dict) else {"id": p, "hosts": [], "lanes": [], "jobs": []}
+        cp_lids = {ln["id"] for ln in cp_lanes}
+        base["lanes"] = [ln for ln in (base.get("lanes") or []) if ln.get("id") not in cp_lids] + cp_lanes
+        base["jobs"] = [j for j in (base.get("jobs") or []) if j.get("lane") not in cp_lids] + cp_jobs
+        if not base.get("generated"):
+            base["generated"] = util.now()
+        return base
+
     def _snap(self, p: str) -> tuple[DB.JsonRow | None, str | None]:
         """项目 p 的快照，或它不在看板上的那句。本项目取 wait 的 out；别的项目取看板上登记的输出目录（projects.out_dir）。"""
         if p == self.pid:
-            return load_json(self.out / "snapshot.json", None), None
+            return self._merge_colab_pool_snap(p, load_json(self.out / "snapshot.json", None)), None
         if p in PJ.archived():
             return None, f"项目 {p} 已归档"
         try:
@@ -1385,7 +1433,7 @@ class JobWatch:
         if not cfg:
             return None, f"看板上没有项目 {p}"
         out = PJ.out_dir(p)
-        snap = load_json(out / "snapshot.json", None)
+        snap = self._merge_colab_pool_snap(p, load_json(out / "snapshot.json", None))
         stale = collector_stale(cfg, snap, out)
         if stale:
             self.stale[f"collector_stale:{p}"] = f"等的任务所在的项目 {p}：{stale}"
@@ -1462,6 +1510,19 @@ class JobWatch:
                         self.attempts[k] = aid = bound
                         relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k]
             st = cur[k] = job_state(snap, k[1], relevant, attempt_id=aid, norm_ts=norm_fn)
+            # 指定旧 attempt_id 在任务重跑后从当前行移出时，直接读取 SQLite colab_attempts 历史终态（P1-16）
+            if aid and st["st"] in ("unknown", "missing"):
+                from . import colabpool as CLP
+                v_pools = CLP.user_pool_ids(self.viewer) if self.viewer else None
+                _, _, att_map = CLP.waits_project_snapshot_overlay(k[0], viewer_pools=v_pools, attempt_id=aid)
+                att_hit = att_map.get(aid)
+                if att_hit and att_hit.get("status") in ("done", "failed"):
+                    ast = str(att_hit["status"])
+                    rc_s = f"（rc={att_hit['rc']}）" if att_hit.get("rc") is not None else ""
+                    st = cur[k] = cast(JobState, {
+                        "st": ast,
+                        "text": f"历史尝试 {aid} 已{'完成' if ast == 'done' else '失败'}{rc_s}（{att_hit.get('host') or ''}）",
+                    })
             if st["st"] == "unknown":
                 self.streak.pop(k, None)
                 continue
@@ -1502,11 +1563,13 @@ _RIDS: dict[str, tuple[float, WaitResult]] = {}      # 请求号 → (回话的�
 _RID_LOCK = threading.Lock()
 
 
-def _sig(out: Path, w: JobWatch | None) -> tuple[tuple[int, int, int] | None, ...]:
-    """判告警要读的文件的修改时刻：项目快照、全局快照（wake、页面上的改动）、projects.json（归档）、被等的别的项目的快照。变了才再判。"""
+def _sig(out: Path, w: JobWatch | None) -> tuple[Any, ...]:
+    """判告警要读的文件的修改时刻与 Colab 池队列/成员版本（不含余额噪声，成员变化即时失效重判，P1-04/P2-08）。"""
+    from . import colabpool as CLP
     others = sorted({k[0] for k in w.keys if k[0] != w.pid}) if w else []
-    return tuple(file_sig(p) for p in [out / "snapshot.json", state_dir() / "snapshot.json", state_dir() / "projects.json"]
-                 + [PJ.out_dir(p) / "snapshot.json" for p in others if PJ.ID_RE.fullmatch(p)])
+    files = tuple(file_sig(p) for p in [out / "snapshot.json", state_dir() / "snapshot.json", state_dir() / "projects.json"]
+                  + [PJ.out_dir(p) / "snapshot.json" for p in others if PJ.ID_RE.fullmatch(p)])
+    return (*files, CLP.viewer_pools_sig(w.viewer if w else None))
 
 
 def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | None = None, hold: float = 0, extra: _Alerts | None = None,
@@ -1579,7 +1642,7 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
         registration = PJ.meta(pid)
     out = PJ.out_dir(pid)
     sf = state_file(out)
-    w = JobWatch(cfg, out, names, overview).restore(watch) if names else None
+    w = JobWatch(cfg, out, names, overview, viewer=who).restore(watch) if names else None
     plain_wid = None if names else wid
     mono_end = time.monotonic() + hold
     sig, last_mono, nap, mine, active = None, None, stop_ev if stop_ev is not None else threading.Event(), False, False
@@ -1606,7 +1669,7 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
                         active = True
                     raw_new = wait_check(
                         cfg, out, sf, overview, {**(w.stale if w else {}), **extra},
-                        commit=not defer_commit, out_current=cur_keys,
+                        commit=not defer_commit, out_current=cur_keys, viewer=who,
                     )
                 new = {k: m for k, m in raw_new.items() if k not in w.void_keys} if w else raw_new     # 等的任务的 void: 只在任务那段写
                 done = bool(st) and all(x["final"] for x in st.values())

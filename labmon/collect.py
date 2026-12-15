@@ -681,7 +681,7 @@ def _add_util(uh: dict, host: str | None, util: list[float | None] | None, t: fl
         _add_hourly(uh, host, sum(u) / len(u), t)
 
 
-def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None, *, t: float | None = None) -> dict:
+def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None, *, t: float | None = None, ephs: list[dict] | None = None) -> dict:
     """项目快照。probes：各主机的 (探针结果, 错误)；lan：lan.gather 给的内网状态，不在内网时远程主机这轮没探（沿用上次的数据，不计连不上）；
     glob_snap：工作台的全局快照（collect 读好的，不给就读一次）。
     步骤：主机（_hosts）→ 采样历史（_history）→ 队列到车道与任务（_lanes）→ 计划项（_groups）→ 主机级告警（_host_alerts）→ 暂时没实验（_no_work）。
@@ -702,7 +702,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows)
     _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
-    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap)
+    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap, ephs=ephs)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
     _prune_dead_reg_lanes(cfg, probes, sd, t)
@@ -908,7 +908,10 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
     released = (not online) and bool(p and p.get("released"))
     release_reason = cast(dict, p).get("release_reason") if released else None
     grace_until = p.get("grace_until") if (p and online) else None
-    hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
+    cp_id = h.get("colab_pool") or (p.get("colab_pool") if p else None)
+    hd = {"id": h["id"], "label": h["label"], "ephemeral": True,
+          **({"colab_pool": str(cp_id)} if cp_id else {}),
+          "ok": online,
           "released": released, "releasing": bool(p and p.get("releasing")), "release_reason": release_reason,
           "grace_until": grace_until,
           "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
@@ -992,6 +995,7 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
             "handover_until": h.get("handover_until"),
             "artifact_dir": h.get("artifact_dir"),
             "want_stop": bool(h.get("want_stop")),
+            **({"colab_pool": str(h["colab_pool"])} if h.get("colab_pool") else {}),
         })
     if bop:
         ov = FO.op_view(bop["kind"], admin=owner_admin, label_override=bop.get("label"))
@@ -1353,7 +1357,7 @@ def _history(cfg: dict, snap: dict, state: dict, hist: list[dict], hist_path: Pa
         snap.pop("history_step", None)
 
 
-def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None) -> tuple[dict, float]:
+def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None, *, ephs: list[dict] | None = None) -> tuple[dict, float]:
     """队列 → 车道与任务（每条队列一次 _lane），然后收拾状态（只为运行中的任务留进度采样、挂起记录留 3 天、见过分段的留 200 个）、
     全部完成的预计时刻、失败尝试。返回各计划项同类任务的 实际/估时（_groups 写进计划项）与收起的车道里最晚的一次活动（_no_work 用）。"""
     try:
@@ -1382,6 +1386,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _project_colab_pool_lanes(cfg, snap, work, t, ephs=ephs)
     _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
@@ -1395,23 +1400,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     for k in list(work["susp"]):                       # 挂起记录留到任务结束后记完账（3 天足够）
         if t - work["susp"][k]["t"] > 3 * 86400:
             del work["susp"][k]
-    busy = [ln for ln in snap["lanes"] if ln.get("unfinished")]
-    # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
-    prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
-    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
-    if not prep:
-        all_end = cast(float | None, snap["all_done_ts"])
-        dom = [ln.get("eta_reasons") for ln in busy if not ln.get("paused") and ln.get("eta_reasons") and (
-            all_end is None or (ln.get("eta_ts") is not None and (ln["eta_ts"] - t) >= 0.85 * max(0.0, all_end - t))
-        )]
-        proj_ers = merge_eta_reasons(dom)
-        if proj_ers:
-            snap["eta_reasons"] = proj_ers
-        if all_end is not None and any(not ln.get("paused") and ln.get("eta_hi") for ln in busy):
-            hi_cand = max((ln.get("eta_hi") or ln["eta_ts"] for ln in busy if not ln.get("paused") and ln.get("eta_ts") is not None), default=None)
-            proj_hi = clean_eta_hi(hi_cand, all_end)
-            if proj_hi is not None:
-                snap["eta_hi"] = proj_hi
+    _recompute_all_done_ts(snap, t)
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
@@ -1419,6 +1408,43 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
         keep_cls = sorted(work["prog_hist"], key=lambda c: max((r.get("t", 0) for r in work["prog_hist"][c] or ()), default=0))[-200:]
         state["prog_hist"] = {c: work["prog_hist"][c] for c in keep_cls}
     return work["ratios"], quiet
+
+
+def _project_colab_pool_lanes(cfg: dict, snap: dict, work: dict, t: float, *, ephs: list[dict] | None = None) -> None:
+    """将项目主人当前有权访问的 Colab 池原生 SQLite 队列投影为统一项目车道与任务，
+    并按 (host_id, job_name, attempt_id) 精准抑制物化单任务重复展示，保留同机空转租约与其他正常车道（#1169/P2-02）。"""
+    from . import colabpool as CLP
+    from . import users as U
+
+    pid = str(cfg.get("id") or "")
+    if not pid:
+        return
+    owner = U.owner_of(pid)
+    # 复用单次采集的 ephs 或只读缓存，绝不二次调 EP.project_hosts() 推进状态（P2-09）
+    eph_recs = list(ephs) if ephs is not None else [r for r in EP._load_all_cached() if r.get("project") == pid]
+    pool_hosts, cp_lanes, cp_jobs, mat_targets = CLP.project_lanes_and_jobs(
+        pid,
+        owner=owner,
+        groups=list(cfg.get("groups") or []),
+        auto_groups=bool(cfg.get("auto_groups")),
+        eph_recs=eph_recs,
+        t=t,
+    )
+    if mat_targets:
+        CLP.strip_materialized_lanes(snap, mat_targets, eph_recs=eph_recs, running_keys=work["running"])
+    if not cp_lanes:
+        return
+    existing_hids = {h["id"] for h in snap["hosts"]}
+    for ph in pool_hosts:
+        if ph["id"] not in existing_hids:
+            snap["hosts"].append(ph)
+            existing_hids.add(ph["id"])
+        work["hcfg"].setdefault(ph["id"], ph)
+    snap["lanes"].extend(cp_lanes)
+    snap["jobs"].extend(cp_jobs)
+    for j in cp_jobs:
+        if j["status"] == "running":
+            work["running"].add(f"{j['lane']}/{j['id']}")
 
 
 def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dict | None = None) -> None:
@@ -1703,6 +1729,64 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
                                 else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
 
 
+def summarize_lane_jobs(
+    lane: dict[str, Any],
+    jobs: Sequence[Mapping[str, Any]],
+    *,
+    ngpu_by_idx: Sequence[int | None] | None = None,
+    plans: Mapping[str, Any] | None = None,
+) -> int:
+    """按车道内当前任务列表重算车道聚合计数与 ETA 字段（唯一实现，供 _lane 与 strip_materialized_lanes 共用，R4 P2-1）。"""
+    unfinished = sum(j.get("status") in ("running", "queued") for j in jobs)
+    running_n = sum(j.get("status") == "running" for j in jobs)
+    if ngpu_by_idx is not None:
+        pl_map = plans or {}
+        # 未完成里不用卡的（#73、#312）：占位任务（hold）、清单行声明不用卡（ngpu == 0，复用 worker.queue.hints），
+        # 或 worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的）。
+        # 其余（清单未声明不用卡且推演里没有的：排不上、不归 worker 管、worker 不在）照旧当要卡；gpu_idle 只数要卡的
+        no_gpu = sum(
+            j.get("status") in ("running", "queued") and (
+                bool(j.get("hold")) or ng == 0 or (pl_map.get(str(j.get("id") or "")) or {}).get("gpus") == []
+            )
+            for j, ng in zip(jobs, ngpu_by_idx)
+        )
+    else:
+        no_gpu = sum(
+            j.get("status") in ("running", "queued") and (
+                bool(j.get("hold")) or j.get("gpu_n") == 0 or j.get("gpus") == []
+            )
+            for j in jobs
+        )
+    ends = [j.get("eta_ts") for j in jobs if j.get("status") in ("running", "queued")]
+    lane["holding"] = any((bool(j.get("hold")) or j.get("suspended")) and j.get("status") == "running" for j in jobs)
+    lane["has_hold"] = any(bool(j.get("hold")) and j.get("status") in ("running", "queued") for j in jobs)
+    lane["overrun"] = any(j.get("overrun_min") for j in jobs)     # 当前任务已超估时：本车道完成时间偏早
+    # 临时主机还在准备（provisioning/staging/grace，#576）：这条车道的完成时刻未知，项目级“全部完成”也跟着未知
+    lane["prep"] = any(j.get("status") == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
+    lane.update(
+        total=len(jobs),
+        done=sum(j.get("status") == "done" for j in jobs),
+        failed=sum(j.get("status") == "failed" for j in jobs),
+        unfinished=unfinished,
+        no_gpu=no_gpu,
+        eta_ts=max(cast(list[float], ends)) if unfinished and None not in ends and not lane.get("paused") else None,   # 有推演不出的（stuck）就不写
+    )
+    if "running_n" in lane:
+        lane["running_n"] = running_n
+    if "running" in lane and isinstance(lane["running"], int):
+        lane["running"] = running_n
+    if "queued" in lane and isinstance(lane["queued"], int):
+        lane["queued"] = sum(j.get("status") == "queued" for j in jobs)
+    if lane.get("paused") or not unfinished:
+        lane.pop("eta_reasons", None)
+    eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
+    if eh is not None:
+        lane["eta_hi"] = eh
+    else:
+        lane.pop("eta_hi", None)
+    return unfinished
+
+
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
     """一条队列：按它的类型解析成车道与任务（QUEUE_PARSERS），各任务的归组与时间（_job_times），车道的汇总（总数、完成、未完成、预计完成）；
     已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定或外租到期截止挡住不会再放（host_cut）、归还后还有任务没跑完的告警。"""
@@ -1769,29 +1853,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
-    unfinished = sum(j["status"] in ("running", "queued") for j in jobs)
-    # 未完成里不用卡的（#73、#312）：占位任务（hold）、清单行声明不用卡（ngpu == 0，复用 worker.queue.hints），
-    # 或 worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的）。
-    # 其余（清单未声明不用卡且推演里没有的：排不上、不归 worker 管、worker 不在）照旧当要卡；gpu_idle 只数要卡的
-    no_gpu = sum(j["status"] in ("running", "queued") and (
-        j["hold"] or ng == 0 or (plans.get(j["id"]) or {}).get("gpus") == []
-    ) for j, ng in zip(jobs, ngpu_by_idx))
-    ends = [j.get("eta_ts") for j in jobs if j["status"] in ("running", "queued")]
-    lane["holding"] = any((j["hold"] or j.get("suspended")) and j["status"] == "running" for j in jobs)
-    lane["has_hold"] = any(j["hold"] and j["status"] in ("running", "queued") for j in jobs)
-    lane["overrun"] = any(j.get("overrun_min") for j in jobs)     # 当前任务已超估时：本车道完成时间偏早
-    # 临时主机还在准备（provisioning/staging/grace，#576）：这条车道的完成时刻未知，项目级“全部完成”也跟着未知
-    lane["prep"] = any(j["status"] == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
-    lane.update(total=len(jobs), done=sum(j["status"] == "done" for j in jobs),
-                failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
-                eta_ts=max(cast(list[float], ends)) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
-    if lane.get("paused") or not unfinished:
-        lane.pop("eta_reasons", None)
-    eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
-    if eh is not None:
-        lane["eta_hi"] = eh
-    else:
-        lane.pop("eta_hi", None)
+    unfinished = summarize_lane_jobs(lane, jobs, ngpu_by_idx=ngpu_by_idx, plans=plans)
     snap["lanes"].append(lane)
     if returned:
         if unfinished:
@@ -2369,30 +2431,64 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
             j["after"] = pl["after"]          # 等到谁跑完才轮到它（[[项目, 任务]]），时间线在空档上写
         pt1, end = pl["t1"], j["eta_ts"]
 
-def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
-    """计划项：配置的在前，自动归组的按首次出现排在后面（颜色记在状态里不随顺序变）；各项的状态、任务计数、实际/估时、预计完成。"""
+def _recompute_all_done_ts(snap: dict, t: float) -> None:
+    """按当前车道重算项目级 all_done_ts / eta_reasons / eta_hi（唯一实现，供 _lanes 与查看者视图重算共用）。"""
+    busy = [ln for ln in (snap.get("lanes") or ()) if isinstance(ln, dict) and ln.get("unfinished")]
+    # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
+    prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
+    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
+    snap.pop("eta_reasons", None)
+    snap.pop("eta_hi", None)
+    if not prep:
+        all_end = cast(float | None, snap["all_done_ts"])
+        dom = [ln.get("eta_reasons") for ln in busy if not ln.get("paused") and ln.get("eta_reasons") and (
+            all_end is None or (ln.get("eta_ts") is not None and (ln["eta_ts"] - t) >= 0.85 * max(0.0, all_end - t))
+        )]
+        proj_ers = merge_eta_reasons(dom)
+        if proj_ers:
+            snap["eta_reasons"] = proj_ers
+        if all_end is not None and any(not ln.get("paused") and ln.get("eta_hi") for ln in busy):
+            hi_cand = max((ln.get("eta_hi") or ln["eta_ts"] for ln in busy if not ln.get("paused") and ln.get("eta_ts") is not None), default=None)
+            proj_hi = clean_eta_hi(hi_cand, all_end)
+            if proj_hi is not None:
+                snap["eta_hi"] = proj_hi
+
+
+def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: dict[str, dict] | None = None) -> None:
+    """计划项（唯一实现，供 collect.build 与查看者视图重算共用）：配置的在前，自动归组的按首次出现排在后面（颜色记在状态里不随顺序变）；各项的状态、任务计数、实际/估时、预计完成。"""
     groups = cfg["groups"]
     ids = {g["id"] for g in groups}
     colors = state.setdefault("auto_group_colors", {})
-    fixed = {g["color"] for g in groups}
+    fixed = {g["color"] for g in groups if g.get("color")}
     auto_groups = []
     for j in snap["jobs"]:
-        gid = j["group"]
+        gid = j.get("group")
         if gid and gid not in ids:
             ids.add(gid)
-            auto_groups.append({"id": gid, "label": gid + "*", "color": pick_color(colors, gid, fixed), "auto": True})
+            prev_a = (prev_groups or {}).get(gid) or {}
+            auto_groups.append({
+                "id": gid,
+                "label": prev_a.get("label") or (gid + "*"),
+                "color": prev_a.get("color") or pick_color(colors, gid, fixed),
+                "auto": True,
+            })
     all_groups = groups + auto_groups
     pcol = snap.get("project_color")
     for g in all_groups:
-        js = [j for j in snap["jobs"] if j["group"] == g["id"]]
-        st = {s: sum(j["status"] == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
+        gid = g["id"]
+        prev_g = (prev_groups or {}).get(gid) or {}
+        js = [j for j in snap["jobs"] if j.get("group") == gid]
+        st = {s: sum(j.get("status") == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
         marked = False
         dw = g.get("done_when")
-        if dw:
+        if isinstance(dw, dict) and dw.get("file") and dw.get("pattern") and dw.get("src"):
             try:
                 marked = re.search(dw["pattern"], Path(dw["file"]).read_text(encoding="utf-8"), re.M) is not None
             except OSError:
                 pass
+        elif prev_g.get("done_when") and prev_g.get("status") == "完成":
+            marked = True
+        has_dw = bool(dw or prev_g.get("done_when"))
         if marked and not (st["running"] or st["queued"] or st["unknown"]):   # 队列里还有任务或结果未确认时不误报完成
             status = "完成"
         elif st["running"]:
@@ -2400,15 +2496,20 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
         elif st["queued"]:
             status = "排队中"
         elif js:
-            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if dw else "完成")
+            status = "有失败" if st["failed"] else "结果待确认" if st["unknown"] else ("跑完待汇总" if has_dw else "完成")
         else:
             status = "未排队"
-        unfinished = [j for j in js if j["status"] in ("running", "queued")]
+        unfinished = [j for j in js if j.get("status") in ("running", "queued")]
         ends = [j.get("eta_ts") for j in unfinished]
         gcol, _ = effective_group_color(g, len(all_groups), pcol)
-        snap["groups"].append({"id": g["id"], "label": g["label"], "color": gcol, "status": status, "auto": g.get("auto", False),
-                               "done_when": {"file": Path(dw["src"]).name, "pattern": dw["pattern"]} if dw else None,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
-                               "total": len(js), **st, "ratios": sorted(ratios.get(g["id"], {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
+        dw_view = (
+            {"file": Path(dw["src"]).name, "pattern": dw["pattern"]}
+            if (isinstance(dw, dict) and dw.get("src"))
+            else (dw if isinstance(dw, dict) else prev_g.get("done_when"))
+        )
+        snap["groups"].append({"id": gid, "label": g.get("label") or prev_g.get("label") or gid, "color": gcol, "status": status, "auto": g.get("auto", False),
+                               "done_when": dw_view,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
+                               "total": len(js), **st, "ratios": sorted(ratios.get(gid, {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
                                "eta_ts": max(ends) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
 
 
@@ -2448,7 +2549,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
                 ram_fits.setdefault((by, cls), []).append((r, rf, where, h_label))
 
     for hd in snap["hosts"]:
-        if not hd["ok"]:
+        if not hd["ok"] or hd.get("pool"):
             continue
         hcaps = caps_of_entry(hd)
         tight_idle = supports(hcaps, "gpu_idle_tight")[0]
@@ -3089,7 +3190,10 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
-    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(caps_of_entry(h).source == "ephemeral" and h.get("ok") for h in snap["hosts"]) else None
+    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(
+        (caps_of_entry(h).source == "ephemeral" and h.get("ok")) or h.get("colab_pool")
+        for h in snap["hosts"]
+    ) else None
     if cb and (cb["short"] or cb["low"]):
         kinds = [k for k in ("short", "low") if cb[k]]
         # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
@@ -3124,6 +3228,65 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> 
             snap["alerts"].append(alert(f"no_work:{round(since)}", "agent",
                                         f"项目从 {fmt_time(since)} 起没有活了：各车道跑空，也没有在等的任务。要接着跑就把下一批追加到各台的长期清单"
                                         f"（先 labmon worker fit <主机> <目录> <清单> --list --project {cfg['id']} 看能开几条车道）；确实做完了不用管"))
+
+
+def recompute_view_derived_state(snap: dict, cfg: dict | None, t: float) -> None:
+    """在查看者视图裁剪或无主项目补建 Colab 池车道/任务后，直接复用 _groups / _recompute_all_done_ts / _no_work 唯一实现同步重算派生状态（R1 P2-1 / R3 P1-2）。"""
+    pid = str((cfg or {}).get("id") or snap.get("id") or snap.get("project") or "")
+
+    # 1. 直接复用 _groups 唯一实现重算计划项
+    if "groups" in snap or (cfg and cfg.get("groups")):
+        prev_list = [g for g in (snap.get("groups") or ()) if isinstance(g, dict) and g.get("id")]
+        prev_by_id = {str(g["id"]): g for g in prev_list}
+        base_groups: list[dict] = []
+        seen_ids: set[str] = set()
+        for cg in (cfg or {}).get("groups") or ():
+            gid = str(cg["id"])
+            seen_ids.add(gid)
+            base_groups.append(cg)
+        for pg in prev_list:
+            if not pg.get("auto") and str(pg["id"]) not in seen_ids:
+                seen_ids.add(str(pg["id"]))
+                base_groups.append(pg)
+        view_state = {
+            "auto_group_colors": {
+                gid: str(pg["color"]) for gid, pg in prev_by_id.items() if pg.get("auto") and pg.get("color")
+            }
+        }
+        view_ratios = {
+            gid: {str(r.get("cls", i)): r for i, r in enumerate(pg.get("ratios") or ()) if isinstance(r, dict)}
+            for gid, pg in prev_by_id.items()
+            if pg.get("ratios")
+        }
+        snap["groups"] = []
+        _groups({"id": pid, "groups": base_groups}, snap, view_state, view_ratios, prev_groups=prev_by_id)
+
+    # 2. 直接复用 _recompute_all_done_ts 唯一实现重算 all_done_ts
+    if "all_done_ts" in snap:
+        _recompute_all_done_ts(snap, t)
+
+    # 3. 直接复用 _no_work 唯一实现重算 no_work_since 与跑空告警
+    if "no_work_since" in snap or "alerts" in snap:
+        vis_hids = {str(h.get("id") or "") for h in (snap.get("hosts") or ()) if isinstance(h, dict)}
+        glob_raw = snapshot()
+        vis_glob = {
+            "hosts": [
+                e for e in ((glob_raw or {}).get("hosts") or ())
+                if isinstance(e, dict) and str(e.get("id") or "") in vis_hids
+            ]
+        }
+        had_alerts = isinstance(snap.get("alerts"), list)
+        orig_alerts = list(snap["alerts"]) if had_alerts else []
+        had_nw_alert = any(isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:") for a in orig_alerts)
+        prev_nw = snap.get("no_work_since")
+        quiet = float(prev_nw) if (had_nw_alert and isinstance(prev_nw, (int, float))) else 0.0
+        snap["alerts"] = [
+            a for a in orig_alerts
+            if not (isinstance(a, dict) and str(a.get("key") or "").startswith("no_work:"))
+        ]
+        _no_work({"id": pid}, snap, vis_glob, quiet, t)
+        if not had_alerts:
+            snap.pop("alerts", None)
 
 
 def dir_name(name: str) -> str:
@@ -4418,8 +4581,13 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                 })
                 ehs.append(eph_cfg)
             else:
-                ehs.append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
-                            "mounts": [], "checks": [], "shared": [], "worker_home": ""})
+                push_h: dict[str, Any] = {
+                    "id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
+                    "mounts": [], "checks": [], "shared": [], "worker_home": "",
+                }
+                if rec.get("colab_pool"):
+                    push_h["colab_pool"] = rec["colab_pool"]
+                ehs.append(push_h)
                 eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
                             "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
                             "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
@@ -4437,7 +4605,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
     probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if caps_by_id[h["id"]].link == "push"})
-    snap = build(cfg, probes, out_dir, lan, glob_snap)
+    snap = build(cfg, probes, out_dir, lan, glob_snap, ephs=ephs)
     if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留出站 Agent 与推模式临时主机的新鲜告警（#213、#402、#715）
         remote_ids = {hid for hid, c in caps_by_id.items() if c.link in ("agent", "push")}
         ssh_ids = {hid for hid, c in caps_by_id.items() if c.link == "ssh"}

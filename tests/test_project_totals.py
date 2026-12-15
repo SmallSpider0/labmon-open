@@ -521,7 +521,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
             self.assertEqual(DB.project_usage_totals_by_host(projects=["p1"]), {})
         DB._ensure_db(dbp)
         with closing(sqlite3.connect(dbp)) as conn:
-            self.assertEqual(conn.execute("SELECT val FROM store_meta WHERE key='schema_version'").fetchone(), ("4",))
+            self.assertEqual(conn.execute("SELECT val FROM store_meta WHERE key='schema_version'").fetchone(), (str(DB.SCHEMA_VERSION),))
             pt_cols = [r[1] for r in conn.execute("PRAGMA table_info(project_totals)").fetchall()]
             self.assertNotIn("host", pt_cols, "旧表 project_totals 必须保持原结构不变")
             hrows = {(h, g): (gh, ch, j) for h, g, gh, ch, j in conn.execute(

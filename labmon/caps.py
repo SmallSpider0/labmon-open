@@ -24,7 +24,7 @@ DISK_SCANS = ("shared", "work", "none")
 LIFETIMES = ("owned", "leased", "ttl")
 BILLINGS = ("none", "hourly")
 PLATFORM_OPS = ("scm", "remind", "none")
-TENANCIES = ("public", "personal", "owner_shared", "member_auto", "borrowed", "ephemeral")
+TENANCIES = ("public", "personal", "owner_shared", "member_auto", "borrowed", "ephemeral", "colab_pool")
 KEEPALIVES = ("own", "none")
 
 MAX_HOST_TAGS = 4
@@ -102,6 +102,7 @@ class _HostTraits(_HostId, total=False):
     mps_vram_gb: float | None
     allow_shared_gpu: bool
     ephemeral: bool
+    colab_pool: str | None
     mode: str
     project: str
     instance_id: str | None
@@ -216,7 +217,7 @@ class HostCaps:
     deadline: bool              # 是否有自动/约定截止准入期限
     billing: str                # "none" | "hourly"
     platform_ops: str           # "scm" | "remind" | "none"
-    tenancy: str                # "public" | "personal" | "owner_shared" | "member_auto" | "borrowed" | "ephemeral"
+    tenancy: str                # "public" | "personal" | "owner_shared" | "member_auto" | "borrowed" | "ephemeral" | "colab_pool"
     keepalive: str              # "own" | "none"
     pool: str | None            # 所属共有算力池 id，不属于任何池为 None
 
@@ -326,7 +327,14 @@ def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dic
     if h is None:
         h = HostConfig(id="")
     hid = str(h.get("id") or h.get("host_id") or "")
-    if h.get("ephemeral"):
+    raw_cp = h.get("colab_pool")
+    cp_id = raw_cp.strip() if isinstance(raw_cp, str) and raw_cp.strip() else None
+    is_virtual_cp = bool(
+        cp_id
+        or str(h.get("type") or "") == "colab_pool"
+        or (hid.startswith("colab:") and len(hid) > 6)
+    )
+    if h.get("ephemeral") or is_virtual_cp:
         is_eph_agent = is_ephemeral_agent(h)
         return HostCaps(
             source="ephemeral",
@@ -340,7 +348,7 @@ def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dic
             deadline=True,
             billing="hourly",
             platform_ops="none",
-            tenancy="ephemeral",
+            tenancy="colab_pool" if is_virtual_cp else "ephemeral",
             keepalive="none",
             pool=None,
         )
@@ -610,6 +618,12 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
             "text": "个人·共享",
             "tip": "机主共享给指定成员的个人主机，机主任务优先，非机主受目录围栏约束",
         })
+    elif caps.tenancy == "colab_pool":
+        tags.append({
+            "k": "tenancy",
+            "text": "Colab 池",
+            "tip": "私人付费 Colab 池实例，仅池成员可见与使用，不计入组内公平份额与公开用量",
+        })
     elif caps.tenancy == "ephemeral":
         tags.append({
             "k": "tenancy",
@@ -825,7 +839,7 @@ def _check_deadline_admit(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
 
 
 def _check_fair_share(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
-    if caps.runner != "worker" or caps.tenancy == "ephemeral":
+    if caps.runner != "worker" or caps.tenancy in ("ephemeral", "colab_pool"):
         return False, "临时实例为个人付费算力，不计入组内公平份额"
     if caps.home[0] != "shared":
         return False, "本机盘主机不共享集群用量历史，仅在本机内做公平份额调度"
@@ -907,6 +921,8 @@ def _check_worker_ctrl(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, s
 
 
 def _check_fleet_usage(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
+    if caps.tenancy == "colab_pool":
+        return False, "Colab 池为私人付费算力，不进入组内公开使用记录（用量与按人拆账独立记在 Colab 池账本）"
     if caps.runner != "worker" or caps.tenancy == "ephemeral":
         return False, "临时实例为个人付费算力，不进入组内使用记录（用量按规格单独记在「我的 Colab」）"
     if caps.tenancy == "personal":
@@ -1141,6 +1157,7 @@ CAP_PROFILE_SHORT: dict[str, str] = {
     "pool_member": "算力池成员",
     "colab_ephemeral": "Colab 临时机",
     "colab_agent": "Colab(Agent)",
+    "colab_pool": "Colab 池实例",
 }
 
 
@@ -1395,5 +1412,26 @@ CAP_PROFILES: dict[str, CapProfile] = {
             "ttl_end": 1700086400.0,
         },
         runtime_status={"info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100-SXM4-40GB"}]}},
+    ),
+    "colab_pool": CapProfile(
+        name="colab_pool",
+        label="Colab 池托管临时 Agent 实例",
+        cfg={
+            "id": "colab-pool-a100-1",
+            "label": "Colab 池 A100",
+            "ephemeral": True,
+            "colab_pool": "colab:alice",
+            "transport": "agent",
+            "mode": "agent",
+            "project": "proj-a",
+            "worker_home": "/tmp/labmon/colab-pool-a100-1/labmon",
+            "data_root": "/tmp/labmon/colab-pool-a100-1",
+            "accel": "A100",
+            "spec": "A100",
+            "cu_rate": 11.77,
+            "started_at": 1700000000.0,
+            "ttl_end": 1700086400.0,
+        },
+        runtime_status={"info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CP", "name": "NVIDIA A100-SXM4-40GB"}]}},
     ),
 }

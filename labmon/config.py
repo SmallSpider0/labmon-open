@@ -1947,9 +1947,11 @@ def pools(data: dict | None = None) -> dict[str, dict]:
 
 
 def is_entry(hid: object) -> bool:
-    """命令行与接口里写的 host 是不是共享清单入口而不是某一台主机（唯一实现，#671 B4）：算力池 pool、pool:<id>（写错的 pool:… 也算，由 resolve_pool 报错）
-    或域 domain。路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按主机鉴权，池按成员（resolve_pool），域按项目（pool.domain_home 定在哪块盘）。"""
-    return isinstance(hid, str) and (is_shared_host(hid) or hid.startswith(POOL_PREFIX))
+    """命令行与接口里写的 host 是不是共享清单入口而不是某一台主机（唯一实现，#671 B4、#1169）：
+    算力池 pool、pool:<id>（写错的 pool:… 也算，由 resolve_pool 报错）、域 domain、或 Colab 池 colab:<owner>。
+    路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按物理主机鉴权，共有池按成员（resolve_pool），
+    Colab 池按池成员（colabpool.need_pool_member），域按项目（pool.domain_home 定在哪块盘）。"""
+    return isinstance(hid, str) and (is_shared_host(hid) or hid.startswith(POOL_PREFIX) or hid.startswith("colab:"))
 
 
 def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who: Actor | None = None) -> dict | None:

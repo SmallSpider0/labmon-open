@@ -460,7 +460,7 @@ if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
         cv = EP.colab_view("alice")
         self.assertIsNotNone(cv, "仅保存 Drive 额度时服务端 colab_view 不得返回 None")
         self.assertEqual(cv["drive"]["used_gb"], 45.5)
-        self.assertEqual(EP.colab_sig("alice")[0], "file")
+        self.assertEqual(EP.colab_sig("alice")[0], "pool")
 
         viewed, me_obj = self._colab_view(S.overview())
         self.assertIsNotNone(viewed.get("my_colab"), "users.view 必须为仅含 Drive 额度的本人注入 my_colab")

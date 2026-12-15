@@ -1747,6 +1747,7 @@ def overview_profiles() -> dict:
             }
             entry = {
                 "id": hid, "label": raw_cfg.get("label") or hid, "ephemeral": True,
+                **({"colab_pool": raw_cfg["colab_pool"]} if raw_cfg.get("colab_pool") else {}),
                 **({"transport": "agent", "mode": "agent"} if is_eph_agent else {}),
                 "project": raw_cfg.get("project") or "proj-a", "instance_id": f"inst-{hid}",
                 "started_at": NOW - 3600, "ttl_end": NOW + 23 * 3600,

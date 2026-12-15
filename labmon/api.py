@@ -785,6 +785,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
     rm_home: str | None = None          # 经哪个 worker_home 代办（rm 已归还主机与池入口的登记、域的 add 与 rm）
     non_owner_personal = False
     try:
+        from . import colabpool as CLP
+        if CLP.is_colab_pool_entry(hid):
+            return usage(f"Colab 池 {hid} 使用原生队列管理，无需 worker {sub}；请直接执行 labmon queue new/add/ls {hid} <清单> --project <项目>")
         if hid == DOMAIN:
             if sub not in ("add", "rm"):
                 return usage(f"域 {DOMAIN} 只支持 worker add / rm（清单状态看 labmon queue ls {DOMAIN} --project <项目>）")
@@ -963,6 +966,9 @@ def home_text(hid: str, may: _May | None = None, *, who: U.Ident | None = None) 
 
 def project_init(hid: str, name: str | None, *, who: U.Ident | None = None) -> dict:
     """labmon project init：按共享盘或独立主机目录规范建目录，列出可共用的环境、数据集与权重。"""
+    from . import colabpool as CLP
+    if CLP.is_colab_pool_entry(hid):
+        return {"rc": 2, "out": "", "err": f"[labmon] Colab 池 {hid} 无需 project init，请直接执行 labmon queue new {hid} <清单> --project <项目>\n"}
     if not is_entry(hid) and (why := U.check_host_feature(hid, "queue", who=who)):
         return {"rc": 2, "out": "", "err": f"[labmon] {why}\n"}
     try:
@@ -1306,6 +1312,9 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     if not snap:
         o.p(f"[labmon] 项目 {pid} 的第一次采集还没完成，过一两分钟再看")
         return o.done(0, data=None)
+    if viewer:
+        from . import colabpool as CLP
+        snap = CLP.filter_project_snapshot_for_viewer(snap, viewer)
     age = now - (snap.get("generated") or now)
     stale = (snap.get("thresholds") or {}).get("stale_s")
     head = f"[labmon] {snap.get('title') or pid}（{pid}）快照 {fmt_time(snap.get('generated') or now)}（{fmt_dur(age)}前）"
