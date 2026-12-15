@@ -1296,9 +1296,23 @@ function poolHistNiceMax(v, minTop = 1) {
   const step = norm <= 1.2 ? 1.2 : norm <= 1.5 ? 1.5 : norm <= 2 ? 2 : norm <= 3 ? 3 : norm <= 5 ? 5 : norm <= 8 ? 8 : 10;
   return Math.ceil(step * mag);
 }
+function poolHistCovText(covered, total, range) {
+  const stepTxt = range === "7d" ? "每小时记录" : "每 10 分钟记录";
+  const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
+  if (!n) return "暂缺历史记录";
+  if (cov >= n) return stepTxt;
+  if (cov <= 0) return `${stepTxt} · 暂缺数据`;
+  const miss = n - cov;
+  const pctV = Math.floor(100 * cov / n);
+  return `${stepTxt} · 数据覆盖 ${pctV}%（缺 ${miss} 个时段）`;
+}
+function poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml = "") {
+  const yHtml = yLabels.map(lbl => `<span>${esc(lbl)}</span>`).join("");
+  const xHtml = xLabels.map(lbl => `<span>${esc(lbl)}</span>`).join("");
+  return `<div class="ph-grid"><div class="ph-yaxis" aria-hidden="true">${yHtml}</div><div class="ph-plot">${svgHtml}${overlayHtml}</div><div class="ph-xaxis" aria-hidden="true">${xHtml}</div></div>`;
+}
 function poolHistLineSvg(p, ser, st) {
-  const W = 560, H = 200, PL = 38, PR = 10, PT = 12, PB = 22;
-  const PW = W - PL - PR, PH = H - PT - PB;
+  const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   if (!n) return {svg: `<div class="ph-empty sm mut">暂无历史采样数据</div>`, foot: ""};
@@ -1317,28 +1331,30 @@ function poolHistLineSvg(p, ser, st) {
   if (!validVals.length) {
     return {
       svg: `<div class="ph-empty sm mut">近 ${st.range === "7d" ? "7 天" : "24 小时"}暂无该维度历史采样</div>`,
-      foot: `<span class="sm mut num">采样覆盖 ${ser.covered_buckets || 0}/${n} 桶</span>`,
+      foot: `<div class="ph-foot sm mut"><span>${esc(poolHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
     };
   }
   const isPct = tab !== "cpu" || cpuAllHavePct;
   const rawMax = Math.max(...validVals);
   const yMax = isPct ? (rawMax > 100 ? poolHistNiceMax(rawMax, 100) : 100) : poolHistNiceMax(rawMax, 4);
   const stroke = tab === "gpu" ? "var(--accent)" : tab === "vram" ? "#7F77DD" : tab === "cpu" ? "var(--ok)" : "var(--warn)";
-  const X = i => +(PL + (n > 1 ? PW * i / (n - 1) : PW / 2)).toFixed(1);
-  const Y = v => +(PT + PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-  // 分段路径：null 空桶明确断开不连线、不伪造 0
+  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
+  const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
+  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
+  const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
+  // 分段路径：null 空桶明确断开不连线、不伪造 0；孤立单点改用 HTML 百分比圆点避免 preserveAspectRatio="none" 拉伸变形
   const linePaths = [], areaPaths = [], soloDots = [];
   let seg = [];
   const flushSeg = () => {
     if (!seg.length) return;
     if (seg.length === 1) {
       const [ix, vy] = seg[0];
-      soloDots.push(`<circle cx="${X(ix)}" cy="${Y(vy)}" r="2.5" fill="${stroke}"/>`);
+      soloDots.push(`<i class="ph-solo" style="left:${xPct(ix)}%;top:${yPct(vy)}%;background:${stroke}" aria-hidden="true"></i>`);
     } else {
       const pts = seg.map(([ix, vy]) => `${X(ix)},${Y(vy)}`);
       linePaths.push(`M${pts.join("L")}`);
-      const x0 = X(seg[0][0]), x1 = X(seg[seg.length - 1][0]), yBase = +(PT + PH).toFixed(1);
-      areaPaths.push(`M${x0},${yBase}L${pts.join("L")}L${x1},${yBase}Z`);
+      const x0 = X(seg[0][0]), x1 = X(seg[seg.length - 1][0]);
+      areaPaths.push(`M${x0},${PH}L${pts.join("L")}L${x1},${PH}Z`);
     }
     seg = [];
   };
@@ -1348,27 +1364,25 @@ function poolHistLineSvg(p, ser, st) {
     else flushSeg();
   }
   flushSeg();
-  const yTicks = isPct && yMax === 100 ? [0, 50, 100] : [0, Math.round(yMax / 2), yMax];
+  const yTicks = isPct && yMax === 100 ? [100, 50, 0] : [yMax, Math.round(yMax / 2), 0];
+  const yLabels = yTicks.map(v => isPct ? `${v}%` : `${v}核`);
   const gridHtml = yTicks.map(v => {
-    const y = Y(v), lbl = isPct ? `${v}%` : `${v}核`;
-    return `<line x1="${PL}" x2="${W - PR}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1"/>`
-      + `<text x="${PL - 5}" y="${+(y + 3.5).toFixed(1)}" text-anchor="end" class="ph-ax">${esc(lbl)}</text>`;
+    const y = Y(v);
+    return `<line x1="0" x2="${PW}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }).join("");
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xTicksHtml = [...new Set(xTickIdxs)].map(ix => {
-    const x = X(ix), anc = ix === 0 ? "start" : ix === n - 1 ? "end" : "middle";
-    return `<text x="${x}" y="${H - 5}" text-anchor="${anc}" class="ph-ax">${esc(poolHistTickFmt(tsArr[ix], st.range))}</text>`;
-  }).join("");
+  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
   const ref90 = tab === "mem" && yMax >= 90
-    ? `<line x1="${PL}" x2="${W - PR}" y1="${Y(90)}" y2="${Y(90)}" stroke="var(--bad)" stroke-dasharray="3 3" stroke-width="1" opacity=".55"/>` : "";
+    ? `<line x1="0" x2="${PW}" y1="${Y(90)}" y2="${Y(90)}" stroke="var(--bad)" stroke-dasharray="3 3" stroke-width="1" opacity=".55" vector-effect="non-scaling-stroke"/>` : "";
   const grp = `ph:${p.id}:${st.range}:${tab}`;
   const bucketS = Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
   const hTot = Number(ser.hosts_total || 0);
   PHKG[grp] = {
-    n, pl: PL, pr: PR, w: W,
+    n,
     xOf: i => X(i),
-    yOf: i => { const v = rawVals[i]; return typeof v === "number" && Number.isFinite(v) ? Y(v) : null; },
+    xPct: i => xPct(i),
+    yPct: i => { const v = rawVals[i]; return typeof v === "number" && Number.isFinite(v) ? yPct(v) : null; },
     at: i => {
       if (i < 0 || i >= n) return "";
       const head = poolHistRangeTip(tsArr[i], bucketS, st.range, endCap);
@@ -1408,21 +1422,18 @@ function poolHistLineSvg(p, ser, st) {
     const pkExt = sum.mem.peak_used != null && sum.mem.peak_total != null ? ` · ${g1(sum.mem.peak_used)}/${g1(sum.mem.peak_total)}G` : "";
     footL = `均值 <b class="num">${g1(sum.mem.avg_pct)}%</b> · 峰值 <b class="num">${g1(sum.mem.peak_pct)}%</b>${pkExt}${sum.mem.peak_ts ? `（${esc(poolHistTickFmt(sum.mem.peak_ts, st.range))}）` : ""}`;
   }
-  const foot = `<div class="ph-foot sm mut"><span>${footL || "暂无汇总"}</span><span class="sp"></span><span class="num">覆盖 ${ser.covered_buckets || 0}/${n} 桶</span></div>`;
-  const svg = `<svg class="ph-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label || p.id)} 历史曲线">
+  const foot = `<div class="ph-foot sm mut"><span>${footL || "暂无汇总"}</span><span class="sp"></span><span class="num">${esc(poolHistCovText(ser.covered_buckets, n, st.range))}</span></div>`;
+  const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label || p.id)} 历史曲线">
     ${gridHtml}${ref90}
     ${areaPaths.map(d => `<path d="${d}" fill="${stroke}" fill-opacity="0.16" stroke="none"/>`).join("")}
-    ${linePaths.map(d => `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`).join("")}
-    ${soloDots.join("")}
-    ${xTicksHtml}
-    <line class="ph-xh" x1="0" x2="0" y1="${PT}" y2="${PT + PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" visibility="hidden"/>
-    <circle class="ph-dot" cx="0" cy="0" r="3.2" fill="${stroke}" stroke="var(--card)" stroke-width="1.5" visibility="hidden"/>
+    ${linePaths.map(d => `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`).join("")}
+    <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
   </svg>`;
-  return {svg, foot};
+  const overlayHtml = `${soloDots.join("")}<i class="ph-dot" style="--dot-c:${stroke}" hidden aria-hidden="true"></i>`;
+  return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
 }
 function poolHistUsageSvg(p, ser, st, adminView) {
-  const W = 560, H = 200, PL = 38, PR = 10, PT = 12, PB = 22;
-  const PW = W - PL - PR, PH = H - PT - PB;
+  const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   const met = st.metric === "cpu" ? "cpu" : "gpu";
@@ -1468,19 +1479,17 @@ function poolHistUsageSvg(p, ser, st, adminView) {
   }
   const maxTot = Math.max(...totals, 0);
   const yMax = poolHistNiceMax(maxTot, met === "gpu" ? Math.min(Number(p.gpus || 1), 1) : 2);
-  const X = i => +(PL + (n > 1 ? PW * i / (n - 1) : PW / 2)).toFixed(1);
-  const Y = v => +(PT + PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-  const yTicks = [0, +(yMax / 2).toFixed(1), yMax];
+  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
+  const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
+  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
+  const yTicks = [yMax, +(yMax / 2).toFixed(1), 0];
+  const yLabels = yTicks.map(v => `${Number.isInteger(v) ? v : g1(v)}${unit}`);
   const gridHtml = yTicks.map(v => {
-    const y = Y(v), lbl = `${Number.isInteger(v) ? v : g1(v)}${unit}`;
-    return `<line x1="${PL}" x2="${W - PR}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1"/>`
-      + `<text x="${PL - 5}" y="${+(y + 3.5).toFixed(1)}" text-anchor="end" class="ph-ax">${esc(lbl)}</text>`;
+    const y = Y(v);
+    return `<line x1="0" x2="${PW}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }).join("");
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xTicksHtml = [...new Set(xTickIdxs)].map(ix => {
-    const x = X(ix), anc = ix === 0 ? "start" : ix === n - 1 ? "end" : "middle";
-    return `<text x="${x}" y="${H - 5}" text-anchor="${anc}" class="ph-ax">${esc(poolHistTickFmt(tsArr[ix], st.range))}</text>`;
-  }).join("");
+  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
   const acc = new Array(n).fill(0);
   const layers = [];
   for (const sr of series) {
@@ -1488,21 +1497,22 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     for (let i = 0; i < n; i++) acc[i] += Math.max(0, Number(sr.vals[i]) || 0);
     if (n === 1) {
       const yTop = Y(acc[0]), yBot = Y(base[0]);
-      layers.push(`<rect x="${PL}" y="${yTop}" width="${PW}" height="${Math.max(1, yBot - yTop)}" fill="${sr.fill}" fill-opacity="${sr.hatch ? "0.75" : "0.52"}" stroke="${sr.color}" stroke-width="1"/>`);
+      layers.push(`<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, yBot - yTop)}" fill="${sr.fill}" fill-opacity="${sr.hatch ? "0.75" : "0.52"}" stroke="${sr.color}" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
     } else {
       const topPts = acc.map((v, i) => `${X(i)},${Y(v)}`);
       const botPts = base.map((v, i) => `${X(i)},${Y(v)}`).reverse();
       layers.push(`<path d="M${topPts.join("L")}L${botPts.join("L")}Z" fill="${sr.fill}" fill-opacity="${sr.hatch ? "0.85" : "0.42"}" stroke="none"/>`
-        + `<path d="M${topPts.join("L")}" fill="none" stroke="${sr.color}" stroke-width="1.2" opacity="0.85"/>`);
+        + `<path d="M${topPts.join("L")}" fill="none" stroke="${sr.color}" stroke-width="1.2" opacity="0.85" vector-effect="non-scaling-stroke"/>`);
     }
   }
   const grp = `ph:${p.id}:${st.range}:usage:${met}`;
   const bucketS = Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
   PHKG[grp] = {
-    n, pl: PL, pr: PR, w: W,
+    n,
     xOf: i => X(i),
-    yOf: () => null,
+    xPct: i => xPct(i),
+    yPct: () => null,
     at: i => {
       if (i < 0 || i >= n) return "";
       const head = poolHistRangeTip(tsArr[i], bucketS, st.range, endCap);
@@ -1521,12 +1531,12 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     return `<span class="ph-leg-it"><i class="${dotCls}" style="background:${sr.color}"></i><span>${esc(sr.label)}</span> <b class="num">${g1(sr.totH)}</b><span class="mut"> ${unitH}</span></span>`;
   }).join("");
   const foot = `<div class="ph-foot ph-leg sm">${legItems}</div>`;
-  const defs = `<defs><pattern id="${esc(hatchId)}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--muted)" fill-opacity="0.22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-opacity="0.55" stroke-width="2"/></pattern></defs>`;
-  const svg = `<svg class="ph-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label || p.id)} 历史占用分布">
-    ${defs}${gridHtml}${layers.join("")}${xTicksHtml}
-    <line class="ph-xh" x1="0" x2="0" y1="${PT}" y2="${PT + PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" visibility="hidden"/>
+  const defs = `<defs><pattern id="${esc(hatchId)}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--muted)" fill-opacity="0.22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-opacity="0.55" stroke-width="2" vector-effect="non-scaling-stroke"/></pattern></defs>`;
+  const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label || p.id)} 历史占用分布">
+    ${defs}${gridHtml}${layers.join("")}
+    <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
   </svg>`;
-  return {svg, foot};
+  return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml), foot};
 }
 function poolHistPanel(p, adminView) {
   const st = poolHistState(p.id);

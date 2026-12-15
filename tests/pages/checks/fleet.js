@@ -4102,14 +4102,19 @@ function registerGuiSimplificationA(ctx) {
     const h7d = el(A, "view").innerHTML;
     clean(h7d, "#1153 管理员 7d GPU 曲线");
     has(h7d, 'class="ph-svg"');
-    has(h7d, "覆盖 167/168 桶", "7d 视图应渲染 168 桶并保留空桶计数");
+    has(h7d, 'class="ph-grid"'); has(h7d, 'class="ph-yaxis"'); has(h7d, 'class="ph-xaxis"');
+    const svg7d = (h7d.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
+    ok(svg7d && !svg7d.includes("<text") && !svg7d.includes("<circle"), "折线图 preserveAspectRatio=none SVG 内不得含 <text> 或 <circle> 防拉伸变形");
+    has(svg7d, 'vector-effect="non-scaling-stroke"', "折线图 SVG 描边应启用 non-scaling-stroke");
+    has(h7d, "每小时记录 · 数据覆盖 99%（缺 1 个时段）", "7d 视图有缺失时段时应以人话显示频率与覆盖率");
+    ok(!h7d.includes("桶"), "面向用户的历史图文案绝不得出现内部术语「桶」");
     // 空桶断线验证：i===20 为 null，应生成 2 条折线 path（不把 null 当 0 连线）
     const linePaths = h7d.match(/<path d="M[^"]+" fill="none" stroke="var\(--accent\)"/g) || [];
     ok(linePaths.length === 2, "存在 1 个空桶时折线必须断开为 2 段，实际 " + linePaths.length);
     // 24h 旧请求此时回包，不得覆盖当前选中的 7d 视图
     pending[0].resolve(mkResp(mkSer("24h", true), '"e-24h"'));
     await flushTimers();
-    has(el(A, "view").innerHTML, "覆盖 167/168 桶", "滞后的 24h 回包绝不能覆盖当前 7d 视图");
+    has(el(A, "view").innerHTML, "每小时记录 · 数据覆盖 99%（缺 1 个时段）", "滞后的 24h 回包绝不能覆盖当前 7d 视图");
     // 切换 5 个 Tab：显存 / CPU / 内存 / 成员占用（含 GPU/CPU 口径切换）
     for (const [tab, expectTxt] of [["vram", "322.6/384.0G"], ["cpu", "31.5"], ["mem", "163.8/256.0G"]]) {
       run(A, `poolHistAct("tab", "shared", "${tab}")`);
@@ -4121,6 +4126,9 @@ function registerGuiSimplificationA(ctx) {
     const hAdmUse = el(A, "view").innerHTML;
     clean(hAdmUse, "#1153 管理员成员占用堆叠图");
     has(hAdmUse, "Alice"); has(hAdmUse, "120.5"); has(hAdmUse, "卡·时");
+    const svgUse = (hAdmUse.match(/<svg class="ph-svg"[\s\S]*?<\/svg>/) || [""])[0];
+    ok(svgUse && !svgUse.includes("<text") && !svgUse.includes("<circle"), "堆叠图 SVG 内不得含 <text> 或 <circle> 防拉伸变形");
+    has(hAdmUse, 'class="ph-yaxis"'); has(hAdmUse, 'class="ph-xaxis"');
     const tipAdmUse = run(A, 'PHKG["ph:shared:7d:usage:gpu"].at(5)');
     has(tipAdmUse, "Alice：2.5 卡"); has(tipAdmUse, "Bob：1.2 卡");
     run(A, 'poolHistAct("metric", "shared", "cpu")');
@@ -4202,25 +4210,32 @@ function registerGuiSimplificationA(ctx) {
     // P2-1 & P2-2：部分桶缺配额时，CPU 曲线切核数模式，第二桶悬停展示 10.0 核而非无实测采样，且峰值展示 10.0 核
     run(A, 'poolHistAct("tab", "shared", "cpu")');
     const hCpu = el(A, "view").innerHTML;
-    has(hCpu, '核</text>', "部分缺配额时 CPU 纵轴应切换为核数单位");
+    const yAxisCpu = (hCpu.match(/<div class="ph-yaxis"[^>]*>([\s\S]*?)<\/div>/) || [""])[1] || "";
+    has(yAxisCpu, '核</span>', "部分缺配额时 HTML Y 轴应切换为核数单位");
     has(hCpu, '峰值 <b class="num">10.0</b> 核', "核数模式峰值应取 peak_used=10.0 而非 peak_pct 对应的 4.0");
+    has(hCpu, "每 10 分钟记录</span>", "完整无缺时段时应简洁显示记录频率不提缺失");
+    ok(!hCpu.includes("桶"), "面向用户的历史图文案绝不得出现内部术语「桶」");
     const tipTail = run(A, 'PHKG["ph:shared:24h:cpu"].at(1)');
     has(tipTail, "10.0 核", "缺配额第二桶悬停必须显示实测 10.0 核而非空桶");
     ok(!tipTail.includes("无实测采样"), "缺配额第二桶不得被误判为无实测采样");
     // P2-4：尾桶悬停结束时刻应截断到 ser.end（NOW）而非 ts[1]+600
     has(tipTail, run(A, `tsHM(${NOW})`), "尾桶悬停结束时间应截断到 ser.end");
 
-    // P2-6：触屏 (hover: none) 点击历史 SVG 复用 tipBind 弹出 pinTip 精确读数与准星
+    // P2-6：触屏 (hover: none) 点击历史 SVG 复用 tipBind 弹出 pinTip 精确读数、准星与 HTML .ph-dot 百分比圆点
     run(A, 'matchMedia = q => ({matches: q === "(hover: none)"}); hideTip()');
+    const fakeDot = {style: {left: "", top: ""}, hidden: true};
     const phSv = {
       dataset: {phg: "ph:shared:24h:cpu"},
-      getBoundingClientRect: () => ({left: 0, width: 560, top: 0, height: 200}),
+      getBoundingClientRect: () => ({left: 0, width: 500, top: 0, height: 160}),
       querySelector: () => ({setAttribute() {}}),
+      parentElement: {querySelector: sel => sel === ".ph-dot" ? fakeDot : null},
       closest(s) { return s === "svg.ph-svg" ? this : null; },
     };
-    fire(A, "click", phSv, {clientX: 520, clientY: 60});
+    fire(A, "click", phSv, {clientX: 495, clientY: 60});
     ok(run(A, 'TIP.style.display === "block" && TIPS.pin === true && TIP.textContent.includes("10.0 核")'),
       "触屏点击历史 SVG 应弹出固定读数：" + run(A, 'TIP.textContent'));
+    ok(fakeDot.hidden === false && fakeDot.style.left === "100%" && fakeDot.style.top.endsWith("%"),
+      "触屏点击历史 SVG 应通过 HTML .ph-dot 百分比定位防圆点变形：" + JSON.stringify(fakeDot));
 
     // P2-5a：已有旧数据时刷新返回 503，保留旧图并展示 .ph-err 刷新失败条与重试按钮
     run(A, 'D.generated += 60; ensurePoolSeries("shared", "24h")');

@@ -406,7 +406,8 @@ let XH = null, PH_XH = null;
 const xhHide = () => {
   if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; }
   if (PH_XH) {
-    document.querySelectorAll("svg.ph-svg .ph-xh, svg.ph-svg .ph-dot").forEach(l => l.setAttribute("visibility", "hidden"));
+    document.querySelectorAll("svg.ph-svg .ph-xh").forEach(l => l.setAttribute("visibility", "hidden"));
+    document.querySelectorAll(".ph-plot .ph-dot").forEach(d => { /** @type {HTMLElement} */ (d).hidden = true; });
     PH_XH = null;
   }
 };
@@ -419,16 +420,16 @@ tipBind({
       if (PH_XH && PH_XH !== phSv.dataset.phg) xhHide();
       const r = phSv.getBoundingClientRect();
       if (!(r.width > 0)) return;
-      const vx = ((e.clientX - r.left) / r.width) * pg.w;
-      const pw = Math.max(1, pg.w - pg.pl - pg.pr);
-      const frac = Math.max(0, Math.min(1, (vx - pg.pl) / pw));
+      const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
       const idx = pg.n > 1 ? Math.round(frac * (pg.n - 1)) : 0;
-      const sx = pg.xOf(idx), sy = pg.yOf ? pg.yOf(idx) : null;
-      const xl = phSv.querySelector(".ph-xh"), dl = phSv.querySelector(".ph-dot");
+      const sx = pg.xOf(idx);
+      const xl = phSv.querySelector(".ph-xh");
       if (xl) { xl.setAttribute("x1", sx); xl.setAttribute("x2", sx); xl.setAttribute("visibility", "visible"); }
+      const dl = /** @type {HTMLElement | null} */ (phSv.parentElement?.querySelector?.(".ph-dot") || null);
       if (dl) {
-        if (sy != null) { dl.setAttribute("cx", sx); dl.setAttribute("cy", sy); dl.setAttribute("visibility", "visible"); }
-        else dl.setAttribute("visibility", "hidden");
+        const yp = pg.yPct ? pg.yPct(idx) : null;
+        if (yp != null) { dl.style.left = `${pg.xPct(idx)}%`; dl.style.top = `${yp}%`; dl.hidden = false; }
+        else dl.hidden = true;
       }
       PH_XH = phSv.dataset.phg;
       return [pg.at(idx), phSv];
