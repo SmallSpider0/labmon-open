@@ -2750,5 +2750,148 @@ class SimulateExclHoldBarrierTest(SmallTest):
         self.assertEqual(round((out2[0]["t0"] - self.now) / 60.0, 2), 0.0)
 
 
+class StuckDepFilterTest(UnitBase, SmallTest):
+    """推演受阻依赖过滤（#1160）：只点名真正失败/未知/超视界的前置依赖，长列表统一按 limit=3 收口。"""
+
+    def _job(self, name, dur=10.0, deps=(), deps_any=()):
+        return {"name": name, "ngpu": 0, "vram": 0.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+                "excl": None, "cpus": 1.0, "cpu_src": "提示值", "tag": None, "hold": False, "dur": dur,
+                "cut": None if dur is None else dur * 1.2, "deps": list(deps), "deps_any": list(deps_any),
+                "gang": None, "cards": 0.0}
+
+    def _snap(self, now):
+        return {"cards": [{"i": 0, "uuid": "GPU-0", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                "limit": None, "room": 64.0, "margin": 8.0, "cpu_cap": 16, "cpu_room": 16.0, "jobs": [], "ext": [],
+                "gp": [], "cpu": None, "holds": {}, "tags": {}, "owner": set(), "who": "外", "kept": False, "cut": None, "brief": False}
+
+    def _bl_view(self, now):
+        return self.m.shared_room(self.m.sim_snapshot(self._snap(now), None), [], now)
+
+    def test_dep_names_limit_dedup_and_dep_block(self):
+        """dep_names 默认 limit=3 截断且去重，dep_block 实时等待文案同步收口。"""
+        k = self.m.dep_keys({"project": "p", "deps": ["a", "q/b", "c", "d", "e"], "deps_any": ["a", "f"]})
+        self.assertEqual(self.m.dep_names(k, "p"), "a、q/b、c 等 6 个前置任务")
+        self.assertEqual(self.m.dep_names(k, "p", limit=None), "a、q/b、c、d、e、f")
+        self.assertEqual(self.m.dep_names(k[:3], "p"), "a、q/b、c")
+        now = 1_000_000.0
+        self.w.dep_idx = {("p", f"f{i}"): "failed" for i in range(5)}
+        self.w.dep_idx.update({("p", f"w{i}"): "pending" for i in range(5)})
+        self.w.dead = {("p", f"f{i}") for i in range(5)}
+        self.w.dep_lanes, self.w.dep_where, self.w.ends = [], {}, {}
+        st_f, why_f = self.w.dep_block({"project": "p", "name": "agg", "deps": [f"f{i}" for i in range(5)], "deps_any": []}, now)
+        self.assertEqual(st_f, "failed")
+        self.assertIn("f0、f1、f2 等 5 个前置任务 跑失败了", why_f)
+        self.assertNotIn("f4", why_f)
+        st_w, why_w = self.w.dep_block({"project": "p", "name": "agg", "deps": [f"w{i}" for i in range(5)], "deps_any": []}, now)
+        self.assertEqual(st_w, "wait")
+        self.assertIn("等 w0、w1、w2 等 5 个前置任务 跑完", why_w)
+        self.assertNotIn("w4", why_w)
+
+    def test_dep_blocked_semantics(self):
+        """dep_blocked 精确区分 failed / unknown / late，过滤已完成与 afterany 已失败项。"""
+        now = 1_000_000.0
+        keys = self.m.dep_keys({
+            "project": "p",
+            "deps": ["done0", "ok_t1", "bad1", "unk_none", "unk_miss", "unk_nan", "trans_dead", "late1"],
+            "deps_any": ["any_dead", "any_unk", "bad1"],
+        })
+        ends = {
+            ("p", "done0"): 0, ("p", "ok_t1"): now + 600, ("p", "unk_none"): None,
+            ("p", "unk_nan"): float("nan"), ("p", "trans_dead"): now + 300, ("p", "late1"): now + 9999,
+        }
+        failed, unknown, late = self.m.dep_blocked(
+            keys, ends, dead={("p", "bad1"), ("p", "any_dead")},
+            dead_deps={("p", "trans_dead")}, horizon_end=now + 3600,
+        )
+        self.assertEqual([x[1] for x in failed], ["bad1"])
+        self.assertEqual([x[1] for x in unknown], ["unk_none", "unk_miss", "unk_nan", "trans_dead", "any_unk"])
+        self.assertEqual([x[1] for x in late], ["late1"])
+
+    def test_thirty_deps_only_names_single_unknown_in_sim_and_backlog(self):
+        """30 个 after= 中 29 个已完成/已排上有有限 t1、仅 1 个无估时：simulate 与 backlog_sched 均只点名那 1 个。"""
+        now = 1_000_000.0
+        done_deps = [f"done_{i}" for i in range(15)]
+        sched_deps = [f"ok_{i}" for i in range(14)]
+        all_deps = done_deps + sched_deps + ["unk_one"]
+        ends = {("p", n): 0 for n in done_deps}
+        ends[("p", "unk_one")] = None
+        up_jobs = [self._job(n, dur=10.0) for n in sched_deps]
+        agg = self._job("agg", dur=10.0, deps=all_deps)
+        qs = [
+            {"key": "q_up", "kind": "queue", "project": "p", "allowed": None, "since": now, "jobs": up_jobs},
+            {"key": "q_agg", "kind": "queue", "project": "p", "allowed": None, "since": now, "jobs": [agg]},
+        ]
+        _, sim_stuck = self.m.simulate(now, self._snap(now), qs, set(), ends=dict(ends), dead=set())
+        self.assertEqual(sim_stuck["q_agg"], "agg 等的 unk_one 跑不成或不知道何时跑完")
+        lists = [
+            {"key": "l_up", "project": "p", "par": 4, "since": now, "run": [], "hosts": ["h1"], "jobs": up_jobs},
+            {"key": "l_agg", "project": "p", "par": 1, "since": now, "run": [], "hosts": ["h1"], "jobs": [agg]},
+        ]
+        _, bl_stuck = self.m.backlog_sched(now, lists, {"h1": self._bl_view(now)}, ends=dict(ends), dead=set())
+        self.assertEqual(bl_stuck["l_agg"], "agg 等的 unk_one 跑不成或不知道何时跑完")
+
+    def test_failed_deps_prioritized_and_clipped_in_sim_and_backlog(self):
+        """29 个 after= 中 5 个跑失败、24 个正常已排上：优先点名失败项并收口为前 3 个 + 等 5 个，绝不混入正常项。"""
+        now = 1_000_000.0
+        ok_deps = [f"ok_{i}" for i in range(24)]
+        fail_deps = [f"fail_{i}" for i in range(1, 6)]
+        ends = {("p", n): now + 600 for n in ok_deps}
+        dead = {("p", n) for n in fail_deps}
+        agg = self._job("agg", dur=10.0, deps=ok_deps + fail_deps)
+        q = [{"key": "q_agg", "kind": "queue", "project": "p", "allowed": None, "since": now, "jobs": [agg]}]
+        _, sim_stuck = self.m.simulate(now, self._snap(now), q, set(), ends=dict(ends), dead=set(dead))
+        self.assertEqual(sim_stuck["q_agg"], "agg 等的 fail_1、fail_2、fail_3 等 5 个前置任务 跑失败了")
+        lists = [{"key": "l_agg", "project": "p", "par": 1, "since": now, "run": [], "hosts": ["h1"], "jobs": [agg]}]
+        _, bl_stuck = self.m.backlog_sched(now, lists, {"h1": self._bl_view(now)}, ends=dict(ends), dead=set(dead))
+        self.assertEqual(bl_stuck["l_agg"], "agg 等的 fail_1、fail_2、fail_3 等 5 个前置任务 跑失败了")
+        # 混合：2 失败 + 1 未知 + 24 正常 → 仅点名失败与未知项
+        mix_agg = self._job("mix", dur=10.0, deps=ok_deps + ["fail_1", "fail_2", "ghost_x"])
+        _, mix_stuck = self.m.simulate(now, self._snap(now), [dict(q[0], jobs=[mix_agg])], set(), ends=dict(ends), dead=set(dead))
+        self.assertEqual(mix_stuck["q_agg"], "mix 等的 fail_1、fail_2 跑失败了，另有 ghost_x 跑不成或不知道何时跑完")
+
+    def test_afterany_over_horizon_and_fallback_boundaries(self):
+        """afterany 已失败项被过滤、超视界项精准点名、极端边界回退原 dep_keys 不丢原因。"""
+        now = 1_000_000.0
+        ends = {("p", f"ok_{i}"): 0 for i in range(5)}
+        dead = {("p", "dead_any")}
+        # 1) afterany=dead_any（已满足）+ ok_0..4（已完成）+ unk_any（未知）→ 只点名 unk_any
+        j_any = self._job("j_any", dur=10.0, deps_any=["dead_any", "ok_0", "unk_any"])
+        q = [{"key": "qa", "kind": "queue", "project": "p", "allowed": None, "since": now, "jobs": [j_any]}]
+        _, st_any = self.m.simulate(now, self._snap(now), q, set(), ends=dict(ends), dead=set(dead))
+        self.assertEqual(st_any["qa"], "j_any 等的 unk_any 跑不成或不知道何时跑完")
+        # 2) afterany 全满足（含已失败）→ 正常排上不进 stuck
+        j_ok = self._job("j_ok", dur=10.0, deps_any=["dead_any", "ok_0"])
+        out_ok, st_ok = self.m.simulate(now, self._snap(now), [dict(q[0], jobs=[j_ok])], set(), ends=dict(ends), dead=set(dead))
+        self.assertEqual((len(out_ok), st_ok), (1, {}))
+        # 3) 真实双推演入口超视界依赖精确点名，不误混已完成前置
+        j_late = self._job("j_late", dur=10.0, deps=["ok_0", "ok_1", "too_far"])
+        late_ends = {("p", "ok_0"): 0, ("p", "ok_1"): now + 60, ("p", "too_far"): now + 7200}
+        _, st_lsim = self.m.simulate(now, self._snap(now), [dict(q[0], jobs=[j_late])], set(), ends=dict(late_ends), horizon=3600)
+        self.assertEqual(st_lsim["qa"], "j_late 等的 too_far 推演视界内跑不完")
+        bl_late = [{"key": "la", "project": "p", "par": 1, "since": now, "run": [], "hosts": ["h1"], "jobs": [j_late]}]
+        _, st_lbl = self.m.backlog_sched(now, bl_late, {"h1": self._bl_view(now)}, ends=dict(late_ends), horizon=3600)
+        self.assertEqual(st_lbl["la"], "j_late 等的 too_far 推演视界内跑不完")
+
+    def test_stuck_fallback_dead_cycle_and_scoped_dep_names(self):
+        """极端兜底、成组自环 dead_deps 与普通用户脱敏视图 dep_names 计数准确性。"""
+        now, F = 1_000_000.0, self.m.forecast
+        dk_fb = self.m.dep_keys({"project": "p", "deps": ["d1", "d2", "d3", "d4"]})
+        msg_fb = F._stuck_reason("k", None, {"name": "b"}, None, None, "p", dk_fb,
+                                 ends={("p", f"d{i}"): now + 60 for i in range(1, 5)}, horizon_end=now + 3600)
+        self.assertEqual(msg_fb, "b 等的 d1、d2、d3 等 4 个前置任务 跑不成或不知道何时跑完")
+        msg_cyc = F._stuck_reason("k", None, {"name": "ga"}, None, None, "p", dk_fb,
+                                  ends={("p", f"d{i}"): 0 for i in range(1, 5)}, dead_deps={("p", "ga")})
+        self.assertEqual(msg_cyc, "ga 陷入依赖成环，不会放行")
+        self.assertNotIn("等的  跑", F._stuck_reason("k", None, {"name": "ga"}, None, None, "p", (), ends={}, dead_deps=set()))
+        # 普通用户 format_status 脱敏：本人 3 项 + 他人 2 个不同项目任务，计为 5 个且不泄露原名
+        st = {"t": now, "plan": {"lanes": [{"project": "p", "jobs": [
+            {"name": "agg", "t0": now + 600, "wait": [["p", "a"], ["p", "b"], ["p", "c"], ["other1", "secret1"], ["other2", "secret2"]]}
+        ]}]}}
+        txt = self.m.format_status(st, False, None, projects={"p"})
+        self.assertIn("等 a、b、c 等 5 个前置任务 跑成功", txt)
+        self.assertNotIn("secret1", txt)
+        self.assertNotIn("secret2", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -429,11 +429,12 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .tl-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 6px; }
 .tl-ctl:empty { display: none; }
 .tl-ctl .seg { margin-left: 0; }
-.tl-stuck { display: flex; align-items: baseline; gap: 5px; margin: 0 0 6px; padding: 4px 8px; border-radius: 6px;
+.tl-stuck { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; margin: 0 0 6px; padding: 4px 8px; border-radius: 6px;
             background: color-mix(in srgb, var(--warn) 10%, transparent); border-left: 2px solid var(--warn);
-            color: var(--warn); font-size: 12px; line-height: 1.45; }
+            color: var(--warn); font-size: 12px; line-height: 1.45; overflow: hidden; }
 .tl-stuck:empty { display: none; }
 .tl-stuck-ico { flex: none; }
+.tl-stuck-txt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #tllegend { margin: -2px 0 2px; }
 #tllegend .tl-oth-leg svg { display: inline-block; vertical-align: -2px; margin-right: 2px; }
 #tlbox .tl-hbg { fill: transparent; transition: fill .12s ease; }

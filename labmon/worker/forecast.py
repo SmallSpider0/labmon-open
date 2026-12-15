@@ -452,14 +452,30 @@ def card_cap_allowed(r, S, card_cap, *, cap_lanes=None):
     return None, False
 
 
-def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *, ext_unk=False, gang_why=None, fallback=None):
+def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *,
+                  ends=None, dead=(), dead_deps=(), horizon_end=None, ext_unk=False, gang_why=None, fallback=None):
     """推演（simulate 与 backlog_sched 共用）未排完车道的停滞原因归因与 on_dep 标记。"""
     if on_dep is not None and (never["hold"] if never else blocked or gang):
         on_dep[k] = (never or blocked or gang)["name"]
     if never:
         return "前面的占位任务不知道何时放行" if never["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % never["name"]
     if blocked:
-        return "%s 等的 %s 跑不成或不知道何时跑完" % (blocked["name"], _DP.dep_names(dep_keys, project))
+        if ends is not None or dead or dead_deps:
+            failed, unknown, late = _DP.dep_blocked(dep_keys, ends, dead, dead_deps=dead_deps, horizon_end=horizon_end)
+            if failed and unknown:
+                return "%s 等的 %s 跑失败了，另有 %s 跑不成或不知道何时跑完" % (
+                    blocked["name"], _DP.dep_names(failed, project), _DP.dep_names(unknown, project))
+            if failed:
+                return "%s 等的 %s 跑失败了" % (blocked["name"], _DP.dep_names(failed, project))
+            if unknown:
+                return "%s 等的 %s 跑不成或不知道何时跑完" % (blocked["name"], _DP.dep_names(unknown, project))
+            if late:
+                return "%s 等的 %s 推演视界内跑不完" % (blocked["name"], _DP.dep_names(late, project))
+            if (project, blocked["name"]) in (dead_deps or ()):
+                return "%s 陷入依赖成环，不会放行" % blocked["name"]
+        if dep_keys:
+            return "%s 等的 %s 跑不成或不知道何时跑完" % (blocked["name"], _DP.dep_names(dep_keys, project))
+        return fallback or ("%s 前置依赖未就绪，跑不成或不知道何时跑完" % blocked["name"])
     if gang_why and gang:
         return gang_why
     if ext_unk:
@@ -870,7 +886,7 @@ class _SimRunner:
                                                     mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
                                                     skip_local=bool(S.get("ram_oom_cool")) or _S.ram_in_oom_cool(S, now)))
         self.dset = _sim_dead_deps(queues, self.ends, dead, dead_deps)
-        self.out, self.freed, self.last, self.blocked, self.dead_blocked = [], [], {}, {}, {}
+        self.out, self.freed, self.last, self.blocked, self.dead_blocked, self.late_blocked = [], [], {}, {}, {}, {}
         self.gstuck, self.stuck_res = {}, {}
         self.put = {q["key"]: set() for q in queues}
         self.row_since = {q["key"]: {} for q in queues}
@@ -1170,6 +1186,7 @@ class _SimRunner:
                 self.dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
             if win:
                 self.blocked.pop(k, None)
+                self.late_blocked.pop(k, None)
             base_rs = self.base_rs_map[k]
             for i in win:
                 r_job = q["jobs"][i]
@@ -1190,6 +1207,8 @@ class _SimRunner:
                 if _DP.dep_keys(r) and d is None:
                     self.blocked.setdefault(k, r)
                 elif d is not None and d > t:
+                    if d > self.now + self.horizon:
+                        self.late_blocked.setdefault(k, r)
                     push(d)
                 else:
                     if d is not None:
@@ -1538,11 +1557,12 @@ class _SimRunner:
             if len(self.put[q["key"]]) >= len(q["jobs"]):
                 continue
             k = q["key"]
-            y, b, g = never.get(k), self.blocked.get(k) or self.dead_blocked.get(k), self.gstuck.get(k)
+            y, b, g = never.get(k), self.blocked.get(k) or self.dead_blocked.get(k) or self.late_blocked.get(k), self.gstuck.get(k)
             fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and self.stuck_res.get(k)
                         else "推演到 %d 天后还没轮到" % (self.horizon / 86400) if hit_end
                         else "一直排不上，" + (self.last.get(k) or "原因不明"))
             stuck[k] = _stuck_reason(k, y, b, g, self.on_dep, b["project"] if b else q["project"], _DP.dep_keys(b) if b else (),
+                                     ends=self.ends, dead=self.dead, dead_deps=self.dset, horizon_end=self.now + self.horizon,
                                      ext_unk=(None in (q.get("ext") or ()) and not self.put[k]), fallback=fallback)
         if self.reasons is not None:
             end_by = {}
@@ -2957,7 +2977,7 @@ class _BacklogRunner:
                             "vseen": any(not _C.is_hold(x[1]) and (x[2] is None or x[2] > now) for x in run),
                             "since": L["since"], "row_since": {},
                             "base_rs": dict(L["row_since"]) if isinstance(L.get("row_since"), dict) else None,
-                            "blocked": None, "gang": None, "never": None, "why": None,
+                            "blocked": None, "late_blocked": None, "gang": None, "never": None, "why": None,
                             "r_wait": False, "r_caps": {}, "r_cut": set(), "r_fair": 0, "r_est": sum(1 for x in run if x[4]),
                             "dk": [_DP.dep_keys(x, L["project"]) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
         if init_holds:
@@ -3297,7 +3317,7 @@ class _BacklogRunner:
             if first_dead is not None and s["dead_blocked"] is None:
                 s["dead_blocked"] = first_dead
             if win:
-                s["blocked"] = s["gang"] = None
+                s["blocked"] = s["late_blocked"] = s["gang"] = None
             base_rs = s["base_rs"]
             for i in win:
                 r, dk = L["jobs"][i], s["dk"][i]
@@ -3316,6 +3336,8 @@ class _BacklogRunner:
                     s["gang"] = i if s["gang"] is None else s["gang"]
                     continue
                 if d is not None and d > t:
+                    if d > self.now + self.horizon:
+                        s["late_blocked"] = i if s["late_blocked"] is None else s["late_blocked"]
                     push(d)
                     continue
                 eff_since = max(rs, d) if d is not None else rs
@@ -4092,13 +4114,14 @@ class _BacklogRunner:
             elif not s["left"]:
                 continue
             L, never, k = s["L"], s["never"], s["L"]["key"]
-            bi = s["blocked"] if s["blocked"] is not None else s["dead_blocked"]
+            bi = s["blocked"] if s["blocked"] is not None else (s["dead_blocked"] if s["dead_blocked"] is not None else s["late_blocked"])
             b = None if bi is None else L["jobs"][bi]
             g = None if s["gang"] is None else L["jobs"][s["gang"]]
             g_why = ("%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"])) if g else None
             fallback = ("领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"]
                         else "推演到 %d 天后还没轮到%s" % (self.horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else ""))
             sw = _stuck_reason(k, never, b, g, None if is_p else self.on_dep, L["project"], s["dk"][bi] if b else (),
+                               ends=self.ends, dead=self.dead, dead_deps=self.dset, horizon_end=self.now + self.horizon,
                                ext_unk=(not is_p and any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"])),
                                gang_why=g_why, fallback=fallback)
             if is_p:
