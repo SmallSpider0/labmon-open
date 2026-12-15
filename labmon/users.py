@@ -3108,7 +3108,7 @@ def _clean_sched_flags(row: dict, allowed_hosts: set[str]) -> None:
 
 
 def _attach_sched_totals(row: dict, snap_totals: Mapping[str, Any]) -> None:
-    """透传调度行有效的 totals 独立副本；原行缺失或非法时回退 snap.projects 兜底，两者均无效则剥离脏字段（#1131）。"""
+    """透传本人调度行有效的 totals 独立副本；原行缺失或非法时回退 snap.projects 兜底，两者均无效则剥离脏字段（#1131）。"""
     cloned = DB.clone_project_totals(row.get("totals"))
     if cloned is not None:
         row["totals"] = cloned
@@ -3121,94 +3121,24 @@ def _attach_sched_totals(row: dict, snap_totals: Mapping[str, Any]) -> None:
         row.pop("totals", None)
 
 
-def _admin_sched_totals_sets(snap: Mapping[str, Any], detail_hosts: set[str]) -> tuple[set[str], set[str]]:
-    """计算管理员调度表透传非本人项目 totals 所需的两集合 (pub_evidence, priv_trace)（#1131）：
-    - pub_evidence：在 detail_hosts（可见公共/算力池/本人主机）上有本机任务、share.run、occ 或 regs 活动证据的项目；
-    - priv_trace：在任一非 detail_hosts（不可见私有机/他人个人共享机/临时机）上有本机任务、share.run、occ、regs，
-      或项目摘要 compute/hosts/未归还 lanes/quiet 明确指向不可见主机的项目（共享盘已归还/已下线 unlisted 旧公共机残留登记不误判）。"""
-    pub_ev: set[str] = set()
-    priv_tr: set[str] = set()
-    non_detail_hosts: set[str] = set()
-    for h in snap.get("hosts") or []:
-        if not isinstance(h, dict) or not h.get("id"):
-            continue
-        hid = str(h["id"])
-        hp = _host_projects(h)
-        st = h.get("status")
-        if isinstance(st, dict):
-            for r in (st.get("share") or {}).get("run") or []:
-                if isinstance(r, (list, tuple)) and r and r[0]:
-                    hp.add(str(r[0]))
-        if hid in detail_hosts:
-            pub_ev |= hp
-        else:
-            non_detail_hosts.add(hid)
-            priv_tr |= hp
-    for hid, rows in (snap.get("occ") or {}).items():
-        if not isinstance(rows, list):
-            continue
-        shid = str(hid)
-        if is_pool_id(shid):
-            continue
-        target = pub_ev if shid in detail_hosts else priv_tr
-        for r in rows:
-            if isinstance(r, dict) and not r.get("pool_plan") and r.get("p"):
-                target.add(str(r["p"]))
-    for x in snap.get("regs") or []:
-        if not isinstance(x, dict):
-            continue
-        xh = str(x.get("host") or "")
-        if not xh or is_pool_id(xh):
-            continue
-        if xh in detail_hosts:
-            target = pub_ev
-        elif xh not in non_detail_hosts and (x.get("state") in ("returned", "unlisted") or x.get("returned")):
-            continue
-        else:
-            target = priv_tr
-        for q in x.get("queues") or []:
-            if isinstance(q, dict) and q.get("project"):
-                target.add(str(q["project"]))
-    for sp in snap.get("projects") or []:
-        if not isinstance(sp, dict) or not sp.get("id"):
-            continue
-        pid = str(sp["id"])
-        c_hosts: list[Any] = []
-        comp = sp.get("compute")
-        if isinstance(comp, Mapping):
-            for k in ("hosts", "static_hosts", "borrowed_hosts"):
-                v = comp.get(k)
-                if isinstance(v, list):
-                    c_hosts.extend(v)
-        for k in ("compute_hosts", "hosts"):
-            v = sp.get(k)
-            if isinstance(v, list):
-                c_hosts.extend(v)
-        for ln in sp.get("lanes") or []:
-            if isinstance(ln, Mapping) and ln.get("host") and not ln.get("returned"):
-                c_hosts.append(ln["host"])
-        for q in sp.get("quiet") or []:
-            if isinstance(q, Mapping) and q.get("host"):
-                c_hosts.append(q["host"])
-        for hid in c_hosts:
-            shid = str(hid)
-            if shid and not is_pool_id(shid) and shid not in detail_hosts:
-                priv_tr.add(pid)
-                break
-    return pub_ev, priv_tr
-
-
-def _allow_other_sched_totals(pid: str, row: Mapping[str, Any], pub_ev: set[str], priv_tr: set[str]) -> bool:
-    """判定管理员调度表是否允许透传非本人项目的 totals（#1131）：
-    存在不可见私有机混入痕迹，或在可见主机上既无调度活动也无本机/occ/regs 证据（沉睡项目）时一律拒绝。"""
-    if pid in priv_tr:
-        return False
-    use_v = row.get("use")
-    has_sched_act = (
-        (isinstance(use_v, (int, float)) and not isinstance(use_v, bool) and float(use_v) > 0.0)
-        or bool(row.get("cards") or row.get("queued") or row.get("waiting"))
-    )
-    return has_sched_act or pid in pub_ev
+def _merge_sched_host_totals(raw_by_host: object, allowed_hosts: set[str]) -> dict[str, Any] | None:
+    """按允许主机集合（detail_hosts）从内部原始精度 totals_by_host 精确合并非本人项目 totals（#1131）。
+    无任何有效可见主机记录时返回 None，绝不回退全量 totals 或 snap.projects。"""
+    if not isinstance(raw_by_host, Mapping) or not allowed_hosts:
+        return None
+    picked = [
+        cloned
+        for hid, raw in raw_by_host.items()
+        if isinstance(hid, str) and hid and hid in allowed_hosts
+        and (cloned := DB.clone_project_totals(raw, keep_precision=True)) is not None
+        and (cloned["gpu_h"] > 0.0 or cloned["cpu_h"] > 0.0 or cloned["jobs"] > 0)
+    ]
+    if not picked:
+        return None
+    merged = DB.merge_project_totals(picked)
+    if merged["gpu_h"] <= 0.0 and merged["cpu_h"] <= 0.0 and merged["jobs"] <= 0:
+        return None
+    return cast(dict[str, Any], merged)
 
 
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
@@ -3218,7 +3148,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
     - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n（有自定义权重时附 people_w）及竞争期活跃人数 cpeople_n / 竞争期活跃总权重 cpeople_w，不泄露他人身份与明细；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
       排除仅在他人私有主机或他人个人共享机上运行的项目，扣减非 detail_hosts 的 cards/queued/waiting 贡献，并裁剪 focus/paused 中不可见主机引用；
-      totals 仅对本人项目及“在可见主机有活动证据且无不可见私有机痕迹”的非本人项目透传。"""
+      本人项目保留完整 totals，非本人项目仅按 detail_hosts 从内部 totals_by_host 精确合并，零历史私有机泄露；所有投影结果一律剥离内部 totals_by_host。"""
     if not isinstance(sc, dict):
         return sc
     all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
@@ -3254,6 +3184,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
             if p.get("id") not in own_projects:
                 continue
             np = dict(p)
+            np.pop("totals_by_host", None)
             if vis_hosts is not None:
                 _clean_sched_flags(np, vis_hosts)
             _attach_sched_totals(np, snap_totals)
@@ -3263,6 +3194,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         rows = []
         for p in all_ps:
             np = dict(p)
+            np.pop("totals_by_host", None)
             if str(p.get("id") or "") in own_projects:
                 _attach_sched_totals(np, snap_totals)
             else:
@@ -3271,7 +3203,6 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         return {**sc, "projects": rows, "people_n": people_n, **extra_sc}
 
     exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
-    pub_ev, priv_tr = _admin_sched_totals_sets(snap, detail_hosts)
     pool_only = bool(sc.get("pool_only"))
     priv_cards: dict[str, float] = {}
     priv_queued: dict[str, int] = {}
@@ -3306,6 +3237,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         if not pid or pid in exclude:
             continue
         np = dict(p)
+        raw_bh = np.pop("totals_by_host", None)
         allowed_h = own_hosts if pid in own_projects else detail_hosts
         _clean_sched_flags(np, allowed_h)
         if pid not in own_projects:
@@ -3315,8 +3247,9 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 np["queued"] = max(0, np["queued"] - priv_queued[pid])
             if pid in priv_waiting and isinstance(np.get("waiting"), int):
                 np["waiting"] = max(0, np["waiting"] - priv_waiting[pid])
-            if _allow_other_sched_totals(pid, np, pub_ev, priv_tr):
-                _attach_sched_totals(np, snap_totals)
+            merged_tot = _merge_sched_host_totals(raw_bh, detail_hosts)
+            if merged_tot is not None:
+                np["totals"] = merged_tot
             else:
                 np.pop("totals", None)
         else:

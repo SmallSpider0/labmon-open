@@ -212,11 +212,12 @@ class PageContractTest(LargeTest):
         owners = {"p-amy": "amy", "p-bob": "bob"}
         tmap = {"p-amy": {"gpu_h": 20.5, "cpu_h": 80.0, "jobs": 4, "by_gpu": [{"gpu": "NVIDIA A100", "gpu_h": 20.5}]},
                 "p-bob": {"gpu_h": 12.0, "cpu_h": 36.0, "jobs": 2, "by_gpu": [{"gpu": "NVIDIA A100", "gpu_h": 12.0}]}}
+        tbh = {"p-amy": {"srv-p": tmap["p-amy"]}, "p-bob": {"srv-p": tmap["p-bob"]}}
         with mock.patch.object(CF, "all_hosts", return_value=[h_cfg]), mock.patch.object(CF, "pools", return_value=pm), \
                 mock.patch.object(users, "_read", return_value={"users": um}), \
                 mock.patch.object(users, "owner_of", side_effect=lambda p, *_: owners.get(p)):
             pool_raw = PL.tick([entry], [], now, pool_map=pm)
-            sched_raw = overview.sched_view([entry], [], now, {"weight": {}}, {"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm, totals_map=tmap)
+            sched_raw = overview.sched_view([entry], [], now, {"weight": {}}, {"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm, totals_map=tmap, totals_by_host=tbh)
             snap = {"generated": now, "hosts": [entry], "projects": [], "colors": {}, "notices": [], "regs": [], "lan": {"ok": True, "since": None}, "fleet": None, "pool": pool_raw, "sched": sched_raw}
             v_adm = users.view(users.Ident("boss", "admin", frozenset({"read", "admin"}), "session", ""), snap, lite=True)
             v_usr = users.view(users.Ident("amy", "user", frozenset({"read", "project"}), "session", ""), snap, users.Access({"p-amy"}, {"srv-p"}, {"srv-p"}), lite=True)
@@ -226,6 +227,7 @@ class PageContractTest(LargeTest):
         self.assertTrue(any(r.get("active") is True and r["gpus"] > 0 for r in adm_p["user_stats"]))
         self.assertTrue(any(r.get("active") is True and r["queued"] > 0 for r in adm_p["user_stats"]))
         self.assertEqual({p["id"]: p["totals"]["gpu_h"] for p in v_adm["sched"]["projects"]}, {"p-amy": 20.5, "p-bob": 12.0})
+        self.assertTrue(all("totals_by_host" not in p for p in v_adm["sched"]["projects"] + v_usr["sched"]["projects"]))
         self.assertEqual([p["id"] for p in v_usr["sched"]["projects"]], ["p-amy"])
         for k in ("shares", "members", "member_weights"):
             self.assertNotIn(k, usr_p)

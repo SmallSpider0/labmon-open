@@ -446,10 +446,16 @@ def overview() -> dict:
             "sched": {"cap_min": 30.0, "hl_h": 24.0, "use_sum": 22.1, "cuse_sum": 22.1, "contended": False, "pool_only": False, "projects": [
                 {"id": "proj-a", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 1, "use": 18.9, "cards": 1.0, "queued": 2, "waiting": 2, "wait_avg": 12.5, "wait_n": 3, "focus": {"until": NOW + 6 * H, "hosts": None}, "paused": None,
                  "totals": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
-                            "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]}},
+                            "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]},
+                 "totals_by_host": {"srv-a": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]}}},
                 {"id": "proj-b", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 2, "use": 3.2, "cards": 1.0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": None, "paused": {"until": None, "hosts": ["srv-a"], "by": {"srv-a": "amy"}},
                  "totals": {"gpu_h": 68.4, "cpu_h": 312.5, "jobs": 15, "gpu_since": int(NOW - 20 * 86400), "cpu_since": int(NOW - 20 * 86400),
-                            "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 45.2}, {"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]}}]},
+                            "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 45.2}, {"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]},
+                 "totals_by_host": {"srv-a": {"gpu_h": 45.2, "cpu_h": 200.0, "jobs": 10, "gpu_since": int(NOW - 20 * 86400), "cpu_since": int(NOW - 20 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 45.2}]},
+                                    "srv-b": {"gpu_h": 23.2, "cpu_h": 112.5, "jobs": 5, "gpu_since": int(NOW - 15 * 86400), "cpu_since": int(NOW - 15 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]}}}]},
             "projects": [
                 {"id": "proj-a", "title": "Alpha 实验", "owner": "amy", "alerts": 1, "alert_msgs": ["srv-a 数据盘 只剩 12.5 GiB"],
                  "generated": NOW - 120, "no_work_since": None,
@@ -1936,7 +1942,8 @@ def overview_multigpu() -> dict:
         "cuse_sum": 31.6,
         "contended": True,
         "projects": [
-            *d["sched"]["projects"],
+            {**d["sched"]["projects"][0], "totals_by_host": {"gpu4-a": d["sched"]["projects"][0]["totals"]}},
+            {**d["sched"]["projects"][1], "totals_by_host": {"gpu1-b": d["sched"]["projects"][1]["totals"]}},
             {
                 "id": "proj-member", "person": "PERSON3", "pk": "9c4d2a7e1f08", "puse": 9.5, "pw": 1, "w": 1, "use": 9.5,
                 "cards": 1.0, "queued": 1, "waiting": 0, "wait_avg": 8.0, "wait_n": 2, "focus": None, "paused": None,
@@ -1944,6 +1951,13 @@ def overview_multigpu() -> dict:
                     "gpu_h": 96.8, "cpu_h": 420.0, "jobs": 16,
                     "gpu_since": int(NOW - 18 * 86400), "cpu_since": int(NOW - 12 * 86400),
                     "by_gpu": [{"gpu": "NVIDIA A100-SXM4-40GB", "gpu_h": 64.2}, {"gpu": "NVIDIA L40", "gpu_h": 32.6}],
+                },
+                "totals_by_host": {
+                    "gpu4-a": {
+                        "gpu_h": 96.8, "cpu_h": 420.0, "jobs": 16,
+                        "gpu_since": int(NOW - 18 * 86400), "cpu_since": int(NOW - 12 * 86400),
+                        "by_gpu": [{"gpu": "NVIDIA A100-SXM4-40GB", "gpu_h": 64.2}, {"gpu": "NVIDIA L40", "gpu_h": 32.6}],
+                    },
                 },
             },
         ],

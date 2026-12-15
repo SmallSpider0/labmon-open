@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures  # noqa: E402
 
+from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon.records import records  # noqa: E402
 from tests.sizes import MediumTest, SmallTest  # noqa: E402
@@ -1079,98 +1080,98 @@ class ViewTest(UsersBase, SmallTest):
         vu_zero = U.view(amy, {**snap, "sched": sc_zero}, U.Access({"p-amy"}, set(), set()))
         self.assertEqual((vu_zero["sched"]["cpeople_n"], vu_zero["sched"]["cpeople_w"]), (0, 0.0))
 
-    def test_clean_sched_totals_admin_and_user_isolation(self):
-        """#1131：管理员调度表透传普通成员公共/池项目 totals（即使不在 admin projects），排除他人纯私有机项目；普通用户零泄露。"""
+    def test_clean_sched_totals_codex_p1_and_mixed_host_isolation(self):
+        """#1131：真实 DB.project_usage_totals_pair + users.view 验证历史私有机迁公零泄露、混合主机精准合并可见主机且剥离 totals_by_host。"""
+        now = 1795140000.0
         boss = U.Ident("boss", "admin", frozenset({"read", "write", "admin"}), "session", "s0")
         amy = U.Ident("amy", "user", frozenset({"read", "write"}), "session", "s1")
-        t_boss = {"gpu_h": 12.0, "cpu_h": 40.0, "jobs": 3, "by_gpu": [{"gpu": "A100", "gpu_h": 12.0}]}
-        t_amy = {"gpu_h": 96.5, "cpu_h": 320.0, "jobs": 14, "by_gpu": [{"gpu": "H100", "gpu_h": 96.5}]}
-        t_fb = {"gpu_h": 28.0, "cpu_h": 90.0, "jobs": 5, "by_gpu": [{"gpu": "L40", "gpu_h": 28.0}]}
-        t_priv = {"gpu_h": 55.0, "cpu_h": 100.0, "jobs": 8}
-        h_pub = {"id": "h-pub", "pool_id": "p1", "status": {"running": [{"project": "p-amy", "name": "j1"}]}}
-        h_priv = {"id": "h-priv", "status": {"running": [{"project": "p-priv", "name": "jp"}]}}
+        # 1) p-migrated 曾在私有机 h-priv 跑过 9 卡·时 RTX4090，后已从快照 done/occ/regs 完全消失，仅在公共机活跃；
+        # 2) p-mix 在 h-pub 跑 1 卡·时 A6000 + 在 h-priv 跑 9 卡·时 RTX4090；
+        # 3) p-boss 为管理员本人项目（含自用机/历史累计）。
+        with mock.patch("labmon.lease.primary", return_value=True):
+            DB.keep_usage("h-priv", [
+                {"s": now - 7200, "t": now - 3600, "n": "m1", "p": "p-migrated", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 9.0, "gpu": "RTX 4090", "cpu_s": 36000.0},
+                {"s": now - 7200, "t": now - 3600, "n": "x1", "p": "p-mix", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 9.0, "gpu": "RTX 4090", "cpu_s": 36000.0},
+            ], t=now, keep_s=30 * 86400)
+            DB.keep_usage("h-pub", [
+                {"s": now - 7200, "t": now - 3600, "n": "x2", "p": "p-mix", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A6000", "cpu_s": 3600.0},
+                {"s": now - 7200, "t": now - 3600, "n": "b1", "p": "p-boss", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 2.0, "gpu": "A100", "cpu_s": 7200.0},
+            ], t=now, keep_s=30 * 86400)
+        tot_all, tot_bh = DB.project_usage_totals_pair(projects=["p-boss", "p-migrated", "p-mix"])
+        h_pub = {"id": "h-pub", "pool_id": "p1", "status": {"running": [{"project": "p-migrated", "name": "pub_j"}]}}
+        h_priv = {"id": "h-priv", "status": {"running": []}}
         hcfg = [{"id": "h-pub", "worker_home": "/w"}, {"id": "h-priv", "owner": "amy", "worker_home": "/p"}]
         sc = {
             "cap_min": 30.0, "hl_h": 24.0, "use_sum": 10.0, "cuse_sum": 10.0, "contended": True, "pool_only": False,
             "projects": [
-                {"id": "p-boss", "person": "BOSS", "pk": "k0", "puse": 2.0, "pw": 1, "w": 1, "use": 2.0, "cards": 0, "queued": 0, "waiting": 0, "totals": t_boss},
-                {"id": "p-amy", "person": "AMY", "pk": "k1", "puse": 5.0, "pw": 1, "w": 1, "use": 5.0, "cards": 1, "queued": 0, "waiting": 0, "totals": t_amy},
-                {"id": "p-fb", "person": "AMY", "pk": "k1", "puse": 1.0, "pw": 1, "w": 1, "use": 1.0, "cards": 0, "queued": 0, "waiting": 0},
-                {"id": "p-priv", "person": "AMY", "pk": "k1", "puse": 2.0, "pw": 1, "w": 1, "use": 2.0, "cards": 1, "queued": 0, "waiting": 0, "totals": t_priv},
+                {"id": "p-boss", "person": "BOSS", "pk": "k0", "puse": 2.0, "pw": 1, "w": 1, "use": 2.0, "cards": 0, "queued": 0, "waiting": 0,
+                 "totals": tot_all["p-boss"], "totals_by_host": tot_bh["p-boss"]},
+                {"id": "p-migrated", "person": "AMY", "pk": "k1", "puse": 4.0, "pw": 1, "w": 1, "use": 4.0, "cards": 1, "queued": 0, "waiting": 0,
+                 "totals": tot_all["p-migrated"], "totals_by_host": tot_bh["p-migrated"]},
+                {"id": "p-mix", "person": "AMY", "pk": "k1", "puse": 4.0, "pw": 1, "w": 1, "use": 4.0, "cards": 0, "queued": 0, "waiting": 0,
+                 "totals": tot_all["p-mix"], "totals_by_host": {**tot_bh["p-mix"], "": {"gpu_h": 50.0, "cpu_h": 100.0, "jobs": 5}}},
             ],
         }
-        snap = {
-            "generated": 1000.0, "hosts": [h_pub, h_priv], "sched": sc,
-            "projects": [
-                {"id": "p-boss", "title": "Boss", "owner": "boss", "totals": t_boss},
-                {"id": "p-amy", "title": "AmyPub", "owner": "amy", "totals": t_amy},
-                {"id": "p-fb", "title": "AmyOldSnap", "owner": "amy", "totals": t_fb},
-                {"id": "p-priv", "title": "AmyPriv", "owner": "amy", "totals": t_priv},
-            ],
-        }
-        owners = {"p-boss": "boss", "p-amy": "amy", "p-fb": "amy", "p-priv": "amy"}
+        snap = {"generated": now, "hosts": [h_pub, h_priv], "sched": sc,
+                "projects": [{"id": pid, "owner": "boss" if pid == "p-boss" else "amy", "totals": tot_all[pid]} for pid in ("p-boss", "p-migrated", "p-mix")]}
+        owners = {"p-boss": "boss", "p-migrated": "amy", "p-mix": "amy"}
         with mock.patch.object(U, "user_hosts", return_value=hcfg), \
                 mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
                 mock.patch.object(U, "admin_projects", return_value={"p-boss"}):
             va = U.view(boss, snap)
-            vu = U.view(amy, snap, U.Access({"p-amy", "p-fb"}, {"h-pub", "h-priv"}, {"h-pub", "h-priv"}))
-        self.assertEqual([p["id"] for p in va["projects"]], ["p-boss"])
+            vu = U.view(amy, snap, U.Access({"p-migrated", "p-mix"}, {"h-pub", "h-priv"}, {"h-pub", "h-priv"}))
         adm_by = {p["id"]: p for p in va["sched"]["projects"]}
-        self.assertEqual(set(adm_by), {"p-boss", "p-amy", "p-fb"})
-        self.assertEqual(adm_by["p-amy"]["totals"], t_amy)
-        self.assertEqual(adm_by["p-fb"]["totals"], t_fb)
-        self.assertNotIn("p-priv", adm_by)
-        adm_by["p-amy"]["totals"]["by_gpu"][0]["gpu_h"] = 999.0
-        self.assertEqual(t_amy["by_gpu"][0]["gpu_h"], 96.5)
+        self.assertEqual(adm_by["p-boss"]["totals"]["gpu_h"], 2.0)
+        self.assertNotIn("totals", adm_by["p-migrated"], "历史私有机任务迁公后公共机为 0 时绝不泄露旧私有机用量")
+        self.assertEqual(adm_by["p-mix"]["totals"]["gpu_h"], 1.0)
+        self.assertEqual(adm_by["p-mix"]["totals"]["by_gpu"], [{"gpu": "A6000", "gpu_h": 1.0}])
+        self.assertNotIn("RTX 4090", json.dumps(va["sched"], ensure_ascii=False))
+        self.assertNotIn("totals_by_host", json.dumps(va["sched"], ensure_ascii=False))
+        self.assertNotIn("totals_by_host", json.dumps(vu["sched"], ensure_ascii=False))
         usr_by = {p["id"]: p for p in vu["sched"]["projects"]}
-        self.assertEqual(set(usr_by), {"p-amy", "p-fb"})
-        self.assertEqual(usr_by["p-amy"]["totals"], t_amy)
-        self.assertEqual(usr_by["p-fb"]["totals"], t_fb)
-        self.assertNotIn("p-boss", json.dumps(vu["sched"], ensure_ascii=False))
+        self.assertEqual((usr_by["p-mix"]["totals"]["gpu_h"], set(usr_by)), (10.0, {"p-migrated", "p-mix"}))
 
-    def test_clean_sched_totals_mixed_dormant_and_malformed_guards(self):
-        """#1131 P1/P2-2：混合主机非本人项目、沉睡无证据项目剥离 totals；非法 totals/by_gpu 隔离不泄露引用。"""
+    def test_clean_sched_totals_malformed_and_fallback_guards(self):
+        """#1131 P2-2：本人行非法 totals 回退/剥离脏引用、by_gpu 过滤深拷；非本人行无 totals_by_host 绝不回退全量 totals。"""
         boss = U.Ident("boss", "admin", frozenset({"read", "write", "admin"}), "session", "s0")
         t_ok = {"gpu_h": 24.0, "cpu_h": 80.0, "jobs": 6, "by_gpu": [{"gpu": "A100", "gpu_h": 24.0}]}
         bad_list: list = []
         bad_by_gpu: list = [[], {"gpu": {"toString": 0}, "gpu_h": 3.0}, {"gpu": "L40", "gpu_h": 5.0}]
-        h_pub = {"id": "h-pub", "status": {"running": [{"project": "p-mix", "name": "j1"}, {"project": "p-pub", "name": "j2"}]}}
-        h_priv = {"id": "h-priv", "status": {"running": [{"project": "p-mix", "name": "j3"}]}}
-        hcfg = [{"id": "h-pub", "worker_home": "/w"}, {"id": "h-priv", "owner": "amy", "worker_home": "/p"}]
+        h_pub = {"id": "h-pub", "status": {"running": [{"project": "p-other", "name": "j1"}]}}
+        hcfg = [{"id": "h-pub", "worker_home": "/w"}]
         sc = {
-            "cap_min": 30.0, "hl_h": 24.0, "use_sum": 12.0, "cuse_sum": 12.0, "contended": True, "pool_only": False,
+            "cap_min": 30.0, "hl_h": 24.0, "use_sum": 6.0, "cuse_sum": 6.0, "contended": False, "pool_only": False,
             "projects": [
-                {"id": "p-pub", "person": "AMY", "pk": "k1", "puse": 4.0, "pw": 1, "w": 1, "use": 4.0, "cards": 1, "queued": 0, "waiting": 0, "totals": {}},
-                {"id": "p-mix", "person": "AMY", "pk": "k1", "puse": 5.0, "pw": 1, "w": 1, "use": 5.0, "cards": 2, "queued": 0, "waiting": 0, "totals": t_ok},
-                {"id": "p-comp", "person": "AMY", "pk": "k1", "puse": 2.0, "pw": 1, "w": 1, "use": 2.0, "cards": 0, "queued": 0, "waiting": 0, "totals": t_ok},
-                {"id": "p-sleep", "person": "AMY", "pk": "k1", "puse": 0.0, "pw": 1, "w": 1, "use": 0.0, "cards": 0, "queued": 0, "waiting": 0, "totals": t_ok},
+                {"id": "p-boss-fb", "person": "BOSS", "pk": "k0", "puse": 1.0, "pw": 1, "w": 1, "use": 1.0, "cards": 0, "queued": 0, "waiting": 0, "totals": {}},
                 {"id": "p-boss-bad", "person": "BOSS", "pk": "k0", "puse": 1.0, "pw": 1, "w": 1, "use": 1.0, "cards": 0, "queued": 0, "waiting": 0, "totals": bad_list},
-                {"id": "p-boss-bg", "person": "BOSS", "pk": "k0", "puse": 0.5, "pw": 1, "w": 1, "use": 0.5, "cards": 0, "queued": 0, "waiting": 0,
+                {"id": "p-boss-bg", "person": "BOSS", "pk": "k0", "puse": 1.0, "pw": 1, "w": 1, "use": 1.0, "cards": 0, "queued": 0, "waiting": 0,
                  "totals": {"gpu_h": 5.0, "cpu_h": 10.0, "jobs": 1, "by_gpu": bad_by_gpu}},
+                {"id": "p-other", "person": "AMY", "pk": "k1", "puse": 3.0, "pw": 1, "w": 1, "use": 3.0, "cards": 1, "queued": 0, "waiting": 0, "totals": t_ok},
             ],
         }
         snap = {
-            "generated": 1000.0, "hosts": [h_pub, h_priv], "sched": sc,
-            "regs": [{"host": "old-id", "state": "unlisted", "queues": [{"project": "p-pub"}]}],
+            "generated": 1000.0, "hosts": [h_pub], "sched": sc,
             "projects": [
-                {"id": "p-pub", "title": "Pub", "owner": "amy", "totals": t_ok},
-                {"id": "p-mix", "title": "Mix", "owner": "amy", "totals": t_ok},
-                {"id": "p-comp", "title": "CompPriv", "owner": "amy", "compute_hosts": ["h-pub", "h-priv"], "totals": t_ok},
-                {"id": "p-sleep", "title": "Sleep", "owner": "amy", "totals": t_ok},
-                {"id": "p-boss-bad", "title": "BossBad", "owner": "boss", "totals": []},
+                {"id": "p-boss-fb", "owner": "boss", "totals": t_ok},
+                {"id": "p-boss-bad", "owner": "boss", "totals": []},
+                {"id": "p-other", "owner": "amy", "totals": t_ok},
             ],
         }
-        owners = {"p-pub": "amy", "p-mix": "amy", "p-comp": "amy", "p-sleep": "amy", "p-boss-bad": "boss", "p-boss-bg": "boss"}
+        owners = {"p-boss-fb": "boss", "p-boss-bad": "boss", "p-boss-bg": "boss", "p-other": "amy"}
         with mock.patch.object(U, "user_hosts", return_value=hcfg), \
                 mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)), \
-                mock.patch.object(U, "admin_projects", return_value={"p-boss-bad", "p-boss-bg"}):
+                mock.patch.object(U, "admin_projects", return_value={"p-boss-fb", "p-boss-bad", "p-boss-bg"}):
             va = U.view(boss, snap)
         adm = {p["id"]: p for p in va["sched"]["projects"]}
-        self.assertEqual(adm["p-pub"]["totals"], t_ok)
-        for hidden_tot_pid in ("p-mix", "p-comp", "p-sleep", "p-boss-bad"):
-            self.assertNotIn("totals", adm[hidden_tot_pid], f"{hidden_tot_pid} 不应透传 totals")
+        self.assertEqual(adm["p-boss-fb"]["totals"], t_ok)
+        self.assertNotIn("totals", adm["p-boss-bad"])
+        self.assertNotIn("totals", adm["p-other"], "非本人项目无 totals_by_host 时绝不回退全量 totals 或 snap.projects")
         self.assertEqual(adm["p-boss-bg"]["totals"]["by_gpu"], [{"gpu": "L40", "gpu_h": 5.0}])
         self.assertIsNot(adm["p-boss-bg"]["totals"]["by_gpu"], bad_by_gpu)
+        # 简化分支（无 detail_hosts）：剥离非本人 totals 与所有 totals_by_host
+        plain = U._clean_sched(sc, {"p-boss-fb"}, keep_others=True)
+        plain_by = {p["id"]: p for p in plain["projects"]}
+        self.assertNotIn("totals", plain_by["p-other"])
 
     def _shared_jobs(self):
         return {

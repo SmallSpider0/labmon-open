@@ -1620,13 +1620,13 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
-    # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库并回填 totals，避免重复提取逻辑（#1131）
+    # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库同时取全量 totals 与按主机拆桶 totals_by_host（#1131）
     sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg)
     all_pids = list(dict.fromkeys([
         *(p["id"] for p in projects if p.get("id")),
         *(sp["id"] for sp in ((sched_data or {}).get("projects") or []) if sp.get("id")),
     ]))
-    active_totals = DB.project_usage_totals(
+    active_totals, active_by_host = DB.project_usage_totals_pair(
         projects=all_pids,
         hosts=all_view_hosts,
         now=t,
@@ -1634,7 +1634,13 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     if isinstance(sched_data, dict):
         for sp in sched_data.get("projects") or []:
             if isinstance(sp, dict) and sp.get("id"):
-                sp["totals"] = DB.clone_project_totals(active_totals.get(sp["id"])) or DB.empty_project_totals()
+                pid = sp["id"]
+                sp["totals"] = DB.clone_project_totals(active_totals.get(pid)) or DB.empty_project_totals()
+                bh = active_by_host.get(pid)
+                sp["totals_by_host"] = (
+                    {hid: cloned for hid, raw in bh.items() if (cloned := DB.clone_project_totals(raw, keep_precision=True)) is not None}
+                    if bh else {}
+                )
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "host_active_projects": host_active,      # 各主机最近在线活跃项目（含 slot，供掉线当轮按需推送回退，#489）
@@ -1760,7 +1766,8 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
 
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
-               totals_map: Mapping[str, Any] | None = None) -> dict | None:
+               totals_map: Mapping[str, Any] | None = None,
+               totals_by_host: Mapping[str, Mapping[str, Any]] | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
     有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（各池 pool_hosts 互斥不重复），
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
@@ -1845,6 +1852,12 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         }
         if totals_map is not None:
             row["totals"] = DB.clone_project_totals(totals_map.get(pid)) or DB.empty_project_totals()
+        if totals_by_host is not None:
+            bh = totals_by_host.get(pid)
+            row["totals_by_host"] = (
+                {str(hid): cloned for hid, raw in bh.items() if hid and (cloned := DB.clone_project_totals(raw, keep_precision=True)) is not None}
+                if isinstance(bh, Mapping) else {}
+            )
         out.append(row)
     return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3),
             "cuse_sum": round(sum(cuse_raw.values()), 3), "contended": bool(sh.get("contended")),
