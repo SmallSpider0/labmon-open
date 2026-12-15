@@ -1697,8 +1697,8 @@ function registerProjectKpiDrawer(ctx) {
     const C = pjCtx(S, {events: {}, occ: {}, colors: {}});
     const h = app(C); clean(h, "#733 KPI 卡片");
 
-    // 6 张卡片均具备 data-kpi 与轻提示
-    for (const id of ["done", "gpu", "mem", "cpu", "jobs", "disk"]) {
+    // 7 张卡片均具备 data-kpi 与轻提示（含 #1131 累计用量并列卡片）
+    for (const id of ["done", "gpu", "mem", "cpu", "jobs", "disk", "usage"]) {
       has(h, `data-kpi="${id}"`, `缺少 ${id} KPI 卡片`);
     }
 
@@ -2284,7 +2284,7 @@ function registerProjectBottleneck920(ctx) {
 }
 
 function registerProjectPlanCols(ctx) {
-  const {ok, t, clean, has, tips, raw, PJ, EVN, pjCtx, app} = ctx;
+  const {ok, t, clean, has, tips, raw, PJ, EVN, pjCtx, app, fire, el} = ctx;
   t("project", "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）", () => {
     const big = JSON.parse(JSON.stringify(PJ));
     const etaCrossDay = big.now + 3 * 86400;
@@ -2306,17 +2306,72 @@ function registerProjectPlanCols(ctx) {
     ok(!rc.includes('style="width:92px;'), "运行中进度文本不应再写死 width:92px");
     has(rc, "min-width:92px;flex:none;text-align:right", "运行中进度文本应使用 min-width:92px;flex:none 自适应大步数");
   });
-  t("project", "项目页顶栏累计用量胶囊与悬停拆分、零记录隐藏与转义（#1128）", () => {
-    const p1 = structuredClone(PJ);
-    p1.totals = {gpu_h: 142.5, cpu_h: 680.0, jobs: 12, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: 'A100<i id=x><script>alert(1)</script>', gpu_h: 142.5}]};
-    const A = pjCtx(p1, EVN), h = app(A); clean(h, "带累计用量的项目页");
-    has(h, "累计 142.5 卡·时 · 680 核·时");
+  t("project", "项目页累计用量并列 KPI 卡片（#1131）：移出顶栏胶囊、多卡型分段条、单卡/纯CPU/实测0核/无记录态与点击详情抽屉", () => {
+    const pMulti = structuredClone(PJ);
+    pMulti.totals = {
+      gpu_h: 142.5, cpu_h: 680.0, jobs: 12, gpu_since: 1790000000, cpu_since: 1790000000,
+      by_gpu: [
+        {gpu: 'A100<i id=x><script>alert(1)</script>', gpu_h: 100.5},
+        {gpu: "RTX A6000", gpu_h: 42.0},
+        {gpu: {toString: 0}, gpu_h: 9.0},
+      ],
+    };
+    const A = pjCtx(pMulti, EVN), h = app(A); clean(h, "多卡型累计用量项目页");
+    ok(!h.includes("proj-tot"), "项目页顶栏不再渲染 proj-tot 胶囊");
+    const iDisk = h.indexOf('data-kpi="disk"'), iUsage = h.indexOf('data-kpi="usage"');
+    ok(iDisk > 0 && iUsage > iDisk, "累计用量 KPI 卡片应并列在磁盘余量卡片之后");
+    const uCard = h.slice(iUsage);
+    has(uCard, "累计用量"); has(uCard, "142.5<small> 卡·时</small>");
+    has(uCard, 'class="meter"', "多卡型应渲染彩色分段条");
+    has(uCard, "CPU 680 核·时 · 12 个任务");
     const tt = tips(h);
     ok(!raw(tt), "累计用量悬停中的卡型名必须转义");
-    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "项目页悬停应展示任务数、统计起点与口径");
+    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "悬停应展示任务数、统计起点与口径");
+    // 点击弹出详情抽屉
+    fire(A, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
+    const bd = el(A, "kpi-modal-bd").innerHTML; clean(bd, "累计用量详情抽屉");
+    has(bd, "按卡型累计"); has(bd, "汇总指标"); has(bd, "100.5 卡·时"); has(bd, "42 卡·时"); has(bd, "680 核·时"); has(bd, "12 个");
+    ok(!bd.includes("9 卡·时"), "非法非字符串 gpu 键应被安全忽略且不抛异常");
+    ok(!raw(bd), "详情抽屉中的卡型名必须转义");
+
+    // 单卡型 + 1 GPU + 9 纯 CPU 混合（P2-3）：卡型明细不把总 jobs=10 伪造为 GPU 任务数；无 cpu_since 标 CPU 核·时暂缺
+    const pOne = structuredClone(PJ);
+    pOne.totals = {gpu_h: 36.2, cpu_h: 0, jobs: 10, gpu_since: 1790000000, by_gpu: [{gpu: "RTX 4090", gpu_h: 36.2}]};
+    const AOne = pjCtx(pOne, EVN), hOne = app(AOne); clean(hOne, "单卡型累计用量项目页");
+    const cOne = hOne.slice(hOne.indexOf('data-kpi="usage"'), hOne.indexOf('</div><div class="cols"'));
+    has(cOne, "36.2<small> 卡·时</small>"); has(cOne, "CPU 核·时暂缺 · 10 个任务"); has(cOne, "RTX 4090");
+    ok(!cOne.includes('class="meter"'), "单卡型不画多卡型分段条");
+    fire(AOne, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
+    const bdOne = el(AOne, "kpi-modal-bd").innerHTML;
+    const gpuSecOne = bdOne.slice(bdOne.indexOf("按卡型累计"), bdOne.indexOf("汇总指标"));
+    has(gpuSecOne, "占比 100%");
+    ok(!gpuSecOne.includes("计入 10 个任务") && !gpuSecOne.includes("自 "), "卡型明细不得伪造任务数或拼入项目级起算日");
+
+    // P2-4：实测 CPU 为 0（cpu_since 有值）时不误标「CPU 核·时暂缺」
+    const pZeroCpu = structuredClone(PJ);
+    pZeroCpu.totals = {gpu_h: 12.0, cpu_h: 0, jobs: 2, gpu_since: 1790000000, cpu_since: 1790000000, by_gpu: [{gpu: "A100", gpu_h: 12.0}]};
+    const hZeroCpu = app(pjCtx(pZeroCpu, EVN)); clean(hZeroCpu, "实测 0 核时项目页");
+    has(hZeroCpu, "CPU 0 核·时 · 2 个任务");
+    ok(!hZeroCpu.includes("CPU 核·时暂缺"), "已有 cpu_since 时不应误标 CPU 核·时暂缺");
+
+    // P2-4：gpu_h=0 且 cpu_h>0 时，无 GPU 记录标「无 GPU 记录」，有 gpu_since 时不硬贴「纯 CPU」
+    const pCpu = structuredClone(PJ);
+    pCpu.totals = {gpu_h: 0, cpu_h: 48.5, jobs: 6, cpu_since: 1790000000};
+    const hCpu = app(pjCtx(pCpu, EVN)); clean(hCpu, "无 GPU 记录项目页");
+    has(hCpu, "48.5<small> 核·时</small>"); has(hCpu, "6 个任务 · 无 GPU 记录");
+    const pTinyGpu = structuredClone(PJ);
+    pTinyGpu.totals = {gpu_h: 0, cpu_h: 48.5, jobs: 6, gpu_since: 1790000000, cpu_since: 1790000000};
+    const hTinyGpu = app(pjCtx(pTinyGpu, EVN));
+    ok(!hTinyGpu.includes("纯 CPU") && !hTinyGpu.includes("无 GPU 记录"), "存在 gpu_since 时不应硬贴纯 CPU 或无 GPU 记录");
+
+    // 零记录项目：仍稳定渲染卡片并可打开抽屉查看口径说明
     const p0 = structuredClone(PJ);
     p0.totals = {gpu_h: 0, cpu_h: 0, jobs: 0};
-    ok(!app(pjCtx(p0, EVN)).includes("proj-tot"), "零记录项目页顶栏应隐藏累计用量胶囊");
+    const A0 = pjCtx(p0, EVN), h0 = app(A0); clean(h0, "零记录项目页");
+    ok(!h0.includes("proj-tot"), "零记录项目页顶栏无 proj-tot 胶囊");
+    has(h0, 'data-kpi="usage"'); has(h0, "暂无已完成或在跑记录");
+    fire(A0, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
+    has(el(A0, "kpi-modal-bd").innerHTML, "永久累计");
   });
 }
 

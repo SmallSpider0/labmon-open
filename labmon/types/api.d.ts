@@ -162,6 +162,44 @@ export interface ProjectTotals {
   by_gpu?: readonly {gpu: string; gpu_h: number}[];
 }
 
+export interface SchedFlag {
+  until?: number | null;
+  hosts?: readonly string[] | null;
+  by?: string | Readonly<Record<string, string | null>> | null;
+}
+
+export interface SchedProject {
+  id: string;
+  person?: string | null;
+  pk?: string | null;
+  puse: number;
+  pw?: number;
+  w: number;
+  use: number;
+  cards: number;
+  queued: number;
+  waiting: number;
+  wait_avg: number | null;
+  wait_n: number;
+  focus: SchedFlag | null;
+  paused: SchedFlag | null;
+  totals?: ProjectTotals;
+}
+
+export interface SchedSnap {
+  cap_min: number;
+  hl_h: number;
+  use_sum: number;
+  cuse_sum?: number;
+  contended?: boolean;
+  pool_only?: boolean;
+  people_n?: number;
+  people_w?: number;
+  cpeople_n?: number;
+  cpeople_w?: number;
+  projects: readonly SchedProject[];
+}
+
 export interface ArchivedProject {
   id: string;
   title?: string;
@@ -186,6 +224,7 @@ export interface OverviewSnap {
     totals?: ProjectTotals;
   }[];
   archived?: readonly ArchivedProject[];
+  sched?: SchedSnap | null;
   colors: Readonly<Record<string, string>>;
   notices: readonly string[];
   regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];

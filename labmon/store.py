@@ -53,7 +53,7 @@ _MergeItem = Tuple[float, int, str, int, JsonRow]
 _Recent = Dict[Tuple[object, ...], List[JsonRow]]
 _TotalsRow = Tuple[str, str, float, float, int, Union[float, None], Union[float, None]]
 _TotalsBucket = List[Any]   # [gpu_h, cpu_h, jobs, gpu_since, cpu_since]
-_TotalsDeltas = Dict[Tuple[str, str], _TotalsBucket]
+_TotalsDeltas = Dict[Tuple[str, str, str], _TotalsBucket]   # (project, host, gpu) -> bucket
 _Index = TypeVar("_Index")
 _WriteFunc = TypeVar("_WriteFunc", bound=Callable[..., object])
 
@@ -90,8 +90,9 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 UNKNOWN_GPU_LABEL = "未知型号"
+_TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
 DB_NAME = "labmon.db"
 MIGRATED_SUFFIX = ".migrated"
 USAGE_KEEP_S = 30 * 86400        # usage 表保留期（30 天，overview / waits 共用）
@@ -424,6 +425,22 @@ _SCHEMA_STEPS = {
             PRIMARY KEY (project, gpu)
         )
     """,),
+    4: (
+        """
+        CREATE TABLE IF NOT EXISTS project_host_totals (
+            project TEXT NOT NULL,
+            host TEXT NOT NULL,
+            gpu TEXT NOT NULL DEFAULT '',
+            gpu_h REAL NOT NULL DEFAULT 0.0,
+            cpu_h REAL NOT NULL DEFAULT 0.0,
+            jobs INTEGER NOT NULL DEFAULT 0,
+            gpu_since REAL,
+            cpu_since REAL,
+            PRIMARY KEY (project, host, gpu)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_project_host_totals_proj ON project_host_totals(project)",
+    ),
 }
 
 
@@ -446,6 +463,95 @@ def _as_num(val: object) -> float | None:
 def empty_project_totals() -> ProjectTotals:
     """无用量记录时的空累计结构（唯一默认形态）。"""
     return {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0}
+
+
+def clone_project_totals(tot: object, *, keep_precision: bool = False) -> dict[str, Any] | None:
+    """校验并深拷贝 ProjectTotals（唯一归一化复制入口，#1131）：
+    - 仅接受含合法数值字段（gpu_h / cpu_h / jobs 至少一项有效）的 Mapping，无效或空 dict 返回 None；
+    - 空桶（gpu_h <= 0 且 cpu_h <= 0 且 jobs <= 0）净化为干净空结构，绝不保留脏 gpu_since/cpu_since/by_gpu；
+    - gpu_h <= 0 时不保留脏 gpu_since 与 by_gpu；by_gpu 仅保留 gpu 为字符串且 gpu_h > 0 的条目并深拷；
+    - keep_precision=True 供内部按主机拆桶与合并透传，保留原始浮点精度防提前舍入漂移。"""
+    if not isinstance(tot, Mapping):
+        return None
+    gh_raw = _as_num(tot.get("gpu_h"))
+    ch_raw = _as_num(tot.get("cpu_h"))
+    jobs_raw = _as_num(tot.get("jobs"))
+    if gh_raw is None and ch_raw is None and jobs_raw is None:
+        return None
+    gh = max(0.0, gh_raw or 0.0)
+    ch = max(0.0, ch_raw or 0.0)
+    jobs = max(0, int(round(jobs_raw or 0.0)))
+    if gh <= 0.0 and ch <= 0.0 and jobs <= 0:
+        return cast(dict[str, Any], empty_project_totals())
+    out: dict[str, Any] = {
+        "gpu_h": gh if keep_precision else round(gh, 3),
+        "cpu_h": ch if keep_precision else round(ch, 3),
+        "jobs": jobs,
+    }
+    if gh > 0.0:
+        gs = _as_num(tot.get("gpu_since"))
+        if gs is not None and gs > 0:
+            out["gpu_since"] = int(gs)
+        raw_bg = tot.get("by_gpu")
+        if isinstance(raw_bg, list):
+            by_gpu: list[dict[str, Any]] = []
+            for item in raw_bg:
+                if not isinstance(item, Mapping):
+                    continue
+                gname = item.get("gpu")
+                gval = _as_num(item.get("gpu_h"))
+                if isinstance(gname, str) and gval is not None and gval > 0.0:
+                    by_gpu.append({"gpu": gname, "gpu_h": gval if keep_precision else round(gval, 3)})
+            if by_gpu:
+                out["by_gpu"] = by_gpu
+    cs = _as_num(tot.get("cpu_since"))
+    if cs is not None and cs > 0 and (ch > 0.0 or jobs > 0):
+        out["cpu_since"] = int(cs)
+    return out
+
+
+def merge_project_totals(items: Iterable[Mapping[str, Any]]) -> ProjectTotals:
+    """将多个 ProjectTotals（如多台可见主机的原始精度分桶）精确合并并统一在终态舍入（唯一实现，#1131）。
+    自动跳过无有效贡献的空桶，防止空桶携带脏 gpu_since / cpu_since / by_gpu 污染结果。"""
+    gpu_h = 0.0
+    cpu_h = 0.0
+    jobs = 0
+    gpu_since: int | None = None
+    cpu_since: int | None = None
+    by_gpu: dict[str, float] = {}
+    for raw in items:
+        c = clone_project_totals(raw, keep_precision=True)
+        if c is None or (c["gpu_h"] <= 0.0 and c["cpu_h"] <= 0.0 and c["jobs"] <= 0):
+            continue
+        gpu_h += float(c["gpu_h"])
+        cpu_h += float(c["cpu_h"])
+        jobs += int(c["jobs"])
+        gs = c.get("gpu_since")
+        if isinstance(gs, int) and (gpu_since is None or gs < gpu_since):
+            gpu_since = gs
+        cs = c.get("cpu_since")
+        if isinstance(cs, int) and (cpu_since is None or cs < cpu_since):
+            cpu_since = cs
+        for bg in c.get("by_gpu") or []:
+            g = str(bg["gpu"])
+            by_gpu[g] = by_gpu.get(g, 0.0) + float(bg["gpu_h"])
+    out: ProjectTotals = {
+        "gpu_h": round(gpu_h, 3),
+        "cpu_h": round(cpu_h, 3),
+        "jobs": jobs,
+    }
+    if gpu_since is not None:
+        out["gpu_since"] = gpu_since
+    if cpu_since is not None:
+        out["cpu_since"] = cpu_since
+    bg_list = [
+        cast(ProjectGpuTotal, {"gpu": g, "gpu_h": round(v, 3)})
+        for g, v in sorted(by_gpu.items(), key=lambda kv: (-kv[1], kv[0]))
+        if v > 0.0
+    ]
+    if bg_list:
+        out["by_gpu"] = bg_list
+    return out
 
 
 def _gpu_model_shares(gpu_models: object, fallback_gpu: str) -> list[tuple[str, float]]:
@@ -642,11 +748,11 @@ def _min_ts(a: float | None, b: float | None) -> float | None:
     return a if a <= b else b
 
 
-def _add_totals_item(deltas: _TotalsDeltas, item: _TotalsRow | None) -> None:
+def _add_totals_item(deltas: _TotalsDeltas, item: _TotalsRow | None, *, host: str = "") -> None:
     if item is None:
         return
     project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since = item
-    key = (project, gpu)
+    key = (project, str(host or ""), gpu)
     acc = deltas.get(key)
     if acc is None:
         deltas[key] = [gpu_h, cpu_h, jobs, gpu_since, cpu_since]
@@ -658,79 +764,142 @@ def _add_totals_item(deltas: _TotalsDeltas, item: _TotalsRow | None) -> None:
         acc[4] = _min_ts(acc[4], cpu_since)
 
 
-def _add_totals_items(deltas: _TotalsDeltas, items: Iterable[_TotalsRow]) -> None:
+def _add_totals_items(deltas: _TotalsDeltas, items: Iterable[_TotalsRow], *, host: str = "") -> None:
     for item in items:
-        _add_totals_item(deltas, item)
+        _add_totals_item(deltas, item, host=host)
 
 
-def _apply_project_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas, *, sign: int) -> None:
-    if not deltas or not _has_table(conn, "project_totals"):
+def _apply_project_host_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas, *, sign: int) -> None:
+    """独立维护 project_host_totals(project, host, gpu)（仅写入 host != '' 的记录，#1131）。"""
+    if not deltas or not _has_table(conn, "project_host_totals"):
+        return
+    host_items = [((p, h, g), b) for (p, h, g), b in deltas.items() if h]
+    if not host_items:
         return
     if sign > 0:
         conn.executemany(
-            "INSERT INTO project_totals(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(project, gpu) DO UPDATE SET "
-            "gpu_h = project_totals.gpu_h + excluded.gpu_h, "
-            "cpu_h = project_totals.cpu_h + excluded.cpu_h, "
-            "jobs = project_totals.jobs + excluded.jobs, "
-            "gpu_since = CASE WHEN project_totals.gpu_since IS NULL THEN excluded.gpu_since "
-            "WHEN excluded.gpu_since IS NULL THEN project_totals.gpu_since "
-            "ELSE MIN(project_totals.gpu_since, excluded.gpu_since) END, "
-            "cpu_since = CASE WHEN project_totals.cpu_since IS NULL THEN excluded.cpu_since "
-            "WHEN excluded.cpu_since IS NULL THEN project_totals.cpu_since "
-            "ELSE MIN(project_totals.cpu_since, excluded.cpu_since) END",
-            [(p, g, b[0], b[1], b[2], b[3], b[4]) for (p, g), b in deltas.items()],
+            "INSERT INTO project_host_totals(project, host, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(project, host, gpu) DO UPDATE SET "
+            "gpu_h = project_host_totals.gpu_h + excluded.gpu_h, "
+            "cpu_h = project_host_totals.cpu_h + excluded.cpu_h, "
+            "jobs = project_host_totals.jobs + excluded.jobs, "
+            "gpu_since = CASE WHEN project_host_totals.gpu_since IS NULL THEN excluded.gpu_since "
+            "WHEN excluded.gpu_since IS NULL THEN project_host_totals.gpu_since "
+            "ELSE MIN(project_host_totals.gpu_since, excluded.gpu_since) END, "
+            "cpu_since = CASE WHEN project_host_totals.cpu_since IS NULL THEN excluded.cpu_since "
+            "WHEN excluded.cpu_since IS NULL THEN project_host_totals.cpu_since "
+            "ELSE MIN(project_host_totals.cpu_since, excluded.cpu_since) END",
+            [(p, h, g, b[0], b[1], b[2], b[3], b[4]) for (p, h, g), b in host_items],
         )
         return
     conn.executemany(
-        "UPDATE project_totals SET "
+        "UPDATE project_host_totals SET "
         "gpu_h = MAX(0.0, gpu_h - ?), "
         "cpu_h = MAX(0.0, cpu_h - ?), "
         "jobs = MAX(0, jobs - ?) "
-        "WHERE project = ? AND gpu = ?",
-        [(b[0], b[1], b[2], p, g) for (p, g), b in deltas.items()],
+        "WHERE project = ? AND host = ? AND gpu = ?",
+        [(b[0], b[1], b[2], p, h, g) for (p, h, g), b in host_items],
     )
     conn.executemany(
-        "DELETE FROM project_totals WHERE project = ? AND gpu = ? "
-        "AND jobs <= 0 AND gpu_h <= 1e-9 AND cpu_h <= 1e-9",
-        list(deltas.keys()),
+        "DELETE FROM project_host_totals WHERE project = ? AND host = ? AND gpu = ? "
+        "AND jobs <= 0 AND gpu_h <= ? AND cpu_h <= ?",
+        [(p, h, g, _TOTALS_EPS, _TOTALS_EPS) for (p, h, g), _ in host_items],
     )
 
 
-def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _TotalsDeltas) -> None:
-    """删除/替换行命中当前最早起点或把 cpu_h 扣零后，按现存 settled=1 的 usage 行重校准 gpu_since / cpu_since（#1128）。
-    若 live_jobs < cur_jobs（存在已裁剪出 30 天窗口的历史行），保留保守起点，绝不误推至较晚任务时间。"""
-    if not removed or not _has_table(conn, "project_totals"):
+def _apply_project_totals_deltas(conn: sqlite3.Connection, deltas: _TotalsDeltas, *, sign: int) -> None:
+    """双写原表 project_totals(project, gpu) 与独立表 project_host_totals(project, host, gpu)（#1128/#1131）。"""
+    if not deltas:
         return
-    need_by_proj: dict[str, dict[str, tuple[float, float, int, float | None, float | None, bool, bool]]] = {}
-    for (project, gpu), b in removed.items():
-        row = conn.execute(
-            "SELECT gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM project_totals WHERE project = ? AND gpu = ?",
-            (project, gpu),
-        ).fetchone()
-        if row is None:
-            continue
-        cur_gh, cur_ch, cur_jobs = float(row[0] or 0.0), float(row[1] or 0.0), int(row[2] or 0)
-        cur_gs = float(row[3]) if row[3] is not None else None
-        cur_cs = float(row[4]) if row[4] is not None else None
-        rem_gs: float | None = b[3]
-        rem_cs: float | None = b[4]
-        need_gs = (cur_gs is not None and rem_gs is not None and rem_gs <= cur_gs + 1e-6) or (cur_gh <= 1e-9 and cur_gs is not None)
-        need_cs = (cur_cs is not None and rem_cs is not None and rem_cs <= cur_cs + 1e-6) or (cur_ch <= 1e-9 and cur_cs is not None)
-        if need_gs or need_cs:
-            need_by_proj.setdefault(project, {})[gpu] = (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs)
-    if not need_by_proj:
-        return
+    if _has_table(conn, "project_totals"):
+        by_pg: dict[tuple[str, str], _TotalsBucket] = {}
+        for (p, _, g), b in deltas.items():
+            acc = by_pg.get((p, g))
+            if acc is None:
+                by_pg[(p, g)] = [b[0], b[1], b[2], b[3], b[4]]
+            else:
+                acc[0] += b[0]
+                acc[1] += b[1]
+                acc[2] += b[2]
+                acc[3] = _min_ts(acc[3], b[3])
+                acc[4] = _min_ts(acc[4], b[4])
+        if sign > 0:
+            conn.executemany(
+                "INSERT INTO project_totals(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(project, gpu) DO UPDATE SET "
+                "gpu_h = project_totals.gpu_h + excluded.gpu_h, "
+                "cpu_h = project_totals.cpu_h + excluded.cpu_h, "
+                "jobs = project_totals.jobs + excluded.jobs, "
+                "gpu_since = CASE WHEN project_totals.gpu_since IS NULL THEN excluded.gpu_since "
+                "WHEN excluded.gpu_since IS NULL THEN project_totals.gpu_since "
+                "ELSE MIN(project_totals.gpu_since, excluded.gpu_since) END, "
+                "cpu_since = CASE WHEN project_totals.cpu_since IS NULL THEN excluded.cpu_since "
+                "WHEN excluded.cpu_since IS NULL THEN project_totals.cpu_since "
+                "ELSE MIN(project_totals.cpu_since, excluded.cpu_since) END",
+                [(p, g, b[0], b[1], b[2], b[3], b[4]) for (p, g), b in by_pg.items()],
+            )
+        else:
+            conn.executemany(
+                "UPDATE project_totals SET "
+                "gpu_h = MAX(0.0, gpu_h - ?), "
+                "cpu_h = MAX(0.0, cpu_h - ?), "
+                "jobs = MAX(0, jobs - ?) "
+                "WHERE project = ? AND gpu = ?",
+                [(b[0], b[1], b[2], p, g) for (p, g), b in by_pg.items()],
+            )
+            conn.executemany(
+                "DELETE FROM project_totals WHERE project = ? AND gpu = ? "
+                "AND jobs <= 0 AND gpu_h <= ? AND cpu_h <= ?",
+                [(p, g, _TOTALS_EPS, _TOTALS_EPS) for p, g in by_pg],
+            )
+    _apply_project_host_totals_deltas(conn, deltas, sign=sign)
+
+
+def _recalibrate_totals_table_since(
+    conn: sqlite3.Connection,
+    table: str,
+    removed_by_scope: Mapping[tuple[str, str | None], dict[str, tuple[float | None, float | None]]],
+) -> None:
+    """按指定表维度（project_totals 按 (project, None)；project_host_totals 按 (project, host)）重校准 gpu_since / cpu_since。"""
     has_settled = _has_usage_settled(conn)
-    sql = "SELECT payload FROM usage WHERE p = ? AND settled = 1" if has_settled else "SELECT payload FROM usage WHERE p = ?"
-    for project, targets in need_by_proj.items():
+    for (project, scope_host), rem_map in removed_by_scope.items():
+        targets: dict[str, tuple[float, float, int, float | None, float | None, bool, bool]] = {}
+        for gpu, (rem_gs, rem_cs) in rem_map.items():
+            if scope_host is None:
+                row = conn.execute(
+                    f"SELECT gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM {table} WHERE project = ? AND gpu = ?",
+                    (project, gpu),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"SELECT gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM {table} WHERE project = ? AND host = ? AND gpu = ?",
+                    (project, scope_host, gpu),
+                ).fetchone()
+            if row is None:
+                continue
+            cur_gh, cur_ch, cur_jobs = float(row[0] or 0.0), float(row[1] or 0.0), int(row[2] or 0)
+            cur_gs = float(row[3]) if row[3] is not None else None
+            cur_cs = float(row[4]) if row[4] is not None else None
+            need_gs = (cur_gs is not None and rem_gs is not None and rem_gs <= cur_gs + 1e-6) or (cur_gh <= _TOTALS_EPS and cur_gs is not None)
+            need_cs = (cur_cs is not None and rem_cs is not None and rem_cs <= cur_cs + 1e-6) or (cur_ch <= _TOTALS_EPS and cur_cs is not None)
+            if need_gs or need_cs:
+                targets[gpu] = (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs)
+        if not targets:
+            continue
+        if scope_host is None:
+            sql = "SELECT payload FROM usage WHERE p = ? AND settled = 1" if has_settled else "SELECT payload FROM usage WHERE p = ?"
+            q_params: tuple[Any, ...] = (project,)
+        else:
+            sql = "SELECT payload FROM usage WHERE p = ? AND host = ? AND settled = 1" if has_settled else "SELECT payload FROM usage WHERE p = ? AND host = ?"
+            q_params = (project, scope_host)
         live_jobs: dict[str, int] = {}
         live_gh: dict[str, float] = {}
         live_ch: dict[str, float] = {}
         found_gs: dict[str, float | None] = {}
         found_cs: dict[str, float | None] = {}
-        for (raw,) in conn.execute(sql, (project,)).fetchall():
+        for (raw,) in conn.execute(sql, q_params).fetchall():
             try:
                 u = json.loads(raw)
             except ValueError:
@@ -749,15 +918,15 @@ def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _Totals
                 if item[6] is not None:
                     found_cs[g] = _min_ts(found_cs.get(g), item[6])
         for gpu, (cur_gh, cur_ch, cur_jobs, cur_gs, cur_cs, need_gs, need_cs) in targets.items():
-            # 副卡型桶 jobs=0 但 gpu_h>0：同时核对 live_jobs、live_gh 与 live_ch，确保主/副卡型桶都能准确感知已裁剪历史行
+            # 副卡型桶 jobs=0 但 gpu_h>0：同时核对 live_jobs、live_gh 与 live_ch，使用 _TOTALS_EPS 防止误判微量副桶
             all_live = (
                 live_jobs.get(gpu, 0) >= cur_jobs
-                and live_gh.get(gpu, 0.0) >= cur_gh - 1e-6
-                and live_ch.get(gpu, 0.0) >= cur_ch - 1e-6
+                and live_gh.get(gpu, 0.0) >= cur_gh - _TOTALS_EPS
+                and live_ch.get(gpu, 0.0) >= cur_ch - _TOTALS_EPS
             )
             new_gs = cur_gs
             if need_gs:
-                if cur_gh <= 1e-9:
+                if cur_gh <= _TOTALS_EPS:
                     new_gs = None
                 elif all_live:
                     new_gs = found_gs.get(gpu)
@@ -765,16 +934,68 @@ def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _Totals
                     new_gs = cur_gs if cur_gs is not None else found_gs.get(gpu)
             new_cs = cur_cs
             if need_cs:
-                if cur_ch <= 1e-9:
+                if cur_ch <= _TOTALS_EPS:
                     new_cs = None
                 elif all_live:
                     new_cs = found_cs.get(gpu)
                 else:
                     new_cs = cur_cs if cur_cs is not None else found_cs.get(gpu)
-            conn.execute(
-                "UPDATE project_totals SET gpu_since = ?, cpu_since = ? WHERE project = ? AND gpu = ?",
-                (new_gs, new_cs, project, gpu),
-            )
+            if scope_host is None:
+                conn.execute(
+                    f"UPDATE {table} SET gpu_since = ?, cpu_since = ? WHERE project = ? AND gpu = ?",
+                    (new_gs, new_cs, project, gpu),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE {table} SET gpu_since = ?, cpu_since = ? WHERE project = ? AND host = ? AND gpu = ?",
+                    (new_gs, new_cs, project, scope_host, gpu),
+                )
+
+
+def _recalibrate_project_totals_since(conn: sqlite3.Connection, removed: _TotalsDeltas) -> None:
+    """删除/替换行命中当前最早起点或把 cpu_h 扣零后，同步重校准 project_totals 与 project_host_totals（#1128/#1131）。"""
+    if not removed:
+        return
+    if _has_table(conn, "project_totals"):
+        by_proj: dict[tuple[str, str | None], dict[str, tuple[float | None, float | None]]] = {}
+        for (project, _host, gpu), b in removed.items():
+            pm = by_proj.setdefault((project, None), {})
+            prev = pm.get(gpu)
+            pm[gpu] = (_min_ts(prev[0], b[3]), _min_ts(prev[1], b[4])) if prev else (b[3], b[4])
+        _recalibrate_totals_table_since(conn, "project_totals", by_proj)
+    if _has_table(conn, "project_host_totals"):
+        by_ph: dict[tuple[str, str | None], dict[str, tuple[float | None, float | None]]] = {}
+        for (project, host, gpu), b in removed.items():
+            if not host:
+                continue
+            pm = by_ph.setdefault((project, host), {})
+            prev = pm.get(gpu)
+            pm[gpu] = (_min_ts(prev[0], b[3]), _min_ts(prev[1], b[4])) if prev else (b[3], b[4])
+        if by_ph:
+            _recalibrate_totals_table_since(conn, "project_host_totals", by_ph)
+
+
+def _migrate_project_host_totals_v4_in_tx(conn: sqlite3.Connection) -> None:
+    """v3 → v4 原子幂等迁移：绝不修改旧表 project_totals，仅按 usage WHERE settled = 1 AND host != '' 填充独立表 project_host_totals（#1131）。"""
+    if not _has_table(conn, "project_host_totals"):
+        return
+    if conn.execute("SELECT 1 FROM project_host_totals LIMIT 1").fetchone() is not None:
+        return
+    sel_sql = (
+        "SELECT host, payload FROM usage WHERE settled = 1 AND host != ''"
+        if _has_usage_settled(conn)
+        else "SELECT host, payload FROM usage WHERE host != ''"
+    )
+    deltas: _TotalsDeltas = {}
+    for hid, raw in conn.execute(sel_sql).fetchall():
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            _add_totals_items(deltas, usage_row_totals(row), host=str(hid or ""))
+    if deltas:
+        _apply_project_host_totals_deltas(conn, deltas, sign=1)
 
 
 def _get_pruned_t(conn: sqlite3.Connection, hid: str) -> float | None:
@@ -839,7 +1060,7 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
         except ValueError:
             continue
         if isinstance(row, dict):
-            _add_totals_items(deltas, usage_row_totals(row))
+            _add_totals_items(deltas, usage_row_totals(row), host=str(hid or ""))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
     for status, ids in ((1, mark_settled), (2, mark_skipped)):
@@ -876,6 +1097,9 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         if not _has_usage_settled(conn):
             conn.execute("ALTER TABLE usage ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_unsettled ON usage(id) WHERE settled = 0")
+    if version < 4 <= target:
+        _migrate_project_host_totals_v4_in_tx(conn)
+    if version < 4 <= target or version < 3 <= target:
         _settle_pending_usage_in_tx(conn)
     if version == 0:
         conn.executemany("INSERT OR IGNORE INTO store_meta(key, val) VALUES (?, '0')",
@@ -2062,7 +2286,7 @@ def _insert_usage_rows_in_tx(
         if cur.rowcount > 0:
             inserted += cur.rowcount
             if not skip_pruned:
-                _add_totals_items(deltas, usage_row_totals(row))
+                _add_totals_items(deltas, usage_row_totals(row), host=str(params[0] or ""))
     if deltas:
         _apply_project_totals_deltas(conn, deltas, sign=1)
     return inserted
@@ -2146,7 +2370,7 @@ def _delete_usage_keys_in_tx(
                 except ValueError:
                     continue
                 if isinstance(old_row, dict):
-                    _add_totals_items(removed, usage_row_totals(old_row))
+                    _add_totals_items(removed, usage_row_totals(old_row), host=str(hid or ""))
             qs = ",".join("?" for _ in ids)
             cur = conn.execute(f"DELETE FROM usage WHERE id IN ({qs})", ids)
             deleted += max(0, cur.rowcount)
@@ -2159,9 +2383,9 @@ def _delete_usage_keys_in_tx(
 
 
 def _finalize_project_totals(buckets: _TotalsDeltas) -> dict[str, ProjectTotals]:
-    """将按 (project, gpu) 聚合的内部桶整理为对外 ProjectTotals 映射（唯一导出结构，#1128）。"""
+    """将按 (project, host, gpu) 聚合的内部桶跨主机整理为对外 ProjectTotals 映射（唯一导出结构，#1128/#1131）。"""
     per: dict[str, dict[str, Any]] = {}
-    for (project, gpu), (gh, ch, jobs, gs, cs) in buckets.items():
+    for (project, _host, gpu), (gh, ch, jobs, gs, cs) in buckets.items():
         if jobs <= 0 and gh <= 0.0 and ch <= 0.0:
             continue
         rec = per.get(project)
@@ -2198,72 +2422,167 @@ def _finalize_project_totals(buckets: _TotalsDeltas) -> dict[str, ProjectTotals]
     return out
 
 
-def _read_project_totals_buckets(
+def _finalize_project_totals_by_host(buckets: _TotalsDeltas) -> dict[str, dict[str, ProjectTotals]]:
+    """将按 (project, host, gpu) 聚合的内部桶中 host != '' 的明确主机归属桶整理为 {project: {host: ProjectTotals}}（#1131）。
+    保留原始浮点精度（不提前 round(..., 3)），由 merge_project_totals 在合并后统一终态舍入，避免多机微量累加漂移。"""
+    per: dict[tuple[str, str], dict[str, Any]] = {}
+    for (project, host, gpu), (gh, ch, jobs, gs, cs) in buckets.items():
+        if not host or (jobs <= 0 and gh <= 0.0 and ch <= 0.0):
+            continue
+        rec = per.get((project, host))
+        if rec is None:
+            rec = {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0, "gpu_since": None, "cpu_since": None, "by_gpu": {}}
+            per[(project, host)] = rec
+        rec["gpu_h"] += gh
+        rec["cpu_h"] += ch
+        rec["jobs"] += jobs
+        rec["gpu_since"] = _min_ts(rec["gpu_since"], gs)
+        rec["cpu_since"] = _min_ts(rec["cpu_since"], cs)
+        if gh > 0.0:
+            gkey = gpu or UNKNOWN_GPU_LABEL
+            rec["by_gpu"][gkey] = rec["by_gpu"].get(gkey, 0.0) + gh
+    out: dict[str, dict[str, ProjectTotals]] = {}
+    for (pid, hid), rec in per.items():
+        entry: ProjectTotals = {
+            "gpu_h": float(rec["gpu_h"]),
+            "cpu_h": float(rec["cpu_h"]),
+            "jobs": int(rec["jobs"]),
+        }
+        if rec["gpu_since"] is not None:
+            entry["gpu_since"] = int(rec["gpu_since"])
+        if rec["cpu_since"] is not None:
+            entry["cpu_since"] = int(rec["cpu_since"])
+        by_gpu = [
+            cast(ProjectGpuTotal, {"gpu": g, "gpu_h": float(v)})
+            for g, v in sorted(rec["by_gpu"].items(), key=lambda kv: (-kv[1], kv[0]))
+            if v > 0.0
+        ]
+        if by_gpu:
+            entry["by_gpu"] = by_gpu
+        out.setdefault(pid, {})[hid] = entry
+    return out
+
+
+def _read_unsettled_usage_rows(
+    conn: sqlite3.Connection,
+    plist: list[str] | None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """只读提取未结算（settled = 0）且未早于裁剪水位的 usage 行列表 [(host, row_dict), ...]。"""
+    if not _has_usage_settled(conn):
+        return []
+    if plist is not None:
+        qs = ",".join("?" for _ in plist)
+        unsettled = conn.execute(
+            f"SELECT host, t, payload FROM usage WHERE settled = 0 AND p IN ({qs})",
+            plist,
+        ).fetchall()
+    else:
+        unsettled = conn.execute("SELECT host, t, payload FROM usage WHERE settled = 0").fetchall()
+    if not unsettled:
+        return []
+    pruned_map = _load_pruned_map(conn)
+    out: list[tuple[str, dict[str, Any]]] = []
+    for hid, t_val, raw in unsettled:
+        shid = str(hid or "")
+        pt = pruned_map.get(shid)
+        if pt is not None and float(t_val) < pt:
+            continue
+        try:
+            r = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append((shid, r))
+    return out
+
+
+def _read_project_totals_both(
     projects: Iterable[str] | None = None,
-) -> _TotalsDeltas:
-    """只读读取各项目持久化累计桶（叠加旧版回退写入的 settled=0 未结算行）；未升级的 v1/v2 只读库优雅回退按 usage 聚合，绝不建表或抛错。"""
+    *,
+    need_all: bool = True,
+    need_by_host: bool = False,
+) -> tuple[_TotalsDeltas, _TotalsDeltas, bool]:
+    """单次只读连接读取全量桶（project_totals）与按主机桶（project_host_totals），未升级只读库安全降级且绝不写库。"""
     migrate_usage()
     path = db_path()
     if not _readable_db(path):
-        return {}
+        return {}, {}, True
     plist = list(dict.fromkeys(str(p) for p in projects if p)) if projects is not None else None
     if plist is not None and not plist:
-        return {}
-    buckets: _TotalsDeltas = {}
+        return {}, {}, False
+    all_buckets: _TotalsDeltas = {}
+    host_buckets: _TotalsDeltas = {}
+    has_host_table = False
     with _read_conn(path) as conn:
-        if _has_table(conn, "project_totals"):
-            if plist is not None:
-                qs = ",".join("?" for _ in plist)
-                rows = conn.execute(
-                    f"SELECT project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since "
-                    f"FROM project_totals WHERE project IN ({qs})",
-                    plist,
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM project_totals"
-                ).fetchall()
-            for proj, gpu, gh, ch, jobs, gs, cs in rows:
-                _add_totals_item(
-                    buckets,
-                    (str(proj), str(gpu or ""), float(gh or 0.0), float(ch or 0.0), int(jobs or 0),
-                     float(gs) if gs is not None else None, float(cs) if cs is not None else None),
-                )
-            if _has_usage_settled(conn):
+        has_tot_table = _has_table(conn, "project_totals")
+        has_host_table = _has_table(conn, "project_host_totals")
+        unsettled = _read_unsettled_usage_rows(conn, plist) if (has_tot_table or has_host_table) else []
+        if need_all:
+            if has_tot_table:
                 if plist is not None:
                     qs = ",".join("?" for _ in plist)
-                    unsettled = conn.execute(
-                        f"SELECT host, t, payload FROM usage WHERE settled = 0 AND p IN ({qs})",
+                    rows = conn.execute(
+                        f"SELECT project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since "
+                        f"FROM project_totals WHERE project IN ({qs})",
                         plist,
                     ).fetchall()
                 else:
-                    unsettled = conn.execute("SELECT host, t, payload FROM usage WHERE settled = 0").fetchall()
-                if unsettled:
-                    pruned_map = _load_pruned_map(conn)
-                    for hid, t_val, raw in unsettled:
-                        pt = pruned_map.get(str(hid))
-                        if pt is not None and float(t_val) < pt:
-                            continue
-                        try:
-                            r = json.loads(raw)
-                        except ValueError:
-                            continue
-                        if isinstance(r, dict):
-                            _add_totals_items(buckets, usage_row_totals(r))
-            return buckets
-        if plist is not None:
-            qs = ",".join("?" for _ in plist)
-            urows = conn.execute(f"SELECT payload FROM usage WHERE p IN ({qs})", plist).fetchall()
-        else:
-            urows = conn.execute("SELECT payload FROM usage").fetchall()
-        for (raw,) in urows:
-            try:
-                r = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(r, dict):
-                _add_totals_items(buckets, usage_row_totals(r))
-    return buckets
+                    rows = conn.execute(
+                        "SELECT project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since FROM project_totals"
+                    ).fetchall()
+                for proj, gpu, gh, ch, jobs, gs, cs in rows:
+                    _add_totals_item(
+                        all_buckets,
+                        (str(proj), str(gpu or ""), float(gh or 0.0), float(ch or 0.0), int(jobs or 0),
+                         float(gs) if gs is not None else None, float(cs) if cs is not None else None),
+                        host="",
+                    )
+                for _hid, r in unsettled:
+                    _add_totals_items(all_buckets, usage_row_totals(r), host="")
+            else:
+                if plist is not None:
+                    qs = ",".join("?" for _ in plist)
+                    urows = conn.execute(f"SELECT payload FROM usage WHERE p IN ({qs})", plist).fetchall()
+                else:
+                    urows = conn.execute("SELECT payload FROM usage").fetchall()
+                for (raw,) in urows:
+                    try:
+                        r = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict):
+                        _add_totals_items(all_buckets, usage_row_totals(r), host="")
+        if need_by_host and has_host_table:
+            if plist is not None:
+                qs = ",".join("?" for _ in plist)
+                hrows = conn.execute(
+                    f"SELECT project, host, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since "
+                    f"FROM project_host_totals WHERE host != '' AND project IN ({qs})",
+                    plist,
+                ).fetchall()
+            else:
+                hrows = conn.execute(
+                    "SELECT project, host, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since "
+                    "FROM project_host_totals WHERE host != ''"
+                ).fetchall()
+            for proj, hid, gpu, gh, ch, jobs, gs, cs in hrows:
+                _add_totals_item(
+                    host_buckets,
+                    (str(proj), str(gpu or ""), float(gh or 0.0), float(ch or 0.0), int(jobs or 0),
+                     float(gs) if gs is not None else None, float(cs) if cs is not None else None),
+                    host=str(hid or ""),
+                )
+            for hid, r in unsettled:
+                if hid:
+                    _add_totals_items(host_buckets, usage_row_totals(r), host=hid)
+    return all_buckets, host_buckets, has_host_table
+
+
+def _read_project_totals_buckets(
+    projects: Iterable[str] | None = None,
+) -> _TotalsDeltas:
+    """只读读取各项目持久化累计桶（兼容既有内部调用）。"""
+    return _read_project_totals_both(projects, need_all=True, need_by_host=False)[0]
 
 
 def project_totals(projects: Iterable[str] | None = None) -> dict[str, ProjectTotals]:
@@ -2306,6 +2625,61 @@ def _is_finished_run(
     return bool(starts and any(abs(s - t0) <= 1.5 for s in starts))
 
 
+def _collect_running_totals_buckets(
+    proj_set: set[str] | None,
+    hosts: Iterable[Mapping[str, Any]] | None,
+    now: float | None,
+) -> _TotalsDeltas:
+    """采集在线主机在跑任务的去重实时增量，按 (project, host, gpu) 聚合（#1128/#1131）。"""
+    if hosts is None:
+        return {}
+    fallback_now = util.now() if now is None else float(now)
+    cands: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, float, str | None]] = []
+    min_t0: float | None = None
+    for h in hosts:
+        if not isinstance(h, Mapping) or h.get("returned") or h.get("error"):
+            continue
+        if "worker_up" in h and not h.get("worker_up"):
+            continue
+        st = h.get("status")
+        if not isinstance(st, Mapping):
+            continue
+        running = st.get("running")
+        if not isinstance(running, list) or not running:
+            continue
+        hid = str(h.get("id") or "")
+        info_raw = st.get("info")
+        info: Mapping[str, Any] | None = info_raw if isinstance(info_raw, Mapping) else None
+        st_t = _as_num(st.get("t"))
+        host_now = st_t if st_t is not None else fallback_now
+        accel_raw = h.get("accel")
+        accel = accel_raw if isinstance(accel_raw, str) and accel_raw else None
+        for job in running:
+            if not isinstance(job, Mapping):
+                continue
+            jp = job.get("project")
+            if proj_set is not None and (not jp or str(jp) not in proj_set):
+                continue
+            t0 = _as_num(job.get("t0"))
+            if t0 is not None:
+                min_t0 = t0 if min_t0 is None else min(min_t0, t0)
+            cands.append((hid, job, info, host_now, accel))
+    done_idx = _finished_run_index([c[0] for c in cands if c[0]], min_t0 - 2.0) if (cands and min_t0 is not None) else {}
+    out: _TotalsDeltas = {}
+    for hid, job, info, host_now, accel in cands:
+        if _is_finished_run(done_idx, hid, job):
+            continue
+        _add_totals_items(out, running_job_totals(job, info, host_now, accel=accel), host=hid)
+    return out
+
+
+def _merge_deltas_into(dst: _TotalsDeltas, src: _TotalsDeltas, *, keep_host: bool) -> None:
+    for (p, h, g), b in src.items():
+        if keep_host and not h:
+            continue
+        _add_totals_item(dst, (p, g, b[0], b[1], b[2], b[3], b[4]), host=h if keep_host else "")
+
+
 def project_usage_totals(
     *,
     projects: Iterable[str] | None = None,
@@ -2316,45 +2690,50 @@ def project_usage_totals(
     proj_set = {str(p) for p in projects if p} if projects is not None else None
     if proj_set is not None and not proj_set:
         return {}
-    buckets = _read_project_totals_buckets(proj_set)
-    if hosts is not None:
-        fallback_now = util.now() if now is None else float(now)
-        cands: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, float, str | None]] = []
-        min_t0: float | None = None
-        for h in hosts:
-            if not isinstance(h, Mapping) or h.get("returned") or h.get("error"):
-                continue
-            if "worker_up" in h and not h.get("worker_up"):
-                continue
-            st = h.get("status")
-            if not isinstance(st, Mapping):
-                continue
-            running = st.get("running")
-            if not isinstance(running, list) or not running:
-                continue
-            hid = str(h.get("id") or "")
-            info_raw = st.get("info")
-            info: Mapping[str, Any] | None = info_raw if isinstance(info_raw, Mapping) else None
-            st_t = _as_num(st.get("t"))
-            host_now = st_t if st_t is not None else fallback_now
-            accel_raw = h.get("accel")
-            accel = accel_raw if isinstance(accel_raw, str) and accel_raw else None
-            for job in running:
-                if not isinstance(job, Mapping):
-                    continue
-                jp = job.get("project")
-                if proj_set is not None and (not jp or str(jp) not in proj_set):
-                    continue
-                t0 = _as_num(job.get("t0"))
-                if t0 is not None:
-                    min_t0 = t0 if min_t0 is None else min(min_t0, t0)
-                cands.append((hid, job, info, host_now, accel))
-        done_idx = _finished_run_index([c[0] for c in cands if c[0]], min_t0 - 2.0) if (cands and min_t0 is not None) else {}
-        for hid, job, info, host_now, accel in cands:
-            if _is_finished_run(done_idx, hid, job):
-                continue
-            _add_totals_items(buckets, running_job_totals(job, info, host_now, accel=accel))
-    return _finalize_project_totals(buckets)
+    all_buckets, _, _ = _read_project_totals_both(proj_set, need_all=True, need_by_host=False)
+    run_buckets = _collect_running_totals_buckets(proj_set, hosts, now)
+    _merge_deltas_into(all_buckets, run_buckets, keep_host=False)
+    return _finalize_project_totals(all_buckets)
+
+
+def project_usage_totals_by_host(
+    *,
+    projects: Iterable[str] | None = None,
+    hosts: Iterable[Mapping[str, Any]] | None = None,
+    now: float | None = None,
+) -> dict[str, dict[str, ProjectTotals]]:
+    """按明确主机归属（project_host_totals + 在跑实时增量）聚合各项目原始精度累计用量（#1131）。
+    未升级的 v3 只读库（不存在 project_host_totals 表）安全返回 {}，绝不将无来源旧累计伪造为主机归属。"""
+    proj_set = {str(p) for p in projects if p} if projects is not None else None
+    if proj_set is not None and not proj_set:
+        return {}
+    _, host_buckets, has_host_table = _read_project_totals_both(proj_set, need_all=False, need_by_host=True)
+    if not has_host_table:
+        return {}
+    run_buckets = _collect_running_totals_buckets(proj_set, hosts, now)
+    _merge_deltas_into(host_buckets, run_buckets, keep_host=True)
+    return _finalize_project_totals_by_host(host_buckets)
+
+
+def project_usage_totals_pair(
+    *,
+    projects: Iterable[str] | None = None,
+    hosts: Iterable[Mapping[str, Any]] | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, ProjectTotals], dict[str, dict[str, ProjectTotals]]]:
+    """单次只读连接同时返回 (跨主机全量 totals, 原始精度按主机拆桶 totals_by_host)，供 overview.collect 复用（#1131）。"""
+    proj_set = {str(p) for p in projects if p} if projects is not None else None
+    if proj_set is not None and not proj_set:
+        return {}, {}
+    all_buckets, host_buckets, has_host_table = _read_project_totals_both(proj_set, need_all=True, need_by_host=True)
+    run_buckets = _collect_running_totals_buckets(proj_set, hosts, now)
+    _merge_deltas_into(all_buckets, run_buckets, keep_host=False)
+    if has_host_table:
+        _merge_deltas_into(host_buckets, run_buckets, keep_host=True)
+        by_host = _finalize_project_totals_by_host(host_buckets)
+    else:
+        by_host = {}
+    return _finalize_project_totals(all_buckets), by_host
 
 
 def attach_archived_totals(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

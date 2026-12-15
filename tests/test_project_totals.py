@@ -445,3 +445,172 @@ class ProjectTotalsIntegrationTest(MediumTest):
         self.assertEqual([a["id"] for a in view_amy["archived"]], ["p-arch"])
         self.assertEqual(view_amy["archived"][0]["totals"]["gpu_h"], 3.0)
         self.assertNotIn("p-bob", json.dumps(view_amy, ensure_ascii=False))
+
+    def test_overview_collect_attaches_totals_to_sched_projects(self):
+        """#1131：overview.collect 单次查库同步附挂 totals 到 projects 与 sched.projects（含不在 projects 的活跃调度项目）。"""
+        now = time.time()
+        p_amy = _mk_project(self.tmp, "p-amy")
+        PJ.set_owner("p-amy", "amy", "admin")
+        OV._keep_usage(self.tmp / "overview", "h1", [
+            {"t0": now - 7200, "t1": now - 3600, "min": 60.0, "name": "a1", "project": "p-amy",
+             "root": "/r", "queue": "q", "gpus": ["GPU-0"], "rc": "0", "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0},
+            {"t0": now - 7200, "t1": now - 3600, "min": 60.0, "name": "x1", "project": "p-extra",
+             "root": "/rx", "queue": "qx", "gpus": ["GPU-0"], "rc": "0", "cards": 2.0, "gpu": "H100", "cpu_s": 7200.0},
+        ], now, {"GPU-0": 0})
+        st = fixtures.fake_status(t=now)
+        st["info"]["gpus"] = [{"i": 0, "uuid": "GPU-0", "name": "A100", "used": 10000, "total": 81920, "util": 50}]
+        st["share"] = {"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"p-amy": 1.0, "p-extra": 2.0}, "run": []}
+        st["running"] = [{"project": "p-extra", "name": "x_run", "t0": now - 1800, "gpus": ["GPU-0"],
+                          "cards": 1.0, "cpu_s": 1800.0, "use": {"sus_s": 0.0}}]
+        h_cfg = {"id": "h1", "label": "h1", "worker_home": "/w"}
+        raw_out = (OV.SEP + "\n").join([json.dumps(st), "", "", f"{int(now)}\n1", "", "", ""])
+        proj_amy = serve.Project(p_amy)
+        with mock.patch.object(OV, "active_hosts", return_value=[h_cfg]), \
+                mock.patch.object(OV, "user_hosts", return_value=[h_cfg]), \
+                mock.patch.object(OV, "fetch", return_value=(raw_out, "")), \
+                mock.patch.object(OV.LS, "decide", return_value="primary"):
+            snap = OV.collect(serve.Overview([proj_amy]).proj_info(), use_ssh=False, write_html=False)
+        self.assertIsNotNone(snap)
+        by_sched = {p["id"]: p for p in snap["sched"]["projects"]}
+        self.assertIn("p-amy", by_sched)
+        self.assertIn("p-extra", by_sched)
+        self.assertEqual(snap["projects"][0]["totals"]["gpu_h"], 1.0)
+        self.assertEqual(by_sched["p-amy"]["totals"]["gpu_h"], 1.0)
+        self.assertAlmostEqual(by_sched["p-extra"]["totals"]["gpu_h"], 2.5, places=2)
+        self.assertEqual(by_sched["p-extra"]["totals"]["jobs"], 2)
+        self.assertIsNot(snap["projects"][0]["totals"], by_sched["p-amy"]["totals"])
+        # 未传 totals_map 时 sched_view 保持向后兼容，不强加多余键
+        plain = OV.sched_view([fixtures.host_entry(h_cfg, st)], [{"id": "p-amy"}], now, {"weight": {}})
+        self.assertNotIn("totals", plain["projects"][0])
+        self.assertNotIn("totals_by_host", plain["projects"][0])
+        self.assertEqual(by_sched["p-amy"]["totals_by_host"]["h1"]["gpu_h"], 1.0)
+        self.assertAlmostEqual(by_sched["p-extra"]["totals_by_host"]["h1"]["gpu_h"], 2.5, places=2)
+
+    def test_v3_to_v4_migration_preserves_history_and_readonly_degrades(self):
+        """#1131：v3→v4 不改旧表 project_totals，仅按 usage.host 填充独立表 project_host_totals，幂等且未升级 v3 只读返回 {}。"""
+        now = 1795140000.0
+        dbp = DB.db_path()
+        dbp.parent.mkdir(parents=True, exist_ok=True)
+        DB.close_all()
+        for p in (dbp, dbp.with_name(dbp.name + "-wal"), dbp.with_name(dbp.name + "-shm")):
+            p.unlink(missing_ok=True)
+        with closing(sqlite3.connect(dbp)) as conn:
+            for step in (1, 2, 3):
+                for stmt in DB._SCHEMA_STEPS[step]:
+                    conn.execute(stmt)
+            if not DB._has_usage_settled(conn):
+                conn.execute("ALTER TABLE usage ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")
+            conn.execute("INSERT INTO store_meta VALUES ('schema_version', '3')")
+            # 旧 v3 总计：p1 A100 10h（含已裁剪 7h + pub-1 2h + priv-1 1h），外加 1 条 settled=0 的 pub-1 1h
+            conn.execute(
+                "INSERT INTO project_totals(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since) VALUES (?,?,?,?,?,?,?)",
+                ("p1", "A100", 10.0, 20.0, 5, now - 40 * 86400, now - 40 * 86400),
+            )
+            r_pub = {"s": now - 7200, "t": now - 3600, "n": "j1", "p": "p1", "root": "/r", "queue": "q", "st": "done", "min": 120.0, "cards": 1.0, "gpu": "A100", "cpu_s": 7200.0}
+            r_priv = {"s": now - 5400, "t": now - 3600, "n": "j2", "p": "p1", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0}
+            r_un = {"s": now - 3600, "t": now - 1800, "n": "j3", "p": "p1", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A100", "cpu_s": 3600.0}
+            for hid, row, st_f in (("pub-1", r_pub, 1), ("priv-1", r_priv, 1), ("pub-1", r_un, 0)):
+                conn.execute(
+                    "INSERT INTO usage(host, s, t, n, p, root, queue, payload, settled) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (hid, row["s"], row["t"], row["n"], row["p"], row["root"], row["queue"], json.dumps(row), st_f),
+                )
+            conn.commit()
+        DB._INITIALIZED.clear()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertAlmostEqual(DB.project_usage_totals(projects=["p1"])["p1"]["gpu_h"], 11.0, places=3)
+            self.assertEqual(DB.project_usage_totals_by_host(projects=["p1"]), {})
+        DB._ensure_db(dbp)
+        with closing(sqlite3.connect(dbp)) as conn:
+            self.assertEqual(conn.execute("SELECT val FROM store_meta WHERE key='schema_version'").fetchone(), ("4",))
+            pt_cols = [r[1] for r in conn.execute("PRAGMA table_info(project_totals)").fetchall()]
+            self.assertNotIn("host", pt_cols, "旧表 project_totals 必须保持原结构不变")
+            hrows = {(h, g): (gh, ch, j) for h, g, gh, ch, j in conn.execute(
+                "SELECT host, gpu, gpu_h, cpu_h, jobs FROM project_host_totals WHERE project='p1'"
+            ).fetchall()}
+            DB._migrate_project_host_totals_v4_in_tx(conn)  # 幂等重跑
+        self.assertEqual(hrows, {("pub-1", "A100"): (3.0, 3.0, 2), ("priv-1", "A100"): (1.0, 1.0, 1)})
+        tot_all, tot_bh = DB.project_usage_totals_pair(projects=["p1"])
+        self.assertAlmostEqual(tot_all["p1"]["gpu_h"], 11.0, places=3)
+        self.assertEqual(set(tot_bh["p1"]), {"pub-1", "priv-1"})
+        self.assertAlmostEqual(tot_bh["p1"]["pub-1"]["gpu_h"], 3.0, places=3)
+
+    def test_v3_rollback_sql_compatibility_and_tiny_multicard_preservation(self):
+        """#1131 P1-1/P2-5：v4 建库双写后兼容 v3 旧 SQL 写入与删除零报错；微量混卡副桶迁移与重校准不丢失。"""
+        now = 1795140000.0
+        s1, s2 = now - 7200, now - 3600
+        DB.keep_usage("pub-1", [
+            {"s": s1, "t": s1 + 6, "n": "t1", "p": "p-tiny", "root": "/r", "queue": "q", "st": "done",
+             "min": 0.1, "cards": 0.001, "gpu": "A100", "gpu_models": {"A100": 1, "L40": 1}},
+            {"s": s2, "t": s2 + 6, "n": "t2", "p": "p-tiny", "root": "/r", "queue": "q", "st": "done",
+             "min": 0.1, "cards": 0.001, "gpu": "A100", "gpu_models": {"A100": 1, "L40": 1}},
+        ], t=now, keep_s=30 * 86400)
+        DB.keep_usage("priv-1", [
+            {"s": s1, "t": s1 + 3600, "n": "p1", "p": "p-tiny", "root": "/r", "queue": "q", "st": "done",
+             "min": 60.0, "cards": 1.0, "gpu": "RTX 4090"},
+        ], t=now, keep_s=30 * 86400)
+        # 删除 t1 触发重校准：t2 的微量主/副卡型桶（各 ~8.33e-7 GPU·h）与 gpu_since 必须保留
+        DB.drop_usage_rows("pub-1", {(round(s1), "t1", "/r", "q")})
+        with closing(sqlite3.connect(DB.db_path())) as conn:
+            sub = conn.execute(
+                "SELECT gpu, gpu_h, gpu_since FROM project_host_totals WHERE project='p-tiny' AND host='pub-1' ORDER BY gpu"
+            ).fetchall()
+            self.assertEqual([r[0] for r in sub], ["A100", "L40"])
+            self.assertTrue(all(r[1] > 0 and int(r[2]) == int(s2) for r in sub))
+            # 模拟回退 v3 旧代码仅按 (project, gpu) UPSERT/UPDATE/DELETE project_totals，绝不报 ON CONFLICT 或误删 project_host_totals
+            conn.execute(
+                "INSERT INTO project_totals(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(project, gpu) DO UPDATE SET gpu_h = project_totals.gpu_h + excluded.gpu_h",
+                ("p-tiny", "A100", 1.0, 0.0, 1, s2, None),
+            )
+            conn.execute("DELETE FROM project_totals WHERE project='p-tiny' AND gpu='RTX 4090'")
+            conn.commit()
+            still = conn.execute("SELECT COUNT(*) FROM project_host_totals WHERE project='p-tiny' AND host='priv-1'").fetchone()
+            self.assertEqual(still, (1,))
+
+    def test_raw_precision_host_merge_and_dirty_empty_bucket_isolation(self):
+        """#1131 P2-3/P2-6：两台可见主机各 0.000416667 GPU·h 合并与全量严格一致（0.001）；空桶脏字段不污染合并。"""
+        now = 1795140000.0
+        # 每台 0.025 min * 1 card = 0.0004166667 GPU·h（单机 round(..., 3) 为 0.0，两机合计 0.0008333 -> 0.001）
+        for hid in ("pub-a", "pub-b"):
+            DB.keep_usage(hid, [
+                {"s": now - 600, "t": now - 598, "n": f"j_{hid}", "p": "p-micro", "root": "/r", "queue": "q",
+                 "st": "done", "min": 0.025, "cards": 1.0, "gpu": "A100", "cpu_s": 0.0},
+            ], t=now, keep_s=30 * 86400)
+        tot_all, tot_bh = DB.project_usage_totals_pair(projects=["p-micro"])
+        merged = DB.merge_project_totals(tot_bh["p-micro"].values())
+        self.assertEqual(tot_all["p-micro"]["gpu_h"], 0.001)
+        self.assertEqual(merged["gpu_h"], 0.001)
+        self.assertEqual(merged["by_gpu"], [{"gpu": "A100", "gpu_h": 0.001}])
+        # 空桶携带脏 gpu_since / cpu_since / by_gpu 绝不污染有效桶合并
+        dirty_empty = {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0, "gpu_since": 5, "cpu_since": 6, "by_gpu": [{"gpu": "X", "gpu_h": 9.0}]}
+        real_b = {"gpu_h": 2.0, "cpu_h": 4.0, "jobs": 1, "gpu_since": 1790000000, "cpu_since": 1790000000, "by_gpu": [{"gpu": "A6000", "gpu_h": 2.0}]}
+        clean_m = DB.merge_project_totals([dirty_empty, real_b])
+        self.assertEqual((clean_m["gpu_h"], clean_m["gpu_since"], clean_m["cpu_since"]), (2.0, 1790000000, 1790000000))
+        self.assertEqual(clean_m["by_gpu"], [{"gpu": "A6000", "gpu_h": 2.0}])
+        self.assertEqual(DB.clone_project_totals(dirty_empty), {"gpu_h": 0.0, "cpu_h": 0.0, "jobs": 0})
+
+    def test_multihost_write_replace_recalibrate_and_merge(self):
+        """#1131：同项目跨多主机写入/替换/删行重校准互不干扰，by_host 与 merge_project_totals 精确合并。"""
+        now = 1795140000.0
+        s1, s2 = now - 10800, now - 7200
+        DB.keep_usage("pub-1", [
+            {"s": s1, "t": s1 + 3600, "n": "a1", "p": "pm", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 1.0, "gpu": "A6000", "cpu_s": 3600.0},
+            {"s": s2, "t": s2 + 3600, "n": "a2", "p": "pm", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 2.0, "gpu": "A6000", "cpu_s": 7200.0},
+        ], t=now, keep_s=30 * 86400)
+        DB.keep_usage("priv-1", [
+            {"s": s1, "t": s1 + 3600, "n": "b1", "p": "pm", "root": "/r", "queue": "q", "st": "done", "min": 60.0, "cards": 4.0, "gpu": "RTX 4090", "cpu_s": 14400.0},
+        ], t=now, keep_s=30 * 86400)
+        # 删除 pub-1 最早行 a1 仅重校准 pub-1，绝不影响 priv-1 的 gpu_since
+        DB.drop_usage_rows("pub-1", {(round(s1), "a1", "/r", "q")})
+        st = fixtures.fake_status(t=now)
+        st["info"]["gpus"] = [{"i": 0, "uuid": "G0", "name": "A100", "used": 10000, "total": 81920, "util": 50}]
+        st["running"] = [{"project": "pm", "name": "r1", "t0": now - 1800, "gpus": ["G0"], "cards": 1.0, "cpu_s": 1800.0}]
+        h_pub2 = fixtures.host_entry({"id": "pub-2"}, st)
+        h_pub2["worker_up"] = True
+        bh = DB.project_usage_totals_by_host(projects=["pm"], hosts=[h_pub2], now=now)["pm"]
+        self.assertEqual((bh["pub-1"]["gpu_h"], bh["pub-1"]["gpu_since"]), (2.0, int(s2)))
+        self.assertEqual((bh["priv-1"]["gpu_h"], bh["priv-1"]["gpu_since"]), (4.0, int(s1)))
+        self.assertAlmostEqual(bh["pub-2"]["gpu_h"], 0.5, places=3)
+        merged = DB.merge_project_totals([bh["pub-1"], bh["pub-2"]])
+        self.assertEqual((merged["gpu_h"], merged["cpu_h"], merged["jobs"], merged["gpu_since"]), (2.5, 2.5, 2, int(s2)))
+        self.assertEqual(merged["by_gpu"], [{"gpu": "A6000", "gpu_h": 2.0}, {"gpu": "A100", "gpu_h": 0.5}])

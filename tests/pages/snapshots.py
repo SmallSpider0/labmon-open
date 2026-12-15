@@ -444,8 +444,18 @@ def overview() -> dict:
             "lan": {"ok": True, "since": None, "checked": NOW}, "wake": [], "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "fleet": _fleet(a), "disk": _disk(), "occ": {"srv-a": occ_a, "srv-b": occ_b}, "regs": _regs(a, b),
             "sched": {"cap_min": 30.0, "hl_h": 24.0, "use_sum": 22.1, "cuse_sum": 22.1, "contended": False, "pool_only": False, "projects": [
-                {"id": "proj-a", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 1, "use": 18.9, "cards": 1.0, "queued": 2, "waiting": 2, "wait_avg": 12.5, "wait_n": 3, "focus": {"until": NOW + 6 * H, "hosts": None}, "paused": None},
-                {"id": "proj-b", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 2, "use": 3.2, "cards": 1.0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": None, "paused": {"until": None, "hosts": ["srv-a"], "by": {"srv-a": "amy"}}}]},
+                {"id": "proj-a", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 1, "use": 18.9, "cards": 1.0, "queued": 2, "waiting": 2, "wait_avg": 12.5, "wait_n": 3, "focus": {"until": NOW + 6 * H, "hosts": None}, "paused": None,
+                 "totals": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
+                            "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]},
+                 "totals_by_host": {"srv-a": {"gpu_h": 142.5, "cpu_h": 680.0, "jobs": 24, "gpu_since": int(NOW - 25 * 86400), "cpu_since": int(NOW - 14 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 100.5}, {"gpu": "NVIDIA RTX A6000", "gpu_h": 42.0}]}}},
+                {"id": "proj-b", "person": "OWNER", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 2, "use": 3.2, "cards": 1.0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": None, "paused": {"until": None, "hosts": ["srv-a"], "by": {"srv-a": "amy"}},
+                 "totals": {"gpu_h": 68.4, "cpu_h": 312.5, "jobs": 15, "gpu_since": int(NOW - 20 * 86400), "cpu_since": int(NOW - 20 * 86400),
+                            "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 45.2}, {"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]},
+                 "totals_by_host": {"srv-a": {"gpu_h": 45.2, "cpu_h": 200.0, "jobs": 10, "gpu_since": int(NOW - 20 * 86400), "cpu_since": int(NOW - 20 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 45.2}]},
+                                    "srv-b": {"gpu_h": 23.2, "cpu_h": 112.5, "jobs": 5, "gpu_since": int(NOW - 15 * 86400), "cpu_since": int(NOW - 15 * 86400),
+                                              "by_gpu": [{"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]}}}]},
             "projects": [
                 {"id": "proj-a", "title": "Alpha 实验", "owner": "amy", "alerts": 1, "alert_msgs": ["srv-a 数据盘 只剩 12.5 GiB"],
                  "generated": NOW - 120, "no_work_since": None,
@@ -1916,6 +1926,42 @@ def overview_multigpu() -> dict:
     gs_dense8 = pool_gpu_stats(hv_dense8)
 
     d["hosts"] = [h_gpu4a, h_gpu1b, h_gpu1c, h_gpu8d, h_gpu4m, h_gpu2off, h_gpu1m, h_brw2]
+    # 对齐 proj-a 算力范围与车道到 multigpu 在线公共池主机，避免残留 srv-a 触发非本人项目私有机痕迹门控（#1131）
+    d["projects"][0]["lanes"] = [{"host": "gpu4-a", "root": "/data/me/proj-a/q1", "queue": "jobs/mix.txt", "label": "异构混池", "unfinished": 2, "run": 1, "returned": None}]
+    d["projects"][0]["compute"] = {"restricted": False, "configured": None, "static_hosts": ["gpu4-a"], "pools": ["mix", "dense8"], "pool_hosts": ["gpu4-a", "gpu8-d"], "borrowed_hosts": [], "hosts": ["gpu4-a", "gpu8-d"], "stale": []}
+    # 管理员预览：在 sched.projects 中加入不在 D.projects 内的普通成员项目（带真实 totals 与 proj_meta），验证 #/pool 调度表展示（#1131）
+    d["colors"]["proj-member"] = "#1D9E75"
+    d["proj_meta"] = {
+        "proj-a": {"title": "Alpha 实验", "person": "OWNER"},
+        "proj-b": {"title": "Beta 实验", "person": "OWNER"},
+        "proj-member": {"title": "Gamma 成员实验", "person": "PERSON3"},
+    }
+    d["sched"] = {
+        **d["sched"],
+        "use_sum": 31.6,
+        "cuse_sum": 31.6,
+        "contended": True,
+        "projects": [
+            {**d["sched"]["projects"][0], "totals_by_host": {"gpu4-a": d["sched"]["projects"][0]["totals"]}},
+            {**d["sched"]["projects"][1], "totals_by_host": {"gpu1-b": d["sched"]["projects"][1]["totals"]}},
+            {
+                "id": "proj-member", "person": "PERSON3", "pk": "9c4d2a7e1f08", "puse": 9.5, "pw": 1, "w": 1, "use": 9.5,
+                "cards": 1.0, "queued": 1, "waiting": 0, "wait_avg": 8.0, "wait_n": 2, "focus": None, "paused": None,
+                "totals": {
+                    "gpu_h": 96.8, "cpu_h": 420.0, "jobs": 16,
+                    "gpu_since": int(NOW - 18 * 86400), "cpu_since": int(NOW - 12 * 86400),
+                    "by_gpu": [{"gpu": "NVIDIA A100-SXM4-40GB", "gpu_h": 64.2}, {"gpu": "NVIDIA L40", "gpu_h": 32.6}],
+                },
+                "totals_by_host": {
+                    "gpu4-a": {
+                        "gpu_h": 96.8, "cpu_h": 420.0, "jobs": 16,
+                        "gpu_since": int(NOW - 18 * 86400), "cpu_since": int(NOW - 12 * 86400),
+                        "by_gpu": [{"gpu": "NVIDIA A100-SXM4-40GB", "gpu_h": 64.2}, {"gpu": "NVIDIA L40", "gpu_h": 32.6}],
+                    },
+                },
+            },
+        ],
+    }
     d["occ"] = {
         "gpu4-a": [
             {"p": "proj-a", "n": "mp2_unbal", "lane": "异构混池", "t0": int(NOW - 2400), "t1": int(NOW + 3000), "g": [0, 1], "st": "run"},
@@ -2178,6 +2224,15 @@ def project_multigpu() -> dict:
     d["all_done_ts"] = NOW + 7200
     d["attempts"] = []
     d["alerts"] = []
+    d["totals"] = {
+        "gpu_h": 218.6, "cpu_h": 940.5, "jobs": 31,
+        "gpu_since": int(NOW - 30 * 86400), "cpu_since": int(NOW - 21 * 86400),
+        "by_gpu": [
+            {"gpu": "NVIDIA A100-SXM4-80GB", "gpu_h": 124.0},
+            {"gpu": "NVIDIA A100-SXM4-40GB", "gpu_h": 62.4},
+            {"gpu": "NVIDIA L40", "gpu_h": 32.2},
+        ],
+    }
     return d
 
 

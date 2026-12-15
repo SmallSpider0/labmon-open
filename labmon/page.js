@@ -455,8 +455,7 @@ function topline() {
     <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a></div>` : "";
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${tsNear(NOW)} 更新${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${al.length} 条告警</span>` : '<span class="sm" style="color:var(--ok)">✓ 无告警</span>';
-  const totHtml = projTotalsHtml(D.totals, {prefix: "累计 ", sep: " · ", cls: "chip proj-tot num"});
-  const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${alerts}${totHtml ? " " + totHtml : ""}`;
+  const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${alerts}`;
   const feedback = offBadge(OFFLINE, `，显示的是 ${tsNear(NOW)} 的数据`) || (BUSY ? '<span class="sm mut">采集中…</span>' : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
@@ -476,6 +475,67 @@ const kpiItemHtml = ({main, val = "", valCls = "", sub = "", cmd = "", level = "
   `<div class="kpop-item${level ? " " + level : ""}"><div class="kpop-row"><span class="kpop-main">${main}</span>${val ? `<span class="kpop-val"${valCls ? ` style="color:var(--${valCls})"` : ""}>${val}</span>` : ""}</div>${meter}${sub ? `<div class="kpop-sub">${sub}</div>` : ""}${cmd ? `<div class="kpop-cmd">${cmd}</div>` : ""}</div>`;
 
 const laneEtaHi = l => (!l || l.paused || l.prep || !l.unfinished) ? null : l.eta_hi;
+
+function kpiUsageCard(map) {
+  if (!D.totals || typeof D.totals !== "object") return "";
+  const u = projTotalsSummary(D.totals);
+  const {gh, ch, jobs, byGpu, gpuDay, cpuDay} = u;
+  const valHtml = u.mainUnit ? `${esc(u.mainVal)}<small> ${u.mainUnit}</small>` : "—";
+  const gpuSum = byGpu.reduce((a, x) => a + x.gpu_h, 0) || gh;
+  const midHtml = byGpu.length > 1 && gh > 0
+    ? segBar(byGpu.map((x, i) => ({
+      w: Math.max(0, x.gpu_h / gpuSum * 100),
+      bg: CC[i % CC.length],
+    })), {cls: "meter", tip: byGpu.map(x => `${x.gpu} ${fmtUsageHrs(x.gpu_h)} 卡·时`).join(" · ")})
+    : "";
+  let subHtml;
+  if (gh > 0) {
+    const cpuPart = u.hasCpu ? `CPU ${fmtUsageHrs(ch)} 核·时` : "CPU 核·时暂缺";
+    const baseSub = `${esc(cpuPart)} · ${jobs} 个任务`;
+    subHtml = byGpu.length === 1 ? `${baseSub}<br>${esc(byGpu[0].gpu)}` : baseSub;
+  } else if (ch > 0) {
+    subHtml = u.hasGpu ? `${jobs} 个任务` : `${jobs} 个任务 · 无 GPU 记录`;
+  } else {
+    subHtml = jobs > 0 ? `${jobs} 个任务 · 暂无耗时记录` : "暂无已完成或在跑记录";
+  }
+  const tipText = projTotalsTip(D.totals);
+  const secs = [];
+  if (byGpu.length) {
+    secs.push(kpiSecHtml("按卡型累计", byGpu.map((x, i) => {
+      const pct = gpuSum > 0 ? x.gpu_h / gpuSum * 100 : 0;
+      const dotHtml = byGpu.length > 1 ? `<span class="cdot" style="background:${CC[i % CC.length]};margin-right:5px"></span>` : "";
+      return kpiItemHtml({
+        main: `${dotHtml}${esc(x.gpu)}`,
+        val: `${esc(fmtUsageHrs(x.gpu_h))} 卡·时`,
+        meter: segBar([{w: Math.min(100, pct), bg: byGpu.length > 1 ? CC[i % CC.length] : "var(--accent)"}], {cls: "meter"}),
+        sub: `占比 ${f1(pct, 0)}%`,
+      });
+    }).join(""), byGpu.length));
+  }
+  secs.push(kpiSecHtml("汇总指标", [
+    kpiItemHtml({
+      main: "累计 GPU 卡·时",
+      val: `${esc(fmtUsageHrs(gh))} 卡·时`,
+      sub: esc(gpuDay ? `自 ${gpuDay} 起累计（含在跑实时增量）` : (gh > 0 ? "含在跑实时增量" : "暂无 GPU 耗时记录")),
+    }),
+    kpiItemHtml({
+      main: "累计 CPU 核·时",
+      val: `${esc(fmtUsageHrs(ch))} 核·时`,
+      sub: esc(cpuDay ? `自 ${cpuDay} 起按实测核·时累计` : "尚未采到实测 CPU 核·时（历史旧行不按峰值伪造）"),
+    }),
+    kpiItemHtml({
+      main: "累计计入任务数",
+      val: `${jobs} 个`,
+      sub: "仅计正式实验任务（跳过占位保活与代收记录）",
+    }),
+  ].join("")));
+  map.usage = {
+    id: "usage",
+    title: "累计用量",
+    body: `<div class="kpop-note">${esc(tipText)}</div>${secs.join("")}`,
+  };
+  return kpiCardHtml("usage", "累计用量", valHtml, midHtml, subHtml, kpiTipText(tipText));
+}
 
 function kpis() {
   const out = [], map = {}, since = NOW - 6 * 3600;
@@ -840,6 +900,9 @@ function kpis() {
       `${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}`,
       diskHover, low ? "color:var(--bad)" : ""));
   }
+  // 7) 累计用量：独立辅助函数封装，与显存/GPU/CPU/任务/磁盘并列（#1131）
+  const usageCard = kpiUsageCard(map);
+  if (usageCard) out.push(usageCard);
   KPI_MAP = map;
   return `<div class="kpis">${out.join("")}</div>`;
 }

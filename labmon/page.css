@@ -94,7 +94,6 @@ details.rgrp[open] > summary::before { content: "▾"; }
 .hhd { flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .hgrp .minis { margin-top: 6px; }
 .chip { background: var(--soft); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
-.proj-tot { display: inline-flex; align-items: center; color: var(--muted); cursor: help; max-width: 100%; }
 .vram-dist { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; vertical-align: middle; }
 .vram-pill { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 5px; font-size: 11px; line-height: 17px; background: var(--soft); color: var(--fg); border: 1px solid var(--line); white-space: nowrap; }
 .vram-pill.hi { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--warn); font-weight: 650; }

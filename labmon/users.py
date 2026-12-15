@@ -41,6 +41,7 @@ from . import caps as CP
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
+from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
@@ -3106,16 +3107,56 @@ def _clean_sched_flags(row: dict, allowed_hosts: set[str]) -> None:
             row[key] = _clean_sched_flag(row[key], allowed_hosts)
 
 
+def _attach_sched_totals(row: dict, snap_totals: Mapping[str, Any]) -> None:
+    """透传本人调度行有效的 totals 独立副本；原行缺失或非法时回退 snap.projects 兜底，两者均无效则剥离脏字段（#1131）。"""
+    cloned = DB.clone_project_totals(row.get("totals"))
+    if cloned is not None:
+        row["totals"] = cloned
+        return
+    pid = str(row.get("id") or "")
+    fb = DB.clone_project_totals(snap_totals.get(pid)) if pid else None
+    if fb is not None:
+        row["totals"] = fb
+    else:
+        row.pop("totals", None)
+
+
+def _merge_sched_host_totals(raw_by_host: object, allowed_hosts: set[str]) -> dict[str, Any] | None:
+    """按允许主机集合（detail_hosts）从内部原始精度 totals_by_host 精确合并非本人项目 totals（#1131）。
+    无任何有效可见主机记录时返回 None，绝不回退全量 totals 或 snap.projects。"""
+    if not isinstance(raw_by_host, Mapping) or not allowed_hosts:
+        return None
+    picked = [
+        cloned
+        for hid, raw in raw_by_host.items()
+        if isinstance(hid, str) and hid and hid in allowed_hosts
+        and (cloned := DB.clone_project_totals(raw, keep_precision=True)) is not None
+        and (cloned["gpu_h"] > 0.0 or cloned["cpu_h"] > 0.0 or cloned["jobs"] > 0)
+    ]
+    if not picked:
+        return None
+    merged = DB.merge_project_totals(picked)
+    if merged["gpu_h"] <= 0.0 and merged["cpu_h"] <= 0.0 and merged["jobs"] <= 0:
+        return None
+    return cast(dict[str, Any], merged)
+
+
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
                  detail_hosts: set[str] | None = None, vis_hosts: set[str] | None = None,
                  snap: dict | None = None, exclude_projs: set[str] | None = None) -> dict | None:
-    """调度卡投影的唯一实现（#441/#455/#479/#550/#832，管理员与普通用户共用）：
+    """调度卡投影的唯一实现（#441/#455/#479/#550/#832/#1131，管理员与普通用户共用）：
     - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n（有自定义权重时附 people_w）及竞争期活跃人数 cpeople_n / 竞争期活跃总权重 cpeople_w，不泄露他人身份与明细；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
-      排除仅在他人私有主机或他人个人共享机上运行的项目，扣减非 detail_hosts 的 cards/queued/waiting 贡献，并裁剪 focus/paused 中不可见主机引用。"""
+      排除仅在他人私有主机或他人个人共享机上运行的项目，扣减非 detail_hosts 的 cards/queued/waiting 贡献，并裁剪 focus/paused 中不可见主机引用；
+      本人项目保留完整 totals，非本人项目仅按 detail_hosts 从内部 totals_by_host 精确合并，零历史私有机泄露；所有投影结果一律剥离内部 totals_by_host。"""
     if not isinstance(sc, dict):
         return sc
     all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
+    snap_totals: dict[str, Any] = {}
+    if isinstance(snap, dict):
+        for sp in snap.get("projects") or []:
+            if isinstance(sp, dict) and sp.get("id") and "totals" in sp:
+                snap_totals[str(sp["id"])] = sp["totals"]
     contended = bool(sc.get("contended"))
     act_pw: dict = {}
     cact_pw: dict = {}
@@ -3138,13 +3179,28 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         "cpeople_w": cpeople_w,
     }
     if not keep_others:
-        rows = [dict(p) for p in all_ps if p.get("id") in own_projects]
-        if vis_hosts is not None:
-            for p in rows:
-                _clean_sched_flags(p, vis_hosts)
+        rows = []
+        for p in all_ps:
+            if p.get("id") not in own_projects:
+                continue
+            np = dict(p)
+            np.pop("totals_by_host", None)
+            if vis_hosts is not None:
+                _clean_sched_flags(np, vis_hosts)
+            _attach_sched_totals(np, snap_totals)
+            rows.append(np)
         return {**sc, "projects": rows, "people_n": people_n, **extra_sc}
     if detail_hosts is None or snap is None:
-        return {**sc, "projects": [dict(p) for p in all_ps], "people_n": people_n, **extra_sc}
+        rows = []
+        for p in all_ps:
+            np = dict(p)
+            np.pop("totals_by_host", None)
+            if str(p.get("id") or "") in own_projects:
+                _attach_sched_totals(np, snap_totals)
+            else:
+                np.pop("totals", None)
+            rows.append(np)
+        return {**sc, "projects": rows, "people_n": people_n, **extra_sc}
 
     exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
     pool_only = bool(sc.get("pool_only"))
@@ -3181,6 +3237,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         if not pid or pid in exclude:
             continue
         np = dict(p)
+        raw_bh = np.pop("totals_by_host", None)
         allowed_h = own_hosts if pid in own_projects else detail_hosts
         _clean_sched_flags(np, allowed_h)
         if pid not in own_projects:
@@ -3190,6 +3247,13 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 np["queued"] = max(0, np["queued"] - priv_queued[pid])
             if pid in priv_waiting and isinstance(np.get("waiting"), int):
                 np["waiting"] = max(0, np["waiting"] - priv_waiting[pid])
+            merged_tot = _merge_sched_host_totals(raw_bh, detail_hosts)
+            if merged_tot is not None:
+                np["totals"] = merged_tot
+            else:
+                np.pop("totals", None)
+        else:
+            _attach_sched_totals(np, snap_totals)
         kept_ps.append(np)
     return {**sc, "projects": kept_ps, "people_n": people_n, **extra_sc}
 
@@ -3580,7 +3644,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     if isinstance(snap.get("sched"), dict):
-        out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts)
+        out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts, snap=snap)
     out["disk"] = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
     out["fleet"] = _self_fleet(snap.get("fleet"), person, snap, acc)
     out["pool"] = pool_view
