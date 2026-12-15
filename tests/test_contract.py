@@ -217,10 +217,13 @@ class ContractTest(LargeTest):
         self.assertIsInstance(S["use_sum"], NUM)
         self.assertIsInstance(S["cuse_sum"], NUM)
         self.assertIsInstance(S["contended"], bool)
+        self.assertEqual(S["crank_n"], 0)
         sp = {p["id"]: p for p in S["projects"]}
         self.assertEqual(set(sp), {"pa", "pb"})
         for p in sp.values():
-            self.assertEqual(set(p), {"id", "person", "pk", "puse", "pw", "w", "use", "cards", "queued", "waiting", "wait_avg", "wait_n", "focus", "paused", "totals", "totals_by_host"})
+            self.assertEqual(set(p), {"id", "person", "pk", "puse", "pw", "crank", "gpu_active", "w", "use", "cards", "queued", "waiting", "wait_avg", "wait_n", "focus", "paused", "totals", "totals_by_host"})
+            self.assertIsNone(p["crank"])
+            self.assertIsInstance(p["gpu_active"], bool)
             self.assertLessEqual({"gpu_h", "cpu_h", "jobs"}, set(p["totals"]))
             self.assertIsInstance(p["totals_by_host"], dict)
         self.assertEqual((sp[wait["project"]]["waiting"], sp[wait["project"]]["queued"]), (1, 1))
