@@ -213,6 +213,8 @@ class FakeDriveState:
         it = self.items[tail]
         if method == "GET" and (qs.get("alt") or [""])[0] == "media":
             return 200, it.get("data", b""), {}
+        if method == "GET":
+            return 200, json.dumps(self.meta_of(it)).encode("utf-8"), {}
         if method == "DELETE":
             if self.deny_hard_delete:
                 return 403, b'{"error":"insufficientFilePermissions"}', {}
@@ -430,6 +432,88 @@ class DriveV3ClientTest(SmallTest):
         self.assertTrue(rl_once["done"])
         self.assertTrue(state.items[real_f]["trashed"])
 
+    def test_308_oscillating_range_and_meta_backfill_p1_1_4(self) -> None:
+        # P1-1：308 返回 Range 在 4 <-> 0 间来回振荡，必须在 MAX_RETRIES 内有界终止
+        state = FakeDriveState()
+        cli = self._client(state, resumable_chunk_bytes=8, multipart_max_bytes=4)
+        flip = {"n": 0}
+        state.faults.append(lambda m, u, _h, _b: (
+            (308, b"", {"Range": "bytes=0-3"} if (flip.__setitem__("n", flip["n"] + 1) or flip["n"] % 2 == 1) else {})
+            if (m == "PUT" and "/upload-session/" in u) else None
+        ))
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "osc.bin"
+            fp.write_bytes(b"0123456789ABCDEF")
+            with self.assertRaises(CDS.DriveSyncError) as ctx:
+                cli.upload_file(fp, "root", "osc.bin")
+            self.assertEqual(ctx.exception.kind, "network")
+            self.assertLessEqual(flip["n"], CDS.MAX_RETRIES + 2)
+
+        # P1-4：上传响应缺失 size/md5Checksum 时通过 get_file_meta 回查补验；回查仍缺则判 manifest 失败
+        state2 = FakeDriveState()
+        cli2 = self._client(state2)
+        orig_meta = state2.meta_of
+        drop_on_upload = {"on": True}
+        drop_on_get = {"on": False}
+
+        def _meta_hook(it: Dict[str, Any]) -> Dict[str, Any]:
+            m = orig_meta(it)
+            if drop_on_upload["on"] or drop_on_get["on"]:
+                m.pop("md5Checksum", None)
+                m.pop("size", None)
+            return m
+
+        state2.meta_of = _meta_hook  # type: ignore[method-assign]
+        orig_handle_files = state2._handle_files
+
+        def _files_restore(method: str, path: str, qs: Dict[str, List[str]], body: bytes) -> Tuple[int, bytes, Dict[str, str]]:
+            prev_u = drop_on_upload["on"]
+            if method == "GET" and path.strip("/") != "drive/v3/files":
+                drop_on_upload["on"] = False
+            try:
+                return orig_handle_files(method, path, qs, body)
+            finally:
+                drop_on_upload["on"] = prev_u
+
+        state2._handle_files = _files_restore  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "w"
+            ckpt = Path(td) / "ck"
+            (work / "output").mkdir(parents=True)
+            ckpt.mkdir()
+            (work / "output" / "res.txt").write_text("ok", encoding="utf-8")
+            # 1) get_file_meta 补全有效 md5/size -> 成功交付
+            res = CDS.action_push_out(cli2, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r1", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-1"})
+            self.assertEqual(res["marker"], "SYNC_OUT_OK")
+            # 2) get_file_meta 仍缺 md5/size -> 判 manifest 错误且 final_ok=False
+            drop_on_get["on"] = True
+            with self.assertRaises(CDS.DriveSyncError) as ctx2:
+                CDS.action_push_out(cli2, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r2", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-1"})
+            self.assertEqual(ctx2.exception.kind, "manifest")
+            st_doc = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertFalse(st_doc["final_ok"])
+
+    def test_shortcut_cycle_guard_p2_2(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        root_a = state.add_folder("root", "a")
+        sub_b = state.add_folder(root_a, "b")
+        state.add_file(sub_b, "ok.txt", b"hello")
+        state.add_shortcut(sub_b, "loop_back", root_a, CDS.FOLDER_MIME)
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "dl"
+            files = cli.download_tree(root_a, dst)
+            self.assertEqual(len(files), 1)
+            self.assertEqual((dst / "b" / "ok.txt").read_bytes(), b"hello")
+        # 构造 generations/ 下的快捷方式祖先回路，验证 _find_generation_file_ids 不死循环且准确找回目标文件 ID
+        gens = state.add_folder(root_a, CDS.GENERATIONS_DIR)
+        g1 = state.add_folder(gens, "g1")
+        s0 = state.add_folder(g1, "s0")
+        f_ckpt = state.add_file(s0, "ckpt.pt", b"W")
+        state.add_shortcut(s0, "loop_g1", g1, CDS.FOLDER_MIME)
+        ids = CDS._find_generation_file_ids(cli, root_a, rel_files={"s0/ckpt.pt"}, rel_prefixes=(), protected_ids=set())
+        self.assertEqual(ids, [f_ckpt])
+
 
 class SeqlockAndManifestTest(SmallTest):
     """P0-01 不可变 generation、P1-07/08/09/10/11/12/13/15 与 P2-21/26 完整协议测试。"""
@@ -580,6 +664,121 @@ class SeqlockAndManifestTest(SmallTest):
             out_dir = root / "extracted"
             CDS.safe_extract_archive(tar_p, out_dir)
             self.assertTrue(bool(os.stat(out_dir / "run.sh").st_mode & stat.S_IXUSR))
+
+    def test_manifest_incomplete_and_pull_non_destructive_atomic_p0_2(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) 缺 md5 的 _manifest.json 必判 manifest 错误，且不清空已有目录
+            bad_dir_id = cli.ensure_dir_path(["pool", "users", "alice", "projects", "p1", "bad_ckpt"])
+            fid = state.add_file(bad_dir_id, "x.pt", b"DATA")
+            bad_m = {"version": 2, "complete": True, "generation": "g1", "files": {"s0/ckpt.pt": {"id": fid, "size": 4}}}
+            state.add_file(bad_dir_id, CDS.MANIFEST_NAME, json.dumps(bad_m).encode("utf-8"))
+            keep_ck = root / "keep_ck"
+            keep_ck.mkdir()
+            (keep_ck / "local_old.pt").write_bytes(b"KEEP")
+            with self.assertRaises(CDS.DriveSyncError) as ctx:
+                CDS.action_pull(cli, {"ckpt_remote_spec": "pool/users/alice/projects/p1/bad_ckpt", "ckpt_dest_dir": str(keep_ck)})
+            self.assertEqual(ctx.exception.kind, "manifest")
+            self.assertEqual((keep_ck / "local_old.pt").read_bytes(), b"KEEP")
+
+            # 2) _out_manifest.json 拉取到已有代码和 checkpoints 的目录时仅合入产物，绝不清空无关目录
+            work_src = root / "work_src"
+            (work_src / "output").mkdir(parents=True)
+            (work_src / "output" / "metrics.json").write_text('{"acc":0.9}', encoding="utf-8")
+            CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r1", "base_dir": str(work_src), "run_id": "i1"})
+            work_dst = root / "work_dst"
+            (work_dst / "checkpoints").mkdir(parents=True)
+            (work_dst / "train.py").write_text("print('keep')", encoding="utf-8")
+            (work_dst / "checkpoints" / "c.pt").write_bytes(b"OLD_CKPT")
+            CDS.action_pull(cli, {"remote_spec": "pool/users/alice/projects/p1/runs/r1", "dest_dir": str(work_dst)})
+            self.assertEqual((work_dst / "train.py").read_text(encoding="utf-8"), "print('keep')")
+            self.assertEqual((work_dst / "checkpoints" / "c.pt").read_bytes(), b"OLD_CKPT")
+            self.assertEqual((work_dst / "output" / "metrics.json").read_text(encoding="utf-8"), '{"acc":0.9}')
+
+            # 3) 断点目录原子切换：中途下载失败保旧目录；正常恢复原子替换且无残留 staging/bak
+            ck_src = root / "ck_src"
+            self._write_slot(ck_src / "s0", weight=b"NEW_W", log=b"nl\n", seq=2, token="t-new")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_src), "ckpt_remote_spec": "pool/users/alice/projects/p1/ck"})
+            ck_dst = root / "ck_dst"
+            ck_dst.mkdir()
+            (ck_dst / "prev.pt").write_bytes(b"PREV")
+            state.faults.append(lambda m, u, _h, _b: (503, b"{}", {}) if (m == "GET" and "alt=media" in u) else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_pull(cli, {"ckpt_remote_spec": "pool/users/alice/projects/p1/ck", "ckpt_dest_dir": str(ck_dst)})
+            self.assertEqual((ck_dst / "prev.pt").read_bytes(), b"PREV")
+            state.faults.clear()
+            CDS.action_pull(cli, {"ckpt_remote_spec": "pool/users/alice/projects/p1/ck", "ckpt_dest_dir": str(ck_dst)})
+            self.assertEqual((ck_dst / "s0" / "ckpt.pt").read_bytes(), b"NEW_W")
+            self.assertFalse((ck_dst / "prev.pt").exists())
+            leftovers = [p.name for p in root.iterdir() if p.name.startswith("._drive_restore_") or p.name.startswith("._drive_bak_")]
+            self.assertEqual(leftovers, [])
+
+    def test_push_out_immutable_gen_and_token_collision_p0_3_p1_2(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        out_remote = "pool/users/alice/projects/p1/runs/exp_immut"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w1 = root / "w1"
+            (w1 / "output").mkdir(parents=True)
+            (w1 / "output" / "summary.txt").write_text("VERSION_1", encoding="utf-8")
+            r1 = CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(w1), "run_id": "inst-1"})
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(out_remote), use_cache=False)["id"]  # type: ignore[index]
+            om_id = state.children_named(dest_id, CDS.OUT_MANIFEST_NAME)[0]["id"]
+            om1 = json.loads(state.items[om_id]["data"].decode("utf-8"))
+            old_fid = om1["files"]["output/summary.txt"]["id"]
+
+            # P0-3：第二次 push-out 更新 _out_manifest.json 失败时，旧清单及旧载荷文件必须完好无损
+            (w1 / "output" / "summary.txt").write_text("VERSION_2_NEW", encoding="utf-8")
+            state.faults.append(lambda m, u, _h, _b: (503, b"{}", {}) if (m == "PATCH" and om_id in u) else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(w1), "run_id": "inst-2"})
+            state.faults.clear()
+            self.assertEqual(state.items[old_fid]["data"], b"VERSION_1")
+            dl = root / "dl_v1"
+            CDS.action_pull(cli, {"remote_spec": out_remote, "dest_dir": str(dl)})
+            self.assertEqual((dl / "output" / "summary.txt").read_text(encoding="utf-8"), "VERSION_1")
+            self.assertEqual(r1["marker"], "SYNC_OUT_OK")
+
+            # P1-2：原始 token "a:b" 与 "a-b" 内容相同但 token 不同，不可发生 generation 碰撞误判幂等
+            ck = root / "ck_tok"
+            ck_remote = "pool/users/alice/projects/p1/ck_tok"
+            self._write_slot(ck / "s0", weight=b"SAME_BYTES", log=b"l\n", seq=2, token="a:b")
+            p1 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            (ck / ".sync_token").write_text("a-b\n", encoding="utf-8")
+            p2 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertNotEqual(p1["generation"], p2["generation"])
+            self.assertFalse(p2.get("idempotent"))
+
+    def test_prune_restore_repush_roundtrip_p1_3(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_prune"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck = root / "ck_src"
+            self._write_slot(ck / "s0", weight=b"BIG_WEIGHT_DATA", log=b"log1\n", seq=2, token="tok-1")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            # 裁剪权重：删本地 ckpt.pt 并写 .prune_ckpt -> 推送后远端记录 pruned_slots
+            (ck / "s0" / "ckpt.pt").unlink()
+            (ck / "s0" / ".prune_ckpt").write_text("done\n", encoding="utf-8")
+            (ck / ".sync_token").write_text("tok-2\n", encoding="utf-8")
+            r2 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r2["marker"], "CKPT_SYNC_OK")
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(ck_remote), use_cache=False)["id"]  # type: ignore[index]
+            m_id = state.children_named(dest_id, CDS.MANIFEST_NAME)[0]["id"]
+            m_doc = json.loads(state.items[m_id]["data"].decode("utf-8"))
+            self.assertIn("s0", m_doc.get("pruned_slots") or [])
+            # 恢复到新目录 -> 自动重建 s0/.prune_ckpt，且再次 push-ckpt 不会因缺 ckpt.pt 被 Seqlock 拒绝
+            ck_restored = root / "ck_restored"
+            CDS.action_pull(cli, {"ckpt_remote_spec": ck_remote, "ckpt_dest_dir": str(ck_restored)})
+            self.assertTrue((ck_restored / "s0" / ".prune_ckpt").is_file())
+            self.assertFalse((ck_restored / "s0" / "ckpt.pt").exists())
+            (ck_restored / ".sync_token").write_text("tok-3\n", encoding="utf-8")
+            r3 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_restored), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r3["marker"], "CKPT_SYNC_OK")
 
 
 class DriveAuthAndBudgetTest(SmallTest):
@@ -773,12 +972,108 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             self.assertFalse(ag2._drained)
             self.assertEqual(unassigned["n"], 0)
 
-            # 3) 当前 run_id 匹配 + 当前 token 已提交 + final_ok=True 放行释卡
-            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2", committed_token="t2", run_id="inst-A", final_ok=True)
+            # 3) 当前 run_id 匹配 + 当前 token 已提交且 final_token 匹配 + final_ok=True 放行释卡
+            CDS.write_sync_state(
+                ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2",
+                committed_token="t2", run_id="inst-A", final_ok=True, final_token="t2",
+            )
             ag3 = _make_agent("inst-A")
             ag3._shutdown(remote_stop=False, auth_failed=False)
             self.assertTrue(ag3._drained)
             self.assertEqual(unassigned["n"], 1)
+
+    def test_p0_1_stale_final_ok_and_no_run_id_inheritance(self) -> None:
+        state = FakeDriveState()
+        cli = CDS.DriveV3Client(access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=lambda _s: None, max_workers=1)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "ckpts"
+            work = root / "work"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "a.txt").write_text("v1", encoding="utf-8")
+            slot = ckpt / "s0"
+            slot.mkdir(parents=True)
+            (slot / "ckpt.pt").write_bytes(b"W1")
+            (slot / "ckpt_log.jsonl").write_bytes(b"l1\n")
+            (slot / ".seq").write_text("2\n", encoding="utf-8")
+            (slot / "ckpt_meta.json").write_text(json.dumps({"seq": 2, "ckpt_size": 2, "log_size": 3}), encoding="utf-8")
+            (ckpt / ".sync_token").write_text("tok-1\n", encoding="utf-8")
+
+            # 先 push-ckpt 再 push-out（inst-A）-> final_ok=True 且 final_token="tok-1"
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": "pool/users/alice/projects/p1/ck", "run_id": "inst-A"})
+            CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r1", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-A"})
+            doc1 = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertTrue(doc1["final_ok"])
+            self.assertEqual(doc1["final_token"], "tok-1")
+
+            # 同 run_id 随后产生新断点并 push-ckpt -> final_ok 必须复位为 False，禁止靠旧 final_ok 放行释卡
+            (ckpt / ".sync_token").write_text("tok-2\n", encoding="utf-8")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ckpt), "ckpt_remote_spec": "pool/users/alice/projects/p1/ck", "run_id": "inst-A"})
+            doc2 = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertFalse(doc2["final_ok"])
+            self.assertEqual(doc2["final_token"], "")
+            unassigned = {"n": 0}
+            ag = LA.EphemeralAgent(
+                urls=["https://board.invalid"], project="p1", host_id="colab-t4-1", token="tok",
+                agent_token="lma_tok", instance_id="inst-A", worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05,
+                unassign=True, unassign_fn=lambda: unassigned.__setitem__("n", unassigned["n"] + 1) or True,
+            )
+            ag._op_worker_stop = lambda _p: {"ok": True, "out": "worker 未安装"}  # type: ignore[method-assign]
+            ag._flush_pending_tails = lambda **_k: True  # type: ignore[method-assign]
+            ag._sync_closing = lambda: True  # type: ignore[method-assign]
+            ag._want_unassign = True
+            ag._shutdown(remote_stop=False, auth_failed=False)
+            self.assertEqual(unassigned["n"], 0)
+
+            # 不传 run_id 的 push-out 绝不继承之前保存的 inst-A
+            CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r2", "base_dir": str(work), "ckpt_dir": str(ckpt)})
+            doc3 = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(doc3["run_id"], "")
+            self.assertIsNotNone(EP._norm_drive_sync({"stage": "ok", "final_ok": True, "final_token": "tok-2"}))
+
+    def test_p2_1_singleflight_rechecks_min_ttl_for_follower(self) -> None:
+        now_box = [1_700_000_000.0]
+        hits = {"n": 0}
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _oauth(req: urllib.request.Request) -> Any:
+            hits["n"] += 1
+            if hits["n"] == 1:
+                entered.set()
+                release.wait(timeout=3.0)
+                return _http_resp(req.full_url, 200, json.dumps({"access_token": "ya29.short-1200", "expires_in": 1200}).encode(), {})
+            return _http_resp(req.full_url, 200, json.dumps({"access_token": "ya29.long-3600", "expires_in": 3600}).encode(), {})
+
+        with tempfile.TemporaryDirectory() as td:
+            conf = Path(td) / "rclone.conf"
+            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//rt", "expiry": "2020-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
+            res: Dict[str, Any] = {}
+            t1 = threading.Thread(target=lambda: res.update({"t1": prov.export_vm_auth(min_ttl_s=600)}))
+            t1.start()
+            self.assertTrue(entered.wait(3.0))
+            flight = prov._inflight
+            assert flight is not None
+            orig_wait = flight.done.wait
+            follower_waiting = threading.Event()
+
+            def _spy_wait(*a: Any, **kw: Any) -> bool:
+                follower_waiting.set()
+                return orig_wait(*a, **kw)
+
+            flight.done.wait = _spy_wait  # type: ignore[method-assign]
+            t2 = threading.Thread(target=lambda: res.update({"t2": prov.export_vm_auth(min_ttl_s=3000)}))
+            t2.start()
+            self.assertTrue(follower_waiting.wait(3.0))
+            release.set()
+            t1.join(3.0)
+            t2.join(3.0)
+            self.assertEqual(hits["n"], 2)
+            self.assertEqual(res["t1"]["access_token"], "ya29.short-1200")
+            self.assertEqual(res["t2"]["access_token"], "ya29.long-3600")
+            self.assertGreaterEqual(res["t2"]["expires_at"] - now_box[0], 3000.0)
 
     def test_worker_zipapp_excludes_drive_sync_and_ast_py38(self) -> None:
         raw = WCTL.worker_zipapp_bytes()

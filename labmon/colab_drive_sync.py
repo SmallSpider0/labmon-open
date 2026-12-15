@@ -328,10 +328,15 @@ def write_sync_state(
     run_id: Optional[str] = None,
     err_kind: str = "",
     final_ok: Optional[bool] = None,
+    final_token: Optional[str] = None,
     prune_pending: Optional[bool] = None,
     clock: ClockFn = _utc_now,
 ) -> None:
-    """原子更新 VM 本地同步状态文件（绝不写入任何令牌），供 EphemeralAgent 心跳与收尾握手使用。"""
+    """原子更新 VM 本地同步状态文件（绝不写入任何令牌）。
+
+    - 严禁未传 run_id 时继承旧实例的 run_id；
+    - 任何非最终交付成功（pull / push_ckpt / error）一律将 final_ok 置 False、final_token 清空。
+    """
     if state_path is None:
         return
     prev: Dict[str, Any] = {}
@@ -343,22 +348,16 @@ def write_sync_state(
         except (OSError, ValueError):
             prev = {}
     eff_run_id = (run_id if run_id is not None else (os.environ.get(INSTANCE_ENV_KEY) or "")).strip()
-    prev_run_id = str(prev.get("run_id") or "").strip()
-    same_run = bool(eff_run_id and eff_run_id == prev_run_id)
     doc: Dict[str, Any] = {
         "stage": stage,
         "last_gen": last_gen or str(prev.get("last_gen") or ""),
         "committed_token": committed_token if committed_token is not None else str(prev.get("committed_token") or ""),
-        "run_id": eff_run_id or prev_run_id,
+        "run_id": eff_run_id,
         "err_kind": err_kind,
+        "final_ok": bool(final_ok) if final_ok is not None else False,
+        "final_token": (final_token or "").strip() if final_ok is True else "",
         "updated_at": round(float(clock()), 3),
     }
-    if final_ok is not None:
-        doc["final_ok"] = bool(final_ok)
-    elif same_run and "final_ok" in prev and stage not in ("pushing_out", "error"):
-        doc["final_ok"] = bool(prev["final_ok"])
-    else:
-        doc["final_ok"] = False
     if prune_pending is not None:
         doc["prune_pending"] = bool(prune_pending)
     elif "prune_pending" in prev and stage not in ("ok",):
@@ -872,6 +871,12 @@ class DriveV3Client:
         self.delete_item(str(target["id"]), parent_id=str(parent["id"]), name=segments[-1])
         return True
 
+    def get_file_meta(self, file_id: str) -> Dict[str, Any]:
+        """按文件 ID 补查 size 与 md5Checksum，用于上传回包字段缺失时的强制复核。"""
+        qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType,size,md5Checksum,modifiedTime"})
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id, safe='')}?{qs}"
+        return self._request_json("GET", url)
+
     def download_bytes(self, file_id: str) -> bytes:
         qs = urllib.parse.urlencode({"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"})
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id, safe='')}?{qs}"
@@ -1009,7 +1014,7 @@ class DriveV3Client:
                     return True
             return False
 
-        def _walk(fid: str, local_dir: Path, depth: int, rel_prefix: str) -> None:
+        def _walk(fid: str, local_dir: Path, depth: int, rel_prefix: str, visited: Set[str]) -> None:
             children = self.list_children(fid, use_cache=False)
             for name, raw_item in sorted(children.items()):
                 item = _resolve_shortcut(raw_item)
@@ -1020,9 +1025,12 @@ class DriveV3Client:
                 if mime == FOLDER_MIME:
                     if depth == 0 and name in excl_top:
                         continue
+                    cid = str(item.get("id") or "")
+                    if not cid or cid in visited:
+                        continue
                     sub_dir = local_dir / name
                     sub_dir.mkdir(parents=True, exist_ok=True)
-                    _walk(str(item["id"]), sub_dir, depth + 1, rel)
+                    _walk(cid, sub_dir, depth + 1, rel, visited | {cid})
                 elif mime.startswith("application/vnd.google-apps."):
                     continue
                 else:
@@ -1031,7 +1039,7 @@ class DriveV3Client:
                     target = _validate_archive_member_path(dest_dir, rel)
                     tasks.append((item, target))
 
-        _walk(folder_id, dest_dir, 0, "")
+        _walk(folder_id, dest_dir, 0, "", {folder_id})
         if not tasks:
             return []
         if self.max_workers <= 1 or len(tasks) == 1:
@@ -1217,8 +1225,9 @@ class DriveV3Client:
         file_size: int,
         name: str,
     ) -> Optional[Dict[str, Any]]:
-        """发送 resumable 分块：唯一 308 解析、仅严格前进才清停滞计数、跨分块递增退避。"""
+        """发送 resumable 分块：唯一 308 解析、仅突破历史最高已确认偏移 max_confirmed 才清停滞计数。"""
         offset = 0
+        max_confirmed = 0
         stalled = 0
         with open(local_path, "rb") as fp:
             while offset < file_size:
@@ -1232,7 +1241,6 @@ class DriveV3Client:
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
                 }
-                prev_offset = offset
                 try:
                     status, resp_hdrs, resp_body = self._request_raw(
                         "PUT",
@@ -1254,7 +1262,8 @@ class DriveV3Client:
                         return finished_meta
                     if new_off is None:
                         return None
-                    if new_off > prev_offset:
+                    if new_off > max_confirmed:
+                        max_confirmed = new_off
                         stalled = 0
                     offset = new_off
                     continue
@@ -1275,14 +1284,16 @@ class DriveV3Client:
                             return finished_meta
                         if q_off is None:
                             return None
-                        if q_off > prev_offset:
+                        if q_off > max_confirmed:
+                            max_confirmed = q_off
                             stalled = 0
                         offset = q_off
-                    elif next_off > prev_offset:
+                    elif next_off > max_confirmed:
+                        max_confirmed = next_off
                         stalled = 0
                         offset = next_off
                     else:
-                        # 缺失 Range（返回 0）或重复相同偏移：严格纳入停滞有界重试，绝不跳过或死循环
+                        # 未突破历史最高偏移（含 4->0->4->0 往返振荡与无 Range）：严格计入停滞上限
                         stalled += 1
                         if stalled > MAX_RETRIES:
                             raise DriveSyncError(f"Drive 续传停滞无进展（偏移 {next_off}/{file_size}）：{name}", kind="network")
@@ -1484,7 +1495,7 @@ def _snapshot_ckpt_dir(
 
 
 def _compute_generation_id(sync_token: str, file_hashes: Dict[str, Tuple[str, int]]) -> str:
-    """不可变 generation ID 始终包含完整快照内容指纹；同 token 不同内容必生成全新 generation。"""
+    """不可变 generation ID 始终同时包含原始未清洗 token 摘要与完整内容指纹，彻底避免碰撞。"""
     h = hashlib.sha256()
     for rel in sorted(file_hashes):
         md5_hex, sz = file_hashes[rel]
@@ -1492,19 +1503,20 @@ def _compute_generation_id(sync_token: str, file_hashes: Dict[str, Tuple[str, in
     content_hash = h.hexdigest()[:16]
     tok = (sync_token or "").strip()
     if tok:
-        cleaned = _TOKEN_GEN_RE.sub("-", tok).strip(".-")[:32]
-        if cleaned:
-            return f"tok-{cleaned}-{content_hash}"
+        tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:10]
+        cleaned = _TOKEN_GEN_RE.sub("-", tok).strip(".-")[:24]
+        return f"tok-{cleaned}-{tok_hash}-{content_hash}" if cleaned else f"tok-{tok_hash}-{content_hash}"
     return f"gen-{content_hash}"
 
 
-def _load_remote_manifest(
+def _load_manifest_by_name(
     client: DriveV3Client,
-    ckpt_root_id: str,
+    folder_id: str,
+    manifest_name: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """读取远端 _manifest.json：文件不存在返回 `(None, None)`；存在但下载或解析失败必须抛出（保留原始 kind）。"""
-    children = client.list_children(ckpt_root_id, use_cache=False)
-    item = children.get(MANIFEST_NAME)
+    """读取远端清单文件：不存在返回 `(None, None)`；存在但下载或结构损坏必须抛出（保留原始 kind）。"""
+    children = client.list_children(folder_id, use_cache=False)
+    item = children.get(manifest_name)
     if not item or _effective_mime(item) == FOLDER_MIME or not item.get("id"):
         return None, None
     mid = str(_resolve_shortcut(item)["id"])
@@ -1512,10 +1524,17 @@ def _load_remote_manifest(
     try:
         obj = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
-        raise DriveSyncError(f"远端断点清单 JSON 损坏：{exc}", kind="manifest") from None
+        raise DriveSyncError(f"远端清单 {manifest_name} JSON 损坏：{exc}", kind="manifest") from None
     if not isinstance(obj, dict) or not isinstance(obj.get("files"), dict):
-        raise DriveSyncError("远端断点清单结构非法", kind="manifest")
+        raise DriveSyncError(f"远端清单 {manifest_name} 结构非法", kind="manifest")
     return obj, mid
+
+
+def _load_remote_manifest(
+    client: DriveV3Client,
+    ckpt_root_id: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    return _load_manifest_by_name(client, ckpt_root_id, MANIFEST_NAME)
 
 
 def _restore_from_manifest(
@@ -1523,30 +1542,36 @@ def _restore_from_manifest(
     manifest: Dict[str, Any],
     dest_dir: Path,
     *,
+    atomic_replace: bool = True,
     preserve_names: Sequence[str] = (SYNC_STATE_FILE,),
 ) -> int:
-    """在独立暂存目录按清单文件 ID 全量下载并校验 MD5/size 后统一切换发布，并清除旧代残留。"""
+    """按清单文件 ID 全量下载并校验 MD5/size。
+
+    - 清单中任意文件条目缺少 id / size / md5 直接报错，绝不跳过；
+    - `atomic_replace=True`（断点恢复）：在临时兄弟目录全检并还原 pruned_slots 标记与保留文件，随后可回滚原子替换原目录；
+    - `atomic_replace=False`（产物拉取）：仅覆盖清单受管文件，绝不清空目标目录（如 /content/work）下无关代码与断点。
+    """
     files_map = manifest.get("files")
     if not isinstance(files_map, dict):
-        return 0
-    dest_dir.mkdir(parents=True, exist_ok=True)
+        raise DriveSyncError("远端清单缺少 files 映射", kind="manifest")
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
     stage = dest_dir.parent / f".{dest_dir.name}.restore_{uuid.uuid4().hex[:8]}"
     stage.mkdir(parents=True, exist_ok=True)
     try:
         tasks: List[Tuple[Dict[str, Any], Path]] = []
         for rel, info in sorted(files_map.items()):
-            if not isinstance(rel, str) or not isinstance(info, dict) or not info.get("id"):
-                continue
+            if not isinstance(rel, str) or not rel.strip() or not isinstance(info, dict):
+                raise DriveSyncError(f"清单条目结构非法：{rel!r}", kind="manifest")
             if rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote":
                 continue
+            fid = str(info.get("id") or "").strip()
+            raw_sz = info.get("size")
+            md5_hex = str(info.get("md5") or "").strip().lower()
+            if not fid or isinstance(raw_sz, bool) or not isinstance(raw_sz, int) or raw_sz < 0 or not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
+                raise DriveSyncError(f"清单条目缺少有效 id/size/md5：{rel!r}", kind="manifest")
             target = _validate_archive_member_path(stage, rel)
-            item = {
-                "id": str(info["id"]),
-                "name": target.name,
-                "size": info.get("size"),
-                "md5Checksum": info.get("md5"),
-            }
-            tasks.append((item, target))
+            tasks.append(({"id": fid, "name": target.name, "size": raw_sz, "md5Checksum": md5_hex}, target))
+
         if client.max_workers <= 1 or len(tasks) <= 1:
             for item, target in tasks:
                 client.download_file(item, target)
@@ -1555,29 +1580,75 @@ def _restore_from_manifest(
                 futs = [pool.submit(client.download_file, item, target) for item, target in tasks]
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
-        keep = set(preserve_names)
-        for child in list(dest_dir.iterdir()):
-            if child.name in keep:
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-        _merge_dir_into(stage, dest_dir)
+
+        # 还原已裁剪槽位标记（确保 裁剪 -> 恢复 -> 再次推送 闭环不会误判缺失权重）
+        pruned_slots = manifest.get("pruned_slots")
+        if isinstance(pruned_slots, list):
+            for slot_rel in pruned_slots:
+                if isinstance(slot_rel, str) and slot_rel.strip():
+                    s_dir = _validate_archive_member_path(stage, slot_rel)
+                    s_dir.mkdir(parents=True, exist_ok=True)
+                    (s_dir / ".prune_ckpt").write_text("", encoding="utf-8")
+
+        if not atomic_replace:
+            _merge_dir_into(stage, dest_dir)
+            return len(tasks)
+
+        # 断点目录恢复：保留原目录内指定状态文件后执行可回滚原子目录切换
+        if dest_dir.is_dir():
+            for pname in preserve_names:
+                src_p = dest_dir / pname
+                if src_p.is_file():
+                    shutil.copy2(src_p, stage / pname)
+        tok = str(manifest.get("sync_token") or "").strip()
+        if tok:
+            (stage / ".sync_token").write_text(tok + "\n", encoding="utf-8")
+
+        backup = dest_dir.parent / f".{dest_dir.name}.bak_{uuid.uuid4().hex[:8]}"
+        moved_old = False
+        try:
+            if dest_dir.exists():
+                os.replace(dest_dir, backup)
+                moved_old = True
+            os.replace(stage, dest_dir)
+        except OSError:
+            if moved_old and backup.exists() and not dest_dir.exists():
+                try:
+                    os.replace(backup, dest_dir)
+                except OSError:
+                    pass
+            raise
+        if moved_old:
+            shutil.rmtree(backup, ignore_errors=True)
         return len(tasks)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
 
 
-def _check_uploaded_meta(res: Optional[Dict[str, Any]], rel_posix: str, local_sz: int, local_md5: str) -> str:
+def _check_uploaded_meta(
+    client: DriveV3Client,
+    res: Optional[Dict[str, Any]],
+    rel_posix: str,
+    local_sz: int,
+    local_md5: str,
+) -> str:
+    """强制校验上传回包的 id、size 与 md5Checksum；缺 size 或 md5 时按 ID 调 files.get 补查，仍缺失或不符则拒绝提交。"""
     if not res or not res.get("id"):
         raise DriveSyncError(f"上传复核失败，缺少文件 ID：{rel_posix}", kind="manifest")
-    if res.get("size") is not None and int(res["size"]) != local_sz:
+    fid = str(res["id"])
+    meta = res
+    if meta.get("size") is None or not str(meta.get("md5Checksum") or "").strip():
+        meta = client.get_file_meta(fid)
+    raw_sz = meta.get("size")
+    rem_md5 = str(meta.get("md5Checksum") or "").strip().lower()
+    if raw_sz is None or not rem_md5:
+        raise DriveSyncError(f"上传复核失败，远端缺少 size 或 md5Checksum：{rel_posix}", kind="manifest")
+    if int(raw_sz) != local_sz:
         raise DriveSyncError(f"上传复核大小不一致：{rel_posix}", kind="manifest")
-    rem_md5 = str(res.get("md5Checksum") or "").lower()
-    if rem_md5 and rem_md5 != local_md5:
+    if rem_md5 != local_md5:
         raise DriveSyncError(f"上传复核 MD5 不一致：{rel_posix}", kind="manifest")
-    return str(res["id"])
+    return fid
 
 
 def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1604,14 +1675,10 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
             if not src_item or not src_item.get("id"):
                 raise DriveSyncError(f"Drive 源路径不存在：{remote_spec}", kind="io")
             if src_item.get("mimeType") == FOLDER_MIME:
-                src_children = client.list_children(str(src_item["id"]), use_cache=False)
-                out_m_item = src_children.get(OUT_MANIFEST_NAME)
-                if out_m_item and _effective_mime(out_m_item) != FOLDER_MIME and out_m_item.get("id"):
-                    raw_om = client.download_bytes(str(_resolve_shortcut(out_m_item)["id"]))
-                    om = json.loads(raw_om.decode("utf-8"))
-                    if not isinstance(om, dict) or not isinstance(om.get("files"), dict):
-                        raise DriveSyncError("远端产物清单结构非法", kind="manifest")
-                    pulled_count = _restore_from_manifest(client, om, dest_dir, preserve_names=())
+                om, _ = _load_manifest_by_name(client, str(src_item["id"]), OUT_MANIFEST_NAME)
+                if om is not None:
+                    # 产物拉取仅覆盖清单受管文件，绝不清空目标目录（如 /content/work）无关代码与断点
+                    pulled_count = _restore_from_manifest(client, om, dest_dir, atomic_replace=False, preserve_names=())
                     pulled_files = [dest_dir / rel for rel in sorted(om["files"].keys())]
                 else:
                     extra_excl: List[str] = []
@@ -1647,11 +1714,9 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 ckpt_fid = str(ckpt_item["id"])
                 manifest, _ = _load_remote_manifest(client, ckpt_fid)
                 if manifest is not None:
-                    _restore_from_manifest(client, manifest, ckpt_dest_dir)
+                    _restore_from_manifest(client, manifest, ckpt_dest_dir, atomic_replace=True)
                     restored_gen = str(manifest.get("generation") or "")
                     restored_tok = str(manifest.get("sync_token") or "")
-                    if restored_tok:
-                        (ckpt_dest_dir / ".sync_token").write_text(restored_tok + "\n", encoding="utf-8")
                 else:
                     # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容（防首次中断被误判恢复成功）
                     children = client.list_children(ckpt_fid, use_cache=False)
@@ -1741,9 +1806,12 @@ def _build_ckpt_snapshot(
 def _manifest_matches_snapshot(
     manifest: Optional[Dict[str, Any]],
     gen_id: str,
+    sync_token: str,
     file_hashes: Dict[str, Tuple[str, int]],
 ) -> bool:
     if not manifest or manifest.get("generation") != gen_id:
+        return False
+    if str(manifest.get("sync_token") or "").strip() != (sync_token or "").strip():
         return False
     mfiles = manifest.get("files")
     if not isinstance(mfiles, dict) or set(mfiles.keys()) != set(file_hashes.keys()):
@@ -1795,7 +1863,7 @@ def _find_generation_file_ids(
     gens_id = str(_resolve_shortcut(gens_dir)["id"])
     found_ids: List[str] = []
 
-    def _walk(fid: str, prefix: str) -> None:
+    def _walk(fid: str, prefix: str, visited: Set[str]) -> None:
         for item in client.list_children_raw(fid):
             resolved = _resolve_shortcut(item)
             name = str(resolved.get("name") or "")
@@ -1804,7 +1872,9 @@ def _find_generation_file_ids(
                 continue
             rel = f"{prefix}/{name}" if prefix else name
             if resolved.get("mimeType") == FOLDER_MIME:
-                _walk(iid, rel)
+                if iid in visited:
+                    continue
+                _walk(iid, rel, visited | {iid})
             else:
                 if iid in protected_ids:
                     continue
@@ -1813,8 +1883,9 @@ def _find_generation_file_ids(
 
     for g_item in client.list_children_raw(gens_id):
         g_res = _resolve_shortcut(g_item)
-        if g_res.get("mimeType") == FOLDER_MIME and g_res.get("id"):
-            _walk(str(g_res["id"]), "")
+        gid = str(g_res.get("id") or "")
+        if g_res.get("mimeType") == FOLDER_MIME and gid and gid not in (ckpt_root_id, gens_id):
+            _walk(gid, "", {ckpt_root_id, gens_id, gid})
     return found_ids
 
 
@@ -1846,6 +1917,17 @@ def _reclaim_remote_objects(
         if isinstance(mfiles, dict) and rel_f in mfiles:
             mfiles.pop(rel_f, None)
             manifest_changed = True
+    pruned_slots = sorted({
+        m.parent.relative_to(src).as_posix()
+        for m in src.rglob(".prune_ckpt")
+        if not (m.parent / "ckpt.pt").exists() and m.parent != src
+    })
+    if pruned_slots != cur_manifest.get("pruned_slots"):
+        if pruned_slots:
+            cur_manifest["pruned_slots"] = pruned_slots
+        else:
+            cur_manifest.pop("pruned_slots", None)
+        manifest_changed = True
     if manifest_changed:
         m_res = client.upload_bytes(
             ckpt_root_id,
@@ -1942,7 +2024,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         ckpt_root_id = client.ensure_dir_path(ckpt_segs)
         prev_manifest, manifest_id = _load_remote_manifest(client, ckpt_root_id)
 
-        if not purge_markers and _manifest_matches_snapshot(prev_manifest, gen_id, file_hashes):
+        if not purge_markers and _manifest_matches_snapshot(prev_manifest, gen_id, sync_token, file_hashes):
             assert prev_manifest is not None
             _ensure_remote_sync_token(client, ckpt_root_id, sync_token)
             manifest_id, prune_errs = _reclaim_remote_objects(
@@ -1950,7 +2032,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             )
             write_sync_state(
                 state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-                run_id=run_id, err_kind="", prune_pending=bool(prune_errs), clock=client.clock,
+                run_id=run_id, err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
             )
             return {
                 "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
@@ -1993,9 +2075,14 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         all_uploaded.update(uploaded_meta)
         for key, rel_posix in pair_to_rel.items():
             local_md5, local_sz = file_hashes[rel_posix]
-            fid = _check_uploaded_meta(all_uploaded.get(key), rel_posix, local_sz, local_md5)
+            fid = _check_uploaded_meta(client, all_uploaded.get(key), rel_posix, local_sz, local_md5)
             manifest_files[rel_posix] = {"id": fid, "size": local_sz, "md5": local_md5, "generation": gen_id}
 
+        pruned_slots_init = sorted({
+            m.parent.relative_to(src).as_posix()
+            for m in src.rglob(".prune_ckpt")
+            if not (m.parent / "ckpt.pt").exists() and m.parent != src
+        })
         # Pass 2：最后提交 _manifest.json（唯一权威提交点）与派生 .sync_token（保留 auth 等原始错误 kind）
         new_manifest: Dict[str, Any] = {
             "version": 1,
@@ -2006,6 +2093,8 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             "committed_at": round(float(client.clock()), 3),
             "files": manifest_files,
         }
+        if pruned_slots_init:
+            new_manifest["pruned_slots"] = pruned_slots_init
         m_res = client.upload_bytes(
             ckpt_root_id,
             MANIFEST_NAME,
@@ -2021,7 +2110,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         )
         write_sync_state(
             state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-            run_id=run_id, err_kind="", prune_pending=bool(prune_errs), clock=client.clock,
+            run_id=run_id, err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
         )
         return {
             "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
@@ -2086,28 +2175,49 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             raise DriveSyncError("未发现任何可交付的产物或日志文件，拒绝提交空清单", kind="io")
 
         dest_root_id = client.ensure_dir_path(dest_segs)
+        prev_om, prev_om_id = _load_manifest_by_name(client, dest_root_id, OUT_MANIFEST_NAME)
+        protected_ids: Set[str] = set()
+        if prev_om and isinstance(prev_om.get("files"), dict):
+            for rec in prev_om["files"].values():
+                if isinstance(rec, dict) and rec.get("id"):
+                    protected_ids.add(str(rec["id"]))
+
+        out_hashes: Dict[str, Tuple[str, int]] = {}
+        staged_by_rel: Dict[str, Path] = {}
         for fp in staged_files:
             rel_dir = fp.parent.relative_to(stage).as_posix()
-            parent_id = dest_root_id
-            if rel_dir and rel_dir != ".":
-                for seg in rel_dir.split("/"):
-                    parent_id = client.ensure_folder(parent_id, seg)
-            client.list_children(parent_id, use_cache=True)
             rel_posix = fp.name if rel_dir in ("", ".") else f"{rel_dir}/{fp.name}"
-            md5_hex, sz = compute_file_md5_and_size(fp)
-            upload_pairs.append((fp, parent_id, fp.name))
-            pair_to_rel[(parent_id, fp.name)] = (rel_posix, md5_hex, sz)
+            out_hashes[rel_posix] = compute_file_md5_and_size(fp)
+            staged_by_rel[rel_posix] = fp
 
-        uploaded = client.upload_files(upload_pairs)
+        # P0-3：最终产物复用不可变 generations/<out_gen_id>/ 与 protected_ids，禁止原地覆盖旧产物清单引用的文件
+        out_gen_id = _compute_generation_id(run_id or "", out_hashes)
+        gens_root_id = client.ensure_folder(dest_root_id, GENERATIONS_DIR)
+        gen_folder_id = client.ensure_folder(gens_root_id, out_gen_id)
+
+        for rel_posix in sorted(out_hashes):
+            fp = staged_by_rel[rel_posix]
+            rel_parts = rel_posix.split("/")
+            parent_id = gen_folder_id
+            for seg in rel_parts[:-1]:
+                parent_id = client.ensure_folder(parent_id, seg)
+            client.list_children(parent_id, use_cache=True)
+            md5_hex, sz = out_hashes[rel_posix]
+            upload_pairs.append((fp, parent_id, rel_parts[-1]))
+            pair_to_rel[(parent_id, rel_parts[-1])] = (rel_posix, md5_hex, sz)
+
+        uploaded = client.upload_files(upload_pairs, protected_ids=protected_ids)
         files_meta: Dict[str, Dict[str, Any]] = {}
         for key, (rel_posix, md5_hex, sz) in pair_to_rel.items():
-            fid = _check_uploaded_meta(uploaded.get(key), rel_posix, sz, md5_hex)
-            files_meta[rel_posix] = {"id": fid, "size": sz, "md5": md5_hex}
+            fid = _check_uploaded_meta(client, uploaded.get(key), rel_posix, sz, md5_hex)
+            files_meta[rel_posix] = {"id": fid, "size": sz, "md5": md5_hex, "generation": out_gen_id}
 
         # 最后提交最终产物清单（保留 auth 等原始错误 kind，绝不吞掉 401）
         out_manifest: Dict[str, Any] = {
             "version": 1,
             "complete": True,
+            "generation": out_gen_id,
+            "prev_generation": str(prev_om.get("generation") or "") if prev_om else "",
             "run_id": run_id or "",
             "committed_at": round(float(client.clock()), 3),
             "files": files_meta,
@@ -2116,9 +2226,19 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             dest_root_id,
             OUT_MANIFEST_NAME,
             json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            existing_id=prev_om_id,
         )
-        write_sync_state(state_path, stage="ok", run_id=run_id, err_kind="", final_ok=True, clock=client.clock)
-        return {"marker": "SYNC_OUT_OK", "files": len(files_meta), "run_id": run_id or ""}
+        cur_ckpt_tok = ""
+        if ckpt_dir and (ckpt_dir / ".sync_token").is_file():
+            try:
+                cur_ckpt_tok = (ckpt_dir / ".sync_token").read_text(encoding="utf-8", errors="ignore").strip()[:128]
+            except OSError:
+                cur_ckpt_tok = ""
+        write_sync_state(
+            state_path, stage="ok", run_id=run_id, err_kind="",
+            final_ok=True, final_token=cur_ckpt_tok, clock=client.clock,
+        )
+        return {"marker": "SYNC_OUT_OK", "files": len(files_meta), "generation": out_gen_id, "run_id": run_id or ""}
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, final_ok=False, clock=client.clock)
         raise

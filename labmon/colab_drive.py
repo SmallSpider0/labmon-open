@@ -64,8 +64,9 @@ class DriveAuthError(RuntimeError):
 class _InflightRefresh:
     """单次在途刷新状态，供并发普通刷新与强制刷新共享结果与异常（真 Singleflight）。"""
 
-    def __init__(self, base_gen: int) -> None:
+    def __init__(self, base_gen: int, *, forced: bool = False) -> None:
         self.base_gen = base_gen
+        self.forced = forced
         self.done = threading.Event()
         self.result: Optional[Dict[str, Any]] = None
         self.error: Optional[BaseException] = None
@@ -495,7 +496,7 @@ class DriveAuthProvider:
                     flight = self._inflight
                     is_leader = False
                 else:
-                    flight = _InflightRefresh(self._gen)
+                    flight = _InflightRefresh(self._gen, forced=force_refresh)
                     self._inflight = flight
                     is_leader = True
 
@@ -503,8 +504,9 @@ class DriveAuthProvider:
                 flight.done.wait()
                 if flight.error is not None:
                     raise flight.error
-                if flight.result is not None:
-                    return dict(flight.result)
+                if flight.result is not None and self._is_fresh(flight.result, self._clock(), need_ttl):
+                    if not force_refresh or flight.forced or (stale_token and flight.result.get("access_token") != stale_token):
+                        return dict(flight.result)
                 continue
 
             try:

@@ -90,7 +90,7 @@
   - **个人隔离层**：`<pool_root>/users/<user>/projects/<proj>/` — 各成员各自实验代码、断点（`checkpoints/`）与最终产物（`runs/<job_id>/`）；本机与 VM 双端严格按 `<pool_root>/users/<user>/` 前缀围栏校验，防误读误写他人目录（个人目录围栏校验到 `users/<user>/` 层，推荐其下按 `projects/<proj>/` 组织；`pull` 拉取项目目录默认排除 `checkpoints/`、`runs/` 与 `generations/` 子树，显式拉取某次运行产物目录时按 `_out_manifest.json` 精准恢复）。
   - 个人单用场景仍兼容传统 `labmon/{datasets,weights,envs,cache,tmp-transfer}/` 与 `labmon/projects/<proj>/`。
 - **纯 Python Drive v3 同步与零 `refresh_token` 出本机**：
-  - 本机复用 `~/.config/rclone/rclone.conf` 与 `~/.config/labmon/rclone-gdrive.env`：配置了自建 `client_id` / `client_secret` 时直接刷新 Google OAuth2 令牌端点；未自配 `client_id`（含仅配 `rclone-gdrive.env` 走 `rclone` 公共客户端）时自动生成权限 `0600` 的临时 `rclone.conf`、剔除旧环境变量后执行 `rclone --config <tmp> about` 刷新并严格校验真实到期时间，用后即删临时文件。
+  - 本机复用 `~/.config/rclone/rclone.conf` 与 `~/.config/labmon/rclone-gdrive.env`：配置了自建 `client_id` / `client_secret` 时直接刷新 Google OAuth2 令牌端点；未自配 `client_id`（含仅配 `rclone-gdrive.env` 走 `rclone` 公共客户端）时自动生成权限 `0600` 的临时 `rclone.conf`、剔除旧环境变量后执行 `rclone --config <tmp> about` 刷新并严格校验真实到期时间，用后即删临时文件。高频读写时，`rclone` 公共 `client_id` 容易触发 Google Drive 共享配额 `403 rateLimitExceeded`，建议在 Google Cloud Console 免费自建个人 `client_id` / `client_secret` 填入配置。
   - 每次仅把短寿命 `access_token` 经一次性环境文件安全通道（读后即删、不进命令行与源码、日志全脱敏）送入 VM 内存，并按 SHA-256 校验按需懒下发独立单文件 `/tmp/labmon/drive_sync.py`（绝不进 `worker_zipapp`）。
   - 4 MiB 以下小文件走 `multipart/related`，4 MiB 以上大文件走 `uploadType=resumable` 16 MiB 分块 HTTP 308 断点续传（失败自动对账已确认字节偏移、404/410 重建会话防重名）；MD5 与大小一致自动跳过。
 - **4-Pass Seqlock 断点写法（训练脚本约定）**：

@@ -1386,7 +1386,7 @@ def _norm_drive_sync(raw: object) -> dict | None:
     st = raw.get("stage")
     if isinstance(st, str) and st.strip().lower() in DRIVE_SYNC_STAGES:
         out["stage"] = st.strip().lower()
-    for k, lim in (("observed_token", 128), ("committed_token", 128), ("token", 128), ("last_gen", 96), ("run_id", 96)):
+    for k, lim in (("observed_token", 128), ("committed_token", 128), ("final_token", 128), ("token", 128), ("last_gen", 96), ("run_id", 96)):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:lim]
