@@ -1820,5 +1820,40 @@ function registerSvgAndFilterMenu(ctx) {
     ok(dropRes.afterPollGrp.fmenu === null && dropRes.afterPollGrp.vp === null && dropRes.afterPollGrp.pollRedrawn1 === 1 && dropRes.afterPollGrp.removed === 2, "P2-5 轮询使 groups 降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollGrp));
     ok(dropRes.afterPollHost.fmenu === null && dropRes.afterPollHost.vp === null && dropRes.afterPollHost.pollRedrawn2 === 1 && dropRes.afterPollHost.removed === 2, "P2-5 轮询使可见主机降至 4（旧浮层 DOM 仍在）应自动清 FMENU 并重绘：" + JSON.stringify(dropRes.afterPollHost));
     ok(dropRes.fmenu2 === null && dropRes.redrawn === 1, "P2-5 浮层 DOM 缺失时 redraw() 不应被残留 FMENU 阻断：" + JSON.stringify(dropRes));
+
+    // R3 Codex P2 回归：8 主机项目打开 tlhost 并输入搜索词后，loadEvents 异步回调暂缓重绘不打断输入，即便显式 drawTimeline() 也经 filterMenuQuery 保留搜索词与过滤结果，关闭菜单后消化 PENDING
+    const S8 = JSON.parse(JSON.stringify(PJ));
+    S8.hosts = Array.from({length: 8}, (_, i) => ({...PJ.hosts[0], id: `gpu-${i}`, label: `gpu-${i}`}));
+    S8.lanes = S8.hosts.map((h, i) => ({...PJ.lanes[0], id: `l-${i}`, host: h.id, unfinished: 1}));
+    S8.jobs = S8.lanes.map((l, i) => ({...PJ.jobs[0], id: `j-${i}`, lane: l.id, status: "running"}));
+    const P8 = pjCtx(S8, {events: {}, occ: {}, colors: {}});
+    const keepRes = run(P8, `(() => {
+      FMENU = "tlhost";
+      PENDING = false;
+      const origGet = document.getElementById;
+      const fakeInp = {value: "gpu-7"};
+      const fakePanel = {querySelector: s => s === ".fm-q" ? fakeInp : null};
+      document.getElementById = id => id === "fm-tlhost-panel" ? fakePanel : origGet.call(document, id);
+      // 1. 直接 drawTimeline()：filterMenu() 自动经 filterMenuQuery("tlhost") 保留输入值与隐藏不匹配选项
+      drawTimeline();
+      const barHtml = origGet.call(document, "tlbar").innerHTML;
+      // 2. 模拟 loadEvents 异步到达：onEventsLoaded(true) 暂缓重绘置 PENDING = true，不触发 drawTimeline
+      let tlCalls = 0, rerCalls = 0;
+      const origDT = drawTimeline, origRer = rerender;
+      drawTimeline = () => { tlCalls++; origDT(); };
+      rerender = () => { rerCalls++; };
+      onEventsLoaded(true);
+      const afterEv = {pending: PENDING, tlCalls};
+      // 3. 关闭菜单后自动消化 PENDING 触发 rerender
+      closeFilterMenu(false);
+      const afterClose = {fmenu: FMENU, pending: PENDING, rerCalls};
+      drawTimeline = origDT; rerender = origRer; document.getElementById = origGet;
+      return {barHtml, afterEv, afterClose};
+    })()`);
+    has(keepRes.barHtml, 'data-fmq="tlhost" value="gpu-7"', "局部 drawTimeline() 应通过 filterMenuQuery 保留搜索框输入值");
+    ok(/data-fmopt="tlhost" data-fmval="h:gpu-0"[^>]*hidden/.test(keepRes.barHtml), "不匹配选项应保持 hidden");
+    ok(!/data-fmopt="tlhost" data-fmval="h:gpu-7"[^>]*hidden/.test(keepRes.barHtml), "匹配选项 gpu-7 应保持可见");
+    ok(keepRes.afterEv.pending === true && keepRes.afterEv.tlCalls === 0, "展开 tlhost 时 loadEvents 回调应置 PENDING 暂缓重绘：" + JSON.stringify(keepRes.afterEv));
+    ok(keepRes.afterClose.fmenu === null && keepRes.afterClose.pending === false && keepRes.afterClose.rerCalls === 1, "关闭菜单后应消化 PENDING 补绘：" + JSON.stringify(keepRes.afterClose));
   });
 }

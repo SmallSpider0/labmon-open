@@ -2906,6 +2906,16 @@ function projTotalsHtml(tot, {prefix = "", sep = " · ", cls = "proj-tot num", e
 function filterMenuDomId(key) {
   return "fm-" + String(key || "").replace(/[^a-zA-Z0-9_-]/g, "_");
 }
+/**
+ * 读取当前已展开筛选浮层内搜索框的实时输入值（用于局部重绘时保留用户输入与过滤结果，#1162）。
+ * @param {string} key
+ * @returns {string}
+ */
+function filterMenuQuery(key) {
+  const panel = document.getElementById(filterMenuDomId(key) + "-panel");
+  const inp = /** @type {HTMLInputElement | null} */ (panel?.querySelector?.(".fm-q"));
+  return inp && typeof inp.value === "string" ? inp.value : "";
+}
 /** @param {FilterMenuOpts} opts */
 function filterMenu(opts) {
   const o = opts || {key: "", options: []};
@@ -2920,7 +2930,7 @@ function filterMenu(opts) {
   const open = !!o.open;
   const threshold = o.searchThreshold == null ? 8 : o.searchThreshold;
   const showSearch = list.length > threshold;
-  const query = String(o.query || "");
+  const query = o.query != null ? String(o.query) : (open && showSearch ? filterMenuQuery(key) : "");
   const qNorm = query.trim().toLowerCase();
   const ariaLabel = o.ariaLabel || (o.prefix ? `按${o.prefix}筛选` : "筛选");
   const fullTip = o.tipText || (o.prefix ? `${o.prefix}：${curText}` : curText);

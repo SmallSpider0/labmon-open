@@ -2880,11 +2880,16 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   EV_PROM = p;
   return p;
 }
+function onEventsLoaded(changed) {
+  if (!changed) return;
+  if (FMENU === "tlhost" && filterMenuStillValid()) { PENDING = true; return; }
+  drawTimeline();
+}
 function ensureEvents() {
   if (!LIVE || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
   const need = evNeedDays();
   if (need > EV_DAYS && need > EV_INFLIGHT) {
-    loadEvents(need).then(changed => { if (changed) drawTimeline(); });
+    loadEvents(need).then(onEventsLoaded);
   }
 }
 async function poll(signal) {
@@ -2905,8 +2910,8 @@ async function poll(signal) {
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
   // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
   if (signal) etagClear("events.json");
-  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
-  else if (evMiss) loadEvents().then(changed => { if (changed) drawTimeline(); });
+  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(onEventsLoaded);
+  else if (evMiss) loadEvents().then(onEventsLoaded);
 }
 function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
@@ -2915,5 +2920,5 @@ function collectNow(fresh) {
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(changed => { if (changed) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
+if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
