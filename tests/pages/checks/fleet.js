@@ -3024,6 +3024,11 @@ function registerFleetGrab(ctx) {
     has(scmHtml, '<span class="ct bad">3</span>', "存在待处理异常任务时工具栏应显示红点计数");
     has(scmHtml, "抢卡守候中 → pool-private 等2池", "多档守候任务在主机卡应显示紧凑「等2池」标签");
     has(scmHtml, "#1 pool-private → #2 pool-backup", "多档主机卡 tooltip 应列出完整目标池优先级顺序");
+    has(scmHtml, '<span class="grab-chip-txt">抢卡守候中 → pool-a100-80g-sxm4-cluster-highmem-tier1 等2池</span>', "超长目标池名抢卡胶囊应使用内部 .grab-chip-txt 保证按钮尾部省略号生效");
+    has(scmHtml, "#1 pool-a100-80g-sxm4-cluster-highmem-tier1 → #2 pool-backup", "超长目标池名胶囊悬停提示应保留完整多档路线");
+    has(scmHtml, '<span class="fc-ad" data-tip="198.51.100.223:15152">198.51.100.223:15152</span>', "卡片副标地址应保留完整 IP:端口悬停提示且不做左端截断");
+    has(scmHtml, "nodeC-A100-80G-SXM4-1GPU 1/8", "多规格池标题应完整输出长规格余量供自然折行");
+    has(scmHtml, "nodeD-H800-80G-NVLink-1GPU 0/8", "多规格池标题尾部规格不得被省略或丢失");
     has(scmHtml, "阶梯升级中 → pool-private", "由次优档自动续挂的服务器卡片应显示「阶梯升级中」标签");
     has(scmHtml, "抢卡待善后", "srv-h 卡片应展示待善后标签");
     has(scmHtml, 'data-drw="#/hosts/scm/grab/pool%3Apool-public"', "目标池满卡时仍应渲染挂自动抢卡快捷入口");

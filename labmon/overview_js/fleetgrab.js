@@ -384,18 +384,19 @@ function grabCardTag(x) {
   const rt = grabRouteSummary(gt, {compact: true});
   const target = rt.text && rt.text !== "—" ? ` → ${rt.text}` : "";
   const routeTip = rt.tipText ? ` · ${rt.tipText}` : "";
+  const chip = (cls, hint, label) => `<button type="button" class="badge ${cls} grab-chip" data-drw="${DH.grab()}" ${tip(hint)}><span class="grab-chip-txt">${esc(label)}</span></button>`;
   if (st === "cleanup_failed") {
-    return `<button type="button" class="badge b-bad grab-chip" data-drw="${DH.grab()}" ${tip(`跨池抢卡新旧双机并存，需人工善后${routeTip}；点击打开自动抢卡抽屉`)}>抢卡待善后</button>`;
+    return chip("b-bad", `跨池抢卡新旧双机并存，需人工善后${routeTip}；点击打开自动抢卡抽屉`, "抢卡待善后");
   }
   if (st === "needs_reconcile") {
-    return `<button type="button" class="badge b-bad grab-chip" data-drw="${DH.grab()}" ${tip(`抢卡提交或交接结果未明，需先只读核对${routeTip}；点击打开自动抢卡抽屉`)}>抢卡待核对</button>`;
+    return chip("b-bad", `抢卡提交或交接结果未明，需先只读核对${routeTip}；点击打开自动抢卡抽屉`, "抢卡待核对");
   }
   if (st === "tripped") {
-    return `<button type="button" class="badge b-bad grab-chip" data-drw="${DH.grab()}" ${tip(`抢卡连续出错已熔断暂停${routeTip}；点击查看原因并恢复`)}>抢卡已熔断</button>`;
+    return chip("b-bad", `抢卡连续出错已熔断暂停${routeTip}；点击查看原因并恢复`, "抢卡已熔断");
   }
   if (GRAB_EXEC_SET.has(st)) {
     const execTxt = rt.matched ? ` · ${rt.text}` : target;
-    return `<button type="button" class="badge b-warn grab-chip" data-drw="${DH.grab()}" ${tip(`正在执行跨池抢卡（${GRAB_STATUS[st]?.label || st}${routeTip}）；点击查看进度`)}>抢卡执行中${esc(execTxt)}</button>`;
+    return chip("b-warn", `正在执行跨池抢卡（${GRAB_STATUS[st]?.label || st}${routeTip}）；点击查看进度`, `抢卡执行中${execTxt}`);
   }
   if (st === "waiting") {
     const up = !!gt.parent_task_id;
@@ -403,9 +404,9 @@ function grabCardTag(x) {
     const hint = up
       ? `由任务 ${gt.parent_task_id} 命中次优档后自动续挂，继续守候更优档位（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`
       : `正在守候目标池空位（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`;
-    return `<button type="button" class="badge b-ok grab-chip" data-drw="${DH.grab()}" ${tip(hint)}>${esc(lbl)}</button>`;
+    return chip("b-ok", hint, lbl);
   }
-  return `<button type="button" class="badge b-mute grab-chip" data-drw="${DH.grab()}" ${tip(`跨池抢卡已暂停（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`)}>抢卡已暂停${esc(target)}</button>`;
+  return chip("b-mute", `跨池抢卡已暂停（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`, `抢卡已暂停${target}`);
 }
 
 /* ---------- 巡检设置校验与保存（POST /fleet/grab/settings） ---------- */

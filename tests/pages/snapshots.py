@@ -2293,23 +2293,38 @@ def overview_pool_timeline_user() -> dict:
 
 
 def overview_grab() -> dict:
-    """#1098/#1108：目标池自动抢卡离线合成快照（多档位 waiting P0 跨池迁移、cleanup_failed 双机并存、tripped 熔断、needs_reconcile 待核对、多档命中 #2 历史及服务器卡片标记）。"""
+    """#1098/#1108/#1137：目标池自动抢卡离线合成快照（多档位 waiting P0 跨池迁移、超长目标池名守候胶囊、多规格池标题、cleanup_failed 双机并存、tripped 熔断、needs_reconcile 待核对与历史）。"""
     d = copy.deepcopy(overview())
+    long_pool = "pool-a100-80g-sxm4-cluster-highmem-tier1"
+    pub_specs = [
+        {"specificationId": "s2a", "specificationName": "nodeA-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+        {"specificationId": "s2b", "specificationName": "nodeB-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+        {"specificationId": "s2c", "specificationName": "nodeC-A100-80G-SXM4-1GPU", "quantityAvailable": 1, "specificationAmount": 8, "isSchedule": 0, "queueNum": 0},
+        {"specificationId": "s2d", "specificationName": "nodeD-H800-80G-NVLink-1GPU", "quantityAvailable": 0, "specificationAmount": 8, "isSchedule": 0, "queueNum": 0},
+    ]
+    d["fleet"]["ops"]["pools"]["pool-public"]["specs"] = pub_specs
+    d["fleet"]["ops"]["pools"]["pool-public"]["nodes"] = ["root@192.0.2.9", "root@192.0.2.10", "root@198.51.100.223"]
+    d["fleet"]["servers"].append(_server(
+        "srv-long", "PERSON9", "keepalive", ssh="root@198.51.100.223", port=15152, job="PERSON9-eval-long",
+        pool="pool-public", public=True, lease_end=NOW + 5 * 86400,
+        guard={"on": True, "status": "ours", "since": NOW - 2 * H, "t": NOW - H, "until": NOW + 10 * 60, "by": "看板", "at": NOW - H},
+    ))
     pools_sum = {
         "pool-private": {
             "id": "p-priv", "private": True, "avail_gpus": 0, "exhausted": True, "has_template": True,
             "specs": [{"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 1}],
         },
         "pool-public": {
-            "id": "p-pub", "private": False, "avail_gpus": 2, "exhausted": False, "has_template": True,
-            "specs": [
-                {"specificationId": "s2a", "specificationName": "nodeA-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
-                {"specificationId": "s2b", "specificationName": "nodeB-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
-            ],
+            "id": "p-pub", "private": False, "avail_gpus": 3, "exhausted": False, "has_template": True,
+            "specs": pub_specs,
         },
         "pool-backup": {
             "id": "p-bak", "private": False, "avail_gpus": 1, "exhausted": False, "has_template": True,
             "specs": [{"specificationId": "s3a", "specificationName": "bak-1GPU", "quantityAvailable": 1, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+        },
+        long_pool: {
+            "id": "p-long", "private": True, "avail_gpus": 0, "exhausted": True, "has_template": True,
+            "specs": [{"specificationId": "s4a", "specificationName": "a100-highmem-80g-1GPU", "quantityAvailable": 0, "specificationAmount": 8, "isSchedule": 0, "queueNum": 2}],
         },
     }
     tasks = [
@@ -2341,6 +2356,21 @@ def overview_grab() -> dict:
             "err_count": 0, "next_retry_at": None,
             "last_reason": "第1档 pool-private 满卡",
             "last_note": "由任务 g_done9（命中 #2 · pool-backup）自动续挂，继续守候更优档位", "last_err": None,
+            "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
+        },
+        {
+            "id": "g_long4", "rev": 1, "mode": "migrate", "priority": 40, "status": "waiting",
+            "sid": "srv-long", "source_job_id": "j_long9", "source_job": "PERSON9-eval-long", "source_port": 15152, "source_mine": False,
+            "holder": "PERSON9", "source_pool": "pool-public",
+            "targets": [{"pool": long_pool, "spec": "s4a"}, {"pool": "pool-backup", "spec": ""}],
+            "matched_target": None,
+            "target_pool": long_pool, "target_spec": "s4a", "gpus": 1,
+            "continue_upgrade": True, "parent_task_id": None, "followup_task_id": None,
+            "force_ack": False, "force_ack_by": None, "force_ack_at": None,
+            "created_at": NOW - 2 * H, "created_by": "boss", "updated_at": NOW - 100, "expires_at": NOW + 46 * H,
+            "err_count": 0, "next_retry_at": None,
+            "last_reason": f"第1档 {long_pool} 满卡；第2档 pool-backup 配额满",
+            "last_note": f"第1档 {long_pool} 满卡；第2档 pool-backup 配额满", "last_err": None,
             "attempt": None, "actions": ["pause", "cancel", "priority"], "resolve_options": [],
         },
         {
@@ -2415,11 +2445,11 @@ def overview_grab() -> dict:
         "lease_owner": "lan-primary", "next_check_at": NOW + 185, "countdown_s": 185,
         "last_check": {"t": NOW - 95, "result": "no_capacity", "note": "共享轻巡检：pool-private 暂满"},
         "error_streak": 0,
-        "summary": {"waiting": 2, "running": 0, "paused": 0, "attention": 3},
+        "summary": {"waiting": 3, "running": 0, "paused": 0, "attention": 3},
         "tasks": tasks, "history": history, "pools": pools_sum,
     }
     d["fleet"]["ops"]["grab"] = {
-        "counts": {"waiting": 2, "running": 0, "paused": 0, "attention": 3},
+        "counts": {"waiting": 3, "running": 0, "paused": 0, "attention": 3},
         "by_sid": {
             "srv-d": {
                 "id": "g_wait0", "status": "waiting", "target_pool": "pool-private",
@@ -2430,6 +2460,11 @@ def overview_grab() -> dict:
                 "id": "g_up10", "status": "waiting", "target_pool": "pool-private",
                 "targets": [{"pool": "pool-private", "spec": ""}],
                 "matched_target": None, "parent_task_id": "g_done9", "continue_upgrade": True, "mode": "migrate",
+            },
+            "srv-long": {
+                "id": "g_long4", "status": "waiting", "target_pool": long_pool,
+                "targets": [{"pool": long_pool, "spec": "s4a"}, {"pool": "pool-backup", "spec": ""}],
+                "matched_target": None, "parent_task_id": None, "continue_upgrade": True, "mode": "migrate",
             },
             "srv-h": {
                 "id": "g_clean1", "status": "cleanup_failed", "target_pool": "pool-private",

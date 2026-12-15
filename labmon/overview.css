@@ -113,14 +113,14 @@ body.mini .sfoot .nav { width: 40px; }
 .crumb-lnk:hover { background: var(--soft); color: var(--accent); text-decoration: none; }
 .crumb-lnk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .crumb-sep { color: var(--faint); font-size: 12px; user-select: none; }
-#view { padding: 14px 20px 30px; }
+#view { padding: 14px 20px 30px; min-width: 0; }
 #frames { flex: 1; display: flex; }
 #frames iframe { border: 0; width: 100%; flex: 1; min-height: calc(100vh - 50px); background: var(--bg); }
 #view[hidden], #frames[hidden], #frames iframe[hidden] { display: none; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; margin-top: 12px; }
 .card:first-child { margin-top: 0; }
-.chd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.chd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; min-width: 0; }
 .chd b { font-size: 13px; flex: none; white-space: nowrap; }
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 .kpis.k5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -157,7 +157,8 @@ body.mini .sfoot .nav { width: 40px; }
 .prow-hd { flex: 1 1 0; display: flex; align-items: center; gap: 5px; min-width: 0; }
 .prow-hd > .dot { flex: none; }
 .prow-title { flex: 1 1 0; font-size: 13.5px; font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 72px; }
-.prow-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; flex: none; max-width: 100%; }
+.prow-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; flex: none; max-width: 100%; min-width: 0; }
+.prow-badges .badge { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .prow-bot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; min-width: 0; }
 .prow-meta { flex: 1 1 220px; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; font-size: 12px; min-width: 0; }
 .prow-act, .prow-eta, .prow-mk { white-space: nowrap; }
@@ -188,10 +189,11 @@ body.mini .sfoot .nav { width: 40px; }
 .hrow-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .hrow-l { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
 .hrow-l > .badge, .hrow-l > .cdot { flex: none; }
+.hrow-l > .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .hrow-name { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
 .hrow-stnote { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hrow-tags { display: inline-flex; align-items: center; gap: 3px; flex: none; }
-.hrow-tags .badge { font-size: 10.5px; padding: 1px 5px; line-height: 1.3; }
+.hrow-tags { display: inline-flex; align-items: center; gap: 3px; flex: none; max-width: 100%; min-width: 0; }
+.hrow-tags .badge { font-size: 10.5px; padding: 1px 5px; line-height: 1.3; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .hrow-gpu { display: grid; grid-template-columns: 136px 56px 56px; align-items: center; gap: 0 10px; min-width: 0; font-size: 12px; }
 .hrow-vram { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
 .hrow-cnt { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; }
@@ -413,10 +415,11 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 }
 /* 总览主机卡片墙（#404 + #415）：按算力池分组折叠 + 高密度紧凑 3 行卡片（去厚重竖柱，保留 4px 水平显存微条） */
 .hpool + .hpool { margin-top: 8px; }
-.hpool-gh { display: flex; align-items: center; padding: 4px 8px; margin-bottom: 6px; border-radius: 6px; background: var(--soft); cursor: pointer;
+.hpool-gh { display: flex; align-items: center; padding: 4px 8px; margin-bottom: 6px; border-radius: 6px; background: var(--soft); cursor: pointer; min-width: 0;
             user-select: none; -webkit-tap-highlight-color: transparent; }
 .hpool-gh.fold { margin-bottom: 0; }
-.pgh-in { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.pgh-in { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
+.pgh-in > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .pgh-in .ico { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; flex: none; }
 .hpool-gh.fold .pgh-in .ico { transform: rotate(-90deg); }
 .hwall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 8px; }
@@ -426,16 +429,18 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .hc.hc-page { margin-bottom: 12px; padding: 10px 14px; }
 .hc:has(.pop) { z-index: 9; }
 .hc.sel { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
-.hc-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; border-radius: 6px; transition: transform .1s; }
+.hc-main { display: flex; flex-direction: column; flex: 1; gap: 4px; min-width: 0; border-radius: 6px; transition: transform .1s; }
 .hc-main[data-go] { cursor: pointer; }
 .hc-main[data-go]:active:not(:has(a:active)) { transform: scale(.99); }
 .hc-main[data-go]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hc.off { background: var(--soft); }
 .hc.off .hc-name { color: var(--muted); }
 .hc-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; min-width: 0; }
+.hwall .hc-hd { margin-bottom: auto; }
 .hc-t { flex: 1 1 120px; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; line-height: 1.25; }
 .hc-name { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.hc-tags { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+.hc-tags { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px; max-width: 100%; min-width: 0; }
+.hc-hd .badge, .hc-tags .badge, .hc-qtags .badge { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .hc-stnote { font-size: 11px; }
 .hc-meta { flex: 0 1 auto; max-width: 100%; margin-left: auto; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; font-size: 11px; line-height: 1.2; }
 .hc-meta:empty { display: none; }
@@ -477,7 +482,7 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .hc-nogpu, .hc-off-msg { font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
 .hc-res { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; padding-top: 3px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); font-size: 11px; line-height: 1.3; color: var(--fg); }
 .hc-custom-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin-top: 2px; font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
-.hc-qtags { display: inline-flex; flex-wrap: wrap; gap: 4px; width: 100%; margin-top: 2px; }
+.hc-qtags { display: inline-flex; flex-wrap: wrap; gap: 4px; width: 100%; min-width: 0; margin-top: 2px; }
 .hosts-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: 22px 14px; }
 .hosts-empty .he-t { font-size: 14px; font-weight: 600; color: var(--fg); }
 .hosts-empty .he-d { margin: 0; max-width: 480px; line-height: 1.55; }
@@ -744,14 +749,17 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ao-foot-acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 /* 目标池自动抢卡抽屉、向导与服务器卡片标记（#1098） */
 .pg-grab-btn { margin-left: auto; }
-.grab-chip { cursor: pointer; font: inherit; border: 0; vertical-align: middle; }
+.grab-chip { cursor: pointer; font: inherit; border: 0; vertical-align: middle; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.badge.grab-chip { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.grab-chip-txt { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grab-chip:hover { filter: brightness(.95); }
 .grab-list { display: flex; flex-direction: column; gap: 8px; }
-.grab-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 5px; }
+.grab-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .grab-card.att { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 6%, var(--card)); }
 .grab-card.hist { opacity: .88; }
 .grab-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .grab-hd-l { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.grab-hd-l .badge, .grab-hd-l .chip { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .grab-prio { font-variant-numeric: tabular-nums; font-weight: 600; }
 .grab-route { font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .grab-meta { line-height: 1.45; overflow-wrap: anywhere; }
@@ -861,7 +869,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pl-row.mut .pl-lbl { cursor: default; }
 .pl-ops { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
 .pl-m { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.pl-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.pl-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.pl-t .badge, .pl-t .chip { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 算力池多用户调度权重可视化（#455）：分段份额条 + 抽屉成员逐行调节 */
 .pw-box { margin: 2px 0 10px; padding: 9px 11px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 42%, var(--card)); border: 1px solid var(--line); }
 .pw-box.compact { margin: 0 0 10px; padding: 8px 11px; }
@@ -963,7 +972,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-idle-mems > summary::before { content: "▸"; font-size: 10px; color: var(--faint); transition: transform .15s; }
 .pool-idle-mems[open] > summary::before { transform: rotate(90deg); }
 .pm-ichips { display: flex; flex-wrap: wrap; gap: 5px 8px; margin-top: 7px; }
-.pm-ichip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); font-size: 11.5px; color: var(--fg); }
+.pm-ichip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); font-size: 11.5px; color: var(--fg); max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pool-my-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; min-width: 0; }
 .pmy-card { padding: 10px 11px; border-radius: 9px; border: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 38%, var(--card));
             display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -1005,6 +1014,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .prc.prc-wide { grid-column: span 2; }
 }
 .prc-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.prc-hd .badge, .prc-hd .prc-sp { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .prc-nm { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .prc-sp { font-size: 11px; color: var(--muted); background: var(--soft); border-radius: 5px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
 .prc-free { font-size: 11.5px; font-weight: 650; color: var(--ok); white-space: nowrap; }
@@ -1078,7 +1088,8 @@ a.w-proj:hover { color: var(--accent); text-decoration: underline; }
 .pcand-grp { display: flex; flex-direction: column; gap: 5px; }
 .pcand-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .pcand-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--line);
-              background: var(--card); color: var(--fg); font-size: 12px; max-width: 100%; }
+              background: var(--card); color: var(--fg); font-size: 12px; max-width: 100%; min-width: 0; overflow: hidden; }
+.pcand-chip > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (hover: hover) and (pointer: fine) {
   .prc[data-go]:hover { border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); box-shadow: 0 2px 8px rgba(0, 0, 0, .06); }
   .pslot:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
@@ -1208,10 +1219,13 @@ svg text { font-size: 11px; fill: var(--muted); }
 .hax span { position: absolute; top: 0; white-space: nowrap; border-left: 1px solid var(--line); padding-left: 3px; }
 /* 组内服务器：卡片墙（按资源池分组，每台一张卡，点开看详情）与换人、开机向导 */
 .chd.wrap { flex-wrap: wrap; }
+.pg { min-width: 0; }
 .pg + .pg { margin-top: 16px; }
-.pg-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 2px 0 8px; }
-.fwall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: 10px; }   /* 最窄 268px：地址、名字与「只有保活」这样的状态标签并排放得下，不省略 */
-.fc { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+.pg-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 2px 0 8px; min-width: 0; }
+.pg-hd > b, .pg-hd > .sm { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.pg-hd > .chip { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.fwall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: 10px; min-width: 0; }   /* 最窄 268px：地址、名字与「只有保活」这样的状态标签并排放得下，不省略 */
+.fc { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; overflow: hidden; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
       background: var(--card); color: inherit; font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: border-color .15s, box-shadow .15s, transform .1s; }
 @media (hover: hover) and (pointer: fine) { .fc:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); } }
 .fc[data-drw]:active:not(:has(.pop, button:active)) { transform: scale(.985); }
@@ -1229,10 +1243,10 @@ svg text { font-size: 11px; fill: var(--muted); }
 .fc-t b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-n { display: flex; align-items: center; gap: 5px; min-width: 0; }      /* 名字＋保活守护的盾牌：名字太长时省略名字，盾牌留着 */
 .fc-n b { min-width: 0; }
-/* 卡片窄时地址从左边省略（留下端口），作业名、共几台先让；都不压到右边的状态 */
+/* 卡片窄时作业名与共几台先让，地址正常尾部省略（完整地址见悬停），都不压到右边的状态 */
 .fc-sub { display: flex; min-width: 0; white-space: nowrap; }
 .fc-sub > span { overflow: hidden; text-overflow: ellipsis; }
-.fc-ad { flex: 0 1 auto; min-width: 4.5em; direction: rtl; }
+.fc-ad { flex: 0 1 auto; min-width: 0; }
 .fc-more { flex: 0 100 auto; min-width: 0; }
 .fc-st { flex: none; display: flex; align-items: center; gap: 6px; }
 /* 保活守护的盾牌（gdIcon）：在保活（绿，盾牌里明暗呼吸）、计时（蓝，按空了多久从下往上填）、没开成（红）、开着待命（灰）。动效不出盾牌，不压旁边的字 */
@@ -1464,7 +1478,7 @@ body.sorting, body.sorting * { cursor: grabbing !important; user-select: none; -
 .ad-h { margin-top: 8px; }
 .adopt .rn { margin-top: 10px; }
 .rg-more { margin-top: 10px; }
-.fc-gpu { display: flex; align-items: flex-end; gap: 10px; min-height: 28px; }
+.fc-gpu { display: flex; align-items: flex-end; gap: 10px; min-width: 0; min-height: 28px; }
 .gt { display: flex; align-items: flex-end; gap: 4px; flex: none; }
 .gt.many { gap: 3px; }
 .gt i { display: flex; flex-direction: column; width: 15px; flex: none; }
@@ -1478,10 +1492,13 @@ body.sorting, body.sorting * { cursor: grabbing !important; user-select: none; -
 .fc-num { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .fc-num b { font-size: 15px; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fc-num small { font-size: 11.5px; font-weight: 400; color: var(--muted); }
+.fc-num .sm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-what { min-height: 1.45em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-ar { color: var(--warn); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-hs .hs, .fc-hs .hs-svg { min-width: 0; }
-.fc-ft { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-height: 20px; margin-top: auto; }
+.fc-ft { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; min-height: 20px; margin-top: auto; }
+.fc-ft > * { min-width: 0; max-width: 100%; }
+.fc-ft .badge, .fc-ft .chip, .fc-ft .heat { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-ft .mini-btn { margin-left: auto; }
 .fc.add { align-items: center; justify-content: center; gap: 2px; min-height: 150px; border-style: dashed; background: transparent; color: var(--muted); text-align: center; }
 .fc.add .plus { font-size: 26px; line-height: 1; color: var(--accent); display: inline-flex; align-items: center; justify-content: center; }
@@ -1925,6 +1942,7 @@ body.more-open { overflow: hidden; }
 .account-created { margin: 6px 0 0; overflow-wrap: anywhere; }
 .directory-status { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; overflow-wrap: anywhere; }
 .people-meta { display: flex; gap: 4px 6px; align-items: center; min-width: 0; white-space: nowrap; }
+.people-meta .badge { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pk { flex: none; color: var(--muted); margin-right: 2px; }       /* 人员卡上每行的小标签：看板账号、服务器 */
 .people-card .slcs { align-items: center; gap: 6px; }
 .drawer-tabs { margin: 0; padding: 0 16px; flex: none; }
