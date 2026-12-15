@@ -409,7 +409,7 @@ const fWhat = x => { const a = x.sample || {}, work = (x.work || a.work || []).f
     : !x.sample ? `<span class="mut">${esc(x.error || "还没探到")}</span>`
     : (a.work || []).length ? `<span class="mut">只有${x.guard?.status === "ours" ? esc(x.guard.by || "看板") + "开的" : " GPU "}保活</span>` : `<span class="mut">没有 GPU 进程</span>`; };
 const opName = k => fops().names?.[k] || k;           // 平台操作的中文名（fleetops.OP_NAMES）
-const fBusy = x => { const op = fops().op; return op?.active && (op.ids || []).includes(x.id) ? `<span class="badge b-warn">${esc(opName(op.kind))}中…</span>` : ""; };
+const fBusy = x => { const op = fops().op; return op?.active && (op.ids || []).includes(x.id) && !renewOpDone(op, x.id) ? `<span class="badge b-warn">${esc(opName(op.kind))}中…</span>` : ""; };
 // 保活守护（fleet.guard_state）：这一台现在怎样。卡片的盾牌、抽屉、设置页、提醒条的文字都取它
 const GDWHY = {job: "在跑实验", keepalive: "这人自己开着保活", unknown: "GPU 上有未识别的进程"};
 // GPU 现在的情况（设置页里没开守护的那几行只写这个）
@@ -1801,7 +1801,7 @@ async function borrowAct(act, id) {
 function srvDrawer(id) {
   const x = srvById(id), op = fops().op;
   if (!x) {                                            // 换人落到别的端口、或已从清单删掉：进度还在就接着给看
-    const pr = op?.steps && (op.ids || []).includes(id) ? `<div class="card" id="fpanel">${opProgress(op)}</div>` : "";
+    const pr = op?.steps && (op.ids || []).includes(id) && !(op.error && renewOpDone(op, id)) ? `<div class="card" id="fpanel">${opProgress(op)}</div>` : "";
     return dHead(`<span class="fav">?</span>`, esc(id), "组内服务器里已经没有这一台") + `<div class="db">${pr || `<div class="card empty">可能换人时换到了别的端口，或已从主机清单删掉。</div>`}</div>`;
   }
   const now = D.generated, a = x.sample || {}, F = D.fleet, selfView = LIVE && ME && !ME.admin, P = selfView ? {} : fPanel(x), nh = holdCount(x.holder), cmd = `ssh -p ${x.port} ${x.ssh}`, ph = DH.person(x.holder);

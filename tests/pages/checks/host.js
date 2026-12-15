@@ -1447,13 +1447,71 @@ function registerRenewAlertTier(ctx) {
       delete ar.enabled_by_id; ar.enabled = true;
       const r = alertsOf(D.hosts.find(x => x.id === "h-other")).map(a => a.msg).join("\\n");
       ar.enabled_by_id = oldMap; ar.enabled = oldEn; return r; })()`).includes("请在外平台手动续租"), "旧快照 enabled=true 绝不可将外租机静默");
-    // 3. 上次续租报错停下（异 ID 升格机 srv-alias -> gpu-pool-1）：保留进红警
-    const alOpErr = run(CA, `(() => {
-      D.fleet.ops.op = {kind: "renew", active: false, error: "克隆提交失败", ids: ["srv-alias"], steps: []};
-      const r = alertsOf(D.hosts.find(x => x.id === "gpu-pool-1")).map(a => a.msg).join("\\n");
-      D.fleet.ops.op = null; return r;
+    // 3. 批量续租部分成功（Codex P2 回归）：A（srv-alias/gpu-pool-1）已 ka=true 恢复成功，B（h-manual）报错停下
+    const batchRes = run(CA, `(() => {
+      const hA = D.hosts.find(x => x.id === "gpu-pool-1"), hB = D.hosts.find(x => x.id === "h-manual");
+      const sA = srvById("srv-alias"), sB = srvById("h-manual");
+      const oldEndA = hA.lease_end, oldSrvEndA = sA.lease_end;
+      hA.lease_end = sA.lease_end = D.generated + 7 * 86400;
+      D.fleet.ops.op = {
+        kind: "renew", active: false, error: "克隆提交失败",
+        ids: ["srv-alias", "h-manual"],
+        steps: [{name: "登录", state: "ok"}, {name: "克隆重开", state: "err", note: "克隆提交失败"}],
+        servers: {"srv-alias": {stopped: true, up: true, ka: true}, "h-manual": {stopped: true, up: true}},
+      };
+      const partFail = {
+        alA: alertsOf(hA).map(a => a.msg),
+        alB: alertsOf(hB).map(a => a.msg),
+        falAll: fleetAlerts(true, false),
+        dotA: hostDot(hA), dotB: hostDot(hB),
+        fDotA: fDot(sA), fDotB: fDot(sB),
+        chipA: renewChip(hA), chipB: renewChip(hB),
+        kpiA: homeKpiLeaseRow(hA, false).badge.label,
+        kpiB: homeKpiLeaseRow(hB, false).badge.label,
+        panelA: fPanel(sA).h, panelB: fPanel(sB).h,
+      };
+      // 批量进行中：已 ka=true 的 A 不再显示续租中，进行中的 B 仍显示续租中
+      D.fleet.ops.op = {
+        kind: "renew", active: true, error: null,
+        ids: ["srv-alias", "h-manual"],
+        steps: [{name: "续租", state: "run"}],
+        servers: {"srv-alias": {ka: true}},
+      };
+      const inProg = {chipA: renewChip(hA), chipB: renewChip(hB), busyA: fBusy(sA), busyB: fBusy(sB)};
+      // 单台/整批成功（无 error）：fPanel 仍展示续租完成面板供点「知道了」
+      D.fleet.ops.op = {
+        kind: "renew", active: false, error: null,
+        ids: ["h-manual"],
+        steps: [{name: "续租", state: "ok"}],
+        servers: {"h-manual": {ka: true}},
+      };
+      const donePanelB = fPanel(sB).h;
+      // 原型链防护与 ka 批操作同口径，以及异 ID 升格机自身失败（无 ka）时正常报红警
+      const protoSafe = !renewOpDone({kind: "ka", servers: {}}, "toString") && renewOpDone({kind: "ka", servers: {"srv-alias": {ka: true}}}, "srv-alias");
+      D.fleet.ops.op = {kind: "renew", active: false, error: "克隆提交失败", ids: ["srv-alias"], steps: [{name: "续租", state: "err"}], servers: {"srv-alias": {up: true}}};
+      const aliasFail = alertsOf(hA).map(a => a.msg).join("\\n");
+      D.fleet.ops.op = null;
+      hA.lease_end = oldEndA; sA.lease_end = oldSrvEndA;
+      return {partFail, inProg, donePanelB, protoSafe, aliasFail};
     })()`);
-    has(alOpErr, "克隆提交失败", "异 ID 升格机续租操作报错停下应进红警");
+    ok(batchRes.partFail.alA.length === 0, "批量续租中已 ka=true 的 A 不应产生红警：" + JSON.stringify(batchRes.partFail.alA));
+    ok(!batchRes.partFail.falAll.some(m => m.includes("srv-alias") && m.includes("克隆提交失败")), "已成功的 A 不应进 fleetAlerts 报错");
+    ok(batchRes.partFail.dotA === "var(--ok)" && batchRes.partFail.fDotA === "var(--ok)", "已成功的 A 状态点不应标红或标黄");
+    ok(!batchRes.partFail.chipA.includes("续租停下") && batchRes.partFail.kpiA !== "续租停下", "已成功的 A 不应显示「续租停下」");
+    ok(batchRes.partFail.panelA === "", "已成功的 A 详情页不应误展整批红色报错面板");
+    has(batchRes.partFail.alB.join("\n"), "克隆提交失败", "失败的 B 应保留续租出错停下红警");
+    ok(batchRes.partFail.falAll.some(m => m.includes("h-manual") && m.includes("克隆提交失败")), "失败的 B 应进 fleetAlerts 报错");
+    ok(batchRes.partFail.dotB === "var(--bad)", "失败的 B hostDot 应标红：" + batchRes.partFail.dotB);
+    has(batchRes.partFail.chipB, "续租停下", "失败的 B renewChip 应显示「续租停下」");
+    ok(batchRes.partFail.kpiB === "续租停下", "失败的 B 租期抽屉徽章应显示「续租停下」");
+    has(batchRes.partFail.panelB, "续租停下了", "失败的 B 详情页应展示续租停下标题");
+    has(batchRes.partFail.panelB, "克隆提交失败", "失败的 B 详情页应展示完整错误面板");
+    ok(!batchRes.inProg.chipA.includes("续租中") && batchRes.inProg.busyA === "", "批量进行中已完成 A 不再显示续租中");
+    has(batchRes.inProg.chipB, "续租中", "批量进行中未完成 B 应显示续租中");
+    has(batchRes.inProg.busyB, "续租中", "批量进行中未完成 B 卡片应显示续租中");
+    has(batchRes.donePanelB, "续租完成", "整批成功时单机面板仍应保留续租完成供确认收起");
+    ok(batchRes.protoSafe, "renewOpDone 应兼容 ka 操作且拦截原型链属性");
+    has(batchRes.aliasFail, "克隆提交失败", "异 ID 升格机未完成 ka 时报错停下应正常进红警");
     // 4. 组内服务器 fleetAlerts 与 fDot 同口径：自动续租正常静默、受阻/未开/本期不续报警、首页不与升格机重复
     const falAll = run(CA, "fleetAlerts(true, false)");
     ok(!falAll.some(m => m.includes("srv-fleet-auto")), "已开自动续租且无阻塞的组内机不应进 fleetAlerts：" + JSON.stringify(falAll));

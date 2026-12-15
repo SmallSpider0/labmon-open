@@ -199,7 +199,7 @@ function renewAlertMeta(h, srv = null) {
   const sk = skipInfo(target) || (alt && alt.id !== target.id ? skipInfo(alt) : null);
   const autoOn = !sk && slotAutoRenewOn(target);
   const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
-  const op = host ? renewOpForHost(host) : renewOp(s?.id);
+  const op = renewOp(s?.id || host?.id);
   const opErr = op?.error ? String(op.error) : "";
   return {srv: s, host, target, sk, autoOn, blk, op, opErr};
 }

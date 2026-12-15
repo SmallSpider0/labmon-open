@@ -2696,8 +2696,20 @@ function recList(rows, o = {}) {
 
 /* ---------- 平台续租：预备 → 跑完这格 → 续租（与组内服务器同一条操作：fopAct("renewone")，进度用组内的） ---------- */
 let RERR = {};                     // 按主机的上次预备、取消预备出错
-// 这台主机正在续租或续租结束后还没点「知道了」的组内操作（续租、继续）
-const renewOp = id => { const op = fops().op; return op?.steps && ["renew", "ka"].includes(op.kind) && (op.ids || []).includes(id) ? op : null; };
+// 批量 renew/ka 中单台是否已完整恢复成功（对应后端 fleetops._srv(sid, ka=True)）：
+// 已成功的单台在批操作继续处理后续主机或后续主机报错停下时，绝不继承整批 active / error 状态（#1152）
+function renewOpDone(op, id) {
+  if (!op || !id || !["renew", "ka"].includes(op.kind)) return false;
+  const s = op.servers && Object.prototype.hasOwnProperty.call(op.servers, id) ? op.servers[id] : null;
+  return !!s?.ka;
+}
+// 这台主机当前未完成或出错停下的续租/恢复操作（已通过 op.servers[id].ka 确认恢复成功的单台直接过滤）
+function renewOp(id) {
+  const op = fops().op;
+  if (!id || !op?.steps || !["renew", "ka"].includes(op.kind) || !(op.ids || []).includes(id)) return null;
+  if (renewOpDone(op, id)) return null;
+  return op;
+}
 const RICON = {wait: "○", run: "…", ok: "✓", err: "✕"};
 // 运行中任务的一行：进度、已跑多久、预计结束（项目看板按日志算的）
 // 整台主机的操作（预备续租、续租、跑完就还、现在停）：这台上有几个项目在跑或在等时，写明都受影响

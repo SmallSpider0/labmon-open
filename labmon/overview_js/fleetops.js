@@ -478,7 +478,7 @@ const skipExemptionItems = x => [skipRenewItem(x), skipRecoverItem(x)].filter(Bo
 function fPanel(x) {
   const o = fops(), op = o.op, one = ids => (ids || []).length === 1 ? ids[0] : null;
   let h = "", sid = null, pool = null;
-  if (op?.steps && (!x || (op.ids || []).includes(x.id) || op.conn?.sid === x.id)) {
+  if (op?.steps && (!x || (((op.ids || []).includes(x.id) && !(op.error && renewOpDone(op, x.id))) || op.conn?.sid === x.id))) {
     h = opProgress(op); sid = [op.conn?.sid, one(op.ids)].find(i => i && srvById(i)) || null; pool = sid ? null : op.pool;
   } else if (FWIZ && (!x || FWIZ.sid === x.id)) { h = wizForm(); sid = FWIZ.sid; pool = FWIZ.pool; }
   if (h && FERR && !x) h += `<div class="rn-err">${esc(FERR)}</div>`;
