@@ -284,6 +284,30 @@ class KeepaliveSecondLineAndLogTest(MediumTest):
         w.keepalive({3})
         self.assertEqual(st["calls"], [("stop", None)])
 
+    def test_unscoped_history_and_mixed_group_never_promoted_to_scoped(self):
+        """P2 回归：历史无 scoped 登记遇到混合进程组（* 4100 与 0 4100 并存）绝不自动升级 scoped，保住卡 3 报警与放行前全停。"""
+        w, st = self._mk_worker(status_rc=0, status_out="0 4100\n* 4100\n")
+        w.ka_mine_by = {0: {"g": 4100, "born": 10000, "t": round(time.time())}}
+        w.ka_stop_by = {3: time.time() - 30}
+        by = w.ka_groups_by_gpu()
+        self.assertIn("*", by)
+        self.assertIn(4100, by["*"])
+        self.assertNotIn("scoped", w.ka_mine_by[0])
+        w.keepalive({3})
+        self.assertEqual(len(w.ka_hits), 1)
+        self.assertEqual(st["calls"], [("stop", None)])
+        # 尚无 GPU 采样时放行前检查同样不漏停混合进程组的 '*'
+        w2, st2 = self._mk_worker(status_rc=0, status_out="0 4100\n* 4100\n")
+        w2.ka_mine_by = {0: {"g": 4100, "born": 10000, "t": round(time.time())}}
+        self.assertIsNone(w2.ka_stop_for_launch([{"i": 3, "uuid": "GPU-3"}]))
+        self.assertEqual(st2["calls"], [("stop", None)])
+        # 同模式：ka_mark 面对混合进程组（同 pg 同时在 '*' 与卡 0）亦不标 scoped=True
+        w3, _ = self._mk_worker(status_rc=0, status_out="0 4100\n* 4100\n")
+        w3.ka_caller = lambda *a, **kw: "labmon-worker:" + w3.host
+        w3.ka_mark([0])
+        self.assertIn(0, w3.ka_mine_by)
+        self.assertNotIn("scoped", w3.ka_mine_by[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -586,12 +586,9 @@ class KeepaliveMixin:
         has_int = any(isinstance(k, int) for k in by)
         for idx, m in list(self.ka_mine_by.items()):
             pg = m.get("g")
-            on_card = pg in (by.get(idx) or ())
-            ok = on_card or pg in (by.get("*") or ()) or (not has_int and pg in live_all)
+            ok = pg in (by.get(idx) or ()) or pg in (by.get("*") or ()) or (not has_int and pg in live_all)
             if not (ok and _C.pstart(pg) == m.get("born")):
                 self.ka_mine_by.pop(idx, None)
-            elif on_card:
-                m["scoped"] = True
 
     def _ka_rehome_mine(self, by):
         """将 ka.sh status 误归入 '*' 的本 worker 明确按卡登记自有保活归回对应卡号（防远端旧 ka.sh 竞态误触全停/ka_fight）。"""
@@ -704,13 +701,17 @@ class KeepaliveMixin:
                 if born is not None:
                     self.ka_mine_by[sorted(target_gpus)[0] if target_gpus else self.ka_cards()[0]] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time())}
             return
+        star_pgs = by.get("*") or ()
         for idx in (sorted(target_gpus) if target_gpus is not None else sorted(k for k in by if isinstance(k, int))):
             gs = by.get(idx)
             if gs and len(gs) == 1 and self.ka_caller(gs, gpu=idx, since=self.ka_stop_by.get(idx, 0.0)) == me:
                 g = next(iter(gs))
                 born = _C.pstart(g)
                 if born is not None:
-                    self.ka_mine_by[idx] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time()), "scoped": True}
+                    self.ka_mine_by[idx] = {
+                        "g": g, "born": born, "t": round(gs[g] or _C.time.time()),
+                        **({"scoped": True} if g not in star_pgs else {}),
+                    }
 
     def ka_stop_for_launch(self, sel_cards, excl=None, gpus_buf=None, apps_buf=None):
         """放行前精准停选中卡保活（#889）；凡停前未 stuck 的目标卡停失败一律拒绝沿用过期快照放行防 OOM。"""
