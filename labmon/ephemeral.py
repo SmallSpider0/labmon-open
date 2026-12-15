@@ -1172,6 +1172,7 @@ def register_agent(
         except CLP.ColabPoolError as e:
             raise EphemeralError(e.code, e.msg) from e
     materialized_job = body.get("materialized_job")
+    expected_launch_op_id = _clean_text(body.get("expected_launch_op_id"), "expected_launch_op_id", 80)
 
     with _locked():
         old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
@@ -1189,13 +1190,14 @@ def register_agent(
             materialized_job=materialized_job,
         )
 
-        # P1-R02：仅同实例且同项目/同 Colab 池/同物化任务才保留旧 synced_once，避免复用 host_id/跨池新任务误采旧上线态
+        # 铁律 2（P0-Q04/P1-R02）：仅同实例且同项目/同池/同物化任务/同启动凭证 expected_launch_op_id 才保留旧 synced_once 与 jobs
         same_binding = (
             same_inst
             and isinstance(old, dict)
             and str(old.get("project") or "") == pid
             and (old.get("colab_pool") or None) == bind.get("colab_pool")
             and (old.get("materialized_job") or None) == bind.get("materialized_job")
+            and (old.get("expected_launch_op_id") or None) == expected_launch_op_id
         )
         rec = {
             "host_id": hid,
@@ -1211,6 +1213,7 @@ def register_agent(
             "ttl_s": ttl_s,
             "state": "online",
             "synced_once": bool(cast(dict, old).get("synced_once")) if same_binding else False,
+            "expected_launch_op_id": expected_launch_op_id,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
@@ -1236,7 +1239,7 @@ def register_agent(
             "mem": mem,
             "storage": storage,
             "artifact_dir": artifact_dir,
-            "jobs": list(cast(dict, old).get("jobs") or []) if same_inst else [],
+            "jobs": list(cast(dict, old).get("jobs") or []) if same_binding else [],
             "pushed_by": who,
             **bind,
         }
@@ -1847,16 +1850,32 @@ def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> 
     _log_agent_sync(hid, rec["project"], rec, timing, t)
 
 
-def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool = False, t: float | None = None) -> bool:
+def confirm_managed_release(
+    hid: str,
+    instance_id: str,
+    *,
+    force_undrained: bool = False,
+    strict_read: bool = False,
+    t: float | None = None,
+) -> bool:
     """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。
-    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。"""
+    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。
+    传 strict_read=True 时文件存在但读取/解析失败必须原样抛错（严禁被 load_json 吞成 False 误清补偿队列，P1-Q07）。"""
     from .util import now
     LS.need("确认托管临时机释卡")
     if not instance_id or not HOST_ID_RE.fullmatch(hid):
         return False
     t = now() if t is None else t
     with _locked():
-        rec = load_json(_file(hid), None)
+        fp = _file(hid)
+        if strict_read:
+            if not fp.exists():
+                return False
+            rec = json.loads(fp.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                raise ValueError(f"临时实例状态文件格式损坏：{fp.name}")
+        else:
+            rec = load_json(fp, None)
         if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id or not rec.get("managed_release") or rec.get("state") != "releasing":
             return False
         drained = bool(rec.get("drained"))

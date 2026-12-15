@@ -2047,18 +2047,26 @@ def _provider_outbox_file(pool_id: str) -> Path:
 
 
 def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    """严格加载持久化发件箱：文件存在但读取/解析失败时保持 loaded=False 并显式抛错，绝不以空队列覆盖磁盘已有命令与墓碑（P1-Q06）。"""
     if ch.loaded:
         return
-    ch.loaded = True
-    raw = load_json(_provider_outbox_file(pool_id), None)
-    if not isinstance(raw, dict):
+    path = _provider_outbox_file(pool_id)
+    if not path.exists():
+        ch.loaded = True
         return
+    raw_text = path.read_text(encoding="utf-8")
+    raw = json.loads(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"发件箱文件格式损坏：{path.name}")
     ch.rev = int(raw.get("rev") or 0)
+    ch.cancelled = []
+    ch.cancelled_set = set()
     raw_canc = raw.get("cancelled")
     if isinstance(raw_canc, list):
         kept = [str(x).strip() for x in raw_canc if str(x or "").strip()][-_PROVIDER_CANCELLED_MAX:]
         ch.cancelled = kept
         ch.cancelled_set = set(kept)
+    ch.outbox = {}
     items = raw.get("items")
     if isinstance(items, dict):
         for oid, rec in items.items():
@@ -2069,6 +2077,7 @@ def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
                 clean = dict(rec)
                 clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
                 ch.outbox[soid] = clean
+    ch.loaded = True
 
 
 def _provider_write_outbox_snapshot(
@@ -2393,33 +2402,60 @@ def provider_record_heartbeat(
     control_gen = body.get("control_gen")
     gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
     prev = load_json(_provider_state_file(pid), None)
-    prev_seq = int(prev.get("snapshot_seq") or 0) if isinstance(prev, dict) else 0
-    prev_seen_raw = prev.get("seen_samples") if isinstance(prev, dict) else None
+    prev_dict = prev if isinstance(prev, dict) else None
+    prev_seq = int(prev_dict.get("snapshot_seq") or 0) if prev_dict else 0
+    prev_seen_raw = prev_dict.get("seen_samples") if prev_dict else None
     seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
     raw_sid = str(body.get("sample_id") or "").strip()[:80]
     sample_key = f"{provider_id}:{raw_sid}" if raw_sid else ""
-    duplicate_sample = bool(sessions_ok and sample_key and sample_key in seen_samples)
-    if sessions_ok and not duplicate_sample:
+    raw_sseq = body.get("sample_seq")
+    sample_seq = int(raw_sseq) if isinstance(raw_sseq, int) and not isinstance(raw_sseq, bool) and raw_sseq > 0 else None
+    raw_obs = body.get("observed_at")
+    has_explicit_obs = False
+    obs_at = float(now)
+    if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0:
+        has_explicit_obs = True
+        obs_at = float(raw_obs)
+
+    prev_obs = float(prev_dict.get("observed_at") or 0.0) if prev_dict else 0.0
+    prev_cseq = int(prev_dict.get("sample_seq") or 0) if (prev_dict and str(prev_dict.get("provider_id") or "") == str(provider_id)) else 0
+    duplicate_sample = bool(sample_key and sample_key in seen_samples)
+    stale_sample = bool(
+        prev_dict is not None
+        and (
+            (sample_seq is not None and prev_cseq > 0 and sample_seq <= prev_cseq)
+            or (has_explicit_obs and prev_obs > 0.0 and obs_at < prev_obs)
+        )
+    )
+    # 铁律 1（P0-Q01/P0-Q02）：重复或迟到采样立即幂等返回，仅续在线时间，绝不覆盖 inflight_ops/sessions/水位线
+    if (duplicate_sample or stale_sample) and prev_dict is not None:
+        kept_rec = dict(prev_dict)
+        kept_rec["last_seen"] = max(float(prev_dict.get("last_seen") or 0.0), round(now, 3))
+        _agent_dir().mkdir(parents=True, exist_ok=True)
+        save_json(_provider_state_file(pid), kept_rec)
+        return {**kept_rec, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
+
+    has_sample_identity = bool(raw_sid)
+    if sessions_ok and has_sample_identity:
         snap_seq = prev_seq + 1
-        if sample_key:
-            seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
+        seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     else:
         snap_seq = prev_seq
-    raw_obs = body.get("observed_at")
-    try:
-        obs_at = float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else now
-    except (TypeError, ValueError):
-        obs_at = now
-    eff_sessions = sessions if sessions_ok else (list(prev.get("sessions") or []) if isinstance(prev, dict) else [])
+    eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
+    eff_obs = max(prev_obs, obs_at) if (sessions_ok and has_sample_identity) else (prev_obs if prev_obs > 0 else obs_at)
+    eff_sseq = max(prev_cseq, sample_seq) if sample_seq is not None else prev_cseq
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
         "last_seen": round(now, 3),
-        "observed_at": round(obs_at, 3),
+        "observed_at": round(eff_obs, 6),
         "snapshot_seq": snap_seq,
+        "sample_seq": eff_sseq,
         "sample_id": raw_sid or None,
         "sample_key": sample_key or None,
-        "duplicate_sample": duplicate_sample,
+        "has_sample_identity": has_sample_identity,
+        "duplicate_sample": False,
+        "stale_sample": False,
         "seen_samples": seen_samples,
         "version": str(body.get("version") or "")[:40] or None,
         "os": str(body.get("os") or "")[:40] or None,
@@ -2453,8 +2489,10 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
             "last_seen": None,
             "observed_at": None,
             "snapshot_seq": 0,
+            "sample_seq": 0,
             "sample_id": None,
             "sample_key": None,
+            "has_sample_identity": False,
             "reconciled": False,
             "control_gen": 0,
             "drive_available": False,
@@ -2474,8 +2512,10 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
         "last_seen": last_seen,
         "observed_at": raw.get("observed_at", last_seen),
         "snapshot_seq": int(raw.get("snapshot_seq") or 0),
+        "sample_seq": int(raw.get("sample_seq") or 0),
         "sample_id": raw.get("sample_id"),
         "sample_key": raw.get("sample_key"),
+        "has_sample_identity": bool(raw.get("has_sample_identity", bool(raw.get("sample_id")))),
         "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
         "version": raw.get("version"),
         "os": raw.get("os"),

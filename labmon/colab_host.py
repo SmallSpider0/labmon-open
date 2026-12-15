@@ -72,7 +72,7 @@ _SESSION_LINE_RE = re.compile(
     re.M,
 )
 _NO_SESSIONS_RE = re.compile(
-    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found)?|no sessions found)(?:\b.*)?$",
+    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found(?:\s+on\s+server)?)?|no sessions found(?:\s+on\s+server)?)\.?\s*$",
     re.I,
 )
 
@@ -377,10 +377,19 @@ class ProviderLocalState:
             self.data["completed_ops"][op_id] = saved
             self._save_unlocked()
 
-    def queue_pending_ack(self, op_id: str, ack_body: Mapping[str, Any], *, now: float, record_completed: bool = True) -> None:
-        """持久化待确认回执（仅在收到看板确认后才清除，防止断网/重启丢 ACK，P1-04）。"""
+    def queue_pending_ack(
+        self,
+        op_id: str,
+        ack_body: Mapping[str, Any],
+        *,
+        now: float,
+        record_completed: bool = True,
+        keep_inflight: bool = False,
+    ) -> None:
+        """持久化待确认回执（仅在收到看板确认后才清除；probe_error 等不确定态传 keep_inflight=True 保留在途记录防重投二次启动，P1-04/P1-Q04）。"""
         with self._lock:
-            self.data["inflight_ops"].pop(op_id, None)
+            if not keep_inflight:
+                self.data["inflight_ops"].pop(op_id, None)
             payload = dict(ack_body)
             payload.pop("_done_at", None)
             self.data["pending_acks"][op_id] = payload
@@ -389,6 +398,11 @@ class ProviderLocalState:
                 saved["_done_at"] = round(now, 3)
                 self.data["completed_ops"][op_id] = saved
             self._save_unlocked()
+
+    def get_inflight(self, op_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self.data["inflight_ops"].get(op_id)
+            return dict(rec) if isinstance(rec, dict) else None
 
     def clear_pending_ack(self, op_id: str) -> None:
         with self._lock:
@@ -577,6 +591,7 @@ class ColabHostDaemon:
         pool_root: str | None = None,
         state_path: Path | None = None,
         poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
+        heartbeat_s: float = DEFAULT_HEARTBEAT_S,
         usage_sync_s: float = DEFAULT_USAGE_SYNC_S,
         keepalive_s: float = DEFAULT_KEEPALIVE_S,
         runner: CR.Runner | None = None,
@@ -591,6 +606,7 @@ class ColabHostDaemon:
         self.drive_remote = drive_remote
         self.pool_root = pool_root
         self.poll_timeout_s = max(0.0, float(poll_timeout_s))
+        self.heartbeat_s = max(0.05, float(heartbeat_s))
         self.usage_sync_s = max(60.0, float(usage_sync_s))
         self.keepalive_s = max(60.0, float(keepalive_s))
         self.runner: CR.Runner = CC.transport if runner is None else runner
@@ -607,12 +623,16 @@ class ColabHostDaemon:
         self._fail_streak = 0
         self._sample_seq = 0
         self._sample_run = secrets.token_hex(4)
-
-    def _next_sample_meta(self) -> tuple[str, float]:
-        """为每一次实际 `list_colab_sessions` 采样生成稳定唯一的 (sample_id, observed_at)，杜绝多入口重投重复计数（P0-R01）。"""
-        self._sample_seq += 1
-        return f"s-{self._sample_run}-{self._sample_seq}", round(self.clock(), 3)
+        self._sample_lock = threading.Lock()
+        self._hb_lock = threading.Lock()
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
+
+    def _next_sample_meta(self) -> tuple[str, int, float]:
+        """铁律 1：为每一次实际 `list_colab_sessions` 采样线程安全地生成单调唯一 (sample_id, sample_seq, observed_at)（P0-R01/P0-Q01）。"""
+        with self._sample_lock:
+            self._sample_seq += 1
+            seq = self._sample_seq
+            return f"s-{self._sample_run}-{seq}", seq, round(float(self.clock()), 6)
 
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
         """双端红线：仅托管前缀 labmon-pool-*、本地托管表已登记或已明确授权收编的会话允许操作。"""
@@ -663,12 +683,21 @@ class ColabHostDaemon:
             dict(self._pending_drive_summary) if self._pending_drive_summary else None,
         )
 
-    def _deliver_ack(self, op_id: str, ack: Mapping[str, Any], *, record_completed: bool = True) -> tuple[int, dict[str, Any]]:
-        """先落盘 pending_acks 再向看板发送 ACK；仅 200 或 400/403 不可重试错才清理，断网/503 自动留盘补发（P1-04）。"""
+    def _deliver_ack(
+        self,
+        op_id: str,
+        ack: Mapping[str, Any],
+        *,
+        record_completed: bool = True,
+        keep_inflight: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """先落盘 pending_acks 再向看板发送 ACK；仅 200 或 400/403 不可重试错才清理，断网/503 自动留盘补发（P1-04/P1-Q04）。"""
         clean_ack = dict(ack)
         clean_ack.pop("_done_at", None)
         if op_id:
-            self.state.queue_pending_ack(op_id, clean_ack, now=self.clock(), record_completed=record_completed)
+            self.state.queue_pending_ack(
+                op_id, clean_ack, now=self.clock(), record_completed=record_completed, keep_inflight=keep_inflight,
+            )
         code, resp = self.transport.request("POST", "/api/colab/provider/ack", clean_ack, timeout=30.0)
         if op_id and (code == 200 or code in (400, 403)):
             self.state.clear_pending_ack(op_id)
@@ -697,63 +726,68 @@ class ColabHostDaemon:
         sessions_error: str | None = None,
         include_usage: bool = False,
         sample_id: str | None = None,
+        sample_seq: int | None = None,
         observed_at: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        eff_ok = sessions_ok
-        eff_err = sessions_error
-        eff_sid = sample_id
-        eff_obs = observed_at
-        if sessions is None:
-            raw_s, ls_err, _kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-            eff_sid, eff_obs = self._next_sample_meta()
-            if ls_err is not None:
-                eff_ok = False
-                eff_err = ls_err
-                sessions = []
+        with self._hb_lock:
+            eff_ok = sessions_ok
+            eff_err = sessions_error
+            eff_sid = sample_id
+            eff_sseq = sample_seq
+            eff_obs = observed_at
+            if sessions is None:
+                raw_s, ls_err, _kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+                eff_sid, eff_sseq, eff_obs = self._next_sample_meta()
+                if ls_err is not None:
+                    eff_ok = False
+                    eff_err = ls_err
+                    sessions = []
+                else:
+                    eff_ok = True
+                    sessions = self._enrich_sessions(raw_s)
             else:
-                eff_ok = True
-                sessions = self._enrich_sessions(raw_s)
-        else:
-            if eff_sid is None or eff_obs is None:
-                auto_sid, auto_obs = self._next_sample_meta()
-                eff_sid = eff_sid or auto_sid
-                eff_obs = auto_obs if eff_obs is None else eff_obs
-            sessions = self._enrich_sessions(sessions)
-        usage, drive_sum = self._collect_usage_and_drive(force=include_usage)
-        body: dict[str, Any] = {
-            "version": HOST_VERSION,
-            "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
-            "host_label": socket.gethostname()[:60],
-            "reconciled": self.reconciled,
-            "control_gen": self.state.control_gen(),
-            "drive_available": bool(self.drive_auth is not None or self.drive_remote),
-            "inflight_ops": [k for k, _ in self.state.inflight_items()],
-            "sessions_ok": eff_ok,
-            "sessions_ambiguous": _has_ambiguous_sessions(sessions),
-            "sample_id": eff_sid,
-            "observed_at": eff_obs,
-            "sessions": sessions,
-        }
-        if eff_err:
-            body["sessions_error"] = str(eff_err)[:240]
-        if usage:
-            body["usage"] = usage
-        if drive_sum:
-            body["drive_summary"] = drive_sum
-        code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
-        if code == 200:
-            u_ok = resp.get("usage_saved") is not False
-            d_ok = resp.get("drive_saved") is not False
-            if usage and u_ok:
-                self._pending_usage = None
-                self._last_usage_sync = self.clock()
-            elif include_usage and u_ok and not usage:
-                self._last_usage_sync = self.clock()
-            if drive_sum and d_ok:
-                self._pending_drive_summary = None
-            if isinstance(resp.get("pool_members"), list):
-                self._pool_members = [str(m) for m in resp["pool_members"] if m]
-        return code, resp
+                if eff_sid is None or eff_sseq is None or eff_obs is None:
+                    auto_sid, auto_sseq, auto_obs = self._next_sample_meta()
+                    eff_sid = eff_sid or auto_sid
+                    eff_sseq = auto_sseq if eff_sseq is None else eff_sseq
+                    eff_obs = auto_obs if eff_obs is None else eff_obs
+                sessions = self._enrich_sessions(sessions)
+            usage, drive_sum = self._collect_usage_and_drive(force=include_usage)
+            body: dict[str, Any] = {
+                "version": HOST_VERSION,
+                "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
+                "host_label": socket.gethostname()[:60],
+                "reconciled": self.reconciled,
+                "control_gen": self.state.control_gen(),
+                "drive_available": bool(self.drive_auth is not None or self.drive_remote),
+                "inflight_ops": [k for k, _ in self.state.inflight_items()],
+                "sessions_ok": eff_ok,
+                "sessions_ambiguous": _has_ambiguous_sessions(sessions),
+                "sample_id": eff_sid,
+                "sample_seq": eff_sseq,
+                "observed_at": eff_obs,
+                "sessions": sessions,
+            }
+            if eff_err:
+                body["sessions_error"] = str(eff_err)[:240]
+            if usage:
+                body["usage"] = usage
+            if drive_sum:
+                body["drive_summary"] = drive_sum
+            code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
+            if code == 200:
+                u_ok = resp.get("usage_saved") is not False
+                d_ok = resp.get("drive_saved") is not False
+                if usage and u_ok:
+                    self._pending_usage = None
+                    self._last_usage_sync = self.clock()
+                elif include_usage and u_ok and not usage:
+                    self._last_usage_sync = self.clock()
+                if drive_sum and d_ok:
+                    self._pending_drive_summary = None
+                if isinstance(resp.get("pool_members"), list):
+                    self._pool_members = [str(m) for m in resp["pool_members"] if m]
+            return code, resp
 
     def reconcile_on_startup(self) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`，收敛本地持久化的在途 `op_id` 后才接新单。"""
@@ -830,13 +864,14 @@ class ColabHostDaemon:
                     }
                     self._deliver_ack(op_id, ack_body, record_completed=True)
                 elif probe_err is not None:
+                    # 铁律 4（P1-Q04）：重启探测瞬断保留本地 inflight_ops（keep_inflight=True），防重投时二次拉起 launch_detached
                     ack_body = {
                         "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
                         "status": "probe_error", "error_kind": "probe_error",
                         "session_name": sname, "host_id": hid, "instance_id": iid,
                         "error": f"供给侧重启对账探测瞬断（保持 launching 待复核）：{probe_err[:160]}",
                     }
-                    self._deliver_ack(op_id, ack_body, record_completed=False)
+                    self._deliver_ack(op_id, ack_body, record_completed=False, keep_inflight=True)
                 else:
                     ack_body = {
                         "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
@@ -1083,13 +1118,14 @@ class ColabHostDaemon:
             ack = {"op_id": op_id, "op": "ping", "ok": True, "version": HOST_VERSION}
         elif op == "sessions":
             sessions, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-            sid, obs_at = self._next_sample_meta()
+            sid, sseq, obs_at = self._next_sample_meta()
             enriched = self._enrich_sessions(sessions) if err is None else []
             ack = {
                 "op_id": op_id, "op": "sessions", "ok": err is None,
                 "sessions": enriched,
                 "sessions_ambiguous": _has_ambiguous_sessions(enriched),
                 "sample_id": sid,
+                "sample_seq": sseq,
                 "observed_at": obs_at,
                 **({"task_id": payload.get("task_id")} if payload.get("task_id") else {}),
                 **({"attempt_op_id": payload.get("attempt_op_id")} if payload.get("attempt_op_id") else {}),
@@ -1102,6 +1138,12 @@ class ColabHostDaemon:
         elif op == "new":
             ack = self._exec_new(op_id, payload, gen_int)
         elif op == "launch_worker":
+            # 铁律 4（P1-Q04）：若同 op_id 仍在本地 inflight_ops 中，重投时先走远端 launch_check 探测对账而非盲目二次 launch_detached
+            inflight_rec = self.state.get_inflight(op_id)
+            if inflight_rec is not None:
+                ack, rec_done, keep_inf = self._probe_inflight_launch_worker(op_id, inflight_rec)
+                self._deliver_ack(op_id, ack, record_completed=rec_done, keep_inflight=keep_inf)
+                return ack
             ack = self._exec_launch_worker(op_id, payload)
         elif op == "stop":
             ack = self._exec_stop(op_id, payload, gen_int)
@@ -1206,8 +1248,67 @@ class ColabHostDaemon:
         delay = min(DEFAULT_FAIL_BACKOFF_CAP_S, DEFAULT_FAIL_BACKOFF_BASE_S * (2 ** min(self._fail_streak - 1, 5)))
         self.sleep(delay)
 
+    def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+        """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动（P1-Q04）。"""
+        sname = str(rec.get("session_name") or "").strip()
+        hid = str(rec.get("host_id") or "")
+        iid = str(rec.get("instance_id") or "")
+        loc = self.state.managed_sessions().get(sname) or {}
+        rpid = loc.get("remote_pid") or rec.get("remote_pid")
+        log_p = str(rec.get("log") or f"{LE.LAUNCH_DIR}/{hid or sname}.log")
+        try:
+            chk = CR.exec_remote(
+                self.runner, self.colab_bin, "launch_check",
+                {"pid": int(rpid) if isinstance(rpid, int) and rpid > 0 else 1, "starttime": loc.get("remote_starttime"), "log": log_p},
+                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+            )
+        except CR.ProbeError as exc:
+            if exc.kind == "reclaimed":
+                return (
+                    {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
+                     "host_id": hid, "instance_id": iid, "error_kind": "reclaimed", "error": str(exc)},
+                    True,
+                    False,
+                )
+            return (
+                {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
+                 "error_kind": "probe_error", "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(exc)},
+                False,
+                True,
+            )
+        if chk.get("alive") or chk.get("online"):
+            eff_pid = int(chk.get("pid") or rpid or 0)
+            if eff_pid > 0:
+                self.state.note_managed_session(sname, {"remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
+            return (
+                {"op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True, "online": bool(chk.get("online")),
+                 "session_name": sname, "host_id": hid, "instance_id": iid, "pid": eff_pid},
+                True,
+                False,
+            )
+        return (
+            {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
+             "host_id": hid, "instance_id": iid, "error_kind": "lost", "error": f"远端探测确认会话 {sname} 统一 Agent 未运行"},
+            True,
+            False,
+        )
+
+    def _heartbeat_loop(self) -> None:
+        """铁律 4（P1-Q05）：独立后台心跳与保活线程，完全解耦于长轮询与 ACK 补发，保障心跳周期稳定 ≤ heartbeat_s。"""
+        while not self.stop_ev.wait(timeout=self.heartbeat_s):
+            if not self.reconciled:
+                continue
+            try:
+                self.send_heartbeat()
+            except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
+                _host_log(f"独立心跳线程异常：{str(exc)[:120]}")
+            try:
+                self.keepalive_due_sessions()
+            except Exception as exc:  # noqa: BLE001
+                _host_log(f"独立保活巡检异常：{str(exc)[:120]}")
+
     def run_forever(self, *, once: bool = False) -> int:
-        """前台主循环：先重启对账，再持续长轮询 + 定期心跳/usage 同步 + 低频 kernel 保活 + 全入口失败指数退避（P2-06）。"""
+        """前台主循环：重启对账 + 独立后台心跳线程（解耦长轮询/补 ACK，P1-Q05）+ 长轮询 + 全入口失败指数退避（P2-06）。"""
         def _on_sig(signum: int, _frame: Any) -> None:
             self.stop_ev.set()
 
@@ -1217,6 +1318,10 @@ class ColabHostDaemon:
             signal.signal(signal.SIGTERM, _on_sig)
             signal.signal(signal.SIGINT, _on_sig)
         _host_log(f"启动 Colab 池供给侧守护（pool={self.pool_id} urls={len(self.transport.urls)}）")
+        hb_thread: threading.Thread | None = None
+        if not once:
+            hb_thread = threading.Thread(target=self._heartbeat_loop, name=f"colab-hb-{self.pool_id}", daemon=True)
+            hb_thread.start()
         last_hb = 0.0
         try:
             while not self.stop_ev.is_set():
@@ -1232,9 +1337,8 @@ class ColabHostDaemon:
                     last_hb = self.clock()
                 self.poll_once()
                 now = self.clock()
-                # P1-R05：长轮询失败退避期间仍按周期执行保活与独立心跳，防止长轮询故障饿死心跳导致 Provider 被误判离线
                 self.keepalive_due_sessions()
-                if (now - last_hb) >= DEFAULT_HEARTBEAT_S:
+                if (now - last_hb) >= self.heartbeat_s:
                     hb_code, _ = self.send_heartbeat()
                     if hb_code == 200:
                         last_hb = now
@@ -1246,6 +1350,9 @@ class ColabHostDaemon:
                     self._backoff_sleep_on_failure()
             return 0
         finally:
+            self.stop_ev.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=2.0)
             if prev is not None:
                 signal.signal(signal.SIGTERM, prev[0])
                 signal.signal(signal.SIGINT, prev[1])
