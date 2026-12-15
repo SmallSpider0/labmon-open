@@ -2832,8 +2832,13 @@ function schedCard() {
   const edit = ps.some(p => canWrite(p.id));
   const grpKey = g => String(pkOf(g[0]) ?? `__none__:${who(g[0])}`);
   const projTotOf = p => p.totals || D.projects.find(x => x.id === p.id)?.totals || null;
+  const schedNowText = (cards, queued, waiting) => [
+    cards ? `占 ${wtxt(cards)} 卡` : "",
+    queued ? `排队 ${queued}` : "",
+    !queued && waiting ? `${waiting} 在等` : "",
+  ].filter(Boolean).join(" · ");
   const row = (p, child = false) => {
-    const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
+    const now = schedNowText(p.cards, p.queued, p.waiting);
     const rawName = pname(p.id), titleTxt = esc(rawName);
     const tot = projTotOf(p);
     const totHtml = tot ? projTotalsHtml(tot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
@@ -2865,7 +2870,7 @@ function schedCard() {
     const totCards = g.reduce((a, p) => a + (Number(p.cards) || 0), 0);
     const totQueued = g.reduce((a, p) => a + (Number(p.queued) || 0), 0);
     const totWait = g.reduce((a, p) => a + (Number(p.waiting) || 0), 0);
-    const nowTxt = [totCards ? `占 ${wtxt(totCards)} 卡` : "", totQueued ? `排队 ${totQueued}` : "", !totQueued && totWait ? `${totWait} 在等` : ""].filter(Boolean).join(" · ");
+    const nowTxt = schedNowText(totCards, totQueued, totWait);
     let waitSum = 0, waitN = 0;
     for (const p of g) {
       const wn = Number(p.wait_n), wa = Number(p.wait_avg);

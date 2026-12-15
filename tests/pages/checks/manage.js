@@ -749,8 +749,11 @@ module.exports = function register(ctx) {
     const tblMinW = cssNum(/\.schtbl\s*\{[^}]*min-width:\s*(\d+)px/);
     const colPcts = Object.fromEntries(["who", "w", "bar", "now", "wait", "tot", "act"].map(k => [k, cssNum(new RegExp(`\\.schtbl col\\.sch-c-${k}\\s*\\{\\s*width:\\s*(\\d+)%`))]));
     const sumPct = Object.values(colPcts).reduce((a, b) => a + b, 0);
-    ok(sumPct === 100 && colPcts.who >= 20 && colPcts.who <= 24 && colPcts.act >= 9 && colPcts.act <= 12 && colPcts.now >= 13 && colPcts.bar >= 20,
-      `调度表桌面 7 列百分比应均衡合计 100%（消除首列独占与末列空带），实得：${JSON.stringify(colPcts)} sum=${sumPct}`);
+    ok(sumPct === 100 && colPcts.who >= 18 && colPcts.who <= 22 && colPcts.act >= 14 && colPcts.act <= 16 && colPcts.tot >= 15 && colPcts.now >= 12 && colPcts.bar >= 19,
+      `调度表桌面 7 列百分比应均衡合计 100%（操作列留足 ≥14% 防按钮裁切、累计用量 ≥15% 防折行），实得：${JSON.stringify(colPcts)} sum=${sumPct}`);
+    ok(/\.schtbl \.proj-tot\s*\{\s*white-space:\s*nowrap/.test(ovHtml), "桌面端调度表累计用量应保持单行不折行");
+    ok(cssNum(/\.pm-row\s*\{[^}]*grid-template-columns:\s*(\d+)px/) >= 176, "成员实时用量名列桌面宽应 ≥176px 避免常见短姓名被截断");
+    ok(!h7.includes("排队 2 · 2 个在等"), "展开子项目行此刻列不得重复拼接排队与在等");
     ok(tblMinW >= 900 && tblMinW <= 980, `调度表最小宽应落在 900–980px 防止 1440px 视口溢出，实得 ${tblMinW}px`);
     ok(/\.schtbl th,\s*\.schtbl td\s*\{\s*padding:\s*7px 11px/.test(ovHtml), "桌面端调度表应具备舒适列内边距");
     ok(/\.schtbl th \+ th,\s*\.schtbl td \+ td\s*\{\s*border-left:\s*1px solid/.test(ovHtml), "桌面端调度表应具备柔和细竖分隔线区分列边界");
