@@ -2273,7 +2273,7 @@ class EphemeralAgent(LabmonAgent):
                 if is_j:
                     raw = json.loads(txt)
                     if isinstance(raw, dict):
-                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "run_id", "err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
+                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "final_gen", "run_id", "err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
                 elif txt.strip():
                     out["observed_token"] = txt.strip()[:128]
             except (OSError, ValueError):
@@ -2287,8 +2287,8 @@ class EphemeralAgent(LabmonAgent):
         nhb = time.monotonic() + float(self.interval)
         while True:
             ds = self._read_drive_sync_state() or {}
-            st, obs, rid = ds.get("stage"), ds.get("observed_token") or "", ds.get("run_id") or ""
-            tok_ok = not obs or (ds.get("committed_token") == obs and ds.get("final_token") == obs)
+            st, obs, rid, lg = ds.get("stage"), ds.get("observed_token") or "", ds.get("run_id") or "", ds.get("last_gen") or ""
+            tok_ok = (not obs or (ds.get("committed_token") == obs and ds.get("final_token") == obs)) and (not lg or ds.get("final_gen") == lg)
             if st == "ok" and tok_ok and ds.get("final_ok") is True and rid == self.instance_id:
                 return True, ""
             if st == "error" and (not rid or rid == self.instance_id):

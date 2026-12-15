@@ -780,6 +780,97 @@ class SeqlockAndManifestTest(SmallTest):
             r3 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_restored), "ckpt_remote_spec": ck_remote})
             self.assertEqual(r3["marker"], "CKPT_SYNC_OK")
 
+    def test_p0_2_reject_control_tmp_names_and_empty_ckpt_manifest(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck_dst = root / "ck_existing"
+            ck_dst.mkdir()
+            (ck_dst / "keep.pt").write_bytes(b"KEEP_LOCAL")
+            fid = state.add_file("root", "junk", b"1234")
+            md5 = hashlib.md5(b"1234").hexdigest()
+            for bad_rel in ("s0/x.tmp", ".purge_remote", "s0/.prune_ckpt", CDS.SYNC_STATE_FILE):
+                bad_m = {"version": 1, "generation": "g1", "files": {bad_rel: {"id": fid, "size": 4, "md5": md5}}}
+                with self.assertRaises(CDS.DriveSyncError) as ctx:
+                    CDS._restore_from_manifest(cli, bad_m, ck_dst, atomic_replace=True)
+                self.assertEqual(ctx.exception.kind, "manifest")
+                self.assertEqual((ck_dst / "keep.pt").read_bytes(), b"KEEP_LOCAL")
+            empty_m = {"version": 1, "generation": "g2", "files": {}}
+            with self.assertRaises(CDS.DriveSyncError) as ctx2:
+                CDS._restore_from_manifest(cli, empty_m, ck_dst, atomic_replace=True)
+            self.assertEqual(ctx2.exception.kind, "manifest")
+            self.assertEqual((ck_dst / "keep.pt").read_bytes(), b"KEEP_LOCAL")
+
+    def test_p1_1_root_slot_prune_restore_repush_roundtrip(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_root_slot"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck = root / "ck_root"
+            ck.mkdir()
+            (ck / "ckpt.pt").write_bytes(b"ROOT_WEIGHT")
+            (ck / "ckpt_log.jsonl").write_bytes(b"rl1\n")
+            (ck / ".seq").write_text("2\n", encoding="utf-8")
+            (ck / "ckpt_meta.json").write_text(json.dumps({"seq": 2, "ckpt_size": 11, "log_size": 4}), encoding="utf-8")
+            (ck / ".sync_token").write_text("rt-1\n", encoding="utf-8")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            # 裁剪根目录槽位权重并再次推送 -> pruned_slots 必须记录 "."
+            (ck / "ckpt.pt").unlink()
+            (ck / ".prune_ckpt").write_text("pruned\n", encoding="utf-8")
+            (ck / ".sync_token").write_text("rt-2\n", encoding="utf-8")
+            r2 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r2["marker"], "CKPT_SYNC_OK")
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(ck_remote), use_cache=False)["id"]  # type: ignore[index]
+            m_doc = json.loads(state.items[state.children_named(dest_id, CDS.MANIFEST_NAME)[0]["id"]]["data"].decode("utf-8"))
+            self.assertEqual(m_doc.get("pruned_slots"), ["."])
+            # 恢复到新目录 -> 重建根 .prune_ckpt，且再次推送成功
+            ck_restored = root / "ck_root_restored"
+            CDS.action_pull(cli, {"ckpt_remote_spec": ck_remote, "ckpt_dest_dir": str(ck_restored)})
+            self.assertTrue((ck_restored / ".prune_ckpt").is_file())
+            (ck_restored / ".sync_token").write_text("rt-3\n", encoding="utf-8")
+            r3 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck_restored), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r3["marker"], "CKPT_SYNC_OK")
+
+    def test_p1_2_pull_uncommitted_out_generations_errors(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        out_remote = "pool/users/alice/projects/p1/runs/crashed_first"
+        dest_id = cli.ensure_dir_path(CDS.strip_remote_prefix(out_remote))
+        gens_id = cli.ensure_folder(dest_id, CDS.GENERATIONS_DIR)
+        g1_id = cli.ensure_folder(gens_id, "g1")
+        state.add_file(g1_id, "job.log", b"partial")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(CDS.DriveSyncError) as ctx:
+                CDS.action_pull(cli, {"remote_spec": out_remote, "dest_dir": str(Path(td) / "out")})
+            self.assertEqual(ctx.exception.kind, "manifest")
+
+    def test_p1_3_p2_1_incomplete_manifest_not_idempotent_and_no_extra_patch(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_idemp"
+        with tempfile.TemporaryDirectory() as td:
+            ck = Path(td) / "ck"
+            self._write_slot(ck / "s0", weight=b"W_IDEMP", log=b"l\n", seq=2, token="t-1")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(ck_remote), use_cache=False)["id"]  # type: ignore[index]
+            m_id = state.children_named(dest_id, CDS.MANIFEST_NAME)[0]["id"]
+            # P1-3：人为删除清单条目 md5 -> 再次推送不得判幂等，必须重写修复
+            broken = json.loads(state.items[m_id]["data"].decode("utf-8"))
+            broken["files"]["s0/ckpt.pt"].pop("md5", None)
+            state.items[m_id]["data"] = json.dumps(broken).encode("utf-8")
+            r_heal = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertFalse(r_heal.get("idempotent"))
+            healed = json.loads(state.items[m_id]["data"].decode("utf-8"))
+            self.assertEqual(len(healed["files"]["s0/ckpt.pt"]["md5"]), 32)
+            # P2-1：清单完整且无裁剪时再次幂等推送，不得再向 _manifest.json 发任何 PATCH
+            state.requests.clear()
+            r_idemp = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertTrue(r_idemp.get("idempotent"))
+            manifest_patches = [req for req in state.requests if req[0] == "PATCH" and m_id in req[1]]
+            self.assertEqual(manifest_patches, [])
+
 
 class DriveAuthAndBudgetTest(SmallTest):
     """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""
@@ -972,15 +1063,63 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             self.assertFalse(ag2._drained)
             self.assertEqual(unassigned["n"], 0)
 
-            # 3) 当前 run_id 匹配 + 当前 token 已提交且 final_token 匹配 + final_ok=True 放行释卡
+            # 3) 当前 run_id 匹配 + 当前 token 已提交且 final_token/final_gen 匹配 + final_ok=True 放行释卡
             CDS.write_sync_state(
                 ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2",
-                committed_token="t2", run_id="inst-A", final_ok=True, final_token="t2",
+                committed_token="t2", run_id="inst-A", final_ok=True, final_token="t2", final_gen="g2",
             )
             ag3 = _make_agent("inst-A")
             ag3._shutdown(remote_stop=False, auth_failed=False)
             self.assertTrue(ag3._drained)
             self.assertEqual(unassigned["n"], 1)
+
+    def test_p0_1_push_out_midflight_ckpt_advance_and_final_gen_mismatch(self) -> None:
+        state = FakeDriveState()
+        cli = CDS.DriveV3Client(access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=lambda _s: None, max_workers=1)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "ckpts"
+            work = root / "work"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "a.txt").write_text("out-v1", encoding="utf-8")
+            ckpt.mkdir()
+            (ckpt / ".sync_token").write_text("t1\n", encoding="utf-8")
+            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g1", committed_token="t1", run_id="inst-A", final_ok=False)
+
+            # 模拟 push-out 上传期间后台推进了新断点 (g2, t2)
+            mutated = {"done": False}
+
+            def _midflight(m: str, u: str, _h: Dict[str, str], _b: bytes) -> None:
+                if not mutated["done"] and m == "POST" and "/upload/drive/v3/files" in u:
+                    mutated["done"] = True
+                    (ckpt / ".sync_token").write_text("t2\n", encoding="utf-8")
+                    CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2", committed_token="t2", run_id="inst-A", final_ok=False)
+                return None
+
+            state.faults.append(_midflight)
+            res = CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r_mid", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-A"})
+            self.assertFalse(res["final_ok"])
+            st = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertFalse(st["final_ok"])
+            self.assertEqual(st["final_token"], "")
+            self.assertEqual(st["final_gen"], "")
+            self.assertEqual(st["last_gen"], "g2")
+
+            # Agent 校验 final_gen == last_gen：token 一致但 final_gen 滞后时仍阻断释卡
+            unassigned = {"n": 0}
+            CDS.write_sync_state(ckpt / CDS.SYNC_STATE_FILE, stage="ok", last_gen="g2", committed_token="t2", run_id="inst-A", final_ok=True, final_token="t2", final_gen="g1")
+            ag = LA.EphemeralAgent(
+                urls=["https://board.invalid"], project="p1", host_id="colab-t4-1", token="tok",
+                agent_token="lma_tok", instance_id="inst-A", worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05,
+                unassign=True, unassign_fn=lambda: unassigned.__setitem__("n", unassigned["n"] + 1) or True,
+            )
+            ag._op_worker_stop = lambda _p: {"ok": True, "out": "worker 未安装"}  # type: ignore[method-assign]
+            ag._flush_pending_tails = lambda **_k: True  # type: ignore[method-assign]
+            ag._sync_closing = lambda: True  # type: ignore[method-assign]
+            ag._want_unassign = True
+            ag._shutdown(remote_stop=False, auth_failed=False)
+            self.assertEqual(unassigned["n"], 0)
+            self.assertIsNotNone(EP._norm_drive_sync({"stage": "ok", "final_ok": True, "final_gen": "g2"}))
 
     def test_p0_1_stale_final_ok_and_no_run_id_inheritance(self) -> None:
         state = FakeDriveState()

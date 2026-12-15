@@ -329,13 +329,14 @@ def write_sync_state(
     err_kind: str = "",
     final_ok: Optional[bool] = None,
     final_token: Optional[str] = None,
+    final_gen: Optional[str] = None,
     prune_pending: Optional[bool] = None,
     clock: ClockFn = _utc_now,
 ) -> None:
     """原子更新 VM 本地同步状态文件（绝不写入任何令牌）。
 
     - 严禁未传 run_id 时继承旧实例的 run_id；
-    - 任何非最终交付成功（pull / push_ckpt / error）一律将 final_ok 置 False、final_token 清空。
+    - 任何非最终交付成功（pull / push_ckpt / error）一律将 final_ok 置 False、final_token 与 final_gen 清空。
     """
     if state_path is None:
         return
@@ -356,6 +357,7 @@ def write_sync_state(
         "err_kind": err_kind,
         "final_ok": bool(final_ok) if final_ok is not None else False,
         "final_token": (final_token or "").strip() if final_ok is True else "",
+        "final_gen": (final_gen or "").strip() if final_ok is True else "",
         "updated_at": round(float(clock()), 3),
     }
     if prune_pending is not None:
@@ -1537,6 +1539,54 @@ def _load_remote_manifest(
     return _load_manifest_by_name(client, ckpt_root_id, MANIFEST_NAME)
 
 
+def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str]:
+    """读取当前断点目录的 (last_gen, committed_token, observed_token) 快照。"""
+    if ckpt_dir is None:
+        return "", "", ""
+    last_gen, committed_tok, obs_tok = "", "", ""
+    sp = ckpt_dir / SYNC_STATE_FILE
+    if sp.is_file():
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                last_gen = str(raw.get("last_gen") or "").strip()
+                committed_tok = str(raw.get("committed_token") or "").strip()[:128]
+        except (OSError, ValueError):
+            pass
+    tp = ckpt_dir / ".sync_token"
+    if tp.is_file():
+        try:
+            obs_tok = tp.read_text(encoding="utf-8", errors="ignore").strip()[:128]
+        except OSError:
+            pass
+    return last_gen, committed_tok, obs_tok
+
+
+def _collect_pruned_slots(src: Path) -> List[str]:
+    """收集所有已裁剪大权重（存在 .prune_ckpt 且不含 ckpt.pt）的槽位相对路径（根槽位用 '.' 表示）。"""
+    out: Set[str] = set()
+    for m in src.rglob(".prune_ckpt"):
+        if not (m.parent / "ckpt.pt").exists():
+            rel = m.parent.relative_to(src).as_posix()
+            out.add(rel if rel else ".")
+    return sorted(out)
+
+
+def _validate_manifest_entry(rel: Any, info: Any) -> Tuple[str, int, str]:
+    """唯一清单条目严格校验（供恢复与幂等比对共用）：拒绝非法路径/控制或临时文件名及缺失 id/size/md5。"""
+    if not isinstance(rel, str) or not rel.strip() or not isinstance(info, dict):
+        raise DriveSyncError(f"清单条目结构非法：{rel!r}", kind="manifest")
+    parts = rel.split("/")
+    if any(not p or p in (".", "..") for p in parts) or _is_control_or_temp(parts[-1]):
+        raise DriveSyncError(f"清单包含非法控制或临时文件路径：{rel!r}", kind="manifest")
+    fid = str(info.get("id") or "").strip()
+    raw_sz = info.get("size")
+    md5_hex = str(info.get("md5") or "").strip().lower()
+    if not fid or isinstance(raw_sz, bool) or not isinstance(raw_sz, int) or raw_sz < 0 or not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
+        raise DriveSyncError(f"清单条目缺少有效 id/size/md5：{rel!r}", kind="manifest")
+    return fid, raw_sz, md5_hex
+
+
 def _restore_from_manifest(
     client: DriveV3Client,
     manifest: Dict[str, Any],
@@ -1544,11 +1594,12 @@ def _restore_from_manifest(
     *,
     atomic_replace: bool = True,
     preserve_names: Sequence[str] = (SYNC_STATE_FILE,),
+    allow_empty: bool = False,
 ) -> int:
     """按清单文件 ID 全量下载并校验 MD5/size。
 
-    - 清单中任意文件条目缺少 id / size / md5 直接报错，绝不跳过；
-    - `atomic_replace=True`（断点恢复）：在临时兄弟目录全检并还原 pruned_slots 标记与保留文件，随后可回滚原子替换原目录；
+    - 清单中任意文件条目非法（控制/临时文件、缺少有效 id/size/md5）直接报错，绝不跳过；
+    - `atomic_replace=True`（断点恢复）：默认拒绝空 files 替换已有目录；全检并还原 pruned_slots 标记后执行可回滚原子切换；
     - `atomic_replace=False`（产物拉取）：仅覆盖清单受管文件，绝不清空目标目录（如 /content/work）下无关代码与断点。
     """
     files_map = manifest.get("files")
@@ -1560,17 +1611,13 @@ def _restore_from_manifest(
     try:
         tasks: List[Tuple[Dict[str, Any], Path]] = []
         for rel, info in sorted(files_map.items()):
-            if not isinstance(rel, str) or not rel.strip() or not isinstance(info, dict):
-                raise DriveSyncError(f"清单条目结构非法：{rel!r}", kind="manifest")
-            if rel.endswith(".tmp") or rel.rsplit("/", 1)[-1] == ".purge_remote":
-                continue
-            fid = str(info.get("id") or "").strip()
-            raw_sz = info.get("size")
-            md5_hex = str(info.get("md5") or "").strip().lower()
-            if not fid or isinstance(raw_sz, bool) or not isinstance(raw_sz, int) or raw_sz < 0 or not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
-                raise DriveSyncError(f"清单条目缺少有效 id/size/md5：{rel!r}", kind="manifest")
+            fid, raw_sz, md5_hex = _validate_manifest_entry(rel, info)
             target = _validate_archive_member_path(stage, rel)
             tasks.append(({"id": fid, "name": target.name, "size": raw_sz, "md5Checksum": md5_hex}, target))
+
+        if atomic_replace and not tasks and not allow_empty and not bool(manifest.get("allow_empty")):
+            if dest_dir.exists() and any(p.name not in preserve_names for p in dest_dir.iterdir()):
+                raise DriveSyncError("远端断点清单 files 为空，未经授权拒绝替换已有断点目录", kind="manifest")
 
         if client.max_workers <= 1 or len(tasks) <= 1:
             for item, target in tasks:
@@ -1581,14 +1628,16 @@ def _restore_from_manifest(
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
 
-        # 还原已裁剪槽位标记（确保 裁剪 -> 恢复 -> 再次推送 闭环不会误判缺失权重）
+        # 还原已裁剪槽位标记（支持根槽位 '.' 与子目录槽位，确保 裁剪 -> 恢复 -> 再次推送 闭环）
         pruned_slots = manifest.get("pruned_slots")
         if isinstance(pruned_slots, list):
             for slot_rel in pruned_slots:
-                if isinstance(slot_rel, str) and slot_rel.strip():
-                    s_dir = _validate_archive_member_path(stage, slot_rel)
-                    s_dir.mkdir(parents=True, exist_ok=True)
-                    (s_dir / ".prune_ckpt").write_text("", encoding="utf-8")
+                if not isinstance(slot_rel, str) or not slot_rel.strip():
+                    continue
+                cleaned = slot_rel.strip()
+                s_dir = stage if cleaned == "." else _validate_archive_member_path(stage, cleaned)
+                s_dir.mkdir(parents=True, exist_ok=True)
+                (s_dir / ".prune_ckpt").write_text("", encoding="utf-8")
 
         if not atomic_replace:
             _merge_dir_into(stage, dest_dir)
@@ -1681,6 +1730,11 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     pulled_count = _restore_from_manifest(client, om, dest_dir, atomic_replace=False, preserve_names=())
                     pulled_files = [dest_dir / rel for rel in sorted(om["files"].keys())]
                 else:
+                    # 参照断点恢复：存在未提交 generations/ 却缺 _out_manifest.json 时报错，绝不静默返回 0 文件
+                    if not bool(cfg.get("include_managed_dirs")):
+                        top_children = client.list_children(str(src_item["id"]), use_cache=False)
+                        if GENERATIONS_DIR in top_children:
+                            raise DriveSyncError("远端产物目录存在未提交的 generations/ 但缺少 _out_manifest.json", kind="manifest")
                     extra_excl: List[str] = []
                     if ckpt_remote_spec:
                         c_segs = strip_remote_prefix(ckpt_remote_spec)
@@ -1817,12 +1871,11 @@ def _manifest_matches_snapshot(
     if not isinstance(mfiles, dict) or set(mfiles.keys()) != set(file_hashes.keys()):
         return False
     for rel, (md5_hex, sz) in file_hashes.items():
-        rec = mfiles.get(rel)
-        if not isinstance(rec, dict) or not rec.get("id"):
+        try:
+            _fid, rec_sz, rec_md5 = _validate_manifest_entry(rel, mfiles.get(rel))
+        except DriveSyncError:
             return False
-        if int(rec.get("size", -1)) != sz:
-            return False
-        if rec.get("md5") and str(rec["md5"]).lower() != md5_hex:
+        if rec_sz != sz or rec_md5 != md5_hex:
             return False
     return True
 
@@ -1917,12 +1970,10 @@ def _reclaim_remote_objects(
         if isinstance(mfiles, dict) and rel_f in mfiles:
             mfiles.pop(rel_f, None)
             manifest_changed = True
-    pruned_slots = sorted({
-        m.parent.relative_to(src).as_posix()
-        for m in src.rglob(".prune_ckpt")
-        if not (m.parent / "ckpt.pt").exists() and m.parent != src
-    })
-    if pruned_slots != cur_manifest.get("pruned_slots"):
+    pruned_slots = _collect_pruned_slots(src)
+    cur_pruned_raw = cur_manifest.get("pruned_slots")
+    cur_pruned = sorted(str(x) for x in cur_pruned_raw if isinstance(x, str)) if isinstance(cur_pruned_raw, list) else []
+    if pruned_slots != cur_pruned:
         if pruned_slots:
             cur_manifest["pruned_slots"] = pruned_slots
         else:
@@ -2078,11 +2129,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             fid = _check_uploaded_meta(client, all_uploaded.get(key), rel_posix, local_sz, local_md5)
             manifest_files[rel_posix] = {"id": fid, "size": local_sz, "md5": local_md5, "generation": gen_id}
 
-        pruned_slots_init = sorted({
-            m.parent.relative_to(src).as_posix()
-            for m in src.rglob(".prune_ckpt")
-            if not (m.parent / "ckpt.pt").exists() and m.parent != src
-        })
+        pruned_slots_init = _collect_pruned_slots(src)
         # Pass 2：最后提交 _manifest.json（唯一权威提交点）与派生 .sync_token（保留 auth 等原始错误 kind）
         new_manifest: Dict[str, Any] = {
             "version": 1,
@@ -2146,6 +2193,8 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         dest_remote_spec, pool_root=pool_root, user=user, write=True, allow_shared_write=allow_shared,
     )
     stage = base_dir / f"._drive_out_stage_{uuid.uuid4().hex[:6]}"
+    # P0-1：上传前先固定当前断点快照 (last_gen, committed_token, observed_token)，防期间产生新断点时误把旧产物绑到新断点
+    snap_gen, snap_committed_tok, snap_obs_tok = _read_ckpt_snapshot(ckpt_dir)
     write_sync_state(state_path, stage="pushing_out", run_id=run_id, final_ok=False, clock=client.clock)
     try:
         if explicit_out and not out_dir.is_dir():
@@ -2228,17 +2277,30 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             existing_id=prev_om_id,
         )
-        cur_ckpt_tok = ""
-        if ckpt_dir and (ckpt_dir / ".sync_token").is_file():
-            try:
-                cur_ckpt_tok = (ckpt_dir / ".sync_token").read_text(encoding="utf-8", errors="ignore").strip()[:128]
-            except OSError:
-                cur_ckpt_tok = ""
-        write_sync_state(
-            state_path, stage="ok", run_id=run_id, err_kind="",
-            final_ok=True, final_token=cur_ckpt_tok, clock=client.clock,
+        # P0-1：提交前复核断点状态与 .sync_token 未在 push-out 期间变更，否则拒绝将旧产物标记为 final_ok=True
+        now_gen, now_committed_tok, now_obs_tok = _read_ckpt_snapshot(ckpt_dir)
+        ckpt_unchanged = (
+            now_gen == snap_gen
+            and now_committed_tok == snap_committed_tok
+            and now_obs_tok == snap_obs_tok
         )
-        return {"marker": "SYNC_OUT_OK", "files": len(files_meta), "generation": out_gen_id, "run_id": run_id or ""}
+        if ckpt_unchanged:
+            write_sync_state(
+                state_path, stage="ok", run_id=run_id, err_kind="",
+                final_ok=True, final_token=snap_obs_tok, final_gen=snap_gen, clock=client.clock,
+            )
+        else:
+            write_sync_state(
+                state_path, stage="ok", run_id=run_id, err_kind="",
+                final_ok=False, final_token="", final_gen="", clock=client.clock,
+            )
+        return {
+            "marker": "SYNC_OUT_OK",
+            "files": len(files_meta),
+            "generation": out_gen_id,
+            "run_id": run_id or "",
+            "final_ok": ckpt_unchanged,
+        }
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, final_ok=False, clock=client.clock)
         raise
