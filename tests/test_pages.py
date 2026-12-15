@@ -1456,5 +1456,63 @@ class MobileTextAdjustTest(SmallTest):
         self.assertIn('if (vp === "d") closeMobileNav();', app_js)
 
 
+class FleetCardOverflowCssTest(SmallTest):
+    """#1137：平台服务器卡片防溢出、池标题自然折行、副标尾部省略与主机卡片墙同排对齐守卫。"""
+
+    def test_fleet_card_and_grab_chip_overflow_guards(self):
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        m_fc = re.search(r"^\.fc\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_fc)
+        self.assertIn("min-width: 0", m_fc.group(1))
+        self.assertIn("overflow: hidden", m_fc.group(1))
+        m_ft = re.search(r"^\.fc-ft\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_ft)
+        self.assertIn("min-width: 0", m_ft.group(1))
+        m_ft_b = re.search(r"^\.fc-ft \.badge, \.fc-ft \.chip, \.fc-ft \.heat\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_ft_b)
+        for prop in ("max-width: 100%", "overflow: hidden", "text-overflow: ellipsis"):
+            self.assertIn(prop, m_ft_b.group(1))
+        m_gc = re.search(r"^\.badge\.grab-chip\s*\{([^}]+)\}", css, re.M)
+        m_gt = re.search(r"^\.grab-chip-txt\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_gc)
+        self.assertIsNotNone(m_gt)
+        self.assertIn("max-width: 100%", m_gc.group(1))
+        self.assertIn("overflow: hidden", m_gc.group(1))
+        for prop in ("overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"):
+            self.assertIn(prop, m_gt.group(1))
+        # 全仓卡片容器长徽章防溢出清盘
+        for sel in (".hc-hd .badge, .hc-tags .badge, .hc-qtags .badge", ".grab-hd-l .badge, .grab-hd-l .chip",
+                    ".prc-hd .badge, .prc-hd .prc-sp", ".prow-badges .badge", ".pl-t .badge, .pl-t .chip", ".people-meta .badge"):
+            m = re.search(rf"^{re.escape(sel)}\s*\{{([^}}]+)\}}", css, re.M)
+            self.assertIsNotNone(m, sel)
+            self.assertIn("max-width: 100%", m.group(1), sel)
+            self.assertIn("text-overflow: ellipsis", m.group(1), sel)
+
+    def test_pg_hd_wrap_fc_ad_ltr_and_hwall_align_guards(self):
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        # 池分组标题 .pg-hd 与父容器自然折行、绝不右侧裁切
+        self.assertRegex(css, re.compile(r"^\.pg\s*\{[^}]*min-width:\s*0", re.M))
+        m_pghd = re.search(r"^\.pg-hd\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_pghd)
+        self.assertIn("flex-wrap: wrap", m_pghd.group(1))
+        self.assertIn("min-width: 0", m_pghd.group(1))
+        m_pgch = re.search(r"^\.pg-hd > b, \.pg-hd > \.sm\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_pgch)
+        for prop in ("min-width: 0", "max-width: 100%", "overflow-wrap: anywhere"):
+            self.assertIn(prop, m_pgch.group(1))
+        # .fc-ad 取消 direction: rtl 左省略，改为正常尾部省略
+        m_ad = re.search(r"^\.fc-ad\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_ad)
+        self.assertNotIn("direction: rtl", m_ad.group(1))
+        self.assertNotIn("direction: rtl", css)
+        self.assertIn("min-width: 0", m_ad.group(1))
+        # 主机卡片墙 .hwall 同排内容底部水平齐平（纯 CSS Flex）
+        m_hcmain = re.search(r"^\.hc-main\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_hcmain)
+        self.assertIn("flex: 1", m_hcmain.group(1))
+        self.assertIn("flex-direction: column", m_hcmain.group(1))
+        self.assertRegex(css, re.compile(r"^\.hwall \.hc-hd\s*\{[^}]*margin-bottom:\s*auto", re.M))
+
+
 if __name__ == "__main__":
     unittest.main()
