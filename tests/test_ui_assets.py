@@ -118,6 +118,12 @@ class PageAssetsTest(SmallTest):
             self.assertIn(ctype, hdrs["Content-Type"])
             self.assertGreater(len(req.wfile.read()), 64)
 
+    def test_tl_stuck_single_line_css_contract(self):
+        """#1160 总览时间线受阻提示条 .tl-stuck / .tl-stuck-txt 保持单行省略不撑爆高度。"""
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.tl-stuck\s*\{[^}]*overflow:\s*hidden")
+        self.assertRegex(css, r"\.tl-stuck-txt\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap")
+
 
 class PageVersionTest(MediumTest):
     def test_changed_sources_refresh_both_caches_and_header(self):

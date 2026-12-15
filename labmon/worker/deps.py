@@ -83,9 +83,58 @@ def dep_end(keys, t0, ends, dead=()):
     return max(xs)
 
 
-def dep_names(keys, project):
-    """依赖的文字：本项目的写任务名，别的项目写 项目/任务。"""
-    return "、".join(n if p == project else "%s/%s" % (p, n) for p, n, _ in keys)
+def dep_blocked(keys, ends, dead=(), dead_deps=(), horizon_end=None):
+    """从依赖键列表 keys（dep_keys 格式）中过滤出当前推演里真正卡住的前置依赖，返回 (failed, unknown, late)：
+    - failed：after=（anyok=False）且明确在 dead（已失败集）中的项；
+    - unknown：处于 dead_deps（传递死依赖），或未在 ends 中取得有限完成时间的项（缺失、无估时、未排上）；
+    - late：虽有有限完成时间但晚于 horizon_end（超出推演视界）的项；
+    已满足项（afterany= 且在 dead 中，或 ends 中已有不晚于 horizon_end 的有限完成时间）一律过滤。"""
+    ends = ends or {}
+    dead = dead or ()
+    dead_deps = dead_deps or ()
+    failed, unknown, late = [], [], []
+    seen_f, seen_u, seen_l = set(), set(), set()
+    for k in keys or ():
+        p, n, anyok = k[0], k[1], bool(k[2])
+        pair = (p, n)
+        if pair in dead:
+            if not anyok and pair not in seen_f:
+                seen_f.add(pair)
+                failed.append(k)
+            continue
+        if pair in dead_deps:
+            if pair not in seen_u:
+                seen_u.add(pair)
+                unknown.append(k)
+            continue
+        x = ends.get(pair)
+        if not _P._fin(x):
+            if pair not in seen_u:
+                seen_u.add(pair)
+                unknown.append(k)
+        elif horizon_end is not None and x > horizon_end:
+            if pair not in seen_l:
+                seen_l.add(pair)
+                late.append(k)
+    return failed, unknown, late
+
+
+def dep_names(keys, project, limit=3, allow=None):
+    """依赖的文字：本项目的写任务名，别的项目写 项目/任务（allow 不为 None 时，不在 allow 内的项目脱敏为「他项任务」并按原任务去重计数）；
+    超过 limit 项时收口为「前 limit 项 等 N 个前置任务」。"""
+    names, seen = [], set()
+    for p, n, _ in keys:
+        pair = (p, n)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        if allow is not None and p not in allow:
+            names.append("他项任务")
+        else:
+            names.append(n if p == project else "%s/%s" % (p, n))
+    if limit and len(names) > limit:
+        return "%s 等 %d 个前置任务" % ("、".join(names[:limit]), len(names))
+    return "、".join(names)
 
 
 def _intrinsic_cycle_nodes(nodes, hard_adj, gang_adj):
@@ -762,7 +811,8 @@ class DepsMixin:
         why = []
         if pend:
             e = dep_end(pend, now, self.ends, self.dead)
-            note = "；".join(x for x in (self.dep_note(k[:2], r["project"]) for k in pend) if x)
+            notes = [x for x in (self.dep_note(k[:2], r["project"]) for k in pend) if x]
+            note = ("；".join(notes[:3]) + " 等 %d 项" % len(notes)) if len(notes) > 3 else "；".join(notes)
             why.append("等 %s 跑完%s%s" % (dep_names(pend, r["project"]), "（预计 %s）" % _C.now_str(e)[5:16] if e else "", "；" + note if note else ""))
         if stale_k:
             max_age = max(stale_map.get(k[:2], 0.0) for k in stale_k)

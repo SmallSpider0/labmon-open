@@ -1766,7 +1766,7 @@ function tlStuckBarHtml(items) {
   if (!items.length) return "";
   const shown = items.slice(0, 2).map(x => `${esc(x.label)}（${esc(x.reason)}）`).join("；");
   const tail = items.length > 2 ? ` 等 ${items.length} 条` : "";
-  return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span>部分未来排队暂未排上：${shown}${tail}</span>`;
+  return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span class="tl-stuck-txt">部分未来排队暂未排上：${shown}${tail}</span>`;
 }
 // 总览时间线可见主机与「隐藏空闲卡」唯一判定（tasksCard「显示 ▾」与 drawTimeline 共用，按池筛选后保持完全一致）
 function tlVisibleState(hs, showHost) {

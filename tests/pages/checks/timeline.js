@@ -780,4 +780,25 @@ module.exports = function register(ctx) {
     has(pKey, 'fill="url(#hatchw)"', "项目页 #tlkey 被停下图例应含 #hatchw");
     has(pKey, 'stroke="var(--warn)"', "项目页 #tlkey 被停下图例应含琥珀描边");
   });
+  t("timeline", "#1160 总览时间线受阻提示条单行收紧与完整 data-tip 保留", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    const h0 = D0.hosts[0];
+    h0.status.plan.lanes.push(
+      {root: "/data/me/proj-a/long1", queue: "jobs/long1.txt", project: "proj-a", kind: "queue",
+       jobs: [], stuck: "agg_1 等的 fail_1、fail_2、fail_3 等 5 个前置任务 跑失败了", stuck_dep: "agg_1"},
+      {root: "/data/me/proj-a/long2", queue: "jobs/long2.txt", project: "proj-a", kind: "queue",
+       jobs: [], stuck: "agg_2 等的 unk_very_long_upstream_name 跑不成或不知道何时跑完", stuck_dep: "agg_2"},
+    );
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    const stuckEl = el(C, "tlstuck");
+    const stuckHtml = stuckEl.innerHTML;
+    const tipText = stuckEl.getAttribute("data-tip") || "";
+    has(stuckHtml, '<span class="tl-stuck-txt">', "受阻提示条应使用 .tl-stuck-txt 包裹单行省略文本");
+    has(stuckHtml, "等 4 条", "超过 2 条受阻时单行提示条应收口为前 2 条 + 等 N 条");
+    has(tipText, "缺少估时", "data-tip 应保留第 1 条完整受阻原因");
+    has(tipText, "agg_1 等的 fail_1、fail_2、fail_3 等 5 个前置任务 跑失败了", "data-tip 应保留失败依赖完整原因");
+    has(tipText, "agg_2 等的 unk_very_long_upstream_name 跑不成或不知道何时跑完", "data-tip 应保留第 3 条完整原因");
+    has(tipText, "等待依赖任务", "data-tip 应保留全部受阻条目而非截断为 2 条");
+  });
 };

@@ -380,11 +380,13 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         for j in ln.get("jobs") or []:
             if j.get("wait") and not j.get("run"):     # 只写还没满足的依赖（#587）
                 ok, done = (
-                    [(tuple(d[:2]) + (0,)) if (not scoped or d[0] in projs) else (ln.get("project"), "他项任务", 0)
-                     for d in j["wait"] if (len(d) > 2) == flag]
+                    [(d[0], d[1], 0) for d in j["wait"] if (len(d) > 2) == flag]
                     for flag in (False, True)
                 )
-                what = "、".join(x % _DP.dep_names(k, ln.get("project")) for x, k in (("%s 跑成功", ok), ("%s 跑完", done)) if k)
+                what = "、".join(
+                    x % _DP.dep_names(k, ln.get("project"), allow=projs if scoped else None)
+                    for x, k in (("%s 跑成功", ok), ("%s 跑完", done)) if k
+                )
                 lines.append("  依赖 %s 的 %s：等 %s，预计 %s 开始" % (ln.get("queue") or "单元", j["name"], what, _C.now_str(j["t0"])[5:16]))
     return "\n".join(lines) + "\n"
 
