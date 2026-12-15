@@ -3225,14 +3225,24 @@ function registerFleetGrab(ctx) {
     has(edHtml, 'data-ge="priority"', "编辑表单应含优先级输入框");
     has(edHtml, 'data-ge="max_wait_h"', "编辑表单应含守候时长输入框");
     has(edHtml, 'data-ge="infinite"', "编辑表单应含无限守候开关");
+    has(edHtml, 'data-geadv', "次级配置应收进可折叠 dfold 容器");
+    ok(!/<details[^>]*data-geadv[^>]*\bopen\b/.test(edHtml), "次级配置折叠区默认必须处于关闭状态");
+    has(edHtml, "更多设置（巡检 1–5 分 · 不强停在跑实验 · 命中次优后继续）", "次级配置折叠摘要必须清晰回显当前巡检与策略摘要");
     has(edHtml, 'data-ge="force_stop"', "跨池迁移任务编辑表单应展示强停开关");
     has(edHtml, 'data-ge="continue_upgrade"', "多档任务编辑表单应展示命中次优档继续守候更优档开关");
     has(edHtml, 'data-ge="min_min"', "编辑表单应含队列巡检间隔快捷输入");
     has(edHtml, "全队列共享单次查询，修改后立即生效", "轮询间隔快捷区应标明全队列共享说明");
-    // 修改草稿 + 15s/30s 轮询 grabApplyView 防反弹校验
-    run(A, 'grabAct("edit-tier-up", {idx: "1"}); grabInput({dataset: {ge: "priority"}, value: "12"}, "input"); grabInput({dataset: {ge: "force_stop"}, checked: true}, "change"); grabInput({dataset: {ge: "note"}, value: "草稿不丢"}, "input"); grabInput({dataset: {ge: "min_min"}, value: "2"}, "input"); grabInput({dataset: {ge: "max_min"}, value: "4"}, "input"); grabAct("edit-wait", {val: "72"});');
+    // 巡检区间校验出错自动展开折叠区，且 15s 轮询后仍保持展开态防反弹
+    run(A, 'GRAB.edit.advOpen = false; grabInput({dataset: {ge: "min_min"}, value: "10"}, "input"); render(false);');
+    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(el(A, "drwp").innerHTML), "巡检区间校验出错时次级配置折叠区须自动展开");
+    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "2"}, "input"); grabInput({dataset: {ge: "max_min"}, value: "4"}, "input");');
+    // 修改草稿 + 15s/30s 轮询 grabApplyView 防反弹校验（含 advOpen 展开态保持与摘要更新）
+    run(A, 'grabAct("edit-tier-up", {idx: "1"}); grabInput({dataset: {ge: "priority"}, value: "12"}, "input"); grabInput({dataset: {ge: "force_stop"}, checked: true}, "change"); grabInput({dataset: {ge: "note"}, value: "草稿不丢"}, "input"); grabAct("edit-wait", {val: "72"});');
     run(A, 'grabApplyView(JSON.parse(JSON.stringify(D.fleet.ops.grab_view))); render(false);');
-    ok(run(A, 'GRAB.edit?.id === "g_wait0" && GRAB.edit.priority === "12" && GRAB.edit.force_stop === true && GRAB.edit.note === "草稿不丢" && GRAB.edit.min_min === "2" && GRAB.edit.max_min === "4" && GRAB.edit.wait_h === "72" && GRAB.edit.targets[0].pool === "pool-backup"'), "轮询刷新 grabApplyView + render 不得覆盖或丢失正在编辑的草稿");
+    const edAfterPoll = el(A, "drwp").innerHTML;
+    ok(run(A, 'GRAB.edit?.id === "g_wait0" && GRAB.edit.advOpen === true && GRAB.edit.priority === "12" && GRAB.edit.force_stop === true && GRAB.edit.note === "草稿不丢" && GRAB.edit.min_min === "2" && GRAB.edit.max_min === "4" && GRAB.edit.wait_h === "72" && GRAB.edit.targets[0].pool === "pool-backup"'), "轮询刷新 grabApplyView + render 不得覆盖草稿或合上已展开的折叠区");
+    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(edAfterPoll), "15s 轮询重绘后已展开的次级折叠区必须保持展开");
+    has(edAfterPoll, "更多设置（巡检 2–4 分 · 允许强停 · 命中次优后继续 · 备注：草稿不丢）", "折叠摘要应动态回显最新修改后的配置");
     // 本地校验拦截非法 min_min > max_min
     run(A, 'grabInput({dataset: {ge: "min_min"}, value: "10"}, "input")');
     ok(run(A, 'grabEditValidate().includes("最短巡检间隔不能大于最长巡检间隔")'), "非法巡检区间须在提交前被实时校验拦截");

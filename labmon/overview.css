@@ -815,6 +815,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .grab-edit-wait-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .grab-edit-inf { margin: 0 0 4px; }
 .grab-edit-checks { display: flex; flex-direction: column; gap: 4px; }
+.grab-edit-adv { margin-top: 2px; }
+.grab-edit-adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .grab-edit-note { display: flex; flex-direction: column; gap: 4px; }
 .grab-edit-note input.fld-in { width: 100%; }
 .grab-edit-poll { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--line); }

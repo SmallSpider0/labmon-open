@@ -934,6 +934,7 @@ function grabInitEdit(t) {
     min_min: String(curSet.min_min),
     max_min: String(curSet.max_min),
     pollChanged: false,
+    advOpen: false,
     busy: false,
     stale: false,
     conflict: false,
@@ -954,10 +955,25 @@ function grabEditValidate(E = GRAB.edit) {
   return "";
 }
 
+function grabEditAdvSummary(E) {
+  const parts = [`巡检 ${E.min_min || "—"}–${E.max_min || "—"} 分`];
+  if (E.mode === "migrate") parts.push(E.force_stop ? "允许强停" : "不强停在跑实验");
+  if ((E.targets || []).length > 1) parts.push(E.continue_upgrade ? "命中次优后继续" : "命中即停");
+  const note = String(E.note || "").trim();
+  if (note) parts.push("备注：" + (note.length > 16 ? note.slice(0, 16) + "…" : note));
+  return `更多设置（${parts.join(" · ")}）`;
+}
+
 function grabSyncEditUi() {
   const E = GRAB.edit;
   if (!E) return;
   const err = grabEditValidate(E);
+  const pollErr = grabCheckPollRange(E.min_min, E.max_min).errs.length > 0;
+  if (pollErr) E.advOpen = true;
+  const fold = document.querySelector("details[data-geadv]");
+  if (fold && (E.advOpen || pollErr)) fold.open = true;
+  const sum = document.querySelector("[data-geadv-sum]");
+  if (sum) sum.textContent = grabEditAdvSummary(E);
   const hint = document.querySelector("[data-grab-edithint]");
   if (hint) { hint.textContent = err; hint.hidden = !err; }
   document.querySelector('[data-grab="edit-save"]')?.toggleAttribute("disabled", !!err || E.busy || !canOps());
@@ -1093,13 +1109,14 @@ function grabEditInput(el, evType) {
   if (k === "priority") { E.priority = el.value; return grabSyncEditUi(); }
   if (k === "max_wait_h") { E.wait_h = el.value; E.infinite = false; E.waitChanged = true; return grabSyncEditUi(); }
   if (k === "infinite") { E.infinite = !!el.checked; E.waitChanged = true; return render(false); }
-  if (k === "force_stop") { E.force_stop = !!el.checked; return grabSyncEditUi(); }
-  if (k === "continue_upgrade") { E.continue_upgrade = !!el.checked; return grabSyncEditUi(); }
-  if (k === "note") { E.note = el.value; return; }
+  if (k === "force_stop") { E.force_stop = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
+  if (k === "continue_upgrade") { E.continue_upgrade = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
+  if (k === "note") { E.note = el.value; E.advOpen = true; return grabSyncEditUi(); }
   if (k === "min_min" || k === "max_min") {
     E[k] = el.value;
     const cur = grabCurSettings();
     E.pollChanged = String(E.min_min).trim() !== String(cur.min_min) || String(E.max_min).trim() !== String(cur.max_min);
+    E.advOpen = true;
     return grabSyncEditUi();
   }
 }
@@ -1433,6 +1450,8 @@ function grabEditFormHtml(t) {
     `<button type="button" class="wq${!E.infinite && Number(E.wait_h) === h ? " on" : ""}" data-grab="edit-wait" data-val="${h}"${dis}>${lbl}</button>`
   ).join("") + `<button type="button" class="wq${E.infinite ? " on" : ""}" data-grab="edit-wait" data-val="inf"${dis}>无限</button>`;
   const err = grabEditValidate(E);
+  const pollErr = grabCheckPollRange(E.min_min, E.max_min).errs.length > 0;
+  const advOpen = !!(E.advOpen || pollErr);
   const conflictHtml = (E.conflict || E.stale)
     ? `<div class="rn-err" role="alert">检测到任务或队列巡检设置已在别处更新（当前草稿未覆盖最新版本号）。<button type="button" class="btn mini-btn" data-grab="edit-reload" style="margin-left:8px">重新载入最新配置</button></div>`
     : "";
@@ -1457,20 +1476,25 @@ function grabEditFormHtml(t) {
         <div class="wqs">${waitChips}</div>
       </div>
     </div>
-    <div class="grab-edit-checks">
-      ${E.mode === "migrate" ? `<label class="pop-ck"><input type="checkbox" id="ge-force" data-ge="force_stop"${E.force_stop ? " checked" : ""}${dis}> 允许强停在跑实验（已沟通 / 自用）</label>` : ""}
-      ${multiTier ? `<label class="pop-ck"><input type="checkbox" id="ge-upgrade" data-ge="continue_upgrade"${E.continue_upgrade ? " checked" : ""}${dis}> 命中次优档后继续守候更优档</label>` : ""}
-    </div>
-    <label class="sm grab-edit-note" for="ge-note">备注（可选）
-      <input id="ge-note" class="fld-in" type="text" maxlength="200" placeholder="例如：等 8 卡空闲再切、已和持有人确认" data-ge="note" value="${esc(E.note)}"${dis}>
-    </label>
-    <div class="grab-edit-poll">
-      <span class="sm"><b>队列巡检间隔</b></span>
-      <input id="ge-min" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最短巡检间隔（分钟）" data-ge="min_min" value="${esc(E.min_min)}"${dis}>
-      <span class="sm mut">–</span>
-      <input id="ge-max" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最长巡检间隔（分钟）" data-ge="max_min" value="${esc(E.max_min)}"${dis}>
-      <span class="sm mut">分钟 · 全队列共享单次查询，修改后立即生效</span>
-    </div>
+    <details class="dfold grab-adv grab-edit-adv" data-geadv${advOpen ? " open" : ""}>
+      <summary class="sm" data-geadv-sum>${esc(grabEditAdvSummary(E))}</summary>
+      <div class="grab-edit-adv-body">
+        <div class="grab-edit-checks">
+          ${E.mode === "migrate" ? `<label class="pop-ck"><input type="checkbox" id="ge-force" data-ge="force_stop"${E.force_stop ? " checked" : ""}${dis}> 允许强停在跑实验（已沟通 / 自用）</label>` : ""}
+          ${multiTier ? `<label class="pop-ck"><input type="checkbox" id="ge-upgrade" data-ge="continue_upgrade"${E.continue_upgrade ? " checked" : ""}${dis}> 命中次优档后继续守候更优档</label>` : ""}
+        </div>
+        <label class="sm grab-edit-note" for="ge-note">备注（可选）
+          <input id="ge-note" class="fld-in" type="text" maxlength="200" placeholder="例如：等 8 卡空闲再切、已和持有人确认" data-ge="note" value="${esc(E.note)}"${dis}>
+        </label>
+        <div class="grab-edit-poll">
+          <span class="sm"><b>队列巡检间隔</b></span>
+          <input id="ge-min" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最短巡检间隔（分钟）" data-ge="min_min" value="${esc(E.min_min)}"${dis}>
+          <span class="sm mut">–</span>
+          <input id="ge-max" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最长巡检间隔（分钟）" data-ge="max_min" value="${esc(E.max_min)}"${dis}>
+          <span class="sm mut">分钟 · 全队列共享单次查询，修改后立即生效</span>
+        </div>
+      </div>
+    </details>
     <div class="rn-err" data-grab-edithint role="status"${err ? "" : " hidden"}>${esc(err)}</div>
     ${E.err ? `<div class="rn-err" role="alert">${esc(E.err)}</div>` : ""}
     ${conflictHtml}

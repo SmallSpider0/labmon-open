@@ -417,6 +417,7 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
   if (e.target.matches?.("details[data-grabcfgfold]")) GRAB.cfgOpen = e.target.open;
   if (e.target.matches?.("details[data-gwadv]") && GWIZ) GWIZ.advOpen = e.target.open;
+  if (e.target.matches?.("details[data-geadv]") && GRAB.edit) GRAB.edit.advOpen = e.target.open;
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details[data-extshare]") && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
