@@ -1390,9 +1390,10 @@ def _norm_drive_sync(raw: object) -> dict | None:
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:lim]
-    ek = raw.get("err_kind")
-    if isinstance(ek, str) and ek.strip().lower() in DRIVE_SYNC_ERR_KINDS:
-        out["err_kind"] = ek.strip().lower()
+    for k in ("err_kind", "ckpt_err_kind"):
+        ek = raw.get(k)
+        if isinstance(ek, str) and ek.strip().lower() in DRIVE_SYNC_ERR_KINDS:
+            out[k] = ek.strip().lower()
     if isinstance(raw.get("final_ok"), bool):
         out["final_ok"] = raw["final_ok"]
     upd = _fnum(raw.get("updated_at"))

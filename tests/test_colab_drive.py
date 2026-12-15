@@ -935,6 +935,103 @@ class SeqlockAndManifestTest(SmallTest):
                 self.assertNotIn("labmon_drive_out_", k)
                 self.assertNotIn("._drive_out_stage_", k)
 
+    def test_r2_p1_push_out_preserves_ckpt_error_until_recovered_and_allows_out_retry(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_err_guard"
+        out_remote = "pool/users/alice/projects/p1/runs/r_err_guard"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck, work = root / "ck", root / "work"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "a.txt").write_text("out-ok", encoding="utf-8")
+            # 1) 旧断点成功提交
+            self._write_slot(ck / "s0", weight=b"OLD_W", log=b"l1\n", seq=2, token="tok-same")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote, "run_id": "inst-1"})
+            # 2) 同 token 新权重上传 500 失败 -> 写入 ckpt_err_kind="network"
+            self._write_slot(ck / "s0", weight=b"NEW_WEIGHT_V2", log=b"l2\n", seq=4, token="tok-same")
+            state.faults.append(lambda m, u, _h, _b: (500, b"{}", {}) if "/upload/drive/v3/files" in u else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote, "run_id": "inst-1"})
+            state.faults.clear()
+            # 3) 此时执行 push-out 严禁覆盖未恢复断点错误或置 final_ok=True，Agent 必须阻断释卡
+            r_out = CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(work), "ckpt_dir": str(ck), "run_id": "inst-1"})
+            self.assertFalse(r_out["final_ok"])
+            ag = LA.EphemeralAgent(
+                urls=["https://board.invalid"], project="p1", host_id="colab-t4-1", token="tok",
+                agent_token="lma_tok", instance_id="inst-1", worker_dir=td, ckpt_dir=str(ck), sync_wait=0.05,
+            )
+            ok1, err1 = ag._wait_drive_sync_converged()
+            self.assertFalse(ok1)
+            self.assertIn("network", err1)
+            # 4) 重跑 push-ckpt 恢复成功 -> 清除 ckpt_err_kind；push-out 先败后重试成功 -> Agent 放行
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote, "run_id": "inst-1"})
+            state.faults.append(lambda m, u, _h, _b: (503, b"{}", {}) if "/upload/drive/v3/files" in u else None)
+            with self.assertRaises(CDS.DriveSyncError):
+                CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(work), "ckpt_dir": str(ck), "run_id": "inst-1"})
+            state.faults.clear()
+            r_out2 = CDS.action_push_out(cli, {"dest_remote_spec": out_remote, "base_dir": str(work), "ckpt_dir": str(ck), "run_id": "inst-1"})
+            self.assertTrue(r_out2["final_ok"])
+            ok2, _ = ag._wait_drive_sync_converged()
+            self.assertTrue(ok2)
+
+    def test_r2_p2_1_push_out_filters_control_tmp_and_rejects_tmp_only(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) 目录混有 .tmp / .sync_state.json / .seq 与合法 ok.txt -> 仅上传 ok.txt 且 pull 恢复成功
+            w1 = root / "w1"
+            (w1 / "checkpoints").mkdir(parents=True)
+            (w1 / "ok.txt").write_text("good", encoding="utf-8")
+            (w1 / "result.tmp").write_text("temp", encoding="utf-8")
+            (w1 / "checkpoints" / CDS.SYNC_STATE_FILE).write_text("{}", encoding="utf-8")
+            (w1 / "checkpoints" / ".seq").write_text("2\n", encoding="utf-8")
+            out_r1 = "pool/users/alice/projects/p1/runs/filter_ok"
+            r1 = CDS.action_push_out(cli, {"dest_remote_spec": out_r1, "base_dir": str(w1), "out_dir": str(w1), "run_id": "i1"})
+            self.assertEqual(r1["files"], 1)
+            dl1 = root / "dl1"
+            CDS.action_pull(cli, {"remote_spec": out_r1, "dest_dir": str(dl1)})
+            self.assertEqual((dl1 / "output" / "ok.txt").read_text(encoding="utf-8"), "good")
+            self.assertFalse((dl1 / "output" / "result.tmp").exists())
+            # 2) 仅含控制/临时文件 -> 过滤后按空产物拒交
+            w2 = root / "w2"
+            (w2 / "output").mkdir(parents=True)
+            (w2 / "output" / "only.tmp").write_text("temp", encoding="utf-8")
+            with self.assertRaises(CDS.DriveSyncError) as ctx:
+                CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/tmp_only", "base_dir": str(w2), "run_id": "i2"})
+            self.assertEqual(ctx.exception.kind, "io")
+
+    def test_r2_p2_2_root_slot_purge_remote_reclaims_old_weight_and_consumes_marker(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        ck_remote = "pool/users/alice/projects/p1/ck_root_purge"
+        with tempfile.TemporaryDirectory() as td:
+            ck = Path(td) / "ck_root"
+            ck.mkdir()
+            (ck / "ckpt.pt").write_bytes(b"ROOT_OLD_WEIGHT")
+            (ck / "ckpt_log.jsonl").write_bytes(b"rl1\n")
+            (ck / ".seq").write_text("2\n", encoding="utf-8")
+            (ck / "ckpt_meta.json").write_text(json.dumps({"seq": 2, "ckpt_size": 15, "log_size": 4}), encoding="utf-8")
+            (ck / ".sync_token").write_text("rp-1\n", encoding="utf-8")
+            CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            dest_id = cli.resolve_path(CDS.strip_remote_prefix(ck_remote), use_cache=False)["id"]  # type: ignore[index]
+            m_id = state.children_named(dest_id, CDS.MANIFEST_NAME)[0]["id"]
+            old_w_id = json.loads(state.items[m_id]["data"].decode("utf-8"))["files"]["ckpt.pt"]["id"]
+            self.assertIn(old_w_id, state.items)
+            # 删根级权重并写根级 .purge_remote -> 再次推送必须物理删除旧权重、保护新清单文件并消耗标记
+            (ck / "ckpt.pt").unlink()
+            (ck / ".purge_remote").write_text("purge\n", encoding="utf-8")
+            (ck / ".sync_token").write_text("rp-2\n", encoding="utf-8")
+            r2 = CDS.action_push_ckpt(cli, {"ckpt_src_dir": str(ck), "ckpt_remote_spec": ck_remote})
+            self.assertEqual(r2["marker"], "CKPT_SYNC_OK")
+            self.assertEqual(r2["prune_errors"], [])
+            self.assertNotIn(old_w_id, state.items)
+            self.assertFalse((ck / ".purge_remote").exists())
+            new_m = json.loads(state.items[m_id]["data"].decode("utf-8"))
+            self.assertNotIn("ckpt.pt", new_m["files"])
+            self.assertIn(new_m["files"]["ckpt_log.jsonl"]["id"], state.items)
+
 
 class DriveAuthAndBudgetTest(SmallTest):
     """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""

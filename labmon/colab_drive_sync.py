@@ -331,13 +331,15 @@ def write_sync_state(
     final_ok: Optional[bool] = None,
     final_token: Optional[str] = None,
     final_gen: Optional[str] = None,
+    ckpt_err_kind: Optional[str] = None,
     prune_pending: Optional[bool] = None,
     clock: ClockFn = _utc_now,
 ) -> None:
     """原子更新 VM 本地同步状态文件（绝不写入任何令牌）。
 
     - 严禁未传 run_id 时继承旧实例的 run_id；
-    - 任何非最终交付成功（pull / push_ckpt / error）一律将 final_ok 置 False、final_token 与 final_gen 清空。
+    - 任何非最终交付成功（pull / push_ckpt / error）一律将 final_ok 置 False、final_token 与 final_gen 清空；
+    - ckpt_err_kind 记录未恢复的断点同步错误，仅在传 ckpt_err_kind=""（断点同步/恢复成功）时清除，push-out 不得抹除。
     """
     if state_path is None:
         return
@@ -350,12 +352,17 @@ def write_sync_state(
         except (OSError, ValueError):
             prev = {}
     eff_run_id = (run_id if run_id is not None else (os.environ.get(INSTANCE_ENV_KEY) or "")).strip()
+    if ckpt_err_kind is not None:
+        eff_ckpt_err = ckpt_err_kind.strip()
+    else:
+        eff_ckpt_err = str(prev.get("ckpt_err_kind") or "").strip()
     doc: Dict[str, Any] = {
         "stage": stage,
         "last_gen": last_gen or str(prev.get("last_gen") or ""),
         "committed_token": committed_token if committed_token is not None else str(prev.get("committed_token") or ""),
         "run_id": eff_run_id,
         "err_kind": err_kind,
+        "ckpt_err_kind": eff_ckpt_err,
         "final_ok": bool(final_ok) if final_ok is not None else False,
         "final_token": (final_token or "").strip() if final_ok is True else "",
         "final_gen": (final_gen or "").strip() if final_ok is True else "",
@@ -1434,7 +1441,12 @@ def _list_slot_files(d: Path) -> List[str]:
 
 
 def _is_explicitly_pruned_slot(d: Path) -> bool:
-    return (d / ".prune_ckpt").is_file() or (d / ".complete").is_file() or (d.parent / ".complete").is_file()
+    return (
+        (d / ".prune_ckpt").is_file()
+        or (d / ".purge_remote").is_file()
+        or (d / ".complete").is_file()
+        or (d.parent / ".complete").is_file()
+    )
 
 
 def _snapshot_ckpt_dir(
@@ -1558,11 +1570,11 @@ def _load_remote_manifest(
     return _load_manifest_by_name(client, ckpt_root_id, MANIFEST_NAME)
 
 
-def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str]:
-    """读取当前断点目录的 (last_gen, committed_token, observed_token) 快照。"""
+def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str, str]:
+    """读取当前断点目录的 (last_gen, committed_token, observed_token, ckpt_err_kind) 快照。"""
     if ckpt_dir is None:
-        return "", "", ""
-    last_gen, committed_tok, obs_tok = "", "", ""
+        return "", "", "", ""
+    last_gen, committed_tok, obs_tok, ckpt_err = "", "", "", ""
     sp = ckpt_dir / SYNC_STATE_FILE
     if sp.is_file():
         try:
@@ -1570,6 +1582,9 @@ def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str]:
             if isinstance(raw, dict):
                 last_gen = str(raw.get("last_gen") or "").strip()
                 committed_tok = str(raw.get("committed_token") or "").strip()[:128]
+                ckpt_err = str(raw.get("ckpt_err_kind") or "").strip()
+                if "ckpt_err_kind" not in raw and str(raw.get("stage") or "").strip() == "error":
+                    ckpt_err = str(raw.get("err_kind") or "error").strip()
         except (OSError, ValueError):
             pass
     tp = ckpt_dir / ".sync_token"
@@ -1578,7 +1593,7 @@ def _read_ckpt_snapshot(ckpt_dir: Optional[Path]) -> Tuple[str, str, str]:
             obs_tok = tp.read_text(encoding="utf-8", errors="ignore").strip()[:128]
         except OSError:
             pass
-    return last_gen, committed_tok, obs_tok
+    return last_gen, committed_tok, obs_tok, ckpt_err
 
 
 def _collect_pruned_slots(src: Path) -> List[str]:
@@ -1591,12 +1606,34 @@ def _collect_pruned_slots(src: Path) -> List[str]:
     return sorted(out)
 
 
+def _is_valid_manifest_rel(rel: Any, *, allow_seq: bool = True) -> bool:
+    """唯一清单相对路径合法性判定（push-ckpt / push-out / _validate_manifest_entry 共用）。"""
+    if not isinstance(rel, str) or not rel.strip():
+        return False
+    parts = rel.split("/")
+    if any(not p or p in (".", "..") for p in parts):
+        return False
+    base = parts[-1]
+    if _is_control_or_temp(base):
+        return False
+    if not allow_seq and base in (".seq", ".sync_token"):
+        return False
+    return True
+
+
+def _rel_matches_purge(rel: str, purge_scopes: Sequence[str]) -> bool:
+    """判断相对路径是否命中任意 .purge_remote 清理作用域（'.' 表示根槽位全树历史对象）。"""
+    for scope in purge_scopes:
+        if scope == "." or rel.startswith(scope):
+            return True
+    return False
+
+
 def _validate_manifest_entry(rel: Any, info: Any) -> Tuple[str, int, str]:
     """唯一清单条目严格校验（供恢复与幂等比对共用）：拒绝非法路径/控制或临时文件名及缺失 id/size/md5。"""
     if not isinstance(rel, str) or not rel.strip() or not isinstance(info, dict):
         raise DriveSyncError(f"清单条目结构非法：{rel!r}", kind="manifest")
-    parts = rel.split("/")
-    if any(not p or p in (".", "..") for p in parts) or _is_control_or_temp(parts[-1]):
+    if not _is_valid_manifest_rel(rel):
         raise DriveSyncError(f"清单包含非法控制或临时文件路径：{rel!r}", kind="manifest")
     fid = str(info.get("id") or "").strip()
     raw_sz = info.get("size")
@@ -1806,7 +1843,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                         restored_tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()[:128]
         write_sync_state(
             state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
-            err_kind="", clock=client.clock,
+            err_kind="", ckpt_err_kind="" if ckpt_remote_spec else None, clock=client.clock,
         )
         return {"marker": "SYNC_IN_OK", "token": restored_tok, "generation": restored_gen, "files": pulled_count}
     except DriveSyncError as exc:
@@ -1869,7 +1906,7 @@ def _build_ckpt_snapshot(
                 if not fp.is_file():
                     continue
                 rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
-                if rel_posix == ".sync_token":
+                if rel_posix == ".sync_token" or not _is_valid_manifest_rel(rel_posix):
                     continue
                 file_hashes[rel_posix] = compute_file_md5_and_size(fp)
         return max_seq, tok_after, file_hashes
@@ -1950,7 +1987,7 @@ def _find_generation_file_ids(
             else:
                 if iid in protected_ids:
                     continue
-                if rel in rel_files or any(rel.startswith(p) for p in rel_prefixes):
+                if rel in rel_files or _rel_matches_purge(rel, rel_prefixes):
                     found_ids.append(iid)
 
     for g_item in client.list_children_raw(gens_id):
@@ -2023,7 +2060,7 @@ def _reclaim_remote_objects(
             fid = str(rec["id"])
             if fid in protected_ids or fid in seen_ids:
                 continue
-            if rel in prune_rels or any(str(rel).startswith(p) for p in purge_prefixes):
+            if rel in prune_rels or _rel_matches_purge(str(rel), purge_prefixes):
                 seen_ids.add(fid)
                 target_ids.append(fid)
     for fid in _find_generation_file_ids(
@@ -2050,16 +2087,24 @@ def _reclaim_remote_objects(
                 raise
             errors.append(f"{rel_f}:{exc.kind}")
     for marker_p, pref in purge_markers:
-        rel_dir = pref.rstrip("/")
+        rel_dir = "" if pref == "." else pref.rstrip("/")
         try:
-            if rel_dir:
+            if pref == ".":
+                # 根槽位 .purge_remote：兼容清理旧直传根级游离文件（绝不删根目录、_manifest.json、.sync_token 与 generations/）
+                for child in client.list_children_raw(ckpt_root_id):
+                    cname = str(child.get("name") or "")
+                    cid = str(child.get("id") or "")
+                    if not cid or cid in protected_ids or cname in (MANIFEST_NAME, ".sync_token", GENERATIONS_DIR):
+                        continue
+                    client.delete_item(cid)
+            elif rel_dir:
                 client.delete_path(ckpt_segs + [s for s in rel_dir.split("/") if s])
             if not errors:
                 marker_p.unlink(missing_ok=True)
         except DriveSyncError as exc:
             if exc.kind == "auth":
                 raise
-            errors.append(f"{rel_dir}:{exc.kind}")
+            errors.append(f"{rel_dir or '.'}:{exc.kind}")
     return manifest_id, errors
 
 
@@ -2086,7 +2131,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         purge_markers: List[Tuple[Path, str]] = []
         for marker in sorted(src.rglob(".purge_remote")):
             rel = marker.parent.relative_to(src).as_posix()
-            purge_markers.append((marker, (rel + "/") if rel and rel != "." else ""))
+            purge_markers.append((marker, (rel + "/") if rel and rel != "." else "."))
 
         seq_val, sync_token, file_hashes = _build_ckpt_snapshot(
             src, snap, max_tries=max_tries, retry_delay=retry_delay, sleep=client.sleep,
@@ -2104,7 +2149,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             )
             write_sync_state(
                 state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-                run_id=run_id, err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
+                run_id=run_id, err_kind="", ckpt_err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
             )
             return {
                 "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
@@ -2178,17 +2223,17 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         )
         write_sync_state(
             state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-            run_id=run_id, err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
+            run_id=run_id, err_kind="", ckpt_err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
         )
         return {
             "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
             "idempotent": False, "prune_errors": prune_errs,
         }
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, ckpt_err_kind=exc.kind, clock=client.clock)
         raise
     except Exception as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", clock=client.clock)
+        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", ckpt_err_kind="other", clock=client.clock)
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
         shutil.rmtree(snap, ignore_errors=True)
@@ -2215,16 +2260,24 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     )
     # 临时暂存目录统一建在系统 /tmp 下（脱离 base_dir/out_dir 源树，防 --out-dir 指向 base_dir 或祖先时递归复制自身）
     stage = Path(tempfile.mkdtemp(prefix="labmon_drive_out_"))
-    # P0-1：上传前先固定当前断点快照 (last_gen, committed_token, observed_token)，防期间产生新断点时误把旧产物绑到新断点
-    snap_gen, snap_committed_tok, snap_obs_tok = _read_ckpt_snapshot(ckpt_dir)
-    write_sync_state(state_path, stage="pushing_out", run_id=run_id, final_ok=False, clock=client.clock)
+    # P0-1 & R2-P1：上传前固定当前断点快照（含未恢复的 ckpt_err_kind），防旧产物覆盖新断点或抹除未恢复的断点同步错误
+    snap_gen, snap_committed_tok, snap_obs_tok, snap_ckpt_err = _read_ckpt_snapshot(ckpt_dir)
+    write_sync_state(
+        state_path,
+        stage="error" if snap_ckpt_err else "pushing_out",
+        run_id=run_id,
+        err_kind=snap_ckpt_err,
+        ckpt_err_kind=snap_ckpt_err if snap_ckpt_err else None,
+        final_ok=False,
+        clock=client.clock,
+    )
     try:
         if explicit_out and not out_dir.is_dir():
             raise DriveSyncError(f"指定的输出产物目录不存在：{out_dir}", kind="io")
         if explicit_log and not log_file.is_file():
             raise DriveSyncError(f"指定的作业日志文件不存在：{log_file}", kind="io")
 
-        if log_file.is_file():
+        if log_file.is_file() and _is_valid_manifest_rel(log_file.name, allow_seq=False):
             shutil.copy2(log_file, stage / log_file.name)
         if out_dir.is_dir() and any(out_dir.iterdir()):
             def _copy_link(src_s: str, dst_s: str) -> str:
@@ -2232,18 +2285,27 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
                 return dst_s
 
             def _ignore_stage(_cur: str, names: List[str]) -> Set[str]:
-                return {n for n in names if n == stage.name or n.startswith("labmon_drive_out_")}
+                return {
+                    n for n in names
+                    if n == stage.name or n.startswith("labmon_drive_out_") or not _is_valid_manifest_rel(n, allow_seq=False)
+                }
 
             shutil.copytree(out_dir, stage / "output", copy_function=_copy_link, ignore=_ignore_stage, dirs_exist_ok=True)
 
         upload_pairs: List[Tuple[Path, str, str]] = []
         pair_to_rel: Dict[Tuple[str, str], Tuple[str, str, int]] = {}
-        staged_files = [
-            Path(root) / fn
-            for root, _dirs, files in os.walk(stage)
-            for fn in sorted(files)
-            if (Path(root) / fn).is_file()
-        ]
+        staged_files: List[Tuple[Path, str]] = []
+        for root, _dirs, files in os.walk(stage):
+            root_p = Path(root)
+            rel_dir = root_p.relative_to(stage).as_posix()
+            for fn in sorted(files):
+                fp = root_p / fn
+                if not fp.is_file():
+                    continue
+                rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
+                if not _is_valid_manifest_rel(rel_posix, allow_seq=False):
+                    continue
+                staged_files.append((fp, rel_posix))
         if not staged_files and not allow_empty:
             raise DriveSyncError("未发现任何可交付的产物或日志文件，拒绝提交空清单", kind="io")
 
@@ -2257,9 +2319,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
 
         out_hashes: Dict[str, Tuple[str, int]] = {}
         staged_by_rel: Dict[str, Path] = {}
-        for fp in staged_files:
-            rel_dir = fp.parent.relative_to(stage).as_posix()
-            rel_posix = fp.name if rel_dir in ("", ".") else f"{rel_dir}/{fp.name}"
+        for fp, rel_posix in staged_files:
             out_hashes[rel_posix] = compute_file_md5_and_size(fp)
             staged_by_rel[rel_posix] = fp
 
@@ -2301,17 +2361,24 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             existing_id=prev_om_id,
         )
-        # P0-1：提交前复核断点状态与 .sync_token 未在 push-out 期间变更，否则拒绝将旧产物标记为 final_ok=True
-        now_gen, now_committed_tok, now_obs_tok = _read_ckpt_snapshot(ckpt_dir)
+        # P0-1 & R2-P1：提交前复核断点未变更且不存在未恢复的断点错误，否则严禁清错或置 final_ok=True
+        now_gen, now_committed_tok, now_obs_tok, now_ckpt_err = _read_ckpt_snapshot(ckpt_dir)
+        pending_ckpt_err = now_ckpt_err or snap_ckpt_err
         ckpt_unchanged = (
             now_gen == snap_gen
             and now_committed_tok == snap_committed_tok
             and now_obs_tok == snap_obs_tok
         )
-        if ckpt_unchanged:
+        can_finalize = ckpt_unchanged and not pending_ckpt_err
+        if can_finalize:
             write_sync_state(
                 state_path, stage="ok", run_id=run_id, err_kind="",
                 final_ok=True, final_token=snap_obs_tok, final_gen=snap_gen, clock=client.clock,
+            )
+        elif pending_ckpt_err:
+            write_sync_state(
+                state_path, stage="error", run_id=run_id, err_kind=pending_ckpt_err,
+                ckpt_err_kind=pending_ckpt_err, final_ok=False, final_token="", final_gen="", clock=client.clock,
             )
         else:
             write_sync_state(
@@ -2323,7 +2390,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             "files": len(files_meta),
             "generation": out_gen_id,
             "run_id": run_id or "",
-            "final_ok": ckpt_unchanged,
+            "final_ok": can_finalize,
         }
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, final_ok=False, clock=client.clock)
