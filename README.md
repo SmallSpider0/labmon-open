@@ -162,6 +162,8 @@ labmon/fleetops.py      平台操作：核对、续租（自用主机与组内�
 labmon/fleetgrab.py     目标池自动抢卡：任务持久化状态机（grab.json）、准入校验、主备切换暂停、在途预留与冲突判定
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、跨池模板装配、端口；自用主机当成组内的一台 mine
 labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、只读退避、错误分类与系统代理
+labmon/colab_drive.py   本机 Google Drive 短寿命 OAuth 刷新、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
+labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
 labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：用 colab upload 传一次性环境文件，经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）

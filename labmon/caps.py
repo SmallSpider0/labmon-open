@@ -199,6 +199,7 @@ class HostEntry(HostDisplayFields, total=False):
     home: str
     down_at: float | None
     lost_jobs: list
+    drive_sync: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
