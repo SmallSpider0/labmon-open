@@ -669,9 +669,9 @@ class _RenewRound:
             ready, stage = False, "deadline"
         elif r.get("mode") == "deadline" and auto_en and dl and t < dl and (not self.logged_in or gentle_failed):
             why = (
-                "主机空闲，本期温和自动续租已失败熔断，保持软截止控流（可手动续租或待硬排空）"
+                "主机空闲，本期温和自动续租已失败并暂停，保持到期前拦新（可手动续租或待排空）"
                 if gentle_failed else (
-                    "主机空闲，平台自动续登已熔断，请在看板排查后点「重新连接」"
+                    "主机空闲，平台自动续登已暂停，请在看板排查后点「重新连接」"
                     if self.sess.get("tripped") else "主机空闲，平台登录态失效，请等待自动续登或在看板点「重新连接」"
                 )
             )

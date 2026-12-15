@@ -587,7 +587,7 @@ class AutoRenewTest(MediumTest):
 
         # 温和段已熔断优先于现场状态
         FO._finish_auto_try("a", round(now + 10 * 3600), "gentle", ok=False, err="平台拒绝", t=now)
-        self.assertIn("温和段已熔断", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"]["a"])
+        self.assertIn("温和续租已暂停", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"]["a"])
 
         # 标为「本期不续」后不再出现在 blocked 中
         FO.set_skip_renew("a", True, cfg=cfg, hosts=[], account="boss", t=now)

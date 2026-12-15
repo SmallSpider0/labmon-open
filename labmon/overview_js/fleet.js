@@ -258,7 +258,7 @@ function fUtil(x) {
   if (b) return utilText(b);
   return utilText(a.util == null ? null : a.state === "keepalive" ? {now: 0, ka: a.util, how: FLEET_HOW} : {now: a.util_real ?? a.util, how: FLEET_HOW});
 }
-const FLEET_HOW = "探针此刻的样本：5 秒内每 0.5 秒采一次取平均；只有保活时按 0 算";
+const FLEET_HOW = "实时采集的样本：5 秒内每 0.5 秒采一次取平均；只有保活时按 0 算";
 // 组内页单卡是否仅有保活（#889）：支持多卡混合态（1 忙 3 保活），优先读逐卡 busy.ka 或探针逐卡 ka，缺省才回退整机 state
 const fCardIsKa = (g, st) => g?.busy ? g.busy.ka != null : (g?.ka != null ? !!g.ka : st === "keepalive");
 // 组内页一张卡的利用率（小方块、抽屉悬停）：自用主机取 worker 的平均值，组内服务器取探针此刻的样本（逐卡判定保活）
@@ -938,9 +938,9 @@ function hostDrawer(id) {
 
   // 2. 底层细节统一折进「细节」折叠（接入方式、平台、机主、防卡顿上限、实例号与速率余额）
   const detailKv = [];
-  const linkLabel = c.link === "agent" ? "出站 HTTPS Agent（免开入站 SSH）"
-    : c.link === "push" ? "推模式心跳"
-    : `入站 SSH${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`;
+  const linkLabel = c.link === "agent" ? "客户端直连（免开 SSH 端口）"
+    : c.link === "push" ? "主动上报"
+    : `SSH 连接${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`;
   detailKv.push(["接入方式", linkLabel]);
   const platLabel = c.platform_ops === "scm" ? "SCM 平台" : c.platform_ops === "remind" ? "外租平台（仅提醒）" : isEph ? "临时云实例" : "自有机器";
   detailKv.push(["平台类型", platLabel]);
@@ -955,7 +955,7 @@ function hostDrawer(id) {
     const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
     const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab} : null);
     const balTxt = M?.colab?.balance != null ? `剩余 <b>${M.colab.balance} CU</b>` : "";
-    detailKv.push(["运行与心跳", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 心跳 ${tsNear(h.status.t)}` : ""}`]);
+    detailKv.push(["运行与通信", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 最近通信 ${tsNear(h.status.t)}` : ""}`]);
     if (rt || balTxt) detailKv.push(["消耗与余额", [rt, balTxt].filter(Boolean).join(" · ")]);
   } else if (info.started) {
     detailKv.push(["运行时间", `已运行 ${dur(now - info.started)} <span class="sm mut">（${ts(info.started)} 启动）</span>`]);
@@ -1185,7 +1185,7 @@ function hostsCustomTab() {
   const customAl = list.flatMap(h => forUser(alertsOf(h)));
   let s = list.length ? summaryStrip([
     {k: "独立主机", v: `${upN} / ${list.length} 台在线`, warn: upN < list.length},
-    {k: "接入 / 归属", v: `Agent ${agentN} · SSH ${sshN}`, tip: `个人机 ${personalN} · 公共机 ${publicN}（个人电脑推荐出站 Agent）`},
+    {k: "接入 / 归属", v: `客户端直连 ${agentN} · SSH ${sshN}`, tip: `个人机 ${personalN} · 公共机 ${publicN}（个人电脑推荐客户端直连）`},
     {k: "运行 / 等待", v: `${runN} / ${waitN}`},
     diskItem,
   ]) : "";
@@ -1195,7 +1195,7 @@ function hostsCustomTab() {
     ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: STANDALONE_META.byId[h.id] || null})).join("")}</div>`
     : hostsEmptyState(
       "尚未接入独立主机",
-      "支持接入个人电脑（推荐主动连 Agent，免开入站 SSH）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",
+      "支持接入个人电脑（推荐客户端直连，无需开放 SSH 端口）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",
       canAddHost() ? [`<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>`] : []
     );
   s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}</div>${wall}</div>`;

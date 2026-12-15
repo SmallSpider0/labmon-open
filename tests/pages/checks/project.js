@@ -760,13 +760,13 @@ function registerProjectStorageAndPools(ctx) {
   });
   t("sparse", "项目缺省快照：探针失败、已归还、缺清单、没有任务、暂时没实验", () => {
     const Q = pjCtx(PJS, {colors: {}, events: {}, occ: {}}); const h = app(Q); clean(h, "项目页");
-    has(h, "已归还"); has(h, run(Q, "NO_WORK")); has(h, "探针超时"); has(h, "没跑完");
+    has(h, "已归还"); has(h, run(Q, "NO_WORK")); has(h, "采集超时"); has(h, "没跑完");
     has(h, `<div class="v">—</div>`, "全部完成没有预计");
     const Q2 = pjCtx(PJS, {}); clean(app(Q2), "events 为空对象");
   });
   t("sparse", "车道都收起了（#117：清单都跑完一天以上，快照里一条车道、一个任务也没有，主机还在）：照常画、标暂时没实验", () => {
     const Q = pjCtx({...PJS, lanes: [], jobs: [], alerts: []}, {colors: {}, events: {}, occ: {}}); const h = app(Q); clean(h, "项目页");
-    has(h, run(Q, "NO_WORK")); has(h, "探针超时", "主机照列");
+    has(h, run(Q, "NO_WORK")); has(h, "采集超时", "主机照列");
     run(Q, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()'); clean(app(Q), "任务明细筛全部");
   });
   t("project", "项目页的算力池（#24、#671）：池里没有这个项目的共享清单时顶栏不列它，不画进时间线，资源小图不画它", () => {
@@ -2214,7 +2214,7 @@ function registerProjectBottleneck920(ctx) {
     const mod = el(P, "kpi-modal-bd").innerHTML;
     clean(mod, "全部完成弹窗");
     has(mod, "主要影响因素", "弹窗应有主要影响因素小节");
-    has(mod, "未知时长占位", "弹窗应展示短标签");
+    has(mod, "未知时长在跑", "弹窗应展示短标签");
     has(mod, "临期主机退场", "弹窗应展示临期退场短标签");
     has(mod, "内存受限", "弹窗应展示资源受限短标签");
     run(P, "closeKpi()");

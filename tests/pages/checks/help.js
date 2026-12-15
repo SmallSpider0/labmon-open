@@ -119,7 +119,7 @@ module.exports = function register(ctx) {
       globalThis.__offBody = body;
       helpDeepOnToggle(det);
     })()`);
-    has(run(off, "__offBody.innerHTML"), "离线快照模式无法按需拉取图文指南", "离线快照展开应显示清晰降级提示");
+    has(run(off, "__offBody.innerHTML"), "离线静态页面无法按需拉取图文指南", "离线页面展开应显示清晰提示");
 
     // 逐个渲染所有章节确认零报错、零外链
     const secs = run(C, "HELP_SECTIONS");

@@ -71,9 +71,9 @@ def host_down_why(caps: HostCaps, *, lease_expired: bool = False, platform_up: b
     if caps.platform_ops == "scm" and platform_up is True:
         return "平台正常但这台失联，作业可能已停，去平台核对重开"
     if caps.link == "agent":
-        return "Agent 心跳超时，查目标机网络和 labmon-agent"
+        return "客户端失联超时，查目标机网络和 labmon-agent"
     if caps.link == "push":
-        return "心跳超时，实例可能已失联或被回收"
+        return "失联超时，实例可能已失联或被回收"
     return "SSH 连不上，查网络、主机状态或 SSH 限流"
 
 

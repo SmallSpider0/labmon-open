@@ -1132,7 +1132,7 @@ def edit_task(
         task = _find_task(st, tid, body.get("rev"), require_rev=True)
         status = str(task.get("status") or "")
         if status not in EDITABLE_STATUSES:
-            raise GrabError(f"任务 {task['id']} 当前处于 {status} 状态，仅允许编辑守候中、已暂停或已熔断的任务", code=409)
+            raise GrabError(f"任务 {task['id']} 当前处于 {status} 状态，仅允许编辑守候中、已暂停或出错暂停的任务", code=409)
         att = task.get("attempt")
         if isinstance(att, dict) and att.get("submit_sent") and not att.get("refused"):
             raise GrabError(f"任务 {task['id']} 存在已发出提交记录，禁止编辑，请先执行核对", code=409)
@@ -1718,12 +1718,12 @@ def record_task_error(
         if cnt >= MAX_ERR_STREAK:
             task["status"] = "tripped"
             task["next_retry_at"] = None
-            task["last_note"] = f"连续 {cnt} 次非满卡错误，已自动熔断暂停：{err}"
+            task["last_note"] = f"连续 {cnt} 次非满卡错误，已自动暂停：{err}"
             return (not was_tripped), cnt, copy.deepcopy(task)
         delay = RETRY_BACKOFF_S[min(max(cnt - 1, 0), len(RETRY_BACKOFF_S) - 1)]
         task["status"] = "waiting"
         task["next_retry_at"] = ts + delay
-        task["last_note"] = f"提交前遇错（第 {cnt}/{MAX_ERR_STREAK} 次），退避后重试：{err}"
+        task["last_note"] = f"提交前遇错（第 {cnt}/{MAX_ERR_STREAK} 次），稍后自动重试：{err}"
         return False, cnt, copy.deepcopy(task)
 
     return edit_state(_mutate)

@@ -213,7 +213,7 @@ class AutoReloginTest(MediumTest):
                 self.assertEqual(self._login_calls(mark2), [])
                 m1 = FO.session_notices(cfg, hosts=[], t=now + 60)
                 self.assertEqual(len(m1), 1)
-                self.assertIn("已熔断", m1[0])
+                self.assertIn("已暂停", m1[0])
                 self.assertNotIn("q7Wz", m1[0])
                 self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 600), [])
 
@@ -480,7 +480,7 @@ class AutoReloginTest(MediumTest):
         self.assertEqual(self._login_calls(mark), [])
         msgs = FO.session_notices(cfg, hosts=[], t=now + 310)
         self.assertEqual(len(msgs), 1)
-        self.assertIn("已熔断", msgs[0])
+        self.assertIn("已暂停", msgs[0])
         self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 900), [])
 
     def test_start_on_demand_login_waits_for_start_release_no_self_lock(self):
@@ -825,7 +825,7 @@ class ReloginBackoffTest(MediumTest):
         self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 50000, client_factory=fac), {"action": "skip", "reason": "tripped"})
         msgs = FO.session_notices(cfg, hosts=[], t=now + 25210)
         self.assertEqual(len(msgs), 1)
-        self.assertIn("已熔断", msgs[0])
+        self.assertIn("已暂停", msgs[0])
 
     def test_backoff_second_retry_succeeds_and_clears_state(self):
         now = 1_800_000_000.0

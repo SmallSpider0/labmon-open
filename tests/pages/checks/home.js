@@ -57,7 +57,7 @@ module.exports = function register(ctx) {
     has(run(O, `SPKG["h:srv-a"].at(${NOW})`), "近 10 分钟利用率 0%");                                // 曲线悬停按 series 卡的第 4 项
     const m = run(O, "fUtil(D.fleet.mine[0])"); ok(m.span === "近 10 分钟" && m.big === "44%", "自用主机该取 worker 的近 10 分钟平均：" + JSON.stringify(m));
     const ka = run(O, "fUtil(D.fleet.servers.find(x => x.id === 'srv-d'))");
-    ok(ka.big === "0%" && ka.span === "此刻" && ka.sub.includes("只有保活（顶到 82%）") && ka.tip.includes("探针此刻的样本"), "组内服务器只有保活：" + JSON.stringify(ka));
+    ok(ka.big === "0%" && ka.span === "此刻" && ka.sub.includes("只有保活（顶到 82%）") && ka.tip.includes("实时采集的样本"), "组内服务器只有保活：" + JSON.stringify(ka));
     has(run(O, "fleetGpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 0%（近 10 分钟）· 显存");
   });
   t("overview", "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接", () => {
@@ -2126,7 +2126,7 @@ module.exports = function register(ctx) {
     has(homeTrunc, "/ 3001<small> 等</small>", "总览 KPI 应显示截断前池排队总数 3000 + 池外本地任务 1 = 3001（不得误显 13）");
     has(drw(CT, "#/kpi/work"), "明细显示前 13 条", "总览运行/排队抽屉应提示明细截断");
     has(homeTrunc, "等待 3001（仅显示前 13）", "总览 tasksCard 标题应显示截断前总数与明细条数");
-    has(homeTrunc, "共 3000 条排队，快照仅保留前 12 条明细（另有 2988 条未载入）", "总览等待表底部应展示池截断提示行");
+    has(homeTrunc, "共 3000 条排队，当前列表仅显示前 12 条明细（另有 2988 条未载入）", "总览等待表底部应展示池截断提示行");
     const STU = clone(SU);
     STU.pool.pools[0].queue.items_total = 3000;
     STU.pool.pools[0].queue.items_truncated = true;

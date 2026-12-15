@@ -659,7 +659,7 @@ def hostcheck() -> dict:
 def records() -> list[dict]:
     """给 /records.json 的记录（页面经 RECS 与 LOG 取）：平台操作一次（开始、登录、连接、完成合成一事）、同类同机几条合并（×N）、带项目的、带细节的。"""
     r = lambda t, kind, msg, **kw: {"t": t, "kind": kind, "msg": msg, **kw}  # noqa: E731
-    rows = [r(NOW - 60, "collect", "采集出错：探针超时", host="srv-a"),
+    rows = [r(NOW - 60, "collect", "采集出错：连接超时", host="srv-a"),
             r(NOW - 5 * 60, "done", "完成 alpha_train_s0（28 分钟）", host="srv-a", project="proj-a"),
             r(NOW - 6 * 60, "start", "开始 alpha_train_s1（GPU 0）", host="srv-a", project="proj-a"),
             r(NOW - 7 * 60, "start", "开始 beta_eval_s7", host="srv-b", project="proj-b"),
@@ -1147,7 +1147,7 @@ def project_events_evil() -> dict:
 def project_sparse() -> dict:
     """探针失败、没有上次数据的主机，已归还的主机，缺清单的车道（raw 为空），没有任务、没有计划项、没有本机、暂时没实验。"""
     return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "generated": NOW, "refresh": 60, "interval": 120,
-            "hosts": [_with_caps({"id": "srv-c", "label": "srv-c", "ok": False, "error": "探针超时", "borrow": None, "stale": False, "last_ok": None}),
+            "hosts": [_with_caps({"id": "srv-c", "label": "srv-c", "ok": False, "error": "采集超时", "borrow": None, "stale": False, "last_ok": None}),
                       _with_caps({"id": "srv-r", "label": "srv-r", "ok": False, "returned": NOW - 6 * 86400, "error": "已归还"})],
             "lanes": [{"id": "auto:q9/q9", "label": "车道 1", "host": "srv-c", "type": "gpu_queue", "stale": True, "root": "/data/me/proj-a/q9", "queue": "jobs/q9.txt",
                        "missing": True, "alive": False, "total": 0, "done": 0, "unfinished": 0},
@@ -1476,7 +1476,7 @@ def overview_ephemeral() -> dict:
     d["ephemeral_ended"] = [_with_caps(e) for e in [
         {"id": "colab-l4-down", "label": "Colab L4 离线", "project": "proj-a", "ephemeral": True, "spec": "L4 高内存", "accel": "L4",
          "instance_id": "inst-l4-down", "started_at": NOW - 3 * 3600, "down_at": NOW - 780,
-         "released": False, "release_reason": None, "error": "心跳超时（临时主机可能已失联或被回收）",
+         "released": False, "release_reason": None, "error": "失联超时（临时主机可能已失联或被回收）",
          "lost_jobs": [{"id": "colab_lost_1", "artifact_dir": art_lost}], "cu_rate": 4.82,
          "done": [{"min": 22.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-down", "queue": "ephemeral", "project": "proj-a", "name": "colab_lost_1",
                    "rc": "-1", "gpus": ["ephemeral-colab-l4-down-gpu-0"], "link": "proj-a", "t0": int(NOW - 2100), "t1": int(NOW - 780),
@@ -1558,7 +1558,7 @@ def project_ephemeral() -> dict:
          "checks": []},
         {"id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "instance_id": "inst-l4-down", "accel": "L4",
          "released": False, "release_reason": None,
-         "ok": False, "error": "心跳超时（临时主机可能已失联或被回收）", "borrow": None, "stale": False, "last_ok": NOW - 780,
+         "ok": False, "error": "失联超时（临时主机可能已失联或被回收）", "borrow": None, "stale": False, "last_ok": NOW - 780,
          "gpus": [], "gpu_procs": [], "cgroup": {}, "cpu": None, "cpu_pct": None, "loadavg": None,
          "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 9.8, "used_pct": 34.7, "min_gb": 1.0}],
          "checks": []},
@@ -1620,8 +1620,8 @@ def project_ephemeral() -> dict:
                         "eta_ts": NOW + 4200, "ratios": []})
     d["alerts"].extend([
         {"key": "host_down:colab-l4-down:inst-l4-down", "to": "both",
-         "msg": f"临时主机 Colab L4 离线（colab-l4-down）心跳超时离线，中断任务：colab_lost_1；可在新实例挂载云盘后从 {art_lost} 续跑",
-         "page": "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线，中断任务：colab_lost_1"},
+         "msg": f"临时主机 Colab L4 离线（colab-l4-down）失联超时离线，中断任务：colab_lost_1；可在新实例挂载云盘后从 {art_lost} 续跑",
+         "page": "临时主机 Colab L4 离线（colab-l4-down）失联超时离线，中断任务：colab_lost_1"},
         {"key": "ephemeral_dup:proj-a:colab_s1", "to": "agent",
          "msg": "任务 colab_s1 正在多台临时主机同时运行（Colab T4 #1、Colab T4 低余量），可能互写覆盖共享云盘产物"},
         {"key": "disk_low:colab-t4-02:/content/drive/MyDrive", "to": "agent",
@@ -2593,7 +2593,7 @@ def overview_grab() -> dict:
             "target_pool": "pool-private", "target_spec": None, "gpus": 2,
             "force_ack": False, "force_ack_by": None, "force_ack_at": None,
             "created_at": NOW - 6 * H, "created_by": "boss", "updated_at": NOW - 900, "expires_at": NOW + 36 * H,
-            "err_count": 3, "next_retry_at": None, "last_note": "连续 3 次非满卡错误，已自动熔断暂停",
+            "err_count": 3, "next_retry_at": None, "last_note": "连续 3 次非满卡错误，已自动暂停",
             "last_err": "目标池 pool-private 缺少必需挂载卷 /nfs/lab",
             "attempt": None, "actions": ["edit", "resume", "cancel"], "resolve_options": [],
         },
@@ -2607,7 +2607,7 @@ def overview_grab() -> dict:
             "force_ack": False, "force_ack_by": None, "force_ack_at": None,
             "created_at": NOW - 4 * H, "created_by": "boss", "updated_at": NOW - 300, "expires_at": NOW + 44 * H,
             "err_count": 1, "next_retry_at": None, "last_note": "只读核对：平台完整核对未发现新作业，可选择重置守候或关闭",
-            "last_err": "提交响应超时（结果未知），已硬熔断防重提",
+            "last_err": "提交响应超时（结果未知），已自动停用防重提",
             "attempt": {"id": "a_r3", "submit_sent": True, "reconcile_at": NOW - 180, "reconcile_new_state": "absent", "reconcile_no_new_job": True},
             "actions": ["reconcile", "resolve"],
             "resolve_options": [

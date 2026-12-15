@@ -263,7 +263,7 @@ html { scroll-behavior: smooth; }
       <a href="#docs">规则文档</a>
     </div>
     <div class="sub"><span>算法与机制图解：</span>
-      <a href="#a-place">准入</a><a href="#a-cpu">保底核与 CPU 视图</a><a href="#a-order">放行顺序</a><a href="#a-sim">推演</a><a href="#a-dep">依赖与占位</a><a href="#a-gang">成组起跑</a><a href="#a-par">并行清单</a><a href="#a-est">估计与时长</a><a href="#a-eta">按进度估结束</a><a href="#a-io">CPU 与读写</a><a href="#a-borrow">借用</a><a href="#a-pull">拉取与外援</a><a href="#a-pool">共有算力池</a><a href="#a-member">普通用户与组员机</a><a href="#a-ext">外部机与本地盘</a><a href="#a-ephemeral">Colab 临时主机</a><a href="#a-ka">保活</a><a href="#a-renew">续租</a><a href="#a-grab">自动抢卡</a><a href="#a-down">掉线判定</a>
+      <a href="#a-place">准入</a><a href="#a-cpu">保底核与 CPU 视图</a><a href="#a-order">放行顺序</a><a href="#a-sim">推演</a><a href="#a-dep">依赖与暂停</a><a href="#a-gang">成组起跑</a><a href="#a-par">并行清单</a><a href="#a-est">估计与时长</a><a href="#a-eta">按进度估结束</a><a href="#a-io">CPU 与读写</a><a href="#a-borrow">借用</a><a href="#a-pull">拉取与外援</a><a href="#a-pool">共有算力池</a><a href="#a-member">普通用户与组员机</a><a href="#a-ext">外部机与本地盘</a><a href="#a-ephemeral">Colab 临时主机</a><a href="#a-ka">保活</a><a href="#a-renew">续租</a><a href="#a-grab">自动抢卡</a><a href="#a-down">掉线判定</a>
     </div>
   </nav>
 </header>
@@ -306,7 +306,7 @@ html { scroll-behavior: smooth; }
   </figure>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心纯彩块为已完成，青色块为运行中，红竖线为现在时刻，淡色实线块为单机排队，淡色虚线块为共享清单池预计，灰斜纹为占位或他人占用，反向红斜纹加红框与叉号为失败，琥珀斜纹加虚线框与停号为被终止或停下重排，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心纯彩块为已完成，青色块为运行中，红竖线为现在时刻，淡色实线块为单机排队，淡色虚线块为共享清单池预计，灰斜纹为暂停等待或他人占用，反向红斜纹加红框与叉号为失败，琥珀斜纹加虚线框与停号为被终止或停下重排，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
         <defs>
           <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="6" height="6" fill="var(--muted)" fill-opacity=".14"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2" stroke-opacity=".55"/>
@@ -334,7 +334,7 @@ html { scroll-behavior: smooth; }
         <text x="296" y="56">池预计</text>
 
         <rect fill="url(#qhat)" stroke="var(--muted)" stroke-width="1" x="356" y="38" width="88" height="28" rx="4"/>
-        <text x="370" y="56">占位/他人</text>
+        <text x="370" y="56">暂停/他人</text>
 
         <rect x="452" y="38" width="84" height="28" rx="4" fill="var(--bad)" fill-opacity=".14"/>
         <rect x="452" y="38" width="84" height="28" rx="4" fill="url(#qhat-bad)"/>
@@ -358,11 +358,11 @@ html { scroll-behavior: smooth; }
 
         <text class="s" x="20" y="102">实心已跑 · 青色在跑</text>
         <text class="s" x="222" y="102">淡色排队 · 虚线池预计</text>
-        <text class="s" x="356" y="102">灰斜纹 = 占位/他人</text>
+        <text class="s" x="356" y="102">灰斜纹 = 暂停/他人</text>
         <text class="s" x="452" y="102">红/琥珀斜纹 = 失败/停下</text>
       </svg>
     </div>
-    <figcaption>看板总览与项目页的时间线都用这套图例：纯彩实心代表正常完成，灰斜纹为占位或他人占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排。</figcaption>
+    <figcaption>看板总览与项目页的时间线都用这套图例：纯彩实心代表正常完成，灰斜纹为暂停等待或他人占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排。</figcaption>
   </figure>
 </section>
 
@@ -495,7 +495,7 @@ html { scroll-behavior: smooth; }
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 拉起个人云端 GPU；第 2 步训练脱离 notebook 运行并上报心跳与进度；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步任务跑完自动释放实例防空烧 CU，产物保留在 Google Drive">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 启动个人云端 GPU；第 2 步训练脱离 notebook 运行并上报状态与进度；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步任务跑完自动释放实例防空烧 CU，产物保留在 Google Drive">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -558,7 +558,7 @@ html { scroll-behavior: smooth; }
   <h2><span class="layer-tag">整体架构</span>各部分怎么配合</h2>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 920 556" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群、外部独立主机（入站 SSH 或出站 HTTPS Agent）、Colab 临时实例（主力 launch worker 临时 Agent 双向长轮询，兜底 attach Push 与纯内网 colab relay）以及 SCM 平台">
+      <svg viewBox="0 0 920 556" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群、外部独立主机（SSH 连接或客户端直连）、Colab 临时实例（主力 launch worker 客户端直连，备用 attach 主动上报与纯内网 colab relay）以及 SCM 平台">
         <defs>
           <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="a1r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -616,19 +616,19 @@ html { scroll-behavior: smooth; }
 
         <rect class="node-o" x="522" y="254" width="366" height="76" rx="6"/>
         <text class="t" x="536" y="276">未开账号组员机（默认只监控）</text>
-        <text class="s" x="536" y="296">每 10 分钟只读探针 · 顺带低优扫本地盘元数据</text>
+        <text class="s" x="536" y="296">每 10 分钟只读采集 · 顺带低优扫本地盘元数据</text>
         <text class="s" x="536" y="316">按授权守护、借用或执行平台操作</text>
 
         <rect class="node-r" x="506" y="362" width="194" height="96" rx="6"/>
         <text class="t" x="520" y="384">外部独立主机</text>
         <text class="s" x="520" y="404">Linux · Windows · macOS</text>
-        <text class="s" x="520" y="422">SSH 公钥 / HTTPS Agent</text>
+        <text class="s" x="520" y="422">SSH 公钥 / 客户端直连</text>
         <text class="s" x="520" y="440">主动连免开 SSH · 本地盘</text>
 
         <rect class="node-c" x="710" y="362" width="194" height="96" rx="6"/>
         <text class="t" x="724" y="384">Colab 临时实例</text>
         <text class="s" x="724" y="404">主力：launch worker</text>
-        <text class="s" x="724" y="422">临时 Agent 双向长轮询</text>
+        <text class="s" x="724" y="422">客户端直连实时通信</text>
         <text class="s" x="724" y="440">补挂 attach / 内网 relay</text>
 
         <rect class="node-p" x="506" y="476" width="398" height="64" rx="6"/>
@@ -981,11 +981,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <!-- 放行顺序 -->
   <div class="algo" id="a-order">
-    <h3>放行顺序：公平份额、优先与回填</h3>
-    <p class="prose">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，后排短任务仅在预计能提前跑完时才回填。</p>
+    <h3>放行顺序：公平份额、优先与插空提前放行</h3>
+    <p class="prose">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，后排短任务仅在预计能提前跑完时才插空提前放行。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
+        <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，插空提前放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
           <defs>
             <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-b" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1007,7 +1007,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="20" y="144">第 2 · proj-c</text><text class="s" x="120" y="144">短任务 20 分钟</text>
           <rect class="f-run" x="380" y="130" width="60" height="22" rx="3"/>
           <rect class="f-run2" x="440" y="130" width="12" height="22"/>
-          <text class="lbl-r" x="460" y="145">回填：20 分 ×1.2 赶在屏障之前</text>
+          <text class="lbl-r" x="460" y="145">插空提前放行：20 分 ×1.2 赶在屏障前</text>
 
           <text class="t" x="20" y="184">第 3 · proj-c</text><text class="s" x="120" y="184">长任务 3 小时</text>
           <rect class="node-b" x="380" y="170" width="350" height="22" rx="3"/>
@@ -1022,16 +1022,16 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="lbl" x="246" y="247" text-anchor="middle">›</text><text class="lbl" x="398" y="247" text-anchor="middle">›</text><text class="lbl" x="584" y="247" text-anchor="middle">›</text>
         </svg>
       </div>
-      <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>回填（浅色段是 ×1.2 的余量）</span><span><i class="lg-bad"></i>让位</span></div>
+      <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>插空提前放行（浅色段是 ×1.2 余量）</span><span><i class="lg-bad"></i>让位</span></div>
       <figcaption>图中大任务还要等 70 分钟。短任务加上余量只要 24 分钟，可以先跑。长任务会拖延大任务，必须让位。</figcaption>
     </figure>
     <details><summary>谁能先跑，谁要让位？</summary><div class="in">
       <ul>
         <li>不抢占在跑任务；两人以上同时在跑或等卡才计入人层竞争期衰减卡·时（默认 24 小时减半，停跑后自然衰减）。单人独用不记人层竞争账，多开项目也不会多分一份。</li>
         <li>同一人的项目间「优先」先跑，其余按项目全量衰减卡·时 ÷ 项目权重轮流。暂停只拦新任务。</li>
-        <li>队首卡在资源上等满屏障门槛（默认 30 分钟）即立屏障，后排短任务留出两成时间余量、确认能提前跑完才回填；具备屏障资格的请求不被后排未启动的独占留卡反向挡住，互相重叠的旧留卡按本轮次序让路。</li>
+        <li>队首卡在资源上等满屏障门槛（默认 30 分钟）即立屏障，后排短任务留出两成时间余量、确认能提前跑完才插空提前放行；具备屏障资格的请求不被后排未启动的独占留卡反向挡住，互相重叠的旧留卡按本轮次序让路。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与回填、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与插空放行、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>
     </div></details>
   </div>
 
@@ -1041,7 +1041,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">看板从当前占用开始，逐次模拟任务结束、资源腾出和下一次放行。实际进度、外部占用或同卡并发变化时，预计时间也会变。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 278" role="img" aria-label="三条车道推演示意：车道 1 超预计后按已跑 20% 估剩余，并与同卡并发任务按 Processor-Sharing 动态重算；车道 2 大任务等车道 1 腾显存，外部占用过典型驻留后回归稳态；车道 3 时长不明在跑任务按统计寿命中位数兜底释放，后续任务照常推演并输出基准到保守完成区间 eta_hi">
+        <svg viewBox="0 0 760 278" role="img" aria-label="三条车道推演示意：车道 1 超预计后按已跑 20% 估剩余，并与同卡并发任务按动态速率重算；车道 2 大任务等车道 1 腾显存，外部占用过典型驻留后回归稳态；车道 3 时长不明在跑任务按统计寿命中位数估算释放，后续任务照常推演并输出基准到保守完成区间">
           <defs>
             <pattern id="h4" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect class="f-lab2" width="6" height="6"/><line stroke="var(--lab)" stroke-width="1.5" x1="0" y1="0" x2="0" y2="6"/></pattern>
             <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1077,7 +1077,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text x="428" y="191">基准完成</text>
           <rect class="f-oth2" x="556" y="176" width="84" height="22" rx="3" stroke="var(--oth)" stroke-dasharray="4 2"/>
           <text class="s" x="564" y="191">~ 保守完成</text>
-          <text class="s" x="146" y="214">时长不明在跑任务按统计中位数（兜底 60m）释放，不确定性以「基准 ~ 保守」呈现</text>
+          <text class="s" x="146" y="214">时长不明在跑任务按统计中位数（默认 60m）估算释放，不确定性以「基准 ~ 保守」呈现</text>
           <text class="s" x="20" y="266">缺本地文件、内存不足或超过租期等情况可能排不出时间，先看等待原因。</text>
         </svg>
       </div>
@@ -1096,7 +1096,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <!-- 依赖 -->
   <div class="algo" id="a-dep">
-    <h3>任务依赖与占位任务</h3>
+    <h3>任务依赖与暂停等待</h3>
     <p class="prose">训练成功才能评估，用 <code>after=</code>。只要前一项结束就要汇总，用 <code>afterany=</code>。</p>
     <figure>
       <div class="frame">
@@ -1137,9 +1137,9 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li>正在重跑的任务优先于旧结果。跨项目等待写成 <code>项目名/任务名</code>。</li>
         <li>检查任务名、前置任务结果和清单顺序。上游失败会挡住整条成功依赖链，修好后重跑上游。</li>
-        <li>只有等待外部数据或人工确认时才用 <code>hold</code> 占位。别让训练进程占着 GPU 等文件。</li>
+        <li>只有等待外部数据或人工确认时才用 <code>hold</code> 暂停等待。别让训练进程占着 GPU 等文件。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#依赖">worker.md「依赖」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#资源提示">「资源提示」占位任务</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#依赖">worker.md「依赖」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#资源提示">「资源提示」暂停等待</a></p>
     </div></details>
   </div>
 
@@ -1149,7 +1149,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">分布式训练要多台一起启动时，给各行写相同的 <code>gang=组名:人数</code>。各台准备好资源后再一起开跑。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 236" role="img" aria-label="主机 A 上 ddp_r0 先放得下，留着资源，留着期间短任务照样回填；借来的主机上 ddp_r1 等资源，放得下后两边一起开跑；之后 ddp_r1 失败，主机 A 按停法停下 ddp_r0，两个都记失败">
+        <svg viewBox="0 0 760 236" role="img" aria-label="主机 A 上 ddp_r0 先放得下，留着资源，留着期间短任务照样插空提前放行；借来的主机上 ddp_r1 等资源，放得下后两边一起开跑；之后 ddp_r1 失败，主机 A 按停法停下 ddp_r0，两个都记失败">
           <defs>
             <marker id="a12" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1157,7 +1157,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="region" x="20" y="108" width="720" height="78" rx="8"/><text class="m" x="34" y="128">借来的主机 · 清单 r1.txt</text>
 
           <rect class="node" x="40" y="48" width="250" height="38" rx="6"/>
-          <text class="t" x="52" y="66">ddp_r0 留着资源</text><text class="s" x="52" y="80">这之前跑得完的短任务照样用（回填）</text>
+          <text class="t" x="52" y="66">ddp_r0 留着资源</text><text class="s" x="52" y="80">这之前跑得完的短任务照样插空先跑</text>
           <rect class="node" x="40" y="138" width="250" height="38" rx="6"/>
           <text class="t" x="52" y="156">ddp_r1 等资源</text><text class="s" x="52" y="170">gang.json 写着它最早何时放得下</text>
 
@@ -1178,7 +1178,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>成组等待时能做什么？</summary><div class="in">
       <ul>
-        <li>跨主机成组需要共享盘。先准备好的主机留出资源，能提前跑完的短任务可以回填。</li>
+        <li>跨主机成组需要共享盘。先准备好的主机留出资源，能提前跑完的短任务可以插空先跑。</li>
         <li>有成员失败，其余成员按约定的停法收尾。排查时先看最早失败的那一行。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#成组">worker.md「成组」</a></p>
@@ -1255,7 +1255,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node" x="520" y="178" width="220" height="30" rx="6"/>
           <text x="532" y="198">清单 est_min › 时长不明</text>
           <rect class="node-r" x="520" y="214" width="220" height="56" rx="6"/>
-          <text x="532" y="232">回填 ×1.2；截止取大</text><text class="s" x="532" y="248">×1.2 与同类最长的一次</text><text class="s" x="532" y="263">估时、别的型号 ×1.5</text>
+          <text x="532" y="232">插空放行 ×1.2；截止取大</text><text class="s" x="532" y="248">×1.2 与同类最长的一次</text><text class="s" x="532" y="263">估时、别的型号 ×1.5</text>
         </svg>
       </div>
       <figcaption>从每列上方往下读。资源按峰值留余量，时长按实际与预估的比例修正。接近租期时还要检查能否及时跑完。</figcaption>
@@ -1438,7 +1438,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">单机清单只在登记的主机上跑。想让同一共享盘上的几台主机分担，把清单交给 <code>domain</code>，哪台放得下就领下一行。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 230" role="img" aria-label="同盘域的共享清单登记在 hosts/domain/shared，par=3；本项目可用算力里的自用主机 A、B 与借给本项目的主机 C 各自在清单锁里逐行认领，三台合计最多同时跑 3 行；独立主机、出站 Agent 主机和自动接入的组员服务器不领">
+        <svg viewBox="0 0 760 230" role="img" aria-label="同盘域的共享清单登记在 hosts/domain/shared，par=3；本项目可用算力里的自用主机 A、B 与借给本项目的主机 C 各自在清单锁里逐行认领，三台合计最多同时跑 3 行；独立主机、客户端直连主机和自动接入的组员服务器不领">
           <defs>
             <marker id="apl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1464,7 +1464,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="band" x="540" y="20" width="204" height="174" rx="6"/>
           <text class="t" x="552" y="44">不来领</text>
           <text class="s" x="552" y="68">独立主机</text>
-          <text class="s" x="552" y="88">出站 Agent 主机</text>
+          <text class="s" x="552" y="88">客户端直连主机</text>
           <text class="s" x="552" y="108">自动接入的组员服务器</text>
           <text class="s" x="552" y="128">不在项目可用算力里的</text>
           <text class="s" x="552" y="148">另一块共享盘上的</text>
@@ -1558,7 +1558,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="node-o" x="368" y="44" width="362" height="50" rx="6"/>
           <text class="t" x="382" y="65">未开账号组员机 → 默认只监控</text>
-          <text class="s" x="382" y="84">10 分钟只读探针；守护、借用和平台操作按授权执行</text>
+          <text class="s" x="382" y="84">10 分钟只读采集；守护、借用和平台操作按授权执行</text>
 
           <rect class="node-r" x="368" y="106" width="194" height="74" rx="6"/>
           <text class="t" x="382" y="127">已开账号组员机</text>
@@ -1592,21 +1592,21 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 外部独立主机兼容与公钥接入 -->
   <div class="algo" id="a-ext">
     <h3>独立主机：SSH 公钥与主动连接</h3>
-    <p class="prose">能从看板连到主机时，可把看板生成的专用公钥加到主机。个人电脑或内网机也可用 HTTPS Agent 主动连接，无需开放 SSH。</p>
+    <p class="prose">能从看板连到主机时，可把看板生成的专用公钥加到主机。个人电脑或内网机也可用客户端直连看板，无需开放 SSH 端口。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 396" role="img" aria-label="独立主机可选两种接入方式，入站 SSH 仅授权专用公钥，出站 HTTPS Agent 免开 SSH 穿透 NAT；中间部分：独立 Linux、Windows WSL2、原生 Windows、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘的空间保护">
+        <svg viewBox="0 0 760 396" role="img" aria-label="独立主机可选两种接入方式，SSH 连接仅授权专用公钥，客户端直连免开 SSH 端口；中间部分：独立 Linux、Windows WSL2、原生 Windows、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘的空间保护">
           <defs>
             <marker id="ae1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <text class="m" x="20" y="22">独立主机双通道接入（主机 → 独立主机 #/hosts/custom · + 接入主机 #/ext/new · labmon host add）</text>
 
           <rect class="node-k" x="20" y="32" width="220" height="58" rx="6"/>
-          <text class="t" x="34" y="54">方式 A：入站 SSH（授权公钥）</text>
+          <text class="t" x="34" y="54">方式 A：SSH 连接（授权公钥）</text>
           <text class="s" x="34" y="74">只授权看板生成的公钥</text>
 
           <rect class="node" x="270" y="32" width="220" height="58" rx="6"/>
-          <text class="t" x="284" y="54">方式 B：出站 HTTPS Agent</text>
+          <text class="t" x="284" y="54">方式 B：客户端直连</text>
           <text class="s" x="284" y="74">免开 SSH · 单机受限令牌</text>
 
           <rect class="node-r" x="520" y="32" width="220" height="58" rx="6"/>
@@ -1744,14 +1744,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <!-- S4 -->
           <rect class="shade-b" x="582" y="56" width="136" height="24" rx="4"/>
           <line class="gate" x1="582" y1="42" x2="582" y2="92"/>
-          <text class="lbl-b" x="650" y="36" text-anchor="middle">S4 红线兜底</text>
+          <text class="lbl-b" x="650" y="36" text-anchor="middle">S4 临期强续</text>
           <text class="lbl-b" x="588" y="72" font-size="11">60分预警 → 30分强续</text>
           <text class="s" x="584" y="106">40 分尝试停可中断任务</text>
 
           <circle cx="726" cy="68" r="5" class="dot-bad"/><text class="lbl-b" x="726" y="92" text-anchor="end">到期</text>
           <text class="m" x="20" y="142">平台续租的五个步骤</text>
           <rect class="node-p" x="20" y="154" width="128" height="66" rx="6"/>
-          <text class="t" x="32" y="178">无感续登</text><text class="s" x="32" y="198">瞬态 1/2/4h 重试</text><text class="s" x="32" y="213">认证错硬熔断</text>
+          <text class="t" x="32" y="178">无感续登</text><text class="s" x="32" y="198">临时错 1/2/4h 重试</text><text class="s" x="32" y="213">认证错自动暂停</text>
           <rect class="node-p" x="168" y="154" width="138" height="66" rx="6"/>
           <text class="t" x="180" y="178">探测并核对</text><text class="s" x="180" y="198">一台不对都不动</text>
           <rect class="node-p" x="326" y="154" width="128" height="66" rx="6"/>
@@ -1763,7 +1763,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <path class="edge" d="M148,187 H166" marker-end="url(#a11)"/><path class="edge" d="M306,187 H324" marker-end="url(#a11)"/><path class="edge" d="M454,187 H472" marker-end="url(#a11)"/><path class="edge" d="M602,187 H620" marker-end="url(#a11)"/>
           <text class="lbl-b" x="20" y="250">新作业已运行但 worker 未恢复时，自用与升格常驻主机可点「继续恢复」。</text>
           <text class="s" x="20" y="270">若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</text>
-          <text class="s" x="20" y="292">故障待修约 1 分钟轻巡检 → 确认平台已停不计配额：可退避/候补拉起（提交后硬熔断）或一键「移除登记」。</text>
+          <text class="s" x="20" y="292">故障待修约 1 分钟轻巡检 → 确认平台已停不计配额：可自动重试/候补拉起（提交后停用防重）或一键「移除登记」。</text>
         </svg>
       </div>
       <figcaption>管理员手动续租前要确认中断影响和本地盘能否清空。操作组员正在跑实验的机器前，先与机主说好。</figcaption>
@@ -1774,7 +1774,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>默认提前 2 小时排空，控流期间自然空闲可提前排空。距到期 60 分钟时预警，剩 40 分钟时尝试停止可中断任务，剩 30 分钟时强续可能中断其他任务。</li>
         <li>新作业已运行但 worker 没起来时，自用与升格常驻主机可点「继续恢复」，不会重开作业。收起回执后仍可操作。借用机等采集恢复。</li>
         <li>显示「待恢复放行」时，先补齐本地文件或改清单，再点「恢复放行」。「取消预备」不能解除保护。</li>
-        <li>非池主机自动续租需单独开启，管理员可为单台选「本期不续」。允许自动拉起的主机在标为故障待修后约每 1 分钟轻巡检，确认停机后按克隆配置拉起，提交前遇瞬态故障可退避、公用池满卡可候补 30 分钟，提交已发出后硬熔断绝不重提；核对确认「平台已停」的旧登记不计入池运行中配额，可一键「移除登记」（保留开机模板与历史曲线）；手动设「不自动拉起」时同步清理过期提交前失败提示。</li>
+        <li>非池主机自动续租需单独开启，管理员可为单台选「本期不续」。允许自动拉起的主机在标为故障待修后约每 1 分钟轻巡检，确认停机后按克隆配置拉起，提交前遇临时故障会自动等待重试、公用池满卡可候补 30 分钟，提交已发出后自动停用绝不重提；核对确认「平台已停」的旧登记不计入池运行中配额，可一键「移除登记」（保留开机模板与历史曲线）；手动设「不自动拉起」时同步清理过期提交前失败提示。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#平台续租">workbench.md「平台续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#续租">fleet.md「续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#平台登录态低频探活与无感自动续登">「平台登录态低频探活与无感自动续登」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#关机开机换人与换节点">「关机、开机、换人与换节点」</a></p>
     </div></details>
@@ -1786,7 +1786,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。多任务共享低频随机巡检、按序顺延探测、首命中先开后停；命中次优档闭环后可自动续挂更优档位直至命中首选或到期。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：1 到 60 分钟可调随机巡检共享一次池查询并按最多 5 档顺序顺延探测（守候、暂停或熔断任务可在线编辑目标与巡检间隔）、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即硬熔断交人工核对与善后">
+        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：1 到 60 分钟可调随机检查共享一次池查询并按最多 5 档顺序顺延检查（守候、暂停或出错暂停的任务可在线编辑目标与检查间隔）、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即自动停用交人工核对与善后">
           <defs><marker id="a20" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
           <text class="m" x="20" y="22">多档位按序探测、在线可调、先开后停与阶梯升级主流程（无待抢任务时零巡检、零平台请求）</text>
           <rect class="node-p" x="20" y="38" width="124" height="72" rx="6"/>
@@ -1801,7 +1801,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="630" y="62">完结或阶梯续挂</text><text class="s" x="630" y="82">首档命中即结束</text><text class="s" x="630" y="98">次优闭环续更优</text>
           <path class="edge" d="M144,74 H156" marker-end="url(#a20)"/><path class="edge" d="M294,74 H306" marker-end="url(#a20)"/><path class="edge" d="M456,74 H468" marker-end="url(#a20)"/><path class="edge" d="M606,74 H618" marker-end="url(#a20)"/>
           <rect class="shade-b" x="20" y="132" width="720" height="72" rx="6"/>
-          <text class="lbl-b" x="34" y="156">异常硬熔断与善后边界</text>
+          <text class="lbl-b" x="34" y="156">异常自动停用与善后边界</text>
           <text class="s" x="34" y="177">提交结果未明或新机未就绪：转「待核对」，绝不自动重提，由「核对恢复」只读核实平台作业后再决定。</text>
           <text class="s" x="34" y="195">停旧失败转「待善后（双机并存）」且绝不续挂；待重试停旧闭环后才触发阶梯升级，防双机变三机。</text>
         </svg>
@@ -1811,9 +1811,9 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <details><summary>跨池迁移、多档位与阶梯升级有哪些安全边界？</summary><div class="in">
       <ul>
         <li>默认仅在源机空闲、仅保活或已停机时切换；允许强停在跑实验须逐任务单独勾选，且仅绑定当前源作业生命周期，所有自动续挂的阶梯升级任务均强制关闭强停授权。</li>
-        <li>借用中、已升格常驻或已加入共有算力池的服务器，以及多角色作业模板，首版不支持跨池自动抢卡；每轮复用池余量快照并受单轮精查池预算保护，单档满卡或配额满自动顺延下一档。</li>
-        <li>连续非满卡错误达上限自动熔断暂停，守候到期自动结束；主备切换时自动暂停待抢任务并冻结在途提交记录，防双节点重复开机。</li>
-        <li>守候中、已暂停或已熔断的任务支持在线编辑目标池、规格、策略与巡检间隔；公网未开启操作许可时抽屉仅只读查看，不渲染写按钮。</li>
+        <li>借用中、已升格常驻或已加入共有算力池的服务器，以及多角色作业模板，首版不支持跨池自动抢卡；每轮复用最新池余量数据并受单轮精查池预算保护，单档满卡或配额满自动顺延下一档。</li>
+        <li>连续非满卡错误达上限自动暂停，守候到期自动结束；主备切换时自动暂停待抢任务并冻结在途提交记录，防双节点重复开机。</li>
+        <li>守候中、已暂停或出错暂停的任务支持在线编辑目标池、规格、策略与检查间隔；公网未开启操作许可时抽屉仅只读查看，不渲染写按钮。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#目标池自动抢卡">fleet.md「目标池自动抢卡」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
@@ -1859,7 +1859,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">临时实例用你的个人额度，不占实验室份额。默认用 <code>labmon colab launch worker</code> 启动队列，由临时 Agent 主动连接看板。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并以临时 Agent 双向长轮询连看板，支持完整 queue 命令、失败保修与秒级远程停机；兜底通道为 attach 30 秒 HTTPS Push 与纯内网本机 colab relay；产物存 Google Drive，看板负责 180s TTL 结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并经客户端直连看板，支持完整 queue 命令、失败保修与秒级远程停机；备用通道为 attach 每 30 秒主动上报与纯内网本机 colab relay；产物存 Google Drive，看板负责失联结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1871,7 +1871,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="32" y="98">失败保修 · 远程秒级停机 unassign</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
-          <text class="t" x="32" y="142">兜底：attach / 内网 relay</text>
+          <text class="t" x="32" y="142">备用：attach / 内网 relay</text>
           <text class="s" x="32" y="162">单进程每 30 秒上报 · 本机中继</text>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
@@ -1900,11 +1900,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="576" y="198">· 仅本人可见，不占组份额</text>
 
           <path class="edge-r" d="M240,64 H314" marker-end="url(#a13r)" marker-start="url(#a13r)"/>
-          <text class="lbl-r" x="277" y="54" text-anchor="middle">临时 Agent</text>
-          <text class="s" x="277" y="80" text-anchor="middle">双向长轮询</text>
+          <text class="lbl-r" x="277" y="54" text-anchor="middle">客户端直连</text>
+          <text class="s" x="277" y="80" text-anchor="middle">实时通信</text>
 
           <path class="edge" d="M240,147 H314" marker-end="url(#a13)"/>
-          <text class="lbl" x="277" y="139" text-anchor="middle">30s Push</text>
+          <text class="lbl" x="277" y="139" text-anchor="middle">每 30 秒上报</text>
 
           <path class="edge" d="M530,118 H560" marker-end="url(#a13)"/>
         </svg>
@@ -1915,10 +1915,10 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
         <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
-        <li>默认 180 秒收不到心跳会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
+        <li>默认 180 秒收不到状态上报会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
         <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「推模式临时主机」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
   </div>
 </section>

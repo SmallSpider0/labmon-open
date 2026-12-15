@@ -378,7 +378,7 @@ function colabDriveSec(dr, opts = {}) {
   if (scope === "full") {
     scopeBadge = `<span class="badge b-ok" ${tip("全盘脱敏汇总：在本机按白名单聚合项目与共享目录，其余统称 Drive 其他，绝不上传私有文件名或路径")}>全盘扫描</span>`;
   } else if (scope === "labmon_only") {
-    scopeBadge = `<span class="badge b-warn" ${tip("全盘扫描超时或条目超过 50,000 条已自动降级，仅扫描 labmon/ 目录，Drive 其他区域按总额反推")}>仅扫描 labmon/</span>`;
+    scopeBadge = `<span class="badge b-warn" ${tip("全盘扫描超时或条目超过 50,000 条已切换为简化统计，仅扫描 labmon/ 目录，Drive 其他区域按总额反推")}>仅扫描 labmon/</span>`;
   }
 
   const segs = [];
@@ -519,7 +519,7 @@ function colabDriveSec(dr, opts = {}) {
   }
   if (scanDriftNote) notes.push(scanDriftNote);
   if (scope === "labmon_only") {
-    notes.push("当前为<b>仅扫描 labmon/</b>降级口径（Drive 其他按总额反推）");
+    notes.push("当前为<b>仅扫描 labmon/</b>简化统计（Drive 其他按总额反推）");
   } else if (!sc) {
     notes.push("尚未扫描按项占用分布（变动超 64 MiB 且满冷却自动扫）");
   }
@@ -947,12 +947,12 @@ function canStopEphemeral(h) {
 function ephStopPop(h, where = "host") {
   if (!canStopEphemeral(h)) return "";
   if (h.want_stop) {
-    return `<button type="button" class="btn mini-btn" disabled ${tip("已下发停止指令，客户端将在下次心跳（≤30s）触发优雅终止并尝试释放运行时")}>已下发停止，等待下次心跳生效（≤30s）</button>`;
+    return `<button type="button" class="btn mini-btn" disabled ${tip("已下发停止指令，实例将在 30 秒内触发优雅终止并尝试释放运行时")}>已下发停止，30 秒内生效</button>`;
   }
   const key = `${h.id}:${where}`, open = popIs("eph-stop", key);
   const btn = `<button type="button" class="btn mini-btn danger" data-ephstop="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">停止实例</button>`;
   const body = open ? `<b>停止临时实例 ${esc(h.label || h.id)}？</b>
-    <div class="rn-note">将向该实例下发远程停止指令：下次心跳（≤30s）会通知训练进程优雅终止并等待保存检查点，上报完成后自动尝试释放运行时实例止损。</div>
+    <div class="rn-note">将向该实例下发远程停止指令：30 秒内会通知训练进程优雅终止并等待保存检查点，上报完成后自动尝试释放运行时实例止损。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
   const go = `<button type="button" class="btn pri dz" data-ephstop="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "下发中…" : "确认停止"}</button>`;
   return popConfirm(btn, open, body, go, true);
@@ -979,7 +979,7 @@ async function ephStopAct(act, d = {}) {
       cur.stop_at = j.stop_at || Date.now() / 1000;
       if (POP === pop) popClose();
       EPH_STOP_ERR = null;
-      EPH_STOP_MSG = {host, where, m: j.msg || "已下发停止，等待下次心跳生效（≤30s）"};
+      EPH_STOP_MSG = {host, where, m: j.msg || "已下发停止，30 秒内生效"};
       clearTimeout(EPH_STOP_T);
       EPH_STOP_T = setTimeout(() => { EPH_STOP_MSG = null; render(false); }, 30000);
       render(false);
@@ -995,7 +995,7 @@ async function ephStopAct(act, d = {}) {
 // 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
 const ephEndedLost = e => !e?.released && !!(e?.lost_jobs || []).length;
 const endedAlerts = () => (D.ephemeral_ended || []).filter(ephEndedLost)
-  .map(e => ({to: "user", msg: `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "心跳超时"}`}));
+  .map(e => ({to: "user", msg: `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "失联超时"}`}));
 function ephEndedRows(es, where) {
   const now = D.generated || Date.now() / 1000;
   return `<div class="ulist colab-inst-list">${es.map(e => {

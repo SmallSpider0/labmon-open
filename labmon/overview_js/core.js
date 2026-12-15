@@ -206,16 +206,16 @@ function autoRenewTryFail(ids, leaseEnd, {forceOff = false, renewRunning = false
     const g = rec.gentle && typeof rec.gentle === "object" ? rec.gentle : null;
     if (f?.ok === true || g?.ok === true) return null;
     if (f?.ok === false) {
-      return {fatal: true, msg: f.err ? `临期强续已失败熔断（${f.err}）` : "临期强续已失败熔断"};
+      return {fatal: true, msg: f.err ? `临期强续已失败并暂停（${f.err}）` : "临期强续已失败并暂停"};
     }
     if (f && f.ok == null) {
-      return renewRunning ? null : {fatal: true, msg: "上次临期强续异常中断未结清（已熔断不再自动重试）"};
+      return renewRunning ? null : {fatal: true, msg: "上次临期强续异常中断未完成（已暂停自动重试）"};
     }
     if (g?.ok === false) {
-      return {fatal: forceOff, msg: g.err ? `自动续租温和段已失败熔断（${g.err}）` : "自动续租温和段已失败熔断"};
+      return {fatal: forceOff, msg: g.err ? `自动续租温和段已失败并暂停（${g.err}）` : "自动续租温和段已失败并暂停"};
     }
     if (g && g.ok == null) {
-      return renewRunning ? null : {fatal: forceOff, msg: "上次自动续租温和段异常中断未结清（已熔断不再自动重试）"};
+      return renewRunning ? null : {fatal: forceOff, msg: "上次自动续租温和段异常中断未完成（已暂停自动重试）"};
     }
   }
   return null;
@@ -309,10 +309,10 @@ function renewAlertMeta(h, srv = null) {
   const boTooLate = !!(leaseEnd && boNext != null && boNext >= leaseEnd);
   const sessDead = sessUnavail && (sess.tripped || sess.manual_logout || sess.auto_relogin === false || coolTooLate || boTooLate);
   const sessFail = autoOn && sessDead
-    ? (sess.tripped ? "平台自动续登已熔断"
+    ? (sess.tripped ? "平台自动续登已暂停"
       : sess.manual_logout ? "平台已手动退出"
       : coolTooLate ? "平台续登冷却晚于租期到期"
-      : boTooLate ? "平台续登退避重试晚于租期到期"
+      : boTooLate ? "平台续登下次自动重试晚于租期到期"
       : sess.state === "none" ? "平台未登录" : "平台登录已失效")
     : "";
   // 与后端 fleetops.auto_renew_tick / _auto_renew_blocked / fleetgrab.grab_active_for 跳过条件 1:1 对齐
@@ -357,7 +357,7 @@ function renewAlertMeta(h, srv = null) {
     : {cls: soon ? "b-warn" : "b-mute", label: "需续租"};
 
   const note = tryFail?.fatal ? tryFail.msg
-    : submitTrip ? "上次提交结果未确认，已硬熔断停止自动续租（不会自动强续），请先核对平台状态"
+    : submitTrip ? "上次提交结果未确认，已自动停用续租（不会自动强续），请先核对平台状态"
     : grabBlock ? grabBlock.msg
     : needKa ? (isBorrowed ? "借用中的 worker 待恢复，等待看板采集恢复" : "新作业已运行但 worker 待恢复，请先点击「继续恢复」")
     : sessFail ? `暂无法自动续租（${sessFail}）`
@@ -386,7 +386,7 @@ function formatRenewAlert(meta, {prefix, mode = "host"}) {
     return `${prefix}：${duePart}${tryFail.msg}，${mode === "fleet" ? "需在平台手动续租" : "请核查后手动续租"}`;
   }
   if (kind === "submit_trip") {
-    return `${prefix}：${duePart}上次提交结果未确认，已硬熔断停止自动续租（不会自动强续），请先核对平台状态`;
+    return `${prefix}：${duePart}上次提交结果未确认，已自动停用续租（不会自动强续），请先核对平台状态`;
   }
   if (kind === "grab") {
     return `${prefix}：${duePart}${grabBlock.msg}`;

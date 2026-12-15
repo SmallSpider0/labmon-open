@@ -25,7 +25,7 @@ function sessionMeta() {
   const barOn = tripped || backoff || cool || ((!autoReloginOn || manualOut) && (expiring || lost));
   return {o, s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, autoOn, autoLabel, expiring, lost, barOn};
 }
-function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect", hint = "清熔断/退避/冷却并单次无感重连平台，不触发续租或关机"} = {}) {
+function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect", hint = "解除暂停/冷却并单次无感重连平台，不触发续租或关机"} = {}) {
   const o = fops(), dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
   return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip(hint)}>${esc(RCONN_BUSY ? "重连中…" : label)}</button>`;
 }
@@ -37,9 +37,9 @@ function sessionBar() {
   let cls = "lanbar", msg = "", act = reconnectBtn("重新连接", {pri: tripped || (!backoff && !cool && lost)});
   if (tripped) {
     cls = "lanbar bad";
-    msg = `<b>平台自动续登已熔断</b><span>${esc(s.tripped_why || "自动登录失败")}；排查后点右侧重新连接恢复</span>`;
+    msg = `<b>平台自动续登已暂停</b><span>${esc(s.tripped_why || "自动登录失败")}；排查后点右侧重新连接恢复</span>`;
   } else if (backoff) {
-    msg = `<b>平台自动续登退避中</b><span>${esc(reloginBackoffText(s))}；平台恢复后自动重试，也可点右侧重新连接</span>`;
+    msg = `<b>平台自动续登等待重试</b><span>${esc(reloginBackoffText(s))}；平台恢复后自动重试，也可点右侧重新连接</span>`;
   } else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
     const untilTxt = coolTs ? `（至 ${coolTs}）` : "";
@@ -66,8 +66,8 @@ function homeSessionPill() {
   const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
   const cls = tripped || (!backoff && (st === "expired" || (st === "none" && !manualOut && !cool))) ? " bad"
     : backoff || cool || manualOut || st === "expiring" ? " warn" : " psess-ok";
-  const txt = tripped ? "平台续登 · 已熔断"
-    : backoff ? (bo ? `平台续登 · 退避中 ${bo.attempts}/${bo.max}` : "平台续登 · 退避中")
+  const txt = tripped ? "平台续登 · 已暂停"
+    : backoff ? (bo ? `平台续登 · 重试中 ${bo.attempts}/${bo.max}` : "平台续登 · 重试中")
     : cool ? "平台续登 · 冷却中"
     : manualOut ? "平台登录 · 已退出"
     : st === "ok" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
@@ -75,8 +75,8 @@ function homeSessionPill() {
     : st === "expired" ? "平台登录 · 已失效"
     : "平台未登录";
   const tips = [];
-  if (tripped) tips.push(`自动续登已熔断：${s.tripped_why || "自动登录失败"}`);
-  else if (backoff) tips.push(`自动续登退避自愈中：${reloginBackoffText(s)}`);
+  if (tripped) tips.push(`自动续登已暂停：${s.tripped_why || "自动登录失败"}`);
+  else if (backoff) tips.push(`自动续登等待重试：${reloginBackoffText(s)}`);
   else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
     tips.push(`防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${s.cooldown_why || "短时间内再次掉线"}`);
@@ -88,7 +88,7 @@ function homeSessionPill() {
   const atTs = safeTs(s.at), lostTs = safeTs(s.lost_at), probeTs = safeTs(s.probe_t), reloginTs = safeTs(s.relogin_at);
   if (atTs && (st === "ok" || st === "expiring")) tips.push(`登录于 ${atTs}`);
   if (lostTs && st === "expired") tips.push(`失效于 ${lostTs}`);
-  if (probeTs) tips.push(`最近探活 ${probeTs}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
+  if (probeTs) tips.push(`最近检查 ${probeTs}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
   tips.push(`自动续登：${autoReloginOn ? `已开启（提前 ${s.lead_h ?? 12} 小时）` : "已关闭"}`);
   const rTxt = reloginReasonText(s.relogin_reason);
   if (reloginTs) tips.push(`最近续登：${reloginTs}${rTxt ? `（${rTxt}）` : ""}`);

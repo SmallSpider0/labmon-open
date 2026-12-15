@@ -3000,7 +3000,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
             art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
             all_local = bool(art_vols) and all(v and not v["persistent"] for _, v in art_vols)
-            why = hd.get("error") or "心跳超时"
+            why = hd.get("error") or "失联超时"
             page_msg = f"{hd['label']} 失联（{why}），中断：{names}{art_s}"
             if all_local:
                 agent_msg = (
@@ -3337,10 +3337,10 @@ def host_down_alert(caps: HostCaps, hid: str, label: str, *, fails: int, since: 
     at = fmt_time(since, date=False)
     detail = f"：{err}" if err else ""
     if caps.link == "agent":
-        msg = (f"{label}：出站 Agent 心跳连续超时 {fails} 次（{at} 起{detail}）；"
-               "请检查目标机网络与本机 labmon-agent 服务状态（无入站 SSH）")
+        msg = (f"{label}：客户端直连连续失联 {fails} 次（{at} 起{detail}）；"
+               "请检查目标机网络与本机 labmon-agent 服务状态")
     else:
-        msg = (f"{label}：SSH 探针连续失败 {fails} 次（{at} 起{detail}）；"
+        msg = (f"{label}：SSH 采集连续失败 {fails} 次（{at} 起{detail}）；"
                "请检查主机连通、租期或是否触发 SSH 限流（勿频繁裸 ssh）")
     return alert(f"host_down:{hid}", "user", msg)
 

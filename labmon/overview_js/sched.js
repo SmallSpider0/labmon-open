@@ -1915,7 +1915,7 @@ function poolMemberRankings(p, info, opts) {
     if (totalGpus > 0 && overQ > 0) barSegs.push({w: 100 * overQ / totalGpus, bg, cls: "pm-over"});
     const barTip = `${r.name}：占 ${gpuNum(r.gpus)} / ${totalGpus} 卡（${pctInt}%），权重 ×${wtxt(r.weight)}，竞争保底参考约 ${gpuNum(r.deserved)} 卡`
       + (overQ > 0.05 ? `\n超出保底参考 ${gpuNum(overQ)} 卡（斜纹段为池闲突发/超保底借用）` : "")
-      + (r.queued > 0 ? `\n本池排队中 ${r.queued} 个非占位任务` : "")
+      + (r.queued > 0 ? `\n本池排队中 ${r.queued} 个正式任务` : "")
       + "\n竖线为按池权重估算的竞争保底参考线";
     const barHtml = totalGpus > 0
       ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip, marks: duePct > 0 ? `<b class="due pm-due" style="left:${duePct}%"></b>` : ""})
@@ -1952,7 +1952,7 @@ function poolMemberRankings(p, info, opts) {
       const pctInt = totalGpus > 0 ? Math.round(100 * r.gpus / totalGpus) : 0;
       const barSegs = totalGpus > 0 && r.gpus > 0 ? [{w: 100 * r.gpus / totalGpus, bg: "var(--muted)", cls: "hatch"}] : [];
       const barTip = `${lbl}：占 ${gpuNum(r.gpus)} / ${totalGpus} 卡（${pctInt}%）`
-        + (r.queued > 0 ? `\n本池排队中 ${r.queued} 个非占位任务` : "");
+        + (r.queued > 0 ? `\n本池排队中 ${r.queued} 个正式任务` : "");
       const barHtml = totalGpus > 0
         ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip})
         : `<span class="sm mut">—</span>`;

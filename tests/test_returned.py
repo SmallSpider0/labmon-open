@@ -537,7 +537,7 @@ class ProbeDownTest(_Isolated, SmallTest):
         self.age(DOWN_S)
         snap = self.build(False)
         self.assertEqual([(a["key"], a["to"]) for a in snap["alerts"]], [("host_down:h", "user")])   # 连不上只有用户能处理（#142、#715）
-        self.assertIn("SSH 探针连续失败 3 次", snap["alerts"][0]["msg"])
+        self.assertIn("SSH 采集连续失败 3 次", snap["alerts"][0]["msg"])
         self.assertEqual(self.state()["fails"], 3)
         self.assertEqual(self.build(False)["alerts"][0]["key"], "host_down:h")                   # 一直连不上：告警一直在
         snap = self.build(True)

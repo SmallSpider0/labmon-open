@@ -881,8 +881,8 @@ function _fallbackHostTags(h) {
   }
   if (c.home?.[0] === "ephemeral") out.push({k: "disk", text: "临时盘", tip: "实例结束即清空本地盘"});
   else if (c.home?.[0] === "local") out.push({k: "disk", text: "本机盘", tip: "独立工作盘，仅留在本机"});
-  if (c.link === "agent") out.push({k: "link", text: "仅出站", tip: "经出站 Agent 连接看板，免开入站 SSH"});
-  else if (c.link === "push") out.push({k: "link", text: "推模式", tip: "实例主动向看板推送心跳"});
+  if (c.link === "agent") out.push({k: "link", text: "客户端直连", tip: "经本机客户端主动连接看板，无需开放 SSH 端口"});
+  else if (c.link === "push") out.push({k: "link", text: "主动上报", tip: "实例定期主动向看板上报状态"});
   return out.slice(0, 4);
 }
 function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
@@ -978,7 +978,7 @@ function utilAvg(bs, raws = []) {
 function utilText(b, raw = null) {
   if (b?.probe) raw = b.now;
   if (b?.now == null || b.probe) return raw == null ? {v: null, big: "—", span: "", ka: "", sub: "", tip: "没有利用率数据"}
-    : {v: raw, big: pctText(raw), span: "此刻", ka: "", sub: "", tip: `探针此刻的值 ${pctText(raw)}：不到 1 秒的瞬时值，含保活（worker 没在写状态，没有平均值）`};
+    : {v: raw, big: pctText(raw), span: "此刻", ka: "", sub: "", tip: `实时读数 ${pctText(raw)}：不到 1 秒的瞬时采集，含保活（worker 没在写状态，没有平均值）`};
   // 大字是近 10 分钟（#665：1 小时跟不上任务起停）；10 分钟样本不够时退回 1 小时，再没有写此刻。近 1 小时只进悬停，且 worker 起满 10 分钟才写（不满时与大字是同一段）
   const h1Span = b.cov >= 3300 ? "近 1 小时" : `近 ${dur(b.cov)}`;
   const v = b.m10 ?? b.h1 ?? b.now;
@@ -987,7 +987,7 @@ function utilText(b, raw = null) {
   const d1 = b.d1 != null ? `${b.d1cov >= 82800 ? "24 小时" : dur(b.d1cov)} ${pctText(b.d1)}` : "";
   return {v, big: pctText(v), span, ka, sub: [span !== "此刻" ? `此刻 ${pctText(b.now)}` : "", d1, ka].filter(Boolean).join(" · "),
           tip: [`${span === "此刻" ? "此刻" : span + "平均"} ${pctText(v)}`, span !== "此刻" ? `此刻 ${pctText(b.now)}` : "", b.m10 != null && b.h1 != null && b.cov >= 570 ? `${h1Span} ${pctText(b.h1)}` : "",
-                d1 ? "近 " + d1 : "", ka, b.nprobe ? `其中 ${b.nprobe} 张卡没有 worker 数据，按探针此刻的值算（不到 1 秒的瞬时值，含保活）` : "", b.how || UTIL_HOW].filter(Boolean).join("\n")};
+                d1 ? "近 " + d1 : "", ka, b.nprobe ? `其中 ${b.nprobe} 张卡没有 worker 数据，按实时读数计入（不到 1 秒的瞬时采集，含保活）` : "", b.how || UTIL_HOW].filter(Boolean).join("\n")};
 }
 // 项目自己的平均利用率（collect.gpu_mine）：近 24 小时本项目的任务平均把所用的卡用到多少，按 卡数 × 时长 加权
 const utilMine = m => m ? {big: pctText(m.util), sub: `本项目近 24 小时 ${pctText(m.util)}`,
@@ -1151,7 +1151,7 @@ function hostState(h, now) {
     }
   }
   const drainWhys = [];
-  if (h?.want_stop) drainWhys.push("已下发停止，等待下次心跳释放");
+  if (h?.want_stop) drainWhys.push("已下发停止，30 秒内生效并释放");
   if (h?.borrow?.returning) drainWhys.push("借用归还中，不再放新任务");
   if ((st?.overrides || []).some(o => o.kind === "drain") || h?.draining) drainWhys.push("drain 中，不再放新任务");
   if (st?.gate?.on || h?.mem_gate) drainWhys.push("内存闸门已触发，暂停放行新任务");
@@ -1200,7 +1200,7 @@ function ephemeralTtlEnd(h) {
 }
 function ephemeralUptime(h, now) {
   const s = h?.started_at || h?.status?.info?.started;
-  if (!s || !now) return {html: `<span class="mut">临时实例</span>`, tip: "推模式临时实例（无固定租期）", end: null, rem: null};
+  if (!s || !now) return {html: `<span class="mut">临时实例</span>`, tip: "主动上报临时实例（无固定租期）", end: null, rem: null};
   const up = !!(h?.worker_up ?? h?.ok);
   const endT = up ? now : (h?.health?.since || h?.down_at || h?.status?.t || now);
   const span = Math.max(0, endT - s);
@@ -1420,7 +1420,7 @@ function colabStatItems(c, nowSec) {
     : "";
   return [
     balHtml,
-    st ? `<span class="mut" ${tip(st.tip)}>快照已过时 · 运行 <code>labmon colab sync</code> 刷新</span>`
+    st ? `<span class="mut" ${tip(st.tip)}>数据已过时 · 运行 <code>labmon colab sync</code> 刷新</span>`
        : (c.rate != null ? `速率 <b>${c.rate} CU/hr</b>` : ""),
     st ? "" : (c.active != null ? `活跃 <b>${c.active}</b> 台` : ""),
     exp ? `<span${exp.level ? ` style="color:var(--${exp.level});font-weight:600"` : ""} ${tip(exp.tip)}>${esc(exp.text)}</span>` : "",
@@ -2474,7 +2474,7 @@ function hostGpuCards(h, opts = {}) {
             : (showAdmin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
             : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
             : ownerPaused ? "对方占卡暂停放行（暂不放新任务）"
-            : "外部 / 占位占用",
+            : "外部进程占用",
         ];
       }
       if (hostExclJob) detailLines.push("整机独占任务运行中，本卡暂停放行");
@@ -2642,7 +2642,7 @@ function etaReasonText(r) {
 function etaReasonShort(r) {
   if (!r || typeof r !== "object") return "";
   if (r.k === "ext_busy") return "外部占卡";
-  if (r.k === "unknown_run") return "未知时长占位";
+  if (r.k === "unknown_run") return "未知时长在跑";
   if (r.k === "host_cut") return "临期主机退场";
   if (r.k === "fair_share") return "公平份额分流";
   if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_SHORT[r.sub]) || "资源封顶";
@@ -2715,7 +2715,7 @@ function reloginState(ss, autoOn = undefined, now = undefined) {
 function reloginBackoffText(ss, {short = false} = {}) {
   const bo = reloginBackoffInfo(ss);
   const cnt = bo ? `${bo.attempts}/${bo.max}` : "";
-  if (short) return cnt ? `自动续登退避中（${cnt}）` : "自动续登退避中";
+  if (short) return cnt ? `自动续登重试中（${cnt}）` : "自动续登重试中";
   const head = cnt ? `已尝试 ${cnt} 次，` : "";
   const nextPart = bo?.nextTs ? `下次自动重试 ${bo.nextTs}` : "即将自动重试";
   const errPart = bo?.err ? `：${bo.err}` : "";
@@ -2850,7 +2850,7 @@ function projTotalsTip(tot) {
   } else if (u.cpuDay) {
     lines.push(`统计起点：CPU 核·时自 ${u.cpuDay} 起`);
   }
-  lines.push("口径：永久累计（含在跑实时增量，不受 30 天明细淘汰影响）；拼卡按显存占比估算，跳过占位保活与代收记录");
+  lines.push("口径：永久累计（含在跑实时增量，不受 30 天明细淘汰影响）；拼卡按显存占比估算，跳过暂停等待、保活与代收记录");
   return lines.join("\n");
 }
 /**
