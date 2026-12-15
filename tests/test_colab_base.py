@@ -627,6 +627,7 @@ class ReleaseTest(MediumTest):
             {"t": t, "s": float("nan"), "n": "nan1", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "a", "min": 1.0, "ngpu": 1},
             {"t": t, "s": float("inf"), "n": "inf1", "p": "demo", "root": "/r", "queue": "q", "st": "done", "attempt_id": "b", "min": 1.0, "ngpu": 1},
         ], t=t + 1)
+        self.assertEqual(DB._fold_usage_params_batch([(None, {"st": "done"})]), [])
         self.assertEqual(DB.query_usage(host="h1", name="nan1"), [])
         # P1-04: 6 种全排列 hist_last 均返回 done；_overlay_ephemeral 双向一致
         rows = [

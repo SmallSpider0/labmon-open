@@ -2280,6 +2280,8 @@ def _fold_usage_params_batch(
     pos: dict[tuple, int] = {}
     for item in batch:
         params, r = item
+        if params is None:
+            continue
         aid = row_attempt_id(r)
         if aid:
             k: tuple = ("aid", params[0], params[3], params[5], params[6], aid)
