@@ -971,7 +971,8 @@ def _row_to_pool(
         "default_timeout_min": int(def_to),
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
-        "require_drive_sync": bool(raw_ps.get("require_drive_sync")),
+        "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
+        "effective_require_drive_sync": _pool_requires_drive_sync_from_ps(raw_ps),
         "provider_state": exposed_ps,
         "host_summary": host_summary,
         "drive_summary": drive_sum,
@@ -5739,7 +5740,7 @@ def _pool_waiting_preview(
         "j.last_host, j.current_attempt_id, j.gpu_n, j.hints_json, j.created_at, j.updated_at "
         "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
         "WHERE j.pool_id = ? AND j.status IN ('queued', 'launching') "
-        "ORDER BY CASE WHEN j.status='launching' THEN 0 ELSE 1 END, j.pos ASC, j.job_id ASC LIMIT ?",
+        "ORDER BY CASE WHEN j.status='launching' THEN 0 ELSE 1 END, j.queue_id ASC, j.pos ASC, j.job_id ASC LIMIT ?",
         (pid, max(1, int(limit))),
     ).fetchall()
     grab_by_job: dict[int, Mapping[str, Any]] = {}
@@ -5754,13 +5755,20 @@ def _pool_waiting_preview(
         jid_i = int(jid)
         hints = _json_loads_dict(hints_s)
         gt = grab_by_job.get(jid_i)
+        gt_st = str(gt.get("status") or "") if gt is not None else ""
         is_reserved = jid_i in pending_jids
-        is_launching = str(st) == "launching" or is_reserved or (gt is not None and gt.get("status") in ("submitting", "running"))
+        is_launching = str(st) == "launching" or is_reserved or gt_st in ("submitting", "running")
         accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
         if is_reserved:
             why = "任务正在启动预留中，即将上卡"
         elif is_launching:
             why = "正在申请新 Colab 实例"
+        elif gt_st == "tripped":
+            why = "自动抢卡已暂停，等待池主核对后恢复"
+        elif gt_st == "paused":
+            why = "自动抢卡已人工暂停"
+        elif gt_st == "waiting":
+            why = "正在自动巡检可用 Colab 实例"
         else:
             why = "等待可用 Colab 槽位"
         items.append({
@@ -5852,14 +5860,20 @@ def _pool_warm_cards_preview(
     out: list[dict[str, Any]] = []
     for c in raw_cards:
         st = str(c.get("state") or "") or "warm_idle"
+        is_idle = st in ("warm_idle", "resetting")
         pj = c.get("pending_job") if isinstance(c.get("pending_job"), Mapping) else {}
-        aid = str(c.get("attempt_id") or pj.get("attempt_id") or "").strip() or None
+        aid = None if is_idle else (str(c.get("attempt_id") or pj.get("attempt_id") or "").strip() or None)
         att = att_by_id.get(aid) if aid else None
-        proj = c.get("project") or pj.get("project") or (att["project"] if att else None) or c.get("current_project")
-        jobs_n = c.get("jobs_name") or pj.get("jobs_name") or (att["jobs_name"] if att else None) or c.get("current_jobs")
-        job_n = c.get("job_name") or pj.get("job_name") or (att["job_name"] if att else None) or c.get("current_job")
-        sub_u = c.get("submitted_by") or pj.get("submitted_by") or (att["submitted_by"] if att else None) or c.get("current_user")
-        kstage = c.get("kill_stage") or (att["kill_stage"] if att else None)
+        if is_idle:
+            proj = jobs_n = job_n = sub_u = kstage = None
+            att_st = None
+        else:
+            proj = c.get("project") or pj.get("project") or (att["project"] if att else None) or c.get("current_project")
+            jobs_n = c.get("jobs_name") or pj.get("jobs_name") or (att["jobs_name"] if att else None) or c.get("current_jobs")
+            job_n = c.get("job_name") or pj.get("job_name") or (att["job_name"] if att else None) or c.get("current_job")
+            sub_u = c.get("submitted_by") or pj.get("submitted_by") or (att["submitted_by"] if att else None) or c.get("current_user")
+            kstage = c.get("kill_stage") or (att["kill_stage"] if att else None)
+            att_st = att["status"] if att else None
         hid = str(c["host_id"]) if c.get("host_id") else None
         iid = str(c["instance_id"]) if c.get("instance_id") else None
         explicit_rc = int(c.get("reuse_count") or 0)
@@ -5882,6 +5896,7 @@ def _pool_warm_cards_preview(
             "current_job": job_n,
             "current_user": sub_u,
             "attempt_id": aid,
+            "attempt_status": att_st,
             "kill_stage": kstage,
             "started_at": c.get("assigned_at") or c.get("started_at") or (att["start_ts"] if att else None) or c.get("created_at"),
             "idle_since": c.get("idle_since"),
@@ -6031,7 +6046,7 @@ def _pool_series_gpu_vram(
         wins = host_windows.get(hid)
         if not wins:
             return False
-        return any(w0 - 60.0 <= rt <= w1 + 60.0 for w0, w1 in wins)
+        return any(w0 <= rt <= w1 for w0, w1 in wins)
 
     sdir = state_dir() / "series"
     series_has_gpu: set[tuple[str, int]] = set()
@@ -6080,7 +6095,10 @@ def _pool_series_gpu_vram(
                 continue
             rtf = float(rt)
             aid_r = str(rec.get("attempt_id") or "").strip()
-            if not ((aid_r and aid_r in pool_attempt_ids) or _in_win(hid, rtf)):
+            if aid_r:
+                if aid_r not in pool_attempt_ids:
+                    continue
+            elif not _in_win(hid, rtf):
                 continue
             idx = int((rtf - start_ts) // step_s)
             if not (0 <= idx < n_slots):
@@ -6259,9 +6277,10 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             lots = EP.colab_lots(raw_ps, now)
             next_lot = next((x for x in lots if x.get("exp") is not None), None)
             pre_open = any(x.get("pre") for x in lots) or (not lots and not raw_ps.get("subscription"))
-            expire_at = raw_ps.get("expire_at")
-            if expire_at is None and isinstance(next_lot, Mapping) and next_lot.get("exp") is not None:
-                expire_at = next_lot["exp"]
+            raw_expire_at = raw_ps.get("expire_at")
+            eff_expire_at = next_lot.get("exp_date") if (isinstance(next_lot, Mapping) and next_lot.get("exp_date")) else raw_expire_at
+            eff_req_drive = _pool_requires_drive_sync_from_ps(raw_ps)
+            raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
             pinfo_raw = hsum.get("provider_info")
             pinfo: dict[str, Any] | None = dict(pinfo_raw) if isinstance(pinfo_raw, Mapping) else None
             if pinfo is not None and not is_own:
@@ -6281,7 +6300,8 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "default_timeout_min": p["default_timeout_min"],
                 "default_max_cu": p["default_max_cu"],
                 "idle_release_s": p["idle_release_s"],
-                "require_drive_sync": bool(p.get("require_drive_sync")),
+                "require_drive_sync": raw_req_drive,
+                "effective_require_drive_sync": eff_req_drive,
                 "queues_count": p["queues_count"],
                 "job_counts": p["job_counts"],
                 "active_leases": p["active_leases"],
@@ -6292,7 +6312,8 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "active": raw_ps.get("active"),
                 "updated": raw_ps.get("updated"),
                 "sync_stale": sync_stale,
-                "expire_at": expire_at,
+                "expire_at": raw_expire_at if is_own else None,
+                "effective_expire_at": eff_expire_at,
                 "provider_online": hsum["provider_online"],
                 "provider_info": pinfo,
                 "warm_cards_count": hsum["warm_cards_count"],
@@ -8120,12 +8141,8 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
-def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
-    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
-    row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
-    if row is None:
-        return False
-    ps = _json_loads_dict(row[0])
+def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
+    """从 provider_state 判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（唯一实现）。"""
     if isinstance(ps.get("require_drive_sync"), bool):
         return bool(ps["require_drive_sync"])
     if ps.get("drive_sync") is True:
@@ -8139,6 +8156,14 @@ def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> boo
     ):
         return True
     return False
+
+
+def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
+    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
+    row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+    if row is None:
+        return False
+    return _pool_requires_drive_sync_from_ps(_json_loads_dict(row[0]))
 
 
 def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:

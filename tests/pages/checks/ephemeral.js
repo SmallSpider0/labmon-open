@@ -1050,14 +1050,19 @@ module.exports = function register(ctx) {
     has(hColab, "users/dave/", "离池成员残留提示应给出对应目录");
     has(hColab, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
     has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
+    has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
+    has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
+    has(hColab, "尚未同步本池 Google Drive 空间摘要", "默认零值 drive_summary{at:null,shared:0,trash:0} 应展示未同步态");
+    has(hColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
+    ok(!hColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
     has(hColab, "--pool-root", "Drive 扫描指引应包含 --pool-root 参数");
     ok(!hColab.includes("1 位搭档") && !hColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
     for (const m of hColab.matchAll(/<table\b/g)) {
       ok(hColab.slice(Math.max(0, m.index - 120), m.index).includes('class="scroll"'), "#1173 #/colab 中每个 table 必须包裹在 .scroll 内");
     }
 
-    // 2b. 队列与热卡写接口真实契约（queue/kill host 带清单、queue/move 带 from_host/before、adopt 保留字面 colab:）
-    await run(C, 'colabPoolAct("kill-keep", {cpid: "colab:boss", proj: "proj-a", jobs: "colab.txt", job: "exp_hot_4"})');
+    // 2b. 队列与热卡写接口真实契约（受管热卡必须带 managed=1 与 aid 才走 queue/kill；普通临时机走 ephemeral/stop）
+    await run(C, 'colabPoolAct("kill-keep", {cpid: "colab:boss", managed: "1", proj: "proj-a", jobs: "colab.txt", job: "exp_hot_4", aid: "att-4"})');
     const killCall = calls.find(([u]) => u === "api/queue/kill");
     ok(killCall && killCall[1].host === "colab:boss:colab.txt" && killCall[1].release === false && killCall[1].jobs === undefined,
       "queue/kill 必须把清单编码进 host=colab:boss:colab.txt 且不传无效 jobs 字段：" + JSON.stringify(killCall));
@@ -1099,6 +1104,12 @@ module.exports = function register(ctx) {
     has(hEdit, "labmon colab host run --pool colab:boss", "供给端启动命令须为真实 CLI 命令 labmon colab host run --pool");
     ok(!hEdit.includes("colab provider run"), "严禁出现不存在的 labmon colab provider run 命令");
     has(hEdit, "轮换供给端令牌", "configured=true 时按钮应为轮换供给端令牌");
+    ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
+      "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");
+    // 取消勾选 Drive 同步应提交 require_drive_sync: false；移除成员警示应写明取消排队与停止在跑
+    run(C, 'colabEditUserPick("toggle", "bob")');
+    has(el(C, "drwp").innerHTML, "立即取消其在本池的全部排队任务、停止正在运行的任务", "移除成员警示应说明真实取消/停止后果");
+    run(C, 'colabEditUserPick("toggle", "bob")');
     // 筛选 carol 后点全选：必须保留原有 amy、bob（取并集）
     run(C, 'CED.pickQ = "carol"; colabEditUserPick("all", "")');
     ok(run(C, 'CED.form.members.includes("amy") && CED.form.members.includes("bob") && CED.form.members.includes("carol")'),
@@ -1110,12 +1121,12 @@ module.exports = function register(ctx) {
     // 非法发放日拦截
     run(C, 'CED.form.sub_grant_day = "35"; CED.form.sub_monthly_cu = "500"; colabEditAct("save")');
     ok(run(C, 'Boolean(CED.err && CED.err.includes("1–31"))'), "非法发放日 35 应拦截报错");
-    // 恢复订阅并仅改并发上限 -> 只提交脏字段 max_concurrent 与新增成员 carol
-    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = "500"; CED.form.max_concurrent = "4"');
+    // 恢复订阅并改并发上限 + 显式取消 Drive 同步 -> 有订阅无手填 expire_at 不误报错，只提交脏字段
+    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = "500"; CED.form.max_concurrent = "4"; CED.form.require_drive_sync = false');
     await run(C, 'colabEditAct("save")');
     const cfgCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
-    ok(cfgCall && cfgCall[1].max_concurrent === 4 && Object.keys(cfgCall[1]).length === 1,
-      "编辑保存应仅提交实际修改的脏字段：" + JSON.stringify(cfgCall));
+    ok(cfgCall && cfgCall[1].max_concurrent === 4 && cfgCall[1].require_drive_sync === false && Object.keys(cfgCall[1]).length === 2,
+      "编辑保存应仅提交实际修改的脏字段（含显式关闭 require_drive_sync）：" + JSON.stringify(cfgCall));
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "应新增成员 carol");
     // 令牌轮换应走 rotate（读 configured=true）
     await run(C, 'colabEditAct("tok-issue")');
@@ -1140,6 +1151,10 @@ module.exports = function register(ctx) {
     ok(preTxt.includes("epoch 1/10 <img src=x onerror=alert(1)>"), "尾日志纯文本应经 textContent 完整保留且不执行 HTML");
     ok(!el(C, "drwp").innerHTML.includes("<img src=x"), "尾日志容器绝不可注入未转义 HTML 标签");
     ok(calls.some(([u]) => u.startsWith("api/queue/log?") && u.includes("attempt_id=att-4")), "尾日志抽屉应按 attempt_id 请求 /api/queue/log");
+    // 验证关闭自动滚底时刷新日志保留原 scrollTop
+    run(C, 'WLT.autoScroll = false; const pre = document.getElementById("logtail-pre"); if (pre) pre.scrollTop = 42;');
+    await run(C, 'logTailRefreshWork()');
+    ok(run(C, 'document.getElementById("logtail-pre")?.scrollTop === 42'), "关闭自动滚底后刷新应保留原 scrollTop 位置");
     // 验证 copyText 可用且不抛 ReferenceError
     ok(typeof run(C, 'typeof copyText') === "string" && run(C, 'typeof copyText') === "function", "common.js 应提供全局 copyText");
     // 验证后端真实离线契约 online=false + offline_notice

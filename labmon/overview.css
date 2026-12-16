@@ -1139,6 +1139,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .ph-foot { flex-wrap: wrap; min-height: 0; }
   .ph-foot .ph-stat { white-space: normal; }
   .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
+  .colab-pool-card .ph-foot { flex-wrap: nowrap; min-height: 26px; }
+  .colab-pool-card .ph-leg-scroll { flex-wrap: nowrap; overflow-x: auto; }
   .ph-u-ctrl { margin-left: auto; }
 }
 .pm-idle-note { padding: 4px 0 2px; }
@@ -2630,6 +2632,14 @@ body.more-open { overflow: hidden; }
   .dku.storage-bktbl td:first-child { grid-column: 1 / -1; }
   .dku.storage-bktbl td.dkb { min-width: 0; }
   .dku.storage-bktbl td:nth-child(3) { justify-self: end; white-space: nowrap; }
+  /* Colab CU 拆账明细表（5 列）：独立样式，首列结算时间全宽，次行 2 列带真实 data-label 网格（#1173） */
+  .colab-ledger-tbl, .colab-ledger-tbl > tbody { display: block; width: 100%; }
+  .colab-ledger-tbl tr:first-child { display: none; }
+  .colab-ledger-tbl tr:not(:first-child) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
+  .colab-ledger-tbl tr:last-child { border-bottom: 0; }
+  .colab-ledger-tbl td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
+  .colab-ledger-tbl td:first-child { grid-column: 1 / -1; color: var(--muted); padding-bottom: 2px; }
+  .colab-ledger-tbl td:not(:first-child)::before { content: attr(data-label); display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
   /* 共享盘「本人目录」/人员抽屉（6 列）：首列目录名全宽，其余指标 3 列带标签网格行，零重叠零挤压（#768） */
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl),
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl) > tbody { display: block; width: 100%; }
@@ -2738,6 +2748,7 @@ body.more-open { overflow: hidden; }
 .colab-exp-bad { color: var(--bad); font-weight: 600; }
 .colab-exp-warn { color: var(--warn); font-weight: 600; }
 .logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
+.ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
 .logtail-wrap { display: flex; flex-direction: column; gap: 8px; }
 .logtail-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
 .logtail-meta { min-width: 0; overflow-wrap: anywhere; }

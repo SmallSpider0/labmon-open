@@ -247,13 +247,13 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             if not isinstance(raw_p, dict):
                 continue
             mems_low = {str(m).lower() for m in (raw_p.get("members") or [])}
-            is_adm_demo = ident.role == "admin" and ident.name == "boss"
-            if ident.name.lower() not in mems_low and not (is_adm_demo and raw_p.get("pool_id") == "colab:amy"):
+            if ident.name.lower() not in mems_low:
                 continue
             p_copy = _cp.deepcopy(raw_p)
             is_own = str(p_copy.get("owner") or "").lower() == ident.name.lower()
             p_copy["is_owner"] = is_own
             if not is_own:
+                p_copy["expire_at"] = None
                 for priv_k in ("subscription", "lots", "next_lot", "pre_open", "drive"):
                     p_copy.pop(priv_k, None)
                 if isinstance(p_copy.get("provider_info"), dict):

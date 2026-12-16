@@ -417,7 +417,7 @@ const HELP_TIPS = {
     title: "Google Drive 空间怎么更新与清理",
     def: "空间统计可能包含回收站与共享池成员目录的占用。",
     pts: [
-      "清理后跑 labmon colab sync --scan-drive 更新按人用量。",
+      "清理后跑 colab sync --scan-drive --pool-root 更新。",
     ],
     sec: "standalone",
     deep: "colab",

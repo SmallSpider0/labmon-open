@@ -1454,8 +1454,119 @@ function poolHistUsageCtrl(p, st) {
   ).join("");
   return `<div class="ph-u-ctrl"><div class="ph-mgrp" role="group" aria-label="统计口径">${btns}</div>${helpTip("pool_hist_usage")}</div>`;
 }
-function poolHistUsageSvg(p, ser, st, adminView) {
+function poolHistStackedChart(cfg) {
   const PW = 500, PH = 160;
+  const tsArr = Array.isArray(cfg.tsArr) ? cfg.tsArr : [];
+  const n = tsArr.length;
+  const series = Array.isArray(cfg.series) ? cfg.series : [];
+  const focused = cfg.focus ? series.find(sr => sr.key === cfg.focus) || null : null;
+  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
+  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
+  const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
+  const tickFmt = typeof cfg.tickFmt === "function" ? cfg.tickFmt : poolHistTickFmt;
+  const xLabels = [...new Set(xTickIdxs)].map(ix => tickFmt(tsArr[ix], cfg.range));
+  const bucketS = Number(cfg.bucketS || 600);
+  const endCap = typeof cfg.endCap === "number" && Number.isFinite(cfg.endCap) ? cfg.endCap : null;
+  const tipRange = cfg.tipRange || cfg.range;
+  let yMax = 1, layersHtml = "", overlayHtml = "", grp = "", ariaLbl = "";
+  if (focused) {
+    const fVals = Array.from({length: n}, (_, i) => Math.max(0, Number(focused.vals[i]) || 0));
+    const fill = focused.fill || focused.color;
+    yMax = poolHistNiceMax(Math.max(...fVals, 0), cfg.soloMinMax ?? 0.2);
+    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
+    const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
+    let soloHtml = "";
+    if (n === 1) {
+      const yTop = Y(fVals[0]);
+      layersHtml = `<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, PH - yTop)}" fill="${fill}" fill-opacity="${fill.startsWith("url(") ? "0.75" : "0.22"}" stroke="none"/>`;
+      soloHtml = `<i class="ph-solo" style="left:${xPct(0)}%;top:${yPct(fVals[0])}%;background:${focused.color}" aria-hidden="true"></i>`;
+    } else {
+      const pts = fVals.map((v, i) => `${X(i)},${Y(v)}`);
+      layersHtml = `<path d="M${X(0)},${PH}L${pts.join("L")}L${X(n - 1)},${PH}Z" fill="${fill}" fill-opacity="${fill.startsWith("url(") ? "0.75" : "0.22"}" stroke="none"/>`
+        + `<path d="M${pts.join("L")}" fill="none" stroke="${focused.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
+    }
+    overlayHtml = `${soloHtml}<i class="ph-dot" style="--dot-c:${focused.color}" hidden aria-hidden="true"></i>`;
+    grp = `${cfg.grpPrefix}:${focused.key}`;
+    ariaLbl = `${cfg.ariaTitle} ${focused.label} 历史趋势`;
+    PHKG[grp] = {
+      n, xOf: i => X(i), xPct: i => xPct(i), yPct: i => yPct(fVals[i]),
+      at: i => {
+        if (i < 0 || i >= n) return "";
+        const head = poolHistRangeTip(tsArr[i], bucketS, tipRange, endCap);
+        return cfg.soloTipFn(head, focused, fVals[i]);
+      },
+    };
+  } else {
+    const stackSeries = series.filter(sr => sr.tot > 0 || (Array.isArray(sr.vals) && sr.vals.some(v => Number(v) > 0)));
+    const totals = new Array(n).fill(0);
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (const sr of stackSeries) s += Math.max(0, Number(sr.vals[i]) || 0);
+      totals[i] = s;
+    }
+    yMax = poolHistNiceMax(Math.max(...totals, 0), cfg.stackMinMax ?? 1);
+    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
+    const acc = new Array(n).fill(0);
+    const layers = [];
+    for (const sr of stackSeries) {
+      const base = acc.slice();
+      const fill = sr.fill || sr.color;
+      for (let i = 0; i < n; i++) acc[i] += Math.max(0, Number(sr.vals[i]) || 0);
+      if (n === 1) {
+        const yTop = Y(acc[0]), yBot = Y(base[0]);
+        layers.push(`<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, yBot - yTop)}" fill="${fill}" fill-opacity="${sr.hatch ? "0.75" : "0.52"}" stroke="${sr.color}" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
+      } else {
+        const topPts = acc.map((v, i) => `${X(i)},${Y(v)}`);
+        const botPts = base.map((v, i) => `${X(i)},${Y(v)}`).reverse();
+        layers.push(`<path d="M${topPts.join("L")}L${botPts.join("L")}Z" fill="${fill}" fill-opacity="${sr.hatch ? "0.85" : "0.42"}" stroke="none"/>`
+          + `<path d="M${topPts.join("L")}" fill="none" stroke="${sr.color}" stroke-width="1.2" opacity="0.85" vector-effect="non-scaling-stroke"/>`);
+      }
+    }
+    layersHtml = layers.join("");
+    grp = cfg.grpPrefix;
+    ariaLbl = `${cfg.ariaTitle} 历史占用分布`;
+    PHKG[grp] = {
+      n, xOf: i => X(i), xPct: i => xPct(i), yPct: () => null,
+      at: i => {
+        if (i < 0 || i >= n) return "";
+        const head = poolHistRangeTip(tsArr[i], bucketS, tipRange, endCap);
+        const parts = stackSeries
+          .map(sr => ({label: sr.label, v: Math.max(0, Number(sr.vals[i]) || 0)}))
+          .filter(x => x.v > 0.005)
+          .sort((a, b) => b.v - a.v);
+        return cfg.stackTipFn(head, totals[i], parts);
+      },
+    };
+  }
+  const Yg = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
+  const yTicks = [yMax, +(yMax / 2).toFixed(1), 0];
+  const yLabels = yTicks.map(v => cfg.yLabelFmt(v));
+  const gridHtml = yTicks.map(v => {
+    const y = Yg(v);
+    return `<line x1="0" x2="${PW}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+  }).join("");
+  const fAttr = cfg.focusAttr || "data-ph-focus";
+  const idAttr = cfg.idAttr || "data-pid";
+  const pidEsc = esc(cfg.poolId || "");
+  const allTip = cfg.withTips ? ` ${tip("恢复显示全部堆叠视图")}` : "";
+  const allBtn = focused
+    ? `<button type="button" class="ph-leg-all" ${fAttr}="" ${idAttr}="${pidEsc}"${allTip}>全部</button>`
+    : "";
+  const legItems = series.map(sr => {
+    const isOn = !!(focused && focused.key === sr.key);
+    const isDim = !!(focused && focused.key !== sr.key);
+    const dotCls = sr.hatch ? "dot hatch" : "dot";
+    const tAttr = cfg.withTips ? ` ${tip(isOn ? `当前仅看 ${sr.label}，点击恢复全部` : `点击仅看 ${sr.label} 的历史趋势`)}` : "";
+    return `<button type="button" class="ph-leg-btn${isOn ? " on" : ""}${isDim ? " dim" : ""}" aria-pressed="${isOn}" ${fAttr}="${esc(sr.key)}" ${idAttr}="${pidEsc}"${tAttr}><i class="${dotCls}" style="background:${sr.color}"></i><span class="ph-leg-nm">${esc(sr.label)}</span><b class="num">${g1(sr.tot)}</b><span class="mut">${esc(cfg.totUnit || "")}</span></button>`;
+  }).join("");
+  const foot = `<div class="ph-foot ph-foot-usage sm"><div class="ph-leg-scroll" role="group" aria-label="成员图例筛选">${allBtn}${legItems}</div>${cfg.footRightHtml || ""}</div>`;
+  const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(ariaLbl)}">
+    ${cfg.defsHtml || ""}${gridHtml}${layersHtml}
+    <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
+  </svg>`;
+  return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
+}
+function poolHistUsageSvg(p, ser, st, adminView) {
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   const met = st.metric === "cpu" ? "cpu" : "gpu";
@@ -1469,10 +1580,10 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     const mems = Array.isArray(uObj.members) ? uObj.members : [];
     mems.forEach((m, idx) => {
       const vals = Array.isArray(m[met]) ? m[met] : [];
-      const totH = Number(met === "cpu" ? m.cpu_h : m.gpu_h) || 0;
-      if (totH <= 0 && !vals.some(v => v > 0)) return;
+      const tot = Number(met === "cpu" ? m.cpu_h : m.gpu_h) || 0;
+      if (tot <= 0 && !vals.some(v => v > 0)) return;
       const col = m.other ? "var(--faint)" : poolMemColor(m.label || m.key, idx);
-      series.push({key: m.key, label: m.label || m.key, vals, totH, color: col, fill: col, hatch: !!m.other});
+      series.push({key: m.key, label: m.label || m.key, vals, tot, color: col, fill: col, hatch: !!m.other});
     });
   } else if (uObj.scope === "user") {
     const mine = uObj.mine || {}, others = uObj.others || {};
@@ -1481,10 +1592,10 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     const mH = Number(met === "cpu" ? mine.cpu_h : mine.gpu_h) || 0;
     const oH = Number(met === "cpu" ? others.cpu_h : others.gpu_h) || 0;
     if (mH > 0 || mVals.some(v => v > 0)) {
-      series.push({key: "mine", label: "我的占用", vals: mVals, totH: mH, color: "var(--accent)", fill: "var(--accent)", hatch: false});
+      series.push({key: "mine", label: "我的占用", vals: mVals, tot: mH, color: "var(--accent)", fill: "var(--accent)", hatch: false});
     }
     if (oH > 0 || oVals.some(v => v > 0)) {
-      series.push({key: "others", label: "他人合计", vals: oVals, totH: oH, color: "var(--muted)", fill: `url(#${hatchId})`, hatch: true});
+      series.push({key: "others", label: "他人合计", vals: oVals, tot: oH, color: "var(--muted)", fill: `url(#${hatchId})`, hatch: true});
     }
   }
   const ctrlHtml = poolHistUsageCtrl(p, st);
@@ -1495,120 +1606,39 @@ function poolHistUsageSvg(p, ser, st, adminView) {
       foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">与累计用量同口径</span><span class="sp"></span>${ctrlHtml}</div>`,
     };
   }
-  const focused = st.focus ? series.find(sr => sr.key === st.focus) || null : null;
-  if (st.focus && !focused) st.focus = null;
-  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
-  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
-  const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
-  const bucketS = Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600));
-  const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
-  let yMax = 1, layersHtml = "", overlayHtml = "", grp = "", ariaLbl = "";
-  if (focused) {
-    const fVals = Array.from({length: n}, (_, i) => Math.max(0, Number(focused.vals[i]) || 0));
-    const maxVal = Math.max(...fVals, 0);
-    yMax = poolHistNiceMax(maxVal, met === "gpu" ? 0.2 : 1);
-    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-    const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
-    let soloHtml = "";
-    if (n === 1) {
-      const yTop = Y(fVals[0]);
-      layersHtml = `<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, PH - yTop)}" fill="${focused.fill}" fill-opacity="${focused.fill.startsWith("url(") ? "0.75" : "0.22"}" stroke="none"/>`;
-      soloHtml = `<i class="ph-solo" style="left:${xPct(0)}%;top:${yPct(fVals[0])}%;background:${focused.color}" aria-hidden="true"></i>`;
-    } else {
-      const pts = fVals.map((v, i) => `${X(i)},${Y(v)}`);
-      layersHtml = `<path d="M${X(0)},${PH}L${pts.join("L")}L${X(n - 1)},${PH}Z" fill="${focused.fill}" fill-opacity="${focused.fill.startsWith("url(") ? "0.75" : "0.22"}" stroke="none"/>`
-        + `<path d="M${pts.join("L")}" fill="none" stroke="${focused.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
-    }
-    overlayHtml = `${soloHtml}<i class="ph-dot" style="--dot-c:${focused.color}" hidden aria-hidden="true"></i>`;
-    grp = `ph:${p.id}:${st.range}:usage:${met}:${focused.key}`;
-    ariaLbl = `${p.label || p.id} ${focused.label} 历史占用趋势`;
-    const rngLbl = st.range === "7d" ? "近 7 天" : "近 24 小时";
-    const metLbl = met === "cpu" ? "等效占核" : "等效占卡";
-    PHKG[grp] = {
-      n,
-      xOf: i => X(i),
-      xPct: i => xPct(i),
-      yPct: i => yPct(fVals[i]),
-      at: i => {
-        if (i < 0 || i >= n) return "";
-        const head = poolHistRangeTip(tsArr[i], bucketS, st.range, endCap);
-        const v = fVals[i];
-        const valLine = v <= 0.005 ? `${focused.label}：该时段无占用` : `${focused.label} ${metLbl}：${g1(v)} ${unit}`;
-        return `${head}\n${valLine}\n${rngLbl}累计：${g1(focused.totH)} ${unitH}`;
-      },
-    };
-  } else {
-    const totals = new Array(n).fill(0);
-    for (let i = 0; i < n; i++) {
-      let s = 0;
-      for (const sr of series) s += Math.max(0, Number(sr.vals[i]) || 0);
-      totals[i] = s;
-    }
-    const maxTot = Math.max(...totals, 0);
-    yMax = poolHistNiceMax(maxTot, met === "gpu" ? Math.min(Number(p.gpus || 1), 1) : 2);
-    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-    const acc = new Array(n).fill(0);
-    const layers = [];
-    for (const sr of series) {
-      const base = acc.slice();
-      for (let i = 0; i < n; i++) acc[i] += Math.max(0, Number(sr.vals[i]) || 0);
-      if (n === 1) {
-        const yTop = Y(acc[0]), yBot = Y(base[0]);
-        layers.push(`<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, yBot - yTop)}" fill="${sr.fill}" fill-opacity="${sr.hatch ? "0.75" : "0.52"}" stroke="${sr.color}" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
-      } else {
-        const topPts = acc.map((v, i) => `${X(i)},${Y(v)}`);
-        const botPts = base.map((v, i) => `${X(i)},${Y(v)}`).reverse();
-        layers.push(`<path d="M${topPts.join("L")}L${botPts.join("L")}Z" fill="${sr.fill}" fill-opacity="${sr.hatch ? "0.85" : "0.42"}" stroke="none"/>`
-          + `<path d="M${topPts.join("L")}" fill="none" stroke="${sr.color}" stroke-width="1.2" opacity="0.85" vector-effect="non-scaling-stroke"/>`);
-      }
-    }
-    layersHtml = layers.join("");
-    grp = `ph:${p.id}:${st.range}:usage:${met}`;
-    ariaLbl = `${p.label || p.id} 历史占用分布`;
-    PHKG[grp] = {
-      n,
-      xOf: i => X(i),
-      xPct: i => xPct(i),
-      yPct: () => null,
-      at: i => {
-        if (i < 0 || i >= n) return "";
-        const head = poolHistRangeTip(tsArr[i], bucketS, st.range, endCap);
-        const tot = totals[i];
-        if (tot <= 0.005) return `${head}\n该时段无${adminView ? "成员" : ""}占用记录`;
-        const parts = series
-          .map(sr => ({label: sr.label, v: Math.max(0, Number(sr.vals[i]) || 0)}))
-          .filter(x => x.v > 0.005)
-          .sort((a, b) => b.v - a.v);
-        const lines = parts.map(x => `· ${x.label}：${g1(x.v)} ${unit}`);
-        return `${head} · 合计 ${g1(tot)} ${unit}\n${lines.join("\n")}`;
-      },
-    };
-  }
-  const Yg = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-  const yTicks = [yMax, +(yMax / 2).toFixed(1), 0];
-  const yLabels = yTicks.map(v => `${Number.isInteger(v) ? v : g1(v)}${unit}`);
-  const gridHtml = yTicks.map(v => {
-    const y = Yg(v);
-    return `<line x1="0" x2="${PW}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
-  }).join("");
-  const allBtn = focused
-    ? `<button type="button" class="ph-leg-all" data-ph-focus="" data-pid="${esc(p.id)}" ${tip("恢复显示全部堆叠视图")}>全部</button>`
-    : "";
-  const legItems = series.map(sr => {
-    const isOn = !!(focused && focused.key === sr.key);
-    const isDim = !!(focused && focused.key !== sr.key);
-    const dotCls = sr.hatch ? "dot hatch" : "dot";
-    const tipTxt = isOn ? `当前仅看 ${sr.label}，点击恢复全部` : `点击仅看 ${sr.label} 的历史趋势`;
-    return `<button type="button" class="ph-leg-btn${isOn ? " on" : ""}${isDim ? " dim" : ""}" aria-pressed="${isOn}" data-ph-focus="${esc(sr.key)}" data-pid="${esc(p.id)}" ${tip(tipTxt)}><i class="${dotCls}" style="background:${sr.color}"></i><span class="ph-leg-nm">${esc(sr.label)}</span><b class="num">${g1(sr.totH)}</b><span class="mut">${unitH}</span></button>`;
-  }).join("");
-  const foot = `<div class="ph-foot ph-foot-usage sm"><div class="ph-leg-scroll" role="group" aria-label="成员图例筛选">${allBtn}${legItems}</div>${ctrlHtml}</div>`;
-  const defs = `<defs><pattern id="${esc(hatchId)}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--muted)" fill-opacity="0.22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-opacity="0.55" stroke-width="2" vector-effect="non-scaling-stroke"/></pattern></defs>`;
-  const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(ariaLbl)}">
-    ${defs}${gridHtml}${layersHtml}
-    <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
-  </svg>`;
-  return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
+  if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
+  const rngLbl = st.range === "7d" ? "近 7 天" : "近 24 小时";
+  const metLbl = met === "cpu" ? "等效占核" : "等效占卡";
+  const defsHtml = `<defs><pattern id="${esc(hatchId)}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--muted)" fill-opacity="0.22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-opacity="0.55" stroke-width="2" vector-effect="non-scaling-stroke"/></pattern></defs>`;
+  return poolHistStackedChart({
+    tsArr,
+    series,
+    focus: st.focus,
+    range: st.range,
+    tipRange: st.range,
+    bucketS: Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600)),
+    endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
+    soloMinMax: met === "gpu" ? 0.2 : 1,
+    stackMinMax: met === "gpu" ? Math.min(Number(p.gpus || 1), 1) : 2,
+    grpPrefix: `ph:${p.id}:${st.range}:usage:${met}`,
+    ariaTitle: p.label || p.id,
+    yLabelFmt: v => `${Number.isInteger(v) ? v : g1(v)}${unit}`,
+    totUnit: unitH,
+    focusAttr: "data-ph-focus",
+    idAttr: "data-pid",
+    poolId: p.id,
+    withTips: true,
+    defsHtml,
+    footRightHtml: ctrlHtml,
+    soloTipFn: (head, focused, v) => {
+      const valLine = v <= 0.005 ? `${focused.label}：该时段无占用` : `${focused.label} ${metLbl}：${g1(v)} ${unit}`;
+      return `${head}\n${valLine}\n${rngLbl}累计：${g1(focused.tot)} ${unitH}`;
+    },
+    stackTipFn: (head, tot, parts) => {
+      if (tot <= 0.005) return `${head}\n该时段无${adminView ? "成员" : ""}占用记录`;
+      return `${head} · 合计 ${g1(tot)} ${unit}\n${parts.map(x => `· ${x.label}：${g1(x.v)} ${unit}`).join("\n")}`;
+    },
+  });
 }
 function poolHistPanel(p, adminView) {
   const st = poolHistState(p.id);
@@ -1690,7 +1720,18 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       const utilTxt = c.utilV != null ? c.util : "—";
       const ubar = segBar([{w: uPct, bg: c.bg}], {cls: "bar ps-bar ps-bar-u"});
       const vbar = segBar([{w: c.vPct, bg: c.bg, op: 0.52}], {cls: "bar ps-bar"});
-      return `<div class="pslot ${cls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">算</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">存</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
+      const ltBtn = c.kind === "run" && c.job?.project && c.job?.name && !isOtherJob(c.job) && visibleProject(c.job.project)
+        ? logTailBtn({
+          project: c.job.project,
+          host: h.id,
+          jobs: c.job.queue || "",
+          job: c.job.name,
+          attempt_id: c.job.attempt_id || "",
+          root: c.job.root || "",
+          artifact_dir: c.job.artifact_dir || "",
+        }, {label: "日志", cls: "btn mini-btn logtail-btn ps-lt"})
+        : "";
+      return `<div class="pslot ${cls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}${ltBtn}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">算</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">存</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
     }).join("")}</div>`;
   } else {
     slotsHtml = `<div class="prc-empty sm mut">在线 · 空 ${h.free_gpus}/${h.gpus} 卡</div>`;

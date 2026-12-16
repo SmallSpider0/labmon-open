@@ -1377,6 +1377,10 @@ function diskLine(h, opts = {}) {
 // 没有 lot 时（还没开始记账）按手填的 expireAt 提醒整份余额
 function colabExpireInfo(expireAt, nowSec, lot) {
   if (lot) expireAt = lot.exp_date;
+  if (typeof expireAt === "number" && Number.isFinite(expireAt) && expireAt > 0) {
+    const d = new Date(expireAt * 1000);
+    expireAt = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
   if (!expireAt || typeof expireAt !== "string") return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expireAt.trim());
   if (!m) return null;
@@ -1412,7 +1416,9 @@ function colabSyncStale(c) {
 // 个人 Colab 当前应展示的到期信息（唯一实现，#700、#775）：优先服务端批次账 next_lot，其次受 pre_open 门控的手填 expire_at
 function colabExpireFor(c, nowSec) {
   if (!c) return null;
-  return c.next_lot ? colabExpireInfo(null, nowSec, c.next_lot) : (c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null);
+  if (c.next_lot) return colabExpireInfo(null, nowSec, c.next_lot);
+  if (c.effective_expire_at != null && c.effective_expire_at !== "") return colabExpireInfo(c.effective_expire_at, nowSec);
+  return c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null;
 }
 // 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
 function colabStatItems(c, nowSec) {
@@ -3393,15 +3399,16 @@ async function logTailFetch(q, opts = {}) {
  * @param {string | null | undefined} text
  * @param {boolean} [autoScroll]
  * @param {ParentNode | null} [root]
+ * @param {number | null} [savedScrollTop]
  */
-function logTailFillPre(text, autoScroll = true, root = null) {
+function logTailFillPre(text, autoScroll = true, root = null, savedScrollTop = null) {
   const scope = root && typeof root.querySelector === "function" ? root : (typeof document !== "undefined" ? document : null);
   const pre = /** @type {HTMLElement | null} */ (
     (scope ? scope.querySelector("#logtail-pre") : null)
     || (typeof document !== "undefined" ? document.getElementById?.("logtail-pre") : null)
   );
   if (!pre) return;
-  const prevTop = pre.scrollTop;
+  const prevTop = savedScrollTop != null && Number.isFinite(savedScrollTop) ? savedScrollTop : pre.scrollTop;
   pre.textContent = String(text || "");
   if (autoScroll) pre.scrollTop = pre.scrollHeight;
   else pre.scrollTop = prevTop;

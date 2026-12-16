@@ -1112,6 +1112,8 @@ function renderKpiModal(keepScroll = false) {
     : (KPI_OPEN ? KPI_MAP[KPI_OPEN] : null);
   if (!item) { closeKpi(); return; }
   const prevTop = keepScroll ? bd.scrollTop : 0;
+  const oldPre = keepScroll && isLt ? (bd.querySelector?.("#logtail-pre") || document.getElementById?.("logtail-pre")) : null;
+  const prevPreTop = oldPre ? oldPre.scrollTop : null;
   bg.dataset.mode = isLt ? "logtail" : "kpi";
   t.textContent = item.title;
   if (helpEl) {
@@ -1122,7 +1124,7 @@ function renderKpiModal(keepScroll = false) {
     }
   }
   bd.innerHTML = item.body;
-  if (isLt && PG_LT?.data?.text) logTailFillPre(PG_LT.data.text, PG_LT.autoScroll !== false, bd);
+  if (isLt && PG_LT?.data?.text) logTailFillPre(PG_LT.data.text, PG_LT.autoScroll !== false, bd, prevPreTop);
   bg.hidden = false;
   setAppInert(true);
   bindKpiViewport(true);

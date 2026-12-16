@@ -1648,6 +1648,8 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         # 写入真实上游字段 s/t/u（GPU 利用率）与 vram_peak（GiB，A100=40G -> 50%）
         DB.keep_usage("vm-ser-1", [
             {"s": T0 - 1700, "t": T0 - 1200, "p": "proj-a", "n": "j1", "queue": "ephemeral", "u": 72.0, "vram_peak": 20.0, "accel": "A100", "eph": 1, "attempt_id": att["attempt_id"]},
+            # 同机但属于其他 attempt_id 的记录，即使时间落在租约窗内也绝不串入本池统计
+            {"s": T0 - 1650, "t": T0 - 1500, "p": "proj-a", "n": "j_other_att", "queue": "ephemeral", "u": 5.0, "vram_peak": 2.0, "accel": "A100", "eph": 1, "attempt_id": "att-foreign"},
             # 池租约窗外更早记录且无本池 attempt_id，不应串入本池统计
             {"s": T0 - 7800, "t": T0 - 7200, "p": "proj-a", "n": "j_old", "queue": "ephemeral", "u": 10.0, "vram_peak": 4.0, "accel": "A100", "eph": 1},
         ], t=T0, keep_s=86400 * 30)
@@ -1695,3 +1697,36 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             self.assertEqual(q_by_u.get("alice"), 2)
             self.assertEqual(len(items), 1)
             self.assertTrue(items[0]["locked"])
+
+    def test_1173_r2_http_403_and_projection_invariants(self) -> None:
+        """#1173 R2：真实 HTTP /series /host /ledger 非成员与非成员管理员 403；effective_expire_at/effective_require_drive_sync 与 warm_idle 清洗。"""
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 500.0}, "balance": 120.0}, t=T0 + 2)
+        with DB.colab_write_tx("写入隐式 drive_sync") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            ps["drive_sync"] = True
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        p_own = CLP.overview_pools_for_user(alice)[0]
+        self.assertIsNone(p_own["expire_at"])
+        self.assertTrue(bool(p_own["effective_expire_at"]))
+        self.assertIsNone(p_own["require_drive_sync"])
+        self.assertTrue(p_own["effective_require_drive_sync"])
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            idle_grab = {"warm_cards": {"s1": {"host_id": "vm-i", "state": "warm_idle", "project": "proj-a", "job_name": "old_j", "attempt_id": "att-old"}}}
+            wc_idle = CLP._pool_warm_cards_preview(conn, "colab:alice", idle_grab)[0]
+            self.assertIsNone(wc_idle["project"])
+            self.assertIsNone(wc_idle["job_name"])
+            self.assertIsNone(wc_idle["attempt_id"])
+        srv = fixtures.board(self)
+        port = srv.server_address[1]
+        tok_alice = fixtures.make_token("alice", "user", ("read", "project"))
+        tok_carol = fixtures.make_token("carol", "user", ("read", "project"))
+        tok_boss = fixtures.make_token("boss", "admin", ("read", "project", "admin"))
+        for path in ("/api/colab/pools/colab:alice/series?range=24h", "/api/colab/pools/colab:alice/host", "/api/colab/pools/colab:alice/ledger"):
+            self.assertEqual(_http_json(port, "GET", path, token=tok_alice)[0], 200, path)
+            self.assertEqual(_http_json(port, "GET", path, token=tok_carol)[0], 403, path)
+            self.assertEqual(_http_json(port, "GET", path, token=tok_boss)[0], 403, path)

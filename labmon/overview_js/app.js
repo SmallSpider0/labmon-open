@@ -310,6 +310,8 @@ function drawer(r) {
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
+  const oldLtPre = d.k === "logtail" ? (pane.querySelector?.("#logtail-pre") || document.getElementById?.("logtail-pre")) : null;
+  const prevLtTop = oldLtPre ? oldLtPre.scrollTop : null;
   if (key !== DKEY || section !== previous) {           // 换了抽屉或抽屉里的选项卡：整块换，从顶上看
     const focus = key === DKEY && pane.contains(document.activeElement);
     pane.dataset.section = section;
@@ -325,7 +327,7 @@ function drawer(r) {
   }
   if (d.k === "help" && typeof helpDrawerSync === "function") helpDrawerSync(pane);
   if (d.k === "logtail" && typeof logTailFillPre === "function" && WLT?.data?.text) {
-    logTailFillPre(WLT.data.text, WLT.autoScroll !== false, pane);
+    logTailFillPre(WLT.data.text, WLT.autoScroll !== false, pane, prevLtTop);
   }
   DKEY = key;
 }

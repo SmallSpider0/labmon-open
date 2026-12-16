@@ -392,7 +392,7 @@ function colabPoolDriveSec(pool, opts = {}) {
     ? Math.max(sumParts, Number(usedRaw) || 0)
     : (total > 0 && freeRaw != null ? Math.max(sumParts, total - Number(freeRaw)) : sumParts);
   const free = freeRaw != null ? Math.max(0, Number(freeRaw) || 0) : (total > 0 ? Math.max(0, total - used) : 0);
-  const hasSync = !!(ds && (ds.at != null || ds.shared != null || ds.trash != null || (rawByUser && Object.keys(rawByUser).length > 0)))
+  const hasSync = !!(ds && (ds.at != null || (rawByUser && Object.keys(rawByUser).length > 0) || sharedGb > 0 || (ds.trash != null && Number(ds.trash) > 0)))
     || !!(rawDr && (rawDr.total_gb > 0 || rawDr.used_gb != null || rawDr.updated_at != null));
   const foldKey = opts.foldKey || `colabDrive:${pool?.pool_id || "default"}`;
   const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {

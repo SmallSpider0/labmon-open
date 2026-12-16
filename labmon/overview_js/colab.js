@@ -105,9 +105,10 @@ function colabNavAlerts() {
   for (const p of pools) {
     if (p.grab_attention) bad += Math.max(1, Number(p.grab_attention.count) || 1);
     const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
-    const rate = typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
+    const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
+    const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
     if (bal !== null && (bal < 10 || (rate && (bal / rate) < 24))) bad += 1;
-    const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
+    const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
     if (exp && (exp.level === "bad" || exp.level === "warn")) bad += 1;
   }
   return bad;
@@ -221,18 +222,17 @@ function colabHistCovText(covered, total, range) {
 }
 
 /**
- * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 poolHistChartHtml/poolHistNiceMax/poolHistRangeTip，严守 #1162 SVG 双门禁）。
+ * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 sched.js 唯一 poolHistStackedChart，严守 #1162 SVG 双门禁）。
  * @param {any} p
  * @param {any} ser
  * @param {{tab: string, range: string, focus: string | null}} st
  */
 function colabHistUsageSvg(p, ser, st) {
-  const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   const rawMems = Array.isArray(ser.members) ? ser.members : [];
   const curMemSet = new Set((p.members || []).map(x => String(x).toLowerCase()));
-  /** @type {Array<{key: string, label: string, vals: number[], tot: number, color: string, inPool: boolean}>} */
+  /** @type {Array<{key: string, label: string, vals: number[], tot: number, color: string, fill: string, hatch: boolean}>} */
   const series = [];
   rawMems.forEach((m, idx) => {
     const vals = Array.isArray(m.cu) ? m.cu : [];
@@ -241,7 +241,7 @@ function colabHistUsageSvg(p, ser, st) {
     const inPool = m.in_pool !== undefined ? !!m.in_pool : curMemSet.has(key.toLowerCase());
     if (tot <= 0 && !vals.some(v => v > 0) && !inPool) return;
     const col = poolMemColor(m.label || key, idx);
-    series.push({key, label: String(m.label || key), vals, tot, color: col, inPool});
+    series.push({key, label: String(m.label || key), vals, tot, color: col, fill: col, hatch: false});
   });
   const rngLbl = st.range === "30d" ? "近 30 天" : st.range === "7d" ? "近 7 天" : "近 24 小时";
   const hasAnyData = series.some(sr => sr.tot > 0 || sr.vals.some(v => v > 0));
@@ -252,99 +252,32 @@ function colabHistUsageSvg(p, ser, st) {
       foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
     };
   }
-  const focused = st.focus ? series.find(sr => sr.key === st.focus) || null : null;
-  if (st.focus && !focused) st.focus = null;
-  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
-  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
-  const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xLabels = [...new Set(xTickIdxs)].map(ix => colabHistTickFmt(tsArr[ix], st.range));
-  const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
-  const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
-  let yMax = 1, layersHtml = "", overlayHtml = "", grp = "", ariaLbl = "";
-  if (focused) {
-    const fVals = Array.from({length: n}, (_, i) => Math.max(0, Number(focused.vals[i]) || 0));
-    yMax = poolHistNiceMax(Math.max(...fVals, 0), 0.2);
-    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-    const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
-    if (n === 1) {
-      const yTop = Y(fVals[0]);
-      layersHtml = `<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, PH - yTop)}" fill="${focused.color}" fill-opacity="0.22" stroke="none"/>`;
-      overlayHtml = `<i class="ph-solo" style="left:${xPct(0)}%;top:${yPct(fVals[0])}%;background:${focused.color}" aria-hidden="true"></i>`;
-    } else {
-      const pts = fVals.map((v, i) => `${X(i)},${Y(v)}`);
-      layersHtml = `<path d="M${X(0)},${PH}L${pts.join("L")}L${X(n - 1)},${PH}Z" fill="${focused.color}" fill-opacity="0.22" stroke="none"/>`
-        + `<path d="M${pts.join("L")}" fill="none" stroke="${focused.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
-    }
-    overlayHtml += `<i class="ph-dot" style="--dot-c:${focused.color}" hidden aria-hidden="true"></i>`;
-    grp = `ch:${p.pool_id}:${st.range}:usage:${focused.key}`;
-    ariaLbl = `${p.label} ${focused.label} CU 消耗趋势`;
-    PHKG[grp] = {
-      n, xOf: i => X(i), xPct: i => xPct(i), yPct: i => yPct(fVals[i]),
-      at: i => {
-        if (i < 0 || i >= n) return "";
-        const head = poolHistRangeTip(tsArr[i], bucketS, st.range === "24h" ? "24h" : "7d", endCap);
-        const v = fVals[i];
-        return `${head}\n${v <= 0.005 ? `${focused.label}：该时段无消耗` : `${focused.label}：${g1(v)} CU`}\n${rngLbl}累计：${g1(focused.tot)} CU`;
-      },
-    };
-  } else {
-    const activeSeries = series.filter(sr => sr.tot > 0 || sr.vals.some(v => v > 0));
-    const totals = new Array(n).fill(0);
-    for (let i = 0; i < n; i++) {
-      let s = 0;
-      for (const sr of activeSeries) s += Math.max(0, Number(sr.vals[i]) || 0);
-      totals[i] = s;
-    }
-    yMax = poolHistNiceMax(Math.max(...totals, 0), 1);
-    const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-    const acc = new Array(n).fill(0);
-    const layers = [];
-    for (const sr of activeSeries) {
-      const base = acc.slice();
-      for (let i = 0; i < n; i++) acc[i] += Math.max(0, Number(sr.vals[i]) || 0);
-      if (n === 1) {
-        const yTop = Y(acc[0]), yBot = Y(base[0]);
-        layers.push(`<rect x="0" y="${yTop}" width="${PW}" height="${Math.max(1, yBot - yTop)}" fill="${sr.color}" fill-opacity="0.52" stroke="${sr.color}" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
-      } else {
-        const topPts = acc.map((v, i) => `${X(i)},${Y(v)}`);
-        const botPts = base.map((v, i) => `${X(i)},${Y(v)}`).reverse();
-        layers.push(`<path d="M${topPts.join("L")}L${botPts.join("L")}Z" fill="${sr.color}" fill-opacity="0.42" stroke="none"/>`
-          + `<path d="M${topPts.join("L")}" fill="none" stroke="${sr.color}" stroke-width="1.2" opacity="0.85" vector-effect="non-scaling-stroke"/>`);
-      }
-    }
-    layersHtml = layers.join("");
-    grp = `ch:${p.pool_id}:${st.range}:usage`;
-    ariaLbl = `${p.label} 成员 CU 占用分布`;
-    PHKG[grp] = {
-      n, xOf: i => X(i), xPct: i => xPct(i), yPct: () => null,
-      at: i => {
-        if (i < 0 || i >= n) return "";
-        const head = poolHistRangeTip(tsArr[i], bucketS, st.range === "24h" ? "24h" : "7d", endCap);
-        const tot = totals[i];
-        if (tot <= 0.005) return `${head}\n该时段无成员消耗记录`;
-        const parts = activeSeries.map(sr => ({label: sr.label, v: Math.max(0, Number(sr.vals[i]) || 0)})).filter(x => x.v > 0.005).sort((a, b) => b.v - a.v);
-        return `${head} · 合计 ${g1(tot)} CU\n${parts.map(x => `· ${x.label}：${g1(x.v)} CU`).join("\n")}`;
-      },
-    };
-  }
-  const Yg = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-  const yTicks = [yMax, +(yMax / 2).toFixed(1), 0];
-  const yLabels = yTicks.map(v => `${Number.isInteger(v) ? v : g1(v)} CU`);
-  const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Yg(v)}" y2="${Yg(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
-  const allBtn = focused
-    ? `<button type="button" class="ph-leg-all" data-ch-focus="" data-cpid="${esc(p.pool_id)}">全部</button>`
-    : "";
-  const legItems = series.map(sr => {
-    const isOn = !!(focused && focused.key === sr.key);
-    const isDim = !!(focused && focused.key !== sr.key);
-    return `<button type="button" class="ph-leg-btn${isOn ? " on" : ""}${isDim ? " dim" : ""}" aria-pressed="${isOn}" data-ch-focus="${esc(sr.key)}" data-cpid="${esc(p.pool_id)}"><i class="dot" style="background:${sr.color}"></i><span class="ph-leg-nm">${esc(sr.label)}</span><b class="num">${g1(sr.tot)}</b><span class="mut">CU</span></button>`;
-  }).join("");
-  const foot = `<div class="ph-foot ph-foot-usage sm"><div class="ph-leg-scroll" role="group" aria-label="成员图例筛选">${allBtn}${legItems}</div></div>`;
-  const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(ariaLbl)}">
-    ${gridHtml}${layersHtml}
-    <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
-  </svg>`;
-  return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
+  if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
+  return poolHistStackedChart({
+    tsArr,
+    series,
+    focus: st.focus,
+    range: st.range,
+    tipRange: st.range === "24h" ? "24h" : "7d",
+    tickFmt: colabHistTickFmt,
+    bucketS: Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600)),
+    endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
+    soloMinMax: 0.2,
+    stackMinMax: 1,
+    grpPrefix: `ch:${p.pool_id}:${st.range}:usage`,
+    ariaTitle: p.label,
+    yLabelFmt: v => `${Number.isInteger(v) ? v : g1(v)} CU`,
+    totUnit: "CU",
+    focusAttr: "data-ch-focus",
+    idAttr: "data-cpid",
+    poolId: p.pool_id,
+    withTips: false,
+    soloTipFn: (head, focused, v) => `${head}\n${v <= 0.005 ? `${focused.label}：该时段无消耗` : `${focused.label}：${g1(v)} CU`}\n${rngLbl}累计：${g1(focused.tot)} CU`,
+    stackTipFn: (head, tot, parts) => {
+      if (tot <= 0.005) return `${head}\n该时段无成员消耗记录`;
+      return `${head} · 合计 ${g1(tot)} CU\n${parts.map(x => `· ${x.label}：${g1(x.v)} CU`).join("\n")}`;
+    },
+  });
 }
 
 /**
@@ -555,10 +488,9 @@ function colabMemberSec(p, liveEntries) {
     const bar = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
     const actTxt = [m.running ? `占 ${m.running} 卡` : "", m.queued ? `排 ${m.queued}` : ""].filter(Boolean).join(" · ") || "空闲";
     return `<div class="pm-row">
-      <span class="pm-nm"><i class="dot" style="background:${col}"></i><b>${esc(m.user)}</b>${roleTag}</span>
-      <span class="pm-b">${bar}</span>
-      <span class="pm-v sm num nw">${g1(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</span>
-      <span class="pm-st sm mut nw">${esc(actTxt)}</span>
+      <div class="pm-who"><i class="dot" style="background:${col}"></i><span class="pm-nm">${esc(m.user)}</span>${roleTag}</div>
+      <div class="pm-bar-wrap">${bar}</div>
+      <div class="pm-stat sm num"><b class="nw">${g1(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
     </div>`;
   }).join("");
   return `<div class="pm-sec">
@@ -594,7 +526,7 @@ function colabCompactResBars(p, liveEntries, now) {
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
   const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
-  const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
+  const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const cuCap = Math.max(bal || 0, Number(p.subscription?.monthly_cu || 100), 100);
   const cuPct = bal != null ? Math.min(100, Math.round(100 * bal / cuCap)) : 0;
   const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
@@ -655,17 +587,19 @@ function colabRacksSec(p, liveEntries, now) {
       : curJ || wc?.state === "busy" ? `<span class="badge b-acc tag-sm">运行中</span>`
       : `<span class="badge b-mute tag-sm">在线</span>`;
 
-    const qProj = wc?.project || wc?.current_project || curJ?.project || h?.project || "";
-    const qJobs = wc?.jobs_name || wc?.current_jobs || curJ?.queue || "";
-    const qJob = wc?.job_name || wc?.current_job || curJ?.name || "";
-    const qUser = wc?.submitted_by || wc?.current_user || "";
-    const qAid = wc?.attempt_id || curJ?.attempt_id || "";
-    const activeJobLabel = qProj && qJob ? `${qProj}/${qJob}` : (curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : "");
+    const wcIdle = isManaged && (wc?.state === "warm_idle" || wc?.state === "resetting");
+    const wcActive = isManaged && ["busy", "running", "start_pending", "stopping"].includes(wc?.state || "");
+    const qProj = wcIdle ? "" : (wc?.project || wc?.current_project || curJ?.project || (!isManaged ? h?.project : "") || "");
+    const qJobs = wcIdle ? "" : (wc?.jobs_name || wc?.current_jobs || curJ?.queue || "");
+    const qJob = wcIdle ? "" : (wc?.job_name || wc?.current_job || curJ?.name || "");
+    const qUser = wcIdle ? "" : (wc?.submitted_by || wc?.current_user || "");
+    const qAid = wcIdle ? "" : (wc?.attempt_id || curJ?.attempt_id || "");
+    const activeJobLabel = wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : ""));
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
           const uPct = g.util != null ? Math.max(0, Math.min(100, Number(g.util))) : 0;
           const vPct = g.total > 0 ? Math.max(0, Math.min(100, 100 * Number(g.used || 0) / Number(g.total))) : 0;
-          const lbl = activeJobLabel || "空闲";
+          const lbl = activeJobLabel || (wcIdle ? "热卡待命" : "空闲");
           const isBusy = !!activeJobLabel;
           const bg = isBusy ? color(qProj || curJ?.project) : "var(--ok)";
           return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}>
@@ -687,16 +621,17 @@ function colabRacksSec(p, liveEntries, now) {
       resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(hm.mUsed)}/${g1(hm.mTot)} G</span></div>`);
     }
     const hasTaskId = !!(qProj && qJobs && qJob);
-    const ltBtn = hasTaskId ? logTailBtn({project: qProj, host: p.pool_id, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}) : "";
+    const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
+    const ltBtn = hasTaskId ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : hid, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}) : "";
     const canCtl = LIVE && (p.is_owner || !qUser || String(qUser).toLowerCase() === String(ME?.name || "").toLowerCase());
-    const stopKeepBtn = canCtl && hasTaskId
-      ? `<button type="button" class="btn mini-btn" data-cp-act="kill-keep" data-cpid="${esc(p.pool_id)}" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}">停单保卡</button>` : "";
+    const stopKeepBtn = canCtl && canPoolKill
+      ? `<button type="button" class="btn mini-btn" data-cp-act="kill-keep" data-cpid="${esc(p.pool_id)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}">停单保卡</button>` : "";
     let relBtn = "";
     if (canCtl) {
-      if (hasTaskId) {
-        relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="${isManaged ? "1" : "0"}" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}">释卡</button>`;
+      if (canPoolKill) {
+        relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}">释卡</button>`;
       } else if (isManaged) {
-        relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(wc?.state === "warm_idle" ? "热卡当前待命，空闲超时后会自动释放" : "尚未确认运行任务身份，暂不可直接释卡")}>释卡</button>`;
+        relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(wcIdle ? "热卡当前待命，空闲超时后会自动释放" : "尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
       } else if (h) {
         relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="0">释卡</button>`;
       }
@@ -756,14 +691,14 @@ function colabCuFoldSec(p, now) {
   let tblHtml = "";
   if (rows.length) {
     const trs = rows.slice(0, 30).map(r => `<tr>
-      <td class="sm nw num">${tsNear(r.t1 || r.t0)}</td>
-      <td class="sm nw"><b>${esc(r.user || "—")}</b></td>
-      <td class="sm">${r.project ? `<b>${esc(r.project)}</b>` : "—"}${r.job_name ? ` / <span class="mono">${esc(r.job_name)}</span>` : ""}</td>
-      <td class="sm nw"><span class="badge b-mute tag-sm">${esc(kindLabel(r.kind))}</span></td>
-      <td class="r sm num nw">${g1(r.cu)} CU</td>
+      <td class="sm nw num" data-label="结算时间">${tsNear(r.t1 || r.t0)}</td>
+      <td class="sm nw" data-label="成员"><b>${esc(r.user || "—")}</b></td>
+      <td class="sm" data-label="项目 / 任务">${r.project ? `<b>${esc(r.project)}</b>` : "—"}${r.job_name ? ` / <span class="mono">${esc(r.job_name)}</span>` : ""}</td>
+      <td class="sm nw" data-label="类型"><span class="badge b-mute tag-sm">${esc(kindLabel(r.kind))}</span></td>
+      <td class="r sm num nw" data-label="分摊 CU">${g1(r.cu)} CU</td>
     </tr>`).join("");
     tblHtml = `<div class="sub" style="margin-top:${isOwner ? "10px" : "2px"}">${colabIsShared(p) ? "按人按笔自动拆账明细" : "近期 CU 扣费明细"}（估算汇总 ${g1(ledger.total_cu || 0)} CU）</div>
-      <div class="scroll"><table class="dku"><tr><th>结算时间</th><th>成员</th><th>项目 / 任务</th><th>类型</th><th class="r">分摊 CU</th></tr>${trs}</table></div>`;
+      <div class="scroll"><table class="colab-ledger-tbl"><tr><th>结算时间</th><th>成员</th><th>项目 / 任务</th><th>类型</th><th class="r">分摊 CU</th></tr>${trs}</table></div>`;
   } else {
     tblHtml = `<div class="sm mut" style="margin-top:${isOwner ? "8px" : "2px"}">暂无已结算的 CU 拆账记录。</div>`;
   }
@@ -840,7 +775,7 @@ function colabPoolCard(p, hostsById, now) {
   const topRightStat = `${balTxt}${rateTxt} · 槽位 ${liveEntries.length}/${maxC}`;
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : "池详情"}</button>`;
 
-  const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
+  const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const subParts = [];
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   subParts.push(p.provider_online ? "本机供给端在线" : "本机供给端未连入");
@@ -980,6 +915,8 @@ function colabEditInit(pid) {
   const ownerLow = String(p.owner || "").toLowerCase();
   const extraMems = (p.members || []).filter(m => String(m).toLowerCase() !== ownerLow);
   const sub = p.subscription || {};
+  const effDriveSync = p.effective_require_drive_sync !== undefined ? !!p.effective_require_drive_sync : !!p.require_drive_sync;
+  const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
   const initForm = {
     label: String(p.label || ""),
     max_concurrent: String(p.max_concurrent ?? 1),
@@ -988,9 +925,9 @@ function colabEditInit(pid) {
     default_timeout_min: String(p.default_timeout_min ?? 360),
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
     idle_release_s: String(p.idle_release_s ?? 300),
-    require_drive_sync: !!p.require_drive_sync,
+    require_drive_sync: effDriveSync,
     members: [...extraMems],
-    expire_at: String(p.expire_at || ""),
+    expire_at: rawExpStr,
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
     sub_start_date: String(sub.start_date || ""),
@@ -1083,7 +1020,7 @@ function colabEditDrawer(pid) {
   const nextMemSet = new Set(f.members.map(x => String(x).toLowerCase()));
   const removingMems = st.origMembers.filter(m => !nextMemSet.has(String(m).toLowerCase()));
   const rmWarnHtml = isOwner && removingMems.length
-    ? `<div class="rn-err sm" style="margin-top:8px">保存后将立即移出成员：<b>${esc(removingMems.join("、"))}</b>。被移出后这人将立即失去本池访问权限，其在 Google Drive 中的既有目录会保留为离池残留供池主核对。</div>`
+    ? `<div class="rn-err sm" style="margin-top:8px">保存后将立即移出成员：<b>${esc(removingMems.join("、"))}</b>，并立即取消其在本池的全部排队任务、停止正在运行的任务及收回访问权限，其在 Google Drive 中的既有目录保留为离池残留供池主核对。</div>`
     : "";
 
   const memSec = `<section class="card"><div class="chd"><b>互信成员管理</b><span class="badge ${f.members.length ? "b-acc" : "b-mute"}">${f.members.length ? `共 ${f.members.length + 1} 人共享` : "当前单人池"}</span></div>
@@ -1442,7 +1379,7 @@ async function colabPoolAct(act, d = {}) {
       if (!r.ok) throw new Error(j.error || `收编失败（HTTP ${r.status}）`);
       cmsg(`已将手工会话 ${d.sname} 收编入 ${pid}`);
     } else if (act === "kill-keep" || act === "release") {
-      if (d.proj && d.jobs && d.job) {
+      if (d.managed === "1" && d.proj && d.jobs && d.job && d.aid) {
         // 后端 POST /api/queue/kill 按 host="colab:<owner>:<jobs>" 解析目标清单（split_colab_target）
         const r = await postJSON("api/queue/kill", {project: d.proj, host: `${pid}:${d.jobs}`, job: d.job, release: act === "release"});
         const j = await r.json().catch(() => ({}));
@@ -1454,7 +1391,7 @@ async function colabPoolAct(act, d = {}) {
         if (!r.ok) throw new Error(j.error || `释卡失败（HTTP ${r.status}）`);
         cmsg(`已下发释放实例 ${d.hid}`);
       } else {
-        throw new Error("缺少任务身份信息，暂不可执行该操作");
+        throw new Error("当前实例缺少池内运行任务身份，暂不可执行该操作");
       }
     } else if (act === "q-top") {
       if (!d.before || d.before === d.job) return;

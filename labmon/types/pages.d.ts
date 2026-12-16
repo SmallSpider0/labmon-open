@@ -29,6 +29,7 @@ declare global {
   function poolHistRangeTip(t: number, bucketS: number, range: string, endCap?: number | null): string;
   function poolHistChartHtml(yLabels: string[], xLabels: string[], svgHtml: string, overlayHtml?: string): string;
   function poolHistLinePaths(rawVals: any[], n: number, X: (i: number) => number, Y: (v: number) => number, xPct: (i: number) => number, yPct: (v: number) => number, PH: number, stroke: string): {linePaths: string[]; areaPaths: string[]; soloDots: string[]};
+  function poolHistStackedChart(cfg: Record<string, any>): {svg: string; foot: string};
   function helpTip(key: string): string;
   function dHead(iconHtml: string, title: string, sub?: string): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
