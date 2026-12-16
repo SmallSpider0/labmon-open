@@ -771,7 +771,7 @@ def _files(pid: str) -> dict[str, str]:
 def require(pid: str) -> None:
     """项目要登记过（含已归档的）：没登记、id 写法不对抛 Refused(404)。取配置、wait、只读命令（labmon status|disk|records）共用这一句。"""
     if not ID_RE.fullmatch(pid or "") or not cfg_file(pid).is_file():
-        raise Refused(404, f"看板上没有项目 {pid}：在项目目录里 labmon project push 登记")
+        raise Refused(404, f"看板上没有项目 {pid}：用 labmon project list 核对项目 ID，或在项目目录里 labmon project push 登记")
 
 
 def get_config(pid: str) -> RemoteConfig:

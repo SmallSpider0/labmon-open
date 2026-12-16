@@ -38,6 +38,7 @@
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
+    labmon project list [--json]                          列出工作台可见项目（含已归档）
     labmon project init <主机|pool|pool:<id>> [项目名]      按论文或课题初始化远端项目目录，列出共享资源（省略项目名时只列资源）
     labmon project push|pull [-c monitor.toml]               推送配置到看板（首次登记，每篇论文或每个研究课题一个项目）/ 拉回看板配置
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
@@ -1530,7 +1531,7 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
-                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore，每篇论文或每个研究课题一个项目），fleet 的动作（status/probe/boot/import）")
+                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（list/push/pull/init/archive/restore，每篇论文或每个研究课题一个项目），fleet 的动作（status/probe/boot/import）")
     ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
     ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
     ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
@@ -1593,7 +1594,7 @@ def _cmd_project(ap: argparse.ArgumentParser, a: argparse.Namespace, configs: li
             print(f"[labmon] {e}", file=sys.stderr)
             return 2
     if a.sub not in ("init", "archive", "restore") or not a.target or len(a.rest) > (a.sub == "init"):
-        ap.error("用法：labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
+        ap.error("用法：labmon project list [--json] | labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
     if a.sub == "init":
         return client.run("POST", "/api/project/init", {"host": a.target, "name": a.rest[0] if a.rest else None}, ap=ap)
     r = _call("POST", f"/project/{a.sub}", {"project": a.target})
@@ -1712,6 +1713,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv[:1] and argv[0] in OVR:
         return cmd_override(argv)
+    if argv[:2] == ["project", "list"]:
+        ap = argparse.ArgumentParser(prog="labmon project list", description="列出工作台可见项目（含已归档）")
+        ap.add_argument("--json", action="store_true", help="输出项目摘要数组")
+        return client.run("GET", "/api/projects", as_json=ap.parse_args(argv[2:]).json)
     if argv[:1] == ["host"]:
         return cmd_host(argv[1:])
     if argv[:1] == ["borrow"]:

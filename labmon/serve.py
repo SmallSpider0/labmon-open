@@ -1772,6 +1772,19 @@ class Handler(BaseHTTPRequestHandler):
         m = PATH_PID.fullmatch(path)
         pid, new = unquote(m[1]) if m else "", r.own == "new"
 
+        # 只读路径先核登记，避免把不存在的项目误报为他人所有，也不放行尚未摘下的旧页面。
+        if r.method == "GET" and not new and PJ.ID_RE.fullmatch(pid):
+            try:
+                PJ.require(pid)
+            except PJ.Refused as x:
+                if r.handler == "_get_project_page":
+                    self._get_not_found(path)
+                elif r.handler == "_get_collect_status":
+                    self._json(x.code, {**_Collector.removed(), "error": x.msg})
+                else:
+                    self._json(x.code, {"error": x.msg})
+                return False
+
         def guard(host: str | None = None) -> None:
             U.need_project(who, pid, new_ok=new)
             if new and r.method == "PUT":                # 第一次推就登记（#161）：名下项目的名额（#18）
@@ -2644,6 +2657,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_external_candidates(self, who: U.Ident, path: str) -> None:
         return self._json(200, U.share_candidates())
+
+    def _get_api_projects(self, who: U.Ident, path: str) -> None:
+        self._json(200, A.project_list(who))
 
     def _get_api_hosts(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -4904,7 +4920,7 @@ def _queue_job_names(body: dict) -> list[str] | None:
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
-CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|projects|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -5069,6 +5085,7 @@ ROUTES = [
     _R("POST", r"/api/wait", "project", own="wait", handler="_api_wait"),                                 # labmon wait 的长轮询（waits.wait）
     _R("POST", r"/api/project/init", "project", own="init", handler="_api_project_init"),
     _R("POST", PROJECT_CHECK_PATH.pattern, "project", own="new", handler="_api_project_check"),
+    _R("GET", r"/api/projects", "read", handler="_get_api_projects"),
     _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage", handler="_api_fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
     _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）

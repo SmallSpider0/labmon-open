@@ -22,6 +22,7 @@ from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
+from labmon import users as U  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 from labmon.config import GIB  # noqa: E402
 from labmon.records import log_events  # noqa: E402
@@ -154,10 +155,16 @@ class ReadsTest(MediumTest):
         # 普通用户：别人的项目 403（退出 3），自己的能看
         os.environ["LABMON_TOKEN"] = make_token("amy", role="user", scopes=("project",))
         for cmd in ("status", "disk", "records"):
+            rc, out, err = run([cmd, "nope"])
+            self.assertEqual((rc, out), (3, ""), cmd)
+            self.assertIn("看板上没有项目 nope", err)
+            self.assertIn("labmon project list", err)
             rc, _, err = run([cmd, "p1"])
             self.assertEqual(rc, 3, cmd)
             self.assertIn("不是你的", err)
+        self.assertEqual(json.loads(run(["project", "list", "--json"])[1]), [])
         PJ.set_owner("p1", "amy", "测试")
+        self.assertIn("p1\t示例\t本人", run(["project", "list"])[1])
         for cmd in ("status", "disk", "records"):
             self.assertEqual(run([cmd, "p1"])[0], 0, cmd)
 
@@ -167,6 +174,80 @@ class ReadsTest(MediumTest):
             self.assertTrue(SV.CLI_READS.fullmatch(f"/api/project/p1/{what}"))
             r = SV.route_of("GET", f"/api/project/p1/{what}")
             self.assertEqual((r.scope, r.own, r.admin), ("read", "path", False))
+
+    def _request(self, who, path):
+        h = object.__new__(SV.Handler)
+        h.path = path
+        h._json = mock.Mock()
+        h._send = mock.Mock()
+        route = SV.route_of("GET", path)
+        try:
+            if h._own(route, path, who):
+                getattr(h, route.handler)(who, path)
+        except U.Denied as e:
+            return e.code, {"error": e.msg}
+        return (h._json if h._json.called else h._send).call_args.args[:2]
+
+    def test_project_read_routes(self):
+        make_token("amy", role="user", scopes=("project",))
+        who = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "test")
+        make_token("bob", role="user", scopes=("read",))
+        PJ.set_owner("p1", "bob", "测试")
+        paths = ["/api/project/{}/" + cmd for cmd in ("status", "disk", "records")]
+        for fmt in paths + ["/p/{}/", "/p/{}/collect/status.json"]:
+            self.assertEqual(self._request(who, fmt.format("bad!id"))[0], 403)
+            code, data = self._request(who, fmt.format("missing"))
+            self.assertEqual(code, 404, fmt)
+            self.assertIn("没有", str(data))
+            if fmt in paths:
+                self.assertIn("labmon project list", data["error"])
+            code, data = self._request(who, fmt.format("p1"))
+            self.assertEqual(code, 403, fmt)
+            self.assertEqual(set(data), {"error"})
+            self.assertNotIn("示例", str(data))
+        with self.assertRaises(U.Denied):
+            path = "/p/missing/collect"
+            object.__new__(SV.Handler)._own(SV.route_of("POST", path), path, who)
+        PJ.set_owner("p1", who.name, "测试")
+        for fmt in paths:
+            self.assertEqual(self._request(who, fmt.format("p1"))[0], 200, fmt)
+
+    def test_project_list(self):
+        make_token("amy", role="user", scopes=("read",))
+        who = U.Ident("amy", "user", frozenset({"read"}), "token", "test")
+        admin = U.Ident("boss", "admin", who.scopes, "token", "test")
+        self.assertTrue(SV.CLI_READS.fullmatch("/api/projects"))
+        self.assertEqual(SV.route_of("GET", "/api/projects").scope, "read")
+
+        def call(method, path, body, **kw):
+            self.assertEqual((method, path, body), ("GET", "/api/projects", None))
+            code, data = self._request(who, path)
+            self.assertEqual(code, 200)
+            return data
+
+        self.enterContext(mock.patch.object(M.client, "call", side_effect=call))
+        cmd = ["project", "list"]
+        self.assertIn("暂无可见项目", run(cmd)[1])
+        self.assertEqual(json.loads(run(cmd + ["--json"])[1]), [])
+        PJ.set_owner("p1", who.name, "测试")
+        PJ.put_config("other", 'id = "other"\ntitle = "私人标题"')
+        make_token("bob", role="user", scopes=("read",))
+        PJ.put_config("private", 'id = "private"\ntitle = "不可见"', owner="bob")
+        self.assertIn("待采集", run(cmd)[1])
+        self.glob(projects=SV.Overview([SV.Project("p1"), SV.Project("other"), SV.Project("private")]).proj_info())
+        rc, out, err = run(cmd)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("p1\t示例\t本人\t在跑", out)
+        self.assertNotIn("私人标题", out)
+        self.assertNotIn("不可见", out)
+        self.assertEqual(json.loads(run(cmd + ["--json"])[1]),
+                         [{"id": "p1", "title": "示例", "owner": "amy", "state": "在跑"}])
+        self.assertEqual([p["id"] for p in self._request(admin, "/api/projects")[1]["data"]], ["other"])
+        self.glob(projects=[{"id": "p1", "lanes": [{"unfinished": 1, "run": 0}]}])
+        self.assertIn("等待", run(cmd)[1])
+        save_json(state_dir() / "projects.json", {"archived": {"p1": {"id": "p1", "title": "示例", "regs": ["私有路径"]}}})
+        self.assertIn("已归档", run(cmd)[1])
+        self.assertNotIn("私有路径", run(cmd + ["--json"])[1])
 
     def test_disk(self):
         board(self)

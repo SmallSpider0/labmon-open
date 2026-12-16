@@ -1330,12 +1330,18 @@ def owner_of(pid: str, users: dict | None = None) -> str | None:
     return _key(_read()["users"] if users is None else users, o) if o else None
 
 
+def visible_project_owners(who: Ident, users: dict | None = None, *, include_unowned: bool = False) -> dict[str, str | None]:
+    """工作台与项目清单共用同一份登记归属。只有管理员日常视图还列无主项目。"""
+    u_map = _read()["users"] if users is None else users
+    owners = (who.name, None) if include_unowned and who.role == "admin" else (who.name,)
+    return {pid: owner for pid in PJ.registered() if (owner := owner_of(pid, u_map)) in owners}
+
+
 def admin_projects(who: Ident, users: dict | None = None) -> set[str]:
     """管理员日常工作台可见的项目集合（唯一实现，#479）：
     仅包含本人名下项目（owner_of == who.name）与历史无主项目（owner_of is None），
     绝不包含其他用户（含其他管理员）名下的私人项目。"""
-    u_map = _read()["users"] if users is None else users
-    return {pid for pid in PJ.registered() if owner_of(pid, u_map) in (None, who.name)}
+    return set(visible_project_owners(who, users, include_unowned=True))
 
 
 def owns(who: Ident, pid: str) -> bool:
@@ -1408,8 +1414,8 @@ def access(who: Ident, snap: dict | None = None) -> Access:
     """普通用户的 Access（管理员不用它：调用方先看 role）。snap：全局快照（缺省现读），取他的项目有车道的主机；
     另并入其所属共有型算力池内的主机（供只读查看主机状态与队列）。"""
     from .pool import user_pool_hosts                 # pool 在顶层 import 本模块
-    me, users = who.name.lower(), _read()["users"]
-    projects = {pid for pid in PJ.registered() if owner_of(pid, users) == who.name}
+    me = who.name.lower()
+    projects = set(visible_project_owners(who))
     configured = user_hosts()
     allowed = {str(h["id"]) for h in configured if "id" in h and me in host_users(h)}
     try:

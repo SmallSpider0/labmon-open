@@ -11,6 +11,7 @@ labmon service install [--port 8765] [--public-port P] [--interval 秒]   # 托�
 labmon service status                                                    # 查看服务状态、已登记项目与入口地址
 labmon service restart | stop                                            # 重启或停止服务
 labmon user person <人员名> && labmon user add <账号> --person <人员名> --admin   # 建人员与账号（详见 docs/api.md）
+labmon project list [--json]                                         # 查看可见项目，含已归档项目
 labmon project push|pull [-c monitor.toml]                               # 同步项目配置（首次 push 即登记）
 labmon project archive|restore <项目 id>                                  # 归档 / 恢复项目
 labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                # 同步配置并长轮询告警/任务完成（告警退出 1，全成功 0，失败/作废 4）
@@ -24,6 +25,8 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 - **`labmon wait` 与 `--job`**：长轮询看板快照，出现新告警或快照超 `max(3×interval, stale_min) + 1 分钟` 未更新（`collector_stale`）即退出（退出码 1）；已报过的 key 消失后 6 小时内不重复唤醒（`failed:<任务>` 每次必报），仅给用户的告警不唤醒会话。连不上看板满 1 小时退出并报 `server_unreachable`。带 `--job` 时同时跟踪清单任务（支持 `项目/任务`），等所有任务有结果后退出（全成功 0，有失败/作废/不可自愈依赖/找不到 4；有新告警仍以 1 退出并附当前任务状态）；初始即已结束或找不到的任务需连续两份新鲜快照确认，避免刚加行时误判。
 
 ### 项目登记与配置
+
+不确定项目 ID 时，先用 `labmon project list` 核对。列表沿用工作台范围，普通用户看本人项目，管理员还看无主项目。共享主机或算力池不授予项目读取权。查状态、磁盘或记录时，未登记返回 404，普通用户查询他人项目返回 403。
 
 **一篇论文 / 一个研究课题 = 一个项目。** 登记目录位于 `<状态根>/projects/<id>/`（含权威 `monitor.toml`、`files/`、`out/` 与 `meta.json`）。`id` 须以字母或数字开头（`[A-Za-z0-9_.-]`，最长 64）。输出固定在登记目录 `out/`，旧配置中的 `out_dir` 与 `[local]` 已不再生效。
 

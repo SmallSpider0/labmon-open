@@ -1296,6 +1296,45 @@ def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: di
                 o.p(f"      产物：{art_s}")
 
 
+def _project_state(p: dict) -> str:
+    lanes = p.get("lanes") or []
+    groups = p.get("groups") or []
+    if any(l.get("run") for l in lanes) or any(g.get("running") for g in groups):
+        return "在跑"
+    if any(l.get("unfinished") for l in lanes) or any(g.get("queued") for g in groups):
+        return "等待"
+    if not p.get("generated") or any(l.get("unfinished") is None for l in lanes):
+        return "待采集"
+    return "空闲"
+
+
+def project_list(who: U.Ident) -> dict:
+    """按工作台权限列出登记项目，快照只提供摘要，首次采集前也能查到 ID。"""
+    snap = snapshot() or {}
+    visible = U.visible_project_owners(who, include_unowned=True)
+    active = {p["id"]: p for p in snap.get("projects") or []}
+    archived = PJ.archived()
+    rows: list[dict] = []
+    o = Out()
+    if visible:
+        o.p("项目 ID\t标题\t归属\t状态")
+    for pid, owner in sorted(visible.items()):
+        p = archived.get(pid) or active.get(pid) or {}
+        title = p.get("title")
+        if not title:
+            try:
+                title = PJ.load_cfg(pid).get("title") or pid
+            except (ConfigError, OSError):
+                title = pid
+        state = "已归档" if pid in archived else _project_state(p)
+        rows.append({"id": pid, "title": title, "owner": owner, "state": state})
+        relation = "本人" if owner else "无主"
+        o.p(f"{pid}\t{title}\t{relation}\t{state}")
+    if not rows:
+        o.p("暂无可见项目。可在项目目录里用 labmon project push 登记。")
+    return o.done(0, data=rows)
+
+
 def status(pid: str, glob: dict | None = None, now: float | None = None, *,
            viewer: str | None = None, raw_glob: dict | None = None) -> dict:
     """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
