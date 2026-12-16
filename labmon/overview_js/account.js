@@ -992,20 +992,21 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const label = String(opts?.poolLabel || "").trim();
     const labelPart = label && label !== pid ? `（${label}）` : "";
     const poolRoot = String(opts?.poolRoot || "").trim();
+    const rootShow = poolRoot || "<池目录>";
     const driveHint = poolRoot
       ? `如启用，本池 Google Drive 根目录为 \`${poolRoot}\`，请一并核对本机 \`rclone\` 远端名`
       : "如启用，请与我确认本机 `rclone` 远端名与共享池 Drive 根目录（如 `labmon_pool`）";
     const installExtra = poolRoot
-      ? `（启用 Drive 同步时加上 \`--drive-remote <远端名> --pool-root ${poolRoot}\`）`
-      : "（启用 Drive 同步时加上 `--drive-remote <远端名> --pool-root <池目录>`）";
+      ? `（启用 Drive 同步时加上 \`--drive-remote <远端名> --pool-root ${poolRoot}\`，注意这两个参数仅用于本机刷新短寿命 token 与周期查池空间摘要，不会自动开启收尾保护也不会自动上传产物）`
+      : "（启用 Drive 同步时加上 `--drive-remote <远端名> --pool-root <池目录>`，注意这两个参数仅用于本机刷新短寿命 token 与周期查池空间摘要，不会自动开启收尾保护也不会自动上传产物）";
     return [
       `请帮我把个人 Google Colab 供给端接入 labmon 看板${urlPart}，目标 Colab 池为 \`${pid}\`${labelPart}：`,
       "",
       `1. 更新命令行与 skill：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版（若尚未安装或未登录，先帮我安装${caPart}并停下来让我本人在终端运行 \`labmon login\`）；然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
       "2. 检测并安装 `google-colab-cli`：检查本机是否已有 `colab` 命令，缺失时按当前操作系统帮我安装 `google-colab-cli`，并停下来引导我本人完成一次 Google OAuth 登录（`colab login`）；绝不要向我索要 Google 账号密码或 OAuth 凭据。",
-      `3. 可选检查 Google Drive 同步：向我确认是否需要配置 Google Drive 同步（${driveHint}；仅在本机刷短寿命访问令牌，严禁在 Colab VM 内运行 \`rclone\` 或导出 \`refresh_token\`）。${AI_QA_TOOL_HINT}`,
+      `3. 可选确认 Google Drive 同步完整链路：向我确认是否需要启用 Google Drive 同步（${driveHint}；仅在本机刷短寿命访问令牌，严禁在 Colab VM 内运行 \`rclone\` 或导出 \`refresh_token\`）。若启用，请同步说明并按完整三环落实：① 供给端配 \`--drive-remote\` / \`--pool-root\`（仅本机刷短时 token 与查池空间）；② 池端开启收尾同步保护（在看板 \`#/colab\` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」并保存，或经已登录池主会话调用 \`POST /api/colab/pools/${pid}/config\` 传入 \`{"require_drive_sync": true}\`）；③ 任务/实验侧按 \`colab.md\` 经本机 \`labmon colab drive\`（\`pull\` / \`push-ckpt\` / \`push-out\`）实际拉取并上传断点/产物（守护进程不会自动代传，须用 \`push-out --ckpt-dir <断点目录> --run-id <instance_id>\` 写入同步收敛确认后才会放行切单/释卡）。${AI_QA_TOOL_HINT}`,
       `4. 领取受限供给端令牌（零明文粘贴）：在本机运行 \`labmon colab host token --pool ${pid} --save\`，自动走我已登录的 labmon 会话领取受限供给端令牌并以 \`0600\` 权限落盘；严禁要求我贴明文令牌、看板口令、设置码或任何私钥，也不要用工具读取或打印令牌文件内容。`,
-      `5. 安装本机常驻守护并验在线：运行 \`labmon colab host install --pool ${pid}\`${installExtra} 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid}\` 确认守护运行正常且看板 \`#/colab\` 显示本机供给端在线。`,
+      `5. 安装本机常驻守护并完成验收：运行 \`labmon colab host install --pool ${pid}\`${installExtra} 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid}\` 确认守护运行正常且看板 \`#/colab\` 显示本机供给端在线；若已启用 Google Drive 同步，须一并验收：① 本池已开启「切单/释卡前要求确认 Google Drive 同步完成」（\`GET /api/colab/pools/${pid}\` 中 \`effective_require_drive_sync\` 为 \`true\`）；② Drive 空间摘要可刷新（守护周期上报或 \`labmon colab sync --scan-drive --pool-root ${rootShow}\`）；③ 首次/试跑任务按 \`colab.md\` 完成 \`labmon colab drive push-out\` 产物上传与同步收敛确认后正常收尾。`,
     ].join("\n");
   }
 

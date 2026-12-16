@@ -17,7 +17,7 @@
 
 ### 1.1 池主首次接入（一次配置、长期常驻）
 
-1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`；② 是否启用 Google Drive 同步（本机 `rclone` 远端名与池目录 `pool_root`，如 `labmon_pool`）；③ 安装本机常驻守护 `labmon colab host install`。
+1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`；② 是否启用 Google Drive 同步（含本机 `rclone` 远端名、池目录 `pool_root` 如 `labmon_pool`，以及是否开启池端「切单/释卡前要求确认 Google Drive 同步完成」收尾保护）；③ 安装本机常驻守护 `labmon colab host install`。
 2. **更新、授权与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli` 并引导用户本人完成一次 Google OAuth 登录（`colab login`），随后领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
    ```bash
    labmon colab host token --pool colab:<池主> --save
@@ -26,6 +26,11 @@
    ```
    - macOS 自动注册 `launchd` + `caffeinate -s` 防休眠，Linux / WSL 注册 `systemd --user`；单步调试用 `labmon colab host run --pool colab:<池主> --once`，卸载用 `uninstall`。
    - 守护在线后，看板 `#/colab` 显示「本机供给端在线」并自动收起引导卡；守护定期同步 CU 余额与 Drive 摘要、按多档位顺延抢卡并自动回收失联空卡，**绝不触碰未纳管的个人手工会话**。
+3. **启用 Google Drive 同步时的完整三环与验收（缺一不可）**：
+   - **供给端参数边界**：`labmon colab host install` 的 `--drive-remote` 与 `--pool-root` **仅用于本机刷新短寿命 `access_token` 与周期采集池 Drive 空间摘要**，**不会**自动开启池收尾同步保护（新池默认 `effective_require_drive_sync` 为 `false`，任务结束仍会直接清理租约目录），也**不会**在任务收尾时自动上传产物。
+   - **开启池端收尾同步保护**：在看板 `#/colab` 打开本池「编辑」→「高级策略」，勾选「**切单/释卡前要求确认 Google Drive 同步完成**」并保存（或由已登录池主会话调用 `POST /api/colab/pools/colab:<池主>/config` 传入 `{"require_drive_sync": true}`）。开启后，`pool_lease_reset` 在切单/释卡前强制核验 `$LABMON_CKPT_DIR/.sync_state.json` 已记录匹配本次 `instance_id`、`attempt_id`、`final_ok: true` 与最新 `final_gen`/`final_token` 的收敛状态；缺失或未确认时阻断清理并保留租约目录防丢数据（报 `sync_failed`）。
+   - **实验/任务侧安排实际上传与收敛确认**：供给端守护不会自动代传文件；实际数据拉取、4-Pass Seqlock 断点推送与最终产物上传须按第 2 节经池主本机 `labmon colab drive`（`pull` / `push-ckpt` / `push-out`，短寿命 `access_token` 仅送入 VM 内存，绝不在 VM 内跑 `rclone` 或导出 `refresh_token`）执行，其中 `labmon colab drive push-out -s <会话> --pool-root <池目录> --user <成员> --run-id <instance_id> --base-dir <工作目录> [--out-dir <输出目录>] --ckpt-dir <断点目录> --dst-remote <目标目录>` 上传最终产物与日志并写入 `.sync_state.json` 收敛确认（若只开启 `require_drive_sync: true` 而未执行产物上传与收敛确认，任务收尾将被门禁拦截并保留本地目录）。
+   - **完整验收**：除确认 `labmon colab host status --pool colab:<池主>` 正常且 `#/colab` 显示本机供给端在线外，还须核对：① `#/colab` 编辑抽屉已勾选收尾同步保护（或 `GET /api/colab/pools/colab:<池主>` 返回 `effective_require_drive_sync: true`）；② 池 Drive 空间摘要可刷新（守护周期上报或跑一次 `labmon colab sync --scan-drive --pool-root <池目录>`）；③ 首次/试跑任务完成 `labmon colab drive push-out` 产物上传与同步收敛确认后正常收尾释放。
 
 ### 1.2 共享池成员零配置使用
 

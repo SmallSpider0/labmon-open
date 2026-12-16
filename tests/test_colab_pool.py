@@ -2111,3 +2111,29 @@ class ColabSeriesBoundaryTest(MediumTest):
         self.assertIsNotNone(p_mem_off["drive_summary"]["at"])
         self.assertNotIn("drive", p_mem_off)
         self.assertNotIn("secret-owner-remote", json.dumps(p_mem_off, ensure_ascii=False))
+
+    def test_1184_r2_drive_summary_alone_does_not_enable_require_drive_sync(self) -> None:
+        """#1184 R2 P2：仅上报 Drive 空间摘要不自动开启收尾同步保护，须显式配 require_drive_sync=True；且 skill/文档一致。"""
+        p0 = CLP.get_pool("colab:alice", default_if_missing=True, for_viewer=self.alice)
+        assert p0 is not None
+        self.assertIsNone(p0["require_drive_sync"])
+        self.assertFalse(p0["effective_require_drive_sync"])
+        # 模拟供给端带 --drive-remote/--pool-root 仅采集并上报池空间摘要：收尾保护仍为 False
+        CLP.save_drive_summary("colab:alice", {"shared": 2048, "by_user": {"alice": 1024}, "trash": 0, "at": T0}, who=self.alice, t=T0)
+        p1 = CLP.get_pool("colab:alice", for_viewer=self.alice)
+        assert p1 is not None
+        self.assertIsNone(p1["require_drive_sync"])
+        self.assertFalse(p1["effective_require_drive_sync"])
+        # 显式开启池收尾保护后才生效
+        p2 = CLP.update_pool_config("colab:alice", {"require_drive_sync": True}, who=self.alice, t=T0 + 5)
+        self.assertIs(p2["require_drive_sync"], True)
+        self.assertTrue(p2["effective_require_drive_sync"])
+        # 同步校验 skill 与 deploy 文档明确区分 --drive-remote/--pool-root 与 require_drive_sync + colab drive
+        repo = Path(__file__).resolve().parents[1]
+        colab_md = (repo / "skills/lab-experiments/colab.md").read_text(encoding="utf-8")
+        deploy_md = (repo / "docs/deploy.md").read_text(encoding="utf-8")
+        for kw in ("--drive-remote", "--pool-root", "require_drive_sync", "切单/释卡前要求确认 Google Drive 同步完成", "labmon colab drive"):
+            self.assertIn(kw, colab_md)
+            self.assertIn(kw, deploy_md)
+        self.assertIn("labmon colab drive push-out", colab_md)
+        self.assertIn("effective_require_drive_sync", colab_md)

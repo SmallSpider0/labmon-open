@@ -2021,6 +2021,15 @@ function registerAccountActions(ctx) {
       "labmon colab host token --pool colab:alice --save",
       "0600",
       "labmon colab host install --pool colab:alice",
+      "--drive-remote <远端名> --pool-root labmon_pool",
+      "仅用于本机刷新短寿命 token 与周期查池空间摘要",
+      "切单/释卡前要求确认 Google Drive 同步完成",
+      'POST /api/colab/pools/colab:alice/config',
+      '{"require_drive_sync": true}',
+      "labmon colab drive",
+      "push-out",
+      "effective_require_drive_sync",
+      "labmon colab sync --scan-drive --pool-root labmon_pool",
       "labmon colab host status --pool colab:alice",
       "严禁要求我贴明文令牌",
       qaHint,
@@ -2034,6 +2043,9 @@ function registerAccountActions(ctx) {
     const ownerLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice"})');
     has(ownerLan, "本地 CA 公钥证书");
     has(ownerLan, "labmon colab host token --pool colab:alice --save");
+    has(ownerLan, "--drive-remote <远端名> --pool-root <池目录>");
+    has(ownerLan, "切单/释卡前要求确认 Google Drive 同步完成");
+    has(ownerLan, "labmon colab drive push-out");
 
     // 2. kind: "colab_member"（共享池非池主成员，不含供给端安装与池主令牌步骤）
     const memDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", poolLabel: "课题组 A100 池", member: "amy", poolRoot: "labmon_pool"})');
