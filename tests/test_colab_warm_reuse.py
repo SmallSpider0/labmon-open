@@ -57,6 +57,8 @@ def _setup_pool_env(tc: unittest.TestCase, *, now: float = 1796000000.0):
     CLP.ensure_pool("alice", t=now)
     CLP.add_member("colab:alice", "bob", who=alice, t=now)
     CLP.add_member("colab:alice", "charlie", who=alice, t=now)
+    AG.issue_provider_token("colab:alice", "alice", t=now)
+    AG.provider_record_heartbeat("colab:alice", {"sessions": [], "sample_id": "初始", "observed_at": now}, provider_id="p1", t=now)
     return tmp, alice, bob, charlie, outsider
 
 
@@ -94,6 +96,7 @@ def _register_online_pool_card(
         row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pool_id,)).fetchone()
         ps = json.loads(row[0]) if row and row[0] else {}
         grab = CLP._norm_colab_grab(ps.get("grab"))
+        grab["adopted_sessions"][hid] = {"adopted_by": "alice"}
         grab["warm_cards"][hid] = {
             "session_name": hid,
             "host_id": hid,
@@ -887,8 +890,8 @@ class TestRedteamP1AndP2Closures(MediumTest):
         with DB.colab_write_tx("注入异构双卡") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0])
             wc = ps.setdefault("grab", {}).setdefault("warm_cards", {})
-            wc["labmon-pool-alice-t4"] = {"session_name": "labmon-pool-alice-t4", "host_id": "h-t4", "accel": "T4", "high_mem": False, "state": "warm_idle", "idle_since": now}
-            wc["labmon-pool-alice-a100"] = {"session_name": "labmon-pool-alice-a100", "host_id": "h-a100", "accel": "A100", "high_mem": True, "state": "warm_idle", "idle_since": now}
+            wc["labmon-pool-alice-t4"] = {"origin_op_id": "new-t4", "session_name": "labmon-pool-alice-t4", "host_id": "h-t4", "accel": "T4", "high_mem": False, "state": "warm_idle", "idle_since": now}
+            wc["labmon-pool-alice-a100"] = {"origin_op_id": "new-a100", "session_name": "labmon-pool-alice-a100", "host_id": "h-a100", "accel": "A100", "high_mem": True, "state": "warm_idle", "idle_since": now}
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
         # P1-07：第一张 T4 不兼容时 continue 跳过，命中第二张 A100；P1-08：已预留 6 CU 阻断第二条 6 CU 抢卡
         tk = CLP.colab_grab_tick("colab:alice", t=now + 1)["pools"]["colab:alice"]
@@ -1309,6 +1312,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
         self.assertTrue(res_ag.get("ok"))
         self.assertEqual(json.loads(EP._file("labmon-pool-alice-r3f").read_text(encoding="utf-8")).get("project"), "proj-b")
         CLP.queue_kill(bob, "proj-b", "colab:alice", "jb", t=now + 5, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        AG.clear_provider("colab:alice")  # 失联时超时重置必须隔离，延迟清理仍可收敛
         CLP.colab_grab_tick("colab:alice", t=now + 110)
         c_h = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 111)["warm_cards"][0]
         self.assertEqual((c_h["state"], c_h.get("hold_from")), ("reconcile_hold", "reset_timeout"))

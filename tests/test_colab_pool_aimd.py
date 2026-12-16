@@ -9,7 +9,7 @@ from labmon import colab_host as CH
 from labmon import colabpool as CP
 from labmon import store as DB
 from tests.sizes import MediumTest, SmallTest
-from tests.test_colab_host import T0, _ident, _seed_pool_env
+from tests.test_colab_host import _sample, T0, _ident, _seed_pool_env
 
 
 class ColabClassificationTest(SmallTest):
@@ -33,7 +33,7 @@ class ColabConcurrencyTest(MediumTest):
         return CP.update_pool_config(self.pid, patch, who=self.owner, t=T0)
 
     def tick(self, delta):
-        AG.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + delta)
+        AG.provider_record_heartbeat(self.pid, {**_sample(T0 + delta), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + delta)
         return CP.colab_grab_tick(self.pid, t=T0 + delta)["pools"][self.pid]["dispatched"]
 
     def ack(self, op, delta, **result):
@@ -185,7 +185,7 @@ class ColabConcurrencyTest(MediumTest):
         self.start()
         self.ack(self.tick(0)[0], 1, error_kind="session_cap")
         grab = CP.get_provider_state(self.owner.name)["grab"]
-        grab["warm_cards"]["labmon-pool-idle"] = {"host_id": "extra", "state": "warm_idle", "accel": "T4"}
+        grab["warm_cards"]["labmon-pool-alice-idle"] = {"origin_op_id": "new-extra", "host_id": "extra", "state": "warm_idle", "accel": "T4"}
         with DB.colab_read_conn() as conn:
             rows, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试池", grab, now=T0 + 2)
             self.assertGreater(rows[0]["est_start_ts"], T0 + 2)
@@ -197,7 +197,7 @@ class ColabConcurrencyTest(MediumTest):
         saved = CP.get_provider_state(self.owner.name)["grab"]
         self.assertGreater(saved["next_check_at"], T0 + 131)
         self.assertIsNone(self.view(130)["next_check_at"])
-        AG.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 131)
+        AG.provider_record_heartbeat(self.pid, {**_sample(T0 + 131), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 131)
         with mock.patch.object(CP.util, "now", return_value=T0 + 131):
             progress = CP.overview_pools_for_user(self.owner)[0]["grab_progress"]
         self.assertEqual(progress["next_check_at"], T0 + 131)
@@ -273,7 +273,7 @@ class ColabConcurrencyTest(MediumTest):
         self.assertFalse(self.tick(1803))
         CP.handle_provider_ack(self.pid, {
             "op": "sessions", "op_id": rec["reconcile_op_id"], "ok": True,
-            "sessions": [{"name": trial["session_name"], "accel": trial["accel"], "high_mem": True}],
+            "sessions": [{"name": trial["session_name"], "origin_op_id": trial["op_id"], "accel": trial["accel"], "high_mem": True}],
             "boot_id": "boot", "sample_seq": 2, "sample_id": "sample", "observed_at": T0 + 1804,
         }, provider_id="p1", t=T0 + 1804)
         self.assertEqual(self.pool()["effective_cap"], 2)

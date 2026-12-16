@@ -945,7 +945,7 @@ def _prepare_card_stop_in_tx(
                     # 两阶段显式释卡先置 draining_release 等 Agent 排空与同步完成，绝不先发 Provider stop
                     card["state"] = "draining_release"
                     card["release_reason"] = reason_rel
-                    card["release_deadline"] = round(now + 60.0, 3)
+                    card["release_deadline"] = card.get("rescue_hard_until", round(now + 60.0, 3))
                     card["agent_drained"] = False
                     card["abnormal_release"] = False
                 elif card.get("state") != "releasing":
@@ -1065,6 +1065,8 @@ def _release_drained_card(target: _StopTarget, now: float) -> None:
                     and (not target.instance or not card.get("instance_id") or str(card["instance_id"]) == target.instance)
                     and card.get("state") == "draining_release"
                 ):
+                    if card.get("reset_attempt_id") != target.aid or card.get("sync_failed"):
+                        continue
                     card["agent_drained"] = True
                     _enter_releasing_in_tx(
                         target.pid, p_owner, sname, card, grab, now,

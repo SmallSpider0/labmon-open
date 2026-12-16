@@ -1,0 +1,153 @@
+"""Colab 心跳可信性、告警与租约抢救的离线集成测试。"""
+import json
+from unittest.mock import patch
+
+from labmon import agent, ephemeral, service, store
+from labmon.colab_pool import guard, leases, model, provider
+from tests.sizes import SmallTest, MediumTest
+from tests.test_colab_host import T0, _seed_pool_env, _seed_created_card, _sample
+
+
+class HealthTest(SmallTest):
+    def test_boundaries_and_view(self):
+        status = {"last_valid_heartbeat_at": T0, "reconciled": True}
+        for age in (119, 120, 121, 179, 180, 181):
+            health = guard.provider_health(status, now=T0 + age)
+            self.assertEqual(health.online, age <= 120)
+            self.assertEqual(health.offline_frozen, age >= 180)
+            self.assertEqual(guard.dispatch_block_reason({"lease_frozen": True}, health), "lease_frozen")
+            for owner in (True, False, False, True):
+                view = guard.guard_view("colab:alice", {}, health, is_owner=owner)
+                self.assertEqual("supply_alert" in view, owner)
+                self.assertEqual(view["provider_online"], age <= 120)
+
+    def test_result_protection_survives_repeated_reports(self):
+        card = {"require_drive_sync": True}
+        self.assertEqual(guard.result_release_decision(card, now=T0), "rescue")
+        for t in (0, 60, 1500, 1799):
+            guard.enter_result_rescue(card, now=T0 + t, reason="result_unconfirmed")
+            self.assertEqual(guard.result_release_decision(card, now=T0 + t), "hold")
+        self.assertEqual(guard.result_release_decision(card, now=T0 + 1800), "force_expired")
+        self.assertEqual(guard.result_release_decision(card, now=T0 + 1800, takeover_confirmed=True), "hold")
+        card["state"] = "releasing"
+        self.assertFalse(guard.reconcile_guard_report_in_tx(card, {"stage": "sync_failed"}, now=T0 + 1810))
+
+
+class SupplyTest(MediumTest):
+    def setUp(self):
+        self.pid, _, _ = _seed_pool_env(self)
+        self.name = model.managed_session_prefix("alice") + "demo"
+
+    def test_legacy_heartbeat_keeps_online_without_advancing_sample_or_thawing(self):
+        body = {"sessions": [], "reconciled": True, "boot_id": "boot-a"}
+        before = agent.provider_status(self.pid, t=T0)
+        for delay in (100, 200):
+            now = T0 + delay
+            rec = agent.provider_record_heartbeat(self.pid, body, provider_id="p1", t=now)
+            self.assertTrue(agent.provider_online(self.pid, t=now))
+            self.assertFalse(rec["has_sample_identity"])
+            for key in ("snapshot_seq", "observed_at", "seen_samples"):
+                self.assertEqual(rec[key], before[key])
+        for delay in (380, 381):
+            now = T0 + delay
+            rec = agent.provider_record_heartbeat(self.pid, body, provider_id="p1", t=now)
+            self.assertTrue(rec["offline_latched"])
+            self.assertFalse(agent.provider_online(self.pid, t=now))
+
+    def test_incomplete_or_partial_sample_is_not_a_legacy_heartbeat(self):
+        for fields in (dict(sessions_ok=False), dict(reconciled=False), dict(sessions_complete=False),
+                       dict(sessions_complete=True), dict(guard_version=1), dict(sample_id="partial"),
+                       dict(observed_at=T0), dict(sessions=[{}]), dict(sessions=None)):
+            with self.subTest(fields=fields):
+                body = {"sessions": [], "reconciled": True, **fields}
+                rec = agent.provider_record_heartbeat(self.pid, body, provider_id="p1", t=T0 + 1)
+                self.assertEqual(rec["last_valid_heartbeat_at"], T0)
+                self.assertFalse(agent.provider_online(self.pid, t=T0 + 1))
+
+    def test_latched_until_new_complete_sample(self):
+        def heartbeat(sample, now, **fields):
+            return agent.provider_record_heartbeat(self.pid, dict(_sample(sample), **fields), provider_id="p1", t=now)
+
+        heartbeat(T0, T0 + 181, sessions=[], reconciled=True)
+        self.assertTrue(provider.is_pool_dispatch_frozen(self.pid, t=T0 + 181))
+        heartbeat(T0 + 182, T0 + 182, sessions_ok=False, reconciled=True)
+        self.assertTrue(provider.is_pool_dispatch_frozen(self.pid, t=T0 + 182))
+        heartbeat(T0 + 183, T0 + 183, sessions=[], reconciled=True)
+        self.assertFalse(provider.is_pool_dispatch_frozen(self.pid, t=T0 + 183))
+
+    def test_aggregate_owner_alert(self):
+        with patch.object(service, "notify") as send:
+            for n in range(3):
+                provider.colab_provider_health_tick(t=T0 + 180 + n)
+            send.assert_not_called()
+            for n in range(2):
+                _seed_created_card(self.pid, self.name + str(n))
+            for n in range(3):
+                provider.colab_provider_health_tick(t=T0 + 185 + n)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
+
+    def test_agent_projection_and_fixed_rescue(self):
+        _seed_created_card(self.pid, self.name)
+        identity = dict(instance_id="vm-1", attempt_id="a-1", lease_id="l-1", lease_gen=2)
+        with store.colab_write_tx("准备重置") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
+            ps["grab"]["warm_cards"][self.name].update(identity, state="resetting", host_id="h1", reset_gen=2)
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+        raw = dict(identity, pool_id=self.pid, stage="sync_failed", warm_state="reset_blocked",
+                   guard_version=1, guard_state="rescuing", result_state="failed", secret="不可见")
+        pl = ephemeral._norm_pool_lease_meta(raw)
+        self.assertNotIn("secret", pl)
+        self.assertEqual(pl["guard_version"], 1)
+        with patch.object(service, "notify") as send:
+            for t in (1, 60, 1501):
+                leases._reconcile_pool_lease_sync(self.pid, "h1", "vm-1", {"pool_lease": pl}, T0 + t)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
+        with store.colab_read_conn() as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
+        card = ps["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["rescue_started_at"], card["rescue_until"], card["rescue_hard_until"]),
+                         (T0 + 1, T0 + 1501, T0 + 1801))
+
+    def test_projection_does_not_cross_users(self):
+        from labmon import colabpool, users
+        from tests.test_colab_host import _ident
+        alice, bob = _ident("alice"), _ident("bob")
+        colabpool.add_member(self.pid, "bob", who=alice, t=T0)
+        _seed_created_card(self.pid, self.name)
+        for viewer in (alice, bob, bob, alice):
+            view = colabpool.get_pool_host_view(self.pid, who=viewer, t=T0 + 182)
+            self.assertTrue(view["provider_frozen"])
+            self.assertEqual("managed_unconfirmed" in view, viewer == alice)
+            self.assertEqual("origin_op_id" in view["warm_cards"][0], viewer == alice)
+            self.assertEqual("token" in view["provider"], viewer == alice)
+        colabpool.remove_member(self.pid, "bob", who=alice, t=T0 + 183)
+        with self.assertRaises((users.Denied, model.ColabPoolError)):
+            colabpool.get_pool_host_view(self.pid, who=bob, t=T0 + 184)
+
+    def test_freeze_at_dispatch_retains_command(self):
+        from labmon import colabpool
+        from tests.test_colab_host import _enqueue_pool_job, _ident
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "demo | echo ok", _ident("alice"))
+        task = colabpool.colab_grab_tick(self.pid, t=T0)["pools"][self.pid]["dispatched"][0]
+        with patch.object(provider, "is_pool_dispatch_frozen", return_value=True):
+            self.assertFalse(agent.provider_poll(self.pid, timeout=0, t=T0 + 1)["commands"])
+        agent.provider_enqueue(self.pid, "sessions", {}, op_id="check", t=T0 + 180)
+        cmds = agent.provider_poll(self.pid, timeout=0, t=T0 + 180)["commands"]
+        self.assertEqual([c["op"] for c in cmds], ["sessions"])
+        agent.provider_ack(self.pid, dict(op_id="check", op="sessions"), provider_id="p1", t=T0 + 181)
+        agent.provider_record_heartbeat(self.pid, dict(_sample(T0 + 182), sessions=[]), provider_id="p1", t=T0 + 182)
+        cmds = agent.provider_poll(self.pid, timeout=0, t=T0 + 183)["commands"]
+        self.assertEqual([c["op_id"] for c in cmds], [task["op_id"]])
+
+    def test_wrong_attempt_cannot_ack_transfer(self):
+        from labmon import users
+        data = dict(session_name=self.name, action="push_out", args=dict(attempt_id="a", run_id="vm"))
+        agent.provider_enqueue(self.pid, "drive_sync", data, op_id="push", t=T0)
+        reply = dict(op="drive_sync", op_id="push", action="push_out", session_name=self.name,
+                     instance_id="vm", attempt_id="b", ok=True)
+        with self.assertRaises(users.Denied):
+            agent.provider_ack(self.pid, reply, provider_id="p1", t=T0)
+        reply["attempt_id"] = "a"
+        self.assertTrue(agent.provider_ack(self.pid, reply, provider_id="p1", t=T0)["matched"])

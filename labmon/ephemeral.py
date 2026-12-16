@@ -1683,6 +1683,8 @@ def _norm_pool_lease_meta(raw: object) -> dict | None:
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:256]
+    from .colab_pool.guard import guard_fields
+    out.update(guard_fields(raw))
     for ik in ("lease_gen", "prev_gen"):
         iv = raw.get(ik)
         if isinstance(iv, int) and not isinstance(iv, bool):

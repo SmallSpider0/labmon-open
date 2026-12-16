@@ -2511,6 +2511,64 @@ def relay_signal(args: Dict[str, Any]) -> Dict[str, Any]:
     return {"sent": _signal_attached(pid, sig, st), "pgid": pid if is_pg else None}
 
 
+def install_verified_script(path, expected_sha, encoded):
+    """下发独立脚本时校验实际内容，同目录原子替换。"""
+    import base64
+    import hashlib
+    import zlib
+    import tempfile
+    if os.path.isfile(path):
+        with open(path, "rb") as stream:
+            if hashlib.sha256(stream.read()).hexdigest() == expected_sha:
+                return True
+    if not encoded:
+        return False
+    raw = zlib.decompress(base64.b64decode(encoded))
+    if hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise ValueError("独立脚本校验失败")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as stream:
+        stream.write(raw)
+    os.chmod(stream.name, 0o700)
+    os.replace(stream.name, path)
+    return True
+
+
+def _guard_script(iid):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", iid):
+        raise ValueError("非法实例标识")
+    return "/tmp/labmon/guard/" + iid + "/guard.py"
+
+
+def guard_status(args):
+    """只返回实例身份与监督状态，停止前的最后核对与新租约共用锁。"""
+    from pathlib import Path
+    import runpy
+    script = _guard_script(args["instance_id"])
+    root = Path(script).parent
+    module = runpy.run_path(script)
+    state = module["read_guard_state"](root)
+    if state.get("vm_launch_op_id") != args.get("vm_launch_op_id"):
+        return {"error": "启动身份不匹配"}
+    accepted = False
+    if any(args.get(key) for key in ("limit", "takeover", "missing_target")):
+        accepted = module["update_control"](root, args, time.monotonic())
+        state = module["read_guard_state"](root)
+    if args.get("claim"):
+        sys.path.insert(0, state["worker_home"])
+        try:
+            expected = module["identity"](args)
+            if expected != module["identity"](state):
+                return {"error": "租约已切换"}
+            module["claim_release"](root, expected, now_mono=time.monotonic(), immediate=True)
+            state = module["read_guard_state"](root)
+        finally:
+            sys.path.pop(0)
+    return dict(accepted=accepted, **{k: state.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id",
+                                     "guard_version", "compute_state", "result_state", "guard_state", "release_claimed",
+                                     "guard_pid", "agent_pid", "agent_starttime", "project", "submitted_by", "require_drive_sync")})
+
+
 def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     """`labmon colab launch`（#675）在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
 
@@ -2548,7 +2606,25 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
                 os.replace(tmp_z, zpath)
             if not os.path.isfile(zpath):
                 return {"error": "远端没有 labmon worker zipapp {}（去掉 --client 让 launch 自带一份）".format(zpath)}
-            argv = [sys.executable, "-u", zpath] + argv
+            guard = args.get("guard")
+            if guard:
+                import runpy
+                from pathlib import Path
+                script = _guard_script(guard["instance_id"])
+                if guard["guard_version"] != 1 or not install_verified_script(script, guard["sha"], guard["encoded"]):
+                    raise ValueError("看门狗未安装")
+                mod = runpy.run_path(script)
+                root = Path(script).parent
+                gpid = mod["start"](root, zpath, guard)
+                old = mod["read_guard_state"](root)
+                if old.get("agent_pid"):
+                    info = _read_proc_stat(old["agent_pid"])
+                    if not info or info[1] != old["agent_starttime"]:
+                        return {"error": "原启动进程身份已失效"}
+                    return {"pid": old["agent_pid"], "starttime": old["agent_starttime"], "guard_pid": gpid, "guard_version": 1}
+                argv = [sys.executable, "-u", script, "agent"] + argv
+            else:
+                argv = [sys.executable, "-u", zpath] + argv
         elif client:
             client = os.path.abspath(os.path.expanduser(str(client)))
             if args.get("client_z"):
@@ -2589,7 +2665,15 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     except (OSError, ValueError, TypeError):
         return {"error": "远端启动失败，请检查命令和工作目录"}
     info = _read_proc_stat(proc.pid)
-    return {"pid": proc.pid, "starttime": info[1] if info else None, "log": log}
+    result = {"pid": proc.pid, "starttime": info[1] if info else None, "log": log}
+    if args.get("guard"):
+        with mod["locked"](root):
+            current = mod["read_guard_state"](root)
+            current.update(agent_pid=proc.pid, agent_starttime=result["starttime"])
+            mod["publish_guard_state"](root, current)
+        ginfo = _read_proc_stat(gpid)
+        result.update(guard_version=1, guard_pid=gpid, guard_starttime=ginfo[1] if ginfo else None)
+    return result
 
 
 def launch_check(args: Dict[str, Any]) -> Dict[str, Any]:

@@ -2403,6 +2403,15 @@ def provider_refresh_deferred_gens(
     return max_gen
 
 
+def _defer_provider_command(ch: _ProviderChan, pid: str, oid: str) -> None:
+    with ch.cond:
+        rec = ch.outbox.get(oid)
+        if rec:
+            pending = {**ch.outbox, oid: {**rec, "deferred_by_freeze": True, "delivered_at": None}}
+            _provider_write_outbox_snapshot(pid, ch.rev, pending, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+            ch.outbox = pending
+
+
 def provider_poll(
     pool_id: str,
     *,
@@ -2420,7 +2429,7 @@ def provider_poll(
     pid, _ = _norm_provider_pool_id(pool_id)
     now0 = util.now() if t is None else float(t)
     from . import colabpool as CLP
-    frozen = CLP.is_pool_lease_frozen(pid, t=now0)
+    frozen = CLP.is_pool_dispatch_frozen(pid, t=now0)
     CLP.flush_pool_side_effects(pid, t=now0)
 
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
@@ -2507,7 +2516,11 @@ def provider_poll(
     for item in picked:
         deliv_ts_item = item.pop("_delivered_at", None)
         # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
-        mat = CLP.materialize_provider_command(pid, item, t=now)
+        try:
+            mat = CLP.materialize_provider_command(pid, item, t=util.now() if t is None else now, defer_frozen=True)
+        except CLP.DispatchFrozen:
+            _defer_provider_command(ch, pid, item["op_id"])
+            continue
         if mat is None:
             # 清单 12（P2-V03）：过时 stop/new 撤销写盘瞬断时跳过该过时项，不阻断同批其他有效指令返回
             try:
@@ -2566,6 +2579,16 @@ def provider_ack(
     with ch.cond:
         _provider_load_outbox_locked(ch, pid)
         if op_id in ch.outbox:
+            cmd = ch.outbox[op_id]
+            if op and cmd["op"] != op:
+                raise U.Denied(409, "操作类型不匹配")
+            if cmd["op"] == "drive_sync":
+                payload = cmd["payload"]
+                args = payload.get("args") or {}
+                expect = dict(action=payload.get("action"), session_name=payload.get("session_name"),
+                              instance_id=args.get("run_id"), attempt_id=args.get("attempt_id"))
+                if op != "drive_sync" or any(body.get(k) != v for k, v in expect.items()):
+                    raise U.Denied(409, "交付回执身份不匹配")
             next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
             _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
             ch.outbox = next_outbox
@@ -2618,11 +2641,21 @@ def provider_record_heartbeat(
                 "variant": str(item.get("variant") or "")[:32],
                 "status": str(item.get("status") or "ACTIVE")[:32],
                 "managed": bool(item.get("managed")),
+                "origin_op_id": str(item.get("origin_op_id") or "")[:80] or None,
+                "attempt_id": str(item.get("attempt_id") or "")[:80] or None,
+                "lease_gen": item.get("lease_gen") if type(item.get("lease_gen")) is int else None,
+                "local_busy": item.get("local_busy") if isinstance(item.get("local_busy"), bool) else None,
+                "guard_state": str(item.get("guard_state") or "")[:20],
                 "adopted": bool(item.get("adopted")),
                 "host_id": str(item.get("host_id") or "")[:64] or None,
                 "instance_id": str(item.get("instance_id") or "")[:64] or None,
                 "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) and item["remote_pid"] > 1 else None,
             })
+    from .colab_pool.model import _sessions_snapshot_trustworthy
+    complete, _ = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=has_ambiguous)
+    complete = bool(complete and isinstance(raw_sessions, list) and len(raw_sessions) == len(sessions)
+                    and body.get("sessions_complete", True) is True)
+    has_ambiguous |= sessions_ok and not complete
     raw_inflight = body.get("inflight_ops")
     inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
     control_gen = body.get("control_gen")
@@ -2674,9 +2707,20 @@ def provider_record_heartbeat(
 
     # 点 2（P0-V03）：普通心跳与 sessions ACK 统一采样身份口径——仅同时带 sample_id 与显式有效 observed_at 才具备破坏性采样身份
     has_sample_identity = bool(raw_sid and has_explicit_obs and obs_at is not None)
+    prev = prev_dict or {}
+    from .colab_pool.guard import provider_health
+    old_health = provider_health(prev, now=now)
+    # 旧端明确对账的完整清单可维持在线，但不能替代采样身份解冻或推进水位。
+    legacy_ready = (
+        complete and body.get("reconciled") is True and not old_health.offline_frozen
+        and not any(k in body for k in ("guard_version", "sessions_complete", "sample_id", "sample_seq", "observed_at"))
+    )
+    valid_heartbeat = has_sample_identity or legacy_ready
+    reconciled = bool(valid_heartbeat and complete and body.get("reconciled", True))
+    if has_sample_identity:
+        seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     if sessions_ok and has_sample_identity:
         snap_seq = prev_seq + 1
-        seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     else:
         snap_seq = prev_seq
     eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
@@ -2704,7 +2748,13 @@ def provider_record_heartbeat(
         "version": str(body.get("version") or "")[:40] or None,
         "os": str(body.get("os") or "")[:40] or None,
         "host_label": str(body.get("host_label") or "")[:80] or None,
-        "reconciled": bool(body.get("reconciled", True)),
+        "reconciled": reconciled,
+        "sessions_complete": complete,
+        "offline_latched": old_health.offline_frozen and not reconciled,
+        "last_valid_heartbeat_at": now if valid_heartbeat else prev.get("last_valid_heartbeat_at", prev.get("last_seen")),
+        "last_reconciled_at": now if reconciled else prev.get("last_reconciled_at"),
+        "guard_version": 1 if body.get("guard_version") == 1 else 0,
+        "recovery_gen": body.get("recovery_gen") if type(body.get("recovery_gen")) is int else 0,
         "control_gen": gen_val,
         "drive_available": bool(body.get("drive_available")),
         "inflight_ops": inflight_ops,
@@ -2753,7 +2803,9 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "sessions": [],
         }
     last_seen = raw.get("last_seen")
-    online = isinstance(last_seen, (int, float)) and (now - float(last_seen)) <= PROVIDER_STALE_S and tok is not None
+    from .colab_pool.guard import provider_health
+    health = provider_health({**raw, "configured": tok is not None}, now=now)
+    online = health.online
     return {
         "pool_id": pid,
         "online": bool(online),
@@ -2769,11 +2821,14 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "sample_key": raw.get("sample_key"),
         "seen_samples": list(raw.get("seen_samples") or []),
         "has_sample_identity": bool(raw.get("has_sample_identity")),
-        "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
+        "age_s": round(health.age_s, 1) if health.age_s is not None else None,
         "version": raw.get("version"),
         "os": raw.get("os"),
         "host_label": raw.get("host_label"),
-        "reconciled": bool(raw.get("reconciled")),
+        "reconciled": health.reconciled,
+        "provider_frozen": health.offline_frozen,
+        "last_valid_heartbeat_at": raw.get("last_valid_heartbeat_at", last_seen),
+        **{k: raw.get(k) for k in ("last_reconciled_at", "offline_latched", "guard_version", "recovery_gen", "sessions_complete")},
         "control_gen": int(raw.get("control_gen") or 0),
         "drive_available": bool(raw.get("drive_available")),
         "inflight_ops": list(raw.get("inflight_ops") or []),

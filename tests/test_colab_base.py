@@ -76,7 +76,7 @@ class CredentialTest(MediumTest):
 
         def runner(argv, timeout, source):
             starts.append(time.monotonic())
-            self.assertTrue(CC._sessions[CC._session(argv)].locked())
+            self.assertIn(CC._session(argv), CC._local.held)
             return 0, "", ""
 
         for sid in ("a", "b", "a"):
@@ -95,7 +95,7 @@ class CredentialTest(MediumTest):
             log = io.StringIO()
 
             def runner(argv, timeout, source):
-                with history.open("a") as stream:
+                with history.open("a", encoding="utf-8") as stream:
                     stream.write(repr((argv, source)))
                 if "upload" in argv:
                     local = Path(argv[-2])

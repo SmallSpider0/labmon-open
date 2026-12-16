@@ -16,6 +16,7 @@ from .. import util
 from ..records import log_events
 from ..state import file_sig, load_json
 
+from .guard import guard_view, provider_health
 from .model import (
     DEFAULT_CONCURRENCY_MODE, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
@@ -307,7 +308,7 @@ def _row_to_pool(
     now = util.now()
     grab = _norm_colab_grab(synced_ps.get("grab"))
     eff_targets = _pool_effective_targets(row, grab)
-    host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now)
+    host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
     lease_cnt = conn.execute(
@@ -1094,6 +1095,7 @@ def pool_host_summary(
     *,
     pstate: Mapping[str, Any] | None = None,
     t: float | None = None,
+    is_viewer_owner: bool = True,
 ) -> dict[str, Any]:
     """生成附带在总览池卡中的轻量供给侧与抢卡摘要（零敏感字段）。"""
     from .. import agent as AG
@@ -1104,7 +1106,7 @@ def pool_host_summary(
     sessions = pstat.get("sessions") or []
     adoptable = [
         s for s in sessions
-        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
+        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
     ]
     active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     counts = {
@@ -1125,8 +1127,10 @@ def pool_host_summary(
         for s in adoptable
     ]
     return {
-        "provider_online": bool(pstat["online"] and pstat["reconciled"]),
+        **guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_viewer_owner),
         "provider_info": {
+            "guard_version": pstat.get("guard_version") or 0,
+            "sessions_complete": bool(pstat.get("sessions_complete")),
             "online": bool(pstat["online"]),
             "reconciled": bool(pstat["reconciled"]),
             "last_seen": pstat.get("last_seen"),

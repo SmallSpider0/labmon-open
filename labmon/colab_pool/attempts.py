@@ -15,6 +15,7 @@ from .. import util
 from ..state import load_json
 from ..worker import pure as WP
 
+from .guard import enter_result_rescue, result_release_decision
 from .billing import (
     _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
@@ -24,7 +25,7 @@ from .model import (
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
     _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
-    colab_pool_owner, is_colab_pool_id, is_managed_session_name,
+    colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import _job_matches_card, _rank_and_forecast, _Forecast
 from .pools import _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
@@ -43,6 +44,13 @@ def _require_project_active(project: str) -> None:
         raise ColabPoolError(404 if "没有项目" in bad else 409, bad)
     if _is_project_archived(project):
         raise ColabPoolError(409, f"项目 {project} 已归档，禁止新增或修改队列工作")
+
+
+def _occupied_identities(conn, pid):
+    return {v for row in conn.execute(
+        "SELECT host_id, instance_id FROM colab_attempts WHERE pool_id=? AND status IN ('running','stopping') "
+        "UNION SELECT host_id, instance_id FROM colab_leases WHERE pool_id=? AND state IN ('active','releasing')",
+        (pid, pid)) for v in row if v}
 
 
 def _expire_stale_leases_in_tx(conn: sqlite3.Connection, pool_id: str, now: float) -> int:
@@ -1275,8 +1283,19 @@ def _enter_releasing_in_tx(
     reason: str,
     events: list[dict[str, Any]],
     release_base: Mapping[str, Any] | None = None,
-) -> str:
+) -> str | None:
     """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
+    if not is_pool_owned_session(sname, grab, pool_id=pid):
+        return None
+    decision = result_release_decision(card, now=now)
+    if decision == "rescue":
+        enter_result_rescue(card, now=now, reason="result_unconfirmed")
+        return None
+    if decision == "hold":
+        return None
+    if decision == "force_expired":
+        reason = "结果抢救硬窗届满，交付未确认，执行止损"
+        card["abnormal_release"] = True
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     stop_op = f"stop-{secrets.token_hex(6)}"
     rel_ts = round(float(now), 6)
@@ -1308,7 +1327,14 @@ def _enter_releasing_in_tx(
             "host_id": card.get("host_id"),
             "instance_id": card.get("instance_id"),
             "reason": reason,
-            "managed": is_managed_session_name(sname),
+            "managed": is_managed_session_name(sname, owner=owner),
+            "origin_op_id": card.get("origin_op_id"),
+            "endpoint": card.get("endpoint"),
+            "attempt_id": card.get("reset_attempt_id") or card.get("attempt_id"),
+            "lease_gen": card.get("reset_gen") or card.get("lease_gen"),
+            "lease_id": card.get("reset_lease_id") or card.get("lease_id"),
+            "orphan": bool(card.get("orphan")),
+            "guard_version": card.get("guard_version"),
             "adopted": bool(card.get("adopted")),
         },
         stop_op,

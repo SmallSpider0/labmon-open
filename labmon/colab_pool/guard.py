@@ -1,0 +1,141 @@
+"""供给健康、结果抢救和停卡许可。仅计算状态，不执行平台操作。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
+from .model import managed_unconfirmed_cards
+
+PROVIDER_OFFLINE_FREEZE_S = 180
+GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
+RESULT_STATES = ("not_required", "pending", "confirmed", "failed", "unknown")
+RESCUE_KEYS = ("sync_failed", "rescue_started_at", "rescue_until", "rescue_hard_until",
+               "guard_reason", "guard_alerted", "release_deadline", "reset_error", "takeover_until")
+
+
+@dataclass(frozen=True)
+class ProviderHealth:
+    online: bool
+    reconciled: bool
+    offline_frozen: bool
+    needs_reconcile: bool
+    age_s: float | None
+
+
+def provider_health(pstat: Mapping[str, Any], *, now: float) -> ProviderHealth:
+    from ..agent import PROVIDER_STALE_S
+    last = pstat.get("last_valid_heartbeat_at", pstat.get("last_seen"))
+    age = max(0., now - last) if isinstance(last, (float, int)) else None
+    online = bool(pstat.get("configured", True) and age is not None and age <= PROVIDER_STALE_S)
+    frozen = bool((age is not None and age >= PROVIDER_OFFLINE_FREEZE_S) or pstat.get("offline_latched"))
+    ready = bool(pstat.get("reconciled")) and not frozen
+    return ProviderHealth(online, ready, frozen, online and not ready, age)
+
+
+def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> str | None:
+    if grab.get("lease_frozen"):
+        return "lease_frozen"
+    if health.offline_frozen:
+        return "offline"
+    if health.needs_reconcile:
+        return "reconciling"
+    return None if health.online else "stale"
+
+
+def supply_blocked(pid: str, now: float) -> bool:
+    from .. import agent
+    return not agent.provider_online(pid, t=now)
+
+
+def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out = {}
+    for key, allowed in (("guard_state", GUARD_STATES), ("result_state", RESULT_STATES),
+                         ("guard_reason", ("result_unconfirmed", "drive_auth_expired", "missing_target", "runtime_limit", "release_failed"))):
+        if raw.get(key) in allowed:
+            out[key] = raw[key]
+    for key in ("guard_version", "rescue_rem_s", "rescue_hard_rem_s"):
+        val = raw.get(key)
+        if type(val) is int and val >= 0:
+            out[key] = val
+    return out
+
+
+def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remaining_s: float | None = None) -> bool:
+    if card.get("state") == "releasing":
+        return False
+    first = card.get("rescue_started_at") is None
+    start = card.setdefault("rescue_started_at", now)
+    hard = min(card.get("rescue_hard_until", start + RESULT_RESCUE_HARD_S),
+               now + (RESULT_RESCUE_HARD_S if remaining_s is None else remaining_s))
+    card.update(state="draining_release", sync_failed=True, guard_reason=reason,
+                rescue_until=min(start + RESULT_RESCUE_S, hard - (RESULT_RESCUE_HARD_S - RESULT_RESCUE_S)),
+                rescue_hard_until=hard, release_deadline=hard, agent_drained=False)
+    card.setdefault("reset_gen", card.get("lease_gen"))
+    card.setdefault("reset_attempt_id", card.get("attempt_id"))
+    card.setdefault("reset_lease_id", card.get("lease_id"))
+    return first
+
+
+def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_confirmed: bool = False) -> str:
+    if card.get("identity_conflict"):
+        return "hold"
+    if card.get("sync_failed") or card.get("rescue_started_at") is not None:
+        if now >= card.get("rescue_hard_until", float("inf")) and not takeover_confirmed:
+            return "force_expired"
+        return "hold"
+    if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
+        card.get("guard_state") == "active" and not card.get("agent_drained")
+    ):
+        return "hold"
+    if card.get("result_state") in ("pending", "failed") or (
+        card.get("require_drive_sync") and card.get("result_state") != "confirmed"
+    ):
+        return "rescue"
+    return "allow"
+
+
+def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any], *, now: float) -> bool:
+    """调用者已在写事务中核对实例、尝试、租约和代次。"""
+    if card.get("state") == "releasing":
+        return False
+    before = card.copy()
+    fields = guard_fields(report)
+    remaining = fields.pop("rescue_hard_rem_s", None)
+    fields.pop("rescue_rem_s", None)
+    card.update(fields)
+    if report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing":
+        enter_result_rescue(card, now=now, reason=fields.get("guard_reason", "result_unconfirmed"), remaining_s=remaining)
+    elif report.get("stage") == "cleaned" and (
+        fields.get("result_state") == "confirmed" or not card.get("guard_version") or
+        (fields.get("result_state") == "not_required" and not card.get("require_drive_sync"))
+    ):
+        for key in RESCUE_KEYS:
+            card.pop(key, None)
+        card.pop("require_drive_sync", None)
+    return before != card
+
+
+def rescue_notice(card: dict[str, Any]) -> str | None:
+    if card.get("sync_failed") and not card.get("guard_alerted"):
+        card["guard_alerted"] = True
+        if card.get("guard_reason") == "missing_target":
+            return "Colab 实验结果尚未同步，缺少已登记的交付目标。请用原尝试身份执行 push-out。"
+        return "Colab 实验结果尚未同步，已暂停复用。请恢复供给端连接，若未登记交付目标，请尽快执行原尝试的 push-out。"
+    return None
+
+
+def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, is_owner: bool) -> dict[str, Any]:
+    reason = dispatch_block_reason({}, health)
+    out: dict[str, Any] = {"provider_online": reason is None, "provider_frozen": health.offline_frozen,
+                           "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
+    if is_owner:
+        cards = managed_unconfirmed_cards(grab, pool_id=pid)
+        rescues = [c for c in cards if c.get("sync_failed") and c.get("state") != "releasing"]
+        releasing = any(c.get("state") == "releasing" for c in cards)
+        out.update(rescue_hard_until=min((c["rescue_hard_until"] for c in rescues if c.get("rescue_hard_until")), default=None),
+                   managed_unconfirmed=len(cards), rescue_count=len(rescues),
+                   rescue_until=min((c["rescue_until"] for c in rescues if c.get("rescue_until")), default=None),
+                   supply_alert="rescuing" if rescues else "release_unconfirmed" if releasing else reason,
+                   guarded_count=sum(c.get("guard_version") == 1 for c in cards))
+    return out

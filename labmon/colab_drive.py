@@ -41,6 +41,7 @@ from . import colab_launch as CL
 from . import colab_relay as CR
 from . import ephemeral as EP
 from . import util
+from .state import state_root, write_atomic, load_json
 
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 REMOTE_SYNC_SCRIPT = "/tmp/labmon/drive_sync.py"
@@ -178,9 +179,17 @@ def _oauth_opener_for_env(proc_env: Dict[str, str]) -> urllib.request.OpenerDire
         proxies["https"] = penv.get("HTTPS_PROXY") or penv.get("https_proxy") or ""
     if penv.get("HTTP_PROXY") or penv.get("http_proxy"):
         proxies["http"] = penv.get("HTTP_PROXY") or penv.get("http_proxy") or ""
-    if proxies:
-        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
-    return urllib.request.build_opener()
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), CDS._No308RedirectHandler())
+
+
+class _LocalDriveOpener:
+    """本机每次请求读取短缓存代理，VM 继续使用自身网络。"""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    def open(self, *args, **kwargs):
+        return _oauth_opener_for_env(self.provider._proc_env()).open(*args, **kwargs)
 
 
 class DriveAuthProvider:
@@ -232,9 +241,8 @@ class DriveAuthProvider:
         self._secrets: List[str] = []
 
     def _proc_env(self) -> Dict[str, str]:
-        if self._explicit_env is not None:
-            return dict(self._explicit_env)
-        return EP._rclone_subprocess_env(self.env_path)
+        env = self._explicit_env if self._explicit_env is not None else EP._rclone_subprocess_env(self.env_path)
+        return CC.process_env(env) if CC._board_hosts else dict(env)
 
     def _resolve_remote(self, proc_env: Dict[str, str]) -> str:
         if self._explicit_remote:
@@ -863,9 +871,7 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
 
 def sync_script_info() -> Tuple[bytes, str]:
     """读取独立单文件 labmon/colab_drive_sync.py 原文及 SHA-256 校验值。"""
-    src_path = Path(CDS.__file__).resolve()
-    data = src_path.read_bytes()
-    return data, hashlib.sha256(data).hexdigest()
+    return CR.script_info(CDS.__file__)
 
 
 def _build_remote_stub(
@@ -882,6 +888,7 @@ def _build_remote_stub(
     - 通过子进程 stdin 传非敏感 payload，内存 env 传 LABMON_DRIVE_ACCESS_TOKEN。
     """
     return (
+        "exec(%r)\n"
         "def _labmon_drive_exec(env_path, payload_json, script_path, expected_sha, script_zb64):\n"
         "    import base64, hashlib, json, os, subprocess, sys, zlib\n"
         "    env = dict(os.environ)\n"
@@ -894,22 +901,10 @@ def _build_remote_stub(
         "                os.unlink(env_path)\n"
         "            except OSError:\n"
         "                pass\n"
-        "    cur_sha = ''\n"
-        "    if os.path.isfile(script_path):\n"
-        "        with open(script_path, 'rb') as sf:\n"
-        "            cur_sha = hashlib.sha256(sf.read()).hexdigest()\n"
-        "    if cur_sha != expected_sha:\n"
-        "        if not script_zb64:\n"
-        "            out = {'ok': False, 'need_script': True}\n"
-        "            print(%r); print(json.dumps(out, ensure_ascii=True)); print(%r)\n"
-        "            return\n"
-        "        os.makedirs(os.path.dirname(script_path), exist_ok=True)\n"
-        "        raw = zlib.decompress(base64.b64decode(script_zb64))\n"
-        "        tmp = script_path + '.tmp.' + str(os.getpid())\n"
-        "        with open(tmp, 'wb') as wf:\n"
-        "            wf.write(raw)\n"
-        "        os.chmod(tmp, 0o700)\n"
-        "        os.replace(tmp, script_path)\n"
+        "    if not install_verified_script(script_path, expected_sha, script_zb64):\n"
+        "        out = {'ok': False, 'need_script': True}\n"
+        "        print(%r); print(json.dumps(out, ensure_ascii=True)); print(%r)\n"
+        "        return\n"
         "    proc = subprocess.run(\n"
         "        [sys.executable, script_path],\n"
         "        input=payload_json,\n"
@@ -936,6 +931,7 @@ def _build_remote_stub(
         "_labmon_drive_exec(%s, %s, %s, %s, %s)\n"
         "del _labmon_drive_exec\n"
     ) % (
+        CR.remote_source(("install_verified_script",)),
         CR._BEGIN_MARK, CR._END_MARK,
         CR._BEGIN_MARK, CR._END_MARK,
         ascii(env_path),
@@ -967,6 +963,49 @@ def _check_payload_fence(action: str, payload: Dict[str, Any]) -> None:
             write=True,
             allow_shared_write=bool(payload.get("allow_shared_write", False)),
         )
+
+
+def _retry_path(config, server, iid, aid):
+    key = json.dumps([config or "", server, iid, aid]).encode()
+    return state_root() / "colab_host" / "retry" / hashlib.sha256(key).hexdigest()
+
+
+def _push_description(payload):
+    """只允许原尝试目录和用户项目下的明确目标。不得保存凭据或任意上传参数。"""
+    keys = ("dest_remote_spec", "base_dir", "out_dir", "ckpt_dir", "log_file", "run_id", "attempt_id", "pool_root", "user")
+    data = {k: payload[k] for k in keys if isinstance(payload.get(k), str) and payload[k]}
+    aid = data.get("attempt_id", "")
+    if (payload.get("allow_shared_write") or payload.get("root_folder_id") or not data.get("run_id")
+            or not re.fullmatch(r"[a-zA-Z0-9_-]+", aid) or not data.get("user") or not data.get("pool_root")):
+        return None
+    root = Path("/tmp/labmon/leases") / aid
+    if data.get("ckpt_dir") != str(root / "ckpt") or data.get("out_dir") != str(root / "out"):
+        return None
+    for k in ("base_dir", "log_file"):
+        if k in data and (".." in Path(data[k]).parts or root not in Path(data[k]).parents):
+            return None
+    if not data.get("base_dir") or not data.get("dest_remote_spec"):
+        return None
+    _check_payload_fence("push_out", data)
+    return data
+
+
+def pending_push(config, server, status, pool_root, members, remote):
+    path = _retry_path(config, server, status["instance_id"], status["attempt_id"])
+    rec = load_json(path, None)
+    if not rec or rec.get("remote") != (remote or "").rstrip(":"):
+        return None
+    data = _push_description(rec["upload"])
+    if not data or data["run_id"] != status["instance_id"] or data["attempt_id"] != status["attempt_id"]:
+        return None
+    if (data["pool_root"] != pool_root or data["user"] != status.get("submitted_by")
+            or data["user"] not in members or not status.get("project")):
+        return None
+    prefix = pool_user_project_path(pool_root, data["user"], status["project"])
+    dst = CDS.sanitize_rel_path(data["dest_remote_spec"])
+    if dst == prefix or dst.startswith(prefix + "/"):
+        return data
+    return None
 
 
 def run_remote_drive_action(
@@ -1025,7 +1064,15 @@ def run_remote_drive_action(
             return res
         raise CDS.DriveSyncError("懒下发 drive_sync.py 后仍未完成执行", kind="other")
 
-    return auth_provider.run_with_auth(_invoke)
+    retry = _push_description(payload) if server and action == "push_out" else None
+    if not retry:
+        return auth_provider.run_with_auth(_invoke)
+    path = _retry_path(colab_config, server, retry["run_id"], retry["attempt_id"])
+    with CC.session_guard(colab_config, server, deadline=time.monotonic() + timeout):
+        write_atomic(path, json.dumps({"remote": auth_provider._explicit_remote or "", "upload": retry}), mode=0o600)
+        result = auth_provider.run_with_auth(_invoke)
+        path.unlink(missing_ok=True)
+        return result
 
 
 def run_local_drive_action(
@@ -1044,7 +1091,7 @@ def run_local_drive_action(
         root_folder_id=root_fid,
         team_drive=str(auth.get("team_drive") or ""),
         token_provider=auth_provider.make_token_provider(),
-        opener=opener,
+        opener=opener or _LocalDriveOpener(auth_provider),
         max_workers=int(payload.get("max_workers") or CDS.DEFAULT_WORKERS),
     )
     if action == "pull":

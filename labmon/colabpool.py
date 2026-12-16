@@ -52,7 +52,7 @@ from .colab_pool.attempts import (
     active_pool_hosts_map, active_lease_for_host, active_pool_hosts, pool_for_project,
 )
 from .colab_pool.provider import (
-    record_grab_op_delivered, record_stop_op_delivered, is_pool_lease_frozen, flush_pool_side_effects,
+    record_grab_op_delivered, record_stop_op_delivered, is_pool_lease_frozen, is_pool_dispatch_frozen, DispatchFrozen, colab_provider_health_tick, flush_pool_side_effects,
     materialize_provider_command,
 )
 from .colab_pool.budgets import check_cu_budgets
@@ -98,7 +98,7 @@ __all__ = (
     "PROBE_COOL_S", "effective_cap", "GRAB_412_COOL_S", "GRAB_429_BASE_S", "GRAB_429_CAP_S", "GRAB_MAX_TARGETS", "GRAB_DEFAULT_SETTINGS", "is_managed_session_name",
     "is_pool_owned_session", "colab_tier_key", "normalize_colab_targets", "GRAB_PROCESSED_OPS_LIMIT",
     "GRAB_STOP_RETRY_BASE_S", "GRAB_STOP_RETRY_CAP_S", "GRAB_STOP_ALERT_STREAK", "GRAB_LAUNCH_FAIL_TRIP",
-    "record_grab_op_delivered", "record_stop_op_delivered", "is_pool_lease_frozen", "flush_pool_side_effects",
+    "colab_provider_health_tick", "DispatchFrozen", "is_pool_dispatch_frozen", "record_grab_op_delivered", "record_stop_op_delivered", "is_pool_lease_frozen", "flush_pool_side_effects",
     "materialize_provider_command", "on_ephemeral_agent_synced", "reconcile_pool_project_handover",
     "dispatch_pool_lease_start", "dispatch_pool_lease_reset", "check_cu_budgets", "handle_grab_new_result",
     "colab_grab_tick", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",

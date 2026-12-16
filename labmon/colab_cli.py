@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import os
+import contextlib
+import hashlib
+import tempfile
+import weakref
 import re
 import subprocess
 import sys
@@ -13,11 +17,14 @@ Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 BACKOFF = (2.0, 4.0)
 READ_DEADLINE_S = 45.0
 MIN_INTERVAL = 0.2
-PROXY_TTL = 20.0
+PROXY_TTL = 5.0
+_board_hosts: tuple[str, ...] = ()
+_proxy_known = False
+_local = threading.local()
 _proxy_lock = threading.Lock()
 _proxy_cache: tuple[float, dict[str, str]] = (0, {})
 _sessions_lock = threading.Lock()
-_sessions: dict[tuple[str, str], threading.Lock] = {}
+_sessions: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _last: dict[tuple[str, str], float] = {}
 _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
@@ -130,7 +137,7 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
-            r"ssl|tls|maxretryerror|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
+            r"ssl eof|ssl(?:eof)?error|tls handshake|ssl handshake|maxretryerror|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
         return "transient"
     return "other"
 
@@ -178,8 +185,20 @@ def parse_proxy(output: str) -> dict[str, str]:
     return result
 
 
-def _system_proxy(*, deadline: float | None = None) -> dict[str, str]:
+def invalidate_proxy_cache() -> None:
     global _proxy_cache
+    with _proxy_lock:
+        _proxy_cache = (0, _proxy_cache[1])
+
+
+def configure_managed_proxy(hosts: Sequence[str]) -> None:
+    global _board_hosts
+    _board_hosts = tuple(hosts)
+    invalidate_proxy_cache()
+
+
+def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dict[str, str]:
+    global _proxy_cache, _proxy_known
     if sys.platform != "darwin":
         return {}
     if deadline is not None:
@@ -192,7 +211,7 @@ def _system_proxy(*, deadline: float | None = None) -> dict[str, str]:
     if not acquired:
         return _proxy_cache[1]
     try:
-        now = time.monotonic()
+        now = clock()
         if now >= _proxy_cache[0]:
             sc_to = 2.0 if deadline is None else min(2.0, deadline - now)
             if sc_to <= 0:
@@ -201,18 +220,28 @@ def _system_proxy(*, deadline: float | None = None) -> dict[str, str]:
                 output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=sc_to, text=True,
                                                  stderr=subprocess.DEVNULL, env={})
                 proxy = parse_proxy(output)
+                _proxy_known = True
             except (OSError, subprocess.SubprocessError):
-                proxy = {}
+                proxy = _proxy_cache[1]
             _proxy_cache = (now + PROXY_TTL, proxy)
         return _proxy_cache[1]
     finally:
         _proxy_lock.release()
 
 
-def process_env(env: dict[str, str] | None = None, *, deadline: float | None = None) -> dict[str, str]:
+def process_env(env: dict[str, str] | None = None, *, deadline: float | None = None,
+                managed: bool = False, board_hosts: Sequence[str] = ()) -> dict[str, str]:
     base = os.environ if env is None else env
-    result = {k: v for k, v in base.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
-    for key, val in _system_proxy(deadline=deadline).items():
+    result = {k: v for k, v in base.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOKEN")}
+    snapshot = _system_proxy(deadline=deadline)
+    if managed or _board_hosts:
+        if sys.platform == "darwin" and (_proxy_known or snapshot):
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                result.pop(name, None)
+                result.pop(name.lower(), None)
+        exceptions = [result.get("NO_PROXY", ""), result.get("no_proxy", ""), snapshot.get("NO_PROXY", ""), *board_hosts, *_board_hosts]
+        result["no_proxy"] = result["NO_PROXY"] = ",".join(dict.fromkeys(x.strip() for x in ",".join(exceptions).split(",") if x.strip()))
+    for key, val in snapshot.items():
         if key.lower() not in result:
             result.setdefault(key, val)
     result.setdefault("PYTHONIOENCODING", "utf-8")
@@ -234,24 +263,61 @@ def _session(argv: Sequence[str]) -> tuple[str, str]:
     return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
 
 
+@contextlib.contextmanager
+def session_guard(colab_config, server, *, deadline=None, required=True):
+    """同配置、同会话串行。嵌套调用复用线程持有的文件锁。"""
+    key = (colab_config or "", server or "")
+    with _sessions_lock:
+        lock = _sessions.setdefault(key, threading.RLock())
+        if len(_last) > 256:
+            for stale in list(_last):
+                if stale not in _sessions:
+                    _last.pop(stale, None)
+    acquired = lock.acquire(timeout=max(0., deadline - time.monotonic())) if deadline is not None else lock.acquire()
+    held = _local.held = getattr(_local, "held", set())
+    try:
+        if not acquired:
+            if required:
+                raise TimeoutError("等待会话锁超时")
+            yield False
+        elif not server or key in held or os.name != "posix":
+            yield True
+        else:
+            import fcntl
+            digest = hashlib.sha256(repr(key).encode()).hexdigest()
+            path = os.path.join(tempfile.gettempdir(), "labmon-session-" + digest)
+            with open(path, "a", encoding="utf-8") as stream:
+                while True:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            if required:
+                                raise TimeoutError("等待会话文件锁超时")
+                            yield False
+                            return
+                        time.sleep(.05)
+                held.add(key)
+                try:
+                    yield True
+                finally:
+                    held.remove(key)
+    finally:
+        if acquired:
+            lock.release()
+
+
 def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, str]], *,
           probe: bool, wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None) -> tuple[int, str, str]:
     key = _session(argv)
     cmd = _subcommand(argv)
-    with _sessions_lock:
-        lock = _sessions.setdefault(key, threading.Lock())
-    for delay in (*BACKOFF, 0):
-        if deadline is not None:
-            left0 = deadline - time.monotonic()
-            if left0 <= 0:
+    for idx in range(4):
+        delay = BACKOFF[idx] if idx < len(BACKOFF) else 0
+        with session_guard(*key, deadline=deadline, required=False) as acquired:
+            if not acquired:
                 return -1, "", "timeout"
-            acquired = lock.acquire(timeout=left0)
-        else:
-            acquired = lock.acquire()
-        if not acquired:
-            return -1, "", "timeout"
-        try:
             pause = _last.get(key, 0) + MIN_INTERVAL - time.monotonic()
             if pause > 0:
                 if deadline is not None:
@@ -269,13 +335,15 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
             try:
                 rc, out, err = invoke(rem)
             except (OSError, subprocess.TimeoutExpired) as exc:
+                if re.search(r"unexpected[_ ]eof|handshake", str(exc), re.I):
+                    delay = (0.5, 1, 2, 0)[idx]
                 if not probe or not delay or (not isinstance(exc, subprocess.TimeoutExpired) and classify_error(str(exc), command=cmd) != "transient"):
                     raise
                 if deadline is not None and (deadline - time.monotonic()) <= delay:
                     raise
-                rc, out, err = -1, "", "timeout"
-        finally:
-            lock.release()
+                rc, out, err = -1, "", str(exc) or "timeout"
+        if re.search(r"unexpected[_ ]eof|handshake", err + out, re.I):
+            delay = (0.5, 1, 2, 0)[idx]
         if not rc or not probe or not delay or classify_error(err + "\n" + out, command=cmd) not in ("transient", "limited"):
             return rc, out, err
         if deadline is not None:
@@ -304,6 +372,8 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None, idempotent: bool = False) -> tuple[int, str, str]:
     command = _subcommand(argv)
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     if runner is transport:
         invoke: Callable[[float | None], tuple[int, str, str]] = (
             lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source, deadline=deadline)
@@ -311,7 +381,7 @@ def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | Non
     else:
         invoke = lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source)
     allow_retry = (
-        (command == "exec" and entry in ("relay_probe", "launch_check"))
+        (command == "exec" and entry in ("relay_probe", "launch_check", "guard_status"))
         or (idempotent and command in _IDEMPOTENT_COLAB_CMDS)
     )
     return _call(
