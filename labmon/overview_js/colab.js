@@ -70,6 +70,45 @@ function colabGrabCountdownStr(sec) {
 }
 
 /**
+ * 统一生成自动抢卡倒计时文案（colabGrabNextInfo 与 colabGrabClockSync 共用唯一实现）。
+ * @param {string} label
+ * @param {number} targetAt
+ * @param {number} now
+ */
+function colabGrabCountdownText(label, targetAt, now) {
+  const rem = Math.max(0, Math.round(targetAt - now));
+  if (rem <= 0) {
+    return label === "下次试抢" ? "下次试抢：即将执行" : "冷却已结束，即将试抢";
+  }
+  return `${label}：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`;
+}
+
+/**
+ * 归一化不可用档位键集合（兼容后端 dict / 数组 / Set）。
+ * @param {any} raw
+ * @returns {Set<string>}
+ */
+function _colabIneligibleSet(raw) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  if (!raw) return out;
+  if (raw instanceof Set) {
+    raw.forEach(k => { if (k) out.add(String(k)); });
+    return out;
+  }
+  if (Array.isArray(raw)) {
+    raw.forEach(k => { if (k) out.add(String(k)); });
+    return out;
+  }
+  if (typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      if (k && v !== false && v != null) out.add(String(k));
+    }
+  }
+  return out;
+}
+
+/**
  * 归一化主卡直显的自动抢卡进度对象（兼容离线旧快照无 grab_progress 时从 grab_summary/grab_attention 降级）。
  * @param {any} p
  */
@@ -78,17 +117,21 @@ function colabGrabProgressOf(p) {
   if (gp && typeof gp === "object") {
     const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
     const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
+    const inelig = gp.ineligible_tiers && typeof gp.ineligible_tiers === "object" ? gp.ineligible_tiers : {};
     const rl = typeof gp.rate_limit_until === "number" && Number.isFinite(gp.rate_limit_until) ? gp.rate_limit_until : null;
-    const active = !!gp.active || !!gp.lease_frozen || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
+    const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
+    const active = !!gp.active || !!gp.lease_frozen || hasReconcileBlock || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
     return {
       active,
       lease_frozen: !!gp.lease_frozen,
+      has_reconcile_block: hasReconcileBlock,
       settings: gp.settings || {min_min: 3, max_min: 7, default_wait_h: 48},
       targets: Array.isArray(gp.targets) ? gp.targets : [],
       next_check_at: typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) ? gp.next_check_at : null,
       rate_limit_until: rl,
       rate_limit_streak: Number(gp.rate_limit_streak || 0),
       tier_cool: tierCool,
+      ineligible_tiers: inelig,
       last_check: gp.last_check || null,
       tasks,
       history_count: Number(gp.history_count || 0),
@@ -100,12 +143,14 @@ function colabGrabProgressOf(p) {
   return {
     active: hasAny,
     lease_frozen: !!att?.frozen,
+    has_reconcile_block: !!att?.needs_reconcile,
     settings: {min_min: 3, max_min: 7, default_wait_h: 48},
     targets: (Array.isArray(p?.gpu_order) ? p.gpu_order : []).map(a => ({accel: a, high_mem: !!p?.high_mem})),
     next_check_at: null,
     rate_limit_until: null,
     rate_limit_streak: 0,
     tier_cool: {},
+    ineligible_tiers: {},
     last_check: null,
     tasks: [],
     history_count: 0,
@@ -137,7 +182,7 @@ function colabGrabInRateLimit(grab, now) {
  * 统一计算单条 Colab 自动抢卡任务可执行动作规格（主卡进度区与抢卡抽屉共用唯一实现，杜绝行为分叉）。
  * @param {any} t
  * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
- * @returns {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>}
+ * @returns {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>}
  */
 function colabGrabActions(t, ctx) {
   if (!ctx?.canManage || !t) return [];
@@ -151,34 +196,34 @@ function colabGrabActions(t, ctx) {
     : (ctx.providerReconciled === false
       ? "本机供给端尚未完成启动核对"
       : (inRateLimit ? "处于 Colab 限流冷却中" : ""));
-  /** @type {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>} */
+  /** @type {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>} */
   const list = [];
   if (st === "waiting" && !sent && !frozen) {
     const disabled = busy || !!tryReason;
     list.push({
       id: "try_now", cardAct: "grab-try", drawerAct: "try_now",
-      label: "立即试抢", cls: "btn mini-btn pri", confirm: false, impact: "",
+      label: "立即试抢", cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
       enabled: !disabled, disabled, reason: tryReason,
     });
   }
   if ((st === "paused" || st === "tripped") && !sent) {
     list.push({
       id: "resume", cardAct: "grab-resume", drawerAct: "resume",
-      label: "恢复", cls: "btn mini-btn pri", confirm: false, impact: "",
+      label: "恢复", cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
       enabled: !busy, disabled: busy, reason: "",
     });
   }
   if (st === "needs_reconcile" || st === "submitting" || (st === "paused" && sent)) {
     list.push({
       id: "reconcile", cardAct: "grab-reconcile", drawerAct: "reconcile",
-      label: "发起只读核对", cls: "btn mini-btn pri", confirm: false, impact: "",
+      label: "发起只读核对", cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
       enabled: !busy, disabled: busy, reason: "",
     });
   }
   if (!COLAB_GRAB_TERM.has(st) && st !== "paused" && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
     list.push({
       id: "pause", cardAct: "grab-pause", drawerAct: "pause",
-      label: "暂停", cls: "btn mini-btn", confirm: true,
+      label: "暂停", cls: "btn mini-btn", confirm: true, danger: false,
       impact: "暂停自动抢卡，恢复后继续按节奏申请。",
       enabled: !busy, disabled: busy, reason: "",
     });
@@ -186,7 +231,7 @@ function colabGrabActions(t, ctx) {
   if (!COLAB_GRAB_TERM.has(st) && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
     list.push({
       id: "cancel", cardAct: "grab-cancel", drawerAct: "cancel",
-      label: "取消本次申请", cls: "btn mini-btn dz", confirm: true,
+      label: "取消本次申请", cls: "btn mini-btn dz", confirm: true, danger: true,
       impact: "取消本次自动抢卡申请（保留排队任务）。",
       enabled: !busy, disabled: busy, reason: "",
     });
@@ -195,7 +240,7 @@ function colabGrabActions(t, ctx) {
 }
 
 /**
- * 基于共享动作规格渲染主卡或抽屉抢卡按钮组（唯一按钮渲染入口）。
+ * 基于共享动作规格渲染主卡或抽屉抢卡按钮组（唯一按钮渲染入口；红字危险项统一经 popMenu + subPops 收进「更多 ▾」）。
  * @param {string} pid
  * @param {any} t
  * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
@@ -205,7 +250,9 @@ function colabGrabActionBtns(pid, t, ctx, surface) {
   const actions = colabGrabActions(t, ctx);
   if (!actions.length) return "";
   const isCard = surface === "card";
-  return actions.map(a => {
+  const primary = actions.filter(a => !a.danger);
+  const dangerous = actions.filter(a => a.danger);
+  const primaryHtml = primary.map(a => {
     const actName = isCard ? a.cardAct : a.drawerAct;
     const baseAttrs = isCard
       ? `data-cp-act="${actName}" data-cpid="${esc(pid)}" data-tid="${esc(t.id)}"`
@@ -223,89 +270,156 @@ function colabGrabActionBtns(pid, t, ctx, surface) {
     }
     return `<button type="button" class="${a.cls}" ${baseAttrs}${disAttr}${tipAttr}>${esc(a.label)}</button>`;
   }).join("");
+  let moreHtml = "";
+  if (dangerous.length) {
+    /** @type {Array<Record<string, any>>} */
+    const menuItems = [];
+    /** @type {Array<Record<string, any>>} */
+    const subPops = [];
+    for (const a of dangerous) {
+      const actName = isCard ? a.cardAct : a.drawerAct;
+      const popKey = JSON.stringify([actName, pid, t.id]);
+      const baseAttrs = isCard
+        ? `data-cp-act="${actName}" data-cpid="${esc(pid)}" data-tid="${esc(t.id)}"`
+        : `data-cgrab="${actName}" data-tid="${esc(t.id)}"`;
+      const impactTxt = `${t.job_name || t.id} · ${a.impact}`;
+      menuItems.push({
+        label: a.label,
+        sub: a.impact,
+        ico: "x",
+        danger: true,
+        disabled: a.disabled,
+        attrs: baseAttrs,
+        tip: a.reason || impactTxt,
+      });
+      if (a.confirm) {
+        subPops.push({
+          open: popIs("colab", popKey),
+          keep: false,
+          body: () => `<b>${esc(a.label)}？</b><div class="rn-note">${esc(impactTxt)}</div>`,
+          go: () => `<button type="button" class="btn pri dz" ${baseAttrs} data-cp-yes="1">确认${esc(a.label)}</button>`,
+        });
+      }
+    }
+    moreHtml = popMenu(
+      "colab-grab-more",
+      `${surface}:${pid}:${t.id}`,
+      {label: "更多", cls: "mini-btn", disabled: !!ctx?.busy, ariaLabel: `自动抢卡任务 ${t.job_name || t.id} 更多操作`},
+      menuItems,
+      {subPops},
+    );
+  }
+  return primaryHtml + moreHtml;
 }
 
 /**
- * 计算单条待抢任务的档位冷却最早解除时刻（仅当全部候选档位均处于冷却时返回最早解除时刻，否则返回 null）。
+ * 计算单条待抢任务的档位冷却最早解除时刻（严格对齐后端 grab._select_next_colab_tier）：
+ * - 先跳过 ineligibleTiers 中不可用档位；
+ * - 若过滤后无剩余可用档位，返回 "all_ineligible"；
+ * - 若存在任一未冷却的可用档位，返回 null；
+ * - 若剩余可用档位全在冷却中，返回最早解除时刻。
  * @param {any} targets
  * @param {Record<string, any>} tierCool
  * @param {number} now
- * @returns {number | null}
+ * @param {any} [ineligibleTiers]
+ * @returns {number | "all_ineligible" | null}
  */
-function _colabTierAllCoolUntil(targets, tierCool, now) {
+function _colabTierAllCoolUntil(targets, tierCool, now, ineligibleTiers) {
   const list = Array.isArray(targets) ? targets : [];
-  if (!list.length || !tierCool || typeof tierCool !== "object") return null;
+  if (!list.length) return null;
+  const inelig = _colabIneligibleSet(ineligibleTiers);
+  const cool = tierCool && typeof tierCool === "object" ? tierCool : {};
+  let eligibleExists = false;
+  /** @type {number | null} */
   let earliest = null;
   for (const t of list) {
     const tk = `${t?.accel || "CPU"}:${t?.high_mem ? "hm" : "std"}`;
-    const u = tierCool[tk];
+    if (inelig.has(tk)) continue;
+    eligibleExists = true;
+    const u = cool[tk];
     if (typeof u !== "number" || !Number.isFinite(u) || u <= now) return null;
     if (earliest == null || u < earliest) earliest = u;
   }
+  if (!eligibleExists) return "all_ineligible";
   return earliest;
 }
 
 /**
- * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：与后端 grab._tick_pool_dispatch_new_in_tx 严格对齐）。
- * - 任一 waiting 任务的 next_retry_at == null 或 <= now 视为当前已就绪（有效时刻为 now），不被其他退避任务推迟；
- * - 综合池级 rate_limit_until、next_check_at 与最早就绪任务（含其全部候选档位冷却解除时刻）得出全池最早试抢时刻。
+ * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：与后端 grab._tick_pool_dispatch_new_in_tx / _select_next_colab_tier / _expire_pending_grabs 严格对齐）。
+ * - 先判切主冻结，再判待核对阻断（不显示倒计时）；
+ * - 过滤掉已过期（expires_at <= now 或 <= taskReadyAt）与全档不可用（all_ineligible）的 waiting 任务；
+ * - 任一有效 waiting 任务的 next_retry_at == null 或 <= now 视为当前已就绪（有效时刻为 now），不被其他退避任务推迟；
+ * - 过滤后无有效可派单 waiting 任务时，严禁 Math.min(...[])，安全回落到限流冷却 / 档位冷却 / null。
  * @param {any} gp
  * @param {number} now
  */
 function colabGrabNextInfo(gp, now) {
   if (!gp) return null;
   if (gp.lease_frozen) return {targetAt: null, label: "已冻结", text: "切主冻结，需核实后解冻", kind: "frozen"};
+  const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
+  const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
+  if (hasReconcileBlock) {
+    return {targetAt: null, label: "待核对", text: "存在待核对实例，已暂缓新申请", kind: "reconcile"};
+  }
   const rlAt = colabGrabInRateLimit(gp, now) ? Number(gp.rate_limit_until) : null;
   const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
-  const waitingTasks = (gp.tasks || []).filter(t => t && t.status === "waiting");
-  const coolVals = Object.values(tierCool)
-    .filter(v => typeof v === "number" && Number.isFinite(v) && v > now);
+  const ineligSet = _colabIneligibleSet(gp.ineligible_tiers);
+  const waitingTasks = tasks.filter(t => t && t.status === "waiting");
+  const coolVals = Object.entries(tierCool)
+    .filter(([tk, v]) => !ineligSet.has(tk) && typeof v === "number" && Number.isFinite(v) && v > now)
+    .map(([, v]) => v);
   if (waitingTasks.length) {
     const nextCheckReady = (typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) && gp.next_check_at > now)
       ? gp.next_check_at
       : now;
-    const minTaskReady = Math.min(...waitingTasks.map(t => {
+    /** @type {number[]} */
+    const readyTimes = [];
+    for (const t of waitingTasks) {
+      const expAt = typeof t.expires_at === "number" && Number.isFinite(t.expires_at) ? t.expires_at : null;
+      if (expAt != null && expAt <= now) continue;
       const r = t.next_retry_at;
       const retryReady = (typeof r === "number" && Number.isFinite(r) && r > now) ? r : now;
       const tTargets = Array.isArray(t.targets) && t.targets.length ? t.targets : gp.targets;
-      const coolReady = _colabTierAllCoolUntil(tTargets, tierCool, now);
-      return coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
-    }));
-    let targetAt = Math.max(nextCheckReady, minTaskReady);
-    if (rlAt != null) targetAt = Math.max(targetAt, rlAt);
-    const rem = Math.max(0, Math.round(targetAt - now));
-    if (rlAt != null && targetAt === rlAt) {
-      const s = Math.max(1, rem);
+      const coolReady = _colabTierAllCoolUntil(tTargets, tierCool, now, ineligSet);
+      if (coolReady === "all_ineligible") continue;
+      const taskReadyAt = coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
+      if (expAt != null && expAt <= taskReadyAt) continue;
+      if (Number.isFinite(taskReadyAt)) readyTimes.push(taskReadyAt);
+    }
+    if (readyTimes.length) {
+      const minTaskReady = Math.min(...readyTimes);
+      let targetAt = Math.max(nextCheckReady, minTaskReady);
+      if (rlAt != null) targetAt = Math.max(targetAt, rlAt);
+      if (rlAt != null && targetAt === rlAt) {
+        return {
+          targetAt,
+          label: "限流冷却",
+          text: colabGrabCountdownText("限流冷却", targetAt, now),
+          kind: "rl",
+        };
+      }
       return {
         targetAt,
-        label: "限流冷却",
-        text: `限流冷却：${colabGrabCountdownStr(s)}（${tsHM(targetAt)}）`,
-        kind: "rl",
+        label: "下次试抢",
+        text: colabGrabCountdownText("下次试抢", targetAt, now),
+        kind: rlAt != null ? "rl" : "wait",
       };
     }
-    return {
-      targetAt,
-      label: "下次试抢",
-      text: rem <= 0 ? "下次试抢：即将执行" : `下次试抢：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`,
-      kind: rlAt != null ? "rl" : "wait",
-    };
   }
   if (rlAt != null) {
-    const s = Math.max(1, Math.round(rlAt - now));
     return {
       targetAt: rlAt,
       label: "限流冷却",
-      text: `限流冷却：${colabGrabCountdownStr(s)}（${tsHM(rlAt)}）`,
+      text: colabGrabCountdownText("限流冷却", rlAt, now),
       kind: "rl",
     };
   }
   if (coolVals.length) {
     const targetAt = Math.min(...coolVals);
-    const rem = Math.max(0, Math.round(targetAt - now));
     return {
       targetAt,
       label: "档位冷却",
-      text: rem <= 0 ? "档位冷却：即将执行" : `档位冷却：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`,
+      text: colabGrabCountdownText("档位冷却", targetAt, now),
       kind: "wait",
     };
   }
@@ -330,8 +444,7 @@ function colabGrabClockSync() {
         const at = Number(el.getAttribute("data-cgrab-cd"));
         const lbl = el.getAttribute("data-cgrab-lbl") || "下次试抢";
         if (!Number.isFinite(at) || at <= 0) return;
-        const rem = Math.max(0, Math.round(at - nowSec));
-        el.textContent = rem <= 0 ? `${lbl}：即将执行` : `${lbl}：${colabGrabCountdownStr(rem)}（${tsHM(at)}）`;
+        el.textContent = colabGrabCountdownText(lbl, at, nowSec);
       });
     }, 1000);
   } else if (!hasEls && COLAB_GRAB_CLOCK) {
@@ -1378,8 +1491,9 @@ function colabGrabProgressSec(p, now) {
   const att = p.grab_attention || null;
   if (!gp.active && !att) return "";
   const inRateLimit = colabGrabInRateLimit(gp, now);
-  const coolEntries = Object.entries(gp.tier_cool || {}).filter(([, until]) => Number(until) > now);
-  const hasRichProgress = (gp.tasks || []).length > 0 || gp.lease_frozen || inRateLimit || coolEntries.length > 0;
+  const ineligSet = _colabIneligibleSet(gp.ineligible_tiers);
+  const coolEntries = Object.entries(gp.tier_cool || {}).filter(([tk, until]) => !ineligSet.has(tk) && Number(until) > now);
+  const hasRichProgress = (gp.tasks || []).length > 0 || gp.lease_frozen || gp.has_reconcile_block || inRateLimit || coolEntries.length > 0;
   if (!hasRichProgress && att) {
     return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(att.title)}</b><span>${esc(colabFriendlyErr(att.msg, "请打开抢卡状态抽屉查看详情并恢复"))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">查看与恢复</button></div>`;
   }
@@ -1387,14 +1501,14 @@ function colabGrabProgressSec(p, now) {
   const canWriteGrab = isOwner && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const nextInfo = colabGrabNextInfo(gp, now);
-  const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen;
+  const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_block;
   const hasWarn = hasAtt || inRateLimit || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
-  const titleTxt = att?.title || (gp.lease_frozen ? "主备切换已冻结自动申请" : (inRateLimit ? "自动抢卡限流冷却中" : "自动抢卡进度"));
-  const badgeCls = att?.tripped || gp.lease_frozen || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status))
+  const titleTxt = att?.title || (gp.lease_frozen ? "主备切换已冻结自动申请" : (gp.has_reconcile_block ? "有待核对的 Colab 实例" : (inRateLimit ? "自动抢卡限流冷却中" : "自动抢卡进度")));
+  const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_block || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status))
     ? "b-bad" : (inRateLimit ? "b-warn" : "b-acc");
   const badgeTxt = gp.lease_frozen ? "切主冻结"
     : att?.tripped ? "需恢复"
-    : att?.needs_reconcile ? "待核对"
+    : (gp.has_reconcile_block || att?.needs_reconcile) ? "待核对"
     : (inRateLimit ? "限流冷却" : `${gp.tasks.length || 1} 项活跃`);
   const targetTxt = colabGrabTargetsText(gp.targets);
   const cdHtml = nextInfo

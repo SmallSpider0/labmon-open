@@ -20,7 +20,7 @@ from .model import (
     ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, lease_work_dir, target_allowed,
+    is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -1260,6 +1260,7 @@ def _grab_progress_view(
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
     active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
     active_raw.sort(key=FG.task_sort_key)
+    has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
     history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
     frozen = bool(grab.get("lease_frozen"))
     rl_until = grab.get("rate_limit_until")
@@ -1268,9 +1269,11 @@ def _grab_progress_view(
     for tk, tv in (grab.get("tier_cool") or {}).items():
         if isinstance(tv, (int, float)) and not isinstance(tv, bool) and float(tv) > now:
             tier_cool[str(tk)] = float(tv)
+    raw_inelig = grab.get("ineligible_tiers") if isinstance(grab.get("ineligible_tiers"), Mapping) else {}
+    ineligible_tiers: dict[str, bool] = {str(tk): True for tk in raw_inelig.keys() if str(tk).strip()}
     nxt_chk = grab.get("next_check_at")
     nxt_val = float(nxt_chk) if isinstance(nxt_chk, (int, float)) and not isinstance(nxt_chk, bool) else None
-    eff_targets = [
+    eff_targets = normalize_colab_targets(list(targets), strict=False) or [
         {"accel": str(t.get("accel") or "GPU"), "high_mem": bool(t.get("high_mem"))}
         for t in targets
         if isinstance(t, Mapping)
@@ -1279,17 +1282,14 @@ def _grab_progress_view(
     for t in active_raw[:10]:
         att = t.get("attempt") if isinstance(t.get("attempt"), Mapping) else None
         sent = bool(att and att.get("submit_sent") and not att.get("refused"))
-        t_targets = [
-            {"accel": str(x.get("accel") or "GPU"), "high_mem": bool(x.get("high_mem"))}
-            for x in (t.get("targets") or [])
-            if isinstance(x, Mapping)
-        ] or eff_targets
+        t_targets = normalize_colab_targets(t.get("targets"), strict=False) or eff_targets
         mt = t.get("matched_target") if isinstance(t.get("matched_target"), Mapping) else None
         try_n = max(
             int(t.get("try_count") or 0),
             int(t.get("err_count") or 0) + (1 if att else 0),
         )
         nretry = t.get("next_retry_at")
+        exp_at = t.get("expires_at")
         tasks_out.append({
             "id": str(t.get("id") or ""),
             "status": str(t.get("status") or "waiting"),
@@ -1304,6 +1304,7 @@ def _grab_progress_view(
             "try_count": try_n,
             "err_count": int(t.get("err_count") or 0),
             "next_retry_at": float(nretry) if isinstance(nretry, (int, float)) and not isinstance(nretry, bool) else None,
+            "expires_at": float(exp_at) if isinstance(exp_at, (int, float)) and not isinstance(exp_at, bool) else None,
             "last_reason": t.get("last_reason"),
             "last_err": t.get("last_err"),
             "last_note": t.get("last_note"),
@@ -1312,10 +1313,11 @@ def _grab_progress_view(
         })
     raw_set = grab.get("settings") if isinstance(grab.get("settings"), Mapping) else FG.DEFAULT_SETTINGS
     last_chk = grab.get("last_check") if isinstance(grab.get("last_check"), Mapping) else None
-    is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool)
+    is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool or has_reconcile_block)
     return {
         "active": is_active,
         "lease_frozen": frozen,
+        "has_reconcile_block": has_reconcile_block,
         "settings": {
             "min_min": int(raw_set.get("min_min") or FG.DEFAULT_SETTINGS["min_min"]),
             "max_min": int(raw_set.get("max_min") or FG.DEFAULT_SETTINGS["max_min"]),
@@ -1326,6 +1328,7 @@ def _grab_progress_view(
         "rate_limit_until": rl_val,
         "rate_limit_streak": int(grab.get("rate_limit_streak") or 0),
         "tier_cool": tier_cool,
+        "ineligible_tiers": ineligible_tiers,
         "last_check": {
             "t": last_chk.get("t"),
             "accel": last_chk.get("accel"),

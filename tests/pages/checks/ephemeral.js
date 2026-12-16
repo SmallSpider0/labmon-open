@@ -1663,7 +1663,8 @@ module.exports = function register(ctx) {
     has(hOwner, 'data-cp-act="grab-try"', "池主对等待中抢卡任务应有「立即试抢」按钮");
     has(hOwner, 'data-cp-act="grab-pause"', "池主应有「暂停」按钮");
     has(hOwner, 'data-cp-act="grab-resume"', "池主对异常暂停任务应有「恢复」按钮");
-    has(hOwner, 'data-cp-act="grab-cancel"', "池主应有「取消本次申请」按钮");
+    has(hOwner, 'data-popmenu="colab-grab-more"', "主卡抢卡红字危险操作「取消本次申请」应经 popMenu「更多 ▾」收纳");
+    ok(!hOwner.includes('data-cp-act="grab-cancel"'), "初始未展开菜单时不应在主卡抢卡任务行尾直接平铺红字「取消本次申请」按钮");
     has(hOwner, "调频与记录", "池主抢卡面板应提供「调频与记录」抽屉入口");
     ok(!hOwner.includes("桶"), "主卡文案严禁出现「桶」等内部术语");
 
@@ -1699,7 +1700,7 @@ module.exports = function register(ctx) {
     await run(C, 'colabPoolAct("sync-provider", {cpid: "colab:boss"})');
     ok(calls.some(([u]) => u === "api/colab/pools/colab:boss/sync"), "一键同步应请求 /sync 接口");
     has(el(C, "view").innerHTML, "已通知本机供给端立即同步余额与会话", "同步后应给出即时反馈");
-    // 主卡抢卡动作：立即试抢直接发 try_now；暂停/取消走二次确认
+    // 主卡抢卡动作：立即试抢直接发 try_now；暂停走二次确认；取消经 popMenu -> subPops -> popConfirm 二次确认
     await run(C, 'colabPoolAct("grab-try", {cpid: "colab:boss", tid: "cg-wait-1"})');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/try_now" && b?.id === "cg-wait-1"), "立即试抢应请求 /grab/try_now");
     await run(C, 'colabPoolAct("grab-pause", {cpid: "colab:boss", tid: "cg-wait-1"})');
@@ -1708,10 +1709,25 @@ module.exports = function register(ctx) {
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/pause" && b?.id === "cg-wait-1"), "确认后应请求 /grab/pause");
     await run(C, 'colabPoolAct("grab-resume", {cpid: "colab:boss", tid: "cg-trip-1"})');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/resume" && b?.id === "cg-trip-1"), "主卡恢复应请求 /grab/resume");
+    // 主卡「取消本次申请」：popMenu「更多 ▾」-> subPops 原地 popConfirm -> 确认提交
+    run(C, 'popToggle("menu:colab-grab-more", "card:colab:boss:cg-wait-1", {route: location.hash}); render(false);');
+    const hGrabMore = el(C, "view").innerHTML;
+    clean(hGrabMore, "#1190 R2b 主卡抢卡更多菜单");
+    has(hGrabMore, 'class="pm-item danger"', "主卡抢卡更多菜单中「取消本次申请」应标为危险菜单项");
+    has(hGrabMore, 'data-cp-act="grab-cancel"', "主卡抢卡更多菜单项应绑定 grab-cancel 动作");
+    has(hGrabMore, "取消本次申请", "展开更多菜单后应展示「取消本次申请」");
     await run(C, 'colabPoolAct("grab-cancel", {cpid: "colab:boss", tid: "cg-wait-1"})');
-    ok(!calls.some(([u]) => u === "api/colab/pools/colab:boss/grab/cancel"), "主卡取消申请首击应先确认");
+    ok(!calls.some(([u]) => u === "api/colab/pools/colab:boss/grab/cancel"), "主卡取消申请首击只经 subPops 弹确认不直接发请求");
+    const hGrabCancelPop = el(C, "view").innerHTML;
+    clean(hGrabCancelPop, "#1190 R2b 主卡取消申请 subPops 二次确认");
+    has(hGrabCancelPop, 'role="dialog"', "主卡首击取消菜单项后应原地切至 subPops 确认对话框");
+    has(hGrabCancelPop, "确认取消本次申请", "主卡取消确认框按钮文案应明确");
     await run(C, 'colabPoolAct("grab-cancel", {cpid: "colab:boss", tid: "cg-wait-1", cpYes: "1"})');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/cancel" && b?.id === "cg-wait-1"), "确认后应请求 /grab/cancel");
+    // 当 cancel 是唯一动作时也必须收进「更多 ▾」菜单，绝不平铺红字按钮
+    const onlyCancelHtml = run(C, 'colabGrabActionBtns("colab:boss", {id: "cg-only", status: "waiting", submit_sent: false}, {canManage: true, leaseFrozen: true, providerOnline: true, busy: false, now: D.generated}, "card")');
+    ok(!onlyCancelHtml.includes('class="btn mini-btn dz"'), "即使仅含危险动作也不得平铺红字按钮");
+    has(onlyCancelHtml, 'data-popmenu="colab-grab-more"', "危险动作必须收进 popMenu 更多菜单");
 
     // 3. 编辑抽屉「高级策略」三区块分层排版（3 列数字短标签 + 2 列现代 toggle 开关行，消除旧长标签孤字换行）
     run(C, 'nav("#/colab/edit/colab%3Aboss")');
@@ -1728,7 +1744,7 @@ module.exports = function register(ctx) {
     has(hEdit, 'class="colab-gpu-chips"', "GPU 可选规格应采用整齐胶囊容器");
     has(hEdit, 'class="colab-eff-targets sm"', "当前生效抢卡档位应对齐展示");
 
-    // 4. 抢卡抽屉：调频保存与近期申请记录
+    // 4. 抢卡抽屉：调频保存、近期申请记录与「取消本次申请」popMenu -> subPops -> popConfirm
     run(C, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hGrabDrw = el(C, "drwp").innerHTML;
@@ -1736,6 +1752,22 @@ module.exports = function register(ctx) {
     has(hGrabDrw, "巡检节奏与档位");
     has(hGrabDrw, "近期申请记录");
     has(hGrabDrw, "exp_hot_4");
+    has(hGrabDrw, 'data-popmenu="colab-grab-more"', "抽屉抢卡行尾危险操作应经 popMenu「更多 ▾」收纳");
+    ok(!hGrabDrw.includes('data-cgrab="cancel"'), "抽屉初始态不得直接平铺红字「取消本次申请」按钮");
+    run(C, 'popToggle("menu:colab-grab-more", "drawer:colab:boss:cg-wait-1", {route: location.hash}); render(false);');
+    const hDrwMore = el(C, "drwp").innerHTML;
+    clean(hDrwMore, "#1190 R2b 抽屉抢卡更多菜单");
+    has(hDrwMore, 'class="pm-item danger"', "抽屉更多菜单中「取消本次申请」应标为危险项");
+    has(hDrwMore, 'data-cgrab="cancel"', "抽屉更多菜单项应绑定 data-cgrab=cancel");
+    const cancelCountBefore = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/cancel").length;
+    await run(C, 'colabGrabAct("cancel", "cg-wait-1")');
+    ok(calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/cancel").length === cancelCountBefore, "抽屉首击取消只经 subPops 弹确认");
+    const hDrwCancelPop = el(C, "drwp").innerHTML;
+    clean(hDrwCancelPop, "#1190 R2b 抽屉取消申请 subPops 二次确认");
+    has(hDrwCancelPop, 'role="dialog"', "抽屉首击取消后应原地切至 subPops 确认框");
+    has(hDrwCancelPop, "确认取消本次申请", "抽屉确认框按钮文案应明确");
+    await run(C, 'colabGrabAct("cancel", "cg-wait-1", "1")');
+    ok(calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/cancel").length === cancelCountBefore + 1, "抽屉确认后应请求 /grab/cancel");
     run(C, 'CGRAB.cfg = {min_min: "2", max_min: "6", default_wait_h: "24"};');
     await run(C, 'colabGrabAct("save-cfg", "")');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.min_min === 2 && b?.max_min === 6 && b?.default_wait_h === 24), "抽屉调频应发 /grab/settings");
@@ -1754,8 +1786,8 @@ module.exports = function register(ctx) {
     has(hMem, "只读进度", "共享成员抢卡面板应明确标注只读进度");
     has(hMem, "data-cgrab-cd=", "共享成员应可见冷却倒计时");
     has(hMem, "第 2 次尝试", "共享成员应可见尝试次数");
-    ok(!hMem.includes('data-cp-act="grab-try"') && !hMem.includes('data-cp-act="grab-pause"') && !hMem.includes('data-cp-act="grab-resume"') && !hMem.includes('data-cp-act="grab-cancel"'),
-      "共享成员绝不可看到抢卡写操作按钮");
+    ok(!hMem.includes('data-cp-act="grab-try"') && !hMem.includes('data-cp-act="grab-pause"') && !hMem.includes('data-cp-act="grab-resume"') && !hMem.includes('data-cp-act="grab-cancel"') && !hMem.includes('data-popmenu="colab-grab-more"'),
+      "共享成员绝不可看到抢卡写操作按钮或更多菜单");
     ok(!hMem.includes('data-popmenu="colab-warm-more"') && !hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
       "共享成员绝不可看到池主空闲释卡菜单或同步余额按钮");
   });
@@ -1920,5 +1952,97 @@ module.exports = function register(ctx) {
     });
     ok(rCoolAll?.targetAt === now + 200,
       "全部候选档位均在冷却时应取最早解冷时刻 now+200：" + JSON.stringify(rCoolAll));
+
+    const assertNoBadNum = (res, tag) => {
+      if (res == null) return;
+      const s = JSON.stringify(res);
+      ok(!s.includes("NaN") && !s.includes("Infinity"), `${tag} 不得含 NaN/Infinity：` + s);
+      if (res.targetAt != null) ok(Number.isFinite(res.targetAt), `${tag} targetAt 必须为有限数：` + s);
+    };
+
+    // 7. ineligible_tiers + tier_cool：跳过不可用档位，剩余可用档位全冷却时按最早解冷计算
+    const rIneligCool = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      ineligible_tiers: {"L4:std": true},
+      tier_cool: {"A100:hm": now + 300},
+      tasks: [{id: "t-ic", status: "waiting", next_retry_at: null, targets: baseTargets}],
+    });
+    assertNoBadNum(rIneligCool, "ineligible+cool");
+    ok(rIneligCool?.targetAt === now + 300,
+      "L4:std 不可用且 A100:hm 冷却至 now+300 时必须跳过不可用档位并等待 now+300：" + JSON.stringify(rIneligCool));
+
+    // 8. 全部候选档位 ineligible：过滤掉无效 waiting 任务，不产生 Infinity/NaN，安全回落到 null / rlAt / coolVals
+    const rAllInelig = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      ineligible_tiers: {"A100:hm": true, "L4:std": true},
+      tasks: [{id: "t-all-inelig", status: "waiting", next_retry_at: null, targets: baseTargets}],
+    });
+    assertNoBadNum(rAllInelig, "all-ineligible");
+    ok(rAllInelig === null, "全部候选档位不可用且无限流/其他冷却时应安全回落 null：" + JSON.stringify(rAllInelig));
+
+    const rAllIneligRl = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      rate_limit_until: now + 240,
+      ineligible_tiers: {"A100:hm": true, "L4:std": true},
+      tasks: [{id: "t-all-inelig", status: "waiting", next_retry_at: null, targets: baseTargets}],
+    });
+    assertNoBadNum(rAllIneligRl, "all-ineligible-rl");
+    ok(rAllIneligRl?.targetAt === now + 240 && rAllIneligRl?.label === "限流冷却",
+      "全部候选档位不可用但存在限流冷却时应安全回落到限流冷却：" + JSON.stringify(rAllIneligRl));
+
+    // 9. expires_at 过期（已过 now 或早于 taskReadyAt）：过滤后无 NaN/Infinity 并安全回落
+    const rExpired = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      tasks: [
+        {id: "t-exp-now", status: "waiting", next_retry_at: null, expires_at: now - 5},
+        {id: "t-exp-retry", status: "waiting", next_retry_at: now + 300, expires_at: now + 200},
+      ],
+    });
+    assertNoBadNum(rExpired, "expired");
+    ok(rExpired === null, "全部 waiting 已过期或早于退避就绪时刻时应安全回落 null：" + JSON.stringify(rExpired));
+
+    // 10. needs_reconcile 阻断（含截断外 has_reconcile_block=true 与 tasks 中 needs_reconcile）：返回待核对阻断且无倒计时；lease_frozen 优先
+    const rRecFlag = calc({
+      targets: baseTargets,
+      has_reconcile_block: true,
+      next_check_at: now + 60,
+      tasks: [{id: "t-ready", status: "waiting", next_retry_at: null}],
+    });
+    assertNoBadNum(rRecFlag, "reconcile-flag");
+    ok(rRecFlag?.targetAt === null && rRecFlag?.kind === "reconcile" && rRecFlag?.label === "待核对",
+      "has_reconcile_block=true 时应返回待核对阻断且不显示倒计时：" + JSON.stringify(rRecFlag));
+
+    const rRecTask = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      tasks: [
+        {id: "t-rec", status: "needs_reconcile"},
+        {id: "t-ready", status: "waiting", next_retry_at: null},
+      ],
+    });
+    assertNoBadNum(rRecTask, "reconcile-task");
+    ok(rRecTask?.targetAt === null && rRecTask?.kind === "reconcile",
+      "存在 needs_reconcile 任务时应返回待核对阻断且不显示倒计时：" + JSON.stringify(rRecTask));
+
+    const rFrozenFirst = calc({
+      targets: baseTargets,
+      lease_frozen: true,
+      has_reconcile_block: true,
+      tasks: [{id: "t-rec", status: "needs_reconcile"}],
+    });
+    ok(rFrozenFirst?.kind === "frozen" && rFrozenFirst?.targetAt === null,
+      "切主冻结应优先于待核对阻断：" + JSON.stringify(rFrozenFirst));
+
+    // 11. P2-2 倒计时归零文案：非「下次试抢」标签归零显示「冷却已结束，即将试抢」，避免「限流冷却：即将执行」
+    const cdRlZero = run(C, `colabGrabCountdownText("限流冷却", ${now - 1}, ${now})`);
+    const cdTierZero = run(C, `colabGrabCountdownText("档位冷却", ${now}, ${now})`);
+    const cdNextZero = run(C, `colabGrabCountdownText("下次试抢", ${now}, ${now})`);
+    ok(cdRlZero === "冷却已结束，即将试抢", "限流冷却归零应显示「冷却已结束，即将试抢」：" + cdRlZero);
+    ok(cdTierZero === "冷却已结束，即将试抢", "档位冷却归零应显示「冷却已结束，即将试抢」：" + cdTierZero);
+    ok(cdNextZero === "下次试抢：即将执行", "下次试抢归零应保持「下次试抢：即将执行」：" + cdNextZero);
   });
 };

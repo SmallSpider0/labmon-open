@@ -1911,17 +1911,23 @@ def release_warm_card(
         pstate, grab = _pool_grab(row)
         warm = grab.get("warm_cards") or {}
         card: dict[str, Any] | None = None
-        if sname_in and isinstance(warm.get(sname_in), dict):
-            matched_sname = sname_in
-            card = warm[sname_in]
+        if sname_in:
+            cand = warm.get(sname_in)
+            if isinstance(cand, dict):
+                matched_sname = sname_in
+                card = cand
         elif hid_in:
             for k, v in warm.items():
-                if isinstance(v, dict) and str(v.get("host_id") or "") == hid_in:
+                if isinstance(v, dict) and str(v.get("host_id") or "").strip() == hid_in:
                     matched_sname = str(k)
                     card = v
                     break
         if card is None or not matched_sname or not is_pool_owned_session(matched_sname, grab):
             raise ColabPoolError(404, "找不到对应的受管热卡，可能已释放")
+        if sname_in and hid_in:
+            c_hid = str(card.get("host_id") or "").strip()
+            if c_hid and c_hid != hid_in:
+                raise ColabPoolError(409, f"热卡 {matched_sname} 的主机标识与请求不一致，请刷新页面后重试")
         st = str(card.get("state") or "")
         if st == "releasing":
             already_releasing = True

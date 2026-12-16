@@ -2372,3 +2372,65 @@ class ColabSeriesBoundaryTest(MediumTest):
                 self.assertEqual(host_view["targets"], sched_targets)
         # row=None 兜底同样复用唯一回退口径
         self.assertEqual(CLP._pool_effective_targets(None, {}), [{"accel": "T4", "high_mem": False}])
+
+    def test_1190_r2b_grab_progress_view_block_ineligible_and_targets(self) -> None:
+        """#1190 R2b P1-1：_grab_progress_view 基于完整 active_raw 输出 has_reconcile_block/ineligible_tiers/expires_at 并规范化 t_targets。"""
+        from labmon.colab_pool.views import _grab_progress_view
+        eff_targets = [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]
+        tasks: list[dict[str, Any]] = [
+            {
+                "id": f"cg-w-{i}", "status": "waiting", "priority": 10, "created_at": int(T0) + i,
+                "targets": [{"accel": "a100", "high_mem": True}] if i == 0 else ([{"accel": "BADGPU"}] if i == 1 else None),
+                "expires_at": T0 + 600 if i == 0 else None,
+            }
+            for i in range(11)
+        ]
+        # 第 12 条（在 [:10] 截断之外）放 needs_reconcile，验证池级阻断仍为 True
+        tasks.append({
+            "id": "cg-rec-12", "status": "needs_reconcile", "priority": 90, "created_at": int(T0) + 99,
+            "expires_at": T0 + 3600,
+        })
+        grab = {
+            "tasks": tasks,
+            "ineligible_tiers": {"L4:std": {"at": int(T0), "reason": "400"}},
+            "tier_cool": {"A100:hm": T0 + 240},
+            "next_check_at": T0 + 120,
+        }
+        view = _grab_progress_view(grab, eff_targets, T0)
+        self.assertTrue(view["has_reconcile_block"])
+        self.assertEqual(view["ineligible_tiers"], {"L4:std": True})
+        self.assertEqual(len(view["tasks"]), 10)
+        self.assertEqual(view["tasks"][0]["targets"], [{"accel": "A100", "high_mem": True}])
+        self.assertEqual(view["tasks"][0]["expires_at"], float(T0 + 600))
+        self.assertEqual(view["tasks"][1]["targets"], eff_targets)
+        self.assertIsNone(view["tasks"][1]["expires_at"])
+
+    def test_1190_r2b_release_warm_card_strict_session_and_host_match(self) -> None:
+        """#1190 R2b P2-1：release_warm_card 传 session_name 时绝不回退按 host_id 误杀他卡，且 host_id 冲突报 409。"""
+        CLP.ensure_pool("alice", t=T0)
+        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        with DB.colab_write_tx("预置同 host_id 的第二张热卡") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            ps.setdefault("grab", {})["warm_cards"] = {
+                "labmon-pool-alice-02": {
+                    "host_id": "h-reused", "session_name": "labmon-pool-alice-02",
+                    "accel": "L4", "state": "warm_idle", "idle_since": T0,
+                },
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        # 1. session_name 已消失，即使传入另一张卡同名 host_id 也必须报 404，绝不误杀 -02
+        with self.assertRaises(CLP.ColabPoolError) as cm_404:
+            CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-01", host_id="h-reused", who=self.alice, t=T0 + 5)
+        self.assertEqual(cm_404.exception.code, 404)
+        # 2. session_name 存在但 host_id 与实际不一致，必须报 409
+        with self.assertRaises(CLP.ColabPoolError) as cm_409:
+            CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-02", host_id="h-other", who=self.alice, t=T0 + 6)
+        self.assertEqual(cm_409.exception.code, 409)
+        # 确认 -02 仍为 warm_idle 未被误杀
+        hv = CLP.get_pool_host_view("colab:alice", who=self.alice, t=T0 + 7)
+        self.assertEqual(hv["warm_cards"][0]["state"], "warm_idle")
+        # 3. 仅传 host_id（未传 session_name）仍可按 host_id 释放
+        rel = CLP.release_warm_card("colab:alice", host_id="h-reused", who=self.alice, t=T0 + 8)
+        self.assertTrue(rel["ok"] and rel["session_name"] == "labmon-pool-alice-02")
