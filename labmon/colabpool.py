@@ -6149,6 +6149,9 @@ def colab_pool_series(
 
     members: list[str] = []
     led_rows: list[tuple[Any, ...]] = []
+    att_rows: list[tuple[Any, ...]] = []
+    lease_rows: list[tuple[Any, ...]] = []
+    win_end_cap = min(now, end_ts)
     with DB.colab_read_conn() as conn:
         if conn is not None:
             m_rows = conn.execute(
@@ -6161,6 +6164,17 @@ def colab_pool_series(
                 "SELECT t0, t1, user, cu FROM colab_cu_ledger "
                 "WHERE pool_id = ? AND t1 >= ? AND t0 <= ?",
                 (pid, start_ts, end_ts),
+            ).fetchall()
+            att_rows = conn.execute(
+                "SELECT start_ts, end_ts, submitted_by, meta_json FROM colab_attempts "
+                "WHERE pool_id = ? AND start_ts <= ? AND (end_ts IS NULL OR end_ts >= ?)",
+                (pid, win_end_cap, start_ts),
+            ).fetchall()
+            lease_rows = conn.execute(
+                "SELECT acquired_at, released_at, holder, meta_json FROM colab_leases "
+                "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
+                "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?)",
+                (pid, win_end_cap, start_ts),
             ).fetchall()
 
     owner = colab_pool_owner(pid) or ""
@@ -6192,9 +6206,30 @@ def colab_pool_series(
             frac = min(1.0, ov / span) if t1 > t0 else 1.0
             part_cu = cu_v * frac
             user_cu[uname][i] += part_cu
-            user_gh[uname][i] += ov / 3600.0 if t1 > t0 else 0.0
             cu_tot[i] += part_cu
             has_cu_slot[i] = True
+
+    # 按真实占卡区间（colab_attempts + 无 attempt 的独立 colab_leases）精确统计成员 GPU 时长，排除纯 CPU 任务，杜绝按余额采样窗 t0/t1 高估或重复累加
+    for r_s, r_e, r_u, r_meta in (*att_rows, *lease_rows):
+        meta = _json_loads_dict(r_meta)
+        if str(meta.get("accel") or "").strip().upper() == "CPU":
+            continue
+        a0 = max(float(r_s or 0.0), start_ts)
+        a1 = min(float(r_e) if r_e is not None else win_end_cap, win_end_cap)
+        if a1 <= a0:
+            continue
+        raw_u = str(r_u or owner or "外部")
+        uname = member_low_map.get(raw_u.lower(), raw_u)
+        if uname not in user_cu:
+            user_cu[uname] = [0.0] * n_slots
+            user_gh[uname] = [0.0] * n_slots
+        i0 = max(0, int((a0 - start_ts) // step_s))
+        i1 = min(n_slots - 1, int((a1 - start_ts) // step_s))
+        for i in range(i0, i1 + 1):
+            b0, b1 = ts_list[i], ts_list[i] + step_s
+            ov = _overlap_s(a0, a1, b0, b1)
+            if ov > 0:
+                user_gh[uname][i] += ov / 3600.0
 
     gpu_vals, vram_vals, gpu_cnt, vram_cnt = _pool_series_gpu_vram(pid, start_ts, end_ts, step_s, n_slots, now)
     cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
@@ -6253,8 +6288,11 @@ def colab_pool_series(
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from . import ephemeral as EP
+    from . import users as U
     pools = list_pools_for_user(who, include_ledger=True)
     now = util.now()
+    ep_recs = EP._load_all_cached()
+    lease_map = active_pool_hosts_map(t=now)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
         for p in pools:
@@ -6272,8 +6310,41 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             warm_cards = _pool_warm_cards_preview(conn, pid, grab)
             grab_att = _grab_attention_view(grab)
             member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
-            live_n = sum(1 for wc in warm_cards if wc.get("state") in ("busy", "running", "warm_idle", "start_pending", "launching"))
-            sync_stale = EP.colab_sync_stale(raw_ps, live_n, now)
+            # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
+            live_hids: set[str] = set()
+            live_anon = 0
+            for wc in warm_cards:
+                if wc.get("state") in ("busy", "running", "warm_idle", "start_pending", "launching"):
+                    whid = str(wc.get("host_id") or "").strip()
+                    if whid:
+                        live_hids.add(whid)
+                    else:
+                        live_anon += 1
+            owner_acc = U.account(p["owner"]) or {"name": p["owner"]}
+            rec_ended: float | None = None
+            for rec in ep_recs:
+                is_pool_rec = str(rec.get("colab_pool") or "").strip().lower() == pid.lower()
+                if not (is_pool_rec or EP._is_colab_rec(rec)):
+                    continue
+                if not (is_pool_rec or EP._belongs_to_user(rec, owner_acc, lease_map=lease_map)):
+                    continue
+                if rec.get("state") == "online":
+                    ehid = str(rec.get("host_id") or "").strip()
+                    if ehid:
+                        live_hids.add(ehid)
+                    else:
+                        live_anon += 1
+                else:
+                    end_t = rec.get("down_at") or rec.get("last_seen")
+                    if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
+                        val = float(end_t)
+                        if rec_ended is None or val > rec_ended:
+                            rec_ended = val
+            live_n = len(live_hids) + live_anon
+            ps_for_stale = raw_ps
+            if rec_ended is not None and rec_ended > float(raw_ps.get("last_ended_at") or 0):
+                ps_for_stale = dict(raw_ps, last_ended_at=rec_ended)
+            sync_stale = EP.colab_sync_stale(ps_for_stale, live_n, now)
             lots = EP.colab_lots(raw_ps, now)
             next_lot = next((x for x in lots if x.get("exp") is not None), None)
             pre_open = any(x.get("pre") for x in lots) or (not lots and not raw_ps.get("subscription"))
@@ -11997,10 +12068,15 @@ def update_colab_grab_settings(
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
             FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=True)
         if "targets" in body:
-            new_t = normalize_colab_targets(body.get("targets"), strict=True)
-            grab["targets"] = new_t
-            grab["ineligible_tiers"] = {}
-            _refresh_unsubmitted_task_targets(grab, new_t, round(now))
+            if body.get("targets") is None:
+                grab["targets"] = []
+                grab["ineligible_tiers"] = {}
+                _refresh_unsubmitted_task_targets(grab, _pool_effective_targets(row, grab), round(now))
+            else:
+                new_t = normalize_colab_targets(body.get("targets"), strict=True)
+                grab["targets"] = new_t
+                grab["ineligible_tiers"] = {}
+                _refresh_unsubmitted_task_targets(grab, new_t, round(now))
         if body.get("clear_ineligible"):
             grab["ineligible_tiers"] = {}
         unfroze = False
@@ -12250,6 +12326,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "rev": grab["rev"],
             "settings_rev": grab["settings_rev"],
             "settings": grab["settings"],
+            "explicit_targets": bool(grab.get("targets")),
             "lease_frozen": bool(grab.get("lease_frozen")),
             "control_gen": grab["control_gen"],
             "next_check_at": grab["next_check_at"],

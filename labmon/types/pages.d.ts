@@ -34,6 +34,8 @@ declare global {
   function dHead(iconHtml: string, title: string, sub?: string): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function colabPoolDriveSec(pool: any, opts?: any): string;
+  function canControlPoolJob(item: any, pool?: any): boolean;
+  function canReadPoolJobLog(item: any): boolean;
   function colabLotsHtml(C: any, now: number): string;
   function extCandsNeed(): void;
   function extCandsList(): any[];

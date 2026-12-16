@@ -2427,7 +2427,8 @@ function waitTaskCell(x, opts = {}) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  const ltBtn = x.project && x.queue && x.name
+  const canReadLt = !x.colab_actions || (typeof canReadPoolJobLog === "function" ? canReadPoolJobLog(x) : true);
+  const ltBtn = x.project && x.queue && x.name && canReadLt
     ? logTailBtn({
         project: x.project,
         host: x.pool_id ? (String(x.pool_id).startsWith("colab:") || String(x.pool_id).startsWith("pool:") ? x.pool_id : `pool:${x.pool_id}`) : (x.h?.id || x.host || ""),
@@ -2437,7 +2438,7 @@ function waitTaskCell(x, opts = {}) {
         root: x.root || "",
       })
     : "";
-  const canCpAct = !!(LIVE && x.colab_actions && x.project && x.queue && x.name && (x.is_pool_owner || !x.user || String(x.user).toLowerCase() === String(ME?.name || "").toLowerCase()));
+  const canCpAct = !!(x.colab_actions && x.project && x.queue && x.name && typeof canControlPoolJob === "function" && canControlPoolJob(x));
   let cpBtns = "";
   if (canCpAct) {
     const locked = !!x.locked;

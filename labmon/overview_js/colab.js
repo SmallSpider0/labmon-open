@@ -119,6 +119,34 @@ function colabIsShared(p) {
   return !!(p?.shared || (Array.isArray(p?.members) && p.members.length >= 2));
 }
 
+/**
+ * 统一判定当前登录用户是否有权对 Colab 池内某条任务执行队列/停单/释卡写操作（严格对齐 serve._own_queue 与 ephemeral/stop）：
+ * 仅在在线且具备写权限时，管理员（且已为本池成员）或该项目归属人（ME.own 含 project）可操作；
+ * 非管理员池主不得对其他成员独立项目的任务展示必定 403 的队列/停单按钮。
+ * @param {any} item
+ * @param {any} [pool]
+ */
+function canControlPoolJob(item, pool = null) {
+  if (!LIVE || !ME) return false;
+  if (ME.write === false) return false;
+  if (ME.admin) return true;
+  const proj = String(item?.project || "").trim();
+  if (!proj) return false;
+  return Array.isArray(ME.own) && ME.own.includes(proj);
+}
+
+/**
+ * 统一判定当前登录用户是否有权读取某条 Colab 池任务的实时尾日志（对齐 GET /api/queue/log 的 own="queue" 授权）。
+ * @param {any} item
+ */
+function canReadPoolJobLog(item) {
+  if (!LIVE || !ME) return true;
+  if (ME.admin) return true;
+  const proj = String(item?.project || "").trim();
+  if (!proj) return false;
+  return Array.isArray(ME.own) && ME.own.includes(proj);
+}
+
 /** @param {any} p */
 function colabHistState(p) {
   const pid = p.pool_id;
@@ -622,19 +650,21 @@ function colabRacksSec(p, liveEntries, now) {
     }
     const hasTaskId = !!(qProj && qJobs && qJob);
     const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
-    const ltBtn = hasTaskId ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : hid, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}) : "";
-    const canCtl = LIVE && (p.is_owner || !qUser || String(qUser).toLowerCase() === String(ME?.name || "").toLowerCase());
+    const ltBtn = hasTaskId && canReadPoolJobLog({project: qProj})
+      ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : hid, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""})
+      : "";
+    const canCtl = canControlPoolJob({project: qProj || h?.project || ""}, p);
     const stopKeepBtn = canCtl && canPoolKill
       ? `<button type="button" class="btn mini-btn" data-cp-act="kill-keep" data-cpid="${esc(p.pool_id)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}">停单保卡</button>` : "";
     let relBtn = "";
-    if (canCtl) {
-      if (canPoolKill) {
+    if (canPoolKill) {
+      if (canCtl) {
         relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}">释卡</button>`;
-      } else if (isManaged) {
-        relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(wcIdle ? "热卡当前待命，空闲超时后会自动释放" : "尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
-      } else if (h) {
-        relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="0">释卡</button>`;
       }
+    } else if (isManaged && LIVE && p.is_owner) {
+      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(wcIdle ? "热卡当前待命，空闲超时后会自动释放" : "尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
+    } else if (!isManaged && h && canCtl) {
+      relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="0">释卡</button>`;
     }
     const dotBg = h ? hostDot(h) : (wc?.state === "releasing" ? "var(--warn)" : "var(--ok)");
     cards.push(`<div class="prc">
@@ -1249,6 +1279,17 @@ async function colabEditAct(act, d = {}) {
           require_drive_sync: !!f.require_drive_sync,
         };
         doneSteps.push("基础与策略配置");
+        // 若改动了 GPU 顺位或高内存偏好，同步刷新抢卡生效档位（覆盖显式 grab.targets 或在清空 gpu_order 时清回默认）
+        if ("gpu_order" in cfgPatch || "high_mem" in cfgPatch) {
+          const syncTargets = f.gpu_order.length ? f.gpu_order.map(g => ({accel: g, high_mem: !!f.high_mem})) : null;
+          const rg = await postJSON(colabPoolApi(st.pid, "/grab/settings"), {targets: syncTargets});
+          const jg = await rg.json().catch(() => ({}));
+          if (!rg.ok) throw new Error(jg.error || `同步抢卡档位失败（HTTP ${rg.status}）`);
+          if (CED === st && Array.isArray(jg.targets)) {
+            st.hostView = {...(st.hostView || {}), targets: jg.targets, grab: {...(st.hostView?.grab || {}), explicit_targets: syncTargets !== null}};
+          }
+          doneSteps.push("抢卡档位同步");
+        }
       }
       for (const m of toAdd) {
         const ra = await postJSON(colabPoolApi(st.pid, "/members/add"), {user: m});

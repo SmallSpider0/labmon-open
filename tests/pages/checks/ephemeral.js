@@ -1186,4 +1186,96 @@ module.exports = function register(ctx) {
     ok(!hUsrDrw.includes("生成供给端令牌") && !hUsrDrw.includes("轮换供给端令牌") && !hUsrDrw.includes('data-ced="save"'),
       "非池主成员不得看到供给端令牌管理或保存池配置按钮");
   });
+
+  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、GPU 顺位同步抢卡档位与 Drive 实时额度防旧扫描抬高", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: []})};
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, pool_id: "colab:boss", is_owner: true,
+            provider: {online: true, configured: true},
+            targets: [{accel: "T4", high_mem: false}],
+            grab: {explicit_targets: true, tasks: []},
+          }),
+        };
+      }
+      if (u === "api/colab/pools/colab:boss/config") return {ok: true, status: 200, json: async () => ({ok: true})};
+      if (u === "api/colab/pools/colab:boss/grab/settings") {
+        const ts = body?.targets || [{accel: "T4", high_mem: false}];
+        return {ok: true, status: 200, json: async () => ({ok: true, targets: ts})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(snap)};
+    };
+
+    // P2 #2：非管理员池主（alice，own=["proj-a"]）查看池中其他成员项目（proj-b）运行/排队任务时，不展示必定 403 的队列/停单/尾日志按钮，本人项目 proj-a 正常展示
+    const ownerSnap = JSON.parse(JSON.stringify(snap));
+    ownerSnap.colab_pools = [{
+      ...snap.colab_pools[0],
+      pool_id: "colab:alice", owner: "alice", label: "Alice 共享池", members: ["alice", "bob"], is_owner: true,
+      warm_cards: [{
+        host_id: "colab-b-hot", instance_id: "i-b1", session_name: "labmon-pool-alice-01",
+        accel: "A100", high_mem: true, state: "busy", reuse_count: 2,
+        project: "proj-b", jobs_name: "colab.txt", job_name: "bob_run", submitted_by: "bob", attempt_id: "att-b1",
+      }],
+      waiting: [
+        {job_id: 201, project: "proj-b", queue: "colab.txt", name: "bob_wait", user: "bob", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 1, since: snap.generated - 60},
+        {job_id: 202, project: "proj-a", queue: "colab.txt", name: "alice_wait", user: "alice", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 2, since: snap.generated - 30},
+      ],
+      waiting_total: 2,
+    }];
+    const aliceMe = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const A = mkCtx(ovSrc, ownerSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: aliceMe});
+    A.RR = RR;
+    const hAlice = page(A, "#/colab");
+    clean(hAlice, "#1173 P2#2 非管理员池主");
+    ok(!hAlice.includes('data-job="bob_run"'), "非管理员池主不得对他人项目运行任务渲染停单保卡/释卡按钮");
+    ok(!hAlice.includes('data-job="bob_wait"'), "非管理员池主不得对他人项目排队任务渲染置顶/取消按钮");
+    has(hAlice, 'data-cp-act="q-rm" data-cpid="colab:alice" data-proj="proj-a" data-jobs="colab.txt" data-job="alice_wait"', "非管理员池主本人项目排队任务应保留取消按钮");
+
+    // P2 #3：编辑抽屉修改 gpu_order/high_mem 时同步调用 /grab/settings，清空 gpu_order 时传 targets: null
+    const admMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project", "admin"]};
+    const B = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: admMe});
+    B.RR = RR;
+    run(B, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    run(B, 'CED.form.gpu_order = ["A100"]; CED.form.high_mem = true;');
+    await run(B, 'colabEditAct("save")');
+    const gs1 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(gs1 && JSON.stringify(gs1[1]?.targets) === JSON.stringify([{accel: "A100", high_mem: true}]),
+      "编辑 gpu_order/high_mem 保存应同步 POST /grab/settings 更新 targets：" + JSON.stringify(gs1));
+    has(el(B, "drwp").innerHTML, "A100(高内存)", "抽屉生效档位应立即同步为 A100(高内存)");
+    calls.length = 0;
+    run(B, 'CED.form.gpu_order = [];');
+    await run(B, 'colabEditAct("save")');
+    const gs2 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(gs2 && gs2[1]?.targets === null, "清空 gpu_order 保存应向 /grab/settings 传 targets: null 清除覆盖：" + JSON.stringify(gs2));
+
+    // P2 #4：实时额度 total=100, used=20, free=80，旧目录扫描合计 100 GiB -> 必须显示已用 20% 且不触发满盘告警
+    const GIB_B = 1073741824;
+    const drivePool = {
+      pool_id: "colab:boss", owner: "boss", members: ["boss", "amy"], shared: true,
+      drive: {total_gb: 100.0, used_gb: 20.0, free_gb: 80.0, trash_gb: 0.0, updated_at: snap.generated - 30},
+      drive_summary: {
+        at: snap.generated - 1800, shared: 0, trash: 0,
+        by_user: {
+          boss: {bytes: 60 * GIB_B, in_pool: true, projects: {"proj-a": 60 * GIB_B}},
+          amy: {bytes: 40 * GIB_B, in_pool: true, projects: {"proj-b": 40 * GIB_B}},
+        },
+      },
+    };
+    const hDrv = run(B, `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold: true})`);
+    clean(hDrv, "#1173 P2#4 Drive 实时额度");
+    has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
+    ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
+    ok(!hDrv.includes("b-bad") && !hDrv.includes("建议清理旧产物"), "实际仅用 20% 不应触发满盘告警");
+    has(hDrv, "进度条已按最新占比缩放", "旧扫描大于实时活跃占用时应提示按最新占比缩放");
+    const mBar = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hDrv);
+    ok(mBar && Math.abs(Number(mBar[1]) - 20) < 0.3, "总占用条宽应缩放对齐 20%，实际：" + (mBar && mBar[1]));
+  });
 };
