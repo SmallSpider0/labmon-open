@@ -94,7 +94,7 @@ const HELP_SECTIONS = [
       },
     ],
     deeps: ["board", "arch", "algo"],
-    links: [["总览", "#/"], ["记录", "#/log"]],
+    links: [["总览", "#/"], ["问题报告", "#/log?view=report"], ["记录", "#/log"]],
   },
   {
     id: "standalone",
@@ -235,7 +235,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
-    links: [["人员与账号", "#/people"], ["记录", "#/log"]],
+    links: [["人员与账号", "#/people"], ["问题报告", "#/log?view=report"], ["记录", "#/log"]],
   },
 ];
 
@@ -524,7 +524,7 @@ const HELP_TIPS = {
     title: "如何查完整记录",
     def: "「关键动态」隐藏高频等待，查完整队列记录选「全部原始」。",
     pts: [
-      "问题报告等重要记录保留一年，队列、worker 和推送记录保留 30 天。",
+      "问题报告等重要记录留一年，可在侧栏或「问题报告」按待处理筛选；队列和推送留 30 天。",
       "记录不连贯时搜「事件缺口」。",
     ],
     sec: "overview",

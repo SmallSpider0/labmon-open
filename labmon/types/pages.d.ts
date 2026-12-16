@@ -47,6 +47,9 @@ declare global {
   function renderUserPicker(opts: any): string;
   function userPickerFiltered(list: any[], opts: any): any[];
   function ephemeralPhaseBadge(h: any): string;
+  function reportsSummary(): {pending: number; total: number};
+  function isLogReportView(r: any): boolean;
+  function logPending(f: any): boolean;
   function icon(name: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;

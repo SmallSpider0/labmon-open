@@ -611,9 +611,19 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .bar-fill > i:last-child { box-shadow: none; }
 .bar-fill > i > span { display: block; font-size: 10px; line-height: 16px; color: #fff; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar-fill > i.resv { opacity: .35; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.6) 0 2px, transparent 2px 5px); }
+/* 管理员总览待处理问题报告轻提示（温和非红，#1186） */
+.home-rpt-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 11px; margin-bottom: 12px; border-radius: 8px;
+                 font-size: 12.5px; color: var(--fg); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+                 background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+.home-rpt-note .ico { width: 15px; height: 15px; color: var(--accent); flex: none; }
+.home-rpt-note .hrn-txt { min-width: 0; overflow-wrap: anywhere; }
+.home-rpt-note .hrn-go { margin-left: auto; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.home-rpt-note .hrn-go:hover { text-decoration: underline; }
+.home-mod + .home-rpt-note, .home-rpt-note + .home-mod { margin-top: 12px; }
 /* 记录：一条一行，左边分类图标（按色调着色），例行的淡显，出了错的左边一道红；点一行去看它说的那台 */
-.rl { display: flex; flex-direction: column; gap: 1px; }
-.rr { --tc: var(--muted); position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; font-size: 13px; line-height: 1.45; min-width: 0; }
+#lglist { min-width: 0; }
+.rl { display: flex; flex-direction: column; gap: 1px; min-width: 0; max-width: 100%; }
+.rr { --tc: var(--muted); position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; font-size: 13px; line-height: 1.45; min-width: 0; max-width: calc(100% + 16px); }
 .rr.ok { --tc: var(--ok); } .rr.warn { --tc: var(--warn); } .rr.bad { --tc: var(--bad); }
 .rr.bad::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: var(--bad); }
 .rr[data-go], .rr[data-drw] { cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -623,16 +633,21 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .rr-ic { flex: none; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
          color: var(--tc); background: color-mix(in srgb, var(--tc) 13%, transparent); }
 .rr-ic .ico { width: 13px; height: 13px; stroke-width: 2; }
-.rr-b { flex: 1; min-width: 0; }
-.rr-m { min-width: 0; overflow-wrap: anywhere; }          /* 按文字排：小签、标签跟着字走，长句在行内折行 */
+.rr-b { flex: 1 1 0; min-width: 0; max-width: 100%; }
+.rr-m { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }          /* 按文字排：小签、标签跟着字走，长句在行内折行 */
 .rr-m > * + * { margin-left: 6px; }
 .rr-m > .rr-x:empty { display: none; }
+.rr-m .nw, .rr-tr .nw { white-space: normal; overflow-wrap: anywhere; }                             /* 窄屏与长项目名允许折行，避免撑破容器撞上 .lgblk 绘制裁剪（#1186） */
+.rr-m > .popw { vertical-align: middle; flex: none; }
+.rr-x { overflow-wrap: anywhere; word-break: break-word; }
 .rr-k { color: var(--tc); font-weight: 600; font-size: 12px; white-space: nowrap; }
-.rr-d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rr-d { color: var(--muted); font-size: 12px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; margin-top: 2px; }
+.rr.rr-report .rr-d { margin-top: 4px; line-height: 1.55; }
 .rr-nwhy { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
 .rr-nwhy.warn { color: var(--warn); }
 .rr-nwhy.bad { color: var(--bad); }
-.rr-tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; color: var(--fg); }
+.rr-tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; color: var(--fg); min-width: 0; max-width: 100%; }
+.rr-tr > .badge { flex: none; }
 .rr-ti { font-family: var(--mono); font-weight: 600; color: var(--accent); white-space: nowrap; }
 .rr-tn { overflow-wrap: anywhere; color: var(--fg); }
 .rt-form { display: flex; flex-direction: column; gap: 8px; }
@@ -704,7 +719,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .lgday { position: sticky; top: var(--toph, 0px); z-index: 1; display: flex; gap: 8px; align-items: baseline; margin: 0 -12px 2px; padding: 10px 12px 6px;
          background: var(--card); border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .lgblk:first-child .lgday { border-radius: 10px 10px 0 0; }
-.lgblk { margin: 0 -12px; padding: 0 12px; content-visibility: auto; contain-intrinsic-size: auto 600px; }     /* 一天一块：翻得深时屏幕外的几天不排版（#604） */
+.lgblk { margin: 0 -12px; padding: 0 12px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 600px; }     /* 一天一块：翻得深时屏幕外的几天不排版（#604） */
 .lgblk:has(.pop) { content-visibility: visible; }      /* 这天开着处置浮窗：解除包含，浮窗不被这块裁掉，窄屏贴底仍以视口为准 */
 .rlog .rl { padding: 4px 0 8px; }
 .lgmore { display: flex; justify-content: center; padding: 6px 0 10px; }
@@ -2246,7 +2261,8 @@ body.more-open { overflow: hidden; }
   .mob { display: inline; }
   .mob-only { display: block; }
   .alerts:not(.al-open) .al-dsk { display: none; }
-  .home-mod + .home-mod, .home-mod + .alerts, .alerts + .home-mod { margin-top: 9px; }
+  .home-mod + .home-mod, .home-mod + .alerts, .alerts + .home-mod, .home-mod + .home-rpt-note, .home-rpt-note + .home-mod { margin-top: 9px; }
+  .home-rpt-note { margin-bottom: 8px; padding: 6px 9px; font-size: 12px; }
   .prow-rule { order: 9; flex-basis: 100%; }
   .prow { gap: 4px; padding: 6px 2px; }
   .prow-top { gap: 6px; }
@@ -2719,8 +2735,11 @@ body.more-open { overflow: hidden; }
   .fm-pop { max-width: none; }
   .fm-list { max-height: none; }
   .rchip { max-width: min(100%, 16em); }
+  .card.rlog { padding-top: 0; }
+  .lgblk { margin: 0 -10px; padding: 0 10px; }
+  .lgday { margin: 0 -10px 2px; padding: 10px 10px 6px; }
   .rl.long .rr-tm { min-width: auto; }
-  .rr { gap: 7px; }
+  .rr { gap: 7px; margin: 0 -4px; padding: 6px 4px; max-width: calc(100% + 8px); }
 }
 /* 触控设备热区保障（#1109）：次级小按钮与 ? 帮助按钮 ≥32px，动作菜单项 ≥40px */
 @media (pointer: coarse) {

@@ -3229,7 +3229,7 @@ function recSlice(f, n, empty = "还没有记录。", o = {}) {
 const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ? tsHM(r[0].t) : r ? "无" : ""; };
 // 一串记录（记录页、总览的记录卡、主机页、抽屉里的片段同用）。合成事：一次平台操作（开始到完成或停下；平台操作一次只做一个）
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
-const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash"};
+const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash", report: "flag"};
 const REXP = new Set();            // 展开着的合并记录（按其中最新一条的 rowKey）
 const hostsOf = e => e.hosts || (e.host ? [e.host] : []);
 function recGroup(rows) {
@@ -3296,7 +3296,7 @@ const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)
 function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
   const rid = e.report_id, open = popIs("rtriage", rid), d = open ? POP.draft : {};
-  const btn = `<button class="mini-btn" data-rtriage="open" data-rid="${esc(rid)}">${e.triage ? "改处置" : "处置"}</button>`;
+  const btn = `<button type="button" class="btn mini-btn" data-rtriage="open" data-rid="${esc(rid)}">${e.triage ? "改处置" : "处置"}</button>`;
   const stBtns = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => {
     const on = d.status === k;
     return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-rtst="${esc(k)}">${esc(lab)}</button>`;
@@ -3344,6 +3344,11 @@ async function reportTriageAct(act, rid) {
     const r = await postJSON("api/report/triage", {report_id: rid, status: d.status || "accepted", issue, note}, {json: true});
     if (!r.ok) throw new Error(r.body?.error || "HTTP " + r.status);
     if (r.body?.triage) _patchReportTriage(rid, r.body.triage);
+    if (r.body?.reports_summary && typeof r.body.reports_summary === "object") D.reports_summary = r.body.reports_summary;
+    const curR = route();
+    if (curR?.kind === "log" && logPending(curR.f) && LOG?.rows) {
+      LOG.rows = LOG.rows.filter(x => !(x.kind === "report" && x.report_id === rid));
+    }
     if (POP === ref) POP = null;
   } catch (e) {
     if (POP === ref) { ref.busy = false; ref.err = e.message || String(e); }
@@ -3358,7 +3363,7 @@ function recList(rows, o = {}) {
     return `<span class="nw">${tm(e.t)}</span><span class="k" style="color:var(--${c === "mute" ? "muted" : c})">${e.msg.startsWith(k) ? "" : esc(k)}</span><span>${esc(e.msg)}${e.detail ? `<span class="mut"> · ${esc(e.detail)}</span>` : ""}</span>`; }).join("");
   const row = r => {
     const open = r.kids && REXP.has(r.key), go = recNav(r.target);
-    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" data-mk="r:${esc(r.key)}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
+    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}${r.cls ? " " + r.cls : ""}" data-mk="r:${esc(r.key)}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
       <div class="rr-b"><div class="rr-m">${r.label ? `<span class="rr-k">${esc(r.label)}</span>` : ""}${r.chips}<span class="rr-x">${r.text}</span>${r.badge || ""}${r.kids
         ? `<button class="rr-n${open ? " on" : ""}" data-rexp="${esc(r.key)}" aria-expanded="${open}">${r.more}${icon("chev")}</button>` : ""}</div>
       ${r.extra || ""}${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;
@@ -3393,7 +3398,7 @@ function recList(rows, o = {}) {
     const isRep = e.kind === "report";
     const repBadge = isRep ? `${reportKindBadge(e.report_kind)}${reportTriagePop(e)}` : "";
     const repExtra = isRep ? `<div class="rr-tr">${reportTriageHtml(e.triage, {showPending: true})}</div>` : "";
-    return row({tone, cat, label: text.startsWith(lab) ? "" : lab, chips: chips(e), text: proj(e) + (e.project ? " " : "") + esc(text), badge: repBadge, extra: repExtra,
+    return row({tone, cat, cls: isRep ? "rr-report" : "", label: text.startsWith(lab) ? "" : lab, chips: chips(e), text: proj(e) + (e.project ? " " : "") + esc(text), badge: repBadge, extra: repExtra,
                 detail: [e.occurred != null ? `发生于 ${ts(e.occurred)}` : "", e.detail].filter(Boolean).join("\n"),
                 time: tm(e.t), key: rowKey(e), target: recTarget(e),
                 ...(n > 1 ? {more: `×${n} · ${tm(it.rows.at(-1).t)} 起`, kids: kids(it.rows)} : {})});

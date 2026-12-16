@@ -651,6 +651,7 @@ document.addEventListener("click", e => {
       const dim = key.slice(3);
       if (dim === "cat") {
         const ch = {cat: val};
+        if (val !== "report") ch.pending = "";
         if (val === "notify") { ch.host = ""; ch.who = ""; }
         else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
         logSet(ch);
@@ -673,11 +674,16 @@ document.addEventListener("click", e => {
     const k = lg.dataset.lg;
     if (k === "days") return logSet({days: lg.dataset.v || ""});
     if (k === "view") return logSet({view: lg.dataset.v});
+    if (k === "pending") return logSet({pending: lg.dataset.v || ""});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") {
+      LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose();
+      const cur = route().f || {}, eff = logEffView(cur);
+      return nav(eff && eff !== "key" ? logHref({view: eff}) : "#/log");
+    }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
@@ -957,6 +963,7 @@ async function poll(signal) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
+  const repSum = JSON.stringify(D.reports_summary ?? null);
   let unchanged = false;
   try {
     const res = await etagFetch("overview.json", "overview.json", {signal});
@@ -992,7 +999,7 @@ async function poll(signal) {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh) {

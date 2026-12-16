@@ -307,6 +307,7 @@ export interface OverviewSnap {
   lan: {ok: boolean; since: number | null};
   fleet: FleetView | null;
   pool?: PoolSnap | null;
+  reports_summary?: {pending: number; total: number};
 }
 
 export interface ProjectSnap {
