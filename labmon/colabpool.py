@@ -8188,7 +8188,7 @@ def _handle_launch_worker_ack(
                 if not agent_online:
                     # 远端 Popen 启动成功但 Agent 尚未完成首次同步上线：保留 launching 与 launch_deadline，绝不提前标 running（P0-01/P1-N05）
                     card["process_started"] = True
-                    if isinstance(body.get("pid"), int) and body["pid"] > 0:
+                    if isinstance(body.get("pid"), int) and not isinstance(body.get("pid"), bool) and body["pid"] > 1:
                         card["remote_pid"] = int(body["pid"])
                     out = {
                         "launched": False,

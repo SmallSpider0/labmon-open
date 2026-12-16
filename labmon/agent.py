@@ -2585,7 +2585,7 @@ def provider_record_heartbeat(
                 "adopted": bool(item.get("adopted")),
                 "host_id": str(item.get("host_id") or "")[:64] or None,
                 "instance_id": str(item.get("instance_id") or "")[:64] or None,
-                "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) else None,
+                "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) and item["remote_pid"] > 1 else None,
             })
     raw_inflight = body.get("inflight_ops")
     inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []

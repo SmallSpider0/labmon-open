@@ -1059,7 +1059,7 @@ class ColabHostSystemConvergenceTest(MediumTest):
         pid, _alice, prov_tok = _seed_pool_env(self)
         st_path = self.tmp / "lw_restart.json"
         lstate = CH.ProviderLocalState(st_path, pid)
-        lstate.mark_inflight("lw-crash-1", {"op": "launch_worker", "session_name": "labmon-pool-alice-c1", "host_id": "h-c1", "instance_id": "i-c1", "log": "/tmp/a.log"})
+        lstate.mark_inflight("lw-crash-1", {"op": "launch_worker", "session_name": "labmon-pool-alice-c1", "host_id": "h-c1", "instance_id": "i-c1", "remote_pid": 4321, "log": "/tmp/a.log"})
         acked: list[dict] = []
         d = CH.ColabHostDaemon(
             pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_path,
@@ -1421,7 +1421,7 @@ class ColabHostFinalAuditRegressionTest(MediumTest):
         )
         card = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["warm_cards"][0]
         st_p = self.tmp / "p07.json"
-        CH.ProviderLocalState(st_p, pid).mark_inflight(card["launch_op_id"], {"op": "launch_worker", "session_name": "labmon-pool-alice-p07", "host_id": card["host_id"], "instance_id": card["instance_id"]})
+        CH.ProviderLocalState(st_p, pid).mark_inflight(card["launch_op_id"], {"op": "launch_worker", "session_name": "labmon-pool-alice-p07", "host_id": card["host_id"], "instance_id": card["instance_id"], "remote_pid": 88})
         acked_07: list[dict] = []
         d_07 = CH.ColabHostDaemon(
             pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_p,
@@ -1639,7 +1639,7 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         pid, _alice, prov_tok = _seed_pool_env(self)
         # P2-Q01 & P1-Q04：冷启动 _pool_members 正常初始化；重启探测瞬断保留 inflight_ops，重投时先探测不二次 launch_detached
         st_p = self.tmp / "q04.json"
-        CH.ProviderLocalState(st_p, pid).mark_inflight("lw-q04", {"op": "launch_worker", "session_name": "labmon-pool-alice-q04", "host_id": "h-q04", "instance_id": "i-q04"})
+        CH.ProviderLocalState(st_p, pid).mark_inflight("lw-q04", {"op": "launch_worker", "session_name": "labmon-pool-alice-q04", "host_id": "h-q04", "instance_id": "i-q04", "remote_pid": 88})
         d = CH.ColabHostDaemon(
             pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_p,
             runner=lambda a, to, si: (0, "[labmon-pool-alice-q04] e1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", "") if a[1] == "sessions" else (0, "Current balance: 50 CU\n", ""),
@@ -2192,3 +2192,48 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         log_done = CLP.queue_log(alice, "proj-a", pid, "jobs.txt", "j1")
         self.assertIn("epoch 2: loss=0.25", log_done["text"])
         self.assertEqual(log_done["status"], "done")
+
+    def test_codex_r2_p2_missing_remote_pid_never_probes_pid_1(self) -> None:
+        pid, alice, prov_tok = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python train.py", alice, t=T0)
+        s1 = [{"name": "labmon-pool-alice-nopid", "endpoint": "e1", "accel": "A100", "high_mem": True}]
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s-np1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
+        card = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["warm_cards"][0]
+        # 模拟在持久化 inflight_ops 后、保存新 remote_pid 前崩溃（且 managed_sessions 残留旧 instance_id 的旧 PID 4321）
+        st_p = self.tmp / "nopid.json"
+        lstate = CH.ProviderLocalState(st_p, pid)
+        lstate.note_managed_session("labmon-pool-alice-nopid", {"managed": True, "instance_id": "inst-old-999", "remote_pid": 4321})
+        lstate.mark_inflight(card["launch_op_id"], {"op": "launch_worker", "session_name": "labmon-pool-alice-nopid", "host_id": card["host_id"], "instance_id": card["instance_id"]})
+        acked: list[dict] = []
+        d = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_p,
+            runner=lambda a, to, si: (0, "[labmon-pool-alice-nopid] e1 | Hardware: A100 | Shape: HIGH_RAM | Variant: GPU\n", "") if a[1] == "sessions" else (0, "Current balance: 50 CU\n", ""),
+            requester=lambda b, m, p, bd, to: (acked.append(dict(bd or {})) if "ack" in p else None, (200, {"ok": True}))[1],
+            clock=lambda: T0 + 6, sleep=lambda _: None,
+        )
+        # 真实 launch_check 语义：若调用方误传 pid=1 会返回 alive=True；修复后绝不可调用 exec_remote("launch_check")
+        def strict_exec(_r, _b, op, args, **_kw):
+            if op == "launch_check" and int(args.get("pid") or 0) <= 1:
+                return {"alive": True, "online": False}
+            raise AssertionError(f"unexpected exec_remote({op}, pid={args.get('pid')})")
+        with mock.patch.object(CR, "exec_remote", side_effect=strict_exec) as ex_m:
+            rec = d.reconcile_on_startup()
+            self.assertTrue(rec["ok"])
+            lw_ack = next(a for a in acked if a.get("op_id") == card["launch_op_id"])
+            self.assertFalse(lw_ack["ok"])
+            self.assertEqual(lw_ack["error_kind"], "probe_error")
+            self.assertIsNotNone(d.state.get_inflight(card["launch_op_id"]))
+            # 重投同 op_id 同样走不确定态 probe_error、不查 PID 1、不清 inflight_ops
+            res_re = d.handle_command({"op_id": card["launch_op_id"], "op": "launch_worker", "payload": {"session_name": "labmon-pool-alice-nopid"}})
+            self.assertFalse(res_re["ok"])
+            self.assertEqual(res_re["error_kind"], "probe_error")
+            self.assertIsNotNone(d.state.get_inflight(card["launch_op_id"]))
+            # 保活缺失有效 remote_pid 或传 pid=1 同样绝不查 PID 1 伪报 alive=True
+            ka_none = d._keepalive_one("ka-np-0", {"session_name": "labmon-pool-alice-nopid", "remote_pid": None})
+            ka_one = d._keepalive_one("ka-np-1", {"session_name": "labmon-pool-alice-nopid", "remote_pid": 1})
+            self.assertEqual((ka_none["status"], ka_none["alive"], ka_none["error_kind"]), ("probe_error", None, "missing_remote_pid"))
+            self.assertEqual((ka_one["status"], ka_one["alive"], ka_one["error_kind"]), ("probe_error", None, "missing_remote_pid"))
+            ex_m.assert_not_called()
+        # 服务端收到 probe_error 保持 launching（等待真实上线或超时止损）
+        CLP.handle_provider_ack(pid, lw_ack, provider_id="p1", t=T0 + 7)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["warm_cards"][0]["state"], "launching")
