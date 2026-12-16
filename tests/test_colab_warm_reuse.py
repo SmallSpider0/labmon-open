@@ -749,9 +749,9 @@ class TestRedteamP0Closures(LargeTest):
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["j_to|echo 1", "j_rej|echo 2"], t=now)
         with DB.colab_read_conn() as conn:
             jids = {r[0]: int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
-        # 1) 明确拒收（rc=2）安全回滚 queued + warm_idle
+        # 1) 明确未执行拒收（rc=2 且 unexecuted=True）安全回滚 queued + warm_idle
         with self.assertRaises(CLP.ColabPoolError):
-            CLP.dispatch_pool_lease_start("colab:alice", "colab-p04", jids["j_rej"], t=now, dispatch_fn=lambda h, o, p: {"ok": False, "rc": 2, "error": "bad gen"})
+            CLP.dispatch_pool_lease_start("colab:alice", "colab-p04", jids["j_rej"], t=now, dispatch_fn=lambda h, o, p: {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "bad params"})
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][1]["raw_status"], "queued")
         # 2) ACK 超时（rc=255）保留 start_pending 绝不回滚 queued 防重跑
         res_to = CLP.dispatch_pool_lease_start("colab:alice", "colab-p04", jids["j_to"], t=now + 5, dispatch_fn=lambda h, o, p: {"ok": False, "rc": 255, "error": "timeout"})
@@ -1284,6 +1284,94 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             DB._upgrade_schema(conn)
             idx_ok = conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_colab_cu_ledger_attempt'").fetchone()
         self.assertIsNotNone(idx_ok)
+
+    def test_pr1180_p1_1_and_2_drain_window_and_drive_attempt_id(self):
+        from labmon import colab_drive_sync as CDS
+        # P1 #2：真实 write_sync_state(..., attempt_id=...) -> _read_drive_sync_state() / _wait_drive_sync_converged(..., strict_aid=True)
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ckpt = Path(td) / "ckpt"
+            ckpt.mkdir()
+            CDS.write_sync_state(
+                ckpt / ".sync_state.json", stage="ok", last_gen="g-real-1", committed_token="tok-1",
+                run_id="inst-pr1", attempt_id="att-pr1", final_ok=True, final_token="tok-1", final_gen="g-real-1",
+            )
+            (ckpt / ".sync_token").write_text("tok-1\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-pr1", token="", agent_token="lma_pr1", instance_id="inst-pr1", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), ckpt_dir=str(ckpt), colab_pool="colab:alice", sync_wait=1.0, vram_check_fn=lambda: (True, ""))
+            ds_read = ag._read_drive_sync_state()
+            self.assertEqual(ds_read.get("attempt_id"), "att-pr1")
+            self.assertEqual(EP._norm_drive_sync(ds_read).get("attempt_id"), "att-pr1")
+            self.assertEqual(ag._wait_drive_sync_converged(expected_aid="att-pr1", strict_aid=True), (True, ""))
+            # P1 #1：worker_tick_s=None（默认 10s）下，status.json 滞后 >2s（2.2s）后更新，drain 等待窗口足够覆盖绝不误判 reset_blocked
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
+            st_p = Path(ag._host_dir()) / "status.json"
+            ST.write_atomic(st_p, json.dumps({"running": [], "queues": []}))
+            os.utime(st_p, (1000.0, 1000.0))
+            ag.execute_op("pool_lease_start", {"instance_id": "inst-pr1", "lease_id": "l-d1", "attempt_id": "att-d1", "gen": 1, "project": "proj-a", "job_name": "jd1", "line": "jd1|echo 1", "sync_wait": True})
+            ev_touch = threading.Event()
+            def _delayed_touch():
+                ev_touch.wait(2.2)
+                ST.write_atomic(st_p, json.dumps({"running": [], "queues": [], "t": time.time()}))
+            th = threading.Thread(target=_delayed_touch, daemon=True)
+            th.start()
+            try:
+                rr = ag.execute_op("pool_lease_reset", {"instance_id": "inst-pr1", "lease_id": "l-d1", "attempt_id": "att-d1", "gen": 2, "sync_wait": True})
+            finally:
+                ev_touch.set()
+                th.join(timeout=2.0)
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+            self.assertEqual(rr["data"]["warm_state"], "warm_idle", rr)
+
+    def test_pr1180_p1_3_stale_gen_reject_never_requeues_queued(self):
+        now = 1796350000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("labmon-pool-alice-pr3", "inst-pr3", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jp3|echo 3"], t=now)
+        with DB.colab_read_conn() as conn:
+            jp3_id = int(conn.execute("SELECT job_id FROM colab_jobs WHERE name = 'jp3'").fetchone()[0])
+        with tempfile.TemporaryDirectory() as td3:
+            wh3 = Path(td3) / "labmon"
+            wh3.mkdir()
+            (wh3 / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            mono_v = [100.0]
+            ag3 = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="labmon-pool-alice-pr3", token="", agent_token="lma_pr3", instance_id="inst-pr3", worker_dir=td3, worker_home=str(wh3), leases_root=str(Path(td3) / "leases"), colab_pool="colab:alice", mono_clock=lambda: mono_v[0], vram_check_fn=lambda: (True, ""))
+            ag3._worker_running = lambda: True  # type: ignore[method-assign]
+            Path(ag3._host_dir()).mkdir(parents=True, exist_ok=True)
+            ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
+            orig_ov3 = ag3._op_override
+            ag3._op_override = lambda p_ov: (ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov3(p_ov))[1]  # type: ignore[method-assign]
+            try:
+                sent_p: list[dict] = []
+                def _lose_ack(_h, _op, p):
+                    sent_p.append(dict(p))
+                    ag3.execute_op("pool_lease_start", {**p, "task_deadline_s": 5.0, "sync_wait": True})
+                    mono_v[0] = 110.0
+                    ag3._check_pool_deadlines()
+                    from tests.worker.helpers import wait_until
+                    self.assertTrue(wait_until(lambda: ag3._warm_state == "warm_idle", 3.0))
+                    raise LK.LinkError(504, "ack lost")
+                r_lost = CLP.dispatch_pool_lease_start("colab:alice", "labmon-pool-alice-pr3", jp3_id, t=now, dispatch_fn=_lose_ack)
+                self.assertTrue(r_lost.get("pending_reconcile"))
+                res_re = CLP._dispatch_reserved_pool_lease_start(
+                    "colab:alice", {"host_id": "labmon-pool-alice-pr3", "instance_id": "inst-pr3", "lease_id": r_lost["lease_id"], "attempt_id": r_lost["attempt_id"], "job_id": jp3_id, "project": "proj-a", "job_name": "jp3", "gen": r_lost["gen"], "payload": sent_p[0]}, now + 10,
+                    dispatch_fn=lambda _h, op, p: ag3.execute_op(op, p),
+                )
+                self.assertTrue(res_re.get("reconcile_hold"))
+                self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["raw_status"], "running")
+                self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 11)["warm_cards"][0]["state"], "reconcile_hold")
+                res_fin = CLP.on_ephemeral_agent_synced({"colab_pool": "colab:alice", "host_id": "labmon-pool-alice-pr3", "instance_id": "inst-pr3", "pool_lease": ag3._build_ephemeral_meta()["pool_lease"]}, t=now + 12)
+                self.assertTrue(res_fin["pool_lease"].get("autonomous_timeout_reconciled"))
+                self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 13)["warm_cards"][0]["state"], "warm_idle")
+            finally:
+                ag3.stop()
+                with ag3._lease_cv:
+                    ag3._lease_cv.notify_all()
 
 
 if __name__ == "__main__":

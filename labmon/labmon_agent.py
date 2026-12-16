@@ -2519,7 +2519,7 @@ class EphemeralAgent(LabmonAgent):
                 if is_j:
                     raw = json.loads(txt)
                     if isinstance(raw, dict):
-                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "final_gen", "run_id", "err_kind", "ckpt_err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
+                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "final_gen", "run_id", "attempt_id", "err_kind", "ckpt_err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
                 elif txt.strip():
                     out["observed_token"] = txt.strip()[:128]
             except (OSError, ValueError):
@@ -2628,22 +2628,22 @@ class EphemeralAgent(LabmonAgent):
         """通信线程快速校验并入队池租约操作，立即返回 ACK（校验 instance_id、完整身份、严格单调代次、语义幂等键与空租约 reset 拦截，#1171 / P1-B）。"""
         req_iid = str(p.get("instance_id") or "").strip()
         if req_iid and req_iid != self.instance_id:
-            return {"ok": False, "rc": 2, "error": "实例身份不匹配（%s != %s）" % (req_iid, self.instance_id)}
+            return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "instance_mismatch"}, "error": "实例身份不匹配（%s != %s）" % (req_iid, self.instance_id)}
         lid = str(p.get("lease_id") or "").strip()
         aid = str(p.get("attempt_id") or "").strip()
         raw_gen = p.get("gen")
         if not isinstance(raw_gen, int) or isinstance(raw_gen, bool) or raw_gen <= 0:
-            return {"ok": False, "rc": 2, "error": "%s 缺少合法正整数租约代次 gen" % op}
+            return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "%s 缺少合法正整数租约代次 gen" % op}
         gen = int(raw_gen)
         if not lid or not aid or not _ATTEMPT_ID_RE.fullmatch(aid):
-            return {"ok": False, "rc": 2, "error": "%s 缺少合法 lease_id 或 attempt_id" % op}
+            return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "%s 缺少合法 lease_id 或 attempt_id" % op}
         done_ev = threading.Event() if p.get("sync_wait") else None
         op_key = (op, lid, aid, gen)
         op_sig = (bool(p.get("release")), str(p.get("project") or "").strip(), str(p.get("job_name") or "").strip())
         with self._lease_cv:
             if self._last_op_key == op_key:
                 if self._last_op_sig is not None and self._last_op_sig != op_sig:
-                    return {"ok": False, "rc": 2, "error": "同操作身份（%s/%s/gen=%d）参数不一致，拒绝覆盖" % (lid, aid, gen)}
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": False, "stale_gen": True}, "error": "同操作身份（%s/%s/gen=%d）参数不一致，拒绝覆盖" % (lid, aid, gen)}
                 ack_dup: Dict[str, Any] = {
                     "accepted": True, "idempotent": True, "stage": self._lease_stage or "accepted",
                     "lease_id": lid, "attempt_id": aid, "gen": self._lease_gen, "warm_state": self._warm_state,
@@ -2654,18 +2654,18 @@ class EphemeralAgent(LabmonAgent):
                     ack_dup["jobs_name"] = self._norm_jobs_rel(str(p.get("jobs_name") or "jobs.txt"))
                 return {"ok": True, "rc": 0, "data": ack_dup}
             if gen <= self._lease_gen:
-                return {"ok": False, "rc": 2, "error": "租约代次必须严格递增（%d <= %d）" % (gen, self._lease_gen)}
+                return {"ok": False, "rc": 2, "data": {"unexecuted": False, "stale_gen": True, "current_gen": self._lease_gen}, "error": "租约代次必须严格递增（%d <= %d）" % (gen, self._lease_gen)}
             if op == "pool_lease_start":
                 proj = str(p.get("project") or "").strip()
                 jname = str(p.get("job_name") or "").strip()
                 line = str(p.get("line") or p.get("cmd") or "").strip()
                 if not (proj and HOST_ID_RE.fullmatch(proj) and jname and line):
-                    return {"ok": False, "rc": 2, "error": "pool_lease_start 缺少合法 project/job_name/line"}
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "pool_lease_start 缺少合法 project/job_name/line"}
                 if self._warm_state not in ("warm_idle", "start_failed"):
-                    return {"ok": False, "rc": 2, "error": "热卡状态为 %s，禁止承接新租约" % self._warm_state}
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "state_reject"}, "error": "热卡状态为 %s，禁止承接新租约" % self._warm_state}
                 if self._active_lease is not None or self._pending_lease is not None or self._lease_q:
                     cur_id = (self._active_lease or self._pending_lease or {}).get("attempt_id")
-                    return {"ok": False, "rc": 2, "error": "热卡当前仍有未完成租约 %s，禁止并发覆盖" % (cur_id or "pending")}
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "busy_reject"}, "error": "热卡当前仍有未完成租约 %s，禁止并发覆盖" % (cur_id or "pending")}
                 self._warm_state = "starting"
                 self._start_safe = True
                 self._pending_lease = {
@@ -2985,8 +2985,9 @@ class EphemeralAgent(LabmonAgent):
                 proc_ok = False
                 proc_err = proc_err or "worker 运行中但缺少 status.json，无法确认 drain 生效"
             else:
-                tick_w = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 1.0
-                fresh_dl = time.monotonic() + min(2.0, max(0.2, tick_w * 1.2))
+                tick_w = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
+                fresh_w = min(25.0, max(2.0, tick_w + 5.0)) if tick_w >= 1.0 else max(0.2, tick_w * 2.0)
+                fresh_dl = time.monotonic() + fresh_w
                 fresh_ok = False
                 while time.monotonic() < fresh_dl:
                     try:
@@ -3034,8 +3035,9 @@ class EphemeralAgent(LabmonAgent):
                         proc_err = proc_err or ("目标进程组 PID %d 经 SIGKILL 后仍存活" % pid_v)
                     killed_any = True
         if killed_any and proc_ok:
-            tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 5.0
-            settle_dl = time.monotonic() + min(15.0, max(2.0, tick_est * 1.5))
+            tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
+            settle_w = min(25.0, max(2.0, tick_est + 5.0)) if tick_est >= 1.0 else max(0.5, tick_est * 3.0)
+            settle_dl = time.monotonic() + settle_w
             settled = False
             while time.monotonic() < settle_dl:
                 cur_st = self._read_status_local()

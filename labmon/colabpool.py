@@ -7814,7 +7814,7 @@ def _card_matches_pool_lease_identity(
         if pl_gen is None or c_gen <= 0:
             return False
         if pl_gen != c_gen:
-            if not (allow_auto_timeout and st == "busy" and pl_gen == c_gen + 1):
+            if not (allow_auto_timeout and st in ("busy", "start_pending", "reconcile_hold") and pl_gen == c_gen + 1):
                 return False
     c_aid = str(card.get("reset_attempt_id") or card.get("attempt_id") or "").strip()
     if active_st or c_aid:
@@ -7952,8 +7952,8 @@ def _reconcile_pool_lease_sync(
         if pl_aid and stage in ("exited", "cleaned"):
             _set_attempt_kill_stage_in_tx(conn, pl_aid, stage, now=now)
 
-        # P1-E：Agent 自主超时触发的受控下一代迁移（busy + autonomous_timeout + pl_gen == card_gen + 1）
-        if auto_timeout and card.get("state") == "busy" and pl_gen is not None and pl_gen == int(card.get("lease_gen") or 0) + 1:
+        # P1-E：Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
+        if auto_timeout and card.get("state") in ("busy", "start_pending", "reconcile_hold") and pl_gen is not None and pl_gen == int(card.get("lease_gen") or 0) + 1:
             if pl_aid:
                 ar_to = conn.execute("SELECT status, meta_json FROM colab_attempts WHERE attempt_id = ?", (pl_aid,)).fetchone()
                 if ar_to is not None and str(ar_to[0]) in ("running", "stopping"):
@@ -8517,11 +8517,24 @@ def _dispatch_reserved_pool_lease_start(
             "confirmed_running": ack_running, "ack": dict(ack),
         }
 
-    # P0-04：仅当远端 Agent 明确前置拒收（rc == 2，未入队执行）才原子回滚为 queued；ACK 超时/断连（rc != 2）严禁回滚防重复执行
-    explicit_reject = isinstance(ack, Mapping) and ack.get("ok") is False and ack.get("rc") == 2
+    # 仅当远端 Agent 明确前置拒收且带 unexecuted=True 证明任务从未执行才回滚 queued；
+    # 代次落后（gen <= _lease_gen）或缺少未执行证明的 rc == 2 绝不回排，一律隔离至 reconcile_hold 待对账（防 ACK 丢失 + 自主超时重跑）
+    ack_data = ack.get("data") if (isinstance(ack, Mapping) and isinstance(ack.get("data"), Mapping)) else {}
+    explicit_unexecuted = (
+        isinstance(ack, Mapping)
+        and ack.get("ok") is False
+        and ack.get("rc") == 2
+        and ack_data.get("unexecuted") is True
+    )
+    ambiguous_rc2 = (
+        isinstance(ack, Mapping)
+        and ack.get("ok") is False
+        and ack.get("rc") == 2
+        and not explicit_unexecuted
+    )
     err_msg = str((ack.get("error") if isinstance(ack, Mapping) else None) or "pool_lease_start 派发失败")
-    if explicit_reject:
-        with DB.colab_write_tx("回滚远端明确拒收的 Colab 热卡租约启动") as conn:
+    if explicit_unexecuted:
+        with DB.colab_write_tx("回滚远端明确未执行的 Colab 热卡租约启动") as conn:
             prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             card_hit = False
             if prow is not None:
@@ -8549,6 +8562,25 @@ def _dispatch_reserved_pool_lease_start(
                 )
             DB.colab_bump_gen(conn)
         return {"ok": False, "rolled_back": card_hit, "error": err_msg, "attempt_id": aid}
+    if ambiguous_rc2:
+        with DB.colab_write_tx("代次落后或结果未明拒收，转入 reconcile_hold 隔离对账") as conn:
+            prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if prow is not None:
+                pstate = _json_loads_dict(prow[9])
+                grab = _norm_colab_grab(pstate.get("grab"))
+                for c in (grab.get("warm_cards") or {}).values():
+                    if isinstance(c, dict) and c.get("state") == "start_pending" and _card_matches_pool_lease_identity(c, hid=hid, iid=iid, pl_aid=aid, pl_lid=lid, pl_gen=lease_gen):
+                        c["state"] = "reconcile_hold"
+                        c["hold_from"] = "stale_gen_reject"
+                        c["reconcile_reason"] = f"重派启动遇代次落后或未证明未执行拒收（{err_msg}），已隔离防重复执行"
+                        c.pop("start_op_payload", None)
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        break
+        return {
+            "ok": False, "rolled_back": False, "reconcile_hold": True, "pending_reconcile": True,
+            "error": err_msg, "pool_id": pid, "host_id": hid, "lease_id": lid,
+            "attempt_id": aid, "job_id": jid, "gen": lease_gen,
+        }
     return {
         "ok": False, "pending_reconcile": True, "error": err_msg,
         "pool_id": pid, "host_id": hid, "lease_id": lid, "attempt_id": aid, "job_id": jid, "gen": lease_gen,
