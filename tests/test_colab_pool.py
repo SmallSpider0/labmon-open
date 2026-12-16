@@ -2197,7 +2197,7 @@ class ColabSeriesBoundaryTest(MediumTest):
             CLP.control_colab_grab_task("colab:alice", "try_now", "", who=self.alice, t=T0 + 1)
         self.assertEqual(cm_off.exception.code, 409)
         # 2) 供给端上线后建出 waiting 抢卡任务；写入冷却后池主 try_now 立即触发派发并递增 try_count
-        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         with DB.colab_write_tx("预置冷却中的 waiting 抢卡任务与热卡") as conn:
             jrow = conn.execute("SELECT job_id FROM colab_jobs WHERE pool_id = 'colab:alice' LIMIT 1").fetchone()
             jid = int(jrow[0]) if jrow else None
@@ -2232,13 +2232,13 @@ class ColabSeriesBoundaryTest(MediumTest):
         with self.assertRaises(CLP.ColabPoolError) as cm_sync_off:
             CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 1)
         self.assertEqual(cm_sync_off.exception.code, 409)
-        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         with DB.colab_write_tx("写入 warm_idle 与 busy 热卡") as conn:
             row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
             ps = json.loads(row[0] or "{}")
             ps.setdefault("grab", {})["warm_cards"] = {
-                "labmon-pool-alice-01": {"host_id": "h-idle", "session_name": "labmon-pool-alice-01", "accel": "L4", "state": "warm_idle", "idle_since": T0},
-                "labmon-pool-alice-02": {"host_id": "h-busy", "session_name": "labmon-pool-alice-02", "accel": "A100", "state": "busy", "started_at": T0 - 600},
+                "labmon-pool-alice-01": {"origin_op_id": "new-test", "host_id": "h-idle", "session_name": "labmon-pool-alice-01", "accel": "L4", "state": "warm_idle", "idle_since": T0},
+                "labmon-pool-alice-02": {"origin_op_id": "new-test", "host_id": "h-busy", "session_name": "labmon-pool-alice-02", "accel": "A100", "state": "busy", "started_at": T0 - 600},
             }
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
         with self.assertRaises(CLP.ColabPoolError) as cm_403:
@@ -2267,7 +2267,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         """#1190 R1 P1：usage 回执跨重启按 op_id 持久化去重，且无时间戳未匹配重放不污染余额/高水位/CU 账本。"""
         CLP.ensure_pool("alice", t=T0)
         AG.issue_provider_token("colab:alice", "alice", t=T0)
-        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         CLP.acquire_lease("colab:alice", "proj-a", "vm-u1", holder="alice", t=T0 + 5)
 
         s1 = CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 10)
@@ -2409,13 +2409,13 @@ class ColabSeriesBoundaryTest(MediumTest):
         """#1190 R2b P2-1：release_warm_card 传 session_name 时绝不回退按 host_id 误杀他卡，且 host_id 冲突报 409。"""
         CLP.ensure_pool("alice", t=T0)
         AG.issue_provider_token("colab:alice", "alice", t=T0)
-        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        CLP.handle_provider_heartbeat("colab:alice", {"sample_id": "已上线", "observed_at": T0 + 2, "reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
         with DB.colab_write_tx("预置同 host_id 的第二张热卡") as conn:
             row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
             ps = json.loads(row[0] or "{}")
             ps.setdefault("grab", {})["warm_cards"] = {
                 "labmon-pool-alice-02": {
-                    "host_id": "h-reused", "session_name": "labmon-pool-alice-02",
+                    "origin_op_id": "new-test", "host_id": "h-reused", "session_name": "labmon-pool-alice-02",
                     "accel": "L4", "state": "warm_idle", "idle_since": T0,
                 },
             }

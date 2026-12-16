@@ -11,6 +11,7 @@ from ..state import snapshot
 from ..worker import pure as WP
 from ..worker.common import WAIT_CAP_S
 from .billing import _positive_finite_float
+from .guard import supply_blocked
 from .model import effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
@@ -96,11 +97,11 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
                     configured: int, occupied: int) -> _Forecast:
     """只用受管热卡或活跃租约，按实例与尝试匹配实时进度。"""
     forecast = _Forecast()
-    if grab.get("lease_frozen"):
+    if grab.get("lease_frozen") or supply_blocked(pid, now):
         return forecast
     cards = {}
     for name, card in (grab.get("warm_cards") or {}).items():
-        if is_pool_owned_session(name, grab) and card.get("host_id"):
+        if is_pool_owned_session(name, grab, pool_id=pid) and card.get("host_id"):
             cards[card["host_id"]] = card
     running = {}
     for hid, iid, aid, qid, start, minutes, meta in conn.execute(
@@ -129,6 +130,8 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
         for row in (host.get("status") or {}).get("running") or () if row.get("attempt_id")
     }
     for hid, card in cards.items():
+        if card.get("sync_failed") or card.get("guard_state") in ("rescuing", "releasing", "fallback"):
+            continue
         reusable = _session_matches_targets(card, targets)
         state = card.get("state")
         ep = online.get(hid) or {}

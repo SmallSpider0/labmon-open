@@ -1346,6 +1346,28 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             self.assertTrue(ag3._drained)
             self.assertEqual(unassigned["n"], 1)
 
+    def test_push_out_needs_committed_token_and_durable_receipt(self):
+        state = FakeDriveState()
+        cli = CDS.DriveV3Client(access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=lambda _: None, max_workers=1)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "output").mkdir()
+            (work / "output" / "a.txt").write_text("结果", encoding="utf-8")
+            ckpt = work / "ckpt"
+            ckpt.mkdir()
+            data = dict(dest_remote_spec="pool/users/alice/projects/p1/runs/demo", base_dir=td,
+                        ckpt_dir=str(ckpt), run_id="vm", attempt_id="a")
+            (ckpt / ".sync_token").write_text("v2", encoding="utf-8")
+            path = ckpt / CDS.SYNC_STATE_FILE
+            CDS.write_sync_state(path, stage="ok", last_gen="g1", committed_token="v1")
+            with self.subTest("断点尚未提交"):
+                self.assertFalse(CDS.action_push_out(cli, data)["final_ok"])
+            CDS.write_sync_state(path, stage="ok", last_gen="g2", committed_token="v2")
+            with mock.patch.object(CDS, "_atomic_write_json", side_effect=OSError("写盘失败")):
+                with self.assertRaises(CDS.DriveSyncError):
+                    CDS.action_push_out(cli, data)
+            self.assertTrue(CDS.action_push_out(cli, data)["final_ok"])
+
     def test_p0_1_push_out_midflight_ckpt_advance_and_final_gen_mismatch(self) -> None:
         state = FakeDriveState()
         cli = CDS.DriveV3Client(access_token="tok-valid-1", opener=_make_drive_opener(state), sleep=lambda _s: None, max_workers=1)
@@ -1517,6 +1539,8 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             self.assertTrue(st["final_ok"])
             self.assertEqual(st["run_id"], "inst-strict-1")
             self.assertEqual(st["attempt_id"], "att-strict-1")
+            for key in ("stage", "final_ok", "run_id", "attempt_id"):
+                self.assertEqual(out_res[key], st[key])
             self.assertEqual(st["final_gen"], out_res["generation"])
             self.assertEqual(st["ckpt_err_kind"], "")
             ag = LA.EphemeralAgent(

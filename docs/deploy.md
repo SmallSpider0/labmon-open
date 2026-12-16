@@ -355,10 +355,12 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    ```bash
    labmon colab host install --pool colab:<你的账号> \
      [--url https://内网看板 --url https://公网看板] \
-     [--drive-remote gdrive --pool-root labmon_pool]
+     [--drive-remote gdrive --pool-root labmon_pool] \
+     [--offline-stop-s 1500]
    ```
-   - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，自动通过 `/usr/bin/caffeinate -s` 防系统休眠；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
+   - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，直接运行守护进程（不再永久外包 `caffeinate -s`）；守护内部仅在存在活跃托管会话或在途动作期间按需拉起 `/usr/bin/caffeinate -i -s -w <守护PID>`，确认无活跃卡后立即回收；安装重载 `launchctl bootstrap` 遇 exit 5/EIO 短暂竞态自动按 0.25/0.5/1/2 秒重试并核对已加载；守护按 5 秒缓存动态刷新系统代理并将看板入口并入 `NO_PROXY`；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
    - **Linux / WSL**：写入 `~/.config/systemd/user/labmon-colab-host-<slug>.service`（开机自启需开启 `loginctl enable-linger`）；日志在 `<状态根>/colab-host-<slug>.log`。
+   - **半断网止损参数**：`--offline-stop-s`（默认 `1500` 秒，即 25 分钟，`run` 与 `install` 均支持）控制看板连续不可达且 Google 仍可达时，本机守护进入自主止损的等待阈值（空闲且结果安全立即停卡，运行中任务等待完成或满 3600 秒硬上限进入结果保护）；本机彻底离线后由 VM 独立看门狗（`colab_vm_guard.py`）接力兜底释放。
    - **Drive 参数边界**：`--drive-remote` 与 `--pool-root` 仅用于本机刷新短寿命 `access_token` 与周期采集池 Drive 空间摘要，**不会**自动开启池端收尾同步保护，也**不会**自动上传任务产物；若需在切单/释卡前强制核验同步完成，须另在看板 `#/colab` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」（或调用 `POST /api/colab/pools/colab:<你的账号>/config` 传入 `{"require_drive_sync": true}`），并配合 `labmon colab drive`（`pull` / `push-ckpt` / `push-out`；统一池租约 `LABMON_OUT_DIR` 是与 `work/` 平级的 `out/` 而 `push-out` 默认读 `<base-dir>/output` 与 `<base-dir>/job.log`，收尾须显式传 `--out-dir <租约out目录>`、`--log <日志路径>`、`--ckpt-dir <租约ckpt目录>`、`--run-id <instance_id>` 与 `--attempt-id <attempt_id>`）完成断点/产物与真实日志上传及 `.sync_state.json` 收敛确认。
    - 明文令牌仅经 `0600` 权限 `--token-file` 读取，不进入 plist / systemd 单元命令行参数。
 3. **查看状态、前台调试与卸载**：
@@ -367,4 +369,4 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    labmon colab host run --pool colab:<你的账号> --once
    labmon colab host uninstall --pool colab:<你的账号>
    ```
-   - 守护重启后先只读核对 `colab sessions` 收敛在途 `op_id` 再接新单，定期同步 `colab usage` 与可选池 Drive 空间摘要，执行低频 kernel 保活与两阶段 `colab stop` 确权释放，且绝不触碰非托管且未收编的个人手工会话。
+   - 守护休眠唤醒、网络恢复或重启后先打断旧长轮询、冲刷未确认 ACK 并轻量只读核对 `colab sessions`（不顺带扫 Drive）再恢复领单，定期同步 `colab usage` 与可选池 Drive 空间摘要，执行低频 kernel 保活与两阶段 `colab stop` 确权释放，且绝不触碰非托管、其他池或未收编的个人手工会话。

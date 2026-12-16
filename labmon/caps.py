@@ -1085,6 +1085,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
             else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon colab launch worker`")
         ),
     ),
+    "colab_runtime_guard": FeatureSpec(
+        "Colab 池独立看门狗",
+        "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",
+        lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
+    ),
     "colab_warm_reuse": FeatureSpec(
         "Colab 池互信热卡连续复用",
         "仅对 Colab 池托管临时 Agent 实例开放 pool_lease_start / pool_lease_reset，支持单卡连跑池内多成员任务并做显存/目录/断点重置",

@@ -68,6 +68,26 @@ declare global {
     tip: string;
   };
   function colabGrabReasonMeta(reason: string | null | undefined): {label: string; cls: string; note: string} | null;
+  function colabSupplyMeta(pool: any, now?: number): {
+    kind: string;
+    level: "ok" | "warn" | "bad" | "mute";
+    label: string;
+    title: string;
+    message: string;
+    extra: string;
+    upgradeHint: string;
+    attention: boolean;
+    blocked: boolean;
+    showBanner: boolean;
+    providerOnline: boolean;
+    providerFrozen: boolean;
+    leaseFrozen: boolean;
+    providerStatus: string;
+    until: number | null;
+    hardUntil: number | null;
+  };
+  function colabSupplyBanner(pool: any, now?: number, opts?: {surface?: "card" | "drawer"}): string;
+  function colabGuardReasonText(reason: string | null | undefined): string;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;

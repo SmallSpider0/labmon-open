@@ -12,6 +12,10 @@
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
+import zlib
+from pathlib import Path
 import functools
 import inspect
 import json
@@ -46,7 +50,7 @@ DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
 _RELAY_ENTRIES = ("relay_probe", "relay_signal")
-_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check")      # 后两个给 labmon colab launch / keepalive（#675，colab_launch.py）
+_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check", "guard_status")      # 后两个给 labmon colab launch / keepalive（#675，colab_launch.py）
 
 _default_runner = CC.transport
 
@@ -172,6 +176,19 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
     return "\n".join(head) + "\n\n\n" + "\n\n".join(funcs[k] for k in sorted(funcs))
 
 
+def script_info(path):
+    data = Path(path).read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def guard_payload(payload, op_id):
+    data, sha = script_info(Path(__file__).with_name("colab_vm_guard.py"))
+    fields = ("instance_id", "host_id", "worker_home", "lease_id", "attempt_id", "lease_gen", "idle_release_s",
+              "ckpt_dir", "task_deadline_s", "require_drive_sync", "guard_version", "submitted_by", "project")
+    return dict({key: payload.get(key) for key in fields}, vm_launch_op_id=op_id, sha=sha,
+                encoded=base64.b64encode(zlib.compress(data, 9)).decode("ascii"))
+
+
 def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
     """一次 colab exec 的 stdin：在私有命名空间里加载 entry 用到的那部分 remote_source 并调 entry(args)，结果夹在标记之间打印。
 
@@ -274,34 +291,36 @@ def exec_source_with_env(
         for k, v in env.items():
             if k.endswith("_TOKEN") and v and (v in str(argv) or v in source):
                 raise ProbeError("启动参数含敏感信息，已拒绝发送")
-    try:
-        if remote_path and env:
-            upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
-            _upload_env(runner, [*upload, remote_path], env, timeout)
-        rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
-        if rc:
-            detail = err + "\n" + out
-            kind = CC.classify_error(detail, command="exec")
-            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
-        result = parse_marked_json(out + "\n" + err)
-        if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
-            raise ProbeError("远端返回含敏感信息，已丢弃")
-        if not result.get("error"):
-            remote_path = None
-        return result
-    except (OSError, subprocess.SubprocessError) as exc:
-        kind = CC.classify_error(str(exc), command="exec")
-        raise ProbeError("Colab " + CC.failure_summary(str(exc), kind), kind) from None
-    finally:
-        if remote_path:
-            # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
-            cleanup = f"import os\ntry: os.unlink({remote_path!r})\nexcept FileNotFoundError: pass"
-            try:
-                rc, _, _ = CC.colab(runner, argv, timeout, cleanup)
-            except (OSError, subprocess.SubprocessError):
-                rc = -1
+    deadline = deadline if deadline is not None else time.monotonic() + timeout + 5
+    with CC.session_guard(colab_config, server, deadline=deadline):
+        try:
+            if remote_path and env:
+                upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
+                _upload_env(runner, [*upload, remote_path], env, timeout)
+            rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
             if rc:
-                print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
+                detail = err + "\n" + out
+                kind = CC.classify_error(detail, command="exec")
+                raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
+            result = parse_marked_json(out + "\n" + err)
+            if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
+                raise ProbeError("远端返回含敏感信息，已丢弃")
+            if not result.get("error"):
+                remote_path = None
+            return result
+        except (OSError, subprocess.SubprocessError) as exc:
+            kind = CC.classify_error(str(exc), command="exec")
+            raise ProbeError("Colab " + CC.failure_summary(str(exc), kind), kind) from None
+        finally:
+            if remote_path:
+                # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
+                cleanup = f"import os\ntry: os.unlink({remote_path!r})\nexcept FileNotFoundError: pass"
+                try:
+                    rc, _, _ = CC.colab(runner, argv, timeout, cleanup)
+                except (OSError, subprocess.SubprocessError):
+                    rc = -1
+                if rc:
+                    print("[labmon] 无法确认远端临时凭据已删除，请核对会话并撤销相关令牌", file=sys.stderr)
 
 
 def exec_remote(
@@ -334,7 +353,7 @@ def exec_remote(
         colab_bin,
         _build,
         env=env,
-        entry=entry,
+        entry="" if args.get("claim") or args.get("limit") else entry,
         colab_config=colab_config,
         server=server,
         timeout=timeout,

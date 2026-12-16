@@ -5030,7 +5030,7 @@ def _uninstall_service(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, ephemeral_cls=EphemeralAgent) -> int:
     ap = argparse.ArgumentParser(
         prog="labmon_agent",
         description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）",
@@ -5090,7 +5090,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ap.error("缺少令牌：请传 --token / 设置 LABMON_TOKEN（或预颁发 --agent-token）")
         os.environ.pop("LABMON_AGENT_TOKEN", None)
         os.environ.pop("LABMON_TOKEN", None)
-        eph_agent = EphemeralAgent(
+        eph_agent = ephemeral_cls(
             urls=urls,
             project=args.project,
             host_id=args.host_id,
@@ -5122,19 +5122,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             grace_s=args.grace,
             worker_tick_s=args.worker_tick,
             tls_server_name=args.tls_server_name,
-            colab_pool=getattr(args, "colab_pool", None),
-            high_mem=True if getattr(args, "high_mem", False) else None,
-            idle_release_s=float(getattr(args, "idle_release_s", 0.0) or 0.0),
-            lease_id=getattr(args, "lease_id", None),
-            attempt_id=getattr(args, "attempt_id", None),
-            lease_gen=int(getattr(args, "lease_gen", 0) or 0),
-            work_dir=getattr(args, "work_dir", None),
-            out_dir=getattr(args, "out_dir", None),
-            lease_dir=getattr(args, "lease_dir", None),
-            require_drive_sync=bool(getattr(args, "require_drive_sync", False)),
-            task_deadline_s=float(getattr(args, "task_deadline_s", 0.0) or 0.0),
-            release_confirm_s=float(getattr(args, "release_confirm_s", DEFAULT_RELEASE_CONFIRM_S) or DEFAULT_RELEASE_CONFIRM_S),
-            is_cpu_only=True if getattr(args, "is_cpu_only", False) else None,
+            colab_pool=args.colab_pool,
+            high_mem=True if args.high_mem else None,
+            idle_release_s=float(args.idle_release_s or 0.0),
+            lease_id=args.lease_id,
+            attempt_id=args.attempt_id,
+            lease_gen=int(args.lease_gen or 0),
+            work_dir=args.work_dir,
+            out_dir=args.out_dir,
+            lease_dir=args.lease_dir,
+            require_drive_sync=bool(args.require_drive_sync),
+            task_deadline_s=float(args.task_deadline_s or 0.0),
+            release_confirm_s=float(args.release_confirm_s or DEFAULT_RELEASE_CONFIRM_S),
+            is_cpu_only=True if args.is_cpu_only else None,
         )
 
         def _on_eph_sig(_signum, _frame):
@@ -5148,7 +5148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return eph_agent.run_ephemeral()
 
     prev_log_file, prev_log_max = _LOG_FILE, _LOG_MAX_BYTES
-    if getattr(args, "log_file", None):
+    if args.log_file:
         _configure_log_file(args.log_file)
     try:
         tok = _resolve_token(args.token, args.token_file, args.host)
@@ -5180,11 +5180,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
         return agent.run_forever()
     except Exception as exc:
-        if getattr(args, "log_file", None):
+        if args.log_file:
             _log("运行异常退出：%s" % exc)
         raise
     finally:
-        if getattr(args, "log_file", None):
+        if args.log_file:
             _configure_log_file(prev_log_file, prev_log_max)
 
 

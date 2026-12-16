@@ -151,7 +151,7 @@ labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
 labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
 labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
-labmon/colab_pool/      池模型与成员、SQLite v5 原生队列、公平排位与现卡推演、并发自适应探测、CU 拆账与预算、抢卡和热卡租约、看板投影（模块索引见 docs/concepts.md 第 227–231 条）
+labmon/colab_pool/      池模型与成员、SQLite v5 原生队列、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、CU 拆账与预算、抢卡和热卡租约、看板投影（模块索引见 docs/concepts.md 第 227–232 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
@@ -167,7 +167,9 @@ labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业�
 labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、幂等操作退避重试、错误分类与系统代理
 labmon/colab_drive.py   本机 Google Drive 短寿命 OAuth 刷新、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
 labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
-labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、本地幂等重启对账、两阶段停卡、低频保活与 launchd/systemd 托管
+labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、轻量唤醒对账、两阶段停卡、低频保活、按需防休眠与 launchd/systemd 托管
+labmon/colab_host_guard.py  Colab 供给侧连接代次与可取消轮询、唤醒/网络恢复监督、按需 caffeinate 防休眠与半断网自主止损
+labmon/colab_vm_guard.py    独立纯标准库 Python 3.8+ Colab VM 结果优先死手看门狗（按 SHA-256 按需下发，不进 worker zipapp）：本机彻底离线时核验最终交付、限时抢救并经本地 `/unassign` 兜底止损
 labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：用 colab upload 传一次性环境文件，经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）

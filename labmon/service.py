@@ -632,6 +632,16 @@ def linger_hint() -> str | None:
     return f"这个账号没开 linger：没人登录时服务起不来。请维护者跑一次 sudo loginctl enable-linger {user}"
 
 
+def launchctl_bootstrap(domain, plist, *, run, delays=(.25, .5, 1, 2), retry_eio_only=True, sleep=None):
+    for delay in (0, *delays):
+        if delay:
+            (sleep or time.sleep)(delay)
+        result = run("bootstrap", domain, str(plist))
+        if not result.returncode or (retry_eio_only and result.returncode != 5 and "Input/output error" not in result.stderr):
+            return result
+    return result
+
+
 def _write_and_restart(st: dict) -> None:
     args = [sys.executable, "-u", "-m", "labmon", "serve", "--port", str(st["port"])]
     if st.get("interval"):
@@ -663,11 +673,9 @@ def _write_and_restart(st: dict) -> None:
     }))
     _launchctl("bootout", f"{_domain()}/{LABEL}")
     # bootout 返回时旧进程可能还没退完，紧接着 bootstrap 会报 “5: Input/output error”，服务就停在未加载：稍等重试
-    for i in range(10):
-        r = _launchctl("bootstrap", _domain(), str(PLIST))
-        if r.returncode == 0:
-            return
-        time.sleep(1 + i)
+    r = launchctl_bootstrap(_domain(), PLIST, run=_launchctl, delays=range(1, 10), retry_eio_only=False)
+    if not r.returncode:
+        return
     raise SystemExit(f"[labmon] launchctl bootstrap 失败：{r.stderr.strip()}（服务未加载，"  # pyright: ignore[reportUnboundVariable]  上面固定重试十次
                      f"可手动 launchctl bootstrap {_domain()} {PLIST}）")
 

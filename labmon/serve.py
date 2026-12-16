@@ -5289,6 +5289,14 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
     srv.sync()
     projects = list(srv.projects.values())
     srv.overview.start("overview")
+    def supervise_supply() -> None:
+        while not srv.shutdown_ev.wait(5):
+            try:
+                CLP.colab_provider_health_tick()
+            except Exception as exc:
+                log(f"Colab 供给端巡检失败：{type(exc).__name__}")
+
+    threading.Thread(target=supervise_supply, name="colab-supply", daemon=True).start()
     threading.Thread(target=srv.fleet.loop, name="fleet", daemon=True).start()
     if HC.enabled():                                  # 看板服务跑在 WSL 里：体检所在的 Windows 机（#166），计划维护期间不推（maint，#165）
         threading.Thread(target=HC.loop, name="hostcheck", daemon=True).start()

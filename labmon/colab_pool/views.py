@@ -21,6 +21,7 @@ from .billing import (
     _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
+from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
     ColabPoolError, GRAB_DEFAULT_SETTINGS, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
@@ -1133,6 +1134,7 @@ def _pool_warm_cards_preview(
     idle_release_s: int | None = None,
     ep_by_hid: Mapping[str, Mapping[str, Any]] | None = None,
     obs_rates_by_accel: Mapping[str, float] | None = None,
+    is_owner_view: bool = False,
 ) -> list[dict[str, Any]]:
     """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts/账本补全单价与保护余量）。"""
     cur_now = util.now() if now is None else float(now)
@@ -1221,6 +1223,8 @@ def _pool_warm_cards_preview(
             "host_id": hid,
             "instance_id": iid,
             "session_name": c.get("session_name"),
+            **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "guard_reason", "rescue_until",
+                                      "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
@@ -1878,7 +1882,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             grab = _norm_colab_grab(raw_ps.get("grab"))
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
-                hsum = pool_host_summary(pid, pstate=raw_ps, t=now)
+                hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
             waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid)
             warm_cards = _pool_warm_cards_preview(
                 conn, pid, grab,
@@ -1887,7 +1891,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 default_max_cu=p.get("default_max_cu"),
                 idle_release_s=p.get("idle_release_s"),
                 ep_by_hid=ep_by_hid,
-                obs_rates_by_accel=obs_rates_by_accel,
+                obs_rates_by_accel=obs_rates_by_accel, is_owner_view=is_own,
             )
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
@@ -1980,7 +1984,8 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "sync_stale": sync_stale,
                 "expire_at": raw_expire_at if is_own else None,
                 "effective_expire_at": eff_expire_at,
-                "provider_online": hsum["provider_online"],
+                **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
+                **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own else {}),
                 "provider_info": hsum["provider_info"],
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
@@ -2058,16 +2063,25 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "instance_id": s.get("instance_id"),
         }
         for s in sessions
-        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
+        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
     ]
     active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
-    provider_view = dict(pstat)
-    if not is_own:
-        provider_view.pop("token", None)
-        provider_view.pop("configured", None)
+    summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
+    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available"]
+    if is_own:
+        keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous",
+                     "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen"))
+    else:
+        for card in grab["warm_cards"].values():
+            for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version"):
+                card.pop(key, None)
+    provider_view = {k: pstat.get(k) for k in keys}
+    if is_own:
+        provider_view["sessions"] = [{k: s.get(k) for k in ("name", "status", "accel", "high_mem", "managed", "adopted")} for s in sessions]
     return {
+        **summary,
         "ok": True,
         "pool_id": pid,
         "is_owner": is_own,

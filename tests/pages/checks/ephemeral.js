@@ -2496,4 +2496,127 @@ module.exports = function register(ctx) {
     ok(admCall && admCall[1]?.member_weights?.bob === 1.5 && admCall[1]?.concurrency_mode === undefined && admCall[1]?.max_concurrent === undefined,
       "非池主管理员保存权重绝不得提交 concurrency_mode 或 max_concurrent：" + JSON.stringify(admCall));
   });
+
+  ta("overview", "#1214 Colab 供给健康四层鲁棒：6 级显示优先级、离线自动冻结无解冻按钮、结果抢救倒计时、result_held、guard_version 与普通成员隐私边界", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_guard.json")));
+    const now = snap.generated;
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      if (u.startsWith("api/")) calls.push([u, body]);
+      if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      if (u === "api/colab/pools/colab:rescue/host") return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:rescue"])};
+      if (u === "api/colab/pools/colab:memberoff/host") return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:memberoff"])};
+      if (u === "api/colab/pools/colab:offrisk/cards/release") {
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:offrisk", session_name: "labmon-pool-boss-02", already_releasing: false, result_held: true})};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const bossMe = {...ADMIN_ME, name: "boss", own: ["proj-a", "proj-b"], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. colabSupplyMeta 6 级优先级顺序严格校验
+    const meta = p => run(C, `colabSupplyMeta(${JSON.stringify(p)}, ${now})`);
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: true, lease_frozen: true, supply_alert: "rescuing", managed_unconfirmed: 2, rescue_count: 1, rescue_until: now + 900}).kind === "rescuing",
+      "结果抢救必须高于释放未确认/离线/切主冻结");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: true, lease_frozen: true, supply_alert: "release_unconfirmed", managed_unconfirmed: 1}).kind === "release_unconfirmed",
+      "释放未确认必须高于供给端离线与切主冻结");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: true, lease_frozen: true, supply_alert: "offline", managed_unconfirmed: 2}).kind === "offline_risk",
+      "供给端离线且有托管卡必须高于切主冻结");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: true, lease_frozen: true, supply_alert: "offline", managed_unconfirmed: 0}).kind === "lease_frozen",
+      "无托管卡时切主冻结优先于离线无卡提示");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: false, provider_status: "reconciling", supply_alert: "reconciling"}).kind === "reconciling",
+      "恢复核对中应识别为 reconciling");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: false, provider_status: "stale", provider_info: {configured: true, last_seen: now - 150}}).kind === "stale",
+      "已配置供给端超时应识别为短时异常 stale");
+    ok(meta({is_owner: true, provider_online: false, provider_frozen: false, provider_status: "stale", provider_info: {configured: false, last_seen: null}}).kind === "unconfigured",
+      "从未配置供给端的新池不得误判为短时异常");
+    const mOldProv = meta({is_owner: true, provider_online: true, provider_status: "online", provider_info: {online: true, reconciled: true, guard_version: 0}});
+    ok(mOldProv.kind === "ok" && mOldProv.upgradeHint.includes("版本较旧"), "旧版供给端 guard_version=0 应提示升级：" + JSON.stringify(mOldProv));
+
+    // 2. 合成快照整页渲染：结果抢救、离线有卡告警、恢复核对中、普通成员只见暂停不泄池主敏感字段
+    const hPage = page(C, "#/colab");
+    clean(hPage, "#1214 overview_colab_guard #/colab");
+    has(hPage, 'data-colab-supply="colab:rescue" data-supply-kind="rescuing"', "结果抢救池应渲染高优抢救横幅");
+    has(hPage, "实验结果尚未同步");
+    has(hPage, 'data-cgrab-lbl="剩余抢救"', "结果抢救横幅与热卡应接入统一倒计时");
+    has(hPage, "Drive 短期授权已过期");
+    has(hPage, 'data-colab-supply="colab:offrisk" data-supply-kind="offline_risk"', "离线有卡池应渲染计费风险横幅");
+    has(hPage, "仍有 2 张托管卡可能计费，已暂停新派单");
+    has(hPage, 'data-colab-supply="colab:reconcile" data-supply-kind="reconciling"', "恢复核对池应渲染正在核对会话横幅");
+    has(hPage, "供给端已重新连接，正在核对会话");
+    has(hPage, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"', "普通成员视角离线池应渲染温和离线提示");
+    has(hPage, "新任务暂停派发，当前排队记录已保留");
+    // 自动恢复型 provider_frozen 严禁展示人工解冻按钮，且禁用立即试抢和收编
+    ok(!hPage.includes('data-cp-act="grab-unfreeze"'), "自动恢复型供给冻结绝不可展示人工解冻按钮");
+    const offCardHtml = hPage.slice(hPage.indexOf('data-colab-pool="colab:offrisk"'), hPage.indexOf('data-colab-pool="colab:reconcile"'));
+    const tryBtnOff = offCardHtml.match(/<button[^>]*data-cp-act="grab-try"[^>]*>/);
+    ok(!!tryBtnOff && tryBtnOff[0].includes(" disabled") && tryBtnOff[0].includes("自动冻结"), "供给端冻结时主卡立即试抢必须禁用：" + (tryBtnOff ? tryBtnOff[0] : "缺失"));
+    const adoptBtnOff = offCardHtml.match(/<button[^>]*data-cp-act="adopt"[^>]*>/);
+    ok(!!adoptBtnOff && adoptBtnOff[0].includes(" disabled"), "供给端冻结时收编按钮必须禁用");
+    // 普通成员区块严禁泄露任何池主敏感风险文案
+    const memCardHtml = hPage.slice(hPage.indexOf('data-colab-pool="colab:memberoff"'));
+    ok(!memCardHtml.includes("可能计费") && !memCardHtml.includes("结果抢救") && !memCardHtml.includes("离线保护已启用") && !memCardHtml.includes("旧实例无离线兜底"),
+      "普通成员卡片严禁泄露池主计费风险、抢救详情或看门狗版本");
+
+    // 3. guard_version 严格门禁：未知/null/缺失绝不虚报「离线保护已启用」
+    const rescueCardHtml = hPage.slice(hPage.indexOf('data-colab-pool="colab:rescue"'), hPage.indexOf('data-colab-pool="colab:offrisk"'));
+    const protCount = (rescueCardHtml.match(/离线保护已启用/g) || []).length;
+    ok(protCount === 1, `仅 guard_version>=1 的 1 张实例可显示离线保护已启用，实得 ${protCount}`);
+    has(rescueCardHtml, "旧实例无离线兜底", "显式 guard_version=null 的旧实例应提示无离线兜底而非已保护");
+
+    // 4. colabNavAlerts：池主每池每个有效供给故障只计一次，切主冻结不与 grab_attention.frozen 重复，普通成员不加红点
+    const navCnt = run(C, `(() => {
+      const orig = D.colab_pools;
+      try {
+        D.colab_pools = [
+          {pool_id: "colab:p1", owner: "boss", label: "P1", members: ["boss"], shared: false, is_owner: true, provider_online: false, provider_frozen: true, supply_alert: "rescuing", managed_unconfirmed: 2, rescue_count: 2, rescue_until: ${now + 600}, grab_attention: null},
+          {pool_id: "colab:p2", owner: "boss", label: "P2", members: ["boss"], shared: false, is_owner: true, provider_online: true, provider_frozen: false, lease_frozen: true, grab_attention: {frozen: true, count: 1, paused_only: false}},
+          {pool_id: "colab:p3", owner: "carol", label: "P3", members: ["carol", "boss"], shared: true, is_owner: false, provider_online: false, provider_frozen: true, supply_alert: "offline", managed_unconfirmed: 3, grab_attention: null},
+        ];
+        return colabNavAlerts();
+      } finally { D.colab_pools = orig; }
+    })()`);
+    ok(navCnt === 2, `P1 供给抢救计 1 次 + P2 切主冻结不重复计 1 次 + P3 普通成员 0 次 = 2，实际 ${navCnt}`);
+
+    // 5. colabGrabNextInfo / colabGrabDrawer / 抢救倒计时归零文案 / 双重冻结
+    const rProvFrozen = run(C, `colabGrabNextInfo({targets: [{accel: "A100"}], next_check_at: ${now + 120}, tasks: [{id: "t1", status: "waiting"}]}, ${now}, {provider_online: false, provider_frozen: true, provider_status: "offline"})`);
+    ok(rProvFrozen?.kind === "provider_frozen" && rProvFrozen?.targetAt === null, "供给冻结时不得显示虚假倒计时：" + JSON.stringify(rProvFrozen));
+    const rDualFrozen = run(C, `colabGrabNextInfo({lease_frozen: true, targets: [{accel: "A100"}], tasks: [{id: "t1", status: "waiting"}]}, ${now}, {provider_online: false, provider_frozen: true, lease_frozen: true})`);
+    ok(rDualFrozen?.kind === "frozen" && rDualFrozen?.text.includes("供给端离线"), "双重冻结应同时说明切主与供给离线：" + JSON.stringify(rDualFrozen));
+    ok(run(C, `colabGrabCountdownText("剩余抢救", ${now - 1}, ${now})`) === "抢救窗已到期，等待最终确认", "抢救倒计时归零文案应清晰");
+
+    // 打开抢卡抽屉：显示结果抢救横幅、禁用立即试抢且无人工解冻按钮；普通成员抽屉绝不补齐池主风险字段
+    run(C, 'nav("#/colab/grab/colab%3Arescue")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDrwRescue = el(C, "drwp").innerHTML;
+    clean(hDrwRescue, "#1214 抢卡抽屉结果抢救");
+    has(hDrwRescue, 'data-colab-supply="colab:rescue" data-supply-kind="rescuing"');
+    ok(!hDrwRescue.includes('data-cgrab="unfreeze"'), "非切主冻结的抢卡抽屉不得展示人工解冻按钮");
+    const drwTry = hDrwRescue.match(/<button[^>]*data-cgrab="try_now"[^>]*>/);
+    ok(!!drwTry && drwTry[0].includes(" disabled"), "抢卡抽屉供给冻结时立即试抢必须禁用");
+
+    run(C, 'nav("#/colab/grab/colab%3Amemberoff")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDrwMem = el(C, "drwp").innerHTML;
+    clean(hDrwMem, "#1214 普通成员抢卡抽屉");
+    has(hDrwMem, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"');
+    ok(!hDrwMem.includes("可能计费") && !hDrwMem.includes("结果抢救"), "普通成员抢卡抽屉不得泄露池主风险字段");
+
+    // 6. colabWarmReleaseSpec 与 result_held：结果未确认时提前预警，返回 result_held=true 绝不报已停止
+    const specRisk = run(C, 'colabWarmReleaseSpec({pool_id: "colab:offrisk", is_owner: true}, {state: "warm_idle", session_name: "labmon-pool-boss-02", result_state: "pending"}, "colab-l4-idle", "L4")');
+    ok(specRisk && specRisk.menuItem.sub.includes("结果未确认") && specRisk.subPop.body().includes("结果抢救"),
+      "存在未确认结果时 colabWarmReleaseSpec 必须提示将转入抢救：" + JSON.stringify(specRisk));
+    run(C, 'popToggle("colab", JSON.stringify(["release-warm", "colab:offrisk", "labmon-pool-boss-02"]), {route: location.hash});');
+    await run(C, 'colabPoolAct("release-warm", {cpid: "colab:offrisk", sname: "labmon-pool-boss-02", hid: "colab-l4-idle", cpYes: "1"})');
+    ok(run(C, "CMSG").includes("转入结果抢救保护，暂未停止实例"), "后端返回 result_held=true 时必须明确提示暂未停止实例：" + run(C, "CMSG"));
+
+    // 7. 权限变化防缓存串用：从池主降级为成员时 colabPruneAccess 清理旧抢卡抽屉缓存
+    run(C, 'nav("#/colab/grab/colab%3Arescue")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(run(C, 'Boolean(CGRAB && CGRAB.data && CGRAB.data.is_owner === true)'), "池主打开抢卡抽屉应有 is_owner=true 缓存");
+    run(C, 'D.colab_pools[0].is_owner = false; colabPruneAccess();');
+    ok(run(C, "CGRAB === null"), "权限角色变化后 colabPruneAccess 必须立即清空旧 CGRAB 缓存防敏感字段串用");
+  });
 };

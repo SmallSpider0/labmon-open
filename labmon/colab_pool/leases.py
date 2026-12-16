@@ -28,11 +28,13 @@ from .model import (
     _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _pool_requires_drive_sync_in_conn, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
-    colab_pool_owner, is_colab_pool_id, lease_work_dir,
+    colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
 from .queue import capture_attempt_tail
-from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_lease_frozen
+from .guard import reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .model import _notify_colab_grab
+from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
 
 def _superseded_grabs(
@@ -181,12 +183,17 @@ def _enqueue_worker_launch_in_tx(
     is_cpu_job = int((job.get("hints") or {}).get("ngpu", 1) or 0) == 0 or str(card.get("accel") or "CPU").strip().upper() == "CPU"
     # 冷启同样携带 lease_dir 与 require_drive_sync，与热复用共用统一目录与同步契约
     req_drive = _pool_requires_drive_sync_in_conn(conn, launch.pid)
+    card["require_drive_sync"] = req_drive
+    card["result_state"] = "unknown"
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
     _queue_outbox_in_tx(
         grab,
         "launch_worker",
         {
             "pool_id": launch.pid,
+            "guard_version": 1,
+            "origin_op_id": card.get("origin_op_id"),
+            "endpoint": card.get("endpoint"),
             "session_name": launch.sname,
             "host_id": launch.hid,
             "instance_id": launch.iid,
@@ -239,6 +246,8 @@ def _reserve_warm_card_launch_in_tx(
     from .. import agent as AG
     sname = str(card["session_name"])
     hid = str(card.get("host_id") or _new_host_id_for_session(sname))
+    if not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) != "allow":
+        return {"bound": False, "reason": "未确认归属或结果尚未交付"}
     # 每次热卡启动/复用任务无条件分配全新唯一 instance_id，彻底隔离前任 Agent 令牌、旧 sync 与旧保活回执
     iid = f"inst-{secrets.token_hex(6)}"
     aid = f"att-{uuid.uuid4().hex[:12]}"
@@ -249,7 +258,9 @@ def _reserve_warm_card_launch_in_tx(
     if qchk is None:
         return {"bound": False}
     replaced_tasks = _superseded_grabs(grab, exclude_task_ids, jid)
-    prov_st = AG.provider_status(pid)
+    prov_st = AG.provider_status(pid, t=now)
+    if grab.get("lease_frozen") or not (prov_st["online"] and prov_st["reconciled"]):
+        return {"bound": False, "reason": "供给端未完成对账"}
     prov_inflight = frozenset(str(x) for x in (prov_st.get("inflight_ops") or []) if x)
     # 仅允许对明确未投递、不在 inflight_ops 且可原子撤销的旧抢卡释放原占槽；已投递/在途抢卡必须继续计入并发容量
     unpolled_replaceable: set[str] = set()
@@ -1077,15 +1088,10 @@ def _reconcile_blocked_reset(report: _LeaseReport, stage: str, reset_err: str, d
     notify_msg = None
     changed = False
     if stage == "sync_failed":
-        # 无论是否已在 draining_release，同步失败一律独立持久化、保留目录、刷新截止并发告警
-        report.card["state"] = "draining_release"
-        report.card["sync_failed"] = True
-        report.card["reset_error"] = reset_err or "断点或产物同步失败"
-        report.card["release_reason"] = f"同步失败保留本地目录待核查（{reset_err or 'sync_failed'}）"
-        report.card["release_deadline"] = round(max(float(report.card.get("release_deadline") or 0.0), report.now + 120.0), 3)
-        report.card["agent_drained"] = False
-        changed = True
-        notify_msg = (report.owner, f"Colab 池 {report.pid} 热卡 {report.sname} 断点/产物同步失败（{reset_err or 'sync_failed'}），已阻断复用并保留本地目录等待核查")
+        notice = rescue_notice(report.card)
+        if notice:
+            notify_msg = (report.owner, notice)
+            changed = True
         report.out["sync_failed_held"] = True
     elif report.card.get("state") != "releasing":
         report.card["agent_drained"] = bool(drained)
@@ -1188,7 +1194,9 @@ def _reconcile_pool_lease_sync(
             return out
         sname, card = matched_entry
         report = _LeaseReport(pid, owner, sname, card, grab, now, out, events)
-        changed = False
+        if card.get("state") == "releasing":
+            return out
+        changed = reconcile_guard_report_in_tx(card, pl, now=now)
 
         _sync_attempt_paths_in_tx(conn, pl_aid, pl_wd, pl_jn)
         # 推进持久化停止阶段（仅对存在停止意图的 attempt 推进）
@@ -1220,6 +1228,9 @@ def _reconcile_pool_lease_sync(
         elif ws in ("start_failed", "start_uncertain") and card.get("state") in ("start_pending", "busy", "reconcile_hold"):
             need_flush, notify_msg = _reconcile_start_failure_in_tx(conn, report, ws, start_safe, pl_aid, reset_err)
             changed = True
+        elif card.get("sync_failed") and card.get("state") != "releasing":
+            blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, "sync_failed", reset_err, drained)
+            changed |= blocked
         elif ws == "reset_blocked":
             blocked, need_flush, notify_msg = _reconcile_blocked_reset(report, stage, reset_err, drained)
             changed = changed or blocked
@@ -1242,11 +1253,15 @@ def _reconcile_pool_lease_sync(
                 changed = True
                 need_flush = True
                 out["drained_releasing"] = True
-        elif ws == "warm_idle" and stage == "cleaned" and (
-            card.get("state") in ("busy", "resetting")
+        elif ws == "warm_idle" and stage == "cleaned" and result_release_decision(card, now=now) == "allow" and (
+            card.get("state") in ("busy", "resetting", "draining_release")
             or (card.get("state") == "reconcile_hold" and card.get("hold_from") == "reset_timeout")
         ):
-            _finish_cleaned_lease_in_tx(conn, report, pl_aid)
+            if card.get("reset_release") or card.get("release_reason"):
+                _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="收尾完成，执行已申请的释放", events=events)
+                need_flush = True
+            else:
+                _finish_cleaned_lease_in_tx(conn, report, pl_aid)
             changed = True
 
         if changed:
@@ -1258,13 +1273,7 @@ def _reconcile_pool_lease_sync(
     if events:
         log_events(events, now)
     if notify_msg:
-        try:
-            # 保留可选通知模块存在时的告警路径。
-            from importlib import import_module
-            NF = import_module("..notify", __package__)
-            NF.send(notify_msg[0], "Colab 池热卡异常告警", notify_msg[1], cat="host_health", host=pid)
-        except Exception:  # noqa: BLE001
-            pass
+        _notify_colab_grab(*notify_msg)
     if need_flush:
         flush_pool_side_effects(pid, t=now)
     return out
@@ -1318,6 +1327,10 @@ def _reserve_online_warm_card_reuse_in_tx(
     """在单事务内为已在线的 warm_idle 热卡原子预约下一单串行租约（复用同一物理 VM 与 instance_id，#1171 / P0-01 / P0-04）。"""
     if grab.get("lease_frozen"):
         return {"bound": False, "reason": "整池处于切主冻结态"}
+    if not is_pool_owned_session(card.get("session_name"), grab, pool_id=pid):
+        return {"bound": False, "reason": "热卡归属尚未确认"}
+    if supply_blocked(pid, now) or result_release_decision(card, now=now) != "allow" or card.get("guard_state") in ("releasing", "fallback"):
+        return {"bound": False, "reason": "供给端或结果尚未完成核对"}
     if card.get("state") != "warm_idle":
         return {"bound": False, "reason": f"热卡当前状态为 {card.get('state')}"}
     hid = str(card.get("host_id") or "").strip()
@@ -1362,6 +1375,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         return {"bound": False, "reason": "任务状态并发变更"}
 
     accel, hm, lease_gen, req_drive, meta_s = _reuse_attempt_meta_in_tx(conn, pid, card, ep_host, aid, sched_job, eff_tm, max_cu_v, res_cu)
+    card.update(require_drive_sync=req_drive, result_state="unknown")
     attempt = _Attempt(pid, aid, jid, proj, sched_job["jobs_name"], jname, hid, iid, sub)
     lid = _bind_active_attempt_in_tx(conn, attempt, now, meta_s, reuse_lid, lid)
 
@@ -1436,7 +1450,7 @@ def _verify_start_dispatch_preconditions(
     """初次派发与每次 start_pending 重派前的统一终检（P1-C）：主租约、切主冻结、当前成员、项目归档与四元组预约仍有效。"""
     if not LS.primary():
         return False, "standby"
-    if is_pool_lease_frozen(pid, t=now):
+    if is_pool_dispatch_frozen(pid, t=now):
         return False, "frozen"
     with DB.colab_read_conn() as rconn:
         if rconn is None:
@@ -1452,6 +1466,7 @@ def _verify_start_dispatch_preconditions(
             if (
                 isinstance(c, Mapping)
                 and c.get("state") == "start_pending"
+                and is_pool_owned_session(c.get("session_name"), grab, pool_id=pid)
                 and _card_matches_pool_lease_identity(c, hid=hid, iid=iid, pl_aid=aid, pl_lid=lid, pl_gen=lease_gen)
             ):
                 card_ok = True
@@ -1704,14 +1719,7 @@ def dispatch_pool_lease_start(
                 None,
             )
             if card is None:
-                # 兼容尚未写入 warm_cards 的独立测试热卡
-                card = {
-                    "session_name": hid, "host_id": hid,
-                    "instance_id": str(ep_host.get("instance_id") or f"inst-{hid}") if ep_host else f"inst-{hid}",
-                    "accel": str(ep_host.get("accel") or "CPU") if ep_host else "CPU",
-                    "high_mem": False, "state": "warm_idle", "lease_gen": 0,
-                }
-                grab.setdefault("warm_cards", {})[hid] = card
+                raise ColabPoolError(409, "未登记本池热卡")
             elif card.get("state") != "warm_idle":
                 raise ColabPoolError(409, f"热卡 {hid} 当前处于 {card.get('state')}，禁止派发新租约")
             jrow = conn.execute(
@@ -1754,6 +1762,7 @@ def dispatch_pool_lease_reset(
     who: str = "system",
     t: float | None = None,
     dispatch_fn: Callable[..., dict[str, Any]] | None = None,
+    instance_id: str | None = None,
 ) -> dict[str, Any]:
     """向在线 Colab 池热卡派发 pool_lease_reset（停进程组、显存归零核查、清理租约目录、转 warm_idle 或释放，#1171）。"""
     LS.need("重置 Colab 池热卡")
@@ -1762,8 +1771,18 @@ def dispatch_pool_lease_reset(
     if not hid:
         raise ColabPoolError(400, "缺少目标热卡 host_id")
     eff_gen = int(gen) if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else 1
+    with DB.colab_read_conn() as conn:
+        row = _provider_row(conn, pid) if conn else None
+    grab = _norm_colab_grab(_json_loads_dict(row[0]).get("grab")) if row else {}
+    card = next((c for name, c in grab.get("warm_cards", {}).items()
+                 if c.get("host_id") == hid and is_pool_owned_session(name, grab, pool_id=pid)), None)
+    if (not card or card.get("state") not in ("resetting", "draining_release") or card.get("sync_failed")
+            or not _card_matches_pool_lease_identity(card, hid=hid, iid=instance_id or card.get("instance_id"),
+                                                     pl_aid=attempt_id, pl_lid=lease_id, pl_gen=eff_gen)):
+        raise ColabPoolError(409, "本代租约已变化或正在抢救，取消重派重置")
     payload = {
         "pool_id": pid,
+        "instance_id": card["instance_id"],
         "lease_id": str(lease_id or ""),
         "attempt_id": str(attempt_id or ""),
         "gen": eff_gen,
@@ -1773,8 +1792,8 @@ def dispatch_pool_lease_reset(
     }
     if dispatch_fn is not None:
         return dict(dispatch_fn(hid, "pool_lease_reset", payload))
-    ep_host = _online_pool_agent_host(hid, t=t)
+    ep_host = _online_pool_agent_host(hid, card["instance_id"], t=t)
     if ep_host is None:
         raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法派发 pool_lease_reset")
     from .. import link as LK
-    return dict(LK.link_for(ep_host).op("pool_lease_reset", payload))
+    return dict(LK.link_for(ep_host).op("pool_lease_reset", payload, timeout=15.0))

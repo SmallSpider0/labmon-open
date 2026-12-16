@@ -2807,7 +2807,16 @@ def overview_colab():
             ],
             "next_lot": {"cu": 68.5, "exp": NOW + 18 * 86400, "exp_date": "2027-01-03", "pre": False, "sub": True, "grant_date": "2026-10-05"},
             "provider_online": True,
-            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True},
+            "provider_status": "online",
+            "provider_frozen": False,
+            "lease_frozen": False,
+            "managed_unconfirmed": 2,
+            "guarded_count": 2,
+            "rescue_count": 0,
+            "rescue_until": None,
+            "rescue_hard_until": None,
+            "supply_alert": None,
+            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True, "guard_version": 1, "sessions_complete": True},
             "warm_cards_count": 1,
             "warm_cards": [
                 {
@@ -2816,6 +2825,7 @@ def overview_colab():
                     "project": "proj-a", "jobs_name": "colab.txt", "job_name": "exp_hot_4", "submitted_by": "amy",
                     "attempt_id": "att-4", "kill_stage": None, "started_at": NOW - 5400,
                     "cu_rate": 11.77, "timeout_min": 360.0, "max_cu": 30.0, "est_cu": 17.65, "elapsed_s": 5400,
+                    "guard_version": 1, "guard_state": "active", "result_state": "pending",
                 },
                 {
                     "host_id": "colab-l4-idle", "instance_id": "inst-l4-idle", "session_name": "labmon-pool-boss-02",
@@ -2823,6 +2833,7 @@ def overview_colab():
                     "project": None, "jobs_name": None, "job_name": None, "submitted_by": None,
                     "attempt_id": None, "kill_stage": None, "started_at": NOW - 2400,
                     "idle_since": NOW - 120, "idle_release_s": 300, "cu_rate": 4.82,
+                    "guard_version": 1, "guard_state": "idle", "result_state": "confirmed",
                 },
             ],
             "adoptable_sessions_count": 1,
@@ -3116,13 +3127,145 @@ def overview_colab():
     return d
 
 
+def overview_colab_guard():
+    """#1214 Colab 供给健康、离线冻结、结果抢救、恢复核对与成员视图边界合成预览快照。"""
+    d = overview_colab()
+    base_boss = copy.deepcopy(d["colab_pools"][0])
+    base_carol = copy.deepcopy(d["colab_pools"][2])
+
+    p_rescue = copy.deepcopy(base_boss)
+    p_rescue.update({
+        "pool_id": "colab:rescue",
+        "owner": "boss",
+        "label": "结果抢救演示池",
+        "provider_online": False,
+        "provider_status": "offline",
+        "provider_frozen": True,
+        "lease_frozen": False,
+        "managed_unconfirmed": 2,
+        "guarded_count": 1,
+        "rescue_count": 1,
+        "rescue_until": NOW + 1080,
+        "rescue_hard_until": NOW + 1380,
+        "supply_alert": "rescuing",
+        "provider_info": {"online": False, "reconciled": False, "last_seen": NOW - 240, "configured": True, "guard_version": 1, "sessions_complete": True},
+        "grab_attention": None,
+        "warm_cards_count": 0,
+        "warm_cards": [
+            {
+                "host_id": "colab-rescue-01", "instance_id": "inst-rescue-01", "session_name": "labmon-pool-boss-r1",
+                "accel": "A100", "high_mem": True, "state": "draining_release", "reuse_count": 2,
+                "project": "proj-a", "jobs_name": "colab.txt", "job_name": "exp_sync_fail", "submitted_by": "boss",
+                "attempt_id": "att-r1", "kill_stage": None, "started_at": NOW - 3600, "cu_rate": 11.77,
+                "guard_version": 1, "guard_state": "rescuing", "result_state": "failed",
+                "guard_reason": "drive_auth_expired", "rescue_started_at": NOW - 420,
+                "rescue_until": NOW + 1080, "rescue_hard_until": NOW + 1380,
+            },
+            {
+                "host_id": "colab-legacy-02", "instance_id": "inst-legacy-02", "session_name": "labmon-pool-boss-r2",
+                "accel": "T4", "high_mem": False, "state": "busy", "reuse_count": 1,
+                "project": "proj-a", "jobs_name": "colab.txt", "job_name": "exp_old_vm", "submitted_by": "amy",
+                "attempt_id": "att-r2", "kill_stage": None, "started_at": NOW - 1800, "cu_rate": 1.96,
+                "guard_version": None, "guard_state": None, "result_state": "unknown",
+            },
+        ],
+    })
+
+    p_offline = copy.deepcopy(base_boss)
+    p_offline.update({
+        "pool_id": "colab:offrisk",
+        "owner": "boss",
+        "label": "供给离线有卡告警池",
+        "provider_online": False,
+        "provider_status": "offline",
+        "provider_frozen": True,
+        "lease_frozen": False,
+        "managed_unconfirmed": 2,
+        "guarded_count": 2,
+        "rescue_count": 0,
+        "rescue_until": None,
+        "rescue_hard_until": None,
+        "supply_alert": "offline",
+        "provider_info": {"online": False, "reconciled": False, "last_seen": NOW - 320, "configured": True, "guard_version": 1, "sessions_complete": True},
+        "grab_attention": None,
+    })
+
+    p_reconcile = copy.deepcopy(base_boss)
+    p_reconcile.update({
+        "pool_id": "colab:reconcile",
+        "owner": "boss",
+        "label": "恢复核对中演示池",
+        "provider_online": False,
+        "provider_status": "reconciling",
+        "provider_frozen": False,
+        "lease_frozen": False,
+        "managed_unconfirmed": 0,
+        "guarded_count": 0,
+        "rescue_count": 0,
+        "rescue_until": None,
+        "rescue_hard_until": None,
+        "supply_alert": "reconciling",
+        "provider_info": {"online": True, "reconciled": False, "last_seen": NOW - 5, "configured": True, "guard_version": 1, "sessions_complete": False},
+        "warm_cards": [],
+        "warm_cards_count": 0,
+        "grab_attention": None,
+        "grab_progress": {"active": False, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None}, "targets": [], "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0, "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0},
+    })
+
+    p_member_off = copy.deepcopy(base_carol)
+    p_member_off.update({
+        "pool_id": "colab:memberoff",
+        "owner": "carol",
+        "label": "成员视角离线共享池",
+        "is_owner": False,
+        "provider_online": False,
+        "provider_status": "offline",
+        "provider_frozen": True,
+        "lease_frozen": False,
+        "provider_info": {"online": False, "reconciled": False, "last_seen": NOW - 300, "guard_version": 1, "sessions_complete": True},
+    })
+    for owner_key in ("managed_unconfirmed", "guarded_count", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert"):
+        p_member_off.pop(owner_key, None)
+
+    d["colab_pools"] = [p_rescue, p_offline, p_reconcile, p_member_off]
+    d["_colab_series"] = {
+        p["pool_id"]: {rk: colab_pool_series(p["pool_id"], rk, members=tuple(p["members"]), now=NOW) for rk in ("24h", "7d", "30d")}
+        for p in d["colab_pools"]
+    }
+    d["_colab_host"] = {
+        "colab:rescue": {
+            "ok": True, "pool_id": "colab:rescue", "is_owner": True,
+            "provider_online": False, "provider_status": "offline", "provider_frozen": True, "lease_frozen": False,
+            "managed_unconfirmed": 2, "guarded_count": 1, "rescue_count": 1,
+            "rescue_until": NOW + 1080, "rescue_hard_until": NOW + 1380, "supply_alert": "rescuing",
+            "provider": {"online": False, "reconciled": False, "configured": True, "last_seen": NOW - 240, "guard_version": 1, "sessions_complete": True},
+            "targets": [{"accel": "A100", "high_mem": True}],
+            "grab": {
+                "lease_frozen": False,
+                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None},
+                "next_check_at": None,
+                "tasks": [{"id": "cg-r-1", "status": "waiting", "job_name": "next_job", "accel": "A100", "try_count": 1}],
+                "history": [],
+            },
+        },
+        "colab:memberoff": {
+            "ok": True, "pool_id": "colab:memberoff", "is_owner": False,
+            "provider_online": False, "provider_status": "offline", "provider_frozen": True, "lease_frozen": False,
+            "provider": {"online": False, "reconciled": False, "last_seen": NOW - 300, "guard_version": 1, "sessions_complete": True},
+            "targets": [{"accel": "L4", "high_mem": False}],
+            "grab": {"lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None}, "next_check_at": None, "tasks": [], "history": []},
+        },
+    }
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
-         "overview_colab": overview_colab,
+         "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,

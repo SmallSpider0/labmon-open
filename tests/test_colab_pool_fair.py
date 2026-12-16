@@ -9,7 +9,7 @@ from labmon import store as DB
 from labmon import util
 from labmon.worker.common import WAIT_CAP_S
 from tests.sizes import MediumTest
-from tests.test_colab_host import _ident, _poll_and_sync_online, _seed_pool_env
+from tests.test_colab_host import _sample, _ident, _poll_and_sync_online, _seed_pool_env
 from tests.test_colab_warm_reuse import _register_online_pool_card
 
 
@@ -18,6 +18,8 @@ class ColabFairScheduleTest(MediumTest):
         self.pid, self.owner, _ = _seed_pool_env(self)
         self.member = _ident("bob")
         self.now = int(util.now())
+        from labmon import agent
+        agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "sessions": []}, provider_id="p1", t=self.now)
         CP.add_member(self.pid, self.member.name, who=self.owner)
         for actor, project in ((self.owner, "proj-a"), (self.member, "proj-b")):
             CP.queue_new(actor, project, self.pid, "jobs.txt", par=1)
@@ -128,8 +130,8 @@ class ColabFairScheduleTest(MediumTest):
         self.add(True, "a | echo ok # est_min=4", "b | echo ok # timeout_min=5", "c | echo ok # est_min=2")
         self.add(False, "d | echo ok # gpu=L4 est_min=2")
         grab = {"targets": [{"accel": "L4"}, {"accel": "T4"}], "warm_cards": {
-            "labmon-pool-a": {"host_id": "vm-a", "state": "busy", "accel": "L4", "eta_ts": self.now + 30},
-            "labmon-pool-b": {"host_id": "vm-b", "state": "busy", "accel": "T4", "eta_ts": self.now + 10},
+            "labmon-pool-alice-a": {"origin_op_id": "new-a", "host_id": "vm-a", "state": "busy", "accel": "L4", "eta_ts": self.now + 30},
+            "labmon-pool-alice-b": {"origin_op_id": "new-b", "host_id": "vm-b", "state": "busy", "accel": "T4", "eta_ts": self.now + 10},
         }}
         with DB.colab_read_conn() as conn:
             items, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试池", grab, now=self.now)
@@ -151,7 +153,7 @@ class ColabFairScheduleTest(MediumTest):
             job = CP._next_queued_job_in_conn(conn, self.pid, card={"accel": "T4"}, now=self.now)
             assert job
             self.assertEqual(job["job_id"], first["job_id"])
-        CP.handle_provider_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
+        CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         CP.colab_grab_tick(self.pid, t=self.now + 1)
         tasks = CP.get_pool_host_view(self.pid, who=self.owner, t=self.now + 1)["grab"]["tasks"]
         self.assertEqual(tasks[0]["job_name"], "winner")
@@ -162,7 +164,7 @@ class ColabFairScheduleTest(MediumTest):
         self.charge()
         self.add(True, "early | echo ok", age=40)
         self.add(False, "winner | echo ok")
-        agent.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
+        agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
         CP.handle_grab_new_result(self.pid, op["op_id"], {"ok": False, "http_code": 412}, t=self.now + 1)
         self.configure({"alice": 4})
@@ -238,7 +240,7 @@ class ColabFairScheduleTest(MediumTest):
         other = _ident("carol")
         CP.add_member(self.pid, other.name, who=self.owner)
         self.add(False, "mine | echo ok # est_min=10")
-        agent.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
+        agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
         CP.handle_grab_new_result(self.pid, op["op_id"], {
             "ok": True, "session_name": op["session_name"], "accel": op["accel"], "high_mem": True,
@@ -268,7 +270,7 @@ class ColabFairScheduleTest(MediumTest):
                     self.assertNotIn("pending_job", card)
 
     def test_idle_old_tier_requires_grab(self) -> None:
-        CP.handle_provider_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
+        CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         _register_online_pool_card("labmon-pool-old", "old", accel="T4", now=self.now)
         CP.update_pool_config(self.pid, {"targets": [{"accel": "L4"}]}, who=self.owner)
         self.add(False, "new | echo ok")
@@ -280,7 +282,7 @@ class ColabFairScheduleTest(MediumTest):
 
     def check_reduced_capacity(self, old: str, idle: str) -> None:
         from labmon import agent
-        agent.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
+        agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         CP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner)
         self.add(True, "run | echo ok # est_min=20")
         CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "run", host_id="vm-running",
@@ -306,7 +308,7 @@ class ColabFairScheduleTest(MediumTest):
     def test_inflight_grab_has_no_known_release(self) -> None:
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
         self.add(False, "new | echo ok")
-        grab = {"warm_cards": {"labmon-pool-idle": {"host_id": "vm", "state": "warm_idle", "accel": "T4"}},
+        grab = {"warm_cards": {"labmon-pool-alice-idle": {"origin_op_id": "new-idle", "host_id": "vm", "state": "warm_idle", "accel": "T4"}},
                 "tasks": [{"id": "grab", "status": "submitting"}]}
         with DB.colab_read_conn() as conn:
             for status in ("submitting", "running", "handoff", "needs_reconcile", "done", "waiting"):
@@ -336,8 +338,8 @@ class ColabFairScheduleTest(MediumTest):
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
         self.add(False, "new | echo ok")
         grab = {"targets": [{"accel": "L4"}], "warm_cards": {
-            "labmon-pool-idle": {"host_id": "vm", "state": "warm_idle", "accel": "L4"},
-            "labmon-pool-old": {"host_id": "old", "state": "launching", "accel": "T4",
+            "labmon-pool-alice-idle": {"origin_op_id": "new-idle", "host_id": "vm", "state": "warm_idle", "accel": "L4"},
+            "labmon-pool-alice-old": {"origin_op_id": "new-old", "host_id": "old", "state": "launching", "accel": "T4",
                                 "assigned_at": self.now, "pending_job": {"est_min": 10}},
         }}
         with DB.colab_read_conn() as conn:

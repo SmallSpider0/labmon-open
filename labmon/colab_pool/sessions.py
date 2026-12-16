@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 from ..state import load_json
 
 from .attempts import (
-    _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
+    _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
     _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
@@ -21,6 +21,7 @@ from .model import (
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_session_cap, _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
 )
+from .guard import supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -43,14 +44,9 @@ def _merge_live_sessions(
     sessions: Sequence[Mapping[str, Any]],
     adopted_map: dict[str, Any],
     warm: dict[str, Any],
+    pid: str,
 ) -> tuple[set[str], list[dict[str, Any]], bool]:
     """刷新受管热卡，按供给侧基线拦截停卡前的迟到快照。"""
-    recently_stopped = grab.setdefault("recently_stopped", {})
-    inflight_snames = {
-        str((t.get("attempt") or {}).get("session_name") or "").strip()
-        for t in (grab.get("tasks") or [])
-        if isinstance(t, Mapping) and t.get("status") in ("submitting", "running", "needs_reconcile")
-    }
     seen_names: set[str] = set()
     live_list: list[dict[str, Any]] = []
     changed = False
@@ -61,7 +57,7 @@ def _merge_live_sessions(
         if not sname or sname == "?":
             continue
         seen_names.add(sname)
-        owned = is_pool_owned_session(sname, grab)
+        owned = is_pool_owned_session(sname, grab, pool_id=pid)
         acc = _ACCEL_CANON.get(str(s.get("accel") or "CPU").strip().lower(), str(s.get("accel") or "CPU"))
         hm = bool(s.get("high_mem"))
         live_list.append({
@@ -76,10 +72,14 @@ def _merge_live_sessions(
             "instance_id": s.get("instance_id"),
             "status": str(s.get("status") or "ACTIVE"),
         })
-        if not owned:
+        if not owned or not sample.has_identity:
             continue
         cur = warm.get(sname)
         if isinstance(cur, dict):
+            if any(cur.get(k) and s.get(k) and cur[k] != s[k] for k in ("endpoint", "instance_id", "origin_op_id")):
+                cur["identity_conflict"] = True
+                changed = True
+                continue
             ep_s = str(s.get("endpoint") or cur.get("endpoint") or "")
             if cur.get("endpoint") != ep_s or cur.get("accel") != acc or bool(cur.get("high_mem")) != hm:
                 cur["endpoint"], cur["accel"], cur["high_mem"] = ep_s, acc, hm
@@ -95,43 +95,6 @@ def _merge_live_sessions(
                 cur["instance_id"] = str(s["instance_id"])
                 changed = True
             cur["last_seen"] = round(now, 3)
-        elif sname not in inflight_snames:
-            # 命中已停会话墓碑且快照未严格晚于停卡同源供给侧基线时，严禁被停卡前迟到 sessions ACK 复活已删热卡
-            stop_entry = recently_stopped.get(sname)
-            if stop_entry is not None:
-                if _has_provider_baseline(stop_entry):
-                    if not _is_sample_after_provider_baseline(
-                        stop_entry,
-                        boot_id=sample.boot_id,
-                        sample_seq=sample.sample_seq,
-                        observed_at=sample.observed_at,
-                        reconciled=sample.reconciled,
-                    ):
-                        continue
-                elif not sample.has_identity:
-                    continue
-                recently_stopped.pop(sname, None)
-            new_card: dict[str, Any] = {
-                "session_name": sname,
-                "host_id": str(s.get("host_id") or _new_host_id_for_session(sname)),
-                "instance_id": str(s.get("instance_id") or "") or None,
-                "endpoint": str(s.get("endpoint") or ""),
-                "accel": acc,
-                "high_mem": hm,
-                "state": "warm_idle",
-                "adopted": sname in adopted_map,
-                "adopted_by": (adopted_map.get(sname) or {}).get("adopted_by"),
-                "created_at": round(now, 3),
-                "first_idle_at": round(now, 3),
-                "idle_since": round(now, 3),
-                "last_seen": round(now, 3),
-                "job_id": None,
-                "attempt_id": None,
-            }
-            if _has_provider_baseline(sample.baseline):
-                new_card["created_prov_base"] = dict(sample.baseline)
-            warm[sname] = new_card
-            changed = True
     return seen_names, live_list, changed
 
 
@@ -209,6 +172,7 @@ def _sync_warm_cards_from_sessions(
     has_sample_identity: bool | None = None,
     from_reconciled: bool = True,
     defer_watermark: bool = False,
+    orphan_context: tuple[sqlite3.Connection, frozenset[str], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 供给侧同源因果 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P1-2/P2-V01）：
     - 仅带有效 sample_id + observed_at 且不早于单调水位线的新采样才允许累计 missing_count 或删除 releasing 卡；
@@ -244,8 +208,6 @@ def _sync_warm_cards_from_sessions(
     sample = _SessionSample(boot_id, sample_seq, observed_at, from_reconciled, eff_has_id, cur_sample_base)
     warm = grab.setdefault("warm_cards", {})
     adopted_map = grab.setdefault("adopted_sessions", {})
-    seen_names, live_list, changed = _merge_live_sessions(sample, grab, now, sessions, adopted_map, warm)
-
     gone_cards: list[dict[str, Any]] = []
     fresh_dest, _dest_why = _sample_fresh_for_destructive(
         grab,
@@ -260,7 +222,12 @@ def _sync_warm_cards_from_sessions(
         observed_at=observed_at,
         has_sample_identity=eff_has_id,
     )
+    seen_names, live_list, changed = _merge_live_sessions(
+        sample, grab, now, sessions, adopted_map, warm if fresh_dest else {}, pid or "")
     if fresh_dest:
+        if orphan_context and pid and from_reconciled:
+            conn, inflight, events = orphan_context
+            changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
         if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards):
             changed = True
     # 仅在已有实质变更时将水位线随事务落盘；稳定在线心跳零变化时仅更新进程内水位线缓存，零 SQLite 写盘
@@ -601,7 +568,7 @@ def _inspect_busy_or_idle_in_tx(
             if _next_queued_job_in_conn(conn, check.pid, grab=check.grab, board_jobs=check.board_jobs, card=card, now=check.now) is None:
                 reason = f"热卡 {sname} 空闲满 {check.idle_release_s} 秒且无兼容待跑任务，自动释放止损"
 
-    if reason is not None:
+    if reason is not None and result_release_decision(card, now=check.now) != "hold":
         _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=reason, events=check.events)
         changed = True
     return changed
@@ -633,12 +600,19 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     warm = grab.get("warm_cards") or {}
     changed = False
     for sname, card in list(warm.items()):
-        if not isinstance(card, dict) or not is_pool_owned_session(sname, grab):
+        if not isinstance(card, dict) or not is_pool_owned_session(sname, grab, pool_id=pid):
             continue
         hid = str(card.get("host_id") or "")
         iid = str(card.get("instance_id") or "") or None
         st = str(card.get("state") or "")
 
+        if card.get("sync_failed") and st != "releasing":
+            if not card.get("rescue_started_at"):
+                changed |= enter_result_rescue(card, now=now, reason="result_unconfirmed")
+            if result_release_decision(card, now=now) == "force_expired" and prov_online:
+                _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="结果抢救期满", events=events)
+                changed = True
+            continue
         # releasing 状态两阶段停卡重试恢复路径
         if st == "releasing":
             if prov_online:
@@ -735,11 +709,20 @@ def _reconcile_task_with_sessions_in_tx(
     if reconcile_op_id and exp_rec_op and str(reconcile_op_id) != exp_rec_op:
         return {"action": "ignored_stale_reconcile", "task_id": task["id"], "found": False, "reason": "reconcile_op_mismatch"}
 
+    fresh_ok, fresh_why = _sample_fresh_for_destructive(
+        grab, pid=pid, sessions_ok=sessions_ok, sessions=sessions, sessions_ambiguous=sessions_ambiguous,
+        sample_key=sample_key, sample_seq=sample_seq, provider_id=provider_id, boot_id=boot_id,
+        observed_at=observed_at, has_sample_identity=has_sample_identity,
+    )
     found = next(
         (s for s in sessions if isinstance(s, Mapping) and str(s.get("name") or "").strip() == sname),
         None,
     ) if (sessions_ok and sname) else None
     if found is not None:
+        if not fresh_ok or not cur_att_op or (found.get("origin_op_id") and found["origin_op_id"] != cur_att_op):
+            return {"action": "kept_reconcile", "reason": fresh_why or "identity_conflict"}
+        if not found.get("origin_op_id") or cur_att_op in inflight_ops:
+            return {"action": "kept_reconcile", "reason": "identity_conflict"}
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
         cur_base = _norm_provider_baseline({"boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
@@ -773,20 +756,6 @@ def _reconcile_task_with_sessions_in_tx(
         task["last_note"] = f"供给侧仍在执行在途提交 {cur_att_op}，继续冻结 needs_reconcile 绝不重开"
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "still_inflight"}
 
-    # 复位 waiting 前完整调用唯一破坏性采样守门 _sample_fresh_for_destructive（含可信、sample_id、observed_at、sample_seq 与去重）
-    fresh_ok, fresh_why = _sample_fresh_for_destructive(
-        grab,
-        pid=pid,
-        sessions_ok=sessions_ok,
-        sessions=sessions,
-        sessions_ambiguous=sessions_ambiguous,
-        sample_key=sample_key,
-        sample_seq=sample_seq,
-        provider_id=provider_id,
-        boot_id=boot_id,
-        observed_at=observed_at,
-        has_sample_identity=has_sample_identity,
-    )
     if not fresh_ok:
         if fresh_why in ("sessions_query_failed", "ambiguous_orphan_sessions"):
             task["status"] = "needs_reconcile"
@@ -863,6 +832,7 @@ def _converge_allocated_session_in_tx(
     sname = str(card["session_name"])
     # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租。
     attempt = task.get("attempt") or {}
+    card["origin_op_id"] = attempt.get("op_id")
     probe = attempt.get("probe_from")
     if probe is not None and probe == grab.get("detected_cap") and not attempt.get("cap_reset"):
         # 申请期间原有卡可能已经释放，只有并发确实增加时才上调。
@@ -880,6 +850,9 @@ def _converge_allocated_session_in_tx(
         })
         return {"action": "frozen_held", "task_id": task["id"], "session_name": sname}
 
+    if supply_blocked(pid, now):
+        task.update(status="done", updated_at=ts, done_at=ts, last_note="供给端等待对账，暂存已分配会话")
+        return {"action": "frozen_held", "task_id": task["id"], "session_name": sname}
     orig_jid = task.get("job_id")
     cancel_req = bool(task.get("cancel_requested"))
     tid = str(task.get("id") or "")
@@ -910,9 +883,48 @@ def _converge_allocated_session_in_tx(
         reason="迟到分配已无待跑兼容任务或并发已满，自动安全释卡",
         events=events,
     )
+    if not stop_op:
+        return {"action": "held", "task_id": task["id"], "session_name": sname}
     task["status"] = "cancelled"
     task["done_at"] = ts
     task["updated_at"] = ts
     task["rev"] = int(task.get("rev") or 0) + 1
     task["last_note"] = f"原任务已被收编或池已满，迟到分配 {sname} 已自动安全释卡"
     return {"action": "released_late", "task_id": task["id"], "session_name": sname, "stop_op_id": stop_op}
+
+
+def _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events):
+    """仅完整新心跳可推进两次复核。候选不进入排位，也不作为可用热卡。"""
+    from .model import colab_pool_owner
+    old = grab["orphan_candidates"]
+    current = {}
+    reserved = {(task.get("attempt") or {}).get("session_name") for task in grab["tasks"]
+                if task.get("status") in ("submitting", "running", "needs_reconcile")}
+    occupied = None
+    for session in sessions:
+        name = session["name"]
+        if (inflight or grab["lease_frozen"] or name in reserved or name in grab["warm_cards"]
+                or name in grab["adopted_sessions"] or name in grab["recently_stopped"]
+                or session.get("local_busy") is not False or not session.get("endpoint")
+                or session.get("guard_state", "") not in ("idle", "") or not session.get("origin_op_id")
+                or not is_pool_owned_session(name, grab, pool_id=pid, origin_op_id=session["origin_op_id"])):
+            continue
+        if occupied is None:
+            occupied = _occupied_identities(conn, pid)
+        if session.get("instance_id") in occupied or session.get("host_id") in occupied:
+            continue
+        identity = {k: session.get(k) for k in ("origin_op_id", "endpoint", "instance_id", "host_id", "attempt_id", "lease_gen")}
+        last = old.get(name, {})
+        if last.get("identity") != identity:
+            current[name] = {"identity": identity, "since": now, "base": sample.baseline}
+        elif now - last["since"] < 60 or not _is_sample_after_provider_baseline(
+                last["base"], boot_id=sample.boot_id, sample_seq=sample.sample_seq,
+                observed_at=sample.observed_at, reconciled=sample.reconciled):
+            current[name] = last
+        else:
+            card = dict(identity, session_name=name, orphan=True, created_prov_base=sample.baseline)
+            grab["warm_cards"][name] = card
+            _enter_releasing_in_tx(pid, colab_pool_owner(pid), name, card, grab, now,
+                                   reason="本池遗留会话连续两次核对无租约", events=events, release_base=sample.baseline)
+    grab["orphan_candidates"] = current
+    return current != old

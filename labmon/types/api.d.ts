@@ -311,6 +311,69 @@ export type ColabRankReason = "direct" | "fair" | "fifo" | "starvation_guard";
 export type ColabEtaState = "estimated" | "waiting_grab" | "blocked";
 export type ColabConcurrencyMode = "auto" | "manual";
 export type ColabGrabReason = "session_cap" | "capacity_412" | "limited_429" | "ineligible_400" | string;
+export type ColabProviderStatus = "online" | "stale" | "offline" | "reconciling";
+export type ColabSupplyAlert = "rescuing" | "release_unconfirmed" | "offline" | "stale" | "reconciling";
+export type ColabGuardState = "active" | "idle" | "rescuing" | "releasing" | "fallback";
+export type ColabResultState = "not_required" | "pending" | "confirmed" | "failed" | "unknown";
+export type ColabGuardReason = "result_unconfirmed" | "drive_auth_expired" | "missing_target" | "runtime_limit" | "release_failed";
+
+export interface ColabPoolProviderInfo {
+  readonly online?: boolean;
+  readonly reconciled?: boolean;
+  readonly last_seen?: number | null;
+  readonly configured?: boolean;
+  readonly guard_version?: number;
+  readonly sessions_complete?: boolean;
+  readonly age_s?: number | null;
+  readonly drive_available?: boolean;
+  readonly host_label?: string | null;
+  readonly version?: string | null;
+  readonly os?: string | null;
+  readonly sessions_ok?: boolean;
+  readonly sessions_ambiguous?: boolean;
+  readonly last_valid_heartbeat_at?: number | null;
+  readonly last_reconciled_at?: number | null;
+  readonly recovery_gen?: number;
+  readonly control_gen?: number;
+  readonly [key: string]: unknown;
+}
+
+export interface ColabWarmCardItem {
+  readonly host_id?: string | null;
+  readonly instance_id?: string | null;
+  readonly session_name?: string | null;
+  readonly accel?: string;
+  readonly high_mem?: boolean;
+  readonly state?: string;
+  readonly reuse_count?: number;
+  readonly project?: string | null;
+  readonly jobs_name?: string | null;
+  readonly job_name?: string | null;
+  readonly submitted_by?: string | null;
+  readonly current_project?: string | null;
+  readonly current_jobs?: string | null;
+  readonly current_job?: string | null;
+  readonly current_user?: string | null;
+  readonly attempt_id?: string | null;
+  readonly attempt_status?: string | null;
+  readonly kill_stage?: string | null;
+  readonly started_at?: number | null;
+  readonly idle_since?: number | null;
+  readonly idle_release_s?: number | null;
+  readonly cu_rate?: number | null;
+  readonly timeout_min?: number | null;
+  readonly max_cu?: number | null;
+  readonly est_cu?: number | null;
+  readonly elapsed_s?: number | null;
+  readonly guard_version?: number | null;
+  readonly guard_state?: ColabGuardState | null;
+  readonly result_state?: ColabResultState | null;
+  readonly guard_reason?: ColabGuardReason | null;
+  readonly rescue_started_at?: number | null;
+  readonly rescue_until?: number | null;
+  readonly rescue_hard_until?: number | null;
+  readonly [key: string]: unknown;
+}
 
 export interface ColabWaitingItem {
   job_id: number;
@@ -391,9 +454,18 @@ export interface ColabPoolItem {
   lots?: readonly Readonly<Record<string, unknown>>[];
   next_lot?: Readonly<Record<string, unknown>> | null;
   provider_online?: boolean;
-  provider_info?: Readonly<Record<string, unknown>> | null;
+  provider_status?: ColabProviderStatus;
+  provider_frozen?: boolean;
+  lease_frozen?: boolean;
+  managed_unconfirmed?: number;
+  guarded_count?: number;
+  rescue_count?: number;
+  rescue_until?: number | null;
+  rescue_hard_until?: number | null;
+  supply_alert?: ColabSupplyAlert | null;
+  provider_info?: ColabPoolProviderInfo | null;
   warm_cards_count?: number;
-  warm_cards?: readonly Readonly<Record<string, unknown>>[];
+  warm_cards?: readonly ColabWarmCardItem[];
   adoptable_sessions_count?: number;
   adoptable_sessions?: readonly Readonly<Record<string, unknown>>[];
   manual_online?: readonly Readonly<Record<string, unknown>>[];

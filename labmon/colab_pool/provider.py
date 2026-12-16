@@ -9,13 +9,14 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from .attempts import _enter_releasing_in_tx, confirm_instance_stopped
+from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
+from .attempts import _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
     GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
     _sessions_snapshot_trustworthy, _update_mem_watermark, _write_provider_state_in_tx, canonical_pool_id,
-    colab_pool_owner,
+    colab_pool_owner, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _pool_grab
 
@@ -239,6 +240,15 @@ def _ensure_lease_owner_checked_in_tx(
     return sw, affected
 
 
+class DispatchFrozen(Exception):
+    """临时冻结，保留发件箱条目。"""
+
+
+def is_pool_dispatch_frozen(pool_id: str, *, t: float | None = None) -> bool:
+    now = util.now() if t is None else t
+    return is_pool_lease_frozen(pool_id, t=now) or supply_blocked(pool_id, now)
+
+
 def is_pool_lease_frozen(pool_id: str, *, t: float | None = None) -> bool:
     """检查指定 Colab 池是否因主备切换处于整池冻结态；若检测到新主尚未落库冻结则立即原子冻结（P1-N06/P1-R04）。"""
     pid = canonical_pool_id(pool_id)
@@ -382,6 +392,7 @@ def materialize_provider_command(
     cmd: Mapping[str, Any],
     *,
     t: float | None = None,
+    defer_frozen: bool = False,
 ) -> dict[str, Any] | None:
     """仅在 provider_poll 构建内存响应瞬间物化与终检：
     - new / launch_worker：切主冻结拦截；new 核对仍处于 submitting；launch_worker 传 expected_launch_op_id 按需签发短寿命 agent_token 永不落盘；
@@ -395,7 +406,9 @@ def materialize_provider_command(
 
     if op not in ("new", "launch_worker", "stop"):
         return out
-    if op in ("new", "launch_worker") and is_pool_lease_frozen(pid, t=now):
+    if op in ("new", "launch_worker") and is_pool_dispatch_frozen(pid, t=now):
+        if defer_frozen:
+            raise DispatchFrozen
         return None
     with DB.colab_read_conn() as conn:
         row = _provider_row(conn, pid) if conn is not None else None
@@ -411,6 +424,12 @@ def materialize_provider_command(
         card = (grab.get("warm_cards") or {}).get(sname)
         if not isinstance(card, Mapping) or card.get("state") != "releasing":
             return None
+        if not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) in ("hold", "rescue"):
+            return None
+        if card.get("orphan"):
+            with DB.colab_read_conn() as conn:
+                if conn is None or _occupied_identities(conn, pid).intersection((card.get("host_id"), card.get("instance_id"))):
+                    return None
         cur_stop_op = str(card.get("stop_op_id") or "").strip()
         if cur_stop_op and oid and cur_stop_op != oid:
             return None
@@ -455,7 +474,7 @@ def materialize_provider_command(
     card = (grab.get("warm_cards") or {}).get(sname)
     if not (isinstance(card, Mapping) and card.get("state") == "launching" and str(card.get("launch_op_id") or "") == oid):
         return None
-    if iid and str(card.get("instance_id") or "") != iid:
+    if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
         return None
 
     from .. import ephemeral as EP
@@ -606,3 +625,50 @@ def _advance_sample_watermark_in_tx(
         provider_id=provider_id,
         boot_id=boot_id,
     )
+
+
+def _advance_supply_alert(pid, grab, status, now):
+    health = provider_health(status, now=now)
+    summary = guard_view(pid, grab, health, is_owner=True)
+    previous = grab["supply"]
+    notices = []
+    count = summary["managed_unconfirmed"]
+    alerted = previous.get("alerted", False) and (health.offline_frozen or not health.reconciled)
+    if health.offline_frozen and count and not alerted:
+        notices.append(f"Colab 供给端离线，仍有 {count} 张托管卡可能计费。已暂停新派单，请恢复连接并核对任务及结果。")
+        alerted = True
+    for card in grab["warm_cards"].values():
+        notice = rescue_notice(card)
+        if notice:
+            notices.append(notice)
+    grab["supply"] = {"status": summary["provider_status"], "alerted": alerted,
+                      "version": status.get("guard_version") or 0}
+    return bool(notices or previous != grab["supply"]), notices
+
+
+def colab_provider_health_tick(*, t: float | None = None) -> dict[str, Any]:
+    """只在健康状态跃迁时进入写事务，提交后定向通知。"""
+    from .. import agent
+    now = util.now() if t is None else t
+    sent = 0
+    if not LS.primary():
+        return {"notices": 0}
+    with DB.colab_read_conn() as conn:
+        rows = conn.execute("SELECT pool_id,provider_state FROM colab_pools").fetchall() if conn else []
+    for pid, raw in rows:
+        grab = _norm_colab_grab(_json_loads_dict(raw).get("grab"))
+        if not _advance_supply_alert(pid, grab, agent.provider_status(pid, t=now), now)[0]:
+            continue
+        with DB.colab_write_tx("更新 Colab 供给端健康摘要") as conn:
+            row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if not row:
+                continue
+            ps, grab = _pool_grab(row)
+            changed, notices = _advance_supply_alert(pid, grab, agent.provider_status(pid, t=now), now)
+            if changed:
+                _save_grab_in_tx(conn, pid, ps, grab, now)
+        for notice in notices:
+            LS.need("通知 Colab 池主")
+            _notify_colab_grab(str(row[1]), notice)
+            sent += 1
+    return {"notices": sent}

@@ -735,20 +735,58 @@ GRAB_DEFAULT_SETTINGS: dict[str, int | None] = {
 }
 
 
-def is_managed_session_name(name: object) -> bool:
-    """判断会话名是否带有 labmon 托管池前缀（labmon-pool-*）。"""
-    return isinstance(name, str) and name.startswith(MANAGED_SESSION_PREFIX)
+def managed_session_prefix(owner: str) -> str:
+    slug = re.sub(r"[^a-z0-9]", "", owner.lower())[:12] or "pool"
+    return f"{MANAGED_SESSION_PREFIX}{slug}-"
 
 
-def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None) -> bool:
-    """判断会话是否归属本池纳管（带 labmon-pool-* 前缀或已经用户明确一键收编）；绝不误操作未纳管个人手工会话。"""
-    if not isinstance(session_name, str) or not session_name.strip():
+def is_managed_session_name(name: object, *, owner: str | None = None) -> bool:
+    """名称只识别候选，截断后的前缀不能授权操作。"""
+    prefix = managed_session_prefix(owner) if owner else MANAGED_SESSION_PREFIX
+    return isinstance(name, str) and name.startswith(prefix) and len(name) > len(prefix)
+
+
+def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None, *,
+                          pool_id: str, origin_op_id: str | None = None) -> bool:
+    if not grab or not isinstance(session_name, str) or session_name in ("", "?"):
         return False
-    sname = session_name.strip()
-    if is_managed_session_name(sname):
+    card = (grab.get("warm_cards") or {}).get(session_name) or {}
+    if card.get("identity_conflict"):
+        return False
+    if session_name in (grab.get("adopted_sessions") or {}):
         return True
-    adopted = grab.get("adopted_sessions") if isinstance(grab, Mapping) else None
-    return isinstance(adopted, Mapping) and sname in adopted
+    owner = colab_pool_owner(pool_id)
+    if not owner or not is_managed_session_name(session_name, owner=owner):
+        return False
+    origin = card.get("origin_op_id")
+    if origin:
+        return not origin_op_id or origin == origin_op_id
+    if origin_op_id:
+        op = (grab.get("processed_ops") or {}).get(origin_op_id) or {}
+        result = op.get("result") or {}
+        if op.get("op") == "new" and result.get("session_name") == session_name and result.get("action") in (
+            "launched", "reassigned", "released_late", "frozen_held", "held"
+        ):
+            return True
+    # 旧卡已有物理绑定；仅凭采样构造、尚未启动的空卡不能作为创建证明。
+    if card.get("instance_id") and card.get("host_id") and not origin_op_id:
+        return True
+    for task in grab.get("tasks") or ():
+        att = task.get("attempt") or {}
+        if att.get("session_name") == session_name and att.get("op_id") and not att.get("refused"):
+            if (not origin_op_id or att["op_id"] == origin_op_id) and (
+                task.get("status") in ("submitting", "needs_reconcile", "done") or att.get("reconcile_found")
+            ):
+                return True
+    return False
+
+
+def managed_unconfirmed_cards(grab: Mapping[str, Any], *, pool_id: str) -> list[Mapping[str, Any]]:
+    cards = {}
+    for name, card in (grab.get("warm_cards") or {}).items():
+        if is_pool_owned_session(name, grab, pool_id=pool_id):
+            cards[card.get("instance_id") or name] = card
+    return list(cards.values())
 
 
 def colab_tier_key(target: Mapping[str, Any]) -> str:
@@ -883,7 +921,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "error_streak": 0,
         "last_manual_sync_at": None,
         "targets": [],
-        "warm_cards": {},
+        "warm_cards": {}, "orphan_candidates": {}, "guard_event_ids": [], "supply": {},
         "adopted_sessions": {},
         "recently_stopped": {},
         "processed_ops": {},
@@ -932,6 +970,9 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     lms = raw.get("last_manual_sync_at")
     st["last_manual_sync_at"] = float(lms) if isinstance(lms, (int, float)) and not isinstance(lms, bool) and math.isfinite(float(lms)) and float(lms) > 0 else None
     st["targets"] = normalize_colab_targets(raw.get("targets"), strict=False) if raw.get("targets") else []
+    for key in ("supply", "orphan_candidates"):
+        st[key] = dict(raw.get(key) or {})
+    st["guard_event_ids"] = list(raw.get("guard_event_ids") or [])[-128:]
     st["warm_cards"] = {
         str(k): dict(v) for k, v in (raw.get("warm_cards") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
@@ -1101,11 +1142,13 @@ def _sessions_snapshot_trustworthy(
     """判断 sessions 快照是否完整可信（可用于解除 needs_reconcile 或判定会话消失，P0-03）。"""
     if not sessions_ok:
         return False, "sessions_query_failed"
-    if ambiguous or any(
-        isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?"
-        for s in sessions
-    ):
+    names = {str(s.get("name") or "").strip() for s in sessions if isinstance(s, Mapping)}
+    if ambiguous or len(sessions) > 64 or len(names) != len(sessions) or names.intersection({"", "?"}):
         return False, "ambiguous_orphan_sessions"
+    for key in ("endpoint", "instance_id"):
+        values = [item[key] for item in sessions if item.get(key)]
+        if len(values) != len(set(values)):
+            return False, "ambiguous_orphan_sessions"
     return True, None
 
 
@@ -1128,8 +1171,7 @@ def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any],
 
 
 def _new_managed_session_name(owner: str) -> str:
-    slug = re.sub(r"[^a-z0-9]", "", owner.lower())[:12] or "pool"
-    return f"{MANAGED_SESSION_PREFIX}{slug}-{secrets.token_hex(3)}"
+    return f"{managed_session_prefix(owner)}{secrets.token_hex(3)}"
 
 
 def _new_host_id_for_session(session_name: str) -> str:
