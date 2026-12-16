@@ -1390,7 +1390,7 @@ def overview_user_member() -> dict:
 
 
 def overview_user_pool() -> dict:
-    """#212/#1130：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，含本人行 + 2 位匿名活跃他人行与未占用计数，剥离 members）。"""
+    """#212/#1130：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，含本人行与同池成员汇总，剥离 members）。"""
     from unittest.mock import patch
     from labmon import pool as PO
     from labmon import users as U
@@ -1408,13 +1408,8 @@ def overview_user_pool() -> dict:
                      "active_hosts": ["srv-a"], "members": ["amy", "bob", "carol", "dave"], "exclusive": False, "worker_home": "/data/me/labmon"}}
     amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
     acc = Access({"proj-a", "proj-old"}, set(), {"srv-a"})
-    with patch.object(U, "person_of", return_value=("OWNER", None)), \
-            patch.object(PO, "user_pools", return_value=pm), \
-            patch.object(PO, "summary", wraps=lambda sp, who, acc_=None: PO._summary_test_proxy(sp, who, acc_, pm) if hasattr(PO, "_summary_test_proxy") else None):
-        out = view(amy, d, acc)
-    with patch.object(U, "person_of", return_value=("OWNER", None)):
-        out["pool"] = PO.summary(d["pool"], amy, acc, pool_map=pm)
-    return out
+    with patch.object(U, "person_of", return_value=("OWNER", None)), patch.object(PO.CF, "pools", return_value=pm):
+        return view(amy, d, acc)
 
 
 def overview_ephemeral() -> dict:
@@ -2299,12 +2294,8 @@ def overview_multigpu_user() -> dict:
     amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
     all_hids = {h["id"] for h in d["hosts"] if h["id"] != "brw2-a"}
     acc = Access(frozenset({"proj-a", "proj-old"}), all_hids, all_hids)
-    orig_summary = PO.summary
-    with patch.object(U, "person_of", return_value=("OWNER", None)), \
-            patch.object(PO, "user_pools", return_value=pm), \
-            patch.object(PO, "summary", side_effect=lambda sp, who, acc_=None: orig_summary(sp, who, acc_, pool_map=pm)):
-        out = view(amy, d, acc)
-    return out
+    with patch.object(U, "person_of", return_value=("OWNER", None)), patch.object(PO.CF, "pools", return_value=pm):
+        return view(amy, d, acc)
 
 
 def project_multigpu() -> dict:

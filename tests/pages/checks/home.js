@@ -9,7 +9,7 @@ function checkHostRowCss(ok) {
 }
 
 module.exports = function register(ctx) {
-  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, ovCtx, pjCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVUP, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, OWNER_ME, ovCtx, pjCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
   let O = null;
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 排队", "总览"); });
@@ -2642,5 +2642,110 @@ module.exports = function register(ctx) {
     // 3) 恶意快照下有效 KPI 抽屉路由零 XSS
     const CE = ovCtx(OVE, RRE, "#/");
     for (const rid of ["compute", "work", "lease", "alerts"]) clean(drw(CE, `#/kpi/${rid}`), `#1136 恶意快照 ${rid} 抽屉`);
+  });
+
+  t("overview", "#1187 协作透明度与真实 ETA 回归：他人 t1/prog_pct=0/无 t1、person、behind_person、池实名缺项不回退、共享盘 by_person", () => {
+    const S = clone(OVUP);
+    const h0 = S.hosts[0];
+    // 1) 运行表：他人 t1 + prog_pct=38、prog_pct=0、无 t1（即使塞入 est_min 也绝不兜底防假超时）、无 person 回退与 XSS 转义
+    h0.status.running = [
+      {other: true, person: "Bob", project: null, name: null, kind: "queue", gpus: [h0.status.info.gpus[0].uuid], gpu_n: 1,
+        t0: NOW - 1800, t1: NOW + 1800, prog_pct: 38, hold: false, use: {vram: 4096, ram: 8, cores: 4}},
+      {other: true, person: "Carol", project: null, name: null, kind: "queue", gpus: [h0.status.info.gpus[0].uuid], gpu_n: 1,
+        t0: NOW - 600, t1: NOW + 3600, prog_pct: 0, hold: false, use: {vram: 1024, ram: 4, cores: 2}},
+      {other: true, person: "Dave", project: null, name: null, kind: "queue", gpus: [], gpu_n: 0,
+        t0: NOW - 7200, est_min: 10, hold: false, use: {ram: 2, cores: 1}},
+      {other: true, person: null, project: null, name: null, kind: "queue", gpus: [], gpu_n: 0,
+        t0: NOW - 900, t1: NOW + 900, hold: false, use: {ram: 1, cores: 1}},
+      {other: true, person: "X" + BAD, project: null, name: null, kind: "queue", gpus: [], gpu_n: 0,
+        t0: NOW - 300, hold: false, use: {ram: 1, cores: 1}},
+    ];
+    // 2) 排队表：他人带 person 与无 person；本人带 pos.behind_person/behind_gpu_n/behind_until 与无 behind_person 回退
+    const untilTs = NOW + 2400;
+    h0.status.waiting = [
+      {other: true, person: "Bob", project: null, name: null, gpu_n: 2, pos: {n: 1, barrier: true}, state: "vram", since: NOW - 2400},
+      {other: true, person: null, project: null, name: null, gpu_n: 1, pos: {n: 2, barrier: false}, state: "vram", since: NOW - 600},
+      {project: "proj-a", name: "my_wait_bob", link: "proj-a", gpu_n: 1, state: "fair", why: "等待公平份额轮次", since: NOW - 300,
+        pos: {n: 3, barrier: false, behind: [null, "他人任务"], behind_person: "Bob", behind_gpu_n: 2, behind_until: untilTs}},
+      {project: "proj-a", name: "my_wait_anon", link: "proj-a", gpu_n: 1, state: "fair", why: "等待公平份额轮次", since: NOW - 120,
+        pos: {n: 4, barrier: false, behind: [null, "他人任务"], behind_person: null}},
+    ];
+    // 3) 时间线 occ：含 person 与无 t1 的在跑条目（不产生 NaN，画到快照时刻）
+    S.occ[h0.id] = [
+      {other: true, person: "Bob", p: null, n: "他人占用", lane: null, st: "run", g: [0], t0: NOW - 1800, t1: NOW + 1800},
+      {other: true, person: "Dave", p: null, n: "他人占用", lane: null, st: "run", g: [], t0: NOW - 7200},
+    ];
+    // 4) 算力池实名缺 crank / puse 时绝不回退本人 crank / puse
+    const p0 = S.pool.pools[0];
+    p0.crank_n = 3;
+    p0.user_stats = [
+      {self: true, user: "amy", name: "OWNER", gpus: 1.0, running: 1, queued: 2, weight: 2, deserved: 1.5, active: true, puse: 12.0, crank: 2},
+      {other: true, name: "Bob", gpus: 2.0, running: 1, queued: 1, weight: 1, deserved: 1.0, active: true},
+      {other: true, name: "Eve", gpus: 0.0, running: 0, queued: 0, weight: 1, deserved: 0.5, active: false},
+    ];
+    p0.idle_other_count = 1;
+    // 5) 共享盘 by_person 只读总额（含本人 OWNER 与他人 Bob / Carol）
+    S.disk = {
+      root: "/data", warn_gb: 200, soon_days: 7, person: "OWNER", pending: 0, units: 2, scanner: "srv-a", at: NOW - 300,
+      df: {total: 1000 * 1073741824, used: 420 * 1073741824, free: 580 * 1073741824},
+      colors: {OWNER: "#2563eb"},
+      owners: [
+        {name: "OWNER", person: true, b: 120 * 1073741824, d24: 0, d7: 0, cold: 10 * 1073741824, n: 100, m: NOW - 3600, t0: NOW - 600, dirs: ["owner_dir"], units: []},
+        {name: "公共", public: true, b: 80 * 1073741824, d24: 0, d7: 0, cold: 0, n: 20, m: NOW - 3600, t0: NOW - 600, dirs: ["datasets"], units: []},
+      ],
+      by_person: [
+        {name: "Bob", b: 200 * 1073741824},
+        {name: "OWNER", b: 120 * 1073741824},
+        {name: "Carol", b: 20 * 1073741824},
+      ],
+    };
+
+    const U = accCtx(S, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
+    // 验证 etaOf 对他人严格只认 t1、绝不拿 est_min 兜底
+    const etaRes = run(U, `(() => { const h = D.hosts[0]; return h.status.running.map(j => etaOf({...j, h})); })()`);
+    ok(etaRes[0] && etaRes[0].ts === NOW + 1800, "他人任务有 t1 时 etaOf 应精确返回 t1");
+    ok(etaRes[2] === null, "他人任务无 t1 且带 est_min 时 etaOf 必须返回 null 杜绝假超时：" + JSON.stringify(etaRes[2]));
+
+    // 验证主机页运行表与排队表
+    const hostHtml = page(U, `#/host/${h0.id}`);
+    clean(hostHtml, "#1187 普通用户主机页");
+    has(hostHtml, "Bob · 运行中"); has(hostHtml, "38%");
+    has(hostHtml, "Carol · 运行中"); has(hostHtml, ">0%</span>", "prog_pct=0 必须按 0% 渲染而非回退斜纹估");
+    has(hostHtml, "Dave · 运行中");
+    ok(!hostHtml.includes("超时"), "Dave 无 t1 不得因 est_min 假超时");
+    has(hostHtml, "他人占用", "无 person 的他人任务回退他人占用");
+    has(hostHtml, BADESC, "他人 person 必须 HTML 转义");
+    ok(!hostHtml.includes('#/p/Bob') && !hostHtml.includes('data-job="'), "他人任务绝不得渲染项目链接或展开详情入口");
+    has(hostHtml, "Bob · 排队"); has(hostHtml, "他人排队");
+    const hmUntil = run(U, `tsHM(${untilTs})`);
+    has(hostHtml, `让位：Bob 的 2 卡任务（预计 ${hmUntil} 放行）`, "排队表应展示阻挡者成员名、卡数与预计放行时刻");
+    has(hostHtml, "让位：他人任务", "无 behind_person 时应优雅回退他人任务");
+    const rtBob = run(U, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[2], ws); })()`);
+    has(rtBob, `让位：Bob 的 2 卡任务（预计 ${hmUntil} 放行）`, "rankTip 应包含阻挡者摘要");
+
+    // 验证时间线无 t1 不报 NaN 且显示成员名
+    const tlHtml = el(U, "tlbox").innerHTML;
+    clean(tlHtml, "#1187 时间线（含无 t1 与 person）");
+    has(tlHtml, "Bob"); has(tlHtml, "Dave"); has(tlHtml, "暂无预计结束");
+
+    // 验证算力池页他人缺 crank/puse 不回退本人 crank/puse
+    const poolHtml = page(U, "#/pool");
+    clean(poolHtml, "#1187 普通用户算力池实名缺项");
+    const bobRow = (poolHtml.split('<div class="pm-row').find(x => x.includes(">Bob<")) || "");
+    has(bobRow, ">Bob<");
+    has(bobRow, 'pm-rk" data-tip="暂无本池竞争顺位">—</span>', "他人缺失 crank 时应显示 —，严禁回退本人顺位 #2：" + bobRow);
+    ok(!bobRow.includes("#2") && !bobRow.includes("12.0"), "他人缺失 crank/puse 绝不得回退本人顺位或用量：" + bobRow);
+    has(poolHtml, "其余 1 人未占用"); has(poolHtml, "Eve");
+    ok(!poolHtml.includes("其余 1 位成员当前未占用"), "不得重复叠加 idle_other_count");
+
+    // 验证共享盘页 by_person 只读按人总额
+    const diskHtml = page(U, "#/disk");
+    clean(diskHtml, "#1187 普通用户共享盘按人占用总额");
+    has(diskHtml, 'data-disk-by-person="1"');
+    has(diskHtml, "按人占用"); has(diskHtml, "Bob"); has(diskHtml, "200 GiB"); has(diskHtml, "Carol"); has(diskHtml, "20.0 GiB");
+    const bpBlock = (diskHtml.split('data-disk-by-person="1"')[1] || "").split("</table>")[0];
+    ok(!bpBlock.includes("data-drw=") && !bpBlock.includes('class="link"') && !bpBlock.includes("href="),
+      "by_person 他人条目必须严格只读，绝不可点开目录抽屉或作为 owner 目录：" + bpBlock);
+    has(diskHtml, "owner_dir", "本人目录明细仍按原样展示");
   });
 };

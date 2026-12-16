@@ -376,12 +376,15 @@ function schedFairRanks() {
   return {ranks: fairRanksFromEntries(list), total: list.length >= 2 ? list.length : 0};
 }
 function fairRankTip(rank, total, puse, pw, hlH, scopeLabel = "") {
-  const u = Math.max(0, Number(puse) || 0);
-  const w = Number(pw) > 0 ? Number(pw) : 1;
+  const hasPuse = typeof puse === "number" && Number.isFinite(puse);
+  const u = hasPuse ? Math.max(0, puse) : null;
+  const w = typeof pw === "number" && Number.isFinite(pw) && pw > 0 ? pw : 1;
   const hl = wtxt(hlH || D.sched?.hl_h || 24);
-  const ratio = g1(u / w);
   const prefix = scopeLabel ? `${scopeLabel}` : "";
-  return `${prefix}竞争顺位第 ${rank} / ${total} 位（同分并列）\n排序依据：竞争期衰减卡·时 ÷ 人员权重（${hl}h 减半），越小越优先放行\n当前：${g1(u)} 卡·时 ÷ ×${wtxt(w)} = ${ratio}（停跑后自然衰减，不抢占在跑任务）`;
+  const curLine = u != null
+    ? `当前：${g1(u)} 卡·时 ÷ ×${wtxt(w)} = ${g1(u / w)}（停跑后自然衰减，不抢占在跑任务）`
+    : "当前：—（竞争期用量暂无，停跑后自然衰减，不抢占在跑任务）";
+  return `${prefix}竞争顺位第 ${rank} / ${total} 位（同分并列）\n排序依据：竞争期衰减卡·时 ÷ 人员权重（${hl}h 减半），越小越优先放行\n${curLine}`;
 }
 function fairRankBadge(rank, total, puse, pw, hlH, {prefix = "", cls = "", scopeLabel = ""} = {}) {
   if (!(Number.isInteger(rank) && rank >= 1 && Number.isInteger(total) && total >= 2)) return "";
@@ -1594,7 +1597,31 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     if (mH > 0 || mVals.some(v => v > 0)) {
       series.push({key: "mine", label: "我的占用", vals: mVals, tot: mH, color: "var(--accent)", fill: "var(--accent)", hatch: false});
     }
-    if (oH > 0 || oVals.some(v => v > 0)) {
+    const mems = Array.isArray(uObj.members) ? uObj.members : [];
+    if (mems.length > 0) {
+      const len = Math.max(n, oVals.length);
+      const memSumVals = new Array(len).fill(0);
+      let memSumH = 0;
+      mems.forEach((m, idx) => {
+        const vals = Array.isArray(m?.[met]) ? m[met] : [];
+        const tot = Number(met === "cpu" ? m?.cpu_h : m?.gpu_h) || 0;
+        memSumH += tot;
+        for (let i = 0; i < vals.length && i < len; i++) memSumVals[i] += Number(vals[i]) || 0;
+        if (tot <= 0 && !vals.some(v => v > 0)) return;
+        const lbl = String(m?.label || "其他成员");
+        const col = poolMemColor(lbl, idx);
+        series.push({key: `m:${idx}`, label: lbl, vals, tot, color: col, fill: col, hatch: false});
+      });
+      // others 已包含 members，仅将超出 members 之和的余量（未绑定或已退池历史）单独画出，绝不双算（#1187）
+      const remVals = Array.from({length: len}, (_, i) => {
+        const d = (Number(oVals[i]) || 0) - (Number(memSumVals[i]) || 0);
+        return d > 1e-3 ? +d.toFixed(4) : 0;
+      });
+      const remH = oH - memSumH > 0.005 ? +(oH - memSumH).toFixed(2) : 0;
+      if (remH > 0 || remVals.some(v => v > 0)) {
+        series.push({key: "others_rest", label: "其他/已退池", vals: remVals, tot: remH, color: "var(--muted)", fill: `url(#${hatchId})`, hatch: true});
+      }
+    } else if (oH > 0 || oVals.some(v => v > 0)) {
       series.push({key: "others", label: "他人合计", vals: oVals, tot: oH, color: "var(--muted)", fill: `url(#${hatchId})`, hatch: true});
     }
   }
@@ -1645,7 +1672,7 @@ function poolHistPanel(p, adminView) {
   ensurePoolSeries(p.id, st.range);
   const {data: ser, busy, err} = poolSeriesData(p.id, st.range);
   const tabs = [
-    ["usage", adminView ? "成员占用" : "我的 vs 他人"],
+    ["usage", "成员占用"],
     ["gpu", "GPU"],
     ["vram", "显存"],
     ["cpu", "CPU"],
@@ -1915,24 +1942,31 @@ function poolUserViewData(p, hostsById = null) {
     if (r?.anon) {
       return {
         anon: true,
+        other: true,
         self: false,
         gpus,
         queued,
         active: typeof r.active === "boolean" ? r.active : gpus > 0,
       };
     }
-    const rCrank = Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : myCrank;
-    const rPuse = typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : myPuse;
+    const isSelf = !!r?.self;
+    const isOther = !isSelf && !!r?.other;
+    // 他人缺失 crank / puse 时严禁回退到本人数据（#1187）：缺项保持 null 显示「—」
+    const rCrank = Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null);
+    const rPuse = typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : (isSelf ? myPuse : null);
+    const rWeight = typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null;
+    const rDeserved = typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null;
     return {
       anon: false,
-      self: !!r?.self,
-      user: String(r?.user || ""),
-      name: String(r?.name || r?.user || "?"),
+      other: isOther,
+      self: isSelf,
+      user: isSelf ? String(r?.user || "") : "",
+      name: String(r?.name || (isSelf ? (r?.user || "我") : "其他成员")),
       gpus,
       running: Math.max(0, Number(r?.running || 0)),
       queued,
-      weight: Number(r?.weight) > 0 ? Number(r.weight) : 1,
-      deserved: Math.max(0, Number(r?.deserved || 0)),
+      weight: rWeight,
+      deserved: rDeserved,
       active: typeof r?.active === "boolean" ? r.active : gpus > 0,
       puse: rPuse,
       crank: rCrank,
@@ -2005,38 +2039,45 @@ function poolAdminGpuBar(p, info) {
   return `<div class="pbar-box pool-slim-wrap">${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar pool-slim-bar", tip: `全池 ${totalGpus} 张在线 GPU：${statTxt}`})}<div class="pbar-leg">${leg.join("")}<span class="pbar-free-leg sm mut num">${esc(statTxt)}${helpTip("pool_weight")}</span></div></div>`;
 }
 function poolMemberRankings(p, info, opts) {
-  const anon = !!opts?.anon;
+  const memberView = !!(opts?.memberView || opts?.anon);
   const {hasStats, stats, totalGpus, contended, crankN, hlH} = info;
   const rkScope = info.rankScope || "本池";
   if (!hasStats) {
     return `<div class="pm-sec"><div class="pm-hd"><span class="sub" style="margin:0">成员实时用量</span></div><div class="pm-idle-note sm mut">— · 成员用量待下一轮采集刷新</div></div>`;
   }
   const renderNamedRow = (r, bg, isSelf) => {
-    const avIn = avatarInner(r.user || r.name);
+    const avIn = !r.other ? avatarInner(r.user || r.name) : {has: false, html: esc(pabbr(r.name))};
     const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
-    const rkBadge = fairRankBadge(r.crank, crankN, r.puse, r.weight, hlH, {cls: "pm-rk", scopeLabel: rkScope});
+    const rkBadge = r.crank != null && crankN >= 2
+      ? fairRankBadge(r.crank, crankN, r.puse, r.weight ?? 1, hlH, {cls: "pm-rk", scopeLabel: rkScope})
+      : (memberView && r.other && crankN >= 2 ? `<span class="badge b-mute num fair-rk pm-rk" ${tip("暂无本池竞争顺位")}>—</span>` : "");
     const meBadge = isSelf ? `<span class="badge b-ok pm-me">你</span>` : "";
-    const customW = Math.abs(r.weight - 1) > 1e-6;
-    const wBadge = `<span class="badge ${customW ? "b-ok" : "b-mute"} pm-w num" ${tip(`本池调度权重 ×${wtxt(r.weight)}，竞争保底参考约 ${gpuNum(r.deserved)} 卡`)}>×${wtxt(r.weight)}</span>`;
+    const hasW = r.weight != null && Number.isFinite(r.weight);
+    const hasDes = r.deserved != null && Number.isFinite(r.deserved);
+    const des = hasDes ? r.deserved : 0;
+    const customW = hasW && Math.abs(r.weight - 1) > 1e-6;
+    const wBadge = hasW
+      ? `<span class="badge ${customW ? "b-ok" : "b-mute"} pm-w num" ${tip(`本池调度权重 ×${wtxt(r.weight)}${hasDes ? `，竞争保底参考约 ${gpuNum(des)} 卡` : ""}`)}>×${wtxt(r.weight)}</span>`
+      : `<span class="badge b-mute pm-w num" ${tip("权重暂无")}>—</span>`;
     const pctInt = totalGpus > 0 ? Math.round(100 * r.gpus / totalGpus) : 0;
-    const inQ = Math.min(r.gpus, r.deserved);
-    const overQ = Math.max(0, r.gpus - r.deserved);
-    const duePct = totalGpus > 0 && r.deserved > 0 ? Math.min(100, 100 * r.deserved / totalGpus) : 0;
+    const inQ = hasDes ? Math.min(r.gpus, des) : r.gpus;
+    const overQ = hasDes ? Math.max(0, r.gpus - des) : 0;
+    const duePct = totalGpus > 0 && hasDes && des > 0 ? Math.min(100, 100 * des / totalGpus) : 0;
     const barSegs = [];
     if (totalGpus > 0 && inQ > 0) barSegs.push({w: 100 * inQ / totalGpus, bg});
     if (totalGpus > 0 && overQ > 0) barSegs.push({w: 100 * overQ / totalGpus, bg, cls: "pm-over"});
-    const barTip = `${r.name}：占 ${gpuNum(r.gpus)} / ${totalGpus} 卡（${pctInt}%），权重 ×${wtxt(r.weight)}，竞争保底参考约 ${gpuNum(r.deserved)} 卡`
+    const barTip = `${r.name}：占 ${gpuNum(r.gpus)} / ${totalGpus} 卡（${pctInt}%）${hasW ? `，权重 ×${wtxt(r.weight)}` : ""}${hasDes ? `，竞争保底参考约 ${gpuNum(des)} 卡` : ""}`
       + (overQ > 0.05 ? `\n超出保底参考 ${gpuNum(overQ)} 卡（斜纹段为池闲突发/超保底借用）` : "")
       + (r.queued > 0 ? `\n本池排队中 ${r.queued} 个正式任务` : "")
-      + "\n竖线为按池权重估算的竞争保底参考线";
+      + (hasDes ? "\n竖线为按池权重估算的竞争保底参考线" : "");
     const barHtml = totalGpus > 0
       ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip, marks: duePct > 0 ? `<b class="due pm-due" style="left:${duePct}%"></b>` : ""})
       : `<span class="sm mut">—</span>`;
     let devBadge = "";
-    if (contended && r.deserved > 0) {
-      if (r.gpus > r.deserved + 0.25) {
+    if (contended && hasDes && des > 0) {
+      if (r.gpus > des + 0.25) {
         devBadge = `<span class="badge b-warn pm-dev" ${tip("本池多人争卡期间，当前占卡高于竞争保底参考：不抢占在跑任务，新任务排队时优先让给低用成员")}>超用</span>`;
-      } else if (r.gpus < r.deserved - 0.25 && r.active) {
+      } else if (r.gpus < des - 0.25 && r.active) {
         devBadge = `<span class="badge b-ok pm-dev" ${tip("本池多人争卡期间，当前占卡低于竞争保底参考：有空卡时将优先获得放行")}>欠用</span>`;
       } else if (r.gpus > 0) {
         devBadge = `<span class="badge b-mute pm-dev" ${tip("本池多人争卡期间，当前占卡处于竞争保底参考附近")}>正常</span>`;
@@ -2049,7 +2090,8 @@ function poolMemberRankings(p, info, opts) {
     return `<div class="pm-row${isSelf ? " is-self" : ""}"><div class="pm-who">${av}${rkBadge}<b class="pm-nm">${esc(r.name)}</b>${meBadge}${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
   };
   const emptyMsg = Number(info.usedGpus || 0) > 0.05 ? "暂无成员占卡或排队" : "当前全池空闲，暂无成员占卡或排队";
-  if (anon) {
+  // 兼容极老离线匿名快照（user_stats 含 anon: true）：按匿名路径渲染；新快照已下发实名同池成员，走下方实名统一逻辑
+  if (memberView && stats.some(r => r.anon)) {
     const hd = `<div class="pm-hd"><span class="sub" style="margin:0">成员实时用量</span><span class="sm mut">他人已匿名 · 本人实色保底内、斜纹突发、竖线保底参考</span></div>`;
     const anyActive = stats.some(r => r.active || r.gpus > 0 || r.queued > 0);
     if (!anyActive) {
@@ -2077,11 +2119,14 @@ function poolMemberRankings(p, info, opts) {
     return `<div class="pm-sec">${hd}<div class="pm-list">${rowsHtml}</div>${idleHtml}</div>`;
   }
   if (!stats.length) return "";
-  const showInList = r => r.active || r.queued > 0 || Math.abs(r.weight - 1) > 1e-6;
+  const anyActive = stats.some(r => r.active || r.gpus > 0 || r.queued > 0);
+  const showInList = r => r.active || r.gpus > 0 || r.queued > 0
+    || (r.weight != null && Math.abs(r.weight - 1) > 1e-6)
+    || (memberView && r.self && anyActive);
   const active = stats.filter(showInList);
   const idle = stats.filter(r => !showInList(r));
   const activeHtml = active.length
-    ? `<div class="pm-list">${active.map((r, i) => renderNamedRow(r, poolMemColor(r.name || r.user, i), false)).join("")}</div>`
+    ? `<div class="pm-list">${active.map((r, i) => renderNamedRow(r, r.self ? "var(--accent)" : poolMemColor(r.name || r.user, i), !!r.self)).join("")}</div>`
     : `<div class="pm-idle-note sm mut">${emptyMsg}</div>`;
   let idleHtml = "";
   if (idle.length) {
@@ -2091,10 +2136,13 @@ function poolMemberRankings(p, info, opts) {
       ? `其余 ${idle.length} 人未占用（默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`
       : `共 ${idle.length} 位池成员（均未占用 · 默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`;
     const chips = idle.map((r, i) => {
-      const bg = poolMemColor(r.name || r.user, i);
+      const bg = r.self ? "var(--accent)" : poolMemColor(r.name || r.user, i);
       const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
-      const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight, hlH, rkScope)}` : "";
-      return `<span class="pm-ichip" ${tip(`${r.name}：权重 ×1 · 竞争保底参考约 ${gpuNum(r.deserved)} 卡${rkNote}`)}><i class="dot" style="background:${bg}"></i>${esc(r.name)}${rkHtml}</span>`;
+      const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight ?? 1, hlH, rkScope)}` : "";
+      const desNote = r.deserved != null ? ` · 竞争保底参考约 ${gpuNum(r.deserved)} 卡` : "";
+      const wNote = r.weight != null ? `权重 ×${wtxt(r.weight)}` : "权重暂无";
+      const meTag = r.self ? ` <span class="badge b-ok pm-me">你</span>` : "";
+      return `<span class="pm-ichip" ${tip(`${r.name}：${wNote}${desNote}${rkNote}`)}><i class="dot" style="background:${bg}"></i>${esc(r.name)}${meTag}${rkHtml}</span>`;
     }).join("");
     idleHtml = `<details class="dfold pool-idle-mems" data-pfold="${esc(fKey)}"${openAttr}><summary class="sm mut">${esc(sumLbl)}</summary><div class="pm-ichips">${chips}</div></details>`;
   }
@@ -2260,7 +2308,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   } else {
     const usrInfo = poolUserViewData(p, hostsById);
     slimBarHtml = poolUserGpuBar(p, usrInfo);
-    leftBodyHtml = poolUserSummaryGrid(p, usrInfo, now) + poolMemberRankings(p, usrInfo, {anon: true}) + resBarsHtml;
+    leftBodyHtml = poolUserSummaryGrid(p, usrInfo, now) + poolMemberRankings(p, usrInfo, {memberView: true}) + resBarsHtml;
   }
   const rightHistHtml = poolHistPanel(p, adminView);
   const rfKey = `racks:${p.id}`, rfOpen = poolRacksIsOpen(p.id) ? " open" : "";
@@ -3139,7 +3187,8 @@ function rankTip(x, ws) {
   if (isOtherJob(x)) {
     const sm = waitStateMeta(x);
     const rN = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
-    const lines = [rN != null ? `他人排队 · 排第 ${rN}` : "他人排队"];
+    const oLbl = otherJobLabel(x, "wait");
+    const lines = [rN != null ? `${oLbl} · 排第 ${rN}` : oLbl];
     if (x.pos?.barrier) lines.push(`等满 ${cap} 分钟已成屏障：后面的仅放其放行前跑得完的任务`);
     if (x.since) lines.push(`已等 ${dur(D.generated - x.since)}`);
     lines.push(`状态：${sm.why}`);
@@ -3161,10 +3210,10 @@ function rankTip(x, ws) {
     : same.find(y => y.pos?.n === P.n - 1);
   const sp = y => !isOtherJob(y) && D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
   const mate = !!prev && !isOtherJob(prev) && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
-  const prevName = !prev ? "" : isOtherJob(prev) ? "他人排队" : (prev.project === x.project ? prev.name : pname(prev.project));
+  const prevName = !prev ? "" : isOtherJob(prev) ? otherJobLabel(prev, "wait") : (prev.project === x.project ? prev.name : pname(prev.project));
   const pp = prev?.pos;
   const ahead = !prev ? "没有排在它前面的"
-    : isOtherJob(prev) ? `前面是他人排队${pp?.barrier ? "（已成屏障）" : ""}`
+    : isOtherJob(prev) ? `前面是${prevName}${pp?.barrier ? "（已成屏障）" : ""}`
     : !pp ? `前面是 ${prevName}`
     : pp.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
     : !mate && (pp.puse ?? 0) < (P.puse ?? 0) - 1e-9
@@ -3186,7 +3235,7 @@ function rankTip(x, ws) {
     ...(P.ratio != null ? [`轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`] : [ahead]),
     `已等 ${x.since ? dur(D.generated - x.since) : "—"}`
       + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：后面的只放它放行前跑得完的`
-      : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先`
+      : (P.behind || P.behind_person) ? `；让位：${behindDesc(P, pname)} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先`
       : P.hold_host ? `，已由主机 ${P.hold_host} 预约排空，本机不陪等`
       : (x.since && D.generated - x.since < cap * 60) ? `，还没等满 ${cap} 分钟` : ""),
     `在等：${x.why}`].join("\n");

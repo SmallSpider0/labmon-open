@@ -1966,18 +1966,20 @@ module.exports = function register(ctx) {
     ok(!smPool.includes("待迁") && !page(SM, "#/").includes("待迁"), "部署那次的迁移删了：池卡与总览不再写待迁");
     ok(!admPool.includes("调度方式"), "池卡没有调度方式");
 
-    // 2. 本池普通成员（OVUP）算力池页：顶部 3 色实时卡位条 + 1 行资源水位摘要 + 3 格可用算力卡 + 匿名化成员实时用量 + 折叠机架，无全员彩虹条、无编辑按钮、无他人身份泄露
+    // 2. 本池普通成员（OVUP）算力池页（#1187）：顶部 3 色实时卡位条 + 1 行资源水位摘要 + 3 格可用算力卡 + 同池成员实名实时用量（含权重与顺位、无重复空闲计数）+ 折叠机架，无全员彩虹条、无编辑按钮、无账号键或他人项目泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
     const uPool = page(UM, "#/pool");
-    clean(uPool, "#455/#1120/#1130 普通池成员算力池页");
+    clean(uPool, "#455/#1120/#1130/#1187 普通池成员算力池页");
     has(uPool, "pool-slim-bar"); has(uPool, "我的可用算力"); has(uPool, "各主机与每张卡明细");
     has(uPool, "实时资源水位"); has(uPool, "×2");
-    has(uPool, "成员实时用量"); has(uPool, "他人已匿名 · 本人实色保底内、斜纹突发、竖线保底参考");
+    has(uPool, "成员实时用量"); has(uPool, "实色为保底内 · 斜纹为超保底突发 · 竖线为保底参考");
     has(uPool, 'class="pm-row is-self"'); has(uPool, 'pm-me">你</span>');
-    has(uPool, "其他成员 1"); has(uPool, "其他成员 2"); has(uPool, "其余 1 位成员当前未占用");
+    has(uPool, "PERSON3"); has(uPool, "PERSON5"); has(uPool, "其余 1 人未占用");
+    ok(!uPool.includes("其余 1 位成员当前未占用"), "实名成员行已包含未占用成员，不得再重复叠加 idle_other_count");
+    ok(!uPool.includes("其他成员 1") && !uPool.includes("他人已匿名"), "新快照普通池成员不再使用旧匿名编号");
     ok(!uPool.includes("成员调度份额") && !uPool.includes("pool-wbar"), "普通池成员不渲染全员彩虹权重条");
     ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
-    ok(!uPool.includes("amy、bob") && !uPool.includes("PERSON3") && !uPool.includes("PERSON4") && !uPool.includes("PERSON5"), "普通池成员不得看到他人成员名单");
+    ok(!uPool.includes("amy、bob") && !uPool.includes("proj-b"), "普通池成员不得看到成员账号清单或他人项目名");
 
     // 3. 管理员打开编辑抽屉：单一合并的「池成员与调度权重」列表（步进、点击直输、管理员纳入、恢复均分与保存载荷；无重复滑块与快捷档按钮）
     page(A, "#/pool/edit/shared");
@@ -2316,18 +2318,18 @@ module.exports = function register(ctx) {
     }, {away: false, until: ""})`);
     has(bSay1, "最多用到显存 8 GiB", "单卡 borrowSay 历史峰值保持原样");
     ok(!bSay1.includes("全卡合计显存"), "单卡 borrowSay 不应赘述全卡合计");
-    // 6. 普通用户隐私脱敏隔离
+    // 6. 普通用户隐私脱敏隔离与同池成员实名透明（#1187）
     const U = accCtx(OVMGU, {...OWNER_ME, hosts: ["gpu4-a", "gpu1-b", "gpu1-c", "gpu8-d"], pools: ["pool:mix", "pool:maint"], pool_member: true}, "#/pool");
     const hPoolU = page(U, "#/pool");
-    clean(hPoolU, "#889 普通用户多卡算力池页");
+    clean(hPoolU, "#889/#1187 普通用户多卡算力池页");
     has(hPoolU, 'class="pslot hold"', "普通用户算力池页应看到留卡排空槽位");
     has(hPoolU, "为 4 卡独占任务排空留卡", "普通用户算力池页应显示脱敏留卡原因");
-    has(hPoolU, "他人占用", "普通用户算力池页应将他人占卡脱敏为他人占用");
-    has(hPoolU, "他人排队", "普通用户算力池页应将他人排队脱敏为他人排队");
-    has(hPoolU, "成员实时用量", "普通用户多卡算力池页应展示匿名成员实时用量");
-    has(hPoolU, "其他成员 1"); has(hPoolU, "其他成员 2"); has(hPoolU, "其余 2 位成员当前未占用");
-    ok(!hPoolU.includes("bob_mp4_excl") && !hPoolU.includes("sec_repo") && !hPoolU.includes("proj-b") && !hPoolU.includes("PERSON3") && !hPoolU.includes("PERSON4") && !hPoolU.includes("PERSON5") && !hPoolU.includes("PERSON6"),
-      "普通用户算力池页严禁泄露他人留卡/排队任务名、项目名、路径或成员姓名");
+    has(hPoolU, "成员实时用量", "普通用户多卡算力池页应展示成员实时用量");
+    has(hPoolU, "PERSON3"); has(hPoolU, "PERSON5"); has(hPoolU, "PERSON6");
+    has(hPoolU, "其余 2 人未占用");
+    ok(!hPoolU.includes("其余 2 位成员当前未占用"), "同池实名行已包含未占用成员，不得重复叠加 idle_other_count");
+    ok(!hPoolU.includes("bob_mp4_excl") && !hPoolU.includes("sec_repo") && !hPoolU.includes("proj-b"),
+      "普通用户算力池页严禁泄露他人留卡/排队任务名、项目名或路径");
     // 7. XSS 转义检查
     const SE = clone(OVMG);
     SE.hosts[0].status.info.gpus[0].name = "A100 " + BAD;
@@ -4192,7 +4194,7 @@ function registerGuiSimplificationA(ctx) {
     run(A, 'poolRacksSetOpen("shared", false); render(false)');
     ok(!el(A, "view").innerHTML.includes('data-pfold="racks:shared" open'), "收起机架明细后应持久化回默认折叠");
 
-    // 2. 普通用户视角：默认已在「我的 vs 他人」Tab，支持点击图例独看「我的占用」/「他人合计」并严格零泄露他人姓名
+    // 2. 普通用户视角（#1187）：兼容旧无 members 快照（他人合计），同时验证新版 usage.members 同池实名堆叠绝不与 others 双算且余量归「其他/已退池」
     const SU = structuredClone(OV);
     delete SU.proj_meta;
     SU.projects = SU.projects.filter(p => p.id === "proj-a");
@@ -4203,20 +4205,17 @@ function registerGuiSimplificationA(ctx) {
     const bobMe = {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true};
     const U = accCtx(SU, bobMe);
     const hU0 = page(U, "#/pool");
-    clean(hU0, "#1167 普通用户算力池页默认我的 vs 他人");
+    clean(hU0, "#1167/#1187 普通用户算力池页默认成员占用");
     ok(!hU0.includes('class="pool-multi-bar"'), "单池时不应渲染顶部多池汇总条");
     const uTabOrder = [...hU0.matchAll(/data-ph-tab="([^"]+)"/g)].map(m => m[1]);
     ok(uTabOrder.join(",") === "usage,gpu,vram,cpu,mem", "普通用户 Tab 顺序应为 usage 首位");
     has(hU0, 'class="ph-tab on" role="tab" aria-selected="true" data-ph-tab="usage"');
-    has(hU0, ">我的 vs 他人</button>");
-    ok(!hU0.includes(">成员占用</button>"), "普通用户 Tab 应显示我的 vs 他人而非成员占用");
+    has(hU0, ">成员占用</button>");
     ok(!hU0.includes('class="ph-sub"'), "普通用户不应含独立 .ph-sub 副栏");
     has(hU0, "我的占用"); has(hU0, "他人合计"); has(hU0, "ph-hatch-");
-    ok(!hU0.includes("Alice") && !hU0.includes("Bob"), "普通用户堆叠图及图例绝不得泄露他人姓名");
     const tipUUse = run(U, 'PHKG["ph:shared:24h:usage:gpu"].at(5)');
     has(tipUUse, "我的占用：0.5 卡"); has(tipUUse, "他人合计：2.5 卡");
-    ok(!tipUUse.includes("Alice") && !tipUUse.includes("Bob"), "普通用户悬停读数绝不得泄露他人姓名");
-    // 普通用户点击「我的占用」独看 -> 再切「他人合计」 -> 再次点击恢复，全程零泄露
+    // 普通用户点击「我的占用」独看 -> 再切「他人合计」 -> 再次点击恢复
     fire(U, "click", mkLegBtn("mine"));
     const hUMine = el(U, "view").innerHTML;
     clean(hUMine, "#1167 普通用户聚焦我的占用");
@@ -4225,17 +4224,45 @@ function registerGuiSimplificationA(ctx) {
     has(hUMine, 'class="ph-dot"');
     const tipUMine = run(U, 'PHKG["ph:shared:24h:usage:gpu:mine"].at(5)');
     has(tipUMine, "我的占用 等效占卡：0.5 卡"); has(tipUMine, "近 24 小时累计：9.2 卡·时");
-    ok(!hUMine.includes("Alice") && !hUMine.includes("Bob") && !tipUMine.includes("Alice") && !tipUMine.includes("Bob"),
-      "普通用户聚焦我的占用绝不得泄露他人姓名");
     fire(U, "click", mkLegBtn("others"));
     const hUOth = el(U, "view").innerHTML;
     has(hUOth, 'class="ph-leg-btn on" aria-pressed="true" data-ph-focus="others"');
     const tipUOth = run(U, 'PHKG["ph:shared:24h:usage:gpu:others"].at(5)');
     has(tipUOth, "他人合计 等效占卡：2.5 卡");
-    ok(!hUOth.includes("Alice") && !hUOth.includes("Bob") && !tipUOth.includes("Alice") && !tipUOth.includes("Bob"),
-      "普通用户聚焦他人合计绝不得泄露他人姓名");
     fire(U, "click", mkLegBtn("others"));
     ok(run(U, 'poolHistState("shared").focus === null'), "普通用户再点他人合计应恢复堆叠视图");
+    // 2b. 新版 #1187 usage.members 同池实名历史曲线：others 包含 members + 已退池余量，严禁双算
+    const serMemExact = mkSer("24h", false);
+    serMemExact.usage.members = [
+      {label: "Bob", gpu_h: 18.4, cpu_h: 64.0, gpu: serMemExact.ts.map(() => 2.5), cpu: serMemExact.ts.map(() => 10.0)},
+    ];
+    const SUExact = structuredClone(SU);
+    SUExact._pool_series = {shared: {"24h": serMemExact}};
+    const UExact = accCtx(SUExact, bobMe);
+    const hUExact = page(UExact, "#/pool");
+    clean(hUExact, "#1187 普通用户实名历史曲线（无余量）");
+    has(hUExact, "我的占用"); has(hUExact, "Bob");
+    ok(!hUExact.includes("他人合计") && !hUExact.includes("其他/已退池"), "others 等于 members 之和时不得渲染多余的他人合计或已退池分片");
+    const tipExact = run(UExact, 'PHKG["ph:shared:24h:usage:gpu"].at(5)');
+    has(tipExact, "合计 3.0 卡", "mine(0.5) + Bob(2.5) = 3.0 卡，严禁把 others(2.5) 重复相加为 5.5 卡：" + tipExact);
+    has(tipExact, "Bob：2.5 卡");
+    fire(UExact, "click", mkLegBtn("m:0"));
+    const tipSoloBob = run(UExact, 'PHKG["ph:shared:24h:usage:gpu:m:0"].at(5)');
+    has(tipSoloBob, "Bob 等效占卡：2.5 卡"); has(tipSoloBob, "近 24 小时累计：18.4 卡·时");
+    // 2c. others > sum(members)：差额单独展示为「其他/已退池」斜纹段，总和仍精确等于 mine + others
+    const serMemRest = mkSer("24h", false);
+    serMemRest.usage.members = [
+      {label: "Bob", gpu_h: 11.0, cpu_h: 32.0, gpu: serMemRest.ts.map(() => 1.5), cpu: serMemRest.ts.map(() => 5.0)},
+    ];
+    const SURest = structuredClone(SU);
+    SURest._pool_series = {shared: {"24h": serMemRest}};
+    const URest = accCtx(SURest, bobMe);
+    const hURest = page(URest, "#/pool");
+    clean(hURest, "#1187 普通用户实名历史曲线（含已退池余量）");
+    has(hURest, "Bob"); has(hURest, "其他/已退池");
+    const tipRest = run(URest, 'PHKG["ph:shared:24h:usage:gpu"].at(5)');
+    has(tipRest, "合计 3.0 卡", "mine(0.5) + Bob(1.5) + 余量(1.0) = 3.0 卡，严禁双算：" + tipRest);
+    has(tipRest, "Bob：1.5 卡"); has(tipRest, "其他/已退池：1.0 卡");
     // 离开算力池路由应自动复位聚焦态
     fire(U, "click", mkLegBtn("mine"));
     ok(run(U, 'poolHistState("shared").focus === "mine"'));

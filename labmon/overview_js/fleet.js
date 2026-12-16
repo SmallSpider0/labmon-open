@@ -797,9 +797,14 @@ function hostWorkSec(h, {srv = null} = {}) {
   const items = [];
   for (const j of run) {
     if (isOtherJob(j)) {
-      const u = j.use || {};
-      const om = [u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "", u.cores != null ? `${g1s(u.cores)} 核` : ""].filter(Boolean).join(" · ");
-      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">他人占用</span></div>${om ? `<div class="sm mut">${esc(om)}</div>` : ""}</div>`);
+      const u = j.use || {}, e = etaOf({...j, h});
+      const om = [
+        u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "",
+        u.cores != null ? `${g1s(u.cores)} 核` : "",
+        typeof j.prog_pct === "number" && Number.isFinite(j.prog_pct) ? `进度 ${Math.max(0, Math.min(100, Math.round(j.prog_pct)))}%` : "",
+        e ? (e.rem < 0 ? `超时 ${dur(-e.rem)}` : `预计 ${tsHM(e.ts)} 完`) : "",
+      ].filter(Boolean).join(" · ");
+      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">${esc(otherJobLabel(j, "run"))}</span></div>${om ? `<div class="sm mut">${esc(om)}</div>` : ""}</div>`);
     } else {
       const pn = j.project ? projName(j.project) : "", u = j.use || {}, e = etaOf({...j, h});
       const gList = (j.gpus || []).map(x => gpuIdx[x] ?? x).join(",");
@@ -817,12 +822,13 @@ function hostWorkSec(h, {srv = null} = {}) {
   }
   for (const w of wait) {
     if (isOtherJob(w)) {
-      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="mut">他人排队</span></div></div>`);
+      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="mut">${esc(otherJobLabel(w, "wait"))}</span></div></div>`);
     } else {
       const pn = w.project ? projName(w.project) : "";
       const pos = w.pos ? `<span class="sm mut">第 ${w.pos.n}${w.pos.barrier ? " · 屏障" : ""}</span>` : "";
       const ex = w.excl ? `<span class="badge b-warn">独占</span>` : "";
-      const wMeta = [w.why || "", w.since ? `已等 ${dur(now - w.since)}` : "", w.start ? (w.start <= now + 60 ? "预计马上开始" : `预计 ${ts(w.start)} 开始`) : ""].filter(Boolean).join(" · ");
+      const bd = w.pos ? behindDesc(w.pos, pname) : "";
+      const wMeta = [bd ? `让位：${bd}` : (w.why || ""), w.since ? `已等 ${dur(now - w.since)}` : "", w.start ? (w.start <= now + 60 ? "预计马上开始" : `预计 ${ts(w.start)} 开始`) : ""].filter(Boolean).join(" · ");
       items.push(`<div class="dw"><div class="row wrap"><span class="badge b-warn">排队</span>${pn}<b>${esc(w.name || w.job || "等待任务")}</b>${ex}${pos}</div>${wMeta ? `<div class="sm mut">${esc(wMeta)}</div>` : ""}</div>`);
     }
   }
@@ -1837,7 +1843,7 @@ function workerSec(x) {
   if (!h) return "";
   const hid = h.id, run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), dh = DH.host(hid), hp = `#/host/${encodeURIComponent(hid)}`;
   const kv = [["状态", x.error || !h.worker_up ? `<span style="color:var(--warn)">${esc(x.error || wkDownWord(h))}</span>` : `在写状态 <span class="mut">${dur(h.age || 0)} 前</span>`],
-    ["在跑", run.length ? run.map(j => isOtherJob(j) ? "他人占用" : projName(j.project) + esc(j.name)).join("、") : `<span class="mut">没有任务</span>`],
+    ["在跑", run.length ? run.map(j => isOtherJob(j) ? esc(otherJobLabel(j, "run")) : projName(j.project) + esc(j.name)).join("、") : `<span class="mut">没有任务</span>`],
     ["排队", wait.length ? `${wait.length} 个` : `<span class="mut">没有</span>`], ...rc ? [["续租", rc]] : [],
     ...al.length ? [["告警", `<a href="${esc(dh)}" data-drw="${esc(dh)}" style="color:var(--bad)" ${tip(al.join("\n"))}>${al.length} 条</a>`]] : []];
   return dSec("worker", kvHtml(kv) + `<div class="rn"><button type="button" class="btn" data-drw="${esc(dh)}">调度与任务详情</button><a class="btn" href="${hp}">完整主机页</a></div>`, `<span class="sm mut">任务、队列、资源曲线可在抽屉就地查看或展开完整页</span>`);

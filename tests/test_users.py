@@ -767,7 +767,7 @@ class ViewTest(UsersBase, SmallTest):
         self.assertEqual(len(v["hosts"]), 1)
         self.assertEqual(v["hosts"][0]["id"], "h")
         self.assertEqual(v["hosts"][0]["status"]["running"], [{
-            "other": True, "kind": "queue", "project": None, "name": None,
+            "other": True, "person": None, "kind": "queue", "project": None, "name": None,
             "gpus": [], "gpu_n": 0, "t0": None, "hold": False, "excl": None, "use": {}, "acct": None, "vrel": None,
         }])
         self.assertNotIn("python train.py", json.dumps(v["hosts"], ensure_ascii=False))
@@ -1398,7 +1398,7 @@ class ViewTest(UsersBase, SmallTest):
             self.assertNotIn(forbidden, aw)
         self.assertEqual([q["project"] for q in st["queues"]], ["my-proj"])
         self.assertEqual([t["project"] for t in st["todo"]], ["my-proj"])
-        self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj"])
+        self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj", None])
         self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
         self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
         self.assertEqual([x["jobs"] for x in st["shared_lists"]], ["jobs/s.txt"])
@@ -1482,7 +1482,7 @@ class ViewTest(UsersBase, SmallTest):
         self.assertEqual(len(v["occ"]["shared-1"]), 2)
         self.assertEqual(v["occ"]["shared-1"][0]["p"], "my-proj")
         self.assertEqual(v["occ"]["shared-1"][1], {
-            "p": None, "n": "他人占用", "lane": None, "t0": T0 - 200, "t1": T0 + 200,
+            "p": None, "person": None, "n": "他人占用", "lane": None, "t0": T0 - 200, "t1": T0 + 200,
             "g": [1], "st": "plan", "other": True,
         })
 
@@ -1498,8 +1498,8 @@ class ViewTest(UsersBase, SmallTest):
         }
         got = U.clean_occ(raw, {"mine"})
         self.assertEqual(got["h1"][0]["after"], [[None, "他人任务"], ["mine", "j0"]])
-        self.assertEqual(got["h1"][1], {"p": None, "n": "他人占用", "lane": None, "t0": 150, "t1": 300, "g": [0, 1], "st": "run", "other": True})
-        self.assertEqual(got["h1"][2], {"p": None, "n": "他人占用", "lane": None, "t0": 200, "t1": 400, "g": [], "st": "plan", "other": True})
+        self.assertEqual(got["h1"][1], {"p": None, "person": None, "n": "他人占用", "lane": None, "t0": 150, "t1": 300, "g": [0, 1], "st": "run", "other": True})
+        self.assertEqual(got["h1"][2], {"p": None, "person": None, "n": "他人占用", "lane": None, "t0": 200, "t1": 400, "g": [], "st": "plan", "other": True})
         self.assertEqual(U.clean_occ(None, {"mine"}), {})
 
     def test_related_blocks_other_project_events_on_shared_host(self):
@@ -1534,7 +1534,7 @@ class ViewTest(UsersBase, SmallTest):
         kept = [r["msg"] for r in rows if see(r)]
         self.assertEqual(kept, [
             "shared-1 掉线", "shared-1 恢复", "换了新容器", "内存闸门关闭", "worker 启动",
-            "开始 my_job", "完成 my_job", "暂停 mine", "多项目配置",
+            "开始 my_job", "完成 my_job", "暂停 mine",
         ])
 
 
@@ -2920,7 +2920,7 @@ worker_home = "/data/w"
         self.assertEqual(ov, orig)
         for vu in (vu1, vu2):
             lns = vu["hosts"][0]["status"]["plan"]["lanes"]
-            self.assertEqual([(l.get("eta_hi")) for l in lns], [int(T0 + 5400), None])
+            self.assertEqual([(l.get("eta_hi")) for l in lns], [int(T0 + 5400), None, None])
             self.assertNotIn("bob-p", json.dumps(vu, ensure_ascii=False))
         self.assertEqual([len(v["hosts"][0]["status"]["plan"]["lanes"]) for v in (va1, va2)], [3, 3])
 
@@ -3336,7 +3336,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             self.assertEqual(lns[0]["jobs"][0]["after"], [[None, "他人任务"]])
 
     def test_pool_user_stats_redaction_and_my_stat_projection(self):
-        """#1120/#1130：管理员得完整 user_stats；普通成员得严格白名单脱敏 user_stats（本人行无 pk/admin + 4 键匿名活跃他人行）与 idle_other_count，零泄露他人身份/权重/保底/在跑数。"""
+        """#1120/#1130：管理员得完整 user_stats；普通成员只见同池人员汇总，禁止账号与项目标识。"""
         from labmon import config as CF
         boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "kb")
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
@@ -3376,27 +3376,20 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             self.assertNotIn(hidden_k, pa)
         self.assertEqual(pa["active_w"], 3.0)
         self.assertEqual(pa["my_stat"], {"gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved_all": 4.0, "deserved_active": 5.3})
-        self.assertEqual(pa["idle_other_count"], 1)
         self.assertEqual(pa["user_stats"], [
-            {"anon": True, "gpus": 5.0, "queued": 7, "active": True},
+            {"other": True, "name": "Bob", "gpus": 5.0, "running": 4, "queued": 7, "weight": 1, "deserved": 2.0, "active": True},
             {"self": True, "user": "amy", "name": "Amy", "gpus": 3.0, "running": 2, "queued": 1, "weight": 2, "deserved": 4.0, "active": True},
+            {"other": True, "name": "Carol", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 2.0, "active": False},
         ])
-        dumped_amy = json.dumps(pa, ensure_ascii=False)
-        for secret in ("Bob", "bob", "Carol", "carol", "pk-bob", "pk-amy", "pk-carol", '"pk"', '"admin"', '"members"', '"shares"', '"member_weights"'):
-            self.assertNotIn(secret, dumped_amy)
+        for secret in ("bob", "carol", "pk-amy", '"pk"', '"admin"', '"members"', '"shares"', '"member_weights"'):
+            self.assertNotIn(secret, json.dumps(pa, ensure_ascii=False))
         pc = vu_carol["pool"]["pools"][0]
-        self.assertEqual(pc["idle_other_count"], 0)
-        self.assertEqual(pc["user_stats"], [
-            {"anon": True, "gpus": 5.0, "queued": 7, "active": True},
-            {"anon": True, "gpus": 3.0, "queued": 1, "active": True},
-            {"self": True, "user": "carol", "name": "Carol", "gpus": 0.0, "running": 0, "queued": 0, "weight": 1, "deserved": 2.0, "active": False},
-        ])
-        for secret in ("Amy", "amy", "Bob", "bob", '"pk"', '"admin"'):
-            self.assertNotIn(secret, json.dumps(pc, ensure_ascii=False))
+        self.assertEqual([r.get("user") for r in pc["user_stats"]], [None, None, "carol"])
+        self.assertEqual([r["name"] for r in pc["user_stats"]], ["Bob", "Amy", "Carol"])
         self.assertIsNone(vu_out["pool"])
 
-    def test_pool_anon_user_stats_side_channel_legacy_and_wildcard_fallback(self):
-        """#1130：同分他人行完全同构防字典序/权重/在跑数侧信道；老快照缺 user_stats 不伪造；全员池 * 本人未入表由 my_stat 兜底。"""
+    def test_pool_member_stats_legacy_and_wildcard_fallback(self):
+        """#1130：同分他人行仅按显示名排序；老快照缺 user_stats 不伪造；全员池 * 本人未入表由 my_stat 兜底。"""
         from labmon import config as CF
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
@@ -3418,18 +3411,15 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
         with mock.patch.object(CF, "pools", return_value=pm), mock.patch.object(U, "person_of", return_value=("AmyDisplay", None)):
             vu = U.view(amy, snap, U.Access(set(), {"h1"}, {"h1"}))
         p_out = vu["pool"]["pools"][0]
-        self.assertEqual(p_out["idle_other_count"], 1)
-        anon_rows = [r for r in p_out["user_stats"] if r.get("anon")]
-        self.assertEqual(len(anon_rows), 2)
-        self.assertEqual(anon_rows[0], anon_rows[1])
-        self.assertEqual(set(anon_rows[0].keys()), {"anon", "gpus", "queued", "active"})
+        others = [r for r in p_out["user_stats"] if r.get("other")]
+        self.assertEqual([(r["name"], r["weight"]) for r in others], [("Bob", 1), ("Zoe", 3), ("IdleHi", 5)])
         self_rows = [r for r in p_out["user_stats"] if r.get("self")]
         self.assertEqual(self_rows, [{
             "self": True, "user": "amy", "name": "AmyDisplay", "gpus": 0.0, "running": 0,
             "queued": 0, "weight": 1, "deserved": 2.0, "active": False,
         }])
         dumped = json.dumps(p_out, ensure_ascii=False)
-        for secret in ("Zoe", "zoe", "Bob", "bob", "IdleHi", "idle_hi", '"pk"', '"admin"'):
+        for secret in ("zoe", "bob", "idle_hi", '"pk"', '"admin"'):
             self.assertNotIn(secret, dumped)
         legacy = copy.deepcopy(snap)
         del legacy["pool"]["pools"][0]["user_stats"]
@@ -3440,7 +3430,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             self.assertNotIn(k, pl)
 
     def test_pool_and_sched_clarity_fields_redaction_and_idempotency(self):
-        """#1151：普通用户 view 严格保留本人顺位与零隐私聚合指标，绝不泄露他人姓名/项目/权重/顺位，二次投影幂等且跨查看者隔离。"""
+        """#1151：普通用户 view 展示同池成员姓名和顺位，绝不泄露项目与账号，二次投影幂等且跨查看者隔离。"""
         from labmon import config as CF, overview as O, pool as PO
         t_now = 1795142000.0
         um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
@@ -3478,11 +3468,12 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
                 p_out = vu["pool"]["pools"][0]
                 self.assertEqual((p_out["crank_n"], p_out["my_stat"]["crank"], p_out["my_stat"]["puse"]), (2, 1, 10.0))
                 self.assertEqual((p_out["next_free_ts"], p_out["max_card_free_mb"], p_out["util_24h"]), (int(t_now + 1200), 32756, 70.0))
-                anon_rows = [r for r in p_out["user_stats"] if r.get("anon")]
-                self.assertEqual((len(anon_rows), set(anon_rows[0].keys())), (1, {"anon", "gpus", "queued", "active"}))
+                peer, = [r for r in p_out["user_stats"] if r.get("other")]
+                self.assertEqual((peer["name"], peer["crank"], peer["puse"]), ("Bob", 2, 8.0))
+                self.assertEqual(vu["hosts"][0]["status"]["running"][0]["person"], "Bob")
                 self.assertEqual((vu["sched"]["crank_n"], len(vu["sched"]["projects"]), vu["sched"]["projects"][0]["crank"]), (2, 1, 1))
                 dumped = json.dumps({"pool": vu["pool"], "sched": vu["sched"]}, ensure_ascii=False)
-                for secret in ("bob", "Bob", "p-bob", "b_secret"):
+                for secret in ("bob", "p-bob", "b_secret"):
                     self.assertNotIn(secret, dumped)
                 # 完整 U.view -> U.view：同查看者幂等，跨查看者严禁泄露上一查看者的 people_w/cpeople_w/my_stat
                 vu2 = U.view(amy, vu, acc_a)
@@ -3557,6 +3548,98 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             sc_nan["projects"][0]["gpu_active"] = True
             va_nan = U.view(boss, {**snap, "hosts": [h_pub_nan, h_priv], "sched": sc_nan})
             self.assertEqual((va_nan["sched"]["crank_n"], va_nan["sched"]["projects"][0]["crank"]), (0, None))
+
+
+class CollaborationViewTest(UsersBase, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.who = U.Ident("amy", "user", frozenset({"read"}), "session", "a")
+        self.acc = U.Access({"mine"}, {"node"}, {"node"})
+        self.job = {"project": "secret-id", "name": "secret-task", "root": "/secret-path", "queue": "secret-list",
+                    "t0": T0 - 600, "est_min": 1, "cmd": "secret-command", "tail": ["secret-tail"], "log": "secret-log",
+                    "pid": 9876543, "acct": {"ram": 2, "unknown": "secret-acct"}}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": {
+            "amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: {"secret-id": "bob", "mine": "amy"}.get(p)))
+
+    def snapshot(self, st):
+        from labmon import overview as O
+        h = fixtures.host_entry({"id": "node", "label": "节点"}, {"t": T0, "info": {"gpus": []}, **st})
+        return {"hosts": [h], "generated": T0, "occ": O.occupancy([h], [], T0 - 3600),
+                "projects": [{"id": "secret-id", "title": "secret-title", "owner": "bob"}]}
+
+    def test_display_eta_matches_occ_and_plan(self):
+        j = self.job
+        lane = {**j, "jobs": [{"name": j["name"], "run": True, "t0": j["t0"], "t1": T0 + 900}]}
+        q = {**j, "jobs": j["queue"], "dur": {j["name"]: {"min": 18}}}
+        for tier, expected in enumerate((T0 + 1500.5, T0 + 900, T0 + 480, T0 - 540)):
+            with self.subTest(tier=tier):
+                prog = {"eta_ts": T0 + 1500.5, "progress": [3, 8, "secret-unit"], "eta_source": "secret-log"}
+                snap = self.snapshot({"running": [{**j, "prog": prog if tier == 0 else {}}],
+                                      "external": [{**j, "name": "secret-ext", "prog": prog}],
+                                      "queues": [q] if tier <= 2 else [], "plan": {"lanes": [lane] if tier <= 1 else []}})
+                orig = copy.deepcopy(snap)
+                for lite in (True, False):
+                    v = U.view(self.who, snap, self.acc, lite=lite)
+                    st = v["hosts"][0]["status"]
+                    row = st["running"][0]
+                    self.assertEqual((row["t1"], row["person"]), (expected, "Bob"))
+                    self.assertEqual((st["external"][0]["t1"], st["external"][0]["prog_pct"]), (T0 + 1500.5, 38))
+                    if tier <= 1:
+                        run = st["plan"]["lanes"][0]["jobs"][0]
+                        self.assertEqual((run["person"], run["t1"]), ("Bob", expected))
+                    self.assertEqual((v["occ"]["node"][0]["person"], v["occ"]["node"][0]["t1"]), ("Bob", expected))
+                    self.assertEqual(v["occ"], U.view_occ(self.who, snap, acc=self.acc)["occ"])
+                    self.assertNotIn("secret-", json.dumps(v))
+                    self.assertNotIn("9876543", json.dumps(v))
+                self.assertEqual(orig, snap)
+
+    def test_first_running_match_and_missing_identity(self):
+        lanes = [{"project": p, "jobs": [{"name": "secret-task", "run": True, "t1": ts}]}
+                 for p, ts in (("secret-other", T0 + 30), ("secret-id", T0 + 90))]
+        snap = self.snapshot({"running": [self.job], "plan": {"lanes": lanes}})
+        st = U.view(self.who, snap, self.acc)["hosts"][0]["status"]
+        self.assertEqual(st["running"][0]["t1"], T0 + 30)
+        self.assertIsNone(st["plan"]["lanes"][0]["person"])
+        self.assertEqual(st["plan"]["lanes"][1]["jobs"][0]["t1"], T0 + 30)
+
+    def test_phase_suppresses_even_static_fallback(self):
+        for phase in ("provisioning", "staging", "postprocess", "grace"):
+            field = "phase" if phase in ("staging", "grace") else "ephemeral_phase"
+            job = {**self.job, field: phase, "prog": {"eta_ts": T0 + 900}, "t1": T0 + 60}
+            snap = self.snapshot({"running": [job], "plan": {"lanes": [{**job, "jobs": [{**job, "run": True}]}]}})
+            v = U.view(self.who, snap, self.acc, lite=True)
+            st = v["hosts"][0]["status"]
+            for row in (st["running"][0], st["plan"]["lanes"][0]["jobs"][0], v["occ"]["node"][0]):
+                self.assertNotIn("t1", row)
+                self.assertNotIn("est_min", row)
+
+    def test_progress_is_bounded_and_missing_eta_does_not_invent_an_end(self):
+        for progress, pct in (([2, 1], 100), ([-1, 4], 0), ([1, 0], None), ([True, 3], None)):
+            job = {**self.job, "est_min": None, "prog": {"progress": progress}}
+            snap = self.snapshot({"running": [job]})
+            v = U.view(self.who, snap, self.acc)
+            row = v["hosts"][0]["status"]["running"][0]
+            self.assertEqual(row.get("prog_pct"), pct)
+            self.assertNotIn("prog", row)
+            self.assertNotIn("t1", row)
+            self.assertNotIn("t1", v["occ"]["node"][0])
+
+    def test_barrier_strips_raw_worker_text_and_dependency(self):
+        blocker = {**self.job, "gpu_n": 2, "pos": {"barrier": True, "n": 1, "until": T0 + 90}}
+        own = {"project": "mine", "name": "my-job", "why": "让位：secret-id 的 secret-task",
+               "pos": {"behind": ["secret-id", "secret-task"], "n": 2}, "after": [["secret-id", "secret-task"]]}
+        lane = {"project": "mine", "stuck": "my-job 等的 secret-id/secret-task 跑失败了",
+                "jobs": [{**own, "deps": [["secret-id", "secret-task", "any"]],
+                                              "wait": [["secret-id", "secret-task"]]}]}
+        snap = self.snapshot({"waiting": [own, blocker], "plan": {"lanes": [lane]}})
+        v = U.view(self.who, snap, self.acc)
+        mine, other = v["hosts"][0]["status"]["waiting"]
+        self.assertEqual(other["person"], "Bob")
+        pos = mine["pos"]
+        self.assertEqual(pos["behind"], [None, "他人任务"])
+        self.assertEqual((pos["behind_person"], pos["behind_gpu_n"], pos["behind_until"]), ("Bob", 2, T0 + 90))
+        self.assertNotIn("secret-", json.dumps(v))
 
 
 if __name__ == "__main__":

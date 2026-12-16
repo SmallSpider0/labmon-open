@@ -7442,7 +7442,9 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         self.assertEqual([o["name"] for o in dk_u_dt["owners"]], ["ALICE", "公共"])
         pub_u = next(o for o in dk_u_dt["owners"] if o.get("public"))
         self.assertEqual([u["u"] for u in pub_u["units"]], ["datasets/coco", "labmon"])
-        for leak in ("BOB", "stray_dir", "secret-gpu-9", "bob_priv", "names", "owners_set"):
+        self.assertEqual([p["name"] for p in dk_u_ov.get("by_person") or []], ["BOB", "ALICE"])
+        self.assertEqual(dk_u_ov.get("by_person"), dk_u_dt.get("by_person"))
+        for leak in ("stray_dir", "secret-gpu-9", "bob_priv", "names", "owners_set"):
             self.assertNotIn(leak, raw_u_ov)
             self.assertNotIn(leak, raw_u_dt)
 
@@ -7535,6 +7537,121 @@ class DiskPublicReadonlyCacheTest(MediumTest):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+
+class MemberProjectionTest(SmallTest):
+    """真实鉴权和响应缓存均走内存 GET，不开监听端口。"""
+
+    def setUp(self):
+        root = fixtures.isolated(self, primary=True, reset_overview=True)
+        self.admin = make_token()
+        self.user = make_token("amy", "user", ("read",))
+        fixtures.add_account("peer", "user", person="Bob")
+        self.outsider = make_token("visitor", "user", ("read",))
+        PJ.put_config("secret-project", 'id = "secret-project"\n', owner="peer")
+        PJ.put_config("mine", 'id = "mine"\n', owner="amy")
+        self.cfg = root / "hosts.toml"
+        self.config = """
+[[hosts]]
+id = "node"
+ssh = "node"
+shared = ["/shared"]
+worker_home = "/shared/labmon"
+[pools.compute]
+hosts = ["node"]
+members = ["amy", "peer"]
+"""
+        self.cfg.write_text(self.config)
+        self.now = time.time()
+        self.job = {"name": "secret-task", "project": "secret-project", "root": "/secret-folder",
+                    "cmd": "secret-command", "pid": 12345678, "log": "secret-log", "tail": ["secret-tail"],
+                    "why": "secret-error", "t0": self.now - 300, "est_min": 2, "prog": {"eta_ts": self.now + 600}}
+        self.disk = {"root": "/shared", "hist": [[self.now, 200]], "names": ["amy", "Bob"], "scanner": "node",
+                     "owners": [{"name": "amy", "person": True, "b": 70, "dirs": ["amy"], "units": [{"u": "amy/file"}]},
+                                {"name": "Bob", "person": True, "b": 130, "dirs": ["secret-dir"],
+                                 "units": [{"u": "secret-folder", "top": ["secret-file"]}], "limit": 500},
+                                {"name": "secret-unclaimed", "person": False, "b": 5, "dirs": ["secret-unclaimed"]}]}
+        save_json(state_dir() / "snapshot.json", self.snapshot())
+
+    def snapshot(self):
+        hosts = [fixtures.host_entry(K.active_hosts()[0], {"t": self.now, "running": [self.job], "waiting": [self.job]}),
+                 {"id": "secret-private", "owner": "peer", "standalone": True, "share": "private"},
+                 {"id": "secret-vm", "ephemeral": True, "colab_pool": "colab:secret-peer", "project": "mine"}]
+        pool = {"id": "compute", "host_id": "pool:compute", "hosts": [{"id": "node"}, {"id": "secret-private"}],
+                "user_stats": [{"user": "peer", "name": "Bob", "gpus": 1, "running": 1, "queued": 0, "weight": 1,
+                                "projects": ["secret-project"], "pk": "secret-key", "active": True},
+                               {"user": "former", "name": "secret-former", "active": True, "gpus": 3}],
+                "queue": {"claims": {"secret-private": 1}, "items": [self.job]}}
+        return {"generated": self.now, "hosts": hosts, "disk": self.disk,
+                "token": "secret-token", "private_key": "secret-key", "notices": ["secret-notice"],
+                "projects": [{"id": "mine", "lanes": [{"host": "secret-private"}, {"host": "secret-vm"},
+                                                      {"host": "pool:secret-pool"}, {"host": "colab:secret-peer"}]},
+                             {"id": "secret-project", "owner": "peer", "title": "secret-title"}],
+                "pool": {"pools": [pool, {"id": "secret-pool", "host_id": "pool:secret-pool"}]},
+                "occ": {"secret-private": [self.job], "secret-vm": [self.job], "pool:secret-pool": [self.job]}}
+
+    def get(self, path, token):
+        status, _, raw = fixtures.memory_get(path, token)
+        self.assertEqual(status, 200, path)
+        if token != self.admin:
+            self.assertNotIn(b"secret-", raw, path)
+            self.assertNotIn(b"12345678", raw, path)
+        return json.loads(raw)
+
+    def test_disk_cache_two_orders_and_revocation(self):
+        path = "/api/disk/detail.json"
+        for token in (self.admin, self.user, self.outsider, self.user, self.admin):
+            d = self.get(path, token)["disk"]
+            if token == self.admin:
+                self.assertEqual(d, self.disk)
+            elif token == self.user:
+                self.assertEqual(d["by_person"], [{"name": "Bob", "b": 130}, {"name": "amy", "b": 70}])
+                self.assertEqual(d["owners"], self.disk["owners"][:1])
+                light = self.get("/overview.json", token)["disk"]
+                self.assertEqual(light["by_person"], d["by_person"])
+                self.assertNotIn("units", light["owners"][0])
+            else:
+                self.assertNotIn("by_person", d)
+        self.cfg.write_text(self.config.replace('"amy", "peer"', '"peer"'))
+        self.assertNotIn("by_person", self.get(path, self.user)["disk"])
+        self.assertIsNone(self.get("/overview.json", self.user)["pool"])
+
+    def test_read_routes_and_write_boundaries(self):
+        log_events([{"kind": "done", "host": "node", "project": "mine", "msg": "本人事件"},
+                    {"kind": "config", "host": "node", "projects": ["mine", "secret-project"], "msg": "secret-mixed"},
+                    {"kind": "failed", "host": "node", "project": "secret-project", "msg": "secret-task"},
+                    {"kind": "report", "reporter": "peer", "msg": "secret-report"},
+                    {"kind": "account", "host": "node", "msg": "secret-account"},
+                    {"kind": "notify", "to": "peer", "msg": "secret-push"},
+                    {"kind": "notify", "to": "amy", "msg": "secret-push-detail", "nid": "secret-audit"},
+                    {"kind": "wait", "host": "node", "project": "mine", "msg": "等待：让位：secret-project",
+                     "why": "让位：secret-project 的 secret-task", "detail": "secret-task"},
+                    {"kind": "pool", "project": "mine", "host": "pool:secret-pool", "msg": "secret-transfer"},
+                    {"kind": "dep", "host": "node", "project": "mine", "msg": "等的 secret-project/secret-task 跑失败了"},
+                    {"kind": "session_notify", "to": "peer", "msg": "secret-audit"}])
+        v = self.get("/overview.json", self.user)
+        self.assertEqual([h["id"] for h in v["hosts"]], ["node"])
+        self.assertEqual(v["hosts"][0]["status"]["running"][0]["person"], "Bob")
+        pool, = v["pool"]["pools"]
+        self.assertEqual(pool["queue"]["items"][0]["person"], "Bob")
+        records = self.get("/records.json?view=all", self.user)["rows"]
+        self.assertIn("本人事件", [r["msg"] for r in records])
+        receipts = [r for r in records if r["kind"] == "notify"]
+        self.assertEqual([r["to"] for r in receipts], ["amy"])
+        self.assertEqual({r["kind"] for r in records}, {"done", "notify", "wait", "dep"})
+        path = "/api/pool/compute/series.json"
+        self.assertEqual(self.get(path, self.user)["usage"]["scope"], "user")
+        self.assertEqual(fixtures.memory_get(path, self.outsider)[0], 404)
+        self.assertEqual(fixtures.memory_get("/api/pool/secret-pool/series.json", self.user)[0], 404)
+        self.assertEqual(fixtures.memory_get("/api/pools/options", self.user)[0], 403)
+        who = U.check({"Authorization": "Bearer " + self.user}, "read")
+        for path in ("/api/pools/save", "/api/pools/remove", "/api/users/role", "/collect"):
+            route = S.route_of("POST", path)
+            with self.assertRaises(U.Denied):
+                U._require_scope(who, route.scope, route.admin)
+        with self.assertRaises(U.Denied):
+            U.need_project(who, "secret-project")
+        self.assertFalse(U.can_ops(who, "lan"))
 
 
 if __name__ == "__main__":

@@ -57,6 +57,17 @@ class WorkerPublicDirsTest(_DiskFixture, LargeTest):
 
 
 class DiskPublicDirsTest(_DiskFixture, SmallTest):
+    def test_member_totals_require_the_same_shared_mount(self):
+        disk = {"root": "/shared", "names": ["BOB"],
+                "owners": [{"name": "BOB", "b": 2 * GIB, "dirs": ["secret-project"], "person": True},
+                           {"name": "secret-dir", "b": GIB, "person": False}]}
+        snap = {"disk": disk, "hosts": [{"id": "node", "shared": ["/shared"]}]}
+        base = {"id": "node", "shared": ["/shared/"]}
+        for change in ({"shared": ["/other"]}, {"shared": []}, {"standalone": True}, {"returned": True}, {}):
+            with self.subTest(change=change), mock.patch.object(DK, "active_hosts", return_value=[{**base, **change}]):
+                self.assertEqual(DK.member_totals(snap, {"node"}), [] if change else [{"name": "BOB", "b": 2 * GIB}])
+                self.assertEqual(DK.member_totals(snap, set()), [])
+
     def test_default_public_dirs_dynamic_worker_home_extraction(self):
         self.hf.write_text(
             '[[hosts]]\n'

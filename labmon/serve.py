@@ -322,11 +322,7 @@ def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None)
     lkey = (str(sd), str(hf), who.name, who.role)
     ver = (
         ss,
-        file_sig(hf),
-        file_sig(U.path()),
-        file_sig(PJ._file()),
-        PJ.registry_sig(),
-        DK.owners_sig(),
+        *_perm_sig(hf, who=who),
     )
     return lkey, ver
 
@@ -339,7 +335,7 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
-def _perm_sig(hf: Path | None = None) -> tuple:
+def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None) -> tuple:
     """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
     hfile = hosts_file() if hf is None else hf
     return (
@@ -348,6 +344,7 @@ def _perm_sig(hf: Path | None = None) -> tuple:
         file_sig(PJ._file()),
         PJ.registry_sig(),
         DK.owners_sig(),
+        CLP.viewer_pools_sig(who)[1] if who is not None else (),
     )
 
 
@@ -377,7 +374,7 @@ def _ver_cache_load(
         packed = _ver_cache_get(cache, lkey, ver)
         if packed is not None:
             return packed, cur
-        perm_before = _perm_sig()
+        perm_before = _perm_sig(who=cur)
         packed = build_fn(cur)
         if packed is None:
             return None, cur
@@ -385,7 +382,7 @@ def _ver_cache_load(
         if parts_after is not None and parts_after == (lkey, ver):
             _ver_cache_put(cache, lkey, ver, packed, limit)
             return packed, cur
-        perm_after = _perm_sig()
+        perm_after = _perm_sig(who=cur)
         perm_changed = perm_after != perm_before
         if perm_after[1] != perm_before[1]:
             cur = U.recheck(cur, need=need, admin=admin)

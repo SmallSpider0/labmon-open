@@ -28,6 +28,20 @@ interface HostDisplay {
 }
 
 interface WorkerJob {
+  other?: boolean;
+  person?: string | null;
+  t1?: number;
+  prog_pct?: number;
+  t0?: number | null;
+  run?: boolean;
+  pos?: {
+    n?: number;
+    barrier?: boolean;
+    behind?: readonly (string | null)[];
+    behind_person?: string | null;
+    behind_gpu_n?: number;
+    behind_until?: number;
+  } | null;
   name?: string | null;
   project?: string | null;
   hold?: boolean;
@@ -44,6 +58,9 @@ export interface HostEntry extends HostDisplay {
   series_omitted?: boolean;
   status?: {
     t?: number;
+    plan?: {lanes?: readonly {
+      other?: boolean; person?: string | null; project?: string | null; end?: number; jobs?: readonly WorkerJob[];
+    }[]} | null;
     running?: readonly WorkerJob[];
     external?: readonly WorkerJob[];
     waiting?: readonly (WorkerJob & {state?: string; why?: string})[];
@@ -67,15 +84,18 @@ export interface PoolNamedUserStat {
   crank?: number | null;
 }
 
-export interface PoolAnonUserStat {
-  anon: true;
-  self?: false;
+export type PoolUserStat = PoolNamedUserStat | {
+  other: true;
+  name: string;
   gpus: number;
+  running: number;
   queued: number;
-  active: true;
-}
-
-export type PoolUserStat = PoolNamedUserStat | PoolAnonUserStat;
+  weight: number;
+  deserved?: number;
+  active: boolean;
+  puse?: number;
+  crank?: number;
+};
 
 export interface PoolMyStat {
   gpus: number;
@@ -222,7 +242,7 @@ export interface PoolSeriesResp {
   };
   usage:
     | {scope: "admin"; members: readonly PoolSeriesAdminMember[]}
-    | {scope: "user"; mine: PoolSeriesUserBucket; others: PoolSeriesUserBucket};
+    | {scope: "user"; mine: PoolSeriesUserBucket; others: PoolSeriesUserBucket; members: readonly (PoolSeriesUserBucket & {label: string})[]};
 }
 
 export interface ProjectTotals {
@@ -289,6 +309,11 @@ export interface ArchivedProject {
 
 export interface OverviewSnap {
   generated: number;
+  disk?: {by_person?: readonly {name: string; b: number}[]; [key: string]: unknown} | null;
+  occ?: Readonly<Record<string, readonly {
+    other?: boolean; person?: string | null; p?: string | null; n?: string | null;
+    t0?: number | null; t1?: number | null; st?: string;
+  }[]>>;
   hosts: readonly HostEntry[];
   projects: readonly {
     id: string;

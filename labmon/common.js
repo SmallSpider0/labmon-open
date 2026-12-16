@@ -1919,13 +1919,55 @@ function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${st === "queued" ? .2 : .85}" ${st === "queued" ? `stroke="${c}" stroke-opacity=".55"` : ""} ${a}/>`;
 }
 // 重叠的条分到几道（先开始的先占道；同起点按结束时间与名字稳定排序），各条写上道号 k；返回道数。按全部任务调用，道号不随视图平移跳动（#143）
+function occEnd(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
+  if (typeof x?.t1 === "number" && Number.isFinite(x.t1)) return x.t1;
+  const t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : now;
+  return Math.max(t0, now);
+}
+function occTimeText(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
+  if (typeof x?.t1 === "number" && Number.isFinite(x.t1)) return `${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）`;
+  const end = occEnd(x, now), t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : end;
+  return `${ts(t0)} → 至今（已跑 ${dur(Math.max(0, end - t0))}，暂无预计结束）`;
+}
+// 他人任务/占用/排队的成员显示名（#1187 唯一实现）：仅消费白名单 person 文本，调用方负责 HTML 转义；绝不作账号键、项目链接或展开依据
+function otherPersonName(x) {
+  return typeof x?.person === "string" && x.person.trim() ? x.person.trim() : "";
+}
+function otherJobLabel(x, kind = "occ") {
+  const p = otherPersonName(x);
+  if (kind === "run") return p ? `${p} · 运行中` : "他人占用";
+  if (kind === "wait") return p ? `${p} · 排队` : "他人排队";
+  if (kind === "host_excl") return p ? `${p} · 整机独占` : "他人整机独占";
+  return p || "他人占用";
+}
+// 排队屏障阻挡摘要（#1187 唯一实现，waitingTable / rankTip / hostWorkSec 共用）：仅展示预计时间，不承诺准点放行
+function behindDesc(pos, projNameFn = null) {
+  if (!pos || typeof pos !== "object") return "";
+  const hasBehind = Array.isArray(pos.behind) && pos.behind.length > 0;
+  const person = otherPersonName({person: pos.behind_person});
+  if (!hasBehind && !person) return "";
+  const ownProj = hasBehind && pos.behind[0] ? String(pos.behind[0]) : "";
+  const gpuN = Number.isInteger(pos.behind_gpu_n) && pos.behind_gpu_n > 0 ? pos.behind_gpu_n : null;
+  const until = typeof pos.behind_until === "number" && Number.isFinite(pos.behind_until) ? pos.behind_until : null;
+  let who = "";
+  if (ownProj) {
+    const pLbl = typeof projNameFn === "function" ? projNameFn(ownProj) : ownProj;
+    const jNm = pos.behind[1] ? ` 的 ${pos.behind[1]}` : "";
+    who = `${pLbl}${jNm}`;
+  } else if (person) {
+    who = gpuN ? `${person} 的 ${gpuN} 卡任务` : `${person} 的任务`;
+  } else {
+    who = gpuN ? `他人 ${gpuN} 卡任务` : (hasBehind && pos.behind[1] ? String(pos.behind[1]) : "他人任务");
+  }
+  return until != null ? `${who}（预计 ${tsHM(until)} 放行）` : who;
+}
 function tlPack(items) {
   const ends = [];
-  const ord = [...items].sort((a, b) => (a.t0 - b.t0) || (a.t1 - b.t1) || String(a.id ?? a.n ?? "").localeCompare(String(b.id ?? b.n ?? "")));
+  const ord = [...items].sort((a, b) => (a.t0 - b.t0) || (occEnd(a) - occEnd(b)) || String(a.id ?? a.n ?? "").localeCompare(String(b.id ?? b.n ?? "")));
   for (const x of ord) {
     let k = ends.findIndex(e => e <= x.t0 + 1);
     if (k < 0) { k = ends.length; ends.push(0); }
-    ends[k] = x.t1; x.k = k;
+    ends[k] = occEnd(x); x.k = k;
   }
   return Math.max(1, ends.length);
 }
@@ -1944,7 +1986,7 @@ function tlRowLayout(totalN, o) {
 // 溢出到最后一道（k >= cap - 1）的可见条按像素区间合并成互不相交的簇：单条照常画，多条合成「+N 个」聚合条（tlMoreBar），任何时候不重叠（#178）
 function tlOverflow(items, c, gap = 1) {
   const xs = items.map(x => {
-    const xa = c.cl(x.t0), xe = Math.max(xa + 1.5, c.cl(x.t1) - gap);
+    const xa = c.cl(x.t0), xe = Math.max(xa + 1.5, c.cl(occEnd(x)) - gap);
     return {x, xa, xe};
   }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
   const cs = [];
@@ -1977,6 +2019,7 @@ const OCC_ST = {done: "完成", failed: "失败", stop: "停下重排", run: "�
 const occState = x => {
   const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null;
   if (ph && ph.key !== "running") return `在跑 · ${ph.label}（暂不推演结束，画到现在）`;
+  if (x.st === "run" && (x.other || "t1" in x) && !(typeof x.t1 === "number" && Number.isFinite(x.t1))) return "在跑（暂无预计结束）";
   if (x.st === "plan" && x.pool_plan) return "算力池预计落机";
   return OCC_ST[x.st];
 };
@@ -2074,11 +2117,12 @@ function occBars(items, y, h, c, o) {
   const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
   const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
   const drawOne = (x, k) => {
-    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(x.t1) - xa - 1), yy = y + pad / 2 + k * th;
+    const endT = occEnd(x, now);
+    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th;
     const isPoolPlan = x.st === "plan" && !!x.pool_plan;
     const isOther = !!(x.other || !x.p);
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
-    if (c.vwin(x.t0, x.t1)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+    if (c.vwin(x.t0, endT)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
     let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
       st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), isOther);
     if (w > 56 && th >= 11.5) {
@@ -2094,7 +2138,7 @@ function occBars(items, y, h, c, o) {
   let s = "";
   const over = [];
   for (const x of items) {
-    if (!c.win(x.t0, x.t1)) continue;
+    if (!c.win(x.t0, occEnd(x, now))) continue;
     if (lay.over && x.k >= lay.n - 1) over.push(x);
     else s += drawOne(x, x.k || 0);
   }
@@ -2103,7 +2147,7 @@ function occBars(items, y, h, c, o) {
     for (const m of tlOverflow(over, c, 1)) {
       if (m.items.length === 1) s += drawOne(m.items[0], lay.n - 1);
       else s += tlMoreBar(m.xa, yy, Math.max(1.5, m.xe - m.xa), bh,
-        m.items.map(x => `${o.pre ? o.pre(x) : x.p ? x.p + " " : ""}${o.label(x)}（${occState(x)} · ${tsHM(x.t0)}→${tsHM(x.t1)}）`));
+        m.items.map(x => `${o.pre ? o.pre(x) : x.p ? x.p + " " : ""}${o.label(x)}（${occState(x)} · ${tsHM(x.t0)}→${typeof x.t1 === "number" && Number.isFinite(x.t1) ? tsHM(x.t1) : "至今"}）`));
     }
   }
   return s;
@@ -2453,13 +2497,17 @@ function hostGpuCards(h, opts = {}) {
           const xTag = j.excl === "host" ? " [整机独占]" : "";
           return `· ${projLbl(j.project)} / ${j.name}${gTag}${xTag}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`;
         });
-        if (hideN > 0) detailLines.push(`· 另有 ${hideN} 个他人任务同卡运行`);
+        const hideRows = runs.filter(j => isOther(j) || !isVis(j.project));
+        const hideNames = [...new Set(hideRows.map(otherPersonName).filter(Boolean))];
+        if (hideN > 0) detailLines.push(hideNames.length ? `· 另有 ${hideNames.join("、")} 的 ${hideN} 个任务同卡运行` : `· 另有 ${hideN} 个他人任务同卡运行`);
       } else {
         state = "other_proj";
-        label = "他人占用";
+        const otherNames = [...new Set(runs.map(otherPersonName).filter(Boolean))];
+        const whoLbl = otherNames.length ? (otherNames.length <= 2 ? otherNames.join("、") : `${otherNames[0]} 等${otherNames.length}人`) : "他人占用";
+        label = whoLbl;
         bg = "var(--faint)";
         const xNote = runs.some(j => j.excl === "host") ? "（整机独占）" : (groupSize > 1 ? `（${groupSize} 卡任务）` : "");
-        detailLines = [`他人占用${xNote}`];
+        detailLines = [`${otherNames.length ? `${otherNames.join("、")} 占用` : "他人占用"}${xNote}`];
         if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
       }
       if (holdNote) detailLines.push(`排空计划：${holdNote}`);
@@ -2467,9 +2515,10 @@ function hostGpuCards(h, opts = {}) {
       const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
       if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !orphanJobP.length && !otherP.length && !unacct && !ownerPaused && !kaStuckCard)) {
         state = "other_proj";
-        label = "他人占用";
+        const extNames = [...new Set(exts.map(otherPersonName).filter(Boolean))];
+        label = extNames.length ? (extNames.length <= 2 ? extNames.join("、") : `${extNames[0]} 等${extNames.length}人`) : "他人占用";
         bg = "var(--faint)";
-        detailLines = ["他人占用"];
+        detailLines = [extNames.length ? `${extNames.join("、")} 占用` : "他人占用"];
       } else {
         state = "ext";
         label = ownExts.length ? "旧队列"
@@ -2509,10 +2558,11 @@ function hostGpuCards(h, opts = {}) {
         ];
       } else {
         state = "other_proj";
-        label = "他人整机独占";
+        const whoEx = otherPersonName(hostExclJob);
+        label = otherJobLabel(hostExclJob, "host_excl");
         bg = "var(--faint)";
         detailLines = [
-          "他人整机独占任务运行中，本卡暂停放行" + (hasKa ? "（保活运行中）" : ""),
+          `${whoEx ? `${whoEx} 的` : "他人"}整机独占任务运行中，本卡暂停放行` + (hasKa ? "（保活运行中）" : ""),
           ...(e ? [`预计完成：${tsNear(e.ts)}`] : []),
         ];
       }

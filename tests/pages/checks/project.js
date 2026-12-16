@@ -1071,12 +1071,13 @@ function registerProjectScaleAndDetails(ctx) {
     has(tlRemoved, ">srv-removed</text>", "已从 D.hosts 移除但保留历史车道的主机应在时间线中可见");
     has(tlRemoved, "done_job", "历史车道已完成任务应在时间线中可见");
   });
-  t("project", "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442）：无 null/undefined 且显示他人占用", () => {
+  t("project", "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442/#1187）：无 null/undefined，支持 person 与无 t1", () => {
     const anonEv = {
       events: {},
       occ: {
         "srv-a": [
-          {p: null, n: "他人占用", lane: null, t0: NOW - 1800, t1: NOW + 900, g: [0], st: "run", other: true},
+          {p: null, n: "他人占用", person: "Bob", lane: null, t0: NOW - 1800, t1: NOW + 900, g: [0], st: "run", other: true},
+          {p: null, n: "他人占用", person: "Dave", lane: null, t0: NOW - 1200, g: [1], st: "run", other: true},
           {p: null, n: "他人占用", lane: null, t0: NOW + 900, t1: NOW + 2400, g: [], st: "plan", other: true},
         ],
       },
@@ -1086,9 +1087,13 @@ function registerProjectScaleAndDetails(ctx) {
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML;
     clean(tl, "项目页脱敏 othersRow 时间线");
-    has(tl, "他人占用", "项目页 othersRow 应显示「他人占用」");
+    has(tl, "他人占用", "项目页 othersRow 无 person 时应回退「他人占用」");
+    has(tl, "Bob", "项目页 othersRow 有 person 时应展示成员名");
     const tipStr = tips(tl);
     has(tipStr, "他人占用", "项目页 othersRow 提示应含他人占用");
+    has(tipStr, "Bob", "项目页 othersRow 提示应含成员名 Bob");
+    has(tipStr, "Dave", "项目页 othersRow 提示应含无 t1 的成员名 Dave");
+    has(tipStr, "暂无预计结束", "项目页 othersRow 无 t1 应显示暂无预计结束");
     ok(!tipStr.includes("null ·") && !tipStr.includes("null [CPU]") && !tipStr.includes("null 他人占用") && !tipStr.includes("情况：null"), "项目页脱敏 othersRow 提示不得拼出 null：" + tipStr);
     ok(!tl.includes("null ·") && !tl.includes("null [CPU]") && !tl.includes("null 他人占用"), "项目页脱敏 othersRow 标签不得拼出 null");
   });

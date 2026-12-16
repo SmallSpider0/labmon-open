@@ -363,11 +363,11 @@ def member(who: CF.Actor, pid: str | None = None, pool_map: dict[str, dict] | No
         if who.role == "admin":
             return True
         low = who.name.lower()
-        return "*" in p["members"] or low in p["members"]
+        return U._pool_member_account(low, p)
     if who.role == "admin":
         return True
     low = who.name.lower()
-    return any("*" in p["members"] or low in p["members"] for p in pm.values())
+    return any(U._pool_member_account(low, p) for p in pm.values())
 
 
 def user_pools(who: CF.Actor, pool_map: dict[str, dict] | None = None) -> dict[str, dict]:
@@ -376,7 +376,7 @@ def user_pools(who: CF.Actor, pool_map: dict[str, dict] | None = None) -> dict[s
     if who.role == "admin":
         return dict(pm)
     low = who.name.lower()
-    return {pid: p for pid, p in pm.items() if "*" in p["members"] or low in p["members"]}
+    return {pid: p for pid, p in pm.items() if U._pool_member_account(low, p)}
 
 
 def user_pool_hosts(who: U.Ident, pool_map: dict[str, dict] | None = None) -> set[str]:
@@ -799,20 +799,22 @@ def _job_eta_ts(
         ]
         if len(cands) == 1:
             return cands[0]
+    dur_map = dur_idx.get((jproj, jroot, jq)) if jname and jroot and jq else None
+    return _duration_eta(j, dur_map, t)
+
+
+def _duration_eta(j: dict, dur_map: dict | None, t: float) -> float | None:
+    """校准时长优先于清单初估。展示传入零以保留真实超时，空卡预测只取未来时刻。"""
     t0 = _num_or_none(j.get("t0"))
-    if t0 is not None and jname and jroot and jq:
-        dur_map = dur_idx.get((jproj, jroot, jq))
-        if dur_map is None and not jproj:
-            dur_map = dur_idx.get(("", jroot, jq))
-        d_info = dur_map.get(jname) if isinstance(dur_map, dict) else None
-        d_min = _num_or_none(d_info.get("min")) if isinstance(d_info, dict) else None
-        if d_min is not None and d_min > 0:
-            tv = _valid(t0 + d_min * 60.0)
-            if tv is not None:
-                return tv
-    est_min = _num_or_none(j.get("est_min"))
-    if t0 is not None and est_min is not None and est_min > 0:
-        return _valid(t0 + est_min * 60.0)
+    if t0 is None:
+        return None
+    d = dur_map.get(j.get("name")) if isinstance(dur_map, dict) else None
+    for value in (d.get("min") if isinstance(d, dict) else None, j.get("est_min")):
+        minutes = _num_or_none(value)
+        if minutes is not None and minutes > 0:
+            ts = t0 + minutes * 60
+            if math.isfinite(ts) and ts > t:
+                return ts
     return None
 
 
@@ -2048,7 +2050,7 @@ def _is_redacted_pool_stats(p: dict) -> bool:
         return True
     raw_stats_obj = p.get("user_stats")
     if isinstance(raw_stats_obj, list):
-        return any(isinstance(r, dict) and (r.get("anon") is True or r.get("self") is True) for r in raw_stats_obj)
+        return any(isinstance(r, dict) and (r.get("other") is True or r.get("self") is True) for r in raw_stats_obj)
     return False
 
 
@@ -2170,51 +2172,39 @@ def _build_self_stat_row(who_low: str, ms: dict, me_row: dict | None, who_name: 
     return row_out
 
 
-def _anon_user_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str = "") -> tuple[list[dict], int] | None:
-    """将单池完整 user_stats 按严格白名单投影为普通成员可见的匿名成员实时用量列表与静默他人计数（唯一实现，#1130）：
-    - 老快照缺少 user_stats 列表时返回 None（不下发 user_stats / idle_other_count，保留自然降级）；
-    - 本人行统一消费 _derive_my_stat / my_stat 唯一数值口径（含 deserved = deserved_all），仅留原行展示名与有效 active，彻底不带 pk/admin；
-    - 活跃或排队中的他人行严格投影为 4 键匿名记录 {anon: True, gpus, queued, active: True}，
-      彻底剥离 user/name/pk/admin/weight/deserved/running；静默他人仅累加入 idle_other_count（无论权重是否为 1）；
-    - 对已投影脱敏的快照重复投影：同一查看者保持幂等（保留原 idle_other_count 与 my_stat），跨查看者绝不泄露原 self 身份/统计；
-    - 防侧信道排序：按 (-gpus, -queued, 0 if self else 1) 排，禁止使用原 user 字母序、running 或 weight，
-      保证相同 (gpus, queued) 的匿名他人行在 JSON 中完全同构。"""
-    raw_stats_obj = p.get("user_stats")
-    if not isinstance(raw_stats_obj, list):
+def _member_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str = "", cfg: dict, people) -> list[dict] | None:
+    """成员只看同池人员汇总。逐次核当前成员名单，已脱敏的视图不能跨查看者恢复身份。"""
+    raw = p.get("user_stats")
+    if not isinstance(raw, list):
         return None
-    raw_stats = [r for r in raw_stats_obj if isinstance(r, dict)]
     redacted = _is_redacted_pool_stats(p)
-    eff_ms = my_stat if isinstance(my_stat, dict) else _derive_my_stat(p, who_low)
-    prev_idle_raw = p.get("idle_other_count") if redacted else 0
-    idle_other_count = (
-        max(0, int(prev_idle_raw))
-        if isinstance(prev_idle_raw, (int, float)) and not isinstance(prev_idle_raw, bool) else 0
-    )
-    me_row: dict | None = None
-    anon_rows: list[dict] = []
-    for r in raw_stats:
-        is_same_self = (
-            (r.get("self") is True and str(r.get("user") or "").strip().lower() == who_low)
-            if redacted
-            else (str(r.get("user") or "").strip().lower() == who_low)
-        )
-        if is_same_self:
-            if me_row is None:
-                me_row = r
+    me = next((r for r in raw if isinstance(r, dict) and str(r.get("user") or "").lower() == who_low), None)
+    if redacted and (me is None or not me.get("self")):
+        return None
+    rows = [_build_self_stat_row(who_low, my_stat, me, who_name)] if my_stat else []
+    for r in raw:
+        if not isinstance(r, dict) or r is me:
             continue
-        g_val = round(max(0.0, float(r.get("gpus") or 0.0)), 2)
-        q_val = max(0, int(r.get("queued") or 0))
-        is_act = bool(r.get("active")) if "active" in r else (g_val > 0)
-        if is_act or g_val > 0 or q_val > 0:
-            anon_rows.append({"anon": True, "gpus": g_val, "queued": q_val, "active": True})
+        name = r.get("name")
+        if redacted:
+            if not r.get("other"):
+                continue
         else:
-            idle_other_count += 1
-    self_row: dict | None = None
-    if eff_ms is not None and (not redacted or me_row is not None):
-        self_row = _build_self_stat_row(who_low, eff_ms, me_row, who_name)
-    out_rows = ([self_row] if self_row is not None else []) + anon_rows
-    out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), 0 if r.get("self") else 1))
-    return out_rows, idle_other_count
+            user = str(r.get("user") or "").lower()
+            if not user or not U._pool_member_account(user, cfg):
+                continue
+            account = U._key(people.users, user)
+            bound = people.links.get(account, (None, None))[0]
+            if bound:
+                name = bound
+            elif name == (account or user):
+                continue  # 上游未绑定时回落到账号，仅管理员可见
+        if not isinstance(name, str) or not name:
+            continue
+        row = {k: r[k] for k in ("gpus", "queued", "running", "weight", "deserved", "puse", "crank") if _fin(r.get(k))}
+        rows.append({**row, "name": name, "other": True, "active": bool(r.get("active"))})
+    rows.sort(key=lambda r: (-(r.get("gpus") or 0), -(r.get("queued") or 0), not r.get("self"), r["name"]))
+    return rows
 
 
 # ---------- 每轮主循环 ----------
@@ -2747,12 +2737,10 @@ _USER_POOL_KEYS: tuple[str, ...] = (
 
 
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
-            pool_map: dict[str, dict] | None = None) -> dict | None:
+            pool_map: dict[str, dict] | None = None, *, people=None) -> dict | None:
     """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550/#859/#1120/#1130）：
     - 管理员保留所有共有池的完整视图（主机水位、成员列表、权重分布、user_stats、共享队列统计与全量排队明细，返回浅拷贝不原地改原对象）；
-    - 普通池成员严格按白名单投影所属共有池聚合概况与匿名实时用量（彻底剥离 members / shares / member_weights，
-      仅留本人 my_stat、经 _anon_user_stats 脱敏后的 user_stats（本人行 + 4 键匿名活跃他人行）与 idle_other_count、
-      及匿名 active_w / total_w / contended；他人排队经 _anon_waiting 严格脱敏，零他人身份/权重/保底/在跑数泄露）；
+    - 普通池成员只看同池各人用量与权重，排队行逐项脱敏，不返回成员账号列表与他人项目明细；
     - 非池成员返回 None（不可见池概况）。"""
     if not isinstance(snap_pool, dict):
         return None
@@ -2787,6 +2775,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
         return None
     pm = CF.pools() if pool_map is None else pool_map
     allowed_ids = set(user_pools(who, pm))
+    people = people or U._ProjectPeople({}, pm)
     if not allowed_ids:
         return None
     eff_acc = acc if acc is not None else U.access(who)
@@ -2806,29 +2795,27 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
         if not isinstance(p, dict) or p.get("id") not in allowed_ids:
             continue
         np = {k: p[k] for k in _USER_POOL_KEYS if k in p}
-        ms_for_anon: dict | None = None
-        if "user_stats" in p:
-            ms_derived = _derive_my_stat(p, who_low)
-            if ms_derived is not None:
-                np["my_stat"] = ms_derived
-                ms_for_anon = ms_derived
-        anon_res = _anon_user_stats(p, who_low, ms_for_anon, who_name=who_name)
-        if anon_res is not None:
-            np["user_stats"], np["idle_other_count"] = anon_res
+        cfg = pm[p["id"]]
+        visible = set(cfg.get("hosts") or ()) & vis_hosts
+        if "hosts" in p:
+            np["hosts"] = [h for h in p["hosts"] if h.get("id") in visible]
+        ms = _derive_my_stat(p, who_low)
+        if ms is not None:
+            np["my_stat"] = ms
+        stats = _member_stats(p, who_low, ms, who_name=who_name, cfg=cfg, people=people)
+        if stats is not None:
+            np["user_stats"] = stats
+            np["idle_other_count"] = sum(1 for r in stats if r.get("other") and not (r.get("active") or r.get("gpus") or r.get("queued")))
         q_obj = p.get("queue")
         if isinstance(q_obj, dict):
-            nq = dict(q_obj)
-            q_items = nq.get("items")
-            if isinstance(q_items, list):
-                clean_items = []
-                for w in q_items:
-                    if not isinstance(w, dict):
-                        continue
-                    if w.get("project") in own_projs:
-                        clean_items.append(U._clean_waiting_row(w, own_projs, vis_hosts=vis_hosts))
-                    else:
-                        clean_items.append(U._anon_waiting(w, vis_hosts=vis_hosts, vis_pools=allowed_ids))
-                nq["items"] = clean_items
+            nq = {k: q_obj[k] for k in ("lists", "backlog", "queued_total", "items_total", "items_truncated") if k in q_obj}
+            if isinstance(q_obj.get("aid"), dict):
+                nq["aid"] = {k: v for k, v in q_obj["aid"].items() if k in ("n", "rows") and _fin(v)}
+            if isinstance(q_obj.get("claims"), dict):
+                nq["claims"] = {k: v for k, v in q_obj["claims"].items() if k in visible and _fin(v)}
+            if isinstance(q_obj.get("items"), list):
+                items = [w for w in q_obj["items"] if isinstance(w, dict)]
+                nq["items"] = U._waiting_rows(items, own_projs, people, None, vis_hosts, allowed_ids, shared=p["id"])
             np["queue"] = nq
         pools_out.append(np)
     return {"pools": pools_out} if pools_out else None
@@ -3149,46 +3136,43 @@ def _aggregate_pool_usage(
     *,
     is_admin: bool,
     own_projs: set[str] | None,
+    cfg: dict,
 ) -> dict:
     """复用 store.usage_row_totals / running_job_totals 聚合算力池成员/个人历史占用分布（#1153）：
     - 自动跳过保活与 proxy=True 代收记录，与项目累计用量 100% 同口径；
     - 管理员视角返回 Top-N 实名 + 「其余合并」；
-    - 普通用户视角严格仅返回 {scope: 'user', mine, others}，绝不解析或下发任何他人姓名/账号/项目名。"""
+    - 普通成员沿用本人、他人合计，同时提供同池成员曲线。退池者和无归属的历史只参与合计。"""
     buckets: dict[str, tuple[str, list[float], list[float]]] = {}
-    if not is_admin:
-        buckets["mine"] = ("我的", [0.0] * n_buckets, [0.0] * n_buckets)
-        buckets["others"] = ("他人合计", [0.0] * n_buckets, [0.0] * n_buckets)
-        resolve_member: Callable[[str | None], tuple[str, str, str, bool] | None] | None = None
-    else:
-        from . import fleet as F
-        try:
-            fcfg = F.conf()
-        except CF.ConfigError:
-            fcfg = None
-        users_map = U._read().get("users") or {}
-        links = U.people_of(users_map)
-        admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
-        legacy_p = F.legacy_person(fcfg)
-        legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
-        if legacy_adm is None and len(admins) == 1:
-            legacy_adm = admins[0]
-        resolve_member = _make_proj_member_resolver(
-            users_map, links, fcfg,
-            legacy_adm=legacy_adm, legacy_p=legacy_p,
-            split_legacy_subject=False, owner_cache={},
-        )
+    from . import fleet as F
+    try:
+        fcfg = F.conf()
+    except CF.ConfigError:
+        fcfg = None
+    users_map = U._read().get("users") or {}
+    links = U.people_of(users_map)
+    admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
+    legacy_p = F.legacy_person(fcfg)
+    legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
+    if legacy_adm is None and len(admins) == 1:
+        legacy_adm = admins[0]
+    resolve_member = _make_proj_member_resolver(
+        users_map, links, fcfg,
+        legacy_adm=legacy_adm if is_admin else None, legacy_p=legacy_p,
+        split_legacy_subject=False, owner_cache={},
+    )
 
     own_set = own_projs or set()
 
     def _target(proj: str) -> tuple[list[float], list[float]] | None:
-        if not is_admin:
-            key = "mine" if proj in own_set else "others"
-            return buckets[key][1], buckets[key][2]
-        assert resolve_member is not None
         info = resolve_member(proj)
         if info is None:
             return None
         ukey, disp, _, _ = info
+        if not is_admin:
+            if proj in own_set:
+                ukey, disp = "", "我的"
+            elif not U._pool_member_account(ukey, cfg) or not links.get(U._key(users_map, ukey) or "", (None, None))[0]:
+                ukey, disp = "*", "其余合并"
         entry = buckets.get(ukey)
         if entry is None:
             entry = (disp, [0.0] * n_buckets, [0.0] * n_buckets)
@@ -3243,11 +3227,15 @@ def _aggregate_pool_usage(
         _overlap_add(tgt[0], tgt[1], t0, eff_end, gpu_h / wall_h, cpu_h / wall_h, start_ts, bucket_s, n_buckets, now_cap)
 
     if not is_admin:
-        return {
-            "scope": "user",
-            "mine": _pack_usage_series(buckets["mine"][1], buckets["mine"][2], eff_s),
-            "others": _pack_usage_series(buckets["others"][1], buckets["others"][2], eff_s),
-        }
+        zero = [0.0] * n_buckets
+        _, my_g, my_c = buckets.pop("", ("我的", zero, zero))
+        other_g = [sum(col, 0.0) for col in zip(*(v[1] for v in buckets.values()))] or zero
+        other_c = [sum(col, 0.0) for col in zip(*(v[2] for v in buckets.values()))] or zero
+        members = [{"label": label, **_pack_usage_series(gs, cs, eff_s)}
+                   for k, (label, gs, cs) in buckets.items() if k != "*"]
+        members.sort(key=lambda r: (-r["gpu_h"], -r["cpu_h"], r["label"]))
+        return {"scope": "user", "mine": _pack_usage_series(my_g, my_c, eff_s),
+                "others": _pack_usage_series(other_g, other_c, eff_s), "members": members}
 
     # 管理员视角：按 GPU 累计为主序（再补 CPU Top），超多人归入「其余合并」
     active_items: list[tuple[str, str, list[float], list[float], float, float]] = []
@@ -3284,7 +3272,7 @@ def pool_series(
 ) -> dict | None:
     """构建算力池按需历史用量曲线（GET /api/pool/<id>/series.json，唯一实现，#1153）：
     零新增采集，复用池成员主机 series/<hid>.jsonl、store.query_usage 30 天任务明细与快照 running；
-    普通用户视角（is_admin=False）严格仅下发 mine vs others，绝不下发任何他人身份/项目名。"""
+    普通用户视角保留 mine 和 others，同时只给同池其他成员的显示名及曲线。"""
     if not isinstance(snap, dict) or not pid or range_key not in POOL_SERIES_RANGES:
         return None
     snap_pools = (snap.get("pool") or {}).get("pools") if isinstance(snap.get("pool"), dict) else None
@@ -3323,7 +3311,7 @@ def pool_series(
     metrics, summary_obj, covered = _aggregate_pool_metrics(host_ids, by_host, start_ts, now_cap, bucket_s, n_buckets, ts_list)
     usage_obj = _aggregate_pool_usage(
         host_ids, by_host, start_ts, bucket_s, n_buckets, eff_s, now_cap,
-        is_admin=is_admin, own_projs=own_projs,
+        is_admin=is_admin, own_projs=own_projs, cfg=pcfg or {},
     )
     return {
         "id": pid,

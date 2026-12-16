@@ -45,7 +45,7 @@ from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -1413,18 +1413,18 @@ class Access:
 def access(who: Ident, snap: dict | None = None) -> Access:
     """普通用户的 Access（管理员不用它：调用方先看 role）。snap：全局快照（缺省现读），取他的项目有车道的主机；
     另并入其所属共有型算力池内的主机（供只读查看主机状态与队列）。"""
-    from .pool import user_pool_hosts                 # pool 在顶层 import 本模块
+    from . import colabpool as CLP, pool as PO
     me = who.name.lower()
     projects = set(visible_project_owners(who))
     configured = user_hosts()
     allowed = {str(h["id"]) for h in configured if "id" in h and me in host_users(h)}
-    try:
-        pool_hosts = user_pool_hosts(who)
-    except ConfigError:
-        pool_hosts = set()
+    pools = _visible_pools(who)
+    pool_hosts = PO.user_pool_hosts(who, pools)
+    mcp = CLP.user_pool_ids(who)
     snap = snapshot() if snap is None else snap
     lanes = {str(ln.get("host")) for p in (snap or {}).get("projects") or [] if p.get("id") in projects for ln in p.get("lanes") or [] if ln.get("host")}
-    hidden, ephs = _host_visibility(who, snap, projects, configured=configured)
+    hidden, ephs = _host_visibility(who, snap, projects, configured=configured, my_colab_pools=mcp)
+    hidden.update(h for h in lanes if not _target_visible(h, pools, mcp))
     return Access(projects, allowed - hidden, (allowed | pool_hosts | lanes | ephs) - hidden, hidden)
 
 
@@ -1648,7 +1648,7 @@ def _host_colab_pool_allowed(h: Mapping[str, Any], mcp: set[str], *, hc: CP.Host
 def _related(e: dict, acc: Access, *, my_colab_pools: set[str] | None = None) -> bool:
     """一条记录与普通用户有没有关系（先排除隐藏主机与未授权 Colab 池，再按归属判断）：
     - 共有池事件（kind=pool）严格按 project 归属本人项目过滤，绝不经池主机泄露他人迁移；
-    - 凡带有非空项目归属的记录，必须至少命中一个 acc.projects 才放行，严禁仅凭 host in acc.hosts 放行他人项目事件（#442）；
+    - 凡带有非空项目归属的记录，必须全部命中 acc.projects 才放行，严禁仅凭 host in acc.hosts 放行他人项目事件（#442）；
     - 无项目归属的纯主机事件（如 host_down/host_up/container_new/gate 等）继续按 host/hosts 命中 acc.hosts 放行。"""
     hs = _event_hosts(e)
     if not acc.hidden.isdisjoint(hs):
@@ -1657,11 +1657,11 @@ def _related(e: dict, acc: Access, *, my_colab_pools: set[str] | None = None) ->
         from . import colabpool as CLP
         if any(not CLP.target_allowed(h, my_colab_pools) for h in hs):
             return False
-    if e.get("kind") == "pool":
-        return e.get("project") in acc.projects
+    if e.get("kind") == "pool" and e.get("project") not in acc.projects:
+        return False
     ps = _event_projects(e)
     if ps:
-        return any(p in acc.projects for p in ps)
+        return all(p in acc.projects for p in ps)
     return not acc.hosts.isdisjoint(hs)
 
 
@@ -1703,11 +1703,33 @@ def _host_visibility(
     return hidden, ephs
 
 
+def _wait_summary(reason, *, dependency=False):
+    """worker 会把屏障和跨项目依赖直接拼入原因。仅展示对应状态，不能从文案反推对方任务。"""
+    if isinstance(reason, str):
+        if "让位：" in reason:
+            return WAIT_STATE_MAP["fair"]["why"]
+        if "/" in reason and (dependency or "等的 " in reason or "依赖" in reason or "等 " in reason):
+            return WAIT_STATE_MAP["dep"]["why"]
+    return None
+
+
 def event_view(who: Ident):
-    """记录行给看的人的样子（唯一实现）：管理员与本机直调（who=None）原样；普通用户去掉 RAW_DETAIL_KINDS 的 detail。与 visible 配对用（先筛再投影）。"""
+    """先用 visible 筛选，再对普通用户隐藏原始详情、推送审计内容和跨项目等待文案。"""
     if who is None or who.role == "admin":
         return lambda e: e
-    return lambda e: {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
+
+    def project(e):
+        if e.get("kind") in ("notify", "session_notify"):
+            # 个人收件回执只保留投递状态。审计原文、失败详情及内部关联标识仅管理员可查。
+            receipt = {k: e[k] for k in ("kind", "to", "t", "ncat", "nres") if k in e}
+            return {**receipt, "msg": "个人推送回执"}
+        # worker.note_waits 把同一条带有屏障项目和任务名的原因同时写到 msg 和 why。
+        if e.get("kind") in ("wait", "dep"):
+            why = _wait_summary(e.get("why") or e.get("msg"), dependency=True)
+            if why:
+                return {**{k: v for k, v in e.items() if k != "detail"}, "msg": why, "why": why}
+        return {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
+    return project
 
 
 _ADMIN_AUDIT_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "notify", "session_notify"})
@@ -1716,7 +1738,7 @@ _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
-SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to")
+SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
 
 
 def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None):
@@ -1765,9 +1787,16 @@ def visible(who: Ident, acc: Access | None = None):
         return _admin_event_filter(adm_projs, hidden, my_colab_pools=mcp)
     acc = acc or access(who)
     me_low = who.name.lower()
+    pools = _visible_pools(who)
 
     def _see(e: dict) -> bool:
         k = e.get("kind")
+        if any(h in acc.hidden or not _target_visible(h, pools, mcp) for h in _event_hosts(e)):
+            return False
+        if e.get("pool_id") and e["pool_id"] not in pools:
+            return False
+        if e.get("colab_pool") and not CLP.target_allowed(e["colab_pool"], mcp):
+            return False
         if k == "report":
             return can_see_report(who, e)
         if k in ("notify", "session_notify"):
@@ -1803,7 +1832,9 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
             glob = [project_row(e) for e in rows if e.get("glob") and not _event_hosts(e) and see(e)]
             if glob:
                 events[hid] = glob
-    occ = clean_occ({h: rows for h, rows in (ev.get("occ") or {}).items() if h in allowed}, own, keep_others=keep)
+    raw = {h: rows for h, rows in (ev.get("occ") or {}).items() if h in allowed}
+    occ = (clean_occ(raw, own, keep_others=keep) if acc is None else
+           _overview_occ({**scope_snap, "occ": raw}, own, allowed, None, pools=_visible_pools(who)))
     color_projs = set(own)
     if acc is None:
         color_projs.update(str(r["p"]) for rows in occ.values() for r in rows if r.get("p"))
@@ -1859,19 +1890,73 @@ def norm_job_hold(j: dict) -> dict:
     return {**j, "hold": job_is_hold(j)}
 
 
-def _anon_job(j: dict) -> dict:
+class _RunTimes:
+    """从未裁剪的单机快照一次解析。时间线用项目、任务和起跑时刻，车道优先匹配清单。"""
+
+    def __init__(self, st: dict):
+        # 与 home.js 的两处 find 同序，首个同名 run 即使无 t1 也不跳到下一个。
+        plan, durations = {}, {}
+        forecast = st.get("plan")
+        for lane in (forecast.get("lanes") or ()) if isinstance(forecast, dict) else ():
+            if not isinstance(lane, dict):
+                continue
+            for job in lane.get("jobs") or ():
+                if isinstance(job, dict) and job.get("run"):
+                    plan.setdefault(job.get("name"), job.get("t1"))
+        for q in st.get("queues") or ():
+            if isinstance(q, dict):
+                durations.setdefault((q.get("root"), q.get("jobs")), q.get("dur"))
+        self.jobs = {}
+        self.lanes = {}
+        self.starts = {}
+        self.unique = {}
+        for key in ("running", "external"):
+            for j in st.get(key) or ():
+                if not isinstance(j, dict):
+                    continue
+                eta = self._eta(j, plan, durations)
+                self.jobs[id(j)] = eta
+                pn = (j.get("project"), j.get("name"))
+                self.lanes[(*pn, j.get("root"), j.get("queue"))] = eta
+                self.starts[(*pn, j.get("t0"))] = eta
+                self.unique[pn] = None if pn in self.unique else eta
+
+    @staticmethod
+    def _eta(j: dict, plan: dict, durations: dict) -> float | None:
+        """与 home.js etaOf 同口径，脱敏前计算，不让准备、收尾或宽限阶段回落到静态估时。"""
+        from . import ephemeral as EP, pool as PO, renew as RN
+        phase = j.get("ephemeral_phase") or j.get("phase")
+        phase = phase.strip().lower() if isinstance(phase, str) else None
+        if phase and not EP.is_running_phase(phase) and (j.get("ephemeral_phase") or phase in EP.PHASE_SET):
+            return None
+        prog = RN.eta_of(j) if isinstance(j.get("prog"), dict) else None
+        for ts in (prog, plan.get(j.get("name"))):
+            if ts is not None and _fin(ts) and ts > 0:
+                return ts
+        return PO._duration_eta(j, durations.get((j.get("root"), j.get("queue"))), 0) if j.get("t0") else None
+
+    def plan(self, ln: dict, job: dict):
+        pn = (ln.get("project"), job.get("name"))
+        return self.lanes.get((*pn, ln.get("root"), ln.get("queue")), self.unique.get(pn, job.get("t1")))
+
+    def occ(self, row: dict):
+        pn = (row.get("p"), row.get("n"))
+        return self.starts.get((*pn, row.get("t0")), self.unique.get(pn, row.get("t1")))
+
+
+def _anon_job(j: dict, person=None, eta=None) -> dict:
     """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
     保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
-    u = j.get("use") if isinstance(j.get("use"), dict) else {}
-    clean_u = {k: u[k] for k in _ANON_USE_KEYS if k in u}
+    u = j["use"] if isinstance(j.get("use"), dict) else {}
+    clean_u = {k: u[k] for k in _ANON_USE_KEYS if _fin(u.get(k))}
+    gpus = list(j.get("gpus") or [])
     vb = u.get("vram_by")
     if isinstance(vb, dict) and vb:
-        clean_vb = {str(k): v for k, v in vb.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        clean_vb = {str(k): v for k, v in vb.items() if k in gpus and _fin(v)}
         if clean_vb:
             clean_u["vram_by"] = clean_vb
-    gpus = list(j.get("gpus") or [])
     out = {
-        "other": True,
+        "other": True, "person": person,
         "kind": j.get("kind", "queue"),
         "project": None,
         "name": None,
@@ -1881,13 +1966,16 @@ def _anon_job(j: dict) -> dict:
         "hold": job_is_hold(j),
         "excl": j.get("excl"),
         "use": clean_u,
-        "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
+        "acct": {k: v for k, v in j["acct"].items() if k in ("ram", "cpu", "vram") and _fin(v)} if isinstance(j.get("acct"), dict) else None,
         "vrel": j.get("vrel"),                # 显存已让出的时刻（#582）：只是时刻，不带任务明细
     }
-    if j.get("est_min") is not None:
-        out["est_min"] = j["est_min"]
-    if j.get("t1") is not None:
-        out["t1"] = j["t1"]
+    if eta is not None:
+        out["t1"] = eta
+    progress = j["prog"].get("progress") if isinstance(j.get("prog"), dict) else None
+    if isinstance(progress, (list, tuple)) and len(progress) >= 2:
+        done, total = progress[:2]
+        if _fin(done) and _fin(total) and total > 0:
+            out["prog_pct"] = int(min(1, max(0, done / total)) * 100 + 0.5)
     return out
 
 
@@ -1924,6 +2012,8 @@ def _clean_after(after: list | None, own: set) -> list:
     for item in after or []:
         if isinstance(item, (list, tuple)) and len(item) >= 2:
             v = [item[0], item[1]] if item[0] in own else [None, "他人任务"]
+            if item[0] in own and len(item) > 2 and item[2] == "any":
+                v.append("any")
         elif isinstance(item, str):
             p = item.split("/", 1)[0] if "/" in item else None
             v = item if p in own else [None, "他人任务"]
@@ -1934,12 +2024,26 @@ def _clean_after(after: list | None, own: set) -> list:
     return out
 
 
-def _clean_plan_lane(ln: dict, own: set) -> dict:
+def _clean_dependencies(row: dict, own: set) -> dict:
+    out = dict(row)
+    for k in ("after", "wait", "deps", "deps_any"):
+        if isinstance(row.get(k), (list, tuple)):
+            out[k] = _clean_after(row[k], own)
+    for k in ("why", "stuck"):
+        if summary := _wait_summary(row.get(k), dependency=bool(row.get("dep") or row.get("stuck_dep"))):
+            out[k] = summary
+    return out
+
+
+def _clean_plan_lane(ln: dict, own: set, *, people=None, hid=None, vis_hosts=None, vis_pools=None, barriers=None) -> dict:
     """本人项目推演车道清洗每条 job 的 after 字段、eta_reasons 与 eta_hi，防止泄露同机他人任务名或非白名单字段。"""
-    out = dict(ln)
+    out = _clean_dependencies(ln, own)
     jobs = ln.get("jobs")
     if isinstance(jobs, list):
-        out["jobs"] = [{**j, "after": _clean_after(j["after"], own)} if isinstance(j, dict) and j.get("after") else j for j in jobs]
+        out["jobs"] = [_clean_waiting_row(j, own, people=people, hid=hid, vis_hosts=vis_hosts,
+                                          vis_pools=vis_pools, barriers=barriers)
+                       if isinstance(j.get("pos"), dict) else _clean_dependencies(j, own)
+                       for j in jobs if isinstance(j, dict)]
     if "eta_reasons" in out:
         ers = clean_eta_reasons(out.get("eta_reasons"))
         if ers:
@@ -2002,7 +2106,7 @@ _NOFIT_REASON_WHY = {
 }
 
 
-def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None,
+def _anon_waiting(w: dict, *, person=None, vis_hosts: set[str] | frozenset[str] | None = None,
                   vis_pools: set[str] | frozenset[str] | None = None) -> dict:
     """将非本人项目的等待/排队条目脱敏为匿名占位（唯一实现，与 _anon_job 同口径，#859/#889）：
     严格白名单仅保留排位/屏障、所需卡数、独占标记、安全通用短状态码、nofit_reason 枚举与短文案、已等起始与预计开跑；
@@ -2022,7 +2126,7 @@ def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None
     if host and vis_hosts is not None and str(host) not in vis_hosts:
         host = None
     out: dict = {
-        "other": True,
+        "other": True, "person": person,
         "kind": w.get("kind") or "queue",
         "project": None,
         "name": None,
@@ -2055,23 +2159,67 @@ def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None
     return out
 
 
-def _clean_waiting_row(w: dict, own: set, *, vis_hosts: set[str] | frozenset[str] | None = None) -> dict:
-    """本人项目等待/排队条目清洗：补齐 state 与 gpu_n，脱敏他人屏障 pos.behind，裁剪不可见 est_host 与 pos.hold_host（不原地改原对象）。"""
-    out = _enrich_waiting_row(w)
-    pos = out.get("pos")
+def _clean_waiting_row(w, own, *, vis_hosts=None, vis_pools=None, people=None, hid=None, pool=None, barriers=None):
+    """保留本人等待明细。屏障原文含项目与任务名，只公开阻挡者的人员、卡数和预计放行时刻。"""
+    item = _clean_dependencies(_enrich_waiting_row(w), own)
+    pos = item.get("pos")
     if isinstance(pos, dict):
-        new_pos = None
-        if isinstance(pos.get("behind"), (list, tuple)) and pos["behind"]:
-            if pos["behind"][0] not in own:
-                new_pos = {**pos, "behind": [None, "他人任务"]}
-        if vis_hosts is not None and pos.get("hold_host") and str(pos["hold_host"]) not in vis_hosts:
-            new_pos = {**(new_pos or pos)}
-            new_pos.pop("hold_host", None)
-        if new_pos is not None:
-            out["pos"] = new_pos
-    if vis_hosts is not None and out.get("est_host") and str(out["est_host"]) not in vis_hosts:
-        out["est_host"] = None
+        behind = pos.get("behind")
+        if isinstance(behind, (list, tuple)) and behind and behind[0] not in own:
+            blocker = (barriers or {}).get(tuple(behind[:2]), {})
+            pos["behind"] = [None, "他人任务"]
+            pos["behind_person"] = people.person(behind[0], hid, blocker.get("shared") or pool) if people else None
+            item["why"] = WAIT_STATE_MAP["fair"]["why"]
+            if blocker:
+                count = waiting_gpu_n(blocker)
+                until = blocker["pos"].get("until") or blocker.get("start")
+                if count is not None:
+                    pos["behind_gpu_n"] = count
+                if _fin(until):
+                    pos["behind_until"] = until
+        if vis_hosts is not None and pos.get("hold_host") not in vis_hosts:
+            pos.pop("hold_host", None)
+    if vis_hosts is not None:
+        if item.get("elsewhere") and item["elsewhere"][0] not in vis_hosts:
+            item.pop("elsewhere")
+            item["why"] = "等待其他主机上的任务结束"
+        for field_name in ("host", "est_host"):
+            if item.get(field_name) and item[field_name] not in vis_hosts:
+                item[field_name] = None
+    return _clean_pool_refs(item, vis_pools)
+
+
+def _barriers(rows):
+    return {(w.get("project"), w.get("name")): w for w in rows
+            if isinstance(w.get("pos"), dict) and w["pos"].get("barrier")}
+
+
+def _waiting_rows(rows, own, people, hid, vis_hosts, vis_pools, *, shared=None, barriers=None):
+    """同一主机或同一池内匹配屏障。只有被阻挡者本人的行才附屏障摘要。"""
+    if barriers is None:
+        barriers = _barriers(rows)
+    out = []
+    for w in rows:
+        pool = shared or w.get("shared")
+        if w.get("project") in own:
+            out.append(_clean_waiting_row(w, own, vis_hosts=vis_hosts, vis_pools=vis_pools,
+                                          people=people, hid=hid, pool=pool, barriers=barriers))
+        elif shared or w.get("name") or w.get("other"):
+            out.append(_anon_waiting(w, person=people.person(w.get("project"), hid, pool),
+                                     vis_hosts=vis_hosts, vis_pools=vis_pools))
     return out
+
+
+def _anon_plan_lane(ln, person, times):
+    """他人车道只留资源时间段。代理车道和未认领积压由池投影，避免重复计入主机。"""
+    jobs = []
+    for j in ln.get("jobs") or ():
+        if not isinstance(j, dict) or pool_backlog(ln, bool(j.get("run"))) or job_is_hold(j):
+            continue
+        eta = times.plan(ln, j) if j.get("run") else j.get("t1")
+        jobs.append({"other": True, "person": person, "run": bool(j.get("run")), "t0": j.get("t0"),
+                     "gpus": list(j.get("gpus") or []), **({"t1": eta} if _fin(eta) else {})})
+    return {"other": True, "project": None, "person": person, "jobs": jobs} if jobs else None
 
 
 def _clean_overrides(ovrs: list, own: set) -> list:
@@ -2651,8 +2799,16 @@ def _clean_restricted_fields(nh: dict, own_set: set, *, admin: bool) -> None:
             nh["health"] = {k: v for k, v in cur_hl.items() if k not in ("grace", "allow_recover", "last_ok")}
 
 
+def _clean_pool_refs(row: dict, vis_pools) -> dict:
+    """本人清单在撤权后仍可能出现在主机快照。只保留共享标志，去掉无权限的池标识。"""
+    if vis_pools is None:
+        return row
+    return {k: (True if k in ("pool", "shared") and isinstance(v, str) and v != DOMAIN and v not in vis_pools else v)
+            for k, v in row.items()}
+
+
 def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set, own_all_names: set,
-                           raw_run: list, raw_ext: list, vis_hosts, vis_pools) -> None:
+                           raw_run: list, raw_ext: list, vis_hosts, vis_pools, people, hid, times) -> None:
     """仅展示本人任务明细，其他项目仅留匿名占用。"""
     # 预先通过唯一实现 worker.pure.other_load 算出他项纯数字聚合（queued/until），供普通用户 labmon status 零泄露汇总
     ol = other_load(st, own_set)
@@ -2661,43 +2817,50 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
     else:
         nst.pop("other_load", None)
 
-    if isinstance(st.get("running"), list):
-        nst["running"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_run]
-    if isinstance(st.get("external"), list):
-        nst["external"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_ext]
+    for key, rows in (("running", raw_run), ("external", raw_ext)):
+        if isinstance(st.get(key), list):
+            nst[key] = [_clean_pool_refs(_clean_own_job(j, own_all_names), vis_pools) if j.get("project") in own_set else
+                        _anon_job(j, people.person(j.get("project"), hid, j.get("shared")), times.jobs[id(j)]) for j in rows]
+    barriers = {}
     if isinstance(st.get("waiting"), list):
         sp_map = _shared_pool_map(st)
-        clean_wait: list[dict] = []
-        for w in st["waiting"]:
-            if not isinstance(w, dict):
-                continue
-            w2 = _with_shared_pool(w, sp_map)
-            if w2.get("project") in own_set:
-                clean_wait.append(_clean_waiting_row(w2, own_set, vis_hosts=vis_hosts))
-            elif w2.get("name") or w2.get("other"):
-                clean_wait.append(_anon_waiting(w2, vis_hosts=vis_hosts, vis_pools=vis_pools))
-        nst["waiting"] = clean_wait
+        waiting = [_with_shared_pool(w, sp_map) for w in st["waiting"] if isinstance(w, dict)]
+        barriers = _barriers(waiting)
+        nst["waiting"] = _waiting_rows(waiting, own_set, people, hid, vis_hosts, vis_pools, barriers=barriers)
     if isinstance(st.get("queues"), list):
         own_qs = []
         for q in st["queues"]:
             if not isinstance(q, dict) or q.get("project") not in own_set:
                 continue
+            q = _clean_pool_refs(q, vis_pools)
             if isinstance(q.get("dur"), dict):
                 own_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in own_run_names}})
             else:
                 own_qs.append(q)
         nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict) and t.get("project") in own_set]
+        nst["todo"] = [_clean_pool_refs(_clean_dependencies(t, own_set), vis_pools) for t in st["todo"]
+                       if isinstance(t, dict) and t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
-        pl = dict(st["plan"])
-        if isinstance(pl.get("lanes"), list):
-            pl["lanes"] = [_clean_plan_lane(ln, own_set) for ln in pl["lanes"] if isinstance(ln, dict) and ln.get("project") in own_set]
-        nst["plan"] = pl
+        lanes = []
+        for ln in st["plan"].get("lanes") or ():
+            if not isinstance(ln, dict):
+                continue
+            pid = ln.get("project")
+            if pid in own_set:
+                lanes.append(_clean_plan_lane(_clean_pool_refs(ln, vis_pools), own_set, people=people, hid=hid, vis_hosts=vis_hosts,
+                                              vis_pools=vis_pools, barriers=barriers))
+            elif not ln.get("proxy"):
+                lane = _anon_plan_lane(ln, people.person(pid, hid, ln.get("shared")), times)
+                if lane:
+                    lanes.append(lane)
+        nst["plan"] = {k: v for k, v in st["plan"].items() if k == "t"}
+        nst["plan"]["lanes"] = lanes
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
     if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
-        nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
+        nst["shared_lists"] = [_clean_pool_refs(x, vis_pools) for x in st["shared_lists"]
+                               if isinstance(x, dict) and x.get("project") in own_set]
     if isinstance(st.get("room"), dict):
         nst["room"] = _clean_room(st, own_set, show_others=False)
 
@@ -2804,7 +2967,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
                 vis_pools: set[str] | frozenset[str] | None = None,
-                my_colab_pools: set[str] | frozenset[str] | None = None) -> HostView:
+                my_colab_pools: set[str] | frozenset[str] | None = None, people=None, times=None) -> HostView:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
     - 普通用户（admin=False）或被共享管理员查看他人个人独立机（admin=True, keep_others=False）：
       彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，保留匿名资源占位与他项聚合数（other_load）；
@@ -2873,7 +3036,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     _clean_restricted_fields(nh, own_set, admin=admin)
     if not isinstance(st, dict):
         return cast(HostView, nh)
-    _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools)
+    _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools,
+                           people or _ProjectPeople({}), h.get("id"), times or _RunTimes(st))
     _clean_restricted_resources(nst, st, own_set)
     if isinstance(st.get("gpu_procs"), list):
         clean_gp = []
@@ -2908,11 +3072,15 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
         nst["guest"] = {**st["guest"], "back": ["对方正在使用"]}
     if lite:
         _lite_plan_todo(nst)
+    elif "other_load" in nst:
+        # 完整视图的匿名推演行也会被 worker.pure.other_load 计入，只补它看不到的积压。
+        shown = other_load({**nst, "other_load": None}, own_set)
+        nst["other_load"]["queued"] = max(0, nst["other_load"]["queued"] - shown["queued"])
     nh["status"] = nst
     return cast(HostView, nh)
 
 
-def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
+def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None) -> dict:
     """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
@@ -2941,14 +3109,17 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
             if keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
                 cleaned.append(dict(r))
             elif r.get("p") in own:
-                cleaned.append({**r, "after": _clean_after(r["after"], own)} if r.get("after") else r)
+                cleaned.append(_clean_dependencies(r, own))
             else:
+                timing = (times or {}).get(hid)
+                eta = timing.occ(r) if timing and r.get("st") == "run" else r.get("t1")
                 cleaned.append({
+                    "person": people.person(r.get("p"), hid) if people else None,
                     "p": None,
                     "n": "他人占用",
                     "lane": None,
                     "t0": r.get("t0"),
-                    "t1": r.get("t1"),
+                    **({"t1": eta} if _fin(eta) else {}),
                     "g": list(r.get("g") or []),
                     "st": r.get("st"),
                     **({"pool_plan": True} if r.get("pool_plan") else {}),
@@ -3045,6 +3216,12 @@ def _self_fleet(fl: dict | None, person: str | None, snap: dict, acc: Access) ->
             "unknown": unknown, "interval": fl.get("interval"), "share": fl.get("share"), "names": fl.get("names")}
 
 
+def _target_visible(target, pools, colab_pools):
+    from . import colabpool as CLP
+    pid = pool_id_of(target)
+    return (pid is None or pools is None or pid in pools) and CLP.target_allowed(target, colab_pools)
+
+
 def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
                         my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None) -> dict:
     """先清除旧车道与算力摘要中的隐藏主机与未授权 Colab 池，再按成员权限裁剪池与静态主机（P1-9）。"""
@@ -3060,9 +3237,9 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                     ln for ln in p[key]
                     if not isinstance(ln, dict) or (
                         (not blocked or str(ln.get("host")) not in blocked)
-                        and CLP.target_allowed(ln.get("host"), mcp)
-                        and CLP.target_allowed(ln.get("shared"), mcp)
-                        and CLP.target_allowed(ln.get("id"), mcp)
+                        and all(_target_visible(ln.get(k), my_pools, mcp) for k in ("host", "shared", "id"))
+                        and (my_pools is None or not isinstance(ln.get("shared"), str)
+                             or ln["shared"] == DOMAIN or ln["shared"] in my_pools or CLP.is_colab_pool_id(ln["shared"]))
                     )
                 ]
     c = p.get("compute")
@@ -3079,7 +3256,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                 c["colab_pools"] = [x for x in c["colab_pools"] if CLP.target_allowed(str(x), mcp)]
             for k in ("configured", "stale", "effective"):
                 if isinstance(c.get(k), list):
-                    c[k] = [x for x in c[k] if CLP.target_allowed(str(x), mcp)]
+                    c[k] = [x for x in c[k] if _target_visible(str(x), my_pools, mcp)]
     if acc is None:
         return {**p, "compute": c}
     mp = my_pools or set()
@@ -3534,6 +3711,14 @@ def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Acces
         acc = acc or access(who, snap)
         d = DK.person_storage(person, snap, user=who.name)
         if isinstance(d, dict) and isinstance(dk, dict):
+            from . import pool as PO
+            try:
+                usable = acc.allowed | PO.user_pool_hosts(who)
+            except ConfigError:
+                usable = acc.allowed
+            totals = DK.member_totals(snap, (usable & acc.hosts) - acc.hidden)
+            if totals:
+                d["by_person"] = totals
             if dk.get("scanner") in acc.hosts:
                 d["scanner"] = dk["scanner"]
             if isinstance(dk.get("ours"), dict):
@@ -3593,7 +3778,7 @@ def view_pool_series(
     """算力池历史用量曲线按需投影（GET /api/pool/<id>/series.json?range=24h|7d，#1153）：
     - 复用 pool.user_pools(who) 唯一池可见性判定，不可见或不存在统一返回 None（路由层回 404 防枚举）；
     - 管理员视角返回整池 4 维实测曲线 + Top-N 实名成员占用分解；
-    - 普通用户视角严格仅返回整池 4 维实测曲线 + 个人 vs 他人合计（mine/others），绝不下发任何他人姓名/账号/项目名。"""
+    - 普通用户保留本人和他人合计，另按当前池名单展示同池成员的占用曲线。"""
     from . import config as CF
     from . import pool as PO
 
@@ -3615,10 +3800,20 @@ def view_pool_series(
     if pid not in allowed:
         return None
     eff_acc = acc if acc is not None else access(who, snap)
-    return PO.pool_series(pid, snap, range_key=range_key, is_admin=False, own_projs=eff_acc.projects, pcfg=pcfg)
+    cfg_hosts = pcfg.get("active_hosts", pcfg.get("hosts") or [])
+    scoped = {**pcfg, "active_hosts": [h for h in cfg_hosts if h in eff_acc.hosts and h not in eff_acc.hidden]}
+    return PO.pool_series(pid, snap, range_key=range_key, is_admin=False, own_projs=eff_acc.projects, pcfg=scoped)
 
 
-def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None):
+def _visible_pools(who: Ident) -> dict:
+    from . import pool as PO
+    try:
+        return PO.user_pools(who)
+    except ConfigError:
+        return {}
+
+
+def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None):
     """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
     raw = snap.get("occ")
     if not isinstance(raw, dict):
@@ -3626,7 +3821,11 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
     slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
              if is_pool_id(p.get("host_id")) and (detail is not None or p.get("id") in (pools or ()))}
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
-    return clean_occ(visible, own, since=since, keep_others=detail | slots if detail is not None else False,
+    if detail is None:
+        people = people or _ProjectPeople(snap, pools)
+        if times is None:
+            times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in visible}
+    return clean_occ(visible, own, since=since, people=people, times=times, keep_others=detail | slots if detail is not None else False,
                      exclude_projs=exclude)
 
 
@@ -3650,12 +3849,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         cleaned = _overview_occ(snap, own_projs, occ_hosts, since, detail=detail,
                                 exclude=_admin_private_projects(snap, own_projs, detail))
     else:
-        from . import pool as PO
-        try:
-            pools = PO.user_pools(who) if snap.get("pool") else {}
-        except ConfigError:
-            pools = {}
-        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, pools=pools)
+        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, pools=_visible_pools(who))
     return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
 
 
@@ -3697,31 +3891,52 @@ def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = 
     return pids
 
 
+class _ProjectPeople:
+    """每份响应复用一套项目归属。普通视图仅取显示名，绝不下发账号、项目键或标题。"""
+
+    def __init__(self, snap: dict, pool_map: dict | None = None):
+        self.projects = {p["id"]: p for p in snap.get("projects") or [] if isinstance(p, dict) and p.get("id")}
+        self.sched = {p["id"]: p["person"] for p in (snap.get("sched") or {}).get("projects") or []
+                      if isinstance(p, dict) and p.get("id") and p.get("person")}
+        self.users = _read()["users"]
+        self.links = people_of(self.users)
+        self.owners: dict[str, str | None] = {}
+        self.pools = pool_map or {}
+        self.host_pool = {h: pid for pid, cfg in self.pools.items() for h in cfg.get("hosts") or []}
+        for h in snap.get("hosts") or ():
+            if isinstance(h, dict) and h.get("id"):
+                self.host_pool.setdefault(h["id"], h.get("pool_id") or (h.get("caps") or {}).get("pool"))
+
+    def person(self, pid, hid=None, shared=None, *, admin=False) -> str | None:
+        if not pid:
+            return None
+        if pid not in self.owners:
+            self.owners[pid] = self.projects.get(pid, {}).get("owner") or owner_of(pid, self.users)
+        owner = self.owners[pid]
+        account = _key(self.users, owner) if owner else None
+        label = self.sched.get(pid) or self.links.get(account or "", (None, None))[0]
+        if admin:
+            return label or owner
+        pool = shared if isinstance(shared, str) and shared != DOMAIN else self.host_pool.get(hid) or pool_id_of(hid)
+        if pool:
+            cfg = self.pools.get(pool)
+            if not cfg or not owner or not _pool_member_account(owner, cfg):
+                return None
+        if not owner or not label or label.startswith("账号 ") or (label == owner and not self.links.get(account or "", (None, None))[0]):
+            return None
+        return label
+
+
+def _pool_member_account(account: str, cfg: dict) -> bool:
+    members = cfg.get("members") or ()
+    return "*" in members or account.lower() in members
+
+
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:
-    """构造仅下发给管理员的轻量项目元数据 {pid: {title, person}}（零额外磁盘 I/O，普通用户绝不返回，#550）。"""
-    if not pids:
-        return {}
-    snap_projs = {str(p["id"]): p for p in (snap.get("projects") or []) if isinstance(p, dict) and p.get("id")}
-    sched_person = {
-        str(p["id"]): p["person"]
-        for p in ((snap.get("sched") or {}).get("projects") or [])
-        if isinstance(p, dict) and p.get("id") and p.get("person")
-    }
-    users_dict = _read()["users"]
-    links = people_of(users_dict)
-    meta: dict[str, dict] = {}
-    for pid in sorted(pids):
-        sp = snap_projs.get(pid)
-        title = (sp.get("title") if isinstance(sp, dict) else None) or pid
-        person = sched_person.get(pid)
-        if not person:
-            own_acc = (sp.get("owner") if isinstance(sp, dict) else None) or owner_of(pid)
-            if own_acc:
-                ak = _key(users_dict, own_acc)
-                p_name, p_err = links.get(ak, (None, None)) if ak else (None, None)
-                person = p_name if (p_name and not p_err) else own_acc
-        meta[pid] = {"title": title, "person": person}
-    return meta
+    """仅管理员可获取项目元数据，普通用户只在可见资源行上获取 person。"""
+    people = _ProjectPeople(snap)
+    return {pid: {"title": people.projects.get(pid, {}).get("title") or pid, "person": people.person(pid, admin=True)}
+            for pid in sorted(pids)}
 
 
 def _mark_omitted_cpu_occ(hosts: list[HostView], raw_occ: dict, lite_occ: dict) -> None:
@@ -3870,28 +4085,29 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
-    try:
-        u_pools = PO.user_pools(who)
-        my_pool_ids = set(u_pools)
-        my_pools = sorted(p["host_id"] for p in u_pools.values() if p.get("hosts"))
-        pool_view = PO.summary(snap.get("pool"), who, acc)
-    except ConfigError:
-        my_pool_ids, my_pools, pool_view = set(), [], None
+    u_pools = _visible_pools(who)
+    my_pool_ids = set(u_pools)
+    my_pools = sorted(p["host_id"] for p in u_pools.values() if p.get("hosts"))
+    people = _ProjectPeople(snap, u_pools)
+    pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
+    times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
+    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
+                                people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
     out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}
                    for x in snap.get("regs") or [] if x.get("host") not in hidden
+                   and _target_visible(x.get("host"), my_pool_ids, my_colab_pools)
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]
     occ = snap.get("occ")
     if isinstance(occ, dict):
-        out["occ"] = _overview_occ(snap, acc.projects, acc.hosts, occ_since, pools=my_pool_ids)
+        out["occ"] = _overview_occ(snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times)
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
             _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])

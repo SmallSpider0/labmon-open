@@ -164,6 +164,11 @@ def _worker_home_top_dir(worker_home: str | None, root: str | None, *, allow_nes
     return top
 
 
+def _mount_roots(shared: object) -> list[str]:
+    values = shared if isinstance(shared, (list, tuple)) else [shared]
+    return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
+
+
 def _shared_roots_and_worker_homes(root: str | None = None,
                                    hosts: list[DB.JsonRow] | None = None) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
     """汇齐共享盘根目录集合，以及配置态/快照态共享盘主机与算力池的实际 worker_home（唯一实现，排除独立机与遍历顺序依赖）。"""
@@ -185,11 +190,7 @@ def _shared_roots_and_worker_homes(root: str | None = None,
         if not _is_shared_host(h if is_entry else None, hcfg):
             continue
         sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
-        h_roots: list[str] = []
-        if isinstance(sh, (list, tuple)):
-            h_roots = [str(s).strip().rstrip("/") for s in sh if isinstance(s, str) and s.strip()]
-        elif isinstance(sh, str) and sh.strip():
-            h_roots = [sh.strip().rstrip("/")]
+        h_roots = _mount_roots(sh)
         if not fixed_root:
             for r in h_roots:
                 if r not in roots:
@@ -1175,6 +1176,36 @@ def _merge_owner_entries(entries: list[DB.JsonRow], display_name: str) -> DB.Jso
     return out
 
 
+def member_totals(snap: DB.JsonRow, usable: set[str]) -> list[DB.JsonRow]:
+    """仅同盘可用主机授权。目录名也可能是 owners.name，严格只读人员分组。"""
+    if not usable:
+        return []
+    dk = snap["disk"]
+    root = str(dk.get("root") or "").rstrip("/")
+    configured = {h["id"]: h for h in active_hosts() if h.get("id") in usable}
+    entries = {h["id"]: h for h in snap.get("hosts") or () if h.get("id") in usable}
+    for hid in usable:
+        h, cfg = entries.get(hid), configured.get(hid)
+        if not _is_shared_host(h, cfg) or (h or {}).get("returned") or (cfg or {}).get("returned"):
+            continue
+        mounts = (cfg or {}).get("shared", (h or {}).get("shared"))
+        if root and root in _mount_roots(mounts):
+            break
+    else:
+        return []
+    totals: dict[str, int] = {}
+    names = set(dk.get("names") or [])
+    for o in dk.get("owners") or ():
+        if not isinstance(o, dict) or o.get("public"):
+            continue
+        name, size = o.get("name"), o.get("b")
+        if not isinstance(name, str) or not name or name == PUBLIC or type(size) is not int or size < 0:
+            continue
+        if o.get("person", name in names) is True and (not names or name in names):
+            totals[name] = totals.get(name, 0) + size
+    return [{"name": k, "b": v} for k, v in sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))]
+
+
 def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: str | None = None) -> DB.JsonRow | None:
     """共享盘按人投影（#211、#549、#938，users.view / users.view_disk 与 api.my_disk 共用唯一实现）：
     保留总盘白名单字段（VIEW_DISK）与总盘告警（low、soon），本人名下 owners 条目、本人颜色与本人告警（burst:<人>、over:<人>），
@@ -1189,7 +1220,7 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
         return None
     d = {k: dk[k] for k in VIEW_DISK if k in dk}
     if "df" not in d and "error" in dk:
-        d["error"] = dk["error"]
+        d["error"] = "共享盘暂时不可用"
     p_clean = person.strip() if isinstance(person, str) and person.strip() else None
     u_clean = user.strip() if isinstance(user, str) and user.strip() else None
     p_cf = p_clean.casefold() if p_clean else None
@@ -1259,6 +1290,8 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
                 continue
         if p_cf and oname_cf == p_cf:
             if o.get("person") is False and oname not in known_names:
+                continue
+            if any(_dir_owned_by_other(seg) for seg in dirs):
                 continue
             by_person.append(o)
         elif allow_user and oname_cf == u_cf and not o.get("person"):

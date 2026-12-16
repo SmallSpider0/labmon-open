@@ -19,7 +19,7 @@ function sharedBar(x, thin) {
   if (x.common.length) segs.push(seg(P(x.sum(x.common)), "var(--faint)", `公共目录 ${g1(x.sum(x.common))} GiB\n${dirList(x.common)}`, thin ? "" : "公共"));
   if (x.rest.length) segs.push(seg(P(x.sum(x.rest)), "var(--muted)", `我们的其他目录 ${g1(x.sum(x.rest))} GiB（没登记队列的项目、旧目录）\n${dirList(x.rest)}`, thin ? "" : "其他目录"));
   const oc = "color-mix(in srgb, var(--muted) 45%, var(--soft))";          // 别人的用量淡一些，突出我们自己的
-  segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（还有 ${x.pending} 个目录没统计完，暂不区分我们的与别人的）`, "", "hatch")
+  segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（${x.pending ? `还有 ${x.pending} 个目录没统计完，` : ""}暂不区分我们的与别人的）`, "", "hatch")
     : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在「共享盘」页`, thin ? "" : "其他人", "hatch"));
   const marks = x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(`剩余低于 ${x.dk.warn_gb} GiB 告警`)}></b>` : "";
   return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
@@ -756,6 +756,25 @@ function colabDriveSec(dr, opts = {}) {
   return wrapFold(inner, sumExtra, high || trashAlert);
 }
 
+function diskByPersonCard(K, me) {
+  const raw = Array.isArray(K?.by_person) ? K.by_person : [];
+  const list = raw.filter(r => r && typeof r.name === "string" && r.name && typeof r.b === "number" && Number.isFinite(r.b) && r.b >= 0);
+  if (!list.length) return "";
+  const maxB = Math.max(1, ...list.map(r => r.b));
+  const totB = K?.df?.total > 0 ? K.df.total : 0;
+  const rows = list.map((r, idx) => {
+    const isSelf = !!((K.person && r.name === K.person) || (me && !me.public && r.name === me.name));
+    const col = isSelf ? (D.disk?.colors?.[r.name] || "var(--accent)") : poolMemColor(r.name, idx);
+    const pct = totB > 0 ? `${Math.round(100 * r.b / totB)}%` : "—";
+    const meBadge = isSelf ? ` <span class="badge b-ok pm-me">你</span>` : "";
+    return `<tr${isSelf ? ' class="dk-bp-self"' : ""}><td><i class="dot" style="background:${esc(col)}"></i> <b>${esc(r.name)}</b>${meBadge}</td>`
+      + `<td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * r.b / maxB, bg: col}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(r.b)} GiB</span></div></td>`
+      + `<td class="r sm num mut">${pct}</td></tr>`;
+  }).join("");
+  return `<div class="card" data-disk-by-person="1"><div class="chd wrap"><b>按人占用</b><span class="sm mut">同盘成员占用总额（只读 · 单位 GiB，不含他人目录明细）</span></div>`
+    + `<div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div></div>`;
+}
+
 let DK_SORT = {col: "b", dir: -1};
 function diskTab() {
   if (D.disk?.detail_omitted && LIVE) ensureDiskDetail();
@@ -766,10 +785,11 @@ function diskTab() {
   const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
   if (LIVE && ME && !ME.admin) {
     const {me, pub} = diskSelfOwners(K);
+    const hasByPerson = Array.isArray(K.by_person) && K.by_person.length > 0;
     const s = storageOverviewCard({
       title: "共享盘",
       help: helpTip("disk_overview"),
-      sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量、本人目录与公共资源用量`,
+      sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量、${hasByPerson ? "同盘成员占用总额、" : ""}本人目录与公共资源用量`,
       card: true,
       kpis: [
         {k: "总盘已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
@@ -781,10 +801,11 @@ function diskTab() {
       banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
       footHtml: esc(diskProg(K)),
     });
+    const byPersonCard = diskByPersonCard(K, me);
     const myCard = me
       ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">按归属汇总的本人共享盘目录（只读）；悬停目录名看里面最大的几项</span></div>${diskOwner(me.name, false)}</div>`
       : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`;
-    return s + myCard + diskPublicCard(K, pub);
+    return s + byPersonCard + myCard + diskPublicCard(K, pub);
   }
   const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
   let s = storageOverviewCard({

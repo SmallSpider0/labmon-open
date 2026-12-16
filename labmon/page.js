@@ -1564,8 +1564,8 @@ function drawTimeline() {
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
   for (const [h, vis] of shown) {
     const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
-    const visOc = allOc.filter(x => win(x.t0, x.t1));     // 按当前窗口可见任务重排分道与行高（#247），拖动中由 tlLockFlag/tlLockRow 防跳动
-    const ocHas = tlLockFlag(`occ:${h.id}`, visOc.length > 0), bufOc = B.k ? allOc.filter(x => x.t1 > B.bt0 && x.t0 < B.bt1) : visOc;     // 多画的那段里的也分道、画上
+    const visOc = allOc.filter(x => win(x.t0, occEnd(x, NOW)));     // 按当前窗口可见任务重排分道与行高（#247），拖动中由 tlLockFlag/tlLockRow 防跳动
+    const ocHas = tlLockFlag(`occ:${h.id}`, visOc.length > 0), bufOc = B.k ? allOc.filter(x => occEnd(x, NOW) > B.bt0 && x.t0 < B.bt1) : visOc;     // 多画的那段里的也分道、画上
     const ev = tlLockFlag(`ev:${h.id}`, hb.iv.some(x => win(x.t0, x.t1)) || hb.ticks.some(x => x.t >= t0 && x.t <= t1));     // 看的这段有事件：表头底边加一条色带
     rows.push({key: `host:${h.id}`, h: ev ? 36 : 22, sep: true, draw: (y, hh, c) => hostRow(h, hb, ev, y, hh, c), lab: (y, hh, c) => hostLab(h, ev, y, hh, c)});
     if (ocHas) {
@@ -1839,16 +1839,16 @@ function hostRow(host, hb, ev, y, h, c) {
 const ocOth = x => !!(x.other || !x.p);
 // 行名：悬停列出看得见的窗口里有哪些项目（一个都没有时列全部）
 function othersLab(host, vis, all, y, h, c) {
-  const who = [...new Set((vis.length ? vis : all).map(x => ocOth(x) ? "他人占用" : x.p))];
+  const who = [...new Set((vis.length ? vis : all).map(x => ocOth(x) ? otherJobLabel(x) : x.p))];
   return `<text x="10" y="${y + h / 2 + 4}" style="font-size:10.5px" ${tip(`${host.label} 上别的项目占用情况（含 GPU 与纯 CPU 任务）：${who.join("、")}\n实色已跑，描边在跑，淡色是 worker 按同一套放行规则推演的排队；本项目车道上的“让位”就是在等它们`)}>${esc(fit("别的项目", c.L - 16))}</text>`;
 }
 function othersRow(host, oc, lay, y, h, c) {
   const isOth = ocOth;
   const s = `<rect x="${c.L}" y="${y + h / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   return s + occBars(oc, y, h, c, {layout: lay, color: p => (p && EV.colors?.[p]) || "var(--faint)",
-    label: x => isOth(x) ? "他人占用" : x.n,
+    label: x => isOth(x) ? otherJobLabel(x) : x.n,
     pre: x => (isOth(x) ? "" : x.p + " ") + (x.g?.length ? "" : "[CPU] "),
-    text: x => (isOth(x) ? "他人占用" : `${x.p}${x.lane ? " " + x.lane : ""} · ${x.n}`) + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
+    text: x => (isOth(x) ? otherJobLabel(x) : `${x.p}${x.lane ? " " + x.lane : ""} · ${x.n}`) + `\n${occState(x)} · ${occTimeText(x, NOW)}· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after, D.id)} 跑完才轮到` : "")});
 }
 // 一条车道：任务条、空档（标原因）、失败的尝试。gs 是车道名右边画圆点的计划项 id（图上只有一个计划项时为空）
