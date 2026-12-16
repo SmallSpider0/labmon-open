@@ -1049,7 +1049,7 @@ def _agent_registration_ids(body: dict, who_role: str) -> tuple[str, str, str]:
 
 
 def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str,
-                                     t: float, AG: _AgentAPI) -> tuple[dict | None, bool]:
+                                     t: float, AG: _AgentAPI, *, colab_pool_val: str | None = None) -> tuple[dict | None, bool]:
     """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
@@ -1072,7 +1072,13 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
             if U.owner_of(old["project"]) != who:
                 raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
         if old.get("state") == "online":
-            raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
+            same_pool_idle = bool(
+                colab_pool_val
+                and old.get("colab_pool") == colab_pool_val
+                and not any(isinstance(j, dict) and j.get("status") == "running" for j in (old.get("jobs") or []))
+            )
+            if not same_pool_idle:
+                raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
         old = None
 
     active_same = [r for r in recs if r.get("project") == pid and r.get("state") == "online" and r["host_id"].lower() != hid.lower()]
@@ -1175,7 +1181,7 @@ def register_agent(
     expected_launch_op_id = _clean_text(body.get("expected_launch_op_id"), "expected_launch_op_id", 80)
 
     with _locked():
-        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
+        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG, colab_pool_val=colab_pool_val)
 
         # same_inst 成立时，旧记录必定存在且实例编号一致。
         first_seen = cast(dict, old).get("first_seen", round(t, 3)) if same_inst else round(t, 3)

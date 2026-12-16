@@ -234,10 +234,24 @@ def issue_ephemeral_token(
         "expires_at": exp,
     }
     with _edit_tokens() as d:
-        keep = {
-            k: v for k, v in d["tokens"].items()
-            if not (isinstance(v, dict) and v.get("host_id") == hid)
-        }
+        keep = {}
+        same_inst_keys: list[tuple[float, str]] = []
+        for k, v in d["tokens"].items():
+            if not (isinstance(v, dict) and v.get("host_id") == hid):
+                keep[k] = v
+                continue
+            # 清单 8（P1-V04）：同一 instance_id 重投启动命令再签发短寿命令牌时，保留既有未过期同实例令牌，防顶掉首次已启动进程
+            if (
+                v.get("kind") == "ephemeral"
+                and str(v.get("instance_id") or "") == str(instance_id)
+                and float(v.get("expires_at") or 0) > t
+            ):
+                keep[k] = v
+                same_inst_keys.append((float(v.get("t") or 0), k))
+        if len(same_inst_keys) >= 4:
+            same_inst_keys.sort()
+            for _, drop_k in same_inst_keys[:-3]:
+                keep.pop(drop_k, None)
         keep[hkey] = rec
         d["tokens"] = keep
     return raw, _tok_summary(hkey, rec)
@@ -2047,7 +2061,7 @@ def _provider_outbox_file(pool_id: str) -> Path:
 
 
 def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
-    """严格加载持久化发件箱：文件存在但读取/解析失败时保持 loaded=False 并显式抛错，绝不以空队列覆盖磁盘已有命令与墓碑（P1-Q06）。"""
+    """严格加载持久化发件箱：文件存在但读取/解析/内部字段类型损坏时保持 loaded=False 并显式抛错，绝不覆盖磁盘已有命令与墓碑（P1-Q06/P2-V02）。"""
     if ch.loaded:
         return
     path = _provider_outbox_file(pool_id)
@@ -2058,25 +2072,28 @@ def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
     raw = json.loads(raw_text)
     if not isinstance(raw, dict):
         raise ValueError(f"发件箱文件格式损坏：{path.name}")
-    ch.rev = int(raw.get("rev") or 0)
-    ch.cancelled = []
-    ch.cancelled_set = set()
     raw_canc = raw.get("cancelled")
-    if isinstance(raw_canc, list):
-        kept = [str(x).strip() for x in raw_canc if str(x or "").strip()][-_PROVIDER_CANCELLED_MAX:]
-        ch.cancelled = kept
-        ch.cancelled_set = set(kept)
-    ch.outbox = {}
+    if raw_canc is not None and not isinstance(raw_canc, list):
+        raise ValueError(f"发件箱 cancelled 字段类型损坏：{path.name}")
     items = raw.get("items")
-    if isinstance(items, dict):
-        for oid, rec in items.items():
-            soid = str(oid)
-            if soid in ch.cancelled_set:
-                continue
-            if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
-                clean = dict(rec)
-                clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
-                ch.outbox[soid] = clean
+    if items is not None and not isinstance(items, dict):
+        raise ValueError(f"发件箱 items 字段类型损坏：{path.name}")
+    next_rev = int(raw.get("rev") or 0)
+    next_cancelled = [str(x).strip() for x in (raw_canc or []) if str(x or "").strip()][-_PROVIDER_CANCELLED_MAX:]
+    next_cancelled_set = set(next_cancelled)
+    next_outbox: dict[str, dict[str, Any]] = {}
+    for oid, rec in (items or {}).items():
+        soid = str(oid)
+        if soid in next_cancelled_set:
+            continue
+        if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
+            clean = dict(rec)
+            clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
+            next_outbox[soid] = clean
+    ch.rev = next_rev
+    ch.cancelled = next_cancelled
+    ch.cancelled_set = next_cancelled_set
+    ch.outbox = next_outbox
     ch.loaded = True
 
 
@@ -2221,14 +2238,27 @@ def provider_enqueue(
 
 
 def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[dict[str, Any]]:
-    """待投递命令严格按 (control_gen ASC, created_at ASC, op_id ASC) 排序，保证因果顺序（stop 先于新 new、同批按代次升序，P0-R03/P1-R06）。"""
+    """严格队头 control_gen 保序投递（清单 7 / P0-R03 / P1-R06 / P1-V03）：
+    - 按 (control_gen ASC, created_at ASC, op_id ASC) 排序；
+    - 若存在任意更低 control_gen 的未确认命令仍在途等待重投（未满 redeliver_s），暂停投递所有更高 control_gen 命令，彻底杜绝跨重投周期的越序。"""
+    active = [rec for oid, rec in ch.outbox.items() if oid not in ch.cancelled_set]
+    blocking_gen: int | None = None
     due: list[dict[str, Any]] = []
-    for oid, rec in ch.outbox.items():
-        if oid in ch.cancelled_set:
-            continue
+    for rec in active:
         deliv = rec.get("delivered_at")
-        if deliv is None or (now - float(deliv)) >= redeliver_s:
+        is_due = (deliv is None) or ((now - float(deliv)) >= redeliver_s)
+        cgen = rec.get("control_gen")
+        if is_due:
             due.append(rec)
+        elif cgen is not None:
+            gi = int(cgen)
+            if blocking_gen is None or gi < blocking_gen:
+                blocking_gen = gi
+    if blocking_gen is not None:
+        due = [
+            rec for rec in due
+            if rec.get("control_gen") is None or int(rec["control_gen"]) <= blocking_gen
+        ]
     due.sort(key=lambda x: (
         0 if x.get("control_gen") is not None else 1,
         int(x.get("control_gen") or 0),
@@ -2236,6 +2266,22 @@ def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[
         str(x.get("op_id") or ""),
     ))
     return due
+
+
+def provider_op_delivered_at(pool_id: str, op_id: str) -> float | None:
+    """查询指定指令在发件箱中记录的首次/最近投递浮点时间戳（供 P0-V05 对账校验 observed_at > max(submit_at, delivered_at)）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return None
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        rec = ch.outbox.get(oid)
+        if not isinstance(rec, Mapping):
+            return None
+        val = rec.get("first_delivered_at") or rec.get("delivered_at")
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
 
 def provider_poll(
@@ -2277,7 +2323,10 @@ def provider_poll(
                 next_outbox = dict(ch.outbox)
                 for rec in due:
                     updated = dict(rec)
-                    updated["delivered_at"] = round(cur_now, 3)
+                    deliv_ts = round(float(cur_now), 6)
+                    if updated.get("first_delivered_at") is None:
+                        updated["first_delivered_at"] = deliv_ts
+                    updated["delivered_at"] = deliv_ts
                     updated["delivery_count"] = int(updated.get("delivery_count") or 0) + 1
                     next_outbox[str(updated["op_id"])] = updated
                     picked.append({
@@ -2304,7 +2353,11 @@ def provider_poll(
         # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
         mat = CLP.materialize_provider_command(pid, item, t=now)
         if mat is None:
-            provider_cancel_op(pid, str(item.get("op_id") or ""))
+            # 清单 12（P2-V03）：过时 stop/new 撤销写盘瞬断时跳过该过时项，不阻断同批其他有效指令返回
+            try:
+                provider_cancel_op(pid, str(item.get("op_id") or ""))
+            except OSError:
+                pass
             continue
         cmds.append(mat)
     return {
@@ -2401,8 +2454,14 @@ def provider_record_heartbeat(
     inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
     control_gen = body.get("control_gen")
     gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
-    prev = load_json(_provider_state_file(pid), None)
-    prev_dict = prev if isinstance(prev, dict) else None
+    # 清单 5（P0-V05）：严格读取 Provider 状态文件，文件存在但读错/损坏时显式抛错绝不按空状态覆盖 inflight_ops
+    st_path = _provider_state_file(pid)
+    prev_dict: dict[str, Any] | None = None
+    if st_path.exists():
+        raw_prev = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_prev, dict):
+            raise ValueError(f"Provider 状态文件格式损坏：{st_path.name}")
+        prev_dict = raw_prev
     prev_seq = int(prev_dict.get("snapshot_seq") or 0) if prev_dict else 0
     prev_seen_raw = prev_dict.get("seen_samples") if prev_dict else None
     seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
@@ -2410,6 +2469,7 @@ def provider_record_heartbeat(
     sample_key = f"{provider_id}:{raw_sid}" if raw_sid else ""
     raw_sseq = body.get("sample_seq")
     sample_seq = int(raw_sseq) if isinstance(raw_sseq, int) and not isinstance(raw_sseq, bool) and raw_sseq > 0 else None
+    raw_boot = str(body.get("boot_id") or "").strip()[:40] or None
     raw_obs = body.get("observed_at")
     has_explicit_obs = False
     obs_at = float(now)
@@ -2418,7 +2478,10 @@ def provider_record_heartbeat(
         obs_at = float(raw_obs)
 
     prev_obs = float(prev_dict.get("observed_at") or 0.0) if prev_dict else 0.0
-    prev_cseq = int(prev_dict.get("sample_seq") or 0) if (prev_dict and str(prev_dict.get("provider_id") or "") == str(provider_id)) else 0
+    same_prov = bool(prev_dict and str(prev_dict.get("provider_id") or "") == str(provider_id))
+    prev_boot = str(prev_dict.get("boot_id") or "").strip() or None if prev_dict else None
+    same_boot_or_legacy = same_prov and (not raw_boot or not prev_boot or raw_boot == prev_boot)
+    prev_cseq = int(prev_dict.get("sample_seq") or 0) if same_boot_or_legacy and prev_dict else 0
     duplicate_sample = bool(sample_key and sample_key in seen_samples)
     stale_sample = bool(
         prev_dict is not None
@@ -2432,7 +2495,7 @@ def provider_record_heartbeat(
         kept_rec = dict(prev_dict)
         kept_rec["last_seen"] = max(float(prev_dict.get("last_seen") or 0.0), round(now, 3))
         _agent_dir().mkdir(parents=True, exist_ok=True)
-        save_json(_provider_state_file(pid), kept_rec)
+        save_json(st_path, kept_rec)
         return {**kept_rec, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
 
     has_sample_identity = bool(raw_sid)
@@ -2447,6 +2510,7 @@ def provider_record_heartbeat(
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
+        "boot_id": raw_boot or prev_boot,
         "last_seen": round(now, 3),
         "observed_at": round(eff_obs, 6),
         "snapshot_seq": snap_seq,
@@ -2470,15 +2534,21 @@ def provider_record_heartbeat(
         "sessions": eff_sessions,
     }
     _agent_dir().mkdir(parents=True, exist_ok=True)
-    save_json(_provider_state_file(pid), rec)
+    save_json(st_path, rec)
     return rec
 
 
-def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
+def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool = False) -> dict[str, Any]:
     """读取 Colab 池供给侧状态（在线判定、最近心跳、单调快照序号、上报会话列表与脱敏令牌摘要）。"""
     pid, _ = _norm_provider_pool_id(pool_id)
     now = util.now() if t is None else float(t)
-    raw = load_json(_provider_state_file(pid), None)
+    st_path = _provider_state_file(pid)
+    if strict_read and st_path.exists():
+        raw = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Provider 状态文件格式损坏：{st_path.name}")
+    else:
+        raw = load_json(st_path, None)
     tok = provider_token_info(pid)
     if not isinstance(raw, dict):
         return {
@@ -2490,6 +2560,7 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
             "observed_at": None,
             "snapshot_seq": 0,
             "sample_seq": 0,
+            "boot_id": None,
             "sample_id": None,
             "sample_key": None,
             "has_sample_identity": False,
@@ -2513,6 +2584,7 @@ def provider_status(pool_id: str, *, t: float | None = None) -> dict[str, Any]:
         "observed_at": raw.get("observed_at", last_seen),
         "snapshot_seq": int(raw.get("snapshot_seq") or 0),
         "sample_seq": int(raw.get("sample_seq") or 0),
+        "boot_id": raw.get("boot_id"),
         "sample_id": raw.get("sample_id"),
         "sample_key": raw.get("sample_key"),
         "has_sample_identity": bool(raw.get("has_sample_identity", bool(raw.get("sample_id")))),

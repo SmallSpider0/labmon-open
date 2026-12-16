@@ -65,6 +65,22 @@ def _enqueue_pool_job(pid: str, proj: str, jobs: str, line: str, who: U.Ident, t
     CLP.queue_add(who, proj, pid, jobs, [line], t=t)
 
 
+def _poll_and_sync_online(pid: str, t: float, *, target_op: str | None = None) -> list[dict]:
+    """经 provider_poll 物化 launch_worker（完成真实 register_agent 预注册）并经 sync_agent_state 真实上线。"""
+    cmds = [c for c in AG.provider_poll(pid, timeout=0.0, t=t)["commands"] if c["op"] == "launch_worker"]
+    for c in cmds:
+        if target_op and c["op_id"] != target_op:
+            continue
+        pl = c["payload"]
+        EP.sync_agent_state(
+            pl["host_id"],
+            status={"running": [{"name": pl["job_name"], "project": pl["project"], "t0": t}]},
+            instance_id=pl["instance_id"],
+            t=t,
+        )
+    return cmds
+
+
 def _http_json(port: int, method: str, path: str, payload: dict | None = None, *, token: str) -> tuple[int, dict]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     hdrs = {"Authorization": f"Bearer {token}"}
@@ -218,11 +234,8 @@ class ColabGrabStateMachineTest(MediumTest):
         rec0 = ack_rec["detail"]["reconciled"][0]
         self.assertEqual(rec0["action"], "launched")
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
-        CLP.handle_provider_ack(
-            pid,
-            {"op_id": rec0["launch_op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": sname, "instance_id": rec0["instance_id"]},
-            provider_id="p1", t=T0 + 216, rng=rng,
-        )
+        # 真实上线须经 provider_poll 注册 + EphemeralAgent sync_agent_state，单传 online=True 旁路已被拆除
+        _poll_and_sync_online(pid, T0 + 216, target_op=rec0["launch_op_id"])
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "running")
 
     def test_absorb_cancels_grab_and_late_allocation_reassigns_or_releases(self) -> None:
@@ -250,16 +263,8 @@ class ColabGrabStateMachineTest(MediumTest):
             t=T0 + 15, rng=rng,
         )
         self.assertEqual(late_res["action"], "reassigned")
-        CLP.handle_provider_ack(
-            pid,
-            {"op_id": adopt_res["absorbed"]["launch_op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": "manual-l4", "instance_id": adopt_res["absorbed"]["instance_id"]},
-            provider_id="p1", t=T0 + 16,
-        )
-        CLP.handle_provider_ack(
-            pid,
-            {"op_id": late_res["launch_op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": late_sess, "instance_id": late_res["instance_id"]},
-            provider_id="p1", t=T0 + 17,
-        )
+        _poll_and_sync_online(pid, T0 + 16)
+        _poll_and_sync_online(pid, T0 + 17)
 
         # 若无其他兼容待跑任务时的迟到分配 → 自动下发两阶段 stop 安全释卡
         CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j3 | python t3.py"], t=T0 + 20)
@@ -775,7 +780,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
         self.assertEqual(rec["task"]["status"], "needs_reconcile")
         CLP.handle_provider_ack(
             pid,
-            {"op_id": rec["task"]["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [], "attempt_op_id": d1["op_id"]},
+            {"op_id": rec["task"]["reconcile_op_id"], "op": "sessions", "ok": True, "sample_id": "s-rec-p2", "sample_seq": 1, "observed_at": T0 + 3, "sessions": [], "attempt_op_id": d1["op_id"]},
             provider_id="p1", t=T0 + 3,
         )
         # 改 targets 刷新未提交任务 + cancel 抑制下一轮重建
@@ -859,29 +864,26 @@ class ColabHostSystemConvergenceTest(MediumTest):
             provider_id="p1", t=T0 + 5,
         )
         card = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["warm_cards"][0]
-        CLP.handle_provider_ack(
-            pid, {"op_id": card["launch_op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": "labmon-pool-alice-sq1", "instance_id": card["instance_id"]},
-            provider_id="p1", t=T0 + 6,
-        )
+        _poll_and_sync_online(pid, T0 + 6, target_op=card["launch_op_id"])
         # P0-N01：单次空快照消费一次（missing_count=1），连续 tick 绝不重复消费旧 snapshot_seq 误杀
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-sq1-1", "sample_seq": 1, "observed_at": T0 + 10, "sessions": []}, provider_id="p1", t=T0 + 10)
         CLP.colab_grab_tick(pid, t=T0 + 11)
         CLP.colab_grab_tick(pid, t=T0 + 12)
         wc1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 12)["warm_cards"]
         self.assertEqual((len(wc1), wc1[0]["missing_count"], len(CLP.active_pool_hosts(pid))), (1, 1, 1))
-        # P0-N03：保活 ProbeError 仅计 probe_error_count 不停卡；process_dead 才转 releasing
+        # P0-N03：保活 ProbeError 仅计 probe_error_count 不停卡；process_dead 才转 releasing（强制携带 instance_id）
         d = CH.ColabHostDaemon(
             pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=self.tmp / "ka_err.json",
             runner=lambda a, to, si: (0, "", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}),
             clock=lambda: T0 + 15, sleep=lambda _: None,
         )
         with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("net blip", kind="transient")):
-            kr = d._keepalive_one("ka-1", {"session_name": "labmon-pool-alice-sq1", "remote_pid": 77})
+            kr = d._keepalive_one("ka-1", {"session_name": "labmon-pool-alice-sq1", "remote_pid": 77, "instance_id": card["instance_id"]})
         self.assertEqual((kr["status"], kr["alive"]), ("probe_error", None))
-        CLP.handle_provider_ack(pid, {"op_id": "ka-pe-1", "op": "keepalive", "ok": False, "status": "probe_error", "alive": None, "session_name": "labmon-pool-alice-sq1"}, provider_id="p1", t=T0 + 16)
+        CLP.handle_provider_ack(pid, {"op_id": "ka-pe-1", "op": "keepalive", "ok": False, "status": "probe_error", "alive": None, "session_name": "labmon-pool-alice-sq1", "instance_id": card["instance_id"]}, provider_id="p1", t=T0 + 16)
         wc_pe = CLP.get_pool_host_view(pid, who=alice, t=T0 + 16)["warm_cards"][0]
         self.assertEqual((wc_pe["state"], wc_pe["probe_error_count"]), ("busy", 1))
-        CLP.handle_provider_ack(pid, {"op_id": "ka-pd-1", "op": "keepalive", "ok": False, "status": "process_dead", "alive": False, "session_name": "labmon-pool-alice-sq1"}, provider_id="p1", t=T0 + 17)
+        CLP.handle_provider_ack(pid, {"op_id": "ka-pd-1", "op": "keepalive", "ok": False, "status": "process_dead", "alive": False, "session_name": "labmon-pool-alice-sq1", "instance_id": card["instance_id"]}, provider_id="p1", t=T0 + 17)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 17)["warm_cards"][0]["state"], "releasing")
         # P0-N01：第 2 次独立空快照（且晚于 releasing_since）推进水位后彻底收敛释放
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-sq1-2", "sample_seq": 2, "observed_at": T0 + 20, "sessions": []}, provider_id="p1", t=T0 + 20)
@@ -896,13 +898,13 @@ class ColabHostSystemConvergenceTest(MediumTest):
         rec_op = rec["task"]["reconcile_op_id"]
         # P2-03：守护仍有该 attempt_op_id 在途（inflight_ops）时，空 sessions 不解除 needs_reconcile
         AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sessions": [], "inflight_ops": [d1["op_id"]]}, provider_id="p1", t=T0 + 6)
-        CLP.handle_provider_ack(pid, {"op_id": rec_op, "op": "sessions", "ok": True, "sessions": [], "attempt_op_id": d1["op_id"], "inflight_ops": [d1["op_id"]]}, provider_id="p1", t=T0 + 7)
+        CLP.handle_provider_ack(pid, {"op_id": rec_op, "op": "sessions", "ok": True, "sample_id": "s-n02-1", "sample_seq": 1, "observed_at": T0 + 7, "sessions": [], "attempt_op_id": d1["op_id"], "inflight_ops": [d1["op_id"]]}, provider_id="p1", t=T0 + 7)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["grab"]["tasks"][0]["status"], "needs_reconcile")
-        # 清除 inflight_ops 后用新 reconcile_op 解除冻结，进入第二轮 submitting
+        # 清除 inflight_ops 后用新 reconcile_op（带真实 sample_id 与 observed_at）解除冻结，进入第二轮 submitting
         rec2 = CLP.control_colab_grab_task(pid, "reconcile", d1["task_id"], who=alice, t=T0 + 10)
         rec_op2 = rec2["task"]["reconcile_op_id"]
         AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sessions": [], "inflight_ops": []}, provider_id="p1", t=T0 + 11)
-        CLP.handle_provider_ack(pid, {"op_id": rec_op2, "op": "sessions", "ok": True, "sessions": [], "attempt_op_id": d1["op_id"], "inflight_ops": []}, provider_id="p1", t=T0 + 12)
+        CLP.handle_provider_ack(pid, {"op_id": rec_op2, "op": "sessions", "ok": True, "sample_id": "s-n02-2", "sample_seq": 2, "observed_at": T0 + 12, "sessions": [], "attempt_op_id": d1["op_id"], "inflight_ops": []}, provider_id="p1", t=T0 + 12)
         AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sessions": [], "inflight_ops": []}, provider_id="p1", t=T0 + 400)
         d2 = CLP.colab_grab_tick(pid, t=T0 + 400, rng=rng)["pools"][pid]["dispatched"][0]
         self.assertNotEqual(d2["op_id"], d1["op_id"])
@@ -1329,6 +1331,7 @@ class ColabHostFinalAuditRegressionTest(MediumTest):
         AG.provider_enqueue(pid, "ping", {}, op_id="op-disk-1", control_gen=1, t=T0 + 3)
         AG._PROV_HUBS.clear()
         self.assertEqual([c["op_id"] for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 4)["commands"]], ["op-disk-1"])
+        AG.provider_ack(pid, {"op_id": "op-disk-1", "op": "ping", "ok": True}, provider_id="p1", t=T0 + 4.5)
         # P2-R01：已作废的旧 stop 写入撤销墓碑，延迟冲刷绝不复活旧 stop；当前 releasing 卡的新 stop 正常投递
         with DB.colab_write_tx("注入 releasing 热卡匹配 stop-new-4") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
@@ -1426,7 +1429,7 @@ class ColabHostFinalAuditRegressionTest(MediumTest):
         cur_stop = CLP.get_pool_host_view(pid, who=alice, t=T0 + 8)["warm_cards"][0]["stop_op_id"]
         ign = CLP.handle_provider_ack(pid, {"op_id": "stop-stale-old", "op": "stop", "ok": False, "confirmed": False, "session_name": "labmon-pool-alice-p07"}, provider_id="p1", t=T0 + 9)
         self.assertTrue(ign["detail"].get("ignored_stale_stop"))
-        CLP.handle_provider_ack(pid, {"op_id": "stop-stale-ok", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-p07"}, provider_id="p1", t=T0 + 10)
+        CLP.handle_provider_ack(pid, {"op_id": "stop-stale-ok", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-p07", "instance_id": card["instance_id"]}, provider_id="p1", t=T0 + 10)
         self.assertEqual([c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 11)["commands"] if c["op_id"] == cur_stop], [])
 
     def test_p1_r09_queue_move_prefetches_board_deps_outside_write_tx(self) -> None:
@@ -1537,18 +1540,20 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         CLP.colab_grab_tick(pid, t=T0 + 12)
         rows_mid = {r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}
         self.assertEqual((rows_mid["j1"], rows_mid["j2"]), ("done", "pending"))
-        # P1-Q07：poll 绑定新 expected_launch_op_id 后，首次同步已写 done/0 但 DB 回调失败，巡检补交同时恢复 done/0 终态
+        # P1-Q07：poll 绑定新 expected_launch_op_id 与新 instance_id 后，首次同步已写 done/0 但 DB 回调失败，巡检补交同时恢复 done/0 终态
         p2 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 13)["commands"] if c["op"] == "launch_worker"][0]
+        iid2 = p2["payload"]["instance_id"]
+        self.assertNotEqual(iid2, iid)
         self.assertEqual(json.loads(EP._file(hid).read_text(encoding="utf-8")).get("expected_launch_op_id"), p2["op_id"])
         with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db fail")):
             with self.assertRaises(RuntimeError):
-                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j2", "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid, t=T0 + 15)
+                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j2", "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid2, t=T0 + 15)
         CLP.colab_grab_tick(pid, t=T0 + 16)
         self.assertEqual({r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}["j2"], "done")
         # P1-Q07：confirm_managed_release 遇文件读取异常绝不清除 pending_cleanups
         with DB.colab_write_tx("注入 cleanup") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
-            CLP._queue_cleanup_in_tx(ps["grab"], hid, iid, T0 + 17)
+            CLP._queue_cleanup_in_tx(ps["grab"], hid, iid2, T0 + 17)
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
         with mock.patch.object(Path, "read_text", side_effect=OSError("io fail")):
             self.assertEqual(CLP.flush_pool_side_effects(pid, t=T0 + 18)["cleaned"], 0)
@@ -1591,6 +1596,8 @@ class ColabHostGatePassInvariantsTest(MediumTest):
             self.assertEqual(AG.provider_poll(pid, timeout=0.0, t=T0 + 3)["commands"], [])
         self.assertEqual(CLP.flush_pool_side_effects(pid, t=T0 + 4)["enqueued"], 2)
         self.assertEqual([c["control_gen"] for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 5)["commands"]], [1, 2])
+        AG.provider_ack(pid, {"op_id": "op-g1", "op": "ping", "ok": True}, provider_id="p1", t=T0 + 5.1)
+        AG.provider_ack(pid, {"op_id": "op-g2", "op": "ping", "ok": True}, provider_id="p1", t=T0 + 5.2)
         # P1-Q06：发件箱读取失败显式抛错并保持 loaded=False，绝不用空队列覆盖已有持久化命令
         AG.provider_enqueue(pid, "ping", {}, op_id="op-keep-1", control_gen=3, t=T0 + 6)
         AG._PROV_HUBS.clear()
@@ -1652,3 +1659,248 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         d_bg.reconciled = True
         d_bg.run_forever(once=False)
         self.assertTrue(hb_hits.is_set() and hb_cnt["n"] >= 2)
+
+
+class ColabHostFinalPassClosureTest(MediumTest):
+    """第五轮架构级终审（#584）全闭环故障注入单测：逐条覆盖全部 5 P0 + 10 P1 + 3 P2。"""
+
+    def test_p0_v01_v02_warm_card_reuse_new_instance_no_online_bypass_and_keepalive_guard(self) -> None:
+        pid, alice, prov_tok = _seed_pool_env(self)
+        CLP.queue_new(alice, "proj-a", pid, "jobs.txt", par=1, t=T0)
+        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j1 | python 1.py", "j2 | python 2.py"], t=T0)
+        s1 = [{"name": "labmon-pool-alice-v01", "endpoint": "e1", "accel": "A100", "high_mem": True}]
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v01-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
+        p1 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 5.5)["commands"] if c["op"] == "launch_worker"][0]
+        hid, iid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        # P0-V01：拆除 body.get("online") 旁路——未真实 sync_agent_state 时即便传 online=True 仍保持 launching/pending
+        ack_no = CLP.handle_provider_ack(pid, {"op_id": p1["op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": "labmon-pool-alice-v01", "instance_id": iid1}, provider_id="p1", t=T0 + 6)
+        self.assertTrue(ack_no["detail"].get("awaiting_online"))
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid1, t=T0 + 7)
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "running")
+        # j1 正常跑完 → 热卡复用 j2 无条件分配全新 instance_id
+        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid1, t=T0 + 10)
+        CLP.colab_grab_tick(pid, t=T0 + 11)
+        p2 = _poll_and_sync_online(pid, T0 + 12)[0]
+        iid2 = p2["payload"]["instance_id"]
+        self.assertNotEqual(iid2, iid1)
+        # 旧 j1 Agent（旧 instance_id）迟到同步被拒（stale_instance=True 且旧令牌已吊销）；旧 j1 保活 process_dead 均被忽略绝不误杀 j2（P0-V02）
+        stale_sync = EP.sync_agent_state(hid, status={"running": []}, instance_id=iid1, t=T0 + 13)
+        self.assertTrue(stale_sync and stale_sync.get("stale_instance"))
+        with self.assertRaises(U.Denied):
+            AG.auth({"Authorization": f"Bearer {p1['payload']['agent_token']}"}, t=T0 + 13)
+        ign1 = CLP.handle_provider_ack(pid, {"op_id": "ka-old-1", "op": "keepalive", "ok": False, "status": "process_dead", "alive": False, "session_name": "labmon-pool-alice-v01", "instance_id": iid1}, provider_id="p1", t=T0 + 14)
+        ign2 = CLP.handle_provider_ack(pid, {"op_id": "ka-noid-1", "op": "keepalive", "ok": False, "status": "process_dead", "alive": False, "session_name": "labmon-pool-alice-v01"}, provider_id="p1", t=T0 + 15)
+        self.assertTrue(ign1["detail"].get("ignored_instance_mismatch") and ign2["detail"].get("ignored_instance_mismatch"))
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 15)["warm_cards"][0]["state"], "busy")
+        # 守护 keepalive_due_sessions 强制透传 instance_id / launch_op_id / attempt_id
+        d = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=self.tmp / "ka_id.json", runner=lambda a, to, si: (0, "", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}), clock=lambda: T0 + 900, sleep=lambda _: None)
+        d.state.note_managed_session("labmon-pool-alice-v01", {"managed": True, "instance_id": iid2, "launch_op_id": p2["op_id"], "attempt_id": p2["payload"]["attempt_id"], "remote_pid": 99, "last_keepalive_at": T0})
+        with mock.patch.object(CR, "exec_remote", return_value={"alive": False}):
+            ka_list = d.keepalive_due_sessions()
+        self.assertEqual((ka_list[0]["instance_id"], ka_list[0]["launch_op_id"], ka_list[0]["attempt_id"]), (iid2, p2["op_id"], p2["payload"]["attempt_id"]))
+
+    def test_p0_v03_p1_v02_v10_sample_freeze_restart_seq_reconcile_resample_and_strict_sessions_ack(self) -> None:
+        pid, alice, prov_tok = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
+        d1 = CLP.colab_grab_tick(pid, t=T0, rng=random.Random(31))["pools"][pid]["dispatched"][0]
+        rec = CLP.control_colab_grab_task(pid, "reconcile", d1["task_id"], who=alice, t=T0 + 2)
+        # P0-V03：无 sample_id 或缺 observed_at 的 sessions ACK 严禁拿 op_id/now 代填解冻 needs_reconcile
+        r_noid = CLP.handle_provider_ack(pid, {"op_id": rec["task"]["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [], "attempt_op_id": d1["op_id"]}, provider_id="p1", t=T0 + 5)
+        self.assertEqual(r_noid["detail"]["reconciled"][0]["reason"], "missing_sample_identity")
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["grab"]["tasks"][0]["status"], "needs_reconcile")
+        # P1-V02 + P1-V10：跨重启持久化 sample_seq 单调递增不归零；reconcile_on_startup 执行在途 stop 后必重采停卡后快照不复活已停卡
+        st_p = self.tmp / "v10_state.json"
+        st0 = CH.ProviderLocalState(st_p, pid)
+        st0.mark_inflight("stop-v10", {"op": "stop", "session_name": "labmon-pool-alice-s9", "host_id": "h-s9", "instance_id": "i-s9"})
+        ls_calls = {"n": 0}
+        hbs: list[dict] = []
+        clk = [T0 + 100.0]
+        def fake_runner(argv, to, si):
+            if argv[1] == "sessions":
+                ls_calls["n"] += 1
+                clk[0] += 1.0
+                if ls_calls["n"] == 1:
+                    return 0, "[labmon-pool-alice-s9] e1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", ""
+                return 1, "[colab] No active sessions found on server.\n", ""
+            if argv[1] == "stop":
+                clk[0] += 5.0
+                return 0, "stopped\n", ""
+            return 0, "Current balance: 80 CU\n", ""
+        def fake_req(base, method, path, body, timeout):
+            if "heartbeat" in path and isinstance(body, dict):
+                hbs.append(dict(body))
+            return 200, {"ok": True}
+        d_a = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_p, runner=fake_runner, requester=fake_req, clock=lambda: clk[0], sleep=lambda _: None)
+        d_a.reconcile_on_startup()
+        self.assertEqual(hbs[-1]["sessions"], [])
+        seq_after_first = hbs[-1]["sample_seq"]
+        self.assertGreaterEqual(seq_after_first, 2)
+        # 重启构造全新守护实例，sample_seq 必须严格延续递增不归零
+        d_b = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_p, runner=fake_runner, requester=fake_req, clock=lambda: clk[0], sleep=lambda _: None)
+        d_b.reconcile_on_startup()
+        self.assertGreater(hbs[-1]["sample_seq"], seq_after_first)
+        self.assertNotEqual(hbs[-1]["boot_id"], hbs[0]["boot_id"])
+
+    def test_p0_v04_unified_capacity_with_inflight_grab_and_atomic_cancel_on_absorb(self) -> None:
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_pool_config(pid, {"max_concurrent": 1}, who=alice, t=T0)
+        CLP.queue_new(alice, "proj-a", pid, "jobs.txt", par=2, t=T0)
+        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j1 | python 1.py", "j2 | python 2.py"], t=T0)
+        d1 = CLP.colab_grab_tick(pid, t=T0, rng=random.Random(41))["pools"][pid]["dispatched"][0]
+        # 在途 new(gen=1) 为 j1 占满 max_concurrent=1：不命中 j1 的外部租约申请必须被统一容量守门 409 拦截
+        with self.assertRaises(CLP.ColabPoolError) as ce:
+            CLP.acquire_lease(pid, "proj-a", "extra-vm-1", holder="alice", t=T0 + 2)
+        self.assertEqual(ce.exception.code, 409)
+        # 收编手工热卡命中 j1：同事务排除被替任务并通过容量，同时原子作废未领取旧 new(gen=1)
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v04-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": [{"name": "manual-a100", "endpoint": "e-m", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=T0 + 5)
+        ad = CLP.adopt_manual_session(pid, "manual-a100", who=alice, t=T0 + 6)
+        self.assertEqual(ad["absorbed"]["job_name"], "j1")
+        # provider_poll 绝不同时返回旧 new(gen=1) 与新 launch_worker(gen=2)
+        cmds = AG.provider_poll(pid, timeout=0.0, t=T0 + 7)["commands"]
+        self.assertEqual([c["op"] for c in cmds], ["launch_worker"])
+        self.assertNotIn(d1["op_id"], [c["op_id"] for c in cmds])
+
+    def test_p0_v05_reconcile_delivered_at_causal_floor_and_strict_provider_state_read(self) -> None:
+        pid, alice, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
+        d1 = CLP.colab_grab_tick(pid, t=T0 + 10.1, rng=random.Random(51))["pools"][pid]["dispatched"][0]
+        # T+10.3 供给侧领取 new（记录 first_delivered_at = T0 + 10.3）
+        polled = AG.provider_poll(pid, timeout=0.0, t=T0 + 10.3)["commands"]
+        self.assertEqual(polled[0]["op_id"], d1["op_id"])
+        self.assertAlmostEqual(AG.provider_op_delivered_at(pid, d1["op_id"]) or 0.0, T0 + 10.3, places=3)
+        rec = CLP.control_colab_grab_task(pid, "reconcile", d1["task_id"], who=alice, t=T0 + 10.4)
+        # 迟到空快照 observed_at = T0 + 10.2（晚于 submit_at=10.1 但早于 delivered_at=10.3）绝不解除 needs_reconcile
+        r_early = CLP.handle_provider_ack(
+            pid,
+            {"op_id": rec["task"]["reconcile_op_id"], "op": "sessions", "ok": True, "sample_id": "s-v05-early", "sample_seq": 1, "observed_at": T0 + 10.2, "sessions": [], "attempt_op_id": d1["op_id"]},
+            provider_id="p1", t=T0 + 10.5,
+        )
+        self.assertEqual(r_early["detail"]["reconciled"][0]["reason"], "stale_snapshot_before_submit_or_delivery")
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10.5)["grab"]["tasks"][0]["status"], "needs_reconcile")
+        # 严格晚于 delivered_at=10.3 的新快照才允许解除冻结
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v05-fresh", "sample_seq": 2, "observed_at": T0 + 10.6, "sessions": []}, provider_id="p1", t=T0 + 10.6)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10.6)["grab"]["tasks"][0]["status"], "waiting")
+        # Provider 状态文件损坏时，心跳与 sessions ACK 均显式抛错绝不按空覆盖 inflight_ops
+        AG._provider_state_file(pid).write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 11)
+        with self.assertRaises(ValueError):
+            CLP.handle_provider_ack(pid, {"op_id": "rec-corrupt", "op": "sessions", "ok": True, "sample_id": "s-c", "observed_at": T0 + 12, "sessions": []}, provider_id="p1", t=T0 + 12)
+
+    def test_p1_v01_v03_v04_lease_frozen_inspect_head_of_line_order_and_same_instance_multi_token(self) -> None:
+        pid, alice, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
+        s1 = [{"name": "labmon-pool-alice-v134", "endpoint": "e1", "accel": "A100", "high_mem": True}]
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v134-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
+        p1 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 6)["commands"] if c["op"] == "launch_worker"][0]
+        hid, iid, tok1 = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["agent_token"]
+        # P1-V04：同 instance_id 重投 launch_worker 再次 register_agent 后，首次签发旧令牌 tok1 仍可鉴权
+        reg2, _ = EP.register_agent({"project": "proj-a", "host_id": hid, "instance_id": iid, "colab_pool": pid, "expected_launch_op_id": p1["op_id"]}, who="alice", who_role="admin", t=T0 + 7)
+        self.assertNotEqual(reg2["agent_token"], tok1)
+        self.assertIsNotNone(AG.auth({"Authorization": f"Bearer {tok1}"}, t=T0 + 7))
+        self.assertIsNotNone(AG.auth({"Authorization": f"Bearer {reg2['agent_token']}"}, t=T0 + 7))
+        # P1-V01：先令 ephemeral 落盘 synced_once=True，再切主冻结 → 巡检绝不把 launching 补交为 running/busy
+        with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db blip")):
+            with self.assertRaises(RuntimeError):
+                EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 8}]}, instance_id=iid, t=T0 + 8)
+        with mock.patch.object(LS, "ident", return_value="new-primary-v01"):
+            CLP.colab_grab_tick(pid, t=T0 + 9)
+            self.assertTrue(CLP.is_pool_lease_frozen(pid, t=T0 + 9))
+            self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
+            self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 9)["warm_cards"][0]["state"], "launching")
+        # P1-V03：gen=1 首次 poll 响应丢失处于未到期重投窗口时，gen=2 暂停投递直至 gen=1 确认或到期重投
+        AG.clear_provider(pid)
+        AG.provider_enqueue(pid, "ping", {}, op_id="hol-g1", control_gen=1, t=T0 + 20)
+        self.assertEqual([c["op_id"] for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 21)["commands"]], ["hol-g1"])
+        AG.provider_enqueue(pid, "ping", {}, op_id="hol-g2", control_gen=2, t=T0 + 22)
+        self.assertEqual(AG.provider_poll(pid, timeout=0.0, t=T0 + 25)["commands"], [])
+        AG.provider_ack(pid, {"op_id": "hol-g1", "op": "ping", "ok": True}, provider_id="p1", t=T0 + 26)
+        self.assertEqual([c["op_id"] for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 27)["commands"]], ["hol-g2"])
+
+    def test_p1_v05_v06_p2_v02_strict_local_outbox_read_stale_gen_keep_inflight_and_decoupled_hb(self) -> None:
+        import threading, time
+        pid, _alice, prov_tok = _seed_pool_env(self)
+        # P1-V05：ProviderLocalState 文件损坏显式抛错停机；stale_gen 拒绝保留本地 inflight_ops
+        bad_st = self.tmp / "bad_local.json"
+        bad_st.write_text('{"control_gen": 1, "inflight_ops": []}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            CH.ProviderLocalState(bad_st, pid)
+        ok_st = self.tmp / "stale_keep.json"
+        d = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=ok_st, runner=lambda a, to, si: (0, "", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}), clock=lambda: T0 + 10, sleep=lambda _: None)
+        d.state.accept_control_gen(5)
+        d.state.mark_inflight("op-stale-keep", {"op": "launch_worker", "session_name": "labmon-pool-alice-x"})
+        ack_s = d.handle_command({"op_id": "op-stale-keep", "op": "launch_worker", "control_gen": 3, "payload": {"session_name": "labmon-pool-alice-x"}})
+        self.assertEqual(ack_s["error_kind"], "stale_gen")
+        self.assertIsNotNone(d.state.get_inflight("op-stale-keep"))
+        # P2-V02：outbox items/cancelled 字段类型损坏立即抛 ValueError 且保持 loaded=False
+        AG._provider_outbox_file(pid).parent.mkdir(parents=True, exist_ok=True)
+        AG._provider_outbox_file(pid).write_text('{"rev": 1, "items": [], "cancelled": {}}', encoding="utf-8")
+        AG._PROV_HUBS.clear()
+        with self.assertRaises(ValueError):
+            AG.provider_poll(pid, timeout=0.0, t=T0 + 12)
+        self.assertFalse(AG._provider_chan(pid).loaded)
+        # P1-V06：独立后台保活线程阻塞时，纯心跳线程依然按 heartbeat_s 稳定发出 >=2 次心跳
+        hb_ok = threading.Event()
+        hb_n = {"n": 0}
+        def req_hb(base, method, path, body, timeout):
+            if "heartbeat" in path:
+                hb_n["n"] += 1
+                if hb_n["n"] >= 2:
+                    hb_ok.set()
+                    d_dec.stop_ev.set()
+                return 200, {"ok": True}
+            d_dec.stop_ev.wait(timeout=0.3)
+            return 200, {"commands": []}
+        d_dec = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=self.tmp / "dec.json", heartbeat_s=0.05, runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""), requester=req_hb, clock=time.time, sleep=lambda s: d_dec.stop_ev.wait(timeout=min(s, 0.05)))
+        d_dec.keepalive_s = 0.05
+        d_dec.reconciled = True
+        with mock.patch.object(d_dec, "keepalive_due_sessions", side_effect=lambda: (d_dec.stop_ev.wait(timeout=0.5), [])[1]):
+            d_dec.run_forever(once=False)
+        self.assertTrue(hb_ok.is_set() and hb_n["n"] >= 2)
+
+    def test_p1_v07_v08_v09_p2_v01_v03_busy_finish_strict_stop_ack_cancel_err_and_zero_write_hb(self) -> None:
+        pid, alice, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
+        s1 = [{"name": "labmon-pool-alice-v789", "endpoint": "e1", "accel": "A100", "high_mem": True}]
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v7-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
+        p1 = _poll_and_sync_online(pid, T0 + 6)[0]
+        hid, iid = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        # P2-V01：稳定不变在线热卡连发新采样心跳，用 SQLite trace 验证零 UPDATE colab_pools 写盘
+        writes: list[str] = []
+        with DB.colab_write_tx("挂接 trace") as conn:
+            conn.set_trace_callback(lambda sql: writes.append(sql) if "UPDATE colab_pools" in sql else None)
+        try:
+            CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v7-2", "sample_seq": 2, "observed_at": T0 + 15, "sessions": s1}, provider_id="p1", t=T0 + 15)
+            CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v7-3", "sample_seq": 3, "observed_at": T0 + 25, "sessions": s1}, provider_id="p1", t=T0 + 25)
+        finally:
+            with DB.colab_write_tx("卸载 trace") as conn:
+                conn.set_trace_callback(None)
+        self.assertEqual(writes, [])
+        # P1-V07：busy 卡 ephemeral 已落盘 done/0 但此前回调异常未回收，巡检自动补交终态并回收 warm_idle
+        with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db blip")):
+            with self.assertRaises(RuntimeError):
+                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 30}], instance_id=iid, t=T0 + 30)
+        CLP.colab_grab_tick(pid, t=T0 + 31)
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "done")
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 31)["warm_cards"][0]["state"], "warm_idle")
+        # P1-V08：confirm_instance_stopped(strict_read=True) 读 ephemeral 遇 OSError 显式抛错，绝不误标 killed/143
+        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j2 | python b.py"], t=T0 + 32)
+        CLP.colab_grab_tick(pid, t=T0 + 33)
+        p2 = _poll_and_sync_online(pid, T0 + 34)[0]
+        with mock.patch.object(Path, "read_text", side_effect=OSError("io fail")):
+            with self.assertRaises(OSError):
+                CLP.confirm_instance_stopped(p2["payload"]["host_id"], p2["payload"]["instance_id"], strict_read=True, t=T0 + 35)
+        # P1-V09 & P2-V03：无 instance_id 旧 stop ACK 若 op_id != cur_stop_op 必须忽略；过时 stop 撤销遇 OSError 不阻断当前有效 stop
+        with DB.colab_write_tx("注入 releasing 热卡") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            ps["grab"]["warm_cards"]["labmon-pool-alice-v9"] = {"session_name": "labmon-pool-alice-v9", "instance_id": "inst-new-9", "state": "releasing", "stop_op_id": "stop-cur-9"}
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+        ign = CLP.handle_provider_ack(pid, {"op_id": "stop-old-noid", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-v9"}, provider_id="p1", t=T0 + 40)
+        self.assertTrue(ign["detail"].get("ignored_instance_mismatch"))
+        AG.clear_provider(pid)
+        AG.provider_enqueue(pid, "stop", {"session_name": "labmon-pool-alice-v9"}, op_id="stop-stale-9", control_gen=1, t=T0 + 41)
+        AG.provider_enqueue(pid, "stop", {"session_name": "labmon-pool-alice-v9"}, op_id="stop-cur-9", control_gen=2, t=T0 + 42)
+        with mock.patch.object(AG, "provider_cancel_op", side_effect=OSError("disk full")):
+            stops = [c["op_id"] for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 43)["commands"] if c["op"] == "stop"]
+        self.assertEqual(stops, ["stop-cur-9"])

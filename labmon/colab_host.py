@@ -44,7 +44,7 @@ from . import labmon_ephemeral as LE
 from . import service as SV
 from . import util
 from . import workerctl as W
-from .state import load_json, state_root, write_atomic
+from .state import state_root, write_atomic
 
 if TYPE_CHECKING:
     HttpRequester = Callable[[str, str, str, Mapping[str, Any] | None, float], tuple[int, dict[str, Any]]]
@@ -311,6 +311,7 @@ class ProviderLocalState:
             "schema": 1,
             "pool_id": self.pool_id,
             "control_gen": 0,
+            "sample_seq": 0,
             "inflight_ops": {},
             "pending_acks": {},
             "completed_ops": {},
@@ -318,20 +319,37 @@ class ProviderLocalState:
         }
 
     def _load(self) -> dict[str, Any]:
-        raw = load_json(self.path, None)
         st = self._blank()
-        if not isinstance(raw, dict):
+        if not self.path.exists():
             return st
-        st["control_gen"] = int(raw.get("control_gen") or 0)
-        if isinstance(raw.get("inflight_ops"), dict):
-            st["inflight_ops"] = {str(k): dict(v) for k, v in raw["inflight_ops"].items() if isinstance(v, dict)}
-        if isinstance(raw.get("pending_acks"), dict):
-            st["pending_acks"] = {str(k): dict(v) for k, v in raw["pending_acks"].items() if isinstance(v, dict)}
-        if isinstance(raw.get("completed_ops"), dict):
-            st["completed_ops"] = {str(k): dict(v) for k, v in raw["completed_ops"].items() if isinstance(v, dict)}
-        if isinstance(raw.get("managed_sessions"), dict):
-            st["managed_sessions"] = {str(k): dict(v) for k, v in raw["managed_sessions"].items() if isinstance(v, dict)}
+        # 清单 9（P1-V05）：本地状态文件已存在但读错/格式损坏时显式抛错停机，绝不按空状态覆盖 inflight_ops/control_gen
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Provider 本地状态文件格式损坏（顶层非对象）：{self.path}")
+        raw_gen = raw.get("control_gen", 0)
+        if not isinstance(raw_gen, int) or isinstance(raw_gen, bool) or raw_gen < 0:
+            raise ValueError(f"Provider 本地状态 control_gen 损坏：{self.path}")
+        raw_sseq = raw.get("sample_seq", 0)
+        if not isinstance(raw_sseq, int) or isinstance(raw_sseq, bool) or raw_sseq < 0:
+            raise ValueError(f"Provider 本地状态 sample_seq 损坏：{self.path}")
+        st["control_gen"] = int(raw_gen)
+        st["sample_seq"] = int(raw_sseq)
+        for field in ("inflight_ops", "pending_acks", "completed_ops", "managed_sessions"):
+            val = raw.get(field)
+            if val is None:
+                continue
+            if not isinstance(val, dict):
+                raise ValueError(f"Provider 本地状态字段 {field} 损坏（非对象）：{self.path}")
+            st[field] = {str(k): dict(v) for k, v in val.items() if isinstance(v, dict)}
         return st
+
+    def next_sample_seq(self) -> int:
+        """持久化跨进程重启单调递增的采样序号（清单 3 / P1-V02）。"""
+        with self._lock:
+            nxt = int(self.data.get("sample_seq") or 0) + 1
+            self.data["sample_seq"] = nxt
+            self._save_unlocked()
+            return nxt
 
     def _save_unlocked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -621,18 +639,24 @@ class ColabHostDaemon:
         self._pending_usage: dict[str, Any] | None = None
         self._pending_drive_summary: dict[str, Any] | None = None
         self._fail_streak = 0
-        self._sample_seq = 0
-        self._sample_run = secrets.token_hex(4)
+        self._boot_id = secrets.token_hex(4)
         self._sample_lock = threading.Lock()
         self._hb_lock = threading.Lock()
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
 
     def _next_sample_meta(self) -> tuple[str, int, float]:
-        """铁律 1：为每一次实际 `list_colab_sessions` 采样线程安全地生成单调唯一 (sample_id, sample_seq, observed_at)（P0-R01/P0-Q01）。"""
+        """铁律 1 + 清单 3（P0-R01/P0-Q01/P1-V02）：持久化跨重启单调递增 sample_seq，在采样完成瞬间固化 (sample_id, sample_seq, observed_at)。"""
         with self._sample_lock:
-            self._sample_seq += 1
-            seq = self._sample_seq
-            return f"s-{self._sample_run}-{seq}", seq, round(float(self.clock()), 6)
+            seq = self.state.next_sample_seq()
+            return f"s-{self._boot_id}-{seq}", seq, round(float(self.clock()), 6)
+
+    def _sample_sessions(self) -> tuple[list[dict[str, Any]], str | None, str, str, int, float]:
+        """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
+        raw_s, ls_err, ls_kind = list_colab_sessions(
+            self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+        )
+        sid, sseq, obs_at = self._next_sample_meta()
+        return raw_s, ls_err, ls_kind, sid, sseq, obs_at
 
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
         """双端红线：仅托管前缀 labmon-pool-*、本地托管表已登记或已明确授权收编的会话允许操作。"""
@@ -736,8 +760,7 @@ class ColabHostDaemon:
             eff_sseq = sample_seq
             eff_obs = observed_at
             if sessions is None:
-                raw_s, ls_err, _kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-                eff_sid, eff_sseq, eff_obs = self._next_sample_meta()
+                raw_s, ls_err, _kind, eff_sid, eff_sseq, eff_obs = self._sample_sessions()
                 if ls_err is not None:
                     eff_ok = False
                     eff_err = ls_err
@@ -757,6 +780,7 @@ class ColabHostDaemon:
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
                 "host_label": socket.gethostname()[:60],
+                "boot_id": self._boot_id,
                 "reconciled": self.reconciled,
                 "control_gen": self.state.control_gen(),
                 "drive_available": bool(self.drive_auth is not None or self.drive_remote),
@@ -790,17 +814,16 @@ class ColabHostDaemon:
             return code, resp
 
     def reconcile_on_startup(self) -> dict[str, Any]:
-        """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`，收敛本地持久化的在途 `op_id` 后才接新单。"""
+        """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
         self._flush_pending_acks()
-        sessions, ls_err, ls_kind = list_colab_sessions(
-            self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
-        )
+        sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
             _host_log(f"启动对账读取 sessions 失败（{ls_kind}）：{ls_err[:120]}")
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
         by_name = {s["name"]: s for s in sessions if s.get("name") != "?"}
         has_amb = _has_ambiguous_sessions(sessions)
         reconciled_ops: list[dict[str, Any]] = []
+        mutated_sessions = False
         now = self.clock()
         for op_id, rec in self.state.inflight_items():
             op = str(rec.get("op") or "")
@@ -890,6 +913,7 @@ class ColabHostDaemon:
                     }
                 elif self._is_owned_locally(sname, rec):
                     res = stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config, wait=self.sleep)
+                    mutated_sessions = True
                     if res.get("confirmed"):
                         self.state.drop_managed_session(sname)
                     ack_body = {
@@ -905,8 +929,31 @@ class ColabHostDaemon:
                 reconciled_ops.append(ack_body)
 
         self.reconciled = True
-        _host_log(f"启动对账完成（pool={self.pool_id} sessions={len(sessions)} reconciled_ops={len(reconciled_ops)} ambiguous={has_amb}）")
-        self.send_heartbeat(sessions=sessions, sessions_ok=True, include_usage=True)
+        hb_sessions = sessions
+        hb_ok = True
+        hb_err: str | None = None
+        hb_sid, hb_sseq, hb_obs = init_sid, init_sseq, init_obs
+        if mutated_sessions:
+            # 清单 3（P1-V10）：对账期间若执行过停卡等变更，必须重新采样最新会话快照，绝不将停卡前旧快照发给服务端复活已停会话
+            fresh_s, fresh_err, _fresh_kind, fresh_sid, fresh_sseq, fresh_obs = self._sample_sessions()
+            hb_sid, hb_sseq, hb_obs = fresh_sid, fresh_sseq, fresh_obs
+            if fresh_err is None:
+                hb_sessions = fresh_s
+                sessions = fresh_s
+            else:
+                hb_sessions = []
+                hb_ok = False
+                hb_err = fresh_err
+        _host_log(f"启动对账完成（pool={self.pool_id} sessions={len(hb_sessions)} reconciled_ops={len(reconciled_ops)} ambiguous={has_amb}）")
+        self.send_heartbeat(
+            sessions=hb_sessions,
+            sessions_ok=hb_ok,
+            sessions_error=hb_err,
+            include_usage=True,
+            sample_id=hb_sid,
+            sample_seq=hb_sseq,
+            observed_at=hb_obs,
+        )
         return {"ok": True, "sessions": sessions, "reconciled_ops": reconciled_ops}
 
     def _exec_new(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
@@ -938,7 +985,7 @@ class ColabHostDaemon:
                 **({"http_code": code_map[kind]} if kind in code_map else {}),
             }
         self.state.note_managed_session(sname, {"managed": True, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
-        sessions, ls_err, _k = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+        sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
         found = next((s for s in sessions if s["name"] == sname), None)
         res = {
             "op_id": op_id, "op": "new", "ok": True, "session_name": sname,
@@ -947,7 +994,15 @@ class ColabHostDaemon:
             "high_mem": found["high_mem"] if found else high_mem,
         }
         # 分配成功后采集 usage 并立刻随心跳上报驱动池账本（P2-01）
-        self.send_heartbeat(sessions=sessions if ls_err is None else None, sessions_ok=(ls_err is None), include_usage=True)
+        self.send_heartbeat(
+            sessions=sessions if ls_err is None else [],
+            sessions_ok=(ls_err is None),
+            sessions_error=ls_err,
+            include_usage=True,
+            sample_id=sid,
+            sample_seq=sseq,
+            observed_at=obs_at,
+        )
         return res
 
     def _exec_launch_worker(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1041,6 +1096,8 @@ class ColabHostDaemon:
             "adopted": bool(payload.get("adopted")),
             "host_id": hid or None,
             "instance_id": iid or None,
+            "launch_op_id": op_id,
+            "attempt_id": str(payload.get("attempt_id") or "") or None,
             "remote_pid": pid or None,
             "remote_starttime": started.get("starttime"),
             "log": log_path,
@@ -1064,9 +1121,13 @@ class ColabHostDaemon:
         _host_log(f"执行两阶段停卡 stop：op_id={op_id} session={sname}")
         res = stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config, wait=self.sleep)
         if res.get("confirmed"):
+            sid, sseq, obs_at = self._next_sample_meta()
             self.state.drop_managed_session(sname)
-            # 停卡确认后采集最新 usage 并立刻随心跳上报结算账本（P2-01）
-            self.send_heartbeat(sessions=res.get("sessions"), sessions_ok=True, include_usage=True)
+            # 停卡确认后采集最新 usage 并立刻随心跳上报结算账本（采样时刻即时固化，P0-V03/P2-01）
+            self.send_heartbeat(
+                sessions=res.get("sessions"), sessions_ok=True, include_usage=True,
+                sample_id=sid, sample_seq=sseq, observed_at=obs_at,
+            )
         return {"op_id": op_id, "op": "stop", "host_id": hid, "instance_id": iid, **res}
 
     def _exec_drive_sync(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1110,20 +1171,21 @@ class ColabHostDaemon:
             return prev
 
         if not self.state.accept_control_gen(gen_int):
+            # 清单 9：旧控制代次拒绝时绝不清除本地已有 inflight_ops
             ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "stale_gen", "error": "拒绝旧控制代次指令重放"}
-            self._deliver_ack(op_id, ack, record_completed=False)
+            self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
             return ack
 
         if op == "ping":
             ack = {"op_id": op_id, "op": "ping", "ok": True, "version": HOST_VERSION}
         elif op == "sessions":
-            sessions, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-            sid, sseq, obs_at = self._next_sample_meta()
+            sessions, err, kind, sid, sseq, obs_at = self._sample_sessions()
             enriched = self._enrich_sessions(sessions) if err is None else []
             ack = {
                 "op_id": op_id, "op": "sessions", "ok": err is None,
                 "sessions": enriched,
                 "sessions_ambiguous": _has_ambiguous_sessions(enriched),
+                "boot_id": self._boot_id,
                 "sample_id": sid,
                 "sample_seq": sseq,
                 "observed_at": obs_at,
@@ -1164,12 +1226,22 @@ class ColabHostDaemon:
         return ack
 
     def _keepalive_one(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """严格三态保活：alive / process_dead / reclaimed / probe_error（瞬断绝不标 alive=False 触发误停，P0-N03）。"""
+        """严格三态保活：alive / process_dead / reclaimed / probe_error，强制透传 instance_id / launch_op_id / attempt_id（P0-N03/P0-V02）。"""
         sname = str(payload.get("session_name") or "").strip()
         pid = payload.get("remote_pid")
         starttime = payload.get("remote_starttime")
+        iid = str(payload.get("instance_id") or "").strip() or None
+        lop = str(payload.get("launch_op_id") or "").strip() or None
+        aid = str(payload.get("attempt_id") or "").strip() or None
+        id_fields: dict[str, Any] = {}
+        if iid:
+            id_fields["instance_id"] = iid
+        if lop:
+            id_fields["launch_op_id"] = lop
+        if aid:
+            id_fields["attempt_id"] = aid
         if not sname or not self._is_owned_locally(sname, payload):
-            return {"op_id": op_id, "op": "keepalive", "ok": False, "status": "forbidden", "error_kind": "forbidden", "error": "拒绝保活未纳管个人会话"}
+            return {"op_id": op_id, "op": "keepalive", "ok": False, "status": "forbidden", "error_kind": "forbidden", "error": "拒绝保活未纳管个人会话", **id_fields}
         check: dict[str, Any] = {"pid": int(pid) if isinstance(pid, int) and pid > 0 else 1, "starttime": starttime}
         try:
             res = CR.exec_remote(
@@ -1181,21 +1253,24 @@ class ColabHostDaemon:
                 return {
                     "op_id": op_id, "op": "keepalive", "ok": False, "alive": False,
                     "status": "reclaimed", "session_name": sname, "error": str(exc), "error_kind": "reclaimed",
+                    **id_fields,
                 }
             # 网络/代理/API 探测瞬断：明确标 probe_error 且 alive=None，严禁误报死亡停掉训练实例（P0-N03）
             return {
                 "op_id": op_id, "op": "keepalive", "ok": False, "alive": None,
                 "status": "probe_error", "session_name": sname, "error": str(exc), "error_kind": exc.kind,
+                **id_fields,
             }
         self.state.note_managed_session(sname, {"last_keepalive_at": round(self.clock(), 3)})
         is_alive = bool(res.get("alive"))
         return {
             "op_id": op_id, "op": "keepalive", "ok": True, "alive": is_alive,
             "status": "alive" if is_alive else "process_dead", "session_name": sname,
+            **id_fields,
         }
 
     def keepalive_due_sessions(self) -> list[dict[str, Any]]:
-        """对本守护纳管的在线会话按 keepalive_s 周期发低频短 exec 保活；probe_error 仅记录退避，仅 process_dead/reclaimed 上报止损（P0-N03/P1-07）。"""
+        """对本守护纳管的在线会话按 keepalive_s 周期发低频短 exec 保活；probe_error 仅记录退避，仅 process_dead/reclaimed 附带 instance_id 上报止损（P0-N03/P0-V02）。"""
         now = self.clock()
         out: list[dict[str, Any]] = []
         for sname, info in self.state.managed_sessions().items():
@@ -1209,6 +1284,9 @@ class ColabHostDaemon:
                 "session_name": sname,
                 "remote_pid": info.get("remote_pid"),
                 "remote_starttime": info.get("remote_starttime"),
+                "instance_id": info.get("instance_id"),
+                "launch_op_id": info.get("launch_op_id"),
+                "attempt_id": info.get("attempt_id"),
                 "adopted": bool(info.get("adopted")),
             })
             out.append(res)
@@ -1294,7 +1372,7 @@ class ColabHostDaemon:
         )
 
     def _heartbeat_loop(self) -> None:
-        """铁律 4（P1-Q05）：独立后台心跳与保活线程，完全解耦于长轮询与 ACK 补发，保障心跳周期稳定 ≤ heartbeat_s。"""
+        """铁律 4 + 清单 10（P1-Q05/P1-V06）：纯心跳独立后台线程，彻底解耦长轮询、保活与 ACK 补发，保障心跳周期稳定 ≤ heartbeat_s。"""
         while not self.stop_ev.wait(timeout=self.heartbeat_s):
             if not self.reconciled:
                 continue
@@ -1302,13 +1380,20 @@ class ColabHostDaemon:
                 self.send_heartbeat()
             except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
                 _host_log(f"独立心跳线程异常：{str(exc)[:120]}")
+
+    def _keepalive_loop(self) -> None:
+        """清单 10（P1-V06）：独立后台低频保活线程，即使单卡探测阻塞或慢重试也绝不拖慢心跳线程或长轮询。"""
+        wake_s = max(0.05, min(self.keepalive_s, 30.0))
+        while not self.stop_ev.wait(timeout=wake_s):
+            if not self.reconciled:
+                continue
             try:
                 self.keepalive_due_sessions()
-            except Exception as exc:  # noqa: BLE001
-                _host_log(f"独立保活巡检异常：{str(exc)[:120]}")
+            except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
+                _host_log(f"独立保活线程异常：{str(exc)[:120]}")
 
     def run_forever(self, *, once: bool = False) -> int:
-        """前台主循环：重启对账 + 独立后台心跳线程（解耦长轮询/补 ACK，P1-Q05）+ 长轮询 + 全入口失败指数退避（P2-06）。"""
+        """前台主循环：重启对账 + 独立纯心跳线程 + 独立保活线程（三链路解耦，P1-Q05/P1-V06）+ 长轮询 + 失败指数退避。"""
         def _on_sig(signum: int, _frame: Any) -> None:
             self.stop_ev.set()
 
@@ -1319,9 +1404,12 @@ class ColabHostDaemon:
             signal.signal(signal.SIGINT, _on_sig)
         _host_log(f"启动 Colab 池供给侧守护（pool={self.pool_id} urls={len(self.transport.urls)}）")
         hb_thread: threading.Thread | None = None
+        ka_thread: threading.Thread | None = None
         if not once:
             hb_thread = threading.Thread(target=self._heartbeat_loop, name=f"colab-hb-{self.pool_id}", daemon=True)
+            ka_thread = threading.Thread(target=self._keepalive_loop, name=f"colab-ka-{self.pool_id}", daemon=True)
             hb_thread.start()
+            ka_thread.start()
         last_hb = 0.0
         try:
             while not self.stop_ev.is_set():
@@ -1337,7 +1425,8 @@ class ColabHostDaemon:
                     last_hb = self.clock()
                 self.poll_once()
                 now = self.clock()
-                self.keepalive_due_sessions()
+                if once:
+                    self.keepalive_due_sessions()
                 if (now - last_hb) >= self.heartbeat_s:
                     hb_code, _ = self.send_heartbeat()
                     if hb_code == 200:
@@ -1353,6 +1442,8 @@ class ColabHostDaemon:
             self.stop_ev.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)
+            if ka_thread is not None:
+                ka_thread.join(timeout=2.0)
             if prev is not None:
                 signal.signal(signal.SIGTERM, prev[0])
                 signal.signal(signal.SIGINT, prev[1])
