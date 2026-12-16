@@ -1577,6 +1577,14 @@ module.exports = function register(ctx) {
     has(memPrompt, "users/amy/projects/<proj>/", "启用 Drive 同步的共享池成员提示词应附带双层目录说明");
     has(memPrompt, "/shared/");
     ok(!memPrompt.includes("colab host token") && !memPrompt.includes("colab host install"), "成员提示词绝不可含供给端安装命令");
+    // #1184 审查 P2 回归：显式关闭 Drive 同步但保留历史 drive_summary（含 at/shared/by_user）与 pool_root 时，成员提示词绝不误导已启用同步
+    const memPromptOff = run(CMem, 'colabMemberOnboardPrompt({...D.colab_pools[0], effective_require_drive_sync: false, require_drive_sync: false, pool_root: "labmon_pool", drive_summary: {at: D.generated - 60, shared: 1024, by_user: {amy: {bytes: 2048, in_pool: true}}, trash: 0}})');
+    ok(!memPromptOff.includes("已启用 Google Drive 同步") && !memPromptOff.includes("共享 Drive 目录约定"),
+      "effective_require_drive_sync=false 且保留历史 drive_summary.at 时绝不可误导成员已启用 Google Drive 同步");
+    const memPromptScanOnly = run(CMem, 'colabMemberOnboardPrompt({pool_id: "colab:boss", label: "无同步池", drive_summary: {at: D.generated - 30, shared: 512, by_user: {}}})');
+    ok(!memPromptScanOnly.includes("已启用 Google Drive 同步"), "仅存在 drive_summary.at 空间扫描摘要且未开启同步时不得误判为已启用同步");
+    const memPromptLegacy = run(CMem, 'colabMemberOnboardPrompt({pool_id: "colab:boss", label: "旧快照池", require_drive_sync: true})');
+    has(memPromptLegacy, "本池已启用 Google Drive 同步", "旧快照缺失 effective_require_drive_sync 时应向后兼容 require_drive_sync=true");
     run(CMem, 'nav("#/colab/edit/colab%3Aboss")');
     const hMemDrw = el(CMem, "drwp").innerHTML;
     clean(hMemDrw, "#1184 共享池成员池详情抽屉");

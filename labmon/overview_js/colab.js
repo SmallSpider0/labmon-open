@@ -840,18 +840,22 @@ function colabQueueSec(p, hostsById) {
 }
 
 /**
+ * 判定 Colab 池是否启用 Google Drive 同步（严格读取服务端唯一判定 effective_require_drive_sync，旧快照缺失该字段时仅回退 require_drive_sync）。
+ * @param {any} p
+ */
+function colabPoolRequiresDriveSync(p) {
+  return typeof p?.effective_require_drive_sync === "boolean"
+    ? p.effective_require_drive_sync
+    : p?.require_drive_sync === true;
+}
+
+/**
  * 提取 Colab 池共享 Drive 配置摘要（用于 AI 提示词按需附上目录约定）。
  * @param {any} p
  */
 function colabPoolDriveMeta(p) {
   const poolRoot = String(p?.pool_root || p?.drive_summary?.pool_root || p?.drive?.pool_root || "").trim();
-  const ds = p?.drive_summary;
-  const hasDrive = !!(
-    poolRoot
-    || p?.effective_require_drive_sync
-    || p?.require_drive_sync
-    || (ds && (ds.at != null || Number(ds.shared) > 0 || Object.keys(ds.by_user || {}).length > 0))
-  );
+  const hasDrive = colabPoolRequiresDriveSync(p);
   return {poolRoot, hasDrive};
 }
 
@@ -1098,7 +1102,7 @@ function colabEditInit(pid) {
   const ownerLow = String(p.owner || "").toLowerCase();
   const extraMems = (p.members || []).filter(m => String(m).toLowerCase() !== ownerLow);
   const sub = p.subscription || {};
-  const effDriveSync = p.effective_require_drive_sync !== undefined ? !!p.effective_require_drive_sync : !!p.require_drive_sync;
+  const effDriveSync = colabPoolRequiresDriveSync(p);
   const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
   const initForm = {
     label: String(p.label || ""),

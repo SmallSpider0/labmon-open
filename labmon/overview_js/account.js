@@ -1015,7 +1015,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const labelPart = label && label !== pid ? `（${label}）` : "";
     const member = String(opts?.member || "").trim() || "<成员>";
     const poolRoot = String(opts?.poolRoot || "").trim();
-    const hasDrive = !!(poolRoot || opts?.hasDrive);
+    const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
     const rootShow = poolRoot || "<pool_root>";
     const steps = [
       `检查客户端与 skill：确认本机已安装并登录 \`labmon\`（若旧版先运行 \`labmon update\`，未安装先帮我装好${caPart}，未登录时停下来让我本人在终端运行 \`labmon login\`；绝不要向我索要看板口令、设置码、令牌或任何私钥），然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,

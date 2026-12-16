@@ -2084,3 +2084,30 @@ class ColabSeriesBoundaryTest(MediumTest):
         CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
         self.assertTrue(handler._own(route, path, bob))
         self.assertEqual(U.visible_ephemeral(bob, snap)[0]["personal_pool"], "colab:alice")
+
+    def test_1184_member_overview_drive_sync_flag_without_leaking_owner_drive(self) -> None:
+        """#1184 P2：非池主成员视图准确透出 effective_require_drive_sync 布尔且绝不泄露池主私密 Drive 配置/远端名。"""
+        bob = _ident("bob")
+        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        with DB.colab_write_tx("写入池主私密 Drive 配置与同步启用") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            ps["drive"] = {
+                "enabled": True, "drive_remote": "secret-owner-remote",
+                "root_folder_id": "folder-secret-123", "total_gb": 100.0,
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        CLP.save_drive_summary("colab:alice", {"shared": 4096, "by_user": {"bob": 1024}, "trash": 0, "at": T0}, who=self.alice, t=T0)
+        p_mem_on = next(p for p in CLP.overview_pools_for_user(bob) if p["pool_id"] == "colab:alice")
+        self.assertTrue(p_mem_on["effective_require_drive_sync"])
+        self.assertNotIn("drive", p_mem_on)
+        self.assertNotIn("secret-owner-remote", json.dumps(p_mem_on, ensure_ascii=False))
+        self.assertNotIn("folder-secret-123", json.dumps(p_mem_on, ensure_ascii=False))
+        # 池主显式关闭同步但保留历史 drive_summary.at：成员视图 effective_require_drive_sync 必须为 False 且不泄池主 drive
+        CLP.update_pool_config("colab:alice", {"require_drive_sync": False}, who=self.alice, t=T0 + 5)
+        p_mem_off = next(p for p in CLP.overview_pools_for_user(bob) if p["pool_id"] == "colab:alice")
+        self.assertFalse(p_mem_off["effective_require_drive_sync"])
+        self.assertIs(p_mem_off["require_drive_sync"], False)
+        self.assertIsNotNone(p_mem_off["drive_summary"]["at"])
+        self.assertNotIn("drive", p_mem_off)
+        self.assertNotIn("secret-owner-remote", json.dumps(p_mem_off, ensure_ascii=False))
