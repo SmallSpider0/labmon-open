@@ -1890,7 +1890,7 @@ def confirm_managed_release(
         reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
         _confirm_release_unlocked(hid, rec, reason=reason, t=t)
     from . import colabpool as CLP
-    CLP.confirm_instance_stopped(hid, instance_id, t=t)
+    CLP.confirm_instance_stopped(hid, instance_id, strict_read=strict_read, t=t)
     return True
 
 

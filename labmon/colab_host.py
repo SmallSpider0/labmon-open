@@ -335,12 +335,21 @@ class ProviderLocalState:
         st["control_gen"] = int(raw_gen)
         st["sample_seq"] = int(raw_sseq)
         for field in ("inflight_ops", "pending_acks", "completed_ops", "managed_sessions"):
-            val = raw.get(field)
-            if val is None:
+            if field not in raw:
                 continue
+            val = raw[field]
             if not isinstance(val, dict):
                 raise ValueError(f"Provider 本地状态字段 {field} 损坏（非对象）：{self.path}")
-            st[field] = {str(k): dict(v) for k, v in val.items() if isinstance(v, dict)}
+            parsed_map: dict[str, dict[str, Any]] = {}
+            for k, v in val.items():
+                if not isinstance(v, dict):
+                    raise ValueError(f"Provider 本地状态字段 {field}[{k!r}] 损坏（非对象）：{self.path}")
+                if field == "inflight_ops":
+                    op_v = v.get("op")
+                    if not isinstance(op_v, str) or not op_v.strip():
+                        raise ValueError(f"Provider 本地状态 inflight_ops[{k!r}] 缺少合法 op：{self.path}")
+                parsed_map[str(k)] = dict(v)
+            st[field] = parsed_map
         return st
 
     def next_sample_seq(self) -> int:
@@ -642,6 +651,8 @@ class ColabHostDaemon:
         self._boot_id = secrets.token_hex(4)
         self._sample_lock = threading.Lock()
         self._hb_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._stats_wake = threading.Event()
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
 
     def _next_sample_meta(self) -> tuple[str, int, float]:
@@ -683,29 +694,49 @@ class ColabHostDaemon:
             out.append(item)
         return out
 
-    def _collect_usage_and_drive(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """采集 usage 与 Drive 池空间摘要并暂存待发送缓存；仅在心跳返回 200 后才清空缓存并推进同步时间（P2-01）。"""
+    def _refresh_usage_and_drive_cache(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """独立低频统计采集：采集 usage 与 Drive 池空间摘要写入缓存，绝不阻塞常规周期心跳线程（P1-N04/P2-01）。"""
         now = self.clock()
         due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
         if due:
             usage, _err, _kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-            if usage:
-                self._pending_usage = dict(usage)
+            drive_sum: dict[str, Any] | None = None
             if self.drive_remote and self.pool_root:
                 try:
+                    with self._stats_lock:
+                        members_snap = list(self._pool_members)
                     dr = EP.read_drive_quota(
-                        self.drive_remote, quiet=True, pool_root=self.pool_root, pool_members=self._pool_members,
+                        self.drive_remote, quiet=True, pool_root=self.pool_root, pool_members=members_snap,
                     )
                     if isinstance(dr, dict):
                         scan = dr.get("scan")
                         if isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict):
-                            self._pending_drive_summary = dict(scan["pool_summary"])
+                            drive_sum = dict(scan["pool_summary"])
                 except Exception:  # noqa: BLE001 — Drive 统计失败绝不阻断 CU 同步与守护主循环
                     pass
-        return (
-            dict(self._pending_usage) if self._pending_usage else None,
-            dict(self._pending_drive_summary) if self._pending_drive_summary else None,
-        )
+            with self._stats_lock:
+                if usage:
+                    self._pending_usage = dict(usage)
+                if drive_sum:
+                    self._pending_drive_summary = drive_sum
+        return self._read_cached_usage_and_drive()
+
+    def _read_cached_usage_and_drive(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """亚毫秒读取内存统计缓存，供常规心跳无阻塞捎带（P1-N04）。"""
+        with self._stats_lock:
+            return (
+                dict(self._pending_usage) if self._pending_usage else None,
+                dict(self._pending_drive_summary) if self._pending_drive_summary else None,
+            )
+
+    def _collect_usage_and_drive(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """兼容入口：force=True 同步刷新缓存，常规调用走缓存并在到期时异步唤醒统计线程。"""
+        if force:
+            return self._refresh_usage_and_drive_cache(force=True)
+        now = self.clock()
+        if self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s:
+            self._stats_wake.set()
+        return self._read_cached_usage_and_drive()
 
     def _deliver_ack(
         self,
@@ -802,15 +833,16 @@ class ColabHostDaemon:
             if code == 200:
                 u_ok = resp.get("usage_saved") is not False
                 d_ok = resp.get("drive_saved") is not False
-                if usage and u_ok:
-                    self._pending_usage = None
-                    self._last_usage_sync = self.clock()
-                elif include_usage and u_ok and not usage:
-                    self._last_usage_sync = self.clock()
-                if drive_sum and d_ok:
-                    self._pending_drive_summary = None
-                if isinstance(resp.get("pool_members"), list):
-                    self._pool_members = [str(m) for m in resp["pool_members"] if m]
+                with self._stats_lock:
+                    if usage and u_ok:
+                        self._pending_usage = None
+                        self._last_usage_sync = self.clock()
+                    elif include_usage and u_ok and not usage:
+                        self._last_usage_sync = self.clock()
+                    if drive_sum and d_ok:
+                        self._pending_drive_summary = None
+                    if isinstance(resp.get("pool_members"), list):
+                        self._pool_members = [str(m) for m in resp["pool_members"] if m]
             return code, resp
 
     def reconcile_on_startup(self) -> dict[str, Any]:
@@ -1372,12 +1404,12 @@ class ColabHostDaemon:
         )
 
     def _heartbeat_loop(self) -> None:
-        """铁律 4 + 清单 10（P1-Q05/P1-V06）：纯心跳独立后台线程，彻底解耦长轮询、保活与 ACK 补发，保障心跳周期稳定 ≤ heartbeat_s。"""
+        """铁律 4 + 点 8（P1-Q05/P1-V06/P1-N04）：纯心跳独立后台线程，仅采 sessions 与读统计缓存发送，彻底解耦长轮询、保活与低频统计扫描。"""
         while not self.stop_ev.wait(timeout=self.heartbeat_s):
             if not self.reconciled:
                 continue
             try:
-                self.send_heartbeat()
+                self.send_heartbeat(include_usage=False)
             except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
                 _host_log(f"独立心跳线程异常：{str(exc)[:120]}")
 
@@ -1392,10 +1424,26 @@ class ColabHostDaemon:
             except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
                 _host_log(f"独立保活线程异常：{str(exc)[:120]}")
 
+    def _stats_loop(self) -> None:
+        """点 8（P1-N04）：独立后台低频统计线程，异步刷新 usage 与 Drive 空间缓存，绝不拖慢周期心跳。"""
+        wake_s = max(1.0, min(self.usage_sync_s, 60.0))
+        while not self.stop_ev.is_set():
+            self._stats_wake.wait(timeout=wake_s)
+            self._stats_wake.clear()
+            if self.stop_ev.is_set():
+                break
+            if not self.reconciled:
+                continue
+            try:
+                self._refresh_usage_and_drive_cache(force=False)
+            except Exception as exc:  # noqa: BLE001 — 统计线程异常记日志不退出线程
+                _host_log(f"独立统计线程异常：{str(exc)[:120]}")
+
     def run_forever(self, *, once: bool = False) -> int:
-        """前台主循环：重启对账 + 独立纯心跳线程 + 独立保活线程（三链路解耦，P1-Q05/P1-V06）+ 长轮询 + 失败指数退避。"""
+        """前台主循环：重启对账 + 独立纯心跳线程 + 独立保活线程 + 独立低频统计线程（四链路解耦，P1-Q05/P1-V06/P1-N04）+ 长轮询 + 失败指数退避。"""
         def _on_sig(signum: int, _frame: Any) -> None:
             self.stop_ev.set()
+            self._stats_wake.set()
 
         is_main = threading.current_thread() is threading.main_thread()
         prev = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) if is_main else None
@@ -1405,11 +1453,14 @@ class ColabHostDaemon:
         _host_log(f"启动 Colab 池供给侧守护（pool={self.pool_id} urls={len(self.transport.urls)}）")
         hb_thread: threading.Thread | None = None
         ka_thread: threading.Thread | None = None
+        st_thread: threading.Thread | None = None
         if not once:
             hb_thread = threading.Thread(target=self._heartbeat_loop, name=f"colab-hb-{self.pool_id}", daemon=True)
             ka_thread = threading.Thread(target=self._keepalive_loop, name=f"colab-ka-{self.pool_id}", daemon=True)
+            st_thread = threading.Thread(target=self._stats_loop, name=f"colab-st-{self.pool_id}", daemon=True)
             hb_thread.start()
             ka_thread.start()
+            st_thread.start()
         last_hb = 0.0
         try:
             while not self.stop_ev.is_set():
@@ -1428,7 +1479,7 @@ class ColabHostDaemon:
                 if once:
                     self.keepalive_due_sessions()
                 if (now - last_hb) >= self.heartbeat_s:
-                    hb_code, _ = self.send_heartbeat()
+                    hb_code, _ = self.send_heartbeat(include_usage=False)
                     if hb_code == 200:
                         last_hb = now
                     elif self._fail_streak == 0:
@@ -1440,10 +1491,13 @@ class ColabHostDaemon:
             return 0
         finally:
             self.stop_ev.set()
+            self._stats_wake.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)
             if ka_thread is not None:
                 ka_thread.join(timeout=2.0)
+            if st_thread is not None:
+                st_thread.join(timeout=2.0)
             if prev is not None:
                 signal.signal(signal.SIGTERM, prev[0])
                 signal.signal(signal.SIGINT, prev[1])

@@ -235,23 +235,17 @@ def issue_ephemeral_token(
     }
     with _edit_tokens() as d:
         keep = {}
-        same_inst_keys: list[tuple[float, str]] = []
         for k, v in d["tokens"].items():
             if not (isinstance(v, dict) and v.get("host_id") == hid):
                 keep[k] = v
                 continue
-            # 清单 8（P1-V04）：同一 instance_id 重投启动命令再签发短寿命令牌时，保留既有未过期同实例令牌，防顶掉首次已启动进程
+            # 点 7（P1-V04）：同一 (host_id, instance_id) 重投签发短寿命令牌时，保留全部既有未过期同实例有效令牌绝不淘汰首枚令牌；实例释放/换新 instance_id 时统一吊销
             if (
                 v.get("kind") == "ephemeral"
                 and str(v.get("instance_id") or "") == str(instance_id)
                 and float(v.get("expires_at") or 0) > t
             ):
                 keep[k] = v
-                same_inst_keys.append((float(v.get("t") or 0), k))
-        if len(same_inst_keys) >= 4:
-            same_inst_keys.sort()
-            for _, drop_k in same_inst_keys[:-3]:
-                keep.pop(drop_k, None)
         keep[hkey] = rec
         d["tokens"] = keep
     return raw, _tok_summary(hkey, rec)
@@ -2030,6 +2024,7 @@ class _ProviderChan:
         self.cancelled_set: set[str] = set()
         self.inflight: dict[str, _PendingCmd] = {}
         self.rev: int = 0
+        self.max_delivered_gen: int = 0
         self.loaded: bool = False
         self.closed: bool = False
 
@@ -2072,25 +2067,46 @@ def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
     raw = json.loads(raw_text)
     if not isinstance(raw, dict):
         raise ValueError(f"发件箱文件格式损坏：{path.name}")
-    raw_canc = raw.get("cancelled")
-    if raw_canc is not None and not isinstance(raw_canc, list):
-        raise ValueError(f"发件箱 cancelled 字段类型损坏：{path.name}")
-    items = raw.get("items")
-    if items is not None and not isinstance(items, dict):
-        raise ValueError(f"发件箱 items 字段类型损坏：{path.name}")
-    next_rev = int(raw.get("rev") or 0)
-    next_cancelled = [str(x).strip() for x in (raw_canc or []) if str(x or "").strip()][-_PROVIDER_CANCELLED_MAX:]
+    if "cancelled" in raw:
+        raw_canc = raw["cancelled"]
+        if not isinstance(raw_canc, list) or any(not isinstance(x, str) for x in raw_canc):
+            raise ValueError(f"发件箱 cancelled 字段格式损坏：{path.name}")
+    else:
+        raw_canc = []
+    if "items" in raw:
+        items = raw["items"]
+        if not isinstance(items, dict):
+            raise ValueError(f"发件箱 items 字段格式损坏：{path.name}")
+    else:
+        items = {}
+    raw_rev = raw.get("rev", 0)
+    if not isinstance(raw_rev, int) or isinstance(raw_rev, bool) or raw_rev < 0:
+        raise ValueError(f"发件箱 rev 字段格式损坏：{path.name}")
+    raw_mdg = raw.get("max_delivered_gen", 0)
+    if not isinstance(raw_mdg, int) or isinstance(raw_mdg, bool) or raw_mdg < 0:
+        raise ValueError(f"发件箱 max_delivered_gen 字段格式损坏：{path.name}")
+    next_rev = int(raw_rev)
+    next_mdg = int(raw_mdg)
+    next_cancelled = [x.strip() for x in raw_canc if x.strip()][-_PROVIDER_CANCELLED_MAX:]
     next_cancelled_set = set(next_cancelled)
     next_outbox: dict[str, dict[str, Any]] = {}
-    for oid, rec in (items or {}).items():
+    for oid, rec in items.items():
+        if not isinstance(rec, dict):
+            raise ValueError(f"发件箱条目 {oid!r} 格式损坏（非对象）：{path.name}")
+        op_v = rec.get("op")
+        if not isinstance(op_v, str) or op_v not in PROVIDER_ALLOWED_OPS:
+            raise ValueError(f"发件箱条目 {oid!r} 的 op 字段无效：{path.name}")
+        pl_v = rec.get("payload")
+        if pl_v is not None and not isinstance(pl_v, dict):
+            raise ValueError(f"发件箱条目 {oid!r} 的 payload 字段损坏：{path.name}")
         soid = str(oid)
         if soid in next_cancelled_set:
             continue
-        if isinstance(rec, dict) and str(rec.get("op") or "") in PROVIDER_ALLOWED_OPS:
-            clean = dict(rec)
-            clean["payload"] = _sanitize_provider_payload(clean.get("payload"))
-            next_outbox[soid] = clean
+        clean = dict(rec)
+        clean["payload"] = _sanitize_provider_payload(pl_v)
+        next_outbox[soid] = clean
     ch.rev = next_rev
+    ch.max_delivered_gen = next_mdg
     ch.cancelled = next_cancelled
     ch.cancelled_set = next_cancelled_set
     ch.outbox = next_outbox
@@ -2102,6 +2118,8 @@ def _provider_write_outbox_snapshot(
     rev: int,
     outbox: Mapping[str, Mapping[str, Any]],
     cancelled: list[str],
+    *,
+    max_delivered_gen: int = 0,
 ) -> None:
     """先原子落盘快照再提交内存状态，确保磁盘写失败时内存零半完成残留（P1-R03）。"""
     _agent_dir().mkdir(parents=True, exist_ok=True)
@@ -2111,6 +2129,7 @@ def _provider_write_outbox_snapshot(
     }
     payload = {
         "rev": int(rev),
+        "max_delivered_gen": int(max_delivered_gen),
         "items": safe_items,
         "cancelled": list(cancelled)[-_PROVIDER_CANCELLED_MAX:],
     }
@@ -2122,7 +2141,7 @@ def _provider_write_outbox_snapshot(
 
 
 def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
-    _provider_write_outbox_snapshot(pool_id, ch.rev, ch.outbox, ch.cancelled)
+    _provider_write_outbox_snapshot(pool_id, ch.rev, ch.outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
 
 
 def _provider_chan(pool_id: str) -> _ProviderChan:
@@ -2176,7 +2195,7 @@ def provider_cancel_op(pool_id: str, op_id: str) -> bool:
             next_cancelled.append(oid)
             next_cancelled = next_cancelled[-_PROVIDER_CANCELLED_MAX:]
         next_rev = ch.rev + (1 if removed else 0)
-        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, next_cancelled)
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, next_cancelled, max_delivered_gen=ch.max_delivered_gen)
         ch.rev = next_rev
         ch.outbox = next_outbox
         ch.cancelled = next_cancelled
@@ -2229,7 +2248,7 @@ def provider_enqueue(
         next_outbox = dict(ch.outbox)
         next_outbox[oid] = cmd
         # 先原子落盘成功，再更新内存 outbox 与 inflight（P1-R03）
-        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled)
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
         ch.rev = next_rev
         ch.outbox = next_outbox
         ch.inflight[oid] = _PendingCmd(oid, op_s, dict(safe_pl), now, threading.Event())
@@ -2269,7 +2288,7 @@ def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[
 
 
 def provider_op_delivered_at(pool_id: str, op_id: str) -> float | None:
-    """查询指定指令在发件箱中记录的首次/最近投递浮点时间戳（供 P0-V05 对账校验 observed_at > max(submit_at, delivered_at)）。"""
+    """查询指定指令在发件箱中记录的最近/首次投递浮点时间戳（与业务尝试记录互补，供 P0-V05 校验）。"""
     pid, _ = _norm_provider_pool_id(pool_id)
     oid = str(op_id or "").strip()
     if not oid:
@@ -2280,8 +2299,72 @@ def provider_op_delivered_at(pool_id: str, op_id: str) -> float | None:
         rec = ch.outbox.get(oid)
         if not isinstance(rec, Mapping):
             return None
-        val = rec.get("first_delivered_at") or rec.get("delivered_at")
+        val = rec.get("delivered_at") or rec.get("first_delivered_at")
         return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def provider_op_was_delivered(pool_id: str, op_id: str) -> bool:
+    """判断指定指令在发件箱中是否已经至少投递给 Provider 过一次（供 P0-V04 收编占槽区分未领 vs 在途）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return False
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        rec = ch.outbox.get(oid)
+        if not isinstance(rec, Mapping):
+            return False
+        return bool(
+            int(rec.get("delivery_count") or 0) > 0
+            or rec.get("first_delivered_at") is not None
+            or rec.get("delivered_at") is not None
+        )
+
+
+def provider_refresh_deferred_gens(
+    pool_id: str,
+    base_gen: int,
+    *,
+    ops: tuple[str, ...] = ("new", "launch_worker"),
+) -> int:
+    """解冻时将发件箱中被冻结推迟或滞后的低代次挂起指令刷新到不低于 base_gen 的单调递增新代次，防止解冻后被误判 stale_gen（P1-N02）。
+    返回刷新后的最大 control_gen。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    ch = _provider_chan(pid)
+    max_gen = int(base_gen)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        max_gen = max(max_gen, int(ch.max_delivered_gen or 0))
+        targets = [
+            rec for oid, rec in ch.outbox.items()
+            if oid not in ch.cancelled_set
+            and str(rec.get("op") or "") in ops
+            and (
+                bool(rec.get("deferred_by_freeze"))
+                or (rec.get("control_gen") is not None and int(rec["control_gen"]) <= max_gen)
+            )
+        ]
+        if not targets:
+            return max_gen
+        targets.sort(key=lambda x: (
+            int(x.get("control_gen") or 0),
+            float(x.get("created_at") or 0.0),
+            str(x.get("op_id") or ""),
+        ))
+        next_outbox = dict(ch.outbox)
+        for rec in targets:
+            max_gen += 1
+            upd = dict(rec)
+            upd["control_gen"] = max_gen
+            upd.pop("deferred_by_freeze", None)
+            next_outbox[str(upd["op_id"])] = upd
+        next_rev = ch.rev + 1
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
+        ch.cond.notify_all()
+    return max_gen
 
 
 def provider_poll(
@@ -2317,12 +2400,33 @@ def provider_poll(
                 raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
             cur_now = util.now() if t is None else float(t)
             due = _due_outbox_cmds(ch, cur_now, eff_redeliv)
+            deferred_ids: list[str] = []
             if frozen:
+                deferred_ids = [str(r.get("op_id") or "") for r in due if str(r.get("op") or "") in ("new", "launch_worker") and r.get("op_id")]
                 due = [r for r in due if str(r.get("op") or "") not in ("new", "launch_worker")]
             if due:
                 next_outbox = dict(ch.outbox)
+                # 点 6（P1-N02）：冻结期间放行紧急 stop 时，给被跳过的低代次 new/launch_worker 标 deferred_by_freeze；解冻后自动刷新到最新代次防 stale_gen
+                for did in deferred_ids:
+                    if did in next_outbox and not next_outbox[did].get("deferred_by_freeze"):
+                        next_outbox[did] = {**next_outbox[did], "deferred_by_freeze": True}
+                prov_cgen = int(ch.max_delivered_gen or 0)
+                if not frozen and any(r.get("deferred_by_freeze") for r in due):
+                    st_raw = load_json(_provider_state_file(pid), None)
+                    if isinstance(st_raw, dict):
+                        prov_cgen = max(prov_cgen, int(st_raw.get("control_gen") or 0))
+                    max_ob_gen = max((int(v.get("control_gen") or 0) for v in next_outbox.values() if isinstance(v, Mapping)), default=0)
+                    prov_cgen = max(prov_cgen, max_ob_gen)
+                next_mdg = int(ch.max_delivered_gen or 0)
                 for rec in due:
                     updated = dict(rec)
+                    if not frozen and updated.pop("deferred_by_freeze", False):
+                        cur_g = int(updated.get("control_gen") or 0)
+                        if cur_g <= prov_cgen:
+                            prov_cgen += 1
+                            updated["control_gen"] = prov_cgen
+                    if updated.get("control_gen") is not None:
+                        next_mdg = max(next_mdg, int(updated["control_gen"]))
                     deliv_ts = round(float(cur_now), 6)
                     if updated.get("first_delivered_at") is None:
                         updated["first_delivered_at"] = deliv_ts
@@ -2335,12 +2439,24 @@ def provider_poll(
                         "payload": dict(updated.get("payload") or {}),
                         "created_at": updated.get("created_at"),
                         "delivery_count": updated["delivery_count"],
+                        "_delivered_at": deliv_ts,
                         **({"control_gen": updated["control_gen"]} if updated.get("control_gen") is not None else {}),
                     })
-                _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled)
+                _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=next_mdg)
+                ch.max_delivered_gen = next_mdg
                 ch.outbox = next_outbox
                 rev = ch.rev
                 break
+            if deferred_ids:
+                next_outbox = dict(ch.outbox)
+                marked = False
+                for did in deferred_ids:
+                    if did in next_outbox and not next_outbox[did].get("deferred_by_freeze"):
+                        next_outbox[did] = {**next_outbox[did], "deferred_by_freeze": True}
+                        marked = True
+                if marked:
+                    _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+                    ch.outbox = next_outbox
             rem = deadline - time.monotonic()
             if rem <= 0:
                 rev = ch.rev
@@ -2350,6 +2466,7 @@ def provider_poll(
     now = util.now() if t is None else float(t)
     cmds: list[dict[str, Any]] = []
     for item in picked:
+        deliv_ts_item = item.pop("_delivered_at", None)
         # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
         mat = CLP.materialize_provider_command(pid, item, t=now)
         if mat is None:
@@ -2359,6 +2476,9 @@ def provider_poll(
             except OSError:
                 pass
             continue
+        # 点 4（P0-V05）：每次投递或重投 new 均将 last_delivered_at 持久化到 SQLite 业务尝试记录中，不依赖发件箱记录留存
+        if str(mat.get("op") or "") == "new" and isinstance(deliv_ts_item, (int, float)):
+            CLP.record_grab_op_delivered(pid, str(mat.get("op_id") or ""), float(deliv_ts_item))
         cmds.append(mat)
     return {
         "ok": True,
@@ -2394,7 +2514,7 @@ def provider_ack(
         _provider_load_outbox_locked(ch, pid)
         if op_id in ch.outbox:
             next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
-            _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled)
+            _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
             ch.outbox = next_outbox
             matched = True
         pc = ch.inflight.pop(op_id, None)
@@ -2472,7 +2592,7 @@ def provider_record_heartbeat(
     raw_boot = str(body.get("boot_id") or "").strip()[:40] or None
     raw_obs = body.get("observed_at")
     has_explicit_obs = False
-    obs_at = float(now)
+    obs_at: float | None = None
     if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0:
         has_explicit_obs = True
         obs_at = float(raw_obs)
@@ -2487,7 +2607,7 @@ def provider_record_heartbeat(
         prev_dict is not None
         and (
             (sample_seq is not None and prev_cseq > 0 and sample_seq <= prev_cseq)
-            or (has_explicit_obs and prev_obs > 0.0 and obs_at < prev_obs)
+            or (has_explicit_obs and obs_at is not None and prev_obs > 0.0 and obs_at < prev_obs)
         )
     )
     # 铁律 1（P0-Q01/P0-Q02）：重复或迟到采样立即幂等返回，仅续在线时间，绝不覆盖 inflight_ops/sessions/水位线
@@ -2498,21 +2618,27 @@ def provider_record_heartbeat(
         save_json(st_path, kept_rec)
         return {**kept_rec, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
 
-    has_sample_identity = bool(raw_sid)
+    # 点 2（P0-V03）：普通心跳与 sessions ACK 统一采样身份口径——仅同时带 sample_id 与显式有效 observed_at 才具备破坏性采样身份
+    has_sample_identity = bool(raw_sid and has_explicit_obs and obs_at is not None)
     if sessions_ok and has_sample_identity:
         snap_seq = prev_seq + 1
         seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     else:
         snap_seq = prev_seq
     eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
-    eff_obs = max(prev_obs, obs_at) if (sessions_ok and has_sample_identity) else (prev_obs if prev_obs > 0 else obs_at)
-    eff_sseq = max(prev_cseq, sample_seq) if sample_seq is not None else prev_cseq
+    if sessions_ok and has_sample_identity and obs_at is not None:
+        eff_obs: float | None = round(max(prev_obs, obs_at), 6)
+    elif prev_obs > 0.0:
+        eff_obs = round(prev_obs, 6)
+    else:
+        eff_obs = None
+    eff_sseq = max(prev_cseq, sample_seq) if (has_sample_identity and sample_seq is not None) else prev_cseq
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
         "boot_id": raw_boot or prev_boot,
         "last_seen": round(now, 3),
-        "observed_at": round(eff_obs, 6),
+        "observed_at": eff_obs,
         "snapshot_seq": snap_seq,
         "sample_seq": eff_sseq,
         "sample_id": raw_sid or None,
@@ -2581,13 +2707,14 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "token": tok,
         "provider_id": raw.get("provider_id"),
         "last_seen": last_seen,
-        "observed_at": raw.get("observed_at", last_seen),
+        "observed_at": raw.get("observed_at"),
         "snapshot_seq": int(raw.get("snapshot_seq") or 0),
         "sample_seq": int(raw.get("sample_seq") or 0),
         "boot_id": raw.get("boot_id"),
         "sample_id": raw.get("sample_id"),
         "sample_key": raw.get("sample_key"),
-        "has_sample_identity": bool(raw.get("has_sample_identity", bool(raw.get("sample_id")))),
+        "seen_samples": list(raw.get("seen_samples") or []),
+        "has_sample_identity": bool(raw.get("has_sample_identity")),
         "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
         "version": raw.get("version"),
         "os": raw.get("os"),
