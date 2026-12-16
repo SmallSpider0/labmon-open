@@ -119,6 +119,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 - 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和[报告令牌](api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路网络类失败不影响另一条，连续失败满 1 小时才往 stderr 提示；因新条目退出时，还在失败的那一路另在 stderr 说一句失败了多久。首次运行把现有 Issue 记为已见，首次看到的待处理报告照报。没见过但已关的 Issue（#658）及已处置的报告（#708）直接记为已见、不报，停久了或换机重挂只报还开着的 Issue 与待处理报告。两路的已见列表分别落盘。它还每轮把“以 completed 关闭”的单号交给看板（幂等，事后归并到已关单的报告下一轮也能推进），关联这些单号的报告自动变成已修复（见下面「报告生命周期」）。
 - 看板不认报告令牌（无效、过期、吊销、作用域不够、令牌文件读不了；`labmon report --list` 退出码 4）时不重试：脚本打完本轮新条目，往 stderr 说原因与重建办法，**退出码 3**。总控按下一条不重挂，请维护者按 [docs/api.md「问题报告」](api.md#问题报告) 重建令牌（令牌由维护者建），其间可先去掉 `--reports-token` 只挂 Issue 这一路。
+- **单实例排他锁**（#1217）：`wait` 在状态文件同目录对 `<stem>.wait.lock` 复用 `worker.osutil.lock_file` 加非阻塞排他锁并原地记录 `{pid, started_at, state}`，全程持锁至退出，避免多实例或遗留孤儿进程互抢 `seen` 漏报。已有活跃监听持锁时，默认往 stderr 输出持锁 PID 与 `--replace` 提示并以**退出码 4**退出，绝不静默双开；加 `wait --replace` 或检测到持锁方确为 `ppid == 1` 的孤儿 `issue_watch.py wait` 进程时，才校验命令行后发送 `SIGTERM` 并最多等待 3 秒接管（非匹配或无法确认的 PID 一律拒绝发信号）。`wait` 期间托管 `SIGTERM` 优雅退锁，待报的新 Issue 与待处理报告在成功打印并刷新 `stdout` 后再提交 `seen`，中途被接管不会吞掉未交付通知。
 - 脚本退出码 0 时，总控先用相同命令重新挂上，再处理新 Issue（号、标题、标签与作者）与新报告（编号、报告人和时刻）。脚本非 0 或打出 Traceback 时**不重挂**，总控看最后几行查原因。
 - **按需只读分诊（Triage）**：等待只读报告元数据（推进已修复只交单号，看不到原文）。凡捕获到新问题报告，或非维护者提交的新 GitHub Issue（如带 `needs-triage` 标签的外部 Issue），总控不直接建单或派开发，先按需派一只**只读分诊子代理（Triage）**（单条或同一批新条目一次审完即回收，不常驻；按角色表选轻量/常规只读档）做 4 步核查：
   1. **三处查重**：查公开仓库 open / 近期 closed Issue 与在途 PR；查本地私有分诊台账（`python3 -I tools/issue_watch.py triage find <关键词>` / `list`）；同批多条报告或 Issue 互查归并。
@@ -141,7 +142,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - **定期看积压**：部署结论里的「问题报告」一行写推进了几份、待处理（没有回执）几份、其中超过 2 天几份。部署 agent 照抄结论，总控读部署报告时看这一行，有超期的就按上面的分诊补回执。
   - **已完成**由管理员手标：不用改代码就解决了的、已部署后确认处理完的；新状态上线前积下的旧报告由总控一次批量标为已完成（维护者 12-04 定，不补分诊）。
 - **自己开的 Issue 不报**（Issue #50）：总控或子 agent 用 `gh issue create` 开了 Issue，紧接着跑一次 `python3 -I tools/issue_watch.py mark N`（在哪个 worktree 跑都行，已见列表在状态根目录）。`wait` 每轮查之前重读已见列表、与内存里的取并集，所以中途 mark 的号它不报、也不会被它覆盖掉。还没有已见列表时（首次 `wait` 之前）`mark` 什么都不写：首次 `wait` 会把现有的全记为已见。
-- **小工具**：`issue_watch.py mark N…` 把这几个号记为已见；`issue_watch.py seen` 列出已见的号；`issue_watch.py forget N…` 把某几个号标回未见（试脚本用，只对下一次启动的 `wait` 生效）；`wait --every 秒` 改查询间隔；`issue_watch.py triage add/list/find` 读写本地私有分诊台账 `$LABMON_STATE/issue_watch/triage.jsonl`（跨会话查重与追溯）。
+- **小工具**：`issue_watch.py mark N…` 把这几个号记为已见；`issue_watch.py seen` 列出已见的号；`issue_watch.py forget N…` 把某几个号标回未见（试脚本用，只对下一次启动的 `wait` 生效）；`wait --every 秒` 改查询间隔，`wait --replace` 安全接管已有活跃监听；`issue_watch.py triage add/list/find` 读写本地私有分诊台账 `$LABMON_STATE/issue_watch/triage.jsonl`（跨会话查重与追溯）。
 
 ### 角色与能力档位表
 
