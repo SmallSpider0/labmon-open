@@ -2240,6 +2240,30 @@ module.exports = function register(ctx) {
     const resetCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(!!resetCall && JSON.stringify(resetCall[1]) === JSON.stringify({member_weights: {}}),
       "恢复均分保存应提交 member_weights: {}：" + JSON.stringify(resetCall));
+    // 均分态实时输入联动：未失焦 input 时即同步更新图例标签（amy×2）、加权徽标与解除「恢复均分」按钮禁用；改回 1 后恢复禁用
+    const eqSync = run(C, `(() => {
+      const box = {innerHTML: ""}, badge = {textContent: "均分", className: "badge b-mute"}, reset = {disabled: true, setAttribute(){}}, pcts = {};
+      const origQs = document.querySelector;
+      document.querySelector = sel => {
+        if (sel === '[data-colab-wbar="1"]') return box;
+        if (sel === '[data-cedw-badge="1"]') return badge;
+        if (sel === '[data-ced="w-reset"]') return reset;
+        const m = sel.match(/data-cedw-pct="([^"]+)"/);
+        if (m) return (pcts[m[1]] = pcts[m[1]] || {textContent: ""});
+        return origQs.call(document, sel);
+      };
+      try {
+        colabEditWeightInput({dataset: {cedw: "amy"}, value: "2"}, false);
+        const s1 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
+        colabEditWeightInput({dataset: {cedw: "amy"}, value: "1"}, false);
+        const s2 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
+        return {s1, s2};
+      } finally { document.querySelector = origQs; }
+    })()`);
+    ok(eqSync.s1.bar.includes("<b>amy</b>") && eqSync.s1.bar.includes("×2") && eqSync.s1.badge === "加权分配" && eqSync.s1.dis === false,
+      "实时输入权重为 2 时应同步更新份额条图例标签、加权徽标并启用恢复均分按钮：" + JSON.stringify(eqSync.s1));
+    ok(eqSync.s2.bar.includes("×1") && eqSync.s2.badge === "均分" && eqSync.s2.dis === true,
+      "全部改回 1 时应恢复均分徽标并重新禁用恢复均分按钮：" + JSON.stringify(eqSync.s2));
 
     // 3. 单人池隐藏成员权重区块（零打扰）
     const soloSnap = JSON.parse(JSON.stringify(snap));

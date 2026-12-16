@@ -2009,19 +2009,15 @@ function colabCanEdit(pid) {
   return p ? !!p.is_owner : !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
 }
 /**
- * 渲染 Colab 编辑抽屉中的「成员调度权重」区块（单人池隐藏；多人池展示成员权重输入与近 7 天窗口 CU，复用 poolWeightBar）。
+ * 统一解析编辑抽屉当前成员权重行与均分状态（colabWeightSec 与 colabEditWeightInput 共用唯一实现）。
  * @param {any} st
  * @param {any} p
  * @param {string} owner
- * @param {boolean} isOwner
- * @param {boolean} canEditWeights
  */
-function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
+function colabWeightRows(st, p, owner) {
   const f = st.form;
   const members = [owner, ...(f.members || [])];
-  if (members.length < 2) return "";
   const wMap = f.weights || {};
-  const wDis = !LIVE || !canEditWeights || st.busy ? " disabled" : "";
   const rows = members.map(u => {
     const raw = String(wMap[u] ?? "1").trim();
     const num = raw === "" ? 1 : Number(raw);
@@ -2031,7 +2027,12 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
   });
   const totW = rows.reduce((a, r) => a + r.weight, 0);
   const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-6 || (String(r.raw).trim() !== "" && String(r.raw).trim() !== "1"));
-  const barHtml = typeof poolWeightBar === "function"
+  return {members, rows, totW, anyCustom};
+}
+
+/** @param {Array<Record<string, any>>} rows */
+function colabWeightBarHtml(rows) {
+  return typeof poolWeightBar === "function"
     ? poolWeightBar(rows, 0, {
         compact: true,
         meName: ME?.name || "",
@@ -2039,6 +2040,21 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
         formulaTip: "Colab 池公平排位：近 7 天池任务 CU ÷ 权重，越小越先排（等满 30 分钟优先）",
       })
     : "";
+}
+
+/**
+ * 渲染 Colab 编辑抽屉中的「成员调度权重」区块（单人池隐藏；多人池展示成员权重输入与近 7 天窗口 CU，复用 poolWeightBar）。
+ * @param {any} st
+ * @param {any} p
+ * @param {string} owner
+ * @param {boolean} isOwner
+ * @param {boolean} canEditWeights
+ */
+function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
+  const {members, rows, totW, anyCustom} = colabWeightRows(st, p, owner);
+  if (members.length < 2) return "";
+  const wDis = !LIVE || !canEditWeights || st.busy ? " disabled" : "";
+  const barHtml = colabWeightBarHtml(rows);
   const resetBtn = canEditWeights
     ? `<button type="button" class="btn mini-btn" data-ced="w-reset"${!LIVE || st.busy || !anyCustom ? " disabled" : ""} ${tip(anyCustom ? "将本池所有成员权重恢复为默认 ×1（均分）" : "当前已全部均分")}>恢复均分</button>`
     : "";
@@ -2059,9 +2075,9 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
   }).join("");
   const roleBadge = !isOwner && canEditWeights ? `<span class="badge b-ok tag-sm">管理员可调</span>` : "";
   return `<section class="card" data-colab-weights="1">
-    <div class="chd wrap"><b>成员调度权重</b><span class="badge ${anyCustom ? "b-ok" : "b-mute"}">${anyCustom ? "加权分配" : "均分"}</span>${roleBadge}<span class="sp"></span>${resetBtn}</div>
+    <div class="chd wrap"><b>成员调度权重</b><span class="badge ${anyCustom ? "b-ok" : "b-mute"}" data-cedw-badge="1">${anyCustom ? "加权分配" : "均分"}</span>${roleBadge}<span class="sp"></span>${resetBtn}</div>
     <div class="sm mut" style="margin-bottom:8px">多人同时排队时按「近 7 天池任务 CU ÷ 权重」升序排位，等满 30 分钟优先保护；有空卡时直接开跑。留空默认 ×1，范围 0.001–1000。</div>
-    ${barHtml}
+    <div data-colab-wbar="1">${barHtml}</div>
     <div class="colab-w-list">${listHtml}</div>
   </section>`;
 }
@@ -2302,7 +2318,7 @@ function colabEditInput(el) {
   CED.form[k] = el.value;
 }
 /**
- * 成员权重输入处理：input 时仅更新草稿与实时占比（不重绘防失焦），change 时同步份额预览条。
+ * 成员权重输入处理：input 时仅更新草稿与实时占比、份额条图例、均分徽标及恢复均分按钮（不重绘防失焦），change 时完整同步。
  * @param {HTMLInputElement} el
  * @param {boolean} [rerender]
  */
@@ -2317,17 +2333,25 @@ function colabEditWeightInput(el, rerender = false) {
     render(false);
     return;
   }
-  const members = [CED.owner || CED.pid.replace(/^colab:/, ""), ...(CED.form.members || [])];
-  const parsed = members.map(u => {
-    const raw = String(CED.form.weights[u] ?? "1").trim();
-    const n = raw === "" ? 1 : Number(raw);
-    return {u, w: Number.isFinite(n) && n > 0 && n <= 1000 ? +(n.toFixed(3)) : 1};
-  });
-  const tot = parsed.reduce((a, r) => a + r.w, 0);
-  for (const r of parsed) {
-    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.u) : r.u;
+  const owner = CED.owner || CED.pid.replace(/^colab:/, "");
+  const p = colabPoolsList().find(x => x.pool_id === CED.pid);
+  const {rows, totW, anyCustom} = colabWeightRows(CED, p, owner);
+  for (const r of rows) {
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.user) : r.user;
     const pctEl = document.querySelector?.(`[data-cedw-pct="${escU}"]`);
-    if (pctEl) pctEl.textContent = `${tot > 0 ? Math.round(100 * r.w / tot) : 0}%`;
+    if (pctEl) pctEl.textContent = `${totW > 0 ? Math.round(100 * r.weight / totW) : 0}%`;
+  }
+  const barWrap = document.querySelector?.('[data-colab-wbar="1"]');
+  if (barWrap) barWrap.innerHTML = colabWeightBarHtml(rows);
+  const badgeEl = document.querySelector?.('[data-cedw-badge="1"]');
+  if (badgeEl) {
+    badgeEl.textContent = anyCustom ? "加权分配" : "均分";
+    badgeEl.className = `badge ${anyCustom ? "b-ok" : "b-mute"}`;
+  }
+  const resetEl = /** @type {HTMLButtonElement | null} */ (document.querySelector?.('[data-ced="w-reset"]') || null);
+  if (resetEl) {
+    resetEl.disabled = !LIVE || CED.busy || !anyCustom;
+    resetEl.setAttribute("data-tip", anyCustom ? "将本池所有成员权重恢复为默认 ×1（均分）" : "当前已全部均分");
   }
 }
 /**

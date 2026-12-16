@@ -374,31 +374,31 @@ export interface ColabPoolItem {
   active_leases?: number;
   balance?: number | null;
   rate?: number | null;
-  active?: number;
+  active?: number | null;
   updated?: number | null;
   sync_stale?: unknown;
-  expire_at?: string | null;
-  effective_expire_at?: string | null;
+  expire_at?: string | number | null;
+  effective_expire_at?: string | number | null;
   pre_open?: boolean | null;
-  subscription?: {grant_day?: number; monthly_cu?: number; start_date?: string | null} | null;
-  lots?: readonly Record<string, unknown>[];
-  next_lot?: Record<string, unknown> | null;
+  subscription?: Readonly<{grant_day?: number; monthly_cu?: number; start_date?: string | null}> | null;
+  lots?: readonly Readonly<Record<string, unknown>>[];
+  next_lot?: Readonly<Record<string, unknown>> | null;
   provider_online?: boolean;
-  provider_info?: Record<string, unknown> | null;
+  provider_info?: Readonly<Record<string, unknown>> | null;
   warm_cards_count?: number;
-  warm_cards?: readonly Record<string, unknown>[];
+  warm_cards?: readonly Readonly<Record<string, unknown>>[];
   adoptable_sessions_count?: number;
-  adoptable_sessions?: readonly Record<string, unknown>[];
-  manual_online?: readonly Record<string, unknown>[];
+  adoptable_sessions?: readonly Readonly<Record<string, unknown>>[];
+  manual_online?: readonly Readonly<Record<string, unknown>>[];
   grab_summary?: Readonly<Record<string, number>>;
-  grab_attention?: Record<string, unknown> | null;
-  grab_progress?: Record<string, unknown> | null;
+  grab_attention?: Readonly<Record<string, unknown>> | null;
+  grab_progress?: Readonly<Record<string, unknown>> | null;
   waiting?: readonly ColabWaitingItem[];
   waiting_total?: number;
   member_stats?: readonly ColabPoolMemberStat[];
-  drive?: Record<string, unknown> | null;
-  drive_summary?: Record<string, unknown> | null;
-  cu_summary?: Record<string, unknown> | null;
+  drive?: Readonly<Record<string, unknown>> | null;
+  drive_summary?: Readonly<Record<string, unknown>> | null;
+  cu_summary?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface OverviewSnap {
