@@ -324,13 +324,21 @@ def hw_env_info(gpus, info=None, *, mem_quota_gb=None):
     - vram_gib：实际分配卡中最小单卡显存 GiB（未知或纯 CPU 为 None，绝不伪造 0）；
     - ram_gib：任务环境可用内存 GiB（取 info.mem.limit 与 mem_quota_gb 较小正值，未知为 None）。"""
     glist = [g for g in (gpus or ()) if isinstance(g, dict)]
+    info_by_u = {}
+    if isinstance(info, dict):
+        for ig in (info.get("gpus") or ()):
+            if isinstance(ig, dict) and ig.get("uuid"):
+                info_by_u[str(ig["uuid"])] = ig
     names = []
     vrams = []
     for g in glist:
-        nm = str(g.get("name") or "").strip()
+        ig = info_by_u.get(str(g.get("uuid") or "")) or {}
+        nm = str(g.get("name") or ig.get("name") or "").strip()
         if nm and nm not in names:
             names.append(nm)
         tot = g.get("total")
+        if not (isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(float(tot)) and float(tot) > 0.0):
+            tot = ig.get("total")
         if isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(float(tot)) and float(tot) > 0.0:
             vrams.append(float(tot) / 1024.0)
     gpu_type = ",".join(names) if glist else ""

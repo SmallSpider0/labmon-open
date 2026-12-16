@@ -1650,21 +1650,25 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
 
 
 def _norm_pool_lease_meta(raw: object) -> dict | None:
-    """白名单规范化 Colab 池热卡租约状态摘要（#1171）。"""
+    """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
     if not isinstance(raw, dict):
         return None
     ws = str(raw.get("warm_state") or "").strip()
-    if ws not in ("warm_idle", "starting", "busy", "start_failed", "resetting", "reset_blocked", "releasing"):
+    if ws not in ("warm_idle", "starting", "busy", "start_failed", "start_uncertain", "resetting", "reset_blocked", "releasing"):
         return None
     out: dict = {"warm_state": ws}
-    for k in ("pool_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
+    for k in ("pool_id", "instance_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:256]
-    if isinstance(raw.get("lease_gen"), int) and not isinstance(raw.get("lease_gen"), bool):
-        out["lease_gen"] = max(0, int(raw["lease_gen"]))
-    if isinstance(raw.get("keepalive_idle"), bool):
-        out["keepalive_idle"] = raw["keepalive_idle"]
+    for ik in ("lease_gen", "prev_gen"):
+        iv = raw.get(ik)
+        if isinstance(iv, int) and not isinstance(iv, bool):
+            out[ik] = max(0, int(iv))
+    for bk in ("keepalive_idle", "start_safe", "drained", "autonomous_timeout"):
+        bv = raw.get(bk)
+        if isinstance(bv, bool):
+            out[bk] = bv
     dl = raw.get("deadlines")
     if isinstance(dl, dict):
         out["deadlines"] = {
@@ -1684,6 +1688,7 @@ def sync_agent_state(
     client_clock: int | None = None,
     instance_id: str | None = None,
     defer_drop: bool = False,
+    defer_pool_sync: bool = False,
     t: float | None = None,
 ) -> dict | None:
     """将 /api/agent/sync 收到的统一 worker 状态与临时实例生命周期元数据同步至 ephemeral/<hid>.json（#690 C4 / #739）。
@@ -1845,12 +1850,16 @@ def sync_agent_state(
             "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
-    if pool_sync_rec is not None:
-        from . import colabpool as CLP
-        CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
-    if stop_confirm is not None:
-        from . import colabpool as CLP
-        CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
+        if defer_pool_sync:
+            res["_pool_sync_rec"] = pool_sync_rec
+            res["_stop_confirm"] = stop_confirm
+    if not defer_pool_sync:
+        if pool_sync_rec is not None:
+            from . import colabpool as CLP
+            CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
+        if stop_confirm is not None:
+            from . import colabpool as CLP
+            CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
     return res
 
 
@@ -1862,8 +1871,10 @@ def sync_pool_attempt_binding(
     attempt_id: str | None,
     materialized_job: str | None = None,
     project: str | None = None,
+    lease_id: str | None = None,
+    clear_stale_jobs: bool = True,
 ) -> bool:
-    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id、attempt_id 与当前租约 project 同步回填到 ephemeral/<hid>.json（P2-N03 / #1171）。"""
+    """阶段 B / 热卡跨租约切换回填 pool_job_id、attempt_id、lease_id 与 project 至 ephemeral/<hid>.json，并隔离旧租约历史防串账（P0-A / P1-D）。"""
     if not hid or not HOST_ID_RE.fullmatch(hid):
         return False
     with _locked():
@@ -1873,6 +1884,7 @@ def sync_pool_attempt_binding(
         if instance_id and rec.get("instance_id") != instance_id:
             return False
         changed = False
+        prev_aid = rec.get("attempt_id")
         if project and rec.get("project") != project:
             rec["project"] = str(project)
             changed = True
@@ -1881,6 +1893,12 @@ def sync_pool_attempt_binding(
             changed = True
         if attempt_id is not None and rec.get("attempt_id") != attempt_id:
             rec["attempt_id"] = str(attempt_id) if attempt_id else None
+            changed = True
+            if clear_stale_jobs and attempt_id and prev_aid != attempt_id:
+                old_jobs = list(rec.get("jobs") or [])
+                rec["jobs"] = [j for j in old_jobs if isinstance(j, dict) and DB.row_attempt_id(j) == attempt_id]
+        if lease_id is not None and rec.get("lease_id") != lease_id:
+            rec["lease_id"] = str(lease_id) if lease_id else None
             changed = True
         if materialized_job is not None and rec.get("materialized_job") != materialized_job:
             rec["materialized_job"] = str(materialized_job) if materialized_job else None

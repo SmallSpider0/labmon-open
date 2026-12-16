@@ -1548,27 +1548,35 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 6)["commands"] if c["op"] == "launch_worker"][0]
         hid, iid = p1["payload"]["host_id"], p1["payload"]["instance_id"]
-        # j1 正常上线并结束，ephemeral 文件保留 synced_once=True（带旧 expected_launch_op_id）
+        # j1 正常上线并结束 → 按 #1171 终态必须先进 resetting（绝不跳过 reset 直跳 warm_idle）
         EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid, t=T0 + 7)
         EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid, t=T0 + 10)
-        # j2 自动绑定同一热卡进入 launching（新 launch_op_id），尚未 poll 触发新注册时跑巡检：严禁采信旧 synced_once 把未启动的 j2 标 running（P0-Q04）
+        c_rst = CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]
+        self.assertEqual(c_rst["state"], "resetting")
+        # 模拟新冷启会话 s2（未启过 Agent）验证 P0-Q04/P1-Q07：新 launching 严禁采信旧 synced_once，且 DB 回调失败巡检补交终态
+        s2 = [{"name": "labmon-pool-alice-q04b", "endpoint": "e2", "accel": "A100", "high_mem": True}]
+        CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-2", "sample_seq": 2, "observed_at": T0 + 11, "sessions": [*s1, *s2]}, provider_id="p1", t=T0 + 11)
+        with DB.colab_write_tx("释放第一张卡占槽以验证新卡冷启") as conn:
+            conn.execute("UPDATE colab_leases SET state = 'released' WHERE pool_id = ?", (pid,))
+            ps_q = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            ps_q["grab"]["warm_cards"].pop("labmon-pool-alice-q04", None)
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps_q), pid))
         CLP.colab_grab_tick(pid, t=T0 + 12)
         rows_mid = {r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}
         self.assertEqual((rows_mid["j1"], rows_mid["j2"]), ("done", "pending"))
-        # P1-Q07：poll 绑定新 expected_launch_op_id 与新 instance_id 后，首次同步已写 done/0 但 DB 回调失败，巡检补交同时恢复 done/0 终态
         p2 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 13)["commands"] if c["op"] == "launch_worker"][0]
-        iid2 = p2["payload"]["instance_id"]
+        hid2, iid2 = p2["payload"]["host_id"], p2["payload"]["instance_id"]
         self.assertNotEqual(iid2, iid)
-        self.assertEqual(json.loads(EP._file(hid).read_text(encoding="utf-8")).get("expected_launch_op_id"), p2["op_id"])
+        self.assertEqual(json.loads(EP._file(hid2).read_text(encoding="utf-8")).get("expected_launch_op_id"), p2["op_id"])
         with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db fail")):
             with self.assertRaises(RuntimeError):
-                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j2", "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid2, t=T0 + 15)
+                EP.sync_agent_state(hid2, status={"running": []}, usage=[{"name": "j2", "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid2, t=T0 + 15)
         CLP.colab_grab_tick(pid, t=T0 + 16)
         self.assertEqual({r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}["j2"], "done")
         # P1-Q07：confirm_managed_release 遇文件读取异常绝不清除 pending_cleanups
         with DB.colab_write_tx("注入 cleanup") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
-            CLP._queue_cleanup_in_tx(ps["grab"], hid, iid2, T0 + 17)
+            CLP._queue_cleanup_in_tx(ps["grab"], hid2, iid2, T0 + 17)
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
         with mock.patch.object(Path, "read_text", side_effect=OSError("io fail")):
             self.assertEqual(CLP.flush_pool_side_effects(pid, t=T0 + 18)["cleaned"], 0)
@@ -1693,8 +1701,13 @@ class ColabHostFinalPassClosureTest(MediumTest):
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
         EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid1, t=T0 + 7)
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "running")
-        # j1 正常跑完 → 热卡复用 j2 无条件分配全新 instance_id
+        # j1 正常跑完 → 按 #1171 先进 resetting；模拟旧会话停止并重建同名新会话（冷启），分配全新 instance_id 并吊销旧令牌
         EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid1, t=T0 + 10)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]["state"], "resetting")
+        with DB.colab_write_tx("模拟旧会话重建为全新未启动会话") as conn:
+            ps_v1 = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            ps_v1["grab"]["warm_cards"]["labmon-pool-alice-v01"] = {"session_name": "labmon-pool-alice-v01", "endpoint": "e1", "accel": "A100", "high_mem": True, "state": "warm_idle", "idle_since": T0 + 10.5}
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps_v1), pid))
         CLP.colab_grab_tick(pid, t=T0 + 11)
         p2 = _poll_and_sync_online(pid, T0 + 12)[0]
         iid2 = p2["payload"]["instance_id"]
@@ -1895,14 +1908,26 @@ class ColabHostFinalPassClosureTest(MediumTest):
             with DB.colab_write_tx("卸载 trace") as conn:
                 conn.set_trace_callback(None)
         self.assertEqual(writes, [])
-        # P1-V07：busy 卡 ephemeral 已落盘 done/0 但此前回调异常未回收，巡检自动补交终态并回收 warm_idle
+        # P1-V07 / #1171 P0-C：busy 卡 ephemeral 已落盘 done/0 但此前回调异常未回收，巡检自动补交终态并转 resetting（经 Agent cleaned 确认才回 warm_idle）
         with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db blip")):
             with self.assertRaises(RuntimeError):
                 EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 30}], instance_id=iid, t=T0 + 30)
         CLP.colab_grab_tick(pid, t=T0 + 31)
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "done")
-        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 31)["warm_cards"][0]["state"], "warm_idle")
+        c_v7 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 31)["warm_cards"][0]
+        self.assertEqual(c_v7["state"], "resetting")
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": pid, "host_id": hid, "instance_id": iid,
+            "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned", "lease_id": c_v7["reset_lease_id"], "attempt_id": c_v7["reset_attempt_id"], "lease_gen": c_v7["reset_gen"]},
+        }, t=T0 + 31.5)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 31.5)["warm_cards"][0]["state"], "warm_idle")
         # P1-V08：confirm_instance_stopped(strict_read=True) 读 ephemeral 遇 OSError 显式抛错，绝不误标 killed/143
+        with DB.colab_write_tx("模拟未启动新会话") as conn:
+            ps_v8 = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            for c_v8 in ps_v8["grab"]["warm_cards"].values():
+                c_v8.pop("agent_launched", None)
+                c_v8.pop("warm_agent_ready", None)
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps_v8), pid))
         CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j2 | python b.py"], t=T0 + 32)
         CLP.colab_grab_tick(pid, t=T0 + 33)
         p2 = _poll_and_sync_online(pid, T0 + 34)[0]
@@ -2053,20 +2078,19 @@ class ColabHostV6AuditClosureTest(MediumTest):
             self.assertEqual(CLP.flush_pool_side_effects(pid, t=T0 + 8)["cleaned"], 0)
         self.assertEqual(CLP.flush_pool_side_effects(pid, t=T0 + 9)["cleaned"], 1)
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "done")
-        # P1-N03：attempt 已 done 但卡仍 busy 时，巡检同事务自愈回收 warm_idle
+        # P1-N03 / #1171 P0-C：attempt 已 done 但卡仍 busy 时，巡检转 resetting，经 Agent cleaned 确认回 warm_idle
         CLP.colab_grab_tick(pid, t=T0 + 10)
-        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]["state"], "warm_idle")
-        # P1-V09 & P1-V10：双方均无 instance_id 时旧 stop ACK 被拒；确认停卡后停卡前迟到 sessions ACK 绝不复活热卡
+        c_n3 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]
+        self.assertEqual(c_n3["state"], "resetting")
+        CLP.on_ephemeral_agent_synced({"colab_pool": pid, "host_id": hid, "instance_id": iid, "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned", "lease_id": c_n3["reset_lease_id"], "attempt_id": c_n3["reset_attempt_id"], "lease_gen": c_n3["reset_gen"]}}, t=T0 + 10.5)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10.5)["warm_cards"][0]["state"], "warm_idle")
+        # P1-V09 & P1-V10：双方无 instance_id 旧 stop 被拒；停卡后停卡前迟到 sessions ACK 不复活热卡
         with DB.colab_write_tx("注入无 instance_id 的 releasing 卡") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
             ps["grab"]["warm_cards"]["labmon-pool-alice-noid"] = {"session_name": "labmon-pool-alice-noid", "state": "releasing", "stop_op_id": "stop-cur-noid"}
             conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
         self.assertTrue(CLP.handle_provider_ack(pid, {"op_id": "stop-old-noid", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-noid"}, provider_id="p1", t=T0 + 20)["detail"].get("ignored_instance_mismatch"))
-        CLP.handle_provider_ack(
-            pid,
-            {"op_id": "stop-cur-noid", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-noid", "provider_boot_id": "b1", "provider_sample_seq": 1, "provider_observed_at": T0 + 21},
-            provider_id="p1", t=T0 + 21,
-        )
+        CLP.handle_provider_ack(pid, {"op_id": "stop-cur-noid", "op": "stop", "ok": True, "confirmed": True, "session_name": "labmon-pool-alice-noid", "provider_boot_id": "b1", "provider_sample_seq": 1, "provider_observed_at": T0 + 21}, provider_id="p1", t=T0 + 21)
         CLP.handle_provider_ack(pid, {"op_id": "rec-prestop", "op": "sessions", "ok": True, "boot_id": "b1", "sample_id": "s-prestop", "observed_at": T0 + 19, "sessions": [{"name": "labmon-pool-alice-noid", "endpoint": "e-old", "accel": "T4"}]}, provider_id="p1", t=T0 + 22)
         self.assertNotIn("labmon-pool-alice-noid", [c["session_name"] for c in CLP.get_pool_host_view(pid, who=alice, t=T0 + 22)["warm_cards"]])
         # P1-N04：常规心跳 send_heartbeat(include_usage=False) 绝不同步调用 usage/Drive 扫描，只异步唤醒统计线程
@@ -2096,8 +2120,13 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         self.assertEqual(p1["payload"]["worker_home"], f"/tmp/labmon/{hid}/{iid1}/labmon")
         self.assertEqual(p1["payload"]["jobs_file"], f"/tmp/labmon/{hid}/{iid1}/work/jobs.txt")
         self.assertEqual(json.loads(EP._file(hid).read_text(encoding="utf-8")).get("data_root"), f"/tmp/labmon/{hid}/{iid1}")
-        # 首次执行失败回收热卡 warm_idle → queue_retry 重试复用同一热卡生成新 instance_id 与隔离目录
+        # 首次执行失败转 resetting；重建冷启空卡后 queue_retry 重试生成新 instance_id 与隔离目录
         EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 1, "t0": T0 + 6, "t1": T0 + 9}], instance_id=iid1, t=T0 + 9)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 9)["warm_cards"][0]["state"], "resetting")
+        with DB.colab_write_tx("重建冷启空卡以验证新 instance_id 目录隔离") as conn:
+            ps_r = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            ps_r["grab"]["warm_cards"]["labmon-pool-alice-reuse"] = {"session_name": "labmon-pool-alice-reuse", "endpoint": "e1", "accel": "A100", "high_mem": True, "state": "warm_idle", "idle_since": T0 + 9.5}
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps_r), pid))
         CLP.queue_retry(alice, "proj-a", pid, "jobs.txt", job_names=["j1"], t=T0 + 10)
         CLP.colab_grab_tick(pid, t=T0 + 11)
         p2 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 12)["commands"] if c["op"] == "launch_worker"][0]

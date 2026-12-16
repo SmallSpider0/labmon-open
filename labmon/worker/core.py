@@ -474,8 +474,35 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return base + max(0.0, mn - float(m0))
         return max(base, _C.time.time() - float(j.get("t0") or _C.time.time()))
 
+    def _persist_timeout_intent(self, j, now, mono_now):
+        """在发超时 SIGTERM 前将超时意图与 killing 信息原子补丁落盘至 status.json，防止发信号后崩溃丢超时证据（P1-J）。"""
+        st_path = getattr(self.p, "status", None)
+        if not st_path or not os.path.exists(st_path):
+            return
+        try:
+            raw = _C.read(st_path, None)
+            if not raw:
+                return
+            st = json.loads(raw)
+            if not isinstance(st, dict):
+                return
+            changed = False
+            for r in (st.get("running") or ()):
+                if isinstance(r, dict) and r.get("pid") == j.get("pid") and r.get("name") == j.get("name"):
+                    r["timeout_hit"] = dict(j["timeout_hit"])
+                    if isinstance(j.get("killing"), dict):
+                        r["killing"] = dict(j["killing"])
+                    r["mono_elapsed"] = round(self._job_mono_elapsed(j, mono_now=mono_now), 2)
+                    changed = True
+            if changed:
+                st["mono_t"] = round(float(mono_now), 3)
+                st["boot_id"] = _C.boot_id()
+                _C.write(st_path, json.dumps(st, ensure_ascii=False))
+        except (OSError, ValueError, TypeError):
+            pass
+
     def check_timeouts(self, now=None, mono_now=None):
-        """全主机通用 timeout_min= 硬超时看门狗（#1171）：发信号前先核对任务仍存活且 PID 未复用，超时触发进程组优雅停机并标记超时原因。"""
+        """全主机通用 timeout_min= 硬超时看门狗（#1171 / P1-J）：优先排除已产生 .rc 或主进程已自然退出的任务，先落盘超时意图再发 SIGTERM。"""
         now = _C.time.time() if now is None else now
         mn = _C.time.monotonic() if mono_now is None else float(mono_now)
         for j in list(self.running.values()):
@@ -487,15 +514,28 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             elapsed = self._job_mono_elapsed(j, mono_now=mn)
             if elapsed < float(tm) * 60.0:
                 continue
-            # 先核对目标进程/进程组仍存活且 PID 未被复用：已自然退出的任务绝不误标 timeout_hit（P1-13）
-            if self._pid_reused(j) or (not self.alive_job(j) and not self._pgrp_alive(j)):
+            # 主任务已写出 .rc 或已自然退出/PID 已复用：交给 settle() 按自然结束+孤儿清理处理，绝不误标 timeout_hit（P1-J）
+            if j.get("kind") != "slot" and j.get("q") and not j.get("state_gone"):
+                if os.path.exists(_Q.rc_path(j["q"]["state"], j["name"], j.get("attempt"))):
+                    continue
+            if self._pid_reused(j) or not self.alive_job(j):
                 continue
-            if self.begin_kill(j, False, "timeout", now, kind="timeout", mono_now=mn):
-                j["timeout_hit"] = {"limit_min": float(tm), "elapsed_s": round(elapsed, 1)}
-                msg = "硬超时终止 %s（已运行 %.1f 分钟，超过 timeout_min=%g，已发 SIGTERM）" % (j["name"], elapsed / 60.0, tm)
-                if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
-                    self.qlog(j["q"], msg)
-                self.event("timeout", msg, name=j["name"], project=j.get("project"), timeout_min=float(tm))
+            j["timeout_hit"] = {"limit_min": float(tm), "elapsed_s": round(elapsed, 1)}
+            self._arm_kill(j, False, "timeout", now, "timeout", mono_now=mn)
+            j["stopping"] = True
+            self._persist_timeout_intent(j, now, mn)
+            try:
+                self.send_signal(j, signal.SIGTERM)
+            except (OSError, ValueError) as e:
+                j.pop("killing", None)
+                j.pop("stopping", None)
+                j.pop("timeout_hit", None)
+                self.wlog("硬超时终止 %s 发送 SIGTERM 失败：%s" % (j["name"], e))
+                continue
+            msg = "硬超时终止 %s（已运行 %.1f 分钟，超过 timeout_min=%g，已发 SIGTERM）" % (j["name"], elapsed / 60.0, tm)
+            if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
+                self.qlog(j["q"], msg)
+            self.event("timeout", msg, name=j["name"], project=j.get("project"), timeout_min=float(tm))
 
     def poll_kills(self, now=None, mono_now=None):
         """异步非阻塞推进正在终止/清理的任务：先巡检硬超时，整棵进程树已退出则通知主循环立即收尾；超过 KILL_GRACE_S 仍存活则升级 SIGKILL。"""
@@ -915,11 +955,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.qlog(q, "提示 %s：%s" % (job["name"], shm_warn))
             self.event("worker", "%s：%s" % (job["name"], shm_warn), name=job["name"], project=q["project"])
         k = _Q.run_key(q, job["name"])
+        att_id = str((self.qenv(q) or {}).get("LABMON_ATTEMPT_ID") or env.get("LABMON_ATTEMPT_ID") or "").strip()
         self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, mono_t0=_C.time.monotonic(), mono_base=0.0,
                                       q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], pstart=_C.pstart(pr.pid),
                                       oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
-                                      tmp_scripts=list(tmp_scripts), **({"master_port": mport} if mport else {}))
+                                      tmp_scripts=list(tmp_scripts),
+                                      **({"attempt_id": att_id} if att_id else {}),
+                                      **({"master_port": mport} if mport else {}))
         self._init_cspan(self.running[k])
         if aff_cores:
             self.cpu_aff[k] = aff_cores
@@ -1531,6 +1574,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             job["attempt"] = att
         if old.get("attempt_id"):
             job["attempt_id"] = old["attempt_id"]
+        elif q.get("env"):
+            env_aid = str((self.qenv(q) or {}).get("LABMON_ATTEMPT_ID") or "").strip()
+            if env_aid:
+                job["attempt_id"] = env_aid
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])

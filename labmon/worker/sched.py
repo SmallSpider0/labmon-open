@@ -2698,7 +2698,7 @@ class SchedMixin:
             eff_free = _eff(seen.get(u, 0.0) + (kr_eff if can_reclaim else 0.0))
             hw_free = max(0.0, _eff(kr_eff if can_reclaim else 0.0))
             sim_f = _eff(seen.get(u, 0.0) + kr_eff) if (not can_reclaim and kr_eff > 0.0) else None
-            cards.append({"i": i, "uuid": u, "total": tot, "keep": kl,
+            cards.append({"i": i, "uuid": u, "name": ginfo.get("name") or "", "total": tot, "keep": kl,
                           "other": ov + stuck.get(u, 0.0), "free": eff_free, "hw_free": hw_free,
                           **({"ka_stuck_mb": stuck[u]} if stuck.get(u) else {}),
                           **({"sim_free": sim_f} if sim_f is not None else {}),

@@ -483,7 +483,7 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
             jids = {r[0]: int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
 
         def fake_dispatch(hid, op, payload):
-            return {"ok": True, "rc": 0, "data": {"accepted": True, "stage": "accepted"}}
+            return {"ok": True, "rc": 0, "data": {"accepted": True, "stage": "running", "warm_state": "busy"}}
 
         r1 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pool-a1", jids["ja"], t=now, dispatch_fn=fake_dispatch)
         self.assertEqual(r1["project"], "proj-a")
@@ -549,9 +549,16 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
             am = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a1["attempt_id"],)).fetchone()[0])
         self.assertTrue(am.get("budget_stopped"))
         self.assertGreater(am.get("reconciled_cu", 0.0), 5.0)
+        # P1-H：余额尚未更新前，已结束未对账的 provisional_cu 仍占位阻断超订；余额刷新对账后立刻放行任务 2
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.record_attempt_start(
+                "colab:alice", "proj-a", "jobs.txt", "j2",
+                host_id="h-cu-2", instance_id="i-cu-2", cu_rate=12.0, t=now + 1800,
+            )
+        CLP.save_provider_state("alice", {"balance": 10.0, "updated": now + 1805}, t=now + 1805)
         a2 = CLP.record_attempt_start(
             "colab:alice", "proj-a", "jobs.txt", "j2",
-            host_id="h-cu-2", instance_id="i-cu-2", cu_rate=12.0, t=now + 1800,
+            host_id="h-cu-2", instance_id="i-cu-2", cu_rate=12.0, t=now + 1810,
         )
         self.assertEqual(a2["host_id"], "h-cu-2")
 
@@ -875,6 +882,239 @@ class TestRedteamP1AndP2Closures(MediumTest):
             conn.set_trace_callback(None)
         self.assertIsNone(got)
         self.assertLessEqual(sql_n[0], 10, f"候选筛选存在 N+1 重复查询：{sql_n[0]} 次")
+
+
+class TestRedteamR2AndRealE2EClosures(LargeTest):
+    """二轮红队（P0-A~E / P1-A~M / P2-A~F）与真实 Colab T4 实测（E2E-REAL-01）全链路闭环测试。"""
+
+    def test_e2e_real_01_sched_to_core_start_gpu_type_and_p1_k_p2_a(self):
+        import ast
+        from labmon import workerctl as WCTL
+        from tests.worker.helpers import wait_until
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, local, root = tmp / "h", tmp / "l", tmp / "proj"
+            st, lg = tmp / "st", tmp / "lg"
+            for d in (home, local, root, st, lg):
+                d.mkdir(parents=True, exist_ok=True)
+            out_json = tmp / "env.json"
+            (root / "jobs.env").write_text(f"QUEUE_STATE={st}\nQUEUE_LOGS={lg}\n", encoding="utf-8")
+            (root / "jobs.txt").write_text("j_t4|echo ok\n", encoding="utf-8")
+            with mock.patch.object(WC, "HOME", str(home)), mock.patch.object(WC, "DATA_ROOT", str(tmp)), mock.patch.object(WC, "LOCAL", str(local)):
+                w = WCore.Worker("h-t4", standalone=True)
+                os.makedirs(w.p.dir, exist_ok=True)
+                w.info = {"os": "linux", "nproc": 2, "mem": {"limit": 12.67, "used": 1.0, "free": 11.67, "anon": 1.0}, "gpus": [{"i": 0, "uuid": "GPU-T4-0", "name": "Tesla T4", "total": 15360.0, "used": 0.0, "free": 15360.0}]}
+                snap = w.snapshot({}, now=100.0)
+                self.assertEqual(snap["cards"][0]["name"], "Tesla T4")
+                q = {"key": f"{root}:jobs.txt", "project": "demo", "root": str(root), "jobs": "jobs.txt", "jobs_path": str(root / "jobs.txt"), "env": str(root / "jobs.env"), "state": str(st), "logs": str(lg), "stop": "term", "par": 1}
+                cmd = f'{sys.executable} -c "import json, os; open({str(out_json)!r}, \'w\', encoding=\'utf-8\').write(json.dumps({{k: os.environ.get(k) for k in (\'LABMON_GPU_TYPE\', \'LABMON_VRAM_GIB\', \'LABMON_RAM_GIB\')}}))"'
+                self.assertIsNone(w.start(q, {"name": "j_t4", "cmd": cmd, "ngpu": 1, "est": {"ram": 0, "vram": 0, "cpus": 1}}, snap["cards"]))
+                self.assertTrue(wait_until(lambda: out_json.is_file() and out_json.stat().st_size > 0, 5.0))
+                env_out = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(env_out["LABMON_GPU_TYPE"], "Tesla T4")
+                self.assertEqual(env_out["LABMON_VRAM_GIB"], "15")
+                self.assertTrue(env_out["LABMON_RAM_GIB"].startswith("12.6"))
+                # 即使上游只传 uuid 不带 name，hw_env_info 也兜底回查 info.gpus
+                self.assertEqual(WM.hw_env_info([{"i": 0, "uuid": "GPU-T4-0"}], w.info)["gpu_type"], "Tesla T4")
+        # P1-K：转义空白 `\ #` 与引号内 `#` 绝不破坏命令正文
+        self.assertIsNone(WP.job_hints(r"echo abc\ # timeout_min=1")["timeout_min"])
+        self.assertEqual(WP.inject_tail_hint('train|echo "run # x"', "timeout_min", "360"), 'train|echo "run # x" # timeout_min=360')
+        self.assertEqual(WP.inject_tail_hint('train|echo "timeout_min=example"', "timeout_min", "360"), 'train|echo "timeout_min=example" # timeout_min=360')
+        # P2-A：多行三引号与 f-string 缩进压缩语义保真
+        src = 'def f(x):\n    return f"""a{x}\n      b\n    c"""\n'
+        comp = WCTL._compress_py_indent(src)
+        self.assertEqual(ast.dump(ast.parse(src)), ast.dump(ast.parse(comp)))
+
+    def test_p0_a_same_vm_cross_lease_same_job_name_no_crosstalk(self):
+        now = 1796200000.0
+        _, alice, bob, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("colab-pa", "inst-pa", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["train|echo a"], t=now)
+        CLP.queue_add(bob, "proj-b", "colab:alice", "jobs.txt", ["train|echo b"], t=now)
+        with DB.colab_read_conn() as conn:
+            jids = {r[0]: int(r[1]) for r in conn.execute("SELECT project, job_id FROM colab_jobs").fetchall()}
+        ok_run = lambda h, o, p: {"ok": True, "rc": 0, "data": {"accepted": True, "stage": "running", "warm_state": "busy"}}
+        r1 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pa", jids["proj-a"], t=now, dispatch_fn=ok_run)
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "colab-pa", "instance_id": "inst-pa",
+            "jobs": [{"id": "train", "attempt_id": r1["attempt_id"], "status": "done", "rc": 0, "log_tail": "OLD_LOG"}],
+            "pool_lease": {"warm_state": "busy", "stage": "running", "lease_id": r1["lease_id"], "attempt_id": r1["attempt_id"], "lease_gen": r1["gen"]},
+        }, t=now + 5)
+        c_r = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 6)["warm_cards"][0]
+        self.assertEqual(c_r["state"], "resetting")
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "colab-pa", "instance_id": "inst-pa",
+            "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned", "lease_id": c_r["reset_lease_id"], "attempt_id": c_r["reset_attempt_id"], "lease_gen": c_r["reset_gen"]},
+        }, t=now + 7)
+        r2 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pa", jids["proj-b"], t=now + 8, dispatch_fn=ok_run)
+        # 投喂携带旧 attempt_id 与旧日志的同名 train 历史：严禁串账新租约！
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "colab-pa", "instance_id": "inst-pa",
+            "jobs": [{"id": "train", "attempt_id": r1["attempt_id"], "status": "done", "rc": 0, "log_tail": "OLD_LOG"}],
+            "pool_lease": {"warm_state": "busy", "stage": "running", "lease_id": r2["lease_id"], "attempt_id": r2["attempt_id"], "lease_gen": r2["gen"]},
+        }, t=now + 10)
+        self.assertEqual(CLP.queue_ls(bob, "proj-b", pool_id="colab:alice")[0]["rows"][0]["raw_status"], "running")
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 11)["warm_cards"][0]["state"], "busy")
+
+    def test_p0_b_c_e_start_pending_timeout_no_requeue_zero_bypass_and_uncertain_hold(self):
+        now = 1796200000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("labmon-pool-alice-pb", "inst-pb", now=now)
+        AG.issue_provider_token("colab:alice", "alice", t=now)
+        AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s1", "sample_seq": 1, "observed_at": now, "sessions": [{"name": "labmon-pool-alice-pb", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jb1|echo 1", "jb2|echo 2"], t=now)
+        with DB.colab_read_conn() as conn:
+            jids = {r[0]: int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
+        # P0-E：仅 accepted 保留 start_pending 与 start_deadline
+        r_acc = CLP.dispatch_pool_lease_start("colab:alice", "labmon-pool-alice-pb", jids["jb1"], t=now, dispatch_fn=lambda h, o, p: {"ok": True, "rc": 0, "data": {"accepted": True, "stage": "accepted"}})
+        c0 = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 1)["warm_cards"][0]
+        self.assertEqual(c0["state"], "start_pending")
+        self.assertIsNotNone(c0.get("start_deadline"))
+        # P0-B：即使 ephemeral 保留旧代次 warm_idle 快照，跨越 120s 截止绝不回排 queued，转 reconcile_hold 隔离
+        ep_f = EP._file("labmon-pool-alice-pb")
+        ep_d = json.loads(ep_f.read_text(encoding="utf-8"))
+        ep_d["pool_lease"] = {"warm_state": "warm_idle", "lease_gen": 0}
+        ST.write_atomic(ep_f, json.dumps(ep_d))
+        CLP.colab_grab_tick("colab:alice", t=now + 130)
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["raw_status"], "running")
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 131)["warm_cards"][0]["state"], "reconcile_hold")
+        # P0-E：Agent 报 start_uncertain 同样隔离不回排
+        res_u = CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "labmon-pool-alice-pb", "instance_id": "inst-pb",
+            "pool_lease": {"warm_state": "start_uncertain", "stage": "start_uncertain", "start_safe": False, "lease_id": r_acc["lease_id"], "attempt_id": r_acc["attempt_id"], "lease_gen": r_acc["gen"]},
+        }, t=now + 132)
+        self.assertTrue(res_u["pool_lease"].get("start_uncertain_held"))
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["raw_status"], "running")
+
+    def test_p0_d_p1_a_b_e_drive_sync_missing_blocks_vram_zero_and_auto_timeout(self):
+        # P1-A：16 MiB 显存残留与不可解析 compute-apps 一律阻断复用
+        with mock.patch.object(LA.shutil, "which", return_value="/usr/bin/nvidia-smi"):
+            with mock.patch.object(LA.subprocess, "check_output", side_effect=["", "0, 16\n"]):
+                self.assertFalse(LA._check_vram_zero()[0])
+            with mock.patch.object(LA.subprocess, "check_output", side_effect=["ERR_GARBAGE\n"]):
+                self.assertFalse(LA._check_vram_zero()[0])
+        # P0-D & P1-B：启用 require_drive_sync 但缺 .sync_state.json 阻断删目录；空租约 reset / 错误 instance_id / 冲突参数均 rc=2
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-pd", token="", agent_token="lma_pd", instance_id="inst-pd", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", sync_wait=0.05, vram_check_fn=lambda: (True, ""))
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
+            ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
+            try:
+                self.assertEqual(ag.execute_op("pool_lease_reset", {"lease_id": "l0", "attempt_id": "a0", "gen": 1})["rc"], 2)
+                self.assertEqual(ag.execute_op("pool_lease_start", {"instance_id": "wrong", "lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1"})["rc"], 2)
+                ag.execute_op("pool_lease_start", {"instance_id": "inst-pd", "lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "require_drive_sync": True, "sync_wait": True})
+                self.assertEqual(ag.execute_op("pool_lease_start", {"instance_id": "inst-pd", "lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-b", "job_name": "j1", "line": "j1|echo 1"})["rc"], 2)
+                marker = Path(td) / "leases" / "a1" / "ckpt" / "w.pt"
+                marker.write_text("x", encoding="utf-8")
+                rr = ag.execute_op("pool_lease_reset", {"instance_id": "inst-pd", "lease_id": "l1", "attempt_id": "a1", "gen": 2, "sync_wait": True})
+                self.assertEqual(rr["data"]["stage"], "sync_failed")
+                self.assertTrue(marker.is_file(), "require_drive_sync=True 缺同步状态文件严禁删目录")
+            finally:
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+        # P1-E：Agent 自主超时下一代受控收敛（不再 ignored_identity_mismatch）
+        now = 1796200000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("colab-pe", "inst-pe", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jt|echo 1"], t=now)
+        with DB.colab_read_conn() as conn:
+            jid = int(conn.execute("SELECT job_id FROM colab_jobs").fetchone()[0])
+        r1 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pe", jid, t=now, dispatch_fn=lambda h, o, p: {"ok": True, "rc": 0, "data": {"stage": "running", "warm_state": "busy"}})
+        res_to = CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "colab-pe", "instance_id": "inst-pe",
+            "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned", "autonomous_timeout": True, "prev_gen": r1["gen"], "lease_gen": r1["gen"] + 1, "lease_id": r1["lease_id"], "attempt_id": r1["attempt_id"]},
+        }, t=now + 60)
+        self.assertTrue(res_to["pool_lease"].get("autonomous_timeout_reconciled"))
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 61)["warm_cards"][0]["state"], "warm_idle")
+
+    def test_p1_c_d_f_g_h_i_l_m_p2_c_governance_grab_budget_log_and_match(self):
+        now = 1796200000.0
+        _, alice, bob, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=now)
+        AG.issue_provider_token("colab:alice", "alice", t=now)
+        CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "A100", "high_mem": True}]}, who=alice, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "sub/jobs.txt", t=now)
+        CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "sub/jobs.txt", ["jn|echo 1 # gpu=A100 max_cu=6"], t=now)
+        CLP.queue_add(bob, "proj-b", "colab:alice", "jobs.txt", ["jb|echo 2 # gpu=A100"], t=now)
+        # P1-M：ngpu>1 与 GPU 任务配 CPU 卡拦截
+        self.assertFalse(CLP._job_matches_card({"hints": {"ngpu": 2}}, {"accel": "A100", "high_mem": True}))
+        self.assertFalse(CLP._job_matches_card({"hints": {"ngpu": 1}}, {"accel": "CPU", "high_mem": False}))
+        self.assertTrue(CLP._job_matches_card({"hints": {"ngpu": 0, "gpu": "cpu"}}, {"accel": "CPU", "high_mem": False}))
+        # P1-G：在线热卡接手已有 submitting 抢卡任务，旧 new 撤销且 materialize 返回 None
+        AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s1", "sample_seq": 1, "observed_at": now, "sessions": []}, provider_id="p1", t=now)
+        d_new = CLP.colab_grab_tick("colab:alice", t=now + 1)["pools"]["colab:alice"]["dispatched"][0]
+        _register_online_pool_card("colab-pg", "inst-pg", now=now + 2)
+        with DB.colab_write_tx("注入物理 VM 保活身份与在线热卡") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0])
+            ps["grab"]["warm_cards"] = {"labmon-pool-alice-pg": {"session_name": "labmon-pool-alice-pg", "host_id": "colab-pg", "instance_id": "inst-pg", "accel": "A100", "high_mem": True, "state": "warm_idle", "warm_agent_ready": True, "vm_launch_op_id": "lop-init", "vm_init_attempt_id": "att-init", "lease_gen": 1, "idle_since": now + 2}}
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s2", "sample_seq": 2, "observed_at": now + 3, "sessions": [{"name": "labmon-pool-alice-pg", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now + 3)
+        fake_lk = mock.Mock()
+        fake_lk.op.side_effect = lambda op, p, **kw: {"ok": True, "rc": 0, "data": {"stage": "running", "warm_state": "busy", "jobs_name": p.get("jobs_name")}} if op == "pool_lease_start" else (_ for _ in ()).throw(LK.LinkError(403, "目录围栏拒绝"))
+        with mock.patch("labmon.link.link_for", return_value=fake_lk):
+            tk = CLP.colab_grab_tick("colab:alice", t=now + 4)["pools"]["colab:alice"]
+            self.assertEqual(len(tk.get("warm_lease_starts") or []), 1)
+            self.assertIsNone(CLP.materialize_provider_command("colab:alice", {"op": "new", "op_id": d_new["op_id"], "payload": {}}, t=now + 5))
+            # P1-L：目录围栏 403 必须透传 403，绝不吞掉伪装 200 离线
+            with self.assertRaises(CLP.ColabPoolError) as cm_403:
+                CLP.queue_log(alice, "proj-a", "colab:alice", "sub/jobs.txt", "jn", attempt_id=tk["warm_lease_starts"][0]["attempt_id"], t=now + 5)
+            self.assertEqual(cm_403.exception.code, 403)
+        # P1-F：热卡第 2 单复用后，Provider 原始物理 VM 保活身份回执仍生效不被误忽略
+        ka_ok = CLP.handle_provider_ack("colab:alice", {"op_id": "ka-reuse-1", "op": "keepalive", "ok": False, "status": "process_dead", "alive": False, "session_name": "labmon-pool-alice-pg", "instance_id": "inst-pg", "launch_op_id": "lop-init", "attempt_id": "att-init"}, provider_id="p1", t=now + 6)
+        self.assertFalse(ka_ok["detail"].get("ignored_instance_mismatch"))
+        # P1-C & P1-D & P1-I & P2-C：ACK 丢失条件切绑（旧绑定保留 proj-a -> 收到匹配的 proj-b 心跳才切换）与撤权作废 start_pending
+        _register_online_pool_card("colab-pc", "inst-pc", now=now + 7)
+        with DB.colab_read_conn() as conn:
+            jb_id = int(conn.execute("SELECT job_id FROM colab_jobs WHERE name = 'jb'").fetchone()[0])
+        r_b = CLP.dispatch_pool_lease_start("colab:alice", "colab-pc", jb_id, t=now + 8, dispatch_fn=lambda h, o, p: (_ for _ in ()).throw(LK.LinkError(504, "ack lost")))
+        self.assertEqual(json.loads(EP._file("colab-pc").read_text(encoding="utf-8")).get("project"), "proj-a")
+        self.assertTrue(CLP.reconcile_pool_project_handover("colab:alice", "colab-pc", "inst-pc", {"project": "proj-b", "lease_id": r_b["lease_id"], "attempt_id": r_b["attempt_id"], "lease_gen": r_b["gen"]}))
+        self.assertEqual(json.loads(EP._file("colab-pc").read_text(encoding="utf-8")).get("project"), "proj-b")
+        CLP.remove_member("colab:alice", "bob", who=alice, t=now + 9)
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 10)["warm_cards"][-1]["state"], "resetting")
+
+    def test_p1_h_i_p2_c_budget_no_override_requeue_live_rate_and_kill_stage(self):
+        now = 1796200000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 3, "default_max_cu": 6.0}, who=alice, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jrq|echo 1", "jlr|echo 2", "jnat|echo 3"], t=now)
+        # P1-I：已有手工 --requeue stopping 时，预算巡检绝不覆盖 requeue_on_stop / kill_release
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jrq", host_id="h-rq", instance_id="i-rq", cu_rate=12.0, t=now)
+        CLP.queue_kill(alice, "proj-a", "colab:alice", "jrq", requeue=True, release=True, t=now + 10, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        CLP.check_cu_budgets("colab:alice", t=now + 3600, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        with DB.colab_read_conn() as conn:
+            rq_flag = conn.execute("SELECT requeue_on_stop FROM colab_jobs WHERE name = 'jrq'").fetchone()[0]
+            am1 = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a1["attempt_id"],)).fetchone()[0])
+            ts_first = am1.get("kill_stage_at")
+        self.assertEqual(rq_flag, 1)
+        self.assertTrue(am1.get("kill_release"))
+        # P2-C：同阶段重复上报保持原 kill_stage_at 不变；自然结束不写 kill_stage
+        with DB.colab_write_tx("重复上报同阶段") as conn:
+            CLP._set_attempt_kill_stage_in_tx(conn, a1["attempt_id"], "accepted", now=now + 99)
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a1["attempt_id"],)).fetchone()[0]).get("kill_stage_at"), ts_first)
+        # P1-H：预约时无初始速率，运行期通过实例实时 cu_rate 刷新触发默认 max_cu=6 预算保护
+        _register_online_pool_card("h-lr", "i-lr", accel="A100", now=now + 3600)
+        a2 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jlr", host_id="h-lr", instance_id="i-lr", cu_rate=None, t=now)
+        wd = CLP.check_cu_budgets("colab:alice", t=now + 3600, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        self.assertEqual([s["attempt_id"] for s in wd["stopped"]], [a2["attempt_id"]])
+        # 自然结束任务绝不误写 kill_stage
+        a3 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jnat", host_id="h-nat", instance_id="i-nat", t=now + 10)
+        CLP.record_attempt_finish(a3["attempt_id"], status="done", rc=0, t=now + 20)
+        with DB.colab_write_tx("自然结束不应写入 cleaned") as conn:
+            CLP._set_attempt_kill_stage_in_tx(conn, a3["attempt_id"], "cleaned", now=now + 21)
+        with DB.colab_read_conn() as conn:
+            self.assertIsNone(json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a3["attempt_id"],)).fetchone()[0]).get("kill_stage"))
 
 
 if __name__ == "__main__":

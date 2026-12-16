@@ -468,15 +468,24 @@ def _comment_strip_edits(
 
 
 def _compress_py_indent(src: str) -> str:
-    """无损压缩缩进与括号续行前导空白（严格保真 AST、换行数、行号与多行字符串字面量，#1171）。"""
+    """无损压缩缩进与括号续行前导空白（完整保护三引号多行字符串与 Python 3.12+ 多行 f-string，保真行号，#1171 / P2-A）。"""
     lines = src.splitlines(keepends=True)
     if not lines:
         return src
     toks = list(tokenize.generate_tokens(iter(lines).__next__))
     inner_str_lines: set[int] = set()
+    fstart = getattr(tokenize, "FSTRING_START", None)
+    fend = getattr(tokenize, "FSTRING_END", None)
+    fstack: list[int] = []
     for tok in toks:
         if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
             inner_str_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
+        elif fstart is not None and tok.type == fstart:
+            fstack.append(tok.start[0])
+        elif fend is not None and tok.type == fend and fstack:
+            sl = fstack.pop()
+            if tok.end[0] > sl:
+                inner_str_lines.update(range(sl + 1, tok.end[0] + 1))
     first_tok_by_line: dict[int, tuple[tokenize.TokenInfo, int, int]] = {}
     depth = 0
     paren = 0
@@ -535,8 +544,8 @@ def _strip_py_source(src: str) -> str:
     - 类/函数唯一语句、单行 suite（`:` 后）或与同行 `;` / 续行符 `\\` 共行时替换为 `pass`（模块 docstring 后紧跟 `; from __future__`
       时连同分号一并移除），彻底避免 SyntaxError；
     - 仅剔除 `tokenize.COMMENT`，严格保留第 1 行 shebang（`#!`）与第 1–2 行 PEP 263 编码声明注释，且不改动字符串字面量内部空白；
-    - 经 tokenize 精确缩进层栈将每级缩进规整为单空格（括号续行去前导空白），严格保留等量 `\\n` 换行符，
-      确保全包每个 `.py` 的 AST、定义与异常 Traceback 行号与仓库源码 100% 一致。"""
+    - 经 tokenize 精确缩进层栈将每级缩进规整为单空格（括号续行去前导空白），完整保护多行字符串与 Python 3.12+ 多行 f-string，
+      严格保留等量 `\\n` 换行符：相对剥离注释与 docstring 后的源码，AST 语义与定义/异常行号保持一致（列偏移会随缩进压缩变化）。"""
     tree = ast.parse(src)
     lines = src.splitlines(keepends=True)
     if not lines:

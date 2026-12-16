@@ -1164,6 +1164,10 @@ class ColabHostDaemon:
         if payload.get("pool_id"):
             argv_remote.extend(["--colab-pool", str(payload["pool_id"])])
             argv_remote.extend(["--work-dir", work_dir, "--out-dir", out_dir])
+            if payload.get("lease_dir"):
+                argv_remote.extend(["--lease-dir", str(payload["lease_dir"])])
+            if payload.get("require_drive_sync"):
+                argv_remote.append("--require-drive-sync")
         if payload.get("high_mem"):
             argv_remote.append("--high-mem")
         if payload.get("idle_release_s") is not None:
@@ -1187,10 +1191,9 @@ class ColabHostDaemon:
         line = str(payload.get("line") or "").strip()
         if line:
             tm_eff = payload.get("timeout_min")
-            if isinstance(tm_eff, (int, float)) and not isinstance(tm_eff, bool) and float(tm_eff) > 0.0 and "timeout_min=" not in line:
-                tm_s = f"{float(tm_eff):g}"
-                sep_t = " " if " #" in line else " # "
-                line = f"{line}{sep_t}timeout_min={tm_s}"
+            if isinstance(tm_eff, (int, float)) and not isinstance(tm_eff, bool) and float(tm_eff) > 0.0:
+                from .worker import pure as WP
+                line = WP.inject_tail_hint(line, "timeout_min", f"{float(tm_eff):g}")
             seed_files[jobs_file] = line + "\n"
 
         # 安全守卫：绝不让短寿命令牌进入 argv / seed_files / log 等非 env 参数

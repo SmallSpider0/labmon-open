@@ -1172,6 +1172,18 @@ class _AgentSync:
         eph_res: dict | None = None
         bound_pid = str(h.get("project") or "").strip() if is_eph else ""
         if is_eph:
+            # P1-D：跨项目复用 ACK 丢失时，若池心跳携带的新租约已由服务端预约并经四元组核对，先条件切换绑定项目再校验 payload
+            pl_meta = ephemeral_meta.get("pool_lease") if isinstance(ephemeral_meta, dict) else None
+            pl_proj = str(pl_meta.get("project") or "").strip() if isinstance(pl_meta, dict) else ""
+            if h.get("colab_pool") and pl_proj and pl_proj != bound_pid:
+                from . import colabpool as CLP
+                if CLP.reconcile_pool_project_handover(
+                    str(h["colab_pool"]), hid, instance_id, pl_meta,
+                    has_prev_project_tail=bool(self.events or self.usage),
+                ):
+                    from . import ephemeral as EP
+                    h = EP.active_agent_host(hid, t=t) or h
+                    bound_pid = str(h.get("project") or pl_proj).strip()
             # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
             _validate_ephemeral_payload(
                 hid, bound_pid, status=self.status, events=self.events, usage=self.usage, regs=self.regs,
@@ -1187,12 +1199,13 @@ class _AgentSync:
                 client_clock=self.clock,
                 instance_id=instance_id,
                 defer_drop=bool(self.usage),
+                defer_pool_sync=True,
                 t=t,
             )
             if not eph_res or eph_res.get("stale_instance"):
                 raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
             if not eph_res.get("closing"):
-                h = EP.active_agent_host(hid) or h
+                h = EP.active_agent_host(hid, t=t) or h
         saved_usage = self.usage
         if self.events or self.usage:
             from . import overview as OV
@@ -1380,6 +1393,15 @@ def sync(
     eph_action: str | None = None
     if is_eph and eph_res:
         from . import ephemeral as EP
+        # P1-F：退出 ch.sync_lock 后再推进 Colab 池业务收敛与实例停机确认，杜绝同步锁内阻塞等待远端回执
+        ps_rec = eph_res.pop("_pool_sync_rec", None)
+        sc_rec = eph_res.pop("_stop_confirm", None)
+        if ps_rec is not None:
+            from . import colabpool as CLP
+            CLP.on_ephemeral_agent_synced(ps_rec, t=t)
+        if sc_rec is not None:
+            from . import colabpool as CLP
+            CLP.confirm_instance_stopped(sc_rec[0], sc_rec[1], t=sc_rec[2])
         if eph_res.get("wake"):
             wake_overview = True
             if eph_res.get("project"):

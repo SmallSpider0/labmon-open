@@ -593,6 +593,7 @@ _SCHEMA_STEPS = {
         """,
         "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_pool_t ON colab_cu_ledger(pool_id, t1 DESC)",
         "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_user_t ON colab_cu_ledger(pool_id, user, t1 DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_attempt ON colab_cu_ledger(attempt_id)",
     ),
 }
 

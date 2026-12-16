@@ -1287,34 +1287,63 @@ def parse_jobs(text):
 
 
 def job_body(cmd):
-    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706 / #1171）：识别单双引号与反斜杠转义，绝不误切引号或转义内的 `#`。"""
+    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706 / #1171）：识别单双引号与反斜杠转义（含转义空白 `\\ #`），绝不误切命令正文。"""
     s = cmd or ""
     in_sq = False
     in_dq = False
     esc = False
+    ws_esc = False
     for i, ch in enumerate(s):
         if esc:
+            ws_esc = (not in_dq) and ch.isspace()
             esc = False
             continue
         if in_sq:
             if ch == "'":
                 in_sq = False
+            ws_esc = False
             continue
         if in_dq:
             if ch == "\\":
                 esc = True
             elif ch == '"':
                 in_dq = False
+            ws_esc = False
             continue
         if ch == "\\":
             esc = True
+            ws_esc = False
         elif ch == "'":
             in_sq = True
+            ws_esc = False
         elif ch == '"':
             in_dq = True
-        elif ch == "#" and i > 0 and s[i - 1].isspace():
+            ws_esc = False
+        elif ch == "#" and i > 0 and s[i - 1].isspace() and not ws_esc:
             return s[:i - 1]
+        else:
+            ws_esc = False
     return s
+
+
+def inject_tail_hint(line, key, val):
+    """安全向清单行（`name|cmd` 或裸 `cmd`）的行尾注释追加提示（唯一实现，#1171）：
+    仅通过 job_body()/job_hints() 识别真实行尾注释，已有同名提示则原样返回，绝不修改命令正文或引号内内容。"""
+    s = (line or "").strip()
+    if not s or not key or val is None:
+        return s
+    head, sep, cmd = s.partition("|")
+    target = cmd if sep else head
+    h = job_hints(target)
+    if h.get(key) is not None:
+        return s
+    body = job_body(target)
+    tail = target[len(body):]
+    if tail:
+        new_cmd = "%s %s=%s" % (target.rstrip(), key, val)
+    else:
+        new_cmd = "%s # %s=%s" % (target.rstrip(), key, val)
+    return "%s|%s" % (head, new_cmd) if sep else new_cmd
 
 
 def effective_excl(ngpu, excl=None, share_gpu=False):

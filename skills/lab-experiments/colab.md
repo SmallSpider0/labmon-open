@@ -101,11 +101,11 @@
     - 池主在本机安装 `labmon colab host`（`labmon colab host token --pool colab:<账号> --save` 后 `labmon colab host install --pool colab:<账号> [--drive-remote gdrive --pool-root labmon_pool]`；macOS 自动用 `launchd` + `caffeinate -s`，Linux 用 `systemd --user`），Google OAuth 凭据全程不离池主本机。
     - 守护在线后，池内有排队任务、无规格匹配热卡且未满并发上限时会自动按多档位顺延抢卡、下发统一 worker 并自动同步 CU 余额与 Drive 摘要、执行低频 kernel 保活与两阶段停卡确权，巡检发现失联空卡自动止损，但**绝不触碰外部未纳管的个人手工会话**。
     - 本账号已有手工 `colab launch` 热卡时，池主与任意授权成员可通过 `POST /api/colab/pools/colab:<账号>/adopt` 将其一键收编为池热卡，立即接管排队任务并取消原抢卡意图。
-  - **互信热卡连续复用、Colab 池环境变量与双看门狗（#1171）**：
-    - **任意多位互信成员接力复用**：解除「至多 2 人」硬上限，单张已分配热卡跑完一单后经 `pool_lease_reset`（进程组退出 → 等待 C1 断点同步收敛 → `nvidia-smi` 显存归零核查防 OOM → 清理 `/tmp/labmon/leases/<attempt_id>/`）回到 `warm_idle`，动态核验池成员授权并刷新 `allowed_projects` 后原地续接池内任意成员的下一兼容任务；若显存未归零或同步异常则阻断复用并自动转入两阶段释卡；空闲超过 `idle_release_s` 且无兼容任务自动走两阶段释卡确认。
-    - **Colab 池扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB` 外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR`。
-    - **`timeout_min=` 与 `max_cu=` 双看门狗**：行尾 `#` 注释支持 `gpu=`、`high_mem=`、`timeout_min=`、`max_cu=`（绝不误解析脚本正文参数）。`timeout_min=` 由 worker 用单调时钟跟踪，超时优雅查杀并标超时原因；`max_cu=` 在分配前做并发 CU 余额预留防超订，运行期按实时估算账本提前保卡止损并做最终对账（明确为**预算保护**机制，非绝对零超支）。
-    - **保卡停单 / 停止并释卡双语义与在线尾日志**：`labmon queue kill colab:<owner> <job>` 默认「仅停此单（保卡续跑）」（热卡重置回 `warm_idle` 秒接下一单），显式加 `--release` 才「停止并释卡」，返回 4 态反馈（停止已受理 / 进程已退 / 收尾完成 / 释卡已确认）；`labmon queue log colab:<owner> <jobs> <job> [--attempt-id <ID>]`（`GET /api/queue/log`，限 64 KiB / 1000 行）按 `attempt_id` 优先向在线实例实时拉取尾日志，实例已释放时回落 SQLite 留存尾日志或返回明确离线提示（看板不做长期日志归档）。
+  - **互信热卡连续复用、Colab 池环境变量与超时/CU 预算保护（#1171）**：
+    - **任意多位互信成员接力复用**：解除「至多 2 人」硬上限，单张热卡跑完一单后必须经 `pool_lease_reset`（进程组彻底退出 → 若启用 Drive 同步则确认断点/产物同步收敛 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查，纯 CPU 任务跳过 → 核对清理独立租约目录）并经四元组确认后才回到 `warm_idle`；每次预约与派发前均动态核验池成员授权、项目与冻结状态，并在切换项目时刷新 `allowed_projects`；若同步失败会阻断复用、保留本地目录并发告警，若显存未归零或清理异常则转入两阶段释卡；空闲超过 `idle_release_s` 且无兼容任务自动排空释卡（Agent 离线或超时确需止损强停时会记录异常释放证据并告警）。
+    - **Colab 池扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB`（不会被项目 `.env` 覆盖）外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR`。
+    - **运行超时保护（`timeout_min=`）与 CU 预算保护（`max_cu=`）**：行尾 `#` 注释支持 `gpu=`、`high_mem=`、`timeout_min=`、`max_cu=`（识别引号与转义空白，不误解析命令正文；Colab 池单卡上限不支持 `gpus>1`）。`timeout_min=` 由 worker 用单调时钟跟踪并在发信号前先持久化超时意图；`max_cu=` 在抢卡/绑定前做并发 CU 余额预留（含在途抢卡与未对账暂估占用），运行期结合实例实测/同规格观测速率提前触发保卡止损并做最终对账（明确为**预算保护**机制，依赖可用速率或账本采样，非绝对零超支）。
+    - **保卡停单 / 停止并释卡双语义与在线尾日志**：`labmon queue kill colab:<owner> <job>` 默认「仅停此单（保卡续跑）」（热卡重置确认回 `warm_idle` 接下一兼容单；Agent 离线回 409 不会静默销毁实例），显式加 `--release` 才「停止并释卡」（先等排空确认再执行两阶段停卡，异常强停会记录告警），返回 4 态反馈（停止已受理 / 进程已退 / 收尾完成 / 释卡已确认）；`labmon queue log colab:<owner> <jobs> <job> [--attempt-id <ID>]`（`GET /api/queue/log`，限 64 KiB / 1000 行）优先按实际物化路径（含嵌套清单）向在线实例实时拉取尾日志，仅传输离线时回落 SQLite 留存尾日志或返回离线提示，目录围栏/权限拒绝直接返回 403（看板不做长期日志归档）。
 
 ## 附录 A：本机定时自动刷新 CU 摘要（须经用户同意）
 
