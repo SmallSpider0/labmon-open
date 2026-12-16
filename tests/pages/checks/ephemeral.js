@@ -1533,6 +1533,9 @@ module.exports = function register(ctx) {
     has(hOff, "切单/释卡前要求确认 Google Drive 同步完成", "池主引导卡提示词应明确池端收尾同步保护开关");
     has(hOff, "POST /api/colab/pools/colab:boss/config", "池主引导卡提示词应给出真实池配置接口");
     has(hOff, "labmon colab drive push-out", "池主引导卡提示词应明确实验侧实际产物上传与同步确认");
+    has(hOff, "--out-dir", "池主引导卡提示词应显式传入租约 --out-dir");
+    has(hOff, "--log", "池主引导卡提示词应显式传入真实日志 --log");
+    has(hOff, "LABMON_OUT_DIR", "池主引导卡提示词应说明统一池 LABMON_OUT_DIR 目录布局");
     ok(!hOff.includes("lmcp_") && !hOff.includes("Bearer "), "池主 AI 引导卡绝不可含明文令牌");
     ok(hOff.indexOf('data-colab-onboard="colab:boss"') < hOff.indexOf('class="pool-ws-grid"'), "引导卡应位于主工作区网格上方，不破坏 54:46 双栏与 4 Tab 高度");
 

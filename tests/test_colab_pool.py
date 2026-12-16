@@ -2128,12 +2128,18 @@ class ColabSeriesBoundaryTest(MediumTest):
         p2 = CLP.update_pool_config("colab:alice", {"require_drive_sync": True}, who=self.alice, t=T0 + 5)
         self.assertIs(p2["require_drive_sync"], True)
         self.assertTrue(p2["effective_require_drive_sync"])
-        # 同步校验 skill 与 deploy 文档明确区分 --drive-remote/--pool-root 与 require_drive_sync + colab drive
+        # 同步校验 skill、deploy 与 workbench 文档明确区分 --drive-remote/--pool-root 与 require_drive_sync + colab drive，
+        # 且统一池 push-out 示例显式传 --out-dir 与 --log（对齐 labmon/colab_drive.py 与租约 out/ 目录布局）
         repo = Path(__file__).resolve().parents[1]
         colab_md = (repo / "skills/lab-experiments/colab.md").read_text(encoding="utf-8")
         deploy_md = (repo / "docs/deploy.md").read_text(encoding="utf-8")
+        workbench_md = (repo / "docs/workbench.md").read_text(encoding="utf-8")
         for kw in ("--drive-remote", "--pool-root", "require_drive_sync", "切单/释卡前要求确认 Google Drive 同步完成", "labmon colab drive"):
             self.assertIn(kw, colab_md)
             self.assertIn(kw, deploy_md)
+        for doc in (colab_md, deploy_md, workbench_md):
+            for kw in ("--out-dir <租约out目录>", "--log <日志路径>", "LABMON_OUT_DIR", "<base-dir>/output", "--attempt-id"):
+                self.assertIn(kw, doc)
         self.assertIn("labmon colab drive push-out", colab_md)
+        self.assertNotIn("[--out-dir", colab_md)
         self.assertIn("effective_require_drive_sync", colab_md)
