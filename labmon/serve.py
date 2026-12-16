@@ -3941,8 +3941,8 @@ class Handler(BaseHTTPRequestHandler):
         proj = _str_field(body, "project")
         res = QCTL.kill_job(
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "job").strip(),
-            requeue=bool(body.get("requeue")),
-            release=bool(body.get("release")),
+            requeue=_queue_bool(body, "requeue"),
+            release=_queue_bool(body, "release"),
             root=_str_field(body, "root").strip() or None,
             snap=snapshot(),
         )

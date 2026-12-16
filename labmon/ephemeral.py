@@ -1654,10 +1654,10 @@ def _norm_pool_lease_meta(raw: object) -> dict | None:
     if not isinstance(raw, dict):
         return None
     ws = str(raw.get("warm_state") or "").strip()
-    if ws not in ("warm_idle", "busy", "resetting", "reset_blocked", "releasing"):
+    if ws not in ("warm_idle", "starting", "busy", "start_failed", "resetting", "reset_blocked", "releasing"):
         return None
     out: dict = {"warm_state": ws}
-    for k in ("pool_id", "lease_id", "attempt_id", "project", "stage", "reset_error"):
+    for k in ("pool_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:256]

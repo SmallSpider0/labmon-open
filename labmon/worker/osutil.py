@@ -1325,23 +1325,29 @@ def cleanup_job_files(paths):
             pass
 
 
-def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nice_inc=0, shell=None, cleanup=None):
+def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nice_inc=0, shell=None, cleanup=None, managed_env=None):
     """构造启动清单任务的 (argv, env, use_nice_cmd)（跨平台唯一实现）：
-    - POSIX：保持既有 `bash -c` + `labmon-job:<name>` 作 $0 + source `.env` + 写 `.rc`；
-    - Windows：纯 Python 加载 `.env` 合并入 env（覆写默认线程变量），默认用 PowerShell 临时 `.ps1` 文件
+    - POSIX：保持既有 `bash -c` + `labmon-job:<name>` 作 $0 + source `.env` + 恢复受管只读变量 + 写 `.rc`；
+    - Windows：纯 Python 加载 `.env` 合并入 env（覆写默认线程变量后重确立受管只读变量），默认用 PowerShell 临时 `.ps1` 文件
       （UTF-8 with BOM，避免 CreateProcess 32KB 命令行上限与 PS 5.1 中文乱码；finally 自动清理；
       也可经 `cleanup` 列表带出临时脚本路径供 Popen 失败时清理）或 cmd 执行命令并写 `.rc`，
       且进程命令行显式携带 `labmon-job:<name>` 标识，供 `alive_job` / 重启接管识别。"""
     job_env = dict(env) if env is not None else dict(os.environ)
     safe_name = re.sub(r"[\r\n]+", " ", str(name or ""))
+    # 受管只读任务/硬件变量：加载 .env 前供其展开引用，加载 .env 后立即重确立防被用户 .env 覆盖（#1171）
+    mkeys = tuple(k for k in (managed_env or _P.TASK_ENV_KEYS) if k in job_env)
     if not is_windows():
         use_nice_cmd = bool(nice_inc and shutil.which("nice"))
-        body = '( nice -n %d bash -c \'set -a; [ -n "$1" ] && . "$1"; set +a; eval "$2"\' "$0" "$1" "$2" )' % nice_inc \
-            if use_nice_cmd else 'set -a; [ -n "$1" ] && . "$1"; set +a; ( eval "$2" )'
+        save_s = "".join("_lm_m_%d=\"$%s\"; " % (i, k) for i, k in enumerate(mkeys))
+        rest_s = ("; export " + " ".join("%s=\"$_lm_m_%d\"" % (k, i) for i, k in enumerate(mkeys))) if mkeys else ""
+        src_s = save_s + 'set -a; [ -n "$1" ] && . "$1"; set +a' + rest_s
+        body = ('( nice -n %d bash -c \'%s; eval "$2"\' "$0" "$1" "$2" )' % (nice_inc, src_s)) \
+            if use_nice_cmd else (src_s + '; ( eval "$2" )')
         script = ("echo %d > /proc/self/oom_score_adj 2>/dev/null; " % guest_adj if guest_adj is not None else "") \
             + body + '; echo $? > "$3"'
         args = ["bash", "-c", script, "labmon-job:" + safe_name, env_file or "", cmd, rcf]
         return args, job_env, use_nice_cmd
+    managed_vals = {k: job_env[k] for k in mkeys}
     job_env = merge_env(job_env, case_insensitive=True)
     if env_file:
         try:
@@ -1349,6 +1355,8 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
                 job_env = parse_dotenv(f.read(), job_env, case_insensitive=True)
         except OSError:
             pass
+    for mk, mv in managed_vals.items():
+        _env_set(job_env, mk, mv, case_insensitive=True)
     job_env = inject_py_path(job_env)
     kind = win_shell_kind(shell)
     if kind == "cmd":
@@ -1358,7 +1366,7 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         # cmd.exe 不认 `#` 注释且 `rem` 会吞掉整行后续 `&`，先剥离行尾 `#` 资源提示；
         # 通过环境变量 LABMON_CMD + 独立子 cmd.exe（/d /s /c "!LABMON_CMD!"）隔离用户命令，
         # 确保命令内 `exit` / `exit /b` 仅退出子进程，外层稳定捕获 !ERRORLEVEL! 并写入 .rc。
-        cmd_body = re.split(r"\s#", str(cmd or ""), 1)[0].strip()
+        cmd_body = _P.job_body(str(cmd or "")).strip()
         _env_set(job_env, "LABMON_CMD", cmd_body, case_insensitive=True)
         job_tag = safe_name.replace('"', "")
         line = '(set "LABMON_JOB=labmon-job:%s") & ("%s" /d /s /c "!LABMON_CMD!") & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (

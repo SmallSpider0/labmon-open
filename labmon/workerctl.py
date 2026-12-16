@@ -467,14 +467,76 @@ def _comment_strip_edits(
     return edits
 
 
+def _compress_py_indent(src: str) -> str:
+    """无损压缩缩进与括号续行前导空白（严格保真 AST、换行数、行号与多行字符串字面量，#1171）。"""
+    lines = src.splitlines(keepends=True)
+    if not lines:
+        return src
+    toks = list(tokenize.generate_tokens(iter(lines).__next__))
+    inner_str_lines: set[int] = set()
+    for tok in toks:
+        if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+            inner_str_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
+    first_tok_by_line: dict[int, tuple[tokenize.TokenInfo, int, int]] = {}
+    depth = 0
+    paren = 0
+    for tok in toks:
+        if tok.type in (tokenize.ENCODING, tokenize.ENDMARKER):
+            continue
+        ln = tok.start[0]
+        if ln not in first_tok_by_line:
+            first_tok_by_line[ln] = (tok, depth, paren)
+        if tok.type == tokenize.INDENT:
+            depth += 1
+            first_tok_by_line[ln] = (tok, depth, paren)
+        elif tok.type == tokenize.DEDENT:
+            depth = max(0, depth - 1)
+            if first_tok_by_line[ln][0].type in (tokenize.DEDENT, tokenize.INDENT):
+                first_tok_by_line[ln] = (tok, depth, paren)
+        elif tok.type == tokenize.OP:
+            if tok.string in "([{":
+                paren += 1
+            elif tok.string in ")]}":
+                paren = max(0, paren - 1)
+    out: list[str] = []
+    for i, ln in enumerate(lines, 1):
+        if i in inner_str_lines:
+            out.append(ln)
+            continue
+        eol = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+        body = ln[:-len(eol)] if eol else ln
+        stripped = body.lstrip(" \t")
+        if not stripped:
+            out.append(eol)
+            continue
+        prev_bslash = (
+            i > 1
+            and (i - 1) not in inner_str_lines
+            and lines[i - 2].rstrip("\r\n").endswith("\\")
+            and (first_tok_by_line.get(i - 1) is None or first_tok_by_line[i - 1][0].type != tokenize.COMMENT)
+        )
+        info = first_tok_by_line.get(i)
+        if info is not None and not prev_bslash:
+            tok0, d, p = info
+            if p > 0:
+                out.append(stripped + eol)
+                continue
+            if tok0.type != tokenize.COMMENT:
+                out.append((" " * d) + stripped + eol)
+                continue
+        out.append(ln)
+    return "".join(out)
+
+
 def _strip_py_source(src: str) -> str:
-    """打包期无损剥离 Python 源码中的 `#` 注释与 docstring（唯一实现，纯标准库 ast + tokenize，#958）：
+    """打包期无损剥离 Python 源码中的 `#` 注释、docstring 并压缩冗余缩进（唯一实现，纯标准库 ast + tokenize，#958 / #1171）：
     - 仅剥离 Module/ClassDef/FunctionDef/AsyncFunctionDef 首个独立字符串常量 docstring（含括号包裹与隐式拼接），
       不误伤普通表达式字符串、赋值或 f-string；
     - 类/函数唯一语句、单行 suite（`:` 后）或与同行 `;` / 续行符 `\\` 共行时替换为 `pass`（模块 docstring 后紧跟 `; from __future__`
       时连同分号一并移除），彻底避免 SyntaxError；
     - 仅剔除 `tokenize.COMMENT`，严格保留第 1 行 shebang（`#!`）与第 1–2 行 PEP 263 编码声明注释，且不改动字符串字面量内部空白；
-    - 严格保留等量 `\\n` 换行符，确保全包每个 `.py` 的定义与异常 Traceback 行号与仓库源码 100% 一致。"""
+    - 经 tokenize 精确缩进层栈将每级缩进规整为单空格（括号续行去前导空白），严格保留等量 `\\n` 换行符，
+      确保全包每个 `.py` 的 AST、定义与异常 Traceback 行号与仓库源码 100% 一致。"""
     tree = ast.parse(src)
     lines = src.splitlines(keepends=True)
     if not lines:
@@ -487,19 +549,19 @@ def _strip_py_source(src: str) -> str:
     tokens = list(tokenize.generate_tokens(iter(lines).__next__))
     edits, doc_ranges = _doc_strip_edits(lines, line_starts, tokens, list(_iter_doc_stmts(tree)))
     edits.extend(_comment_strip_edits(lines, line_starts, tokens, doc_ranges))
-    if not edits:
-        return src
-    edits.sort(key=lambda x: (x[0], x[1]))
-    out: list[str] = []
-    pos = 0
-    for s_off, e_off, repl in edits:
-        if s_off < pos:
-            continue
-        out.append(src[pos:s_off])
-        out.append(repl)
-        pos = e_off
-    out.append(src[pos:])
-    return "".join(out)
+    if edits:
+        edits.sort(key=lambda x: (x[0], x[1]))
+        out: list[str] = []
+        pos = 0
+        for s_off, e_off, repl in edits:
+            if s_off < pos:
+                continue
+            out.append(src[pos:s_off])
+            out.append(repl)
+            pos = e_off
+        out.append(src[pos:])
+        src = "".join(out)
+    return _compress_py_indent(src)
 
 
 def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
@@ -534,20 +596,13 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
             elif nm != "ka.sh":
                 raise FileNotFoundError(f"缺少打包所需模块：{fp}")
 
-    try:
-        import bz2 as _bz2  # noqa: F401
-        _entry_comp = zipfile.ZIP_BZIP2
-    except ImportError:
-        _entry_comp = zipfile.ZIP_DEFLATED
-
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         def _add(arcname: str, data: bytes, mode: int = 0o644) -> None:
             if arcname.endswith(".py"):
                 data = _strip_py_source(data.decode("utf-8")).encode("utf-8")
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
-            # __main__.py 由 Python zipimport 直接引导启动，保持 ZIP_DEFLATED；其余文件由 extract_bundle 经标准库 zipfile 解包
-            zi.compress_type = zipfile.ZIP_DEFLATED if arcname == "__main__.py" else _entry_comp
+            zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(zi, data, compresslevel=9)
 

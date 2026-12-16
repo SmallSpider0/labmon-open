@@ -1287,8 +1287,34 @@ def parse_jobs(text):
 
 
 def job_body(cmd):
-    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706）：worker 与队列工具共用。"""
-    return re.split(r"\s#", cmd or "", 1)[0]
+    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706 / #1171）：识别单双引号与反斜杠转义，绝不误切引号或转义内的 `#`。"""
+    s = cmd or ""
+    in_sq = False
+    in_dq = False
+    esc = False
+    for i, ch in enumerate(s):
+        if esc:
+            esc = False
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if ch == "\\":
+            esc = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "#" and i > 0 and s[i - 1].isspace():
+            return s[:i - 1]
+    return s
 
 
 def effective_excl(ngpu, excl=None, share_gpu=False):
@@ -1581,10 +1607,10 @@ def job_hints(cmd):
     io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
     tail = s[len(job_body(s)):]
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
-    gpu_m = re.search(r"(?<![\w-])gpu=([\w.+-]+)", tail)
-    hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)\b", tail, re.I)
-    tm_m = re.search(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)", tail)
-    cu_m = re.search(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)", tail)
+    gpu_m = re.search(r"(?<![\w-])gpu=([\w.+-]+)(?=$|[\s,;])", tail)
+    hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)(?=$|[\s,;])", tail, re.I)
+    tm_m = re.search(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail)
+    cu_m = re.search(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail)
     vram = float(v.group(1)) if v else 0.0
     ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
     raw_excl = x.group(1) if x else None

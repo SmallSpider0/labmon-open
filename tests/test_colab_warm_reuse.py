@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -28,6 +29,7 @@ from labmon import labmon_agent as LA
 from labmon import link as LK
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
+from labmon import state as ST
 from labmon import store as DB
 from labmon import users as U
 from labmon.worker import common as WC
@@ -209,6 +211,7 @@ class TestWorkerHwEnvAndTimeoutWatchdog(LargeTest):
                 env_f = root / "jobs.env"
                 env_f.write_text(
                     f"QUEUE_STATE={st}\nQUEUE_LOGS={lg}\n"
+                    f"LABMON_GPU_TYPE=FAKE_GPU_SHOULD_NOT_OVERRIDE\n"
                     f"LABMON_COLAB_POOL=colab:alice\nLABMON_HIGH_MEM=1\n"
                     f"LABMON_WORK_DIR={root}\nLABMON_OUT_DIR={base / 'out'}\nLABMON_CKPT_DIR={base / 'ckpt'}\n",
                     encoding="utf-8",
@@ -296,13 +299,22 @@ class TestWorkerHwEnvAndTimeoutWatchdog(LargeTest):
                     self.assertAlmostEqual(w2._job_mono_elapsed(ad_job, mono_now=5011.0), 121.0, places=1)
 
 
-class TestEphemeralAgentWarmReuse(MediumTest):
+class TestEphemeralAgentWarmReuse(LargeTest):
     """EphemeralAgent 串行租约执行器：热卡连跑、显存未归零阻断、三截止时间与多成员刷新。"""
 
     def _mk_agent(self, td: str, *, colab_pool: str | None = "colab:alice",
                   vram_check_fn=None, mono_box=None, idle_release_s: float = 0.0,
-                  release_confirm_s: float = 30.0):
+                  release_confirm_s: float = 30.0, install_worker: bool = True,
+                  managed_release: bool = False):
         base = Path(td)
+        wh = base / "wdir" / "labmon"
+        if install_worker:
+            wh.mkdir(parents=True, exist_ok=True)
+            # 写入最小纯桩 labmon_worker.py 与 worker/pure.py 软链以走真实 parse_job_lines 与 worker add 路径
+            (wh / "labmon_worker.py").write_text(
+                "import sys\nif len(sys.argv) > 1 and sys.argv[1] == 'add': sys.exit(0)\nsys.exit(0)\n",
+                encoding="utf-8",
+            )
         mono = (lambda: mono_box[0]) if mono_box is not None else (lambda: 1000.0)
         ag = LA.EphemeralAgent(
             urls=["http://127.0.0.1:1"],
@@ -312,7 +324,7 @@ class TestEphemeralAgentWarmReuse(MediumTest):
             agent_token="lma_test_tok",
             instance_id="inst-warm-1",
             worker_dir=str(base / "wdir"),
-            worker_home=str(base / "wdir" / "labmon"),
+            worker_home=str(wh),
             leases_root=str(base / "leases"),
             colab_pool=colab_pool,
             high_mem=True,
@@ -321,44 +333,45 @@ class TestEphemeralAgentWarmReuse(MediumTest):
             vram_check_fn=vram_check_fn or (lambda: (True, "")),
             mono_clock=mono,
         )
+        ag._managed_release = managed_release
+        if install_worker:
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            hdir = Path(ag._host_dir())
+            hdir.mkdir(parents=True, exist_ok=True)
+            ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": []}))
         return ag, base
 
     def test_start_reset_next_job_for_three_members_and_guard_non_pool(self):
         with tempfile.TemporaryDirectory() as td:
-            # 非池 EphemeralAgent 与常驻 LabmonAgent 一律拒绝 pool_lease_*
             non_pool, _ = self._mk_agent(td + "/np", colab_pool=None)
-            self.assertFalse(non_pool.execute_op("pool_lease_start", {"lease_id": "l1", "attempt_id": "a1"})["ok"])
+            self.assertFalse(non_pool.execute_op("pool_lease_start", {"lease_id": "l1", "attempt_id": "a1", "gen": 1})["ok"])
             res_ag = LA.LabmonAgent(["http://127.0.0.1:1"], "mac-1", "lma_res")
-            self.assertFalse(res_ag.execute_op("pool_lease_start", {})["ok"])
+            self.assertFalse(res_ag.execute_op("pool_lease_start", {"lease_id": "l1", "attempt_id": "a1", "gen": 1})["ok"])
 
             ag, base = self._mk_agent(td)
             try:
-                # 3 位成员顺序接力热卡复用：proj-a -> reset -> proj-b -> reset -> proj-c
                 for idx, (proj, jname) in enumerate((("proj-a", "a1"), ("proj-b", "b1"), ("proj-c", "c1")), start=1):
-                    aid = f"att-m{idx}"
-                    lid = f"lease-m{idx}"
+                    aid, lid = f"att-m{idx}", f"lease-m{idx}"
                     r_st = ag.execute_op("pool_lease_start", {
                         "lease_id": lid, "attempt_id": aid, "gen": idx * 2 - 1,
                         "project": proj, "job_name": jname, "jobs_name": "jobs.txt",
-                        "line": f"{jname}\techo ok", "sync_wait": True,
+                        "line": f"{jname}|echo ok", "sync_wait": True,
                     })
                     self.assertTrue(r_st["ok"], r_st)
                     self.assertEqual(r_st["data"]["warm_state"], "busy")
                     ldir = base / "leases" / aid
-                    self.assertTrue((ldir / "work" / "jobs.txt").is_file())
+                    jtxt = (ldir / "work" / "jobs.txt").read_text(encoding="utf-8")
+                    self.assertEqual([x[1] for x in WP.parse_job_lines(jtxt)], [jname])
                     env_txt = (ldir / "work" / "jobs.env").read_text(encoding="utf-8")
                     self.assertIn("LABMON_COLAB_POOL=colab:alice", env_txt)
                     self.assertIn("LABMON_HIGH_MEM=1", env_txt)
                     self.assertIn(f"LABMON_WORK_DIR={os.path.realpath(ldir / 'work')}", env_txt)
                     sched = json.loads((Path(ag._host_dir()) / "sched.json").read_text(encoding="utf-8"))
                     self.assertEqual(sched["allowed_projects"], [proj])
-                    # 旧代次被通信线程直接拒绝
-                    stale = ag.execute_op("pool_lease_start", {
+                    self.assertFalse(ag.execute_op("pool_lease_start", {
                         "lease_id": "l-old", "attempt_id": "att-old", "gen": 0,
-                        "project": proj, "job_name": "x", "line": "x\techo 1",
-                    })
-                    self.assertFalse(stale["ok"])
-                    # 重置清理目录并回到 warm_idle
+                        "project": proj, "job_name": "x", "line": "x|echo 1",
+                    })["ok"])
                     r_rs = ag.execute_op("pool_lease_reset", {
                         "lease_id": lid, "attempt_id": aid, "gen": idx * 2, "sync_wait": True,
                     })
@@ -373,12 +386,11 @@ class TestEphemeralAgentWarmReuse(MediumTest):
 
     def test_vram_nonzero_blocks_reuse_and_cpu_job_skips_vram_check(self):
         with tempfile.TemporaryDirectory() as td:
-            # 1) GPU 任务显存未归零：阻断复用 -> reset_blocked 并转释放
             ag, _ = self._mk_agent(td + "/gpu", vram_check_fn=lambda: (False, "GPU 0 显存未归零（已用 4096 MiB）"))
             try:
                 ag.execute_op("pool_lease_start", {
                     "lease_id": "l1", "attempt_id": "att-gpu", "gen": 1,
-                    "project": "proj-a", "job_name": "j1", "line": "j1\techo 1", "sync_wait": True,
+                    "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "sync_wait": True,
                 })
                 r = ag.execute_op("pool_lease_reset", {
                     "lease_id": "l1", "attempt_id": "att-gpu", "gen": 2, "sync_wait": True,
@@ -387,24 +399,21 @@ class TestEphemeralAgentWarmReuse(MediumTest):
                 self.assertEqual(r["data"]["warm_state"], "reset_blocked")
                 self.assertIn("显存未归零", r["data"]["reset_error"])
                 self.assertTrue(ag._remote_stop.is_set())
-                # 阻断态拒绝后续新租约
-                r2 = ag.execute_op("pool_lease_start", {
+                self.assertFalse(ag.execute_op("pool_lease_start", {
                     "lease_id": "l2", "attempt_id": "att-next", "gen": 3,
-                    "project": "proj-b", "job_name": "j2", "line": "j2\techo 2",
-                })
-                self.assertFalse(r2["ok"])
+                    "project": "proj-b", "job_name": "j2", "line": "j2|echo 2",
+                })["ok"])
             finally:
                 ag.stop()
                 with ag._lease_cv:
                     ag._lease_cv.notify_all()
 
-            # 2) 纯 CPU 任务合理跳过显存校验，正常回到 warm_idle
             called = []
             ag_cpu, _ = self._mk_agent(td + "/cpu", vram_check_fn=lambda: (called.append(1) or (False, "不应调用")))
             try:
                 ag_cpu.execute_op("pool_lease_start", {
                     "lease_id": "lc", "attempt_id": "att-cpu", "gen": 1, "is_cpu_only": True,
-                    "project": "proj-a", "job_name": "c1", "line": "c1\techo 1 # gpus=0", "sync_wait": True,
+                    "project": "proj-a", "job_name": "c1", "line": "c1|echo 1 # gpus=0", "sync_wait": True,
                 })
                 rc = ag_cpu.execute_op("pool_lease_reset", {
                     "lease_id": "lc", "attempt_id": "att-cpu", "gen": 2, "sync_wait": True,
@@ -419,13 +428,14 @@ class TestEphemeralAgentWarmReuse(MediumTest):
     def test_three_deadlines_converge_deterministically(self):
         with tempfile.TemporaryDirectory() as td:
             mono = [1000.0]
-            ag, _ = self._mk_agent(td, mono_box=mono, idle_release_s=60.0, release_confirm_s=30.0)
+            ag, _ = self._mk_agent(td, mono_box=mono, idle_release_s=60.0, release_confirm_s=30.0, managed_release=True)
             try:
-                # 截止 1：空机未接活超 idle_release_s -> releasing 并触发退出
+                # 截止 1：空机未接活超 idle_release_s -> 进 releasing（等待两阶段确认，不立刻退出）
                 self.assertFalse(ag._check_pool_deadlines())
                 mono[0] = 1061.0
-                self.assertTrue(ag._check_pool_deadlines())
+                self.assertFalse(ag._check_pool_deadlines())
                 self.assertEqual(ag._warm_state, "releasing")
+                self.assertTrue(ag._drained)
                 # 截止 3：收尾释放确认超 release_confirm_s -> 收敛退出
                 mono[0] = 1092.0
                 self.assertTrue(ag._check_pool_deadlines())
@@ -434,13 +444,12 @@ class TestEphemeralAgentWarmReuse(MediumTest):
                 with ag._lease_cv:
                     ag._lease_cv.notify_all()
 
-            # 截止 2：任务执行超 task_deadline_s 自动触发重置回 warm_idle
             mono2 = [2000.0]
             ag2, _ = self._mk_agent(td + "/t2", mono_box=mono2)
             try:
                 ag2.execute_op("pool_lease_start", {
                     "lease_id": "lt", "attempt_id": "att-t", "gen": 1, "task_deadline_s": 120.0,
-                    "project": "proj-a", "job_name": "j1", "line": "j1\techo 1", "sync_wait": True,
+                    "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "sync_wait": True,
                 })
                 mono2[0] = 2125.0
                 self.assertFalse(ag2._check_pool_deadlines())
@@ -473,34 +482,34 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
         with DB.colab_read_conn() as conn:
             jids = {r[0]: int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
 
-        sent_ops: list[tuple[str, dict]] = []
-
         def fake_dispatch(hid, op, payload):
-            sent_ops.append((op, dict(payload)))
             return {"ok": True, "rc": 0, "data": {"accepted": True, "stage": "accepted"}}
 
-        # 成员 1（alice）与成员 2（bob）依次接力复用同一热卡
         r1 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pool-a1", jids["ja"], t=now, dispatch_fn=fake_dispatch)
         self.assertEqual(r1["project"], "proj-a")
         CLP.record_attempt_finish(r1["attempt_id"], status="done", rc=0, t=now + 60)
         CLP.on_ephemeral_agent_synced({
             "colab_pool": "colab:alice", "host_id": "colab-pool-a1", "instance_id": "inst-1",
-            "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned"},
+            "pool_lease": {
+                "warm_state": "warm_idle", "stage": "cleaned",
+                "lease_id": r1["lease_id"], "attempt_id": r1["attempt_id"], "lease_gen": r1["gen"],
+            },
         }, t=now + 65)
         r2 = CLP.dispatch_pool_lease_start("colab:alice", "colab-pool-a1", jids["jb"], t=now + 70, dispatch_fn=fake_dispatch)
         self.assertEqual(r2["project"], "proj-b")
         self.assertGreater(r2["gen"], r1["gen"])
         CLP.record_attempt_finish(r2["attempt_id"], status="done", rc=0, t=now + 120)
 
-        # 撤权 charlie 后动态鉴权立刻拒绝，即使热卡在线也不允许跑
         CLP.remove_member("colab:alice", "charlie", who=alice, t=now + 130)
         with self.assertRaises(CLP.ColabPoolError):
             CLP.dispatch_pool_lease_start("colab:alice", "colab-pool-a1", jids["jc"], t=now + 135, dispatch_fn=fake_dispatch)
 
-        # 显存未归零 reset_blocked 触发自动转入 releasing 两阶段释放
         res_blk = CLP.on_ephemeral_agent_synced({
-            "colab_pool": "colab:alice", "host_id": "colab-pool-a1", "instance_id": "inst-1",
-            "pool_lease": {"warm_state": "reset_blocked", "stage": "cleaned", "reset_error": "GPU 0 显存未归零"},
+            "colab_pool": "colab:alice", "host_id": "colab-pool-a1", "instance_id": "inst-1", "drained": True,
+            "pool_lease": {
+                "warm_state": "reset_blocked", "stage": "cleaned", "reset_error": "GPU 0 显存未归零",
+                "lease_id": r2["lease_id"], "attempt_id": r2["attempt_id"], "lease_gen": r2["gen"],
+            },
         }, t=now + 140)
         self.assertTrue(res_blk["pool_lease"].get("blocked_releasing"))
 
@@ -594,6 +603,278 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
         self.assertEqual(off_res["source"], "offline")
         self.assertFalse(off_res["online"])
         self.assertIn("已释放或离线", off_res["text"])
+
+
+class TestRedteamP0Closures(LargeTest):
+    """P0-01~04 + P1-02/06/12 + P2-05：全链路热卡复用闭环、四元组防误清、同步失败保盘/释卡序与 ACK 超时防重跑。"""
+
+    def test_p0_01_grab_tick_warm_reuse_same_vm_and_real_op_job_log(self):
+        from labmon.worker import ops as WOPS
+        now = 1796100000.0
+        _, alice, bob, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "A100", "high_mem": True}]}, who=alice, t=now)
+        AG.issue_provider_token("colab:alice", "alice", t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_new(bob, "proj-b", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja|echo a # gpu=A100"], t=now)
+        CLP.queue_add(bob, "proj-b", "colab:alice", "jobs.txt", ["jb|echo b # gpu=A100"], t=now)
+        AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s1", "sample_seq": 1, "observed_at": now, "sessions": [{"name": "labmon-pool-alice-e2e", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now)
+        _register_online_pool_card("colab-pool-e2e", "inst-e2e-1", accel="A100", high_mem=True, now=now)
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="colab-pool-e2e", token="", agent_token="lma_e2e", instance_id="inst-e2e-1", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", high_mem=True, vram_check_fn=lambda: (True, ""))
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            ag._managed_release = True
+            Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
+            ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
+            seen_ops: list[tuple[str, dict]] = []
+            def _route_op(op, payload=None, **_kw):
+                p = dict(payload or {})
+                seen_ops.append((op, p))
+                if op in ("pool_lease_start", "pool_lease_reset"):
+                    return ag.execute_op(op, {**p, "sync_wait": True})
+                if op == "job_log":
+                    return WOPS.op_job_log(p, default_data_root=td)
+                return {"ok": True}
+            try:
+                with DB.colab_write_tx("标记热卡已就绪") as conn:
+                    ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0])
+                    ps.setdefault("grab", {})["warm_cards"] = {"labmon-pool-alice-e2e": {"session_name": "labmon-pool-alice-e2e", "host_id": "colab-pool-e2e", "instance_id": "inst-e2e-1", "accel": "A100", "high_mem": True, "state": "warm_idle", "warm_agent_ready": True, "lease_gen": 0, "idle_since": now}}
+                    conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+                fake_link = mock.Mock()
+                fake_link.op.side_effect = _route_op
+                with mock.patch("labmon.link.link_for", return_value=fake_link):
+                    tk1 = CLP.colab_grab_tick("colab:alice", t=now + 1)["pools"]["colab:alice"]
+                    self.assertEqual(len(tk1.get("warm_lease_starts") or []), 1)
+                    st1 = tk1["warm_lease_starts"][0]
+                    self.assertEqual(st1["project"], "proj-a")
+                    lf1 = Path(td) / "leases" / st1["attempt_id"] / "work" / ".logs" / "ja.log"
+                    lf1.write_text("step 1\nstep 2 done\n", encoding="utf-8")
+                    lr1 = CLP.queue_log(alice, "proj-a", "colab:alice", "jobs.txt", "ja", attempt_id=st1["attempt_id"], t=now + 2)
+                    self.assertEqual(lr1["source"], "live")
+                    self.assertIn("step 2 done", lr1["text"])
+                    CLP.on_ephemeral_agent_synced({"colab_pool": "colab:alice", "host_id": "colab-pool-e2e", "instance_id": "inst-e2e-1", "jobs": [{"id": "ja", "status": "done", "rc": 0}], "pool_lease": ag._build_ephemeral_meta()["pool_lease"]}, t=now + 10)
+                    self.assertTrue(any(o == "pool_lease_reset" for o, _ in seen_ops))
+                    CLP.on_ephemeral_agent_synced({"colab_pool": "colab:alice", "host_id": "colab-pool-e2e", "instance_id": "inst-e2e-1", "pool_lease": ag._build_ephemeral_meta()["pool_lease"]}, t=now + 12)
+                    tk2 = CLP.colab_grab_tick("colab:alice", t=now + 15)["pools"]["colab:alice"]
+                    st2 = tk2["warm_lease_starts"][0]
+                    self.assertEqual(st2["project"], "proj-b")
+                    self.assertEqual(st2["gen"], 3)
+                    self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 16)["warm_cards"][0]["instance_id"], "inst-e2e-1")
+            finally:
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+
+    def test_p0_02_stale_instance_and_gen_never_clears_or_releases_new_lease(self):
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        with DB.colab_write_tx("注入新实例 busy 热卡") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0])
+            ps.setdefault("grab", {}).setdefault("warm_cards", {})["labmon-pool-alice-s2"] = {
+                "session_name": "labmon-pool-alice-s2", "host_id": "colab-p02", "instance_id": "inst-new",
+                "state": "busy", "job_id": 99, "attempt_id": "att-new", "lease_id": "lease-new", "lease_gen": 5, "accel": "A100",
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        for ws in ("warm_idle", "reset_blocked"):
+            res = CLP.on_ephemeral_agent_synced({
+                "colab_pool": "colab:alice", "host_id": "colab-p02", "instance_id": "inst-old",
+                "pool_lease": {"warm_state": ws, "stage": "cleaned", "lease_id": "lease-old", "attempt_id": "att-old", "lease_gen": 1},
+            }, t=now + 5)
+            self.assertTrue(res["pool_lease"].get("ignored_identity_mismatch"))
+        card = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 6)["warm_cards"][0]
+        self.assertEqual(card["state"], "busy")
+        self.assertEqual(card["attempt_id"], "att-new")
+        self.assertEqual(card["instance_id"], "inst-new")
+
+    def test_p0_03_sync_failed_keeps_dir_and_release_waits_for_drained(self):
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="colab-p03", token="", agent_token="lma_p03", instance_id="inst-p03", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", vram_check_fn=lambda: (True, ""))
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            ag._managed_release = True
+            ag._wait_drive_sync_converged = lambda: (False, "断点上传 503")  # type: ignore[method-assign]
+            try:
+                ag.execute_op("pool_lease_start", {"lease_id": "l-p3", "attempt_id": "att-p3", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "require_drive_sync": True, "sync_wait": True})
+                ckpt_f = Path(td) / "leases" / "att-p3" / "ckpt" / "weights.pt"
+                ckpt_f.write_text("keep-me", encoding="utf-8")
+                r = ag.execute_op("pool_lease_reset", {"lease_id": "l-p3", "attempt_id": "att-p3", "gen": 2, "sync_wait": True})
+                self.assertEqual(r["data"]["warm_state"], "reset_blocked")
+                self.assertEqual(r["data"]["stage"], "sync_failed")
+                self.assertTrue(ckpt_f.is_file(), "sync_ok=False 严禁 rmtree 销毁未同步断点")
+                self.assertIsNotNone(ag.ckpt_dir)
+            finally:
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+        # 显式 --release 必先置 draining_release（不发 Provider stop），待 Agent 上报 drained=True 后才入 releasing
+        _register_online_pool_card("colab-p03b", "inst-p03b", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jr1|echo 1"], t=now)
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jr1", host_id="colab-p03b", instance_id="inst-p03b", t=now)
+        CLP.queue_kill(alice, "proj-a", "colab:alice", "jr1", release=True, t=now + 5, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        c_mid = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 6)["warm_cards"][0]
+        self.assertEqual(c_mid["state"], "draining_release")
+        self.assertEqual([c for c in AG.provider_poll("colab:alice", timeout=0.0, t=now + 6)["commands"] if c["op"] == "stop"], [])
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice", "host_id": "colab-p03b", "instance_id": "inst-p03b", "drained": True,
+            "pool_lease": {"warm_state": "releasing", "stage": "cleaned", "lease_id": a1["lease_id"], "attempt_id": a1["attempt_id"], "lease_gen": c_mid["lease_gen"]},
+        }, t=now + 8)
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 9)["warm_cards"][0]["state"], "releasing")
+
+    def test_p0_04_start_ack_timeout_keeps_start_pending_vs_explicit_reject_rollback(self):
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("colab-p04", "inst-p04", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["j_to|echo 1", "j_rej|echo 2"], t=now)
+        with DB.colab_read_conn() as conn:
+            jids = {r[0]: int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
+        # 1) 明确拒收（rc=2）安全回滚 queued + warm_idle
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.dispatch_pool_lease_start("colab:alice", "colab-p04", jids["j_rej"], t=now, dispatch_fn=lambda h, o, p: {"ok": False, "rc": 2, "error": "bad gen"})
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][1]["raw_status"], "queued")
+        # 2) ACK 超时（rc=255）保留 start_pending 绝不回滚 queued 防重跑
+        res_to = CLP.dispatch_pool_lease_start("colab:alice", "colab-p04", jids["j_to"], t=now + 5, dispatch_fn=lambda h, o, p: {"ok": False, "rc": 255, "error": "timeout"})
+        self.assertTrue(res_to.get("pending_reconcile"))
+        self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id="colab:alice")[0]["rows"][0]["raw_status"], "running")
+        self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 6)["warm_cards"][0]["state"], "start_pending")
+
+
+class TestRedteamP1AndP2Closures(MediumTest):
+    """P1-01/03/04/05/07/08/09/10/11/13/14 与 P2-01~04 逐项回归。"""
+
+    def test_p1_01_03_04_05_deflate_only_strict_gen_worker_fail_and_vram_na(self):
+        import zipfile
+        from labmon import workerctl as WCTL
+        raw = WCTL.worker_zipapp_bytes()
+        self.assertLessEqual(len(raw), 352_000)
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in zf.infolist()))
+        # P1-05：nvidia-smi 报 N/A 或缺失一律阻断复用
+        with mock.patch.object(LA.shutil, "which", return_value=None):
+            ok_miss, _ = LA._check_vram_zero()
+            self.assertFalse(ok_miss)
+        with mock.patch.object(LA.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(LA.subprocess, "check_output", side_effect=["", "0, [N/A]\n"]):
+            ok_na, _ = LA._check_vram_zero()
+            self.assertFalse(ok_na)
+        # P1-03 & P1-04：缺 gen 拒收、缺 labmon_worker.py 报 start_failed（不伪造 running）
+        with tempfile.TemporaryDirectory() as td:
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-p14", token="", agent_token="lma_14", instance_id="i-14", worker_dir=td, worker_home=str(Path(td) / "empty_wh"), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice")
+            try:
+                self.assertFalse(ag.execute_op("pool_lease_start", {"lease_id": "l1", "attempt_id": "a1", "project": "proj-a", "job_name": "j1", "line": "j1|echo 1"})["ok"])
+                r_fail = ag.execute_op("pool_lease_start", {"lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "sync_wait": True})
+                self.assertEqual(r_fail["data"]["warm_state"], "start_failed")
+            finally:
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+
+    def test_p1_07_08_09_hetero_continue_inflight_cu_and_no_double_ledger(self):
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=now)
+        CLP.save_provider_state("alice", {"balance": 10.0, "updated": now}, t=now)
+        CLP.update_colab_grab_settings("colab:alice", {"targets": [{"accel": "T4", "high_mem": False}, {"accel": "A100", "high_mem": True}]}, who=alice, t=now)
+        AG.issue_provider_token("colab:alice", "alice", t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja100|echo a # gpu=A100 high_mem=1 max_cu=6"], t=now)
+        AG.provider_record_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "boot_id": "bh1", "sample_id": "sh1", "sample_seq": 1, "observed_at": now, "sessions": [{"name": "labmon-pool-alice-t4", "accel": "T4", "high_mem": False}, {"name": "labmon-pool-alice-a100", "accel": "A100", "high_mem": True}]}, provider_id="p1", t=now)
+        with DB.colab_write_tx("注入异构双卡") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0])
+            wc = ps.setdefault("grab", {}).setdefault("warm_cards", {})
+            wc["labmon-pool-alice-t4"] = {"session_name": "labmon-pool-alice-t4", "host_id": "h-t4", "accel": "T4", "high_mem": False, "state": "warm_idle", "idle_since": now}
+            wc["labmon-pool-alice-a100"] = {"session_name": "labmon-pool-alice-a100", "host_id": "h-a100", "accel": "A100", "high_mem": True, "state": "warm_idle", "idle_since": now}
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        # P1-07：第一张 T4 不兼容时 continue 跳过，命中第二张 A100；P1-08：已预留 6 CU 阻断第二条 6 CU 抢卡
+        tk = CLP.colab_grab_tick("colab:alice", t=now + 1)["pools"]["colab:alice"]
+        self.assertEqual([a["session_name"] for a in tk.get("absorbed") or []], ["labmon-pool-alice-a100"])
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["j2|echo b # max_cu=6"], t=now + 2)
+        tk_cu = CLP.colab_grab_tick("colab:alice", t=now + 3)["pools"]["colab:alice"]
+        self.assertEqual(tk_cu.get("dispatched"), [])
+        # P1-09：终态估算绝不写入 colab_cu_ledger，与后续余额差分零重复累计
+        with DB.colab_write_tx("释放预留以便测试账本守恒") as conn:
+            conn.execute("UPDATE colab_leases SET state = 'released' WHERE pool_id = 'colab:alice'")
+        a_cu = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "j2", host_id="h-cu", instance_id="i-cu", cu_rate=12.0, t=now + 10)
+        CLP.record_attempt_finish(a_cu["attempt_id"], status="done", rc=0, t=now + 1810)
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM colab_cu_ledger WHERE attempt_id = ?", (a_cu["attempt_id"],)).fetchone()[0], 0)
+        CLP.save_provider_state("alice", {"balance": 4.1, "updated": now + 1820}, t=now + 1820)
+        with DB.colab_read_conn() as conn:
+            pool_tot = float(conn.execute("SELECT COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE pool_id = 'colab:alice'").fetchone()[0])
+            tot = float(conn.execute("SELECT COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id = ?", (a_cu["attempt_id"],)).fetchone()[0])
+            am = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a_cu["attempt_id"],)).fetchone()[0])
+        self.assertAlmostEqual(pool_tot, 5.9, places=3)
+        self.assertAlmostEqual(am["reconciled_cu"], tot, places=3)
+        self.assertFalse(am["cu_estimated"])
+
+    def test_p1_10_11_p2_03_budget_retry_requeue_fold_keep_guard_and_bool(self):
+        from labmon import serve as SV
+        from labmon import users as U
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jb1|echo 1 # max_cu=2", "jrq|echo 2", "jkp|echo 3"], t=now)
+        # P1-10：预算止损首次派发失败后任务进 stopping，下一轮继续按 attempt_id 重试
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jb1", host_id="h-b1", instance_id="i-b1", cu_rate=12.0, t=now)
+        r1 = CLP.check_cu_budgets("colab:alice", t=now + 600, dispatch_fn=lambda h, o, p: {"ok": False, "error": "timeout"})
+        self.assertFalse(r1["stopped"][0]["kill_ok"])
+        r2 = CLP.check_cu_budgets("colab:alice", t=now + 610, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "cleaned", "warm_state": "warm_idle"}})
+        self.assertTrue(r2["stopped"][0]["kill_ok"])
+        # P1-11：queue_kill(requeue=True) 遇 worker 先报 failed 仍折算 killed 并重排 queued
+        a2 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jrq", host_id="h-rq", instance_id="i-rq", t=now + 20)
+        CLP.queue_kill(alice, "proj-a", "colab:alice", "jrq", requeue=True, release=False, t=now + 25, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "accepted"}})
+        fin = CLP.record_attempt_finish(a2["attempt_id"], status="failed", rc=143, t=now + 30)
+        self.assertEqual(fin["job_status"], "queued")
+        # P1-11：保卡模式 Agent 通道不可用严禁静默设置 want_stop 杀卡
+        EP.save_json(EP._file("h-kp"), {"host_id": "h-kp", "instance_id": "i-kp", "mode": "agent", "colab_pool": "colab:alice", "state": "online"})
+        CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jkp", host_id="h-kp", instance_id="i-kp", t=now + 40)
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.queue_kill(alice, "proj-a", "colab:alice", "jkp", release=False, t=now + 45)
+        self.assertFalse(bool(json.loads(EP._file("h-kp").read_text(encoding="utf-8")).get("want_stop")))
+        # P2-03：HTTP 字符串 "false" 必须 400 拒绝
+        with self.assertRaises(U.Denied):
+            SV._queue_bool({"release": "false"}, "release")
+
+    def test_p1_13_14_p2_01_02_04_quotes_dead_timeout_quota_query_budget(self):
+        # P1-14：引号与转义内的 # 不误解析；非法后缀如 1e3 拒绝
+        h = WP.job_hints('python train.py --label "run # timeout_min=1 max_cu=2 gpu=T4" \\# max_cu=9 # timeout_min=60 max_cu=1e3')
+        self.assertEqual(h["timeout_min"], 60.0)
+        self.assertIsNone(h["max_cu"])
+        self.assertIsNone(h["gpu"])
+        # P1-13：已退出任务不误标 timeout_hit；P2-01：_mem_quota_gb 生效且 .env 不能覆盖受管硬件变量
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(WC, "HOME", os.path.join(td, "h")), mock.patch.object(WC, "DATA_ROOT", td), mock.patch.object(WC, "LOCAL", os.path.join(td, "l")):
+                w = WCore.Worker("h-p13", standalone=True)
+                w._mem_quota_gb = 16.0
+                w.running["k1"] = {"kind": "queue", "key": "k1", "name": "done_j", "project": "p", "pid": 999999, "t0": 1.0, "mono_t0": 0.0, "mono_base": 0.0, "timeout_min": 1.0, "gpus": [], "use": {}, "q": {"state": td}}
+                with mock.patch.object(w, "alive_job", return_value=False), mock.patch.object(w, "_pgrp_alive", return_value=False):
+                    w.check_timeouts(now=100.0, mono_now=120.0)
+                self.assertNotIn("timeout_hit", w.running["k1"])
+                hw = WM.hw_env_info([], {"mem": {"total_gb": 128.0}}, mem_quota_gb=w._mem_quota_gb)
+                self.assertEqual(hw["ram_gib"], 16.0)
+        # P2-02 & P2-04：单次筛选预取余额与预留（零 N+1）+ 池默认 default_max_cu 生效
+        now = 1796100000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_pool_config("colab:alice", {"default_max_cu": 50.0}, who=alice, t=now)
+        CLP.save_provider_state("alice", {"balance": 5.0, "updated": now}, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", [f"q{i}|echo {i}" for i in range(40)], t=now)
+        sql_n = [0]
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            conn.set_trace_callback(lambda _s: sql_n.__setitem__(0, sql_n[0] + 1))
+            got = CLP._next_queued_job_in_conn(conn, "colab:alice", now=now)
+            conn.set_trace_callback(None)
+        self.assertIsNone(got)
+        self.assertLessEqual(sql_n[0], 10, f"候选筛选存在 N+1 重复查询：{sql_n[0]} 次")
 
 
 if __name__ == "__main__":
