@@ -837,6 +837,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "rate_limit_until": None,
         "rate_limit_streak": 0,
         "error_streak": 0,
+        "last_manual_sync_at": None,
         "targets": [],
         "warm_cards": {},
         "adopted_sessions": {},
@@ -880,6 +881,8 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["rate_limit_until"] = raw.get("rate_limit_until")
     st["rate_limit_streak"] = int(raw.get("rate_limit_streak") or 0)
     st["error_streak"] = int(raw.get("error_streak") or 0)
+    lms = raw.get("last_manual_sync_at")
+    st["last_manual_sync_at"] = float(lms) if isinstance(lms, (int, float)) and not isinstance(lms, bool) and math.isfinite(float(lms)) and float(lms) > 0 else None
     st["targets"] = normalize_colab_targets(raw.get("targets"), strict=False) if raw.get("targets") else []
     st["warm_cards"] = {
         str(k): dict(v) for k, v in (raw.get("warm_cards") or {}).items()

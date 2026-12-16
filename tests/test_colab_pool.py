@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
+from labmon import agent as AG
 from labmon import backup as BK
 from labmon import caps as CP
 from labmon import colabpool as CLP
@@ -2180,3 +2181,84 @@ class ColabSeriesBoundaryTest(MediumTest):
         self.assertIn("labmon colab drive push-out", colab_md)
         self.assertNotIn("[--out-dir", colab_md)
         self.assertIn("effective_require_drive_sync", colab_md)
+
+    def test_1190_grab_try_now_and_progress_view(self) -> None:
+        """#1190：池主立即试抢 try_now（离线/冻结/限流防连刷拦截）、进度投影脱敏对成员只读可见与热卡保护余量。"""
+        bob = _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 2.0, "active": 0}, t=T0)
+        CLP.update_pool_config("colab:alice", {"default_timeout_min": 180, "default_max_cu": 25.0}, who=self.alice, t=T0)
+        CLP.queue_new(self.alice, "proj-a", "colab:alice", "q.txt", root="/tmp/proj-a", t=T0)
+        CLP.queue_add(self.alice, "proj-a", "colab:alice", "q.txt", ["job1 | python train.py"], t=T0)
+        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        # 1) 供给端未连入时 try_now 报 409
+        with self.assertRaises(CLP.ColabPoolError) as cm_off:
+            CLP.control_colab_grab_task("colab:alice", "try_now", "", who=self.alice, t=T0 + 1)
+        self.assertEqual(cm_off.exception.code, 409)
+        # 2) 供给端上线后建出 waiting 抢卡任务；写入冷却后池主 try_now 立即触发派发并递增 try_count
+        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        with DB.colab_write_tx("预置冷却中的 waiting 抢卡任务与热卡") as conn:
+            jrow = conn.execute("SELECT job_id FROM colab_jobs WHERE pool_id = 'colab:alice' LIMIT 1").fetchone()
+            jid = int(jrow[0]) if jrow else None
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            ps["grab"] = {
+                "next_check_at": T0 + 300,
+                "tier_cool": {"A100:hm": T0 + 200},
+                "tasks": [{
+                    "id": "cg-w1", "rev": 1, "status": "waiting", "priority": 50, "job_id": jid, "job_name": "job1", "project": "proj-a",
+                    "targets": [{"accel": "A100", "high_mem": True}], "try_count": 1, "err_count": 0, "created_at": int(T0),
+                    "updated_at": int(T0), "last_note": "满卡冷却",
+                }],
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        p_mem = next(p for p in CLP.overview_pools_for_user(bob) if p["pool_id"] == "colab:alice")
+        self.assertTrue(p_mem["grab_progress"]["active"])
+        self.assertEqual(p_mem["grab_progress"]["tasks"][0]["try_count"], 1)
+        with self.assertRaises(CLP.ColabPoolError) as cm_mem:
+            CLP.control_colab_grab_task("colab:alice", "try_now", "cg-w1", who=bob, t=T0 + 5)
+        self.assertEqual(cm_mem.exception.code, 403)
+        res = CLP.control_colab_grab_task("colab:alice", "try_now", "cg-w1", who=self.alice, t=T0 + 5)
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["task"]["try_count"], 2)
+
+    def test_1190_release_warm_card_and_provider_sync(self) -> None:
+        """#1190：池主一键释放 warm_idle 热卡（非空闲 409/非池主 403）与一键同步余额/会话（防连刷节流 + usage 回执落库）。"""
+        bob = _ident("bob")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        with self.assertRaises(CLP.ColabPoolError) as cm_sync_off:
+            CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 1)
+        self.assertEqual(cm_sync_off.exception.code, 409)
+        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        with DB.colab_write_tx("写入 warm_idle 与 busy 热卡") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            ps.setdefault("grab", {})["warm_cards"] = {
+                "labmon-pool-alice-01": {"host_id": "h-idle", "session_name": "labmon-pool-alice-01", "accel": "L4", "state": "warm_idle", "idle_since": T0},
+                "labmon-pool-alice-02": {"host_id": "h-busy", "session_name": "labmon-pool-alice-02", "accel": "A100", "state": "busy", "started_at": T0 - 600},
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+        with self.assertRaises(CLP.ColabPoolError) as cm_403:
+            CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-01", who=bob, t=T0 + 5)
+        self.assertEqual(cm_403.exception.code, 403)
+        with self.assertRaises(CLP.ColabPoolError) as cm_busy:
+            CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-02", who=self.alice, t=T0 + 5)
+        self.assertEqual(cm_busy.exception.code, 409)
+        rel = CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-01", who=self.alice, t=T0 + 5)
+        self.assertTrue(rel["ok"] and not rel["already_releasing"] and rel["stop_op_id"])
+        rel2 = CLP.release_warm_card("colab:alice", session_name="labmon-pool-alice-01", who=self.alice, t=T0 + 6)
+        self.assertTrue(rel2["already_releasing"])
+        s1 = CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 10)
+        self.assertTrue(s1["ok"] and not s1["throttled"] and len(s1["ops"]) == 2)
+        s2 = CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 15)
+        self.assertTrue(s2["ok"] and s2["throttled"])
+        ack = CLP.handle_provider_ack(
+            "colab:alice", {"op_id": s1["ops"][1], "op": "usage", "ok": True, "usage": {"balance": 88.5, "rate": 2.1, "active": 1}},
+            provider_id="p1", t=T0 + 16,
+        )
+        self.assertTrue(ack["detail"]["usage_saved"])
+        p_after = next(p for p in CLP.overview_pools_for_user(self.alice) if p["pool_id"] == "colab:alice")
+        self.assertEqual(p_after["balance"], 88.5)

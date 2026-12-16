@@ -1027,8 +1027,8 @@ module.exports = function register(ctx) {
       if (u === "api/colab/pools/colab:boss/host") {
         return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
       }
-      if (/^api\/colab\/pools\/colab:[^/]+\/(config|members\/add|members\/remove|provider\/token|adopt|grab\/(pause|resume|cancel|reconcile))$/.test(u)) {
-        return {ok: true, status: 200, json: async () => ({ok: true, token: u.endsWith("/provider/token") ? "lmcp_demo_once" : undefined})};
+      if (/^api\/colab\/pools\/colab:[^/]+\/(config|members\/add|members\/remove|provider\/token|adopt|cards\/release|sync|grab\/(settings|pause|resume|cancel|reconcile|try_now))$/.test(u)) {
+        return {ok: true, status: 200, json: async () => ({ok: true, token: u.endsWith("/provider/token") ? "lmcp_demo_once" : undefined, msg: u.endsWith("/sync") ? "已通知本机供给端立即同步余额与会话" : undefined, session_name: u.endsWith("/cards/release") ? body?.session_name : undefined})};
       }
       if (["api/queue/kill", "api/queue/move", "api/queue/rm", "api/ephemeral/colab"].includes(u)) {
         return {ok: true, status: 200, json: async () => ({ok: true})};
@@ -1618,5 +1618,129 @@ module.exports = function register(ctx) {
     const CEvil = mkCtx(ovSrc, evilSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
     CEvil.RR = RR;
     clean(page(CEvil, "#/colab"), "#1184 恶意字段转义");
+  });
+  ta("overview", "#1190 编辑抽屉高级策略分层排版、主卡自动抢卡进度直显与热卡/供给端高频动作", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
+      }
+      if (u === "api/hosts/external/candidates") {
+        return {ok: true, status: 200, json: async () => ({candidates: [{name: "amy"}, {name: "bob"}]})};
+      }
+      if (/^api\/colab\/pools\/colab:[^/]+\/(cards\/release|sync|grab\/(settings|pause|resume|cancel|reconcile|try_now))$/.test(u)) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            session_name: body?.session_name || "labmon-pool-boss-02",
+            dispatched: u.endsWith("/try_now") ? [{op_id: "new-demo"}] : [],
+            msg: u.endsWith("/sync") ? "已通知本机供给端立即同步余额与会话" : undefined,
+          }),
+        };
+      }
+      if (u === "overview.json" || u.startsWith("overview.json?")) {
+        return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. 主卡直显自动抢卡进度区（池主带完整控制按钮；无活跃抢卡池仅池头保留轻量「自动申请记录」入口，零空噪声）
+    const hOwner = page(C, "#/colab");
+    clean(hOwner, "#1190 池主 #/colab 主卡");
+    has(hOwner, 'data-colab-grab-panel="colab:boss"', "有活跃抢卡的池应直显自动抢卡进度面板");
+    ok(!hOwner.includes('data-colab-grab-panel="colab:amy"'), "无活跃抢卡与冻结的单人池不应展开抢卡进度面板");
+    has(hOwner, "自动申请记录", "无活跃抢卡的池头应保留轻量自动申请记录入口");
+    has(hOwner, "第 2 次尝试", "主卡抢卡进度区应展示尝试次数");
+    has(hOwner, "档位冷却", "主卡抢卡进度区应展示冷却中的档位信息");
+    has(hOwner, "data-cgrab-cd=", "主卡抢卡进度区应提供冷却倒计时节点");
+    has(hOwner, 'data-cp-act="grab-try"', "池主对等待中抢卡任务应有「立即试抢」按钮");
+    has(hOwner, 'data-cp-act="grab-pause"', "池主应有「暂停」按钮");
+    has(hOwner, 'data-cp-act="grab-resume"', "池主对异常暂停任务应有「恢复」按钮");
+    has(hOwner, 'data-cp-act="grab-cancel"', "池主应有「取消本次申请」按钮");
+    has(hOwner, "调频与记录", "池主抢卡面板应提供「调频与记录」抽屉入口");
+    ok(!hOwner.includes("桶"), "主卡文案严禁出现「桶」等内部术语");
+
+    // 2. 运行中热卡单价与预算/超时保护余量 + 空闲热卡 warm_idle「立即释卡（省 CU）」二次确认 + 一键同步余额与会话
+    has(hOwner, "约 <b>11.8</b> CU/h", "运行中热卡应直接展示估算单价 CU/h");
+    has(hOwner, "预算 <b>17.6/30.0</b> CU", "运行中热卡应直接展示 CU 预算保护余量");
+    has(hOwner, "时长 <b>90/360</b> 分", "运行中热卡应直接展示单任务超时保护余量");
+    has(hOwner, "立即释卡（省 CU）", "warm_idle 空闲热卡应向池主提供「立即释卡（省 CU）」按钮");
+    has(hOwner, 'data-cp-act="sync-provider"', "池主供给端状态区应提供「立即同步余额与会话」一键刷新按钮");
+    // warm_idle 释卡必须走 popConfirm 二次确认
+    await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-02", hid: "colab-l4-idle"})');
+    ok(!calls.some(([u]) => u.endsWith("/cards/release")), "立即释卡首击只弹出确认框不直接发请求");
+    has(el(C, "view").innerHTML, 'data-cp-yes="1"', "立即释卡首击应展开 popConfirm 确认按钮");
+    await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-02", hid: "colab-l4-idle", cpYes: "1"})');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/cards/release" && b?.session_name === "labmon-pool-boss-02"), "确认后应命中 /cards/release 接口");
+    // 一键同步余额与会话
+    await run(C, 'colabPoolAct("sync-provider", {cpid: "colab:boss"})');
+    ok(calls.some(([u]) => u === "api/colab/pools/colab:boss/sync"), "一键同步应请求 /sync 接口");
+    has(el(C, "view").innerHTML, "已通知本机供给端立即同步余额与会话", "同步后应给出即时反馈");
+    // 主卡抢卡动作：立即试抢直接发 try_now；暂停/取消走二次确认
+    await run(C, 'colabPoolAct("grab-try", {cpid: "colab:boss", tid: "cg-wait-1"})');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/try_now" && b?.id === "cg-wait-1"), "立即试抢应请求 /grab/try_now");
+    await run(C, 'colabPoolAct("grab-pause", {cpid: "colab:boss", tid: "cg-wait-1"})');
+    ok(!calls.some(([u]) => u === "api/colab/pools/colab:boss/grab/pause"), "主卡暂停首击应先确认");
+    await run(C, 'colabPoolAct("grab-pause", {cpid: "colab:boss", tid: "cg-wait-1", cpYes: "1"})');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/pause" && b?.id === "cg-wait-1"), "确认后应请求 /grab/pause");
+    await run(C, 'colabPoolAct("grab-resume", {cpid: "colab:boss", tid: "cg-trip-1"})');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/resume" && b?.id === "cg-trip-1"), "主卡恢复应请求 /grab/resume");
+    await run(C, 'colabPoolAct("grab-cancel", {cpid: "colab:boss", tid: "cg-wait-1"})');
+    ok(!calls.some(([u]) => u === "api/colab/pools/colab:boss/grab/cancel"), "主卡取消申请首击应先确认");
+    await run(C, 'colabPoolAct("grab-cancel", {cpid: "colab:boss", tid: "cg-wait-1", cpYes: "1"})');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/cancel" && b?.id === "cg-wait-1"), "确认后应请求 /grab/cancel");
+
+    // 3. 编辑抽屉「高级策略」三区块分层排版（3 列数字短标签 + 2 列现代 toggle 开关行，消除旧长标签孤字换行）
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#1190 编辑抽屉高级策略分层");
+    has(hEdit, 'class="colab-adv-num-grid"', "高级策略应采用 3 列等宽数字网格");
+    has(hEdit, "单任务超时（分）", "超时数字框应使用短单行标签");
+    has(hEdit, "CU 预算上限", "CU 预算框应使用短单行标签");
+    has(hEdit, "热卡空闲释卡（秒）", "热卡空闲释卡框应使用短单行标签");
+    ok(!hEdit.includes("默认单任务超时（1–1440 分钟）") && !hEdit.includes("热卡空闲自动释卡时长（0–3600 秒"), "应彻底清除旧长标签防孤字换行");
+    has(hEdit, 'class="colab-toggle-grid"', "高级策略开关应采用 2 列对齐卡片网格");
+    has(hEdit, 'class="colab-switch"', "高级策略开关应采用现代 pill toggle 开关");
+    has(hEdit, 'class="colab-gpu-chips"', "GPU 可选规格应采用整齐胶囊容器");
+    has(hEdit, 'class="colab-eff-targets sm"', "当前生效抢卡档位应对齐展示");
+
+    // 4. 抢卡抽屉：调频保存与近期申请记录
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hGrabDrw = el(C, "drwp").innerHTML;
+    clean(hGrabDrw, "#1190 抢卡调频与记录抽屉");
+    has(hGrabDrw, "巡检节奏与档位");
+    has(hGrabDrw, "近期申请记录");
+    has(hGrabDrw, "exp_hot_4");
+    run(C, 'CGRAB.cfg = {min_min: "2", max_min: "6", default_wait_h: "24"};');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.min_min === 2 && b?.max_min === 6 && b?.default_wait_h === 24), "抽屉调频应发 /grab/settings");
+
+    // 5. 共享成员只读视角：可见抢卡进度与倒计时，无任何写按钮（无立即试抢/暂停/恢复/取消/立即释卡/同步余额）
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    delete memSnap.colab_pools[0].subscription;
+    delete memSnap.colab_pools[0].lots;
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const CM = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CM.RR = RR;
+    const hMem = page(CM, "#/colab");
+    clean(hMem, "#1190 共享成员 #/colab 只读视角");
+    has(hMem, 'data-colab-grab-panel="colab:boss"', "共享成员应只读可见自动抢卡进度面板");
+    has(hMem, "只读进度", "共享成员抢卡面板应明确标注只读进度");
+    has(hMem, "data-cgrab-cd=", "共享成员应可见冷却倒计时");
+    has(hMem, "第 2 次尝试", "共享成员应可见尝试次数");
+    ok(!hMem.includes('data-cp-act="grab-try"') && !hMem.includes('data-cp-act="grab-pause"') && !hMem.includes('data-cp-act="grab-resume"') && !hMem.includes('data-cp-act="grab-cancel"'),
+      "共享成员绝不可看到抢卡写操作按钮");
+    ok(!hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
+      "共享成员绝不可看到池主空闲释卡或同步余额按钮");
   });
 };

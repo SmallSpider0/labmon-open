@@ -43,6 +43,8 @@ declare global {
   function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function colabPoolDriveSec(pool: any, opts?: any): string;
+  function colabGrabInput(el: HTMLInputElement): void;
+  function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;
   function canReadPoolJobLog(item: any): boolean;
   function colabLotsHtml(C: any, now: number): string;

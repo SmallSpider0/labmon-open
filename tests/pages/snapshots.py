@@ -2808,12 +2808,14 @@ def overview_colab():
                     "accel": "A100", "high_mem": True, "state": "busy", "reuse_count": 4,
                     "project": "proj-a", "jobs_name": "colab.txt", "job_name": "exp_hot_4", "submitted_by": "amy",
                     "attempt_id": "att-4", "kill_stage": None, "started_at": NOW - 5400,
+                    "cu_rate": 11.77, "timeout_min": 360.0, "max_cu": 30.0, "est_cu": 17.65, "elapsed_s": 5400,
                 },
                 {
                     "host_id": "colab-l4-idle", "instance_id": "inst-l4-idle", "session_name": "labmon-pool-boss-02",
                     "accel": "L4", "high_mem": False, "state": "warm_idle", "reuse_count": 2,
                     "project": None, "jobs_name": None, "job_name": None, "submitted_by": None,
                     "attempt_id": None, "kill_stage": None, "started_at": NOW - 2400,
+                    "idle_since": NOW - 120, "idle_release_s": 300, "cu_rate": 4.82,
                 },
             ],
             "adoptable_sessions_count": 1,
@@ -2825,6 +2827,36 @@ def overview_colab():
             "grab_attention": {
                 "tripped": True, "needs_reconcile": False, "count": 1,
                 "title": "自动抢卡已暂停", "msg": "连续 3 次申请 A100 配额不足，请确认后恢复或放宽 GPU 顺位",
+            },
+            "grab_progress": {
+                "active": True,
+                "lease_frozen": False,
+                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
+                "next_check_at": NOW + 185,
+                "rate_limit_until": None,
+                "rate_limit_streak": 0,
+                "tier_cool": {"A100:hm": NOW + 240},
+                "last_check": {"t": NOW - 95, "accel": "A100", "tier": 1},
+                "tasks": [
+                    {
+                        "id": "cg-wait-1", "status": "waiting", "job_name": "ablation_seed4", "project": "proj-a",
+                        "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
+                        "matched_target": None, "try_count": 2, "err_count": 0,
+                        "next_retry_at": NOW + 185, "last_reason": "capacity_412",
+                        "last_err": None, "last_note": "档位 A100:hm 满卡/无余量（412），冷却后顺延/重试",
+                        "updated_at": NOW - 95, "submit_sent": False,
+                    },
+                    {
+                        "id": "cg-trip-1", "status": "tripped", "job_name": "ablation_seed3", "project": "proj-a",
+                        "targets": [{"accel": "A100", "high_mem": True}],
+                        "matched_target": None, "try_count": 3, "err_count": 3,
+                        "next_retry_at": None, "last_reason": "capacity_412",
+                        "last_err": "连续 3 次申请 A100 配额不足，已自动暂停等待确认",
+                        "last_note": None, "updated_at": NOW - 210, "submit_sent": False,
+                    },
+                ],
+                "history_count": 2,
             },
             "waiting": [
                 {
@@ -2919,6 +2951,12 @@ def overview_colab():
             "adoptable_sessions": [],
             "grab_summary": {"waiting": 0, "submitting": 0, "paused": 0, "attention": 0},
             "grab_attention": None,
+            "grab_progress": {
+                "active": False, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "targets": [{"accel": "T4", "high_mem": False}, {"accel": "L4", "high_mem": False}],
+                "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0,
+                "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0,
+            },
             "waiting": [],
             "waiting_total": 0,
             "member_stats": [{"user": "amy", "role": "owner", "cu_total": 14.2, "running": 0, "queued": 0}],
@@ -2965,6 +3003,12 @@ def overview_colab():
             "adoptable_sessions": [],
             "grab_summary": {"waiting": 0, "submitting": 0, "paused": 0, "attention": 0},
             "grab_attention": None,
+            "grab_progress": {
+                "active": False, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "targets": [{"accel": "T4", "high_mem": False}, {"accel": "L4", "high_mem": False}],
+                "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0,
+                "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0,
+            },
             "waiting": [],
             "waiting_total": 0,
             "member_stats": [
@@ -2986,10 +3030,26 @@ def overview_colab():
             "provider": {"online": True, "reconciled": True, "configured": True, "last_seen": NOW - 12},
             "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
             "grab": {
-                "tasks": [{
-                    "id": "cg-trip-1", "status": "tripped", "job_name": "ablation_seed3", "accel": "A100",
-                    "last_err": "连续 3 次申请 A100 配额不足，已自动暂停等待确认",
-                }],
+                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "next_check_at": NOW + 185,
+                "tasks": [
+                    {
+                        "id": "cg-wait-1", "status": "waiting", "job_name": "ablation_seed4", "accel": "A100",
+                        "try_count": 2, "next_retry_at": NOW + 185,
+                        "last_note": "档位 A100:hm 满卡/无余量（412），冷却后顺延/重试",
+                    },
+                    {
+                        "id": "cg-trip-1", "status": "tripped", "job_name": "ablation_seed3", "accel": "A100",
+                        "try_count": 3, "err_count": 3,
+                        "last_err": "连续 3 次申请 A100 配额不足，已自动暂停等待确认",
+                    },
+                ],
+                "history": [
+                    {
+                        "id": "cg-done-0", "status": "done", "job_name": "exp_hot_4",
+                        "done_at": NOW - 5400, "last_note": "已成功申请 A100 高内存实例并接单",
+                    },
+                ],
             },
         },
     }

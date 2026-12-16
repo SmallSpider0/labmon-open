@@ -15,7 +15,7 @@ from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
 from .attempts import _is_cpu_only_hints, active_pool_hosts_map
-from .billing import _merge_spans, _overlap_s
+from .billing import _effective_job_limits, _merge_spans, _overlap_s, _resolve_effective_cu_rate
 from .model import (
     ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
@@ -1059,17 +1059,83 @@ def _pool_waiting_preview(
     return items, total, queued_by_user
 
 
+def _warm_card_guard_metrics(
+    c: Mapping[str, Any],
+    *,
+    st: str,
+    is_idle: bool,
+    pj: Mapping[str, Any],
+    att: Mapping[str, Any] | None,
+    aid: str | None,
+    hid: str | None,
+    iid: str | None,
+    started_at: Any,
+    cur_now: float,
+    default_timeout_min: int | float | None,
+    default_max_cu: float | None,
+    led_by_aid: Mapping[str, float],
+    ep_by_hid: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """计算单张热卡的估算单价 CU/h 与运行期预算/超时保护余量（唯一口径，对齐 budgets.py）。"""
+    ep_r = ep_by_hid.get(hid) if (hid and ep_by_hid) else None
+    live_rt = ep_r.get("cu_rate") if (
+        isinstance(ep_r, Mapping) and (not iid or not ep_r.get("instance_id") or str(ep_r.get("instance_id")) == iid)
+    ) else None
+    att_meta = att["meta"] if att else {}
+    att_hints = att["hints"] if att else {}
+    accel_s = str(c.get("accel") or "CPU")
+    cu_r, _ = _resolve_effective_cu_rate(
+        accel_s,
+        cu_rate=live_rt or att_meta.get("cu_rate") or att_meta.get("rate_delta"),
+    )
+    timeout_min: float | None = None
+    max_cu: float | None = None
+    est_cu: float | None = None
+    elapsed_s: int | None = None
+    if not is_idle and st in ("busy", "running", "stopping", "start_pending"):
+        eff_tm, eff_cu = _effective_job_limits(
+            att_hints, default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
+        )
+        raw_tm = att_meta.get("timeout_min") if att_meta.get("timeout_min") is not None else pj.get("timeout_min")
+        raw_cu = att_meta.get("max_cu") if att_meta.get("max_cu") is not None else pj.get("max_cu")
+        timeout_min = float(raw_tm) if isinstance(raw_tm, (int, float)) and not isinstance(raw_tm, bool) and float(raw_tm) > 0 else eff_tm
+        max_cu = float(raw_cu) if isinstance(raw_cu, (int, float)) and not isinstance(raw_cu, bool) and float(raw_cu) > 0 else eff_cu
+        st0 = (att["start_ts"] if att and att.get("start_ts") is not None else started_at)
+        if isinstance(st0, (int, float)) and not isinstance(st0, bool) and float(st0) > 0:
+            el = max(0.0, cur_now - float(st0))
+            elapsed_s = int(round(el))
+            led_cu = led_by_aid.get(aid, 0.0) if aid else 0.0
+            est_v = max(led_cu, (el / 3600.0) * cu_r) if (cu_r is not None and cu_r > 0) else (led_cu if led_cu > 0 else None)
+            if est_v is not None:
+                est_cu = round(est_v, 2)
+    return {
+        "cu_rate": round(cu_r, 2) if (cu_r is not None and cu_r > 0) else None,
+        "timeout_min": round(timeout_min, 1) if timeout_min is not None else None,
+        "max_cu": round(max_cu, 2) if max_cu is not None else None,
+        "est_cu": est_cu,
+        "elapsed_s": elapsed_s,
+    }
+
+
 def _pool_warm_cards_preview(
     conn: sqlite3.Connection | None,
     pid: str,
     grab: Mapping[str, Any],
+    *,
+    now: float | None = None,
+    default_timeout_min: int | float | None = None,
+    default_max_cu: float | None = None,
+    idle_release_s: int | None = None,
+    ep_by_hid: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts 补全）。"""
+    """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts/账本补全单价与保护余量）。"""
+    cur_now = util.now() if now is None else float(now)
     raw_cards = [
         c for c in (grab.get("warm_cards") or {}).values()
         if isinstance(c, Mapping) and str(c.get("state") or "") not in ("released", "closed", "ended")
     ]
     att_by_id: dict[str, dict[str, Any]] = {}
+    led_by_aid: dict[str, float] = {}
     reuse_by_inst: dict[str, int] = {}
     reuse_by_host: dict[str, int] = {}
     if conn is not None and raw_cards:
@@ -1088,11 +1154,13 @@ def _pool_warm_cards_preview(
         if aids:
             qs = ",".join("?" for _ in aids)
             for r in conn.execute(
-                f"SELECT attempt_id, project, jobs_name, job_name, submitted_by, status, start_ts, meta_json "
-                f"FROM colab_attempts WHERE pool_id = ? AND attempt_id IN ({qs})",
+                f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json "
+                f"FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
+                f"WHERE a.pool_id = ? AND a.attempt_id IN ({qs})",
                 [pid, *aids],
             ).fetchall():
                 am = _json_loads_dict(r[7])
+                jh = _json_loads_dict(r[8])
                 att_by_id[str(r[0])] = {
                     "project": str(r[1]) if r[1] else None,
                     "jobs_name": str(r[2]) if r[2] else None,
@@ -1101,7 +1169,15 @@ def _pool_warm_cards_preview(
                     "status": str(r[5]) if r[5] else None,
                     "start_ts": float(r[6]) if r[6] is not None else None,
                     "kill_stage": str(am.get("kill_stage") or "") or None,
+                    "meta": am,
+                    "hints": jh,
                 }
+            for aid_k, cu_sum in conn.execute(
+                f"SELECT attempt_id, COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id IN ({qs}) GROUP BY attempt_id",
+                aids,
+            ).fetchall():
+                if aid_k is not None:
+                    led_by_aid[str(aid_k)] = float(cu_sum or 0.0)
         if inst_ids:
             qs = ",".join("?" for _ in inst_ids)
             for iid, cnt in conn.execute(
@@ -1140,11 +1216,19 @@ def _pool_warm_cards_preview(
         explicit_rc = int(c.get("reuse_count") or 0)
         att_rc = reuse_by_inst.get(iid, 0) if iid else (reuse_by_host.get(hid, 0) if hid else 0)
         rc_val = max(explicit_rc, att_rc)
+        started_at = c.get("assigned_at") or c.get("started_at") or (att["start_ts"] if att else None) or c.get("created_at")
+        accel_s = str(c.get("accel") or "CPU")
+        gm = _warm_card_guard_metrics(
+            c, st=st, is_idle=is_idle, pj=pj, att=att, aid=aid, hid=hid, iid=iid,
+            started_at=started_at, cur_now=cur_now,
+            default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
+            led_by_aid=led_by_aid, ep_by_hid=ep_by_hid,
+        )
         out.append({
             "host_id": hid,
             "instance_id": iid,
             "session_name": c.get("session_name"),
-            "accel": str(c.get("accel") or "CPU"),
+            "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
             "reuse_count": rc_val,
@@ -1159,10 +1243,97 @@ def _pool_warm_cards_preview(
             "attempt_id": aid,
             "attempt_status": att_st,
             "kill_stage": kstage,
-            "started_at": c.get("assigned_at") or c.get("started_at") or (att["start_ts"] if att else None) or c.get("created_at"),
+            "started_at": started_at,
             "idle_since": c.get("idle_since"),
+            "idle_release_s": int(idle_release_s) if idle_release_s is not None else None,
+            **gm,
         })
     return out
+
+
+def _grab_progress_view(
+    grab: Mapping[str, Any],
+    targets: Sequence[Mapping[str, Any]],
+    now: float,
+) -> dict[str, Any]:
+    """生成 #/colab 主卡直显的脱敏自动抢卡进度摘要（池主与共享成员均可见，零内部术语与凭据）。"""
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
+    active_raw.sort(key=FG.task_sort_key)
+    history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
+    frozen = bool(grab.get("lease_frozen"))
+    rl_until = grab.get("rate_limit_until")
+    rl_val = float(rl_until) if isinstance(rl_until, (int, float)) and not isinstance(rl_until, bool) and float(rl_until) > now else None
+    tier_cool: dict[str, float] = {}
+    for tk, tv in (grab.get("tier_cool") or {}).items():
+        if isinstance(tv, (int, float)) and not isinstance(tv, bool) and float(tv) > now:
+            tier_cool[str(tk)] = float(tv)
+    nxt_chk = grab.get("next_check_at")
+    nxt_val = float(nxt_chk) if isinstance(nxt_chk, (int, float)) and not isinstance(nxt_chk, bool) else None
+    eff_targets = [
+        {"accel": str(t.get("accel") or "GPU"), "high_mem": bool(t.get("high_mem"))}
+        for t in targets
+        if isinstance(t, Mapping)
+    ]
+    tasks_out: list[dict[str, Any]] = []
+    for t in active_raw[:10]:
+        att = t.get("attempt") if isinstance(t.get("attempt"), Mapping) else None
+        sent = bool(att and att.get("submit_sent") and not att.get("refused"))
+        t_targets = [
+            {"accel": str(x.get("accel") or "GPU"), "high_mem": bool(x.get("high_mem"))}
+            for x in (t.get("targets") or [])
+            if isinstance(x, Mapping)
+        ] or eff_targets
+        mt = t.get("matched_target") if isinstance(t.get("matched_target"), Mapping) else None
+        try_n = max(
+            int(t.get("try_count") or 0),
+            int(t.get("err_count") or 0) + (1 if att else 0),
+        )
+        nretry = t.get("next_retry_at")
+        tasks_out.append({
+            "id": str(t.get("id") or ""),
+            "status": str(t.get("status") or "waiting"),
+            "job_name": t.get("job_name"),
+            "project": t.get("project"),
+            "targets": t_targets,
+            "matched_target": {
+                "accel": str(mt.get("accel") or ""),
+                "high_mem": bool(mt.get("high_mem")),
+                "tier": mt.get("tier"),
+            } if mt and mt.get("accel") else None,
+            "try_count": try_n,
+            "err_count": int(t.get("err_count") or 0),
+            "next_retry_at": float(nretry) if isinstance(nretry, (int, float)) and not isinstance(nretry, bool) else None,
+            "last_reason": t.get("last_reason"),
+            "last_err": t.get("last_err"),
+            "last_note": t.get("last_note"),
+            "updated_at": t.get("updated_at"),
+            "submit_sent": sent,
+        })
+    raw_set = grab.get("settings") if isinstance(grab.get("settings"), Mapping) else FG.DEFAULT_SETTINGS
+    last_chk = grab.get("last_check") if isinstance(grab.get("last_check"), Mapping) else None
+    is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool)
+    return {
+        "active": is_active,
+        "lease_frozen": frozen,
+        "settings": {
+            "min_min": int(raw_set.get("min_min") or FG.DEFAULT_SETTINGS["min_min"]),
+            "max_min": int(raw_set.get("max_min") or FG.DEFAULT_SETTINGS["max_min"]),
+            "default_wait_h": raw_set.get("default_wait_h", FG.DEFAULT_SETTINGS["default_wait_h"]),
+        },
+        "targets": eff_targets,
+        "next_check_at": nxt_val,
+        "rate_limit_until": rl_val,
+        "rate_limit_streak": int(grab.get("rate_limit_streak") or 0),
+        "tier_cool": tier_cool,
+        "last_check": {
+            "t": last_chk.get("t"),
+            "accel": last_chk.get("accel"),
+            "tier": last_chk.get("tier"),
+        } if last_chk else None,
+        "tasks": tasks_out,
+        "history_count": history_cnt,
+    }
 
 
 def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1657,6 +1828,14 @@ def colab_pool_series(
     }
 
 
+def _overview_eff_targets(p: Mapping[str, Any], grab: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if grab.get("targets"):
+        return normalize_colab_targets(grab.get("targets"), strict=False)
+    if p.get("gpu_order"):
+        return [{"accel": str(g), "high_mem": bool(p.get("high_mem"))} for g in (p.get("gpu_order") or [])]
+    return normalize_colab_targets(None, strict=False)
+
+
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -1664,6 +1843,11 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     pools = list_pools_for_user(who, include_ledger=True)
     now = util.now()
     ep_recs = EP._load_all_cached()
+    ep_by_hid = {
+        str(rec.get("host_id") or ""): rec
+        for rec in ep_recs
+        if isinstance(rec, Mapping) and rec.get("host_id")
+    }
     lease_map = active_pool_hosts_map(t=now)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
@@ -1681,8 +1865,17 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now)
             waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, limit=50)
-            warm_cards = _pool_warm_cards_preview(conn, pid, grab)
+            warm_cards = _pool_warm_cards_preview(
+                conn, pid, grab,
+                now=now,
+                default_timeout_min=p.get("default_timeout_min"),
+                default_max_cu=p.get("default_max_cu"),
+                idle_release_s=p.get("idle_release_s"),
+                ep_by_hid=ep_by_hid,
+            )
+            eff_targets = _overview_eff_targets(p, grab)
             grab_att = _grab_attention_view(grab)
+            grab_prog = _grab_progress_view(grab, eff_targets, now)
             member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
             # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
             live_hids: set[str] = set()
@@ -1774,6 +1967,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "adoptable_sessions": hsum.get("adoptable_sessions") or [],
                 "grab_summary": hsum["grab_summary"],
                 "grab_attention": grab_att,
+                "grab_progress": grab_prog,
                 "waiting": waiting,
                 "waiting_total": waiting_total,
                 "member_stats": member_stats,
