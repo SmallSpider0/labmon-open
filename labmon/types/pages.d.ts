@@ -12,6 +12,7 @@ declare global {
   function popToggle(k: string, id: string, extra?: object): void;
   function popClose(): void;
   function popConfirm(btn: string, open: boolean, body: string, go: string): string;
+  function popMenu(menuKey: string, id: string, triggerOpts: Record<string, any>, items: Array<Record<string, any> | null | undefined>, opts?: {subPops?: Array<Record<string, any> | null | undefined>}): string;
   function ephStopPop(h: any, where?: string, label?: string): string;
   let DKEY: string | null;
   let MORE: boolean;
@@ -43,6 +44,8 @@ declare global {
   function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function colabPoolDriveSec(pool: any, opts?: any): string;
+  function colabGrabInput(el: HTMLInputElement): void;
+  function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;
   function canReadPoolJobLog(item: any): boolean;
   function colabLotsHtml(C: any, now: number): string;

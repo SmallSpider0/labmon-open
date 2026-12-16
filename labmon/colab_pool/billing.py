@@ -486,6 +486,17 @@ def _merge_provider_metrics(
     return skip_stale_metrics
 
 
+def _pstate_balance_hwm_t(pstate: Mapping[str, Any]) -> float | None:
+    """读取 provider_state 当前权威余额高水位采样时刻（单调水位唯一口径）。"""
+    cur_hwm_bal = pstate.get("balance_hwm", pstate.get("balance"))
+    cur_hwm_t = pstate.get("balance_updated")
+    if cur_hwm_t is None and cur_hwm_bal is not None and isinstance(pstate.get("updated"), (int, float)):
+        cur_hwm_t = float(pstate["updated"])
+    if isinstance(cur_hwm_t, (int, float)) and not isinstance(cur_hwm_t, bool) and math.isfinite(float(cur_hwm_t)):
+        return float(cur_hwm_t)
+    return None
+
+
 def save_provider_state(
     owner: str,
     pstate: dict[str, Any],
@@ -514,9 +525,7 @@ def save_provider_state(
 
         # 事务内读取权威高水位余额采样基准（绝不回退，杜绝乱序样本导致 CU 重复入账）
         cur_hwm_bal = cur_ps.get("balance_hwm", cur_ps.get("balance"))
-        cur_hwm_t = cur_ps.get("balance_updated")
-        if cur_hwm_t is None and cur_hwm_bal is not None and isinstance(cur_ps.get("updated"), (int, float)):
-            cur_hwm_t = float(cur_ps["updated"])
+        cur_hwm_t = _pstate_balance_hwm_t(cur_ps)
         cur_rate = cur_ps.get("rate")
 
         merged: dict[str, Any] = dict(cur_ps)
@@ -709,6 +718,167 @@ def record_ended_instance(
         if changed:
             _write_provider_state_in_tx(conn, pid, cur_ps, updated_at=now)
             DB.colab_bump_gen(conn, kind="balance")
+
+
+def _positive_finite_float(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0:
+        return float(val)
+    return None
+
+
+def _canon_accel_key(accel: object) -> str | None:
+    s = str(accel or "").strip()
+    return _ACCEL_CANON.get(s.lower(), s.upper()) if s else None
+
+
+def _obs_rates_from_ep_map(ep_by_hid: Mapping[str, Mapping[str, Any]] | None) -> dict[str, float]:
+    """从在线临时实例映射提取按规范化加速器分桶的实测 CU/h 单价。"""
+    obs: dict[str, float] = {}
+    if not ep_by_hid:
+        return obs
+    for erec in ep_by_hid.values():
+        if not isinstance(erec, Mapping):
+            continue
+        st = erec.get("state")
+        if st is not None and str(st) != "online":
+            continue
+        ck = _canon_accel_key(erec.get("accel"))
+        rt = _positive_finite_float(erec.get("cu_rate"))
+        if ck and rt is not None:
+            obs[ck] = rt
+    return obs
+
+
+def _live_budget_rates(now: float) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+    """读取当前在线未超时临时 Agent 的完整记录与按规格汇总的实测 CU/h 单价（budgets 与 views 唯一实现）。"""
+    from .. import ephemeral as EP
+    from ..state import load_json
+
+    ep_by_hid: dict[str, dict[str, Any]] = {}
+    try:
+        for eh in EP.active_agent_hosts(t=now):
+            ehid = str(eh.get("id") or eh.get("host_id") or "").strip()
+            if not ehid:
+                continue
+            erec = load_json(EP._file(ehid), None)
+            if isinstance(erec, dict):
+                ep_by_hid[ehid] = erec
+    except Exception:  # noqa: BLE001
+        pass
+    return ep_by_hid, _obs_rates_from_ep_map(ep_by_hid)
+
+
+def _pool_observed_cu_rates_in_conn(
+    conn: sqlite3.Connection | None,
+    pid: str,
+    obs_rates_by_accel: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """汇总池内各规格的有效实测 CU/h 单价（在线同规格实测优先，缺失时回退池账本最近 20 条实测 rate_est）。"""
+    pool_obs: dict[str, float] = {}
+    if obs_rates_by_accel:
+        for k, v in obs_rates_by_accel.items():
+            ck = _canon_accel_key(k)
+            rv = _positive_finite_float(v)
+            if ck and rv is not None:
+                pool_obs[ck] = rv
+    if conn is None:
+        return pool_obs
+    for l_acc_r in conn.execute(
+        "SELECT a.meta_json, l.rate_est FROM colab_cu_ledger l "
+        "JOIN colab_attempts a ON l.attempt_id = a.attempt_id "
+        "WHERE l.pool_id = ? AND l.rate_est IS NOT NULL AND l.rate_est > 0 ORDER BY l.t1 DESC LIMIT 20",
+        (pid,),
+    ).fetchall():
+        lm = _json_loads_dict(l_acc_r[0])
+        ck = _canon_accel_key(lm.get("accel"))
+        rv = _positive_finite_float(l_acc_r[1])
+        if ck and rv is not None:
+            pool_obs.setdefault(ck, rv)
+    return pool_obs
+
+
+def _resolve_running_cu_rate(
+    *,
+    att_meta: Mapping[str, Any] | None = None,
+    ep_rec: Mapping[str, Any] | None = None,
+    instance_id: object = None,
+    card_accel: object = None,
+    pool_obs_rates: Mapping[str, float] | None = None,
+) -> tuple[float | None, str]:
+    """解析运行期/热卡唯一有效单价 CU/h（budgets 止损与 views 主卡共用）：
+    优先级：实例实时实测 -> attempt 已确认 live 单价 -> 池同规格实测（在线/账本）-> attempt 初始估价/rate_delta。"""
+    am = att_meta if isinstance(att_meta, Mapping) else {}
+    ep_r = ep_rec if isinstance(ep_rec, Mapping) else {}
+    iid_s = str(instance_id or "").strip()
+    ep_online = ep_r.get("state") is None or str(ep_r.get("state")) == "online"
+    ep_match = ep_online and (not iid_s or not ep_r.get("instance_id") or str(ep_r.get("instance_id")) == iid_s)
+    eff_acc = str(am.get("accel") or (ep_r.get("accel") if ep_match else None) or card_accel or "").strip() or None
+    eff_acc_k = _canon_accel_key(eff_acc)
+    live_ok = _positive_finite_float(ep_r.get("cu_rate")) if ep_match else None
+    stored_live = _positive_finite_float(am.get("cu_rate")) if am.get("cu_rate_source") == "live" else None
+    obs_rt = _positive_finite_float(pool_obs_rates.get(eff_acc_k)) if (pool_obs_rates and eff_acc_k) else None
+    meta_rt = _positive_finite_float(am.get("cu_rate"))
+    meta_delta = _positive_finite_float(am.get("rate_delta"))
+    return _resolve_effective_cu_rate(
+        eff_acc,
+        cu_rate=live_ok or stored_live or obs_rt or meta_rt or meta_delta,
+        rate_delta=obs_rt,
+    )
+
+
+def _eval_running_cu_budget(
+    *,
+    att_meta: Mapping[str, Any] | None = None,
+    att_hints: Mapping[str, Any] | None = None,
+    fallback_meta: Mapping[str, Any] | None = None,
+    ep_rec: Mapping[str, Any] | None = None,
+    instance_id: object = None,
+    card_accel: object = None,
+    pool_obs_rates: Mapping[str, float] | None = None,
+    start_ts: object = None,
+    now: float,
+    ledger_cu: float = 0.0,
+    default_timeout_min: int | float | None = None,
+    default_max_cu: float | None = None,
+) -> dict[str, Any]:
+    """统一计算运行中尝试的有效单价、超时/CU 上限、已运行时长与估算已用 CU（budgets.py 与 views.py 唯一实现）。"""
+    am = att_meta if isinstance(att_meta, Mapping) else {}
+    fb = fallback_meta if isinstance(fallback_meta, Mapping) else {}
+    cu_r, cu_src = _resolve_running_cu_rate(
+        att_meta=am,
+        ep_rec=ep_rec,
+        instance_id=instance_id,
+        card_accel=card_accel,
+        pool_obs_rates=pool_obs_rates,
+    )
+    eff_tm, eff_cu = _effective_job_limits(
+        att_hints, default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
+    )
+    timeout_min = _positive_finite_float(am.get("timeout_min")) or _positive_finite_float(fb.get("timeout_min")) or eff_tm
+    max_cu = _positive_finite_float(am.get("max_cu")) or _positive_finite_float(fb.get("max_cu")) or eff_cu
+    st0 = _positive_finite_float(start_ts)
+    elapsed_s: float | None = max(0.0, float(now) - st0) if st0 is not None else None
+    led_cu = max(0.0, float(ledger_cu or 0.0))
+    est_cu: float | None = None
+    if elapsed_s is not None:
+        if cu_r is not None and cu_r > 0:
+            est_cu = max(led_cu, (elapsed_s / 3600.0) * cu_r)
+        elif led_cu > 0:
+            est_cu = led_cu
+    elif led_cu > 0:
+        est_cu = led_cu
+    if am.get("budget_stopped"):
+        frozen_est = _positive_finite_float(am.get("budget_est_cu"))
+        if frozen_est is not None:
+            est_cu = max(est_cu, frozen_est) if est_cu is not None else frozen_est
+    return {
+        "cu_rate": cu_r,
+        "cu_rate_source": cu_src,
+        "timeout_min": timeout_min,
+        "max_cu": max_cu,
+        "elapsed_s": elapsed_s,
+        "est_cu": est_cu,
+    }
 
 
 def _resolve_effective_cu_rate(

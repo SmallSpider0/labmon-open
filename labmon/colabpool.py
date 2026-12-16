@@ -71,7 +71,7 @@ from .colab_pool.views import (
 )
 from .colab_pool.grab import (
     handle_grab_new_result, colab_grab_tick, handle_provider_heartbeat, handle_provider_ack, adopt_manual_session,
-    update_colab_grab_settings, control_colab_grab_task,
+    update_colab_grab_settings, control_colab_grab_task, release_warm_card, request_provider_sync,
 )
 
 __all__ = (
@@ -102,7 +102,8 @@ __all__ = (
     "materialize_provider_command", "on_ephemeral_agent_synced", "reconcile_pool_project_handover",
     "dispatch_pool_lease_start", "dispatch_pool_lease_reset", "check_cu_budgets", "handle_grab_new_result",
     "colab_grab_tick", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",
-    "update_colab_grab_settings", "control_colab_grab_task", "pool_host_summary", "get_pool_host_view",
+    "update_colab_grab_settings", "control_colab_grab_task", "release_warm_card", "request_provider_sync",
+    "pool_host_summary", "get_pool_host_view",
 )
 
 # 保留历史调用方和测试使用的内部入口。
@@ -186,6 +187,10 @@ _estimate_uncovered_tail_cu = billing._estimate_uncovered_tail_cu
 _clear_covered_provisional_in_tx = billing._clear_covered_provisional_in_tx
 _settle_cu_delta_in_tx = billing._settle_cu_delta_in_tx
 _resolve_effective_cu_rate = billing._resolve_effective_cu_rate
+_live_budget_rates = billing._live_budget_rates
+_pool_observed_cu_rates_in_conn = billing._pool_observed_cu_rates_in_conn
+_resolve_running_cu_rate = billing._resolve_running_cu_rate
+_eval_running_cu_budget = billing._eval_running_cu_budget
 _pool_defaults_in_conn = billing._pool_defaults_in_conn
 _effective_job_limits = billing._effective_job_limits
 _pool_balance_cu_in_conn = billing._pool_balance_cu_in_conn

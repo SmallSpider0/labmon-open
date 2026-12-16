@@ -1830,6 +1830,8 @@ class Handler(BaseHTTPRequestHandler):
             or COLAB_POOL_MEMBER_RM_PATH.fullmatch(path)
             or COLAB_POOL_PROVIDER_TOKEN_PATH.fullmatch(path)
             or COLAB_POOL_GRAB_PATH.fullmatch(path)
+            or COLAB_POOL_RELEASE_CARD_PATH.fullmatch(path)
+            or COLAB_POOL_SYNC_PATH.fullmatch(path)
         )
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
@@ -3900,6 +3902,27 @@ class Handler(BaseHTTPRequestHandler):
         self.board.overview.wake.set()
         return self._json(200, res)
 
+    def _api_colab_pool_release_card(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_RELEASE_CARD_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        res = CLP.release_warm_card(
+            unquote(m[1]),
+            session_name=_str_field(body, "session_name") or _str_field(body, "session") or None,
+            host_id=_str_field(body, "host_id") or None,
+            who=who,
+        )
+        self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_colab_pool_sync(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_SYNC_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        res = CLP.request_provider_sync(unquote(m[1]), who=who)
+        self.board.overview.wake.set()
+        return self._json(200, res)
+
     def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
         res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id)
         self.board.overview.wake.set()
@@ -4934,7 +4957,9 @@ COLAB_POOL_MEMBER_RM_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/
 COLAB_POOL_DRIVE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/drive")     # Colab 池 Drive 按人摘要上报（#1169/#1172）：POST
 COLAB_POOL_PROVIDER_TOKEN_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/provider/token")  # 颁发/轮换/撤销供给侧受限令牌（#1170）：POST
 COLAB_POOL_ADOPT_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/adopt")     # 手工热卡一键收编入池（#1170）：POST
-COLAB_POOL_GRAB_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/grab/(settings|pause|resume|cancel|reconcile)")  # Colab 池自动抢卡控制（#1170）：POST
+COLAB_POOL_GRAB_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/grab/(settings|pause|resume|cancel|reconcile|try_now)")  # Colab 池自动抢卡控制（#1170/#1190）：POST
+COLAB_POOL_RELEASE_CARD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/cards/release")          # Colab 池池主一键释放空闲热卡（#1190）：POST
+COLAB_POOL_SYNC_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/sync")                           # Colab 池池主一键同步余额与会话（#1190）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
 
 
@@ -5083,7 +5108,9 @@ ROUTES = [
     _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_drive"),      # Colab 池 Drive 摘要上报（#1169/#1172，仅池成员）
     _R("POST", COLAB_POOL_PROVIDER_TOKEN_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_provider_token"),  # Colab 供给侧令牌颁发/轮换/撤销（#1170，仅池主）
     _R("POST", COLAB_POOL_ADOPT_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，池主与授权成员）
-    _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170，仅池主）
+    _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170/#1190，仅池主）
+    _R("POST", COLAB_POOL_RELEASE_CARD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_release_card"),  # Colab 池一键释放空闲热卡（#1190，仅池主）
+    _R("POST", COLAB_POOL_SYNC_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_sync"),  # Colab 池一键同步余额与会话（#1190，仅池主）
     _R("GET", r"/api/colab/provider/poll", PROVIDER, handler="_get_colab_provider_poll"),                                      # Colab 供给侧出站 HTTPS 长轮询（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/heartbeat", PROVIDER, handler="_api_colab_provider_heartbeat"),                           # Colab 供给侧周期心跳与会话快照（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/ack", PROVIDER, handler="_api_colab_provider_ack"),                                       # Colab 供给侧白名单指令回执（#1170，专用 Provider 令牌）

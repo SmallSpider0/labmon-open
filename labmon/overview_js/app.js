@@ -153,6 +153,7 @@ function render(how) {
   PENDING = false;
   srvMoved();
   const r = route(), view = document.getElementById("view"), frames = document.getElementById("frames");
+  if (r.kind !== "colab" && r.drw?.k !== "colabgrab") colabGrabClockStop();
   if (r.oldAccount !== undefined && (!LIVE || ME)) {
     const L = r.oldAccount && r.oldAccount !== "+" ? directoryUsers() : null;
     if (L || !r.oldAccount || r.oldAccount === "+" || !ME?.scopes.includes("admin")) {
@@ -386,6 +387,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
   if ("cedf" in d) return colabEditInput(t);
+  if ("cgrabf" in d) return colabGrabInput(t);
   if (d.ltAct === "autoscroll" && WLT) {
     WLT.autoScroll = !!t.checked;
     if (WLT.autoScroll) { const pre = document.getElementById("logtail-pre"); if (pre) pre.scrollTop = pre.scrollHeight; }
@@ -419,6 +421,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
+  if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;

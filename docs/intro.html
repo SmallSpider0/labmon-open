@@ -490,12 +490,12 @@ html { scroll-behavior: smooth; }
     <ul>
       <li><b>双角色 AI 引导、零配置共享与先排队</b>：在侧栏「Colab」页，池主未连入本机供给端时可一键复制指令让 AI 自动装好 <code>google-colab-cli</code> 并安装常驻守护（在线后引导自动收起）；池主可邀请任意多位互信成员共用池，成员点「复制给 AI 使用此池」即可直接排队，无需 Google 账号或供给端，单张热卡经清理与显存归零核查后原地接力下一兼容任务。</li>
       <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，Google OAuth 凭据永不离开池主本机（供给侧守护 <code>labmon colab host</code> 仅在池主本机按需自动抢卡与停卡）。</li>
-      <li><b>同步余额、运行超时与 CU 预算保护、保卡停单与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；任务支持 <code>timeout_min=</code> 运行超时保护与 <code>max_cu=</code> CU 预算保护；看板确认后可「停单保卡」或「释卡」，分别对应 <code>queue kill</code> 与加 <code>--release</code> 的命令，收尾时留存尾日志快照。正常释卡等待排空与同步，异常时保留目录并告警，失联或超时则释卡止损。</li>
+      <li><b>同步余额、抢卡进度、预算保护与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；主卡直显自动抢卡进度、冷却倒计时及运行中热卡单价与 <code>timeout_min=</code> / <code>max_cu=</code> 余量，池主可一键同步余额与会话、立即试抢或释放空闲热卡，共享成员只读可见进度；停单保卡与释卡须二次确认并留存尾日志快照，正常释卡先等排空与同步确认，同步异常保留目录并告警。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步池主经 AI 引导配好本机供给端、成员零配置直接排队，由 colab host 按需自动抢卡；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板确认后停单保卡或释放实例、按本次执行查看实时日志或完结快照与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步池主经 AI 引导配好本机供给端、成员零配置直接排队，由 colab host 按需自动抢卡并在主卡直显进度与倒计时；第 2 步热卡在独立目录跑实验，自动保活、实时展示单价与运行超时及 CU 预算余量，断点同步 Drive；第 3 步看板确认后停单保卡、立即释放空闲热卡或一键同步余额会话，并支持实时尾日志、完结快照与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -506,7 +506,7 @@ html { scroll-behavior: smooth; }
         <text class="t" x="56" y="48">AI 接入与池排队</text>
         <text class="s" x="28" y="74">池主 AI 配本机供给端</text>
         <text class="s" x="28" y="96">成员免 Google 账号直投</text>
-        <text class="m" x="28" y="122">colab host 按需抢卡</text>
+        <text class="m" x="28" y="122">主卡直显抢卡进度与倒计时</text>
 
         <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
 
@@ -525,8 +525,8 @@ html { scroll-behavior: smooth; }
         <text class="t-on" x="472" y="48">3</text>
         <text class="t" x="494" y="48">看板停单须确认</text>
         <text class="s" x="466" y="74">尾日志快照与 22h 预警</text>
-        <text class="s" x="466" y="96">默认保卡停单续跑下一单</text>
-        <text class="s" x="466" y="118">加 --release 停止并释卡</text>
+        <text class="s" x="466" y="96">停单保卡 / 释放空闲热卡</text>
+        <text class="s" x="466" y="118">一键同步余额会话与调频</text>
 
         <path class="edge" d="M646,81 H674" marker-end="url(#ac1)"/>
 
@@ -1893,8 +1893,8 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
-          <text class="s" x="576" y="66">· #/colab 一级 Colab 池页</text>
-          <text class="s" x="576" y="88">· 成员趋势与全站尾日志抽屉</text>
+          <text class="s" x="576" y="66">· #/colab 主卡直显抢卡进度</text>
+          <text class="s" x="576" y="88">· 同步余额/空闲释卡/尾日志</text>
           <text class="s" x="576" y="110">· 池主 CU 订阅 FIFO 推算</text>
           <text class="s" x="576" y="132">· Drive 双层目录与趋势</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
@@ -1918,7 +1918,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
         <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
         <li>默认 180 秒收不到状态上报会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
-        <li>在侧栏「Colab」独立页查余额、多人拆账与在线实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
+        <li>在侧栏「Colab」独立页查余额、抢卡进度、单价与预算余量；池主可一键同步余额与会话、立即试抢或释放空闲热卡，也可用 <code>labmon colab sync</code> 刷新。若仍提示待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>

@@ -2412,3 +2412,47 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
             t1.join(timeout=3.0)
         self.assertEqual(res_t1, [200])
         self.assertEqual(hb_order, [False, True])
+
+    def test_1190_r1_usage_ack_preserves_sampled_at_across_pending_retry(self) -> None:
+        """#1190 R1 P1：供给端执行 usage 回执记录不可变 sampled_at，断网落盘重启后 _flush_pending_acks 重发原样携带不改写时间戳。"""
+        pid, _alice, prov_tok = _seed_pool_env(self)
+        st_path = self.tmp / "usage_retry.json"
+        clk = [T0 + 10.0]
+        sent_acks: list[dict[str, Any]] = []
+        fail_first = {"drop": True}
+
+        def fake_runner(argv: list[str], _to: float, _si: str | None) -> tuple[int, str, str]:
+            if argv[1] == "usage":
+                return 0, "Current balance: 100.00 CU\nUsage rate: 2.00 CU/hr\nActive assignments: 1\n", ""
+            return 0, "", ""
+
+        def fake_req(_b: str, _m: str, path: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+            if path == "/api/colab/provider/ack" and isinstance(bd, dict):
+                sent_acks.append(dict(bd))
+                if fail_first["drop"]:
+                    fail_first["drop"] = False
+                    return 503, {"error": "response lost"}
+            return 200, {"ok": True}
+
+        d1 = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_path,
+            runner=fake_runner, requester=fake_req, clock=lambda: clk[0], sleep=lambda _: None,
+        )
+        ack = d1.handle_command({"op_id": "sync-u-r1", "op": "usage", "payload": {}})
+        self.assertTrue(ack["ok"])
+        self.assertEqual(ack["sampled_at"], round(T0 + 10.0, 3))
+        self.assertEqual(len(d1.state.pending_ack_items()), 1)
+
+        # 时钟前进 170s 且模拟供给端重启后重发 pending_acks：必须原样保留原始 sampled_at
+        clk[0] = T0 + 180.0
+        d2 = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_path,
+            runner=fake_runner, requester=fake_req, clock=lambda: clk[0], sleep=lambda _: None,
+        )
+        flushed = d2._flush_pending_acks()
+        self.assertEqual(flushed, 1)
+        self.assertEqual(len(d2.state.pending_ack_items()), 0)
+        self.assertEqual(len(sent_acks), 2)
+        self.assertEqual(sent_acks[0]["sampled_at"], round(T0 + 10.0, 3))
+        self.assertEqual(sent_acks[1]["sampled_at"], round(T0 + 10.0, 3))
+        self.assertEqual(sent_acks[1]["op_id"], "sync-u-r1")

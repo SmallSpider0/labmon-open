@@ -679,6 +679,7 @@ class ColabHostDaemon:
         self.reconciled = False
         self._last_usage_sync = 0.0
         self._pending_usage: dict[str, Any] | None = None
+        self._pending_usage_at: float | None = None
         self._pending_usage_gen = 0
         self._pending_drive_summary: dict[str, Any] | None = None
         self._pending_drive_gen = 0
@@ -739,6 +740,7 @@ class ColabHostDaemon:
         due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
         if due:
             usage, _err, _kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            usage_sampled_at = round(float(self.clock()), 3) if usage else None
             drive_sum: dict[str, Any] | None = None
             if self.drive_remote and self.pool_root:
                 try:
@@ -756,25 +758,29 @@ class ColabHostDaemon:
             with self._stats_lock:
                 if usage:
                     self._pending_usage = dict(usage)
+                    self._pending_usage_at = usage_sampled_at
                     self._pending_usage_gen += 1
                 if drive_sum:
                     self._pending_drive_summary = dict(drive_sum)
                     self._pending_drive_gen += 1
         return self._read_cached_usage_and_drive()
 
-    def _read_cached_usage_and_drive_with_gen(self) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None, int]:
-        """亚毫秒读取内存统计缓存及对应单调版本号，供心跳 CAS 清理防误删新采样（Codex R3-P2）。"""
+    def _read_cached_usage_and_drive_with_gen(
+        self,
+    ) -> tuple[dict[str, Any] | None, int, float | None, dict[str, Any] | None, int]:
+        """亚毫秒读取内存统计缓存、采样时间及对应单调版本号，供心跳 CAS 清理防误删新采样（Codex R3-P2）。"""
         with self._stats_lock:
             return (
                 dict(self._pending_usage) if self._pending_usage else None,
                 self._pending_usage_gen,
+                self._pending_usage_at,
                 dict(self._pending_drive_summary) if self._pending_drive_summary else None,
                 self._pending_drive_gen,
             )
 
     def _read_cached_usage_and_drive(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """亚毫秒读取内存统计缓存，供常规心跳无阻塞捎带（P1-N04）。"""
-        u, _ug, d, _dg = self._read_cached_usage_and_drive_with_gen()
+        u, _ug, _uat, d, _dg = self._read_cached_usage_and_drive_with_gen()
         return u, d
 
     def _collect_usage_and_drive(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -877,7 +883,7 @@ class ColabHostDaemon:
                     eff_sseq = auto_sseq if eff_sseq is None else eff_sseq
                     eff_obs = auto_obs if eff_obs is None else eff_obs
                 sessions = self._enrich_sessions(sessions)
-            usage, sent_u_gen, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
+            usage, sent_u_gen, usage_sampled_at, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
             body: dict[str, Any] = {
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
@@ -898,6 +904,8 @@ class ColabHostDaemon:
                 body["sessions_error"] = str(eff_err)[:240]
             if usage:
                 body["usage"] = usage
+                if usage_sampled_at is not None:
+                    body["usage_sampled_at"] = usage_sampled_at
             if drive_sum:
                 body["drive_summary"] = drive_sum
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
@@ -909,6 +917,7 @@ class ColabHostDaemon:
                     if usage and u_ok:
                         if self._pending_usage_gen == sent_u_gen:
                             self._pending_usage = None
+                            self._pending_usage_at = None
                         self._last_usage_sync = self.clock()
                     elif include_usage and not usage and not resp.get("duplicate_sample") and not resp.get("stale_sample"):
                         self._last_usage_sync = self.clock()
@@ -1348,8 +1357,15 @@ class ColabHostDaemon:
             }
         elif op == "usage":
             usage, err, kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
-            ack = {"op_id": op_id, "op": "usage", "ok": err is None, "usage": usage,
-                   **({"error": err, "error_kind": kind} if err else {})}
+            sampled_at = round(float(self.clock()), 3)
+            ack = {
+                "op_id": op_id,
+                "op": "usage",
+                "ok": err is None,
+                "usage": usage,
+                "sampled_at": sampled_at,
+                **({"error": err, "error_kind": kind} if err else {}),
+            }
         elif op == "new":
             ack = self._exec_new(op_id, payload, gen_int)
         elif op == "launch_worker":
