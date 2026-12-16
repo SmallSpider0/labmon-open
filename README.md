@@ -149,7 +149,7 @@ labmon/labmon_ephemeral.py  Colab / 临时实例最薄 HTTPS Push 客户端（�
 labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/轮换、心跳与长轮询动作分发、安装命令生成）
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
 labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
-labmon/colabpool.py     统一 Colab 池（colab:<owner>）模型、SQLite v5 原生队列、任意多成员权限、Drive 按人摘要与 CU 守恒拆账
+labmon/colabpool.py     统一 Colab 池（colab:<owner>）模型、SQLite v5 原生队列、自动抢卡状态机、热卡收编、任意多成员权限、Drive 按人摘要与 CU 守恒拆账
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
@@ -165,6 +165,7 @@ labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业�
 labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、只读退避、错误分类与系统代理
 labmon/colab_drive.py   本机 Google Drive 短寿命 OAuth 刷新、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
 labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
+labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、本地幂等重启对账、两阶段停卡、低频保活与 launchd/systemd 托管
 labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：用 colab upload 传一次性环境文件，经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）

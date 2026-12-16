@@ -1074,6 +1074,10 @@ class Fleet:
                         log("组内服务器：" + m)
                 except Exception as e:  # noqa: BLE001 — 删不成只记下，探测照常，下一轮再删
                     log(f"组内服务器：已关机的这轮没删成登记（下一轮再试）：{e!r}")
+                try:
+                    CLP.colab_grab_tick()
+                except Exception as e:  # noqa: BLE001 — Colab 池抢卡节拍异常不阻断组内探测
+                    log(f"Colab 池自动抢卡节拍异常：{e!r}")
             msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
         F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:
@@ -1513,7 +1517,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(x.code, {"error": x.msg})
 
     # ---------- 鉴权（#160） ----------
-    def _allow(self, path: str) -> U.Ident | AG.AgentIdent | None | Literal[False]:
+    def _allow(self, path: str) -> U.Ident | AG.AgentIdent | AG.ProviderIdent | None | Literal[False]:
         """按路由表 ROUTES 鉴权：返回 Ident（登录了、有权限）、None（不要登录的路由）或 False（已回了错，请求不进路由）。
         只在内网入口的路由在公网入口上回 404（视同没注册）；没登录的页面 302 到登录页，别的回 401；没权限 403。"""
         m = "GET" if self.command == "HEAD" else self.command
@@ -1543,6 +1547,23 @@ class Handler(BaseHTTPRequestHandler):
                     return False
             try:
                 return AG.auth(self.headers, sync_only=path == "/api/agent/sync")
+            except U.Denied as x:
+                self._json(x.code, {"error": x.msg})
+                return False
+        if r.scope == PROVIDER:
+            if self._standby(path):
+                return False
+            if path in ("/api/colab/provider/heartbeat", "/api/colab/provider/ack") and self.command == "POST":
+                limit = AG.PROVIDER_HEARTBEAT_MAX_BYTES if path.endswith("/heartbeat") else AG.PROVIDER_ACK_MAX_BYTES
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    size = -1
+                if size < 0 or size > limit:
+                    self._json(400 if size < 0 else 413, {"error": f"Colab 供给侧请求体长度无效或超过 {limit // 1024} KiB 上限"})
+                    return False
+            try:
+                return AG.auth_provider(self.headers)
             except U.Denied as x:
                 self._json(x.code, {"error": x.msg})
                 return False
@@ -1773,7 +1794,13 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _own_colab_pool(self, r: Route, path: str, who: U.Ident) -> bool:
-        m = COLAB_POOL_LEDGER_PATH.fullmatch(path) or COLAB_POOL_DRIVE_PATH.fullmatch(path) or COLAB_POOL_PATH.fullmatch(path)
+        m = (
+            COLAB_POOL_LEDGER_PATH.fullmatch(path)
+            or COLAB_POOL_HOST_PATH.fullmatch(path)
+            or COLAB_POOL_ADOPT_PATH.fullmatch(path)
+            or COLAB_POOL_DRIVE_PATH.fullmatch(path)
+            or COLAB_POOL_PATH.fullmatch(path)
+        )
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
         try:
@@ -1787,6 +1814,8 @@ class Handler(BaseHTTPRequestHandler):
             COLAB_POOL_CONFIG_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_ADD_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_RM_PATH.fullmatch(path)
+            or COLAB_POOL_PROVIDER_TOKEN_PATH.fullmatch(path)
+            or COLAB_POOL_GRAB_PATH.fullmatch(path)
         )
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
@@ -2457,6 +2486,54 @@ class Handler(BaseHTTPRequestHandler):
         except CLP.ColabPoolError as x:
             return self._json(x.code, {"error": x.msg})
         return self._json(200, data)
+
+    def _get_colab_pool_host(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_HOST_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        try:
+            data = CLP.get_pool_host_view(unquote(m[1]), who=who)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, data)
+
+    def _get_colab_provider_poll(self, who: AG.ProviderIdent, path: str) -> None:
+        if self.board.shutdown_ev.is_set():
+            return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
+        except ValueError:
+            timeout = float(AG.POLL_MAX_S)
+        prov_boot = str(qs.get("boot_id") or "").strip()[:40] or None
+        try:
+            prov_sseq = int(qs["sample_seq"]) if qs.get("sample_seq") else None
+        except ValueError:
+            prov_sseq = None
+        try:
+            prov_obs = float(qs["observed_at"]) if qs.get("observed_at") else None
+        except ValueError:
+            prov_obs = None
+        try:
+            out = AG.provider_poll(
+                who.pool_id,
+                timeout=timeout,
+                stop_ev=self.board.shutdown_ev,
+                provider_boot_id=prov_boot,
+                provider_sample_seq=prov_sseq,
+                provider_observed_at=prov_obs,
+            )
+        except U.Denied as x:
+            return self._json(x.code, {"error": x.msg})
+        except ConfigError as x:
+            return self._json(409, {"error": str(x), "standby": True})
+        if out.get("shutting_down") or self.board.shutdown_ev.is_set():
+            return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
+        return self._json(200, out)
 
     def _get_ephemeral_usage(self, who: U.Ident, path: str) -> None:
         qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -3316,7 +3393,7 @@ class Handler(BaseHTTPRequestHandler):
         log(f"外部主机：{who.name} 删除了 {hid}")
         return self._json(200, out)
 
-    def _api(self, act: str, who: U.Ident | AG.AgentIdent | None) -> None:
+    def _api(self, act: str, who: U.Ident | AG.AgentIdent | AG.ProviderIdent | None) -> None:
         """POST /api/* 单源表驱动分派（#160、#897 7b）：权限与目标方法均由 ROUTES 声明，复用 _allow 阶段命中的 _matched_route。
         口令、设置码、令牌原文只在请求体与这一次回话里，不进日志。"""
         body = self._body()
@@ -3700,6 +3777,61 @@ class Handler(BaseHTTPRequestHandler):
         saved = CLP.save_drive_summary(unquote(m[1]), summary, who=who)
         self.board.overview.wake.set()
         return self._json(200, {"ok": True, "drive_summary": saved})
+
+    def _api_colab_pool_provider_token(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_PROVIDER_TOKEN_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        pid = CLP.need_pool_owner(unquote(m[1]), who)
+        action = str(body.get("action") or "issue").strip().lower()
+        if action == "revoke":
+            revoked = AG.revoke_provider_token(pid, by=who.name)
+            self.board.overview.wake.set()
+            return self._json(200, {"ok": True, "pool_id": pid, "revoked": revoked})
+        if action not in ("issue", "rotate"):
+            return self._json(400, {"error": f"不支持的令牌动作：{action!r}"})
+        CLP.ensure_pool(CLP.colab_pool_owner(pid) or who.name)
+        raw, summary = AG.issue_provider_token(
+            pid, who.name, label=_str_field(body, "label"), rotate=(action == "rotate" or bool(body.get("rotate"))),
+        )
+        self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "pool_id": pid, "token": raw, "info": summary})
+
+    def _api_colab_pool_adopt(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_ADOPT_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        sname = _str_field(body, "session_name") or _str_field(body, "session")
+        res = CLP.adopt_manual_session(
+            unquote(m[1]), sname, who=who,
+            host_id=_str_field(body, "host_id") or None,
+            instance_id=_str_field(body, "instance_id") or None,
+        )
+        self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_colab_pool_grab(self, act: str, body: dict, who: U.Ident) -> None:
+        m = COLAB_POOL_GRAB_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        pid, sub = unquote(m[1]), m[2]
+        if sub == "settings":
+            res = CLP.update_colab_grab_settings(pid, body, who=who)
+        else:
+            tid = _str_field(body, "id") or _str_field(body, "task_id")
+            res = CLP.control_colab_grab_task(pid, sub, tid, who=who, reason=_str_field(body, "reason") or None)
+        self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
+        res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id)
+        self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_colab_provider_ack(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
+        res = CLP.handle_provider_ack(who.pool_id, body, provider_id=who.provider_id)
+        self.board.overview.wake.set()
+        return self._json(200, res)
 
     def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident) -> None:
         owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
@@ -4711,10 +4843,14 @@ EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
 COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 # 统一 Colab 池详情（#1169）：GET
 COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
+COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
 COLAB_POOL_CONFIG_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/config")   # Colab 池配置更新（#1169）：POST
 COLAB_POOL_MEMBER_ADD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/add")      # Colab 池加成员（#1169）：POST
 COLAB_POOL_MEMBER_RM_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/remove")    # Colab 池删成员（#1169）：POST
 COLAB_POOL_DRIVE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/drive")     # Colab 池 Drive 按人摘要上报（#1169/#1172）：POST
+COLAB_POOL_PROVIDER_TOKEN_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/provider/token")  # 颁发/轮换/撤销供给侧受限令牌（#1170）：POST
+COLAB_POOL_ADOPT_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/adopt")     # 手工热卡一键收编入池（#1170）：POST
+COLAB_POOL_GRAB_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/grab/(settings|pause|resume|cancel|reconcile)")  # Colab 池自动抢卡控制（#1170）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
 
 
@@ -4796,6 +4932,7 @@ class Route(NamedTuple):
 
 OPEN = ""
 AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.auth，绑定单台 host_id，与用户会话/令牌彻底隔离
+PROVIDER = "__colab_provider__"  # Colab 池供给侧本机守护专用鉴权（#1170）：走 agent.auth_provider，绑定单个 pool_id，与用户及主机 Agent 彻底隔离
 # own（#167、#897 7c，Handler._own）：对象鉴权单源分派表（键即 Route.own 的合法值，值即 Handler._own_* 方法名）。
 # path 地址里的项目归本人名下；new 同 path，还没登记的也放（第一次推就登记）；body 请求体的 project；
 # worker、override、init、wait、reg 见对应 _own_*；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；
@@ -4853,11 +4990,18 @@ ROUTES = [
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
+    _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
     _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（#1169，仅池主）
     _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
     _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
     _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_drive"),      # Colab 池 Drive 摘要上报（#1169/#1172，仅池成员）
+    _R("POST", COLAB_POOL_PROVIDER_TOKEN_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_provider_token"),  # Colab 供给侧令牌颁发/轮换/撤销（#1170，仅池主）
+    _R("POST", COLAB_POOL_ADOPT_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，池主与授权成员）
+    _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170，仅池主）
+    _R("GET", r"/api/colab/provider/poll", PROVIDER, handler="_get_colab_provider_poll"),                                      # Colab 供给侧出站 HTTPS 长轮询（#1170，专用 Provider 令牌）
+    _R("POST", r"/api/colab/provider/heartbeat", PROVIDER, handler="_api_colab_provider_heartbeat"),                           # Colab 供给侧周期心跳与会话快照（#1170，专用 Provider 令牌）
+    _R("POST", r"/api/colab/provider/ack", PROVIDER, handler="_api_colab_provider_ack"),                                       # Colab 供给侧白名单指令回执（#1170，专用 Provider 令牌）
     _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口

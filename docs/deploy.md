@@ -341,3 +341,29 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
 4. **更新与卸载**：
    - 再次运行 `install-worker-task.ps1` 即幂等更新包装脚本与计划任务；
    - 卸载运行 `tools\win\uninstall-worker-task.ps1 -HostId <主机id> [-Mode UserLogon|MachineBoot]`，会先触发 worker 优雅退出（保留在跑任务）、注销计划任务并可选清理包装脚本，**绝不删除用户实验数据目录与历史状态**。
+
+## Colab 池供给侧本机常驻守护（`labmon colab host`）
+
+为保持 Google OAuth 凭据（`colab login` 与本机 Google Drive OAuth）绝不离开池主本机，Colab 池采用**池主本机常驻守护 + 出站 HTTPS 长轮询**模式（无需暴露公网端口，支持内网/公网多看板入口自动切主）：
+
+1. **颁发并保存受限供给侧令牌（仅池主，权限 `0600`）**：
+   ```bash
+   labmon colab host token --pool colab:<你的账号> --save
+   ```
+   - 看板服务端仅存令牌的 SHA-256 哈希（`lmcp_` 前缀），与用户会话及主机 Agent 令牌彻底隔离；随时可用 `--rotate` 轮换或 `--revoke` 撤销。
+2. **安装为本机常驻服务**：
+   ```bash
+   labmon colab host install --pool colab:<你的账号> \
+     [--url https://内网看板 --url https://公网看板] \
+     [--drive-remote gdrive --pool-root labmon_pool]
+   ```
+   - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，自动通过 `/usr/bin/caffeinate -s` 防系统休眠；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
+   - **Linux / WSL**：写入 `~/.config/systemd/user/labmon-colab-host-<slug>.service`（开机自启需开启 `loginctl enable-linger`）；日志在 `<状态根>/colab-host-<slug>.log`。
+   - 明文令牌仅经 `0600` 权限 `--token-file` 读取，不进入 plist / systemd 单元命令行参数。
+3. **查看状态、前台调试与卸载**：
+   ```bash
+   labmon colab host status --pool colab:<你的账号>
+   labmon colab host run --pool colab:<你的账号> --once
+   labmon colab host uninstall --pool colab:<你的账号>
+   ```
+   - 守护重启后先只读核对 `colab sessions` 收敛在途 `op_id` 再接新单，定期同步 `colab usage` 与可选池 Drive 空间摘要，执行低频 kernel 保活与两阶段 `colab stop` 确权释放，且绝不触碰非托管且未收编的个人手工会话。

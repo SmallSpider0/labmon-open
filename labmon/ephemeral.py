@@ -1049,7 +1049,7 @@ def _agent_registration_ids(body: dict, who_role: str) -> tuple[str, str, str]:
 
 
 def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str,
-                                     t: float, AG: _AgentAPI) -> tuple[dict | None, bool]:
+                                     t: float, AG: _AgentAPI, *, colab_pool_val: str | None = None) -> tuple[dict | None, bool]:
     """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
@@ -1072,7 +1072,13 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
             if U.owner_of(old["project"]) != who:
                 raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
         if old.get("state") == "online":
-            raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
+            same_pool_idle = bool(
+                colab_pool_val
+                and old.get("colab_pool") == colab_pool_val
+                and not any(isinstance(j, dict) and j.get("status") == "running" for j in (old.get("jobs") or []))
+            )
+            if not same_pool_idle:
+                raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名注册")
         old = None
 
     active_same = [r for r in recs if r.get("project") == pid and r.get("state") == "online" and r["host_id"].lower() != hid.lower()]
@@ -1172,9 +1178,10 @@ def register_agent(
         except CLP.ColabPoolError as e:
             raise EphemeralError(e.code, e.msg) from e
     materialized_job = body.get("materialized_job")
+    expected_launch_op_id = _clean_text(body.get("expected_launch_op_id"), "expected_launch_op_id", 80)
 
     with _locked():
-        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
+        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG, colab_pool_val=colab_pool_val)
 
         # same_inst 成立时，旧记录必定存在且实例编号一致。
         first_seen = cast(dict, old).get("first_seen", round(t, 3)) if same_inst else round(t, 3)
@@ -1189,6 +1196,15 @@ def register_agent(
             materialized_job=materialized_job,
         )
 
+        # 铁律 2（P0-Q04/P1-R02）：仅同实例且同项目/同池/同物化任务/同启动凭证 expected_launch_op_id 才保留旧 synced_once 与 jobs
+        same_binding = (
+            same_inst
+            and isinstance(old, dict)
+            and str(old.get("project") or "") == pid
+            and (old.get("colab_pool") or None) == bind.get("colab_pool")
+            and (old.get("materialized_job") or None) == bind.get("materialized_job")
+            and (old.get("expected_launch_op_id") or None) == expected_launch_op_id
+        )
         rec = {
             "host_id": hid,
             "project": pid,
@@ -1202,7 +1218,8 @@ def register_agent(
             "python": py_bin,
             "ttl_s": ttl_s,
             "state": "online",
-            "synced_once": bool(cast(dict, old).get("synced_once")) if same_inst else False,
+            "synced_once": bool(cast(dict, old).get("synced_once")) if same_binding else False,
+            "expected_launch_op_id": expected_launch_op_id,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
@@ -1228,7 +1245,7 @@ def register_agent(
             "mem": mem,
             "storage": storage,
             "artifact_dir": artifact_dir,
-            "jobs": list(cast(dict, old).get("jobs") or []) if same_inst else [],
+            "jobs": list(cast(dict, old).get("jobs") or []) if same_binding else [],
             "pushed_by": who,
             **bind,
         }
@@ -1312,6 +1329,12 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 continue
             rname = str(rj["name"])
             r_gpus = [uuid_to_idx[u] for u in (rj.get("gpus") or []) if u in uuid_to_idx]
+            raw_tail = rj.get("tail")
+            tail_lines = [str(x) for x in raw_tail if x is not None] if isinstance(raw_tail, list) else []
+            raw_log_tail = "\n".join(tail_lines) if tail_lines else (str(rj["log_tail"]) if isinstance(rj.get("log_tail"), str) and rj["log_tail"] else None)
+            if raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
+                raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
+            raw_last = (tail_lines[-1] if tail_lines else None) or (str(rj["last_line"]) if isinstance(rj.get("last_line"), str) and rj["last_line"] else None)
             run_map[rname] = {
                 "id": rname,
                 **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
@@ -1322,8 +1345,9 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 "rc": None,
                 "est_min": rj.get("est_min"),
                 "progress": None,
-                "last_line": (rj.get("tail") or [None])[-1] if isinstance(rj.get("tail"), list) and rj.get("tail") else None,
-                "log_mtime": None,
+                "last_line": raw_last,
+                **({"log_tail": raw_log_tail} if raw_log_tail else {}),
+                "log_mtime": round(t, 3) if (raw_last or raw_log_tail) else None,
                 "artifact_dir": art_def,
                 "util_mean": None,
                 "vram_peak": None,
@@ -1345,6 +1369,13 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             done_map[(str(j["id"]), DB.row_attempt_id(j) or round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
         else:
             other_jobs.append(j)
+    prev_logs_by_id: dict[str, tuple[str | None, str | None]] = {}
+    for pj in list(rec.get("jobs") or []) + list(jobs or []):
+        if isinstance(pj, dict) and pj.get("id"):
+            lt = pj.get("log_tail") if isinstance(pj.get("log_tail"), str) and pj["log_tail"] else None
+            ll = pj.get("last_line") if isinstance(pj.get("last_line"), str) and pj["last_line"] else None
+            if lt or ll:
+                prev_logs_by_id[str(pj["id"])] = (lt, ll)
     for row in usage:
         if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
             continue
@@ -1379,6 +1410,14 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 continue
             if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
                 continue
+        prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
+        row_tail = row.get("tail")
+        row_lt = ("\n".join(str(x) for x in row_tail if x is not None) if isinstance(row_tail, list) and row_tail else None) or (
+            str(row["log_tail"]) if isinstance(row.get("log_tail"), str) and row["log_tail"] else None
+        ) or prev_lt
+        row_ll = (str(row["last_line"]) if isinstance(row.get("last_line"), str) and row["last_line"] else None) or (
+            str(row_tail[-1]) if isinstance(row_tail, list) and row_tail else None
+        ) or prev_ll
         done_map[dkey] = {
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
@@ -1390,6 +1429,8 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             "root": row.get("root"),
             "queue": row.get("queue"),
             "artifact_dir": row.get("artifact_dir") or art_def,
+            **({"log_tail": row_lt} if row_lt else {}),
+            **({"last_line": row_ll} if row_ll else {}),
             "util_mean": row.get("gpu_util"),
             "vram_peak": row.get("vram_peak"),
             "ram_peak": row.get("ram_peak"),
@@ -1768,6 +1809,7 @@ def sync_agent_state(
             if (closing and _is_release_confirmed(rec))
             else None
         )
+        pool_sync_rec = dict(rec) if rec.get("colab_pool") else None
         res = {
             "project": pid,
             "want_stop": want_stop,
@@ -1776,10 +1818,45 @@ def sync_agent_state(
             "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
+    if pool_sync_rec is not None:
+        from . import colabpool as CLP
+        CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
     if stop_confirm is not None:
         from . import colabpool as CLP
         CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
     return res
+
+
+def sync_pool_attempt_binding(
+    hid: str,
+    instance_id: str | None,
+    *,
+    job_id: int | None,
+    attempt_id: str | None,
+    materialized_job: str | None = None,
+) -> bool:
+    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id 与 attempt_id 同步回填到 ephemeral/<hid>.json（P2-N03）。"""
+    if not hid or not HOST_ID_RE.fullmatch(hid):
+        return False
+    with _locked():
+        rec = load_json(_file(hid), None)
+        if not isinstance(rec, dict) or not _is_agent_rec(rec):
+            return False
+        if instance_id and rec.get("instance_id") != instance_id:
+            return False
+        changed = False
+        if job_id is not None and rec.get("pool_job_id") != job_id:
+            rec["pool_job_id"] = int(job_id)
+            changed = True
+        if attempt_id and rec.get("attempt_id") != attempt_id:
+            rec["attempt_id"] = str(attempt_id)
+            changed = True
+        if materialized_job and rec.get("materialized_job") != materialized_job:
+            rec["materialized_job"] = str(materialized_job)
+            changed = True
+        if changed:
+            save_json(_file(hid), rec)
+        return changed
 
 
 def _revoke_closed_unlocked(hid: str, instance_id: str | None, token_hash: str | None = None) -> None:
@@ -1803,16 +1880,32 @@ def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> 
     _log_agent_sync(hid, rec["project"], rec, timing, t)
 
 
-def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool = False, t: float | None = None) -> bool:
+def confirm_managed_release(
+    hid: str,
+    instance_id: str,
+    *,
+    force_undrained: bool = False,
+    strict_read: bool = False,
+    t: float | None = None,
+) -> bool:
     """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。
-    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。"""
+    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。
+    传 strict_read=True 时文件存在但读取/解析失败必须原样抛错（严禁被 load_json 吞成 False 误清补偿队列，P1-Q07）。"""
     from .util import now
     LS.need("确认托管临时机释卡")
     if not instance_id or not HOST_ID_RE.fullmatch(hid):
         return False
     t = now() if t is None else t
     with _locked():
-        rec = load_json(_file(hid), None)
+        fp = _file(hid)
+        if strict_read:
+            if not fp.exists():
+                return False
+            rec = json.loads(fp.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                raise ValueError(f"临时实例状态文件格式损坏：{fp.name}")
+        else:
+            rec = load_json(fp, None)
         if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id or not rec.get("managed_release") or rec.get("state") != "releasing":
             return False
         drained = bool(rec.get("drained"))
@@ -1821,7 +1914,7 @@ def confirm_managed_release(hid: str, instance_id: str, *, force_undrained: bool
         reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
         _confirm_release_unlocked(hid, rec, reason=reason, t=t)
     from . import colabpool as CLP
-    CLP.confirm_instance_stopped(hid, instance_id, t=t)
+    CLP.confirm_instance_stopped(hid, instance_id, strict_read=strict_read, t=t)
     return True
 
 

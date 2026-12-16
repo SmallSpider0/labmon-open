@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 from . import caps as CP
 from . import lease as LS
 from . import users as U
+from . import util
 from .config import (
     STANDALONE_DATA_ROOT, STALE_S, active_hosts,
 )
@@ -233,10 +234,18 @@ def issue_ephemeral_token(
         "expires_at": exp,
     }
     with _edit_tokens() as d:
-        keep = {
-            k: v for k, v in d["tokens"].items()
-            if not (isinstance(v, dict) and v.get("host_id") == hid)
-        }
+        keep = {}
+        for k, v in d["tokens"].items():
+            if not (isinstance(v, dict) and v.get("host_id") == hid):
+                keep[k] = v
+                continue
+            # 点 7（P1-V04）：同一 (host_id, instance_id) 重投签发短寿命令牌时，保留全部既有未过期同实例有效令牌绝不淘汰首枚令牌；实例释放/换新 instance_id 时统一吊销
+            if (
+                v.get("kind") == "ephemeral"
+                and str(v.get("instance_id") or "") == str(instance_id)
+                and float(v.get("expires_at") or 0) > t
+            ):
+                keep[k] = v
         keep[hkey] = rec
         d["tokens"] = keep
     return raw, _tok_summary(hkey, rec)
@@ -1833,3 +1842,913 @@ def ping_host(h: dict) -> dict:
         return {"ok": False, "id": hid, "error": res.get("error") or "Agent 探活失败",
                 "hint": "检查目标机上 labmon_agent.py 日志与工作目录权限"}
     return {"ok": True, "id": hid, "info": res["data"]}
+
+
+# ==============================================================================
+# Colab 池供给侧 Provider 独立身份、受限令牌与出站 HTTPS 长轮询通道（#1170）
+# ==============================================================================
+
+PROVIDER_TOKEN_PREFIX = "lmcp_"
+PROVIDER_STALE_S = 120
+PROVIDER_HEARTBEAT_MAX_BYTES = 256 * 1024
+PROVIDER_ACK_MAX_BYTES = 256 * 1024
+PROVIDER_POOL_ID_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# 供给侧硬编码操作白名单：绝不开放任意命令或 shell 执行
+PROVIDER_ALLOWED_OPS = frozenset({
+    "ping",
+    "sessions",
+    "usage",
+    "new",
+    "launch_worker",
+    "keepalive",
+    "drive_sync",
+    "stop",
+    "adopt_check",
+})
+
+
+@dataclass
+class ProviderIdent:
+    """已通过鉴权的 Colab 池供给侧 Provider 身份（与用户及普通主机 Agent 彻底隔离）。"""
+    pool_id: str
+    owner: str
+    provider_id: str
+    token_hash: str
+    created_by: str
+
+
+def _norm_provider_pool_id(pool_id: str) -> tuple[str, str]:
+    pid = str(pool_id or "").strip().lower()
+    if not PROVIDER_POOL_ID_RE.fullmatch(pid):
+        raise U.Denied(400, f"Colab 池标识格式不合法：{pool_id!r}")
+    return pid, pid[len("colab:"):]
+
+
+def _provider_tok_summary(hkey: str, rec: dict) -> dict:
+    return {
+        "id": hkey[:12],
+        "pool_id": rec.get("pool_id"),
+        "owner": rec.get("owner"),
+        "provider_id": rec.get("provider_id"),
+        "prefix": rec.get("prefix"),
+        "label": rec.get("label") or "",
+        "created_by": rec.get("created_by"),
+        "t": rec.get("t"),
+        "seen": rec.get("seen"),
+        "version": rec.get("version"),
+        "os": rec.get("os"),
+    }
+
+
+def issue_provider_token(
+    pool_id: str,
+    by: str,
+    *,
+    label: str = "",
+    rotate: bool = False,
+    t: float | None = None,
+) -> tuple[str, dict]:
+    """为单个 Colab 池颁发或轮换供给侧 Provider 受限令牌（仅存 SHA-256 哈希，明文只返回一次）。"""
+    LS.need("颁发 Colab 供给侧令牌")
+    now = util.now() if t is None else float(t)
+    pid, owner = _norm_provider_pool_id(pool_id)
+    raw = PROVIDER_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    hkey = _h(raw)
+    prov_id = f"prov-{secrets.token_hex(4)}"
+    rec = {
+        "kind": "colab_provider",
+        "pool_id": pid,
+        "owner": owner,
+        "provider_id": prov_id,
+        "prefix": raw[:13],
+        "label": str(label or "").strip()[:60],
+        "created_by": str(by or owner),
+        "t": round(now),
+        "seen": None,
+        "version": None,
+        "os": None,
+    }
+    with _edit_tokens() as d:
+        old_n = 0
+        keep: dict[str, Any] = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+                old_n += 1
+            else:
+                keep[k] = v
+        keep[hkey] = rec
+        d["tokens"] = keep
+    verb = "轮换" if (rotate or old_n) else "颁发"
+    log_events([{"kind": "account", "host": pid, "who": str(by or owner),
+                 "msg": f"{by or owner} 为 Colab 池 {pid} {verb}了供给侧令牌（{rec['prefix']}…）"}], now)
+    return raw, _provider_tok_summary(hkey, rec)
+
+
+def provider_token_info(pool_id: str) -> dict | None:
+    """读取 Colab 池当前有效供给侧令牌的脱敏摘要（绝不含明文）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    d = _read_tokens()
+    for k, v in d["tokens"].items():
+        if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+            return _provider_tok_summary(k, v)
+    return None
+
+
+def revoke_provider_token(pool_id: str, by: str = "", *, token_hash: str | None = None, t: float | None = None) -> bool:
+    """吊销 Colab 池供给侧令牌并立即关闭当前长轮询通道。"""
+    LS.need("撤销 Colab 供给侧令牌")
+    now = util.now() if t is None else float(t)
+    pid, _ = _norm_provider_pool_id(pool_id)
+    removed = False
+    with _edit_tokens() as d:
+        keep: dict[str, Any] = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("kind") == "colab_provider" and v.get("pool_id") == pid:
+                if token_hash is not None and k != token_hash:
+                    keep[k] = v
+                    continue
+                removed = True
+            else:
+                keep[k] = v
+        if removed:
+            d["tokens"] = keep
+    if removed:
+        clear_provider(pid)
+        if by:
+            log_events([{"kind": "account", "host": pid, "who": by,
+                         "msg": f"{by} 吊销了 Colab 池 {pid} 的供给侧令牌"}], now)
+    return removed
+
+
+def auth_provider(headers: Message | Mapping[str, str], *, t: float | None = None) -> ProviderIdent:
+    """校验供给侧 Provider 请求的 Authorization: Bearer lmcp_... 令牌并绑定唯一 Colab 池。"""
+    now = util.now() if t is None else float(t)
+    raw_auth = (headers.get("Authorization") or "").strip()
+    kind, _, raw = raw_auth.partition(" ")
+    if kind.lower() != "bearer" or not raw.strip():
+        raise U.Denied(401, "缺少 Colab 供给侧令牌（Authorization: Bearer <lmcp_令牌>）")
+    tok = raw.strip()
+    if not tok.startswith(PROVIDER_TOKEN_PREFIX):
+        raise U.Denied(401, "Colab 供给侧通道仅接受专用 Provider 令牌（lmcp_ 前缀）")
+    hkey = _h(tok)
+    rec = _read_tokens()["tokens"].get(hkey)
+    if not isinstance(rec, dict) or rec.get("kind") != "colab_provider" or not rec.get("pool_id"):
+        raise U.Denied(401, "Colab 供给侧令牌无效或已吊销")
+    pid = str(rec["pool_id"])
+    owner = str(rec.get("owner") or pid[len("colab:"):])
+    if now - (rec.get("seen") or 0) >= TOUCH_S:
+        with _edit_tokens() as d:
+            cur = d["tokens"].get(hkey)
+            if cur is not None and now - (cur.get("seen") or 0) >= TOUCH_S:
+                cur["seen"] = round(now)
+    return ProviderIdent(
+        pool_id=pid,
+        owner=owner,
+        provider_id=str(rec.get("provider_id") or hkey[:12]),
+        token_hash=hkey,
+        created_by=str(rec.get("created_by") or owner),
+    )
+
+
+PROVIDER_REDELIVER_S = 30.0
+_PROVIDER_CANCELLED_MAX = 256
+_PROVIDER_SEEN_SAMPLES_MAX = 64
+
+
+class _ProviderChan:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.outbox: dict[str, dict[str, Any]] = {}
+        self.cancelled: list[str] = []
+        self.cancelled_set: set[str] = set()
+        self.inflight: dict[str, _PendingCmd] = {}
+        self.rev: int = 0
+        self.max_delivered_gen: int = 0
+        self.loaded: bool = False
+        self.closed: bool = False
+
+
+_PROV_HUB_LOCK = threading.Lock()
+_PROV_HUBS: dict[tuple[str, str], _ProviderChan] = {}
+
+
+def _provider_slug(pool_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", pool_id)
+
+
+def _provider_state_file(pool_id: str) -> Path:
+    return _agent_dir() / f"provider_{_provider_slug(pool_id)}.json"
+
+
+_PROVIDER_SECRET_KEYS = frozenset({"agent_token", "token", "secret", "refresh_token", "access_token"})
+
+
+def _sanitize_provider_payload(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """确保持久化发件箱绝不落盘任何明文令牌或凭据（P1-N08）。"""
+    if not isinstance(payload, Mapping):
+        return {}
+    return {str(k): v for k, v in payload.items() if str(k) not in _PROVIDER_SECRET_KEYS}
+
+
+def _provider_outbox_file(pool_id: str) -> Path:
+    return _agent_dir() / f"provider_outbox_{_provider_slug(pool_id)}.json"
+
+
+def _provider_load_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    """严格加载持久化发件箱：文件存在但读取/解析/内部字段类型损坏时保持 loaded=False 并显式抛错，绝不覆盖磁盘已有命令与墓碑（P1-Q06/P2-V02）。"""
+    if ch.loaded:
+        return
+    path = _provider_outbox_file(pool_id)
+    if not path.exists():
+        ch.loaded = True
+        return
+    raw_text = path.read_text(encoding="utf-8")
+    raw = json.loads(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"发件箱文件格式损坏：{path.name}")
+    if "cancelled" in raw:
+        raw_canc = raw["cancelled"]
+        if not isinstance(raw_canc, list) or any(not isinstance(x, str) for x in raw_canc):
+            raise ValueError(f"发件箱 cancelled 字段格式损坏：{path.name}")
+    else:
+        raw_canc = []
+    if "items" in raw:
+        items = raw["items"]
+        if not isinstance(items, dict):
+            raise ValueError(f"发件箱 items 字段格式损坏：{path.name}")
+    else:
+        items = {}
+    raw_rev = raw.get("rev", 0)
+    if not isinstance(raw_rev, int) or isinstance(raw_rev, bool) or raw_rev < 0:
+        raise ValueError(f"发件箱 rev 字段格式损坏：{path.name}")
+    raw_mdg = raw.get("max_delivered_gen", 0)
+    if not isinstance(raw_mdg, int) or isinstance(raw_mdg, bool) or raw_mdg < 0:
+        raise ValueError(f"发件箱 max_delivered_gen 字段格式损坏：{path.name}")
+    next_rev = int(raw_rev)
+    next_mdg = int(raw_mdg)
+    next_cancelled = [x.strip() for x in raw_canc if x.strip()][-_PROVIDER_CANCELLED_MAX:]
+    next_cancelled_set = set(next_cancelled)
+    next_outbox: dict[str, dict[str, Any]] = {}
+    for oid, rec in items.items():
+        if not isinstance(rec, dict):
+            raise ValueError(f"发件箱条目 {oid!r} 格式损坏（非对象）：{path.name}")
+        op_v = rec.get("op")
+        if not isinstance(op_v, str) or op_v not in PROVIDER_ALLOWED_OPS:
+            raise ValueError(f"发件箱条目 {oid!r} 的 op 字段无效：{path.name}")
+        pl_v = rec.get("payload")
+        if pl_v is not None and not isinstance(pl_v, dict):
+            raise ValueError(f"发件箱条目 {oid!r} 的 payload 字段损坏：{path.name}")
+        soid = str(oid)
+        if soid in next_cancelled_set:
+            continue
+        clean = dict(rec)
+        clean["payload"] = _sanitize_provider_payload(pl_v)
+        next_outbox[soid] = clean
+    ch.rev = next_rev
+    ch.max_delivered_gen = next_mdg
+    ch.cancelled = next_cancelled
+    ch.cancelled_set = next_cancelled_set
+    ch.outbox = next_outbox
+    ch.loaded = True
+
+
+def _provider_write_outbox_snapshot(
+    pool_id: str,
+    rev: int,
+    outbox: Mapping[str, Mapping[str, Any]],
+    cancelled: list[str],
+    *,
+    max_delivered_gen: int = 0,
+) -> None:
+    """先原子落盘快照再提交内存状态，确保磁盘写失败时内存零半完成残留（P1-R03）。"""
+    _agent_dir().mkdir(parents=True, exist_ok=True)
+    safe_items = {
+        oid: {**rec, "payload": _sanitize_provider_payload(rec.get("payload"))}
+        for oid, rec in outbox.items()
+    }
+    payload = {
+        "rev": int(rev),
+        "max_delivered_gen": int(max_delivered_gen),
+        "items": safe_items,
+        "cancelled": list(cancelled)[-_PROVIDER_CANCELLED_MAX:],
+    }
+    write_atomic(
+        _provider_outbox_file(pool_id),
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        mode=0o600,
+    )
+
+
+def _provider_save_outbox_locked(ch: _ProviderChan, pool_id: str) -> None:
+    _provider_write_outbox_snapshot(pool_id, ch.rev, ch.outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+
+
+def _provider_chan(pool_id: str) -> _ProviderChan:
+    key = (str(_agent_dir()), str(pool_id))
+    with _PROV_HUB_LOCK:
+        ch = _PROV_HUBS.get(key)
+        if ch is None:
+            ch = _ProviderChan()
+            _PROV_HUBS[key] = ch
+        return ch
+
+
+def clear_provider(pool_id: str) -> None:
+    """清理供给侧通道队列与挂起状态（撤销令牌或测试重置用）。"""
+    key = (str(_agent_dir()), str(pool_id))
+    with _PROV_HUB_LOCK:
+        ch = _PROV_HUBS.pop(key, None)
+    if ch is not None:
+        with ch.cond:
+            ch.closed = True
+            ch.outbox.clear()
+            for pc in ch.inflight.values():
+                pc.result = {"ok": False, "error": f"Colab 池 {pool_id} 供给侧通道已关闭"}
+                pc.done.set()
+            ch.inflight.clear()
+            ch.cond.notify_all()
+    for sf in (_provider_state_file(pool_id), _provider_outbox_file(pool_id)):
+        try:
+            if sf.exists():
+                sf.unlink()
+        except OSError:
+            pass
+
+
+def provider_cancel_op(pool_id: str, op_id: str) -> bool:
+    """作废旧指令并写入有界撤销墓碑 cancelled_ops（阻止未领取旧 new 执行与延迟冲刷复活旧 stop，P0-R02/P2-R01）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return False
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        removed = oid in ch.outbox
+        already_cancelled = oid in ch.cancelled_set
+        if not removed and already_cancelled:
+            return False
+        next_outbox = {k: v for k, v in ch.outbox.items() if k != oid}
+        next_cancelled = list(ch.cancelled)
+        if not already_cancelled:
+            next_cancelled.append(oid)
+            next_cancelled = next_cancelled[-_PROVIDER_CANCELLED_MAX:]
+        next_rev = ch.rev + (1 if removed else 0)
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, next_cancelled, max_delivered_gen=ch.max_delivered_gen)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
+        ch.cancelled = next_cancelled
+        ch.cancelled_set = set(next_cancelled)
+        pc = ch.inflight.pop(oid, None)
+        if pc is not None:
+            pc.result = {"ok": False, "cancelled": True}
+            pc.done.set()
+        if removed:
+            ch.cond.notify_all()
+    return removed
+
+
+def provider_enqueue(
+    pool_id: str,
+    op: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    op_id: str | None = None,
+    control_gen: int | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """向指定 Colab 池供给侧持久化入队一条白名单结构化操作指令（明文令牌绝不落盘；先写盘后提交内存防半完成丢单；命中撤销墓碑直接忽略，P1-04/P1-R03/P1-N08/P2-R01）。"""
+    LS.need("下发 Colab 供给侧操作指令")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    op_s = str(op or "").strip()
+    if op_s not in PROVIDER_ALLOWED_OPS:
+        raise U.Denied(403, f"Colab 供给侧不允许未在白名单内的操作：{op_s!r}")
+    now = util.now() if t is None else float(t)
+    oid = str(op_id or f"op-{secrets.token_hex(6)}").strip()
+    safe_pl = _sanitize_provider_payload(payload)
+    cmd: dict[str, Any] = {
+        "op_id": oid,
+        "op": op_s,
+        "payload": safe_pl,
+        "created_at": round(now, 3),
+        "delivered_at": None,
+        "delivery_count": 0,
+    }
+    if control_gen is not None:
+        cmd["control_gen"] = int(control_gen)
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        if oid in ch.cancelled_set:
+            return {"op_id": oid, "op": op_s, "cancelled": True}
+        if oid in ch.outbox:
+            return dict(ch.outbox[oid])
+        next_rev = ch.rev + 1
+        next_outbox = dict(ch.outbox)
+        next_outbox[oid] = cmd
+        # 先原子落盘成功，再更新内存 outbox 与 inflight（P1-R03）
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
+        ch.inflight[oid] = _PendingCmd(oid, op_s, dict(safe_pl), now, threading.Event())
+        ch.cond.notify_all()
+    return dict(cmd)
+
+
+def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[dict[str, Any]]:
+    """严格队头 control_gen 保序投递（清单 7 / P0-R03 / P1-R06 / P1-V03）：
+    - 按 (control_gen ASC, created_at ASC, op_id ASC) 排序；
+    - 若存在任意更低 control_gen 的未确认命令仍在途等待重投（未满 redeliver_s），暂停投递所有更高 control_gen 命令，彻底杜绝跨重投周期的越序。"""
+    active = [rec for oid, rec in ch.outbox.items() if oid not in ch.cancelled_set]
+    blocking_gen: int | None = None
+    due: list[dict[str, Any]] = []
+    for rec in active:
+        deliv = rec.get("delivered_at")
+        is_due = (deliv is None) or ((now - float(deliv)) >= redeliver_s)
+        cgen = rec.get("control_gen")
+        if is_due:
+            due.append(rec)
+        elif cgen is not None:
+            gi = int(cgen)
+            if blocking_gen is None or gi < blocking_gen:
+                blocking_gen = gi
+    if blocking_gen is not None:
+        due = [
+            rec for rec in due
+            if rec.get("control_gen") is None or int(rec["control_gen"]) <= blocking_gen
+        ]
+    due.sort(key=lambda x: (
+        0 if x.get("control_gen") is not None else 1,
+        int(x.get("control_gen") or 0),
+        float(x.get("created_at") or 0.0),
+        str(x.get("op_id") or ""),
+    ))
+    return due
+
+
+def provider_op_delivered_at(pool_id: str, op_id: str) -> float | None:
+    """查询指定指令在发件箱中记录的最近/首次投递浮点时间戳（与业务尝试记录互补，供 P0-V05 校验）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return None
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        rec = ch.outbox.get(oid)
+        if not isinstance(rec, Mapping):
+            return None
+        val = rec.get("delivered_at") or rec.get("first_delivered_at")
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def provider_op_was_delivered(pool_id: str, op_id: str) -> bool:
+    """判断指定指令在发件箱中是否已经至少投递给 Provider 过一次（供 P0-V04 收编占槽区分未领 vs 在途）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    oid = str(op_id or "").strip()
+    if not oid:
+        return False
+    ch = _provider_chan(pid)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        rec = ch.outbox.get(oid)
+        if not isinstance(rec, Mapping):
+            return False
+        return bool(
+            int(rec.get("delivery_count") or 0) > 0
+            or rec.get("first_delivered_at") is not None
+            or rec.get("delivered_at") is not None
+        )
+
+
+def provider_refresh_deferred_gens(
+    pool_id: str,
+    base_gen: int,
+    *,
+    ops: tuple[str, ...] = ("new", "launch_worker"),
+) -> int:
+    """解冻时将发件箱中被冻结推迟或滞后的低代次挂起指令刷新到不低于 base_gen 的单调递增新代次，防止解冻后被误判 stale_gen（P1-N02）。
+    返回刷新后的最大 control_gen。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    ch = _provider_chan(pid)
+    max_gen = int(base_gen)
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        max_gen = max(max_gen, int(ch.max_delivered_gen or 0))
+        targets = [
+            rec for oid, rec in ch.outbox.items()
+            if oid not in ch.cancelled_set
+            and str(rec.get("op") or "") in ops
+            and (
+                bool(rec.get("deferred_by_freeze"))
+                or (rec.get("control_gen") is not None and int(rec["control_gen"]) <= max_gen)
+            )
+        ]
+        if not targets:
+            return max_gen
+        targets.sort(key=lambda x: (
+            int(x.get("control_gen") or 0),
+            float(x.get("created_at") or 0.0),
+            str(x.get("op_id") or ""),
+        ))
+        next_outbox = dict(ch.outbox)
+        for rec in targets:
+            max_gen += 1
+            upd = dict(rec)
+            upd["control_gen"] = max_gen
+            upd.pop("deferred_by_freeze", None)
+            next_outbox[str(upd["op_id"])] = upd
+        next_rev = ch.rev + 1
+        _provider_write_outbox_snapshot(pid, next_rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+        ch.rev = next_rev
+        ch.outbox = next_outbox
+        ch.cond.notify_all()
+    return max_gen
+
+
+def provider_poll(
+    pool_id: str,
+    *,
+    timeout: float = POLL_MAX_S,
+    since_rev: int = 0,
+    stop_ev: threading.Event | None = None,
+    redeliver_s: float = PROVIDER_REDELIVER_S,
+    provider_boot_id: str | None = None,
+    provider_sample_seq: int | None = None,
+    provider_observed_at: float | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """供给侧出站 HTTPS 长轮询：先做切主冻结检查与补刷事务化发件箱/作废项，再按控制代次升序投递并在响应瞬间内存按需物化短寿命令牌（P0-R02/P0-R03/P1-R04/P1-N08）。"""
+    LS.need("Colab 供给侧长轮询")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    now0 = util.now() if t is None else float(t)
+    from . import colabpool as CLP
+    frozen = CLP.is_pool_lease_frozen(pid, t=now0)
+    CLP.flush_pool_side_effects(pid, t=now0)
+
+    wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
+    eff_redeliv = max(1.0, float(redeliver_s))
+    ch = _provider_chan(pid)
+    deadline = time.monotonic() + wait_s
+    picked: list[dict[str, Any]] = []
+    rev = 0
+
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        while True:
+            if stop_ev is not None and stop_ev.is_set():
+                return {"ok": False, "shutting_down": True, "commands": []}
+            if ch.closed:
+                raise U.Denied(401, f"Colab 池 {pid} 供给侧令牌已吊销或通道关闭")
+            cur_now = util.now() if t is None else float(t)
+            due = _due_outbox_cmds(ch, cur_now, eff_redeliv)
+            deferred_ids: list[str] = []
+            if frozen:
+                deferred_ids = [str(r.get("op_id") or "") for r in due if str(r.get("op") or "") in ("new", "launch_worker") and r.get("op_id")]
+                due = [r for r in due if str(r.get("op") or "") not in ("new", "launch_worker")]
+            if due:
+                next_outbox = dict(ch.outbox)
+                # 点 6（P1-N02）：冻结期间放行紧急 stop 时，给被跳过的低代次 new/launch_worker 标 deferred_by_freeze；解冻后自动刷新到最新代次防 stale_gen
+                for did in deferred_ids:
+                    if did in next_outbox and not next_outbox[did].get("deferred_by_freeze"):
+                        next_outbox[did] = {**next_outbox[did], "deferred_by_freeze": True}
+                prov_cgen = int(ch.max_delivered_gen or 0)
+                if not frozen and any(r.get("deferred_by_freeze") for r in due):
+                    st_raw = load_json(_provider_state_file(pid), None)
+                    if isinstance(st_raw, dict):
+                        prov_cgen = max(prov_cgen, int(st_raw.get("control_gen") or 0))
+                    max_ob_gen = max((int(v.get("control_gen") or 0) for v in next_outbox.values() if isinstance(v, Mapping)), default=0)
+                    prov_cgen = max(prov_cgen, max_ob_gen)
+                next_mdg = int(ch.max_delivered_gen or 0)
+                for rec in due:
+                    updated = dict(rec)
+                    if not frozen and updated.pop("deferred_by_freeze", False):
+                        cur_g = int(updated.get("control_gen") or 0)
+                        if cur_g <= prov_cgen:
+                            prov_cgen += 1
+                            updated["control_gen"] = prov_cgen
+                    if updated.get("control_gen") is not None:
+                        next_mdg = max(next_mdg, int(updated["control_gen"]))
+                    deliv_ts = round(float(cur_now), 6)
+                    if updated.get("first_delivered_at") is None:
+                        updated["first_delivered_at"] = deliv_ts
+                    updated["delivered_at"] = deliv_ts
+                    updated["delivery_count"] = int(updated.get("delivery_count") or 0) + 1
+                    next_outbox[str(updated["op_id"])] = updated
+                    picked.append({
+                        "op_id": updated["op_id"],
+                        "op": updated["op"],
+                        "payload": dict(updated.get("payload") or {}),
+                        "created_at": updated.get("created_at"),
+                        "delivery_count": updated["delivery_count"],
+                        "_delivered_at": deliv_ts,
+                        **({"control_gen": updated["control_gen"]} if updated.get("control_gen") is not None else {}),
+                    })
+                _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=next_mdg)
+                ch.max_delivered_gen = next_mdg
+                ch.outbox = next_outbox
+                rev = ch.rev
+                break
+            if deferred_ids:
+                next_outbox = dict(ch.outbox)
+                marked = False
+                for did in deferred_ids:
+                    if did in next_outbox and not next_outbox[did].get("deferred_by_freeze"):
+                        next_outbox[did] = {**next_outbox[did], "deferred_by_freeze": True}
+                        marked = True
+                if marked:
+                    _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+                    ch.outbox = next_outbox
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                rev = ch.rev
+                break
+            ch.cond.wait(timeout=min(rem, 0.5))
+
+    now = util.now() if t is None else float(t)
+    cmds: list[dict[str, Any]] = []
+    for item in picked:
+        deliv_ts_item = item.pop("_delivered_at", None)
+        # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
+        mat = CLP.materialize_provider_command(pid, item, t=now)
+        if mat is None:
+            # 清单 12（P2-V03）：过时 stop/new 撤销写盘瞬断时跳过该过时项，不阻断同批其他有效指令返回
+            try:
+                provider_cancel_op(pid, str(item.get("op_id") or ""))
+            except OSError:
+                pass
+            continue
+        # 点 4 + P1-2：每次投递或重投 new/stop 均将供给侧同源逻辑坐标 (boot_id, sample_seq, observed_at) 持久化落库，彻底消除跨机墙钟比较
+        mat_op = str(mat.get("op") or "")
+        mat_oid = str(mat.get("op_id") or "")
+        if mat_op == "new" and isinstance(deliv_ts_item, (int, float)):
+            CLP.record_grab_op_delivered(
+                pid, mat_oid, float(deliv_ts_item),
+                provider_boot_id=provider_boot_id,
+                provider_sample_seq=provider_sample_seq,
+                provider_observed_at=provider_observed_at,
+            )
+        elif mat_op == "stop":
+            CLP.record_stop_op_delivered(
+                pid, mat_oid,
+                provider_boot_id=provider_boot_id,
+                provider_sample_seq=provider_sample_seq,
+                provider_observed_at=provider_observed_at,
+            )
+        cmds.append(mat)
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "rev": rev,
+        "commands": cmds,
+        "server_t": round(now, 3),
+    }
+
+
+def provider_ack(
+    pool_id: str,
+    body: Mapping[str, Any],
+    *,
+    provider_id: str,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """接收供给侧对白名单指令的结构化执行回执：确认后从持久化 outbox 移除并唤醒等待方（P1-04）。"""
+    LS.need("接收 Colab 供给侧指令回执")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    if not isinstance(body, Mapping):
+        raise U.Denied(400, "回执请求体须为 JSON 对象")
+    op_id = str(body.get("op_id") or "").strip()
+    if not op_id or len(op_id) > 80:
+        raise U.Denied(400, "缺少合法的 op_id")
+    op = str(body.get("op") or "").strip()
+    if op and op not in PROVIDER_ALLOWED_OPS:
+        raise U.Denied(403, f"Colab 供给侧拒绝非白名单操作回执：{op!r}")
+    now = util.now() if t is None else float(t)
+    ch = _provider_chan(pid)
+    matched = False
+    with ch.cond:
+        _provider_load_outbox_locked(ch, pid)
+        if op_id in ch.outbox:
+            next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
+            _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
+            ch.outbox = next_outbox
+            matched = True
+        pc = ch.inflight.pop(op_id, None)
+        if pc is not None:
+            matched = True
+            pc.result = dict(body)
+            pc.done.set()
+            ch.cond.notify_all()
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "op_id": op_id,
+        "provider_id": provider_id,
+        "matched": matched,
+        "server_t": round(now, 3),
+    }
+
+
+def provider_record_heartbeat(
+    pool_id: str,
+    body: Mapping[str, Any],
+    *,
+    provider_id: str,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """记录供给侧本机守护周期心跳与单调快照序号 snapshot_seq（显式区分有效快照、查询失败与 `?` 孤儿会话，P0-03/P0-N01）。"""
+    LS.need("更新 Colab 供给侧心跳状态")
+    pid, _ = _norm_provider_pool_id(pool_id)
+    now = util.now() if t is None else float(t)
+    sessions_ok = bool(body.get("sessions_ok", True))
+    raw_sessions = body.get("sessions")
+    sessions: list[dict[str, Any]] = []
+    has_ambiguous = bool(body.get("sessions_ambiguous", False))
+    if isinstance(raw_sessions, list):
+        for item in raw_sessions[:64]:
+            if not isinstance(item, Mapping):
+                continue
+            sname = str(item.get("name") or "").strip()
+            if not sname:
+                continue
+            if sname == "?":
+                has_ambiguous = True
+            sessions.append({
+                "name": sname[:80],
+                "endpoint": str(item.get("endpoint") or "")[:120],
+                "accel": str(item.get("accel") or "CPU")[:32],
+                "high_mem": bool(item.get("high_mem")),
+                "variant": str(item.get("variant") or "")[:32],
+                "status": str(item.get("status") or "ACTIVE")[:32],
+                "managed": bool(item.get("managed")),
+                "adopted": bool(item.get("adopted")),
+                "host_id": str(item.get("host_id") or "")[:64] or None,
+                "instance_id": str(item.get("instance_id") or "")[:64] or None,
+                "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) and item["remote_pid"] > 1 else None,
+            })
+    raw_inflight = body.get("inflight_ops")
+    inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
+    control_gen = body.get("control_gen")
+    gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
+    # 清单 5（P0-V05）：严格读取 Provider 状态文件，文件存在但读错/损坏时显式抛错绝不按空状态覆盖 inflight_ops
+    st_path = _provider_state_file(pid)
+    prev_dict: dict[str, Any] | None = None
+    if st_path.exists():
+        raw_prev = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_prev, dict):
+            raise ValueError(f"Provider 状态文件格式损坏：{st_path.name}")
+        prev_dict = raw_prev
+    prev_seq = int(prev_dict.get("snapshot_seq") or 0) if prev_dict else 0
+    prev_seen_raw = prev_dict.get("seen_samples") if prev_dict else None
+    seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
+    raw_sid = str(body.get("sample_id") or "").strip()[:80]
+    sample_key = f"{provider_id}:{raw_sid}" if raw_sid else ""
+    raw_sseq = body.get("sample_seq")
+    sample_seq = int(raw_sseq) if isinstance(raw_sseq, int) and not isinstance(raw_sseq, bool) and raw_sseq > 0 else None
+    raw_boot = str(body.get("boot_id") or "").strip()[:40] or None
+    raw_obs = body.get("observed_at")
+    has_explicit_obs = False
+    obs_at: float | None = None
+    if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0:
+        has_explicit_obs = True
+        obs_at = float(raw_obs)
+
+    prev_obs = float(prev_dict.get("observed_at") or 0.0) if prev_dict else 0.0
+    same_prov = bool(prev_dict and str(prev_dict.get("provider_id") or "") == str(provider_id))
+    prev_boot = str(prev_dict.get("boot_id") or "").strip() or None if prev_dict else None
+    same_boot_or_legacy = same_prov and (not raw_boot or not prev_boot or raw_boot == prev_boot)
+    prev_cseq = int(prev_dict.get("sample_seq") or 0) if same_boot_or_legacy and prev_dict else 0
+    duplicate_sample = bool(sample_key and sample_key in seen_samples)
+    stale_sample = bool(
+        prev_dict is not None
+        and same_boot_or_legacy
+        and (
+            (sample_seq is not None and prev_cseq > 0 and sample_seq <= prev_cseq)
+            or (has_explicit_obs and obs_at is not None and prev_obs > 0.0 and obs_at < prev_obs)
+        )
+    )
+    # 铁律 1（P0-Q01/P0-Q02）：重复或迟到采样立即幂等返回，仅续在线时间，绝不覆盖 inflight_ops/sessions/水位线
+    if (duplicate_sample or stale_sample) and prev_dict is not None:
+        kept_rec = dict(prev_dict)
+        kept_rec["last_seen"] = max(float(prev_dict.get("last_seen") or 0.0), round(now, 3))
+        _agent_dir().mkdir(parents=True, exist_ok=True)
+        save_json(st_path, kept_rec)
+        return {**kept_rec, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
+
+    # 点 2（P0-V03）：普通心跳与 sessions ACK 统一采样身份口径——仅同时带 sample_id 与显式有效 observed_at 才具备破坏性采样身份
+    has_sample_identity = bool(raw_sid and has_explicit_obs and obs_at is not None)
+    if sessions_ok and has_sample_identity:
+        snap_seq = prev_seq + 1
+        seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
+    else:
+        snap_seq = prev_seq
+    eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
+    if sessions_ok and has_sample_identity and obs_at is not None:
+        eff_obs: float | None = round(max(prev_obs, obs_at) if same_boot_or_legacy else obs_at, 6)
+    elif prev_obs > 0.0:
+        eff_obs = round(prev_obs, 6)
+    else:
+        eff_obs = None
+    eff_sseq = max(prev_cseq, sample_seq) if (has_sample_identity and sample_seq is not None) else prev_cseq
+    rec: dict[str, Any] = {
+        "pool_id": pid,
+        "provider_id": str(provider_id),
+        "boot_id": raw_boot or prev_boot,
+        "last_seen": round(now, 3),
+        "observed_at": eff_obs,
+        "snapshot_seq": snap_seq,
+        "sample_seq": eff_sseq,
+        "sample_id": raw_sid or None,
+        "sample_key": sample_key or None,
+        "has_sample_identity": has_sample_identity,
+        "duplicate_sample": False,
+        "stale_sample": False,
+        "seen_samples": seen_samples,
+        "version": str(body.get("version") or "")[:40] or None,
+        "os": str(body.get("os") or "")[:40] or None,
+        "host_label": str(body.get("host_label") or "")[:80] or None,
+        "reconciled": bool(body.get("reconciled", True)),
+        "control_gen": gen_val,
+        "drive_available": bool(body.get("drive_available")),
+        "inflight_ops": inflight_ops,
+        "sessions_ok": sessions_ok,
+        "sessions_ambiguous": has_ambiguous,
+        "sessions_error": str(body.get("sessions_error") or "")[:200] or None,
+        "sessions": eff_sessions,
+    }
+    _agent_dir().mkdir(parents=True, exist_ok=True)
+    save_json(st_path, rec)
+    return rec
+
+
+def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool = False) -> dict[str, Any]:
+    """读取 Colab 池供给侧状态（在线判定、最近心跳、单调快照序号、上报会话列表与脱敏令牌摘要）。"""
+    pid, _ = _norm_provider_pool_id(pool_id)
+    now = util.now() if t is None else float(t)
+    st_path = _provider_state_file(pid)
+    if strict_read and st_path.exists():
+        raw = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Provider 状态文件格式损坏：{st_path.name}")
+    else:
+        raw = load_json(st_path, None)
+    tok = provider_token_info(pid)
+    if not isinstance(raw, dict):
+        return {
+            "pool_id": pid,
+            "online": False,
+            "configured": tok is not None,
+            "token": tok,
+            "last_seen": None,
+            "observed_at": None,
+            "snapshot_seq": 0,
+            "sample_seq": 0,
+            "boot_id": None,
+            "sample_id": None,
+            "sample_key": None,
+            "has_sample_identity": False,
+            "reconciled": False,
+            "control_gen": 0,
+            "drive_available": False,
+            "inflight_ops": [],
+            "sessions_ok": False,
+            "sessions_ambiguous": False,
+            "sessions": [],
+        }
+    last_seen = raw.get("last_seen")
+    online = isinstance(last_seen, (int, float)) and (now - float(last_seen)) <= PROVIDER_STALE_S and tok is not None
+    return {
+        "pool_id": pid,
+        "online": bool(online),
+        "configured": tok is not None,
+        "token": tok,
+        "provider_id": raw.get("provider_id"),
+        "last_seen": last_seen,
+        "observed_at": raw.get("observed_at"),
+        "snapshot_seq": int(raw.get("snapshot_seq") or 0),
+        "sample_seq": int(raw.get("sample_seq") or 0),
+        "boot_id": raw.get("boot_id"),
+        "sample_id": raw.get("sample_id"),
+        "sample_key": raw.get("sample_key"),
+        "seen_samples": list(raw.get("seen_samples") or []),
+        "has_sample_identity": bool(raw.get("has_sample_identity")),
+        "age_s": round(max(0.0, now - float(last_seen)), 1) if isinstance(last_seen, (int, float)) else None,
+        "version": raw.get("version"),
+        "os": raw.get("os"),
+        "host_label": raw.get("host_label"),
+        "reconciled": bool(raw.get("reconciled")),
+        "control_gen": int(raw.get("control_gen") or 0),
+        "drive_available": bool(raw.get("drive_available")),
+        "inflight_ops": list(raw.get("inflight_ops") or []),
+        "sessions_ok": bool(raw.get("sessions_ok", True)),
+        "sessions_ambiguous": bool(raw.get("sessions_ambiguous", False)),
+        "sessions_error": raw.get("sessions_error"),
+        "sessions": list(raw.get("sessions") or []),
+    }
+
+
+def provider_online(pool_id: str, *, t: float | None = None) -> bool:
+    """判断指定 Colab 池的供给侧本机守护当前是否在线且已对账。"""
+    st = provider_status(pool_id, t=t)
+    return bool(st["online"] and st["reconciled"])

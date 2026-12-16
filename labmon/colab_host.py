@@ -1,0 +1,1946 @@
+"""Colab 池供给侧本机常驻守护 `labmon colab host`（唯一实现，#1170）。
+
+核心架构红线：
+- Google OAuth 凭据（`colab login` 与 Google Drive `refresh_token`）永不离开供给侧池主本机；
+- 守护通过出站 HTTPS 长轮询接入看板（支持多入口自动切流、免公网暴露），仅使用专用受限 Provider 令牌（`lmcp_`）；
+- 本地持久化控制代次 `control_gen`、在途 `op_id` 与近期幂等结果；进程重启后先只读核对 `colab sessions` 再接新单；
+- 完整供给闭环：领单 `colab new` → 走 #1168 安全通道下发 `EphemeralAgent` zipapp 启动实例 → 定期同步 `colab usage`
+  与按需调用 #1172 `colab_drive` 短时 token 同步及池空间汇总 → 低频 kernel 保活 → 两阶段 `colab stop` 确权释放；
+- 幂等 `stop` 与只读 `sessions`/`usage` 在 `deadline` 预算内对 `SSLError: UNEXPECTED_EOF_WHILE_READING` 等瞬断做有界重试，
+  `colab new` 绝不盲目自动重试；严格拦截对非托管且未收编个人手工会话的任何操作。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import platform as PYPLAT
+import plistlib
+import re
+import secrets
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
+
+from . import agent as AG
+from . import client as CL
+from . import colab_cli as CC
+from . import colab_drive as CD
+from . import colab_launch as CLN
+from . import colab_relay as CR
+from . import colabpool as CLP
+from . import ephemeral as EP
+from . import labmon_ephemeral as LE
+from . import service as SV
+from . import util
+from . import workerctl as W
+from .state import state_root, write_atomic
+
+if TYPE_CHECKING:
+    HttpRequester = Callable[[str, str, str, Mapping[str, Any] | None, float], tuple[int, dict[str, Any]]]
+
+HOST_VERSION = "1.0"
+DEFAULT_POLL_TIMEOUT_S = 20.0
+DEFAULT_HEARTBEAT_S = 30.0
+DEFAULT_USAGE_SYNC_S = float(EP.COLAB_SYNC_EVERY_S)  # 15 分钟
+DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
+DEFAULT_STOP_DEADLINE_S = 90.0
+DEFAULT_READ_DEADLINE_S = 45.0
+DEFAULT_NEW_TIMEOUT_S = 90.0
+DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
+DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
+MAX_COMPLETED_OPS = 200
+SINGLE_SHAPE_ACCELS = frozenset({"L4", "V5E1", "V6E1"})
+GPU_ACCELS = frozenset({"A100", "H100", "G4", "L4", "T4"})
+TPU_ACCELS = frozenset({"V5E1", "V6E1"})
+
+_SESSION_LINE_RE = re.compile(
+    r"^\s*\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*Hardware:\s*(?P<hw>[^|\n]+?)"
+    r"(?:\s*\|\s*Shape:\s*(?P<shape>[^|\n]+?))?"
+    r"(?:\s*\|\s*Variant:\s*(?P<variant>[^|\n]+?))?"
+    r"(?:\s*\|\s*Status:\s*(?P<status>[^|\n]+?))?\s*$",
+    re.M,
+)
+_NO_SESSIONS_RE = re.compile(
+    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found(?:\s+on\s+server)?)?|no sessions found(?:\s+on\s+server)?)\.?\s*$",
+    re.I,
+)
+
+
+def _valid_remote_pid(raw: object) -> int | None:
+    """仅当远端 Agent PID 为明确大于 1 的正整数时有效；绝不允许用 PID 1（容器 init）充当未知进程判活（Codex R2-P2）。"""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 1:
+        return int(raw)
+    return None
+
+
+def _inflight_remote_proc(
+    loc: Mapping[str, Any] | None,
+    rec: Mapping[str, Any] | None,
+    instance_id: str,
+) -> tuple[int | None, Any]:
+    """提取与当前 instance_id 匹配的远端有效 (pid > 1, starttime)，防缺失 PID 退回 1 或复用热卡串用旧实例 PID。"""
+    rec_pid = _valid_remote_pid(rec.get("remote_pid")) if isinstance(rec, Mapping) else None
+    loc_matches = bool(
+        isinstance(loc, Mapping)
+        and (not instance_id or not loc.get("instance_id") or str(loc.get("instance_id")) == instance_id)
+    )
+    loc_pid = _valid_remote_pid(loc.get("remote_pid")) if loc_matches and isinstance(loc, Mapping) else None
+    eff_pid = rec_pid or loc_pid
+    eff_st = (
+        (rec.get("remote_starttime") if isinstance(rec, Mapping) and rec.get("remote_starttime") is not None else None)
+        or (loc.get("remote_starttime") if loc_matches and isinstance(loc, Mapping) else None)
+    )
+    return eff_pid, eff_st
+
+
+def _host_log(msg: str) -> None:
+    """供给侧守护结构化时间戳日志（实时刷新，供 launchd/systemd 排障，严禁打印凭据）。"""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        print(f"[{ts}] [colab-host] {msg}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _has_ambiguous_sessions(sessions: Sequence[Mapping[str, Any]]) -> bool:
+    return any(isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?" for s in sessions)
+
+
+# ==============================================================================
+# google-colab-cli 0.8.0+ 参数构造、输出解析与瞬断重试封装
+# ==============================================================================
+
+_SESSION_ERR_RE = re.compile(
+    r"traceback|error:|exception|proxyerror|sslerror|unauthorized|forbidden|\b(?:401|403|429|500|502|503|504)\b|"
+    r"timed?\s*out|connection\s*(?:refused|reset|aborted)|not\s+authenticated|login\s+required|token\s+expired",
+    re.I,
+)
+
+
+def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, Any]], str | None]:
+    """严格解析 `colab sessions`（仅对未匹配会话行的残余行做错误检测，防误杀 `[job-500]`；拒绝无提示空输出/配置文件缺失/错误混排，P0-03/P2-R03）。"""
+    clean = CC.strip_update_notice(output)
+    non_empty_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if not non_empty_lines:
+        return [], (clean[:240] or f"colab sessions 退出码 {rc}") if rc != 0 else "colab sessions 返回空输出（缺少无会话确认提示）"
+
+    sessions: list[dict[str, Any]] = []
+    residual: list[str] = []
+    for ln in non_empty_lines:
+        m = _SESSION_LINE_RE.match(ln)
+        if m:
+            name = m.group("name").strip()
+            hw = m.group("hw").strip()
+            accel = "CPU" if hw.upper() in ("NONE", "CPU", "") else hw
+            shape = (m.group("shape") or "").strip()
+            high_mem = bool(re.search(r"high[_ -]?ram|high[_ -]?mem", shape, re.I))
+            variant = (m.group("variant") or "").strip()
+            status = (m.group("status") or "ACTIVE").strip()
+            sessions.append({
+                "name": name,
+                "endpoint": m.group("endpoint").strip(),
+                "accel": accel,
+                "high_mem": high_mem,
+                "variant": variant,
+                "status": status,
+                "managed": CLP.is_managed_session_name(name),
+                "orphan": name == "?",
+            })
+        else:
+            residual.append(ln)
+
+    # 仅扫描未匹配会话行的残余文本，避免合法会话名含 500/401 等数字被误判为 HTTP 错误（P2-R03）
+    for ln in residual:
+        if _SESSION_ERR_RE.search(ln):
+            return [], ln[:240]
+        if not _NO_SESSIONS_RE.match(ln):
+            return [], f"无法解析 colab sessions 输出行：{ln[:160]}"
+
+    if rc != 0:
+        # rc != 0 仅在完全是明确无会话提示且无错误行时按空列表放行（兼容 colab 0.8.0）
+        if not sessions and residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+            return [], None
+        return [], clean[:240] or f"colab sessions 退出码 {rc}"
+
+    if sessions:
+        return sessions, None
+    if residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+        return [], None
+    return [], f"无法解析 colab sessions 输出：{clean[:200]}"
+
+
+def build_colab_new_argv(
+    colab_bin: str,
+    session_name: str,
+    *,
+    accel: str = "T4",
+    high_mem: bool = False,
+    colab_config: str | None = None,
+) -> list[str]:
+    """按 google-colab-cli 0.8.0 参数规范构造 `colab [--config P] new -s <name> [--gpu|--tpu] [--high-mem]`。"""
+    extra: list[str] = []
+    acc_clean = str(accel or "CPU").strip()
+    acc_up = acc_clean.upper()
+    if acc_up in GPU_ACCELS:
+        extra.extend(["--gpu", acc_up])
+    elif acc_up in TPU_ACCELS:
+        extra.extend(["--tpu", acc_up])
+    if high_mem and acc_up not in SINGLE_SHAPE_ACCELS:
+        extra.append("--high-mem")
+    return CR.build_colab_argv(colab_bin, "new", colab_config=colab_config, server=session_name, extra_args=extra)
+
+
+def list_colab_sessions(
+    runner: CR.Runner,
+    colab_bin: str,
+    *,
+    colab_config: str | None = None,
+    timeout: float = 30.0,
+    deadline: float | None = None,
+    wait: Callable[[float], None] = time.sleep,
+) -> tuple[list[dict[str, Any]], str | None, str]:
+    """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
+    返回 (sessions, error_or_none, error_kind)。"""
+    argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config)
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_READ_DEADLINE_S)
+    try:
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = str(exc)
+        return [], detail, CC.classify_error(detail, command="sessions")
+    combined = "\n".join(x for x in (out, err) if x)
+    sessions, parse_err = parse_colab_sessions(combined, rc=rc)
+    if parse_err is None:
+        return sessions, None, ""
+    return [], parse_err, CC.classify_error(combined, command="sessions")
+
+
+def read_colab_usage(
+    runner: CR.Runner,
+    colab_bin: str,
+    *,
+    colab_config: str | None = None,
+    timeout: float = 30.0,
+    deadline: float | None = None,
+    wait: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, Any] | None, str | None, str]:
+    """只读调用 `colab usage` 并解析 CU 余额/速率/活跃数（剥离 0.8.0 更新提示并支持 transient 有界重试）。"""
+    argv = CR.build_colab_argv(colab_bin, "usage", colab_config=colab_config)
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_READ_DEADLINE_S)
+    try:
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = str(exc)
+        return None, detail, CC.classify_error(detail, command="usage")
+    combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
+    if rc != 0:
+        return None, combined or f"colab usage 退出码 {rc}", CC.classify_error(combined, command="usage")
+    parsed = EP.parse_colab_usage(combined)
+    if not parsed:
+        return None, "无法解析 colab usage 输出", CC.classify_error(combined, command="usage")
+    return parsed, None, ""
+
+
+def stop_colab_session(
+    runner: CR.Runner,
+    colab_bin: str,
+    session_name: str,
+    *,
+    colab_config: str | None = None,
+    timeout: float = 60.0,
+    deadline: float | None = None,
+    wait: Callable[[float], None] = time.sleep,
+    verify_sessions: bool = True,
+) -> dict[str, Any]:
+    """两阶段幂等 `colab stop`：在 deadline 预算内对 SSLError 等瞬断做有界重试，随后复查 sessions 确权消失。"""
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
+    argv = CR.build_colab_argv(colab_bin, "stop", colab_config=colab_config, server=session_name)
+    try:
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = str(exc)
+        return {
+            "ok": False, "confirmed": False, "session_name": session_name,
+            "error": detail, "error_kind": CC.classify_error(detail, command="stop"),
+        }
+    combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
+    if rc != 0 and not _NO_SESSIONS_RE.search(combined):
+        return {
+            "ok": False, "confirmed": False, "session_name": session_name,
+            "error": combined or f"colab stop 退出码 {rc}",
+            "error_kind": CC.classify_error(combined, command="stop"),
+        }
+    if not verify_sessions:
+        return {"ok": True, "confirmed": True, "session_name": session_name}
+    sessions, ls_err, ls_kind = list_colab_sessions(
+        runner, colab_bin, colab_config=colab_config, timeout=min(30.0, timeout), deadline=eff_deadline, wait=wait,
+    )
+    if ls_err is not None:
+        return {
+            "ok": False, "confirmed": False, "session_name": session_name,
+            "error": f"stop 执行后复核 sessions 失败：{ls_err}", "error_kind": ls_kind or "transient",
+        }
+    if _has_ambiguous_sessions(sessions):
+        return {
+            "ok": False, "confirmed": False, "session_name": session_name,
+            "error": f"stop 后复核 sessions 仍存在未命名孤儿会话（?），无法确认 {session_name} 已释卡",
+            "error_kind": "ambiguous",
+        }
+    still_there = any(s["name"] == session_name for s in sessions)
+    if still_there:
+        return {
+            "ok": False, "confirmed": False, "session_name": session_name,
+            "error": f"执行 colab stop 后会话 {session_name} 仍存在于活跃列表中",
+            "error_kind": "other",
+        }
+    return {"ok": True, "confirmed": True, "session_name": session_name, "sessions": sessions}
+
+
+# ==============================================================================
+# 本地持久化幂等状态（control_gen + 在途 op_id + 已完成结果缓存）
+# ==============================================================================
+
+def _pool_slug(pool_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(pool_id or "").strip().lower()) or "default"
+
+
+def default_host_state_path(pool_id: str) -> Path:
+    return state_root() / "colab_host" / f"{_pool_slug(pool_id)}.json"
+
+
+def default_host_token_path(pool_id: str) -> Path:
+    cfg = Path(os.environ.get("LABMON_CONFIG_DIR") or "~/.config/labmon").expanduser()
+    return cfg / "colab_host" / f"{_pool_slug(pool_id)}.token"
+
+
+class ProviderLocalState:
+    """供给侧本地持久化状态：记录已接受控制代次、在途 op_id、已完成幂等回执与托管会话映射。"""
+
+    def __init__(self, path: Path, pool_id: str) -> None:
+        self.path = path
+        self.pool_id = pool_id
+        self._lock = threading.Lock()
+        self.data = self._load()
+
+    def _blank(self) -> dict[str, Any]:
+        return {
+            "schema": 1,
+            "pool_id": self.pool_id,
+            "control_gen": 0,
+            "sample_seq": 0,
+            "inflight_ops": {},
+            "pending_acks": {},
+            "completed_ops": {},
+            "managed_sessions": {},
+        }
+
+    def _load(self) -> dict[str, Any]:
+        st = self._blank()
+        if not self.path.exists():
+            return st
+        # 清单 9（P1-V05）：本地状态文件已存在但读错/格式损坏时显式抛错停机，绝不按空状态覆盖 inflight_ops/control_gen
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Provider 本地状态文件格式损坏（顶层非对象）：{self.path}")
+        raw_gen = raw.get("control_gen", 0)
+        if not isinstance(raw_gen, int) or isinstance(raw_gen, bool) or raw_gen < 0:
+            raise ValueError(f"Provider 本地状态 control_gen 损坏：{self.path}")
+        raw_sseq = raw.get("sample_seq", 0)
+        if not isinstance(raw_sseq, int) or isinstance(raw_sseq, bool) or raw_sseq < 0:
+            raise ValueError(f"Provider 本地状态 sample_seq 损坏：{self.path}")
+        st["control_gen"] = int(raw_gen)
+        st["sample_seq"] = int(raw_sseq)
+        for field in ("inflight_ops", "pending_acks", "completed_ops", "managed_sessions"):
+            if field not in raw:
+                continue
+            val = raw[field]
+            if not isinstance(val, dict):
+                raise ValueError(f"Provider 本地状态字段 {field} 损坏（非对象）：{self.path}")
+            parsed_map: dict[str, dict[str, Any]] = {}
+            for k, v in val.items():
+                if not isinstance(v, dict):
+                    raise ValueError(f"Provider 本地状态字段 {field}[{k!r}] 损坏（非对象）：{self.path}")
+                if field == "inflight_ops":
+                    op_v = v.get("op")
+                    if not isinstance(op_v, str) or not op_v.strip():
+                        raise ValueError(f"Provider 本地状态 inflight_ops[{k!r}] 缺少合法 op：{self.path}")
+                parsed_map[str(k)] = dict(v)
+            st[field] = parsed_map
+        return st
+
+    def sample_seq(self) -> int:
+        with self._lock:
+            return int(self.data.get("sample_seq") or 0)
+
+    def next_sample_seq(self) -> int:
+        """持久化跨进程重启单调递增的采样序号（清单 3 / P1-V02）。"""
+        with self._lock:
+            nxt = int(self.data.get("sample_seq") or 0) + 1
+            self.data["sample_seq"] = nxt
+            self._save_unlocked()
+            return nxt
+
+    def _save_unlocked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        comp = self.data["completed_ops"]
+        if len(comp) > MAX_COMPLETED_OPS:
+            keys = sorted(comp.keys(), key=lambda k: float(comp[k].get("_done_at") or 0))
+            for old_k in keys[: len(comp) - MAX_COMPLETED_OPS]:
+                comp.pop(old_k, None)
+        write_atomic(self.path, json.dumps(self.data, ensure_ascii=False, indent=1), mode=0o600)
+
+    def control_gen(self) -> int:
+        with self._lock:
+            return int(self.data.get("control_gen") or 0)
+
+    def accept_control_gen(self, gen: int | None) -> bool:
+        """校验并推进本地控制代次：拒绝旧代次重放（None 或 >= 当前代次均接受）。"""
+        if gen is None:
+            return True
+        with self._lock:
+            cur = int(self.data.get("control_gen") or 0)
+            if int(gen) < cur:
+                return False
+            if int(gen) > cur:
+                self.data["control_gen"] = int(gen)
+                self._save_unlocked()
+            return True
+
+    def completed_result(self, op_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            res = self.data["completed_ops"].get(op_id)
+            return dict(res) if isinstance(res, dict) else None
+
+    def mark_inflight(self, op_id: str, rec: Mapping[str, Any]) -> None:
+        with self._lock:
+            self.data["inflight_ops"][op_id] = dict(rec)
+            self._save_unlocked()
+
+    def mark_completed(self, op_id: str, result: Mapping[str, Any], *, now: float) -> None:
+        with self._lock:
+            self.data["inflight_ops"].pop(op_id, None)
+            saved = dict(result)
+            saved["_done_at"] = round(now, 3)
+            self.data["completed_ops"][op_id] = saved
+            self._save_unlocked()
+
+    def queue_pending_ack(
+        self,
+        op_id: str,
+        ack_body: Mapping[str, Any],
+        *,
+        now: float,
+        record_completed: bool = True,
+        keep_inflight: bool = False,
+    ) -> None:
+        """持久化待确认回执（仅在收到看板确认后才清除；probe_error 等不确定态传 keep_inflight=True 保留在途记录防重投二次启动，P1-04/P1-Q04）。"""
+        with self._lock:
+            if not keep_inflight:
+                self.data["inflight_ops"].pop(op_id, None)
+            payload = dict(ack_body)
+            payload.pop("_done_at", None)
+            self.data["pending_acks"][op_id] = payload
+            if record_completed:
+                saved = dict(payload)
+                saved["_done_at"] = round(now, 3)
+                self.data["completed_ops"][op_id] = saved
+            self._save_unlocked()
+
+    def get_inflight(self, op_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self.data["inflight_ops"].get(op_id)
+            return dict(rec) if isinstance(rec, dict) else None
+
+    def clear_pending_ack(self, op_id: str) -> None:
+        with self._lock:
+            if op_id in self.data["pending_acks"]:
+                self.data["pending_acks"].pop(op_id, None)
+                self._save_unlocked()
+
+    def pending_ack_items(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            return [(k, dict(v)) for k, v in self.data["pending_acks"].items()]
+
+    def inflight_items(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            return [(k, dict(v)) for k, v in self.data["inflight_ops"].items()]
+
+    def note_managed_session(self, session_name: str, info: Mapping[str, Any]) -> None:
+        with self._lock:
+            cur = dict(self.data["managed_sessions"].get(session_name) or {})
+            cur.update(info)
+            self.data["managed_sessions"][session_name] = cur
+            self._save_unlocked()
+
+    def drop_managed_session(self, session_name: str) -> None:
+        with self._lock:
+            if session_name in self.data["managed_sessions"]:
+                self.data["managed_sessions"].pop(session_name, None)
+                self._save_unlocked()
+
+    def managed_sessions(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.data["managed_sessions"].items()}
+
+
+# ==============================================================================
+# 多看板出站 HTTPS 切流传输层（复接看板内网/公网双入口与 409 standby 切主）
+# ==============================================================================
+
+class BoardTransport:
+    """供给侧出站 HTTPS 客户端：仅带 lmcp_ 令牌、自动绕过代理直连内网、支持 client.servers() 的 {url, ctx} 切流与总超时预算（P2-06）。"""
+
+    def __init__(
+        self,
+        urls: Sequence[str],
+        token: str,
+        *,
+        ca: str | None = None,
+        servers: Sequence[Mapping[str, Any]] | None = None,
+        requester: HttpRequester | None = None,
+        mono: Callable[[], float] = time.monotonic,
+    ) -> None:
+        entries: list[dict[str, Any]] = []
+        if servers:
+            for item in servers:
+                if not isinstance(item, Mapping):
+                    continue
+                u = str(item.get("url") or "").strip().rstrip("/")
+                if u:
+                    entries.append({"url": u, "ctx": item.get("ctx")})
+        for u in urls:
+            cu = str(u).strip().rstrip("/")
+            if cu and not any(e["url"] == cu for e in entries):
+                entries.append({"url": cu, "ctx": None})
+        if not entries:
+            raise ValueError("至少需要一个看板地址 --url")
+        self.servers = entries
+        self.urls = [e["url"] for e in entries]
+        self.token = str(token).strip()
+        self.ca = ca
+        self._idx = 0
+        self._requester = requester
+        self._mono = mono
+
+    def active_url(self) -> str:
+        return self.urls[self._idx]
+
+    def _ssl_ctx(self, idx: int, url: str) -> ssl.SSLContext | None:
+        if not url.startswith("https://"):
+            return None
+        preset = self.servers[idx].get("ctx")
+        if isinstance(preset, ssl.SSLContext):
+            return preset
+        if self.ca and Path(self.ca).is_file():
+            return ssl.create_default_context(cafile=self.ca)
+        return ssl.create_default_context()
+
+    def _http_once(
+        self,
+        idx: int,
+        base: str,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None,
+        timeout: float,
+    ) -> tuple[int, dict[str, Any]]:
+        if self._requester is not None:
+            return self._requester(base, method, path, body, timeout)
+        url = base + path
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json",
+            "User-Agent": f"labmon-colab-host/{HOST_VERSION}",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        opener = CL.opener(self._ssl_ctx(idx, url))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return int(resp.status), json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = (exc.read() or b"").decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                parsed = {"error": str(exc)}
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            return int(exc.code), parsed if isinstance(parsed, dict) else {"error": str(exc)}
+        except (OSError, urllib.error.URLError) as exc:
+            return 0, {"error": str(exc)}
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+        min_hop_timeout: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """向当前主入口发请求：短请求按剩余入口均分预算；长轮询保证单跳至少 min_hop_timeout 不被砍半误超时（P1-R05/P2-06）。"""
+        n = len(self.urls)
+        min_hop = float(min_hop_timeout) if min_hop_timeout is not None else 0.0
+        budget = max(1.0, float(timeout), min_hop * n if min_hop > 0 else 0.0)
+        deadline = self._mono() + budget
+        last_code = 0
+        last_body: dict[str, Any] = {"error": "无可用看板入口"}
+        start_idx = self._idx
+        for step in range(n):
+            rem = deadline - self._mono()
+            if step > 0 and rem <= 0.1:
+                break
+            idx = (start_idx + step) % n
+            left = n - step
+            if min_hop > 0:
+                hop_to = max(min_hop, rem / left) if rem > 0 else min_hop
+            else:
+                hop_to = max(0.5, min(budget, rem / left)) if rem > 0 else 0.5
+            code, data = self._http_once(idx, self.urls[idx], method, path, body, hop_to)
+            last_code, last_body = code, data
+            if code == 200:
+                self._idx = idx
+                return code, data
+            if code in (401, 403, 400, 404):
+                return code, data
+            if (code == 409 and data.get("standby")) or code in (0, 502, 503, 504):
+                self._idx = (idx + 1) % n
+                continue
+            return code, data
+        return last_code, last_body
+
+
+# ==============================================================================
+# 供给侧本机常驻守护核心（重连对账、领单闭环、用量/Drive 同步、低频保活、两阶段停卡）
+# ==============================================================================
+
+class ColabHostDaemon:
+    """Colab 池供给侧本机常驻守护。支持离线合成 Runner + HttpRequester + 确定性时钟单测。"""
+
+    def __init__(
+        self,
+        *,
+        pool_id: str,
+        urls: Sequence[str],
+        token: str,
+        ca: str | None = None,
+        servers: Sequence[Mapping[str, Any]] | None = None,
+        colab_bin: str | None = None,
+        colab_config: str | None = None,
+        drive_remote: str | None = None,
+        pool_root: str | None = None,
+        state_path: Path | None = None,
+        poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
+        heartbeat_s: float = DEFAULT_HEARTBEAT_S,
+        usage_sync_s: float = DEFAULT_USAGE_SYNC_S,
+        keepalive_s: float = DEFAULT_KEEPALIVE_S,
+        runner: CR.Runner | None = None,
+        requester: HttpRequester | None = None,
+        drive_auth: CD.DriveAuthProvider | None = None,
+        clock: Callable[[], float] = util.now,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.pool_id = CLP.canonical_pool_id(pool_id)
+        self.colab_bin = colab_bin or "colab"
+        self.colab_config = colab_config
+        self.drive_remote = drive_remote
+        self.pool_root = pool_root
+        self.poll_timeout_s = max(0.0, float(poll_timeout_s))
+        self.heartbeat_s = max(0.05, float(heartbeat_s))
+        self.usage_sync_s = max(60.0, float(usage_sync_s))
+        self.keepalive_s = max(60.0, float(keepalive_s))
+        self.runner: CR.Runner = CC.transport if runner is None else runner
+        self.transport = BoardTransport(urls, token, ca=ca, servers=servers, requester=requester)
+        self.state = ProviderLocalState(state_path or default_host_state_path(self.pool_id), self.pool_id)
+        self.drive_auth = drive_auth
+        self.clock = clock
+        self.sleep = sleep
+        self.stop_ev = threading.Event()
+        self.reconciled = False
+        self._last_usage_sync = 0.0
+        self._pending_usage: dict[str, Any] | None = None
+        self._pending_usage_gen = 0
+        self._pending_drive_summary: dict[str, Any] | None = None
+        self._pending_drive_gen = 0
+        self._fail_streak = 0
+        self._boot_id = secrets.token_hex(4)
+        self._last_observed_at = 0.0
+        self._sample_lock = threading.Lock()
+        self._hb_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._stats_wake = threading.Event()
+        self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
+
+    def _next_sample_meta(self) -> tuple[str, int, float]:
+        """铁律 1 + 清单 3（P0-R01/P0-Q01/P1-V02）：持久化跨重启单调递增 sample_seq，在采样完成瞬间固化 (sample_id, sample_seq, observed_at)。"""
+        with self._sample_lock:
+            seq = self.state.next_sample_seq()
+            obs = round(float(self.clock()), 6)
+            if obs > self._last_observed_at:
+                self._last_observed_at = obs
+            return f"s-{self._boot_id}-{seq}", seq, obs
+
+    def _sample_sessions(self) -> tuple[list[dict[str, Any]], str | None, str, str, int, float]:
+        """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
+        raw_s, ls_err, ls_kind = list_colab_sessions(
+            self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+        )
+        sid, sseq, obs_at = self._next_sample_meta()
+        return raw_s, ls_err, ls_kind, sid, sseq, obs_at
+
+    def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
+        """双端红线：仅托管前缀 labmon-pool-*、本地托管表已登记或已明确授权收编的会话允许操作。"""
+        if CLP.is_managed_session_name(session_name):
+            return True
+        if isinstance(payload, Mapping) and payload.get("adopted") is True:
+            return True
+        managed = self.state.managed_sessions().get(session_name)
+        return isinstance(managed, dict) and bool(managed.get("adopted") or managed.get("managed"))
+
+    def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        m_map = self.state.managed_sessions()
+        out: list[dict[str, Any]] = []
+        for s in raw_sessions:
+            item = dict(s)
+            loc = m_map.get(item["name"])
+            if loc:
+                item["adopted"] = bool(loc.get("adopted"))
+                item["host_id"] = loc.get("host_id")
+                item["instance_id"] = loc.get("instance_id")
+                item["remote_pid"] = loc.get("remote_pid")
+            else:
+                item.setdefault("adopted", False)
+            out.append(item)
+        return out
+
+    def _refresh_usage_and_drive_cache(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """独立低频统计采集：采集 usage 与 Drive 池空间摘要写入缓存，绝不阻塞常规周期心跳线程（P1-N04/P2-01）。"""
+        now = self.clock()
+        due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
+        if due:
+            usage, _err, _kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            drive_sum: dict[str, Any] | None = None
+            if self.drive_remote and self.pool_root:
+                try:
+                    with self._stats_lock:
+                        members_snap = list(self._pool_members)
+                    dr = EP.read_drive_quota(
+                        self.drive_remote, quiet=True, pool_root=self.pool_root, pool_members=members_snap,
+                    )
+                    if isinstance(dr, dict):
+                        scan = dr.get("scan")
+                        if isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict):
+                            drive_sum = dict(scan["pool_summary"])
+                except Exception:  # noqa: BLE001 — Drive 统计失败绝不阻断 CU 同步与守护主循环
+                    pass
+            with self._stats_lock:
+                if usage:
+                    self._pending_usage = dict(usage)
+                    self._pending_usage_gen += 1
+                if drive_sum:
+                    self._pending_drive_summary = dict(drive_sum)
+                    self._pending_drive_gen += 1
+        return self._read_cached_usage_and_drive()
+
+    def _read_cached_usage_and_drive_with_gen(self) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None, int]:
+        """亚毫秒读取内存统计缓存及对应单调版本号，供心跳 CAS 清理防误删新采样（Codex R3-P2）。"""
+        with self._stats_lock:
+            return (
+                dict(self._pending_usage) if self._pending_usage else None,
+                self._pending_usage_gen,
+                dict(self._pending_drive_summary) if self._pending_drive_summary else None,
+                self._pending_drive_gen,
+            )
+
+    def _read_cached_usage_and_drive(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """亚毫秒读取内存统计缓存，供常规心跳无阻塞捎带（P1-N04）。"""
+        u, _ug, d, _dg = self._read_cached_usage_and_drive_with_gen()
+        return u, d
+
+    def _collect_usage_and_drive(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """兼容入口：force=True 同步刷新缓存，常规调用走缓存并在到期时异步唤醒统计线程。"""
+        if force:
+            return self._refresh_usage_and_drive_cache(force=True)
+        now = self.clock()
+        if self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s:
+            self._stats_wake.set()
+        return self._read_cached_usage_and_drive()
+
+    def _deliver_ack(
+        self,
+        op_id: str,
+        ack: Mapping[str, Any],
+        *,
+        record_completed: bool = True,
+        keep_inflight: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """先落盘 pending_acks 再向看板发送 ACK；仅 200 或 400/403 不可重试错才清理，断网/503 自动留盘补发（P1-04/P1-Q04）。"""
+        clean_ack = dict(ack)
+        clean_ack.pop("_done_at", None)
+        if str(clean_ack.get("op") or "") != "sessions":
+            clean_ack.setdefault("provider_boot_id", self._boot_id)
+            cur_sseq = self.state.sample_seq()
+            if cur_sseq > 0:
+                clean_ack.setdefault("provider_sample_seq", cur_sseq)
+            eff_obs_t = max(float(self._last_observed_at or 0.0), float(self.clock() or 0.0))
+            if eff_obs_t > 0.0:
+                clean_ack.setdefault("provider_observed_at", round(eff_obs_t, 6))
+        if op_id:
+            self.state.queue_pending_ack(
+                op_id, clean_ack, now=self.clock(), record_completed=record_completed, keep_inflight=keep_inflight,
+            )
+        code, resp = self.transport.request("POST", "/api/colab/provider/ack", clean_ack, timeout=30.0)
+        if op_id and (code == 200 or code in (400, 403)):
+            self.state.clear_pending_ack(op_id)
+        elif code != 200:
+            _host_log(f"ACK 投递暂未成功（op={clean_ack.get('op')} op_id={op_id} code={code}），已保留待重发")
+        return code, resp
+
+    def _flush_pending_acks(self) -> int:
+        """冲刷本地持久化的未确认 pending_acks，返回本次成功送达数（P1-04）。"""
+        sent = 0
+        for op_id, ack in self.state.pending_ack_items():
+            code, _resp = self.transport.request("POST", "/api/colab/provider/ack", ack, timeout=30.0)
+            if code == 200 or code in (400, 403):
+                self.state.clear_pending_ack(op_id)
+                if code == 200:
+                    sent += 1
+            else:
+                break
+        return sent
+
+    def send_heartbeat(
+        self,
+        *,
+        sessions: list[dict[str, Any]] | None = None,
+        sessions_ok: bool = True,
+        sessions_error: str | None = None,
+        include_usage: bool = False,
+        sample_id: str | None = None,
+        sample_seq: int | None = None,
+        observed_at: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        # Codex R3-P2：慢统计采集（colab usage / rclone Drive 扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
+        if include_usage:
+            self._refresh_usage_and_drive_cache(force=True)
+        else:
+            now_u = self.clock()
+            with self._stats_lock:
+                usage_due = self._last_usage_sync <= 0 or (now_u - self._last_usage_sync) >= self.usage_sync_s
+            if usage_due:
+                self._stats_wake.set()
+        with self._hb_lock:
+            eff_ok = sessions_ok
+            eff_err = sessions_error
+            eff_sid = sample_id
+            eff_sseq = sample_seq
+            eff_obs = observed_at
+            if sessions is None:
+                raw_s, ls_err, _kind, eff_sid, eff_sseq, eff_obs = self._sample_sessions()
+                if ls_err is not None:
+                    eff_ok = False
+                    eff_err = ls_err
+                    sessions = []
+                else:
+                    eff_ok = True
+                    sessions = self._enrich_sessions(raw_s)
+            else:
+                if eff_sid is None or eff_sseq is None or eff_obs is None:
+                    auto_sid, auto_sseq, auto_obs = self._next_sample_meta()
+                    eff_sid = eff_sid or auto_sid
+                    eff_sseq = auto_sseq if eff_sseq is None else eff_sseq
+                    eff_obs = auto_obs if eff_obs is None else eff_obs
+                sessions = self._enrich_sessions(sessions)
+            usage, sent_u_gen, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
+            body: dict[str, Any] = {
+                "version": HOST_VERSION,
+                "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
+                "host_label": socket.gethostname()[:60],
+                "boot_id": self._boot_id,
+                "reconciled": self.reconciled,
+                "control_gen": self.state.control_gen(),
+                "drive_available": bool(self.drive_auth is not None or self.drive_remote),
+                "inflight_ops": [k for k, _ in self.state.inflight_items()],
+                "sessions_ok": eff_ok,
+                "sessions_ambiguous": _has_ambiguous_sessions(sessions),
+                "sample_id": eff_sid,
+                "sample_seq": eff_sseq,
+                "observed_at": eff_obs,
+                "sessions": sessions,
+            }
+            if eff_err:
+                body["sessions_error"] = str(eff_err)[:240]
+            if usage:
+                body["usage"] = usage
+            if drive_sum:
+                body["drive_summary"] = drive_sum
+            code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
+            if code == 200:
+                # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样
+                u_ok = resp.get("usage_saved") is True
+                d_ok = resp.get("drive_saved") is True
+                with self._stats_lock:
+                    if usage and u_ok:
+                        if self._pending_usage_gen == sent_u_gen:
+                            self._pending_usage = None
+                        self._last_usage_sync = self.clock()
+                    elif include_usage and not usage and not resp.get("duplicate_sample") and not resp.get("stale_sample"):
+                        self._last_usage_sync = self.clock()
+                    if drive_sum and d_ok:
+                        if self._pending_drive_gen == sent_d_gen:
+                            self._pending_drive_summary = None
+                    if isinstance(resp.get("pool_members"), list):
+                        self._pool_members = [str(m) for m in resp["pool_members"] if m]
+            return code, resp
+
+    def reconcile_on_startup(self) -> dict[str, Any]:
+        """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
+        self._flush_pending_acks()
+        sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
+        if ls_err is not None:
+            _host_log(f"启动对账读取 sessions 失败（{ls_kind}）：{ls_err[:120]}")
+            return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
+        by_name = {s["name"]: s for s in sessions if s.get("name") != "?"}
+        has_amb = _has_ambiguous_sessions(sessions)
+        reconciled_ops: list[dict[str, Any]] = []
+        mutated_sessions = False
+        now = self.clock()
+        for op_id, rec in self.state.inflight_items():
+            op = str(rec.get("op") or "")
+            sname = str(rec.get("session_name") or "")
+            if op == "new":
+                found = by_name.get(sname)
+                if found is not None:
+                    self.state.note_managed_session(sname, {"managed": True, "adopted": False, "started_at": now})
+                    ack_body: dict[str, Any] = {
+                        "op_id": op_id, "op": "new", "ok": True, "reconciled": True,
+                        "session_name": sname, "endpoint": found["endpoint"],
+                        "accel": found["accel"], "high_mem": found["high_mem"],
+                    }
+                else:
+                    ack_body = {
+                        "op_id": op_id, "op": "new", "ok": False, "reconciled": True,
+                        "session_name": sname, "error_kind": "lost",
+                        "sessions_ambiguous": has_amb,
+                        "error": (
+                            f"供给侧重启对账发现未命名孤儿会话（?），无法确认 {sname} 是否已开出"
+                            if has_amb
+                            else f"供给侧重启对账确认会话 {sname} 未在 Colab 服务端创建"
+                        ),
+                    }
+                self._deliver_ack(op_id, ack_body, record_completed=True)
+                reconciled_ops.append(ack_body)
+            elif op == "launch_worker":
+                hid = str(rec.get("host_id") or "")
+                iid = str(rec.get("instance_id") or "")
+                loc = self.state.managed_sessions().get(sname) or {}
+                valid_pid, eff_st = _inflight_remote_proc(loc, rec, iid)
+                default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+                log_p = str(rec.get("log") or default_log)
+                alive_remote = False
+                online_remote = False
+                probe_err: str | None = None
+                probe_reclaimed = False
+                chk: dict[str, Any] = {}
+                if sname in by_name:
+                    if valid_pid is None:
+                        # Codex R2-P2：崩溃发生在保存有效 remote_pid 之前，绝不用容器 init PID 1 假装进程存活；保持不确定态等待真实上线或超时收敛
+                        probe_err = "missing_remote_pid（在途启动未记录有效 remote_pid）"
+                    else:
+                        try:
+                            chk = CR.exec_remote(
+                                self.runner, self.colab_bin, "launch_check",
+                                {"pid": valid_pid, "starttime": eff_st, "log": log_p},
+                                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+                            )
+                            alive_remote = bool(chk.get("alive") or chk.get("online"))
+                            online_remote = bool(chk.get("online"))
+                        except CR.ProbeError as exc:
+                            # P1-R07：重启对账复用保活三态判定，网络/代理瞬断标 probe_error（不确定态），绝不误报 lost 停卡
+                            if exc.kind == "reclaimed":
+                                probe_reclaimed = True
+                            else:
+                                probe_err = str(exc)
+                if alive_remote:
+                    eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid or 0
+                    if eff_pid > 1:
+                        self.state.note_managed_session(sname, {"remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
+                    ack_body = {
+                        "op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True,
+                        "online": online_remote, "session_name": sname, "host_id": hid, "instance_id": iid,
+                        "pid": eff_pid,
+                    }
+                    self._deliver_ack(op_id, ack_body, record_completed=True)
+                elif probe_err is not None:
+                    # 铁律 4（P1-Q04）：重启探测瞬断保留本地 inflight_ops（keep_inflight=True），防重投时二次拉起 launch_detached
+                    ack_body = {
+                        "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
+                        "status": "probe_error", "error_kind": "probe_error",
+                        "session_name": sname, "host_id": hid, "instance_id": iid,
+                        "error": f"供给侧重启对账探测瞬断（保持 launching 待复核）：{probe_err[:160]}",
+                    }
+                    self._deliver_ack(op_id, ack_body, record_completed=False, keep_inflight=True)
+                else:
+                    ack_body = {
+                        "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
+                        "session_name": sname, "host_id": hid, "instance_id": iid,
+                        "error_kind": "reclaimed" if (probe_reclaimed or (sname not in by_name and not has_amb)) else "lost",
+                        "error": f"供给侧重启对账确认会话 {sname} 的远端统一 Agent 未在运行",
+                    }
+                    self._deliver_ack(op_id, ack_body, record_completed=True)
+                reconciled_ops.append(ack_body)
+            elif op == "stop":
+                if sname not in by_name and not has_amb:
+                    self.state.drop_managed_session(sname)
+                    ack_body = {
+                        "op_id": op_id, "op": "stop", "ok": True, "confirmed": True, "reconciled": True,
+                        "session_name": sname, "host_id": rec.get("host_id"), "instance_id": rec.get("instance_id"),
+                    }
+                elif self._is_owned_locally(sname, rec):
+                    res = stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config, wait=self.sleep)
+                    mutated_sessions = True
+                    if res.get("confirmed"):
+                        self.state.drop_managed_session(sname)
+                    ack_body = {
+                        "op_id": op_id, "op": "stop", "reconciled": True,
+                        "host_id": rec.get("host_id"), "instance_id": rec.get("instance_id"), **res,
+                    }
+                else:
+                    ack_body = {
+                        "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "reconciled": True,
+                        "session_name": sname, "error_kind": "forbidden", "error": "拒绝停止非托管且未收编的个人手工会话",
+                    }
+                self._deliver_ack(op_id, ack_body, record_completed=True)
+                reconciled_ops.append(ack_body)
+
+        self.reconciled = True
+        hb_sessions = sessions
+        hb_ok = True
+        hb_err: str | None = None
+        hb_sid, hb_sseq, hb_obs = init_sid, init_sseq, init_obs
+        if mutated_sessions:
+            # 清单 3（P1-V10）：对账期间若执行过停卡等变更，必须重新采样最新会话快照，绝不将停卡前旧快照发给服务端复活已停会话
+            fresh_s, fresh_err, _fresh_kind, fresh_sid, fresh_sseq, fresh_obs = self._sample_sessions()
+            hb_sid, hb_sseq, hb_obs = fresh_sid, fresh_sseq, fresh_obs
+            if fresh_err is None:
+                hb_sessions = fresh_s
+                sessions = fresh_s
+            else:
+                hb_sessions = []
+                hb_ok = False
+                hb_err = fresh_err
+        _host_log(f"启动对账完成（pool={self.pool_id} sessions={len(hb_sessions)} reconciled_ops={len(reconciled_ops)} ambiguous={has_amb}）")
+        self.send_heartbeat(
+            sessions=hb_sessions,
+            sessions_ok=hb_ok,
+            sessions_error=hb_err,
+            include_usage=True,
+            sample_id=hb_sid,
+            sample_seq=hb_sseq,
+            observed_at=hb_obs,
+        )
+        return {"ok": True, "sessions": sessions, "reconciled_ops": reconciled_ops}
+
+    def _exec_new(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
+        sname = str(payload.get("session_name") or "").strip()
+        accel = str(payload.get("accel") or "T4").strip()
+        high_mem = bool(payload.get("high_mem"))
+        if not sname or not CLP.is_managed_session_name(sname):
+            return {"op_id": op_id, "op": "new", "ok": False, "error_kind": "forbidden", "error": "新建托管会话名必须带 labmon-pool- 前缀"}
+        now = self.clock()
+        self.state.mark_inflight(op_id, {
+            "op": "new", "session_name": sname, "accel": accel, "high_mem": high_mem,
+            "started_at": round(now, 3), "control_gen": control_gen,
+        })
+        _host_log(f"执行抢卡 new：op_id={op_id} session={sname} accel={accel} high_mem={high_mem}")
+        argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem, colab_config=self.colab_config)
+        try:
+            rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = str(exc)
+            kind = CC.classify_error(detail, command="new")
+            return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname, "error": detail, "error_kind": kind}
+        combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
+        if rc != 0:
+            kind = CC.classify_error(combined, command="new")
+            code_map = {"capacity": 412, "limited": 429, "ineligible": 400}
+            return {
+                "op_id": op_id, "op": "new", "ok": False, "session_name": sname,
+                "error": combined or f"colab new 退出码 {rc}", "error_kind": kind,
+                **({"http_code": code_map[kind]} if kind in code_map else {}),
+            }
+        self.state.note_managed_session(sname, {"managed": True, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
+        sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
+        found = next((s for s in sessions if s["name"] == sname), None)
+        res = {
+            "op_id": op_id, "op": "new", "ok": True, "session_name": sname,
+            "endpoint": found["endpoint"] if found else "",
+            "accel": found["accel"] if found else accel,
+            "high_mem": found["high_mem"] if found else high_mem,
+        }
+        # 分配成功后采集 usage 并立刻随心跳上报驱动池账本（P2-01）
+        self.send_heartbeat(
+            sessions=sessions if ls_err is None else [],
+            sessions_ok=(ls_err is None),
+            sessions_error=ls_err,
+            include_usage=True,
+            sample_id=sid,
+            sample_seq=sseq,
+            observed_at=obs_at,
+        )
+        return res
+
+    def _exec_launch_worker(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        sname = str(payload.get("session_name") or "").strip()
+        if not sname or not self._is_owned_locally(sname, payload):
+            return {"op_id": op_id, "op": "launch_worker", "ok": False, "error_kind": "forbidden",
+                    "error": f"拒绝向未纳管个人手工会话 {sname!r} 下发 worker"}
+        hid = str(payload.get("host_id") or "").strip()
+        iid = str(payload.get("instance_id") or "").strip()
+        proj = str(payload.get("project") or "").strip()
+        agent_token = str(payload.get("agent_token") or "").strip()
+        board_url = str(payload.get("board_url") or self.transport.active_url() or "").strip()
+        if not (hid and proj and agent_token and board_url):
+            return {
+                "op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname,
+                "error_kind": "config", "error": "缺少启动统一 Agent 所需的 project/host_id/agent_token/board_url",
+            }
+        default_root = f"/tmp/labmon/{hid}/{iid}" if iid else f"/tmp/labmon/{hid}"
+        data_root = str(payload.get("data_root") or default_root).strip()
+        worker_home = str(payload.get("worker_home") or f"{data_root}/labmon").strip()
+        root_dir = str(payload.get("root") or f"{data_root}/work").strip()
+        jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
+        jobs_file = str(payload.get("jobs_file") or payload.get("jobs") or f"{root_dir}/{jobs_name}").strip()
+        par = int(payload.get("par") or 1)
+
+        env: dict[str, str] = {
+            "LABMON_AGENT_TOKEN": agent_token,
+            "LABMON_URL": board_url,
+            "LABMON_MANAGED_RELEASE": "1",
+        }
+        if payload.get("attempt_id"):
+            env["LABMON_ATTEMPT_ID"] = str(payload["attempt_id"])
+
+        argv_remote = [
+            "ephemeral",
+            "--project", proj,
+            "--host-id", hid,
+            "--worker-dir", data_root,
+            "--worker-home", worker_home,
+            "--root", root_dir,
+            "--jobs", jobs_file,
+            "--par", str(max(1, par)),
+            "--keep-vm",
+        ]
+        if iid:
+            argv_remote.extend(["--instance-id", iid])
+        if payload.get("accel"):
+            argv_remote.extend(["--accel", str(payload["accel"])])
+
+        seed_files: dict[str, str] = {}
+        line = str(payload.get("line") or "").strip()
+        if line:
+            seed_files[jobs_file] = line + "\n"
+
+        # 安全守卫：绝不让短寿命令牌进入 argv / seed_files / log 等非 env 参数
+        public_blob = "\n".join([*argv_remote, *seed_files.keys(), *seed_files.values(), str(payload.get("cwd") or "/content")])
+        if agent_token in public_blob:
+            return {
+                "op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname,
+                "error_kind": "forbidden", "error": "检测到 agent_token 残留在非 env 参数中，已拒绝启动",
+            }
+
+        log_path = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+        remote_args: dict[str, Any] = {
+            "argv": argv_remote,
+            "env": env,
+            "cwd": str(payload.get("cwd") or "/content"),
+            "log": log_path,
+            "zipapp_path": f"{LE.LAUNCH_DIR}/labmon_colab.pyz",
+            "zipapp_b64": base64.b64encode(W.worker_zipapp_bytes()).decode("ascii"),
+        }
+        if seed_files:
+            remote_args["seed_files"] = seed_files
+        # 发起远端启动前先持久化 in-flight 记录，重启对账时查 launch_check 防重复拉起第二份进程（P1-N04）
+        self.state.mark_inflight(op_id, {
+            "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
+            "log": log_path, "started_at": round(self.clock(), 3),
+        })
+        _host_log(f"启动远端统一 Agent：op_id={op_id} session={sname} host={hid} project={proj}")
+        try:
+            started = CR.exec_remote(
+                self.runner, self.colab_bin, "launch_detached", remote_args,
+                colab_config=self.colab_config, server=sname, timeout=CLN.SPAWN_TIMEOUT_S, wait=self.sleep,
+            )
+        except CR.ProbeError as exc:
+            return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(exc), "error_kind": exc.kind}
+        if started.get("error"):
+            return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(started["error"]), "error_kind": "other"}
+        valid_pid = _valid_remote_pid(started.get("pid"))
+        pid = valid_pid or 0
+        self.state.note_managed_session(sname, {
+            "managed": CLP.is_managed_session_name(sname),
+            "adopted": bool(payload.get("adopted")),
+            "host_id": hid or None,
+            "instance_id": iid or None,
+            "launch_op_id": op_id,
+            "attempt_id": str(payload.get("attempt_id") or "") or None,
+            "remote_pid": valid_pid,
+            "remote_starttime": started.get("starttime"),
+            "log": log_path,
+            "last_keepalive_at": round(self.clock(), 3),
+        })
+        return {"op_id": op_id, "op": "launch_worker", "ok": True, "online": False, "session_name": sname, "host_id": hid, "instance_id": iid, "pid": pid}
+
+    def _exec_stop(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
+        sname = str(payload.get("session_name") or "").strip()
+        hid = payload.get("host_id")
+        iid = payload.get("instance_id")
+        if not sname or not self._is_owned_locally(sname, payload):
+            return {
+                "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "session_name": sname,
+                "error_kind": "forbidden", "error": f"拒绝停止外部未纳管个人手工会话 {sname!r}",
+            }
+        self.state.mark_inflight(op_id, {
+            "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid,
+            "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
+        })
+        _host_log(f"执行两阶段停卡 stop：op_id={op_id} session={sname}")
+        res = stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config, wait=self.sleep)
+        if res.get("confirmed"):
+            sid, sseq, obs_at = self._next_sample_meta()
+            self.state.drop_managed_session(sname)
+            # 停卡确认后采集最新 usage 并立刻随心跳上报结算账本（采样时刻即时固化，P0-V03/P2-01）
+            self.send_heartbeat(
+                sessions=res.get("sessions"), sessions_ok=True, include_usage=True,
+                sample_id=sid, sample_seq=sseq, observed_at=obs_at,
+            )
+        return {"op_id": op_id, "op": "stop", "host_id": hid, "instance_id": iid, **res}
+
+    def _exec_drive_sync(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        sname = str(payload.get("session_name") or "").strip()
+        action = str(payload.get("action") or "").strip()
+        if not sname or not self._is_owned_locally(sname, payload):
+            return {"op_id": op_id, "op": "drive_sync", "ok": False, "error_kind": "forbidden", "error": "拒绝操作未纳管个人会话"}
+        provider = self.drive_auth or CD.DriveAuthProvider(remote=self.drive_remote, clock=self.clock, sleep=self.sleep)
+        try:
+            # 严格对齐 colab_drive.run_remote_drive_action 真实签名（P1-09）
+            res = CD.run_remote_drive_action(
+                action,
+                dict(payload.get("args") or {}),
+                auth_provider=provider,
+                colab_bin=self.colab_bin,
+                colab_config=self.colab_config,
+                server=sname,
+                runner=self.runner,
+            )
+            return {"op_id": op_id, "op": "drive_sync", "ok": True, "session_name": sname, "result": res}
+        except Exception as exc:  # noqa: BLE001 — Drive 同步失败结构化回传，不泄露 OAuth 凭据
+            return {"op_id": op_id, "op": "drive_sync", "ok": False, "session_name": sname, "error": provider.redact(str(exc)), "error_kind": "other"}
+
+    def handle_command(self, cmd: Mapping[str, Any]) -> dict[str, Any]:
+        """执行单条受限白名单指令并持久投递结构化 ack（幂等去重 + control_gen 校验 + 白名单校验 + pending_acks 持久化）。"""
+        op_id = str(cmd.get("op_id") or "").strip()
+        op = str(cmd.get("op") or "").strip()
+        payload = cmd.get("payload") if isinstance(cmd.get("payload"), Mapping) else {}
+        cgen = cmd.get("control_gen")
+        gen_int = int(cgen) if isinstance(cgen, int) and not isinstance(cgen, bool) else None
+
+        if op not in AG.PROVIDER_ALLOWED_OPS:
+            ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"操作 {op!r} 不在供给侧白名单内"}
+            self._deliver_ack(op_id, ack, record_completed=False)
+            return ack
+
+        prev = self.state.completed_result(op_id)
+        if prev is not None:
+            prev.pop("_done_at", None)
+            self._deliver_ack(op_id, prev, record_completed=False)
+            return prev
+
+        if not self.state.accept_control_gen(gen_int):
+            # 清单 9：旧控制代次拒绝时绝不清除本地已有 inflight_ops
+            ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "stale_gen", "error": "拒绝旧控制代次指令重放"}
+            self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
+            return ack
+
+        if op == "ping":
+            ack = {"op_id": op_id, "op": "ping", "ok": True, "version": HOST_VERSION}
+        elif op == "sessions":
+            sessions, err, kind, sid, sseq, obs_at = self._sample_sessions()
+            enriched = self._enrich_sessions(sessions) if err is None else []
+            ack = {
+                "op_id": op_id, "op": "sessions", "ok": err is None,
+                "sessions": enriched,
+                "sessions_ambiguous": _has_ambiguous_sessions(enriched),
+                "boot_id": self._boot_id,
+                "sample_id": sid,
+                "sample_seq": sseq,
+                "observed_at": obs_at,
+                **({"task_id": payload.get("task_id")} if payload.get("task_id") else {}),
+                **({"attempt_op_id": payload.get("attempt_op_id")} if payload.get("attempt_op_id") else {}),
+                **({"error": err, "error_kind": kind} if err else {}),
+            }
+        elif op == "usage":
+            usage, err, kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            ack = {"op_id": op_id, "op": "usage", "ok": err is None, "usage": usage,
+                   **({"error": err, "error_kind": kind} if err else {})}
+        elif op == "new":
+            ack = self._exec_new(op_id, payload, gen_int)
+        elif op == "launch_worker":
+            # 铁律 4（P1-Q04）：若同 op_id 仍在本地 inflight_ops 中，重投时先走远端 launch_check 探测对账而非盲目二次 launch_detached
+            inflight_rec = self.state.get_inflight(op_id)
+            if inflight_rec is not None:
+                ack, rec_done, keep_inf = self._probe_inflight_launch_worker(op_id, inflight_rec)
+                self._deliver_ack(op_id, ack, record_completed=rec_done, keep_inflight=keep_inf)
+                return ack
+            ack = self._exec_launch_worker(op_id, payload)
+        elif op == "stop":
+            ack = self._exec_stop(op_id, payload, gen_int)
+        elif op == "drive_sync":
+            ack = self._exec_drive_sync(op_id, payload)
+        elif op == "keepalive":
+            ack = self._keepalive_one(op_id, payload)
+        elif op == "adopt_check":
+            sessions, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            sname = str(payload.get("session_name") or "").strip()
+            found = next((s for s in sessions if s["name"] == sname), None)
+            ack = {"op_id": op_id, "op": "adopt_check", "ok": err is None and found is not None, "session": found,
+                   **({"error": err or f"找不到会话 {sname}", "error_kind": kind or "not_found"} if (err or not found) else {})}
+        else:
+            ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"不支持的操作：{op}"}
+
+        self._deliver_ack(op_id, ack, record_completed=True)
+        return ack
+
+    def _keepalive_one(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """严格三态保活：alive / process_dead / reclaimed / probe_error，强制透传 instance_id / launch_op_id / attempt_id（P0-N03/P0-V02）。"""
+        sname = str(payload.get("session_name") or "").strip()
+        pid = payload.get("remote_pid")
+        starttime = payload.get("remote_starttime")
+        iid = str(payload.get("instance_id") or "").strip() or None
+        lop = str(payload.get("launch_op_id") or "").strip() or None
+        aid = str(payload.get("attempt_id") or "").strip() or None
+        id_fields: dict[str, Any] = {}
+        if iid:
+            id_fields["instance_id"] = iid
+        if lop:
+            id_fields["launch_op_id"] = lop
+        if aid:
+            id_fields["attempt_id"] = aid
+        if not sname or not self._is_owned_locally(sname, payload):
+            return {"op_id": op_id, "op": "keepalive", "ok": False, "status": "forbidden", "error_kind": "forbidden", "error": "拒绝保活未纳管个人会话", **id_fields}
+        valid_pid = _valid_remote_pid(pid)
+        if valid_pid is None:
+            return {
+                "op_id": op_id, "op": "keepalive", "ok": False, "alive": None,
+                "status": "probe_error", "session_name": sname,
+                "error": "缺少有效远端 Agent PID，跳过保活探测（绝不以 PID 1 判活）",
+                "error_kind": "missing_remote_pid",
+                **id_fields,
+            }
+        check: dict[str, Any] = {"pid": valid_pid, "starttime": starttime}
+        try:
+            res = CR.exec_remote(
+                self.runner, self.colab_bin, "launch_check", check,
+                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+            )
+        except CR.ProbeError as exc:
+            if exc.kind == "reclaimed":
+                return {
+                    "op_id": op_id, "op": "keepalive", "ok": False, "alive": False,
+                    "status": "reclaimed", "session_name": sname, "error": str(exc), "error_kind": "reclaimed",
+                    **id_fields,
+                }
+            # 网络/代理/API 探测瞬断：明确标 probe_error 且 alive=None，严禁误报死亡停掉训练实例（P0-N03）
+            return {
+                "op_id": op_id, "op": "keepalive", "ok": False, "alive": None,
+                "status": "probe_error", "session_name": sname, "error": str(exc), "error_kind": exc.kind,
+                **id_fields,
+            }
+        self.state.note_managed_session(sname, {"last_keepalive_at": round(self.clock(), 3)})
+        is_alive = bool(res.get("alive"))
+        return {
+            "op_id": op_id, "op": "keepalive", "ok": True, "alive": is_alive,
+            "status": "alive" if is_alive else "process_dead", "session_name": sname,
+            **id_fields,
+        }
+
+    def keepalive_due_sessions(self) -> list[dict[str, Any]]:
+        """对本守护纳管的在线会话按 keepalive_s 周期发低频短 exec 保活；probe_error 仅记录退避，仅 process_dead/reclaimed 附带 instance_id 上报止损（P0-N03/P0-V02）。"""
+        now = self.clock()
+        out: list[dict[str, Any]] = []
+        for sname, info in self.state.managed_sessions().items():
+            if not self._is_owned_locally(sname, info):
+                continue
+            if _valid_remote_pid(info.get("remote_pid")) is None:
+                continue
+            last_k = float(info.get("last_keepalive_at") or 0)
+            if (now - last_k) < self.keepalive_s:
+                continue
+            ka_id = f"ka-{sname}-{int(now)}"
+            res = self._keepalive_one(ka_id, {
+                "session_name": sname,
+                "remote_pid": info.get("remote_pid"),
+                "remote_starttime": info.get("remote_starttime"),
+                "instance_id": info.get("instance_id"),
+                "launch_op_id": info.get("launch_op_id"),
+                "attempt_id": info.get("attempt_id"),
+                "adopted": bool(info.get("adopted")),
+            })
+            out.append(res)
+            ka_st = str(res.get("status") or "")
+            if ka_st == "probe_error":
+                _host_log(f"保活探测瞬断（不触发停卡）：session={sname} kind={res.get('error_kind')}")
+                self.state.note_managed_session(sname, {"last_keepalive_at": round(now, 3)})
+            elif ka_st in ("process_dead", "reclaimed"):
+                _host_log(f"保活探测确认会话失效：session={sname} status={ka_st}")
+                if ka_st == "reclaimed":
+                    self.state.drop_managed_session(sname)
+                self._deliver_ack(ka_id, res, record_completed=False)
+        return out
+
+    def poll_once(self) -> list[dict[str, Any]]:
+        """单轮冲刷待确认 ACK 并拉取执行挂起指令；返回已处理结果列表（同时更新失败退避状态）。"""
+        if not self.reconciled:
+            rec = self.reconcile_on_startup()
+            if not rec.get("ok"):
+                self._fail_streak += 1
+                return []
+        self._flush_pending_acks()
+        # P1-2：长轮询领单携带本机最新逻辑采样坐标 (boot_id, sample_seq, observed_at)，供服务端建立供给侧同源因果基线
+        cur_sseq = self.state.sample_seq()
+        q_parts = [f"timeout={self.poll_timeout_s:g}", f"boot_id={urllib.parse.quote(self._boot_id, safe='')}", f"sample_seq={cur_sseq}"]
+        eff_obs_t = max(float(self._last_observed_at or 0.0), float(self.clock() or 0.0))
+        if eff_obs_t > 0.0:
+            q_parts.append(f"observed_at={eff_obs_t:.6f}")
+        path = "/api/colab/provider/poll?" + "&".join(q_parts)
+        min_hop = self.poll_timeout_s + 10.0
+        code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0, min_hop_timeout=min_hop)
+        if code != 200:
+            self._fail_streak += 1
+            _host_log(f"长轮询失败（code={code} streak={self._fail_streak}）：{str(data.get('error') or '')[:120]}")
+            return []
+        self._fail_streak = 0
+        cmds = data.get("commands") if isinstance(data.get("commands"), list) else []
+        return [self.handle_command(c) for c in cmds if isinstance(c, Mapping)]
+
+    def _backoff_sleep_on_failure(self) -> None:
+        if self._fail_streak <= 0:
+            return
+        delay = min(DEFAULT_FAIL_BACKOFF_CAP_S, DEFAULT_FAIL_BACKOFF_BASE_S * (2 ** min(self._fail_streak - 1, 5)))
+        self.sleep(delay)
+
+    def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+        """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动，也绝不拿 PID 1 冒充 Agent 存活（P1-Q04/Codex R2-P2）。"""
+        sname = str(rec.get("session_name") or "").strip()
+        hid = str(rec.get("host_id") or "")
+        iid = str(rec.get("instance_id") or "")
+        loc = self.state.managed_sessions().get(sname) or {}
+        valid_pid, eff_st = _inflight_remote_proc(loc, rec, iid)
+        if valid_pid is None:
+            return (
+                {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
+                 "error_kind": "probe_error", "session_name": sname, "host_id": hid, "instance_id": iid,
+                 "error": "在途启动缺少有效 remote_pid，保持不确定态等待真实上线或超时收敛"},
+                False,
+                True,
+            )
+        default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+        log_p = str(rec.get("log") or default_log)
+        try:
+            chk = CR.exec_remote(
+                self.runner, self.colab_bin, "launch_check",
+                {"pid": valid_pid, "starttime": eff_st, "log": log_p},
+                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+            )
+        except CR.ProbeError as exc:
+            if exc.kind == "reclaimed":
+                return (
+                    {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
+                     "host_id": hid, "instance_id": iid, "error_kind": "reclaimed", "error": str(exc)},
+                    True,
+                    False,
+                )
+            return (
+                {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
+                 "error_kind": "probe_error", "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(exc)},
+                False,
+                True,
+            )
+        if chk.get("alive") or chk.get("online"):
+            eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid
+            self.state.note_managed_session(sname, {"remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
+            return (
+                {"op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True, "online": bool(chk.get("online")),
+                 "session_name": sname, "host_id": hid, "instance_id": iid, "pid": eff_pid},
+                True,
+                False,
+            )
+        return (
+            {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
+             "host_id": hid, "instance_id": iid, "error_kind": "lost", "error": f"远端探测确认会话 {sname} 统一 Agent 未运行"},
+            True,
+            False,
+        )
+
+    def _heartbeat_loop(self) -> None:
+        """铁律 4 + 点 8（P1-Q05/P1-V06/P1-N04）：纯心跳独立后台线程，仅采 sessions 与读统计缓存发送，彻底解耦长轮询、保活与低频统计扫描。"""
+        while not self.stop_ev.wait(timeout=self.heartbeat_s):
+            if not self.reconciled:
+                continue
+            try:
+                self.send_heartbeat(include_usage=False)
+            except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
+                _host_log(f"独立心跳线程异常：{str(exc)[:120]}")
+
+    def _keepalive_loop(self) -> None:
+        """清单 10（P1-V06）：独立后台低频保活线程，即使单卡探测阻塞或慢重试也绝不拖慢心跳线程或长轮询。"""
+        wake_s = max(0.05, min(self.keepalive_s, 30.0))
+        while not self.stop_ev.wait(timeout=wake_s):
+            if not self.reconciled:
+                continue
+            try:
+                self.keepalive_due_sessions()
+            except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
+                _host_log(f"独立保活线程异常：{str(exc)[:120]}")
+
+    def _stats_loop(self) -> None:
+        """点 8（P1-N04）：独立后台低频统计线程，异步刷新 usage 与 Drive 空间缓存，绝不拖慢周期心跳。"""
+        wake_s = max(1.0, min(self.usage_sync_s, 60.0))
+        while not self.stop_ev.is_set():
+            self._stats_wake.wait(timeout=wake_s)
+            self._stats_wake.clear()
+            if self.stop_ev.is_set():
+                break
+            if not self.reconciled:
+                continue
+            try:
+                self._refresh_usage_and_drive_cache(force=False)
+            except Exception as exc:  # noqa: BLE001 — 统计线程异常记日志不退出线程
+                _host_log(f"独立统计线程异常：{str(exc)[:120]}")
+
+    def run_forever(self, *, once: bool = False) -> int:
+        """前台主循环：重启对账 + 独立纯心跳线程 + 独立保活线程 + 独立低频统计线程（四链路解耦，P1-Q05/P1-V06/P1-N04）+ 长轮询 + 失败指数退避。"""
+        def _on_sig(signum: int, _frame: Any) -> None:
+            self.stop_ev.set()
+            self._stats_wake.set()
+
+        is_main = threading.current_thread() is threading.main_thread()
+        prev = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) if is_main else None
+        if is_main:
+            signal.signal(signal.SIGTERM, _on_sig)
+            signal.signal(signal.SIGINT, _on_sig)
+        _host_log(f"启动 Colab 池供给侧守护（pool={self.pool_id} urls={len(self.transport.urls)}）")
+        hb_thread: threading.Thread | None = None
+        ka_thread: threading.Thread | None = None
+        st_thread: threading.Thread | None = None
+        if not once:
+            hb_thread = threading.Thread(target=self._heartbeat_loop, name=f"colab-hb-{self.pool_id}", daemon=True)
+            ka_thread = threading.Thread(target=self._keepalive_loop, name=f"colab-ka-{self.pool_id}", daemon=True)
+            st_thread = threading.Thread(target=self._stats_loop, name=f"colab-st-{self.pool_id}", daemon=True)
+            hb_thread.start()
+            ka_thread.start()
+            st_thread.start()
+        last_hb = 0.0
+        try:
+            while not self.stop_ev.is_set():
+                if not self.reconciled:
+                    rec = self.reconcile_on_startup()
+                    if not rec.get("ok"):
+                        self._fail_streak += 1
+                        if once:
+                            return 3
+                        self._backoff_sleep_on_failure()
+                        continue
+                    self._fail_streak = 0
+                    last_hb = self.clock()
+                self.poll_once()
+                now = self.clock()
+                if once:
+                    self.keepalive_due_sessions()
+                if (now - last_hb) >= self.heartbeat_s:
+                    hb_code, _ = self.send_heartbeat(include_usage=False)
+                    if hb_code == 200:
+                        last_hb = now
+                    elif self._fail_streak == 0:
+                        self._fail_streak += 1
+                if once:
+                    return 0
+                if self._fail_streak > 0:
+                    self._backoff_sleep_on_failure()
+            return 0
+        finally:
+            self.stop_ev.set()
+            self._stats_wake.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=2.0)
+            if ka_thread is not None:
+                ka_thread.join(timeout=2.0)
+            if st_thread is not None:
+                st_thread.join(timeout=2.0)
+            if prev is not None:
+                signal.signal(signal.SIGTERM, prev[0])
+                signal.signal(signal.SIGINT, prev[1])
+
+
+# ==============================================================================
+# 本机常驻服务托管（macOS launchd + caffeinate / Linux systemd --user）与 CLI
+# ==============================================================================
+
+def host_service_paths(pool_id: str, *, manager: str | None = None) -> dict[str, Any]:
+    """返回供给侧本机常驻守护的服务名、配置文件路径与日志路径（唯一实现）。"""
+    mgr = manager or SV.MANAGER
+    slug = _pool_slug(pool_id)
+    label = f"com.labmon.colab-host.{slug}"
+    unit = f"labmon-colab-host-{slug}.service"
+    plist = Path(f"~/Library/LaunchAgents/{label}.plist").expanduser()
+    unit_file = Path(f"~/.config/systemd/user/{unit}").expanduser()
+    log_path = (
+        Path(f"~/Library/Logs/labmon-colab-host-{slug}.log").expanduser()
+        if mgr == "launchd"
+        else state_root() / f"colab-host-{slug}.log"
+    )
+    return {"manager": mgr, "label": label, "unit": unit, "plist": plist, "unit_file": unit_file, "log": log_path}
+
+
+def build_host_run_args(
+    *,
+    pool_id: str,
+    urls: Sequence[str],
+    token_file: Path,
+    colab_bin: str | None = None,
+    colab_config: str | None = None,
+    drive_remote: str | None = None,
+    pool_root: str | None = None,
+    ca: str | None = None,
+    python_exe: str | None = None,
+    with_caffeinate: bool = False,
+) -> list[str]:
+    """构造常驻启动参数（明文令牌绝不进命令行，仅传 0600 权限的 --token-file）。"""
+    args = [python_exe or sys.executable, "-u", "-m", "labmon", "colab", "host", "run",
+            "--pool", CLP.canonical_pool_id(pool_id), "--token-file", str(token_file)]
+    for u in urls:
+        args.extend(["--url", str(u).strip()])
+    if ca:
+        args.extend(["--ca", str(ca)])
+    if colab_bin:
+        args.extend(["--colab-bin", str(colab_bin)])
+    if colab_config:
+        args.extend(["--colab-config", str(colab_config)])
+    if drive_remote:
+        args.extend(["--drive-remote", str(drive_remote)])
+    if pool_root:
+        args.extend(["--pool-root", str(pool_root)])
+    if with_caffeinate:
+        return ["/usr/bin/caffeinate", "-s", *args]
+    return args
+
+
+def build_launchd_plist(pool_id: str, args: Sequence[str], log_path: Path) -> bytes:
+    """生成 macOS launchd plist（配合 /usr/bin/caffeinate -s 防休眠，明文令牌不进 plist）。"""
+    info = host_service_paths(pool_id, manager="launchd")
+    return plistlib.dumps({
+        "Label": info["label"],
+        "ProgramArguments": list(args),
+        "WorkingDirectory": str(Path.home()),
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 15,
+        "StandardOutPath": str(log_path),
+        "StandardErrorPath": str(log_path),
+        "EnvironmentVariables": {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + str(Path.home() / ".local" / "bin"),
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+        },
+    })
+
+
+def build_systemd_unit(pool_id: str, args: Sequence[str], log_path: Path) -> str:
+    """生成 Linux/WSL systemd --user 单元（开机自启依赖 linger，明文令牌不进 unit）。"""
+    exec_line = " ".join(SV._sd_arg(a) for a in args)
+    return (
+        f"[Unit]\nDescription=labmon Colab 池供给侧守护 ({pool_id})\nAfter=network-online.target\n\n"
+        f"[Service]\nExecStart={exec_line}\nWorkingDirectory={Path.home()}\n"
+        "Environment=PYTHONUNBUFFERED=1\nEnvironment=PYTHONUTF8=1\n"
+        f"Environment=PATH={Path.home() / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n"
+        f"Restart=always\nRestartSec=15\nStandardOutput=append:{log_path}\nStandardError=append:{log_path}\n\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+
+
+def _resolve_urls_and_ca(
+    explicit_urls: Sequence[str] | None,
+    explicit_ca: str | None,
+) -> tuple[list[str], str | None, list[dict[str, Any]]]:
+    """解析看板多入口（直接兼容 client.servers() 返回的 {url, ctx} 结构，P2-06）。"""
+    urls = [u.strip() for u in (explicit_urls or ()) if u and u.strip()]
+    ca = explicit_ca
+    srvs: list[dict[str, Any]] = []
+    if not urls:
+        try:
+            raw_srvs = CL.servers()
+            srvs = [dict(s) for s in raw_srvs if isinstance(s, Mapping) and s.get("url")]
+            urls = [str(s["url"]) for s in srvs]
+        except Exception:  # noqa: BLE001
+            urls = []
+            srvs = []
+    return urls, ca, srvs
+
+
+def _read_provider_token(token_arg: str | None, token_file: Path | None) -> str:
+    tok = (token_arg or os.environ.get("LABMON_COLAB_HOST_TOKEN") or "").strip()
+    if not tok and token_file is not None and token_file.is_file():
+        tok = token_file.read_text(encoding="utf-8").strip()
+    return tok
+
+
+def install_service(
+    *,
+    pool_id: str,
+    urls: Sequence[str],
+    token: str,
+    ca: str | None = None,
+    colab_bin: str | None = None,
+    colab_config: str | None = None,
+    drive_remote: str | None = None,
+    pool_root: str | None = None,
+    manager: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """将 `labmon colab host` 安装为 macOS launchd(+caffeinate) 或 Linux systemd --user 常驻服务。"""
+    pid = CLP.canonical_pool_id(pool_id)
+    if not token.startswith(AG.PROVIDER_TOKEN_PREFIX):
+        raise ValueError("供给侧令牌格式不对（需 lmcp_ 前缀）")
+    info = host_service_paths(pid, manager=manager)
+    tok_path = default_host_token_path(pid)
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(tok_path, token.strip() + "\n", mode=0o600)
+    info["log"].parent.mkdir(parents=True, exist_ok=True)
+    mgr = info["manager"]
+    args = build_host_run_args(
+        pool_id=pid, urls=urls, token_file=tok_path, colab_bin=colab_bin,
+        colab_config=colab_config, drive_remote=drive_remote, pool_root=pool_root,
+        ca=ca, with_caffeinate=(mgr == "launchd"),
+    )
+    exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
+    if mgr == "launchd":
+        plist_p: Path = info["plist"]
+        plist_p.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(plist_p, build_launchd_plist(pid, args, info["log"]), mode=0o644)
+        dom = SV._domain()
+        exec_fn(["launchctl", "bootout", f"{dom}/{info['label']}"])
+        r = exec_fn(["launchctl", "bootstrap", dom, str(plist_p)])
+        if r.returncode != 0:
+            raise RuntimeError(f"launchctl bootstrap 失败：{r.stderr.strip()}")
+        return {"ok": True, "manager": mgr, "config_path": str(plist_p), "token_file": str(tok_path), "log": str(info["log"])}
+    unit_p: Path = info["unit_file"]
+    unit_p.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(unit_p, build_systemd_unit(pid, args, info["log"]), mode=0o644)
+    for step in (["systemctl", "--user", "daemon-reload"],
+                 ["systemctl", "--user", "enable", info["unit"]],
+                 ["systemctl", "--user", "restart", info["unit"]]):
+        r = exec_fn(step)
+        if r.returncode != 0:
+            raise RuntimeError(f"{' '.join(step)} 失败：{r.stderr.strip()}")
+    return {"ok": True, "manager": mgr, "config_path": str(unit_p), "token_file": str(tok_path), "log": str(info["log"])}
+
+
+def uninstall_service(
+    pool_id: str,
+    *,
+    manager: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """停止并移除 `labmon colab host` 的系统常驻托管配置。"""
+    pid = CLP.canonical_pool_id(pool_id)
+    info = host_service_paths(pid, manager=manager)
+    mgr = info["manager"]
+    exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
+    if mgr == "launchd":
+        exec_fn(["launchctl", "bootout", f"{SV._domain()}/{info['label']}"])
+        info["plist"].unlink(missing_ok=True)
+        cfg_p = info["plist"]
+    else:
+        exec_fn(["systemctl", "--user", "disable", "--now", info["unit"]])
+        info["unit_file"].unlink(missing_ok=True)
+        exec_fn(["systemctl", "--user", "daemon-reload"])
+        cfg_p = info["unit_file"]
+    return {"ok": True, "manager": mgr, "removed": str(cfg_p)}
+
+
+def service_status(
+    pool_id: str,
+    *,
+    manager: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """查看本机供给侧常驻守护安装、运行状态与本地对账状态。"""
+    pid = CLP.canonical_pool_id(pool_id)
+    info = host_service_paths(pid, manager=manager)
+    mgr = info["manager"]
+    cfg_p: Path = info["plist"] if mgr == "launchd" else info["unit_file"]
+    installed = cfg_p.exists()
+    state_p = default_host_state_path(pid)
+    lstate = ProviderLocalState(state_p, pid)
+    running = False
+    detail = "未安装"
+    if installed:
+        exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
+        if mgr == "launchd":
+            r = exec_fn(["launchctl", "print", f"{SV._domain()}/{info['label']}"])
+            running = "state = running" in (r.stdout or "")
+            detail = "running" if running else "stopped"
+        else:
+            r = exec_fn(["systemctl", "--user", "is-active", info["unit"]])
+            detail = (r.stdout or "").strip() or "inactive"
+            running = detail == "active"
+    return {
+        "pool_id": pid,
+        "manager": mgr,
+        "installed": installed,
+        "running": running,
+        "state": detail,
+        "config_path": str(cfg_p),
+        "log": str(info["log"]),
+        "control_gen": lstate.control_gen(),
+        "inflight_ops": len(lstate.inflight_items()),
+        "managed_sessions": list(lstate.managed_sessions().keys()),
+    }
+
+
+def host_cli(argv: list[str]) -> int:
+    """`labmon colab host {run,install,uninstall,status,token}` CLI 入口。"""
+    ap = argparse.ArgumentParser(
+        prog="labmon colab host",
+        description="Colab 池供给侧本机常驻守护（Google OAuth 凭据永不离本机，出站 HTTPS 长轮询免公网暴露）",
+    )
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
+        p.add_argument("--url", action="append", default=None, help="看板根地址（可重复传多个用于主备切流；缺省读 client.toml）")
+        p.add_argument("--ca", default=None, help="内网私有 CA 证书路径（缺省读 client.toml）")
+        p.add_argument("--colab-bin", default=None, help="google-colab-cli 路径（默认自动查找）")
+        p.add_argument("--colab-config", default=None, help="透传给 `colab --config <PATH>`")
+        p.add_argument("--drive-remote", default=None, help="本机 rclone Drive 远端名（可选，仅本机刷短时 token 与查池空间）")
+        p.add_argument("--pool-root", default=None, help="共享池 Drive 根目录（如 labmon_pool）")
+
+    p_run = sub.add_parser("run", help="前台运行供给侧守护（先只读对账再接新单）")
+    _add_common(p_run)
+    p_run.add_argument("--token", default=None, help="Provider 令牌（推荐用 --token-file 或 LABMON_COLAB_HOST_TOKEN）")
+    p_run.add_argument("--token-file", default=None, help="存放 Provider 令牌的文件（0600 权限）")
+    p_run.add_argument("--once", action="store_true", help="对账并执行一轮轮询后退出（调试用）")
+
+    p_inst = sub.add_parser("install", help="安装为本机常驻守护（macOS launchd+caffeinate / Linux systemd --user）")
+    _add_common(p_inst)
+    p_inst.add_argument("--token", default=None, help="Provider 令牌（缺省读 LABMON_COLAB_HOST_TOKEN 或已有 token 文件）")
+    p_inst.add_argument("--token-file", default=None, help="从文件读取 Provider 令牌")
+
+    p_un = sub.add_parser("uninstall", help="卸载本机常驻守护")
+    p_un.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
+
+    p_st = sub.add_parser("status", help="查看本机常驻守护状态与本地对账记录")
+    p_st.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
+    p_st.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_tok = sub.add_parser("token", help="向看板颁发、轮换或撤销 Colab 池供给侧受限令牌（仅池主）")
+    p_tok.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
+    p_tok.add_argument("--rotate", action="store_true", help="轮换现有令牌")
+    p_tok.add_argument("--revoke", action="store_true", help="撤销现有令牌")
+    p_tok.add_argument("--save", action="store_true", help="颁发后将明文令牌以 0600 权限保存到本机默认 token 文件")
+
+    a = ap.parse_args(argv)
+    try:
+        pid = CLP.canonical_pool_id(a.pool)
+    except CLP.ColabPoolError as exc:
+        print(f"[labmon] {exc.msg}", file=sys.stderr)
+        return 2
+
+    if a.sub == "uninstall":
+        res = uninstall_service(pid)
+        print(f"[labmon] 已卸载 Colab 供给侧守护（{res['manager']}：{res['removed']}）")
+        return 0
+    if a.sub == "status":
+        st = service_status(pid)
+        if a.json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[labmon] Colab 供给侧守护 {pid}：{st['state']}（{st['manager']}，已安装={st['installed']}，"
+                f"control_gen={st['control_gen']}，在途操作={st['inflight_ops']}，托管会话={len(st['managed_sessions'])}）；日志 {st['log']}"
+            )
+        return 0 if st["running"] else 1
+    if a.sub == "token":
+        body: dict[str, Any] = {"action": "revoke" if a.revoke else "issue", "rotate": bool(a.rotate)}
+        try:
+            resp = CL.call("POST", f"/api/colab/pools/{pid}/provider/token", body, timeout=30)
+        except (CL.Failed, CL.Unreachable) as exc:
+            print(f"[labmon] 供给侧令牌操作失败：{exc}", file=sys.stderr)
+            return 3
+        if a.revoke:
+            print(f"[labmon] 已撤销 {pid} 的供给侧令牌")
+            return 0
+        raw_tok = str(resp.get("token") or "")
+        if a.save and raw_tok:
+            tf = default_host_token_path(pid)
+            tf.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(tf, raw_tok + "\n", mode=0o600)
+            print(f"[labmon] 已为 {pid} 颁发供给侧令牌并保存至 {tf}（0600）")
+        else:
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0
+
+    urls, ca, srvs = _resolve_urls_and_ca(a.url, a.ca)
+    if not urls:
+        print("[labmon] 未找到看板地址：请先 `labmon login` 或传 `--url <看板地址>`", file=sys.stderr)
+        return 2
+    tf = Path(a.token_file).expanduser() if a.token_file else default_host_token_path(pid)
+    tok = _read_provider_token(a.token, tf)
+    if not tok:
+        print(f"[labmon] 缺少供给侧令牌：请先运行 `labmon colab host token --pool {pid} --save`，或设置 LABMON_COLAB_HOST_TOKEN", file=sys.stderr)
+        return 2
+    if a.sub == "install":
+        try:
+            # 未显式传 --url 时不写死 --url，运行时经 client.servers() 自动发现并保留逐入口 SSLContext（P2-06/盲区2）
+            inst_urls = list(a.url) if a.url else []
+            res = install_service(
+                pool_id=pid, urls=inst_urls, token=tok, ca=ca,
+                colab_bin=a.colab_bin, colab_config=a.colab_config,
+                drive_remote=a.drive_remote, pool_root=a.pool_root,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"[labmon] 安装供给侧守护失败：{exc}", file=sys.stderr)
+            return 3
+        print(f"[labmon] 已安装并启动 Colab 供给侧守护（{res['manager']}：{res['config_path']}；日志 {res['log']}）")
+        return 0
+
+    try:
+        exe = EP.find_colab_bin(a.colab_bin)
+    except FileNotFoundError as exc:
+        print(f"[labmon] {exc}", file=sys.stderr)
+        return 3
+    daemon = ColabHostDaemon(
+        pool_id=pid, urls=urls, token=tok, ca=ca, servers=srvs or None,
+        colab_bin=exe, colab_config=a.colab_config,
+        drive_remote=a.drive_remote, pool_root=a.pool_root,
+    )
+    return daemon.run_forever(once=bool(a.once))

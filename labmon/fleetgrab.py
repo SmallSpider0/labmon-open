@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import random
 import secrets
-from collections.abc import Container, Mapping
+from collections.abc import Container, Mapping, Sequence
 from typing import Any, Callable
 
 from . import caps as CAP
@@ -423,15 +423,36 @@ def _parse_priority(raw_val: object, default: int = 50) -> int:
     return _parse_int_strict(raw_val, "优先级", MIN_PRIORITY, MAX_PRIORITY)
 
 
-def _task_priority(task: dict[str, Any]) -> int:
-    """读取任务优先级数值，严格保留 0（最高优先级），不以 falsy 逻辑吞掉 0。"""
+def task_priority(task: dict[str, Any]) -> int:
+    """读取任务优先级数值，严格保留 0（最高优先级），不以 falsy 逻辑吞掉 0（fleetgrab 与 colabpool 共用唯一实现）。"""
     raw = task.get("priority")
     return 50 if raw is None else int(raw)
 
 
-def _task_sort_key(task: dict[str, Any]) -> tuple[int, float, str]:
-    """抢卡任务统一稳定排序键：(priority, created_at, id)。"""
-    return (_task_priority(task), float(task.get("created_at") or 0), str(task.get("id") or ""))
+def task_sort_key(task: dict[str, Any]) -> tuple[int, float, str]:
+    """抢卡任务统一稳定排序键：(priority, created_at, id)（fleetgrab 与 colabpool 共用唯一实现）。"""
+    return (task_priority(task), float(task.get("created_at") or 0), str(task.get("id") or ""))
+
+
+def backoff_with_jitter(
+    streak: int,
+    *,
+    base_s: float = 30.0,
+    cap_s: float = 900.0,
+    jitter_frac: float = 0.25,
+    rng: random.Random | None = None,
+) -> int:
+    """指数退避 + 抖动（唯一实现，供 429 限流与通用退避复用）：base_s * 2**(streak-1)，封顶 cap_s。"""
+    step = max(1, int(streak))
+    raw = min(float(cap_s), float(base_s) * (2.0 ** min(step - 1, 10)))
+    if jitter_frac > 0:
+        gen = rng if rng is not None else random
+        raw *= 1.0 + gen.uniform(0.0, float(jitter_frac))
+    return max(1, round(min(float(cap_s), raw)))
+
+
+_task_priority = task_priority
+_task_sort_key = task_sort_key
 
 
 def _normalize_mode(raw: object) -> str:
@@ -1399,6 +1420,49 @@ def reserved_gpus_by_class(cfg: dict, *, exclude_task_id: str | None = None,
     return priv_r, pub_r
 
 
+def apply_lease_owner_guard(
+    st: dict[str, Any],
+    owner_id: str,
+    now: float,
+    *,
+    on_reset_waiting: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """检测并冻结主备切换后的在途/待抢任务（唯一实现，fleetgrab 与 colabpool 共用）：
+    - 首次无 owner 或无活跃任务时只记录 owner_id；
+    - 切主时 submitting/handoff/retiring 或 submit_sent=True 冻结为 needs_reconcile，waiting/running 转 paused。"""
+    prev_owner = st.get("lease_owner")
+    if prev_owner == owner_id:
+        return False, []
+    tasks = st.get("tasks") or []
+    open_tasks = [t for t in tasks if t.get("status") not in TERMINAL_STATUSES]
+    if not prev_owner or not open_tasks:
+        st["lease_owner"] = owner_id
+        return False, []
+    ts = round(now)
+    affected: list[dict[str, Any]] = []
+    for task in tasks:
+        status = task.get("status")
+        if status in TERMINAL_STATUSES:
+            continue
+        att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
+        if status in ("submitting", "handoff", "retiring") or (att and att.get("submit_sent") and not att.get("refused")):
+            if status != "cleanup_failed":
+                task["status"] = "needs_reconcile"
+            task["last_note"] = "检测到主备切换且存在在途提交记录，已冻结等待人工核对"
+        elif status in ("waiting", "running"):
+            task["status"] = "paused"
+            if on_reset_waiting is not None:
+                on_reset_waiting(task)
+            task["last_note"] = "检测到主备切换，已自动暂停，请人工核对后恢复"
+        else:
+            continue
+        task["rev"] = int(task.get("rev") or 0) + 1
+        task["updated_at"] = ts
+        affected.append(copy.deepcopy(task))
+    st["lease_owner"] = owner_id
+    return bool(affected), affected
+
+
 def check_lease_owner(owner_id: str, now: float) -> tuple[bool, list[dict[str, Any]]]:
     """检测主备切换：若上次操作节点变更，自动暂停全部待抢任务、冻结已提交任务，绝不盲目双节点重复提交。
     返回 (是否发生切换, 受影响任务列表)。"""
@@ -1415,31 +1479,11 @@ def check_lease_owner(owner_id: str, now: float) -> tuple[bool, list[dict[str, A
         edit_state(lambda d: d.update(lease_owner=owner_id))
         return False, []
 
-    ts = round(now)
     affected: list[dict[str, Any]] = []
 
     def _pause_all(d: dict[str, Any]) -> None:
-        if d.get("lease_owner") == owner_id:
-            return
-        for task in d["tasks"]:
-            status = task.get("status")
-            if status in TERMINAL_STATUSES:
-                continue
-            att = task.get("attempt") if isinstance(task.get("attempt"), dict) else None
-            if status in ("submitting", "handoff", "retiring") or (att and att.get("submit_sent") and not att.get("refused")):
-                if status != "cleanup_failed":
-                    task["status"] = "needs_reconcile"
-                task["last_note"] = "检测到主备切换且存在在途提交记录，已冻结等待人工核对"
-            elif status in ("waiting", "running"):
-                task["status"] = "paused"
-                reset_unsubmitted_match(task)
-                task["last_note"] = "检测到主备切换，已自动暂停，请人工核对后恢复"
-            else:
-                continue
-            task["rev"] = int(task.get("rev") or 0) + 1
-            task["updated_at"] = ts
-            affected.append(copy.deepcopy(task))
-        d["lease_owner"] = owner_id
+        _changed, items = apply_lease_owner_guard(d, owner_id, now, on_reset_waiting=reset_unsubmitted_match)
+        affected.extend(items)
 
     edit_state(_pause_all)
     return bool(affected), affected
@@ -1674,6 +1718,45 @@ def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None
     return edit_state(_mutate)
 
 
+def apply_task_error_streak(
+    task: dict[str, Any],
+    err: str,
+    now: float,
+    *,
+    count_error: bool = True,
+    max_streak: int = MAX_ERR_STREAK,
+    backoff_s: Sequence[int] = RETRY_BACKOFF_S,
+    last_reason: str | None = None,
+    on_reset: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[bool, int]:
+    """统一连续错累计与 MAX_ERR_STREAK 熔断 tripped 转换（唯一实现，fleetgrab 与 colabpool 共用）。"""
+    ts = round(now)
+    was_tripped = str(task.get("status") or "") == "tripped"
+    cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
+    task["err_count"] = cnt
+    task["last_err"] = err
+    if last_reason is not None:
+        task["last_reason"] = last_reason
+    if on_reset is not None:
+        on_reset(task)
+    task["updated_at"] = ts
+    task["rev"] = int(task.get("rev") or 0) + 1
+    if task.pop("pause_requested", False):
+        task["status"] = "paused"
+        task["last_note"] = f"已按请求暂停（上次错误：{err}）"
+        return False, cnt
+    if cnt >= max_streak:
+        task["status"] = "tripped"
+        task["next_retry_at"] = None
+        task["last_note"] = f"连续 {cnt} 次非满卡错误，已自动暂停：{err}"
+        return (not was_tripped), cnt
+    delay = backoff_s[min(max(cnt - 1, 0), len(backoff_s) - 1)] if backoff_s else 120
+    task["status"] = "waiting"
+    task["next_retry_at"] = ts + int(delay)
+    task["last_note"] = f"提交前遇错（第 {cnt}/{max_streak} 次），稍后自动重试：{err}"
+    return False, cnt
+
+
 def record_task_error(
     task_id: str,
     err: str,
@@ -1688,8 +1771,6 @@ def record_task_error(
     """记录提交前非满卡错误：锁内严格校验预期状态/rev/attempt_id，绝不把已取消/暂停/终结/已提交任务复活。
     累计达到 MAX_ERR_STREAK（3）次自动转 tripped 并告警，否则进入短退避回到 waiting。
     返回 (newly_tripped, err_count, task_copy)。"""
-    ts = round(now)
-
     def _mutate(st: dict[str, Any]) -> tuple[bool, int, dict[str, Any]]:
         task = _find_task(st, task_id)
         cur_status = str(task.get("status") or "")
@@ -1702,29 +1783,11 @@ def record_task_error(
             return False, int(task.get("err_count") or 0), copy.deepcopy(task)
         if att and att.get("submit_sent") and not att.get("refused"):
             return False, int(task.get("err_count") or 0), copy.deepcopy(task)
-        was_tripped = cur_status == "tripped"
-        cnt = int(task.get("err_count") or 0) + (1 if count_error else 0)
-        task["err_count"] = cnt
-        task["last_err"] = err
-        if last_reason is not None:
-            task["last_reason"] = last_reason
-        reset_unsubmitted_match(task)
-        task["updated_at"] = ts
-        task["rev"] = int(task.get("rev") or 0) + 1
-        if task.pop("pause_requested", False):
-            task["status"] = "paused"
-            task["last_note"] = f"已按请求暂停（上次错误：{err}）"
-            return False, cnt, copy.deepcopy(task)
-        if cnt >= MAX_ERR_STREAK:
-            task["status"] = "tripped"
-            task["next_retry_at"] = None
-            task["last_note"] = f"连续 {cnt} 次非满卡错误，已自动暂停：{err}"
-            return (not was_tripped), cnt, copy.deepcopy(task)
-        delay = RETRY_BACKOFF_S[min(max(cnt - 1, 0), len(RETRY_BACKOFF_S) - 1)]
-        task["status"] = "waiting"
-        task["next_retry_at"] = ts + delay
-        task["last_note"] = f"提交前遇错（第 {cnt}/{MAX_ERR_STREAK} 次），稍后自动重试：{err}"
-        return False, cnt, copy.deepcopy(task)
+        tripped, cnt = apply_task_error_streak(
+            task, err, now,
+            count_error=count_error, last_reason=last_reason, on_reset=reset_unsubmitted_match,
+        )
+        return tripped, cnt, copy.deepcopy(task)
 
     return edit_state(_mutate)
 
