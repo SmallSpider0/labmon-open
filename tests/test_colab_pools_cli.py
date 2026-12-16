@@ -20,6 +20,7 @@ from labmon import queuectl as QCTL
 from labmon import serve as SV
 from labmon import users as U
 from labmon.state import write_atomic
+from tests.fixtures import join_colab_pool
 from tests import fixtures
 from tests.sizes import MediumTest, SmallTest
 
@@ -162,7 +163,7 @@ class ColabPoolsCliIntegrationTest(MediumTest):
             {"max_concurrent": 2, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
             who=alice, t=T0,
         )
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         EP.save_colab(
             "alice",
             {"balance": 95.5, "rate": 2.0, "active": 1, "updated": T0, "subscription": {"grant_day": 15, "monthly_cu": 500}},
@@ -215,7 +216,7 @@ class ColabPoolsCliIntegrationTest(MediumTest):
         self.assertIn("暂无可用 Colab 池", out0)
         rc0j, out0j, _ = _run_cli(["colab", "pools", "--json"], port=self.port, token=self.tok_carol)
         self.assertEqual(rc0j, 0)
-        self.assertEqual(json.loads(out0j), {"pools": []})
+        self.assertEqual(json.loads(out0j), {"pools": [], "invitations": []})
         rc0a, out0a, _ = _run_cli(["colab", "pools", "--all"], port=self.port, token=self.tok_carol)
         self.assertEqual(rc0a, 0)
         self.assertIn("colab:carol", out0a)

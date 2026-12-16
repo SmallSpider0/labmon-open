@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
 DB_NAME = "labmon.db"
@@ -594,6 +594,75 @@ _SCHEMA_STEPS = {
         "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_pool_t ON colab_cu_ledger(pool_id, t1 DESC)",
         "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_user_t ON colab_cu_ledger(pool_id, user, t1 DESC)",
         "CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_attempt ON colab_cu_ledger(attempt_id)",
+    ),
+    6: (
+        """
+        CREATE TABLE IF NOT EXISTS account_google (
+            user TEXT PRIMARY KEY COLLATE NOCASE,
+            google_email TEXT,
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at REAL NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS colab_pool_invites (
+            invite_id TEXT PRIMARY KEY,
+            pool_id TEXT NOT NULL
+                REFERENCES colab_pools(pool_id)
+                ON DELETE CASCADE,
+            user TEXT NOT NULL COLLATE NOCASE,
+            invited_by TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            UNIQUE(pool_id, user)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_colab_invites_user
+            ON colab_pool_invites(user, created_at)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS colab_drive_shares (
+            pool_id TEXT NOT NULL,
+            user TEXT NOT NULL COLLATE NOCASE,
+
+            binding_id TEXT NOT NULL,
+            accepted_invite TEXT,
+            retired INTEGER NOT NULL DEFAULT 0,
+            op_generation INTEGER,
+            op_email TEXT,
+            uncertain_email TEXT,
+            last_op TEXT,
+            generation INTEGER NOT NULL DEFAULT 1,
+
+            desired_email TEXT,
+            granted_email TEXT,
+
+            folder_id TEXT,
+            web_view_link TEXT,
+            permission_id TEXT,
+
+            managed_permission INTEGER NOT NULL DEFAULT 0,
+
+            state TEXT NOT NULL,
+            op_id TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at REAL,
+            error_code TEXT,
+
+            updated_at REAL NOT NULL,
+
+            PRIMARY KEY(pool_id, user)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_colab_drive_shares_due
+            ON colab_drive_shares(pool_id, state, next_retry_at)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_drive_shares_op
+            ON colab_drive_shares(op_id)
+            WHERE op_id IS NOT NULL
+        """,
     ),
 }
 

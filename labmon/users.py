@@ -231,6 +231,55 @@ def account(name: str | None) -> dict | None:
     return {"name": k, "role": users[k].get("role")} if k else None
 
 
+def normalize_google_email(value: object) -> str | None:
+    """只检查单个收件地址的格式，不猜测 Google 账号归属。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and not re.search(r"[\x00-\x1f\x7f]", value):
+        addr = value.strip()
+        local, _, domain = addr.partition("@")
+        atom = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+        label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        if (len(addr) <= 254 and len(local) <= 64 and re.fullmatch(atom + r"(?:\." + atom + ")*", local)
+                and re.fullmatch(label + r"(?:\." + label + ")+", domain) and not domain.split(".")[-1].isdigit()):
+            return local + "@" + domain.lower()
+    raise Denied(400, "请填写有效的 Google 邮箱")
+
+
+def get_google_email(name: str) -> dict:
+    with DB.colab_read_conn() as conn:
+        row = (conn.execute("SELECT google_email,revision FROM account_google WHERE user=?", (name,)).fetchone()
+               if conn is not None and DB._has_table(conn, "account_google") else None)
+    return dict(ok=True, google_email=row[0] if row else None, revision=row[1] if row else 0)
+
+
+def _save_google_email(conn, name, email, now):
+    from .colab_pool.sharing import set_share_target_in_tx
+    row = conn.execute("SELECT google_email, revision FROM account_google WHERE user=?", (name,)).fetchone()
+    old, revision = row or (None, 0)
+    if email == old:
+        return dict(ok=True, google_email=email, revision=revision, affected_pools=0)
+    conn.execute("""INSERT INTO account_google VALUES (?,?,?,?) ON CONFLICT(user) DO UPDATE SET
+                    google_email=excluded.google_email, revision=excluded.revision, updated_at=excluded.updated_at""",
+                 (name, email, revision+1, now))
+    pools = conn.execute("SELECT pool_id FROM colab_pool_members WHERE LOWER(user)=? AND role='member'", (name.lower(),)).fetchall()
+    for pid, in pools:
+        set_share_target_in_tx(conn, pid, name, email, now)
+    DB.colab_bump_gen(conn, kind="balance")
+    return dict(ok=True, google_email=email, revision=revision+1, affected_pools=len(pools))
+
+
+def set_google_email(who, value):
+    from . import util
+    email = normalize_google_email(value)
+    with _edit(write=False) as d:
+        name = _key(d["users"], who if isinstance(who, str) else who.name)
+        if not name:
+            raise Denied(403, "账号已失效")
+        with DB.colab_write_tx("修改本人 Google 邮箱") as conn:
+            return _save_google_email(conn, name, email, util.now())
+
+
 def _prune(d: dict, t: float) -> None:
     """改文件时顺手去掉过期的会话与令牌、账号已不在的。"""
     for kind in ("sessions", "tokens"):
@@ -4100,6 +4149,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             )
             if out_pool is not None:
                 out["pool"] = out_pool
+        out["colab_invitation_count"] = len(CLP.invitations(who))
         out["reports_summary"] = rep_summary
         return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
@@ -4151,6 +4201,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["my_colab"] = my_colab
     if colab_pools:
         out["colab_pools"] = colab_pools
+    out["colab_invitation_count"] = len(CLP.invitations(who))
     out["reports_summary"] = rep_summary
     return out
 

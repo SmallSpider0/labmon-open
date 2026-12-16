@@ -212,11 +212,36 @@ class SchemaUpgradeTest(MediumTest):
                         c.execute("INSERT INTO host_cursors(host,stream) VALUES ('h1','events')")
                         self.assertEqual(c.execute("SELECT * FROM host_cursors").fetchone(), ("h1", "events", "", 0, 0., "{}"))
 
+    def test_v5_members_remain_active_and_backup_contains_invites(self):
+        from labmon import colabpool as pools
+        with mock.patch.object(DB, "SCHEMA_VERSION", 5):
+            with DB.colab_write_tx("构造旧库") as db:
+                db.execute("INSERT INTO colab_pools(pool_id,owner) VALUES('colab:alpha','alpha')")
+                db.execute("INSERT INTO colab_pool_members VALUES('colab:alpha','beta','member',10,'alpha')")
+        DB.close_all()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertTrue(pools.is_member("colab:alpha", "beta"))
+            self.assertEqual(pools.invitations("beta"), [])
+            self.assertEqual(_schema_state(self.path)[0], "5")
+        with DB.colab_write_tx("升级") as db:
+            db.execute("INSERT INTO colab_pool_invites VALUES('i','colab:alpha','gamma','alpha',11)")
+        self.assertTrue(pools.is_member("colab:alpha", "beta"))
+        self.assertFalse(pools.is_member("colab:alpha", "gamma"))
+        DB.close_all()
+        DB._ensure_db(self.path)
+        self.assertEqual(_schema_state(self.path)[0], "6")
+        dest = Path(self.tmp) / "v6.db"
+        self.assertTrue(DB.backup_to(dest))
+        with closing(sqlite3.connect(dest)) as db:
+            self.assertEqual(db.execute("SELECT invite_id FROM colab_pool_invites").fetchall(), [("i",)])
+            self.assertEqual(db.execute("SELECT user FROM account_google").fetchall(), [])
+
     def test_v1_reader_keeps_all_audits_after_code_rollback(self):
         _create_v1(self.path)
         schema = (
             "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name NOT IN ("
             "'host_cursors', 'project_totals', 'project_host_totals', 'usage', "
+            "'account_google', 'colab_pool_invites', 'colab_drive_shares', "
             "'colab_pools', 'colab_pool_members', 'colab_queues', 'colab_jobs', "
             "'colab_attempts', 'colab_leases', 'colab_cu_ledger') ORDER BY name"
         )

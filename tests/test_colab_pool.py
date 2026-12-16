@@ -24,6 +24,7 @@ from labmon import store as DB
 from labmon import users as U
 from labmon import waits as WT
 from labmon.state import save_json, state_dir, write_atomic
+from tests.fixtures import join_colab_pool
 from tests import fixtures
 from tests.sizes import MediumTest, SmallTest
 
@@ -134,7 +135,7 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
         )
         CLP.ensure_pool("alice", t=T0)
         for nm in ("bob", "carol", "dave", "eve"):
-            pool = CLP.add_member("colab:alice", nm, who=alice, t=T0)
+            pool = join_colab_pool("colab:alice", nm, who=alice, t=T0)
         self.assertEqual(set(pool["members"]), {"alice", "bob", "carol", "dave", "eve"})
         self.assertTrue(pool["shared"])
         self.assertTrue(CLP.is_member("colab:alice", bob))
@@ -167,8 +168,8 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
     def test_pool_drive_summary_shared_by_user_trash_and_in_pool_flag(self) -> None:
         alice = _ident("alice")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
-        CLP.add_member("colab:alice", "carol", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "carol", who=alice, t=T0)
         saved = CLP.save_drive_summary(
             "colab:alice",
             {
@@ -198,8 +199,8 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
         alice, bob, carol = _ident("alice"), _ident("bob"), _ident("carol")
         CLP.ensure_pool("alice", t=T0)
         CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
-        CLP.add_member("colab:alice", "carol", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "carol", who=alice, t=T0)
         PJ.put_config("proj-c", 'id = "proj-c"\n', owner="carol")
         EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 2, "updated": T0}, t=T0)
 
@@ -228,7 +229,7 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
     def test_unmonitored_colab_counts_pool_vm_and_budget_lookup(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         # bob 的项目运行在 colab:alice 托管的临时 Agent VM 上
         EP.register_agent({
             "host_id": "colab-pool-1", "instance_id": "i-pool-1", "project": "proj-b",
@@ -318,7 +319,7 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
     def test_collect_projection_privacy_and_no_duplicate_materialized_lane(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j1 | echo 1"])
         CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "j1", host_id="colab-vm-1", t=T0)
@@ -445,7 +446,7 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
     def test_compute_scope_and_http_routes_anti_enumeration(self) -> None:
         alice, bob, frank, boss = _ident("alice"), _ident("bob"), _ident("frank"), _ident("boss", "admin")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
 
         PJ.set_compute("proj-b", ["colab:alice"], "bob", who=bob)
         sc_bob = PJ.compute_scope("proj-b", who=bob)
@@ -501,7 +502,7 @@ class ColabPoolRedTeamLifecycleAndMigrationTest(MediumTest):
     def test_delete_owner_blocked_with_member_work_and_preserves_ledger(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         EP.save_colab("alice", {"balance": 50.0, "rate": 5.0, "active": 1, "updated": T0}, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b1 | echo 1"])
@@ -525,7 +526,7 @@ class ColabPoolRedTeamLifecycleAndMigrationTest(MediumTest):
     def test_revoke_member_cancels_queued_and_blocks_start_and_add(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b_q | echo q", "b_r | echo r"])
         CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "b_r", host_id="vm-br", t=T0)
@@ -662,7 +663,7 @@ class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
     def test_ended_manual_instance_four_way_split_and_non_empty_usage(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         # 写入非空历史 usage 记录验证不重复累计
         DB.keep_usage("colab-old", [{"p": "proj-a", "q": EP.EPHEMERAL_QUEUE, "n": "old1", "t0": T0 - 3600, "t": T0 - 1800, "min": 30.0, "rc": 0, "cu_rate": 2.0}], t=T0)
         EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 2, "updated": T0}, t=T0)
@@ -689,7 +690,7 @@ class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
         CLP.ensure_pool("bob", t=T0)
-        CLP.add_member("colab:bob", "alice", who=bob, t=T0)
+        join_colab_pool("colab:bob", "alice", who=bob, t=T0)
         EP.save_colab("alice", {"balance": 60.0, "rate": 4.0, "active": 0, "updated": T0}, t=T0)
         EP.save_colab("bob", {"balance": 15.0, "rate": 0.0, "active": 0, "updated": T0}, t=T0)
         snap = {
@@ -776,7 +777,7 @@ class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
     def test_snapshot_viewer_filter_precise_dedup_virtual_caps_and_drive_strict(self) -> None:
         alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["mat1 | echo m"])
         CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "mat1", host_id="vm-mix", instance_id="i-mix", t=T0)
@@ -826,7 +827,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         now_t = UT.now()
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=now_t)
-        CLP.add_member("colab:alice", "bob", who=alice, t=now_t)
+        join_colab_pool("colab:alice", "bob", who=alice, t=now_t)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["run1 | echo r"])
         EP.push({"host_id": "vm-dl", "instance_id": "i-dl", "project": "proj-b",
@@ -868,7 +869,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
         CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j_req | echo 1", "j_fail | echo 2"])
         a_req = CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "j_req", host_id="vm-r1", instance_id="i-r1", t=T0)
@@ -923,7 +924,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_p1_6_8_reused_host_isolation_and_deleted_project_guard(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["mat1 | echo m"])
         CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "mat1", host_id="vm-re", instance_id="i-old", t=T0)
@@ -951,7 +952,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_p1_7_9_cross_host_dep_and_full_revocation_convergence(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
         a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", t=T0)
@@ -1086,7 +1087,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_final_p1_4_5_reused_host_dep_and_ownerless_budget_privacy(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
         a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-reuse", attempt_id="att-old", t=T0)
@@ -1122,7 +1123,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_final_p2_1_2_3_4_kill_result_ls_target_drive_trunc_and_move_snap(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["k1 | echo k"])
         CLP.record_attempt_start("colab:alice", "proj-b", "q.txt", "k1", host_id="vm-k", instance_id="i-k", t=T0)
@@ -1167,7 +1168,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
         CLP.ensure_pool("alice", t=T0)
         CLP.update_pool_config("colab:alice", {"max_concurrent": 4}, who=alice, t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         PJ.put_config("proj-free3", 'id = "proj-free3"\ntitle = "无主3"\n', owner=None)
         CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-1", holder="bob", instance_id="i-ov1", t=T0)
         CLP.acquire_lease("colab:alice", "proj-b", "vm-ov-end", holder="bob", instance_id="i-ove", t=T0)
@@ -1197,7 +1198,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_r1_p1_2_real_collect_build_preserves_colab_pool_for_push_and_agent(self) -> None:
         alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         EP.push({"host_id": "vm-push-cp", "instance_id": "i-p1", "project": "proj-b", "colab_pool": "colab:alice",
                  "jobs": [{"id": "jp", "status": "running", "start_ts": T0}]}, who="bob", who_role="user", t=T0)
         EP.register_agent({"host_id": "vm-ag-cp", "instance_id": "i-a1", "project": "proj-b",
@@ -1225,7 +1226,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_r1_p2_1_real_collect_build_recomputes_groups_and_no_work_on_rebuild_and_trim(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         # 方向 1：无主项目真实 collect.build() 产出未排队/暂时没实验，alice 读取补建后同步更新 groups 与 no_work_since
         PJ.put_config("proj-free-g", 'id = "proj-free-g"\ntitle = "无主分组"\n[[groups]]\nid = "g1"\nlabel = "实验组"\nprefix = "exp"\n', owner=None)
         QCTL.new_queue(alice, "proj-free-g", "colab:alice", "q.txt")
@@ -1269,7 +1270,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_r2_p2_1_cu_ledger_interval_tail_after_lease_release(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["j1 | echo 1"])
         att = CLP.record_attempt_start(
@@ -1504,7 +1505,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def test_r3_p2_2_cleanup_and_replace_preserve_unsettled_cu_billing_spans(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0)
         EP.save_colab("alice", {"balance": 100.0, "rate": 10.0, "active": 1, "updated": T0}, t=T0)
         # alice 个人实例跑 30 分钟后正常收尾并立即 cleanup 删除文件（在下次余额同步前）
         EP.push({
@@ -1636,7 +1637,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         """#1173：overview_pools_for_user 只读投影含 waiting/member_stats，非池主不泄 subscription；colab_pool_series 支持 24h/7d/30d 且严防越权。"""
         alice, bob, carol = _ident("alice"), _ident("bob"), _ident("carol")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 + 1)
         EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 500.0}, "balance": 120.0}, t=T0 + 2)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
@@ -1675,8 +1676,8 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         """#1173：colab_pool_series 消费真实 usage.u / vram_peak / accel 字段，按池租约窗过滤并保留零用量在池成员。"""
         alice = _ident("alice")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
-        CLP.add_member("colab:alice", "carol", who=alice, t=T0 + 2)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 + 1)
+        join_colab_pool("colab:alice", "carol", who=alice, t=T0 + 2)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
         att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-ser-1", instance_id="inst-s1", t=T0 - 1800)
@@ -1737,7 +1738,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         """#1173 R2：真实 HTTP /series /host /ledger 非成员与非成员管理员 403；effective_expire_at/effective_require_drive_sync 与 warm_idle 清洗。"""
         alice = _ident("alice")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 + 1)
         EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 500.0}, "balance": 120.0}, t=T0 + 2)
         with DB.colab_write_tx("写入隐式 drive_sync") as conn:
             row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
@@ -1772,8 +1773,8 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         PJ.put_config("proj-c", 'id = "proj-c"\ntitle = "项目 C"\n', owner="carol")
         CLP.ensure_pool("alice", t=T0 - 7200)
         CLP.update_pool_config("colab:alice", {"max_concurrent": 4}, who=alice, t=T0 - 7200)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 - 7200)
-        CLP.add_member("colab:alice", "carol", who=alice, t=T0 - 7200)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 - 7200)
+        join_colab_pool("colab:alice", "carol", who=alice, t=T0 - 7200)
         QCTL.new_queue(bob, "proj-b", "colab:alice", "q.txt")
         QCTL.add_jobs(bob, "proj-b", "colab:alice", "q.txt", ["b30 | echo 1", "b15a | echo 2", "b15b | echo 3"])
         QCTL.new_queue(carol, "proj-c", "colab:alice", "q.txt")
@@ -1833,7 +1834,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         """#1173 Codex R2 P2 #1/#3：overview_hosts 与 users.view 保留手工实例 personal_pool；paused 抢卡任务暴露温和恢复提示。"""
         alice = _ident("alice")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 + 1)
         EP.push({"host_id": "colab-man-p1", "instance_id": "i-mp1", "project": "proj-a", "accel": "T4", "cu_rate": 1.96, "started_at": T0}, who="alice", who_role="user", t=T0 + 10)
         hs, _ = EP.overview_hosts([{"id": "proj-a", "title": "项目 A"}], {}, {}, T0 + 12)
         h_man = next(x for x in hs if x["id"] == "colab-man-p1")
@@ -1893,7 +1894,7 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
         PJ.put_config("proj-unowned", 'id = "proj-unowned"\ntitle = "无主项目"\n')
         CLP.ensure_pool("alice", t=T0 - 7200)
-        CLP.add_member("colab:alice", "bob", who=alice, t=T0 - 7200)
+        join_colab_pool("colab:alice", "bob", who=alice, t=T0 - 7200)
         # 1) 非成员管理员看无主项目的 Colab 手工实例：必须剥离 personal_pool，且普通非 Colab 临时机绝不带 personal_pool
         EP.push({"host_id": "colab-unowned", "instance_id": "i-u1", "project": "proj-unowned", "accel": "T4", "started_at": T0}, who="alice", who_role="user", t=T0 + 10)
         EP.push({"host_id": "tmp-worker-1", "instance_id": "i-t1", "project": "proj-a", "started_at": T0}, who="alice", who_role="user", t=T0 + 11)
@@ -2042,7 +2043,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         self.assertEqual(ser["summary"]["cu"]["total"], 1)
 
     def test_explicit_personal_pool_and_member_provider_fields(self) -> None:
-        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
         EP.save_colab("alice", {"balance": 100, "expire_at": "2030-01-01"}, t=T0)
         EP.push({"host_id": "colab-private", "instance_id": "i-private", "project": "proj-a",
                  "started_at": T0 - 10, "accel": "T4"}, who="alice", who_role="user", t=T0)
@@ -2119,14 +2120,14 @@ class ColabSeriesBoundaryTest(MediumTest):
             with self.assertRaises(U.Denied) as denied:
                 handler._own(route, path, who)
             self.assertEqual(denied.exception.code, 403)
-        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
         self.assertTrue(handler._own(route, path, bob))
         self.assertEqual(U.visible_ephemeral(bob, snap)[0]["personal_pool"], "colab:alice")
 
     def test_1184_member_overview_drive_sync_flag_without_leaking_owner_drive(self) -> None:
         """#1184 P2：非池主成员视图准确透出 effective_require_drive_sync 布尔且绝不泄露池主私密 Drive 配置/远端名。"""
         bob = _ident("bob")
-        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
         with DB.colab_write_tx("写入池主私密 Drive 配置与同步启用") as conn:
             row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
             ps = json.loads(row[0] or "{}")
@@ -2186,7 +2187,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         """#1190：池主立即试抢 try_now（离线/冻结/限流防连刷拦截）、进度投影脱敏对成员只读可见与热卡保护余量。"""
         bob = _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
         EP.save_colab("alice", {"balance": 100.0, "rate": 2.0, "active": 0}, t=T0)
         CLP.update_pool_config("colab:alice", {"default_timeout_min": 180, "default_max_cu": 25.0}, who=self.alice, t=T0)
         CLP.queue_new(self.alice, "proj-a", "colab:alice", "q.txt", root="/tmp/proj-a", t=T0)
@@ -2227,7 +2228,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         """#1190：池主一键释放 warm_idle 热卡（非空闲 409/非池主 403）与一键同步余额/会话（防连刷节流 + usage 回执落库）。"""
         bob = _ident("bob")
         CLP.ensure_pool("alice", t=T0)
-        CLP.add_member("colab:alice", "bob", who=self.alice, t=T0)
+        join_colab_pool("colab:alice", "bob", who=self.alice, t=T0)
         AG.issue_provider_token("colab:alice", "alice", t=T0)
         with self.assertRaises(CLP.ColabPoolError) as cm_sync_off:
             CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 1)

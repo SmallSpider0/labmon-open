@@ -155,10 +155,18 @@ def _cmd_colab_pools(*, as_json: bool, show_all: bool) -> int:
         return r
     raw = r.get("pools") if isinstance(r, dict) else None
     pools = filter_available_colab_pools(raw if isinstance(raw, list) else (), include_uninitialized=show_all)
+    invitations = r.get("invitations", []) if isinstance(r, dict) else []
     if as_json:
-        print(json.dumps({"pools": [colab_pool_summary(p) for p in pools]}, ensure_ascii=False, indent=2))
+        print(json.dumps({"pools": [colab_pool_summary(p) for p in pools], "invitations": invitations}, ensure_ascii=False, indent=2))
         return 0
     print(format_colab_pools(pools, section=False))
+    for p in pools:
+        if drive := p.get("my_drive"):
+            print(p["pool_id"], "个人目录", drive["state"], drive.get("folder_id", ""), drive.get("webViewLink", ""))
+    if invitations:
+        print(f"待接受邀请 {len(invitations)} 个，请在看板 Colab 池页确认 Google 邮箱并接受。")
+        for invite in invitations:
+            print(invite["pool_id"], invite.get("label", ""))
     return 0
 
 
@@ -1127,6 +1135,9 @@ def cmd_colab(argv: list[str]) -> int:
 
     if argv[:1] == ["launch"] and not {"-h", "--help"} & set(CL.split_launch_argv(argv[1:])[0]):
         return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
+    if argv[:1] == ["drive-setup"]:
+        from .colab_drive_setup import setup_cli
+        return setup_cli(argv[1:])
     if argv[:1] == ["drive"]:
         return CD.drive_cli(argv[1:])
     if argv[:1] == ["host"]:
@@ -1135,6 +1146,7 @@ def cmd_colab(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
                    help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
+    sub.add_parser("drive-setup", add_help=False, help="发现并体检 Drive 共享配置")
     sub.add_parser("drive", add_help=False,
                    help="纯 Python Google Drive v3 同步与 4-Pass Seqlock 断点协议（pull / push-ckpt / push-out，零 refresh_token 出本机）")
     sub.add_parser("host", add_help=False,

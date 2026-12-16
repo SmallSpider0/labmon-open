@@ -586,6 +586,8 @@ class DriveV3Client:
         root_folder_id: str = "",
         team_drive: str = "",
         *,
+        quota_project: str = "",
+        strict_paths: bool = False,
         token_provider: Optional[TokenProvider] = None,
         opener: Optional[urllib.request.OpenerDirector] = None,
         timeout: int = DEFAULT_TIMEOUT_SEC,
@@ -595,6 +597,8 @@ class DriveV3Client:
         sleep: SleepFn = time.sleep,
         clock: ClockFn = _utc_now,
     ) -> None:
+        self.quota_project = quota_project
+        self.strict_paths = strict_paths
         self._token_lock = threading.RLock()
         self._token_provider = token_provider
         self._seen_tokens: Set[str] = set()
@@ -643,6 +647,8 @@ class DriveV3Client:
             "Authorization": f"Bearer {tok}",
             "User-Agent": USER_AGENT,
         }
+        if self.quota_project:
+            hdrs["X-Goog-User-Project"] = self.quota_project
         if extra:
             hdrs.update(extra)
         return tok, hdrs
@@ -664,7 +670,7 @@ class DriveV3Client:
         idempotent: Optional[bool] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         is_idemp = (method.upper() != "POST") if idempotent is None else bool(idempotent)
-        eff_retries = retries if is_idemp else 0
+        eff_retries = (min(retries, 3) if self.strict_paths else retries) if is_idemp else 0
         last_err: Optional[Exception] = None
         refreshed_401 = False
         attempt = 0
@@ -786,7 +792,10 @@ class DriveV3Client:
         while True:
             qs = urllib.parse.urlencode(self._list_params(q, page_token))
             data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}")
-            all_items.extend(data.get("files") or [])
+            for item in data.get("files") or []:
+                if self.strict_paths and item.get("mimeType") == SHORTCUT_MIME:
+                    raise DriveSyncError("拒绝沿快捷方式越出目录", kind="binding_conflict")
+                all_items.append(item)
             page_token = str(data.get("nextPageToken") or "")
             if not page_token:
                 break
@@ -852,6 +861,106 @@ class DriveV3Client:
                 if parent_id in self._children_cache:
                     self._children_cache[parent_id][name] = chosen
         return chosen
+
+    def get_folder_capabilities(self, fid: str) -> Dict[str, Any]:
+        query = urllib.parse.urlencode(dict(supportsAllDrives="true",
+            fields="id,name,parents,mimeType,trashed,webViewLink,capabilities(canAddChildren,canShare)"))
+        data = self._request_json("GET", f"{DRIVE_API_BASE}/files/{urllib.parse.quote(fid, safe='')}?{query}")
+        if data.get("mimeType") != FOLDER_MIME or data.get("trashed") or data.get("id") != fid:
+            raise DriveSyncError("目录绑定失效", kind="binding_conflict")
+        return data
+
+    def strict_folder(self, parent: str, name: str, *, bound: str = "", fresh=False, create=True) -> str:
+        """只在直接父目录下解析，拒绝重名、快捷方式和已绑定目录消失。"""
+        q = f"'{_q_escape(parent)}' in parents and name = '{_q_escape(name)}' and trashed = false"
+        created = ""
+        for attempt in range(4):
+            items = self._list_all_query(q)
+            if items:
+                fid = str(items[0]["id"])
+                if (len(items) != 1 or items[0]["mimeType"] != FOLDER_MIME or (bound and fid != bound)
+                        or (fresh and fid != created) or (created and fid != created)):
+                    raise DriveSyncError("目录绑定冲突", kind="binding_conflict")
+                return fid
+            if bound or not create or created or attempt == 3:
+                raise DriveSyncError("无法确认原目录", kind="binding_conflict")
+            try:
+                obj = self._request_json("POST", DRIVE_API_BASE + "/files?supportsAllDrives=true&fields=id",
+                                         payload=dict(name=name, mimeType=FOLDER_MIME, parents=[parent]))
+                created = obj["id"]
+            except DriveSyncError as exc:
+                if not exc.retryable:
+                    raise
+                self.sleep(_retry_delay(attempt, exc.retry_after))
+        raise DriveSyncError("目录创建未确认", kind="network")
+
+    @staticmethod
+    def _acl_url(fid: str) -> str:
+        return f"{DRIVE_API_BASE}/files/{urllib.parse.quote(fid, safe='')}/permissions"
+
+    def list_permissions(self, folder_id: str) -> List[Dict[str, Any]]:
+        params = dict(supportsAllDrives="true", pageSize="100",
+                      fields="nextPageToken,permissions(id,type,role,emailAddress,deleted,permissionDetails(inherited))")
+        out = []
+        while True:
+            data = self._request_json("GET", self._acl_url(folder_id)+"?"+urllib.parse.urlencode(params))
+            out.extend(p for p in data.get("permissions", []) if not p.get("deleted"))
+            if not data.get("nextPageToken"):
+                return out
+            params["pageToken"] = data["nextPageToken"]
+
+    @staticmethod
+    def _recipient(rows, email, permission_id=None):
+        matches = [p for p in rows if (p.get("emailAddress") or "").casefold() == email.casefold()
+                   or (permission_id and p["id"] == permission_id)]
+        if not matches:
+            return None
+        p = matches[0]
+        if (len(matches) != 1 or p.get("type") != "user" or (permission_id and p["id"] != permission_id)
+                or (p.get("emailAddress") or "").casefold() != email.casefold()
+                or any(d.get("inherited") for d in p.get("permissionDetails", []))):
+            raise DriveSyncError("权限来源或身份冲突", kind="permission_conflict")
+        return p
+
+    def ensure_user_writer(self, folder_id, email, *, started=False, before_create=None, reconcile_only=False):
+        """不确定写入先查实际权限，已存在的外部写权限不接管。"""
+        expected = None
+        for attempt in range(5):
+            existing = self._recipient(self.list_permissions(folder_id), email, expected)
+            if existing:
+                if existing["role"] != "writer":
+                    raise DriveSyncError("已存在其他角色", kind="permission_conflict")
+                return dict(permission_id=existing["id"], managed_permission=started)
+            if reconcile_only:
+                return dict(absent=True)
+            if attempt == 4 or expected:
+                raise DriveSyncError("无法确认授权结果", kind="network", retryable=True)
+            if not started and before_create:
+                before_create()
+            started = True
+            try:
+                created = self._request_json("POST", self._acl_url(folder_id)+"?supportsAllDrives=true&fields=id",
+                                             payload=dict(type="user", role="writer", emailAddress=email))
+                expected = created["id"]
+            except DriveSyncError as exc:
+                if not exc.retryable or attempt == 3:
+                    raise
+                self.sleep(_retry_delay(attempt, exc.retry_after))
+        raise DriveSyncError("授权未确认", kind="network")
+
+    def remove_user_permission(self, folder_id, permission_id, *, email, managed):
+        rows = self.list_permissions(folder_id)
+        target = self._recipient(rows, email, permission_id)
+        if target and managed:
+            if target["role"] != "writer":
+                raise DriveSyncError("权限已被外部修改", kind="permission_conflict")
+            url = self._acl_url(folder_id)+"/"+urllib.parse.quote(target["id"], safe="")+"?supportsAllDrives=true"
+            self._request_raw("DELETE", url, allow_codes=(204, 404))
+            rows = self.list_permissions(folder_id)
+            if self._recipient(rows, email, permission_id):
+                raise DriveSyncError("撤权未确认", kind="network", retryable=True)
+        return dict(external_access=any(p.get("type") in ("anyone", "group", "domain")
+                                        or (p.get("emailAddress") or "").casefold() == email.casefold() for p in rows))
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
         """创建或复用目录：非幂等 POST 遇网络/5xx 回包丢失时先对账再重试，防重复建同名目录。"""

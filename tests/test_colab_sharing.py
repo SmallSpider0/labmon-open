@@ -1,0 +1,304 @@
+"""邀请、共享和撤权的隔离验收。"""
+from __future__ import annotations
+
+import sqlite3
+
+from labmon import agent, colabpool as pool, store, users
+from tests import fixtures
+from tests.sizes import MediumTest
+
+
+class SharingTest(MediumTest):
+    pid = "colab:alpha"
+
+    def setUp(self):
+        fixtures.isolated(self)
+        for name in ("gamma", "alpha", "beta", "delta"):
+            fixtures.add_account(name, "admin" if name == "gamma" else "user", t=100)
+        pool.ensure_pool("alpha")
+
+    def invite(self, name="beta"):
+        return pool.add_member(self.pid, name, who="alpha")["invite_id"]
+
+    def join(self, name="beta"):
+        return pool.accept_invite(self.pid, self.invite(name), who=name, google_email=name+"@example.org")
+
+    def test_pending(self):
+        iid = self.invite()
+        self.assertFalse(pool.is_member(self.pid, "beta"))
+        self.assertNotIn("beta", pool.get_pool(self.pid)["member_weights"])
+        self.assertEqual(self.invite(), iid)
+        with self.assertRaises(pool.ColabPoolError):
+            pool.accept_invite(self.pid, iid, who="delta", google_email="d@example.org")
+        with self.assertRaises(pool.ColabPoolError):
+            pool.accept_invite(self.pid, iid, who="beta")
+        pool.withdraw_invite(self.pid, iid, who="alpha")
+        new = self.invite()
+        self.assertNotEqual(iid, new)
+        with self.assertRaises(pool.ColabPoolError):
+            pool.accept_invite(self.pid, iid, who="beta", google_email="b@example.org")
+        pool.decline_invite(self.pid, new, who="beta")
+        self.assertFalse(pool.invitations("beta"))
+
+    def test_rollback(self):
+        iid = self.invite()
+        with store.colab_write_tx("合成失败") as db:
+            db.execute("""CREATE TRIGGER fail BEFORE INSERT ON colab_drive_shares
+                          BEGIN SELECT RAISE(ABORT,'模拟失败'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.join()
+        self.assertEqual(pool.invitations("beta")[0]["invite_id"], iid)
+        self.assertFalse(pool.is_member(self.pid, "beta"))
+        self.assertIsNone(users.get_google_email("beta")["google_email"])
+
+    def test_offline_then_late_grant(self):
+        self.join()
+        self.assertFalse(self.poll(False))
+        cmd, = self.poll()
+        pool.leave_pool(self.pid, who="beta")
+        self.ack(cmd)
+        self.assertFalse(pool.is_member(self.pid, "beta"))
+        revoke, = self.poll()
+        self.assertEqual(revoke["op"], "drive_revoke")
+        self.assertEqual(revoke["payload"]["permission_id"], "perm")
+        self.ack(revoke)
+        self.assertFalse(pool.member_management(self.pid, who="alpha")["revocations"])
+
+    def poll(self, ready=True):
+        hb = dict(sessions=[], reconciled=True)
+        if ready:
+            hb.update(drive_share_protocol=1, drive_share_ready=True, drive_scope_level="app_only", drive_setup_code="ready")
+        pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
+        return agent.provider_poll(self.pid, timeout=0)["commands"]
+
+    def ack(self, cmd):
+        pl = cmd["payload"]
+        body = dict(op=cmd["op"], op_id=cmd["op_id"], generation=pl["generation"], binding_id=pl["binding_id"],
+                    ok=True, folder_id="folder", permission_id="perm", managed_permission=True)
+        pool.handle_provider_ack(self.pid, body, provider_id="local")
+
+    def test_multiple_pools_change_and_clear(self):
+        first = self.pid
+        self.join()
+        self.ack(self.poll()[0])
+        self.pid = "colab:delta"
+        iid = pool.add_member(self.pid, "beta", who="delta")["invite_id"]
+        pool.accept_invite(self.pid, iid, who="beta")
+        self.ack(self.poll()[0])
+        result = users.set_google_email("beta", "b+new@EXAMPLE.org")
+        self.assertEqual(result["affected_pools"], 2)
+        for pid in (first, self.pid):
+            self.pid = pid
+            old, = self.poll()
+            self.assertEqual(old["op"], "drive_revoke")
+            self.assertEqual(old["payload"]["google_email"], "beta@example.org")
+            self.ack(old)
+            new, = self.poll()
+            self.assertEqual(new["payload"]["google_email"], "b+new@example.org")
+            self.ack(new)
+        self.assertEqual(users.set_google_email("beta", None)["revision"], 3)
+        self.assertTrue(pool.is_member(first, "beta"))
+        self.assertEqual(self.poll()[0]["op"], "drive_revoke")
+
+    def test_view_order(self):
+        self.join()
+        self.ack(self.poll()[0])
+        self.join("gamma")
+        self.join("delta")
+        snap = dict(hosts=[], projects=[])
+        for name in ("gamma", "delta", "delta", "gamma", "alpha", "beta", "delta"):
+            admin = name == "gamma"
+            who = users.Ident(name, "admin" if admin else "user", frozenset(["admin"] if admin else ["read"]), "cookie", "session")
+            if admin or name == "alpha":
+                data = pool.member_management(self.pid, who=who)
+                self.assertIn("beta@example.org", str(data))
+            else:
+                with self.assertRaises(pool.ColabPoolError):
+                    pool.member_management(self.pid, who=who)
+            rows = pool.list_pools_for_user(who)
+            pool.attach_my_drive(rows, who)
+            self.assertEqual("drive.google.com" in str(rows), name == "beta")
+            self.assertNotIn("@example.org", str(rows))
+            view = users.view(who, snap)
+            self.assertNotIn("@example.org", str(view))
+            self.assertNotIn("drive.google.com", str(view))
+        self.assertEqual(snap, dict(hosts=[], projects=[]))
+
+    def test_email_and_routes(self):
+        from labmon import serve
+        self.assertEqual(users.normalize_google_email(" A.b+x@EXAMPLE.org "), "A.b+x@example.org")
+        for bad in (False, 1, "x", "xx@org", "x@a_b.org", "x.@a.org", "x@y.z\n", "x@y.z,b@a.org", "甲 <x@y.z>"):
+            with self.assertRaises(users.Denied) as cm:
+                users.normalize_google_email(bad)
+            self.assertEqual(cm.exception.msg, "请填写有效的 Google 邮箱")
+        for action in ("accept", "decline", "leave"):
+            path = f"/api/colab/pools/{self.pid}/members/{action}"
+            self.assertEqual(serve.route_of("POST", path).scope, users.ACCOUNT)
+        self.assertEqual(serve.route_of("GET", "/api/account/google-email").scope, users.ACCOUNT)
+
+    def test_delete_and_recreate(self):
+        self.join()
+        self.ack(self.poll()[0])
+        self.assertTrue(pool.user_delete_block_reason("alpha"))
+        users.remove("beta", by="gamma")
+        self.assertFalse(pool.is_member(self.pid, "beta"))
+        self.assertIsNone(users.get_google_email("beta")["google_email"])
+        self.ack(self.poll()[0])
+        fixtures.add_account("beta", "user", t=500)
+        self.assertEqual(self.join()["drive_share"]["state"], "grant_failed")
+        self.assertFalse(self.poll())
+        pool.retry_share(self.pid, "beta", who="alpha")
+        self.assertTrue(self.poll()[0]["payload"]["fresh_only"])
+
+    def test_cli_and_failure_redaction(self):
+        import contextlib
+        import io
+        import json
+        from unittest.mock import patch
+        from labmon import __main__ as cli
+        self.join()
+        grant, = self.poll()
+        pl = grant["payload"]
+        ack = dict(op="drive_grant", op_id=grant["op_id"], generation=pl["generation"], binding_id=pl["binding_id"],
+                   ok=False, error_code="隐私内容", error="隐私内容")
+        pool.handle_provider_ack(self.pid, ack, provider_id="local")
+        detail = pool.member_management(self.pid, who="alpha")
+        self.assertNotIn("隐私内容", str(detail))
+        self.assertIn("grant_failed", str(detail))
+        pool.retry_share(self.pid, "beta", who="alpha")
+        self.ack(self.poll()[0])
+        pool.add_member("colab:delta", "beta", who="delta")
+        rows = pool.list_pools_for_user("beta")
+        pool.attach_my_drive(rows, "beta")
+        data = dict(pools=rows, invitations=pool.invitations("beta"))
+        with patch.object(cli, "_call", return_value=data), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.cmd_colab(["pools", "--json"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["invitations"][0]["pool_id"], "colab:delta")
+        self.assertEqual(result["pools"][0]["my_drive"]["folder_id"], "folder")
+        self.assertNotIn("@example.org", str(result))
+
+    def test_expired_and_cross_pool_ack(self):
+        self.join()
+        cmd, = self.poll()
+        pl = cmd["payload"]
+        ack = dict(op="drive_grant", op_id=cmd["op_id"], binding_id=pl["binding_id"], generation=pl["generation"], ok=True,
+                   managed_permission=True, folder_id="folder", permission_id="perm", webViewLink="https://invalid.invalid/")
+        with self.assertRaises(pool.ColabPoolError):
+            pool.handle_provider_ack("colab:delta", ack, provider_id="local")
+        with self.assertRaises(pool.ColabPoolError):
+            pool.handle_provider_ack(self.pid, dict(ack, generation=-1), provider_id="local")
+        self.assertTrue(agent.provider_op_was_delivered(self.pid, cmd["op_id"]))
+        for _ in range(2):
+            pool.handle_provider_ack(self.pid, ack, provider_id="local")
+        rows = pool.list_pools_for_user("beta")
+        pool.attach_my_drive(rows, "beta")
+        self.assertNotIn("invalid.invalid", str(rows))
+        self.assertIn("drive.google.com/drive/folders/folder", str(rows))
+
+    def test_revoke_after_unknown_write(self):
+        self.join()
+        cmd, = self.poll()
+        pl = cmd["payload"]
+        pool.leave_pool(self.pid, who="beta")
+        ack = dict(op="drive_grant", op_id=cmd["op_id"], binding_id=pl["binding_id"], generation=pl["generation"],
+                   ok=False, uncertain=True, folder_id="folder", error_code="network")
+        pool.handle_provider_ack(self.pid, ack, provider_id="local")
+        pool.retry_share(self.pid, "beta", who="alpha")
+        cmd, = self.poll()
+        self.assertEqual(cmd["op"], "drive_revoke")
+        self.assertEqual(cmd["payload"]["folder_id"], "folder")
+        self.assertIsNone(cmd["payload"]["permission_id"])
+        revoke = dict(ack, op=cmd["op"], op_id=cmd["op_id"], ok=True, generation=cmd["payload"]["generation"])
+        pool.handle_provider_ack(self.pid, revoke, provider_id="local")
+        self.assertEqual(self.poll(), [])
+
+    def test_pending_denies_queue_and_standby_denies_writes(self):
+        from unittest.mock import patch
+        from labmon import config
+        iid = self.invite()
+        who = users.Ident("beta", "user", frozenset(["project", "read"]), "token", "session")
+        with self.assertRaises(users.Denied):
+            users._require_scope(who, users.ACCOUNT)
+        with self.assertRaises(pool.ColabPoolError):
+            pool.queue_add(who, "demo", self.pid, "jobs.txt", ["job | echo ok"])
+        with patch("labmon.lease.primary", return_value=False), self.assertRaises(config.ConfigError):
+            pool.accept_invite(self.pid, iid, who=who, google_email="beta@example.org")
+        self.assertFalse(self.poll())
+        self.assertEqual(len(pool.invitations(who)), 1)
+
+    def test_lost_create_response_retries_same_binding_without_revoking(self):
+        self.join()
+        cmd, = self.poll()
+        payload = cmd["payload"]
+        ack = dict(op=cmd["op"], op_id=cmd["op_id"], binding_id=payload["binding_id"], generation=payload["generation"],
+                   ok=False, uncertain=True, folder_id="folder", error_code="network")
+        pool.handle_provider_ack(self.pid, ack, provider_id="local")
+        self.assertTrue(pool.user_delete_block_reason("alpha"))
+        pool.retry_share(self.pid, "beta", who="alpha")
+        retry, = self.poll()
+        self.assertEqual(retry["op"], "drive_grant")
+        self.assertTrue(retry["payload"]["previous_attempt"])
+        self.ack(retry)
+        self.assertFalse(self.poll())
+
+    def test_stable_heartbeat_and_management_query_count(self):
+        from labmon.colab_pool import sharing, views
+        heartbeat = {"drive_share_ready": True}
+        with store.colab_write_tx("构造合成成员") as db:
+            queries = []
+            db.set_trace_callback(queries.append)
+            try:
+                views._management_snapshot(db, self.pid, "alpha", {})
+                count = len(queries)
+                db.executemany("INSERT INTO colab_pool_members VALUES(?,?,'member',1,'alpha')",
+                               [(self.pid, f"sample{i}") for i in range(256)])
+                queries.clear()
+                rows = views._management_snapshot(db, self.pid, "alpha", {})
+                self.assertEqual(len(rows["active"]), 257)
+                self.assertEqual(len(queries), count)
+            finally:
+                db.set_trace_callback(None)
+        before = store.colab_sig()
+        sharing.dispatch(self.pid, heartbeat, 200)
+        self.assertEqual(store.colab_sig(), before)
+
+    def test_member_api_without_listener(self):
+        """走真实路由和请求分派，隔离 HTTP 输入输出。"""
+        from threading import Event
+        from types import SimpleNamespace
+        from labmon import serve
+        handler = object.__new__(serve.Handler)
+        handler.server = SimpleNamespace(board=SimpleNamespace(overview=SimpleNamespace(wake=Event())))
+        handler._json = lambda code, body, **kwargs: (code, body)
+        prefix = f"colab/pools/{self.pid}/members/"
+        owner, member = [users.Ident(name, "user", frozenset(["read"]), "cookie", "session") for name in ("alpha", "beta")]
+
+        def post(act, who, **body):
+            handler._matched_route = serve.route_of("POST", "/api/"+act)
+            handler._body = lambda: body
+            return handler._api(act, who)
+
+        _, invite = post(prefix+"add", owner, user="beta")
+        self.assertNotIn("pool", invite)
+        iid = invite["invite_id"]
+        self.assertEqual(handler._get_invitations(member, "")[1]["invitations"][0]["invite_id"], iid)
+        self.assertEqual(post(prefix+"accept", member, invite_id=iid, user="alpha")[0], 400)
+        self.assertEqual(post(prefix+"accept", owner, invite_id=iid)[0], 403)
+        self.assertEqual(post(prefix+"accept", member, invite_id=iid)[0], 400)
+        self.assertEqual(post("account/google-email", member, google_email="b@example.org", user="alpha")[0], 400)
+        self.assertEqual(post("account/google-email", member, google_email="b@example.org")[0], 200)
+        self.assertEqual(handler._get_google_email(member, "")[1]["revision"], 1)
+        self.assertEqual(post(prefix+"accept", member, invite_id=iid)[1]["membership"], "active")
+        self.ack(self.poll()[0])
+        path = "/api/"+prefix[:-1]
+        self.assertEqual(handler._get_pool_members(member, path)[0], 403)
+        self.assertIn("b@example.org", str(handler._get_pool_members(owner, path)))
+        detail = path.removesuffix("/members")
+        self.assertIn("webViewLink", str(handler._get_colab_pool(member, detail)))
+        self.assertNotIn("webViewLink", str(handler._get_colab_pool(owner, detail)))
+        self.assertEqual(post(prefix+"leave", member, user="beta")[0], 400)
+        self.assertEqual(post(prefix+"leave", member)[0], 200)
+        self.assertEqual(handler._get_colab_pool(member, detail)[0], 403)
+        self.assertNotIn("webViewLink", str(handler._get_colab_pools(member, "")))
+        self.assertEqual(self.poll()[0]["op"], "drive_revoke")

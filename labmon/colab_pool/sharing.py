@@ -1,0 +1,210 @@
+"""池成员 Drive 授权。期望与在途事实分开保存，单池串行，事务外投递。"""
+from __future__ import annotations
+
+import re
+import secrets
+
+from .. import store as DB
+
+OPS = {"drive_grant", "drive_revoke"}
+ERRORS = {"network", "rate_limit", "recipient_invalid", "policy", "binding_conflict", "external_access",
+          "scope_unknown", "scope_insufficient", "login_required", "permission_conflict", "setup_required", "unknown"}
+SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
+                        "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
+FIELDS = ("drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
+
+
+def capabilities(raw):
+    protocol = int(raw.get("drive_share_protocol") == 1)
+    scope = raw.get("drive_scope_level")
+    level = scope if protocol and scope in ("full", "app_only") else "none"
+    code = raw.get("drive_setup_code")
+    if not protocol:
+        code = "upgrade_required"
+    elif not isinstance(code, str) or code not in SETUP_CODES:
+        code = "unknown"
+    checked = raw.get("drive_checked_at")
+    return dict(drive_share_protocol=protocol, drive_scope_level=level, drive_setup_code=code,
+                drive_share_ready=level != "none" and code == "ready" and raw.get("drive_share_ready") is True,
+                drive_checked_at=checked if isinstance(checked, (int, float)) and 0 < checked < 1e12 else 0)
+
+
+def _one(conn, where, values):
+    cur = conn.execute("SELECT * FROM colab_drive_shares WHERE " + where, values)
+    row = cur.fetchone()
+    return dict(zip((c[0] for c in cur.description), row)) if row else None
+
+
+def _save(conn, r, now):
+    r["updated_at"] = now
+    cols = ",".join(f"{k}=:{k}" for k in r if k not in ("pool_id", "user"))
+    conn.execute(f"UPDATE colab_drive_shares SET {cols} WHERE pool_id=:pool_id AND user=:user", r)
+    DB.colab_bump_gen(conn, kind="balance")
+
+
+def _reconcile(r, now):
+    target = r["desired_email"]
+    if r["op_id"]:
+        return
+    r.update(next_retry_at=None, attempts=0, error_code=None)
+    if r["uncertain_email"] and (r["uncertain_email"] != target or r["retired"] == 1):
+        r.update(granted_email=r["uncertain_email"], managed_permission=1, uncertain_email=None)
+    if r["granted_email"] and (r["granted_email"] != target or r["retired"] or not r["permission_id"]):
+        r.update(state="revoke_pending", next_retry_at=now)
+    elif target and r["retired"] == 1:
+        # 同名重建不能继承旧目录。保留墓碑，等待池主移走历史目录。
+        r.update(state="grant_failed", error_code="binding_conflict")
+    elif not target:
+        r.update(state="revoked" if not r["accepted_invite"] else "needs_email")
+    elif target == r["granted_email"] and r["permission_id"]:
+        r.update(state="shared")
+    else:
+        r.update(state="grant_pending", next_retry_at=now)
+
+
+def set_share_target_in_tx(conn, pid, user, email, now, *, accepted=None, leaving=False):
+    r = _one(conn, "pool_id=? AND user=?", (pid, user))
+    if not r:
+        conn.execute("""INSERT INTO colab_drive_shares(pool_id,user,binding_id,state,updated_at)
+                        VALUES(?,?,?,'needs_email',?)""", (pid, user, secrets.token_hex(16), now))
+        r = _one(conn, "pool_id=? AND user=?", (pid, user))
+    elif r["desired_email"] != email or leaving or accepted:
+        r["generation"] += 1
+    if accepted or leaving:
+        r["accepted_invite"] = accepted
+    r["desired_email"] = email
+    _reconcile(r, now)
+    _save(conn, r, now)
+
+
+def retry_share(conn, pid, user, now):
+    from .model import ColabPoolError
+    r = _one(conn, "pool_id=? AND user=?", (pid, user))
+    if not r or r["state"] not in ("grant_failed", "revoke_failed"):
+        raise ColabPoolError(409, "当前没有可重试的目录操作")
+    if r["retired"] == 1 and r["state"] == "grant_failed":
+        r.update(binding_id=secrets.token_hex(16), folder_id=None, web_view_link=None, retired=2)
+    r.update(state=r["state"].replace("failed", "pending"), next_retry_at=now, error_code=None)
+    _save(conn, r, now)
+    return {"ok": True}
+
+
+def _due(conn, pid, now):
+    current = _one(conn, "pool_id=? AND state IN ('granting','revoking')", (pid,))
+    if current:
+        return current
+    for action in ("revoke", "grant"):
+        row = _one(conn, "pool_id=? AND state IN (?,?) AND next_retry_at<=? ORDER BY next_retry_at LIMIT 1",
+                   (pid, action+"_pending", action+"_failed", now))
+        if row:
+            return row
+    return None
+
+
+def dispatch(pid, heartbeat, now):
+    from .. import agent
+    if not heartbeat.get("drive_share_ready"):
+        return
+    with DB.colab_read_conn() as conn:
+        if conn is None or not DB._has_table(conn, "colab_drive_shares"):
+            return
+        r = _due(conn, pid, now)
+    if not r:
+        return
+    if not r["op_id"]:
+        with DB.colab_write_tx("登记目录操作") as conn:
+            r = _due(conn, pid, now)
+            if not r:
+                return
+            if not r["op_id"]:
+                grant = r["state"].startswith("grant")
+                r.update(op_id="share-"+secrets.token_hex(16), op_generation=r["generation"],
+                         op_email=r["desired_email"] if grant else r["granted_email"],
+                         state="granting" if grant else "revoking", next_retry_at=None)
+                _save(conn, r, now)
+    agent.provider_enqueue(pid, _op(r), dict(binding_id=r["binding_id"], generation=r["op_generation"]), op_id=r["op_id"], t=now)
+
+
+def _op(r):
+    return "drive_grant" if r["state"] == "granting" else "drive_revoke"
+
+
+def materialize(pid, cmd):
+    with DB.colab_read_conn() as conn:
+        r = _one(conn, "pool_id=? AND op_id=?", (pid, cmd["op_id"])) if conn else None
+    if (not r or cmd["op"] != _op(r) or cmd["payload"].get("generation") != r["op_generation"]
+            or cmd["payload"].get("binding_id") != r["binding_id"]):
+        return None
+    payload = dict(binding_id=r["binding_id"], generation=r["op_generation"], user=r["user"],
+                   google_email=r["op_email"], folder_id=r["folder_id"], permission_id=r["permission_id"],
+                   managed_permission=bool(r["managed_permission"]), fresh_only=r["retired"] == 2,
+                   previous_attempt=bool(r["uncertain_email"]))
+    if cmd["op"] == "drive_grant" and r["generation"] != r["op_generation"]:
+        payload["reconcile_only"] = True
+    return {**cmd, "payload": payload}
+
+
+def _record_grant(r, body):
+    from .model import ColabPoolError
+    fid, perm = body.get("folder_id"), body.get("permission_id")
+    if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", v) for v in (fid, perm)):
+        raise ColabPoolError(400, "缺少目录或权限标识")
+    if r["folder_id"] and r["folder_id"] != fid:
+        raise ColabPoolError(409, "目录绑定不一致")
+    r.update(folder_id=fid, uncertain_email=None, web_view_link="https://drive.google.com/drive/folders/"+fid,
+             permission_id=perm, granted_email=r["op_email"], managed_permission=int(body.get("managed_permission") is True))
+    if r["retired"] == 2:
+        r["retired"] = 0
+
+
+def apply_ack(pid, body, now):
+    from .model import ColabPoolError
+    oid = body.get("op_id")
+    if not isinstance(oid, str) or not oid:
+        raise ColabPoolError(400, "缺少操作标识")
+    with DB.colab_write_tx("确认目录授权") as conn:
+        r = _one(conn, "pool_id=? AND op_id=?", (pid, oid))
+        if not r:
+            if conn.execute("SELECT 1 FROM colab_drive_shares WHERE pool_id=? AND last_op=?", (pid, oid)).fetchone():
+                return
+            raise ColabPoolError(403, "目录操作不属于当前池或已经结束")
+        if (body["op"] != _op(r) or body.get("binding_id") != r["binding_id"]
+                or body.get("generation") != r["op_generation"]):
+            raise ColabPoolError(409, "目录操作代次不一致")
+        grant = body["op"] == "drive_grant"
+        stale = r["generation"] != r["op_generation"]
+        r.update(last_op=oid, op_id=None)
+        if body.get("ok") is True:
+            if grant:
+                if not (stale and body.get("absent") is True):
+                    _record_grant(r, body)
+            else:
+                if body.get("folder_id") != r["folder_id"] or body.get("permission_id") != r["permission_id"]:
+                    raise ColabPoolError(409, "撤权绑定不一致")
+                r.update(granted_email=None, permission_id=None, managed_permission=0)
+            _reconcile(r, now)
+            if body.get("external_access"):
+                r["error_code"] = "external_access"
+        else:
+            code = body.get("error_code")
+            code = code if isinstance(code, str) and code in ERRORS else "unknown"
+            if grant and body.get("uncertain") is True:
+                # 写入结果未知，先按原目标对账。不得无依据删除外部权限。
+                fid = body.get("folder_id")
+                if not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid) or r["folder_id"] not in (None, fid):
+                    raise ColabPoolError(409, "未确认的授权缺少原目录绑定")
+                r.update(uncertain_email=r["op_email"], folder_id=fid)
+                if r["desired_email"] != r["op_email"] or r["retired"] == 1:
+                    r.update(granted_email=r["op_email"], managed_permission=1, uncertain_email=None)
+                    grant = False
+                if code == "unknown":
+                    code = "network"
+            if grant and stale:
+                _reconcile(r, now)
+            else:
+                retry = code in ("network", "rate_limit", "setup_required", "login_required")
+                r.update(state="grant_failed" if grant else "revoke_failed", error_code=code,
+                         next_retry_at=now+min(900, 30*2**min(r["attempts"], 5)) if retry else None,
+                         attempts=r["attempts"]+1)
+        r.update(op_generation=None, op_email=None)
+        _save(conn, r, now)

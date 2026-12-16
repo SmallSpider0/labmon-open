@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import platform as PYPLAT
+import queue
 import plistlib
 import re
 import secrets
@@ -36,6 +37,8 @@ from . import agent as AG
 from . import client as CL
 from . import colab_cli as CC
 from . import colab_host_guard as HG
+from .colab_pool import sharing
+from .colab_drive_setup import DriveSetup
 from .colab_pool.model import _sessions_snapshot_trustworthy
 from . import colab_drive as CD
 from . import colab_launch as CLN
@@ -345,6 +348,7 @@ class ProviderLocalState:
             "pool_id": self.pool_id,
             "control_gen": 0,
             "sample_seq": 0,
+            "drive_attempts": {}, "drive_probe": {},
             "inflight_ops": {},
             "pending_acks": {},
             "completed_ops": {},
@@ -369,7 +373,7 @@ class ProviderLocalState:
         st["sample_seq"] = int(raw_sseq)
         if raw.get("pool_id", self.pool_id) != self.pool_id:
             raise ValueError("供给端状态不属于本池")
-        for field in ("inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "guard_events", "outage"):
+        for field in ("drive_attempts", "drive_probe", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "guard_events", "outage"):
             if field not in raw:
                 continue
             val = raw[field]
@@ -407,6 +411,21 @@ class ProviderLocalState:
             for old_k in keys[: len(comp) - MAX_COMPLETED_OPS]:
                 comp.pop(old_k, None)
         write_atomic(self.path, json.dumps(self.data, ensure_ascii=False, indent=1), mode=0o600)
+
+    def drive_attempt(self, oid, fid=None):
+        with self._lock:
+            attempts = self.data["drive_attempts"]
+            if fid:
+                attempts[oid] = {"folder": fid}
+                self._save_unlocked()
+            return attempts.get(oid, {}).get("folder", "")
+
+    def drive_probe(self, report=None):
+        with self._lock:
+            if report is not None:
+                self.data["drive_probe"]["latest"] = sharing.capabilities(report)
+                self._save_unlocked()
+            return dict(self.data["drive_probe"].get("latest", {}))
 
     def control_gen(self) -> int:
         with self._lock:
@@ -460,6 +479,7 @@ class ProviderLocalState:
             payload.pop("_done_at", None)
             self.data["pending_acks"][op_id] = payload
             if record_completed:
+                self.data["drive_attempts"].pop(op_id, None)
                 saved = dict(payload)
                 saved["_done_at"] = round(now, 3)
                 self.data["completed_ops"][op_id] = saved
@@ -476,9 +496,9 @@ class ProviderLocalState:
                 self.data["pending_acks"].pop(op_id, None)
                 self._save_unlocked()
 
-    def pending_ack_items(self) -> list[tuple[str, dict[str, Any]]]:
+    def pending_ack_items(self, *, drive=False) -> list[tuple[str, dict[str, Any]]]:
         with self._lock:
-            return [(k, dict(v)) for k, v in self.data["pending_acks"].items()]
+            return [(k, dict(v)) for k, v in self.data["pending_acks"].items() if (v.get("op") in sharing.OPS) == drive]
 
     def inflight_items(self) -> list[tuple[str, dict[str, Any]]]:
         with self._lock:
@@ -719,6 +739,9 @@ class ColabHostDaemon:
         self.watchdog = HG.ProviderWatchdog(offline_stop_s)
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
+        self.sharing = DriveSetup(self.pool_id, remote=drive_remote, root=pool_root, provider=drive_auth, colab_bin=colab_bin)
+        self._drive_queue = queue.Queue(maxsize=1)
+        self._drive_busy = threading.Lock()
         self.clock = clock
         self.sleep = sleep
         self.stop_ev = threading.Event()
@@ -905,10 +928,10 @@ class ColabHostDaemon:
             _host_log(f"ACK 投递暂未成功（op={clean_ack.get('op')} op_id={op_id} code={code}），已保留待重发")
         return code, resp
 
-    def _flush_pending_acks(self) -> int:
+    def _flush_pending_acks(self, *, drive=False) -> int:
         """冲刷本地持久化的未确认 pending_acks，返回本次成功送达数（P1-04）。"""
         sent = 0
-        for op_id, ack in self.state.pending_ack_items():
+        for op_id, ack in self.state.pending_ack_items(drive=drive):
             code, _resp = self.transport.request("POST", "/api/colab/provider/ack", ack, timeout=30.0)
             if code == 200 or code in (400, 403):
                 self.state.clear_pending_ack(op_id)
@@ -972,6 +995,7 @@ class ColabHostDaemon:
                 "guard_events": self.state.guard_events(),
                 "sessions_complete": bool(eff_ok and not _has_ambiguous_sessions(sessions)),
                 "control_gen": self.state.control_gen(),
+                **self.sharing.report,
                 "drive_available": bool(self.drive_auth is not None or self.drive_remote),
                 "inflight_ops": [k for k, _ in self.state.inflight_items()],
                 "sessions_ok": eff_ok,
@@ -1622,7 +1646,9 @@ class ColabHostDaemon:
             self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
             return ack
 
-        if op == "ping":
+        if op in sharing.OPS:
+            ack = self.sharing.execute(op, payload, self.state, op_id)
+        elif op == "ping":
             ack = {"op_id": op_id, "op": "ping", "ok": True, "version": HOST_VERSION}
         elif op == "sessions":
             sessions, err, kind, sid, sseq, obs_at = self._sample_sessions()
@@ -1779,6 +1805,33 @@ class ColabHostDaemon:
                 self._deliver_ack(ka_id, res, record_completed=False)
         return out
 
+    def _drive_loop(self):
+        """独立串行执行体检、权限请求与重发，不占用算力轮询及保活。"""
+        due = 0.0
+        failures = 0
+        signature = None
+        while not self.stop_ev.is_set():
+            try:
+                from .state import file_sig
+                self._flush_pending_acks(drive=True)
+                if time.monotonic() >= due or file_sig(self.sharing.path) != signature:
+                    report = self.sharing.probe()
+                    self.state.drive_probe(report)
+                    signature = file_sig(self.sharing.path)
+                    failures = 0 if report["drive_share_ready"] else failures+1
+                    due = time.monotonic() + (1800 if not failures else min(900, 30*2**min(failures-1, 5)))
+                try:
+                    cmd = self._drive_queue.get(timeout=5)
+                except queue.Empty:
+                    continue
+                try:
+                    self.handle_command(cmd)
+                finally:
+                    self._drive_busy.release()
+            except Exception:
+                _host_log("目录授权暂未完成，稍后自动重试")
+                self.stop_ev.wait(30)
+
     def poll_once(self) -> list[dict[str, Any]]:
         """单轮冲刷待确认 ACK 并拉取执行挂起指令；返回已处理结果列表（同时更新失败退避状态）。"""
         if not self.reconciled:
@@ -1809,7 +1862,16 @@ class ColabHostDaemon:
             return []
         self._fail_streak = 0
         cmds = data.get("commands") if isinstance(data.get("commands"), list) else []
-        return [self.handle_command(c) for c in cmds if isinstance(c, Mapping) and self.reconciled and generation == self.recovery.generation]
+        results = []
+        for cmd in cmds:
+            if not isinstance(cmd, Mapping) or not self.reconciled or generation != self.recovery.generation:
+                continue
+            if cmd.get("op") in sharing.OPS:
+                if self._drive_busy.acquire(blocking=False):
+                    self._drive_queue.put_nowait(cmd)
+            else:
+                results.append(self.handle_command(cmd))
+        return results
 
     def _backoff_sleep_on_failure(self) -> None:
         if self._fail_streak <= 0:
@@ -1946,6 +2008,7 @@ class ColabHostDaemon:
         st_thread: threading.Thread | None = None
         supervisor = threading.Thread(target=self._guard_loop, name="colab-guard", daemon=True)
         if not once:
+            threading.Thread(target=self._drive_loop, name="colab-drive", daemon=True).start()
             supervisor.start()
             hb_thread = threading.Thread(target=self._heartbeat_loop, name=f"colab-hb-{self.pool_id}", daemon=True)
             ka_thread = threading.Thread(target=self._keepalive_loop, name=f"colab-ka-{self.pool_id}", daemon=True)
@@ -2201,6 +2264,9 @@ def service_status(
     installed = cfg_p.exists()
     state_p = default_host_state_path(pid)
     lstate = ProviderLocalState(state_p, pid)
+    report = lstate.drive_probe()
+    if util.now() - report.get("drive_checked_at", 0) > 3600:
+        report = sharing.capabilities(DriveSetup(pid).probe())
     running = False
     detail = "未安装"
     if installed:
@@ -2216,6 +2282,7 @@ def service_status(
     return {
         "pool_id": pid,
         "manager": mgr,
+        **report,
         "installed": installed,
         "running": running,
         "state": detail,
@@ -2288,6 +2355,7 @@ def host_cli(argv: list[str]) -> int:
         if a.json:
             print(json.dumps(st, ensure_ascii=False, indent=2))
         else:
+            print("Drive", st["drive_scope_level"], st["drive_setup_code"])
             print(
                 f"[labmon] Colab 供给侧守护 {pid}：{st['state']}（{st['manager']}，已安装={st['installed']}，"
                 f"control_gen={st['control_gen']}，在途操作={st['inflight_ops']}，托管会话={len(st['managed_sessions'])}）；日志 {st['log']}"
