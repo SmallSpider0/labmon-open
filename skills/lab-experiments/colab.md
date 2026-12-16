@@ -31,11 +31,11 @@
 2. **更新、授权与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli` 并引导用户本人完成一次 Google OAuth 登录（`colab login`），随后领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
    ```bash
    labmon colab host token --pool colab:<池主> --save
-   labmon colab host install --pool colab:<池主> [--drive-remote gdrive --pool-root labmon_pool]
+   labmon colab host install --pool colab:<池主> [--drive-remote gdrive --pool-root labmon_pool] [--offline-stop-s 1500]
    labmon colab host status --pool colab:<池主>
    ```
-   - macOS 自动注册 `launchd` + `caffeinate -s` 防休眠，Linux / WSL 注册 `systemd --user`；单步调试用 `labmon colab host run --pool colab:<池主> --once`，卸载用 `uninstall`。
-   - 守护在线后，看板 `#/colab` 显示「本机供给端在线」并自动收起引导卡；守护定期同步 CU 余额与 Drive 摘要、按多档位顺延抢卡并自动回收失联空卡，**绝不触碰未纳管的个人手工会话**。
+   - macOS 注册 `launchd` 并由守护在存在活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无活跃卡自动回收，安装遇 exit 5/EIO 自动重试），按 5 秒缓存跟随系统代理；Linux / WSL 注册 `systemd --user`；`--offline-stop-s`（默认 1500 秒 / 25 分钟）控制半断网自主止损阈值；单步调试用 `labmon colab host run --pool colab:<池主> --once`，卸载用 `uninstall`。
+   - 守护在线后，看板 `#/colab` 显示「本机供给端在线」并自动收起引导卡；供给端离线满 3 分钟自动冻结新派单并向池主推送计费提醒，本机彻底断网后由 VM 独立看门狗按「结果优先、最终兜底释卡」接力止损，**绝不触碰非本池或未纳管的个人手工会话**。
 3. **启用 Google Drive 同步时的完整三环与验收（缺一不可）**：
    - **供给端参数边界**：`labmon colab host install` 的 `--drive-remote` 与 `--pool-root` **仅用于本机刷新短寿命 `access_token` 与周期采集池 Drive 空间摘要**，**不会**自动开启池收尾同步保护（新池默认 `effective_require_drive_sync` 为 `false`，任务结束仍会直接清理租约目录），也**不会**在任务收尾时自动上传产物。
    - **开启池端收尾同步保护**：在看板 `#/colab` 打开本池「编辑」→「高级策略」，勾选「**切单/释卡前要求确认 Google Drive 同步完成**」并保存（或由已登录池主会话调用 `POST /api/colab/pools/colab:<池主>/config` 传入 `{"require_drive_sync": true}`）。开启后，`pool_lease_reset` 在切单/释卡前强制核验 `$LABMON_CKPT_DIR/.sync_state.json` 已记录匹配本次 `instance_id`、`attempt_id`、`final_ok: true` 与最新 `final_gen`/`final_token` 的收敛状态；缺失或未确认时阻断清理并保留租约目录防丢数据（报 `sync_failed`）。
@@ -58,7 +58,12 @@ labmon wait -c monitor.toml
 
 - **行尾 `#` 注释提示与单卡上限**：支持 `gpu=`（`A100`/`L4`/`T4`/`CPU` 等）、`high_mem=`（`1`/`0`）、`timeout_min=`（运行超时保护，worker 单调时钟跟踪并在发信号前持久化超时意图）、`max_cu=`（CU 预算保护：抢卡前并发余额预留 + 运行期观测速率提前止损 + 最终对账；非绝对零超支）。Colab 池不支持 `gpus>1`。
 - **扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB` 外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR`（不被 `.env` 覆盖）。
-- **互信热卡连续复用与自动释卡**：单卡跑完一单经 `pool_lease_reset`（进程组退出 → 若启用 Drive 同步则确认收敛 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查 → 清理独立租约目录）四元组确认后回 `warm_idle`，立即接力任意池成员的下一兼容单；同步失败阻断复用、保留本地目录并发告警，显存未归零或清理异常转两阶段释卡；空闲超 `idle_release_s` 自动排空释卡。
+- **互信热卡连续复用与自动释卡**：单卡跑完一单经 `pool_lease_reset`（进程组退出 → 若启用 Drive 同步则确认收敛 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查 → 清理独立租约目录）四元组确认后回 `warm_idle`，立即接力任意池成员的下一兼容单；同步失败进入限时结果抢救（常规 25 分钟、硬窗 30 分钟），阻断复用、保留本地目录并发池主告警，显存未归零或清理异常转两阶段释卡；空闲超 `idle_release_s` 自动排空释卡（VM 独立看门狗在 `idle_release_s + 120s` 兜底）。
+- **长任务断点与最终结果**：
+  - 运行超过 30 分钟的 Colab 实验，建议每 **25 分钟**提交一次可恢复断点（允许按任务开销调整至 **20–30 分钟**），沿用 `.seq`、`.sync_token` 和 `push-ckpt` 的一致性约定。
+  - 任务结束后执行 `push-out`，显式提供当前实例（`--run-id`）、执行尝试（`--attempt-id`）、租约输出目录（`--out-dir`）、断点目录（`--ckpt-dir`）及真实日志位置（`--log`），核对最终清单和最新同步代次已确认（仅有 `push-ckpt` 成功不视作最终交付）。
+  - 如遇短期授权失效或上传失败，优先恢复本机供给端并补传当前尝试（已登记原始 `push-out` 目标的请求可由守护重连后自动续签补传；未登记目标不会猜测路径）。**抢救期间不要删除租约目录、重复提交同一实验或手动强行释放尚未交付结果的实例**。
+  - 供给端短期离线不会立即停止正在运行的实验。持续失联达到止损上限（默认半断网 25 分钟 / 连续运行硬上限 60 分钟）后，系统会尝试结束计算、保留限时补传机会（25 分钟常规窗 / 30 分钟硬窗）并最终释放实例。重要结果仍应通过周期断点降低丢失风险。
 - **停单双语义、尾日志与收尾**：`labmon queue kill colab:<池主> <job>` 默认「仅停此单保卡续跑」（Agent 离线回 409 不静默毁卡），加 `--release` 才「停止并释卡」（4 态反馈）；`labmon queue log colab:<池主> <jobs> <job> [--attempt-id <ID>]` 拉取在线实时尾日志（限 64 KiB / 1000 行，离线回落留存尾日志，越权 403）。GPU 训练转 CPU 后处理前在日志行首打 `PHASE postprocess`（豁免 `gpu_idle` 最多 20 分钟并暂停 `noprogress`，切回打 `PHASE running`）；满 22h 报 `host_expiring:`，脚本可调 `labmon_ephemeral.remaining_seconds(max_hours=24.0)` 提前换卡。
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放

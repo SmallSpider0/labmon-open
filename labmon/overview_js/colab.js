@@ -57,6 +57,269 @@ function colabGrabReasonMeta(reason) {
     : null;
 }
 
+// Colab 实例保护与结果抢救原因唯一中文映射（主卡横幅、机架卡与抢卡抽屉共用）
+const COLAB_GUARD_REASON = {
+  result_unconfirmed: "结果尚未确认同步",
+  drive_auth_expired: "Drive 短期授权已过期，恢复供给端后可自动续签补传",
+  missing_target:     "缺少已登记的交付目标，请用原执行身份补传结果",
+  runtime_limit:      "持续失联已达运行止损上限，等待结果确认后释卡",
+  release_failed:     "远端释卡尚未确认，请核对实例是否已停止计费",
+};
+
+/** @param {string | null | undefined} reason */
+function colabGuardReasonText(reason) {
+  return reason && Object.prototype.hasOwnProperty.call(COLAB_GUARD_REASON, reason)
+    ? COLAB_GUARD_REASON[reason]
+    : "";
+}
+
+/**
+ * 统一解析 Colab 池供给健康、冻结与结果抢救状态（唯一前端判定入口）：
+ * - 严格直接消费后端字段，不在前端重算阈值，也不为普通成员补齐池主专属字段；
+ * - 优先级：结果抢救 → 释放未确认且有计费风险 → 供给端离线且有托管卡 → 主备切换冻结 → 恢复核对中/离线无卡/短时异常 → 正常。
+ * @param {any} pool
+ * @param {number} [now]
+ */
+function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
+  const isOwner = !!pool?.is_owner;
+  const provInfo = pool?.provider_info || pool?.provider || null;
+  const providerOnline = pool?.provider_online === true;
+  const providerFrozen = pool?.provider_frozen === true;
+  const leaseFrozen = !!(pool?.lease_frozen ?? pool?.grab_progress?.lease_frozen ?? pool?.grab?.lease_frozen);
+  const rawStatus = typeof pool?.provider_status === "string" ? pool.provider_status : "";
+  const hasExplicitStatus = ["online", "stale", "offline", "reconciling"].includes(rawStatus);
+  const providerStatus = hasExplicitStatus ? rawStatus : (providerFrozen ? "offline" : (providerOnline ? "online" : "offline"));
+  const configured = provInfo && typeof provInfo.configured === "boolean" ? provInfo.configured : null;
+  const lastSeen = provInfo && typeof provInfo.last_seen === "number" && Number.isFinite(provInfo.last_seen) ? provInfo.last_seen : null;
+  const isUnconfigured = !providerOnline && !providerFrozen && configured === false && lastSeen == null;
+
+  // 普通成员严格不读池主风险字段，绝不从其他缓存推断或补齐
+  const supplyAlert = isOwner && typeof pool?.supply_alert === "string" ? pool.supply_alert : null;
+  const managedUnconfirmed = isOwner && typeof pool?.managed_unconfirmed === "number" && Number.isFinite(pool.managed_unconfirmed)
+    ? Math.max(0, Math.round(pool.managed_unconfirmed))
+    : 0;
+  const guardedCount = isOwner && typeof pool?.guarded_count === "number" && Number.isFinite(pool.guarded_count)
+    ? Math.max(0, Math.round(pool.guarded_count))
+    : 0;
+  const rescueCount = isOwner && typeof pool?.rescue_count === "number" && Number.isFinite(pool.rescue_count)
+    ? Math.max(0, Math.round(pool.rescue_count))
+    : 0;
+  const rescueUntil = isOwner && typeof pool?.rescue_until === "number" && Number.isFinite(pool.rescue_until) ? pool.rescue_until : null;
+  const rescueHardUntil = isOwner && typeof pool?.rescue_hard_until === "number" && Number.isFinite(pool.rescue_hard_until) ? pool.rescue_hard_until : null;
+
+  const hasProvVer = !!(provInfo && Object.prototype.hasOwnProperty.call(provInfo, "guard_version"));
+  const provGuardVer = hasProvVer && typeof provInfo.guard_version === "number" && Number.isFinite(provInfo.guard_version)
+    ? provInfo.guard_version
+    : null;
+  let upgradeHint = "";
+  if (isOwner && providerOnline && hasProvVer && (provGuardVer == null || provGuardVer < 1)) {
+    upgradeHint = "本机供给端版本较旧，建议升级以启用按需防休眠与断网兜底保护";
+  } else if (isOwner && managedUnconfirmed > 0 && guardedCount > 0 && guardedCount < managedUnconfirmed) {
+    upgradeHint = `其中 ${managedUnconfirmed - guardedCount} 张旧实例未启用离线兜底`;
+  }
+
+  const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
+  /** @param {Record<string, any>} fields */
+  const mk = fields => ({
+    kind: "ok",
+    level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
+    label: "本机供给端在线",
+    title: "本机供给端在线",
+    message: "",
+    extra: "",
+    upgradeHint,
+    attention: false,
+    blocked,
+    showBanner: false,
+    providerOnline,
+    providerFrozen,
+    leaseFrozen,
+    providerStatus,
+    until: /** @type {number | null} */ (null),
+    hardUntil: /** @type {number | null} */ (null),
+    ...fields,
+  });
+
+  /** @type {string[]} */
+  const extraParts = [];
+  if (providerFrozen) extraParts.push("供给端离线超过 3 分钟已自动冻结新派单");
+  else if (providerStatus === "reconciling") extraParts.push("供给端已重连，正在核对会话");
+  else if (providerStatus === "stale" && !isUnconfigured) extraParts.push("供给端连接短暂异常，已暂缓新派单");
+  if (leaseFrozen) extraParts.push("主备切换同时冻结了自动申请");
+
+  // 1. 结果抢救（仅池主）
+  if (isOwner && (supplyAlert === "rescuing" || rescueCount > 0)) {
+    const until = (rescueUntil != null && rescueUntil > now) ? rescueUntil : (rescueHardUntil ?? rescueUntil);
+    const msg = rescueCount > 1
+      ? `有 ${rescueCount} 张托管实例结果尚未确认，已保留实例并暂停复用。请尽快恢复供给端完成补传。`
+      : "实例已保留，暂不接新任务。请尽快恢复供给端连接，完成结果补传。";
+    return mk({
+      kind: "rescuing",
+      level: "bad",
+      label: "结果抢救中",
+      title: "实验结果尚未同步",
+      message: msg,
+      extra: extraParts.join("；"),
+      attention: true,
+      showBanner: true,
+      until,
+      hardUntil: rescueHardUntil,
+    });
+  }
+
+  // 2. 释放未确认且有计费风险（仅池主）
+  if (isOwner && supplyAlert === "release_unconfirmed") {
+    const msg = managedUnconfirmed > 0
+      ? `仍有 ${managedUnconfirmed} 张托管卡尚未确认消失，请核对对应会话是否已停止计费。`
+      : "存在尚未确认消失的托管实例，请核对是否已停止计费。";
+    return mk({
+      kind: "release_unconfirmed",
+      level: "bad",
+      label: "释放待确认",
+      title: "实例释放尚未确认，仍可能计费",
+      message: msg,
+      extra: extraParts.join("；"),
+      attention: true,
+      showBanner: true,
+    });
+  }
+
+  // 3. 供给端离线且有托管卡（仅池主）
+  if (isOwner && (supplyAlert === "offline" || providerFrozen) && managedUnconfirmed > 0) {
+    /** @type {string[]} */
+    const offExtra = [];
+    if (leaseFrozen) offExtra.push("主备切换同时冻结了自动申请，核实解冻并恢复供给端后才可派新单");
+    if (guardedCount < managedUnconfirmed) {
+      offExtra.push(guardedCount > 0
+        ? `仅 ${guardedCount}/${managedUnconfirmed} 张实例启用了离线兜底，其余旧实例请尽快核对`
+        : "当前实例未启用离线兜底，请尽快恢复连接或核对计费");
+    }
+    return mk({
+      kind: "offline_risk",
+      level: "bad",
+      label: "供给端离线",
+      title: "供给端离线超过 3 分钟",
+      message: `仍有 ${managedUnconfirmed} 张托管卡可能计费，已暂停新派单。恢复供给端连接后会自动核对。`,
+      extra: offExtra.join("；"),
+      attention: true,
+      showBanner: true,
+    });
+  }
+
+  // 4. 主备切换冻结（由切主冻结条带人工解冻按钮承载，此处不重复出第二条红栏）
+  if (leaseFrozen) {
+    return mk({
+      kind: "lease_frozen",
+      level: "bad",
+      label: "切主冻结",
+      title: "主备切换已冻结自动申请",
+      message: providerFrozen
+        ? "主备切换已冻结自动申请，且供给端离线超过 3 分钟；核实解冻并待供给端恢复后才可派新单。"
+        : "请核实已开会话状态后再手动解冻恢复。",
+      extra: providerFrozen ? "供给端同时离线超过 3 分钟（自动冻结，恢复连接后自动解除）" : "",
+      attention: true,
+      showBanner: false,
+    });
+  }
+
+  // 5a. 恢复核对中
+  if (providerStatus === "reconciling" || supplyAlert === "reconciling") {
+    return mk({
+      kind: "reconciling",
+      level: "warn",
+      label: "正在核对会话",
+      title: "供给端已重新连接，正在核对会话",
+      message: isOwner
+        ? "完成会话核对后会自动恢复新派单，期间暂停新申请。"
+        : "供给端正在核对会话，新任务暂停派发，当前排队记录已保留。",
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5b. 供给端离线冻结（池主无托管卡，或普通成员）
+  if (providerFrozen) {
+    return mk({
+      kind: "offline_frozen",
+      level: "warn",
+      label: isOwner ? "供给端离线（已冻结）" : "供给端暂时离线",
+      title: isOwner ? "供给端离线超过 3 分钟" : "供给端暂时离线",
+      message: isOwner
+        ? "当前无计费中托管卡，已自动冻结新派单；恢复供给端连接并核对后自动解除。"
+        : "新任务暂停派发，当前排队记录已保留。",
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5c. 短时连接异常（排除尚未配置供给端的新池）
+  if (!isUnconfigured && (providerStatus === "stale" || supplyAlert === "stale")) {
+    return mk({
+      kind: "stale",
+      level: "warn",
+      label: "连接短暂异常",
+      title: "供给端连接短暂异常",
+      message: isOwner
+        ? "已暂缓新派单，正在等待供给端恢复连接；在跑任务不受影响。"
+        : "供给端连接波动，新任务暂缓派发，当前排队记录已保留。",
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5d. 普通离线/未连入
+  if (!providerOnline) {
+    if (!isOwner && !isUnconfigured && hasExplicitStatus && providerStatus === "offline") {
+      return mk({
+        kind: "offline_member",
+        level: "warn",
+        label: "供给端暂时离线",
+        title: "供给端暂时离线",
+        message: "新任务暂停派发，当前排队记录已保留。",
+        attention: false,
+        showBanner: true,
+      });
+    }
+    return mk({
+      kind: isUnconfigured ? "unconfigured" : "offline_idle",
+      level: "mute",
+      label: "本机供给端未连入",
+      title: "本机供给端未连入",
+      message: isOwner ? "请先在池主本机启动供给端守护。" : "新任务暂停派发，当前排队记录已保留。",
+      attention: false,
+      showBanner: false,
+    });
+  }
+
+  // 6. 正常在线
+  return mk({blocked: false});
+}
+
+/**
+ * 唯一供给风险与结果抢救横幅渲染（主卡与抢卡抽屉共用；自动恢复型供给冻结绝不展示人工解冻按钮）。
+ * @param {any} pool
+ * @param {number} [now]
+ * @param {{surface?: "card" | "drawer"}} [opts]
+ */
+function colabSupplyBanner(pool, now = (D?.generated || Date.now() / 1000), opts = {}) {
+  const sm = colabSupplyMeta(pool, now);
+  if (!sm.showBanner) return "";
+  const badgeCls = sm.level === "bad" ? "b-bad" : "b-warn";
+  const cdHtml = sm.kind === "rescuing" && sm.until != null
+    ? `<span class="colab-supply-cd sm num" data-cgrab-cd="${esc(String(sm.until))}" data-cgrab-lbl="剩余抢救">${esc(colabGrabCountdownText("剩余抢救", sm.until, now))}</span>`
+    : "";
+  const extraTxt = [sm.extra, opts.surface === "drawer" ? sm.upgradeHint : ""].filter(Boolean).join(" · ");
+  return `<div class="colab-supply-banner is-${sm.level}" data-colab-supply="${esc(pool?.pool_id || "")}" data-supply-kind="${esc(sm.kind)}">
+    <div class="colab-supply-hd">
+      <b>${esc(sm.title)}</b>
+      <span class="badge ${badgeCls} tag-sm">${esc(sm.label)}</span>
+      ${cdHtml}
+    </div>
+    <div class="colab-supply-msg sm">${esc(sm.message)}</div>
+    ${extraTxt ? `<div class="colab-supply-sub sm mut">${esc(extraTxt)}</div>` : ""}
+  </div>`;
+}
+
 /**
  * 读取 Colab 池当前有效并发上限唯一入口（严格消费后端 effective_cap，绝不在前端重算）。
  * @param {any} p
@@ -334,6 +597,7 @@ function colabGrabCountdownStr(sec) {
 function colabGrabCountdownText(label, targetAt, now) {
   const rem = Math.max(0, Math.round(targetAt - now));
   if (rem <= 0) {
+    if (label === "剩余抢救") return "抢救窗已到期，等待最终确认";
     if (label === "下次试抢") return "下次试抢：即将执行";
     if (label === "下次探测") return "探测窗口已到，有额外排队时再探";
     return "冷却已结束，即将试抢";
@@ -371,17 +635,22 @@ function _colabIneligibleSet(raw) {
  * @param {any} p
  */
 function colabGrabProgressOf(p) {
+  const provFrozen = p?.provider_frozen === true;
+  const provStatus = typeof p?.provider_status === "string" ? p.provider_status : null;
   const gp = p?.grab_progress;
   if (gp && typeof gp === "object") {
     const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
     const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
     const inelig = gp.ineligible_tiers && typeof gp.ineligible_tiers === "object" ? gp.ineligible_tiers : {};
     const rl = typeof gp.rate_limit_until === "number" && Number.isFinite(gp.rate_limit_until) ? gp.rate_limit_until : null;
+    const leaseFrozen = !!(gp.lease_frozen ?? p?.lease_frozen);
     const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
-    const active = !!gp.active || !!gp.lease_frozen || hasReconcileBlock || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
+    const active = !!gp.active || leaseFrozen || hasReconcileBlock || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
     return {
       active,
-      lease_frozen: !!gp.lease_frozen,
+      lease_frozen: leaseFrozen,
+      provider_frozen: provFrozen,
+      provider_status: provStatus,
       has_reconcile_block: hasReconcileBlock,
       settings: gp.settings || {min_min: 3, max_min: 7, default_wait_h: null},
       targets: Array.isArray(gp.targets) ? gp.targets : [],
@@ -397,10 +666,13 @@ function colabGrabProgressOf(p) {
   }
   const att = p?.grab_attention || null;
   const gs = p?.grab_summary || {};
-  const hasAny = !!att || (Number(gs.waiting || 0) + Number(gs.submitting || 0) + Number(gs.paused || 0) + Number(gs.attention || 0)) > 0;
+  const leaseFrozen = !!(p?.lease_frozen ?? att?.frozen);
+  const hasAny = !!att || leaseFrozen || (Number(gs.waiting || 0) + Number(gs.submitting || 0) + Number(gs.paused || 0) + Number(gs.attention || 0)) > 0;
   return {
     active: hasAny,
-    lease_frozen: !!att?.frozen,
+    lease_frozen: leaseFrozen,
+    provider_frozen: provFrozen,
+    provider_status: provStatus,
     has_reconcile_block: !!att?.needs_reconcile,
     settings: {min_min: 3, max_min: 7, default_wait_h: null},
     targets: (Array.isArray(p?.gpu_order) ? p.gpu_order : []).map(a => ({accel: a, high_mem: !!p?.high_mem})),
@@ -439,7 +711,7 @@ function colabGrabInRateLimit(grab, now) {
 /**
  * 统一计算单条 Colab 自动抢卡任务可执行动作规格（主卡进度区与抢卡抽屉共用唯一实现，杜绝行为分叉）。
  * @param {any} t
- * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
+ * @param {{canManage: boolean, leaseFrozen?: boolean, providerFrozen?: boolean, providerStatus?: string | null, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
  * @returns {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>}
  */
 function colabGrabActions(t, ctx) {
@@ -449,11 +721,15 @@ function colabGrabActions(t, ctx) {
   const frozen = !!ctx.leaseFrozen;
   const busy = !!ctx.busy;
   const inRateLimit = colabGrabInRateLimit({rate_limit_until: ctx.rateLimitUntil}, ctx.now);
-  const tryReason = !ctx.providerOnline
-    ? "本机供给端未连入"
-    : (ctx.providerReconciled === false
+  const tryReason = ctx.providerFrozen
+    ? "供给端离线超过 3 分钟已自动冻结，恢复核对后自动解除"
+    : (ctx.providerStatus === "reconciling" || ctx.providerReconciled === false
       ? "本机供给端尚未完成启动核对"
-      : (inRateLimit ? "处于 Colab 限流冷却中" : ""));
+      : (ctx.providerStatus === "stale"
+        ? "供给端连接短暂异常，已暂缓新申请"
+        : (!ctx.providerOnline
+          ? "本机供给端未连入"
+          : (inRateLimit ? "处于 Colab 限流冷却中" : ""))));
   /** @type {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, danger: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>} */
   const list = [];
   if (st === "waiting" && !sent && !frozen) {
@@ -501,7 +777,7 @@ function colabGrabActions(t, ctx) {
  * 基于共享动作规格渲染主卡或抽屉抢卡按钮组（唯一按钮渲染入口；红字危险项统一经 popMenu + subPops 收进「更多 ▾」）。
  * @param {string} pid
  * @param {any} t
- * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
+ * @param {{canManage: boolean, leaseFrozen?: boolean, providerFrozen?: boolean, providerStatus?: string | null, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
  * @param {"card" | "drawer"} surface
  */
 function colabGrabActionBtns(pid, t, ctx, surface) {
@@ -615,7 +891,31 @@ function _colabTierAllCoolUntil(targets, tierCool, now, ineligibleTiers) {
  */
 function colabGrabNextInfo(gp, now, pool = null) {
   if (!gp) return null;
-  if (gp.lease_frozen) return {targetAt: null, label: "已冻结", text: "切主冻结，需核实后解冻", kind: "frozen"};
+  const provFrozen = !!(pool?.provider_frozen || gp.provider_frozen);
+  const provStatus = typeof pool?.provider_status === "string"
+    ? pool.provider_status
+    : (typeof gp.provider_status === "string" ? gp.provider_status : null);
+  if (gp.lease_frozen || pool?.lease_frozen) {
+    return {
+      targetAt: null,
+      label: "已冻结",
+      text: provFrozen ? "切主冻结且供给端离线，核实解冻并恢复连接后继续" : "切主冻结，需核实后解冻",
+      kind: "frozen",
+    };
+  }
+  if (provFrozen) {
+    return {targetAt: null, label: "供给已冻结", text: "供给端离线超过 3 分钟已暂停新派单，恢复核对后自动继续", kind: "provider_frozen"};
+  }
+  if (provStatus === "reconciling") {
+    return {targetAt: null, label: "核对中", text: "供给端正在核对会话，完成后自动继续", kind: "reconciling"};
+  }
+  if (provStatus === "stale") {
+    const provInfo = pool?.provider_info || pool?.provider || null;
+    const isUnconf = provInfo && provInfo.configured === false && provInfo.last_seen == null;
+    if (!isUnconf) {
+      return {targetAt: null, label: "连接异常", text: "供给端连接短暂异常，恢复后自动继续", kind: "stale"};
+    }
+  }
   const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
   const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
   if (hasReconcileBlock) {
@@ -785,21 +1085,24 @@ function colabJobKey(act, pid, project, jobs, job, aid = "") {
  * @param {string} label
  */
 function colabWarmReleaseSpec(p, wc, hid, label) {
-  if (!wc || wc.state !== "warm_idle" || !LIVE || !p?.is_owner || ME?.write === false) return null;
+  if (!wc || wc.state !== "warm_idle" || wc.guard_state === "rescuing" || !LIVE || !p?.is_owner || ME?.write === false) return null;
   const sname = String(wc.session_name || "").trim();
   const safeHid = String(hid || wc.host_id || "").trim();
   const keyId = sname || safeHid;
   if (!keyId) return null;
+  const resultRisk = wc.result_state === "pending" || wc.result_state === "failed" || wc.rescue_until != null;
   const popKey = JSON.stringify(["release-warm", p.pool_id, keyId]);
   const attrs = `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(safeHid)}"`;
   const title = "立即释卡（省 CU）";
-  const impact = `立即释放空闲待命热卡 ${sname || label || keyId}，停止继续消耗 CU。`;
+  const impact = resultRisk
+    ? `当前检测到 ${sname || label || keyId} 仍有未确认的实验结果；继续操作将先保留实例进入结果抢救，交付确认前不会强行停止。`
+    : `立即释放空闲待命热卡 ${sname || label || keyId}，停止继续消耗 CU。`;
   return {
     keyId,
     popKey,
     menuItem: {
       label: title,
-      sub: "停止空闲待命并停计 CU",
+      sub: resultRisk ? "结果未确认，将先保留抢救" : "停止空闲待命并停计 CU",
       ico: "power",
       danger: true,
       attrs,
@@ -894,13 +1197,18 @@ function colabPoolsList() {
   }];
 }
 
-/** 聚合侧边栏 Colab 入口红点数（余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
+/** 聚合侧边栏 Colab 入口红点数（池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
 function colabNavAlerts() {
   const pools = colabPoolsList();
   const now = D.generated || Date.now() / 1000;
   let bad = 0;
   for (const p of pools) {
-    if (p.grab_attention && !p.grab_attention.paused_only) bad += Math.max(1, Number(p.grab_attention.count) || 1);
+    const grabAtt = !!(p.grab_attention && !p.grab_attention.paused_only);
+    if (grabAtt) bad += Math.max(1, Number(p.grab_attention.count) || 1);
+    const sm = colabSupplyMeta(p, now);
+    if (p.is_owner && sm.attention && !(sm.kind === "lease_frozen" && grabAtt && p.grab_attention.frozen)) {
+      bad += 1;
+    }
     const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
     const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
     const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
@@ -944,10 +1252,20 @@ function colabPoolVisible(pid) {
 function logTailVisible(q) {
   return canReadPoolJobLog(q) && (!q.host.startsWith("colab:") || colabPoolVisible(q.host));
 }
-// 覆盖从抽屉进入帮助、后台刷新时被移出池等场景。
+// 覆盖从抽屉进入帮助、后台刷新时被移出池或权限切换等场景。
 function colabPruneAccess() {
-  if (CED && !colabPoolVisible(CED.pid) && !colabCanEdit(CED.pid)) colabEditLeave();
-  if (CGRAB && !colabPoolVisible(CGRAB.pid)) colabGrabLeave();
+  const list = colabPoolsList();
+  if (CED) {
+    const pEd = list.find(x => x.pool_id === CED.pid);
+    if (!colabPoolVisible(CED.pid) && !colabCanEdit(CED.pid)) colabEditLeave();
+    else if (pEd && CED.hostView && Boolean(CED.hostView.is_owner) !== Boolean(pEd.is_owner)) CED.hostView = null;
+  }
+  if (CGRAB) {
+    const pGr = list.find(x => x.pool_id === CGRAB.pid);
+    if (!colabPoolVisible(CGRAB.pid) || (pGr && CGRAB.data && Boolean(CGRAB.data.is_owner) !== Boolean(pGr.is_owner))) {
+      colabGrabLeave();
+    }
+  }
   if (WLT && !logTailVisible(WLT.q)) logTailLeave();
   for (const key of Object.keys(COLAB_SER)) {
     if (!colabPoolVisible(key.slice(0, key.lastIndexOf(":")))) delete COLAB_SER[key];
@@ -1335,10 +1653,11 @@ function colabMemberSec(p, liveEntries) {
     const runN = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length || p.job_counts?.running || 0;
     const qN = p.waiting_total ?? p.job_counts?.queued ?? 0;
     const cuTot = Number(p.cu_summary?.total_cu || 0);
-    const provTxt = p.provider_online ? "本机供给端在线" : "本机供给端未连入";
+    const sm = colabSupplyMeta(p);
+    const provCls = sm.level === "ok" ? "b-ok" : (sm.level === "bad" ? "b-bad" : (sm.level === "warn" ? "b-warn" : "b-mute"));
     const effCap = colabEffectiveCap(p);
     return `<div class="pm-sec colab-solo-sec">
-      <div class="pm-hd"><span class="sub" style="margin:0">单人池态势</span><span class="sp"></span><span class="badge ${p.provider_online ? "b-ok" : "b-mute"}">${provTxt}</span></div>
+      <div class="pm-hd"><span class="sub" style="margin:0">单人池态势</span><span class="sp"></span><span class="badge ${provCls}">${esc(sm.label)}</span></div>
       <div class="colab-solo-grid sm">
         <div class="colab-solo-cell"><span class="mut">活跃槽位</span><b class="num">${liveEntries.length} / ${effCap} 张</b></div>
         <div class="colab-solo-cell"><span class="mut">运行 / 排队</span><b class="num">${runN} / ${qN}</b></div>
@@ -1453,8 +1772,11 @@ function colabRacksSec(p, liveEntries, now) {
     const gpus = hm.gpus;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
     const reuseBadge = reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
+    const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null));
     const phaseBadge = h && typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
-    const stBadge = wc?.kill_stage
+    const stBadge = isRescuing
+      ? `<span class="badge b-bad tag-sm">结果抢救中</span>`
+      : wc?.kill_stage
       ? `<span class="badge b-warn tag-sm">${esc(colabKillStageLabel(wc.kill_stage))}</span>`
       : phaseBadge
       ? phaseBadge
@@ -1462,8 +1784,12 @@ function colabRacksSec(p, liveEntries, now) {
       ? `<span class="badge b-warn tag-sm">启动中</span>`
       : wc?.state === "start_pending"
       ? `<span class="badge b-warn tag-sm">接单中</span>`
+      : wc?.state === "reconcile_hold"
+      ? `<span class="badge b-warn tag-sm">核对中</span>`
+      : wc?.state === "draining_release"
+      ? `<span class="badge b-warn tag-sm">等待收尾</span>`
       : wc?.state === "releasing"
-      ? `<span class="badge b-warn tag-sm">释放中</span>`
+      ? `<span class="badge b-warn tag-sm">释放待确认</span>`
       : wc?.state === "warm_idle"
       ? `<span class="badge b-ok tag-sm">热卡待命</span>`
       : curJ || wc?.state === "busy" ? `<span class="badge b-acc tag-sm">运行中</span>`
@@ -1528,17 +1854,36 @@ function colabRacksSec(p, liveEntries, now) {
           {subPops: [wSpec.subPop]},
         );
       }
+    } else if (isManaged && isRescuing && LIVE && p.is_owner) {
+      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("结果尚未确认同步，抢救期间已暂停复用与强制释卡")}>抢救保护中</button>`;
     } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
     } else if (!isManaged && h && !h.colab_pool && D.hosts?.includes(h)) {
       relBtn = ephStopPop(h, "colab", "释卡");
     }
-    // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量
+    // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量；池主附加实例离线兜底与抢救状态
     const guardParts = [];
     const cuRate = typeof wc?.cu_rate === "number" && Number.isFinite(wc.cu_rate) && wc.cu_rate > 0
       ? wc.cu_rate
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
     if (cuRate != null) guardParts.push(`<span class="colab-guard-item">约 <b>${g1(cuRate)}</b> CU/h</span>`);
+    if (isManaged && p.is_owner) {
+      if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
+        guardParts.push(`<span class="colab-guard-item is-ok" ${tip("该实例已启用独立离线兜底保护（本机断网后可自动核验结果并止损）")}>离线保护已启用</span>`);
+      } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version")) {
+        guardParts.push(`<span class="colab-guard-item is-warn" ${tip("该实例未安装独立离线兜底保护，池主本机断网后无法自动止损")}>旧实例无离线兜底</span>`);
+      }
+      if (isRescuing) {
+        const gReason = colabGuardReasonText(wc?.guard_reason) || "结果尚未确认同步，已暂停复用";
+        const rUntil = (typeof wc?.rescue_until === "number" && Number.isFinite(wc.rescue_until) && wc.rescue_until > now)
+          ? wc.rescue_until
+          : (typeof wc?.rescue_hard_until === "number" && Number.isFinite(wc.rescue_hard_until) ? wc.rescue_hard_until : wc?.rescue_until);
+        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
+        if (typeof rUntil === "number" && Number.isFinite(rUntil)) {
+          guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="剩余抢救">${esc(colabGrabCountdownText("剩余抢救", rUntil, now))}</span>`);
+        }
+      }
+    }
     if (!wcIdle) {
       const maxCu = typeof wc?.max_cu === "number" && Number.isFinite(wc.max_cu) && wc.max_cu > 0 ? wc.max_cu : null;
       const estCu = typeof wc?.est_cu === "number" && Number.isFinite(wc.est_cu) ? wc.est_cu : null;
@@ -1567,7 +1912,7 @@ function colabRacksSec(p, liveEntries, now) {
       }
     }
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
-    const dotBg = h ? hostDot(h) : (wc?.state === "releasing" ? "var(--warn)" : "var(--ok)");
+    const dotBg = isRescuing ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
     cards.push(`<div class="prc">
       <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(label)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span>${reuseBadge}${stBadge}</div>
       ${slotHtml}
@@ -1576,10 +1921,12 @@ function colabRacksSec(p, liveEntries, now) {
       <div class="prc-ft"><span class="sm mut">${esc(qUser ? `使用人：${qUser}` : hid)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
     </div>`);
   }
+  const sm = colabSupplyMeta(p, now);
   for (const s of p.adoptable_sessions || []) {
     const specTxt = [s.accel || "GPU", s.high_mem ? "高内存" : ""].filter(Boolean).join(" · ");
+    const adoptDis = sm.blocked ? ` disabled ${tip(sm.title || "供给端已暂停新派单")}` : "";
     const adoptBtn = LIVE && ME?.write !== false
-      ? `<button type="button" class="btn mini-btn pri" data-cp-act="adopt" data-cpid="${esc(p.pool_id)}" data-sname="${esc(s.name)}" data-hid="${esc(s.host_id || "")}" data-iid="${esc(s.instance_id || "")}">收编</button>`
+      ? `<button type="button" class="btn mini-btn pri" data-cp-act="adopt" data-cpid="${esc(p.pool_id)}" data-sname="${esc(s.name)}" data-hid="${esc(s.host_id || "")}" data-iid="${esc(s.instance_id || "")}"${adoptDis}>收编</button>`
       : "";
     cards.push(`<div class="prc">
       <div class="prc-hd"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm">${esc(s.name)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span><span class="badge b-mute tag-sm">手工会话</span></div>
@@ -1839,12 +2186,15 @@ function colabGrabProgressSec(p, now) {
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>解除冻结</button>`
     : "";
   const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? "调频与记录" : "申请记录"}</button>`;
+  const sm = colabSupplyMeta(p, now);
   const actCtx = {
     canManage: canWriteGrab,
     leaseFrozen: gp.lease_frozen,
+    providerFrozen: gp.provider_frozen,
+    providerStatus: sm.kind === "unconfigured" ? null : gp.provider_status,
     rateLimitUntil: gp.rate_limit_until,
     providerOnline: !!p.provider_online,
-    providerReconciled: true,
+    providerReconciled: p.provider_info && Object.prototype.hasOwnProperty.call(p.provider_info, "reconciled") ? !!p.provider_info.reconciled : true,
     busy,
     now,
   };
@@ -1944,23 +2294,30 @@ function colabPoolCard(p, hostsById, now) {
   const canEditW = !p.is_owner && colabCanManageWeights(p) && shared;
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : (canEditW ? "编辑权重" : "池详情")}</button>`;
 
+  const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
   const subParts = [
     `<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`,
   ];
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
-  subParts.push(p.provider_online ? "本机供给端在线" : "本机供给端未连入");
-  if (!hasGrabPanel) subParts.push("自动抢卡待命中");
+  subParts.push(esc(sm.label));
+  if (sm.upgradeHint && p.is_owner) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
+  if (!hasGrabPanel) subParts.push(sm.blocked ? "已暂停自动抢卡" : "自动抢卡待命中");
   if (stale) subParts.push(`数据已过时 · 运行 <code>labmon colab sync</code> 刷新`);
   if (exp) subParts.push(`<span class="colab-exp-${esc(exp.level || "ok")}">${esc(exp.text)}</span>`);
   const subHtml = `<div class="pool-top-sub sm mut">${subParts.join(" · ")}</div>`;
 
+  // 供给健康 / 离线冻结 / 结果抢救高优横幅（优先级高于普通冷却与抢卡面板）
+  const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
+
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
 
-  // 池主未连入本机供给端时展示 AI 接入引导卡；一旦供给端在线即自动隐藏不占版面
-  const onboardHtml = p.is_owner && !p.provider_online ? colabOnboardCard(p.pool_id, p) : "";
+  // 池主尚未连入本机供给端时展示 AI 接入引导卡；已在线或正在展示离线冻结/抢救/核对横幅时自动收起以免挤占高优风险区
+  const onboardHtml = p.is_owner && !p.provider_online && (sm.kind === "unconfigured" || !sm.showBanner)
+    ? colabOnboardCard(p.pool_id, p)
+    : "";
 
   const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
   const rightHistHtml = colabHistPanel(p);
@@ -1979,6 +2336,7 @@ function colabPoolCard(p, hostsById, now) {
       ${subHtml}
       ${slimBarHtml}
     </div>
+    ${supplyBannerHtml}
     ${grabPanelHtml}
     ${onboardHtml}
     <div class="pool-ws-grid">
@@ -2450,7 +2808,15 @@ function colabEditDrawer(pid) {
     </div>
   </section>` : "";
 
-  const provOnline = !!(st.hostView?.provider?.online ?? p?.provider_online);
+  const provPool = {
+    ...(p || {}),
+    ...(st.hostView || {}),
+    is_owner: isOwner,
+    provider_online: st.hostView?.provider_online ?? st.hostView?.provider?.online ?? p?.provider_online,
+    provider_info: st.hostView?.provider || p?.provider_info || null,
+  };
+  const provMeta = colabSupplyMeta(provPool, now);
+  const provBadgeCls = provMeta.level === "ok" ? "b-ok" : (provMeta.level === "bad" ? "b-bad" : (provMeta.level === "warn" ? "b-warn" : "b-mute"));
   const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
   const installCmd = `labmon colab host install --pool ${pid}`;
   const debugCmd = `labmon colab host run --pool ${pid}`;
@@ -2458,8 +2824,9 @@ function colabEditDrawer(pid) {
   const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${actionDis}`, label,
     "旧令牌将立即失效，本机供给端需要新令牌才能继续连接。");
   const ownerAiPrompt = isOwner ? colabOwnerOnboardPrompt(pid, p) : "";
-  const provSec = isOwner ? `<section class="card"><div class="chd"><b>本机供给端</b><span class="badge ${provOnline ? "b-ok" : "b-mute"}">${provOnline ? "在线" : "未连入"}</span></div>
+  const provSec = isOwner ? `<section class="card"><div class="chd"><b>本机供给端</b><span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span></div>
     <div class="sm mut">自动抢卡与手工热卡收编由池主本机供给端守护进程执行（看板不保存你的 Google 账号凭据）。</div>
+    ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
     <details class="dfold colab-ai-fold" style="margin-top:8px">
       <summary class="sm mut">让 AI 帮忙配置或重装本机供给端（不含明文令牌）</summary>
       <div style="margin-top:8px">${aiPromptBox({
@@ -2973,12 +3340,38 @@ function colabGrabDrawer(pid) {
   const provOnline = !!(provObj?.online ?? pSnap?.provider_online);
   const provReconciled = provObj && Object.prototype.hasOwnProperty.call(provObj, "reconciled") ? !!provObj.reconciled : true;
   const now = D.generated || Date.now() / 1000;
-  const isFrozen = !!grab.lease_frozen;
+  const isFrozen = !!(d?.lease_frozen ?? grab.lease_frozen ?? pSnap?.lease_frozen);
+  const provFrozen = !!(d?.provider_frozen ?? pSnap?.provider_frozen);
+  const provStatus = typeof d?.provider_status === "string"
+    ? d.provider_status
+    : (typeof pSnap?.provider_status === "string" ? pSnap.provider_status : null);
+  // 严格按调用者角色投影：普通成员绝不从旧缓存补齐池主专属风险字段
+  const drawerPool = {
+    pool_id: pid,
+    is_owner: isOwner,
+    provider_online: d && Object.prototype.hasOwnProperty.call(d, "provider_online") ? !!d.provider_online : provOnline,
+    provider_status: provStatus || undefined,
+    provider_frozen: provFrozen,
+    lease_frozen: isFrozen,
+    provider_info: provObj || pSnap?.provider_info || null,
+    ...(isOwner ? {
+      supply_alert: d && Object.prototype.hasOwnProperty.call(d, "supply_alert") ? d.supply_alert : pSnap?.supply_alert,
+      managed_unconfirmed: d && Object.prototype.hasOwnProperty.call(d, "managed_unconfirmed") ? d.managed_unconfirmed : pSnap?.managed_unconfirmed,
+      guarded_count: d && Object.prototype.hasOwnProperty.call(d, "guarded_count") ? d.guarded_count : pSnap?.guarded_count,
+      rescue_count: d && Object.prototype.hasOwnProperty.call(d, "rescue_count") ? d.rescue_count : pSnap?.rescue_count,
+      rescue_until: d && Object.prototype.hasOwnProperty.call(d, "rescue_until") ? d.rescue_until : pSnap?.rescue_until,
+      rescue_hard_until: d && Object.prototype.hasOwnProperty.call(d, "rescue_hard_until") ? d.rescue_hard_until : pSnap?.rescue_hard_until,
+    } : {}),
+  };
+  const supplyBanner = colabSupplyBanner(drawerPool, now, {surface: "drawer"});
   const rlUntil = d?.grab && Object.prototype.hasOwnProperty.call(d.grab, "rate_limit_until")
     ? d.grab.rate_limit_until
     : pSnap?.grab_progress?.rate_limit_until;
+  const frozenDesc = provFrozen
+    ? "请核实已开会话状态后再解冻恢复；供给端同时离线冻结，解冻后仍需等待供给端恢复核对。"
+    : "请核实已开会话状态后再解冻恢复。";
   const frozenBar = isFrozen
-    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>请核实已开会话状态后再解冻恢复。</span><span class="sp"></span>${canWriteGrab ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
+    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${canWriteGrab ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
     : "";
   const cfg = st.cfg || colabGrabSyncCfg(d);
   const disCfg = !canWriteGrab || st.busy || st.loading ? " disabled" : "";
@@ -3004,9 +3397,12 @@ function colabGrabDrawer(pid) {
     ${isOwner ? `<div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存巡检节奏</button></div>` : ""}
   </section>`;
 
+  const drawerSupply = colabSupplyMeta(drawerPool, now);
   const actCtx = {
     canManage: canWriteGrab,
     leaseFrozen: isFrozen,
+    providerFrozen: provFrozen,
+    providerStatus: drawerSupply.kind === "unconfigured" ? null : provStatus,
     rateLimitUntil: rlUntil,
     providerOnline: provOnline,
     providerReconciled: provReconciled,
@@ -3044,8 +3440,9 @@ function colabGrabDrawer(pid) {
     </div>`;
   }).join("") : `<div class="sm mut">暂无近期申请记录。</div>`;
 
+  if (LIVE) setTimeout(colabGrabClockSync, 0);
   return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡 · ${esc(pid)}`, "进度追踪、巡检调频与申请记录")
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>活跃与待处理任务</b></div>${rows}</section><section class="card"><div class="chd"><b>近期申请记录</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>活跃与待处理任务</b></div>${rows}</section><section class="card"><div class="chd"><b>近期申请记录</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 
@@ -3079,7 +3476,9 @@ async function colabPoolAct(act, d = {}) {
       if (!colabConfirmed(JSON.stringify(["release-warm", pid, keyId]), d.cpYes)) return;
       render(false);
       const j = await colabPost(colabPoolApi(pid, "/cards/release"), {session_name: d.sname || undefined, host_id: d.hid || undefined}, "立即释卡");
-      cmsg(j.already_releasing ? "该热卡已在释放中" : `已下发立即释卡指令（${j.session_name || keyId}）`);
+      cmsg(j.result_held
+        ? "当前实例有未确认的实验结果，已转入结果抢救保护，暂未停止实例"
+        : (j.already_releasing ? "该热卡已在释放中" : `已下发立即释卡指令（${j.session_name || keyId}）`));
     } else if (act === "sync-provider") {
       if (!poolObj?.is_owner || COLAB_SYNCING[pid]) return;
       COLAB_SYNCING[pid] = true;

@@ -94,7 +94,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 | `限时归还` / `外租限时` / `外租` | 长任务必写 `est_min=` 触发截止准入；到期前提前回传核对产物；续租用 `labmon host edit --until`，退租先 `worker rm` 再 `host return`。 |
 | `限时计费` | 按时/CU 计费且有 24h 上限；**首选投给统一 Colab 池 `colab:<池主>`**。用户说「用 Colab 跑」时先静默执行 `labmon colab pools` 按透明路由决策：1 池直投并回报现状；多池按线索唯一匹配或按 `labmon queue ls` 沿用本项目已有池并提示可切；多池首次使用一次列状态并推荐在线、余额足、排队少的池请用户确认（完整细则见 [colab.md](colab.md#10-多池发现与透明路由用户说用-colab-跑时)）。走 `labmon queue new/add colab:<池主> jobs.txt --project <id>`（行尾可写 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=`，共享池成员零配置直接投；`queue kill` 默认保卡停单，加 `--release` 才停止并释卡）。应急手工模式最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损（[colab.md](colab.md)）。 |
 | `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放 ext4 禁 `/mnt/c`）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
-| `临时盘` | 实例释放即清本地盘，重要产物同步 Drive/云存储或宽限期拉回（[colab.md](colab.md)）。 |
+| `临时盘` | 实例释放即清本地盘；Colab 长任务（>30m）建议每 25m（20–30m）`push-ckpt`，结束确认 `push-out`，同步失败进入限时抢救期间勿删目录或重提（[colab.md](colab.md)）。 |
 | `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有入口或 rclone 进出。 |
 | `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 优先走统一 Colab 池 `colab:<池主>`（`labmon queue` 排队 + 池主本机 `labmon colab host`），仅应急手工模式用 `labmon colab launch worker` + `labmon colab keepalive`（[colab.md](colab.md)）。 |
 | `Windows` | 原生 PowerShell 经 `labmon queue` 跑，不切 WSL2；Python `subprocess` 先 `shutil.which("labmon")`；PowerShell 5.1 不用 `&&`（[lists.md](lists.md#清单行)）。 |
