@@ -56,8 +56,11 @@
   1. 跑 `labmon disk` 查占用来源（严禁对共享盘或 Drive 跑 `du`/`find`）；
   2. 本机盘先 `labmon worker clean <主机> [--project <id>]` 预览，确认后 `--yes` 清理；云盘定向清旧 checkpoint；
   3. 仍不足则向用户列 `projects/` 大目录经确认后手动清理。
-- `disk:<项目>`：共享盘增长过快。中间缓存迁 `$LABMON_CACHE` 并声明 `needs=`，清理无用临时 checkpoint。
-- `bigwrite:<任务>:<时刻>`：单任务写共享盘过大。可重算中间文件改本地缓存；必须跨机中转的数据补 `after=<下游>` 清理行（[lists.md](lists.md#文件放哪)）。
+- `disk:<项目>` / `disk_person:<项目>` / `bigwrite:<任务>:<时刻>`：共享盘本项目增长过快、本人名下共享盘跨目录暴涨（同步至活跃项目会话）或单任务写共享盘过大。按以下标准动作当次闭环，**严禁无视告警继续把共享盘写满**：
+  1. 先跑 `labmon disk` 与 `labmon disk --me` 定位大目录/大文件来源（严禁对共享盘跑 `du`/`find`）；
+  2. 先暂停后续继续大写入的排队任务（`labmon pause` 或 `labmon queue rm` 未开跑大写入行），防共享盘继续恶化；
+  3. 按来源给出可执行整改方案：**开源底座/公共数据集**迁至公共 `weights/`/`datasets/`（先查重、遵循防嵌套原子改名）；**可重算缓存**迁 `$LABMON_CACHE`（补 `needs=`）；**训完即评的大中间权重/probe/消融 checkpoint** 改写本机 `$LABMON_SCRATCH`（同任务评完仅回写指标与代表性权重并清理）；必须跨机中转的大数据补 `after=<下游>`、`gpus=0` 清理行；
+  4. 清理旧结果或历史 checkpoint 前**先向用户列出路径与体积征询确认**，切勿私自删除用户产物。
 - `idle:<主机>:<检查>`：GPU 持续空闲且 **GPU 空载保活**检查未通过。查阻塞任务、worker 状态与 `monitor.toml` 过时主机检查。
 - `throttle:<主机>:<起点>`：容器 CPU 持续限流。排查写死超额线程数，改为遵循 `$LABMON_CPUS`。
 - `shm_small:<主机>`：多卡任务容器 `/dev/shm < 2 GiB` 易 `SIGBUS`，调大 `--shm-size` 或设 `NCCL_SHM_DISABLE=1`。

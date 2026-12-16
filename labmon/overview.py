@@ -1389,7 +1389,8 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
              groups: dict[str, list[str]] | None = None,
              per_user: dict[str, list[str]] | None = None,
              user_groups: dict[str, dict[str, list[str]]] | None = None,
-             host_active: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict | None, dict | None, dict | None]:
+             host_active: dict[str, list[str]] | None = None,
+             regs: list[dict] | None = None) -> tuple[list[str], list[dict], dict | None, dict | None, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。
@@ -1411,7 +1412,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     ops_msgs += msgs
     disk_per_user: dict[str, list[str]] = {}
     try:
-        disk, msgs = DK.update(hosts, t, per_user=disk_per_user if user_groups is not None else None)   # 共享盘：总量、按人与目录的用量、增量与告警
+        disk, msgs = DK.update(hosts, t, per_user=disk_per_user if user_groups is not None else None, regs=regs)   # 共享盘：总量、按人与目录的用量、增量与告警
     except Exception as x:  # noqa: BLE001
         disk, msgs = {"error": f"共享盘数据读不了：{x}"}, []
     ops_msgs += msgs
@@ -1597,14 +1598,14 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     user_notice_groups: dict[str, dict[str, list[str]]] = {}
     host_active: dict[str, list[str]] = {}
     notice_groups: dict[str, list[str]] = {}
-    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
-                                                     user_groups=user_notice_groups, host_active=host_active)
     from . import queuectl as QCTL
     regs = QCTL.merge_recent_regs(
-        _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg) + eph_regs,
+        _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fcfg or None) + eph_regs,
         t,
     )
     regs, _ = QCTL.removed_regs(regs, t, grace=REG_GONE_S, confirm=True)
+    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
+                                                     user_groups=user_notice_groups, host_active=host_active, regs=regs)
     pm: dict = {}
     try:
         pm = pools()

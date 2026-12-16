@@ -3297,19 +3297,105 @@ def dir_name(name: str) -> str:
     return "项目根下的文件" if name == "." else "整个项目目录" if not name else name
 
 
+def _legacy_disk_person(st: DK.ProjectStorage, glob_snap: dict) -> str | None:
+    """无显式项目主人（历史管理员项目）解析其在共享盘上的归属人名。"""
+    from . import fleet as F
+    try:
+        leg = F.legacy_person(F.conf())
+    except Exception:  # noqa: BLE001 — fleet 配置异常时不阻塞项目采集
+        leg = None
+    if leg:
+        return leg
+    dk = (glob_snap or {}).get("disk")
+    if not isinstance(dk, dict):
+        return None
+    sr = (dk.get("root") or "").strip().rstrip("/") if isinstance(dk.get("root"), str) else ""
+    if not sr:
+        return None
+    raw_owners = dk.get("owners_set")
+    owners_map: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_owners.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_owners, dict) else {}
+    )
+    names = [n for n in (dk.get("names") or ()) if isinstance(n, str)]
+    known_names = {n.strip() for n in names if n.strip()}
+    pub_dirs = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
+    pub_cf = {str(d).casefold() for d in (pub_dirs if pub_dirs is not None else DK.default_public_dirs(sr))}
+    found: set[str] = set()
+    for r in st.get("roots") or ():
+        if isinstance(r, str) and r.startswith(sr + "/"):
+            top = r[len(sr) + 1:].split("/", 1)[0]
+            if not top or DK._is_split_public(top, owners_map.get(top), pub_cf, known_names):
+                continue
+            o = DK.owner_of(top, owners_map, names, pub_dirs)
+            if o and o != DK.PUBLIC and o in known_names:
+                found.add(o)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _person_disk_burst_alert(cfg: dict, snap: dict, st: DK.ProjectStorage, glob_snap: dict) -> dict | None:
+    """跨目录个人 burst:<本人> 同步至本人名下关联共享盘的活跃项目实验会话（to='agent'，key=disk_person:<项目>）：
+    单项目已触发 disk:<项目> 时不重复报；空闲（no_work_since）或未关联共享盘项目不触发；
+    复用 disk.person_storage 唯一归属与告警过滤实现，绝不串报他人告警。"""
+    if (st["burst"] and st["d24"]) or snap.get("no_work_since") or not st.get("roots"):
+        return None
+    dk = (glob_snap or {}).get("disk")
+    if not isinstance(dk, dict) or not (dk.get("alerts") or ()):
+        return None
+    pid = cfg["id"]
+    acct = U.owner_of(pid)
+    if acct:
+        person, _ = U.person_of(acct)
+        ps = DK.person_storage(person, glob_snap, user=acct)
+    else:
+        person = _legacy_disk_person(st, glob_snap)
+        ps = DK.person_storage(person, glob_snap) if person else None
+    if not isinstance(ps, dict):
+        return None
+    burst_al = next(
+        (a for a in (ps.get("alerts") or ()) if isinstance(a, dict) and isinstance(a.get("key"), str) and a["key"].startswith("burst:")),
+        None,
+    )
+    if not burst_al:
+        return None
+    who = burst_al["key"].split(":", 1)[1]
+    owner_entry = next((o for o in (ps.get("owners") or ()) if isinstance(o, dict) and not o.get("public")), None)
+    d24 = owner_entry.get("d24") if isinstance(owner_entry, dict) else None
+    free = (ps.get("df") or {}).get("free") if isinstance(ps.get("df"), dict) else None
+    if free is None:
+        free = st.get("free")
+    if isinstance(d24, (int, float)) and d24 > 0:
+        head = (f"{who} 名下共享盘近 24 小时 +{gb(float(d24))} GiB"
+                + (f"，全盘剩 {gb(float(free))} GiB（按这个速度约 {float(free) / float(d24):.1f} 天占满）"
+                   if isinstance(free, (int, float)) and free >= 0 else ""))
+    else:
+        head = str(burst_al.get("msg") or f"{who} 名下共享盘近 24 小时暴涨")
+        if isinstance(free, (int, float)) and free >= 0 and "剩" not in head:
+            head += f"（全盘剩 {gb(float(free))} GiB）"
+    msg = (head + "（来自名下共享盘其他目录或未拆分子目录，本项目单目录未超线）：请跑 labmon disk --me 排查大缓存或大中间权重，"
+           "可重算缓存放 $LABMON_CACHE（用 needs= 声明），训完即评的大中间权重写本机 $LABMON_SCRATCH 并评完清理，"
+           "暂停后续继续大写入的排队任务；删结果、旧 checkpoint 前先问用户")
+    return alert(f"disk_person:{pid}", "agent", msg)
+
+
 def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
     """本项目的存储（disk.project_storage，取工作台上一轮的全局快照）进快照的 storage（项目页「本项目占用」、labmon disk 读它）；
     共享盘上本项目近 24 小时涨得快（burst，与按人的 burst: 同一条线）报 disk:<项目>，两边都给；
+    若本项目关联了共享盘、处于活跃态且未触发 disk:<项目>，但其归属成员存在全局 burst:<本人> 告警，则追加只给会话的 disk_person:<项目> 提醒；
     单个任务跑的期间本项目目录净增超过 bigwrite_gb（big）报 bigwrite:<任务>:<结束时刻>，只给实验会话，结束 24 小时内报（#53）；
     并行的几个同项目任务用的是同一组扫描、量出来是同一个数，按 grp 合成一条（key 取最早结束的那个，_job_writes 定）。
-    项目暂时没实验时照报：是项目自己的目录在涨，不是主机的事。"""
-    st = snap["storage"] = DK.project_storage(cfg["id"], glob_snap)
+    项目暂时没实验时照报 disk:/bigwrite:（是项目自己的目录在涨，不是主机的事）。"""
+    st = snap["storage"] = DK.project_storage(cfg["id"], glob_snap, queues=cfg.get("queues"))
     if st["burst"] and st["d24"]:
         top = max(st["dirs"], key=lambda d: d["d24"] or 0, default=None)
         head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
                 + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
         snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
                                     head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户", head))
+    else:
+        person_al = _person_disk_burst_alert(cfg, snap, st, glob_snap)
+        if person_al is not None:
+            snap["alerts"].append(person_al)
     for key, js in write_groups([j for j in st["jobs"] if j["big"] and t - j["t1"] < 86400]):
         snap["alerts"].append(alert(f"bigwrite:{key}", "agent", write_text(js) + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），共享盘只留数据集、代码与结果"))
     seen_keys = {a["key"] for a in snap["alerts"]}

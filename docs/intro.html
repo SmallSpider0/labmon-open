@@ -848,6 +848,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <tr><td><code>host_expiring:</code></td><td>会话 / 两边</td><td>主机临期或触发时长上限：借来主机要还了（会话）、外租短租机距到期 ≤ 24h / 6h（会话）、临时实例满 22h 或预计越过 24h 释放线（两边）</td><td>别再往上加任务；外租与临时主机及时同步/回传产物并准备换机或续租</td></tr>
         <tr><td><code>borrow_back:</code> 等</td><td>会话</td><td>借来的主机对方用得多、已归还</td><td>暂缓往这台提交新任务；还了后把没跑完的换主机</td></tr>
         <tr><td><code>disk:</code></td><td>两边</td><td>共享盘上本项目近 24 小时涨得快（30 GiB 以上且超过剩余的 10%，与按人的同一条线）</td><td>能重算的缓存挪到 <code>$LABMON_CACHE</code>（<code>needs=</code> 声明），不用的中间结果清掉；删结果、旧 checkpoint 前先问你</td></tr>
+        <tr><td><code>disk_person:</code></td><td>会话</td><td>这人名下共享盘近 24 小时暴涨（来自其他目录或未拆分子目录），且当前活跃项目单目录未触发 <code>disk:</code></td><td>跑 <code>labmon disk --me</code> 查大缓存或大中间权重，暂停后续大写入任务，改写本机 <code>$LABMON_SCRATCH</code>；删旧产物前先问你</td></tr>
         <tr><td><code>bigwrite:</code></td><td>会话</td><td>一个任务跑的期间本项目目录在共享盘上净增 5 GiB 以上（开跑前与跑完那次重扫之差，同期别的任务写的也在内）</td><td>看大头是哪个目录；能重算的改写到 <code>$LABMON_CACHE</code>，共享盘只留数据集、代码与结果</td></tr>
         <tr><td><code>returned_unfinished:</code></td><td>两边</td><td>车道所在的主机已归还，还有任务没跑完</td><td>把清单换到别的主机</td></tr>
         <tr><td><code>no_work:</code></td><td>会话 / 未挂 wait 时两边</td><td>项目所有任务已跑完，无在跑与待办；若当时未挂 <code>labmon wait</code> 且会话未领走，即使随后又开始了新任务也会立即升为红框告警并推送手机</td><td>回到负责这个项目的会话查看结果或追加下一批任务；重挂 <code>labmon wait</code> 领走后自动消失</td></tr>

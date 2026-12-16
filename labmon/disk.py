@@ -28,9 +28,10 @@ from typing import Literal, TypedDict, cast
 from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, active_hosts, all_hosts, hosts_file, pick_color
+from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pick_color, pools
 from .records import log_events
-from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot
+from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
+from .worker import pure as WP
 
 _Series = list[tuple[float, float]]
 _Running = tuple[str, str | None, str | None, float | None]
@@ -599,7 +600,7 @@ def _names(cfg: DB.JsonRow | None) -> list[str]:
 
 
 def owner_of(top: str, owners: dict[str, str], names: list[str],
-             public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> str:
+             public_dirs: Sequence[str] | set[str] | None = None) -> str:
     if top in owners:
         return owners[top]
     if top == ".":
@@ -671,8 +672,362 @@ def _eta(rows: list[DB.JsonRow], df: _Capacity, since: float) -> float | None:
     return round(df["free"] / slope, 1) if slope > 0.05 * GIB else None
 
 
-def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity) -> tuple[object, ...]:
+def _norm_user_prefixes(shared_root: str, raw_prefixes: Iterable[object]) -> tuple[str, ...]:
+    """规整并按具体度降序排列落在 shared_root 下、且至少含 1 个静态路径段的用户前缀模板（排除纯通配 /r/{user}）。"""
+    sr = shared_root.strip().rstrip("/")
+    if not sr:
+        return ()
+    cands: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for raw in raw_prefixes:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        urp = WP.norm_path(raw.strip()).rstrip("/")
+        if not urp.startswith(sr + "/") or urp in seen:
+            continue
+        u_segs = [seg for seg in urp[len(sr) + 1:].split("/") if seg]
+        if not u_segs or any(seg in (".", "..") for seg in u_segs):
+            continue
+        static_n = sum(1 for seg in u_segs if not any(ph in seg for ph in WP.USER_PREFIX_PLACEHOLDERS))
+        if static_n < 1:
+            continue
+        seen.add(urp)
+        cands.append((static_n, len(u_segs), urp))
+    cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    return tuple(urp for _, _, urp in cands)
+
+
+def _shared_user_prefixes(shared_root: str) -> tuple[str, ...]:
+    """收集 hosts.toml 中落在 shared_root 下的共有池多层 user_root_prefix 模板。"""
+    try:
+        pm = pools()
+    except (ConfigError, Exception):
+        return ()
+    return _norm_user_prefixes(shared_root, (p.get("user_root_prefix") for p in pm.values() if isinstance(p, dict)))
+
+
+def _collapse_same_project_roots(roots: Iterable[str]) -> list[str]:
+    """对同一项目收齐的多个候选根去冗余：仅当祖先根与子目录同属该项目时保留更外层项目根，绝不合并不同项目。"""
+    kept: list[str] = []
+    for r in sorted({x.rstrip("/") for x in roots if isinstance(x, str) and x.rstrip("/")}, key=lambda s: (len(s), s)):
+        if any(r == a or r.startswith(a + "/") for a in kept):
+            continue
+        kept.append(r)
+    return sorted(kept)
+
+
+def shared_project_root(
+    path: str | None,
+    shared_root: str | None,
+    *,
+    prefixes: Sequence[str] | None = None,
+) -> str | None:
+    """将共享盘根下的队列/目录路径规整为共享盘项目根路径（唯一实现，不依赖单台机 data_root）：
+    - 命中配置的多层 user_root_prefix（含静态路径段，如 /r/team/{user}）时，按该个人前缀下一级取项目根
+      （<pref>/projects/<proj>[/...] -> <pref>/projects/<proj>，<pref>/<proj>[/...] -> <pref>/<proj>，个人前缀本身返回 None）；
+    - 任意层级下的 <...>/projects/<proj>[/...] -> <...>/projects/<proj>（覆盖 <sr>/projects/<proj>、
+      <sr>/<owner>/projects/<proj>、<sr>/users/<user>/projects/<proj> 及自定义多层前缀）；
+    - 无 projects/ 段且未命中已配前缀时，保留精确登记路径，绝不粗暴截为两级导致多层前缀下不同项目串根；
+    - 根本身、一级个人目录、裸 projects/ 容器、裸 users/<user> 目录及共享盘外路径一律返回 None。"""
+    if not isinstance(path, str) or not isinstance(shared_root, str):
+        return None
+    sr = shared_root.strip().rstrip("/")
+    p = path.strip().rstrip("/")
+    if not sr or not p or "\\" in p or "\x00" in p or not p.startswith(sr + "/"):
+        return None
+    rel = p[len(sr) + 1:].strip("/")
+    if not rel:
+        return None
+    parts = [seg for seg in rel.split("/") if seg]
+    if not parts or any(seg in (".", "..") for seg in parts):
+        return None
+    pref_list = _shared_user_prefixes(sr) if prefixes is None else _norm_user_prefixes(sr, prefixes)
+    for u_norm in pref_list:
+        if not WP._match_user_prefix_tmpl(p, u_norm):
+            continue
+        u_segs = [seg for seg in u_norm[len(sr) + 1:].split("/") if seg]
+        has_ph = any(ph in u_norm for ph in WP.USER_PREFIX_PLACEHOLDERS)
+        n = len(u_segs) if has_ph else (len(u_segs) + 1)
+        if len(parts) <= n:
+            return None
+        if not (has_ph and u_segs[-1] == "projects") and parts[n] == "projects":
+            return (sr + "/" + "/".join(parts[:n + 2])) if len(parts) >= n + 2 else None
+        return sr + "/" + "/".join(parts[:n + 1])
+    if "projects" in parts:
+        idx = parts.index("projects")
+        if parts[0] == "users" and idx < 2:
+            return None
+        sub = parts[:idx + 2] if len(parts) >= idx + 2 else None
+        return (sr + "/" + "/".join(sub)) if sub else None
+    if len(parts) < 2 or (parts[0] == "users" and len(parts) < 3):
+        return None
+    return sr + "/" + "/".join(parts)
+
+
+def _allow_user_owner(
+    user: str | None,
+    person: str | None,
+    known_names_cf: Container[str],
+    *,
+    people_map: dict[str, tuple[str | None, str | None]] | None = None,
+) -> bool:
+    """判定账号名 user 是否允许在共享盘上作为非人目录归属（person_storage 与 _index_shared_project_roots 共用唯一防撞名实现）：
+    仅当 user 非空、与 person 不同（不分大小写）、不在已登记人员名单 known_names_cf 中，
+    且不是其他任何账号绑定的 fleet_person 时返回 True。"""
+    u_cf = user.strip().casefold() if isinstance(user, str) and user.strip() else None
+    p_cf = person.strip().casefold() if isinstance(person, str) and person.strip() else None
+    if not u_cf or u_cf == p_cf or u_cf in known_names_cf:
+        return False
+    if people_map is None:
+        try:
+            from .users import people_of
+            people_map = people_of()
+        except Exception:
+            people_map = {}
+    for acct, (fp, _) in people_map.items():
+        if not fp or acct.casefold() == u_cf:
+            continue
+        if fp.strip().casefold() == u_cf:
+            return False
+    return True
+
+
+def _match_owner_kind(
+    oname: str,
+    dirs: Sequence[str],
+    *,
+    is_person: bool | None,
+    person: str | None,
+    user: str | None,
+    allow_user: bool,
+    explicit_owners: dict[str, str],
+    known_names: set[str],
+    pub_cf: set[str],
+) -> Literal["person", "user"] | None:
+    """判定共享盘归属条目（或单个一级目录）是否归属 (person, user)（person_storage 与 _index_shared_project_roots 共用唯一实现）：
+    返回 'person'（命中人员归属）、'user'（经防撞名放行命中账号同名非人目录）或 None（拒绝，含默认公共/拆出公共/撞名/改归他人）。"""
+    oname_clean = oname.strip()
+    if not oname_clean or oname_clean == PUBLIC:
+        return None
+    oname_cf = oname_clean.casefold()
+    p_cf = person.strip().casefold() if isinstance(person, str) and person.strip() else None
+    u_cf = user.strip().casefold() if isinstance(user, str) and user.strip() else None
+    clean_dirs = [seg.strip() for seg in dirs if isinstance(seg, str) and seg.strip()]
+    chk_segs = clean_dirs or [oname_clean]
+    # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
+    if is_person is False:
+        if any(_is_split_public(seg, explicit_owners.get(seg), pub_cf, known_names) for seg in chk_segs):
+            return None
+        if any(seg.casefold() in pub_cf and explicit_owners.get(seg) is None for seg in chk_segs):
+            return None
+    want_cf = {x for x in (p_cf, u_cf) if x}
+
+    def _owned_by_other(seg: str) -> bool:
+        cur_own = explicit_owners.get(seg)
+        if cur_own is not None:
+            if _is_split_public(seg, cur_own, pub_cf, known_names):
+                return True
+            return cur_own == PUBLIC or cur_own.casefold() not in want_cf
+        return seg.casefold() in pub_cf
+
+    if p_cf and oname_cf == p_cf:
+        if is_person is False and oname_clean not in known_names:
+            return None
+        if any(_owned_by_other(seg) for seg in clean_dirs):
+            return None
+        return "person"
+    if allow_user and u_cf and oname_cf == u_cf and not is_person:
+        if any(_owned_by_other(seg) for seg in chk_segs):
+            return None
+        return "user"
+    return None
+
+
+def _is_shared_queue_target(
+    hid: object,
+    snap_hosts: dict[str, DB.JsonRow],
+    hc: dict[str, DB.JsonRow],
+    *,
+    entry: DB.JsonRow | None = None,
+    q_type: object = None,
+    q_backend: object = None,
+) -> bool:
+    """按唯一能力模型判定队列/登记目标主机是否属于共享盘（_reg_shared_roots 与 _fallback_project_storage 共用，排除独立机、临时实例与 Colab 池）。"""
+    if q_type == "ephemeral" or q_backend == "colab_pool":
+        return False
+    if entry is not None:
+        caps = CP.caps_of_entry(entry)
+        if entry.get("standalone") or caps.home[0] == "local" or caps.source == "ephemeral":
+            return False
+    if not isinstance(hid, str) or not hid.strip():
+        return False
+    h = hid.strip()
+    if h.startswith("colab:"):
+        return False
+    if is_shared_host(h):
+        return True
+    e = snap_hosts.get(h)
+    hcfg = hc.get(h)
+    if e is not None or hcfg is not None:
+        return _is_shared_host(e, hcfg)
+    return False
+
+
+def _reg_shared_roots(
+    regs: Sequence[DB.JsonRow] | None,
+    shared_root: str,
+    *,
+    hosts: Sequence[DB.JsonRow] | None = None,
+    hc: dict[str, DB.JsonRow] | None = None,
+    prefixes: Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """从全局登记视图 regs 提取共享盘项目根 [(proj_root, pid)]（按能力模型排除独立机、临时机、Colab 池与 unlisted）。"""
+    if not regs or not shared_root:
+        return []
+    snap_hosts = {str(e["id"]): e for e in (hosts or ()) if isinstance(e, dict) and e.get("id")}
+    hc_all = {h["id"]: h for h in all_hosts()}
+    if hc:
+        hc_all.update(hc)
+    pref_list = _shared_user_prefixes(shared_root) if prefixes is None else prefixes
+    out: list[tuple[str, str]] = []
+    for x in regs:
+        if not isinstance(x, dict):
+            continue
+        if x.get("state") == "unlisted" or x.get("queues") is None:
+            continue
+        if not _is_shared_queue_target(x.get("host"), snap_hosts, hc_all, entry=x):
+            continue
+        for q in x.get("queues") or ():
+            if not isinstance(q, dict):
+                continue
+            pid = q.get("project")
+            pr = shared_project_root(q.get("root"), shared_root, prefixes=pref_list)
+            if isinstance(pid, str) and pid and pr:
+                out.append((pr, pid))
+    return out
+
+
+def _host_shared_roots(
+    hosts: Sequence[DB.JsonRow],
+    shared_root: str,
+    *,
+    prefixes: Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """从共享盘主机快照的 queues / shared_lists / running / waiting 提取共享盘项目根 [(proj_root, pid)]。"""
+    if not hosts or not shared_root:
+        return []
+    pref_list = _shared_user_prefixes(shared_root) if prefixes is None else prefixes
+    out: list[tuple[str, str]] = []
+    for e in hosts:
+        st = e.get("status") or {}
+        for key in ("queues", "shared_lists", "running", "waiting"):
+            for item in st.get(key) or ():
+                if not isinstance(item, dict):
+                    continue
+                pid = item.get("project")
+                pr = shared_project_root(item.get("root"), shared_root, prefixes=pref_list)
+                if isinstance(pid, str) and pid and pr:
+                    out.append((pr, pid))
+    return out
+
+
+def _index_shared_project_roots(
+    units: dict[str, DB.JsonRow],
+    shared_root: str,
+    *,
+    owners_map: dict[str, str],
+    names: list[str],
+    pub_dirs: Sequence[str],
+    base: str | None,
+    cfg: DB.JsonRow | None,
+    prefixes: Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """从共享盘扫描索引的 <shared_root>/<owner>/projects/<pid>（及 users/<user>/projects/<pid>）结构识别已登记项目根。
+    先按 owner_of 解析 owners.json 显式个人归属覆盖再排公共目录，并复用 person_storage 防撞名归属判定，绝不把他人同名目录或公共目录误挂到本项目。"""
+    sr = shared_root.strip().rstrip("/")
+    if not sr or not units:
+        return []
+    from . import projects as PJ
+    from . import users as U
+    reg_pids = set(PJ.project_ids())
+    if not reg_pids:
+        return []
+    pub_cf = {d.casefold() for d in pub_dirs}
+    known_names = {n.strip() for n in names if isinstance(n, str) and n.strip()}
+    known_names_cf = {n.casefold() for n in known_names}
+    explicit_owners = {
+        top.strip(): own.strip()
+        for top, own in owners_map.items()
+        if isinstance(top, str) and top.strip() and isinstance(own, str) and own.strip()
+    }
+    try:
+        people_map = U.people_of()
+    except Exception:
+        people_map = {}
+    leg = F.legacy_person(cfg)
+    leg_cf = leg.casefold() if leg else None
+    base_norm = base.rstrip("/") if isinstance(base, str) and base.strip() else None
+    owner_cache: dict[str, tuple[str | None, str | None, bool]] = {}
+
+    def _pid_owner(pid: str) -> tuple[str | None, str | None, bool]:
+        if pid not in owner_cache:
+            acct = U.owner_of(pid)
+            person = U.person_of(acct)[0] if acct else None
+            allow = _allow_user_owner(acct, person, known_names_cf, people_map=people_map) if acct else False
+            owner_cache[pid] = (acct, person, allow)
+        return owner_cache[pid]
+
+    pref_list = _shared_user_prefixes(sr) if prefixes is None else prefixes
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_u in units:
+        if not isinstance(raw_u, str):
+            continue
+        u = raw_u[:-2] if raw_u.endswith("/.") else raw_u
+        pr = shared_project_root(u, sr, prefixes=pref_list)
+        if not pr or pr in seen:
+            continue
+        parts = pr[len(sr) + 1:].split("/")
+        if len(parts) == 3 and parts[1] == "projects":
+            top, pid, user_seg = parts[0], parts[2], None
+        elif len(parts) == 4 and parts[0] == "users" and parts[2] == "projects":
+            top, pid, user_seg = parts[0], parts[3], parts[1]
+        else:
+            continue
+        if pid not in reg_pids:
+            continue
+        explicit_own = explicit_owners.get(top)
+        if _is_split_public(top, explicit_own, pub_cf, known_names):
+            continue
+        dir_owner = owner_of(top, explicit_owners, names, pub_dirs)
+        if dir_owner == PUBLIC or (explicit_own is None and top.casefold() in pub_cf):
+            continue
+        acct, person, allow_user = _pid_owner(pid)
+        if user_seg is not None:
+            if not acct or user_seg.casefold() != acct.casefold():
+                continue
+        elif acct:
+            if _match_owner_kind(
+                dir_owner, (top,),
+                is_person=(dir_owner in known_names),
+                person=person, user=acct, allow_user=allow_user,
+                explicit_owners=explicit_owners, known_names=known_names, pub_cf=pub_cf,
+            ) is None:
+                continue
+        else:
+            is_base = bool(base_norm and f"{sr}/{top}" == base_norm)
+            if not is_base and (not leg_cf or dir_owner.casefold() != leg_cf):
+                continue
+        seen.add(pr)
+        out.append((pr, pid))
+    return out
+
+
+def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity,
+              regs: Sequence[DB.JsonRow] | None = None) -> tuple[object, ...]:
     """构造 disk.view() 轻量聚合缓存的版本签名，覆盖全部输入文件与宿主参数（#530）。"""
+    from . import projects as PJ
+    from . import users as U
     sh = _shared_hosts(hosts)
     dc = cfg.get("disk") or {}
     us_sig = DB.usage_sig()
@@ -683,13 +1038,20 @@ def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity)
             tuple(e.get("shared") or ()) if isinstance(e.get("shared"), (list, tuple)) else e.get("shared"),
             us_sig,
             tuple(sorted((((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items())),
-            tuple((j.get("project"), j.get("name"), j.get("t0")) for j in (e.get("status") or {}).get("running") or []),
+            tuple((q.get("project"), q.get("root")) for k in ("queues", "shared_lists", "waiting") for q in (e.get("status") or {}).get(k) or ()),
+            tuple((j.get("project"), j.get("name"), j.get("t0"), j.get("root")) for j in (e.get("status") or {}).get("running") or ()),
             (((e.get("status") or {}).get("disk") or {}).get("mine"),
              ((e.get("status") or {}).get("disk") or {}).get("now"),
              ((e.get("status") or {}).get("disk") or {}).get("yield")),
         )
         for e in sh
     )
+    regs_sig = tuple(
+        (x.get("host"), x.get("state"), bool(x.get("standalone")),
+         tuple((q.get("project"), q.get("root")) for q in x.get("queues") or () if isinstance(q, dict)))
+        for x in (regs or ()) if isinstance(x, dict)
+    )
+    proj_sig = tuple((pid, U.owner_of(pid)) for pid in PJ.project_ids())
     cfg_sig = (
         tuple(sorted(s["holder"] for s in cfg.get("servers", []) if s.get("holder"))),
         cfg.get("legacy_person"),
@@ -705,15 +1067,19 @@ def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity)
         owners_sig(),
         file_sig(_f("state.json")),
         file_sig(F.state_file("people.json")),
+        file_sig(state_root() / "users.json"),
         file_sig(hosts_file()),
         (df.get("total"), df.get("used"), df.get("free"), df.get("t")),
         round(t),
         sh_sig,
+        regs_sig,
+        proj_sig,
         cfg_sig,
     )
 
 
-def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.JsonRow, df: _Capacity, persist_hours: bool) -> DB.JsonRow:
+def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.JsonRow, df: _Capacity,
+                  persist_hours: bool, regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow:
     """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     pub_dirs = default_public_dirs(root, hosts)
@@ -772,11 +1138,12 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
          "bigwrite_gb": dc.get("bigwrite_gb", BIGWRITE_GB), "names": names, "owners_set": sets["owners"],
          "public_dirs": sorted(pub_dirs), "worker_home_dirs": wh_dirs,
          "now": scan.get("now"), "yield": scan.get("yield")}       # 正在扫的单位；共享盘慢、推迟中的说明
-    v["ours"] = _ours(hosts, units, ser, grow, dead, t, v)
+    v["ours"] = _ours(hosts, units, ser, grow, dead, t, v, regs=regs, cfg=cfg)
     return v
 
 
-def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None) -> DB.JsonRow | None:
+def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None, *,
+         regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow | None:
     """只读共享盘聚合视图（无副作用）：按逻辑键（状态目录）+ 输入文件 file_sig 缓存轻量聚合结果 dict，返回深拷贝防调用方污染（#530）。"""
     t = time.time() if t is None else t
     cfg = cfg if cfg is not None else (F.conf() or {})
@@ -785,16 +1152,16 @@ def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None
     if not df:
         return None
     lkey = str(_f(""))
-    ver = _view_sig(hosts, t, cfg, df)
+    ver = _view_sig(hosts, t, cfg, df, regs=regs)
     with _VIEW_CACHE_LOCK:
         hit = _VIEW_CACHE.get(lkey)
         if hit is not None and hit[0] == ver:
             _VIEW_CACHE.move_to_end(lkey)
             return copy.deepcopy(hit[1])
-    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False)
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False, regs=regs)
     st = load_json(_f("state.json"), {})
     v["colors"] = dict(st.get("colors") or {})
-    if _view_sig(hosts, t, cfg, df) == ver:
+    if _view_sig(hosts, t, cfg, df, regs=regs) == ver:
         with _VIEW_CACHE_LOCK:
             _VIEW_CACHE[lkey] = (ver, v)
             _VIEW_CACHE.move_to_end(lkey)
@@ -804,7 +1171,8 @@ def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None
 
 
 def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
-           per_user: dict[str, list[str]] | None = None) -> tuple[DB.JsonRow | None, list[str]]:
+           per_user: dict[str, list[str]] | None = None, *,
+           regs: Sequence[DB.JsonRow] | None = None) -> tuple[DB.JsonRow | None, list[str]]:
     """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
     per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
@@ -813,7 +1181,7 @@ def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | No
     df = _df(hosts, ix)
     if not df:
         return None, []
-    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True)
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True, regs=regs)
     st = load_json(_f("state.json"), {})
     cols, k = st.setdefault("colors", {}), len(st.get("colors") or {})
     for o in v["owners"]:                          # 只给名单里的人定颜色；对不上人的目录在页面上画灰色，免得和人撞色
@@ -827,24 +1195,73 @@ def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | No
 
 
 def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, _Series], grow: dict[str, tuple[float, ...]],
-          gone: dict[str, tuple[float, float]], t: float, v: DB.JsonRow) -> DB.JsonRow | None:
-    """自己的目录（自用主机的 data_root）下各单位，按 worker 记的项目目录（状态的 storage.projects）分到项目：主机页的共享盘条、项目页的占用。
-    dirs 每项带近 24 小时、7 天的增量（grow）；projects 是各项目的合计（含删掉的单位 gone）、还没扫到的单位数、涨得快不快（_burst），
-    以及近来结束的任务的写入量（_job_writes），#53。worker 把登记了清单的项目根拆开扫（Disk.want），项目根下的一级目录各是一个单位。"""
+          gone: dict[str, tuple[float, float]], t: float, v: DB.JsonRow, *,
+          regs: Sequence[DB.JsonRow] | None = None, cfg: DB.JsonRow | None = None) -> DB.JsonRow | None:
+    """共享盘上各项目目录的汇总（主机页共享盘条、项目页占用与 disk:/bigwrite: 告警共用）：
+    综合 worker 上报的 storage.projects、共享盘主机 queues/shared_lists/running/waiting、全局登记视图 regs、
+    近 7 天共享主机清单用量记录及索引中已登记且归属一致的 <shared_root>/<owner>/projects/<pid> 目录结构，
+    确保所有共享盘成员项目（不仅限于单台机 data_root 前缀）都能准确归属到项目。"""
     hc = {h["id"]: h for h in active_hosts()}
     sh = _shared_hosts(hosts, hc)
-    base = next((hc[e["id"]]["data_root"].rstrip("/") for e in sh if e["id"] in hc), None)
+    base = next(((hc[e["id"]].get("data_root") or "").rstrip("/") for e in sh if e["id"] in hc and hc[e["id"]].get("data_root")), None)
     if not base:
         return None
+    root_p = (v.get("root") or "").rstrip("/")
+    if not root_p:
+        root_p = next(
+            (str(s).strip().rstrip("/") for e in sh
+             for s in ((hc.get(e["id"]) or {}).get("shared") or e.get("shared") or ())
+             if isinstance(s, str) and s.strip()),
+            "",
+        )
+    prefixes = _shared_user_prefixes(root_p) if root_p else ()
     projects: dict[str, str] = {}
+
+    def _add_proj_root(d: str | None, p: object) -> None:
+        if not isinstance(d, str) or not d.strip() or not isinstance(p, str) or not p:
+            return
+        dn = d.rstrip("/")
+        if not dn:
+            return
+        # 同一项目若已有祖先项目根（如 worker storage.projects 已给出精确根，队列位于其子目录），不重复追加子目录根
+        if any(ep == p and (dn == ed or dn.startswith(ed + "/")) for ed, ep in projects.items()):
+            return
+        if dn not in projects:
+            for ed in [k for k, ep in projects.items() if ep == p and k.startswith(dn + "/")]:
+                del projects[ed]
+            projects[dn] = p
+
     for e in sh:
-        projects.update(((e.get("status") or {}).get("storage") or {}).get("projects") or {})
+        for d, p in (((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items():
+            _add_proj_root(d, p)
+    for d, p in _host_shared_roots(sh, root_p, prefixes=prefixes):
+        _add_proj_root(d, p)
+    for d, p in _reg_shared_roots(regs, root_p, hosts=hosts, hc=hc, prefixes=prefixes):
+        _add_proj_root(d, p)
+    sh_ids = [e["id"] for e in sh if e.get("id")]
+    all_rows = [
+        dict(r, host=hid)
+        for hid, r in DB.query_usage(hosts=sh_ids, since_t=t - JOBS_S, require_root=True)
+    ] if sh_ids else []                                     # 只认清单任务：单元申请没有 root
+    if root_p:
+        for r in all_rows:
+            rp = r.get("p")
+            pr = shared_project_root(r.get("root"), root_p, prefixes=prefixes)
+            _add_proj_root(pr, rp)
+        for d, p in _index_shared_project_roots(
+            units, root_p,
+            owners_map=v.get("owners_set") or {},
+            names=v.get("names") or [],
+            pub_dirs=v.get("public_dirs") or (),
+            base=base, cfg=cfg, prefixes=prefixes,
+        ):
+            _add_proj_root(d, p)
     roots: dict[str, set[str]] = {}
     for d, p in projects.items():
         roots.setdefault(p, set()).add(d.rstrip("/"))
-    of = lambda u: next((p for d, p in projects.items() if u == d.rstrip("/") or u.startswith(d.rstrip("/") + "/")), None)   # noqa: E731
+    proj_items = sorted(projects.items(), key=lambda kv: -len(kv[0]))
+    of = lambda u: next((p for d, p in proj_items if u == d or u.startswith(d + "/")), None)   # noqa: E731
     dirs, pend = [], {}
-    root_p = (v.get("root") or "").rstrip("/")
     for u, r in units.items():
         p = of(u)
         if not u.startswith(base + "/") and p is None:
@@ -859,11 +1276,7 @@ def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, 
             uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
         dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
-    sh_ids = [e["id"] for e in sh if e.get("id")]
-    rows = [
-        dict(r, host=hid)
-        for hid, r in DB.query_usage(hosts=sh_ids, projects=set(roots), since_t=t - JOBS_S, require_root=True)
-    ]          # 只认清单任务：单元申请没有 root
+    rows = [r for r in all_rows if r.get("p") in roots]
     running = [(e["id"], j.get("project"), j.get("name"), j.get("t0")) for e in sh for j in (e.get("status") or {}).get("running") or []]
     out = {}
     for p, rs in roots.items():
@@ -1070,7 +1483,69 @@ def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | Non
     }
 
 
-def project_storage(pid: str, snap: DB.JsonRow | None = None) -> ProjectStorage:
+def _fallback_project_storage(
+    pid: str,
+    dk: DB.JsonRow,
+    snap: DB.JsonRow,
+    hc: dict[str, DB.JsonRow],
+    queues: Sequence[DB.JsonRow] | None = None,
+) -> tuple[list[str], list[DB.JsonRow], float, float | None, float | None, int, bool] | None:
+    """当全局快照 disk.ours 尚未收录 pid（如新登记队列尚未刷新或仅含 owners 索引）时，按 queues / regs / 共享主机队列补齐 roots 与已扫单位。"""
+    sr = (dk.get("root") or "").strip().rstrip("/") if isinstance(dk.get("root"), str) else ""
+    if not sr:
+        return None
+    snap_hosts_list = snap.get("hosts") or []
+    snap_hosts_by_id = {str(e["id"]): e for e in snap_hosts_list if isinstance(e, dict) and e.get("id")}
+    hc_all = {h["id"]: h for h in all_hosts()}
+    hc_all.update(hc)
+    prefixes = _shared_user_prefixes(sr)
+    fb_roots: set[str] = set()
+    for q in queues or ():
+        if isinstance(q, dict) and q.get("project") in (None, pid):
+            if not _is_shared_queue_target(
+                q.get("host"), snap_hosts_by_id, hc_all,
+                q_type=q.get("type"), q_backend=q.get("backend"),
+            ):
+                continue
+            pr = shared_project_root(q.get("root"), sr, prefixes=prefixes)
+            if pr:
+                fb_roots.add(pr)
+    for pr, p in _reg_shared_roots(snap.get("regs"), sr, hosts=snap_hosts_list, hc=hc_all, prefixes=prefixes):
+        if p == pid:
+            fb_roots.add(pr)
+    sh = _shared_hosts(snap_hosts_list, hc_all)
+    for pr, p in _host_shared_roots(sh, sr, prefixes=prefixes):
+        if p == pid:
+            fb_roots.add(pr)
+    if not fb_roots:
+        return None
+    roots = _collapse_same_project_roots(fb_roots)
+    rel = lambda u: next((u[len(r) + 1:] for r in roots if u == r or u.startswith(r + "/")), u)   # noqa: E731
+    dirs: list[DB.JsonRow] = []
+    pend = 0
+    for o in dk.get("owners") or ():
+        if not isinstance(o, dict) or o.get("public"):
+            continue
+        for u in o.get("units") or ():
+            if not isinstance(u, dict) or not isinstance(u.get("u"), str):
+                continue
+            full = sr + "/" + u["u"].lstrip("/")
+            if not any(full == r or full.startswith(r + "/") for r in roots):
+                continue
+            if u.get("b") is None:
+                pend += 1
+                continue
+            dirs.append({"path": full, "name": rel(full), **{k: u.get(k) for k in ("b", "d24", "d7", "n", "m", "t", "top")}})
+    dirs.sort(key=lambda d: -(d.get("b") or 0))
+    b = sum(float(d.get("b") or 0) for d in dirs)
+    d24: float | None = sum(float(d.get("d24") or 0) for d in dirs) if dirs else 0.0
+    d7: float | None = sum(float(d.get("d7") or 0) for d in dirs) if dirs else 0.0
+    burst = bool(d24 and isinstance(dk.get("df"), dict) and dk["df"].get("free") is not None and dk.get("burst_gb") is not None and _burst(d24, dk))
+    return roots, dirs, b, d24, d7, pend, burst
+
+
+def project_storage(pid: str, snap: DB.JsonRow | None = None, *,
+                    queues: Sequence[DB.JsonRow] | None = None) -> ProjectStorage:
     """项目 pid 的存储（项目快照的 storage：项目页「本项目占用」、labmon disk 读它，#53；字段见 docs/schema.md）。都是字节与 epoch 秒：
     共享盘上的项目根 roots、合计 b、近 24 小时 d24 与 7 天 d7（含删掉的）、还没扫到的单位数 pending、涨得快不快 burst（disk: 告警），
     项目根下各一级目录 dirs（name 是相对项目根的路径：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录）、删掉的 gone、
@@ -1080,13 +1555,26 @@ def project_storage(pid: str, snap: DB.JsonRow | None = None) -> ProjectStorage:
     dk = (snap or {}).get("disk") or {}
     ours = dk.get("ours") or {}
     pr = (ours.get("projects") or {}).get(pid) or {}
-    roots = pr.get("roots") or []
-    rel = lambda u: next((u[len(r) + 1:] for r in roots if u == r or u.startswith(r + "/")), u)   # noqa: E731
-    dirs = [{"path": d["u"], "name": rel(d["u"]), **{k: d.get(k) for k in ("b", "d24", "d7", "n", "m", "t", "top")}}
-            for d in ours.get("dirs") or [] if d["p"] == pid]
+    hc = {h["id"]: h for h in active_hosts()}
+    if pr:
+        roots = pr.get("roots") or []
+        rel = lambda u: next((u[len(r) + 1:] for r in roots if u == r or u.startswith(r + "/")), u)   # noqa: E731
+        dirs = [{"path": d["u"], "name": rel(d["u"]), **{k: d.get(k) for k in ("b", "d24", "d7", "n", "m", "t", "top")}}
+                for d in ours.get("dirs") or [] if d["p"] == pid]
+        b = pr.get("b", sum(d["b"] for d in dirs))
+        d24 = pr.get("d24")
+        d7 = pr.get("d7")
+        pending = pr.get("pending", 0)
+        burst = bool(pr.get("burst"))
+    else:
+        fb = _fallback_project_storage(pid, dk, snap or {}, hc, queues=queues)
+        if fb is not None:
+            roots, dirs, b, d24, d7, pending, burst = fb
+        else:
+            roots, dirs, b, d24, d7, pending, burst = [], [], 0, None, None, 0, False
+        rel = lambda u: next((u[len(r) + 1:] for r in roots if u == r or u.startswith(r + "/")), u)   # noqa: E731
     local = {h["id"]: loc for h in (snap or {}).get("hosts") or [] for loc in [(((h.get("status") or {}).get("storage") or {}).get("local") or {}).get(pid)] if loc}
     standalone: dict[str, DB.JsonRow] = {}
-    hc = {h["id"]: h for h in active_hosts()}
     t = (snap or {}).get("generated") or time.time()
     for h in (snap or {}).get("hosts") or []:
         if not _is_local_host(h, hc.get(h.get("id"))):
@@ -1112,8 +1600,8 @@ def project_storage(pid: str, snap: DB.JsonRow | None = None) -> ProjectStorage:
             "reclaimable": [r for r in wd.get("reclaimable") or [] if r.get("project") == pid],
         }
     df = dk.get("df") or {}
-    return {"roots": roots, "b": pr.get("b", sum(d["b"] for d in dirs)), "d24": pr.get("d24"), "d7": pr.get("d7"),
-            "pending": pr.get("pending", 0), "burst": bool(pr.get("burst")), "dirs": dirs,
+    return {"roots": roots, "b": b, "d24": d24, "d7": d7,
+            "pending": pending, "burst": burst, "dirs": dirs,
             "gone": [{"path": g["u"], "name": rel(g["u"]), "d24": g["d24"], "d7": g["d7"]} for g in pr.get("gone") or []],
             "jobs": pr.get("jobs") or [],
             "at": dk.get("at"), "free": df.get("free"), "total": df.get("total"), "eta": dk.get("eta"), "eta7": dk.get("eta7"),
@@ -1223,12 +1711,9 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
         d["error"] = "共享盘暂时不可用"
     p_clean = person.strip() if isinstance(person, str) and person.strip() else None
     u_clean = user.strip() if isinstance(user, str) and user.strip() else None
-    p_cf = p_clean.casefold() if p_clean else None
-    u_cf = u_clean.casefold() if u_clean else None
-    want_cf = {x for x in (p_cf, u_cf) if x}
 
-    allow_user = False
     known_names = {n.strip() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
+    known_names_cf = {n.casefold() for n in known_names}
     explicit_owners: dict[str, str] = {}
     for src in (dk.get("owners_set"), None):
         if src is None:
@@ -1241,30 +1726,10 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
                 if isinstance(top, str) and isinstance(own, str) and own.strip():
                     explicit_owners[top.strip()] = own.strip()
 
-    if u_cf and u_cf != p_cf:
-        snap_names_cf = {n.casefold() for n in known_names}
-        other_people_cf: set[str] = set()
-        try:
-            from .users import people_of
-            for acct, (fp, _) in people_of().items():
-                if not fp or acct.casefold() == u_cf:
-                    continue
-                other_people_cf.add(fp.strip().casefold())
-        except Exception:
-            pass
-        if u_cf not in snap_names_cf and u_cf not in other_people_cf:
-            allow_user = True
+    allow_user = _allow_user_owner(u_clean, p_clean, known_names_cf)
 
     pub_raw = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
     pub_cf = {str(x).casefold() for x in (pub_raw or default_public_dirs(dk.get("root")))}
-
-    def _dir_owned_by_other(seg: str) -> bool:
-        cur_own = explicit_owners.get(seg)
-        if cur_own is not None:
-            if _is_split_public(seg, cur_own, pub_cf, known_names):
-                return True
-            return cur_own == PUBLIC or cur_own.casefold() not in want_cf
-        return seg.casefold() in pub_cf
 
     by_person: list[DB.JsonRow] = []
     by_user: list[DB.JsonRow] = []
@@ -1279,27 +1744,16 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
             continue
         if o.get("public"):
             continue
-        oname_cf = oname.casefold()
         dirs = [seg.strip() for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
-        # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
-        if o.get("person") is False:
-            chk_segs = dirs or ([oname] if oname else [])
-            if any(_is_split_public(seg, explicit_owners.get(seg), pub_cf, known_names) for seg in chk_segs):
-                continue
-            if any(seg.casefold() in pub_cf and explicit_owners.get(seg) is None for seg in chk_segs):
-                continue
-        if p_cf and oname_cf == p_cf:
-            if o.get("person") is False and oname not in known_names:
-                continue
-            if any(_dir_owned_by_other(seg) for seg in dirs):
-                continue
+        kind = _match_owner_kind(
+            oname, dirs,
+            is_person=o.get("person"),
+            person=p_clean, user=u_clean, allow_user=allow_user,
+            explicit_owners=explicit_owners, known_names=known_names, pub_cf=pub_cf,
+        )
+        if kind == "person":
             by_person.append(o)
-        elif allow_user and oname_cf == u_cf and not o.get("person"):
-            if dirs:
-                if any(_dir_owned_by_other(seg) for seg in dirs):
-                    continue
-            elif _dir_owned_by_other(oname):
-                continue
+        elif kind == "user":
             by_user.append(o)
 
     mine = by_person + by_user
