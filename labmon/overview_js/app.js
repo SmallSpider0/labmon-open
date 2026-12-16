@@ -286,6 +286,7 @@ function drawer(r) {
     if (k.startsWith("colabedit:") || CED) colabEditLeave();
     if (k.startsWith("colabgrab:") || CGRAB) colabGrabLeave();
     if (k.startsWith("logtail:") || WLT) logTailLeave();
+    if (k === "arch:") archLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
@@ -308,6 +309,7 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (CED && d.k !== "colabedit"))) colabEditLeave();
   if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
   if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
+  if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
@@ -401,6 +403,7 @@ const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft 
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
+  if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
   if (e.target.dataset?.fmq) return filterMenuSearch(e.target);
   if (o) o[f[1]] = e.target.value;
   if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; autoSyncSave(); }
@@ -529,6 +532,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
   if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
+  if (e.key === "Escape" && e.target.id === "arch-q" && e.target.value) { e.preventDefault(); return archAct("clear", {}); }
   if (e.key === "Enter" && e.target.id === "fwnew" && FWIZ) { e.preventDefault(); return fopAct("wiznew"); }
   if (e.key === "Enter" && e.target.id === "fwgpus" && FWIZ) { e.preventDefault(); return /^\d+$/.test(e.target.value.trim()) && Number(e.target.value.trim()) >= 1 ? wizPreview() : render(false); }
   if (e.key === "Enter" && !e.isComposing && (POP?.k === "adopt" || POP?.k === "register") && e.target.dataset?.popField) { e.preventDefault(); return fopAct(POP.k === "register" ? "register-go" : "adopt-go", {ids: [POP.id]}); }
@@ -770,6 +774,8 @@ document.addEventListener("click", e => {
   if (ec) { e.stopPropagation(); if (!ec.disabled) ephCleanAct(ec.dataset.ephclean, ec.dataset); return; }
   const pj = e.target.closest?.("[data-pj]");
   if (pj) { if (!pj.disabled) pjAct(pj.dataset.pj, pj.dataset.p); return; }
+  const arch = e.target.closest?.("[data-arch]");
+  if (arch) { if (!arch.disabled) archAct(arch.dataset.arch, arch.dataset); return; }
   const cfb = e.target.closest?.("[data-cfb]");
   if (cfb) { if (!cfb.disabled) cfgAct(cfb.dataset.cfb, cfb.dataset.p); return; }
   const rgb = e.target.closest?.("[data-reg]");

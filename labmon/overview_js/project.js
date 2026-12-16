@@ -728,27 +728,135 @@ function projArchSec(p) {
   return `<section class="card dz"><div class="dz-r"><div><b>归档这个项目</b>${say}${why}</div>${pop ? `<span class="pop-l">${pop}</span>` : ""}</div></section>`;
 }
 const canDeleteProject = () => LIVE && ME?.admin && ME.scopes?.includes("admin");
+let ARCH_UI = {q: "", sort: "t", open: new Set()};   // 已归档抽屉的筛选/排序/展开状态（离开抽屉时 archLeave 复位）
+function archLeave() {
+  ARCH_UI = {q: "", sort: "t", open: new Set()};
+}
+const archCountText = (shown, total, q) => q ? `匹配 ${shown} / ${total}` : `共 ${total} 个`;
+function archView(A) {
+  const q = ARCH_UI.q.trim().toLowerCase();
+  const base = A.map((e, i) => ({e, i})).filter(({e}) => !q
+    || String(e.title || "").toLowerCase().includes(q)
+    || String(e.id || "").toLowerCase().includes(q));
+  const sort = ARCH_UI.sort;
+  base.sort((a, b) => {
+    if (sort === "use") {
+      const ua = projTotalsSummary(a.e.totals), ub = projTotalsSummary(b.e.totals);
+      if (ub.gh !== ua.gh) return ub.gh - ua.gh;
+      if (ub.ch !== ua.ch) return ub.ch - ua.ch;
+    } else if (sort === "name") {
+      const na = String(a.e.title || a.e.id || ""), nb = String(b.e.title || b.e.id || "");
+      const cmp = na.localeCompare(nb, "zh-CN", {numeric: true, sensitivity: "base"});
+      if (cmp) return cmp;
+      const ic = String(a.e.id || "").localeCompare(String(b.e.id || ""));
+      if (ic) return ic;
+    }
+    const dt = (Number(b.e.t) || 0) - (Number(a.e.t) || 0);
+    return dt || a.i - b.i;
+  });
+  return {q, list: base.map(x => x.e)};
+}
+function archRowHtml(e) {
+  const rg = e.regs || [], sk = e.skipped || [];
+  const title = e.title || e.id;
+  const open = ARCH_UI.open.has(e.id);
+  const btn = `<button type="button" class="btn mini-btn" data-pj="r" data-p="${esc(e.id)}">${icon("undo")}恢复</button>`;
+  const pop = !canWrite(e.id) ? "" : popConfirm(btn, popIs("pr", e.id), !popIs("pr", e.id) ? "" : `<div class="rn-note"><b>恢复 ${esc(title)}</b>：看板接着采集它，项目页回到侧栏。
+      清单不自动恢复：恢复后需由实验会话重新提交。</div>${pjErr()}`, pjGo("rgo", e.id, "恢复"));
+  const deleteBtn = `<button type="button" class="btn mini-btn danger" data-pj="d" data-p="${esc(e.id)}">永久删除</button>`;
+  const remove = !canDeleteProject() ? "" : popConfirm(deleteBtn, popIs("pd", e.id),
+    !popIs("pd", e.id) ? "" : `<div class="rn-note"><b>永久删除 ${esc(title)}</b>
+      <div>将删除看板配置、项目缓存和归档记录，删除后无法恢复。共享实验文件、用量和审计记录会保留。</div></div>${pjErr()}`,
+    pjGo("dgo", e.id, "永久删除", true));
+  const acts = [pop, remove].filter(Boolean).join("");
+  const totHtml = projTotalsHtml(e.totals, {prefix: "累计 ", sep: " / ", cls: "proj-tot num", empty: "暂无用量"});
+  const regBtn = rg.length
+    ? `<button type="button" class="arch-exp${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}"><span class="arch-arr" aria-hidden="true">${open ? "▾" : "▸"}</span>${rg.length} 条登记</button>`
+    : `<span class="arch-noreg">无登记</span>`;
+  const skipBtn = sk.length
+    ? `<button type="button" class="arch-skip-tag${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}" ${tip(sk.join("\n"))}>⚠ ${sk.length} 项未动</button>`
+    : "";
+  const sep = `<span class="arch-sep" aria-hidden="true">·</span>`;
+  const metaParts = [`<span>归档于 <span class="num">${esc(ts(e.t))}</span></span>`, totHtml, regBtn];
+  if (skipBtn) metaParts.push(skipBtn);
+  const det = rg.length || sk.length
+    ? `<div class="arch-det"${open ? "" : " hidden"}>`
+      + (rg.length ? `<div class="arch-det-sec"><div class="arch-det-h">已移除的登记（${rg.length}）</div>${rg.map(x => `<div class="arch-reg-item"><code>${esc(nrm(x.root))}/<b>${esc(x.jobs)}</b></code><span class="mut">${esc(x.host)}</span></div>`).join("")}</div>` : "")
+      + (sk.length ? `<div class="arch-det-sec arch-det-warn"><div class="arch-det-h">未动（${sk.length}）</div>${sk.map(x => `<div class="arch-skip-item">${esc(x)}</div>`).join("")}</div>` : "")
+      + `</div>`
+    : "";
+  return `<div class="arch-row" data-arch-id="${esc(e.id)}">`
+    + `<div class="arch-top"><div class="arch-ident"><b class="arch-title" ${tip(title)}>${esc(title)}</b><code class="arch-id">${esc(e.id)}</code></div>${acts ? `<div class="arch-acts">${acts}</div>` : ""}</div>`
+    + `<div class="arch-meta">${metaParts.join(sep)}</div>${det}</div>`;
+}
+function archListHtml(A, list) {
+  if (!A.length) return `<div class="card empty">没有归档的项目。</div>`;
+  if (!list.length) {
+    return `<div class="card empty arch-empty"><div>没有匹配「${esc(ARCH_UI.q.trim())}」的已归档项目。</div>`
+      + `<button type="button" class="btn mini-btn" data-arch="clear">清空筛选</button></div>`;
+  }
+  return `<div class="card arch-list">${list.map(archRowHtml).join("")}</div>`;
+}
+function archPatch() {
+  const pane = document.getElementById("drwp");
+  const box = pane?.querySelector?.("#arch-list");
+  if (!box) return false;
+  const A = D.archived || [], {q, list} = archView(A);
+  box.innerHTML = archListHtml(A, list);
+  const cnt = pane.querySelector("#arch-cnt");
+  if (cnt) cnt.textContent = archCountText(list.length, A.length, q);
+  const clr = /** @type {HTMLElement | null} */ (pane.querySelector("#arch-clr"));
+  if (clr) clr.hidden = !ARCH_UI.q;
+  for (const b of pane.querySelectorAll(".arch-sort button[data-v]")) {
+    const btn = /** @type {HTMLElement} */ (b), on = btn.dataset.v === ARCH_UI.sort;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+  return true;
+}
+function archInput(el) {
+  ARCH_UI.q = String(el?.value ?? "");
+  if (POP && (POP.k === "pr" || POP.k === "pd")) popClose();
+  if (!archPatch()) render("keep");
+}
+function archAct(act, d = {}) {
+  if (act === "sort") {
+    const v = d.v;
+    if (v !== "t" && v !== "use" && v !== "name") return;
+    if (ARCH_UI.sort === v) return;
+    ARCH_UI.sort = v;
+    if (POP && (POP.k === "pr" || POP.k === "pd")) popClose();
+    if (!archPatch()) render("keep");
+    return;
+  }
+  if (act === "clear") {
+    ARCH_UI.q = "";
+    const pane = document.getElementById("drwp");
+    const inp = /** @type {HTMLInputElement | null} */ (pane?.querySelector?.("#arch-q") || null);
+    if (inp) inp.value = "";
+    if (!archPatch()) { FFOCUS = "arch-q"; render("keep"); }
+    else inp?.focus?.({preventScroll: true});
+    return;
+  }
+  if (act === "exp") {
+    const pid = d.p;
+    if (!pid) return;
+    if (ARCH_UI.open.has(pid)) ARCH_UI.open.delete(pid);
+    else ARCH_UI.open.add(pid);
+    if (!archPatch()) render("keep");
+  }
+}
 function archDrawer() {
-  const A = D.archived || [];
-  const card = e => {
-    const rg = e.regs || [], sk = e.skipped || [];
-    const kv = [["项目 id", `<code>${esc(e.id)}</code>`], ["归档于", esc(ts(e.t))],
-      ["累计用量", projTotalsHtml(e.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"})],
-      ["移除的登记", rg.length ? `<details class="dfold"><summary class="sm">${rg.length} 条</summary>${rg.map(x => `<div class="sm"><code>${esc(nrm(x.root))}/<b>${esc(x.jobs)}</b></code> <span class="mut">${esc(x.host)}</span></div>`).join("")}</details>`
-        : `<span class="mut">没有</span>`]];
-    if (sk.length) kv.push(["没动", sk.map(x => `<div class="sm">${esc(x)}</div>`).join("")]);
-    const btn = `<button class="btn" data-pj="r" data-p="${esc(e.id)}">${icon("undo")}恢复</button>`;
-    const pop = !canWrite(e.id) ? "" : popConfirm(btn, popIs("pr", e.id), !popIs("pr", e.id) ? "" : `<div class="rn-note"><b>恢复 ${esc(e.title || e.id)}</b>：看板接着采集它，项目页回到侧栏。
-        清单不自动恢复：恢复后需由实验会话重新提交。</div>${pjErr()}`, pjGo("rgo", e.id, "恢复"));
-    const deleteBtn = `<button class="btn danger" data-pj="d" data-p="${esc(e.id)}">永久删除</button>`;
-    const remove = !canDeleteProject() ? "" : popConfirm(deleteBtn, popIs("pd", e.id),
-      !popIs("pd", e.id) ? "" : `<div class="rn-note"><b>永久删除 ${esc(e.title || e.id)}</b>
-        <div>将删除看板配置、项目缓存和归档记录，删除后无法恢复。共享实验文件、用量和审计记录会保留。</div></div>${pjErr()}`,
-      pjGo("dgo", e.id, "永久删除", true));
-    return dSec(esc(e.title || e.id), kvHtml(kv), [pop, remove].filter(Boolean).map(x => `<span class="pop-l">${x}</span>`).join(""));
-  };
+  const A = D.archived || [], {q, list} = archView(A);
+  const sorts = [["t", "最近归档"], ["use", "累计用量"], ["name", "名称"]];
+  const bar = A.length ? `<div class="arch-bar">`
+    + `<label class="lgq arch-qbox">${icon("search")}<input id="arch-q" type="search" data-archq placeholder="搜索项目名或 id" value="${esc(ARCH_UI.q)}" aria-label="搜索已归档项目" autocomplete="off">`
+    + `<button type="button" id="arch-clr" class="arch-clr" data-arch="clear" aria-label="清空搜索"${ARCH_UI.q ? "" : " hidden"}>×</button></label>`
+    + `<div class="arch-bar-r"><div class="seg arch-sort" role="group" aria-label="排序方式">${sorts.map(([v, l]) =>
+      `<button type="button" data-arch="sort" data-v="${v}" class="${ARCH_UI.sort === v ? "on" : ""}" aria-pressed="${ARCH_UI.sort === v}">${l}</button>`).join("")}</div>`
+    + `<span id="arch-cnt" class="arch-cnt sm mut num">${esc(archCountText(list.length, A.length, q))}</span></div></div>` : "";
   return dHead(`<span class="fav">${icon("archive")}</span>`, "已归档的项目", "恢复后看板接着采集")
-    + `<div class="db">${typeof PJMSG === "string" ? `<div class="rn-state">${esc(PJMSG)}</div>` : ""}${A.map(card).join("") || `<div class="card empty">没有归档的项目。</div>`}</div>`;
+    + `<div class="db">${typeof PJMSG === "string" ? `<div class="rn-state">${esc(PJMSG)}</div>` : ""}${bar}<div id="arch-list">${archListHtml(A, list)}</div></div>`;
 }
 async function pjAct(act, pid) {
   if (!canWrite(pid)) return;
