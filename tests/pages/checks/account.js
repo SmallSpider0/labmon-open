@@ -145,7 +145,7 @@ module.exports = function register(ctx) {
 
   t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀", () => {
     const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public"}, "#/", {path: "/pfx/"});
-    const h = page(U, "#/"); has(h, "请管理员给你开通能用的服务器，或把你加入共有算力池"); has(h, "复制给 AI 开始上手"); ok(!h.includes("如使用实验室 SSH 服务器") && !h.includes("配好本机 SSH"), "默认 ssh_setup=false 时首页步骤 4 不应提配本机 SSH"); has(h, "<code>labmon login</code>");
+    const h = page(U, "#/"); has(h, "请管理员给你开通能用的服务器，或把你加入共有算力池"); has(h, "复制给 AI 开始上手"); ok(!h.includes("如使用实验室 SSH 服务器") && !h.includes("连服务器的 SSH"), "默认 ssh_setup=false 时首页步骤 4 不应提连服务器 SSH"); has(h, "<code>labmon login</code>");
     for (const inner of ["入口机", "pool[:", "共享盘", "计算走算力池"]) ok(!h.includes(inner), "首页上手提示不应写内部细节：" + inner); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
     run(U, "ACC.at.me = 1");
     const m = page(U, "#/me");
@@ -585,8 +585,8 @@ module.exports = function register(ctx) {
     run(A, 'accAct("open-onboard", {n:"OWNER"})');
     const opened = page(A, "#/people/OWNER");
     has(opened, "<b>OWNER</b>"); has(opened, 'data-accf="onboard"'); has(opened, 'class="pop keep"');
-    has(opened, "配本机 SSH"); has(opened, "不要（已配好）"); has(opened, "要（需配固定私钥）");
-    has(opened, 'aria-checked="true" class="on" data-pop-seg="ss" data-val="0"', "开通弹窗配本机 SSH 默认应为不要（已配好）");
+    has(opened, "连服务器 SSH"); has(opened, "不要（已配好）"); has(opened, "要（需配固定私钥）");
+    has(opened, 'aria-checked="true" class="on" data-pop-seg="ss" data-val="0"', "开通弹窗连服务器 SSH 默认应为不要（已配好）");
     el(A, "acun").value = "amy";
     await run(A, 'accAct("onboard")');
     ok(run(A, "SF[0].person") === "OWNER" && run(A, "SF[0].ssh_setup") === false, "默认开户应提交 ssh_setup: false");
@@ -1618,7 +1618,7 @@ module.exports = function register(ctx) {
     ok(!hRo.includes("接入主机") && !sdRo.includes("#/ext/new"), "只读普通用户不应显示「接入主机」按钮");
   });
 
-  ta("auth", "管理员二选一配本机 SSH 开关、固定私钥指引与用户侧移除下拉（#822、#861、#865）", async () => {
+  ta("auth", "管理员二选一连服务器 SSH 开关、固定私钥指引与用户侧移除下拉（#822、#861、#865）", async () => {
     // 1. login.html：?setup&name=amy 自动切设口令并预填登录名、表单标签与空校验改「登录名」
     const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "", pw_min: 8, lock_min: 15, fails: 5},
       {filename: "login.js", path: "/login", search: "?setup&name=amy", hash: ""});
@@ -1631,7 +1631,7 @@ module.exports = function register(ctx) {
     fire(L, "submit", {closest: () => null});
     ok(el(L, "msg").textContent === "要填登录名", "空提交应提示「要填登录名」，实际：" + el(L, "msg").textContent);
 
-    // 2. 管理员侧：开通弹窗二选一、人员详情「配本机 SSH」行 + 无实验室主机轻提示 + 一键切换、设置码面板与接入指引按 ssh_setup 分支
+    // 2. 管理员侧：开通弹窗二选一、人员详情「连服务器 SSH」行 + 无实验室主机轻提示 + 一键切换、设置码面板与接入指引按 ssh_setup 分支
     const snap = JSON.parse(JSON.stringify(OVUP));
     snap.hosts = [
       {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-p1", label: "池机 1", pool_id: "gpu", worker_up: true, error: null},
@@ -1665,7 +1665,7 @@ module.exports = function register(ctx) {
 
     // 2a. amy（ssh_setup: true, has_lab_ssh: true）：显示「要（需配固定私钥）」且不显示无主机轻提示
     const drwOn = page(A, "#/people/OWNER/account"); clean(drwOn, "#865 管理员抽屉 ssh_setup=true");
-    has(drwOn, "配本机 SSH");
+    has(drwOn, "连服务器 SSH");
     has(drwOn, "要（需配固定私钥）");
     has(drwOn, 'data-acc="sshsetup" data-n="amy"');
     ok(!drwOn.includes("暂无已分配的实验室 SSH 主机"), "已有实验室 SSH 主机时不应出现轻提示");
@@ -1680,18 +1680,18 @@ module.exports = function register(ctx) {
     has(drwNoHost, "要（需配固定私钥）");
     has(drwNoHost, "暂无已分配的实验室 SSH 主机，分配主机或加入共有池后生效");
 
-    // 2c. 管理员一键切换配本机 SSH 确认弹窗 → POST api/users/ssh-setup
+    // 2c. 管理员一键切换连服务器 SSH 确认弹窗 → POST api/users/ssh-setup
     run(A, `SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
       if (u === "api/users/ssh-setup") { const uo = ACC.users.users.find(x => x.name === "amy"); if (uo) uo.ssh_setup = false; }
       return Promise.resolve({ok: true, json: async () => u === "api/users" ? ACC.users : {msg: "好了"}}); };`);
     page(A, "#/people/OWNER/account");
     run(A, 'accAct("sshsetup", {n: "amy"})');
-    const popOff = page(A, "#/people/OWNER/account"); clean(popOff, "#865 切换配本机 SSH 确认弹窗");
+    const popOff = page(A, "#/people/OWNER/account"); clean(popOff, "#865 切换连服务器 SSH 确认弹窗");
     has(popOff, "设为不要（已配好）");
     has(popOff, 'data-acc="sshsetupgo" data-n="amy"');
     await run(A, 'accAct("sshsetupgo", {n: "amy"})');
     ok(JSON.stringify(run(A, "SF[0]")) === JSON.stringify(["api/users/ssh-setup", {name: "amy", enabled: false}]),
-      "切换配本机 SSH 应发 POST api/users/ssh-setup：" + JSON.stringify(run(A, "SF")));
+      "切换连服务器 SSH 应发 POST api/users/ssh-setup：" + JSON.stringify(run(A, "SF")));
     const drwOff = page(A, "#/people/OWNER/account"); clean(drwOff, "#865 管理员抽屉 ssh_setup=false");
     has(drwOff, "不要（已配好）");
     ok(!drwOff.includes("暂无已分配的实验室 SSH 主机"), "关闭开关后不应显示轻提示");
@@ -1717,13 +1717,13 @@ module.exports = function register(ctx) {
       "srv-pub",
       "/data/share/amy/",
       "复制给 AI 开始上手",
-      "配置本机 SSH",
+      "配置连服务器的 SSH",
       "固定 SSH 私钥文件",
       "仅告知文件路径，绝不粘贴私钥内容",
     ]) {
       ok(guideOn.includes(kw), "#865/#1105 ssh_setup=true 接入指引缺少关键内容：" + kw);
     }
-    ok(!guideOff.includes("配置本机 SSH"), "#865 ssh_setup=false 接入指引应省略配 SSH 步骤");
+    ok(!guideOff.includes("配置连服务器的 SSH"), "#865 ssh_setup=false 接入指引应省略配 SSH 步骤");
     ok(!guideOff.includes("固定 SSH 私钥文件"), "#865 ssh_setup=false 接入指引不应提醒另存固定私钥");
     ok(guideOff.includes("它会帮你装好 labmon 并接入项目"), "#865 ssh_setup=false 接入指引第 2 条文案不对");
     for (const removed of ["校内（内网）", "校外（公网）", "chmod 600", "icacls", "ControlMaster", "ssh-keygen -R", "请帮我在这台电脑上安装 labmon", "BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘", "公钥加到目标机"]) {
@@ -1791,7 +1791,7 @@ module.exports = function register(ctx) {
 
     const homeOn = page(U865, "#/"); clean(homeOn, "#865 首页 4 步上手卡（ssh_setup=true）");
     const obOn = homeOn.split("<b>开始使用</b>")[1].split("ob-never")[0];
-    has(obOn, "配置本机 SSH");
+    has(obOn, "配置连服务器的 SSH");
     has(obOn, "root@192.0.2.11");
     has(obOn, "15155");
     has(obOn, "管理员私下发来的固定 SSH 私钥文件");
@@ -1806,9 +1806,9 @@ module.exports = function register(ctx) {
     ok(!obOn.includes("srv-other"), "首页上手提示词绝不可混入不在 ME.ssh_hosts 中的主机");
 
     const meOn = page(U865, "#/me"); clean(meOn, "#865 我的→账号与安装（ssh_setup=true）");
-    ok(!meOn.includes("cli-ssh-sel") && !meOn.includes("data-cli-ssh") && !meOn.includes("附带配本机 SSH"),
+    ok(!meOn.includes("cli-ssh-sel") && !meOn.includes("data-cli-ssh") && !meOn.includes("附带连服务器 SSH"),
       "#865 「我的 → 账号与安装」必须彻底移除用户侧 SSH 下拉框");
-    has(meOn, "配置本机 SSH（目标：池机 1");
+    has(meOn, "配置连服务器的 SSH（目标：池机 1");
     has(meOn, "手动配置 SSH 命令（不用 AI 时展开）");
     ok(!meOn.includes('<details class="dfold account-ai-preview" open>\n        <summary class="sm mut">手动配置 SSH 命令'), "手动配置 SSH 命令应默认折叠");
     has(meOn, "chmod 600 ~/.ssh/lab_srv-p1");
@@ -1828,14 +1828,14 @@ module.exports = function register(ctx) {
     ok(run(UOff, "mySshHosts(ME).list.length") === 0, "ssh_setup=false 时 mySshHosts 应返回空列表");
     const homeOff = page(UOff, "#/"); clean(homeOff, "#865 首页 4 步上手卡（ssh_setup=false）");
     const obOff = homeOff.split("<b>开始使用</b>")[1].split("ob-never")[0];
-    ok(!obOff.includes("配置本机 SSH"), "ssh_setup=false 时首页不应出现配置本机 SSH 步骤");
-    ok(!obOff.includes("配好本机 SSH"), "ssh_setup=false 时首页步骤 4 不应再提配好本机 SSH");
+    ok(!obOff.includes("配置连服务器的 SSH"), "ssh_setup=false 时首页不应出现配置连服务器 SSH 步骤");
+    ok(!obOff.includes("配好连服务器的 SSH"), "ssh_setup=false 时首页步骤 4 不应再提配好连服务器 SSH");
     has(obOff, "上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）");
     ok(!obOff.includes("需要上传代码用的 SSH 地址时问我"), "ssh_setup=false 时不应再出现旧误导文案");
 
     const meOff = page(UOff, "#/me"); clean(meOff, "#865 我的→账号与安装（ssh_setup=false）");
     ok(!meOff.includes("cli-ssh-sel") && !meOff.includes("data-cli-ssh"), "ssh_setup=false 时不应有 SSH 下拉");
-    ok(!meOff.includes("配置本机 SSH（目标："), "ssh_setup=false 时账号页提示词不应附配 SSH 步骤");
+    ok(!meOff.includes("配置连服务器的 SSH（目标："), "ssh_setup=false 时账号页提示词不应附配 SSH 步骤");
     ok(!meOff.includes("手动配置 SSH 命令"), "ssh_setup=false 时不应渲染手动 SSH 折叠区");
     has(meOff, "上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）");
 
@@ -1843,7 +1843,7 @@ module.exports = function register(ctx) {
     const UNoSsh = accCtx({...snap, projects: []}, {...meWithSsh, ssh_setup: true, ssh_hosts: []}, "#/");
     run(UNoSsh, "ACC.me = ME;");
     const hNoSsh = page(UNoSsh, "#/"); clean(hNoSsh, "#865 ssh_setup=true 无实验室 SSH 主机首页");
-    ok(!hNoSsh.includes("配置本机 SSH（目标："), "无实验室 SSH 主机时首页提示词不应附配 SSH 步骤");
+    ok(!hNoSsh.includes("配置连服务器的 SSH（目标："), "无实验室 SSH 主机时首页提示词不应附配 SSH 步骤");
     const mNoSsh = page(UNoSsh, "#/me"); clean(mNoSsh, "#865 ssh_setup=true 无实验室 SSH 主机账号页");
     ok(!mNoSsh.includes("手动配置 SSH 命令"), "无实验室 SSH 主机时不应渲染手动 SSH 命令折叠区");
   });

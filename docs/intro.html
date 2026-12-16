@@ -666,7 +666,7 @@ html { scroll-behavior: smooth; }
   <h2>日常怎么用</h2>
   <ol class="steps prose">
     <li><div><b>激活账号。</b>向管理员领看板网址、登录名、一次性设置码和算力权限。在登录页选「用设置码激活」，设好个人口令。日常在实验室用内网入口，公网入口留给外出手机看进度（可存为网页 App）。</div></li>
-    <li><div><b>准备本机。</b>按<a href="#quick-visuals">上手图</a>安装并登录。上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。</div></li>
+    <li><div><b>准备本机。</b>按<a href="#quick-visuals">上手图</a>安装并登录。上传代码沿用已配好的连服务器 SSH。还没配好时，请管理员开启「连服务器 SSH」并私下发送固定私钥。</div></li>
     <li><div><b>登记项目。</b>先查同课题项目是否已登记。首次接入在课题代码根目录写好 <code>monitor.toml</code>，运行 <code>labmon project push -c monitor.toml</code>。</div></li>
     <li><div><b>提交清单。</b>每行写一个任务。下例先训练，成功后再评估。
 <pre><code>train|$PY train.py  # est_min=300 vram=20 ram=30

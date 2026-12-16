@@ -983,7 +983,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
     ? `已登记 ${projN} 个项目。${ONBOARD.projectReuse}`
     : s4Locked
     ? `完成步骤 2 后，复制给 AI 的上手指令按论文或课题登记首个项目。${ONBOARD.projectReuse}`
-    : `复制给 AI 的上手指令，让 AI 按论文或课题登记首个项目。${ONBOARD.projectReuse}${prefSsh ? "AI 也会按需配置本机 SSH。" : ""}`;
+    : `复制给 AI 的上手指令，让 AI 按论文或课题登记首个项目。${ONBOARD.projectReuse}${prefSsh ? "AI 也会按需配置连服务器的 SSH。" : ""}`;
   const s4Acts = step4Ok
     ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
     : s4Locked

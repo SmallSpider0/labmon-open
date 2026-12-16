@@ -445,8 +445,8 @@ class ScopeTest(UsersBase, SmallTest):
 
         # 6. 审计日志记入「配置改动」分类
         msgs = [r.get("msg") or "" for r in records(cat="config", limit=50)]
-        self.assertTrue(any("把 amy 的配本机 SSH 设为「要（需配固定私钥）」" in m for m in msgs))
-        self.assertTrue(any("把 amy 的配本机 SSH 设为「不要（已配好）」" in m for m in msgs))
+        self.assertTrue(any("把 amy 的连服务器 SSH 设为「要（需配固定私钥）」" in m for m in msgs))
+        self.assertTrue(any("把 amy 的连服务器 SSH 设为「不要（已配好）」" in m for m in msgs))
 
     def test_token_scopes_and_role(self):
         sid = self.admin()

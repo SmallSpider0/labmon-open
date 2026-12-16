@@ -343,7 +343,7 @@ function mySshHosts(M) {
   );
   return {list, defaultId: list.length ? list[0].id : "", preferred: list.length ? list[0] : null};
 }
-// 跨平台手动配置本机 SSH 命令片段（#861、#865，「我的 → 账号与安装」手动安装区默认折叠兜底，仅当管理员开启 ssh_setup 且有实验室 SSH 主机时渲染，复用唯一 parseSshTarget）
+// 跨平台手动配置连服务器 SSH 命令片段（#861、#865，「我的 → 账号与安装」手动安装区默认折叠兜底，仅当管理员开启 ssh_setup 且有实验室 SSH 主机时渲染，复用唯一 parseSshTarget）
 function manualSshSetupText(sshHost, os = "unix") {
   const info = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   if (!info) return "";
@@ -429,7 +429,7 @@ function guideAccessSummary(u, L) {
   return {pools, hosts, rootPrefixes};
 }
 const setupLoginUrl = (baseUrl, name) => baseUrl ? `${baseUrl.replace(/\/+$/, "")}/login?setup&name=${encodeURIComponent(name)}` : "";
-// 管理员发给新成员的精简接入指引（~10–12 行，绝不含设置码与私钥；本机 SSH 与 AI 提示词收口至用户登录后看板按权限自动带出，#655、#822、#861、#1105）
+// 管理员发给新成员的精简接入指引（~10–12 行，绝不含设置码与私钥；连服务器 SSH 与 AI 提示词收口至用户登录后看板按权限自动带出，#655、#822、#861、#1105）
 function setupGuideText(name, base, opts = {}) {
   const urls = guideBoardUrls(base, opts);
   const u = opts.user || null;
@@ -480,7 +480,7 @@ function setupGuideText(name, base, opts = {}) {
   const needSsh = !!(u?.ssh_setup);
   if (needSsh) {
     lines.push(
-      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会顺带帮你装好 labmon、配置本机 SSH 并接入项目（不用 AI 也可在该页手动安装与配 SSH）。",
+      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会顺带帮你装好 labmon、配置连服务器的 SSH 并接入项目（不用 AI 也可在该页手动安装与配 SSH）。",
       `3. 安全提醒：${ONBOARD.never}请将管理员私下发的固定 SSH 私钥文件存到本机，给 AI 上手时仅告知文件路径，绝不粘贴私钥内容。`,
     );
   } else {
@@ -1036,7 +1036,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   if (sshInfo) {
     const userClause = sshInfo.user ? `、User \`${sshInfo.user}\`` : "";
     steps.push(
-      `配置本机 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，推荐别名 \`${sshInfo.alias}\`）：`
+      `配置连服务器的 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，推荐别名 \`${sshInfo.alias}\`）：`
       + `先检查别名 \`${sshInfo.alias}\` 或本机现有 SSH 配置是否已能免密连通该主机，若已可用则直接沿用该已验通的别名/连接方式并跳过私钥配置（不要假设 \`${sshInfo.alias}\` 必然存在）；`
       + "未配置时只向我询问管理员私下发来的固定 SSH 私钥文件在本机的保存路径（红线：绝不要生成新密钥，绝不要要求我粘贴私钥内容，也绝不要用工具读取或打印私钥文件内容）；"
       + `确认路径后保留已有私钥原路径（若私钥已在 \`~/.ssh/\` 下切勿移动或重命名以免破坏其他连接；仅当其位于下载/临时目录且为专用固定私钥时才可移入 \`~/.ssh/${sshInfo.keyFile}\`），`
@@ -1123,7 +1123,7 @@ function clientSec(M) {
       </div>`;
   const body = `<div class="account-install">
     <div class="cli-block">
-      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配本机 SSH " : ""}与上手</span></div>
+      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配置连服务器 SSH " : ""}与上手</span></div>
       ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: "预览发给 AI 的上手指令（不含口令、令牌或私钥）", previewOpen: false, showNever: true})}
     </div>
     <div class="cli-block">
@@ -2007,8 +2007,8 @@ function accountSections(u, L) {
     b("sshsetup", "mini-btn", u.ssh_setup ? "改为不要" : "改为要", ME.entry !== "lan", ME.entry !== "lan" ? "从内网入口修改此设置" : ""),
     pk("sshsetup"),
     (u.ssh_setup
-      ? `<b>将 ${n} 的「配本机 SSH」设为不要（已配好）</b><p>表示这人本机 SSH 已经配好：看板 AI 提示词与手动安装区将省略配 SSH 步骤，上传代码沿用本机已配好的 SSH 连接。</p>`
-      : `<b>为 ${n} 开启「配本机 SSH」</b><p>表示这人尚未配好本机 SSH：记得私下把固定 SSH 私钥文件发给这人；这人登录后，看板 AI 提示词与手动安装区会自动附带实验室 SSH 配置步骤。</p>`) + err,
+      ? `<b>将 ${n} 的「连服务器 SSH」设为不要（已配好）</b><p>表示这人已配好连服务器的 SSH：看板 AI 提示词与手动安装区将省略配 SSH 步骤，上传代码沿用本机已配好的 SSH 连接。</p>`
+      : `<b>为 ${n} 开启「连服务器 SSH」</b><p>表示这人尚未配好连服务器的 SSH：记得私下把固定 SSH 私钥文件发给这人；这人登录后，看板 AI 提示词与手动安装区会自动附带实验室 SSH 配置步骤。</p>`) + err,
     accGo("sshsetupgo", u.name, "确认"));
   const sshSetupHint = u.ssh_setup && !u.has_lab_ssh
     ? `<div class="sm mut" style="flex-basis:100%">暂无已分配的实验室 SSH 主机，分配主机或加入共有池后生效</div>` : "";
@@ -2069,7 +2069,7 @@ function accountSections(u, L) {
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
-    + permissionRow("配本机 SSH", u.ssh_setup ? "要（需配固定私钥）" : "不要（已配好）", sshSetup + sshSetupHint)
+    + permissionRow("连服务器 SSH", u.ssh_setup ? "要（需配固定私钥）" : "不要（已配好）", sshSetup + sshSetupHint)
     + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>',
       `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>`)
     + permissionRow("直接归属项目", projects)
@@ -2079,7 +2079,7 @@ function accountSections(u, L) {
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
   const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board});
   const guideCopyBtn = `<span class="sp"></span><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button>`;
-  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">含看板双入口、已开通算力与 AI 上手引导（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH"}），<b>不含设置码与私钥</b>。</p>
+  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">含看板双入口、已开通算力与 AI 上手引导（${u.ssh_setup ? "含固定私钥连服务器 SSH" : "已配好连服务器的 SSH，省略配 SSH"}），<b>不含设置码与私钥</b>。</p>
     <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`, guideCopyBtn);
   const opsFeedback = accShow("code", "list", u.name) + accLine("list");
   const opsSec = opsMenu || opsFeedback
@@ -2102,7 +2102,7 @@ function onboardPop(n) {
       <button type="button" role="radio" aria-checked="${draft.ur !== "admin"}" class="${draft.ur !== "admin" ? "on" : ""}" data-pop-seg="ur" data-val="user">普通用户</button>
       <button type="button" role="radio" aria-checked="${draft.ur === "admin"}" class="${draft.ur === "admin" ? "on" : ""}" data-pop-seg="ur" data-val="admin">管理员</button>
     </div></div>
-    <div class="field"><span>配本机 SSH</span><div class="seg form-seg" id="acss" role="radiogroup" aria-label="配本机 SSH">
+    <div class="field"><span>连服务器 SSH</span><div class="seg form-seg" id="acss" role="radiogroup" aria-label="连服务器 SSH">
       <button type="button" role="radio" aria-checked="${draft.ss !== "1"}" class="${draft.ss !== "1" ? "on" : ""}" data-pop-seg="ss" data-val="0">不要（已配好）</button>
       <button type="button" role="radio" aria-checked="${draft.ss === "1"}" class="${draft.ss === "1" ? "on" : ""}" data-pop-seg="ss" data-val="1">要（需配固定私钥）</button>
     </div></div>

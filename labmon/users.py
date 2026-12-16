@@ -920,11 +920,11 @@ def revoke(user: str, by: str, ids: list | None = None, kinds: tuple = ("session
 
 # ---------- 管理员：加人、改角色、重置口令、删人、列表 ----------
 def add(name: str, role: str, by: str, t: float | None = None, *, person: str, ssh_setup: bool = False) -> str:
-    """给已登记的组内人员开通账号，返回一次性设置码。ssh_setup=False 表示本机 SSH 已配好（默认），True 表示尚未配好、需管理员私下发固定私钥协助配通。"""
+    """给已登记的组内人员开通账号，返回一次性设置码。ssh_setup=False 表示已配好连服务器的 SSH（默认），True 表示尚未配好、需管理员私下发固定私钥协助配通。"""
     if not isinstance(person, str) or not person:
         raise Denied(400, "请先登记组内人员，再开通账号")
     if not isinstance(ssh_setup, bool):
-        raise Denied(400, "请选择是否需要配本机 SSH")
+        raise Denied(400, "请选择是否需要配置连服务器 SSH")
     t = time.time() if t is None else t
     name = (name or "").strip()
     if not NAME_RE.fullmatch(name):
@@ -943,7 +943,7 @@ def add(name: str, role: str, by: str, t: float | None = None, *, person: str, s
         code, st = _new_code(t)
         d["users"][name] = {"role": role, "pw": None, "setup": st, "t": round(t), "by": by, "fleet_person": person, "ssh_setup": ssh_setup}
     _wake_member_hosts(name)
-    _log(f"{by} 加了账号 {name}（{ROLES[role]}），关联组内人员 {person}，配本机 SSH：{'要（需配固定私钥）' if ssh_setup else '不要（已配好）'}，设置码 24 小时内有效")
+    _log(f"{by} 加了账号 {name}（{ROLES[role]}），关联组内人员 {person}，连服务器 SSH：{'要（需配固定私钥）' if ssh_setup else '不要（已配好）'}，设置码 24 小时内有效")
     return code
 
 
@@ -1078,7 +1078,7 @@ def set_public_ops(name: str, enabled: bool, by: str) -> str:
 
 
 def set_ssh_setup(name: str, enabled: bool, by: str) -> str:
-    """按账号设置「配本机 SSH」管理员二选一开关（#865）：False 表示本机 SSH 已配好（省略配 SSH 步骤），True 表示需私下发固定私钥协助配通。"""
+    """按账号设置「连服务器 SSH」管理员二选一开关（#865）：False 表示已配好连服务器的 SSH（省略配 SSH 步骤），True 表示需私下发固定私钥协助配通。"""
     if not isinstance(enabled, bool):
         raise Denied(400, "请选择要或不要")
     with _edit() as d:
@@ -1086,7 +1086,7 @@ def set_ssh_setup(name: str, enabled: bool, by: str) -> str:
         if not k:
             raise Denied(404, "账号不存在")
         d["users"][k]["ssh_setup"] = enabled
-    msg = f"{by} 把 {k} 的配本机 SSH 设为「{'要（需配固定私钥）' if enabled else '不要（已配好）'}」"
+    msg = f"{by} 把 {k} 的连服务器 SSH 设为「{'要（需配固定私钥）' if enabled else '不要（已配好）'}」"
     _log(msg)
     return msg
 

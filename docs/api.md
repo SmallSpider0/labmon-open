@@ -149,7 +149,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/override/(drain\|undrain)` | 双路径鉴权（`own="drain"`）：常驻主机仅给具备 `admin` 作用域的管理员（个人主机另核 `users.need_host_manage` 严格仅放行机主本人）；在线临时 Agent 主机允许有该项目写权限的成员（含普通用户，凭 `project` 令牌或浏览器会话）排空/恢复接新，他人项目一律 403 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可；`/api/host/(return\|restore)` 对个人主机经 `users.need_host_manage` 严格仅放行机主本人 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写） |
-| `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口；`POST /api/users/add` 接受可选布尔 `ssh_setup`（缺省 `false`），`POST /api/users/ssh-setup`（`{"name", "enabled"}`）切换「配本机 SSH」开关并记入「配置改动」审计；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "public_exact", "has_ca"}`、各成员开关 `users[].ssh_setup` 与只读 `users[].has_lab_ssh`（复用 `users.accessible_ssh_hosts`，不暴露主机明细）、按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes` 与活跃池摘要 `pools`（供精简接入指引复用，绝不含设置码与私钥）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
+| `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口；`POST /api/users/add` 接受可选布尔 `ssh_setup`（缺省 `false`），`POST /api/users/ssh-setup`（`{"name", "enabled"}`）切换「连服务器 SSH」开关并记入「配置改动」审计；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "public_exact", "has_ca"}`、各成员开关 `users[].ssh_setup` 与只读 `users[].has_lab_ssh`（复用 `users.accessible_ssh_hosts`，不暴露主机明细）、按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes` 与活跃池摘要 `pools`（供精简接入指引复用，绝不含设置码与私钥）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
 | 没登记的路径 | GET 按 `read`，POST、PUT 按 `admin` 且只给管理员（新写路由忘了登记时从严） |
 
 备用的看板服务（[服务租约](deploy.md#主与备用服务租约)）上，除登录、账号（`/api/login|setup|logout|password|tokens/add|revoke`、`/api/users/…`）与部署（`POST /api/admin/deploy`）外的写请求一律回 409，原因写主是谁、何时能接管，带 `"standby": true`（命令行据此接着试 `client.toml` 里的下一个地址，`serve.standby_ok`）；GET 照答（命令行读的 `GET /api/hosts`、`GET /api/disk`、`GET /api/project/<id>/config`、`GET /api/project/<id>/(status|disk|records)`、`GET /api/client/wheel` 除外：同样回 409 `standby`，备用上的登记是旧的，`serve.CLI_READS`），`/` 与 `/overview.json` 的 `server` 换成此刻的主备。
@@ -458,7 +458,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 账号详情「公网平台操作」可按管理员开启或关闭，设置本身从内网入口修改（POST `/api/users/public-ops`，`name`、布尔 `enabled`）。本机也可执行 `labmon user public-ops <账号> on|off`。其余账号默认关闭；降为普通用户会清除此许可，再升管理员仍需重新开启。旧会话及令牌下一次请求生效，令牌仍需 admin 作用域。公网获准操作包括续租、探测、开关机、换人、保活、借还；代码部署、worker代码推送、池管理与未登记作业登记/纳管（`POST /api/fleet/register`、`POST /api/fleet/adopt`）仍沿原入口限制，只在内网入口开放。维护者部署时按生产实际账号启用，不在代码中按名字自动赋权。
 
-### 账号「配本机 SSH」管理员开关
+### 账号「连服务器 SSH」管理员开关
 
 管理固定 SSH 私钥配发开关（仅内网管理员 `admin=True, lan=True`，记入 `config` 审计）：`POST /api/users/add` 可选布尔 `ssh_setup`（默认 `false`），`POST /api/users/ssh-setup` 传 `{"name", "enabled"}`，本机命令行支持 `labmon user add ... --ssh-setup` 与 `labmon user ssh-setup <账号> on|off`。`ssh_setup = false` 时 `GET /api/me` 返回 `ssh_setup: false, ssh_hosts: []`；`true` 时按权限下发 `ssh_hosts`（页面引导与接入步骤见 [onboarding.md](onboarding.md)）。
 
