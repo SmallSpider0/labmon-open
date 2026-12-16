@@ -1373,6 +1373,90 @@ class TestRedteamR3SurgicalClosures(LargeTest):
                 with ag3._lease_cv:
                     ag3._lease_cv.notify_all()
 
+    def test_pr1180_r2_p1_reset_drains_multi_batch_history_before_warm_idle_and_blocks_on_fail(self):
+        now = 1796360000.0
+        _, alice, bob, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card("labmon-pool-alice-r2p1", "inst-r2p1", now=now)
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="labmon-pool-alice-r2p1", token="", agent_token="lma_r2p1", instance_id="inst-r2p1", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", vram_check_fn=lambda: (True, ""))
+            ag._worker_running = lambda: True  # type: ignore[method-assign]
+            hdir = Path(ag._host_dir())
+            hdir.mkdir(parents=True, exist_ok=True)
+            ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": []}))
+            orig_ov_r2 = ag._op_override
+            ag._op_override = lambda p_ov: (ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov_r2(p_ov))[1]  # type: ignore[method-assign]
+            ag.execute_op("pool_lease_start", {"instance_id": "inst-r2p1", "lease_id": "l-p1", "attempt_id": "att-p1", "gen": 1, "project": "proj-a", "job_name": "jp1", "line": "jp1|echo 1", "sync_wait": True})
+            # 写入 250 条旧项目事件（超过单批上限 200 条）
+            ev_lines = [json.dumps({"t": now + i, "kind": "info", "project": "proj-a", "msg": f"ev-{i}"}) for i in range(250)]
+            (hdir / "events.jsonl").write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+            seen_states: list[tuple[str, int]] = []
+            def _real_sync(body, st_arg, _pr, _deg):
+                seen_states.append((ag._warm_state, len(body.get("events") or [])))
+                resp, _, _ = AG.sync("labmon-pool-alice-r2p1", {**body, "status": st_arg}, instance_id="inst-r2p1", t=now + 300)
+                resp_c = dict(resp)
+                resp_c.pop("host_cfg", None)
+                resp_c.pop("probe_spec", None)
+                return 200, resp_c
+            ag._send_sync = _real_sync  # type: ignore[method-assign]
+            try:
+                rr = ag.execute_op("pool_lease_reset", {"instance_id": "inst-r2p1", "lease_id": "l-p1", "attempt_id": "att-p1", "gen": 2, "sync_wait": True})
+                self.assertEqual(rr["data"]["warm_state"], "warm_idle")
+                self.assertGreaterEqual(len(seen_states), 2)
+                self.assertTrue(all(st != "warm_idle" for st, _ in seen_states))
+                self.assertEqual(sum(n for _, n in seen_states), 250)
+                self.assertFalse(ag._has_pending_tail())
+                # 换新项目 proj-b 后 sync_once 返回 200 且无旧项目 403 卡死
+                EP.sync_pool_attempt_binding("labmon-pool-alice-r2p1", "inst-r2p1", job_id=2, attempt_id="att-p2", materialized_job="jp2", project="proj-b", lease_id="l-p2")
+                ag.project = "proj-b"
+                ok_new, code_new = ag.sync_once()
+                self.assertEqual((ok_new, code_new), (True, 200))
+                # 排空失败（持续 503）必须阻断复用进入 reset_blocked
+                ag.execute_op("pool_lease_start", {"instance_id": "inst-r2p1", "lease_id": "l-p2", "attempt_id": "att-p2", "gen": 3, "project": "proj-b", "job_name": "jp2", "line": "jp2|echo 2", "sync_wait": True})
+                with open(hdir / "events.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": now + 400, "kind": "info", "project": "proj-b", "msg": "stuck"}) + "\n")
+                ag._send_sync = lambda *_a: (503, None)  # type: ignore[method-assign]
+                rf = ag.execute_op("pool_lease_reset", {"instance_id": "inst-r2p1", "lease_id": "l-p2", "attempt_id": "att-p2", "gen": 4, "sync_wait": True})
+                self.assertEqual(rf["data"]["warm_state"], "reset_blocked")
+                self.assertIn("未排空", rf["data"]["reset_error"])
+            finally:
+                ag.stop()
+                with ag._lease_cv:
+                    ag._lease_cv.notify_all()
+
+    def test_pr1180_r2_p2_partial_cu_settlement_keeps_tail_provisional_until_end_ts(self):
+        now = 1796360000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.save_provider_state("alice", {"balance": 10.0, "rate": 5.0, "updated": now}, explicit_updated=True, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["ja|echo 1 # max_cu=6", "jb|echo 2 # max_cu=6"], t=now)
+        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "ja", host_id="h-cu1", instance_id="i-cu1", cu_rate=5.0, t=now)
+        CLP.record_attempt_finish(a1["attempt_id"], status="done", rc=0, t=now + 3600)
+        # 1) 仅覆盖前半程（updated = now + 1800 < end_ts = now + 3600）的余额采样 7.5 CU（扣 2.5 CU）
+        CLP.save_provider_state("alice", {"balance": 7.5, "rate": 5.0, "updated": now + 1800}, explicit_updated=True, t=now + 3700)
+        with DB.colab_read_conn() as conn:
+            am_mid = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a1["attempt_id"],)).fetchone()[0])
+            ok_mid, _, _ = CLP._reserve_cu_check_in_conn(conn, "colab:alice", 6.0, now + 3701)
+            res_mid = CLP._reserved_cu_in_conn(conn, "colab:alice", now + 3701)
+        self.assertTrue(am_mid.get("cu_estimated"), am_mid)
+        self.assertAlmostEqual(float(am_mid.get("reconciled_cu") or 0.0), 2.5, places=3)
+        self.assertAlmostEqual(float(am_mid.get("provisional_cu") or 0.0), 2.5, places=3)
+        self.assertAlmostEqual(res_mid, 2.5, places=3)
+        self.assertFalse(ok_mid, "尾段暂估 2.5 CU 未结清时，7.5 - 2.5 = 5.0 < 6.0 必须拒绝 6 CU 新单防超订")
+        # 2) 补交覆盖过 end_ts 的最终余额采样 6.5 CU（再扣 1.0 CU，覆盖至 now + 3600）后才清零暂估并放行 6 CU 新单
+        CLP.save_provider_state("alice", {"balance": 6.5, "rate": 5.0, "updated": now + 3600}, explicit_updated=True, t=now + 3800)
+        with DB.colab_read_conn() as conn:
+            am_fin = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a1["attempt_id"],)).fetchone()[0])
+            ok_fin, _, _ = CLP._reserve_cu_check_in_conn(conn, "colab:alice", 6.0, now + 3801)
+            res_fin = CLP._reserved_cu_in_conn(conn, "colab:alice", now + 3801)
+        self.assertFalse(am_fin.get("cu_estimated"), am_fin)
+        self.assertAlmostEqual(float(am_fin.get("provisional_cu") or 0.0), 0.0, places=3)
+        self.assertAlmostEqual(float(am_fin.get("reconciled_cu") or 0.0), 3.5, places=3)
+        self.assertAlmostEqual(res_fin, 0.0, places=3)
+        self.assertTrue(ok_fin)
+
 
 if __name__ == "__main__":
     unittest.main()

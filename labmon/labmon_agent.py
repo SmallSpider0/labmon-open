@@ -674,6 +674,7 @@ class LabmonAgent:
         self._stop = threading.Event()
         self._wake_sync = threading.Event()
         self._cfg_lock = threading.Lock()
+        self._sync_lock = threading.RLock()
         self._host_cfg: Dict[str, Any] = {}
         self._probe_spec: Optional[Dict[str, Any]] = None
         self._put_sig: str = ""
@@ -1249,6 +1250,10 @@ class LabmonAgent:
 
     def sync_once(self, _retry_wh: bool = True) -> Tuple[bool, int]:
         """执行一轮 sync 上报并处理响应。返回 (是否成功, HTTP 状态码)。"""
+        with self._sync_lock:
+            return self._sync_once_impl(_retry_wh=_retry_wh)
+
+    def _sync_once_impl(self, _retry_wh: bool = True) -> Tuple[bool, int]:
         hdir = self._host_dir()
         status = None
         status_error = None
@@ -3102,6 +3107,11 @@ class EphemeralAgent(LabmonAgent):
                 self._require_drive_sync = False
 
         want_release = bool(p.get("release"))
+        # 宣布 warm_idle / releasing 前排空旧租约未确认增量记录（events/usage），防止换新项目后残留旧项目记录触发 403 卡死游标
+        if proc_ok and sync_ok and vram_ok and dir_ok and (self._has_pending_tail() or self._last_sync_has_more):
+            if not self._flush_pending_tails(budget_s=15.0, include_log=False):
+                proc_ok = False
+                proc_err = "旧租约增量记录未排空确认，阻断复用"
         mnow = self._mono()
         ident: Dict[str, Any] = {
             "lease_id": lid or al.get("lease_id"),
@@ -3639,11 +3649,11 @@ class EphemeralAgent(LabmonAgent):
                 return True
         return False
 
-    def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64) -> bool:
-        """进入释卡待确认前，先排空增量 usage/events 并上报最新日志。"""
+    def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64, include_log: bool = True) -> bool:
+        """进入释卡待确认或热卡回 warm_idle 前，按批排空增量 usage/events（可选同步 worker.log），全部获 200 确认后返回 True。"""
         deadline = time.monotonic() + max(1.0, float(budget_s))
         fails = 0
-        log_pending = os.path.isfile(os.path.join(self._host_dir(), "worker.log"))
+        log_pending = bool(include_log and os.path.isfile(os.path.join(self._host_dir(), "worker.log")))
         for _ in range(max_rounds):
             if not log_pending and not self._has_pending_tail() and not self._last_sync_has_more:
                 return True

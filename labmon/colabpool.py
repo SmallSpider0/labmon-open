@@ -1853,29 +1853,54 @@ def _settle_cu_delta_in_tx(
             ),
         )
         inserted.append({**b, "cu": cu_val, "t0": round(t0, 3), "t1": round(t1, 3), "estimated": True})
-    # P1-09 / P2-D：余额差分实际落账后，按单次 GROUP BY 批量刷新关联 attempt 的最终对账 reconciled_cu（零 N+1，绝不重复入账）
+    # P1-09 / P2-D：余额差分实际落账后，按单次 GROUP BY 批量刷新关联 attempt 的对账进度（仅账本覆盖过 end_ts 才清暂估，未覆盖尾段保留 provisional_cu）
     settled_aids = sorted({str(b["attempt_id"]) for b, cu_val in zip(buckets, allocated) if cu_val > 0 and b.get("attempt_id")})
     if settled_aids:
+        rate_by_aid = {
+            str(b["attempt_id"]): float(b["rate_est"])
+            for b, cu_val in zip(buckets, allocated)
+            if cu_val > 0 and b.get("attempt_id") and isinstance(b.get("rate_est"), (int, float)) and float(b["rate_est"]) > 0
+        }
         ph = ",".join("?" for _ in settled_aids)
         led_totals = {
-            str(r[0]): round(float(r[1] or 0.0), 4)
+            str(r[0]): (round(float(r[1] or 0.0), 4), float(r[2]) if r[2] is not None else None)
             for r in conn.execute(
-                f"SELECT attempt_id, COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id IN ({ph}) GROUP BY attempt_id",
+                f"SELECT attempt_id, COALESCE(SUM(cu), 0.0), MAX(t1) FROM colab_cu_ledger WHERE attempt_id IN ({ph}) GROUP BY attempt_id",
                 settled_aids,
             ).fetchall()
             if r[0] is not None
         }
         att_rows_s = conn.execute(
-            f"SELECT attempt_id, meta_json FROM colab_attempts WHERE attempt_id IN ({ph})",
+            f"SELECT attempt_id, status, start_ts, end_ts, meta_json FROM colab_attempts WHERE attempt_id IN ({ph})",
             settled_aids,
         ).fetchall()
-        for aid_s, am_raw in att_rows_s:
+        for aid_s, a_st, st0, st1, am_raw in att_rows_s:
             aid_k = str(aid_s)
-            tot_cu = led_totals.get(aid_k, 0.0)
+            tot_cu, led_max_t1 = led_totals.get(aid_k, (0.0, None))
             am = _json_loads_dict(am_raw)
             am["reconciled_cu"] = tot_cu
-            am["cu_estimated"] = False
             am["reconciled_at"] = round(t1, 3)
+            is_fin = st1 is not None and str(a_st) in ("done", "failed", "killed", "unknown")
+            if is_fin:
+                s0 = float(st0 or t0)
+                s1 = max(s0, float(st1))
+                if led_max_t1 is not None and led_max_t1 >= s1 - 1e-3:
+                    am["cu_estimated"] = False
+                    am["provisional_cu"] = 0.0
+                else:
+                    am["cu_estimated"] = True
+                    cov_t = max(s0, float(led_max_t1 or s0))
+                    uncov_s = max(0.0, s1 - cov_t)
+                    r_v = am.get("cu_rate") or am.get("rate_delta") or rate_by_aid.get(aid_k)
+                    if isinstance(r_v, (int, float)) and not isinstance(r_v, bool) and math.isfinite(float(r_v)) and float(r_v) > 0:
+                        rem_cu = round((uncov_s / 3600.0) * float(r_v), 4)
+                    elif cov_t > s0 and tot_cu > 0.0:
+                        rem_cu = round(tot_cu * (uncov_s / max(1e-6, cov_t - s0)), 4)
+                    else:
+                        rem_cu = round(max(0.0, float(am.get("provisional_cu") or 0.0) - tot_cu), 4)
+                    am["provisional_cu"] = max(0.0, rem_cu)
+            else:
+                am["cu_estimated"] = True
             res_v = float(am.get("reserved_cu") or 0.0)
             if res_v > 0.0:
                 am["cu_diff"] = round(tot_cu - res_v, 4)
@@ -2514,8 +2539,8 @@ def _reserved_cu_in_conn(
     if bal_updated is not None:
         unrec_rows = conn.execute(
             "SELECT attempt_id, meta_json FROM colab_attempts "
-            "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed') AND end_ts IS NOT NULL AND end_ts > ?",
-            (pid, bal_updated),
+            "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') AND end_ts IS NOT NULL AND end_ts > ?",
+            (pid, bal_updated + 1e-3),
         ).fetchall()
         for u_aid, u_mjson in unrec_rows:
             if exclude_attempt_id and str(u_aid) == exclude_attempt_id:
@@ -2637,17 +2662,17 @@ def _reconcile_attempt_cu_in_tx(
         reconciled = round(float(actual_cu), 4)
         provisional_tail = 0.0
         estimated_flag = False
-    elif ledger_cu > 0.0 and ledger_t1 is not None and ledger_t1 >= s1 - 1.0:
+    elif ledger_cu > 0.0 and ledger_t1 is not None and ledger_t1 >= s1 - 1e-3:
         reconciled = round(ledger_cu, 4)
         provisional_tail = 0.0
         estimated_flag = False
     elif ledger_cu > 0.0:
-        # P1-H：部分账本到账仅覆盖至 ledger_t1，保留未覆盖尾部区间估算直到后续余额差分完整结算
+        # P1-H / P2：部分账本到账仅覆盖至 ledger_t1，保留未覆盖尾部区间估算直到后续余额差分完整结算
         uncov_s = max(0.0, s1 - max(s0, ledger_t1 or s0))
         rem_cu = round((uncov_s / 3600.0) * rate_f, 4) if rate_f else 0.0
-        reconciled = round(ledger_cu + rem_cu, 4)
+        reconciled = round(ledger_cu, 4)
         provisional_tail = rem_cu
-        estimated_flag = rem_cu > 0.0
+        estimated_flag = True
     else:
         reconciled = est_cu
         provisional_tail = est_cu
