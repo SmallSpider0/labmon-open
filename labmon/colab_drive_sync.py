@@ -327,6 +327,7 @@ def write_sync_state(
     last_gen: str = "",
     committed_token: Optional[str] = None,
     run_id: Optional[str] = None,
+    attempt_id: Optional[str] = None,
     err_kind: str = "",
     final_ok: Optional[bool] = None,
     final_token: Optional[str] = None,
@@ -352,6 +353,7 @@ def write_sync_state(
         except (OSError, ValueError):
             prev = {}
     eff_run_id = (run_id if run_id is not None else (os.environ.get(INSTANCE_ENV_KEY) or "")).strip()
+    eff_aid = (attempt_id if attempt_id is not None else (os.environ.get("LABMON_ATTEMPT_ID") or "")).strip()
     if ckpt_err_kind is not None:
         eff_ckpt_err = ckpt_err_kind.strip()
     else:
@@ -361,6 +363,7 @@ def write_sync_state(
         "last_gen": last_gen or str(prev.get("last_gen") or ""),
         "committed_token": committed_token if committed_token is not None else str(prev.get("committed_token") or ""),
         "run_id": eff_run_id,
+        **({"attempt_id": eff_aid} if eff_aid else {}),
         "err_kind": err_kind,
         "ckpt_err_kind": eff_ckpt_err,
         "final_ok": bool(final_ok) if final_ok is not None else False,

@@ -128,7 +128,8 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `worker_ctrl` 远程启停 / 限流 worker | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `compute_scope` 项目可用算力范围管控 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
 | `fleet_usage` 纳入组内使用记录 | ✓ | — | — | ✓ | ✓ | — | — | ✓ | ✓ | — | — | — |
-| `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
+| `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED / 硬件自省） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
+| `colab_warm_reuse` Colab 池互信热卡连续复用 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `gpu_idle_tight` 按 CU 速率收紧 GPU 空转告警 | — | — | — | — | — | — | — | — | — | ✓ | ✓ | ✓ |
 <!-- END:HOST_CAPS_MATRIX -->
 

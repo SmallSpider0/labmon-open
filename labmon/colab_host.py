@@ -1136,6 +1136,17 @@ class ColabHostDaemon:
             "LABMON_URL": board_url,
             "LABMON_MANAGED_RELEASE": "1",
         }
+        work_dir = str(payload.get("work_dir") or root_dir).strip()
+        out_dir = str(payload.get("out_dir") or f"{work_dir}/out").strip()
+        ckpt_dir = str(payload.get("ckpt_dir") or f"{work_dir}/checkpoints").strip()
+        if payload.get("pool_id"):
+            env["LABMON_COLAB_POOL"] = str(payload["pool_id"])
+            env["LABMON_HIGH_MEM"] = "1" if payload.get("high_mem") else "0"
+            env["LABMON_WORK_DIR"] = work_dir
+            env["LABMON_OUT_DIR"] = out_dir
+            env["LABMON_CKPT_DIR"] = ckpt_dir
+        if payload.get("lease_id"):
+            env["LABMON_LEASE_ID"] = str(payload["lease_id"])
         if payload.get("attempt_id"):
             env["LABMON_ATTEMPT_ID"] = str(payload["attempt_id"])
 
@@ -1150,6 +1161,27 @@ class ColabHostDaemon:
             "--par", str(max(1, par)),
             "--keep-vm",
         ]
+        if payload.get("pool_id"):
+            argv_remote.extend(["--colab-pool", str(payload["pool_id"])])
+            argv_remote.extend(["--work-dir", work_dir, "--out-dir", out_dir])
+            if payload.get("lease_dir"):
+                argv_remote.extend(["--lease-dir", str(payload["lease_dir"])])
+            if payload.get("require_drive_sync"):
+                argv_remote.append("--require-drive-sync")
+        if payload.get("high_mem"):
+            argv_remote.append("--high-mem")
+        if payload.get("idle_release_s") is not None:
+            argv_remote.extend(["--idle-release-s", str(payload["idle_release_s"])])
+        if payload.get("lease_id"):
+            argv_remote.extend(["--lease-id", str(payload["lease_id"])])
+        if payload.get("attempt_id"):
+            argv_remote.extend(["--attempt-id", str(payload["attempt_id"])])
+        if isinstance(payload.get("lease_gen"), int) and int(payload["lease_gen"]) > 0:
+            argv_remote.extend(["--lease-gen", str(int(payload["lease_gen"]))])
+        if isinstance(payload.get("task_deadline_s"), (int, float)) and float(payload["task_deadline_s"]) > 0.0:
+            argv_remote.extend(["--task-deadline-s", str(float(payload["task_deadline_s"]))])
+        if payload.get("is_cpu_only"):
+            argv_remote.append("--is-cpu-only")
         if iid:
             argv_remote.extend(["--instance-id", iid])
         if payload.get("accel"):
@@ -1158,6 +1190,10 @@ class ColabHostDaemon:
         seed_files: dict[str, str] = {}
         line = str(payload.get("line") or "").strip()
         if line:
+            tm_eff = payload.get("timeout_min")
+            if isinstance(tm_eff, (int, float)) and not isinstance(tm_eff, bool) and float(tm_eff) > 0.0:
+                from .worker import pure as WP
+                line = WP.inject_tail_hint(line, "timeout_min", f"{float(tm_eff):g}")
             seed_files[jobs_file] = line + "\n"
 
         # 安全守卫：绝不让短寿命令牌进入 argv / seed_files / log 等非 env 参数

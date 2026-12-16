@@ -1287,8 +1287,66 @@ def parse_jobs(text):
 
 
 def job_body(cmd):
-    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706）：worker 与队列工具共用。"""
-    return re.split(r"\s#", cmd or "", 1)[0]
+    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706 / #1171）：识别单双引号与反斜杠转义（含转义空白 `\\ #`），绝不误切命令正文。"""
+    s = cmd or ""
+    in_sq = False
+    in_dq = False
+    esc = False
+    ws_esc = False
+    for i, ch in enumerate(s):
+        if esc:
+            ws_esc = (not in_dq) and ch.isspace()
+            esc = False
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            ws_esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            ws_esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            ws_esc = False
+        elif ch == "'":
+            in_sq = True
+            ws_esc = False
+        elif ch == '"':
+            in_dq = True
+            ws_esc = False
+        elif ch == "#" and i > 0 and s[i - 1].isspace() and not ws_esc:
+            return s[:i - 1]
+        else:
+            ws_esc = False
+    return s
+
+
+def inject_tail_hint(line, key, val):
+    """安全向清单行（`name|cmd` 或裸 `cmd`）的行尾注释追加提示（唯一实现，#1171）：
+    仅通过 job_body()/job_hints() 识别真实行尾注释；已有合法同名提示则原样返回，已有非法/零值同名提示则就地替换。"""
+    s = (line or "").strip()
+    if not s or not key or val is None:
+        return s
+    head, sep, cmd = s.partition("|")
+    target = cmd if sep else head
+    h = job_hints(target)
+    if h.get(key) is not None:
+        return s
+    body = job_body(target)
+    tail = target[len(body):]
+    pat = r"(?<![\w-])%s=[^\s,;]+" % re.escape(str(key))
+    if tail and re.search(pat, tail):
+        new_cmd = body + re.sub(pat, "%s=%s" % (key, val), tail)
+    elif tail:
+        new_cmd = "%s %s=%s" % (target.rstrip(), key, val)
+    else:
+        new_cmd = "%s # %s=%s" % (target.rstrip(), key, val)
+    return "%s|%s" % (head, new_cmd) if sep else new_cmd
 
 
 def effective_excl(ngpu, excl=None, share_gpu=False):
@@ -1581,14 +1639,29 @@ def job_hints(cmd):
     io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
     tail = s[len(job_body(s)):]
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
+    gpu_m = re.search(r"(?<![\w-])gpu=([\w.+-]+)(?=$|[\s,;])", tail)
+    hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)(?=$|[\s,;])", tail, re.I)
+    tm_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
+    cu_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     vram = float(v.group(1)) if v else 0.0
-    ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
+    gpu_v = gpu_m.group(1) if gpu_m else None
+    gpu_is_cpu = bool(gpu_v and gpu_v.lower() in ("cpu", "none"))
+    if g:
+        ngpu = int(float(g.group(1)))
+        gpu_bad = (ngpu >= 1 and gpu_is_cpu) or (ngpu == 0 and bool(gpu_v) and not gpu_is_cpu)
+    else:
+        ngpu = 0 if (gpu_is_cpu or (v and vram == 0.0)) else 1
+        gpu_bad = False
     raw_excl = x.group(1) if x else None
     share_gpu = raw_excl == "none"
+    hm_val = (hm_m.group(1).lower() in ("1", "true", "yes")) if hm_m else None
     return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
             "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
             "share_gpu": share_gpu, "est_min": float(e.group(1)) if e else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
+            "gpu": gpu_v, "high_mem": hm_val,
+            **({"gpu_conflict": True} if gpu_bad else {}),
+            "timeout_min": tm_val, "max_cu": cu_val,
             "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
             "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],
             "deps_any": [a for v in re.findall(r"(?<![\w-])afterany=(\S+)", tail) for a in v.split(",") if a],
@@ -2609,7 +2682,21 @@ def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_pro
 
 
 # ---------- 统一任务只读环境变量（#690 E1 / #721，唯一实现，Python 3.8 纯函数） ----------
-TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED")
+TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB")
+COLAB_TASK_ENV_KEYS = ("LABMON_COLAB_POOL", "LABMON_HIGH_MEM", "LABMON_WORK_DIR", "LABMON_OUT_DIR", "LABMON_CKPT_DIR")
+
+
+def _fmt_gib(val):
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(v) or v <= 0.0:
+        return ""
+    r = round(v, 2)
+    return str(int(r)) if r == int(r) else ("%g" % r)
 
 
 def _abs_task_path(path):
@@ -2628,22 +2715,58 @@ def _abs_task_path(path):
     return os.path.abspath(os.path.expanduser(s))
 
 
-def task_env(proj_root, shared_root=None):
-    """构造任务子进程只读环境变量（#690 E1 / #721，唯一实现，worker 与 labmon_ephemeral 共用）：
-    - LABMON_PROJ：当前任务所属项目在本机上的项目工作目录绝对路径；
-    - LABMON_SHARED：当前主机可访问的共享盘根路径（共享盘主机为共享盘根；独立本机盘主机为空字符串 ""；
-      Colab 挂 --drive-root 时为挂载的 Drive 根绝对路径，否则为 ""）。绝不虚构不存在的共享路径。"""
-    return {
+def task_env(proj_root, shared_root=None, *, gpu_type=None, vram_gib=None, ram_gib=None, colab=None):
+    """构造任务子进程只读环境变量（#690 E1 / #721 / #1171，唯一实现）：
+    - LABMON_PROJ / LABMON_SHARED：项目工作目录与共享盘根路径；
+    - LABMON_GPU_TYPE / LABMON_VRAM_GIB / LABMON_RAM_GIB：实际分配 GPU 型号（纯 CPU 留空）、最小单卡显存 GiB（未知留空不伪造 0）、任务可用内存 GiB；
+    - colab 字典非空时额外注入 LABMON_COLAB_POOL / LABMON_HIGH_MEM / LABMON_WORK_DIR / LABMON_OUT_DIR / LABMON_CKPT_DIR。"""
+    out = {
         "LABMON_PROJ": _abs_task_path(proj_root),
         "LABMON_SHARED": _abs_task_path(shared_root),
+        "LABMON_GPU_TYPE": str(gpu_type).strip() if isinstance(gpu_type, str) and gpu_type.strip() else "",
+        "LABMON_VRAM_GIB": _fmt_gib(vram_gib),
+        "LABMON_RAM_GIB": _fmt_gib(ram_gib),
     }
+    if isinstance(colab, dict) and colab:
+        if colab.get("pool") is not None:
+            out["LABMON_COLAB_POOL"] = str(colab["pool"]).strip()
+        if colab.get("high_mem") is not None:
+            hm = colab["high_mem"]
+            out["LABMON_HIGH_MEM"] = "1" if (hm is True or str(hm).strip().lower() in ("1", "true", "yes")) else "0"
+        for ck, ek in (("work_dir", "LABMON_WORK_DIR"), ("out_dir", "LABMON_OUT_DIR"), ("ckpt_dir", "LABMON_CKPT_DIR")):
+            if colab.get(ck) is not None:
+                out[ek] = _abs_task_path(colab[ck])
+    return out
 
 
-def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False):
-    """向任务子进程环境字典原地写入只读变量 LABMON_PROJ 与 LABMON_SHARED（唯一实现，#721）。
+def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False,
+                   gpu_type=None, vram_gib=None, ram_gib=None, colab=None):
+    """向任务子进程环境字典原地写入只读环境变量（唯一实现，#721 / #1171）。
     - case_insensitive=True（Windows）时先清除大小写变体再写规范大写键，避免双键冲突；
-    - 无共享盘时显式设为 ""，既覆盖外层残留脏值又兼容 bash `set -u` 下 `[ -n "$LABMON_SHARED" ]`。"""
-    vals = task_env(proj_root, shared_root)
+    - 无共享盘/纯 CPU/显存未知时显式设为 ""，既覆盖外层残留脏值又兼容 bash `set -u`；
+    - 未显式传 colab 但外层 env 已含 LABMON_COLAB_POOL 时，自动规整保留 5 个 Colab 池扩展变量。"""
+    eff_colab = colab
+    if eff_colab is None and isinstance(env, dict):
+        pool_v = ""
+        for k, v in env.items():
+            if isinstance(k, str) and (k.lower() if case_insensitive else k) == ("labmon_colab_pool" if case_insensitive else "LABMON_COLAB_POOL"):
+                pool_v = str(v or "").strip()
+                break
+        if pool_v:
+            def _pick(name):
+                want = name.lower() if case_insensitive else name
+                for ek, ev in env.items():
+                    if isinstance(ek, str) and (ek.lower() if case_insensitive else ek) == want:
+                        return ev
+                return ""
+            eff_colab = {
+                "pool": pool_v,
+                "high_mem": _pick("LABMON_HIGH_MEM"),
+                "work_dir": _pick("LABMON_WORK_DIR"),
+                "out_dir": _pick("LABMON_OUT_DIR"),
+                "ckpt_dir": _pick("LABMON_CKPT_DIR"),
+            }
+    vals = task_env(proj_root, shared_root, gpu_type=gpu_type, vram_gib=vram_gib, ram_gib=ram_gib, colab=eff_colab)
     if case_insensitive:
         want = {k.lower() for k in vals}
         for existing in list(env.keys()):

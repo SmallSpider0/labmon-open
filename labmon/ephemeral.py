@@ -1369,13 +1369,19 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             done_map[(str(j["id"]), DB.row_attempt_id(j) or round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
         else:
             other_jobs.append(j)
+    is_pool_rec = bool(rec.get("colab_pool"))
+    prev_logs_by_aid: dict[str, tuple[str | None, str | None]] = {}
     prev_logs_by_id: dict[str, tuple[str | None, str | None]] = {}
     for pj in list(rec.get("jobs") or []) + list(jobs or []):
         if isinstance(pj, dict) and pj.get("id"):
             lt = pj.get("log_tail") if isinstance(pj.get("log_tail"), str) and pj["log_tail"] else None
             ll = pj.get("last_line") if isinstance(pj.get("last_line"), str) and pj["last_line"] else None
             if lt or ll:
-                prev_logs_by_id[str(pj["id"])] = (lt, ll)
+                paid = DB.row_attempt_id(pj)
+                if paid:
+                    prev_logs_by_aid[paid] = (lt, ll)
+                elif not is_pool_rec:
+                    prev_logs_by_id[str(pj["id"])] = (lt, ll)
     for row in usage:
         if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
             continue
@@ -1402,7 +1408,8 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 rc_val = 0 if is_ok else 1
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
         new_st = "unknown" if is_unk else "done" if is_ok else "failed"
-        dkey: tuple[str, int | str] = (rname, DB.row_attempt_id(row) or round(s0))
+        r_aid = DB.row_attempt_id(row)
+        dkey: tuple[str, int | str] = (rname, r_aid or round(s0))
         prev = done_map.get(dkey)
         if prev is not None:
             prev_st = prev.get("status")
@@ -1410,7 +1417,12 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 continue
             if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
                 continue
-        prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
+        if r_aid:
+            prev_lt, prev_ll = prev_logs_by_aid.get(r_aid, (None, None))
+        elif is_pool_rec:
+            prev_lt, prev_ll = (None, None)
+        else:
+            prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
         row_tail = row.get("tail")
         row_lt = ("\n".join(str(x) for x in row_tail if x is not None) if isinstance(row_tail, list) and row_tail else None) or (
             str(row["log_tail"]) if isinstance(row.get("log_tail"), str) and row["log_tail"] else None
@@ -1448,7 +1460,7 @@ def _norm_drive_sync(raw: object) -> dict | None:
     st = raw.get("stage")
     if isinstance(st, str) and st.strip().lower() in DRIVE_SYNC_STAGES:
         out["stage"] = st.strip().lower()
-    for k, lim in (("observed_token", 128), ("committed_token", 128), ("final_token", 128), ("final_gen", 96), ("token", 128), ("last_gen", 96), ("run_id", 96)):
+    for k, lim in (("observed_token", 128), ("committed_token", 128), ("final_token", 128), ("final_gen", 96), ("token", 128), ("last_gen", 96), ("run_id", 96), ("attempt_id", 96)):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:lim]
@@ -1649,6 +1661,36 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
         }], t)
 
 
+def _norm_pool_lease_meta(raw: object) -> dict | None:
+    """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
+    if not isinstance(raw, dict):
+        return None
+    ws = str(raw.get("warm_state") or "").strip()
+    if ws not in ("warm_idle", "starting", "busy", "start_failed", "start_uncertain", "resetting", "reset_blocked", "releasing"):
+        return None
+    out: dict = {"warm_state": ws}
+    for k in ("pool_id", "instance_id", "lease_id", "attempt_id", "project", "stage", "reset_error", "work_dir", "jobs_name"):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:256]
+    for ik in ("lease_gen", "prev_gen"):
+        iv = raw.get(ik)
+        if isinstance(iv, int) and not isinstance(iv, bool):
+            out[ik] = max(0, int(iv))
+    for bk in ("keepalive_idle", "start_safe", "drained", "autonomous_timeout"):
+        bv = raw.get(bk)
+        if isinstance(bv, bool):
+            out[bk] = bv
+    dl = raw.get("deadlines")
+    if isinstance(dl, dict):
+        out["deadlines"] = {
+            dk: round(float(dl[dk]), 1)
+            for dk in ("idle_rem_s", "task_rem_s", "release_rem_s")
+            if isinstance(dl.get(dk), (int, float)) and not isinstance(dl.get(dk), bool)
+        }
+    return out
+
+
 def sync_agent_state(
     hid: str,
     *,
@@ -1658,6 +1700,7 @@ def sync_agent_state(
     client_clock: int | None = None,
     instance_id: str | None = None,
     defer_drop: bool = False,
+    defer_pool_sync: bool = False,
     t: float | None = None,
 ) -> dict | None:
     """将 /api/agent/sync 收到的统一 worker 状态与临时实例生命周期元数据同步至 ephemeral/<hid>.json（#690 C4 / #739）。
@@ -1794,6 +1837,7 @@ def sync_agent_state(
             "storage": storage,
             "artifact_dir": artifact_dir,
             "drive_sync": _norm_drive_sync(meta.get("drive_sync")) if "drive_sync" in meta else rec.get("drive_sync"),
+            "pool_lease": _norm_pool_lease_meta(meta.get("pool_lease")) if "pool_lease" in meta else rec.get("pool_lease"),
             "data_root": data_root,
             "worker_home": worker_home,
             "local_dir": local_dir,
@@ -1818,12 +1862,16 @@ def sync_agent_state(
             "wake": timing.wake,
             "drop_usage_keys": drop_usage_keys,
         }
-    if pool_sync_rec is not None:
-        from . import colabpool as CLP
-        CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
-    if stop_confirm is not None:
-        from . import colabpool as CLP
-        CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
+        if defer_pool_sync:
+            res["_pool_sync_rec"] = pool_sync_rec
+            res["_stop_confirm"] = stop_confirm
+    if not defer_pool_sync:
+        if pool_sync_rec is not None:
+            from . import colabpool as CLP
+            CLP.on_ephemeral_agent_synced(pool_sync_rec, t=t)
+        if stop_confirm is not None:
+            from . import colabpool as CLP
+            CLP.confirm_instance_stopped(stop_confirm[0], stop_confirm[1], t=stop_confirm[2])
     return res
 
 
@@ -1834,8 +1882,11 @@ def sync_pool_attempt_binding(
     job_id: int | None,
     attempt_id: str | None,
     materialized_job: str | None = None,
+    project: str | None = None,
+    lease_id: str | None = None,
+    clear_stale_jobs: bool = True,
 ) -> bool:
-    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id 与 attempt_id 同步回填到 ephemeral/<hid>.json（P2-N03）。"""
+    """阶段 B / 热卡跨租约切换回填 pool_job_id、attempt_id、lease_id 与 project 至 ephemeral/<hid>.json，并隔离旧租约历史防串账（P0-A / P1-D）。"""
     if not hid or not HOST_ID_RE.fullmatch(hid):
         return False
     with _locked():
@@ -1845,14 +1896,24 @@ def sync_pool_attempt_binding(
         if instance_id and rec.get("instance_id") != instance_id:
             return False
         changed = False
+        prev_aid = rec.get("attempt_id")
+        if project and rec.get("project") != project:
+            rec["project"] = str(project)
+            changed = True
         if job_id is not None and rec.get("pool_job_id") != job_id:
             rec["pool_job_id"] = int(job_id)
             changed = True
-        if attempt_id and rec.get("attempt_id") != attempt_id:
-            rec["attempt_id"] = str(attempt_id)
+        if attempt_id is not None and rec.get("attempt_id") != attempt_id:
+            rec["attempt_id"] = str(attempt_id) if attempt_id else None
             changed = True
-        if materialized_job and rec.get("materialized_job") != materialized_job:
-            rec["materialized_job"] = str(materialized_job)
+            if clear_stale_jobs and attempt_id and prev_aid != attempt_id:
+                old_jobs = list(rec.get("jobs") or [])
+                rec["jobs"] = [j for j in old_jobs if isinstance(j, dict) and DB.row_attempt_id(j) == attempt_id]
+        if lease_id is not None and rec.get("lease_id") != lease_id:
+            rec["lease_id"] = str(lease_id) if lease_id else None
+            changed = True
+        if materialized_job is not None and rec.get("materialized_job") != materialized_job:
+            rec["materialized_job"] = str(materialized_job) if materialized_job else None
             changed = True
         if changed:
             save_json(_file(hid), rec)

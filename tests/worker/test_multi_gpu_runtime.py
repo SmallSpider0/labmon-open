@@ -1536,7 +1536,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
     def test_unified_arm_kill_contract_across_begin_stop_void_and_orphan(self):
         """PR #900 R5 P1（4850451684）：begin_kill（kill/orphan）、stop_job（stop）与 void_job（void）全部经唯一 _arm_kill 登记一致契约。"""
         now = self.hosts.now()
-        expected_keys = {"kind", "requeue", "by", "t_term", "t_kill", "pid", "pstart"}
+        expected_keys = {"kind", "requeue", "by", "t_term", "mono_term", "t_kill", "pid", "pstart"}
         j_kill = {"key": "k1", "kind": "queue", "project": "pa", "name": "j_kill", "pid": 9101, "stop": "term"}
         j_orph = {"key": "k2", "kind": "queue", "project": "pa", "name": "j_orph", "pid": 9102, "stop": "term"}
         j_stop = {"key": "k3", "kind": "queue", "project": "pa", "name": "j_stop", "pid": 9103, "stop": "term"}

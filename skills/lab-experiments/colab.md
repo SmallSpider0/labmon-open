@@ -34,22 +34,13 @@
 4. **拉料、启动统一 worker、会话/连接保活与盯**：
    ```bash
    # 1) 本机触发 VM 拉取共用资产/代码并按 manifest 恢复最新完整断点（按需懒下发 /tmp/labmon/drive_sync.py）
-   labmon colab drive pull -s session-1 \
-     --pool-root labmon_pool --user alice \
-     --src labmon_pool/users/alice/projects/demo-paper \
-     --dst /content/work \
-     --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints \
-     --ckpt-dir /content/work/checkpoints --extract
-
-   # 2) 启动统一 worker（开启 --ckpt-dir 时采用 --keep-vm 待命交棒，避免尚未完成 push-out 即自动销毁 VM；
-   #    仅当由供给侧自动化或本机收尾在 --sync-wait 窗口内执行 `push-out --run-id <instance_id>` 确认交付后，才适合搭配 --unassign）
-   labmon colab launch -s session-1 --cwd /content/work worker \
-     --project demo-paper --host-id colab-l4-01 \
-     --root /content/work --jobs /content/work/jobs.txt \
-     --ckpt-dir /content/work/checkpoints \
-     --artifact-dir gdrive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 \
-     --keep-vm --handover-grace 600
-
+   labmon colab drive pull -s session-1 --pool-root labmon_pool --user alice \
+     --src labmon_pool/users/alice/projects/demo-paper --dst /content/work \
+     --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints --ckpt-dir /content/work/checkpoints --extract
+   # 2) 启动统一 worker（开启 --ckpt-dir 时用 --keep-vm 待命交棒，待 push-out 确认后再释放；自动化确认交付场景可用 --unassign）
+   labmon colab launch -s session-1 --cwd /content/work worker --project demo-paper --host-id colab-l4-01 \
+     --root /content/work --jobs /content/work/jobs.txt --ckpt-dir /content/work/checkpoints \
+     --artifact-dir gdrive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 --keep-vm --handover-grace 600
    # 3) 独立放后台两条（不嵌套）：会话/连接保活 + wait
    labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project demo-paper --host-id colab-l4-01
    labmon wait --project demo-paper --job exp1_s0
@@ -58,18 +49,11 @@
    - **断点推送与产物收尾（4-Pass Seqlock + 16 MiB 308 续传）**：
      ```bash
      # 推送断点（遇 *.tmp 或奇代次 .seq 自动等稳定偶数代次；中途崩溃旧代仍可读，同代幂等）
-     labmon colab drive push-ckpt -s session-1 \
-       --pool-root labmon_pool --user alice \
-       --ckpt-dir /content/work/checkpoints \
-       --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints
-
-     # 任务结束回传最终产物与日志（传 --run-id 绑定本次实例标识；先传载荷并校验 MD5 后提交最终清单，清单失败或空产物不会误报成功）
-     labmon colab drive push-out -s session-1 \
-       --pool-root labmon_pool --user alice \
-       --run-id <launch 打出的 instance_id> \
-       --base-dir /content/work --ckpt-dir /content/work/checkpoints \
-       --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
-     # 确认最终产物同步完成后立刻止损释卡
+     labmon colab drive push-ckpt -s session-1 --pool-root labmon_pool --user alice \
+       --ckpt-dir /content/work/checkpoints --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints
+     # 任务结束回传最终产物与日志（--run-id 绑定本次实例；传载荷核 MD5 后提交最终清单），确认交付后立刻止损释卡
+     labmon colab drive push-out -s session-1 --pool-root labmon_pool --user alice --run-id <instance_id> \
+       --base-dir /content/work --ckpt-dir /content/work/checkpoints --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
      labmon colab stop -s session-1 --host-id colab-l4-01 --instance-id <instance_id>
      ```
    - **Colab worker 独有开关**：状态与队列锁留容器 `/tmp/labmon/<host-id>`（绝不放 Drive FUSE）；高抢卡成本加 `--fail-grace 900`（失败留盘 15 分钟原地修 bug 并 `queue retry`）；跑完还要加任务或手工执行 `push-out` 收尾时加 `--keep-vm`（可选 `--handover-grace 600`）待命交棒；传 `--ckpt-dir`（或设置 `LABMON_CKPT_DIR`）时，自动释卡严格要求**当前 `.sync_token` 已提交确认 + 本次运行 `run_id` 的最终产物清单 `final_ok=True` + 无同步错误**（等待上限 `--sync-wait`，默认 60s），未完成交付或同步失败绝不盲目释卡。
@@ -117,6 +101,11 @@
     - 池主在本机安装 `labmon colab host`（`labmon colab host token --pool colab:<账号> --save` 后 `labmon colab host install --pool colab:<账号> [--drive-remote gdrive --pool-root labmon_pool]`；macOS 自动用 `launchd` + `caffeinate -s`，Linux 用 `systemd --user`），Google OAuth 凭据全程不离池主本机。
     - 守护在线后，池内有排队任务、无规格匹配热卡且未满并发上限时会自动按多档位顺延抢卡、下发统一 worker 并自动同步 CU 余额与 Drive 摘要、执行低频 kernel 保活与两阶段停卡确权，巡检发现失联空卡自动止损，但**绝不触碰外部未纳管的个人手工会话**。
     - 本账号已有手工 `colab launch` 热卡时，池主与任意授权成员可通过 `POST /api/colab/pools/colab:<账号>/adopt` 将其一键收编为池热卡，立即接管排队任务并取消原抢卡意图。
+  - **互信热卡连续复用、Colab 池环境变量与超时/CU 预算保护（#1171）**：
+    - **任意多位互信成员接力复用**：解除「至多 2 人」硬上限，单张热卡跑完一单后必须经 `pool_lease_reset`（进程组彻底退出 → 若启用 Drive 同步则确认断点/产物同步收敛 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查，纯 CPU 任务跳过 → 核对清理独立租约目录）并经四元组确认后才回到 `warm_idle`；每次预约与派发前均动态核验池成员授权、项目与冻结状态，并在切换项目时刷新 `allowed_projects`；若同步失败会阻断复用、保留本地目录并发告警，若显存未归零或清理异常则转入两阶段释卡；空闲超过 `idle_release_s` 且无兼容任务自动排空释卡（Agent 离线或超时确需止损强停时会记录异常释放证据并告警）。
+    - **Colab 池扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB`（不会被项目 `.env` 覆盖）外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR`。
+    - **运行超时保护（`timeout_min=`）与 CU 预算保护（`max_cu=`）**：行尾 `#` 注释支持 `gpu=`、`high_mem=`、`timeout_min=`、`max_cu=`（识别引号与转义空白，不误解析命令正文；Colab 池单卡上限不支持 `gpus>1`）。`timeout_min=` 由 worker 用单调时钟跟踪并在发信号前先持久化超时意图；`max_cu=` 在抢卡/绑定前做并发 CU 余额预留（含在途抢卡与未对账暂估占用），运行期结合实例实测/同规格观测速率提前触发保卡止损并做最终对账（明确为**预算保护**机制，依赖可用速率或账本采样，非绝对零超支）。
+    - **保卡停单 / 停止并释卡双语义与在线尾日志**：`labmon queue kill colab:<owner> <job>` 默认「仅停此单（保卡续跑）」（热卡重置确认回 `warm_idle` 接下一兼容单；Agent 离线回 409 不会静默销毁实例），显式加 `--release` 才「停止并释卡」（先等排空确认再执行两阶段停卡，异常强停会记录告警），返回 4 态反馈（停止已受理 / 进程已退 / 收尾完成 / 释卡已确认）；`labmon queue log colab:<owner> <jobs> <job> [--attempt-id <ID>]`（`GET /api/queue/log`，限 64 KiB / 1000 行）优先按实际物化路径（含嵌套清单）向在线实例实时拉取尾日志，仅传输离线时回落 SQLite 留存尾日志或返回离线提示，目录围栏/权限拒绝直接返回 403（看板不做长期日志归档）。
 
 ## 附录 A：本机定时自动刷新 CU 摘要（须经用户同意）
 

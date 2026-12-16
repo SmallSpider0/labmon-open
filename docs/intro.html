@@ -488,14 +488,14 @@ html { scroll-behavior: smooth; }
   <div class="prose">
     <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
     <ul>
-      <li><b>不用在网页「接入主机」里添加，支持先排队</b>：Colab 默认为你自己的 1 人池，尚未开实例时就能先排队；也可由池主邀请多位互信成员共用同一个 Colab 池。</li>
-      <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，看板绝不保存你的 Google 登录凭据，也不会替你抢卡。</li>
-      <li><b>同步余额、断点与防空烧</b>：在终端运行 <code>labmon colab sync</code> 同步 CU 余额与 Drive 空间，断点与产物走本机 <code>labmon colab drive</code>（长期授权不离开本机）；空转太久或快满 24 小时前看板自动提醒，启用断点同步时确认最终产物落盘后再释放实例。</li>
+      <li><b>不用在网页「接入主机」里添加，支持先排队与热卡接力</b>：Colab 默认为你自己的 1 人池，尚未开实例时就能先排队；池主可邀请任意多位互信成员共用池，单张热卡跑完一单经清理与显存归零核查后原地接力下一兼容任务。</li>
+      <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，Google OAuth 凭据永不离开池主本机（供给侧守护 <code>labmon colab host</code> 仅在池主本机按需自动抢卡与停卡）。</li>
+      <li><b>同步余额、运行超时与 CU 预算保护、保卡停单与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；任务支持 <code>timeout_min=</code> 运行超时保护与 <code>max_cu=</code> CU 预算保护；<code>queue kill</code> 默认仅停此单保卡续跑、加 <code>--release</code> 才停止并释卡，正常释卡先等排空与同步确认，同步异常会保留本地目录并发告警，实例失联或超宽限时按异常释卡止损并记录证据。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步先在个人或互信共享 Colab 池排队或按需启动云端 GPU；第 2 步训练脱离 notebook 运行并上报状态与进度，断点与产物同步到 Google Drive；第 3 步看板总览与我的 Colab 实时监控、24h 预警与按人估算 CU；第 4 步确认断点与最终产物落盘后再释放实例防空烧 CU">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步先在个人或互信共享 Colab 池排队，由池主本机 colab host 按需抢卡或手工拉起；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板实时监控、支持保卡停单或释放、按本次执行拉取在线尾日志与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -503,19 +503,19 @@ html { scroll-behavior: smooth; }
         <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
         <circle cx="38" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="34" y="48">1</text>
-        <text class="t" x="56" y="48">排队或按需拉起</text>
+        <text class="t" x="56" y="48">排队与本机抢卡</text>
         <text class="s" x="28" y="74">支持 0 实例先排队</text>
-        <text class="s" x="28" y="96">可邀多位互信成员共享</text>
-        <text class="m" x="28" y="122">labmon colab launch</text>
+        <text class="s" x="28" y="96">多位互信成员共用池</text>
+        <text class="m" x="28" y="122">colab host / launch</text>
 
         <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
 
         <rect class="node-o" x="232" y="20" width="188" height="122" rx="8"/>
         <circle cx="256" cy="44" r="11" fill="var(--oth)"/>
         <text class="t-on" x="252" y="48">2</text>
-        <text class="t" x="274" y="48">云端 GPU 跑实验</text>
+        <text class="t" x="274" y="48">独立租约跑实验</text>
         <text class="s" x="246" y="74">按池主 CU 计费并拆账</text>
-        <text class="s" x="246" y="96">自动保活并上报进度</text>
+        <text class="s" x="246" y="96">运行超时 / CU 预算保护</text>
         <text class="s" x="246" y="118">断点与产物同步 Drive</text>
 
         <path class="edge-r" d="M420,81 H448" marker-end="url(#acr)"/>
@@ -523,22 +523,22 @@ html { scroll-behavior: smooth; }
         <rect class="node-r" x="452" y="20" width="194" height="122" rx="8"/>
         <circle cx="476" cy="44" r="11" class="f-run"/>
         <text class="t-on" x="472" y="48">3</text>
-        <text class="t" x="494" y="48">看板实时监控</text>
-        <text class="s" x="466" y="74">总览与「我的 Colab」可见</text>
-        <text class="s" x="466" y="96">22h / 空转 / 余额预警</text>
-        <text class="s" x="466" y="118">支持网页一键停止实例</text>
+        <text class="t" x="494" y="48">看板监控与停单</text>
+        <text class="s" x="466" y="74">实时尾日志与 22h 预警</text>
+        <text class="s" x="466" y="96">默认保卡停单续跑下一单</text>
+        <text class="s" x="466" y="118">加 --release 停止并释卡</text>
 
         <path class="edge" d="M646,81 H674" marker-end="url(#ac1)"/>
 
         <rect class="node" x="678" y="20" width="168" height="122" rx="8"/>
         <circle cx="702" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="698" y="48">4</text>
-        <text class="t" x="720" y="48">确认同步再释放</text>
-        <text class="s" x="692" y="74">产物与断点确认落盘</text>
-        <text class="s" x="692" y="96">避免实例空转烧 CU</text>
+        <text class="t" x="720" y="48">热卡复用或释卡</text>
+        <text class="s" x="692" y="74">清显存与目录原地复用</text>
+        <text class="s" x="692" y="96">空闲超时先排空再停卡</text>
         <text class="s" x="692" y="118">不占组内公平份额</text>
 
-        <text class="s" x="14" y="168">隐私与边界：看板不托管 Google 凭据；Colab 池实例、CU 余额与 Drive 摘要仅池成员可见，非成员一律隔离。</text>
+        <text class="s" x="14" y="168">隐私与边界：Google 凭据永不离池主本机；Colab 池实例、CU 余额与 Drive 摘要仅池成员可见，非成员一律隔离。</text>
       </svg>
     </div>
     <figcaption>Colab 与实验室集群、个人电脑共用同一套实验清单语法，且支持把 Colab 任务作为其他主机的前置依赖（<code>after=</code>）。</figcaption>

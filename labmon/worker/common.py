@@ -744,6 +744,19 @@ def parse_boottime(text):
     return sec + (int(um.group(1)) / 1e6 if um else 0.0)
 
 
+def boot_id():
+    """当前系统启动周期唯一标识（Linux 读 `/proc/sys/kernel/random/boot_id`，否则回退 PID 1 启动时刻，#1171）。"""
+    try:
+        with open(os.path.join(PROC, "sys/kernel/random/boot_id"), encoding="utf-8") as f:
+            bid = f.read().strip()
+            if bid:
+                return bid
+    except OSError:
+        pass
+    st1 = started_at(1)
+    return ("b:%d" % int(st1)) if st1 else None
+
+
 def pstart(pid):
     """进程启动时刻（Linux 为时钟滴答，Windows/macOS 无 /proc 回退为整型 epoch 秒）：认 PID 有没有被复用；读不到为 None。"""
     try:

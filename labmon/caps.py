@@ -69,9 +69,12 @@ AGENT_OPS: frozenset[str] = frozenset({
 
 SSH_OPS: frozenset[str] = AGENT_OPS | frozenset({"ssh_direct"})
 
-# 推模式临时实例当前仅支持远程停止实例；临时 Agent 模式运行统一 worker，支持全部 AGENT_OPS 与远程停止实例（#690 C4 / #739）
+# 推模式临时实例当前仅支持远程停止实例；临时 Agent 模式运行统一 worker，支持全部 AGENT_OPS 与远程停止实例（#690 C4 / #739）；
+# Colab 池互信热卡复用专用白名单 op（仅对 colab_pool 能力档案开放，绝不扩大常驻机权限，#1171）
 PUSH_OPS: frozenset[str] = frozenset({"stop"})
 EPHEMERAL_AGENT_OPS: frozenset[str] = AGENT_OPS | PUSH_OPS
+COLAB_POOL_OPS: frozenset[str] = frozenset({"pool_lease_start", "pool_lease_reset"})
+COLAB_POOL_AGENT_OPS: frozenset[str] = EPHEMERAL_AGENT_OPS | COLAB_POOL_OPS
 
 
 class _HostId(TypedDict):
@@ -339,7 +342,7 @@ def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dic
         return HostCaps(
             source="ephemeral",
             link="agent" if is_eph_agent else "push",
-            ops=EPHEMERAL_AGENT_OPS if is_eph_agent else PUSH_OPS,
+            ops=COLAB_POOL_AGENT_OPS if (is_eph_agent and is_virtual_cp) else (EPHEMERAL_AGENT_OPS if is_eph_agent else PUSH_OPS),
             runner="worker" if is_eph_agent else "external",
             home=("ephemeral", hid),
             disk_scan="none",
@@ -1073,12 +1076,21 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         _check_fleet_usage,
     ),
     "task_env": FeatureSpec(
-        "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED）",
-        "统一 worker 执行端为任务注入只读项目目录与共享盘根路径环境变量（推模式 Notebook track / attach 不拉起子进程）",
+        "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED / 硬件自省）",
+        "统一 worker 执行端为任务注入只读项目/共享路径及硬件自省变量（LABMON_GPU_TYPE / LABMON_VRAM_GIB / LABMON_RAM_GIB；推模式 Notebook track / attach 不拉起子进程）",
         lambda c, _rt: (
             (True, "")
             if c.runner == "worker"
-            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED；需统一队列与环境变量请改用 `labmon colab launch worker`")
+            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon colab launch worker`")
+        ),
+    ),
+    "colab_warm_reuse": FeatureSpec(
+        "Colab 池互信热卡连续复用",
+        "仅对 Colab 池托管临时 Agent 实例开放 pool_lease_start / pool_lease_reset，支持单卡连跑池内多成员任务并做显存/目录/断点重置",
+        lambda c, _rt: (
+            (True, "")
+            if (c.tenancy == "colab_pool" and c.link == "agent" and COLAB_POOL_OPS.issubset(c.ops))
+            else (False, "仅 Colab 池托管临时 Agent 实例支持互信热卡连续复用（pool_lease_start / pool_lease_reset）")
         ),
     ),
     "gpu_idle_tight": FeatureSpec(
