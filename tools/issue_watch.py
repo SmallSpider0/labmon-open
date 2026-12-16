@@ -8,7 +8,7 @@
     python3 -I tools/issue_watch.py triage add/list/find # 读写本地私有分诊台账（$LABMON_STATE/issue_watch/triage.jsonl）
 
 - 每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
-- 新 Issue 每条一行：号、标签、标题、作者、链接；打印前先记为已见，下次不再报。没见过但已经关了的直接记为已见、不报
+- 新 Issue 每条一行：号、标签、标题、作者、链接；待报的新 Issue 与待处理报告在成功打印并刷新 stdout 后再记为已见，避免中途被接管或断管漏报。没见过但已经关了的直接记为已见、不报
   （停久了重挂不刷屏，#658）；未见但已处置（`status` 非空）的问题报告同样静默记为已见、不报，仅报仍待处理的（#708；兼容旧服务端未返回 `status` 时按待处理兜底）。
 - 已见列表在状态根目录（labmon.state.state_root：$LABMON_STATE，缺省 ~/.local/state/labmon）的 issue_watch/<owner>--<name>.json，
   读写经 labmon.state；没有或写坏了当作首次运行：把现有 Issue 全记为已见、不报，接着等
@@ -30,11 +30,13 @@
   拿锁后原地写入 `{pid, started_at, state}` 并全程持锁至退出（不替换/删除锁文件以规避 inode 竞态）。
   若已有活跃监听持锁，默认往 stderr 提示持锁 PID 及 `--replace` 并以退出码 4（LOCK_RC）退出，绝不静默双开；
   传 `--replace` 或经 `ps` 确认持锁进程为 `ppid == 1` 的孤儿 `issue_watch.py wait` 时，才发送 SIGTERM 并在最多 3 秒内等待接管，
-  对非匹配或无法确认的 PID 一律拒绝发信号。
+  对非匹配或无法确认的 PID 一律拒绝发信号。wait 期间托管 SIGTERM 优雅退锁：待报的新 Issue/报告未打印刷新前绝不提前写入 seen，
+  中途被接管时立即中断阻塞检查并释放锁（退出码 TERM_RC），由接管者下一轮完整交付；若已开始打印则完成刷新与落盘后立即退锁。
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -57,6 +59,7 @@ GH_TIMEOUT = 60
 LABMON_AUTH_RC = 4   # labmon report --list 认证失败的退出码（__main__.cmd_report）
 AUTH_RC = 3          # 本脚本因报告令牌被拒而退出的退出码
 LOCK_RC = 4          # 已有活跃 wait 实例持锁或接管失败时的退出码
+TERM_RC = 128 + int(getattr(signal, "SIGTERM", 15))  # 收到 SIGTERM 优雅让锁退出的退出码
 TAKEOVER_WAIT_S = 3.0
 TAKEOVER_POLL_S = 0.1
 TOKEN_FIX = ("重建报告令牌（docs/api.md「问题报告」）：在看板那台以服务账号跑 "
@@ -78,6 +81,50 @@ _kill = os.kill
 
 class AuthFailed(Exception):
     """看板不认报告令牌：重试没用，要人换令牌。"""
+
+
+class _StopRequested(BaseException):
+    """wait 收到 SIGTERM 时的内部优雅退锁信号（继承 BaseException 以立即中断阻塞子进程与 sleep）。"""
+
+
+@contextlib.contextmanager
+def _sigterm_guard():
+    """wait 期间托管 SIGTERM：非临界区立即抛 _StopRequested 退锁，交付与落盘临界区延迟触发。"""
+    st = {"stop": False, "defer": False}
+
+    def _handler(_signum, _frame):
+        st["stop"] = True
+        if not st["defer"]:
+            raise _StopRequested
+
+    prev = None
+    installed = False
+    if hasattr(signal, "SIGTERM"):
+        try:
+            prev = signal.signal(signal.SIGTERM, _handler)
+            installed = True
+        except (ValueError, OSError):
+            pass
+    try:
+        yield st
+    finally:
+        if installed:
+            try:
+                signal.signal(signal.SIGTERM, prev)
+            except (ValueError, OSError):
+                pass
+
+
+@contextlib.contextmanager
+def _defer_stop(sig_state: dict | None):
+    if sig_state is None:
+        yield
+        return
+    sig_state["defer"] = True
+    try:
+        yield
+    finally:
+        sig_state["defer"] = False
 
 
 def state_file() -> Path:
@@ -375,8 +422,30 @@ def closed_done(issues: list) -> set:
     return {x["number"] for x in issues if x.get("state") == "CLOSED" and x.get("stateReason") == "COMPLETED"}
 
 
-def new_issues(path: Path, seen: set | None) -> tuple:
-    """返回 (新 Issue, 已见, 已关闭（completed）的单号)。"""
+def _commit_issue_seen(path: Path, seen: set | None, nums: set) -> set:
+    """把已交付的 Issue 号并入已见列表并落盘（重读磁盘防冲掉中途 mark 的号）。"""
+    merged = merge_seen(path, (seen or set()) | nums)
+    save_seen(path, merged)
+    return merged
+
+
+def _load_report_seen(path: Path) -> set:
+    saved = load_json(path, {})
+    ids = saved.get("seen") if isinstance(saved, dict) else None
+    return {x for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+
+
+def _commit_report_seen(path: Path, ids: set) -> None:
+    """把已交付的报告编号并入已见列表并落盘。"""
+    if not ids:
+        return
+    seen = _load_report_seen(path)
+    save_json(path, {"seen": sorted(seen | ids)})
+
+
+def new_issues(path: Path, seen: set | None, *, commit_reported: bool = True) -> tuple:
+    """返回 (新 Issue, 已见, 已关闭（completed）的单号)。
+    commit_reported=False 时仅静默落盘首次初始化与已关闭单号，待报新 Issue 留到调用方打印刷新后再提交。"""
     seen = merge_seen(path, seen)
     issues = gh_issues()
     if seen is None:
@@ -384,21 +453,26 @@ def new_issues(path: Path, seen: set | None) -> tuple:
         save_seen(path, seen)
         return [], seen, closed_done(issues)
     unseen = [x for x in issues if x["number"] not in seen]
-    if unseen:      # 已关的一并记为已见、不报：停久了重挂时只报还开着的（#658）
-        seen = merge_seen(path, seen | {x["number"] for x in unseen})
+    to_report = sorted((x for x in unseen if x.get("state") != "CLOSED"), key=lambda x: x["number"])
+    silent = {x["number"] for x in unseen if x.get("state") == "CLOSED"}
+    to_save = {x["number"] for x in unseen} if commit_reported else silent
+    if to_save:      # 已关的一并记为已见、不报：停久了重挂时只报还开着的（#658）
+        seen = merge_seen(path, seen | to_save)
         save_seen(path, seen)
-    return sorted((x for x in unseen if x.get("state") != "CLOSED"), key=lambda x: x["number"]), seen, closed_done(issues)
+    return to_report, seen, closed_done(issues)
 
 
-def new_reports(path: Path, token: Path) -> list:
+def new_reports(path: Path, token: Path, *, commit_reported: bool = True) -> list:
+    """返回待处理的新问题报告；commit_reported=False 时仅静默落盘已处置报告，待报条目留到输出刷新后再提交。"""
     rows = board_reports(token)
-    saved = load_json(path, {})
-    ids = saved.get("seen") if isinstance(saved, dict) else None
-    seen = {x for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+    seen = _load_report_seen(path)
     unseen = [x for x in reversed(rows) if x["report_id"] not in seen]
-    if unseen:      # 已处置的一并记为已见、不报：停久了或换机重挂时只报仍待处理的（#708）
-        save_json(path, {"seen": sorted(seen | {x["report_id"] for x in unseen})})
-    return [x for x in unseen if not x.get("status")]
+    to_report = [x for x in unseen if not x.get("status")]
+    silent = {x["report_id"] for x in unseen if x.get("status")}
+    to_save = {x["report_id"] for x in unseen} if commit_reported else silent
+    if to_save:      # 已处置的一并记为已见、不报：停久了或换机重挂时只报仍待处理的（#708）
+        save_json(path, {"seen": sorted(seen | to_save)})
+    return to_report
 
 
 def wait(every: float, path: Path, report_token: Path | None = None, *, replace: bool = False) -> int:
@@ -406,7 +480,10 @@ def wait(every: float, path: Path, report_token: Path | None = None, *, replace:
     if fh is None:
         return lock_rc
     try:
-        return _wait_loop(every, path, report_token)
+        with _sigterm_guard() as sig_state:
+            return _wait_loop(every, path, report_token, sig_state=sig_state)
+    except _StopRequested:
+        return TERM_RC
     finally:
         try:
             unlock_file(tok)
@@ -414,13 +491,20 @@ def wait(every: float, path: Path, report_token: Path | None = None, *, replace:
             fh.close()
 
 
-def _wait_loop(every: float, path: Path, report_token: Path | None = None) -> int:
+def _wait_loop(
+    every: float,
+    path: Path,
+    report_token: Path | None = None,
+    *,
+    sig_state: dict | None = None,
+) -> int:
     seen = None
     closed = None          # 这轮 gh 看到的已关闭（completed）单号，每轮都交给看板（#657）
+    reports_path = path.with_name(path.stem + "-reports.json")
 
     def check_issues():
         nonlocal seen, closed
-        rows, seen, closed = new_issues(path, seen)
+        rows, seen, closed = new_issues(path, seen, commit_reported=False)
         return rows
 
     def check_fixed():             # 单列一路：失败照常按 FAIL_SAY 提示、下轮重交，不挡新报告
@@ -430,12 +514,14 @@ def _wait_loop(every: float, path: Path, report_token: Path | None = None) -> in
 
     checks = [("gh", check_issues)]
     if report_token:
-        checks.append(("看板", lambda: new_reports(path.with_name(path.stem + "-reports.json"), report_token)))
+        checks.append(("看板", lambda: new_reports(reports_path, report_token, commit_reported=False)))
         checks.append(("看板推进已修复", check_fixed))
     failed = {}       # source -> [开始失败的时刻, 上次说的时刻, 最近的原因]
     while True:
         found, denied = {}, None
         for source, check in checks:
+            if sig_state and sig_state["stop"]:
+                raise _StopRequested
             try:
                 found[source] = check()
             except AuthFailed as e:
@@ -450,23 +536,38 @@ def _wait_loop(every: float, path: Path, report_token: Path | None = None) -> in
                     f[1] = t
             else:
                 failed.pop(source, None)
-        if found.get("gh"):
-            print(f"{len(found['gh'])} 个新 Issue：")
-            for x in found["gh"]:
-                print(line(x))
-        if found.get("看板"):
-            print(f"{len(found['看板'])} 个新问题报告（到看板「记录」按编号查阅）：")
-            for x in found["看板"]:
-                print(f"{x['report_id']} — {x['reporter']}，提交时间戳 {x['t']}")
+        if sig_state and sig_state["stop"]:
+            raise _StopRequested
+        has_found = any(found.values())
+        if has_found:
+            with _defer_stop(sig_state):
+                if found.get("gh"):
+                    print(f"{len(found['gh'])} 个新 Issue：")
+                    for x in found["gh"]:
+                        print(line(x))
+                if found.get("看板"):
+                    print(f"{len(found['看板'])} 个新问题报告（到看板「记录」按编号查阅）：")
+                    for x in found["看板"]:
+                        print(f"{x['report_id']} — {x['reporter']}，提交时间戳 {x['t']}")
+                sys.stdout.flush()
+                if found.get("gh"):
+                    seen = _commit_issue_seen(path, seen, {x["number"] for x in found["gh"]})
+                if found.get("看板"):
+                    _commit_report_seen(reports_path, {x["report_id"] for x in found["看板"]})
+                if denied is not None:
+                    print(f"issue_watch：看板不认报告令牌（{denied}），报告这一路停了，等待退出、别重挂。{TOKEN_FIX}",
+                          file=sys.stderr, flush=True)
+                    return AUTH_RC
+                for source, (since, _, e) in failed.items():
+                    print(f"issue_watch：{source} 这一路仍在失败（已 {round((_now() - since) / 60)} 分钟）：{e}",
+                          file=sys.stderr, flush=True)
+                return 0
         if denied is not None:
             print(f"issue_watch：看板不认报告令牌（{denied}），报告这一路停了，等待退出、别重挂。{TOKEN_FIX}",
                   file=sys.stderr, flush=True)
             return AUTH_RC
-        if any(found.values()):
-            for source, (since, _, e) in failed.items():
-                print(f"issue_watch：{source} 这一路仍在失败（已 {round((_now() - since) / 60)} 分钟）：{e}",
-                      file=sys.stderr, flush=True)
-            return 0
+        if sig_state and sig_state["stop"]:
+            raise _StopRequested
         _sleep(every)
 
 

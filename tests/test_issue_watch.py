@@ -849,16 +849,78 @@ class WaitLockTest(MediumTest):
         finally:
             self._release_lock(fh, tok)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX SIGTERM 信号安全点测试")
+    def test_sigterm_mid_round_preserves_pending_issues_and_reports(self):
+        token = self.path.with_name("reports.token")
+        reports_seen = self.path.with_name(self.path.stem + "-reports.json")
+        done_id, pend_id = "R-" + "a" * 32, "R-" + "b" * 32
+        # 1) gh 已发现未关闭新 Issue #50 与已关闭 #2，在查报告阶段收到 SIGTERM：#50 不写 seen
+        IW.save_seen(self.path, {1})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1), dict(issue(2), state="CLOSED"), issue(50)]), \
+                mock.patch.object(IW, "board_reports", side_effect=lambda _t: os.kill(os.getpid(), signal.SIGTERM)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = IW.wait(300, self.path, token)
+        self.assertEqual(rc, IW.TERM_RC)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(IW.load_seen(self.path), {1, 2})
+        # 2) 查报告已发现待处理 pend_id 与已处置 done_id，在推进已修复阶段收到 SIGTERM：pend_id 不写 seen
+        rows = [{"report_id": pend_id, "reporter": "amy", "t": 1000, "status": ""},
+                {"report_id": done_id, "reporter": "bob", "t": 999, "status": "fixed"}]
+        closed = dict(issue(1), state="CLOSED", stateReason="COMPLETED")
+        with mock.patch.object(IW, "gh_issues", return_value=[closed]), \
+                mock.patch.object(IW, "board_reports", return_value=rows), \
+                mock.patch.object(IW, "board_fixed", side_effect=lambda _t, _c: os.kill(os.getpid(), signal.SIGTERM)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc2 = IW.wait(300, self.path, token)
+        self.assertEqual(rc2, IW.TERM_RC)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(IW.load_json(reports_seen, {}).get("seen"), [done_id])
+        # 3) 接管者再次运行：#50 与 pend_id 完整交付并落盘
+        out3 = io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[closed, issue(50)]), \
+                mock.patch.object(IW, "board_reports", return_value=rows), \
+                mock.patch.object(IW, "board_fixed", lambda _t, _c: None), \
+                contextlib.redirect_stdout(out3):
+            self.assertEqual(IW.wait(300, self.path, token), 0)
+        self.assertIn("#50", out3.getvalue())
+        self.assertIn(pend_id, out3.getvalue())
+        self.assertEqual(IW.load_seen(self.path), {1, 2, 50})
+        self.assertEqual(set(IW.load_json(reports_seen, {}).get("seen")), {done_id, pend_id})
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX SIGTERM 交付临界区测试")
+    def test_sigterm_during_delivery_completes_flush_and_commit(self):
+        IW.save_seen(self.path, {1})
+        fired = [False]
+
+        class _SigStdout(io.StringIO):
+            def write(self, s):
+                n = super().write(s)
+                if not fired[0] and "#66" in s:
+                    fired[0] = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return n
+
+        out = _SigStdout()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1), issue(66)]), \
+                contextlib.redirect_stdout(out):
+            rc = IW.wait(300, self.path)
+        self.assertTrue(fired[0])
+        self.assertEqual(rc, 0)
+        self.assertIn("#66", out.getvalue())
+        self.assertEqual(IW.load_seen(self.path), {1, 66})
+        fh, tok = IW._try_lock(self.lp)
+        self.assertIsNotNone(fh)
+        self._release_lock(fh, tok)
+
 
 @unittest.skipIf(sys.platform == "win32", "POSIX 真实 flock/ps/SIGTERM 子进程互斥测试")
 class WaitLockSubprocessTest(LargeTest):
-    def _make_gh_stub(self, root: Path, sock_path: Path, gh_out: Path) -> Path:
+    def _make_gh_stub(self, root: Path, sock_path: Path | None, gh_out: Path) -> Path:
         bin_dir = root / "bin"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         stub = bin_dir / "gh"
-        stub.write_text(
-            f"#!{sys.executable}\n"
-            "import pathlib, socket\n"
+        ping = (
             f"p = {str(sock_path)!r}\n"
             "try:\n"
             "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
@@ -866,11 +928,90 @@ class WaitLockSubprocessTest(LargeTest):
             "        s.sendall(b'ok')\n"
             "except OSError:\n"
             "    pass\n"
+        ) if sock_path else ""
+        stub.write_text(
+            f"#!{sys.executable}\nimport pathlib, socket\n{ping}"
             f"print(pathlib.Path({str(gh_out)!r}).read_text(encoding='utf-8'))\n",
             encoding="utf-8",
         )
         stub.chmod(0o755)
         return bin_dir
+
+    def _make_labmon_stub(self, bin_dir: Path, sock_path: Path, rep_out: Path) -> None:
+        stub = bin_dir / "labmon"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, socket, sys\n"
+            "stage = os.environ.get('BLOCK_STAGE', '')\n"
+            "is_list = '--list' in sys.argv\n"
+            "is_fixed = 'fixed' in sys.argv\n"
+            "if (stage == 'report' and is_list) or (stage == 'fixed' and is_fixed):\n"
+            f"    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+            f"        s.connect({str(sock_path)!r})\n"
+            "        s.sendall(b'ok')\n"
+            "        s.recv(1)\n"
+            "    sys.exit(0)\n"
+            "if is_list:\n"
+            f"    print(pathlib.Path({str(rep_out)!r}).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+    def _run_mid_round_replace_case(self, block_stage: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_path = root / "smallspider0--labmon-open.json"
+            token = root / "reports.token"
+            token.write_text("tok\n", encoding="utf-8")
+            IW.save_seen(state_path, {1})
+            rid = "R-" + "d" * 32
+            gh_out = root / "gh.json"
+            gh_out.write_text(json.dumps([dict(issue(1), state="CLOSED", stateReason="COMPLETED"), issue(77)]), encoding="utf-8")
+            rep_out = root / "rep.json"
+            rep_out.write_text(json.dumps({"reports": [{"report_id": rid, "reporter": "amy", "t": 1000, "status": ""}]}), encoding="utf-8")
+            sock_path = root / "r.sock"
+            bin_dir = self._make_gh_stub(root, None, gh_out)
+            self._make_labmon_stub(bin_dir, sock_path, rep_out)
+            base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                srv.settimeout(10)
+                proc_a = subprocess.Popen(
+                    [sys.executable, "-I", str(_P), "--state", str(state_path), "wait", "--reports-token", str(token), "--every", "60"],
+                    env=dict(base_env, BLOCK_STAGE=block_stage),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                conn = None
+                try:
+                    conn, _ = srv.accept()
+                    self.assertEqual(conn.recv(2), b"ok")
+                    proc_b = subprocess.run(
+                        [sys.executable, "-I", str(_P), "--state", str(state_path), "wait", "--reports-token", str(token), "--replace"],
+                        env=base_env, capture_output=True, text=True, timeout=10,
+                    )
+                    out_a, err_a = proc_a.communicate(timeout=5)
+                finally:
+                    if conn is not None:
+                        conn.close()
+                    if proc_a.poll() is None:
+                        proc_a.terminate()
+                        proc_a.wait(timeout=5)
+                    proc_a.stdout.close()
+                    proc_a.stderr.close()
+            self.assertEqual(proc_a.returncode, IW.TERM_RC)
+            self.assertEqual((out_a, err_a), ("", ""))
+            self.assertEqual(proc_b.returncode, 0, proc_b.stderr)
+            self.assertIn(f"已接管旧监听进程（PID {proc_a.pid}）", proc_b.stderr)
+            self.assertIn("#77", proc_b.stdout)
+            self.assertIn(rid, proc_b.stdout)
+            self.assertEqual(IW.load_seen(state_path), {1, 77})
+            self.assertEqual(IW.load_json(state_path.with_name(state_path.stem + "-reports.json"), {}).get("seen"), [rid])
+
+    def test_replace_while_blocked_in_reports_or_fixed_loses_nothing(self):
+        for stage in ("report", "fixed"):
+            with self.subTest(block_stage=stage):
+                self._run_mid_round_replace_case(stage)
 
     def test_real_subprocess_flock_mutual_exclusion_and_replace(self):
         with tempfile.TemporaryDirectory() as td:
