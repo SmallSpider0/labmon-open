@@ -721,10 +721,14 @@ _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
 GRAB_SUBMIT_TIMEOUT_S = 180.0
 GRAB_LAUNCH_GRACE_S = 240.0
-GRAB_412_COOL_S = FG.POOL_COOL_S
+GRAB_412_COOL_S = 30
 GRAB_429_BASE_S = 60.0
 GRAB_429_CAP_S = 900.0
 GRAB_MAX_TARGETS = 8
+GRAB_DEFAULT_SETTINGS: dict[str, int | None] = {
+    **FG.DEFAULT_SETTINGS,
+    "default_wait_h": None,
+}
 
 
 def is_managed_session_name(name: object) -> bool:
@@ -820,7 +824,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "schema": FG.SCHEMA_VERSION,
         "rev": 0,
         "settings_rev": 0,
-        "settings": dict(FG.DEFAULT_SETTINGS),
+        "settings": dict(GRAB_DEFAULT_SETTINGS),
         "lease_owner": None,
         "lease_frozen": False,
         "control_gen": 0,
@@ -860,9 +864,9 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     raw_set = raw.get("settings")
     if isinstance(raw_set, Mapping):
         st["settings"] = {
-            "min_min": int(raw_set.get("min_min") or cast(int, FG.DEFAULT_SETTINGS["min_min"])),
-            "max_min": int(raw_set.get("max_min") or cast(int, FG.DEFAULT_SETTINGS["max_min"])),
-            "default_wait_h": raw_set.get("default_wait_h", FG.DEFAULT_SETTINGS["default_wait_h"]),
+            "min_min": int(raw_set.get("min_min") or cast(int, GRAB_DEFAULT_SETTINGS["min_min"])),
+            "max_min": int(raw_set.get("max_min") or cast(int, GRAB_DEFAULT_SETTINGS["max_min"])),
+            "default_wait_h": raw_set.get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"]),
         }
     st["lease_owner"] = raw.get("lease_owner")
     st["lease_frozen"] = bool(raw.get("lease_frozen"))

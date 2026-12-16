@@ -1575,7 +1575,7 @@ module.exports = function register(ctx) {
       ok(!extNew.includes(oldLbl), "不应残留旧 6 选项文案：" + oldLbl);
     }
     has(extNew, "Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入");
-    has(extNew, 'href="#/colab">前往 Colab 页</a>');
+    has(extNew, 'href="#/colab">前往 Colab 池</a>');
     has(extNew, "ext4");
     ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认个人电脑场景时手动表单应同步初始化为 agent + none");
     has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');

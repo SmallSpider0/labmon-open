@@ -17,6 +17,7 @@ from labmon import colab_host as CH
 from labmon import colab_relay as CR
 from labmon import colabpool as CLP
 from labmon import config as CF
+from labmon import fleetgrab as FG
 from labmon import store as DB
 from labmon import ephemeral as EP
 from labmon import lease as LS
@@ -401,6 +402,103 @@ class ColabGrabStateMachineTest(MediumTest):
         stop_targets = [c["payload"]["session_name"] for c in polled if c["op"] == "stop"]
         self.assertIn("labmon-pool-alice-dead1", stop_targets)
         self.assertNotIn("personal-notebook", stop_targets)
+
+    def test_1208_default_wait_h_infinite_without_affecting_scm(self) -> None:
+        """#1208：Colab 池默认无限守候（None）且不影响普通 SCM 算力池默认 48 小时，显式设正整数/0 均照常生效。"""
+        self.assertIsNone(CLP.GRAB_DEFAULT_SETTINGS["default_wait_h"])
+        self.assertEqual(FG.DEFAULT_SETTINGS["default_wait_h"], 48)
+        pid, alice, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_inf | python train.py", alice, t=T0)
+        rng = random.Random(11)
+        view0 = CLP.get_pool_host_view(pid, who=alice, t=T0)
+        self.assertIsNone(view0["grab"]["settings"]["default_wait_h"])
+        with mock.patch.object(CLP.util, "now", return_value=T0):
+            ov0 = CLP.overview_pools_for_user(alice)[0]
+        self.assertIsNone(ov0["grab_progress"]["settings"]["default_wait_h"])
+
+        # 默认新建抢卡任务 expires_at 为 None，48 小时后仍不会自动过期
+        CLP.colab_grab_tick(pid, t=T0, rng=rng)
+        t1 = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]["tasks"][0]
+        self.assertIsNone(t1["expires_at"])
+        CLP.handle_grab_new_result(pid, t1["attempt"]["op_id"], {"ok": False, "http_code": 412, "error_kind": "capacity"}, t=T0 + 2, rng=rng)
+        t_later = T0 + 50 * 3600
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=t_later)
+        CLP.colab_grab_tick(pid, t=t_later, rng=rng)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=t_later)["grab"]["tasks"][0]["status"], "submitting")
+
+        # 仅改巡检间隔保留 None；显式设 24h 后新建任务 expires_at 生效；再设 0 存回 None
+        s_keep = CLP.update_colab_grab_settings(pid, {"min_min": 2, "max_min": 6}, who=alice, t=t_later + 10)["settings"]
+        self.assertIsNone(s_keep["default_wait_h"])
+        s_24 = CLP.update_colab_grab_settings(pid, {"default_wait_h": 24}, who=alice, t=t_later + 20)["settings"]
+        self.assertEqual(s_24["default_wait_h"], 24)
+        CLP.update_pool_config(pid, {"max_concurrent": 2}, who=alice, t=t_later + 22)
+        _enqueue_pool_job(pid, "proj-a", "jobs2.txt", "run_24h | python train.py", alice, t=t_later + 25)
+        CLP.colab_grab_tick(pid, t=t_later + 25, rng=rng)
+        t2 = next(x for x in CLP.get_pool_host_view(pid, who=alice, t=t_later + 25)["grab"]["tasks"] if x["job_name"] == "run_24h")
+        self.assertEqual(t2["expires_at"], round(t_later + 25) + 24 * 3600)
+        s_0 = CLP.update_colab_grab_settings(pid, {"default_wait_h": 0}, who=alice, t=t_later + 30)["settings"]
+        self.assertIsNone(s_0["default_wait_h"])
+
+    def test_1208_412_cool_30s_aligns_next_check_and_keeps_429_backoff(self) -> None:
+        """#1208：GRAB_412_COOL_S 默认 30s；全档 412 冷却对齐最早到期时刻（不被随机窗拉长），429 保持 60s→900s 退避。"""
+        self.assertEqual(CLP.GRAB_412_COOL_S, 30)
+        self.assertEqual(FG.POOL_COOL_S, 180)
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_colab_grab_settings(
+            pid, {"min_min": 3, "max_min": 7, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
+            who=alice, t=T0,
+        )
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_412 | python train.py", alice, t=T0)
+        rng = random.Random(21)
+
+        # 第 1 档 A100 412 -> 冷却 30s（T0+32）并立刻顺延第 2 档 L4
+        op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        CLP.handle_grab_new_result(pid, op1, {"ok": False, "http_code": 412, "error_kind": "capacity"}, t=T0 + 2, rng=rng)
+        v1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 2)["grab"]
+        self.assertEqual(v1["tier_cool"]["A100:hm"], round(T0 + 32))
+        self.assertEqual(v1["next_check_at"], round(T0 + 2))
+
+        # 第 2 档 L4 于 T0+6 也 412 -> 冷却到 T0+36，全档冷却后 next_check_at 精确对齐最早解冷 T0+32（不被 3–7 分钟拉长）
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 4)
+        op2 = CLP.colab_grab_tick(pid, t=T0 + 4, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        CLP.handle_grab_new_result(pid, op2, {"ok": False, "http_code": 412, "error_kind": "capacity"}, t=T0 + 6, rng=rng)
+        v2 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 6)["grab"]
+        self.assertEqual(v2["tier_cool"]["L4:std"], round(T0 + 36))
+        self.assertEqual(v2["next_check_at"], round(T0 + 32))
+        with mock.patch.object(CLP.util, "now", return_value=T0 + 6):
+            gp2 = CLP.overview_pools_for_user(alice)[0]["grab_progress"]
+        self.assertEqual(gp2["next_check_at"], float(round(T0 + 32)))
+
+        # T0+31 仍在冷却不派单；T0+32 解冷立即重抢 A100，随后 429 仍按 >=60s 指数退避
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 31)
+        self.assertEqual(CLP.colab_grab_tick(pid, t=T0 + 31, rng=rng)["pools"][pid]["dispatched"], [])
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 32)
+        d3 = CLP.colab_grab_tick(pid, t=T0 + 32, rng=rng)["pools"][pid]["dispatched"]
+        self.assertEqual(len(d3), 1)
+        self.assertEqual(d3[0]["accel"], "A100")
+        r429 = CLP.handle_grab_new_result(pid, d3[0]["op_id"], {"ok": False, "http_code": 429, "error_kind": "limited"}, t=T0 + 34, rng=rng)
+        self.assertEqual(r429["action"], "backoff_429")
+        self.assertGreaterEqual(r429["delay_s"], 60)
+        self.assertLessEqual(r429["delay_s"], 900)
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 70)
+        self.assertEqual(CLP.colab_grab_tick(pid, t=T0 + 70, rng=rng)["pools"][pid]["dispatched"], [])
+
+    def test_1208_400_leaves_only_412_cooling_tier_aligns_next_check(self) -> None:
+        """#1208：首档 412 冷却后次档 400 无资格时，next_check_at 对齐剩余唯一可用档位解冷时刻。"""
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_colab_grab_settings(
+            pid, {"min_min": 5, "max_min": 10, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
+            who=alice, t=T0,
+        )
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_mix | python train.py", alice, t=T0)
+        rng = random.Random(31)
+        op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        CLP.handle_grab_new_result(pid, op1, {"ok": False, "http_code": 412, "error_kind": "capacity"}, t=T0 + 3, rng=rng)
+        AG.provider_record_heartbeat(pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 5)
+        op2 = CLP.colab_grab_tick(pid, t=T0 + 5, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        CLP.handle_grab_new_result(pid, op2, {"ok": False, "http_code": 400, "error_kind": "ineligible"}, t=T0 + 7, rng=rng)
+        v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["grab"]
+        self.assertEqual(v["next_check_at"], round(T0 + 33))
 
 
 class ColabHostDaemonAndAuthTest(MediumTest):
