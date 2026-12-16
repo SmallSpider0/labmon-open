@@ -323,7 +323,6 @@ class ColabGrabStateMachineTest(MediumTest):
         CLP.update_pool_config(pid, {"max_concurrent": 2}, who=alice, t=T0)
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python t1.py", alice, t=T0)
         CLP.queue_par(alice, "proj-a", pid, "jobs.txt", 2, t=T0)
-        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j2 | python t2.py"], t=T0)
         rng = random.Random(11)
         d1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]
         op1, late_sess = d1["op_id"], d1["session_name"]
@@ -339,7 +338,8 @@ class ColabGrabStateMachineTest(MediumTest):
         adopt_res = CLP.adopt_manual_session(pid, "manual-l4", who=alice, t=T0 + 12)
         self.assertEqual(adopt_res["absorbed"]["job_name"], "j1")
 
-        # 迟到分配成功且池内有下一兼容任务 j2 → 转交 j2
+        # 收编后再排入 j2，确保第二个槽位在收编时仍空闲，迟到分配成功可转交 j2
+        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j2 | python t2.py"], t=T0 + 13)
         late_res = CLP.handle_grab_new_result(
             pid, op1, {"ok": True, "session_name": late_sess, "endpoint": "m-s-late", "accel": "A100", "high_mem": True},
             t=T0 + 15, rng=rng,

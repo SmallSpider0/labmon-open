@@ -20,7 +20,7 @@ from .billing import (
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
-    ColabPoolError, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
+    INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
     _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
@@ -93,13 +93,13 @@ def _check_pool_capacity_in_tx(
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[int, str | None]:
     """铁律 3 全池唯一容量守门（与 _occupied_pool_slots_in_conn 完全同源）：
-    检查 max_concurrent（计入 active/releasing 租约 + 未收尾尝试 + 无租约 releasing/launching 热卡 + 在途抢卡任务，P0-V04/P1-Q02）
+    检查 effective_cap（计入 active/releasing 租约 + 未收尾尝试 + 无租约 releasing/launching 热卡 + 在途抢卡任务，P0-V04/P1-Q02）
     及同 host_id 唯一活跃租约约束（带 reserved/launch_op_id 的预留租约仅在 expected_launch_op_id 精确匹配时才允许升级，P1-02）。"""
     _expire_stale_leases_in_tx(conn, pool_id, now)
     prow = conn.execute("SELECT max_concurrent, provider_state FROM colab_pools WHERE pool_id = ?", (pool_id,)).fetchone()
-    max_c = int(prow[0]) if prow else DEFAULT_MAX_CONCURRENT
     eff_grab = grab if grab is not None else (_norm_colab_grab(_json_loads_dict(prow[1]).get("grab")) if prow else _blank_colab_grab())
 
+    max_c = effective_cap(int(prow[0]) if prow else DEFAULT_MAX_CONCURRENT, eff_grab)
     existing_att = conn.execute(
         "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
         (host_id,),
@@ -132,7 +132,7 @@ def _check_pool_capacity_in_tx(
         exclude_task_ids=exclude_task_ids,
     )
     if occupied >= max_c:
-        raise ColabPoolError(409, f"Colab 池 {pool_id} 已达最大并发槽位上限（max_concurrent={max_c}，含在途抢卡、释放中与未确认收尾热卡）")
+        raise ColabPoolError(409, f"Colab 池 {pool_id} 已达最大并发槽位上限（effective_cap={max_c}，含在途抢卡、释放中与未确认收尾热卡）")
     return max_c, None
 
 
@@ -552,7 +552,7 @@ def acquire_lease(
     cu_rate: float | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """为池内 VM 签发卡槽租约（强制校验成员、项目非归档、max_concurrent 与同主机唯一活跃租约，P1-02/P1-07/P1-18）。"""
+    """为池内 VM 签发卡槽租约（强制校验成员、项目非归档、effective_cap 与同主机唯一活跃租约，P1-02/P1-07/P1-18）。"""
     ensure_migrated()
     pid = canonical_pool_id(pool_id)
     owner = colab_pool_owner(pid)
@@ -960,7 +960,7 @@ def _queue_busy_counts_in_conn(
                     continue
                 if exclude_task_id and str(gt.get("id") or "") == exclude_task_id:
                     continue
-                if gt.get("status") in ("submitting", "running", "handoff", "needs_reconcile") and isinstance(gt.get("job_id"), int):
+                if gt.get("status") in INFLIGHT_GRAB_STATES and isinstance(gt.get("job_id"), int):
                     inflight_jids.append(int(gt["job_id"]))
             if inflight_jids:
                 qs = ",".join("?" for _ in inflight_jids)
@@ -1242,7 +1242,7 @@ def _occupied_pool_slots_in_conn(
         sum(
             1 for t in (grab.get("tasks") or [])
             if isinstance(t, Mapping)
-            and t.get("status") in ("submitting", "running", "handoff", "needs_reconcile")
+            and t.get("status") in INFLIGHT_GRAB_STATES
             and str(t.get("id") or "") not in exclude_task_ids
         )
         if include_inflight_grabs

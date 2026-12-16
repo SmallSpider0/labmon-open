@@ -17,10 +17,10 @@ from ..records import log_events
 from ..state import file_sig, load_json
 
 from .model import (
-    CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_CONCURRENCY_MODE, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
-    _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
+    _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _card_attempts, _card_submitter, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
@@ -59,6 +59,10 @@ def _rename_migrated_file(path: Path, expected_stat: tuple[int, int, int]) -> bo
         return False
 
 
+def _new_pool_state() -> dict[str, Any]:
+    return {"grab": {"concurrency_mode": DEFAULT_CONCURRENCY_MODE}}
+
+
 def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str | None = None, t: float) -> str:
     """在写事务内确保 colab:<owner> 与池主成员行存在，返回规范 pool_id。"""
     canon_owner = _canonical_user(owner)
@@ -69,8 +73,9 @@ def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str |
         conn.execute(
             "INSERT INTO colab_pools(pool_id, owner, label, max_concurrent, gpu_order, high_mem, "
             "default_timeout_min, default_max_cu, idle_release_s, provider_state, members_ver, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, '[]', 0, ?, NULL, ?, '{}', 1, ?, ?)",
-            (pid, canon_owner, eff_label, DEFAULT_MAX_CONCURRENT, DEFAULT_TIMEOUT_MIN, DEFAULT_IDLE_RELEASE_S, t, t),
+            "VALUES (?, ?, ?, ?, '[]', 0, ?, NULL, ?, ?, 1, ?, ?)",
+            (pid, canon_owner, eff_label, DEFAULT_MAX_CONCURRENT, DEFAULT_TIMEOUT_MIN, DEFAULT_IDLE_RELEASE_S,
+             _json_dumps(_new_pool_state()), t, t),
         )
         conn.execute(
             "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
@@ -186,8 +191,8 @@ def ensure_migrated() -> int:
                     to_rename.append((f, sid))
                     continue
                 had_row = _provider_row(conn, pid)
-                cur_ps = _json_loads_dict(had_row[0]) if had_row is not None else {}
                 _ensure_pool_row_in_tx(conn, stem, t=t)
+                cur_ps = _json_loads_dict(had_row[0]) if had_row is not None else _new_pool_state()
                 merged = _merge_legacy_provider_state(cur_ps, raw, had_existing_state=(had_row is not None and bool(cur_ps)))
                 _write_provider_state_in_tx(conn, pid, merged, updated_at=t)
                 conn.execute(
@@ -325,7 +330,7 @@ def _row_to_pool(
         ],
         "members_ver": int(mver or 1),
         "shared": len(members) >= 2,
-        "max_concurrent": int(max_c),
+        **_concurrency_summary(int(max_c), grab),
         "gpu_order": [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)],
         "high_mem": bool(high_mem),
         "effective_targets": eff_targets,
@@ -377,7 +382,7 @@ def _virtual_default_pool(
     pid = colab_pool_id(canon)
     members = [canon]
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
-    v_grab = _norm_colab_grab(synced_ps.get("grab"))
+    v_grab = _norm_colab_grab(synced_ps.get("grab") or _new_pool_state()["grab"])
     v_targets = normalize_colab_targets(v_grab.get("targets"), strict=False) or [{"accel": "T4", "high_mem": False}]
     out: dict[str, Any] = {
         "pool_id": pid,
@@ -392,7 +397,7 @@ def _virtual_default_pool(
         "member_details": [{"user": canon, "role": "owner", "added_at": 0.0, "added_by": canon}],
         "members_ver": 1,
         "shared": False,
-        "max_concurrent": DEFAULT_MAX_CONCURRENT,
+        **_concurrency_summary(DEFAULT_MAX_CONCURRENT, v_grab),
         "gpu_order": [],
         "high_mem": False,
         "effective_targets": v_targets,
@@ -611,6 +616,8 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
     if "label" in body:
         lbl = _clean_str(body["label"], "label", LABEL_MAX)
         updates["label"] = lbl or f"{_canonical_user(owner)} 的 Colab 池"
+    if "concurrency_mode" in body and body["concurrency_mode"] not in ("auto", "manual"):
+        raise ColabPoolError(400, "concurrency_mode 须为 auto 或 manual")
     if "max_concurrent" in body:
         mc = body["max_concurrent"]
         if isinstance(mc, bool) or not isinstance(mc, int) or mc < 1 or mc > MAX_CONCURRENT_LIMIT:
@@ -656,6 +663,17 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         if delegated and _provider_row(conn, pid) is None:
             raise ColabPoolError(403, _DENIED_MSG)
         _ensure_pool_row_in_tx(conn, owner, t=now)
+        if "concurrency_mode" in body or "max_concurrent" in updates:
+            current = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            ps, grab = _pool_grab(current)
+            mode = body.get("concurrency_mode", grab["concurrency_mode"])
+            if mode != grab["concurrency_mode"] or updates.get("max_concurrent", current[3]) != current[3]:
+                grab["concurrency_mode"] = mode
+                _record_session_cap(grab, None, now)
+                for task in grab["tasks"]:
+                    if task.get("status") in INFLIGHT_GRAB_STATES and task.get("attempt"):
+                        task["attempt"]["cap_reset"] = True
+                _save_grab_in_tx(conn, pid, ps, grab, now)
         if updates:
             sets = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(

@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 from ..state import load_json
 
 from .attempts import (
-    _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
+    _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
     _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
@@ -19,7 +19,7 @@ from .model import (
     GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _has_provider_baseline, _is_sample_after_provider_baseline,
     _is_sample_before_provider_baseline, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
-    _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
+    _record_session_cap, _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
 )
 from .provider import _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
@@ -861,6 +861,13 @@ def _converge_allocated_session_in_tx(
     """分配成功或对账发现已开卡后的统一收敛（切主冻结拦截 / 正常绑定 / 迟到分配转交 / 安全释卡，P1-N06/P2-N01）。"""
     ts = round(now)
     sname = str(card["session_name"])
+    # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租。
+    attempt = task.get("attempt") or {}
+    probe = attempt.get("probe_from")
+    if probe is not None and probe == grab.get("detected_cap") and not attempt.get("cap_reset"):
+        # 申请期间原有卡可能已经释放，只有并发确实增加时才上调。
+        if _occupied_pool_slots_in_conn(conn, pid, grab, now, include_inflight_grabs=False) >= probe:
+            _record_session_cap(grab, probe + 1, now)
     # 切主整池冻结态下，即使迟到分配或对账发现已开实例，也绝不自动生成新 launch_worker
     if grab.get("lease_frozen"):
         task["status"] = "paused"

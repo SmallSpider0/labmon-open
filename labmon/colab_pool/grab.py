@@ -6,7 +6,7 @@ import math
 import random
 import secrets
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .. import colab_cli as CC
@@ -19,7 +19,7 @@ from ..state import load_json
 
 from .schedule import _ordered_intents
 from .attempts import (
-    _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
+    _grab_already_delivered, _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
     _prefetch_board_deps_for_pool, _record_attempt_finish_in_tx, _set_attempt_kill_stage_in_tx,
 )
@@ -32,7 +32,7 @@ from .leases import (
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
-    _ack_provider_baseline, _actor_name, _clean_str, _has_provider_baseline, _json_loads_dict,
+    _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str, _has_provider_baseline, _json_loads_dict,
     _mapping_or_empty, _mark_session_stopped_in_tx, _merge_provider_baseline, _new_host_id_for_session,
     _new_managed_session_name, _norm_colab_grab, _norm_provider_baseline, _notify_colab_grab,
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
@@ -157,11 +157,42 @@ class _GrabReply:
     events: list[dict[str, Any]]
 
 
+def _handle_session_cap(conn: sqlite3.Connection, reply: _GrabReply, att: dict[str, Any], ts: int) -> None:
+    """只统计已经占用的卡，撤回未投递申请。已投递和待对账的尝试继续占槽。"""
+    grab, task = reply.grab, reply.task
+    _mark_refused_grab(att, task, ts)
+    task.update(last_reason="session_cap", updated_at=ts, rev=task["rev"] + 1,
+                last_note="账号并发会话已满，等待空位")
+    reply.out.update(action="session_cap")
+    if att.get("cap_reset"):
+        return
+    count = _occupied_pool_slots_in_conn(conn, reply.pid, grab, reply.now, include_inflight_grabs=False)
+    _record_session_cap(grab, count, reply.now)
+    if not count:
+        task["last_note"] = "账号并发会话已满，池外会话可能占用了名额，稍后重试"
+    grab["next_check_at"] = ts
+    _defer_unpolled_grabs(reply, ts)
+
+
+def _defer_unpolled_grabs(reply: _GrabReply, ts: int) -> None:
+    """账号级拒绝后连未领取的发件箱也要退回，不能只拦下一轮节拍。"""
+    from .. import agent as AG
+    grab, task = reply.grab, reply.task
+    inflight = frozenset(AG.provider_status(reply.pid, t=reply.now).get("inflight_ops") or ())
+    for other in grab["tasks"]:
+        if other.get("status") != "submitting" or _grab_already_delivered(reply.pid, other, inflight):
+            continue
+        old = other["attempt"]
+        _queue_cancel_in_tx(grab, old["op_id"])
+        _mark_refused_grab(old, other, ts)
+        other.update(attempt=None, try_count=max(0, _try_count(other) - 1), last_reason=task["last_reason"], last_note=task["last_note"],
+                     updated_at=ts, rev=other["rev"] + 1)
+
+
 def _apply_grab_failure(
+    conn: sqlite3.Connection,
     reply: _GrabReply,
-    http_code: Any,
     err_kind: str,
-    result: Mapping[str, Any],
     tk: str,
     ts: int,
     att: dict[str, Any],
@@ -171,8 +202,13 @@ def _apply_grab_failure(
 ) -> tuple[str, str] | None:
     """区分档位拒绝、待对账与连续异常。"""
     notify_msg = None
-    if http_code == 412 or err_kind == "capacity":
-        cool_s = max(GRAB_412_COOL_S, int(result.get("cool_s") or GRAB_412_COOL_S))
+    if err_kind in ("capacity", "ineligible", "limited") and "probe_due" in att and not att.get("cap_reset"):
+        # 机型和限流均未给出并发证据，保留原探测窗口，仍按各自冷却处理。
+        reply.grab["next_probe_at"] = att["probe_due"]
+    if err_kind == "session_cap":
+        _handle_session_cap(conn, reply, att, ts)
+    elif err_kind == "capacity":
+        cool_s = GRAB_412_COOL_S
         if tk:
             reply.grab.setdefault("tier_cool", {})[tk] = ts + cool_s
         _mark_refused_grab(att, reply.task, ts)
@@ -189,19 +225,21 @@ def _apply_grab_failure(
             immediate_if_ready=(reply.task["status"] == "waiting"),
         )
         reply.out.update(action="cooled_412", next_tier=next_tier)
-    elif http_code == 429 or err_kind == "limited":
+    elif err_kind == "limited":
         streak = int(reply.grab.get("rate_limit_streak") or 0) + 1
         reply.grab["rate_limit_streak"] = streak
         delay = FG.backoff_with_jitter(streak, base_s=GRAB_429_BASE_S, cap_s=GRAB_429_CAP_S, rng=rng)
         reply.grab["rate_limit_until"] = ts + delay
+        reply.grab["next_check_at"] = ts + delay
         _mark_refused_grab(att, reply.task, ts)
         reply.task["next_retry_at"] = ts + delay
         reply.task["last_reason"] = "limited_429"
         reply.task["last_note"] = f"触发 Colab 限流（429），指数退避 {delay} 秒后重试（第 {streak} 次）"
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
+        _defer_unpolled_grabs(reply, ts)
         reply.out.update(action="backoff_429", delay_s=delay, streak=streak)
-    elif http_code == 400 or err_kind == "ineligible":
+    elif err_kind == "ineligible":
         if tk:
             reply.grab.setdefault("ineligible_tiers", {})[tk] = {"at": ts, "reason": detail or "账号无该加速器订阅资格（400）"}
         att["submit_sent"] = False
@@ -324,7 +362,7 @@ def handle_grab_new_result(
                 att = task.setdefault("attempt", {})
                 ok = bool(result.get("ok"))
                 http_code = result.get("http_code")
-                err_kind = str(result.get("error_kind") or "").strip().lower()
+                err_kind = str(result.get("error_kind") or "")
                 detail = str(result.get("error") or result.get("detail") or "").strip()
                 mt = _mapping_or_empty(task.get("matched_target"))
                 tk = colab_tier_key(mt) if mt else ""
@@ -352,8 +390,9 @@ def handle_grab_new_result(
                         card["created_prov_base"] = card_base
                     grab.setdefault("warm_cards", {})[sname] = card
                     grab.get("recently_stopped", {}).pop(sname, None)
-                    grab["rate_limit_streak"] = 0
-                    grab["rate_limit_until"] = None
+                    if (grab.get("rate_limit_until") or 0) <= now:
+                        grab["rate_limit_streak"] = 0
+                        grab["rate_limit_until"] = None
                     grab["error_streak"] = 0
                     conv = _converge_allocated_session_in_tx(
                         conn, pid, owner, task, grab, card, now, board_jobs=board_jobs, events=events,
@@ -362,7 +401,8 @@ def handle_grab_new_result(
                     out["op_id"] = op_id  # 保持顶层 op_id 与重放契约严格一致（P2-N01）
                 else:
                     reply = _GrabReply(pid, owner, op_id, now, grab, task, out, events)
-                    notify_msg = _apply_grab_failure(reply, http_code, err_kind, result, tk, ts, att, row, rng, detail)
+                    err_kind = CC.classify_error(detail, command="new", http_code=http_code, error_kind=err_kind)
+                    notify_msg = _apply_grab_failure(conn, reply, err_kind, tk, ts, att, row, rng, detail)
 
                 _record_processed_op(grab, op_id, "new", out, ts)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
@@ -497,7 +537,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None = None,
     pending_lease_starts: list[dict[str, Any]] | None = None,
     pending_lease_resets: list[dict[str, Any]] | None = None,
-) -> tuple[bool, int, bool]:
+) -> tuple[bool, int]:
     """单池抢卡节拍前半段：唯一消费快照、超时 submitting 冻结、止损巡检、热卡 Absorb（零双算容量）与公平选单建抢卡意图。"""
     ts = round(now)
     prov_online = bool(pstat["online"] and pstat["reconciled"])
@@ -555,7 +595,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
     occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
     if occupied >= max_c or has_reconcile_block or grab.get("lease_frozen"):
-        return changed, occupied, has_reconcile_block
+        return changed, occupied
     active_task_jids = {
         int(t["job_id"]) for t in grab["tasks"]
         if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
@@ -594,7 +634,103 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             "attempt": None,
         })
         changed = True
-    return changed, occupied, has_reconcile_block
+    return changed, occupied
+
+
+@dataclass
+class _NewPlan:
+    """派发与倒计时共享同一份只读决策，只有节拍会执行状态变更。"""
+
+    next_check: float | None
+    skip: bool = False
+    first_only: bool = False
+    cancel: list[dict[str, Any]] = field(default_factory=list)
+    pause: list[dict[str, Any]] = field(default_factory=list)
+    choice: tuple[dict[str, Any], int, dict[str, Any], float | None, float] | None = None
+
+
+def _try_count(task: Mapping[str, Any]) -> int:
+    return max(int(task.get("try_count") or 0), int(task.get("err_count") or 0) + int(bool(task.get("attempt"))))
+
+
+def _plan_new(
+    conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any], targets: list[dict[str, Any]], now: float,
+    *, prov_online: bool, occupied: int, max_c: int,
+    board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
+) -> _NewPlan:
+    nxt = grab.get("next_check_at")
+    waiting = [t for t in grab["tasks"] if t.get("status") == "waiting" and not FG.is_expired(t, now)]
+    if not waiting:
+        return _NewPlan(nxt, skip=True)
+    if not prov_online or grab.get("lease_frozen") or any(t.get("status") == "needs_reconcile" for t in grab["tasks"]):
+        return _NewPlan(None, skip=True)
+    blocked_until = grab.get("rate_limit_until") or 0
+    if occupied >= max_c:
+        if occupied != grab.get("detected_cap") or grab["next_probe_at"] <= now:
+            return _NewPlan(None, skip=True)
+        blocked_until = max(blocked_until, grab["next_probe_at"])
+    if blocked_until > now:
+        return _NewPlan(blocked_until, skip=True)
+    due = nxt is None or now >= nxt or occupied == grab.get("detected_cap")
+    if not due:
+        # 只放行首枪，不能借新意图提前重试排在前面的旧任务。
+        waiting = [t for t in waiting if not _try_count(t)]
+        if not waiting:
+            return _NewPlan(nxt, skip=True)
+    if board_jobs is None:
+        board_jobs = _prefetch_board_deps_for_pool(pid, now)
+    plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True)
+    by_id = {j["job_id"]: j for j in plan}
+    decision = _NewPlan(nxt, first_only=not due)
+    cool_untils: list[float] = []
+    for cand in _ordered_intents(waiting, plan):
+        if (cand.get("next_retry_at") or 0) > now:
+            cool_untils.append(cand["next_retry_at"])
+            continue
+        jid = cand.get("job_id")
+        job = by_id.get(jid)
+        if isinstance(jid, int) and job is None:
+            decision.cancel.append(cand)
+            continue
+        if job and not job["eligible"]:
+            continue
+        choices = normalize_colab_targets(cand.get("targets"), strict=False) or targets
+        if job:
+            choices = [t for t in choices if _job_matches_card(job, t)]
+        if not choices:
+            continue
+        tier, chosen, why = _select_next_colab_tier(choices, grab, now)
+        if chosen is None or tier is None:
+            if why == "all_ineligible":
+                decision.pause.append(cand)
+            elif (until := _parse_cooling_until(why)) is not None:
+                cool_untils.append(until)
+            continue
+        # 队列计划已批量核算准入，最终只为选中的档位复核预留。
+        def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
+        _, max_cu = _effective_job_limits(job["hints"] if job else {}, default_timeout_min=def_tm, default_max_cu=def_cu)
+        ok, reserved, _ = _reserve_cu_check_in_conn(conn, pid, max_cu, now, grab=grab)
+        if ok:
+            decision.choice = cand, tier, chosen, max_cu, reserved
+            decision.next_check = now
+            return decision
+    if cool_untils:
+        if not due and nxt is not None:
+            cool_untils.append(nxt)
+        decision.next_check = min(cool_untils)
+    return decision
+
+
+def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping[str, Any],
+                        targets: list[dict[str, Any]], now: float, configured: int, online: bool) -> float | None:
+    if conn is None or not any(t.get("status") == "waiting" for t in grab["tasks"]):
+        return grab.get("next_check_at")
+    plan = _plan_new(conn, pid, grab, targets, now, prov_online=online, board_jobs=None,
+                     occupied=_occupied_pool_slots_in_conn(conn, pid, grab, now),
+                     max_c=effective_cap(configured, grab, new_at=now))
+    if plan.choice is None and plan.next_check is not None and plan.next_check <= now:
+        return None
+    return plan.next_check
 
 
 def _tick_pool_dispatch_new_in_tx(
@@ -607,7 +743,6 @@ def _tick_pool_dispatch_new_in_tx(
     *,
     prov_online: bool,
     occupied: int,
-    has_reconcile_block: bool,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
     now: float,
     rng: random.Random | None,
@@ -615,131 +750,78 @@ def _tick_pool_dispatch_new_in_tx(
 ) -> bool:
     """单池抢卡节拍后半段：按当前公平排位派发，落库 submitting + op_id 并事务化登记 `new`（P1-08/P1-N07）。"""
     ts = round(now)
-    if grab.get("lease_frozen"):
-        return False
-    rl_until = grab.get("rate_limit_until")
-    in_rl = isinstance(rl_until, (int, float)) and now < float(rl_until)
-    nxt_chk = grab.get("next_check_at")
-    due_chk = (not isinstance(nxt_chk, (int, float))) or now >= float(nxt_chk)
-    waiting = [t for t in grab["tasks"] if t.get("status") == "waiting"]
-    changed = False
-
-    if prov_online and waiting and not has_reconcile_block and not in_rl and due_chk and occupied < max_c:
-        # 申请等待期间权重、用量、队内位置都可能改变，按本轮计划关联意图。
-        plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True)
-        by_id = {j["job_id"]: j for j in plan}
-        waiting = _ordered_intents(waiting, plan)
-        cool_untils: list[float] = []
-        non_cool_skip = False
-        for cand in waiting:
-            nretry = cand.get("next_retry_at")
-            if isinstance(nretry, (int, float)) and now < float(nretry):
-                non_cool_skip = True
-                continue
-            cjid = cand.get("job_id")
-            sched_j: dict[str, Any] | None = None
-            if isinstance(cjid, int):
-                sched_j = by_id.get(cjid)
-                if sched_j is None:
-                    cand["status"] = "cancelled"
-                    cand["done_at"] = ts
-                    cand["updated_at"] = ts
-                    cand["rev"] = int(cand.get("rev") or 0) + 1
-                    cand["last_note"] = "原队列任务已不再等待，自动取消抢卡意图"
-                    changed = True
-                    continue
-                if not sched_j["eligible"]:
-                    non_cool_skip = True
-                    continue
-            # 在落库 submitting 与 new 发件箱的同一事务内做并发 CU 余额预留防超订
-            def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
-            _, eff_max_cu = _effective_job_limits(sched_j["hints"] if sched_j else {}, default_timeout_min=def_tm, default_max_cu=def_cu)
-            cu_ok, res_cu, _cu_why = _reserve_cu_check_in_conn(conn, pid, eff_max_cu, now, grab=grab)
-            if not cu_ok:
-                non_cool_skip = True
-                continue
-            c_targets = normalize_colab_targets(cand.get("targets"), strict=False) or targets
-            # 按任务行尾 gpu=/high_mem= 提示过滤抢卡档位
-            if sched_j is not None:
-                c_targets = [t_it for t_it in c_targets if _job_matches_card(sched_j, t_it)]
-                if not c_targets:
-                    non_cool_skip = True
-                    continue
-            tier_i, chosen, skip_why = _select_next_colab_tier(c_targets, grab, now)
-            if chosen is None:
-                if skip_why == "all_ineligible":
-                    cand["status"] = "paused"
-                    cand["last_reason"] = "ineligible_400"
-                    cand["last_note"] = "全部配置档位均无订阅资格（400），已自动暂停"
-                    cand["updated_at"] = ts
-                    cand["rev"] = int(cand.get("rev") or 0) + 1
-                    changed = True
-                else:
-                    cu = _parse_cooling_until(skip_why)
-                    if cu is not None:
-                        cool_untils.append(cu)
-                    else:
-                        non_cool_skip = True
-                continue
-            op_id = f"new-{secrets.token_hex(6)}"
-            sname = _new_managed_session_name(owner)
-            grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
-            cand["status"] = "submitting"
-            cand["try_count"] = int(cand.get("try_count") or 0) + 1
-            # 发起全新尝试前清理旧尝试遗留的取消/收编标记，防止永久拦截新派单
-            cand.pop("cancel_requested", None)
-            cand.pop("cancel_op_id", None)
-            cand.pop("absorbed_by_session", None)
-            cand["matched_target"] = {"accel": chosen["accel"], "high_mem": bool(chosen["high_mem"]), "tier": tier_i}
-            init_prov_base = _provider_sample_baseline(pid, grab)
-            cand["attempt"] = {
-                "op_id": op_id,
-                "session_name": sname,
-                "tier": tier_i,
-                "accel": chosen["accel"],
-                "high_mem": bool(chosen["high_mem"]),
-                "submit_sent": True,
-                "submit_at": round(float(now), 6),
-                "refused": False,
-                "control_gen": grab["control_gen"],
-                "stage": "submitting",
-                **({"max_cu": eff_max_cu} if eff_max_cu is not None else {}),
-                **({"reserved_cu": res_cu} if res_cu > 0.0 else {}),
-            }
-            if _has_provider_baseline(init_prov_base):
-                cand["attempt"]["prov_base"] = init_prov_base
-            cand["last_note"] = f"已落库提交意图（{op_id}），向供给侧申请 {chosen['accel']}{' 高内存' if chosen['high_mem'] else ''}"
-            cand["updated_at"] = ts
-            cand["rev"] = int(cand.get("rev") or 0) + 1
-            grab["last_check"] = {"t": ts, "dispatched": op_id, "tier": tier_i, "accel": chosen["accel"]}
-            grab["next_check_at"] = FG.next_random_check_at(now, grab["settings"], rng=rng)
-            _queue_outbox_in_tx(
-                grab,
-                "new",
-                {
-                    "pool_id": pid,
-                    "task_id": cand["id"],
-                    "session_name": sname,
-                    "accel": chosen["accel"],
-                    "high_mem": bool(chosen["high_mem"]),
-                    "tier": tier_i,
-                },
-                op_id,
-                now,
-            )
-            pool_res["dispatched"].append({"op_id": op_id, "task_id": cand["id"], "session_name": sname, "accel": chosen["accel"]})
-            return True
-        if cool_untils and not non_cool_skip:
-            nxt = round(min(cool_untils))
-            if grab.get("next_check_at") != nxt:
-                grab["next_check_at"] = nxt
-                changed = True
-    elif waiting:
-        prev_nxt = grab.get("next_check_at")
-        _schedule_colab_next_check(grab, targets, now, rng=rng)
-        if grab.get("next_check_at") != prev_nxt:
-            changed = True
-    return changed
+    decision = _plan_new(conn, pid, grab, targets, now, prov_online=prov_online, occupied=occupied,
+                         max_c=max_c, board_jobs=board_jobs)
+    prev = grab.get("next_check_at")
+    if decision.skip:
+        if not grab.get("lease_frozen") and any(t.get("status") == "waiting" for t in grab["tasks"]):
+            _schedule_colab_next_check(grab, targets, now, rng=rng)
+        return prev != grab.get("next_check_at")
+    for cand in decision.cancel:
+        cand.update(status="cancelled", done_at=ts, updated_at=ts, rev=cand["rev"] + 1,
+                    last_note="原队列任务已不再等待，自动取消抢卡意图")
+    for cand in decision.pause:
+        cand.update(status="paused", last_reason="ineligible_400", updated_at=ts, rev=cand["rev"] + 1,
+                    last_note="全部配置档位均无订阅资格（400），已自动暂停")
+    if not decision.choice:
+        # 首枪的解冷时刻只用于显示，不能提前唤醒其他任务的随机重试。
+        if not decision.first_only:
+            grab["next_check_at"] = decision.next_check
+        return bool(decision.cancel or decision.pause or prev != grab.get("next_check_at"))
+    cand, tier_i, chosen, eff_max_cu, res_cu = decision.choice
+    op_id = f"new-{secrets.token_hex(6)}"
+    sname = _new_managed_session_name(owner)
+    grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
+    cand["status"] = "submitting"
+    cand["try_count"] = int(cand.get("try_count") or 0) + 1
+    # 发起全新尝试前清理旧尝试遗留的取消/收编标记，防止永久拦截新派单
+    cand.pop("cancel_requested", None)
+    cand.pop("cancel_op_id", None)
+    cand.pop("absorbed_by_session", None)
+    cand["matched_target"] = {"accel": chosen["accel"], "high_mem": bool(chosen["high_mem"]), "tier": tier_i}
+    init_prov_base = _provider_sample_baseline(pid, grab)
+    cand["attempt"] = {
+        "op_id": op_id,
+        "session_name": sname,
+        "tier": tier_i,
+        "accel": chosen["accel"],
+        "high_mem": bool(chosen["high_mem"]),
+        "submit_sent": True,
+        "submit_at": round(float(now), 6),
+        "refused": False,
+        "control_gen": grab["control_gen"],
+        "stage": "submitting",
+        **({"max_cu": eff_max_cu} if eff_max_cu is not None else {}),
+        **({"reserved_cu": res_cu} if res_cu > 0.0 else {}),
+    }
+    if occupied == grab.get("detected_cap"):
+        cand["attempt"]["probe_from"] = occupied
+        cand["attempt"]["probe_due"] = grab["next_probe_at"]
+        # 超时、丢回执和未知异常也只能消耗一次试探机会。
+        grab["next_probe_at"] = now + _probe_delay(occupied)
+    if _has_provider_baseline(init_prov_base):
+        cand["attempt"]["prov_base"] = init_prov_base
+    cand["last_note"] = f"已落库提交意图（{op_id}），向供给侧申请 {chosen['accel']}{' 高内存' if chosen['high_mem'] else ''}"
+    cand["updated_at"] = ts
+    cand["rev"] = int(cand.get("rev") or 0) + 1
+    grab["last_check"] = {"t": ts, "dispatched": op_id, "tier": tier_i, "accel": chosen["accel"]}
+    grab["next_check_at"] = FG.next_random_check_at(now, grab["settings"], rng=rng)
+    _queue_outbox_in_tx(
+        grab,
+        "new",
+        {
+            "pool_id": pid,
+            "task_id": cand["id"],
+            "session_name": sname,
+            "accel": chosen["accel"],
+            "high_mem": bool(chosen["high_mem"]),
+            "tier": tier_i,
+        },
+        op_id,
+        now,
+    )
+    pool_res["dispatched"].append({"op_id": op_id, "task_id": cand["id"], "session_name": sname, "accel": chosen["accel"]})
+    return True
 
 
 def colab_grab_tick(
@@ -780,8 +862,9 @@ def colab_grab_tick(
             row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             if row is None:
                 continue
-            owner, max_c, idle_s = str(row[1]), int(row[3]), int(row[8])
+            owner, idle_s = str(row[1]), int(row[8])
             pstate, grab = _pool_grab(row)
+            max_c = effective_cap(int(row[3]), grab, new_at=now)
             targets = _pool_effective_targets(row, grab)
             changed = False
 
@@ -795,7 +878,7 @@ def colab_grab_tick(
             elif grab.get("lease_owner") != prev_lo:
                 changed = True
 
-            c1, occupied, has_rec = _tick_pool_timeouts_and_absorb_in_tx(
+            c1, occupied = _tick_pool_timeouts_and_absorb_in_tx(
                 conn, pid, owner, max_c, idle_s, targets, grab, pstat, now,
                 board_jobs=board_jobs, events=events, pool_res=pool_res,
                 pending_bindings=pending_bindings, pending_finish_recs=pending_finish_recs,
@@ -803,7 +886,7 @@ def colab_grab_tick(
             )
             c2 = _tick_pool_dispatch_new_in_tx(
                 conn, pid, owner, max_c, targets, grab,
-                prov_online=prov_online, occupied=occupied, has_reconcile_block=has_rec,
+                prov_online=prov_online, occupied=occupied,
                 board_jobs=board_jobs, now=now, rng=rng, pool_res=pool_res,
             )
             if changed or c1 or c2:
@@ -1565,7 +1648,7 @@ def adopt_manual_session(
     instance_id: str | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """将本账号在线手工 `colab launch` 热卡一键收编为池 `warm_idle` 热卡（防抢在途实例、幂等防覆盖、严守 max_concurrent，P1-01/P1-02/P1-03）。"""
+    """将本账号在线手工 `colab launch` 热卡一键收编为池 `warm_idle` 热卡（防抢在途实例、幂等防覆盖、严守 effective_cap，P1-01/P1-02/P1-03）。"""
     LS.need("收编手工 Colab 热卡")
     ensure_migrated()
     pid = need_pool_member(pool_id, who)

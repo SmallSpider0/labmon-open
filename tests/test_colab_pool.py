@@ -566,7 +566,7 @@ class ColabPoolRedTeamLifecycleAndMigrationTest(MediumTest):
 
     def test_attempt_and_lease_cas_idempotency_and_capacity(self) -> None:
         alice = _ident("alice")
-        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 1}, who=alice, t=T0)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
         a1 = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", t=T0)
