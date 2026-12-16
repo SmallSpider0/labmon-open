@@ -17,8 +17,9 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
+from .schedule import _ordered_intents
 from .attempts import (
-    _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _job_schedulable_in_conn,
+    _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
     _prefetch_board_deps_for_pool, _record_attempt_finish_in_tx, _set_attempt_kill_stage_in_tx,
 )
@@ -497,7 +498,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     pending_lease_starts: list[dict[str, Any]] | None = None,
     pending_lease_resets: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, int, bool]:
-    """单池抢卡节拍前半段：唯一消费快照、超时 submitting 冻结、止损巡检、热卡 Absorb（零双算容量）与动态 pos 建抢卡意图。"""
+    """单池抢卡节拍前半段：唯一消费快照、超时 submitting 冻结、止损巡检、热卡 Absorb（零双算容量）与公平选单建抢卡意图。"""
     ts = round(now)
     prov_online = bool(pstat["online"] and pstat["reconciled"])
     changed = False
@@ -551,20 +552,22 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             else:
                 sup_jids.add(int(k))
 
+    has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
+    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
+    if occupied >= max_c or has_reconcile_block or grab.get("lease_frozen"):
+        return changed, occupied, has_reconcile_block
     active_task_jids = {
         int(t["job_id"]) for t in grab["tasks"]
         if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
     }
     next_job = _next_queued_job_in_conn(
-        conn, pid, grab=grab,
+        conn, pid, grab=grab, targets=targets,
         exclude_job_ids=bound_jids | active_task_jids | sup_jids,
         include_inflight_grabs=True,
         board_jobs=board_jobs,
         now=now,
     )
-    has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
-    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
-    if next_job is not None and occupied < max_c and not has_reconcile_block and not grab.get("lease_frozen"):
+    if next_job is not None:
         wait_h = (grab.get("settings") or {}).get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"])
         exp_at = (ts + int(wait_h) * 3600) if wait_h else None
         grab["tasks"].append({
@@ -594,28 +597,6 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     return changed, occupied, has_reconcile_block
 
 
-def _sort_waiting_grabs_in_conn(conn: sqlite3.Connection, pid: str, waiting: list[dict[str, Any]]) -> None:
-    """动态按最新数据库 pos ASC + 优先级排序待抢任务。"""
-    pos_map: dict[int, tuple[int, int]] = {}
-    w_jids = [int(t["job_id"]) for t in waiting if isinstance(t.get("job_id"), int)]
-    if w_jids:
-        qs = ",".join("?" for _ in w_jids)
-        for jid_r, qid_r, pos_r in conn.execute(
-            f"SELECT job_id, queue_id, pos FROM colab_jobs WHERE pool_id = ? AND job_id IN ({qs})",
-            [pid, *w_jids],
-        ).fetchall():
-            pos_map[int(jid_r)] = (int(qid_r), int(pos_r))
-
-    def _cand_sort_key(t: dict[str, Any]) -> tuple[Any, ...]:
-        prio = FG.task_priority(t)
-        jid_v = t.get("job_id")
-        if isinstance(jid_v, int) and jid_v in pos_map:
-            return (prio, pos_map[jid_v][1], int(t.get("created_at") or 0), str(t.get("id") or ""))
-        return (prio, 10**9, int(t.get("created_at") or 0), str(t.get("id") or ""))
-
-    waiting.sort(key=_cand_sort_key)
-
-
 def _tick_pool_dispatch_new_in_tx(
     conn: sqlite3.Connection,
     pid: str,
@@ -632,7 +613,7 @@ def _tick_pool_dispatch_new_in_tx(
     rng: random.Random | None,
     pool_res: dict[str, Any],
 ) -> bool:
-    """单池抢卡节拍后半段：动态按最新队列 pos ASC + 优先级排序，落库 submitting + op_id 并事务化登记 `new`（P1-08/P1-N07）。"""
+    """单池抢卡节拍后半段：按当前公平排位派发，落库 submitting + op_id 并事务化登记 `new`（P1-08/P1-N07）。"""
     ts = round(now)
     if grab.get("lease_frozen"):
         return False
@@ -641,11 +622,13 @@ def _tick_pool_dispatch_new_in_tx(
     nxt_chk = grab.get("next_check_at")
     due_chk = (not isinstance(nxt_chk, (int, float))) or now >= float(nxt_chk)
     waiting = [t for t in grab["tasks"] if t.get("status") == "waiting"]
-    if waiting:
-        _sort_waiting_grabs_in_conn(conn, pid, waiting)
     changed = False
 
     if prov_online and waiting and not has_reconcile_block and not in_rl and due_chk and occupied < max_c:
+        # 申请等待期间权重、用量、队内位置都可能改变，按本轮计划关联意图。
+        plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True)
+        by_id = {j["job_id"]: j for j in plan}
+        waiting = _ordered_intents(waiting, plan)
         cool_untils: list[float] = []
         non_cool_skip = False
         for cand in waiting:
@@ -656,8 +639,8 @@ def _tick_pool_dispatch_new_in_tx(
             cjid = cand.get("job_id")
             sched_j: dict[str, Any] | None = None
             if isinstance(cjid, int):
-                still_q = conn.execute("SELECT 1 FROM colab_jobs WHERE job_id = ? AND status = 'queued'", (cjid,)).fetchone()
-                if still_q is None:
+                sched_j = by_id.get(cjid)
+                if sched_j is None:
                     cand["status"] = "cancelled"
                     cand["done_at"] = ts
                     cand["updated_at"] = ts
@@ -665,10 +648,7 @@ def _tick_pool_dispatch_new_in_tx(
                     cand["last_note"] = "原队列任务已不再等待，自动取消抢卡意图"
                     changed = True
                     continue
-                sched_j = _job_schedulable_in_conn(
-                    conn, pid, cjid, grab=grab, include_inflight_grabs=True, board_jobs=board_jobs, now=now,
-                )
-                if sched_j is None:
+                if not sched_j["eligible"]:
                     non_cool_skip = True
                     continue
             # 在落库 submitting 与 new 发件箱的同一事务内做并发 CU 余额预留防超订
@@ -1858,6 +1838,7 @@ def control_colab_grab_task(
         if not (pstat.get("online") and pstat.get("reconciled")):
             raise ColabPoolError(409, "本机供给端未连入或尚未完成启动核对，暂不可立即试抢")
 
+    deps = _prefetch_board_deps_for_pool(pid, now) if action == "try_now" and not tid else None
     with DB.colab_write_tx(f"Colab 池抢卡 {action}") as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if row is None:
@@ -1865,8 +1846,8 @@ def control_colab_grab_task(
         pstate, grab = _pool_grab(row)
         if action == "try_now" and not tid:
             waiting_tasks = [x for x in grab["tasks"] if x.get("status") == "waiting"]
-            waiting_tasks.sort(key=FG.task_sort_key)
-            task = waiting_tasks[0] if waiting_tasks else None
+            plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=deps, now=now)
+            task = next(iter(_ordered_intents(waiting_tasks, plan)), None)
         else:
             task = next((x for x in grab["tasks"] if str(x.get("id") or "") == tid), None)
         if task is None:

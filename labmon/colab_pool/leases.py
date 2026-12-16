@@ -317,6 +317,7 @@ def _reserve_warm_card_launch_in_tx(
             "attempt_id": aid,
             "lease_id": lid,
             "lease_gen": init_gen,
+            "est_min": job.get("est_min"),
             "timeout_min": eff_tm,
             "max_cu": max_cu_v,
             "par": int(job.get("par") or 1),

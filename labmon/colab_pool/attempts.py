@@ -23,10 +23,11 @@ from .model import (
     ColabPoolError, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
-    _provider_sample_baseline, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
+    _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name,
 )
-from .pools import _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated
+from .schedule import _job_matches_card, _rank_and_forecast, _Slot
+from .pools import _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
 def _is_project_archived(project: str) -> bool:
@@ -149,43 +150,6 @@ def _build_kill_stages(stage: str, *, release: bool) -> dict[str, Any]:
             for i, s in enumerate(order)
         ],
     }
-
-
-def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
-    """统一校验待跑任务与目标 Colab 卡的 CPU/GPU 类型、GPU 数量、型号与 high_mem 要求（#1171 / P1-M）。"""
-    hints = _mapping_or_empty(job.get("hints"))
-    if hints.get("gpu_conflict"):
-        return False
-    raw_ngpu = hints.get("ngpu", 1)
-    ngpu = int(raw_ngpu) if isinstance(raw_ngpu, (int, float)) and not isinstance(raw_ngpu, bool) else 1
-    # Colab 池单实例最多 1 张 GPU：ngpu > 1 的多卡任务绝不匹配任何单卡 Colab
-    if ngpu > 1:
-        return False
-    want_gpu = hints.get("gpu")
-    wg_low = want_gpu.strip().lower() if isinstance(want_gpu, str) and want_gpu.strip() else ""
-    if wg_low in ("none", "cpu") and ngpu >= 1:
-        return False
-    if wg_low and wg_low not in ("none", "cpu") and ngpu == 0:
-        return False
-    if not isinstance(card, Mapping):
-        return True
-    card_acc = str(card.get("accel") or "CPU").strip()
-    card_canon = _ACCEL_CANON.get(card_acc.lower(), card_acc.upper())
-    is_cpu_card = (card_canon == "CPU")
-    if wg_low:
-        if wg_low in ("none", "cpu"):
-            if not is_cpu_card:
-                return False
-        else:
-            want_canon = _ACCEL_CANON.get(wg_low, str(want_gpu).strip().upper())
-            if card_canon != want_canon:
-                return False
-    elif ngpu >= 1 and is_cpu_card:
-        # 未写 gpu= 但任务需要 GPU（缺省 ngpu=1），绝不匹配纯 CPU 卡
-        return False
-    if hints.get("high_mem") is True and not bool(card.get("high_mem")):
-        return False
-    return True
 
 
 def _is_cpu_only_hints(hints: Mapping[str, Any] | None) -> bool:
@@ -1144,21 +1108,47 @@ def _next_queued_job_in_conn(
     card: Mapping[str, Any] | None = None,
     check_cu_budget: bool = True,
     now: float | None = None,
+    targets: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """按队列顺序 pos 优先挑选池内下一条可调度 queued 任务（严格遵守 par、硬件匹配、CU 预留、在途抢卡与 after=/afterany= 依赖，P1-08/P1-N07/#1171）。"""
+    """真实选单只取统一排位中的首个可运行候选。"""
+    plan = _queue_plan_in_conn(
+        conn, pid, grab=grab, exclude_job_ids=exclude_job_ids, include_inflight_grabs=include_inflight_grabs,
+        exclude_task_id=exclude_task_id, board_jobs=board_jobs, card=card, check_cu_budget=check_cu_budget, now=now, targets=targets,
+    )
+    return plan[0] if plan else None
+
+
+def _queue_plan_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    *,
+    grab: Mapping[str, Any] | None = None,
+    exclude_job_ids: set[int] | frozenset[int] = frozenset(),
+    include_inflight_grabs: bool = True,
+    exclude_task_id: str | None = None,
+    board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    card: Mapping[str, Any] | None = None,
+    check_cu_budget: bool = True,
+    now: float | None = None,
+    slots: list[_Slot] | None = None,
+    fairness: Mapping[str, Any] | None = None,
+    include_blocked: bool = False,
+    targets: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """批量判定准入。真放行按当前容量筛选，预览额外保留受阻任务并模拟队列并行度。"""
     excl = set(exclude_job_ids)
     if grab is not None:
         excl |= _launching_job_ids(grab)
     rows = conn.execute(
         "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
-        "j.created_at, j.pos, j.est_min, j.hints_json, q.par "
+        "j.created_at, j.pos, j.est_min, j.hints_json, q.par, j.last_host, j.current_attempt_id, j.gpu_n "
         "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
         "WHERE j.pool_id = ? AND j.status = 'queued' "
         "ORDER BY j.queue_id ASC, j.pos ASC, j.job_id ASC",
         (pid,),
     ).fetchall()
     if not rows:
-        return None
+        return []
     q_busy = _queue_busy_counts_in_conn(
         conn, pid, grab,
         include_inflight_grabs=include_inflight_grabs,
@@ -1169,7 +1159,9 @@ def _next_queued_job_in_conn(
     # 单次候选筛选仅预取一次池余额、预留总量、可撤销抢卡自占预留与池默认配置，杜绝 N+1 与自占预算误拒
     excl_tids = {exclude_task_id} if exclude_task_id else frozenset()
     def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
-    bal_cu = _pool_balance_cu_in_conn(conn, pid) if check_cu_budget else None
+    prow = _provider_row(conn, pid)
+    ps = _json_loads_dict(prow[0]) if prow else {}
+    bal_cu = _pool_balance_cu_in_conn(conn, pid, ps=ps) if check_cu_budget else None
     res_cu = _reserved_cu_in_conn(conn, pid, eff_now, grab=grab, exclude_task_ids=excl_tids) if (check_cu_budget and bal_cu is not None) else 0.0
     self_grab_cu_by_jid: dict[int, float] = {}
     if check_cu_budget and bal_cu is not None and not include_inflight_grabs and isinstance(grab, Mapping):
@@ -1190,44 +1182,37 @@ def _next_queued_job_in_conn(
                     gjid = int(gt["job_id"])
                     self_grab_cu_by_jid[gjid] = self_grab_cu_by_jid.get(gjid, 0.0) + float(rcu_g)
 
-    per_queue_best: dict[int, tuple[float, int, dict[str, Any]]] = {}
-    queue_earliest_created: dict[int, float] = {}
+    if fairness is None:
+        members = [str(r[0]) for r in conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,))]
+        if not any(is_owner(pid, member) for member in members):
+            members.append(colab_pool_owner(pid) or "")
+        fairness = _member_fairness(conn, pid, eff_now, members, ps)
+    weights = {k.lower(): w for k, w in fairness["member_weights"].items()}
+    usage = {k.lower(): u for k, u in fairness["member_cu_7d"].items()}
+    archived = PJ.archived()
+    jobs = []
     for r in rows:
-        qid = int(r[1])
-        ct = float(r[8] or 0)
-        if qid not in queue_earliest_created or ct < queue_earliest_created[qid]:
-            queue_earliest_created[qid] = ct
-        if qid in per_queue_best:
-            continue
-        jid = int(r[0])
-        if jid in excl:
-            continue
         job = _row_to_sched_job(r, pid)
-        if q_busy.get(qid, 0) >= job["par"]:
-            continue
-        if _is_project_archived(job["project"]):
-            continue
-        if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
-            continue
-        if not _job_matches_card(job, card):
-            continue
-        if check_cu_budget:
-            _, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
-            if max_cu is not None:
-                eff_res_cu = max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0))
-                ok_cu, _, _ = _reserve_cu_check_in_conn(
-                    conn, pid, max_cu, eff_now, balance_cu=bal_cu, reserved_cu=eff_res_cu,
-                )
-                if not ok_cu:
-                    continue
-        if not _deps_satisfied_for_job(qid, job["project"], job["hints"], by_q, by_proj, board_jobs=board_jobs):
-            continue
-        per_queue_best[qid] = (queue_earliest_created[qid], qid, job)
-
-    if not per_queue_best:
-        return None
-    best = min(per_queue_best.values(), key=lambda x: (x[0], x[1]))
-    return best[2]
+        jid, qid, project = job["job_id"], job["queue_id"], job["project"]
+        user = job["submitted_by"].lower()
+        timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
+        eligible = (
+            jid not in excl and user in weights and project not in archived
+            and (slots is not None or q_busy.get(qid, 0) < job["par"])
+            and _job_matches_card(job, card)
+            and (targets is None or any(_job_matches_card(job, t) for t in targets))
+            and _deps_satisfied_for_job(qid, project, job["hints"], by_q, by_proj, board_jobs=board_jobs)
+        )
+        if eligible and check_cu_budget and max_cu is not None:
+            eligible, _, _ = _reserve_cu_check_in_conn(
+                conn, pid, max_cu, eff_now, balance_cu=bal_cu,
+                reserved_cu=max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0)),
+            )
+        if eligible or slots is not None or include_blocked:
+            job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
+                       member_cu_7d=usage.get(user, 0.0), last_host=r[13], attempt_id=r[14], gpu_n=r[15])
+            jobs.append(job)
+    return _rank_and_forecast(jobs, eff_now, slots, q_busy, excl)
 
 
 def _occupied_pool_slots_in_conn(

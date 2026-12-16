@@ -131,7 +131,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/ephemeral/push`（推模式临时主机心跳上报） | `project`；校验 `project` 归属（`users.need_project`），单请求 ≤ 128 KiB，仅主服务可写 |
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见；底层统一落盘至本人默认 1 人池 `colab:<user>`（SQLite v5） |
 | `GET /api/colab/pools`、`GET /api/colab/pools/colab:<owner>`、`GET /api/colab/pools/colab:<owner>/ledger`、`GET /api/colab/pools/colab:<owner>/series?range=24h\|7d\|30d`（兼容 `?win=`）（统一 Colab 池列表、详情、按人 CU 拆账与历史趋势） | `read`；`own="colab_pool"`：仅池成员可见（非成员含非成员管理员一律回 403 防枚举）；列表仅返回本人所属池（`GET /api/colab/pools` 纳入 `serve.CLI_READS`，备机回 409 `standby` 供客户端切主读实时状态）；每条池记录透出 `is_owner`/`role`（`"owner"\|"member"`）、`virtual`（区分未接入虚拟默认池与已持久化池）、`effective_targets`（生效 GPU 档位列表）与 `host_summary.active_cards_count`（含运行中与空闲的活跃热卡数）；池详情对池主返回完整状态（含 `lots`/`subscription`）、对其他成员仅返回明确共享摘要字段与 `drive_summary`（`shared`/`by_user`/`trash` 均以字节计并带实时 `in_pool` 与 `at`/`truncated`，不暴露订阅或个人批次明细）；`/ledger` 返回万分之一 CU 整数守恒估算拆账（`pool_job`/`pool_idle`/`personal`/`external`）；`/series` 按本地时间对齐时段，只计至查询时刻。按人统计 CU 与去重后的占卡时长，排除纯 CPU 任务。每台实例的 GPU 与显存利用率分别优先取曲线，其次用任务用量、实时快照，无样本处留空 |
-| `POST /api/colab/pools/colab:<owner>/(config\|members/add\|members/remove)`、`POST /api/colab/pools/colab:<owner>/drive`（Colab 池配置、任意多成员管理与 Drive 按人摘要上报） | `project` 或浏览器会话；`config`/`members/*` 走 `own="colab_pool_owner"`（仅池主可改；`config` 支持 `label`、`max_concurrent`、`gpu_order`、`high_mem`、`default_timeout_min`、`default_max_cu`、`idle_release_s`、`targets` 与 `require_drive_sync` 布尔开关——控制切单/释卡前是否强制核验 Drive 同步收敛，仅配置供给端 `--drive-remote`/`--pool-root` 不自动开启；支持任意多位互信成员无 2 人上限，移除同事务取消其待跑任务、清除在停重排标记并将运行中任务转 `stopping`，递增成员版本使总览/项目/等待即时收敛，原提交者离池后禁止重跑），`drive` 走 `own="colab_pool"`（仅池成员可报，事务内增量合并、严格校验非负整数与用户名规范去重，支持任意多成员并在序列化超 8 KiB 请求体预算时按字节倒序保头截断长尾、持久化保留 `truncated: true` 标记供后续重读与分批汇总识别）；仅主服务可写（`lease.need`） |
+| `POST /api/colab/pools/colab:<owner>/(config\|members/add\|members/remove)`、`POST /api/colab/pools/colab:<owner>/drive`（Colab 池配置、任意多成员管理与 Drive 按人摘要上报） | `project` 或浏览器会话；`config`/`members/*` 走 `own="colab_pool_owner"`（池主可改，管理员仅可代改[成员权重](#colab-池成员权重与排队预估)；`config` 支持 `member_weights`、`label`、`max_concurrent`、`gpu_order`、`high_mem`、`default_timeout_min`、`default_max_cu`、`idle_release_s`、`targets` 与 `require_drive_sync` 布尔开关——控制切单/释卡前是否强制核验 Drive 同步收敛，仅配置供给端 `--drive-remote`/`--pool-root` 不自动开启；支持任意多位互信成员无 2 人上限，移除同事务取消其待跑任务、清除在停重排标记并将运行中任务转 `stopping`，递增成员版本使总览/项目/等待即时收敛，原提交者离池后禁止重跑），`drive` 走 `own="colab_pool"`（仅池成员可报，事务内增量合并、严格校验非负整数与用户名规范去重，支持任意多成员并在序列化超 8 KiB 请求体预算时按字节倒序保头截断长尾、持久化保留 `truncated: true` 标记供后续重读与分批汇总识别）；仅主服务可写（`lease.need`） |
 | `GET /api/colab/pools/colab:<owner>/host`、`POST /api/colab/pools/colab:<owner>/adopt`（Colab 池供给侧状态、托管/手工热卡与一键收编） | `host` 需 `read`、`adopt` 需 `project` 或浏览器会话，均走 `own="colab_pool"`（池主与任意授权池成员可见可操作，非成员含非成员管理员回 403）；仅供给侧在线且已对账时允许收编本账号在线手工会话为池 `warm_idle` 热卡，命中排队任务立即改绑并取消原抢卡意图；未收编的个人手工会话绝不自动停卡或下发任务 |
 | `POST /api/colab/pools/colab:<owner>/provider/token`、`POST /api/colab/pools/colab:<owner>/grab/(settings\|pause\|resume\|cancel\|reconcile\|try_now)`、`POST /api/colab/pools/colab:<owner>/cards/release`、`POST /api/colab/pools/colab:<owner>/sync`（供给侧令牌、自动抢卡控制、空闲热卡释卡与即时同步） | `project` 或浏览器会话，`own="colab_pool_owner"`（仅池主，均受 `lease.need` 约束）；令牌仅存 SHA-256 哈希（`lmcp_` 前缀，与用户令牌及 `lma_` 主机令牌隔离），支持颁发、轮换与即时撤销；抢卡控制支持多档位 `targets=[{accel, high_mem}]`、随机巡检间隔、默认无限守候（`default_wait_h` 缺省 `null`，界面回显 `0`，显式正整数 1–720 小时生效，不影响 SCM 算力池默认 48 小时）、412 满卡默认冷却 30 秒且全档冷却时 `next_check_at` 对齐最早解冷时刻重试（429 保持 60s→900s 指数退避）、`try_now` 立即试抢（供给端离线、切主冻结或 429 限流冷却期回 409）与异常任务只读对账，严禁跳过对账直接取消或恢复在途提交任务；`cards/release` 仅允许释放 `warm_idle` 受管热卡（复用两阶段释卡）；`sync` 向在线供给端下发白名单 `sessions` + `usage` 只读同步指令（15 秒防连刷节流） |
 | `GET /api/colab/provider/poll`、`POST /api/colab/provider/(heartbeat\|ack)`（Colab 供给侧本机守护出站 HTTPS 长轮询通道） | 专用 `PROVIDER` 作用域（`Authorization: Bearer lmcp_...`，与用户及普通主机 Agent 彻底隔离；仅主看板受理，备机返回 409 `standby` 触发多入口自动切流）；仅允许硬编码白名单操作（`ping`/`sessions`/`usage`/`new`/`launch_worker`/`keepalive`/`drive_sync`/`stop`/`adopt_check`），非白名单操作统一 403 拒绝 |
@@ -157,6 +157,23 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 备用的看板服务（[服务租约](deploy.md#主与备用服务租约)）上，除登录、账号（`/api/login|setup|logout|password|tokens/add|revoke`、`/api/users/…`）与部署（`POST /api/admin/deploy`）外的写请求一律回 409，原因写主是谁、何时能接管，带 `"standby": true`（命令行据此接着试 `client.toml` 里的下一个地址，`serve.standby_ok`）；GET 照答（命令行读的 `GET /api/hosts`、`GET /api/projects`、`GET /api/disk`、`GET /api/colab/pools`、`GET /api/queue/(ls|log)`、`GET /api/project/<id>/config`、`GET /api/project/<id>/(status|disk|records)`、`GET /api/client/(wheel|agent.py)`、`GET /api/reports` 除外：同样回 409 `standby`，备用上的登记是旧的，`serve.CLI_READS`），`/` 与 `/overview.json` 的 `server` 换成此刻的主备。
 
 不过时：没登录或凭据失效 401（页面拿到它就回登录页），没权限 403（改口令时原口令不对也是 403：会话还有效），锁着 429，回 `{"error": "一句人话"}`。
+
+### Colab 池成员权重与排队预估
+
+`POST /api/colab/pools/colab:<owner>/config` 的 `member_weights` 是**整表替换**。例如 `{"member_weights":{"demo-a":2,"demo-b":0.5}}`。不传保留原值，空对象恢复全员等权。池主可与其他设置一起提交。具有 `admin` 角色与实际 `admin` 权限的非池主只能单独提交该字段，成功返回 `{"ok":true,"pool":{"pool_id":"colab:demo-a"}}`，不授予额外读取权限。普通成员回 403。键按账号去首尾空白、忽略大小写，限池主与当前成员。重复账号、非成员、非有限正数、超过 1000、保留三位小数后为零均回 400，布尔、字符串及 `null` 也不接受。退池同步删除对应权重。
+
+池列表的 `pools[]`、详情的 `pool` 和 `/overview.json` 的 `colab_pools[]` 均返回以下字段。单人池同构，虚拟默认池权重为 1、消耗为 0。普通成员可见全池顺位与预估，其他提交者的 `project`、`queue`、`name` 置空，热卡、抢卡和账本摘要同步隐藏对应名称。
+
+| 字段 | 类型与含义 |
+|---|---|
+| `member_weights`、`member_cu_7d` | 两个按 `members` 中账号原名索引的数字映射，含池主。缺省权重 1，缺省 CU 0。只计近 7 天账本内归属本人的 `pool_job` 拆账，不计预留、空闲、个人及外部会话 |
+| `waiting_total`、`waiting[]` | 整数总数及最多 50 行预览。先列已锁定的启动预留，再按全池排位，末尾列受阻项。`pool_rank` 为从 1 开始的展示序号 |
+| `waiting[].fair_rank`、`rank_reason` | 候选顺位从 1 开始，理由为 `direct`（唯一候选）、`starvation_guard`（等满 30 分钟优先）、`fair`（用量除以权重升序）、`fifo`（等份额或同人）。锁定和受阻行均为 `null` |
+| `member_cu_7d`、`member_weight`、`wait_s` | 每行提交者的近 7 天 CU、有效权重与自提交起等待的非负整数秒 |
+| `eta_state`、`eta_rough` | `estimated` 表示按现卡推演，`waiting_grab` 表示等抢卡（无卡或没有兼容卡），`blocked` 表示暂不参与推演。布尔值 `eta_rough` 标出本单或前序时长使用了粗估 |
+| `est_start_ts`、`est_end_ts`、`est_slot_host_id`、`est_accel` | 前两项为 Unix 秒，后两项为实例主机 ID 和加速器字符串。四项均可空，未推演时全为 `null`。任务无估时时只给开始时间及卡，结束时间留空，后续按有效超时顺延 |
+
+排位保留同一提交者同一清单的显式位置，跨清单同分按提交时刻和入队编号排序。权重只决定顺序，兼容的空闲卡和剩余并发可直接使用，抢卡仍受供给端、冷却和预算约束。预估按本轮顺序取最早兼容槽，同时满足清单并行上限。运行进度优先，其次用开始时刻加估时，超估按现有延时规则顺延。预测不承诺新卡到达时间，权重、用量、卡和队列变化后重新计算。
 
 ## 立即采集
 

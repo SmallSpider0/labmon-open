@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from .. import config as CF
 from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
@@ -244,6 +245,32 @@ def _shared_provider_summary(pstate: Mapping[str, Any], drive_sum: dict[str, Any
     return out
 
 
+def _member_fairness(
+    conn: sqlite3.Connection, pid: str, now: float, members: Sequence[str], pstate: Mapping[str, Any],
+) -> dict[str, dict[str, float]]:
+    """成员名保留登记大小写。仅计本池任务已拆账的 CU，排除个人、外部及池空闲费用。"""
+    weights = pstate.get("member_weights") or {}
+    ledger = _cu_ledger_in_conn(conn, pid, since=now - 7 * 86400, until=now, limit=0)
+    usage: dict[str, float] = {}
+    for user, amounts in ledger["by_user"].items():
+        key = user.lower()
+        usage[key] = usage.get(key, 0.0) + amounts["pool_job"]
+    return {
+        "member_weights": {u: float(weights.get(u.lower(), 1)) for u in members},
+        "member_cu_7d": {u: round(usage.get(u.lower(), 0.0), 4) for u in members},
+    }
+
+
+def _visible_ledger(ledger: dict[str, Any], viewer: Actor | str | None) -> dict[str, Any]:
+    """成员共享按人统计，明细隐去其他提交者的项目和任务。"""
+    name = _actor_name(viewer)
+    if name and not is_owner(ledger["pool_id"], viewer):
+        for row in ledger["rows"]:
+            if row["user"].lower() != name.lower():
+                row.update(project=None, job_name=None)
+    return ledger
+
+
 def _row_to_pool(
     conn: sqlite3.Connection,
     row: tuple[Any, ...],
@@ -291,6 +318,7 @@ def _row_to_pool(
         "is_owner": is_viewer_owner,
         "role": "owner" if is_viewer_owner else "member",
         "members": members,
+        **_member_fairness(conn, str(pid), now, members, raw_ps),
         "member_details": [
             {"user": str(r[0]), "role": str(r[1]), "added_at": float(r[2]), "added_by": str(r[3])}
             for r in m_rows
@@ -323,7 +351,7 @@ def _row_to_pool(
         "updated_at": float(updated_at),
     }
     if include_ledger:
-        out["cu_summary"] = _cu_ledger_in_conn(conn, str(pid), limit=50)
+        out["cu_summary"] = _visible_ledger(_cu_ledger_in_conn(conn, str(pid), limit=50), for_viewer)
     return out
 
 
@@ -359,6 +387,8 @@ def _virtual_default_pool(
         "is_owner": True,
         "role": "owner",
         "members": members,
+        "member_weights": {canon: 1.0},
+        "member_cu_7d": {canon: 0.0},
         "member_details": [{"user": canon, "role": "owner", "added_at": 0.0, "added_by": canon}],
         "members_ver": 1,
         "shared": False,
@@ -544,12 +574,35 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> li
     return out
 
 
+def can_manage_weights(who: Actor | str | None) -> bool:
+    """管理员代改权重须同时具有管理员角色和实际权限。"""
+    return getattr(who, "role", None) == "admin" and "admin" in getattr(who, "scopes", ())
+
+
+def _checked_weights(conn: sqlite3.Connection, pid: str, raw: object) -> dict[str, int | float]:
+    if not isinstance(raw, dict) or any(v is None for v in raw.values()):
+        raise ColabPoolError(400, "member_weights 须为账号到正数权重的映射")
+    try:
+        weights = CF.check_member_weights(raw, "Colab 池")
+    except (CF.ConfigError, OverflowError) as exc:
+        raise ColabPoolError(400, "成员权重须为大于 0 且不超过 1000 的数字，账号不可重复") from exc
+    if any(w <= 0 for w in weights.values()):
+        raise ColabPoolError(400, "成员权重保留三位小数后须大于 0")
+    # 默认值 1 会被配置校验器省略，成员资格须对原始键逐一检查。
+    members = {str(r[0]).lower() for r in conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,))}
+    members.add(str(colab_pool_owner(pid)).lower())
+    if any(k.strip().lower() not in members for k in raw):
+        raise ColabPoolError(400, "权重仅限池主及已加入的成员")
+    return weights
+
+
 def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
-    """更新 Colab 池配置（仅池主可改；挂主备租约）。"""
+    """更新 Colab 池配置（管理员仅可代改权重，挂主备租约）。"""
     ensure_migrated()
-    pid = need_pool_owner(pool_id, who)
     if not isinstance(body, Mapping):
         raise ColabPoolError(400, "请求体须为 JSON 对象")
+    delegated = can_manage_weights(who) and not is_owner(pool_id, who) and set(body) == {"member_weights"}
+    pid = need_pool_owner(pool_id, None if delegated else who)
     owner = colab_pool_owner(pid)
     assert owner is not None
     now = util.now() if t is None else float(t)
@@ -600,6 +653,8 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         new_req_drive = body["require_drive_sync"]
 
     with DB.colab_write_tx("更新 Colab 池配置") as conn:
+        if delegated and _provider_row(conn, pid) is None:
+            raise ColabPoolError(403, _DENIED_MSG)
         _ensure_pool_row_in_tx(conn, owner, t=now)
         if updates:
             sets = ", ".join(f"{k} = ?" for k in updates)
@@ -608,10 +663,13 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 [*updates.values(), now, pid],
             )
             DB.colab_bump_gen(conn)
-        if new_req_drive is not None:
+        if new_req_drive is not None or "member_weights" in body:
             prow_d = _provider_row(conn, pid)
             pstate_d = _json_loads_dict(prow_d[0] if prow_d else "{}")
-            pstate_d["require_drive_sync"] = new_req_drive
+            if new_req_drive is not None:
+                pstate_d["require_drive_sync"] = new_req_drive
+            if "member_weights" in body:
+                pstate_d["member_weights"] = _checked_weights(conn, pid, body["member_weights"])
             _write_provider_state_in_tx(conn, pid, pstate_d, updated_at=now)
             DB.colab_bump_gen(conn)
         if new_targets is not None:
@@ -634,7 +692,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
-        res = _row_to_pool(conn, row, for_viewer=who)
+        res = {"pool_id": pid} if delegated else _row_to_pool(conn, row, for_viewer=who)
     actor = _actor_name(who) or owner
     log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的配置"}])
     return res
@@ -737,7 +795,7 @@ def _revoke_member_in_tx(
     if prow_rm is not None and (removed or stop_targets):
         pstate_rm, grab_rm = _pool_grab(prow_rm)
         revoked_aids = {str(a) for _, _, a in stop_targets if a}
-        grab_changed_rm = False
+        grab_changed_rm = (pstate_rm.get("member_weights") or {}).pop(target_lower, None) is not None
         for card in (grab_rm.get("warm_cards") or {}).values():
             if not isinstance(card, dict) or card.get("state") != "start_pending":
                 continue
@@ -969,10 +1027,10 @@ def _cu_ledger_in_conn(
     by_user = {us: {k: round(u / float(CU_UNIT_SCALE), 4) for k, u in d.items()} for us, d in by_user_u.items()}
     total_cu = round(total_u / float(CU_UNIT_SCALE), 4)
 
-    raw_rows = conn.execute(
+    raw_rows = [] if not limit else conn.execute(
         f"SELECT id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated "
         f"FROM colab_cu_ledger WHERE {where} ORDER BY t1 DESC, id DESC LIMIT ?",
-        [*params, max(1, min(int(limit), 1000))],
+        [*params, max(0, min(int(limit), 1000))],
     ).fetchall()
     rows = [
         {
@@ -1009,7 +1067,7 @@ def cu_ledger(
     with DB.colab_read_conn() as conn:
         if conn is None:
             return _empty_cu_ledger(pid)
-        return _cu_ledger_in_conn(conn, pid, since=since, until=until, limit=limit)
+        return _visible_ledger(_cu_ledger_in_conn(conn, pid, since=since, until=until, limit=limit), who)
 
 
 def pool_host_summary(

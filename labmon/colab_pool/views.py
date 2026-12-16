@@ -5,7 +5,7 @@ import copy
 import math
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence, cast
 
 from .. import fleetgrab as FG
 from .. import projects as PJ
@@ -14,7 +14,8 @@ from .. import util
 from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from .attempts import _is_cpu_only_hints, active_pool_hosts_map
+from .attempts import _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
+from .schedule import _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
@@ -447,8 +448,7 @@ def _project_lane_jobs(
         eta_ts = None
         rem_min = None
         if st_proj == "running" and start_ts is not None and est_min is not None and est_min > 0:
-            est_end = start_ts + est_min * 60.0
-            eta_ts = est_end if est_end > t else (t + WP.overrun_left(t - start_ts))
+            eta_ts, _ = _running_end(t, start_ts, est_min, (live_j or {}).get("eta_ts"), None)
             rem_min = round(max(0.0, eta_ts - t) / 60.0, 2)
 
         deps_list: list[list[Any]] = []
@@ -969,44 +969,27 @@ def _pool_waiting_preview(
     grab: Mapping[str, Any],
     *,
     limit: int = 50,
+    viewer: Actor | str | None = None,
+    pool: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    online: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
-    """返回 Colab 池当前排队与抢卡中任务预览及全量按人排队计数（对齐 waitingTable 行结构，零写锁）。"""
+    """统一排位后再截取预览，保留全量按人计数，不向成员返回他人任务详情。"""
     if conn is None:
         return [], 0, {}
-    by_user_rows = conn.execute(
-        "SELECT LOWER(COALESCE(submitted_by, '')), COUNT(*) FROM colab_jobs "
-        "WHERE pool_id = ? AND status IN ('queued', 'launching') "
-        "GROUP BY LOWER(COALESCE(submitted_by, ''))",
-        (pid,),
-    ).fetchall()
+    now = util.now() if now is None else now
+    if pool and not pool["job_counts"]["queued"]:
+        return [], 0, {}
+    slots = _forecast_slots(conn, pid, grab, now, online or {})
+    plan = _queue_plan_in_conn(
+        conn, pid, grab=grab, now=now, slots=slots, fairness=pool, include_inflight_grabs=False,
+        board_jobs=_prefetch_board_deps_for_pool(pid, now),
+    )
     queued_by_user: dict[str, int] = {}
-    total = 0
-    for u_low, cnt in by_user_rows:
-        c_i = int(cnt or 0)
-        total += c_i
-        if u_low:
-            queued_by_user[str(u_low)] = c_i
-    if total <= 0:
-        return [], 0, queued_by_user
-    launching_jids = _launching_job_ids(grab)
-    pending_jids: set[int] = set(launching_jids)
-    for wc in (grab.get("warm_cards") or {}).values():
-        if not isinstance(wc, Mapping):
-            continue
-        if wc.get("state") in ("launching", "start_pending"):
-            pj = wc.get("pending_job")
-            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
-                pending_jids.add(int(pj["job_id"]))
-            elif isinstance(wc.get("job_id"), int):
-                pending_jids.add(int(wc["job_id"]))
-    rows = conn.execute(
-        "SELECT j.job_id, j.project, q.jobs_name, j.name, j.submitted_by, j.status, "
-        "j.last_host, j.current_attempt_id, j.gpu_n, j.hints_json, j.created_at, j.updated_at "
-        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
-        "WHERE j.pool_id = ? AND j.status IN ('queued', 'launching') "
-        "ORDER BY CASE WHEN j.status='launching' THEN 0 ELSE 1 END, j.queue_id ASC, j.pos ASC, j.job_id ASC LIMIT ?",
-        (pid, max(1, int(limit))),
-    ).fetchall()
+    for job in plan:
+        key = job["submitted_by"].lower()
+        queued_by_user[key] = queued_by_user.get(key, 0) + 1
+    pending_jids = _launching_job_ids(grab)
     grab_by_job: dict[int, Mapping[str, Any]] = {}
     for t_item in grab.get("tasks") or []:
         if isinstance(t_item, Mapping) and t_item.get("status") not in FG.TERMINAL_STATUSES:
@@ -1014,14 +997,13 @@ def _pool_waiting_preview(
             if isinstance(jid, int):
                 grab_by_job[jid] = t_item
     items: list[dict[str, Any]] = []
-    for r in rows:
-        jid, proj, qname, jname, sub_by, st, lhost, aid, gpu_n, hints_s, cat, uat = r
-        jid_i = int(jid)
-        hints = _json_loads_dict(hints_s)
+    for job in plan[:limit]:
+        jid_i, hints, sub_by = job["job_id"], job["hints"], job["submitted_by"]
+        visible = is_owner(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
         gt = grab_by_job.get(jid_i)
         gt_st = str(gt.get("status") or "") if gt is not None else ""
         is_reserved = jid_i in pending_jids
-        is_launching = str(st) == "launching" or is_reserved or gt_st in ("submitting", "running")
+        is_launching = is_reserved or gt_st in ("submitting", "running")
         accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
         if is_reserved:
             why = "任务正在启动预留中，即将上卡"
@@ -1031,35 +1013,38 @@ def _pool_waiting_preview(
             why = "自动抢卡已暂停，等待池主核对后恢复"
         elif gt_st == "paused":
             why = "自动抢卡已人工暂停"
+        elif job["eta_state"] == "blocked":
+            why = "暂未满足调度条件"
         elif gt_st == "waiting":
             why = "正在自动巡检可用 Colab 实例"
         else:
             why = "等待可用 Colab 槽位"
         items.append({
             "job_id": jid_i,
-            "project": str(proj),
-            "queue": str(qname),
-            "name": str(jname),
+            "project": job["project"] if visible else None,
+            "queue": job["jobs_name"] if visible else None,
+            "name": job["job_name"] if visible else None,
             "user": str(sub_by or ""),
             "status": "launching" if is_launching else "queued",
             "state": "launching" if is_launching else "wait",
-            "locked": is_reserved or str(st) == "launching",
-            "lock_reason": "任务正在启动预留中，暂不可调整或取消" if (is_reserved or str(st) == "launching") else None,
+            "locked": is_reserved,
+            "lock_reason": "任务正在启动预留中，暂不可调整或取消" if is_reserved else None,
             "pool_id": pid,
             "pool_label": label,
-            "pool_rank": 0,
-            "host": str(lhost) if lhost else None,
-            "attempt_id": str(aid) if aid else None,
-            "gpu_n": int(gpu_n) if gpu_n is not None else 1,
+            "pool_rank": len(items) + 1,
+            **{key: job[key] for key in (
+                "fair_rank", "rank_reason", "member_cu_7d", "member_weight", "wait_s", "eta_state",
+                "est_start_ts", "est_end_ts", "est_slot_host_id", "est_accel", "eta_rough",
+            )},
+            "host": job["last_host"],
+            "attempt_id": job["attempt_id"],
+            "gpu_n": job["gpu_n"] if job["gpu_n"] is not None else 1,
             "accel": accel or None,
             "high_mem": bool(hints.get("high_mem")),
-            "since": float(cat or uat or 0.0) or None,
+            "since": job["created_at"] or None,
             "why": why,
         })
-    items.sort(key=lambda x: (0 if x["status"] == "launching" else 1))
-    for idx, it in enumerate(items, 1):
-        it["pool_rank"] = idx
-    return items, total, queued_by_user
+    return items, len(plan), queued_by_user
 
 
 def _warm_card_guard_metrics(
@@ -1281,7 +1266,6 @@ def _grab_progress_view(
     """生成 #/colab 主卡直显的脱敏自动抢卡进度摘要（池主与共享成员均可见，零内部术语与凭据）。"""
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
     active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
-    active_raw.sort(key=FG.task_sort_key)
     has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
     history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
     frozen = bool(grab.get("lease_frozen"))
@@ -1291,7 +1275,7 @@ def _grab_progress_view(
     for tk, tv in (grab.get("tier_cool") or {}).items():
         if isinstance(tv, (int, float)) and not isinstance(tv, bool) and float(tv) > now:
             tier_cool[str(tk)] = float(tv)
-    raw_inelig = grab.get("ineligible_tiers") if isinstance(grab.get("ineligible_tiers"), Mapping) else {}
+    raw_inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
     ineligible_tiers: dict[str, bool] = {str(tk): True for tk in raw_inelig.keys() if str(tk).strip()}
     nxt_chk = grab.get("next_check_at")
     nxt_val = float(nxt_chk) if isinstance(nxt_chk, (int, float)) and not isinstance(nxt_chk, bool) else None
@@ -1333,7 +1317,7 @@ def _grab_progress_view(
             "updated_at": t.get("updated_at"),
             "submit_sent": sent,
         })
-    raw_set = grab.get("settings") if isinstance(grab.get("settings"), Mapping) else GRAB_DEFAULT_SETTINGS
+    raw_set = _mapping_or_empty(grab.get("settings"))
     last_chk = grab.get("last_check") if isinstance(grab.get("last_check"), Mapping) else None
     is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool or has_reconcile_block)
     return {
@@ -1341,8 +1325,8 @@ def _grab_progress_view(
         "lease_frozen": frozen,
         "has_reconcile_block": has_reconcile_block,
         "settings": {
-            "min_min": int(raw_set.get("min_min") or GRAB_DEFAULT_SETTINGS["min_min"]),
-            "max_min": int(raw_set.get("max_min") or GRAB_DEFAULT_SETTINGS["max_min"]),
+            "min_min": int(raw_set.get("min_min") or cast(int, GRAB_DEFAULT_SETTINGS["min_min"])),
+            "max_min": int(raw_set.get("max_min") or cast(int, GRAB_DEFAULT_SETTINGS["max_min"])),
             "default_wait_h": raw_set.get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"]),
         },
         "targets": eff_targets,
@@ -1853,6 +1837,33 @@ def colab_pool_series(
     }
 
 
+def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor) -> None:
+    """为列表和详情补齐与总览相同的排队预览，原始供给状态仅在服务端使用。"""
+    now = util.now()
+    online = _live_budget_rates(now)[0] if any(p["job_counts"]["queued"] for p in pools) else {}
+    with DB.colab_read_conn() as conn:
+        for pool in pools:
+            pid = pool["pool_id"]
+            row = _provider_row(conn, pid) if conn is not None else None
+            grab = _norm_colab_grab(_json_loads_dict(row[0] if row else "{}").get("grab"))
+            pool["waiting"], pool["waiting_total"], _ = _pool_waiting_preview(
+                conn, pid, pool["label"], grab, viewer=who, pool=pool, now=now, online=online,
+            )
+
+
+def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str) -> None:
+    for task in grab["tasks"]:
+        if str(task.get("submitted_by") or "").lower() != viewer.lower():
+            for key in ("job_name", "project", "jobs_name", "last_err", "last_note", "reason"):
+                task.pop(key, None)
+    for card in cards:
+        if str(card.get("submitted_by") or "").lower() != viewer.lower():
+            for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
+                card[key] = None
+            for key in ("pending_job", "start_op_payload", "last_err", "last_note"):
+                card.pop(key, None)
+
+
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -1877,7 +1888,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now)
-            waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, limit=50)
+            waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid)
             warm_cards = _pool_warm_cards_preview(
                 conn, pid, grab,
                 now=now,
@@ -1888,6 +1899,9 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 obs_rates_by_accel=obs_rates_by_accel,
             )
             eff_targets = _pool_effective_targets(p, grab)
+            if not is_own:
+                _hide_other_jobs(warm_cards, grab, who.name)
+            grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             grab_att = _grab_attention_view(grab)
             grab_prog = _grab_progress_view(grab, eff_targets, now)
             member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
@@ -1949,6 +1963,8 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "owner": p["owner"],
                 "label": p["label"],
                 "members": p["members"],
+                "member_weights": p["member_weights"],
+                "member_cu_7d": p["member_cu_7d"],
                 "members_ver": p.get("members_ver", 1),
                 "shared": p["shared"],
                 "is_owner": is_own,
@@ -2047,8 +2063,9 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         for s in sessions
         if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
     ]
+    if not is_own:
+        _hide_other_jobs(list(grab["warm_cards"].values()), grab, _actor_name(who) or "")
     active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
-    active_tasks.sort(key=FG.task_sort_key)
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
     provider_view = dict(pstat)
