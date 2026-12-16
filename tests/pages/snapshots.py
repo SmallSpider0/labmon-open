@@ -616,6 +616,7 @@ def overview() -> dict:
                                      "by_gpu": [{"gpu": "NVIDIA RTX A6000", "gpu_h": 36.2}]}}],
             "hostcheck": hostcheck(), "server": {"role": "primary", "id": "dashboard-host-a1b2c3", "since": NOW - 86400, "holder": None, "renew": None,
                                                  "until": None, "bad": None, "home": None, "say": ""},
+            "reports_summary": {"pending": 2, "total": 5},
             "pool": {"pools": [{"id": "shared", "host_id": "pool", "label": "共有算力池", "exclusive": False,
                                 "members": ["amy", "bob"],
                                 "member_weights": {"amy": 2},
@@ -681,6 +682,12 @@ def records() -> list[dict]:
               triage={"status": "accepted", "issue": 379, "note": "已建单跟进", "by": "boss", "t": NOW - 90}),
             r(NOW - 4 * 60, "report", "R-demo2 · amy：队列新建说明可以更精简", report_id="R-demo2", reporter="amy", report_kind="idea",
               project="proj-a", detail="建议支持一行示例"),
+            r(NOW - 4 * 60 - 30, "report", "R-demo5 · bob：长段落多行证据与超长路径在窄屏和宽屏下不应右侧裁断",
+              report_id="R-demo5", reporter="bob", report_kind="friction", host="srv-b", project="proj-b",
+              occurred=NOW - 15 * 60,
+              detail="复现步骤：在记录页切到「问题报告」视图查看包含长段落说明、连续命令参数与超长共享盘路径的证据正文。\n"
+                     "命令样例：python3 /data/shared/experiments/project-alpha-long-namespace/run_eval_benchmark.py --checkpoint=/data/shared/checkpoints/run_20261216_very_long_identifier_without_spaces_0123456789/model.pt --batch-size=64\n"
+                     "预期效果：宽屏与 375px 窄屏下完整折行展示，不发生右侧裁切，不横向溢出，也不遮挡状态标签与处置按钮。"),
             r(NOW - 5 * 60, "report", "R-demo3 · amy：等待时长偶尔不刷新", report_id="R-demo3", reporter="amy", report_kind="bug",
               project="proj-a", detail="刷新后恢复",
               triage={"status": "deployed", "issue": 380, "note": "修复已随部署上线", "by": "boss", "t": NOW - 60}),

@@ -673,11 +673,16 @@ document.addEventListener("click", e => {
     const k = lg.dataset.lg;
     if (k === "days") return logSet({days: lg.dataset.v || ""});
     if (k === "view") return logSet({view: lg.dataset.v});
+    if (k === "pending") return logSet({pending: lg.dataset.v || ""});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
     }
-    if (k === "clear") { LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose(); const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
+    if (k === "clear") {
+      LGQ = null; if (POP?.k?.startsWith("menu:fm:lg:")) popClose();
+      const cur = route().f || {}, eff = logEffView(cur);
+      return nav(eff && eff !== "key" ? logHref({view: eff}) : "#/log");
+    }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }

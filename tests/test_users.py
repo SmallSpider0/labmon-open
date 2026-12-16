@@ -747,6 +747,7 @@ class ViewTest(UsersBase, SmallTest):
         amy = U.Ident("amy", "user", frozenset({"read"}), "session", "k")
         snap = {"generated": T0, "lan": {"ok": True}, "event_kinds": {"done": "跑完"}, "sched": {"rows": []}, "future_secret": {"x": 1},
                 "pool_observed": {"x": 1}, "host_notices": {"h": ["掉线"]}, "cached": True,
+                "reports_summary": {"pending": 99, "total": 99},
                 "hosts": [{"id": "h", "status": {"running": [{"project": "q", "cmd": "python train.py"}]}}, {"id": "z"}],
                 "projects": [{"id": "p"}, {"id": "q"}], "archived": [{"id": "p"}, {"id": "q"}],
                 "colors": {"p": "#111", "q": "#222", "某人": "#333"},
@@ -760,7 +761,8 @@ class ViewTest(UsersBase, SmallTest):
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
         self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
                                   "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
-                                  "ephemeral_ended", "colab_pools"})
+                                  "ephemeral_ended", "colab_pools", "reports_summary"})
+        self.assertEqual(v["reports_summary"], {"pending": 0, "total": 0})
         self.assertEqual([p["pool_id"] for p in v["colab_pools"]], ["colab:amy"])
         self.assertEqual(len(v["hosts"]), 1)
         self.assertEqual(v["hosts"][0]["id"], "h")

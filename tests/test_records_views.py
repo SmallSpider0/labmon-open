@@ -26,13 +26,18 @@ from tests import fixtures as FX  # noqa: E402
 from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 
-def _http_json(host: str, port: int, path: str, tok: str, headers: dict | None = None) -> tuple[int, dict, dict]:
+def _http_json(host: str, port: int, path: str, tok: str, headers: dict | None = None,
+               *, method: str = "GET", body_obj: dict | None = None) -> tuple[int, dict, dict]:
     conn = http.client.HTTPConnection(host, port, timeout=10)
     try:
         hdrs = {"Authorization": f"Bearer {tok}"}
         if headers:
             hdrs.update(headers)
-        conn.request("GET", path, headers=hdrs)
+        raw_req = None
+        if body_obj is not None:
+            raw_req = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw_req, headers=hdrs)
         resp = conn.getresponse()
         raw = resp.read()
         body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -200,3 +205,78 @@ class RecordsHttpPrivacyAndCacheTest(MediumTest):
             st2, _, _ = _http_json("127.0.0.1", self.port, "/records.json?cats=1", self.tok_bob)
         self.assertEqual(st2, 401)
         self.assertEqual(_http_json("127.0.0.1", self.port, "/records.json?cats=1", self.tok_bob)[0], 401)
+
+
+class ReportSummaryAndViewTest(MediumTest):
+    """#1186 问题报告摘要权限隔离、提交/处置缓存实时联动与记录页 report 视图/待处理筛选测试。"""
+
+    def setUp(self):
+        root = FX.isolated(self, primary=True)
+        with RC._CAT_LOCK:
+            RC._CAT_ACC.clear()
+        with S._RESP_CACHE_LOCK:
+            S._OVERVIEW_CACHE.clear()
+            S._RECORDS_CACHE.clear()
+        self.srv = FX.board(self, scopes=("admin",), name="boss", role="admin")
+        self.port = self.srv.server_address[1]
+        self.tok_boss = FX.make_token("boss", "admin", ("admin",))
+        self.tok_amy = FX.make_token("amy", "user", ("project",))
+        self.tok_bob = FX.make_token("bob", "user", ("project",))
+        self.tok_carol = FX.make_token("carol", "user", ("read",))
+        (root / "hosts.toml").write_text(
+            '[[hosts]]\nid = "pub1"\nlabel = "公共机"\nssh = "pub1"\nusers = ["amy", "bob"]\n',
+            encoding="utf-8",
+        )
+        ST.write_atomic(ST.state_dir() / "snapshot.json", json.dumps({
+            "generated": 1760020000,
+            "hosts": [{"id": "pub1", "label": "公共机"}],
+            "projects": [],
+        }))
+
+    def test_overview_reports_summary_isolation_and_live_invalidation(self):
+        """管理员看全站计数、普通用户仅看本人计数且零泄露；提交与处置后 /overview.json 缓存实时失效。"""
+        st0, _, ov0 = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_boss)
+        self.assertEqual((st0, ov0["reports_summary"]), (200, {"pending": 0, "total": 0}))
+        s1, _, r1 = _http_json("127.0.0.1", self.port, "/api/report", self.tok_amy,
+                               method="POST", body_obj={"title": "amy 报告 1", "evidence": "证据 A"})
+        s2, _, r2 = _http_json("127.0.0.1", self.port, "/api/report", self.tok_bob,
+                               method="POST", body_obj={"title": "bob 报告 1", "evidence": "证据 B"})
+        self.assertEqual((s1, s2), (201, 201))
+        _, _, ov_boss = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_boss)
+        _, _, ov_amy = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_amy)
+        _, _, ov_carol = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_carol)
+        self.assertEqual(ov_boss["reports_summary"], {"pending": 2, "total": 2})
+        self.assertEqual(ov_amy["reports_summary"], {"pending": 1, "total": 1})
+        self.assertEqual(ov_carol["reports_summary"], {"pending": 0, "total": 0})
+        st_tr, _, tr = _http_json("127.0.0.1", self.port, "/api/report/triage", self.tok_boss,
+                                  method="POST", body_obj={"report_id": r1["report_id"], "status": "accepted", "issue": 1186})
+        self.assertEqual((st_tr, tr["reports_summary"]), (200, {"pending": 1, "total": 2}))
+        _, _, ov_boss2 = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_boss)
+        _, _, ov_amy2 = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_amy)
+        _, _, ov_bob2 = _http_json("127.0.0.1", self.port, "/overview.json", self.tok_bob)
+        self.assertEqual(ov_boss2["reports_summary"], {"pending": 1, "total": 2})
+        self.assertEqual(ov_amy2["reports_summary"], {"pending": 0, "total": 1})
+        self.assertEqual(ov_bob2["reports_summary"], {"pending": 1, "total": 1})
+        self.assertTrue(r2["report_id"].startswith("R-"))
+
+    def test_records_report_view_and_pending_filter(self):
+        """/records.json?view=report 与 pending=1 精确筛选待处理、兼容 cat=report 且按角色严格隔离。"""
+        _, _, r1 = _http_json("127.0.0.1", self.port, "/api/report", self.tok_amy,
+                              method="POST", body_obj={"title": "amy 待处理", "evidence": "e1"})
+        _, _, r2 = _http_json("127.0.0.1", self.port, "/api/report", self.tok_amy,
+                              method="POST", body_obj={"title": "amy 已采纳", "evidence": "e2"})
+        _, _, r3 = _http_json("127.0.0.1", self.port, "/api/report", self.tok_bob,
+                              method="POST", body_obj={"title": "bob 待处理", "evidence": "e3"})
+        _http_json("127.0.0.1", self.port, "/api/report/triage", self.tok_boss,
+                   method="POST", body_obj={"report_id": r2["report_id"], "status": "accepted", "issue": 99})
+        s_all, _, d_all = _http_json("127.0.0.1", self.port, "/records.json?view=report&cats=1", self.tok_boss)
+        s_pend, _, d_pend = _http_json("127.0.0.1", self.port, "/records.json?view=report&pending=1&cats=1", self.tok_boss)
+        s_cat, _, d_cat = _http_json("127.0.0.1", self.port, "/records.json?cat=report", self.tok_amy)
+        s_ap, _, d_ap = _http_json("127.0.0.1", self.port, "/records.json?view=report&pending=1", self.tok_amy)
+        self.assertEqual((s_all, s_pend, s_cat, s_ap), (200, 200, 200, 200))
+        self.assertEqual({x["report_id"] for x in d_all["rows"]}, {r1["report_id"], r2["report_id"], r3["report_id"]})
+        self.assertEqual({x["report_id"] for x in d_pend["rows"]}, {r1["report_id"], r3["report_id"]})
+        self.assertEqual(d_pend["views"]["report"], 3)
+        self.assertEqual((d_cat["view"], {x["report_id"] for x in d_cat["rows"]}), ("report", {r1["report_id"], r2["report_id"]}))
+        self.assertEqual({x["report_id"] for x in d_ap["rows"]}, {r1["report_id"]})
+        self.assertEqual(_http_json("127.0.0.1", self.port, "/records.json?view=report&pending=bad", self.tok_boss)[0], 400)

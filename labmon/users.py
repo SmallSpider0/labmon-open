@@ -43,7 +43,7 @@ from . import lease as LS
 from . import projects as PJ
 from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
-from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
+from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
@@ -1738,6 +1738,12 @@ def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools
     return _see_admin
 
 
+def can_see_report(who: Ident, e: Mapping[str, Any]) -> bool:
+    """查看者 who 是否有权查看问题报告事件 e（唯一实现，visible 与 view 共用，#1186）：
+    管理员可见全部问题报告；普通用户仅可见本人提交（reporter == who.name）。"""
+    return who.role == "admin" or e.get("reporter") == who.name
+
+
 def visible(who: Ident, acc: Access | None = None):
     """给 records(see=…) 的筛选（#167、#379、#479、#812、#939）：
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
@@ -1757,7 +1763,7 @@ def visible(who: Ident, acc: Access | None = None):
     def _see(e: dict) -> bool:
         k = e.get("kind")
         if k == "report":
-            return e.get("reporter") == who.name
+            return can_see_report(who, e)
         if k in ("notify", "session_notify"):
             to_u = e.get("to")
             return isinstance(to_u, str) and to_u.lower() == me_low
@@ -3846,12 +3852,15 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     my_colab_pools = CLP.user_pool_ids(who)
     colab_pools = CLP.overview_pools_for_user(who)
     av_map = avatars_map(who)
+    rep_summary = report_summary(see=lambda e: can_see_report(who, e))
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     if who.role == "admin":
-        return _view_admin(
+        out = _view_admin(
             who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO,
             colab_pools=colab_pools, my_colab_pools=my_colab_pools,
         )
+        out["reports_summary"] = rep_summary
+        return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -3895,6 +3904,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["my_colab"] = my_colab
     if colab_pools:
         out["colab_pools"] = colab_pools
+    out["reports_summary"] = rep_summary
     return out
 
 

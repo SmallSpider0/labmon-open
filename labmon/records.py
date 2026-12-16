@@ -73,8 +73,8 @@ NOTIFY_RESULTS = frozenset({"sent", "suppressed", "failed"})
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
 EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改动"), ("lease", "租期"), ("borrow", "借用"), ("keepalive", "保活"), ("disk", "共享盘"),
               ("queue", "队列"), ("sched", "调度"), ("notify", "推送"), ("board", "看板"), ("report", "问题报告")]
-# 记录页主视图（#939，唯一实现）：key 默认排除高频常规 wait 噪音，保留全部故障/异常/运维/高价值队列事件；all 保留全部原始记录
-RECORD_VIEWS = ("key", "alerts", "ops", "all")
+# 记录页主视图（#939、#1186，唯一实现）：key 默认排除高频常规 wait 噪音；report 专看问题报告；all 保留全部原始记录
+RECORD_VIEWS = ("key", "alerts", "ops", "report", "all")
 NOISE_KINDS = frozenset({"wait"})
 _OPS_CATS = frozenset({"op", "config", "lease", "borrow", "board"})
 _OPS_EXTRA_KINDS = frozenset({"override", "queue_edit", "kill", "relaunch", "pool"})
@@ -294,19 +294,44 @@ def _collect_triage(events: Iterable[_Event]) -> dict[str, _Event]:
     return latest
 
 
+def _report_since(now: float | None = None) -> float:
+    return (time.time() if now is None else now) - EVENT_KEEP_S
+
+
+def report_is_pending(e: _Event) -> bool:
+    """一条问题报告是否处于「待处理」（尚无有效处置回执，唯一实现，#1186）。"""
+    tr = e.get("triage")
+    st = tr.get("status") if isinstance(tr, dict) else None
+    return st not in REPORT_TRIAGE_STATUSES
+
+
 def report_headers() -> list[_ReportHeader]:
     """等待只读报告编号、报告人、提交时间和无敏感信息的处置状态枚举（空串表示待处理）。原文与处置备注从记录页查看。"""
     out: list[_ReportHeader] = []
-    for e in records(cat="report", since=time.time() - EVENT_KEEP_S):
+    for e in records(cat="report", since=_report_since()):
         if e.get("kind") == "report" and e.get("report_id") and e.get("reporter"):
             st = (e.get("triage") or {}).get("status")
             out.append({
                 "report_id": e["report_id"],
                 "reporter": e["reporter"],
                 "t": e["t"],
-                "status": st if st in REPORT_TRIAGE_STATUSES else "",
+                "status": "" if report_is_pending(e) else cast(str, st),
             })
     return out
+
+
+def report_summary(see: _See | None = None, *, now: float | None = None) -> dict[str, int]:
+    """按查看者可见性 see 统计保留期内问题报告待处理数与总数（唯一实现，#1186）：
+    仅扫 events 表的 kind='report' 索引并复用 report_is_pending，绝不扫 hostlog。"""
+    total = 0
+    pending = 0
+    for e in records(cat="report", since=_report_since(now), see=see):
+        if e.get("kind") != "report":
+            continue
+        total += 1
+        if report_is_pending(e):
+            pending += 1
+    return {"pending": pending, "total": total}
 
 
 NOTIFY_COOL_S = 600          # 同 (接收账号, 项目) 10 分钟冷却 1 条（#370）
@@ -537,11 +562,12 @@ def tone_of(kind: str | None) -> str:
 
 
 def view_matches(kind: str | None, view: str | None) -> bool:
-    """记录主视图判定（唯一实现，与 store._view_kind_filter 严格等价，#939）：
+    """记录主视图判定（唯一实现，与 store._view_kind_filter 严格等价，#939、#1186）：
     - all / None / ""：全部原始记录；
     - key：排除 NOISE_KINDS（高频常规 wait），保留故障/异常/运维/租期/借用/告警/高价值队列事件；
     - alerts：仅保留 bad / warn 级别；
-    - ops：平台操作、配置改动、租期、借用、看板与人工队列干预事件。"""
+    - ops：平台操作、配置改动、租期、借用、看板与人工队列干预事件；
+    - report：仅保留问题报告（kind='report'）。"""
     if not view or view == "all":
         return True
     if view == "key":
@@ -550,6 +576,8 @@ def view_matches(kind: str | None, view: str | None) -> bool:
         return tone_of(kind) in ("bad", "warn")
     if view == "ops":
         return cat_of(kind) in _OPS_CATS or kind in _OPS_EXTRA_KINDS
+    if view == "report":
+        return kind == "report"
     raise ValueError(f"view 只能是 {'、'.join(RECORD_VIEWS)}")
 
 
@@ -671,6 +699,11 @@ def records_sig() -> DB.CacheSignature:
     return DB.records_sig()
 
 
+def events_sig() -> DB.CacheSignature:
+    """events 表的轻量单调版本签名（不含高频 hostlog，唯一实现，#1186），供 /overview.json 报告摘要缓存失效。"""
+    return DB.events_sig()
+
+
 class _CatAcc:
     """一组筛选条件（host、who、since、看的人读哪几个字段）下记录分类计数的增量累加（#639）：
     按表、按 UTC 日存 [这一天过了 SQL 预筛的行数, {投影: 条数}]，投影是看的人筛选要读的那几个字段（JSON 串）；
@@ -768,10 +801,12 @@ def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str |
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see: _See | None = None,
             out_cats: Counter[str] | None = None, *, to: str | None = None, ncat: str | None = None,
-            nres: str | None = None, view: str | None = None, out_views: Counter[str] | None = None) -> list[_Event]:
+            nres: str | None = None, view: str | None = None, out_views: Counter[str] | None = None,
+            pending: bool = False) -> list[_Event]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
-    view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更，#939）；
+    view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更；report 仅问题报告，#939/#1186）；
+    pending 为问题报告可选子筛选（仅留尚无有效处置回执的待处理报告，复用 report_is_pending，不影响 out_cats/out_views 计数）；
     to / ncat / nres 为推送分类（cat=notify）可选子筛选（目标账号、推送类别 tag、发送结果 sent/suppressed/failed），不影响 out_cats/out_views 计数；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），行与 Facet 计数共用同一可见性函数；
@@ -819,7 +854,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             out_views.update(v_cnt)
             out_views = None
         need_facets = False
-    include_hl = not (cat in ("report", "notify") and not need_facets)
+    include_hl = not ((cat in ("report", "notify") or pending) and not need_facets)
     stream = DB.iter_records_merged(
         since=since,
         before=before if not need_facets else None,
@@ -867,6 +902,8 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                     continue
                 if cat and ev_cat != cat:
                     continue
+            if pending and (ev_kind != "report" or not report_is_pending({"triage": _triage_of(e, stem)})):
+                continue
             if to_low and str(e.get("to") or "").lower() != to_low:
                 continue
             if ncat_v and (ev_kind not in NOTIFY_KINDS or notify_category(e) != ncat_v):

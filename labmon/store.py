@@ -1865,6 +1865,12 @@ def records_sig() -> CacheSignature:
     return (str(state_dir()),) + _table_gen("events", "hostlog")
 
 
+def events_sig() -> CacheSignature:
+    """events 表的轻量单调版本签名（不含高频 hostlog，唯一实现，#1186），供 /overview.json 报告摘要缓存失效。"""
+    migrate_events()
+    return (str(state_dir()),) + _table_gen("events")
+
+
 def usage_sig() -> CacheSignature:
     """usage 的轻量单调版本签名（唯一实现），供 /p/<id>/events.json、disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
     migrate_usage()

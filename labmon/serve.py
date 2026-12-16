@@ -151,7 +151,7 @@ from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
-                      log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
+                      events_sig, log_events, project_host_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
 from . import store as DB
@@ -179,6 +179,7 @@ if TYPE_CHECKING:
         to: str | None
         ncat: str | None
         nres: str | None
+        pending: bool
         see: Callable[[dict], bool]
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
@@ -307,6 +308,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
         EP.colab_sig(who.name),
         file_sig(LS._file()),
         DK.owners_sig(),
+        events_sig(),
     )
     return lkey, ver
 
@@ -2911,7 +2913,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": f"view 只能是 {'、'.join(RECORD_VIEWS)}"})
         host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
         to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
-        eff_view = raw_view or ("all" if cat else "key")
+        pending_raw = (q.get("pending") or "").strip().lower()
+        if pending_raw not in ("", "0", "1", "true", "false"):
+            return self._json(400, {"error": "pending 只能是 1 或 0"})
+        pending_q = pending_raw in ("1", "true")
+        eff_view = raw_view or ("report" if cat == "report" else "all" if cat else "key")
         if since_q is not None:
             since_ts = since_q
             since_key: tuple = ("s", since_q)
@@ -2926,12 +2932,12 @@ class Handler(BaseHTTPRequestHandler):
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple]:
             vis_lkey, vis_ver = _vis_cache_parts(u)
-            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
+            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q, pending_q)
             return rkey, (records_sig(), vis_ver)
 
         def _build(u: U.Ident) -> _Packed:
             f = cast("_Filters", dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                     to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(u)))
+                     to=to_q, ncat=ncat_q, nres=nres_q, pending=pending_q, see=U.visible(u)))
             cats = Counter() if has_cats else None
             views = Counter() if has_cats else None
             rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
@@ -4048,7 +4054,8 @@ class Handler(BaseHTTPRequestHandler):
         what = rids[0] if len(rids) == 1 else f"{len(rids)} 份"
         log(f"问题报告处置：{what} -> {status}（{who.name}）")
         return self._json(200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
-                                "report_id": rids[0], "report_ids": rids, "triage": tr})
+                                "report_id": rids[0], "report_ids": rids, "triage": tr,
+                                "reports_summary": report_summary(see=lambda e: U.can_see_report(who, e))})
 
     def _api_report_advance(self, act: str, body: dict, who: U.Ident) -> None:
         # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
