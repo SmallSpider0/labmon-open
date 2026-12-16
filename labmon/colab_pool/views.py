@@ -459,7 +459,7 @@ def _project_lane_jobs(
             deps_list.append([dp, dn, "any"] if any_ok else [dp, dn])
 
         j_obj: dict[str, Any] = {
-            "id": jr["name"],
+            "id": jr["name"], "job_id": jr["job_id"],
             "lane": lid,
             "group": _match_group(jr["name"], groups, auto_groups),
             "status": st_proj,
@@ -786,6 +786,9 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         snap_ts = float(out.get("generated") or out.get("ts") or util.now())
         CL.recompute_view_derived_state(out, loaded_pcfg, snap_ts)
 
+    from .drive_plan import attach
+    out["jobs"] = [dict(j) for j in kept_jobs]
+    attach(out["jobs"], proj_id, viewer)
     return out
 
 
@@ -933,7 +936,7 @@ def waits_project_snapshot_overlay(
                 else:
                     st_v = raw_st
                 j_d: dict[str, Any] = {
-                    "id": jr["name"], "lane": lid, "host": jr["host"] or p_str,
+                    "id": jr["name"], "job_id": jr["job_id"], "lane": lid, "host": jr["host"] or p_str,
                     "status": st_v, "start_ts": jr["start_ts"], "end_ts": jr["end_ts"],
                     "rc": jr["rc"],
                 }
@@ -1001,6 +1004,7 @@ def _pool_waiting_preview(
         key = job["submitted_by"].lower()
         queued_by_user[key] = queued_by_user.get(key, 0) + 1
     pending_jids = _launching_job_ids(grab)
+    preparing = {c.get("job_id") for c in (grab.get("warm_cards") or {}).values() if c.get("drive_stage") == "preparing"}
     grab_by_job: dict[int, Mapping[str, Any]] = {}
     for t_item in grab.get("tasks") or []:
         if isinstance(t_item, Mapping) and t_item.get("status") not in FG.TERMINAL_STATUSES:
@@ -1016,7 +1020,9 @@ def _pool_waiting_preview(
         is_reserved = jid_i in pending_jids
         is_launching = is_reserved or gt_st in ("submitting", "running")
         accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
-        if is_reserved:
+        if jid_i in preparing:
+            why = "正在准备本次输入与断点"
+        elif is_reserved:
             why = "任务正在启动预留中，即将上卡"
         elif is_launching:
             why = "正在申请新 Colab 实例"
@@ -1024,6 +1030,8 @@ def _pool_waiting_preview(
             why = "自动抢卡已暂停，等待池主核对后恢复"
         elif gt_st == "paused":
             why = "自动抢卡已人工暂停"
+        elif visible and job.get("drive_block_reason"):
+            why = "请检查供给端完整 Drive 授权与本人目录绑定"
         elif job["eta_state"] == "blocked":
             why = "暂未满足调度条件"
         elif gt_st == "waiting":
@@ -1032,6 +1040,8 @@ def _pool_waiting_preview(
             why = "等待可用 Colab 槽位"
         items.append({
             "job_id": jid_i,
+            **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
+            **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
             "project": job["project"] if visible else None,
             "queue": job["jobs_name"] if visible else None,
             "name": job["job_name"] if visible else None,
@@ -1224,7 +1234,7 @@ def _pool_warm_cards_preview(
             "host_id": hid,
             "instance_id": iid,
             "session_name": c.get("session_name"),
-            **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "guard_reason", "rescue_until",
+            **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
                                       "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
@@ -1953,7 +1963,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
                 else (raw_expire_at if pre_open else None)
             )
-            eff_req_drive = _pool_requires_drive_sync_from_ps(raw_ps)
+            eff_req_drive = _pool_requires_drive_sync_from_ps({**raw_ps, **hsum["provider_info"]})
             raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
             item: dict[str, Any] = {
                 "pool_id": pid,
@@ -2028,7 +2038,9 @@ def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
             "WHERE LOWER(m.user) = ? ORDER BY p.pool_id ASC",
             (uname.lower(),),
         ).fetchall()
-    return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows))
+        shares = tuple(conn.execute("SELECT pool_id,binding_id,generation,state FROM colab_drive_shares WHERE user=? ORDER BY pool_id",
+                                    (uname,))) if DB._has_table(conn, "colab_drive_shares") else ()
+    return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows), shares)
 
 
 def colab_pools_sig(user: str) -> tuple[Any, ...]:
@@ -2137,7 +2149,7 @@ def attach_my_drive(pools, who, *, links=True):
                 JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user COLLATE NOCASE
                 WHERE LOWER(m.user)=?""", ((_actor_name(who) or "").lower(),))}
     for p in pools:
-        if not p["is_owner"]:
+        if not p["is_owner"] or p["pool_id"] in found:
             info = p.get("host_summary", p)["provider_info"]
             p["my_drive"] = _share_view(found.get(p["pool_id"]), info, links=links)
 

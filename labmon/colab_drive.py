@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -642,15 +643,33 @@ class DriveAuthProvider:
 
         return _provide
 
-    def run_with_auth(self, fn: Callable[[Dict[str, Any]], _T]) -> _T:
+    def managed_scope(self):
+        scopes = self.granted_scopes or ()
+        scopes = scopes.split() if isinstance(scopes, str) else scopes
+        base = "https://www.googleapis.com/auth/"
+        return self.scope_level == "full" and set(scopes) <= {
+            base+"drive", base+"drive.file", base+"drive.readonly", base+"userinfo.email",
+            base+"userinfo.profile", "openid", "email", "profile",
+        }
+
+    def run_with_auth(self, fn: Callable[[Dict[str, Any]], _T], *, managed_check=None) -> _T:
         """执行依赖短寿命令牌的操作；遇 401（kind='auth'）自动强制刷新一次并重试。"""
-        auth = self.export_vm_auth(force_refresh=False)
+        def authorize(**kw):
+            if managed_check is None:
+                return self.export_vm_auth(**kw)
+            auth = self.local_auth(**kw)
+            if (not self.managed_scope() or auth["expires_at"] - self._clock() > 3700
+                    or not managed_check(auth)):
+                raise DriveAuthError("drive_auth_upgrade_required")
+            return auth
+
+        auth = authorize(force_refresh=False)
         try:
             return fn(auth)
         except CDS.DriveSyncError as exc:
             if exc.kind != "auth":
                 raise
-            fresh = self.export_vm_auth(force_refresh=True, stale_token=str(auth.get("access_token") or ""))
+            fresh = authorize(force_refresh=True, stale_token=str(auth.get("access_token") or ""))
             return fn(fresh)
 
 
@@ -1046,7 +1065,11 @@ def _check_payload_fence(action: str, payload: Dict[str, Any]) -> None:
     """本机侧第一道双层目录围栏校验（与 VM 侧 enforce_user_fence 形成双端围栏）。"""
     pool_root = str(payload.get("pool_root") or "")
     user = str(payload.get("user") or "")
-    if action == "pull":
+    if payload.get("automatic"):
+        for key in ("remote_spec", "ckpt_remote_spec", "dest_remote_spec"):
+            if payload.get(key):
+                CDS.enforce_user_fence(payload[key], pool_root=pool_root, user=user, write=True)
+    if action in ("pull", "prepare"):
         if payload.get("ckpt_remote_spec") and not str(payload.get("ckpt_dest_dir") or "").strip():
             raise CDS.DriveSyncError("指定了 --ckpt-remote 时必须同时提供 --ckpt-dir", kind="io")
         if payload.get("remote_spec"):
@@ -1119,6 +1142,7 @@ def run_remote_drive_action(
     runner: Optional[CR.Runner] = None,
     timeout: float = DEFAULT_SYNC_TIMEOUT_S,
     script_path: str = REMOTE_SYNC_SCRIPT,
+    managed_check=None,
 ) -> Dict[str, Any]:
     """经 #1168 安全通道在远端 Colab VM 执行 Drive 同步动作（按需懒下发 + SHA-256 缓存 + 401 刷新重试）。"""
     _check_payload_fence(action, payload)
@@ -1164,6 +1188,10 @@ def run_remote_drive_action(
             return res
         raise CDS.DriveSyncError("懒下发 drive_sync.py 后仍未完成执行", kind="other")
 
+    if managed_check is not None:
+        if not payload.get("automatic") or not server:
+            raise DriveAuthError("缺少受管租约")
+        return auth_provider.run_with_auth(_invoke, managed_check=managed_check)
     retry = _push_description(payload) if server and action == "push_out" else None
     if not retry:
         return auth_provider.run_with_auth(_invoke)
@@ -1204,6 +1232,10 @@ def run_local_drive_action(
         quota, _, _ = select_project(client)
         if not quota:
             raise DriveAuthError("请先运行 labmon colab drive-setup 检查配额项目")
+    if payload.get("personal_root") and action in ("push_input", "pull") and (action == "push_input" or payload.get("fetch")):
+        client.get_folder_capabilities(root_fid)
+    if action == "push_input":
+        return CDS.action_push_input(client, payload)
     if action == "pull":
         return CDS.action_pull(client, payload)
     if action == "push_ckpt":
@@ -1363,6 +1395,19 @@ def build_drive_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="action", required=True)
 
+    for action in ("push", "fetch"):
+        personal = sub.add_parser(action, help="直传本人项目轻量输入" if action == "push" else "取回本次产物和完整日志")
+        personal.add_argument("pool_id")
+        personal.add_argument("--project", required=True)
+        personal.add_argument("--remote")
+        personal.add_argument("--json", action="store_true")
+        if action == "push":
+            personal.add_argument("source", type=Path)
+            personal.add_argument("--drive")
+        else:
+            personal.add_argument("--job", type=int, required=True)
+            personal.add_argument("--attempt-id")
+            personal.add_argument("--dst", type=Path, required=True)
     p_pull = sub.add_parser("pull", help="从 Drive 拉取工作目录/资产并按 manifest 恢复最新完整断点")
     _add_common_drive_args(p_pull)
     p_pull.add_argument("--pool", help="本机拉取时自动定位本人共享目录")
@@ -1390,15 +1435,97 @@ def build_drive_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _personal_pull(pid, payload, provider):
+_UPGRADE = ("当前 app_only 授权无法确认跨账号文件。请使用已获完整 Drive 授权的本人后端（--remote），"
+            "池主也须完成完整授权。可通过本人共享目录的桌面同步盘或网页应急取回。")
+
+
+def resolve_personal_drive(pid, provider, *, push=False):
     from . import client
     try:
         rows = client.call("GET", "/api/colab/pools", timeout=30)["pools"]
     except (client.Failed, client.Unreachable):
         raise DriveAuthError("无法获取本人目录，请检查看板登录") from None
-    drive = next((p.get("my_drive") for p in rows if p["pool_id"] == pid), None)
-    if not drive or drive.get("state") != "shared" or not drive.get("folder_id"):
+    pool = next((p for p in rows if p["pool_id"] == pid), {})
+    drive = pool.get("my_drive") or {}
+    if drive.get("state") != "shared" or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", drive.get("folder_id") or ""):
         raise DriveAuthError("个人目录尚未共享，请运行 labmon colab pools")
+    provider.checked_auth()
+    if provider.scope_level != "full" or push and pool.get("drive_scope_level") == "app_only":
+        raise DriveAuthError(_UPGRADE)
+    return drive
+
+
+def _package_input(source, tmp):
+    limit = 100 << 20
+    if source.is_symlink():
+        raise DriveAuthError("源码不能是链接")
+    if source.is_file() and source.name.lower().endswith((".tar", ".tar.gz", ".tgz", ".zip")):
+        if source.stat().st_size > limit:
+            raise DriveAuthError("源码包超过 100 MiB，大资产请在 VM 内下载")
+        CDS.safe_extract_archive(source, tmp / "src")
+        source = tmp / "src"
+    if not source.is_dir():
+        raise DriveAuthError("请指定源码目录或单个 tar、tgz、tar.gz、zip 包")
+    skip = {"jobs.txt", "jobs.env", ".state", ".logs", ".git", ".venv", "venv", "__pycache__", ".env", ".cache", ".ssh", ".aws", ".config",
+            ".pytest_cache", ".mypy_cache", "node_modules", "output", "outputs", "results", "data", "datasets",
+            "weights", "credentials.json", "token.json", ".netrc", "id_rsa", "id_ed25519", *CDS.MANAGED_TOP_DIRS}
+    package = tmp / "source.tar.gz"
+    count = total = 0
+    with tarfile.open(package, "w:gz", dereference=True) as archive:
+        for base, dirs, files in os.walk(source):
+            root = Path(base)
+            dirs[:] = sorted(d for d in dirs if d not in skip and root / d != tmp and not (root / d).is_symlink())
+            for name in sorted(files):
+                fp = root / name
+                if (name in skip or name.startswith(".env.") or fp.is_symlink() or not fp.is_file()
+                        or name.lower().endswith((".key", ".pem", ".p12", ".pt", ".pth", ".safetensors", ".whl", ".pyc"))):
+                    continue
+                total += fp.stat().st_size
+                count += 1
+                if total > limit or count > 50000:
+                    raise DriveAuthError("轻量源码限 100 MiB 和 5 万个文件，大资产请在 VM 内下载或构建")
+                archive.add(fp, arcname=fp.relative_to(source).as_posix(), recursive=False)
+    if not count or package.stat().st_size > limit:
+        raise DriveAuthError("没有可上传源码或压缩包超过 100 MiB")
+    print(f"将直传 {count} 个文件，共 {total} 字节", file=sys.stderr)
+    return package
+
+
+def _personal_command(a, provider, opener):
+    from . import client
+    try:
+        drive = resolve_personal_drive(a.pool_id, provider, push=a.action == "push")
+        payload = dict(personal_root=True, root_folder_id=drive["folder_id"])
+        project = CDS.validate_ident(a.project, "项目名")
+        with tempfile.TemporaryDirectory() as tmp:
+            if a.action == "push":
+                rel = CDS.strict_relative(a.drive if a.drive is not None else "projects/" + project)
+                payload.update(relative_dir=rel, package=str(_package_input(a.source, Path(tmp))))
+                action = "push_input"
+            else:
+                query = dict(project=project, job_id=str(a.job))
+                if a.attempt_id:
+                    query["attempt_id"] = a.attempt_id
+                url = "/api/colab/pools/" + urllib.parse.quote(a.pool_id, safe=":") + "/result?"
+                row = client.call("GET", url + urllib.parse.urlencode(query), timeout=30)
+                result = row["drive_result"]
+                if result["state"] != "confirmed":
+                    raise DriveAuthError("本次产物尚未确认交付，状态为 " + result["state"])
+                payload.update(fetch=True, remote_spec=CDS.strict_relative(result["relative_dir"]),
+                               job_id=a.job, attempt_id=a.attempt_id or row["attempt_id"], dest_dir=str(a.dst),
+                               generation=result["generation"], folder_id=result["folder_id"], run_id=result["run_id"])
+                action = "pull"
+            out = run_local_drive_action(action, payload, auth_provider=provider, opener=opener)
+            print(json.dumps(out, ensure_ascii=False) if a.json else
+                  ("已直传本人项目源码" if a.action == "push" else "已取回本次产物与完整日志"))
+            return 0
+    except (OSError, DriveAuthError, CDS.DriveSyncError, client.Failed, client.Unreachable) as exc:
+        print(provider.redact(str(exc)), file=sys.stderr)
+        return 1
+
+
+def _personal_pull(pid, payload, provider):
+    drive = resolve_personal_drive(pid, provider)
     for key in ("remote_spec", "ckpt_remote_spec"):
         raw = payload[key]
         if not raw:
@@ -1408,9 +1535,6 @@ def _personal_pull(pid, payload, provider):
             raise CDS.DriveSyncError("请使用个人目录下的相对路径", kind="fence")
         path = pool_user_path("pool", "self", rel)
         payload[key] = "/".join(CDS.enforce_user_fence(path, pool_root="pool", user="self", write=False)[3:])
-    provider.checked_auth()
-    if provider.scope_level != "full":
-        raise DriveAuthError("跨账号拉取需要本机完整 Drive 授权，也可通过网页下载")
     payload.update(personal_root=True, root_folder_id=drive["folder_id"])
 
 
@@ -1421,9 +1545,11 @@ def drive_cli(
     runner: Optional[CR.Runner] = None,
     opener: Optional[urllib.request.OpenerDirector] = None,
 ) -> int:
-    """`labmon colab drive {pull, push-ckpt, push-out}` CLI 入口。"""
+    """成员直传与显式同步命令的统一入口。"""
     ap = build_drive_parser()
     a = ap.parse_args(list(argv))
+    if a.action in ("push", "fetch"):
+        return _personal_command(a, auth_provider or DriveAuthProvider(remote=a.remote), opener)
     provider = auth_provider or DriveAuthProvider(remote=a.remote, root_folder_id=a.root_folder_id or None,
                                                   credential_source=ColabCredentialSource(a.colab_bin))
 

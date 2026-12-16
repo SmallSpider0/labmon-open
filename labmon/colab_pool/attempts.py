@@ -982,6 +982,13 @@ def _queue_busy_counts_in_conn(
 
 def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
     sub = str(r[7] or "")
+    from . import drive_plan
+    opts = _json_loads_dict(r[11])
+    if not ("drive" in opts or "pull" in opts):
+        try:
+            opts.update(drive_plan.hints(str(r[6])))
+        except ColabPoolError:
+            opts["invalid_drive"] = True
     return {
         "job_id": int(r[0]),
         "queue_id": int(r[1]),
@@ -994,7 +1001,7 @@ def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
         "created_at": float(r[8] or 0),
         "pos": int(r[9] or 0),
         "est_min": float(r[10]) if r[10] is not None else None,
-        "hints": _json_loads_dict(r[11]),
+        "hints": opts,
         "par": int(r[12] or 1),
     }
 
@@ -1070,6 +1077,9 @@ def _job_schedulable_in_conn(
     if row is None:
         return None
     job = _row_to_sched_job(row, pid)
+    from . import drive_plan
+    if drive_plan.plan_for(job, drive_plan.policy(conn, pid, now)) is None:
+        return None
     if _is_project_archived(job["project"]):
         return None
     if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
@@ -1190,8 +1200,10 @@ def _queue_plan_in_conn(
                     gjid = int(gt["job_id"])
                     self_grab_cu_by_jid[gjid] = self_grab_cu_by_jid.get(gjid, 0.0) + float(rcu_g)
 
+    from . import drive_plan
+    policy = drive_plan.policy(conn, pid, eff_now, ps)
     if fairness is None:
-        members = [str(r[0]) for r in conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,))]
+        members = [binding["user"] for binding in policy[1].values()]
         if not any(is_owner(pid, member) for member in members):
             members.append(colab_pool_owner(pid) or "")
         fairness = _member_fairness(conn, pid, eff_now, members, ps)
@@ -1205,7 +1217,7 @@ def _queue_plan_in_conn(
         user = job["submitted_by"].lower()
         timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
         eligible = (
-            jid not in excl and user in weights and project not in archived
+            drive_plan.plan_for(job, policy) is not None and jid not in excl and user in weights and project not in archived
             and (forecast is not None or q_busy.get(qid, 0) < job["par"])
             and _job_matches_card(job, card)
             and (targets is None or any(_job_matches_card(job, t) for t in targets))

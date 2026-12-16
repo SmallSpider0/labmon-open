@@ -424,7 +424,7 @@ def _proj_snap_entry(
         return None
     v_sig = CLP.viewer_pools_sig(viewer) if viewer is not None else ()
     full_sig: tuple[Any, ...] = (psig, v_sig)
-    pkey = f"{f}::{viewer.name if viewer is not None else '*'}"
+    pkey = f"{f}::{(viewer.name, viewer.role) if viewer is not None else '*'}"
     hit = _lru_get(_PROJ_SNAP_CACHE, pkey)
     if hit is not None and hit[0] == full_sig:
         return hit
@@ -2540,6 +2540,26 @@ class Handler(BaseHTTPRequestHandler):
         CLP.attach_my_drive([pool], who)
         CLP.attach_pool_waiting([pool], who)
         return self._json(200, {"pool": pool})
+
+    def _get_colab_result(self, who, path):
+        from .colab_pool.drive_plan import results
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        project = qs.get("project", "")
+        U.need_project(who, project)
+        try:
+            pid = CLP.need_pool_member(unquote(path.split("/")[-2]), who)
+            jid = int(qs.get("job_id", ""))
+            if not 0 < jid < 2**63:
+                raise ValueError
+            data = results(project, who, pool=pid, job_id=jid, attempt_id=qs.get("attempt_id"))
+        except CLP.ColabPoolError as exc:
+            return self._json(exc.code, {"error": exc.msg})
+        except ValueError:
+            return self._json(400, {"error": "请指定有效任务编号"})
+        row = next(iter(data.values()), None)
+        if not row or row["drive_result"]["state"] == "confirmed" and "folder_id" not in row["drive_result"]:
+            return self._json(404, {"error": "没有可访问的本次交付记录"})
+        return self._json(200, row, cache="private, no-store")
 
     def _get_colab_pool_ledger(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_LEDGER_PATH.fullmatch(path)
@@ -5156,6 +5176,7 @@ ROUTES = [
     _R("GET", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_get_google_email"),
     _R("POST", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_api_google_email"),
     _R("GET", r"/api/colab/invitations", "read", own="self", handler="_get_invitations"),
+    _R("GET", r"/api/colab/pools/(colab:[^/]+)/result", "read", handler="_get_colab_result"),
     _R("GET", r"/api/colab/pools/(colab:[^/]+)/members", U.ACCOUNT, own="self", handler="_get_pool_members"),
     _R("POST", r"/api/colab/pools/(colab:[^/]+)/members/(accept|decline|leave)", U.ACCOUNT, own="self", handler="_api_member_action"),
     _R("POST", COLAB_POOL_MEMBER_ADMIN.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_member_action"),

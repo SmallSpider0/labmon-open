@@ -1051,6 +1051,7 @@ def handle_provider_heartbeat(
         pass
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
+    assignments: list[dict[str, Any]] = []
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
@@ -1087,6 +1088,8 @@ def handle_provider_heartbeat(
                     defer_watermark=True, orphan_context=(conn, hb_inflight, events),
                 )
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
+                from . import sync
+                rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments)
                 if hb_inflight and hb_has_id:
                     hb_cur_base = _norm_provider_baseline({"boot_id": hb_boot, "sample_seq": hb_sseq, "observed_at": hb_obs})
                     for gt in grab["tasks"]:
@@ -1153,7 +1156,7 @@ def handle_provider_heartbeat(
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
-        "accepted_guard_event_ids": accepted,
+        "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],
         "idle_release_s": int(pool["idle_release_s"]) if pool else DEFAULT_IDLE_RELEASE_S,

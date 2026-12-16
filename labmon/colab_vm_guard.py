@@ -42,7 +42,10 @@ def publish_guard_state(root, state):
 
 def guard_report(state, now):
     out = {k: state[k] for k in ("guard_version", "guard_state", "result_state", "guard_reason") if k in state}
-    if state.get("guard_state") == "rescuing" and state.get("rescue_started") is not None:
+    out["sync_protocol"] = 1
+    if state.get("sync_mode") == "auto":
+        out["drive_stage"] = state.get("drive_stage", "running")
+    if state.get("rescue_started") is not None:
         elapsed = now - state["rescue_started"]
         out.update(rescue_rem_s=max(0, int(RESULT_RESCUE_S - elapsed)),
                    rescue_hard_rem_s=max(0, int(RESULT_RESCUE_HARD_S - elapsed)))
@@ -51,6 +54,8 @@ def guard_report(state, now):
 
 def delivery(state, reader):
     """借用原 Agent 零等待的交付判断；发现标记后即使文件丢失也不能降级。"""
+    if state.get("sync_mode") == "off":
+        return "not_required"
     ckpt = Path(reader.ckpt_dir)
     required = state.get("require_drive_sync") or any((ckpt / f).exists() for f in (".sync_state.json", ".sync_token"))
     if not required:
@@ -62,7 +67,37 @@ def delivery(state, reader):
     if len({ds.get(k) or "" for k in ("observed_token", "committed_token", "final_token")}) != 1:
         return "pending"
     ok, _ = reader._wait_drive_sync_converged(state["attempt_id"], strict_aid=True)
+    if state.get("sync_mode") == "auto":
+        if not ok or not ds.get("final_gen") or not state.get("delivery_accepted"):
+            return "failed" if state.get("drive_error") else "pending"
+        if state["delivery_accepted"] != ds["final_gen"]:
+            return "pending"
     return "confirmed" if ok else "pending"
+
+
+def drive_status(state):
+    """仅向受管供给端返回本代小文件，不经 Agent 快照传递目录标识。"""
+    if state.get("sync_mode") != "auto" or state.get("cleaned"):
+        return {}
+    ckpt = Path(state["ckpt_dir"])
+    result = {"sync_mode": "auto", "drive_stage": state.get("drive_stage", "running")}
+    try:
+        with (ckpt / ".sync_token").open(encoding="utf-8") as stream:
+            result["observed_token"] = stream.read(129).strip()
+    except FileNotFoundError:
+        result["observed_token"] = ""
+    try:
+        ds = json.loads((ckpt / ".sync_state.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return result
+    if ds.get("attempt_id") != state["attempt_id"] or ds.get("run_id") != state["instance_id"]:
+        return result
+    result.update(committed_token=ds.get("committed_token"), ckpt_err_kind=ds.get("ckpt_err_kind"))
+    if (ds.get("stage") == "ok" and ds.get("final_ok") is True and not ds.get("ckpt_err_kind")
+            and result["observed_token"] == ds.get("committed_token") == ds.get("final_token")
+            and ds.get("final_gen") and (not ds.get("last_gen") or ds["last_gen"] == ds["final_gen"])):
+        result.update(receipt=ds.get("receipt"), final_gen=ds["final_gen"])
+    return result
 
 
 def _reader(state):
@@ -140,6 +175,19 @@ def decide_release(state, evidence, *, now_mono):
     if compute != "ended":
         state.pop("idle_since", None)
         return False
+    if state.get("sync_mode") == "auto":
+        if result == "confirmed":
+            state["drive_stage"] = "confirmed"
+        else:
+            start = state.setdefault("rescue_started", now_mono)
+            if (result == "pending" and not state.get("drive_error")
+                    and state.get("guard_state") != "rescuing"
+                    and now_mono < min(start + RESULT_RESCUE_S, state.get("progress_until", start+180))):
+                state["guard_state"] = "active"
+                if state.get("drive_stage") not in ("pushing_ckpt", "pushing_out"):
+                    state["drive_stage"] = "finalizing"
+                return False
+            state["drive_stage"] = "rescuing" if now_mono < start + RESULT_RESCUE_HARD_S else "expired"
     if result not in ("confirmed", "not_required"):
         state.pop("idle_since", None)
         state.update(guard_state="rescuing", guard_reason=state.get("guard_reason") or "result_unconfirmed")
@@ -148,14 +196,14 @@ def decide_release(state, evidence, *, now_mono):
     state["guard_state"] = "idle"
     state.pop("guard_reason", None)
     start = state.setdefault("idle_since", now_mono)
-    return now_mono >= start + state["idle_release_s"] + 120
+    return now_mono >= max(start + state["idle_release_s"] + 120, state.get("prepare_until", 0))
 
 
 def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediate=False):
     """与启动受理共用文件锁。先占释放权，再做网络请求。"""
     with locked(root):
         state = read_guard_state(root)
-        if identity(state) != expected or state.get("release_claimed"):
+        if identity(state) != expected or state.get("release_claimed") or now_mono < state.get("prepare_until", 0):
             return False
         before = state.copy()
         evidence = inspect(state)
@@ -246,7 +294,47 @@ def update_control(root, request, now):
         if (identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
                 or state.get("release_claimed")):
             return False
-        if request.get("limit"):
+        if request.get("prepare"):
+            if (not state.get("cleaned") or state.get("guard_state") != "idle"
+                    or request.get("next_gen") != state["lease_gen"]+1 or state.get("stop_requested")):
+                return False
+            if state.get("prepare") != request["prepare"]:
+                if now < state.get("prepare_until", 0):
+                    return False
+                state.update(prepare=request["prepare"], prepare_until=now+420)
+        elif request.get("drive_action"):
+            if state.get("sync_mode") != "auto" or state.get("cleaned"):
+                return False
+            if now >= state.get("rescue_started", float("inf")) + RESULT_RESCUE_HARD_S:
+                return False
+            action = request["drive_action"]
+            if action == "failed":
+                state["drive_error"] = True
+                if request.get("guard_reason") == "drive_auth_expired":
+                    state["guard_reason"] = "drive_auth_expired"
+            elif action == "checkpointed":
+                state.pop("drive_error", None)
+                state.pop("progress_until", None)
+                if state.get("guard_reason") == "drive_auth_expired":
+                    state.pop("guard_reason", None)
+                state["drive_stage"] = "running" if state.get("compute_state") == "running" else "finalizing"
+            elif action == "accept":
+                if state.get("compute_state") != "ended" or not request.get("final_gen"):
+                    return False
+                current = drive_status(state)
+                receipt = current.get("receipt") or {}
+                if (current.get("final_gen") != request["final_gen"]
+                        or any(not request.get(k) or request[k] != receipt.get(k) for k in ("generation", "folder_id"))):
+                    return False
+                state["delivery_accepted"] = request["final_gen"]
+                state.pop("drive_error", None)
+            elif action in ("pushing_ckpt", "pushing_out"):
+                if action == "pushing_out" and state.get("compute_state") != "ended":
+                    return False
+                state.update(drive_stage=action, progress_until=now+360)
+            else:
+                return False
+        elif request.get("limit"):
             state["task_limit"] = now
         elif state.get("guard_state") == "rescuing":
             if request.get("missing_target"):
@@ -296,7 +384,9 @@ def guard_loop(root):
 
 
 def _bind(state, payload, now):
-    state.update(attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
+    for key in ("prepare", "prepare_until", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
+        state.pop(key, None)
+    state.update(sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
                  compute_state="starting", result_state="unknown", require_drive_sync=bool(payload.get("require_drive_sync")),
                  project=payload.get("project"), submitted_by=payload.get("submitted_by"),
@@ -320,12 +410,17 @@ def guarded_class(base, root):
                     old.get(k) and old[k] != state[k] for k in ("lease_id", "attempt_id")
                 ):
                     return {"ok": False, "rc": 2, "error": "看门狗租约代次不匹配"}
+                if (op == "pool_lease_start" and p.get("sync_mode") == "auto" and p["gen"] > self._lease_gen
+                        and (state.get("prepare") != p["attempt_id"] or self._mono() >= state.get("prepare_until", 0))):
+                    return {"ok": False, "rc": 2, "error": "本代输入尚未准备"}
                 ack = super()._enqueue_pool_op(op, dict(p, sync_wait=False))
                 if ack.get("ok") and not ack["data"].get("idempotent"):
                     if op == "pool_lease_start":
                         _bind(state, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(p["attempt_id"]), "ckpt")), self._mono())
                     else:
                         state.update(lease_gen=p["gen"], compute_state="resetting")
+                        if p.get("autonomous_timeout"):
+                            state["autonomous_timeout"] = True
                     publish_guard_state(root, state)
                 return ack
 
@@ -335,10 +430,12 @@ def guarded_class(base, root):
                 pl = meta["pool_lease"]
                 state = read_guard_state(root)
                 if identity(pl) == identity(state):
+                    if state.get("autonomous_timeout"):
+                        pl.update(autonomous_timeout=True, prev_gen=state["lease_gen"]-1)
                     if pl["stage"] == "start_failed" and pl.get("start_safe") and not state.get("release_claimed"):
                         state.update(cleaned=True, compute_state="ended", result_state="not_required", guard_state="idle")
                         state.setdefault("idle_since", self._mono())
-                    if pl["stage"] == "sync_failed" and not state.get("release_claimed"):
+                    if pl["stage"] == "sync_failed" and not state.get("release_claimed") and state.get("sync_mode") != "auto":
                         state["drain_confirmed"] = True
                         decide_release(state, ("ended", "failed"), now_mono=self._mono())
                     if pl["stage"] == "cleaned" and not state.get("release_claimed"):
@@ -350,6 +447,12 @@ def guarded_class(base, root):
                     pl.update(guard_report(state, self._mono()))
                 return meta
 
+        def _check_pool_deadlines(self):
+            with self._lease_cv:
+                if self._warm_state == "warm_idle" and self._mono() < read_guard_state(root).get("prepare_until", 0):
+                    return False
+            return super()._check_pool_deadlines()
+
         def _on_sync_response(self, resp):
             with locked(root):
                 state = read_guard_state(root)
@@ -358,6 +461,11 @@ def guarded_class(base, root):
             return super()._on_sync_response(resp)
 
         def _wait_drive_sync_converged(self, expected_aid="", strict_aid=False):
+            current = read_guard_state(root)
+            if current.get("sync_mode") == "off" and (not expected_aid or expected_aid == current["attempt_id"]):
+                return True, ""
+            if current.get("sync_mode") == "auto" and expected_aid and self._lease_stage != "exited":
+                return False, "任务进程尚未确认退出"
             if not expected_aid:
                 return super()._wait_drive_sync_converged(expected_aid, strict_aid)
             while True:

@@ -53,6 +53,7 @@ MAX_RETRIES = 6
 MANIFEST_NAME = "_manifest.json"
 OUT_MANIFEST_NAME = "_out_manifest.json"
 GENERATIONS_DIR = "generations"
+VM_ROOT = Path("/tmp/labmon")
 SYNC_STATE_FILE = ".sync_state.json"
 TOKEN_ENV_KEY = "LABMON_DRIVE_ACCESS_TOKEN"
 INSTANCE_ENV_KEY = "LABMON_INSTANCE_ID"
@@ -137,6 +138,14 @@ def strip_remote_prefix(remote_spec: str) -> List[str]:
     """将 `gdrive:pool/users/alice/projects/p1` 转为路径段列表。"""
     rel = sanitize_rel_path(remote_spec, allow_remote_prefix=True)
     return rel.split("/") if rel else []
+
+
+def strict_relative(value: str) -> str:
+    """个人根以下的原始路径必须已规范，禁止先折叠再校验。"""
+    if (not value or value.strip() != value or re.search(r"[:\\\x00-\x1f\x7f]", value)
+            or any(x in ("", ".", "..") for x in value.split("/"))):
+        raise DriveSyncError("请指定本人目录内的相对子目录", kind="fence")
+    return sanitize_rel_path(value, allow_remote_prefix=False)
 
 
 def validate_ident(value: str, label: str = "名称") -> str:
@@ -335,6 +344,7 @@ def write_sync_state(
     final_gen: Optional[str] = None,
     ckpt_err_kind: Optional[str] = None,
     prune_pending: Optional[bool] = None,
+    receipt=None,
     clock: ClockFn = _utc_now,
 ) -> None:
     """原子更新 VM 本地同步状态文件（绝不写入任何令牌）。
@@ -372,12 +382,16 @@ def write_sync_state(
         "final_gen": (final_gen or "").strip() if final_ok is True else "",
         "updated_at": round(float(clock()), 3),
     }
+    if receipt and final_ok:
+        doc["receipt"] = receipt
     if prune_pending is not None:
         doc["prune_pending"] = bool(prune_pending)
     elif "prune_pending" in prev and stage not in ("ok",):
         doc["prune_pending"] = bool(prev["prune_pending"])
     try:
         _atomic_write_json(state_path, doc)
+        if final_ok and json.loads(state_path.read_text(encoding="utf-8")) != doc:
+            raise DriveSyncError("本代交付状态复核失败", kind="io")
     except OSError:
         if final_ok is True:
             raise DriveSyncError("最终交付标记写入失败", kind="other") from None
@@ -395,7 +409,7 @@ def _path_under(base_dir: Path, target_path: Path) -> bool:
 
 def _validate_archive_member_path(dest_dir: Path, member_name: str) -> Path:
     raw = (member_name or "").replace("\\", "/")
-    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+    if not raw or re.search(r"[\x00-\x1f\x7f]", raw) or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         raise DriveSyncError(f"归档成员包含非法绝对路径：{member_name!r}", kind="io")
     parts = [p for p in raw.split("/") if p and p != "."]
     if any(p == ".." for p in parts):
@@ -502,79 +516,67 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
     """在独立暂存目录完成全量核验与解压后再发布，严防路径/链接穿越并恢复普通文件可执行权限。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name_low = archive_path.name.lower()
-    stage = dest_dir.parent / f".{dest_dir.name}.extract_{uuid.uuid4().hex[:8]}"
-    stage.mkdir(parents=True, exist_ok=True)
-    extracted = 0
+    budget = min(4 << 30, shutil.disk_usage(dest_dir).free - (128 << 20))
+    seen = set()
+    files = set()
+    dirs = set()
+    is_zip = name_low.endswith(".zip")
+    if not is_zip and not name_low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+        raise DriveSyncError("不支持的归档格式", kind="io")
     try:
-        if name_low.endswith(".zip"):
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                infos = zf.infolist()
-                for info in infos:
-                    unix_mode = (info.external_attr >> 16) & 0o170000
-                    if unix_mode == 0o120000:
-                        raise DriveSyncError(f"禁止解压包含符号链接的 zip 成员：{info.filename!r}", kind="io")
-                    _validate_archive_member_path(stage, info.filename)
-                for info in infos:
-                    target = _validate_archive_member_path(stage, info.filename)
-                    if info.is_dir():
-                        target.mkdir(parents=True, exist_ok=True)
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    extracted_path = Path(zf.extract(info, path=str(stage)))
-                    if os.path.realpath(str(extracted_path)) != os.path.realpath(str(target)):
-                        raise DriveSyncError(f"zip 成员解压落点异常：{info.filename!r}", kind="io")
-                    mode = _safe_file_mode(info.external_attr >> 16)
-                    if mode is not None and (mode & 0o111):
-                        os.chmod(target, mode)
-                    extracted += 1
-        elif any(name_low.endswith(sfx) for sfx in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
-            with tarfile.open(archive_path, "r:*") as tf:
-                members = tf.getmembers()
-                for m in members:
-                    if m.isdev() or m.isfifo():
-                        raise DriveSyncError(f"禁止解压设备或特殊文件：{m.name!r}", kind="io")
-                    target = _validate_archive_member_path(stage, m.name)
-                    if m.issym() or m.islnk():
-                        link_raw = (m.linkname or "").replace("\\", "/")
-                        if not link_raw or link_raw.startswith("/") or re.match(r"^[A-Za-z]:", link_raw):
-                            raise DriveSyncError(f"禁止绝对链接目标：{m.name!r} -> {m.linkname!r}", kind="io")
-                        link_base = target.parent if m.issym() else stage
-                        link_target = Path(os.path.normpath(os.path.join(str(link_base), link_raw)))
-                        if not _path_under(stage, link_target):
-                            raise DriveSyncError(f"链接目标越出解压目录：{m.name!r} -> {m.linkname!r}", kind="io")
-                for m in members:
-                    target = _validate_archive_member_path(stage, m.name)
-                    if m.isdir():
-                        target.mkdir(parents=True, exist_ok=True)
-                    elif m.isfile():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        src_fp = tf.extractfile(m)
-                        if src_fp is not None:
-                            with src_fp, open(target, "wb") as dst_fp:
-                                shutil.copyfileobj(src_fp, dst_fp, length=IO_BUF_BYTES)
-                            mode = _safe_file_mode(m.mode)
-                            if mode is not None:
-                                os.chmod(target, mode)
-                            extracted += 1
-                    elif m.issym():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        if target.exists() or target.is_symlink():
-                            target.unlink()
-                        os.symlink(m.linkname, target)
-                        extracted += 1
-                    elif m.islnk():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        link_src = _validate_archive_member_path(stage, m.linkname)
-                        if target.exists() or target.is_symlink():
-                            target.unlink()
-                        os.link(link_src, target)
-                        extracted += 1
-        else:
-            raise DriveSyncError(f"不支持自动解压的文件格式：{archive_path.name}", kind="io")
-        _merge_dir_into(stage, dest_dir)
-        return extracted
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        with tempfile.TemporaryDirectory(dir=dest_dir.parent) as tmp, (
+            zipfile.ZipFile(archive_path) if is_zip else tarfile.open(archive_path, "r:*")
+        ) as archive:
+            stage = Path(tmp)
+            entries = []
+            total = 0
+            for entry in (archive.infolist() if is_zip else archive):
+                if is_zip:
+                    path, directory, size = entry.orig_filename, entry.is_dir(), entry.file_size
+                    mode = entry.external_attr >> 16
+                    valid = (mode & 0o170000) in (0, 0o040000 if directory else 0o100000)
+                else:
+                    path, directory, size = entry.name, entry.isdir(), entry.size
+                    mode, valid = entry.mode, directory or entry.isfile()
+                target = _validate_archive_member_path(stage, path)
+                total += size
+                if (len(seen) >= 50000 or size < 0 or size > (2 << 30) or total > budget):
+                    raise DriveSyncError("归档展开超出文件数、大小或可用空间限制", kind="io")
+                if (not valid or target in seen or target in files or set(target.parents) & files
+                        or not directory and (target == stage or target in dirs)):
+                    raise DriveSyncError("归档存在链接、特殊文件、重名或路径冲突", kind="io")
+                seen.add(target)
+                dirs.update(target.parents)
+                (dirs if directory else files).add(target)
+                entries.append((entry, target, directory, size, mode))
+            if not files:
+                raise DriveSyncError("归档没有普通文件", kind="io")
+            # ZipFile.open 与 TarFile.extractfile 均返回二进制流。
+            open_binary = archive.open if is_zip else archive.extractfile
+            for entry, target, directory, size, mode in entries:
+                if directory:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open_binary(entry) as src, target.open("xb") as dst:
+                    while True:
+                        chunk = src.read(IO_BUF_BYTES)
+                        if not chunk:
+                            break
+                        size -= len(chunk)
+                        if size < 0:
+                            raise DriveSyncError("归档成员实际长度超限", kind="io")
+                        dst.write(chunk)
+                    if size:
+                        raise DriveSyncError("归档成员内容不完整", kind="io")
+                if mode & 0o111:
+                    target.chmod(_safe_file_mode(mode) or 0o755)
+            _merge_dir_into(stage, dest_dir)
+            return len(files)
+    except (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
+        if isinstance(exc, DriveSyncError):
+            raise
+        raise DriveSyncError("归档损坏或不可读取", kind="io") from None
 
 
 class DriveV3Client:
@@ -822,6 +824,8 @@ class DriveV3Client:
 
         by_name: Dict[str, Dict[str, Any]] = {}
         for name, group in grouped.items():
+            if self.strict_paths and (len(group) != 1 or "/" in name or strict_relative(name) != name):
+                raise DriveSyncError("个人目录中存在重名或非法文件名", kind="binding_conflict")
             chosen = _pick_preferred_item(group, prefer_folder=False)
             if chosen is not None:
                 by_name[name] = chosen
@@ -852,6 +856,8 @@ class DriveV3Client:
 
         q = f"'{_q_escape(parent_id)}' in parents and name = '{_q_escape(name)}' and trashed = false"
         files = self._list_all_query(q)
+        if self.strict_paths and len(files) > 1:
+            raise DriveSyncError("同名文件或目录无法消歧", kind="binding_conflict")
         chosen = _pick_preferred_item(files, prefer_folder=prefer_folder)
         if chosen and chosen.get("id"):
             resolved = _resolve_shortcut(chosen)
@@ -968,6 +974,11 @@ class DriveV3Client:
             cached = self._folder_id_cache.get((parent_id, name))
             if cached:
                 return cached
+            if self.strict_paths:
+                fid = self.strict_folder(parent_id, name)
+                self._folder_id_cache[(parent_id, name)] = fid
+                self._children_cache.pop(parent_id, None)
+                return fid
             existing = self.find_child(parent_id, name, prefer_folder=True)
             if existing:
                 resolved = _resolve_shortcut(existing)
@@ -1015,6 +1026,8 @@ class DriveV3Client:
                 return None
             cur_item = _resolve_shortcut(raw_item)
             if not is_last and cur_item.get("mimeType") != FOLDER_MIME:
+                if self.strict_paths:
+                    raise DriveSyncError("路径中的目录被文件占用", kind="binding_conflict")
                 return None
             cur_id = str(cur_item["id"])
         return cur_item
@@ -1719,11 +1732,13 @@ def _compute_generation_id(sync_token: str, file_hashes: Dict[str, Tuple[str, in
 def _load_manifest_by_name(
     client: DriveV3Client,
     folder_id: str,
-    manifest_name: str,
+    manifest_name: str, *, tree_root=None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """读取远端清单文件：不存在返回 `(None, None)`；存在但下载或结构损坏必须抛出（保留原始 kind）。"""
     children = client.list_children(folder_id, use_cache=False)
     item = children.get(manifest_name)
+    if client.strict_paths and item and _effective_mime(item) == FOLDER_MIME:
+        raise DriveSyncError("清单位置被目录占用", kind="manifest")
     if not item or _effective_mime(item) == FOLDER_MIME or not item.get("id"):
         return None, None
     mid = str(_resolve_shortcut(item)["id"])
@@ -1734,7 +1749,35 @@ def _load_manifest_by_name(
         raise DriveSyncError(f"远端清单 {manifest_name} JSON 损坏：{exc}", kind="manifest") from None
     if not isinstance(obj, dict) or not isinstance(obj.get("files"), dict):
         raise DriveSyncError(f"远端清单 {manifest_name} 结构非法", kind="manifest")
+    _verify_manifest_tree(client, tree_root or folder_id, obj)
     return obj, mid
+
+
+def delivery_proof(folder_id, generation, final_gen):
+    """心跳以摘要绑定两份清单代次，不把目录标识留在卡片。"""
+    return hashlib.sha256(json.dumps([folder_id, generation, final_gen]).encode()).hexdigest()
+
+
+def _verify_manifest_tree(client, root, manifest):
+    """只信任由本目录逐级查到的不可变代次，不能直接采用清单内的外部文件 ID。"""
+    if not client.strict_paths or not manifest:
+        return
+    directories = {}
+    for rel, info in manifest["files"].items():
+        fid, size, md5 = _validate_manifest_entry(rel, info)
+        gen = strict_relative(info.get("generation") or manifest.get("generation") or "")
+        if "/" in gen:
+            raise DriveSyncError("代次无效", kind="manifest")
+        parent = root
+        for name in [GENERATIONS_DIR, gen, *strict_relative(rel).split("/")]:
+            if parent not in directories:
+                directories[parent] = client.list_children(parent, use_cache=False)
+            item = directories[parent].get(name)
+            if not item:
+                raise DriveSyncError("代次文件不存在或不可读", kind="manifest")
+            parent = item["id"]
+        if parent != fid or item.get("md5Checksum") != md5 or int(item.get("size", -1)) != size:
+            raise DriveSyncError("清单文件归属或校验不符", kind="manifest")
 
 
 def _load_remote_manifest(
@@ -1938,7 +1981,9 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if ckpt_remote_spec and not ckpt_dest_raw:
         raise DriveSyncError("指定了 --ckpt-remote 时必须同时提供 --ckpt-dir", kind="io")
     ckpt_dest_dir = Path(ckpt_dest_raw) if ckpt_dest_raw else None
-    auto_extract = bool(cfg.get("auto_extract", False))
+    automatic = bool(cfg.get("automatic"))
+    cwd_rel = "."
+    auto_extract = automatic or bool(cfg.get("auto_extract", False))
     state_path = (ckpt_dest_dir / SYNC_STATE_FILE) if ckpt_dest_dir else None
     _, _, _, prev_ckpt_err = _read_ckpt_snapshot(ckpt_dest_dir)
 
@@ -1950,9 +1995,25 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
             dest_dir.mkdir(parents=True, exist_ok=True)
             src_item = client.resolve_path(src_segs)
             if not src_item or not src_item.get("id"):
+                if automatic and client.strict_paths:
+                    client.get_folder_capabilities(client.root_id)
+                    write_sync_state(state_path, stage="ok", committed_token="", ckpt_err_kind="")
+                    return dict(marker="SYNC_IN_OK", input_state="missing", files=0, cwd_rel=".")
                 raise DriveSyncError(f"Drive 源路径不存在：{remote_spec}", kind="io")
             if src_item.get("mimeType") == FOLDER_MIME:
-                om, _ = _load_manifest_by_name(client, str(src_item["id"]), OUT_MANIFEST_NAME)
+                folder_id = str(src_item["id"])
+                om, _ = _load_manifest_by_name(client, folder_id, OUT_MANIFEST_NAME)
+                if cfg.get("fetch"):
+                    if folder_id != cfg["folder_id"]:
+                        raise DriveSyncError("结果目录已变更", kind="binding_conflict")
+                    if not om or om.get("attempt_id") != cfg["attempt_id"]:
+                        hist = client.resolve_path(src_segs + ["attempts", validate_ident(cfg["attempt_id"])])
+                        om, _ = _load_manifest_by_name(client, hist["id"], OUT_MANIFEST_NAME, tree_root=folder_id) if hist else (None, None)
+                    if (not om or not om.get("complete") or not om.get("files")
+                            or any(om.get(k) != cfg[k] for k in ("job_id", "attempt_id", "generation", "run_id"))):
+                        raise DriveSyncError("本次交付清单未通过核验", kind="manifest")
+                if automatic and om:
+                    raise DriveSyncError("项目输入不能指向产物目录", kind="fence")
                 if om is not None:
                     # 产物拉取仅覆盖清单受管文件，绝不清空目标目录（如 /content/work）无关代码与断点
                     pulled_count = _restore_from_manifest(client, om, dest_dir, atomic_replace=False, preserve_names=())
@@ -1977,6 +2038,8 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     )
                     pulled_count = len(pulled_files)
             else:
+                if automatic or cfg.get("fetch"):
+                    raise DriveSyncError("项目或交付路径必须是目录", kind="binding_conflict")
                 target = _validate_archive_member_path(dest_dir, str(src_item["name"]))
                 _assert_safe_dest_path(dest_dir, Path(str(src_item["name"])), is_dir=False)
                 client.download_file(src_item, target)
@@ -1984,7 +2047,15 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 pulled_count = 1
             if auto_extract and len(pulled_files) == 1:
                 only = pulled_files[0]
-                if any(only.name.lower().endswith(sfx) for sfx in _ARCHIVE_SUFFIXES):
+                if automatic and only.parent == dest_dir and len(list(dest_dir.iterdir())) == 1 and only.name.lower().endswith((".tar.gz", ".tgz", ".tar", ".zip")):
+                    with tempfile.TemporaryDirectory(dir=dest_dir.parent) as tmp:
+                        expanded = Path(tmp) / "src"
+                        safe_extract_archive(only, expanded)
+                        items = list(expanded.iterdir())
+                        if len(items) == 1 and items[0].is_dir():
+                            cwd_rel = strict_relative(items[0].name)
+                        _atomic_replace_dir(expanded, dest_dir, preserve_names=())
+                elif not automatic and any(only.name.lower().endswith(sfx) for sfx in _ARCHIVE_SUFFIXES):
                     safe_extract_archive(only, dest_dir)
 
         restored_tok = ""
@@ -2040,7 +2111,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 state_path, stage="ok", last_gen=restored_gen, committed_token=restored_tok,
                 err_kind="", ckpt_err_kind=None, clock=client.clock,
             )
-        return {"marker": "SYNC_IN_OK", "token": restored_tok, "generation": restored_gen, "files": pulled_count}
+        return {"marker": "SYNC_IN_OK", "cwd_rel": cwd_rel, "token": restored_tok, "generation": restored_gen, "files": pulled_count}
     except DriveSyncError as exc:
         write_sync_state(state_path, stage="error", err_kind=exc.kind, clock=client.clock)
         raise
@@ -2306,6 +2377,31 @@ def _reclaim_remote_objects(
     return manifest_id, errors
 
 
+def _stable_tree(root):
+    if root.is_symlink():
+        raise DriveSyncError("禁止同步链接目录", kind="fence")
+    entries = {}
+    for item in root.rglob("*"):
+        if item.is_symlink() or not (item.is_dir() or item.is_file()):
+            raise DriveSyncError("拒绝同步链接或特殊文件", kind="fence")
+        if item.is_file():
+            entries[item] = _stat_key(item)
+    return entries
+
+
+def _check_lease(cfg):
+    if not cfg.get("automatic") or not cfg.get("vm_launch_op_id"):
+        return
+    path = (VM_ROOT / "guard") / validate_ident(cfg["run_id"]) / "guard.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if (state.get("release_claimed") or state.get("instance_id") != cfg["run_id"]
+            or any(state.get(k) != cfg[k] for k in ("attempt_id", "lease_id", "lease_gen", "vm_launch_op_id"))
+            or state.get("submitted_by") != (cfg.get("user") or cfg["submitted_by"]) or state.get("project") != cfg.get("project")
+            or state.get("sync_mode") != "auto" or state.get("cleaned")
+            or time.monotonic() >= state.get("rescue_started", float("inf")) + 1800):
+        raise DriveSyncError("租约身份或交付窗口已变更", kind="fence")
+
+
 def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """4-Pass Seqlock + 不可变 Generation Manifest 断点推送（中途崩溃保旧代、同代幂等、真实物理回收）。"""
     pool_root = str(cfg.get("pool_root") or "")
@@ -2325,6 +2421,10 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     if not src.is_dir() or not any(p.name != SYNC_STATE_FILE for p in src.iterdir()):
         return {"marker": "CKPT_SYNC_EMPTY", "generation": "", "token": ""}
 
+    base_generation = _read_ckpt_snapshot(src)[0]
+    if cfg.get("automatic"):
+        _check_lease(cfg)
+        _stable_tree(src)
     write_sync_state(state_path, stage="pushing_ckpt", run_id=run_id, attempt_id=attempt_id, clock=client.clock)
     try:
         purge_markers: List[Tuple[Path, str]] = []
@@ -2356,6 +2456,13 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
                 "idempotent": True, "prune_errors": prune_errs,
             }
 
+        if cfg.get("automatic") and (prev_manifest or {}).get("generation", "") != base_generation:
+            # 跳过恢复的首个断点仍可接替更早的任务。断网丢失 ACK 时也允许本尝试补交。
+            previous = prev_manifest or {}
+            prior = previous.get("assigned_at", previous.get("committed_at", float("inf")))
+            fresh_start = not base_generation and cfg.get("pull") is False and prior < cfg["assigned_at"]
+            if not fresh_start and previous.get("attempt_id") != attempt_id:
+                raise DriveSyncError("同目录断点已由其他尝试推进，请使用独立 drive= 子目录", kind="conflict")
         # 收集所有已提交文件 ID 作为不可变保护集合，禁止任何原地覆盖
         protected_ids: Set[str] = set()
         if prev_manifest and isinstance(prev_manifest.get("files"), dict):
@@ -2369,7 +2476,12 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         payload_pairs: List[Tuple[Path, str, str]] = []
         meta_pairs: List[Tuple[Path, str, str]] = []
         pair_to_rel: Dict[Tuple[str, str], str] = {}
+        manifest_files: Dict[str, Dict[str, Any]] = {}
         for rel_posix in sorted(file_hashes):
+            old = (prev_manifest or {}).get("files", {}).get(rel_posix)
+            if client.strict_paths and old and (old["md5"], old["size"]) == file_hashes[rel_posix]:
+                manifest_files[rel_posix] = old
+                continue
             fp = snap / rel_posix
             rel_parts = rel_posix.split("/")
             parent_id = gen_folder_id
@@ -2387,7 +2499,6 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         uploaded_payload = client.upload_files(payload_pairs, protected_ids=protected_ids)
         uploaded_meta = client.upload_files(meta_pairs, protected_ids=protected_ids)
 
-        manifest_files: Dict[str, Dict[str, Any]] = {}
         all_uploaded = dict(uploaded_payload)
         all_uploaded.update(uploaded_meta)
         for key, rel_posix in pair_to_rel.items():
@@ -2406,6 +2517,11 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             "committed_at": round(float(client.clock()), 3),
             "files": manifest_files,
         }
+        if cfg.get("automatic"):
+            _check_lease(cfg)
+            if _load_remote_manifest(client, ckpt_root_id)[0] != prev_manifest:
+                raise DriveSyncError("并发断点提交冲突", kind="conflict")
+            new_manifest.update(attempt_id=attempt_id, assigned_at=cfg["assigned_at"])
         if pruned_slots_init:
             new_manifest["pruned_slots"] = pruned_slots_init
         m_res = client.upload_bytes(
@@ -2415,6 +2531,8 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             existing_id=manifest_id,
         )
         manifest_id = str(m_res.get("id") or manifest_id or "")
+        if client.strict_paths and _load_remote_manifest(client, ckpt_root_id)[0] != new_manifest:
+            raise DriveSyncError("断点清单未收敛", kind="manifest")
         _ensure_remote_sync_token(client, ckpt_root_id, sync_token)
 
         # Pass 0/3 物理回收：新清单已提交后安全删除不再被依赖的旧权重/被清空槽位
@@ -2486,6 +2604,11 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         if explicit_log and not log_file.is_file():
             raise DriveSyncError(f"指定的作业日志文件不存在：{log_file}", kind="io")
 
+        if cfg.get("automatic"):
+            _check_lease(cfg)
+            if not _path_under(base_dir, log_file) or log_file.is_symlink() or not _is_valid_manifest_rel(log_file.name):
+                raise DriveSyncError("任务日志路径异常", kind="fence")
+            before = _stable_tree(out_dir), _stat_key(log_file)
         if log_file.is_file() and _is_valid_manifest_rel(log_file.name, allow_seq=False):
             shutil.copy2(log_file, stage / log_file.name)
         if out_dir.is_dir() and any(out_dir.iterdir()):
@@ -2537,7 +2660,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             staged_by_rel[rel_posix] = fp
 
         # P0-3：最终产物复用不可变 generations/<out_gen_id>/ 与 protected_ids，禁止原地覆盖旧产物清单引用的文件
-        out_gen_id = _compute_generation_id(run_id or "", out_hashes)
+        out_gen_id = _compute_generation_id((attempt_id if cfg.get("automatic") else run_id) or "", out_hashes)
         gens_root_id = client.ensure_folder(dest_root_id, GENERATIONS_DIR)
         gen_folder_id = client.ensure_folder(gens_root_id, out_gen_id)
 
@@ -2568,12 +2691,28 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             "committed_at": round(float(client.clock()), 3),
             "files": files_meta,
         }
-        client.upload_bytes(
-            dest_root_id,
-            OUT_MANIFEST_NAME,
-            json.dumps(out_manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            existing_id=prev_om_id,
-        )
+        receipt = None
+        if cfg.get("automatic"):
+            _check_lease(cfg)
+            if before != (_stable_tree(out_dir), _stat_key(log_file)):
+                raise DriveSyncError("输出或日志仍在写入", kind="io")
+            out_manifest.update(version=2, attempt_id=attempt_id, job_id=cfg["job_id"], assigned_at=cfg["assigned_at"])
+            hist = client.ensure_dir_path(dest_segs + ["attempts", validate_ident(attempt_id or "")])
+            old, old_id = _load_manifest_by_name(client, hist, OUT_MANIFEST_NAME, tree_root=dest_root_id)
+            if old and old.get("generation") == out_gen_id and old.get("files") == files_meta:
+                out_manifest["committed_at"] = old["committed_at"]
+                out_manifest["prev_generation"] = old["prev_generation"]
+            if old != out_manifest:
+                client.upload_bytes(hist, OUT_MANIFEST_NAME, json.dumps(out_manifest).encode(), existing_id=old_id)
+            if _load_manifest_by_name(client, hist, OUT_MANIFEST_NAME, tree_root=dest_root_id)[0] != out_manifest:
+                raise DriveSyncError("尝试清单核验失败", kind="manifest")
+            receipt = dict(folder_id=dest_root_id, generation=out_gen_id, job_id=cfg["job_id"])
+        if not receipt or (prev_om or {}).get("assigned_at", 0) <= cfg["assigned_at"]:
+            if out_manifest != prev_om:
+                client.upload_bytes(dest_root_id, OUT_MANIFEST_NAME, json.dumps(out_manifest).encode(), existing_id=prev_om_id)
+            if receipt and _load_manifest_by_name(client, dest_root_id, OUT_MANIFEST_NAME)[0] != out_manifest:
+                raise DriveSyncError("产物清单复核失败", kind="manifest")
+        _check_lease(cfg)
         # P0-1 & R2-P1：提交前复核断点未变更且不存在未恢复的断点错误，否则严禁清错或置 final_ok=True
         now_gen, now_committed_tok, now_obs_tok, now_ckpt_err = _read_ckpt_snapshot(ckpt_dir)
         pending_ckpt_err = now_ckpt_err or snap_ckpt_err
@@ -2588,7 +2727,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             eff_final_gen = snap_gen or ("" if snap_obs_tok else out_gen_id)
             write_sync_state(
                 state_path, stage="ok", run_id=run_id, attempt_id=attempt_id, err_kind="",
-                final_ok=True, final_token=snap_obs_tok, final_gen=eff_final_gen, clock=client.clock,
+                final_ok=True, final_token=snap_obs_tok, final_gen=eff_final_gen, receipt=receipt, clock=client.clock,
             )
         elif pending_ckpt_err:
             write_sync_state(
@@ -2601,7 +2740,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
                 final_ok=False, final_token="", final_gen="", clock=client.clock,
             )
         return {
-            "marker": "SYNC_OUT_OK",
+            "marker": "SYNC_OUT_OK", "folder_id": dest_root_id,
             "files": len(files_meta),
             "generation": out_gen_id,
             "run_id": run_id or "",
@@ -2625,6 +2764,99 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def action_push_input(client, cfg):
+    """只更新约定的单个源码包，保留历史断点、产物及手工输入。"""
+    directory = client.ensure_dir_path(strict_relative(cfg["relative_dir"]).split("/"))
+    children = client.list_children(directory, use_cache=False)
+    name = "source.tar.gz"
+    if set(children).difference(MANAGED_TOP_DIRS, {name}) or children.get(name, {}).get("mimeType") == FOLDER_MIME:
+        raise DriveSyncError("已有手工输入，请选用独立的 --drive 子目录", kind="conflict")
+    path = Path(cfg["package"])
+    md5, size = compute_file_md5_and_size(path)
+    _check_uploaded_meta(client, client.upload_file(path, directory, name), name, size, md5)
+    return dict(marker="SYNC_INPUT_OK", bytes=size, relative_dir=cfg["relative_dir"])
+
+
+def _prepare(client, cfg):
+    """仅向尚未启动的本代目录原子发布，重复准备不叠加旧输入。"""
+    lease = (VM_ROOT / "leases") / validate_ident(cfg["attempt_id"])
+    lease.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=lease.parent) as tmp:
+        stage = Path(tmp)
+        work = stage / "work"
+        for path in (work, stage / "out", stage / "ckpt"):
+            path.mkdir()
+        result = dict(marker="SYNC_IN_OK", cwd_rel=".", input_state="skipped")
+        if cfg.get("pull"):
+            result = action_pull(client, dict(cfg, dest_dir=str(work), ckpt_dest_dir=str(stage / "ckpt")))
+        write_sync_state(stage / "ckpt" / SYNC_STATE_FILE, stage="ok", run_id=cfg["run_id"],
+                         attempt_id=cfg["attempt_id"], clock=client.clock)
+        jobs = strict_relative(cfg["jobs_name"])
+        for rel in (jobs, re.sub(r"\.txt$", ".env", jobs), ".logs", ".state"):
+            if (work / rel).exists():
+                raise DriveSyncError("项目输入占用了受管清单或日志路径", kind="conflict")
+        _check_prepare_identity(cfg)
+        _atomic_replace_dir(stage, lease, preserve_names=())
+        return result
+
+
+def _check_prepare_identity(cfg):
+    script = (VM_ROOT / "guard") / validate_ident(cfg["run_id"]) / "guard.json"
+    if cfg.get("previous_gen") is None:
+        if script.exists():
+            raise DriveSyncError("实例已启动，拒绝重新准备", kind="fence")
+        return
+    state = json.loads(script.read_text(encoding="utf-8"))
+    if (state.get("release_claimed") or not state.get("cleaned") or state["lease_gen"] != cfg["previous_gen"]
+            or state.get("vm_launch_op_id") != cfg["vm_launch_op_id"] or state.get("prepare") != cfg["attempt_id"]
+            or time.monotonic() >= state["prepare_until"]):
+        raise DriveSyncError("上一租约未清理或准备已过期", kind="fence")
+
+
+def _bind_personal_root(client, cfg):
+    """凭真实父子链锁定本人根，后续任何操作均不能走共享层。"""
+    root = strip_remote_prefix(cfg["pool_root"])
+    user = validate_ident(cfg["user"])
+    parent = client.root_id
+    for seg in root:
+        parent = client.strict_folder(parent, seg, create=False)
+    if parent != cfg["pool_folder_id"]:
+        raise DriveSyncError("池目录绑定已变更", kind="binding_conflict")
+    users = client.strict_folder(parent, "users", bound=cfg["users_id"])
+    client.root_id = client.strict_folder(users, user, bound=cfg["folder_id"])
+    for key in ("remote_spec", "ckpt_remote_spec", "dest_remote_spec"):
+        if cfg.get(key):
+            parts = enforce_user_fence(cfg[key], pool_root=cfg["pool_root"], user=user, write=True)
+            cfg[key] = strict_relative("/".join(parts[len(root)+2:]))
+    cfg.update(pool_root="", user="", submitted_by=user)
+
+
+def _managed_action(client, action, cfg):
+    """供给端重启时上一个 VM 子进程可能还在传输，跨进程锁随进程退出释放。"""
+    import fcntl
+    iid = validate_ident(cfg["run_id"])
+    VM_ROOT.mkdir(parents=True, exist_ok=True)
+    with (VM_ROOT / ("drive-" + iid + ".lock")).open("a", encoding="utf-8") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DriveSyncError("本实例已有同步在执行", kind="busy") from None
+        if action == "prepare":
+            _check_prepare_identity(cfg)
+        elif action in ("push_ckpt", "push_out"):
+            if not cfg.get("vm_launch_op_id"):
+                raise DriveSyncError("受管同步缺少启动身份", kind="fence")
+            _check_lease(cfg)
+        else:
+            raise DriveSyncError("受管同步动作无效", kind="fence")
+        _bind_personal_root(client, cfg)
+        if action == "prepare":
+            return _prepare(client, cfg)
+        if action == "push_ckpt":
+            return action_push_ckpt(client, cfg)
+        return action_push_out(client, cfg)
+
+
 def run_action(payload: Dict[str, Any], *, opener: Optional[urllib.request.OpenerDirector] = None) -> Dict[str, Any]:
     """统一执行入口：令牌优先取内存环境变量 TOKEN_ENV_KEY，其次取 payload，执行完立即擦除。"""
     action = str(payload.get("action") or "").strip()
@@ -2633,9 +2865,11 @@ def run_action(payload: Dict[str, Any], *, opener: Optional[urllib.request.Opene
         access_token=token,
         root_folder_id=str(payload.get("root_folder_id") or ""),
         team_drive=str(payload.get("team_drive") or ""),
-        opener=opener,
+        opener=opener, strict_paths=bool(payload.get("automatic")), quota_project=payload.get("quota_project", ""),
         max_workers=int(payload.get("max_workers") or DEFAULT_WORKERS),
     )
+    if payload.get("automatic"):
+        return _managed_action(client, action, payload)
     if action == "pull":
         return action_pull(client, payload)
     if action == "push_ckpt":

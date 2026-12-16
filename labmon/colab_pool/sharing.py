@@ -11,7 +11,7 @@ ERRORS = {"network", "rate_limit", "recipient_invalid", "policy", "binding_confl
           "scope_unknown", "scope_insufficient", "login_required", "permission_conflict", "setup_required", "unknown"}
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
-FIELDS = ("drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
+FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
 
 
 def capabilities(raw):
@@ -24,8 +24,11 @@ def capabilities(raw):
     elif not isinstance(code, str) or code not in SETUP_CODES:
         code = "unknown"
     checked = raw.get("drive_checked_at")
-    return dict(drive_share_protocol=protocol, drive_scope_level=level, drive_setup_code=code,
-                drive_share_ready=level != "none" and code == "ready" and raw.get("drive_share_ready") is True,
+    ready = level != "none" and code == "ready" and raw.get("drive_share_ready") is True
+    sync = int(raw.get("sync_protocol") == 1)
+    return dict(sync_protocol=sync, drive_sync_ready=bool(sync and ready and level == "full" and raw.get("drive_sync_ready") is True),
+                drive_share_protocol=protocol, drive_scope_level=level, drive_setup_code=code,
+                drive_share_ready=ready,
                 drive_checked_at=checked if isinstance(checked, (int, float)) and 0 < checked < 1e12 else 0)
 
 
@@ -151,7 +154,8 @@ def _record_grant(r, body):
         raise ColabPoolError(400, "缺少目录或权限标识")
     if r["folder_id"] and r["folder_id"] != fid:
         raise ColabPoolError(409, "目录绑定不一致")
-    r.update(folder_id=fid, uncertain_email=None, web_view_link="https://drive.google.com/drive/folders/"+fid,
+    from .drive_plan import web_link
+    r.update(folder_id=fid, uncertain_email=None, web_view_link=web_link(fid),
              permission_id=perm, granted_email=r["op_email"], managed_permission=int(body.get("managed_permission") is True))
     if r["retired"] == 2:
         r["retired"] = 0

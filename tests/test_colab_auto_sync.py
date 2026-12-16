@@ -1,0 +1,684 @@
+"""Colab 自动同步从签租到交付的离线回归。"""
+import io
+import json
+import tarfile
+import time
+import tempfile
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from labmon import agent as AG, colabpool as CLP, projects as PJ, serve, store as DB, users as U, waits
+from labmon import colab_drive as CD, colab_drive_sync as DS, colab_vm_guard as G, workerctl
+from labmon.colab_pool import drive_plan as DP, leases, model, queue, sync
+from tests.sizes import SmallTest, MediumTest
+from tests.test_colab_drive import FakeDriveState, _make_drive_opener
+from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_env
+
+
+class SyncContract(SmallTest):
+    def test_hints(self):
+        parse = queue._parse_and_validate_line
+        self.assertTrue(model._pool_requires_drive_sync_from_ps(dict(drive_share_ready=True)))
+        hints = parse('a | echo " # drive=none" # gpu=CPU,drive=projects/a pull=none')["hints"]
+        self.assertEqual((hints["drive"], hints["pull"]), ("projects/a", "none"))
+        for tail in ("drive=a//b", "pull=yes", "drive=a drive=b", "drive=", "drive=/a", "drive=../a", "drive=r:a"):
+            with self.assertRaises(model.ColabPoolError):
+                parse("a | echo 1 # " + tail)
+
+    def test_native_controlled(self):
+        p = CD.DriveAuthProvider(clock=lambda: 1, credential_source=lambda: dict(
+            expires_at=3200, access_token="合成", scope="https://www.googleapis.com/auth/drive"))
+        with self.assertRaises(CD.DriveAuthError):
+            p.export_vm_auth()
+        self.assertEqual(p.run_with_auth(lambda a: a["access_token"], managed_check=lambda a: True), "合成")
+
+    def test_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".sync_token").touch()
+            reader = type("读取器", (), dict(ckpt_dir=td))()
+            self.assertEqual(G.delivery(dict(sync_mode="off"), reader), "not_required")
+
+    def test_normal_then_rescue(self):
+        state = dict(sync_mode="auto", guard_state="active")
+        self.assertFalse(G.decide_release(state, ("ended", "pending"), now_mono=1))
+        self.assertNotEqual(state["guard_state"], "rescuing")
+        self.assertFalse(G.decide_release(state, ("ended", "failed"), now_mono=120))
+        self.assertEqual(state["guard_state"], "rescuing")
+        self.assertTrue(G.decide_release(state, ("ended", "failed"), now_mono=1801))
+
+    def test_prepare_and_log(self):
+        from labmon.colab_pool import drive_plan
+        p = {"line": "a | echo ok # gpu=CPU", "cmd": "echo ok # gpu=CPU"}
+        drive_plan.materialize(p, "目录")
+        self.assertIn("cd --", p["line"])
+        self.assertIn("PIP_CACHE_DIR", p["env"])
+        self.assertIn("QUEUE_LOGS", drive_plan.queue_env("/tmp/work"))
+
+    def test_pending(self):
+        from labmon.colab_pool import drive_plan
+        self.assertTrue(drive_plan.waiting(dict(state="finalizing")))
+        self.assertFalse(drive_plan.waiting(dict(state="confirmed")))
+
+
+class ZipappContract(MediumTest):
+    def test_size(self):
+        data = workerctl.worker_zipapp_bytes()
+        self.assertLessEqual(len(data), 351438)
+        self.assertFalse(any("colab_" in n for n in zipfile.ZipFile(io.BytesIO(data)).namelist()))
+
+
+class DriveFlow(MediumTest):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.fake = FakeDriveState(valid_tokens={"test"})
+        self.opener = _make_drive_opener(self.fake)
+        self.home = self.fake.add_folder("root", "本人")
+        self.provider = CD.DriveAuthProvider(credential_source=lambda: dict(
+            access_token="test", expires_at=3200, scope="https://www.googleapis.com/auth/drive"),
+            quota_project="demo", clock=lambda: 1)
+        self.client = DS.DriveV3Client("test", self.home, opener=self.opener, strict_paths=True)
+        self.cfg = dict(automatic=True, run_id="vm", job_id=17, attempt_id="att-1", assigned_at=1,
+                        base_dir=str(self.tmp), log_file=str(self.tmp / "a.log"), out_dir=str(self.tmp / "out"),
+                        ckpt_dir=str(self.tmp / "ckpt"), dest_remote_spec="projects/p/runs/17")
+        for name in ("out", "ckpt"):
+            (self.tmp / name).mkdir()
+        self.pool = dict(pool_id="colab:a", my_drive=dict(state="shared", folder_id=self.home))
+
+    def cli(self, args, replies):
+        with patch("labmon.client.call", side_effect=replies) as call:
+            rc = CD.drive_cli(args, auth_provider=self.provider, opener=self.opener)
+        self.assertTrue(all(c.args[0] == "GET" for c in call.call_args_list))
+        return rc
+
+    def test_cli_and_history(self):
+        src = self.tmp / "src"
+        src.mkdir()
+        (src / "run.py").write_text("print(1)", encoding="utf-8")
+        (src / ".env").write_text("本机配置", encoding="utf-8")
+        self.assertEqual(self.cli(["push", "colab:a", "--project", "p", str(src)], [dict(pools=[self.pool])]), 0)
+        dst = self.tmp / "work"
+        result = DS.action_pull(self.client, dict(automatic=True, dest_dir=str(dst), remote_spec="projects/p"))
+        self.assertEqual(result["cwd_rel"], ".")
+        self.assertEqual([p.name for p in dst.iterdir()], ["run.py"])
+        (self.tmp / "a.log").write_text("首行\n失败\n", encoding="utf-8")
+        first = DS.action_push_out(self.client, self.cfg)
+        self.assertTrue(first["final_ok"])
+        (self.tmp / "a.log").write_text("重试", encoding="utf-8")
+        DS.action_push_out(self.client, dict(self.cfg, attempt_id="att-2", assigned_at=2))
+        result = dict(state="confirmed", relative_dir="projects/p/runs/17", **first)
+        args = ["fetch", "colab:a", "--project", "p", "--job", "17", "--attempt-id", "att-1", "--dst", str(dst)]
+        self.assertEqual(self.cli(args, [dict(pools=[self.pool]), dict(drive_result=result)]), 0)
+        self.assertEqual((dst / "a.log").read_text(encoding="utf-8"), "首行\n失败\n")
+        self.assertTrue((dst / "run.py").is_file())
+
+    def test_offline_archives(self):
+        for suffix in (".zip", ".tgz", ".tar.gz", ".tar"):
+            data = io.BytesIO()
+            if suffix == ".zip":
+                with zipfile.ZipFile(data, "w") as archive:
+                    archive.writestr("one/run", "ok")
+            else:
+                with tarfile.open(fileobj=data, mode="w" if suffix == ".tar" else "w:gz") as archive:
+                    item = tarfile.TarInfo("one/run")
+                    item.size, item.mode = 2, 0o755
+                    archive.addfile(item, io.BytesIO(b"ok"))
+            name = "dir" + suffix
+            fid = self.fake.add_folder(self.home, name)
+            self.fake.add_file(fid, "source"+suffix, data.getvalue())
+            self.fake.add_folder(fid, "runs")
+            dest = self.tmp / name
+            row = DS.action_pull(self.client, dict(automatic=True, dest_dir=str(dest), remote_spec=name))
+            self.assertEqual(row["cwd_rel"], "one")
+            self.assertEqual((dest / "one/run").read_bytes(), b"ok")
+
+    def test_unsafe_members_and_output(self):
+        path = self.tmp / "bad.zip"
+        for name in ("../escape", "/abs", "C:/file", "a/../../escape", "a/./b", "a"):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("a/b", b"ok")
+                archive.writestr(name, b"bad")
+            with self.assertRaises(DS.DriveSyncError):
+                DS.safe_extract_archive(path, self.tmp / "test")
+            self.assertFalse((self.tmp / "test/a").exists())
+        with self.assertRaises(DS.DriveSyncError):
+            DS.action_push_out(self.client, self.cfg)
+        (self.tmp / "a.log").touch()
+        (self.tmp / "out/file").symlink_to(path)
+        with self.assertRaises(DS.DriveSyncError):
+            DS.action_push_out(self.client, self.cfg)
+
+    def test_missing_and_fence(self):
+        dest = self.tmp / "project"
+        row = DS.action_pull(self.client, dict(automatic=True, dest_dir=str(dest), remote_spec="absent"))
+        self.assertEqual(row["input_state"], "missing")
+        self.fake.add_shortcut(self.home, "link", "root")
+        with self.assertRaises(DS.DriveSyncError):
+            DS.action_pull(self.client, dict(automatic=True, dest_dir=str(dest), remote_spec="link"))
+        with self.assertRaises(DS.DriveSyncError):
+            CD._check_payload_fence("prepare", dict(automatic=True, user="a", pool_root="pool",
+                                                     remote_spec="pool/users/b/projects/p"))
+        with self.assertRaises(DS.DriveSyncError):
+            DS._verify_manifest_tree(self.client, self.home, dict(files={"run":dict(
+                generation="gen", id="foreign", md5="0"*32, size=1)}))
+
+    def test_incremental(self):
+        ckpt = self.tmp / "ckpt"
+        (ckpt / ".seq").write_text("2", encoding="utf-8")
+        (ckpt / "weights").write_bytes(b"123")
+        cfg = dict(self.cfg, ckpt_remote_spec="projects/p/checkpoints", ckpt_src_dir=str(ckpt))
+        for token in ("one", "two"):
+            (ckpt / ".sync_token").write_text(token, encoding="utf-8")
+            (ckpt / "meta").write_text(token, encoding="utf-8")
+            self.assertEqual(DS.action_push_ckpt(self.client, cfg)["token"], token)
+        self.assertEqual(len(self.fake.live_files_named("weights")), 1)
+        (self.tmp / "a.log").touch()
+        result = DS.action_push_out(self.client, self.cfg)
+        self.assertTrue(result["final_ok"])
+        state = G.drive_status(dict(sync_mode="auto", ckpt_dir=str(ckpt), instance_id="vm", attempt_id="att-1"))
+        self.assertEqual(state["receipt"]["generation"], result["generation"])
+        (ckpt / ".sync_token").write_text("three", encoding="utf-8")
+        self.assertFalse(DS.action_push_out(self.client, self.cfg)["final_ok"])
+
+    def test_archive_limits_and_multiple_roots(self):
+        folder = self.fake.add_folder(self.home, "multi")
+        arc = self.tmp / "multi.zip"
+        with zipfile.ZipFile(arc, "w") as archive:
+            archive.writestr("a/run", b"a")
+            archive.writestr("b/run", b"b")
+        self.fake.add_file(folder, arc.name, arc.read_bytes())
+        result = DS.action_pull(self.client, dict(automatic=True, dest_dir=str(self.tmp / "multi"), remote_spec="multi"))
+        self.assertEqual(result["cwd_rel"], ".")
+        with patch.object(DS.shutil, "disk_usage", return_value=SimpleNamespace(free=128 << 20)):
+            with self.assertRaises(DS.DriveSyncError):
+                DS.safe_extract_archive(arc, self.tmp / "multi")
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE):
+            arc = self.tmp / "input.tar"
+            with tarfile.open(arc, "w") as archive:
+                item = tarfile.TarInfo("a/run")
+                item.type = kind
+                archive.addfile(item)
+            with self.assertRaises(DS.DriveSyncError):
+                DS.safe_extract_archive(arc, self.tmp / "multi")
+        self.assertEqual((self.tmp / "multi/a/run").read_bytes(), b"a")
+
+    def test_conflicting_checkpoints(self):
+        for name in ("ckpt", "other"):
+            root = self.tmp / name
+            root.mkdir(exist_ok=True)
+            (root / "data").write_bytes(name.encode())
+            (root / ".sync_token").write_bytes(name.encode())
+        cfg = dict(self.cfg, ckpt_src_dir=str(self.tmp / "ckpt"), ckpt_remote_spec="run/checkpoints")
+        DS.action_push_ckpt(self.client, cfg)
+        other = dict(cfg, ckpt_src_dir=str(self.tmp / "other"), attempt_id="other")
+        with self.assertRaises(DS.DriveSyncError) as err:
+            DS.action_push_ckpt(self.client, other)
+        self.assertEqual(err.exception.kind, "conflict")
+        latest = DS.action_push_ckpt(self.client, dict(other, pull=False, assigned_at=2))
+        self.assertEqual(latest["token"], "other")
+
+    def test_scope(self):
+        with redirect_stderr(io.StringIO()) as stream:
+            rc = self.cli(["push", "colab:a", "--project", "p", str(self.tmp)], [
+                dict(pools=[dict(self.pool, drive_scope_level="app_only")])])
+        self.assertEqual(rc, 1)
+        for text in ("app_only", "桌面", "网页", "--remote"):
+            self.assertIn(text, stream.getvalue())
+
+
+class PoolFlow(MediumTest):
+    pid = "colab:alice"
+    proj = "proj-b"
+    name = "card-1"
+    now = 1796000000.
+
+    def setUp(self):
+        _, self.owner, self.member, self.other, _ = _setup_pool_env(self, now=self.now)
+        _register_online_pool_card(self.name, "inst-1", now=self.now)
+        self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, sync_protocol=1, drive_sync_ready=True,
+                       drive_scope_level="full", drive_share_protocol=1, drive_share_ready=True, drive_setup_code="ready")
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now+1)
+        with DB.colab_write_tx("合成成员目录绑定") as conn:
+            conn.execute("""INSERT OR REPLACE INTO colab_drive_shares(pool_id,user,binding_id,state,updated_at,folder_id)
+                          VALUES(?,?,?,'shared',?,?)""", (self.pid, self.member.name, "bind", self.now, "home"))
+        CLP.queue_new(self.member, self.proj, self.pid, "jobs.txt", t=self.now)
+        self.ids = CLP.queue_add(self.member, self.proj, self.pid, "jobs.txt",
+                                 ["train|echo 1 # gpu=A100 drive=alt", "clone|echo 2 # pull=none",
+                                  "skip|echo 3 # drive=none"], t=self.now)["job_ids"]
+        self.now += 2
+
+    def transaction(self, fn):
+        with DB.colab_write_tx("受管热卡同步") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
+            ps = json.loads(row[0])
+            grab = CLP._norm_colab_grab(ps["grab"])
+            card = grab["warm_cards"][self.name]
+            card.update(sync_protocol=1, endpoint="test")
+            card.setdefault("vm_launch_op_id", "launch")
+            card.setdefault("lease_gen", 2)
+            result = fn(conn, grab, card)
+            CLP._save_grab_in_tx(conn, self.pid, ps, grab, self.now)
+            return result
+
+    def reserve(self, name="train", hot=True):
+        def bind(conn, grab, card):
+            job = CLP._job_schedulable_in_conn(conn, self.pid, self.ids[name], grab=grab, now=self.now)
+            self.assertTrue(job)
+            reserve = leases._reserve_online_warm_card_reuse_in_tx if hot else leases._reserve_warm_card_launch_in_tx
+            result = reserve(conn, self.pid, card, job, grab, self.now)
+            self.assertTrue(result["bound"])
+            self.assertFalse(grab["pending_outbox"])
+            return result
+        return self.transaction(bind)
+
+    def exchange(self, *receipts):
+        def send(conn, grab, card):
+            jobs = []
+            sync.exchange(conn, self.pid, grab, self.hb, dict(sync_receipts=list(receipts)), self.now, jobs)
+            return jobs
+        return self.transaction(send)
+
+    def test_cold(self):
+        self.reserve(hot=False)
+        job, = self.exchange()
+        self.assertEqual(job["relative_dir"], "alt")
+        self.assertTrue(job["pull"])
+        self.assertEqual(job["drive_stage"], "preparing")
+        self.assertFalse(self.exchange(dict(job, state="ready", cwd_rel="code")))
+        def launch(conn, grab, card):
+            payload = grab["pending_outbox"][0]["payload"]
+            self.assertIn("cd --", payload["line"])
+            self.assertNotIn("cd --", card["pending_job"]["line"])
+            self.assertTrue(DP.valid_start(conn, self.pid, card))
+            result = leases._commit_launching_card_running_in_tx(conn, self.pid, self.owner.name,
+                        self.name, card, grab, card["launch_op_id"], self.now)
+            self.assertTrue(result["launched"])
+        self.transaction(launch)
+        active, = self.exchange()
+        self.assertEqual(active["drive_stage"], "running")
+        self.assertEqual(active["attempt_id"], job["attempt_id"])
+
+    def test_skip(self):
+        res = self.reserve("skip")
+        self.assertEqual(res["payload"]["sync_mode"], "off")
+        self.assertFalse(res["payload"]["require_drive_sync"])
+        self.assertFalse(self.exchange())
+
+    def test_missing_capability_cannot_downgrade(self):
+        self.reserve()
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        with patch.object(AG, "provider_status", return_value={}):
+            with DB.colab_read_conn() as conn:
+                policy = DP.policy(conn, self.pid, self.now)
+                pending = dict(project=self.proj, submitted_by=self.member.name)
+                self.assertIsNone(DP.plan_for(pending, policy))
+                self.assertEqual(pending["drive_block_reason"], "drive_not_ready")
+                pending["hints"] = {"drive": "none"}
+                self.assertEqual(DP.plan_for(pending, policy)["mode"], "off")
+            self.assertFalse(self.transaction(lambda conn, grab, card: DP.valid_start(conn, self.pid, card)))
+
+    def test_batch_projection_one_query(self):
+        from contextlib import nullcontext
+        self.reserve()
+        job, = self.exchange()
+        attempts = [job["attempt_id"]] + [f"att-{i}" for i in range(999)]
+        with DB.colab_read_conn() as conn, patch.object(DB, "colab_read_conn", return_value=nullcontext(conn)):
+            seen = []
+            conn.set_trace_callback(seen.append)
+            rows = DP.results(self.proj, self.member.name, attempts=attempts)
+        self.assertIn(job["attempt_id"], rows)
+        self.assertEqual(sum("FROM colab_attempts" in sql for sql in seen), 1)
+
+    def test_receipt_replay(self):
+        self.reserve()
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        receipt = dict(job, state="verified", folder_id="result", generation="g", final_gen="g")
+
+        def verify(conn, grab, card):
+            self.assertTrue(sync._verified(conn, card, receipt, self.now))
+            before = conn.total_changes
+            self.assertFalse(sync._verified(conn, card, receipt, self.now+1))
+            self.assertEqual(before, conn.total_changes)
+        self.transaction(verify)
+
+    def test_lost_start_ack_keeps_lease(self):
+        res = self.reserve()
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        self.transaction(lambda conn, grab, card: card.update(drive_stage="running"))
+        ack = leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
+                                                        dispatch_fn=lambda *args: self.fail("不得重复派发"))
+        self.assertFalse(ack["ok"])
+        self.assertEqual(self.transaction(lambda conn, grab, card: card["state"]), "start_pending")
+        self.assertEqual(self.exchange()[0]["attempt_id"], job["attempt_id"])
+
+    def test_hot_and_revoke(self):
+        res = self.reserve("clone")
+        self.assertFalse(leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
+                         dispatch_fn=lambda *args: self.fail("输入未准备"))["ok"])
+        job, = self.exchange()
+        self.assertFalse(job["pull"])
+        self.assertEqual(job["previous_gen"], 2)
+        self.assertEqual(job["relative_dir"], "projects/proj-b")
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
+        self.assertFalse(self.exchange(dict(job, state="ready", cwd_rel=".")))
+        self.assertFalse(self.transaction(lambda conn, g, c: DP.valid_start(conn, self.pid, c)))
+
+    def report(self, job, **fields):
+        pl = {k: job[k] for k in G.IDENTITY}
+        pl.update(guard_version=1, sync_protocol=1, **fields)
+        return leases._reconcile_pool_lease_sync(self.pid, self.name, job["instance_id"], {"pool_lease": pl}, self.now)
+
+    def test_wait_and_private_cache(self):
+        self.reserve()
+        job, = self.exchange()
+        aid = job["attempt_id"]
+        self.exchange(dict(job, state="ready", cwd_rel="src"))
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        self.now += 3
+        CLP.record_attempt_finish(aid, status="failed", rc=7, t=self.now)
+        self.transaction(lambda conn, g, card: leases._mark_card_resetting_in_tx(conn, card, hid=self.name, now=self.now))
+        job, = self.exchange()
+        self.report(job, warm_state="resetting", stage="exited", result_state="pending", drive_stage="finalizing")
+        out = PJ.out_dir(self.proj)
+        watch = waits.JobWatch(dict(id=self.proj), out, ["train"], viewer=self.member.name)
+        key = (self.proj, "train")
+        self.assertFalse(watch.check()[key]["final"])
+        recv = dict(job, state="verified", folder_id="private-folder", generation="g", final_gen="g")
+        old, = self.exchange(dict(recv, lease_gen=1))
+        self.assertFalse(old["verified"])
+        verified, = self.exchange(recv)
+        self.assertTrue(verified["verified"])
+        self.report(job, warm_state="warm_idle", stage="cleaned", guard_state="idle",
+                    result_state="confirmed", drive_stage="confirmed")
+        row = watch.check()[key]
+        self.assertTrue(row["final"])
+        self.assertEqual(row["st"], "failed")
+        self.assertIn("fetch", row["drive_result"]["fetch_command"])
+        self.assertNotIn("private-folder", json.dumps(watch.state()))
+        self.assertEqual(row["attempt_id"], aid)
+        from labmon.__main__ import _print_wait_jobs
+        group = [dict(name=str(i), st="done", text="完成") for i in range(6)]
+        with redirect_stdout(io.StringIO()) as stream:
+            _print_wait_jobs([*group, dict(row, name="train")], {}, done=True)
+        self.assertIn(row["drive_result"]["fetch_command"], stream.getvalue())
+        self.check_result_route(aid)
+        self.check_cache(aid, out)
+
+    def check_result_route(self, aid):
+        path = "/api/colab/pools/" + self.pid + "/result"
+        url = f"{path}?project={self.proj}&job_id={self.ids['train']}"
+        def read(who, suffix=""):
+            handler = SimpleNamespace(path=url+suffix, _json=lambda code, value, **kw: (code, value))
+            return serve.Handler._get_colab_result(handler, who, path)
+        admin = U.Ident(self.owner.name, "admin", frozenset({"read"}), "session", "h")
+        self.assertEqual(read(admin)[0], 404)
+        self.assertEqual(read(self.member)[1]["attempt_id"], aid)
+        self.assertEqual(read(self.member, "&attempt_id=unknown")[0], 404)
+        self.assertEqual(read(self.member, "&attempt_id="+aid)[1]["drive_result"]["folder_id"], "private-folder")
+        self.assertEqual(read(admin)[0], 404)
+        rows = CLP.queue_ls(self.member, self.proj, pool_id=self.pid)
+        self.assertIn("private-folder", json.dumps(rows))
+        self.assertNotIn("private-folder", json.dumps(CLP.queue_ls(admin, self.proj, pool_id=self.pid)))
+
+    def check_cache(self, aid, out):
+        admin = U.Ident(self.owner.name, "admin", frozenset({"read"}), "session", "h")
+        lanes, jobs, _ = CLP.waits_project_snapshot_overlay(self.proj)
+        snap = dict(id=self.proj, jobs=jobs, lanes=lanes, hosts=[], generated=self.now)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+        proj = SimpleNamespace(out=out)
+        def read(who):
+            return serve._packed_raw(serve._proj_snap_entry(proj, who)[1])
+        for first, second in ((admin, self.member), (self.member, admin)):
+            serve._PROJ_SNAP_CACHE.clear()
+            for who in (first, second, self.other):
+                self.assertEqual(b"private-folder" in read(who), who == self.member)
+        self.assertNotIn("private-folder", json.dumps(snap))
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
+        self.assertNotIn(b"private-folder", read(self.member))
+
+    def test_stop_before_start(self):
+        self.reserve()
+        result = CLP.queue_kill(self.member, self.proj, self.pid, "train", t=self.now,
+                                dispatch_fn=lambda *a: self.fail("不能重置上一单"))
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(result["status"], "killed")
+        self.assertFalse(self.exchange())
+
+    def test_heartbeat(self):
+        self.reserve(hot=False)
+        body = dict(self.hb, observed_at=self.now+1, sample_id="新样本", reconciled=True, sessions_complete=True,
+                    sessions=[dict(name=self.name, endpoint="test", accel="A100")], owner_folder_id="owner-home")
+        reply = CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now+1)
+        job, = reply["sync_assignments"]
+        self.assertEqual(job["folder_id"], "home")
+        self.assertTrue(self.transaction(lambda conn, g, c: model._pool_requires_drive_sync_in_conn(conn, self.pid)))
+        handler = SimpleNamespace(_json=lambda code, value, **kw: value)
+        for viewer, expected in ((self.owner, "owner-home"), (self.member, "home")):
+            pools = serve.Handler._get_colab_pools(handler, viewer, "")["pools"]
+            row = next(p for p in pools if p["pool_id"] == self.pid)
+            self.assertTrue(row["drive_sync_ready"])
+            self.assertEqual(row["my_drive"]["folder_id"], expected)
+
+    def test_cancel_prepare(self):
+        for hot, task in ((True, "train"), (False, "clone")):
+            self.reserve(task, hot)
+            job, = self.exchange()
+            self.now += 301
+            def invalidate(conn, grab, card):
+                self.assertTrue(sync.inspect_delivery(conn, self.pid, card, self.now))
+                self.assertEqual(card["state"], "warm_idle")
+                self.assertFalse(grab["pending_outbox"])
+                row = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+                self.assertEqual(row[0], "failed")
+            self.transaction(invalidate)
+            AG.provider_record_heartbeat(self.pid, dict(self.hb, sample_id="恢复"), provider_id="p1", t=self.now)
+
+    def test_timeout_rescue(self):
+        self.reserve()
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        self.report(job, warm_state="busy", stage="running", guard_state="active")
+        job["lease_gen"] += 1
+        info = self.report(job, warm_state="resetting", stage="exited", guard_state="active",
+                           drive_stage="pushing_out", autonomous_timeout=True, result_state="pending")
+        self.assertTrue(info["autonomous_timeout_reconciled"])
+        self.assertFalse(DP.delivery_alerts(self.proj, self.member.name))
+        self.report(job, warm_state="resetting", stage="exited", guard_state="rescuing",
+                    drive_stage="rescuing", rescue_hard_rem_s=100, result_state="failed")
+        self.assertTrue(DP.delivery_alerts(self.proj, self.member.name))
+        self.assertFalse(DP.delivery_alerts(self.proj, self.owner.name))
+        self.now += 101
+        self.transaction(lambda conn, g, c: sync.inspect_delivery(conn, self.pid, c, self.now))
+        res = DP.results(self.proj, self.member, pool=self.pid, job_id=job["job_id"])
+        self.assertEqual(res[job["attempt_id"]]["drive_result"]["state"], "expired")
+
+
+class ManagedSession(MediumTest):
+    """只替换 VM 执行边界与网络，走真实原生授权、供给端重启、独立脚本和 guard 控制。"""
+
+    def setUp(self):
+        from tests.test_colab_drive_setup import MemoryDrive
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.guard = self.root / "guard/vm"
+        self.guard.mkdir(parents=True)
+        self.enterContext(patch.object(DS, "VM_ROOT", self.root))
+        self.enterContext(patch.object(CD, "run_remote_drive_action", self.remote))
+        self.drive = MemoryDrive()
+        self.provider = CD.DriveAuthProvider(credential_source=lambda: dict(
+            access_token="tok-valid-1", expires_at=3200, granted_scopes=["https://www.googleapis.com/auth/drive"]),
+            opener=_make_drive_opener(self.drive), clock=lambda: 1)
+        self.actions = []
+        self.name = "card-1"
+        self.job = dict(instance_id="vm", attempt_id="att-1", lease_id="lease", lease_gen=1, session_name=self.name,
+                        pool_id="colab:alpha", mode="auto", adopted=True, endpoint="端点", vm_launch_op_id="launch",
+                        job_name="train", jobs_name="jobs.txt", job_id=17, assigned_at=1, submitted_by="member",
+                        project="proj", relative_dir="projects/proj", drive_stage="preparing", pull=True)
+        self.restart()
+        self.home = self.drive.add_folder(self.host.sharing.users_id, "member")
+        self.job["folder_id"] = self.home
+        self.folder = self.drive.add_folder(self.drive.add_folder(self.home, "projects"), "proj")
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("src/start.py", "print(1)")
+        self.drive.add_file(self.folder, "src.zip", data.getvalue())
+        self.host.state.note_managed_session(self.name, dict(adopted=True, endpoint="端点"))
+
+    def restart(self):
+        from labmon.colab_host import ColabHostDaemon
+        self.host = ColabHostDaemon(pool_id=self.job["pool_id"], urls=["https://board.invalid"], token="合成",
+                                    drive_auth=self.provider, state_path=self.root / "provider.json")
+        self.host.sharing.path = self.root / "config.json"
+        self.assertTrue(self.host.sharing.probe()["drive_sync_ready"])
+        self.engine = self.host.auto_sync
+        self.addCleanup(self.engine.pool.shutdown)
+        self.host._vm_status = self.status
+
+    def remote(self, action, cfg, *, auth_provider, managed_check, **kwargs):
+        CD._check_payload_fence(action, cfg)
+        self.actions.append(action)
+        def run(auth):
+            payload = json.loads(json.dumps(cfg).replace("/tmp/labmon", str(self.root)))
+            payload.update(action=action, access_token=auth["access_token"])
+            return DS.run_action(payload, opener=self.provider._opener)
+        return auth_provider.run_with_auth(run, managed_check=managed_check)
+
+    def status(self, name, local, *, inspect_drive=False, **control):
+        ok = bool(control) and G.update_control(self.guard, dict(local, vm_launch_op_id="launch", **control), time.monotonic())
+        state = G.read_guard_state(self.guard)
+        if inspect_drive:
+            state.update(G.drive_status(state))
+        return dict(state, accepted=ok)
+
+    def step(self):
+        self.host.reconciled = False
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        self.host.reconciled = True
+        self.engine.step(self.engine.current[self.name])
+
+    def launch(self):
+        self.step()
+        receipt, = self.engine.receipts()
+        self.assertEqual(receipt["cwd_rel"], "src" if self.job["pull"] else ".")
+        self.lease = self.root / "leases" / self.job["attempt_id"]
+        self.ckpt = self.lease / "ckpt"
+        self.assertEqual((self.lease / "work/src/start.py").exists(), self.job["pull"])
+        self.job["drive_stage"] = "running"
+        state = dict(self.job, sync_mode="auto", compute_state="running", ckpt_dir=str(self.ckpt),
+                     require_drive_sync=True, idle_release_s=120)
+        G.publish_guard_state(self.guard, state)
+        self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
+
+    def end(self, rc):
+        from labmon import labmon_agent
+        logs = self.lease / "work/.logs"
+        logs.mkdir()
+        log = ("完整首行\n" + "进度\n"*2000 + f"退出码 {rc}").encode()
+        (logs / "train.log").write_bytes(log)
+        (self.lease / "out/result").write_text("结果", encoding="utf-8")
+        state = G.read_guard_state(self.guard)
+        G.decide_release(state, ("ended", "pending"), now_mono=time.monotonic())
+        G.publish_guard_state(self.guard, state)
+        self.restart()
+        self.step()
+        receipt, = self.engine.receipts()
+        self.assertEqual(receipt["state"], "verified")
+        self.assertTrue(any(item["data"] == log for item in self.drive.items.values() if "data" in item))
+        reader = object.__new__(labmon_agent.EphemeralAgent)
+        reader.ckpt_dir, reader.instance_id, reader.interval, reader.sync_wait = str(self.ckpt), "vm", 1, 0
+        self.assertEqual(G.delivery(G.read_guard_state(self.guard), reader), "pending")
+        self.restart()
+        self.assertEqual(self.engine.receipts(), [receipt])
+        self.job["verified"] = self.engine.proof(receipt)
+        self.step()
+        self.assertEqual(G.delivery(G.read_guard_state(self.guard), reader), "confirmed")
+
+    def test_restart_checkpoint_and_failure(self):
+        self.launch()
+        self.step()
+        (self.ckpt / "data").write_bytes(b"111")
+        (self.ckpt / ".seq").write_bytes(b"2")
+        (self.ckpt / ".sync_token").write_bytes(b"one")
+        self.restart()
+        self.step()
+        self.step()
+        self.assertEqual(self.actions, ["prepare", "push_ckpt"])
+        (self.ckpt / ".sync_token").write_bytes(b"two")
+        self.end(7)
+        self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_ckpt", "push_out"])
+
+    def test_hot_skip_and_stop(self):
+        state = dict(instance_id="vm", vm_launch_op_id="launch", lease_gen=2, lease_id="prev", attempt_id="att-0",
+                     cleaned=True, guard_state="idle")
+        G.publish_guard_state(self.guard, state)
+        self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
+        self.job.update(pull=False, previous_gen=2, lease_gen=3)
+        self.launch()
+        self.end(143)
+        self.assertEqual(self.actions, ["prepare", "push_out"])
+
+    def test_success_and_stale_identity(self):
+        self.launch()
+        self.job["lease_id"] = "old"
+        self.step()
+        self.assertEqual(self.actions, ["prepare"])
+        self.job["lease_id"] = "lease"
+        self.end(0)
+
+    def test_runtime_environment(self):
+        from labmon.worker import osutil
+        env = osutil.parse_dotenv(DP.queue_env("/tmp/work"))
+        self.assertEqual(env["PIP_CACHE_DIR"], "/tmp/labmon/pip-cache")
+        self.assertEqual(env["QUEUE_LOGS"], "/tmp/work/.logs")
+        self.assertEqual(env["QUEUE_STATE"], "/tmp/work/.state")
+        from labmon import labmon_agent
+        agent = object.__new__(G.guarded_class(labmon_agent.EphemeralAgent, self.guard))
+        G.publish_guard_state(self.guard, dict(sync_mode="off", attempt_id="off"))
+        self.assertTrue(agent._wait_drive_sync_converged("off", strict_aid=True)[0])
+
+    def test_checkpoint_restore(self):
+        self.launch()
+        (self.ckpt / ".sync_token").write_bytes(b"one")
+        (self.ckpt / "data").write_bytes(b"123")
+        self.step()
+        state = G.read_guard_state(self.guard)
+        state.update(lease_gen=2, guard_state="idle", cleaned=True)
+        G.publish_guard_state(self.guard, state)
+        self.job.update(attempt_id="att-2", lease_id="new", drive_stage="preparing", previous_gen=2, lease_gen=3)
+        self.launch()
+        self.assertEqual((self.ckpt / "data").read_bytes(), b"123")
+        self.step()
+        self.assertEqual(self.actions, ["prepare", "push_ckpt", "prepare"])
+
+    def test_idle_fleet_does_not_scan(self):
+        self.launch()
+        jobs = [dict(self.job, session_name=f"card-{i}", instance_id=f"vm-{i}") for i in range(16)]
+        def inspect(name, local, **kw):
+            job = jobs[int(name.split("-")[-1])]
+            return dict(job, compute_state="running", sync_mode="auto", observed_token="same", committed_token="same")
+        self.host._vm_status = inspect
+        with patch("os.walk", side_effect=AssertionError("未变化不得扫描断点目录")):
+            for job in jobs:
+                self.engine.step(job)
+        self.assertEqual(self.actions, ["prepare"])
+
+    def test_no_parallel_writer(self):
+        import fcntl
+        with (self.root / "drive-vm.lock").open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(DS.DriveSyncError) as err:
+                self.step()
+            self.assertEqual(err.exception.kind, "busy")
+        self.assertFalse(self.engine.receipts())
+
+    def test_wrong_member(self):
+        self.job["folder_id"] = self.drive.add_folder(self.host.sharing.users_id, "other")
+        with self.assertRaises(DS.DriveSyncError):
+            self.step()
+        self.assertFalse((self.root / "leases").exists())

@@ -21,7 +21,7 @@ from .model import (
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_session_cap, _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
 )
-from .guard import supply_blocked, result_release_decision, enter_result_rescue
+from .guard import RESULT_RESCUE_HARD_S, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -230,6 +230,10 @@ def _sync_warm_cards_from_sessions(
             changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
         if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards):
             changed = True
+            if orphan_context:
+                from .sync import record_stage
+                for lost in gone_cards:
+                    record_stage(orphan_context[0], dict(lost, drive_stage="expired"), now)
     # 仅在已有实质变更时将水位线随事务落盘；稳定在线心跳零变化时仅更新进程内水位线缓存，零 SQLite 写盘
     if not defer_watermark and eff_has_id:
         if changed:
@@ -311,6 +315,11 @@ class _Inspection:
     pending_lease_resets: list[dict[str, Any]] | None
 
 
+def _awaiting_result(card, now):
+    return (card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
+            and now < card.get("delivery_until", float(card.get("reset_since") or now) + RESULT_RESCUE_HARD_S))
+
+
 def _inspect_draining_in_tx(
     check: _Inspection,
     sname: str,
@@ -345,7 +354,7 @@ def _inspect_draining_in_tx(
                 events=check.events,
             )
         changed = True
-    elif (dl_rel and check.now >= dl_rel) or (not ep_online and not card.get("sync_failed")):
+    elif not _awaiting_result(card, check.now) and ((dl_rel and check.now >= dl_rel) or (not ep_online and not card.get("sync_failed"))):
         why_rel = str(card.get("release_reason") or "热卡收尾释放")
         why_abn = f"{why_rel}（Agent 未确认排空或已离线，按异常释放强制停卡止损）"
         card["agent_drained"] = False
@@ -355,7 +364,7 @@ def _inspect_draining_in_tx(
             _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=why_abn, events=check.events)
         check.events.append({"kind": "release_abnormal", "host": check.pid, "project": str(card.get("project") or ""), "msg": f"Colab 池 {check.pid} 热卡 {sname} 异常强制释放：{why_abn}"})
         changed = True
-    elif ep_online and check.pending_lease_resets is not None and not card.get("sync_failed"):
+    elif ep_online and check.pending_lease_resets is not None and (card.get("sync_mode") == "auto" or not card.get("sync_failed")):
         _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, draining=True)
     return changed
 
@@ -369,7 +378,7 @@ def _inspect_resetting_in_tx(
 ) -> bool:
     changed = False
     rs_t = float(card.get("reset_since") or check.now)
-    if (check.now - rs_t) >= 90.0:
+    if (check.now - rs_t) >= 90.0 and not _awaiting_result(card, check.now):
         card["abnormal_release"] = True
         if check.prov_online:
             _enter_releasing_in_tx(
@@ -418,6 +427,7 @@ def _inspect_pending_start_in_tx(
         changed = True
     elif (
         not check.grab.get("lease_frozen")
+        and card.get("drive_stage") != "preparing"
         and check.pending_lease_starts is not None
         and sop is not None
         and hid
@@ -491,6 +501,8 @@ def _inspect_launching_in_tx(
         return True
     dl = float(card.get("launch_deadline") or 0)
     if dl and check.now >= dl:
+        if card.get("sync_mode") == "auto":
+            card.setdefault("delivery_until", check.now)
         if hid:
             conn.execute(
                 "UPDATE colab_leases SET state = 'releasing' "
@@ -593,6 +605,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     """巡检 releasing 失败重试（P1-05）、draining_release / resetting / start_pending / reconcile_hold 收敛（#1171，独立于 Provider 在线状态执行）、
     launching 强凭证补交与超时收敛、401 失联空卡与空闲超时托管热卡。"""
 
+    from .sync import inspect_delivery
     check = _Inspection(
         pid, owner, idle_release_s, grab, now, prov_online, events, board_jobs,
         pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
@@ -606,7 +619,13 @@ def _inspect_orphaned_and_idle_cards_in_tx(
         iid = str(card.get("instance_id") or "") or None
         st = str(card.get("state") or "")
 
-        if card.get("sync_failed") and st != "releasing":
+        if st != "releasing" and inspect_delivery(conn, pid, card, now):
+            changed = True
+            if card.get("state") == "warm_idle":
+                events.append(dict(kind="grab", host=pid, project=card["project"], msg=card["last_launch_error"]))
+                continue
+        if card.get("sync_failed") and st != "releasing" and (
+                card.get("sync_mode") != "auto" or result_release_decision(card, now=now) == "force_expired"):
             if not card.get("rescue_started_at"):
                 changed |= enter_result_rescue(card, now=now, reason="result_unconfirmed")
             if result_release_decision(card, now=now) == "force_expired" and prov_online:

@@ -341,7 +341,7 @@ def _row_to_pool(
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
         "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
-        "effective_require_drive_sync": _pool_requires_drive_sync_from_ps(raw_ps),
+        "effective_require_drive_sync": _pool_requires_drive_sync_from_ps({**raw_ps, **host_summary["provider_info"]}),
         "provider_state": exposed_ps,
         **sharing.capabilities(host_summary["provider_info"]),
         "host_summary": host_summary,

@@ -54,7 +54,9 @@ def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
                          ("guard_reason", ("result_unconfirmed", "drive_auth_expired", "missing_target", "runtime_limit", "release_failed"))):
         if raw.get(key) in allowed:
             out[key] = raw[key]
-    for key in ("guard_version", "rescue_rem_s", "rescue_hard_rem_s"):
+    if raw.get("drive_stage") in ("running", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "rescuing", "expired"):
+        out["drive_stage"] = raw["drive_stage"]
+    for key in ("guard_version", "sync_protocol", "rescue_rem_s", "rescue_hard_rem_s"):
         val = raw.get(key)
         if type(val) is int and val >= 0:
             out[key] = val
@@ -68,9 +70,15 @@ def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remain
     start = card.setdefault("rescue_started_at", now)
     hard = min(card.get("rescue_hard_until", start + RESULT_RESCUE_HARD_S),
                now + (RESULT_RESCUE_HARD_S if remaining_s is None else remaining_s))
-    card.update(state="draining_release", sync_failed=True, guard_reason=reason,
+    if card.get("sync_mode") == "auto":
+        hard = min(hard, card.get("delivery_until", hard))
+    card.update(sync_failed=True, guard_reason=reason,
                 rescue_until=min(start + RESULT_RESCUE_S, hard - (RESULT_RESCUE_HARD_S - RESULT_RESCUE_S)),
                 rescue_hard_until=hard, release_deadline=hard, agent_drained=False)
+    if card.get("sync_mode") == "auto":
+        # 自动上传自行恢复，不能丢掉原有的保卡/释卡意图或提前跳过 reset。
+        return first
+    card["state"] = "draining_release"
     card.setdefault("reset_gen", card.get("lease_gen"))
     card.setdefault("reset_attempt_id", card.get("attempt_id"))
     card.setdefault("reset_lease_id", card.get("lease_id"))
@@ -82,6 +90,10 @@ def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_con
         return "hold"
     if card.get("sync_failed") or card.get("rescue_started_at") is not None:
         if now >= card.get("rescue_hard_until", float("inf")) and not takeover_confirmed:
+            return "force_expired"
+        return "hold"
+    if card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed":
+        if now >= card.get("delivery_until", float("inf")):
             return "force_expired"
         return "hold"
     if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (
@@ -103,6 +115,15 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     fields = guard_fields(report)
     remaining = fields.pop("rescue_hard_rem_s", None)
     fields.pop("rescue_rem_s", None)
+    if card.get("sync_mode") == "auto":
+        if remaining is not None:
+            card["delivery_until"] = min(card.get("delivery_until", float("inf")), now + remaining)
+        if fields.get("result_state") == "confirmed" and not card.get("drive_verified"):
+            fields["drive_stage"] = "finalizing"
+            fields["result_state"] = "pending"
+        if fields.get("result_state") == "confirmed":
+            for key in RESCUE_KEYS:
+                card.pop(key, None)
     card.update(fields)
     if report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing":
         enter_result_rescue(card, now=now, reason=fields.get("guard_reason", "result_unconfirmed"), remaining_s=remaining)
@@ -119,6 +140,8 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
 def rescue_notice(card: dict[str, Any]) -> str | None:
     if card.get("sync_failed") and not card.get("guard_alerted"):
         card["guard_alerted"] = True
+        if card.get("sync_mode") == "auto":
+            return "Colab 产物与完整日志尚未确认，已暂停复用。供给端将自动重试，请检查连接、授权与本人目录绑定。"
         if card.get("guard_reason") == "missing_target":
             return "Colab 实验结果尚未同步，缺少已登记的交付目标。请用原尝试身份执行 push-out。"
         return "Colab 实验结果尚未同步，已暂停复用。请恢复供给端连接，若未登记交付目标，请尽快执行原尝试的 push-out。"

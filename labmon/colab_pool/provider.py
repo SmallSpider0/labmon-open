@@ -161,6 +161,8 @@ def _rollback_launch_reservation(
                 not launch_op_id or str(card.get("launch_op_id") or "") == str(launch_op_id)
             ):
                 fails = int(card.get("launch_fail_count") or 0) + 1
+                from .drive_plan import clear
+                clear(card)
                 card["launch_fail_count"] = fails
                 card["last_launch_error"] = reason
                 card["job_id"] = None
@@ -387,6 +389,17 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
     return {"cancelled": len(done_cancels), "enqueued": len(done_oids), "cleaned": len(done_clean_keys)}
 
 
+def _can_start_prepared(pid, card):
+    from .drive_plan import valid_start
+    from .attempts import _is_project_archived
+    from .pools import _is_member_in_conn
+    with DB.colab_read_conn() as conn:
+        return bool(conn and valid_start(conn, pid, card) and _is_member_in_conn(conn, pid, card["submitted_by"])
+                    and not _is_project_archived(card["project"]) and conn.execute(
+                        "SELECT 1 FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued' AND project=? AND submitted_by=?",
+                        (pid, card["job_id"], card["project"], card["submitted_by"])).fetchone())
+
+
 def materialize_provider_command(
     pool_id: str,
     cmd: Mapping[str, Any],
@@ -485,6 +498,8 @@ def materialize_provider_command(
     if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
         return None
 
+    if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):
+        return None
     from .. import ephemeral as EP
     proj = str(payload.get("project") or "")
     sub = str(payload.get("submitted_by") or colab_pool_owner(pid) or "")

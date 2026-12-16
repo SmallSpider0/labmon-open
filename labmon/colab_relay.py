@@ -184,7 +184,7 @@ def script_info(path):
 def guard_payload(payload, op_id):
     data, sha = script_info(Path(__file__).with_name("colab_vm_guard.py"))
     fields = ("instance_id", "host_id", "worker_home", "lease_id", "attempt_id", "lease_gen", "idle_release_s",
-              "ckpt_dir", "task_deadline_s", "require_drive_sync", "guard_version", "submitted_by", "project")
+              "ckpt_dir", "task_deadline_s", "require_drive_sync", "sync_mode", "guard_version", "submitted_by", "project")
     return dict({key: payload.get(key) for key in fields}, vm_launch_op_id=op_id, sha=sha,
                 encoded=base64.b64encode(zlib.compress(data, 9)).decode("ascii"))
 
