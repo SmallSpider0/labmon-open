@@ -486,6 +486,17 @@ def _merge_provider_metrics(
     return skip_stale_metrics
 
 
+def _pstate_balance_hwm_t(pstate: Mapping[str, Any]) -> float | None:
+    """读取 provider_state 当前权威余额高水位采样时刻（单调水位唯一口径）。"""
+    cur_hwm_bal = pstate.get("balance_hwm", pstate.get("balance"))
+    cur_hwm_t = pstate.get("balance_updated")
+    if cur_hwm_t is None and cur_hwm_bal is not None and isinstance(pstate.get("updated"), (int, float)):
+        cur_hwm_t = float(pstate["updated"])
+    if isinstance(cur_hwm_t, (int, float)) and not isinstance(cur_hwm_t, bool) and math.isfinite(float(cur_hwm_t)):
+        return float(cur_hwm_t)
+    return None
+
+
 def save_provider_state(
     owner: str,
     pstate: dict[str, Any],
@@ -514,9 +525,7 @@ def save_provider_state(
 
         # 事务内读取权威高水位余额采样基准（绝不回退，杜绝乱序样本导致 CU 重复入账）
         cur_hwm_bal = cur_ps.get("balance_hwm", cur_ps.get("balance"))
-        cur_hwm_t = cur_ps.get("balance_updated")
-        if cur_hwm_t is None and cur_hwm_bal is not None and isinstance(cur_ps.get("updated"), (int, float)):
-            cur_hwm_t = float(cur_ps["updated"])
+        cur_hwm_t = _pstate_balance_hwm_t(cur_ps)
         cur_rate = cur_ps.get("rate")
 
         merged: dict[str, Any] = dict(cur_ps)

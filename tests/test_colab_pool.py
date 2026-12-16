@@ -2262,3 +2262,83 @@ class ColabSeriesBoundaryTest(MediumTest):
         self.assertTrue(ack["detail"]["usage_saved"])
         p_after = next(p for p in CLP.overview_pools_for_user(self.alice) if p["pool_id"] == "colab:alice")
         self.assertEqual(p_after["balance"], 88.5)
+
+    def test_1190_r1_usage_ack_dedup_and_monotonic_watermark(self) -> None:
+        """#1190 R1 P1：usage 回执跨重启按 op_id 持久化去重，且无时间戳未匹配重放不污染余额/高水位/CU 账本。"""
+        CLP.ensure_pool("alice", t=T0)
+        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        CLP.handle_provider_heartbeat("colab:alice", {"reconciled": True, "sessions_ok": True, "sessions": []}, provider_id="p1", t=T0 + 2)
+        CLP.acquire_lease("colab:alice", "proj-a", "vm-u1", holder="alice", t=T0 + 5)
+
+        s1 = CLP.request_provider_sync("colab:alice", who=self.alice, t=T0 + 10)
+        op1 = s1["ops"][1]
+        ack1 = CLP.handle_provider_ack(
+            "colab:alice",
+            {"op_id": op1, "op": "usage", "ok": True, "sampled_at": T0 + 10, "usage": {"balance": 100.0, "rate": 2.0, "active": 1}},
+            provider_id="p1", t=T0 + 11,
+        )
+        self.assertTrue(ack1["matched"] and ack1["detail"]["usage_saved"])
+
+        # 新样本更新余额为 90 并结算 10 CU 拆账
+        EP.save_colab("alice", {"balance": 90.0, "rate": 2.0, "active": 1, "updated": T0 + 3610}, t=T0 + 3610)
+        led_before = CLP.cu_ledger("colab:alice", who=self.alice)
+        self.assertAlmostEqual(led_before["total_cu"], 10.0, places=3)
+
+        # 模拟服务端重启清空内存 outbox（matched=False），重发首次 usage 回执（原余额 100）
+        AG._PROV_HUBS.clear()
+        replay = CLP.handle_provider_ack(
+            "colab:alice",
+            {"op_id": op1, "op": "usage", "ok": True, "sampled_at": T0 + 10, "usage": {"balance": 100.0, "rate": 2.0, "active": 1}},
+            provider_id="p1", t=T0 + 3620,
+        )
+        self.assertFalse(replay["matched"])
+        self.assertTrue(replay["detail"].get("idempotent_replay"))
+
+        # 未匹配且缺少原始采样时间的未知 op_id 回执也绝不覆写余额
+        unm = CLP.handle_provider_ack(
+            "colab:alice",
+            {"op_id": "sync-u-legacy-unmatched", "op": "usage", "ok": True, "usage": {"balance": 100.0, "rate": 2.0, "active": 1}},
+            provider_id="p1", t=T0 + 3625,
+        )
+        self.assertTrue(unm["detail"].get("ignored_unmatched"))
+        self.assertFalse(unm["detail"].get("usage_saved"))
+
+        ps = CLP.get_provider_state("alice")
+        self.assertEqual(ps["balance"], 90.0)
+        self.assertEqual(ps["balance_hwm"], 90.0)
+        self.assertEqual(ps["balance_updated"], T0 + 3610)
+        led_after = CLP.cu_ledger("colab:alice", who=self.alice)
+        self.assertEqual(len(led_after["rows"]), len(led_before["rows"]))
+        self.assertAlmostEqual(led_after["total_cu"], 10.0, places=3)
+
+    def test_1190_r1_usage_ack_out_of_order_old_sampled_at_ignored(self) -> None:
+        """#1190 R1 P1：不同 op_id 乱序迟到的旧采样时间 usage 回执绝不覆盖新样本或污染 CU 拆账，新采样正常推进。"""
+        CLP.ensure_pool("alice", t=T0)
+        AG.issue_provider_token("colab:alice", "alice", t=T0)
+        CLP.acquire_lease("colab:alice", "proj-a", "vm-u2", holder="alice", t=T0 + 5)
+        EP.save_colab("alice", {"balance": 100.0, "rate": 2.0, "active": 1, "updated": T0 + 10}, t=T0 + 10)
+        EP.save_colab("alice", {"balance": 90.0, "rate": 2.0, "active": 1, "updated": T0 + 3610}, t=T0 + 3610)
+        led_before = CLP.cu_ledger("colab:alice", who=self.alice)
+
+        # 乱序迟到的更早 sampled_at（新 op_id）在更晚服务端时间到达：必须判 stale_sample 跳过
+        late = CLP.handle_provider_ack(
+            "colab:alice",
+            {"op_id": "sync-u-late-old", "op": "usage", "ok": True, "sampled_at": T0 + 100, "usage": {"balance": 98.0, "rate": 9.9, "active": 2}},
+            provider_id="p1", t=T0 + 3650,
+        )
+        self.assertTrue(late["detail"].get("stale_sample"))
+        self.assertFalse(late["detail"].get("usage_saved"))
+        ps1 = CLP.get_provider_state("alice")
+        self.assertEqual((ps1["balance"], ps1["balance_hwm"], ps1["balance_updated"], ps1["rate"]), (90.0, 90.0, T0 + 3610, 2.0))
+        self.assertEqual(len(CLP.cu_ledger("colab:alice", who=self.alice)["rows"]), len(led_before["rows"]))
+
+        # 更新的 sampled_at 正常推进余额与高水位并准确追加 5 CU 拆账
+        fresh = CLP.handle_provider_ack(
+            "colab:alice",
+            {"op_id": "sync-u-fresh", "op": "usage", "ok": True, "sampled_at": T0 + 5410, "usage": {"balance": 85.0, "rate": 2.5, "active": 1}},
+            provider_id="p1", t=T0 + 5412,
+        )
+        self.assertTrue(fresh["detail"].get("usage_saved"))
+        ps2 = CLP.get_provider_state("alice")
+        self.assertEqual((ps2["balance"], ps2["balance_hwm"], ps2["balance_updated"]), (85.0, 85.0, T0 + 5410))
+        self.assertAlmostEqual(CLP.cu_ledger("colab:alice", who=self.alice)["total_cu"], 15.0, places=3)

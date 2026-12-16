@@ -22,7 +22,7 @@ from .attempts import (
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
     _prefetch_board_deps_for_pool, _record_attempt_finish_in_tx, _set_attempt_kill_stage_in_tx,
 )
-from .billing import _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn
+from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
     _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
@@ -780,6 +780,22 @@ def colab_grab_tick(
     return {"ok": True, "pools": results}
 
 
+def _extract_usage_sampled_at(body: Mapping[str, Any], raw_usage: Mapping[str, Any]) -> float | None:
+    """提取 usage 样本不可变原始采样时间（优先 usage.updated，其次 sampled_at / usage_sampled_at / observed_at / provider_observed_at）。"""
+    for raw in (
+        raw_usage.get("updated"),
+        body.get("sampled_at"),
+        body.get("usage_sampled_at"),
+        body.get("observed_at"),
+        body.get("provider_observed_at"),
+    ):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return round(val, 3)
+    return None
+
+
 def _save_heartbeat_metrics(
     pid: str,
     owner: str,
@@ -793,6 +809,9 @@ def _save_heartbeat_metrics(
     if isinstance(raw_usage, Mapping) and raw_usage:
         from .. import ephemeral as EP
         usage_patch = dict(raw_usage)
+        sampled_at = _extract_usage_sampled_at(body, raw_usage)
+        if sampled_at is not None:
+            usage_patch.setdefault("updated", sampled_at)
         if isinstance(body.get("drive"), Mapping):
             usage_patch["drive"] = dict(body["drive"])
         if has_drive_sum:
@@ -1271,6 +1290,77 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
     return out
 
 
+def _handle_usage_ack(
+    pid: str,
+    op_id: str,
+    body: Mapping[str, Any],
+    now: float,
+    *,
+    matched: bool,
+) -> dict[str, Any]:
+    """处理 usage 同步回执：持久化 op_id 幂等去重 + 不可变原始采样时间单调水位校验，严禁迟到重发污染余额与高水位拆账。"""
+    ts = round(now)
+    ok = bool(body.get("ok"))
+    raw_usage = body.get("usage")
+    has_usage = ok and isinstance(raw_usage, Mapping) and bool(raw_usage)
+    sampled_at = _extract_usage_sampled_at(body, raw_usage) if has_usage and isinstance(raw_usage, Mapping) else None
+    # 与 ephemeral.save_colab 一致钳位至 now + 60s，防止异常时钟漂移
+    eff_sampled = round(min(sampled_at, now + 60.0), 3) if sampled_at is not None else None
+    owner = ""
+
+    with DB.colab_write_tx("核验 Colab usage 回执去重与高水位") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return {"ok": ok, "usage_saved": None, "ignored": True}
+        owner = str(row[1])
+        pstate, grab = _pool_grab(row)
+        if op_id and op_id in grab["processed_ops"]:
+            cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
+            return {**cached, "idempotent_replay": True}
+        if not has_usage:
+            detail_empty: dict[str, Any] = {"ok": ok, "usage_saved": None}
+            _record_processed_op(grab, op_id, "usage", detail_empty, ts)
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            return detail_empty
+        if eff_sampled is None and not matched:
+            detail_unm: dict[str, Any] = {"ok": True, "usage_saved": False, "ignored_unmatched": True}
+            _record_processed_op(grab, op_id, "usage", detail_unm, ts)
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            return detail_unm
+        cur_hwm_t = _pstate_balance_hwm_t(pstate)
+        if eff_sampled is not None and cur_hwm_t is not None and eff_sampled <= cur_hwm_t:
+            detail_stale: dict[str, Any] = {
+                "ok": True, "usage_saved": False, "stale_sample": True, "sampled_at": eff_sampled,
+            }
+            _record_processed_op(grab, op_id, "usage", detail_stale, ts)
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+            return detail_stale
+
+    assert isinstance(raw_usage, Mapping)
+    usage_patch = dict(raw_usage)
+    if eff_sampled is not None:
+        usage_patch["updated"] = eff_sampled
+    usage_saved, _ = _save_heartbeat_metrics(pid, owner, now, {"usage": usage_patch})
+
+    detail: dict[str, Any] = {"ok": True, "usage_saved": usage_saved}
+    if eff_sampled is not None:
+        detail["sampled_at"] = eff_sampled
+
+    with DB.colab_write_tx("记录 Colab usage 回执去重状态") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is not None:
+            pstate, grab = _pool_grab(row)
+            if usage_saved is True and eff_sampled is not None:
+                latest_hwm_t = _pstate_balance_hwm_t(pstate)
+                if latest_hwm_t is not None and eff_sampled < latest_hwm_t:
+                    detail["usage_saved"] = False
+                    detail["stale_sample"] = True
+            if usage_saved is True or detail.get("stale_sample"):
+                _record_processed_op(grab, op_id, "usage", detail, ts)
+                _save_grab_in_tx(conn, pid, pstate, grab, now)
+    return detail
+
+
 def handle_provider_ack(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1402,11 +1492,7 @@ def handle_provider_ack(
     elif op == "keepalive":
         detail = _handle_keepalive_ack(pid, op_id, body, now)
     elif op == "usage":
-        owner = colab_pool_owner(pid) or ""
-        usage_saved: bool | None = None
-        if bool(body.get("ok")) and isinstance(body.get("usage"), Mapping) and owner:
-            usage_saved, _ = _save_heartbeat_metrics(pid, owner, now, {"usage": body["usage"]})
-        detail = {"ok": bool(body.get("ok")), "usage_saved": usage_saved}
+        detail = _handle_usage_ack(pid, op_id, body, now, matched=bool(ack_res.get("matched")))
     return {**ack_res, "detail": detail}
 
 

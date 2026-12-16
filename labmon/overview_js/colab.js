@@ -113,6 +113,119 @@ function colabGrabProgressOf(p) {
 }
 
 /**
+ * 统一判定抢卡任务是否已发出未拒绝的在途提交（兼容主卡摘要 submit_sent 与抽屉完整 attempt 对象）。
+ * @param {any} t
+ * @returns {boolean}
+ */
+function colabGrabTaskSent(t) {
+  if (typeof t?.submit_sent === "boolean") return t.submit_sent;
+  return !!(t?.attempt && t.attempt.submit_sent && !t.attempt.refused);
+}
+
+/**
+ * 统一判定 Colab 自动抢卡是否处于限流冷却中（主卡进度区与抽屉共用唯一口径）。
+ * @param {any} grab
+ * @param {number} now
+ * @returns {boolean}
+ */
+function colabGrabInRateLimit(grab, now) {
+  const rl = Number(grab?.rate_limit_until);
+  return Number.isFinite(rl) && rl > now;
+}
+
+/**
+ * 统一计算单条 Colab 自动抢卡任务可执行动作规格（主卡进度区与抢卡抽屉共用唯一实现，杜绝行为分叉）。
+ * @param {any} t
+ * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
+ * @returns {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>}
+ */
+function colabGrabActions(t, ctx) {
+  if (!ctx?.canManage || !t) return [];
+  const st = String(t.status || "");
+  const sent = colabGrabTaskSent(t);
+  const frozen = !!ctx.leaseFrozen;
+  const busy = !!ctx.busy;
+  const inRateLimit = colabGrabInRateLimit({rate_limit_until: ctx.rateLimitUntil}, ctx.now);
+  const tryReason = !ctx.providerOnline
+    ? "本机供给端未连入"
+    : (ctx.providerReconciled === false
+      ? "本机供给端尚未完成启动核对"
+      : (inRateLimit ? "处于 Colab 限流冷却中" : ""));
+  /** @type {Array<{id: string, cardAct: string, drawerAct: string, label: string, cls: string, confirm: boolean, impact: string, enabled: boolean, disabled: boolean, reason: string}>} */
+  const list = [];
+  if (st === "waiting" && !sent && !frozen) {
+    const disabled = busy || !!tryReason;
+    list.push({
+      id: "try_now", cardAct: "grab-try", drawerAct: "try_now",
+      label: "立即试抢", cls: "btn mini-btn pri", confirm: false, impact: "",
+      enabled: !disabled, disabled, reason: tryReason,
+    });
+  }
+  if ((st === "paused" || st === "tripped") && !sent) {
+    list.push({
+      id: "resume", cardAct: "grab-resume", drawerAct: "resume",
+      label: "恢复", cls: "btn mini-btn pri", confirm: false, impact: "",
+      enabled: !busy, disabled: busy, reason: "",
+    });
+  }
+  if (st === "needs_reconcile" || st === "submitting" || (st === "paused" && sent)) {
+    list.push({
+      id: "reconcile", cardAct: "grab-reconcile", drawerAct: "reconcile",
+      label: "发起只读核对", cls: "btn mini-btn pri", confirm: false, impact: "",
+      enabled: !busy, disabled: busy, reason: "",
+    });
+  }
+  if (!COLAB_GRAB_TERM.has(st) && st !== "paused" && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
+    list.push({
+      id: "pause", cardAct: "grab-pause", drawerAct: "pause",
+      label: "暂停", cls: "btn mini-btn", confirm: true,
+      impact: "暂停自动抢卡，恢复后继续按节奏申请。",
+      enabled: !busy, disabled: busy, reason: "",
+    });
+  }
+  if (!COLAB_GRAB_TERM.has(st) && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
+    list.push({
+      id: "cancel", cardAct: "grab-cancel", drawerAct: "cancel",
+      label: "取消本次申请", cls: "btn mini-btn dz", confirm: true,
+      impact: "取消本次自动抢卡申请（保留排队任务）。",
+      enabled: !busy, disabled: busy, reason: "",
+    });
+  }
+  return list;
+}
+
+/**
+ * 基于共享动作规格渲染主卡或抽屉抢卡按钮组（唯一按钮渲染入口）。
+ * @param {string} pid
+ * @param {any} t
+ * @param {{canManage: boolean, leaseFrozen?: boolean, rateLimitUntil?: number | null, providerOnline?: boolean, providerReconciled?: boolean, busy?: boolean, now: number}} ctx
+ * @param {"card" | "drawer"} surface
+ */
+function colabGrabActionBtns(pid, t, ctx, surface) {
+  const actions = colabGrabActions(t, ctx);
+  if (!actions.length) return "";
+  const isCard = surface === "card";
+  return actions.map(a => {
+    const actName = isCard ? a.cardAct : a.drawerAct;
+    const baseAttrs = isCard
+      ? `data-cp-act="${actName}" data-cpid="${esc(pid)}" data-tid="${esc(t.id)}"`
+      : `data-cgrab="${actName}" data-tid="${esc(t.id)}"`;
+    const disAttr = a.disabled ? " disabled" : "";
+    const tipAttr = a.reason ? ` ${tip(a.reason)}` : "";
+    if (a.confirm) {
+      return colabConfirmBtn(
+        JSON.stringify([actName, pid, t.id]),
+        `${baseAttrs}${disAttr}`,
+        a.label,
+        `${t.job_name || t.id} · ${a.impact}`,
+        a.cls,
+      );
+    }
+    return `<button type="button" class="${a.cls}" ${baseAttrs}${disAttr}${tipAttr}>${esc(a.label)}</button>`;
+  }).join("");
+}
+
+/**
  * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：限流冷却优先，其次任务重试/巡检时刻/档位冷却）。
  * @param {any} gp
  * @param {number} now
@@ -120,7 +233,7 @@ function colabGrabProgressOf(p) {
 function colabGrabNextInfo(gp, now) {
   if (!gp) return null;
   if (gp.lease_frozen) return {targetAt: null, label: "已冻结", text: "切主冻结，需核实后解冻", kind: "frozen"};
-  if (gp.rate_limit_until && gp.rate_limit_until > now) {
+  if (colabGrabInRateLimit(gp, now)) {
     const s = Math.max(1, Math.round(gp.rate_limit_until - now));
     return {
       targetAt: gp.rate_limit_until,
@@ -1186,8 +1299,9 @@ function colabGrabProgressSec(p, now) {
   const gp = colabGrabProgressOf(p);
   const att = p.grab_attention || null;
   if (!gp.active && !att) return "";
+  const inRateLimit = colabGrabInRateLimit(gp, now);
   const coolEntries = Object.entries(gp.tier_cool || {}).filter(([, until]) => Number(until) > now);
-  const hasRichProgress = (gp.tasks || []).length > 0 || gp.lease_frozen || !!(gp.rate_limit_until && gp.rate_limit_until > now) || coolEntries.length > 0;
+  const hasRichProgress = (gp.tasks || []).length > 0 || gp.lease_frozen || inRateLimit || coolEntries.length > 0;
   if (!hasRichProgress && att) {
     return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(att.title)}</b><span>${esc(colabFriendlyErr(att.msg, "请打开抢卡状态抽屉查看详情并恢复"))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">查看与恢复</button></div>`;
   }
@@ -1196,14 +1310,14 @@ function colabGrabProgressSec(p, now) {
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const nextInfo = colabGrabNextInfo(gp, now);
   const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen;
-  const hasWarn = hasAtt || !!gp.rate_limit_until || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
-  const titleTxt = att?.title || (gp.lease_frozen ? "主备切换已冻结自动申请" : (gp.rate_limit_until && gp.rate_limit_until > now ? "自动抢卡限流冷却中" : "自动抢卡进度"));
+  const hasWarn = hasAtt || inRateLimit || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
+  const titleTxt = att?.title || (gp.lease_frozen ? "主备切换已冻结自动申请" : (inRateLimit ? "自动抢卡限流冷却中" : "自动抢卡进度"));
   const badgeCls = att?.tripped || gp.lease_frozen || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status))
-    ? "b-bad" : (gp.rate_limit_until && gp.rate_limit_until > now ? "b-warn" : "b-acc");
+    ? "b-bad" : (inRateLimit ? "b-warn" : "b-acc");
   const badgeTxt = gp.lease_frozen ? "切主冻结"
     : att?.tripped ? "需恢复"
     : att?.needs_reconcile ? "待核对"
-    : (gp.rate_limit_until && gp.rate_limit_until > now ? "限流冷却" : `${gp.tasks.length || 1} 项活跃`);
+    : (inRateLimit ? "限流冷却" : `${gp.tasks.length || 1} 项活跃`);
   const targetTxt = colabGrabTargetsText(gp.targets);
   const cdHtml = nextInfo
     ? (nextInfo.targetAt
@@ -1217,10 +1331,18 @@ function colabGrabProgressSec(p, now) {
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>解除冻结</button>`
     : "";
   const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? "调频与记录" : "申请记录"}</button>`;
+  const actCtx = {
+    canManage: canWriteGrab,
+    leaseFrozen: gp.lease_frozen,
+    rateLimitUntil: gp.rate_limit_until,
+    providerOnline: !!p.provider_online,
+    providerReconciled: true,
+    busy,
+    now,
+  };
 
   const taskRows = (gp.tasks || []).map(t => {
     const stMeta = colabGrabStatusMeta(t.status);
-    const sent = !!t.submit_sent;
     const tTargets = colabGrabTargetsText(t.targets, t.matched_target);
     const tryTxt = t.try_count > 0 ? `第 ${t.try_count} 次尝试` : "等待首次尝试";
     const errRaw = t.last_err || t.last_note || "";
@@ -1228,24 +1350,7 @@ function colabGrabProgressSec(p, now) {
     const retryTxt = t.next_retry_at && t.next_retry_at > now
       ? `下次重试 ${tsHM(t.next_retry_at)}`
       : "";
-    const canTryNow = t.status === "waiting" && !sent && !gp.lease_frozen;
-    const tryBlocked = !p.provider_online ? "本机供给端未连入" : (gp.rate_limit_until && gp.rate_limit_until > now ? "处于 Colab 限流冷却中" : "");
-    const canResume = (t.status === "paused" || t.status === "tripped") && !sent;
-    const canReconcile = t.status === "needs_reconcile" || t.status === "submitting" || (t.status === "paused" && sent);
-    const canPause = !COLAB_GRAB_TERM.has(t.status) && t.status !== "paused" && !COLAB_GRAB_NOCANCEL.has(t.status) && !sent;
-    const canCancel = !COLAB_GRAB_TERM.has(t.status) && !COLAB_GRAB_NOCANCEL.has(t.status) && !sent;
-    const grabConfirm = (act, label, impact, cls) => colabConfirmBtn(
-      JSON.stringify([act, p.pool_id, t.id]),
-      `data-cp-act="${act}" data-cpid="${esc(p.pool_id)}" data-tid="${esc(t.id)}"${busy ? " disabled" : ""}`,
-      label, `${t.job_name || t.id} · ${impact}`, cls,
-    );
-    const actsHtml = canWriteGrab ? [
-      canTryNow ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-try" data-cpid="${esc(p.pool_id)}" data-tid="${esc(t.id)}"${busy || tryBlocked ? " disabled" : ""}${tryBlocked ? ` ${tip(tryBlocked)}` : ""}>立即试抢</button>` : "",
-      canResume ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-resume" data-cpid="${esc(p.pool_id)}" data-tid="${esc(t.id)}"${busy ? " disabled" : ""}>恢复</button>` : "",
-      canReconcile ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-reconcile" data-cpid="${esc(p.pool_id)}" data-tid="${esc(t.id)}"${busy ? " disabled" : ""}>发起只读核对</button>` : "",
-      canPause ? grabConfirm("grab-pause", "暂停", "暂停自动抢卡，恢复后继续按节奏申请。", "btn mini-btn") : "",
-      canCancel ? grabConfirm("grab-cancel", "取消本次申请", "取消本次自动抢卡意图（保留排队任务）。", "btn mini-btn dz") : "",
-    ].filter(Boolean).join("") : "";
+    const actsHtml = colabGrabActionBtns(p.pool_id, t, actCtx, "card");
     const titleItem = t.project && t.job_name ? `${t.project} / ${t.job_name}` : (t.job_name || t.id);
     return `<div class="colab-grab-task" data-cgrab-tid="${esc(t.id)}">
       <div class="colab-grab-task-main">
@@ -1916,11 +2021,13 @@ let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 /** @param {any} data */
 function colabGrabSyncCfg(data) {
-  const s = data?.grab?.settings || {min_min: 3, max_min: 7, default_wait_h: 48};
+  const s = data?.grab?.settings || {};
+  const rawDw = s.default_wait_h;
+  const dw = rawDw === null ? 0 : (rawDw === undefined ? 48 : Number(rawDw));
   return {
     min_min: String(s.min_min ?? 3),
     max_min: String(s.max_min ?? 7),
-    default_wait_h: String(s.default_wait_h ?? 48),
+    default_wait_h: String(Number.isFinite(dw) ? dw : 48),
   };
 }
 /** @param {string} pid */
@@ -1973,16 +2080,23 @@ async function colabGrabAct(action, tid, yes = "") {
   try {
     if (action === "save-cfg") {
       const c = st.cfg || colabGrabSyncCfg(st.data);
-      const mn = Number(String(c.min_min || "").trim());
-      const mx = Number(String(c.max_min || "").trim());
-      const wh = Number(String(c.default_wait_h ?? "").trim());
+      const mnStr = String(c.min_min ?? "").trim();
+      const mxStr = String(c.max_min ?? "").trim();
+      const whStr = String(c.default_wait_h ?? "").trim();
+      const mn = /^\d+$/.test(mnStr) ? Number(mnStr) : NaN;
+      const mx = /^\d+$/.test(mxStr) ? Number(mxStr) : NaN;
+      const wh = whStr === "" ? 0 : (/^\d+$/.test(whStr) ? Number(whStr) : NaN);
       if (!Number.isInteger(mn) || !Number.isInteger(mx) || mn < 1 || mx > 60 || mn > mx) {
         throw new Error("巡检最小/最大间隔须为 1–60 的整数且最小不大于最大");
       }
       if (!Number.isInteger(wh) || wh < 0 || wh > 720) {
         throw new Error("默认守候时长须为 0–720 的整数小时（0 表示不限）");
       }
-      await colabPost(colabPoolApi(st.pid, "/grab/settings"), {min_min: mn, max_min: mx, default_wait_h: wh}, "保存巡检频率");
+      await colabPost(
+        colabPoolApi(st.pid, "/grab/settings"),
+        {min_min: mn, max_min: mx, default_wait_h: wh === 0 ? null : wh},
+        "保存巡检频率",
+      );
       st.note = "已保存自动抢卡巡检节奏";
       cmsg("已更新自动抢卡巡检节奏");
     } else {
@@ -2013,14 +2127,20 @@ function colabGrabDrawer(pid) {
   const st = CGRAB, d = st.data, grab = d?.grab || {}, tasks = grab.tasks || [], history = grab.history || [];
   const pSnap = colabPoolsList().find(x => x.pool_id === pid);
   const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
-  const provOnline = !!(d?.provider?.online ?? pSnap?.provider_online);
+  const canWriteGrab = isOwner && LIVE && ME?.write !== false;
+  const provObj = d?.provider;
+  const provOnline = !!(provObj?.online ?? pSnap?.provider_online);
+  const provReconciled = provObj && Object.prototype.hasOwnProperty.call(provObj, "reconciled") ? !!provObj.reconciled : true;
   const now = D.generated || Date.now() / 1000;
   const isFrozen = !!grab.lease_frozen;
+  const rlUntil = d?.grab && Object.prototype.hasOwnProperty.call(d.grab, "rate_limit_until")
+    ? d.grab.rate_limit_until
+    : pSnap?.grab_progress?.rate_limit_until;
   const frozenBar = isFrozen
-    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>请核实已开会话状态后再解冻恢复。</span><span class="sp"></span>${isOwner && LIVE ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
+    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>请核实已开会话状态后再解冻恢复。</span><span class="sp"></span>${canWriteGrab ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
     : "";
   const cfg = st.cfg || colabGrabSyncCfg(d);
-  const disCfg = !isOwner || !LIVE || st.busy || st.loading ? " disabled" : "";
+  const disCfg = !canWriteGrab || st.busy || st.loading ? " disabled" : "";
   const cfgSec = `<section class="card">
     <div class="chd wrap"><b>巡检节奏与档位</b><span class="sp"></span><span class="sm mut">${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))}</span></div>
     <div class="colab-grab-cfg">
@@ -2043,25 +2163,19 @@ function colabGrabDrawer(pid) {
     ${isOwner ? `<div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存巡检节奏</button></div>` : ""}
   </section>`;
 
+  const actCtx = {
+    canManage: canWriteGrab,
+    leaseFrozen: isFrozen,
+    rateLimitUntil: rlUntil,
+    providerOnline: provOnline,
+    providerReconciled: provReconciled,
+    busy: st.busy,
+    now,
+  };
   const rows = tasks.length ? tasks.map(t => {
     const stMeta = colabGrabStatusMeta(t.status);
     const att = ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status);
-    const sent = !!(t.attempt && t.attempt.submit_sent && !t.attempt.refused);
-    const canTryNow = t.status === "waiting" && !sent && !isFrozen;
-    const canResume = (t.status === "tripped" || t.status === "paused") && !sent;
-    const canReconcile = t.status === "needs_reconcile" || t.status === "submitting" || (t.status === "paused" && sent);
-    const canPause = !COLAB_GRAB_TERM.has(t.status) && t.status !== "paused" && !COLAB_GRAB_NOCANCEL.has(t.status) && !sent;
-    const canCancel = !COLAB_GRAB_TERM.has(t.status) && !COLAB_GRAB_NOCANCEL.has(t.status) && !sent;
-    const grabBtn = (action, label, impact, cls) => colabConfirmBtn(
-      JSON.stringify([action, pid, t.id]), `data-cgrab="${action}" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}`,
-      label, `${t.job_name || t.id} · ${impact}`, cls);
-    const acts = isOwner && LIVE ? [
-      canTryNow ? `<button type="button" class="btn mini-btn pri" data-cgrab="try_now" data-tid="${esc(t.id)}"${st.busy || !provOnline ? " disabled" : ""}${!provOnline ? ` ${tip("本机供给端未连入")}` : ""}>立即试抢</button>` : "",
-      canResume ? `<button type="button" class="btn mini-btn pri" data-cgrab="resume" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>恢复</button>` : "",
-      canReconcile ? `<button type="button" class="btn mini-btn pri" data-cgrab="reconcile" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>发起只读核对</button>` : "",
-      canPause ? grabBtn("pause", "暂停", "暂停自动抢卡，恢复后继续申请。", "btn mini-btn") : "",
-      canCancel ? grabBtn("cancel", "取消", "取消本次自动抢卡，保留排队任务。", "btn mini-btn dz") : "",
-    ].filter(Boolean).join("") : "";
+    const acts = colabGrabActionBtns(pid, t, actCtx, "drawer");
     const noteTxt = colabFriendlyErr(t.last_err || t.last_note || t.reason || "", "");
     const tryN = Math.max(Number(t.try_count || 0), Number(t.err_count || 0) + (t.attempt ? 1 : 0));
     const metaBits = [

@@ -1743,4 +1743,70 @@ module.exports = function register(ctx) {
     ok(!hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
       "共享成员绝不可看到池主空闲释卡或同步余额按钮");
   });
+  ta("overview", "#1190 审查回归：主卡与抽屉共享抢卡动作判定（限流冷却一致）与 default_wait_h 空值回显", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const rlUntil = snap.generated + 300;
+    snap.colab_pools[0].grab_progress.rate_limit_until = rlUntil;
+    snap._colab_host["colab:boss"].grab.rate_limit_until = rlUntil;
+    snap._colab_host["colab:boss"].grab.settings = {min_min: 3, max_min: 7, default_wait_h: null};
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
+      }
+      if (u === "api/colab/pools/colab:boss/grab/settings") {
+        snap._colab_host["colab:boss"].grab.settings = {
+          min_min: body.min_min,
+          max_min: body.max_min,
+          default_wait_h: body.default_wait_h === 0 ? null : body.default_wait_h,
+        };
+        return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
+      }
+      if (u === "overview.json" || u.startsWith("overview.json?")) {
+        return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. 限流冷却中的 waiting 任务：主卡与抽屉的「立即试抢」均禁用且提示原因完全一致
+    const hCard = page(C, "#/colab");
+    clean(hCard, "#1190 R1 限流冷却主卡");
+    const cardTryMatch = hCard.match(/<button[^>]*data-cp-act="grab-try"[^>]*>/);
+    ok(!!cardTryMatch && cardTryMatch[0].includes(" disabled") && cardTryMatch[0].includes("处于 Colab 限流冷却中"),
+      "限流冷却中主卡「立即试抢」必须禁用并带限流原因提示");
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDrw = el(C, "drwp").innerHTML;
+    clean(hDrw, "#1190 R1 限流冷却抽屉");
+    const drwTryMatch = hDrw.match(/<button[^>]*data-cgrab="try_now"[^>]*>/);
+    ok(!!drwTryMatch && drwTryMatch[0].includes(" disabled") && drwTryMatch[0].includes("处于 Colab 限流冷却中"),
+      "限流冷却中抽屉「立即试抢」必须与主卡一致禁用并带限流原因提示");
+
+    // 共享动作规格函数直接断言：供给端未完成启动核对时也禁用
+    const actsUnrec = run(C, 'colabGrabActions({id: "t1", status: "waiting"}, {canManage: true, leaseFrozen: false, rateLimitUntil: null, providerOnline: true, providerReconciled: false, busy: false, now: D.generated})');
+    ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "本机供给端尚未完成启动核对",
+      "供给端未完成启动核对时共享动作规格应禁用立即试抢");
+
+    // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "48"、24 -> "24"）与保存保留 null
+    const cfgNull = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: null}}})');
+    const cfgUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7}}})');
+    const cfgExpUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: undefined}}})');
+    const cfgNum = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: 24}}})');
+    ok(cfgNull.default_wait_h === "0", "显式 default_wait_h: null 必须回显为 \"0\"（不限守候）");
+    ok(cfgUndef.default_wait_h === "48" && cfgExpUndef.default_wait_h === "48", "缺失/undefined default_wait_h 应回退默认值 \"48\"");
+    ok(cfgNum.default_wait_h === "24", "正整数 default_wait_h: 24 应回显为 \"24\"");
+    has(hDrw, 'data-cgrabf="default_wait_h" value="0"', "抽屉打开时 default_wait_h: null 应回显 value=\"0\"");
+    // 池主只调 min_min 保存时，default_wait_h 仍序列化为 null（不静默改回 48）
+    run(C, 'CGRAB.cfg.min_min = "4";');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    const savedCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(!!savedCall && savedCall[1]?.min_min === 4 && savedCall[1]?.max_min === 7 && savedCall[1]?.default_wait_h === null,
+      "仅调巡检间隔保存时必须保留 default_wait_h: null，不得静默改回 48");
+    ok(run(C, 'CGRAB.cfg.default_wait_h') === "0", "保存后重载抽屉仍应回显 default_wait_h: \"0\"");
+  });
 };
