@@ -2934,9 +2934,11 @@ body.more-open { overflow: hidden; }
   .colab-w-ctl { margin-left: auto; }
   .colab-w-in { width: 96px; font-size: 16px; min-height: 34px; }
   .colab-cap-row { flex-direction: column; align-items: stretch; }
-  .colab-cap-in-lbl { flex: 1 1 auto; min-width: 0; }
+  .colab-cap-in-lbl { flex: 0 0 auto; min-width: 0; }
+  .colab-cap-desc { flex: 0 0 auto; }
   .colab-cap-in-lbl .ain { font-size: 16px; min-height: 36px; }
-  .colab-inv-row, .colab-mem-row, .colab-leave-row { flex-direction: column; align-items: stretch; }
+  .colab-inv-row, .colab-mem-row, .colab-leave-row { flex-direction: column; align-items: stretch; flex-wrap: nowrap; }
+  .colab-inv-main, .colab-mem-info { flex: 0 0 auto; width: 100%; }
   .colab-inv-acts, .colab-mem-acts { justify-content: flex-end; }
   .colab-inv-form .ain, #acge { font-size: 16px; min-height: 36px; }
 }

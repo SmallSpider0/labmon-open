@@ -2872,7 +2872,40 @@ module.exports = function register(ctx) {
     ok(!memCalls.some(u => u.includes("/members")), "普通成员绝不应调用 /members 接口");
     ok(!hMemEmpty.includes("boss@example.test"), "普通成员页面绝不可泄露他人邮箱");
 
-    // 8. 切账号 / 权限变化缓存清理与 XSS 防护
+    // 8. 切账号 / 权限变化缓存清理、接受弹窗异步预填竞态（含聚焦 editing() 拦截与不覆盖手改）与 XSS 防护
+    // 8a. 异步竞态：弹窗打开且输入框聚焦导致 render(false) 被 editing() 跳过时，后返回的 google_email 仍即时回填且不覆盖用户手改
+    let resolveLateEmail = null;
+    const raceSnap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    const CRace = mkCtx(ovSrc, raceSnap, {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/account/google-email") {
+        return new Promise(r => { resolveLateEmail = email => r({ok: true, status: 200, json: async () => ({ok: true, google_email: email, revision: 1})}); });
+      }
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: structuredClone(raceSnap._colab_invitations)})};
+      return {ok: true, status: 200, json: async () => structuredClone(raceSnap)};
+    }, me: bossMe});
+    CRace.RR = RR;
+    page(CRace, "#/colab");
+    await new Promise(r => setTimeout(r, 10));
+    await run(CRace, 'colabPoolAct("inv-accept-open", {cpid: "colab:dave", iid: "inv-501"})');
+    const fakeInp = {value: ""};
+    CRace.__fakeInp = fakeInp;
+    run(CRace, `(() => {
+      const origGet = document.getElementById.bind(document);
+      document.getElementById = id => id === "cbinv-ge" ? __fakeInp : origGet(id);
+      const origRender = render;
+      render = how => { if (how === false) return; return origRender(how); };
+    })()`);
+    ok(typeof resolveLateEmail === "function", "打开接受弹窗应触发延迟的 GET api/account/google-email");
+    resolveLateEmail("late.boss@example.test");
+    await new Promise(r => setTimeout(r, 15));
+    ok(fakeInp.value === "late.boss@example.test" && run(CRace, 'POP?.draft?.ge') === "late.boss@example.test",
+       "即使 render(false) 被聚焦 editing() 跳过，延迟回包的 google_email 仍必须同步回填输入框与草稿：" + fakeInp.value);
+    // 若用户已手改（touched=true 或输入框已有值），后到回包绝不覆盖
+    fakeInp.value = "typed.by.user@example.test";
+    run(CRace, 'POP.touched = true; POP.draft.ge = "typed.by.user@example.test"; accSyncGoogleEmailInputs("other@example.test");');
+    ok(fakeInp.value === "typed.by.user@example.test" && run(CRace, 'POP.draft.ge') === "typed.by.user@example.test",
+       "用户已手改邮箱时不得被异步回包覆盖");
+
     run(C, 'colabClearSensitive();');
     ok(run(C, 'COLAB_LIVE.invitations === null && Object.keys(COLAB_LIVE.myDriveByPool).length === 0 && CED === null'),
        "colabClearSensitive 必须彻底清空邀请、my_drive 与编辑抽屉缓存");

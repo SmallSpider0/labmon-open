@@ -40,6 +40,18 @@ const accLan = () => ME?.entry === "lan";
 // 账号列表读不了的那句：公网入口的提示不标红、不给重试
 const accErr = (e, retry = true) => !e ? "" : e === ACC_LAN ? `<p class="sm mut">${esc(e)}</p>`
   : `<p class="rn-err">${esc(e)}${retry ? ' <button class="lnk" data-acc="reload">重试</button>' : ""}</p>`;
+function accSyncGoogleEmailInputs(ge) {
+  if (!ge || !POP) return;
+  if ((POP.k === "colab-inv-accept" || POP.k === "acc-gemail") && !POP.touched) {
+    const curDraft = String(POP.draft?.ge || "").trim();
+    const inp = /** @type {HTMLInputElement | null} */ (document.getElementById(POP.k === "colab-inv-accept" ? "cbinv-ge" : "acge"));
+    const curVal = inp ? String(inp.value || "").trim() : "";
+    if (!curDraft && !curVal) {
+      POP.draft = {...(POP.draft || {}), ge};
+      if (inp) inp.value = ge;
+    }
+  }
+}
 async function accLoad(k) {                            // k：me、users、googleEmail
   if (ACC.load[k]) return;
   ACC.at[k] = Date.now();
@@ -56,6 +68,7 @@ async function accLoad(k) {                            // k：me、users、googl
         ACC.googleEmail = {google_email: j.google_email || null, revision: Number(j.revision || 0)};
         ACC.googleEmailUser = reqUser;
         ACC.loadError.googleEmail = null;
+        if (ACC.googleEmail.google_email) accSyncGoogleEmailInputs(ACC.googleEmail.google_email);
       }
     } else {
       ACC[k] = j;

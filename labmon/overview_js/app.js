@@ -428,7 +428,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) {
     POP.draft[e.target.dataset.popField] = e.target.value;
-    if (POP.k === "colab-inv-accept") { POP.touched = true; POP.err = null; }
+    if (POP.k === "colab-inv-accept" || POP.k === "acc-gemail") { POP.touched = true; POP.err = null; }
   }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
