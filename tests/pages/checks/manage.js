@@ -553,8 +553,10 @@ module.exports = function register(ctx) {
     const sd = el(O, "side").innerHTML; has(sd, "已归档 2 个"); has(sd, 'href="#/archived"'); has(tips(sd) + run(O, 'JSON.stringify(navModel(route()).secs[1].items.find(x => x.href === "#/archived"))'), "Gamma 旧实验、proj-older"); has(run(O, 'JSON.stringify(navModel(route()).secs[1].items.at(-1))'), "#/project/new");
     const r = run(O, 'route("#/archived")'); ok(r.kind === "home" && r.drw.k === "arch", JSON.stringify(r));
     const h = drw(O, "#/archived");
-    has(h, "已归档的项目"); has(h, "<b>Gamma 旧实验</b>"); has(h, "<b>proj-older</b>"); has(h, run(O, `ts(${NOW - 3 * 86400})`));
-    has(h, "<summary class=\"sm\">2 条</summary>"); has(h, "<code>/data/me/gamma/q/<b>jobs/g.txt</b></code>"); has(h, "srv-x（登记没读到）");
+    has(h, "已归档的项目"); has(h, 'class="card arch-list"'); has(h, '>Gamma 旧实验</b>'); has(h, '>proj-older</b>'); has(h, run(O, `ts(${NOW - 3 * 86400})`));
+    has(h, "2 条登记"); has(h, "⚠ 1 项未动"); has(h, "<code>/data/me/gamma/q/<b>jobs/g.txt</b></code>"); has(h, "srv-x（登记没读到）");
+    has(h, "无登记"); has(h, "共 2 个");
+    ok(!h.includes("<select"), "已归档抽屉排序应使用分段切粒而非 <select>");
     ok(h.indexOf("Gamma") < h.indexOf("proj-older"), "按快照的顺序（新的在前）"); clean(h, "已归档的抽屉");
     run(O, 'pjAct("r", "proj-old")');
     const hp = drw(O, "#/archived"); has(hp, "<b>恢复 Gamma 旧实验</b>"); has(hp, 'data-pj="rgo" data-p="proj-old"'); has(hp, "恢复后需由实验会话重新提交"); ok(!hp.includes("labmon worker add"), "恢复弹窗不应再写裸 CLI");
@@ -564,7 +566,75 @@ module.exports = function register(ctx) {
     has(drw(O, "#/p/proj-old/manage"), "已经归档了");
     page(O, "#/");
     const S = ovCtx(OVS, RR); page(S, "#/"); ok(!el(S, "side").innerHTML.includes("已归档"), "没有归档的项目时不该有这一行");
-    has(drw(S, "#/archived"), "没有归档的项目");
+    const sh = drw(S, "#/archived"); has(sh, "没有归档的项目"); ok(!sh.includes('id="arch-q"'), "无归档项目时不渲染搜索排序栏");
+  });
+  t("archive", "已归档抽屉紧凑列表（#1194）：搜索（标题与 id）、3 种排序、登记展开、清空筛选、关闭复位与防裁切 CSS 守卫", () => {
+    const ov = structuredClone(OV);
+    ov.archived = [
+      {id: "proj-mid", title: "Beta 中等用量", t: NOW - 5 * 86400, revision: "r1", totals: {gpu_h: 25.0, cpu_h: 10.0, jobs: 4},
+        regs: [{host: "srv-a", root: "/data/beta", jobs: "jobs/b.txt"}], skipped: []},
+      {id: "proj-new", title: "Zeta 最近归档", t: NOW - 1 * 86400, revision: "r2", totals: {gpu_h: 0, cpu_h: 120.0, jobs: 2},
+        regs: [], skipped: ["srv-z（离线未摘）"]},
+      {id: "proj-heavy", title: "Alpha 重度训练", t: NOW - 10 * 86400, revision: "r3", totals: {gpu_h: 180.5, cpu_h: 40.0, jobs: 12, by_gpu: [{gpu: "A100", gpu_h: 180.5}]},
+        regs: [{host: "srv-b", root: "/data/alpha", jobs: "jobs/a.txt"}], skipped: []},
+    ];
+    const C = ovCtx(ov, RR);
+    const h0 = drw(C, "#/archived");
+    clean(h0, "已归档抽屉多项目紧凑列表");
+    has(h0, "共 3 个");
+    ok(h0.indexOf("Zeta 最近归档") < h0.indexOf("Beta 中等用量") && h0.indexOf("Beta 中等用量") < h0.indexOf("Alpha 重度训练"), "默认按最近归档降序");
+    ok(h0.includes('<div class="arch-det" hidden>'), "登记明细默认折叠");
+    // 展开与收起登记明细
+    run(C, 'archAct("exp", {p: "proj-mid"})');
+    const hExp = run(C, 'document.getElementById("drwp").innerHTML');
+    has(hExp, 'aria-expanded="true"'); has(hExp, '<div class="arch-det"><div class="arch-det-sec">');
+    run(C, 'archAct("exp", {p: "proj-mid"})');
+    ok(run(C, 'document.getElementById("drwp").innerHTML').includes('aria-expanded="false"'), "再次点击应收起登记明细");
+    // 排序：累计用量（GPU 卡·时优先，再 CPU 核·时）
+    run(C, 'archAct("sort", {v: "use"})');
+    const hUse = run(C, 'document.getElementById("drwp").innerHTML');
+    ok(hUse.indexOf("Alpha 重度训练") < hUse.indexOf("Beta 中等用量") && hUse.indexOf("Beta 中等用量") < hUse.indexOf("Zeta 最近归档"), "按累计用量降序（GPU 卡·时优先）");
+    // 排序：名称升序
+    run(C, 'archAct("sort", {v: "name"})');
+    const hName = run(C, 'document.getElementById("drwp").innerHTML');
+    ok(hName.indexOf("Alpha 重度训练") < hName.indexOf("Beta 中等用量") && hName.indexOf("Beta 中等用量") < hName.indexOf("Zeta 最近归档"), "按名称升序");
+    // 搜索：按标题（不区分大小写）与按 id
+    run(C, 'archInput({value: "alpha"})');
+    const hQ1 = run(C, 'document.getElementById("drwp").innerHTML');
+    has(hQ1, "匹配 1 / 3"); has(hQ1, "Alpha 重度训练"); ok(!hQ1.includes("Beta 中等用量"));
+    run(C, 'archInput({value: "PROJ-NEW"})');
+    const hQ2 = run(C, 'document.getElementById("drwp").innerHTML');
+    has(hQ2, "匹配 1 / 3"); has(hQ2, "Zeta 最近归档"); has(hQ2, "⚠ 1 项未动");
+    // 搜索无结果 + 一键清空筛选
+    run(C, 'archInput({value: "no-such-project"})');
+    const hEmpty = run(C, 'document.getElementById("drwp").innerHTML');
+    has(hEmpty, "匹配 0 / 3"); has(hEmpty, "没有匹配「no-such-project」的已归档项目"); has(hEmpty, "清空筛选");
+    run(C, 'archAct("clear", {})');
+    const hClr = run(C, 'document.getElementById("drwp").innerHTML');
+    has(hClr, "共 3 个"); has(hClr, "Alpha 重度训练"); has(hClr, "Zeta 最近归档");
+    // 离开抽屉复位筛选/排序/展开状态
+    run(C, 'archInput({value: "beta"}); archAct("sort", {v: "name"}); archAct("exp", {p: "proj-mid"})');
+    run(C, "RHASH = location.hash; SAVED = history.replaceState; history.replaceState = (s, t, h) => { location.hash = h; }; closeDrw(); history.replaceState = SAVED");
+    const hRe = drw(C, "#/archived");
+    has(hRe, "共 3 个");
+    ok(hRe.indexOf("Zeta 最近归档") < hRe.indexOf("Beta 中等用量"), "重新打开已归档抽屉应复位为默认排序与空搜索");
+    // CSS 守卫：.arch-list 与 .arch-row 绝不加 overflow: hidden，防裁切 popConfirm 弹层
+    ok(/\.arch-list\s*\{[^}]*overflow:\s*visible/.test(ovHtml), ".arch-list 须保持 overflow: visible 防裁切 popConfirm");
+    ok(/\.arch-row\s*\{[^}]*overflow:\s*visible/.test(ovHtml), ".arch-row 须保持 overflow: visible 防裁切 popConfirm");
+    ok(!/\.arch-(?:list|row|top|ident)\s*\{[^}]*overflow:\s*hidden/.test(ovHtml), "行容器与列表容器禁设 overflow: hidden");
+    // 局部更新守卫：存在 #arch-list 时 archInput 仅局部 patch 列表/计数/清空按钮，不重画 #arch-q（保焦点与光标）
+    const patchRes = run(C, `(() => {
+      const pane = document.getElementById("drwp");
+      const listEl = {innerHTML: ""}, cntEl = {textContent: ""}, clrEl = {hidden: true};
+      const origQ = pane.querySelector, origQA = pane.querySelectorAll;
+      let qTouched = false;
+      pane.querySelector = s => s === "#arch-list" ? listEl : s === "#arch-cnt" ? cntEl : s === "#arch-clr" ? clrEl : s === "#arch-q" ? (qTouched = true, null) : null;
+      pane.querySelectorAll = () => [];
+      archInput({value: "heavy"});
+      pane.querySelector = origQ; pane.querySelectorAll = origQA;
+      return {html: listEl.innerHTML, cnt: cntEl.textContent, clrHidden: clrEl.hidden, qTouched};
+    })()`);
+    ok(!patchRes.qTouched && patchRes.cnt === "匹配 1 / 3" && !patchRes.clrHidden && patchRes.html.includes("Alpha 重度训练"), "archInput 应局部更新列表而不触碰 #arch-q");
   });
   ta("archive", "永久删除要求管理员和当前归档批次的确认", async () => {
     const A = ovCtx(OV, RR, "#/archived"), U = ovCtx(OV, RR, "#/archived");
