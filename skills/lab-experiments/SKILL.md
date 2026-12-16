@@ -68,7 +68,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 所有算力共享同一套工作流；仅在 `labmon host list` 的「标签」列出现特定标签时，按下一节对照表多做一步：
 
-1. **看可用算力**：运行 `labmon host list [--project <id>]`（4 列单表 `算力 | 状态 | 卡 | 标签`）。项目配了「可用算力」时该范围是硬约束；收到 `page:compute:` 后重跑核对。**SCM 常驻机**的「租期到」是周期续租时间（重启容器、保留共享盘、重置本地盘，并非永久收回），用 `needs=` 恢复本地依赖、checkpoint 存共享盘。
+1. **看可用算力**：运行 `labmon host list [--project <id>]`（兼容 `labmon hosts`，4 列单表 `算力 | 状态 | 卡 | 标签`，底部自动附带可用 Colab 池摘要；专查全部 Colab 池用 `labmon colab pools [--json]`）。项目配了「可用算力」时该范围是硬约束；收到 `page:compute:` 后重跑核对。**SCM 常驻机**的「租期到」是周期续租时间（重启容器、保留共享盘、重置本地盘，并非永久收回），用 `needs=` 恢复本地依赖、checkpoint 存共享盘。
 2. **写清单与脚本**（详见 [lists.md](lists.md)）：
    - 统一用只读变量 `$LABMON_PROJ`（项目目录）与 `$LABMON_SHARED`（共享盘根或 Colab `--drive-root`，无则 `""`），不硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
@@ -92,7 +92,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 | `借自 <人>` / `借来` | 借还由用户在看板定；与共有池同共享盘且无特殊硬件/多卡要求时，**默认投给 `pool[:<id>]` 并调大 `par`，不另建借用机单机直投清单**（借用机自动代领、归还零搬迁）；仅异盘、独有硬件或需 `gang=`/`--gpus` 时单投；对方 **GPU 空载保活**由 worker 处理。 |
 | `个人` / `个人·共享` | 仅机主及授权成员可用，机主非抢占优先；防卡顿可配 `--cpu-quota`/`--mem-quota`/`--vram-quota`；私有本机原地直跑需 `--allow-outside-root`。 |
 | `限时归还` / `外租限时` / `外租` | 长任务必写 `est_min=` 触发截止准入；到期前提前回传核对产物；续租用 `labmon host edit --until`，退租先 `worker rm` 再 `host return`。 |
-| `限时计费` | 按时/CU 计费且有 24h 上限；**首选投给统一 Colab 池 `colab:<池主>`**（走 `labmon queue new/add colab:<池主> jobs.txt --project <id>`，行尾可写 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=`，池主本机 `labmon colab host` 自动按需抢卡、复用热卡与空闲释卡；共享池成员零配置直接投，无需 Google 账号；`queue kill` 默认仅停此单保卡，加 `--release` 才停止并释卡）。应急手工模式最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损（[colab.md](colab.md)）。 |
+| `限时计费` | 按时/CU 计费且有 24h 上限；**首选投给统一 Colab 池 `colab:<池主>`**。用户说「用 Colab 跑」时先静默执行 `labmon colab pools` 按透明路由决策：1 池直投并回报现状；多池按线索唯一匹配或按 `labmon queue ls` 沿用本项目已有池并提示可切；多池首次使用一次列状态并推荐在线、余额足、排队少的池请用户确认（完整细则见 [colab.md](colab.md#10-多池发现与透明路由用户说用-colab-跑时)）。走 `labmon queue new/add colab:<池主> jobs.txt --project <id>`（行尾可写 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=`，共享池成员零配置直接投；`queue kill` 默认保卡停单，加 `--release` 才停止并释卡）。应急手工模式最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损（[colab.md](colab.md)）。 |
 | `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放 ext4 禁 `/mnt/c`）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
 | `临时盘` | 实例释放即清本地盘，重要产物同步 Drive/云存储或宽限期拉回（[colab.md](colab.md)）。 |
 | `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有入口或 rclone 进出。 |

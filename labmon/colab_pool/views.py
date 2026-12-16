@@ -17,7 +17,7 @@ from ..worker import pure as WP
 from .attempts import _is_cpu_only_hints, active_pool_hosts_map
 from .billing import _merge_spans, _overlap_s
 from .model import (
-    ColabPoolError, USER_ID_RE, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
     is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
@@ -1688,7 +1688,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             live_hids: set[str] = set()
             live_anon = 0
             for wc in warm_cards:
-                if wc.get("state") in ("busy", "running", "warm_idle", "start_pending", "launching"):
+                if wc.get("state") in WARM_CARD_ACTIVE_STATES:
                     whid = str(wc.get("host_id") or "").strip()
                     if whid:
                         live_hids.add(whid)

@@ -41,6 +41,7 @@ JOB_STATUSES = frozenset({"queued", "running", "stopping", "done", "failed", "ki
 UNFINISHED_STATUSES = frozenset({"queued", "running", "stopping", "verify"})
 LEASE_ACTIVE_STATES = frozenset({"active", "releasing"})
 LEASE_ALL_STATES = frozenset({"active", "releasing", "released", "expired"})
+WARM_CARD_ACTIVE_STATES = frozenset({"busy", "running", "warm_idle", "start_pending", "launching"})
 KILL_STAGE_LABELS: dict[str, str] = {
     "accepted": "停止已受理",
     "exited": "进程已退",
