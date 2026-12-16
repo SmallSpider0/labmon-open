@@ -2728,6 +2728,29 @@ def _reconcile_attempt_cu_in_tx(
     return {"reconciled_cu": reconciled, "provisional_cu": provisional_tail, "cu_estimated": estimated_flag, "reserved_cu": reserved, "max_cu": meta.get("max_cu")}
 
 
+def _is_cpu_only_hints(hints: Mapping[str, Any] | None) -> bool:
+    """判定任务提示是否声明纯 CPU（唯一实现，覆盖 ngpu==0、gpus==0、gpu='cpu'/'none'、accel='CPU'、is_cpu_only；绝不把设备编号 gpu='0' 误判为纯 CPU）。"""
+    if not isinstance(hints, Mapping):
+        return False
+    if hints.get("is_cpu_only") is True:
+        return True
+    acc = str(hints.get("accel") or "").strip().upper()
+    if acc == "CPU":
+        return True
+    gpu_val = hints.get("gpu")
+    if isinstance(gpu_val, str) and gpu_val.strip().upper() in ("CPU", "NONE"):
+        return True
+    for k in ("ngpu", "gpus"):
+        if k not in hints or hints[k] is None:
+            continue
+        v = hints[k]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+            return True
+        if isinstance(v, str) and v.strip() == "0":
+            return True
+    return False
+
+
 def record_attempt_start(
     pool_id: str,
     project: str,
@@ -2794,7 +2817,7 @@ def record_attempt_start(
                 h_acc = j_hints.get("accel")
                 if isinstance(h_acc, str) and h_acc.strip():
                     meta["accel"] = _ACCEL_CANON.get(h_acc.strip().lower(), h_acc.strip())
-                elif j_hints.get("gpu") == 0 or j_hints.get("gpus") == 0:
+                elif _is_cpu_only_hints(j_hints):
                     meta["accel"] = "CPU"
             # 确认任务没有未释放租约与活跃尝试
             open_lease = conn.execute(
@@ -5914,32 +5937,39 @@ def _pool_warm_cards_preview(
 
 
 def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
-    """提炼需人工关注的抢卡暂停/待核对状态（无内部术语），正常态返回 None。"""
+    """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
     att_tasks = [x for x in raw_tasks if x.get("status") in FG.ATTENTION_STATUSES]
     paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
+    frozen = bool(grab.get("lease_frozen"))
     tasks = att_tasks + paused_tasks
-    if not tasks:
+    if not tasks and not frozen:
         return None
     tripped = any(x.get("status") == "tripped" for x in att_tasks)
     reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
-    paused_only = (not att_tasks) and bool(paused_tasks)
-    first_why = str(tasks[0].get("last_err") or tasks[0].get("reason") or "").strip()
+    paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
+    first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
     if tripped and reconcile:
         title = "自动抢卡已暂停，且有待核对的实例"
     elif tripped:
         title = "自动抢卡已暂停"
     elif reconcile:
         title = "有待核对的 Colab 实例"
+    elif frozen:
+        title = "主备切换后已冻结自动申请"
     else:
         title = "自动申请已暂停"
-    default_msg = "可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复"
+    default_msg = (
+        "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
+        if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
+    )
     return {
         "tripped": tripped,
         "needs_reconcile": reconcile,
+        "frozen": frozen,
         "paused": bool(paused_tasks),
         "paused_only": paused_only,
-        "count": len(tasks),
+        "count": max(1, len(tasks)),
         "title": title,
         "msg": first_why or default_msg,
     }
@@ -6185,7 +6215,8 @@ def colab_pool_series(
             ).fetchall()
             att_rows = conn.execute(
                 "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
-                "(SELECT l.meta_json FROM colab_leases l WHERE l.attempt_id = a.attempt_id LIMIT 1), "
+                "(SELECT l.meta_json FROM colab_leases l WHERE l.pool_id = a.pool_id AND l.attempt_id = a.attempt_id "
+                "ORDER BY l.heartbeat_at DESC, l.acquired_at DESC, l.lease_id DESC LIMIT 1), "
                 "j.hints_json "
                 "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
                 "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?)",
@@ -6236,7 +6267,7 @@ def colab_pool_series(
         lmeta = _json_loads_dict(r_lmeta)
         jhints = _json_loads_dict(r_hints)
         acc_val = str(meta.get("accel") or lmeta.get("accel") or jhints.get("accel") or "").strip().upper()
-        if acc_val == "CPU" or (not acc_val and (jhints.get("gpu") == 0 or jhints.get("gpus") == 0)):
+        if acc_val == "CPU" or (not acc_val and _is_cpu_only_hints(jhints)):
             continue
         a0 = max(float(r_s or 0.0), start_ts)
         a1 = min(float(r_e) if r_e is not None else win_end_cap, win_end_cap)
@@ -6345,12 +6376,15 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                     else:
                         live_anon += 1
             owner_acc = U.account(p["owner"]) or {"name": p["owner"]}
+            warm_hids = {str(wc.get("host_id") or "").strip() for wc in warm_cards if wc.get("host_id")}
+            manual_online: list[dict[str, Any]] = []
             rec_ended: float | None = None
             for rec in ep_recs:
                 is_pool_rec = str(rec.get("colab_pool") or "").strip().lower() == pid.lower()
+                is_pers_rec = EP._is_colab_rec(rec) and str(rec.get("personal_pool") or "").strip().lower() == pid.lower()
                 if not (is_pool_rec or EP._is_colab_rec(rec)):
                     continue
-                if not (is_pool_rec or EP._belongs_to_user(rec, owner_acc, lease_map=lease_map)):
+                if not (is_pool_rec or is_pers_rec or EP._belongs_to_user(rec, owner_acc, lease_map=lease_map)):
                     continue
                 if rec.get("state") == "online":
                     ehid = str(rec.get("host_id") or "").strip()
@@ -6358,6 +6392,16 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                         live_hids.add(ehid)
                     else:
                         live_anon += 1
+                    if ehid and ehid not in warm_hids:
+                        manual_online.append({
+                            "host_id": ehid,
+                            "instance_id": rec.get("instance_id"),
+                            "label": rec.get("label") or ehid,
+                            "accel": rec.get("accel"),
+                            "spec": EP.rec_spec(rec),
+                            "cu_rate": rec.get("cu_rate"),
+                            "started_at": rec.get("started_at") or rec.get("first_seen"),
+                        })
                 else:
                     end_t = rec.get("down_at") or rec.get("last_seen")
                     if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
@@ -6413,6 +6457,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "provider_info": pinfo,
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
+                "manual_online": manual_online,
                 "adoptable_sessions_count": hsum["adoptable_sessions_count"],
                 "adoptable_sessions": hsum.get("adoptable_sessions") or [],
                 "grab_summary": hsum["grab_summary"],
@@ -7492,11 +7537,15 @@ def _reserve_warm_card_launch_in_tx(
         return {"bound": False, "budget_blocked": True, "reason": cu_why}
 
     op_id = f"launch-{secrets.token_hex(6)}"
-    cu_r, cu_src = _resolve_effective_cu_rate(card.get("accel"))
+    raw_res_acc = str(card.get("accel") or "").strip()
+    res_acc = _ACCEL_CANON.get(raw_res_acc.lower(), raw_res_acc) if raw_res_acc else ""
+    cu_r, cu_src = _resolve_effective_cu_rate(res_acc or card.get("accel"))
     res_meta_d: dict[str, Any] = {
         "session_name": sname, "reserved_job_id": jid, "launch_op_id": op_id, "reserved": True,
         "cu_rate_source": cu_src,
     }
+    if res_acc:
+        res_meta_d["accel"] = res_acc
     if cu_r is not None:
         res_meta_d["cu_rate"] = cu_r
     if eff_tm is not None:
@@ -12212,10 +12261,10 @@ def control_colab_grab_task(
             if isinstance(task.get("job_id"), int):
                 grab.setdefault("suppressed_jobs", {})[str(task["job_id"])] = ts
         elif action == "reconcile":
-            if st not in ("needs_reconcile", "submitting"):
+            if st not in ("needs_reconcile", "submitting") and not (st == "paused" and sent):
                 raise ColabPoolError(409, f"任务 {tid} 当前状态 {st} 无需对账")
             rec_op = f"rec-{secrets.token_hex(6)}"
-            if st == "submitting":
+            if st in ("submitting", "paused"):
                 task["status"] = "needs_reconcile"
                 if isinstance(att, dict):
                     att["stage"] = "needs_reconcile"

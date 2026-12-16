@@ -1344,5 +1344,36 @@ module.exports = function register(ctx) {
     const jdDir = run(CP, 'jobDetail({...D.hosts[0].status.running[1], h: D.hosts[0]})');
     has(jdSh, 'data-lt-host="pool:p1"', "jobDetail 对共享清单任务必须传 host=pool:p1");
     has(jdDir, 'data-lt-host="h1"', "jobDetail 对池内直投任务必须传物理机 host=h1");
+    // 复核边界：默认池 "pool" 不得拼成 "pool:pool"；POSIX 路径大小写敏感；跨项目同名清单绝不乱匹配
+    const defPoolH = run(CP, 'logTailHostForJob({project: "proj-a", root: "/R", queue: "sh.txt"}, {id: "h1", status: {shared_lists: [{pool: "pool", project: "proj-a", root: "/R", jobs: "sh.txt"}]}}, [])');
+    ok(defPoolH === "pool", "默认池必须解析为 pool 而非 pool:pool，实际：" + defPoolH);
+    const caseDiffH = run(CP, 'logTailHostForJob({project: "proj-a", root: "/r", queue: "sh.txt"}, {id: "h1", status: {shared_lists: [{pool: "p1", project: "proj-a", root: "/R", jobs: "sh.txt"}]}}, [])');
+    ok(caseDiffH === "h1", "POSIX 路径大小写不同不应误匹配共享清单，实际：" + caseDiffH);
+    const foreignRegH = run(CP, 'logTailHostForJob({project: "", root: "/r", queue: "sh.txt"}, {id: "h1"}, [{host: "pool:other", queues: [{project: "proj-b", root: "/r", jobs: "sh.txt", shared: "other"}]}])');
+    ok(foreignRegH === "h1", "缺少 project 时绝不可宽松匹配其他项目的同名清单，实际：" + foreignRegH);
+    // 复核边界：切主冻结 paused + submit_sent 抢卡抽屉展示 last_note、解冻按钮与发起只读核对按钮
+    const unfCalls = [];
+    const frzFetch = async (u, o) => {
+      unfCalls.push([u, o?.body ? JSON.parse(o.body) : null]);
+      if (u === "overview.json" || u.startsWith("overview.json?")) {
+        return {ok: true, status: 200, json: async () => structuredClone(SF)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true, grab: {lease_frozen: false, tasks: []}})};
+    };
+    const SF = JSON.parse(JSON.stringify(snap));
+    SF._colab_host["colab:boss"] = {
+      ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [],
+      grab: {lease_frozen: true, tasks: [{id: "cg-frz", status: "paused", job_name: "j_frz", last_note: "主备切换已冻结整池", attempt: {submit_sent: true, refused: false}}]},
+    };
+    const CF = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: frzFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
+    CF.RR = RR;
+    run(CF, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hFrz = el(CF, "drwp").innerHTML;
+    has(hFrz, "主备切换已冻结整池", "抢卡抽屉应展示 t.last_note");
+    has(hFrz, 'data-cgrab="unfreeze"', "切主冻结态应提供解除冻结按钮");
+    has(hFrz, 'data-cgrab="reconcile" data-tid="cg-frz"', "paused + submit_sent 任务应开放发起只读核对按钮");
+    await run(CF, 'colabGrabAct("unfreeze", "")');
+    ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "点击解除冻结应 POST /grab/settings {unfreeze: true}");
   });
 };

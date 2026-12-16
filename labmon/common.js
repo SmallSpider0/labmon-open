@@ -3312,21 +3312,23 @@ function logTailUrl(q, apiPrefix = "", lines = 1000) {
  */
 function logTailHostForJob(j, h = null, regs = null) {
   const hostObj = h || j?.h || null;
+  // 与后端 worker/pure.py pool_host_id/source_host 严格对齐：默认池 "pool" 保持 "pool"，命名池 "a100" → "pool:a100"，域 "domain" 保持 "domain"
   const fmtEntry = v => {
     const s = String(v || "").trim();
     if (!s) return "";
-    if (s === "domain" || s.startsWith("pool:") || s.startsWith("colab:")) return s;
+    if (s === "domain" || s === "pool" || s.startsWith("pool:") || s.startsWith("colab:")) return s;
     return `pool:${s}`;
   };
-  const normP = s => String(s || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  // POSIX 路径大小写敏感：仅统一分隔符、压缩重复斜杠并去末尾斜杠，绝不做 .toLowerCase()
+  const normP = s => String(s || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
   const listKey = (r, q) => {
     const nr = normP(r), nq = normP(q);
-    return (nr && nq) ? `${nr}/${nq}`.toLowerCase() : nq.toLowerCase();
+    return (nr && nq) ? `${nr}/${nq}` : nq;
   };
   const sameList = (r1, q1, r2, q2) => {
-    const nq1 = normP(q1).toLowerCase(), nq2 = normP(q2).toLowerCase();
+    const nq1 = normP(q1), nq2 = normP(q2);
     if (!nq1 || !nq2) return false;
-    const nr1 = normP(r1).toLowerCase(), nr2 = normP(r2).toLowerCase();
+    const nr1 = normP(r1), nr2 = normP(r2);
     if (nr1 && nr2) return `${nr1}/${nq1}` === `${nr2}/${nq2}`;
     return nq1 === nq2;
   };
@@ -3340,16 +3342,14 @@ function logTailHostForJob(j, h = null, regs = null) {
   const jProj = String(j?.project || j?.link || "").trim();
   const jRoot = String(j?.root || "").trim();
   const jQueue = String(j?.queue || j?.jobs || "").trim();
-  if (jQueue) {
+  if (jProj && jQueue) {
     const st = hostObj?.status;
     for (const sl of (st?.shared_lists || [])) {
-      if (!sl || !sl.pool) continue;
-      if (jProj && sl.project && sl.project !== jProj) continue;
+      if (!sl || !sl.pool || sl.project !== jProj) continue;
       if (sameList(sl.root, sl.jobs, jRoot, jQueue)) return fmtEntry(sl.pool);
     }
     for (const ln of (st?.todo || [])) {
-      if (!ln || !ln.shared) continue;
-      if (jProj && ln.project && ln.project !== jProj) continue;
+      if (!ln || !ln.shared || ln.project !== jProj) continue;
       if (sameList(ln.root, ln.queue, jRoot, jQueue)) return fmtEntry(ln.shared);
     }
     const allRegs = Array.isArray(regs) ? regs : (typeof D !== "undefined" && Array.isArray(D?.regs) ? D.regs : []);
@@ -3358,10 +3358,10 @@ function logTailHostForJob(j, h = null, regs = null) {
     for (const rx of allRegs) {
       const rh = String(rx?.host || "").trim();
       for (const rq of (rx?.queues || [])) {
-        if (jProj && rq?.project && rq.project !== jProj) continue;
-        if (!sameList(rq?.root, rq?.jobs, jRoot, jQueue) && listKey(rq?.root, rq?.jobs) !== targetKey) continue;
-        if (rh === "domain" || rh.startsWith("pool:") || rq?.shared) {
-          return fmtEntry(rh === "domain" || rh.startsWith("pool:") ? rh : rq.shared);
+        if (!rq || rq.project !== jProj) continue;
+        if (!sameList(rq.root, rq.jobs, jRoot, jQueue) && listKey(rq.root, rq.jobs) !== targetKey) continue;
+        if (rh === "domain" || rh === "pool" || rh.startsWith("pool:") || rq.shared) {
+          return fmtEntry(rh === "domain" || rh === "pool" || rh.startsWith("pool:") ? rh : rq.shared);
         }
         if (hostObj?.id && rh === hostObj.id) physMatch = rh;
       }

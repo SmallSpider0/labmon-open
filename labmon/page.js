@@ -2429,7 +2429,7 @@ function jobDetailsBody(filt, gf, q, tables) {
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
         const ltHost = l.pool_id
-          ? (String(l.pool_id).startsWith("colab:") || String(l.pool_id).startsWith("pool:") ? l.pool_id : `pool:${l.pool_id}`)
+          ? ((String(l.pool_id) === "pool" || String(l.pool_id) === "domain" || String(l.pool_id).startsWith("colab:") || String(l.pool_id).startsWith("pool:")) ? l.pool_id : `pool:${l.pool_id}`)
           : (l.colab_pool || l.host || j.host || "");
         const ltBtn = logTailBtn({
           project: D.id || D.project,

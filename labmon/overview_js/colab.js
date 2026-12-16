@@ -437,13 +437,19 @@ function colabPoolLiveEntries(p, hostsById) {
   for (const wc of p.warm_cards || []) {
     if (wc?.host_id) warmByHost.set(wc.host_id, wc);
   }
+  const warmMatchesHost = (wc, h) => {
+    if (!wc || !h) return false;
+    if (wc.instance_id && h.instance_id && String(wc.instance_id) !== String(h.instance_id)) return false;
+    return true;
+  };
   for (const h of /** @type {any[]} */ (D.hosts || [])) {
     if (!isEphemeralHost(h)) continue;
     const boundPool = h.colab_pool || h.personal_pool || "";
-    const matchPool = boundPool === p.pool_id || warmByHost.has(h.id) || (!!p._legacy_fallback && !boundPool && (h.kind === "colab" || !h.kind));
+    const wcCand = warmByHost.get(h.id) || null;
+    const wc = warmMatchesHost(wcCand, h) ? wcCand : null;
+    const matchPool = boundPool === p.pool_id || !!wc || (!!p._legacy_fallback && !boundPool && (h.kind === "colab" || !h.kind));
     if (!matchPool || seenHids.has(h.id)) continue;
     seenHids.add(h.id);
-    const wc = warmByHost.get(h.id) || null;
     if (wc?.session_name) seenSessions.add(wc.session_name);
     out.push({host: h, wc, id: h.id});
   }
@@ -452,10 +458,35 @@ function colabPoolLiveEntries(p, hostsById) {
     const sname = wc?.session_name || "";
     if (hid && seenHids.has(hid)) continue;
     if (sname && seenSessions.has(sname)) continue;
-    const h = hid ? (hostsById.get(hid) || null) : null;
+    const hCand = hid ? (hostsById.get(hid) || null) : null;
+    const h = warmMatchesHost(wc, hCand) ? hCand : null;
     if (hid) seenHids.add(hid);
     if (sname) seenSessions.add(sname);
     out.push({host: h, wc, id: hid || sname || "colab-card"});
+  }
+  // 受邀成员看不到池主私有项目的 D.hosts 时，展示池级脱敏手工在线实例摘要（不扩大跨项目权限）
+  for (const mo of p.manual_online || []) {
+    const hid = String(mo?.host_id || "").trim();
+    if (!hid || seenHids.has(hid)) continue;
+    seenHids.add(hid);
+    out.push({
+      host: {
+        id: hid,
+        label: mo.label || hid,
+        ephemeral: true,
+        kind: "colab",
+        personal_pool: p.pool_id,
+        accel: mo.accel,
+        spec: mo.spec,
+        cu_rate: mo.cu_rate,
+        instance_id: mo.instance_id,
+        started_at: mo.started_at,
+        worker_up: true,
+        status: null,
+      },
+      wc: null,
+      id: hid,
+    });
   }
   return out;
 }
@@ -1361,10 +1392,13 @@ async function colabGrabAct(action, tid) {
   const st = CGRAB;
   st.busy = true; st.err = null; render(false);
   try {
-    const r = await postJSON(colabPoolApi(st.pid, `/grab/${encodeURIComponent(action)}`), {id: tid});
+    const isUnfreeze = action === "unfreeze";
+    const r = isUnfreeze
+      ? await postJSON(colabPoolApi(st.pid, "/grab/settings"), {unfreeze: true})
+      : await postJSON(colabPoolApi(st.pid, `/grab/${encodeURIComponent(action)}`), {id: tid});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `操作失败（HTTP ${r.status}）`);
-    cmsg("已更新自动抢卡状态");
+    cmsg(isUnfreeze ? "已解除自动申请冻结" : "已更新自动抢卡状态");
     if (CGRAB === st) await colabGrabLoad(st.pid);
     poll();
   } catch (e) {
@@ -1383,11 +1417,15 @@ function colabGrabDrawer(pid) {
   const stLabel = s => ({waiting: "排队申请中", submitting: "申请中", running: "启动中", paused: "已暂停", tripped: "已自动暂停", needs_reconcile: "待核对实例", cleanup_failed: "清理待核对", handoff: "交接中"})[s] || s;
   const terminalSts = new Set(["done", "cancelled", "failed", "expired"]);
   const noCancelSts = new Set(["submitting", "running", "handoff", "needs_reconcile", "cleanup_failed"]);
+  const isFrozen = !!d?.grab?.lease_frozen;
+  const frozenBar = isFrozen
+    ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>请核实已开会话状态后再解冻恢复。</span><span class="sp"></span>${isOwner && LIVE ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
+    : "";
   const rows = tasks.length ? tasks.map(t => {
     const att = ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status);
     const sent = !!(t.attempt && t.attempt.submit_sent && !t.attempt.refused);
     const canResume = (t.status === "tripped" || t.status === "paused") && !sent;
-    const canReconcile = t.status === "needs_reconcile" || t.status === "submitting";
+    const canReconcile = t.status === "needs_reconcile" || t.status === "submitting" || (t.status === "paused" && sent);
     const canPause = !terminalSts.has(t.status) && t.status !== "paused" && !noCancelSts.has(t.status) && !sent;
     const canCancel = !terminalSts.has(t.status) && !noCancelSts.has(t.status) && !sent;
     const acts = isOwner && LIVE ? [
@@ -1396,14 +1434,14 @@ function colabGrabDrawer(pid) {
       canPause ? `<button type="button" class="btn mini-btn" data-cgrab="pause" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>暂停</button>` : "",
       canCancel ? `<button type="button" class="btn mini-btn dz" data-cgrab="cancel" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>取消</button>` : "",
     ].filter(Boolean).join("") : "";
-    const noteTxt = colabFriendlyErr(t.last_err || t.reason || "", "");
+    const noteTxt = colabFriendlyErr(t.last_err || t.last_note || t.reason || "", "");
     return `<div class="grab-card${att ? " grab-att" : ""}">
       <div class="chd wrap"><b>${esc(t.job_name || t.accel || t.id)}</b><span class="badge ${att ? "b-bad" : "b-mute"}">${esc(stLabel(t.status))}</span><span class="sp"></span>${acts}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
   }).join("") : `<div class="empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}</div>`;
   return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡状态 · ${esc(pid)}`, "异常暂停与待核对实例恢复")
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}<section class="card">${rows}</section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${frozenBar}<section class="card">${rows}</section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 

@@ -2768,7 +2768,7 @@ def overview_hosts(
             })
             if rec.get("colab_pool"):
                 entry["colab_pool"] = str(rec["colab_pool"])
-            if rec.get("personal_pool"):
+            if rec.get("personal_pool") and _is_colab_rec(rec):
                 entry["personal_pool"] = str(rec["personal_pool"])
             CP.attach_caps(entry, h_cfg)
             if out_regs is not None:
@@ -2797,7 +2797,7 @@ def overview_hosts(
             "storage": rec.get("storage") or [],
             "health": {"state": "ok", "fails": 0, "since": None, "why": None},
             **({"colab_pool": str(rec["colab_pool"])} if rec.get("colab_pool") else {}),
-            **({"personal_pool": str(rec["personal_pool"])} if rec.get("personal_pool") else {}),
+            **({"personal_pool": str(rec["personal_pool"])} if (rec.get("personal_pool") and _is_colab_rec(rec)) else {}),
         }
         CP.attach_caps(entry)
         rows = O._series({"id": hid}, st, t)

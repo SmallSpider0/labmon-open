@@ -1849,3 +1849,48 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             with self.assertRaises(QCTL.QueueError) as cm:
                 QCTL.read_job_log(alice, "proj-a", "h1", "sh.txt", "j1", root="/r", snap=sh_snap)
             self.assertEqual(cm.exception.code, 403)
+
+    def test_1173_recheck_personal_pool_strip_non_colab_cpu_hints_and_frozen_reconcile(self) -> None:
+        """#1173 熔断复核 7 项：非成员管理员剥离 personal_pool、非 Colab 临时机不带 personal_pool、ngpu=0 排除与 paused+sent 对账。"""
+        alice, bob, boss = _ident("alice"), _ident("bob"), _ident("boss", "admin")
+        PJ.put_config("proj-unowned", 'id = "proj-unowned"\ntitle = "无主项目"\n')
+        CLP.ensure_pool("alice", t=T0 - 7200)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0 - 7200)
+        # 1) 非成员管理员看无主项目的 Colab 手工实例：必须剥离 personal_pool，且普通非 Colab 临时机绝不带 personal_pool
+        EP.push({"host_id": "colab-unowned", "instance_id": "i-u1", "project": "proj-unowned", "accel": "T4", "started_at": T0}, who="alice", who_role="user", t=T0 + 10)
+        EP.push({"host_id": "tmp-worker-1", "instance_id": "i-t1", "project": "proj-a", "started_at": T0}, who="alice", who_role="user", t=T0 + 11)
+        hs, _ = EP.overview_hosts([{"id": "proj-a", "title": "A"}, {"id": "proj-unowned", "title": "U"}], {}, {}, T0 + 12)
+        h_u = next(x for x in hs if x["id"] == "colab-unowned")
+        h_t = next(x for x in hs if x["id"] == "tmp-worker-1")
+        self.assertEqual(h_u.get("personal_pool"), "colab:alice")
+        self.assertNotIn("personal_pool", h_t)
+        snap = {"generated": T0 + 12, "hosts": hs, "projects": [{"id": "proj-unowned", "title": "U"}], "regs": [], "events": [], "alerts": []}
+        v_boss = U.view(boss, snap)
+        vh_boss = next(x for x in v_boss["hosts"] if x["id"] == "colab-unowned")
+        self.assertNotIn("personal_pool", vh_boss)
+        # 成员 bob 经池级脱敏 manual_online 可见手工实例，不暴露池主私有项目
+        bob_p = next(p for p in CLP.overview_pools_for_user(bob) if p["pool_id"] == "colab:alice")
+        self.assertTrue(any(m["host_id"] == "colab-unowned" for m in bob_p["manual_online"]))
+        self.assertTrue(all("project" not in m for m in bob_p["manual_online"]))
+        # 2) 真实 # gpus=0 声明（WP.job_hints -> ngpu=0，含历史行 meta 无 accel 走 j.hints_json 兜底）排除 GPU 时长
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "cpu.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "cpu.txt", ["j_ngpu0 | echo cpu # gpus=0"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "cpu.txt", "j_ngpu0", host_id="vm-ng0", t=T0 - 3600)
+        with DB.colab_write_tx("清空历史 meta.accel 模拟存量行") as conn:
+            conn.execute("UPDATE colab_attempts SET meta_json = '{}' WHERE attempt_id = ?", (att["attempt_id"],))
+            conn.execute("UPDATE colab_leases SET meta_json = '{}' WHERE attempt_id = ?", (att["attempt_id"],))
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0)
+        ser = CLP.colab_pool_series("colab:alice", who=alice, range_key="24h", t=T0)
+        self.assertEqual({m["key"]: m["total_gpu_h"] for m in ser["members"]}["alice"], 0.0)
+        # 3) 切主冻结 paused + submit_sent 任务：_grab_attention_view 透出 last_note 与 frozen，且允许发起 reconcile
+        with DB.colab_write_tx("写入冻结暂停在途任务") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            grab = CLP._norm_colab_grab(ps.get("grab"))
+            grab["lease_frozen"] = True
+            grab["tasks"] = [{"id": "cg-frz", "status": "paused", "job_name": "j1", "last_note": "主备切换已冻结整池", "attempt": {"submit_sent": True, "refused": False}}]
+            CLP._save_grab_in_tx(conn, "colab:alice", ps, grab, T0 + 20)
+        att_v = CLP.overview_pools_for_user(alice)[0]["grab_attention"]
+        self.assertTrue(att_v and att_v["frozen"] and "主备切换已冻结整池" in att_v["msg"])
+        rec_out = CLP.control_colab_grab_task("colab:alice", "reconcile", "cg-frz", who=alice, t=T0 + 25)
+        self.assertTrue(rec_out["ok"])
