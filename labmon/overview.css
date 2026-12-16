@@ -2846,6 +2846,21 @@ body.more-open { overflow: hidden; }
 .colab-w-ctl { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .colab-w-pct { min-width: 34px; text-align: right; }
 .colab-w-in { width: 84px; min-height: 30px; padding: 3px 8px; text-align: right; }
+/* #1211 Colab 池并发模式与探测现状展示（宽窄屏零溢出） */
+.colab-cap-hint { overflow-wrap: anywhere; }
+.colab-cap-hint.is-warn { color: var(--warn); font-weight: 600; }
+.colab-cap-hint.is-acc { color: var(--accent); font-weight: 500; }
+.colab-cap-sec { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.colab-cap-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.colab-cap-seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.colab-cap-opt { justify-content: center; text-align: center; white-space: normal; line-height: 1.3; min-height: 32px; padding: 5px 8px; background: var(--card); }
+.colab-cap-opt.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--card)); color: var(--accent); font-weight: 600; }
+.colab-cap-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; min-width: 0; }
+.colab-cap-in-lbl { display: flex; flex-direction: column; gap: 4px; flex: 0 1 170px; min-width: 130px; max-width: 100%; font-size: 12.5px; }
+.colab-cap-in-lbl .ain { width: 100%; min-width: 0; }
+.colab-cap-desc { flex: 1 1 180px; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.colab-cap-probe { padding: 6px 8px; border-radius: 6px; border: 1px dashed var(--line); background: var(--card); line-height: 1.4; overflow-wrap: anywhere; }
+.colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
 /* #1184 Colab 池主 AI 接入引导卡与手动 3 步折叠（宽窄屏零溢出） */
 .colab-onboard-box { margin: 10px 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
 .colab-onboard-box .account-ai-pre { background: var(--card); border: 1px solid var(--line); }
@@ -2883,6 +2898,9 @@ body.more-open { overflow: hidden; }
   .colab-w-row { flex-wrap: wrap; gap: 6px 8px; }
   .colab-w-ctl { margin-left: auto; }
   .colab-w-in { width: 96px; font-size: 16px; min-height: 34px; }
+  .colab-cap-row { flex-direction: column; align-items: stretch; }
+  .colab-cap-in-lbl { flex: 1 1 auto; min-width: 0; }
+  .colab-cap-in-lbl .ain { font-size: 16px; min-height: 36px; }
 }
 /* #1194 已归档项目抽屉：紧凑高密度列表 + 即时检索与分段排序（容器禁 overflow:hidden 防裁切 popConfirm） */
 .arch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }

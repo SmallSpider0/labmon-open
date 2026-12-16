@@ -52,6 +52,22 @@ declare global {
   function colabWaitingRankHtml(x: any): string;
   function colabWaitingEtaCell(x: any, now: number): string;
   function colabRankTip(x: any, now: number): string;
+  function colabEffectiveCap(p: any): number;
+  function colabConcurrencySummary(p: any, now?: number): {
+    mode: "auto" | "manual";
+    maxC: number;
+    effCap: number;
+    detected: number | null;
+    hasDetected: boolean;
+    detectedAt: number | null;
+    nextProbeAt: number | null;
+    probeHint: string;
+    tone: string;
+    badge: string;
+    text: string;
+    tip: string;
+  };
+  function colabGrabReasonMeta(reason: string | null | undefined): {label: string; cls: string; note: string} | null;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;

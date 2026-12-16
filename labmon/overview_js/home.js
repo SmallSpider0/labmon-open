@@ -786,7 +786,7 @@ function homePoolStrip() {
   const colabItems = cps.map(cp => {
     const shared = typeof colabIsShared === "function" ? colabIsShared(cp) : !!cp.shared;
     const liveN = colabPoolLiveEntries(cp, hostsById).length;
-    const maxC = Math.max(1, Number(cp.max_concurrent || 1));
+    const effCap = colabEffectiveCap(cp);
     const qN = cp.waiting_total ?? cp.job_counts?.queued ?? 0;
     const balTxt = cp.balance != null ? `剩 <b>${g1(cp.balance)} CU</b>` : "未同步 CU";
     const modeTag = shared
@@ -795,9 +795,9 @@ function homePoolStrip() {
     const attTag = cp.grab_attention
       ? `<span class="badge ${cp.grab_attention.paused_only ? "b-warn" : "b-bad"} tag-sm">${cp.grab_attention.paused_only ? "已暂停" : "需关注"}</span>`
       : "";
-    const slotPct = Math.max(0, Math.min(100, 100 * liveN / maxC));
+    const slotPct = Math.max(0, Math.min(100, 100 * liveN / effCap));
     const bar = segBar([{w: slotPct, bg: cp.grab_attention ? (cp.grab_attention.paused_only ? "var(--warn)" : "var(--bad)") : "var(--accent)"}], {cls: "bar xs hp-bar"});
-    return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">槽位 ${liveN}/${maxC}${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
+    return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">活跃 ${liveN}/${effCap} 张${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
   });
   const moreLink = ps.length && cps.length
     ? `<span class="hp-more-grp nw"><a class="sm hp-more" href="#/pool">算力池 →</a><span class="mut"> · </span><a class="sm hp-more" href="#/colab">Colab 池 →</a></span>`
