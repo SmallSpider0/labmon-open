@@ -534,13 +534,20 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
             elif nm != "ka.sh":
                 raise FileNotFoundError(f"缺少打包所需模块：{fp}")
 
+    try:
+        import bz2 as _bz2  # noqa: F401
+        _entry_comp = zipfile.ZIP_BZIP2
+    except ImportError:
+        _entry_comp = zipfile.ZIP_DEFLATED
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         def _add(arcname: str, data: bytes, mode: int = 0o644) -> None:
             if arcname.endswith(".py"):
                 data = _strip_py_source(data.decode("utf-8")).encode("utf-8")
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
+            # __main__.py 由 Python zipimport 直接引导启动，保持 ZIP_DEFLATED；其余文件由 extract_bundle 经标准库 zipfile 解包
+            zi.compress_type = zipfile.ZIP_DEFLATED if arcname == "__main__.py" else _entry_comp
             zi.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(zi, data, compresslevel=9)
 

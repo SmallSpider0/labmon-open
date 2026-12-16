@@ -2662,10 +2662,10 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
 
 
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
-             requeue: bool = False, root: str | None = None,
+             requeue: bool = False, release: bool = False, root: str | None = None,
              snap: dict | None = None, ssh_fn: CF.SshRunner | None = None, actor_override: str | None = None) -> dict:
-    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
-    向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
+    """受控终止单个正在运行的任务（#340 / #1171）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
+    Colab 池默认仅停此单保卡续跑（release=True 停止并释卡）；常驻主机向 hosts/<host>/kills.json 写入控制请求。"""
     try:
         LS.need("终止运行中任务")
     except CF.ConfigError as e:
@@ -2689,8 +2689,10 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, hid)
         return _call_colab_pool(
             CLP.queue_kill, who, project, cp_pool, job_name,
-            jobs=cp_jobs, root=norm_r, requeue=requeue,
+            jobs=cp_jobs, root=norm_r, requeue=requeue, release=release,
         )
+    if release:
+        raise QueueError(400, "--release 仅适用于 Colab 池热卡任务（colab:<owner>），常驻主机不支持释卡")
 
     want_pool = CF.is_entry(hid)
     if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):

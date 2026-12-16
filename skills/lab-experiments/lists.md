@@ -39,9 +39,9 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 | 共用环境、数据集、权重 | 公共 `envs/`、`datasets/`、`weights/`（按下方安全落盘规范共用/新增） | `<data_root>/{envs,datasets,weights}`（同下方安全落盘规范） | Drive 共享层 `{datasets,weights,envs}`，用前拷到热盘 `/content/work/`（详见 [colab.md](colab.md)） |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
-| 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
+| 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""`<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`）<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB`（Colab 池另注 5 项） |
 
-- **一套脚本跨算力与防 IO 抖动**：所有统一 worker 启动任务时注入 `$LABMON_PROJ` 与 `$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`），脚本优先写 `$LABMON_PROJ/runs/...`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 找共享资产。最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
+- **一套脚本跨算力与硬件自省**：所有统一 worker（全部 11 类主机）启动任务时统一经 `apply_task_env` 注入只读环境变量：`$LABMON_PROJ`、`$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）、`$LABMON_GPU_TYPE`（实际分配 GPU 型号，纯 CPU 任务为 `""`）、`$LABMON_VRAM_GIB`（实际分配卡中最小单卡显存 GiB，未知留空 `""` 绝不伪造 `0`）、`$LABMON_RAM_GIB`（任务环境实际可用内存 GiB，未知留空 `""`）。脚本可据此自动适配 `batch_size` 而无需硬编码卡型；最终产物与日志落共享盘，**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
 - **本机盘隔离**：用 `labmon project init <主机> <项目>` 建隔离目录（WSL2 须放 Linux ext4 禁 `/mnt/c`），缓存指到 `$LABMON_CACHE`。
 - **公共资源「已有只读、查重后按类型安全新增」（唯一细则）**：不跨人硬依赖他人个人目录；新建队列与产物落 `<个人根>/projects/<项目>/`。公共 `envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**（禁原地修改、删除，绝不覆盖已有目录）；新增前先查重（如 `labmon project init`），确认无副本时按两类分别落盘（如遇共享盘 OS 层只读再联系管理员）：
   - **`datasets/`、`weights/`（静态资产）**：先写同级 `<名称>.tmp`，校验完整后同盘防嵌套原子改名——Linux 用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 防嵌套移入已有目录，`-n` 防覆盖，接 `test ! -e` 确保目标已存在时立刻报错并保留 `.tmp` 待清理；macOS 无 `-T` 时先确认目标不存在再改名）。
@@ -58,6 +58,8 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
   - `vram=` / `ram=` / `est_min=` / `tag=` / `cpus=`：单卡显存（GiB）、内存（GiB）、单卡预估时长（分）、同类标识、核数。
   - `needs=`：本地缓存依赖（`needs=本地` 或 `needs=本地<主副本`）；`after=` / `afterany=`：任务依赖（跨清单/跨项目写 `项目/任务名`）；`gang=组名:人数`：多机 DDP 成组。
   - `exclusive=gpu|host|none`：独占模式（`gpus >= 2` 默认等效 `exclusive=gpu` 整卡独占，确需拼卡显式写 `exclusive=none`）；`io=heavy|light`：IO 标记。
+  - `timeout_min=`（仅行尾 `#` 注释，全主机通用）：任务单调时钟硬超时（分钟，跨 worker 重启续算），超时优雅终止进程组并记 `.failed` 与 `timeout` 事件，防训练死循环。
+  - `gpu=` / `high_mem=` / `max_cu=`（仅行尾 `#` 注释，Colab 池调度与预算保护）：指定目标 GPU 型号、是否要求高内存与单任务 CU 预算保护上限（`max_cu=` 在分配前做并发余额预留防超订，运行期按估算账本提前止损并做最终对账，属预算保护而非绝对零超支）。
 - 同名 `.env` 声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS`、`PYTHONPATH`（不同清单 `QUEUE_STATE` 必须隔离）。
 - **Windows 标签主机**：原生 PowerShell 执行（不切 WSL2；可设 `LABMON_WIN_SHELL=cmd`），变量写 `$env:PY`；**PowerShell 5.1 不支持 `&&`/`||`**，多步命令拆成带 `after=` 的独立行、封装进 Python 或用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。设 `PY=<路径>\python.exe` 自动前置同级 `Scripts`/`Library\bin` 到 `Path`。
 - **单容器多卡模型并行（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：

@@ -1319,6 +1319,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_kill.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_kill.add_argument("--requeue", action="store_true", help="按作废重排（不写 .failed，腾出槽位后重新排队）")
+    p_kill.add_argument("--release", action="store_true", help="仅 Colab 池生效：停止此单后同时释放热卡（缺省仅停此单并保留热卡续跑下一兼容单）")
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
@@ -1342,6 +1343,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_log.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_log.add_argument("--root", help="清单目录绝对路径（同名清单歧义时指定）")
     p_log.add_argument("-n", "--lines", type=int, default=200, help="读取末尾行数（1..1000，缺省 200）")
+    p_log.add_argument("--attempt-id", dest="attempt_id", help="可选：按 attempt_id 定位 Colab 池具体执行尝试的尾日志")
     p_log.add_argument("--json", action="store_true", help="输出结构化 JSON")
     return ap
 
@@ -1430,6 +1432,7 @@ def cmd_queue(argv: list[str]) -> int:
         body = {
             "project": pid, "host": a.host, "job": a.job,
             **({"requeue": True} if a.requeue else {}),
+            **({"release": True} if a.release else {}),
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/kill", body)
@@ -1454,6 +1457,8 @@ def cmd_queue(argv: list[str]) -> int:
               f"jobs={quote(a.jobs, safe='')}", f"job={quote(a.job, safe='')}", f"lines={int(a.lines)}"]
         if a.root:
             qs.append(f"root={quote(a.root, safe='')}")
+        if a.attempt_id:
+            qs.append(f"attempt_id={quote(a.attempt_id, safe='')}")
         r = _call("GET", "/api/queue/log?" + "&".join(qs))
         return _queue_output(a, r, "text")
     return 2

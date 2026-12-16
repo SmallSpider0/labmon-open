@@ -318,6 +318,32 @@ def gpu_apps():
     return [str(p) for p, _, _ in gpu_procs()]
 
 
+def hw_env_info(gpus, info=None, *, mem_quota_gb=None):
+    """提取任务硬件自省环境变量（唯一实现，#1171）：
+    - gpu_type：实际分配 GPU 型号（纯 CPU 为 ""）；
+    - vram_gib：实际分配卡中最小单卡显存 GiB（未知或纯 CPU 为 None，绝不伪造 0）；
+    - ram_gib：任务环境可用内存 GiB（取 info.mem.limit 与 mem_quota_gb 较小正值，未知为 None）。"""
+    glist = [g for g in (gpus or ()) if isinstance(g, dict)]
+    names = []
+    vrams = []
+    for g in glist:
+        nm = str(g.get("name") or "").strip()
+        if nm and nm not in names:
+            names.append(nm)
+        tot = g.get("total")
+        if isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(float(tot)) and float(tot) > 0.0:
+            vrams.append(float(tot) / 1024.0)
+    gpu_type = ",".join(names) if glist else ""
+    vram_gib = min(vrams) if (glist and len(vrams) == len(glist)) else None
+    mem = (info or {}).get("mem") if isinstance(info, dict) else None
+    lim = mem.get("limit") if isinstance(mem, dict) else None
+    ram_gib = float(lim) if (isinstance(lim, (int, float)) and not isinstance(lim, bool) and math.isfinite(float(lim)) and float(lim) > 0.0) else None
+    if isinstance(mem_quota_gb, (int, float)) and not isinstance(mem_quota_gb, bool) and math.isfinite(float(mem_quota_gb)) and float(mem_quota_gb) > 0.0:
+        mq = float(mem_quota_gb)
+        ram_gib = min(ram_gib, mq) if ram_gib is not None else mq
+    return {"gpu_type": gpu_type, "vram_gib": vram_gib, "ram_gib": ram_gib}
+
+
 _ORIG_GPU_APPS = gpu_apps
 
 

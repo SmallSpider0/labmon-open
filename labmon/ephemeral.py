@@ -1649,6 +1649,32 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
         }], t)
 
 
+def _norm_pool_lease_meta(raw: object) -> dict | None:
+    """白名单规范化 Colab 池热卡租约状态摘要（#1171）。"""
+    if not isinstance(raw, dict):
+        return None
+    ws = str(raw.get("warm_state") or "").strip()
+    if ws not in ("warm_idle", "busy", "resetting", "reset_blocked", "releasing"):
+        return None
+    out: dict = {"warm_state": ws}
+    for k in ("pool_id", "lease_id", "attempt_id", "project", "stage", "reset_error"):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:256]
+    if isinstance(raw.get("lease_gen"), int) and not isinstance(raw.get("lease_gen"), bool):
+        out["lease_gen"] = max(0, int(raw["lease_gen"]))
+    if isinstance(raw.get("keepalive_idle"), bool):
+        out["keepalive_idle"] = raw["keepalive_idle"]
+    dl = raw.get("deadlines")
+    if isinstance(dl, dict):
+        out["deadlines"] = {
+            dk: round(float(dl[dk]), 1)
+            for dk in ("idle_rem_s", "task_rem_s", "release_rem_s")
+            if isinstance(dl.get(dk), (int, float)) and not isinstance(dl.get(dk), bool)
+        }
+    return out
+
+
 def sync_agent_state(
     hid: str,
     *,
@@ -1794,6 +1820,7 @@ def sync_agent_state(
             "storage": storage,
             "artifact_dir": artifact_dir,
             "drive_sync": _norm_drive_sync(meta.get("drive_sync")) if "drive_sync" in meta else rec.get("drive_sync"),
+            "pool_lease": _norm_pool_lease_meta(meta.get("pool_lease")) if "pool_lease" in meta else rec.get("pool_lease"),
             "data_root": data_root,
             "worker_home": worker_home,
             "local_dir": local_dir,
@@ -1834,8 +1861,9 @@ def sync_pool_attempt_binding(
     job_id: int | None,
     attempt_id: str | None,
     materialized_job: str | None = None,
+    project: str | None = None,
 ) -> bool:
-    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id 与 attempt_id 同步回填到 ephemeral/<hid>.json（P2-N03）。"""
+    """阶段 B 确认上线提交 attempt 后，把真实 pool_job_id、attempt_id 与当前租约 project 同步回填到 ephemeral/<hid>.json（P2-N03 / #1171）。"""
     if not hid or not HOST_ID_RE.fullmatch(hid):
         return False
     with _locked():
@@ -1845,14 +1873,17 @@ def sync_pool_attempt_binding(
         if instance_id and rec.get("instance_id") != instance_id:
             return False
         changed = False
+        if project and rec.get("project") != project:
+            rec["project"] = str(project)
+            changed = True
         if job_id is not None and rec.get("pool_job_id") != job_id:
             rec["pool_job_id"] = int(job_id)
             changed = True
-        if attempt_id and rec.get("attempt_id") != attempt_id:
-            rec["attempt_id"] = str(attempt_id)
+        if attempt_id is not None and rec.get("attempt_id") != attempt_id:
+            rec["attempt_id"] = str(attempt_id) if attempt_id else None
             changed = True
-        if materialized_job and rec.get("materialized_job") != materialized_job:
-            rec["materialized_job"] = str(materialized_job)
+        if materialized_job is not None and rec.get("materialized_job") != materialized_job:
+            rec["materialized_job"] = str(materialized_job) if materialized_job else None
             changed = True
         if changed:
             save_json(_file(hid), rec)

@@ -157,6 +157,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
         "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True, "colab_pool": True,
     },
+    "colab_warm_reuse": {
+        "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
+        "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": True,
+    },
     "gpu_idle_tight": {
         "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
@@ -191,6 +196,10 @@ class HostCapsTest(_CapsFixture, SmallTest):
         self.assertTrue(CP.AGENT_OPS.issubset(CP.SSH_OPS))
         self.assertIn("stop", CP.PUSH_OPS)
         self.assertNotIn("queue_kill", CP.PUSH_OPS)
+        self.assertTrue(AG.COLAB_POOL_OPS.issubset(CP.COLAB_POOL_AGENT_OPS))
+        self.assertTrue(AG.COLAB_POOL_OPS.isdisjoint(CP.AGENT_OPS))
+        self.assertTrue(AG.COLAB_POOL_OPS.isdisjoint(CP.SSH_OPS))
+        self.assertTrue(AG.COLAB_POOL_OPS.isdisjoint(CP.EPHEMERAL_AGENT_OPS))
 
     def test_cap_profiles_cover_all_orthogonal_axes(self):
         """元测试：CAP_PROFILES 必须覆盖全部枚举值（source/link/runner/disk_scan/lifetime/billing/platform_ops/tenancy/keepalive）。"""

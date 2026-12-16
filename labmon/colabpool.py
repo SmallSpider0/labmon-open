@@ -64,6 +64,22 @@ JOB_STATUSES = frozenset({"queued", "running", "stopping", "done", "failed", "ki
 UNFINISHED_STATUSES = frozenset({"queued", "running", "stopping", "verify"})
 LEASE_ACTIVE_STATES = frozenset({"active", "releasing"})
 LEASE_ALL_STATES = frozenset({"active", "releasing", "released", "expired"})
+KILL_STAGE_LABELS: dict[str, str] = {
+    "accepted": "停止已受理",
+    "exited": "进程已退",
+    "cleaned": "收尾完成",
+    "released": "释卡已确认",
+}
+_DEFAULT_ACCEL_CU_RATES: dict[str, float] = {
+    "T4": 1.96,
+    "L4": 4.82,
+    "V100": 5.36,
+    "A100": 11.77,
+    "H100": 15.0,
+    "TPU": 3.0,
+    "CPU": 0.08,
+}
+LOG_MAX_LINES = 1000
 
 _LEGACY_COLAB_KEYS = frozenset({
     "balance", "rate", "active", "updated", "expire_at", "subscription",
@@ -2290,6 +2306,172 @@ def _check_pool_capacity_in_tx(
     return max_c, None
 
 
+def _build_kill_stages(stage: str, *, release: bool) -> dict[str, Any]:
+    """构造保卡/释卡停单 4 态反馈（停止已受理 / 进程已退 / 收尾完成 / 释卡已确认，#1171）。"""
+    order = ("accepted", "exited", "cleaned", "released") if release else ("accepted", "exited", "cleaned")
+    cur = stage if stage in order else order[0]
+    idx = order.index(cur)
+    return {
+        "current": cur,
+        "label": KILL_STAGE_LABELS.get(cur, cur),
+        "release": bool(release),
+        "steps": [
+            {"stage": s, "label": KILL_STAGE_LABELS[s], "done": i <= idx}
+            for i, s in enumerate(order)
+        ],
+    }
+
+
+def _accel_cu_rate(accel: object, fallback: float | None = None) -> float:
+    if isinstance(fallback, (int, float)) and not isinstance(fallback, bool) and math.isfinite(float(fallback)) and float(fallback) > 0:
+        return float(fallback)
+    raw = str(accel or "").strip().upper()
+    for k, rate in _DEFAULT_ACCEL_CU_RATES.items():
+        if k in raw:
+            return rate
+    return _DEFAULT_ACCEL_CU_RATES["T4"]
+
+
+def _pool_balance_cu_in_conn(conn: sqlite3.Connection, pid: str) -> float | None:
+    row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+    if row is None:
+        return None
+    ps = _json_loads_dict(row[0])
+    bal = ps.get("balance")
+    if isinstance(bal, (int, float)) and not isinstance(bal, bool) and math.isfinite(float(bal)) and float(bal) >= 0.0:
+        return float(bal)
+    return None
+
+
+def _reserved_cu_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    now: float,
+    *,
+    exclude_attempt_id: str | None = None,
+) -> float:
+    rows = conn.execute(
+        "SELECT attempt_id, meta_json FROM colab_leases WHERE pool_id = ? "
+        "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
+        (pid, now),
+    ).fetchall()
+    total = 0.0
+    for aid, mjson in rows:
+        if exclude_attempt_id and aid and str(aid) == exclude_attempt_id:
+            continue
+        meta = _json_loads_dict(mjson)
+        rcu = meta.get("reserved_cu")
+        if isinstance(rcu, (int, float)) and not isinstance(rcu, bool) and math.isfinite(float(rcu)) and float(rcu) > 0.0:
+            total += float(rcu)
+    return round(total, 6)
+
+
+def _job_max_cu(hints: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(hints, Mapping):
+        return None
+    raw = hints.get("max_cu")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0.0:
+        return float(raw)
+    return None
+
+
+def _reserve_cu_check_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    max_cu: float | None,
+    now: float,
+    *,
+    exclude_attempt_id: str | None = None,
+) -> tuple[bool, float, str]:
+    """分配/绑定前做并发 CU 余额预留防超订（#1171）。返回 (是否放行, 预留 CU, 拒绝原因)。"""
+    if max_cu is None or max_cu <= 0.0:
+        return True, 0.0, ""
+    need = round(float(max_cu), 4)
+    bal = _pool_balance_cu_in_conn(conn, pid)
+    if bal is not None:
+        reserved = _reserved_cu_in_conn(conn, pid, now, exclude_attempt_id=exclude_attempt_id)
+        avail = max(0.0, bal - reserved)
+        if avail + 1e-6 < need:
+            return False, 0.0, f"Colab 池 {pid} 可用 CU 余额不足（可用 {avail:.2f} < 需预留 {need:.2f}，池余额 {bal:.2f}，已并发预留 {reserved:.2f}）"
+    return True, need, ""
+
+
+def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
+    """检查待跑任务行尾 gpu=/high_mem= 提示是否与目标热卡兼容（#1171）。"""
+    if not isinstance(card, Mapping):
+        return True
+    hints = job.get("hints") if isinstance(job.get("hints"), Mapping) else {}
+    want_gpu = hints.get("gpu")
+    if isinstance(want_gpu, str) and want_gpu.strip():
+        want_canon = _ACCEL_CANON.get(want_gpu.strip().lower(), want_gpu.strip().upper())
+        card_acc = str(card.get("accel") or "CPU").strip()
+        card_canon = _ACCEL_CANON.get(card_acc.lower(), card_acc.upper())
+        if card_canon != want_canon:
+            return False
+    if hints.get("high_mem") is True and not bool(card.get("high_mem")):
+        return False
+    return True
+
+
+def _reconcile_attempt_cu_in_tx(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    *,
+    now: float,
+    actual_cu: float | None = None,
+) -> dict[str, Any]:
+    """尝试结束时做最终 CU 对账：释放并发预留、记录 reconciled_cu 与预留差额，并在账本无实测行时补入估算对账行（#1171）。"""
+    row = conn.execute(
+        "SELECT pool_id, project, job_name, host_id, submitted_by, start_ts, end_ts, meta_json "
+        "FROM colab_attempts WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+    pid, proj, jname, hid, sub, st0, st1, mjson = row
+    meta = _json_loads_dict(mjson)
+    s0 = float(st0 or now)
+    s1 = max(s0, float(st1 or now))
+    led_row = conn.execute(
+        "SELECT COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    ledger_cu = float(led_row[0] or 0.0) if led_row else 0.0
+    rate = meta.get("cu_rate") or meta.get("rate_delta")
+    rate_f = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and float(rate) > 0 else None
+    est_cu = round(((s1 - s0) / 3600.0) * rate_f, 4) if rate_f else 0.0
+    if isinstance(actual_cu, (int, float)) and not isinstance(actual_cu, bool) and math.isfinite(float(actual_cu)) and float(actual_cu) >= 0:
+        reconciled = round(float(actual_cu), 4)
+    elif ledger_cu > 0.0:
+        reconciled = round(ledger_cu, 4)
+    else:
+        reconciled = est_cu
+    reserved = float(meta.get("reserved_cu") or 0.0)
+    if reconciled > 0.0 and ledger_cu <= 0.0 and (meta.get("max_cu") or actual_cu is not None):
+        conn.execute(
+            "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, "
+            "host_id, cu, weight, rate_est, estimated, meta_json) "
+            "VALUES (?, ?, ?, 'pool_job', ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?)",
+            (
+                str(pid), round(s0, 3), round(s1, 3),
+                str(sub or colab_pool_owner(str(pid)) or ""),
+                str(proj or ""), str(jname or ""), attempt_id, str(hid or ""),
+                reconciled, rate_f, 0 if actual_cu is not None else 1,
+                _json_dumps({"reconciled": True, "max_cu": meta.get("max_cu")}),
+            ),
+        )
+    if reconciled > 0.0 or reserved > 0.0 or meta.get("max_cu"):
+        meta["reconciled_cu"] = reconciled
+        meta["reconciled_at"] = round(now, 3)
+        if reserved > 0.0:
+            meta["cu_diff"] = round(reconciled - reserved, 4)
+        conn.execute(
+            "UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?",
+            (_json_dumps(meta), attempt_id),
+        )
+    return {"reconciled_cu": reconciled, "reserved_cu": reserved, "max_cu": meta.get("max_cu")}
+
+
 def record_attempt_start(
     pool_id: str,
     project: str,
@@ -2328,15 +2510,24 @@ def record_attempt_start(
             if qrow is None:
                 raise ColabPoolError(404, f"找不到 Colab 池队列 {pid} {jobs_name}")
             jrow = conn.execute(
-                "SELECT job_id, submitted_by, status FROM colab_jobs WHERE queue_id = ? AND name = ?",
+                "SELECT job_id, submitted_by, status, hints_json FROM colab_jobs WHERE queue_id = ? AND name = ?",
                 (int(qrow[0]), job_name),
             ).fetchone()
             if jrow is None:
                 raise ColabPoolError(404, f"队列 {jobs_name} 中没有任务 {job_name}")
             job_id = int(jrow[0])
             sub = submitted_by or str(jrow[1] or colab_pool_owner(pid) or "")
+            j_hints = _json_loads_dict(jrow[3])
+            max_cu_v = _job_max_cu(j_hints)
             # 写事务内重新核对提交者当前仍是池成员（防止撤权后继续领跑，P1-02）
             _require_member_in_tx(conn, pid, sub)
+            cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(conn, pid, max_cu_v, now, exclude_attempt_id=aid)
+            if not cu_ok:
+                raise ColabPoolError(409, cu_why)
+            if max_cu_v is not None:
+                meta["max_cu"] = max_cu_v
+            if res_cu > 0.0:
+                meta["reserved_cu"] = res_cu
             # 确认任务没有未释放租约与活跃尝试
             open_lease = conn.execute(
                 "SELECT lease_id, state FROM colab_leases WHERE job_id = ? AND state IN ('active', 'releasing')",
@@ -2377,9 +2568,9 @@ def record_attempt_start(
                 lid = reuse_lid
                 conn.execute(
                     "UPDATE colab_leases SET project = ?, job_id = ?, attempt_id = ?, instance_id = COALESCE(?, instance_id), "
-                    "holder = ?, heartbeat_at = ?, expires_at = COALESCE(?, expires_at) "
+                    "holder = ?, heartbeat_at = ?, expires_at = COALESCE(?, expires_at), meta_json = ? "
                     "WHERE lease_id = ? AND state = 'active'",
-                    (project, job_id, aid, instance_id, sub, now, expires_at, reuse_lid),
+                    (project, job_id, aid, instance_id, sub, now, expires_at, _json_dumps(meta), reuse_lid),
                 )
             else:
                 conn.execute(
@@ -2459,10 +2650,12 @@ def _record_attempt_finish_in_tx(
                     "WHERE job_id = ? AND current_attempt_id = ?",
                     (job_st, rc, now, log_text, last_line, last_line, now, artifact_dir, now, job_id, attempt_id),
                 )
+    cu_rec = _reconcile_attempt_cu_in_tx(conn, attempt_id, now=now)
     DB.colab_bump_gen(conn)
     return {
         "attempt_id": attempt_id, "job_id": job_id, "status": status,
         "job_status": final_job_st or status, "rc": rc, "already_finished": False,
+        **({"cu_reconcile": cu_rec} if cu_rec else {}),
     }
 
 
@@ -2796,7 +2989,8 @@ def _parse_and_validate_line(line: str, *, lineno: int | None = None) -> dict[st
     hints = {
         k: job.get(k) for k in (
             "ngpu", "vram", "ram", "tag", "excl", "share_gpu",
-            "est_min", "cpus", "io", "needs", "deps", "deps_any",
+            "est_min", "cpus", "io", "gpu", "high_mem", "timeout_min", "max_cu",
+            "needs", "deps", "deps_any",
         )
         if job.get(k) is not None
     }
@@ -3507,6 +3701,22 @@ def queue_par(
     }
 
 
+def _online_pool_agent_host(hid: str, instance_id: str | None = None) -> dict[str, Any] | None:
+    """若目标 Colab 池临时 Agent 当前在线且 instance_id 匹配，返回可供 link_for 使用的宿主配置。"""
+    if not hid:
+        return None
+    from . import agent as AG
+    from . import ephemeral as EP
+    rec = load_json(EP._file(hid), None)
+    if not isinstance(rec, dict) or rec.get("state") != "online":
+        return None
+    if instance_id and rec.get("instance_id") and str(rec["instance_id"]) != str(instance_id):
+        return None
+    if not AG.is_online(hid):
+        return None
+    return EP.active_agent_host(hid)
+
+
 def queue_kill(
     who: Actor | None,
     project: str,
@@ -3516,14 +3726,15 @@ def queue_kill(
     jobs: str | None = None,
     root: str | None = None,
     requeue: bool = False,
+    release: bool = False,
     stop_fn: Callable[..., dict[str, Any]] | None = None,
+    dispatch_fn: Callable[..., dict[str, Any]] | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """受控终止 Colab 池中的运行中任务（P1-06）：
-    1. 先落 stopping 中间态与 releasing 租约；
-    2. 按 (host_id, instance_id, attempt_id) 精确核对并下发停止指令；
-    3. 停机确认后才提交终态（requeue=True 回到 queued，否则 killed/rc=143）并释放租约；
-    4. 停机失败留可重试 stopping 状态并返回 409 错误，禁止旧执行未结束前重跑。"""
+    """受控终止 Colab 池中的运行中任务（P1-06 / #1171）：
+    - 默认 release=False「仅停此单（保卡续跑）」：在线热卡优先经 pool_lease_reset 重置回 warm_idle 秒接下一兼容单；
+    - 显式 release=True「停止并释卡」：下发 pool_lease_reset(release=True) 并联动两阶段停卡确认（colab stop）；
+    - 清晰返回 4 态反馈：accepted（停止已受理）/ exited（进程已退）/ cleaned（收尾完成）/ released（释卡已确认）。"""
     from . import queuectl as QCTL
 
     ensure_migrated()
@@ -3539,9 +3750,12 @@ def queue_kill(
     stop_host: str | None = None
     stop_inst: str | None = None
     aid: str | None = None
+    lease_id: str | None = None
     job_id = 0
     qjobs = ""
     qroot = ""
+    rel_events: list[dict[str, Any]] = []
+    need_flush_release = False
 
     with DB.colab_write_tx("标记 Colab 池任务停止中") as conn:
         _require_member_in_tx(conn, pid, who)
@@ -3576,13 +3790,18 @@ def queue_kill(
         qjobs = str(killable[0][4])
         qroot = str(killable[0][5])
         stop_inst = str(killable[0][6]) if killable[0][6] else None
-        # 阶段 1：先进入 stopping 中间态与 releasing 租约，绝不提前写终态
         conn.execute(
             "UPDATE colab_jobs SET status = 'stopping', requeue_on_stop = ?, updated_at = ? "
             "WHERE job_id = ? AND status IN ('running', 'stopping')",
             (1 if requeue else 0, now, job_id),
         )
         if aid:
+            lrow = conn.execute(
+                "SELECT lease_id FROM colab_leases WHERE attempt_id = ? AND state IN ('active', 'releasing') LIMIT 1",
+                (aid,),
+            ).fetchone()
+            if lrow is not None:
+                lease_id = str(lrow[0])
             conn.execute(
                 "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
                 (aid,),
@@ -3592,32 +3811,114 @@ def queue_kill(
                 "WHERE attempt_id = ? AND state = 'active'",
                 (now, aid),
             )
+        if release and stop_host:
+            prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if prow is not None:
+                p_owner = str(prow[1])
+                pstate = _json_loads_dict(prow[9])
+                grab = _norm_colab_grab(pstate.get("grab"))
+                for sname, card in (grab.get("warm_cards") or {}).items():
+                    if isinstance(card, dict) and str(card.get("host_id") or "") == stop_host and card.get("state") != "releasing":
+                        _enter_releasing_in_tx(
+                            pid, p_owner, sname, card, grab, now,
+                            reason=f"{actor} 停止任务 {jname} 并释放热卡（--release）",
+                            events=rel_events,
+                        )
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        need_flush_release = True
+                        break
         DB.colab_bump_gen(conn)
 
-    # 阶段 2：按 (host_id, instance_id, attempt_id) 精确核对并下发停止指令
+    if rel_events:
+        log_events(rel_events, now)
+    if need_flush_release:
+        flush_pool_side_effects(pid, t=now)
+
+    # 阶段 2：保卡优先走 pool_lease_reset(release=False)；释卡或无热卡通道走两阶段停卡确认
     confirmed = False
+    stage = "accepted"
+    keep_card_cleaned = False
     if stop_host:
-        if stop_fn is not None:
-            res_stop = stop_fn(stop_host, instance_id=stop_inst, attempt_id=aid, who=actor, t=now)
+        reset_payload = {
+            "lease_id": lease_id or "",
+            "attempt_id": aid or "",
+            "release": bool(release),
+            "reason": f"{actor} {'停止并释卡' if release else '保卡停单'} {jname}",
+            "who": actor,
+        }
+        use_reset = dispatch_fn is not None
+        ep_host = None
+        if not use_reset and stop_fn is None:
+            ep_host = _online_pool_agent_host(stop_host, stop_inst)
+            use_reset = ep_host is not None
+        if use_reset:
+            if dispatch_fn is not None:
+                r_res = dispatch_fn(stop_host, "pool_lease_reset", reset_payload)
+            else:
+                from . import link as LK
+                assert ep_host is not None
+                r_res = LK.link_for(ep_host).op("pool_lease_reset", reset_payload)
+            if not isinstance(r_res, Mapping) or not r_res.get("ok"):
+                err_msg = str((r_res.get("error") if isinstance(r_res, Mapping) else None) or "热卡重置指令失败")
+                raise ColabPoolError(
+                    409,
+                    f"任务 {jname} 停止未确认（实例 {stop_host}：{err_msg}）；已保持 stopping 与 releasing 租约，请稍后重试",
+                )
+            rdata = r_res.get("data") if isinstance(r_res.get("data"), Mapping) else {}
+            r_stage = str(rdata.get("stage") or "accepted")
+            if r_stage in KILL_STAGE_LABELS:
+                stage = r_stage
+            if not release and r_stage == "cleaned" and str(rdata.get("warm_state") or "") == "warm_idle":
+                confirmed = True
+                keep_card_cleaned = True
+            elif release and r_stage == "released":
+                confirmed = True
+            if release and not confirmed and stop_fn is None:
+                from . import ephemeral as EP
+                rs = EP.request_stop_for_attempt(stop_host, instance_id=stop_inst, attempt_id=aid, who=actor, t=now)
+                if isinstance(rs, Mapping) and rs.get("confirmed"):
+                    confirmed = True
+                    stage = "released"
         else:
-            from . import ephemeral as EP
-            res_stop = EP.request_stop_for_attempt(stop_host, instance_id=stop_inst, attempt_id=aid, who=actor, t=now)
-        if not isinstance(res_stop, Mapping) or res_stop.get("error"):
-            err_msg = str(res_stop.get("error") if isinstance(res_stop, Mapping) else "停止请求失败")
-            raise ColabPoolError(
-                409,
-                f"任务 {jname} 停止未确认（实例 {stop_host}：{err_msg}）；已保持 stopping 与 releasing 租约，请稍后重试 kill 或等待实例退出确认",
-            )
-        confirmed = bool(res_stop.get("confirmed"))
+            if stop_fn is not None:
+                res_stop = stop_fn(stop_host, instance_id=stop_inst, attempt_id=aid, who=actor, t=now)
+            else:
+                from . import ephemeral as EP
+                res_stop = EP.request_stop_for_attempt(stop_host, instance_id=stop_inst, attempt_id=aid, who=actor, t=now)
+            if not isinstance(res_stop, Mapping) or res_stop.get("error"):
+                err_msg = str(res_stop.get("error") if isinstance(res_stop, Mapping) else "停止请求失败")
+                raise ColabPoolError(
+                    409,
+                    f"任务 {jname} 停止未确认（实例 {stop_host}：{err_msg}）；已保持 stopping 与 releasing 租约，请稍后重试 kill 或等待实例退出确认",
+                )
+            confirmed = bool(res_stop.get("confirmed"))
+            if confirmed:
+                stage = "released" if release else "cleaned"
     else:
         confirmed = True
+        stage = "released" if release else "cleaned"
 
-    # 阶段 3：仅在收到停止确认后才提交终态并释放租约，按实际落盘终态生成返回值与审计（终审 P2-1）
+    # 阶段 3：仅在确认完成后提交终态并释放租约（保卡模式同步回收热卡为 warm_idle）
     actual_status = "stopping"
     if confirmed:
         if aid:
             fin_res = record_attempt_finish(aid, status="killed", rc=143, t=now)
             actual_status = str(fin_res.get("job_status") or "killed")
+            if keep_card_cleaned and stop_host:
+                with DB.colab_write_tx("保卡停单收尾回收热卡为 warm_idle") as conn:
+                    prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+                    if prow is not None:
+                        pstate = _json_loads_dict(prow[9])
+                        grab = _norm_colab_grab(pstate.get("grab"))
+                        for card in (grab.get("warm_cards") or {}).values():
+                            if isinstance(card, dict) and str(card.get("host_id") or "") == stop_host and card.get("state") != "releasing":
+                                card["state"] = "warm_idle"
+                                card["job_id"] = None
+                                card["attempt_id"] = None
+                                card.pop("launch_op_id", None)
+                                card["idle_since"] = round(now, 3)
+                                _save_grab_in_tx(conn, pid, pstate, grab, now)
+                                break
         else:
             with DB.colab_write_tx("确认 Colab 池任务终止") as conn:
                 j_chk = conn.execute(
@@ -3647,16 +3948,23 @@ def queue_kill(
                 DB.colab_bump_gen(conn)
 
     actual_requeued = bool(confirmed and actual_status == "queued")
-    state_txt = ("已终止并重新排队" if actual_requeued else "已终止") if confirmed else "已发停止指令，等待实例退出确认（stopping）"
-    msg = f"{actor} 终止 Colab 池 {pid} 任务 {jname}：{state_txt}"
+    mode = "release" if release else "keep_card"
+    stages = _build_kill_stages(stage, release=release)
+    mode_txt = "停止并释卡" if release else "仅停此单（保卡续跑）"
+    state_txt = (
+        f"{stages['label']}（{'已重新排队' if actual_requeued else '已终止'}）"
+        if confirmed else f"{stages['label']}，等待实例{'释放确认' if release else '退出并回 warm_idle'}（stopping）"
+    )
+    msg = f"{actor} 终止 Colab 池 {pid} 任务 {jname}（{mode_txt}）：{state_txt}"
     log_events([{
         "kind": "kill", "host": pid, "project": project,
         "job": jname, "actor": actor, "queue": f"{qroot}/{qjobs}", "msg": msg,
     }])
     return {
         "ok": True, "host": pid, "project": project, "jobs": qjobs,
-        "job": jname, "requeue": actual_requeued, "confirmed": confirmed,
-        "status": actual_status,
+        "job": jname, "requeue": actual_requeued, "release": bool(release),
+        "mode": mode, "stage": stages["current"], "stages": stages,
+        "confirmed": confirmed, "status": actual_status,
         "backend": "colab_pool",
         "out": f"[labmon] {msg}\n",
     }
@@ -3793,10 +4101,12 @@ def queue_log(
     *,
     lines: int = 200,
     attempt_id: str | None = None,
+    live_log_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """读取 Colab 池原生队列任务日志（P1-16/P2-07）：
-    - 严格按目标 attempt_id 定位（A2 刚启动无日志时绝不回落返回 A1 旧日志）；
-    - 按 UTF-8 64 KiB 截断并正确回填 truncated 与统一 text/out 字段。"""
+    """读取 Colab 池原生队列任务尾日志（P1-16 / P2-07 / #1171）：
+    - 严守 64 KiB / 1000 行上限与池成员对象权限围栏；
+    - 按 attempt_id 定位当前在线 Colab 池实例实时拉取尾日志；
+    - 实例已释放/离线时返回 SQLite 已留存尾日志或明确离线提示，绝不让看板扛长期日志归档。"""
     from . import queuectl as QCTL
 
     ensure_migrated()
@@ -3805,63 +4115,133 @@ def queue_log(
         jname = QCTL.validate_job_name(job)
     except QCTL.QueueError as e:
         raise ColabPoolError(e.code, e.msg) from e
-    n_lines = max(1, min(int(lines), 2000))
-    nj = WP.norm_path(jobs.strip())
+    n_lines = max(1, min(int(lines), LOG_MAX_LINES))
+    nj = WP.norm_path(jobs.strip()) if jobs and jobs.strip() else ""
+
+    att_host: str | None = None
+    att_inst: str | None = None
+    att_jobs: str = nj
+    att_meta: dict[str, Any] = {}
+    raw_text = ""
+    eff_status = "unknown"
+    eff_aid: str | None = attempt_id
+    qroot = ""
 
     with DB.colab_read_conn() as conn:
         if conn is None:
-            raise ColabPoolError(404, f"Colab 池 {pid} 中找不到队列 {nj}")
-        qid, qroot, _par = _get_queue_in_conn(conn, pid, project, nj)
-        jrow = conn.execute(
-            "SELECT job_id, status, log_tail, last_line, current_attempt_id FROM colab_jobs "
-            "WHERE queue_id = ? AND name = ?",
-            (qid, jname),
-        ).fetchone()
-        if jrow is None and not attempt_id:
-            raise ColabPoolError(404, f"队列 {nj} 中找不到任务 {jname}")
+            raise ColabPoolError(404, f"Colab 池 {pid} 中找不到队列 {nj or '(未指定)'}")
+        jrow = None
+        if nj:
+            qid, qroot, _par = _get_queue_in_conn(conn, pid, project, nj)
+            jrow = conn.execute(
+                "SELECT job_id, status, log_tail, last_line, current_attempt_id FROM colab_jobs "
+                "WHERE queue_id = ? AND name = ?",
+                (qid, jname),
+            ).fetchone()
+            if jrow is None and not attempt_id:
+                raise ColabPoolError(404, f"队列 {nj} 中找不到任务 {jname}")
+        elif not attempt_id:
+            raise ColabPoolError(400, "缺少清单名 jobs 或 attempt_id")
 
-        raw_text = ""
         eff_status = str(jrow[1]) if jrow is not None else "unknown"
-        eff_aid: str | None = attempt_id or (str(jrow[4]) if (jrow is not None and jrow[4]) else None)
+        eff_aid = attempt_id or (str(jrow[4]) if (jrow is not None and jrow[4]) else None)
 
         if attempt_id:
             arow = conn.execute(
-                "SELECT status, log_text, last_line FROM colab_attempts "
+                "SELECT status, log_text, last_line, host_id, instance_id, jobs_name, meta_json FROM colab_attempts "
                 "WHERE attempt_id = ? AND pool_id = ? AND project = ? AND job_name = ? "
-                "AND (jobs_name = '' OR jobs_name = ?)",
-                (attempt_id, pid, project, jname, nj),
+                "AND (? = '' OR jobs_name = '' OR jobs_name = ?)",
+                (attempt_id, pid, project, jname, nj, nj),
             ).fetchone()
             if arow is None:
-                raise ColabPoolError(404, f"找不到清单 {nj} 中任务 {jname} 的执行尝试 {attempt_id}")
+                raise ColabPoolError(404, f"找不到任务 {jname} 的执行尝试 {attempt_id}")
             eff_status = str(arow[0])
             raw_text = str(arow[1] or arow[2] or "")
+            att_host = str(arow[3]) if arow[3] else None
+            att_inst = str(arow[4]) if arow[4] else None
+            att_jobs = str(arow[5] or nj or "jobs.txt")
+            att_meta = _json_loads_dict(arow[6])
         elif eff_aid:
-            # 仅查询当前 attempt_id 对应的日志，绝不跨尝试或跨清单返回旧日志（P1-16/P2-2）
             arow = conn.execute(
-                "SELECT log_text, last_line FROM colab_attempts "
+                "SELECT log_text, last_line, host_id, instance_id, jobs_name, meta_json FROM colab_attempts "
                 "WHERE attempt_id = ? AND (jobs_name = '' OR jobs_name = ?)",
                 (eff_aid, nj),
             ).fetchone()
             att_txt = str(arow[0] or arow[1] or "") if arow is not None else ""
+            if arow is not None:
+                att_host = str(arow[2]) if arow[2] else None
+                att_inst = str(arow[3]) if arow[3] else None
+                att_jobs = str(arow[4] or nj or "jobs.txt")
+                att_meta = _json_loads_dict(arow[5])
             raw_text = att_txt or (str(jrow[2]) if (jrow is not None and jrow[2]) else (str(jrow[3]) if (jrow is not None and jrow[3]) else ""))
         else:
-            # 无当前 attempt_id（例如刚重跑尚未起跑的 queued 任务）：不回落历史尝试日志
             raw_text = ""
 
-        line_sliced = "\n".join(raw_text.splitlines()[-n_lines:]) if raw_text else ""
-        truncated_lines = bool(raw_text and len(raw_text.splitlines()) > n_lines)
-        sliced, truncated_bytes = _truncate_utf8_tail(line_sliced, LOG_MAX_BYTES)
-        truncated = truncated_lines or truncated_bytes
-        if not sliced:
-            notice = f"[labmon] 任务 {jname}（状态：{eff_status}）暂无已采集日志"
-            text_out = notice
-            out_txt = notice + "\n"
+    # 若关联实例在线，优先实时向该 Colab 池实例拉取尾日志（严格限制 64 KiB / 1000 行）
+    source = "sqlite_cache" if raw_text else "offline"
+    online = False
+    offline_notice: str | None = None
+    live_truncated = False
+    if eff_aid and att_host:
+        ep_host = _online_pool_agent_host(att_host, att_inst)
+        if ep_host is not None or live_log_fn is not None:
+            lease_work = str(att_meta.get("work_dir") or f"/tmp/labmon/leases/{eff_aid}/work")
+            if ep_host is not None and not att_meta.get("work_dir") and ep_host.get("data_root"):
+                lease_work = f"{str(ep_host['data_root']).rstrip('/')}/work"
+            log_spec = {
+                "root": lease_work,
+                "jobs": att_jobs or "jobs.txt",
+                "job": jname,
+                "lines": n_lines,
+                "max_bytes": LOG_MAX_BYTES,
+                "attempt_id": eff_aid,
+            }
+            try:
+                if live_log_fn is not None:
+                    lres = live_log_fn(att_host, log_spec, instance_id=att_inst)
+                else:
+                    from . import link as LK
+                    assert ep_host is not None
+                    lres = LK.link_for(ep_host).op("job_log", log_spec, timeout=15.0, need_primary=False)
+                if isinstance(lres, Mapping) and lres.get("ok") is not False:
+                    llines = lres.get("lines")
+                    if isinstance(llines, list):
+                        raw_text = "\n".join(str(x) for x in llines)
+                        live_truncated = bool(lres.get("truncated"))
+                        source = "live"
+                        online = True
+                    elif isinstance(lres.get("text"), str):
+                        raw_text = lres["text"]
+                        live_truncated = bool(lres.get("truncated"))
+                        source = "live"
+                        online = True
+            except Exception:  # noqa: BLE001 — 在线实时拉取失败时优雅回落已留存日志或明确离线提示
+                online = False
+
+    raw_lines = raw_text.splitlines() if raw_text else []
+    truncated_lines = len(raw_lines) > n_lines
+    line_sliced = "\n".join(raw_lines[-n_lines:]) if raw_lines else ""
+    sliced, truncated_bytes = _truncate_utf8_tail(line_sliced, LOG_MAX_BYTES)
+    truncated = bool(live_truncated or truncated_lines or truncated_bytes)
+
+    if not online and eff_aid and att_host:
+        offline_notice = "实例已释放或离线，看板不提供长期日志归档"
+    if not sliced:
+        if eff_aid and att_host and not online:
+            notice = f"[labmon] 任务 {jname}（尝试 {eff_aid}，状态：{eff_status}）所属 Colab 池实例 {att_host} 已释放或离线，且无已留存尾日志（看板不提供长期日志归档）"
+            source = "offline"
         else:
-            text_out = sliced
-            out_txt = sliced + ("\n" if not sliced.endswith("\n") else "")
+            notice = f"[labmon] 任务 {jname}（状态：{eff_status}）暂无已采集日志"
+        text_out = notice
+        out_txt = notice + "\n"
+    else:
+        text_out = sliced
+        out_txt = sliced + ("\n" if not sliced.endswith("\n") else "")
     return {
-        "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
+        "ok": True, "host": pid, "root": qroot, "jobs": nj or att_jobs, "project": project,
         "job": jname, "status": eff_status, "attempt_id": eff_aid,
+        "source": source, "online": online,
+        **({"offline_notice": offline_notice} if offline_notice else {}),
         "text": text_out, "truncated": truncated, "backend": "colab_pool",
         "out": out_txt,
     }
@@ -5414,9 +5794,11 @@ def _job_schedulable_in_conn(
     include_inflight_grabs: bool = True,
     exclude_task_id: str | None = None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    card: Mapping[str, Any] | None = None,
+    check_cu_budget: bool = True,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """复核指定 queued 任务当前是否合法且可立即调度（成员、项目未归档、队列 par 与前置依赖，P1-08/P1-N07）。"""
+    """复核指定 queued 任务当前是否合法且可立即调度（成员、项目未归档、队列 par、硬件兼容、CU 余额预留与前置依赖，P1-08/P1-N07/#1171）。"""
     excl = set(exclude_job_ids)
     if grab is not None:
         excl |= _launching_job_ids(grab)
@@ -5436,6 +5818,14 @@ def _job_schedulable_in_conn(
         return None
     if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
         return None
+    if not _job_matches_card(job, card):
+        return None
+    if check_cu_budget:
+        max_cu = _job_max_cu(job["hints"])
+        if max_cu is not None:
+            ok_cu, _, _ = _reserve_cu_check_in_conn(conn, pid, max_cu, util.now() if now is None else float(now))
+            if not ok_cu:
+                return None
     q_busy = _queue_busy_counts_in_conn(
         conn, pid, grab,
         include_inflight_grabs=include_inflight_grabs,
@@ -5458,9 +5848,11 @@ def _next_queued_job_in_conn(
     include_inflight_grabs: bool = True,
     exclude_task_id: str | None = None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    card: Mapping[str, Any] | None = None,
+    check_cu_budget: bool = True,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """按队列顺序 pos 优先挑选池内下一条可调度 queued 任务（严格遵守 par、在途抢卡与 after=/afterany= 依赖，P1-08/P1-N07）。"""
+    """按队列顺序 pos 优先挑选池内下一条可调度 queued 任务（严格遵守 par、硬件匹配、CU 预留、在途抢卡与 after=/afterany= 依赖，P1-08/P1-N07/#1171）。"""
     excl = set(exclude_job_ids)
     if grab is not None:
         excl |= _launching_job_ids(grab)
@@ -5480,6 +5872,7 @@ def _next_queued_job_in_conn(
         exclude_task_id=exclude_task_id,
     )
     by_q, by_proj = _pool_dep_status_maps_in_conn(conn, pid)
+    eff_now = util.now() if now is None else float(now)
 
     per_queue_best: dict[int, tuple[float, int, dict[str, Any]]] = {}
     queue_earliest_created: dict[int, float] = {}
@@ -5500,6 +5893,14 @@ def _next_queued_job_in_conn(
             continue
         if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
             continue
+        if not _job_matches_card(job, card):
+            continue
+        if check_cu_budget:
+            max_cu = _job_max_cu(job["hints"])
+            if max_cu is not None:
+                ok_cu, _, _ = _reserve_cu_check_in_conn(conn, pid, max_cu, eff_now)
+                if not ok_cu:
+                    continue
         if not _deps_satisfied_for_job(qid, job["project"], job["hints"], by_q, by_proj, board_jobs=board_jobs):
             continue
         per_queue_best[qid] = (queue_earliest_created[qid], qid, job)
@@ -5782,8 +6183,19 @@ def _reserve_warm_card_launch_in_tx(
     except ColabPoolError as exc:
         return {"bound": False, "capacity_full": True, "reason": exc.msg}
 
+    max_cu_v = _job_max_cu(job.get("hints"))
+    cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(conn, pid, max_cu_v, now, exclude_attempt_id=aid)
+    if not cu_ok:
+        return {"bound": False, "budget_blocked": True, "reason": cu_why}
+
     op_id = f"launch-{secrets.token_hex(6)}"
-    res_meta = _json_dumps({"session_name": sname, "reserved_job_id": jid, "launch_op_id": op_id, "reserved": True})
+    res_meta_d: dict[str, Any] = {"session_name": sname, "reserved_job_id": jid, "launch_op_id": op_id, "reserved": True}
+    if max_cu_v is not None:
+        res_meta_d["max_cu"] = max_cu_v
+    if res_cu > 0.0:
+        res_meta_d["reserved_cu"] = res_cu
+    res_meta_d["cu_rate"] = _accel_cu_rate(card.get("accel"))
+    res_meta = _json_dumps(res_meta_d)
     if reuse_lid is not None:
         lid = reuse_lid
         conn.execute(
@@ -5885,6 +6297,7 @@ def _reserve_warm_card_launch_in_tx(
             "line": job["line"],
             "par": int(job.get("par") or 1),
             "accel": str(card.get("accel") or "CPU"),
+            "high_mem": bool(card.get("high_mem")),
             "submitted_by": sub,
             "adopted": bool(card.get("adopted")),
             "data_root": data_root,
@@ -6335,9 +6748,11 @@ def _commit_launching_card_running_in_tx(
 
     # 严格按精确 job_id 校验（绝不按 (project, jobs_name, job_name) 重查防同名删建错绑，P1-N02）
     jrow = conn.execute(
-        "SELECT job_id, submitted_by, status FROM colab_jobs WHERE job_id = ? AND pool_id = ?",
+        "SELECT job_id, submitted_by, status, hints_json FROM colab_jobs WHERE job_id = ? AND pool_id = ?",
         (jid, pid),
     ).fetchone()
+    j_hints = _json_loads_dict(jrow[3]) if jrow is not None else {}
+    max_cu_v = _job_max_cu(j_hints)
     abort_why: str | None = None
     if jrow is None:
         abort_why = f"预留任务 job_id={jid} 已不存在"
@@ -6387,13 +6802,21 @@ def _commit_launching_card_running_in_tx(
     if cur.rowcount != 1:
         return {"launched": False, "aborted": True, "reason": "任务状态已变更", "session_name": sname}
 
+    att_meta_d: dict[str, Any] = {
+        "session_name": sname,
+        "launch_op_id": op_id,
+        "cu_rate": _accel_cu_rate(card.get("accel")),
+    }
+    if max_cu_v is not None:
+        att_meta_d["max_cu"] = max_cu_v
+        att_meta_d["reserved_cu"] = round(max_cu_v, 4)
+    active_meta = _json_dumps(att_meta_d)
     conn.execute(
         "INSERT INTO colab_attempts(attempt_id, job_id, pool_id, project, jobs_name, job_name, "
         "host_id, instance_id, submitted_by, status, start_ts, meta_json) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-        (aid, jid, pid, proj, jobs_name, job_name, hid, iid, sub, now, _json_dumps({"session_name": sname, "launch_op_id": op_id})),
+        (aid, jid, pid, proj, jobs_name, job_name, hid, iid, sub, now, active_meta),
     )
-    active_meta = _json_dumps({"session_name": sname, "launch_op_id": op_id})
     if reuse_lid is not None:
         lid = reuse_lid
         conn.execute(
@@ -6667,7 +7090,423 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
 
     _sync_ephemeral_running_logs(pid, hid, iid, rec, now)
     finished_aids = _reconcile_ephemeral_terminal_jobs(pid, hid, iid, rec, now)
-    return {"ok": True, "committed": committed, "finished_attempts": finished_aids}
+    lease_reconcile = _reconcile_pool_lease_sync(pid, hid, iid, rec, now)
+    return {"ok": True, "committed": committed, "finished_attempts": finished_aids, "pool_lease": lease_reconcile}
+
+
+def _reconcile_pool_lease_sync(
+    pid: str,
+    hid: str,
+    iid: str | None,
+    rec: Mapping[str, Any],
+    now: float,
+) -> dict[str, Any]:
+    """根据 EphemeralAgent 上报的 pool_lease 状态同步热卡复用收敛（显存未归零阻断转释放、reset 收尾回 warm_idle，#1171）。"""
+    pl = rec.get("pool_lease")
+    if not isinstance(pl, Mapping):
+        return {}
+    ws = str(pl.get("warm_state") or "")
+    stage = str(pl.get("stage") or "")
+    reset_err = str(pl.get("reset_error") or "").strip()
+    events: list[dict[str, Any]] = []
+    out: dict[str, Any] = {"warm_state": ws, "stage": stage}
+    need_flush = False
+
+    if ws == "reset_blocked":
+        with DB.colab_write_tx("热卡重置阻断复用转入两阶段释放") as conn:
+            row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if row is not None:
+                owner = str(row[1])
+                pstate = _json_loads_dict(row[9])
+                grab = _norm_colab_grab(pstate.get("grab"))
+                changed = False
+                for sname, card in (grab.get("warm_cards") or {}).items():
+                    if isinstance(card, dict) and str(card.get("host_id") or "") == hid and card.get("state") != "releasing":
+                        _enter_releasing_in_tx(
+                            pid, owner, sname, card, grab, now,
+                            reason=f"热卡重置阻断复用（{reset_err or '显存或同步未收敛'}），自动转入两阶段释放",
+                            events=events,
+                        )
+                        changed = True
+                if changed:
+                    _save_grab_in_tx(conn, pid, pstate, grab, now)
+                    need_flush = True
+                    out["blocked_releasing"] = True
+    elif ws == "warm_idle" and stage == "cleaned":
+        with DB.colab_write_tx("热卡重置完成收敛 stopping 并回到 warm_idle") as conn:
+            stop_rows = conn.execute(
+                "SELECT attempt_id, instance_id FROM colab_attempts WHERE pool_id = ? AND host_id = ? AND status = 'stopping'",
+                (pid, hid),
+            ).fetchall()
+            settled: list[str] = []
+            for aid_r, inst_r in stop_rows:
+                if iid and inst_r and str(inst_r) != iid:
+                    continue
+                fin = _record_attempt_finish_in_tx(conn, str(aid_r), status="killed", rc=143, now=now)
+                if not fin.get("already_finished"):
+                    settled.append(str(aid_r))
+            row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if row is not None:
+                pstate = _json_loads_dict(row[9])
+                grab = _norm_colab_grab(pstate.get("grab"))
+                changed = False
+                for card in (grab.get("warm_cards") or {}).values():
+                    if isinstance(card, dict) and str(card.get("host_id") or "") == hid and card.get("state") in ("busy", "resetting"):
+                        card["state"] = "warm_idle"
+                        card["job_id"] = None
+                        card["attempt_id"] = None
+                        card.pop("launch_op_id", None)
+                        card["idle_since"] = round(now, 3)
+                        changed = True
+                if changed:
+                    _save_grab_in_tx(conn, pid, pstate, grab, now)
+            out["settled_stopping"] = settled
+
+    if events:
+        log_events(events, now)
+    if need_flush:
+        flush_pool_side_effects(pid, t=now)
+    return out
+
+
+def dispatch_pool_lease_start(
+    pool_id: str,
+    host_id: str,
+    job_id: int,
+    *,
+    t: float | None = None,
+    dispatch_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """在已在线的 Colab 池热卡上原地派发下一任务租约（#1171）：
+    - 面向池内任意多位已授权互信成员（无 2 人硬上限），每次启动动态核验提交者仍在池成员中；
+    - 单事务原子校验并发槽位、硬件兼容与 max_cu 并发余额预留，CAS 置 running 并递增代次 gen；
+    - 经 AgentLink 白名单 pool_lease_start 派发至 /tmp/labmon/leases/<attempt_id>/，失败原子回滚。"""
+    LS.need("派发 Colab 池热卡租约")
+    ensure_migrated()
+    pid = canonical_pool_id(pool_id)
+    hid = str(host_id or "").strip()
+    if not hid:
+        raise ColabPoolError(400, "缺少目标热卡 host_id")
+    now = util.now() if t is None else float(t)
+    aid = f"att-{uuid.uuid4().hex[:12]}"
+    lid = f"lease-{uuid.uuid4().hex[:12]}"
+    ep_host = _online_pool_agent_host(hid) if dispatch_fn is None else None
+    if dispatch_fn is None and ep_host is None:
+        raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法原地派发 pool_lease_start")
+
+    lease_gen = 1
+    payload: dict[str, Any] = {}
+    iid: str | None = str(ep_host.get("instance_id") or "") or None if ep_host else None
+    proj = ""
+    jname = ""
+    with PJ._reg_locked():
+        _expire_stale_leases_committed(pid, now)
+        with DB.colab_write_tx("原子签发 Colab 热卡复用租约") as conn:
+            prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if prow is None:
+                raise ColabPoolError(404, f"找不到 Colab 池 {pid}")
+            pstate = _json_loads_dict(prow[9])
+            grab = _norm_colab_grab(pstate.get("grab"))
+            card = next(
+                (c for c in (grab.get("warm_cards") or {}).values() if isinstance(c, dict) and str(c.get("host_id") or "") == hid),
+                None,
+            )
+            if card is not None and card.get("state") in ("releasing", "reset_blocked"):
+                raise ColabPoolError(409, f"热卡 {hid} 当前处于 {card.get('state')}，禁止派发新租约")
+
+            jrow = conn.execute(
+                "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
+                "j.created_at, j.pos, j.est_min, j.hints_json, q.par, j.status "
+                "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
+                "WHERE j.job_id = ? AND j.pool_id = ?",
+                (int(job_id), pid),
+            ).fetchone()
+            if jrow is None:
+                raise ColabPoolError(404, f"Colab 池 {pid} 中找不到任务 job_id={job_id}")
+            if str(jrow[13]) != "queued":
+                raise ColabPoolError(409, f"任务 {jrow[4]} 当前状态为 {jrow[13]}，无法热卡复用启动")
+            job = _row_to_sched_job(jrow[:13], pid)
+            proj = job["project"]
+            jname = job["job_name"]
+            sub = str(job["submitted_by"] or colab_pool_owner(pid) or "")
+            _require_project_active(proj)
+            # 动态校验当前任务提交者仍在池授权成员中（解除至多 2 人上限，支持任意多位互信成员）
+            _require_member_in_tx(conn, pid, sub)
+            if card is not None and not _job_matches_card(job, card):
+                raise ColabPoolError(409, f"热卡 {hid} 硬件规格与任务 {jname} 的 gpu=/high_mem= 提示不兼容")
+
+            max_cu_v = _job_max_cu(job["hints"])
+            cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(conn, pid, max_cu_v, now, exclude_attempt_id=aid)
+            if not cu_ok:
+                raise ColabPoolError(409, cu_why)
+            _max_c, reuse_lid = _check_pool_capacity_in_tx(conn, pid, hid, now, allow_upgrade_idle_host=True, grab=grab)
+
+            cur = conn.execute(
+                "UPDATE colab_jobs SET status = 'running', requeue_on_stop = 0, current_attempt_id = ?, "
+                "last_host = ?, rc = NULL, start_ts = ?, end_ts = NULL, "
+                "log_tail = NULL, last_line = NULL, log_mtime = NULL, artifact_dir = NULL, updated_at = ? "
+                "WHERE job_id = ? AND status = 'queued'",
+                (aid, hid, now, now, int(job_id)),
+            )
+            if cur.rowcount != 1:
+                raise ColabPoolError(409, f"任务 {jname} 状态并发变更，无法启动")
+
+            accel = str((card.get("accel") if card else None) or (ep_host.get("accel") if ep_host else None) or "CPU")
+            hm = bool(card.get("high_mem")) if card is not None else False
+            cu_r = _accel_cu_rate(accel, fallback=(ep_host.get("cu_rate") if ep_host else None))
+            if card is not None:
+                lease_gen = int(card.get("lease_gen") or 0) + 1
+                card["lease_gen"] = lease_gen
+                card["state"] = "busy"
+                card["job_id"] = int(job_id)
+                card["attempt_id"] = aid
+                card["project"] = proj
+                card["jobs_name"] = job["jobs_name"]
+                card["job_name"] = jname
+                card["idle_since"] = None
+                iid = iid or (str(card.get("instance_id") or "") or None)
+                _save_grab_in_tx(conn, pid, pstate, grab, now)
+            work_dir = f"/tmp/labmon/leases/{aid}/work"
+            att_meta: dict[str, Any] = {
+                "cu_rate": cu_r,
+                "lease_gen": lease_gen,
+                "work_dir": work_dir,
+                "warm_reuse": True,
+            }
+            if max_cu_v is not None:
+                att_meta["max_cu"] = max_cu_v
+            if res_cu > 0.0:
+                att_meta["reserved_cu"] = res_cu
+            meta_s = _json_dumps(att_meta)
+            conn.execute(
+                "INSERT INTO colab_attempts(attempt_id, job_id, pool_id, project, jobs_name, job_name, "
+                "host_id, instance_id, submitted_by, status, start_ts, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                (aid, int(job_id), pid, proj, job["jobs_name"], jname, hid, iid, sub, now, meta_s),
+            )
+            if reuse_lid is not None:
+                lid = reuse_lid
+                conn.execute(
+                    "UPDATE colab_leases SET project = ?, job_id = ?, attempt_id = ?, instance_id = COALESCE(?, instance_id), "
+                    "holder = ?, heartbeat_at = ?, meta_json = ? WHERE lease_id = ? AND state = 'active'",
+                    (proj, int(job_id), aid, iid, sub, now, meta_s, lid),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO colab_leases(lease_id, pool_id, project, job_id, attempt_id, host_id, "
+                    "instance_id, holder, state, acquired_at, heartbeat_at, meta_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                    (lid, pid, proj, int(job_id), aid, hid, iid, sub, now, now, meta_s),
+                )
+            DB.colab_bump_gen(conn)
+            tm_min = job["hints"].get("timeout_min")
+            payload = {
+                "pool_id": pid,
+                "lease_id": lid,
+                "attempt_id": aid,
+                "gen": lease_gen,
+                "project": proj,
+                "jobs_name": job["jobs_name"],
+                "job_name": jname,
+                "line": job["line"],
+                "cmd": job["cmd"],
+                "high_mem": hm,
+                "allowed_projects": [proj],
+                "is_cpu_only": int(job["hints"].get("ngpu", 1) or 0) == 0,
+                **({"task_deadline_s": float(tm_min) * 60.0 + 30.0} if isinstance(tm_min, (int, float)) and tm_min > 0 else {}),
+            }
+
+    # 事务外派发 pool_lease_start；若远端拒收/失败则原子回滚任务为 queued 并释放租约
+    try:
+        if dispatch_fn is not None:
+            ack = dispatch_fn(hid, "pool_lease_start", payload)
+        else:
+            from . import link as LK
+            assert ep_host is not None
+            ack = LK.link_for(ep_host).op("pool_lease_start", payload)
+    except Exception as exc:  # noqa: BLE001
+        ack = {"ok": False, "error": str(exc)}
+
+    if not isinstance(ack, Mapping) or not ack.get("ok"):
+        err_msg = str((ack.get("error") if isinstance(ack, Mapping) else None) or "pool_lease_start 派发失败")
+        with DB.colab_write_tx("回滚失败的 Colab 热卡租约启动") as conn:
+            conn.execute("UPDATE colab_attempts SET status = 'killed', rc = -1, end_ts = ? WHERE attempt_id = ? AND status = 'running'", (now, aid))
+            conn.execute("UPDATE colab_leases SET state = 'released', released_at = ? WHERE lease_id = ? AND state = 'active'", (now, lid))
+            conn.execute(
+                "UPDATE colab_jobs SET status = 'queued', current_attempt_id = NULL, last_host = NULL, start_ts = NULL, updated_at = ? "
+                "WHERE job_id = ? AND current_attempt_id = ? AND status = 'running'",
+                (now, int(job_id), aid),
+            )
+            prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if prow is not None:
+                pstate = _json_loads_dict(prow[9])
+                grab = _norm_colab_grab(pstate.get("grab"))
+                for c in (grab.get("warm_cards") or {}).values():
+                    if isinstance(c, dict) and str(c.get("host_id") or "") == hid and str(c.get("attempt_id") or "") == aid:
+                        c["state"] = "warm_idle"
+                        c["job_id"] = None
+                        c["attempt_id"] = None
+                        c["idle_since"] = round(now, 3)
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        break
+            DB.colab_bump_gen(conn)
+        raise ColabPoolError(409, f"热卡 {hid} 派发租约失败并已回滚：{err_msg}")
+
+    from . import ephemeral as EP
+    EP.sync_pool_attempt_binding(hid, iid, job_id=int(job_id), attempt_id=aid, materialized_job=jname, project=proj)
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "host_id": hid,
+        "lease_id": lid,
+        "attempt_id": aid,
+        "job_id": int(job_id),
+        "project": proj,
+        "job_name": jname,
+        "gen": lease_gen,
+        "ack": dict(ack),
+    }
+
+
+def dispatch_pool_lease_reset(
+    pool_id: str,
+    host_id: str,
+    *,
+    lease_id: str = "",
+    attempt_id: str = "",
+    release: bool = False,
+    reason: str = "",
+    who: str = "system",
+    t: float | None = None,
+    dispatch_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """向在线 Colab 池热卡派发 pool_lease_reset（停进程组、显存归零核查、清理租约目录、转 warm_idle 或释放，#1171）。"""
+    LS.need("重置 Colab 池热卡")
+    pid = canonical_pool_id(pool_id)
+    hid = str(host_id or "").strip()
+    if not hid:
+        raise ColabPoolError(400, "缺少目标热卡 host_id")
+    payload = {
+        "pool_id": pid,
+        "lease_id": str(lease_id or ""),
+        "attempt_id": str(attempt_id or ""),
+        "release": bool(release),
+        "reason": str(reason or ""),
+        "who": str(who or "system"),
+    }
+    if dispatch_fn is not None:
+        return dict(dispatch_fn(hid, "pool_lease_reset", payload))
+    ep_host = _online_pool_agent_host(hid)
+    if ep_host is None:
+        raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法派发 pool_lease_reset")
+    from . import link as LK
+    return dict(LK.link_for(ep_host).op("pool_lease_reset", payload))
+
+
+def check_cu_budgets(
+    pool_id: str | None = None,
+    *,
+    t: float | None = None,
+    dispatch_fn: Callable[..., dict[str, Any]] | None = None,
+    stop_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Colab 池运行期 max_cu 预算保护看门狗（#1171）：
+    按实时估算账本提前触发止损停单（默认保卡停单），并在收尾做最终对账（预算保护口径，非绝对零超支）。"""
+    if not LS.primary():
+        return {"ok": True, "skipped": "standby", "stopped": []}
+    ensure_migrated()
+    now = util.now() if t is None else float(t)
+    triggered: list[dict[str, Any]] = []
+
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return {"ok": True, "stopped": []}
+        if pool_id:
+            pids = [canonical_pool_id(pool_id)]
+        else:
+            pids = [str(r[0]) for r in conn.execute("SELECT pool_id FROM colab_pools").fetchall()]
+        candidates: list[dict[str, Any]] = []
+        for pid in pids:
+            rows = conn.execute(
+                "SELECT a.attempt_id, a.job_id, a.project, a.jobs_name, a.job_name, a.host_id, a.instance_id, "
+                "a.submitted_by, a.start_ts, a.meta_json, j.hints_json "
+                "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
+                "WHERE a.pool_id = ? AND a.status = 'running'",
+                (pid,),
+            ).fetchall()
+            for aid, jid, proj, qj, jname, hid, iid, sub, st0, am_s, jh_s in rows:
+                am = _json_loads_dict(am_s)
+                jh = _json_loads_dict(jh_s)
+                max_cu = am.get("max_cu")
+                if not (isinstance(max_cu, (int, float)) and not isinstance(max_cu, bool) and float(max_cu) > 0):
+                    max_cu = _job_max_cu(jh)
+                if not max_cu:
+                    continue
+                max_cu_f = float(max_cu)
+                cu_r = _accel_cu_rate(am.get("accel"), fallback=am.get("cu_rate") or am.get("rate_delta"))
+                led_r = conn.execute(
+                    "SELECT COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id = ?",
+                    (str(aid),),
+                ).fetchone()
+                led_cu = float(led_r[0] or 0.0) if led_r else 0.0
+                elapsed_h = max(0.0, (now - float(st0 or now)) / 3600.0)
+                est_cu = max(led_cu, elapsed_h * cu_r)
+                margin = min(max_cu_f * 0.05, cu_r * (60.0 / 3600.0))
+                if est_cu >= max(0.0, max_cu_f - margin):
+                    candidates.append({
+                        "pool_id": pid,
+                        "attempt_id": str(aid),
+                        "job_id": jid,
+                        "project": str(proj or ""),
+                        "jobs_name": str(qj or ""),
+                        "job_name": str(jname or ""),
+                        "host_id": str(hid or ""),
+                        "instance_id": str(iid or "") or None,
+                        "submitted_by": str(sub or colab_pool_owner(pid) or ""),
+                        "max_cu": max_cu_f,
+                        "est_cu": round(est_cu, 4),
+                        "cu_rate": cu_r,
+                    })
+
+    for cand in candidates:
+        aid = cand["attempt_id"]
+        pid = cand["pool_id"]
+        with DB.colab_write_tx("标记 Colab 任务触发 max_cu 预算止损") as conn:
+            ar = conn.execute("SELECT meta_json, status FROM colab_attempts WHERE attempt_id = ?", (aid,)).fetchone()
+            if ar is None or str(ar[1]) != "running":
+                continue
+            am = _json_loads_dict(ar[0])
+            am["budget_stopped"] = True
+            am["budget_est_cu"] = cand["est_cu"]
+            am["max_cu"] = cand["max_cu"]
+            am["budget_stopped_at"] = round(now, 3)
+            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am), aid))
+            DB.colab_bump_gen(conn)
+        log_events([{
+            "kind": "budget",
+            "host": pid,
+            "project": cand["project"],
+            "job": cand["job_name"],
+            "actor": "budget_watchdog",
+            "msg": f"Colab 池 {pid} 任务 {cand['job_name']} 估算消耗 {cand['est_cu']:.2f} CU 接近上限 max_cu={cand['max_cu']:.2f}，触发预算保护提前止损（保卡停单）",
+        }], now)
+        try:
+            kres = queue_kill(
+                cand["submitted_by"],
+                cand["project"],
+                pid,
+                cand["job_name"],
+                jobs=cand["jobs_name"] or None,
+                requeue=False,
+                release=False,
+                stop_fn=stop_fn,
+                dispatch_fn=dispatch_fn,
+                t=now,
+            )
+            triggered.append({**cand, "kill_ok": True, "stage": kres.get("stage"), "status": kres.get("status")})
+        except ColabPoolError as exc:
+            triggered.append({**cand, "kill_ok": False, "error": exc.msg})
+    return {"ok": True, "stopped": triggered}
 
 
 def _select_next_colab_tier(
@@ -7138,12 +7977,12 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 elif tok_missing and past_launch_grace and st == "busy":
                     reason = "检测到实例 Agent 令牌已失效（401 失联空卡），自动停卡止损"
 
-        # 3) 检测 warm_idle 空闲超时释放（无待跑可调度任务且空闲超过 idle_release_s）
+        # 3) 检测 warm_idle 空闲超时释放（无匹配此卡的待跑可调度任务且空闲超过 idle_release_s）
         if reason is None and st == "warm_idle":
             idle_since = card.get("idle_since")
             if isinstance(idle_since, (int, float)) and idle_release_s >= 0 and (now - float(idle_since)) >= float(idle_release_s):
-                if _next_queued_job_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now) is None:
-                    reason = f"热卡 {sname} 空闲满 {idle_release_s} 秒且无待跑任务，自动释放止损"
+                if _next_queued_job_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, card=card, now=now) is None:
+                    reason = f"热卡 {sname} 空闲满 {idle_release_s} 秒且无兼容待跑任务，自动释放止损"
 
         if reason is not None:
             _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason=reason, events=events)
@@ -7671,7 +8510,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             # card 预约成功后立即进入 launching（自动计入 _launching_queue_counts），绝不叠加 extra_queue_busy 双算（P1-N07）
             qjob = _next_queued_job_in_conn(
                 conn, pid, grab=grab, exclude_job_ids=bound_jids,
-                include_inflight_grabs=False, board_jobs=board_jobs, now=now,
+                include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now,
             )
             if qjob is None:
                 break
@@ -7947,6 +8786,9 @@ def colab_grab_tick(
         flush_pool_side_effects(pid, t=now)
         if events:
             log_events(events, now)
+        budget_res = check_cu_budgets(pid, t=now)
+        if budget_res.get("stopped"):
+            pool_res["budget_stopped"] = budget_res["stopped"]
         results[pid] = pool_res
     return {"ok": True, "pools": results}
 

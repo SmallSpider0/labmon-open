@@ -1136,6 +1136,9 @@ class ColabHostDaemon:
             "LABMON_URL": board_url,
             "LABMON_MANAGED_RELEASE": "1",
         }
+        if payload.get("pool_id"):
+            env["LABMON_COLAB_POOL"] = str(payload["pool_id"])
+            env["LABMON_HIGH_MEM"] = "1" if payload.get("high_mem") else "0"
         if payload.get("attempt_id"):
             env["LABMON_ATTEMPT_ID"] = str(payload["attempt_id"])
 
@@ -1150,6 +1153,12 @@ class ColabHostDaemon:
             "--par", str(max(1, par)),
             "--keep-vm",
         ]
+        if payload.get("pool_id"):
+            argv_remote.extend(["--colab-pool", str(payload["pool_id"])])
+        if payload.get("high_mem"):
+            argv_remote.append("--high-mem")
+        if payload.get("idle_release_s") is not None:
+            argv_remote.extend(["--idle-release-s", str(payload["idle_release_s"])])
         if iid:
             argv_remote.extend(["--instance-id", iid])
         if payload.get("accel"):

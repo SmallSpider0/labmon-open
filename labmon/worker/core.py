@@ -462,9 +462,38 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return False
         return _OS.is_pgrp_alive(pid, job=self._win_jobs.get(pid), procs=self.procs, is_slot=is_slot, skip_pgids=ka_pgs)
 
-    def poll_kills(self, now=None):
-        """异步非阻塞推进正在终止/清理的任务：整棵进程树已退出则通知主循环立即收尾；超过 KILL_GRACE_S 仍存活则升级 SIGKILL。"""
+    def _job_mono_elapsed(self, j, mono_now=None):
+        """计算任务已运行单调时长（秒）：基于 time.monotonic() 防墙钟跳变，叠加重启前已落盘的 mono_base。"""
+        base = float(j.get("mono_base") or 0.0)
+        m0 = j.get("mono_t0")
+        if isinstance(m0, (int, float)) and not isinstance(m0, bool):
+            mn = _C.time.monotonic() if mono_now is None else float(mono_now)
+            return base + max(0.0, mn - float(m0))
+        return max(base, _C.time.time() - float(j.get("t0") or _C.time.time()))
+
+    def check_timeouts(self, now=None, mono_now=None):
+        """全主机通用 timeout_min= 硬超时看门狗（#1171）：超时触发进程组优雅停机（SIGTERM → SIGKILL）并标记超时原因。"""
         now = _C.time.time() if now is None else now
+        mn = _C.time.monotonic() if mono_now is None else float(mono_now)
+        for j in list(self.running.values()):
+            if j.get("killing"):
+                continue
+            tm = j.get("timeout_min")
+            if not isinstance(tm, (int, float)) or isinstance(tm, bool) or tm <= 0:
+                continue
+            elapsed = self._job_mono_elapsed(j, mono_now=mn)
+            if elapsed >= float(tm) * 60.0:
+                j["timeout_hit"] = {"limit_min": float(tm), "elapsed_s": round(elapsed, 1)}
+                if self.begin_kill(j, False, "timeout", now, kind="timeout"):
+                    msg = "硬超时终止 %s（已运行 %.1f 分钟，超过 timeout_min=%g，已发 SIGTERM）" % (j["name"], elapsed / 60.0, tm)
+                    if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
+                        self.qlog(j["q"], msg)
+                    self.event("timeout", msg, name=j["name"], project=j.get("project"), timeout_min=float(tm))
+
+    def poll_kills(self, now=None, mono_now=None):
+        """异步非阻塞推进正在终止/清理的任务：先巡检硬超时，整棵进程树已退出则通知主循环立即收尾；超过 KILL_GRACE_S 仍存活则升级 SIGKILL。"""
+        now = _C.time.time() if now is None else now
+        self.check_timeouts(now, mono_now=mono_now)
         wake = False
         for j in list(self.running.values()):
             ki = j.get("killing")
@@ -476,7 +505,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 wake = True
                 continue
             kind = ki.get("kind") or "kill"
-            label = {"kill": "人工终止", "stop": "暂停停下", "void": "作废停下", "orphan": "清理残留子进程"}.get(kind, "人工终止")
+            label = {"kill": "人工终止", "stop": "暂停停下", "void": "作废停下", "orphan": "清理残留子进程", "timeout": "硬超时终止"}.get(kind, "人工终止")
             if ki.get("t_kill") is None and now - float(ki.get("t_term") or 0.0) >= _C.KILL_GRACE_S:
                 if lead_up:
                     ps0 = ki.get("pstart")
@@ -496,7 +525,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         self.event("kill", "人工终止 %s（操作人 %s）：SIGTERM 宽限 %ds 后仍未退出，已发 SIGKILL" % (j["name"], actor, int(_C.KILL_GRACE_S)),
                                    name=j["name"], project=j.get("project"), by=actor, requeue=bool(ki.get("requeue")))
                     else:
-                        ev_kind = "stop" if kind == "stop" else "void" if kind == "void" else "worker"
+                        ev_kind = "timeout" if kind == "timeout" else "stop" if kind == "stop" else "void" if kind == "void" else "worker"
                         self.event(ev_kind, "%s %s：SIGTERM 宽限 %ds 后仍有残留进程，已发 SIGKILL 强杀" % (label, j["name"], int(_C.KILL_GRACE_S)),
                                    name=j["name"], project=j.get("project"))
                 except (OSError, ValueError) as e:
@@ -754,11 +783,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             job = dict(job, attempt=att) if att else job
             sd, cd = _Q.scratch_dir(q["project"], job["name"]), _Q.cache_dir(q["project"])
             env = dict(os.environ, PYTHONUNBUFFERED="1", QUEUE_ROOT=q["root"], LABMON_SCRATCH=sd, LABMON_CACHE=cd)
+            hw = _M.hw_env_info(gpus if job["ngpu"] > 0 else (), self.info, mem_quota_gb=getattr(self, "mem_quota_gb", None))
             _P.apply_task_env(
                 env,
                 q["root"],
                 self.shared_root(),
                 case_insensitive=_OS.is_windows(),
+                gpu_type=hw["gpu_type"],
+                vram_gib=hw["vram_gib"],
+                ram_gib=hw["ram_gib"],
             )
             env.pop("PYTHONPATH", None)
             _M.accel_env(env, gpus if job["ngpu"] > 0 else ())
@@ -865,7 +898,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.qlog(q, "提示 %s：%s" % (job["name"], shm_warn))
             self.event("worker", "%s：%s" % (job["name"], shm_warn), name=job["name"], project=q["project"])
         k = _Q.run_key(q, job["name"])
-        self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, q=q, gpus=[c["uuid"] for c in gpus], use={},
+        self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, mono_t0=_C.time.monotonic(), mono_base=0.0,
+                                      q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], pstart=_C.pstart(pr.pid),
                                       oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
                                       tmp_scripts=list(tmp_scripts), **({"master_port": mport} if mport else {}))
@@ -918,16 +952,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         nice_inc = _S.cpu_only_nice(r["ngpu"], self.info.get("gpus") or (), _C.is_hold(r["name"]))
         ng_run = len(gpus) if r.get("ngpu", 1) > 0 else 0
         mport = self._alloc_master_port(ng_run)
+        hw = _M.hw_env_info(gpus if ng_run > 0 else (), self.info, mem_quota_gb=getattr(self, "mem_quota_gb", None))
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
             _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in gpus], "accel": _M.accel_kind(gpus), "t": _C.time.time(), "cpus": self.cpus_for(r),
-                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(),
+                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "hw": hw,
                                             **({"master_port": mport} if mport else {}),
                                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
                                             **({"nice": nice_inc} if nice_inc else {})}))
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
-        self.running[r["key"]] = dict(r, t0=_C.time.time(), gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
+        self.running[r["key"]] = dict(r, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
                                       **({"master_port": mport} if mport else {}))
         self._init_cspan(self.running[r["key"]])
         shm_warn = _P.shm_small_warn((self.info or {}).get("rootfs"), ngpu=ng_run)
@@ -1034,12 +1069,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return _C.alive(j["pid"], ("labmon-job:" + j["name"],))
 
     def _finish_slot(self, j, name, ki, mins):
-        requeue = bool(ki.get("requeue")) if ki else bool(j.get("stopping"))     # 人工终止默认不重排；作废/暂停停下的单元由申请方重新申请
+        is_to = bool(j.get("timeout_hit") or ((j.get("killing") or {}).get("kind") == "timeout"))
+        requeue = False if is_to else (bool(ki.get("requeue")) if ki else bool(j.get("stopping")))
         for ext in (".req", ".ok", ".why"):
             f = os.path.join(_C.SLOTS, j["id"] + ext)
             if os.path.exists(f):
                 os.remove(f)
-        if ki:
+        if is_to:
+            lim = (j.get("timeout_hit") or {}).get("limit_min") or j.get("timeout_min") or 0
+            self.event("timeout", "硬超时终止单元 %s（超过 timeout_min=%g，%.0f 分钟）" % (name, lim, mins),
+                       name=name, project=j["project"], timeout_min=lim)
+        elif ki:
             self.event("kill", "人工终止单元 %s（操作人 %s，%s，%.0f 分钟）" % (name, ki.get("by") or "user", "重新排队" if requeue else "已结束", mins),
                        name=name, project=j["project"], by=ki.get("by"), requeue=requeue)
         else:
@@ -1075,6 +1115,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)
         ki_raw = j.get("killing")
         ki = ki_raw if (ki_raw and (ki_raw.get("kind") or "kill") == "kill") else None
+        ki_timeout = ki_raw if (ki_raw and ki_raw.get("kind") == "timeout") else None
+        is_timeout = bool(ki_timeout or j.get("timeout_hit"))
         if j.get("kind") == "slot":
             requeue = self._finish_slot(j, name, ki, mins)
         else:
@@ -1100,8 +1142,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 notes.append((qmsg if state_ok else None, kind, emsg, dict(kw, name=name, project=j["project"])))
             if shared and state_ok and not _Q.holds(q, name, j["pid"], self.host, att):
                 j["fenced"] = True                # 这一格已被显式重试隔离（queue retry --force）：结果作废，不写标记、不动 current
-            oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") and not ki else None   # 停下的、作废的、人工终止的不认 OOM
-            sq = self.squeezed_by(j, oom) if not ki else None
+            oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") and not ki and not is_timeout else None   # 停下的、作废的、人工/超时终止的不认 OOM
+            sq = self.squeezed_by(j, oom) if not ki and not is_timeout else None
             if sq:
                 self.squeezed[name] = self.squeezed.get(name, 0) + 1
             gs = j.get("gang_stop")
@@ -1123,6 +1165,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     put(".failed", "人工终止（操作人 %s）\n" % actor)
                     say("人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"),
                         "kill", "人工终止 %s（操作人 %s，已记 .failed，不自动重拉）" % (name, actor), by=actor, requeue=False)
+            elif is_timeout:                      # 硬超时终止（#1171）：写 .failed 标明超时原因，不自动重拉防死循环
+                failed = True
+                lim = (j.get("timeout_hit") or {}).get("limit_min") or j.get("timeout_min") or 0
+                put(".failed", "硬超时终止（超过 timeout_min=%g）\n" % lim)
+                say("硬超时终止 %s（超过 timeout_min=%g，退出码 %s，已记 .failed，不自动重拉）" % (name, lim, rc or "未知"),
+                    "timeout", "硬超时终止 %s（超过 timeout_min=%g，已记 .failed，不自动重拉）" % (name, lim), timeout_min=lim)
             elif j.get("void") and not j.get("gang"):   # 独占被打扰作废的：重新排队（事件在作废时已记）；成组的记失败（下面）
                 requeue = True
                 say("作废 %s（%s），重新排队" % (name, j["void"]))
@@ -1184,7 +1232,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.after_commit(j, gk, done_ok and committed, mins, notes)
         # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废、人工终止）记 null：各处只认 "0" 为跑成功（#180、#340）；被对方挤掉或人工终止的不算 OOM
         # 被隔离的（fenced）照记用量（真用了卡），rc 记 null、requeued 记真（usage_rec）；仅人工终止 ki（不含 orphan 孤儿清理）置 rc=None（#889）
-        rec_rc = None if (ki and not requeue) or (failed and rc == "0") or j.get("fenced") else rc
+        rec_rc = None if (ki and not requeue) or is_timeout or (failed and rc == "0") or j.get("fenced") else rc
         rec = self.usage_rec(j, rec_rc, None if sq else oom, requeue)
         if pending:                               # 结果还没提交：结果消息、成组结果、完成事件、主副本与用量行都等 drain_unsettled 提交后按结果做
             self.unsettled[pending] = {"j": j, "marks": marks, "notes": notes, "gang": gk, "done": done_ok, "mins": mins, "rec": rec}
@@ -1301,6 +1349,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                # 共享清单被显式重试隔离、结果作废的一格（fenced，#581）也记 requeued：这一行已交给新的 attempt，依赖（dep_state）、估时与看板
                # 都按停下重排的看，不拿它盖掉新 attempt 的结果
                "requeued": bool(requeue or j.get("fenced")),
+               **({"fail_reason": "timeout", "timeout_min": (j.get("timeout_hit") or {}).get("limit_min") or j.get("timeout_min")}
+                  if (j.get("timeout_hit") or ((j.get("killing") or {}).get("kind") == "timeout")) else {}),
                **({"attempt": j["attempt"]} if j.get("attempt") else {}),   # 共享清单的第几次认领（#581）：代收补记时据此认那台记没记过
                **({"fenced": True} if j.get("fenced") else {})}
 
@@ -1310,6 +1360,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         try:
             with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
+            self._prev_status_t = float(old["t"]) if isinstance(old.get("t"), (int, float)) else None
             self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in old.get("running", [])}
             self._lease_dl = next((float(o["at"]) for o in old.get("overrides") or []
                                    if o.get("kind") == "deadline" and o.get("target") == "lease" and o.get("at")), None)
@@ -1396,7 +1447,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gang_known = {((p, gn), (p, n)): (h, t) for p, gn, n, h, t in (k for k in g.get("known") or [] if isinstance(k, list) and len(k) == 5)
                            if _C.time.time() - (t or 0) <= _C.GANG_LATE_S}
 
-    def adopt(self, q, cur, state_gone=False):
+    def adopt(self, q, cur, state_gone=False, *, now=None, mono_now=None):
         """接管上一个 worker 留下的一个任务（current 的一行 cur，read_current；并行清单逐行调，#147；别的主机放行的不接管，requests 先过 run_elsewhere）：
         还在跑的继续盯；跑完了的按 .rc 记账；进程没了又没有 .rc 的（服务器重启）重跑。
         state_gone 为真或状态目录已不存在时，不写 lock、不重建已删状态目录，收尾时安全跳过状态目录写盘（#310）。"""
@@ -1413,7 +1464,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if not cmd:                               # 清单与 old["cmd"] 都缺失时从上一份状态兜底资源提示，避免记账与绑核恢复丢字段
             if isinstance(old.get("gpus"), list):
                 jh["ngpu"] = len(old["gpus"])
-            for fk in ("vram", "cpus", "est_min", "tag", "io", "gang", "gn"):
+            for fk in ("vram", "cpus", "est_min", "timeout_min", "tag", "io", "gang", "gn"):
                 if old.get(fk) is not None and not jh.get(fk):
                     jh[fk] = old[fk]
         gpus = old.get("gpus")
@@ -1426,10 +1477,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         use = dict(old.get("use") or {})
         use.pop("sus_on", None)               # 接管时保留已确认的 sus_s，重建挂起观测基线，不把停机未观测时段计为挂起（#149）
         gone = bool(state_gone or not os.path.isdir(q["state"]))
-        job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, q=q, project=q["project"], stop=q["stop"],
+        now_ad = _C.time.time() if now is None else float(now)
+        prev_me = old.get("mono_elapsed")
+        if isinstance(prev_me, (int, float)) and not isinstance(prev_me, bool) and prev_me >= 0:
+            prev_st = getattr(self, "_prev_status_t", None)
+            mono_base = float(prev_me) + (max(0.0, now_ad - float(prev_st)) if isinstance(prev_st, (int, float)) else 0.0)
+        else:
+            mono_base = max(0.0, now_ad - float(t0))
+        job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, mono_t0=_C.time.monotonic() if mono_now is None else float(mono_now), mono_base=mono_base,
+                   q=q, project=q["project"], stop=q["stop"],
                    gpus=gpus, use=use, oom0=old.get("oom0"), fc0=old.get("fc0"), owner_gpu=old.get("owner_gpu"), io_sus=old.get("io_sus"),
                    cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"),
                    killing=old.get("killing"),
+                   **({"timeout_hit": old["timeout_hit"]} if isinstance(old.get("timeout_hit"), dict) else {}),
                    pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
                    **({"master_port": old["master_port"]} if old.get("master_port") else {}))
         if att:
@@ -2912,6 +2972,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"),
                              # 受控人工终止进行中状态（#340，仅含 epoch 秒，接管时找回）
                              killing=j.get("killing"),
+                             **({"timeout_min": j["timeout_min"], "mono_elapsed": round(self._job_mono_elapsed(j), 3)} if j.get("timeout_min") else {}),
+                             **({"timeout_hit": j["timeout_hit"]} if isinstance(j.get("timeout_hit"), dict) else {}),
                              **({"pstart": j["pstart"]} if j.get("pstart") is not None else {}),
                              **({"master_port": j["master_port"]} if j.get("master_port") else {}),
                              attempt=j.get("attempt"),   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）

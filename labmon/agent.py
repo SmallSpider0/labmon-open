@@ -85,6 +85,12 @@ ALLOWED_OPS = frozenset({
     "sync_put",
 })
 
+# 仅对 colab_pool 能力档案开放的池热卡租约专用白名单 op（绝不并入常驻机 ALLOWED_OPS，#1171）
+COLAB_POOL_OPS = frozenset({
+    "pool_lease_start",
+    "pool_lease_reset",
+})
+
 ALLOWED_WORKER_SUBS = frozenset({"ls", "status", "add", "rm", "limit", "fit", "clean"})
 
 
@@ -1558,10 +1564,13 @@ def dispatch(hid: str, op: str, payload: dict | None = None, *, timeout: float =
     """向在线 Agent 派发一条白名单结构化控制指令并同步等待回执。"""
     if need_primary:
         LS.need(f"Agent 控制指令 {op}")
-    if op not in ALLOWED_OPS:
+    if op not in ALLOWED_OPS and op not in COLAB_POOL_OPS:
         raise ValueError(f"禁止派发未在白名单内的 Agent 动作：{op!r}")
-    if _active_agent_host(hid) is None:
+    host_cfg = _active_agent_host(hid)
+    if host_cfg is None:
         return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"主机 {hid} 未启用 Agent 通道或已归还"}
+    if op in COLAB_POOL_OPS and CP.host_caps(host_cfg).tenancy != "colab_pool":
+        raise ValueError(f"禁止向非 Colab 池主机 {hid} 派发池租约动作：{op!r}")
     if not is_online(hid):
         return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"Agent 主机 {hid} 当前离线，请确认目标机上的 labmon_agent 正在运行"}
     cid = secrets.token_hex(12)

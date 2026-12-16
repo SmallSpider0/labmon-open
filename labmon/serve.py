@@ -3942,11 +3942,12 @@ class Handler(BaseHTTPRequestHandler):
         res = QCTL.kill_job(
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "job").strip(),
             requeue=bool(body.get("requeue")),
+            release=bool(body.get("release")),
             root=_str_field(body, "root").strip() or None,
             snap=snapshot(),
         )
         self.board.overview.wake.set()
-        log(f"队列 API（{who.name}）：kill {proj} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
+        log(f"队列 API（{who.name}）：kill {proj} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))} release={bool(res.get('release'))}")
         return self._json(200, res)
 
     def _api_queue_retry(self, act: str, body: dict, who: U.Ident) -> None:
