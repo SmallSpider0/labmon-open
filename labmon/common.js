@@ -3218,3 +3218,170 @@ function filterMenuFocusOpen(key) {
   const cur = /** @type {HTMLElement | null} */ (panel.querySelector?.(".fm-opt.on:not([hidden])") || panel.querySelector?.(".fm-opt:not([hidden])"));
   cur?.focus?.();
 }
+
+/* ---------- 全站统一任务实时尾日志（#1173，Colab 池、算力池、主机与项目页共用唯一实现） ---------- */
+/**
+ * 归一化尾日志查询参数。
+ * @param {Record<string, any> | null | undefined} q
+ */
+function logTailNorm(q) {
+  const o = q && typeof q === "object" ? q : {};
+  return {
+    project: String(o.project || "").trim(),
+    host: String(o.host || "").trim(),
+    jobs: String(o.jobs || o.queue || "").trim(),
+    job: String(o.job || o.name || "").trim(),
+    attempt_id: String(o.attempt_id || "").trim(),
+    root: String(o.root || "").trim(),
+    artifact_dir: String(o.artifact_dir || "").trim(),
+  };
+}
+/**
+ * 生成尾日志查询唯一键（缓存与离线合成日志共用）。
+ * @param {Record<string, any>} q
+ */
+function logTailKey(q) {
+  const n = logTailNorm(q);
+  return [n.project, n.host, n.jobs, n.job, n.attempt_id].join("|");
+}
+/**
+ * 拼装受控尾日志只读接口 URL（64 KiB / 1000 行纯文本，每次请求重鉴权）。
+ * @param {Record<string, any>} q
+ * @param {string} [apiPrefix]
+ * @param {number} [lines]
+ */
+function logTailUrl(q, apiPrefix = "", lines = 1000) {
+  const n = logTailNorm(q);
+  const p = new URLSearchParams();
+  if (n.project) p.set("project", n.project);
+  if (n.host) p.set("host", n.host);
+  if (n.jobs) p.set("jobs", n.jobs);
+  if (n.job) p.set("job", n.job);
+  if (n.attempt_id) p.set("attempt_id", n.attempt_id);
+  if (n.root) p.set("root", n.root);
+  p.set("lines", String(Math.max(1, Math.min(1000, Number(lines) || 1000))));
+  return `${apiPrefix}api/queue/log?${p.toString()}`;
+}
+/**
+ * 生成打开全站统一尾日志抽屉的轻量按钮。
+ * @param {Record<string, any>} q
+ * @param {{label?: string, cls?: string, title?: string}} [opts]
+ */
+function logTailBtn(q, opts = {}) {
+  const n = logTailNorm(q);
+  if (!n.project || !n.host || !n.jobs || !n.job) return "";
+  const label = opts.label || "尾日志";
+  const cls = opts.cls || "btn mini-btn logtail-btn";
+  const attrs = [
+    `data-logtail="1"`,
+    `data-lt-project="${esc(n.project)}"`,
+    `data-lt-host="${esc(n.host)}"`,
+    `data-lt-jobs="${esc(n.jobs)}"`,
+    `data-lt-job="${esc(n.job)}"`,
+    n.attempt_id ? `data-lt-attempt="${esc(n.attempt_id)}"` : "",
+    n.root ? `data-lt-root="${esc(n.root)}"` : "",
+    n.artifact_dir ? `data-lt-art="${esc(n.artifact_dir)}"` : "",
+  ].filter(Boolean).join(" ");
+  return `<button type="button" class="${esc(cls)}" ${attrs}>${esc(label)}</button>`;
+}
+/**
+ * 从带有 data-lt-* 的按钮读取尾日志查询参数。
+ * @param {HTMLElement | null | undefined} el
+ */
+function logTailFromEl(el) {
+  if (!el?.dataset) return null;
+  const d = el.dataset;
+  return logTailNorm({
+    project: d.ltProject,
+    host: d.ltHost,
+    jobs: d.ltJobs,
+    job: d.ltJob,
+    attempt_id: d.ltAttempt,
+    root: d.ltRoot,
+    artifact_dir: d.ltArt,
+  });
+}
+/**
+ * 发起一次任务尾日志拉取（离线优先读合成夹具 _queue_logs，在线走 GET /api/queue/log）。
+ * @param {Record<string, any>} q
+ * @param {{apiPrefix?: string, lines?: number}} [opts]
+ */
+async function logTailFetch(q, opts = {}) {
+  const n = logTailNorm(q);
+  const k = logTailKey(n);
+  const snapLogs = /** @type {any} */ (typeof D !== "undefined" ? D : null)?._queue_logs;
+  const mock = snapLogs && (snapLogs[k] || snapLogs[`${n.project}|${n.host}|${n.jobs}|${n.job}|`]);
+  if (mock) {
+    return typeof mock === "string"
+      ? {ok: true, text: mock, lines: mock.split("\n").length, truncated: false, live: false}
+      : {ok: true, ...mock};
+  }
+  if (typeof LIVE !== "undefined" && !LIVE) {
+    return {ok: false, offline: true, error: "离线预览模式下未包含该任务的实时尾日志"};
+  }
+  const url = logTailUrl(n, opts.apiPrefix || "", opts.lines || 1000);
+  const r = await api(url, {cache: "no-store"});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const errMsg = j.error || `读取失败（HTTP ${r.status}）`;
+    return {ok: false, status: r.status, offline: r.status === 404 || r.status === 410, error: errMsg, artifact_dir: j.artifact_dir || n.artifact_dir || ""};
+  }
+  const text = typeof j.text === "string" ? j.text : (Array.isArray(j.lines) ? j.lines.join("\n") : (typeof j.log === "string" ? j.log : ""));
+  return {
+    ok: true,
+    text,
+    lines: typeof j.lines === "number" ? j.lines : (text ? text.split("\n").length : 0),
+    truncated: !!j.truncated,
+    live: j.live !== false && !j.offline,
+    offline: !!j.offline,
+    source: String(j.source || ""),
+    note: String(j.note || ""),
+    artifact_dir: String(j.artifact_dir || n.artifact_dir || ""),
+    updated_at: j.updated_at || Date.now() / 1000,
+  };
+}
+/**
+ * 渲染全站统一任务实时尾日志正文（工作台右侧抽屉与项目页共用）。
+ * @param {{q: Record<string, any>, loading?: boolean, data?: Record<string, any> | null, err?: string | null, autoScroll?: boolean, fetchedAt?: number | null}} st
+ */
+function logTailRenderBody(st) {
+  const n = logTailNorm(st?.q);
+  const data = st?.data || null;
+  const text = data && typeof data.text === "string" ? data.text : "";
+  const art = String(data?.artifact_dir || n.artifact_dir || "").trim();
+  const autoScroll = st?.autoScroll !== false;
+  const metaParts = [
+    n.project ? `项目 <b>${esc(n.project)}</b>` : "",
+    n.host ? `算力 <code>${esc(n.host)}</code>` : "",
+    n.jobs ? `清单 <code>${esc(n.jobs)}</code>` : "",
+    n.attempt_id ? `本次执行 <code>${esc(n.attempt_id)}</code>` : "",
+  ].filter(Boolean);
+  const tools = `<div class="logtail-bar">
+    <div class="logtail-meta sm mut">${metaParts.join(' <span class="mut">·</span> ')}</div>
+    <div class="logtail-acts">
+      <label class="sm mut logtail-ck"><input type="checkbox" data-lt-act="autoscroll"${autoScroll ? " checked" : ""}>自动滚底</label>
+      ${text ? `<button type="button" class="btn mini-btn" data-lt-act="copy">复制</button>` : ""}
+      <button type="button" class="btn mini-btn pri" data-lt-act="refresh"${st?.loading ? " disabled" : ""}>${st?.loading ? "刷新中…" : "刷新"}</button>
+    </div>
+  </div>`;
+  let banner = "";
+  if (st?.err) {
+    banner = `<div class="rn-err logtail-note">${esc(st.err)}${art ? `<div class="sm mut" style="margin-top:4px">若实例已释放，可前往自存结果位置查看：<code>${esc(art)}</code></div>` : `<div class="sm mut" style="margin-top:4px">若实例已释放，请前往项目产物目录或 Google Drive 自存结果位置查看完整日志。</div>`}</div>`;
+  } else if (data?.offline || data?.live === false) {
+    const why = data.note || "实例已释放或当前离线，以下为最后保留的日志末尾。";
+    banner = `<div class="rn-state logtail-note">${esc(why)}${art ? ` 自存结果位置：<code>${esc(art)}</code>` : " 完整产物请查看项目目录或 Google Drive 自存结果位置。"}</div>`;
+  } else if (data?.truncated) {
+    banner = `<div class="sm mut logtail-note">已按上限截取最后 64 KiB / 1000 行纯文本；更早输出请查看任务日志文件或自存结果位置。</div>`;
+  }
+  let body = "";
+  if (st?.loading && !text) {
+    body = `<div class="empty logtail-empty">正在读取任务尾日志…</div>`;
+  } else if (text) {
+    body = `<pre class="tail logtail-pre" id="logtail-pre">${esc(text)}</pre>`;
+  } else if (!st?.err) {
+    body = `<div class="empty logtail-empty">当前还没有日志输出。${art ? `产物目录：<code>${esc(art)}</code>` : ""}</div>`;
+  }
+  const foot = st?.fetchedAt
+    ? `<div class="sm mut logtail-foot">最近刷新：${ts(st.fetchedAt)}${data?.lines ? ` · 共 ${data.lines} 行` : ""}</div>` : "";
+  return `<div class="logtail-wrap">${tools}${banner}${body}${foot}</div>`;
+}

@@ -519,13 +519,12 @@ function hostCard(h, opts = {}) {
     + `${body}</div>${actsHtml}${fb ? `<div class="hc-fb">${fb}</div>` : ""}</article>`;
 }
 // 总览标准模块列表与按「端形态 × 角色」独立偏好存储（#789、#790、#1121）
-const HOME_MOD_IDS = ["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"];
+const HOME_MOD_IDS = ["kpi", "projects", "tasks", "hosts", "svc", "rec"];
 const HOME_MOD_META = {
   kpi: {id: "kpi", name: "顶部 KPI 指标", desc: "可用算力、运行/排队、租期或配额与告警概览"},
   projects: {id: "projects", name: "项目与调度", desc: "本人项目进度、预计完成、权重与优先/暂停"},
   tasks: {id: "tasks", name: "任务与时间线", desc: "占用时间线、运行中与等待中任务列表"},
-  hosts: {id: "hosts", name: "主机概况", desc: "算力池水位条与主机状态列表"},
-  colab: {id: "colab", name: "我的 Colab", desc: "个人 Colab 余额、费率与实例摘要", avail: () => !!D.my_colab},
+  hosts: {id: "hosts", name: "主机概况", desc: "算力池与 Colab 池水位条及主机状态列表"},
   svc: {id: "svc", name: "看板服务", desc: "宿主机 Windows + WSL 体检与维护状态", adminOnly: true, avail: () => !!D.hostcheck, note: "隐藏后有异常提醒仍自动露出提醒条"},
   rec: {id: "rec", name: "记录", desc: "最近跑完、事件与临时指令折叠卡"},
 };
@@ -551,10 +550,10 @@ const homeCustModIds = (order, adm = isAdminView()) => order.filter(id => homeMo
 function defaultHomePrefs(vp = homeViewportKind(), adm = isAdminView()) {
   const mobile = vp === "m";
   const order = adm
-    ? ["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]
-    : ["kpi", "projects", "tasks", "colab", "hosts", "rec"];
+    ? ["kpi", "projects", "tasks", "hosts", "svc", "rec"]
+    : ["kpi", "projects", "tasks", "hosts", "rec"];
   const hidden = mobile
-    ? (adm ? ["svc", "colab", "rec"] : ["hosts", "colab", "rec"])
+    ? (adm ? ["svc", "rec"] : ["hosts", "rec"])
     : ["rec"];
   return {v: HOME_PREFS_VER, order, hidden, hostMode: "compact", tlOpen: !mobile, taskListOpen: true};
 }
@@ -712,11 +711,12 @@ function hostCompactRow(h, opts = {}) {
     + `<div class="hrow-r">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}${icon("chevr")}</div>`
     + `</div></div>`;
 }
-// 共有算力池一行紧凑水位条（#789，并入总览「主机概况」，取代独立笨重 poolSummaryCard 大表）
+// 共有算力池与 Colab 池一行紧凑水位条（#789、#1173，并入总览「主机概况」，点击直达 #/pool 或 #/colab）
 function homePoolStrip() {
   const ps = D.pool?.pools || [];
-  if (!ps.length) return "";
-  const items = ps.map(p => {
+  const cps = typeof colabPoolsList === "function" ? colabPoolsList() : [];
+  if (!ps.length && !cps.length) return "";
+  const poolItems = ps.map(p => {
     const q = p.queue || {}, gpus = p.gpus || 0, free = p.free_gpus || 0;
     const usedPct = gpus > 0 ? Math.max(0, Math.min(100, 100 * (gpus - free) / gpus)) : 0;
     const modeTag = p.exclusive
@@ -730,8 +730,28 @@ function homePoolStrip() {
     const maxFreeHtml = maxFree != null && (specs.some(x => x.gpus > 1) || maxFree > 1) ? `<span class="sm mut nw">单机最大空 <b>${maxFree}</b> 卡</span>` : "";
     const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU${maxFree != null ? `（单机最大空 ${maxFree} 卡）` : ""}${specTxt ? `，规格 ${specTxt}` : ""}，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
     return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""} · ${q.backlog ? `积压 <b>${q.backlog}</b> 行` : "无积压"}</span></a>`;
-  }).join("");
-  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">算力池${helpTip("pool_mode")}</span><div class="hp-items">${items}</div><a class="sm nw hp-more" href="#/pool">算力池详情 →</a></div>`;
+  });
+  const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
+  const colabItems = cps.map(cp => {
+    const shared = typeof colabIsShared === "function" ? colabIsShared(cp) : !!cp.shared;
+    const liveN = typeof colabPoolLiveHosts === "function" ? colabPoolLiveHosts(cp, hostsById).length : (cp.active_leases || 0);
+    const maxC = Math.max(1, Number(cp.max_concurrent || 1));
+    const qN = cp.waiting_total ?? cp.job_counts?.queued ?? 0;
+    const balTxt = cp.balance != null ? `剩 <b>${g1(cp.balance)} CU</b>` : "未同步 CU";
+    const modeTag = shared
+      ? `<span class="badge b-acc tag-sm">Colab ${cp.members?.length || 2}人</span>`
+      : `<span class="badge b-mute tag-sm">Colab</span>`;
+    const attTag = cp.grab_attention ? `<span class="badge b-bad tag-sm">需关注</span>` : "";
+    const slotPct = Math.max(0, Math.min(100, 100 * liveN / maxC));
+    const bar = segBar([{w: slotPct, bg: cp.grab_attention ? "var(--bad)" : "var(--accent)"}], {cls: "bar xs hp-bar"});
+    return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">槽位 ${liveN}/${maxC}${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
+  });
+  const moreLink = ps.length && cps.length
+    ? `<span class="hp-more-grp nw"><a class="sm hp-more" href="#/pool">算力池 →</a><span class="mut"> · </span><a class="sm hp-more" href="#/colab">Colab →</a></span>`
+    : cps.length
+    ? `<a class="sm nw hp-more" href="#/colab">Colab 详情 →</a>`
+    : `<a class="sm nw hp-more" href="#/pool">算力池详情 →</a>`;
+  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">${ps.length ? "算力池" : "Colab 池"}${ps.length ? helpTip("pool_mode") : helpTip("colab_cu")}</span><div class="hp-items">${[...poolItems, ...colabItems].join("")}</div>${moreLink}</div>`;
 }
 // 总览前置「项目与调度」融合卡（#789）：合并原总览 schedCard(true) 与底部项目表，单人单项目且默认权重时自动收起份额对比条
 function projectsSchedCard() {
@@ -877,18 +897,6 @@ function homeHostsCard(opts = {}) {
   const sumTxt = mainHosts.length ? `<span class="sm mut nw">在线 ${upN}/${mainHosts.length} 台</span>` : "";
   return `<div class="card"><div class="chd wrap"><b>主机概况</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">全部主机 →</a></div>`
     + homePoolStrip() + bodyHtml + endedFold + `</div>`;
-}
-// 个人 Colab 紧凑摘要条（沉底至低频区，无 D.my_colab 时不渲染）
-function homeColabCard() {
-  const mc = D.my_colab;
-  if (!mc) return "";
-  const now = D.generated, items = colabStatItems(mc, now);
-  if (!items.length) {
-    const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-    if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);
-    items.push('<span class="mut">运行 <code>labmon colab sync</code> 同步余额</span>');
-  }
-  return `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
 }
 // 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825）
 function homeOnboardState() {
@@ -1519,7 +1527,6 @@ function home(opts = {}) {
     projects: () => projectsSchedCard(),
     tasks: () => tasksCard(D.hosts, allJobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
     hosts: () => homeHostsCard({hostMode: effHostMode}),
-    colab: () => homeColabCard(),
     svc: () => svcCard(),
     rec: () => renderRec(),
   };
@@ -2278,9 +2285,18 @@ function jobDetail(j) {
   if (j.tag || j.stop) kv.push(["tag / 停法", `${esc(j.tag || "—")} / ${esc(j.stop || "—")}`]);
   if (u.rd != null || u.cores_peak != null) kv.push(["CPU 与读写", [`此刻 ${esc(g1s(u.cores))} 核、读 ${g1(u.rd)} / 写 ${g1(u.wr)} MiB/s`, ioText(u)].filter(Boolean).join("；")]);
   if (hintText(j)) kv.push(["资源提示", `${esc(hintText(j))} <span class="mut">（${HINT_NOTE}）</span>`]);
+  const ltBtn = logTailBtn({
+    project: j.project || j.link || "",
+    host: j.h?.colab_pool || (j.h?.pool_id ? `pool:${j.h.pool_id}` : j.h?.id || j.host || ""),
+    jobs: j.queue || "",
+    job: j.name || "",
+    attempt_id: j.attempt_id || "",
+    root: j.root || "",
+    artifact_dir: j.artifact_dir || "",
+  });
   return `<div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>`
     + (j.tail?.length ? `<pre class="tail">${esc(j.tail.join("\n"))}</pre>` : `<div class="empty">没有日志末尾。</div>`)
-    + (visibleProject(j.link) ? `<div class="sm" style="margin-top:6px"><a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a></div>` : "");
+    + `<div class="row wrap sm" style="margin-top:6px;gap:8px">${ltBtn}${visibleProject(j.link) ? `<a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a>` : ""}</div>`;
 }
 
 // 总览页排队汇总与池级去重（唯一实现，#859）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items，
@@ -2411,7 +2427,21 @@ function waitTaskCell(x) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}</div></td>`;
+  const ltBtn = x.project && x.queue && x.name
+    ? logTailBtn({
+        project: x.project,
+        host: x.pool_id ? (String(x.pool_id).startsWith("colab:") || String(x.pool_id).startsWith("pool:") ? x.pool_id : `pool:${x.pool_id}`) : (x.h?.id || x.host || ""),
+        jobs: x.queue,
+        job: x.name,
+        attempt_id: x.attempt_id || "",
+        root: x.root || "",
+      })
+    : "";
+  const canCpAct = !!(LIVE && x.colab_actions && x.project && x.queue && x.name && (x.is_pool_owner || !x.user || String(x.user).toLowerCase() === String(ME?.name || "").toLowerCase()));
+  const cpBtns = canCpAct
+    ? `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}">置顶</button><button type="button" class="btn mini-btn dz" data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}">取消</button></span>`
+    : "";
+  return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${ltBtn}${cpBtns}</div></td>`;
 }
 
 function waitingTable(w, showHost, foldOrOpts = false) {

@@ -1064,11 +1064,54 @@ function bindKpiViewport(on) {
     }
   } catch (e) {}
 }
+let PG_LT = null;
+function openPageLogTail(q, triggerEl = null) {
+  const n = logTailNorm(q);
+  if (!n.project || !n.host || !n.jobs || !n.job) return;
+  hideTip();
+  PG_LT = {q: n, loading: true, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: (PG_LT?.reqId || 0) + 1};
+  KPI_OPEN = "__logtail__";
+  KPI_TRIGGER = triggerEl || document.activeElement;
+  renderKpiModal(false);
+  document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
+  refreshPageLogTail();
+}
+async function refreshPageLogTail() {
+  if (!PG_LT || KPI_OPEN !== "__logtail__") return;
+  const st = PG_LT, rid = ++st.reqId;
+  st.loading = true;
+  st.err = null;
+  renderKpiModal(true);
+  try {
+    const res = await logTailFetch(st.q, {apiPrefix: "../../"});
+    if (PG_LT !== st || st.reqId !== rid) return;
+    st.loading = false;
+    st.fetchedAt = Date.now() / 1000;
+    if (res.ok) {
+      st.data = res;
+      st.err = null;
+    } else {
+      st.data = res.offline ? {offline: true, artifact_dir: res.artifact_dir || st.q.artifact_dir || "", note: res.error} : null;
+      st.err = res.error || "读取尾日志失败";
+    }
+  } catch (e) {
+    if (PG_LT !== st || st.reqId !== rid) return;
+    st.loading = false;
+    st.err = (e && e.message) ? e.message : String(e);
+  }
+  renderKpiModal(true);
+  if (st.autoScroll) {
+    const pre = document.getElementById("logtail-pre");
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  }
+}
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"),
     helpEl = document.getElementById("kpi-modal-help"), bd = document.getElementById("kpi-modal-bd");
   if (!bg || !t || !bd) return;
-  const item = KPI_OPEN ? KPI_MAP[KPI_OPEN] : null;
+  const item = KPI_OPEN === "__logtail__"
+    ? (PG_LT ? {title: `任务尾日志 · ${PG_LT.q.job}`, help: "经受控日志接口按本次执行实时拉取最后 64 KiB / 1000 行纯文本，每次刷新重新核验权限。", body: logTailRenderBody(PG_LT)} : null)
+    : (KPI_OPEN ? KPI_MAP[KPI_OPEN] : null);
   if (!item) { closeKpi(); return; }
   const prevTop = keepScroll ? bd.scrollTop : 0;
   t.textContent = item.title;
@@ -1101,6 +1144,7 @@ function closeKpi() {
   const prev = KPI_OPEN, trig = KPI_TRIGGER;
   KPI_OPEN = null;
   KPI_TRIGGER = null;
+  PG_LT = null;
   setAppInert(false);
   bindKpiViewport(false);
   const bg = document.getElementById("kpi-modal"), helpEl = document.getElementById("kpi-modal-help");
@@ -2382,7 +2426,16 @@ function jobDetailsBody(filt, gf, q, tables) {
         const jMultiGpu = (jobGpuCount(j) || 0) > 1;
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
-        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
+        const ltBtn = logTailBtn({
+          project: D.id || D.project,
+          host: l.pool_id ? `pool:${l.pool_id}` : (l.colab_pool || j.host || l.host),
+          jobs: l.jobs || j.queue || "",
+          job: j.id || j.name,
+          attempt_id: j.attempt_id || "",
+          root: l.root || "",
+          artifact_dir: j.artifact_dir || "",
+        });
+        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
       ${pager}</table>`;
@@ -2700,8 +2753,35 @@ document.addEventListener("input", e => {
   SS.set("jq", t.value);
   if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
+document.addEventListener("change", e => {
+  const ltAct = e.target?.dataset?.ltAct;
+  if (ltAct === "autoscroll" && PG_LT) {
+    PG_LT.autoScroll = !!e.target.checked;
+    if (PG_LT.autoScroll) {
+      const pre = document.getElementById("logtail-pre");
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    }
+  }
+});
 document.addEventListener("click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
+  const ltOpen = e.target.closest?.("[data-logtail]");
+  if (ltOpen) {
+    const q = logTailFromEl(ltOpen);
+    if (q) openPageLogTail(q, ltOpen);
+    return;
+  }
+  const ltActEl = e.target.closest?.("[data-lt-act]");
+  if (ltActEl && PG_LT) {
+    const act = ltActEl.dataset.ltAct;
+    if (act === "refresh") { refreshPageLogTail(); return; }
+    if (act === "copy" && PG_LT.data?.text) {
+      copyText(PG_LT.data.text).then(ok => {
+        if (ok) flashTip(e, "已复制尾日志", ltActEl);
+      });
+      return;
+    }
+  }
   const kpiEl = e.target.closest?.("[data-kpi]");
   if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
   const fm = e.target.closest?.("[data-fmenu]");

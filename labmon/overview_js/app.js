@@ -169,6 +169,10 @@ function render(how) {
     RHASH = location.hash;
     return render(how);
   }
+  if (r.redirectFrom) {
+    history.replaceState(withBg(history.state || {}, {kind: "colab"}), "", "#/colab");
+    RHASH = "#/colab";
+  }
   const prevRKey = RKEY;
   RKEY = rkey(r); BG = baseRoute(r);
   if (prevRKey && RKEY !== prevRKey) tlResetView();     // 切换主页面路由时复位时间线拖拽偏移，开关抽屉不触发（#1118）
@@ -179,6 +183,7 @@ function render(how) {
   standaloneLeave(r);
   clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
   if (r.kind !== "pool") poolHistClear(true);
+  if (r.kind !== "colab") colabHistClear(true);
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -187,7 +192,7 @@ function render(how) {
   const topChanged = setTop(topbar(r));
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
   document.title = (r.kind === "home" ? "调度总览" : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
-  setIcon(nm.alN + nm.flN + nm.dkN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
+  setIcon(nm.alN + nm.flN + nm.dkN + (nm.cbN || 0) + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
     view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
@@ -213,7 +218,7 @@ function render(how) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
@@ -256,7 +261,7 @@ function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
   if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
-  if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
+  if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "colabedit" || k === "colabgrab" || k === "logtail" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -275,13 +280,17 @@ function drawer(r) {
     if (k.startsWith("grab:")) grabLeave();
     if (k.startsWith("ext:") || EXT) extLeave();
     if (k.startsWith("pool:") || PM) poolLeave();
+    if (k.startsWith("colabedit:") || CED) colabEditLeave();
+    if (k.startsWith("colabgrab:") || CGRAB) colabGrabLeave();
+    if (k.startsWith("logtail:") || WLT) logTailLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
     delete el.dataset.dk;
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) { pane.innerHTML = ""; if (typeof helpPruneShadows === "function") helpPruneShadows(); } }, 320);
-    const i = k.indexOf(":"), dk = k.slice(0, i), h = dk === "homecust" ? DH.homeCustom() : DH[dk](k.slice(i + 1));
+    const i = k.indexOf(":"), dk = k.slice(0, i), dhMap = {homecust: DH.homeCustom, colabedit: DH.colabEdit, colabgrab: DH.colabGrab, logtail: DH.logtail};
+    const h = dhMap[dk] ? dhMap[dk](k.slice(i + 1)) : (DH[dk] ? DH[dk](k.slice(i + 1)) : "#/");
     if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #view [data-go="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
     return;
   }
@@ -293,8 +302,11 @@ function drawer(r) {
   if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab") grabLeave();
   if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
   if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
+  if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (CED && d.k !== "colabedit"))) colabEditLeave();
+  if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
+  if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -360,6 +372,12 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
+  if ("cedf" in d) return colabEditInput(t);
+  if (d.ltAct === "autoscroll" && WLT) {
+    WLT.autoScroll = !!t.checked;
+    if (WLT.autoScroll) { const pre = document.getElementById("logtail-pre"); if (pre) pre.scrollTop = pre.scrollHeight; }
+    return;
+  }
   if (d.hcm === "vis" && d.id) return homeCustomAct("vis", {id: d.id, on: t.checked});
   if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
@@ -386,6 +404,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
+  if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
@@ -545,6 +564,37 @@ document.addEventListener("click", e => {
   if (phFoc) return poolHistAct("focus", phFoc.dataset.pid, phFoc.dataset.phFocus);
   const phRetry = e.target.closest?.("[data-ph-retry]");
   if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
+  const chTab = e.target.closest?.("[data-ch-tab]");
+  if (chTab) return colabHistAct("tab", chTab.dataset.cpid, chTab.dataset.chTab);
+  const chRng = e.target.closest?.("[data-ch-range]");
+  if (chRng) return colabHistAct("range", chRng.dataset.cpid, chRng.dataset.chRange);
+  const chFoc = e.target.closest?.("[data-ch-focus]");
+  if (chFoc) return colabHistAct("focus", chFoc.dataset.cpid, chFoc.dataset.chFocus);
+  const chRetry = e.target.closest?.("[data-ch-retry]");
+  if (chRetry) return colabHistAct("retry", chRetry.dataset.cpid, "1");
+  const ltOpen = e.target.closest?.("[data-logtail]");
+  if (ltOpen) {
+    e.preventDefault();
+    e.stopPropagation();
+    const q = logTailFromEl(ltOpen);
+    if (q) nav(logTailOpenHash(q));
+    return;
+  }
+  const ltActEl = e.target.closest?.("[data-lt-act]");
+  if (ltActEl && WLT) {
+    const act = ltActEl.dataset.ltAct;
+    if (act === "refresh") { logTailRefreshWork(); return; }
+    if (act === "copy" && WLT.data?.text) {
+      copyText(WLT.data.text).then(ok => { if (ok) flashTip(e, "已复制尾日志", ltActEl); });
+      return;
+    }
+  }
+  const cpAct = e.target.closest?.("[data-cp-act]");
+  if (cpAct && !cpAct.disabled) { e.preventDefault(); e.stopPropagation(); return colabPoolAct(cpAct.dataset.cpAct, cpAct.dataset); }
+  const cedAct = e.target.closest?.("[data-ced]");
+  if (cedAct && !cedAct.disabled) { e.preventDefault(); return colabEditAct(cedAct.dataset.ced, cedAct.dataset); }
+  const cgrAct = e.target.closest?.("[data-cgrab]");
+  if (cgrAct && !cgrAct.disabled) { e.preventDefault(); return colabGrabAct(cgrAct.dataset.cgrab, cgrAct.dataset.tid); }
   // 仅拦截可点 div 标题行的 tbl: 折叠开关；<details data-pfold> 交浏览器原生 <summary> 与 toggle 监听器处理，绝不吞掉展开内容区内的 [data-go]/[data-drw]/按钮点击
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
@@ -898,7 +948,7 @@ function syncAvatarFromSnap() {
 async function poll(signal) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
-  const myColab = JSON.stringify(D.my_colab ?? null), avatars = JSON.stringify(D.avatars ?? null);
+  const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
   let unchanged = false;
   try {
     const res = await etagFetch("overview.json", "overview.json", {signal});
@@ -933,7 +983,7 @@ async function poll(signal) {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh) {
@@ -970,7 +1020,12 @@ window.addEventListener("resize", () => {
   }
 });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高、移动端专属弹层收口与总览端形态默认折叠跟着变（#660、#789、#1125）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
-document.addEventListener("toggle", e => { if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target); }, true);
+document.addEventListener("toggle", e => {
+  if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target);
+  const cf = e.target?.dataset?.cfold;
+  if (cf) { if (e.target.open) COLAB_FOLDS.add(cf); else COLAB_FOLDS.delete(cf); }
+  if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
+}, true);
 // 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）
 let HI_GRP = "";
 function setSlotGroupHi(grp) {

@@ -12,7 +12,7 @@ function uaName(ua) {                                  // 会话的浏览器写�
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
   const directory = r.kind === "people" || r.drw?.k === "person";
-  const colabView = r.drw?.k === "colab" || (r.kind === "hosts" && r.tab === "colab");
+  const colabView = r.kind === "colab" || r.drw?.k === "colabedit";
   const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
@@ -1530,19 +1530,6 @@ function myColabBody(M, where = "me", opts = {}) {
       ${driveSec}
     </div>`;
 }
-function colabDrawer() {
-  if (LIVE && ME && !ACC.at.me) accLoad("me");
-  const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
-  const sub = "仅本人可见 · 到期日、实例与近期用量";
-  if (!M) {
-    return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub)
-      + `<div class="db"><div class="card"><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></div></div>`;
-  }
-  const {active, parts, stale} = colabSummaryParts(M);
-  const mark = ` <span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
-  return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub, "", mark)
-    + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
-}
 const accountList = xs => xs?.length ? xs.map(esc).join("、") : "没有";
 const poolEntryHtml = pid => {
   const s = String(pid || "");
@@ -1615,7 +1602,7 @@ async function extCandsNeed(force = false) {
     EXT_CANDS.at = Date.now();
   }
   EXT_CANDS.load = false;
-  if (EXT) render(false);
+  if (EXT || (typeof CED !== "undefined" && CED)) render(false);
 }
 function userPickerFiltered(list, {exclude = "", query = "", selected = []} = {}) {
   const exLow = String(exclude || "").trim().toLowerCase();
@@ -1679,12 +1666,18 @@ function renderUserPicker({key, mode = "multi", selected, exclude = "", query = 
   </div>`;
 }
 function userPickerSearch(el) {
-  if (!EXT) return;
   const key = el.dataset.upickQ || "";
-  EXT.pickQ[key] = el.value;
   const box = el.closest?.(".upick");
   const grid = box?.querySelector?.(".upick-grid");
   if (!grid) return;
+  if (key === "colab_members" && typeof CED !== "undefined" && CED) {
+    CED.pickQ = el.value;
+    const owner = CED.pid.replace(/^colab:/, "");
+    grid.innerHTML = userPickerChipsHtml({key: "colab_members", mode: "multi", selected: CED.form.members, exclude: owner, query: el.value, disabled: !LIVE || CED.busy});
+    return;
+  }
+  if (!EXT) return;
+  EXT.pickQ[key] = el.value;
   const f = EXT.form;
   const dis = EXT.busy || EXT.loading;
   if (key === "owner") {
@@ -1695,6 +1688,7 @@ function userPickerSearch(el) {
   }
 }
 function userPickerToggle(key, u, mode) {
+  if (key === "colab_members" && typeof colabEditUserPick === "function") return colabEditUserPick("toggle", u);
   if (!EXT || EXT.busy || EXT.loading) return;
   const f = EXT.form;
   EXT.revokeConfirm = null;
@@ -1718,6 +1712,7 @@ function userPickerToggle(key, u, mode) {
 }
 function userPickerAct(act, key) {
   if (act === "reload") { extCandsNeed(true); return; }
+  if (key === "colab_members" && typeof colabEditUserPick === "function") return colabEditUserPick(act, "");
   if (!EXT || EXT.busy || EXT.loading) return;
   const f = EXT.form;
   EXT.revokeConfirm = null;
@@ -2199,7 +2194,7 @@ function extHostDrawer(id, mode = "") {
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
     const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
-    const colabBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colab())}">查看 Colab 额度</button>` : "";
+    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 页</a>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
     return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({
       prompt,

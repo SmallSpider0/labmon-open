@@ -495,7 +495,7 @@ module.exports = function register(ctx) {
     const dZero = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: ${NOW - 60}}, {card: true})`);
     ok(!dZero.includes("drive-trash-acts"), "回收站为 0 时不渲染清理入口");
 
-    // 3. Colab 独立页结构与 30 天柱状图 X 轴标签防重叠抽稀
+    // 3. Colab 一级页结构（#1173 复刻 .card.pool-card）与表格 .scroll 包裹
     const snap = clone(OV);
     const colabData = {
       balance: 82.5, rate: 1.96, active: 1, updated: NOW - 180, expire_at: "2026-12-20", pre_open: true,
@@ -506,24 +506,12 @@ module.exports = function register(ctx) {
       },
     };
     snap.my_colab = colabData;
-    const daily30 = Array.from({length: 30}, (_, i) => ({
-      date: `2026-11-${String(i + 1).padStart(2, "0")}`,
-      label: `11-${String(i + 1).padStart(2, "0")}`,
-      gpu_hours: (i % 5) + 1.2, cu: ((i % 5) + 1.2) * 1.96, unrated_hours: 0, jobs: 2,
-    }));
-    const A = accCtx(snap, {...ADMIN_ME, colab: colabData}, "#/hosts/colab");
-    run(A, `ACC.colabUsageDays = 30; ACC.colabUsage = {days: 30, total_gpu_hours: 96, total_hours: 96, total_cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, daily: ${JSON.stringify(daily30)}, specs: [{spec: "L4", hours: 96, gpu_hours: 96, cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, online: 1, projects: [{id: "proj-a", hours: 96, cu: 188, unrated_hours: 0}]}]}; ACC.colabUsageAt = {days: 30, ts: Date.now()};`);
-    const colabPage = page(A, "#/hosts/colab");
-    clean(colabPage, "#768 Colab 独立页（30 天）");
-    has(colabPage, 'class="sm colab-stats colab-stat-grid"', "Colab 额度卡应使用 .colab-stat-grid");
-    has(colabPage, 'class="colab-exp-form"', "到期日表单应使用 .colab-exp-form");
-    has(colabPage, 'class="colab-exp-row"', "到期日输入与按钮应位于 .colab-exp-row");
-    has(colabPage, "colab-lbl-dsk", "30 天柱状图应给次要刻度加 .colab-lbl-dsk 以便窄屏抽稀");
-    // 确认末尾第 25 格（索引 25，距 29 仅 4 格）不再输出标签，防与 edge-r 碰撞
-    ok(!colabPage.includes(">11-26<"), "30 天柱状图距末尾不足 step 的刻度 11-26 不应显示以防叠字");
-    has(colabPage, 'class="colab-bar-txt edge-l">11-01<');
-    has(colabPage, 'class="colab-bar-txt edge-r">11-30<');
-    assertAllTablesInScroll(colabPage, "#768 colabPage");
+    const A = accCtx(snap, {...ADMIN_ME, colab: colabData}, "#/colab");
+    const colabPage = page(A, "#/colab");
+    clean(colabPage, "#768/#1173 Colab 一级页");
+    has(colabPage, 'class="card pool-card colab-pool-card"', "Colab 一级页应复用 .card.pool-card");
+    has(colabPage, 'class="pool-ws-grid"', "Colab 一级页应复用 54:46 双栏 .pool-ws-grid");
+    assertAllTablesInScroll(colabPage, "#768/#1173 colabPage");
 
     // 4. 管理员共享盘页与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
     const admDisk = page(A, "#/disk");

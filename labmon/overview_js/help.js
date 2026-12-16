@@ -101,7 +101,7 @@ const HELP_SECTIONS = [
     title: "接自己的电脑和服务器",
     short: "接入主机",
     admin: false,
-    pages: ["hosts:custom", "hosts:colab"],
+    pages: ["hosts:custom", "colab"],
     intro: "接入个人电脑或外部服务器一起排队，以及 Google Colab 用法。",
     blocks: [
       {
@@ -122,12 +122,12 @@ const HELP_SECTIONS = [
         h: "外租机与 Google Colab",
         items: [
           "外租机填好到期时间，看板会拦住预计跑不完的新任务。续费需自己办理。",
-          "Colab 可先在池里排队，由池主本机 colab host 按需自动抢卡或实验会话手工启动；断点与产物走本机 Drive 同步，去「主机 → Colab」看余额、热卡和实例。",
+          "Colab 可先在池里排队，由池主本机 colab host 按需自动抢卡或实验会话手工启动；断点与产物走本机 Drive 同步，去侧栏「Colab」看余额、成员趋势、热卡和实例。",
         ],
       },
     ],
     deeps: ["colab"],
-    links: [["主机", "#/hosts"], ["独立主机", "#/hosts/custom"], ["Colab", "#/hosts/colab"], ["接入主机", "#/ext/new"]],
+    links: [["主机", "#/hosts"], ["独立主机", "#/hosts/custom"], ["Colab", "#/colab"], ["接入主机", "#/ext/new"]],
   },
   {
     id: "faq",

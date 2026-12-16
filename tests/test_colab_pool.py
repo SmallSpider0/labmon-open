@@ -1596,3 +1596,54 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         self.assertEqual(by_lid["colab:alice:q.txt"]["total"], 1)
         self.assertEqual(sum(ln["total"] for ln in snap["lanes"]), 2)
         self.assertEqual(len(snap["jobs"]), 2)
+
+    def test_1173_overview_pools_projection_and_series_auth(self) -> None:
+        """#1173：overview_pools_for_user 只读投影含 waiting/member_stats，非池主不泄 subscription；colab_pool_series 支持 24h/7d/30d 且严防越权。"""
+        alice = _ident("alice")
+        bob = _ident("bob")
+        carol = _ident("carol")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 500.0}, "balance": 120.0}, t=T0 + 2)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
+        # 写入一条跨成员拆账记录验证趋势聚合
+        with DB.colab_write_tx("写入测试账本") as conn:
+            conn.execute(
+                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, cu, weight, estimated) "
+                "VALUES(?, ?, ?, 'pool_job', 'alice', 'proj-a', 'j0', 4.5, 1.0, 1)",
+                ("colab:alice", T0 - 3600, T0 - 1800),
+            )
+            conn.execute(
+                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, cu, weight, estimated) "
+                "VALUES(?, ?, ?, 'pool_job', 'bob', 'proj-a', 'j_bob', 2.5, 1.0, 1)",
+                ("colab:alice", T0 - 1800, T0 - 600),
+            )
+        own_view = CLP.overview_pools_for_user(alice)
+        self.assertEqual(len(own_view), 1)
+        self.assertEqual(own_view[0]["waiting_total"], 2)
+        self.assertEqual(len(own_view[0]["waiting"]), 2)
+        self.assertEqual(len(own_view[0]["member_stats"]), 2)
+        self.assertIn("subscription", own_view[0])
+
+        mem_view = CLP.overview_pools_for_user(bob)
+        alice_p = next((p for p in mem_view if p["pool_id"] == "colab:alice"), None)
+        self.assertIsNotNone(alice_p)
+        assert alice_p is not None
+        self.assertFalse(alice_p["is_owner"])
+        self.assertNotIn("subscription", alice_p)
+        self.assertEqual(alice_p["waiting_total"], 2)
+
+        for rk, exp_n in (("24h", 24), ("7d", 28), ("30d", 30)):
+            ser = CLP.colab_pool_series("colab:alice", who=bob, range_key=rk, t=T0)
+            self.assertEqual(len(ser["ts"]), exp_n)
+            self.assertGreaterEqual(ser["summary"]["cu"]["total"], 7.0)
+            by_k = {m["key"]: m["total_cu"] for m in ser["members"]}
+            self.assertAlmostEqual(by_k["alice"], 4.5, places=1)
+            self.assertAlmostEqual(by_k["bob"], 2.5, places=1)
+        with self.assertRaises(CLP.ColabPoolError) as cm:
+            CLP.colab_pool_series("colab:alice", who=carol, range_key="24h", t=T0)
+        self.assertEqual(cm.exception.code, 403)
+        with self.assertRaises(CLP.ColabPoolError) as cm_bad:
+            CLP.colab_pool_series("colab:alice", who=alice, range_key="99d", t=T0)
+        self.assertEqual(cm_bad.exception.code, 400)

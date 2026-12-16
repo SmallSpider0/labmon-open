@@ -1399,14 +1399,14 @@ module.exports = function register(ctx) {
     const h = page(C, "#/");
     clean(h, "#789 重构总览（PC 宽屏）");
 
-    // 1. 标准 7 模块 ID 与桌面管理员默认首屏顺序：默认按 hosts -> svc -> colab 排布并隐藏低频 rec，全部开启时按 kpi -> #home-alerts -> projects -> tasks -> hosts -> svc -> colab -> rec
+    // 1. 标准 6 模块 ID（#1173 Colab 收口入 .hpool-strip 与一级入口 #/colab）与桌面管理员默认首屏顺序
     const modOrder = [...h.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab"]),
-      "桌面管理员默认总览模块顺序不符（默认 hosts->svc->colab 并隐藏 rec）：" + JSON.stringify(modOrder));
+    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc"]),
+      "桌面管理员默认总览模块顺序不符（默认 hosts->svc 并隐藏 rec）：" + JSON.stringify(modOrder));
     const hAll = run(C, 'home({hidden: []})');
     const allOrder = [...hAll.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(allOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]),
-      "总览 7 个标准模块顺序不符：" + JSON.stringify(allOrder));
+    ok(JSON.stringify(allOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "rec"]),
+      "总览 6 个标准模块顺序不符：" + JSON.stringify(allOrder));
     ok(!h.includes('class="home-sbar"'), "不应再渲染独立整行 .home-sbar 状态微条");
     const idxKpi = hAll.indexOf('id="hmod-kpi"');
     const idxAl = hAll.indexOf('id="home-alerts"');
@@ -1414,10 +1414,9 @@ module.exports = function register(ctx) {
     const idxTasks = hAll.indexOf('id="hmod-tasks"');
     const idxHosts = hAll.indexOf('id="hmod-hosts"');
     const idxSvc = hAll.indexOf('id="hmod-svc"');
-    const idxColab = hAll.indexOf('id="hmod-colab"');
     const idxRec = hAll.indexOf('id="hmod-rec"');
-    ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxSvc && idxSvc < idxColab && idxColab < idxRec,
-      "桌面管理员总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < 看板服务 < Colab < 记录");
+    ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxSvc && idxSvc < idxRec,
+      "桌面管理员总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < 看板服务 < 记录");
 
     // 2. 管理员 homeSessionPill 嵌入总览顶栏标题右侧（不再单占一行）；隐藏 hosts 模块时胶囊仍在顶栏
     const topH = el(C, "top").innerHTML, viewH = el(C, "view").innerHTML;
@@ -1570,7 +1569,7 @@ module.exports = function register(ctx) {
     has(d0, "固定置顶 · 不可隐藏");
     has(d0, 'data-hsort', "模块行应接入 sortBind 拖拽把手");
     const rowMods = [...d0.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"]),
+    ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "rec"]),
       "管理员抽屉默认模块顺序应与桌面管理员默认序一致：" + JSON.stringify(rowMods));
     ok(run(C, 'isDefaultHomePrefs(homePrefs())'), "初始状态应命中默认偏好");
     // tasks 行内嵌时间线与任务列表开关；hosts 行内嵌紧凑/卡片切换
@@ -1586,21 +1585,21 @@ module.exports = function register(ctx) {
     const dUsr = run(C, 'defaultHomePrefs("d", false)');
     const mAdm = run(C, 'defaultHomePrefs("m", true)');
     const mUsr = run(C, 'defaultHomePrefs("m", false)');
-    ok(JSON.stringify(dAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"])
+    ok(JSON.stringify(dAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "rec"])
       && JSON.stringify(dAdm.hidden) === JSON.stringify(["rec"]) && dAdm.tlOpen === true && dAdm.taskListOpen === true && dAdm.hostMode === "compact",
       "桌面管理员默认布局不符：" + JSON.stringify(dAdm));
-    ok(JSON.stringify(dUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"])
+    ok(JSON.stringify(dUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "rec"])
       && JSON.stringify(dUsr.hidden) === JSON.stringify(["rec"]) && dUsr.tlOpen === true && dUsr.taskListOpen === true && dUsr.hostMode === "compact",
       "桌面普通用户默认布局不符：" + JSON.stringify(dUsr));
-    ok(JSON.stringify(mAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab", "rec"])
-      && JSON.stringify(mAdm.hidden) === JSON.stringify(["svc", "colab", "rec"]) && mAdm.tlOpen === false && mAdm.taskListOpen === true && mAdm.hostMode === "compact",
+    ok(JSON.stringify(mAdm.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "rec"])
+      && JSON.stringify(mAdm.hidden) === JSON.stringify(["svc", "rec"]) && mAdm.tlOpen === false && mAdm.taskListOpen === true && mAdm.hostMode === "compact",
       "手机管理员默认布局不符：" + JSON.stringify(mAdm));
-    ok(JSON.stringify(mUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"])
-      && JSON.stringify(mUsr.hidden) === JSON.stringify(["hosts", "colab", "rec"]) && mUsr.tlOpen === false && mUsr.taskListOpen === true && mUsr.hostMode === "compact",
+    ok(JSON.stringify(mUsr.order) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "rec"])
+      && JSON.stringify(mUsr.hidden) === JSON.stringify(["hosts", "rec"]) && mUsr.tlOpen === false && mUsr.taskListOpen === true && mUsr.hostMode === "compact",
       "手机普通用户默认布局不符：" + JSON.stringify(mUsr));
     // 4 种端×角色实际渲染顺序校验（均含 my_colab 与 hostcheck 以便验证顺序与权限隔离）
     const modsOf = html => [...html.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(modsOf(el(C, "view").innerHTML)) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "colab"]),
+    ok(JSON.stringify(modsOf(el(C, "view").innerHTML)) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc"]),
       "桌面管理员实际渲染顺序不符：" + JSON.stringify(modsOf(el(C, "view").innerHTML)));
     C.innerWidth = 375;
     run(C, 'render("keep")');
@@ -1616,15 +1615,15 @@ module.exports = function register(ctx) {
     const U = accCtx(SU, ctx.OWNER_ME, "#/");
     page(U, "#/");
     const uDeskHtml = el(U, "view").innerHTML;
-    ok(JSON.stringify(modsOf(uDeskHtml)) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts"]),
-      "桌面普通用户实际渲染顺序应为 colab -> hosts 且不含 svc/rec：" + JSON.stringify(modsOf(uDeskHtml)));
+    ok(JSON.stringify(modsOf(uDeskHtml)) === JSON.stringify(["kpi", "projects", "tasks", "hosts"]),
+      "桌面普通用户实际渲染顺序应不含 svc/rec：" + JSON.stringify(modsOf(uDeskHtml)));
     ok(!uDeskHtml.includes('id="hmod-svc"') && !uDeskHtml.includes('id="home-svc-alert"'),
       "普通用户即使旧快照残余 D.hostcheck 也不得渲染 svc 卡或隐藏服务提醒条");
     const uDeskDrw = drw(U, "#/home/custom");
     ok(!uDeskDrw.includes('data-hmod-row="svc"'), "普通用户自定义抽屉即使快照含 hostcheck 也不得露出纯管理员 svc 模块");
     const uDeskRows = [...uDeskDrw.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
-    ok(JSON.stringify(uDeskRows) === JSON.stringify(["kpi", "projects", "tasks", "colab", "hosts", "rec"]),
-      "普通用户抽屉默认顺序应为 colab -> hosts：" + JSON.stringify(uDeskRows));
+    ok(JSON.stringify(uDeskRows) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "rec"]),
+      "普通用户抽屉默认顺序不符：" + JSON.stringify(uDeskRows));
     run(U, 'homeCustomAct("vis", {id: "svc", on: true})');
     ok(!el(U, "view").innerHTML.includes('id="hmod-svc"'), "普通用户调用 vis(svc, true) 必须被 homeModAllowed 拦截");
     U.innerWidth = 375;

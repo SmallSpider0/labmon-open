@@ -1796,6 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
     def _own_colab_pool(self, r: Route, path: str, who: U.Ident) -> bool:
         m = (
             COLAB_POOL_LEDGER_PATH.fullmatch(path)
+            or COLAB_POOL_SERIES_PATH.fullmatch(path)
             or COLAB_POOL_HOST_PATH.fullmatch(path)
             or COLAB_POOL_ADOPT_PATH.fullmatch(path)
             or COLAB_POOL_DRIVE_PATH.fullmatch(path)
@@ -2483,6 +2484,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "查询参数 since/until/limit 须为数字"})
         try:
             data = CLP.cu_ledger(unquote(m[1]), who=who, since=since, until=until, limit=limit)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, data)
+
+    def _get_colab_pool_series(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_SERIES_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        range_key = (qs.get("range") or "24h").strip()
+        try:
+            data = CLP.colab_pool_series(unquote(m[1]), who=who, range_key=range_key)
         except CLP.ColabPoolError as x:
             return self._json(x.code, {"error": x.msg})
         return self._json(200, data)
@@ -4844,6 +4857,7 @@ EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
 COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 # 统一 Colab 池详情（#1169）：GET
 COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
+COLAB_POOL_SERIES_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/series")   # Colab 池 24h/7d/30d 历史趋势（#1173）：GET
 COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
 COLAB_POOL_CONFIG_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/config")   # Colab 池配置更新（#1169）：POST
 COLAB_POOL_MEMBER_ADD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/add")      # Colab 池加成员（#1169）：POST
@@ -4991,6 +5005,7 @@ ROUTES = [
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
+    _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
     _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（#1169，仅池主）

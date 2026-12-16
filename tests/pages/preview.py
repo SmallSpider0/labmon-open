@@ -50,7 +50,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "profiles": ("overview_profiles", "project", "records", "project_events"),     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
          "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events"),     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
          "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
-         "grab": ("overview_grab", "project", "records", "project_events")}     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
+         "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
+         "colab": ("overview_colab", "project_ephemeral", "records", "project_events")}     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -399,6 +400,25 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         for rk in ("24h", "7d"):
             ser = S.pool_series(str(p["id"]), rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
             (pdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
+    # 为所有可见 Colab 池写出 24h / 7d / 30d 趋势、供给端视图与合成尾日志（#1173 离线零 404 预览）
+    cser_map = snap.get("_colab_series") or {}
+    chost_map = snap.get("_colab_host") or {}
+    for cp in snap.get("colab_pools") or []:
+        if not isinstance(cp, dict) or not cp.get("pool_id"):
+            continue
+        cpid = str(cp["pool_id"])
+        cpdir = out / "api" / "colab" / "pools" / cpid
+        cpdir.mkdir(parents=True, exist_ok=True)
+        for rk in ("24h", "7d", "30d"):
+            ser = (cser_map.get(cpid) or {}).get(rk) or S.colab_pool_series(cpid, rk, members=tuple(cp.get("members") or (cp.get("owner") or "boss",)), now=snap.get("generated") or S.NOW)
+            (cpdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
+        hview = chost_map.get(cpid) or {"ok": True, "pool_id": cpid, "is_owner": bool(cp.get("is_owner")), "provider": cp.get("provider_info") or {"online": False}, "grab": {"tasks": []}}
+        (cpdir / "host.json").write_text(json.dumps(hview, ensure_ascii=False), encoding="utf-8")
+    qlogs = snap.get("_queue_logs") or {}
+    if qlogs:
+        qdir = out / "api" / "queue"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "logs.json").write_text(json.dumps(qlogs, ensure_ascii=False), encoding="utf-8")
     return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
 
 
@@ -412,6 +432,50 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         u = urlsplit(self.path)
+        colab_pfx = self.prefix + "/api/colab/pools/"
+        if u.path.startswith(colab_pfx):
+            rest = u.path[len(colab_pfx):]
+            if rest.endswith("/series"):
+                from urllib.parse import unquote
+                cpid = unquote(rest[:-len("/series")])
+                qs = parse_qs(u.query, keep_blank_values=True)
+                rk = (qs.get("range") or ["24h"])[0].strip()
+                if rk not in ("24h", "7d", "30d"):
+                    rk = "24h"
+                fp = Path(self.translate_path(f"{colab_pfx}{cpid}/series_{rk}.json"))
+                if fp.is_file():
+                    body = fp.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            elif rest.endswith("/host"):
+                from urllib.parse import unquote
+                cpid = unquote(rest[:-len("/host")])
+                fp = Path(self.translate_path(f"{colab_pfx}{cpid}/host.json"))
+                if fp.is_file():
+                    body = fp.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+        if u.path == self.prefix + "/api/queue/log":
+            fp = Path(self.translate_path(self.prefix + "/api/queue/logs.json"))
+            qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+            key = "|".join([qs.get("project", ""), qs.get("host", ""), qs.get("jobs", ""), qs.get("job", ""), qs.get("attempt_id", "")])
+            data = json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else {}
+            hit = data.get(key) or data.get("|".join([qs.get("project", ""), qs.get("host", ""), qs.get("jobs", ""), qs.get("job", ""), ""]))
+            body = json.dumps({"ok": True, **(hit if isinstance(hit, dict) else {"text": "[离线预览合成日志]\n任务运行中…", "lines": 2, "live": True})}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         pool_pfx = self.prefix + "/api/pool/"
         if u.path.startswith(pool_pfx) and u.path.endswith("/series.json"):
             pid = u.path[len(pool_pfx):-len("/series.json")]

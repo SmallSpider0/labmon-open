@@ -1016,9 +1016,9 @@ module.exports = function register(ctx) {
     run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录态胶囊");
 
-    // 5b. #775/#917 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台告警条与唯一 #home-reconnect 契约
+    // 5b. #775/#917/#1173 统一「主机」页（#/hosts 及 3 个子 Tab）的平台告警条与唯一 #home-reconnect 契约
     for (const [label, snap, barExpected] of [["ok", OV_OK, false], ["tripped", OV_TRIP, true], ["cooldown", OV_COOL, true]]) {
-      for (const tabHash of ["#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab"]) {
+      for (const tabHash of ["#/hosts", "#/hosts/scm", "#/hosts/custom"]) {
         const OH = ovCtx(snap, RR, tabHash);
         run(OH, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
         const hh = el(OH, "view").innerHTML;

@@ -241,7 +241,7 @@ const srvOrder = () => fPools().flatMap(([p]) => poolMembers(p)).map(x => x.id);
 function hostOrder() {
   const r = route();
   if (r.kind === "hosts" && r.tab === "custom") return standaloneHosts().map(h => h.id);
-  if (r.kind === "hosts" && r.tab === "colab") return (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).map(h => h.id);
+  if (r.kind === "colab") return (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).map(h => h.id);
   const hs = D.hosts || [];
   const grps = groupHostsByPool(hs);
   return grps.some(g => g.pool) ? grps.flatMap(g => g.hosts.map(h => h.id)) : hs.map(h => h.id);
@@ -614,27 +614,6 @@ function standaloneFeedback(h) {
     + (WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "")
     + (SWK_ERR?.id === h.id ? `<div class="rn-err">${esc(SWK_ERR.m)}</div>` : "")
     + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "");
-}
-function colabTab() {
-  if (LIVE && ME && !ACC.at.me) accLoad("me");
-  const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
-  if (!M) {
-    return `<section class="card"><div class="chd wrap"><b>我的 Colab</b>${helpTip("colab_cu")}<span class="sm mut">仅本人可见</span></div>${hostsEmptyState("个人 Colab 仅在看板服务模式下可用", "经 labmon serve 登录后，可在此查看个人 CU 额度、Google Drive 空间与在线实例。")}</section>`;
-  }
-  const C = M.colab || {}, now = D.generated || Date.now() / 1000;
-  const liveN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-  const exp = colabExpireFor(C, now);
-  const st = colabSyncStale(C);
-  const dm = colabDriveMetrics(C.drive);
-  const sum = summaryStrip([
-    {k: "CU 余额", v: C.balance != null ? `${C.balance} CU` : "未同步",
-      tip: st ? st.tip : (C.updated ? `最近同步 ${ts(C.updated)}` : "运行 labmon colab sync 同步余额"),
-      warn: !!st || (C.balance != null && C.balance < 15)},
-    {k: "在线实例", v: `${liveN} 台`, tip: "当前连入看板的本人 Colab 临时实例"},
-    exp ? {k: "额度到期", v: esc(exp.text), tip: exp.tip || "", bad: exp.level === "bad", warn: exp.level === "warn"} : null,
-    dm ? {k: "Google Drive 剩", v: `${dm.fmtGb(dm.free)} GiB`, tip: `已用 ${dm.usedPct}%`, bad: dm.usedPct >= 95, warn: dm.high && dm.usedPct < 95} : null,
-  ]);
-  return `${sum}<div class="colab-page">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page", {page: true})}</div>`;
 }
 // 抽屉「现在」资源条单行（srvDrawer 与 hostDrawer 共用，唯一实现）
 const resBarRow = (l, bar, v, spk = "", lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
@@ -1082,12 +1061,11 @@ function hasScmTab() {
   const F = D.fleet, selfView = LIVE && ME && !ME.admin;
   return selfView ? !!(F && !F.error && (F.servers.length + F.mine.length > 0)) : !!F;
 }
-// 统一「主机」页选项卡栏（#/hosts、#/hosts/scm、#/hosts/custom、#/hosts/colab，#775）：胶囊计数，窄屏横向可滑不折断
+// 统一「主机」页选项卡栏（#/hosts、#/hosts/scm、#/hosts/custom，#775、#1173）：精简为 3 个，Colab 独立到一级入口 #/colab
 function hostsTabs(tab) {
   const allN = (D.hosts || []).length;
   const F = D.fleet;
   const customN = standaloneHosts().length;
-  const colabN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
   const flWarn = hasScmTab() && F && (!!F.error || fleetAlerts(true, false).length > 0);
   const tabs = [
     ["all", "全部", `<span class="ct">${allN}</span>`],
@@ -1097,7 +1075,6 @@ function hostsTabs(tab) {
     tabs.push(["scm", "平台服务器", scmN !== "" ? `<span class="ct${flWarn ? " bad" : ""}">${scmN}</span>` : ""]);
   }
   tabs.push(["custom", "独立主机", `<span class="ct">${customN}</span>`]);
-  tabs.push(["colab", "Colab", colabN ? `<span class="ct">${colabN}</span>` : ""]);
   return `<nav class="ftabs" aria-label="主机类型">${tabs.map(([k, n, c]) =>
     `<a class="ftab${k === tab ? " on" : ""}" href="#/hosts${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
   ).join("")}</nav>`;
@@ -1280,12 +1257,11 @@ function hostsScmTab() {
       <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
   return s;
 }
-// 统一「主机」顶层页入口（#/hosts[/scm|custom|colab]，#775）
+// 统一「主机」顶层页入口（#/hosts[/scm|custom]，#775、#1173）
 function hostsPage() {
   const tab = route().tab || "all";
   if (tab === "scm") return hostsScmTab();
   if (tab === "custom") return hostsCustomTab();
-  if (tab === "colab") return colabTab();
   return hostsAllTab();
 }
 // 独立顶层「共享盘」页（#/disk，管理员与普通用户入口完全一致，#775）
@@ -1341,7 +1317,10 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
-            kpi: id => "#/kpi/" + encodeURIComponent(id), colab: () => "#/colab",
+            kpi: id => "#/kpi/" + encodeURIComponent(id),
+            colabEdit: id => "#/colab/edit/" + encodeURIComponent(id),
+            colabGrab: id => "#/colab/grab/" + encodeURIComponent(id),
+            logtail: q => "#/log-tail" + (q ? "?" + q : ""),
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
@@ -1366,7 +1345,9 @@ function dBackLabel(hash) {
   if (d.k === "grab") return "自动抢卡";
   if (d.k === "renew") return "批量续租";
   if (d.k === "new") return "开新的";
-  if (d.k === "colab") return "我的 Colab";
+  if (d.k === "colabedit") return "编辑 Colab 池";
+  if (d.k === "colabgrab") return "Colab 自动抢卡";
+  if (d.k === "logtail") return "任务尾日志";
   if (d.k === "arch") return "已归档";
   if (d.k === "homecust") return "自定义总览";
   if (d.k === "kpi") {

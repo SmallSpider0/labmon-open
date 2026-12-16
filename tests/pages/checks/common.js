@@ -128,7 +128,7 @@ module.exports = function register(ctx) {
     ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0'), "触屏点按钮应隐藏 #tip 且清理定时器");
 
     // 打开抽屉后显示 #tip，再 closeDrw()：即使 320ms 尚未清空 DOM，#tip 也必须立即隐藏
-    run(C, `history.replaceState = (s, t, h) => { location.hash = h; }; nav("#/colab"); flashTip({clientX: 10, clientY: 10}, "残留检查", {isConnected: true})`);
+    run(C, `history.replaceState = (s, t, h) => { location.hash = h; }; nav("#/colab/edit/colab:boss"); flashTip({clientX: 10, clientY: 10}, "残留检查", {isConnected: true})`);
     ok(run(C, 'document.getElementById("drw").classList.contains("on") && TIP.style.display === "block"'), "打开抽屉并显示提示前置失败");
     run(C, "closeDrw()");
     ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0 && !document.getElementById("drw").classList.contains("on")'), "关闭抽屉应立即隐藏 #tip");
@@ -151,7 +151,7 @@ module.exports = function register(ctx) {
     const C = accCtx(OV, ADMIN_ME, "#/host/srv-a");
     installHist(C);
     run(C, `document.getElementById("main").scrollTop = 260`);
-    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab", "colab:"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
+    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab/edit/colab:boss", "colabedit:colab:boss"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
       run(C, `nav(${JSON.stringify(href)})`);
       ok(run(C, `route().kind === "host" && route().id === "srv-a"`), `${href} 不应跳走主机底页`);
       ok(run(C, `DKEY === ${JSON.stringify(dk)} && document.getElementById("drw").classList.contains("on")`), `${href} 未打开抽屉 ${dk}`);
@@ -188,7 +188,7 @@ module.exports = function register(ctx) {
     // 6) 直达抽屉书签（无底页 BG===null）：回退各自默认底页，不白屏，关闭停在默认底页
     for (const [href, kind, tab, back] of [
       ["#/ext/srv-a", "home", undefined, "#/"],
-      ["#/colab", "home", undefined, "#/"],
+      ["#/colab/edit/colab%3Aboss", "colab", undefined, "#/colab"],
       ["#/hosts/scm/auto", "hosts", "scm", "#/hosts/scm"],
       ["#/pool/new", "pool", undefined, "#/pool"],
       ["#/people/OWNER", "people", undefined, "#/people"],
@@ -680,11 +680,10 @@ module.exports = function register(ctx) {
     const colabHostH = page(C, "#/host/colab-l4-1");
     has(colabHostH, 'data-hcard="page"', "主机页顶部应复用唯一主机卡 hostCard(page)");
     assertNoDangerInClickArea(colabHostH, "主机页 colab-l4-1");
-    const colabPageH = page(C, "#/hosts/colab");
-    has(colabPageH, 'data-hcard="colab"', "我的 Colab 应复用唯一主机卡 hostCard(colab)");
-    has(colabPageH, "个人付费算力，不计入组内份额", "我的 Colab 应写明 Q13 个人付费算力不计入组内份额");
-    ok(!colabPageH.includes('class="urow"'), "我的 Colab 在线实例不应再手写旧 .urow 行");
-    assertNoDangerInClickArea(colabPageH, "我的 Colab");
+    const colabPageH = page(C, "#/colab");
+    has(colabPageH, 'class="card pool-card colab-pool-card"', "Colab 独立页应复用最新版 .card.pool-card");
+    has(colabPageH, 'class="pool-ws-grid"', "Colab 独立页应复用 54:46 双栏 .pool-ws-grid");
+    ok(!colabPageH.includes('class="urow"'), "Colab 独立页在线实例不应再手写旧 .urow 行");
 
     // 5. S1（总览卡 + 侧栏借用徽标）、S2（加主机按钮统一叫「接入主机」）、顶层统一「主机」与底部「管理」（#775）
     const sideAdm = el(C, "side").innerHTML;
@@ -1385,6 +1384,7 @@ function checkUiPlainLanguage(ctx) {
     // 3. 额外专项快照：临时实例、自动抢卡（含 tripped/needs_reconcile/cleanup_failed）、全主机档案、多卡
     for (const [file, routes] of [
       ["overview_ephemeral.json", ["#/", "#/hosts/colab", "#/colab", "#/host/colab-t4-01", "#/host/colab-l4-down"]],
+      ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/grab/colab%3Aboss"]],
       ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
       ["overview_profiles.json", ["#/", "#/hosts", "#/hosts/custom"]],
     ]) {

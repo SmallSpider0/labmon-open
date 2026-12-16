@@ -9,8 +9,8 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
-   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
+/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/colab、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
+   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
 function baseRoute(r) {
@@ -27,6 +27,7 @@ function pageHref(r) {
   if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
   if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
   if (r.kind === "pool") return "#/pool";
+  if (r.kind === "colab") return "#/colab";
   if (r.kind === "disk") return "#/disk";
   if (r.kind === "people") return "#/people";
   if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
@@ -37,6 +38,7 @@ function pageHref(r) {
   return "#/";
 }
 function parseDrw(h) {
+  h = String(h || "");
   const dec = decodeURIComponent;
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
@@ -44,12 +46,14 @@ function parseDrw(h) {
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
   if ((d = h.match(/^#\/kpi\/(compute|work|lease|quota|alerts)$/))) return {drw: {k: "kpi", id: d[1]}, fallback: {kind: "home"}, pin: true};
-  if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
+  if ((d = h.match(/^#\/colab\/edit\/([^/]+)$/))) return {drw: {k: "colabedit", id: dec(d[1])}, fallback: {kind: "colab"}};
+  if ((d = h.match(/^#\/colab\/grab\/([^/]+)$/))) return {drw: {k: "colabgrab", id: dec(d[1])}, fallback: {kind: "colab"}};
+  if ((d = h.match(/^#\/log-tail(?:\?(.*))?$/))) return {drw: {k: "logtail", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
     const id = dec(d[1]), host = typeof D !== "undefined" ? (D?.hosts || []).find(x => x.id === id) : null;
     const fb = host?.pool_id ? {kind: "pool"}
-      : host && isEphemeralHost(host) ? {kind: "hosts", tab: "colab"}
+      : host && isEphemeralHost(host) ? {kind: "colab"}
       : host && isLocalDiskHost(host) ? {kind: "hosts", tab: "custom"}
       : {kind: "hosts"};
     return {drw: {k: "host", id}, fallback: fb};
@@ -70,9 +74,11 @@ function parseDrw(h) {
 function parsePage(h) {
   const dec = decodeURIComponent;
   if (h === "#/pool") return {kind: "pool"};
+  if (h === "#/colab") return {kind: "colab"};
+  if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
   if (h === "#/disk") return {kind: "disk"};
   if (h === "#/people") return {kind: "people"};
-  const hs = h.match(/^#\/hosts(?:\/(scm|custom|colab))?$/);
+  const hs = h.match(/^#\/hosts(?:\/(scm|custom))?$/);
   if (hs) return {kind: "hosts", tab: hs[1] || "all"};
   const account = h.match(/^#\/me(?:\/(security|tokens|push))?$/);
   if (account) {
@@ -664,6 +670,14 @@ function navModel(r) {
       full: poolErr ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
       sub: poolErr ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
   }
+  const cbPools = typeof colabPoolsList === "function" ? colabPoolsList() : [];
+  const cbN = typeof colabNavAlerts === "function" ? colabNavAlerts() : 0;
+  const cbLive = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
+  const cbBal = cbPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
+  const cbHasBal = cbPools.some(p => typeof p.balance === "number");
+  top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: "Colab", ab: "Colab", on: r.kind === "colab", bad: cbN,
+    full: cbPools.length ? `Colab：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbN ? `，${cbN} 条提醒` : ""}` : "Colab：个人与互信共享 Colab 池",
+    sub: cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab 池"});
   if (D.disk?.df || D.disk?.error) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
@@ -707,7 +721,7 @@ function navModel(r) {
   const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
     full: ME.admin ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）` : `我的账号：${ME.name}（${ME.role_name}）`,
     sub: ME.admin ? `${ME.role_name} · ${ME.entry_name}` : ME.role_name} : null;
-  return {top, secs, me, alN, flN: flOnlyN, dkN};
+  return {top, secs, me, alN, flN: flOnlyN, dkN, cbN};
 }
 // 项目段末尾的「已归档 N 个」（有归档的项目时才有）：打开已归档的抽屉，在那里恢复（#97）
 function archItem(r) {
@@ -795,6 +809,8 @@ function tabbarCatalog(r, nm = navModel(r)) {
   if (hosts) push("hosts", "常用功能", {...hosts, tbLabel: "主机"});
   const pool = top.find(x => x.k === "pool");
   if (pool) push("pool", "常用功能", {...pool, tbLabel: "算力池"});
+  const colab = top.find(x => x.k === "colab");
+  if (colab) push("colab", "常用功能", {...colab, tbLabel: "Colab"});
   const disk = top.find(x => x.k === "disk");
   if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
@@ -925,6 +941,7 @@ function morePanel(r, nm = navModel(r)) {
   const manageItems = secs.find(g => g.id === "manage")?.items || [];
   // 右下「更多」顶部快捷网格优先放不在底栏的高频入口，并与底栏及下方分组自动去重（#775、#1111、#1121）
   const quickCands = [
+    top.find(x => x.k === "colab"),
     top.find(x => x.k === "disk"),
     top.find(x => x.k === "pool"),
     top.find(x => x.k === "hosts"),
@@ -966,12 +983,12 @@ function morePanel(r, nm = navModel(r)) {
 document.body.classList.toggle("mini", ST.get("mini", false));
 
 let LAST_HOSTS_TAB = "";
-const HOST_TAB_LABELS = {all: "全部", scm: "平台服务器", custom: "独立主机", colab: "Colab"};
+const HOST_TAB_LABELS = {all: "全部", scm: "平台服务器", custom: "独立主机"};
 function hostBackCrumbs(h) {
+  if (h && isEphemeralHost(h)) return [{label: "Colab", href: "#/colab"}];
   const out = [{label: "主机", href: "#/hosts"}];
   let sub = "";
-  if (h && isEphemeralHost(h) && (LAST_HOSTS_TAB === "colab" || !LAST_HOSTS_TAB)) sub = "colab";
-  else if (h && isLocalDiskHost(h) && (LAST_HOSTS_TAB === "custom" || !LAST_HOSTS_TAB)) sub = "custom";
+  if (h && isLocalDiskHost(h) && (LAST_HOSTS_TAB === "custom" || !LAST_HOSTS_TAB)) sub = "custom";
   else if (LAST_HOSTS_TAB === "scm" && hasScmTab()) sub = "scm";
   if (sub && HOST_TAB_LABELS[sub]) out.push({label: HOST_TAB_LABELS[sub], href: "#/hosts/" + sub});
   return out;
@@ -1008,6 +1025,8 @@ function topbar(r) {
   } else if (r.kind === "pool") {
     title = "算力池";
     extra = poolNewBtn("mini-btn pri");
+  } else if (r.kind === "colab") {
+    title = "Colab";
   } else if (r.kind === "disk") {
     title = "共享盘";
   } else if (r.kind === "people") {

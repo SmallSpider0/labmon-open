@@ -870,15 +870,15 @@ module.exports = function register(ctx) {
     has(alMan, "已手动停用"); ok(!alMan.includes("看板会自动拉起"), "手动停用不应提示自动拉起");
   });
   ta("overview", "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航", async () => {
-    // 1. 「Colab」独立子页（#/hosts/colab）：复用唯一 myColabBody，无头 CLI 命令块已移除；「我的账号（#/me）」不再重复展示 Colab
+    // 1. 「Colab」一级页（#/colab，旧 #/hosts/colab 自动重定向）：复刻新版 .card.pool-card，无头 CLI 命令块已移除；「我的账号（#/me）」不再重复展示 Colab
     const colabCtx = mkCtx(ovSrc, OV, {hash: "#/hosts/colab", filename: "overview.js", path: "/pfx/"});
     const colabHtml = page(colabCtx, "#/hosts/colab");
-    clean(colabHtml, "Colab 独立子页");
-    has(colabHtml, "我的 Colab"); has(colabHtml, "尚未同步余额");
-    ok(!colabHtml.includes("默认关闭") && !colabHtml.includes("开启总览摘要"), "Colab 独立子页不应再显示手动开关与默认关闭字样");
-    has(colabHtml, "近期使用情况"); has(colabHtml, "近 7 天"); has(colabHtml, "近 30 天");
-    ok(!colabHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再保留 google-colab-cli 无头接入命令块");
-    ok(!colabHtml.includes('href="api/client/ephemeral.py"'), "我的 Colab 不应再保留 labmon_ephemeral.py 下载链接");
+    clean(colabHtml, "Colab 独立一级页");
+    has(colabHtml, "Colab 算力池");
+    ok(run(colabCtx, 'route().kind === "colab"'), "#/hosts/colab 应自动收敛至 colab 顶层页");
+    ok(!colabHtml.includes("默认关闭") && !colabHtml.includes("开启总览摘要"), "Colab 页不应再显示手动开关与默认关闭字样");
+    ok(!colabHtml.includes("google-colab-cli 无头接入"), "Colab 页不应再保留 google-colab-cli 无头接入命令块");
+    ok(!colabHtml.includes('href="api/client/ephemeral.py"'), "Colab 页不应再保留 labmon_ephemeral.py 下载链接");
     const meHtml = page(colabCtx, "#/me");
     ok(!meHtml.includes("我的 Colab"), "#/me 收口后不应再重复渲染我的 Colab");
 
@@ -1534,7 +1534,7 @@ module.exports = function register(ctx) {
       ok(!extNew.includes(oldLbl), "不应残留旧 6 选项文案：" + oldLbl);
     }
     has(extNew, "Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入");
-    has(extNew, 'data-drw="#/colab">查看 Colab 额度</button>');
+    has(extNew, 'href="#/colab">前往 Colab 页</a>');
     has(extNew, "ext4");
     ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认个人电脑场景时手动表单应同步初始化为 agent + none");
     has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');
