@@ -1411,6 +1411,21 @@ function registerProjectSharedPool(ctx) {
     has(tp, `sh_y（${dy} · ${run(A, "hostShort(hostOf(\"srv-b\"))")}）`, "在别的成员上的尝试同样画在池那条车道上：" + (tp.match(/.{0,80}sh_y.{0,40}/) || [""])[0]);
     ok(run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "srv-b").length`) === 0 && run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "pool").length`) === 2, "rowAtt 按 onRow 归到池那一行");
   });
+  t("project", "Colab 池热卡在两种时间线视图中均只显示逻辑车道", () => {
+    const d = J("project_shared.json"), id = "colab:demo", vm = "labmon-pool-demo", lid = id + ":jobs.txt";
+    d.hosts.push({id, pool: true, label: "示例 Colab 池"}, {id: vm, ephemeral: true, ok: true, colab_pool: id});
+    d.lanes.push({id: lid, host: id, type: "colab_pool", shared: id, pool: true, unfinished: 1});
+    d.jobs.push({id: "trial", lane: lid, host: vm, status: "running", start_ts: NOW - 60});
+    const c = pjCtx(d, EVN);
+    for (const mode of ["lane", "host"]) {
+      const rows = run(c, `(() => {
+        LS.set("tlmode", "${mode}");
+        return timelineShownHosts(NOW - 100, NOW + 100, {mode: tlMode(), showAll: true}).allShown
+          .filter(([, ls]) => ls.some(l => l.id === "${lid}")).map(([h]) => h.id);
+      })()`);
+      ok(rows.length === 1 && rows[0] === id, "Colab 池车道归属错误 " + JSON.stringify(rows));
+    }
+  });
   t("project", "#732 项目页时间线「按车道 / 按主机」视图切换、池外借用机展开与共享清单表头提示", () => {
     // 1. 无共享清单的项目页：不出现「按车道 / 按主机」切换控件
     const Plain = pjCtx(PJ, EVN);

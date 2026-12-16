@@ -828,7 +828,9 @@ def _reconcile_task_with_sessions_in_tx(
     task.pop("absorbed_by_session", None)
     task["rev"] = int(task.get("rev") or 0) + 1
     task["updated_at"] = ts
-    task["last_note"] = f"只读核对 sessions 确认 {sname or '在途会话'} 未开出，已安全重置回守候"
+    task["last_err"] = None
+    reason = att.get("failure_summary")
+    task["last_note"] = (f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试"
     if isinstance(att, dict):
         att["submit_sent"] = False
         att["refused"] = True

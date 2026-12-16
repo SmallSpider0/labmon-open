@@ -34,6 +34,17 @@ UPDATE_BANNER = (
 )
 
 
+EMPTY = "[colab] No active sessions found on server."
+TRACE = (
+    "\x1b[31m╭── Traceback (most recent call last) ──╮\x1b[0m\n"
+    '│ 315 │ typer.echo("[colab] No active sessions found on server.") │\n'
+    '│ 316 │ print("Current balance: 12, invalid_grant, offline") │\n'
+    "│ 317 │ raise RuntimeError('HTTP 412 / HTTP 429') │\n"
+    "╰─────────────────────────────────────╯\n"
+    "SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] token=sample-hidden"
+)
+
+
 def _ident(name: str, role: str = "user") -> U.Ident:
     scopes = frozenset({"read", "project", "admin"} if role == "admin" else {"read", "project"})
     return U.Ident(name, role, scopes, "token", f"tok-{name}")
@@ -139,6 +150,43 @@ class ColabCliAndServiceUnitTest(SmallTest):
         self.assertEqual(calls["stop"], 2)
         self.assertEqual(calls["sessions"], 1)
 
+    def test_traceback_frames_never_confirm_stop_or_change_classification(self) -> None:
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        for cmd in ("sessions", "stop", "new", "usage"):
+            self.assertEqual(CC.classify_error(TRACE, command=cmd), "transient")
+        plain = 'Traceback (most recent call last):\n  File "demo.py", line 5\n    print("HTTP 410")\nHTTPStatusError: 503 Service Unavailable'
+        self.assertEqual(CC.classify_error(plain), "transient")
+        self.assertEqual(CC.classify_error(TRACE + "\n" + plain.replace("503", "429")), "limited")
+        self.assertNotIn("balance", EP.parse_colab_usage(TRACE))
+        runner = mock.Mock(return_value=(1, "", TRACE))
+        res = CH.stop_colab_session(runner, "colab", "sample", wait=lambda _: None, verify_sessions=False)
+        self.assertFalse(res["confirmed"])
+        self.assertEqual(res["error_kind"], "transient")
+        self.assertNotIn("typer", res["error"])
+        self.assertEqual(runner.call_count, 3)
+        self.assertIsNotNone(CH.parse_colab_sessions(TRACE + "\n" + EMPTY, rc=1)[1])
+
+    def test_stop_and_verify_share_budget_and_retry(self) -> None:
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(CC, "_last", {}))
+        waits = []
+        seen = []
+
+        def runner(argv, timeout, stdin_text):
+            seen.append(argv[1])
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 30 if argv[1] == "sessions" else (40 if len(seen) == 1 else 60))
+            if seen.count(argv[1]) == 1:
+                return 1, "", TRACE
+            return (1, EMPTY, "") if argv[1] == "sessions" else (0, "ok", "")
+
+        res = CH.stop_colab_session(runner, "colab", "sample", wait=waits.append)
+        self.assertEqual(waits, [2, 2])
+        self.assertTrue(res["confirmed"])
+        self.assertEqual(seen, ["stop", "stop", "sessions", "sessions"])
+        usage = mock.Mock(side_effect=[(1, "", TRACE), (0, "Current balance: 10", "")])
+        self.assertEqual(CH.read_colab_usage(usage, "colab", wait=lambda _: None)[0], {"balance": 10})
+
     def test_launchd_caffeinate_and_systemd_unit_exclude_plaintext_token(self) -> None:
         tok_path = Path("/tmp/test-colab-host.token")
         args_mac = CH.build_host_run_args(
@@ -160,6 +208,36 @@ class ColabCliAndServiceUnitTest(SmallTest):
 
 class ColabGrabStateMachineTest(MediumTest):
     """复用 fleetgrab 状态原语的 Colab 池自动抢卡状态机离线确定性单测。"""
+
+    def test_transient_summary_survives_reconcile_without_alarm(self) -> None:
+        pid, actor, tok = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "demo | echo 1", actor)
+        op = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        daemon = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://board.example"], token=tok, state_path=self.tmp / "local.json",
+            runner=lambda *_: (1, "", TRACE), requester=lambda *_: (200, {}), sleep=lambda _: None,
+        )
+        with mock.patch.object(CH, "_host_log") as log:
+            ack = daemon.handle_command({"op": "new", "op_id": op["op_id"], "payload": op})
+            daemon.handle_command({"op": "stop", "op_id": "stop-test", "payload": op})
+            daemon.handle_command({"op": "launch_worker", "op_id": "launch-test", "payload": op})
+            daemon.reconcile_on_startup()
+        failures = [a.args[0] for a in log.call_args_list if "error_kind=" in a.args[0]]
+        for name in ("new", "stop", "launch_worker", "reconcile"):
+            self.assertTrue(any(name in line for line in failures), failures)
+        self.assertNotIn("sample-hidden", str(failures) + str(ack))
+        self.assertTrue(all("\n" not in f and "typer" not in f for f in failures))
+        reply = CLP.handle_grab_new_result(pid, op["op_id"], ack, t=T0 + 1)
+        CLP.handle_provider_ack(pid, {
+            "op": "sessions", "op_id": reply["reconcile_op_id"], "ok": True, "sessions": [],
+            "boot_id": "boot", "sample_seq": 2, "sample_id": "sample", "observed_at": T0 + 3,
+        }, provider_id="p1", t=T0 + 3)
+        task = CLP.get_pool_host_view(pid, who=actor, t=T0 + 4)["grab"]["tasks"][0]
+        self.assertEqual(task["status"], "waiting")
+        self.assertFalse(task.get("last_err"))
+        self.assertIn("SSLError", task["last_note"])
+        self.assertNotIn("sample-hidden", task["last_note"])
 
     def test_412_429_400_routing_and_max_err_streak_tripped(self) -> None:
         pid, alice, _ = _seed_pool_env(self)

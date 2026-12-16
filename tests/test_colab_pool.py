@@ -340,6 +340,40 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
         self.assertEqual([ln for ln in snap2["lanes"] if ln.get("host") == "colab:alice"], [])
         self.assertNotIn("colab:alice", json.dumps(snap2, ensure_ascii=False))
 
+    def test_agent_lease_lane_and_old_snapshot_project_once(self) -> None:
+        actor, pool, hid = _ident("alice"), "colab:alice", "labmon-pool-demo"
+        QCTL.new_queue(actor, "proj-a", pool, "jobs.txt")
+        QCTL.add_jobs(actor, "proj-a", pool, "jobs.txt", ["trial | echo 1"])
+        aid = CLP.record_attempt_start(pool, "proj-a", "jobs.txt", "trial", host_id=hid, instance_id="vm1", t=T0)["attempt_id"]
+        rec = {"host_id": hid, "project": "proj-a", "instance_id": "vm1", "colab_pool": pool, "state": "online"}
+        host = EP._agent_host_cfg(rec)
+        root = f"/tmp/labmon/leases/{aid}/work"
+        cfg = dict(CF.load(PJ.cfg_file("proj-a")), hosts=[host], queues=[{
+            "id": "lane1", "host": hid, "root": root, "jobs": "jobs.txt", "type": "gpu_queue",
+            "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": "",
+        }])
+        q = {"jobs": [{"name": "trial"}], "current": [{"name": "trial", "alive": True, "t0": T0}]}
+        probe = {"t": T0, "queues": {"lane1": q}, "gpus": [], "mounts": [], "checks": []}
+        for finished in (False, True):
+            if finished:
+                CLP.record_attempt_finish(aid, status="done", rc=0, t=T0 + 5)
+                q.update(current=[], marks={"trial.done": T0 + 5})
+                DB.keep_usage(hid, [{"p": "proj-a", "s": T0, "t": T0 + 5, "n": "trial", "st": "done",
+                                     "root": root, "queue": "jobs.txt", "attempt_id": aid}], t=T0 + 6)
+            snap = CL.build(cfg, {hid: (probe, None)}, PJ.out_dir("proj-a"), t=T0 + 6, ephs=[rec])
+            self.assertEqual([ln["host"] for ln in snap["lanes"]], [pool])
+            self.assertEqual(len(snap["jobs"]), 1)
+        # 旧快照已含逻辑池时也要归并，无需临时机仍在或再采集一次。
+        snap["jobs"][0].pop("instance_id", None)
+        snap["lanes"].append({"id": "old", "host": hid, "root": root, "type": "gpu_queue", "queue": "jobs.txt"})
+        snap["jobs"].append({"id": "trial", "lane": "old", "status": "done", "end_ts": T0 + 5})
+        snap["attempts"] = [{"lane": "old", "name": "trial", "t0": T0, "t1": T0 + 3}]
+        view = CLP.filter_project_snapshot_for_viewer(snap, actor)
+        self.assertEqual([ln["host"] for ln in view["lanes"]], [pool])
+        self.assertEqual(len(view["jobs"]), 1)
+        self.assertFalse(any(a["lane"] == "old" for a in view["attempts"]))
+        self.assertEqual(len(snap["lanes"]), 2)
+
     def test_waits_cross_host_after_deps_and_archive_delete_lease_guards(self) -> None:
         alice = _ident("alice")
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
@@ -1836,6 +1870,9 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             }
             res = CLP._commit_launching_card_running_in_tx(conn, "colab:alice", "alice", "labmon-pool-alice-cc", card, CLP._blank_colab_grab(), "op-cc1", T0 - 3600)
             self.assertTrue(res["launched"])
+        live = mock.Mock(return_value={"lines": ["已运行"]})
+        CLP.queue_log(alice, "proj-a", "colab:alice", "q.txt", "cpu_cold", live_log_fn=live, t=T0 - 1)
+        self.assertEqual(live.call_args.args[1]["root"], "/tmp/labmon/leases/att-cc1/work")
         CLP.record_attempt_finish("att-cc1", status="done", rc=0, t=T0)
         ser = CLP.colab_pool_series("colab:alice", who=alice, range_key="24h", t=T0)
         gh = {m["key"]: m["total_gpu_h"] for m in ser["members"]}

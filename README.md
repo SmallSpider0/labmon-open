@@ -164,7 +164,7 @@ labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线�
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用与目标池抢卡的后台执行与进度
 labmon/fleetgrab.py     目标池自动抢卡：任务持久化状态机（grab.json）、准入校验、主备切换暂停、在途预留与冲突判定
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、跨池模板装配、端口；自用主机当成组内的一台 mine
-labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、只读退避、错误分类与系统代理
+labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、幂等操作退避重试、错误分类与系统代理
 labmon/colab_drive.py   本机 Google Drive 短寿命 OAuth 刷新、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
 labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
 labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、本地幂等重启对账、两阶段停卡、低频保活与 launchd/systemd 托管

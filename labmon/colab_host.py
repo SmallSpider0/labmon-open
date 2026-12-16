@@ -55,7 +55,6 @@ DEFAULT_HEARTBEAT_S = 30.0
 DEFAULT_USAGE_SYNC_S = float(EP.COLAB_SYNC_EVERY_S)  # 15 分钟
 DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
 DEFAULT_STOP_DEADLINE_S = 90.0
-DEFAULT_READ_DEADLINE_S = 45.0
 DEFAULT_NEW_TIMEOUT_S = 90.0
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
@@ -130,7 +129,7 @@ _SESSION_ERR_RE = re.compile(
 
 def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, Any]], str | None]:
     """严格解析 `colab sessions`（仅对未匹配会话行的残余行做错误检测，防误杀 `[job-500]`；拒绝无提示空输出/配置文件缺失/错误混排，P0-03/P2-R03）。"""
-    clean = CC.strip_update_notice(output)
+    clean = CC.strip_traceback_frames(output)
     non_empty_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     if not non_empty_lines:
         return [], (clean[:240] or f"colab sessions 退出码 {rc}") if rc != 0 else "colab sessions 返回空输出（缺少无会话确认提示）"
@@ -213,17 +212,19 @@ def list_colab_sessions(
     """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
     返回 (sessions, error_or_none, error_kind)。"""
     argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config)
-    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_READ_DEADLINE_S)
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = str(exc)
-        return [], detail, CC.classify_error(detail, command="sessions")
+        kind = CC.classify_error(detail, command="sessions")
+        return [], CC.failure_summary(detail, kind), kind
     combined = "\n".join(x for x in (out, err) if x)
     sessions, parse_err = parse_colab_sessions(combined, rc=rc)
     if parse_err is None:
         return sessions, None, ""
-    return [], parse_err, CC.classify_error(combined, command="sessions")
+    kind = CC.classify_error(combined, command="sessions")
+    return [], CC.failure_summary(combined, kind), kind
 
 
 def read_colab_usage(
@@ -237,15 +238,17 @@ def read_colab_usage(
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """只读调用 `colab usage` 并解析 CU 余额/速率/活跃数（剥离 0.8.0 更新提示并支持 transient 有界重试）。"""
     argv = CR.build_colab_argv(colab_bin, "usage", colab_config=colab_config)
-    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_READ_DEADLINE_S)
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = str(exc)
-        return None, detail, CC.classify_error(detail, command="usage")
-    combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
+        kind = CC.classify_error(detail, command="usage")
+        return None, CC.failure_summary(detail, kind), kind
+    combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
     if rc != 0:
-        return None, combined or f"colab usage 退出码 {rc}", CC.classify_error(combined, command="usage")
+        kind = CC.classify_error(combined, command="usage")
+        return None, CC.failure_summary(combined, kind), kind
     parsed = EP.parse_colab_usage(combined)
     if not parsed:
         return None, "无法解析 colab usage 输出", CC.classify_error(combined, command="usage")
@@ -265,21 +268,20 @@ def stop_colab_session(
 ) -> dict[str, Any]:
     """两阶段幂等 `colab stop`：在 deadline 预算内对 SSLError 等瞬断做有界重试，随后复查 sessions 确权消失。"""
     eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
+    # 给第二阶段留出复核窗口，两阶段各自的锁等待、子进程与退避都计入总预算。
+    left = max(0.0, eff_deadline - time.monotonic())
+    stop_deadline = eff_deadline - min(30.0, left / 3) if verify_sessions else eff_deadline
     argv = CR.build_colab_argv(colab_bin, "stop", colab_config=colab_config, server=session_name)
     try:
-        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=stop_deadline, idempotent=True)
     except (OSError, subprocess.SubprocessError) as exc:
-        detail = str(exc)
+        rc, out, err = -1, "", str(exc)
+    combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
+    if rc != 0 and not _NO_SESSIONS_RE.fullmatch(combined):
+        kind = CC.classify_error(combined, command="stop")
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
-            "error": detail, "error_kind": CC.classify_error(detail, command="stop"),
-        }
-    combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
-    if rc != 0 and not _NO_SESSIONS_RE.search(combined):
-        return {
-            "ok": False, "confirmed": False, "session_name": session_name,
-            "error": combined or f"colab stop 退出码 {rc}",
-            "error_kind": CC.classify_error(combined, command="stop"),
+            "error": CC.failure_summary(combined, kind), "error_kind": kind,
         }
     if not verify_sessions:
         return {"ok": True, "confirmed": True, "session_name": session_name}
@@ -795,6 +797,12 @@ class ColabHostDaemon:
         """先落盘 pending_acks 再向看板发送 ACK；仅 200 或 400/403 不可重试错才清理，断网/503 自动留盘补发（P1-04/P1-Q04）。"""
         clean_ack = dict(ack)
         clean_ack.pop("_done_at", None)
+        op = clean_ack.get("op")
+        if not clean_ack.get("ok") and op in ("new", "stop", "launch_worker", "sessions"):
+            kind = str(clean_ack.get("error_kind") or "other")
+            clean_ack["error"] = CC.failure_summary(str(clean_ack.get("error") or ""), kind)
+            phase = "reconcile " if clean_ack.get("reconciled") or op == "sessions" else ""
+            _host_log(f"{phase}{op} 失败 error_kind={kind}，{clean_ack['error']}")
         if str(clean_ack.get("op") or "") != "sessions":
             clean_ack.setdefault("provider_boot_id", self._boot_id)
             cur_sseq = self.state.sample_seq()
@@ -916,7 +924,7 @@ class ColabHostDaemon:
         self._flush_pending_acks()
         sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
-            _host_log(f"启动对账读取 sessions 失败（{ls_kind}）：{ls_err[:120]}")
+            _host_log(f"reconcile 启动对账失败 error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
         by_name = {s["name"]: s for s in sessions if s.get("name") != "?"}
         has_amb = _has_ambiguous_sessions(sessions)
@@ -1047,6 +1055,7 @@ class ColabHostDaemon:
                 hb_sessions = []
                 hb_ok = False
                 hb_err = fresh_err
+                _host_log(f"reconcile 停卡后复核失败 error_kind={_fresh_kind}，{fresh_err}")
         _host_log(f"启动对账完成（pool={self.pool_id} sessions={len(hb_sessions)} reconciled_ops={len(reconciled_ops)} ambiguous={has_amb}）")
         self.send_heartbeat(
             sessions=hb_sessions,
@@ -1070,21 +1079,21 @@ class ColabHostDaemon:
             "op": "new", "session_name": sname, "accel": accel, "high_mem": high_mem,
             "started_at": round(now, 3), "control_gen": control_gen,
         })
-        _host_log(f"执行抢卡 new：op_id={op_id} session={sname} accel={accel} high_mem={high_mem}")
+        _host_log(f"执行抢卡 new：op_id={op_id} accel={accel} high_mem={high_mem}")
         argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem, colab_config=self.colab_config)
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False)
         except (OSError, subprocess.SubprocessError) as exc:
             detail = str(exc)
             kind = CC.classify_error(detail, command="new")
-            return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname, "error": detail, "error_kind": kind}
-        combined = CC.strip_update_notice("\n".join(x for x in (out, err) if x))
+            return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname, "error": CC.failure_summary(detail, kind), "error_kind": kind}
+        combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
         if rc != 0:
             kind = CC.classify_error(combined, command="new")
             code_map = {"capacity": 412, "limited": 429, "ineligible": 400}
             return {
                 "op_id": op_id, "op": "new", "ok": False, "session_name": sname,
-                "error": combined or f"colab new 退出码 {rc}", "error_kind": kind,
+                "error": CC.failure_summary(combined, kind), "error_kind": kind,
                 **({"http_code": code_map[kind]} if kind in code_map else {}),
             }
         self.state.note_managed_session(sname, {"managed": True, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
@@ -1220,7 +1229,7 @@ class ColabHostDaemon:
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
             "log": log_path, "started_at": round(self.clock(), 3),
         })
-        _host_log(f"启动远端统一 Agent：op_id={op_id} session={sname} host={hid} project={proj}")
+        _host_log(f"启动远端统一 Agent：op_id={op_id}")
         try:
             started = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_detached", remote_args,
@@ -1229,7 +1238,10 @@ class ColabHostDaemon:
         except CR.ProbeError as exc:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(exc), "error_kind": exc.kind}
         if started.get("error"):
-            return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(started["error"]), "error_kind": "other"}
+            detail = str(started["error"])
+            kind = CC.classify_error(detail, command="exec")
+            return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid, "instance_id": iid,
+                    "error": CC.failure_summary(detail, kind), "error_kind": kind}
         valid_pid = _valid_remote_pid(started.get("pid"))
         pid = valid_pid or 0
         self.state.note_managed_session(sname, {
@@ -1259,7 +1271,7 @@ class ColabHostDaemon:
             "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid,
             "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
         })
-        _host_log(f"执行两阶段停卡 stop：op_id={op_id} session={sname}")
+        _host_log(f"执行两阶段停卡 stop：op_id={op_id}")
         res = stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config, wait=self.sleep)
         if res.get("confirmed"):
             sid, sseq, obs_at = self._next_sample_meta()
@@ -1444,10 +1456,10 @@ class ColabHostDaemon:
             out.append(res)
             ka_st = str(res.get("status") or "")
             if ka_st == "probe_error":
-                _host_log(f"保活探测瞬断（不触发停卡）：session={sname} kind={res.get('error_kind')}")
+                _host_log(f"保活探测瞬断（不触发停卡），error_kind={res.get('error_kind')}")
                 self.state.note_managed_session(sname, {"last_keepalive_at": round(now, 3)})
             elif ka_st in ("process_dead", "reclaimed"):
-                _host_log(f"保活探测确认会话失效：session={sname} status={ka_st}")
+                _host_log(f"保活探测确认会话失效，status={ka_st}")
                 if ka_st == "reclaimed":
                     self.state.drop_managed_session(sname)
                 self._deliver_ack(ka_id, res, record_completed=False)
@@ -1472,7 +1484,7 @@ class ColabHostDaemon:
         code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0, min_hop_timeout=min_hop)
         if code != 200:
             self._fail_streak += 1
-            _host_log(f"长轮询失败（code={code} streak={self._fail_streak}）：{str(data.get('error') or '')[:120]}")
+            _host_log(f"长轮询失败（code={code} streak={self._fail_streak}）：{CC.failure_summary(str(data.get('error') or ''))}")
             return []
         self._fail_streak = 0
         cmds = data.get("commands") if isinstance(data.get("commands"), list) else []
@@ -1545,7 +1557,7 @@ class ColabHostDaemon:
             try:
                 self.send_heartbeat(include_usage=False)
             except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
-                _host_log(f"独立心跳线程异常：{str(exc)[:120]}")
+                _host_log(f"独立心跳线程异常：{CC.failure_summary(str(exc))}")
 
     def _keepalive_loop(self) -> None:
         """清单 10（P1-V06）：独立后台低频保活线程，即使单卡探测阻塞或慢重试也绝不拖慢心跳线程或长轮询。"""
@@ -1556,7 +1568,7 @@ class ColabHostDaemon:
             try:
                 self.keepalive_due_sessions()
             except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
-                _host_log(f"独立保活线程异常：{str(exc)[:120]}")
+                _host_log(f"独立保活线程异常：{CC.failure_summary(str(exc))}")
 
     def _stats_loop(self) -> None:
         """点 8（P1-N04）：独立后台低频统计线程，异步刷新 usage 与 Drive 空间缓存，绝不拖慢周期心跳。"""
@@ -1571,7 +1583,7 @@ class ColabHostDaemon:
             try:
                 self._refresh_usage_and_drive_cache(force=False)
             except Exception as exc:  # noqa: BLE001 — 统计线程异常记日志不退出线程
-                _host_log(f"独立统计线程异常：{str(exc)[:120]}")
+                _host_log(f"独立统计线程异常：{CC.failure_summary(str(exc))}")
 
     def run_forever(self, *, once: bool = False) -> int:
         """前台主循环：重启对账 + 独立纯心跳线程 + 独立保活线程 + 独立低频统计线程（四链路解耦，P1-Q05/P1-V06/P1-N04）+ 长轮询 + 失败指数退避。"""

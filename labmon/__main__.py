@@ -1484,6 +1484,8 @@ def cmd_queue(argv: list[str]) -> int:
         if a.attempt_id:
             qs.append(f"attempt_id={quote(a.attempt_id, safe='')}")
         r = _call("GET", "/api/queue/log?" + "&".join(qs))
+        if isinstance(r, dict) and not a.json and r.get("source") in ("live", "sqlite_cache"):
+            print("[labmon] " + (r.get("offline_notice") or "实时尾日志"), file=sys.stderr)
         return _queue_output(a, r, "text")
     return 2
 

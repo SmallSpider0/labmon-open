@@ -1,4 +1,4 @@
-"""本机 Colab 与 rclone 的唯一进程入口。仅显式只读探测可重试。"""
+"""本机 Colab 与 rclone 的唯一进程入口。仅显式幂等操作可重试。"""
 from __future__ import annotations
 
 import os
@@ -11,6 +11,7 @@ from typing import Callable, Optional, Sequence, Tuple
 
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 BACKOFF = (2.0, 4.0)
+READ_DEADLINE_S = 45.0
 MIN_INTERVAL = 0.2
 PROXY_TTL = 20.0
 _proxy_lock = threading.Lock()
@@ -25,7 +26,7 @@ _MESSAGES = {
     "other": "调用失败",
 }
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _UPDATE_NOTICE_RE = re.compile(
     r"^\s*(?:\[colab\]\s*)?(?:"
     r"A new version of (?:Colab CLI|colab-cli) is available:.*|"
@@ -41,6 +42,36 @@ def strip_update_notice(text: str) -> str:
     """剥离 google-colab-cli 0.8.0+ 混入 stdout/stderr 的版本更新提示行与 ANSI 转义（唯一实现）。"""
     clean = _ANSI_RE.sub("", text or "")
     kept = [ln for ln in clean.splitlines() if not _UPDATE_NOTICE_RE.match(ln)]
+    return "\n".join(kept).strip()
+
+
+def strip_traceback_frames(text: str) -> str:
+    """保留 CLI 正文与异常链末端。Rich 框内的源码、局部变量和 Python 缩进帧均不可信。"""
+    kept: list[str] = []
+    frame = ""
+    start = None
+    for line in strip_update_notice(text).splitlines():
+        stripped = line.strip()
+        if frame == "rich":
+            if stripped.startswith("╰") and stripped.endswith("╯"):
+                frame = ""
+            continue
+        if stripped.startswith("╭") and "Traceback" in stripped:
+            frame = "rich"
+        elif stripped.startswith("Traceback (most recent call last)"):
+            frame = "python"
+        elif frame == "python" and (not stripped or line[0].isspace()):
+            continue
+        else:
+            frame = ""
+            kept.append(line)
+            continue
+        if start is None:
+            start = len(kept)
+        else:
+            del kept[start:]
+    if start is not None and not any(ln.strip() for ln in kept[start:]):
+        kept.append("Traceback 不完整")
     return "\n".join(kept).strip()
 
 
@@ -65,7 +96,7 @@ def _map_http_code(code: str, command: str) -> str:
 
 
 def classify_error(detail: str, *, command: str = "") -> str:
-    s = strip_update_notice(detail).lower()
+    s = strip_traceback_frames(detail).lower()
     m = _HTTP_CODE_RE.search(s)
     if m:
         return _map_http_code(m[1] or m[2] or m[3] or m[4], command)
@@ -86,13 +117,33 @@ def classify_error(detail: str, *, command: str = "") -> str:
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
-            r"ssl|tls|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
+            r"ssl|tls|maxretryerror|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
         return "transient"
     return "other"
 
 
 def diagnostic(detail: str, *, command: str = "") -> str:
     return _MESSAGES[classify_error(detail, command=command)]
+
+
+def failure_summary(detail: str, kind: str = "") -> str:
+    """只输出固定诊断、已知异常名与错误码，避免回显 URL、命令、凭据或远端原文。"""
+    clean = strip_traceback_frames(detail)
+    label = _MESSAGES.get(kind) or {
+        "lost": "未找到在途操作结果", "timeout": "操作超时", "config": "启动参数不完整",
+        "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
+    }.get(kind) or diagnostic(clean)
+    for reason in ("仍存在于活跃列表中", "远端输出缺少结果标记", "远端输出不完整", "远端 JSON 解析失败",
+                   "远端返回含敏感信息", "启动参数含敏感信息", "无法解析 colab usage 输出", "复核 sessions 失败"):
+        if reason in clean:
+            label = f"{reason} · {label}"
+            break
+    marks = re.findall(
+        r"\b(?:SSLError|SSLEOFError|ProxyError|MaxRetryError|HTTPStatusError|TimeoutExpired|ReadTimeout|ConnectTimeout|"
+        r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
+        r"400|401|403|410|412|429|500|502|503|504)\b", clean,
+    )
+    return " · ".join([label, *list(dict.fromkeys(marks))[-3:]])
 
 
 def parse_proxy(output: str) -> dict[str, str]:
@@ -198,11 +249,14 @@ def _call(argv: Sequence[str], invoke: Callable[[float | None], tuple[int, str, 
             rem = None if deadline is None else (deadline - time.monotonic())
             if rem is not None and rem <= 0:
                 return -1, "", "timeout"
+            # 幂等命令首轮最多用掉约三分之二，慢超时后仍留一次退避与重试。
+            if probe and cmd in _IDEMPOTENT_COLAB_CMDS and rem is not None and delay and delay == BACKOFF[0] and rem > 3 * delay:
+                rem *= 2 / 3
             _last[key] = time.monotonic()
             try:
                 rc, out, err = invoke(rem)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                if not probe or not delay or classify_error(str(exc), command=cmd) != "transient":
+                if not probe or not delay or (not isinstance(exc, subprocess.TimeoutExpired) and classify_error(str(exc), command=cmd) != "transient"):
                     raise
                 if deadline is not None and (deadline - time.monotonic()) <= delay:
                     raise

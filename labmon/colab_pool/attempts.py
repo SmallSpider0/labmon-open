@@ -20,10 +20,10 @@ from .billing import (
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
-    ColabPoolError, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, LOG_MAX_BYTES, USER_ID_RE, _ACCEL_CANON,
+    ColabPoolError, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
-    _provider_sample_baseline, _queue_outbox_in_tx, _truncate_utf8_tail, canonical_pool_id, colab_pool_id,
+    _provider_sample_baseline, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name,
 )
 from .pools import _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated
@@ -352,6 +352,7 @@ def _record_attempt_finish_in_tx(
     ).fetchone()
     if arow is None:
         raise ColabPoolError(404, f"找不到执行尝试 {attempt_id}")
+    log_text, last_line = _extract_ephemeral_job_log({"log_text": log_text, "last_line": last_line})
     job_id = int(arow[0]) if arow[0] is not None else None
     old_st = str(arow[4])
     # CAS：仅允许 running/stopping 迁入终态，绝不改写已终态尝试
@@ -455,9 +456,9 @@ def _extract_ephemeral_job_log(job_rec: Mapping[str, Any] | None) -> tuple[str |
                 raw_text = None
     log_text: str | None = None
     if isinstance(raw_text, str) and raw_text.strip():
-        log_text, _ = _truncate_utf8_tail(raw_text, LOG_MAX_BYTES)
+        log_text = log_snapshot(raw_text)
     raw_last = job_rec.get("last_line")
-    last_line = str(raw_last).strip()[:500] if isinstance(raw_last, str) and raw_last.strip() else None
+    last_line = log_snapshot(str(raw_last).strip())[:500] if isinstance(raw_last, str) and raw_last.strip() else None
     if last_line is None and log_text:
         for ln in reversed(log_text.splitlines()):
             s = ln.strip()
@@ -745,11 +746,37 @@ def pool_for_project(pid: str, owner: str | None = None) -> str | None:
     return None
 
 
+def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
+    """提取同步记录顶层声明的租约 attempt_id 与 pool_lease 摘要，供日志/终态防串账核对（P0-A）。"""
+    pl = rec.get("pool_lease") if isinstance(rec.get("pool_lease"), Mapping) else None
+    pl_aid = str(pl.get("attempt_id") or "").strip() if pl else ""
+    rec_aid = str(rec.get("attempt_id") or "").strip()
+    return (pl_aid or rec_aid or None), pl
+
+
+def _save_tail_in_tx(conn: sqlite3.Connection, aid: str, text: str, last: str | None, now: float) -> int:
+    """只同步仍在执行的尝试，重跑后不得覆盖新任务的末行。"""
+    cur = conn.execute(
+        "UPDATE colab_attempts SET log_text = ?, last_line = COALESCE(?, last_line), log_mtime = ? "
+        "WHERE attempt_id = ? AND status IN ('running', 'stopping')",
+        (text, last, now, aid),
+    )
+    if cur.rowcount:
+        conn.execute(
+            "UPDATE colab_jobs SET log_tail = ?, last_line = COALESCE(?, last_line), log_mtime = ?, updated_at = ? "
+            "WHERE job_id = (SELECT job_id FROM colab_attempts WHERE attempt_id = ?) "
+            "AND current_attempt_id = ? AND status IN ('running', 'stopping')",
+            (text, last, now, now, aid, aid),
+        )
+    return cur.rowcount
+
+
 def _online_pool_agent_host(
     hid: str,
     instance_id: str | None = None,
     *,
     t: float | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any] | None:
     """若目标 Colab 池临时 Agent 当前在线且 instance_id 匹配，返回可供 link_for 使用的宿主配置。"""
     if not hid:
@@ -761,6 +788,10 @@ def _online_pool_agent_host(
         return None
     if instance_id and rec.get("instance_id") and str(rec["instance_id"]) != str(instance_id):
         return None
+    if attempt_id:
+        scope, pl = _sync_lease_scope_aid(rec)
+        if (scope and scope != attempt_id) or (pl and pl.get("warm_state") == "warm_idle"):
+            return None
     if not AG.is_online(hid, t=t):
         return None
     return EP.active_agent_host(hid, t=t)

@@ -37,7 +37,6 @@ from .worker import pure as WP
 
 _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
 _END_MARK = "__LABMON_RELAY_JSON_END__"
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 DEFAULT_PROBE_TIMEOUT = 30.0
 FIRST_PROBE_TIMEOUT_MIN = 45.0
@@ -218,7 +217,7 @@ def build_colab_argv(
 
 def parse_marked_json(text: str) -> dict[str, Any]:
     """从 colab exec 输出里去掉 ANSI 与前后杂音，取标记之间的 JSON 对象。"""
-    clean = _ANSI_RE.sub("", text or "")
+    clean = CC.strip_traceback_frames(text)
     s_idx = clean.rfind(_BEGIN_MARK)
     if s_idx < 0:
         raise ProbeError("远端输出缺少结果标记")
@@ -242,7 +241,9 @@ def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> N
             json.dump(env, stream)
         rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout)
         if rc:
-            raise ProbeError("colab upload " + CC.diagnostic(err or out))
+            detail = err + "\n" + out
+            kind = CC.classify_error(detail, command="upload")
+            raise ProbeError("colab upload " + CC.failure_summary(detail, kind), kind)
     finally:
         os.unlink(path)
 
@@ -280,7 +281,8 @@ def exec_source_with_env(
         rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
         if rc:
             detail = err + "\n" + out
-            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.diagnostic(detail, command="exec"), CC.classify_error(detail, command="exec"))
+            kind = CC.classify_error(detail, command="exec")
+            raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
         result = parse_marked_json(out + "\n" + err)
         if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
             raise ProbeError("远端返回含敏感信息，已丢弃")
@@ -288,7 +290,8 @@ def exec_source_with_env(
             remote_path = None
         return result
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ProbeError("Colab " + CC.diagnostic(str(exc)), CC.classify_error(str(exc))) from None
+        kind = CC.classify_error(str(exc), command="exec")
+        raise ProbeError("Colab " + CC.failure_summary(str(exc), kind), kind) from None
     finally:
         if remote_path:
             # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
@@ -466,7 +469,8 @@ class ColabRelay:
         """释放远端实例：本机 colab [--config P] stop [-s S]（EphemeralTracker 的 releaser）。"""
         argv = build_colab_argv(self.colab_bin, "stop", colab_config=self.colab_config, server=self.server)
         try:
-            rc, out, err = CC.colab(self._runner, argv, max(30.0, self.probe_timeout))
+            rc, out, err = CC.colab(self._runner, argv, max(30.0, self.probe_timeout),
+                                    deadline=time.monotonic() + max(30.0, self.probe_timeout), idempotent=True)
         except (OSError, subprocess.SubprocessError) as exc:
             print("[labmon-colab-relay] 本机执行 colab stop 失败：{}".format(CC.diagnostic(str(exc))), file=sys.stderr, flush=True)
             return
