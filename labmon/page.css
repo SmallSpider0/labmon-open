@@ -335,3 +335,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 .htip-x:hover { background: var(--soft); color: var(--fg); }
 .htip-def { margin: 0 0 6px; color: var(--fg); }
 .htip-pts { margin: 0; padding-left: 16px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
+/* 全站唯一「未配手机推送」场景化引导轻提示条（#1213） */
+.push-rec-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 12px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere;
+                border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+.push-rec-body { flex: 1 1 240px; min-width: 0; color: var(--fg); }
+.push-rec-title { font-weight: 600; color: var(--fg); margin-right: 6px; }
+.push-rec-reason { color: var(--muted); }
+.push-rec-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }

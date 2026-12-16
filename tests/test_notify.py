@@ -929,6 +929,41 @@ class SessionNotifyAPITest(_SessionFixture, MediumTest):
             self.RC.reserve_session_notify("boss1", "pa-101", admin=True, now=t0 + 2000)
         self.assertIn("100", str(cm3.exception))
 
+    def test_me_push_configured_readonly_and_redacted(self):
+        """#1213：_me() 复用 service.push_view 透出只读布尔字段 push_configured，浏览器与令牌会话均正确且零秘钥泄露。"""
+        import types
+        from labmon import serve as SV
+        h = SV.Handler.__new__(SV.Handler)
+        board = types.SimpleNamespace(ephemeral_urls=[], lan_hosts=[], public_hosts=[], public_url="", ca_cert="")
+        h.server = types.SimpleNamespace(entry="lan", board=board)
+        h._client_skill_changes = lambda _c: None
+        h._client_tokens = lambda _t: None
+        h._board_urls_info = lambda: {"lan": None, "public": None, "public_exact": False, "has_ca": False}
+        who_sess = self.U.Ident("amy", "user", frozenset({self.U.ACCOUNT, "project", "read"}), "session", "k-sess")
+        who_tok = self.U.Ident("amy", "user", frozenset({"project", "read"}), "token", "k-tok")
+        # 1. 未配置推送：浏览器与令牌会话均返回 push_configured=False
+        m_sess0 = h._me(who_sess)
+        m_tok0 = h._me(who_tok)
+        self.assertIs(m_sess0["push_configured"], False)
+        self.assertIs(m_sess0["push"]["set"], False)
+        self.assertIs(m_tok0["push_configured"], False)
+        self.assertNotIn("push", m_tok0)
+        # 2. 经真实上游 set_user_push 配置带加密密钥的 Bark：均返回 True 且严禁泄露密钥原文
+        S.set_user_push("amy", {"push": "bark", "bark": {"key": "BARK_SECRET_999", "encrypt_key": ENC_KEY}})
+        m_sess1 = h._me(who_sess)
+        m_tok1 = h._me(who_tok)
+        self.assertIs(m_sess1["push_configured"], True)
+        self.assertIs(m_sess1["push"]["set"], True)
+        self.assertIs(m_tok1["push_configured"], True)
+        self.assertNotIn("push", m_tok1)
+        for payload in (json.dumps(m_sess1, ensure_ascii=False), json.dumps(m_tok1, ensure_ascii=False)):
+            self.assertNotIn("BARK_SECRET_999", payload)
+            self.assertNotIn(ENC_KEY, payload)
+        # 3. 删除推送配置后立即恢复 False
+        S.set_user_push("amy", None)
+        self.assertIs(h._me(who_sess)["push_configured"], False)
+        self.assertIs(h._me(who_tok)["push_configured"], False)
+
 
 class SessionNotifyCliTest(_SessionFixture, LargeTest):
     def test_http_api_and_cli_notify_send(self):

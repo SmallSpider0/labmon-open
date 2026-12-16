@@ -3609,3 +3609,82 @@ function logTailRenderBody(st) {
     ? `<div class="sm mut logtail-foot">最近刷新：${ts(st.fetchedAt)}${data?.lines ? ` · 共 ${data.lines} 行` : ""}</div>` : "";
   return `<div class="logtail-wrap">${tools}${banner}${body}${foot}</div>`;
 }
+
+/* ---------- 全站唯一「未配手机推送」场景化引导组件（#1213） ---------- */
+const PUSH_REC_STO = mkStore("labmon_push_dismiss_");
+/** @type {Set<string>} */
+const PUSH_REC_MEM = new Set();
+
+/**
+ * 统一判定当前登录用户是否已配置手机推送（优先读 ME.push?.set，其次 ME.push_configured；未登录返回 null）。
+ * @param {any} [me]
+ * @returns {boolean | null}
+ */
+function isPushConfigured(me = null) {
+  const m = me || (typeof ACC !== "undefined" && ACC?.me) || (typeof ME !== "undefined" ? ME : null);
+  if (!m) return null;
+  if (typeof m.push?.set === "boolean") return m.push.set;
+  if (typeof m.push_configured === "boolean") return m.push_configured;
+  return false;
+}
+
+/**
+ * 读取某引导场景是否已点击「暂不提示」（经唯一 mkStore 读 localStorage，兼容无痕/禁用 storage）。
+ * @param {string} scene
+ * @returns {boolean}
+ */
+function pushRecommendDismissed(scene) {
+  const s = String(scene || "").trim();
+  if (!s) return false;
+  return PUSH_REC_MEM.has(s) || !!PUSH_REC_STO.get(s, false);
+}
+
+/**
+ * 按场景持久化「暂不提示」（经唯一 mkStore 写入 labmon_push_dismiss_<scene> 并同步内存兜底集合）。
+ * @param {string} scene
+ */
+function dismissPushRecommend(scene) {
+  const s = String(scene || "").trim();
+  if (!s) return;
+  PUSH_REC_MEM.add(s);
+  PUSH_REC_STO.set(s, 1);
+}
+
+/**
+ * 全站唯一「未配手机推送」场景化引导轻提示条（#1213）：
+ * - 已配置手机推送、未登录（或离线 file://）、或当前 scene 已点击「暂不提示」时静默返回空串；
+ * - 未配置时渲染视觉克制的轻提示条，含场景说明、「去配手机推送 →」（默认直达 #/me/push）与「暂不提示」。
+ * @param {{scene: string, reason: string, title?: string, href?: string, ctaLabel?: string, dismissLabel?: string, cls?: string, me?: any}} opts
+ * @returns {string}
+ */
+function pushRecommendBanner(opts) {
+  if (!LIVE || !opts || typeof opts !== "object") return "";
+  const scene = String(opts.scene || "").trim();
+  const reason = String(opts.reason || "").trim();
+  if (!scene || !reason) return "";
+  if (isPushConfigured(opts.me) !== false) return "";
+  if (pushRecommendDismissed(scene)) return "";
+  const title = opts.title === undefined ? "建议配置手机推送" : String(opts.title || "").trim();
+  const rawHref = String(opts.href || "#/me/push").trim();
+  const href = /^(?:#\/|\/(?!\/)|\.{1,2}\/|https?:\/\/)/i.test(rawHref) ? rawHref : "#/me/push";
+  const ctaLabel = String(opts.ctaLabel || "去配手机推送 →").trim() || "去配手机推送 →";
+  const dismissLabel = String(opts.dismissLabel || "暂不提示").trim() || "暂不提示";
+  const extraCls = opts.cls ? " " + esc(opts.cls) : "";
+  return `<div class="push-rec-bar${extraCls}" role="status" data-push-rec="${esc(scene)}">`
+    + `<div class="push-rec-body">${title ? `<span class="push-rec-title">${esc(title)}</span>` : ""}<span class="push-rec-reason">${esc(reason)}</span></div>`
+    + `<div class="push-rec-acts">`
+    + `<a class="btn pri mini-btn" href="${esc(href)}" data-push-rec-go="${esc(scene)}">${esc(ctaLabel)}</a>`
+    + `<button type="button" class="btn mini-btn" data-push-rec-dismiss="${esc(scene)}">${esc(dismissLabel)}</button>`
+    + `</div></div>`;
+}
+
+document.addEventListener("click", e => {
+  const t = /** @type {Element | null} */ (e.target);
+  const btn = /** @type {HTMLElement | null} */ (t?.closest?.("[data-push-rec-dismiss]"));
+  if (!btn) return;
+  const scene = String(btn.getAttribute?.("data-push-rec-dismiss") || btn.dataset?.pushRecDismiss || "").trim();
+  if (!scene) return;
+  dismissPushRecommend(scene);
+  btn.closest?.("[data-push-rec]")?.remove?.();
+  if (typeof render === "function") render(false);
+});

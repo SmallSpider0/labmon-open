@@ -2092,4 +2092,70 @@ module.exports = function register(ctx) {
     ok(rRl?.targetAt === now + 120 && rRl?.label === "限流冷却",
       "429 限流冷却必须优先于 30s 档位冷却：" + JSON.stringify(rRl));
   });
+
+  t("overview", "#1213 Colab 共享池池主未配手机推送引导：展示/跳转/暂不提示持久化收起、已配/单人池/普通成员静默、多共享池不重复", () => {
+    const mkSnap = pools => ({...JSON.parse(JSON.stringify(OVEPH)), colab_pools: pools});
+    const basePool = {
+      pool_id: "colab:boss", owner: "boss", label: "课题组共享池",
+      members: ["boss", "amy"], shared: true, is_owner: true,
+      max_concurrent: 2, gpu_order: ["A100"], high_mem: false,
+      provider_online: true, active_leases: 0, waiting: [], waiting_total: 0,
+      job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
+      cu_summary: {total_cu: 0, by_user: {}, rows: []},
+      member_stats: [{user: "boss", role: "owner", cu_total: 0, running: 0, queued: 0}, {user: "amy", role: "member", cu_total: 0, running: 0, queued: 0}],
+    };
+    const meNoPush = {...ADMIN_ME, name: "boss", push_configured: false, push: {set: false}};
+    const meHasPush = {...ADMIN_ME, name: "boss", push_configured: true, push: {set: true, kind: "bark", target: "Bark · abc…xyz"}};
+
+    // 1. 未配推送 + 共享池池主：展示 1 条轻提示条、一步直达 #/me/push、点「暂不提示」写 localStorage 并立即收起
+    const C1 = mkCtx(ovSrc, mkSnap([basePool]), {hash: "#/colab", filename: "overview.js", me: meNoPush});
+    C1.RR = RR;
+    const h1 = page(C1, "#/colab");
+    clean(h1, "#1213 共享池池主未配推送");
+    has(h1, 'data-push-rec="colab_shared_owner"', "共享池池主未配推送应展示轻提示条");
+    has(h1, 'href="#/me/push"', "应提供一步直达 #/me/push 的配置按钮");
+    has(h1, "去配手机推送 →");
+    has(h1, 'data-push-rec-dismiss="colab_shared_owner"');
+    // 点击「暂不提示」：持久化 localStorage 并原地收起
+    const disBtn = {dataset: {pushRecDismiss: "colab_shared_owner"}, tagName: "BUTTON", getAttribute: k => k === "data-push-rec-dismiss" ? "colab_shared_owner" : null, closest: q => q === "[data-push-rec-dismiss]" ? disBtn : null};
+    ctx.fire(C1, "click", disBtn);
+    ok(C1.localStorage.getItem("labmon_push_dismiss_colab_shared_owner") === "1", "点击暂不提示应持久化至 localStorage");
+    ok(!el(C1, "view").innerHTML.includes('data-push-rec="colab_shared_owner"'), "点击暂不提示后应立即从当前视图收起");
+    // 模拟刷新页面（新上下文继承同一 localStorage）：保持静默不复现
+    const C1Reload = mkCtx(ovSrc, mkSnap([basePool]), {hash: "#/colab", filename: "overview.js", me: meNoPush});
+    C1Reload.RR = RR;
+    C1Reload.localStorage.setItem("labmon_push_dismiss_colab_shared_owner", "1");
+    ok(!page(C1Reload, "#/colab").includes('data-push-rec="colab_shared_owner"'), "刷新后已暂不提示的 scene 应继续保持静默");
+
+    // 2. 已配推送池主（含仅 push_configured: true 与 syncMyPush 实时更新）：静默不渲染
+    const C2 = mkCtx(ovSrc, mkSnap([basePool]), {hash: "#/colab", filename: "overview.js", me: meHasPush});
+    C2.RR = RR;
+    ok(!page(C2, "#/colab").includes('data-push-rec='), "已配手机推送池主必须静默不渲染");
+    const C2Sync = mkCtx(ovSrc, mkSnap([basePool]), {hash: "#/colab", filename: "overview.js", me: meNoPush});
+    C2Sync.RR = RR;
+    has(page(C2Sync, "#/colab"), 'data-push-rec="colab_shared_owner"');
+    run(C2Sync, 'syncMyPush({set: true, kind: "bark", target: "Bark · x"}); render(false);');
+    ok(!el(C2Sync, "view").innerHTML.includes('data-push-rec='), "配完推送经 syncMyPush 同步后应立即静默");
+
+    // 3. 单人池池主：静默不渲染
+    const soloPool = {...basePool, members: ["boss"], shared: false, member_stats: [{user: "boss", role: "owner", cu_total: 0, running: 0, queued: 0}]};
+    const C3 = mkCtx(ovSrc, mkSnap([soloPool]), {hash: "#/colab", filename: "overview.js", me: meNoPush});
+    C3.RR = RR;
+    ok(!page(C3, "#/colab").includes('data-push-rec='), "单人自用池不应展示共享池推送提醒");
+
+    // 4. 共享池普通成员（is_owner=false）：静默不渲染
+    const memberPool = {...basePool, is_owner: false};
+    const meMember = {...ctx.USER_ME, name: "amy", push_configured: false, push: {set: false}};
+    const C4 = mkCtx(ovSrc, mkSnap([memberPool]), {hash: "#/colab", filename: "overview.js", me: meMember});
+    C4.RR = RR;
+    ok(!page(C4, "#/colab").includes('data-push-rec='), "共享池普通成员不应展示池主推送提醒");
+
+    // 5. 多共享池池主：仅渲染 1 条，绝不重复刷屏
+    const pool2 = {...basePool, pool_id: "colab:boss2", label: "课题组共享池 2"};
+    const C5 = mkCtx(ovSrc, mkSnap([basePool, pool2]), {hash: "#/colab", filename: "overview.js", me: meNoPush});
+    C5.RR = RR;
+    const h5 = page(C5, "#/colab");
+    const cnt = (h5.match(/data-push-rec="colab_shared_owner"/g) || []).length;
+    ok(cnt === 1, "多共享池池主顶部应仅渲染 1 条引导条，实得 " + cnt);
+  });
 };

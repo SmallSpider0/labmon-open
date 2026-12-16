@@ -439,6 +439,21 @@ export interface MeResp {
   tokens?: readonly TokenView[];
   token_scopes?: readonly TokenScope[];
   scope_info?: Readonly<Record<string, readonly [string, string]>>;
+  push_configured?: boolean;
+  push?: {
+    set: boolean;
+    target?: string;
+    kind?: "bark" | "ntfy";
+    server?: string;
+    encrypted?: boolean;
+    token?: boolean;
+    mute?: readonly string[];
+    cats?: readonly {id: string; label: string; desc: string; configurable?: boolean; admin?: boolean}[];
+    session?: Record<string, unknown>;
+    session_status?: Record<string, unknown>;
+    session_quota?: Record<string, unknown>;
+    error?: string;
+  };
 }
 
 // 提交和轮询共享轮次。实例更换、过期及备用节点响应没有完整轮次。

@@ -1680,6 +1680,12 @@ function colabPage() {
     return msg + colabOnboardCard(pid, null, {standalone: true, headExtra: initBtn});
   }
   let s = msg;
+  if (pools.some(p => !!p?.is_owner && colabIsShared(p))) {
+    s += pushRecommendBanner({
+      scene: "colab_shared_owner",
+      reason: "你开启了多人共享 Colab 池；配置手机推送后，供给端离线、实例异常释卡或抢卡需人工恢复时会第一时间通知你。",
+    });
+  }
   if (pools.length > 1) {
     const totSlots = pools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
     const totMax = pools.reduce((a, p) => a + (p.max_concurrent || 1), 0);
