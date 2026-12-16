@@ -29,6 +29,7 @@
     GET  /api/admin/deploy[?diag=1]  只在内网入口：在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback；带 diag=1 另附轻量只读进程自诊 diag（#536）
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
+    POST /api/admin/tell {"project", "msg"}  管理员（admin 作用域，仅主服务，#1196）：经 records.tell 向指定活跃项目实验会话发送定向提醒并立即唤醒采集与 wait
     POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：部署核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数
     POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
     GET  /api/me 另带 commit、started：在跑的代码是哪个提交、何时启动
@@ -3750,6 +3751,29 @@ class Handler(BaseHTTPRequestHandler):
         log(f"部署通知（{who.name}）：{out['msg']}")
         return self._json(200, out)
 
+    def _api_admin_tell(self, act: str, body: dict, who: U.Ident) -> None:
+        LS.need("向实验会话发送提醒")
+        project = body.get("project")
+        if not isinstance(project, str) or not project.strip() or "\x00" in project:
+            raise U.Denied(400, "project 要是非空字符串")
+        project = project.strip()
+        if err := A.unknown_project(project, require=True):
+            raise U.Denied(404, err)
+        raw_msg = body.get("msg")
+        if not isinstance(raw_msg, str) or "\x00" in raw_msg:
+            raise U.Denied(400, "msg 要是 1 到 1000 字的非空字符串")
+        text = raw_msg.strip()
+        if not text or len(text) > 1000:
+            raise U.Denied(400, "msg 要是 1 到 1000 字的非空字符串")
+        sent = tell(project, "admin", text, src=f"管理员（{who.name}）")
+        if p := self.board.projects.get(project):
+            p.wake.set()
+        self.board.overview.wake.set()
+        log_events([{"kind": "admin_tell", "project": project, "by": who.name,
+                     "msg": f"管理员（{who.name}）向项目 {project} 发送定向提醒", "detail": sent}])
+        log(f"定向提醒（{who.name} → {project}）：{text[:80]}")
+        return self._json(200, {"ok": True, "project": project, "msg": sent})
+
     def _api_ephemeral_push(self, act: str, body: dict, who: U.Ident) -> None:
         res, wake = EP.push(body, who=who.name, who_role=who.role)
         pid = res.pop("project", None)
@@ -5054,6 +5078,7 @@ ROUTES = [
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True, handler="_api_deploy_tell"),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
+    _R("POST", r"/api/admin/tell", "admin", admin=True, handler="_api_admin_tell"),                # 管理员定向提醒指定项目的实验会话（#1196）
     _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl", handler="_api_worker"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
     # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）；本人外部主机可自助启停限流（#483）
     _R("POST", r"/api/worker/(stop|limit)", ("admin", "project", U.ACCOUNT), own="worker_ctrl", handler="_api_worker"),

@@ -8,6 +8,7 @@
     labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
     labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
+    labmon tell <项目 id> <消息...>                         管理员向指定项目的实验会话发送定向提醒（目标会话的 labmon wait / check 下一轮即可收到；要 admin 令牌）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
     labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、告警；只读）
@@ -1050,6 +1051,28 @@ READS = {"status": "项目现状：各主机与卡、各车道、运行中（进
          "records": "项目的记录（记录页里与本项目有关的：开始、失败、拉起、掉线、续租、临时指令……），新的在前"}
 
 
+def cmd_tell(argv: list[str]) -> int:
+    """labmon tell <project> <msg...>（#1196）：管理员向指定活跃项目的实验会话发送定向提醒（走 admin 令牌）。"""
+    ap = argparse.ArgumentParser(prog="labmon tell",
+                                 description="管理员向指定项目的实验会话发送定向提醒（目标会话的 labmon wait / check 下一轮即可收到）")
+    ap.add_argument("project", help="目标项目 id")
+    ap.add_argument("msg", nargs="+", help="提醒内容（支持多个词自动拼接或引号字符串，1..1000 字）")
+    a = ap.parse_args(argv)
+    project = a.project.strip()
+    text = " ".join(a.msg).strip()
+    if not project or "\x00" in project:
+        print("[labmon] project 不能为空且不能含空字符", file=sys.stderr)
+        return 3
+    if not text or "\x00" in text or len(text) > 1000:
+        print("[labmon] 提醒内容须为 1 到 1000 字的非空字符串，且不能含空字符", file=sys.stderr)
+        return 3
+    r = _call("POST", "/api/admin/tell", {"project": project, "msg": text}, admin=True, timeout=30)
+    if isinstance(r, int):
+        return r
+    print(f"[labmon] 已向项目 {r.get('project') or project} 发送提醒：{r.get('msg') or text}")
+    return 0
+
+
 def cmd_notify(argv: list[str]) -> int:
     """labmon notify test [--user 账号] [文字]（本机试推）| labmon notify send <消息> [--project ID] [--title 标题] [-c monitor.toml]（实验会话主动推送，#370）。"""
     ap = argparse.ArgumentParser(prog="labmon notify", description="手机推送：本机试推（notify test）或实验会话主动推送（notify send）")
@@ -1525,7 +1548,7 @@ def _main_parser() -> argparse.ArgumentParser:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
-    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
+    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
                     help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
@@ -1739,6 +1762,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_report(argv[1:])
     if argv[:1] == ["notify"]:
         return cmd_notify(argv[1:])
+    if argv[:1] == ["tell"]:
+        return cmd_tell(argv[1:])
     if argv[:1] == ["colab"]:
         return cmd_colab(argv[1:])
     if argv[:1] == ["queue"]:
