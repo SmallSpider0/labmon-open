@@ -476,6 +476,46 @@ module.exports = function register(ctx) {
     ok(!h.includes("迟到的口令错误") && !h.includes('data-accf="pw"'), "关闭后的请求改变了当前浮窗");
   });
 
+  ta("auth", "#1197 管理员长期有效令牌：内网勾选 admin 显示可用开关并提交 never_expire，公网禁用提示，列表标示「长期有效」", async () => {
+    const nowS = Math.round(OV.generated || 1795000000);
+    const LAN_ADM = {...ADMIN_ME, entry: "lan", entry_name: "内网入口", tokens: [
+      {id: "tperm1234567", name: "常用本机", scopes: ["admin"], t: nowS - 300, seen: nowS - 10, until: null},
+      {id: "ttemp1234567", name: "临时运维", scopes: ["admin"], t: nowS - 60, seen: null, until: nowS + 3540},
+    ]};
+    const A = accCtx(OV, LAN_ADM, "#/me/security");
+    run(A, `ACC.at.me = 1; SF = []; fetch = (u, o) => { SF.push([u, o?.body ? JSON.parse(o.body) : null]);
+      if (u === "api/tokens/add") return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve({token: "lm_perm_once", id: "tnew1", name: "本机", scopes: ["admin"], until: null, msg: "建好了"})});
+      return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(ME)}); }`);
+    let sec = page(A, "#/me/security");
+    has(sec, 'class="badge b-warn"', "长期 admin 令牌应显示「长期有效」徽章");
+    has(sec, "长期有效（无限期）", "长期 admin 令牌应标示无限期");
+    ok(!sec.split("临时运维")[1].includes("长期有效（无限期）"), "1 小时 admin 令牌不应标示无限期");
+    run(A, 'accAct("open-tok")');
+    sec = page(A, "#/me/security");
+    has(sec, 'id="acne-wrap" hidden', "默认选中非 admin 作用域时隐藏长期有效开关");
+    has(sec, "长期有效（无限期，仅限个人可信本机，可随时吊销）", "内网管理员应含可选长期有效勾选框");
+    fire(A, "change", {type: "radio", value: "admin", dataset: {popField: "toks"}, classList: {contains: () => false}});
+    ok(el(A, "acne-wrap").hidden === false, "切到 admin 作用域应原地显示长期有效选项");
+    fire(A, "change", {type: "checkbox", checked: true, dataset: {popField: "tokne"}, classList: {contains: () => false}});
+    el(A, "acn").value = "本机";
+    await run(A, 'accAct("tok")');
+    ok(run(A, 'JSON.stringify(SF.find(x => x[0] === "api/tokens/add")[1])') === JSON.stringify({name: "本机", scopes: ["admin"], never_expire: true}), "内网勾选长期有效应发送 never_expire: true");
+    has(page(A, "#/me/security"), "长期有效（无限期，可随时吊销）", "原文回显应说明长期有效");
+    // 公网入口：开关禁用且提示仅内网可签发，提交不携带 never_expire
+    const PUB_ADM = {...ADMIN_ME, entry: "public", entry_name: "公网入口", tokens: []};
+    const P = accCtx(OV, PUB_ADM, "#/me/security");
+    run(P, `ACC.at.me = 1; SF = []; fetch = (u, o) => { SF.push([u, o?.body ? JSON.parse(o.body) : null]);
+      return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(u === "api/tokens/add" ? {token: "lm_pub", id: "tp1", name: "公网", scopes: ["admin"], until: ${nowS + 3600}} : ME)}); }`);
+    page(P, "#/me/security"); run(P, 'accAct("open-tok")');
+    const pubHtml = page(P, "#/me/security");
+    has(pubHtml, 'id="acne" disabled', "公网下长期有效勾选框应禁用");
+    has(pubHtml, "仅内网可签发长期管理员令牌", "公网下应说明仅内网可签发");
+    run(P, 'POP.draft.toks = "admin"; POP.draft.tokne = true;');
+    el(P, "acn").value = "公网";
+    await run(P, 'accAct("tok")');
+    ok(run(P, 'JSON.stringify(SF.find(x => x[0] === "api/tokens/add")[1])') === JSON.stringify({name: "公网", scopes: ["admin"]}), "公网提交绝不带 never_expire");
+  });
+
   t("auth", "「我的账号」能做什么说人话、不列作用域名；项目归属写人员名、账号放悬停（#15）", () => {
     const U = accCtx(OVU, OWNER_ME, "#/me"); run(U, "ACC.at.me = 1");
     const h = page(U, "#/me"); has(h, "可以查看能用的主机、本人共享盘与自己持有的服务器，管理自己的项目"); ok(!/能做：|只读、项目/.test(h), "还在列作用域名");

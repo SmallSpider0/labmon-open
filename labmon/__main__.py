@@ -4,7 +4,7 @@
 连哪个看板写在 ~/.config/labmon/client.toml（没有时连本机的内网入口），见 docs/api.md。输出与退出码与以前在本机做的一样；
 连不上看板服务退出码 2，看板拒绝（没登录、令牌没这个权限、配置不对）退出码 3。
 
-    labmon login [--name 名字] [--admin]                   输口令换一个令牌存进 client.token（--admin：1 小时的 admin 令牌，存 admin.token）
+    labmon login [--name 名字] [--admin] [--never-expire]  输口令换一个令牌存进 client.token（--admin：默认 1 小时的 admin 令牌，存 admin.token；内网配 --never-expire 可长期有效）
     labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
     labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
@@ -1732,9 +1732,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["login"]:
         lp = argparse.ArgumentParser(prog="labmon login", description="输看板账号的口令换一个令牌，存进 client.toml 旁边的 client.token（权限 600）")
         lp.add_argument("--name", help="看板账号（缺省现问）")
-        lp.add_argument("--admin", action="store_true", help="另建 1 小时的 admin 令牌（admin.token）：借卡、归还主机、drain、worker start|stop|limit 用")
+        lp.add_argument("--admin", action="store_true", help="另建 admin 令牌（admin.token，默认 1 小时过期）：借卡、归还主机、drain、worker start|stop|limit 用")
+        lp.add_argument("--never-expire", action="store_true", help="仅配合 --admin 且在内网入口有效：签发长期有效（无限期）的管理员令牌，可随时在看板吊销")
         la = lp.parse_args(argv[1:])
-        return client.login(la.name, la.admin)
+        if la.never_expire and not la.admin:
+            lp.error("--never-expire 仅配合 --admin 使用（普通 project 令牌本身无固定过期时间）")
+        return client.login(la.name, la.admin, never_expire=la.never_expire)
     if argv[:1] == ["report"]:
         return cmd_report(argv[1:])
     if argv[:1] == ["notify"]:

@@ -486,6 +486,34 @@ class ScopeTest(UsersBase, SmallTest):
             U.check(hdr(token=tok), "read", t=T0 + 3601)
         self.assertEqual(e.exception.code, 401)
 
+    def test_admin_token_never_expire_lan_only(self):
+        """#1197：管理员仅内网显式传 never_expire=True 可签发无限期 admin 令牌；非 bool 报 400，公网/普通用户报 403，且支持一键吊销。"""
+        self.admin()
+        code = fixtures.add_account("amy", "user", "boss", t=T0)
+        U.setup("amy", code, "amy password", "lan", t=T0)
+        for bad in (1, "true", None):
+            with self.assertRaises(U.Denied) as e:
+                U.token_add("boss", "非法", ["admin"], t=T0, never_expire=bad, lan=True)  # type: ignore[arg-type]
+            self.assertEqual(e.exception.code, 400)
+        for kw in ({"never_expire": True}, {"never_expire": True, "lan": False}):
+            with self.assertRaises(U.Denied) as e:
+                U.token_add("boss", "公网永久", ["admin"], t=T0, **kw)
+            self.assertEqual(e.exception.code, 403)
+            self.assertIn("只允许在内网入口签发", e.exception.msg)
+        with self.assertRaises(U.Denied) as e:
+            U.token_add("amy", "普通永久", ["admin"], t=T0, never_expire=True, lan=True)
+        self.assertEqual(e.exception.code, 403)
+        logs = []
+        with mock.patch("labmon.users._log", logs.append):
+            tok, v = U.token_add("boss", "常用本机", ["admin"], t=T0, never_expire=True, lan=True)
+        self.assertIsNone(v["until"])
+        self.assertTrue(any("长期有效" in m and tok not in m for m in logs))
+        self.assertEqual(U.check(hdr(token=tok), "admin", admin=True, t=T0 + 365 * 86400).name, "boss")
+        U.revoke("boss", "boss", ids=[v["id"]], t=T0 + 10)
+        with self.assertRaises(U.Denied) as e:
+            U.check(hdr(token=tok), "read", t=T0 + 11)
+        self.assertEqual(e.exception.code, 401)
+
     def test_demoted_admin_loses_admin_at_once(self):
         self.admin()
         code = fixtures.add_account("amy", "admin", "boss", t=T0)

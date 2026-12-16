@@ -2689,6 +2689,36 @@ class AuthTest(_AuthFixture, MediumTest):
         self.assertEqual(self.call(self.lan + "/api/users/role", {"name": "boss", "admin": False}, tok=admin)[0], 200)
         self.assertEqual(self.call(self.lan + "/api/users", tok=admin)[0], 403)                          # 撤了管理员：它的 admin 令牌下一次请求就不行
 
+    def test_api_tokens_add_never_expire_lan_guard(self):
+        """#1197：POST /api/tokens/add 严格校验 never_expire 类型与内网边界；默认 1 小时，内网显式签发 until=None 且可随时吊销。"""
+        code = fixtures.add_account("boss", "admin", "本机命令行")
+        st, h_lan, _ = self.call(self.lan + "/api/setup", {"name": "boss", "code": code, "password": "boss password"})
+        self.assertEqual(st, 200)
+        lan_sid = h_lan["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        st, h_pub, _ = self.call(self.wan + "/api/login", {"name": "boss", "password": "boss password"})
+        self.assertEqual(st, 200)
+        pub_sid = h_pub["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        # 非布尔类型回 400
+        st, _, bd = self.call(self.lan + "/api/tokens/add", {"name": "bad", "scopes": ["admin"], "never_expire": "yes"}, cookie=lan_sid)
+        self.assertEqual(st, 400)
+        self.assertIn("布尔", json.loads(bd)["error"])
+        # 公网显式请求长期 admin 令牌回 403
+        st, _, bd = self.call(self.wan + "/api/tokens/add", {"name": "pub-perm", "scopes": ["admin"], "never_expire": True}, cookie=pub_sid)
+        self.assertEqual(st, 403)
+        self.assertIn("只允许在内网入口签发", json.loads(bd)["error"])
+        # 缺省仍 1 小时过期
+        st, _, bd = self.call(self.lan + "/api/tokens/add", {"name": "default-1h", "scopes": ["admin"]}, cookie=lan_sid)
+        self.assertEqual(st, 200)
+        self.assertIsNotNone(json.loads(bd)["until"])
+        # 内网显式 never_expire=True 签发长期有效 admin 令牌，可用且可一键吊销
+        st, _, bd = self.call(self.lan + "/api/tokens/add", {"name": "lan-perm", "scopes": ["admin"], "never_expire": True}, cookie=lan_sid)
+        self.assertEqual(st, 200)
+        perm = json.loads(bd)
+        self.assertIsNone(perm["until"])
+        self.assertEqual(self.call(self.lan + "/api/users", tok=perm["token"])[0], 200)
+        self.assertEqual(self.call(self.lan + "/api/revoke", {"id": perm["id"]}, cookie=lan_sid)[0], 200)
+        self.assertEqual(self.call(self.lan + "/api/users", tok=perm["token"])[0], 401)
+
     def test_wrong_password_not_logged(self):
         fixtures.add_account("boss", "admin", "本机命令行")
         lines = []

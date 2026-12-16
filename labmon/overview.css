@@ -2127,6 +2127,7 @@ body.more-open { overflow: hidden; }
 .acc-hd-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .aform { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: end; }
 .aform label, .aform .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
+.aform .field[hidden] { display: none; }
 .aform .rg-to { flex-direction: row; align-items: flex-start; font-size: 12.5px; color: var(--fg); }
 .aform .rg-to input { margin-top: 3px; }
 .aform label.pop-ck { flex-direction: row; align-items: flex-start; gap: 6px; font-size: 12.5px; color: var(--fg); margin-top: 2px; }
