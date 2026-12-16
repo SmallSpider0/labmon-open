@@ -1177,9 +1177,14 @@ class _AgentSync:
             pl_proj = str(pl_meta.get("project") or "").strip() if isinstance(pl_meta, dict) else ""
             if h.get("colab_pool") and pl_proj and pl_proj != bound_pid:
                 from . import colabpool as CLP
+                # P1-D：按事件/用量实际归属项目区分旧项目尾记录与新项目自身记录，避免新项目事件被误判为旧项目尾记录而 403 卡死游标
+                has_prev_tail = any(
+                    isinstance(it, dict) and (str(it.get("project") or "").strip() or bound_pid) != pl_proj
+                    for it in (*(self.events or ()), *(self.usage or ()))
+                )
                 if CLP.reconcile_pool_project_handover(
                     str(h["colab_pool"]), hid, instance_id, pl_meta,
-                    has_prev_project_tail=bool(self.events or self.usage),
+                    has_prev_project_tail=has_prev_tail,
                 ):
                     from . import ephemeral as EP
                     h = EP.active_agent_host(hid, t=t) or h

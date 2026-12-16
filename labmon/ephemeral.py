@@ -1369,13 +1369,19 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             done_map[(str(j["id"]), DB.row_attempt_id(j) or round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
         else:
             other_jobs.append(j)
+    is_pool_rec = bool(rec.get("colab_pool"))
+    prev_logs_by_aid: dict[str, tuple[str | None, str | None]] = {}
     prev_logs_by_id: dict[str, tuple[str | None, str | None]] = {}
     for pj in list(rec.get("jobs") or []) + list(jobs or []):
         if isinstance(pj, dict) and pj.get("id"):
             lt = pj.get("log_tail") if isinstance(pj.get("log_tail"), str) and pj["log_tail"] else None
             ll = pj.get("last_line") if isinstance(pj.get("last_line"), str) and pj["last_line"] else None
             if lt or ll:
-                prev_logs_by_id[str(pj["id"])] = (lt, ll)
+                paid = DB.row_attempt_id(pj)
+                if paid:
+                    prev_logs_by_aid[paid] = (lt, ll)
+                elif not is_pool_rec:
+                    prev_logs_by_id[str(pj["id"])] = (lt, ll)
     for row in usage:
         if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
             continue
@@ -1402,7 +1408,8 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 rc_val = 0 if is_ok else 1
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
         new_st = "unknown" if is_unk else "done" if is_ok else "failed"
-        dkey: tuple[str, int | str] = (rname, DB.row_attempt_id(row) or round(s0))
+        r_aid = DB.row_attempt_id(row)
+        dkey: tuple[str, int | str] = (rname, r_aid or round(s0))
         prev = done_map.get(dkey)
         if prev is not None:
             prev_st = prev.get("status")
@@ -1410,7 +1417,12 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 continue
             if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
                 continue
-        prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
+        if r_aid:
+            prev_lt, prev_ll = prev_logs_by_aid.get(r_aid, (None, None))
+        elif is_pool_rec:
+            prev_lt, prev_ll = (None, None)
+        else:
+            prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
         row_tail = row.get("tail")
         row_lt = ("\n".join(str(x) for x in row_tail if x is not None) if isinstance(row_tail, list) and row_tail else None) or (
             str(row["log_tail"]) if isinstance(row.get("log_tail"), str) and row["log_tail"] else None

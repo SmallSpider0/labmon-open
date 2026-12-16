@@ -1238,6 +1238,9 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         row = None
     version = int(row[0]) if row else 0
     if version >= SCHEMA_VERSION:
+        # 存量 v5 库幂等补建 colab_cu_ledger(attempt_id) 索引（P2-D），不破坏旧 schema 兼容性
+        if lease.primary() and _has_table(conn, "colab_cu_ledger"):
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_attempt ON colab_cu_ledger(attempt_id)")
         return True
 
     # lease.set_marker / decide 在转备后仍要写本机审计。空目录仅建审计所需的 v1 基线，既有库不升级。

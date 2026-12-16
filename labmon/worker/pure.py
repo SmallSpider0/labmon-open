@@ -1328,7 +1328,7 @@ def job_body(cmd):
 
 def inject_tail_hint(line, key, val):
     """安全向清单行（`name|cmd` 或裸 `cmd`）的行尾注释追加提示（唯一实现，#1171）：
-    仅通过 job_body()/job_hints() 识别真实行尾注释，已有同名提示则原样返回，绝不修改命令正文或引号内内容。"""
+    仅通过 job_body()/job_hints() 识别真实行尾注释；已有合法同名提示则原样返回，已有非法/零值同名提示则就地替换。"""
     s = (line or "").strip()
     if not s or not key or val is None:
         return s
@@ -1339,7 +1339,10 @@ def inject_tail_hint(line, key, val):
         return s
     body = job_body(target)
     tail = target[len(body):]
-    if tail:
+    pat = r"(?<![\w-])%s=[^\s,;]+" % re.escape(str(key))
+    if tail and re.search(pat, tail):
+        new_cmd = body + re.sub(pat, "%s=%s" % (key, val), tail)
+    elif tail:
         new_cmd = "%s %s=%s" % (target.rstrip(), key, val)
     else:
         new_cmd = "%s # %s=%s" % (target.rstrip(), key, val)
@@ -1638,20 +1641,26 @@ def job_hints(cmd):
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
     gpu_m = re.search(r"(?<![\w-])gpu=([\w.+-]+)(?=$|[\s,;])", tail)
     hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)(?=$|[\s,;])", tail, re.I)
-    tm_m = re.search(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail)
-    cu_m = re.search(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail)
+    tm_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
+    cu_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     vram = float(v.group(1)) if v else 0.0
-    ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
+    gpu_v = gpu_m.group(1) if gpu_m else None
+    gpu_is_cpu = bool(gpu_v and gpu_v.lower() in ("cpu", "none"))
+    if g:
+        ngpu = int(float(g.group(1)))
+        gpu_bad = (ngpu >= 1 and gpu_is_cpu) or (ngpu == 0 and bool(gpu_v) and not gpu_is_cpu)
+    else:
+        ngpu = 0 if (gpu_is_cpu or (v and vram == 0.0)) else 1
+        gpu_bad = False
     raw_excl = x.group(1) if x else None
     share_gpu = raw_excl == "none"
     hm_val = (hm_m.group(1).lower() in ("1", "true", "yes")) if hm_m else None
-    tm_val = float(tm_m.group(1)) if tm_m and float(tm_m.group(1)) > 0 else None
-    cu_val = float(cu_m.group(1)) if cu_m and float(cu_m.group(1)) > 0 else None
     return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
             "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
             "share_gpu": share_gpu, "est_min": float(e.group(1)) if e else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
-            "gpu": gpu_m.group(1) if gpu_m else None, "high_mem": hm_val,
+            "gpu": gpu_v, "high_mem": hm_val,
+            **({"gpu_conflict": True} if gpu_bad else {}),
             "timeout_min": tm_val, "max_cu": cu_val,
             "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
             "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],

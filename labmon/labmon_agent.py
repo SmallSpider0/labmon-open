@@ -2382,7 +2382,8 @@ class EphemeralAgent(LabmonAgent):
                         os.makedirs(d, mode=0o700, exist_ok=True)
                     except OSError:
                         pass
-                req_sync = bool(require_drive_sync) if require_drive_sync is not None else bool(self.ckpt_dir)
+                # 新增高危：严禁因 LABMON_CKPT_DIR 非空自动推导 require_drive_sync=True，必须显式透传布尔标志
+                req_sync = bool(require_drive_sync)
                 self._require_drive_sync = req_sync
                 j_rel = self._norm_jobs_rel(self.jobs_file, root_dir=wdir_eff)
                 self._active_lease = {
@@ -2525,7 +2526,7 @@ class EphemeralAgent(LabmonAgent):
                 pass
         return out or None
 
-    def _wait_drive_sync_converged(self):
+    def _wait_drive_sync_converged(self, expected_aid: str = "", strict_aid: bool = False):
         if not self.ckpt_dir:
             return True, ""
         dl = time.monotonic() + self.sync_wait
@@ -2533,15 +2534,19 @@ class EphemeralAgent(LabmonAgent):
         while True:
             ds = self._read_drive_sync_state() or {}
             st, obs, rid, lg = ds.get("stage"), ds.get("observed_token") or "", ds.get("run_id") or "", ds.get("last_gen") or ""
+            ds_aid = str(ds.get("attempt_id") or "").strip()
+            fg = str(ds.get("final_gen") or "").strip()
             ce = ds.get("ckpt_err_kind") or ""
-            tok_ok = (not obs or (ds.get("committed_token") == obs and ds.get("final_token") == obs)) and (not lg or ds.get("final_gen") == lg)
-            if st == "ok" and not ce and tok_ok and ds.get("final_ok") is True and rid == self.instance_id:
+            aid_ok = (ds_aid == expected_aid) if (strict_aid and expected_aid) else (not expected_aid or not ds_aid or ds_aid == expected_aid)
+            gen_ok = (not lg or fg == lg) and (not (strict_aid and expected_aid) or bool(fg or ds.get("final_token")))
+            tok_ok = (not obs or (ds.get("committed_token") == obs and ds.get("final_token") == obs)) and gen_ok
+            if st == "ok" and not ce and tok_ok and ds.get("final_ok") is True and rid == self.instance_id and aid_ok:
                 return True, ""
-            if (st == "error" or ce) and (not rid or rid == self.instance_id):
+            if (st == "error" or ce) and (not rid or rid == self.instance_id) and (not expected_aid or not ds_aid or ds_aid == expected_aid):
                 return False, "同步失败:%s" % (ce or ds.get("err_kind") or "error")
             now = time.monotonic()
             if now >= dl:
-                return False, "断点未确认" if not tok_ok else "产物未确认"
+                return False, "断点未确认" if not (tok_ok and aid_ok) else "产物未确认"
             if now >= nhb:
                 try:
                     self.sync_once()
@@ -2744,16 +2749,17 @@ class EphemeralAgent(LabmonAgent):
                 except OSError:
                     pass
 
-    def _cleanup_lease_dir(self, ldir: str) -> Tuple[bool, str]:
-        """严格清理租约目录并核对目录已移除（禁止 ignore_errors 静默吞错，P2-B）。"""
-        if not ldir or not os.path.exists(ldir):
-            return True, ""
-        try:
-            shutil.rmtree(ldir)
-        except OSError as e:
-            return False, "清理租约目录失败（%s）：%s" % (ldir, e)
-        if os.path.exists(ldir):
-            return False, "租约目录清理后仍存在（%s）" % ldir
+    def _cleanup_lease_dir(self, ldir: str, work_dir: Optional[str] = None) -> Tuple[bool, str]:
+        """严格清理租约目录并核对目录与工作目录均已移除（P2-B）。"""
+        if ldir and os.path.exists(ldir):
+            try:
+                shutil.rmtree(ldir)
+            except OSError as e:
+                return False, "清理租约目录失败（%s）：%s" % (ldir, e)
+            if os.path.exists(ldir):
+                return False, "租约目录清理后仍存在（%s）" % ldir
+        if work_dir and os.path.exists(work_dir):
+            return False, "租约工作目录未随租约根目录清除（%s）" % work_dir
         return True, ""
 
     def _refresh_allowed_projects(self, projects: List[str]) -> None:
@@ -2883,32 +2889,34 @@ class EphemeralAgent(LabmonAgent):
         if not os.path.isfile(wpath):
             raise RuntimeError("缺少原生 labmon_worker.py（%s），无法启动租约任务" % wpath)
         w_env = self._build_worker_env()
-        r_add = subprocess.run(
-            [self.python_bin, wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=w_env, timeout=25, shell=False, **_no_window_kwargs(),
-        )
+        try:
+            r_add = subprocess.run(
+                [self.python_bin, wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=w_env, timeout=25, shell=False, **_no_window_kwargs(),
+            )
+        except Exception as add_exc:  # noqa: BLE001 — P0-E：add 超时或异常无法证明未登记/未执行，必须隔离
+            self._clear_lease_queue_regs(work_dir)
+            setattr(add_exc, "uncertain", True)
+            raise
         if r_add.returncode != 0:
+            self._clear_lease_queue_regs(work_dir)
             raise RuntimeError("登记租约清单失败：%s" % (r_add.stderr or r_add.stdout).strip())
+        spawn_explicit_fail = False
         try:
             if not self._worker_running():
                 st_res = self._op_worker_start({"deploy": "if_missing", "standalone": True, "worker_home": self.worker_home, "python": self.python_bin})
                 if not isinstance(st_res, dict) or not st_res.get("ok"):
+                    spawn_explicit_fail = True
                     err_s = (st_res.get("error") or st_res.get("out") or "未知错误") if isinstance(st_res, dict) else "返回格式异常"
                     raise RuntimeError("拉起原生 worker 失败：%s" % err_s)
                 if not self._worker_running():
                     raise RuntimeError("原生 worker 启动后未存活，拒绝上报 running")
         except Exception as start_exc:  # noqa: BLE001
-            # P0-E：worker add 成功后失败，先撤销登记并确认无运行任务才可判 start_failed（可安全回排），否则标 uncertain
+            # P0-E：add 成功后失败默认 uncertain 隔离，仅当拉起明确返回 ok=False、无存活 worker 且无状态/日志产物才可判未执行
             self._clear_lease_queue_regs(work_dir)
-            st_chk = self._read_status_local()
-            still_running = False
-            if isinstance(st_chk, dict):
-                for rj in (st_chk.get("running") or []):
-                    if isinstance(rj, dict) and (rj.get("attempt_id") == aid or (rj.get("name") == jname and os.path.realpath(str(rj.get("root") or "")) == os.path.realpath(work_dir))):
-                        still_running = True
-                        break
-            if still_running or (st_chk is None and self._worker_running()):
+            has_art = any(os.path.isdir(d) and bool(os.listdir(d)) for d in (st_dir, log_dir))
+            if (not spawn_explicit_fail) or has_art or self._worker_running():
                 setattr(start_exc, "uncertain", True)
             raise
         self._worker_ever_started = True
@@ -2970,18 +2978,27 @@ class EphemeralAgent(LabmonAgent):
             proc_ok = False
             proc_err = "下发 drain 异常：%s" % e
 
-        # P1-A：若 worker 在跑且状态快照落后于 drain 写入，短暂等待新鲜快照（防旧空快照误放行）
+        # P0-C / P1-A：worker 在跑时必须取得本代 drain 后新鲜快照（mtime >= drain_t0），超时绝不读旧空快照放行复用
         st_path = os.path.join(self._host_dir(), "status.json")
-        if self._worker_running() and os.path.isfile(st_path):
-            tick_w = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 1.0
-            fresh_dl = time.monotonic() + min(1.5, max(0.05, tick_w * 0.6))
-            while time.monotonic() < fresh_dl:
-                try:
-                    if os.path.getmtime(st_path) >= drain_t0 - 0.01:
+        if self._worker_running():
+            if not os.path.isfile(st_path):
+                proc_ok = False
+                proc_err = proc_err or "worker 运行中但缺少 status.json，无法确认 drain 生效"
+            else:
+                tick_w = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 1.0
+                fresh_dl = time.monotonic() + min(2.0, max(0.2, tick_w * 1.2))
+                fresh_ok = False
+                while time.monotonic() < fresh_dl:
+                    try:
+                        if os.path.getmtime(st_path) >= drain_t0 - 0.005:
+                            fresh_ok = True
+                            break
+                    except OSError:
                         break
-                except OSError:
-                    break
-                time.sleep(0.05)
+                    time.sleep(0.05)
+                if not fresh_ok:
+                    proc_ok = False
+                    proc_err = proc_err or "等待本代 drain 生效快照超时，阻断复用防残留进程"
 
         st = self._read_status_local()
         if st is None and self._worker_running():
@@ -3049,7 +3066,7 @@ class EphemeralAgent(LabmonAgent):
                 prev_cdir = self.ckpt_dir
                 self.ckpt_dir = cdir
                 try:
-                    sync_ok, sync_err = self._wait_drive_sync_converged()
+                    sync_ok, sync_err = self._wait_drive_sync_converged(expected_aid=al_aid, strict_aid=req_sync)
                 finally:
                     self.ckpt_dir = prev_cdir
 
@@ -3062,7 +3079,7 @@ class EphemeralAgent(LabmonAgent):
             self._op_clear_overrides({"worker_home": self.worker_home})
         except Exception:  # noqa: BLE001
             pass
-        # 严守 P0-D & P2-B：sync_ok=False 严禁删目录；清理租约目录须核对成功
+        # 严守 P0-D & P2-B：sync_ok=False 严禁删目录；清理租约目录须核对成功且工作目录一并清除
         dir_ok, dir_err = True, ""
         cleaned_ok = bool(proc_ok and sync_ok)
         if cleaned_ok:
@@ -3075,8 +3092,8 @@ class EphemeralAgent(LabmonAgent):
                         ldir_target = cand_ld
                 except ValueError:
                     ldir_target = ""
-            if ldir_target:
-                dir_ok, dir_err = self._cleanup_lease_dir(ldir_target)
+            if ldir_target or al.get("work_dir"):
+                dir_ok, dir_err = self._cleanup_lease_dir(ldir_target, work_dir=al.get("work_dir"))
             if dir_ok:
                 self._lease_env = {}
                 self.ckpt_dir = None
@@ -3095,6 +3112,9 @@ class EphemeralAgent(LabmonAgent):
             if isinstance(p.get("prev_gen"), int):
                 ident["prev_gen"] = p["prev_gen"]
         with self._lease_cv:
+            # P1-B / P1-I：最终写回状态前加锁二次 CAS 核验代次，防止旧 reset 覆盖新代次状态
+            if gen != self._lease_gen:
+                return
             self._active_lease = None
             self._pending_lease = None
             self._last_lease_identity = ident
@@ -5080,7 +5100,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             work_dir=getattr(args, "work_dir", None),
             out_dir=getattr(args, "out_dir", None),
             lease_dir=getattr(args, "lease_dir", None),
-            require_drive_sync=True if getattr(args, "require_drive_sync", False) else None,
+            require_drive_sync=bool(getattr(args, "require_drive_sync", False)),
             task_deadline_s=float(getattr(args, "task_deadline_s", 0.0) or 0.0),
             release_confirm_s=float(getattr(args, "release_confirm_s", DEFAULT_RELEASE_CONFIRM_S) or DEFAULT_RELEASE_CONFIRM_S),
             is_cpu_only=True if getattr(args, "is_cpu_only", False) else None,

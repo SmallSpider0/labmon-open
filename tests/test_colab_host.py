@@ -1006,13 +1006,13 @@ class ColabHostSystemConvergenceTest(MediumTest):
             provider_id="p1", t=T0 + 5,
         )
         polled = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 6)["commands"] if c["op"] == "launch_worker"][0]
-        hid, iid = polled["payload"]["host_id"], polled["payload"]["instance_id"]
+        hid, iid, aid = polled["payload"]["host_id"], polled["payload"]["instance_id"], polled["payload"]["attempt_id"]
         # 1) 首次同步确认上线
-        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid, t=T0 + 7)
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid, "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid, t=T0 + 7)
         # 2) 任务正常完成 rc=0 后，即便随后会话消失或调用 confirm_instance_stopped 也绝不误标 killed/143
         EP.sync_agent_state(
             hid, status={"running": []},
-            usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 30}],
+            usage=[{"name": "j1", "attempt_id": aid, "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 30}],
             instance_id=iid, t=T0 + 30,
         )
         CLP.confirm_instance_stopped(hid, iid, t=T0 + 35)
@@ -1547,10 +1547,10 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         s1 = [{"name": "labmon-pool-alice-q04", "endpoint": "e1", "accel": "A100", "high_mem": True}]
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 6)["commands"] if c["op"] == "launch_worker"][0]
-        hid, iid = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        hid, iid, aid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
         # j1 正常上线并结束 → 按 #1171 终态必须先进 resetting（绝不跳过 reset 直跳 warm_idle）
-        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid, t=T0 + 7)
-        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid, t=T0 + 10)
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid1, "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid, t=T0 + 7)
+        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "attempt_id": aid1, "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid, t=T0 + 10)
         c_rst = CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]
         self.assertEqual(c_rst["state"], "resetting")
         # 模拟新冷启会话 s2（未启过 Agent）验证 P0-Q04/P1-Q07：新 launching 严禁采信旧 synced_once，且 DB 回调失败巡检补交终态
@@ -1565,12 +1565,12 @@ class ColabHostGatePassInvariantsTest(MediumTest):
         rows_mid = {r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}
         self.assertEqual((rows_mid["j1"], rows_mid["j2"]), ("done", "pending"))
         p2 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 13)["commands"] if c["op"] == "launch_worker"][0]
-        hid2, iid2 = p2["payload"]["host_id"], p2["payload"]["instance_id"]
+        hid2, iid2, aid2 = p2["payload"]["host_id"], p2["payload"]["instance_id"], p2["payload"]["attempt_id"]
         self.assertNotEqual(iid2, iid)
         self.assertEqual(json.loads(EP._file(hid2).read_text(encoding="utf-8")).get("expected_launch_op_id"), p2["op_id"])
         with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db fail")):
             with self.assertRaises(RuntimeError):
-                EP.sync_agent_state(hid2, status={"running": []}, usage=[{"name": "j2", "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid2, t=T0 + 15)
+                EP.sync_agent_state(hid2, status={"running": []}, usage=[{"name": "j2", "attempt_id": aid2, "project": "proj-a", "rc": 0, "t0": T0 + 14, "t1": T0 + 15}], instance_id=iid2, t=T0 + 15)
         CLP.colab_grab_tick(pid, t=T0 + 16)
         self.assertEqual({r["name"]: r["status"] for r in CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"]}["j2"], "done")
         # P1-Q07：confirm_managed_release 遇文件读取异常绝不清除 pending_cleanups
@@ -1694,15 +1694,15 @@ class ColabHostFinalPassClosureTest(MediumTest):
         s1 = [{"name": "labmon-pool-alice-v01", "endpoint": "e1", "accel": "A100", "high_mem": True}]
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-v01-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = [c for c in AG.provider_poll(pid, timeout=0.0, t=T0 + 5.5)["commands"] if c["op"] == "launch_worker"][0]
-        hid, iid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        hid, iid1, aid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
         # P0-V01：拆除 body.get("online") 旁路——未真实 sync_agent_state 时即便传 online=True 仍保持 launching/pending
         ack_no = CLP.handle_provider_ack(pid, {"op_id": p1["op_id"], "op": "launch_worker", "ok": True, "online": True, "session_name": "labmon-pool-alice-v01", "instance_id": iid1}, provider_id="p1", t=T0 + 6)
         self.assertTrue(ack_no["detail"].get("awaiting_online"))
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "pending")
-        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid1, t=T0 + 7)
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid1, "project": "proj-a", "t0": T0 + 7}]}, instance_id=iid1, t=T0 + 7)
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "running")
         # j1 正常跑完 → 按 #1171 先进 resetting；模拟旧会话停止并重建同名新会话（冷启），分配全新 instance_id 并吊销旧令牌
-        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid1, t=T0 + 10)
+        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "attempt_id": aid1, "project": "proj-a", "rc": 0, "t0": T0 + 7, "t1": T0 + 10}], instance_id=iid1, t=T0 + 10)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["warm_cards"][0]["state"], "resetting")
         with DB.colab_write_tx("模拟旧会话重建为全新未启动会话") as conn:
             ps_v1 = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
@@ -1909,9 +1909,10 @@ class ColabHostFinalPassClosureTest(MediumTest):
                 conn.set_trace_callback(None)
         self.assertEqual(writes, [])
         # P1-V07 / #1171 P0-C：busy 卡 ephemeral 已落盘 done/0 但此前回调异常未回收，巡检自动补交终态并转 resetting（经 Agent cleaned 确认才回 warm_idle）
+        aid_v7 = p1["payload"]["attempt_id"]
         with mock.patch.object(CLP, "on_ephemeral_agent_synced", side_effect=RuntimeError("db blip")):
             with self.assertRaises(RuntimeError):
-                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 30}], instance_id=iid, t=T0 + 30)
+                EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "attempt_id": aid_v7, "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 30}], instance_id=iid, t=T0 + 30)
         CLP.colab_grab_tick(pid, t=T0 + 31)
         self.assertEqual(CLP.queue_ls(alice, "proj-a", pool_id=pid)[0]["rows"][0]["status"], "done")
         c_v7 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 31)["warm_cards"][0]
@@ -2059,9 +2060,9 @@ class ColabHostV6AuditClosureTest(MediumTest):
         s1 = [{"name": "labmon-pool-alice-v6d", "endpoint": "e1", "accel": "A100", "high_mem": True}]
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-6d-1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = _poll_and_sync_online(pid, T0 + 6)[0]
-        hid, iid = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        hid, iid, aid_v6 = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
         doc = json.loads(EP._file(hid).read_text(encoding="utf-8"))
-        doc.update(state="releasing", managed_release=True, drained=True, jobs=[{"id": "j1", "status": "done", "rc": 0}])
+        doc.update(state="releasing", managed_release=True, drained=True, jobs=[{"id": "j1", "attempt_id": aid_v6, "status": "done", "rc": 0}])
         EP._file(hid).write_text(json.dumps(doc), encoding="utf-8")
         with DB.colab_write_tx("注入 releasing 补偿") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
@@ -2115,13 +2116,13 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         s1 = [{"name": "labmon-pool-alice-reuse", "endpoint": "e1", "accel": "A100", "high_mem": True}]
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s-r1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = _poll_and_sync_online(pid, T0 + 6)[0]
-        hid, iid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        hid, iid1, aid1 = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
         self.assertEqual(p1["payload"]["data_root"], f"/tmp/labmon/{hid}/{iid1}")
         self.assertEqual(p1["payload"]["worker_home"], f"/tmp/labmon/{hid}/{iid1}/labmon")
-        self.assertEqual(p1["payload"]["jobs_file"], f"/tmp/labmon/{hid}/{iid1}/work/jobs.txt")
+        self.assertEqual(p1["payload"]["jobs_file"], f"/tmp/labmon/leases/{aid1}/work/jobs.txt")
         self.assertEqual(json.loads(EP._file(hid).read_text(encoding="utf-8")).get("data_root"), f"/tmp/labmon/{hid}/{iid1}")
         # 首次执行失败转 resetting；重建冷启空卡后 queue_retry 重试生成新 instance_id 与隔离目录
-        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 1, "t0": T0 + 6, "t1": T0 + 9}], instance_id=iid1, t=T0 + 9)
+        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "attempt_id": aid1, "project": "proj-a", "rc": 1, "t0": T0 + 6, "t1": T0 + 9}], instance_id=iid1, t=T0 + 9)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 9)["warm_cards"][0]["state"], "resetting")
         with DB.colab_write_tx("重建冷启空卡以验证新 instance_id 目录隔离") as conn:
             ps_r = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
@@ -2202,9 +2203,9 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         s1 = [{"name": "labmon-pool-alice-log1", "endpoint": "e1", "accel": "A100", "high_mem": True}]
         CLP.handle_provider_heartbeat(pid, {"reconciled": True, "sessions_ok": True, "boot_id": "b1", "sample_id": "s-l1", "sample_seq": 1, "observed_at": T0 + 5, "sessions": s1}, provider_id="p1", t=T0 + 5)
         p1 = _poll_and_sync_online(pid, T0 + 6)[0]
-        hid, iid = p1["payload"]["host_id"], p1["payload"]["instance_id"]
+        hid, iid, aid_l = p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
         # 运行中同步 tail：queue_log 立即可查到完整日志行
-        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 6, "tail": ["epoch 1: loss=0.50", "epoch 2: loss=0.25"]}]}, instance_id=iid, t=T0 + 8)
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid_l, "project": "proj-a", "t0": T0 + 6, "tail": ["epoch 1: loss=0.50", "epoch 2: loss=0.25"]}]}, instance_id=iid, t=T0 + 8)
         log_run = CLP.queue_log(alice, "proj-a", pid, "jobs.txt", "j1")
         self.assertIn("epoch 1: loss=0.50", log_run["text"])
         self.assertIn("epoch 2: loss=0.25", log_run["text"])
@@ -2213,10 +2214,10 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         self.assertEqual(row_att[0] if row_att else None, "epoch 2: loss=0.25")
         # 相同日志再次同步零多余 SQLite 写盘（colab_sig 不变化）
         sig_before = DB.colab_sig()
-        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "project": "proj-a", "t0": T0 + 6, "tail": ["epoch 1: loss=0.50", "epoch 2: loss=0.25"]}]}, instance_id=iid, t=T0 + 9)
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid_l, "project": "proj-a", "t0": T0 + 6, "tail": ["epoch 1: loss=0.50", "epoch 2: loss=0.25"]}]}, instance_id=iid, t=T0 + 9)
         self.assertEqual(DB.colab_sig(), sig_before)
         # 终态完成并确认停卡释放后，queue_log 仍保留完整终态日志
-        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 12}], instance_id=iid, t=T0 + 12)
+        EP.sync_agent_state(hid, status={"running": []}, usage=[{"name": "j1", "attempt_id": aid_l, "project": "proj-a", "rc": 0, "t0": T0 + 6, "t1": T0 + 12}], instance_id=iid, t=T0 + 12)
         CLP.confirm_instance_stopped(hid, iid, t=T0 + 13)
         log_done = CLP.queue_log(alice, "proj-a", pid, "jobs.txt", "j1")
         self.assertIn("epoch 2: loss=0.25", log_done["text"])
