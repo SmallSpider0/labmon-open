@@ -2028,6 +2028,7 @@ function registerAccountActions(ctx) {
       '{"require_drive_sync": true}',
       "labmon colab drive",
       "push-out",
+      "--attempt-id <attempt_id>",
       "effective_require_drive_sync",
       "labmon colab sync --scan-drive --pool-root labmon_pool",
       "labmon colab host status --pool colab:alice",
