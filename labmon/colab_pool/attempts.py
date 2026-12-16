@@ -26,7 +26,7 @@ from .model import (
     _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name,
 )
-from .schedule import _job_matches_card, _rank_and_forecast, _Slot
+from .schedule import _job_matches_card, _rank_and_forecast, _Forecast
 from .pools import _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
@@ -1130,7 +1130,7 @@ def _queue_plan_in_conn(
     card: Mapping[str, Any] | None = None,
     check_cu_budget: bool = True,
     now: float | None = None,
-    slots: list[_Slot] | None = None,
+    forecast: _Forecast | None = None,
     fairness: Mapping[str, Any] | None = None,
     include_blocked: bool = False,
     targets: list[dict[str, Any]] | None = None,
@@ -1198,7 +1198,7 @@ def _queue_plan_in_conn(
         timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
         eligible = (
             jid not in excl and user in weights and project not in archived
-            and (slots is not None or q_busy.get(qid, 0) < job["par"])
+            and (forecast is not None or q_busy.get(qid, 0) < job["par"])
             and _job_matches_card(job, card)
             and (targets is None or any(_job_matches_card(job, t) for t in targets))
             and _deps_satisfied_for_job(qid, project, job["hints"], by_q, by_proj, board_jobs=board_jobs)
@@ -1208,11 +1208,11 @@ def _queue_plan_in_conn(
                 conn, pid, max_cu, eff_now, balance_cu=bal_cu,
                 reserved_cu=max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0)),
             )
-        if eligible or slots is not None or include_blocked:
+        if eligible or forecast is not None or include_blocked:
             job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
                        member_cu_7d=usage.get(user, 0.0), last_host=r[13], attempt_id=r[14], gpu_n=r[15])
             jobs.append(job)
-    return _rank_and_forecast(jobs, eff_now, slots, q_busy, excl)
+    return _rank_and_forecast(jobs, eff_now, forecast, q_busy, excl)
 
 
 def _occupied_pool_slots_in_conn(

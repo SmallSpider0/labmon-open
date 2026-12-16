@@ -21,7 +21,7 @@ from .model import (
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
-    _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _mapping_or_empty, _norm_colab_grab,
+    _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _card_attempts, _card_submitter, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
     canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, is_pool_owned_session,
@@ -796,12 +796,13 @@ def _revoke_member_in_tx(
         pstate_rm, grab_rm = _pool_grab(prow_rm)
         revoked_aids = {str(a) for _, _, a in stop_targets if a}
         grab_changed_rm = (pstate_rm.get("member_weights") or {}).pop(target_lower, None) is not None
-        for card in (grab_rm.get("warm_cards") or {}).values():
+        cards = (grab_rm.get("warm_cards") or {}).values()
+        attempts = _card_attempts(conn, pool_id, cards)
+        for card in cards:
             if not isinstance(card, dict) or card.get("state") != "start_pending":
                 continue
             c_aid = str(card.get("attempt_id") or "")
-            sop = _mapping_or_empty(card.get("start_op_payload"))
-            c_sub = str(card.get("submitted_by") or sop.get("submitted_by") or "").strip().lower()
+            c_sub = (_card_submitter(card, attempts) or "").lower()
             if (c_aid and c_aid in revoked_aids) or (c_sub and c_sub == target_lower):
                 r_gen = int(card.get("lease_gen") or 1) + 1
                 card["state"] = "resetting"

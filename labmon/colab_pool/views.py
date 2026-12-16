@@ -14,7 +14,7 @@ from .. import util
 from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from .attempts import _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
+from .attempts import _occupied_pool_slots_in_conn, _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .schedule import _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
@@ -22,7 +22,7 @@ from .billing import (
 )
 from .model import (
     ColabPoolError, GRAB_DEFAULT_SETTINGS, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
-    _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
+    _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
     is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
 )
@@ -980,9 +980,17 @@ def _pool_waiting_preview(
     now = util.now() if now is None else now
     if pool and not pool["job_counts"]["queued"]:
         return [], 0, {}
-    slots = _forecast_slots(conn, pid, grab, now, online or {})
+    if pool is None:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return [], 0, {}
+        targets, max_concurrent = _pool_effective_targets(row, grab), int(row[3])
+    else:
+        targets, max_concurrent = _pool_effective_targets(pool, grab), int(pool["max_concurrent"])
+    free = max_concurrent - _occupied_pool_slots_in_conn(conn, pid, grab, now)
+    forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, free)
     plan = _queue_plan_in_conn(
-        conn, pid, grab=grab, now=now, slots=slots, fairness=pool, include_inflight_grabs=False,
+        conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, include_inflight_grabs=False,
         board_jobs=_prefetch_board_deps_for_pool(pid, now),
     )
     queued_by_user: dict[str, int] = {}
@@ -1141,44 +1149,21 @@ def _pool_warm_cards_preview(
         eff_ep_by_hid = ep_by_hid or {}
         eff_obs_rates = obs_rates_by_accel if obs_rates_by_accel is not None else _obs_rates_from_ep_map(eff_ep_by_hid)
     pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, eff_obs_rates)
-    att_by_id: dict[str, dict[str, Any]] = {}
+    att_by_id = _card_attempts(conn, pid, raw_cards)
     led_by_aid: dict[str, float] = {}
     reuse_by_inst: dict[str, int] = {}
     reuse_by_host: dict[str, int] = {}
     if conn is not None and raw_cards:
-        aids: list[str] = []
+        aids = list(att_by_id)
         inst_ids: set[str] = set()
         host_ids: set[str] = set()
         for c in raw_cards:
-            pj = _mapping_or_empty(c.get("pending_job"))
-            aid = str(c.get("attempt_id") or pj.get("attempt_id") or "").strip()
-            if aid:
-                aids.append(aid)
             if c.get("instance_id"):
                 inst_ids.add(str(c["instance_id"]))
             if c.get("host_id"):
                 host_ids.add(str(c["host_id"]))
         if aids:
             qs = ",".join("?" for _ in aids)
-            for r in conn.execute(
-                f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json "
-                f"FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
-                f"WHERE a.pool_id = ? AND a.attempt_id IN ({qs})",
-                [pid, *aids],
-            ).fetchall():
-                am = _json_loads_dict(r[7])
-                jh = _json_loads_dict(r[8])
-                att_by_id[str(r[0])] = {
-                    "project": str(r[1]) if r[1] else None,
-                    "jobs_name": str(r[2]) if r[2] else None,
-                    "job_name": str(r[3]) if r[3] else None,
-                    "submitted_by": str(r[4]) if r[4] else None,
-                    "status": str(r[5]) if r[5] else None,
-                    "start_ts": float(r[6]) if r[6] is not None else None,
-                    "kill_stage": str(am.get("kill_stage") or "") or None,
-                    "meta": am,
-                    "hints": jh,
-                }
             for aid_k, cu_sum in conn.execute(
                 f"SELECT attempt_id, COALESCE(SUM(cu), 0.0) FROM colab_cu_ledger WHERE attempt_id IN ({qs}) GROUP BY attempt_id",
                 aids,
@@ -1206,7 +1191,7 @@ def _pool_warm_cards_preview(
         st = str(c.get("state") or "") or "warm_idle"
         is_idle = st in ("warm_idle", "resetting")
         pj = _mapping_or_empty(c.get("pending_job"))
-        aid = None if is_idle else (str(c.get("attempt_id") or pj.get("attempt_id") or "").strip() or None)
+        aid = None if is_idle else (_card_attempt_id(c) or None)
         att = att_by_id.get(aid) if aid else None
         if is_idle:
             proj = jobs_n = job_n = sub_u = kstage = None
@@ -1215,7 +1200,7 @@ def _pool_warm_cards_preview(
             proj = c.get("project") or pj.get("project") or (att["project"] if att else None) or c.get("current_project")
             jobs_n = c.get("jobs_name") or pj.get("jobs_name") or (att["jobs_name"] if att else None) or c.get("current_jobs")
             job_n = c.get("job_name") or pj.get("job_name") or (att["job_name"] if att else None) or c.get("current_job")
-            sub_u = c.get("submitted_by") or pj.get("submitted_by") or (att["submitted_by"] if att else None) or c.get("current_user")
+            sub_u = _card_submitter(c, att_by_id)
             kstage = c.get("kill_stage") or (att["kill_stage"] if att else None)
             att_st = att["status"] if att else None
         hid = str(c["host_id"]) if c.get("host_id") else None
@@ -1395,7 +1380,7 @@ def _pool_member_stats(
     by_user = (cu_summary or {}).get("by_user") or {}
     run_cnt: dict[str, int] = {}
     for wc in warm_cards:
-        u = str(wc.get("submitted_by") or wc.get("current_user") or "").lower()
+        u = (_card_submitter(wc) or "").lower()
         if u and wc.get("state") in ("busy", "running", "start_pending", "launching"):
             run_cnt[u] = run_cnt.get(u, 0) + 1
     cu_by_low: dict[str, float] = {}
@@ -1851,13 +1836,17 @@ def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor) -> None:
             )
 
 
-def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str) -> None:
+def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
+                     attempts: Mapping[str, Mapping[str, Any]] | None = None) -> None:
     for task in grab["tasks"]:
         if str(task.get("submitted_by") or "").lower() != viewer.lower():
             for key in ("job_name", "project", "jobs_name", "last_err", "last_note", "reason"):
                 task.pop(key, None)
     for card in cards:
-        if str(card.get("submitted_by") or "").lower() != viewer.lower():
+        submitter = _card_submitter(card, attempts)
+        if submitter:
+            card["submitted_by"] = submitter
+        if not submitter or submitter.lower() != viewer.lower():
             for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
                 card[key] = None
             for key in ("pending_job", "start_op_payload", "last_err", "last_note"):
@@ -2047,8 +2036,11 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     is_own = is_owner(pid, who)
     with DB.colab_read_conn() as conn:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if conn is not None else None
-    pstate = _json_loads_dict(row[9]) if row is not None else {}
-    grab = _norm_colab_grab(pstate.get("grab"))
+        pstate = _json_loads_dict(row[9]) if row is not None else {}
+        grab = _norm_colab_grab(pstate.get("grab"))
+        if not is_own:
+            cards = list(grab["warm_cards"].values())
+            _hide_other_jobs(cards, grab, _actor_name(who) or "", _card_attempts(conn, pid, cards))
     targets = _pool_effective_targets(row, grab)
     sessions = pstat.get("sessions") or []
     adoptable = [
@@ -2063,8 +2055,6 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         for s in sessions
         if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
     ]
-    if not is_own:
-        _hide_other_jobs(list(grab["warm_cards"].values()), grab, _actor_name(who) or "")
     active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)

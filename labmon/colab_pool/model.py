@@ -1151,3 +1151,46 @@ def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> boo
     if row is None:
         return False
     return _pool_requires_drive_sync_from_ps(_json_loads_dict(row[0]))
+
+
+def _card_attempt_id(card: Mapping[str, Any]) -> str:
+    return str(card.get("attempt_id") or _mapping_or_empty(card.get("pending_job")).get("attempt_id") or "").strip()
+
+
+def _card_attempts(conn: sqlite3.Connection | None, pid: str, cards: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """按本池卡上记录的尝试批量取详情，供预览与成员归属判定共用。"""
+    aids = {aid for card in cards if (aid := _card_attempt_id(card))}
+    att_by_id: dict[str, dict[str, Any]] = {}
+    if conn is None or not aids:
+        return att_by_id
+    qs = ",".join("?" for _ in aids)
+    for r in conn.execute(
+        f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json "
+        f"FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
+        f"WHERE a.pool_id = ? AND a.attempt_id IN ({qs})",
+        [pid, *aids],
+    ).fetchall():
+        am = _json_loads_dict(r[7])
+        jh = _json_loads_dict(r[8])
+        att_by_id[str(r[0])] = {
+            "project": str(r[1]) if r[1] else None,
+            "jobs_name": str(r[2]) if r[2] else None,
+            "job_name": str(r[3]) if r[3] else None,
+            "submitted_by": str(r[4]) if r[4] else None,
+            "status": str(r[5]) if r[5] else None,
+            "start_ts": float(r[6]) if r[6] is not None else None,
+            "kill_stage": str(am.get("kill_stage") or "") or None,
+            "meta": am,
+            "hints": jh,
+        }
+    return att_by_id
+
+
+def _card_submitter(card: Mapping[str, Any], attempts: Mapping[str, Mapping[str, Any]] | None = None) -> str | None:
+    """当前尝试优先，冷启确认前读预留，热复用可从启动载荷补足。"""
+    att = (attempts or {}).get(_card_attempt_id(card))
+    active = att and att.get("status") in ("running", "stopping") and att.get("submitted_by")
+    user = (active or _mapping_or_empty(card.get("pending_job")).get("submitted_by")
+            or card.get("submitted_by") or _mapping_or_empty(card.get("start_op_payload")).get("submitted_by")
+            or card.get("current_user"))
+    return str(user).strip() if user else None

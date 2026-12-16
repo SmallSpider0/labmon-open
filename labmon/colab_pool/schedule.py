@@ -1,16 +1,17 @@
 """Colab 池排位与现卡顺延推演。只计算本轮结果，不改动租约或抢卡状态。"""
 from __future__ import annotations
 
+import bisect
 import heapq
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from ..state import snapshot
 from ..worker import pure as WP
 from ..worker.common import WAIT_CAP_S
 from .billing import _positive_finite_float
-from .model import DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, is_pool_owned_session
+from .model import DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
@@ -55,7 +56,27 @@ class _Slot:
     card: Mapping[str, Any]
     available: float
     rough: bool = False
-    queue_id: int | None = None
+
+
+_Releases = list[tuple[float, bool]]
+
+
+def _release_window(free: int, ends: _Releases, now: float) -> _Releases:
+    """未知释放只扣名额。超配时跳过最先结束的超额占用。"""
+    return [(now, False)] * max(0, free) + sorted(ends)[max(0, -free):]
+
+
+def _reserve_window(window: _Releases, start: float, slot: _Slot) -> None:
+    # 使用开跑前最晚释放的名额，保留更早的空位供其他清单并行。
+    window.pop(bisect.bisect_right(window, (start, True)) - 1)
+    bisect.insort(window, (slot.available, slot.rough))
+
+
+@dataclass
+class _Forecast:
+    pool: _Releases = field(default_factory=list)
+    slots: list[_Slot] = field(default_factory=list)
+    queue_ends: dict[int, _Releases] = field(default_factory=dict)
 
 
 def _running_end(now: float, start: float, est_min: Any, eta: Any, timeout: Any) -> tuple[float, bool]:
@@ -71,10 +92,12 @@ def _running_end(now: float, start: float, est_min: Any, eta: Any, timeout: Any)
 
 
 def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any], now: float,
-                    online: Mapping[str, Mapping[str, Any]]) -> list[_Slot]:
+                    online: Mapping[str, Mapping[str, Any]], targets: Sequence[Mapping[str, Any]],
+                    free: int) -> _Forecast:
     """只用受管热卡或活跃租约，按实例与尝试匹配实时进度。"""
+    forecast = _Forecast()
     if grab.get("lease_frozen"):
-        return []
+        return forecast
     cards = {}
     for name, card in (grab.get("warm_cards") or {}).items():
         if is_pool_owned_session(name, grab) and card.get("host_id"):
@@ -93,27 +116,27 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
             ep = online.get(hid) or {}
             if ep.get("instance_id") != iid:
                 ep = {}
-            # 只有活跃尝试而未记录型号时，允许通用 GPU 请求，不能推断具体卡型或高内存。
+            # 型号未知的活跃尝试只参与并发释放，无法确认匹配档位。
             cards[hid] = dict(info, host_id=hid, state="busy", instance_id=iid, attempt_id=aid,
-                              accel=info.get("accel") or ep.get("accel") or "GPU",
+                              accel=info.get("accel") or ep.get("accel"),
                               high_mem=info.get("high_mem") or ep.get("high_mem", False))
     if not cards:
-        return []
+        return forecast
     # 总览采集将进度 ETA 写进 status.running[].prog，热卡换单后绝不按任务名认领旧进度。
     progress = {
         (host["id"], row["attempt_id"]): _mapping_or_empty(row.get("prog")).get("eta_ts")
         for host in snapshot().get("hosts") or () if host.get("id") in cards
         for row in (host.get("status") or {}).get("running") or () if row.get("attempt_id")
     }
-    slots = []
     for hid, card in cards.items():
+        reusable = _session_matches_targets(card, targets)
         state = card.get("state")
         ep = online.get(hid) or {}
         if ep.get("instance_id") != card.get("instance_id"):
             ep = {}
         if state == "warm_idle" and hid not in running:
-            if not (card.get("warm_agent_ready") or card.get("agent_launched")) or ep:
-                slots.append(_Slot(card, now))
+            if reusable and (not (card.get("warm_agent_ready") or card.get("agent_launched")) or ep):
+                forecast.slots.append(_Slot(card, now))
             continue
         if state not in WARM_CARD_ACTIVE_STATES:
             continue
@@ -131,46 +154,45 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
         live = next((j for j in ep.get("jobs", ()) if aid and j.get("attempt_id") == aid), {})
         eta = progress.get((hid, aid)) or live.get("eta_ts") or card.get("eta_ts")
         end, rough = _running_end(now, start, minutes or live.get("est_min"), eta, info.get("timeout_min"))
-        slots.append(_Slot(card, end, rough, qid))
-    return slots
+        # 旧档位的卡仍释放原有并发。孤立的 busy 快照没有对应租约，不得替在途抢卡释放名额。
+        if hid in running or state in ("launching", "start_pending"):
+            forecast.pool.append((end, rough))
+            if qid is not None:
+                forecast.queue_ends.setdefault(qid, []).append((end, rough))
+        if reusable:
+            forecast.slots.append(_Slot(card, end, rough))
+    forecast.pool = _release_window(free, forecast.pool, now)
+    return forecast
 
 
-def _assign_slot(job: dict[str, Any], slots: list[_Slot], busy: dict[int, int],
-                 releases: dict[int, list[tuple[float, bool]]], now: float) -> None:
-    """并行窗口和卡槽都可用才开跑。未知时长按有效超时占槽，粗估标记向后传递。"""
-    qid = job["queue_id"]
-    ends = releases.setdefault(qid, [])
-    free = job["par"] - busy.get(qid, 0)
-    ready, rough = now, False
-    if free <= 0:
-        # 没有对应结束时刻的在途预留仍占并发，不能当作空闲窗口。
-        if len(ends) <= -free:
-            job.update(eta_state="blocked", fair_rank=None, rank_reason=None)
-            return
-        ready, rough = ends[0] if free == 0 else heapq.nsmallest(1 - free, ends)[-1]
-    compatible = (s for s in slots if _job_matches_card(job, s.card))
-    slot = min(compatible, key=lambda s: (max(ready, s.available), -s.available), default=None)
-    if slot is None:
+def _assign_slot(job: dict[str, Any], forecast: _Forecast, queue: _Releases) -> None:
+    """兼容卡、清单并行窗口与全池并发均有余量才开跑。"""
+    compatible = [s for s in forecast.slots if _job_matches_card(job, s.card)]
+    if not compatible:
         return
-    if free <= 0:
-        heapq.heappop(ends)
-    else:
-        # 已知运行任务也在 ends 中。窗口尚有余量时先占一条空车道。
-        busy[qid] = busy.get(qid, 0) + 1
+    if not queue or not forecast.pool:
+        job.update(eta_state="blocked", fair_rank=None, rank_reason=None)
+        return
+    ready = max(queue[0][0], forecast.pool[0][0])
+    rough = queue[0][1] or forecast.pool[0][1]
+    # 清单串行时优先续用刚释放的卡。全池并发受限时优先已空闲的卡。
+    serial = queue[0][0] > forecast.pool[0][0]
+    slot = min(compatible, key=lambda s: (max(ready, s.available), -s.available if serial else s.available))
     start = max(ready, slot.available)
     estimate = _positive_finite_float(job["est_min"])
     slot.available, fallback = _running_end(start, start, estimate, None, job["timeout_min"])
     if fallback:
         estimate = None
     slot.rough = rough or slot.rough or estimate is None
-    heapq.heappush(ends, (slot.available, slot.rough))
+    _reserve_window(queue, start, slot)
+    _reserve_window(forecast.pool, start, slot)
     accel = slot.card.get("accel") or "CPU"
     job.update(eta_state="estimated", est_start_ts=start, est_end_ts=slot.available if estimate else None,
-               est_slot_host_id=slot.card.get("host_id"), est_accel=None if accel == "GPU" else accel,
+               est_slot_host_id=slot.card.get("host_id"), est_accel=accel,
                eta_rough=slot.rough)
 
 
-def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, slots: list[_Slot] | None,
+def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, forecast: _Forecast | None,
                        busy: dict[int, int], reserved: set[int]) -> list[dict[str, Any]]:
     """唯一选单顺序。按成员与清单保留显式 pos，跨队首按防饿死、成员份额、提交时间归并。"""
     lanes: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -195,10 +217,7 @@ def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, slots: list[_Slot
         score = ranks.get(j["submitted_by"].lower(), 0)
         return (not guard, 0 if guard else score, j["created_at"], j["job_id"])
 
-    releases: dict[int, list[tuple[float, bool]]] = {}
-    for slot in slots or ():
-        if slot.queue_id is not None:
-            heapq.heappush(releases.setdefault(slot.queue_id, []), (slot.available, slot.rough))
+    queues: dict[int, _Releases] = {}
     ordered = []
     # 显式 --before 后各清单不保证按提交时刻有序，只把当前队首放进堆。
     heads = [(priority(lane[0]), key, 0) for key, lane in lanes.items()]
@@ -215,8 +234,11 @@ def _rank_and_forecast(jobs: list[dict[str, Any]], now: float, slots: list[_Slot
         elif job["wait_s"] >= WAIT_CAP_S:
             reason = "starvation_guard"
         job.update(fair_rank=len(ordered) + 1, rank_reason=reason, eta_state="waiting_grab")
-        if slots is not None:
-            _assign_slot(job, slots, busy, releases, now)
+        if forecast is not None:
+            qid = job["queue_id"]
+            if qid not in queues:
+                queues[qid] = _release_window(job["par"] - busy.get(qid, 0), forecast.queue_ends.get(qid, []), now)
+            _assign_slot(job, forecast, queues[qid])
         (ordered if job["fair_rank"] else blocked).append(job)
     return locked + ordered + blocked
 
