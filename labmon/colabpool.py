@@ -1610,6 +1610,45 @@ def _merge_spans(spans: Sequence[tuple[float, float]]) -> list[tuple[float, floa
     return [(x[0], x[1]) for x in merged]
 
 
+def _estimate_uncovered_tail_cu(
+    s0: float,
+    s1: float,
+    ledger_cu: float,
+    ledger_t1: float | None,
+    *,
+    rate: Any = None,
+    prev_provisional: float = 0.0,
+) -> float:
+    """统一计算已结束 attempt 未被余额账本覆盖尾段 (max_t1, end_ts] 的暂估 CU（_settle_cu_delta_in_tx 与 _reconcile_attempt_cu_in_tx 唯一实现）。"""
+    cov_t = max(s0, float(ledger_t1)) if ledger_t1 is not None else s0
+    uncov_s = max(0.0, s1 - cov_t)
+    if uncov_s <= 0.0:
+        return 0.0
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)) and float(rate) > 0.0:
+        return round((uncov_s / 3600.0) * float(rate), 4)
+    if ledger_cu > 0.0 and cov_t > s0:
+        inferred_rate = ledger_cu / ((cov_t - s0) / 3600.0)
+        return round((uncov_s / 3600.0) * inferred_rate, 4)
+    return round(max(0.0, float(prev_provisional or 0.0) - max(0.0, ledger_cu)), 4)
+
+
+def _clear_covered_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float) -> None:
+    """余额有效推进至 covered_until（含零差额或零分摊采样）时，统一清零已被覆盖的已结束 attempt 尾段暂估占用。"""
+    rows = conn.execute(
+        "SELECT attempt_id, meta_json FROM colab_attempts "
+        "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') "
+        "AND end_ts IS NOT NULL AND end_ts <= ?",
+        (pid, covered_until + 1e-3),
+    ).fetchall()
+    for aid_c, mraw_c in rows:
+        am_c = _json_loads_dict(mraw_c)
+        if am_c.get("cu_estimated") is True or float(am_c.get("provisional_cu") or 0.0) > 0.0:
+            am_c["cu_estimated"] = False
+            am_c["provisional_cu"] = 0.0
+            am_c["reconciled_at"] = round(covered_until, 3)
+            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_c), str(aid_c)))
+
+
 def _settle_cu_delta_in_tx(
     conn: sqlite3.Connection,
     pool_id: str,
@@ -1889,16 +1928,10 @@ def _settle_cu_delta_in_tx(
                     am["provisional_cu"] = 0.0
                 else:
                     am["cu_estimated"] = True
-                    cov_t = max(s0, float(led_max_t1 or s0))
-                    uncov_s = max(0.0, s1 - cov_t)
                     r_v = am.get("cu_rate") or am.get("rate_delta") or rate_by_aid.get(aid_k)
-                    if isinstance(r_v, (int, float)) and not isinstance(r_v, bool) and math.isfinite(float(r_v)) and float(r_v) > 0:
-                        rem_cu = round((uncov_s / 3600.0) * float(r_v), 4)
-                    elif cov_t > s0 and tot_cu > 0.0:
-                        rem_cu = round(tot_cu * (uncov_s / max(1e-6, cov_t - s0)), 4)
-                    else:
-                        rem_cu = round(max(0.0, float(am.get("provisional_cu") or 0.0) - tot_cu), 4)
-                    am["provisional_cu"] = max(0.0, rem_cu)
+                    am["provisional_cu"] = _estimate_uncovered_tail_cu(
+                        s0, s1, tot_cu, led_max_t1, rate=r_v, prev_provisional=float(am.get("provisional_cu") or 0.0),
+                    )
             else:
                 am["cu_estimated"] = True
             res_v = float(am.get("reserved_cu") or 0.0)
@@ -2062,6 +2095,8 @@ def save_provider_state(
                 active_count=int(new_act) if isinstance(new_act, int) else None,
                 active_recs=combined_recs,
             )
+        if balance_settled:
+            _clear_covered_provisional_in_tx(conn, pid, req_t)
         DB.colab_bump_gen(conn, kind="balance")
     return synced_ps
 
@@ -2667,11 +2702,11 @@ def _reconcile_attempt_cu_in_tx(
         provisional_tail = 0.0
         estimated_flag = False
     elif ledger_cu > 0.0:
-        # P1-H / P2：部分账本到账仅覆盖至 ledger_t1，保留未覆盖尾部区间估算直到后续余额差分完整结算
-        uncov_s = max(0.0, s1 - max(s0, ledger_t1 or s0))
-        rem_cu = round((uncov_s / 3600.0) * rate_f, 4) if rate_f else 0.0
+        # P1-H / P2：复用唯一尾段暂估函数，确保「先部分到账再结束」与「先结束再部分到账」口径 100% 一致
         reconciled = round(ledger_cu, 4)
-        provisional_tail = rem_cu
+        provisional_tail = _estimate_uncovered_tail_cu(
+            s0, s1, ledger_cu, ledger_t1, rate=rate_f, prev_provisional=float(meta.get("provisional_cu") or 0.0),
+        )
         estimated_flag = True
     else:
         reconciled = est_cu

@@ -675,6 +675,7 @@ class LabmonAgent:
         self._wake_sync = threading.Event()
         self._cfg_lock = threading.Lock()
         self._sync_lock = threading.RLock()
+        self._sync_req_timeout: Optional[float] = None
         self._host_cfg: Dict[str, Any] = {}
         self._probe_spec: Optional[Dict[str, Any]] = None
         self._put_sig: str = ""
@@ -1158,11 +1159,12 @@ class LabmonAgent:
                         is_inc_body = True
 
         code, resp = 0, {}
+        req_to = float(self._sync_req_timeout) if self._sync_req_timeout is not None else 30.0
         if is_inc_body:
             # 增量体只发给确认过这份基线的入口（不随 Poll 线程轮转）；那边没回 200（409 standby、网络错误等）就清掉基线、照常轮转发全量，
             # 免得部署交接或主备切换时把省略正文的增量体发给没确认过基线（或不认这些字段）的看板
             try:
-                code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0, base_url=self._ack_url)
+                code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=req_to, base_url=self._ack_url)
             except (urllib.error.URLError, OSError, ValueError):
                 code = 0
             if code != 200:
@@ -1174,7 +1176,7 @@ class LabmonAgent:
                     self.http._rotate(self._ack_url)   # 那个入口不可用：原子 CAS 推进，全量直接从下一个入口发起，不再先撞它一次
                 self._clear_sync_ack()
         if code != 200:
-            code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=30.0)
+            code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=req_to)
         return code, resp
 
     def _apply_sync_response(self, resp: dict, degraded: bool) -> bool:
@@ -3637,34 +3639,49 @@ class EphemeralAgent(LabmonAgent):
         return True
 
     def _has_pending_tail(self) -> bool:
-        """检查 events.jsonl / usage.jsonl 是否还有尚未确认送达服务端的尾部增量数据。"""
+        """检查 events.jsonl / usage.jsonl 是否还有尚未确认送达服务端的尾部增量数据；仅忽略 FileNotFoundError，其余 OSError 保守返回 True。"""
         hdir = self._host_dir()
         for fname, off in (("events.jsonl", self._ev_offset), ("usage.jsonl", self._usage_offset)):
             fp = os.path.join(hdir, fname)
             try:
                 sz = os.path.getsize(fp)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError:
+                return True
             if sz > 0 and (sz > off or sz < off):
                 return True
         return False
 
     def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64, include_log: bool = True) -> bool:
-        """进入释卡待确认或热卡回 warm_idle 前，按批排空增量 usage/events（可选同步 worker.log），全部获 200 确认后返回 True。"""
-        deadline = time.monotonic() + max(1.0, float(budget_s))
+        """进入释卡待确认或热卡回 warm_idle 前，按剩余预算严格约束锁等待与每轮同步，全部获 200 确认且未超时才返回 True。"""
+        deadline = time.monotonic() + max(0.05, float(budget_s))
         fails = 0
         log_pending = bool(include_log and os.path.isfile(os.path.join(self._host_dir(), "worker.log")))
         for _ in range(max_rounds):
             if not log_pending and not self._has_pending_tail() and not self._last_sync_has_more:
-                return True
-            if time.monotonic() >= deadline:
-                break
+                return time.monotonic() <= deadline
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
             degraded = self._skip_probe_once or self._minimal_sync_once
+            if not self._sync_lock.acquire(timeout=rem):
+                return False
+            prev_to = self._sync_req_timeout
             try:
+                rem2 = deadline - time.monotonic()
+                if rem2 <= 0.0:
+                    return False
+                self._sync_req_timeout = max(0.05, rem2)
                 ok, code = self.sync_once()
             except Exception:  # noqa: BLE001
                 _log("收尾排空增量历史异常")
                 ok, code = False, 0
+            finally:
+                self._sync_req_timeout = prev_to
+                self._sync_lock.release()
+            if time.monotonic() > deadline:
+                return False
             if ok:
                 fails = 0
                 log_pending = degraded
@@ -3673,14 +3690,16 @@ class EphemeralAgent(LabmonAgent):
                 _log("收尾排空增量历史时令牌失效（401），停止续传")
                 return False
             if code == 413:
-                # sync_once 已缩批或切降级，不计入失败上限立即重试
                 continue
             fails += 1
             if fails >= 3:
                 _log("收尾排空增量历史连续失败 %d 次（最后 HTTP %s）" % (fails, code))
                 return False
-            time.sleep(min(1.0, 0.2 * fails))
-        return not log_pending and not self._has_pending_tail() and not self._last_sync_has_more
+            rem_s = deadline - time.monotonic()
+            if rem_s <= 0.0:
+                return False
+            time.sleep(min(1.0, 0.2 * fails, rem_s))
+        return time.monotonic() <= deadline and not log_pending and not self._has_pending_tail() and not self._last_sync_has_more
 
     def _shutdown(self, *, remote_stop: bool = False, auth_failed: bool = False) -> None:
         """收尾流程：远程停止时先 drain + 优雅停在跑任务，再停 worker，先排空增量历史再发 closing sync，按需调用 unassign()。

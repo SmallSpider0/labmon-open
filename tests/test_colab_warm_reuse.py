@@ -1457,6 +1457,47 @@ class TestRedteamR3SurgicalClosures(LargeTest):
         self.assertAlmostEqual(res_fin, 0.0, places=3)
         self.assertTrue(ok_fin)
 
+    def test_pr1180_r2_audit_4_boundaries_tail_rate_zero_delta_oserror_and_budget(self):
+        now = 1796370000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        # 1) P1：缺失 cu_rate 时「先部分到账再结束」与「先结束再部分到账」复用同一反推尾段函数，结果 100% 一致
+        CLP.save_provider_state("alice", {"balance": 10.0, "updated": now}, explicit_updated=True, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jp1|echo 1 # max_cu=6", "jp2|echo 2 # max_cu=6"], t=now)
+        a_pre = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jp1", host_id="h-pre", instance_id="i-pre", cu_rate=None, t=now)
+        CLP.save_provider_state("alice", {"balance": 7.5, "updated": now + 1800}, explicit_updated=True, t=now + 1800)
+        CLP.record_attempt_finish(a_pre["attempt_id"], status="done", rc=0, t=now + 3600)
+        with DB.colab_read_conn() as conn:
+            am_pre = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a_pre["attempt_id"],)).fetchone()[0])
+        self.assertTrue(am_pre.get("cu_estimated"))
+        self.assertAlmostEqual(float(am_pre.get("reconciled_cu") or 0.0), 2.5, places=3)
+        self.assertAlmostEqual(float(am_pre.get("provisional_cu") or 0.0), 2.5, places=3)
+        # 2) P2：零差额有效余额推进（balance 仍为 7.5，updated >= end_ts）也清零尾段 provisional_cu 并置 cu_estimated=False
+        CLP.save_provider_state("alice", {"balance": 7.5, "updated": now + 3600}, explicit_updated=True, t=now + 3610)
+        with DB.colab_read_conn() as conn:
+            am_zero = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a_pre["attempt_id"],)).fetchone()[0])
+        self.assertFalse(am_zero.get("cu_estimated"), am_zero)
+        self.assertAlmostEqual(float(am_zero.get("provisional_cu") or 0.0), 0.0, places=3)
+        # 3) P1：_has_pending_tail() 遇非 FileNotFoundError 的 OSError 保守返回 True（绝不吞错放行 warm_idle）
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "labmon"
+            wh.mkdir()
+            (wh / "labmon_worker.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            ag = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-aud", token="", agent_token="lma_aud", instance_id="inst-aud", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", vram_check_fn=lambda: (True, ""))
+            with mock.patch.object(LA.os.path, "getsize", side_effect=PermissionError("EACCES")):
+                self.assertTrue(ag._has_pending_tail())
+            # 4) P2：_flush_pending_tails 严格受 budget_s 约束，超出 deadline 才返回的 200 必须返回 False 阻断进入 warm_idle
+            hdir = Path(ag._host_dir())
+            hdir.mkdir(parents=True, exist_ok=True)
+            (hdir / "events.jsonl").write_text(json.dumps({"t": now, "kind": "info", "project": "proj-a", "msg": "slow"}) + "\n", encoding="utf-8")
+            slow_ev = threading.Event()
+            def _slow_200(*_a):
+                slow_ev.wait(0.25)
+                return 200, {"ok": True}
+            ag._send_sync = _slow_200  # type: ignore[method-assign]
+            self.assertFalse(ag._flush_pending_tails(budget_s=0.1, include_log=False))
+            slow_ev.set()
+
 
 if __name__ == "__main__":
     unittest.main()
