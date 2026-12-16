@@ -3301,6 +3301,79 @@ function logTailUrl(q, apiPrefix = "", lines = 1000) {
   return `${apiPrefix}api/queue/log?${p.toString()}`;
 }
 /**
+ * 统一解析任务对应的后端 /api/queue/log 宿主标识（唯一实现）：
+ * - Colab 池任务返回 `colab:<owner>`；
+ * - 共有算力池共享清单任务（命中 j.shared、主机 status.shared_lists/todo 或快照 D.regs 共享登记）返回逻辑池入口 `pool:<id>`（或 `domain`）；
+ * - 其余直投单机任务（含开放型算力池直投）返回物理主机 id。
+ * @param {any} j
+ * @param {any} [h]
+ * @param {any[]} [regs]
+ * @returns {string}
+ */
+function logTailHostForJob(j, h = null, regs = null) {
+  const hostObj = h || j?.h || null;
+  const fmtEntry = v => {
+    const s = String(v || "").trim();
+    if (!s) return "";
+    if (s === "domain" || s.startsWith("pool:") || s.startsWith("colab:")) return s;
+    return `pool:${s}`;
+  };
+  const normP = s => String(s || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  const listKey = (r, q) => {
+    const nr = normP(r), nq = normP(q);
+    return (nr && nq) ? `${nr}/${nq}`.toLowerCase() : nq.toLowerCase();
+  };
+  const sameList = (r1, q1, r2, q2) => {
+    const nq1 = normP(q1).toLowerCase(), nq2 = normP(q2).toLowerCase();
+    if (!nq1 || !nq2) return false;
+    const nr1 = normP(r1).toLowerCase(), nr2 = normP(r2).toLowerCase();
+    if (nr1 && nr2) return `${nr1}/${nq1}` === `${nr2}/${nq2}`;
+    return nq1 === nq2;
+  };
+  if (j?.pool_id && String(j.pool_id).startsWith("colab:")) return String(j.pool_id);
+  if (j?.host && String(j.host).startsWith("colab:")) return String(j.host);
+  if (hostObj?.colab_pool && String(hostObj.colab_pool).startsWith("colab:")) return String(hostObj.colab_pool);
+  if (j?.shared) {
+    if (typeof j.shared === "string") return fmtEntry(j.shared);
+    if (j.pool_id || hostObj?.pool_id) return fmtEntry(j.pool_id || hostObj.pool_id);
+  }
+  const jProj = String(j?.project || j?.link || "").trim();
+  const jRoot = String(j?.root || "").trim();
+  const jQueue = String(j?.queue || j?.jobs || "").trim();
+  if (jQueue) {
+    const st = hostObj?.status;
+    for (const sl of (st?.shared_lists || [])) {
+      if (!sl || !sl.pool) continue;
+      if (jProj && sl.project && sl.project !== jProj) continue;
+      if (sameList(sl.root, sl.jobs, jRoot, jQueue)) return fmtEntry(sl.pool);
+    }
+    for (const ln of (st?.todo || [])) {
+      if (!ln || !ln.shared) continue;
+      if (jProj && ln.project && ln.project !== jProj) continue;
+      if (sameList(ln.root, ln.queue, jRoot, jQueue)) return fmtEntry(ln.shared);
+    }
+    const allRegs = Array.isArray(regs) ? regs : (typeof D !== "undefined" && Array.isArray(D?.regs) ? D.regs : []);
+    const targetKey = listKey(jRoot, jQueue);
+    let physMatch = "";
+    for (const rx of allRegs) {
+      const rh = String(rx?.host || "").trim();
+      for (const rq of (rx?.queues || [])) {
+        if (jProj && rq?.project && rq.project !== jProj) continue;
+        if (!sameList(rq?.root, rq?.jobs, jRoot, jQueue) && listKey(rq?.root, rq?.jobs) !== targetKey) continue;
+        if (rh === "domain" || rh.startsWith("pool:") || rq?.shared) {
+          return fmtEntry(rh === "domain" || rh.startsWith("pool:") ? rh : rq.shared);
+        }
+        if (hostObj?.id && rh === hostObj.id) physMatch = rh;
+      }
+    }
+    if (physMatch) return physMatch;
+  }
+  const directId = String(hostObj?.id || j?.host || "").trim();
+  if (directId) return directId;
+  if (j?.pool_id) return fmtEntry(j.pool_id);
+  return "";
+}
+/**
  * 生成打开全站统一尾日志抽屉的轻量按钮。
  * @param {Record<string, any>} q
  * @param {{label?: string, cls?: string, title?: string}} [opts]

@@ -55,6 +55,7 @@ function colabPoolsList() {
   const pid = `colab:${owner}`;
   return [{
     pool_id: pid,
+    _legacy_fallback: true,
     owner,
     label: `${owner} 的 Colab 池`,
     members: [owner],
@@ -103,7 +104,7 @@ function colabNavAlerts() {
   const now = D.generated || Date.now() / 1000;
   let bad = 0;
   for (const p of pools) {
-    if (p.grab_attention) bad += Math.max(1, Number(p.grab_attention.count) || 1);
+    if (p.grab_attention && !p.grab_attention.paused_only) bad += Math.max(1, Number(p.grab_attention.count) || 1);
     const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
     const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
     const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
@@ -438,7 +439,8 @@ function colabPoolLiveEntries(p, hostsById) {
   }
   for (const h of /** @type {any[]} */ (D.hosts || [])) {
     if (!isEphemeralHost(h)) continue;
-    const matchPool = h.colab_pool === p.pool_id || warmByHost.has(h.id) || (!h.colab_pool && !colabIsShared(p) && (h.kind === "colab" || !h.kind));
+    const boundPool = h.colab_pool || h.personal_pool || "";
+    const matchPool = boundPool === p.pool_id || warmByHost.has(h.id) || (!!p._legacy_fallback && !boundPool && (h.kind === "colab" || !h.kind));
     if (!matchPool || seenHids.has(h.id)) continue;
     seenHids.add(h.id);
     const wc = warmByHost.get(h.id) || null;
@@ -1022,7 +1024,7 @@ function colabEditDrawer(pid) {
     ? `<div class="sm mut" style="margin-top:6px">当前生效抢卡档位：${effTargets.map(t => `${esc(t.accel || "GPU")}${t.high_mem ? "(高内存)" : ""}`).join(" → ")}</div>`
     : "";
 
-  const basicSec = `<section class="card"><div class="chd"><b>基础配置</b><code class="sm">${esc(pid)}</code></div>
+  const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code><span class="sp"></span><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">查看自动申请状态</button></div>
     <div class="aform">
       <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
       <label>最大并发实例数（1–16）<input class="ain" type="number" min="1" max="16" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}></label>

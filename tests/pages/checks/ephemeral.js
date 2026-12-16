@@ -1278,4 +1278,71 @@ module.exports = function register(ctx) {
     const mBar = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hDrv);
     ok(mBar && Math.abs(Number(mBar[1]) - 20) < 0.3, "总占用条宽应缩放对齐 20%，实际：" + (mBar && mBar[1]));
   });
+
+  ta("overview", "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const manHost = {
+      id: "colab-man-alice", label: "Alice 手工 T4", ephemeral: true, kind: "colab", personal_pool: "colab:alice",
+      accel: "T4", spec: "T4", cu_rate: 1.96, instance_id: "i-ma", project: "proj-a", started_at: snap.generated - 600, worker_up: true,
+      caps: {source: "ephemeral", link: "push", ops: ["stop"], runner: "external", home: ["ephemeral", "colab-man-alice"], disk_scan: "none", claim: false, lifetime: "ttl", deadline: true, billing: "hourly", platform_ops: "none", tenancy: "ephemeral", keepalive: "none", pool: null},
+      status: {t: snap.generated - 10, info: {gpus: [{i: 0, uuid: "G-MA", name: "Tesla T4", used: 2048, total: 15360, util: 40}], nproc: 2, cpu_quota: 2, cpu_used: 0.5, mem: {used: 2.0, limit: 12.7}}, running: [], external: [], waiting: []},
+    };
+    const otherHost = {...manHost, id: "colab-unbound", label: "未绑池实例", personal_pool: undefined};
+    const S1 = JSON.parse(JSON.stringify(snap));
+    S1.hosts = [manHost, otherHost];
+    S1.colab_pools = [{
+      ...snap.colab_pools[1],
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice"], shared: false, is_owner: true,
+      grab_attention: {tripped: false, needs_reconcile: false, paused: true, paused_only: true, count: 1, title: "自动申请已暂停", msg: "所有档位暂不可用，可随时恢复"},
+    }];
+    const meA = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const C1 = mkCtx(ovSrc, S1, {hash: "#/colab", filename: "overview.js", me: meA});
+    C1.RR = RR;
+    // P2 #1（单人态）：命中 personal_pool 的手工实例展示，未绑池实例绝不混入
+    const hSolo = page(C1, "#/colab");
+    clean(hSolo, "#1173 R2 P2#1 单人态");
+    has(hSolo, "Alice 手工 T4", "单人池应展示 personal_pool 匹配的手工实例");
+    ok(!hSolo.includes("未绑池实例"), "单人池绝不可混入未绑池的其他 Colab 实例");
+    // P2 #3：paused 抢卡任务呈现温和恢复提示条、入口与编辑抽屉常驻链接；侧栏不挂红色错误角标
+    has(hSolo, "自动申请已暂停");
+    has(hSolo, 'class="lanbar colab-att-bar"', "paused_only 提示条应使用温和样式而非红色 .bad");
+    has(hSolo, 'data-drw="#/colab/grab/colab%3Aalice"', "paused 提示条必须带进入抢卡抽屉的恢复入口");
+    ok(run(C1, "colabNavAlerts()") === 0, "温和 paused_only 不应触发侧栏红点告警");
+    const hHome = page(C1, "#/");
+    has(hHome, "已暂停", "总览 .hpool-strip 应区分显示「已暂停」");
+    run(C1, 'D.colab_pools[0].grab_attention = null; nav("#/colab/edit/colab%3Aalice")');
+    has(el(C1, "drwp").innerHTML, "查看自动申请状态", "编辑抽屉应提供常驻的「查看自动申请状态」兜底入口");
+    // P2 #1（扩容为 2 人共享池）：手工实例依然留在 colab:alice，绝不因加成员消失
+    run(C1, 'closeDrw(); D.colab_pools[0].members = ["alice", "bob"]; D.colab_pools[0].shared = true;');
+    const hShared = page(C1, "#/colab");
+    has(hShared, "Alice 手工 T4", "池主添加成员升级为多人共享池后，personal_pool 手工实例仍须保留");
+    ok(!hShared.includes("未绑池实例"), "多人共享池同样绝不可混入未绑池实例");
+
+    // P2 #4：普通算力池机架卡 & jobDetail & waitingTable 对共享清单传 pool:<id>，对直投传物理主机 id
+    const SP = JSON.parse(JSON.stringify(OV));
+    const eh = SP.hosts[0];
+    eh.id = "h1";
+    eh.pool_id = "p1";
+    eh.status.info.gpus = [
+      {i: 0, uuid: "GPU-SH", name: "RTX 4090", used: 8192, total: 24576, util: 80},
+      {i: 1, uuid: "GPU-DIR", name: "RTX 4090", used: 4096, total: 24576, util: 60},
+    ];
+    eh.status.shared_lists = [{pool: "p1", project: "proj-a", root: "/r", jobs: "sh.txt"}];
+    eh.status.running = [
+      {name: "sh_job", project: "proj-a", root: "/r", queue: "sh.txt", t0: SP.generated - 300, gpus: ["GPU-SH"]},
+      {name: "dir_job", project: "proj-a", root: "/r", queue: "dir.txt", t0: SP.generated - 200, gpus: ["GPU-DIR"]},
+    ];
+    SP.regs = [
+      {host: "pool:p1", queues: [{project: "proj-a", root: "/r", jobs: "sh.txt", shared: "p1"}]},
+      {host: "h1", queues: [{project: "proj-a", root: "/r", jobs: "dir.txt"}]},
+    ];
+    const CP = ovCtx(SP, RR);
+    const hRack = run(CP, '(() => { const eh0 = D.hosts[0]; const cards = poolCardStates({id: "h1", online: true, gpus: 2, free_gpus: 0}, eh0, true); return poolRackCard({id: "h1", label: "H1", online: true, gpus: 2, free_gpus: 0}, eh0, cards, null, null, true, D.generated); })()');
+    has(hRack, 'data-lt-host="pool:p1" data-lt-jobs="sh.txt" data-lt-job="sh_job"', "算力池机架卡共享清单运行任务日志必须传逻辑池 host=pool:p1");
+    has(hRack, 'data-lt-host="h1" data-lt-jobs="dir.txt" data-lt-job="dir_job"', "算力池机架卡直投运行任务日志必须传物理机 host=h1");
+    const jdSh = run(CP, 'jobDetail({...D.hosts[0].status.running[0], h: D.hosts[0]})');
+    const jdDir = run(CP, 'jobDetail({...D.hosts[0].status.running[1], h: D.hosts[0]})');
+    has(jdSh, 'data-lt-host="pool:p1"', "jobDetail 对共享清单任务必须传 host=pool:p1");
+    has(jdDir, 'data-lt-host="h1"', "jobDetail 对池内直投任务必须传物理机 host=h1");
+  });
 };

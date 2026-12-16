@@ -1723,7 +1723,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       const ltBtn = c.kind === "run" && c.job?.project && c.job?.name && !isOtherJob(c.job) && visibleProject(c.job.project)
         ? logTailBtn({
           project: c.job.project,
-          host: h.id,
+          host: logTailHostForJob(c.job, eh, D?.regs) || h.id,
           jobs: c.job.queue || "",
           job: c.job.name,
           attempt_id: c.job.attempt_id || "",

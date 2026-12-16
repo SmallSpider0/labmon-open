@@ -741,9 +741,11 @@ function homePoolStrip() {
     const modeTag = shared
       ? `<span class="badge b-acc tag-sm">${cp.members?.length ? `Colab ${cp.members.length}人` : "Colab 共享"}</span>`
       : `<span class="badge b-mute tag-sm">Colab</span>`;
-    const attTag = cp.grab_attention ? `<span class="badge b-bad tag-sm">需关注</span>` : "";
+    const attTag = cp.grab_attention
+      ? `<span class="badge ${cp.grab_attention.paused_only ? "b-warn" : "b-bad"} tag-sm">${cp.grab_attention.paused_only ? "已暂停" : "需关注"}</span>`
+      : "";
     const slotPct = Math.max(0, Math.min(100, 100 * liveN / maxC));
-    const bar = segBar([{w: slotPct, bg: cp.grab_attention ? "var(--bad)" : "var(--accent)"}], {cls: "bar xs hp-bar"});
+    const bar = segBar([{w: slotPct, bg: cp.grab_attention ? (cp.grab_attention.paused_only ? "var(--warn)" : "var(--bad)") : "var(--accent)"}], {cls: "bar xs hp-bar"});
     return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">槽位 ${liveN}/${maxC}${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
   });
   const moreLink = ps.length && cps.length
@@ -2265,7 +2267,7 @@ function jobDetail(j) {
     ["命令", j.cmd ? `<code>${esc(j.cmd)}</code>` : `<span class="mut">（没有记录）</span>`],
     j.kind === "ephemeral" ? ["来源", `${esc(j.project)} 的临时主机上报`] : j.kind === "slot" ? ["来源", `${esc(j.project)} 的单元申请`] : ["队列", `<code>${esc(j.root)}/${esc(j.queue)}</code>${j.src === "worker" ? "" : `<span class="mut">（旧 gpu_queue.sh）</span>`}`],
     ...(j.artifact_dir ? [["产物目录", `<code>${esc(j.artifact_dir)}</code>`]] : []),
-    ["日志", `${j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"}${j.project && j.queue && j.name ? ` ${logTailBtn({project: j.project, host: j.h?.pool_id ? `pool:${j.h.pool_id}` : (j.h?.id || j.host || ""), jobs: j.queue, job: j.name, attempt_id: j.attempt_id || "", root: j.root || "", artifact_dir: j.artifact_dir || ""})}` : ""}`],
+    ["日志", `${j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"}${j.project && j.queue && j.name ? ` ${logTailBtn({project: j.project, host: logTailHostForJob(j, j.h, D?.regs), jobs: j.queue, job: j.name, attempt_id: j.attempt_id || "", root: j.root || "", artifact_dir: j.artifact_dir || ""})}` : ""}`],
     j.kind === "ephemeral" ? ["开始", ts(j.t0)] : ["进程", `PID ${esc(j.pid)}，${u.nproc ?? "?"} 个进程，开始于 ${ts(j.t0)}`],
     ...(ephemeralPhase(j) && ephemeralPhase(j).key !== "running" ? [["阶段", ephemeralPhaseBadge(j) + ` <span class="sm mut">（暂停 noprogress 与 ETA 推演）</span>`]] : []),
     // 有进度行、还算不出速度（进度刚开始、刚换段、这段不打进度）写“暂无速度”，没有进度行才写“没有进度行”（#17 维护者定）
@@ -2287,7 +2289,7 @@ function jobDetail(j) {
   if (hintText(j)) kv.push(["资源提示", `${esc(hintText(j))} <span class="mut">（${HINT_NOTE}）</span>`]);
   const ltBtn = logTailBtn({
     project: j.project || j.link || "",
-    host: j.h?.colab_pool || (j.h?.pool_id ? `pool:${j.h.pool_id}` : j.h?.id || j.host || ""),
+    host: logTailHostForJob(j, j.h, D?.regs),
     jobs: j.queue || "",
     job: j.name || "",
     attempt_id: j.attempt_id || "",
@@ -2431,7 +2433,7 @@ function waitTaskCell(x, opts = {}) {
   const ltBtn = x.project && x.queue && x.name && canReadLt
     ? logTailBtn({
         project: x.project,
-        host: x.pool_id ? (String(x.pool_id).startsWith("colab:") || String(x.pool_id).startsWith("pool:") ? x.pool_id : `pool:${x.pool_id}`) : (x.h?.id || x.host || ""),
+        host: logTailHostForJob(x, x.h, D?.regs),
         jobs: x.queue,
         job: x.name,
         attempt_id: x.attempt_id || "",

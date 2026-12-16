@@ -2740,6 +2740,7 @@ def record_attempt_start(
     submitted_by: str | None = None,
     rate_delta: float | None = None,
     cu_rate: float | None = None,
+    accel: str | None = None,
     expires_at: float | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
@@ -2754,6 +2755,8 @@ def record_attempt_start(
         meta["rate_delta"] = float(rate_delta)
     if cu_rate is not None and cu_rate > 0:
         meta["cu_rate"] = float(cu_rate)
+    if accel and isinstance(accel, str) and accel.strip():
+        meta["accel"] = _ACCEL_CANON.get(accel.strip().lower(), accel.strip())
 
     with PJ._reg_locked():
         _require_project_active(project)
@@ -2787,6 +2790,12 @@ def record_attempt_start(
                 meta["max_cu"] = max_cu_v
             if res_cu > 0.0:
                 meta["reserved_cu"] = res_cu
+            if "accel" not in meta:
+                h_acc = j_hints.get("accel")
+                if isinstance(h_acc, str) and h_acc.strip():
+                    meta["accel"] = _ACCEL_CANON.get(h_acc.strip().lower(), h_acc.strip())
+                elif j_hints.get("gpu") == 0 or j_hints.get("gpus") == 0:
+                    meta["accel"] = "CPU"
             # 确认任务没有未释放租约与活跃尝试
             open_lease = conn.execute(
                 "SELECT lease_id, state FROM colab_leases WHERE job_id = ? AND state IN ('active', 'releasing')",
@@ -5906,24 +5915,33 @@ def _pool_warm_cards_preview(
 
 def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
     """提炼需人工关注的抢卡暂停/待核对状态（无内部术语），正常态返回 None。"""
-    tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping) and x.get("status") in FG.ATTENTION_STATUSES]
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    att_tasks = [x for x in raw_tasks if x.get("status") in FG.ATTENTION_STATUSES]
+    paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
+    tasks = att_tasks + paused_tasks
     if not tasks:
         return None
-    tripped = any(x.get("status") == "tripped" for x in tasks)
-    reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in tasks)
+    tripped = any(x.get("status") == "tripped" for x in att_tasks)
+    reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
+    paused_only = (not att_tasks) and bool(paused_tasks)
     first_why = str(tasks[0].get("last_err") or tasks[0].get("reason") or "").strip()
     if tripped and reconcile:
         title = "自动抢卡已暂停，且有待核对的实例"
     elif tripped:
         title = "自动抢卡已暂停"
-    else:
+    elif reconcile:
         title = "有待核对的 Colab 实例"
+    else:
+        title = "自动申请已暂停"
+    default_msg = "可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复"
     return {
         "tripped": tripped,
         "needs_reconcile": reconcile,
+        "paused": bool(paused_tasks),
+        "paused_only": paused_only,
         "count": len(tasks),
         "title": title,
-        "msg": first_why or "请打开抢卡状态抽屉查看详情并恢复",
+        "msg": first_why or default_msg,
     }
 
 
@@ -6166,12 +6184,15 @@ def colab_pool_series(
                 (pid, start_ts, end_ts),
             ).fetchall()
             att_rows = conn.execute(
-                "SELECT start_ts, end_ts, submitted_by, meta_json FROM colab_attempts "
-                "WHERE pool_id = ? AND start_ts <= ? AND (end_ts IS NULL OR end_ts >= ?)",
+                "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
+                "(SELECT l.meta_json FROM colab_leases l WHERE l.attempt_id = a.attempt_id LIMIT 1), "
+                "j.hints_json "
+                "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
+                "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?)",
                 (pid, win_end_cap, start_ts),
             ).fetchall()
             lease_rows = conn.execute(
-                "SELECT acquired_at, released_at, holder, meta_json FROM colab_leases "
+                "SELECT acquired_at, released_at, holder, meta_json, NULL, NULL FROM colab_leases "
                 "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
                 "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?)",
                 (pid, win_end_cap, start_ts),
@@ -6210,9 +6231,12 @@ def colab_pool_series(
             has_cu_slot[i] = True
 
     # 按真实占卡区间（colab_attempts + 无 attempt 的独立 colab_leases）精确统计成员 GPU 时长，排除纯 CPU 任务，杜绝按余额采样窗 t0/t1 高估或重复累加
-    for r_s, r_e, r_u, r_meta in (*att_rows, *lease_rows):
+    for r_s, r_e, r_u, r_meta, r_lmeta, r_hints in (*att_rows, *lease_rows):
         meta = _json_loads_dict(r_meta)
-        if str(meta.get("accel") or "").strip().upper() == "CPU":
+        lmeta = _json_loads_dict(r_lmeta)
+        jhints = _json_loads_dict(r_hints)
+        acc_val = str(meta.get("accel") or lmeta.get("accel") or jhints.get("accel") or "").strip().upper()
+        if acc_val == "CPU" or (not acc_val and (jhints.get("gpu") == 0 or jhints.get("gpus") == 0)):
             continue
         a0 = max(float(r_s or 0.0), start_ts)
         a1 = min(float(r_e) if r_e is not None else win_end_cap, win_end_cap)
@@ -8132,7 +8156,9 @@ def _commit_launching_card_running_in_tx(
     if cur.rowcount != 1:
         return {"launched": False, "aborted": True, "reason": "任务状态已变更", "session_name": sname}
 
-    cu_r, cu_src = _resolve_effective_cu_rate(card.get("accel"))
+    raw_card_acc = str(card.get("accel") or "").strip()
+    card_acc = _ACCEL_CANON.get(raw_card_acc.lower(), raw_card_acc) if raw_card_acc else ""
+    cu_r, cu_src = _resolve_effective_cu_rate(card_acc or card.get("accel"))
     att_meta_d: dict[str, Any] = {
         "session_name": sname,
         "launch_op_id": op_id,
@@ -8140,6 +8166,8 @@ def _commit_launching_card_running_in_tx(
         "work_dir": f"/tmp/labmon/{hid}/{iid}/work" if iid else f"/tmp/labmon/{hid}/work",
         "cu_rate_source": cu_src,
     }
+    if card_acc:
+        att_meta_d["accel"] = card_acc
     if cu_r is not None:
         att_meta_d["cu_rate"] = cu_r
     if eff_tm is not None:

@@ -1793,3 +1793,59 @@ class ColabPoolRecheckRegressionTest(MediumTest):
             p2 = CLP.overview_pools_for_user(alice)[0]
         self.assertIsNotNone(p2["sync_stale"])
         self.assertEqual(p2["sync_stale"]["reason"], "ended")
+
+    def test_1173_codex_r2_p2_personal_pool_and_paused_attention(self) -> None:
+        """#1173 Codex R2 P2 #1/#3：overview_hosts 与 users.view 保留手工实例 personal_pool；paused 抢卡任务暴露温和恢复提示。"""
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        EP.push({"host_id": "colab-man-p1", "instance_id": "i-mp1", "project": "proj-a", "accel": "T4", "cu_rate": 1.96, "started_at": T0}, who="alice", who_role="user", t=T0 + 10)
+        hs, _ = EP.overview_hosts([{"id": "proj-a", "title": "项目 A"}], {}, {}, T0 + 12)
+        h_man = next(x for x in hs if x["id"] == "colab-man-p1")
+        self.assertEqual(h_man.get("personal_pool"), "colab:alice")
+        self.assertNotIn("colab_pool", h_man)
+        snap = {"generated": T0 + 12, "hosts": hs, "projects": [{"id": "proj-a", "title": "项目 A"}], "regs": [], "events": [], "alerts": []}
+        view_a = U.view(alice, snap, U.access(alice, snap))
+        vh = next(x for x in view_a["hosts"] if x["id"] == "colab-man-p1")
+        self.assertEqual(vh.get("personal_pool"), "colab:alice")
+        # P2 #3：paused 抢卡任务经 _grab_attention_view 输出温和提示（paused_only=True, tripped=False）
+        with DB.colab_write_tx("写入 paused 抢卡任务") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()
+            ps = json.loads(row[0] or "{}")
+            grab = CLP._norm_colab_grab(ps.get("grab"))
+            grab["tasks"] = [{"id": "cg-p1", "status": "paused", "job_name": "j_wait", "accel": "A100", "reason": "当前全部档位暂不可用"}]
+            CLP._save_grab_in_tx(conn, "colab:alice", ps, grab, T0 + 15)
+        att = CLP.overview_pools_for_user(alice)[0]["grab_attention"]
+        self.assertIsNotNone(att)
+        self.assertTrue(att["paused_only"])
+        self.assertFalse(att["tripped"])
+        self.assertIn("自动申请已暂停", att["title"])
+
+    def test_1173_codex_r2_p2_cold_start_cpu_and_shared_pool_log(self) -> None:
+        """#1173 Codex R2 P2 #2/#4：真实冷启动 CPU 尝试不计入 gpu_h；普通算力池共享清单日志须走 pool:<id>。"""
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0 - 7200)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["cpu_cold | echo 1"])
+        with DB.colab_write_tx("冷启动 CPU 任务") as conn:
+            jid = int(conn.execute("SELECT job_id FROM colab_jobs WHERE name = 'cpu_cold'").fetchone()[0])
+            card = {
+                "host_id": "vm-cpu-cold", "instance_id": "i-cc1", "session_name": "labmon-pool-alice-cc",
+                "accel": "CPU", "high_mem": False, "state": "launching",
+                "pending_job": {"job_id": jid, "attempt_id": "att-cc1", "project": "proj-a", "jobs_name": "q.txt", "job_name": "cpu_cold", "submitted_by": "alice"},
+            }
+            res = CLP._commit_launching_card_running_in_tx(conn, "colab:alice", "alice", "labmon-pool-alice-cc", card, CLP._blank_colab_grab(), "op-cc1", T0 - 3600)
+            self.assertTrue(res["launched"])
+        CLP.record_attempt_finish("att-cc1", status="done", rc=0, t=T0)
+        ser = CLP.colab_pool_series("colab:alice", who=alice, range_key="24h", t=T0)
+        gh = {m["key"]: m["total_gpu_h"] for m in ser["members"]}
+        self.assertEqual(gh["alice"], 0.0)
+        # P2 #4：共享清单登记在 pool:p1 下，read_job_log 传 pool:p1 返回 200，错传物理机 h1 返回 403
+        write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice"]\n\n[[pools]]\nid = "p1"\nlabel = "P1"\nhosts = ["h1"]\n')
+        sh_snap = {"regs": [{"host": "pool:p1", "home": None, "queues": [{"project": "proj-a", "root": "/r", "jobs": "sh.txt", "shared": "p1"}]}], "hosts": []}
+        with mock.patch.object(QCTL, "_run_remote", return_value={"lines": ["ok"], "size": 3, "truncated": False}):
+            out = QCTL.read_job_log(alice, "proj-a", "pool:p1", "sh.txt", "j1", root="/r", snap=sh_snap)
+            self.assertTrue(out["ok"])
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.read_job_log(alice, "proj-a", "h1", "sh.txt", "j1", root="/r", snap=sh_snap)
+            self.assertEqual(cm.exception.code, 403)
