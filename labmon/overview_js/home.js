@@ -2675,14 +2675,17 @@ function waitingTable(w, showHost, foldOrOpts = false) {
   const cols = showHost ? 6 : 5;
   const row = (x, idx) => {
     const anon = isOtherJob(x);
-    const sm = waitStateMeta(x);
+    const isColab = !!x.colab_wait;
+    const sm = isColab && typeof colabWaitStateMeta === "function" ? colabWaitStateMeta(x) : waitStateMeta(x);
     const isPoolRow = usePoolRank || x.pool_id != null;
     const rankNum = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
-    const rankHtml = rankNum != null
-      ? `#${rankNum}${x.pos?.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}`
-      : `<span class="mut">—</span>`;
+    const rankHtml = isColab && typeof colabWaitingRankHtml === "function"
+      ? colabWaitingRankHtml(x)
+      : rankNum != null
+        ? `#${rankNum}${x.pos?.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}`
+        : `<span class="mut">—</span>`;
     const rTip = rankTip(x, jobs);
-    const stuck = !anon && !x.start ? (x.stuck || stuckWhy(x)) : null;
+    const stuck = !anon && !isColab && !x.start ? (x.stuck || stuckWhy(x)) : null;
     const staleNote = x.stale ? "主机 worker 状态已过期（显示最后已知等待状态）" : "";
     const bd = !anon && x.pos ? behindDesc(x.pos, pname) : "";
     const bdLine = bd ? `让位：${bd}` : "";
@@ -2692,14 +2695,24 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
     const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">状态过期</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
     const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${stuck ? "：" + stuck : ""}` : "被临时指令挡住的不推演");
-    const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
+    const etaCell = isColab && typeof colabWaitingEtaCell === "function"
+      ? colabWaitingEtaCell(x, D.generated || Date.now() / 1000)
+      : `<td class="sm nw num" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td>`;
+    const waited = typeof x.wait_s === "number" && Number.isFinite(x.wait_s)
+      ? dur(x.wait_s)
+      : (x.since ? dur(D.generated - x.since) : `<span class="mut">—</span>`);
+    const mk = isColab && x.job_id != null
+      ? `${anon ? "wa" : "w"}:colab:${x.pool_id || ""}:${x.job_id}`
+      : anon
+        ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}`
+        : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`
       + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
       + waitTaskCell(x, {firstByQueue})
       + (showHost ? waitWhereCell(x) : "")
       + stCell
-      + `<td class="r sm nw num">${x.since ? dur(D.generated - x.since) : `<span class="mut">—</span>`}</td>`
-      + `<td class="sm nw num" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td>`
+      + `<td class="r sm nw num">${waited}</td>`
+      + etaCell
       + `</tr>`;
   };
   const grp = g => {

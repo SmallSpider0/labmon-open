@@ -26,11 +26,13 @@ declare global {
   function route(h?: string, bg?: any): any;
   function poll(signal?: any): any;
   function jobsOf(h: any): any[];
+  function isOtherJob(j: any): boolean;
   function g1(x: any): string;
   function mb2g(x: any): string;
   function color(p: any): string;
   function hostDot(h: any): string;
   function poolMemColor(name: string, idx?: number): string;
+  function poolWeightBar(rows: Array<Record<string, any>>, gpus: number, opts?: {compact?: boolean; meName?: string; actionHtml?: string; id?: string; formulaTip?: string}): string;
   function poolHistNiceMax(v: number, floor?: number): number;
   function poolHistRangeTip(t: number, bucketS: number, range: string, endCap?: number | null): string;
   function poolHistChartHtml(yLabels: string[], xLabels: string[], svgHtml: string, overlayHtml?: string): string;
@@ -44,6 +46,12 @@ declare global {
   function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function colabPoolDriveSec(pool: any, opts?: any): string;
+  function colabEditWeightInput(el: HTMLInputElement, rerender?: boolean): void;
+  function colabRankReasonMeta(reason: string | null | undefined): {label: string; tone: string; desc: string} | null;
+  function colabWaitStateMeta(x: any): {code?: string; label: string; tone: string; why: string};
+  function colabWaitingRankHtml(x: any): string;
+  function colabWaitingEtaCell(x: any, now: number): string;
+  function colabRankTip(x: any, now: number): string;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;

@@ -2158,4 +2158,181 @@ module.exports = function register(ctx) {
     const cnt = (h5.match(/data-push-rec="colab_shared_owner"/g) || []).length;
     ok(cnt === 1, "多共享池池主顶部应仅渲染 1 条引导条，实得 " + cnt);
   });
+
+  ta("overview", "#1207 Colab 池成员调度权重、排队排位理由、现卡 ETA 推演、单人池折叠与普通成员脱敏隐私边界", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const now = snap.generated;
+    const calls = [];
+    const mkFakeFetch = curSnap => async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      if (u.startsWith("api/")) calls.push([u, body]);
+      if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(curSnap)};
+      if (u.endsWith("/host")) {
+        return {ok: true, status: 200, json: async () => ({
+          pool_id: "colab:boss", is_owner: true, targets: [{accel: "A100", high_mem: true}],
+          provider: {online: true, reconciled: true, configured: true},
+          grab: {explicit_targets: false, settings: {min_min: 3, max_min: 7, default_wait_h: null}, tasks: [], history: []},
+        })};
+      }
+      if (u === "api/users") {
+        return {ok: true, status: 200, json: async () => ({users: [{name: "boss"}, {name: "amy"}, {name: "bob"}, {name: "carol"}]})};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true, pool: {pool_id: "colab:boss"}})};
+    };
+
+    // 1. 池主视角：主卡排队表严格按服务端顺序渲染排位/理由/ETA，并展示多人池自定义权重与近 7 天窗口 CU
+    const bossMe = {...ADMIN_ME, name: "boss", own: ["proj-a", "proj-b"], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(snap), me: bossMe});
+    C.RR = RR;
+    const hMain = page(C, "#/colab");
+    clean(hMain, "#1207 池主主卡");
+    has(hMain, "久等保护", "wait_s >= 1800 的任务应展示久等保护徽标");
+    has(hMain, "公平排位", "多人竞争任务应展示公平排位徽标");
+    has(hMain, "即将上卡", "locked 启动预留任务应优先展示即将上卡");
+    has(hMain, "等抢卡", "waiting_grab 任务必须明确展示等抢卡");
+    has(hMain, "约 ", "eta_rough=true 时必须标注粗估前缀「约 」");
+    has(hMain, "· A100", "estimated 带 est_accel 时应展示预计卡型");
+    has(hMain, "×2", "多人池主卡成员用量应展示自定义权重 ×2");
+    has(hMain, "×0.5", "多人池主卡成员用量应展示自定义权重 ×0.5");
+    ok(!hMain.includes("NaN") && !hMain.includes("undefined"), "主卡排队表绝不得含 NaN/undefined");
+    // 顺序严格与服务端一致：eval_grid_01(101) -> ablation_seed3(102) -> ablation_seed4(103) -> h100_probe(104)
+    const tblStart = hMain.indexOf('<table class="waittbl');
+    ok(tblStart >= 0, "主卡应渲染排队表 waittbl");
+    const waitTblHtml = hMain.slice(tblStart);
+    const i101 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:101"');
+    const i102 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:102"');
+    const i103 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:103"');
+    const i104 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:104"');
+    ok(i101 > 0 && i101 < i102 && i102 < i103 && i103 < i104, `排队列表必须严格保持服务端顺序，禁止前端重排: ${JSON.stringify([i101, i102, i103, i104])}`);
+
+    // 2. 编辑抽屉（池主多人池）：回显权重、近 7 天窗口 CU（非累计 cu_total）、校验非法值、支持恢复均分、留空默认 1、先加人再写权重
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#1207 多人池权重编辑抽屉");
+    has(hEdit, 'data-colab-weights="1"', "多人池编辑抽屉必须展示成员调度权重区块");
+    has(hEdit, 'data-cedw="boss" value="2"', "应回显 boss 权重 2");
+    has(hEdit, 'data-cedw="amy" value="1"', "应回显 amy 默认权重 1");
+    has(hEdit, 'data-cedw="bob" value="0.5"', "应回显 bob 权重 0.5");
+    has(hEdit, "近 7 天 12.4 CU", "应展示近 7 天窗口 CU（12.4），不得混用累计 cu_total（42.5）");
+    has(hEdit, "近 7 天 6.8 CU");
+    has(hEdit, "近 7 天 1.5 CU");
+    // 校验非法权重：0 / 1001 / 0.0001
+    for (const badW of ["0", "-2", "1001", "0.0001"]) {
+      run(C, `CED.form.weights.amy = ${JSON.stringify(badW)};`);
+      await run(C, 'colabEditAct("save")');
+      ok(run(C, 'Boolean(CED.err && CED.err.includes("权重"))'), `非法权重 ${badW} 必须拦截报错`);
+    }
+    ok(!calls.some(([u]) => u.endsWith("/config")), "校验失败不得发 /config 请求");
+    // 混合保存：新增成员 carol 并设权重 1.5，同时改 amy 为 3、清空 bob 恢复默认 1 -> 先 /members/add 再 /config
+    run(C, 'colabEditUserPick("toggle", "carol"); CED.form.weights.amy = "3"; CED.form.weights.bob = ""; CED.form.weights.carol = "1.5";');
+    await run(C, 'colabEditAct("save")');
+    const addIdx = calls.findIndex(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol");
+    const cfgIdx = calls.findIndex(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(addIdx >= 0 && cfgIdx > addIdx, "同时新增成员与设权重时必须先 /members/add 再 /config");
+    const mwSent = calls[cfgIdx][1]?.member_weights;
+    ok(mwSent && mwSent.boss === 2 && mwSent.amy === 3 && mwSent.carol === 1.5 && mwSent.bob === undefined,
+      "提交的 member_weights 应省略留空/默认 1 并保留有效自定义权重：" + JSON.stringify(mwSent));
+    // 一键恢复均分 -> 提交空对象 {}
+    calls.length = 0;
+    run(C, 'colabEditAct("w-reset")');
+    await run(C, 'colabEditAct("save")');
+    const resetCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(!!resetCall && JSON.stringify(resetCall[1]) === JSON.stringify({member_weights: {}}),
+      "恢复均分保存应提交 member_weights: {}：" + JSON.stringify(resetCall));
+
+    // 3. 单人池隐藏成员权重区块（零打扰）
+    const soloSnap = JSON.parse(JSON.stringify(snap));
+    soloSnap.colab_pools = [{...snap.colab_pools[1], is_owner: true}];
+    const CS = mkCtx(ovSrc, soloSnap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(soloSnap), me: {...ctx.USER_ME, name: "amy", own: ["proj-a"]}});
+    CS.RR = RR;
+    run(CS, 'nav("#/colab/edit/colab%3Aamy")');
+    await new Promise(r => setTimeout(r, 15));
+    const hSoloEdit = el(CS, "drwp").innerHTML;
+    clean(hSoloEdit, "#1207 单人池编辑抽屉");
+    ok(!hSoloEdit.includes('data-colab-weights="1"'), "单人池编辑抽屉必须隐藏成员调度权重区块");
+
+    // 4. 非池主管理员（同为共享池成员，role=admin + scopes 含 admin）仅可代改权重，只提交 member_weights
+    calls.length = 0;
+    const admMemberSnap = JSON.parse(JSON.stringify(snap));
+    admMemberSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    const admMemberMe = {...ADMIN_ME, name: "amy", role: "admin", admin: true, write: true, scopes: ["read", "project", "admin"], own: ["proj-a"]};
+    const CA = mkCtx(ovSrc, admMemberSnap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(admMemberSnap), me: admMemberMe});
+    CA.RR = RR;
+    const hAdmCard = page(CA, "#/colab");
+    has(hAdmCard, ">编辑权重<", "非池主管理员查看多人共享池应看到「编辑权重」入口");
+    run(CA, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hAdmEdit = el(CA, "drwp").innerHTML;
+    clean(hAdmEdit, "#1207 非池主管理员编辑权重抽屉");
+    has(hAdmEdit, "保存成员权重", "非池主管理员抽屉底栏应显示「保存成员权重」");
+    has(hAdmEdit, "管理员可调");
+    ok(!hAdmEdit.includes("<b>月度订阅与到期提醒</b>") && !hAdmEdit.includes("<b>本机供给端</b>") && !hAdmEdit.includes('data-ced="tok-issue"'),
+      "非池主管理员不得看到池主订阅与供给端配置");
+    run(CA, 'CED.form.weights.bob = "2.5";');
+    await run(CA, 'colabEditAct("save")');
+    const admCfgCalls = calls.filter(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(admCfgCalls.length === 1 && Object.keys(admCfgCalls[0][1]).length === 1 && admCfgCalls[0][1].member_weights?.bob === 2.5,
+      "非池主管理员保存必须仅提交 member_weights：" + JSON.stringify(admCfgCalls));
+    ok(!calls.some(([u]) => u.endsWith("/grab/settings") || u.includes("/members/") || u === "api/ephemeral/colab"),
+      "非池主管理员不得触发抢卡/成员/订阅写接口");
+
+    // 5. 普通成员视图：他人排队行严格脱敏（无项目链接、无操作按钮、不落入队列受阻）+ 其余枚举态（direct / fifo / blocked / 未知时长 / XSS 转义）
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = [{
+      ...snap.colab_pools[0],
+      is_owner: false,
+      waiting_total: 5,
+      waiting: [
+        {
+          job_id: 201, project: null, queue: null, name: null, user: "bob",
+          status: "queued", state: "wait", locked: false, lock_reason: null,
+          pool_id: "colab:boss", pool_label: "课题组 A100 共享 Colab 池", pool_rank: 1,
+          fair_rank: 1, rank_reason: "direct", member_cu_7d: 1.5, member_weight: 0.5, wait_s: 120,
+          eta_state: "estimated", est_start_ts: now + 300, est_end_ts: null,
+          est_slot_host_id: "colab-a100-hot", est_accel: "A100", eta_rough: true,
+          gpu_n: 1, accel: "A100", high_mem: false, since: now - 120, why: "等待可用 Colab 槽位",
+        },
+        {
+          job_id: 202, project: "proj-a", queue: "colab.txt", name: "amy_own_job", user: "amy",
+          status: "queued", state: "wait", locked: false, lock_reason: null,
+          pool_id: "colab:boss", pool_label: "课题组 A100 共享 Colab 池", pool_rank: 2,
+          fair_rank: 2, rank_reason: "fifo", member_cu_7d: 6.8, member_weight: 1.0, wait_s: 60,
+          eta_state: "waiting_grab", est_start_ts: null, est_end_ts: null,
+          est_slot_host_id: null, est_accel: null, eta_rough: false,
+          gpu_n: 1, accel: "L4", high_mem: false, since: now - 60, why: "正在自动巡检可用 Colab 实例",
+        },
+        {
+          job_id: 203, project: null, queue: null, name: null, user: "boss" + BAD,
+          status: "queued", state: "wait", locked: false, lock_reason: null,
+          pool_id: "colab:boss", pool_label: "课题组 A100 共享 Colab 池", pool_rank: 3,
+          fair_rank: null, rank_reason: null, member_cu_7d: 12.4, member_weight: 2.0, wait_s: 30,
+          eta_state: "blocked", est_start_ts: null, est_end_ts: null,
+          est_slot_host_id: null, est_accel: "T4" + BAD, eta_rough: false,
+          gpu_n: 1, accel: "T4", high_mem: false, since: now - 30, why: "依赖未完成" + BAD,
+        },
+      ],
+    }];
+    const memMe = {...ctx.USER_ME, name: "amy", role: "user", admin: false, write: true, own: ["proj-a"], scopes: ["read", "project"]};
+    const CM = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(memSnap), me: memMe});
+    CM.RR = RR;
+    const hMem = page(CM, "#/colab");
+    clean(hMem, "#1207 普通成员脱敏视图与 XSS 转义");
+    ok(!hMem.includes("队列受阻"), "普通成员视图中他人脱敏行（name=null）不得落入「队列受阻」表");
+    has(hMem, "bob · 排队", "他人脱敏行应复用 otherJobLabel 展示脱敏占位");
+    has(hMem, "空闲直跑", "direct 理由应显示「空闲直跑」");
+    has(hMem, "同额先到", "fifo 理由应显示「同额先到」");
+    has(hMem, "暂不推演", "blocked 项应显示「暂不推演」");
+    has(hMem, "amy_own_job", "本人任务行应正常展示");
+    has(hMem, 'data-job="amy_own_job"', "本人任务行应保留置顶/取消操作按钮");
+    ok(!hMem.includes('data-jid="201"') && !hMem.includes('data-jid="203"'), "他人脱敏行严禁渲染任何操作按钮");
+    ok(!hMem.includes("#/p/null") && !hMem.includes("log-tail?project=null"), "他人脱敏行严禁拼接空项目链接或尾日志链接");
+    // 普通成员打开抽屉：权重仅只读，无保存按钮
+    run(CM, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hMemDrw = el(CM, "drwp").innerHTML;
+    clean(hMemDrw, "#1207 普通成员只读池详情抽屉");
+    has(hMemDrw, 'data-colab-weights="1"');
+    ok(!hMemDrw.includes("保存成员权重") && !hMemDrw.includes("保存设置"), "普通成员抽屉不得显示保存按钮");
+  });
 };

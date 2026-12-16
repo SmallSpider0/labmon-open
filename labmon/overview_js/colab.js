@@ -42,6 +42,162 @@ function colabGrabStatusMeta(st) {
   return COLAB_GRAB_STATUS[String(st || "")] || {label: String(st || "未知"), cls: "b-mute"};
 }
 
+// Colab 池排队排位理由唯一中文映射（主卡排队表与悬停提示共用）
+const COLAB_RANK_REASON = {
+  direct:           {label: "空闲直跑", tone: "ok",   desc: "当前唯一候选，满足条件即可直接上卡"},
+  fair:             {label: "公平排位", tone: "acc",  desc: "多人竞争中，按近 7 天池任务 CU ÷ 权重升序排位"},
+  fifo:             {label: "同额先到", tone: "mute", desc: "成员份额相同或单人多单，按提交先后排位"},
+  starvation_guard: {label: "久等保护", tone: "warn", desc: "等待满 30 分钟触发防饿死保护，优先放行"},
+};
+
+/** @param {string | null | undefined} reason */
+function colabRankReasonMeta(reason) {
+  return reason && Object.prototype.hasOwnProperty.call(COLAB_RANK_REASON, reason)
+    ? COLAB_RANK_REASON[reason]
+    : null;
+}
+
+/**
+ * 格式化 Colab 成员权重（最多保留 3 位小数去尾零，与后端 check_member_weights 精度对齐）。
+ * @param {any} w
+ */
+function colabWeightText(w) {
+  const n = Number(w);
+  if (!Number.isFinite(n) || n <= 0) return "1";
+  return String(+(n.toFixed(3)));
+}
+
+/**
+ * 在池级成员映射（member_weights / member_cu_7d）中大小写容错取值。
+ * @param {Record<string, any> | null | undefined} map
+ * @param {string} user
+ * @param {number} [fallback]
+ * @returns {number}
+ */
+function colabMemberLookup(map, user, fallback = 0) {
+  if (!map || typeof map !== "object" || !user) return fallback;
+  if (Object.prototype.hasOwnProperty.call(map, user)) {
+    const v = Number(map[user]);
+    return Number.isFinite(v) ? v : fallback;
+  }
+  const low = String(user).toLowerCase();
+  for (const [k, raw] of Object.entries(map)) {
+    if (String(k).toLowerCase() === low) {
+      const v = Number(raw);
+      return Number.isFinite(v) ? v : fallback;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * 统一判定当前登录用户是否有权修改 Colab 池成员权重（对齐后端 pools.can_manage_weights）。
+ * @param {any} p
+ */
+function colabCanManageWeights(p) {
+  if (!p) return false;
+  if (p.is_owner) return true;
+  if (!LIVE || !ME || ME.write === false) return false;
+  return ME.role === "admin" && Array.isArray(ME.scopes) && ME.scopes.includes("admin");
+}
+
+/**
+ * Colab 池排队行状态徽标唯一映射（waitingTable 与 rankTip 共用）。
+ * @param {any} x
+ */
+function colabWaitStateMeta(x) {
+  if (x?.locked) return {code: "launching", label: "启动预留", tone: "warn", why: x.lock_reason || x.why || "任务正在启动预留中，即将上卡"};
+  if (x?.status === "launching") return {code: "launching", label: "申请中", tone: "warn", why: x.why || "正在申请新 Colab 实例"};
+  if (x?.eta_state === "blocked") return {code: "blocked", label: "受阻", tone: "mute", why: x.why || "暂未满足调度条件"};
+  if (x?.eta_state === "waiting_grab") return {code: "waiting_grab", label: "排队中", tone: "info", why: x.why || "当前无可用兼容热卡，等待自动抢卡或成员释放热卡"};
+  if (x?.eta_state === "estimated") return {code: "estimated", label: "排队中", tone: "info", why: x.why || "已按现有热卡顺延排期"};
+  return waitStateMeta(x);
+}
+
+/**
+ * Colab 池排队行第 1 列（排位 + 大白话理由徽标）唯一渲染。
+ * @param {any} x
+ */
+function colabWaitingRankHtml(x) {
+  if (x?.locked) return `<span class="badge b-warn tag-sm">启动中</span>`;
+  if (typeof x?.fair_rank === "number" && Number.isFinite(x.fair_rank)) {
+    const rm = colabRankReasonMeta(x.rank_reason);
+    return `<span class="colab-rank-cell"><b class="num">#${x.fair_rank}</b>${rm ? `<span class="badge b-${rm.tone} tag-sm colab-rank-tag">${esc(rm.label)}</span>` : ""}</span>`;
+  }
+  if (x?.eta_state === "blocked") return `<span class="badge b-mute tag-sm">受阻</span>`;
+  return x?.pool_rank != null ? `<span class="num">#${x.pool_rank}</span>` : `<span class="mut">—</span>`;
+}
+
+/**
+ * Colab 池排队行预计开跑/结束列唯一渲染（严格区分 locked / estimated / waiting_grab / blocked）。
+ * @param {any} x
+ * @param {number} now
+ */
+function colabWaitingEtaCell(x, now) {
+  if (x?.locked) {
+    return `<td class="sm nw num" ${tip(x.lock_reason || "任务正在启动预留中，即将上卡")}><span class="badge b-warn tag-sm">即将上卡</span></td>`;
+  }
+  if (x?.eta_state === "estimated" && typeof x.est_start_ts === "number" && Number.isFinite(x.est_start_ts)) {
+    const sameDay = (a, b) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
+    const sTs = x.est_start_ts;
+    const eTs = typeof x.est_end_ts === "number" && Number.isFinite(x.est_end_ts) ? x.est_end_ts : null;
+    const sTxt = sTs <= now + 60 ? "马上" : (sameDay(sTs, now) ? tsHM(sTs) : ts(sTs));
+    const eTxt = eTs != null ? (sameDay(eTs, sTs) ? tsHM(eTs) : ts(eTs)) : "";
+    const roughPrefix = x.eta_rough ? "约 " : "";
+    const rangeTxt = eTxt ? `${roughPrefix}${sTxt} → ${eTxt}` : `${roughPrefix}${sTxt}`;
+    const accHtml = x.est_accel ? `<span class="mut colab-eta-acc"> · ${esc(x.est_accel)}</span>` : "";
+    const tips = [
+      `预计开始：${x.eta_rough ? "约 " : ""}${ts(sTs)}`,
+      eTs != null ? `预计结束：${x.eta_rough ? "约 " : ""}${ts(eTs)}` : "预计结束：未知时长（未设估时，按有效超时为后续顺延）",
+      x.est_slot_host_id || x.est_accel ? `预计槽位：${[x.est_accel, x.est_slot_host_id].filter(Boolean).join(" · ")}` : "",
+      x.eta_rough ? "粗估提示：本单或前序任务无精确估时/已超估，时间仅供参考" : "",
+    ].filter(Boolean);
+    return `<td class="sm nw num colab-eta-cell" ${tip(tips.join("\n"))}><span>${esc(rangeTxt)}</span>${accHtml}</td>`;
+  }
+  if (x?.eta_state === "waiting_grab") {
+    return `<td class="sm nw num" ${tip("当前无可用兼容热卡，待自动抢卡或热卡空闲后重新推算")}><span class="badge b-acc tag-sm">等抢卡</span></td>`;
+  }
+  if (x?.eta_state === "blocked") {
+    return `<td class="sm nw num" ${tip(x.why || "暂未满足调度条件")}><span class="mut">暂不推演</span></td>`;
+  }
+  return `<td class="sm nw num"><span class="mut">—</span></td>`;
+}
+
+/**
+ * Colab 池排队行排位悬停解释唯一生成。
+ * @param {any} x
+ * @param {number} now
+ */
+function colabRankTip(x, now) {
+  const lines = [];
+  const rm = colabRankReasonMeta(x?.rank_reason);
+  if (x?.locked) {
+    lines.push(`启动预留中（池内顺序 #${x.pool_rank ?? 1}，即将上卡）`);
+  } else if (typeof x?.fair_rank === "number" && Number.isFinite(x.fair_rank)) {
+    lines.push(`候选顺位 #${x.fair_rank}${rm ? ` · ${rm.label}` : ""}`);
+    if (rm) lines.push(rm.desc);
+  } else if (x?.eta_state === "blocked") {
+    lines.push("暂未参与排位（受阻）");
+  } else if (x?.pool_rank != null) {
+    lines.push(`池内排队 #${x.pool_rank}`);
+  }
+  const hasCu = typeof x?.member_cu_7d === "number" && Number.isFinite(x.member_cu_7d);
+  const hasW = typeof x?.member_weight === "number" && Number.isFinite(x.member_weight) && x.member_weight > 0;
+  if (hasCu || hasW) {
+    const whoPrefix = isOtherJob(x) ? (otherPersonName(x) ? `${otherPersonName(x)}` : "该成员") : (x.user || "提交者");
+    const bits = [];
+    if (hasCu) bits.push(`近 7 天池任务 ${g1(x.member_cu_7d)} CU`);
+    if (hasW) bits.push(`权重 ×${colabWeightText(x.member_weight)}`);
+    lines.push(`${whoPrefix}：${bits.join(" · ")}`);
+  }
+  const waitSec = typeof x?.wait_s === "number" && Number.isFinite(x.wait_s)
+    ? x.wait_s
+    : (x?.since ? Math.max(0, Math.round(now - x.since)) : null);
+  if (waitSec != null) lines.push(`已等待 ${dur(waitSec)}`);
+  if (x?.why) lines.push(`状态：${x.why}`);
+  return lines.join("\n");
+}
+
 /**
  * 格式化 Colab 抢卡目标档位序列（主卡进度区与抽屉共用唯一实现）。
  * @param {Array<{accel?: string, high_mem?: boolean}> | null | undefined} targets
@@ -560,6 +716,8 @@ function colabPoolsList() {
     members: [owner],
     shared: false,
     is_owner: true,
+    member_weights: {[owner]: 1},
+    member_cu_7d: {[owner]: 0},
     max_concurrent: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
     gpu_order: [],
     high_mem: false,
@@ -1051,13 +1209,20 @@ function colabMemberSec(p, liveEntries) {
   const totCu = stats.reduce((a, x) => a + (Number(x.cu_total) || 0), 0);
   const rows = stats.map((m, idx) => {
     const cu = Number(m.cu_total) || 0;
+    const cu7d = colabMemberLookup(p.member_cu_7d, m.user, 0);
+    const mw = colabMemberLookup(p.member_weights, m.user, 1);
+    const hasCustomW = Math.abs(mw - 1) >= 1e-6;
     const sharePct = totCu > 0 ? Math.round(100 * cu / totCu) : 0;
     const col = poolMemColor(m.user, idx);
     const roleTag = m.role === "owner" ? `<span class="badge b-mute tag-sm">池主</span>` : "";
+    const wTag = hasCustomW
+      ? `<span class="badge b-ok tag-sm num" ${tip(`调度权重 ×${colabWeightText(mw)} · 近 7 天池任务 ${g1(cu7d)} CU（争用时按近 7 天 CU ÷ 权重排位）`)}>×${colabWeightText(mw)}</span>`
+      : "";
     const bar = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
     const actTxt = [m.running ? `占 ${m.running} 卡` : "", m.queued ? `排 ${m.queued}` : ""].filter(Boolean).join(" · ") || "空闲";
-    return `<div class="pm-row">
-      <div class="pm-who"><i class="dot" style="background:${col}"></i><span class="pm-nm">${esc(m.user)}</span>${roleTag}</div>
+    const rowTip = `${m.user}：累计拆分 ${g1(cu)} CU · 近 7 天池任务 ${g1(cu7d)} CU · 权重 ×${colabWeightText(mw)}`;
+    return `<div class="pm-row" ${tip(rowTip)}>
+      <div class="pm-who"><i class="dot" style="background:${col}"></i><span class="pm-nm">${esc(m.user)}</span>${roleTag}${wTag}</div>
       <div class="pm-bar-wrap">${bar}</div>
       <div class="pm-stat sm num"><b class="nw">${g1(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
     </div>`;
@@ -1352,14 +1517,23 @@ function colabQueueSec(p, hostsById) {
   if (!items.length) {
     return `<div class="pq-empty sm mut">当前无排队任务 · 可向 <code>${esc(p.pool_id)}</code> 提交实验清单，池内自动按需申请并复用热卡</div>`;
   }
-  const qRows = items.map(it => ({
-    ...it,
-    h: it.host ? (hostsById.get(it.host) || {id: it.host, label: it.host}) : {id: p.pool_id, label: p.label},
-    pool_id: p.pool_id,
-    pool_label: p.label,
-    colab_actions: true,
-    is_pool_owner: !!p.is_owner,
-  }));
+  const qRows = items.map(it => {
+    const isAnon = !it.name || !it.project;
+    return {
+      ...it,
+      h: it.host ? (hostsById.get(it.host) || {id: it.host, label: it.host}) : {id: p.pool_id, label: p.label},
+      pool_id: p.pool_id,
+      pool_label: p.label,
+      colab_wait: true,
+      other: isAnon || !!it.other,
+      person: isAnon ? String(it.user || "") : it.person,
+      project: isAnon ? null : it.project,
+      queue: isAnon ? null : it.queue,
+      name: isAnon ? null : it.name,
+      colab_actions: !isAnon,
+      is_pool_owner: !!p.is_owner,
+    };
+  });
   const qMeta = total > items.length ? {truncatedPools: [{id: p.pool_id, label: p.label, shown: items.length, total}]} : null;
   const launchingN = items.filter(x => x.status === "launching").length;
   const cntTxt = launchingN ? `共 ${total}（申请中 ${launchingN}）` : `共 ${total}`;
@@ -1619,7 +1793,8 @@ function colabPoolCard(p, hostsById, now) {
   const memberAiBtn = !p.is_owner
     ? `<button type="button" class="btn mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(p.pool_id)}">复制给 AI 使用此池</button>`
     : "";
-  const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : "池详情"}</button>`;
+  const canEditW = !p.is_owner && colabCanManageWeights(p) && shared;
+  const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : (canEditW ? "编辑权重" : "池详情")}</button>`;
 
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const subParts = [];
@@ -1741,9 +1916,22 @@ function colabEditInit(pid) {
     members: [pid.replace(/^colab:/, "")], is_owner: true, max_concurrent: 1, gpu_order: [],
     high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
     subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
+    member_weights: {}, member_cu_7d: {},
   };
-  const ownerLow = String(p.owner || "").toLowerCase();
+  const owner = String(p.owner || pid.replace(/^colab:/, ""));
+  const ownerLow = owner.toLowerCase();
   const extraMems = (p.members || []).filter(m => String(m).toLowerCase() !== ownerLow);
+  const allMems = [owner, ...extraMems];
+  /** @type {Record<string, string>} */
+  const initWeights = {};
+  /** @type {Record<string, number>} */
+  const origWeights = {};
+  for (const m of allMems) {
+    const w = colabMemberLookup(p.member_weights, m, 1);
+    const cleanW = w > 0 && w <= 1000 ? +(w.toFixed(3)) : 1;
+    initWeights[m] = colabWeightText(cleanW);
+    if (Math.abs(cleanW - 1) >= 1e-9) origWeights[m.toLowerCase()] = cleanW;
+  }
   const sub = p.subscription || {};
   const effDriveSync = colabPoolRequiresDriveSync(p);
   const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
@@ -1757,6 +1945,7 @@ function colabEditInit(pid) {
     idle_release_s: String(p.idle_release_s ?? 300),
     require_drive_sync: effDriveSync,
     members: [...extraMems],
+    weights: initWeights,
     expire_at: rawExpStr,
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
@@ -1764,6 +1953,7 @@ function colabEditInit(pid) {
   };
   CED = {
     pid,
+    owner,
     origTargets: colabFormTargets(initForm),
     pendingTargets: false,
     busy: false,
@@ -1775,7 +1965,8 @@ function colabEditInit(pid) {
     hostView: null,
     hostLoading: LIVE,
     origMembers: [...extraMems],
-    origForm: {...initForm, gpu_order: [...initForm.gpu_order]},
+    origWeights,
+    origForm: {...initForm, gpu_order: [...initForm.gpu_order], weights: {...initWeights}},
     form: initForm,
   };
   if (LIVE && p.is_owner) extCandsNeed();
@@ -1817,13 +2008,114 @@ function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
   return p ? !!p.is_owner : !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
 }
+/**
+ * 渲染 Colab 编辑抽屉中的「成员调度权重」区块（单人池隐藏；多人池展示成员权重输入与近 7 天窗口 CU，复用 poolWeightBar）。
+ * @param {any} st
+ * @param {any} p
+ * @param {string} owner
+ * @param {boolean} isOwner
+ * @param {boolean} canEditWeights
+ */
+function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
+  const f = st.form;
+  const members = [owner, ...(f.members || [])];
+  if (members.length < 2) return "";
+  const wMap = f.weights || {};
+  const wDis = !LIVE || !canEditWeights || st.busy ? " disabled" : "";
+  const rows = members.map(u => {
+    const raw = String(wMap[u] ?? "1").trim();
+    const num = raw === "" ? 1 : Number(raw);
+    const effW = Number.isFinite(num) && num > 0 && num <= 1000 ? +(num.toFixed(3)) : 1;
+    const cu7d = colabMemberLookup(p?.member_cu_7d, u, 0);
+    return {user: u, name: u, weight: effW, raw: wMap[u] ?? "1", cu7d, isOwner: u.toLowerCase() === owner.toLowerCase()};
+  });
+  const totW = rows.reduce((a, r) => a + r.weight, 0);
+  const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-6 || (String(r.raw).trim() !== "" && String(r.raw).trim() !== "1"));
+  const barHtml = typeof poolWeightBar === "function"
+    ? poolWeightBar(rows, 0, {
+        compact: true,
+        meName: ME?.name || "",
+        id: "colabwbar",
+        formulaTip: "Colab 池公平排位：近 7 天池任务 CU ÷ 权重，越小越先排（等满 30 分钟优先）",
+      })
+    : "";
+  const resetBtn = canEditWeights
+    ? `<button type="button" class="btn mini-btn" data-ced="w-reset"${!LIVE || st.busy || !anyCustom ? " disabled" : ""} ${tip(anyCustom ? "将本池所有成员权重恢复为默认 ×1（均分）" : "当前已全部均分")}>恢复均分</button>`
+    : "";
+  const listHtml = rows.map((r, idx) => {
+    const col = poolMemColor(r.user, idx);
+    const pct = totW > 0 ? Math.round(100 * r.weight / totW) : 0;
+    const roleTag = r.isOwner ? `<span class="badge b-mute tag-sm">池主</span>` : "";
+    return `<div class="colab-w-row">
+      <div class="colab-w-who">
+        <span class="colab-w-nm"><i class="dot" style="background:${col}"></i><b>${esc(r.user)}</b>${roleTag}</span>
+        <span class="colab-w-cu sm mut num">近 7 天 ${g1(r.cu7d)} CU</span>
+      </div>
+      <div class="colab-w-ctl">
+        <span class="colab-w-pct sm mut num" data-cedw-pct="${esc(r.user)}">${pct}%</span>
+        <input class="ain colab-w-in num" type="number" min="0.001" max="1000" step="any" data-cedw="${esc(r.user)}" value="${esc(r.raw)}" placeholder="1" aria-label="${esc(r.user)} 调度权重（0.001–1000，留空默认 1）"${wDis}>
+      </div>
+    </div>`;
+  }).join("");
+  const roleBadge = !isOwner && canEditWeights ? `<span class="badge b-ok tag-sm">管理员可调</span>` : "";
+  return `<section class="card" data-colab-weights="1">
+    <div class="chd wrap"><b>成员调度权重</b><span class="badge ${anyCustom ? "b-ok" : "b-mute"}">${anyCustom ? "加权分配" : "均分"}</span>${roleBadge}<span class="sp"></span>${resetBtn}</div>
+    <div class="sm mut" style="margin-bottom:8px">多人同时排队时按「近 7 天池任务 CU ÷ 权重」升序排位，等满 30 分钟优先保护；有空卡时直接开跑。留空默认 ×1，范围 0.001–1000。</div>
+    ${barHtml}
+    <div class="colab-w-list">${listHtml}</div>
+  </section>`;
+}
+
+/**
+ * 校验并提取 Colab 成员权重补丁（严格对齐后端 pools._checked_weights：(0, 1000] 且保留 3 位小数后 > 0）。
+ * @param {any} st
+ * @param {string[]} members
+ */
+function colabValidateWeights(st, members) {
+  const wMap = st.form?.weights || {};
+  /** @type {Record<string, number>} */
+  const payload = {};
+  /** @type {Record<string, number>} */
+  const normCur = {};
+  for (const m of members) {
+    const raw = String(wMap[m] ?? "").trim();
+    if (raw === "") continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0 || n > 1000) {
+      return {err: `成员 ${m} 的权重须为大于 0 且不超过 1000 的数字`};
+    }
+    const rounded = +(n.toFixed(3));
+    if (rounded <= 0) {
+      return {err: `成员 ${m} 的权重保留三位小数后须大于 0`};
+    }
+    if (Math.abs(rounded - 1) >= 1e-9) {
+      payload[m] = rounded;
+      normCur[m.toLowerCase()] = rounded;
+    }
+  }
+  const keepSet = new Set(members.map(m => m.toLowerCase()));
+  /** @type {Record<string, number>} */
+  const normOrig = {};
+  for (const [k, v] of Object.entries(st.origWeights || {})) {
+    const low = String(k).toLowerCase();
+    if (keepSet.has(low) && Number.isFinite(Number(v)) && Math.abs(Number(v) - 1) >= 1e-9) {
+      normOrig[low] = +(Number(v).toFixed(3));
+    }
+  }
+  const sortObj = obj => Object.fromEntries(Object.keys(obj).sort().map(k => [k, obj[k]]));
+  const changed = JSON.stringify(sortObj(normCur)) !== JSON.stringify(sortObj(normOrig));
+  return {err: null, changed, payload, normCur};
+}
+
 /** @param {string} pid */
 function colabEditDrawer(pid) {
   if (!CED || CED.pid !== pid) colabEditInit(pid);
   const st = CED, f = st.form;
   const p = colabPoolsList().find(x => x.pool_id === pid);
-  const owner = p?.owner || pid.replace(/^colab:/, "");
+  const owner = st.owner || p?.owner || pid.replace(/^colab:/, "");
   const isOwner = colabCanEdit(pid);
+  const canEditWeights = isOwner || colabCanManageWeights(p);
+  const isMulti = (f.members || []).length >= 1;
   const dis = !LIVE || !isOwner || st.busy ? " disabled" : "";
 
   const gpuRows = (f.gpu_order || []).map((g, i) => `<div class="colab-gpu-row">
@@ -1919,6 +2211,8 @@ function colabEditDrawer(pid) {
     <div class="rn-state sm" style="margin-top:8px">Google Drive 原生共享目录提示：新增成员后，池主可在 Google Drive 中将本池根目录原生共享给新成员各自的 Google 账号，方便各自就近读取产物与公共资产。</div>
   </section>`;
 
+  const weightSec = colabWeightSec(st, p, owner, isOwner, canEditWeights);
+
   const showManualExp = p?.pre_open !== false;
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>月度订阅与到期提醒</b><span class="sp"></span>
       <span class="colab-sub-presets sm"><span class="mut">快捷填入：</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button></span>
@@ -1973,18 +2267,24 @@ function colabEditDrawer(pid) {
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
-  const changes = colabValidateEditForm(st);
-  const alignOnly = "cfgPatch" in changes && changes.syncTargets && !Object.keys(changes.cfgPatch).length;
+  const changes = isOwner ? colabValidateEditForm(st) : {err: null};
+  const alignOnly = isOwner && "cfgPatch" in changes && changes.syncTargets && !Object.keys(changes.cfgPatch).length;
   const saveBtn = removingMems.length
     ? colabConfirmBtn(JSON.stringify(["save", pid, removingMems]), `data-ced="save"${actionDis}`, "保存设置",
       `请确认移出 ${removingMems.join("、")}。将取消这些成员的排队任务、停止在跑任务并收回访问权限，保留 Drive 目录。`, "btn pri")
     : `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : alignOnly ? "按池配置同步抢卡档位" : "保存设置"}</button>`;
+  const adminWBtn = !isOwner && canEditWeights && isMulti
+    ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${st.busy ? "保存中…" : "保存成员权重"}</button>`
+    : "";
   const footBtns = isOwner
     ? `${saveBtn}<button type="button" class="btn" data-dclose>关闭</button>`
-    : `<button type="button" class="btn" data-dclose>关闭</button>`;
+    : adminWBtn
+      ? `${adminWBtn}<button type="button" class="btn" data-dclose>关闭</button>`
+      : `<button type="button" class="btn" data-dclose>关闭</button>`;
+  const drwTitle = isOwner ? "编辑 Colab 池" : (canEditWeights && isMulti ? "编辑 Colab 池权重" : "查看 Colab 池");
 
-  return dHead(`<span class="fav">${icon("cloud")}</span>`, `${isOwner ? "编辑" : "查看"} Colab 池 · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
-    + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${memberAiSec}${subSec}${provSec}</div>`
+  return dHead(`<span class="fav">${icon("cloud")}</span>`, `${drwTitle} · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
+    + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
 }
 
@@ -2002,6 +2302,35 @@ function colabEditInput(el) {
   CED.form[k] = el.value;
 }
 /**
+ * 成员权重输入处理：input 时仅更新草稿与实时占比（不重绘防失焦），change 时同步份额预览条。
+ * @param {HTMLInputElement} el
+ * @param {boolean} [rerender]
+ */
+function colabEditWeightInput(el, rerender = false) {
+  if (!CED || CED.busy) return;
+  const user = el.dataset.cedw;
+  if (!user) return;
+  CED.err = null;
+  if (!CED.form.weights || typeof CED.form.weights !== "object") CED.form.weights = {};
+  CED.form.weights[user] = el.value;
+  if (rerender) {
+    render(false);
+    return;
+  }
+  const members = [CED.owner || CED.pid.replace(/^colab:/, ""), ...(CED.form.members || [])];
+  const parsed = members.map(u => {
+    const raw = String(CED.form.weights[u] ?? "1").trim();
+    const n = raw === "" ? 1 : Number(raw);
+    return {u, w: Number.isFinite(n) && n > 0 && n <= 1000 ? +(n.toFixed(3)) : 1};
+  });
+  const tot = parsed.reduce((a, r) => a + r.w, 0);
+  for (const r of parsed) {
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.u) : r.u;
+    const pctEl = document.querySelector?.(`[data-cedw-pct="${escU}"]`);
+    if (pctEl) pctEl.textContent = `${tot > 0 ? Math.round(100 * r.w / tot) : 0}%`;
+  }
+}
+/**
  * @param {string} act
  * @param {string} u
  */
@@ -2009,24 +2338,29 @@ function colabEditUserPick(act, u) {
   if (!CED || CED.busy) return;
   const f = CED.form;
   const low = String(u || "").toLowerCase();
+  if (!f.weights || typeof f.weights !== "object") f.weights = {};
+  const ensureW = name => {
+    if (name && !Object.prototype.hasOwnProperty.call(f.weights, name)) f.weights[name] = "1";
+  };
   if (act === "toggle") {
     const cur = [...f.members];
     const i = cur.findIndex(x => String(x).toLowerCase() === low);
-    if (i >= 0) cur.splice(i, 1); else cur.push(u);
+    if (i >= 0) cur.splice(i, 1);
+    else { cur.push(u); ensureW(u); }
     f.members = cur;
     render(false);
   } else if (act === "clear") {
     f.members = [];
     render(false);
   } else if (act === "all") {
-    const owner = CED.pid.replace(/^colab:/, "");
+    const owner = CED.owner || CED.pid.replace(/^colab:/, "");
     const list = userPickerFiltered(extCandsList() || [], {exclude: owner, query: CED.pickQ || "", selected: f.members});
     // 与已选成员取并集去重，绝不因搜索筛选抹掉未命中的既有成员
     const seen = new Set(f.members.map(x => String(x).toLowerCase()));
     const merged = [...f.members];
     for (const item of list) {
       const k = String(item.name || "").toLowerCase();
-      if (k && !seen.has(k)) { seen.add(k); merged.push(item.name); }
+      if (k && !seen.has(k)) { seen.add(k); merged.push(item.name); ensureW(item.name); }
     }
     f.members = merged;
     render(false);
@@ -2034,7 +2368,7 @@ function colabEditUserPick(act, u) {
 }
 
 /**
- * 校验并提取待提交的脏配置项与订阅变更，返回 {err, cfgPatch, subPatch}。
+ * 校验并提取待提交的脏配置项与订阅变更，返回 {err, cfgPatch, subPatch, weightNorm}。
  * @param {any} st
  */
 function colabValidateEditForm(st) {
@@ -2087,6 +2421,19 @@ function colabValidateEditForm(st) {
   if (Number(idleStr) !== Number(orig.idle_release_s)) cfgPatch.idle_release_s = Number(idleStr);
   if (!!f.require_drive_sync !== !!orig.require_drive_sync) cfgPatch.require_drive_sync = !!f.require_drive_sync;
 
+  const owner = st.owner || st.pid.replace(/^colab:/, "");
+  const activeMembers = [owner, ...(f.members || [])];
+  /** @type {Record<string, number> | null} */
+  let weightNorm = null;
+  if (activeMembers.length >= 2) {
+    const wv = colabValidateWeights(st, activeMembers);
+    if (wv.err) return {err: wv.err};
+    if (wv.changed) {
+      cfgPatch.member_weights = wv.payload;
+      weightNorm = wv.normCur;
+    }
+  }
+
   const targets = colabFormTargets(f);
   const {toAdd, toRm} = colabMemberDiff(st);
   const editTargets = "gpu_order" in cfgPatch || "high_mem" in cfgPatch;
@@ -2094,7 +2441,7 @@ function colabValidateEditForm(st) {
   // 供给端可能单独设过混合档位。单改池名、成员或订阅时保留它，空表单保存可主动对齐。
   const syncTargets = (editTargets || st.pendingTargets || !otherChanges)
     && JSON.stringify(targets) !== JSON.stringify(st.origTargets);
-  return {err: null, cfgPatch, subPatch, targets, syncTargets, toAdd, toRm};
+  return {err: null, cfgPatch, subPatch, targets, syncTargets, toAdd, toRm, weightNorm};
 }
 
 async function colabPost(url, body, desc) {
@@ -2104,11 +2451,41 @@ async function colabPost(url, body, desc) {
   return j;
 }
 
+// 非池主管理员代改权重保存：仅提交 {"member_weights": ...} 并在成功后刷新视图。
+async function colabSaveWeightsOnly(st) {
+  const owner = st.owner || st.pid.replace(/^colab:/, "");
+  const members = [owner, ...(st.form.members || [])];
+  if (members.length < 2) { st.note = "单人池无需设置成员权重"; return render(false); }
+  const wv = colabValidateWeights(st, members);
+  if (wv.err) { st.err = wv.err; return render(false); }
+  if (!wv.changed) { st.note = "成员权重没有改动"; return render(false); }
+  st.busy = true;
+  render(false);
+  try {
+    await colabPost(colabPoolApi(st.pid, "/config"), {member_weights: wv.payload}, "保存成员权重");
+    st.origWeights = {...wv.normCur};
+    st.note = "已保存成员权重";
+    if (CED === st) cmsg("已更新 Colab 池成员权重");
+    poll();
+  } catch (e) {
+    st.err = colabFriendlyErr(e.message, "保存成员权重失败");
+  } finally {
+    st.busy = false;
+    if (CED === st) render(false);
+  }
+}
+
 // 同一次保存固定提交内容。每个请求只推进自己已经落库的字段，失败时可从剩余差异继续。
 async function colabSave(st, yes) {
+  const p = colabPoolsList().find(x => x.pool_id === st.pid);
+  const isOwner = colabCanEdit(st.pid);
+  if (!isOwner) {
+    if (colabCanManageWeights(p)) return colabSaveWeightsOnly(st);
+    return;
+  }
   const v = colabValidateEditForm(st);
   if (!("cfgPatch" in v)) { st.err = v.err; return render(false); }
-  const {cfgPatch, subPatch, targets, syncTargets, toAdd, toRm} = v;
+  const {cfgPatch, subPatch, targets, syncTargets, toAdd, toRm, weightNorm} = v;
   if (toRm.length && !colabConfirmed(JSON.stringify(["save", st.pid, toRm]), yes)) return;
   const cfgKeys = Object.keys(cfgPatch);
   const hasSub = Object.keys(subPatch).length > 0;
@@ -2121,11 +2498,20 @@ async function colabSave(st, yes) {
   st.busy = true;
   render(false);
   try {
+    // 先加新成员再提交 /config，确保同一轮给新成员设置权重时已通过服务端成员资格校验。
+    for (const user of toAdd) {
+      await colabPost(url("/members/add"), {user}, `添加成员 ${user}`);
+      st.origMembers.push(user);
+      done.push(`添加 ${user}`);
+    }
     if (cfgKeys.length) {
       await colabPost(url("/config"), cfgPatch, "保存池配置");
-      for (const key of cfgKeys) st.origForm[key] = form[key];
+      for (const key of cfgKeys) {
+        if (key === "member_weights") st.origWeights = {...(weightNorm || {})};
+        else st.origForm[key] = form[key];
+      }
       if ("gpu_order" in cfgPatch || "high_mem" in cfgPatch) st.pendingTargets = syncTargets;
-      done.push("基础与策略配置");
+      done.push(cfgKeys.length === 1 && cfgKeys[0] === "member_weights" ? "成员调度权重" : "基础与策略配置");
     }
     if (syncTargets) {
       const j = await colabPost(url("/grab/settings"), {targets}, "同步抢卡档位");
@@ -2134,14 +2520,10 @@ async function colabSave(st, yes) {
       st.hostView = {...st.hostView, targets: j.targets, grab: {...st.hostView?.grab, explicit_targets: targets !== null}};
       done.push("抢卡档位同步");
     }
-    for (const user of toAdd) {
-      await colabPost(url("/members/add"), {user}, `添加成员 ${user}`);
-      st.origMembers.push(user);
-      done.push(`添加 ${user}`);
-    }
     for (const user of toRm) {
       await colabPost(url("/members/remove"), {user}, `移除成员 ${user}`);
       st.origMembers = st.origMembers.filter(x => x !== user);
+      if (st.origWeights) delete st.origWeights[String(user).toLowerCase()];
       done.push(`移除 ${user}`);
     }
     if (hasSub) {
@@ -2168,6 +2550,9 @@ async function colabSave(st, yes) {
 async function colabEditAct(act, d = {}) {
   if (!CED || CED.busy) return;
   const st = CED, f = st.form;
+  const p = colabPoolsList().find(x => x.pool_id === st.pid);
+  const isOwner = colabCanEdit(st.pid);
+  const canEditW = isOwner || colabCanManageWeights(p);
   st.err = null;
   if (act === "sub-preset" && d.cu) {
     f.sub_monthly_cu = String(d.cu);
@@ -2193,11 +2578,28 @@ async function colabEditAct(act, d = {}) {
       return render(false);
     }
   }
-  if (!LIVE || st.hostLoading || ME?.write === false || !colabCanEdit(st.pid)) return;
+  if (act === "w-reset") {
+    if (!LIVE || !canEditW) return;
+    const owner = st.owner || st.pid.replace(/^colab:/, "");
+    const members = [owner, ...(f.members || [])];
+    /** @type {Record<string, string>} */
+    const nextW = {};
+    for (const m of members) nextW[m] = "1";
+    f.weights = nextW;
+    return render(false);
+  }
+  if (!LIVE || ME?.write === false) return;
   st.note = null;
-  if (act === "save") return colabSave(st, d.cpYes);
+  if (act === "save") {
+    if (isOwner) {
+      if (st.hostLoading) return;
+      return colabSave(st, d.cpYes);
+    }
+    if (canEditW) return colabSaveWeightsOnly(st);
+    return;
+  }
+  if (st.hostLoading || !isOwner) return;
   if (act === "tok-issue" || act === "tok-revoke") {
-    const p = colabPoolsList().find(x => x.pool_id === st.pid);
     const configured = st.hostView?.provider?.configured ?? p?.provider_info?.configured;
     const action = act === "tok-revoke" ? "revoke" : (configured ? "rotate" : "issue");
     if (action !== "issue" && !colabConfirmed(JSON.stringify([act, st.pid]), d.cpYes)) return;

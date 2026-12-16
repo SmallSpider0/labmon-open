@@ -2832,6 +2832,20 @@ body.more-open { overflow: hidden; }
 .hp-more-grp { display: inline-flex; align-items: center; gap: 4px; }
 .colab-exp-bad { color: var(--bad); font-weight: 600; }
 .colab-exp-warn { color: var(--warn); font-weight: 600; }
+/* #1207 Colab 池成员调度权重与排队排位/ETA 展示 */
+.colab-rank-cell { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.colab-rank-tag { flex: none; }
+.colab-eta-cell { white-space: nowrap; }
+.colab-eta-acc { font-size: 11.5px; }
+.colab-w-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.colab-w-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-w-who { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; flex: 1 1 160px; }
+.colab-w-nm { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.colab-w-nm b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.colab-w-cu { white-space: nowrap; }
+.colab-w-ctl { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.colab-w-pct { min-width: 34px; text-align: right; }
+.colab-w-in { width: 84px; min-height: 30px; padding: 3px 8px; text-align: right; }
 /* #1184 Colab 池主 AI 接入引导卡与手动 3 步折叠（宽窄屏零溢出） */
 .colab-onboard-box { margin: 10px 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
 .colab-onboard-box .account-ai-pre { background: var(--card); border: 1px solid var(--line); }
@@ -2866,6 +2880,9 @@ body.more-open { overflow: hidden; }
 @media (max-width: 480px) {
   .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }
   .colab-adv-num-grid > .colab-num-field:last-child, .colab-grab-cfg > .colab-num-field:last-child { grid-column: auto; }
+  .colab-w-row { flex-wrap: wrap; gap: 6px 8px; }
+  .colab-w-ctl { margin-left: auto; }
+  .colab-w-in { width: 96px; font-size: 16px; min-height: 34px; }
 }
 /* #1194 已归档项目抽屉：紧凑高密度列表 + 即时检索与分段排序（容器禁 overflow:hidden 防裁切 popConfirm） */
 .arch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }

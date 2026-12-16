@@ -387,6 +387,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
   if ("cedf" in d) return colabEditInput(t);
+  if ("cedw" in d) return colabEditWeightInput(t, true);
   if ("cgrabf" in d) return colabGrabInput(t);
   if (d.ltAct === "autoscroll" && WLT) {
     WLT.autoScroll = !!t.checked;
@@ -421,6 +422,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
+  if (e.target.dataset?.cedw) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
