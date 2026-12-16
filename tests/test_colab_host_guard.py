@@ -73,6 +73,54 @@ class HostTest(MediumTest):
     def setUp(self):
         self.root = fixtures.isolated(self)
 
+    def test_preflight_probe_retries_without_ack(self):
+        send = Mock(return_value=(200, {}))
+        daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
+                                      state_path=self.root / "host.json", runner=Mock(), requester=send,
+                                      drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+        name = "labmon-pool-alice-demo"
+        payload = dict(session_name=name, guard_version=1, endpoint="ep")
+        daemon.state.note_managed_session(name, dict(payload, origin_op_id="new"))
+        failed = ([], "暂时不可用", "transient")
+        ready = ([dict(name=name, endpoint="ep")], None, None)
+        with patch.object(host, "list_colab_sessions", side_effect=[failed, failed, ready]), \
+                patch.object(daemon, "_vm_status", side_effect=host.CR.ProbeError("瞬断")), \
+                patch.object(daemon, "_launch_verified", return_value=dict(op="launch_worker", op_id="launch_worker", ok=True)) as launch:
+            for op in ("stop", "drive_sync", "launch_worker"):
+                with self.subTest(op=op):
+                    cmd = dict(op=op, op_id=op, payload=payload)
+                    self.assertEqual(daemon.handle_command(cmd).get("status"), "probe_error")
+                    self.assertIsNone(daemon.state.completed_result(op))
+                    self.assertFalse(daemon.state.pending_ack_items())
+                    send.assert_not_called()
+            launch.assert_not_called()
+            self.assertIsNone(daemon.state.get_inflight("launch_worker"))
+            self.assertTrue(daemon.handle_command(cmd)["ok"])
+            send.assert_called_once()
+            self.assertTrue(daemon.handle_command(cmd)["ok"])
+            launch.assert_called_once()
+
+    def test_stop_reconciles_after_unconfirmed_probe(self):
+        daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
+                                      state_path=self.root / "host.json", runner=Mock(), requester=Mock(return_value=(200, {})),
+                                      drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+        name = "labmon-pool-alice-demo"
+        daemon.state.note_managed_session(name, dict(origin_op_id="new", endpoint="ep"))
+        cmd = dict(op="stop", op_id="s", payload=dict(session_name=name))
+        live = [dict(name=name, endpoint="ep")]
+        failed = ([], "暂时不可用", "transient")
+        with patch.object(daemon, "send_heartbeat", return_value=(200, {})), \
+                patch.object(host, "list_colab_sessions", side_effect=[(live, None, None), failed, failed, ([], None, None)]), \
+                patch.object(daemon, "_sample_sessions", return_value=(live, None, "", "sample", 1, 1)), \
+                patch.object(cli, "colab", return_value=(0, "", "")) as stop:
+            self.assertEqual(daemon.handle_command(cmd)["status"], "probe_error")
+            daemon.reconcile_on_startup()
+            self.assertIsNone(daemon.state.completed_result("s"))
+            self.assertTrue(daemon.state.get_inflight("s"))
+            self.assertTrue(daemon.handle_command(cmd)["confirmed"])
+            self.assertIsNone(daemon.state.get_inflight("s"))
+            stop.assert_called_once()
+
     def test_recovery_before_poll(self):
         calls = []
 

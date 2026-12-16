@@ -295,12 +295,12 @@ def stop_colab_session(
     if ls_err is not None:
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
-            "error": f"stop 执行后复核 sessions 失败：{ls_err}", "error_kind": ls_kind or "transient",
+            "status": "probe_error", "error": f"stop 执行后复核 sessions 失败：{ls_err}", "error_kind": ls_kind or "transient",
         }
     if _has_ambiguous_sessions(sessions):
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
-            "error": f"stop 后复核 sessions 仍存在未命名孤儿会话（?），无法确认 {session_name} 已释卡",
+            "status": "probe_error", "error": f"stop 后复核 sessions 仍存在未命名孤儿会话（?），无法确认 {session_name} 已释卡",
             "error_kind": "ambiguous",
         }
     still_there = any(s["name"] == session_name for s in sessions)
@@ -1130,7 +1130,8 @@ class ColabHostDaemon:
                         "op_id": op_id, "op": "stop", "ok": False, "confirmed": False, "reconciled": True,
                         "session_name": sname, "error_kind": "forbidden", "error": "拒绝停止非托管且未收编的个人手工会话",
                     }
-                self._deliver_ack(op_id, ack_body, record_completed=True)
+                if ack_body.get("status") != "probe_error":
+                    self._deliver_ack(op_id, ack_body, record_completed=True)
                 reconciled_ops.append(ack_body)
 
         hb_sessions = sessions
@@ -1230,7 +1231,7 @@ class ColabHostDaemon:
                 local = self.state.managed_sessions().get(name, {})
                 endpoint = local.get("endpoint") or payload.get("endpoint")
                 if err or _has_ambiguous_sessions(sessions) or not endpoint or remote.get("endpoint") != endpoint:
-                    return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, error_kind="probe_error",
+                    return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, status="probe_error", error_kind="probe_error",
                                 error="启动前未能复核会话身份")
             return self._launch_verified(op_id, payload)
 
@@ -1426,7 +1427,7 @@ class ColabHostDaemon:
                 return failure
             live, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, deadline=deadline, wait=self.sleep)
             if err or _has_ambiguous_sessions(live):
-                return failure
+                return dict(failure, status="probe_error")
             found = next((s for s in live if s["name"] == sname), None)
             if not found:
                 return {"ok": True, "confirmed": True, "session_name": sname, "sessions": live}
@@ -1455,7 +1456,7 @@ class ColabHostDaemon:
                     ):
                         return failure
                 except CR.ProbeError:
-                    return failure
+                    return dict(failure, status="probe_error")
             if generation is not None and not self._still_offline(generation):
                 return failure
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
@@ -1575,7 +1576,7 @@ class ColabHostDaemon:
             try:
                 status = self._vm_status(sname, local)
             except CR.ProbeError:
-                return {"op_id": op_id, "op": "drive_sync", "ok": False, "error_kind": "probe_error"}
+                return {"op_id": op_id, "op": "drive_sync", "ok": False, "status": "probe_error", "error_kind": "probe_error"}
             if (status.get("release_claimed") or args.get("run_id") != status["instance_id"]
                     or args.get("attempt_id") != status["attempt_id"] or args.get("user") != status.get("submitted_by")
                     or args.get("pool_root") != self.pool_root or args.get("user") not in self._pool_members):
@@ -1653,11 +1654,9 @@ class ColabHostDaemon:
             if self.state.get_inflight(op_id):
                 self.recovery.request_recovery("核对在途申请")
                 self.reconciled = False
-                return {"ok": False, "op_id": op_id, "op": op, "error_kind": "probe_error"}
+                return {"ok": False, "op_id": op_id, "op": op, "status": "probe_error", "error_kind": "probe_error"}
             with CC.session_guard(self.colab_config, payload.get("session_name")):
                 ack = self._exec_new(op_id, payload, gen_int)
-            if ack.get("status") == "probe_error":
-                return ack
         elif op == "launch_worker":
             # 铁律 4（P1-Q04）：若同 op_id 仍在本地 inflight_ops 中，重投时先走远端 launch_check 探测对账而非盲目二次 launch_detached
             inflight_rec = self.state.get_inflight(op_id)
@@ -1666,9 +1665,6 @@ class ColabHostDaemon:
                 self._deliver_ack(op_id, ack, record_completed=rec_done, keep_inflight=keep_inf)
                 return ack
             ack = self._exec_launch_worker(op_id, payload)
-            if ack.get("status") == "probe_error":
-                self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
-                return ack
         elif op == "stop":
             ack = self._exec_stop(op_id, payload, gen_int)
         elif op == "drive_sync":
@@ -1688,6 +1684,11 @@ class ColabHostDaemon:
         else:
             ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"不支持的操作：{op}"}
 
+        if op in ("new", "launch_worker", "stop", "drive_sync") and ack.get("status") == "probe_error":
+            # 看板收到任何 ACK 都会撤单。只有已发起的启动需要上报不确定态并转入在途对账。
+            if op == "launch_worker" and self.state.get_inflight(op_id):
+                self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
+            return ack
         self._deliver_ack(op_id, ack, record_completed=True)
         return ack
 

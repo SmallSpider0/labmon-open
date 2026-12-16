@@ -96,14 +96,36 @@ def _terminal_usage(path, state):
     return False
 
 
+def _compute_still_live(reader, state):
+    """stop 只通知 worker 退出，旧快照可能永久保留。复核本机 worker 与本代任务组。"""
+    from worker import common, osutil
+    if common.alive(common.read_pid(os.path.join(reader._host_dir(), "worker.pid")), ("labmon_worker",)):
+        return True
+    # worker 退出后再取最后一份快照，避免漏掉停机期间刚登记的任务。
+    for job in (reader._read_status_local() or {}).get("running", []):
+        pid = job.get("pid")
+        if job.get("attempt_id") != state["attempt_id"] or not isinstance(pid, int) or pid <= 1:
+            return True
+        start = common.pstart(pid)
+        if start is not None and job.get("pstart") and start != job["pstart"]:
+            continue
+        if osutil.is_pgrp_alive(pid):
+            return True
+    return False
+
+
 def inspect_attempt(state):
     reader = _reader(state)
+    if state.get("forced_end"):
+        if _compute_still_live(reader, state):
+            return "running", "unknown"
+        return "ended", state["result_state"] if state.get("cleaned") else delivery(state, reader)
     status = reader._read_status_local()
     if status and (status.get("running") or status.get("waiting")):
         return "running", "unknown"
     if state.get("cleaned"):
         return "ended", state["result_state"]
-    if state.get("forced_end") or state.get("drain_confirmed"):
+    if state.get("drain_confirmed"):
         return "ended", delivery(state, reader)
     if not status or not _terminal_usage(Path(reader._host_dir()) / "usage.jsonl", state):
         return "unknown", "unknown"

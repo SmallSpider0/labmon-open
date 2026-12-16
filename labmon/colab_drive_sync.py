@@ -379,7 +379,8 @@ def write_sync_state(
     try:
         _atomic_write_json(state_path, doc)
     except OSError:
-        pass
+        if final_ok is True:
+            raise DriveSyncError("最终交付标记写入失败", kind="other") from None
 
 
 def _path_under(base_dir: Path, target_path: Path) -> bool:
@@ -2472,7 +2473,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             and now_committed_tok == snap_committed_tok
             and now_obs_tok == snap_obs_tok
         )
-        can_finalize = ckpt_unchanged and not pending_ckpt_err
+        can_finalize = ckpt_unchanged and now_obs_tok == now_committed_tok and not pending_ckpt_err
         if can_finalize:
             # 无 4-Pass Seqlock 断点时落本轮已提交产物代次 out_gen_id，保 strict_aid 门禁非空；有断点时严格保留断点代次与 token
             eff_final_gen = snap_gen or ("" if snap_obs_tok else out_gen_id)
@@ -2495,6 +2496,8 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             "files": len(files_meta),
             "generation": out_gen_id,
             "run_id": run_id or "",
+            "attempt_id": attempt_id or "",
+            "stage": "error" if pending_ckpt_err else "ok",
             "final_ok": can_finalize,
         }
     except DriveSyncError as exc:

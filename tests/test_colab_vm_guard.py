@@ -9,7 +9,9 @@ import threading
 from unittest.mock import MagicMock, patch
 import zipfile
 
-from labmon import colab_vm_guard as guard, colab_relay, colab_drive, labmon_agent, labmon_ephemeral, workerctl
+from labmon import colab_vm_guard as guard, colab_relay, colab_drive, colab_host, labmon_agent, labmon_ephemeral, workerctl
+from labmon import worker
+from labmon.worker import common, osutil
 from labmon.state import write_atomic
 from tests import fixtures
 from tests.sizes import SmallTest, MediumTest
@@ -124,6 +126,35 @@ class VmTest(MediumTest):
         (root / "usage.jsonl").write_text('{"attempt_id":"a","rc":0,"t1":123}\n')
         self.assertEqual(guard.inspect_attempt(self.state), ("ended", "not_required"))
 
+    def test_forced_stop_rechecks_processes_before_rescue(self):
+        root = self.root / "hosts" / "demo"
+        root.mkdir(parents=True)
+        job = dict(attempt_id="a", pid=42, pstart=7)
+        for field in ("running", "waiting"):
+            with self.subTest(field=field), patch.dict(sys.modules, worker=worker), \
+                    patch.object(common, "alive", return_value=True) as up, \
+                    patch.object(common, "pstart", return_value=7), \
+                    patch.object(osutil, "is_pgrp_alive", return_value=True) as live, \
+                    patch.object(guard, "stop_owned_compute", return_value=True):
+                write_atomic(root / "status.json", json.dumps({field: [job if field == "running" else {"name": "q"}]}))
+                state = dict(self.state, board_seen=0, require_drive_sync=True)
+                guard.publish_guard_state(self.root, state)
+                guard._check_runtime_limit(self.root, 3600)
+                current = guard.read_guard_state(self.root)
+                self.assertTrue(current["forced_end"])
+                self.assertEqual(guard.inspect_attempt(current)[0], "running")
+                up.return_value = False
+                if field == "running":
+                    self.assertEqual(guard.inspect_attempt(current)[0], "running")
+                    live.assert_called_with(42)
+                live.return_value = False
+                for t in (3601, 5400, 5401):
+                    self.assertEqual(guard.claim_release(self.root, guard.identity(state), now_mono=t), t == 5401)
+                    current = guard.read_guard_state(self.root)
+                    self.assertEqual((current["result_state"], current["rescue_started"]), ("pending", 3601))
+                    self.assertEqual(current["guard_state"], "releasing" if t == 5401 else "rescuing")
+                self.assertEqual(guard.inspect_attempt(dict(current, require_drive_sync=False)), ("ended", "not_required"))
+
     def test_only_registered_push_can_resume(self):
         status = dict(self.state, project="demo", submitted_by="alice")
         root = "/tmp/labmon/leases/a"
@@ -132,15 +163,29 @@ class VmTest(MediumTest):
                     pool_root="pool", user="alice")
         auth = colab_drive.DriveAuthProvider(remote="demo", env={})
         args = dict(auth_provider=auth, colab_bin="colab", server="test")
+        good = dict(ok=True, final_ok=True, stage="ok", run_id="vm", attempt_id="a")
+        pending = [{"ok": True}] + [dict(good, **change) for change in
+                                   (dict(final_ok=False), dict(stage="error"), dict(attempt_id="b"), dict(run_id="old"))]
         with patch.object(colab_drive.EP, "find_colab_bin", return_value="colab"), \
-                patch.object(auth, "run_with_auth", side_effect=[OSError(), {"ok": True}]):
+                patch.object(auth, "run_with_auth", side_effect=[OSError(), *pending, good]):
             with self.assertRaises(OSError):
                 colab_drive.run_remote_drive_action("push_out", dict(data, access_token="不可留存"), **args)
             retry = colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo")
             self.assertEqual(retry, data)
             self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", [], "demo"))
             self.assertIsNone(colab_drive.pending_push(None, "test", dict(status, project="other"), "pool", ["alice"], "demo"))
-            colab_drive.sync_remote_push_out(**retry, **args)
+            for receipt in pending:
+                self.assertEqual(colab_drive.sync_remote_push_out(**retry, **args), receipt)
+                self.assertEqual(colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo"), data)
+            daemon = colab_host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
+                                                state_path=self.root / "host.json", runner=MagicMock(), requester=MagicMock(),
+                                                drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+            daemon.drive_auth = auth
+            daemon.reconciled = True
+            daemon._pool_members = ["alice"]
+            with patch.object(daemon, "_vm_status", return_value=dict(status, guard_state="rescuing", accepted=True)) as probe:
+                daemon._check_delivery("test", status)
+                self.assertEqual(probe.call_args.kwargs, {"takeover": True})
             self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo"))
 
     def test_guarded_agent_uses_real_upstream(self):

@@ -1071,7 +1071,10 @@ def run_remote_drive_action(
     with CC.session_guard(colab_config, server, deadline=time.monotonic() + timeout):
         write_atomic(path, json.dumps({"remote": auth_provider._explicit_remote or "", "upload": retry}), mode=0o600)
         result = auth_provider.run_with_auth(_invoke)
-        path.unlink(missing_ok=True)
+        # 传输完成时断点可能已推进，只有原尝试的最终回执才能撤销补传。
+        if (result.get("ok") is True and result.get("final_ok") is True and result.get("stage") == "ok"
+                and all(result.get(k) == retry[k] for k in ("run_id", "attempt_id"))):
+            path.unlink(missing_ok=True)
         return result
 
 
