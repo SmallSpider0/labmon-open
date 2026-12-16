@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 from ..state import load_json
 
 from .attempts import (
-    _enter_releasing_in_tx, _job_schedulable_in_conn, _next_queued_job_in_conn, _online_pool_agent_host,
+    _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
     _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
@@ -876,45 +876,27 @@ def _converge_allocated_session_in_tx(
     orig_jid = task.get("job_id")
     cancel_req = bool(task.get("cancel_requested"))
     tid = str(task.get("id") or "")
-    orig_job = (
-        _job_schedulable_in_conn(
-            conn, pid, int(orig_jid), grab=grab, exclude_task_id=tid, board_jobs=board_jobs, card=card, now=now,
-        )
-        if (not cancel_req and isinstance(orig_jid, int))
-        else None
+    # 抢卡期间队列可能重排，分配到卡后按同一规则选当前首个兼容任务。
+    selected = _next_queued_job_in_conn(
+        conn, pid, grab=grab, exclude_task_id=tid, board_jobs=board_jobs, card=card, now=now,
+        exclude_job_ids={orig_jid} if cancel_req and isinstance(orig_jid, int) else set(),
     )
-
-    if orig_job is not None:
-        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, orig_job, grab, now, exclude_task_ids={tid})
+    if selected is not None:
+        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, selected, grab, now, exclude_task_ids={tid})
         if bound.get("bound"):
-            task["status"] = "done"
-            task["done_at"] = ts
-            task["updated_at"] = ts
-            task["rev"] = int(task.get("rev") or 0) + 1
-            task["err_count"] = 0
-            task["last_err"] = None
+            reassigned = selected["job_id"] != orig_jid
+            task.update(status="done", done_at=ts, updated_at=ts, rev=int(task.get("rev") or 0) + 1,
+                        err_count=0, last_err=None)
             prefix = "对账确认已分配" if reconciled else "抢卡成功"
-            task["last_note"] = f"{prefix}：会话 {sname}（{card.get('accel')}）已预约启动任务 {orig_job['job_name']}"
+            # 抢卡意图仍属原提交者，转交时不要把新任务的名称写回原意图。
+            task["last_note"] = (f"会话 {sname} 已转交下一兼容任务" if reassigned else
+                                 f"{prefix}：会话 {sname}（{card.get('accel')}）已预约启动任务 {selected['job_name']}")
             events.append({
-                "kind": "grab", "host": str(card.get("host_id") or pid), "who": orig_job["submitted_by"],
-                "msg": f"Colab 池 {pid} {prefix} {sname}（{card.get('accel')}），正在启动任务 {orig_job['project']}/{orig_job['job_name']}",
+                "kind": "grab", "host": str(card.get("host_id") or pid), "who": selected["submitted_by"],
+                "msg": f"Colab 池 {pid} {prefix} {sname}（{card.get('accel')}），正在启动任务 {selected['project']}/{selected['job_name']}",
             })
-            return {"action": "launched", "task_id": task["id"], "session_name": sname, "job_id": orig_job["job_id"], **bound}
-
-    other_job = _next_queued_job_in_conn(conn, pid, grab=grab, exclude_task_id=tid, board_jobs=board_jobs, card=card, now=now)
-    if other_job is not None:
-        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, other_job, grab, now, exclude_task_ids={tid})
-        if bound.get("bound"):
-            task["status"] = "done"
-            task["done_at"] = ts
-            task["updated_at"] = ts
-            task["rev"] = int(task.get("rev") or 0) + 1
-            task["last_note"] = f"迟到分配 {sname} 已自动转交池内下一兼容任务 {other_job['project']}/{other_job['job_name']}"
-            events.append({
-                "kind": "grab", "host": str(card.get("host_id") or pid), "who": other_job["submitted_by"],
-                "msg": f"Colab 池 {pid} 迟到分配 {sname} 转交任务 {other_job['project']}/{other_job['job_name']}",
-            })
-            return {"action": "reassigned", "task_id": task["id"], "session_name": sname, "job_id": other_job["job_id"], **bound}
+            return {"action": "reassigned" if reassigned else "launched", "task_id": task["id"],
+                    "session_name": sname, "job_id": selected["job_id"], **bound}
 
     stop_op = _enter_releasing_in_tx(
         pid, owner, sname, card, grab, now,

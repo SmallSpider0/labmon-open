@@ -488,14 +488,14 @@ html { scroll-behavior: smooth; }
   <div class="prose">
     <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
     <ul>
-      <li><b>双角色 AI 引导、零配置共享与先排队</b>：在侧栏「Colab 池」页，池主未连入本机供给端时可一键复制指令让 AI 自动装好 <code>google-colab-cli</code> 并安装常驻守护（在线后引导自动收起）；池主可邀请任意多位互信成员共用池，成员点「复制给 AI 使用此池」即可直接排队，无需 Google 账号或供给端，单张热卡经清理与显存归零核查后原地接力下一兼容任务。</li>
+      <li><b>双角色 AI 引导、权重公平排位与现卡预计</b>：在侧栏「Colab 池」页，池主未连入本机供给端时可一键复制指令让 AI 自动装好 <code>google-colab-cli</code> 并安装常驻守护（在线后引导自动收起）；池主可邀请多位互信成员共用池并按需设置成员权重，多人同时排队时按近 7 天池任务 CU 除以权重升序排位（等满 30 分钟优先）。主卡展示排位理由，按兼容卡、清单和全池并发余量预计开跑时间，无兼容卡则标「等抢卡」。</li>
       <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，Google OAuth 凭据永不离开池主本机（供给侧守护 <code>labmon colab host</code> 仅在池主本机按需自动抢卡与停卡）。</li>
       <li><b>同步余额、抢卡进度、预算保护与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；主卡直显自动抢卡进度、冷却倒计时（默认无限守候，满卡冷却 30 秒后重试）及运行中热卡单价与 <code>timeout_min=</code> / <code>max_cu=</code> 余量，池主可一键同步余额与会话、立即试抢或释放空闲热卡，共享成员只读可见进度；停单保卡与释卡须二次确认并留存尾日志快照，正常释卡先等排空与同步确认，同步异常保留目录并告警。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步池主在侧栏 Colab 池页经 AI 引导配好本机供给端、成员零配置直接排队，由 colab host 按需自动抢卡（默认无限守候、满卡冷却 30 秒后重试）并在主卡直显进度与倒计时；第 2 步热卡在独立目录跑实验，自动保活、实时展示单价与运行超时及 CU 预算余量，断点同步 Drive；第 3 步看板确认后停单保卡、立即释放空闲热卡或一键同步余额会话，并支持实时尾日志、完结快照与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步池主在侧栏 Colab 池页经 AI 引导配好本机供给端、成员零配置排队，多人争用按近 7 天 CU 除以成员权重公平排位并满 30 分钟优先，按兼容卡和并发余量预计开跑或由 colab host 自动抢卡；第 2 步热卡在独立目录跑实验，自动保活、实时展示单价与运行超时及 CU 预算余量，断点同步 Drive；第 3 步看板确认后停单保卡、立即释放空闲热卡或一键同步余额会话，并支持实时尾日志、完结快照与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -503,10 +503,10 @@ html { scroll-behavior: smooth; }
         <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
         <circle cx="38" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="34" y="48">1</text>
-        <text class="t" x="56" y="48">AI 接入与池排队</text>
-        <text class="s" x="28" y="74">池主 AI 配本机供给端</text>
-        <text class="s" x="28" y="96">成员免 Google 账号直投</text>
-        <text class="m" x="28" y="122">不限守候 · 满卡 30s 重试</text>
+        <text class="t" x="56" y="48">权重排位与开卡</text>
+        <text class="s" x="28" y="74">池主配供给端 · 成员直投</text>
+        <text class="s" x="28" y="96">按兼容卡与并发预计开跑</text>
+        <text class="m" x="28" y="122">满 30 分优先 · 满卡 30s 重试</text>
 
         <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
 
@@ -1861,7 +1861,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池（池主本机 <code>labmon colab host</code> 按需自动抢卡并运行统一 <code>labmon/worker/</code>，成员零配置直接排队）；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，由池主本机 colab host 按需自动抢卡（默认无限守候、满卡冷却 30 秒重试）并下发轻量 zipapp 运行统一 worker 经客户端直连看板，支持成员零配置排队、热卡复用、运行超时与预算保护；兼容通道为应急手工 launch worker、attach 上报与内网 relay；产物存 Google Drive，看板在侧栏 Colab 池独立页负责失联结转、24h 提醒、双角色 AI 引导、CU 拆账与 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，由池主本机 colab host 按需自动抢卡（默认无限守候、满卡冷却 30 秒重试）并下发轻量 zipapp 运行统一 worker 经客户端直连看板，支持成员权重公平排位、现卡预计开跑、热卡复用、运行超时与预算保护；兼容通道为应急手工 launch worker、attach 上报与内网 relay；产物存 Google Drive，看板在侧栏 Colab 池独立页负责失联结转、24h 提醒、双角色 AI 引导、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1893,7 +1893,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
-          <text class="s" x="576" y="66">· Colab 池主卡直显抢卡进度</text>
+          <text class="s" x="576" y="66">· 权重排位、现卡预计与抢卡</text>
           <text class="s" x="576" y="88">· 同步余额/空闲释卡/尾日志</text>
           <text class="s" x="576" y="110">· 池主 CU 订阅 FIFO 推算</text>
           <text class="s" x="576" y="132">· Drive 双层目录与趋势</text>

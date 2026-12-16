@@ -645,12 +645,13 @@ function poolMemColor(name, idx = 0) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return POOL_PALETTE[(s ? h : idx) % POOL_PALETTE.length];
 }
-function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "", id = ""} = {}) {
+function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "", id = "", formulaTip = ""} = {}) {
   if (!Array.isArray(rows) || !rows.length) return "";
   const totW = rows.reduce((a, r) => a + (r.weight > 0 ? r.weight : 1), 0);
   if (totW <= 0) return "";
   const meLow = String(meName || "").toLowerCase();
   const hasCustom = rows.some(r => Math.abs((r.weight || 1) - 1) > 1e-6);
+  const fTip = formulaTip || "按人公平公式：竞争期用量 ÷ 权重，越小越先放行（单人独用不计入人层）";
   const segs = [], leg = [];
   rows.forEach((r, i) => {
     const w = r.weight > 0 ? r.weight : 1, pctV = 100 * w / totW;
@@ -658,7 +659,7 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
     const isMe = meLow && String(r.user || "").toLowerCase() === meLow;
     const whoLabel = r.name || r.user || "?";
     const acctNote = r.user && whoLabel.toLowerCase() !== String(r.user).toLowerCase() ? `（${r.user}）` : "";
-    const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：竞争期用量 ÷ 权重，越小越先放行（单人独用不计入人层）`;
+    const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n${fTip}`;
     segs.push({w: pctV, bg, tip: tipStr});
     const avHtml = r.raw || r.user
       ? (avatarInfo(r.raw || r.user, "user") ? accAv(r.raw || r.user, " xs") : "")
@@ -3182,6 +3183,7 @@ async function schedAct(act, pid) {
 // 等待表的排位解释：worker 的 admit 逐条比的（fair_key：这人的用量、同一人里的优先、用量 ÷ 权重、先来先跑；屏障），同一台主机上排在它前面的是谁
 // 普通用户视角下 D.sched.projects 不含他人项目（#441）：元数据不可见时省略权重与归属，不误写默认「权重 1」或「看板上没有的项目」
 function rankTip(x, ws) {
+  if (x?.colab_wait && typeof colabRankTip === "function") return colabRankTip(x, D.generated || Date.now() / 1000);
   const cap = D.sched?.cap_min ?? 30;
   const isPoolRow = x.pool_id != null;
   if (isOtherJob(x)) {

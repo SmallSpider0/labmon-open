@@ -7551,7 +7551,10 @@ class DiskPublicReadonlyCacheTest(MediumTest):
                     st3, raw_ov2, hd_ov2 = self._req(base, "/overview.json", tok=tok_alice, headers={"If-None-Match": hd_ov1.get("ETag", "")})
                     st4, raw_dt2, hd_dt2 = self._req(base, "/api/disk/detail.json", tok=tok_alice, headers={"If-None-Match": hd_dt1.get("ETag", "")})
                     self.assertEqual((st3, st4), (200, 200))
-                    for raw in (raw_ov2, raw_dt2):
+                    disk_ov2 = json.dumps(json.loads(raw_ov2)["disk"], ensure_ascii=False)
+                    self.assertNotIn("datasets", raw_ov2)
+                    self.assertNotIn('"weights"', raw_ov2)
+                    for raw in (disk_ov2, raw_dt2):
                         self.assertNotIn("datasets", raw)
                         self.assertNotIn("weights", raw)
                         self.assertIn("envs", raw)

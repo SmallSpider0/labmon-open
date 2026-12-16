@@ -25,7 +25,7 @@ from .billing import (
     _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
-    ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
+    _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _pool_requires_drive_sync_in_conn, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
     colab_pool_owner, is_colab_pool_id, lease_work_dir,
@@ -296,6 +296,7 @@ def _reserve_warm_card_launch_in_tx(
         job_id=jid,
         attempt_id=aid,
         project=job["project"],
+        submitted_by=sub,
         jobs_name=job["jobs_name"],
         job_name=job["job_name"],
         assigned_at=round(now, 3),
@@ -317,6 +318,7 @@ def _reserve_warm_card_launch_in_tx(
             "attempt_id": aid,
             "lease_id": lid,
             "lease_gen": init_gen,
+            "est_min": job.get("est_min"),
             "timeout_min": eff_tm,
             "max_cu": max_cu_v,
             "par": int(job.get("par") or 1),
@@ -448,19 +450,20 @@ def _commit_launching_card_running_in_tx(
 
     jid = int(pj["job_id"])
     aid = str(pj.get("attempt_id") or f"att-{uuid.uuid4().hex[:12]}")
-    sub = str(pj.get("submitted_by") or owner)
+    sub = _card_submitter(card) or owner
     proj = str(pj.get("project") or "")
     jobs_name = str(pj.get("jobs_name") or "")
     job_name = str(pj.get("job_name") or "")
 
     # 幂等恢复：若前一次已创建同 attempt_id（如崩溃重放），直接修复 card=busy 绝不误走失败回滚
     existing_att = conn.execute(
-        "SELECT attempt_id, job_id, status FROM colab_attempts WHERE attempt_id = ?",
+        "SELECT submitted_by FROM colab_attempts WHERE attempt_id = ?",
         (aid,),
     ).fetchone()
     if existing_att is not None:
         lrow = conn.execute("SELECT lease_id FROM colab_leases WHERE attempt_id = ? LIMIT 1", (aid,)).fetchone()
         card["state"] = "busy"
+        card["submitted_by"] = existing_att[0] or sub
         card["attempt_id"] = aid
         # 进入 busy 时保留完整三元组 (instance_id, launch_op_id, attempt_id) 供保活强绑定校验
         card["launch_op_id"] = op_id
@@ -533,6 +536,7 @@ def _commit_launching_card_running_in_tx(
     lid = _bind_launched_attempt_in_tx(conn, attempt, card, now, sname, op_id, pj, eff_tm, max_cu_v, reuse_lid)
 
     card["state"] = "busy"
+    card["submitted_by"] = sub
     card["attempt_id"] = aid
     card["lease_id"] = lid
     card["agent_launched"] = True

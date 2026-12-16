@@ -1835,6 +1835,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
+        if COLAB_POOL_CONFIG_PATH.fullmatch(path) and CLP.can_manage_weights(who):
+            # 请求体解析后由 update_pool_config 限定仅可代改权重。
+            return True
         try:
             CLP.need_pool_owner(unquote(m[1]), who)
         except CLP.ColabPoolError as e:
@@ -2474,7 +2477,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, EP.get_colab(who.name))
 
     def _get_colab_pools(self, who: U.Ident, path: str) -> None:
-        return self._json(200, {"pools": CLP.list_pools_for_user(who, include_ledger=True)})
+        pools = CLP.list_pools_for_user(who, include_ledger=True)
+        CLP.attach_pool_waiting(pools, who)
+        return self._json(200, {"pools": pools})
 
     def _get_colab_pool(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_PATH.fullmatch(path)
@@ -2487,6 +2492,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         if pool is None:
             return self._json(403, {"error": CLP._DENIED_MSG})
+        CLP.attach_pool_waiting([pool], who)
         return self._json(200, {"pool": pool})
 
     def _get_colab_pool_ledger(self, who: U.Ident, path: str) -> None:
@@ -5105,7 +5111,7 @@ ROUTES = [
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
-    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（#1169，仅池主）
+    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（管理员仅可代改权重）
     _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
     _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
     _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_drive"),      # Colab 池 Drive 摘要上报（#1169/#1172，仅池成员）

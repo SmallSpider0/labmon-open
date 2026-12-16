@@ -462,7 +462,7 @@ def _merge_provider_metrics(
     allow_clock_reset_metrics = bool(not explicit_updated and now < float(cur_m_t or 0.0) and ("balance" in src))
     skip_stale_metrics = bool((explicit_updated and (is_older_sample or is_older_metrics)) or (is_older_metrics and not allow_clock_reset_metrics))
     for k, v in src.items():
-        if k in ("balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
+        if k in ("member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
             continue
         if skip_stale_metrics and k in ("rate", "active", "active_at"):
             continue
@@ -945,11 +945,10 @@ def _effective_job_limits(
     return tm_v, cu_v
 
 
-def _pool_balance_cu_in_conn(conn: sqlite3.Connection, pid: str) -> float | None:
-    row = _provider_row(conn, pid)
-    if row is None:
-        return None
-    ps = _json_loads_dict(row[0])
+def _pool_balance_cu_in_conn(conn: sqlite3.Connection, pid: str, *, ps: Mapping[str, Any] | None = None) -> float | None:
+    if ps is None:
+        row = _provider_row(conn, pid)
+        ps = _json_loads_dict(row[0]) if row else {}
     bal = ps.get("balance")
     if isinstance(bal, (int, float)) and not isinstance(bal, bool) and math.isfinite(float(bal)) and float(bal) >= 0.0:
         return float(bal)

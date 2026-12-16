@@ -307,6 +307,100 @@ export interface ArchivedProject {
   totals?: ProjectTotals;
 }
 
+export type ColabRankReason = "direct" | "fair" | "fifo" | "starvation_guard";
+export type ColabEtaState = "estimated" | "waiting_grab" | "blocked";
+
+export interface ColabWaitingItem {
+  job_id: number;
+  project: string | null;
+  queue: string | null;
+  name: string | null;
+  user: string;
+  status: string;
+  state: string;
+  locked: boolean;
+  lock_reason?: string | null;
+  pool_id: string;
+  pool_label: string;
+  pool_rank: number;
+  fair_rank?: number | null;
+  rank_reason?: ColabRankReason | null;
+  member_cu_7d?: number;
+  member_weight?: number;
+  wait_s?: number;
+  eta_state?: ColabEtaState;
+  est_start_ts?: number | null;
+  est_end_ts?: number | null;
+  est_slot_host_id?: string | null;
+  est_accel?: string | null;
+  eta_rough?: boolean;
+  host?: string | null;
+  attempt_id?: string | null;
+  gpu_n?: number | null;
+  accel?: string | null;
+  high_mem?: boolean;
+  since?: number | null;
+  why?: string;
+}
+
+export interface ColabPoolMemberStat {
+  user: string;
+  role: "owner" | "member" | string;
+  cu_total: number;
+  running: number;
+  queued: number;
+}
+
+export interface ColabPoolItem {
+  pool_id: string;
+  owner: string;
+  label: string;
+  members: readonly string[];
+  members_ver?: number;
+  shared: boolean;
+  is_owner: boolean;
+  member_weights?: Readonly<Record<string, number>>;
+  member_cu_7d?: Readonly<Record<string, number>>;
+  max_concurrent?: number;
+  gpu_order?: readonly string[];
+  high_mem?: boolean;
+  default_timeout_min?: number;
+  default_max_cu?: number | null;
+  idle_release_s?: number;
+  require_drive_sync?: boolean | null;
+  effective_require_drive_sync?: boolean;
+  queues_count?: number;
+  job_counts?: Readonly<Record<string, number>>;
+  active_leases?: number;
+  balance?: number | null;
+  rate?: number | null;
+  active?: number | null;
+  updated?: number | null;
+  sync_stale?: unknown;
+  expire_at?: string | number | null;
+  effective_expire_at?: string | number | null;
+  pre_open?: boolean | null;
+  subscription?: Readonly<{grant_day?: number; monthly_cu?: number; start_date?: string | null}> | null;
+  lots?: readonly Readonly<Record<string, unknown>>[];
+  next_lot?: Readonly<Record<string, unknown>> | null;
+  provider_online?: boolean;
+  provider_info?: Readonly<Record<string, unknown>> | null;
+  warm_cards_count?: number;
+  warm_cards?: readonly Readonly<Record<string, unknown>>[];
+  adoptable_sessions_count?: number;
+  adoptable_sessions?: readonly Readonly<Record<string, unknown>>[];
+  manual_online?: readonly Readonly<Record<string, unknown>>[];
+  grab_summary?: Readonly<Record<string, number>>;
+  grab_attention?: Readonly<Record<string, unknown>> | null;
+  grab_progress?: Readonly<Record<string, unknown>> | null;
+  waiting?: readonly ColabWaitingItem[];
+  waiting_total?: number;
+  member_stats?: readonly ColabPoolMemberStat[];
+  drive?: Readonly<Record<string, unknown>> | null;
+  drive_summary?: Readonly<Record<string, unknown>> | null;
+  cu_summary?: Readonly<Record<string, unknown>> | null;
+}
+
 export interface OverviewSnap {
   generated: number;
   disk?: {by_person?: readonly {name: string; b: number}[]; [key: string]: unknown} | null;
@@ -332,6 +426,7 @@ export interface OverviewSnap {
   lan: {ok: boolean; since: number | null};
   fleet: FleetView | null;
   pool?: PoolSnap | null;
+  colab_pools?: readonly ColabPoolItem[];
   reports_summary?: {pending: number; total: number};
 }
 
