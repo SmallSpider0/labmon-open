@@ -137,7 +137,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/ephemeral/usage`（临时主机近期用量汇总） | `read`；仅支持 `days=7\|30`（默认 7，非法回 400）；普通用户按 `users.access(who).projects`、管理员按 `users.admin_projects(who)`（本人名下 + 无主项目）过滤历史与实时任务，不汇总他人私人项目的临时主机 |
 | `POST /api/ephemeral/<host_id>/stop`（临时主机单向远程安全停机，可传 `instance_id`，实例已更换回 409） | `project` 或浏览器会话（`own="ephemeral_stop"`，仅主服务可写）；普通用户对不存在或非本人项目统一回 403 防枚举，已离线回 409；管理员不存在回 404 |
 | `POST /api/ephemeral/cleanup`（清理已结束临时主机记录） | `project` 或浏览器会话（`own="ephemeral_cleanup"`，上限 8 KiB，仅主服务可写）；普通用户按本人项目、管理员批量清理按 `users.admin_projects(who)` 过滤（不误删他人临时主机记录），活跃在线实例拦截回 409，仅删状态与曲线、保留 `usage.jsonl` |
-| `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令） | `read`；普通用户只看自己的项目（`users.need_project`） |
+| `GET /api/projects` | `read`，仅列工作台可见项目，含已归档项目 |
+| `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令） | `read`；未登记返回 404，普通用户访问已登记的非本人项目返回 403（`users.need_project`） |
 | `POST /project/owner`、`/project/delete` | `admin`，只给管理员 |
 | `GET /api/queue/ls`、`GET /api/queue/log`（受控队列查看与受限任务日志尾部读取） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池/Colab 池（`colab:<owner>` 及消歧写法 `colab:<owner>:<jobs>` 仅池成员可查，0 台在线 VM 可用，非成员含非成员管理员一律回 403 防枚举），备用看板回 409 `standby`；`/api/queue/log` 强制校验已登记队列与日志路径围栏（最多 64 KiB / 1000 行，Colab 池支持 `?attempt_id=<本次执行ID>` 按实际物化路径（含嵌套清单）定位在线实例实时拉取尾日志，仅网络/离线传输异常回落 SQLite 留存尾日志或返回明确离线提示，目录围栏/权限 403/400 透传原状态码，绝不让看板扛长期日志归档）；SSH 与 Agent 通道统一经 `link.link_for(h)` 调用唯一实现 `worker/ops.py`，主机不支持的操作统一返回 `caps.supports(caps, "queue_ops:<op>")` 的中文原因 |
 | `POST /api/queue/(add\|rm\|move\|par\|new\|kill\|retry)`（受控队列原子增删挪行、调并行数、新建登记、终止与重跑失败任务） | `project`；`own="queue"`，仅主服务可写，单请求 ≤ 256 KiB；强制核 `users.need_project`、`users.need_host`/池成员（`colab:<owner>` 与 `kill` 消歧目标 `colab:<owner>:<jobs>` 走 SQLite v5 原生队列，0 台在线 VM 可完整操作，复用 `worker.pure.after_closure`、`worker.ops.check_cycle` 与 `waits.board_deps_snapshot`，明确拒绝跨后端 `move`、`gang=` 与 `--env-from`；Colab 池 `kill` 默认 `release=false` 保卡停单、显式 `release=true` 两阶段排空后释卡并支持 `requeue`，仅对带停止意图的任务维护 4 阶段反馈；`retry` 复验原提交者仍在池内；`rm` 不级联销毁 `colab_attempts` 历史）、目标登记/运行实例归属 `project` 与共有池/独立机可选 `user_root_prefix` 目录围栏，远端编辑统一经 `link.link_for(h)` 调度 `worker/ops.py` 执行（不支持操作按 `caps.supports` 拦截），每次写入记入 `queue_edit` / `kill` 审计日志 |
@@ -321,7 +322,7 @@ labmon user token <名字> --scope deploy --name 部署 --out ~/.config/labmon/d
 ## 命令行（#162）
 
 会动东西的命令经看板接口由看板服务做：`wait`、`check`、`collect`、`worker`、`pause|resume|focus|unfocus|drain|undrain`、`project init|push|pull|archive|restore`、`borrow`、`host`；
-实验会话要读的也都有命令（会话不开浏览器看页面、不自己 curl）：`status`（项目现状）、`disk`（项目的磁盘）、`records`（项目的记录），见下面[只读命令](#只读命令52)。
+实验会话要读的也都有命令（会话不开浏览器看页面、不自己 curl）：`project list`（项目清单）、`status`（项目现状）、`disk`（项目的磁盘）、`records`（项目的记录），见下面[只读命令](#只读命令52)。
 在哪台电脑上跑都一样，不读写本机的状态、不直接写主机清单、不直接 ssh（客户端 `labmon/client.py`，看板那边的做法 `labmon/api.py`、`labmon/waits.py`）。
 **输出与退出码与以前在本机做的一样**：看板回 `{"rc", "out", "err"}`，命令行原样打到标准输出、标准错误，按 `rc` 退出（`usage` 是参数错，退出码 2）。
 另：连不上看板服务退出码 2（试了 15 秒），看板拒绝（没登录、令牌没这个权限、配置不对、项目没登记）打它说的原因、退出码 3。
@@ -392,6 +393,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `POST /api/fleet/manage {"id", "on"}` | `{"id", "on", "msg", "manage"}`：将已开账号的组员名下服务器切为「接入本人调度」（`on=true`，删 `manage` 键并清 `relaunch` 冷却，由主服务后台按共享盘已部署代码自动拉起）或「仅监控」（`on=false`，先停 worker 并记 `auto:monitor` 标记再写 `manage = false`，不杀在跑任务）；严格与 worker 代码部署分离（绝不推送或替换 worker 代码）；已在 `[[hosts]]` 配置、关机、借用中或未开账号回 409（`fleet.set_member_manage`） |
 
 | `GET /api/disk` | `{"rc", "out", "err", "data"}`：`out` 是排好的总盘概况与本人共享盘用量，`data` 是 `disk.person_storage` 的脱敏结果（`api.my_disk`） |
+| `GET /api/projects` | `{"rc", "out", "err", "data"}`，`data` 为按 ID 排序的 `{id, title, owner, state}` 数组，无项目时为 `[]`。普通用户仅见本人项目，管理员另见无主项目（`owner: null`）。按登记列出，状态取归档标记或最近一次总览摘要（在跑、等待、空闲、待采集）。备用返回 409 供客户端切换。 |
 | `GET /api/project/<id>/status` | `{"rc", "out", "err", "data"}`：`out` 是排好的项目现状（共享池与跨机收尾在跑行同时标注实际物理宿主机 id 与实时 `CPU x.x 核`，已移除孤儿池伪主机明确标注仅余在跑/残留队列收尾，不改动快照契约），`data` 是项目快照原样（[schema.md](schema.md)；还没采集过为 null）（`api.status`） |
 | `GET /api/project/<id>/disk` | 同上，`data` 是项目快照的 `storage`（`disk.project_storage`，`api.disk`；字段见 [schema.md](schema.md)） |
 | `GET /api/project/<id>/records?host=&cat=&q=&limit=` | 同上，`data` 是记录行，新的在前（`api.records`；`limit` 缺省 30、最多 1000；允许主机集合并入 `projects.compute_scope` 的共有池入口，支持 `--host pool` / `pool:<id>`，`host` 不在项目所用主机与池内时 `rc` 3） |
@@ -404,6 +406,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 实验会话要知道的都用命令拿，不看页面（内置浏览器不认看板的自签证书）、不自己拿 CA 与令牌去 curl。项目缺省取当前目录 `monitor.toml` 的 id（`-c` 指别的、或直接写项目 id）；`--json` 打原始数据给脚本用。都只读、不连服务器、不叫醒 `labmon wait`。
 
 ```bash
+labmon project list [--json]          # 无需本地 monitor.toml，先核对可见项目 ID、标题、归属和状态
 labmon status  [项目 id] [--json]      # 项目现状：各主机（卡的利用率与显存、掉线、借用、平台租期到期时间、逐卡 GPU 保活状态与它在 nvidia-smi 里的 PID）、各车道（几个跑完、预计何时跑完、为什么不跑）、
                                        # 运行中（进度、已跑、预计结束与依据、此刻 CPU 核数、日志最后一行与多久没更新）、排队的预计开始、
                                        # 最近失败（退出码、最后一行、日志位置）、计划项（实际/估时）、此刻的告警；

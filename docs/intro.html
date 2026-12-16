@@ -673,7 +673,7 @@ html { scroll-behavior: smooth; }
 eval|$PY eval.py    # est_min=30 after=train</code></pre>
     用 <code>labmon host list</code> 查可用算力，再用 <code>labmon worker add</code> 登记清单。</div></li>
     <li><div><b>等结果。</b>让实验会话运行 <code>labmon wait -c monitor.toml</code> 同步配置、等告警。等指定任务加 <code>--job 任务名</code>。</div></li>
-    <li><div><b>查进度。</b>在看板查等待原因，或用 <code>labmon status</code>、<code>labmon disk</code>、<code>labmon records</code> 分别查任务、磁盘和记录。</div></li>
+    <li><div><b>查进度。</b>用 <code>labmon project list</code> 找项目 ID，再用 <code>labmon status</code>、<code>labmon disk</code>、<code>labmon records</code> 查任务、磁盘和记录。</div></li>
   </ol>
 </section>
 

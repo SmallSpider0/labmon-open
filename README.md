@@ -68,6 +68,7 @@ labmon check   -c monitor.toml [--probe]   # 看板校验配置并输出紧凑�
 labmon status | disk | records          # 分别查项目进度、磁盘和记录。加 --json 输出原始数据
 labmon collect -c monitor.toml          # 命令行等待采集结果。网页「立即采集」在后台运行，完成后自动刷新
 labmon render  -c monitor.toml          # 看板那台机器上：只用上次的 snapshot.json 重新渲染页面（改页面时用）
+labmon project list [--json]           # 查工作台可见项目的 ID、标题、归属和状态，含已归档项目
 labmon project push -c monitor.toml     # 登记到看板上（第一次推就是登记）/ 推上改动；看板上改过的先 labmon project pull；改了 [[hosts]]、[[queues]] 的加 --admin（docs/workbench.md「项目登记与配置」）
 labmon service install                  # 安装常驻看板服务，首次自建见上文
 labmon wait    -c monitor.toml          # 每轮先与看板同步配置，再问看板等告警（长轮询）：出现新告警或采集停了即退出（退出码 1），用来唤醒会话
@@ -138,7 +139,7 @@ labmon/projects.py      项目的登记（状态根的 projects/<id>/：配置�
 labmon/projsync.py      项目目录里的 monitor.toml 与看板上那份同步：labmon project push|pull、labmon wait 每轮的 sync
 labmon/client.py        命令行经看板接口做事：入口回退、令牌、登录与更新
 labmon/dist.py          从 main 的已提交文件生成客户端 wheel 与安装脚本
-labmon/api.py           命令行那几条命令（借卡、归还、临时指令、worker、project init、check；只读的 status、disk、records）在看板服务这边的做法，回 {rc, out, err}
+labmon/api.py           命令行那几条命令（借卡、归还、临时指令、worker、project init、check；只读的 project list、status、disk、records）在看板服务这边的做法，回 {rc, out, err}
 labmon/waits.py         labmon wait 在看板这边：新告警与全局消息、按名字认任务、长轮询 /api/wait
 labmon/lease.py         服务租约：每个 worker_home 下一份，只有主动 worker 的输入、平台与组内服务器、发通知；备用只读租约（labmon server lease）
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
