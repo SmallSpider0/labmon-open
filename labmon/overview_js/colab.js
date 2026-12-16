@@ -226,51 +226,90 @@ function colabGrabActionBtns(pid, t, ctx, surface) {
 }
 
 /**
- * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：限流冷却优先，其次任务重试/巡检时刻/档位冷却）。
+ * 计算单条待抢任务的档位冷却最早解除时刻（仅当全部候选档位均处于冷却时返回最早解除时刻，否则返回 null）。
+ * @param {any} targets
+ * @param {Record<string, any>} tierCool
+ * @param {number} now
+ * @returns {number | null}
+ */
+function _colabTierAllCoolUntil(targets, tierCool, now) {
+  const list = Array.isArray(targets) ? targets : [];
+  if (!list.length || !tierCool || typeof tierCool !== "object") return null;
+  let earliest = null;
+  for (const t of list) {
+    const tk = `${t?.accel || "CPU"}:${t?.high_mem ? "hm" : "std"}`;
+    const u = tierCool[tk];
+    if (typeof u !== "number" || !Number.isFinite(u) || u <= now) return null;
+    if (earliest == null || u < earliest) earliest = u;
+  }
+  return earliest;
+}
+
+/**
+ * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：与后端 grab._tick_pool_dispatch_new_in_tx 严格对齐）。
+ * - 任一 waiting 任务的 next_retry_at == null 或 <= now 视为当前已就绪（有效时刻为 now），不被其他退避任务推迟；
+ * - 综合池级 rate_limit_until、next_check_at 与最早就绪任务（含其全部候选档位冷却解除时刻）得出全池最早试抢时刻。
  * @param {any} gp
  * @param {number} now
  */
 function colabGrabNextInfo(gp, now) {
   if (!gp) return null;
   if (gp.lease_frozen) return {targetAt: null, label: "已冻结", text: "切主冻结，需核实后解冻", kind: "frozen"};
-  if (colabGrabInRateLimit(gp, now)) {
-    const s = Math.max(1, Math.round(gp.rate_limit_until - now));
+  const rlAt = colabGrabInRateLimit(gp, now) ? Number(gp.rate_limit_until) : null;
+  const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
+  const waitingTasks = (gp.tasks || []).filter(t => t && t.status === "waiting");
+  const coolVals = Object.values(tierCool)
+    .filter(v => typeof v === "number" && Number.isFinite(v) && v > now);
+  if (waitingTasks.length) {
+    const nextCheckReady = (typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) && gp.next_check_at > now)
+      ? gp.next_check_at
+      : now;
+    const minTaskReady = Math.min(...waitingTasks.map(t => {
+      const r = t.next_retry_at;
+      const retryReady = (typeof r === "number" && Number.isFinite(r) && r > now) ? r : now;
+      const tTargets = Array.isArray(t.targets) && t.targets.length ? t.targets : gp.targets;
+      const coolReady = _colabTierAllCoolUntil(tTargets, tierCool, now);
+      return coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
+    }));
+    let targetAt = Math.max(nextCheckReady, minTaskReady);
+    if (rlAt != null) targetAt = Math.max(targetAt, rlAt);
+    const rem = Math.max(0, Math.round(targetAt - now));
+    if (rlAt != null && targetAt === rlAt) {
+      const s = Math.max(1, rem);
+      return {
+        targetAt,
+        label: "限流冷却",
+        text: `限流冷却：${colabGrabCountdownStr(s)}（${tsHM(targetAt)}）`,
+        kind: "rl",
+      };
+    }
     return {
-      targetAt: gp.rate_limit_until,
+      targetAt,
+      label: "下次试抢",
+      text: rem <= 0 ? "下次试抢：即将执行" : `下次试抢：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`,
+      kind: rlAt != null ? "rl" : "wait",
+    };
+  }
+  if (rlAt != null) {
+    const s = Math.max(1, Math.round(rlAt - now));
+    return {
+      targetAt: rlAt,
       label: "限流冷却",
-      text: `限流冷却 ${colabGrabCountdownStr(s)}（下次 ${tsHM(gp.rate_limit_until)}）`,
+      text: `限流冷却：${colabGrabCountdownStr(s)}（${tsHM(rlAt)}）`,
       kind: "rl",
     };
   }
-  const waitingTasks = (gp.tasks || []).filter(t => t.status === "waiting");
-  const retryCandidates = waitingTasks
-    .map(t => (typeof t.next_retry_at === "number" && Number.isFinite(t.next_retry_at) && t.next_retry_at > now ? t.next_retry_at : null))
-    .filter(x => x != null);
-  const coolVals = Object.values(gp.tier_cool || {})
-    .filter(v => typeof v === "number" && Number.isFinite(v) && v > now);
-  let targetAt = null;
-  if (waitingTasks.length) {
-    if (gp.next_check_at != null) targetAt = gp.next_check_at;
-    if (retryCandidates.length) {
-      const minR = Math.min(...retryCandidates);
-      targetAt = targetAt != null ? Math.max(targetAt, minR) : minR;
-    }
-    if (coolVals.length && gp.targets?.length && coolVals.length >= gp.targets.length) {
-      const minCool = Math.min(...coolVals);
-      targetAt = targetAt != null ? Math.max(targetAt, minCool) : minCool;
-    }
-  } else if (coolVals.length) {
-    targetAt = Math.min(...coolVals);
+  if (coolVals.length) {
+    const targetAt = Math.min(...coolVals);
+    const rem = Math.max(0, Math.round(targetAt - now));
+    return {
+      targetAt,
+      label: "档位冷却",
+      text: rem <= 0 ? "档位冷却：即将执行" : `档位冷却：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`,
+      kind: "wait",
+    };
   }
-  if (targetAt == null) return null;
-  const rem = Math.max(0, Math.round(targetAt - now));
-  const prefix = waitingTasks.length ? "下次试抢" : "档位冷却";
-  return {
-    targetAt,
-    label: prefix,
-    text: rem <= 0 ? `${prefix}：即将执行` : `${prefix}：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`,
-    kind: "wait",
-  };
+  return null;
 }
 
 function colabGrabClockStop() {
@@ -333,6 +372,43 @@ function colabConfirmed(key, yes) {
 
 function colabJobKey(act, pid, project, jobs, job, aid = "") {
   return JSON.stringify([act, pid, project, jobs, job, aid]);
+}
+
+/**
+ * 空闲热卡（warm_idle）「立即释卡」唯一操作规格（popMenu「更多 ▾」菜单项与 subPops 原地 popConfirm 共用）。
+ * @param {any} p
+ * @param {any} wc
+ * @param {string} hid
+ * @param {string} label
+ */
+function colabWarmReleaseSpec(p, wc, hid, label) {
+  if (!wc || wc.state !== "warm_idle" || !LIVE || !p?.is_owner || ME?.write === false) return null;
+  const sname = String(wc.session_name || "").trim();
+  const safeHid = String(hid || wc.host_id || "").trim();
+  const keyId = sname || safeHid;
+  if (!keyId) return null;
+  const popKey = JSON.stringify(["release-warm", p.pool_id, keyId]);
+  const attrs = `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(safeHid)}"`;
+  const title = "立即释卡（省 CU）";
+  const impact = `立即释放空闲待命热卡 ${sname || label || keyId}，停止继续消耗 CU。`;
+  return {
+    keyId,
+    popKey,
+    menuItem: {
+      label: title,
+      sub: "停止空闲待命并停计 CU",
+      ico: "power",
+      danger: true,
+      attrs,
+      tip: impact,
+    },
+    subPop: {
+      open: popIs("colab", popKey),
+      keep: false,
+      body: () => `<b>${esc(title)}？</b><div class="rn-note">${esc(impact)}</div>`,
+      go: () => `<button type="button" class="btn pri dz" ${attrs} data-cp-yes="1">确认${esc(title)}</button>`,
+    },
+  };
 }
 
 /**
@@ -1024,14 +1100,16 @@ function colabRacksSec(p, liveEntries, now) {
     if (canPoolKill && canCtl) {
       relBtn = taskBtn("release", "释卡", "停止当前任务并释放 Colab 实例。", "btn mini-btn dz");
     } else if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && ME?.write !== false) {
-      const sname = String(wc.session_name || "");
-      relBtn = colabConfirmBtn(
-        JSON.stringify(["release-warm", p.pool_id, sname || hid]),
-        `data-cp-act="release-warm" data-cpid="${esc(p.pool_id)}" data-sname="${esc(sname)}" data-hid="${esc(hid)}"`,
-        "立即释卡（省 CU）",
-        `立即释放空闲待命热卡 ${sname || label}，停止继续消耗 CU。`,
-        "btn mini-btn dz",
-      );
+      const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
+      if (wSpec) {
+        relBtn = popMenu(
+          "colab-warm-more",
+          `${p.pool_id}:${wSpec.keyId}`,
+          {label: "更多", cls: "mini-btn", ariaLabel: `空闲热卡 ${label} 更多操作`},
+          [wSpec.menuItem],
+          {subPops: [wSpec.subPop]},
+        );
+      }
     } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
     } else if (!isManaged && h && !h.colab_pool && D.hosts?.includes(h)) {
@@ -2225,6 +2303,12 @@ async function colabPoolAct(act, d = {}) {
       if (!poolObj?.is_owner) return;
       const keyId = d.sname || d.hid || "";
       if (!keyId) return;
+      const matchWc = (poolObj.warm_cards || []).find(c =>
+        c && c.state === "warm_idle"
+        && (d.sname ? String(c.session_name || "") === d.sname : String(c.host_id || "") === d.hid)
+        && (!d.hid || !c.host_id || String(c.host_id) === d.hid),
+      );
+      if (!matchWc) return;
       if (!colabConfirmed(JSON.stringify(["release-warm", pid, keyId]), d.cpYes)) return;
       render(false);
       const j = await colabPost(colabPoolApi(pid, "/cards/release"), {session_name: d.sname || undefined, host_id: d.hid || undefined}, "立即释卡");

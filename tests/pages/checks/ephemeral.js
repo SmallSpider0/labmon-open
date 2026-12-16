@@ -1667,16 +1667,32 @@ module.exports = function register(ctx) {
     has(hOwner, "调频与记录", "池主抢卡面板应提供「调频与记录」抽屉入口");
     ok(!hOwner.includes("桶"), "主卡文案严禁出现「桶」等内部术语");
 
-    // 2. 运行中热卡单价与预算/超时保护余量 + 空闲热卡 warm_idle「立即释卡（省 CU）」二次确认 + 一键同步余额与会话
+    // 2. 运行中热卡单价与预算/超时保护余量 + 空闲热卡 warm_idle 经 popMenu「更多 ▾」-> subPops -> popConfirm 二次确认 + 一键同步余额与会话
     has(hOwner, "约 <b>11.8</b> CU/h", "运行中热卡应直接展示估算单价 CU/h");
     has(hOwner, "预算 <b>17.6/30.0</b> CU", "运行中热卡应直接展示 CU 预算保护余量");
     has(hOwner, "时长 <b>90/360</b> 分", "运行中热卡应直接展示单任务超时保护余量");
-    has(hOwner, "立即释卡（省 CU）", "warm_idle 空闲热卡应向池主提供「立即释卡（省 CU）」按钮");
+    has(hOwner, 'data-popmenu="colab-warm-more"', "warm_idle 空闲热卡应通过 popMenu「更多 ▾」收纳红字危险操作");
+    ok(!hOwner.includes("立即释卡（省 CU）"), "初始未展开菜单时不应在空闲热卡行尾直接平铺红字「立即释卡（省 CU）」按钮");
     has(hOwner, 'data-cp-act="sync-provider"', "池主供给端状态区应提供「立即同步余额与会话」一键刷新按钮");
-    // warm_idle 释卡必须走 popConfirm 二次确认
+    // 展开 popMenu「更多 ▾」：显示带 danger 的「立即释卡（省 CU）」菜单项
+    run(C, 'popToggle("menu:colab-warm-more", "colab:boss:labmon-pool-boss-02", {route: location.hash}); render(false);');
+    const hWarmMenu = el(C, "view").innerHTML;
+    clean(hWarmMenu, "#1190 R2 空闲热卡更多菜单");
+    has(hWarmMenu, 'class="pm-item danger"', "更多菜单中「立即释卡（省 CU）」应标为危险菜单项");
+    has(hWarmMenu, 'data-cp-act="release-warm"', "更多菜单项应绑定 release-warm 动作");
+    has(hWarmMenu, "立即释卡（省 CU）", "展开更多菜单后应展示「立即释卡（省 CU）」");
+    // 点击菜单项首击：经 subPops 原地切换为 popConfirm 二次确认，不直接发请求
     await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-02", hid: "colab-l4-idle"})');
-    ok(!calls.some(([u]) => u.endsWith("/cards/release")), "立即释卡首击只弹出确认框不直接发请求");
-    has(el(C, "view").innerHTML, 'data-cp-yes="1"', "立即释卡首击应展开 popConfirm 确认按钮");
+    ok(!calls.some(([u]) => u.endsWith("/cards/release")), "立即释卡首击只经 subPops 弹出确认框不直接发请求");
+    const hWarmConfirm = el(C, "view").innerHTML;
+    clean(hWarmConfirm, "#1190 R2 空闲热卡 subPops 二次确认");
+    has(hWarmConfirm, 'role="dialog"', "首击菜单项后应原地切至 subPops 确认对话框");
+    has(hWarmConfirm, 'data-cp-yes="1"', "subPops 确认框应含确认提交按钮");
+    has(hWarmConfirm, "确认立即释卡（省 CU）", "确认框按钮文案应明确");
+    // 校验主机 ID 不匹配时拦截误操作
+    await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-02", hid: "wrong-host-id", cpYes: "1"})');
+    ok(!calls.some(([u]) => u.endsWith("/cards/release")), "主机 ID 不匹配时不得触发释卡");
+    // 确认后命中 /cards/release 接口
     await run(C, 'colabPoolAct("release-warm", {cpid: "colab:boss", sname: "labmon-pool-boss-02", hid: "colab-l4-idle", cpYes: "1"})');
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/cards/release" && b?.session_name === "labmon-pool-boss-02"), "确认后应命中 /cards/release 接口");
     // 一键同步余额与会话
@@ -1740,8 +1756,8 @@ module.exports = function register(ctx) {
     has(hMem, "第 2 次尝试", "共享成员应可见尝试次数");
     ok(!hMem.includes('data-cp-act="grab-try"') && !hMem.includes('data-cp-act="grab-pause"') && !hMem.includes('data-cp-act="grab-resume"') && !hMem.includes('data-cp-act="grab-cancel"'),
       "共享成员绝不可看到抢卡写操作按钮");
-    ok(!hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
-      "共享成员绝不可看到池主空闲释卡或同步余额按钮");
+    ok(!hMem.includes('data-popmenu="colab-warm-more"') && !hMem.includes('data-cp-act="release-warm"') && !hMem.includes('data-cp-act="sync-provider"'),
+      "共享成员绝不可看到池主空闲释卡菜单或同步余额按钮");
   });
   ta("overview", "#1190 审查回归：主卡与抽屉共享抢卡动作判定（限流冷却一致）与 default_wait_h 空值回显", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
@@ -1808,5 +1824,101 @@ module.exports = function register(ctx) {
     ok(!!savedCall && savedCall[1]?.min_min === 4 && savedCall[1]?.max_min === 7 && savedCall[1]?.default_wait_h === null,
       "仅调巡检间隔保存时必须保留 default_wait_h: null，不得静默改回 48");
     ok(run(C, 'CGRAB.cfg.default_wait_h') === "0", "保存后重载抽屉仍应回显 default_wait_h: \"0\"");
+  });
+  t("overview", "#1190 R2 回归：colabGrabNextInfo 纳入已就绪 waiting 任务（null/已过期）、全退避、档位全冷却与限流冷却对齐后端", () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const C = ovCtx(snap, RR);
+    const now = snap.generated;
+    const calc = gp => run(C, `colabGrabNextInfo(${JSON.stringify(gp)}, ${now})`);
+    const baseTargets = [{accel: "A100", high_mem: true}, {accel: "L4", high_mem: false}];
+
+    // 1. 同时存在 next_retry_at=null（已就绪）与 next_retry_at=now+600（退避中）：绝不被退避任务推迟
+    const rNullMix = calc({
+      targets: baseTargets,
+      next_check_at: now + 120,
+      tasks: [
+        {id: "t-ready", status: "waiting", next_retry_at: null},
+        {id: "t-backoff", status: "waiting", next_retry_at: now + 600},
+      ],
+    });
+    ok(rNullMix?.targetAt === now + 120 && rNullMix?.label === "下次试抢",
+      "含 next_retry_at=null 与退避任务时应按池巡检时刻 now+120 计算：" + JSON.stringify(rNullMix));
+
+    // 2. 同时存在 next_retry_at=now-10（已过重试时间）与 next_retry_at=now+600：同样不被退避任务推迟
+    const rPastMix = calc({
+      targets: baseTargets,
+      next_check_at: now + 90,
+      tasks: [
+        {id: "t-past", status: "waiting", next_retry_at: now - 10},
+        {id: "t-backoff", status: "waiting", next_retry_at: now + 600},
+      ],
+    });
+    ok(rPastMix?.targetAt === now + 90 && rPastMix?.label === "下次试抢",
+      "含已过重试时间任务与退避任务时应按 now+90 计算：" + JSON.stringify(rPastMix));
+
+    // 3. 已就绪任务且 next_check_at=null（或已到点）：立即显示「即将执行」
+    const rDueNow = calc({
+      targets: baseTargets,
+      next_check_at: null,
+      tasks: [
+        {id: "t-past", status: "waiting", next_retry_at: now - 10},
+        {id: "t-backoff", status: "waiting", next_retry_at: now + 600},
+      ],
+    });
+    ok(rDueNow?.targetAt === now && rDueNow?.text === "下次试抢：即将执行",
+      "有已就绪任务且巡检已到点时应显示即将执行：" + JSON.stringify(rDueNow));
+
+    // 4. 全部 waiting 任务均在退避：取最早结束退避时刻与 next_check_at 的较大值
+    const rAllBackoff = calc({
+      targets: baseTargets,
+      next_check_at: now + 120,
+      tasks: [
+        {id: "t-b1", status: "waiting", next_retry_at: now + 300},
+        {id: "t-b2", status: "waiting", next_retry_at: now + 600},
+      ],
+    });
+    ok(rAllBackoff?.targetAt === now + 300,
+      "全部 waiting 在退避时应取最早退避时刻 now+300：" + JSON.stringify(rAllBackoff));
+
+    // 5. 池级 rate_limit_until 生效：晚于巡检与任务就绪时显限流冷却；若所有任务退避更晚则取全池最早试抢时刻
+    const rRlDom = calc({
+      targets: baseTargets,
+      next_check_at: now + 120,
+      rate_limit_until: now + 240,
+      tasks: [{id: "t-ready", status: "waiting", next_retry_at: null}],
+    });
+    ok(rRlDom?.targetAt === now + 240 && rRlDom?.kind === "rl" && rRlDom?.label === "限流冷却",
+      "限流晚于巡检/任务时应按限流解除时刻 now+240 计算：" + JSON.stringify(rRlDom));
+
+    const rRlEarlier = calc({
+      targets: baseTargets,
+      next_check_at: now + 120,
+      rate_limit_until: now + 240,
+      tasks: [{id: "t-b1", status: "waiting", next_retry_at: now + 600}],
+    });
+    ok(rRlEarlier?.targetAt === now + 600 && rRlEarlier?.kind === "rl" && rRlEarlier?.label === "下次试抢",
+      "限流早于全部任务退避时全池最早试抢时刻应为 now+600：" + JSON.stringify(rRlEarlier));
+
+    // 6. 档位冷却：某任务有未冷却档位时不被另一任务全冷却推迟；全部任务全部档位冷却时取最早解冷
+    const rCoolMix = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      tier_cool: {"A100:hm": now + 360},
+      tasks: [
+        {id: "t-only-a100", status: "waiting", next_retry_at: null, targets: [{accel: "A100", high_mem: true}]},
+        {id: "t-any", status: "waiting", next_retry_at: null, targets: baseTargets},
+      ],
+    });
+    ok(rCoolMix?.targetAt === now + 60,
+      "存在可用未冷却档位的 waiting 任务时不应被另一任务档位冷却推迟：" + JSON.stringify(rCoolMix));
+
+    const rCoolAll = calc({
+      targets: baseTargets,
+      next_check_at: now + 60,
+      tier_cool: {"A100:hm": now + 360, "L4:std": now + 200},
+      tasks: [{id: "t-any", status: "waiting", next_retry_at: null, targets: baseTargets}],
+    });
+    ok(rCoolAll?.targetAt === now + 200,
+      "全部候选档位均在冷却时应取最早解冷时刻 now+200：" + JSON.stringify(rCoolAll));
   });
 };

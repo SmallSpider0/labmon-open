@@ -1007,14 +1007,28 @@ def _refresh_unsubmitted_task_targets(grab: dict[str, Any], new_targets: list[di
     return updated
 
 
-def _pool_effective_targets(pool_row: tuple[Any, ...], grab: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _pool_effective_targets(
+    pool: Mapping[str, Any] | Sequence[Any] | None,
+    grab: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """计算 Colab 池当前生效抢卡档位序列（唯一实现：显式 grab.targets > 池 gpu_order/high_mem > 默认 T4 回退）。"""
     raw_t = grab.get("targets")
     if isinstance(raw_t, list) and raw_t:
         norm = normalize_colab_targets(raw_t, strict=False)
         if norm:
             return norm
-    gpu_order = [str(x) for x in _json_loads_list(pool_row[4]) if isinstance(x, str)]
-    high_mem = bool(pool_row[5])
+    gpu_order: list[str] = []
+    high_mem = False
+    if isinstance(pool, Mapping):
+        raw_go = pool.get("gpu_order")
+        if isinstance(raw_go, str):
+            gpu_order = [str(x) for x in _json_loads_list(raw_go) if isinstance(x, str)]
+        elif isinstance(raw_go, (list, tuple)):
+            gpu_order = [str(x) for x in raw_go if isinstance(x, str)]
+        high_mem = bool(pool.get("high_mem"))
+    elif pool is not None:
+        gpu_order = [str(x) for x in _json_loads_list(pool[4]) if isinstance(x, str)]
+        high_mem = bool(pool[5])
     derived = normalize_colab_targets(None, fallback_gpu_order=gpu_order, fallback_high_mem=high_mem, strict=False)
     return derived or [{"accel": "T4", "high_mem": high_mem}]
 

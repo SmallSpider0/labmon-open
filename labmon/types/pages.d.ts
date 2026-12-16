@@ -12,6 +12,7 @@ declare global {
   function popToggle(k: string, id: string, extra?: object): void;
   function popClose(): void;
   function popConfirm(btn: string, open: boolean, body: string, go: string): string;
+  function popMenu(menuKey: string, id: string, triggerOpts: Record<string, any>, items: Array<Record<string, any> | null | undefined>, opts?: {subPops?: Array<Record<string, any> | null | undefined>}): string;
   function ephStopPop(h: any, where?: string, label?: string): string;
   let DKEY: string | null;
   let MORE: boolean;

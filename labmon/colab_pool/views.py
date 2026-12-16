@@ -20,7 +20,7 @@ from .model import (
     ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
+    is_pool_owned_session, lease_work_dir, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -1828,14 +1828,6 @@ def colab_pool_series(
     }
 
 
-def _overview_eff_targets(p: Mapping[str, Any], grab: Mapping[str, Any]) -> list[dict[str, Any]]:
-    if grab.get("targets"):
-        return normalize_colab_targets(grab.get("targets"), strict=False)
-    if p.get("gpu_order"):
-        return [{"accel": str(g), "high_mem": bool(p.get("high_mem"))} for g in (p.get("gpu_order") or [])]
-    return normalize_colab_targets(None, strict=False)
-
-
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -1873,7 +1865,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 idle_release_s=p.get("idle_release_s"),
                 ep_by_hid=ep_by_hid,
             )
-            eff_targets = _overview_eff_targets(p, grab)
+            eff_targets = _pool_effective_targets(p, grab)
             grab_att = _grab_attention_view(grab)
             grab_prog = _grab_progress_view(grab, eff_targets, now)
             member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
@@ -2019,7 +2011,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if conn is not None else None
     pstate = _json_loads_dict(row[9]) if row is not None else {}
     grab = _norm_colab_grab(pstate.get("grab"))
-    targets = _pool_effective_targets(row, grab) if row is not None else normalize_colab_targets(grab.get("targets"), strict=False)
+    targets = _pool_effective_targets(row, grab)
     sessions = pstat.get("sessions") or []
     adoptable = [
         {

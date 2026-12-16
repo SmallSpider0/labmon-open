@@ -2342,3 +2342,33 @@ class ColabSeriesBoundaryTest(MediumTest):
         ps2 = CLP.get_provider_state("alice")
         self.assertEqual((ps2["balance"], ps2["balance_hwm"], ps2["balance_updated"]), (85.0, 85.0, T0 + 5410))
         self.assertAlmostEqual(CLP.cu_ledger("colab:alice", who=self.alice)["total_cu"], 15.0, places=3)
+
+    def test_1190_r2_overview_effective_targets_matches_scheduler(self) -> None:
+        """#1190 R2 P1：总览 grab_progress.targets 与调度器 _pool_effective_targets 严格同源（含空顺位默认 T4 + high_mem 回退）。"""
+        CLP.ensure_pool("alice", t=T0)
+        cases = [
+            ("empty_std", [], False, None, [{"accel": "T4", "high_mem": False}]),
+            ("empty_hm", [], True, None, [{"accel": "T4", "high_mem": True}]),
+            ("gpu_order_hm", ["L4", "T4"], True, None, [{"accel": "L4", "high_mem": True}, {"accel": "T4", "high_mem": True}]),
+            ("explicit_grab_targets", [], False, [{"accel": "A100", "high_mem": True}], [{"accel": "A100", "high_mem": True}]),
+        ]
+        for name, gpu_order, high_mem, grab_targets, expected in cases:
+            with self.subTest(case=name):
+                CLP.update_pool_config(
+                    "colab:alice",
+                    {"gpu_order": gpu_order, "high_mem": high_mem, "targets": grab_targets},
+                    who=self.alice, t=T0 + 1,
+                )
+                with DB.colab_read_conn() as conn:
+                    assert conn is not None
+                    row = conn.execute(f"{CLP._POOL_SELECT} WHERE pool_id = 'colab:alice'").fetchone()
+                assert row is not None
+                _pstate, grab = CLP.pools._pool_grab(row)
+                sched_targets = CLP._pool_effective_targets(row, grab)
+                ov_pool = next(p for p in CLP.overview_pools_for_user(self.alice) if p["pool_id"] == "colab:alice")
+                host_view = CLP.get_pool_host_view("colab:alice", who=self.alice, t=T0 + 2)
+                self.assertEqual(sched_targets, expected)
+                self.assertEqual(ov_pool["grab_progress"]["targets"], sched_targets)
+                self.assertEqual(host_view["targets"], sched_targets)
+        # row=None 兜底同样复用唯一回退口径
+        self.assertEqual(CLP._pool_effective_targets(None, {}), [{"accel": "T4", "high_mem": False}])
