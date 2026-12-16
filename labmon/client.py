@@ -4,7 +4,7 @@
     ~/.config/labmon/client.toml（LABMON_CLIENT 可改）    [[servers]] 依次试：url（内网入口在前；公网入口带 TX 上的路径前缀），可选 ca（内网入口的证书，钉住）、
                                                          cert + key（TX 要的客户端证书）。没有这个文件时连本机的内网入口（config.lan_url：看板服务就在这台时不用写）
     client.token（client.toml 旁边，600）                  命令行的令牌（labmon login 建的 project 令牌）；环境变量 LABMON_TOKEN 优先
-    admin.token（同上）                                    labmon login --admin 建的 1 小时 admin 令牌：要管理员的命令（borrow、host、drain、worker start|stop|limit）先用它
+    admin.token（同上）                                    labmon login --admin 建的 admin 令牌（默认 1 小时，内网可加 --never-expire 长期有效）：要管理员的命令先用它
 
 重试：做两遍也没事的请求（读、长轮询）连不上（含 502/503/504）就退避重试（1、2、4…最多 15 秒一次），直到 patience 秒；会改东西的只在请求根本没送到
 （连接被拒、找不到主机、502/503）时重试，回话断在半路的不重试、照实报“不知道做成没有”。备用的看板服务（#163）回 409 standby：没做，接着试下一个地址。
@@ -154,18 +154,17 @@ def admin_meta_file() -> Path:
 
 def _save_admin_meta(tok_path: Path, until: float | int | None) -> None:
     meta = admin_meta_file()
-    if until is None:
-        meta.unlink(missing_ok=True)
-        return
     try:
         mtime = tok_path.stat().st_mtime_ns
     except OSError:
+        if until is None:
+            meta.unlink(missing_ok=True)
         return
     write_atomic(meta, json.dumps({"until": until, "mtime": mtime}) + "\n", mode=0o600)
 
 
 def admin_expired_hint(now: float | None = None) -> str | None:
-    """admin.token 已过期时返回明确提示；未过期、无旁记、或 admin.token 已被外部替换（mtime_ns 不一致）返回 None。"""
+    """admin.token 已过期时返回明确提示；长期有效（until 为 None）、未过期、无旁记、或 admin.token 已被外部替换（mtime_ns 不一致）返回 None。"""
     f = token_file(True)
     try:
         if not f.read_text(encoding="utf-8").strip():
@@ -177,7 +176,7 @@ def admin_expired_hint(now: float | None = None) -> str | None:
     if not isinstance(meta, dict) or meta.get("mtime") != mtime:
         return None
     until = meta.get("until")
-    if not isinstance(until, (int, float)):
+    if until is None or isinstance(until, bool) or not isinstance(until, (int, float)):
         return None
     if (time.time() if now is None else now) < until:
         return None
@@ -387,9 +386,12 @@ def run(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bo
     return int(r.get("rc") or 0)
 
 
-def login(name: str | None = None, admin: bool = False) -> int:
+def login(name: str | None = None, admin: bool = False, *, never_expire: bool = False) -> int:
     """labmon login：问名字与口令（不回显、不进参数），在第一个连得上的入口登录、建一个令牌、退出；令牌原文只写进令牌文件（600）。
-    缺省建 project 令牌（client.token）；--admin 建 1 小时的 admin 令牌（admin.token，不覆盖 client.token）。"""
+    缺省建 project 令牌（client.token）；--admin 建 admin 令牌（admin.token，不覆盖 client.token，默认 1 小时，内网配 --never-expire 可长期有效）。"""
+    if never_expire and not admin:
+        print("[labmon] --never-expire 仅配合 --admin 使用（普通 project 令牌本身无固定过期时间）", file=sys.stderr)
+        return 2
     try:
         srvs = servers()
     except config.ConfigError as e:
@@ -413,11 +415,12 @@ def login(name: str | None = None, admin: bool = False) -> int:
         if code != 200:
             if isinstance(js, dict) and js.get("need_setup"):
                 setup_url = f"{s['url']}/login?setup&name={quote(name, safe='')}"
+                retry_cmd = "labmon login" + (" --admin" if admin else "") + (" --never-expire" if (admin and never_expire) else "")
                 print(
                     f"[labmon] {js.get('error') or '你输入的是设置码，不是登录口令'}\n"
                     f"[labmon] 请先在浏览器打开以下链接，用设置码设好个人口令（本次未计入错误次数）：\n"
                     f"  {setup_url}\n"
-                    f"[labmon] 设好口令后再重新运行 labmon login{' --admin' if admin else ''}。",
+                    f"[labmon] 设好口令后再重新运行 {retry_cmd}。",
                     file=sys.stderr,
                 )
                 return 3
@@ -431,15 +434,23 @@ def login(name: str | None = None, admin: bool = False) -> int:
             return 3
         try:
             label = f"命令行（{socket.gethostname()}）" + ("（管理员）" if admin else "")
-            code, js, _ = _once(s, "POST", "/api/tokens/add", {"name": label, "scopes": ["admin" if admin else "project"]}, {}, 30, op)
+            payload: dict[str, Any] = {"name": label, "scopes": ["admin" if admin else "project"]}
+            if admin and never_expire:
+                payload["never_expire"] = True
+            code, js, _ = _once(s, "POST", "/api/tokens/add", payload, {}, 30, op)
             if code != 200:
                 print(f"[labmon] 建令牌没成：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
+                try:
+                    _once(s, "POST", "/api/logout", {}, {}, 5, op)
+                except _Down:
+                    pass
                 return 3
             f = token_file(admin)
+            js_d = cast(dict, js)
             # 成功回执由 /api/tokens/add 提供，_once 本身也能返回空响应。
-            write_atomic(f, cast(dict, js)["token"] + "\n", mode=0o600)
+            write_atomic(f, js_d["token"] + "\n", mode=0o600)
             if admin:
-                _save_admin_meta(f, cast(dict, js).get("until"))
+                _save_admin_meta(f, js_d.get("until"))
         except _Down as d:
             print(f"[labmon] 建令牌时连接断了（{d.why}）：再跑一次 labmon login", file=sys.stderr)
             return 2
@@ -447,9 +458,12 @@ def login(name: str | None = None, admin: bool = False) -> int:
             _once(s, "POST", "/api/logout", {}, {}, 5, op)
         except _Down:
             pass
-        until = f"，{config.fmt_time(cast(dict, js)['until'])} 过期" if cast(dict, js).get("until") else ""
-        print(f"[labmon] 已在 {s['url']} 登录 {name}，建了令牌「{cast(dict, js)['name']}」（{'、'.join(cast(dict, js)['scopes'])}{until}），原文写在 {f}（权限 600）；在看板「我的账号」里能吊销")
-        hint = stale_hint(cast(dict, js).get("commit"))
+        if admin and js_d.get("until") is None:
+            print(f"[labmon] 已在 {s['url']} 登录 {name}，已写入长期有效（无限期）admin 令牌「{js_d['name']}」（{'、'.join(js_d['scopes'])}）到 {f}，权限 600，可随时在看板「账号与令牌」吊销")
+        else:
+            until = f"，{config.fmt_time(js_d['until'])} 过期" if js_d.get("until") else ""
+            print(f"[labmon] 已在 {s['url']} 登录 {name}，建了令牌「{js_d['name']}」（{'、'.join(js_d['scopes'])}{until}），原文写在 {f}（权限 600）；在看板「我的账号」里能吊销")
+        hint = stale_hint(js_d.get("commit"))
         if hint:
             print(f"[labmon] {hint}")
         return 0

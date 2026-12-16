@@ -5,12 +5,12 @@
                       "setup": {"h": 设置码的 SHA-256, "until": epoch 秒} 或 null, "fails": 连着输错几次, "lock": 锁到何时,
                       "t": 建于, "by": 谁建的, "fleet_person": 绑着的组内人员名 或 null（暂不关联；#19 起每个账号都有这个键，people_of）}},
      "sessions": {SHA-256: {"user", "t", "seen", "until", "entry", "ua"}},
-     "tokens":   {SHA-256: {"user", "name", "scopes", "t", "seen", "until"（admin 令牌 1 小时，其余 null）}}}
+     "tokens":   {SHA-256: {"user", "name", "scopes", "t", "seen", "until"（admin 令牌默认 1 小时，内网显式 never_expire 为 null，其余 null）}}}
 读改写整段互斥（_edit：进程内锁 + 旁边 users.lock 上的 flock；看板服务与命令行 labmon user 会同时改）；读按 inode、修改时刻、大小缓存（_read），
 每次请求都查、改了就重读，所以吊销、撤管理员下一次请求就生效。
 
 作用域（SCOPES）：read 只读；project 项目的写操作（立即采集、调度、登记、归档、改配置），含 read；deploy 部署核对（读与立即采集，核对通过后推进问题报告为已部署，#657），含 read；
-backup 备份（#163），含 read；reports 总控的等待：读问题报告元数据（#200），按已关闭的公开单号把回执推进为已修复（#657）；admin 全部，1 小时过期。另有只给浏览器会话的 account：改自己的口令、管自己的令牌（令牌不能再造令牌）。
+backup 备份（#163），含 read；reports 总控的等待：读问题报告元数据（#200），按已关闭的公开单号把回执推进为已修复（#657）；admin 全部，默认 1 小时过期（内网显式签发可长期有效）。另有只给浏览器会话的 account：改自己的口令、管自己的令牌（令牌不能再造令牌）。
 实际权限 = 令牌的作用域（会话取角色的全部）∩ 角色能做的（ROLE_SCOPES：管理员全部，普通用户只读与项目）。
 普通用户的项目写操作另按对象核（#167）：只能动自己是主人的项目（owns，owner_of），只能用主机清单里列着他的主机（may_host，config.host_users），
 清单登记按全局快照的 regs 认是谁的（need_reg、need_list）；serve.Handler._own 按路由表的 own 列调这几个。看的也只有自己的（access、view、visible）。
@@ -55,14 +55,14 @@ SESSION_S = 30 * 86400         # 会话 30 天，滑动续期
 TOUCH_S = 3600                 # 会话、令牌的“最后用”至多每小时落盘一次（会话同时续期、重发 Cookie）
 CLIENT_TOUCH_S = 300           # 令牌报来的客户端版本变了至多每 5 分钟落盘一次（#19：同一令牌被两个版本交替用时不每次写账号库）
 SETUP_S = 86400                # 设置码 24 小时有效，用一次作废
-ADMIN_TOKEN_S = 3600           # admin 令牌 1 小时过期
+ADMIN_TOKEN_S = 3600           # admin 令牌默认 1 小时过期
 USER_PROJECTS = 20             # 普通用户名下最多几个项目（含已归档的，#18；need_room）
 FAIL_MAX, LOCK_S = 5, 900      # 同一名字连着输错 5 次（口令、设置码一起算）锁 15 分钟
 PW_MIN = 8
 COOKIE = "labmon_s"
 SCOPES = {"read": "只读", "project": "项目", "deploy": "部署", "backup": "备份", "reports": "问题报告", "admin": "管理员"}
 SCOPE_HELP = {"read": "看页面与数据（GET）", "project": "项目的写操作：立即采集、调度的优先与暂停、搬与移除登记、项目配置、归档与恢复、提交问题报告",
-              "deploy": "部署脚本：读数据、立即采集、核对通过后把已修复的问题报告推进为已部署", "backup": "备份脚本：读数据、取冷备（GET /api/admin/backup，#163）", "reports": "总控等待与分诊：读报告编号、报告人、提交时间与处置状态，写入分诊回执，按已关闭的公开单号把已采纳的报告推进为已修复", "admin": "全部，含账号与平台操作；1 小时过期"}
+              "deploy": "部署脚本：读数据、立即采集、核对通过后把已修复的问题报告推进为已部署", "backup": "备份脚本：读数据、取冷备（GET /api/admin/backup，#163）", "reports": "总控等待与分诊：读报告编号、报告人、提交时间与处置状态，写入分诊回执，按已关闭的公开单号把已采纳的报告推进为已修复", "admin": "全部，含账号与平台操作；默认 1 小时过期（内网可显式签发长期有效）"}
 IMPLIES = {"read": {"read"}, "project": {"project", "read"}, "deploy": {"deploy", "read"}, "backup": {"backup", "read"}, "reports": {"reports"}, "admin": set(SCOPES)}
 ACCOUNT = "account"
 ROLES = {"admin": "管理员", "user": "普通用户"}
@@ -869,9 +869,11 @@ def me(who: Ident, entry: str) -> dict:
 
 
 # ---------- 令牌 ----------
-def token_add(user: str, name: str, scopes: list, t: float | None = None) -> tuple[str, dict]:
+def token_add(user: str, name: str, scopes: list, t: float | None = None, *, never_expire: bool = False, lan: bool = False) -> tuple[str, dict]:
     """给 user 建一个令牌：返回 (原文, 摘要)。原文只在这里出现一次（页面上显示一次，命令行写进文件），文件里只存哈希。
-    作用域只能是这个角色能做的（普通用户可建 read、project）；含 admin 的 1 小时过期。"""
+    作用域只能是这个角色能做的（普通用户可建 read、project）；含 admin 的默认 1 小时过期，仅管理员经内网入口（lan=True）显式传 never_expire=True 时允许长期有效（until=None）。"""
+    if not isinstance(never_expire, bool):
+        raise Denied(400, "never_expire 必须为布尔值")
     t = time.time() if t is None else t
     scopes = {str(s) for s in scopes or []}
     sc = [s for s in SCOPES if s in scopes]
@@ -879,6 +881,7 @@ def token_add(user: str, name: str, scopes: list, t: float | None = None) -> tup
         raise Denied(400, "作用域要从 " + "、".join(SCOPES) + " 里选")
     name = (name or "").strip()[:40] or "令牌"
     raw = "lm_" + secrets.token_urlsafe(32)
+    perm_admin = "admin" in sc and never_expire
     with _edit() as d:
         k = _key(d["users"], user)
         if not k:
@@ -887,10 +890,16 @@ def token_add(user: str, name: str, scopes: list, t: float | None = None) -> tup
         bad = [s for s in sc if s not in ROLE_SCOPES.get(role, ())]
         if bad:
             raise Denied(403, f"{ROLES.get(role, role)}不能建「{'、'.join(bad)}」令牌")
+        if perm_admin and (role != "admin" or not lan):
+            raise Denied(403, "长期有效的管理员令牌只允许在内网入口签发")
         _prune(d, t)
-        rec = {"user": k, "name": name, "scopes": sc, "t": round(t), "seen": None, "until": round(t + ADMIN_TOKEN_S) if "admin" in sc else None}
+        until = None if ("admin" not in sc or perm_admin) else round(t + ADMIN_TOKEN_S)
+        rec = {"user": k, "name": name, "scopes": sc, "t": round(t), "seen": None, "until": until}
         d["tokens"][_h(raw)] = rec
-    _log(f"账号 {k} 建了令牌「{name}」（{'、'.join(sc)}）")
+    if perm_admin:
+        _log(f"账号 {k} 在内网建了长期有效管理员令牌「{name}」（{'、'.join(sc)}，无限期）")
+    else:
+        _log(f"账号 {k} 建了令牌「{name}」（{'、'.join(sc)}）")
     return raw, _tok_view(_h(raw), rec)
 
 

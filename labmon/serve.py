@@ -20,7 +20,7 @@
     GET  /healthz           探活（不要登录，#165）：只回 {ok, primary, last_collect, maint_until}，给 TX 的看门狗
     POST /api/login {"name", "password"}、/api/setup {"name", "code", "password"}（用设置码设口令）、/api/logout：成功种、清会话 Cookie
     GET  /api/me            我是谁：名字、角色、作用域、入口、能不能做平台操作（ops）与写操作（write）；浏览器会话另有自己的会话与令牌
-    POST /api/password {"old", "new"}、/api/tokens/add {"name", "scopes"}（回原文，只这一次）、/api/revoke {"id"}（自己的会话或令牌）：只认浏览器会话
+    POST /api/password {"old", "new"}、/api/tokens/add {"name", "scopes", "never_expire"?}（回原文，只这一次）、/api/revoke {"id"}（自己的会话或令牌）：只认浏览器会话
     GET  /api/users、POST /api/users/add {"name", "person", "admin", "ssh_setup"?}（person 是已登记的组内人员；回设置码）、role {"name", "admin"}、
                             ssh-setup {"name", "enabled"}、public-ops {"name", "enabled"}、
                             reset {"name"}（回设置码；这人的会话与令牌一并失效，#18）、revoke {"name", "id"?}、remove {"name"}：管理员，只在内网入口（#17）
@@ -3503,7 +3503,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, U.set_avatar(who.name, raw))
 
     def _api_tokens_add(self, act: str, body: dict, who: U.Ident) -> None:
-        raw, tok = U.token_add(who.name, _str_field(body, "name"), cast(list, body.get("scopes")) if isinstance(body.get("scopes"), list) else [])
+        never_expire = body.get("never_expire", False)
+        if not isinstance(never_expire, bool):
+            return self._json(400, {"error": "never_expire 必须为布尔值"})
+        raw, tok = U.token_add(
+            who.name,
+            _str_field(body, "name"),
+            cast(list, body.get("scopes")) if isinstance(body.get("scopes"), list) else [],
+            never_expire=never_expire,
+            lan=(self.entry == "lan"),
+        )
         return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
 
     def _api_revoke(self, act: str, body: dict, who: U.Ident) -> None:

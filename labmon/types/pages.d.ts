@@ -54,6 +54,7 @@ declare global {
   function reportsSummary(): {pending: number; total: number};
   function isLogReportView(r: any): boolean;
   function logPending(f: any): boolean;
+  function tokAdminOptSync(scope: string): void;
   function icon(name: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;

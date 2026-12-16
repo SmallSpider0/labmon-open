@@ -389,6 +389,32 @@ export interface JobSnap {
   eta_hi?: number | null;
 }
 
+export type TokenScope = "read" | "project" | "deploy" | "backup" | "reports" | "admin";
+
+export interface TokenView {
+  id: string;
+  name: string;
+  scopes: readonly TokenScope[];
+  t: number;
+  seen: number | null;
+  until: number | null;
+  client_commit?: string | null;
+  client_seen?: number | null;
+  client_status?: string | null;
+}
+
+export interface TokenAddRequest {
+  name?: string;
+  scopes: readonly TokenScope[];
+  never_expire?: boolean;
+}
+
+export interface TokenAddResp extends TokenView {
+  token: string;
+  commit: string | null;
+  msg: string;
+}
+
 export interface MeResp {
   name: string;
   role: "admin" | "user";
@@ -396,7 +422,7 @@ export interface MeResp {
   via: "session" | "token";
   entry: "lan" | "public";
   entry_name: string;
-  scopes: readonly ("read" | "project" | "deploy" | "backup" | "reports" | "admin")[];
+  scopes: readonly TokenScope[];
   admin: boolean;
   ops: boolean;
   write: boolean;
@@ -410,6 +436,9 @@ export interface MeResp {
   fleet_person: string | null;
   commit: string | null;
   started: number | null;
+  tokens?: readonly TokenView[];
+  token_scopes?: readonly TokenScope[];
+  scope_info?: Readonly<Record<string, readonly [string, string]>>;
 }
 
 // 提交和轮询共享轮次。实例更换、过期及备用节点响应没有完整轮次。

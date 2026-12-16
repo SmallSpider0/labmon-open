@@ -80,11 +80,11 @@ ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推
 | `deploy` 部署 | 部署脚本：读数据、立即采集（`POST /collect`），管理员的另能部署与拉起 worker（[部署接口](#部署接口)）、核对通过后把问题报告推进为已部署（[问题报告](#问题报告)）；含 `read` |
 | `reports` 问题报告 | 总控等待与分诊：读问题报告编号、报告人、提交时间与处置状态，写入分诊回执（`POST /api/report/triage`），按已关闭的公开单号把回执推进为已修复（`POST /api/report/fixed`）（[问题报告](#问题报告)）；不含 `read` 与任何高危运维权限 |
 | `backup` 备份 | 备份脚本：读数据，管理员的另能取冷备（`GET /api/admin/backup`，[deploy.md「冷备与恢复」](deploy.md#冷备与恢复)）；含 `read` |
-| `admin` 管理员 | 全部，含账号与平台操作；**1 小时过期** |
+| `admin` 管理员 | 全部，含账号与平台操作；**默认 1 小时过期**（仅管理员在内网入口显式请求 `never_expire: true` / `labmon login --admin --never-expire` 时可签发长期有效令牌，公网入口一律 403 拒绝） |
 
 - **实际权限 = 令牌的作用域 ∩ 角色能做的**：管理员全部，普通用户可建 `read`、`project` 令牌。角色变更后下一次请求重新计算交集，项目操作仍要核对对象。
 - 浏览器会话另有一个 `account`：改自己的口令、建与吊销自己的令牌。令牌没有它：令牌不能再造令牌、不能改口令。
-- 令牌不过期（`admin` 的除外），在「我的账号」或侧栏底部「人员与账号（`#/people`）」里吊销。
+- 令牌不过期（`admin` 默认 1 小时过期，内网显式签发长期有效时 `until: null`），均可在「我的账号 → 安全与令牌」或侧栏底部「人员与账号（`#/people`）」里随时一键吊销。
 
 ```bash
 curl -s -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" http://127.0.0.1:8765/overview.json
@@ -235,7 +235,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/account/avatar {"data"}` | 上传或更新本人自定义头像（仅浏览器会话且过 `lease.need`）：`data` 为 Base64（可带 `data:...;base64,` 前缀，服务端忽略客户端 MIME）；纯标准库校验体积 ≤ `128 KiB`、魔数仅放行静态 PNG / JPEG / WebP、解析真实帧头强制 `1 <= w, h <= 512`（严拒 SVG/HTML/GIF/动图/截断图）；原子落盘到状态目录 `avatars/<sha256>.<ext>`（权限 `600`），返回 `{"avatar_v", "ext", "width", "height", "msg"}` |
 | `DELETE /api/account/avatar {}` | 清除本人自定义头像并恢复默认文字缩写（仅浏览器会话且过 `lease.need`）：同步删除磁盘文件并清空 `avatar_v`/`avatar_ext` |
 | `GET /api/avatar/<name>` | 按账号名大小写不敏感读取自定义头像（必须已登录；`/overview.json` 的 `avatars` 显式区分 `users` 与 `people` 映射以消除账号名与人员名同名歧义，对所有已登录用户共享全站已设头像映射）：所有已登录用户均可读取任意已设头像账号的头像，未登录 `401`，不存在或未设头像统一 `404`；成功返回服务端识别真实 `Content-Type` 与 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Cache-Control: private, max-age=86400`、`ETag`（支持 `304`） |
-| `POST /api/tokens/add {"name", "scopes": [...]}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}` |
+| `POST /api/tokens/add {"name", "scopes": [...], "never_expire"?: bool}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}`；`never_expire` 缺省 `false`（非布尔回 `400`），仅管理员且经内网入口（`lan=true`）请求含 `admin` 作用域时允许设为 `true`（返回 `until: null` 并记审计），经公网入口请求 `admin` 的 `never_expire: true` 一律回 `403` |
 | `POST /api/revoke {"id"}` | 吊销自己的一个会话或令牌（`id` 是列表里给的前 12 位） |
 | `GET /api/users` | 各账号：角色、口令设了没有、设置码到何时、锁到何时、最后用、会话与令牌（只有 id 与摘要）、项目、能用的主机、所属共有算力池 `pools`、推送是否已配置、组内人员对应 `fleet_person`（只认账号库的绑定，没关联的为 null）与对应错误 `fleet_person_error`（两个账号绑了同一人、名字不合法），以及名册与已匹配的当前人员 `people`、可开通账号的人员 `person_choices`。清单读取失败时返回 `people_error`，已有明确关联仍可管理 |
 | `POST /api/users/add {"name", "admin", "person"}` | 必须给出已登记、尚未绑定的人员 `person`，成功时返回一次性设置码 `code` 和提示 `msg`。重复绑定返回 409 |
@@ -354,15 +354,16 @@ url = "https://203.0.113.7/labmon/"        # 公网入口：零客户端证书�
 ### 令牌：`labmon login`
 
 ```bash
-labmon login                 # 问名字与口令（不回显），建一个 project 令牌存进 client.toml 旁边的 client.token（600）
-labmon login --admin         # 另建 1 小时的 admin 令牌存进 admin.token（不覆盖 client.token）
+labmon login                         # 问名字与口令（不回显），建一个 project 令牌存进 client.toml 旁边的 client.token（600）
+labmon login --admin                 # 另建 1 小时的 admin 令牌存进 admin.token（不覆盖 client.token）
+labmon login --admin --never-expire  # 仅内网入口可用：签发长期有效（无限期）admin 令牌存进 admin.token（600），可随时在看板吊销
 labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；合并服务端 ephemeral_urls、本地公网入口与 board_urls.public 拼出 Colab LABMON_URL（board_urls.public_exact 为假且本地已有同主机带路径前缀公网入口时不拼残缺地址；连不上静默降级离线可用）
 ```
 
 - 用哪个令牌：环境变量 `LABMON_TOKEN` › 要管理员的命令（与 `labmon project push --admin`）先用 `admin.token` › `client.token`。令牌只放在 `Authorization` 头里。
 - 看板这台机器上不想输口令的：`labmon user token <名字> --scope project --out ~/.config/labmon/client.token`。
 - 没带令牌、令牌不认（看板回 401）：命令行在看板说的原因后面接一句这两条路（交给用户做，路径按 `LABMON_CLIENT` 取；要管理员的命令指到 `labmon login --admin`；设了 `LABMON_TOKEN` 的说换掉或去掉它），退出码 3（`client.login_hint`）。
-- `admin.token` 过期提示：`labmon login --admin` 会在同目录旁记 `admin.token.meta`（权限 600，仅记录到期时刻与 `admin.token` 的修改时间，不存令牌原文）；过期后要管理员的命令直接提示过期时刻与重跑 `labmon login --admin`，不再先发一次请求拿到含糊的 401（设了 `LABMON_TOKEN` 或外部替换了 `admin.token` 时不拦截）。
+- `admin.token` 过期提示：`labmon login --admin` 会在同目录旁记 `admin.token.meta`（权限 600，仅记录到期时刻 `until` 与 `admin.token` 的修改时间，不存令牌原文；内网 `--never-expire` 写入 `until: null` 并覆写旧过期元数据，永不误报过期）；带到期时刻的令牌过期后，要管理员的命令直接提示过期时刻与重跑 `labmon login --admin`，不再先发一次请求拿到含糊的 401（设了 `LABMON_TOKEN` 或外部替换了 `admin.token` 时不拦截）。
 - **`project` 令牌做不了的**（403，打一句“这类事要管理员在内网入口做（看板页面上，或 `labmon login --admin` 后再跑）”）：`borrow`、`host return|restore`、`drain|undrain`、对集群机/公共固定机/他人主机的 `worker start|stop|limit`，以及推改了 `[[hosts]]`、`[[queues]]` 的配置。普通用户对自己名下的个人/外租独立外部主机可直接用常规 `project` 令牌执行 `worker start|stop|limit`。
 
 ### 命令行用的接口

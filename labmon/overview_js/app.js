@@ -374,7 +374,11 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
-  if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
+  if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT" || t.type === "checkbox")) {
+    POP.draft[d.popField] = t.type === "checkbox" ? !!t.checked : t.value;
+    if (d.popField === "toks") tokAdminOptSync(t.value);
+    return;
+  }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池

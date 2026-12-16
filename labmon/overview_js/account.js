@@ -255,9 +255,13 @@ async function accAct(act, d = {}) {
     return accPost("password", {old: v("acpo"), new: v("acpn")}, "pw", "me");
   }
   if (act === "tok" && popIs("acc-tok", ME.name)) {
-    const scope = POP.draft?.toks || document.querySelector('input[name="acs"]:checked')?.value || (ACC.me || ME)?.token_scopes?.[0] || "";
-    return accPost("tokens/add", {name: v("acn").trim(), scopes: [scope]}, "tok", "me",
-      j => { ACC.show = {page: "me", k: "tok", name: j.name, v: j.token, until: j.until}; ACC.msg = null; });
+    const M = ACC.me || ME;
+    const scope = POP.draft?.toks || document.querySelector('input[name="acs"]:checked')?.value || M?.token_scopes?.[0] || "";
+    const neverExpire = scope === "admin" && !!M?.admin && M?.entry === "lan" && !!(POP.draft?.tokne ?? document.getElementById("acne")?.checked);
+    const body = {name: v("acn").trim(), scopes: [scope]};
+    if (neverExpire) body.never_expire = true;
+    return accPost("tokens/add", body, "tok", "me",
+      j => { ACC.show = {page: "me", k: "tok", name: j.name, v: j.token, until: j.until, scopes: j.scopes}; ACC.msg = null; });
   }
   if (act === "onboard" && POP?.k === "acc-onboard") {
     const name = v("acun").trim(), person = POP.id, sshSetup = POP.draft?.ss === "1";
@@ -492,6 +496,16 @@ function setupGuideText(name, base, opts = {}) {
   lines.push(`4. ${ONBOARD.projectRule}不要每个实验单独建项目。`);
   return lines.join("\n");
 }
+function tokAdminOptSync(scope) {
+  const isAdm = scope === "admin";
+  const wrap = document.getElementById("acne-wrap");
+  if (wrap) wrap.hidden = !isAdm;
+  if (!isAdm && POP?.draft) {
+    POP.draft.tokne = false;
+    const ck = document.getElementById("acne");
+    if (ck) ck.checked = false;
+  }
+}
 // 只显示这一次的令牌原文、设置码：复制、知道了；设置码面板附精简「复制接入指引」（#822、#861、#865）
 function accShow(k, where, name) {
   const S = ACC.show;
@@ -506,10 +520,11 @@ function accShow(k, where, name) {
     const guide = setupGuideText(S.name, undefined, {user: u, listing: L, board: L?.board});
     guideBtn = `<button class="btn mini-btn" data-copy="${esc(guide)}">复制接入指引</button>`;
   }
+  const tokExp = S.until ? `；${tsNear(S.until)} 过期` : Array.isArray(S.scopes) && S.scopes.includes("admin") ? "；长期有效（无限期，可随时吊销）" : "";
   return `<div class="secret" role="status"><div class="row wrap"><b>${tok ? `令牌「${esc(S.name)}」` : `${esc(S.name)} 的设置码`}</b><span class="sp"></span>
       <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>
-    <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
+    <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${tokExp}。`
       : `一次性激活码（<b>不是登录口令</b>），24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，提醒先在登录页「用设置码激活」设个人口令（接入指引不含设置码与私钥）。${needSsh ? "<b>记得私下把固定 SSH 私钥文件发给这人。</b>" : ""}`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
@@ -531,10 +546,11 @@ function accClient(x) {
 // 一行会话或令牌（「我的账号」两张卡、「账号」里展开的明细共用）：x 是会话（有 ua）或令牌（有 scopes）
 function accItem(x, info, owner = "") {
   const tok = !!x.scopes;
-  const name = tok ? `<b>${esc(x.name)}</b> ${accScopes(x.scopes, info)}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">这个浏览器</span>` : ""}`;
+  const permAdmin = tok && x.scopes.includes("admin") && x.until == null;
+  const name = tok ? `<b>${esc(x.name)}</b> ${accScopes(x.scopes, info)}${permAdmin ? ` <span class="badge b-warn" ${tip("长期有效的管理员令牌，可随时吊销")}>长期有效</span>` : ""}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">这个浏览器</span>` : ""}`;
   const recent = x.seen ? `最后用 ${tsNear(x.seen)}` : "还没用过";
   const when = [tok ? recent : "", tok ? `${tsNear(x.t)} 创建` : `${esc(x.entry_name || "")} · ${tsNear(x.t)} 登录`,
-    x.until ? `${tsNear(x.until)} ${tok ? "过期" : "到期"}` : tok ? "不过期" : ""].filter(Boolean).join(" · ");
+    x.until ? `${tsNear(x.until)} ${tok ? "过期" : "到期"}` : tok ? (permAdmin ? "长期有效（无限期）" : "不过期") : ""].filter(Boolean).join(" · ");
   const attr = `data-id="${esc(x.id)}"${owner ? ` data-n="${esc(owner)}"` : ""}`;
   const btn = x.this && !owner ? "" : popConfirm(
     `<button class="btn mini-btn" data-acc="${owner ? "urv1" : "rv"}" ${attr}>吊销${tok ? "令牌" : "会话"}</button>`,
@@ -1990,9 +2006,15 @@ function mePage(tab, r = null) {
     const draft = popIs("acc-tok", M.name) ? POP.draft : {};
     const sel = draft.toks || (M.token_scopes || [])[0];
     const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
+    const hasAdmScope = !!(M.admin && (M.token_scopes || []).includes("admin"));
+    const admOpt = hasAdmScope ? `<div class="field" id="acne-wrap"${sel === "admin" ? "" : " hidden"}>${
+      M.entry === "lan"
+        ? `<label class="pop-ck"><input type="checkbox" id="acne" data-pop-field="tokne"${draft.tokne ? " checked" : ""}><span>长期有效（无限期，仅限个人可信本机，可随时吊销）</span></label>`
+        : `<label class="pop-ck"><input type="checkbox" id="acne" disabled><span>长期有效（仅内网可签发长期管理员令牌）</span></label>`
+    }</div>` : "";
     const tokPop = accountFormPop("tok", M.name, "创建令牌", `
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
-      <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`);
+      <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>${admOpt}`);
     const tokBody = `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
       ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
       ${accShow("tok")}${accLine("tok")}`;

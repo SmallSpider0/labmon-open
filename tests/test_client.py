@@ -334,6 +334,64 @@ class CallTest(_Base):
             self.assertEqual(client.call("POST", "/api/borrow", {}, admin=True), {"rc": 0})
         self.assertEqual(len(hits), 1)
 
+    def test_admin_login_never_expire_meta_and_cli_guard(self):
+        """#1197：labmon login --admin --never-expire 覆写旧过期 meta 为 until=None，永不误报过期；不带 --admin 时清晰拒绝。"""
+        from labmon import __main__ as main_mod
+        os.environ.pop("LABMON_TOKEN", None)
+        t0 = 1795000000
+        # 预置旧的已过期 admin.token + admin.token.meta，确保会被覆盖清除过期拦截
+        old_adm = client.token_file(True)
+        old_adm.write_text("old-expired-tok\n")
+        client._save_admin_meta(old_adm, t0 - 60)
+        self.assertIsNotNone(client.admin_expired_hint(now=t0))
+        self.assertFalse(client.has_valid_admin_token(now=t0))
+
+        secret_tok = "adm-perm-secret-value"
+        url, hits = self.fake([
+            (200, {"ok": 1}),
+            (200, {"token": secret_tok, "name": "命令行（管理员）", "scopes": ["admin"], "until": None}),
+            (200, {"ok": 1}),
+        ])
+        self.servers(url)
+        out = io.StringIO()
+        with mock.patch("getpass.getpass", return_value="pw"), contextlib.redirect_stdout(out):
+            self.assertEqual(client.login(name="boss", admin=True, never_expire=True), 0)
+        add_req = [h for h in hits if h[1] == "/api/tokens/add"][0]
+        add_body = json.loads(add_req[3].decode())
+        self.assertEqual(add_body.get("scopes"), ["admin"])
+        self.assertIs(add_body.get("never_expire"), True)
+        self.assertIn("长期有效（无限期）admin 令牌", out.getvalue())
+        self.assertIn("权限 600", out.getvalue())
+        self.assertIn("吊销", out.getvalue())
+        self.assertNotIn(secret_tok, out.getvalue())
+        meta_path = client.admin_meta_file()
+        self.assertTrue(meta_path.is_file())
+        if sys.platform != "win32":
+            self.assertEqual(old_adm.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
+        raw_meta = meta_path.read_text()
+        self.assertNotIn(secret_tok, raw_meta)
+        self.assertIsNone(json.loads(raw_meta)["until"])
+
+        far_future = t0 + 10 * 365 * 86400
+        self.assertIsNone(client.admin_expired_hint(now=far_future))
+        self.assertTrue(client.has_valid_admin_token(now=far_future))
+        url2, hits2 = self.fake([(200, {"rc": 0})])
+        self.servers(url2)
+        self.assertEqual(client.call("POST", "/api/borrow", {}, admin=True), {"rc": 0})
+        self.assertEqual(len(hits2), 1)
+
+        # 不带 --admin 传 --never-expire 清晰报错拒绝
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(client.login(name="boss", admin=False, never_expire=True), 2)
+        self.assertIn("--admin", err.getvalue())
+        cli_err = io.StringIO()
+        with contextlib.redirect_stderr(cli_err), self.assertRaises(SystemExit) as se:
+            main_mod.main(["login", "--never-expire"])
+        self.assertEqual(se.exception.code, 2)
+        self.assertIn("--admin", cli_err.getvalue())
+
     def test_env_proxy_ignored(self):
         # 环境里配了代理（Claude 应用里 HTTPS_PROXY 指向 Clash，NO_PROXY 没有看板的地址，#195）：连看板一律直连，代理一个请求也收不到。
         # 命令行（call、login）、部署脚本的远端模式、冷备的 pull 都经 client.opener
