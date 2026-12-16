@@ -2906,6 +2906,14 @@ module.exports = function register(ctx) {
     ok(fakeInp.value === "typed.by.user@example.test" && run(CRace, 'POP.draft.ge') === "typed.by.user@example.test",
        "用户已手改邮箱时不得被异步回包覆盖");
 
+    // 8b. 窄屏布局防回归：邀请行与抽屉成员行改用 CSS Grid（零像素 flex-basis），杜绝纵向堆叠时撑出 180-220px 空白
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    ok(!/\.colab-inv-main\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss) && !/\.colab-mem-info\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
+       ".colab-inv-main 与 .colab-mem-info 不得使用像素 flex-basis，避免窄屏纵向布局撑出多余高度");
+    has(ovCss, ".colab-inv-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;");
+    has(ovCss, ".colab-mem-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;");
+    has(ovCss, "@media (max-width: 640px) {\n  .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr);");
+
     run(C, 'colabClearSensitive();');
     ok(run(C, 'COLAB_LIVE.invitations === null && Object.keys(COLAB_LIVE.myDriveByPool).length === 0 && CED === null'),
        "colabClearSensitive 必须彻底清空邀请、my_drive 与编辑抽屉缓存");
