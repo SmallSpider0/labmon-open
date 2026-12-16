@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
 import time
 import types
@@ -20,8 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from labmon.state import write_atomic  # noqa: E402
-from tests.fixtures import Hosts, fake_status, isolated, touch_changed, usage_row  # noqa: E402
+from tests.fixtures import Hosts, fake_status, isolated, touch_changed  # noqa: E402
 from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from tests.worker.helpers import gpu_info, running_entry  # noqa: E402
 

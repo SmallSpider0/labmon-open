@@ -1,0 +1,1843 @@
+"""项目与看板只读投影、权限裁剪、等待快照与历史趋势。"""
+from __future__ import annotations
+
+import copy
+import math
+import re
+import sqlite3
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+from .. import fleetgrab as FG
+from .. import projects as PJ
+from .. import store as DB
+from .. import util
+from ..state import file_sig, read_rows_since, state_dir
+from ..worker import pure as WP
+
+from .attempts import _is_cpu_only_hints, active_pool_hosts_map
+from .billing import _merge_spans, _overlap_s
+from .model import (
+    ColabPoolError, USER_ID_RE, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
+    _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
+    is_pool_owned_session, normalize_colab_targets, target_allowed,
+)
+from .pools import (
+    _POOL_SELECT, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
+    user_pool_ids,
+)
+from .queue import _check_queue_cycle, _load_queue_rows_in_conn
+
+if TYPE_CHECKING:
+    from ..config import Actor
+
+
+def _match_group(name: str, groups: list[dict[str, Any]], auto_groups: bool) -> str | None:
+    """复用 collect._group_of 唯一分组实现（P2-09：确保自动分组如 x1_hi -> x1_ 完全一致）。"""
+    from .. import collect as CL
+    return CL._group_of(name, groups, auto_groups)
+
+
+def _build_pool_host_entry(pool_id: str, label: str, t: float) -> dict[str, Any]:
+    """构造虚拟 Colab 池主机快照条目（明确带 colab_pool + ephemeral + pool 标记，与 caps.py 等价，P2-03）。"""
+    return {
+        "id": pool_id,
+        "label": label or pool_id,
+        "pool": True,
+        "ephemeral": True,
+        "colab_pool": pool_id,
+        "type": "colab_pool",
+        "ok": True,
+        "error": None,
+        "stale": False,
+        "last_ok": t,
+        "returned": None,
+        "gpus": [],
+        "mounts": [],
+        "checks": [],
+    }
+
+
+def strip_materialized_lanes(
+    snap: dict[str, Any],
+    mat_targets: set[Any],
+    *,
+    eph_recs: Sequence[Mapping[str, Any]] = (),
+    running_keys: set[str] | None = None,
+) -> None:
+    """按 (host_id, instance_id, job_name, attempt_id[, start_ts, end_ts]) 精确去除已物化到临时机的重复单任务（P1-6/R2 P2-3）：
+    - 严禁仅凭 host_id + job_name 去重：若租约带有 instance_id，必须与目标临时实例的 instance_id 一致才去重；
+    - 历史终态尝试优先按非空 attempt_id 精确匹配；若上报任务缺 attempt_id，则须同实例、已处终态且执行时间落在历史尝试时间窗内，绝不误删同实例更晚启动或仍在运行的同名普通任务；
+    - 仅当非池车道内全部任务均被去重时才隐藏该车道，绝不误删同机其他任务或新复用实例。"""
+    if not mat_targets:
+        return
+    inst_by_host: dict[str, str] = {}
+    for r in eph_recs:
+        if isinstance(r, Mapping) and r.get("host_id") and r.get("instance_id"):
+            inst_by_host[str(r["host_id"])] = str(r["instance_id"])
+    for h in snap.get("hosts") or ():
+        if isinstance(h, Mapping) and h.get("id") and h.get("instance_id"):
+            inst_by_host.setdefault(str(h["id"]), str(h["instance_id"]))
+
+    lane_by_id = {
+        str(ln["id"]): ln for ln in (snap.get("lanes") or ())
+        if isinstance(ln, Mapping) and ln.get("id") and ln.get("type") != "colab_pool"
+    }
+
+    def _is_mat_job(j: Mapping[str, Any]) -> bool:
+        lid = str(j.get("lane") or "")
+        ln = lane_by_id.get(lid)
+        if ln is None:
+            return False
+        jh = str(j.get("host") or ln.get("host") or "")
+        jid = str(j.get("id") or "")
+        jaid = str(j.get("attempt_id")) if j.get("attempt_id") else None
+        jinst = str(j.get("instance_id") or ln.get("instance_id") or inst_by_host.get(jh) or "")
+        for target in mat_targets:
+            if len(target) == 6:
+                mh, minst, mj, maid, m_start, m_end = target
+                is_hist = True
+            else:
+                mh, minst, mj, maid = target
+                m_start = m_end = None
+                is_hist = False
+            if mh != jh or mj != jid:
+                continue
+            if maid is not None and jaid is not None and maid != jaid:
+                continue
+            if minst is not None and jinst and minst != jinst:
+                continue
+            # 必须具备明确的 instance_id 或 attempt_id 正向匹配证据，严禁降级为仅凭 (host_id, job_name) 去重
+            att_ok = bool(maid is not None and jaid is not None and maid == jaid)
+            if att_ok:
+                return True
+            inst_ok = bool(minst is not None and jinst and minst == jinst)
+            if not is_hist:
+                if inst_ok and jaid is None:
+                    return True
+                if inst_ok and maid is None:
+                    return True
+                continue
+            # 历史终态尝试且上报 job 缺 attempt_id：须同实例、job 已终态且时间窗命中，绝不去重 running 或更晚启动的同名普通任务
+            if jaid is not None or not inst_ok or m_end is None:
+                continue
+            jst = str(j.get("status") or "")
+            if jst in ("running", "queued", "stopping", ""):
+                continue
+            j_s0 = j.get("start_ts")
+            if not isinstance(j_s0, (int, float)) or isinstance(j_s0, bool):
+                continue
+            tol_s = 60.0
+            if m_start is not None and float(j_s0) < float(m_start) - tol_s:
+                continue
+            if float(j_s0) > float(m_end):
+                continue
+            j_s1 = j.get("end_ts")
+            if isinstance(j_s1, (int, float)) and not isinstance(j_s1, bool) and float(j_s1) > float(m_end) + tol_s:
+                continue
+            return True
+        return False
+
+    lane_total: dict[str, int] = {}
+    lane_dropped: dict[str, int] = {}
+    kept_jobs: list[Mapping[str, Any]] = []
+    dropped_keys: set[str] = set()
+    for j in snap.get("jobs") or ():
+        lid = str(j.get("lane") or "") if isinstance(j, Mapping) else ""
+        if lid in lane_by_id:
+            lane_total[lid] = lane_total.get(lid, 0) + 1
+            if _is_mat_job(j):
+                lane_dropped[lid] = lane_dropped.get(lid, 0) + 1
+                dropped_keys.add(f"{lid}/{j.get('id')}")
+                continue
+        kept_jobs.append(j)
+    drop_lids = {
+        lid for lid, tot in lane_total.items()
+        if tot > 0 and lane_dropped.get(lid, 0) == tot
+    }
+    if dropped_keys or drop_lids:
+        snap["jobs"] = kept_jobs
+        kept_lanes = [ln for ln in (snap.get("lanes") or ()) if str(ln.get("id") or "") not in drop_lids]
+        snap["lanes"] = kept_lanes
+        # 混合车道仅裁剪掉部分物化任务时，复用 collect.summarize_lane_jobs 唯一实现同步重算保留车道的聚合计数
+        partial_lids = {lid for lid, cnt in lane_dropped.items() if cnt > 0 and lid not in drop_lids}
+        if partial_lids:
+            from .. import collect as CL
+            jobs_by_lane: dict[str, list[Mapping[str, Any]]] = {}
+            for j in kept_jobs:
+                jlid = str(j.get("lane") or "") if isinstance(j, Mapping) else ""
+                if jlid in partial_lids:
+                    jobs_by_lane.setdefault(jlid, []).append(j)
+            for ln in kept_lanes:
+                if isinstance(ln, dict) and str(ln.get("id") or "") in partial_lids:
+                    CL.summarize_lane_jobs(ln, jobs_by_lane.get(str(ln["id"]), ()))
+        if running_keys is not None:
+            running_keys.difference_update(
+                {k for k in running_keys if k in dropped_keys or k.split("/", 1)[0] in drop_lids}
+            )
+
+
+def _project_consumers_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    t: float,
+    eph_recs: Sequence[Mapping[str, Any]],
+    allowed: set[str],
+) -> tuple[dict[str, list[str]], set[Any], dict[str, Mapping[str, Any]]]:
+    """按实例和尝试身份关联物化任务，排除已换实例的旧租约。"""
+    active_leases = conn.execute(
+        "SELECT l.pool_id, l.host_id, l.job_id, l.attempt_id, l.instance_id, a.job_name "
+        "FROM colab_leases l LEFT JOIN colab_attempts a ON l.attempt_id = a.attempt_id "
+        "WHERE l.project = ? AND (l.state = 'releasing' OR (l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)))",
+        (pid, t),
+    ).fetchall()
+    # 活跃消费者严格仅取 active/releasing 租约；物化去重目标独立查询 colab_attempts（含租约已释放的终态尝试及时间窗）
+    attempt_rows = conn.execute(
+        "SELECT pool_id, host_id, instance_id, job_name, attempt_id, status, start_ts, end_ts "
+        "FROM colab_attempts "
+        "WHERE project = ? AND host_id IS NOT NULL AND host_id != '' AND job_name != ''",
+        (pid,),
+    ).fetchall()
+
+    eph_by_hid = {str(r.get("host_id")): r for r in eph_recs if isinstance(r, Mapping) and r.get("host_id")}
+    consumers_by_pool: dict[str, list[str]] = {}
+    materialized_targets: set[Any] = set()
+    active_lease_att_by_triple: dict[tuple[str, str | None, str], str | None] = {}
+
+    for lpid, lhid, ljid, laid, linst, ajname in active_leases:
+        lp = str(lpid)
+        lh = str(lhid)
+        if lp not in allowed:
+            continue
+        linst_s = str(linst) if linst else None
+        er_cur = eph_by_hid.get(lh)
+        cur_iid = str(er_cur.get("instance_id") or "") if er_cur is not None else ""
+        # 若同名 host_id 已被新 instance_id 复用，旧租约不得认领新实例为消费者或去重目标
+        if linst_s and cur_iid and linst_s != cur_iid:
+            continue
+        consumers_by_pool.setdefault(lp, [])
+        if lh not in consumers_by_pool[lp]:
+            consumers_by_pool[lp].append(lh)
+        # 仅当租约绑定了具体任务与尝试（非空转租约），才将其登记为精准物化去重目标
+        if ljid is not None and ajname:
+            att_s = str(laid) if laid else None
+            materialized_targets.add((lh, linst_s, str(ajname), att_s))
+            active_lease_att_by_triple[(lh, linst_s, str(ajname))] = att_s
+
+    for apid, ahid, ainst, ajname, aaid, astatus, astart, aend in attempt_rows:
+        ap = str(apid)
+        ah = str(ahid)
+        if ap not in allowed:
+            continue
+        ainst_s = str(ainst) if ainst else None
+        er_cur = eph_by_hid.get(ah)
+        cur_iid = str(er_cur.get("instance_id") or "") if er_cur is not None else ""
+        # 若同名 host_id 已被新 instance_id 复用，历史尝试不得认领新实例为去重目标（P1-6/R2 P2-3）
+        if ainst_s and cur_iid and ainst_s != cur_iid:
+            continue
+        att_s = str(aaid) if aaid else None
+        if str(astatus or "") in ("running", "stopping"):
+            materialized_targets.add((ah, ainst_s, str(ajname), att_s))
+            active_lease_att_by_triple.setdefault((ah, ainst_s, str(ajname)), att_s)
+        else:
+            st_f = float(astart) if isinstance(astart, (int, float)) else None
+            en_f = float(aend) if isinstance(aend, (int, float)) else None
+            materialized_targets.add((ah, ainst_s, str(ajname), att_s, st_f, en_f))
+
+    for r in eph_recs:
+        rp = r.get("colab_pool")
+        rh = str(r.get("host_id") or "")
+        if isinstance(rp, str) and rp and rh and is_colab_pool_id(rp):
+            canon_rp = canonical_pool_id(rp)
+            if canon_rp in allowed:
+                if r.get("state") == "online":
+                    consumers_by_pool.setdefault(canon_rp, [])
+                    if rh not in consumers_by_pool[canon_rp]:
+                        consumers_by_pool[canon_rp].append(rh)
+                # 仅针对活跃租约/活跃尝试补齐实例物化标记，严禁残留 materialized_job 为非活跃历史尝试生成 attempt_id=None 通配目标
+                mj = r.get("materialized_job")
+                r_inst = str(r.get("instance_id")) if r.get("instance_id") else None
+                if isinstance(mj, str) and mj:
+                    if (rh, r_inst, mj) in active_lease_att_by_triple:
+                        act_att = active_lease_att_by_triple[(rh, r_inst, mj)]
+                        materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else act_att))
+                    elif (rh, None, mj) in active_lease_att_by_triple:
+                        act_att = active_lease_att_by_triple[(rh, None, mj)]
+                        materialized_targets.add((rh, r_inst, mj, str(r.get("attempt_id")) if r.get("attempt_id") else act_att))
+    return consumers_by_pool, materialized_targets, eph_by_hid
+
+
+def project_lanes_and_jobs(
+    pid: str,
+    *,
+    owner: str | None,
+    groups: list[dict[str, Any]],
+    auto_groups: bool,
+    eph_recs: Sequence[Mapping[str, Any]],
+    t: float,
+    allowed_pools: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[Any]]:
+    """为项目快照构造 Colab 池统一只读投影（#1169）：
+    - 严格权限收口：优先使用调用者实时 `allowed_pools`；未指定时仅投影项目主人当前所属池（无主项目不展开任何私人池，防管理员间串池，P1-03）；
+    - 返回 `(pool_hosts, lanes, jobs, materialized_targets)`：
+      `materialized_targets` 为精确匹配的 `(host_id, instance_id, job_name, attempt_id)` 集合，仅去除同实例物化单任务而不误删同机其他车道、空转租约或复用新实例（P1-6/P2-02）。"""
+    ensure_migrated()
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return [], [], [], set()
+        qrows = conn.execute(
+            "SELECT q.queue_id, q.pool_id, q.jobs_name, q.root, q.par, p.label "
+            "FROM colab_queues q JOIN colab_pools p ON q.pool_id = p.pool_id "
+            "WHERE q.project = ? ORDER BY q.pool_id ASC, q.queue_id ASC",
+            (pid,),
+        ).fetchall()
+        if not qrows:
+            return [], [], [], set()
+
+        if allowed_pools is not None:
+            allowed = set(allowed_pools)
+        elif owner:
+            allowed = user_pool_ids(owner)
+        else:
+            # 无主项目预生成快照不写入任何私人 Colab 池，读取时由当前查看者按自身成员集合实时叠加
+            allowed = set()
+
+        consumers_by_pool, materialized_targets, eph_by_hid = _project_consumers_in_conn(conn, pid, t, eph_recs, allowed)
+
+        pool_hosts_map: dict[str, dict[str, Any]] = {}
+        lanes: list[dict[str, Any]] = []
+        jobs: list[dict[str, Any]] = []
+
+        for qid, pool_id, jname, qroot, par, plabel in qrows:
+            p_str = str(pool_id)
+            if p_str not in allowed:
+                continue
+            if p_str not in pool_hosts_map:
+                pool_hosts_map[p_str] = _build_pool_host_entry(p_str, str(plabel or p_str), t)
+            jrows = _load_queue_rows_in_conn(conn, int(qid))
+            lid = f"{p_str}:{jname}"
+            lane_jobs, counts = _project_lane_jobs(
+                pid, lid, jrows, groups=groups, auto_groups=auto_groups, eph_by_hid=eph_by_hid, t=t,
+            )
+            cyc_err = _check_queue_cycle(pid, int(par), [(r["name"], r["line"], r["status"]) for r in jrows])
+            lanes.append({
+                "id": lid,
+                "label": str(jname),
+                "host": p_str,
+                "type": "colab_pool",
+                "root": str(qroot),
+                "queue": str(jname),
+                "pool": True,
+                "shared": p_str,
+                "managed": True,
+                "alive": counts["running"] > 0,
+                "missing": False,
+                "stale": False,
+                "started": bool(jrows),
+                "paused": None,
+                "waiting": cyc_err if cyc_err else (
+                    "暂无在线 Colab VM，等待分配"
+                    if (counts["unfinished"] > 0 and counts["running"] == 0 and not consumers_by_pool.get(p_str))
+                    else None
+                ),
+                "dep": "cycle" if cyc_err else None,
+                "par": int(par),
+                "running_n": counts["running"],
+                "bad": {},
+                "cycles": [],
+                "holding": False,
+                "has_hold": any(j["hold"] and j["status"] in ("running", "queued") for j in lane_jobs),
+                "prep": False,
+                "overrun": False,
+                "consumers": list(consumers_by_pool.get(p_str) or []),
+                "total": len(lane_jobs),
+                "done": counts["done"],
+                "failed": counts["failed"],
+                "unfinished": counts["unfinished"],
+                "no_gpu": counts["no_gpu"],
+                "eta_ts": None,
+            })
+            jobs.extend(lane_jobs)
+
+        return list(pool_hosts_map.values()), lanes, jobs, materialized_targets
+
+
+def _project_lane_jobs(
+    pid: str,
+    lid: str,
+    jrows: list[dict[str, Any]],
+    *,
+    groups: list[dict[str, Any]],
+    auto_groups: bool,
+    eph_by_hid: dict[str, Mapping[str, Any]],
+    t: float,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    lane_jobs: list[dict[str, Any]] = []
+    counts = {"running": 0, "done": 0, "failed": 0, "unfinished": 0, "no_gpu": 0}
+    for jr in jrows:
+        raw_st = jr["status"]
+        killed_rc = None
+        verify_flag = False
+        stopping_flag = False
+        if raw_st == "killed":
+            st_proj = "failed"
+            killed_rc = jr["rc"] if jr["rc"] is not None else 143
+        elif raw_st == "stopping":
+            st_proj = "running"
+            stopping_flag = True
+        elif raw_st == "verify":
+            st_proj = "queued"
+            verify_flag = True
+        else:
+            st_proj = raw_st
+
+        if st_proj == "running":
+            counts["running"] += 1
+            counts["unfinished"] += 1
+        elif st_proj == "queued":
+            counts["unfinished"] += 1
+        elif st_proj == "done":
+            counts["done"] += 1
+        elif st_proj == "failed":
+            counts["failed"] += 1
+
+        hints = jr.get("hints") or {}
+        is_h = WP.is_hold(jr["name"])
+        ng = jr.get("gpu_n")
+        if st_proj in ("running", "queued") and (is_h or ng == 0):
+            counts["no_gpu"] += 1
+
+        live_j = None
+        if jr["host"] and jr["host"] in eph_by_hid and st_proj == "running":
+            er = eph_by_hid[jr["host"]]
+            er_inst = str(er.get("instance_id") or "")
+            jr_inst = str(jr.get("instance_id") or "")
+            if not (er_inst and jr_inst and er_inst != jr_inst):
+                for ej in er.get("jobs") or []:
+                    if isinstance(ej, Mapping) and ej.get("id") == jr["name"]:
+                        # 若两边都有 attempt_id，须一致才合并实时进度
+                        ej_aid = ej.get("attempt_id")
+                        if ej_aid and jr["attempt_id"] and str(ej_aid) != str(jr["attempt_id"]):
+                            continue
+                        live_j = ej
+                        break
+
+        start_ts = jr["start_ts"]
+        end_ts = jr["end_ts"]
+        est_min = jr["est_min"]
+        actual_min = round((end_ts - start_ts) / 60.0, 2) if (start_ts is not None and end_ts is not None and end_ts >= start_ts) else None
+        elapsed_min = round(max(0.0, t - start_ts) / 60.0, 2) if (st_proj == "running" and start_ts is not None) else None
+        eta_ts = None
+        rem_min = None
+        if st_proj == "running" and start_ts is not None and est_min is not None and est_min > 0:
+            est_end = start_ts + est_min * 60.0
+            eta_ts = est_end if est_end > t else (t + WP.overrun_left(t - start_ts))
+            rem_min = round(max(0.0, eta_ts - t) / 60.0, 2)
+
+        deps_list: list[list[Any]] = []
+        for dp, dn, any_ok in WP.dep_keys(hints, pid):
+            deps_list.append([dp, dn, "any"] if any_ok else [dp, dn])
+
+        j_obj: dict[str, Any] = {
+            "id": jr["name"],
+            "lane": lid,
+            "group": _match_group(jr["name"], groups, auto_groups),
+            "status": st_proj,
+            "stopping": stopping_flag,
+            "host": jr["host"],
+            "hold": is_h,
+            "killed": killed_rc,
+            "suspended": False,
+            "verify": verify_flag,
+            "frozen": False,
+            "submitted_by": jr["submitted_by"],
+            "est_min": est_min,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "actual_min": actual_min,
+            "elapsed_min": elapsed_min,
+            "remaining_min": rem_min,
+            "eta_ts": eta_ts,
+            "progress": list(live_j["progress"]) if (live_j and live_j.get("progress")) else None,
+            "last_line": (live_j.get("last_line") if live_j else None) or jr["last_line"],
+            "log_mtime": (live_j.get("log_mtime") if live_j else None) or jr["log_mtime"],
+            "artifact_dir": (live_j.get("artifact_dir") if live_j else None) or jr["artifact_dir"],
+            "deps": deps_list or None,
+        }
+        if jr["attempt_id"]:
+            j_obj["attempt_id"] = jr["attempt_id"]
+        if ng is not None:
+            j_obj["gpu_n"] = int(ng)
+        lane_jobs.append(j_obj)
+    return lane_jobs, counts
+
+
+def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str, Any]) -> tuple[set[str], set[str]]:
+    # 1. 过滤 hosts（含虚拟池主机及绑定了未授权池的物理临时主机；复用唯一 target_allowed）
+    from .. import caps as CP
+    kept_hosts: list[dict[str, Any]] = []
+    hidden_hids: set[str] = set()
+    for h in snap.get("hosts") or ():
+        if not isinstance(h, Mapping):
+            continue
+        hid = str(h.get("id") or "")
+        cp = h.get("colab_pool")
+        if (
+            not target_allowed(hid, allowed)
+            or (isinstance(cp, str) and cp and not target_allowed(cp, allowed))
+            or (not cp and CP.caps_of_entry(h).tenancy == "colab_pool")
+        ):
+            hidden_hids.add(hid)
+            continue
+        kept_hosts.append(dict(h))
+    out["hosts"] = kept_hosts
+
+    # 2. 过滤 lanes & jobs
+    kept_lanes: list[dict[str, Any]] = []
+    hidden_lids: set[str] = set()
+    for ln in snap.get("lanes") or ():
+        if not isinstance(ln, Mapping):
+            continue
+        lh = str(ln.get("host") or "")
+        sh = ln.get("shared")
+        if lh in hidden_hids or not target_allowed(lh, allowed) or (isinstance(sh, str) and is_colab_pool_entry(sh) and not target_allowed(sh, allowed)):
+            hidden_lids.add(str(ln.get("id") or ""))
+            continue
+        kept_lanes.append(dict(ln))
+    out["lanes"] = kept_lanes
+
+    kept_jobs: list[dict[str, Any]] = []
+    for j in snap.get("jobs") or ():
+        if not isinstance(j, Mapping):
+            continue
+        jl = str(j.get("lane") or "")
+        jh = str(j.get("host") or "")
+        if jl in hidden_lids or jh in hidden_hids or not target_allowed(jh, allowed) or not target_allowed(jl, allowed):
+            continue
+        kept_jobs.append(dict(j))
+    out["jobs"] = kept_jobs
+    return hidden_hids, hidden_lids
+
+
+def _restore_visible_pools(
+    out: dict[str, Any],
+    proj_id: object,
+    allowed: set[str],
+    snap: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
+    kept_hosts, kept_lanes, kept_jobs = out["hosts"], out["lanes"], out["jobs"]
+    # 3. 无主项目或多成员项目：补建预生成快照中缺失的当前查看者有权 Colab 池车道与任务
+    added_pool_data = False
+    loaded_pcfg: dict[str, Any] | None = None
+    if isinstance(proj_id, str) and proj_id and allowed:
+        present_pools = {
+            canonical_pool_id(ln.get("host"))
+            for ln in kept_lanes
+            if ln.get("type") == "colab_pool" and is_colab_pool_id(ln.get("host"))
+        }
+        missing_pools: set[str] = set()
+        with DB.colab_read_conn() as conn:
+            if conn is not None:
+                q_pids = conn.execute(
+                    "SELECT DISTINCT pool_id FROM colab_queues WHERE project = ?",
+                    (proj_id,),
+                ).fetchall()
+                for (qp,) in q_pids:
+                    qs = str(qp)
+                    if qs in allowed and qs not in present_pools:
+                        missing_pools.add(qs)
+        if missing_pools:
+            snap_ts = float(snap.get("generated") or snap.get("ts") or util.now())
+            groups: list[dict[str, Any]] = []
+            auto_groups = False
+            try:
+                loaded_pcfg = PJ.load_cfg(proj_id)
+                groups = list(loaded_pcfg.get("groups") or [])
+                auto_groups = bool(loaded_pcfg.get("auto_groups"))
+            except Exception:  # noqa: BLE001 — 合成快照测试可能未落盘项目配置
+                pass
+            from .. import ephemeral as EP
+            eph_recs = [r for r in EP._load_all_cached() if r.get("project") == proj_id]
+            p_hosts, p_lanes, p_jobs, p_mat = project_lanes_and_jobs(
+                proj_id,
+                owner=None,
+                groups=groups,
+                auto_groups=auto_groups,
+                eph_recs=eph_recs,
+                t=snap_ts,
+                allowed_pools=missing_pools,
+            )
+            if p_mat:
+                strip_materialized_lanes(out, p_mat, eph_recs=eph_recs)
+                kept_lanes = out["lanes"]
+                kept_jobs = out["jobs"]
+            if p_lanes or p_hosts:
+                added_pool_data = True
+                exist_hids = {str(h.get("id") or "") for h in kept_hosts}
+                for ph in p_hosts:
+                    if ph["id"] not in exist_hids:
+                        kept_hosts.append(ph)
+                        exist_hids.add(ph["id"])
+                exist_lids = {str(ln.get("id") or "") for ln in kept_lanes}
+                for pl in p_lanes:
+                    if pl["id"] not in exist_lids:
+                        kept_lanes.append(pl)
+                        exist_lids.add(pl["id"])
+                kept_jobs.extend(p_jobs)
+                out["hosts"] = kept_hosts
+                out["lanes"] = kept_lanes
+                out["jobs"] = kept_jobs
+    return added_pool_data, loaded_pcfg
+
+
+def _filter_budget_for_viewer(
+    viewer: Actor | str,
+    allowed: set[str],
+    snap: dict[str, Any],
+    out: dict[str, Any],
+    added_pool_data: bool,
+    proj_id: object,
+) -> None:
+    # 6. 过滤与脱敏 colab_budget（按查看者执行池主/普通成员共享字段白名单，绝不向非池主泄露 subscription/drive 等个人明细）
+    _SHARED_BUDGET_KEYS = (
+        "user", "pool_id", "balance", "rate", "updated", "sync_stale",
+        "expire_at", "until", "run_end", "queued_n", "queued_cu",
+        "queued_unknown", "short", "low",
+    )
+
+    def _sanitize_budget_pool(entry: Mapping[str, Any]) -> dict[str, Any]:
+        ep = entry.get("pool_id")
+        if not ep and isinstance(entry.get("user"), str) and USER_ID_RE.fullmatch(entry["user"]):
+            ep = colab_pool_id(entry["user"])
+        if ep and is_colab_pool_id(ep) and is_owner(ep, viewer):
+            return dict(entry)
+        return {k: entry[k] for k in _SHARED_BUDGET_KEYS if k in entry}
+
+    def _sanitize_budget(raw_cb: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(raw_cb, Mapping):
+            return None
+        from .. import ephemeral as EP
+        cb_pools = raw_cb.get("pools")
+        if isinstance(cb_pools, list):
+            vis_pools = [
+                _sanitize_budget_pool(p) for p in cb_pools
+                if isinstance(p, Mapping) and target_allowed(p.get("pool_id"), allowed)
+            ]
+            return EP.summarize_colab_budget_pools(vis_pools)
+        if raw_cb.get("pool_id") and not target_allowed(raw_cb.get("pool_id"), allowed):
+            return None
+        return _sanitize_budget_pool(raw_cb)
+
+    cb = snap.get("colab_budget")
+    if isinstance(cb, Mapping):
+        out["colab_budget"] = _sanitize_budget(cb)
+    elif added_pool_data and isinstance(proj_id, str) and proj_id:
+        from .. import ephemeral as EP
+        snap_ts = float(snap.get("generated") or snap.get("ts") or util.now())
+        out["colab_budget"] = _sanitize_budget(EP.colab_budget(proj_id, out, snap_ts))
+
+
+def _filter_pool_alerts_and_events(
+    snap: dict[str, Any],
+    allowed: set[str],
+    hidden_hids: set[str],
+    hidden_lids: set[str],
+    out: dict[str, Any],
+) -> None:
+    # 7. 过滤与未授权池相关的告警与事件（P1-9：普通 wait 与页面均立即收敛）
+    if isinstance(snap.get("alerts"), list):
+        def _alert_allowed(al: object) -> bool:
+            if not isinstance(al, Mapping):
+                return True
+            ah = str(al.get("host") or "")
+            alane = str(al.get("lane") or "")
+            apool = str(al.get("pool_id") or "")
+            if ah and (ah in hidden_hids or not target_allowed(ah, allowed)):
+                return False
+            if alane and (alane in hidden_lids or not target_allowed(alane, allowed)):
+                return False
+            if apool and not target_allowed(apool, allowed):
+                return False
+            akey = str(al.get("key") or "")
+            if akey:
+                for pref in ("colab_budget:", "ephemeral_unmonitored:"):
+                    if akey.startswith(pref):
+                        rest = akey[len(pref):].split(":", 1)[0].strip()
+                        if rest and USER_ID_RE.fullmatch(rest) and colab_pool_id(rest) not in allowed:
+                            return False
+                m_cp = re.search(r"(?:^|:)(colab:[A-Za-z0-9][A-Za-z0-9._-]{0,31})(?:$|:)", akey, re.I)
+                if m_cp and canonical_pool_id(m_cp.group(1)) not in allowed:
+                    return False
+                parts = akey.split(":")
+                if len(parts) >= 2 and parts[1] in hidden_hids:
+                    return False
+                if any(hl and hl in akey for hl in hidden_lids):
+                    return False
+            return True
+
+        out["alerts"] = [al for al in snap["alerts"] if _alert_allowed(al)]
+
+    if isinstance(snap.get("events"), list):
+        out["events"] = [
+            ev for ev in snap["events"]
+            if not isinstance(ev, Mapping) or (str(ev.get("host") or "") not in hidden_hids and target_allowed(ev.get("host"), allowed))
+        ]
+
+
+def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str | None) -> dict[str, Any]:
+    """项目快照读取时统一成员视图过滤与按需重建（P1-03/P1-9）：
+    - 按查看者当前实时成员集合裁剪未授权 colab:<owner> 主机、车道、任务、告警、stale、compute、事件与 colab_budget；
+    - 即使查看者是管理员，也严格隐藏非其成员的私人 Colab 池明细；撤权后已有预生成快照立即收敛；
+    - 无主项目（或多成员项目）预生成快照缺失当前查看者有权池时，从 SQLite 实时叠加其已授权 Colab 池车道与任务。"""
+    if viewer is None or not isinstance(snap, dict):
+        return snap
+    allowed = user_pool_ids(viewer)
+    out = dict(snap)
+
+    hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out)
+    proj_id = snap.get("id") or snap.get("project")
+    added_pool_data, loaded_pcfg = _restore_visible_pools(out, proj_id, allowed, snap)
+    kept_lanes, kept_jobs = out["lanes"], out["jobs"]
+    # 4. 过滤 stale
+    if isinstance(snap.get("stale"), list):
+        out["stale"] = [s for s in snap["stale"] if str(s) not in hidden_hids and target_allowed(s, allowed)]
+
+    # 5. 过滤 compute 中的未授权 colab:<owner>（并补齐重建的池）
+    comp = snap.get("compute")
+    if isinstance(comp, Mapping):
+        c2 = dict(comp)
+        if isinstance(c2.get("configured"), list):
+            c2["configured"] = [x for x in c2["configured"] if target_allowed(x, allowed)]
+        if isinstance(c2.get("effective"), list):
+            c2["effective"] = [x for x in c2["effective"] if target_allowed(x, allowed)]
+        if isinstance(c2.get("stale"), list):
+            c2["stale"] = [x for x in c2["stale"] if str(x) not in hidden_hids and target_allowed(x, allowed)]
+        if isinstance(c2.get("colab_pools"), list):
+            c2["colab_pools"] = [x for x in c2["colab_pools"] if target_allowed(x, allowed)]
+        if isinstance(c2.get("options"), list):
+            c2["options"] = [o for o in c2["options"] if not isinstance(o, Mapping) or target_allowed(o.get("id"), allowed)]
+        if added_pool_data:
+            cur_cp = list(c2.get("colab_pools") or [])
+            for ln in kept_lanes:
+                lh = str(ln.get("host") or "")
+                if ln.get("type") == "colab_pool" and lh and lh not in cur_cp:
+                    cur_cp.append(lh)
+            c2["colab_pools"] = cur_cp
+        out["compute"] = c2
+
+    _filter_budget_for_viewer(viewer, allowed, snap, out, added_pool_data, proj_id)
+
+    _filter_pool_alerts_and_events(snap, allowed, hidden_hids, hidden_lids, out)
+
+    # 8. 若有池被隐藏或补建，重算 summary 及派生项目状态（groups、no_work_since、跑空告警、all_done_ts）
+    if hidden_lids or hidden_hids or added_pool_data:
+        if isinstance(out.get("summary"), Mapping):
+            sm = dict(out["summary"])
+            sm["total"] = len(kept_jobs)
+            sm["running"] = sum(1 for j in kept_jobs if j.get("status") == "running")
+            sm["queued"] = sum(1 for j in kept_jobs if j.get("status") == "queued")
+            sm["done"] = sum(1 for j in kept_jobs if j.get("status") == "done")
+            sm["failed"] = sum(1 for j in kept_jobs if j.get("status") == "failed")
+            out["summary"] = sm
+        if loaded_pcfg is None and isinstance(proj_id, str) and proj_id:
+            try:
+                loaded_pcfg = PJ.load_cfg(proj_id)
+            except Exception:  # noqa: BLE001 — 合成快照测试可能未落盘项目配置
+                loaded_pcfg = None
+        from .. import collect as CL
+        snap_ts = float(out.get("generated") or out.get("ts") or util.now())
+        CL.recompute_view_derived_state(out, loaded_pcfg, snap_ts)
+
+    return out
+
+
+def waits_deps_overlay(
+    proj_filter: set[str] | None,
+    *,
+    t: float,
+    allowed_pools: set[str] | None = None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[dict[str, Any]]]:
+    """为 waits.board_deps_snapshot 提供 Colab 池原生队列的跨机依赖状态与车道拓扑（P1-17）：
+    - 对齐 worker/deps.py 契约：`deps` 存依赖全集（after= + afterany=），`deps_any` 存软依赖子集；
+    - 跨清单重名按确定性规则消歧（活跃优先，同级按 updated_at DESC, queue_id ASC）；
+    - 标明 `from_colab_sqlite=True` 供调用方确保最新 SQLite 终态不被旧项目快照 pending 覆盖。"""
+    ensure_migrated()
+    jobs_out: dict[tuple[str, str], dict[str, Any]] = {}
+    rank_by_key: dict[tuple[str, str], tuple[int, float, int]] = {}
+    lanes_out: list[dict[str, Any]] = []
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return jobs_out, lanes_out
+        if proj_filter is not None:
+            if not proj_filter:
+                return jobs_out, lanes_out
+            qs = ",".join("?" for _ in proj_filter)
+            qrows = conn.execute(
+                f"SELECT queue_id, pool_id, project, jobs_name, par FROM colab_queues "
+                f"WHERE project IN ({qs}) ORDER BY queue_id ASC",
+                sorted(proj_filter),
+            ).fetchall()
+        else:
+            qrows = conn.execute(
+                "SELECT queue_id, pool_id, project, jobs_name, par FROM colab_queues ORDER BY queue_id ASC"
+            ).fetchall()
+
+        for qid, pool_id, project, jname, par in qrows:
+            p_str = str(pool_id)
+            if allowed_pools is not None and p_str not in allowed_pools:
+                continue
+            proj = str(project)
+            jlist = _load_queue_rows_in_conn(conn, int(qid))
+            todo_names: list[str] = []
+            deps_map: dict[str, list[list[str]]] = {}
+            deps_any_map: dict[str, list[list[str]]] = {}
+            for jr in jlist:
+                k = (proj, jr["name"])
+                st = jr["status"]
+                hid = jr["host"] or p_str
+                home = ("colab_pool", p_str)
+                upd_ts = float(jr["updated_at"] or 0.0)
+                if st in ("queued", "running", "stopping", "verify"):
+                    todo_names.append(jr["name"])
+                    # 契约对齐 worker/deps.py：deps 含全部依赖，deps_any 仅含软依赖子集
+                    d_all: list[list[str]] = []
+                    d_any: list[list[str]] = []
+                    for dp, dn, any_ok in WP.dep_keys(jr.get("hints") or {}, proj):
+                        d_all.append([dp, dn])
+                        if any_ok:
+                            d_any.append([dp, dn])
+                    if d_all:
+                        deps_map[jr["name"]] = d_all
+                    if d_any:
+                        deps_any_map[jr["name"]] = d_any
+                    eta_v = None
+                    if st in ("running", "stopping") and jr["start_ts"] is not None and jr["est_min"]:
+                        eta_v = float(jr["start_ts"]) + float(jr["est_min"]) * 60.0
+                    dep: dict[str, Any] = {
+                        "st": "pending", "host": hid, "home": home,
+                        "t1": None, "eta": eta_v, "held": None, "st_t": None,
+                        "from_snap": True, "from_colab_sqlite": True, "updated_at": upd_ts,
+                    }
+                    if jr["attempt_id"]:
+                        dep["attempt_id"] = jr["attempt_id"]
+                    cand_rank = (2 if st in ("running", "stopping") else 1, upd_ts, -int(qid))
+                    if k not in rank_by_key or cand_rank > rank_by_key[k]:
+                        rank_by_key[k] = cand_rank
+                        jobs_out[k] = dep
+                elif st in ("done", "failed", "killed"):
+                    t_end = float(jr["end_ts"]) if jr["end_ts"] is not None else (upd_ts or t)
+                    dep_t: dict[str, Any] = {
+                        "st": "done" if st == "done" else "failed",
+                        "host": hid, "home": home,
+                        "t1": t_end, "eta": None, "held": None, "st_t": None,
+                        "from_snap": True, "from_colab_sqlite": True, "updated_at": upd_ts,
+                    }
+                    if jr["attempt_id"]:
+                        dep_t["attempt_id"] = jr["attempt_id"]
+                    cand_rank = (0, t_end, -int(qid))
+                    if k not in rank_by_key or cand_rank > rank_by_key[k]:
+                        rank_by_key[k] = cand_rank
+                        jobs_out[k] = dep_t
+            if todo_names:
+                lanes_out.append({
+                    "project": proj,
+                    "host": p_str,
+                    "home": ("colab_pool", p_str),
+                    "jobs": todo_names,
+                    "deps": deps_map,
+                    "deps_any": deps_any_map,
+                    "par": int(par),
+                    "held": None,
+                    "queue": str(jname),
+                })
+    return jobs_out, lanes_out
+
+
+def waits_project_snapshot_overlay(
+    pid: str,
+    *,
+    viewer_pools: set[str] | None = None,
+    attempt_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """为 waits.job_state / JobWatch 提供实时 SQLite Colab 池任务、车道与历史尝试终态（P1-04/P1-16）。
+    返回 `(lanes, jobs, attempts_by_id)`，严格按 viewer_pools 过滤。"""
+    ensure_migrated()
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return [], [], {}
+        qrows = conn.execute(
+            "SELECT queue_id, pool_id, jobs_name, root, par FROM colab_queues WHERE project = ? ORDER BY queue_id ASC",
+            (pid,),
+        ).fetchall()
+        lanes: list[dict[str, Any]] = []
+        jobs: list[dict[str, Any]] = []
+        attempts_by_id: dict[str, dict[str, Any]] = {}
+        for qid, pool_id, jname, qroot, par in qrows:
+            p_str = str(pool_id)
+            if viewer_pools is not None and p_str not in viewer_pools:
+                continue
+            lid = f"{p_str}:{jname}"
+            jlist = _load_queue_rows_in_conn(conn, int(qid))
+            cyc = _check_queue_cycle(pid, int(par), [(r["name"], r["line"], r["status"]) for r in jlist])
+            lanes.append({
+                "id": lid, "label": str(jname), "host": p_str, "type": "colab_pool",
+                "root": str(qroot), "queue": str(jname), "par": int(par),
+                "dep": "cycle" if cyc else None, "waiting": cyc, "bad": {},
+            })
+            for jr in jlist:
+                raw_st = jr["status"]
+                if raw_st == "killed":
+                    st_v = "failed"
+                elif raw_st == "stopping":
+                    st_v = "running"
+                elif raw_st == "verify":
+                    st_v = "unknown"
+                else:
+                    st_v = raw_st
+                j_d: dict[str, Any] = {
+                    "id": jr["name"], "lane": lid, "host": jr["host"] or p_str,
+                    "status": st_v, "start_ts": jr["start_ts"], "end_ts": jr["end_ts"],
+                    "rc": jr["rc"],
+                }
+                if jr["attempt_id"]:
+                    j_d["attempt_id"] = jr["attempt_id"]
+                jobs.append(j_d)
+        # 按需查询历史尝试终态（即使任务已重跑 A2，查旧 A1 仍可返回准确终态）
+        if attempt_id:
+            arow = conn.execute(
+                "SELECT attempt_id, pool_id, job_name, host_id, status, rc, start_ts, end_ts, jobs_name "
+                "FROM colab_attempts WHERE project = ? AND attempt_id = ?",
+                (pid, attempt_id),
+            ).fetchone()
+            if arow is not None:
+                ap_str = str(arow[1])
+                if viewer_pools is None or ap_str in viewer_pools:
+                    ast = str(arow[4])
+                    st_map = "failed" if ast == "killed" else ("running" if ast == "stopping" else ast)
+                    attempts_by_id[str(arow[0])] = {
+                        "id": str(arow[2]),
+                        "attempt_id": str(arow[0]),
+                        "lane": f"{ap_str}:{arow[8]}" if arow[8] else ap_str,
+                        "host": str(arow[3] or ap_str),
+                        "status": st_map,
+                        "rc": arow[5],
+                        "start_ts": arow[6],
+                        "end_ts": arow[7],
+                    }
+        return lanes, jobs, attempts_by_id
+
+
+def _pool_waiting_preview(
+    conn: sqlite3.Connection | None,
+    pid: str,
+    label: str,
+    grab: Mapping[str, Any],
+    *,
+    limit: int = 50,
+) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
+    """返回 Colab 池当前排队与抢卡中任务预览及全量按人排队计数（对齐 waitingTable 行结构，零写锁）。"""
+    if conn is None:
+        return [], 0, {}
+    by_user_rows = conn.execute(
+        "SELECT LOWER(COALESCE(submitted_by, '')), COUNT(*) FROM colab_jobs "
+        "WHERE pool_id = ? AND status IN ('queued', 'launching') "
+        "GROUP BY LOWER(COALESCE(submitted_by, ''))",
+        (pid,),
+    ).fetchall()
+    queued_by_user: dict[str, int] = {}
+    total = 0
+    for u_low, cnt in by_user_rows:
+        c_i = int(cnt or 0)
+        total += c_i
+        if u_low:
+            queued_by_user[str(u_low)] = c_i
+    if total <= 0:
+        return [], 0, queued_by_user
+    launching_jids = _launching_job_ids(grab)
+    pending_jids: set[int] = set(launching_jids)
+    for wc in (grab.get("warm_cards") or {}).values():
+        if not isinstance(wc, Mapping):
+            continue
+        if wc.get("state") in ("launching", "start_pending"):
+            pj = wc.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
+                pending_jids.add(int(pj["job_id"]))
+            elif isinstance(wc.get("job_id"), int):
+                pending_jids.add(int(wc["job_id"]))
+    rows = conn.execute(
+        "SELECT j.job_id, j.project, q.jobs_name, j.name, j.submitted_by, j.status, "
+        "j.last_host, j.current_attempt_id, j.gpu_n, j.hints_json, j.created_at, j.updated_at "
+        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
+        "WHERE j.pool_id = ? AND j.status IN ('queued', 'launching') "
+        "ORDER BY CASE WHEN j.status='launching' THEN 0 ELSE 1 END, j.queue_id ASC, j.pos ASC, j.job_id ASC LIMIT ?",
+        (pid, max(1, int(limit))),
+    ).fetchall()
+    grab_by_job: dict[int, Mapping[str, Any]] = {}
+    for t_item in grab.get("tasks") or []:
+        if isinstance(t_item, Mapping) and t_item.get("status") not in FG.TERMINAL_STATUSES:
+            jid = t_item.get("job_id")
+            if isinstance(jid, int):
+                grab_by_job[jid] = t_item
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        jid, proj, qname, jname, sub_by, st, lhost, aid, gpu_n, hints_s, cat, uat = r
+        jid_i = int(jid)
+        hints = _json_loads_dict(hints_s)
+        gt = grab_by_job.get(jid_i)
+        gt_st = str(gt.get("status") or "") if gt is not None else ""
+        is_reserved = jid_i in pending_jids
+        is_launching = str(st) == "launching" or is_reserved or gt_st in ("submitting", "running")
+        accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
+        if is_reserved:
+            why = "任务正在启动预留中，即将上卡"
+        elif is_launching:
+            why = "正在申请新 Colab 实例"
+        elif gt_st == "tripped":
+            why = "自动抢卡已暂停，等待池主核对后恢复"
+        elif gt_st == "paused":
+            why = "自动抢卡已人工暂停"
+        elif gt_st == "waiting":
+            why = "正在自动巡检可用 Colab 实例"
+        else:
+            why = "等待可用 Colab 槽位"
+        items.append({
+            "job_id": jid_i,
+            "project": str(proj),
+            "queue": str(qname),
+            "name": str(jname),
+            "user": str(sub_by or ""),
+            "status": "launching" if is_launching else "queued",
+            "state": "launching" if is_launching else "wait",
+            "locked": is_reserved or str(st) == "launching",
+            "lock_reason": "任务正在启动预留中，暂不可调整或取消" if (is_reserved or str(st) == "launching") else None,
+            "pool_id": pid,
+            "pool_label": label,
+            "pool_rank": 0,
+            "host": str(lhost) if lhost else None,
+            "attempt_id": str(aid) if aid else None,
+            "gpu_n": int(gpu_n) if gpu_n is not None else 1,
+            "accel": accel or None,
+            "high_mem": bool(hints.get("high_mem")),
+            "since": float(cat or uat or 0.0) or None,
+            "why": why,
+        })
+    items.sort(key=lambda x: (0 if x["status"] == "launching" else 1))
+    for idx, it in enumerate(items, 1):
+        it["pool_rank"] = idx
+    return items, total, queued_by_user
+
+
+def _pool_warm_cards_preview(
+    conn: sqlite3.Connection | None,
+    pid: str,
+    grab: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts 补全）。"""
+    raw_cards = [
+        c for c in (grab.get("warm_cards") or {}).values()
+        if isinstance(c, Mapping) and str(c.get("state") or "") not in ("released", "closed", "ended")
+    ]
+    att_by_id: dict[str, dict[str, Any]] = {}
+    reuse_by_inst: dict[str, int] = {}
+    reuse_by_host: dict[str, int] = {}
+    if conn is not None and raw_cards:
+        aids: list[str] = []
+        inst_ids: set[str] = set()
+        host_ids: set[str] = set()
+        for c in raw_cards:
+            pj = _mapping_or_empty(c.get("pending_job"))
+            aid = str(c.get("attempt_id") or pj.get("attempt_id") or "").strip()
+            if aid:
+                aids.append(aid)
+            if c.get("instance_id"):
+                inst_ids.add(str(c["instance_id"]))
+            if c.get("host_id"):
+                host_ids.add(str(c["host_id"]))
+        if aids:
+            qs = ",".join("?" for _ in aids)
+            for r in conn.execute(
+                f"SELECT attempt_id, project, jobs_name, job_name, submitted_by, status, start_ts, meta_json "
+                f"FROM colab_attempts WHERE pool_id = ? AND attempt_id IN ({qs})",
+                [pid, *aids],
+            ).fetchall():
+                am = _json_loads_dict(r[7])
+                att_by_id[str(r[0])] = {
+                    "project": str(r[1]) if r[1] else None,
+                    "jobs_name": str(r[2]) if r[2] else None,
+                    "job_name": str(r[3]) if r[3] else None,
+                    "submitted_by": str(r[4]) if r[4] else None,
+                    "status": str(r[5]) if r[5] else None,
+                    "start_ts": float(r[6]) if r[6] is not None else None,
+                    "kill_stage": str(am.get("kill_stage") or "") or None,
+                }
+        if inst_ids:
+            qs = ",".join("?" for _ in inst_ids)
+            for iid, cnt in conn.execute(
+                f"SELECT instance_id, COUNT(*) FROM colab_attempts WHERE pool_id = ? AND instance_id IN ({qs}) GROUP BY instance_id",
+                [pid, *inst_ids],
+            ).fetchall():
+                if iid:
+                    reuse_by_inst[str(iid)] = int(cnt or 0)
+        if host_ids:
+            qs = ",".join("?" for _ in host_ids)
+            for hid, cnt in conn.execute(
+                f"SELECT host_id, COUNT(*) FROM colab_attempts WHERE pool_id = ? AND host_id IN ({qs}) GROUP BY host_id",
+                [pid, *host_ids],
+            ).fetchall():
+                if hid:
+                    reuse_by_host[str(hid)] = int(cnt or 0)
+    out: list[dict[str, Any]] = []
+    for c in raw_cards:
+        st = str(c.get("state") or "") or "warm_idle"
+        is_idle = st in ("warm_idle", "resetting")
+        pj = _mapping_or_empty(c.get("pending_job"))
+        aid = None if is_idle else (str(c.get("attempt_id") or pj.get("attempt_id") or "").strip() or None)
+        att = att_by_id.get(aid) if aid else None
+        if is_idle:
+            proj = jobs_n = job_n = sub_u = kstage = None
+            att_st = None
+        else:
+            proj = c.get("project") or pj.get("project") or (att["project"] if att else None) or c.get("current_project")
+            jobs_n = c.get("jobs_name") or pj.get("jobs_name") or (att["jobs_name"] if att else None) or c.get("current_jobs")
+            job_n = c.get("job_name") or pj.get("job_name") or (att["job_name"] if att else None) or c.get("current_job")
+            sub_u = c.get("submitted_by") or pj.get("submitted_by") or (att["submitted_by"] if att else None) or c.get("current_user")
+            kstage = c.get("kill_stage") or (att["kill_stage"] if att else None)
+            att_st = att["status"] if att else None
+        hid = str(c["host_id"]) if c.get("host_id") else None
+        iid = str(c["instance_id"]) if c.get("instance_id") else None
+        explicit_rc = int(c.get("reuse_count") or 0)
+        att_rc = reuse_by_inst.get(iid, 0) if iid else (reuse_by_host.get(hid, 0) if hid else 0)
+        rc_val = max(explicit_rc, att_rc)
+        out.append({
+            "host_id": hid,
+            "instance_id": iid,
+            "session_name": c.get("session_name"),
+            "accel": str(c.get("accel") or "CPU"),
+            "high_mem": bool(c.get("high_mem")),
+            "state": st,
+            "reuse_count": rc_val,
+            "project": proj,
+            "jobs_name": jobs_n,
+            "job_name": job_n,
+            "submitted_by": sub_u,
+            "current_project": proj,
+            "current_jobs": jobs_n,
+            "current_job": job_n,
+            "current_user": sub_u,
+            "attempt_id": aid,
+            "attempt_status": att_st,
+            "kill_stage": kstage,
+            "started_at": c.get("assigned_at") or c.get("started_at") or (att["start_ts"] if att else None) or c.get("created_at"),
+            "idle_since": c.get("idle_since"),
+        })
+    return out
+
+
+def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
+    """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    att_tasks = [x for x in raw_tasks if x.get("status") in FG.ATTENTION_STATUSES]
+    paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
+    frozen = bool(grab.get("lease_frozen"))
+    tasks = att_tasks + paused_tasks
+    if not tasks and not frozen:
+        return None
+    tripped = any(x.get("status") == "tripped" for x in att_tasks)
+    reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
+    paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
+    first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
+    if tripped and reconcile:
+        title = "自动抢卡已暂停，且有待核对的实例"
+    elif tripped:
+        title = "自动抢卡已暂停"
+    elif reconcile:
+        title = "有待核对的 Colab 实例"
+    elif frozen:
+        title = "主备切换后已冻结自动申请"
+    else:
+        title = "自动申请已暂停"
+    default_msg = (
+        "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
+        if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
+    )
+    return {
+        "tripped": tripped,
+        "needs_reconcile": reconcile,
+        "frozen": frozen,
+        "paused": bool(paused_tasks),
+        "paused_only": paused_only,
+        "count": max(1, len(tasks)),
+        "title": title,
+        "msg": first_why or default_msg,
+    }
+
+
+def _pool_member_stats(
+    members: Sequence[str],
+    owner: str,
+    cu_summary: Mapping[str, Any] | None,
+    queued_by_user: Mapping[str, int],
+    warm_cards: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """汇总池内每位成员的当前占卡、全量排队数与累计 CU（支持任意人数，不限 2 人）。"""
+    by_user = (cu_summary or {}).get("by_user") or {}
+    run_cnt: dict[str, int] = {}
+    for wc in warm_cards:
+        u = str(wc.get("submitted_by") or wc.get("current_user") or "").lower()
+        if u and wc.get("state") in ("busy", "running", "start_pending", "launching"):
+            run_cnt[u] = run_cnt.get(u, 0) + 1
+    cu_by_low: dict[str, float] = {}
+    for uk, uv in by_user.items():
+        if isinstance(uv, Mapping):
+            cu_by_low[str(uk).lower()] = round(float(uv.get("total") or 0.0), 4)
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for m in members:
+        low = str(m).lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        rows.append({
+            "user": str(m),
+            "role": "owner" if low == owner.lower() else "member",
+            "cu_total": cu_by_low.get(low, 0.0),
+            "running": run_cnt.get(low, 0),
+            "queued": int(queued_by_user.get(low, 0)),
+        })
+    rows.sort(key=lambda x: (0 if x["role"] == "owner" else 1, -x["cu_total"], -x["running"], x["user"].lower()))
+    return rows
+COLAB_SERIES_RANGES: dict[str, tuple[int, int]] = {
+    "24h": (24, 3600),
+    "7d": (28, 6 * 3600),
+    "30d": (30, 86400),
+}
+_COLAB_ACCEL_VRAM_GIB: dict[str, float] = {
+    "H100": 80.0,
+    "A100-80GB": 80.0,
+    "A100": 40.0,
+    "L4": 24.0,
+    "G4": 24.0,
+    "V100": 16.0,
+    "T4": 16.0,
+}
+
+
+def _infer_vram_total_gib(rec: Mapping[str, Any]) -> float | None:
+    """按 usage 记录的显式总量或卡型推算单卡显存容量（GiB），用于显存峰值百分比兜底。"""
+    vtot = rec.get("vram_total")
+    if isinstance(vtot, (int, float)) and not isinstance(vtot, bool) and float(vtot) > 0:
+        return float(vtot)
+    raw_acc = str(rec.get("accel") or "").strip()
+    if raw_acc:
+        up = raw_acc.upper()
+        for k, v in _COLAB_ACCEL_VRAM_GIB.items():
+            if k in up:
+                return v
+    models = rec.get("gpu_models")
+    if isinstance(models, list):
+        for m in models:
+            up = str(m or "").upper()
+            if "A100" in up and "80" in up:
+                return 80.0
+            for k, v in _COLAB_ACCEL_VRAM_GIB.items():
+                if k in up:
+                    return v
+    return None
+
+
+def _subtract_spans(
+    spans: Sequence[tuple[float, float]],
+    exclude: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """将 spans 合并后扣除 exclude 区间，避免受管热卡同时出现于 usage/ephemeral 记录时双算。"""
+    base = _merge_spans(spans)
+    excl = _merge_spans(exclude)
+    if not base or not excl:
+        return base
+    out: list[tuple[float, float]] = []
+    for a, b in base:
+        cur = a
+        for ea, eb in excl:
+            if eb <= cur:
+                continue
+            if ea >= b:
+                break
+            if ea > cur:
+                out.append((cur, ea))
+            cur = max(cur, eb)
+            if cur >= b:
+                break
+        if cur < b:
+            out.append((cur, b))
+    return out
+
+
+def _pool_colab_rec(rec: dict, owner: dict, leases: Mapping[str, dict]) -> bool:
+    from .. import ephemeral as EP
+    return bool(rec.get("colab_pool") or EP._is_colab_rec(rec)) and EP._belongs_to_user(rec, owner, lease_map=leases)
+
+
+_SeriesSpans = dict[str, list[tuple[float, float]]]
+
+
+def _pool_manual_colab_recs(
+    owner: str, start: float, now: float, excluded: _SeriesSpans,
+) -> tuple[dict[str, dict], dict[str, tuple[float, float]]]:
+    """只用同一实例的实际存续窗。其他池和纯 CPU 实例同时约束无身份的历史用量。"""
+    from .. import ephemeral as EP
+    from .. import users as U
+
+    acc = U.account(owner) or {"name": owner}
+    leases = active_pool_hosts_map(t=now)
+    matched = {}
+    spans = {}
+    for rec in EP._load_all_cached():
+        hid = rec["host_id"]
+        lo = rec.get("started_at") or rec.get("first_seen") or start
+        hi = now if rec.get("state") == "online" else rec.get("down_at") or rec.get("last_seen") or lo
+        if hi < start or lo > now:
+            continue
+        if not _pool_colab_rec(rec, acc, leases) or _is_cpu_only_hints(rec):
+            excluded.setdefault(hid, []).append((lo, hi))
+            continue
+        matched[hid] = rec
+        spans[hid] = (max(start, lo), min(now, hi))
+    return matched, spans
+
+
+def _pool_gpu_sources(
+    owner: str, start: float, now: float, managed: list[tuple[Any, ...]], foreign: list[tuple[Any, ...]],
+) -> tuple[_SeriesSpans, _SeriesSpans, dict[str, dict], list[tuple[str, dict]]]:
+    """时长、主机采样、任务用量和实时兜底共用同一归属。优先按执行记录计时，独立租约和手工任务仅补缺口。"""
+    from .. import ephemeral as EP
+    from .. import users as U
+
+    excluded: _SeriesSpans = {}
+    for hid, lo, hi in foreign:
+        excluded.setdefault(hid, []).append((lo, hi))
+    recs, rec_windows = _pool_manual_colab_recs(owner, start, now, excluded)
+    windows: _SeriesSpans = {}
+    by_user: _SeriesSpans = {}
+    attempts: dict[str, tuple[str, float, float]] = {}
+    occupied: _SeriesSpans = {}
+    for lo, hi, user, meta, lease_meta, hints, hid, aid in managed:
+        hi = min(now, hi) if hi is not None else now
+        lo = max(start, lo)
+        if any(_is_cpu_only_hints(_json_loads_dict(x)) for x in (meta, lease_meta, hints)):
+            excluded.setdefault(hid, []).append((lo, hi))
+            continue
+        if aid:
+            attempts[aid] = (hid, lo, hi)
+        if hid:
+            windows.setdefault(hid, []).append((lo, hi))
+        # 没有物理主机的历史尝试按自身身份计时，不能互相抵消。
+        seen = occupied.setdefault(hid, []) if hid else []
+        if hi <= lo:
+            continue
+        spans = by_user.setdefault(user or owner, [])
+        # SQL 各自按开始时间排序。连续复用同一热卡时直接追加，仅重叠或补旧租约才需扣减。
+        if not seen or lo >= seen[-1][1]:
+            spans.append((lo, hi))
+            seen.append((lo, hi))
+        else:
+            spans.extend(_subtract_spans([(lo, hi)], seen))
+            occupied[hid] = _merge_spans([*seen, (lo, hi)])
+
+    manual: _SeriesSpans = {}
+    for hid, rec in recs.items():
+        lo, hi = rec_windows[hid]
+        windows.setdefault(hid, []).append((lo, hi))
+        for job in rec.get("jobs") or []:
+            if job.get("status") != "running" or job.get("attempt_id") or _is_cpu_only_hints(job):
+                continue
+            if job.get("start_ts") is not None:
+                manual.setdefault(hid, []).append((max(lo, job["start_ts"]), hi))
+
+    usage: list[tuple[str, dict]] = []
+    project_owners: dict[str, str | None] = {}
+    for hid, row in DB.query_usage(ephemeral_only=True, since_t=start):
+        t = row["t"] if row.get("t") is not None else row["t1"]
+        if t > now or any(a <= t <= b for a, b in excluded.get(hid, ())):
+            continue
+        # 推模式未报卡号时 ngpu 由空卡号列表推得 0，优先采用实例明确上报的卡型。
+        inferred_zero = row.get("queue") == EP.EPHEMERAL_QUEUE and row.get("accel") and row.get("g") == [] and row.get("ngpu") == 0
+        if _is_cpu_only_hints(dict(row, ngpu=None) if inferred_zero else row):
+            continue
+        aid = DB.row_attempt_id(row)
+        if aid:
+            att = attempts.get(aid)
+            if att and att[0] == hid and att[1] <= t <= att[2]:
+                usage.append((hid, row))
+            continue
+        proj = row.get("p", row.get("project"))
+        lo = max(start, row["s"] if row.get("s") is not None else row["t0"])
+        if hid in rec_windows and rec_windows[hid][0] <= t <= rec_windows[hid][1]:
+            if proj != recs[hid].get("project"):
+                continue
+            lo = max(lo, rec_windows[hid][0])
+        elif any(a <= t <= b for a, b in occupied.get(hid, ())):
+            # 旧用量无执行编号，受管区间已有精确计时，只补利用率。
+            usage.append((hid, row))
+            continue
+        else:
+            # 实例记录先于 30 天用量清理，按项目主人恢复旧的手工任务。
+            if hid in occupied or not proj or not EP._is_colab_rec(dict(row, host_id=hid)):
+                continue
+            if proj not in project_owners:
+                project_owners[proj] = U.owner_of(proj)
+            if (project_owners[proj] or "").lower() != owner.lower():
+                continue
+        manual.setdefault(hid, []).append((lo, t))
+        usage.append((hid, row))
+
+    for hid, spans in manual.items():
+        by_user.setdefault(owner, []).extend(_subtract_spans(spans, [*occupied.get(hid, ()), *excluded.get(hid, ())]))
+    for hid, blocked in excluded.items():
+        if hid in windows:
+            windows[hid] = _subtract_spans(windows[hid], blocked)
+    return by_user, windows, recs, usage
+
+
+def _pool_series_gpu_vram(
+    start: float, now: float, step_s: int, n_slots: int,
+    windows: _SeriesSpans, recs: dict[str, dict], usage: list[tuple[str, dict]],
+) -> tuple[list[float | None], list[float | None]]:
+    """每台主机每时段按指标独立选取曲线、用量或快照，先按主机平均，避免密集上报挤占其他实例的权重。"""
+    samples: dict[tuple[str, int, str], tuple[int, list[float]]] = {}
+
+    def add(hid: str, t: float, metric: str, val: float | None, priority: int) -> None:
+        if val is None or not WP._fin(val) or not start <= t <= now:
+            return
+        idx = int((t - start) // step_s)
+        rank, values = samples.setdefault((hid, idx, metric), (priority, []))
+        if rank == priority:
+            values.append(max(0.0, min(100.0, val)))
+
+    def in_window(hid: str, t: float) -> bool:
+        return any(a <= t <= b for a, b in windows.get(hid, ()))
+
+    sdir = state_dir() / "series"
+    for hid in sorted(windows):
+        for row in read_rows_since(sdir / f"{hid}.jsonl", start, ts_key="t"):
+            t = row.get("t")
+            if t is None or not in_window(hid, t):
+                continue
+            for g in row.get("gpu") or ():
+                if len(g) < 3:
+                    continue
+                add(hid, t, "gpu", g[3] if len(g) > 3 and g[3] is not None else g[2], 1)
+                if g[0] is not None and g[1]:
+                    add(hid, t, "vram", 100 * g[0] / g[1], 1)
+
+    for hid, row in usage:
+        t = row["t"] if row.get("t") is not None else row["t1"]
+        add(hid, t, "gpu", row.get("u") if row.get("u") is not None else row.get("gpu_util"), 2)
+        pct = row.get("vram_pct")
+        if pct is None and row.get("vram_peak") is not None:
+            total = _infer_vram_total_gib(row)
+            if total:
+                pct = 100 * row["vram_peak"] / (total * 1024)
+        add(hid, t, "vram", pct, 2)
+
+    for hid, rec in recs.items():
+        t = rec.get("last_seen")
+        if t is None or not in_window(hid, t):
+            continue
+        for gpu in rec.get("gpus") or ():
+            add(hid, t, "gpu", gpu.get("util"), 3)
+            if gpu.get("mem_total") and gpu.get("mem_used") is not None:
+                add(hid, t, "vram", 100 * gpu["mem_used"] / gpu["mem_total"], 3)
+
+    def means(metric: str) -> list[float | None]:
+        slots: list[list[float]] = [[] for _ in range(n_slots)]
+        for (_, idx, name), (_, values) in samples.items():
+            if metric == name:
+                slots[idx].append(sum(values) / len(values))
+        return [round(sum(v) / len(v), 1) if v else None for v in slots]
+
+    return means("gpu"), means("vram")
+
+
+def _load_series_rows(
+    pid: str,
+    now: float,
+    start_ts: float,
+) -> tuple[list[str], list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    members: list[str] = []
+    led_rows: list[tuple[Any, ...]] = []
+    att_rows: list[tuple[Any, ...]] = []
+    lease_rows: list[tuple[Any, ...]] = []
+    foreign: list[tuple[Any, ...]] = []
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            m_rows = conn.execute(
+                "SELECT user FROM colab_pool_members WHERE pool_id = ? "
+                "ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, LOWER(user) ASC",
+                (pid,),
+            ).fetchall()
+            members = [str(r[0]) for r in m_rows]
+            led_rows = conn.execute(
+                "SELECT t0, t1, user, cu FROM colab_cu_ledger "
+                "WHERE pool_id = ? AND t1 >= ? AND t0 <= ? ORDER BY t0, t1, id",
+                (pid, start_ts, now),
+            ).fetchall()
+            att_rows = conn.execute(
+                "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
+                "(SELECT l.meta_json FROM colab_leases l WHERE l.pool_id = a.pool_id AND l.attempt_id = a.attempt_id "
+                "ORDER BY l.heartbeat_at DESC, l.acquired_at DESC, l.lease_id DESC LIMIT 1), "
+                "j.hints_json, a.host_id, a.attempt_id "
+                "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
+                "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?) "
+                "ORDER BY a.start_ts, a.attempt_id",
+                (pid, now, start_ts),
+            ).fetchall()
+            lease_rows = conn.execute(
+                "SELECT acquired_at, COALESCE(released_at, CASE WHEN state='active' THEN expires_at END), "
+                "holder, meta_json, NULL, NULL, host_id, NULL FROM colab_leases "
+                "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
+                "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?) ORDER BY acquired_at, lease_id",
+                (pid, now, start_ts),
+            ).fetchall()
+            foreign = conn.execute(
+                "SELECT host_id, acquired_at, COALESCE(released_at, ?) FROM colab_leases "
+                "WHERE pool_id != ? AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?) "
+                "UNION ALL SELECT host_id, start_ts, COALESCE(end_ts, ?) FROM colab_attempts "
+                "WHERE pool_id != ? AND start_ts <= ? AND (end_ts IS NULL OR end_ts >= ?)",
+                (now, pid, now, start_ts, now, pid, now, start_ts),
+            ).fetchall()
+    return members, led_rows, att_rows, lease_rows, foreign
+
+
+def colab_pool_series(
+    pool_id: str,
+    *,
+    who: Actor | str | None = None,
+    range_key: str = "24h",
+    t: float | None = None,
+) -> dict[str, Any]:
+    """按需聚合 Colab 池 24h/7d/30d 历史趋势（按人 CU、总 CU、GPU/显存利用率，严格按池成员鉴权）。"""
+    ensure_migrated()
+    if range_key not in COLAB_SERIES_RANGES:
+        raise ColabPoolError(400, "range 参数仅支持 24h、7d 或 30d")
+    pid = need_pool_member(pool_id, who)
+    n_slots, step_s = COLAB_SERIES_RANGES[range_key]
+    now = util.now() if t is None else float(t)
+    tz_off = WP.local_tz_offset(now)
+    end_ts = float(((now + tz_off) // step_s + 1) * step_s - tz_off)
+    start_ts = end_ts - n_slots * step_s
+    ts_list = [start_ts + i * step_s for i in range(n_slots)]
+
+    members, led_rows, att_rows, lease_rows, foreign = _load_series_rows(pid, now, start_ts)
+    owner = colab_pool_owner(pid) or ""
+    if owner and owner.lower() not in {m.lower() for m in members}:
+        members.insert(0, owner)
+    member_low_map = {m.lower(): m for m in members}
+    user_cu: dict[str, list[float]] = {m: [0.0] * n_slots for m in members}
+    user_gh: dict[str, list[float]] = {m: [0.0] * n_slots for m in members}
+    cu_tot = [0.0] * n_slots
+    has_cu_slot = [False] * n_slots
+
+    for r_t0, r_t1, r_u, r_cu in led_rows:
+        t0, t1, cu_v = float(r_t0 or 0.0), float(r_t1 or 0.0), float(r_cu or 0.0)
+        if cu_v <= 0 and t1 <= t0:
+            continue
+        raw_u = str(r_u or owner or "外部")
+        uname = member_low_map.get(raw_u.lower(), raw_u)
+        if uname not in user_cu:
+            user_cu[uname] = [0.0] * n_slots
+            user_gh[uname] = [0.0] * n_slots
+        span = t1 - t0
+        i0 = max(0, int((t0 - start_ts) // step_s))
+        i1 = min(n_slots - 1, int((max(t0, t1) - start_ts) // step_s))
+        for i in range(i0, i1 + 1):
+            b0, b1 = ts_list[i], ts_list[i] + step_s
+            ov = _overlap_s(t0, min(now, t1), b0, b1) if t1 > t0 else (1.0 if b0 <= t0 < b1 else 0.0)
+            if ov <= 0:
+                continue
+            frac = min(1.0, ov / span) if t1 > t0 else 1.0
+            part_cu = cu_v * frac
+            user_cu[uname][i] += part_cu
+            cu_tot[i] += part_cu
+            has_cu_slot[i] = True
+
+    by_user, windows, recs, usage = _pool_gpu_sources(owner, start_ts, now, att_rows + lease_rows, foreign)
+    for user, spans in by_user.items():
+        uname = member_low_map.get(user.lower(), user)
+        user_cu.setdefault(uname, [0.0] * n_slots)
+        hours = user_gh.setdefault(uname, [0.0] * n_slots)
+        for lo, hi in spans:
+            first = int((lo - start_ts) // step_s)
+            last = int((hi - start_ts) // step_s)
+            for i in range(first, last + 1):
+                hours[i] += _overlap_s(lo, hi, ts_list[i], ts_list[i] + step_s) / 3600
+
+    gpu_vals, vram_vals = _pool_series_gpu_vram(start_ts, now, step_s, n_slots, windows, recs, usage)
+    cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
+
+    mem_series: list[dict[str, Any]] = []
+    for uname, arr in user_cu.items():
+        tot_u = round(sum(arr), 3)
+        tot_gh = round(sum(user_gh[uname]), 2)
+        in_pool = uname.lower() in member_low_map
+        if tot_u > 0 or tot_gh > 0 or in_pool:
+            mem_series.append({
+                "key": uname,
+                "label": uname,
+                "in_pool": in_pool,
+                "cu": [round(v, 3) for v in arr],
+                "gpu_h": [round(v, 3) for v in user_gh[uname]],
+                "total_cu": tot_u,
+                "total_gpu_h": tot_gh,
+            })
+    mem_series.sort(key=lambda x: (-x["total_cu"], 0 if x["in_pool"] else 1, x["label"].lower()))
+
+    def _agg(vals: list[float | None]) -> tuple[float | None, float | None, float | None]:
+        valid = [(i, v) for i, v in enumerate(vals) if v is not None]
+        if not valid:
+            return None, None, None
+        avg = round(sum(v for _, v in valid) / len(valid), 2)
+        pk_i, pk_v = max(valid, key=lambda x: x[1])
+        return avg, round(pk_v, 2), ts_list[pk_i]
+
+    cu_avg, cu_pk, cu_pk_ts = _agg(cu_vals)
+    g_avg, g_pk, g_pk_ts = _agg(gpu_vals)
+    v_avg, v_pk, v_pk_ts = _agg(vram_vals)
+    covered = sum(1 for i in range(n_slots) if has_cu_slot[i] or gpu_vals[i] is not None or vram_vals[i] is not None)
+    return {
+        "pool_id": pid,
+        "range": range_key,
+        "bucket_s": step_s,
+        "start": start_ts,
+        "end": min(now, end_ts),
+        "covered_buckets": covered,
+        "ts": ts_list,
+        "members": mem_series,
+        "metrics": {
+            "cu": cu_vals,
+            "gpu": gpu_vals,
+            "vram_pct": vram_vals,
+        },
+        "summary": {
+            "cu": {"total": round(sum(cu_tot), 3), "avg": cu_avg, "peak": cu_pk, "peak_ts": cu_pk_ts},
+            "gpu": {"avg": g_avg, "peak": g_pk, "peak_ts": g_pk_ts},
+            "vram": {"avg_pct": v_avg, "peak_pct": v_pk, "peak_ts": v_pk_ts},
+        },
+    }
+
+
+def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
+    """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
+    from .. import ephemeral as EP
+    from .. import users as U
+    pools = list_pools_for_user(who, include_ledger=True)
+    now = util.now()
+    ep_recs = EP._load_all_cached()
+    lease_map = active_pool_hosts_map(t=now)
+    out: list[dict[str, Any]] = []
+    with DB.colab_read_conn() as conn:
+        for p in pools:
+            pid = p["pool_id"]
+            is_own = is_owner(pid, who)
+            # 读取池主完整 provider_state 仅用于计算脱敏摘要（grab/sync_stale/最近到期时间戳），绝不把私密字段或 lots 泄给非池主
+            raw_ps: dict[str, Any] = dict(p.get("provider_state") or {})
+            if not is_own and conn is not None:
+                prow = _provider_row(conn, pid)
+                if prow:
+                    raw_ps = _json_loads_dict(prow[0])
+            grab = _norm_colab_grab(raw_ps.get("grab"))
+            hsum = p.get("host_summary")
+            if not isinstance(hsum, Mapping):
+                hsum = pool_host_summary(pid, pstate=raw_ps, t=now)
+            waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, limit=50)
+            warm_cards = _pool_warm_cards_preview(conn, pid, grab)
+            grab_att = _grab_attention_view(grab)
+            member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
+            # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
+            live_hids: set[str] = set()
+            live_anon = 0
+            for wc in warm_cards:
+                if wc.get("state") in ("busy", "running", "warm_idle", "start_pending", "launching"):
+                    whid = str(wc.get("host_id") or "").strip()
+                    if whid:
+                        live_hids.add(whid)
+                    else:
+                        live_anon += 1
+            owner_acc = U.account(p["owner"]) or {"name": p["owner"]}
+            warm_hids = {str(wc.get("host_id") or "").strip() for wc in warm_cards if wc.get("host_id")}
+            manual_online: list[dict[str, Any]] = []
+            rec_ended: float | None = None
+            for rec in ep_recs:
+                if not _pool_colab_rec(rec, owner_acc, lease_map):
+                    continue
+                if rec.get("state") == "online":
+                    ehid = str(rec.get("host_id") or "").strip()
+                    if ehid:
+                        live_hids.add(ehid)
+                    else:
+                        live_anon += 1
+                    if ehid and ehid not in warm_hids:
+                        manual_online.append({
+                            "host_id": ehid,
+                            "instance_id": rec.get("instance_id"),
+                            "label": rec.get("label") or ehid,
+                            "accel": rec.get("accel"),
+                            "spec": EP.rec_spec(rec),
+                            "cu_rate": rec.get("cu_rate"),
+                            "started_at": rec.get("started_at") or rec.get("first_seen"),
+                        })
+                else:
+                    end_t = rec.get("down_at") or rec.get("last_seen")
+                    if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
+                        val = float(end_t)
+                        if rec_ended is None or val > rec_ended:
+                            rec_ended = val
+            live_n = len(live_hids) + live_anon
+            ps_for_stale = raw_ps
+            if rec_ended is not None and rec_ended > float(raw_ps.get("last_ended_at") or 0):
+                ps_for_stale = dict(raw_ps, last_ended_at=rec_ended)
+            sync_stale = EP.colab_sync_stale(ps_for_stale, live_n, now)
+            lots, next_lot, pre_open = EP.colab_lot_view(raw_ps, now)
+            raw_expire_at = raw_ps.get("expire_at")
+            eff_expire_at = (
+                next_lot.get("exp_date")
+                if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
+                else (raw_expire_at if pre_open else None)
+            )
+            eff_req_drive = _pool_requires_drive_sync_from_ps(raw_ps)
+            raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
+            item: dict[str, Any] = {
+                "pool_id": pid,
+                "owner": p["owner"],
+                "label": p["label"],
+                "members": p["members"],
+                "members_ver": p.get("members_ver", 1),
+                "shared": p["shared"],
+                "is_owner": is_own,
+                "max_concurrent": p["max_concurrent"],
+                "gpu_order": p["gpu_order"],
+                "high_mem": p["high_mem"],
+                "default_timeout_min": p["default_timeout_min"],
+                "default_max_cu": p["default_max_cu"],
+                "idle_release_s": p["idle_release_s"],
+                "require_drive_sync": raw_req_drive,
+                "effective_require_drive_sync": eff_req_drive,
+                "queues_count": p["queues_count"],
+                "job_counts": p["job_counts"],
+                "active_leases": p["active_leases"],
+                "drive_summary": p["drive_summary"],
+                "cu_summary": p.get("cu_summary"),
+                "balance": raw_ps.get("balance"),
+                "rate": raw_ps.get("rate"),
+                "active": raw_ps.get("active"),
+                "updated": raw_ps.get("updated"),
+                "sync_stale": sync_stale,
+                "expire_at": raw_expire_at if is_own else None,
+                "effective_expire_at": eff_expire_at,
+                "provider_online": hsum["provider_online"],
+                "provider_info": hsum["provider_info"],
+                "warm_cards_count": hsum["warm_cards_count"],
+                "warm_cards": warm_cards,
+                "manual_online": manual_online,
+                "adoptable_sessions_count": hsum["adoptable_sessions_count"],
+                "adoptable_sessions": hsum.get("adoptable_sessions") or [],
+                "grab_summary": hsum["grab_summary"],
+                "grab_attention": grab_att,
+                "waiting": waiting,
+                "waiting_total": waiting_total,
+                "member_stats": member_stats,
+            }
+            if is_own:
+                item["lots"] = lots
+                item["next_lot"] = next_lot
+                item["pre_open"] = pre_open
+                if isinstance(raw_ps.get("subscription"), Mapping):
+                    item["subscription"] = dict(raw_ps["subscription"])
+                if isinstance(raw_ps.get("drive"), Mapping):
+                    item["drive"] = dict(raw_ps["drive"])
+            out.append(item)
+    return out
+
+
+def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
+    """查看者池成员版本与队列状态签名（不含余额噪声，供项目快照缓存键与 JobWatch 精准失效，P1-03/04/P2-08）。"""
+    uname = _actor_name(who)
+    if not uname:
+        return (DB.colab_queue_sig(), ())
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return (DB.colab_queue_sig(), ())
+        rows = conn.execute(
+            "SELECT p.pool_id, p.members_ver FROM colab_pools p "
+            "JOIN colab_pool_members m ON p.pool_id = m.pool_id "
+            "WHERE LOWER(m.user) = ? ORDER BY p.pool_id ASC",
+            (uname.lower(),),
+        ).fetchall()
+    return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows))
+
+
+def colab_pools_sig(user: str) -> tuple[Any, ...]:
+    """供 /overview.json 缓存键使用的 Colab 池全量版本签名（零写锁）。"""
+    lf = _find_legacy_file(user) if isinstance(user, str) and USER_ID_RE.fullmatch(user) else None
+    return (DB.colab_sig(), viewer_pools_sig(user), file_sig(lf) if lf is not None else None)
+
+
+def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
+    """返回 Colab 池供给侧与自动抢卡完整脱敏视图（仅池主与授权成员可见，不限成员人数；非成员 403）。"""
+    ensure_migrated()
+    pid = need_pool_member(pool_id, who)
+    now = util.now() if t is None else float(t)
+    from .. import agent as AG
+    pstat = AG.provider_status(pid, t=now)
+    is_own = is_owner(pid, who)
+    with DB.colab_read_conn() as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if conn is not None else None
+    pstate = _json_loads_dict(row[9]) if row is not None else {}
+    grab = _norm_colab_grab(pstate.get("grab"))
+    targets = _pool_effective_targets(row, grab) if row is not None else normalize_colab_targets(grab.get("targets"), strict=False)
+    sessions = pstat.get("sessions") or []
+    adoptable = [
+        {
+            "name": str(s["name"]),
+            "accel": str(s.get("accel") or "CPU"),
+            "high_mem": bool(s.get("high_mem")),
+            "status": str(s.get("status") or "ACTIVE"),
+            "host_id": s.get("host_id"),
+            "instance_id": s.get("instance_id"),
+        }
+        for s in sessions
+        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
+    ]
+    active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
+    active_tasks.sort(key=FG.task_sort_key)
+    history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
+    history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
+    provider_view = dict(pstat)
+    if not is_own:
+        provider_view.pop("token", None)
+        provider_view.pop("configured", None)
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "is_owner": is_own,
+        "provider": provider_view,
+        "targets": targets,
+        "warm_cards": list((grab.get("warm_cards") or {}).values()),
+        "adoptable_sessions": adoptable,
+        "grab": {
+            "rev": grab["rev"],
+            "settings_rev": grab["settings_rev"],
+            "settings": grab["settings"],
+            "explicit_targets": bool(grab.get("targets")),
+            "lease_frozen": bool(grab.get("lease_frozen")),
+            "control_gen": grab["control_gen"],
+            "next_check_at": grab["next_check_at"],
+            "last_check": grab["last_check"],
+            "tier_cool": grab["tier_cool"],
+            "ineligible_tiers": grab["ineligible_tiers"],
+            "rate_limit_until": grab["rate_limit_until"],
+            "rate_limit_streak": grab["rate_limit_streak"],
+            "error_streak": grab["error_streak"],
+            "tasks": active_tasks,
+            "history": history_tasks[:20],
+        },
+    }

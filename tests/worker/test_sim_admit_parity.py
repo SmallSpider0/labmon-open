@@ -724,7 +724,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
                     self.assertEqual(fh.open(fr, fe, fx, NOW)[1], hit and hit[1])
 
     def test_fit_checks_deadline_at_requested_time(self):
-        m, w = self.m, self.hosts.worker("h1")
+        w = self.hosts.worker("h1")
         w.info = _host_info("h1")
         w.ovr = [dict(kind="deadline", at=NOW + 60, target="borrow")]
         fh = self._fit_status(w, {})
