@@ -3,15 +3,43 @@ import type {MeResp, OverviewSnap, ProjectSnap} from "./api";
 
 declare global {
   let ME: MeResp | null;
-  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs">>;
+  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs">> & Record<string, any>;
 
-  // 工作台脚本提供的自动刷新互斥状态，其他页面由 typeof 守卫。
+  // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
   let POP: object | null;
   let DKEY: string | null;
   let MORE: boolean;
   let PROJ_POP: boolean;
   const frameWin: () => Window | null;
+  const ACC: Record<string, any>;
+  const ST: {get: (k: string, def?: any) => any; set: (k: string, v: any) => void};
+  const DH: Record<string, (...args: any[]) => string>;
+  const PHKG: Record<string, any>;
+  function render(mode?: any): void;
+  function route(h?: string, bg?: any): any;
+  function poll(signal?: any): any;
+  function jobsOf(h: any): any[];
+  function g1(x: any): string;
+  function mb2g(x: any): string;
+  function color(p: any): string;
+  function hostDot(h: any): string;
+  function poolMemColor(name: string, idx?: number): string;
+  function poolHistNiceMax(v: number, floor?: number): number;
+  function poolHistRangeTip(t: number, bucketS: number, range: string, endCap?: number | null): string;
+  function poolHistChartHtml(yLabels: string[], xLabels: string[], svgHtml: string, overlayHtml?: string): string;
+  function poolHistLinePaths(rawVals: any[], n: number, X: (i: number) => number, Y: (v: number) => number, xPct: (i: number) => number, yPct: (v: number) => number, PH: number, stroke: string): {linePaths: string[]; areaPaths: string[]; soloDots: string[]};
+  function helpTip(key: string): string;
+  function dHead(iconHtml: string, title: string, sub?: string): string;
+  function waitingTable(w: any[], showHost: boolean, opts?: any): string;
+  function colabPoolDriveSec(pool: any, opts?: any): string;
+  function colabLotsHtml(C: any, now: number): string;
+  function extCandsNeed(): void;
+  function extCandsList(): any[];
+  function renderUserPicker(opts: any): string;
+  function userPickerFiltered(list: any[], opts: any): any[];
+  function ephemeralPhaseBadge(h: any): string;
+  function icon(name: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
     uiReloadBusy?: () => boolean;

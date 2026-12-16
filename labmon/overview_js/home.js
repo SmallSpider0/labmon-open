@@ -739,7 +739,7 @@ function homePoolStrip() {
     const qN = cp.waiting_total ?? cp.job_counts?.queued ?? 0;
     const balTxt = cp.balance != null ? `剩 <b>${g1(cp.balance)} CU</b>` : "未同步 CU";
     const modeTag = shared
-      ? `<span class="badge b-acc tag-sm">Colab ${cp.members?.length || 2}人</span>`
+      ? `<span class="badge b-acc tag-sm">${cp.members?.length ? `Colab ${cp.members.length}人` : "Colab 共享"}</span>`
       : `<span class="badge b-mute tag-sm">Colab</span>`;
     const attTag = cp.grab_attention ? `<span class="badge b-bad tag-sm">需关注</span>` : "";
     const slotPct = Math.max(0, Math.min(100, 100 * liveN / maxC));
@@ -2265,7 +2265,7 @@ function jobDetail(j) {
     ["命令", j.cmd ? `<code>${esc(j.cmd)}</code>` : `<span class="mut">（没有记录）</span>`],
     j.kind === "ephemeral" ? ["来源", `${esc(j.project)} 的临时主机上报`] : j.kind === "slot" ? ["来源", `${esc(j.project)} 的单元申请`] : ["队列", `<code>${esc(j.root)}/${esc(j.queue)}</code>${j.src === "worker" ? "" : `<span class="mut">（旧 gpu_queue.sh）</span>`}`],
     ...(j.artifact_dir ? [["产物目录", `<code>${esc(j.artifact_dir)}</code>`]] : []),
-    ["日志", j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"],
+    ["日志", `${j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"}${j.project && j.queue && j.name ? ` ${logTailBtn({project: j.project, host: j.h?.pool_id ? `pool:${j.h.pool_id}` : (j.h?.id || j.host || ""), jobs: j.queue, job: j.name, attempt_id: j.attempt_id || "", root: j.root || "", artifact_dir: j.artifact_dir || ""})}` : ""}`],
     j.kind === "ephemeral" ? ["开始", ts(j.t0)] : ["进程", `PID ${esc(j.pid)}，${u.nproc ?? "?"} 个进程，开始于 ${ts(j.t0)}`],
     ...(ephemeralPhase(j) && ephemeralPhase(j).key !== "running" ? [["阶段", ephemeralPhaseBadge(j) + ` <span class="sm mut">（暂停 noprogress 与 ETA 推演）</span>`]] : []),
     // 有进度行、还算不出速度（进度刚开始、刚换段、这段不打进度）写“暂无速度”，没有进度行才写“没有进度行”（#17 维护者定）
@@ -2415,7 +2415,7 @@ function waitWhereCell(x) {
   return `<td class="nw">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
 }
 
-function waitTaskCell(x) {
+function waitTaskCell(x, opts = {}) {
   const anon = isOtherJob(x);
   const caps = waitCapsules(x, {anon});
   if (anon) {
@@ -2438,9 +2438,16 @@ function waitTaskCell(x) {
       })
     : "";
   const canCpAct = !!(LIVE && x.colab_actions && x.project && x.queue && x.name && (x.is_pool_owner || !x.user || String(x.user).toLowerCase() === String(ME?.name || "").toLowerCase()));
-  const cpBtns = canCpAct
-    ? `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}">置顶</button><button type="button" class="btn mini-btn dz" data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}">取消</button></span>`
-    : "";
+  let cpBtns = "";
+  if (canCpAct) {
+    const locked = !!x.locked;
+    const lockTip = locked ? tip(x.lock_reason || "任务正在启动预留中，暂不可调整或取消") : "";
+    const firstBefore = opts.firstByQueue?.get(`${x.project}|${x.queue}`) || "";
+    const alreadyTop = !firstBefore || firstBefore === x.name;
+    const topDis = locked || alreadyTop;
+    const topTip = locked ? lockTip : (alreadyTop ? tip("已在同清单可调队列最前") : "");
+    cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>置顶</button><button type="button" class="btn mini-btn dz" data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}>取消</button></span>`;
+  }
   return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${ltBtn}${cpBtns}</div></td>`;
 }
 
@@ -2490,6 +2497,13 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       else groups.push({gk, key: `${keyPrefix}:${gk}`, label: x.pool_id ? (x.pool_label || x.pool_id) : (x.h ? hostShort(x.h) : ""), h: x.pool_id ? null : x.h, poolId: x.pool_id || null, rows: [x]});
     }
   }
+  const firstByQueue = new Map();
+  for (const x of jobs) {
+    if (!x.locked && x.project && x.queue && x.name && x.status !== "launching") {
+      const qk = `${x.project}|${x.queue}`;
+      if (!firstByQueue.has(qk)) firstByQueue.set(qk, x.name);
+    }
+  }
   const cols = showHost ? 6 : 5;
   const row = (x, idx) => {
     const anon = isOtherJob(x);
@@ -2510,7 +2524,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`
       + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
-      + waitTaskCell(x)
+      + waitTaskCell(x, {firstByQueue})
       + (showHost ? waitWhereCell(x) : "")
       + stCell
       + `<td class="r sm nw num">${x.since ? dur(D.generated - x.since) : `<span class="mut">—</span>`}</td>`

@@ -972,13 +972,13 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 20));
     const driveTagHigh = (el(CH, "view").innerHTML.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
     ok(driveTagHigh && driveTagHigh.includes(" open"), "高水位或回收站告警时 Google Drive 应自动展开");
-    // 0 台在线 Colab 时干净提示无空烧风险
+    // 0 台在线 Colab 时干净提示未占用池内槽位
     const S0 = JSON.parse(JSON.stringify(S_LOW));
     S0.hosts = S0.hosts.filter(h => !h.ephemeral);
     const C0 = mkCtx(ctx.ovSrc, S0, {hash: "#/colab", filename: "overview.js", me: {...ADMIN_ME, colab: S0.my_colab}, fetch: mkFx(lowDrive)});
     C0.RR = RR;
     page(C0, "#/colab");
-    has(el(C0, "view").innerHTML, "无空烧风险", "0 台在线 Colab 实例应提示无空烧风险");
+    has(el(C0, "view").innerHTML, "未占用池内槽位", "0 台在线 Colab 实例应提示未占用池内槽位");
   });
 
   t("overview", "#889 PR3 多卡主机页 gpuSegs 防均分预留、resCard 留卡/保活徽标与 hostDrawer 逐卡紧凑明细（含普通用户脱敏）", () => {

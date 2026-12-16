@@ -349,33 +349,51 @@ function colabDriveMetrics(dr) {
   return {total, freeRaw, used, trashRaw, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb};
 }
 function colabPoolDriveSec(pool, opts = {}) {
+  const GIB_B = 1073741824;
+  const b2g = b => {
+    const n = Number(b);
+    return Number.isFinite(n) && n > 0 ? n / GIB_B : 0;
+  };
   const fold = opts.fold !== false;
   const ds = pool?.drive_summary && typeof pool.drive_summary === "object" ? pool.drive_summary : null;
   const rawDr = pool?.drive && typeof pool.drive === "object" ? pool.drive : null;
   const shared = !!(pool?.shared || (Array.isArray(pool?.members) && pool.members.length >= 2));
+  const rawByUser = ds?.by_user && typeof ds.by_user === "object" ? ds.by_user : null;
   // 单人池若有完整个人 drive 数据且无多人按人分布，直接复用原 colabDriveSec 保持完全兼容
-  if (!shared && rawDr && rawDr.total_gb > 0 && !(ds && Object.keys(ds.users || {}).length > 1)) {
+  if (!shared && rawDr && rawDr.total_gb > 0 && !(rawByUser && Object.keys(rawByUser).length > 1)) {
     return colabDriveSec(rawDr, {...opts, fold, foldKey: opts.foldKey || `colabDrive:${pool.pool_id}`});
   }
-  const fmtGb = v => v == null || !Number.isFinite(Number(v)) ? "—" : (Number(v) >= 100 ? String(Math.round(Number(v))) : g1(Number(v)));
-  const total = Math.max(0, Number(ds?.total_gb ?? rawDr?.total_gb ?? 0) || 0);
-  const usedRaw = ds?.used_gb ?? rawDr?.used_gb;
-  const freeRaw = ds?.free_gb ?? rawDr?.free_gb;
-  const trash = Math.max(0, Number(ds?.trash_gb ?? rawDr?.trash_gb ?? rawDr?.trashed_gb ?? 0) || 0);
-  const sharedGb = Math.max(0, Number(ds?.shared_gb ?? 0) || 0);
-  const userEntries = Object.entries(ds?.users || {})
+  const fmtGb = v => {
+    const n = Number(v);
+    if (v == null || !Number.isFinite(n)) return "—";
+    if (n > 0 && n < 0.05) return "<0.1";
+    return n >= 100 ? String(Math.round(n)) : g1(n);
+  };
+  const ownerLow = String(pool?.owner || "").toLowerCase();
+  const userEntries = Object.entries(rawByUser || {})
     .map(([name, info]) => {
-      const obj = info && typeof info === "object" ? info : {gb: Number(info) || 0, in_pool: true};
-      const gb = Math.max(0, Number(obj.gb ?? obj.used_gb ?? 0) || 0);
+      const obj = info && typeof info === "object" ? info : {bytes: Number(info) || 0, in_pool: true};
+      const gb = b2g(obj.bytes);
       const inPool = obj.in_pool !== false;
       const projs = obj.projects && typeof obj.projects === "object" ? obj.projects : {};
-      return {name, gb, inPool, projs, isOwner: name.toLowerCase() === String(pool?.owner || "").toLowerCase()};
+      return {name, gb, inPool, projs, isOwner: name.toLowerCase() === ownerLow};
     })
-    .filter(x => x.gb > 0 || x.inPool || !x.inPool)
     .sort((a, b) => (a.isOwner === b.isOwner ? 0 : a.isOwner ? -1 : 1) || (a.inPool === b.inPool ? 0 : a.inPool ? -1 : 1) || b.gb - a.gb || a.name.localeCompare(b.name));
+  const sharedGb = b2g(ds?.shared);
+  const trash = ds?.trash != null ? b2g(ds.trash) : Math.max(0, Number(rawDr?.trash_gb ?? rawDr?.trashed_gb ?? 0) || 0);
+  const syncedAt = ds?.at ?? rawDr?.updated_at ?? null;
+  const truncated = !!ds?.truncated;
+  const total = Math.max(0, Number(rawDr?.total_gb ?? 0) || 0);
+  const usedRaw = rawDr?.used_gb;
+  const freeRaw = rawDr?.free_gb;
   const usersSum = userEntries.reduce((a, x) => a + x.gb, 0);
-  const used = usedRaw != null ? Math.max(0, Number(usedRaw) || 0) : Math.max(usersSum + sharedGb + trash, total > 0 && freeRaw != null ? Math.max(0, total - Number(freeRaw)) : 0);
+  const sumParts = usersSum + sharedGb + trash;
+  const used = usedRaw != null
+    ? Math.max(sumParts, Number(usedRaw) || 0)
+    : (total > 0 && freeRaw != null ? Math.max(sumParts, total - Number(freeRaw)) : sumParts);
   const free = freeRaw != null ? Math.max(0, Number(freeRaw) || 0) : (total > 0 ? Math.max(0, total - used) : 0);
+  const hasSync = !!(ds && (ds.at != null || ds.shared != null || ds.trash != null || (rawByUser && Object.keys(rawByUser).length > 0)))
+    || !!(rawDr && (rawDr.total_gb > 0 || rawDr.used_gb != null || rawDr.updated_at != null));
   const foldKey = opts.foldKey || `colabDrive:${pool?.pool_id || "default"}`;
   const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
     const saved = ST.get("cardOpen", {})[foldKey];
@@ -385,16 +403,17 @@ function colabPoolDriveSec(pool, opts = {}) {
       <div class="colab-drive-body">${innerHtml}</div>
     </details>`;
   };
-  if (total <= 0 && !usersSum && !sharedGb && !trash) {
-    const emptyInner = `<div class="sm mut">尚未同步本池 Google Drive 空间摘要。池主在本机运行 <code>labmon colab sync --scan-drive</code> 即可同步按人占用、公共资产与回收站用量。</div>`;
+  if (!hasSync) {
+    const emptyInner = `<div class="sm mut">尚未同步本池 Google Drive 空间摘要。池主在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 即可同步按人占用、公共资产与回收站用量。</div>`;
     return fold ? wrapFold(emptyInner, `<span class="badge b-mute">未同步</span>`, false) : emptyInner;
   }
-  const denom = Math.max(total, used, usersSum + sharedGb + trash, 0.1);
+  const denom = total > 0 ? Math.max(total, used, sumParts) : Math.max(used, sumParts);
   const usedPct = total > 0 ? Math.min(100, Math.round(100 * used / total)) : 0;
   const high = total > 0 && usedPct >= 85;
   const trashAlert = trash >= 0.5 || (high && trash >= 0.1);
-  const exMembers = userEntries.filter(u => !u.inPool && u.gb > 0);
-  const P = gb => Math.max(0, Math.min(100, 100 * gb / denom));
+  const activeUsers = userEntries.filter(u => u.inPool);
+  const exMembers = userEntries.filter(u => !u.inPool);
+  const P = gb => denom > 0 ? Math.max(0, Math.min(100, 100 * gb / denom)) : 0;
   const segs = [];
   const legend = [];
   const bkRows = [];
@@ -407,12 +426,13 @@ function colabPoolDriveSec(pool, opts = {}) {
       <td class="r sm mut nw">${pctNum.toFixed(1)}%${note ? ` · ${esc(note)}` : ""}</td>
     </tr>`);
   };
-  const activeUsers = userEntries.filter(u => u.inPool && u.gb > 0);
   activeUsers.forEach((u, idx) => {
     const col = typeof poolMemColor === "function" ? poolMemColor(u.name, idx) : DKC(u.name);
     const roleTxt = u.isOwner ? "池主" : "成员";
-    segs.push(seg(P(u.gb), col, `${u.name}（${roleTxt}）：${fmtGb(u.gb)} GiB`, u.name));
-    legend.push([col, `${u.name} ${fmtGb(u.gb)} GiB`, ""]);
+    if (u.gb > 0) {
+      segs.push(seg(P(u.gb), col, `${u.name}（${roleTxt}）：${fmtGb(u.gb)} GiB`, u.name));
+      legend.push([col, `${u.name} ${fmtGb(u.gb)} GiB`, ""]);
+    }
     const pCnt = Object.keys(u.projs || {}).length;
     addBkRow(col, "", `<b>${esc(u.name)}</b>`, roleTxt, u.gb, pCnt ? `${pCnt} 个项目` : "");
   });
@@ -426,24 +446,29 @@ function colabPoolDriveSec(pool, opts = {}) {
     const exTip = exMembers.map(u => `${u.name}（已移出）：${fmtGb(u.gb)} GiB`).join("\n");
     segs.push(seg(P(exSum), "var(--muted)", `已移出成员残留目录：${fmtGb(exSum)} GiB\n${exTip}`, "离池残留", "hatch"));
     legend.push(["var(--muted)", `离池残留 ${fmtGb(exSum)} GiB`, "hatch"]);
-    for (const u of exMembers) {
-      addBkRow("var(--muted)", "hatch", `<b>${esc(u.name)}</b> <code>users/${esc(u.name)}/</code>`, "已移出成员 · 可清理回收", u.gb);
-    }
   }
-  const accounted = activeUsers.reduce((a, x) => a + x.gb, 0) + sharedGb + exSum + trash;
-  const otherGb = Math.max(0, used - accounted);
+  for (const u of exMembers) {
+    addBkRow("var(--muted)", "hatch", `<b>${esc(u.name)}</b> <code>users/${esc(u.name)}/</code>`, "已移出成员 · 可清理回收", u.gb);
+  }
+  const otherGb = Math.max(0, used - sumParts);
   if (otherGb > 0.05) {
     segs.push(seg(P(otherGb), "var(--faint)", `Drive 其他文件：${fmtGb(otherGb)} GiB（池外其他文件汇总）`, "Drive 其他", "hatch"));
     legend.push(["var(--faint)", `其他 ${fmtGb(otherGb)} GiB`, "hatch"]);
     addBkRow("var(--faint)", "hatch", "Drive 其他文件", "非池目录汇总", otherGb);
   }
-  if (trash > 0.01) {
+  if (trash > 0) {
     segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
     legend.push(["var(--warn)", `回收站 ${fmtGb(trash)} GiB`, "hatch"]);
     addBkRow("var(--warn)", "hatch", "回收站（可清理）", "清空 Drive 回收站释放", trash);
   }
   if (total > 0) legend.push(["var(--bad)", "85% 预警线", ""]);
   const banners = [];
+  if (truncated) {
+    banners.push({
+      kind: "warn",
+      html: `本次目录扫描达到单次预算上限，以下为截断后的部分统计结果；清理冗余小文件后重新同步可获完整占比。`,
+    });
+  }
   if (exMembers.length) {
     const listTxt = exMembers.map(u => `<b>${esc(u.name)}</b>（<code>users/${esc(u.name)}/</code>，${fmtGb(u.gb)} GiB）`).join("、");
     banners.push({
@@ -464,13 +489,13 @@ function colabPoolDriveSec(pool, opts = {}) {
   }
   const inner = storageOverviewCard({
     title: "",
-    sub: ds?.updated_at ? `同步于 ${esc(tsNear(ds.updated_at))}` : "",
+    sub: syncedAt ? `同步于 ${esc(tsNear(syncedAt))}${truncated ? " · 部分扫描" : ""}` : "",
     card: false,
     cls: "colab-drive-card",
     kpis: [
-      {k: "总盘已用", v: total > 0 ? `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>` : `${fmtGb(used)}<small> GiB</small>`, sub: total > 0 ? `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB` : "按成员汇总", bad: usedPct >= 95, warn: high && usedPct < 95},
+      {k: "总盘已用", v: total > 0 ? `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>` : `${fmtGb(used)}<small> GiB</small>`, sub: total > 0 ? `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB` : "按成员目录汇总", bad: usedPct >= 95, warn: high && usedPct < 95},
       {k: "公共资产", v: `${fmtGb(sharedGb)}<small> GiB</small>`, sub: "shared/ 全池共用"},
-      {k: "回收站", v: `${fmtGb(trash)}<small> GiB</small>`, sub: trash >= 0.05 ? "清空可释放" : "无需清理", warn: trashAlert},
+      {k: "回收站", v: `${fmtGb(trash)}<small> GiB</small>`, sub: trash > 0 ? "清空可释放" : "无需清理", warn: trashAlert},
       {k: "成员目录", v: `${activeUsers.length}<small> 人</small>`, sub: exMembers.length ? `另有 ${exMembers.length} 位已移出残留` : "按账号目录隔离", warn: exMembers.length > 0},
     ],
     barHtml: storageBar(segs, {warnPct: total > 0 ? 85 : null, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
@@ -478,10 +503,10 @@ function colabPoolDriveSec(pool, opts = {}) {
     breakdownTitle: bkRows.length ? "按成员与公共目录占用分布（与共享盘同款视觉口径）" : "",
     breakdownCols: [["归属 / 目录", false], ["占用", false], ["占比", true]],
     breakdownRows: bkRows,
-    footHtml: `池主可在本机运行 <code>labmon colab sync --scan-drive</code> 刷新分布；成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见。`,
+    footHtml: `池主可在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 刷新分布；成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见。`,
   });
   if (!fold) return inner;
-  const pctBadge = total > 0 ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>` : "";
+  const pctBadge = total > 0 ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>` : `<span class="badge b-mute">已用 ${fmtGb(used)} GiB</span>`;
   const exBadge = exMembers.length ? `<span class="badge b-warn">离池残留 ${exMembers.length}</span>` : "";
   const trashBadge = trashAlert ? `<span class="badge b-warn">回收站 ${fmtGb(trash)} GiB</span>` : "";
   const sumExtra = `${pctBadge}${total > 0 ? `<span class="sm num">剩 <b>${fmtGb(free)}</b> / ${fmtGb(total)} GiB</span>` : ""}${exBadge}${trashBadge}`;

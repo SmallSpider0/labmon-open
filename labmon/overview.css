@@ -2720,6 +2720,10 @@ body.more-open { overflow: hidden; }
 }
 /* #1173 Colab 独立页与全站统一任务实时尾日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
+.colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) minmax(96px, auto); }
+.colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
+.colab-pool-card .pres-val { max-width: 100%; }
+.colab-pool-card .ph-foot { min-height: 26px; }
 .colab-solo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
 .colab-solo-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
 .colab-cu-fold > summary { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -2743,6 +2747,9 @@ body.more-open { overflow: hidden; }
 .logtail-note { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); }
 .logtail-foot { text-align: right; }
 @media (max-width: 760px) {
+  .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) minmax(0, auto); gap: 6px; }
+  .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
+  .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
   .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }

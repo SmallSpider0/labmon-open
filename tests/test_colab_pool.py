@@ -1599,51 +1599,99 @@ class ColabPoolRecheckRegressionTest(MediumTest):
 
     def test_1173_overview_pools_projection_and_series_auth(self) -> None:
         """#1173：overview_pools_for_user 只读投影含 waiting/member_stats，非池主不泄 subscription；colab_pool_series 支持 24h/7d/30d 且严防越权。"""
-        alice = _ident("alice")
-        bob = _ident("bob")
-        carol = _ident("carol")
+        alice, bob, carol = _ident("alice"), _ident("bob"), _ident("carol")
         CLP.ensure_pool("alice", t=T0)
         CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
         EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 500.0}, "balance": 120.0}, t=T0 + 2)
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
         QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1", "j2 | echo 2"])
-        # 写入一条跨成员拆账记录验证趋势聚合
         with DB.colab_write_tx("写入测试账本") as conn:
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, cu, weight, estimated) "
-                "VALUES(?, ?, ?, 'pool_job', 'alice', 'proj-a', 'j0', 4.5, 1.0, 1)",
-                ("colab:alice", T0 - 3600, T0 - 1800),
-            )
-            conn.execute(
-                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, cu, weight, estimated) "
-                "VALUES(?, ?, ?, 'pool_job', 'bob', 'proj-a', 'j_bob', 2.5, 1.0, 1)",
-                ("colab:alice", T0 - 1800, T0 - 600),
+                "VALUES(?, ?, ?, 'pool_job', ?, 'proj-a', ?, ?, 1.0, 1)",
+                [("colab:alice", T0 - 3600, T0 - 1800, "alice", "j0", 4.5), ("colab:alice", T0 - 1800, T0 - 600, "bob", "j_bob", 2.5)],
             )
         own_view = CLP.overview_pools_for_user(alice)
-        self.assertEqual(len(own_view), 1)
-        self.assertEqual(own_view[0]["waiting_total"], 2)
-        self.assertEqual(len(own_view[0]["waiting"]), 2)
-        self.assertEqual(len(own_view[0]["member_stats"]), 2)
+        self.assertEqual((len(own_view), own_view[0]["waiting_total"], len(own_view[0]["member_stats"])), (1, 2, 2))
         self.assertIn("subscription", own_view[0])
-
-        mem_view = CLP.overview_pools_for_user(bob)
-        alice_p = next((p for p in mem_view if p["pool_id"] == "colab:alice"), None)
-        self.assertIsNotNone(alice_p)
-        assert alice_p is not None
+        alice_p = next(p for p in CLP.overview_pools_for_user(bob) if p["pool_id"] == "colab:alice")
         self.assertFalse(alice_p["is_owner"])
-        self.assertNotIn("subscription", alice_p)
-        self.assertEqual(alice_p["waiting_total"], 2)
-
+        for priv_k in ("subscription", "lots", "next_lot", "pre_open", "drive"):
+            self.assertNotIn(priv_k, alice_p)
+        self.assertNotIn("configured", alice_p.get("provider_info") or {})
         for rk, exp_n in (("24h", 24), ("7d", 28), ("30d", 30)):
             ser = CLP.colab_pool_series("colab:alice", who=bob, range_key=rk, t=T0)
             self.assertEqual(len(ser["ts"]), exp_n)
-            self.assertGreaterEqual(ser["summary"]["cu"]["total"], 7.0)
             by_k = {m["key"]: m["total_cu"] for m in ser["members"]}
             self.assertAlmostEqual(by_k["alice"], 4.5, places=1)
             self.assertAlmostEqual(by_k["bob"], 2.5, places=1)
-        with self.assertRaises(CLP.ColabPoolError) as cm:
-            CLP.colab_pool_series("colab:alice", who=carol, range_key="24h", t=T0)
-        self.assertEqual(cm.exception.code, 403)
+        for outsider in (carol, _ident("boss", role="admin")):
+            for fn in (lambda u=outsider: CLP.colab_pool_series("colab:alice", who=u, range_key="24h", t=T0),
+                       lambda u=outsider: CLP.get_pool_host_view("colab:alice", who=u, t=T0),
+                       lambda u=outsider: CLP.cu_ledger("colab:alice", who=u)):
+                with self.assertRaises(CLP.ColabPoolError) as cm:
+                    fn()
+                self.assertEqual(cm.exception.code, 403)
         with self.assertRaises(CLP.ColabPoolError) as cm_bad:
             CLP.colab_pool_series("colab:alice", who=alice, range_key="99d", t=T0)
         self.assertEqual(cm_bad.exception.code, 400)
+
+    def test_1173_series_gpu_vram_real_usage_and_zero_member(self) -> None:
+        """#1173：colab_pool_series 消费真实 usage.u / vram_peak / accel 字段，按池租约窗过滤并保留零用量在池成员。"""
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        CLP.add_member("colab:alice", "bob", who=alice, t=T0 + 1)
+        CLP.add_member("colab:alice", "carol", who=alice, t=T0 + 2)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-ser-1", instance_id="inst-s1", t=T0 - 1800)
+        # 写入真实上游字段 s/t/u（GPU 利用率）与 vram_peak（GiB，A100=40G -> 50%）
+        DB.keep_usage("vm-ser-1", [
+            {"s": T0 - 1700, "t": T0 - 1200, "p": "proj-a", "n": "j1", "queue": "ephemeral", "u": 72.0, "vram_peak": 20.0, "accel": "A100", "eph": 1, "attempt_id": att["attempt_id"]},
+            # 池租约窗外更早记录且无本池 attempt_id，不应串入本池统计
+            {"s": T0 - 7800, "t": T0 - 7200, "p": "proj-a", "n": "j_old", "queue": "ephemeral", "u": 10.0, "vram_peak": 4.0, "accel": "A100", "eph": 1},
+        ], t=T0, keep_s=86400 * 30)
+        ser = CLP.colab_pool_series("colab:alice", who=alice, range_key="24h", t=T0)
+        self.assertEqual(ser["summary"]["gpu"]["avg"], 72.0)
+        self.assertEqual(ser["summary"]["vram"]["avg_pct"], 50.0)
+        keys = {m["key"] for m in ser["members"]}
+        self.assertTrue({"alice", "bob", "carol"}.issubset(keys))
+
+    def test_1173_warm_cards_preview_real_fields_and_locked_waiting(self) -> None:
+        """#1173：热卡预览读取真实 project/jobs_name/job_name/submitted_by 并关联 attempt，排队预览标记预留锁与全量计数。"""
+        alice = _ident("alice")
+        CLP.ensure_pool("alice", t=T0)
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "colab.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "colab.txt", ["j_run | echo 1", "j_lock | echo 2", "j_wait | echo 3"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "colab.txt", "j_run", host_id="vm-wc1", instance_id="inst-wc1", t=T0)
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            j_lock_id = int(conn.execute("SELECT job_id FROM colab_jobs WHERE name = 'j_lock'").fetchone()[0])
+            grab = {
+                "warm_cards": {
+                    "labmon-pool-alice-1": {
+                        "host_id": "vm-wc1", "instance_id": "inst-wc1", "session_name": "labmon-pool-alice-1",
+                        "accel": "A100", "high_mem": True, "state": "busy",
+                        "project": "proj-a", "jobs_name": "colab.txt", "job_name": "j_run",
+                        "submitted_by": "alice", "attempt_id": att["attempt_id"],
+                    },
+                    "labmon-pool-alice-2": {
+                        "host_id": "vm-wc2", "instance_id": "inst-wc2", "session_name": "labmon-pool-alice-2",
+                        "accel": "L4", "state": "launching",
+                        "pending_job": {"job_id": j_lock_id, "project": "proj-a", "jobs_name": "colab.txt", "job_name": "j_lock", "submitted_by": "alice"},
+                    },
+                },
+                "tasks": [],
+            }
+            wcs = CLP._pool_warm_cards_preview(conn, "colab:alice", grab)
+            by_hid = {w["host_id"]: w for w in wcs}
+            self.assertEqual(by_hid["vm-wc1"]["project"], "proj-a")
+            self.assertEqual(by_hid["vm-wc1"]["jobs_name"], "colab.txt")
+            self.assertEqual(by_hid["vm-wc1"]["job_name"], "j_run")
+            self.assertEqual(by_hid["vm-wc1"]["submitted_by"], "alice")
+            self.assertGreaterEqual(by_hid["vm-wc1"]["reuse_count"], 1)
+            items, total, q_by_u = CLP._pool_waiting_preview(conn, "colab:alice", "alice 池", grab, limit=1)
+            self.assertEqual(total, 2)
+            self.assertEqual(q_by_u.get("alice"), 2)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0]["locked"])

@@ -2,17 +2,54 @@
 // 1:1 复刻最新版算力池 .card.pool-card 视觉与 #1167 趋势交互：单人池（1 人）vs 多人共享池（≥2 人，不设人数上限）
 
 const COLAB_ACCELS = ["A100", "H100", "L4", "T4", "G4", "CPU", "v5e1", "v6e1"];
+/** @type {Record<string, {data: any, busy: boolean, err: string | null, at: number, reqId: number}>} */
 const COLAB_SER = {};          // key: `${pid}:${range}` -> {data, busy, err, at, reqId}
+/** @type {Record<string, {tab: string, range: string, focus: string | null}>} */
 const COLAB_HIST_UI = {};      // pid -> {tab, range, focus}
-const COLAB_FOLDS = new Set(); // 已展开的折叠键
-let CMSG = null, CMT = 0;      // 顶部操作反馈消息
+/** @type {string | null} */
+let CMSG = null;
+/** @type {any} */
+let CMT = 0;                   // 顶部操作反馈消息
+/** @param {string} m */
 const cmsg = m => { CMSG = m; clearTimeout(CMT); CMT = setTimeout(() => { CMSG = null; render(false); }, 25000); };
+
+/**
+ * 统一构造 Colab 池后端 API 路径：保留字面 `colab:` 前缀，仅对 owner 部分做百分号编码（匹配 serve.py 路由正则）。
+ * @param {string} pid
+ * @param {string} [suffix]
+ * @returns {string}
+ */
+function colabPoolApi(pid, suffix = "") {
+  const s = String(pid || "").trim();
+  if (s.startsWith("colab:")) return `api/colab/pools/colab:${encodeURIComponent(s.slice(6))}${suffix}`;
+  return `api/colab/pools/${encodeURIComponent(s)}${suffix}`;
+}
+
+/**
+ * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词。
+ * @param {any} raw
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function colabFriendlyErr(raw, fallback = "操作失败，请稍后重试") {
+  const s = String(raw || "").trim();
+  if (!s) return fallback;
+  return s
+    .replace(/\bprovider\b/gi, "本机供给端")
+    .replace(/\bseqlock\b/gi, "状态同步")
+    .replace(/\battempt(_id)?\b/gi, "本次执行")
+    .replace(/\boutbox\b/gi, "待下发队列")
+    .replace(/探针/g, "状态检查")
+    .replace(/看门狗/g, "超时与预算保护")
+    .replace(/租约/g, "卡槽占用");
+}
 
 /** 归一化 Colab 池列表：优先读 D.colab_pools，旧离线快照自动从 D.my_colab 适配为单人池。 */
 function colabPoolsList() {
   if (Array.isArray(D.colab_pools) && D.colab_pools.length) return D.colab_pools;
   const mc = D.my_colab || (ACC.me || ME)?.colab;
-  const ephHosts = (D.hosts || []).filter(h => isEphemeralHost(h) && (h.kind === "colab" || h.colab_pool || !h.kind));
+  const allHosts = /** @type {any[]} */ (D.hosts || []);
+  const ephHosts = allHosts.filter(h => isEphemeralHost(h) && (h.kind === "colab" || h.colab_pool || !h.kind));
   if (!mc && !ephHosts.length) return [];
   const owner = String(ME?.name || "me");
   const pid = `colab:${owner}`;
@@ -29,6 +66,7 @@ function colabPoolsList() {
     default_timeout_min: 360,
     default_max_cu: null,
     idle_release_s: 300,
+    require_drive_sync: false,
     queues_count: 0,
     job_counts: {queued: 0, running: ephHosts.reduce((a, h) => a + jobsOf(h).length, 0), stopping: 0, done: 0, failed: 0, verify: 0},
     active_leases: ephHosts.filter(h => h.worker_up).length,
@@ -46,6 +84,7 @@ function colabPoolsList() {
     lots: mc?.lots || [],
     subscription: mc?.subscription || null,
     provider_online: false,
+    provider_info: null,
     warm_cards_count: 0,
     warm_cards: [],
     adoptable_sessions_count: 0,
@@ -68,16 +107,18 @@ function colabNavAlerts() {
     const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
     const rate = typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
     if (bal !== null && (bal < 10 || (rate && (bal / rate) < 24))) bad += 1;
-    const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots}, now);
+    const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
     if (exp && (exp.level === "bad" || exp.level === "warn")) bad += 1;
   }
   return bad;
 }
 
+/** @param {any} p */
 function colabIsShared(p) {
   return !!(p?.shared || (Array.isArray(p?.members) && p.members.length >= 2));
 }
 
+/** @param {any} p */
 function colabHistState(p) {
   const pid = p.pool_id;
   const shared = colabIsShared(p);
@@ -95,12 +136,21 @@ function colabHistClear(resetFocus = false) {
     for (const st of Object.values(COLAB_HIST_UI)) st.focus = null;
   }
 }
+/**
+ * @param {string} pid
+ * @param {string} range
+ */
 function colabSeriesData(pid, range) {
   const offline = D?._colab_series?.[pid]?.[range];
   if (offline) return {data: offline, busy: false, err: null};
   const e = COLAB_SER[`${pid}:${range}`];
   return e ? {data: e.data, busy: !!e.busy, err: e.err} : {data: null, busy: false, err: null};
 }
+/**
+ * @param {string} pid
+ * @param {string} range
+ * @param {boolean} [force]
+ */
 function ensureColabSeries(pid, range, force = false) {
   if (D?._colab_series?.[pid]?.[range]) return;
   if (!LIVE) return;
@@ -112,7 +162,7 @@ function ensureColabSeries(pid, range, force = false) {
   }
   const reqId = (cur?.reqId || 0) + 1;
   COLAB_SER[key] = {data: cur?.data || null, busy: true, err: null, at: now, reqId};
-  const url = `api/colab/pools/${encodeURIComponent(pid)}/series?range=${encodeURIComponent(range)}`;
+  const url = `${colabPoolApi(pid, "/series")}?range=${encodeURIComponent(range)}`;
   api(url, {cache: "no-store"}).then(async r => {
     const j = await r.json().catch(() => ({}));
     if (COLAB_SER[key]?.reqId !== reqId) return;
@@ -121,10 +171,15 @@ function ensureColabSeries(pid, range, force = false) {
     if (route().kind === "colab") render(false);
   }).catch(e => {
     if (COLAB_SER[key]?.reqId !== reqId) return;
-    COLAB_SER[key] = {data: cur?.data || null, busy: false, err: e?.message || String(e), at: Date.now(), reqId};
+    COLAB_SER[key] = {data: cur?.data || null, busy: false, err: colabFriendlyErr(e?.message || e, "读取历史趋势失败"), at: Date.now(), reqId};
     if (route().kind === "colab") render(false);
   });
 }
+/**
+ * @param {string} act
+ * @param {string} pid
+ * @param {string} val
+ */
 function colabHistAct(act, pid, val) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
   if (!p) return;
@@ -145,10 +200,19 @@ function colabHistAct(act, pid, val) {
   render(false);
 }
 
-/** 格式化 Colab 池趋势时间轴刻度（24h 写时分，7d/30d 写月日）。 */
+/**
+ * 格式化 Colab 池趋势时间轴刻度（24h 写时分，7d/30d 写月日）。
+ * @param {number} t
+ * @param {string} range
+ */
 function colabHistTickFmt(t, range) {
   return range === "24h" ? tsHM(t) : tsMD(t);
 }
+/**
+ * @param {number} covered
+ * @param {number} total
+ * @param {string} range
+ */
 function colabHistCovText(covered, total, range) {
   const stepTxt = range === "30d" ? "按日汇总" : range === "7d" ? "每 6 小时汇总" : "每小时汇总";
   const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
@@ -156,23 +220,33 @@ function colabHistCovText(covered, total, range) {
   return stepTxt;
 }
 
-/** Colab 池趋势图：多人成员占用堆叠/单成员独看（严格对齐 #1167 + #1162 SVG 双门禁）。 */
+/**
+ * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 poolHistChartHtml/poolHistNiceMax/poolHistRangeTip，严守 #1162 SVG 双门禁）。
+ * @param {any} p
+ * @param {any} ser
+ * @param {{tab: string, range: string, focus: string | null}} st
+ */
 function colabHistUsageSvg(p, ser, st) {
   const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   const rawMems = Array.isArray(ser.members) ? ser.members : [];
+  const curMemSet = new Set((p.members || []).map(x => String(x).toLowerCase()));
+  /** @type {Array<{key: string, label: string, vals: number[], tot: number, color: string, inPool: boolean}>} */
   const series = [];
   rawMems.forEach((m, idx) => {
     const vals = Array.isArray(m.cu) ? m.cu : [];
     const tot = Number(m.total_cu) || 0;
-    if (tot <= 0 && !vals.some(v => v > 0)) return;
-    const col = poolMemColor(m.label || m.key, idx);
-    series.push({key: String(m.key || m.label), label: String(m.label || m.key), vals, tot, color: col});
+    const key = String(m.key || m.label || "");
+    const inPool = m.in_pool !== undefined ? !!m.in_pool : curMemSet.has(key.toLowerCase());
+    if (tot <= 0 && !vals.some(v => v > 0) && !inPool) return;
+    const col = poolMemColor(m.label || key, idx);
+    series.push({key, label: String(m.label || key), vals, tot, color: col, inPool});
   });
   const rngLbl = st.range === "30d" ? "近 30 天" : st.range === "7d" ? "近 7 天" : "近 24 小时";
-  if (!n || !series.length) {
-    if (st.focus) st.focus = null;
+  const hasAnyData = series.some(sr => sr.tot > 0 || sr.vals.some(v => v > 0));
+  if (!n || !series.length || !hasAnyData) {
+    if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
     return {
       svg: `<div class="ph-empty sm mut">${rngLbl}暂无成员 CU 消耗记录</div>`,
       foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
@@ -214,17 +288,18 @@ function colabHistUsageSvg(p, ser, st) {
       },
     };
   } else {
+    const activeSeries = series.filter(sr => sr.tot > 0 || sr.vals.some(v => v > 0));
     const totals = new Array(n).fill(0);
     for (let i = 0; i < n; i++) {
       let s = 0;
-      for (const sr of series) s += Math.max(0, Number(sr.vals[i]) || 0);
+      for (const sr of activeSeries) s += Math.max(0, Number(sr.vals[i]) || 0);
       totals[i] = s;
     }
     yMax = poolHistNiceMax(Math.max(...totals, 0), 1);
     const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
     const acc = new Array(n).fill(0);
     const layers = [];
-    for (const sr of series) {
+    for (const sr of activeSeries) {
       const base = acc.slice();
       for (let i = 0; i < n; i++) acc[i] += Math.max(0, Number(sr.vals[i]) || 0);
       if (n === 1) {
@@ -247,7 +322,7 @@ function colabHistUsageSvg(p, ser, st) {
         const head = poolHistRangeTip(tsArr[i], bucketS, st.range === "24h" ? "24h" : "7d", endCap);
         const tot = totals[i];
         if (tot <= 0.005) return `${head}\n该时段无成员消耗记录`;
-        const parts = series.map(sr => ({label: sr.label, v: Math.max(0, Number(sr.vals[i]) || 0)})).filter(x => x.v > 0.005).sort((a, b) => b.v - a.v);
+        const parts = activeSeries.map(sr => ({label: sr.label, v: Math.max(0, Number(sr.vals[i]) || 0)})).filter(x => x.v > 0.005).sort((a, b) => b.v - a.v);
         return `${head} · 合计 ${g1(tot)} CU\n${parts.map(x => `· ${x.label}：${g1(x.v)} CU`).join("\n")}`;
       },
     };
@@ -272,7 +347,12 @@ function colabHistUsageSvg(p, ser, st) {
   return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
 }
 
-/** Colab 池单维折线图（CU 消耗 / GPU / 显存），严格遵守 #1162 SVG 双门禁与空段断线。 */
+/**
+ * Colab 池单维折线图（CU 消耗 / GPU / 显存），复用 sched.js 的 poolHistLinePaths 与 poolHistChartHtml。
+ * @param {any} p
+ * @param {any} ser
+ * @param {{tab: string, range: string, focus: string | null}} st
+ */
 function colabHistLineSvg(p, ser, st) {
   const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
@@ -296,26 +376,7 @@ function colabHistLineSvg(p, ser, st) {
   const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
   const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
   const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
-  const linePaths = [], areaPaths = [], soloDots = [];
-  let segPts = [];
-  const flushSeg = () => {
-    if (!segPts.length) return;
-    if (segPts.length === 1) {
-      const [ix, vy] = segPts[0];
-      soloDots.push(`<i class="ph-solo" style="left:${xPct(ix)}%;top:${yPct(vy)}%;background:${stroke}" aria-hidden="true"></i>`);
-    } else {
-      const pts = segPts.map(([ix, vy]) => `${X(ix)},${Y(vy)}`);
-      linePaths.push(`M${pts.join("L")}`);
-      areaPaths.push(`M${X(segPts[0][0])},${PH}L${pts.join("L")}L${X(segPts[segPts.length - 1][0])},${PH}Z`);
-    }
-    segPts = [];
-  };
-  for (let i = 0; i < n; i++) {
-    const v = rawVals[i];
-    if (typeof v === "number" && Number.isFinite(v)) segPts.push([i, v]);
-    else flushSeg();
-  }
-  flushSeg();
+  const {linePaths, areaPaths, soloDots} = poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke);
   const yTicks = isPct && yMax === 100 ? [100, 50, 0] : [yMax, +(yMax / 2).toFixed(1), 0];
   const yLabels = yTicks.map(v => isPct ? `${v}%` : `${Number.isInteger(v) ? v : g1(v)} CU`);
   const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
@@ -356,7 +417,10 @@ function colabHistLineSvg(p, ser, st) {
   return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
 }
 
-/** 54:46 右栏趋势面板（切 Tab 零高度跳动：不放图表上方长文字占位副栏，口径收进顶栏 ? 微提示）。 */
+/**
+ * 54:46 右栏趋势面板（切 Tab 零高度跳动：不放图表上方长文字占位副栏，口径收进顶栏 ? 微提示）。
+ * @param {any} p
+ */
 function colabHistPanel(p) {
   const shared = colabIsShared(p);
   const st = colabHistState(p);
@@ -397,41 +461,86 @@ function colabHistPanel(p) {
   </div>`;
 }
 
-/** 找出属于该 Colab 池的在线临时主机（D.hosts 中 colab_pool 匹配或单人池本人在线 Colab 主机）。 */
-function colabPoolLiveHosts(p, hostsById) {
-  const out = [], seen = new Set();
-  const warmHids = new Set((p.warm_cards || []).map(w => w.host_id).filter(Boolean));
-  for (const h of D.hosts || []) {
+/**
+ * 合并属于该 Colab 池的在线实例（同时覆盖 D.hosts 快照与尚未出现在 D.hosts 里的受管 warm_cards）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ */
+function colabPoolLiveEntries(p, hostsById) {
+  /** @type {Array<{host: any, wc: any, id: string}>} */
+  const out = [];
+  const seenHids = new Set();
+  const seenSessions = new Set();
+  const warmByHost = new Map();
+  for (const wc of p.warm_cards || []) {
+    if (wc?.host_id) warmByHost.set(wc.host_id, wc);
+  }
+  for (const h of /** @type {any[]} */ (D.hosts || [])) {
     if (!isEphemeralHost(h)) continue;
-    const matchPool = h.colab_pool === p.pool_id || warmHids.has(h.id) || (!h.colab_pool && !colabIsShared(p) && (h.kind === "colab" || !h.kind));
-    if (!matchPool || seen.has(h.id)) continue;
-    seen.add(h.id);
-    out.push(h);
+    const matchPool = h.colab_pool === p.pool_id || warmByHost.has(h.id) || (!h.colab_pool && !colabIsShared(p) && (h.kind === "colab" || !h.kind));
+    if (!matchPool || seenHids.has(h.id)) continue;
+    seenHids.add(h.id);
+    const wc = warmByHost.get(h.id) || null;
+    if (wc?.session_name) seenSessions.add(wc.session_name);
+    out.push({host: h, wc, id: h.id});
   }
   for (const wc of p.warm_cards || []) {
-    if (wc.host_id && hostsById.has(wc.host_id) && !seen.has(wc.host_id)) {
-      seen.add(wc.host_id);
-      out.push(hostsById.get(wc.host_id));
-    }
+    const hid = wc?.host_id || "";
+    const sname = wc?.session_name || "";
+    if (hid && seenHids.has(hid)) continue;
+    if (sname && seenSessions.has(sname)) continue;
+    const h = hid ? (hostsById.get(hid) || null) : null;
+    if (hid) seenHids.add(hid);
+    if (sname) seenSessions.add(sname);
+    out.push({host: h, wc, id: hid || sname || "colab-card"});
   }
   return out;
 }
 
-/** 54:46 左栏上方 .pm-sec（单人池精简态势；多人池每人一行 CU 占比条与占卡/排队，不限人数）。 */
-function colabMemberSec(p, liveHosts) {
+/**
+ * 兼容旧调用：返回属于该 Colab 池的在线主机/热卡数量视图列表。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ */
+function colabPoolLiveHosts(p, hostsById) {
+  return colabPoolLiveEntries(p, hostsById).map(x => x.host || {id: x.id, label: x.wc?.session_name || x.id, accel: x.wc?.accel, high_mem: x.wc?.high_mem, status: null});
+}
+
+/**
+ * 提取主机实时内存（limit 优先）与 CPU（cpu_used + cpu_quota/nproc 优先，兼容 cpu.used/cpu.total）。
+ * @param {any} h
+ */
+function colabHostMetrics(h) {
+  const info = h?.status?.info || null;
+  const mem = info?.mem || null;
+  const mTot = mem ? Number(mem.limit ?? mem.total ?? 0) : 0;
+  const mUsed = mem ? Number(mem.used ?? 0) : 0;
+  const cpuObj = info?.cpu || null;
+  const cUsed = info?.cpu_used != null ? Number(info.cpu_used) : (cpuObj?.used != null ? Number(cpuObj.used) : null);
+  const cTot = Number(info?.cpu_quota ?? info?.nproc ?? cpuObj?.total ?? 0);
+  const gpus = Array.isArray(info?.gpus) ? info.gpus : [];
+  return {mUsed, mTot, cUsed, cTot, gpus};
+}
+
+/**
+ * 54:46 左栏上方 .pm-sec（单人池精简态势；多人池每人一行 CU 占比条与占卡/排队，不限人数）。
+ * @param {any} p
+ * @param {Array<{host: any, wc: any, id: string}>} liveEntries
+ */
+function colabMemberSec(p, liveEntries) {
   const shared = colabIsShared(p);
   const stats = Array.isArray(p.member_stats) && p.member_stats.length
     ? p.member_stats
     : (p.members || [p.owner]).map(u => ({user: u, role: u === p.owner ? "owner" : "member", cu_total: 0, running: 0, queued: 0}));
   if (!shared) {
-    const runN = liveHosts.reduce((a, h) => a + jobsOf(h).length, 0) || p.job_counts?.running || 0;
+    const runN = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length || p.job_counts?.running || 0;
     const qN = p.waiting_total ?? p.job_counts?.queued ?? 0;
     const cuTot = Number(p.cu_summary?.total_cu || 0);
     const provTxt = p.provider_online ? "本机供给端在线" : "本机供给端未连入";
     return `<div class="pm-sec colab-solo-sec">
       <div class="pm-hd"><span class="sub" style="margin:0">单人池态势</span><span class="sp"></span><span class="badge ${p.provider_online ? "b-ok" : "b-mute"}">${provTxt}</span></div>
       <div class="colab-solo-grid sm">
-        <div class="colab-solo-cell"><span class="mut">在线槽位</span><b class="num">${liveHosts.length} / ${p.max_concurrent || 1}</b></div>
+        <div class="colab-solo-cell"><span class="mut">在线槽位</span><b class="num">${liveEntries.length} / ${p.max_concurrent || 1}</b></div>
         <div class="colab-solo-cell"><span class="mut">运行 / 排队</span><b class="num">${runN} / ${qN}</b></div>
         <div class="colab-solo-cell"><span class="mut">累计拆分 CU</span><b class="num">${g1(cuTot)}</b></div>
       </div>
@@ -458,76 +567,108 @@ function colabMemberSec(p, liveHosts) {
   </div>`;
 }
 
-/** 54:46 左栏下方 3 行紧凑水位（显存 / 内存 / CU 额度与 90 天批次，0 实例时干净提示无空烧风险）。 */
-function colabCompactResBars(p, liveHosts, now) {
-  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0;
-  for (const h of liveHosts) {
-    for (const g of h.status?.info?.gpus || []) {
+/**
+ * 54:46 左栏下方 3 行紧凑水位（显存 / 内存 / CU；短标签对齐防窄屏叠字，正确区分纯 CPU 实例与无在线实例）。
+ * @param {any} p
+ * @param {Array<{host: any, wc: any, id: string}>} liveEntries
+ * @param {number} now
+ */
+function colabCompactResBars(p, liveEntries, now) {
+  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0, hasGpuInst = false;
+  for (const item of liveEntries) {
+    const hm = colabHostMetrics(item.host);
+    if (hm.gpus.length > 0 || (item.wc?.accel && String(item.wc.accel).toUpperCase() !== "CPU")) hasGpuInst = true;
+    for (const g of hm.gpus) {
       vUsed += Number(g.used || 0);
       vTot += Number(g.total || 0);
     }
-    const mem = h.status?.info?.mem;
-    if (mem && mem.total > 0) {
-      mUsed += Number(mem.used || 0);
-      mTot += Number(mem.total || 0);
+    if (hm.mTot > 0) {
+      mUsed += hm.mUsed;
+      mTot += hm.mTot;
     }
   }
-  const hasInst = liveHosts.length > 0;
+  const hasInst = liveEntries.length > 0;
   const vPct = vTot > 0 ? Math.min(100, Math.round(100 * vUsed / vTot)) : 0;
   const mPct = mTot > 0 ? Math.min(100, Math.round(100 * mUsed / mTot)) : 0;
   const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
-  const rate = typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
-  const lots = Array.isArray(p.lots) ? p.lots : [];
-  const nextLot = lots[0] || null;
+  const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
+  const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
+  const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
+  const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const cuCap = Math.max(bal || 0, Number(p.subscription?.monthly_cu || 100), 100);
   const cuPct = bal != null ? Math.min(100, Math.round(100 * bal / cuCap)) : 0;
   const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
-  const cuVal = bal != null
-    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${nextLot?.exp_date ? ` · 最近到期 ${nextLot.exp_date}` : ""}`
-    : "未同步（运行 labmon colab sync）";
+  const cuShort = bal != null
+    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (nextLot?.exp_date ? ` · ${nextLot.exp_date}到期` : "")}`
+    : "未同步";
+  const cuTipParts = [
+    bal != null ? `当前余额：${g1(bal)} CU` : "尚未同步 CU 余额（运行 labmon colab sync）",
+    rate ? `消耗速率：${g1(rate)} CU/h` : "",
+    stale ? stale.tip : "",
+    exp ? exp.text : "",
+  ].filter(Boolean);
   const vRow = hasInst && vTot > 0
     ? `<div class="pres-row"><span class="pres-lbl">显存</span>${segBar([{w: vPct, bg: "#7F77DD"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${mb2g(vUsed)}/${mb2g(vTot)} G</span></div>`
-    : `<div class="pres-row"><span class="pres-lbl">显存</span><span class="sm mut">当前无在线实例（无空烧风险）</span></div>`;
+    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">显存</span><span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内槽位）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span></div>`;
   const mRow = hasInst && mTot > 0
     ? `<div class="pres-row"><span class="pres-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${g1(mUsed)}/${g1(mTot)} G</span></div>`
-    : `<div class="pres-row"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无待机扣费"}</span></div>`;
-  const cuRow = `<div class="pres-row"><span class="pres-lbl">CU 额度</span>${bal != null ? segBar([{w: cuPct, bg: cuLow ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs pres-bar"}) : ""}<span class="pres-val sm num nw${cuLow ? " bad" : ""}">${esc(cuVal)}</span></div>`;
+    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span></div>`;
+  const cuRow = bal != null
+    ? `<div class="pres-row" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span>${segBar([{w: cuPct, bg: cuLow ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num${cuLow ? " bad" : ""}">${esc(cuShort)}</span></div>`
+    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">CU</span><span class="sm mut">未同步（运行 <code>labmon colab sync</code>）</span></div>`;
   return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时水位与额度</span><span class="sp"></span>${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}</div><div class="pres-rows">${vRow}${mRow}${cuRow}</div></div>`;
 }
 
-/** Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话。 */
-function colabRacksSec(p, liveHosts, now) {
-  const warmByHost = new Map();
-  for (const wc of p.warm_cards || []) {
-    if (wc.host_id) warmByHost.set(wc.host_id, wc);
-  }
+/**
+ * Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话。
+ * @param {any} p
+ * @param {Array<{host: any, wc: any, id: string}>} liveEntries
+ * @param {number} now
+ */
+function colabRacksSec(p, liveEntries, now) {
   const cards = [];
-  for (const h of liveHosts) {
-    const wc = warmByHost.get(h.id) || null;
-    const reuseN = Number(wc?.reuse_count || h.reuse_count || 0);
-    const js = jobsOf(h);
+  for (const item of liveEntries) {
+    const h = item.host, wc = item.wc;
+    const isManaged = !!wc;
+    const hid = h?.id || wc?.host_id || item.id;
+    const label = h?.label || wc?.session_name || hid;
+    const reuseN = Number(wc?.reuse_count || h?.reuse_count || 0);
+    const js = h ? jobsOf(h) : [];
     const curJ = js[0] || null;
-    const gpus = h.status?.info?.gpus || [];
-    const mem = h.status?.info?.mem;
-    const cpu = h.status?.info?.cpu;
-    const specTxt = [wc?.accel || h.accel || h.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
+    const hm = colabHostMetrics(h);
+    const gpus = hm.gpus;
+    const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
     const reuseBadge = reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
-    const phaseBadge = typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
+    const phaseBadge = h && typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
     const stBadge = wc?.kill_stage
       ? `<span class="badge b-warn tag-sm">${esc(colabKillStageLabel(wc.kill_stage))}</span>`
       : phaseBadge
       ? phaseBadge
+      : wc?.state === "launching"
+      ? `<span class="badge b-warn tag-sm">启动中</span>`
+      : wc?.state === "start_pending"
+      ? `<span class="badge b-warn tag-sm">接单中</span>`
+      : wc?.state === "releasing"
+      ? `<span class="badge b-warn tag-sm">释放中</span>`
       : wc?.state === "warm_idle"
       ? `<span class="badge b-ok tag-sm">热卡待命</span>`
-      : curJ ? `<span class="badge b-acc tag-sm">运行中</span>`
+      : curJ || wc?.state === "busy" ? `<span class="badge b-acc tag-sm">运行中</span>`
       : `<span class="badge b-mute tag-sm">在线</span>`;
+
+    const qProj = wc?.project || wc?.current_project || curJ?.project || h?.project || "";
+    const qJobs = wc?.jobs_name || wc?.current_jobs || curJ?.queue || "";
+    const qJob = wc?.job_name || wc?.current_job || curJ?.name || "";
+    const qUser = wc?.submitted_by || wc?.current_user || "";
+    const qAid = wc?.attempt_id || curJ?.attempt_id || "";
+    const activeJobLabel = qProj && qJob ? `${qProj}/${qJob}` : (curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : "");
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
           const uPct = g.util != null ? Math.max(0, Math.min(100, Number(g.util))) : 0;
           const vPct = g.total > 0 ? Math.max(0, Math.min(100, 100 * Number(g.used || 0) / Number(g.total))) : 0;
-          const lbl = curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : "空闲";
-          const bg = curJ ? color(curJ.project) : "var(--ok)";
-          return `<div class="pslot ${curJ ? "run" : "free"}"${curJ ? ` style="--sc:${bg}"` : ""}>
+          const lbl = activeJobLabel || "空闲";
+          const isBusy = !!activeJobLabel;
+          const bg = isBusy ? color(qProj || curJ?.project) : "var(--ok)";
+          return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}>
             <div class="ps-top"><span class="ps-id num">#${i}</span><span class="ps-nm">${esc(lbl)}</span></div>
             <div class="ps-bars">
               <div class="ps-brow"><span class="ps-blbl">算</span>${segBar([{w: uPct, bg}], {cls: "bar ps-bar ps-bar-u"})}<span class="ps-bval num">${g.util != null ? `${Math.round(uPct)}%` : "—"}</span></div>
@@ -535,31 +676,37 @@ function colabRacksSec(p, liveHosts, now) {
             </div>
           </div>`;
         }).join("")}</div>`
-      : `<div class="prc-empty sm mut">${curJ ? `运行中：${esc(curJ.name)}` : "纯 CPU 实例 · 在线"}</div>`;
+      : `<div class="prc-empty sm mut">${activeJobLabel ? `运行中：${esc(activeJobLabel)}` : (wc?.accel && String(wc.accel).toUpperCase() !== "CPU" ? `${esc(wc.accel)} 热卡 · ${wc.state === "warm_idle" ? "待命" : "等待主机上报"}` : "纯 CPU 实例 · 在线")}</div>`;
     const resRows = [];
-    if (cpu && cpu.total > 0) {
-      const cPct = cpu.used != null ? Math.min(100, 100 * cpu.used / cpu.total) : 0;
-      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${segBar([{w: cPct, bg: "var(--ok)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${cpu.used != null ? g1(cpu.used) : "—"}/${g1(cpu.total)} 核</span></div>`);
+    if (hm.cTot > 0) {
+      const cPct = hm.cUsed != null ? Math.min(100, 100 * hm.cUsed / hm.cTot) : 0;
+      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${segBar([{w: cPct, bg: "var(--ok)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${hm.cUsed != null ? g1(hm.cUsed) : "—"}/${g1(hm.cTot)} 核</span></div>`);
     }
-    if (mem && mem.total > 0) {
-      const mPct = Math.min(100, 100 * (mem.used || 0) / mem.total);
-      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(mem.used || 0)}/${g1(mem.total)} G</span></div>`);
+    if (hm.mTot > 0) {
+      const mPct = Math.min(100, 100 * hm.mUsed / hm.mTot);
+      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(hm.mUsed)}/${g1(hm.mTot)} G</span></div>`);
     }
-    const qProj = wc?.current_project || curJ?.project || h.project || "";
-    const qJobs = wc?.current_jobs || curJ?.queue || "colab.txt";
-    const qJob = wc?.current_job || curJ?.name || "";
-    const qAid = wc?.attempt_id || curJ?.attempt_id || "";
-    const ltBtn = qProj && qJob ? logTailBtn({project: qProj, host: p.pool_id, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}) : "";
-    const canCtl = LIVE && (p.is_owner || !wc?.current_user || String(wc.current_user).toLowerCase() === String(ME?.name || "").toLowerCase());
-    const stopKeepBtn = canCtl && qProj && qJob
+    const hasTaskId = !!(qProj && qJobs && qJob);
+    const ltBtn = hasTaskId ? logTailBtn({project: qProj, host: p.pool_id, jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}) : "";
+    const canCtl = LIVE && (p.is_owner || !qUser || String(qUser).toLowerCase() === String(ME?.name || "").toLowerCase());
+    const stopKeepBtn = canCtl && hasTaskId
       ? `<button type="button" class="btn mini-btn" data-cp-act="kill-keep" data-cpid="${esc(p.pool_id)}" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}">停单保卡</button>` : "";
-    const relBtn = canCtl
-      ? `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(h.id)}" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}">释卡</button>` : "";
+    let relBtn = "";
+    if (canCtl) {
+      if (hasTaskId) {
+        relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="${isManaged ? "1" : "0"}" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}">释卡</button>`;
+      } else if (isManaged) {
+        relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(wc?.state === "warm_idle" ? "热卡当前待命，空闲超时后会自动释放" : "尚未确认运行任务身份，暂不可直接释卡")}>释卡</button>`;
+      } else if (h) {
+        relBtn = `<button type="button" class="btn mini-btn dz" data-cp-act="release" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="0">释卡</button>`;
+      }
+    }
+    const dotBg = h ? hostDot(h) : (wc?.state === "releasing" ? "var(--warn)" : "var(--ok)");
     cards.push(`<div class="prc">
-      <div class="prc-hd"><span class="cdot" style="background:${hostDot(h)}"></span><b class="prc-nm">${esc(h.label || h.id)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span>${reuseBadge}${stBadge}</div>
+      <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(label)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span>${reuseBadge}${stBadge}</div>
       ${slotHtml}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
-      <div class="prc-ft"><span class="sm mut">${esc(wc?.current_user ? `使用人：${wc.current_user}` : h.id)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
+      <div class="prc-ft"><span class="sm mut">${esc(qUser ? `使用人：${qUser}` : hid)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
     </div>`);
   }
   for (const s of p.adoptable_sessions || []) {
@@ -574,26 +721,35 @@ function colabRacksSec(p, liveHosts, now) {
     </div>`);
   }
   const fKey = `colab-racks:${p.pool_id}`;
-  const isOpen = COLAB_FOLDS.has(fKey) || cards.length > 0;
+  const savedFold = ST.get("cardOpen", {})[fKey];
+  const isOpen = savedFold !== undefined ? !!savedFold : cards.length > 0;
   const body = cards.length
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">当前没有在线 Colab 实例；向 <code>${esc(p.pool_id)}</code> 提交任务后会自动按需申请并在空闲超时后释放。</div>`;
-  const sumTxt = `在线 ${liveHosts.length} 台${(p.adoptable_sessions || []).length ? ` · 可收编 ${p.adoptable_sessions.length} 台` : ""}`;
+  const sumTxt = `在线 ${liveEntries.length} 台${(p.adoptable_sessions || []).length ? ` · 可收编 ${p.adoptable_sessions.length} 台` : ""}`;
   return `<details class="dfold pool-racks-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>在线 Colab 实例</b><span class="sm mut num">${esc(sumTxt)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
+    <summary><b>在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
     <div class="pool-racks-body">${body}</div>
   </details>`;
 }
 
+/** @param {string} stage */
 function colabKillStageLabel(stage) {
   const m = {accepted: "已受理停止", exited: "任务已退出", cleaned: "卡已清空待命", released: "已释卡"};
   return m[String(stage || "")] || String(stage || "停止中");
 }
 
-/** 底部第 3 块之二：默认折叠「CU 额度批次与扣费明细」（90 天 FIFO 批次 + 多人共享池按笔拆账表）。 */
+/**
+ * 底部第 3 块之二：默认折叠「CU 额度批次与扣费明细」（池主展示 90 天 FIFO 批次 + 拆账表；非池主仅展示脱敏拆账表）。
+ * @param {any} p
+ * @param {number} now
+ */
 function colabCuFoldSec(p, now) {
-  const lots = Array.isArray(p.lots) ? p.lots : [];
-  const lotsHtml = lots.length ? colabLotsHtml({lots}, now) : `<div class="sm mut">暂无 90 天有效期批次记录；同步余额或填写月度订阅后自动展示。</div>`;
+  const isOwner = !!p.is_owner;
+  const lots = isOwner && Array.isArray(p.lots) ? p.lots : [];
+  const lotsHtml = isOwner
+    ? (lots.length ? colabLotsHtml({lots, subscription: p.subscription, showSingle: true}, now) : `<div class="sm mut">暂无 90 天有效期批次记录；同步余额或填写月度订阅后自动展示。</div>`)
+    : "";
   const ledger = p.cu_summary || {};
   const rows = Array.isArray(ledger.rows) ? ledger.rows : [];
   const kindLabel = k => ({pool_job: "池任务", pool_idle: "热卡待命", personal: "池主自用", external: "手工外部"})[k] || k || "—";
@@ -606,21 +762,28 @@ function colabCuFoldSec(p, now) {
       <td class="sm nw"><span class="badge b-mute tag-sm">${esc(kindLabel(r.kind))}</span></td>
       <td class="r sm num nw">${g1(r.cu)} CU</td>
     </tr>`).join("");
-    tblHtml = `<div class="sub" style="margin-top:10px">${colabIsShared(p) ? "按人按笔自动拆账明细" : "近期 CU 扣费明细"}（估算汇总 ${g1(ledger.total_cu || 0)} CU）</div>
+    tblHtml = `<div class="sub" style="margin-top:${isOwner ? "10px" : "2px"}">${colabIsShared(p) ? "按人按笔自动拆账明细" : "近期 CU 扣费明细"}（估算汇总 ${g1(ledger.total_cu || 0)} CU）</div>
       <div class="scroll"><table class="dku"><tr><th>结算时间</th><th>成员</th><th>项目 / 任务</th><th>类型</th><th class="r">分摊 CU</th></tr>${trs}</table></div>`;
   } else {
-    tblHtml = `<div class="sm mut" style="margin-top:8px">暂无已结算的 CU 拆账记录。</div>`;
+    tblHtml = `<div class="sm mut" style="margin-top:${isOwner ? "8px" : "2px"}">暂无已结算的 CU 拆账记录。</div>`;
   }
   const fKey = `colab-cu:${p.pool_id}`;
-  const isOpen = COLAB_FOLDS.has(fKey);
-  const sumNote = `${lots.length ? `${lots.length} 个有效批次` : "无批次"}${rows.length ? ` · 近期 ${rows.length} 笔` : ""}`;
+  const isOpen = !!ST.get("cardOpen", {})[fKey];
+  const titleTxt = isOwner ? "CU 额度批次与扣费明细" : "CU 扣费与按人拆账明细";
+  const sumNote = isOwner
+    ? `${lots.length ? `${lots.length} 个有效批次` : "无批次"}${rows.length ? ` · 近期 ${rows.length} 笔` : ""}`
+    : (rows.length ? `近期 ${rows.length} 笔` : "暂无扣费记录");
   return `<details class="dfold colab-cu-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>CU 额度批次与扣费明细</b><span class="sm mut num">${esc(sumNote)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
+    <summary><b>${titleTxt}</b><span class="sm mut num">${esc(sumNote)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
     <div class="colab-cu-body">${lotsHtml}${tblHtml}</div>
   </details>`;
 }
 
-/** 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 尾日志动作）。 */
+/**
+ * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 尾日志动作）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ */
 function colabQueueSec(p, hostsById) {
   const items = Array.isArray(p.waiting) ? p.waiting : [];
   const total = p.waiting_total ?? items.length;
@@ -644,13 +807,18 @@ function colabQueueSec(p, hostsById) {
   </div>`;
 }
 
-/** 单张 Colab 池主卡（1:1 复刻新版算力池 .card.pool-card）。 */
+/**
+ * 单张 Colab 池主卡（1:1 复刻新版算力池 .card.pool-card）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ * @param {number} now
+ */
 function colabPoolCard(p, hostsById, now) {
   const shared = colabIsShared(p);
-  const liveHosts = colabPoolLiveHosts(p, hostsById);
+  const liveEntries = colabPoolLiveEntries(p, hostsById);
   const maxC = Math.max(1, Number(p.max_concurrent || 1));
-  const runSlots = liveHosts.filter(h => jobsOf(h).length > 0).length;
-  const warmIdleSlots = Math.max(0, liveHosts.length - runSlots);
+  const runSlots = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length;
+  const warmIdleSlots = Math.max(0, liveEntries.length - runSlots);
   const grabSub = Number(p.grab_summary?.submitting || 0);
   const extCnt = (p.adoptable_sessions || []).length;
   const barDenom = Math.max(maxC, runSlots + warmIdleSlots + grabSub + extCnt, 1);
@@ -669,7 +837,7 @@ function colabPoolCard(p, hostsById, now) {
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
   const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
-  const topRightStat = `${balTxt}${rateTxt} · 槽位 ${liveHosts.length}/${maxC}`;
+  const topRightStat = `${balTxt}${rateTxt} · 槽位 ${liveEntries.length}/${maxC}`;
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : "池详情"}</button>`;
 
   const exp = colabExpireFor({expire_at: p.expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -683,13 +851,13 @@ function colabPoolCard(p, hostsById, now) {
   // 仅在自动抢卡暂停或存在待核对实例时浮出 1 条 lanbar 提示条，正常态零主屏干扰
   const att = p.grab_attention;
   const attBar = att
-    ? `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(att.title)}</b><span>${esc(att.msg)}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">查看与恢复</button></div>`
+    ? `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(att.title)}</b><span>${esc(colabFriendlyErr(att.msg, "请打开抢卡状态抽屉查看详情并恢复"))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">查看与恢复</button></div>`
     : "";
 
-  const leftBodyHtml = colabMemberSec(p, liveHosts) + colabCompactResBars(p, liveHosts, now);
+  const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
   const rightHistHtml = colabHistPanel(p);
   const bottomHtml = colabQueueSec(p, hostsById)
-    + colabRacksSec(p, liveHosts, now)
+    + colabRacksSec(p, liveEntries, now)
     + colabPoolDriveSec(p, {fold: true})
     + colabCuFoldSec(p, now);
 
@@ -717,7 +885,9 @@ function colabPage() {
   colabHistClear();
   const pools = colabPoolsList();
   const now = D.generated || Date.now() / 1000;
-  const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
+  /** @type {Map<string, any>} */
+  const hostsById = new Map();
+  for (const h of /** @type {any[]} */ (D.hosts || [])) hostsById.set(h.id, h);
   const msg = CMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   if (!pools.length) {
     const owner = ME?.name || "me";
@@ -727,7 +897,7 @@ function colabPage() {
   }
   let s = msg;
   if (pools.length > 1) {
-    const totSlots = pools.reduce((a, p) => a + colabPoolLiveHosts(p, hostsById).length, 0);
+    const totSlots = pools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
     const totMax = pools.reduce((a, p) => a + (p.max_concurrent || 1), 0);
     const totQ = pools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
     const totBal = pools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
@@ -738,8 +908,10 @@ function colabPage() {
 }
 
 /* ---------- 工作台全站统一「任务实时尾日志」右侧抽屉（#/log-tail?...） ---------- */
-let WLT = null; // {key, q, loading, data, err, autoScroll, fetchedAt, reqId}
+/** @type {{key: string, q: any, loading: boolean, data: any, err: string | null, autoScroll: boolean, fetchedAt: number | null, reqId: number} | null} */
+let WLT = null;
 function logTailLeave() { WLT = null; }
+/** @param {Record<string, any>} q */
 function logTailOpenHash(q) {
   const n = logTailNorm(q);
   const p = new URLSearchParams();
@@ -767,20 +939,18 @@ async function logTailRefreshWork() {
       st.data = res;
       st.err = null;
     } else {
-      st.data = res.offline ? {offline: true, artifact_dir: res.artifact_dir || st.q.artifact_dir || "", note: res.error} : null;
-      st.err = res.error || "读取尾日志失败";
+      st.data = res.offline ? {offline: true, online: false, artifact_dir: res.artifact_dir || st.q.artifact_dir || "", offline_notice: res.error, note: res.error} : null;
+      st.err = colabFriendlyErr(res.error, "读取尾日志失败");
     }
   } catch (e) {
     if (WLT !== st || st.reqId !== rid) return;
     st.loading = false;
-    st.err = e?.message || String(e);
+    st.err = colabFriendlyErr(e?.message || e, "读取尾日志失败");
   }
   render(false);
-  if (st.autoScroll) {
-    const pre = document.getElementById("logtail-pre");
-    if (pre) pre.scrollTop = pre.scrollHeight;
-  }
+  if (st.data?.text) logTailFillPre(st.data.text, st.autoScroll !== false, document.getElementById("drw-pane"));
 }
+/** @param {string} rawQuery */
 function logTailDrawer(rawQuery) {
   const qs = Object.fromEntries(new URLSearchParams(rawQuery || ""));
   const q = logTailNorm(qs);
@@ -796,18 +966,35 @@ function logTailDrawer(rawQuery) {
 }
 
 /* ---------- 「编辑 Colab 池」右侧抽屉（#/colab/edit/<pool_id>，复刻 poolDrawer 风格） ---------- */
-let CED = null; // {pid, visit, busy, err, note, advOpen, pickQ, form, origMembers, tokenOnce, hostView, hostLoading}
+/** @type {any} */
+let CED = null; // {pid, visit, busy, err, note, advOpen, pickQ, form, origForm, origMembers, tokenOnce, hostView, hostLoading}
 function colabEditLeave() { CED = null; }
+/** @param {string} pid */
 function colabEditInit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid) || {
     pool_id: pid, owner: pid.replace(/^colab:/, ""), label: `${pid.replace(/^colab:/, "")} 的 Colab 池`,
-    members: [pid.replace(/^colab:/, "")], is_owner: true, max_concurrent: 1, gpu_order: ["A100", "L4", "T4"],
+    members: [pid.replace(/^colab:/, "")], is_owner: true, max_concurrent: 1, gpu_order: [],
     high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
-    subscription: null, expire_at: null, provider_online: false, provider_info: null,
+    subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
   };
   const ownerLow = String(p.owner || "").toLowerCase();
   const extraMems = (p.members || []).filter(m => String(m).toLowerCase() !== ownerLow);
   const sub = p.subscription || {};
+  const initForm = {
+    label: String(p.label || ""),
+    max_concurrent: String(p.max_concurrent ?? 1),
+    gpu_order: Array.isArray(p.gpu_order) ? [...p.gpu_order] : [],
+    high_mem: !!p.high_mem,
+    default_timeout_min: String(p.default_timeout_min ?? 360),
+    default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
+    idle_release_s: String(p.idle_release_s ?? 300),
+    require_drive_sync: !!p.require_drive_sync,
+    members: [...extraMems],
+    expire_at: String(p.expire_at || ""),
+    sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
+    sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
+    sub_start_date: String(sub.start_date || ""),
+  };
   CED = {
     pid,
     visit: Date.now(),
@@ -820,39 +1007,30 @@ function colabEditInit(pid) {
     hostView: null,
     hostLoading: false,
     origMembers: [...extraMems],
-    form: {
-      label: p.label || "",
-      max_concurrent: Number(p.max_concurrent || 1),
-      gpu_order: Array.isArray(p.gpu_order) && p.gpu_order.length ? [...p.gpu_order] : ["A100", "L4", "T4"],
-      high_mem: !!p.high_mem,
-      default_timeout_min: Number(p.default_timeout_min || 360),
-      default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
-      idle_release_s: Number(p.idle_release_s ?? 300),
-      require_drive_sync: !!p.require_drive_sync,
-      members: [...extraMems],
-      expire_at: p.expire_at || "",
-      sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
-      sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
-      sub_start_date: sub.start_date || "",
-    },
+    origForm: {...initForm, gpu_order: [...initForm.gpu_order]},
+    form: initForm,
   };
   if (LIVE && p.is_owner) extCandsNeed();
   if (LIVE) colabLoadHostView(pid);
 }
+/** @param {string} pid */
 async function colabLoadHostView(pid) {
   const st = CED && CED.pid === pid ? CED : null;
   if (st) st.hostLoading = true;
   try {
-    const r = await api(`api/colab/pools/${encodeURIComponent(pid)}/host`, {cache: "no-store"});
+    const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"});
     const j = await r.json().catch(() => ({}));
-    if (r.ok && CED && CED.pid === pid) CED.hostView = j;
+    if (r.ok && CED && CED === st) CED.hostView = j;
   } catch (e) {}
-  if (CED && CED.pid === pid) { CED.hostLoading = false; render(false); }
+  if (CED && CED === st) { CED.hostLoading = false; render(false); }
 }
+/** @param {any} f */
 function colabAdvSummary(f) {
   const gpus = (f.gpu_order || []).length ? f.gpu_order.join("→") : "默认";
-  return `${gpus}${f.high_mem ? " · 高内存" : ""} · 超时 ${f.default_timeout_min}m · 空闲 ${Math.round((f.idle_release_s || 0) / 60)}m 释卡`;
+  const idleM = Math.round((Number(f.idle_release_s) || 0) / 60);
+  return `${gpus}${f.high_mem ? " · 高内存" : ""} · 超时 ${f.default_timeout_min || 360}m · 空闲 ${idleM}m 释卡`;
 }
+/** @param {string} pid */
 function colabEditDrawer(pid) {
   if (!CED || CED.pid !== pid) colabEditInit(pid);
   const st = CED, f = st.form;
@@ -872,59 +1050,74 @@ function colabEditDrawer(pid) {
   const gpuAddChips = isOwner && unusedGpus.length
     ? `<div class="colab-gpu-add"><span class="sm mut">添加规格：</span>${unusedGpus.map(g => `<button type="button" class="btn mini-btn" data-ced="gpu-add" data-v="${esc(g)}"${st.busy ? " disabled" : ""}>+ ${esc(g)}</button>`).join("")}</div>`
     : "";
+  const effTargets = Array.isArray(st.hostView?.targets) ? st.hostView.targets : [];
+  const effTargetNote = effTargets.length
+    ? `<div class="sm mut" style="margin-top:6px">当前生效抢卡档位：${effTargets.map(t => `${esc(t.accel || "GPU")}${t.high_mem ? "(高内存)" : ""}`).join(" → ")}</div>`
+    : "";
 
   const basicSec = `<section class="card"><div class="chd"><b>基础配置</b><code class="sm">${esc(pid)}</code></div>
     <div class="aform">
-      <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="40" autocomplete="off"${dis}></label>
-      <label>最大并发实例数（1–8）<input class="ain" type="number" min="1" max="8" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}></label>
+      <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
+      <label>最大并发实例数（1–16）<input class="ain" type="number" min="1" max="16" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}></label>
     </div>
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
       <summary><b>高级策略</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body">
         <div>
-          <div class="sm mut" style="margin-bottom:5px">GPU 优先顺位（按顺序自动尝试，高优先级无卡时顺延）</div>
-          <div class="colab-gpu-list">${gpuRows || `<div class="sm mut">未限定（按默认顺位）</div>`}</div>
+          <div class="sm mut" style="margin-bottom:5px">GPU 优先顺位（留空则按默认顺位；按顺序自动尝试，高优先级无卡时顺延）</div>
+          <div class="colab-gpu-list">${gpuRows || `<div class="sm mut">未限定（按系统默认顺位）</div>`}</div>
           ${gpuAddChips}
+          ${effTargetNote}
         </div>
         <div class="aform" style="margin-top:10px">
           <label class="pop-ck"><input type="checkbox" data-cedf="high_mem"${f.high_mem ? " checked" : ""}${dis}> 优先申请高内存实例</label>
           <label class="pop-ck"><input type="checkbox" data-cedf="require_drive_sync"${f.require_drive_sync ? " checked" : ""}${dis}> 切单/释卡前要求确认 Google Drive 同步完成</label>
-          <label>默认单任务超时（分钟）<input class="ain" type="number" min="1" max="1440" data-cedf="default_timeout_min" value="${esc(f.default_timeout_min)}"${dis}></label>
-          <label>默认单任务 CU 预算上限（留空不限）<input class="ain" type="number" min="0.1" step="0.5" data-cedf="default_max_cu" value="${esc(f.default_max_cu)}" placeholder="如 25"${dis}></label>
-          <label>热卡空闲自动释卡时长（秒，0 为立即释卡）<input class="ain" type="number" min="0" max="7200" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}"${dis}></label>
+          <label>默认单任务超时（1–1440 分钟）<input class="ain" type="number" min="1" max="1440" step="1" data-cedf="default_timeout_min" value="${esc(f.default_timeout_min)}"${dis}></label>
+          <label>默认单任务 CU 预算上限（0.1–100000，留空不限）<input class="ain" type="number" min="0.1" max="100000" step="0.5" data-cedf="default_max_cu" value="${esc(f.default_max_cu)}" placeholder="如 25"${dis}></label>
+          <label>热卡空闲自动释卡时长（0–3600 秒，0 为立即释卡）<input class="ain" type="number" min="0" max="3600" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}"${dis}></label>
         </div>
       </div>
     </details>
   </section>`;
+
+  const nextMemSet = new Set(f.members.map(x => String(x).toLowerCase()));
+  const removingMems = st.origMembers.filter(m => !nextMemSet.has(String(m).toLowerCase()));
+  const rmWarnHtml = isOwner && removingMems.length
+    ? `<div class="rn-err sm" style="margin-top:8px">保存后将立即移出成员：<b>${esc(removingMems.join("、"))}</b>。被移出后这人将立即失去本池访问权限，其在 Google Drive 中的既有目录会保留为离池残留供池主核对。</div>`
+    : "";
 
   const memSec = `<section class="card"><div class="chd"><b>互信成员管理</b><span class="badge ${f.members.length ? "b-acc" : "b-mute"}">${f.members.length ? `共 ${f.members.length + 1} 人共享` : "当前单人池"}</span></div>
     <div class="sm mut" style="margin-bottom:8px">池主 <b>${esc(owner)}</b> 默认拥有本池全部权限；可自由多选添加或移除多位互信成员（不设人数上限），加入后即可使用 <code>${esc(pid)}</code> 并按人自动拆账。</div>
     ${isOwner
       ? renderUserPicker({key: "colab_members", mode: "multi", selected: f.members, exclude: owner, query: st.pickQ, disabled: !LIVE || st.busy, emptyText: "没有可添加的其他账号"})
       : `<div class="sm">当前成员：<b>${esc((p?.members || [owner]).join("、"))}</b></div>`}
-    <div class="rn-state sm" style="margin-top:8px">Google Drive 原生共享目录提示：新增成员后，池主可在 Google Drive 中将本池根目录（<code>labmon/colab-pools/${esc(owner)}/</code>）原生共享给新成员各自的 Google 账号，方便各自就近读取产物与公共资产。</div>
+    ${rmWarnHtml}
+    <div class="rn-state sm" style="margin-top:8px">Google Drive 原生共享目录提示：新增成员后，池主可在 Google Drive 中将本池根目录原生共享给新成员各自的 Google 账号，方便各自就近读取产物与公共资产。</div>
   </section>`;
 
-  const subSec = isOwner ? `<section class="card"><div class="chd"><b>月度订阅与到期提醒</b></div>
+  const showManualExp = p?.pre_open !== false;
+  const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>月度订阅与到期提醒</b><span class="sp"></span>
+      <span class="colab-sub-presets sm"><span class="mut">快捷填入：</span><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="100"${dis}>Pro 100 CU</button><button type="button" class="btn mini-btn" data-ced="sub-preset" data-cu="500"${dis}>Pro+ 500 CU</button></span>
+    </div>
     <div class="aform">
-      <label>每月发放日（1–31，留空不设订阅）<input class="ain" type="number" min="1" max="31" data-cedf="sub_grant_day" value="${esc(f.sub_grant_day)}" placeholder="如 15"${dis}></label>
-      <label>每期月度赠额（CU）<input class="ain" type="number" min="1" max="100000" step="1" data-cedf="sub_monthly_cu" value="${esc(f.sub_monthly_cu)}" placeholder="如 100 或 500"${dis}></label>
+      <label>每月发放日（1–31，留空不设订阅）<input class="ain" type="number" min="1" max="31" step="1" data-cedf="sub_grant_day" value="${esc(f.sub_grant_day)}" placeholder="如 15"${dis}></label>
+      <label>每期月度赠额（CU，留空不设订阅）<input class="ain" type="number" min="0.01" max="100000" step="any" data-cedf="sub_monthly_cu" value="${esc(f.sub_monthly_cu)}" placeholder="如 100 或 500"${dis}></label>
       <label>首期订阅日（可选 YYYY-MM-DD）<input class="ain" type="date" data-cedf="sub_start_date" value="${esc(f.sub_start_date)}"${dis}></label>
-      <label>手动余额到期日（可选，未配订阅时生效）<input class="ain" type="date" data-cedf="expire_at" value="${esc(f.expire_at)}"${dis}></label>
+      ${showManualExp ? `<label>${p?.subscription ? "额外余额到期日（可选）" : "记账前余额到期日（可选）"}<input class="ain" type="date" data-cedf="expire_at" value="${esc(f.expire_at)}"${dis}></label>` : ""}
     </div>
   </section>` : "";
 
   const provOnline = !!(st.hostView?.provider?.online ?? p?.provider_online);
-  const provHasTok = !!(st.hostView?.provider?.has_token ?? p?.provider_info?.has_token);
-  const startCmd = `labmon colab provider run --pool ${pid}`;
+  const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
+  const startCmd = `labmon colab host run --pool ${pid}`;
   const provSec = isOwner ? `<section class="card"><div class="chd"><b>本机供给端</b><span class="badge ${provOnline ? "b-ok" : "b-mute"}">${provOnline ? "在线" : "未连入"}</span></div>
     <div class="sm mut">自动抢卡与手工热卡收编由池主本机供给端守护进程执行（看板不保存你的 Google 账号凭据）。</div>
     <div class="storage-note-cmd" style="margin-top:8px"><code>${esc(startCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(startCmd)}">复制启动命令</button></div>
     <div class="rn" style="margin-top:8px">
-      <button type="button" class="btn mini-btn" data-ced="tok-issue"${dis}>${provHasTok ? "轮换供给端令牌" : "生成供给端令牌"}</button>
-      ${provHasTok ? `<button type="button" class="btn mini-btn dz" data-ced="tok-revoke"${dis}>撤销令牌</button>` : ""}
+      <button type="button" class="btn mini-btn" data-ced="tok-issue"${dis}>${provConfigured ? "轮换供给端令牌" : "生成供给端令牌"}</button>
+      ${provConfigured ? `<button type="button" class="btn mini-btn dz" data-ced="tok-revoke"${dis}>撤销令牌</button>` : ""}
     </div>
-    ${st.tokenOnce ? `<div class="rn-state secret" style="margin-top:8px"><div><b>一次性供给端令牌（仅本次展示）：</b></div><code>${esc(st.tokenOnce)}</code> <button type="button" class="btn mini-btn" data-copy="${esc(st.tokenOnce)}">复制令牌</button></div>` : ""}
+    ${st.tokenOnce ? `<div class="rn-state secret" style="margin-top:8px"><div><b>一次性供给端令牌（仅本次展示）：</b></div><code class="v">${esc(st.tokenOnce)}</code><button type="button" class="btn mini-btn" data-copy="${esc(st.tokenOnce)}">复制令牌</button></div>` : ""}
   </section>` : "";
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
@@ -938,6 +1131,7 @@ function colabEditDrawer(pid) {
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
 }
 
+/** @param {HTMLInputElement} el */
 function colabEditInput(el) {
   if (!CED) return;
   const k = el.dataset.cedf;
@@ -948,10 +1142,12 @@ function colabEditInput(el) {
     render(false);
     return;
   }
-  CED.form[k] = el.type === "number" && k !== "default_max_cu" && !k.startsWith("sub_")
-    ? Number(el.value)
-    : el.value;
+  CED.form[k] = el.value;
 }
+/**
+ * @param {string} act
+ * @param {string} u
+ */
 function colabEditUserPick(act, u) {
   if (!CED || CED.busy) return;
   const f = CED.form;
@@ -968,14 +1164,87 @@ function colabEditUserPick(act, u) {
   } else if (act === "all") {
     const owner = CED.pid.replace(/^colab:/, "");
     const list = userPickerFiltered(extCandsList() || [], {exclude: owner, query: CED.pickQ || "", selected: f.members});
-    f.members = list.map(x => x.name);
+    // 与已选成员取并集去重，绝不因搜索筛选抹掉未命中的既有成员
+    const seen = new Set(f.members.map(x => String(x).toLowerCase()));
+    const merged = [...f.members];
+    for (const item of list) {
+      const k = String(item.name || "").toLowerCase();
+      if (k && !seen.has(k)) { seen.add(k); merged.push(item.name); }
+    }
+    f.members = merged;
     render(false);
   }
 }
+
+/**
+ * 校验并提取待提交的脏配置项与订阅变更，返回 {err, cfgPatch, subPatch}。
+ * @param {any} st
+ */
+function colabValidateEditForm(st) {
+  const f = st.form, orig = st.origForm;
+  const labelStr = String(f.label || "").trim();
+  if (labelStr.length > 60) return {err: "池显示名称最多 60 个字符"};
+  const maxCStr = String(f.max_concurrent ?? "").trim();
+  if (!/^\d+$/.test(maxCStr) || Number(maxCStr) < 1 || Number(maxCStr) > 16) return {err: "并发上限须为 1–16 的整数"};
+  const toStr = String(f.default_timeout_min ?? "").trim();
+  if (!/^\d+$/.test(toStr) || Number(toStr) < 1 || Number(toStr) > 1440) return {err: "默认超时须为 1–1440 的整数分钟"};
+  const idleStr = String(f.idle_release_s ?? "").trim();
+  if (!/^\d+$/.test(idleStr) || Number(idleStr) < 0 || Number(idleStr) > 3600) return {err: "空闲释卡时长须为 0–3600 的整数秒"};
+  const maxCuStr = String(f.default_max_cu ?? "").trim();
+  const maxCu = maxCuStr === "" ? null : Number(maxCuStr);
+  if (maxCu !== null && (!Number.isFinite(maxCu) || maxCu < 0.1 || maxCu > 100000)) return {err: "单任务 CU 预算上限须为 0.1–100000 的正数"};
+
+  const gdStr = String(f.sub_grant_day ?? "").trim();
+  const mcuStr = String(f.sub_monthly_cu ?? "").trim();
+  const startStr = String(f.sub_start_date ?? "").trim();
+  if ((gdStr || mcuStr || startStr) && !(gdStr && mcuStr)) {
+    return {err: "请同时填写每月发放日和每期月度赠额，或全部留空以清除订阅"};
+  }
+  /** @type {Record<string, any>} */
+  const subPatch = {};
+  if (gdStr && mcuStr) {
+    const gd = Number(gdStr), mcu = Number(mcuStr);
+    if (!/^\d+$/.test(gdStr) || !Number.isInteger(gd) || gd < 1 || gd > 31) return {err: "每月发放日须为 1–31 的整数"};
+    if (!Number.isFinite(mcu) || mcu < 0.01 || mcu > 100000) return {err: "每期月度赠额须大于 0 且不超过 100000 CU"};
+    if (startStr && !/^\d{4}-\d{2}-\d{2}$/.test(startStr)) return {err: "首期订阅日须为 YYYY-MM-DD 格式"};
+    if (gdStr !== orig.sub_grant_day || mcuStr !== orig.sub_monthly_cu || startStr !== orig.sub_start_date) {
+      subPatch.subscription = {grant_day: gd, monthly_cu: mcu, start_date: startStr || null};
+    }
+  } else if (!gdStr && !mcuStr && pSub(st.pid)) {
+    subPatch.subscription = null;
+  }
+  const expStr = String(f.expire_at ?? "").trim();
+  if (expStr && !/^\d{4}-\d{2}-\d{2}$/.test(expStr)) return {err: "手动余额到期日须为 YYYY-MM-DD 格式"};
+  if (expStr !== String(orig.expire_at || "")) {
+    subPatch.expire_at = expStr || null;
+  }
+
+  /** @type {Record<string, any>} */
+  const cfgPatch = {};
+  if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
+  if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
+  if (JSON.stringify(f.gpu_order) !== JSON.stringify(orig.gpu_order)) cfgPatch.gpu_order = [...f.gpu_order];
+  if (!!f.high_mem !== !!orig.high_mem) cfgPatch.high_mem = !!f.high_mem;
+  if (Number(toStr) !== Number(orig.default_timeout_min)) cfgPatch.default_timeout_min = Number(toStr);
+  if (maxCuStr !== String(orig.default_max_cu ?? "").trim()) cfgPatch.default_max_cu = maxCu;
+  if (Number(idleStr) !== Number(orig.idle_release_s)) cfgPatch.idle_release_s = Number(idleStr);
+  if (!!f.require_drive_sync !== !!orig.require_drive_sync) cfgPatch.require_drive_sync = !!f.require_drive_sync;
+
+  return {err: null, cfgPatch, subPatch, norm: {labelStr, maxCStr, toStr, idleStr, maxCuStr, gdStr, mcuStr, startStr, expStr}};
+}
+
+/**
+ * @param {string} act
+ * @param {Record<string, any>} [d]
+ */
 async function colabEditAct(act, d = {}) {
   if (!CED || CED.busy) return;
   const st = CED, f = st.form;
   st.err = null;
+  if (act === "sub-preset" && d.cu) {
+    f.sub_monthly_cu = String(d.cu);
+    return render(false);
+  }
   if (act === "gpu-add" && d.v) {
     if (!f.gpu_order.includes(d.v)) f.gpu_order = [...f.gpu_order, d.v];
     return render(false);
@@ -999,116 +1268,131 @@ async function colabEditAct(act, d = {}) {
   if (act === "tok-issue" || act === "tok-revoke") {
     st.busy = true; render(false);
     try {
-      const hasTok = !!(st.hostView?.provider?.has_token);
-      const action = act === "tok-revoke" ? "revoke" : (hasTok ? "rotate" : "issue");
-      const r = await postJSON(`api/colab/pools/${encodeURIComponent(st.pid)}/provider/token`, {action});
+      const p = colabPoolsList().find(x => x.pool_id === st.pid);
+      const configured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
+      const action = act === "tok-revoke" ? "revoke" : (configured ? "rotate" : "issue");
+      const r = await postJSON(colabPoolApi(st.pid, "/provider/token"), {action});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
       st.tokenOnce = j.token || null;
       st.note = act === "tok-revoke" ? "已撤销供给端令牌" : "已生成新的供给端令牌，请立即复制保存";
       await colabLoadHostView(st.pid);
-    } catch (e) { st.err = e?.message || String(e); }
-    st.busy = false; return render(false);
+    } catch (e) { st.err = colabFriendlyErr(e?.message || e, "更新令牌失败"); }
+    if (CED === st) { st.busy = false; render(false); }
+    return;
   }
   if (act === "save") {
-    const maxC = Math.round(Number(f.max_concurrent));
-    if (!Number.isInteger(maxC) || maxC < 1 || maxC > 8) { st.err = "并发上限须为 1–8 的整数"; return render(false); }
-    const toMin = Math.round(Number(f.default_timeout_min));
-    if (!Number.isInteger(toMin) || toMin < 1 || toMin > 1440) { st.err = "默认超时须为 1–1440 分钟"; return render(false); }
-    const idleS = Math.round(Number(f.idle_release_s));
-    if (!Number.isInteger(idleS) || idleS < 0 || idleS > 7200) { st.err = "空闲释卡时长须为 0–7200 秒"; return render(false); }
-    const maxCu = String(f.default_max_cu || "").trim() === "" ? null : Number(f.default_max_cu);
-    if (maxCu !== null && (!Number.isFinite(maxCu) || maxCu <= 0)) { st.err = "单任务 CU 预算上限须为正数"; return render(false); }
-    st.busy = true; render(false);
+    const vres = colabValidateEditForm(st);
+    if (vres.err) { st.err = vres.err; return render(false); }
+    const {cfgPatch, subPatch, norm} = vres;
+    const prevSet = new Set(st.origMembers.map(x => String(x).toLowerCase()));
+    const nextSet = new Set(f.members.map(x => String(x).toLowerCase()));
+    const toAdd = f.members.filter(m => !prevSet.has(String(m).toLowerCase()));
+    const toRm = st.origMembers.filter(m => !nextSet.has(String(m).toLowerCase()));
+    if (!Object.keys(cfgPatch).length && !toAdd.length && !toRm.length && !Object.keys(subPatch).length) {
+      st.note = "当前配置没有改动";
+      return render(false);
+    }
+    st.busy = true; st.note = null; render(false);
+    const doneSteps = [];
     try {
-      const cfgBody = {
-        label: String(f.label || "").trim(),
-        max_concurrent: maxC,
-        gpu_order: f.gpu_order,
-        high_mem: !!f.high_mem,
-        default_timeout_min: toMin,
-        default_max_cu: maxCu,
-        idle_release_s: idleS,
-        require_drive_sync: !!f.require_drive_sync,
-      };
-      const r1 = await postJSON(`api/colab/pools/${encodeURIComponent(st.pid)}/config`, cfgBody);
-      const j1 = await r1.json().catch(() => ({}));
-      if (!r1.ok) throw new Error(j1.error || `保存池配置失败（HTTP ${r1.status}）`);
-      // 同步成员差异（支持一次性多选增删任意多位成员）
-      const prevSet = new Set(st.origMembers.map(x => x.toLowerCase()));
-      const nextSet = new Set(f.members.map(x => x.toLowerCase()));
-      for (const m of f.members) {
-        if (!prevSet.has(m.toLowerCase())) {
-          const ra = await postJSON(`api/colab/pools/${encodeURIComponent(st.pid)}/members/add`, {user: m});
-          const ja = await ra.json().catch(() => ({}));
-          if (!ra.ok) throw new Error(ja.error || `添加成员 ${m} 失败`);
-        }
+      if (Object.keys(cfgPatch).length) {
+        const r1 = await postJSON(colabPoolApi(st.pid, "/config"), cfgPatch);
+        const j1 = await r1.json().catch(() => ({}));
+        if (!r1.ok) throw new Error(j1.error || `保存池配置失败（HTTP ${r1.status}）`);
+        st.origForm = {
+          ...st.origForm,
+          label: norm.labelStr,
+          max_concurrent: norm.maxCStr,
+          gpu_order: [...f.gpu_order],
+          high_mem: !!f.high_mem,
+          default_timeout_min: norm.toStr,
+          default_max_cu: norm.maxCuStr,
+          idle_release_s: norm.idleStr,
+          require_drive_sync: !!f.require_drive_sync,
+        };
+        doneSteps.push("基础与策略配置");
       }
-      for (const m of st.origMembers) {
-        if (!nextSet.has(m.toLowerCase())) {
-          const rr = await postJSON(`api/colab/pools/${encodeURIComponent(st.pid)}/members/remove`, {user: m});
-          const jr = await rr.json().catch(() => ({}));
-          if (!rr.ok) throw new Error(jr.error || `移除成员 ${m} 失败`);
-        }
+      for (const m of toAdd) {
+        const ra = await postJSON(colabPoolApi(st.pid, "/members/add"), {user: m});
+        const ja = await ra.json().catch(() => ({}));
+        if (!ra.ok) throw new Error(ja.error || `添加成员 ${m} 失败`);
+        if (!st.origMembers.some(x => x.toLowerCase() === m.toLowerCase())) st.origMembers.push(m);
+        doneSteps.push(`添加 ${m}`);
       }
-      st.origMembers = [...f.members];
-      // 若填写了月度订阅或到期日，同步保存至个人 Colab 设置
-      const gd = String(f.sub_grant_day || "").trim(), mcu = String(f.sub_monthly_cu || "").trim();
-      const subPatch = {};
-      if (gd && mcu) {
-        subPatch.subscription = {grant_day: Number(gd), monthly_cu: Number(mcu), start_date: String(f.sub_start_date || "").trim() || null};
-      } else if (!gd && !mcu && (pSub(st.pid))) {
-        subPatch.subscription = null;
-      }
-      if (String(f.expire_at || "").trim() !== String(pExp(st.pid) || "")) {
-        subPatch.expire_at = String(f.expire_at || "").trim() || null;
+      for (const m of toRm) {
+        const rr = await postJSON(colabPoolApi(st.pid, "/members/remove"), {user: m});
+        const jr = await rr.json().catch(() => ({}));
+        if (!rr.ok) throw new Error(jr.error || `移除成员 ${m} 失败`);
+        st.origMembers = st.origMembers.filter(x => x.toLowerCase() !== m.toLowerCase());
+        doneSteps.push(`移除 ${m}`);
       }
       if (Object.keys(subPatch).length) {
         const rs = await postJSON("api/ephemeral/colab", subPatch);
         const js = await rs.json().catch(() => ({}));
         if (!rs.ok) throw new Error(js.error || `保存订阅/到期日失败`);
+        st.origForm.sub_grant_day = norm.gdStr;
+        st.origForm.sub_monthly_cu = norm.mcuStr;
+        st.origForm.sub_start_date = norm.startStr;
+        st.origForm.expire_at = norm.expStr;
+        doneSteps.push("订阅与到期日");
       }
-      st.note = "已保存 Colab 池配置";
+      if (CED === st) st.note = "已保存 Colab 池配置";
       cmsg("已更新 Colab 池配置");
       poll();
-    } catch (e) { st.err = e?.message || String(e); }
-    st.busy = false; render(false);
+    } catch (e) {
+      const prefix = doneSteps.length ? `已完成：${doneSteps.join("、")}；后续步骤失败：` : "";
+      if (CED === st) st.err = prefix + colabFriendlyErr(e?.message || e, "保存配置失败");
+      if (doneSteps.length) poll();
+    }
+    if (CED === st) { st.busy = false; render(false); }
   }
 }
+/** @param {string} pid */
 const pSub = pid => colabPoolsList().find(x => x.pool_id === pid)?.subscription || null;
-const pExp = pid => colabPoolsList().find(x => x.pool_id === pid)?.expire_at || "";
 
 /* ---------- Colab 自动抢卡恢复抽屉（#/colab/grab/<pool_id>，复用 fleetgrab 样式） ---------- */
-let CGRAB = null; // {pid, loading, busy, err, data}
+/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, data: any} | null} */
+let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; }
+/** @param {string} pid */
 async function colabGrabLoad(pid) {
   if (!CGRAB || CGRAB.pid !== pid) CGRAB = {pid, loading: true, busy: false, err: null, data: D?._colab_host?.[pid] || null};
-  if (D?._colab_host?.[pid]) { CGRAB.loading = false; CGRAB.data = D._colab_host[pid]; return; }
-  if (!LIVE) { CGRAB.loading = false; return; }
-  CGRAB.loading = true; CGRAB.err = null;
+  const st = CGRAB;
+  if (D?._colab_host?.[pid]) { st.loading = false; st.data = D._colab_host[pid]; return; }
+  if (!LIVE) { st.loading = false; return; }
+  st.loading = true; st.err = null;
   try {
-    const r = await api(`api/colab/pools/${encodeURIComponent(pid)}/host`, {cache: "no-store"});
+    const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-    if (CGRAB?.pid === pid) CGRAB.data = j;
+    if (CGRAB === st) st.data = j;
   } catch (e) {
-    if (CGRAB?.pid === pid) CGRAB.err = e?.message || String(e);
+    if (CGRAB === st) st.err = colabFriendlyErr(e?.message || e, "读取抢卡状态失败");
   }
-  if (CGRAB?.pid === pid) { CGRAB.loading = false; render(false); }
+  if (CGRAB === st) { st.loading = false; render(false); }
 }
+/**
+ * @param {string} action
+ * @param {string} tid
+ */
 async function colabGrabAct(action, tid) {
   if (!CGRAB || CGRAB.busy || !LIVE) return;
-  CGRAB.busy = true; CGRAB.err = null; render(false);
+  const st = CGRAB;
+  st.busy = true; st.err = null; render(false);
   try {
-    const r = await postJSON(`api/colab/pools/${encodeURIComponent(CGRAB.pid)}/grab/${encodeURIComponent(action)}`, {id: tid});
+    const r = await postJSON(colabPoolApi(st.pid, `/grab/${encodeURIComponent(action)}`), {id: tid});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `操作失败（HTTP ${r.status}）`);
     cmsg("已更新自动抢卡状态");
-    await colabGrabLoad(CGRAB.pid);
+    if (CGRAB === st) await colabGrabLoad(st.pid);
     poll();
-  } catch (e) { CGRAB.err = e?.message || String(e); }
-  if (CGRAB) { CGRAB.busy = false; render(false); }
+  } catch (e) {
+    if (CGRAB === st) st.err = colabFriendlyErr(e?.message || e, "更新抢卡状态失败");
+  }
+  if (CGRAB === st) { st.busy = false; render(false); }
 }
+/** @param {string} pid */
 function colabGrabDrawer(pid) {
   if (!CGRAB || CGRAB.pid !== pid) {
     CGRAB = {pid, loading: true, busy: false, err: null, data: D?._colab_host?.[pid] || null};
@@ -1116,18 +1400,26 @@ function colabGrabDrawer(pid) {
   }
   const st = CGRAB, d = st.data, tasks = d?.grab?.tasks || [];
   const isOwner = !!(d?.is_owner ?? colabPoolsList().find(x => x.pool_id === pid)?.is_owner);
-  const stLabel = s => ({waiting: "排队申请中", submitting: "申请中", running: "启动中", paused: "已暂停", tripped: "已自动暂停", needs_reconcile: "待核对实例", cleanup_failed: "清理待核对"})[s] || s;
+  const stLabel = s => ({waiting: "排队申请中", submitting: "申请中", running: "启动中", paused: "已暂停", tripped: "已自动暂停", needs_reconcile: "待核对实例", cleanup_failed: "清理待核对", handoff: "交接中"})[s] || s;
+  const terminalSts = new Set(["done", "cancelled", "failed", "expired"]);
+  const noCancelSts = new Set(["submitting", "running", "handoff", "needs_reconcile", "cleanup_failed"]);
   const rows = tasks.length ? tasks.map(t => {
     const att = ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status);
+    const sent = !!(t.attempt && t.attempt.submit_sent && !t.attempt.refused);
+    const canResume = (t.status === "tripped" || t.status === "paused") && !sent;
+    const canReconcile = t.status === "needs_reconcile" || t.status === "submitting";
+    const canPause = !terminalSts.has(t.status) && t.status !== "paused" && !noCancelSts.has(t.status) && !sent;
+    const canCancel = !terminalSts.has(t.status) && !noCancelSts.has(t.status) && !sent;
     const acts = isOwner && LIVE ? [
-      t.status === "tripped" || t.status === "paused" ? `<button type="button" class="btn mini-btn pri" data-cgrab="resume" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>恢复</button>` : "",
-      t.status === "needs_reconcile" || t.status === "cleanup_failed" ? `<button type="button" class="btn mini-btn pri" data-cgrab="reconcile" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>确认已核对</button>` : "",
-      t.status === "waiting" ? `<button type="button" class="btn mini-btn" data-cgrab="pause" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>暂停</button>` : "",
-      `<button type="button" class="btn mini-btn dz" data-cgrab="cancel" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>取消</button>`,
+      canResume ? `<button type="button" class="btn mini-btn pri" data-cgrab="resume" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>恢复</button>` : "",
+      canReconcile ? `<button type="button" class="btn mini-btn pri" data-cgrab="reconcile" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>发起只读核对</button>` : "",
+      canPause ? `<button type="button" class="btn mini-btn" data-cgrab="pause" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>暂停</button>` : "",
+      canCancel ? `<button type="button" class="btn mini-btn dz" data-cgrab="cancel" data-tid="${esc(t.id)}"${st.busy ? " disabled" : ""}>取消</button>` : "",
     ].filter(Boolean).join("") : "";
+    const noteTxt = colabFriendlyErr(t.last_err || t.reason || "", "");
     return `<div class="grab-card${att ? " grab-att" : ""}">
       <div class="chd wrap"><b>${esc(t.job_name || t.accel || t.id)}</b><span class="badge ${att ? "b-bad" : "b-mute"}">${esc(stLabel(t.status))}</span><span class="sp"></span>${acts}</div>
-      ${t.last_err || t.reason ? `<div class="sm mut" style="margin-top:4px">${esc(t.last_err || t.reason)}</div>` : ""}
+      ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
   }).join("") : `<div class="empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}</div>`;
   return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡状态 · ${esc(pid)}`, "异常暂停与待核对实例恢复")
@@ -1136,29 +1428,45 @@ function colabGrabDrawer(pid) {
 }
 
 /* ---------- 主屏队列与热卡轻量写动作（置顶 / 取消 / 停单保卡 / 释卡 / 收编） ---------- */
+/**
+ * @param {string} act
+ * @param {Record<string, any>} [d]
+ */
 async function colabPoolAct(act, d = {}) {
   if (!LIVE) return;
   const pid = d.cpid || "";
   try {
     if (act === "adopt") {
-      const r = await postJSON(`api/colab/pools/${encodeURIComponent(pid)}/adopt`, {session_name: d.sname, host_id: d.hid || undefined, instance_id: d.iid || undefined});
+      const r = await postJSON(colabPoolApi(pid, "/adopt"), {session_name: d.sname, host_id: d.hid || undefined, instance_id: d.iid || undefined});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || `收编失败（HTTP ${r.status}）`);
       cmsg(`已将手工会话 ${d.sname} 收编入 ${pid}`);
     } else if (act === "kill-keep" || act === "release") {
       if (d.proj && d.jobs && d.job) {
-        const r = await postJSON("api/queue/kill", {project: d.proj, host: pid, jobs: d.jobs, job: d.job, release: act === "release"});
+        // 后端 POST /api/queue/kill 按 host="colab:<owner>:<jobs>" 解析目标清单（split_colab_target）
+        const r = await postJSON("api/queue/kill", {project: d.proj, host: `${pid}:${d.jobs}`, job: d.job, release: act === "release"});
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || `停止失败（HTTP ${r.status}）`);
         cmsg(act === "release" ? `已下发停止并释放实例` : `已下发停单保卡，等待热卡复位`);
-      } else if (act === "release" && d.hid) {
+      } else if (act === "release" && d.hid && d.managed !== "1") {
         const r = await postJSON(`api/ephemeral/${encodeURIComponent(d.hid)}/stop`, {});
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || `释卡失败（HTTP ${r.status}）`);
         cmsg(`已下发释放实例 ${d.hid}`);
+      } else {
+        throw new Error("缺少任务身份信息，暂不可执行该操作");
       }
     } else if (act === "q-top") {
-      const r = await postJSON("api/queue/move", {project: d.proj, host: pid, jobs: d.jobs, job: d.job, to: "top"});
+      if (!d.before || d.before === d.job) return;
+      const r = await postJSON("api/queue/move", {
+        project: d.proj,
+        from_host: pid,
+        from_jobs: d.jobs,
+        to_host: pid,
+        to_jobs: d.jobs,
+        job: d.job,
+        before: d.before,
+      });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || `置顶失败（HTTP ${r.status}）`);
       cmsg(`已将 ${d.job} 置顶`);
@@ -1170,7 +1478,7 @@ async function colabPoolAct(act, d = {}) {
     }
     poll();
   } catch (e) {
-    cmsg(`操作失败：${e?.message || String(e)}`);
+    cmsg(`操作失败：${colabFriendlyErr(e?.message || e)}`);
   }
   render(false);
 }

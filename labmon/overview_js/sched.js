@@ -1322,6 +1322,31 @@ function poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml = "") {
   const xHtml = xLabels.map(lbl => `<span>${esc(lbl)}</span>`).join("");
   return `<div class="ph-grid"><div class="ph-yaxis" aria-hidden="true">${yHtml}</div><div class="ph-plot">${svgHtml}${overlayHtml}</div><div class="ph-xaxis" aria-hidden="true">${xHtml}</div></div>`;
 }
+/** 构造带空洞断线与孤立单点 HTML 圆点的折线/面积路径（算力池与 Colab 池共用唯一实现，严守 SVG 防拉伸门禁）。 */
+function poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke) {
+  const linePaths = [], areaPaths = [], soloDots = [];
+  let seg = [];
+  const flushSeg = () => {
+    if (!seg.length) return;
+    if (seg.length === 1) {
+      const [ix, vy] = seg[0];
+      soloDots.push(`<i class="ph-solo" style="left:${xPct(ix)}%;top:${yPct(vy)}%;background:${stroke}" aria-hidden="true"></i>`);
+    } else {
+      const pts = seg.map(([ix, vy]) => `${X(ix)},${Y(vy)}`);
+      linePaths.push(`M${pts.join("L")}`);
+      const x0 = X(seg[0][0]), x1 = X(seg[seg.length - 1][0]);
+      areaPaths.push(`M${x0},${PH}L${pts.join("L")}L${x1},${PH}Z`);
+    }
+    seg = [];
+  };
+  for (let i = 0; i < n; i++) {
+    const v = rawVals[i];
+    if (typeof v === "number" && Number.isFinite(v)) seg.push([i, v]);
+    else flushSeg();
+  }
+  flushSeg();
+  return {linePaths, areaPaths, soloDots};
+}
 function poolHistLineSvg(p, ser, st) {
   const PW = 500, PH = 160;
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
@@ -1354,27 +1379,7 @@ function poolHistLineSvg(p, ser, st) {
   const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
   const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
   // 分段路径：null 空桶明确断开不连线、不伪造 0；孤立单点改用 HTML 百分比圆点避免 preserveAspectRatio="none" 拉伸变形
-  const linePaths = [], areaPaths = [], soloDots = [];
-  let seg = [];
-  const flushSeg = () => {
-    if (!seg.length) return;
-    if (seg.length === 1) {
-      const [ix, vy] = seg[0];
-      soloDots.push(`<i class="ph-solo" style="left:${xPct(ix)}%;top:${yPct(vy)}%;background:${stroke}" aria-hidden="true"></i>`);
-    } else {
-      const pts = seg.map(([ix, vy]) => `${X(ix)},${Y(vy)}`);
-      linePaths.push(`M${pts.join("L")}`);
-      const x0 = X(seg[0][0]), x1 = X(seg[seg.length - 1][0]);
-      areaPaths.push(`M${x0},${PH}L${pts.join("L")}L${x1},${PH}Z`);
-    }
-    seg = [];
-  };
-  for (let i = 0; i < n; i++) {
-    const v = rawVals[i];
-    if (typeof v === "number" && Number.isFinite(v)) seg.push([i, v]);
-    else flushSeg();
-  }
-  flushSeg();
+  const {linePaths, areaPaths, soloDots} = poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke);
   const yTicks = isPct && yMax === 100 ? [100, 50, 0] : [yMax, Math.round(yMax / 2), 0];
   const yLabels = yTicks.map(v => isPct ? `${v}%` : `${v}核`);
   const gridHtml = yTicks.map(v => {

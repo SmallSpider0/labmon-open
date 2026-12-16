@@ -2492,8 +2492,20 @@ class Handler(BaseHTTPRequestHandler):
         m = COLAB_POOL_SERIES_PATH.fullmatch(path)
         if not m:
             return self._json(404, {"error": "池不存在"})
-        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-        range_key = (qs.get("range") or "24h").strip()
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        raw_r = qs.get("range")
+        raw_w = qs.get("win")
+        if raw_r is not None and (len(raw_r) != 1 or not raw_r[0].strip()):
+            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
+        if raw_w is not None and (len(raw_w) != 1 or not raw_w[0].strip()):
+            return self._json(400, {"error": "win 参数仅支持 24h、7d 或 30d"})
+        r_val = raw_r[0].strip() if raw_r is not None else None
+        w_val = raw_w[0].strip() if raw_w is not None else None
+        if r_val and w_val and r_val != w_val:
+            return self._json(400, {"error": "range 与 win 参数不一致"})
+        range_key = r_val or w_val or "24h"
+        if range_key not in CLP.COLAB_SERIES_RANGES:
+            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
         try:
             data = CLP.colab_pool_series(unquote(m[1]), who=who, range_key=range_key)
         except CLP.ColabPoolError as x:

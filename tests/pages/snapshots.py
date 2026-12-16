@@ -2724,7 +2724,8 @@ def colab_pool_series(pool_id: str, range_key: str = "24h", *, members=("boss", 
 
 
 def overview_colab():
-    """#1173 统一 Colab 池综合快照：含 3 人多人共享池（热卡连跑 4 单、手工可收编会话、抢卡异常提示条、离池成员残留 Drive、90 天批次、按人拆账）+ 单人池 + 合成尾日志。"""
+    """#1173 统一 Colab 池综合快照（严格对齐真实后端契约）：含 3 人多人共享池（热卡连跑 4 单、手工可收编会话、抢卡异常提示条、真实字节 Drive 含离池残留、90 天批次、按人拆账）+ 单人池 + 合成尾日志。"""
+    GIB_B = 1073741824
     d = overview_ephemeral()
     d["hosts"].append({
         "id": "colab-a100-hot",
@@ -2753,8 +2754,10 @@ def overview_colab():
             "t": NOW - 15,
             "info": {
                 "gpus": [{"i": 0, "uuid": "GPU-A100-HOT", "name": "NVIDIA A100-SXM4-40GB", "used": 28672, "total": 40960, "util": 88}],
-                "cpu": {"used": 5.4, "total": 12.0},
-                "mem": {"used": 34.2, "total": 83.5, "limit": 83.5},
+                "nproc": 12,
+                "cpu_quota": 12.0,
+                "cpu_used": 5.4,
+                "mem": {"used": 34.2, "limit": 83.5, "anon": 28.0},
             },
             "running": [{
                 "name": "exp_hot_4", "project": "proj-a", "queue": "colab.txt", "attempt_id": "att-4",
@@ -2787,20 +2790,23 @@ def overview_colab():
             "rate": 11.77,
             "active": 1,
             "updated": NOW - 90,
+            "sync_stale": None,
             "expire_at": "2027-02-15",
+            "pre_open": False,
             "subscription": {"grant_day": 15, "monthly_cu": 500.0, "start_date": "2026-09-15"},
             "lots": [
-                {"cu": 68.5, "exp": NOW + 18 * 86400, "exp_date": "2027-01-03", "pre": False, "sub": True},
-                {"cu": 100.0, "exp": NOW + 48 * 86400, "exp_date": "2027-02-02", "pre": False, "sub": True},
+                {"cu": 68.5, "exp": NOW + 18 * 86400, "exp_date": "2027-01-03", "pre": False, "sub": True, "grant_date": "2026-10-05"},
+                {"cu": 100.0, "exp": NOW + 48 * 86400, "exp_date": "2027-02-02", "pre": False, "sub": True, "grant_date": "2026-11-04"},
             ],
+            "next_lot": {"cu": 68.5, "exp": NOW + 18 * 86400, "exp_date": "2027-01-03", "pre": False, "sub": True, "grant_date": "2026-10-05"},
             "provider_online": True,
-            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 12, "has_token": True},
+            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True},
             "warm_cards_count": 0,
             "warm_cards": [{
                 "host_id": "colab-a100-hot", "instance_id": "inst-a100-hot", "session_name": "labmon-pool-boss-01",
                 "accel": "A100", "high_mem": True, "state": "busy", "reuse_count": 4,
-                "current_project": "proj-a", "current_jobs": "colab.txt", "current_job": "exp_hot_4",
-                "current_user": "amy", "attempt_id": "att-4", "kill_stage": None, "started_at": NOW - 5400,
+                "project": "proj-a", "jobs_name": "colab.txt", "job_name": "exp_hot_4", "submitted_by": "amy",
+                "attempt_id": "att-4", "kill_stage": None, "started_at": NOW - 5400,
             }],
             "adoptable_sessions_count": 1,
             "adoptable_sessions": [{
@@ -2815,33 +2821,43 @@ def overview_colab():
             "waiting": [
                 {
                     "job_id": 101, "project": "proj-b", "queue": "colab.txt", "name": "eval_grid_01",
-                    "user": "bob", "status": "launching", "state": "launching", "pool_id": "colab:boss",
-                    "pool_label": "课题组 A100 共享 Colab 池", "pool_rank": 1, "host": None,
-                    "attempt_id": "att-101", "gpu_n": 1, "accel": "L4", "high_mem": False,
-                    "since": NOW - 420, "why": "正在申请新 Colab 实例",
+                    "user": "bob", "status": "launching", "state": "launching", "locked": True,
+                    "lock_reason": "任务正在启动预留中，暂不可调整或取消",
+                    "pool_id": "colab:boss", "pool_label": "课题组 A100 共享 Colab 池", "pool_rank": 1,
+                    "host": None, "attempt_id": "att-101", "gpu_n": 1, "accel": "L4", "high_mem": False,
+                    "since": NOW - 420, "why": "任务正在启动预留中，即将上卡",
                 },
                 {
                     "job_id": 102, "project": "proj-a", "queue": "colab.txt", "name": "ablation_seed3",
-                    "user": "amy", "status": "queued", "state": "wait", "pool_id": "colab:boss",
-                    "pool_label": "课题组 A100 共享 Colab 池", "pool_rank": 2, "host": None,
-                    "attempt_id": None, "gpu_n": 1, "accel": "A100", "high_mem": True,
+                    "user": "amy", "status": "queued", "state": "wait", "locked": False, "lock_reason": None,
+                    "pool_id": "colab:boss", "pool_label": "课题组 A100 共享 Colab 池", "pool_rank": 2,
+                    "host": None, "attempt_id": None, "gpu_n": 1, "accel": "A100", "high_mem": True,
                     "since": NOW - 180, "why": "等待可用 Colab 槽位",
                 },
+                {
+                    "job_id": 103, "project": "proj-a", "queue": "colab.txt", "name": "ablation_seed4",
+                    "user": "boss", "status": "queued", "state": "wait", "locked": False, "lock_reason": None,
+                    "pool_id": "colab:boss", "pool_label": "课题组 A100 共享 Colab 池", "pool_rank": 3,
+                    "host": None, "attempt_id": None, "gpu_n": 1, "accel": "A100", "high_mem": True,
+                    "since": NOW - 90, "why": "等待可用 Colab 槽位",
+                },
             ],
-            "waiting_total": 2,
+            "waiting_total": 3,
             "member_stats": [
-                {"user": "boss", "role": "owner", "cu_total": 42.5, "running": 0, "queued": 0},
+                {"user": "boss", "role": "owner", "cu_total": 42.5, "running": 0, "queued": 1},
                 {"user": "amy", "role": "member", "cu_total": 31.8, "running": 1, "queued": 1},
                 {"user": "bob", "role": "member", "cu_total": 19.4, "running": 0, "queued": 1},
             ],
+            "drive": {"total_gb": 200.0, "used_gb": 134.5, "free_gb": 65.5, "trash_gb": 4.5, "updated_at": NOW - 300},
             "drive_summary": {
-                "total_gb": 200.0, "used_gb": 134.5, "free_gb": 65.5, "shared_gb": 28.0, "trash_gb": 4.5,
-                "updated_at": NOW - 300,
-                "users": {
-                    "boss": {"gb": 38.2, "in_pool": True, "projects": {"proj-b": 38.2}},
-                    "amy": {"gb": 34.6, "in_pool": True, "projects": {"proj-a": 34.6}},
-                    "bob": {"gb": 16.8, "in_pool": True, "projects": {"proj-member": 16.8}},
-                    "dave": {"gb": 12.4, "in_pool": False, "projects": {"old-exp": 12.4}},
+                "shared": int(28.0 * GIB_B),
+                "trash": int(4.5 * GIB_B),
+                "at": NOW - 300,
+                "by_user": {
+                    "boss": {"bytes": int(38.2 * GIB_B), "in_pool": True, "projects": {"proj-b": int(38.2 * GIB_B)}},
+                    "amy": {"bytes": int(34.6 * GIB_B), "in_pool": True, "projects": {"proj-a": int(34.6 * GIB_B)}},
+                    "bob": {"bytes": int(16.8 * GIB_B), "in_pool": True, "projects": {"proj-member": int(16.8 * GIB_B)}},
+                    "dave": {"bytes": int(12.4 * GIB_B), "in_pool": False, "projects": {"old-exp": int(12.4 * GIB_B)}},
                 },
             },
             "cu_summary": {
@@ -2880,9 +2896,13 @@ def overview_colab():
             "rate": 0.0,
             "active": 0,
             "updated": NOW - 600,
+            "sync_stale": None,
             "expire_at": "2027-01-25",
+            "pre_open": True,
             "lots": [{"cu": 42.0, "exp": NOW + 40 * 86400, "exp_date": "2027-01-25", "pre": False}],
+            "next_lot": {"cu": 42.0, "exp": NOW + 40 * 86400, "exp_date": "2027-01-25", "pre": False},
             "provider_online": False,
+            "provider_info": {"online": False, "reconciled": False, "last_seen": None, "configured": False},
             "warm_cards_count": 0,
             "warm_cards": [],
             "adoptable_sessions_count": 0,
@@ -2892,7 +2912,13 @@ def overview_colab():
             "waiting": [],
             "waiting_total": 0,
             "member_stats": [{"user": "amy", "role": "owner", "cu_total": 14.2, "running": 0, "queued": 0}],
-            "drive_summary": {"total_gb": 100.0, "used_gb": 36.0, "free_gb": 64.0, "shared_gb": 0.0, "trash_gb": 0.4, "updated_at": NOW - 600, "users": {"amy": {"gb": 35.6, "in_pool": True, "projects": {"proj-a": 35.6}}}},
+            "drive": {"total_gb": 100.0, "used_gb": 36.0, "free_gb": 64.0, "trash_gb": 0.4, "updated_at": NOW - 600},
+            "drive_summary": {
+                "shared": 0,
+                "trash": int(0.4 * GIB_B),
+                "at": NOW - 600,
+                "by_user": {"amy": {"bytes": int(35.6 * GIB_B), "in_pool": True, "projects": {"proj-a": int(35.6 * GIB_B)}}},
+            },
             "cu_summary": {"pool_id": "colab:amy", "estimated": True, "total_cu": 14.2, "by_user": {"amy": {"total": 14.2}}, "rows": []},
         },
     ]
@@ -2903,7 +2929,8 @@ def overview_colab():
     d["_colab_host"] = {
         "colab:boss": {
             "ok": True, "pool_id": "colab:boss", "is_owner": True,
-            "provider": {"online": True, "reconciled": True, "has_token": True, "last_seen": NOW - 12},
+            "provider": {"online": True, "reconciled": True, "configured": True, "last_seen": NOW - 12},
+            "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
             "grab": {
                 "tasks": [{
                     "id": "cg-trip-1", "status": "tripped", "job_name": "ablation_seed3", "accel": "A100",
@@ -2913,9 +2940,9 @@ def overview_colab():
         },
     }
     d["_queue_logs"] = {
-        "proj-a|colab:boss|colab.txt|exp_hot_4|att-4": {
+        "proj-a|colab:boss|colab.txt|exp_hot_4|att-4|": {
             "text": "[14:02:11] step=120/500 loss=0.412 lr=3.0e-4\n[14:03:05] step=140/500 loss=0.388 lr=3.0e-4\n[14:04:01] step=160/500 loss=0.361 lr=3.0e-4",
-            "lines": 3, "live": True, "truncated": False,
+            "lines": 3, "online": True, "source": "live", "truncated": False,
             "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/exp_hot_4",
         },
     }

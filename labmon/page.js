@@ -1100,20 +1100,19 @@ async function refreshPageLogTail() {
     st.err = (e && e.message) ? e.message : String(e);
   }
   renderKpiModal(true);
-  if (st.autoScroll) {
-    const pre = document.getElementById("logtail-pre");
-    if (pre) pre.scrollTop = pre.scrollHeight;
-  }
+  if (st.data?.text) logTailFillPre(st.data.text, st.autoScroll !== false, document.getElementById("kpi-modal-bd"));
 }
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"),
     helpEl = document.getElementById("kpi-modal-help"), bd = document.getElementById("kpi-modal-bd");
   if (!bg || !t || !bd) return;
-  const item = KPI_OPEN === "__logtail__"
+  const isLt = KPI_OPEN === "__logtail__";
+  const item = isLt
     ? (PG_LT ? {title: `任务尾日志 · ${PG_LT.q.job}`, help: "经受控日志接口按本次执行实时拉取最后 64 KiB / 1000 行纯文本，每次刷新重新核验权限。", body: logTailRenderBody(PG_LT)} : null)
     : (KPI_OPEN ? KPI_MAP[KPI_OPEN] : null);
   if (!item) { closeKpi(); return; }
   const prevTop = keepScroll ? bd.scrollTop : 0;
+  bg.dataset.mode = isLt ? "logtail" : "kpi";
   t.textContent = item.title;
   if (helpEl) {
     const helpText = item.help || "";
@@ -1123,6 +1122,7 @@ function renderKpiModal(keepScroll = false) {
     }
   }
   bd.innerHTML = item.body;
+  if (isLt && PG_LT?.data?.text) logTailFillPre(PG_LT.data.text, PG_LT.autoScroll !== false, bd);
   bg.hidden = false;
   setAppInert(true);
   bindKpiViewport(true);
@@ -2426,10 +2426,13 @@ function jobDetailsBody(filt, gf, q, tables) {
         const jMultiGpu = (jobGpuCount(j) || 0) > 1;
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
+        const ltHost = l.pool_id
+          ? (String(l.pool_id).startsWith("colab:") || String(l.pool_id).startsWith("pool:") ? l.pool_id : `pool:${l.pool_id}`)
+          : (l.colab_pool || l.host || j.host || "");
         const ltBtn = logTailBtn({
           project: D.id || D.project,
-          host: l.pool_id ? `pool:${l.pool_id}` : (l.colab_pool || j.host || l.host),
-          jobs: l.jobs || j.queue || "",
+          host: ltHost,
+          jobs: l.queue || l.jobs || j.queue || "",
           job: j.id || j.name,
           attempt_id: j.attempt_id || "",
           root: l.root || "",

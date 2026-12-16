@@ -37,9 +37,12 @@ function pageHref(r) {
   }
   return "#/";
 }
+function safeDec(s) {
+  try { return decodeURIComponent(String(s || "")); } catch (e) { return String(s || ""); }
+}
 function parseDrw(h) {
   h = String(h || "");
-  const dec = decodeURIComponent;
+  const dec = safeDec;
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
@@ -72,7 +75,7 @@ function parseDrw(h) {
   return null;
 }
 function parsePage(h) {
-  const dec = decodeURIComponent;
+  const dec = safeDec;
   if (h === "#/pool") return {kind: "pool"};
   if (h === "#/colab") return {kind: "colab"};
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};

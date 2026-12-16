@@ -324,6 +324,9 @@ function drawer(r) {
     pane.focus({preventScroll: true}); hideTip(); helpTipClose();
   }
   if (d.k === "help" && typeof helpDrawerSync === "function") helpDrawerSync(pane);
+  if (d.k === "logtail" && typeof logTailFillPre === "function" && WLT?.data?.text) {
+    logTailFillPre(WLT.data.text, WLT.autoScroll !== false, pane);
+  }
   DKEY = key;
 }
 document.addEventListener("selectionchange", () => { if (PENDING && !selecting()) render(false); });
@@ -365,7 +368,6 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
-  if ("colabSub" in d && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[d.colabSub] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
@@ -408,7 +410,6 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
-  if (e.target.dataset?.colabSub && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[e.target.dataset.colabSub] = e.target.value; }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
 });
@@ -718,10 +719,12 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-acsave]")) return autoSave();
   if (e.target.closest?.("[data-acreset]")) return autoReset();
   const cp = e.target.closest?.("[data-copy]");
-  if (cp) {                                      // 复制连接命令 / 上手指令
+  if (cp) {                                      // 复制连接命令 / 上手指令（复用 common.js copyText 唯一实现）
     const orig = cp.dataset.copyLabel || cp.textContent;
     cp.dataset.copyLabel = orig;
-    navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = orig; }, 1500); }).catch(() => {});
+    copyText(cp.dataset.copy).then(ok => {
+      if (ok) { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = orig; }, 1500); }
+    });
     return;
   }
   const wp = e.target.closest?.("[data-wp]");
@@ -1023,7 +1026,7 @@ document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" &
 document.addEventListener("toggle", e => {
   if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target);
   const cf = e.target?.dataset?.cfold;
-  if (cf) { if (e.target.open) COLAB_FOLDS.add(cf); else COLAB_FOLDS.delete(cf); }
+  if (cf) { const f = ST.get("cardOpen", {}); f[cf] = !!e.target.open; ST.set("cardOpen", f); }
   if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
 }, true);
 // 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）

@@ -1916,7 +1916,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
         <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
         <li>默认 180 秒收不到状态上报会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
-        <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
+        <li>在侧栏「Colab」独立页查余额、多人拆账与在线实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
