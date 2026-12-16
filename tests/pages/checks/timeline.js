@@ -900,5 +900,54 @@ module.exports = function register(ctx) {
     run(C3, "render(true); drawTimeline()");
     has(el(C3, "view").innerHTML, "1 条排不上", "离线主机旧 global=true 不应抹掉在线主机真实排不上告警");
     has(el(C3, "tlstuck").innerHTML, "jobs/live.txt", "离线主机旧 global=true 不应隐藏在线主机黄条告警");
+    // 4. R2 P2：双独立池同名清单（pool-a 仅 h0 且无期限暂停、pool-b h1 未暂停，两池均消费 /data/proj-a/jobs.txt）
+    const D4 = mkBase();
+    const [h40, h41] = D4.hosts;
+    h40.borrow = null;
+    h40.pool_id = "pool-a";
+    h40.status.share = {pool: "pool-a"};
+    h40.status.overrides = [{kind: "pause", target: "proj-a", until: null}];
+    h40.status.shared_lists = [{pool: "pool-a", project: "proj-a", root: "/data/proj-a", jobs: "jobs.txt"}];
+    h40.status.plan.lanes.push({root: "/data/proj-a", queue: "jobs.txt", project: "proj-a", kind: "queue",
+      shared: "pool-a", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    h41.borrow = null;
+    h41.pool_id = "pool-b";
+    h41.status.share = {pool: "pool-b"};
+    h41.status.overrides = [];
+    h41.status.shared_lists = [{pool: "pool-b", project: "proj-a", root: "/data/proj-a", jobs: "jobs.txt"}];
+    h41.status.plan.lanes.push({root: "/data/proj-a", queue: "jobs.txt", project: "proj-a", kind: "queue",
+      shared: "pool-b", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    D4.pool = {pools: [
+      {id: "pool-a", label: "池 A", hosts: [h40.id], queue: {items: [
+        {project: "proj-a", root: "/data/proj-a", queue: "jobs.txt", stuck: PAUSED_WHY},
+      ]}},
+      {id: "pool-b", label: "池 B", hosts: [h41.id], queue: {items: [
+        {project: "proj-a", root: "/data/proj-a", queue: "jobs.txt", stuck: PAUSED_WHY},
+      ]}},
+    ]};
+    D4.sched = {projects: [{id: "proj-a", paused: {until: null, hosts: [h40.id], by: {[h40.id]: null}}}]};
+    const C4 = ovCtx(D4, RR, "#/");
+    run(C4, "render(true); drawTimeline()");
+    const stuck4 = el(C4, "tlstuck").innerHTML;
+    const tip4 = el(C4, "tlstuck").getAttribute("data-tip") || "";
+    has(el(C4, "view").innerHTML, "1 条排不上", "仅未暂停的 pool-b 应计入排不上（车道与池排队项同清单去重为 1 条），已暂停的 pool-a 不应计入");
+    has(tip4, h41.id, "未暂停的 pool-b 车道应保留在 tooltip 中");
+    ok(!stuck4.includes("池 A") && !tip4.includes("池 A"), "已无期限暂停的 pool-a 不应受 pool-b 同名清单影响出现在黄条中");
+    ok(!tip4.includes(h40.id), "已无期限暂停的 pool-a 车道不应出现在 tooltip 中");
+    // 仅由 pool.queue.items 携带 stuck 时，同样保留 pool-b（池 B）、过滤 pool-a（池 A）
+    const D4p = clone(D4);
+    for (const h of D4p.hosts) h.status.plan.lanes = [];
+    const C4p = ovCtx(D4p, RR, "#/");
+    run(C4p, "render(true); drawTimeline()");
+    has(el(C4p, "view").innerHTML, "1 条排不上", "池排队项路径下仅 pool-b 应计入排不上");
+    has(el(C4p, "tlstuck").innerHTML, "池 B", "池排队项路径下未暂停的 pool-b 应保留黄条告警");
+    ok(!el(C4p, "tlstuck").innerHTML.includes("池 A"), "池排队项路径下已暂停的 pool-a 不应出现在黄条中");
+    // 当仅剩 pool-a（无期限暂停）而 pool-b 无 stuck 时，黄条完全隐藏
+    h41.status.plan.lanes.pop();
+    D4.pool.pools[1].queue.items = [];
+    const C4b = ovCtx(D4, RR, "#/");
+    run(C4b, "render(true); drawTimeline()");
+    ok(!el(C4b, "tlstuck").innerHTML, "pool-b 未暂停但 pool-a 已全员暂停时，pool-a 假黄条应完全清除");
+    ok(!el(C4b, "view").innerHTML.includes("条排不上"), "pool-a 假 stuck 清除后不应再显示 N 条排不上");
   });
 };

@@ -60,7 +60,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -1913,7 +1913,37 @@ def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:
 
 
 def _host_online_for_pause(h: Mapping[str, Any]) -> bool:
-    return not (h.get("returned") or h.get("error") or h.get("stale") or h.get("worker_up") is False)
+    return not (
+        h.get("returned")
+        or h.get("error")
+        or h.get("status_error")
+        or h.get("lan_off")
+        or h.get("stale")
+        or h.get("worker_up") is False
+    )
+
+
+def _host_consumes_pool(h: Mapping[str, Any], shared: str, project: str) -> bool:
+    """判断主机 h 是否正在消费共享池/域 shared（并允许 project，#1200）：
+    status 含 shared_pools / shared_pool 时严格复用唯一实现 worker.pure.consumes()；
+    仅在已裁剪视图或旧快照缺少这两字段时，按 pool_id / share.pool / 非 drain shared_lists / plan.lanes 回退。"""
+    st = h.get("status")
+    if isinstance(st, Mapping) and (
+        isinstance(st.get("shared_pools"), (list, tuple, set, frozenset))
+        or isinstance(st.get("shared_pool"), str)
+    ):
+        return bool(consumes(st, shared, project))
+    if h.get("pool_id") == shared:
+        return True
+    if not isinstance(st, Mapping):
+        return False
+    if isinstance(st.get("share"), Mapping) and st["share"].get("pool") == shared:
+        return True
+    if any(isinstance(sl, Mapping) and not sl.get("drain") and sl.get("pool") == shared
+           for sl in (st.get("shared_lists") or ())):
+        return True
+    return any(isinstance(ln, Mapping) and ln.get("shared") == shared
+               for ln in ((st.get("plan") or {}).get("lanes") or ()))
 
 
 def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
@@ -1921,7 +1951,7 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
                  sched_data: Mapping[str, Any] | None = None) -> tuple[set[str], dict[str, set[str]]]:
     """提取当前无期限主动 pause 覆盖生效态：(全主机无期限暂停项目集, {项目: 无期限暂停主机集})（#1200）。
     - 带有限 until（即将自动恢复）或 once=True 的暂停不纳入，确保保留真实告警；
-    - 离线/过期主机（worker_up=False / stale / error / returned）快照不参与 overrides 与摘要回填，防止旧 global=True 重新声明全局暂停；
+    - 离线/过期主机（worker_up=False / lan_off / status_error / stale / error / returned）快照不参与 overrides 与摘要回填，防止旧 global=True 重新声明全局暂停；
     - 当 sw 已传入（或 sched_data 已包含该项目摘要）时，以当前全局配置/摘要为准，不从主机旧 global=True 覆盖误提升。"""
     global_paused: set[str] = set()
     host_paused: dict[str, set[str]] = {}
@@ -2021,36 +2051,28 @@ def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
     q_str = str(queue) if isinstance(queue, str) and queue else None
     has_list = bool(r_str and q_str)
     for h in online:
+        if not _host_consumes_pool(h, shared, project):
+            continue
         st = h.get("status")
         if not isinstance(st, Mapping):
             continue
         for sl in st.get("shared_lists") or ():
-            if not isinstance(sl, Mapping):
+            if not isinstance(sl, Mapping) or sl.get("drain"):
+                continue
+            sl_pool = sl.get("pool")
+            if sl_pool and sl_pool != shared:
                 continue
             if has_list:
                 assert r_str is not None and q_str is not None
                 if same_list(sl, r_str, q_str):
                     targets.add(str(h["id"]))
                     break
-            elif sl.get("pool") == shared and sl.get("project") == project:
+            elif sl_pool == shared and sl.get("project") == project:
                 targets.add(str(h["id"]))
                 break
     if not targets:
         for h in online:
-            st = h.get("status")
-            in_pool = (
-                h.get("pool_id") == shared
-                or (isinstance(st, Mapping) and isinstance(st.get("share"), Mapping) and st["share"].get("pool") == shared)
-                or (isinstance(st, Mapping) and any(
-                    isinstance(sl, Mapping) and sl.get("pool") == shared
-                    for sl in (st.get("shared_lists") or ())
-                ))
-                or (isinstance(st, Mapping) and any(
-                    isinstance(ln, Mapping) and ln.get("shared") == shared
-                    for ln in ((st.get("plan") or {}).get("lanes") or ())
-                ))
-            )
-            if in_pool:
+            if _host_consumes_pool(h, shared, project):
                 targets.add(str(h["id"]))
     if not targets and host_id:
         targets.add(host_id)

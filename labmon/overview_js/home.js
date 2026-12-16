@@ -1815,12 +1815,20 @@ const stuckWhy = x => x?.h ? planLanes(x.h).find(l => l.kind === "slot" ? x.kind
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
-// 规范化共享清单路径键（队列统计、等待去重与受阻去重共用，唯一实现）
+// 规范化共享清单路径键（队列统计、等待去重与受阻去重共用，唯一实现，与后端 worker.pure.list_path 同口径）
 function normQueueListKey(root, q) {
   if (!root || !q) return "";
-  const r = String(root).replace(/\/+$/, "");
-  const f = String(q).replace(/^\/+/, "");
-  return f.startsWith(r + "/") ? f : `${r}/${f}`;
+  const r = String(root).replace(/\\/g, "/");
+  const j = String(q).replace(/\\/g, "/");
+  const raw = (j.startsWith("/") || /^[A-Za-z]:\//.test(j)) ? j : `${r.replace(/\/+$/, "")}/${j}`;
+  const isAbs = raw.startsWith("/");
+  const parts = [];
+  for (const seg of raw.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(seg);
+  }
+  return (isAbs ? "/" : "") + parts.join("/");
 }
 // 任务卡标题栏队列数统计：单机 queues 加上池级去重共享清单（总览优先用后端 pool.queue.lists，避免多机重复计数及普通用户缺省归零；其余共享清单按规范路径去重）
 function countTaskQueues(hs, showHost) {
@@ -1855,7 +1863,26 @@ function countTaskQueues(hs, showHost) {
 // 判断一条推演 stuck 是否为「领清单主机无容量 / 被临时指令挡住」的 fallback（与后端 overview.is_paused_stuck_reason 同口径，#1200）
 const isPausedStuckReason = (reason, stuckDep) =>
   !stuckDep && typeof reason === "string" && (reason.includes("领这条共享清单的主机都没报能接多少") || reason.includes("都被临时指令挡住"));
-const isHostOnlineForPause = h => !!(h && !(h.returned || h.error || h.stale || h.worker_up === false));
+const isHostOnlineForPause = h => !!(h && !(h.returned || h.error || h.status_error || h.lan_off || h.stale || h.worker_up === false));
+// 与后端 worker.pure.consumes / overview._host_consumes_pool 同口径（#1200）：
+// status 含 shared_pools / shared_pool 时严格按 consumes 判定，视图裁剪后按池归属与非 drain shared_lists.pool 回退
+function hostConsumesPool(h, shared, project) {
+  if (!h || !shared) return false;
+  const st = h.status;
+  if (st && (Array.isArray(st.shared_pools) || typeof st.shared_pool === "string")) {
+    const pools = Array.isArray(st.shared_pools) ? st.shared_pools : null;
+    if (!pools || !pools.includes(shared)) return st.shared_pool === shared;
+    const sc = st.shared_scope;
+    if (!project || sc == null || typeof sc !== "object") return true;
+    if (!Object.prototype.hasOwnProperty.call(sc, shared)) return false;
+    const allow = sc[shared];
+    return allow == null || (Array.isArray(allow) && allow.includes(project));
+  }
+  return h.pool_id === shared
+    || st?.share?.pool === shared
+    || (st?.shared_lists || []).some(sl => sl && !sl.drain && sl.pool === shared)
+    || planLanes(h).some(ln => ln && ln.shared === shared);
+}
 function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts) {
   if (!project) return false;
   const sp = (D.sched?.projects || []).find(p => p && p.id === project);
@@ -1901,8 +1928,10 @@ function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts
   const lk = normQueueListKey(root, queue);
   const targets = new Set();
   for (const h of online) {
+    if (!hostConsumesPool(h, shared, project)) continue;
     for (const sl of h.status?.shared_lists || []) {
-      if (!sl) continue;
+      if (!sl || sl.drain) continue;
+      if (sl.pool && sl.pool !== shared) continue;
       if (lk) {
         const slk = normQueueListKey(sl.root, sl.jobs || sl.queue);
         if (slk && slk === lk) {
@@ -1917,11 +1946,7 @@ function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts
   }
   if (!targets.size) {
     for (const h of online) {
-      const inPool = h.pool_id === shared
-        || h.status?.share?.pool === shared
-        || (h.status?.shared_lists || []).some(sl => sl && sl.pool === shared)
-        || planLanes(h).some(ln => ln && ln.shared === shared);
-      if (inPool) targets.add(h.id);
+      if (hostConsumesPool(h, shared, project)) targets.add(h.id);
     }
   }
   if (!targets.size && hostId) targets.add(hostId);
