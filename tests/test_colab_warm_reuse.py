@@ -1498,6 +1498,54 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             self.assertFalse(ag._flush_pending_tails(budget_s=0.1, include_log=False))
             slow_ev.set()
 
+    def test_pr1180_r3_p1_budget_stop_confirmed_preserves_cu_reconcile_meta(self):
+        now = 1796380000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.save_provider_state("alice", {"balance": 10.0, "rate": 11.77, "updated": now}, explicit_updated=True, t=now)
+        _register_online_pool_card("labmon-pool-alice-r3lu", "inst-r3lu", accel="A100", now=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jb1|echo 1 # max_cu=6", "jb2|echo 2 # max_cu=6"], t=now)
+        with DB.colab_read_conn() as conn:
+            jids = {str(r[0]): int(r[1]) for r in conn.execute("SELECT name, job_id FROM colab_jobs").fetchall()}
+        r1 = CLP.dispatch_pool_lease_start(
+            "colab:alice", "labmon-pool-alice-r3lu", jids["jb1"], t=now,
+            dispatch_fn=lambda h, o, p: {"ok": True, "rc": 0, "data": {"stage": "running", "warm_state": "busy"}},
+        )
+        # 模拟实例在线心跳续期至预算止损前夕（实测速率 11.77 CU/h，运行 1850s 约消耗 6.05 CU 触发 max_cu=6 止损）
+        ep_rec = json.loads(EP._file("labmon-pool-alice-r3lu").read_text(encoding="utf-8"))
+        ep_rec["last_seen"] = now + 1845
+        EP.save_json(EP._file("labmon-pool-alice-r3lu"), ep_rec)
+        EP.save_json(AG._state_file("labmon-pool-alice-r3lu"), {"last_sync": now + 1845, "meta": {"os": "linux"}})
+        reset_payloads: list[dict] = []
+        def _accept_reset(hid, op, payload):
+            reset_payloads.append(dict(payload))
+            return {"ok": True, "data": {"stage": "accepted"}}
+        wd = CLP.check_cu_budgets("colab:alice", t=now + 1850, dispatch_fn=_accept_reset)
+        self.assertEqual([s["attempt_id"] for s in wd["stopped"]], [r1["attempt_id"]])
+        self.assertEqual(len(reset_payloads), 1)
+        rp = reset_payloads[0]
+        # Agent 上报 cleaned 收敛：必须同时保留 _record_attempt_finish_in_tx 写入的 provisional_cu/cu_estimated 与 budget_stop_confirmed
+        CLP.on_ephemeral_agent_synced({
+            "colab_pool": "colab:alice",
+            "host_id": "labmon-pool-alice-r3lu",
+            "instance_id": "inst-r3lu",
+            "pool_lease": {
+                "warm_state": "warm_idle", "stage": "cleaned",
+                "lease_id": rp["lease_id"], "attempt_id": rp["attempt_id"], "lease_gen": rp["gen"],
+            },
+        }, t=now + 1855)
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT status, meta_json FROM colab_attempts WHERE attempt_id = ?", (r1["attempt_id"],)).fetchone()
+            am = json.loads(row[1])
+            ok_next, _, _ = CLP._reserve_cu_check_in_conn(conn, "colab:alice", 6.0, now + 1860)
+            reserved = CLP._reserved_cu_in_conn(conn, "colab:alice", now + 1860)
+        self.assertEqual(row[0], "killed")
+        self.assertTrue(am.get("budget_stop_confirmed"), am)
+        self.assertTrue(am.get("cu_estimated"), am)
+        self.assertGreater(float(am.get("provisional_cu") or 0.0), 5.5)
+        self.assertAlmostEqual(reserved, float(am["provisional_cu"]), places=3)
+        self.assertFalse(ok_next, "预算止损收尾后未结清暂估 CU 必须保留，10.0 - ~6.06 < 6.0 应拒绝第二单防超订")
+
 
 if __name__ == "__main__":
     unittest.main()

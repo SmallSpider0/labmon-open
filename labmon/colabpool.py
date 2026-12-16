@@ -4014,6 +4014,23 @@ def _online_pool_agent_host(
     return EP.active_agent_host(hid, t=t)
 
 
+def _update_attempt_meta_in_tx(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    mutator: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any] | None:
+    """在当前写事务内基于最新 meta_json 原子合并更新，避免旧快照覆盖中间写入字段（Lost Update）。"""
+    if not attempt_id:
+        return None
+    row = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+    if row is None:
+        return None
+    am = _json_loads_dict(row[0])
+    if mutator(am):
+        conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am), attempt_id))
+    return am
+
+
 def _set_attempt_kill_stage_in_tx(
     conn: sqlite3.Connection,
     attempt_id: str,
@@ -8152,16 +8169,18 @@ def _reconcile_pool_lease_sync(
             # P0-C / P0-B / P1-F：全仓唯一允许运行后热卡回到 warm_idle 的收敛入口（支持重置超时隔离后收到迟到四元组匹配 cleaned 恢复）
             settled: list[str] = []
             if pl_aid:
-                ar = conn.execute("SELECT status, meta_json FROM colab_attempts WHERE attempt_id = ?", (pl_aid,)).fetchone()
+                ar = conn.execute("SELECT status FROM colab_attempts WHERE attempt_id = ?", (pl_aid,)).fetchone()
                 if ar is not None and str(ar[0]) == "stopping":
                     fin = _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=143, now=now)
                     if not fin.get("already_finished"):
                         settled.append(pl_aid)
-                if ar is not None:
-                    am_c = _json_loads_dict(ar[1])
+                # 必须在 _record_attempt_finish_in_tx 之后重读最新 meta_json，避免旧快照覆盖刚写入的 CU 对账字段（Lost Update）
+                def _mark_budget_stop_confirmed(am_c: dict[str, Any]) -> bool:
                     if am_c.get("budget_stopped") and not am_c.get("budget_stop_confirmed"):
                         am_c["budget_stop_confirmed"] = True
-                        conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_c), pl_aid))
+                        return True
+                    return False
+                _update_attempt_meta_in_tx(conn, pl_aid, _mark_budget_stop_confirmed)
                 _set_attempt_kill_stage_in_tx(conn, pl_aid, "cleaned", now=now)
             card["state"] = "warm_idle"
             card["warm_agent_ready"] = True
