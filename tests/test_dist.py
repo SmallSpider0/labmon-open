@@ -122,6 +122,7 @@ class ClientDistTest(LargeTest):
         for p in (*source.glob("*.py"), *source.glob("*.html"), *source.glob("*.js"), *source.glob("*.css")):
             shutil.copy(p, package / p.name)
         shutil.copytree(source / "worker", package / "worker", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(source / "colab_pool", package / "colab_pool", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(source / "types", package / "types")
         shutil.copytree(source / "overview_js", package / "overview_js")
         skill = repo / "skills/lab-experiments"
@@ -258,6 +259,7 @@ class ClientDistTest(LargeTest):
             names = set(z.namelist())
             self.assertLessEqual({"labmon/skills/lab-experiments/SKILL.md", "labmon/docs/api.md", "labmon/README.md",
                                   "labmon/examples/monitor.toml", "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
+                                  "labmon/colab_pool/__init__.py",
                                   "labmon/overview.css", "labmon/page.css", "labmon/page.js", "labmon/types/api.d.ts",
                                   "labmon/overview.html", "labmon/common.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
             self.assertFalse({"labmon/docs/intro.html", "labmon/docs/sub/deep.md", "labmon/skills/other/SKILL.md"} & names)
