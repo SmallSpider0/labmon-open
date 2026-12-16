@@ -595,6 +595,61 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
         )
         self.assertEqual(a2["host_id"], "h-cu-2")
 
+    def test_pool_heartbeat_retained_when_final_read_fails(self):
+        now = 1796100000.0
+        _, actor, _, _, _ = _setup_pool_env(self, now=now)
+        pid, hid, iid = "colab:alice", "vm-heartbeat", "inst-heartbeat"
+        _register_online_pool_card(hid, iid, now=now)
+        CLP.queue_new(actor, "proj-a", pid, "jobs.txt", t=now)
+        CLP.queue_add(actor, "proj-a", pid, "jobs.txt", ["trial|echo 1"], t=now)
+        aid = CLP.record_attempt_start(pid, "proj-a", "jobs.txt", "trial", host_id=hid, instance_id=iid, t=now)["attempt_id"]
+        job = {"name": "trial", "attempt_id": aid, "project": "proj-a", "t0": now}
+        EP.sync_agent_state(hid, status={"running": [dict(job, tail=["token=hidden-demo", "step 7"])]},
+                            instance_id=iid, t=now + 1)
+        self.assertNotIn("hidden-demo", EP._file(hid).read_text())
+        with mock.patch("labmon.link.link_for") as link:
+            link.return_value.op.side_effect = TimeoutError()
+            EP.sync_agent_state(hid, status={"running": []}, usage=[dict(job, t1=now + 2, rc=1)],
+                                instance_id=iid, t=now + 2)
+        res = QCTL.read_job_log(actor, "proj-a", pid, "jobs.txt", "trial", attempt_id=aid)
+        self.assertEqual(res["source"], "sqlite_cache")
+        self.assertIn("step 7", res["text"])
+        self.assertNotIn("hidden-demo", res["text"])
+
+    def test_short_jobs_snapshot_before_reset_and_never_read_next_lease(self):
+        now = 1796100000.0
+        _, actor, _, _, _ = _setup_pool_env(self, now=now)
+        pid, hid, iid = "colab:alice", "vm-tail", "inst-tail"
+        rec = _register_online_pool_card(hid, iid, now=now)
+        CLP.queue_new(actor, "proj-a", pid, "sub/jobs.txt", t=now)
+        for name, rc in (("short", 0), ("broken", 1), ("timeout", 124)):
+            CLP.queue_add(actor, "proj-a", pid, "sub/jobs.txt", [name + "|echo 1"], t=now)
+            aid = CLP.record_attempt_start(pid, "proj-a", "sub/jobs.txt", name, host_id=hid, instance_id=iid, t=now)["attempt_id"]
+            tail = ["旧行"] * 220 + ["中" * 6000, "Authorization: Bearer sample-hidden", name + " 结束"]
+            fake = mock.Mock()
+            fake.op.return_value = {"ok": True, "lines": tail}
+            with mock.patch("labmon.link.link_for", return_value=fake):
+                EP.sync_agent_state(hid, status={"running": []}, instance_id=iid, t=now + 1,
+                                    usage=[{"name": name, "attempt_id": aid, "project": "proj-a",
+                                            "t0": now, "t1": now + 1, "rc": rc}])
+            self.assertEqual(fake.op.call_args_list[0].args[0], "job_log")
+            self.assertEqual(fake.op.call_args_list[0].args[1]["attempt_id"], aid)
+            with DB.colab_read_conn() as conn:
+                raw = conn.execute("SELECT log_text FROM colab_attempts WHERE attempt_id=?", (aid,)).fetchone()[0]
+            self.assertLessEqual(len(raw.encode()), 16384)
+            self.assertLessEqual(len(raw.splitlines()), 200)
+            self.assertNotIn("sample-hidden", raw)
+            for state in ("online", "down"):
+                EP.save_json(EP._file(hid), dict(rec, state=state, pool_lease={"warm_state": "warm_idle"}))
+                read = mock.Mock(return_value={"lines": ["下一单"]})
+                res = CLP.queue_log(actor, "proj-a", pid, "sub/jobs.txt", name, t=now + 2, live_log_fn=read)
+                read.assert_not_called()
+                self.assertEqual(res["source"], "sqlite_cache")
+                self.assertIn("快照", res["offline_notice"])
+                self.assertIn(name + " 结束", res["text"])
+            EP.save_json(EP._file(hid), rec)
+            now += 3
+
     def test_keep_card_vs_release_kill_four_stages_and_queue_log_live_vs_offline(self):
         now = 1796000000.0
         _, alice, _, _, outsider = _setup_pool_env(self, now=now)
@@ -697,6 +752,9 @@ class TestRedteamP0Closures(LargeTest):
                     CLP.on_ephemeral_agent_synced({"colab_pool": "colab:alice", "host_id": "colab-pool-e2e", "instance_id": "inst-e2e-1", "pool_lease": ag._build_ephemeral_meta()["pool_lease"]}, t=now + 12)
                     st2 = CLP.colab_grab_tick("colab:alice", t=now + 15)["pools"]["colab:alice"]["warm_lease_starts"][0]
                     self.assertEqual((st2["project"], st2["gen"]), ("proj-b", 3))
+                    saved = CLP.queue_log(alice, "proj-a", "colab:alice", "jobs.txt", "ja", attempt_id=st1["attempt_id"], t=now + 16)
+                    self.assertEqual(saved["source"], "sqlite_cache")
+                    self.assertEqual(saved["text"], lr1["text"])
                     self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 16)["warm_cards"][0]["instance_id"], "inst-e2e-1")
             finally:
                 ag.stop()

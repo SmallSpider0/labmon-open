@@ -99,11 +99,13 @@ const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
 // 车道名后面标「在 X 上跑完」（jobLane）；主机不在本项目的主机表里的（那台已没有本项目的登记）只写 id
 const hostOf = id => D.hosts.find(h => h.id === id) || EPH_GRP.get(id)?.host || {id, label: id};     // 已关闭临时实例的规格组（#674）也认
 // 时间线视图模式（#732）：仅项目存在共享清单时生效，持久化到项目级 LS（"lane" 按车道默认 / "host" 按物理主机展开）
-const tlMode = () => D.lanes.some(l => l.shared) && LS.get("tlmode", "lane") === "host" ? "host" : "lane";
+// Colab 临时实例随租约切换，物理主机只用于任务详情，两种模式都在逻辑池车道画任务。
+const splitByHost = l => l.shared && l.type !== "colab_pool";
+const tlMode = () => D.lanes.some(splitByHost) && LS.get("tlmode", "lane") === "host" ? "host" : "lane";
 // 一条任务或失败的尝试画在时间线的哪一行（唯一判断，#649、#732）：
 // 「按车道」（默认）：共享清单（#581、#671）画在伪主机那一行；「按主机」：共享清单已认领（带 x.host）归入实际执行物理机行，未认领留在伪主机待认领行；
 // 其余车道均按实际跑的那台（x.host，#99、#100），没有就是车道所在主机
-const onRow = (l, hid, x, mode = tlMode()) => l.shared && mode !== "host" ? hid === l.host : (x.host || l.host) === hid;
+const onRow = (l, hid, x, mode = tlMode()) => l.shared && (mode !== "host" || !splitByHost(l)) ? hid === l.host : (x.host || l.host) === hid;
 const rowJobs = (l, hid, mode = tlMode()) => jobsOf(l.id).filter(j => onRow(l, hid, j, mode));
 const rowAtt = (l, hid, mode = tlMode()) => (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x, mode));
 // 共享清单伪主机/车道的池 id 解析（唯一实现，#732、#875）：domain 返回 DOMAIN_ID，其余取 pool_id / shared / 去掉 pool: 前缀
@@ -1504,7 +1506,7 @@ function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
     const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane] : D.lanes.filter(l => l.host === h.id && !l.missing && (!h.pool || l.shared)), ran = (l, hid) => rowAtt(l, hid).some(x => win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
-      if (mode === "host" && h.pool) {
+      if (mode === "host" && h.pool && splitByHost(l)) {
         const rj = rowJobs(l, h.id), ra = rowAtt(l, h.id);
         if (!rj.length && !ra.length) continue;
         const inWin = rj.some(j => j.status === "queued" || win(jobT0(j), barT1(j))) || ran(l, h.id);
@@ -1544,7 +1546,7 @@ function drawTimeline() {
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
   const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
-  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
+  const hasShared = D.lanes.some(splitByHost), mode = tlMode();
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone});
@@ -1854,7 +1856,7 @@ function othersRow(host, oc, lay, y, h, c) {
 // 一条车道：任务条、空档（标原因）、失败的尝试。gs 是车道名右边画圆点的计划项 id（图上只有一个计划项时为空）
 // 并行清单（#147）的「并行 k/N」：行分了几道时写在车道名下面一行（窄屏车道名截短也看得见），只有一道时接在车道名后面
 const isEphLane = l => l.type === "ephemeral" || !!l.eph_spec || isEphemeralHost(hostOf(l.away || l.host));
-const isSharedWait = l => !!l.shared && !l.away && tlMode() === "host";
+const isSharedWait = l => !!splitByHost(l) && !l.away && tlMode() === "host";
 // 「按车道」模式下统计共享车道当前在跑任务分布的物理机（按 j.host 去重计数，降序排列，#760）
 function sharedRunHosts(l) {
   if (!l.shared || l.away || isSharedWait(l)) return [];

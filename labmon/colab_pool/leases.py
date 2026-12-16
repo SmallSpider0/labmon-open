@@ -16,7 +16,7 @@ from ..records import log_events
 
 from .attempts import (
     _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
-    _extract_ephemeral_job_log, _grab_already_delivered, _is_project_archived, _job_matches_card,
+    _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _grab_already_delivered, _is_project_archived, _job_matches_card,
     _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
     _record_attempt_finish_in_tx, _replaceable_grab_task_ids_for_job, _require_project_active,
     _row_to_sched_job, _set_attempt_kill_stage_in_tx, _update_attempt_meta_in_tx,
@@ -28,9 +28,10 @@ from .model import (
     ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _pool_requires_drive_sync_in_conn, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
-    colab_pool_owner, is_colab_pool_id,
+    colab_pool_owner, is_colab_pool_id, lease_work_dir,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
+from .queue import capture_attempt_tail
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_lease_frozen
 
 
@@ -210,11 +211,11 @@ def _enqueue_worker_launch_in_tx(
             "worker_home": f"{data_root}/labmon",
             "local_dir": f"{data_root}/local",
             # 统一冷启首单与热复用单的租约目录布局（/tmp/labmon/leases/<attempt_id>/{work,out,ckpt}），复位清理目录与实际工作目录严格一致
-            "root": f"/tmp/labmon/leases/{launch.aid}/work",
-            "work_dir": f"/tmp/labmon/leases/{launch.aid}/work",
+            "root": lease_work_dir(launch.aid),
+            "work_dir": lease_work_dir(launch.aid),
             "out_dir": f"/tmp/labmon/leases/{launch.aid}/out",
             "ckpt_dir": f"/tmp/labmon/leases/{launch.aid}/ckpt",
-            "jobs_file": f"/tmp/labmon/leases/{launch.aid}/work/{jobs_name}",
+            "jobs_file": f"{lease_work_dir(launch.aid)}/{jobs_name}",
             "is_cpu_only": is_cpu_job,
             **({"timeout_min": launch.timeout_min, "task_deadline_s": round(float(launch.timeout_min) * 60.0 + 30.0, 1)} if launch.timeout_min is not None else {}),
             **({"max_cu": launch.max_cu} if launch.max_cu is not None else {}),
@@ -414,7 +415,7 @@ def _bind_launched_attempt_in_tx(
         "session_name": sname,
         "launch_op_id": op_id,
         "lease_gen": int(pj.get("lease_gen") or card.get("lease_gen") or 1),
-        "work_dir": f"/tmp/labmon/{attempt.host_id}/{attempt.instance_id}/work" if attempt.instance_id else f"/tmp/labmon/{attempt.host_id}/work",
+        "work_dir": lease_work_dir(attempt.attempt_id),
         "cu_rate_source": cu_src,
     }
     if card_acc:
@@ -573,14 +574,6 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
-def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
-    """提取同步记录顶层声明的租约 attempt_id 与 pool_lease 摘要，供日志/终态防串账核对（P0-A）。"""
-    pl = rec.get("pool_lease") if isinstance(rec.get("pool_lease"), Mapping) else None
-    pl_aid = str(pl.get("attempt_id") or "").strip() if pl else ""
-    rec_aid = str(rec.get("attempt_id") or "").strip()
-    return (pl_aid or rec_aid or None), pl
-
-
 def _sync_ephemeral_running_logs(
     pid: str,
     hid: str,
@@ -592,60 +585,47 @@ def _sync_ephemeral_running_logs(
     raw_jobs = rec.get("jobs")
     if not isinstance(raw_jobs, list) or not raw_jobs:
         return 0
-    log_by_aid: dict[str, tuple[str, str | None]] = {}
+    log_by_aid: dict[tuple[str, str], tuple[str, str | None]] = {}
     for j in raw_jobs:
-        if not isinstance(j, Mapping) or not j.get("id"):
+        if not isinstance(j, Mapping) or not j.get("id") or j.get("status") != "running":
             continue
         lt, ll = _extract_ephemeral_job_log(j)
-        if not lt:
-            continue
+        text = lt or ll
         jaid = str(DB.row_attempt_id(j) or "").strip()
-        if jaid:
-            log_by_aid[jaid] = (lt, ll)
+        if jaid and text:
+            log_by_aid[(jaid, str(j["id"]))] = (text, ll)
     if not log_by_aid:
         return 0
-    to_update: list[tuple[str, int | None, str, str | None]] = []
+    to_update: list[tuple[str, str, str | None]] = []
     with DB.colab_read_conn() as rconn:
         if rconn is None:
             return 0
         rows = rconn.execute(
-            "SELECT a.attempt_id, a.job_id, a.instance_id, a.job_name, a.log_text, a.last_line, j.current_attempt_id "
+            "SELECT a.attempt_id, a.instance_id, a.job_name, a.log_text, a.last_line, j.current_attempt_id "
             "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
             "WHERE a.pool_id = ? AND a.host_id = ? AND a.status IN ('running', 'stopping')",
             (pid, hid),
         ).fetchall()
-    for aid, jid, a_inst, _jname, cur_log, cur_last, cur_job_aid in rows:
+    for aid, a_inst, _jname, cur_log, cur_last, cur_job_aid in rows:
         aid_s = str(aid)
         if iid and a_inst and str(a_inst) != iid:
             continue
         if cur_job_aid and str(cur_job_aid) != aid_s:
             continue
         # 池任务日志严格按 attempt_id 匹配，禁止无身份按名回退防跨租约串账
-        pair = log_by_aid.get(aid_s)
+        pair = log_by_aid.get((aid_s, _jname))
         if pair is None:
             continue
         new_log, new_last = pair
         if (cur_log or "") == new_log and (cur_last or "") == (new_last or ""):
             continue
-        to_update.append((aid_s, int(jid) if jid is not None else None, new_log, new_last))
+        to_update.append((aid_s, new_log, new_last))
     if not to_update:
         return 0
     updated = 0
     with DB.colab_write_tx("同步 Colab 运行中任务日志") as conn:
-        for aid, jid, new_log, new_last in to_update:
-            cur = conn.execute(
-                "UPDATE colab_attempts SET log_text = ?, last_line = COALESCE(?, last_line), log_mtime = ? "
-                "WHERE attempt_id = ? AND status IN ('running', 'stopping')",
-                (new_log, new_last, now, aid),
-            )
-            if cur.rowcount > 0:
-                updated += 1
-                if jid is not None:
-                    conn.execute(
-                        "UPDATE colab_jobs SET log_tail = ?, last_line = COALESCE(?, last_line), log_mtime = ?, updated_at = ? "
-                        "WHERE job_id = ? AND current_attempt_id = ? AND status IN ('running', 'stopping')",
-                        (new_log, new_last, now, now, jid, aid),
-                    )
+        for aid, new_log, new_last in to_update:
+            updated += _save_tail_in_tx(conn, aid, new_log, new_last, now)
         if updated > 0:
             DB.colab_bump_gen(conn)
     return updated
@@ -701,6 +681,10 @@ def _reconcile_ephemeral_terminal_jobs(
             term_by_aid[jaid] = j
     if not term_by_aid:
         return finished_aids
+    scope, _ = _sync_lease_scope_aid(rec)
+    # 短任务可能从未出现在 running 心跳里；旧终态会重复上报，只补读当前租约。
+    tails = {aid: capture_attempt_tail(pid, hid, iid, aid, now)
+             for aid in term_by_aid if not scope or aid == scope}
     with DB.colab_write_tx("原子提交 Colab 池任务终态并转入热卡重置") as conn:
         row_p = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         pstate = _json_loads_dict(row_p[9]) if row_p is not None else {}
@@ -725,12 +709,12 @@ def _reconcile_ephemeral_terminal_jobs(
                 continue
             # 池任务终态严格按 attempt_id 匹配，彻底禁止无身份按名回退
             tj = term_by_aid.get(aid_s)
-            if tj is None:
+            if tj is None or tj.get("id") != _jname:
                 continue
             st_v = str(tj.get("status") or "failed")
             rc_v = tj.get("rc")
             eff_rc = int(rc_v) if isinstance(rc_v, int) and not isinstance(rc_v, bool) else (0 if st_v == "done" else 1)
-            log_t, last_l = _extract_ephemeral_job_log(tj)
+            log_t, last_l = (tails[aid_s], None) if tails.get(aid_s) else _extract_ephemeral_job_log(tj)
             fin = _record_attempt_finish_in_tx(
                 conn,
                 aid_s,
@@ -1002,6 +986,7 @@ def _finish_autonomous_timeout_in_tx(
     pl_aid: str,
     pl_gen: int,
     pl_lid: str,
+    tail: str | None,
 ) -> None:
     if pl_aid:
         ar_to = conn.execute("SELECT status, meta_json FROM colab_attempts WHERE attempt_id = ?", (pl_aid,)).fetchone()
@@ -1011,7 +996,7 @@ def _finish_autonomous_timeout_in_tx(
             am_to["kill_requested"] = True
             conn.execute("UPDATE colab_attempts SET status = 'stopping', meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_to), pl_aid))
             _set_attempt_kill_stage_in_tx(conn, pl_aid, "accepted", release=False, now=report.now)
-            _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=124, now=report.now)
+            _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=124, log_text=tail, now=report.now)
     report.card["lease_gen"] = pl_gen
     report.card["reset_attempt_id"] = pl_aid
     report.card["reset_lease_id"] = pl_lid
@@ -1170,6 +1155,7 @@ def _reconcile_pool_lease_sync(
     pl_gen = int(raw_gen) if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
     drained = bool(rec.get("drained") or pl.get("drained"))
     auto_timeout = bool(pl.get("autonomous_timeout"))
+    timeout_tail = capture_attempt_tail(pid, hid, iid, pl_aid, now) if auto_timeout and stage != "cleaned" else None
     start_safe = pl.get("start_safe") is not False
     events: list[dict[str, Any]] = []
     out: dict[str, Any] = {"warm_state": ws, "stage": stage}
@@ -1207,7 +1193,7 @@ def _reconcile_pool_lease_sync(
 
         # Agent 自主超时触发的受控下一代迁移（busy/start_pending/reconcile_hold + autonomous_timeout + pl_gen == card_gen + 1）
         if auto_timeout and card.get("state") in ("busy", "start_pending", "reconcile_hold") and pl_gen is not None and pl_gen == int(card.get("lease_gen") or 0) + 1:
-            _finish_autonomous_timeout_in_tx(conn, report, pl_aid, pl_gen, pl_lid)
+            _finish_autonomous_timeout_in_tx(conn, report, pl_aid, pl_gen, pl_lid, timeout_tail)
             changed = True
 
         if ws == "busy" and stage == "running" and card.get("state") in ("start_pending", "reconcile_hold"):
@@ -1295,7 +1281,7 @@ def _reuse_attempt_meta_in_tx(
     hm = bool(card.get("high_mem"))
     cu_r, cu_src = _resolve_effective_cu_rate(accel, cu_rate=(ep_host.get("cu_rate") if ep_host else None))
     lease_gen = int(card.get("lease_gen") or 0) + 1
-    work_dir = f"/tmp/labmon/leases/{aid}/work"
+    work_dir = lease_work_dir(aid)
     req_drive = _pool_requires_drive_sync_in_conn(conn, pid)
     att_meta: dict[str, Any] = {
         "accel": accel,

@@ -15,13 +15,13 @@ from ..worker import pure as WP
 
 from .attempts import (
     _build_kill_stages, _enter_releasing_in_tx, _online_pool_agent_host, _require_project_active,
-    _set_attempt_kill_stage_in_tx, record_attempt_finish,
+    _save_tail_in_tx, _set_attempt_kill_stage_in_tx, record_attempt_finish,
 )
 from .model import (
     ColabPoolError, KILL_STAGE_LABELS, LOG_MAX_BYTES, LOG_MAX_LINES, _actor_name, _blank_colab_grab,
     _canonical_user, _json_dumps, _json_loads_dict, _launching_job_ids, _mapping_or_empty, _max_batch_lines,
     _norm_colab_grab, _provider_row, _save_grab_in_tx, _truncate_utf8_tail, colab_pool_owner,
-    split_colab_target,
+    SNAPSHOT_BYTES, SNAPSHOT_CUT, SNAPSHOT_LINES, clean_log, lease_work_dir, log_snapshot, split_colab_target,
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _is_member_in_conn, _pool_grab, _require_member_in_tx,
@@ -1195,6 +1195,8 @@ def queue_kill(
         flush_pool_side_effects(pid, t=now)
 
     # 阶段 2：优先派发 pool_lease_reset；保卡模式通道不可用严禁静默升级为整机 want_stop
+    if ep_host_pre and aid and stop_host:
+        save_before_stop(pid, stop_host, stop_inst, aid, now)
     confirmed, stage, keep_card_cleaned, release_drained_now = _dispatch_kill(target, now, release, lease_id, reset_gen, dispatch_fn, stop_fn, ep_host_pre)
 
     # 若 release=True 且同步 reset 已当场完成排空，此时才推进 draining_release -> releasing 下发 Provider stop
@@ -1380,6 +1382,7 @@ def _read_live_tail(
     jname: str,
     n_lines: int,
     project: str,
+    *, snapshot: bool = False,
 ) -> tuple[str, bool, bool, str]:
     """仅传输异常允许退回已保存的尾日志。"""
     from .. import queuectl as QCTL
@@ -1387,7 +1390,7 @@ def _read_live_tail(
     online = False
     live_truncated = False
     if log_source.attempt and log_source.host:
-        ep_host = _online_pool_agent_host(log_source.host, log_source.instance, t=t)
+        ep_host = _online_pool_agent_host(log_source.host, log_source.instance, t=t, attempt_id=log_source.attempt)
         if ep_host is not None or live_log_fn is not None:
             eff_jobs_rel = str(log_source.meta.get("jobs_name") or log_source.jobs or "jobs.txt").strip() or "jobs.txt"
             lease_work = str(log_source.meta.get("work_dir") or "").strip()
@@ -1396,13 +1399,13 @@ def _read_live_tail(
                 if ep_dr and not log_source.meta.get("warm_reuse"):
                     lease_work = f"{ep_dr.rstrip('/')}/work"
                 else:
-                    lease_work = f"/tmp/labmon/leases/{log_source.attempt}/work"
+                    lease_work = lease_work_dir(log_source.attempt)
             log_spec: dict[str, Any] = {
                 "root": lease_work,
                 "jobs": eff_jobs_rel,
                 "job": jname,
                 "lines": n_lines,
-                "max_bytes": LOG_MAX_BYTES,
+                "max_bytes": SNAPSHOT_BYTES if snapshot else LOG_MAX_BYTES,
                 "attempt_id": log_source.attempt,
             }
             if ep_dr and not log_source.meta.get("warm_reuse"):
@@ -1415,15 +1418,15 @@ def _read_live_tail(
                     lres = live_log_fn(log_source.host, log_spec, instance_id=log_source.instance)
                 else:
                     assert ep_host is not None
-                    lres = LK.link_for(ep_host).op("job_log", log_spec, timeout=15.0, need_primary=False)
+                    lres = LK.link_for(ep_host).op("job_log", log_spec, timeout=4.0 if snapshot else 15.0, need_primary=False)
                 if isinstance(lres, Mapping) and lres.get("ok") is not False:
                     llines = lres.get("lines")
-                    if isinstance(llines, list):
+                    if isinstance(llines, list) and any(llines):
                         raw_text = "\n".join(str(x) for x in llines)
                         live_truncated = bool(lres.get("truncated"))
                         source = "live"
                         online = True
-                    elif isinstance(lres.get("text"), str):
+                    elif isinstance(lres.get("text"), str) and lres["text"]:
                         raw_text = lres["text"]
                         live_truncated = bool(lres.get("truncated"))
                         source = "live"
@@ -1442,6 +1445,39 @@ def _read_live_tail(
             except Exception:  # noqa: BLE001 — 其余非预期传输异常回落离线
                 online = False
     return source, online, live_truncated, raw_text
+
+
+def capture_attempt_tail(pid: str, hid: str, iid: str | None, aid: str, now: float) -> str | None:
+    """清理目录前只读一次当前尝试。远端读取在事务外，失败时仍可用已同步的心跳。"""
+    if not iid or not aid:
+        return None
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return None
+        row = conn.execute(
+            "SELECT a.project, a.jobs_name, a.job_name, a.meta_json FROM colab_attempts a "
+            "JOIN colab_jobs j ON j.current_attempt_id = a.attempt_id AND j.job_id = a.job_id "
+            "WHERE a.attempt_id = ? AND a.pool_id = ? AND a.host_id = ? AND a.instance_id = ? "
+            "AND a.status IN ('running', 'stopping')", (aid, pid, hid, iid),
+        ).fetchone()
+    if not row:
+        return None
+    src = _LogSource(hid, iid, aid, row[1], _json_loads_dict(row[3]))
+    try:
+        _, _, truncated, text = _read_live_tail(src, "", now, None, row[2], SNAPSHOT_LINES, row[0], snapshot=True)
+    except ColabPoolError:
+        # 自动收尾不得因日志拒读阻塞。交互读取仍透传目录围栏错误。
+        return None
+    return log_snapshot(text, truncated=truncated) if text.strip() else None
+
+
+def save_before_stop(pid: str, hid: str, iid: str | None, aid: str, now: float) -> None:
+    """主动停单和预算止损会先清理目录，不能等终态心跳再读取。"""
+    tail = capture_attempt_tail(pid, hid, iid, aid, now)
+    if tail:
+        with DB.colab_write_tx("保留 Colab 停单前尾日志") as conn:
+            if _save_tail_in_tx(conn, aid, tail, tail.splitlines()[-1][:500], now):
+                DB.colab_bump_gen(conn)
 
 
 def queue_log(
@@ -1499,40 +1535,28 @@ def queue_log(
         eff_status = str(jrow[1]) if jrow is not None else "unknown"
         eff_aid = attempt_id or (str(jrow[4]) if (jrow is not None and jrow[4]) else None)
 
-        if attempt_id:
+        if eff_aid:
             arow = conn.execute(
                 "SELECT status, log_text, last_line, host_id, instance_id, jobs_name, meta_json FROM colab_attempts "
                 "WHERE attempt_id = ? AND pool_id = ? AND project = ? AND job_name = ? "
                 "AND (? = '' OR jobs_name = '' OR jobs_name = ?)",
-                (attempt_id, pid, project, jname, nj, nj),
+                (eff_aid, pid, project, jname, nj, nj),
             ).fetchone()
             if arow is None:
-                raise ColabPoolError(404, f"找不到任务 {jname} 的执行尝试 {attempt_id}")
+                raise ColabPoolError(404, f"找不到任务 {jname} 的执行尝试 {eff_aid}")
             eff_status = str(arow[0])
-            raw_text = str(arow[1] or arow[2] or "")
+            job_tail = (jrow[2] or jrow[3]) if jrow and jrow[4] == eff_aid else None
+            raw_text = str(arow[1] or job_tail or arow[2] or "")
             att_host = str(arow[3]) if arow[3] else None
             att_inst = str(arow[4]) if arow[4] else None
             att_jobs = str(arow[5] or nj or "jobs.txt")
             att_meta = _json_loads_dict(arow[6])
-        elif eff_aid:
-            arow = conn.execute(
-                "SELECT log_text, last_line, host_id, instance_id, jobs_name, meta_json FROM colab_attempts "
-                "WHERE attempt_id = ? AND (jobs_name = '' OR jobs_name = ?)",
-                (eff_aid, nj),
-            ).fetchone()
-            att_txt = str(arow[0] or arow[1] or "") if arow is not None else ""
-            if arow is not None:
-                att_host = str(arow[2]) if arow[2] else None
-                att_inst = str(arow[3]) if arow[3] else None
-                att_jobs = str(arow[4] or nj or "jobs.txt")
-                att_meta = _json_loads_dict(arow[5])
-            raw_text = att_txt or (str(jrow[2]) if (jrow is not None and jrow[2]) else (str(jrow[3]) if (jrow is not None and jrow[3]) else ""))
-        else:
-            raw_text = ""
 
-    # 若关联实例在线，优先实时向该 Colab 池实例拉取尾日志（严格复用 queuectl 外置运行目录边界与 64 KiB / 1000 行上限）
-    log_source = _LogSource(att_host, att_inst, eff_aid, att_jobs, att_meta)
+    # 在线 VM 可能已在跑下一单。只有当前活跃尝试可走实时通道。
+    active = eff_status in ("running", "stopping")
+    log_source = _LogSource(att_host if active else None, att_inst, eff_aid, att_jobs, att_meta)
     source, online, live_truncated, raw_text = _read_live_tail(log_source, raw_text, t, live_log_fn, jname, n_lines, project)
+    raw_text = clean_log(raw_text)
     offline_notice: str | None = None
     raw_lines = raw_text.splitlines() if raw_text else []
     truncated_lines = len(raw_lines) > n_lines
@@ -1540,11 +1564,12 @@ def queue_log(
     sliced, truncated_bytes = _truncate_utf8_tail(line_sliced, LOG_MAX_BYTES)
     truncated = bool(live_truncated or truncated_lines or truncated_bytes)
 
-    if not online and eff_aid and att_host:
-        offline_notice = "实例已释放或离线，看板不提供长期日志归档"
+    if source == "sqlite_cache":
+        offline_notice = "实时日志暂不可用，显示最近一次尾日志快照" if active else "本次执行已结束，显示留存的尾日志快照"
+        truncated |= raw_text.startswith(SNAPSHOT_CUT)
     if not sliced:
         if eff_aid and att_host and not online:
-            notice = f"[labmon] 任务 {jname}（尝试 {eff_aid}，状态：{eff_status}）所属 Colab 池实例 {att_host} 已释放或离线，且无已留存尾日志（看板不提供长期日志归档）"
+            notice = f"[labmon] 任务 {jname}（尝试 {eff_aid}，状态：{eff_status}）没有已留存尾日志，实例可能已释放或离线，或本次租约已清理"
             source = "offline"
         else:
             notice = f"[labmon] 任务 {jname}（状态：{eff_status}）暂无已采集日志"

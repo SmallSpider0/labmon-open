@@ -1334,9 +1334,12 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
             raw_tail = rj.get("tail")
             tail_lines = [str(x) for x in raw_tail if x is not None] if isinstance(raw_tail, list) else []
             raw_log_tail = "\n".join(tail_lines) if tail_lines else (str(rj["log_tail"]) if isinstance(rj.get("log_tail"), str) and rj["log_tail"] else None)
-            if raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
-                raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
             raw_last = (tail_lines[-1] if tail_lines else None) or (str(rj["last_line"]) if isinstance(rj.get("last_line"), str) and rj["last_line"] else None)
+            if rec.get("colab_pool"):
+                from .colab_pool.attempts import _extract_ephemeral_job_log
+                raw_log_tail, raw_last = _extract_ephemeral_job_log({"log_tail": raw_log_tail, "last_line": raw_last})
+            elif raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
+                raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
             run_map[rname] = {
                 "id": rname,
                 **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
@@ -1433,6 +1436,9 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
         row_ll = (str(row["last_line"]) if isinstance(row.get("last_line"), str) and row["last_line"] else None) or (
             str(row_tail[-1]) if isinstance(row_tail, list) and row_tail else None
         ) or prev_ll
+        if is_pool_rec:
+            from .colab_pool.attempts import _extract_ephemeral_job_log
+            row_lt, row_ll = _extract_ephemeral_job_log({"log_tail": row_lt, "last_line": row_ll})
         done_map[dkey] = {
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
@@ -4402,7 +4408,6 @@ def cleanup(
     }
 
 
-_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _COLAB_NUM = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?=$|[\s,;/)])"
 _COLAB_BALANCE_RE = re.compile(
     r"(?:(?:^|\n)\s*(?:current\s+balance|compute\s+units?\s+balance|balance)"
@@ -4448,7 +4453,7 @@ def find_colab_bin(explicit: str | None = None) -> str:
 
 def parse_colab_usage(text: str) -> dict:
     """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码，支持千位分隔符与字段边界）。"""
-    clean = _ANSI_RE.sub("", text or "")
+    clean = CC.strip_traceback_frames(text)
     out: dict = {}
     m = _COLAB_BALANCE_RE.search(clean)
     if m:
@@ -4974,12 +4979,12 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         return 3
     usage_argv = CR.build_colab_argv(exe, "usage", colab_config=colab_config)
     try:
-        proc = CC.run(usage_argv, timeout=30)
+        proc = CC.run(usage_argv, timeout=30, deadline=time.monotonic() + CC.READ_DEADLINE_S)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"[labmon] 执行 `{exe} usage` 失败：{CC.diagnostic(str(e), command='usage')}", file=sys.stderr)
         return 3
     combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
-    clean_out = _ANSI_RE.sub("", combined).strip()
+    clean_out = CC.strip_traceback_frames(combined)
     if proc.returncode != 0:
         if _COLAB_AUTH_ERR_RE.search(clean_out):
             print(

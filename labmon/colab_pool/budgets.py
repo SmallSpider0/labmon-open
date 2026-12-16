@@ -10,6 +10,7 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
+from .queue import save_before_stop
 from .attempts import _online_pool_agent_host, _set_attempt_kill_stage_in_tx, record_attempt_finish
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _resolve_effective_cu_rate
 from .model import (
@@ -255,6 +256,7 @@ def _dispatch_budget_stop(
                 r_res = {"ok": False, "error": f"实例 {hid} Agent 当前离线，留待下一轮重试"}
             else:
                 from .. import link as LK
+                save_before_stop(pid, hid, iid, aid, now)
                 r_res = LK.link_for(ep_h).op("pool_lease_reset", reset_payload)
         if isinstance(r_res, Mapping) and r_res.get("ok"):
             ack_ok = True

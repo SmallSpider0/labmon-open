@@ -1386,9 +1386,10 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    # 先回填物理历史，再统一去重，避免混合车道把已归并的 done 任务重新补回来。
+    _backfill_ephemeral_done(cfg, snap, work, t)
     _project_colab_pool_lanes(cfg, snap, work, t, ephs=ephs)
     _lane_dep_alerts(cfg, snap, work)
-    _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
     _emit_skew_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
@@ -3711,9 +3712,18 @@ def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = Non
     has_pool = any(ln.get("pool") for ln in root_lanes)
     q_hosts = None if has_pool else list(dict.fromkeys(ln["host"] for ln in root_lanes if ln.get("host")))
     all_rows = DB.query_usage(hosts=q_hosts, project=pid, st_in=("done", "failed") if has_pool else ("failed",))   # 只用失败的（池车道另要跑完的认最后一台）：不解析别的行
+    # Colab 的实际目录随租约变化，失败记录按不可变尝试关联逻辑车道。
+    cp_lanes = {ln["id"] for ln in root_lanes if ln.get("type") == "colab_pool"}
+    by_attempt = {(j.get("host"), j["id"], j["attempt_id"]): j["lane"] for j in snap["jobs"]
+                  if j.get("attempt_id") and j["lane"] in cp_lanes}
     rows_by_host: dict[str, list[dict]] = {}
+    rows_by_pool: dict[str, list[tuple[str, dict]]] = {}
     for h, r in all_rows:
-        rows_by_host.setdefault(h, []).append(r)
+        lid = by_attempt.get((h, r.get("n"), DB.row_attempt_id(r))) if by_attempt else None
+        if lid:
+            rows_by_pool.setdefault(lid, []).append((h, r))
+        else:
+            rows_by_host.setdefault(h, []).append(r)
     eph_set = (
         set(eph_hids or ())
         | {h["id"] for h in snap.get("hosts") or [] if h.get("id") and caps_of_entry(h).source == "ephemeral"}
@@ -3725,7 +3735,9 @@ def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = Non
             lanes_by_host.setdefault(ln["host"], []).append(ln)
     out, last = [], {}
     for ln in root_lanes:
-        if ln.get("pool"):
+        if ln["id"] in cp_lanes:
+            mine = rows_by_pool.get(ln["id"], [])
+        elif ln.get("pool"):
             mine = [(h, r) for h, r in all_rows if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         else:
             lh = ln["host"]

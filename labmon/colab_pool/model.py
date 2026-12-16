@@ -48,6 +48,8 @@ KILL_STAGE_LABELS: dict[str, str] = {
     "released": "释卡已确认",
 }
 LOG_MAX_LINES = 1000
+SNAPSHOT_LINES = 200
+SNAPSHOT_BYTES = 16 * 1024
 _UNSET_BAL = object()
 _LEGACY_COLAB_KEYS = frozenset({
     "balance", "rate", "active", "updated", "expire_at", "subscription",
@@ -542,6 +544,11 @@ def _clean_str(val: object, label: str, limit: int, *, required: bool = False) -
     return s or None
 
 
+def lease_work_dir(aid: str) -> str:
+    """冷启、复用和日志读取共用的租约工作目录。"""
+    return f"/tmp/labmon/leases/{aid}/work"
+
+
 def _truncate_utf8_tail(text: str, max_bytes: int = LOG_MAX_BYTES) -> tuple[str, bool]:
     """按 UTF-8 字节上限截取尾部日志，避免截断多字节字符，返回 (sliced, truncated)。"""
     raw = text.encode("utf-8")
@@ -553,6 +560,29 @@ def _truncate_utf8_tail(text: str, max_bytes: int = LOG_MAX_BYTES) -> tuple[str,
     while i < len(tail) and (tail[i] & 0xC0) == 0x80:
         i += 1
     return tail[i:].decode("utf-8", errors="replace"), True
+
+
+_LOG_SECRET = re.compile(
+    r"(?i)\b(?:lmcp_|lma_|lm_|ya29\.)[\w.~-]+|"
+    r"\b(?:[\w-]*(?:token|password|secret|api[_-]?key)|authorization|cookie)[\"']?\s*[:=]\s*[^\r\n]+"
+)
+
+
+def clean_log(text: str) -> str:
+    """先隐藏认证头、凭据参数和独立令牌，再截尾，避免截断暴露部分凭据。"""
+    from ..colab_drive_sync import redact_secrets
+    return _LOG_SECRET.sub("<已隐藏>", redact_secrets(text))
+
+
+SNAPSHOT_CUT = "[前文已截断] "
+
+
+def log_snapshot(text: str, *, truncated: bool = False) -> str:
+    lines = clean_log(text).splitlines()
+    tail, cut = _truncate_utf8_tail("\n".join(lines[-SNAPSHOT_LINES:]), SNAPSHOT_BYTES)
+    if truncated or cut or len(lines) > SNAPSHOT_LINES:
+        tail = SNAPSHOT_CUT + _truncate_utf8_tail(tail, SNAPSHOT_BYTES - len(SNAPSHOT_CUT.encode()))[0]
+    return tail
 
 
 def normalize_drive_summary(

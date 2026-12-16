@@ -8,6 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from .. import colab_cli as CC
 from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
@@ -171,7 +172,9 @@ def _apply_grab_failure(
     elif err_kind in ("timeout", "lost", "transient"):
         reply.task["status"] = "needs_reconcile"
         reply.task["last_reason"] = f"reconcile_{err_kind}"
-        reply.task["last_note"] = f"分配回执异常（{detail or err_kind}），已冻结待只读核对 sessions，绝不重复开卡"
+        att["failure_summary"] = CC.failure_summary(detail, err_kind)
+        reply.task["last_err"] = None
+        reply.task["last_note"] = f"分配回执异常（{att['failure_summary']}），正在核对会话"
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
         att["stage"] = "needs_reconcile"

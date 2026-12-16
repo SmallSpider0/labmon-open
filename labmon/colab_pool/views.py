@@ -20,7 +20,7 @@ from .model import (
     ColabPoolError, USER_ID_RE, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, normalize_colab_targets, target_allowed,
+    is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -67,7 +67,7 @@ def strip_materialized_lanes(
 ) -> None:
     """按 (host_id, instance_id, job_name, attempt_id[, start_ts, end_ts]) 精确去除已物化到临时机的重复单任务（P1-6/R2 P2-3）：
     - 严禁仅凭 host_id + job_name 去重：若租约带有 instance_id，必须与目标临时实例的 instance_id 一致才去重；
-    - 历史终态尝试优先按非空 attempt_id 精确匹配；若上报任务缺 attempt_id，则须同实例、已处终态且执行时间落在历史尝试时间窗内，绝不误删同实例更晚启动或仍在运行的同名普通任务；
+    - 历史终态尝试按 attempt_id 或其唯一租约目录匹配；两者皆缺时须同实例、已处终态且时间窗吻合，绝不误删同实例更晚启动或仍在运行的同名普通任务；
     - 仅当非池车道内全部任务均被去重时才隐藏该车道，绝不误删同机其他任务或新复用实例。"""
     if not mat_targets:
         return
@@ -84,6 +84,15 @@ def strip_materialized_lanes(
         if isinstance(ln, Mapping) and ln.get("id") and ln.get("type") != "colab_pool"
     }
 
+    # Agent 探针只报清单和标记文件时没有 attempt_id、开始时间，租约目录仍唯一标识本次执行。
+    by_job: dict[tuple[str, str], list[tuple]] = {}
+    lease_roots = set()
+    for target in mat_targets:
+        hid, _, name, aid = target[:4]
+        by_job.setdefault((hid, name), []).append(target)
+        if aid:
+            lease_roots.add((hid, lease_work_dir(aid)))
+
     def _is_mat_job(j: Mapping[str, Any]) -> bool:
         lid = str(j.get("lane") or "")
         ln = lane_by_id.get(lid)
@@ -93,7 +102,7 @@ def strip_materialized_lanes(
         jid = str(j.get("id") or "")
         jaid = str(j.get("attempt_id")) if j.get("attempt_id") else None
         jinst = str(j.get("instance_id") or ln.get("instance_id") or inst_by_host.get(jh) or "")
-        for target in mat_targets:
+        for target in by_job.get((jh, jid), ()):
             if len(target) == 6:
                 mh, minst, mj, maid, m_start, m_end = target
                 is_hist = True
@@ -101,15 +110,13 @@ def strip_materialized_lanes(
                 mh, minst, mj, maid = target
                 m_start = m_end = None
                 is_hist = False
-            if mh != jh or mj != jid:
-                continue
             if maid is not None and jaid is not None and maid != jaid:
                 continue
             if minst is not None and jinst and minst != jinst:
                 continue
             # 必须具备明确的 instance_id 或 attempt_id 正向匹配证据，严禁降级为仅凭 (host_id, job_name) 去重
             att_ok = bool(maid is not None and jaid is not None and maid == jaid)
-            if att_ok:
+            if att_ok or (maid and ln.get("root") == lease_work_dir(maid)):
                 return True
             inst_ok = bool(minst is not None and jinst and minst == jinst)
             if not is_hist:
@@ -155,10 +162,17 @@ def strip_materialized_lanes(
         lid for lid, tot in lane_total.items()
         if tot > 0 and lane_dropped.get(lid, 0) == tot
     }
+    drop_lids.update(lid for lid, ln in lane_by_id.items() if lid not in lane_total
+                     and (ln.get("host"), ln.get("root")) in lease_roots)
     if dropped_keys or drop_lids:
         snap["jobs"] = kept_jobs
         kept_lanes = [ln for ln in (snap.get("lanes") or ()) if str(ln.get("id") or "") not in drop_lids]
         snap["lanes"] = kept_lanes
+        if "attempts" in snap:
+            snap["attempts"] = [a for a in snap["attempts"] if a.get("lane") not in drop_lids and not _is_mat_job({
+                "lane": a.get("lane"), "id": a.get("name"), "host": a.get("host"), "attempt_id": a.get("attempt_id"),
+                "status": "failed", "start_ts": a.get("t0"), "end_ts": a.get("t1"),
+            })]
         # 混合车道仅裁剪掉部分物化任务时，复用 collect.summarize_lane_jobs 唯一实现同步重算保留车道的聚合计数
         partial_lids = {lid for lid, cnt in lane_dropped.items() if cnt > 0 and lid not in drop_lids}
         if partial_lids:
@@ -466,6 +480,8 @@ def _project_lane_jobs(
         }
         if jr["attempt_id"]:
             j_obj["attempt_id"] = jr["attempt_id"]
+            if jr.get("instance_id"):
+                j_obj["instance_id"] = jr["instance_id"]
         if ng is not None:
             j_obj["gpu_n"] = int(ng)
         lane_jobs.append(j_obj)
@@ -516,6 +532,8 @@ def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str,
             continue
         kept_jobs.append(dict(j))
     out["jobs"] = kept_jobs
+    if "attempts" in snap:
+        out["attempts"] = [a for a in snap["attempts"] if a.get("lane") not in hidden_lids and a.get("host") not in hidden_hids]
     return hidden_hids, hidden_lids
 
 
@@ -535,6 +553,20 @@ def _restore_visible_pools(
             for ln in kept_lanes
             if ln.get("type") == "colab_pool" and is_colab_pool_id(ln.get("host"))
         }
+        # 已归档快照可能同时带有池车道和临时车道。优先按快照本身的执行身份归并，
+        # 即使热卡已清理、同名主机被复用或当前队列已重跑也不依赖在线记录。
+        if present_pools and any(ln.get("type") != "colab_pool" for ln in kept_lanes):
+            logical = {ln["id"] for ln in kept_lanes if ln.get("type") == "colab_pool"}
+            instances = {h["id"]: h["instance_id"] for h in kept_hosts
+                         if h.get("id") and h.get("instance_id") and h.get("colab_pool") in present_pools}
+            targets = set()
+            for job in kept_jobs:
+                if job.get("lane") in logical and job.get("host") and job.get("attempt_id"):
+                    key = (job["host"], job.get("instance_id") or instances.get(job["host"]), job["id"], job["attempt_id"])
+                    targets.add(key + (job.get("start_ts"), job["end_ts"]) if job.get("end_ts") else key)
+            strip_materialized_lanes(out, targets)
+            added_pool_data = len(out["jobs"]) != len(kept_jobs) or len(out["lanes"]) != len(kept_lanes)
+            kept_lanes, kept_jobs = out["lanes"], out["jobs"]
         missing_pools: set[str] = set()
         with DB.colab_read_conn() as conn:
             if conn is not None:

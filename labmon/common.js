@@ -3574,6 +3574,7 @@ function logTailRenderBody(st) {
   const art = String(data?.artifact_dir || n.artifact_dir || "").trim();
   const autoScroll = st?.autoScroll !== false;
   const metaParts = [
+    data?.source === "live" ? "实时尾日志" : "",
     n.project ? `项目 <b>${esc(n.project)}</b>` : "",
     n.host ? `算力 <code>${esc(n.host)}</code>` : "",
     n.jobs ? `清单 <code>${esc(n.jobs)}</code>` : "",
