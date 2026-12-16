@@ -967,7 +967,7 @@ const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", locat
 // 向用户提问确认时的跨客户端可点击选择题工具引导（#842）：aiOnboardPrompt 的 setup / project / host 共用唯一短句
 const AI_QA_TOOL_HINT = "向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。";
 
-// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）与登记新项目（project）；
+// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842、#1184）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）、登记新项目（project）、Colab 池主接入（colab）与 Colab 共享池成员使用（colab_member）；
 // 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
 function aiOnboardPrompt(base, entry, opts = {}) {
   const b = String(base || "").trim().replace(/\/+$/, "");
@@ -986,6 +986,55 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
   const kind = opts?.kind || "setup";
   const projectScope = ONBOARD.projectRule + "不要每个实验单独建项目。请先确认我是否已有同课题项目，已有就直接用 `--project <已有id>` 复用。";
+
+  if (kind === "colab") {
+    const pid = String(opts?.poolId || "").trim() || "colab:<你的账号>";
+    const label = String(opts?.poolLabel || "").trim();
+    const labelPart = label && label !== pid ? `（${label}）` : "";
+    const poolRoot = String(opts?.poolRoot || "").trim();
+    const driveHint = poolRoot
+      ? `如启用，本池 Google Drive 根目录为 \`${poolRoot}\`，请一并核对本机 \`rclone\` 远端名`
+      : "如启用，请与我确认本机 `rclone` 远端名与共享池 Drive 根目录（如 `labmon_pool`）";
+    const installExtra = poolRoot
+      ? `（启用 Drive 同步时加上 \`--drive-remote <远端名> --pool-root ${poolRoot}\`）`
+      : "（启用 Drive 同步时加上 `--drive-remote <远端名> --pool-root <池目录>`）";
+    return [
+      `请帮我把个人 Google Colab 供给端接入 labmon 看板${urlPart}，目标 Colab 池为 \`${pid}\`${labelPart}：`,
+      "",
+      `1. 更新命令行与 skill：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版（若尚未安装或未登录，先帮我安装${caPart}并停下来让我本人在终端运行 \`labmon login\`）；然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
+      "2. 检测并安装 `google-colab-cli`：检查本机是否已有 `colab` 命令，缺失时按当前操作系统帮我安装 `google-colab-cli`，并停下来引导我本人完成一次 Google OAuth 登录（`colab login`）；绝不要向我索要 Google 账号密码或 OAuth 凭据。",
+      `3. 可选检查 Google Drive 同步：向我确认是否需要配置 Google Drive 同步（${driveHint}；仅在本机刷短寿命访问令牌，严禁在 Colab VM 内运行 \`rclone\` 或导出 \`refresh_token\`）。${AI_QA_TOOL_HINT}`,
+      `4. 领取受限供给端令牌（零明文粘贴）：在本机运行 \`labmon colab host token --pool ${pid} --save\`，自动走我已登录的 labmon 会话领取受限供给端令牌并以 \`0600\` 权限落盘；严禁要求我贴明文令牌、看板口令、设置码或任何私钥，也不要用工具读取或打印令牌文件内容。`,
+      `5. 安装本机常驻守护并验在线：运行 \`labmon colab host install --pool ${pid}\`${installExtra} 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid}\` 确认守护运行正常且看板 \`#/colab\` 显示本机供给端在线。`,
+    ].join("\n");
+  }
+
+  if (kind === "colab_member") {
+    const pid = String(opts?.poolId || "").trim() || "colab:<池主>";
+    const label = String(opts?.poolLabel || "").trim();
+    const labelPart = label && label !== pid ? `（${label}）` : "";
+    const member = String(opts?.member || "").trim() || "<成员>";
+    const poolRoot = String(opts?.poolRoot || "").trim();
+    const hasDrive = !!(poolRoot || opts?.hasDrive);
+    const rootShow = poolRoot || "<pool_root>";
+    const steps = [
+      `检查客户端与 skill：确认本机已安装并登录 \`labmon\`（若旧版先运行 \`labmon update\`，未安装先帮我装好${caPart}，未登录时停下来让我本人在终端运行 \`labmon login\`；绝不要向我索要看板口令、设置码、令牌或任何私钥），然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
+      `核对课题项目：${projectScope}运行 \`labmon host list\` 确认已可见共享 Colab 池 \`${pid}\`；课题尚未登记时按 skill 完成校验与 \`labmon project push\`。`,
+      `按常规队列投放并盯进度：在课题项目里直接运行 \`labmon queue new ${pid} jobs.txt --project <proj>\` 与 \`labmon queue add ${pid} jobs.txt --project <proj> --line '...'\` 投放任务（行尾可按需写 \`gpu=\`、\`high_mem=\`、\`timeout_min=\`、\`max_cu=\`），并用 \`labmon wait\` 盯进度、用 \`labmon queue log\` 看实时尾日志；开卡、热卡复用与空闲释卡均由池主供给端自动完成。`,
+    ];
+    if (hasDrive) {
+      steps.push(
+        `共享 Drive 目录约定：本池已启用 Google Drive 同步——本人代码、断点与最终产物放在 \`${rootShow}/users/${member}/projects/<proj>/\`，池内公共数据集/权重/环境位于 \`${rootShow}/shared/\`（默认只读共用）；如需在本机直接取放产物，按 \`colab.md\` 经池主 Google Drive 原生共享读取，绝不索要池主的 OAuth 凭据。`,
+      );
+    }
+    return [
+      `请帮我在当前课题项目里使用共享 Colab 算力池 \`${pid}\`${labelPart}${urlPart} 跑实验：`,
+      "",
+      "先说明权限边界：我是该共享池的普通成员，**无需安装 `google-colab-cli`、无需 Google 账号、也无需启动本机供给端**（这些都由池主维护，直接把任务投给该池即可）。",
+      "",
+      ...steps.map((s, i) => `${i + 1}. ${s}`),
+    ].join("\n");
+  }
 
   if (kind === "project") {
     return [

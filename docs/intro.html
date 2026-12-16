@@ -488,14 +488,14 @@ html { scroll-behavior: smooth; }
   <div class="prose">
     <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
     <ul>
-      <li><b>不用在网页「接入主机」里添加，支持先排队与热卡接力</b>：Colab 默认为你自己的 1 人池，尚未开实例时就能先排队；池主可邀请任意多位互信成员共用池，单张热卡跑完一单经清理与显存归零核查后原地接力下一兼容任务。</li>
+      <li><b>双角色 AI 引导、零配置共享与先排队</b>：在侧栏「Colab」页，池主未连入本机供给端时可一键复制指令让 AI 自动装好 <code>google-colab-cli</code> 并安装常驻守护（在线后引导自动收起）；池主可邀请任意多位互信成员共用池，成员点「复制给 AI 使用此池」即可直接排队，无需 Google 账号或供给端，单张热卡经清理与显存归零核查后原地接力下一兼容任务。</li>
       <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，Google OAuth 凭据永不离开池主本机（供给侧守护 <code>labmon colab host</code> 仅在池主本机按需自动抢卡与停卡）。</li>
       <li><b>同步余额、运行超时与 CU 预算保护、保卡停单与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；任务支持 <code>timeout_min=</code> 运行超时保护与 <code>max_cu=</code> CU 预算保护；看板确认后可「停单保卡」或「释卡」，分别对应 <code>queue kill</code> 与加 <code>--release</code> 的命令，正常释卡先等排空与同步确认，同步异常会保留本地目录并发告警，实例失联或超宽限时按异常释卡止损并记录证据。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步先在个人或互信共享 Colab 池排队，由池主本机 colab host 按需抢卡或手工拉起；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板确认后停单保卡或释放实例、按本次执行拉取在线尾日志与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步池主经 AI 引导配好本机供给端、成员零配置直接排队，由 colab host 按需自动抢卡；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板确认后停单保卡或释放实例、按本次执行拉取在线尾日志与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -503,10 +503,10 @@ html { scroll-behavior: smooth; }
         <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
         <circle cx="38" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="34" y="48">1</text>
-        <text class="t" x="56" y="48">排队与本机抢卡</text>
-        <text class="s" x="28" y="74">支持 0 实例先排队</text>
-        <text class="s" x="28" y="96">多位互信成员共用池</text>
-        <text class="m" x="28" y="122">colab host / launch</text>
+        <text class="t" x="56" y="48">AI 接入与池排队</text>
+        <text class="s" x="28" y="74">池主 AI 配本机供给端</text>
+        <text class="s" x="28" y="96">成员免 Google 账号直投</text>
+        <text class="m" x="28" y="122">colab host 按需抢卡</text>
 
         <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
 
@@ -1855,61 +1855,61 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <!-- Colab 临时主机 -->
   <div class="algo" id="a-ephemeral">
-    <h3>Colab 临时主机与个人额度</h3>
-    <p class="prose">临时实例用你的个人额度，不占实验室份额。默认用 <code>labmon colab launch worker</code> 启动队列，由临时 Agent 主动连接看板。</p>
+    <h3>Colab 算力池与个人额度</h3>
+    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池（池主本机 <code>labmon colab host</code> 按需自动抢卡并运行统一 <code>labmon/worker/</code>，成员零配置直接排队）；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并经客户端直连看板，支持完整 queue 命令、失败保修与远程停机确认；备用通道为 attach 每 30 秒主动上报与纯内网本机 colab relay；产物存 Google Drive，看板负责失联结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，由池主本机 colab host 按需自动抢卡并下发轻量 zipapp 运行统一 worker 经客户端直连看板，支持成员零配置排队、热卡复用、运行超时与预算保护；兼容通道为应急手工 launch worker、attach 上报与内网 relay；产物存 Google Drive，看板负责失联结转、24h 提醒、双角色 AI 引导、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <rect class="node-k" x="18" y="18" width="222" height="92" rx="6"/>
-          <text class="t" x="32" y="42">主力：launch worker</text>
-          <text class="s" x="32" y="62">轻量 zipapp · 统一 labmon/worker/</text>
-          <text class="s" x="32" y="80">支持完整 queue * / par= / 跨机依赖</text>
-          <text class="s" x="32" y="98">失败保修 · 停机后确认释放</text>
+          <text class="t" x="32" y="42">主力：统一 Colab 池</text>
+          <text class="s" x="32" y="62">池主 colab host 按需自动抢卡</text>
+          <text class="s" x="32" y="80">统一 worker · 成员零配置排队</text>
+          <text class="s" x="32" y="98">热卡复用 · 超时与预算保护</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
-          <text class="t" x="32" y="142">备用：attach / 内网 relay</text>
-          <text class="s" x="32" y="162">单进程每 30 秒上报 · 本机中继</text>
+          <text class="t" x="32" y="142">兼容：手工 / attach / relay</text>
+          <text class="s" x="32" y="162">应急 launch worker · 补挂与中继</text>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
           <text class="t" x="32" y="204">Google Drive 云盘</text>
-          <text class="s" x="32" y="220">数据、checkpoint、artifact_dir</text>
+          <text class="s" x="32" y="220">双层目录、断点与 artifact_dir</text>
 
           <rect class="node-k" x="316" y="18" width="214" height="210" rx="6"/>
           <text class="t" x="330" y="42">看板</text>
           <text class="s" x="330" y="64">· 预换 25h 单机单项目临时令牌</text>
-          <text class="s" x="330" y="84">· 长期 client.token 不离本机</text>
-          <text class="s" x="330" y="104">· 临时主机单独统计</text>
+          <text class="s" x="330" y="84">· Google 凭据与长令牌不离本机</text>
+          <text class="s" x="330" y="104">· 双角色 AI 引导（池主 / 成员）</text>
           <text class="s" x="330" y="124">· 失联时在跑任务记失败</text>
           <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
-          <text class="s" x="330" y="164">· 按 CU 费率提醒空转</text>
-          <text class="s" x="330" y="184">· 网页停止后核对释卡</text>
-          <text class="s" x="330" y="204">· 汇总近期个人用量</text>
+          <text class="s" x="330" y="164">· 按 CU 费率提醒空转与拆账</text>
+          <text class="s" x="330" y="184">· 网页停单保卡 / 释卡确权</text>
+          <text class="s" x="330" y="204">· 汇总近期成员用量与趋势</text>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
           <text class="s" x="576" y="66">· #/colab 一级 Colab 池页</text>
           <text class="s" x="576" y="88">· 成员趋势与全站尾日志抽屉</text>
-          <text class="s" x="576" y="110">· 本人 CU 订阅 FIFO 推算</text>
-          <text class="s" x="576" y="132">· Drive 用量与趋势</text>
+          <text class="s" x="576" y="110">· 池主 CU 订阅 FIFO 推算</text>
+          <text class="s" x="576" y="132">· Drive 双层目录与趋势</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
           <text class="s" x="576" y="176">· labmon wait --job 唤醒</text>
-          <text class="s" x="576" y="198">· 仅本人可见，不占组份额</text>
+          <text class="s" x="576" y="198">· 仅池成员可见，不占组份额</text>
 
           <path class="edge-r" d="M240,64 H314" marker-end="url(#a13r)" marker-start="url(#a13r)"/>
           <text class="lbl-r" x="277" y="54" text-anchor="middle">客户端直连</text>
           <text class="s" x="277" y="80" text-anchor="middle">实时通信</text>
 
           <path class="edge" d="M240,147 H314" marker-end="url(#a13)"/>
-          <text class="lbl" x="277" y="139" text-anchor="middle">每 30 秒上报</text>
+          <text class="lbl" x="277" y="139" text-anchor="middle">兼容上报</text>
 
           <path class="edge" d="M530,118 H560" marker-end="url(#a13)"/>
         </svg>
       </div>
-      <figcaption>已有单进程可用 <code>attach</code> 补挂上报。纯内网看板可经本机 <code>labmon colab relay</code> 中继。</figcaption>
+      <figcaption>应急单次调试可用 <code>launch worker</code>（支持一键收编入池），已有单进程可用 <code>attach</code>，纯内网可经本机 <code>labmon colab relay</code> 中继。</figcaption>
     </figure>
     <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>

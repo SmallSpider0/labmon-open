@@ -1102,7 +1102,8 @@ module.exports = function register(ctx) {
     ok(!ovMeH.includes("我的 Colab") && !ovMeH.includes("我的外部主机"), "#/me 收口后不应再包含 Colab 或外部主机区块");
     const colabPageH = page(U, "#/hosts/colab");
     has(colabPageH, "我的 Colab", "Colab 独立子页应正常渲染");
-    ok(!colabPageH.includes("开启总览摘要") && !colabPageH.includes("Google OAuth"), "Colab 独立子页已移除手动开关与冗余 OAuth 说明");
+    ok(!colabPageH.includes("开启总览摘要") && !colabPageH.includes("也不替你抢卡"), "Colab 独立子页已移除手动开关与旧版冗余说明");
+    has(colabPageH, "接入个人 Colab（推荐发给 AI 自动配好）", "未连入本机供给端时应展示 AI 接入引导卡");
 
     // 4. 普通用户无项目空首页引导卡片
     const emptySnap = JSON.parse(JSON.stringify(OVU));
@@ -1999,5 +2000,63 @@ function registerAccountActions(ctx) {
     has(dExtEdit, "已共享给 1 人", "共享折叠摘要应回显人数");
     const dExtShare = run(A, `extHostDrawer("mac-1", "share")`);
     ok(!dExtShare.includes('class="dfold ext-share-fold" data-extshare>'), "从共享入口打开时归属与共享成员应直接展开");
+  });
+
+  t("auth", "#1184 aiOnboardPrompt 扩展支持 Colab 池主接入（colab）与共享池成员使用（colab_member）且零明文令牌", () => {
+    const A = accCtx(OV, ADMIN_ME);
+    const qaHint = run(A, "AI_QA_TOOL_HINT");
+
+    // 1. kind: "colab"（池主接入个人 Colab 供给端）
+    const ownerPub = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab", poolId: "colab:alice", poolLabel: "Alice 池", poolRoot: "labmon_pool"})');
+    for (const kw of [
+      "https://board.example",
+      "colab:alice",
+      "Alice 池",
+      "labmon update",
+      "google-colab-cli",
+      "colab login",
+      "Google Drive",
+      "rclone",
+      "labmon_pool",
+      "labmon colab host token --pool colab:alice --save",
+      "0600",
+      "labmon colab host install --pool colab:alice",
+      "labmon colab host status --pool colab:alice",
+      "严禁要求我贴明文令牌",
+      qaHint,
+    ]) {
+      ok(ownerPub.includes(kw), "colab 池主提示词缺少关键内容：" + kw);
+    }
+    ok(!ownerPub.includes("本地 CA 公钥证书"), "公网入口 colab 池主提示词不应提本地 CA");
+    for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token=", "lmcp_"]) {
+      ok(!ownerPub.includes(bad), "colab 池主提示词绝不可含敏感字样：" + bad);
+    }
+    const ownerLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice"})');
+    has(ownerLan, "本地 CA 公钥证书");
+    has(ownerLan, "labmon colab host token --pool colab:alice --save");
+
+    // 2. kind: "colab_member"（共享池非池主成员，不含供给端安装与池主令牌步骤）
+    const memDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", poolLabel: "课题组 A100 池", member: "amy", poolRoot: "labmon_pool"})');
+    for (const kw of [
+      "colab:boss",
+      "课题组 A100 池",
+      "无需安装 `google-colab-cli`",
+      "无需 Google 账号",
+      "无需启动本机供给端",
+      "labmon update",
+      "labmon queue new colab:boss jobs.txt --project <proj>",
+      "labmon queue add colab:boss jobs.txt --project <proj>",
+      "labmon_pool/users/amy/projects/<proj>/",
+      "labmon_pool/shared/",
+    ]) {
+      ok(memDrive.includes(kw), "colab_member 成员提示词缺少关键内容：" + kw);
+    }
+    for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "lmcp_", "Bearer "]) {
+      ok(!memDrive.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
+    }
+    // 未启用 Drive 同步时省略共享 Drive 目录说明
+    const memNoDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", member: "amy"})');
+    ok(!memNoDrive.includes("/users/amy/projects/"), "未配置 Drive 同步时成员提示词不应冗余展示 Drive 目录约定");
+    has(memNoDrive, "无需 Google 账号");
   });
 }

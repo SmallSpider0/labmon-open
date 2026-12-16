@@ -2747,6 +2747,15 @@ body.more-open { overflow: hidden; }
 .hp-more-grp { display: inline-flex; align-items: center; gap: 4px; }
 .colab-exp-bad { color: var(--bad); font-weight: 600; }
 .colab-exp-warn { color: var(--warn); font-weight: 600; }
+/* #1184 Colab 池主 AI 接入引导卡与手动 3 步折叠（宽窄屏零溢出） */
+.colab-onboard-box { margin: 10px 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
+.colab-onboard-box .account-ai-pre { background: var(--card); border: 1px solid var(--line); }
+.colab-onboard-hd { margin-bottom: 6px; }
+.colab-manual-fold { margin-top: 2px; }
+.colab-manual-body { margin-top: 8px; }
+.colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
+.colab-manual-ol li { overflow-wrap: anywhere; }
+.colab-manual-ol code, .storage-note-cmd code { word-break: break-all; }
 .logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
 .ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
 .logtail-wrap { display: flex; flex-direction: column; gap: 8px; }

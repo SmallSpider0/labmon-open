@@ -840,6 +840,111 @@ function colabQueueSec(p, hostsById) {
 }
 
 /**
+ * 提取 Colab 池共享 Drive 配置摘要（用于 AI 提示词按需附上目录约定）。
+ * @param {any} p
+ */
+function colabPoolDriveMeta(p) {
+  const poolRoot = String(p?.pool_root || p?.drive_summary?.pool_root || p?.drive?.pool_root || "").trim();
+  const ds = p?.drive_summary;
+  const hasDrive = !!(
+    poolRoot
+    || p?.effective_require_drive_sync
+    || p?.require_drive_sync
+    || (ds && (ds.at != null || Number(ds.shared) > 0 || Object.keys(ds.by_user || {}).length > 0))
+  );
+  return {poolRoot, hasDrive};
+}
+
+/**
+ * 池主接入个人 Colab 供给端的唯一 AI 提示词入口（复用 account.js:aiOnboardPrompt）。
+ * @param {string} pid
+ * @param {any} [p]
+ */
+function colabOwnerOnboardPrompt(pid, p = null) {
+  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const {poolRoot} = colabPoolDriveMeta(p);
+  return aiOnboardPrompt(urls.primary, ME?.entry, {
+    kind: "colab",
+    poolId: pid,
+    poolLabel: p?.label || "",
+    poolRoot,
+    hasCa: urls.hasCa,
+    lanUrl: urls.lanUrl,
+    publicUrl: urls.pubUrl,
+  });
+}
+
+/**
+ * 共享池非池主成员的唯一 AI 使用提示词入口（复用 account.js:aiOnboardPrompt，零池主凭据/供给端命令）。
+ * @param {any} p
+ */
+function colabMemberOnboardPrompt(p) {
+  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const {poolRoot, hasDrive} = colabPoolDriveMeta(p);
+  return aiOnboardPrompt(urls.primary, ME?.entry, {
+    kind: "colab_member",
+    poolId: p?.pool_id || "",
+    poolLabel: p?.label || "",
+    member: ME?.name || "",
+    poolRoot,
+    hasDrive,
+    hasCa: urls.hasCa,
+    lanUrl: urls.lanUrl,
+    publicUrl: urls.pubUrl,
+  });
+}
+
+/**
+ * 池主未连入本机供给端时的引导卡片（内嵌唯一 aiPromptBox + 折叠 3 步手动命令；在线后自动隐藏）。
+ * @param {string} pid
+ * @param {any} [p]
+ * @param {{standalone?: boolean, headExtra?: string}} [opts]
+ */
+function colabOnboardCard(pid, p = null, opts = {}) {
+  const prompt = colabOwnerOnboardPrompt(pid, p);
+  const manualSteps = [
+    "labmon update",
+    `labmon colab host token --pool ${pid} --save`,
+    `labmon colab host install --pool ${pid}`,
+  ];
+  const manualCmdAll = manualSteps.join("\n");
+  const manualFold = `<details class="dfold colab-manual-fold">
+    <summary class="sm mut">不用 AI，手动 3 步命令</summary>
+    <div class="colab-manual-body">
+      <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+        <span class="sm mut">首次使用前请先确认本机已装好 <code>google-colab-cli</code> 并完成一次 <code>colab login</code>：</span>
+        <button type="button" class="btn mini-btn" data-copy="${esc(manualCmdAll)}">复制全部命令</button>
+      </div>
+      <ol class="colab-manual-ol sm">
+        <li><code>${esc(manualSteps[0])}</code> <span class="mut">更新命令行与 skill</span></li>
+        <li><code>${esc(manualSteps[1])}</code> <span class="mut">领取受限供给端令牌并 0600 落盘</span></li>
+        <li><code>${esc(manualSteps[2])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)}</code> 验证）</span></li>
+      </ol>
+    </div>
+  </details>`;
+  const desc = opts.standalone
+    ? "还没有接入个人 Colab 算力池或加入任何共享池。把下面指令复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、装好 google-colab-cli、领取受限供给端令牌并安装本机常驻守护。"
+    : "复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、装好 google-colab-cli、领取受限供给端令牌并安装本机常驻守护。";
+  const boxHtml = aiPromptBox({
+    prompt,
+    copyLabel: "复制给 AI 自动配好",
+    previewLabel: "预览发给 AI 的接入指令（不含明文令牌或凭据）",
+    desc,
+    previewOpen: false,
+    showNever: true,
+    footHtml: manualFold,
+  });
+  const headHtml = `<div class="chd wrap colab-onboard-hd">
+    <b>接入个人 Colab（推荐发给 AI 自动配好）</b><span class="badge b-ok">AI 优先</span>${helpTip("ai_onboard")}
+    <span class="sp"></span>${opts.headExtra || ""}
+  </div>`;
+  if (opts.standalone) {
+    return `<section class="card colab-onboard-card" data-colab-onboard="${esc(pid)}">${headHtml}${boxHtml}</section>`;
+  }
+  return `<div class="colab-onboard-box" data-colab-onboard="${esc(pid)}">${headHtml}${boxHtml}</div>`;
+}
+
+/**
  * 单张 Colab 池主卡（1:1 复刻新版算力池 .card.pool-card）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
@@ -870,6 +975,9 @@ function colabPoolCard(p, hostsById, now) {
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
   const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
   const topRightStat = `${balTxt}${rateTxt} · 槽位 ${liveEntries.length}/${maxC}`;
+  const memberAiBtn = !p.is_owner
+    ? `<button type="button" class="btn mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(p.pool_id)}">复制给 AI 使用此池</button>`
+    : "";
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : "池详情"}</button>`;
 
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -886,6 +994,9 @@ function colabPoolCard(p, hostsById, now) {
     ? `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(att.title)}</b><span>${esc(colabFriendlyErr(att.msg, "请打开抢卡状态抽屉查看详情并恢复"))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">查看与恢复</button></div>`
     : "";
 
+  // 池主未连入本机供给端时展示 AI 接入引导卡；一旦供给端在线即自动隐藏不占版面
+  const onboardHtml = p.is_owner && !p.provider_online ? colabOnboardCard(p.pool_id, p) : "";
+
   const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
   const rightHistHtml = colabHistPanel(p);
   const bottomHtml = colabQueueSec(p, hostsById)
@@ -899,11 +1010,12 @@ function colabPoolCard(p, hostsById, now) {
       <div class="chd wrap pool-top-hd">
         <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${modeTag}${helpTip("colab_cu")}${gpuChip}
         <span class="sp"></span>
-        <span class="sm mut num">${esc(topRightStat)}</span>${editBtn}
+        <span class="sm mut num">${esc(topRightStat)}</span>${memberAiBtn}${editBtn}
       </div>
       ${subHtml}
       ${slimBarHtml}
     </div>
+    ${onboardHtml}
     <div class="pool-ws-grid">
       <div class="pool-ws-left">${leftBodyHtml}</div>
       <div class="pool-ws-right">${rightHistHtml}</div>
@@ -923,9 +1035,9 @@ function colabPage() {
   const msg = CMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   if (!pools.length) {
     const owner = ME?.name || "me";
-    const initBtn = LIVE && ME ? `<button type="button" class="btn pri mini-btn" data-drw="${esc(DH.colabEdit(`colab:${owner}`))}">配置个人 Colab 池</button>` : "";
-    return msg + `<section class="card"><div class="chd wrap"><b>Colab 算力池</b>${helpTip("colab_cu")}<span class="sp"></span>${initBtn}</div>
-      <div class="rn-note">还没有同步个人 Colab 额度或加入任何共享 Colab 池。在本机运行 <code>labmon colab sync</code> 同步 CU 余额与 Drive 空间，或点击右上角配置个人 Colab 池。</div></section>`;
+    const pid = `colab:${owner}`;
+    const initBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">配置个人 Colab 池</button>` : "";
+    return msg + colabOnboardCard(pid, null, {standalone: true, headExtra: initBtn});
   }
   let s = msg;
   if (pools.length > 1) {
@@ -1136,19 +1248,43 @@ function colabEditDrawer(pid) {
 
   const provOnline = !!(st.hostView?.provider?.online ?? p?.provider_online);
   const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
-  const startCmd = `labmon colab host run --pool ${pid}`;
+  const installCmd = `labmon colab host install --pool ${pid}`;
+  const debugCmd = `labmon colab host run --pool ${pid}`;
   const actionDis = st.hostLoading ? " disabled" : dis;
   const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${actionDis}`, label,
     "旧令牌将立即失效，本机供给端需要新令牌才能继续连接。");
+  const ownerAiPrompt = isOwner ? colabOwnerOnboardPrompt(pid, p) : "";
   const provSec = isOwner ? `<section class="card"><div class="chd"><b>本机供给端</b><span class="badge ${provOnline ? "b-ok" : "b-mute"}">${provOnline ? "在线" : "未连入"}</span></div>
     <div class="sm mut">自动抢卡与手工热卡收编由池主本机供给端守护进程执行（看板不保存你的 Google 账号凭据）。</div>
-    <div class="storage-note-cmd" style="margin-top:8px"><code>${esc(startCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(startCmd)}">复制启动命令</button></div>
+    <details class="dfold colab-ai-fold" style="margin-top:8px">
+      <summary class="sm mut">让 AI 帮忙配置或重装本机供给端（不含明文令牌）</summary>
+      <div style="margin-top:8px">${aiPromptBox({
+        prompt: ownerAiPrompt,
+        copyLabel: "复制给 AI 自动配好",
+        previewLabel: "预览发给 AI 的接入指令（不含明文令牌或凭据）",
+        previewOpen: false,
+        showNever: true,
+      })}</div>
+    </details>
+    <div class="sm mut" style="margin-top:8px">常驻守护安装（推荐）：</div>
+    <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(installCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(installCmd)}">复制常驻命令</button></div>
+    <div class="sm mut" style="margin-top:6px">前台调试运行：</div>
+    <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(debugCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(debugCmd)}">复制调试命令</button></div>
     <div class="rn" style="margin-top:8px">
       ${provConfigured ? tokenBtn("tok-issue", "轮换供给端令牌") + tokenBtn("tok-revoke", "撤销令牌")
         : `<button type="button" class="btn mini-btn" data-ced="tok-issue"${actionDis}>生成供给端令牌</button>`}
     </div>
     ${st.tokenOnce ? `<div class="rn-state secret" style="margin-top:8px"><div><b>一次性供给端令牌（仅本次展示）：</b></div><code class="v">${esc(st.tokenOnce)}</code><button type="button" class="btn mini-btn" data-copy="${esc(st.tokenOnce)}">复制令牌</button></div>` : ""}
   </section>` : "";
+
+  const memberAiSec = !isOwner && p ? dSec("让 AI 使用此共享池", aiPromptBox({
+    prompt: colabMemberOnboardPrompt(p),
+    copyLabel: "复制给 AI 使用此池",
+    previewLabel: "预览发给 AI 的使用指令（无需 Google 账号或供给端）",
+    desc: "你是本共享池成员，无需安装 google-colab-cli、无需 Google 账号，也无需启动本机供给端，直接交给 AI 按常规队列投任务即可。",
+    previewOpen: false,
+    showNever: true,
+  }), `<span class="badge b-ok">成员零配置</span>`) : "";
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
@@ -1163,7 +1299,7 @@ function colabEditDrawer(pid) {
     : `<button type="button" class="btn" data-dclose>关闭</button>`;
 
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${isOwner ? "编辑" : "查看"} Colab 池 · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
-    + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${subSec}${provSec}</div>`
+    + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${memberAiSec}${subSec}${provSec}</div>`
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
 }
 

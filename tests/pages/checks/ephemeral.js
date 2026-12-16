@@ -1503,4 +1503,106 @@ module.exports = function register(ctx) {
     ok(run(C0Exp, "colabNavAlerts()") === 1, "余额 0 仅计 1 条低余额提醒，绝不可叠加已过期红点（应为 1 而非 2）");
     ok(run(C0Exp, "D.colab_pools[0].balance = null; colabNavAlerts()") === 0, "无低余额且 pre_open=false 隐藏历史过期日时红点数应为 0");
   });
+
+  ta("overview", "#1184 #/colab 双角色透明 AI 引导：池主离线展示引导卡与3步手动折叠、在线自动隐藏但编辑抽屉常驻、成员仅见零配置使用入口且守脱敏边界", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const fakeFetch = async u => {
+      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: []})};
+      if (u.endsWith("/host")) {
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: []}})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(snap)};
+    };
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+
+    // 1. 池主未连入本机供给端（provider_online=false）：主卡片展示「接入个人 Colab」引导卡 + aiPromptBox + 手动 3 步折叠，不含明文令牌
+    const offSnap = JSON.parse(JSON.stringify(snap));
+    offSnap.colab_pools = [{...snap.colab_pools[0], provider_online: false, provider_info: {online: false, reconciled: false, configured: false}}];
+    const COff = mkCtx(ovSrc, offSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    COff.RR = RR;
+    const hOff = page(COff, "#/colab");
+    clean(hOff, "#1184 池主未连入 #/colab");
+    has(hOff, 'data-colab-onboard="colab:boss"', "池主未连入供给端时应展示接入引导卡");
+    has(hOff, "接入个人 Colab（推荐发给 AI 自动配好）");
+    has(hOff, "复制给 AI 自动配好");
+    has(hOff, "不用 AI，手动 3 步命令");
+    has(hOff, "labmon update");
+    has(hOff, "labmon colab host token --pool colab:boss --save");
+    has(hOff, "labmon colab host install --pool colab:boss");
+    has(hOff, "labmon colab host status --pool colab:boss");
+    ok(!hOff.includes("lmcp_") && !hOff.includes("Bearer "), "池主 AI 引导卡绝不可含明文令牌");
+    ok(hOff.indexOf('data-colab-onboard="colab:boss"') < hOff.indexOf('class="pool-ws-grid"'), "引导卡应位于主工作区网格上方，不破坏 54:46 双栏与 4 Tab 高度");
+
+    // 2. 池主本机供给端在线（provider_online=true）：主卡片引导区自动收起不占版面，但编辑抽屉「本机供给端」仍保留可展开 AI 入口与 install/run 命令
+    const onSnap = JSON.parse(JSON.stringify(snap));
+    onSnap.colab_pools = [{...snap.colab_pools[0], provider_online: true}];
+    const COn = mkCtx(ovSrc, onSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    COn.RR = RR;
+    const hOn = page(COn, "#/colab");
+    clean(hOn, "#1184 池主在线 #/colab");
+    ok(!hOn.includes('data-colab-onboard="colab:boss"'), "池主供给端在线后应自动隐藏主卡片接入引导卡");
+    ok(!hOn.includes("接入个人 Colab（推荐发给 AI 自动配好）"), "在线后主卡片不应残留接入引导标题");
+    run(COn, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hDrwOn = el(COn, "drwp").innerHTML;
+    clean(hDrwOn, "#1184 池主在线编辑抽屉");
+    has(hDrwOn, "让 AI 帮忙配置或重装本机供给端", "供给端在线时编辑抽屉仍应保留可展开的 AI 接入提示词入口");
+    has(hDrwOn, "labmon colab host token --pool colab:boss --save");
+    has(hDrwOn, "labmon colab host install --pool colab:boss", "编辑抽屉应突出常驻安装命令 install");
+    has(hDrwOn, "labmon colab host run --pool colab:boss", "编辑抽屉应保留前台调试命令 run");
+    ok(!hDrwOn.includes("lmcp_"), "编辑抽屉 AI 提示词绝不可含明文令牌");
+
+    // 3. 共享池非池主成员（is_owner=false）：不显示供给端安装引导，但池头有「复制给 AI 使用此池」且详情抽屉提供成员零配置提示词
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = [{
+      ...snap.colab_pools[0],
+      is_owner: false,
+      provider_online: false,
+    }];
+    delete memSnap.colab_pools[0].subscription;
+    delete memSnap.colab_pools[0].lots;
+    delete memSnap.colab_pools[0].drive;
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const CMem = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CMem.RR = RR;
+    const hMem = page(CMem, "#/colab");
+    clean(hMem, "#1184 共享池成员 #/colab");
+    ok(!hMem.includes('data-colab-onboard='), "共享池非池主成员即使供给端未在线也不应看到池主接入引导卡");
+    ok(!hMem.includes("colab host token") && !hMem.includes("colab host install"), "非池主成员页面绝不可出现供给端令牌或安装步骤");
+    has(hMem, 'data-colab-member-ai="colab:boss"', "非池主成员共享池卡片应提供「复制给 AI 使用此池」入口");
+    has(hMem, "复制给 AI 使用此池");
+    const memPrompt = run(CMem, 'colabMemberOnboardPrompt(D.colab_pools[0])');
+    has(memPrompt, "无需 Google 账号", "成员提示词应明确无需 Google 账号");
+    has(memPrompt, "无需启动本机供给端", "成员提示词应明确无需启动本机供给端");
+    has(memPrompt, "users/amy/projects/<proj>/", "启用 Drive 同步的共享池成员提示词应附带双层目录说明");
+    has(memPrompt, "/shared/");
+    ok(!memPrompt.includes("colab host token") && !memPrompt.includes("colab host install"), "成员提示词绝不可含供给端安装命令");
+    run(CMem, 'nav("#/colab/edit/colab%3Aboss")');
+    const hMemDrw = el(CMem, "drwp").innerHTML;
+    clean(hMemDrw, "#1184 共享池成员池详情抽屉");
+    has(hMemDrw, "让 AI 使用此共享池");
+    has(hMemDrw, "成员零配置");
+    ok(!hMemDrw.includes("colab host token") && !hMemDrw.includes("colab host install") && !hMemDrw.includes("生成供给端令牌"),
+      "非池主成员池详情抽屉严守脱敏边界，绝不展示池主令牌或供给端安装步骤");
+
+    // 4. 空池态（无任何 Colab 池与旧 my_colab）：直接展示「接入个人 Colab」引导卡 + 恶意字符转义安全
+    const emptySnap = JSON.parse(JSON.stringify(snap));
+    emptySnap.colab_pools = [];
+    delete emptySnap.my_colab;
+    emptySnap.hosts = [];
+    const CEmpty = mkCtx(ovSrc, emptySnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CEmpty.RR = RR;
+    const hEmpty = page(CEmpty, "#/colab");
+    clean(hEmpty, "#1184 空池态 #/colab");
+    has(hEmpty, 'data-colab-onboard="colab:amy"');
+    has(hEmpty, "接入个人 Colab（推荐发给 AI 自动配好）");
+    has(hEmpty, "labmon colab host token --pool colab:amy --save");
+
+    const evilSnap = JSON.parse(JSON.stringify(offSnap));
+    evilSnap.colab_pools[0].label = "池" + BAD;
+    evilSnap.colab_pools[0].pool_root = "r" + BAD;
+    const CEvil = mkCtx(ovSrc, evilSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    CEvil.RR = RR;
+    clean(page(CEvil, "#/colab"), "#1184 恶意字段转义");
+  });
 };
