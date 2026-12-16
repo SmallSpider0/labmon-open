@@ -1891,7 +1891,7 @@ function extHostDrawer(id, mode = "") {
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
     const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
-    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 页</a>` : "";
+    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 池</a>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
     return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({
       prompt,

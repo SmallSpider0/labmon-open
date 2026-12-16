@@ -125,7 +125,7 @@ function colabGrabProgressOf(p) {
       active,
       lease_frozen: !!gp.lease_frozen,
       has_reconcile_block: hasReconcileBlock,
-      settings: gp.settings || {min_min: 3, max_min: 7, default_wait_h: 48},
+      settings: gp.settings || {min_min: 3, max_min: 7, default_wait_h: null},
       targets: Array.isArray(gp.targets) ? gp.targets : [],
       next_check_at: typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) ? gp.next_check_at : null,
       rate_limit_until: rl,
@@ -144,7 +144,7 @@ function colabGrabProgressOf(p) {
     active: hasAny,
     lease_frozen: !!att?.frozen,
     has_reconcile_block: !!att?.needs_reconcile,
-    settings: {min_min: 3, max_min: 7, default_wait_h: 48},
+    settings: {min_min: 3, max_min: 7, default_wait_h: null},
     targets: (Array.isArray(p?.gpu_order) ? p.gpu_order : []).map(a => ({accel: a, high_mem: !!p?.high_mem})),
     next_check_at: null,
     rate_limit_until: null,
@@ -2215,11 +2215,11 @@ function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 function colabGrabSyncCfg(data) {
   const s = data?.grab?.settings || {};
   const rawDw = s.default_wait_h;
-  const dw = rawDw === null ? 0 : (rawDw === undefined ? 48 : Number(rawDw));
+  const dw = (rawDw === null || rawDw === undefined || rawDw === "") ? 0 : Number(rawDw);
   return {
     min_min: String(s.min_min ?? 3),
     max_min: String(s.max_min ?? 7),
-    default_wait_h: String(Number.isFinite(dw) ? dw : 48),
+    default_wait_h: String(Number.isFinite(dw) ? dw : 0),
   };
 }
 /** @param {string} pid */

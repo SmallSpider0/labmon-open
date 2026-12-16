@@ -1840,13 +1840,13 @@ module.exports = function register(ctx) {
     ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "本机供给端尚未完成启动核对",
       "供给端未完成启动核对时共享动作规格应禁用立即试抢");
 
-    // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "48"、24 -> "24"）与保存保留 null
+    // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "0"、24 -> "24"）与保存保留 null
     const cfgNull = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: null}}})');
     const cfgUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7}}})');
     const cfgExpUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: undefined}}})');
     const cfgNum = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: 24}}})');
     ok(cfgNull.default_wait_h === "0", "显式 default_wait_h: null 必须回显为 \"0\"（不限守候）");
-    ok(cfgUndef.default_wait_h === "48" && cfgExpUndef.default_wait_h === "48", "缺失/undefined default_wait_h 应回退默认值 \"48\"");
+    ok(cfgUndef.default_wait_h === "0" && cfgExpUndef.default_wait_h === "0", "缺失/undefined default_wait_h 应默认回显 \"0\"（不限守候）");
     ok(cfgNum.default_wait_h === "24", "正整数 default_wait_h: 24 应回显为 \"24\"");
     has(hDrw, 'data-cgrabf="default_wait_h" value="0"', "抽屉打开时 default_wait_h: null 应回显 value=\"0\"");
     // 池主只调 min_min 保存时，default_wait_h 仍序列化为 null（不静默改回 48）
@@ -2044,5 +2044,52 @@ module.exports = function register(ctx) {
     ok(cdRlZero === "冷却已结束，即将试抢", "限流冷却归零应显示「冷却已结束，即将试抢」：" + cdRlZero);
     ok(cdTierZero === "冷却已结束，即将试抢", "档位冷却归零应显示「冷却已结束，即将试抢」：" + cdTierZero);
     ok(cdNextZero === "下次试抢：即将执行", "下次试抢归零应保持「下次试抢：即将执行」：" + cdNextZero);
+  });
+  t("overview", "#1208 侧边栏与页内导航「Colab 池」改名、默认守候不限回显与 412 冷却 30s 倒计时对齐", () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: bossMe});
+    C.RR = RR;
+
+    // 1. 侧边栏、窄屏底栏、页面标题、面包屑、总览跳转与旧路由重定向均统一为「Colab 池」且无「Colab 池池」
+    const sideHtml = el(C, "side").innerHTML;
+    has(sideHtml, 'href="#/colab"');
+    has(sideHtml, ">Colab 池<", "侧边栏入口名称应改为「Colab 池」");
+    ok(!sideHtml.includes("Colab 池池"), "不得误改出「Colab 池池」");
+    const hColab = page(C, "#/colab");
+    clean(hColab, "#1208 Colab 池页");
+    ok(run(C, 'TOP_TITLE') === "Colab 池", "页标题 TOP_TITLE 应为「Colab 池」");
+    ok(run(C, 'tabbarCatalog(route()).find(x => x.id === "colab")?.tbLabel') === "Colab 池", "窄屏底栏标签应为「Colab 池」");
+    const crumbs = run(C, 'hostBackCrumbs(D.hosts.find(isEphemeralHost) || {id: "colab-t4-01", ephemeral: true, caps: {source: "ephemeral"}})');
+    ok(crumbs?.[0]?.label === "Colab 池" && crumbs?.[0]?.href === "#/colab", "临时主机面包屑应指向「Colab 池」(#/colab)");
+    const hHome = page(C, "#/");
+    has(hHome, 'href="#/colab">Colab 池', "总览算力池条跳转链接应显示「Colab 池」");
+    page(C, "#/hosts/colab");
+    ok(C.location.hash === "#/colab" && run(C, 'route().kind === "colab" && TOP_TITLE === "Colab 池"'), "旧路由 #/hosts/colab 仍应重定向至 #/colab 且页标题为「Colab 池」");
+
+    // 2. 无 settings 字段时 colabGrabProgressOf 与 colabGrabSyncCfg 均默认无限守候（null / "0"）
+    ok(run(C, 'colabGrabProgressOf({}).settings.default_wait_h === null'), "降级 grab_progress 的默认守候应为 null");
+    ok(run(C, 'colabGrabSyncCfg({}).default_wait_h === "0"'), "无配置时抽屉默认守候回显应为 \"0\"");
+
+    // 3. 全档 412 冷却 30s：next_check_at 对齐最早冷却到期时刻，colabGrabNextInfo 与后端 1:1 一致；429 限流优先
+    const now = snap.generated;
+    const baseTargets = [{accel: "A100", high_mem: true}, {accel: "L4", high_mem: false}];
+    const rCool30 = run(C, `colabGrabNextInfo(${JSON.stringify({
+      targets: baseTargets,
+      next_check_at: now + 30,
+      tier_cool: {"A100:hm": now + 30, "L4:std": now + 45},
+      tasks: [{id: "t1", status: "waiting", next_retry_at: null, expires_at: null}],
+    })}, ${now})`);
+    ok(rCool30?.targetAt === now + 30 && rCool30?.label === "下次试抢",
+      "全档 412 冷却对齐 30s 时下次试抢应严格等于 now+30：" + JSON.stringify(rCool30));
+    const rRl = run(C, `colabGrabNextInfo(${JSON.stringify({
+      targets: baseTargets,
+      next_check_at: now + 30,
+      rate_limit_until: now + 120,
+      tier_cool: {"A100:hm": now + 30, "L4:std": now + 45},
+      tasks: [{id: "t1", status: "waiting", next_retry_at: now + 120, expires_at: null}],
+    })}, ${now})`);
+    ok(rRl?.targetAt === now + 120 && rRl?.label === "限流冷却",
+      "429 限流冷却必须优先于 30s 档位冷却：" + JSON.stringify(rRl));
   });
 };
